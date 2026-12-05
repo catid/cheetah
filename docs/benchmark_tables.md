@@ -4,9 +4,11 @@
 
 ### Headline Large-Code (`N > 256`) Benchmark Charts
 
-![Large-Code 64-Core Scaling vs Leopard](charts/headline_large_mt_vs_leopard.png)
-![Large-Code Single-Core Scaling vs Leopard](charts/headline_large_1t_vs_leopard.png)
-![Large-Code Production Workloads vs Leopard](charts/headline_large_workloads_vs_leopard.png)
+| Part A | Part B |
+| :---: | :---: |
+| ![64-Core Large-Code Encode & Burst Decode](charts/headline_large_mt_a_enc_dec.png) | ![64-Core Large-Code Random Erasure Decode](charts/headline_large_mt_b_random_dec.png) |
+| ![Single-Core Large-Code Scaling S=4 KiB](charts/headline_large_1t_a_4k.png) | ![Single-Core Large-Code Scaling S=64 KiB](charts/headline_large_1t_b_64k.png) |
+| ![Large Object Storage Cold-DRAM Workloads](charts/headline_large_workloads_a_storage.png) | ![Huge 1-4 GiB Archival & AI Checkpoints](charts/headline_large_workloads_b_archival.png) |
 
 ### Single-Core (1T) Scaling — `S = 4 KiB`, Rate `K/N = 0.75` (`Enc / Dec` GB/s)
 

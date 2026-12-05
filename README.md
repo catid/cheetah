@@ -31,6 +31,12 @@ Cheetah's performance comes from **architecture-agnostic finite-field algebra an
 
 ![Cheetah FAFFT + Tower-LCH Architecture](docs/charts/fafft_architecture.png)
 
+### Why Cheetah Is Faster Than Leopard's LCH-FFT (in Simple Terms)
+
+1. **The bottleneck in Leopard's monolithic `GF(2^16)` LCH-FFT:** Above 256 shards, Leopard runs a single monolithic 16-bit LCH-FFT across the entire stripe. Every butterfly performs general 16-bit finite-field multiplies (~4× the work of an 8-bit multiply), and once a stripe grows past L3 cache (`1–4 GiB`), **every butterfly stage streams gigabytes out to DRAM and back**, leaving 64 CPU cores bottlenecked on memory bandwidth.
+2. **How Subfield-Collapsed Tower-LCH (`PhiLCH16`) beats it:** Cheetah represents `GF(2^16)` as a 2-byte tower over `GF(2^8)` using a Frobenius-aligned basis so **half of all transform stages (8 of 16) collapse into pure 8-bit `GF(2^8)` multiplies**—the low and high byte planes never mix, cutting those stages' multiply work in half—while the remaining stages use 3-multiply Karatsuba instead of 4. Pairing that with L2/L3 cache-slice tiling, an `O(N log N)` FWHT erasure locator, a 1-pass streaming barycentric fastpath (`<= 4` losses), and single-block coset repair sharply reduces both arithmetic and DRAM round-trips.
+3. **How Frobenius-Folded Additive FFT + LCH (`FAFFT + LCH`) beats it:** Cheetah's `FAFFT` engine **still uses LCH-FFT on the inside**, wrapped in Frobenius folding on the outside. Instead of one giant 16-bit LCH-FFT sweeping 2 GiB of DRAM on every stage, Frobenius folding mathematically factors the problem into a 2D grid of **255 small, independent 128-shard pure-`GF(2^8)` LCH-FFTs** connected by a zero-multiply XOR twist. Every butterfly is **100% 8-bit `GF(2^8)` arithmetic** (zero 16-bit multiplies), and each 128-shard sub-transform fits comfortably inside one CCD's L2/L3 cache—scaling ~20× across 8 CCDs instead of ~3× on DRAM sweeps (up to **12.9×–13.0× faster** on worst-case 2 GiB random decode).
+
 For complete first-principles derivations, equations, butterfly diagrams, cache-blocking calculations, and a full code-to-math map, read **[math.md](math.md)**.
 
 ---
@@ -39,9 +45,25 @@ For complete first-principles derivations, equations, butterfly diagrams, cache-
 
 > Measured apples-to-apples on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** using identical 64B-aligned buffers, `CLOCK_MONOTONIC_RAW` median of 5–7 runs after warmup, and mandatory 5-pattern exact MDS verification before accepting every measurement. All values report **Goodput** (`K·S / t_median`, SI decimal GB/s). Cheetah is compiled strictly **256-bit VEX AVX2 + VEX GFNI (`-mno-avx512*`)** on the benchmark host; full 1,304-row verified dataset in [results/vs_actual_leopard.csv](results/vs_actual_leopard.csv) and full tables in [docs/benchmark_tables.md](docs/benchmark_tables.md).
 
-![Multi-Core Large-Codeword Scaling vs Leopard (L3 to 1-4 GiB DRAM)](docs/charts/headline_large_mt_vs_leopard.png)
-![Single-Core Large-Codeword Scaling vs Leopard](docs/charts/headline_large_1t_vs_leopard.png)
-![Large Realistic Workloads vs Leopard (Cold-DRAM Object Storage & 1-4 GiB Archival)](docs/charts/headline_large_workloads_vs_leopard.png)
+*(Click any chart to open the full-resolution, near-square 300-DPI PNG.)*
+
+### Multi-Core (`64T`, `S = 64 KiB`, `N = 512..65,536`, L3 → 1–4 GiB DRAM)
+
+| Part A — Encode & Burst Decode | Part B — Worst-Case Random Decode |
+| :---: | :---: |
+| ![64-Core Large-Code Encode & Burst Decode](docs/charts/headline_large_mt_a_enc_dec.png) | ![64-Core Large-Code Random Erasure Decode](docs/charts/headline_large_mt_b_random_dec.png) |
+
+### Single-Core (`1T`, `N = 512..65,536`, Rate 0.75)
+
+| Part A — `S = 4 KiB` Shards | Part B — `S = 64 KiB` Shards |
+| :---: | :---: |
+| ![Single-Core Large-Code Scaling S=4 KiB](docs/charts/headline_large_1t_a_4k.png) | ![Single-Core Large-Code Scaling S=64 KiB](docs/charts/headline_large_1t_b_64k.png) |
+
+### Large Production Workloads (`N > 256`, 64 Cores)
+
+| Part A — Cold-DRAM Object Storage (`Ceph` / `S3`) | Part B — 1–4 GiB Archival & AI Checkpoints |
+| :---: | :---: |
+| ![Large Object Storage Cold-DRAM Workloads](docs/charts/headline_large_workloads_a_storage.png) | ![Huge 1-4 GiB Archival & AI Checkpoints](docs/charts/headline_large_workloads_b_archival.png) |
 
 ### Highlights — Multi-Core (64C/128T) Scaling & 1–4 GiB True DRAM (`S = 64 KiB`, Rate `K/N = 0.75`, `Enc / Dec` GB/s)
 

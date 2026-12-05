@@ -3,13 +3,18 @@
 Publication-quality benchmark plotter and Markdown table generator for Cheetah vs
 Actual Upstream Leopard (v1 & v2) and Intel ISA-L v2.31.0.
 
-Generates 6 high-DPI (300 DPI) PNG charts readable on both light & dark GitHub themes:
-  1. docs/charts/headline_large_mt_vs_leopard.png
-  2. docs/charts/headline_large_1t_vs_leopard.png
-  3. docs/charts/headline_large_workloads_vs_leopard.png
-  4. docs/charts/small_1t_vs_leopard.png
-  5. docs/charts/small_workloads_vs_leopard.png
-  6. docs/charts/fafft_architecture.png
+Generates 9 high-DPI (300 DPI) PNG charts readable on both light & dark GitHub themes
+(with all N > 256 headline suites split into vertical, near-square A/B pairs for
+high-magnification social sharing):
+  1. docs/charts/headline_large_mt_a_enc_dec.png
+  2. docs/charts/headline_large_mt_b_random_dec.png
+  3. docs/charts/headline_large_1t_a_4k.png
+  4. docs/charts/headline_large_1t_b_64k.png
+  5. docs/charts/headline_large_workloads_a_storage.png
+  6. docs/charts/headline_large_workloads_b_archival.png
+  7. docs/charts/small_1t_vs_leopard.png
+  8. docs/charts/small_workloads_vs_leopard.png
+  9. docs/charts/fafft_architecture.png
 Plus an auto-generated Markdown tables snippet:
   - docs/benchmark_tables.md
 
@@ -166,6 +171,29 @@ def setup_rcparams() -> None:
         "figure.titlesize": 13.5,
         "figure.titleweight": "bold",
     })
+
+
+def setup_square_rcparams() -> None:
+    setup_rcparams()
+    plt.rcParams.update({
+        "font.size": 10.6,
+        "axes.titlesize": 11.6,
+        "axes.titleweight": "bold",
+        "axes.labelsize": 10.8,
+        "xtick.labelsize": 9.8,
+        "ytick.labelsize": 9.8,
+        "legend.fontsize": 9.2,
+        "figure.titlesize": 12.6,
+        "figure.titleweight": "bold",
+    })
+
+
+def fmt_workload_2line(label: str) -> str:
+    """Convert '4096+1024 (64KB)' -> '4096+1024\\n(64KB)' for crisp horizontal x-ticks."""
+    idx = label.find(" (")
+    if idx != -1:
+        return label[:idx] + "\n" + label[idx + 1:]
+    return label
 
 
 def fmt_n_tick(x: float, _pos: int = 0) -> str:
@@ -495,16 +523,16 @@ def _plot_scaling_1t_regime(
 
 
 # =============================================================================
-# Headline Chart 1: 64T Large-Code (N=512..65536, 64 KiB) Enc / Dec / Random
+# Headline Large-Code (N > 256) Square Vertical A/B Pair 1: Multi-Core (64T)
 # =============================================================================
 
-def plot_headline_large_mt(rows: List[Dict[str, Any]], out_path: Path) -> None:
-    setup_rcparams()
-    fig, axes = plt.subplots(1, 3, figsize=(16.0, 6.4), dpi=300, sharex=True)
+def plot_headline_large_mt_a_enc_dec(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    setup_square_rcparams()
+    fig, axes = plt.subplots(2, 1, figsize=(8.6, 8.8), dpi=300, sharex=True)
     fig.suptitle(
-        "Cheetah vs Actual Leopard (v1 & v2) — Large-Code 64-Core Scaling (N = 512..65,536, S = 64 KiB, Rate 0.75)\n"
-        "AMD Threadripper 9980X (64C, 256 MiB L3)  •  Cheetah (256b AVX2+GFNI) vs Leopard 2 (GFNI / AVX-512VL / AVX2) & Leopard v1",
-        y=0.99, fontsize=12.6,
+        "Cheetah vs Leopard (v1 & v2) — 64-Core Large-Code Scaling (A)\n"
+        "Encode & Burst Decode (N = 512..65,536, S = 64 KiB, Rate 0.75)",
+        y=0.985,
     )
 
     codecs_order = [
@@ -516,7 +544,6 @@ def plot_headline_large_mt(rows: List[Dict[str, Any]], out_path: Path) -> None:
         "leopard2_avx2",
         "leopard_v1",
     ]
-
     sub = [
         r for r in rows
         if r["suite"] == "scaling_a"
@@ -528,20 +555,18 @@ def plot_headline_large_mt(rows: List[Dict[str, Any]], out_path: Path) -> None:
     ]
 
     panel_specs = [
-        ("encode_goodput_gbs", "Encode Goodput (64T, S = 64 KiB)"),
-        ("decode_goodput_gbs", "Burst Erasure Decode (64T, S = 64 KiB)"),
-        ("decode_random_goodput_gbs", "Worst-Case Random Decode (64T, S = 64 KiB)"),
+        ("encode_goodput_gbs", "Encode Goodput — 64 Cores, S = 64 KiB"),
+        ("decode_goodput_gbs", "Burst Erasure Decode Goodput — 64 Cores, S = 64 KiB"),
     ]
 
     handles_map: Dict[str, Any] = {}
-    box_kw = dict(facecolor="#FFFFFF", alpha=0.90, edgecolor="#E2E8F0", linewidth=0.7, pad=2.4)
+    box_kw = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="#E2E8F0", linewidth=0.8, pad=2.8)
 
     for idx, (metric, title) in enumerate(panel_specs):
         ax = axes[idx]
-        ax.set_title(title, pad=8, fontsize=10.6)
-
-        ax.axvspan(4096, 80000, color="#FCE7F3", alpha=0.28, zorder=0)
-        ax.axvline(4096, color="#BE185D", linestyle="--", linewidth=1.1, zorder=1)
+        ax.set_title(title, pad=8)
+        ax.axvspan(4096, 82000, color="#FCE7F3", alpha=0.28, zorder=0)
+        ax.axvline(4096, color="#BE185D", linestyle="--", linewidth=1.2, zorder=1)
 
         for cid in codecs_order:
             pts = sorted([(r["N"], r[metric]) for r in sub if r["codec_id"] == cid and r[metric] > 0], key=lambda p: p[0])
@@ -556,89 +581,409 @@ def plot_headline_large_mt(rows: List[Dict[str, Any]], out_path: Path) -> None:
                 color=st["color"],
                 marker=st["marker"],
                 linestyle=st["ls"],
-                linewidth=st["lw"],
-                markersize=5.4,
+                linewidth=st["lw"] * 1.15,
+                markersize=6.6,
                 markeredgecolor="#FFFFFF",
-                markeredgewidth=0.5,
+                markeredgewidth=0.6,
                 zorder=st["zorder"],
             )
             handles_map[cid] = line
 
         ax.set_xscale("log", base=2)
         ax.set_yscale("log")
-        ax.set_xlim(440, 80000)
+        ax.set_xlim(440, 82000)
         ax.xaxis.set_major_formatter(FuncFormatter(fmt_n_tick))
         ax.set_xticks([512, 1024, 2048, 4096, 8192, 16384, 32768, 65536])
         ymin, ymax = ax.get_ylim()
-        ax.set_ylim(ymin, ymax * 3.4)
+        ax.set_ylim(ymin, ymax * 3.1)
         ymax_top = ax.get_ylim()[1]
+        ax.set_ylabel("Goodput (GB/s, log scale)")
 
         if idx == 0:
-            ax.set_ylabel("Goodput (GB/s, log scale)")
             ch_peak = max((r[metric] for r in sub if r["codec_id"] == "cheetah_auto"), default=0.0)
-            ax.text(500, ymax_top * 0.85, f"L3 Resident\nUp to {ch_peak:.0f} GB/s",
-                    fontsize=7.9, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
-            ax.text(4600, ymax_top * 0.85, "1–4 GiB DRAM\n4.1×–6.6× vs Leo2-GFNI",
-                    fontsize=7.9, fontweight="bold", color="#9D174D", va="top", bbox=box_kw, zorder=10)
-        elif idx == 1:
-            ax.text(500, ymax_top * 0.85, "L3 Resident\n1.3×–1.6× vs Leo2",
-                    fontsize=7.9, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
-            ax.text(4600, ymax_top * 0.85, "1–4 GiB DRAM\n4.9×–8.9× vs Leo2-GFNI\n(up to 18.7× vs Leo1)",
-                    fontsize=7.9, fontweight="bold", color="#9D174D", va="top", bbox=box_kw, zorder=10)
+            ax.text(490, ymax_top * 0.85, f"L3 Cache Resident\nUp to {ch_peak:.0f} GB/s",
+                    fontsize=9.0, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
+            ax.text(4600, ymax_top * 0.85, "1–4 GiB True DRAM\n4.1×–6.6× vs Leo2-GFNI",
+                    fontsize=9.0, fontweight="bold", color="#9D174D", va="top", bbox=box_kw, zorder=10)
         else:
-            # Explicitly highlight FAFFT+LCH's ~13.0x random decode win at N=32,896 (24,672+8,224)
-            fafft_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "cheetah_fafft"), None)
-            l2_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "leopard2_gfni"), None)
-            l1_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "leopard_v1"), None)
-            if fafft_32k and l2_32k and l2_32k > 0:
-                ratio_l2 = fafft_32k / l2_32k
-                note = f"FAFFT+LCH (24,672+8,224)\n{fafft_32k:.1f} vs {l2_32k:.2f} GB/s\n{ratio_l2:.1f}× vs Leo2-GFNI"
-                if l1_32k and l1_32k > 0:
-                    note += f" ({fafft_32k/l1_32k:.0f}× vs Leo1)"
-                ax.annotate(
-                    note,
-                    xy=(32896, fafft_32k),
-                    xytext=(4800, ymax_top * 0.72),
-                    fontsize=7.8, fontweight="bold", color="#9D174D", va="top",
-                    bbox=dict(facecolor="#FFF1F2", alpha=0.95, edgecolor="#DB2777", linewidth=1.0, pad=2.8),
-                    arrowprops=dict(arrowstyle="-|>", mutation_scale=12, color="#DB2777", lw=1.4, shrinkB=5, connectionstyle="arc3,rad=-0.12"),
-                    zorder=11,
-                )
-            ax.text(500, ymax_top * 0.85, "Tower-LCH & FAFFT\nWin Every Point",
-                    fontsize=7.9, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
-
-        ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
+            ax.text(490, ymax_top * 0.85, "L3 Cache Resident\n1.3×–1.6× vs Leo2-GFNI",
+                    fontsize=9.0, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
+            ax.text(4600, ymax_top * 0.85, "1–4 GiB True DRAM\n4.9×–8.9× vs Leo2-GFNI  •  up to 18.7× vs Leo1",
+                    fontsize=9.0, fontweight="bold", color="#9D174D", va="top", bbox=box_kw, zorder=10)
+            ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
 
     ordered_handles = [handles_map[c] for c in codecs_order if c in handles_map]
     ordered_labels = [CODEC_STYLE[c]["label"] for c in codecs_order if c in handles_map]
     fig.legend(
         ordered_handles, ordered_labels,
-        loc="lower center", ncol=4, bbox_to_anchor=(0.5, 0.01),
-        frameon=True, borderpad=0.6, handlelength=2.4,
+        loc="lower center", ncol=2, bbox_to_anchor=(0.5, 0.008),
+        frameon=True, borderpad=0.65, handlelength=2.4, columnspacing=1.4,
     )
-    fig.tight_layout(rect=[0.0, 0.125, 1.0, 0.905])
+    fig.tight_layout(rect=[0.0, 0.145, 1.0, 0.945])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
+    plt.close(fig)
+
+
+def plot_headline_large_mt_b_random_dec(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    setup_square_rcparams()
+    fig, ax = plt.subplots(1, 1, figsize=(8.6, 7.6), dpi=300)
+    fig.suptitle(
+        "Cheetah vs Leopard (v1 & v2) — 64-Core Large-Code Scaling (B)\n"
+        "Worst-Case Random Erasure Decode (N = 512..65,536, S = 64 KiB)",
+        y=0.982,
+    )
+
+    codecs_order = [
+        "cheetah_auto",
+        "cheetah_tower",
+        "cheetah_fafft",
+        "leopard2_gfni",
+        "leopard2_avx512",
+        "leopard2_avx2",
+        "leopard_v1",
+    ]
+    sub = [
+        r for r in rows
+        if r["suite"] == "scaling_a"
+        and r["threads_mode"] == "MT"
+        and r["cache_mode"] == "warm"
+        and r["shard_bytes"] == 65536
+        and r["N"] >= 512
+        and abs(r["rate"] - 0.75) < 0.03
+    ]
+    metric = "decode_random_goodput_gbs"
+    ax.set_title("Random Erasure Decode Goodput — 64 Cores, S = 64 KiB, Rate 0.75", pad=9)
+    ax.axvspan(4096, 82000, color="#FCE7F3", alpha=0.28, zorder=0)
+    ax.axvline(4096, color="#BE185D", linestyle="--", linewidth=1.3, zorder=1)
+
+    handles_map: Dict[str, Any] = {}
+    for cid in codecs_order:
+        pts = sorted([(r["N"], r[metric]) for r in sub if r["codec_id"] == cid and r[metric] > 0], key=lambda p: p[0])
+        if not pts:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        st = CODEC_STYLE[cid]
+        line, = ax.plot(
+            xs, ys,
+            label=st["label"],
+            color=st["color"],
+            marker=st["marker"],
+            linestyle=st["ls"],
+            linewidth=st["lw"] * 1.22,
+            markersize=7.2,
+            markeredgecolor="#FFFFFF",
+            markeredgewidth=0.65,
+            zorder=st["zorder"],
+        )
+        handles_map[cid] = line
+
+    ax.set_xscale("log", base=2)
+    ax.set_yscale("log")
+    ax.set_xlim(440, 82000)
+    ax.xaxis.set_major_formatter(FuncFormatter(fmt_n_tick))
+    ax.set_xticks([512, 1024, 2048, 4096, 8192, 16384, 32768, 65536])
+    ymin, ymax = ax.get_ylim()
+    ax.set_ylim(ymin, ymax * 3.1)
+    ymax_top = ax.get_ylim()[1]
+    ax.set_ylabel("Goodput (GB/s, log scale)")
+    ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
+
+    box_kw = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="#E2E8F0", linewidth=0.8, pad=3.0)
+    ax.text(490, ymax_top * 0.85, "Tower-LCH & FAFFT\nWin Every Point (L3 → DRAM)",
+            fontsize=9.3, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
+
+    fafft_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "cheetah_fafft"), None)
+    l2_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "leopard2_gfni"), None)
+    l1_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "leopard_v1"), None)
+    if fafft_32k and l2_32k and l2_32k > 0:
+        ratio_l2 = fafft_32k / l2_32k
+        note = f"FAFFT+LCH (24,672+8,224, 2 GiB)\n{fafft_32k:.1f} vs {l2_32k:.2f} GB/s\n{ratio_l2:.1f}× vs Leo2-GFNI"
+        if l1_32k and l1_32k > 0:
+            note += f"  •  {fafft_32k/l1_32k:.0f}× vs Leo1"
+        ax.annotate(
+            note,
+            xy=(32896, fafft_32k),
+            xytext=(4800, ymax_top * 0.83),
+            fontsize=9.3, fontweight="bold", color="#9D174D", va="top",
+            bbox=dict(facecolor="#FFF1F2", alpha=0.96, edgecolor="#DB2777", linewidth=1.2, pad=3.4),
+            arrowprops=dict(arrowstyle="-|>", mutation_scale=14, color="#DB2777", lw=1.7, shrinkB=6, connectionstyle="arc3,rad=-0.14"),
+            zorder=11,
+        )
+
+    ordered_handles = [handles_map[c] for c in codecs_order if c in handles_map]
+    ordered_labels = [CODEC_STYLE[c]["label"] for c in codecs_order if c in handles_map]
+    fig.legend(
+        ordered_handles, ordered_labels,
+        loc="lower center", ncol=2, bbox_to_anchor=(0.5, 0.008),
+        frameon=True, borderpad=0.65, handlelength=2.4, columnspacing=1.4,
+    )
+    fig.tight_layout(rect=[0.0, 0.165, 1.0, 0.935])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
 
 # =============================================================================
-# Headline Chart 2: 1T Single-Core Large-Code (N=512..65536)
+# Headline Large-Code (N > 256) Square Vertical A/B Pair 2: Single-Core (1T)
 # =============================================================================
 
-def plot_headline_large_1t(rows: List[Dict[str, Any]], out_path: Path) -> None:
-    _plot_scaling_1t_regime(
+def _plot_headline_large_1t_vertical(
+    rows: List[Dict[str, Any]],
+    out_path: Path,
+    *,
+    s_bytes: int,
+    s_label: str,
+    part_tag: str,
+    show_dram: bool,
+) -> None:
+    setup_square_rcparams()
+    fig, axes = plt.subplots(2, 1, figsize=(8.6, 8.8), dpi=300, sharex=True)
+    fig.suptitle(
+        f"Cheetah vs Leopard (v1 & v2) — Single-Core Large-Code Scaling ({part_tag})\n"
+        f"S = {s_label} Shards (1T, N = 512..65,536, Rate 0.75)",
+        y=0.985,
+    )
+
+    codecs_order = ["cheetah_auto", "leopard2_gfni", "leopard2_avx512", "leopard2_avx2", "leopard_v1"]
+    sub = [
+        r for r in rows
+        if r["suite"] == "scaling_a"
+        and r["threads_mode"] == "1T"
+        and r["cache_mode"] == "warm"
+        and abs(r["rate"] - 0.75) < 0.03
+        and r["shard_bytes"] == s_bytes
+        and 512 <= r["N"] <= 65536
+    ]
+
+    panel_specs = [
+        ("encode_goodput_gbs", f"Encode Goodput — S = {s_label} (1T)"),
+        ("decode_goodput_gbs", f"Erasure Decode Goodput — S = {s_label} (1T)"),
+    ]
+
+    handles_map: Dict[str, Any] = {}
+    box_kw = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="#E2E8F0", linewidth=0.8, pad=2.8)
+
+    for idx, (metric, title) in enumerate(panel_specs):
+        ax = axes[idx]
+        ax.set_title(title, pad=8)
+        if show_dram:
+            ax.axvspan(4096, 82000, color="#FCE7F3", alpha=0.26, zorder=0)
+            ax.axvline(4096, color="#BE185D", linestyle="--", linewidth=1.2, zorder=1)
+
+        for cid in codecs_order:
+            pts = sorted([(r["N"], r[metric]) for r in sub if r["codec_id"] == cid and r[metric] > 0], key=lambda p: p[0])
+            if not pts:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            st = CODEC_STYLE[cid]
+            line, = ax.plot(
+                xs, ys,
+                label=st["label"],
+                color=st["color"],
+                marker=st["marker"],
+                linestyle=st["ls"],
+                linewidth=st["lw"] * 1.15,
+                markersize=6.6,
+                markeredgecolor="#FFFFFF",
+                markeredgewidth=0.6,
+                zorder=st["zorder"],
+            )
+            handles_map[cid] = line
+
+        ax.set_xscale("log", base=2)
+        ax.set_yscale("log")
+        ax.set_xlim(440, 82000)
+        ax.xaxis.set_major_formatter(FuncFormatter(fmt_n_tick))
+        ax.set_xticks([512, 1024, 2048, 4096, 8192, 16384, 32768, 65536])
+        ymin, ymax = ax.get_ylim()
+        ax.set_ylim(ymin, ymax * 2.25)
+        ymax_top = ax.get_ylim()[1]
+        ax.set_ylabel("Goodput (GB/s, log scale)")
+
+        ch_64k = next((r[metric] for r in sub if r["N"] == 65536 and r["codec_id"] == "cheetah_auto"), None)
+        l2_64k = next((r[metric] for r in sub if r["N"] == 65536 and r["codec_id"] == "leopard2_gfni"), None)
+        l1_64k = next((r[metric] for r in sub if r["N"] == 65536 and r["codec_id"] == "leopard_v1"), None)
+        if ch_64k and l2_64k and l2_64k > 0:
+            txt = f"N = 65,536: {ch_64k:.2f} GB/s\n{ch_64k/l2_64k:.2f}× vs Leo2-GFNI"
+            if l1_64k and l1_64k > 0:
+                txt += f"  •  {ch_64k/l1_64k:.1f}× vs Leo1"
+            ax.text(
+                74000, ymax_top * 0.84, txt,
+                ha="right", va="top", fontsize=9.0, fontweight="bold",
+                color="#9A3412", bbox=box_kw, zorder=10,
+            )
+        if show_dram:
+            ax.text(
+                4550, ymin * 1.15, "True DRAM (>256 MiB)",
+                ha="left", va="bottom", fontsize=8.8, fontweight="bold",
+                color="#9D174D", zorder=9,
+            )
+        if idx == 1:
+            ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
+
+    ordered_handles = [handles_map[c] for c in codecs_order if c in handles_map]
+    ordered_labels = [CODEC_STYLE[c]["label"] for c in codecs_order if c in handles_map]
+    fig.legend(
+        ordered_handles, ordered_labels,
+        loc="lower center", ncol=2, bbox_to_anchor=(0.5, 0.008),
+        frameon=True, borderpad=0.65, handlelength=2.4, columnspacing=1.4,
+    )
+    fig.tight_layout(rect=[0.0, 0.115, 1.0, 0.945])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
+    plt.close(fig)
+
+
+def plot_headline_large_1t_a_4k(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    _plot_headline_large_1t_vertical(rows, out_path, s_bytes=4096, s_label="4 KiB", part_tag="A", show_dram=False)
+
+
+def plot_headline_large_1t_b_64k(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    _plot_headline_large_1t_vertical(rows, out_path, s_bytes=65536, s_label="64 KiB", part_tag="B", show_dram=True)
+
+
+# =============================================================================
+# Headline Large-Code (N > 256) Square Vertical A/B Pair 3: Realistic Workloads
+# =============================================================================
+
+def _plot_headline_workloads_vertical(
+    rows: List[Dict[str, Any]],
+    out_path: Path,
+    *,
+    figsize: Tuple[float, float],
+    suite_name: str,
+    tmode: str,
+    cmode: str,
+    codecs_bar: List[str],
+    suptitle: str,
+    panel_enc_title: str,
+    panel_dec_title: str,
+    tick_fontsize: float,
+    badge_fontsize: float,
+    bottom_rect: float,
+) -> None:
+    setup_square_rcparams()
+    fig, axes = plt.subplots(2, 1, figsize=figsize, dpi=300)
+    fig.suptitle(suptitle, y=0.985)
+
+    sub = [
+        r for r in rows
+        if r["suite"] == suite_name
+        and r["threads_mode"] == tmode
+        and r["cache_mode"] == cmode
+        and r["N"] > 256
+    ]
+    labels: List[str] = []
+    for r in sub:
+        if r["workload_label"] not in labels:
+            labels.append(r["workload_label"])
+
+    present_codecs = [c for c in codecs_bar if any(r["codec_id"] == c for r in sub)]
+    lookup = {(r["workload_label"], r["codec_id"]): r for r in sub}
+    tick_labels = [fmt_workload_2line(wl) for wl in labels]
+
+    legend_handles: Dict[str, Any] = {}
+    for row_i, (metric, title) in enumerate([
+        ("encode_goodput_gbs", panel_enc_title),
+        ("decode_goodput_gbs", panel_dec_title),
+    ]):
+        ax = axes[row_i]
+        ax.set_title(title, pad=8)
+        if not labels:
+            ax.text(0.5, 0.5, f"No data for {suite_name}", ha="center", va="center")
+            continue
+
+        x = np.arange(len(labels))
+        n_c = max(1, len(present_codecs))
+        width = min(0.80 / n_c, 0.16)
+
+        ymax = 0.0
+        for ci, cid in enumerate(present_codecs):
+            vals = [lookup[(wl, cid)][metric] if (wl, cid) in lookup else 0.0 for wl in labels]
+            ymax = max(ymax, max(vals) if vals else 0.0)
+            offset = (ci - (n_c - 1) / 2.0) * width
+            st = CODEC_STYLE[cid]
+            bars = ax.bar(
+                x + offset, vals, width=width * 0.90,
+                label=st["label"], color=st["color"],
+                edgecolor="#FFFFFF", linewidth=0.6, zorder=3,
+            )
+            if cid not in legend_handles:
+                legend_handles[cid] = bars[0]
+            if cid == "cheetah_auto":
+                y_pad = max(0.4, ymax * 0.018)
+                for wl, b, v in zip(labels, bars, vals):
+                    if v <= 0:
+                        continue
+                    val_txt = f"{v:.0f}" if v >= 10 else f"{v:.1f}"
+                    if (wl, "leopard2_gfni") in lookup:
+                        l2v = lookup[(wl, "leopard2_gfni")][metric]
+                        if l2v > 0 and v >= l2v * 1.02:
+                            ratio = v / l2v
+                            r_str = f"{ratio:.2f}×" if ratio < 1.15 else f"{ratio:.1f}×"
+                            val_txt = f"{val_txt}\n({r_str})"
+                    ax.text(
+                        b.get_x() + b.get_width() / 2.0, v + y_pad,
+                        val_txt,
+                        ha="center", va="bottom",
+                        fontsize=badge_fontsize, fontweight="bold",
+                        color="#9A3412", linespacing=1.08, zorder=6,
+                    )
+
+        ax.set_xticks(x)
+        ax.set_xticklabels(tick_labels, rotation=0, ha="center", fontsize=tick_fontsize)
+        ax.set_ylim(0, max(1.0, ymax * 1.28))
+        ax.set_ylabel("Goodput (GB/s)")
+
+    ordered_h = [legend_handles[c] for c in codecs_bar if c in legend_handles]
+    ordered_l = [CODEC_STYLE[c]["label"] for c in codecs_bar if c in legend_handles]
+    fig.legend(
+        ordered_h, ordered_l,
+        loc="lower center", ncol=2, bbox_to_anchor=(0.5, 0.008),
+        frameon=True, borderpad=0.65, columnspacing=1.4,
+    )
+    fig.tight_layout(rect=[0.0, bottom_rect, 1.0, 0.945])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
+    plt.close(fig)
+
+
+def plot_headline_large_workloads_a_storage(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    _plot_headline_workloads_vertical(
         rows, out_path,
-        n_min=512, n_max=65536,
-        xticks=[512, 1024, 2048, 4096, 8192, 16384, 32768, 65536],
-        xlim=(440, 80000),
-        codecs_order=["cheetah_auto", "leopard2_gfni", "leopard2_avx512", "leopard2_avx2", "leopard_v1"],
+        figsize=(8.8, 9.0),
+        suite_name="object_storage", tmode="MT", cmode="cold",
+        codecs_bar=["cheetah_auto", "leopard2_gfni", "leopard2_auto", "leopard2_avx512", "leopard2_avx2", "leopard_v1"],
         suptitle=(
-            "Cheetah vs Actual Leopard (v1 & v2) — Single-Core (1T) Large-Code Scaling (N = 512..65,536, Rate 0.75)\n"
-            "AMD Threadripper 9980X (Zen 5)  •  Cheetah (256b AVX2+GFNI) vs Leopard 2 (GFNI / AVX-512VL / AVX2) & Leopard v1"
+            "Cheetah vs Leopard (v1 & v2) — Large Production Workloads (A)\n"
+            "Object Storage / Ceph / S3 (64T, Cold DRAM >= 512 MiB Slab)"
         ),
-        show_dram_64k=True,
-        show_64k_callout=True,
+        panel_enc_title="Encode Goodput — Cold DRAM >= 512 MiB Slab (64T)",
+        panel_dec_title="Erasure Decode Goodput — Cold DRAM >= 512 MiB Slab (64T)",
+        tick_fontsize=9.8,
+        badge_fontsize=8.9,
+        bottom_rect=0.115,
+    )
+
+
+def plot_headline_large_workloads_b_archival(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    _plot_headline_workloads_vertical(
+        rows, out_path,
+        figsize=(9.2, 9.2),
+        suite_name="archival_dram", tmode="MT", cmode="warm",
+        codecs_bar=["cheetah_auto", "leopard2_gfni", "leopard2_avx512", "leopard2_avx2", "leopard_v1"],
+        suptitle=(
+            "Cheetah vs Leopard (v1 & v2) — Large Production Workloads (B)\n"
+            "Huge Archival & AI Checkpoints (64T, 1–4 GiB True DRAM, S = 64 KiB)"
+        ),
+        panel_enc_title="Encode Goodput — 1–4 GiB True DRAM (64T, S = 64 KiB)",
+        panel_dec_title="Erasure Decode Goodput — 1–4 GiB True DRAM (64T, S = 64 KiB)",
+        tick_fontsize=8.5,
+        badge_fontsize=8.5,
+        bottom_rect=0.105,
     )
 
 
@@ -663,7 +1008,7 @@ def plot_small_1t(rows: List[Dict[str, Any]], out_path: Path) -> None:
 
 
 # =============================================================================
-# Helper: Shared 2x2 Grouped-Bar Realistic Workload Plotter (Large vs Small)
+# Helper: Shared 2x2 Grouped-Bar Realistic Workload Plotter (Small-Code Suite)
 # =============================================================================
 
 def _plot_workloads_2x2(
@@ -763,26 +1108,6 @@ def _plot_workloads_2x2(
 
 
 # =============================================================================
-# Headline Chart 3: Large Realistic Production Workloads (N > 256)
-# =============================================================================
-
-def plot_headline_large_workloads(rows: List[Dict[str, Any]], out_path: Path) -> None:
-    _plot_workloads_2x2(
-        rows, out_path,
-        suites_cfg=[
-            ("object_storage", "MT", "cold", "A. Large Object Storage / Ceph / S3 (MT, Cold DRAM >= 512 MiB Slab)", 257, 100000),
-            ("archival_dram", "MT", "warm", "B. Huge Archival & AI Checkpoints (MT, 1–4 GiB True DRAM, S = 64 KiB)", 257, 100000),
-        ],
-        codecs_bar=["cheetah_auto", "leopard2_gfni", "leopard2_auto", "leopard2_avx512", "leopard2_avx2", "leopard_v1"],
-        suptitle=(
-            "Cheetah vs Actual Leopard (v1 & v2) — Large-Code Production Workloads (N > 256, 64 Cores)\n"
-            "Goodput (K·S / t_median, SI GB/s)  •  Badges Show Speedup vs Fastest Leopard 2 (256b GFNI)"
-        ),
-        show_speedup_badges=True,
-    )
-
-
-# =============================================================================
 # Small-Code Chart 2: Small Realistic Workloads (N <= 256, Packet FEC & Storage)
 # =============================================================================
 
@@ -819,9 +1144,11 @@ def generate_markdown_tables(rows: List[Dict[str, Any]], out_path: Path) -> None
     lines.append("")
     lines.append("### Headline Large-Code (`N > 256`) Benchmark Charts")
     lines.append("")
-    lines.append("![Large-Code 64-Core Scaling vs Leopard](charts/headline_large_mt_vs_leopard.png)")
-    lines.append("![Large-Code Single-Core Scaling vs Leopard](charts/headline_large_1t_vs_leopard.png)")
-    lines.append("![Large-Code Production Workloads vs Leopard](charts/headline_large_workloads_vs_leopard.png)")
+    lines.append("| Part A | Part B |")
+    lines.append("| :---: | :---: |")
+    lines.append("| ![64-Core Large-Code Encode & Burst Decode](charts/headline_large_mt_a_enc_dec.png) | ![64-Core Large-Code Random Erasure Decode](charts/headline_large_mt_b_random_dec.png) |")
+    lines.append("| ![Single-Core Large-Code Scaling S=4 KiB](charts/headline_large_1t_a_4k.png) | ![Single-Core Large-Code Scaling S=64 KiB](charts/headline_large_1t_b_64k.png) |")
+    lines.append("| ![Large Object Storage Cold-DRAM Workloads](charts/headline_large_workloads_a_storage.png) | ![Huge 1-4 GiB Archival & AI Checkpoints](charts/headline_large_workloads_b_archival.png) |")
     lines.append("")
 
     def fmt_pair(r: Optional[Dict[str, Any]]) -> str:
@@ -1145,17 +1472,23 @@ def run_self_test() -> None:
             w.writerows(mock_rows)
 
         loaded = load_csv_rows(csv_p)
-        plot_headline_large_mt(loaded, tdir / "h_mt.png")
-        plot_headline_large_1t(loaded, tdir / "h_1t.png")
-        plot_headline_large_workloads(loaded, tdir / "h_wl.png")
+        plot_headline_large_mt_a_enc_dec(loaded, tdir / "h_mt_a.png")
+        plot_headline_large_mt_b_random_dec(loaded, tdir / "h_mt_b.png")
+        plot_headline_large_1t_a_4k(loaded, tdir / "h_1t_a.png")
+        plot_headline_large_1t_b_64k(loaded, tdir / "h_1t_b.png")
+        plot_headline_large_workloads_a_storage(loaded, tdir / "h_wl_a.png")
+        plot_headline_large_workloads_b_archival(loaded, tdir / "h_wl_b.png")
         plot_small_1t(loaded, tdir / "s_1t.png")
         plot_small_workloads(loaded, tdir / "s_wl.png")
         plot_fafft_architecture(tdir / "arch.png")
         generate_markdown_tables(loaded, tdir / "tables.md")
-        for fn in ("h_mt.png", "h_1t.png", "h_wl.png", "s_1t.png", "s_wl.png", "arch.png", "tables.md"):
+        for fn in (
+            "h_mt_a.png", "h_mt_b.png", "h_1t_a.png", "h_1t_b.png",
+            "h_wl_a.png", "h_wl_b.png", "s_1t.png", "s_wl.png", "arch.png", "tables.md",
+        ):
             p = tdir / fn
             assert p.exists() and p.stat().st_size > 1000, f"Missing or tiny output: {p}"
-    print("[self-test] plot_benchmarks.py PASSED (all 6 split charts + benchmark_tables.md).")
+    print("[self-test] plot_benchmarks.py PASSED (all 9 charts + benchmark_tables.md).")
 
 
 def main() -> int:
@@ -1186,13 +1519,16 @@ def main() -> int:
         print(f"ERROR: CSV file has no data rows: {args.csv}", file=sys.stderr)
         return 1
 
-    plot_headline_large_mt(rows, args.out_charts / "headline_large_mt_vs_leopard.png")
-    plot_headline_large_1t(rows, args.out_charts / "headline_large_1t_vs_leopard.png")
-    plot_headline_large_workloads(rows, args.out_charts / "headline_large_workloads_vs_leopard.png")
+    plot_headline_large_mt_a_enc_dec(rows, args.out_charts / "headline_large_mt_a_enc_dec.png")
+    plot_headline_large_mt_b_random_dec(rows, args.out_charts / "headline_large_mt_b_random_dec.png")
+    plot_headline_large_1t_a_4k(rows, args.out_charts / "headline_large_1t_a_4k.png")
+    plot_headline_large_1t_b_64k(rows, args.out_charts / "headline_large_1t_b_64k.png")
+    plot_headline_large_workloads_a_storage(rows, args.out_charts / "headline_large_workloads_a_storage.png")
+    plot_headline_large_workloads_b_archival(rows, args.out_charts / "headline_large_workloads_b_archival.png")
     plot_small_1t(rows, args.out_charts / "small_1t_vs_leopard.png")
     plot_small_workloads(rows, args.out_charts / "small_workloads_vs_leopard.png")
     generate_markdown_tables(rows, args.out_tables)
-    print(f"Generated 6 charts in {args.out_charts} and tables in {args.out_tables} from {len(rows)} rows.")
+    print(f"Generated 9 charts in {args.out_charts} and tables in {args.out_tables} from {len(rows)} rows.")
     return 0
 
 
