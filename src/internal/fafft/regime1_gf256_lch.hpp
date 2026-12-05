@@ -1,0 +1,104 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "fafft/codec_api.hpp"
+#include "fafft/gf256.hpp"
+
+namespace fafft {
+
+// ============================================================================
+// Regime 1 (N = 1..256): Native GF(2^8) (0x11B) Pruned/Truncated LCH-AFFT
+//
+// Features:
+//   - Base field GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x + 1) (0x11B),
+//     matching x86 VEX GFNI vgf2p8mulb / vgf2p8affineqb bit-for-bit.
+//   - Arbitrary non-power-of-two N <= 256 and K (1 <= K <= N <= 256) with
+//     full 3-profile systematic RS (`HighRate` / `M == 1` RAID-5 fastpath /
+//     `LowRate` / `MidRateFull`, including `(256, 150, 106)`).
+//   - Canonical Cantor-8 default basis (all 4 stage pairs F_4-decoupled,
+//     all_unit_deriv == true) AND arbitrary ordered F_2/F_4 basis (v_0..v_7),
+//     arbitrary affine_shift gamma in GF(2^8), and optional invertible
+//     GL_8(F_2) ingress/egress vgf2p8affineqb conjugation.
+//   - Spill-free VEX AVX2 + GFNI kernels (strictly ymm0..ymm15, zero EVEX,
+//     zero inner-loop YMM stack spills):
+//     * Radix-2 (specialized tw==0, tw==1, general; unroll {1,2,4}; prefetch)
+//     * 2-stage fused Cantor Radix-4 (specialized tw02==0 vs general)
+//     * Stage-Decoupled Depth-1 F_4 Radix-4 (hoisted twiddles + odd-alignment peel)
+//     * 3-stage fused spill-free Radix-8 (3 stages in 1 memory pass!)
+//   - L1d recursive sub-FFT fusion, chunk_bytes, NT stores, cached topology,
+//     zero-allocation encode()/decode() via CodecWorkspace metadata prefix,
+//     and workspace-adaptive 1..128T PinnedThreadPool dispatch
+//     (SingleThread, ShardChunkParallel, ButterflyParallel, Hybrid2DCCD).
+// ============================================================================
+
+enum class Regime1Profile : uint8_t {
+    Auto = 0,
+    HighRate = 1,
+    LowRate = 2,
+    MidRateFull = 3
+};
+
+// Build a canonical Cantor-8 ScheduleConfig for Regime 1 (N = 1..256, GF(2^8)).
+ScheduleConfig make_default_regime1_config(
+    uint32_t N,
+    uint32_t K,
+    StageRadix primary_radix = StageRadix::Radix8,
+    ParallelStrategy strategy = ParallelStrategy::ShardChunkParallel,
+    uint32_t num_threads = 1,
+    uint32_t chunk_bytes = 4096);
+
+class Regime1GF256LCH final : public IErasureCodec {
+public:
+    explicit Regime1GF256LCH(const ScheduleConfig& config,
+                             bool use_nt_stores = false,
+                             Regime1Profile force_profile = Regime1Profile::Auto);
+    ~Regime1GF256LCH() override;
+
+    Regime1GF256LCH(const Regime1GF256LCH&) = delete;
+    Regime1GF256LCH& operator=(const Regime1GF256LCH&) = delete;
+
+    const char* name() const noexcept override { return "Regime1_LCH_GF256"; }
+    CodecFamily family() const noexcept override { return CodecFamily::Regime1_LCH_GF256; }
+    const ScheduleConfig& config() const noexcept override { return cfg_; }
+
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override;
+
+    CodecStatus encode(const uint8_t* const* data_shards,
+                       uint8_t* const* parity_shards,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr) const override;
+
+    CodecStatus decode(uint8_t* const* shards,
+                       const uint8_t* erased_mask,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr,
+                       DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    // Evaluation points ordered [data_0..data_{K-1}, parity_0..parity_{M-1}] in GF(2^8).
+    // When is_unshortened() is true and gl8_conjugation == identity, encode()/decode() match
+    // ReferenceRSCodecGF256(N, K, systematic_eval_points()) bit-for-bit!
+    std::vector<uint8_t> systematic_eval_points() const;
+
+    Regime1Profile profile() const noexcept;
+    bool is_unshortened() const noexcept;
+    uint32_t parent_size() const noexcept;
+    uint32_t block_size() const noexcept;
+    uint32_t f4_pair_mask() const noexcept;
+    bool use_nt_stores() const noexcept;
+
+private:
+    struct Impl;
+    ScheduleConfig cfg_{};
+    std::unique_ptr<Impl> impl_;
+};
+
+// Factory hook matching src/optimizer/level2_systems_hc.cpp (`make_regime1_codec(sc)`).
+std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config);
+
+}  // namespace fafft

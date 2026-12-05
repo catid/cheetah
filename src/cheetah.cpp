@@ -1,0 +1,1064 @@
+/*
+    Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+    BSD-3-Clause License — see License.md.
+
+    Cheetah-RS C API Implementation:
+      - Native AVX2+GFNI optimal dispatch (zero third-party dependencies)
+      - Zero-allocation reusable CheetahPlan execution
+      - Thread-safe concurrent calls on const CheetahPlan*
+      - Thread-safe LRU plan cache for one-shot cheetah_encode / cheetah_decode
+*/
+
+#include "cheetah.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <unordered_map>
+
+#include "fafft/codec_api.hpp"
+#include "fafft/regime0_direct.hpp"
+#include "fafft/regime1_gf256_lch.hpp"
+#include "fafft/regime2a_frobenius_ars.hpp"
+#include "fafft/regime2b_tower_lch.hpp"
+#include "fafft/topology.hpp"
+#include "optimal_rs_dispatch.hpp"
+
+namespace cheetah_internal {
+bool is_initialized_ok() noexcept;
+}  // namespace cheetah_internal
+
+namespace {
+
+using namespace fafft;
+
+inline constexpr size_t align64(size_t n) noexcept {
+    return (n + 63u) & ~size_t(63u);
+}
+
+inline bool is_aligned64(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & uintptr_t(63u)) == 0u;
+}
+
+inline size_t decode_staging_prefix_bytes(uint32_t N) noexcept {
+    return align64(static_cast<size_t>(N) * sizeof(uint8_t*)) +
+           align64(static_cast<size_t>(N) * sizeof(uint8_t));
+}
+
+inline uint32_t next_pow2_u32(uint32_t v) noexcept {
+    if (v <= 1u) return 1u;
+    uint32_t p = 1u;
+    while (p < v && p < (1u << 31u)) p <<= 1u;
+    return p;
+}
+
+const HardwareTopology& cached_topology() {
+    static const HardwareTopology topo = discover_topology();
+    return topo;
+}
+
+// Non-owning RAII view over caller-supplied workspace bytes.
+// Clears ws.storage.ptr BEFORE CodecWorkspace's AlignedBuffer destructor runs,
+// guaranteeing caller memory is NEVER freed or unmapped even on exceptions.
+struct NonOwningWorkspaceView {
+    CodecWorkspace ws{};
+
+    NonOwningWorkspaceView(uint8_t* ptr, size_t bytes) noexcept {
+        ws.storage.ptr = ptr;
+        ws.storage.size = bytes;
+        ws.storage.capacity = bytes;
+        ws.storage.raw_mapping = nullptr;
+        ws.storage.raw_mapping_bytes = 0u;
+        ws.storage.mmap_backed = false;
+        ws.storage.hugepage_advised = false;
+    }
+
+    ~NonOwningWorkspaceView() noexcept {
+        ws.storage.ptr = nullptr;
+        ws.storage.size = 0u;
+        ws.storage.capacity = 0u;
+    }
+
+    NonOwningWorkspaceView(const NonOwningWorkspaceView&) = delete;
+    NonOwningWorkspaceView& operator=(const NonOwningWorkspaceView&) = delete;
+};
+
+inline bool is_native_cheetah_family(CodecFamily f) noexcept {
+    switch (f) {
+        case CodecFamily::Regime0_AffineGFNI:
+        case CodecFamily::Regime1_LCH_GF256:
+        case CodecFamily::Regime2A_FrobeniusARS:
+        case CodecFamily::Regime2A_FrobeniusDeg4:
+        case CodecFamily::Regime2B_TowerLCH:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline CheetahEngine family_to_engine(CodecFamily f, uint8_t variant_tag) noexcept {
+    switch (f) {
+        case CodecFamily::Regime0_AffineGFNI:
+            return CHEETAH_ENGINE_DIRECT;
+        case CodecFamily::Regime1_LCH_GF256:
+            return CHEETAH_ENGINE_GF256_LCH;
+        case CodecFamily::Regime2B_TowerLCH:
+            return CHEETAH_ENGINE_TOWER_LCH;
+        case CodecFamily::Regime2A_FrobeniusARS:
+            return (variant_tag == kRegime2AVariant3A_Direct)
+                       ? CHEETAH_ENGINE_FAFFT_DIRECT
+                       : CHEETAH_ENGINE_FAFFT;
+        case CodecFamily::Regime2A_FrobeniusDeg4:
+            return CHEETAH_ENGINE_FAFFT_DEG4;
+        default:
+            return CHEETAH_ENGINE_AUTO;
+    }
+}
+
+inline CheetahResult map_codec_status(CodecStatus st) noexcept {
+    switch (st) {
+        case CodecStatus::Ok:                return CHEETAH_SUCCESS;
+        case CodecStatus::InvalidArguments:  return CHEETAH_INVALID_ARGUMENT;
+        case CodecStatus::TooManyErasures:   return CHEETAH_NEED_MORE_DATA;
+        case CodecStatus::UnalignedBuffer:   return CHEETAH_BAD_ALIGNMENT;
+        case CodecStatus::WorkspaceTooSmall: return CHEETAH_WORKSPACE_TOO_SMALL;
+        case CodecStatus::UnsupportedConfig: return CHEETAH_UNSUPPORTED;
+        case CodecStatus::InternalError:     return CHEETAH_INTERNAL_ERROR;
+    }
+    return CHEETAH_INTERNAL_ERROR;
+}
+
+// Silicon-tuned optimal selection strictly over Cheetah's native zero-dependency families.
+__attribute__((noinline, optimize("no-tree-vectorize")))
+dispatch::DispatchSelection select_native_dispatch(uint32_t N,
+                                                   uint32_t K,
+                                                   size_t shard_bytes,
+                                                   uint32_t max_threads) noexcept {
+    const uint32_t tcap = (max_threads == 0u) ? 1u : max_threads;
+    auto finalize_threads = [&](dispatch::DispatchSelection& sel) noexcept {
+        if (sel.schedule.num_threads > tcap) {
+            sel.schedule.num_threads = tcap;
+            sel.schedule.use_smt = (tcap > 64u);
+            if (tcap <= 64u &&
+                (sel.pinning_policy == PinningPolicy::SmtPackedByCcd ||
+                 sel.pinning_policy == PinningPolicy::SmtSpreadAcrossCcds)) {
+                sel.pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds;
+            }
+        }
+        if (sel.schedule.num_threads <= 1u) {
+            sel.schedule.num_threads = 1u;
+            sel.schedule.parallel_strategy = ParallelStrategy::SingleThread;
+            sel.schedule.use_smt = false;
+            sel.pinning_policy = PinningPolicy::PhysicalPackedByCcd;
+        }
+    };
+
+    // 1. Exact native match in kOptimalDispatchTable.
+    const dispatch::OptimalDispatchEntry* exact = nullptr;
+    for (const auto& e : dispatch::kOptimalDispatchTable) {
+        if (!is_native_cheetah_family(e.family)) continue;
+        if (e.N != N || e.K != K || static_cast<size_t>(e.shard_bytes) != shard_bytes) continue;
+        if (tcap <= 1u) {
+            if (e.schedule.num_threads > 1u) continue;
+        } else if (!e.is_overall_best && e.schedule.num_threads > tcap) {
+            continue;
+        }
+        if (!exact || e.combined_score > exact->combined_score) {
+            exact = &e;
+        }
+    }
+    if (exact) {
+        dispatch::DispatchSelection sel{
+            .schedule = exact->schedule,
+            .pinning_policy = exact->pinning_policy,
+            .variant_tag = exact->variant_tag,
+            .basis_rank = exact->basis_rank,
+            .exact_match = true
+        };
+        finalize_threads(sel);
+        return sel;
+    }
+
+    // 2. Domain-safe nearest-neighbor log-space match strictly over native families.
+    const uint32_t M = N - K;
+    const double log_n = dispatch::detail::approx_log2(static_cast<double>(N));
+    const double log_m = dispatch::detail::approx_log2(static_cast<double>(M) + 1.0);
+    const double rate = static_cast<double>(K) / static_cast<double>(N);
+    const double log_s = dispatch::detail::approx_log2(
+        static_cast<double>(shard_bytes > 0u ? shard_bytes : 64u));
+
+    const dispatch::OptimalDispatchEntry* best = nullptr;
+    double best_dist = 1e30;
+    for (int pass = 0; pass < 2 && !best; ++pass) {
+        for (const auto& e : dispatch::kOptimalDispatchTable) {
+            if (!is_native_cheetah_family(e.family)) continue;
+            if (tcap <= 1u) {
+                if (e.schedule.num_threads > 1u) continue;
+            } else if (pass == 0 && !e.is_overall_best) {
+                continue;
+            }
+            if (!dispatch::detail::is_entry_domain_valid(e, N, K)) continue;
+            const double e_log_n = dispatch::detail::approx_log2(static_cast<double>(e.N));
+            const double e_log_m = dispatch::detail::approx_log2(static_cast<double>(e.M) + 1.0);
+            const double e_rate = static_cast<double>(e.K) / static_cast<double>(e.N);
+            const double e_log_s = dispatch::detail::approx_log2(static_cast<double>(e.shard_bytes));
+            const double dist = 2.0 * dispatch::detail::abs_d(log_n - e_log_n) +
+                                1.5 * dispatch::detail::abs_d(log_m - e_log_m) +
+                                4.0 * dispatch::detail::abs_d(rate - e_rate) +
+                                0.5 * dispatch::detail::abs_d(log_s - e_log_s);
+            if (!best || dist < best_dist - 1e-9 ||
+                (dispatch::detail::abs_d(dist - best_dist) <= 1e-9 &&
+                 e.combined_score > best->combined_score)) {
+                best = &e;
+                best_dist = dist;
+            }
+        }
+    }
+
+    if (!best) {
+        return dispatch::detail::analytic_fallback(N, K, shard_bytes, tcap);
+    }
+
+    dispatch::DispatchSelection sel{
+        .schedule = best->schedule,
+        .pinning_policy = best->pinning_policy,
+        .variant_tag = best->variant_tag,
+        .basis_rank = best->basis_rank,
+        .exact_match = false
+    };
+    sel.schedule.N = N;
+    sel.schedule.K = K;
+    sel.schedule.M = M;
+    if (sel.schedule.family != CodecFamily::Regime0_AffineGFNI) {
+        uint8_t log2_n = 0u;
+        uint32_t p = 1u;
+        while (p < N && log2_n < 16u) { p <<= 1u; ++log2_n; }
+        const StageRadix r0 = (best->schedule.num_stages > 0u)
+                                  ? best->schedule.stage_radices[0]
+                                  : StageRadix::Radix4_Cantor;
+        sel.schedule.num_stages = log2_n;
+        for (uint8_t s = 0; s < log2_n; ++s) sel.schedule.stage_radices[s] = r0;
+    }
+    sel.schedule.chunk_bytes = dispatch::detail::clamp_chunk_64(sel.schedule.chunk_bytes, shard_bytes);
+    finalize_threads(sel);
+    if (sel.schedule.family == CodecFamily::Regime2A_FrobeniusARS) {
+        sel.schedule.basis.num_hasse_points =
+            (N > 32640u) ? static_cast<uint16_t>(N - 32640u) : uint16_t{0};
+    }
+    return sel;
+}
+
+inline CheetahResult validate_options(const CheetahOptions* opts, CheetahOptions& out) noexcept {
+    if (!opts) {
+        out = cheetah_options_default();
+        return CHEETAH_SUCCESS;
+    }
+    if (opts->struct_size != sizeof(CheetahOptions)) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    if (opts->flags != 0u) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    switch (opts->engine) {
+        case CHEETAH_ENGINE_AUTO:
+        case CHEETAH_ENGINE_DIRECT:
+        case CHEETAH_ENGINE_GF256_LCH:
+        case CHEETAH_ENGINE_TOWER_LCH:
+        case CHEETAH_ENGINE_FAFFT:
+        case CHEETAH_ENGINE_FAFFT_DIRECT:
+        case CHEETAH_ENGINE_FAFFT_DEG4:
+            break;
+        default:
+            return CHEETAH_INVALID_ARGUMENT;
+    }
+    out = *opts;
+    return CHEETAH_SUCCESS;
+}
+
+inline CheetahResult validate_counts(uint32_t K, uint32_t R) noexcept {
+    if (K == 0u) {
+        return CHEETAH_INVALID_COUNTS;
+    }
+    const uint64_t total = static_cast<uint64_t>(K) + static_cast<uint64_t>(R);
+    if (total == 0u || total > CHEETAH_MAX_SHARDS) {
+        return CHEETAH_INVALID_COUNTS;
+    }
+    return CHEETAH_SUCCESS;
+}
+
+inline CheetahResult validate_buffer_size(size_t buffer_bytes) noexcept {
+    if (buffer_bytes == 0u || (buffer_bytes & size_t(CHEETAH_GRANULARITY - 1u)) != 0u) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    return CHEETAH_SUCCESS;
+}
+
+}  // namespace
+
+// ============================================================================
+// CheetahPlan Internal Representation
+// ============================================================================
+
+struct CheetahPlan {
+    uint32_t original_count = 0u;
+    uint32_t recovery_count = 0u;
+    uint32_t total_count = 0u;
+    uint32_t num_threads = 1u;
+    CheetahEngine resolved_engine = CHEETAH_ENGINE_DIRECT;
+    std::unique_ptr<IErasureCodec> codec;          // nullptr only when recovery_count == 0
+    mutable std::mutex pool_mutex;                 // Guards pool across concurrent calls on const plan
+    std::unique_ptr<PinnedThreadPool> pool;        // nullptr when num_threads == 1
+};
+
+namespace {
+
+CheetahResult build_plan_internal(uint32_t K,
+                                  uint32_t R,
+                                  size_t hint_buffer_bytes,
+                                  const CheetahOptions& opts,
+                                  std::unique_ptr<CheetahPlan>& out_plan,
+                                  bool create_pool = true) {
+    const uint32_t N = K + R;
+
+    // Validate engine domain before constructing anything.
+    if (opts.engine == CHEETAH_ENGINE_GF256_LCH && N > 256u) {
+        return CHEETAH_UNSUPPORTED;
+    }
+    if (opts.engine == CHEETAH_ENGINE_FAFFT ||
+        opts.engine == CHEETAH_ENGINE_FAFFT_DIRECT ||
+        opts.engine == CHEETAH_ENGINE_FAFFT_DEG4) {
+        if (R == 0u || N < 2u) {
+            return CHEETAH_UNSUPPORTED;
+        }
+        if (opts.engine == CHEETAH_ENGINE_FAFFT_DIRECT && N > 32896u) {
+            return CHEETAH_UNSUPPORTED;
+        }
+    }
+
+    auto plan = std::make_unique<CheetahPlan>();
+    plan->original_count = K;
+    plan->recovery_count = R;
+    plan->total_count = N;
+
+    // Fastpath: recovery_count == 0 requires no parity engine or thread pool.
+    if (R == 0u) {
+        plan->num_threads = 1u;
+        if (opts.engine == CHEETAH_ENGINE_AUTO) {
+            plan->resolved_engine = (N <= 256u) ? CHEETAH_ENGINE_DIRECT : CHEETAH_ENGINE_TOWER_LCH;
+        } else {
+            plan->resolved_engine = opts.engine;
+        }
+        out_plan = std::move(plan);
+        return CHEETAH_SUCCESS;
+    }
+
+    const HardwareTopology& topo = cached_topology();
+    const uint32_t hw_cpus = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_logical_cpus));
+
+    // Determine thread cap for dispatch lookup.
+    const uint32_t dispatch_tcap = (opts.num_threads == 0u)
+                                       ? hw_cpus
+                                       : std::min<uint32_t>(opts.num_threads, hw_cpus);
+    const size_t safe_hint = (hint_buffer_bytes == 0u) ? size_t(4096u) : hint_buffer_bytes;
+
+    ScheduleConfig sc{};
+    PinningPolicy pinning = PinningPolicy::PhysicalPackedByCcd;
+    uint8_t variant_tag = 0u;
+
+    if (opts.engine == CHEETAH_ENGINE_AUTO) {
+        const dispatch::DispatchSelection sel =
+            select_native_dispatch(N, K, safe_hint, dispatch_tcap);
+        sc = sel.schedule;
+        pinning = sel.pinning_policy;
+        variant_tag = sel.variant_tag;
+
+        if (opts.num_threads > 1u) {
+            sc.num_threads = std::min<uint32_t>(opts.num_threads, hw_cpus);
+            if (sc.num_threads > 1u && sc.parallel_strategy == ParallelStrategy::SingleThread) {
+                sc.parallel_strategy = ParallelStrategy::ShardChunkParallel;
+            }
+            sc.use_smt = (sc.num_threads > static_cast<uint32_t>(topo.num_physical_cores));
+            pinning = sc.use_smt ? PinningPolicy::SmtPackedByCcd
+                                 : PinningPolicy::PhysicalSpreadAcrossCcds;
+        } else if (opts.num_threads == 1u) {
+            sc.num_threads = 1u;
+            sc.parallel_strategy = ParallelStrategy::SingleThread;
+            sc.use_smt = false;
+            pinning = PinningPolicy::PhysicalPackedByCcd;
+        }
+    } else {
+        const uint32_t eff_threads =
+            (opts.num_threads == 0u)
+                ? std::min<uint32_t>(
+                      hw_cpus,
+                      select_native_dispatch(N, K, safe_hint, hw_cpus).schedule.num_threads)
+                : std::min<uint32_t>(opts.num_threads, hw_cpus);
+        const ParallelStrategy strat = (eff_threads <= 1u)
+                                           ? ParallelStrategy::SingleThread
+                                           : ParallelStrategy::ShardChunkParallel;
+        const uint32_t cb = dispatch::detail::clamp_chunk_64(4096u, safe_hint);
+        pinning = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores))
+                      ? PinningPolicy::SmtPackedByCcd
+                      : PinningPolicy::PhysicalSpreadAcrossCcds;
+
+        switch (opts.engine) {
+            case CHEETAH_ENGINE_DIRECT:
+                sc.family = CodecFamily::Regime0_AffineGFNI;
+                sc.N = N;
+                sc.K = K;
+                sc.M = R;
+                sc.symbol_bits = (N <= 256u) ? 8u : 16u;
+                sc.chunk_bytes = cb;
+                sc.num_threads = eff_threads;
+                sc.parallel_strategy = strat;
+                sc.use_planar_layout = true;
+                break;
+
+            case CHEETAH_ENGINE_GF256_LCH:
+                sc = make_default_regime1_config(N, K, StageRadix::Radix8, strat, eff_threads, cb);
+                break;
+
+            case CHEETAH_ENGINE_TOWER_LCH:
+                sc = make_default_regime2b_config(
+                    N, K, kDefaultTowerAlpha, true, StageRadix::Radix8, strat, eff_threads, cb);
+                break;
+
+            case CHEETAH_ENGINE_FAFFT:
+                if (N <= 32896u) {
+                    sc.family = CodecFamily::Regime2A_FrobeniusARS;
+                    sc.symbol_bits = 16u;
+                    sc.basis.field_bits = 16u;
+                    sc.basis.frobenius_degree = 2u;
+                    sc.basis.tower_alpha = kDefaultTowerAlpha;
+                    sc.basis.num_hasse_points =
+                        (N > 32640u) ? static_cast<uint16_t>(N - 32640u) : uint16_t{0};
+                    variant_tag = kRegime2AVariant3B_Rem;
+                } else {
+                    sc.family = CodecFamily::Regime2A_FrobeniusDeg4;
+                    sc.symbol_bits = 32u;
+                    sc.basis.field_bits = 32u;
+                    sc.basis.frobenius_degree = 4u;
+                    sc.basis.tower_alpha = kDefaultTowerAlpha;
+                    variant_tag = kRegime2AVariant4B_Rem;
+                }
+                sc.N = N;
+                sc.K = K;
+                sc.M = R;
+                sc.chunk_bytes = cb;
+                sc.num_threads = eff_threads;
+                sc.parallel_strategy = strat;
+                sc.use_planar_layout = true;
+                break;
+
+            case CHEETAH_ENGINE_FAFFT_DIRECT:
+                sc.family = CodecFamily::Regime2A_FrobeniusARS;
+                sc.N = N;
+                sc.K = K;
+                sc.M = R;
+                sc.symbol_bits = 16u;
+                sc.chunk_bytes = cb;
+                sc.num_threads = eff_threads;
+                sc.parallel_strategy = strat;
+                sc.use_planar_layout = true;
+                sc.basis.field_bits = 16u;
+                sc.basis.frobenius_degree = 2u;
+                sc.basis.tower_alpha = kDefaultTowerAlpha;
+                sc.basis.num_hasse_points =
+                    (N > 32640u) ? static_cast<uint16_t>(N - 32640u) : uint16_t{0};
+                variant_tag = kRegime2AVariant3A_Direct;
+                break;
+
+            case CHEETAH_ENGINE_FAFFT_DEG4:
+                sc.family = CodecFamily::Regime2A_FrobeniusDeg4;
+                sc.N = N;
+                sc.K = K;
+                sc.M = R;
+                sc.symbol_bits = 32u;
+                sc.chunk_bytes = cb;
+                sc.num_threads = eff_threads;
+                sc.parallel_strategy = strat;
+                sc.use_planar_layout = true;
+                sc.basis.field_bits = 32u;
+                sc.basis.frobenius_degree = 4u;
+                sc.basis.tower_alpha = kDefaultTowerAlpha;
+                variant_tag = kRegime2AVariant4B_Rem;
+                break;
+
+            default:
+                return CHEETAH_INVALID_ARGUMENT;
+        }
+    }
+
+    // Normalize invariants before instantiation.
+    sc.N = N;
+    sc.K = K;
+    sc.M = R;
+    sc.num_threads = std::max<uint32_t>(1u, std::min<uint32_t>(sc.num_threads, hw_cpus));
+    sc.chunk_bytes = dispatch::detail::clamp_chunk_64(sc.chunk_bytes, safe_hint);
+
+    try {
+        switch (sc.family) {
+            case CodecFamily::Regime0_AffineGFNI:
+                if (N <= 256u) {
+                    plan->codec = std::make_unique<Regime0DirectGF256>(N, K, sc.chunk_bytes);
+                } else {
+                    plan->codec = std::make_unique<Regime0DirectGF65536>(
+                        N, K, kDefaultTowerAlpha, sc.use_planar_layout, sc.chunk_bytes);
+                }
+                break;
+
+            case CodecFamily::Regime1_LCH_GF256:
+                plan->codec = make_regime1_codec(sc);
+                break;
+
+            case CodecFamily::Regime2B_TowerLCH:
+                plan->codec = make_regime2b_codec(sc);
+                break;
+
+            case CodecFamily::Regime2A_FrobeniusARS:
+                if (variant_tag != kRegime2AVariant3A_Direct &&
+                    variant_tag != kRegime2AVariant3B_Rem &&
+                    variant_tag != kRegime2AVariant3B_Eval) {
+                    variant_tag = kRegime2AVariant3B_Rem;
+                }
+                plan->codec = make_regime2a_codec(sc, variant_tag);
+                break;
+
+            case CodecFamily::Regime2A_FrobeniusDeg4:
+                if (variant_tag != kRegime2AVariant4B_Rem &&
+                    variant_tag != kRegime2AVariant4B_Eval) {
+                    variant_tag = kRegime2AVariant4B_Rem;
+                }
+                plan->codec = make_regime2a_codec(sc, variant_tag);
+                break;
+
+            default:
+                return CHEETAH_INTERNAL_ERROR;
+        }
+
+        plan->num_threads = sc.num_threads;
+        plan->resolved_engine = family_to_engine(sc.family, variant_tag);
+        if (create_pool && plan->num_threads > 1u) {
+            // Never alter the calling application thread's CPU affinity (pin_caller_thread = false).
+            plan->pool = std::make_unique<PinnedThreadPool>(
+                static_cast<int>(plan->num_threads), pinning, &topo, /*pin_caller_thread=*/false);
+        }
+    } catch (const std::bad_alloc&) {
+        return CHEETAH_OUT_OF_MEMORY;
+    } catch (const std::invalid_argument&) {
+        return CHEETAH_UNSUPPORTED;
+    } catch (...) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+
+    out_plan = std::move(plan);
+    return CHEETAH_SUCCESS;
+}
+
+// ============================================================================
+// Bounded Thread-Safe LRU Cache for One-Shot API (cheetah_encode / decode)
+// ============================================================================
+
+struct OneShotKey {
+    uint32_t K;
+    uint32_t R;
+    size_t buffer_bytes;
+    CheetahEngine engine;
+    uint32_t num_threads;
+
+    bool operator==(const OneShotKey& o) const noexcept {
+        return K == o.K && R == o.R && buffer_bytes == o.buffer_bytes &&
+               engine == o.engine && num_threads == o.num_threads;
+    }
+};
+
+struct OneShotKeyHash {
+    size_t operator()(const OneShotKey& k) const noexcept {
+        size_t h = static_cast<size_t>(k.K) * 11400714819323198485ULL;
+        h ^= static_cast<size_t>(k.R) * 14029467366897019727ULL + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+        h ^= k.buffer_bytes + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+        h ^= static_cast<size_t>(k.engine) * 2654435761ULL;
+        h ^= static_cast<size_t>(k.num_threads) * 40503ULL;
+        return h;
+    }
+};
+
+class OneShotPlanCache {
+public:
+    static constexpr size_t kMaxEntries = 32u;
+
+    CheetahResult get_or_create(uint32_t K,
+                                uint32_t R,
+                                size_t buffer_bytes,
+                                const CheetahOptions& opts,
+                                std::shared_ptr<const CheetahPlan>& out) {
+        const OneShotKey key{K, R, buffer_bytes, opts.engine, opts.num_threads};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = map_.find(key);
+            if (it != map_.end()) {
+                lru_.splice(lru_.begin(), lru_, it->second);
+                out = it->second->second;
+                return CHEETAH_SUCCESS;
+            }
+        }
+
+        // Build outside the cache lock so slow plan construction never blocks other threads.
+        std::unique_ptr<CheetahPlan> fresh;
+        const CheetahResult rc = build_plan_internal(K, R, buffer_bytes, opts, fresh);
+        if (rc != CHEETAH_SUCCESS) {
+            return rc;
+        }
+        std::shared_ptr<const CheetahPlan> shared(fresh.release());
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = map_.find(key);
+            if (it != map_.end()) {
+                lru_.splice(lru_.begin(), lru_, it->second);
+                out = it->second->second;
+                return CHEETAH_SUCCESS;
+            }
+            if (lru_.size() >= kMaxEntries) {
+                const OneShotKey& victim = lru_.back().first;
+                map_.erase(victim);
+                lru_.pop_back();
+            }
+            lru_.emplace_front(key, shared);
+            map_.emplace(key, lru_.begin());
+            out = std::move(shared);
+        }
+        return CHEETAH_SUCCESS;
+    }
+
+private:
+    using ListType = std::list<std::pair<OneShotKey, std::shared_ptr<const CheetahPlan>>>;
+    std::mutex mu_;
+    ListType lru_;
+    std::unordered_map<OneShotKey, ListType::iterator, OneShotKeyHash> map_;
+};
+
+OneShotPlanCache& oneshot_cache() {
+    static OneShotPlanCache cache;
+    return cache;
+}
+
+// Keep hot-path validation/staging scalar so GCC never emits auto-vectorized YMM spills.
+__attribute__((noinline, optimize("no-tree-vectorize")))
+CheetahResult validate_encode_ptrs(uint32_t K,
+                                   uint32_t R,
+                                   const void* const* original_data,
+                                   void* const* recovery_data) noexcept {
+    if (!original_data || (R > 0u && !recovery_data)) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (!original_data[i]) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_aligned64(original_data[i])) return CHEETAH_BAD_ALIGNMENT;
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (!recovery_data[r]) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_aligned64(recovery_data[r])) return CHEETAH_BAD_ALIGNMENT;
+    }
+    return CHEETAH_SUCCESS;
+}
+
+__attribute__((noinline, optimize("no-tree-vectorize")))
+CheetahResult stage_decode_ptrs(uint32_t K,
+                                uint32_t R,
+                                const void* const* original_data,
+                                const void* const* recovery_data,
+                                void* const* recovered_original,
+                                void* const* recovered_recovery,
+                                bool recover_all,
+                                uint8_t** out_shards,
+                                uint8_t* out_mask,
+                                uint32_t& out_lost_orig,
+                                uint32_t& out_lost_rec) noexcept {
+    if (!original_data || (R > 0u && !recovery_data)) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    uint32_t lost_orig = 0u;
+    uint32_t lost_rec = 0u;
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (!original_data[i]) ++lost_orig;
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (!recovery_data[r]) ++lost_rec;
+    }
+    out_lost_orig = lost_orig;
+    out_lost_rec = lost_rec;
+
+    if (lost_orig + lost_rec > R) {
+        return CHEETAH_NEED_MORE_DATA;
+    }
+    if (lost_orig > 0u && !recovered_original) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    if (recover_all && lost_rec > 0u && !recovered_recovery) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (original_data[i]) {
+            if (!is_aligned64(original_data[i])) return CHEETAH_BAD_ALIGNMENT;
+            out_shards[i] = const_cast<uint8_t*>(static_cast<const uint8_t*>(original_data[i]));
+            out_mask[i] = 0u;
+        } else {
+            if (!recovered_original[i]) return CHEETAH_INVALID_ARGUMENT;
+            if (!is_aligned64(recovered_original[i])) return CHEETAH_BAD_ALIGNMENT;
+            out_shards[i] = static_cast<uint8_t*>(recovered_original[i]);
+            out_mask[i] = 1u;
+        }
+    }
+
+    for (uint32_t r = 0u; r < R; ++r) {
+        const uint32_t idx = K + r;
+        if (recovery_data[r]) {
+            if (!is_aligned64(recovery_data[r])) return CHEETAH_BAD_ALIGNMENT;
+            out_shards[idx] = const_cast<uint8_t*>(static_cast<const uint8_t*>(recovery_data[r]));
+            out_mask[idx] = 0u;
+        } else if (recover_all) {
+            if (!recovered_recovery[r]) return CHEETAH_INVALID_ARGUMENT;
+            if (!is_aligned64(recovered_recovery[r])) return CHEETAH_BAD_ALIGNMENT;
+            out_shards[idx] = static_cast<uint8_t*>(recovered_recovery[r]);
+            out_mask[idx] = 1u;
+        } else {
+            out_shards[idx] = nullptr;
+            out_mask[idx] = 1u;
+        }
+    }
+
+    return CHEETAH_SUCCESS;
+}
+
+}  // namespace
+
+// ============================================================================
+// Public C API Exports
+// ============================================================================
+
+extern "C" {
+
+CHEETAH_EXPORT uint32_t cheetah_encode_work_count(uint32_t original_count,
+                                                  uint32_t recovery_count) {
+    if (validate_counts(original_count, recovery_count) != CHEETAH_SUCCESS ||
+        recovery_count == 0u) {
+        return 0u;
+    }
+    const uint32_t p2r = next_pow2_u32(recovery_count);
+    const uint32_t p2n = next_pow2_u32(original_count + recovery_count);
+    return std::min<uint32_t>(p2n, p2r * 2u);
+}
+
+CHEETAH_EXPORT uint32_t cheetah_decode_work_count(uint32_t original_count,
+                                                  uint32_t recovery_count) {
+    if (validate_counts(original_count, recovery_count) != CHEETAH_SUCCESS ||
+        recovery_count == 0u) {
+        return 0u;
+    }
+    return next_pow2_u32(original_count + recovery_count);
+}
+
+CHEETAH_EXPORT size_t cheetah_workspace_bytes(uint32_t original_count,
+                                              uint32_t recovery_count,
+                                              size_t buffer_bytes,
+                                              const CheetahOptions* opts) {
+    if (!cheetah_internal::is_initialized_ok()) {
+        return 0u;
+    }
+    if (validate_counts(original_count, recovery_count) != CHEETAH_SUCCESS ||
+        validate_buffer_size(buffer_bytes) != CHEETAH_SUCCESS) {
+        return 0u;
+    }
+    CheetahOptions clean_opts{};
+    if (validate_options(opts, clean_opts) != CHEETAH_SUCCESS) {
+        return 0u;
+    }
+    const CheetahOptions def = cheetah_options_default();
+    if (clean_opts.engine == def.engine &&
+        clean_opts.num_threads == def.num_threads &&
+        clean_opts.flags == def.flags) {
+        std::shared_ptr<const CheetahPlan> plan;
+        if (oneshot_cache().get_or_create(original_count, recovery_count, buffer_bytes,
+                                          clean_opts, plan) != CHEETAH_SUCCESS) {
+            return 0u;
+        }
+        return cheetah_plan_workspace_bytes(plan.get(), buffer_bytes);
+    }
+    // Non-default options (including num_threads != 1): compute workspace without
+    // spawning OS worker threads or polluting the 1T one-shot plan cache.
+    std::unique_ptr<CheetahPlan> tmp_plan;
+    if (build_plan_internal(original_count, recovery_count, buffer_bytes,
+                            clean_opts, tmp_plan, /*create_pool=*/false) != CHEETAH_SUCCESS) {
+        return 0u;
+    }
+    return cheetah_plan_workspace_bytes(tmp_plan.get(), buffer_bytes);
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_create(uint32_t original_count,
+                                                 uint32_t recovery_count,
+                                                 size_t buffer_bytes,
+                                                 const CheetahOptions* opts,
+                                                 CheetahPlan** out_plan) {
+    if (!out_plan) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    *out_plan = nullptr;
+
+    if (!cheetah_internal::is_initialized_ok()) {
+        return CHEETAH_NOT_INITIALIZED;
+    }
+    CheetahResult rc = validate_counts(original_count, recovery_count);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    rc = validate_buffer_size(buffer_bytes);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    CheetahOptions clean_opts{};
+    rc = validate_options(opts, clean_opts);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    std::unique_ptr<CheetahPlan> plan;
+    rc = build_plan_internal(original_count, recovery_count, buffer_bytes, clean_opts, plan);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    *out_plan = plan.release();
+    return CHEETAH_SUCCESS;
+}
+
+CHEETAH_EXPORT void cheetah_plan_destroy(CheetahPlan* plan) {
+    delete plan;
+}
+
+CHEETAH_EXPORT CheetahEngine cheetah_plan_engine(const CheetahPlan* plan) {
+    return plan ? plan->resolved_engine : CHEETAH_ENGINE_AUTO;
+}
+
+CHEETAH_EXPORT const char* cheetah_plan_engine_detail(const CheetahPlan* plan) {
+    if (!plan) return "INVALID_PLAN";
+    if (!plan->codec) return "NOOP_ZERO_RECOVERY";
+    return plan->codec->name();
+}
+
+CHEETAH_EXPORT uint32_t cheetah_plan_original_count(const CheetahPlan* plan) {
+    return plan ? plan->original_count : 0u;
+}
+
+CHEETAH_EXPORT uint32_t cheetah_plan_recovery_count(const CheetahPlan* plan) {
+    return plan ? plan->recovery_count : 0u;
+}
+
+CHEETAH_EXPORT uint32_t cheetah_plan_num_threads(const CheetahPlan* plan) {
+    return plan ? plan->num_threads : 0u;
+}
+
+CHEETAH_EXPORT size_t cheetah_plan_workspace_bytes(const CheetahPlan* plan,
+                                                   size_t buffer_bytes) {
+    if (!plan || validate_buffer_size(buffer_bytes) != CHEETAH_SUCCESS) {
+        return 0u;
+    }
+    if (plan->recovery_count == 0u || !plan->codec) {
+        return 0u;
+    }
+    const size_t prefix = decode_staging_prefix_bytes(plan->total_count);
+    const size_t codec_ws = align64(plan->codec->workspace_bytes(buffer_bytes));
+    return prefix + codec_ws;
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
+                                                 size_t buffer_bytes,
+                                                 const void* const* original_data,
+                                                 void* const* recovery_data,
+                                                 void* workspace,
+                                                 size_t workspace_bytes) {
+    if (!cheetah_internal::is_initialized_ok()) {
+        return CHEETAH_NOT_INITIALIZED;
+    }
+    if (!plan) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    CheetahResult rc = validate_buffer_size(buffer_bytes);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    rc = validate_encode_ptrs(plan->original_count, plan->recovery_count,
+                              original_data, recovery_data);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    if (plan->recovery_count == 0u || !plan->codec) {
+        return CHEETAH_SUCCESS;
+    }
+
+    const size_t req_ws = cheetah_plan_workspace_bytes(plan, buffer_bytes);
+    if (req_ws > 0u) {
+        if (!workspace) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_aligned64(workspace)) return CHEETAH_BAD_ALIGNMENT;
+        if (workspace_bytes < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
+    }
+
+    const size_t prefix = decode_staging_prefix_bytes(plan->total_count);
+    uint8_t* codec_ws_ptr =
+        (workspace && workspace_bytes > prefix) ? (static_cast<uint8_t*>(workspace) + prefix) : nullptr;
+    const size_t codec_ws_len = (workspace_bytes > prefix) ? (workspace_bytes - prefix) : 0u;
+    NonOwningWorkspaceView view(codec_ws_ptr, codec_ws_len);
+
+    const auto* const* data_ptrs = reinterpret_cast<const uint8_t* const*>(original_data);
+    auto* const* parity_ptrs = reinterpret_cast<uint8_t* const*>(recovery_data);
+
+    CodecStatus st = CodecStatus::Ok;
+    if (plan->pool) {
+        std::lock_guard<std::mutex> lk(plan->pool_mutex);
+        st = plan->codec->encode(data_ptrs, parity_ptrs, buffer_bytes, view.ws, plan->pool.get());
+    } else {
+        st = plan->codec->encode(data_ptrs, parity_ptrs, buffer_bytes, view.ws, nullptr);
+    }
+    return map_codec_status(st);
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_decode_ex(const CheetahPlan* plan,
+                                                    size_t buffer_bytes,
+                                                    const void* const* original_data,
+                                                    const void* const* recovery_data,
+                                                    void* const* recovered_original,
+                                                    void* const* recovered_recovery,
+                                                    uint32_t decode_flags,
+                                                    void* workspace,
+                                                    size_t workspace_bytes) {
+    if (!cheetah_internal::is_initialized_ok()) {
+        return CHEETAH_NOT_INITIALIZED;
+    }
+    if (!plan) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    if (decode_flags != CHEETAH_DECODE_DATA_ONLY && decode_flags != CHEETAH_DECODE_ALL) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    CheetahResult rc = validate_buffer_size(buffer_bytes);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    const uint32_t K = plan->original_count;
+    const uint32_t R = plan->recovery_count;
+    const uint32_t N = plan->total_count;
+    const bool recover_all = (decode_flags == CHEETAH_DECODE_ALL);
+
+    // Fastpath: recovery_count == 0 (verify all originals exist and are 64B-aligned).
+    if (R == 0u || !plan->codec) {
+        if (!original_data) return CHEETAH_INVALID_ARGUMENT;
+        for (uint32_t i = 0u; i < K; ++i) {
+            if (!original_data[i]) return CHEETAH_NEED_MORE_DATA;
+            if (!is_aligned64(original_data[i])) return CHEETAH_BAD_ALIGNMENT;
+        }
+        return CHEETAH_SUCCESS;
+    }
+
+    if (!original_data || !recovery_data) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    const size_t req_ws = cheetah_plan_workspace_bytes(plan, buffer_bytes);
+    if (!workspace) return CHEETAH_INVALID_ARGUMENT;
+    if (!is_aligned64(workspace)) return CHEETAH_BAD_ALIGNMENT;
+    if (workspace_bytes < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
+
+    uint8_t* ws_base = static_cast<uint8_t*>(workspace);
+    const size_t ptrs_bytes = align64(static_cast<size_t>(N) * sizeof(uint8_t*));
+    const size_t mask_bytes = align64(static_cast<size_t>(N) * sizeof(uint8_t));
+    const size_t prefix = ptrs_bytes + mask_bytes;
+
+    uint8_t** staged_shards = reinterpret_cast<uint8_t**>(ws_base);
+    uint8_t* staged_mask = ws_base + ptrs_bytes;
+
+    uint32_t lost_orig = 0u;
+    uint32_t lost_rec = 0u;
+    rc = stage_decode_ptrs(K, R, original_data, recovery_data, recovered_original,
+                           recovered_recovery, recover_all, staged_shards, staged_mask,
+                           lost_orig, lost_rec);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    if (lost_orig == 0u && (!recover_all || lost_rec == 0u)) {
+        return CHEETAH_SUCCESS;
+    }
+
+    NonOwningWorkspaceView view(ws_base + prefix, workspace_bytes - prefix);
+    const DecodeMode mode = recover_all ? DecodeMode::RecoverAllErased : DecodeMode::RecoverDataOnly;
+
+    CodecStatus st = CodecStatus::Ok;
+    if (plan->pool) {
+        std::lock_guard<std::mutex> lk(plan->pool_mutex);
+        st = plan->codec->decode(staged_shards, staged_mask, buffer_bytes, view.ws,
+                                 plan->pool.get(), mode);
+    } else {
+        st = plan->codec->decode(staged_shards, staged_mask, buffer_bytes, view.ws,
+                                 nullptr, mode);
+    }
+    return map_codec_status(st);
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_decode(const CheetahPlan* plan,
+                                                 size_t buffer_bytes,
+                                                 const void* const* original_data,
+                                                 const void* const* recovery_data,
+                                                 void* const* recovered_original,
+                                                 void* workspace,
+                                                 size_t workspace_bytes) {
+    return cheetah_plan_decode_ex(plan, buffer_bytes, original_data, recovery_data,
+                                  recovered_original, nullptr, CHEETAH_DECODE_DATA_ONLY,
+                                  workspace, workspace_bytes);
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_encode(size_t buffer_bytes,
+                                            uint32_t original_count,
+                                            uint32_t recovery_count,
+                                            const void* const* original_data,
+                                            void* const* recovery_data,
+                                            void* workspace,
+                                            size_t workspace_bytes) {
+    if (!cheetah_internal::is_initialized_ok()) {
+        return CHEETAH_NOT_INITIALIZED;
+    }
+    CheetahResult rc = validate_counts(original_count, recovery_count);
+    if (rc != CHEETAH_SUCCESS) return rc;
+    rc = validate_buffer_size(buffer_bytes);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    const CheetahOptions opts = cheetah_options_default();
+    std::shared_ptr<const CheetahPlan> plan;
+    rc = oneshot_cache().get_or_create(original_count, recovery_count, buffer_bytes, opts, plan);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    return cheetah_plan_encode(plan.get(), buffer_bytes, original_data, recovery_data,
+                               workspace, workspace_bytes);
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_decode(size_t buffer_bytes,
+                                            uint32_t original_count,
+                                            uint32_t recovery_count,
+                                            const void* const* original_data,
+                                            const void* const* recovery_data,
+                                            void* const* recovered_original,
+                                            void* workspace,
+                                            size_t workspace_bytes) {
+    if (!cheetah_internal::is_initialized_ok()) {
+        return CHEETAH_NOT_INITIALIZED;
+    }
+    CheetahResult rc = validate_counts(original_count, recovery_count);
+    if (rc != CHEETAH_SUCCESS) return rc;
+    rc = validate_buffer_size(buffer_bytes);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    const CheetahOptions opts = cheetah_options_default();
+    std::shared_ptr<const CheetahPlan> plan;
+    rc = oneshot_cache().get_or_create(original_count, recovery_count, buffer_bytes, opts, plan);
+    if (rc != CHEETAH_SUCCESS) return rc;
+
+    return cheetah_plan_decode(plan.get(), buffer_bytes, original_data, recovery_data,
+                               recovered_original, workspace, workspace_bytes);
+}
+
+}  // extern "C"

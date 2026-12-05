@@ -1,0 +1,31 @@
+# Build directories
+build/
+build_*/
+out/
+cmake-build-*/
+
+# Compiled objects, archives, and binaries
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.exe
+*.out
+
+# IDE / Editor / OS artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/

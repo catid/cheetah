@@ -1,0 +1,963 @@
+#!/usr/bin/env python3
+"""
+Publication-quality benchmark plotter and Markdown table generator for Cheetah vs
+Actual Upstream Leopard (v1 & v2) and Intel ISA-L v2.31.0.
+
+Generates 4 high-DPI (300 DPI) PNG charts readable on both light & dark GitHub themes:
+  1. docs/charts/scaling_1t_vs_leopard.png
+  2. docs/charts/scaling_mt_dram_vs_leopard.png
+  3. docs/charts/realistic_workloads_vs_leopard.png
+  4. docs/charts/fafft_architecture.png
+Plus an auto-generated Markdown tables snippet:
+  - docs/benchmark_tables.md
+
+Usage:
+  python3 scripts/plot_benchmarks.py --arch-only --out-charts docs/charts
+  python3 scripts/plot_benchmarks.py --csv results/vs_actual_leopard.csv \
+      --out-charts docs/charts --out-tables docs/benchmark_tables.md
+  python3 scripts/plot_benchmarks.py --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import os
+import sys
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
+from matplotlib.ticker import FuncFormatter
+import numpy as np
+
+
+# =============================================================================
+# Visual Palette & Typography (Colorblind-Safe Okabe-Ito + High Contrast)
+# =============================================================================
+
+CODEC_STYLE: Dict[str, Dict[str, Any]] = {
+    "cheetah_auto": {
+        "label": "Cheetah AUTO (AVX2+GFNI 256b)",
+        "short": "Cheetah (AVX2+GFNI)",
+        "color": "#D55E00",      # Vivid vermilion (hero)
+        "marker": "o",
+        "ls": "-",
+        "lw": 2.6,
+        "zorder": 10,
+    },
+    "cheetah_fafft": {
+        "label": "Cheetah FAFFT+LCH (Pure-GF8 256b)",
+        "short": "Cheetah FAFFT",
+        "color": "#CC79A7",      # Magenta-purple
+        "marker": "D",
+        "ls": "--",
+        "lw": 2.0,
+        "zorder": 8,
+    },
+    "cheetah_tower": {
+        "label": "Cheetah Tower-LCH (PhiLCH16 256b)",
+        "short": "Cheetah Tower-LCH",
+        "color": "#E69F00",      # Amber gold
+        "marker": "^",
+        "ls": "-.",
+        "lw": 1.9,
+        "zorder": 7,
+    },
+    "leopard2_auto": {
+        "label": "Leopard 2 — Native AUTO (Zen 5)",
+        "short": "Leopard 2 (AUTO)",
+        "color": "#3B82F6",      # Bright royal blue
+        "marker": "h",
+        "ls": "-.",
+        "lw": 2.0,
+        "zorder": 6,
+    },
+    "leopard2_avx512": {
+        "label": "Leopard 2 — AVX-512VL (EVEX 256b)",
+        "short": "Leopard 2 (AVX-512VL)",
+        "color": "#0072B2",      # Strong blue
+        "marker": "s",
+        "ls": "-",
+        "lw": 2.1,
+        "zorder": 5,
+    },
+    "leopard2_gfni": {
+        "label": "Leopard 2 — AVX2+GFNI (256b VEX)",
+        "short": "Leopard 2 (AVX2+GFNI)",
+        "color": "#009E73",      # Bluish green
+        "marker": "P",
+        "ls": "-",
+        "lw": 2.1,
+        "zorder": 5,
+    },
+    "leopard2_avx2": {
+        "label": "Leopard 2 — AVX2 (256b LUT)",
+        "short": "Leopard 2 (AVX2)",
+        "color": "#56B4E9",      # Sky blue
+        "marker": "v",
+        "ls": "--",
+        "lw": 1.9,
+        "zorder": 4,
+    },
+    "leopard_v1": {
+        "label": "Leopard v1 — AVX2 (256b LUT)",
+        "short": "Leopard v1 (AVX2)",
+        "color": "#6C757D",      # Neutral slate gray
+        "marker": "X",
+        "ls": ":",
+        "lw": 1.9,
+        "zorder": 3,
+    },
+    "isal_gfni": {
+        "label": "Intel ISA-L v2.31 (AVX2+GFNI, N<=256)",
+        "short": "ISA-L (AVX2+GFNI)",
+        "color": "#1B9E77",      # Deep teal
+        "marker": "*",
+        "ls": "-.",
+        "lw": 1.9,
+        "zorder": 5,
+    },
+    "isal_avx2": {
+        "label": "Intel ISA-L v2.31 (AVX2, N<=256)",
+        "short": "ISA-L (AVX2)",
+        "color": "#8DA0CB",      # Muted periwinkle
+        "marker": "h",
+        "ls": ":",
+        "lw": 1.6,
+        "zorder": 2,
+    },
+}
+
+
+def setup_rcparams() -> None:
+    plt.rcParams.update({
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FAFBFC",
+        "savefig.facecolor": "#FFFFFF",
+        "savefig.edgecolor": "#FFFFFF",
+        "axes.edgecolor": "#CBD5E1",
+        "axes.linewidth": 0.9,
+        "axes.grid": True,
+        "grid.color": "#E2E8F0",
+        "grid.linewidth": 0.7,
+        "grid.linestyle": "-",
+        "font.family": "DejaVu Sans",
+        "font.size": 10,
+        "axes.titlesize": 11.5,
+        "axes.titleweight": "bold",
+        "axes.labelsize": 10,
+        "axes.labelweight": "bold",
+        "xtick.labelsize": 9,
+        "ytick.labelsize": 9,
+        "legend.fontsize": 8.8,
+        "legend.framealpha": 0.96,
+        "legend.facecolor": "#FFFFFF",
+        "legend.edgecolor": "#CBD5E1",
+        "figure.titlesize": 13.5,
+        "figure.titleweight": "bold",
+    })
+
+
+def fmt_n_tick(x: float, _pos: int = 0) -> str:
+    n = int(round(x))
+    if n >= 1024 and (n % 1024 == 0):
+        return f"{n // 1024}K"
+    if n >= 1000:
+        return f"{n / 1000:.1f}k"
+    return str(n)
+
+
+def load_csv_rows(csv_path: Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    with csv_path.open("r", newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            rows.append({
+                "suite": r["suite"].strip(),
+                "workload_label": r["workload_label"].strip(),
+                "N": int(r["N"]),
+                "K": int(r["K"]),
+                "M": int(r["M"]),
+                "rate": float(r["rate"]),
+                "shard_bytes": int(r["shard_bytes"]),
+                "working_set_bytes": int(r["working_set_bytes"]),
+                "cache_tier": r["cache_tier"].strip(),
+                "cache_mode": r["cache_mode"].strip(),
+                "buffer_rotations": int(r["buffer_rotations"]),
+                "threads_mode": r["threads_mode"].strip(),
+                "num_threads": int(r["num_threads"]),
+                "codec_id": r["codec_id"].strip(),
+                "codec_label": r["codec_label"].strip(),
+                "isa_class": r["isa_class"].strip(),
+                "engine_detail": r["engine_detail"].strip(),
+                "encode_goodput_gbs": float(r["encode_goodput_gbs"]),
+                "encode_wire_gbs": float(r["encode_wire_gbs"]),
+                "decode_goodput_gbs": float(r["decode_goodput_gbs"]),
+                "decode_wire_gbs": float(r["decode_wire_gbs"]),
+                "encode_median_ns": float(r["encode_median_ns"]),
+                "decode_median_ns": float(r["decode_median_ns"]),
+                "decode_random_goodput_gbs": float(r.get("decode_random_goodput_gbs", 0.0) or 0.0),
+                "decode_planned_goodput_gbs": float(r.get("decode_planned_goodput_gbs", 0.0) or 0.0),
+                "verified_all_5_patterns": int(r["verified_all_5_patterns"]) != 0,
+            })
+    return rows
+
+
+# =============================================================================
+# Chart 4: Clean Visual FAFFT + LCH Architecture Diagram
+# =============================================================================
+
+def plot_fafft_architecture(out_path: Path) -> None:
+    setup_rcparams()
+    fig, ax = plt.subplots(figsize=(14.5, 8.2), dpi=300)
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 62)
+    ax.axis("off")
+
+    # Background title banner
+    ax.text(
+        50, 59.5,
+        "Cheetah Architecture: 4-Regime AVX2+GFNI Dispatch & Pure-GF(2⁸) FAFFT + LCH Pipeline",
+        ha="center", va="center", fontsize=14, fontweight="bold", color="#0F172A",
+    )
+    ax.text(
+        50, 56.8,
+        "Strictly 256-bit AVX2 (16 YMM registers) + VEX GFNI (vgf2p8mulb / vgf2p8affineqb)  •  Zero AVX-512 / EVEX  •  Zero Inner-Loop YMM Spills",
+        ha="center", va="center", fontsize=9.8, color="#475569",
+    )
+
+    def draw_box(x: float, y: float, w: float, h: float, title: str, body: str,
+                 fc: str, ec: str, title_color: str = "#0F172A", body_size: float = 8.4,
+                 title_size: float = 9.5) -> None:
+        box = FancyBboxPatch(
+            (x, y), w, h,
+            boxstyle="round,pad=0.35,rounding_size=0.9",
+            facecolor=fc, edgecolor=ec, linewidth=1.6, zorder=3,
+        )
+        ax.add_patch(box)
+        ax.text(x + w / 2, y + h - 1.55, title, ha="center", va="top",
+                fontsize=title_size, fontweight="bold", color=title_color, zorder=4)
+        ax.text(x + w / 2, y + (h - 2.3) / 2, body, ha="center", va="center",
+                fontsize=body_size, color="#1E293B", linespacing=1.35, zorder=4)
+
+    def draw_arrow(x0: float, y0: float, x1: float, y1: float, color: str = "#334155") -> None:
+        arr = FancyArrowPatch(
+            (x0, y0), (x1, y1),
+            arrowstyle="-|>,head_length=6,head_width=3.8",
+            color=color, linewidth=1.6, zorder=5,
+        )
+        ax.add_patch(arr)
+
+    # -------------------------------------------------------------------------
+    # Top Band: Zero-Overhead 4-Regime Adaptive Dispatch Spectrum (N = 1..65536)
+    # -------------------------------------------------------------------------
+    ax.text(2.0, 53.3, "1. ADAPTIVE AUTO DISPATCH SPECTRUM (optimal_rs_dispatch.hpp — 620 Certified Entries)",
+            fontsize=9.8, fontweight="bold", color="#0F172A", ha="left", va="center")
+
+    regimes = [
+        (2.0, 22.0, "Regime 0: Direct GFNI",
+         "N <= 16  or  M in {1, 2, 4}\nO(K*M) Cauchy + O(E_D^3) Schur\nUp to 426 GB/s (small N) & 119 GB/s (R=2,4)",
+         "#EFF6FF", "#2563EB", "#1D4ED8"),
+        (25.5, 22.0, "Regime 1: GF(2⁸) LCH",
+         "N = 17 .. 256  (M >= 8)\nNative 1-byte vgf2p8mulb Radix-8\nUp to 500 GB/s enc; 60x vs ISA-L GFNI",
+         "#ECFDF5", "#059669", "#047857"),
+        (49.0, 23.5, "Regime 2B: Tower-LCH",
+         "N = 257 .. 65,536 (1T & 64T L3/DRAM)\nL3-Tiled PhiLCH16 + Barycentric 1–4\nUp to 308 GB/s enc, 177 GB/s dec (64T)",
+         "#FFFBEB", "#D97706", "#B45309"),
+        (74.0, 24.0, "Regime 2A: FAFFT + LCH",
+         "N = 257 .. 65,536 (50% Rate & Rand DRAM)\nPure-GF(2⁸) Algebraic Cache Blocking\nUp to 13x rand dec vs Leo2; 24x vs Leo1",
+         "#FDF2F8", "#DB2777", "#BE185D"),
+    ]
+    for rx, rw, rtitle, rbody, rfc, rec, rtc in regimes:
+        draw_box(rx, 42.5, rw, 9.5, rtitle, rbody, rfc, rec, title_color=rtc, body_size=7.9, title_size=9.2)
+
+    # -------------------------------------------------------------------------
+    # Middle Band: Pure-GF(2^8) FAFFT + LCH Core Pipeline
+    # -------------------------------------------------------------------------
+    ax.text(2.0, 39.6, "2. PURE-GF(2⁸) FROBENIUS ADDITIVE FFT (FAFFT + LCH) — WHY IT WINS IN MULTI-GB DRAM",
+            fontsize=9.8, fontweight="bold", color="#0F172A", ha="left", va="center")
+
+    # Outer container frame for pipeline
+    pipe_frame = FancyBboxPatch(
+        (1.6, 16.6), 96.8, 21.8,
+        boxstyle="round,pad=0.3,rounding_size=1.0",
+        facecolor="#F8FAFC", edgecolor="#94A3B8", linewidth=1.2, linestyle="--", zorder=1,
+    )
+    ax.add_patch(pipe_frame)
+
+    # Stage boxes left-to-right
+    draw_box(
+        2.8, 21.8, 16.5, 15.0,
+        "Input Polynomial",
+        "Frobenius Split (deg 256):\nP(x) = Σₖ₌₀..₂₅₅ xᵏ Pₖ(x²⁵⁶+x)\n\n• 256 GF(2⁸) coefficient rows\n• Deg-2: GF(2¹⁶) orbits (lo+hi·u)\n• Deg-4: GF(2³²) orbits\n• All inner butterflies run on\n  native 1-byte GF(2⁸) planes",
+        "#FFFFFF", "#475569", "#0F172A", body_size=7.7, title_size=9.0,
+    )
+    draw_box(
+        22.0, 21.8, 16.5, 15.0,
+        "Step 1: Upper LCH",
+        "Evaluate Pₖ(y) across\nup to 256 a₁ cosets\n\n• 255 nonzero + 1 zero coset\n• Pure GF(2⁸) Radix-8\n• 1-cycle vgf2p8mulb\n• Zero-Hasse s₈(x) trick:\n  255×128 = 32,640 orbits",
+        "#FEF3C7", "#D97706", "#92400E", body_size=7.7, title_size=9.0,
+    )
+    draw_box(
+        41.2, 21.8, 16.5, 15.0,
+        "Step 2: Basis Twist",
+        "Zero-Mul Binomial XOR\n& Frobenius Trace Fold\n\n• Monomial <-> Cantor\n  via pure vpxor tensor\n• Scale by a₁ᵏ in GF(2⁸)\n• Zero 16-bit Karatsuba\n  carry overhead",
+        "#E0F2FE", "#0284C7", "#0369A1", body_size=7.7, title_size=9.0,
+    )
+    draw_box(
+        60.4, 21.8, 17.5, 15.0,
+        "Step 3: Lower LCH",
+        "256 Independent 128-pt\nH₁ GF(2⁸) Sub-Transforms\n\n• 128-orbit coset blocks\n  fit in L1d / L2 / 32 MiB L3\n• Lock-free Hybrid2DCCD\n• +256 Hasse pts -> 32,896\n• Scales ~20× across 8 CCDs",
+        "#FCE7F3", "#DB2777", "#9D174D", body_size=7.7, title_size=9.0,
+    )
+    draw_box(
+        80.6, 21.8, 16.5, 15.0,
+        "MDS Codeword",
+        "Up to N = 32,896 (Deg-2)\nor N = 65,536 (Deg-4)\n\n• Exact MDS recovery\n  for any M erasures\n• GF(2¹⁶) / GF(2³²) orbit\n  wire evaluations\n• Zero heap allocs",
+        "#DCFCE7", "#16A34A", "#166534", body_size=7.7, title_size=9.0,
+    )
+
+    draw_arrow(19.5, 29.3, 21.8, 29.3)
+    draw_arrow(38.7, 29.3, 41.0, 29.3)
+    draw_arrow(57.9, 29.3, 60.2, 29.3)
+    draw_arrow(78.1, 29.3, 80.4, 29.3)
+
+    # Bottom callout bar inside pipeline frame (wrapped cleanly inside dashed box)
+    ax.text(
+        50, 18.7,
+        "Key Architectural Insight:  Monolithic 32K/64K GF(2¹⁶) FFTs stream 2–4 GiB through DRAM on every butterfly stage (~3× scaling across 64 cores);\n"
+        "FAFFT factors the transform into 8 MiB L3-CCD-resident GF(2⁸) sub-blocks (~20× scaling across 8 CCDs).",
+        ha="center", va="center", fontsize=8.3, fontweight="bold", color="#831843", linespacing=1.32, zorder=4,
+    )
+
+    # -------------------------------------------------------------------------
+    # Bottom Band: Hardware-Level GFNI Butterfly Contrast
+    # -------------------------------------------------------------------------
+    ax.text(2.0, 14.3, "3. INNER-LOOP AVX2 MICROARCHITECTURE (STRICT 16 YMM REGISTERS, 0 STACK SPILLS)",
+            fontsize=9.8, fontweight="bold", color="#0F172A", ha="left", va="center")
+
+    draw_box(
+        2.0, 1.8, 30.5, 11.4,
+        "Classic AVX2 LUT (Leopard v1 / Split-Nibble)",
+        "• 4-bit split tables: 2× vpshufb + vpand + vpsrld + vpxor\n"
+        "• Per GF(2¹⁶) butterfly: 8× vpshufb + 6× mask/shift + XOR\n"
+        "• Table registers consume YMM0..7 -> heavy pressure\n"
+        "• High-N DRAM decode collapses to ~0.5–1.7 GB/s",
+        "#F1F5F9", "#64748B", "#334155", body_size=8.0, title_size=8.9,
+    )
+    draw_box(
+        34.7, 1.8, 30.5, 11.4,
+        "Cheetah Tower-LCH (PhiLCH16, GF(2⁸)[u])",
+        "• Native 1-cycle vgf2p8mulb over AES poly 0x11B\n"
+        "• 8/16 stages collapse to pure GF(2⁸) subfield (2 muls)\n"
+        "• Pre-folded Karatsuba (K0, K1, K2) = 3 muls + 3 XORs\n"
+        "• Dominates 1T & 64T L3/DRAM (up to 308 GB/s!)",
+        "#FFFBEB", "#D97706", "#92400E", body_size=8.0, title_size=8.9,
+    )
+    draw_box(
+        67.4, 1.8, 30.6, 11.4,
+        "Cheetah FAFFT (Pure-GF(2⁸) Radix-8)",
+        "• 100% 1-byte GF(2⁸) internal planes: 1× vgf2p8mulb\n"
+        "• Radix-8 fuses 3 butterfly stages inside YMM0..15\n"
+        "• Decouples into 128-orbit L3-CCD-resident cosets\n"
+        "• Excels at 50% rate & random DRAM (up to 13× vs Leo2!)",
+        "#FDF2F8", "#DB2777", "#9D174D", body_size=8.0, title_size=8.9,
+    )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.18)
+    plt.close(fig)
+
+
+# =============================================================================
+# Chart 1: Single-Core (1T) Scaling Curve vs Actual Leopard & ISA-L (N=16..65536)
+# =============================================================================
+
+def plot_scaling_1t(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    setup_rcparams()
+    fig, axes = plt.subplots(2, 2, figsize=(14.0, 9.2), dpi=300, sharex=True)
+    fig.suptitle(
+        "Single-Core (1T) Reed-Solomon Scaling: Cheetah (AVX2+GFNI) vs Actual Leopard (v1 & v2) & ISA-L\n"
+        "AMD Ryzen Threadripper 9980X (Zen 5)  •  Rate K/N = 0.75  •  Goodput (K·S / t_median, SI GB/s)",
+        y=0.98,
+    )
+
+    codecs_order = [
+        "cheetah_auto",
+        "leopard2_gfni",
+        "leopard2_auto",
+        "leopard2_avx512",
+        "leopard2_avx2",
+        "leopard_v1",
+        "isal_gfni",
+    ]
+
+    panels = [
+        (0, 0, 4096, "encode_goodput_gbs", "Encode Goodput — S = 4 KiB (1T)"),
+        (0, 1, 4096, "decode_goodput_gbs", "Erasure Decode Goodput — S = 4 KiB (1T)"),
+        (1, 0, 65536, "encode_goodput_gbs", "Encode Goodput — S = 64 KiB (1T)"),
+        (1, 1, 65536, "decode_goodput_gbs", "Erasure Decode Goodput — S = 64 KiB (1T)"),
+    ]
+
+    # Filter Suite A, 1T, rate ~ 0.75, warm
+    s_rows = [
+        r for r in rows
+        if r["suite"] == "scaling_a"
+        and r["threads_mode"] == "1T"
+        and r["cache_mode"] == "warm"
+        and abs(r["rate"] - 0.75) < 0.03
+    ]
+
+    handles_map: Dict[str, Any] = {}
+    for row_i, col_i, s_bytes, metric, title in panels:
+        ax = axes[row_i, col_i]
+        ax.set_title(title, pad=8)
+        sub = [r for r in s_rows if r["shard_bytes"] == s_bytes]
+
+        for cid in codecs_order:
+            pts = sorted([(r["N"], r[metric]) for r in sub if r["codec_id"] == cid], key=lambda p: p[0])
+            if not pts:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            st = CODEC_STYLE[cid]
+            line, = ax.plot(
+                xs, ys,
+                label=st["label"],
+                color=st["color"],
+                marker=st["marker"],
+                linestyle=st["ls"],
+                linewidth=st["lw"],
+                markersize=5.6,
+                markeredgecolor="#FFFFFF",
+                markeredgewidth=0.5,
+                zorder=st["zorder"],
+            )
+            handles_map[cid] = line
+
+        ax.set_xscale("log", base=2)
+        ax.set_yscale("log")
+        ax.xaxis.set_major_formatter(FuncFormatter(fmt_n_tick))
+        ax.set_xticks([16, 64, 256, 1024, 4096, 16384, 65536])
+        ax.axvline(256, color="#94A3B8", linestyle="--", linewidth=1.0, zorder=1)
+        ax.axvline(32640, color="#DB2777", linestyle=":", linewidth=1.0, alpha=0.8, zorder=1)
+        ymax = ax.get_ylim()[1]
+        ax.text(275, ymax * 0.65, "GF(2⁸)→GF(2¹⁶)\nN=256", fontsize=7.6, color="#475569", va="top")
+        if col_i == 0:
+            ax.set_ylabel("Goodput (GB/s, log scale)")
+        if row_i == 1:
+            ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
+
+    ordered_handles = [handles_map[c] for c in codecs_order if c in handles_map]
+    ordered_labels = [CODEC_STYLE[c]["label"] for c in codecs_order if c in handles_map]
+    fig.legend(
+        ordered_handles, ordered_labels,
+        loc="lower center", ncol=3, bbox_to_anchor=(0.5, 0.01),
+        frameon=True, borderpad=0.6, handlelength=2.6,
+    )
+    fig.tight_layout(rect=[0.0, 0.085, 1.0, 0.93])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
+    plt.close(fig)
+
+
+# =============================================================================
+# Chart 2: Multi-Core (64C/128T) L3 -> True DRAM Crossover (N=512..65536, S=64K)
+# =============================================================================
+
+def plot_scaling_mt_dram(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    setup_rcparams()
+    fig, axes = plt.subplots(1, 2, figsize=(14.2, 5.8), dpi=300, sharex=True)
+    fig.suptitle(
+        "Multi-Core (64C/128T) L3 → True DRAM Scaling & FAFFT Crossover (S = 64 KiB, Rate 0.75)\n"
+        "Cheetah (Strictly 256-bit AVX2+GFNI) vs Actual Upstream Leopard v1 & v2 (AVX2 / GFNI / AVX-512)",
+        y=0.99,
+    )
+
+    codecs_order = [
+        "cheetah_auto",
+        "cheetah_fafft",
+        "cheetah_tower",
+        "leopard2_gfni",
+        "leopard2_auto",
+        "leopard2_avx512",
+        "leopard2_avx2",
+        "leopard_v1",
+    ]
+
+    sub = [
+        r for r in rows
+        if r["suite"] == "scaling_a"
+        and r["threads_mode"] == "MT"
+        and r["cache_mode"] == "warm"
+        and r["shard_bytes"] == 65536
+        and r["N"] >= 512
+        and abs(r["rate"] - 0.75) < 0.03
+    ]
+
+    handles_map: Dict[str, Any] = {}
+    for idx, (metric, title) in enumerate([
+        ("encode_goodput_gbs", "Encode Goodput — 64C/128T, S = 64 KiB"),
+        ("decode_goodput_gbs", "Erasure Decode Goodput — 64C/128T, S = 64 KiB"),
+    ]):
+        ax = axes[idx]
+        ax.set_title(title, pad=8)
+
+        # Shade True DRAM region: N * 64 KiB > 256 MiB => N > 4096
+        ax.axvspan(4096, 75000, color="#FCE7F3", alpha=0.28, zorder=0)
+        ax.axvline(4096, color="#BE185D", linestyle="--", linewidth=1.2, zorder=1)
+
+        for cid in codecs_order:
+            pts = sorted([(r["N"], r[metric]) for r in sub if r["codec_id"] == cid], key=lambda p: p[0])
+            if not pts:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            st = CODEC_STYLE[cid]
+            line, = ax.plot(
+                xs, ys,
+                label=st["label"],
+                color=st["color"],
+                marker=st["marker"],
+                linestyle=st["ls"],
+                linewidth=st["lw"],
+                markersize=5.8,
+                markeredgecolor="#FFFFFF",
+                markeredgewidth=0.5,
+                zorder=st["zorder"],
+            )
+            handles_map[cid] = line
+
+        ax.set_xscale("log", base=2)
+        ax.set_yscale("log")
+        ax.set_xlim(450, 75000)
+        ax.xaxis.set_major_formatter(FuncFormatter(fmt_n_tick))
+        ax.set_xticks([512, 1024, 2048, 4096, 8192, 16384, 32768, 65536])
+        ymin, ymax = ax.get_ylim()
+        ax.set_ylim(ymin, ymax * 2.8)
+        ymax_top = ax.get_ylim()[1]
+        box_kw = dict(facecolor="#FFFFFF", alpha=0.88, edgecolor="none", pad=2.2)
+        ax.text(4600, ymax_top * 0.84, "True DRAM (>256 MiB Agg-L3)\nCheetah L3-Tiled Tower & FAFFT\n4×–10× vs Leopard 2",
+                fontsize=8.0, fontweight="bold", color="#9D174D", va="top", bbox=box_kw, zorder=10)
+        ax.text(500, ymax_top * 0.84, "L3 Cache Resident\nUp to 308 GB/s (64T)",
+                fontsize=8.0, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
+        ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
+        if idx == 0:
+            ax.set_ylabel("Goodput (GB/s, log scale)")
+
+    ordered_handles = [handles_map[c] for c in codecs_order if c in handles_map]
+    ordered_labels = [CODEC_STYLE[c]["label"] for c in codecs_order if c in handles_map]
+    fig.legend(
+        ordered_handles, ordered_labels,
+        loc="lower center", ncol=4, bbox_to_anchor=(0.5, 0.01),
+        frameon=True, borderpad=0.6, handlelength=2.4,
+    )
+    fig.tight_layout(rect=[0.0, 0.13, 1.0, 0.90])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
+    plt.close(fig)
+
+
+# =============================================================================
+# Chart 3: Realistic Production Workloads (Grouped Bars — Enc & Dec)
+# =============================================================================
+
+def plot_realistic_workloads(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    setup_rcparams()
+
+    suites_cfg = [
+        ("packet_fec", "1T", "warm", "A. Packet / Video / QUIC FEC (1T, Warm, S = 1.4 KiB & 4 KiB)"),
+        ("object_storage", "MT", "cold", "B. Object Storage / Ceph / S3 (MT, Cold DRAM >= 512 MiB Slab)"),
+        ("archival_dram", "MT", "warm", "C. Huge Archival / AI Checkpoints (MT, 1–4 GiB True DRAM, S = 64 KiB)"),
+    ]
+
+    codecs_bar = [
+        "cheetah_auto",
+        "leopard2_gfni",
+        "leopard2_auto",
+        "leopard2_avx512",
+        "leopard2_avx2",
+        "leopard_v1",
+        "isal_gfni",
+    ]
+
+    fig, axes = plt.subplots(3, 2, figsize=(15.0, 12.2), dpi=300)
+    fig.suptitle(
+        "Realistic Production Workloads: Cheetah (256-bit AVX2+GFNI) vs Actual Leopard (v1 & v2) & Intel ISA-L\n"
+        "Goodput (K·S / t_median, SI GB/s) — Higher is Better",
+        y=0.99,
+    )
+
+    legend_handles: Dict[str, Any] = {}
+    for row_i, (suite_name, tmode, cmode, section_title) in enumerate(suites_cfg):
+        sub = [
+            r for r in rows
+            if r["suite"] == suite_name
+            and r["threads_mode"] == tmode
+            and r["cache_mode"] == cmode
+        ]
+        # Preserve workload order as recorded in CSV
+        labels: List[str] = []
+        for r in sub:
+            if r["workload_label"] not in labels:
+                labels.append(r["workload_label"])
+        if not labels:
+            for col_i in (0, 1):
+                axes[row_i, col_i].text(0.5, 0.5, f"No data for {suite_name}", ha="center", va="center")
+            continue
+
+        present_codecs = [c for c in codecs_bar if any(r["codec_id"] == c for r in sub)]
+        lookup = {(r["workload_label"], r["codec_id"]): r for r in sub}
+
+        for col_i, (metric, kind) in enumerate([
+            ("encode_goodput_gbs", "Encode"),
+            ("decode_goodput_gbs", "Erasure Decode"),
+        ]):
+            ax = axes[row_i, col_i]
+            ax.set_title(f"{section_title} — {kind}", fontsize=10.2, pad=7)
+            x = np.arange(len(labels))
+            n_c = max(1, len(present_codecs))
+            width = min(0.80 / n_c, 0.18)
+
+            ymax = 0.0
+            for ci, cid in enumerate(present_codecs):
+                vals = [
+                    lookup[(wl, cid)][metric] if (wl, cid) in lookup else 0.0
+                    for wl in labels
+                ]
+                ymax = max(ymax, max(vals) if vals else 0.0)
+                offset = (ci - (n_c - 1) / 2.0) * width
+                st = CODEC_STYLE[cid]
+                bars = ax.bar(
+                    x + offset, vals, width=width * 0.92,
+                    label=st["label"], color=st["color"],
+                    edgecolor="#FFFFFF", linewidth=0.5, zorder=3,
+                )
+                if cid not in legend_handles:
+                    legend_handles[cid] = bars[0]
+                # Annotate Cheetah bar cleanly
+                if cid == "cheetah_auto":
+                    y_pad = max(0.3, ymax * 0.015)
+                    for b, v in zip(bars, vals):
+                        if v > 0:
+                            ax.text(
+                                b.get_x() + b.get_width() / 2.0, v + y_pad,
+                                f"{v:.0f}" if v >= 10 else f"{v:.1f}",
+                                ha="center", va="bottom", fontsize=6.9,
+                                fontweight="bold", color="#9A3412", zorder=6,
+                            )
+
+            ax.set_xticks(x)
+            ax.set_xticklabels(labels, rotation=16, ha="right", fontsize=8.4)
+            ax.set_ylim(0, max(1.0, ymax * 1.22))
+            if col_i == 0:
+                ax.set_ylabel("Goodput (GB/s)")
+
+    ordered_h = [legend_handles[c] for c in codecs_bar if c in legend_handles]
+    ordered_l = [CODEC_STYLE[c]["label"] for c in codecs_bar if c in legend_handles]
+    fig.legend(
+        ordered_h, ordered_l,
+        loc="lower center", ncol=3, bbox_to_anchor=(0.5, 0.008),
+        frameon=True, borderpad=0.6,
+    )
+    fig.tight_layout(rect=[0.0, 0.065, 1.0, 0.955])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
+    plt.close(fig)
+
+
+# =============================================================================
+# Markdown Benchmark Tables Generator (for /home/catid/cheetah/README.md)
+# =============================================================================
+
+def generate_markdown_tables(rows: List[Dict[str, Any]], out_path: Path) -> None:
+    lines: List[str] = []
+    lines.append("## Benchmarks vs Actual Upstream Leopard (v1 & v2) and Intel ISA-L v2.31.0")
+    lines.append("")
+    lines.append(
+        "> Measured apples-to-apples on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** "
+        "using identical aligned buffers, `CLOCK_MONOTONIC_RAW` median of 5–7 timed runs (after warmup), and mandatory 5-pattern exact MDS verification before accepting every measurement. "
+        "All values report **Goodput** (`K·S / t_median`, SI decimal GB/s). "
+        "Cheetah is compiled **strictly 256-bit AVX2 + VEX GFNI (`-mno-avx512*`)**, while upstream Leopard 2 is shown in **AVX2**, **AVX2+GFNI (256-bit VEX)**, **AVX-512VL (EVEX 256-bit)**, and **Native AUTO (Zen 5)** modes."
+    )
+    lines.append("")
+    lines.append("![Single-Core Scaling vs Leopard](docs/charts/scaling_1t_vs_leopard.png)")
+    lines.append("![Multi-Core L3 to True DRAM Crossover](docs/charts/scaling_mt_dram_vs_leopard.png)")
+    lines.append("![Realistic Production Workloads](docs/charts/realistic_workloads_vs_leopard.png)")
+    lines.append("")
+
+    def fmt_pair(r: Optional[Dict[str, Any]]) -> str:
+        if not r:
+            return "—"
+        return f"{r['encode_goodput_gbs']:.2f} / {r['decode_goodput_gbs']:.2f}"
+
+    def fmt_ratio(ch: Optional[Dict[str, Any]], base: Optional[Dict[str, Any]]) -> str:
+        if not ch or not base or base["encode_goodput_gbs"] <= 0 or base["decode_goodput_gbs"] <= 0:
+            return "—"
+        re = ch["encode_goodput_gbs"] / base["encode_goodput_gbs"]
+        rd = ch["decode_goodput_gbs"] / base["decode_goodput_gbs"]
+        return f"**{re:.2f}x / {rd:.2f}x**"
+
+    # Table 1: Single-Core Scaling (S = 4 KiB & 64 KiB, Rate 0.75)
+    for s_val, s_lbl in [(4096, "4 KiB"), (65536, "64 KiB")]:
+        sub = [
+            r for r in rows
+            if r["suite"] == "scaling_a" and r["threads_mode"] == "1T"
+            and r["cache_mode"] == "warm" and r["shard_bytes"] == s_val
+            and abs(r["rate"] - 0.75) < 0.03
+        ]
+        if not sub:
+            continue
+        ns = sorted({r["N"] for r in sub})
+        lut = {(r["N"], r["codec_id"]): r for r in sub}
+        has_l2u = any(r["codec_id"] == "leopard2_auto" for r in sub)
+        lines.append(f"### Single-Core (1T) Scaling — `S = {s_lbl}`, Rate `K/N = 0.75` (`Enc / Dec` GB/s)")
+        lines.append("")
+        if has_l2u:
+            lines.append("| `N` | `K` | Cheetah AUTO (256b GFNI) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Leopard 2 (AUTO) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |")
+            lines.append("| ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        else:
+            lines.append("| `N` | `K` | Cheetah AUTO (256b GFNI) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |")
+            lines.append("| ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for n in ns:
+            ch = lut.get((n, "cheetah_auto"))
+            k = ch["K"] if ch else next(r["K"] for r in sub if r["N"] == n)
+            l1 = lut.get((n, "leopard_v1"))
+            l2a = lut.get((n, "leopard2_avx2"))
+            l2g = lut.get((n, "leopard2_gfni"))
+            l2x = lut.get((n, "leopard2_avx512"))
+            l2u = lut.get((n, "leopard2_auto"))
+            isg = lut.get((n, "isal_gfni"))
+            if has_l2u:
+                lines.append(
+                    f"| {n:,} | {k:,} | **{fmt_pair(ch)}** | {fmt_pair(l1)} | {fmt_pair(l2a)} | {fmt_pair(l2g)} | {fmt_pair(l2x)} | {fmt_pair(l2u)} | {fmt_pair(isg)} | {fmt_ratio(ch, l2g)} |"
+                )
+            else:
+                lines.append(
+                    f"| {n:,} | {k:,} | **{fmt_pair(ch)}** | {fmt_pair(l1)} | {fmt_pair(l2a)} | {fmt_pair(l2g)} | {fmt_pair(l2x)} | {fmt_pair(isg)} | {fmt_ratio(ch, l2g)} |"
+                )
+        lines.append("")
+
+    # Table 2: Multi-Core (64C/128T) S = 64 KiB L3 -> True DRAM
+    sub_mt = [
+        r for r in rows
+        if r["suite"] == "scaling_a" and r["threads_mode"] == "MT"
+        and r["cache_mode"] == "warm" and r["shard_bytes"] == 65536
+        and r["N"] >= 512 and abs(r["rate"] - 0.75) < 0.03
+    ]
+    if sub_mt:
+        ns = sorted({r["N"] for r in sub_mt})
+        lut = {(r["N"], r["codec_id"]): r for r in sub_mt}
+        has_l2u = any(r["codec_id"] == "leopard2_auto" for r in sub_mt)
+        lines.append("### Multi-Core (64C/128T) Scaling — `S = 64 KiB`, Rate `K/N = 0.75` (`Enc / Dec` GB/s)")
+        lines.append("")
+        if has_l2u:
+            lines.append("| `N` | `K` | Tier | Cheetah AUTO (Engine) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Leopard 2 (AUTO) | Cheetah vs Leo2-GFNI |")
+            lines.append("| ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        else:
+            lines.append("| `N` | `K` | Tier | Cheetah AUTO (Engine) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Cheetah vs Leo2-GFNI |")
+            lines.append("| ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for n in ns:
+            ch = lut.get((n, "cheetah_auto"))
+            k = ch["K"] if ch else next(r["K"] for r in sub_mt if r["N"] == n)
+            tier = ch["cache_tier"] if ch else ""
+            eng = ch["engine_detail"] if ch else ""
+            l1 = lut.get((n, "leopard_v1"))
+            l2a = lut.get((n, "leopard2_avx2"))
+            l2g = lut.get((n, "leopard2_gfni"))
+            l2x = lut.get((n, "leopard2_avx512"))
+            l2u = lut.get((n, "leopard2_auto"))
+            if has_l2u:
+                lines.append(
+                    f"| {n:,} | {k:,} | {tier} | **{fmt_pair(ch)}** ({eng}) | {fmt_pair(l1)} | {fmt_pair(l2a)} | {fmt_pair(l2g)} | {fmt_pair(l2x)} | {fmt_pair(l2u)} | {fmt_ratio(ch, l2g)} |"
+                )
+            else:
+                lines.append(
+                    f"| {n:,} | {k:,} | {tier} | **{fmt_pair(ch)}** ({eng}) | {fmt_pair(l1)} | {fmt_pair(l2a)} | {fmt_pair(l2g)} | {fmt_pair(l2x)} | {fmt_ratio(ch, l2g)} |"
+                )
+        lines.append("")
+
+    # Table 3: Realistic Production Workloads
+    for suite_name, tmode, cmode, heading in [
+        ("packet_fec", "1T", "warm", "### Realistic Workload A — Packet / Video / QUIC FEC (1T, Warm, `Enc / Dec` GB/s)"),
+        ("object_storage", "MT", "cold", "### Realistic Workload B — Distributed Object Storage / Ceph / S3 (MT, Cold DRAM `>= 512 MiB` Slab, `Enc / Dec` GB/s)"),
+        ("archival_dram", "MT", "warm", "### Realistic Workload C — Huge Archival / AI Checkpoints (MT, 1–4 GiB True DRAM, `S = 64 KiB`, `Enc / Dec` GB/s)"),
+    ]:
+        sub = [
+            r for r in rows
+            if r["suite"] == suite_name and r["threads_mode"] == tmode and r["cache_mode"] == cmode
+        ]
+        if not sub:
+            continue
+        wls: List[str] = []
+        for r in sub:
+            if r["workload_label"] not in wls:
+                wls.append(r["workload_label"])
+        lut = {(r["workload_label"], r["codec_id"]): r for r in sub}
+        has_l2u = any(r["codec_id"] == "leopard2_auto" for r in sub)
+        has_isg = any(r["codec_id"] == "isal_gfni" for r in sub)
+        lines.append(heading)
+        lines.append("")
+        hdr = ["Workload", "Cheetah AUTO (256b GFNI)", "Leopard v1 (AVX2)", "Leopard 2 (AVX2)", "Leopard 2 (256b GFNI)", "Leopard 2 (AVX-512VL)"]
+        if has_l2u:
+            hdr.append("Leopard 2 (AUTO)")
+        if has_isg:
+            hdr.append("ISA-L (GFNI)")
+        hdr.append("Cheetah vs Leo2-GFNI")
+        lines.append("| " + " | ".join(hdr) + " |")
+        lines.append("| :--- | " + " | ".join([":---:"] * (len(hdr) - 1)) + " |")
+        for wl in wls:
+            ch = lut.get((wl, "cheetah_auto"))
+            l1 = lut.get((wl, "leopard_v1"))
+            l2a = lut.get((wl, "leopard2_avx2"))
+            l2g = lut.get((wl, "leopard2_gfni"))
+            l2x = lut.get((wl, "leopard2_avx512"))
+            l2u = lut.get((wl, "leopard2_auto"))
+            isg = lut.get((wl, "isal_gfni"))
+            row_cells = [wl, f"**{fmt_pair(ch)}**", fmt_pair(l1), fmt_pair(l2a), fmt_pair(l2g), fmt_pair(l2x)]
+            if has_l2u:
+                row_cells.append(fmt_pair(l2u))
+            if has_isg:
+                row_cells.append(fmt_pair(isg))
+            row_cells.append(fmt_ratio(ch, l2g))
+            lines.append("| " + " | ".join(row_cells) + " |")
+        lines.append("")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+# =============================================================================
+# Built-in Self-Test (Synthetic Smoke Check — Writes Only to Temp Dir)
+# =============================================================================
+
+def run_self_test() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        csv_p = tdir / "mock.csv"
+        fieldnames = [
+            "suite", "workload_label", "N", "K", "M", "rate", "shard_bytes",
+            "working_set_bytes", "cache_tier", "cache_mode", "buffer_rotations",
+            "threads_mode", "num_threads", "codec_id", "codec_label", "isa_class",
+            "engine_detail", "encode_goodput_gbs", "encode_wire_gbs",
+            "decode_goodput_gbs", "decode_wire_gbs", "encode_median_ns",
+            "encode_p10_ns", "encode_p90_ns", "decode_median_ns",
+            "decode_p10_ns", "decode_p90_ns", "decode_random_goodput_gbs",
+            "verified_all_5_patterns",
+        ]
+        mock_rows: List[Dict[str, Any]] = []
+        for s in (4096, 65536):
+            for n in (16, 64, 256, 512, 4096, 16384, 32640, 32896, 65536):
+                k = round(n * 0.75)
+                for tm, nt in (("1T", 1), ("MT", 64)):
+                    for cid, mult in (
+                        ("cheetah_auto", 1.0),
+                        ("cheetah_fafft", 0.9 if n < 16384 else 1.05),
+                        ("cheetah_tower", 1.0 if n < 16384 else 0.55),
+                        ("leopard2_avx512", 0.8),
+                        ("leopard2_gfni", 0.65),
+                        ("leopard2_avx2", 0.45),
+                        ("leopard_v1", 0.35),
+                        ("isal_gfni", 0.5),
+                    ):
+                        if cid == "isal_gfni" and n > 256:
+                            continue
+                        if cid in ("cheetah_fafft", "cheetah_tower") and n <= 256:
+                            continue
+                        base = (40.0 if tm == "1T" else 180.0) / math.log2(n) * mult
+                        mock_rows.append({
+                            "suite": "scaling_a", "workload_label": f"{k}+{n-k}",
+                            "N": n, "K": k, "M": n - k, "rate": k / n, "shard_bytes": s,
+                            "working_set_bytes": n * s, "cache_tier": "DRAM" if n * s > 256 * 1024 * 1024 else "L3-Agg",
+                            "cache_mode": "warm", "buffer_rotations": 1, "threads_mode": tm,
+                            "num_threads": nt, "codec_id": cid, "codec_label": cid,
+                            "isa_class": "AVX2+GFNI", "engine_detail": "Regime2A" if n >= 16384 else "Regime2B",
+                            "encode_goodput_gbs": base, "encode_wire_gbs": base / 0.75,
+                            "decode_goodput_gbs": base * 0.55, "decode_wire_gbs": base * 0.55 / 0.75,
+                            "encode_median_ns": 1000.0, "encode_p10_ns": 950.0, "encode_p90_ns": 1050.0,
+                            "decode_median_ns": 1800.0, "decode_p10_ns": 1750.0, "decode_p90_ns": 1850.0,
+                            "decode_random_goodput_gbs": base * 0.5, "verified_all_5_patterns": 1,
+                        })
+        for suite, tm, cm, wls in [
+            ("packet_fec", "1T", "warm", [("10+4 (1.4KB)", 14, 10, 1408), ("64+16 (4KB)", 80, 64, 4096)]),
+            ("object_storage", "MT", "cold", [("16+4 (64KB)", 20, 16, 65536), ("1024+256 (64KB)", 1280, 1024, 65536)]),
+            ("archival_dram", "MT", "warm", [("24480+8160 (2GB)", 32640, 24480, 65536), ("49152+16384 (4GB)", 65536, 49152, 65536)]),
+        ]:
+            for wl, n, k, s in wls:
+                for cid, mult in (("cheetah_auto", 1.0), ("leopard2_avx512", 0.75), ("leopard2_gfni", 0.6), ("leopard2_avx2", 0.4), ("leopard_v1", 0.3)):
+                    mock_rows.append({
+                        "suite": suite, "workload_label": wl, "N": n, "K": k, "M": n - k,
+                        "rate": k / n, "shard_bytes": s, "working_set_bytes": n * s,
+                        "cache_tier": "DRAM", "cache_mode": cm, "buffer_rotations": 1,
+                        "threads_mode": tm, "num_threads": 1 if tm == "1T" else 64,
+                        "codec_id": cid, "codec_label": cid, "isa_class": "AVX2+GFNI",
+                        "engine_detail": "AUTO", "encode_goodput_gbs": 50.0 * mult,
+                        "encode_wire_gbs": 66.0 * mult, "decode_goodput_gbs": 30.0 * mult,
+                        "decode_wire_gbs": 40.0 * mult, "encode_median_ns": 1000.0,
+                        "encode_p10_ns": 950.0, "encode_p90_ns": 1050.0,
+                        "decode_median_ns": 1500.0, "decode_p10_ns": 1450.0,
+                        "decode_p90_ns": 1550.0, "decode_random_goodput_gbs": 28.0 * mult,
+                        "verified_all_5_patterns": 1,
+                    })
+        with csv_p.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w.writeheader()
+            w.writerows(mock_rows)
+
+        loaded = load_csv_rows(csv_p)
+        plot_scaling_1t(loaded, tdir / "c1.png")
+        plot_scaling_mt_dram(loaded, tdir / "c2.png")
+        plot_realistic_workloads(loaded, tdir / "c3.png")
+        plot_fafft_architecture(tdir / "c4.png")
+        generate_markdown_tables(loaded, tdir / "tables.md")
+        for fn in ("c1.png", "c2.png", "c3.png", "c4.png", "tables.md"):
+            p = tdir / fn
+            assert p.exists() and p.stat().st_size > 1000, f"Missing or tiny output: {p}"
+    print("[self-test] plot_benchmarks.py PASSED (all 4 charts + benchmark_tables.md).")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Generate Cheetah vs Leopard benchmark charts and tables.")
+    ap.add_argument("--csv", type=Path, default=None, help="Path to vs_actual_leopard.csv")
+    ap.add_argument("--out-charts", type=Path, default=Path("/home/catid/cheetah/docs/charts"))
+    ap.add_argument("--out-tables", type=Path, default=Path("/home/catid/cheetah/docs/benchmark_tables.md"))
+    ap.add_argument("--arch-only", action="store_true", help="Only render fafft_architecture.png")
+    ap.add_argument("--self-test", action="store_true", help="Run synthetic smoke test in temp dir")
+    args = ap.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return 0
+
+    plot_fafft_architecture(args.out_charts / "fafft_architecture.png")
+    print(f"Wrote {args.out_charts / 'fafft_architecture.png'}")
+
+    if args.arch_only:
+        return 0
+
+    if not args.csv or not args.csv.exists():
+        print(f"ERROR: CSV file not found: {args.csv}", file=sys.stderr)
+        return 1
+
+    rows = load_csv_rows(args.csv)
+    if not rows:
+        print(f"ERROR: CSV file has no data rows: {args.csv}", file=sys.stderr)
+        return 1
+
+    plot_scaling_1t(rows, args.out_charts / "scaling_1t_vs_leopard.png")
+    plot_scaling_mt_dram(rows, args.out_charts / "scaling_mt_dram_vs_leopard.png")
+    plot_realistic_workloads(rows, args.out_charts / "realistic_workloads_vs_leopard.png")
+    generate_markdown_tables(rows, args.out_tables)
+    print(f"Generated 4 charts in {args.out_charts} and tables in {args.out_tables} from {len(rows)} rows.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

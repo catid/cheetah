@@ -1,0 +1,164 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "fafft/codec_api.hpp"
+#include "fafft/gf256.hpp"
+#include "fafft/gf65536_tower.hpp"
+
+namespace fafft {
+
+// ============================================================================
+// Regime 0: Fast Direct Erasure Coding Kernels (AVX2 + VEX GFNI)
+//
+// Specialized paths:
+//   - N == 1 or R == 0 (M == 0): zero-copy no-op / aligned AVX2 memcpy helper
+//   - R == 1 (M == 1): pure RAID-5 _mm256_xor_si256 multi-stream reduction
+//   - R == 2 (M == 2, N <= 256): fused single-stream RAID-6 (P = XOR, Q = GFNI)
+//   - General Regime 0: register-blocked Direct Cauchy / Vandermonde GFNI kernel
+//     keeping 8-10 YMM accumulators live in registers while streaming each
+//     source shard once from L1/L2 (zero inner-loop YMM spills).
+// ============================================================================
+
+// Aligned / unaligned AVX2 shard copy fastpath (64B-unrolled, zero spills).
+void regime0_copy_shard_avx2(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept;
+
+// Pure AVX2 RAID-5 multi-stream XOR reduction: dst[0..bytes) = XOR_{j=0..num_src-1} srcs[j].
+void regime0_raid5_xor_avx2(uint8_t* dst,
+                            const uint8_t* const* srcs,
+                            uint32_t num_src,
+                            size_t bytes) noexcept;
+
+// Fused single-stream RAID-6 (P, Q) reduction over GF(2^8) (0x11B):
+//   dst_p = XOR_j srcs[j],  dst_q = XOR_j gf256_mul(coefs_q[j], srcs[j]).
+void regime0_raid6_pq_gfni(uint8_t* dst_p,
+                           uint8_t* dst_q,
+                           const uint8_t* const* srcs,
+                           const uint8_t* coefs_q,
+                           uint32_t num_src,
+                           size_t bytes) noexcept;
+
+// Register-blocked GF(2^8) GFNI matrix-vector multiply over shards:
+//   dsts[r] = XOR_{j=0..num_src-1} gf256_mul(mat[r * num_src + j], srcs[j])
+//   for r in [0, num_dst). Keeps 10 YMM accumulators live per tile (zero spills).
+void regime0_matmul_gf256_gfni(uint8_t* const* dsts,
+                               uint32_t num_dst,
+                               const uint8_t* const* srcs,
+                               uint32_t num_src,
+                               const uint8_t* row_major_mat,
+                               size_t bytes,
+                               size_t chunk_bytes = 4096) noexcept;
+
+// Register-blocked GF(2^16) planar quadratic-tower GFNI matrix-vector multiply:
+//   Pre-folds each w = mat[r * num_src + j] into (k0, k1, k2) (3 vgf2p8mulb)
+//   and keeps 8-10 planar YMM accumulators live per tile (zero spills).
+//   bytes must be a multiple of 64.
+//   If planar_altmap == true: each 64B block is [32 lo bytes | 32 hi bytes] (zero shuffle).
+//   If planar_altmap == false: each 64B block is 32 interleaved uint16_t symbols.
+void regime0_matmul_gf65536_gfni(uint8_t* const* dsts,
+                                 uint32_t num_dst,
+                                 const uint8_t* const* srcs,
+                                 uint32_t num_src,
+                                 const uint16_t* row_major_mat,
+                                 uint8_t alpha,
+                                 size_t bytes,
+                                 bool planar_altmap = true,
+                                 size_t chunk_bytes = 4096) noexcept;
+
+// ============================================================================
+// Systematic Regime 0 Codecs implementing IErasureCodec
+// ============================================================================
+
+class Regime0DirectGF256 final : public IErasureCodec {
+public:
+    // Any 1 <= K <= N <= 256.
+    //   M == 0: no-op fastpath
+    //   M == 1: pure RAID-5 XOR
+    //   M == 2: fused RAID-6 (P = XOR, Q = g^j * D_j)
+    //   M >= 3: systematic MDS Cauchy matrix C[r, j] = 1 / ((K + r) ^ j)
+    //           (or custom Lagrange matrix when eval_points is provided).
+    Regime0DirectGF256(uint32_t N,
+                       uint32_t K,
+                       uint32_t chunk_bytes = 4096,
+                       std::vector<uint8_t> custom_eval_points = {});
+
+    const char* name() const noexcept override { return "Regime0DirectGF256"; }
+    CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
+    const ScheduleConfig& config() const noexcept override { return cfg_; }
+    size_t min_shard_alignment() const noexcept override { return 64; }
+    size_t shard_size_granularity() const noexcept override { return 64; }
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override;
+
+    CodecStatus encode(const uint8_t* const* data_shards,
+                       uint8_t* const* parity_shards,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr) const override;
+
+    CodecStatus decode(uint8_t* const* shards,
+                       const uint8_t* erased_mask,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr,
+                       DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    const std::vector<uint8_t>& parity_matrix() const noexcept { return parity_mat_; }
+
+private:
+    ScheduleConfig cfg_{};
+    bool is_raid5_fastpath_ = false;
+    bool is_raid6_fastpath_ = false;
+    std::vector<uint8_t> raid6_q_coefs_;  // Length K: g^j = exp[j]
+    std::vector<uint8_t> parity_mat_;     // M x K row-major systematic parity matrix
+};
+
+class Regime0DirectGF65536 final : public IErasureCodec {
+public:
+    // Any 1 <= K <= N <= 65536 (intended for Regime 0 small N or small M).
+    // Uses systematic Cauchy matrix C[r, j] = 1 / ((K + r) ^ j) over
+    // GF(2^16) = GF(2^8)[u] / (u^2 + u + alpha) (100% MDS for all N <= 65536).
+    // planar_altmap = true treats each 64B chunk directly as [32 lo | 32 hi]
+    // (zero shuffle overhead, matching Leopard ALTMAP); false converts
+    // interleaved 16-bit symbols on load/store.
+    Regime0DirectGF65536(uint32_t N,
+                         uint32_t K,
+                         uint8_t alpha = kDefaultTowerAlpha,
+                         bool planar_altmap = true,
+                         uint32_t chunk_bytes = 4096,
+                         std::vector<uint16_t> custom_eval_points = {});
+
+    const char* name() const noexcept override { return "Regime0DirectGF65536"; }
+    CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
+    const ScheduleConfig& config() const noexcept override { return cfg_; }
+    size_t min_shard_alignment() const noexcept override { return 64; }
+    size_t shard_size_granularity() const noexcept override { return 64; }
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override;
+
+    CodecStatus encode(const uint8_t* const* data_shards,
+                       uint8_t* const* parity_shards,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr) const override;
+
+    CodecStatus decode(uint8_t* const* shards,
+                       const uint8_t* erased_mask,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr,
+                       DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    uint8_t alpha() const noexcept { return alpha_; }
+    bool planar_altmap() const noexcept { return planar_altmap_; }
+    const std::vector<uint16_t>& parity_matrix() const noexcept { return parity_mat_; }
+
+private:
+    ScheduleConfig cfg_{};
+    uint8_t alpha_ = kDefaultTowerAlpha;
+    bool planar_altmap_ = true;
+    bool is_raid5_fastpath_ = false;
+    std::vector<uint16_t> parity_mat_;  // M x K row-major systematic parity matrix
+};
+
+}  // namespace fafft

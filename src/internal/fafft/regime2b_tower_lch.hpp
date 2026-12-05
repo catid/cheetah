@@ -1,0 +1,107 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "fafft/codec_api.hpp"
+#include "fafft/gf256.hpp"
+#include "fafft/gf65536_tower.hpp"
+
+namespace fafft {
+
+// ============================================================================
+// Regime 2B (> 2^8): Pre-Folded Subfield-Collapsed Quadratic Tower LCH-AFFT
+//   GF(2^16) = GF(2^8)[u] / (u^2 + u + alpha), Tr(alpha) = 1
+//
+// Features:
+//   - Canonical PhiLCH16 unified phi_8-invariant Cantor basis (8 pure-GF(2^8)
+//     plane-decoupled subfield stages + <= 8 L1d-resident GF(2^16) tower stages)
+//     AND full support for arbitrary ordered F_2-bases, all 128 valid alphas,
+//     arbitrary affine_shift gamma, and optional invertible GL_8(F_2) conjugation
+//     (directly supporting all 80 Level-1 bases in algebraic_search.hpp).
+//   - Zero-shuffle 64B ALTMAP fastpath (`use_planar_layout == true`: [32B lo | 32B hi])
+//     and in-lane 64B deinterleave/interleave (`use_planar_layout == false`).
+//   - Spill-free VEX AVX2 + GFNI kernels (strictly ymm0..ymm15, zero AVX-512):
+//     * Pure-GF(2^8) Subfield Radix-8 (3 stages/pass), 2-plane Radix-4,
+//       Stage-Decoupled Depth-1 F_4 Radix-4, and Radix-2.
+//     * Pre-folded 3-vgf2p8mulb GF(2^16) Tower Radix-2 (all 15 TwiddleKind loci),
+//       2-stage fused Cantor Radix-4, and Stage-Decoupled Depth-1 F_4 Radix-4.
+//   - Full 3-profile systematic RS (`HighRate -> LowRate -> MidRateFull`,
+//     N = 1..65,536, incl. full-domain mid-rate such as (65536, 40000, 25536)),
+//     O(N_par log N_par) active-parent FWHT locator, IT2026 Alg 4 & Alg 5,
+//     general-basis formal derivative, cache-oblivious L1d/L2 sub-FFT fusion,
+//     prefetch/unroll/NT-store tuning, and 1..128T PinnedThreadPool dispatch.
+// ============================================================================
+
+enum class LCHProfile : uint8_t {
+    Auto = 0,
+    HighRate = 1,
+    LowRate = 2,
+    MidRateFull = 3
+};
+
+// Build a canonical PhiLCH16 ScheduleConfig (unified phi_8-invariant Cantor basis:
+// v[0..7] = cb8, v[8..15] = u * cb8, affine_shift = 0, 8 pure-GF(2^8) subfield stages).
+ScheduleConfig make_default_regime2b_config(
+    uint32_t N,
+    uint32_t K,
+    uint8_t tower_alpha = kDefaultTowerAlpha,
+    bool use_planar_layout = true,
+    StageRadix primary_radix = StageRadix::Radix8,
+    ParallelStrategy strategy = ParallelStrategy::ShardChunkParallel,
+    uint32_t num_threads = 1,
+    uint32_t chunk_bytes = 4096);
+
+class Regime2BTowerLCH final : public IErasureCodec {
+public:
+    explicit Regime2BTowerLCH(const ScheduleConfig& config,
+                              bool use_nt_stores = false,
+                              LCHProfile force_profile = LCHProfile::Auto);
+    ~Regime2BTowerLCH() override;
+
+    Regime2BTowerLCH(const Regime2BTowerLCH&) = delete;
+    Regime2BTowerLCH& operator=(const Regime2BTowerLCH&) = delete;
+
+    const char* name() const noexcept override { return "Regime2B_TowerLCH_GF65536"; }
+    CodecFamily family() const noexcept override { return CodecFamily::Regime2B_TowerLCH; }
+    const ScheduleConfig& config() const noexcept override { return cfg_; }
+
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override;
+
+    CodecStatus encode(const uint8_t* const* data_shards,
+                       uint8_t* const* parity_shards,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr) const override;
+
+    CodecStatus decode(uint8_t* const* shards,
+                       const uint8_t* erased_mask,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr,
+                       DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    // Evaluation points ordered [data_0..data_{K-1}, parity_0..parity_{M-1}] in GF(2^16).
+    // When is_unshortened() is true and gl8_conjugation == identity, encode()/decode() match
+    // ReferenceRSCodecGF65536(N, K, alpha, systematic_eval_points()) bit-for-bit!
+    std::vector<uint16_t> systematic_eval_points() const;
+
+    LCHProfile profile() const noexcept;
+    bool is_unshortened() const noexcept;
+    uint32_t parent_size() const noexcept;
+    uint32_t block_size() const noexcept;
+    uint32_t subfield_stage_count() const noexcept;
+    bool use_nt_stores() const noexcept;
+
+private:
+    struct Impl;
+    ScheduleConfig cfg_{};
+    std::unique_ptr<Impl> impl_;
+};
+
+// Factory hook matching src/optimizer/level2_systems_hc.cpp (`make_regime2b_codec(sc)`).
+std::unique_ptr<IErasureCodec> make_regime2b_codec(const ScheduleConfig& config);
+
+}  // namespace fafft
