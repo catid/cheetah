@@ -14,6 +14,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <type_traits>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 # if defined(_MSC_VER)
@@ -176,20 +179,26 @@ bool is_initialized_ok() noexcept {
 }
 
 bool isa_is_available(CheetahCpuIsa isa) noexcept {
+    using IsaInt = std::underlying_type_t<CheetahCpuIsa>;
+    IsaInt raw = 0;
+    std::memcpy(&raw, &isa, sizeof(raw));
     const uint32_t caps = cached_host_caps();
-    switch (isa) {
-        case CHEETAH_ISA_AUTO:      return true;
-        case CHEETAH_ISA_SCALAR:    return (caps & kCapScalar) != 0u;
-        case CHEETAH_ISA_SSSE3:     return (caps & kCapSsse3) != 0u;
-        case CHEETAH_ISA_AVX2:      return (caps & kCapAvx2) != 0u;
-        case CHEETAH_ISA_AVX2_GFNI: return (caps & kCapAvx2Gfni) != 0u;
-        case CHEETAH_ISA_NEON:      return (caps & kCapNeon) != 0u;
+    switch (raw) {
+        case static_cast<IsaInt>(CHEETAH_ISA_AUTO):      return true;
+        case static_cast<IsaInt>(CHEETAH_ISA_SCALAR):    return (caps & kCapScalar) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_SSSE3):     return (caps & kCapSsse3) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX2):      return (caps & kCapAvx2) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX2_GFNI): return (caps & kCapAvx2Gfni) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_NEON):      return (caps & kCapNeon) != 0u;
+        default:                                         return false;
     }
-    return false;
 }
 
 CheetahCpuIsa resolve_isa(CheetahCpuIsa requested) noexcept {
-    if (requested != CHEETAH_ISA_AUTO) {
+    using IsaInt = std::underlying_type_t<CheetahCpuIsa>;
+    IsaInt raw = 0;
+    std::memcpy(&raw, &requested, sizeof(raw));
+    if (raw != static_cast<IsaInt>(CHEETAH_ISA_AUTO)) {
         return requested;
     }
     const uint32_t caps = cached_host_caps();
@@ -233,46 +242,55 @@ CHEETAH_EXPORT CheetahOptions cheetah_options_default(void) {
 }
 
 CHEETAH_EXPORT const char* cheetah_result_string(CheetahResult result) {
-    switch (result) {
-        case CHEETAH_SUCCESS:              return "CHEETAH_SUCCESS";
-        case CHEETAH_NEED_MORE_DATA:       return "CHEETAH_NEED_MORE_DATA";
-        case CHEETAH_INVALID_ARGUMENT:     return "CHEETAH_INVALID_ARGUMENT";
-        case CHEETAH_INVALID_COUNTS:       return "CHEETAH_INVALID_COUNTS";
-        case CHEETAH_INVALID_SIZE:         return "CHEETAH_INVALID_SIZE";
-        case CHEETAH_BAD_ALIGNMENT:        return "CHEETAH_BAD_ALIGNMENT";
-        case CHEETAH_WORKSPACE_TOO_SMALL:  return "CHEETAH_WORKSPACE_TOO_SMALL";
-        case CHEETAH_UNSUPPORTED:          return "CHEETAH_UNSUPPORTED";
-        case CHEETAH_PLATFORM_UNSUPPORTED: return "CHEETAH_PLATFORM_UNSUPPORTED";
-        case CHEETAH_NOT_INITIALIZED:      return "CHEETAH_NOT_INITIALIZED";
-        case CHEETAH_OUT_OF_MEMORY:        return "CHEETAH_OUT_OF_MEMORY";
-        case CHEETAH_INTERNAL_ERROR:       return "CHEETAH_INTERNAL_ERROR";
+    using ResInt = std::underlying_type_t<CheetahResult>;
+    ResInt raw = 0;
+    std::memcpy(&raw, &result, sizeof(raw));
+    switch (raw) {
+        case static_cast<ResInt>(CHEETAH_SUCCESS):              return "CHEETAH_SUCCESS";
+        case static_cast<ResInt>(CHEETAH_NEED_MORE_DATA):       return "CHEETAH_NEED_MORE_DATA";
+        case static_cast<ResInt>(CHEETAH_INVALID_ARGUMENT):     return "CHEETAH_INVALID_ARGUMENT";
+        case static_cast<ResInt>(CHEETAH_INVALID_COUNTS):       return "CHEETAH_INVALID_COUNTS";
+        case static_cast<ResInt>(CHEETAH_INVALID_SIZE):         return "CHEETAH_INVALID_SIZE";
+        case static_cast<ResInt>(CHEETAH_BAD_ALIGNMENT):        return "CHEETAH_BAD_ALIGNMENT";
+        case static_cast<ResInt>(CHEETAH_WORKSPACE_TOO_SMALL):  return "CHEETAH_WORKSPACE_TOO_SMALL";
+        case static_cast<ResInt>(CHEETAH_UNSUPPORTED):          return "CHEETAH_UNSUPPORTED";
+        case static_cast<ResInt>(CHEETAH_PLATFORM_UNSUPPORTED): return "CHEETAH_PLATFORM_UNSUPPORTED";
+        case static_cast<ResInt>(CHEETAH_NOT_INITIALIZED):      return "CHEETAH_NOT_INITIALIZED";
+        case static_cast<ResInt>(CHEETAH_OUT_OF_MEMORY):        return "CHEETAH_OUT_OF_MEMORY";
+        case static_cast<ResInt>(CHEETAH_INTERNAL_ERROR):       return "CHEETAH_INTERNAL_ERROR";
+        default:                                                return "CHEETAH_UNKNOWN_RESULT";
     }
-    return "CHEETAH_UNKNOWN_RESULT";
 }
 
 CHEETAH_EXPORT const char* cheetah_engine_name(CheetahEngine engine) {
-    switch (engine) {
-        case CHEETAH_ENGINE_AUTO:         return "AUTO";
-        case CHEETAH_ENGINE_DIRECT:       return "DIRECT";
-        case CHEETAH_ENGINE_GF256_LCH:    return "GF256_LCH";
-        case CHEETAH_ENGINE_TOWER_LCH:    return "TOWER_LCH_GF65536";
-        case CHEETAH_ENGINE_FAFFT:        return "FAFFT_LCH";
-        case CHEETAH_ENGINE_FAFFT_DIRECT: return "FAFFT_DIRECT_3A";
-        case CHEETAH_ENGINE_FAFFT_DEG4:   return "FAFFT_DEG4_4B";
+    using EngInt = std::underlying_type_t<CheetahEngine>;
+    EngInt raw = 0;
+    std::memcpy(&raw, &engine, sizeof(raw));
+    switch (raw) {
+        case static_cast<EngInt>(CHEETAH_ENGINE_AUTO):         return "AUTO";
+        case static_cast<EngInt>(CHEETAH_ENGINE_DIRECT):       return "DIRECT";
+        case static_cast<EngInt>(CHEETAH_ENGINE_GF256_LCH):    return "GF256_LCH";
+        case static_cast<EngInt>(CHEETAH_ENGINE_TOWER_LCH):    return "TOWER_LCH_GF65536";
+        case static_cast<EngInt>(CHEETAH_ENGINE_FAFFT):        return "FAFFT_LCH";
+        case static_cast<EngInt>(CHEETAH_ENGINE_FAFFT_DIRECT): return "FAFFT_DIRECT_3A";
+        case static_cast<EngInt>(CHEETAH_ENGINE_FAFFT_DEG4):   return "FAFFT_DEG4_4B";
+        default:                                               return "UNKNOWN_ENGINE";
     }
-    return "UNKNOWN_ENGINE";
 }
 
 CHEETAH_EXPORT const char* cheetah_isa_name(CheetahCpuIsa isa) {
-    switch (isa) {
-        case CHEETAH_ISA_AUTO:      return "AUTO";
-        case CHEETAH_ISA_SCALAR:    return "SCALAR";
-        case CHEETAH_ISA_SSSE3:     return "SSSE3";
-        case CHEETAH_ISA_AVX2:      return "AVX2";
-        case CHEETAH_ISA_AVX2_GFNI: return "AVX2_GFNI";
-        case CHEETAH_ISA_NEON:      return "NEON";
+    using IsaInt = std::underlying_type_t<CheetahCpuIsa>;
+    IsaInt raw = 0;
+    std::memcpy(&raw, &isa, sizeof(raw));
+    switch (raw) {
+        case static_cast<IsaInt>(CHEETAH_ISA_AUTO):      return "AUTO";
+        case static_cast<IsaInt>(CHEETAH_ISA_SCALAR):    return "SCALAR";
+        case static_cast<IsaInt>(CHEETAH_ISA_SSSE3):     return "SSSE3";
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX2):      return "AVX2";
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX2_GFNI): return "AVX2_GFNI";
+        case static_cast<IsaInt>(CHEETAH_ISA_NEON):      return "NEON";
+        default:                                         return "UNKNOWN_ISA";
     }
-    return "UNKNOWN_ISA";
 }
 
 CHEETAH_EXPORT size_t cheetah_alignment(void) {
@@ -284,13 +302,10 @@ CHEETAH_EXPORT size_t cheetah_granularity(void) {
 }
 
 CHEETAH_EXPORT void* cheetah_alloc_aligned(size_t bytes) {
-    if (bytes == 0u) {
+    if (bytes == 0u || bytes > (std::numeric_limits<size_t>::max() - (CHEETAH_ALIGNMENT - 1u))) {
         return nullptr;
     }
     const size_t rounded = (bytes + (CHEETAH_ALIGNMENT - 1u)) & ~size_t(CHEETAH_ALIGNMENT - 1u);
-    if (rounded < bytes) {
-        return nullptr;  // Overflow
-    }
 #if defined(_WIN32)
     return _aligned_malloc(rounded, CHEETAH_ALIGNMENT);
 #else

@@ -2,6 +2,8 @@
 // Targets Raspberry Pi 3/4/5, Apple Silicon (M1-M4), AWS Graviton, Snapdragon ARM64.
 // ZERO STL headers -> ZERO COMDAT symbol poisoning!
 
+#if defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64)
+
 #include "vec_ops_neon.hpp"
 #include "portable_kernels_template.hpp"
 
@@ -12,3 +14,5 @@ const PortableKernelTable& get_portable_kernels_neon() noexcept {
 }
 
 }  // namespace fafft::portable
+
+#endif  // defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64)

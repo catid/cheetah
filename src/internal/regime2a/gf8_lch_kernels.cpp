@@ -1,6 +1,8 @@
 // Strictly pure-POD AVX2 + VEX GFNI leaf kernels for Regime 2A (FAFFT Variants 3A/3B/4B).
 // ZERO STL containers/templates -> ZERO COMDAT symbol poisoning across baseline TUs!
 
+#if defined(__x86_64__) || defined(_M_X64)
+
 #include "r2a_kernel_table.hpp"
 
 #include <cassert>
@@ -834,7 +836,7 @@ namespace {
 void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, size_t nbytes,
                      uint32_t shift, int log_size, const LchKernelOpts& opts,
                      uint32_t input_limit, uint32_t output_limit) noexcept {
-    if (log_size <= 0) return;
+    if (log_size <= 0 || log_size > 8) return;
     const uint32_t size = 1u << log_size;
     if (output_limit == 0u || output_limit > size) output_limit = size;
     if (input_limit == 0u || input_limit > size) input_limit = size;
@@ -949,10 +951,11 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
 
     // L1d-resident bottom stages: march down from log_size - 1 to 0 using Radix-8 / Radix-4 / Radix-2
     int s = log_size - 1;
-    while (s >= 0) {
+    while (s >= 0 && s < 8) {
         const uint8_t rad = desired_radix_u8(opts, s, s + 1);
         if (rad == kR2ARadix8 && s >= 2) {
             const int s0 = s - 2;
+            if (s0 < 0 || s0 > 5) break;
             const uint32_t sub = 1u << s0;
             const uint32_t step = sub << 3;
             const size_t sub_stride = static_cast<size_t>(sub) * stride;
@@ -974,6 +977,7 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
         } else if ((rad == kR2ARadix4_Cantor || rad == kR2ARadix4_DecoupledF4) &&
                    s >= 1 && !should_peel_r2_for_f4_u8(ctx, rad, s)) {
             const int s0 = s - 1;
+            if (s0 < 0 || s0 > 6) break;
             const uint32_t sub = 1u << s0;
             const uint32_t step = sub << 2;
             const size_t sub_stride = static_cast<size_t>(sub) * stride;
@@ -1035,7 +1039,7 @@ CHEETAH_NOINLINE void gf8_r2_inv_zero_hi_loop(uint8_t* __restrict lo,
 void gf8_lch_ifft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, size_t nbytes,
                       uint32_t shift, int log_size, const LchKernelOpts& opts,
                       uint32_t input_limit) noexcept {
-    if (log_size <= 0) return;
+    if (log_size <= 0 || log_size > 8) return;
     const uint32_t size = 1u << log_size;
     if (input_limit == 0u || input_limit > size) input_limit = size;
 
@@ -1150,6 +1154,7 @@ void gf8_lch_ifft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, si
         const int s0 = groups[g].s0;
         const uint8_t rad = groups[g].rad;
         if (groups[g].width == 3) {
+            if (s0 < 0 || s0 > 5) break;
             const uint32_t sub = 1u << s0;
             const uint32_t step = sub << 3;
             const size_t sub_stride = static_cast<size_t>(sub) * stride;
@@ -1168,6 +1173,7 @@ void gf8_lch_ifft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, si
                 }
             }
         } else if (groups[g].width == 2) {
+            if (s0 < 0 || s0 > 6) break;
             const uint32_t sub = 1u << s0;
             const uint32_t step = sub << 2;
             const size_t sub_stride = static_cast<size_t>(sub) * stride;
@@ -3064,13 +3070,12 @@ void fwht_mod65535_u16(uint16_t* arr, uint32_t n) noexcept {
 
 }  // namespace
 
-void fwht_mod65535(uint32_t* arr, uint32_t n) noexcept {
-    // Fast 16-lane AVX2 implementation via temporary packed uint16_t view for n <= 65536
-    if (n <= 65536u) {
-        alignas(32) uint16_t tmp[65536];
-        for (uint32_t i = 0u; i < n; ++i) tmp[i] = static_cast<uint16_t>(arr[i]);
-        fwht_mod65535_u16(tmp, n);
-        for (uint32_t i = 0u; i < n; ++i) arr[i] = tmp[i];
+void fwht_mod65535(uint32_t* arr, uint32_t n, uint16_t* tmp_u16) noexcept {
+    // Fast 16-lane AVX2 implementation using caller-supplied uint16_t scratch (zero large stack arrays).
+    if (tmp_u16 != nullptr && n <= 65536u) {
+        for (uint32_t i = 0u; i < n; ++i) tmp_u16[i] = static_cast<uint16_t>(arr[i]);
+        fwht_mod65535_u16(tmp_u16, n);
+        for (uint32_t i = 0u; i < n; ++i) arr[i] = tmp_u16[i];
         return;
     }
     constexpr uint32_t kMod = 65535u;
@@ -3217,3 +3222,5 @@ const R2AKernelTable& r2a_kernels_avx2_gfni() noexcept {
 }
 
 }  // namespace fafft::r2a
+
+#endif  // defined(__x86_64__) || defined(_M_X64)

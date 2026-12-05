@@ -1,3 +1,5 @@
+#if defined(__x86_64__) || defined(_M_X64)
+
 #include "fafft/regime0_direct.hpp"
 #include "regime0_kernels_gfni.hpp"
 
@@ -16,10 +18,6 @@ using r0_gfni::raid6_pq_stripe;
 using r0_gfni::raid6_solve_two_data_inplace_gfni;
 
 namespace {
-
-inline constexpr size_t align64(size_t n) noexcept {
-    return (n + 63u) & ~size_t(63u);
-}
 
 // Zero-allocation Gauss-Jordan inversion over GF(2^8).
 // Overwrites `mat` in place; writes inverse into `inv`.
@@ -194,6 +192,110 @@ void run_matmul_2d_parallel(uint32_t num_dst,
     });
 }
 
+struct DirectGF256Scratch {
+    uint32_t* erased_data = nullptr;
+    uint32_t* surv_data = nullptr;
+    uint32_t* erased_parity = nullptr;
+    uint32_t* surv_parity = nullptr;
+    const uint8_t** srcs_buf = nullptr;
+    uint8_t* coefs_buf = nullptr;
+    uint8_t* b_mat = nullptr;
+    uint8_t* b_inv = nullptr;
+    uint8_t* syn_mat = nullptr;
+    uint8_t** dst_ptrs = nullptr;
+    uint8_t** syn_wptrs = nullptr;
+    const uint8_t** syn_rptrs = nullptr;
+    const uint8_t** shifted_srcs = nullptr;
+    uint8_t** shifted_dsts = nullptr;
+    uint8_t* syn_buf = nullptr;
+    size_t syn_tile = 0u;
+    bool has_syn_buf = false;
+};
+
+DirectGF256Scratch layout_direct_gf256_ws(CheckedWorkspaceLayout& lay,
+                                          size_t K,
+                                          size_t M,
+                                          size_t chunk_bytes,
+                                          size_t shard_bytes) noexcept {
+    DirectGF256Scratch s{};
+    if (M == 0u) return s;
+    const size_t max_ed = std::min(K, M);
+    s.erased_data = lay.alloc_array<uint32_t>(max_ed);
+    s.surv_data = lay.alloc_array<uint32_t>(K);
+    s.erased_parity = lay.alloc_array<uint32_t>(M);
+    s.surv_parity = lay.alloc_array<uint32_t>(M);
+    s.srcs_buf = lay.alloc_array<const uint8_t*>(K);
+    s.coefs_buf = lay.alloc_array<uint8_t>(K);
+    if (M >= 3u) {
+        s.b_mat = lay.alloc_matrix<uint8_t>(max_ed, max_ed);
+        s.b_inv = lay.alloc_matrix<uint8_t>(max_ed, max_ed);
+        s.syn_mat = lay.alloc_matrix<uint8_t>(M, K);
+        s.dst_ptrs = lay.alloc_array<uint8_t*>(M);
+        s.syn_wptrs = lay.alloc_array<uint8_t*>(max_ed);
+        s.syn_rptrs = lay.alloc_array<const uint8_t*>(max_ed);
+        s.shifted_srcs = lay.alloc_array<const uint8_t*>(K);
+        s.shifted_dsts = lay.alloc_array<uint8_t*>(max_ed);
+        s.has_syn_buf = (shard_bytes > 0u) && (max_ed > 32u || shard_bytes < 8192u);
+        if (s.has_syn_buf) {
+            const size_t base_tile = std::max<size_t>(chunk_bytes, size_t{4096u});
+            s.syn_tile = std::min<size_t>(shard_bytes, base_tile);
+            s.syn_buf = lay.alloc_matrix<uint8_t>(max_ed, s.syn_tile);
+        }
+    }
+    return s;
+}
+
+struct DirectGF65536Scratch {
+    uint32_t* erased_data = nullptr;
+    uint32_t* surv_data = nullptr;
+    uint32_t* erased_parity = nullptr;
+    uint32_t* surv_parity = nullptr;
+    const uint8_t** srcs_buf = nullptr;
+    uint16_t* b_mat = nullptr;
+    uint16_t* b_inv = nullptr;
+    uint16_t* syn_mat = nullptr;
+    uint8_t** dst_ptrs = nullptr;
+    uint8_t** syn_wptrs = nullptr;
+    const uint8_t** syn_rptrs = nullptr;
+    const uint8_t** shifted_srcs = nullptr;
+    uint8_t** shifted_dsts = nullptr;
+    uint8_t* syn_buf = nullptr;
+    size_t syn_tile = 0u;
+    bool has_syn_buf = false;
+};
+
+DirectGF65536Scratch layout_direct_gf65536_ws(CheckedWorkspaceLayout& lay,
+                                              size_t K,
+                                              size_t M,
+                                              size_t chunk_bytes,
+                                              size_t shard_bytes) noexcept {
+    DirectGF65536Scratch s{};
+    if (M == 0u) return s;
+    const size_t max_ed = std::min(K, M);
+    s.erased_data = lay.alloc_array<uint32_t>(max_ed);
+    s.surv_data = lay.alloc_array<uint32_t>(K);
+    s.erased_parity = lay.alloc_array<uint32_t>(M);
+    s.surv_parity = lay.alloc_array<uint32_t>(M);
+    s.srcs_buf = lay.alloc_array<const uint8_t*>(K);
+    if (M >= 2u) {
+        s.b_mat = lay.alloc_matrix<uint16_t>(max_ed, max_ed);
+        s.b_inv = lay.alloc_matrix<uint16_t>(max_ed, max_ed);
+        s.syn_mat = lay.alloc_matrix<uint16_t>(M, K);
+        s.dst_ptrs = lay.alloc_array<uint8_t*>(M);
+        s.syn_wptrs = lay.alloc_array<uint8_t*>(max_ed);
+        s.syn_rptrs = lay.alloc_array<const uint8_t*>(max_ed);
+        s.shifted_srcs = lay.alloc_array<const uint8_t*>(K);
+        s.shifted_dsts = lay.alloc_array<uint8_t*>(max_ed);
+        s.has_syn_buf = (shard_bytes > 0u) && (max_ed > 32u || shard_bytes < 8192u);
+        if (s.has_syn_buf) {
+            const size_t base_tile = std::max<size_t>(chunk_bytes, size_t{4096u});
+            s.syn_tile = std::min<size_t>(shard_bytes, base_tile);
+            s.syn_buf = lay.alloc_matrix<uint8_t>(max_ed, s.syn_tile);
+        }
+    }
+    return s;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -341,28 +443,10 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
 }
 
 size_t Regime0DirectGF256::workspace_bytes(size_t shard_bytes) const noexcept {
-    const size_t K = cfg_.K;
-    const size_t M = cfg_.M;
-    if (M == 0u) return 0u;
-    size_t total = 0u;
-    total += align64(M * sizeof(uint32_t));            // erased_data
-    total += align64(K * sizeof(uint32_t));            // surv_data
-    total += align64(M * sizeof(uint32_t));            // erased_parity
-    total += align64(M * sizeof(uint32_t));            // surv_parity
-    total += align64(K * sizeof(const uint8_t*));      // srcs / sd_srcs
-    total += align64(K * sizeof(uint8_t));             // raid6 coefs
-    if (M >= 3u) {
-        total += align64(M * M * sizeof(uint8_t));     // b_mat
-        total += align64(M * M * sizeof(uint8_t));     // b_inv
-        total += align64(M * K * sizeof(uint8_t));     // syn_mat / p_submat
-        total += align64(M * sizeof(uint8_t*));        // dst_ptrs
-        total += align64(M * sizeof(uint8_t*));        // syn_wptrs
-        total += align64(M * sizeof(const uint8_t*));  // syn_rptrs
-        if (M > 32u || shard_bytes < 8192u) {
-            total += align64(M * shard_bytes);         // syn_buf
-        }
-    }
-    return total;
+    if (cfg_.M == 0u) return 0u;
+    CheckedWorkspaceLayout lay;
+    (void)layout_direct_gf256_ws(lay, cfg_.K, cfg_.M, cfg_.chunk_bytes, shard_bytes);
+    return lay.total_bytes();
 }
 
 CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
@@ -459,24 +543,24 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
     }
 
     const size_t req_ws = workspace_bytes(shard_bytes);
-    if (req_ws > 0 && (!workspace.data() || workspace.capacity_bytes() < req_ws)) {
+    if (req_ws == kWorkspaceOverflow ||
+        (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
         return CodecStatus::WorkspaceTooSmall;
     }
 
-    uint8_t* ws_cur = workspace.data();
-    auto alloc_ws = [&](size_t bytes) noexcept -> uint8_t* {
-        uint8_t* p = ws_cur;
-        ws_cur += align64(bytes);
-        return p;
-    };
+    CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
+    const DirectGF256Scratch ws_s =
+        layout_direct_gf256_ws(lay, cfg_.K, cfg_.M, cfg_.chunk_bytes, shard_bytes);
+    if (lay.overflow) {
+        return CodecStatus::WorkspaceTooSmall;
+    }
 
-    uint32_t* erased_data = reinterpret_cast<uint32_t*>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-    uint32_t* surv_data = reinterpret_cast<uint32_t*>(alloc_ws(static_cast<size_t>(cfg_.K) * sizeof(uint32_t)));
-    uint32_t* erased_parity = reinterpret_cast<uint32_t*>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-    uint32_t* surv_parity = reinterpret_cast<uint32_t*>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-    const uint8_t** srcs_buf =
-        reinterpret_cast<const uint8_t**>(alloc_ws(static_cast<size_t>(cfg_.K) * sizeof(const uint8_t*)));
-    uint8_t* coefs_buf = alloc_ws(static_cast<size_t>(cfg_.K) * sizeof(uint8_t));
+    uint32_t* erased_data = ws_s.erased_data;
+    uint32_t* surv_data = ws_s.surv_data;
+    uint32_t* erased_parity = ws_s.erased_parity;
+    uint32_t* surv_parity = ws_s.surv_parity;
+    const uint8_t** srcs_buf = ws_s.srcs_buf;
+    uint8_t* coefs_buf = ws_s.coefs_buf;
 
     uint32_t ed = 0, sd = 0, ep = 0, sp = 0;
     for (uint32_t i = 0; i < cfg_.N; ++i) {
@@ -642,17 +726,17 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
     }
 
     // General decode via O(E_D^3) Systematic Schur Complement (100% zero heap allocations!).
-    uint8_t* b_mat = alloc_ws(static_cast<size_t>(cfg_.M) * cfg_.M * sizeof(uint8_t));
-    uint8_t* b_inv = alloc_ws(static_cast<size_t>(cfg_.M) * cfg_.M * sizeof(uint8_t));
-    uint8_t* syn_mat = alloc_ws(static_cast<size_t>(cfg_.M) * cfg_.K * sizeof(uint8_t));
-    uint8_t** dst_ptrs =
-        reinterpret_cast<uint8_t**>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint8_t*)));
-    uint8_t** syn_wptrs =
-        reinterpret_cast<uint8_t**>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint8_t*)));
-    const uint8_t** syn_rptrs =
-        reinterpret_cast<const uint8_t**>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(const uint8_t*)));
-    const bool has_syn_buf = (cfg_.M > 32u || shard_bytes < 8192u);
-    uint8_t* syn_buf = has_syn_buf ? alloc_ws(static_cast<size_t>(cfg_.M) * shard_bytes) : nullptr;
+    uint8_t* b_mat = ws_s.b_mat;
+    uint8_t* b_inv = ws_s.b_inv;
+    uint8_t* syn_mat = ws_s.syn_mat;
+    uint8_t** dst_ptrs = ws_s.dst_ptrs;
+    uint8_t** syn_wptrs = ws_s.syn_wptrs;
+    const uint8_t** syn_rptrs = ws_s.syn_rptrs;
+    const uint8_t** shifted_srcs = ws_s.shifted_srcs;
+    uint8_t** shifted_dsts = ws_s.shifted_dsts;
+    const bool has_syn_buf = ws_s.has_syn_buf;
+    uint8_t* syn_buf = ws_s.syn_buf;
+    const size_t syn_tile = ws_s.syn_tile;
 
     if (ed > 0) {
         if (sp < ed) {
@@ -731,25 +815,34 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                 });
             } else {
                 for (uint32_t a = 0; a < ed; ++a) {
-                    syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * shard_bytes;
+                    syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
                     syn_rptrs[a] = syn_wptrs[a];
                 }
-                run_matmul_2d_parallel(
-                    ed, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                        gf256_matmul_dispatch_range(syn_wptrs + r0, rcnt, srcs_buf, sd,
-                                                    syn_mat + static_cast<size_t>(r0) * sd,
-                                                    off, len, cb);
-                        for (uint32_t r = 0; r < rcnt; ++r) {
-                            const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]]};
-                            raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
-                        }
-                    });
-                run_matmul_2d_parallel(
-                    ed, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                        gf256_matmul_dispatch_range(dst_ptrs + r0, rcnt, syn_rptrs, ed,
-                                                    b_inv + static_cast<size_t>(r0) * ed, off,
-                                                    len, cb);
-                    });
+                for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
+                    const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
+                    for (uint32_t c = 0; c < sd; ++c) {
+                        shifted_srcs[c] = srcs_buf[c] + s_off;
+                    }
+                    for (uint32_t a = 0; a < ed; ++a) {
+                        shifted_dsts[a] = dst_ptrs[a] + s_off;
+                    }
+                    run_matmul_2d_parallel(
+                        ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                            gf256_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
+                                                        syn_mat + static_cast<size_t>(r0) * sd,
+                                                        off, len, cb);
+                            for (uint32_t r = 0; r < rcnt; ++r) {
+                                const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
+                                raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
+                            }
+                        });
+                    run_matmul_2d_parallel(
+                        ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                            gf256_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
+                                                        b_inv + static_cast<size_t>(r0) * ed, off,
+                                                        len, cb);
+                        });
+                }
             }
         }
     }
@@ -833,27 +926,10 @@ Regime0DirectGF65536::Regime0DirectGF65536(uint32_t N,
 }
 
 size_t Regime0DirectGF65536::workspace_bytes(size_t shard_bytes) const noexcept {
-    const size_t K = cfg_.K;
-    const size_t M = cfg_.M;
-    if (M == 0u) return 0u;
-    size_t total = 0u;
-    total += align64(M * sizeof(uint32_t));            // erased_data
-    total += align64(K * sizeof(uint32_t));            // surv_data
-    total += align64(M * sizeof(uint32_t));            // erased_parity
-    total += align64(M * sizeof(uint32_t));            // surv_parity
-    total += align64(K * sizeof(const uint8_t*));      // srcs / sd_srcs
-    if (M >= 2u) {
-        total += align64(M * M * sizeof(uint16_t));    // b_mat
-        total += align64(M * M * sizeof(uint16_t));    // b_inv
-        total += align64(M * K * sizeof(uint16_t));    // syn_mat / p_submat
-        total += align64(M * sizeof(uint8_t*));        // dst_ptrs
-        total += align64(M * sizeof(uint8_t*));        // syn_wptrs
-        total += align64(M * sizeof(const uint8_t*));  // syn_rptrs
-        if (M > 32u || shard_bytes < 8192u) {
-            total += align64(M * shard_bytes);         // syn_buf
-        }
-    }
-    return total;
+    if (cfg_.M == 0u) return 0u;
+    CheckedWorkspaceLayout lay;
+    (void)layout_direct_gf65536_ws(lay, cfg_.K, cfg_.M, cfg_.chunk_bytes, shard_bytes);
+    return lay.total_bytes();
 }
 
 CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
@@ -936,23 +1012,23 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
     }
 
     const size_t req_ws = workspace_bytes(shard_bytes);
-    if (req_ws > 0 && (!workspace.data() || workspace.capacity_bytes() < req_ws)) {
+    if (req_ws == kWorkspaceOverflow ||
+        (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
         return CodecStatus::WorkspaceTooSmall;
     }
 
-    uint8_t* ws_cur = workspace.data();
-    auto alloc_ws = [&](size_t bytes) noexcept -> uint8_t* {
-        uint8_t* p = ws_cur;
-        ws_cur += align64(bytes);
-        return p;
-    };
+    CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
+    const DirectGF65536Scratch ws_s =
+        layout_direct_gf65536_ws(lay, cfg_.K, cfg_.M, cfg_.chunk_bytes, shard_bytes);
+    if (lay.overflow) {
+        return CodecStatus::WorkspaceTooSmall;
+    }
 
-    uint32_t* erased_data = reinterpret_cast<uint32_t*>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-    uint32_t* surv_data = reinterpret_cast<uint32_t*>(alloc_ws(static_cast<size_t>(cfg_.K) * sizeof(uint32_t)));
-    uint32_t* erased_parity = reinterpret_cast<uint32_t*>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-    uint32_t* surv_parity = reinterpret_cast<uint32_t*>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-    const uint8_t** srcs_buf =
-        reinterpret_cast<const uint8_t**>(alloc_ws(static_cast<size_t>(cfg_.K) * sizeof(const uint8_t*)));
+    uint32_t* erased_data = ws_s.erased_data;
+    uint32_t* surv_data = ws_s.surv_data;
+    uint32_t* erased_parity = ws_s.erased_parity;
+    uint32_t* surv_parity = ws_s.surv_parity;
+    const uint8_t** srcs_buf = ws_s.srcs_buf;
 
     uint32_t ed = 0, sd = 0, ep = 0, sp = 0;
     for (uint32_t i = 0; i < cfg_.N; ++i) {
@@ -988,20 +1064,17 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
         return CodecStatus::Ok;
     }
 
-    uint16_t* b_mat =
-        reinterpret_cast<uint16_t*>(alloc_ws(static_cast<size_t>(cfg_.M) * cfg_.M * sizeof(uint16_t)));
-    uint16_t* b_inv =
-        reinterpret_cast<uint16_t*>(alloc_ws(static_cast<size_t>(cfg_.M) * cfg_.M * sizeof(uint16_t)));
-    uint16_t* syn_mat =
-        reinterpret_cast<uint16_t*>(alloc_ws(static_cast<size_t>(cfg_.M) * cfg_.K * sizeof(uint16_t)));
-    uint8_t** dst_ptrs =
-        reinterpret_cast<uint8_t**>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint8_t*)));
-    uint8_t** syn_wptrs =
-        reinterpret_cast<uint8_t**>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(uint8_t*)));
-    const uint8_t** syn_rptrs =
-        reinterpret_cast<const uint8_t**>(alloc_ws(static_cast<size_t>(cfg_.M) * sizeof(const uint8_t*)));
-    const bool has_syn_buf = (cfg_.M > 32u || shard_bytes < 8192u);
-    uint8_t* syn_buf = has_syn_buf ? alloc_ws(static_cast<size_t>(cfg_.M) * shard_bytes) : nullptr;
+    uint16_t* b_mat = ws_s.b_mat;
+    uint16_t* b_inv = ws_s.b_inv;
+    uint16_t* syn_mat = ws_s.syn_mat;
+    uint8_t** dst_ptrs = ws_s.dst_ptrs;
+    uint8_t** syn_wptrs = ws_s.syn_wptrs;
+    const uint8_t** syn_rptrs = ws_s.syn_rptrs;
+    const uint8_t** shifted_srcs = ws_s.shifted_srcs;
+    uint8_t** shifted_dsts = ws_s.shifted_dsts;
+    const bool has_syn_buf = ws_s.has_syn_buf;
+    uint8_t* syn_buf = ws_s.syn_buf;
+    const size_t syn_tile = ws_s.syn_tile;
 
     // Systematic Schur Complement decode in O(E_D^3) (100% zero heap allocations!).
     if (ed > 0) {
@@ -1083,25 +1156,34 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                 });
             } else {
                 for (uint32_t a = 0; a < ed; ++a) {
-                    syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * shard_bytes;
+                    syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
                     syn_rptrs[a] = syn_wptrs[a];
                 }
-                run_matmul_2d_parallel(
-                    ed, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                        gf65536_matmul_dispatch_range(syn_wptrs + r0, rcnt, srcs_buf, sd,
-                                                      syn_mat + static_cast<size_t>(r0) * sd,
-                                                      alpha_, off, len, planar_altmap_, cb);
-                        for (uint32_t r = 0; r < rcnt; ++r) {
-                            const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]]};
-                            raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
-                        }
-                    });
-                run_matmul_2d_parallel(
-                    ed, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                        gf65536_matmul_dispatch_range(dst_ptrs + r0, rcnt, syn_rptrs, ed,
-                                                      b_inv + static_cast<size_t>(r0) * ed,
-                                                      alpha_, off, len, planar_altmap_, cb);
-                    });
+                for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
+                    const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
+                    for (uint32_t c = 0; c < sd; ++c) {
+                        shifted_srcs[c] = srcs_buf[c] + s_off;
+                    }
+                    for (uint32_t a = 0; a < ed; ++a) {
+                        shifted_dsts[a] = dst_ptrs[a] + s_off;
+                    }
+                    run_matmul_2d_parallel(
+                        ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                            gf65536_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
+                                                          syn_mat + static_cast<size_t>(r0) * sd,
+                                                          alpha_, off, len, planar_altmap_, cb);
+                            for (uint32_t r = 0; r < rcnt; ++r) {
+                                const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
+                                raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
+                            }
+                        });
+                    run_matmul_2d_parallel(
+                        ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                            gf65536_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
+                                                          b_inv + static_cast<size_t>(r0) * ed,
+                                                          alpha_, off, len, planar_altmap_, cb);
+                        });
+                }
             }
         }
     }
@@ -1126,3 +1208,5 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
 }
 
 }  // namespace fafft
+
+#endif  // defined(__x86_64__) || defined(_M_X64)

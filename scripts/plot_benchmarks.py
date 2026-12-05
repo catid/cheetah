@@ -293,16 +293,16 @@ def plot_fafft_architecture(out_path: Path) -> None:
 
     regimes = [
         (2.0, 22.0, "Regime 0: Direct Cauchy",
-         "N <= 16  or  M in {1, 2, 4}\nO(K*M) Cauchy + O(E_D^3) Schur\nUp to 426 GB/s (small N) & 119 GB/s (R=2,4)",
+         "N <= 16  or  M in {1, 2, 4}\nO(K*M) Cauchy + O(E_D^3) Schur\nUp to 302 GB/s enc, 177 GB/s dec",
          "#EFF6FF", "#2563EB", "#1D4ED8"),
         (25.5, 22.0, "Regime 1: GF(2⁸) LCH",
-         "N = 17 .. 256  (M >= 8)\nNative 1-byte GF(2⁸) Radix-8\nUp to 500 GB/s enc; 60x vs ISA-L",
+         "N = 17 .. 256  (M >= 8)\nNative 1-byte GF(2⁸) Radix-8\nUp to 161 GB/s enc; up to 193× vs ISA-L",
          "#ECFDF5", "#059669", "#047857"),
         (49.0, 23.5, "Regime 2B: Tower-LCH",
-         "N = 257 .. 65,536 (1T & 64T L3/DRAM)\nL3-Tiled PhiLCH16 + Barycentric 1–4\nUp to 308 GB/s enc, 177 GB/s dec (64T)",
+         "N = 257 .. 65,536 (1T & 64T L3/DRAM)\nL3-Tiled PhiLCH16 + Barycentric 1–4\nUp to 328 GB/s enc, 167 GB/s dec (64T)",
          "#FFFBEB", "#D97706", "#B45309"),
         (74.0, 24.0, "Regime 2A: FAFFT + LCH",
-         "N = 257 .. 65,536 (50% Rate & Rand DRAM)\nPure-GF(2⁸) Algebraic Cache Blocking\nUp to 13x rand dec vs Leo2; 24x vs Leo1",
+         "N = 257 .. 65,536 (Random & DRAM)\nPure-GF(2⁸) Algebraic Cache Blocking\nUp to 12.9× rand dec vs Leo2; 22.7× vs Leo1",
          "#FDF2F8", "#DB2777", "#BE185D"),
     ]
     for rx, rw, rtitle, rbody, rfc, rec, rtc in regimes:
@@ -344,8 +344,8 @@ def plot_fafft_architecture(out_path: Path) -> None:
     draw_box(
         60.4, 21.8, 17.5, 15.0,
         "Step 3: Lower LCH",
-        "256 Independent 128-pt\nH₁ GF(2⁸) Sub-Transforms\n\n• 128-orbit coset blocks\n  fit in L1d / L2 / 32 MiB L3\n• Lock-free Hybrid2DCCD\n• +256 Hasse pts -> 32,896\n• Scales ~20× across 8 CCDs",
-        "#FCE7F3", "#DB2777", "#9D174D", body_size=7.7, title_size=9.0,
+        "255 Nonzero Cosets\n(2×128-pt Pure GF(2⁸) LCH)\n\n• 2×128-pt blocks target\n  L1d / L2 / 32 MiB CCD L3\n• Lock-free Hybrid2DCCD\n• Separate zero-coset Hasse\n  extension (+256 -> 32,896)",
+        "#FCE7F3", "#DB2777", "#9D174D", body_size=7.6, title_size=9.0,
     )
     draw_box(
         80.6, 21.8, 16.5, 15.0,
@@ -362,9 +362,9 @@ def plot_fafft_architecture(out_path: Path) -> None:
     # Bottom callout bar inside pipeline frame (wrapped cleanly inside dashed box)
     ax.text(
         50, 18.7,
-        "Key Architectural Insight:  Monolithic 32K/64K GF(2¹⁶) FFTs stream 2–4 GiB through DRAM on every butterfly stage (~3× scaling across 64 cores);\n"
-        "FAFFT factors the transform into 8 MiB L3-CCD-resident GF(2⁸) sub-blocks (~20× scaling across 8 CCDs).",
-        ha="center", va="center", fontsize=8.3, fontweight="bold", color="#831843", linespacing=1.32, zorder=4,
+        "Key Architectural Design:  Large-m GF(2¹⁶) FFTs exceed L3 on multi-pass 1–4 GiB stripes; FAFFT factors the transform into 255 nonzero cosets\n"
+        "(each running 2×128-pt pure-GF(2⁸) LCH sub-transforms + separate zero-coset Hasse), reaching 12.9× rand dec vs Leo2-GFNI (22.7× vs Leo1).",
+        ha="center", va="center", fontsize=8.1, fontweight="bold", color="#831843", linespacing=1.32, zorder=4,
     )
 
     # -------------------------------------------------------------------------
@@ -375,11 +375,11 @@ def plot_fafft_architecture(out_path: Path) -> None:
 
     draw_box(
         2.0, 1.8, 30.5, 11.4,
-        "Monolithic GF(2¹⁶) FFT (Classic)",
+        "Large-m GF(2¹⁶) LCH-FFT (Classic)",
         "• General 16-bit butterfly costs 4× GF(2⁸) muls\n"
-        "• Full-stripe passes spill out of L2/L3 above N = 4,096\n"
-        "• Repeated 2–4 GiB DRAM round-trips per FFT stage\n"
-        "• High-N DRAM decode collapses to ~1–6 GB/s",
+        "• Large-m & multi-pass decode exceed L3 above N = 4,096\n"
+        "• Heavy DRAM traffic across 64 cores on 1–4 GiB stripes\n"
+        "• Measured 2–4 GiB decode drops to ~1–6 GB/s",
         "#F1F5F9", "#64748B", "#334155", body_size=8.0, title_size=8.9,
     )
     draw_box(
@@ -388,14 +388,14 @@ def plot_fafft_architecture(out_path: Path) -> None:
         "• Quadratic tower GF(2⁸)[u]: 3× GF(2⁸) pre-folded muls\n"
         "• 8/16 stages collapse to pure GF(2⁸) subfield (2 muls)\n"
         "• L3-CCD live-set tiling + 1..4-loss barycentric fast path\n"
-        "• Dominates 1T & 64T L3/DRAM (up to 308 GB/s!)",
+        "• Dominates 1T & 64T L3/DRAM (up to 328 GB/s!)",
         "#FFFBEB", "#D97706", "#92400E", body_size=8.0, title_size=8.9,
     )
     draw_box(
         67.4, 1.8, 30.6, 11.4,
         "Pure-GF(2⁸) FAFFT & Portable Backends",
         "• 100% 1-byte GF(2⁸) planes: 0.50 log₂N mul slope\n"
-        "• Radix-8 fuses 3 stages in 128-orbit L3 coset blocks\n"
+        "• 255 nonzero cosets (2×128-pt Radix-8) + Hasse coset\n"
         "• Bit-exact wire format across runtime CPU dispatch:\n"
         "  AVX2+GFNI · AVX2 · SSSE3 · ARM NEON · Scalar",
         "#FDF2F8", "#DB2777", "#9D174D", body_size=8.0, title_size=8.9,
@@ -1322,42 +1322,59 @@ def generate_markdown_tables(rows: List[Dict[str, Any]], out_path: Path) -> None
         if k not in seen_keys:
             seen_keys.append(k)
 
+    l2_tag = {
+        "leopard2_gfni": "Leo2-GFNI",
+        "leopard2_avx2": "Leo2-AVX2",
+        "leopard2_avx512": "Leo2-AVX512",
+        "leopard2_auto": "Leo2-AUTO",
+    }
+
     for suite, wl, cm, tm in seen_keys:
         ch = all_lut.get((suite, wl, cm, tm, "cheetah_auto"))
         if not ch:
             continue
+        # Always report single-backend (enc / dec) pairs — never mix encode from one backend with decode from another!
+        l2g = all_lut.get((suite, wl, cm, tm, "leopard2_gfni"))
         be = best_l2(suite, wl, cm, tm, "encode_goodput_gbs")
         bd = best_l2(suite, wl, cm, tm, "decode_goodput_gbs")
         if not be or not bd:
             continue
+        ref = l2g if l2g is not None else be
         ce, cd = ch["encode_goodput_gbs"], ch["decode_goodput_gbs"]
-        le, ld = be["encode_goodput_gbs"], bd["decode_goodput_gbs"]
-        if le <= ce * 1.02 and ld <= cd * 1.02:
+        re_max, rd_max = be["encode_goodput_gbs"], bd["decode_goodput_gbs"]
+        if re_max <= ce * 1.02 and rd_max <= cd * 1.02:
             continue
         sb = ch["shard_bytes"]
         s_str = f"{sb // 1048576} MiB" if (sb >= 1048576 and sb % 1048576 == 0) else (
             f"{sb // 1024} KiB" if (sb >= 1024 and sb % 1024 == 0) else f"{sb} B"
         )
-        desc = f"`{ch['K']}+{ch['M']}` (`S={s_str}`, {cm}, {tm}): Cheetah `{ce:.1f}/{cd:.1f}` vs Leo2 `{le:.1f}/{ld:.1f} GB/s`"
+        ref_lbl = l2_tag.get(ref["codec_id"], ref["codec_id"])
+        ref_e, ref_d = ref["encode_goodput_gbs"], ref["decode_goodput_gbs"]
+        alt_note = ""
+        if be["codec_id"] != ref["codec_id"] and be["encode_goodput_gbs"] > ref_e * 1.01:
+            alt_note = f"; {l2_tag.get(be['codec_id'], be['codec_id'])} `{be['encode_goodput_gbs']:.1f}/{be['decode_goodput_gbs']:.1f} GB/s`"
+        elif bd["codec_id"] != ref["codec_id"] and bd["decode_goodput_gbs"] > ref_d * 1.01:
+            alt_note = f"; {l2_tag.get(bd['codec_id'], bd['codec_id'])} `{bd['encode_goodput_gbs']:.1f}/{bd['decode_goodput_gbs']:.1f} GB/s`"
+        desc = f"`{ch['K']}+{ch['M']}` (`S={s_str}`, {cm}, {tm}): Cheetah `{ce:.1f}/{cd:.1f}` vs {ref_lbl} `{ref_e:.1f}/{ref_d:.1f} GB/s`{alt_note}"
         if ch["N"] <= 256:
             if (suite == "object_storage" and cm == "cold" and tm == "MT" and ch["N"] in (14, 20, 80) and sb == 65536) or \
                (suite == "packet_fec" and tm == "1T" and ch["N"] in (80, 250)) or \
                (suite == "scaling_a" and sb == 65536 and tm == "1T" and ch["N"] in (16, 256)):
                 small_n_wins.append(desc)
-        elif tm == "1T" and ch["N"] <= 8192 and le > ce * 1.02 and cd >= ld * 0.98:
+        elif tm == "1T" and ch["N"] <= 8192 and ref_e > ce * 1.02 and cd >= ref_d * 0.98:
             mid_1t_wins.append(
-                f"`{ch['K']}+{ch['M']}` (`S={s_str}`, {cm}, 1T): Leo2-GFNI enc `{le:.2f}` vs Cheetah `{ce:.2f} GB/s` (**{le/ce:.2f}x**; Cheetah still wins decode `{cd:.2f}` vs `{ld:.2f} GB/s`)"
+                f"`{ch['K']}+{ch['M']}` (`S={s_str}`, {cm}, 1T): {ref_lbl} enc `{ref_e:.2f}` vs Cheetah `{ce:.2f} GB/s` (**{ref_e/ce:.2f}x**; Cheetah still wins decode `{cd:.2f}` vs `{ref_d:.2f} GB/s`)"
             )
         elif ch["N"] > 256:
             other_wins.append(desc)
 
     lines.append(
-        "1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah by `1.1x–3.5x` on many small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage). Representative examples:"
+        "1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah by `1.1x–3.5x` on many small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage). Representative single-backend examples:"
     )
     for item in small_n_wins[:6]:
         lines.append(f"   - {item}")
     lines.append(
-        "2. **Single-core (`1T`) Encode in the mid-size `N = 320..8,192` band:** Leopard 2 (`leopard2_gfni`) edges out Cheetah on `1T` encode by `1.04x–1.49x` while Cheetah wins **100% of decode cells** across the same band and wins both `1T` encode & decode for `N >= 16,384..65,536` (and multi-core across the board):"
+        "2. **Single-core (`1T`) Encode in the mid-size `N = 320..8,192` band:** Leopard 2 (`leopard2_gfni`) edges out Cheetah on `1T` encode by `1.04x–1.49x` while Cheetah wins **all warm `scaling_a` decode cells** across the same band and wins both `1T` encode & decode for `N >= 16,384..65,536` (and multi-core across the board):"
     )
     for item in mid_1t_wins[:6]:
         lines.append(f"   - {item}")
@@ -1492,10 +1509,11 @@ def run_self_test() -> None:
 
 
 def main() -> int:
+    repo_root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description="Generate Cheetah vs Leopard benchmark charts and tables.")
     ap.add_argument("--csv", type=Path, default=None, help="Path to vs_actual_leopard.csv")
-    ap.add_argument("--out-charts", type=Path, default=Path("/home/catid/cheetah/docs/charts"))
-    ap.add_argument("--out-tables", type=Path, default=Path("/home/catid/cheetah/docs/benchmark_tables.md"))
+    ap.add_argument("--out-charts", type=Path, default=repo_root / "docs" / "charts")
+    ap.add_argument("--out-tables", type=Path, default=repo_root / "docs" / "benchmark_tables.md")
     ap.add_argument("--arch-only", action="store_true", help="Only render fafft_architecture.png")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic smoke test in temp dir")
     args = ap.parse_args()
@@ -1504,10 +1522,9 @@ def main() -> int:
         run_self_test()
         return 0
 
-    plot_fafft_architecture(args.out_charts / "fafft_architecture.png")
-    print(f"Wrote {args.out_charts / 'fafft_architecture.png'}")
-
     if args.arch_only:
+        plot_fafft_architecture(args.out_charts / "fafft_architecture.png")
+        print(f"Wrote {args.out_charts / 'fafft_architecture.png'}")
         return 0
 
     if not args.csv or not args.csv.exists():
@@ -1519,6 +1536,8 @@ def main() -> int:
         print(f"ERROR: CSV file has no data rows: {args.csv}", file=sys.stderr)
         return 1
 
+    plot_fafft_architecture(args.out_charts / "fafft_architecture.png")
+    print(f"Wrote {args.out_charts / 'fafft_architecture.png'}")
     plot_headline_large_mt_a_enc_dec(rows, args.out_charts / "headline_large_mt_a_enc_dec.png")
     plot_headline_large_mt_b_random_dec(rows, args.out_charts / "headline_large_mt_b_random_dec.png")
     plot_headline_large_1t_a_4k(rows, args.out_charts / "headline_large_1t_a_4k.png")

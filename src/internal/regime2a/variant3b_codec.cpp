@@ -2376,9 +2376,15 @@ size_t Regime2AVariant3BCodec::workspace_bytes(size_t shard_bytes) const noexcep
     const size_t p_tile_dec = d.choose_plane_tile_for(dec_wm, shard_bytes, strat, num_slots);
     const size_t p_tile_enc = d.choose_plane_tile_for(enc_wm, shard_bytes, strat, num_slots);
     const size_t min_single = align64_sz(d.slot_ws_bytes_for(dec_wm, 32u, 1u));
-    const size_t strat_dec = static_cast<size_t>(num_slots) * align64_sz(d.slot_ws_bytes_for(dec_wm, p_tile_dec, team_sz));
-    const size_t strat_enc = static_cast<size_t>(num_slots) * align64_sz(d.slot_ws_bytes_for(enc_wm, p_tile_enc, team_sz));
-    return prefix_sz + std::max({min_single, strat_dec, strat_enc});
+    size_t dec_slot = 0u, enc_slot = 0u, strat_dec = 0u, strat_enc = 0u, total = 0u;
+    if (!checked_align64_sz(d.slot_ws_bytes_for(dec_wm, p_tile_dec, team_sz), dec_slot) ||
+        !checked_align64_sz(d.slot_ws_bytes_for(enc_wm, p_tile_enc, team_sz), enc_slot) ||
+        !checked_mul_sz(static_cast<size_t>(num_slots), dec_slot, strat_dec) ||
+        !checked_mul_sz(static_cast<size_t>(num_slots), enc_slot, strat_enc) ||
+        !checked_add_sz(prefix_sz, std::max({min_single, strat_dec, strat_enc}), total)) {
+        return kWorkspaceOverflow;
+    }
+    return total;
 }
 
 Regime2AVariant3BCodec::DecodePlan Regime2AVariant3BCodec::create_decode_plan(const uint8_t* erased_mask) const {

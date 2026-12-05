@@ -62,31 +62,20 @@ jobs:
           ./build/cheetah_cpp_example
           ./build/cheetah_multithreaded_example
 
-      - name: Audit x86-64 ISA Isolation & Zero-COMDAT Discipline
+      - name: Audit x86-64 ISA Isolation, Raw-Byte EVEX & Zero-COMDAT Discipline (Release + Debug)
         if: ${{ matrix.audit_elf }}
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
         run: |
+          cmake -S . -B build-debug \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCHEETAH_BUILD_TESTS=OFF \
+            -DCHEETAH_BUILD_EXAMPLES=OFF \
+            -DCHEETAH_WARNINGS_AS_ERRORS=ON
+          cmake --build build-debug -j
           python3 - << 'EOF'
           import glob, re, subprocess, sys
-
-          # 1. Zero executable (.text) COMDAT groups, zero weak/unique text symbols, and zero .init_array/.ctors in SIMD leaf objects
-          simd_objs = []
-          for pat in ["*kernels_gfni*.o", "*gf8_lch_kernels*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
-              simd_objs.extend(glob.glob(f"build/**/{pat}", recursive=True))
-          simd_objs = sorted(set(simd_objs))
-          assert len(simd_objs) == 6, f"Expected 6 x86 SIMD leaf objects, got {simd_objs}"
-          for obj in simd_objs:
-              grp = subprocess.check_output(["readelf", "-g", obj], text=True)
-              for line in grp.splitlines():
-                  if ".text" in line:
-                      sys.exit(f"FAIL: Executable .text COMDAT section in SIMD leaf {obj}:\n{grp}")
-              sec = subprocess.check_output(["readelf", "-SW", obj], text=True)
-              if re.search(r"\.(?:init_array|ctors)\b", sec):
-                  sys.exit(f"FAIL: Static constructor (.init_array/.ctors) in SIMD leaf {obj}:\n{sec}")
-              syms = subprocess.check_output(["readelf", "-Ws", obj], text=True)
-              for line in syms.splitlines():
-                  parts = line.split()
-                  if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
-                      sys.exit(f"FAIL: Weak/unique FUNC symbol in SIMD leaf {obj}: {line}")
 
           PREFIXES = {
               "lock", "rep", "repe", "repz", "repne", "repnz", "data16", "data32",
@@ -94,6 +83,32 @@ jobs:
               "bnd", "notrack", "{vex}", "{vex2}", "{vex3}", "{disp8}", "{disp32}",
               "cs", "ds", "es", "fs", "gs", "ss",
           }
+          PRE_EVEX_LEGACY = {0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x67}
+          INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\t([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$")
+
+          def has_evex_prefix_byte(raw_bytes):
+              i = 0
+              while i < len(raw_bytes) and raw_bytes[i] in PRE_EVEX_LEGACY:
+                  i += 1
+              return i < len(raw_bytes) and raw_bytes[i] == 0x62
+
+          def is_rep_bsf(raw_bytes):
+              i = 0
+              if i >= len(raw_bytes) or raw_bytes[i] != 0xF3:
+                  return False
+              i += 1
+              if i < len(raw_bytes) and raw_bytes[i] == 0x66:
+                  i += 1
+              if i < len(raw_bytes) and 0x40 <= raw_bytes[i] <= 0x4F:
+                  i += 1
+              return (i + 1) < len(raw_bytes) and raw_bytes[i] == 0x0F and raw_bytes[i + 1] == 0xBC
+
+          def is_sse4_pextrw(raw_bytes):
+              for k in range(len(raw_bytes) - 2):
+                  if raw_bytes[k] == 0x0F and raw_bytes[k + 1] == 0x3A and raw_bytes[k + 2] == 0x15:
+                      return True
+              return False
+
           def parse_mnem(code_str):
               toks = code_str.split()
               i = 0
@@ -104,6 +119,10 @@ jobs:
           BMI_POPCNT = (
               r"(?:popcnt|tzcnt|lzcnt|andn|bextr|blsi|blsmsk|blsr|bzhi|"
               r"mulx|pdep|pext|rorx|sarx|shlx|shrx)[bwlq]?"
+          )
+          SSE3 = (
+              r"movddup|movshdup|movsldup|addsubp[sd]|haddp[sd]|hsubp[sd]|"
+              r"lddqu|fisttp(?:s|l|ll|q)?"
           )
           SSSE3 = (
               r"pshufb|palignr|phadd(?:w|d|sw)|phsub(?:w|d|sw)|"
@@ -116,86 +135,142 @@ jobs:
               r"dpp[sd]|round[ps][sd]|insertps|extractps|crc32[bwlq]?|pcmp[ei]str[im]"
           )
           GFNI = r"v?gf2p8(?:mulb|affineqb|affineinvqb)"
-          bad_base_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSSE3}|{SSE4}|{BMI_POPCNT})$")
-          rep_bsf_re = re.compile(r"\tf3 (?:66 )?(?:4[0-9a-f] )?0f bc ")
+          bad_base_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE3}|{SSSE3}|{SSE4}|{BMI_POPCNT})$")
           evex_re = re.compile(r"%zmm|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b")
 
-          # 2. Zero non-baseline ISA instructions in baseline orchestration objects
-          base_objs = sorted(
-              p for p in glob.glob("build/CMakeFiles/cheetah.dir/**/*.o", recursive=True)
-              if p not in simd_objs
-          )
-          assert len(base_objs) >= 10, f"Expected >=10 baseline objects, got {base_objs}"
-          for obj in base_objs:
-              dis = subprocess.check_output(["objdump", "-d", obj], text=True)
-              for line in dis.splitlines():
-                  parts = line.split("\t")
-                  if len(parts) >= 3:
-                      code = parts[2].split("#")[0].split("<")[0].strip()
+          def audit_build_dir(bdir, check_elFs):
+              simd_objs = []
+              for pat in ["*kernels_gfni*.o", "*gf8_lch_kernels*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
+                  simd_objs.extend(glob.glob(f"{bdir}/**/{pat}", recursive=True))
+              simd_objs = sorted(set(simd_objs))
+              assert len(simd_objs) == 6, f"Expected 6 x86 SIMD leaf objects in {bdir}, got {simd_objs}"
+              for obj in simd_objs:
+                  grp = subprocess.check_output(["readelf", "-g", obj], text=True)
+                  for line in grp.splitlines():
+                      if ".text" in line:
+                          sys.exit(f"FAIL: Executable .text COMDAT section in SIMD leaf {obj}:\n{grp}")
+                  sec = subprocess.check_output(["readelf", "-SW", obj], text=True)
+                  if re.search(r"\.(?:init_array|ctors)\b", sec):
+                      sys.exit(f"FAIL: Static constructor (.init_array/.ctors) in SIMD leaf {obj}:\n{sec}")
+                  syms = subprocess.check_output(["readelf", "-Ws", obj], text=True)
+                  for line in syms.splitlines():
+                      parts = line.split()
+                      if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
+                          sys.exit(f"FAIL: Weak/unique FUNC symbol in SIMD leaf {obj}: {line}")
+
+              base_objs = sorted(
+                  p for p in glob.glob(f"{bdir}/CMakeFiles/cheetah.dir/**/*.o", recursive=True)
+                  if p not in simd_objs
+              )
+              assert len(base_objs) >= 10, f"Expected >=10 baseline objects in {bdir}, got {base_objs}"
+              for obj in base_objs:
+                  dis = subprocess.check_output(["objdump", "-d", "--show-raw-insn", "--insn-width=16", obj], text=True)
+                  for line in dis.splitlines():
+                      m = INSN_RE.match(line)
+                      if not m:
+                          continue
+                      raw = [int(x, 16) for x in m.group(1).split()]
+                      code = m.group(2).split("#")[0].split("<")[0].strip()
                       mnem = parse_mnem(code)
                       if not mnem:
                           continue
-                      # f3 [66] [4x] 0f bc is rep bsf (baseline x86-64; objdump prints as tzcnt)
-                      if mnem.startswith("tzcnt") and rep_bsf_re.search(line):
+                      if has_evex_prefix_byte(raw) or evex_re.search(code):
+                          sys.exit(f"FAIL: EVEX instruction in {obj}: {line}")
+                      if mnem.startswith("tzcnt") and is_rep_bsf(raw):
                           continue
-                      if bad_base_mnem.match(mnem) or "%ymm" in code or evex_re.search(code):
+                      if (mnem == "pextrw" and is_sse4_pextrw(raw)) or bad_base_mnem.match(mnem) or "%ymm" in code:
                           sys.exit(f"FAIL: Non-baseline instruction in {obj}: {line}")
 
-          # 3. Strict per-TU ISA ceilings on SIMD leaves (SSSE3 <= SSSE3, AVX2 <= AVX2 no-GFNI, GFNI <= AVX2+GFNI no-EVEX)
-          for obj in simd_objs:
-              dis = subprocess.check_output(["objdump", "-d", obj], text=True)
-              if "kernels_ssse3" in obj:
-                  bad_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE4}|{BMI_POPCNT})$")
-                  forbid_ymm = True
-              elif "kernels_avx2" in obj:
-                  bad_mnem = re.compile(rf"^(?:{GFNI}|{BMI_POPCNT})$")
-                  forbid_ymm = False
-              else:
-                  bad_mnem = re.compile(r"^(?:kmov|kand|kor|kxor|knot)")
-                  forbid_ymm = False
-              for line in dis.splitlines():
-                  parts = line.split("\t")
-                  if len(parts) >= 3:
-                      code = parts[2].split("#")[0].split("<")[0].strip()
+              for obj in simd_objs:
+                  dis = subprocess.check_output(["objdump", "-d", "--show-raw-insn", "--insn-width=16", obj], text=True)
+                  if "kernels_ssse3" in obj:
+                      bad_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE4}|{BMI_POPCNT})$")
+                      forbid_ymm = True
+                  elif "kernels_avx2" in obj:
+                      bad_mnem = re.compile(rf"^(?:{GFNI}|{BMI_POPCNT})$")
+                      forbid_ymm = False
+                  else:
+                      bad_mnem = re.compile(r"^(?:kmov|kand|kor|kxor|knot)")
+                      forbid_ymm = False
+                  for line in dis.splitlines():
+                      m = INSN_RE.match(line)
+                      if not m:
+                          continue
+                      raw = [int(x, 16) for x in m.group(1).split()]
+                      code = m.group(2).split("#")[0].split("<")[0].strip()
                       mnem = parse_mnem(code)
                       if not mnem:
                           continue
-                      if mnem.startswith("tzcnt") and rep_bsf_re.search(line):
+                      if has_evex_prefix_byte(raw) or evex_re.search(code):
+                          sys.exit(f"FAIL: EVEX instruction in {obj}: {line}")
+                      if mnem.startswith("tzcnt") and is_rep_bsf(raw):
                           continue
-                      if bad_mnem.match(mnem) or evex_re.search(code) or (forbid_ymm and "%ymm" in code):
+                      if bad_mnem.match(mnem) or (forbid_ymm and "%ymm" in code) or ("kernels_ssse3" in obj and mnem == "pextrw" and is_sse4_pextrw(raw)):
                           sys.exit(f"FAIL: Forbidden instruction in {obj}: {line}")
 
-          # 4. Final linked ELF audit: zero EVEX and zero non-baseline instructions outside the 6 SIMD leaves
-          allowed_syms = set()
-          for obj in simd_objs:
-              nm_out = subprocess.check_output(["nm", "-C", "--defined-only", obj], text=True)
-              for line in nm_out.splitlines():
-                  parts = line.split(None, 2)
-                  if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
-                      allowed_syms.add(parts[2])
-          sym_hdr_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
-          for exe in ["build/cheetah_tests", "build/cheetah_c11_api_test"]:
-              dis = subprocess.check_output(["objdump", "-d", "-C", exe], text=True)
-              cur_sym = ""
-              for line in dis.splitlines():
-                  m = sym_hdr_re.match(line)
-                  if m:
-                      cur_sym = m.group(1)
-                      continue
-                  parts = line.split("\t")
-                  if len(parts) >= 3:
-                      code = parts[2].split("#")[0].split("<")[0].strip()
-                      mnem = parse_mnem(code)
-                      if not mnem:
-                          continue
-                      if evex_re.search(code):
-                          sys.exit(f"FAIL: EVEX instruction in {exe} ({cur_sym}): {line}")
-                      if mnem.startswith("tzcnt") and rep_bsf_re.search(line):
-                          continue
-                      if bad_base_mnem.match(mnem) or "%ymm" in code:
-                          base = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
-                          if cur_sym not in allowed_syms and base not in allowed_syms:
-                              sys.exit(f"FAIL: Non-baseline instruction leaked into {exe} ({cur_sym}): {line}")
+              if check_elFs:
+                  allowed_syms = set()
+                  for obj in simd_objs:
+                      nm_out = subprocess.check_output(["nm", "-C", "--defined-only", obj], text=True)
+                      for line in nm_out.splitlines():
+                          parts = line.split(None, 2)
+                          if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+                              allowed_syms.add(parts[2])
+                  sym_hdr_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+                  for exe in [f"{bdir}/cheetah_tests", f"{bdir}/cheetah_c11_api_test"]:
+                      dis = subprocess.check_output(["objdump", "-d", "-C", "--show-raw-insn", "--insn-width=16", exe], text=True)
+                      cur_sym = ""
+                      for line in dis.splitlines():
+                          mh = sym_hdr_re.match(line)
+                          if mh:
+                              cur_sym = mh.group(1)
+                              continue
+                          m = INSN_RE.match(line)
+                          if not m:
+                              continue
+                          raw = [int(x, 16) for x in m.group(1).split()]
+                          code = m.group(2).split("#")[0].split("<")[0].strip()
+                          mnem = parse_mnem(code)
+                          if not mnem:
+                              continue
+                          if has_evex_prefix_byte(raw) or evex_re.search(code):
+                              sys.exit(f"FAIL: EVEX instruction in {exe} ({cur_sym}): {line}")
+                          if mnem.startswith("tzcnt") and is_rep_bsf(raw):
+                              continue
+                          if (mnem == "pextrw" and is_sse4_pextrw(raw)) or bad_base_mnem.match(mnem) or "%ymm" in code:
+                              base = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
+                              if cur_sym not in allowed_syms and base not in allowed_syms:
+                                  sys.exit(f"FAIL: Non-baseline instruction leaked into {exe} ({cur_sym}): {line}")
 
-          print("PASS: All 6 x86 SIMD leaves (0 .text COMDAT, 0 weak text, 0 .init_array), all baseline objects, and linked ELFs verified clean!")
+          audit_build_dir("build", True)
+          audit_build_dir("build-debug", False)
+          print("PASS: Release + Debug x86 SIMD leaves (0 .text COMDAT, 0 weak text, 0 .init_array, 0 raw 0x62 EVEX), baseline objects, and linked ELFs verified clean!")
           EOF
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    name: Linux x86-64 (GCC ASan + UBSan)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure ASan + UBSan
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          cmake -S . -B build-asan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCHEETAH_BUILD_TESTS=ON \
+            -DCHEETAH_BUILD_EXAMPLES=OFF \
+            -DCHEETAH_WARNINGS_AS_ERRORS=ON
+
+      - name: Build ASan + UBSan
+        run: cmake --build build-asan -j
+
+      - name: Run CTest under ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-asan --output-on-failure

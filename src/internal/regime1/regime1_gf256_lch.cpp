@@ -1,3 +1,5 @@
+#if defined(__x86_64__) || defined(_M_X64)
+
 #include "fafft/regime1_gf256_lch.hpp"
 #include "regime1_kernels_gfni.hpp"
 
@@ -649,8 +651,10 @@ struct Regime1GF256LCH::Impl {
                            size_t stride,
                            uint32_t step,
                            bool use_f4) const noexcept {
+        if (q == 0u || q > 8u) return;
         const uint32_t size = uint32_t{1} << q;
         if (step == 3u) {
+            if (q < 3u) return;
             const uint32_t eighth = size >> 3;
             const uint32_t st_hi = q - 1u;
             const uint32_t st_mid = q - 2u;
@@ -671,6 +675,7 @@ struct Regime1GF256LCH::Impl {
             return;
         }
         if (step == 2u) {
+            if (q < 2u) return;
             const uint32_t quarter = size >> 2;
             const uint32_t st_hi = q - 1u;
             const uint32_t st_lo = q - 2u;
@@ -717,8 +722,10 @@ struct Regime1GF256LCH::Impl {
                             size_t stride,
                             uint32_t step,
                             bool use_f4) const noexcept {
+        if (q == 0u || q > 8u) return;
         const uint32_t size = uint32_t{1} << q;
         if (step == 3u) {
+            if (q < 3u) return;
             const uint32_t eighth = size >> 3;
             const uint32_t st_hi = q - 1u;
             const uint32_t st_mid = q - 2u;
@@ -739,6 +746,7 @@ struct Regime1GF256LCH::Impl {
             return;
         }
         if (step == 2u) {
+            if (q < 2u) return;
             const uint32_t quarter = size >> 2;
             const uint32_t st_hi = q - 1u;
             const uint32_t st_lo = q - 2u;
@@ -884,6 +892,7 @@ struct Regime1GF256LCH::Impl {
                           uint32_t lt,
                           uint32_t ts,
                           SpinBarrier* bar) const noexcept {
+        if (st >= 8u) return;
         const uint32_t half = uint32_t{1} << st;
         const uint32_t step = half << 1;
         const uint32_t active_end = std::min(size, ((out_lim + step - 1u) / step) * step);
@@ -915,6 +924,7 @@ struct Regime1GF256LCH::Impl {
                            uint32_t lt,
                            uint32_t ts,
                            SpinBarrier* bar) const noexcept {
+        if (st >= 8u) return;
         const uint32_t half = uint32_t{1} << st;
         const uint32_t step = half << 1;
         const uint32_t active_end = std::min(size, ((in_lim + step - 1u) / step) * step);
@@ -946,6 +956,7 @@ struct Regime1GF256LCH::Impl {
                       uint32_t lt,
                       uint32_t ts,
                       SpinBarrier* bar) const noexcept {
+        if (st_lo >= 6u) return;
         const uint32_t eighth = uint32_t{1} << st_lo;
         const uint32_t total_g = size >> 3;
         const uint32_t gb = (total_g * lt) / ts;
@@ -982,6 +993,7 @@ struct Regime1GF256LCH::Impl {
                       uint32_t lt,
                       uint32_t ts,
                       SpinBarrier* bar) const noexcept {
+        if (st_lo >= 7u) return;
         const uint32_t quarter = uint32_t{1} << st_lo;
         const uint32_t total_g = size >> 2;
         const uint32_t gb = (total_g * lt) / ts;
@@ -1240,8 +1252,9 @@ struct Regime1GF256LCH::Impl {
         const uint32_t hw_ccds = cached_hw_num_ccds();
         const size_t meta = metadata_scratch_bytes();
         const size_t tile = effective_tile_bytes_for(shard_bytes, strategy, num_threads_hint, hw_ccds);
-        const size_t sb = slab_bytes_for_tile(tile);
-        const size_t num_tiles = (shard_bytes + tile - 1u) / tile;
+        size_t sb = 0u;
+        if (!checked_mul_sz(slab_rows(), tile, sb)) return kWorkspaceOverflow;
+        const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
         size_t slabs = 1;
         if (strategy == ParallelStrategy::ShardChunkParallel) {
             slabs = std::min<size_t>(num_tiles, num_threads_hint);
@@ -1249,7 +1262,13 @@ struct Regime1GF256LCH::Impl {
             const uint32_t ccds = std::max<uint32_t>(1u, std::min<uint32_t>(num_threads_hint, hw_ccds));
             slabs = (num_tiles <= 1u) ? 1u : std::min<size_t>(num_tiles, ccds);
         }
-        return meta + slabs * sb;
+        size_t slabs_bytes = 0u;
+        size_t total = 0u;
+        if (!checked_mul_sz(slabs, sb, slabs_bytes) ||
+            !checked_add_sz(meta, slabs_bytes, total)) {
+            return kWorkspaceOverflow;
+        }
+        return total;
     }
 
     size_t fit_tile_to_budget(size_t shard_bytes,
@@ -1259,8 +1278,10 @@ struct Regime1GF256LCH::Impl {
         const size_t rows = slab_rows();
         const size_t max_total_tile_bytes = avail / rows;  // >= 64
         const size_t cap = std::min(shard_bytes, desired_tile);
-        const size_t nt_cap = (shard_bytes + cap - 1u) / cap;
-        if (std::min(nt_cap, max_slabs) * cap <= max_total_tile_bytes) {
+        const size_t nt_cap = ceil_div_sz(shard_bytes, cap);
+        size_t need_bytes = 0u;
+        if (checked_mul_sz(std::min(nt_cap, max_slabs), cap, need_bytes) &&
+            need_bytes <= max_total_tile_bytes) {
             return cap;
         }
         const size_t per_slab = (max_total_tile_bytes / max_slabs) & ~size_t(63u);
@@ -1280,7 +1301,7 @@ struct Regime1GF256LCH::Impl {
         uint8_t* slab_base = workspace.data() + meta;
         const size_t avail = workspace.capacity_bytes() - meta;
         const size_t max_slabs_64 = avail / min_sb;  // >= 1
-        const size_t num_tiles_64 = (shard_bytes + 63u) / 64u;
+        const size_t num_tiles_64 = ceil_div_sz(shard_bytes, 64u);
 
         auto finish_nt = [&]() {
             if (use_nt_stores) sfence_x86();
@@ -1289,7 +1310,7 @@ struct Regime1GF256LCH::Impl {
         if (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread) {
             const size_t desired = std::min(shard_bytes, static_cast<size_t>(chunk_bytes));
             const size_t tile = fit_tile_to_budget(shard_bytes, desired, 1u, avail);
-            const size_t num_tiles = (shard_bytes + tile - 1u) / tile;
+            const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
             for (size_t t = 0; t < num_tiles; ++t) {
                 const size_t off = t * tile;
                 const size_t len = std::min(tile, shard_bytes - off);
@@ -1325,7 +1346,7 @@ struct Regime1GF256LCH::Impl {
             const size_t desired = effective_tile_bytes_for(shard_bytes, eff_strat, nt, pool_ccds);
             const size_t tile = fit_tile_to_budget(shard_bytes, desired, nt, avail);
             const size_t sb = slab_bytes_for_tile(tile);
-            const size_t num_tiles = (shard_bytes + tile - 1u) / tile;
+            const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
             pool->dispatch_shard_chunk_parallel(
                 num_tiles, [&](const ThreadContext& ctx, size_t tb, size_t te) {
                     if (tb >= te) return;
@@ -1343,7 +1364,7 @@ struct Regime1GF256LCH::Impl {
         if (eff_strat == ParallelStrategy::ButterflyParallel) {
             const size_t desired = std::min(shard_bytes, static_cast<size_t>(chunk_bytes));
             const size_t tile = fit_tile_to_budget(shard_bytes, desired, 1u, avail);
-            const size_t num_tiles = (shard_bytes + tile - 1u) / tile;
+            const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
             pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
                 const uint32_t lt = ctx.global_tid;
                 const uint32_t ts = ctx.num_threads;
@@ -1360,7 +1381,7 @@ struct Regime1GF256LCH::Impl {
         const size_t desired = effective_tile_bytes_for(shard_bytes, eff_strat, nt, pool_ccds);
         const size_t tile = fit_tile_to_budget(shard_bytes, desired, pool_ccds, avail);
         const size_t sb = slab_bytes_for_tile(tile);
-        const size_t num_tiles = (shard_bytes + tile - 1u) / tile;
+        const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
         pool->dispatch_2d_ccd_hybrid(
             num_tiles, [&](const ThreadContext& ctx, size_t tb, size_t te) {
                 if (tb >= te) return;
@@ -2186,3 +2207,5 @@ std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config) 
 }
 
 }  // namespace fafft
+
+#endif  // defined(__x86_64__) || defined(_M_X64)

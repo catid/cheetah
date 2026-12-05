@@ -43,7 +43,8 @@ int main() {
     for (uint32_t i = 0; i < R; ++i) dec_orig[i * 3u] = nullptr;
     for (uint32_t r = 0; r < R; ++r) dec_rec[r] = rec_ptrs[r];
 
-    const double total_gb = static_cast<double>(static_cast<size_t>(K + R) * shard_bytes) / 1e9;
+    const double goodput_gb = static_cast<double>(static_cast<size_t>(K) * shard_bytes) / 1e9;
+    const double wire_gb = static_cast<double>(static_cast<size_t>(K + R) * shard_bytes) / 1e9;
 
     for (uint32_t nt : thread_counts) {
         cheetah::Options opts{};
@@ -77,10 +78,12 @@ int main() {
 
         const double enc_s = std::chrono::duration<double>(t1 - t0).count();
         const double dec_s = std::chrono::duration<double>(t2 - t1).count();
-        std::printf("[%2uT] (%u+%u) x %zu B via %-18s | enc %.2f GB/s | dec %.2f GB/s | verified\n",
+        std::printf("[%2uT] (%u+%u) x %zu B via %-18s | enc %.2f GB/s goodput (%.2f GB/s wire) | "
+                    "dec %.2f GB/s goodput (%.2f GB/s wire) | verified\n",
                     codec.num_threads(), K, R, shard_bytes,
                     cheetah::engine_name(codec.engine()),
-                    total_gb / enc_s, total_gb / dec_s);
+                    goodput_gb / enc_s, wire_gb / enc_s,
+                    goodput_gb / dec_s, wire_gb / dec_s);
     }
     return 0;
 }

@@ -161,6 +161,21 @@ void run_stripe_parallel(size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
     });
 }
 
+template <typename Fn>
+void run_stripe_parallel_tid(size_t shard_bytes, size_t max_slots, PinnedThreadPool* pool, Fn&& fn) {
+    if (shard_bytes == 0u) return;
+    const size_t num_stripes = shard_bytes / 64u;
+    const size_t need_slots =
+        (pool && pool->num_threads() > 1u) ? std::min<size_t>(pool->num_threads(), num_stripes) : size_t{1u};
+    if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u || need_slots > max_slots) {
+        fn(size_t{0}, size_t{0}, shard_bytes);
+        return;
+    }
+    pool->dispatch_shard_chunk_parallel(num_stripes, [&](const ThreadContext& ctx, size_t sb, size_t se) {
+        if (sb < se) fn(static_cast<size_t>(ctx.global_tid), sb * 64u, (se - sb) * 64u);
+    });
+}
+
 bool gf256_invert_matrix(uint8_t* mat, uint8_t* inv, uint32_t dim) noexcept {
     std::memset(inv, 0, static_cast<size_t>(dim) * dim);
     for (uint32_t i = 0; i < dim; ++i) inv[static_cast<size_t>(i) * dim + i] = 1u;
@@ -269,23 +284,56 @@ public:
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
 
-    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
+    struct DirectGF256Scratch {
+        uint32_t* erased_data = nullptr;
+        uint32_t* surv_data = nullptr;
+        uint32_t* erased_par = nullptr;
+        uint32_t* surv_par = nullptr;
+        const uint8_t** sd_srcs = nullptr;
+        uint8_t* b_mat = nullptr;
+        uint8_t* b_inv = nullptr;
+        uint8_t* syn_mat = nullptr;
+        uint8_t** dst_ptrs = nullptr;
+        uint8_t* syn_buf = nullptr;
+        size_t tile_cap = 0u;
+        size_t slot_stride = 0u;
+        size_t num_slots = 1u;
+    };
+
+    DirectGF256Scratch layout_ws(CheckedWorkspaceLayout& lay, size_t shard_bytes) const noexcept {
+        DirectGF256Scratch s{};
         const size_t K = cfg_.K;
         const size_t M = cfg_.M;
-        if (M == 0u) return 0u;
-        size_t total = 0u;
-        total += align64(M * sizeof(uint32_t));
-        total += align64(K * sizeof(uint32_t));
-        total += align64(M * sizeof(uint32_t));
-        total += align64(M * sizeof(uint32_t));
-        total += align64(K * sizeof(const uint8_t*));
-        total += align64(M * M * sizeof(uint8_t));
-        total += align64(M * M * sizeof(uint8_t));
-        total += align64(M * K * sizeof(uint8_t));
-        total += align64(M * sizeof(uint8_t*));
-        total += align64(M * sizeof(const uint8_t*));
-        total += align64(M * shard_bytes);
-        return total;
+        if (M == 0u || shard_bytes == 0u) return s;
+        const size_t max_ed = std::min(K, M);
+        s.erased_data = lay.alloc_array<uint32_t>(max_ed);
+        s.surv_data = lay.alloc_array<uint32_t>(K);
+        s.erased_par = lay.alloc_array<uint32_t>(M);
+        s.surv_par = lay.alloc_array<uint32_t>(M);
+        s.sd_srcs = lay.alloc_array<const uint8_t*>(K);
+        s.b_mat = lay.alloc_matrix<uint8_t>(max_ed, max_ed);
+        s.b_inv = lay.alloc_matrix<uint8_t>(max_ed, max_ed);
+        s.syn_mat = lay.alloc_matrix<uint8_t>(max_ed, K);
+        s.dst_ptrs = lay.alloc_array<uint8_t*>(max_ed);
+
+        s.tile_cap = std::min<size_t>(shard_bytes, static_cast<size_t>(cfg_.chunk_bytes));
+        size_t raw_slot = 0u;
+        if (!checked_mul_sz(max_ed, s.tile_cap, raw_slot) ||
+            !checked_align64_sz(raw_slot, s.slot_stride)) {
+            lay.overflow = true;
+            return s;
+        }
+        const size_t stripes = std::max<size_t>(1u, shard_bytes / 64u);
+        s.num_slots = std::min<size_t>(std::max<size_t>(1u, cfg_.num_threads), stripes);
+        s.syn_buf = lay.alloc_matrix<uint8_t>(s.num_slots, s.slot_stride);
+        return s;
+    }
+
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
+        if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
+        CheckedWorkspaceLayout lay;
+        (void)layout_ws(lay, shard_bytes);
+        return lay.total_bytes();
     }
 
     CodecStatus encode(const uint8_t* const* data_shards,
@@ -338,26 +386,24 @@ public:
         if (mode == DecodeMode::RecoverDataOnly && ed_cnt == 0u) return CodecStatus::Ok;
 
         const size_t req_ws = workspace_bytes(shard_bytes);
-        if (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws)) {
+        if (req_ws == kWorkspaceOverflow ||
+            (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
             return CodecStatus::WorkspaceTooSmall;
         }
-        uint8_t* cur = workspace.data();
-        auto alloc = [&](size_t bytes) noexcept -> uint8_t* {
-            uint8_t* p = cur;
-            cur += align64(bytes);
-            return p;
-        };
-        auto* erased_data = reinterpret_cast<uint32_t*>(alloc(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-        auto* surv_data = reinterpret_cast<uint32_t*>(alloc(static_cast<size_t>(cfg_.K) * sizeof(uint32_t)));
-        auto* erased_par = reinterpret_cast<uint32_t*>(alloc(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-        auto* surv_par = reinterpret_cast<uint32_t*>(alloc(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-        auto* sd_srcs = reinterpret_cast<const uint8_t**>(alloc(static_cast<size_t>(cfg_.K) * sizeof(const uint8_t*)));
-        uint8_t* b_mat = alloc(static_cast<size_t>(cfg_.M) * cfg_.M);
-        uint8_t* b_inv = alloc(static_cast<size_t>(cfg_.M) * cfg_.M);
-        uint8_t* syn_mat = alloc(static_cast<size_t>(cfg_.M) * cfg_.K);
-        auto* dst_ptrs = reinterpret_cast<uint8_t**>(alloc(static_cast<size_t>(cfg_.M) * sizeof(uint8_t*)));
-        auto* syn_ptrs = reinterpret_cast<const uint8_t**>(alloc(static_cast<size_t>(cfg_.M) * sizeof(const uint8_t*)));
-        uint8_t* syn_buf = alloc(static_cast<size_t>(cfg_.M) * shard_bytes);
+        CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
+        const DirectGF256Scratch s = layout_ws(lay, shard_bytes);
+        if (lay.overflow) return CodecStatus::WorkspaceTooSmall;
+
+        uint32_t* erased_data = s.erased_data;
+        uint32_t* surv_data = s.surv_data;
+        uint32_t* erased_par = s.erased_par;
+        uint32_t* surv_par = s.surv_par;
+        const uint8_t** sd_srcs = s.sd_srcs;
+        uint8_t* b_mat = s.b_mat;
+        uint8_t* b_inv = s.b_inv;
+        uint8_t* syn_mat = s.syn_mat;
+        uint8_t** dst_ptrs = s.dst_ptrs;
+        uint8_t* syn_buf = s.syn_buf;
 
         uint32_t ed = 0, sd = 0, ep = 0, sp = 0;
         for (uint32_t i = 0; i < cfg_.N; ++i) {
@@ -370,7 +416,7 @@ public:
             }
         }
 
-        const size_t cb = cfg_.chunk_bytes;
+        const size_t cb = s.tile_cap;
         if (ed > 0u) {
             for (uint32_t a = 0; a < ed; ++a) {
                 const uint32_t p = surv_par[a];
@@ -383,17 +429,18 @@ public:
                         parity_mat_[static_cast<size_t>(p) * cfg_.K + surv_data[j]];
                 }
                 dst_ptrs[a] = shards[erased_data[a]];
-                syn_ptrs[a] = syn_buf + static_cast<size_t>(a) * shard_bytes;
             }
             for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
             if (!gf256_invert_matrix(b_mat, b_inv, ed)) return CodecStatus::InternalError;
 
-            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+            run_stripe_parallel_tid(shard_bytes, s.num_slots, pool,
+                                    [&](size_t tid, size_t off, size_t len) {
+                uint8_t* slot_syn = syn_buf + tid * s.slot_stride;
                 for (size_t sub = 0; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
                     for (uint32_t a = 0; a < ed; ++a) {
-                        uint8_t* syn = syn_buf + static_cast<size_t>(a) * shard_bytes + pos;
+                        uint8_t* syn = slot_syn + static_cast<size_t>(a) * cb;
                         std::memcpy(syn, shards[cfg_.K + surv_par[a]] + pos, slen);
                         const uint8_t* srow = syn_mat + static_cast<size_t>(a) * sd;
                         for (uint32_t j = 0; j < sd; ++j) {
@@ -403,9 +450,9 @@ public:
                     for (uint32_t a = 0; a < ed; ++a) {
                         uint8_t* dst = dst_ptrs[a] + pos;
                         const uint8_t* irow = b_inv + static_cast<size_t>(a) * ed;
-                        kt_->scale_buf(dst, syn_ptrs[0] + pos, slen, irow[0]);
+                        kt_->scale_buf(dst, slot_syn, slen, irow[0]);
                         for (uint32_t b = 1; b < ed; ++b) {
-                            kt_->scale_xor_buf(dst, syn_ptrs[b] + pos, slen, irow[b]);
+                            kt_->scale_xor_buf(dst, slot_syn + static_cast<size_t>(b) * cb, slen, irow[b]);
                         }
                     }
                 }
@@ -478,23 +525,59 @@ public:
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
 
-    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
+    struct DirectGF65536Scratch {
+        uint32_t* erased_data = nullptr;
+        uint32_t* surv_data = nullptr;
+        uint32_t* erased_par = nullptr;
+        uint32_t* surv_par = nullptr;
+        const uint8_t** sd_srcs = nullptr;
+        uint16_t* b_mat = nullptr;
+        uint16_t* b_inv = nullptr;
+        TowerTwiddle* b_inv_tw = nullptr;
+        TowerTwiddle* syn_tw = nullptr;
+        uint8_t** dst_ptrs = nullptr;
+        uint8_t* syn_buf = nullptr;
+        size_t tile_cap = 0u;
+        size_t slot_stride = 0u;
+        size_t num_slots = 1u;
+    };
+
+    DirectGF65536Scratch layout_ws(CheckedWorkspaceLayout& lay, size_t shard_bytes) const noexcept {
+        DirectGF65536Scratch s{};
         const size_t K = cfg_.K;
         const size_t M = cfg_.M;
-        if (M == 0u) return 0u;
-        size_t total = 0u;
-        total += align64(M * sizeof(uint32_t));
-        total += align64(K * sizeof(uint32_t));
-        total += align64(M * sizeof(uint32_t));
-        total += align64(M * sizeof(uint32_t));
-        total += align64(K * sizeof(const uint8_t*));
-        total += align64(M * M * sizeof(uint16_t));
-        total += align64(M * M * sizeof(uint16_t));
-        total += align64(M * M * sizeof(TowerTwiddle));
-        total += align64(M * K * sizeof(TowerTwiddle));
-        total += align64(M * sizeof(uint8_t*));
-        total += align64(M * shard_bytes);
-        return total;
+        if (M == 0u || shard_bytes == 0u) return s;
+        const size_t max_ed = std::min(K, M);
+        s.erased_data = lay.alloc_array<uint32_t>(max_ed);
+        s.surv_data = lay.alloc_array<uint32_t>(K);
+        s.erased_par = lay.alloc_array<uint32_t>(M);
+        s.surv_par = lay.alloc_array<uint32_t>(M);
+        s.sd_srcs = lay.alloc_array<const uint8_t*>(K);
+        s.b_mat = lay.alloc_matrix<uint16_t>(max_ed, max_ed);
+        s.b_inv = lay.alloc_matrix<uint16_t>(max_ed, max_ed);
+        s.b_inv_tw = lay.alloc_matrix<TowerTwiddle>(max_ed, max_ed);
+        s.syn_tw = lay.alloc_matrix<TowerTwiddle>(max_ed, K);
+        s.dst_ptrs = lay.alloc_array<uint8_t*>(max_ed);
+
+        const size_t cb = std::min<size_t>(static_cast<size_t>(cfg_.chunk_bytes), size_t{4096u});
+        s.tile_cap = std::min<size_t>(shard_bytes, cb);
+        size_t raw_slot = 0u;
+        if (!checked_mul_sz(max_ed, s.tile_cap, raw_slot) ||
+            !checked_align64_sz(raw_slot, s.slot_stride)) {
+            lay.overflow = true;
+            return s;
+        }
+        const size_t stripes = std::max<size_t>(1u, shard_bytes / 64u);
+        s.num_slots = std::min<size_t>(std::max<size_t>(1u, cfg_.num_threads), stripes);
+        s.syn_buf = lay.alloc_matrix<uint8_t>(s.num_slots, s.slot_stride);
+        return s;
+    }
+
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
+        if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
+        CheckedWorkspaceLayout lay;
+        (void)layout_ws(lay, shard_bytes);
+        return lay.total_bytes();
     }
 
     CodecStatus encode(const uint8_t* const* data_shards,
@@ -555,26 +638,25 @@ public:
         if (mode == DecodeMode::RecoverDataOnly && ed_cnt == 0u) return CodecStatus::Ok;
 
         const size_t req_ws = workspace_bytes(shard_bytes);
-        if (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws)) {
+        if (req_ws == kWorkspaceOverflow ||
+            (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
             return CodecStatus::WorkspaceTooSmall;
         }
-        uint8_t* cur = workspace.data();
-        auto alloc = [&](size_t bytes) noexcept -> uint8_t* {
-            uint8_t* p = cur;
-            cur += align64(bytes);
-            return p;
-        };
-        auto* erased_data = reinterpret_cast<uint32_t*>(alloc(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-        auto* surv_data = reinterpret_cast<uint32_t*>(alloc(static_cast<size_t>(cfg_.K) * sizeof(uint32_t)));
-        auto* erased_par = reinterpret_cast<uint32_t*>(alloc(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-        auto* surv_par = reinterpret_cast<uint32_t*>(alloc(static_cast<size_t>(cfg_.M) * sizeof(uint32_t)));
-        auto* sd_srcs = reinterpret_cast<const uint8_t**>(alloc(static_cast<size_t>(cfg_.K) * sizeof(const uint8_t*)));
-        auto* b_mat = reinterpret_cast<uint16_t*>(alloc(static_cast<size_t>(cfg_.M) * cfg_.M * sizeof(uint16_t)));
-        auto* b_inv = reinterpret_cast<uint16_t*>(alloc(static_cast<size_t>(cfg_.M) * cfg_.M * sizeof(uint16_t)));
-        auto* b_inv_tw = reinterpret_cast<TowerTwiddle*>(alloc(static_cast<size_t>(cfg_.M) * cfg_.M * sizeof(TowerTwiddle)));
-        auto* syn_tw = reinterpret_cast<TowerTwiddle*>(alloc(static_cast<size_t>(cfg_.M) * cfg_.K * sizeof(TowerTwiddle)));
-        auto* dst_ptrs = reinterpret_cast<uint8_t**>(alloc(static_cast<size_t>(cfg_.M) * sizeof(uint8_t*)));
-        uint8_t* syn_buf = alloc(static_cast<size_t>(cfg_.M) * shard_bytes);
+        CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
+        const DirectGF65536Scratch s = layout_ws(lay, shard_bytes);
+        if (lay.overflow) return CodecStatus::WorkspaceTooSmall;
+
+        uint32_t* erased_data = s.erased_data;
+        uint32_t* surv_data = s.surv_data;
+        uint32_t* erased_par = s.erased_par;
+        uint32_t* surv_par = s.surv_par;
+        const uint8_t** sd_srcs = s.sd_srcs;
+        uint16_t* b_mat = s.b_mat;
+        uint16_t* b_inv = s.b_inv;
+        TowerTwiddle* b_inv_tw = s.b_inv_tw;
+        TowerTwiddle* syn_tw = s.syn_tw;
+        uint8_t** dst_ptrs = s.dst_ptrs;
+        uint8_t* syn_buf = s.syn_buf;
 
         uint32_t ed = 0, sd = 0, ep = 0, sp = 0;
         for (uint32_t i = 0; i < cfg_.N; ++i) {
@@ -587,7 +669,7 @@ public:
             }
         }
 
-        const size_t cb = std::min<size_t>(cfg_.chunk_bytes, 4096u);
+        const size_t cb = s.tile_cap;
         if (ed > 0u) {
             for (uint32_t a = 0; a < ed; ++a) {
                 const uint32_t p = surv_par[a];
@@ -605,33 +687,35 @@ public:
             if (!gf65536_invert_matrix(b_mat, b_inv, ed, alpha_)) return CodecStatus::InternalError;
             for (uint32_t i = 0; i < ed * ed; ++i) b_inv_tw[i] = make_tower_twiddle(b_inv[i], alpha_);
 
-            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+            run_stripe_parallel_tid(shard_bytes, s.num_slots, pool,
+                                    [&](size_t tid, size_t off, size_t len) {
                 alignas(64) uint8_t src_tmp[4096];
                 alignas(64) uint8_t dst_tmp[4096];
+                uint8_t* slot_syn = syn_buf + tid * s.slot_stride;
                 for (size_t sub = 0; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
                     for (uint32_t a = 0; a < ed; ++a) {
-                        uint8_t* syn = syn_buf + static_cast<size_t>(a) * shard_bytes + pos;
+                        uint8_t* syn = slot_syn + static_cast<size_t>(a) * cb;
                         if (planar_) std::memcpy(syn, shards[cfg_.K + surv_par[a]] + pos, slen);
                         else kt_->deinterleave_64B(syn, shards[cfg_.K + surv_par[a]] + pos, slen);
                         const TowerTwiddle* srow = syn_tw + static_cast<size_t>(a) * sd;
                         for (uint32_t j = 0; j < sd; ++j) {
-                            const uint8_t* s = sd_srcs[j] + pos;
+                            const uint8_t* src_p = sd_srcs[j] + pos;
                             if (!planar_) {
-                                kt_->deinterleave_64B(src_tmp, s, slen);
-                                s = src_tmp;
+                                kt_->deinterleave_64B(src_tmp, src_p, slen);
+                                src_p = src_tmp;
                             }
-                            kt_->tower_scale_xor_planar(syn, s, srow[j], slen);
+                            kt_->tower_scale_xor_planar(syn, src_p, srow[j], slen);
                         }
                     }
                     for (uint32_t a = 0; a < ed; ++a) {
                         uint8_t* dst = planar_ ? (dst_ptrs[a] + pos) : dst_tmp;
                         const TowerTwiddle* irow = b_inv_tw + static_cast<size_t>(a) * ed;
-                        kt_->tower_scale_planar(dst, syn_buf + pos, irow[0], slen);
+                        kt_->tower_scale_planar(dst, slot_syn, irow[0], slen);
                         for (uint32_t b = 1; b < ed; ++b) {
                             kt_->tower_scale_xor_planar(
-                                dst, syn_buf + static_cast<size_t>(b) * shard_bytes + pos, irow[b], slen);
+                                dst, slot_syn + static_cast<size_t>(b) * cb, irow[b], slen);
                         }
                         if (!planar_) kt_->interleave_64B(dst_ptrs[a] + pos, dst_tmp, slen);
                     }
@@ -820,7 +904,14 @@ public:
         if (M_ == 0u || shard_bytes == 0u) return 0u;
         const size_t tile = std::min<size_t>(shard_bytes, cfg_.chunk_bytes);
         const size_t slabs = std::max<size_t>(1u, cfg_.num_threads);
-        return align64(4096u) + slabs * align64(slab_rows() * tile);
+        size_t raw_slab = 0u, aligned_slab = 0u, slabs_bytes = 0u, total = 0u;
+        if (!checked_mul_sz(slab_rows(), tile, raw_slab) ||
+            !checked_align64_sz(raw_slab, aligned_slab) ||
+            !checked_mul_sz(slabs, aligned_slab, slabs_bytes) ||
+            !checked_add_sz(align64(4096u), slabs_bytes, total)) {
+            return kWorkspaceOverflow;
+        }
+        return total;
     }
 
     CodecStatus encode(const uint8_t* const* data_shards,
@@ -946,7 +1037,7 @@ private:
     }
 
     void fft_rec(uint8_t* slab, uint32_t q, uint32_t shift, size_t stride, uint32_t out_lim) const noexcept {
-        if (q == 0u || out_lim == 0u) return;
+        if (q == 0u || q > 8u || out_lim == 0u) return;
         const uint32_t sz = uint32_t{1} << q;
         const uint32_t half = sz >> 1;
         const uint32_t st = q - 1u;
@@ -968,7 +1059,7 @@ private:
     }
 
     void ifft_rec(uint8_t* slab, uint32_t q, uint32_t shift, size_t stride, uint32_t in_lim) const noexcept {
-        if (q == 0u || in_lim == 0u) return;
+        if (q == 0u || q > 8u || in_lim == 0u) return;
         const uint32_t sz = uint32_t{1} << q;
         const uint32_t half = sz >> 1;
         const uint32_t st = q - 1u;
@@ -1021,7 +1112,7 @@ private:
             if (tile < 64u) tile = 64u;
         }
         const size_t sb = align64(rows * tile);
-        const size_t num_tiles = (shard_bytes + tile - 1u) / tile;
+        const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
         if (nt <= 1u || num_tiles <= 1u) {
             for (size_t t = 0; t < num_tiles; ++t) {
                 const size_t off = t * tile;
@@ -1517,7 +1608,14 @@ public:
         if (M_ == 0u || shard_bytes == 0u) return 0u;
         const size_t tile = std::min<size_t>(shard_bytes, cfg_.chunk_bytes);
         const size_t slabs = std::max<size_t>(1u, cfg_.num_threads);
-        return meta_bytes() + slabs * align64(slab_rows() * tile);
+        size_t raw_slab = 0u, aligned_slab = 0u, slabs_bytes = 0u, total = 0u;
+        if (!checked_mul_sz(slab_rows(), tile, raw_slab) ||
+            !checked_align64_sz(raw_slab, aligned_slab) ||
+            !checked_mul_sz(slabs, aligned_slab, slabs_bytes) ||
+            !checked_add_sz(meta_bytes(), slabs_bytes, total)) {
+            return kWorkspaceOverflow;
+        }
+        return total;
     }
 
     CodecStatus encode(const uint8_t* const* data_shards,
@@ -1638,7 +1736,7 @@ private:
     }
 
     void fft_rec(uint8_t* slab, uint32_t q, uint32_t shift, size_t stride, uint32_t out_lim) const noexcept {
-        if (q == 0u || out_lim == 0u) return;
+        if (q == 0u || q > 16u || out_lim == 0u) return;
         const uint32_t sz = uint32_t{1} << q;
         const uint32_t half = sz >> 1;
         const uint32_t st = q - 1u;
@@ -1660,7 +1758,7 @@ private:
     }
 
     void ifft_rec(uint8_t* slab, uint32_t q, uint32_t shift, size_t stride, uint32_t in_lim) const noexcept {
-        if (q == 0u || in_lim == 0u) return;
+        if (q == 0u || q > 16u || in_lim == 0u) return;
         const uint32_t sz = uint32_t{1} << q;
         const uint32_t half = sz >> 1;
         const uint32_t st = q - 1u;
@@ -1713,7 +1811,7 @@ private:
             if (tile < 64u) tile = 64u;
         }
         const size_t sb = align64(rows * tile);
-        const size_t num_tiles = (shard_bytes + tile - 1u) / tile;
+        const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
         if (nt <= 1u || num_tiles <= 1u) {
             for (size_t t = 0; t < num_tiles; ++t) {
                 const size_t off = t * tile;
@@ -2096,13 +2194,13 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
     switch (isa) {
         case CHEETAH_ISA_SCALAR:
             return &get_portable_kernels_scalar();
-#if defined(CHEETAH_HAS_X86_SIMD)
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
         case CHEETAH_ISA_SSSE3:
             return &get_portable_kernels_ssse3();
         case CHEETAH_ISA_AVX2:
             return &get_portable_kernels_avx2();
 #endif
-#if defined(CHEETAH_HAS_NEON)
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
             return &get_portable_kernels_neon();
 #endif

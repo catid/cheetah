@@ -54,9 +54,13 @@ struct Regime2AOptions {
 // 1. Variant 3B: Pure-GF(2^8) Monomial-Scaled Cantor FAFFT (N = 2..32,896)
 //    - variant_tag = 2 (Remainder-Encoded MDS, 0 leaf muls)
 //    - variant_tag = 3 (Point-Evaluated GF(2^16), bit-exact vs ReferenceFrobeniusARSCodec)
-//    - N <= 32,640: strictly Hasse-free with exact s_8(x)-punctured locator for ANY zero_coset
-//    - N in (32,640, 32,896]: exact two-level Multiplicity-2 Hasse derivative
-//      P'(beta) = Q_0'(beta) ^ Q_1(beta) + H^[0..3] full-parent recovery
+//    - Ordinary Frobenius orbit capacity is 32,640 (255 nonzero cosets x 128 orbits).
+//      In Eval mode (or non-promoted Rem shapes) N <= 32,640 is strictly Hasse-free with
+//      exact s_8(x)-punctured locator; in Rem mode (variant_tag = 2), high-rate block-aligned
+//      shapes where Mode A would otherwise fall back to MidRateFull (e.g. K=24,480, R=8,160
+//      with bm=64, promoting 96 parity slots onto Hasse points) also auto-promote into Hasse mode.
+//    - N in (32,640, 32,896] (and auto-promoted Rem shapes): exact two-level Multiplicity-2 Hasse
+//      derivative P'(beta) = Q_0'(beta) ^ Q_1(beta) + H^[0..3] full-parent recovery
 // ============================================================================
 class Regime2AVariant3BCodec final : public IErasureCodec {
 public:

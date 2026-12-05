@@ -413,8 +413,8 @@ struct R2ADispatch {
                                       const TowerTwiddle& tw_a01) const noexcept {
         kt->v4b_point_to_rem(p0, p1, p2, p3, nbytes_plane, y0_star, tw_a01);
     }
-    inline void fwht_mod65535(uint32_t* arr, uint32_t n) const noexcept {
-        kt->fwht_mod65535(arr, n);
+    inline void fwht_mod65535(uint32_t* arr, uint32_t n, uint16_t* tmp_u16) const noexcept {
+        kt->fwht_mod65535(arr, n, tmp_u16);
     }
     inline void fwht_locator_all_values_gf16(const FwhtGF16Table& tab,
                                              const uint16_t* erased_pts, size_t num_erased,

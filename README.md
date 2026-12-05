@@ -26,16 +26,16 @@ Cheetah recovers up to **65,536 total shards** (`1 <= K`, `K + R <= 65,536`) wit
 Cheetah's performance comes from **architecture-agnostic finite-field algebra and cache-hierarchy blocking**, reducing large-field (`GF(2^16)` and `GF(2^32)`) Reed–Solomon transforms into `GF(2^8)` arithmetic and cache-resident sub-transforms:
 
 - **Subfield-Collapsed Quadratic Tower-LCH (`N <= 65,536`):** Representing `GF(2^16)` as an Artin–Schreier quadratic tower over `GF(2^8)` with a Frobenius-aligned Cantor basis collapses **8 full transform stages** into plane-decoupled `GF(2^8)` butterflies (fused up to Radix-8), while `O(N log R)` / `O(N log K)` block transforms, an `O(N log N)` FWHT erasure locator, a 1-pass barycentric streaming fastpath (`<= 4` losses), and single-block coset recovery minimize both arithmetic and memory passes.
-- **Frobenius-Folded Additive FFT (`FAFFT + LCH`, `N <= 65,536`):** Representing `K` symbols as a polynomial with subfield `GF(2^8)` coefficients exploits Frobenius conjugate symmetry to factor 16-bit (`N <= 32,640`, extended via Multiplicity-2 Hasse derivatives to `N = 32,896`) and Degree-4 32-bit (`N <= 65,536`) transforms into **100% pure-`GF(2^8)` butterfly stages** and L1/L2/L3 cache-resident 128-orbit sub-transforms—avoiding repeated DRAM sweeps on multi-gigabyte stripes.
+- **Frobenius-Folded Additive FFT (`FAFFT + LCH`, `N <= 65,536`):** Representing `K` symbols as a polynomial with subfield `GF(2^8)` coefficients exploits Frobenius conjugate symmetry to factor 16-bit (`N <= 32,640` ordinary orbits, extended via Multiplicity-2 Hasse derivatives to `N = 32,896`) and Degree-4 32-bit (`N <= 65,536`) transforms into **100% pure-`GF(2^8)` butterfly stages** and cache-friendly `2×128`-point lower sub-transforms per nonzero coset—reducing DRAM traffic on multi-gigabyte stripes.
 - **Small-Codeword Engines (`N <= 256`):** Dispatches to Direct Cauchy Matrix / RAID-5 / RAID-6 fastpaths for small `N` or low parity `R`, and Native `GF(2^8)` Pruned LCH-FFT otherwise.
 
 ![Cheetah FAFFT + Tower-LCH Architecture](docs/charts/fafft_architecture.png)
 
 ### Why Cheetah Is Faster Than Leopard's LCH-FFT (in Simple Terms)
 
-1. **The bottleneck in Leopard's monolithic `GF(2^16)` LCH-FFT:** Above 256 shards, Leopard runs a single monolithic 16-bit LCH-FFT across the entire stripe. Every butterfly performs general 16-bit finite-field multiplies (~4× the work of an 8-bit multiply), and once a stripe grows past L3 cache (`1–4 GiB`), **every butterfly stage streams gigabytes out to DRAM and back**, leaving 64 CPU cores bottlenecked on memory bandwidth.
-2. **How Subfield-Collapsed Tower-LCH (`PhiLCH16`) beats it:** Cheetah represents `GF(2^16)` as a 2-byte tower over `GF(2^8)` using a Frobenius-aligned basis so **half of all transform stages (8 of 16) collapse into pure 8-bit `GF(2^8)` multiplies**—the low and high byte planes never mix, cutting those stages' multiply work in half—while the remaining stages use 3-multiply Karatsuba instead of 4. Pairing that with L2/L3 cache-slice tiling, an `O(N log N)` FWHT erasure locator, a 1-pass streaming barycentric fastpath (`<= 4` losses), and single-block coset repair sharply reduces both arithmetic and DRAM round-trips.
-3. **How Frobenius-Folded Additive FFT + LCH (`FAFFT + LCH`) beats it:** Cheetah's `FAFFT` engine **still uses LCH-FFT on the inside**, wrapped in Frobenius folding on the outside. Instead of one giant 16-bit LCH-FFT sweeping 2 GiB of DRAM on every stage, Frobenius folding mathematically factors the problem into a 2D grid of **255 small, independent 128-shard pure-`GF(2^8)` LCH-FFTs** connected by a zero-multiply XOR twist. Every butterfly is **100% 8-bit `GF(2^8)` arithmetic** (zero 16-bit multiplies), and each 128-shard sub-transform fits comfortably inside one CCD's L2/L3 cache—scaling ~20× across 8 CCDs instead of ~3× on DRAM sweeps (up to **12.9×–13.0× faster** on worst-case 2 GiB random decode).
+1. **The bottleneck in Leopard's `GF(2^16)` LCH-FFT (`FF16`):** Above 256 shards, Leopard runs a 16-bit LCH-FFT in `m`-shard blocks (scaling with parity/active codeword size) whose butterflies perform general 16-bit finite-field multiplies (~4× the work of an 8-bit multiply). On large `1–4 GiB` stripes—especially during multi-pass erasure decoding or large-`m` blocks—the active working set exceeds CPU L3 cache and causes heavy DRAM traffic across 64 cores.
+2. **How Subfield-Collapsed Tower-LCH (`PhiLCH16`) beats it:** Cheetah represents `GF(2^16)` as a 2-byte tower over `GF(2^8)` using a Frobenius-aligned basis so **half of all transform stages (8 of 16) collapse into pure 8-bit `GF(2^8)` multiplies**—the low and high byte planes stay independent, cutting those stages' multiply work in half—while the remaining stages use 3-multiply Karatsuba instead of 4. Pairing that with L2/L3 cache-slice tiling, an `O(N log N)` FWHT erasure locator, a 1-pass streaming barycentric fastpath (`<= 4` losses), and single-block coset repair cuts arithmetic work and keeps working sets cache-friendly, delivering **4.1×–8.9× higher measured throughput** than Leopard 2 GFNI on `1–4 GiB` stripes.
+3. **How Frobenius-Folded Additive FFT + LCH (`FAFFT + LCH`) beats it:** Cheetah's `FAFFT` engine **still uses LCH-FFT on the inside**, wrapped in Frobenius folding on the outside. Instead of large-`m` 16-bit LCH-FFTs spilling to DRAM, Frobenius folding mathematically factors the transform into **255 nonzero cosets—each running two independent 128-point pure-`GF(2^8)` lower LCH-FFTs—plus separate zero-coset Hasse handling when needed**, connected by a zero-multiply XOR twist. Every butterfly is **100% 8-bit `GF(2^8)` arithmetic** (zero 16-bit multiplies), and each coset's working set is sized to stay inside a single CCD's L2/L3 cache—achieving **up to 12.9× faster measured throughput than Leopard 2 GFNI (22.7× vs Leopard v1)** on worst-case 2 GiB random-loss decode (`24,672+8,224`).
 
 For complete first-principles derivations, equations, butterfly diagrams, cache-blocking calculations, and a full code-to-math map, read **[math.md](math.md)**.
 
@@ -100,7 +100,7 @@ Across our apples-to-apples benchmark suite, upstream **Leopard 2** (particularl
    - `12+4` (`S=64 KiB`, warm, 1T): Cheetah `46.6 / 34.2` vs Leo2-GFNI `79.4 / 24.5 GB/s`
    - `64+16` (`S=1408 B`, warm, 1T): Cheetah `16.2 / 8.1` vs Leo2-GFNI `28.8 / 9.3 GB/s`
    - `200+50` (`S=1408 B`, warm, 1T): Cheetah `5.2 / 4.9` vs Leo2-GFNI `14.8 / 4.2 GB/s`
-   - `10+4` (`S=64 KiB`, cold, MT): Cheetah `17.1 / 20.3` vs Leo2 `59.2 / 34.1 GB/s`
+   - `10+4` (`S=64 KiB`, cold, MT): Cheetah `17.1 / 20.3` vs Leo2-GFNI `58.4 / 34.1 GB/s` (Leo2-AVX2 `59.2 / 26.8 GB/s`)
    - `16+4` (`S=64 KiB`, cold, MT): Cheetah `18.0 / 24.1` vs Leo2-GFNI `53.1 / 35.4 GB/s`
    - `64+16` (`S=1 MiB`, cold, MT): Cheetah `71.6 / 62.8` vs Leo2-GFNI `80.3 / 89.4 GB/s`
 2. **Single-core (`1T`) encode in the mid-size `N = 320..8,192` band:** Leopard 2 (`leopard2_gfni`) edges out Cheetah on `1T` encode by `1.04x–1.49x`, while Cheetah wins all warm `scaling_a` decode cells across that band and wins both `1T` encode and decode for `N >= 16,384..65,536` (plus multi-core encode and decode across `N > 256`):
@@ -111,7 +111,7 @@ Across our apples-to-apples benchmark suite, upstream **Leopard 2** (particularl
    - `2048+2048` (`S=4 KiB`, warm, 1T): Leo2-GFNI enc `7.48` vs Cheetah `5.03 GB/s` (**1.49x**; Cheetah wins decode `5.00` vs `4.83 GB/s`)
    - `4096+4096` (`S=4 KiB`, warm, 1T): Leo2-GFNI enc `5.90` vs Cheetah `4.69 GB/s` (**1.26x**; Cheetah wins decode `4.76` vs `3.43 GB/s`)
 3. **Isolated `N > 256` exceptions:**
-   - `1024+256` (`S=64 KiB`, cold, 1T): Cheetah `8.9 / 4.4` vs Leo2 `8.6 / 4.7 GB/s` (and random decode `2.8` vs `3.1 GB/s`)
+   - `1024+256` (`S=64 KiB`, cold, 1T): Cheetah `8.9 / 4.4` vs Leo2-GFNI `8.6 / 4.7 GB/s` (and random decode `2.8` vs `3.1 GB/s`)
    - Planned `decode_with_plan()` exceptions at `256+64` (`S=256 KiB`, cold, MT: Leo2 `89.9` vs Cheetah `74.1 GB/s`), `2048+2048` (`S=4 KiB`, warm, 1T: Leo2 `5.4` vs Cheetah `5.0 GB/s`), and `16448+16448` (`S=4 KiB`, warm, MT: Leo2 `12.4` vs Cheetah `3.2 GB/s`, though Cheetah wins unplanned encode/decode `43.0 / 23.3 GB/s`).
 
 ---
@@ -183,6 +183,10 @@ int main() {
     cheetah::AlignedBuffer rec_slab(size_t(R) * S);
     cheetah::AlignedBuffer out_slab(size_t(K) * S);
 
+    for (size_t i = 0; i < orig_slab.size(); ++i) {
+        orig_slab.data()[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+
     std::vector<const uint8_t*> orig(K), dec_orig(K), dec_rec(R);
     std::vector<uint8_t*> rec(R), out(K);
     for (uint32_t i = 0; i < K; ++i) {
@@ -235,13 +239,13 @@ Cheetah builds directly on decades of foundational research in binary-field addi
 
 - **Frobenius Additive FFT (FAFFT):**
   - Wen-Ding Li, Ming-Shing Chen, Po-Chun Kuo, Chen-Mou Cheng, and Bo-Yin Yang, *"Frobenius Additive Fast Fourier Transform,"* ISSAC '18, pp. 263–270, 2018 ([arXiv:1802.03932](https://arxiv.org/abs/1802.03932), [DOI: 10.1145/3208976.3208998](https://doi.org/10.1145/3208976.3208998)), generalizing:
-  - Joris van der Hoeven and Robin Larrieu, *"The Frobenius FFT,"* ISSAC '17, pp. 437–444, 2017 ([arXiv:1703.00640](https://arxiv.org/abs/1703.00640), [DOI: 10.1145/3087604.3087633](https://doi.org/10.1145/3087604.3087633)).
+  - Joris van der Hoeven and Robin Larrieu, *"The Frobenius FFT,"* ISSAC '17, pp. 437–444, 2017 ([authors' page](https://www.texmacs.org/joris/ffft/ffft.html), [DOI: 10.1145/3087604.3087633](https://doi.org/10.1145/3087604.3087633)).
 - **LCH-FFT Novel Basis & Fast Erasure Decoding:**
   - Sian-Jheng Lin, Wei-Ho Chung, and Yunghsiang S. Han, *"Novel Polynomial Basis and Its Application to Reed–Solomon Erasure Codes,"* FOCS 2014, pp. 316–325 ([arXiv:1404.3458](https://arxiv.org/abs/1404.3458)).
   - Sian-Jheng Lin, Tareq Y. Al-Naffouri, Yunghsiang S. Han, and Wei-Ho Chung, *"Novel Polynomial Basis With Fast Fourier Transform and Its Application to Reed–Solomon Erasure Codes,"* IEEE Trans. Information Theory, vol. 62, no. 11, pp. 6284–6299, 2016 ([DOI: 10.1109/TIT.2016.2608892](https://doi.org/10.1109/TIT.2016.2608892)).
   - Chao Chen, Sian-Jheng Lin, Nianqi Tang, Yunghsiang S. Han, Suihua Cai, Leilei Yu, Zhongwei Li, Baoming Bai, and Bo Bai, *"Two Fast Erasure Decoding Algorithms for Reed–Solomon Codes Based on LCH-FFT,"* IEEE Trans. Information Theory, vol. 72, no. 6, pp. 3784–3798, 2026 ([DOI: 10.1109/TIT.2026.3685291](https://doi.org/10.1109/TIT.2026.3685291)).
 - **Additive FFT Foundations:**
-  - David G. Cantor, *"On Arithmetical Algorithms over Finite Fields,"* J. Combinatorial Theory, Series A, vol. 50, no. 2, pp. 285–300, 1989 ([DOI: 10.1016/0097-3165(89)90017-7](https://doi.org/10.1016/0097-3165(89)90017-7)).
+  - David G. Cantor, *"On Arithmetical Algorithms over Finite Fields,"* J. Combinatorial Theory, Series A, vol. 50, no. 2, pp. 285–300, 1989 ([DOI: 10.1016/0097-3165(89)90020-4](https://doi.org/10.1016/0097-3165(89)90020-4)).
   - Shuhong Gao and Todd Mateer, *"Additive Fast Fourier Transforms Over Finite Fields,"* IEEE Trans. Information Theory, vol. 56, no. 12, pp. 6265–6272, 2010 ([DOI: 10.1109/TIT.2010.2079016](https://doi.org/10.1109/TIT.2010.2079016)).
 - **Reed–Solomon Codes & Hasse Derivatives:**
   - Irving S. Reed and Gustave Solomon, *"Polynomial Codes over Certain Finite Fields,"* J. SIAM, vol. 8, no. 2, pp. 300–304, 1960 ([DOI: 10.1137/0108018](https://doi.org/10.1137/0108018)).

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <new>
 #include <sstream>
@@ -112,6 +113,42 @@ std::vector<int> list_online_cpus() {
     closedir(dir);
     std::sort(cpus.begin(), cpus.end());
     return cpus;
+}
+
+std::vector<int> query_allowed_cpus(int max_cpu_hint) {
+    std::vector<int> allowed;
+    const size_t ncpus = static_cast<size_t>(std::max<int>(CPU_SETSIZE, max_cpu_hint + 1));
+    cpu_set_t* set = CPU_ALLOC(ncpus);
+    if (!set) {
+        return allowed;
+    }
+    const size_t set_sz = CPU_ALLOC_SIZE(ncpus);
+    CPU_ZERO_S(set_sz, set);
+    if (sched_getaffinity(0, set_sz, set) == 0) {
+        for (size_t c = 0; c < ncpus; ++c) {
+            if (CPU_ISSET_S(c, set_sz, set)) {
+                allowed.push_back(static_cast<int>(c));
+            }
+        }
+    }
+    CPU_FREE(set);
+    return allowed;
+}
+
+std::vector<int> intersect_with_affinity(const std::vector<int>& online) {
+    if (online.empty()) {
+        return online;
+    }
+    const std::vector<int> allowed = query_allowed_cpus(online.back());
+    if (allowed.empty()) {
+        return online;
+    }
+    std::vector<int> out;
+    out.reserve(std::min(online.size(), allowed.size()));
+    std::set_intersection(online.begin(), online.end(),
+                          allowed.begin(), allowed.end(),
+                          std::back_inserter(out));
+    return out.empty() ? online : out;
 }
 
 std::map<int, int> discover_cpu_to_numa(int& num_numa_nodes_out) {
@@ -258,7 +295,7 @@ HardwareTopology discover_topology() {
     return make_fallback_topology();
 #else
     HardwareTopology topo{};
-    std::vector<int> cpus = list_online_cpus();
+    std::vector<int> cpus = intersect_with_affinity(list_online_cpus());
     if (cpus.empty()) {
         return make_fallback_topology();
     }
@@ -366,7 +403,8 @@ HardwareTopology discover_topology() {
         info.physical_core_id = std::get<1>(key);
         info.primary_cpu = members[0];
         info.smt_sibling_cpu = (members.size() >= 2) ? members[1] : -1;
-        if (info.smt_sibling_cpu >= 0) {
+        if (members.size() >= 2) {
+            info.smt_sibling_cpus.assign(members.begin() + 1, members.end());
             topo.smt_enabled = true;
         }
         auto it_numa = cpu_numa.find(info.primary_cpu);
@@ -394,8 +432,8 @@ HardwareTopology discover_topology() {
         ccd.numa_node = core.numa_node;
         ccd.physical_core_indices.push_back(static_cast<int>(i));
         ccd.primary_cpus.push_back(core.primary_cpu);
-        if (core.smt_sibling_cpu >= 0) {
-            ccd.smt_cpus.push_back(core.smt_sibling_cpu);
+        for (int sib : core.smt_sibling_cpus) {
+            ccd.smt_cpus.push_back(sib);
         }
     }
     for (auto& ccd : topo.ccds) {
@@ -406,10 +444,99 @@ HardwareTopology discover_topology() {
 #endif
 }
 
+HardwareTopology filter_topology_by_affinity(const HardwareTopology& base) {
+#if !defined(__linux__)
+    return base;
+#else
+    int max_cpu = 0;
+    for (const auto& core : base.cores) {
+        max_cpu = std::max(max_cpu, core.primary_cpu);
+        for (int sib : core.smt_sibling_cpus) {
+            max_cpu = std::max(max_cpu, sib);
+        }
+    }
+    const std::vector<int> allowed = query_allowed_cpus(max_cpu);
+    if (allowed.empty()) {
+        return base;
+    }
+    auto is_allowed = [&](int cpu) -> bool {
+        return std::binary_search(allowed.begin(), allowed.end(), cpu);
+    };
+
+    HardwareTopology out{};
+    out.caches = base.caches;
+    out.num_numa_nodes = base.num_numa_nodes;
+
+    std::map<int, int> old_to_new_ccd;
+    int total_logical = 0;
+    for (const auto& core : base.cores) {
+        std::vector<int> members;
+        if (is_allowed(core.primary_cpu)) members.push_back(core.primary_cpu);
+        for (int sib : core.smt_sibling_cpus) {
+            if (is_allowed(sib)) members.push_back(sib);
+        }
+        if (members.empty()) continue;
+
+        auto [it, inserted] = old_to_new_ccd.emplace(core.ccd_id, static_cast<int>(out.ccds.size()));
+        if (inserted) {
+            CcdDomain ccd{};
+            ccd.ccd_id = it->second;
+            ccd.numa_node = core.numa_node;
+            if (core.ccd_id >= 0 && static_cast<size_t>(core.ccd_id) < base.ccds.size()) {
+                ccd.l3_bytes = base.ccds[static_cast<size_t>(core.ccd_id)].l3_bytes;
+            } else {
+                ccd.l3_bytes = base.caches.l3_bytes_per_ccd;
+            }
+            out.ccds.push_back(std::move(ccd));
+        }
+
+        PhysicalCoreInfo info{};
+        info.physical_core_id = core.physical_core_id;
+        info.ccd_id = it->second;
+        info.numa_node = core.numa_node;
+        info.primary_cpu = members[0];
+        info.smt_sibling_cpu = (members.size() >= 2) ? members[1] : -1;
+        if (members.size() >= 2) {
+            info.smt_sibling_cpus.assign(members.begin() + 1, members.end());
+            out.smt_enabled = true;
+        }
+        const int new_core_idx = static_cast<int>(out.cores.size());
+        out.cores.push_back(info);
+
+        auto& ccd = out.ccds[static_cast<size_t>(info.ccd_id)];
+        ccd.physical_core_indices.push_back(new_core_idx);
+        ccd.primary_cpus.push_back(info.primary_cpu);
+        for (int sib : info.smt_sibling_cpus) {
+            ccd.smt_cpus.push_back(sib);
+        }
+        total_logical += static_cast<int>(members.size());
+    }
+
+    if (out.cores.empty()) {
+        // Fallback if current affinity contains CPUs absent from cached base topology.
+        return discover_topology();
+    }
+
+    for (auto& ccd : out.ccds) {
+        ccd.all_cpus = ccd.primary_cpus;
+        ccd.all_cpus.insert(ccd.all_cpus.end(), ccd.smt_cpus.begin(), ccd.smt_cpus.end());
+    }
+    out.num_logical_cpus = total_logical;
+    out.num_physical_cores = static_cast<int>(out.cores.size());
+    out.num_ccds = static_cast<int>(out.ccds.size());
+    return out;
+#endif
+}
+
 int HardwareTopology::cpu_to_ccd(int cpu_id) const noexcept {
     for (const auto& core : cores) {
         if (core.primary_cpu == cpu_id || core.smt_sibling_cpu == cpu_id) {
             return core.ccd_id;
+        }
+        for (int sib : core.smt_sibling_cpus) {
+            if (sib == cpu_id) {
+                return core.ccd_id;
+            }
         }
     }
     return 0;
@@ -467,7 +594,9 @@ std::vector<int> HardwareTopology::select_cpus(int num_threads, PinningPolicy po
                 for (int core_idx : ccd.physical_core_indices) {
                     const auto& core = cores[static_cast<size_t>(core_idx)];
                     push_if_room(core.primary_cpu);
-                    push_if_room(core.smt_sibling_cpu);
+                    for (int sib : core.smt_sibling_cpus) {
+                        push_if_room(sib);
+                    }
                 }
             }
             break;
@@ -482,7 +611,9 @@ std::vector<int> HardwareTopology::select_cpus(int num_threads, PinningPolicy po
                     if (k < ccd.physical_core_indices.size()) {
                         const auto& core = cores[static_cast<size_t>(ccd.physical_core_indices[k])];
                         push_if_room(core.primary_cpu);
-                        push_if_room(core.smt_sibling_cpu);
+                        for (int sib : core.smt_sibling_cpus) {
+                            push_if_room(sib);
+                        }
                     }
                 }
             }
@@ -494,13 +625,26 @@ std::vector<int> HardwareTopology::select_cpus(int num_threads, PinningPolicy po
 
 bool pin_current_thread_to_cpu(int cpu_id) noexcept {
 #if defined(__linux__)
-    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) {
+    if (cpu_id < 0) {
         return false;
     }
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(cpu_id, &set);
-    return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+    if (cpu_id < CPU_SETSIZE) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu_id, &set);
+        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+    }
+    const size_t ncpus = static_cast<size_t>(cpu_id) + 1u;
+    cpu_set_t* set = CPU_ALLOC(ncpus);
+    if (!set) {
+        return false;
+    }
+    const size_t set_sz = CPU_ALLOC_SIZE(ncpus);
+    CPU_ZERO_S(set_sz, set);
+    CPU_SET_S(static_cast<size_t>(cpu_id), set_sz, set);
+    const int rc = pthread_setaffinity_np(pthread_self(), set_sz, set);
+    CPU_FREE(set);
+    return rc == 0;
 #else
     (void)cpu_id;
     return false;
@@ -782,6 +926,43 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
     if (num_threads_ > 1u) {
         std::atomic<uint32_t> ready{0};
         workers_.reserve(num_threads_ - 1u);
+
+        // Exception-safe startup guard: if any std::thread creation throws,
+        // wait for all already-launched workers to finish touching `ready`,
+        // stop/wake/join them, and restore caller affinity so std::terminate
+        // can never be triggered during unwind.
+        struct StartupRollback {
+            PinnedThreadPool* self;
+            std::atomic<uint32_t>& ready_ref;
+            bool committed = false;
+            ~StartupRollback() noexcept {
+                if (!committed) {
+                    const uint32_t launched = static_cast<uint32_t>(self->workers_.size());
+                    while (ready_ref.load(std::memory_order_acquire) < launched) {
+                        cpu_relax();
+                    }
+                    self->stop_.store(true, std::memory_order_release);
+                    self->epoch_.fetch_add(1u, std::memory_order_seq_cst);
+                    self->epoch_.notify_all();
+                    for (auto& t : self->workers_) {
+                        if (t.joinable()) {
+                            t.join();
+                        }
+                    }
+                    self->workers_.clear();
+#if defined(__linux__)
+                    if (self->caller_affinity_saved_ &&
+                        pthread_equal(pthread_self(), self->owner_pthread_)) {
+                        (void)pthread_setaffinity_np(self->owner_pthread_,
+                                                     sizeof(self->saved_caller_cpuset_),
+                                                     &self->saved_caller_cpuset_);
+                        self->caller_affinity_saved_ = false;
+                    }
+#endif
+                }
+            }
+        } guard{this, ready};
+
         for (uint32_t tid = 1; tid < num_threads_; ++tid) {
             workers_.emplace_back([this, tid, &ready]() {
                 (void)pin_current_thread_to_cpu(assigned_cpus_[tid]);
@@ -792,6 +973,7 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         while (ready.load(std::memory_order_acquire) < num_threads_ - 1u) {
             cpu_relax();
         }
+        guard.committed = true;
     }
 }
 

@@ -1,6 +1,8 @@
 // Strictly pure-POD AVX2 + VEX GFNI leaf kernels for Regime 0 (Direct Matrix / RAID-5 / RAID-6).
 // ZERO STL containers/templates -> ZERO COMDAT symbol poisoning across baseline TUs!
 
+#if defined(__x86_64__) || defined(_M_X64)
+
 #include "regime0_kernels_gfni.hpp"
 
 #include <cstddef>
@@ -527,3 +529,5 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
 }
 
 }  // namespace fafft::r0_gfni
+
+#endif  // defined(__x86_64__) || defined(_M_X64)

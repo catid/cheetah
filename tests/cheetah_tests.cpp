@@ -12,10 +12,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <new>
 #include <numeric>
 #include <random>
 #include <string>
+#include <type_traits>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -133,11 +138,11 @@ CHEETAH_TEST_NOINLINE void operator delete[](void* p, std::size_t, std::align_va
 
 namespace {
 
-int g_checks = 0;
+std::atomic<int> g_checks{0};
 
 #define CHECK(cond)                                                                         \
     do {                                                                                    \
-        ++g_checks;                                                                         \
+        g_checks.fetch_add(1, std::memory_order_relaxed);                                   \
         if (!(cond)) {                                                                      \
             std::fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
             std::abort();                                                                   \
@@ -263,7 +268,8 @@ void verify_plan_all_patterns(uint32_t K,
     }
 
     const size_t ws_bytes = codec.workspace_bytes(S);
-    cheetah::Workspace ws(ws_bytes);
+    cheetah::Workspace ws = codec.make_workspace(S);
+    CHECK(ws.size() == ws_bytes);
 
     cheetah::AlignedBuffer orig_slab(static_cast<size_t>(K) * S);
     cheetah::AlignedBuffer rec_slab(static_cast<size_t>(std::max<uint32_t>(1u, R)) * S);
@@ -436,19 +442,35 @@ void test_error_codes() {
     CHECK(cheetah_plan_create(8, 4, 63, nullptr, &plan) == CHEETAH_INVALID_SIZE);
     CHECK(cheetah_plan_create(8, 4, 100, nullptr, &plan) == CHEETAH_INVALID_SIZE);
 
-    // Invalid options.
+    // Invalid options (populate out-of-range enum fields via memcpy to avoid C++ enum-load UB).
     CheetahOptions bad_opts = cheetah_options_default();
     bad_opts.struct_size = 4u;
     CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
     bad_opts = cheetah_options_default();
     bad_opts.flags = 1u;
     CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
-    bad_opts = cheetah_options_default();
-    bad_opts.engine = static_cast<CheetahEngine>(99);
-    CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
-    bad_opts = cheetah_options_default();
-    bad_opts.cpu_isa = static_cast<CheetahCpuIsa>(99);
-    CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
+    for (int bad_eng_val : {7, 99, -1}) {
+        bad_opts = cheetah_options_default();
+        const auto v = static_cast<std::underlying_type_t<CheetahEngine>>(bad_eng_val);
+        std::memcpy(&bad_opts.engine, &v, sizeof(v));
+        CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
+    }
+    for (int bad_isa_val : {6, 99, -1}) {
+        bad_opts = cheetah_options_default();
+        const auto v = static_cast<std::underlying_type_t<CheetahCpuIsa>>(bad_isa_val);
+        std::memcpy(&bad_opts.cpu_isa, &v, sizeof(v));
+        CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
+    }
+
+    // Overflow / huge buffer_bytes upper bound checks ([H1]).
+    const size_t huge_aligned_1 = ((std::numeric_limits<size_t>::max() / 4u) & ~size_t(63u)) + 64u;
+    const size_t huge_aligned_2 = std::numeric_limits<size_t>::max() & ~size_t(63u);
+    CHECK(cheetah_plan_create(8, 4, huge_aligned_1, nullptr, &plan) == CHEETAH_INVALID_SIZE);
+    CHECK(cheetah_plan_create(8, 4, huge_aligned_2, nullptr, &plan) == CHEETAH_INVALID_SIZE);
+    CHECK(cheetah_workspace_bytes(8, 4, huge_aligned_1, nullptr) == 0u);
+    CHECK(cheetah_workspace_bytes(8, 4, huge_aligned_2, nullptr) == 0u);
+    CHECK(cheetah_alloc_aligned(std::numeric_limits<size_t>::max()) == nullptr);
+    CHECK(cheetah_alloc_aligned(std::numeric_limits<size_t>::max() - 16u) == nullptr);
 
     // Requesting a foreign-architecture ISA must return CHEETAH_PLATFORM_UNSUPPORTED.
     {
@@ -497,7 +519,13 @@ void test_error_codes() {
         rec_const[r] = rec[r];
     }
 
-    // Bad alignment & workspace too small on encode.
+    // Bad alignment, huge overflow size, & workspace too small on encode.
+    CHECK(cheetah_plan_workspace_bytes(plan, huge_aligned_1) == 0u);
+    CHECK(cheetah_plan_workspace_bytes(plan, huge_aligned_2) == 0u);
+    CHECK(cheetah_plan_encode(plan, huge_aligned_1, orig.data(), rec.data(), ws.data(), req_ws) ==
+          CHEETAH_INVALID_SIZE);
+    CHECK(cheetah_plan_decode(plan, huge_aligned_1, orig.data(), rec_const.data(), out.data(),
+                              ws.data(), req_ws) == CHEETAH_INVALID_SIZE);
     CHECK(cheetah_plan_encode(nullptr, 256, orig.data(), rec.data(), ws.data(), req_ws) ==
           CHEETAH_INVALID_ARGUMENT);
     CHECK(cheetah_plan_encode(plan, 127, orig.data(), rec.data(), ws.data(), req_ws) ==
@@ -682,12 +710,12 @@ void test_full_range_and_all_engines() {
         {384,   128,  256,  4, true},   // N = 512 MT
         {1024,  256,  256,  4, true},   // N = 1280 MT
         {3072,  1024, 256,  4, true},   // N = 4096 MT
-        {12288, 4096, 128,  8, false},  // N = 16384 MT
-        {24480, 8160, 128,  8, false},  // N = 32640 (pure Frobenius limit)
-        {28672, 4096, 128,  8, false},  // N = 32768 (Hasse extension)
-        {28800, 4096, 128,  8, false},  // N = 32896 (max 16-bit FAFFT+Hasse!)
-        {45056, 4096, 64,   8, false},  // N = 49152
-        {61440, 4096, 64,   8, false},  // N = 65536 (full 16-bit limit!)
+        {12288, 4096, 128,  8, true},   // N = 16384 MT (incl. DECODE_ALL)
+        {24480, 8160, 128,  8, true},   // N = 32640 (3B Rem block-aligned Hasse promotion + DECODE_ALL)
+        {28672, 4096, 128,  8, true},   // N = 32768 (Hasse extension + DECODE_ALL)
+        {28800, 4096, 128,  8, true},   // N = 32896 (max 16-bit FAFFT+Hasse + DECODE_ALL)
+        {45056, 4096, 64,   8, true},   // N = 49152 (incl. DECODE_ALL)
+        {61440, 4096, 64,   8, true},   // N = 65536 (full 16-bit limit + DECODE_ALL)
         {1024,  256,  1024, 0, true},   // num_threads = 0 (auto-tuned!)
     };
 
@@ -712,7 +740,7 @@ void test_full_range_and_all_engines() {
         {CHEETAH_ENGINE_TOWER_LCH,    3072,  1024, 128, 4},
         {CHEETAH_ENGINE_FAFFT,        10,    4,    256, 1},
         {CHEETAH_ENGINE_FAFFT,        256,   64,   256, 4},
-        {CHEETAH_ENGINE_FAFFT,        24480, 8160, 64,  8},  // N = 32640 Variant 3B Hasse-free
+        {CHEETAH_ENGINE_FAFFT,        24480, 8160, 64,  8},  // N = 32640 Variant 3B Rem (96 Hasse parity slots)
         {CHEETAH_ENGINE_FAFFT,        28800, 4096, 64,  8},  // N = 32896 Variant 3B Hasse!
         {CHEETAH_ENGINE_FAFFT,        45056, 4096, 64,  8},  // N = 49152 auto-promotes to Deg-4 4B
         {CHEETAH_ENGINE_FAFFT_DIRECT, 256,   64,   256, 4},  // Variant 3A
@@ -723,7 +751,7 @@ void test_full_range_and_all_engines() {
 
     for (const auto& fc : forced_cases) {
         verify_plan_all_patterns(fc.K, fc.R, fc.S, fc.eng, fc.threads,
-                                 /*check_zero_alloc=*/true, /*check_decode_all=*/(fc.K + fc.R <= 4096u));
+                                 /*check_zero_alloc=*/true, /*check_decode_all=*/true);
     }
     std::printf("[PASS] all 6 explicit engines verified across 1T/MT with ZERO hot-path heap allocs\n");
 }
@@ -916,8 +944,9 @@ void test_multi_isa_interop_and_backends() {
         {CHEETAH_ENGINE_GF256_LCH,    150,  106, 256},  // GF256 LCH MidRateFull
         {CHEETAH_ENGINE_TOWER_LCH,    256,  64,  256},  // Tower LCH HighRate
         {CHEETAH_ENGINE_TOWER_LCH,    64,   256, 256},  // Tower LCH LowRate
-        {CHEETAH_ENGINE_TOWER_LCH,    300,  212, 256},  // Tower LCH MidRateFull
-        {CHEETAH_ENGINE_FAFFT,        256,   64,  256},  // FAFFT 3B Hasse-free
+        {CHEETAH_ENGINE_TOWER_LCH,    300,   212,   256},  // Tower LCH HighRate (N=512)
+        {CHEETAH_ENGINE_TOWER_LCH,    40000, 25536, 64},   // Tower LCH true MidRateFull (N=65536)
+        {CHEETAH_ENGINE_FAFFT,        256,   64,    256},  // FAFFT 3B Hasse-free
         {CHEETAH_ENGINE_FAFFT,        28672, 4096, 64},  // FAFFT 3B Hasse extension (N > 32,640)
         {CHEETAH_ENGINE_FAFFT_DIRECT, 256,   64,  256},  // FAFFT 3A Direct
         {CHEETAH_ENGINE_FAFFT_DEG4,   256,   64,  256},  // FAFFT 4B Deg-4 (M2=1)
@@ -1099,6 +1128,183 @@ void test_multi_isa_interop_and_backends() {
     std::printf(")\n");
 }
 
+void test_hardening_regressions() {
+    // 1. [H2] Compile-time concept restriction: non-byte/non-void pointer ranges must be rejected!
+    static_assert(cheetah::detail::ContiguousPointerRange<std::vector<void*>>);
+    static_assert(cheetah::detail::ContiguousPointerRange<std::vector<const void*>>);
+    static_assert(cheetah::detail::ContiguousPointerRange<std::vector<uint8_t*>>);
+    static_assert(cheetah::detail::ContiguousPointerRange<std::vector<const uint8_t*>>);
+    static_assert(cheetah::detail::ContiguousPointerRange<std::vector<char*>>);
+    static_assert(cheetah::detail::ContiguousPointerRange<std::vector<std::byte*>>);
+    static_assert(!cheetah::detail::ContiguousPointerRange<std::vector<uint32_t*>>);
+    static_assert(!cheetah::detail::ContiguousPointerRange<std::vector<int*>>);
+
+    // Verify void*, char*, and std::byte* ranges execute cleanly with ZERO hot-path allocations!
+    {
+        const uint32_t K = 16, R = 4;
+        const size_t S = 256;
+        cheetah::Codec codec(K, R, S);
+        const size_t ws_bytes = codec.workspace_bytes(S);
+        cheetah::AlignedBuffer orig_slab(K * S), rec_slab(R * S), out_slab(K * S);
+        for (uint32_t i = 0; i < K; ++i) {
+            fill_deterministic(orig_slab.data() + i * S, S, 0x5500u + i);
+        }
+
+        // Direct void* zero-copy pass-through works with raw Workspace(ws_bytes) at 0 allocs!
+        {
+            cheetah::Workspace raw_ws(ws_bytes);
+            std::vector<const void*> op(K), dop(K), drp(R);
+            std::vector<void*> rp(R), outp(K);
+            for (uint32_t i = 0; i < K; ++i) {
+                op[i] = dop[i] = orig_slab.data() + i * S;
+                outp[i] = out_slab.data() + i * S;
+            }
+            for (uint32_t r = 0; r < R; ++r) {
+                rp[r] = rec_slab.data() + r * S;
+                drp[r] = rp[r];
+            }
+            {
+                ScopedZeroAllocCheck guard("void_ptr_direct_encode");
+                CHECK(codec.encode(S, op, rp, raw_ws) == CHEETAH_SUCCESS);
+            }
+            for (uint32_t i = 0; i < R; ++i) dop[i * 3u] = nullptr;
+            {
+                ScopedZeroAllocCheck guard("void_ptr_direct_decode");
+                CHECK(codec.decode(S, dop, drp, outp, raw_ws) == CHEETAH_SUCCESS);
+            }
+            for (uint32_t i = 0; i < R; ++i) {
+                CHECK(std::memcmp(op[i * 3u], outp[i * 3u], S) == 0);
+            }
+        }
+
+        // std::byte* and char* ranges with make_workspace() execute at 0 allocs & 0 aliasing UB!
+        {
+            cheetah::Workspace ws = codec.make_workspace(S);
+            std::vector<const std::byte*> op(K), dop(K), drp(R);
+            std::vector<std::byte*> rp(R), outp(K);
+            for (uint32_t i = 0; i < K; ++i) {
+                op[i] = dop[i] = reinterpret_cast<const std::byte*>(orig_slab.data() + i * S);
+                outp[i] = reinterpret_cast<std::byte*>(out_slab.data() + i * S);
+            }
+            for (uint32_t r = 0; r < R; ++r) {
+                rp[r] = reinterpret_cast<std::byte*>(rec_slab.data() + r * S);
+                drp[r] = rp[r];
+            }
+            {
+                ScopedZeroAllocCheck guard("std_byte_ptr_encode");
+                CHECK(codec.encode(S, op, rp, ws) == CHEETAH_SUCCESS);
+            }
+            for (uint32_t i = 0; i < R; ++i) dop[i * 2u] = nullptr;
+            {
+                ScopedZeroAllocCheck guard("std_byte_ptr_decode");
+                CHECK(codec.decode(S, dop, drp, outp, ws) == CHEETAH_SUCCESS);
+            }
+            for (uint32_t i = 0; i < R; ++i) {
+                CHECK(std::memcmp(op[i * 2u], outp[i * 2u], S) == 0);
+            }
+        }
+    }
+
+    // 2. [H1] Bounded O(1) Direct workspace_bytes + multi-tile ed > 32 decode on ALL available ISAs!
+    {
+        const CheetahCpuIsa candidates[] = {
+            CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
+        };
+        for (CheetahCpuIsa isa : candidates) {
+            CheetahOptions probe = cheetah_options_default();
+            probe.engine = CHEETAH_ENGINE_DIRECT;
+            probe.cpu_isa = isa;
+            probe.num_threads = 4u;
+            CheetahPlan* p8 = nullptr;
+            if (cheetah_plan_create(80, 40, 4096, &probe, &p8) != CHEETAH_SUCCESS) continue;
+
+            // Workspace for S = 16 MiB must stay O(1) (identical to S = 4 KiB, well under 4 MiB)!
+            const size_t ws_4k = cheetah_plan_workspace_bytes(p8, 4096u);
+            const size_t ws_16m = cheetah_plan_workspace_bytes(p8, 16u * 1024u * 1024u);
+            CHECK(ws_4k > 0u);
+            CHECK(ws_16m == ws_4k);
+            CHECK(ws_16m < 4u * 1024u * 1024u);
+            cheetah_plan_destroy(p8);
+
+            // GF(2^16) Direct (K=300, R=40): workspace for S = 16 MiB also strictly O(1)!
+            CheetahPlan* p16 = nullptr;
+            CHECK(cheetah_plan_create(300, 40, 4096, &probe, &p16) == CHEETAH_SUCCESS);
+            const size_t ws16_4k = cheetah_plan_workspace_bytes(p16, 4096u);
+            const size_t ws16_16m = cheetah_plan_workspace_bytes(p16, 16u * 1024u * 1024u);
+            CHECK(ws16_4k > 0u);
+            CHECK(ws16_16m == ws16_4k);
+            CHECK(ws16_16m < 8u * 1024u * 1024u);
+            cheetah_plan_destroy(p16);
+
+            // Multi-tile outer-chunked ed = 40 > 32 decode at S = 16,384 B (4x syn_tile)!
+            verify_plan_all_patterns(80, 40, 16384, CHEETAH_ENGINE_DIRECT, 4, true, true, isa);
+            verify_plan_all_patterns(300, 40, 16384, CHEETAH_ENGINE_DIRECT, 4, true, true, isa);
+        }
+    }
+
+    // 3. [M3] Linux sched_getaffinity clamping + preserved AUTO wire invariance!
+#if defined(__linux__)
+    {
+        cpu_set_t orig_mask;
+        CPU_ZERO(&orig_mask);
+        if (sched_getaffinity(0, sizeof(orig_mask), &orig_mask) == 0) {
+            std::vector<int> allowed_cpus;
+            for (int c = 0; c < CPU_SETSIZE; ++c) {
+                if (CPU_ISSET(c, &orig_mask)) allowed_cpus.push_back(c);
+            }
+            if (allowed_cpus.size() >= 3u) {
+                // Encode reference with unrestricted 16T explicit AUTO options first.
+                const uint32_t K = 256, R = 64;
+                const size_t S = 4096;
+                cheetah::Options opts{};
+                opts.engine = CHEETAH_ENGINE_AUTO;
+                opts.num_threads = 16u;
+                cheetah::Codec full_codec(K, R, S, opts);
+                cheetah::Workspace full_ws = full_codec.make_workspace(S);
+                cheetah::AlignedBuffer orig_slab(K * S), ref_rec(R * S), aff_rec(R * S);
+                std::vector<const uint8_t*> op(K);
+                std::vector<uint8_t*> r1(R), r2(R);
+                for (uint32_t i = 0; i < K; ++i) {
+                    fill_deterministic(orig_slab.data() + i * S, S, 0x8800u + i);
+                    op[i] = orig_slab.data() + i * S;
+                }
+                for (uint32_t r = 0; r < R; ++r) {
+                    r1[r] = ref_rec.data() + r * S;
+                    r2[r] = aff_rec.data() + r * S;
+                }
+                CHECK(full_codec.encode(S, op, r1, full_ws) == CHEETAH_SUCCESS);
+
+                // Restrict process affinity to 2 CPUs and restore cleanly via RAII.
+                struct AffinityRestore {
+                    cpu_set_t saved;
+                    ~AffinityRestore() noexcept {
+                        (void)sched_setaffinity(0, sizeof(saved), &saved);
+                    }
+                } restore_guard{orig_mask};
+
+                cpu_set_t small_mask;
+                CPU_ZERO(&small_mask);
+                CPU_SET(allowed_cpus[0], &small_mask);
+                CPU_SET(allowed_cpus[1], &small_mask);
+                if (sched_setaffinity(0, sizeof(small_mask), &small_mask) == 0) {
+                    cheetah::Codec aff_codec(K, R, S, opts);
+                    CHECK(aff_codec.num_threads() >= 1u);
+                    CHECK(aff_codec.num_threads() <= 2u);
+                    CHECK(aff_codec.engine() == full_codec.engine());
+                    cheetah::Workspace aff_ws = aff_codec.make_workspace(S);
+                    CHECK(aff_codec.encode(S, op, r2, aff_ws) == CHEETAH_SUCCESS);
+                    for (uint32_t r = 0; r < R; ++r) {
+                        CHECK(std::memcmp(r1[r], r2[r], S) == 0);
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    std::printf("[PASS] hardening regressions (H1 bounded Direct O(1) ws, H2 strict-aliasing ranges, M3 affinity)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1107,9 +1313,10 @@ int main() {
     test_oneshot_and_plan_reuse();
     test_concurrent_shared_plan();
     test_const_prot_read_and_no_thread_leak();
+    test_hardening_regressions();
     test_multi_isa_interop_and_backends();
     test_full_range_and_all_engines();
 
-    std::printf("ALL CHEETAH TESTS PASSED (%d checks)!\n", g_checks);
+    std::printf("ALL CHEETAH TESTS PASSED (%d checks)!\n", g_checks.load());
     return 0;
 }

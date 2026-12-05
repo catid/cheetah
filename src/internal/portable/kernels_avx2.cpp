@@ -3,6 +3,8 @@
 // Targets Haswell, Broadwell, Skylake, Coffee Lake, AMD Zen 1/2/3.
 // ZERO STL headers -> ZERO COMDAT symbol poisoning!
 
+#if defined(__x86_64__) || defined(_M_X64)
+
 #include "vec_ops_avx2.hpp"
 #include "portable_kernels_template.hpp"
 
@@ -13,3 +15,5 @@ const PortableKernelTable& get_portable_kernels_avx2() noexcept {
 }
 
 }  // namespace fafft::portable
+
+#endif  // defined(__x86_64__) || defined(_M_X64)

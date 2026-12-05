@@ -22,20 +22,47 @@ endif()
 find_package(Threads REQUIRED)
 
 # ----------------------------------------------------------------------------
-# Target Architecture Detection
+# Target Architecture Detection (incl. macOS Universal arm64;x86_64 builds)
 # ----------------------------------------------------------------------------
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _cheetah_proc)
 set(CHEETAH_ARCH_X86_64 OFF)
 set(CHEETAH_ARCH_ARM64 OFF)
 set(CHEETAH_ARCH_ARM32 OFF)
+set(CHEETAH_MACOS_UNIVERSAL OFF)
 
-if(_cheetah_proc MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(CHEETAH_ARCH_X86_64 ON)
-elseif(_cheetah_proc MATCHES "^(aarch64|arm64)$")
-    set(CHEETAH_ARCH_ARM64 ON)
-elseif(_cheetah_proc MATCHES "^arm")
-    set(CHEETAH_ARCH_ARM32 ON)
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(FIND CMAKE_OSX_ARCHITECTURES "x86_64" _cheetah_osx_x86_64)
+    list(FIND CMAKE_OSX_ARCHITECTURES "arm64" _cheetah_osx_arm64)
+    if(_cheetah_osx_x86_64 GREATER_EQUAL 0)
+        set(CHEETAH_ARCH_X86_64 ON)
+    endif()
+    if(_cheetah_osx_arm64 GREATER_EQUAL 0)
+        set(CHEETAH_ARCH_ARM64 ON)
+    endif()
+    if(CHEETAH_ARCH_X86_64 AND CHEETAH_ARCH_ARM64)
+        set(CHEETAH_MACOS_UNIVERSAL ON)
+    endif()
+else()
+    if(_cheetah_proc MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(CHEETAH_ARCH_X86_64 ON)
+    elseif(_cheetah_proc MATCHES "^(aarch64|arm64)$")
+        set(CHEETAH_ARCH_ARM64 ON)
+    elseif(_cheetah_proc MATCHES "^arm")
+        set(CHEETAH_ARCH_ARM32 ON)
+    endif()
 endif()
+
+function(_cheetah_wrap_x86_flags out_var)
+    set(_wrapped "")
+    foreach(_flag IN LISTS ARGN)
+        if(CHEETAH_MACOS_UNIVERSAL)
+            list(APPEND _wrapped "-Xarch_x86_64" "${_flag}")
+        else()
+            list(APPEND _wrapped "${_flag}")
+        endif()
+    endforeach()
+    set(${out_var} "${_wrapped}" PARENT_SCOPE)
+endfunction()
 
 if(MSVC)
     set(CHEETAH_WARN_FLAGS /W4 /wd4324)
@@ -71,6 +98,7 @@ set(CHEETAH_BASELINE_SOURCES
 
 set(CHEETAH_SIMD_LEAF_SOURCES "")
 set(CHEETAH_ISA_DEFINES "")
+set(CHEETAH_X86_BASELINE_FLAGS "")
 
 if(CHEETAH_ARCH_X86_64)
     list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_X86_SIMD=1)
@@ -109,22 +137,32 @@ if(CHEETAH_ARCH_X86_64)
             COMPILE_OPTIONS "/arch:AVX2"
         )
     else()
-        # Explicitly disable non-baseline x86-64 ISAs on ALL orchestration TUs.
-        set(CHEETAH_X86_BASELINE_FLAGS
+        # Explicitly pin ALL orchestration TUs to strict baseline x86-64 (SSE2 only),
+        # overriding any inherited -march=haswell / -march=native in CMAKE_CXX_FLAGS.
+        _cheetah_wrap_x86_flags(CHEETAH_X86_BASELINE_FLAGS
+            -march=x86-64
+            -mtune=generic
+            -mno-sse3
+            -mno-ssse3
+            -mno-sse4.1
+            -mno-sse4.2
             -mno-avx
             -mno-avx2
             -mno-gfni
-            -mno-ssse3
+            -mno-lzcnt
             -mno-bmi
             -mno-bmi2
             -mno-popcnt
+            -mno-fma
+            -mno-f16c
         )
         set_source_files_properties(${CHEETAH_BASELINE_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_X86_BASELINE_FLAGS}"
         )
 
         # Strict VEX AVX2 + VEX GFNI (16 YMMs, zero EVEX / AVX-512).
-        set(CHEETAH_GFNI_FLAGS
+        set(_cheetah_gfni_raw
+            -march=x86-64
             -mavx2
             -mgfni
             -mbmi
@@ -135,54 +173,72 @@ if(CHEETAH_ARCH_X86_64)
             -mno-avx512bw
             -mno-avx512dq
             -mno-avx512cd
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
         )
         set(CHEETAH_TUNE_FLAG "")
-        foreach(_tune znver5 znver4 znver3 generic)
-            check_cxx_compiler_flag("-mtune=${_tune}" _has_tune_${_tune})
-            if(_has_tune_${_tune})
-                set(CHEETAH_TUNE_FLAG "-mtune=${_tune}")
-                break()
-            endif()
-        endforeach()
-        if(CHEETAH_TUNE_FLAG)
-            list(APPEND CHEETAH_GFNI_FLAGS "${CHEETAH_TUNE_FLAG}")
+        if(NOT CHEETAH_MACOS_UNIVERSAL)
+            foreach(_tune znver5 znver4 znver3 generic)
+                check_cxx_compiler_flag("-mtune=${_tune}" _has_tune_${_tune})
+                if(_has_tune_${_tune})
+                    set(CHEETAH_TUNE_FLAG "-mtune=${_tune}")
+                    break()
+                endif()
+            endforeach()
         endif()
+        if(CHEETAH_TUNE_FLAG)
+            list(APPEND _cheetah_gfni_raw "${CHEETAH_TUNE_FLAG}")
+        endif()
+        _cheetah_wrap_x86_flags(CHEETAH_GFNI_FLAGS ${_cheetah_gfni_raw})
+        list(APPEND CHEETAH_GFNI_FLAGS -fno-exceptions)
         set_source_files_properties(${CHEETAH_GFNI_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_GFNI_FLAGS}"
         )
 
-        # Pure AVX2 (NO GFNI, NO BMI/BMI2/POPCNT, NO AVX-512) for Haswell/Skylake/Zen 1-3.
-        set(CHEETAH_AVX2_ONLY_FLAGS
+        # Pure AVX2 (NO GFNI, NO BMI/BMI2/POPCNT/LZCNT, NO AVX-512) for Haswell/Skylake/Zen 1-3.
+        _cheetah_wrap_x86_flags(CHEETAH_AVX2_ONLY_FLAGS
+            -march=x86-64
             -mavx2
             -mno-gfni
             -mno-bmi
             -mno-bmi2
             -mno-popcnt
+            -mno-lzcnt
             -mno-avx512f
             -mno-avx512vl
             -mno-avx512bw
             -mno-avx512dq
             -mno-avx512cd
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
         )
+        list(APPEND CHEETAH_AVX2_ONLY_FLAGS -fno-exceptions)
         set_source_files_properties(${CHEETAH_AVX2_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_AVX2_ONLY_FLAGS}"
         )
 
-        # Pure SSSE3 (NO AVX/AVX2/GFNI/BMI/POPCNT) for Core 2 / Nehalem / Sandy Bridge.
-        set(CHEETAH_SSSE3_ONLY_FLAGS
+        # Pure SSSE3 (NO SSE4/AVX/AVX2/GFNI/LZCNT/BMI/POPCNT) for Core 2 / Nehalem / Sandy Bridge.
+        _cheetah_wrap_x86_flags(CHEETAH_SSSE3_ONLY_FLAGS
+            -march=x86-64
             -mssse3
+            -mno-sse4.1
+            -mno-sse4.2
             -mno-avx
             -mno-avx2
             -mno-gfni
+            -mno-lzcnt
             -mno-bmi
             -mno-bmi2
             -mno-popcnt
         )
+        list(APPEND CHEETAH_SSSE3_ONLY_FLAGS -fno-exceptions)
         set_source_files_properties(${CHEETAH_SSSE3_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_SSSE3_ONLY_FLAGS}"
         )
     endif()
-elseif(CHEETAH_ARCH_ARM64)
+endif()
+
+if(CHEETAH_ARCH_ARM64)
     list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_NEON=1)
     list(APPEND CHEETAH_SIMD_LEAF_SOURCES src/internal/portable/kernels_neon.cpp)
 elseif(CHEETAH_ARCH_ARM32)
@@ -204,6 +260,12 @@ add_library(cheetah
 add_library(cheetah::cheetah ALIAS cheetah)
 
 target_compile_definitions(cheetah PRIVATE ${CHEETAH_ISA_DEFINES})
+if(BUILD_SHARED_LIBS AND (WIN32 OR CYGWIN))
+    target_compile_definitions(cheetah
+        PRIVATE CHEETAH_BUILDING_DLL
+        INTERFACE CHEETAH_USING_DLL
+    )
+endif()
 target_compile_features(cheetah PUBLIC cxx_std_20)
 set_target_properties(cheetah PROPERTIES
     CXX_STANDARD 20
@@ -241,15 +303,15 @@ target_link_libraries(cheetah PUBLIC Threads::Threads)
 if(CHEETAH_BUILD_EXAMPLES)
     add_executable(cheetah_basic_c_api examples/basic_c_api.cpp)
     target_link_libraries(cheetah_basic_c_api PRIVATE cheetah::cheetah)
-    target_compile_options(cheetah_basic_c_api PRIVATE ${CHEETAH_WARN_FLAGS})
+    target_compile_options(cheetah_basic_c_api PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS})
 
     add_executable(cheetah_cpp_example examples/cpp_example.cpp)
     target_link_libraries(cheetah_cpp_example PRIVATE cheetah::cheetah)
-    target_compile_options(cheetah_cpp_example PRIVATE ${CHEETAH_WARN_FLAGS})
+    target_compile_options(cheetah_cpp_example PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS})
 
     add_executable(cheetah_multithreaded_example examples/multithreaded_example.cpp)
     target_link_libraries(cheetah_multithreaded_example PRIVATE cheetah::cheetah)
-    target_compile_options(cheetah_multithreaded_example PRIVATE ${CHEETAH_WARN_FLAGS})
+    target_compile_options(cheetah_multithreaded_example PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS})
 endif()
 
 if(CHEETAH_BUILD_TESTS)
@@ -267,7 +329,7 @@ if(CHEETAH_BUILD_TESTS)
     if(MSVC)
         target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS})
     else()
-        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} -Wpedantic)
+        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS} -Wpedantic)
     endif()
     add_test(NAME cheetah_c11_api_test COMMAND cheetah_c11_api_test)
 
@@ -276,7 +338,7 @@ if(CHEETAH_BUILD_TESTS)
     if(MSVC)
         target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:/O2>)
     else()
-        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:-O3>)
+        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS} $<$<CONFIG:Release>:-O3>)
     endif()
     add_test(NAME cheetah_tests COMMAND cheetah_tests)
 endif()

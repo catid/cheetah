@@ -1,6 +1,8 @@
 // Strictly pure-POD AVX2 + VEX GFNI leaf kernels for Regime 2B (Tower LCH-AFFT).
 // ZERO STL containers/templates -> ZERO COMDAT symbol poisoning across baseline TUs!
 
+#if defined(__x86_64__) || defined(_M_X64)
+
 #include "regime2b_kernels_gfni.hpp"
 
 #include <cstddef>
@@ -3088,3 +3090,5 @@ void sfence_x86() noexcept {
 }
 
 }  // namespace fafft::r2b_gfni
+
+#endif  // defined(__x86_64__) || defined(_M_X64)

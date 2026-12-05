@@ -49,11 +49,19 @@
         CheetahPlan + caller-owned 64-byte aligned workspace.
       - Optional topology-aware multi-threaded execution.
 
-    Shard buffer requirements:
-      - `buffer_bytes` must be > 0 and a multiple of CHEETAH_GRANULARITY (64).
+    Shard buffer & aliasing requirements:
+      - `buffer_bytes` must be > 0, <= SIZE_MAX / 4, and a multiple of
+        CHEETAH_GRANULARITY (64).
       - Every shard pointer and the workspace pointer must be aligned to
         CHEETAH_ALIGNMENT (64) bytes. Use cheetah_alloc_aligned() /
         cheetah_free_aligned() or std::aligned_alloc / posix_memalign.
+      - Non-overlap contract: within any encode/decode call, all writable output
+        shard buffers (recovery_data on encode; recovered_original and, under
+        CHEETAH_DECODE_ALL, recovered_recovery for erased slots on decode) must
+        be mutually non-overlapping and must not overlap any readable surviving
+        input shard, pointer array, or `workspace`. Across concurrent calls on a
+        shared const CheetahPlan*, each call must use a disjoint `workspace` and
+        disjoint writable output buffers.
 */
 
 #include <stddef.h>
@@ -263,7 +271,13 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_create(uint32_t original_count,
 /* Destroy a plan created by cheetah_plan_create(). NULL is a safe no-op. */
 CHEETAH_EXPORT void cheetah_plan_destroy(CheetahPlan* plan);
 
-/* Inspect resolved plan configuration. */
+/* Inspect resolved plan configuration.
+   NOTE: For CHEETAH_ENGINE_AUTO plans, cheetah_plan_engine() is diagnostic only:
+   AUTO may tune additional internal basis/variant parameters (such as tower_alpha
+   or Remainder vs Point-Evaluated representation) as a function of
+   (original_count, recovery_count, hint_buffer_bytes, num_threads). For persistent
+   cross-host wire compatibility without matching (K, R, hint_buffer_bytes,
+   num_threads >= 1), specify an explicit CheetahEngine (DIRECT..FAFFT_DEG4). */
 CHEETAH_EXPORT CheetahEngine cheetah_plan_engine(const CheetahPlan* plan);
 CHEETAH_EXPORT CheetahCpuIsa cheetah_plan_isa(const CheetahPlan* plan);
 CHEETAH_EXPORT const char*   cheetah_plan_engine_detail(const CheetahPlan* plan);
@@ -277,7 +291,9 @@ CHEETAH_EXPORT size_t cheetah_plan_workspace_bytes(const CheetahPlan* plan,
 
 /*
     Zero-allocation systematic encode using a prebuilt plan.
-    Thread-safe across concurrent callers with disjoint `workspace` buffers.
+    Thread-safe across concurrent callers with disjoint `workspace` and output buffers.
+    All recovery_data[] output buffers, original_data[] inputs, pointer arrays, and
+    `workspace` must be mutually non-overlapping.
 */
 CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
                                                  size_t buffer_bytes,
@@ -290,6 +306,9 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
     Zero-allocation systematic decode recovering all lost original shards.
       original_data[i] == NULL => lost original shard written to recovered_original[i].
       recovery_data[j] == NULL => lost recovery shard (no output buffer required).
+    All writable recovered_original[] buffers (for lost indices), readable surviving
+    original_data[] / recovery_data[] shards, pointer arrays, and `workspace` must be
+    mutually non-overlapping (and disjoint across concurrent calls).
 */
 CHEETAH_EXPORT CheetahResult cheetah_plan_decode(const CheetahPlan* plan,
                                                  size_t buffer_bytes,
@@ -303,6 +322,8 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_decode(const CheetahPlan* plan,
     Extended zero-allocation decode supporting CHEETAH_DECODE_DATA_ONLY or CHEETAH_DECODE_ALL.
     When CHEETAH_DECODE_ALL is specified, recovered_recovery[j] must provide a writable
     64B-aligned output buffer for every index j where recovery_data[j] == NULL.
+    All writable output buffers, surviving input shards, pointer arrays, and `workspace`
+    must be mutually non-overlapping (and disjoint across concurrent calls).
 */
 CHEETAH_EXPORT CheetahResult cheetah_plan_decode_ex(const CheetahPlan* plan,
                                                     size_t buffer_bytes,

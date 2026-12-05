@@ -59,7 +59,7 @@ struct LchKernelOpts {
     bool use_nt_stores = false;
 };
 
-inline uint8_t desired_radix_u8(const LchKernelOpts& opts, int stage_top, int remaining) noexcept {
+static inline uint8_t desired_radix_u8(const LchKernelOpts& opts, int stage_top, int remaining) noexcept {
     if (opts.num_stage_radices > 0u) {
         const int idx = (stage_top < static_cast<int>(opts.num_stage_radices) - 1)
                             ? stage_top
@@ -76,7 +76,7 @@ inline uint8_t desired_radix_u8(const LchKernelOpts& opts, int stage_top, int re
     return kR2ARadix2;
 }
 
-inline bool should_peel_r2_for_f4_u8(const LchGF8Context& ctx, uint8_t rad, int s, int min_s = 0) noexcept {
+static inline bool should_peel_r2_for_f4_u8(const LchGF8Context& ctx, uint8_t rad, int s, int min_s = 0) noexcept {
     return (rad == kR2ARadix4_DecoupledF4 && s >= min_s + 2 &&
             ctx.f4_omega[s - 1] == 0u &&
             ctx.f4_omega[s - 2] != 0u);
@@ -267,7 +267,7 @@ struct R2AKernelTable {
                              size_t nbytes_plane, uint8_t y0_star,
                              const TowerTwiddle& tw_a01) noexcept;
 
-    void (*fwht_mod65535)(uint32_t* arr, uint32_t n) noexcept;
+    void (*fwht_mod65535)(uint32_t* arr, uint32_t n, uint16_t* tmp_u16) noexcept;
     void (*fwht_locator_all_values_gf16)(const FwhtGF16Table& tab,
                                          const uint16_t* erased_pts, size_t num_erased,
                                          uint32_t* scratch_u32, uint16_t* out_u16) noexcept;
@@ -284,7 +284,7 @@ struct R2AKernelTable {
     void (*sfence)() noexcept;
 };
 
-#if defined(CHEETAH_HAS_X86_SIMD)
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 const R2AKernelTable& r2a_kernels_avx2_gfni() noexcept;
 #endif
 

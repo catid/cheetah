@@ -1137,7 +1137,7 @@ struct PortableKernelImpl {
         }
     }
 
-    static void r2a_fwht_mod65535(uint32_t* arr, uint32_t n) noexcept {
+    static void r2a_fwht_mod65535(uint32_t* arr, uint32_t n, uint16_t* /*tmp_u16*/) noexcept {
         constexpr uint32_t kMod = 65535u;
         for (uint32_t h = 1u; h < n; h <<= 1) {
             const uint32_t step = h << 1;

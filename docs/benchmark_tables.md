@@ -118,14 +118,14 @@
 
 Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, and DRAM-resident Reed-Solomon erasure coding. Across our apples-to-apples benchmark suite, upstream **Leopard 2** (particularly its hand-specialized 256-bit `GFNI` backend) outperforms Cheetah in the following regimes (exact verified numbers from `results/vs_actual_leopard.csv`):
 
-1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah by `1.1x–3.5x` on many small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage). Representative examples:
-   - `64+16` (`S=1408 B`, warm, 1T): Cheetah `16.2/8.1` vs Leo2 `28.8/9.3 GB/s`
-   - `200+50` (`S=1408 B`, warm, 1T): Cheetah `5.2/4.9` vs Leo2 `14.8/4.2 GB/s`
-   - `10+4` (`S=64 KiB`, cold, MT): Cheetah `17.1/20.3` vs Leo2 `59.2/34.1 GB/s`
-   - `16+4` (`S=64 KiB`, cold, MT): Cheetah `18.0/24.1` vs Leo2 `53.1/35.4 GB/s`
-   - `64+16` (`S=64 KiB`, cold, MT): Cheetah `67.0/52.7` vs Leo2 `41.5/59.7 GB/s`
-   - `12+4` (`S=64 KiB`, warm, 1T): Cheetah `46.6/34.2` vs Leo2 `79.4/24.5 GB/s`
-2. **Single-core (`1T`) Encode in the mid-size `N = 320..8,192` band:** Leopard 2 (`leopard2_gfni`) edges out Cheetah on `1T` encode by `1.04x–1.49x` while Cheetah wins **100% of decode cells** across the same band and wins both `1T` encode & decode for `N >= 16,384..65,536` (and multi-core across the board):
+1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah by `1.1x–3.5x` on many small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage). Representative single-backend examples:
+   - `64+16` (`S=1408 B`, warm, 1T): Cheetah `16.2/8.1` vs Leo2-GFNI `28.8/9.3 GB/s`
+   - `200+50` (`S=1408 B`, warm, 1T): Cheetah `5.2/4.9` vs Leo2-GFNI `14.8/4.2 GB/s`
+   - `10+4` (`S=64 KiB`, cold, MT): Cheetah `17.1/20.3` vs Leo2-GFNI `58.4/34.1 GB/s`; Leo2-AVX2 `59.2/26.8 GB/s`
+   - `16+4` (`S=64 KiB`, cold, MT): Cheetah `18.0/24.1` vs Leo2-GFNI `53.1/35.4 GB/s`
+   - `64+16` (`S=64 KiB`, cold, MT): Cheetah `67.0/52.7` vs Leo2-GFNI `41.5/59.7 GB/s`
+   - `12+4` (`S=64 KiB`, warm, 1T): Cheetah `46.6/34.2` vs Leo2-GFNI `79.4/24.5 GB/s`
+2. **Single-core (`1T`) Encode in the mid-size `N = 320..8,192` band:** Leopard 2 (`leopard2_gfni`) edges out Cheetah on `1T` encode by `1.04x–1.49x` while Cheetah wins **all warm `scaling_a` decode cells** across the same band and wins both `1T` encode & decode for `N >= 16,384..65,536` (and multi-core across the board):
    - `256+64` (`S=64 KiB`, cold, 1T): Leo2-GFNI enc `12.19` vs Cheetah `11.28 GB/s` (**1.08x**; Cheetah still wins decode `6.02` vs `5.97 GB/s`)
    - `384+128` (`S=4 KiB`, warm, 1T): Leo2-GFNI enc `16.68` vs Cheetah `15.78 GB/s` (**1.06x**; Cheetah still wins decode `9.48` vs `5.33 GB/s`)
    - `6144+2048` (`S=4 KiB`, warm, 1T): Leo2-GFNI enc `6.67` vs Cheetah `4.88 GB/s` (**1.37x**; Cheetah still wins decode `3.47` vs `2.71 GB/s`)
@@ -133,7 +133,7 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
    - `4096+4096` (`S=4 KiB`, warm, 1T): Leo2-GFNI enc `5.90` vs Cheetah `4.69 GB/s` (**1.26x**; Cheetah still wins decode `4.76` vs `3.43 GB/s`)
    - `384+128` (`S=64 KiB`, warm, 1T): Leo2-GFNI enc `13.01` vs Cheetah `10.66 GB/s` (**1.22x**; Cheetah still wins decode `7.64` vs `5.17 GB/s`)
 3. **Other isolated `N > 256` cells where Leopard 2 is faster:**
-   - `1024+256` (`S=64 KiB`, cold, 1T): Cheetah `8.9/4.4` vs Leo2 `8.6/4.7 GB/s`
+   - `1024+256` (`S=64 KiB`, cold, 1T): Cheetah `8.9/4.4` vs Leo2-GFNI `8.6/4.7 GB/s`
    - **Planned / random decode exceptions (`N > 256`):**
      - `1024+256` (`S=64 KiB`, cold, 1T) random decode: Leo2 `3.1` vs Cheetah `2.8 GB/s`
      - `256+64` (`S=256 KiB`, cold, MT) planned `decode_with_plan()`: Leo2 `89.9` vs Cheetah `74.1 GB/s` (Cheetah enc `88.1` / dec `83.9` / rand `66.0` GB/s)

@@ -2352,7 +2352,7 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
 
         const bool use_pool = (pool != nullptr && pool->num_threads() > 1u &&
                                strat != ParallelStrategy::SingleThread);
-        const size_t num_128_stripes = (shard_bytes + 127u) / 128u;
+        const size_t num_128_stripes = ceil_div_sz(shard_bytes, 128u);
 
         if (!use_pool) {
             run_single();
@@ -2634,7 +2634,7 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
     }
 
     size_t choose_plane_tile(size_t shard_bytes, ParallelStrategy strat, uint32_t num_slots) const noexcept {
-        const size_t full_planes = (shard_bytes + 127u) / 128u;
+        const size_t full_planes = ceil_div_sz(shard_bytes, 128u);
         const size_t total_plane = std::max<size_t>(1u, full_planes) * 32u;
         size_t req_plane = std::max<size_t>(32u, (max_plane_tile / 32u) * 32u);
         size_t cap = 512u;
@@ -2690,7 +2690,7 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
 
         const bool use_pool = (pool != nullptr && pool->num_threads() > 1u &&
                                strat != ParallelStrategy::SingleThread);
-        const size_t num_128_stripes = (shard_bytes + 127u) / 128u;
+        const size_t num_128_stripes = ceil_div_sz(shard_bytes, 128u);
 
         if (!use_pool) {
             run_single();
@@ -2811,7 +2811,7 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
 
         const bool use_pool = (pool != nullptr && pool->num_threads() > 1u &&
                                strat != ParallelStrategy::SingleThread);
-        const size_t num_128_stripes = (shard_bytes + 127u) / 128u;
+        const size_t num_128_stripes = ceil_div_sz(shard_bytes, 128u);
 
         if (!use_pool) {
             run_single();
@@ -3262,7 +3262,7 @@ size_t Regime2AVariant4BCodec::workspace_bytes(size_t shard_bytes) const noexcep
     const size_t prefix_sz = fb_sz + loc_sz;
     if (shard_bytes == 0u) return prefix_sz;
     const ParallelStrategy strat = cfg_.parallel_strategy;
-    const size_t num_128_stripes = std::max<size_t>(1u, (shard_bytes + 127u) / 128u);
+    const size_t num_128_stripes = std::max<size_t>(1u, ceil_div_sz(shard_bytes, 128u));
     const uint32_t hw_ccds = cached_hw_num_ccds();
     uint32_t num_slots = 1u;
     uint32_t team_sz = 1u;
@@ -3283,8 +3283,13 @@ size_t Regime2AVariant4BCodec::workspace_bytes(size_t shard_bytes) const noexcep
     }
     const size_t p_tile = d.choose_plane_tile(shard_bytes, strat, num_slots);
     const size_t min_single = align64_sz(d.slot_ws_bytes(32u, 1u));
-    const size_t strat_bytes = static_cast<size_t>(num_slots) * align64_sz(d.slot_ws_bytes(p_tile, team_sz));
-    return prefix_sz + std::max(min_single, strat_bytes);
+    size_t slot_aligned = 0u, strat_bytes = 0u, total = 0u;
+    if (!checked_align64_sz(d.slot_ws_bytes(p_tile, team_sz), slot_aligned) ||
+        !checked_mul_sz(static_cast<size_t>(num_slots), slot_aligned, strat_bytes) ||
+        !checked_add_sz(prefix_sz, std::max(min_single, strat_bytes), total)) {
+        return kWorkspaceOverflow;
+    }
+    return total;
 }
 
 Regime2AVariant4BCodec::DecodePlan Regime2AVariant4BCodec::create_decode_plan(const uint8_t* erased_mask) const {

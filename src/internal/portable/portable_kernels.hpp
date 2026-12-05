@@ -56,12 +56,12 @@ struct PortableKernelTable {
 
 const PortableKernelTable& get_portable_kernels_scalar() noexcept;
 
-#if defined(CHEETAH_HAS_X86_SIMD)
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 const PortableKernelTable& get_portable_kernels_ssse3() noexcept;
 const PortableKernelTable& get_portable_kernels_avx2() noexcept;
 #endif
 
-#if defined(CHEETAH_HAS_NEON)
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
 const PortableKernelTable& get_portable_kernels_neon() noexcept;
 #endif
 

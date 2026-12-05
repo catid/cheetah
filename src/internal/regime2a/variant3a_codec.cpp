@@ -1724,7 +1724,8 @@ struct Regime2AVariant3ACodec::Impl : R2ADispatch {
 
         if (loc.use_alg5) {
             const uint32_t S = loc.alg5_S;
-            const int s_dim = static_cast<int>(std::countr_zero(S));
+            const int s_dim = (S > 0u) ? static_cast<int>(std::countr_zero(S)) : 0;
+            if (S == 0u || s_dim > 16) return;
             const uint8_t kappa_s = sn_kappa[static_cast<size_t>(s_dim)];
             const uint8_t kappa_n = sn_kappa[static_cast<size_t>(n_dim)];
             const uint32_t n_blks = parent_pts / S;
@@ -2679,12 +2680,13 @@ Regime2AVariant3ACodec::Regime2AVariant3ACodec(const ScheduleConfig& sc, Regime2
     d.fwht_tab = get_fwht_gf16_table(d.alpha);
     d.log16_by_idx.resize(d.parent_pts);
     std::vector<uint32_t> ker(d.parent_pts);
+    std::vector<uint16_t> ker_tmp(d.parent_pts);
     for (uint32_t i = 0; i < d.parent_pts; ++i) {
         const uint16_t lg = (i == 0u) ? uint16_t{0u} : d.fwht_tab->log_val[d.pts16[i]];
         d.log16_by_idx[i] = lg;
         ker[i] = lg;
     }
-    d.fwht_mod65535(ker.data(), d.parent_pts);
+    d.fwht_mod65535(ker.data(), d.parent_pts, ker_tmp.data());
     const uint32_t inv_n = 65536u / d.parent_pts;
     d.fwht_ker_scaled.resize(d.parent_pts);
     for (uint32_t i = 0; i < d.parent_pts; ++i) {
@@ -2734,9 +2736,15 @@ size_t Regime2AVariant3ACodec::workspace_bytes(size_t shard_bytes) const noexcep
     const size_t p_tile_dec = d.choose_plane_tile_for(dec_wp, shard_bytes, strat, num_slots);
     const size_t p_tile_enc = d.choose_plane_tile_for(enc_wp, shard_bytes, strat, num_slots);
     const size_t min_single = align64_sz(d.slot_ws_bytes_for(dec_wp, 32u, 1u));
-    const size_t strat_dec = static_cast<size_t>(num_slots) * align64_sz(d.slot_ws_bytes_for(dec_wp, p_tile_dec, team_sz));
-    const size_t strat_enc = static_cast<size_t>(num_slots) * align64_sz(d.slot_ws_bytes_for(enc_wp, p_tile_enc, team_sz));
-    return prefix_sz + std::max({min_single, strat_dec, strat_enc});
+    size_t dec_slot = 0u, enc_slot = 0u, strat_dec = 0u, strat_enc = 0u, total = 0u;
+    if (!checked_align64_sz(d.slot_ws_bytes_for(dec_wp, p_tile_dec, team_sz), dec_slot) ||
+        !checked_align64_sz(d.slot_ws_bytes_for(enc_wp, p_tile_enc, team_sz), enc_slot) ||
+        !checked_mul_sz(static_cast<size_t>(num_slots), dec_slot, strat_dec) ||
+        !checked_mul_sz(static_cast<size_t>(num_slots), enc_slot, strat_enc) ||
+        !checked_add_sz(prefix_sz, std::max({min_single, strat_dec, strat_enc}), total)) {
+        return kWorkspaceOverflow;
+    }
+    return total;
 }
 
 Regime2AVariant3ACodec::DecodePlan Regime2AVariant3ACodec::create_decode_plan(const uint8_t* erased_mask) const {

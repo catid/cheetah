@@ -3,10 +3,99 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "fafft/topology.hpp"
 
 namespace fafft {
+
+// ============================================================================
+// Overflow-Checked Workspace Sizing & Layout Helpers (Shared Across All Codecs)
+// ============================================================================
+
+inline constexpr size_t kWorkspaceOverflow = std::numeric_limits<size_t>::max();
+
+inline constexpr bool checked_add_sz(size_t a, size_t b, size_t& out) noexcept {
+    if (a > std::numeric_limits<size_t>::max() - b) return false;
+    out = a + b;
+    return true;
+}
+
+inline constexpr bool checked_mul_sz(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0u && b > std::numeric_limits<size_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+inline constexpr bool checked_align64_sz(size_t n, size_t& out) noexcept {
+    if (n > std::numeric_limits<size_t>::max() - size_t{63u}) return false;
+    out = (n + size_t{63u}) & ~size_t{63u};
+    return true;
+}
+
+inline constexpr size_t ceil_div_sz(size_t a, size_t b) noexcept {
+    return (b == 0u) ? 0u : (a / b + ((a % b) != 0u ? size_t{1u} : size_t{0u}));
+}
+
+// Single-source-of-truth overflow-checked bump allocator for codec workspaces.
+//   - Sizing mode (`base == nullptr`): accumulates 64B-aligned byte offsets;
+//     sets `overflow = true` on any arithmetic wrap.
+//   - Carving mode (`base != nullptr`): enforces `offset <= capacity`;
+//     sets `overflow = true` on overflow or insufficient capacity.
+struct CheckedWorkspaceLayout {
+    uint8_t* base = nullptr;
+    size_t capacity = 0u;
+    size_t offset = 0u;
+    bool overflow = false;
+
+    CheckedWorkspaceLayout() noexcept = default;
+    CheckedWorkspaceLayout(uint8_t* ptr, size_t cap) noexcept : base(ptr), capacity(cap) {}
+
+    uint8_t* alloc_bytes(size_t bytes) noexcept {
+        if (overflow) return nullptr;
+        size_t aligned = 0u;
+        size_t next = 0u;
+        if (!checked_align64_sz(bytes, aligned) || !checked_add_sz(offset, aligned, next)) {
+            overflow = true;
+            return nullptr;
+        }
+        if (base != nullptr) {
+            if (next > capacity) {
+                overflow = true;
+                return nullptr;
+            }
+            uint8_t* p = base + offset;
+            offset = next;
+            return p;
+        }
+        offset = next;
+        return nullptr;
+    }
+
+    template <typename T>
+    T* alloc_array(size_t count) noexcept {
+        size_t bytes = 0u;
+        if (!checked_mul_sz(count, sizeof(T), bytes)) {
+            overflow = true;
+            return nullptr;
+        }
+        return reinterpret_cast<T*>(alloc_bytes(bytes));
+    }
+
+    template <typename T>
+    T* alloc_matrix(size_t rows, size_t cols) noexcept {
+        size_t elems = 0u;
+        if (!checked_mul_sz(rows, cols, elems)) {
+            overflow = true;
+            return nullptr;
+        }
+        return alloc_array<T>(elems);
+    }
+
+    size_t total_bytes() const noexcept {
+        return overflow ? kWorkspaceOverflow : offset;
+    }
+};
 
 // ============================================================================
 // Common Codec Enums, Schedule Descriptors, and Erasure Codec Interface

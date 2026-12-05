@@ -30,20 +30,20 @@ Because every byte-lane (or 2-byte / 4-byte symbol-lane) across the $`S`$-byte b
 
 ### 1.2 Polynomial Evaluation & MDS Recovery
 
-Irving Reed and Gustave Solomon ([Reed & Solomon, 1960](#ref-rs1960)) solved this using the fundamental theorem of algebra for polynomials over a finite field $`\mathbb{F}`$ of size $`\lvert\mathbb{F}\rvert \ge N`$.
+Irving Reed and Gustave Solomon ([Reed & Solomon, 1960](#ref-rs1960)) solved this using the polynomial root bound over any finite field $`\mathbb{F}`$ of size $`\lvert\mathbb{F}\rvert \ge N`$ (a nonzero polynomial of degree $`\lt K`$ has at most $`K - 1`$ roots in $`\mathbb{F}`$).
 
 Fix $`N`$ **distinct** evaluation points $`\omega_0, \omega_1, \dots, \omega_{N-1} \in \mathbb{F}`$. A polynomial $`f(x) \in \mathbb{F}[x]`$ of degree strictly less than $`K`$ ($`\deg f \lt K`$) has $`K`$ coefficients and is uniquely determined by its values at **any** $`K`$ distinct points.
 
-**1. Systematic Encoding:** Given data symbols $`d_0, \dots, d_{K-1} \in \mathbb{F}`$ placed at the $`K`$ data coordinates $`\{\omega_i : i \in \mathcal{I}_{\text{data}}\}`$, there exists a **unique** polynomial $`f(x) \in \mathbb{F}[x]_{\lt K}`$ satisfying:
+**1. Systematic Encoding:** Partition the $`N`$ coordinates into $`K`$ data indices $`\mathcal{I}_{\text{data}} = \{i_0, \dots, i_{K-1}\}`$ and $`R`$ parity indices $`\mathcal{I}_{\text{par}} = \{j_0, \dots, j_{R-1}\}`$. Given data symbols $`d_0, \dots, d_{K-1} \in \mathbb{F}`$, there exists a **unique** polynomial $`f(x) \in \mathbb{F}[x]_{\lt K}`$ satisfying:
 
 ```math
-f(\omega_i) = d_i \qquad \text{for all } i \in \mathcal{I}_{\text{data}}.
+f(\omega_{i_k}) = d_k \qquad \text{for } k = 0, \dots, K - 1.
 ```
 
-The $`R`$ parity shards are simply the evaluations of that same polynomial at the remaining $`R`$ parity coordinates:
+The $`R`$ parity shards are simply the evaluations of that same polynomial at the $`R`$ parity coordinates:
 
 ```math
-p_r = f(\omega_j) \qquad \text{for } j \in \mathcal{I}_{\text{par}}.
+p_r = f(\omega_{j_r}) \qquad \text{for } r = 0, \dots, R - 1.
 ```
 
 Because the original data shards appear unmodified in the codeword, the code is **systematic**.
@@ -67,7 +67,7 @@ p_r = \sum_{i=0}^{K-1} G_{r, i} \, d_i, \qquad G_{r, i} = \frac{1}{x_r \oplus y_
 - **Encode cost:** $`O(K \cdot R)`$ field multiplications per symbol lane.
 - **Decode cost:** $`O(E^3)`$ scalar matrix inversion (tiny, amortized over $`S`$ bytes) plus $`O(K \cdot E)`$ vector multiplications for $`E \le R`$ erasures.
 
-When $`K`$ and $`R`$ are small (e.g., $`10 + 4`$ or $`K = 4092, R = 4`$), $`O(K R)`$ is blazingly fast—it reads each data shard once and touches no transform scratch memory. But when $`K`$ and $`R`$ grow to thousands of shards (e.g., $`K = 24{,}576, R = 8{,}192`$), $`K \cdot R \approx 2.0 \times 10^8`$ multiplications per symbol—**more than $`10{,}000\times`$ too slow**.
+When $`K`$ and $`R`$ are small (e.g., $`10 + 4`$ or $`K = 4092, R = 4`$, or the XOR-only RAID-5 $`R = 1`$ and specialized RAID-6 $`R = 2`$ fastpaths inside `CHEETAH_ENGINE_DIRECT`), $`O(K R)`$ is blazingly fast—it reads each data shard once and touches no transform scratch memory. But when $`K`$ and $`R`$ grow to thousands of shards (e.g., $`K = 24{,}576, R = 8{,}192`$), direct Cauchy matrix encoding requires $`K \cdot R = 201{,}326{,}592 \approx 2.01 \times 10^8`$ field multiplies per 2-byte symbol lane—hundreds of times more arithmetic than an $`O(N \log R)`$ transform (which performs roughly $`N \log_2 R \approx 4.3 \times 10^5`$ butterfly ops per lane).
 
 Breaking past the $`O(K R)`$ wall requires evaluating and interpolating degree-$`K`$ polynomials in **$`O(N \log R)`$** or **$`O(N \log K)`$** operations via fast polynomial transforms over binary finite fields.
 
@@ -137,15 +137,16 @@ a = a_0 + a_1 u \qquad (a_0, a_1 \in \mathbb{F}_{2^8}).
 In vector memory, Cheetah uses a **64-byte planar layout** (`[32B lo | 32B hi]`): 32 low bytes $`a_0`$ followed by 32 high bytes $`a_1`$, completely eliminating byte-deinterleaving shuffles inside transforms.
 
 ```mermaid
-flowchart TB
-    F32["GF(2^32) = GF(2^16)[v] / (v^2 + v + beta),  beta = 0x2000 = alpha*u  (4 bytes: a0 + a1*u + a2*v + a3*uv)"]
-    F16["GF(2^16) = GF(2^8)[u] / (u^2 + u + alpha),  alpha = 0x20, Tr(alpha) = 1  (2 bytes: a0 + a1*u)"]
-    F8["GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x + 1)  (0x11B, 1 byte)"]
-    F4["F_4 = {0, 1, 0xBC, 0xBD}  (w^2 + w + 1 = 0)"]
+flowchart BT
     F2["F_2 = {0, 1}  (bits / XOR)"]
-    F32 -->|"phi_16(v) = v + 1 (2 XORs)"| F16
-    F16 -->|"phi_8(u) = u + 1 (1 XOR)"| F8
-    F8 --> F4 --> F2
+    F4["F_4 = {0, 1, 0xBC, 0xBD}  (w^2 + w + 1 = 0)"]
+    F8["GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x + 1)  (0x11B, 1 byte)"]
+    F16["GF(2^16) = GF(2^8)[u] / (u^2 + u + alpha),  alpha = 0x20, Tr(alpha) = 1  (2 bytes: a0 + a1*u)"]
+    F32["GF(2^32) = GF(2^16)[v] / (v^2 + v + beta),  beta = 0x2000 = alpha*u  (4 bytes: a0 + a1*u + a2*v + a3*uv)"]
+    F2 -->|"deg 2"| F4
+    F4 -->|"deg 4"| F8
+    F8 -->|"deg-2 Artin-Schreier; Gal aut phi_8(u) = u + 1 (1 XOR)"| F16
+    F16 -->|"deg-2 Artin-Schreier; Gal aut phi_16(v) = v + 1 (2 XORs)"| F32
 ```
 
 This Artin–Schreier form gives extraordinarily cheap algebraic operations:
@@ -365,8 +366,9 @@ This yields the **1-multiply LCH Radix-2 butterfly** (forward and exact inverse)
     x ──────────(+)───────┬──► x'                x' ──┬──────────(+)──► x
                  ▲        │                           │           ▲
                  │ * w    ▼                           ▼           │ * w
-    y ───┬──────►●───────(+)─► y'                y' ──(+)────┬───►●───► y
-                                                             └────────► y
+    y ───┬──────►●───────(+)─► y'                y' ──(+)────┬───►●
+         └───────────────┘                                   └────────► y
+
     x' = x ^ (w * y)                             y  = x' ^ y'
     y' = x' ^ y                                  x  = x' ^ (w * y)
 ```
@@ -390,7 +392,7 @@ S(\mu_0) = \begin{pmatrix} 1 & \mu_0 & k_2 & k_3 \\ 0 & 1 & 0 & k_2 \\ 0 & 0 & 1
 
 *Honest Multiply-vs-Depth Tradeoff:*
 - At the **$`\mu_0 = 0`$ coset**, $`S(0) = I_4`$ (0 muls!), so the entire 4-point butterfly reduces to $`\mathrm{DFT}_{\mathbb{F}_4}(\omega)`$: **only 1 fixed $`\mathbb{F}_4`$ subfield multiply** ($`\omega \cdot (a_1 \oplus a_3)`$) + 5 XORs.
-- On **general cosets ($`\mu_0 \neq 0`$)**, $`S(\mu_0)`$ performs **5 parallel full field multiplies** (multiplicative critical-path **depth 1**) + 1 fixed subfield $`\omega`$-multiply in $`\mathrm{DFT}_{\mathbb{F}_4}(\omega)`$, versus **4 full field multiplies** (**depth 2**) for Standard Cantor Radix-4. Therefore Cheetah uses `Radix4_DecoupledF4` for the $`\mu_0 = 0`$ coset and throughput-optimal `Radix4_Cantor` / `Radix8` on general cosets.
+- On **general cosets ($`\mu_0 \neq 0`$)**, $`S(\mu_0)`$ executes **5 parallel general-coefficient field multiplies** (**general-coefficient multiplicative depth 1**), followed by 1 fixed $`\mathbb{F}_4`$ subfield multiply by $`\omega`$ inside $`\mathrm{DFT}_{\mathbb{F}_4}(\omega)`$ (**total GFNI instruction dependency depth 2**), versus **4 full field multiplies** (depth 2) for Standard Cantor Radix-4. In Cheetah's scheduler (`choose_stage_step` in `src/internal/regime2b/regime2b_tower_lch.cpp`), when a schedule selects `StageRadix::Radix4_DecoupledF4` on an $`\mathbb{F}_4`$-compatible pair (`f4_omega[q - 2] != 0`), it executes the decoupled-$`\mathbb{F}_4`$ kernel on both $`\mu_0 = 0`$ and $`\mu_0 \neq 0`$ cosets (taking the 1-mul fastpath when $`\mu_0 = 0`$), whereas default throughput-oriented schedules select `Radix8` / `Radix4_Cantor`.
 
 **Fused Radix-8 (`Radix8`):** Fuses **3 consecutive stages** (8 points, 12 multiplies, 24 XORs) inside a single register-resident loop—cutting cache/memory traffic by **$`3\times`$** versus Radix-2! In pure $`\mathbb{F}_{2^8}`$, all 8 data vectors fit comfortably in 16 vector registers with zero register spills.
 
@@ -424,35 +426,40 @@ Given a parent domain of capacity $`C = 2^m`$ and code parameters $`K + R \le C`
 
 #### Systematic Encode
 
-- *HighRate ($`O(N \log R)`$):* Invert each size-$`T`$ data block $`b \ge 1`$ via $`\mathrm{IFFT}_b`$, XOR-accumulate the degree-$`\lt T`$ coefficients across all data blocks, and evaluate Block 0 via one size-$`T`$ $`\mathrm{FFT}_0`$ to emit all $`R`$ parity shards. (Because $`P(\omega_i) = 0`$ on shortened tails, the sum of all block IFFTs equals zero, hence $`\mathrm{IFFT}_0(\text{parity}) = \bigoplus_{b \ge 1} \mathrm{IFFT}_b(\text{data}_b)`$!)
-- *LowRate ($`O(N \log K)`$):* Run one size-$`T`$ $`\mathrm{IFFT}_0`$ on data Block 0, then evaluate $`\lceil R / T \rceil`$ size-$`T`$ $`\mathrm{FFT}_b`$ transforms on parity blocks $`b \ge 1`$.
-- *MidRateFull ($`O(N \log N)`$):* Run full-parent formal-derivative erasure recovery with parity + punctured indices $`[K, N_{\text{par}})`$ treated as erased.
+Each profile embeds the user's $`(K, R)`$ code inside a power-of-two parent RS code of length $`N_{\text{par}}`$ and parent dimension $`D_{\text{par}}`$:
+- **Shortened zero coordinates** ($`D_{\text{par}} - K`$ trailing data-side slots) are fixed to $`0`$ and treated as **known-zero survivors** (never erased), so the encoded polynomial satisfies $`\deg P \lt D_{\text{par}}`$.
+- **Permanently punctured coordinates** ($`N_{\text{par}} - D_{\text{par}} - R`$ unused parity-side slots) are omitted from the transmitted codeword and treated as **permanent erasures** inside the parent domain during decoding.
+
+Using this embedding:
+- *HighRate ($`D_{\text{par}} = N_{\text{par}} - T`$, payload-transform cost $`O(N \log R)`$):* Because $`\deg P \lt N_{\text{par}} - T`$, the top $`T`$ novel-basis coefficients of $`P`$ (indices $`[N_{\text{par}} - T, N_{\text{par}})`$) vanish identically. In an LCH basis with block size $`T`$, summing the block-level $`\mathrm{IFFT}_b(\text{block}_b)`$ coefficient vectors across all $`B = N_{\text{par}} / T`$ blocks yields that exact top block of $`T`$ coefficients (scaled by $`p_{N_{\text{par}} - T}`$), so $`\bigoplus_{b=0}^{B-1} \mathrm{IFFT}_b(\text{block}_b) = 0`$. Inverting each data block $`b \ge 1`$ (with shortened zeros padded in the tail) and XOR-accumulating therefore gives $`\mathrm{IFFT}_0(\text{parity}) = \bigoplus_{b \ge 1} \mathrm{IFFT}_b(\text{data}_b)`$, and one size-$`T`$ output-pruned $`\mathrm{FFT}_0`$ emits all $`R`$ parity shards.
+- *LowRate ($`D_{\text{par}} = T`$, payload-transform cost $`O(N \log K)`$):* Run one size-$`T`$ input-pruned $`\mathrm{IFFT}_0`$ on data Block 0 (with shortened zeros in $`[K, T)`$), then evaluate $`\lceil R / T \rceil`$ size-$`T`$ $`\mathrm{FFT}_b`$ transforms on parity blocks $`b \ge 1`$.
+- *MidRateFull ($`D_{\text{par}} = K`$, payload-transform cost $`O(N \log N)`$):* Run full-parent formal-derivative erasure recovery with the $`N_{\text{par}} - K`$ parity + punctured indices $`[K, N_{\text{par}})`$ treated as erased (using a cached plan-time encode locator so zero runtime FWHT work is paid).
 
 #### Erasure Decoding via Formal Derivative & IT2026 Alg 4 / Alg 5 ([Chen et al., 2026](#ref-it2026))
 
-Let $`\mathcal{E}`$ be the erased coordinate set ($`\lvert\mathcal{E}\rvert \le R`$) and define the **erasure locator polynomial**:
+Let $`\mathcal{E}_{\text{par}} = \mathcal{E}_{\text{user}} \cup \mathcal{I}_{\text{punc}}`$ be the combined set of user erasures ($`\lvert\mathcal{E}_{\text{user}}\rvert \le R`$) and permanently punctured parent coordinates (excluding shortened zeros, which survive with value $`0`$), so $`\lvert\mathcal{E}_{\text{par}}\rvert \le N_{\text{par}} - D_{\text{par}}`$. Define the **erasure locator polynomial**:
 
 ```math
-\Lambda(x) := \prod_{e \in \mathcal{E}} (x - \omega_e).
+\Lambda(x) := \prod_{e \in \mathcal{E}_{\text{par}}} (x - \omega_e).
 ```
 
-Because $`\Lambda(\omega_e) = 0`$ at every erased coordinate, the weighted polynomial $`\hat{P}(x) := P(x)\Lambda(x)`$ is **known at every coordinate** (it equals $`0`$ at erased coordinates and $`c_i \Lambda(\omega_i)`$ at surviving coordinates!) and has degree $`\deg \hat{P} \lt K + \lvert\mathcal{E}\rvert \le N_{\text{par}}`$. Differentiating $`\hat{P}(x) = P(x)\Lambda(x)`$ at any erased coordinate $`\omega_e`$ (where $`\Lambda(\omega_e) = 0`$) yields the exact **Forney / LCH reveal identity**:
+Because $`\Lambda(\omega_e) = 0`$ at every coordinate in $`\mathcal{E}_{\text{par}}`$, the weighted polynomial $`\hat{P}(x) := P(x)\Lambda(x)`$ is **known at every parent coordinate** (it equals $`0`$ on $`\mathcal{E}_{\text{par}}`$ and on shortened zeros, and $`c_i \Lambda(\omega_i)`$ on surviving user shards) and has degree $`\deg \hat{P} \lt D_{\text{par}} + \lvert\mathcal{E}_{\text{par}}\rvert \le N_{\text{par}}`$. Differentiating $`\hat{P}(x) = P(x)\Lambda(x)`$ at any erased coordinate $`\omega_e`$ (where $`\Lambda(\omega_e) = 0`$) yields the exact **Forney / LCH reveal identity**:
 
 ```math
 \hat{P}'(\omega_e) = P'(\omega_e)\underbrace{\Lambda(\omega_e)}_{0} + P(\omega_e)\Lambda'(\omega_e) \implies P(\omega_e) = \frac{\hat{P}'(\omega_e)}{\Lambda'(\omega_e)}.
 ```
 
-Instead of running full-$`N_{\text{par}}`$ transforms, [Chen et al. (2026)](#ref-it2026) reduce this to block-size $`T`$ transforms:
+Separating the **payload-transform cost** (which scales with shard size $`S`$ bytes) from the $`S`$-independent **scalar locator construction** ($`O(N_{\text{par}} \log N_{\text{par}})`$ FWHT on 1 scalar word per shard, [Section 3.6](#sec-3-6)), [Chen et al. (2026)](#ref-it2026) reduce payload transforms from size $`N_{\text{par}}`$ to block size $`T`$:
 
-**Low-Rate Algorithm 4 ($`O(N \log K)`$, $`T = \mathrm{nextpow2}(K)`$):** For surviving weighted values $`y_i = c_i \Lambda(\omega_i)`$ (zero on erased coordinates), compute:
+**Low-Rate Algorithm 4 (payload transform $`O(N \log K)`$, $`T = \mathrm{nextpow2}(K)`$, $`D_{\text{par}} = T`$):** For surviving weighted values $`y_i = c_i \Lambda(\omega_i)`$ (zero on $`\mathcal{E}_{\text{par}}`$ and shortened zeros), compute:
 
 ```math
 g = \frac{d}{dx}\mathrm{IFFT}_0(y_0) \;\oplus\; \bigoplus_{b \ge 1} \frac{c_t}{s_t(\omega_{bT} \oplus \omega_0)} \mathrm{IFFT}_b(y_b),
 ```
 
-recover all erased data in Block 0 via $`P(\omega_e) = \mathrm{FFT}_0(g)(\omega_e) / \Lambda'(\omega_e)`$, then re-encode any missing parity shards.
+recover all erased data in Block 0 via $`P(\omega_e) = \mathrm{FFT}_0(g)(\omega_e) / \Lambda'(\omega_e)`$, and (under `CHEETAH_DECODE_ALL`) re-encode any missing parity shards.
 
-**High-Rate Algorithm 5 ($`O(N \log R)`$, $`T = \mathrm{nextpow2}(R)`$):** Pad $`\mathcal{E}`$ with virtual erasures (preferring punctured + parity slots, then trailing data slots) to exact size $`\lvert\tilde{\mathcal{E}}\rvert = T`$ so $`\deg \Lambda = T`$. Let $`\tilde{f}_i = c_i`$ on surviving coordinates and $`0`$ on $`\tilde{\mathcal{E}}`$, then:
+**High-Rate Algorithm 5 (payload transform $`O(N \log R)`$, $`T = \mathrm{nextpow2}(R)`$, $`D_{\text{par}} = N_{\text{par}} - T`$):** Because $`\mathcal{I}_{\text{punc}} \subseteq [R, T)`$, $`\lvert\mathcal{E}_{\text{par}}\rvert = \lvert\mathcal{E}_{\text{user}}\rvert + (T - R) \le T`$. Pad $`\mathcal{E}_{\text{par}}`$ with virtual erasures (preferring surviving parity slots, then trailing data slots) to exact size $`\lvert\tilde{\mathcal{E}}\rvert = T`$ so $`\deg \Lambda = T`$. Let $`\tilde{f}_i = c_i`$ on surviving coordinates and $`0`$ on $`\tilde{\mathcal{E}}`$ (and on shortened zeros), then:
 
 1. Accumulate $`h_{\text{later}} = \bigoplus_{b \ge 1} \mathrm{IFFT}_b(\tilde{f}_b)`$ across data blocks (skipping all-zero blocks).
 2. Evaluate Block-0 residual $`h_0 = \mathrm{FFT}_0(h_{\text{later}}) \oplus \tilde{f}_0`$, weight $`z_0 = h_0 \cdot \Lambda_0`$ on Block 0, and invert $`z = \mathrm{IFFT}_0(z_0)`$.
@@ -464,6 +471,7 @@ P(\omega_e) = \frac{c_n}{p_{N_{\text{par}} - T} \cdot s_t(\omega_{bT} \oplus \om
 
 where $`p_k := \prod_{j : \text{bit } j \text{ of } k = 1} b_j`$ ($`c_n = p_{N_{\text{par}}-T} = 1`$ in every Cantor basis!).
 
+<a id="sec-3-6"></a>
 ### 3.6 Fast $`O(N_{\text{par}} \log N_{\text{par}})`$ FWHT Erasure Locator
 
 Naively evaluating $`\Lambda(\omega_i) = \prod_{e \in \mathcal{E}} (\omega_i \oplus \omega_e)`$ and $`\Lambda'(\omega_e) = \prod_{e' \in \mathcal{E} \setminus \{e\}} (\omega_e \oplus \omega_{e'})`$ for all $`i \in [0, N_{\text{par}})`$ takes $`O(N_{\text{par}} \cdot E)`$ operations—which at $`N_{\text{par}} = 65{,}536, E = 16{,}384`$ would be $`10^9`$ scalar operations!
@@ -504,23 +512,23 @@ When only $`e_d \in \{1, 2, 3, 4\}`$ data shards are lost (and $`\ge e_d`$ parit
 \ell_{m, s} = \exp\left(\log N_m - \log D_s - \log(\omega_{c_m} \oplus \omega_{c_s}) \bmod 65535\right).
 ```
 
-The recovery streams through the $`K`$ surviving shards in **one single read pass** ($`1.0\times`$ memory traffic!) while accumulating all $`e_d \le 4`$ lost shards simultaneously.
+Under `CHEETAH_DECODE_DATA_ONLY` (guard: `use_planar && !has_gl8_conj && 1 <= erased_data_cnt <= 4 && K >= 2 && R >= 2 && !bary_w_logs.empty()` in `src/internal/regime2b/regime2b_tower_lch.cpp`), the recovery streams through the $`K`$ surviving shards in **one single read pass** ($`1.0\times`$ memory traffic) while accumulating all $`e_d \le 4`$ lost data shards simultaneously; under `CHEETAH_DECODE_ALL`, if any parity shards were also lost, Cheetah follows with a parity re-encode pass.
 
 #### 2. Single-Block Coset Parity Recovery (zero FWHT, 100% encode speed)
 
-In `HighRate` mode, if **all** erasures lie inside a single data block $`b^* \ge 1`$ and all $`T`$ parity shards in Block 0 survive (e.g., contiguous burst or rack failure!), then from the exact block-sum parity identity $`\bigoplus_{b=0}^{B-1} \mathrm{IFFT}_b(\text{block}_b) = 0`$ we immediately obtain:
+In `HighRate` mode, when `R == T` (no punctured parity slots), `R >= 2`, **zero** parity shards are erased (`erased_par_cnt == 0`), and **all** lost data shards lie inside a single data block $`b^* \ge 1`$ (`find_single_erased_data_block` in `src/internal/regime2b/regime2b_tower_lch.cpp`, e.g., contiguous burst or rack failure), then from the exact block-sum parity identity $`\bigoplus_{b=0}^{B-1} \mathrm{IFFT}_b(\text{block}_b) = 0`$ we immediately obtain:
 
 ```math
 \mathrm{IFFT}_{b^*}(\text{block}_{b^*}) = \mathrm{IFFT}_0(\text{parity}) \;\oplus\; \bigoplus_{\substack{b \ge 1 \\ b \neq b^*}} \mathrm{IFFT}_b(\text{block}_b).
 ```
 
-One output-pruned $`\mathrm{FFT}_{b^*}`$ recovers every lost shard in block $`b^*`$ with **zero locator evaluation, zero formal derivative, and identical cost to encoding**!
+One output-pruned $`\mathrm{FFT}_{b^*}`$ recovers every lost shard in block $`b^*`$ with **zero locator evaluation, zero formal derivative, and identical cost to encoding** (and because `erased_par_cnt == 0`, no parity re-encode pass is needed even under `CHEETAH_DECODE_ALL`).
 
 ---
 
 ## 4. Algorithm 1: Subfield-Collapsed Tower-LCH (`PhiLCH16`)
 
-Standard 16-bit LCH-FFT treats $`\mathbb{F}_{2^{16}}`$ as a monolithic 16-bit field: all $`m`$ transform stages ($`m = \lceil \log_2 N \rceil \in [9, 16]`$) multiply by arbitrary 16-bit twiddles (`General`: 3 $`\mathbb{F}_{2^8}`$ multiplies per 2-byte symbol, i.e., **1.50** $`\mathbb{F}_{2^8}`$ multiplies per byte, or **0.75** multiplies/byte/stage in Radix-2).
+Let $`m := \log_2(N_{\text{par}}) \in [9, 16]`$ be the active parent dimension ($`N_{\text{par}} = 2^m`$). Standard 16-bit LCH-FFT treats $`\mathbb{F}_{2^{16}}`$ as a monolithic 16-bit field: all $`m`$ transform stages multiply by arbitrary 16-bit twiddles (`General`: 3 $`\mathbb{F}_{2^8}`$ multiplies per 2-byte symbol multiplied, i.e., **1.50** $`\mathbb{F}_{2^8}`$ multiplies per multiplied byte, or **0.75** $`\mathbb{F}_{2^8}`$ multiplies per payload byte per Radix-2 stage).
 
 Cheetah's **`PhiLCH16`** engine (`CHEETAH_ENGINE_TOWER_LCH`) exploits the quadratic tower $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \alpha)`$ via a carefully ordered basis that collapses **8 full transform stages** down to pure $`\mathbb{F}_{2^8}`$ arithmetic.
 
@@ -584,20 +592,20 @@ flowchart LR
 In a full $`m`$-stage transform over 2-byte symbols (measured in $`\mathbb{F}_{2^8}`$ multiplies per byte of payload):
 
 - **Generic 16-bit LCH (no tower alignment):** $`m`$ stages $`\times 0.75`$ $`\mathbb{F}_{2^8}`$ muls/byte/stage $`= \mathbf{0.75\,m}`$ (or $`1.00\,m`$ with 4-mul non-Karatsuba 16-bit multiply!).
-- **`PhiLCH16`:** 8 stages $`\times 0.50 + (m - 8)`$ stages $`\times 0.75 = \mathbf{0.75\,m - 2.0}`$ $`\mathbb{F}_{2^8}`$ muls/byte (a flat saving of **2.0 full byte-multiplies per shard**—cutting encode multiplies by **13%–26%** and decode multiplies by **19%–42%** vs generic Tower-LCH—while enabling **Radix-8** 3-stage fusion on all 8 decoupled $`\mathbb{F}_{2^8}`$ stages!).
+- **`PhiLCH16`:** 8 stages $`\times 0.50 + (m - 8)`$ stages $`\times 0.75 = \mathbf{0.75\,m - 2.0}`$ $`\mathbb{F}_{2^8}`$ muls/byte (a flat saving of **2.0 $`\mathbb{F}_{2^8}`$ multiplies per payload byte**—cutting encode multiplies by **13%–26%** and decode multiplies by **19%–42%** vs generic Tower-LCH—while enabling **Radix-8** 3-stage fusion on all 8 decoupled $`\mathbb{F}_{2^8}`$ stages!).
 
-For example, at $`N = 1{,}024`$ ($`m = 10`$), **8 out of 10 stages** run in pure $`\mathbb{F}_{2^8}`$ with completely independent Plane 0 and Plane 1—only **2 stages** ever touch full $`\mathbb{F}_{2^{16}}`$ arithmetic!
+For example, at $`N_{\text{par}} = 1{,}024`$ ($`m = 10`$), **8 out of 10 stages** run in pure $`\mathbb{F}_{2^8}`$ with completely independent Plane 0 and Plane 1—only **2 stages** ever touch full $`\mathbb{F}_{2^{16}}`$ arithmetic!
 
 ---
 
 ## 5. Algorithm 2: Frobenius-Folded Additive FFT + LCH (`FAFFT`)
 
-`PhiLCH16` achieves slope $`+0.75`$ $`\mathbb{F}_{2^8}`$ multiplies per byte per doubling of $`N`$. Can we break the $`0.75\,m`$ barrier and drop the slope to **$`+0.50`$**—making **100% of every butterfly stage pure $`\mathbb{F}_{2^8}`$**, even for $`N = 32{,}640`$ or $`65{,}536`$ shards?
+`PhiLCH16` achieves slope $`+0.75`$ $`\mathbb{F}_{2^8}`$ multiplies per byte per doubling of $`N_{\text{par}}`$. Can we break the $`0.75\,m`$ barrier and drop the slope to **$`+0.50`$**—making **100% of every butterfly stage pure $`\mathbb{F}_{2^8}`$**, even for $`N = 32{,}640`$ or $`65{,}536`$ shards?
 
 Yes—via the **Frobenius Additive Fast Fourier Transform (FAFFT)** introduced by [Li, Chen, Kuo, Cheng, & Yang (2018)](#ref-fafft2018), generalizing the Frobenius FFT of [van der Hoeven & Larrieu (2017)](#ref-ffft2017)!
 
 > **How FAFFT and LCH-FFT work together in Regime 2A:**  
-> Cheetah's Regime 2A (`FAFFT + LCH`) uses **both Frobenius folding (on the outside) and pure-$`\mathbb{F}_{2^8}`$ LCH-FFT (on the inside)**. Rather than running one monolithic 16-bit or 32-bit LCH-FFT across the entire multi-gigabyte stripe, Frobenius folding algebraically factors the giant transform into a 2D grid of **255 independent, 128-orbit pure-$`\mathbb{F}_{2^8}`$ LCH-FFTs** (linked across cosets by an upper $`\mathbb{F}_{2^8}`$ LCH-FFT and a zero-multiply XOR basis twist). Every butterfly runs in 100% 8-bit arithmetic and every 128-orbit sub-transform stays resident in cache.
+> Cheetah's Regime 2A (`FAFFT + LCH`) combines **Frobenius folding (on the outside) with pure-$`\mathbb{F}_{2^8}`$ LCH-FFT (on the inside)**. Variant 3A folds directly on $`\Sigma_1 \dots \Sigma_8`$ and retains $`b \in [0, 7]`$ bottom quadratic-tower $`\mathbb{F}_{2^{16}}`$ stages; Cheetah's primary Variant 3B (`CHEETAH_ENGINE_FAFFT`) eliminates all $`\mathbb{F}_{2^{16}}`$ butterfly stages by factoring the transform across up to **255 nonzero cosets**, each running **two 128-point pure-$`\mathbb{F}_{2^8}`$ Cantor LCH-FFTs** (for $`A(\tilde{y})`$ and $`B(\tilde{y})`$) linked by an upper $`\mathbb{F}_{2^8}`$ LCH-FFT and a zero-multiply XOR basis conversion, plus separate zero-coset Multiplicity-2 Hasse handling when active.
 
 ### 5.1 Core Idea: Subfield Polynomials & Frobenius Conjugate Symmetry
 
@@ -647,7 +655,7 @@ Inside shell $`b`$, evaluating $`P \in \mathbb{F}_{2^8}[x]`$ runs in three phase
 \text{Fold: } y_0 = f_0 \oplus m_0 f_1,\quad y_1 = f_1; \qquad\qquad \text{Unfold: } f_1 = y_1,\quad f_0 = y_0 \oplus m_0 y_1.
 ```
 
-**3. Bottom stages $`j = b - 1 \dots 0`$:** Only $`b`$ stages execute in $`\mathbb{F}_{2^{16}}`$ Tower-LCH on the halved array (`CHEETAH_ENGINE_FAFFT_DIRECT`).
+**3. Bottom stages $`j = b - 1 \dots 0`$:** Only the bottom $`b`$ stages ($`0 \le b \le 7`$) execute in quadratic-tower $`\mathbb{F}_{2^{16}}`$ LCH on the halved array (`CHEETAH_ENGINE_FAFFT_DIRECT`).
 
 ### 5.3 Variant 3B: Pure-$`\mathbb{F}_{2^8}`$ Monomial-Scaled Cantor FAFFT (`CHEETAH_ENGINE_FAFFT`)
 
@@ -696,7 +704,7 @@ Four algebraic refinements make Variant 3B extraordinarily fast:
 
 #### 1. Zero-Multiply 1,536-XOR Binomial-Tensor Monomial $`\leftrightarrow`$ Cantor Conversion (Step 3)
 
-Because the degree-2, degree-4, and degree-16 Cantor subspace polynomials $`s_1(x) = x^2 + x`$, $`s_2(x) = x^4 + x`$, and $`s_4(x) = x^{16} + x`$ are pure **binomials**, expanding a degree-256 polynomial by $`s_4(x) = x^{16} + x`$ decomposes into a $`16 \times 16`$ tensor product of degree-16 blocks, each splitting via $`s_2(x) = x^4 + x`$ into $`4 \times 4`$ blocks! Exact verified XOR counts (`monomial_to_cantor_gf256_avx2` in `src/internal/regime2a/gf8_lch_kernels.cpp`):
+Because the degree-2, degree-4, and degree-16 Cantor subspace polynomials $`s_1(x) = x^2 + x`$, $`s_2(x) = x^4 + x`$, and $`s_4(x) = x^{16} + x`$ are pure **binomials**, expanding a degree-$`\lt 256`$ polynomial by $`s_4(x) = x^{16} + x`$ decomposes into a $`16 \times 16`$ tensor product of degree-$`\lt 16`$ blocks, each splitting via $`s_2(x) = x^4 + x`$ into $`4 \times 4`$ blocks! Exact verified XOR counts (`monomial_to_cantor_gf256_avx2` in `src/internal/regime2a/gf8_lch_kernels.cpp`):
 
 - $`n = 4`$: **2 XORs**; $`n = 8`$: **8 XORs**; $`n = 16`$: **32 XORs**; $`n = 128`$: **576 XORs** ($`4.5`$ XORs/B); **$`n = 256`$: 1,536 XORs ($`6.0`$ XORs/B), ZERO multiplies!**
 - Even outputs `c[2j]` and odd outputs `c[2j+1]` ($`0 \le j \lt 128`$) are the exact 7-dim Cantor LCH coefficients of $`A(\tilde{y})`$ and $`B(\tilde{y})`$!
@@ -723,9 +731,9 @@ P'(x) = \sum_{k=0}^{255} x^k \, Z_k\left(s_8(x)\right), \qquad Z_k(y) = P_k'(y) 
 
 For a Cantor upper basis, $`P_k'(y)`$ uses zero multiplies, so the entire formal derivative is pure XORs!
 
-#### 4. Exact Zero-Hasse $`s_8(x)`$-Punctured Locator for ALL $`N \le 32{,}640`$
+#### 4. Exact Zero-Hasse $`s_8(x)`$-Punctured Locator & Block-Aligned Hasse Promotion
 
-Inside the full 256-coset parent ($`65{,}536`$ $`\mathbb{F}_{2^8}`$ degrees), the single coset $`a_1 = 0`$ corresponds to the 256 base-field roots of $`s_8(x) = x^{256} + x`$. Whenever $`N \le 32{,}640`$, no active shard sits on $`a_1 = 0`$:
+Inside the full 256-coset parent ($`65{,}536`$ $`\mathbb{F}_{2^8}`$ degrees), the 255 nonzero cosets hold an ordinary orbit capacity of **$`32{,}640`$** shards, while the single coset $`a_1 = 0`$ corresponds to the 256 base-field roots of $`s_8(x) = x^{256} + x`$. Whenever no active shard sits on $`a_1 = 0`$ (zero-Hasse Mode A):
 
 - If `zero_coset` sits in the shortened tail ($`P(\beta) = 0`$ for all $`\beta \in \mathbb{F}_{2^8}`$), it contributes zero (`0` ops).
 - If `zero_coset` sits in the punctured parity region (e.g., coset 0 of Block 0 when `upper_gamma = 0`), we treat all 256 points of $`\mathbb{F}_{2^8}`$ as **256 permanently punctured simple-root erasures** with monic locator $`s_8(x) = x^{256} + x`$! Multiplying the orbit locator $`\Lambda_{\text{orb}}(x)`$ by $`s_8(x)`$ gives $`\Lambda(x) = s_8(x)\Lambda_{\text{orb}}(x)`$. Since $`s_8(x_i) = a_1`$, $`s_8'(x_i) = 1`$, and $`\Lambda_{\text{orb}}(x_e) = 0`$ at every erased orbit $`x_e`$, we get $`\Lambda'(x_e) = s_8'(x_e)\Lambda_{\text{orb}}(x_e) \oplus s_8(x_e)\Lambda_{\text{orb}}'(x_e) = a_1 \Lambda_{\text{orb}}'(x_e)`$:
@@ -734,9 +742,11 @@ Inside the full 256-coset parent ($`65{,}536`$ $`\mathbb{F}_{2^8}`$ degrees), th
 \Lambda(x_i) = a_1 \cdot \Lambda_{\text{orb}}(x_i) \quad (\text{surviving}), \qquad \Lambda'(x_e) = a_1 \cdot \Lambda_{\text{orb}}'(x_e) \quad (\text{erased}), \qquad \Lambda(\beta) = 0 \text{ on } a_1 = 0.
 ```
 
-Because $`z(\beta) = 0`$ identically on all 256 points of $`a_1 = 0`$, the inverse transform skips `zero_coset` completely (**0 ops**, zero Hasse machinery required up to $`N = 32{,}640`$!).
+Because $`z(\beta) = 0`$ identically on all 256 points of $`a_1 = 0`$, the inverse transform skips `zero_coset` completely (**0 ops**, zero Hasse machinery required).
 
-**Asymptotic Multiply Scaling & Crossover:** Variant 3B executes **100% of its butterfly stages in pure $`\mathbb{F}_{2^8}`$** ($`0.50`$ muls/byte/stage) plus a constant $`\approx 1.0`$ mul/byte for monomial scaling $`a_1^k`$, scaling as **$`0.50\,m + 1.0`$** $`\mathbb{F}_{2^8}`$ multiplies/byte versus **`PhiLCH16`'s $`0.75\,m - 2.0`$**. Solving $`0.75\,m - 2.0 = 0.50\,m + 1.0`$ predicts the exact crossover at $`m \approx 12\text{--}14`$ ($`N \approx 16{,}384\text{--}32{,}640`$), matching both exact prototype op-counts and live multi-core benchmarks!
+*Block-Aligned Auto-Hasse Promotion (`variant3b_codec.cpp:2029–2048`):* Note that although ordinary orbits alone cover up to $`N = 32{,}640`$, Remainder-mode HighRate (`!point_evaluated`, `R <= K`, default upper basis) may proactively promote up to 256 parity slots onto $`a_1 = 0`$ Hasse points even when $`N \le 32{,}640`$ if neither zero-Hasse placement (`zero_coset = 0` nor `zero_coset = 255`) fits inside 256 cosets without doubling the block size `bm = nextpow2(ceil(R / 128))`. For example, $`(K = 24{,}480, R = 8{,}160)`$ has $`N = 32{,}640`$ yet selects `bm = 64` and promotes $`8{,}160 - 128 \times 63 = 96`$ parity slots to Hasse points to stay in fast HighRate rather than falling back to `MidRateFull`.
+
+**Asymptotic Multiply Scaling & Crossover:** For an active parent size $`N_{\text{par}} = 2^m`$, Variant 3B executes **100% of its butterfly stages in pure $`\mathbb{F}_{2^8}`$** ($`0.50`$ muls/byte/stage) plus a constant $`\approx 1.0`$ mul/byte for monomial scaling $`a_1^k`$, scaling as **$`0.50\,m + 1.0`$** $`\mathbb{F}_{2^8}`$ multiplies/byte versus **`PhiLCH16`'s $`0.75\,m - 2.0`$**. Setting $`0.75\,m - 2.0 = 0.50\,m + 1.0`$ yields the **pure multiply-count crossover at $`m = 12`$ ($`N_{\text{par}} = 4{,}096`$)**. In wall-clock benchmarks, the empirical crossover between `PhiLCH16` and `Variant 3B` depends on code rate, SIMD ISA, and cache residency (shifting higher on GFNI CPUs where `PhiLCH16` pays fewer pure-XOR conversion ops and uses Radix-8 on its 8 collapsed stages, while `Variant 3B` pulls ahead strongly on large-code random-loss decoding and high-shard archival stripes).
 
 <a id="sec-5-4"></a>
 ### 5.4 Multiplicity-2 Hasse Derivative Extension ($`N_{\max} = 32{,}896`$)
@@ -800,39 +810,41 @@ To scale pure-$`\mathbb{F}_{2^8}`$ FAFFT all the way to $`N = 65{,}536`$ shards 
 Because $`s_{16}(x) = x^{2^{16}} + x = a_2 \in \mathbb{F}_{2^8}`$, each nonzero outer coset $`a_2 \in \mathbb{F}_{2^8}^*`$ hosts $`128 \times 128 = \mathbf{16{,}384}`$ disjoint size-4 orbits ($`65{,}536`$ $`\mathbb{F}_{2^8}`$ degrees). Writing $`x = a_2 \tilde{x}`$ ($`\tilde{x} = \tilde{a}_0 + \tilde{a}_1 u + v`$) and $`\tilde{y} = \tilde{x}^2 + \tilde{x} \in \mathbb{F}_{2^{16}}`$ (with $`s_8(\tilde{y}) = t_1 \in H_1`$):
 
 1. Scale $`Q_{a_2}(x)`$ by $`a_2^{k \bmod 255}`$,
-2. Taylor-expand by $`\tilde{y} = \tilde{x}^2 + \tilde{x}`$ to split $`Q_{a_2}(\tilde{x}) = A(\tilde{y}) + \tilde{x} B(\tilde{y})`$ (two degree-32,768 polynomials),
+2. Taylor-expand by $`\tilde{y} = \tilde{x}^2 + \tilde{x}`$ to split $`Q_{a_2}(\tilde{x}) = A(\tilde{y}) + \tilde{x} B(\tilde{y})`$ (two degree-$`\lt 32{,}768`$ polynomials),
 3. Taylor-expand $`A(\tilde{y}), B(\tilde{y})`$ by $`t = \tilde{y}^{256} + \tilde{y}`$,
 4. Run **two 16,384-point pure-$`\mathbb{F}_{2^8}`$ Variant 3B transforms**!
 
-Thus `M2 = ceil(N / 16384)` outer cosets cover:
+Thus `M2 = ceil(N / 16384)` active outer cosets cover:
 
 - $`M_2 = 1 \implies N \le 16{,}384`$ ($`a_2 = 1`$: zero outer scaling!),
 - $`M_2 = 2 \implies N \le 32{,}768`$ ($`a_2 \in \{1, \omega^2\}`$),
-- **$`M_2 = 3 \implies N \le 49{,}152`$ ($`\mathbb{F}_4`$-pruned!):** Choosing the three nonzero elements of $`\mathbb{F}_4`$, $`a_2 \in \mathbb{F}_4^* = \{1, \omega^2, \omega\} = \{1, \mathtt{0xBD}, \mathtt{0xBC}\}`$ (pruning the $`a_2 = 0`$ coset!), avoids jumping to a 4-coset ($`65{,}536`$) parent when $`N = 49{,}152`$!
+- **$`M_2 = 3 \implies N \le 49{,}152`$ ($`\mathbb{F}_4`$-pruned!):** Choosing the three nonzero elements of $`\mathbb{F}_4`$, $`a_2 \in \mathbb{F}_4^* = \{1, \omega^2, \omega\} = \{1, \mathtt{0xBD}, \mathtt{0xBC}\}`$, retains a 4-coset mathematical parent ($`M_{\text{par}} = 4`$ over $`\mathbb{F}_4`$, with $`a_2 = 0`$ permanently punctured via $`s_{16}(x)`$) while **pruning all transform work on the inactive $`a_2 = 0`$ coset**!
 - $`M_2 = 4 \implies N \le 65{,}536`$ ($`a_2 \in \{1, \omega^2, \mathtt{0x03}, \mathtt{0xBF}\}`$).
 
-**Zero-$`\mathbb{F}_{2^{32}}`$-Multiply Outer Lagrange Parity & Single-Block Recovery:** For High-Rate codes with $`R \le 16{,}384`$ (1 parity coset + $`M_2 - 1`$ data cosets), the outer coefficient degree in $`y_2 = s_{16}(x)`$ is $`\lt M_2 - 1`$. Defining the scalar $`\mathbb{F}_{2^8}`$ barycentric weights $`\lambda_c := \prod_{j \neq c}(a_{2,c} \oplus a_{2,j})^{-1}`$ (for $`M_2 = 3`$ over $`\mathbb{F}_4^*`$: $`\lambda = (1, \omega^2, \omega)`$), every polynomial of degree $`\lt M_2 - 1`$ satisfies $`\sum_{c=0}^{M_2 - 1} \lambda_c Q_c(x) = 0`$. Therefore, both High-Rate parity encoding (solving for $`c = 0`$) and single-coset burst recovery (solving for any missing outer coset $`t`$) reduce to an exact pure-$`\mathbb{F}_{2^8}`$ linear combination:
+**Zero-$`\mathbb{F}_{2^{32}}`$-Multiply Outer Lagrange Parity & Mixed-Coset Correction:** For High-Rate codes with $`R \le 16{,}384`$ (all parity in Block 0, `c = 0`), define the scalar $`\mathbb{F}_{2^8}`$ barycentric weights $`\lambda_c := \prod_{j \neq c}(a_{2,c} \oplus a_{2,j})^{-1}`$ across the $`M_2`$ active outer cosets (for $`M_2 = 3`$ over $`\mathbb{F}_4^*`$: $`\lambda = (1, \omega^2, \omega)`$).
+- **Pure-parity Block 0 (`blk0_K == 0`, i.e., $`K \le (M_2 - 1)\cdot 16{,}384`$):** Every data shard sits in cosets $`c \ge 1`$, so the outer degree in $`y_2 = s_{16}(x)`$ is $`\lt M_2 - 1`$ and $`\sum_{c=0}^{M_2 - 1} \lambda_c Q_c(x) = 0`$. Both High-Rate parity encoding (solving for $`t = 0`$) and single-coset burst recovery (solving for any missing outer coset $`t`$) reduce directly to a pure-$`\mathbb{F}_{2^8}`$ linear combination:
 
 ```math
 Q_t(x) = \bigoplus_{c \neq t} \frac{\lambda_c}{\lambda_t} \, Q_c(x) \in \mathbb{F}_{2^8}[x]_{\lt 65536},
 ```
 
 requiring **zero outer FFTs and zero $`\mathbb{F}_{2^{32}}`$ multiplies**!
+- **Mixed data+parity Block 0 (`blk0_K > 0`, e.g., $`N = 65{,}536, K = 57{,}344, R = 8{,}192`$):** When data overflows into Block 0 alongside parity, `Variant 4B` (`variant4b_codec.cpp:1958–2060`) first evaluates the outer Lagrange contribution $`H_0(x) = \bigoplus_{c=1}^{M_2 - 1} (\lambda_c / \lambda_0) Q_c(x)`$ onto Block 0, forms the residual $`\Delta_0 = \text{data}_{\text{blk0}} \oplus H_0`$ on Block 0's data slots, and runs an inner High-Rate Variant 3B block encode on $`\Delta_0`$ (XORed back with $`H_0`$ on the parity slots) to emit exact MDS parity!
 
 ### 5.6 Algebraic Cache-Blocking Analysis
 
 At multi-gigabyte archival stripe sizes ($`N = 16{,}384 \dots 65{,}536`$, $`S = 64\text{ KiB} \implies 1\text{--}4\text{ GiB}`$ total stripe), raw arithmetic is only half the battle: **main-memory DRAM bandwidth** dominates performance if transform stages sweep the entire stripe repeatedly.
 
-Cheetah's two large-code engines achieve dramatic cache locality through **algebraic decomposition + 64-byte vertical cache-line tiling**:
+Cheetah's two large-code engines target cache locality by design through **algebraic decomposition + 64-byte vertical cache-line tiling** (the working-set sizes below are exact architectural buffer footprints per parallel tile slot, not hardware PMU counter measurements):
 
-| Engine & Sub-Problem | Working Set per Tile | Cache Residency | Why It Beats Monolithic 16-Bit FFTs |
+| Engine & Sub-Problem | Exact Per-Slot Working Set | Target Cache Level | Architectural Locality Mechanism |
 | :--- | :--- | :--- | :--- |
-| **FAFFT Variant 3B** — 1 coset (`c_buf`: 256 rows $`\times`$ 32B plane) | **$`8\text{ KiB}`$** | **L1d** (32–48 KiB/core) | Monomial scale + 1,536-XOR `m2c` + two 128-pt Cantor LCH FFTs execute entirely inside L1d! |
-| **FAFFT Variant 3B** — full 256-coset slab (32B plane, $`N = 32{,}640`$) | **$`2.0\text{ MiB}`$** | **L3** (16–32 MiB/cluster) | Upper 256-pt $`\mathbb{F}_{2^8}`$ LCH + all 256 cosets fit in L3 while streaming the 2 GiB stripe in 64B vertical tiles. |
-| **Tower-LCH (`PhiLCH16`)** — 1 High-Rate block ($`B = 8{,}192`$, 256B tile) | **$`2.0\text{ MiB}`$** | **L3** (16–32 MiB/cluster) | 8 decoupled $`\mathbb{F}_{2^8}`$ stages fused up to Radix-8 ($`3\times`$ fewer passes) + block-sum accumulation keep active slabs in L3. |
-| **Cache-Set Skewing** (`+64B` stride when raw row $`\equiv 0 \pmod{1024}`$) | $`+64\text{ B/row}`$ | Eliminates 4K/set aliasing | Breaks power-of-two L1d set-associativity conflicts during column gather/scatter. |
+| **FAFFT Variant 3B** — 1 coset (`c_buf`: 256 rows $`\times`$ 32B plane) | **$`8\text{ KiB}`$** | **L1d** (32–48 KiB/core) | Monomial scale + 1,536-XOR `m2c` + two 128-pt Cantor LCH FFTs run inside a single 8 KiB per-thread buffer. |
+| **FAFFT Variant 3B** — full 256-coset slabs (32B plane, $`N = 32{,}640`$) | **$`2.02\text{ MiB}`$ / slab** ($`256 \times (8{,}192 + 64)\text{ B}`$; $`4.03\text{ MiB}`$ across `slabA`+`slabB`) | **L3** (16–32 MiB/cluster) | Upper 256-pt $`\mathbb{F}_{2^8}`$ LCH + all 256 cosets fit inside a shared L3 cluster while streaming a 2 GiB stripe in 64B vertical tiles. |
+| **Tower-LCH (`PhiLCH16`)** — High-Rate blocks ($`B = 8{,}192`$, 256B tile) | **$`2.0\text{ MiB}`$ / block** ($`4.0\text{ MiB}`$ across `acc` + `tmp`) | **L3** (16–32 MiB/cluster) | 8 decoupled $`\mathbb{F}_{2^8}`$ stages fused up to Radix-8 ($`3\times`$ fewer passes) + block-sum accumulation keep active slabs in L3. |
+| **Cache-Set Skewing** (`+64B` stride when raw row $`\equiv 0 \pmod{1024}`$) | $`+64\text{ B/row}`$ | Avoids 4K/set aliasing | Breaks power-of-two L1d set-associativity conflicts during column gather/scatter. |
 
-Because the 64-byte vertical tile loop processes slice $`[t, t + T_B)`$ across all shards before advancing to the next slice, every shard is read from DRAM **once** per tile pass, all 10–16 transform stages complete inside L1/L2/L3 cache, and parity/recovered shards stream straight back out.
+Because the vertical tile loop processes slice $`[t, t + T_B)`$ across all shards before advancing to the next slice, the design targets a single DRAM read pass per tile across the 10–16 transform stages while keeping intermediate working slabs inside L1/L2/L3 cache.
 
 ---
 
@@ -863,7 +875,7 @@ Because the 64-byte vertical tile loop processes slice $`[t, t + T_B)`$ across a
 
 - <a id="ref-ffft2017"></a>**The Frobenius FFT:**  
   Joris van der Hoeven and Robin Larrieu, *"The Frobenius FFT,"* Proceedings of the 2017 ACM International Symposium on Symbolic and Algebraic Computation (**ISSAC '17**), pp. 437–444, 2017.  
-  [arXiv:1703.00640](https://arxiv.org/abs/1703.00640) · [DOI: 10.1145/3087604.3087633](https://doi.org/10.1145/3087604.3087633)
+  [Authors' page (texmacs.org)](https://www.texmacs.org/joris/ffft/ffft.html) · [DOI: 10.1145/3087604.3087633](https://doi.org/10.1145/3087604.3087633)
 
 - <a id="ref-lch2014"></a>**LCH Novel Polynomial Basis (FOCS 2014):**  
   Sian-Jheng Lin, Wei-Ho Chung, and Yunghsiang S. Han, *"Novel Polynomial Basis and Its Application to Reed–Solomon Erasure Codes,"* IEEE 55th Annual Symposium on Foundations of Computer Science (**FOCS 2014**), pp. 316–325, 2014.  
@@ -879,7 +891,7 @@ Because the 64-byte vertical tile loop processes slice $`[t, t + T_B)`$ across a
 
 - <a id="ref-cantor1989"></a>**Cantor Basis & Additive Polynomial Factorization:**  
   David G. Cantor, *"On Arithmetical Algorithms over Finite Fields,"* Journal of Combinatorial Theory, Series A, vol. 50, no. 2, pp. 285–300, 1989.  
-  [DOI: 10.1016/0097-3165(89)90017-7](https://doi.org/10.1016/0097-3165(89)90017-7)
+  [DOI: 10.1016/0097-3165(89)90020-4](https://doi.org/10.1016/0097-3165(89)90020-4)
 
 - <a id="ref-gm2010"></a>**Additive Fast Fourier Transforms over Binary Fields:**  
   Shuhong Gao and Todd Mateer, *"Additive Fast Fourier Transforms Over Finite Fields,"* IEEE Transactions on Information Theory, vol. 56, no. 12, pp. 6265–6272, 2010.  

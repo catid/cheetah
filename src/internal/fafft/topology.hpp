@@ -49,11 +49,12 @@ inline size_t mul_div_size(size_t total, uint32_t num, uint32_t den) noexcept {
 // ============================================================================
 
 struct PhysicalCoreInfo {
-    int physical_core_id = 0;  // Linux topology core_id (unique within socket)
-    int ccd_id = 0;            // 0-based L3 domain / CCD index
+    int physical_core_id = 0;          // Linux topology core_id (unique within socket)
+    int ccd_id = 0;                    // 0-based L3 domain / CCD index
     int numa_node = 0;
-    int primary_cpu = 0;       // First hardware thread on this core
-    int smt_sibling_cpu = -1;  // Second hardware thread on this core (-1 if none)
+    int primary_cpu = 0;               // First hardware thread on this core
+    int smt_sibling_cpu = -1;          // First SMT sibling on this core (-1 if none)
+    std::vector<int> smt_sibling_cpus; // All SMT sibling CPUs on this core (supports SMT2/4/8)
 };
 
 struct CcdDomain {
@@ -96,6 +97,7 @@ struct HardwareTopology {
 };
 
 HardwareTopology discover_topology();
+HardwareTopology filter_topology_by_affinity(const HardwareTopology& base);
 std::vector<int> parse_cpu_list(const char* text);
 bool pin_current_thread_to_cpu(int cpu_id) noexcept;
 int current_cpu_id() noexcept;
