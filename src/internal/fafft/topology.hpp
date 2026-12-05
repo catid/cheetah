@@ -3,13 +3,46 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <immintrin.h>
 #include <memory>
-#include <pthread.h>
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+# include <pthread.h>
+# include <sched.h>
+#endif
+
+#if defined(_MSC_VER)
+# include <intrin.h>
+#endif
+
 namespace fafft {
+
+// ============================================================================
+// Portable CPU Spin-Wait Relax & Overflow-Safe 64/32-bit Scaling Helpers
+// ============================================================================
+
+inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+# if defined(_MSC_VER)
+    _mm_pause();
+# else
+    __builtin_ia32_pause();
+# endif
+#elif defined(__aarch64__) || (defined(__arm__) && defined(__ARM_ARCH) && __ARM_ARCH >= 7)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(_M_ARM64)
+    __yield();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+inline size_t mul_div_size(size_t total, uint32_t num, uint32_t den) noexcept {
+    const size_t q = total / den;
+    const size_t r = total % den;
+    return q * static_cast<size_t>(num) + (r * static_cast<size_t>(num)) / static_cast<size_t>(den);
+}
 
 // ============================================================================
 // Live Hardware Topology Discovery (CCD / L3 domain / physical core / SMT / NUMA)
@@ -58,28 +91,17 @@ struct HardwareTopology {
     std::vector<PhysicalCoreInfo> cores;
     std::vector<CcdDomain> ccds;
 
-    // Select an ordered list of logical CPU IDs for `num_threads` according to `policy`.
-    // Supports {1, 16, 32, 64, 96, 128} and any 1..num_logical_cpus cleanly.
     std::vector<int> select_cpus(int num_threads, PinningPolicy policy) const;
-
-    // Map any logical CPU ID back to its hardware CCD index (0..num_ccds-1).
     int cpu_to_ccd(int cpu_id) const noexcept;
 };
 
-// Probe live Linux sysfs topology (cached or fresh).
 HardwareTopology discover_topology();
-
-// Parse a Linux CPU list string such as "0-7,64-71" into sorted logical CPU IDs.
 std::vector<int> parse_cpu_list(const char* text);
-
-// Pin the calling pthread to a specific logical CPU ID via pthread_setaffinity_np.
 bool pin_current_thread_to_cpu(int cpu_id) noexcept;
-
-// Query the logical CPU currently running the calling thread (-1 on error).
 int current_cpu_id() noexcept;
 
 // ============================================================================
-// 64-Byte Aligned Buffer Allocator with MAP_POPULATE & MADV_HUGEPAGE
+// 64-Byte Aligned Buffer Allocator (Linux THP/mmap + Portable POSIX/Win32)
 // ============================================================================
 
 struct AlignedBuffer {
@@ -104,9 +126,6 @@ struct AlignedBuffer {
     explicit operator bool() const noexcept { return ptr != nullptr; }
 };
 
-// Allocate a 64-byte (and page / 2 MiB THP when >= 2 MiB & use_hugepage) aligned buffer.
-// On THP=madvise Linux kernels, buffers >= 2 MiB are aligned to 2 MiB and advised with
-// MADV_HUGEPAGE before prefaulting when populate=true; smaller buffers use MAP_POPULATE.
 AlignedBuffer allocate_aligned_buffer(size_t size_bytes,
                                       bool use_hugepage = true,
                                       bool populate = true);
@@ -135,7 +154,7 @@ public:
             generation_.store(gen + 1u, std::memory_order_release);
         } else {
             while (generation_.load(std::memory_order_acquire) == gen) {
-                _mm_pause();
+                cpu_relax();
             }
         }
     }
@@ -148,14 +167,6 @@ private:
 
 // ============================================================================
 // Low-Overhead Pinned Thread Pool
-//
-// Thread 0 executes inline on the calling thread (avoiding oversubscription at
-// 128 threads on a 128-CPU machine and eliminating wakeup latency at 1 thread),
-// while threads 1..N-1 are dedicated workers pinned via pthread_setaffinity_np.
-// Supports:
-//   - Zero-barrier Shard-Chunk-Parallel dispatch
-//   - Fast intra-CCD spin-barrier Butterfly-Parallel dispatch
-//   - 2D-CCD-Hybrid dispatch (disjoint chunk slabs across CCDs, spin-barrier within CCD)
 // ============================================================================
 
 struct ThreadContext {
@@ -163,7 +174,7 @@ struct ThreadContext {
     uint32_t num_threads = 1;
     uint32_t ccd_index = 0;        // 0 .. num_active_ccds - 1 (contiguous pool CCD rank)
     uint32_t num_active_ccds = 1;
-    int hardware_ccd_id = 0;       // Hardware CCD ID (0..7 on TR 9980X)
+    int hardware_ccd_id = 0;       // Hardware CCD ID
     uint32_t local_tid = 0;        // 0 .. ccd_team_size - 1 within this CCD
     uint32_t ccd_team_size = 1;
     int cpu_id = 0;                // Pinned logical CPU ID
@@ -192,7 +203,6 @@ public:
     const std::vector<int>& assigned_cpus() const noexcept { return assigned_cpus_; }
     const ThreadContext& thread_context(uint32_t tid) const noexcept { return contexts_[tid]; }
 
-    // Low-level parallel launch invoking fn(const ThreadContext&) on all threads.
     template <typename Fn>
     void dispatch_all(Fn&& fn) {
         if (num_threads_ <= 1u) {
@@ -205,9 +215,6 @@ public:
         dispatch_erased(trampoline, &fn);
     }
 
-    // (1) Zero-barrier Shard-Chunk-Parallel dispatch:
-    //     Partitions [0, total_chunks) contiguously across all threads.
-    //     Invokes fn(ctx, chunk_begin, chunk_end) on threads with chunk_begin < chunk_end.
     template <typename Fn>
     void dispatch_shard_chunk_parallel(size_t total_chunks, Fn&& fn) {
         if (total_chunks == 0) {
@@ -230,20 +237,11 @@ public:
         });
     }
 
-    // (2) Fast spin-barrier Butterfly-Parallel dispatch:
-    //     Every thread executes fn(ctx) with ctx.ccd_barrier & ctx.global_barrier ready.
     template <typename Fn>
     void dispatch_butterfly_parallel(Fn&& fn) {
         dispatch_all(std::forward<Fn>(fn));
     }
 
-    // (3) 2D-CCD-Hybrid dispatch:
-    //     Outer parallelism partitions [0, total_chunks) across active CCDs (weighted by
-    //     each CCD's team size so heterogeneous pools stay load-balanced, zero cross-CCD
-    //     synchronization). Every thread inside a CCD receives the same [slab_begin, slab_end)
-    //     and synchronizes via ctx.ccd_barrier.
-    //     NOTE: ctx.global_barrier is intentionally cleared to nullptr inside `fn` because
-    //     CCDs with empty slabs (when total_chunks < num_active_ccds) do not enter `fn`.
     template <typename Fn>
     void dispatch_2d_ccd_hybrid(size_t total_chunks, Fn&& fn) {
         if (total_chunks == 0) {
@@ -256,15 +254,11 @@ public:
             return;
         }
         dispatch_all([this, total_chunks, &fn](const ThreadContext& ctx) {
-            // Compute weighted slab boundaries per CCD so all cores stay balanced even if
-            // CCD team sizes differ slightly.
             const uint32_t total_t = num_threads_;
             const uint32_t prefix_t = ccd_thread_prefix_[ctx.ccd_index];
             const uint32_t team_t = ctx.ccd_team_size;
-            const size_t slab_begin = static_cast<size_t>(
-                (static_cast<unsigned __int128>(total_chunks) * prefix_t) / total_t);
-            const size_t slab_end = static_cast<size_t>(
-                (static_cast<unsigned __int128>(total_chunks) * (prefix_t + team_t)) / total_t);
+            const size_t slab_begin = mul_div_size(total_chunks, prefix_t, total_t);
+            const size_t slab_end = mul_div_size(total_chunks, prefix_t + team_t, total_t);
             if (slab_begin < slab_end) {
                 ThreadContext local_ctx = ctx;
                 local_ctx.global_barrier = nullptr;
@@ -291,15 +285,21 @@ private:
     std::vector<ThreadContext> contexts_;
     std::vector<std::thread> workers_;
 
+#if defined(__linux__)
     bool caller_affinity_saved_ = false;
     pthread_t owner_pthread_{};
     cpu_set_t saved_caller_cpuset_{};
+#endif
 
     ErasedTaskFn current_fn_ = nullptr;
     void* current_data_ = nullptr;
 
+    struct alignas(64) WorkerDoneSlot {
+        std::atomic<uint64_t> done_epoch{0};
+    };
+    std::unique_ptr<WorkerDoneSlot[]> worker_done_;
+
     alignas(64) std::atomic<uint64_t> epoch_{0};
-    alignas(64) std::atomic<uint32_t> completed_{0};
     alignas(64) std::atomic<uint32_t> sleeping_workers_{0};
     alignas(64) std::atomic<bool> stop_{false};
 };

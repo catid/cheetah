@@ -1,6 +1,5 @@
 #include "fafft/regime1_gf256_lch.hpp"
-
-#include <immintrin.h>
+#include "regime1_kernels_gfni.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,16 +12,40 @@
 
 #include "fafft/topology.hpp"
 
-#if !defined(__AVX2__) || !defined(__GFNI__)
-#error "regime1_gf256_lch.cpp requires strict AVX2 + GFNI (-mavx2 -mgfni)"
-#endif
-#if defined(__AVX512F__) || defined(__AVX512VL__) || defined(__AVX512BW__) || \
-    defined(__AVX512DQ__) || defined(__AVX512CD__)
-#error "regime1_gf256_lch.cpp forbids AVX-512 / EVEX instructions"
-#endif
-
 namespace fafft {
 namespace {
+
+using r1_gfni::GF256DecoupledF4Prepared;
+using r1_gfni::copy_mem_avx2;
+using r1_gfni::formal_deriv_cantor_range_avx2;
+using r1_gfni::formal_deriv_cantor_row_avx2;
+using r1_gfni::formal_deriv_general_row_gfni;
+using r1_gfni::gf256_gl8_load_scale_gfni;
+using r1_gfni::gf256_r2_fwd_gfni;
+using r1_gfni::gf256_r2_fwd_lo_only_gfni;
+using r1_gfni::gf256_r2_inv_gfni;
+using r1_gfni::gf256_r2_inv_zero_hi_gfni;
+using r1_gfni::gf256_r4_cantor_fwd_gfni;
+using r1_gfni::gf256_r4_cantor_inv_gfni;
+using r1_gfni::gf256_r4_decoupled_f4_fwd_prepared;
+using r1_gfni::gf256_r4_decoupled_f4_inv_prepared;
+using r1_gfni::gf256_r8_fwd_gfni;
+using r1_gfni::gf256_r8_inv_gfni;
+using r1_gfni::gf256_scale_gl8_store_gfni;
+using r1_gfni::gf256_scale_mem_gfni;
+using r1_gfni::gf256_scale_store_nt_gfni;
+using r1_gfni::gf256_scale_xor_mem_gfni;
+using r1_gfni::raid5_xor_batch_avx2;
+using r1_gfni::sfence_x86;
+using r1_gfni::store_mem_nt_avx2;
+using r1_gfni::xor_mem_avx2;
+
+inline GF256DecoupledF4Prepared prepare_gf256_decoupled_f4(uint8_t mu0, uint8_t omega) noexcept {
+    if (mu0 == 0) return GF256DecoupledF4Prepared{0, 0, 0, omega};
+    const uint8_t k2 = static_cast<uint8_t>(gf256_square(mu0) ^ mu0);
+    const uint8_t k3 = gf256_mul(mu0, k2);
+    return GF256DecoupledF4Prepared{mu0, k2, k3, omega};
+}
 
 inline constexpr uint32_t kOrder8 = 256u;
 inline constexpr uint32_t kModulus8 = 255u;
@@ -91,1053 +114,6 @@ inline uint8_t mod_255_u32(uint32_t v) noexcept {
     return static_cast<uint8_t>(v);
 }
 
-// ============================================================================
-// Pure AVX2 + VEX GFNI Memory, Scale, GL_8 Conjugation & RAID-5 Kernels
-// (Strictly ymm0..ymm15, 0 EVEX, 0 inner-loop YMM spills!)
-// ============================================================================
-
-__attribute__((noinline)) void copy_mem_avx2(uint8_t* __restrict dst,
-                                             const uint8_t* __restrict src,
-                                             size_t bytes) noexcept {
-    size_t pos = 0;
-    for (; pos + 64 <= bytes; pos += 64) {
-        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), v0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 32), v1);
-    }
-    for (; pos + 32 <= bytes; pos += 32) {
-        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), v0);
-    }
-}
-
-__attribute__((noinline)) void store_mem_nt_avx2(uint8_t* __restrict dst,
-                                                 const uint8_t* __restrict src,
-                                                 size_t bytes) noexcept {
-    if ((reinterpret_cast<uintptr_t>(dst) & 31u) != 0) {
-        copy_mem_avx2(dst, src, bytes);
-        return;
-    }
-    size_t pos = 0;
-    for (; pos + 64 <= bytes; pos += 64) {
-        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos), v0);
-        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos + 32), v1);
-    }
-    for (; pos + 32 <= bytes; pos += 32) {
-        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos), v0);
-    }
-}
-
-__attribute__((noinline)) void xor_mem_avx2(uint8_t* __restrict dst,
-                                            const uint8_t* __restrict src,
-                                            size_t bytes) noexcept {
-    size_t pos = 0;
-    for (; pos + 64 <= bytes; pos += 64) {
-        const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos));
-        const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos + 32));
-        const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), _mm256_xor_si256(a0, b0));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 32), _mm256_xor_si256(a1, b1));
-    }
-    for (; pos + 32 <= bytes; pos += 32) {
-        const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos));
-        const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), _mm256_xor_si256(a0, b0));
-    }
-}
-
-// Note: NO __restrict on dst/src because decode_high_alg5 calls this in-place (dst == src)!
-__attribute__((noinline)) void gf256_scale_mem_gfni(uint8_t* dst,
-                                                    const uint8_t* src,
-                                                    uint8_t c,
-                                                    size_t bytes) noexcept {
-    if (c == 0) {
-        std::memset(dst, 0, bytes);
-        return;
-    }
-    if (c == 1) {
-        if (dst != src) copy_mem_avx2(dst, src, bytes);
-        return;
-    }
-    const __m256i vc = gf256_broadcast_u8(c);
-    size_t pos = 0;
-    for (; pos + 64 <= bytes; pos += 64) {
-        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), _mm256_gf2p8mul_epi8(v0, vc));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 32), _mm256_gf2p8mul_epi8(v1, vc));
-    }
-    for (; pos + 32 <= bytes; pos += 32) {
-        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), _mm256_gf2p8mul_epi8(v0, vc));
-    }
-}
-
-__attribute__((noinline)) void gf256_scale_store_nt_gfni(uint8_t* __restrict dst,
-                                                         const uint8_t* __restrict src,
-                                                         uint8_t c,
-                                                         size_t bytes) noexcept {
-    if ((reinterpret_cast<uintptr_t>(dst) & 31u) != 0) {
-        gf256_scale_mem_gfni(dst, src, c, bytes);
-        return;
-    }
-    if (c == 0) {
-        const __m256i z = _mm256_setzero_si256();
-        for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos), z);
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos + 32), z);
-        }
-        return;
-    }
-    if (c == 1) {
-        store_mem_nt_avx2(dst, src, bytes);
-        return;
-    }
-    const __m256i vc = gf256_broadcast_u8(c);
-    for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos), _mm256_gf2p8mul_epi8(v0, vc));
-        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos + 32), _mm256_gf2p8mul_epi8(v1, vc));
-    }
-}
-
-__attribute__((noinline)) void gf256_scale_xor_mem_gfni(uint8_t* __restrict dst,
-                                                        const uint8_t* __restrict src,
-                                                        uint8_t c,
-                                                        size_t bytes) noexcept {
-    if (c == 0) return;
-    if (c == 1) {
-        xor_mem_avx2(dst, src, bytes);
-        return;
-    }
-    const __m256i vc = gf256_broadcast_u8(c);
-    size_t pos = 0;
-    for (; pos + 64 <= bytes; pos += 64) {
-        const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos));
-        const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos + 32));
-        const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos),
-                            _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(b0, vc)));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 32),
-                            _mm256_xor_si256(a1, _mm256_gf2p8mul_epi8(b1, vc)));
-    }
-    for (; pos + 32 <= bytes; pos += 32) {
-        const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos));
-        const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos),
-                            _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(b0, vc)));
-    }
-}
-
-// Fused GL_8(F_2) ingress: dst = c * T_fwd(src) (1 memory pass, 3 YMMs!).
-__attribute__((noinline)) void gf256_gl8_load_scale_gfni(uint8_t* __restrict dst,
-                                                         const uint8_t* __restrict src,
-                                                         uint64_t mat,
-                                                         uint8_t c,
-                                                         size_t bytes) noexcept {
-    if (c == 0) {
-        std::memset(dst, 0, bytes);
-        return;
-    }
-    const __m256i vmat = _mm256_set1_epi64x(static_cast<long long>(mat));
-    if (c == 1) {
-        for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-            const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos),
-                                _mm256_gf2p8affine_epi64_epi8(v0, vmat, 0));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 32),
-                                _mm256_gf2p8affine_epi64_epi8(v1, vmat, 0));
-        }
-        return;
-    }
-    const __m256i vc = gf256_broadcast_u8(c);
-    for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-        const __m256i t0 = _mm256_gf2p8affine_epi64_epi8(v0, vmat, 0);
-        const __m256i t1 = _mm256_gf2p8affine_epi64_epi8(v1, vmat, 0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), _mm256_gf2p8mul_epi8(t0, vc));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 32), _mm256_gf2p8mul_epi8(t1, vc));
-    }
-}
-
-// Fused GL_8(F_2) egress: dst = T_inv(c * src) with optional NT store (1 memory pass, 3 YMMs!).
-__attribute__((noinline)) void gf256_scale_gl8_store_gfni(uint8_t* __restrict dst,
-                                                          const uint8_t* __restrict src,
-                                                          uint8_t c,
-                                                          uint64_t mat_inv,
-                                                          size_t bytes,
-                                                          bool nt_store) noexcept {
-    const bool do_nt = nt_store && ((reinterpret_cast<uintptr_t>(dst) & 31u) == 0);
-    if (c == 0) {
-        if (do_nt) {
-            const __m256i z = _mm256_setzero_si256();
-            for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-                _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos), z);
-                _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos + 32), z);
-            }
-        } else {
-            std::memset(dst, 0, bytes);
-        }
-        return;
-    }
-    const __m256i vmat = _mm256_set1_epi64x(static_cast<long long>(mat_inv));
-    if (c == 1) {
-        if (do_nt) {
-            for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-                const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-                _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos),
-                                    _mm256_gf2p8affine_epi64_epi8(v0, vmat, 0));
-                _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos + 32),
-                                    _mm256_gf2p8affine_epi64_epi8(v1, vmat, 0));
-            }
-        } else {
-            for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
-                const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32));
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos),
-                                    _mm256_gf2p8affine_epi64_epi8(v0, vmat, 0));
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 32),
-                                    _mm256_gf2p8affine_epi64_epi8(v1, vmat, 0));
-            }
-        }
-        return;
-    }
-    const __m256i vc = gf256_broadcast_u8(c);
-    if (do_nt) {
-        for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-            const __m256i v0 = _mm256_gf2p8mul_epi8(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos)), vc);
-            const __m256i v1 = _mm256_gf2p8mul_epi8(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32)), vc);
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos),
-                                _mm256_gf2p8affine_epi64_epi8(v0, vmat, 0));
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + pos + 32),
-                                _mm256_gf2p8affine_epi64_epi8(v1, vmat, 0));
-        }
-    } else {
-        for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-            const __m256i v0 = _mm256_gf2p8mul_epi8(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos)), vc);
-            const __m256i v1 = _mm256_gf2p8mul_epi8(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos + 32)), vc);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos),
-                                _mm256_gf2p8affine_epi64_epi8(v0, vmat, 0));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 32),
-                                _mm256_gf2p8affine_epi64_epi8(v1, vmat, 0));
-        }
-    }
-}
-
-// Pure AVX2 RAID-5 XOR batch kernel (M == 1 exact RS fastpath, invariant under GL_8 conjugation!).
-__attribute__((noinline)) void raid5_xor_batch_avx2(uint8_t* __restrict dst,
-                                                    const uint8_t* const* srcs,
-                                                    uint32_t count,
-                                                    size_t off,
-                                                    size_t len,
-                                                    bool first_batch,
-                                                    bool nt_store) noexcept {
-    if (count == 0 || len == 0) return;
-    const bool do_nt = nt_store && ((reinterpret_cast<uintptr_t>(dst + off) & 31u) == 0);
-    for (size_t pos = 0; pos + 64 <= len; pos += 64) {
-        const size_t idx = off + pos;
-        __m256i a0 = first_batch
-                         ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[0] + idx))
-                         : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + idx));
-        __m256i a1 = first_batch
-                         ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[0] + idx + 32))
-                         : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + idx + 32));
-        for (uint32_t j = first_batch ? 1u : 0u; j < count; ++j) {
-            a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[j] + idx)));
-            a1 = _mm256_xor_si256(a1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[j] + idx + 32)));
-        }
-        if (do_nt) {
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + idx), a0);
-            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + idx + 32), a1);
-        } else {
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + idx), a0);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + idx + 32), a1);
-        }
-    }
-}
-
-// ============================================================================
-// Pure-GF(2^8) LCH-AFFT Butterflies:
-//   - Radix-2 (tw==0, tw==1, general; unroll 1/2/4 + prefetch; pruned variants)
-//   - 2-stage fused Cantor Radix-4 (specialized tw02==0 vs general)
-//   - Stage-Decoupled Depth-1 F_4 Radix-4 (hoisted twiddles, mu0==0 & general)
-//   - 3-stage fused spill-free Radix-8 (specialized tw0==0 vs general)
-// ============================================================================
-
-__attribute__((noinline)) void gf256_r2_fwd_unit_avx2(uint8_t* __restrict px,
-                                                      uint8_t* __restrict py,
-                                                      size_t bytes) noexcept {
-    // x' = x ^ y, y' = x' ^ y = x
-    for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
-        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
-        const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
-        const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 32));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos), _mm256_xor_si256(x0, y0));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 32), _mm256_xor_si256(x1, y1));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos), x0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 32), x1);
-    }
-}
-
-__attribute__((noinline)) void gf256_r2_inv_unit_avx2(uint8_t* __restrict px,
-                                                      uint8_t* __restrict py,
-                                                      size_t bytes) noexcept {
-    // y' = y ^ x, x' = x ^ y' = y
-    for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
-        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
-        const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
-        const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 32));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos), _mm256_xor_si256(x0, y0));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 32), _mm256_xor_si256(x1, y1));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos), y0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 32), y1);
-    }
-}
-
-template <uint8_t Unroll, bool UsePrefetch>
-__attribute__((noinline)) void gf256_r2_fwd_gen_t(uint8_t* __restrict px,
-                                                  uint8_t* __restrict py,
-                                                  uint8_t tw,
-                                                  size_t bytes,
-                                                  size_t pf_bytes) noexcept {
-    const __m256i vw = gf256_broadcast_u8(tw);
-    size_t pos = 0;
-    if constexpr (Unroll == 4) {
-        for (; pos + 128 <= bytes; pos += 128) {
-            if constexpr (UsePrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
-            }
-            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
-            const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
-            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
-            const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 32));
-            const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 64));
-            const __m256i y2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 64));
-            const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 96));
-            const __m256i y3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 96));
-            const __m256i nx0 = _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(y0, vw));
-            const __m256i nx1 = _mm256_xor_si256(x1, _mm256_gf2p8mul_epi8(y1, vw));
-            const __m256i nx2 = _mm256_xor_si256(x2, _mm256_gf2p8mul_epi8(y2, vw));
-            const __m256i nx3 = _mm256_xor_si256(x3, _mm256_gf2p8mul_epi8(y3, vw));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos), nx0);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos), _mm256_xor_si256(y0, nx0));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 32), nx1);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 32), _mm256_xor_si256(y1, nx1));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 64), nx2);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 64), _mm256_xor_si256(y2, nx2));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 96), nx3);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 96), _mm256_xor_si256(y3, nx3));
-        }
-    } else if constexpr (Unroll == 2) {
-        for (; pos + 64 <= bytes; pos += 64) {
-            if constexpr (UsePrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-            }
-            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
-            const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
-            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
-            const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 32));
-            const __m256i nx0 = _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(y0, vw));
-            const __m256i nx1 = _mm256_xor_si256(x1, _mm256_gf2p8mul_epi8(y1, vw));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos), nx0);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos), _mm256_xor_si256(y0, nx0));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 32), nx1);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 32), _mm256_xor_si256(y1, nx1));
-        }
-    }
-    for (; pos + 32 <= bytes; pos += 32) {
-        if constexpr (UsePrefetch) {
-            if ((pos & 63u) == 0) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-            }
-        }
-        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
-        const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
-        const __m256i nx0 = _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(y0, vw));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos), nx0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos), _mm256_xor_si256(y0, nx0));
-    }
-}
-
-template <uint8_t Unroll, bool UsePrefetch>
-__attribute__((noinline)) void gf256_r2_inv_gen_t(uint8_t* __restrict px,
-                                                  uint8_t* __restrict py,
-                                                  uint8_t tw,
-                                                  size_t bytes,
-                                                  size_t pf_bytes) noexcept {
-    const __m256i vw = gf256_broadcast_u8(tw);
-    size_t pos = 0;
-    if constexpr (Unroll == 4) {
-        for (; pos + 128 <= bytes; pos += 128) {
-            if constexpr (UsePrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
-            }
-            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
-            const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
-            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
-            const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 32));
-            const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 64));
-            const __m256i y2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 64));
-            const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 96));
-            const __m256i y3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 96));
-            const __m256i ny0 = _mm256_xor_si256(y0, x0);
-            const __m256i ny1 = _mm256_xor_si256(y1, x1);
-            const __m256i ny2 = _mm256_xor_si256(y2, x2);
-            const __m256i ny3 = _mm256_xor_si256(y3, x3);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos), ny0);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos),
-                                _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(ny0, vw)));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 32), ny1);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 32),
-                                _mm256_xor_si256(x1, _mm256_gf2p8mul_epi8(ny1, vw)));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 64), ny2);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 64),
-                                _mm256_xor_si256(x2, _mm256_gf2p8mul_epi8(ny2, vw)));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 96), ny3);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 96),
-                                _mm256_xor_si256(x3, _mm256_gf2p8mul_epi8(ny3, vw)));
-        }
-    } else if constexpr (Unroll == 2) {
-        for (; pos + 64 <= bytes; pos += 64) {
-            if constexpr (UsePrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-            }
-            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
-            const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
-            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
-            const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 32));
-            const __m256i ny0 = _mm256_xor_si256(y0, x0);
-            const __m256i ny1 = _mm256_xor_si256(y1, x1);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos), ny0);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos),
-                                _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(ny0, vw)));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 32), ny1);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 32),
-                                _mm256_xor_si256(x1, _mm256_gf2p8mul_epi8(ny1, vw)));
-        }
-    }
-    for (; pos + 32 <= bytes; pos += 32) {
-        if constexpr (UsePrefetch) {
-            if ((pos & 63u) == 0) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-            }
-        }
-        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
-        const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
-        const __m256i ny0 = _mm256_xor_si256(y0, x0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos), ny0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos),
-                            _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(ny0, vw)));
-    }
-}
-
-inline void gf256_r2_fwd_gfni(uint8_t* px,
-                              uint8_t* py,
-                              uint8_t tw,
-                              size_t bytes,
-                              size_t pf_bytes,
-                              uint8_t unroll) noexcept {
-    if (tw == 0) {
-        xor_mem_avx2(py, px, bytes);
-        return;
-    }
-    if (tw == 1) {
-        gf256_r2_fwd_unit_avx2(px, py, bytes);
-        return;
-    }
-    if (pf_bytes > 0) {
-        if (unroll >= 4) gf256_r2_fwd_gen_t<4, true>(px, py, tw, bytes, pf_bytes);
-        else if (unroll >= 2) gf256_r2_fwd_gen_t<2, true>(px, py, tw, bytes, pf_bytes);
-        else gf256_r2_fwd_gen_t<1, true>(px, py, tw, bytes, pf_bytes);
-    } else {
-        if (unroll >= 4) gf256_r2_fwd_gen_t<4, false>(px, py, tw, bytes, 0);
-        else if (unroll >= 2) gf256_r2_fwd_gen_t<2, false>(px, py, tw, bytes, 0);
-        else gf256_r2_fwd_gen_t<1, false>(px, py, tw, bytes, 0);
-    }
-}
-
-inline void gf256_r2_inv_gfni(uint8_t* px,
-                              uint8_t* py,
-                              uint8_t tw,
-                              size_t bytes,
-                              size_t pf_bytes,
-                              uint8_t unroll) noexcept {
-    if (tw == 0) {
-        xor_mem_avx2(py, px, bytes);
-        return;
-    }
-    if (tw == 1) {
-        gf256_r2_inv_unit_avx2(px, py, bytes);
-        return;
-    }
-    if (pf_bytes > 0) {
-        if (unroll >= 4) gf256_r2_inv_gen_t<4, true>(px, py, tw, bytes, pf_bytes);
-        else if (unroll >= 2) gf256_r2_inv_gen_t<2, true>(px, py, tw, bytes, pf_bytes);
-        else gf256_r2_inv_gen_t<1, true>(px, py, tw, bytes, pf_bytes);
-    } else {
-        if (unroll >= 4) gf256_r2_inv_gen_t<4, false>(px, py, tw, bytes, 0);
-        else if (unroll >= 2) gf256_r2_inv_gen_t<2, false>(px, py, tw, bytes, 0);
-        else gf256_r2_inv_gen_t<1, false>(px, py, tw, bytes, 0);
-    }
-}
-
-// Pruned Radix-2 Forward (only writes low half x' = x ^ tw * y).
-inline void gf256_r2_fwd_lo_only_gfni(uint8_t* px,
-                                      const uint8_t* py,
-                                      uint8_t tw,
-                                      size_t bytes) noexcept {
-    gf256_scale_xor_mem_gfni(px, py, tw, bytes);
-}
-
-// Pruned Radix-2 Inverse when high half y == 0 initially: y' = x, x' = (1 ^ tw) * x.
-__attribute__((noinline)) void gf256_r2_inv_zero_hi_gfni(uint8_t* __restrict px,
-                                                         uint8_t* __restrict py,
-                                                         uint8_t tw,
-                                                         size_t bytes) noexcept {
-    if (tw == 0) {
-        copy_mem_avx2(py, px, bytes);
-        return;
-    }
-    if (tw == 1) {
-        copy_mem_avx2(py, px, bytes);
-        std::memset(px, 0, bytes);
-        return;
-    }
-    const __m256i vscale = gf256_broadcast_u8(static_cast<uint8_t>(1u ^ tw));
-    for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
-        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
-        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos), x0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(py + pos + 32), x1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos), _mm256_gf2p8mul_epi8(x0, vscale));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 32), _mm256_gf2p8mul_epi8(x1, vscale));
-    }
-}
-
-// 2-Stage Fused Cantor Radix-4 (8 YMMs peak, 0 spills!).
-template <bool ZHi>
-__attribute__((noinline)) void gf256_r4_cantor_fwd_t(uint8_t* __restrict p0,
-                                                     uint8_t* __restrict p1,
-                                                     uint8_t* __restrict p2,
-                                                     uint8_t* __restrict p3,
-                                                     uint8_t tw02,
-                                                     uint8_t tw01,
-                                                     uint8_t tw23,
-                                                     size_t bytes) noexcept {
-    const __m256i v02 = gf256_broadcast_u8(tw02);
-    const __m256i v01 = gf256_broadcast_u8(tw01);
-    const __m256i v23 = gf256_broadcast_u8(tw23);
-    for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
-        __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + pos));
-        __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + pos));
-        __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + pos));
-        __m256i a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + pos));
-
-        if constexpr (!ZHi) {
-            a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(a2, v02));
-            a1 = _mm256_xor_si256(a1, _mm256_gf2p8mul_epi8(a3, v02));
-        }
-        a2 = _mm256_xor_si256(a2, a0);
-        a3 = _mm256_xor_si256(a3, a1);
-
-        a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(a1, v01));
-        a1 = _mm256_xor_si256(a1, a0);
-        a2 = _mm256_xor_si256(a2, _mm256_gf2p8mul_epi8(a3, v23));
-        a3 = _mm256_xor_si256(a3, a2);
-
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + pos), a0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + pos), a1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + pos), a2);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + pos), a3);
-    }
-}
-
-template <bool ZHi>
-__attribute__((noinline)) void gf256_r4_cantor_inv_t(uint8_t* __restrict p0,
-                                                     uint8_t* __restrict p1,
-                                                     uint8_t* __restrict p2,
-                                                     uint8_t* __restrict p3,
-                                                     uint8_t tw02,
-                                                     uint8_t tw01,
-                                                     uint8_t tw23,
-                                                     size_t bytes) noexcept {
-    const __m256i v02 = gf256_broadcast_u8(tw02);
-    const __m256i v01 = gf256_broadcast_u8(tw01);
-    const __m256i v23 = gf256_broadcast_u8(tw23);
-    for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
-        __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + pos));
-        __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + pos));
-        __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + pos));
-        __m256i a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + pos));
-
-        a1 = _mm256_xor_si256(a1, a0);
-        a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(a1, v01));
-        a3 = _mm256_xor_si256(a3, a2);
-        a2 = _mm256_xor_si256(a2, _mm256_gf2p8mul_epi8(a3, v23));
-
-        a2 = _mm256_xor_si256(a2, a0);
-        a3 = _mm256_xor_si256(a3, a1);
-        if constexpr (!ZHi) {
-            a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(a2, v02));
-            a1 = _mm256_xor_si256(a1, _mm256_gf2p8mul_epi8(a3, v02));
-        }
-
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + pos), a0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + pos), a1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + pos), a2);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + pos), a3);
-    }
-}
-
-inline void gf256_r4_cantor_fwd_gfni(uint8_t* p0,
-                                     uint8_t* p1,
-                                     uint8_t* p2,
-                                     uint8_t* p3,
-                                     uint8_t tw02,
-                                     uint8_t tw01,
-                                     uint8_t tw23,
-                                     size_t bytes) noexcept {
-    if (tw02 == 0) gf256_r4_cantor_fwd_t<true>(p0, p1, p2, p3, 0, tw01, tw23, bytes);
-    else gf256_r4_cantor_fwd_t<false>(p0, p1, p2, p3, tw02, tw01, tw23, bytes);
-}
-
-inline void gf256_r4_cantor_inv_gfni(uint8_t* p0,
-                                     uint8_t* p1,
-                                     uint8_t* p2,
-                                     uint8_t* p3,
-                                     uint8_t tw02,
-                                     uint8_t tw01,
-                                     uint8_t tw23,
-                                     size_t bytes) noexcept {
-    if (tw02 == 0) gf256_r4_cantor_inv_t<true>(p0, p1, p2, p3, 0, tw01, tw23, bytes);
-    else gf256_r4_cantor_inv_t<false>(p0, p1, p2, p3, tw02, tw01, tw23, bytes);
-}
-
-// Stage-Decoupled Depth-1 F_4 Radix-4 (hoisted twiddles, 0 spills!).
-struct GF256DecoupledF4Prepared {
-    uint8_t mu0 = 0;
-    uint8_t k2 = 0;
-    uint8_t k3 = 0;
-    uint8_t omega = 0;
-};
-
-inline GF256DecoupledF4Prepared prepare_gf256_decoupled_f4(uint8_t mu0, uint8_t omega) noexcept {
-    if (mu0 == 0) return GF256DecoupledF4Prepared{0, 0, 0, omega};
-    const uint8_t k2 = static_cast<uint8_t>(gf256_square(mu0) ^ mu0);
-    const uint8_t k3 = gf256_mul(mu0, k2);
-    return GF256DecoupledF4Prepared{mu0, k2, k3, omega};
-}
-
-__attribute__((noinline)) void gf256_r4_f4_zero_fwd_gfni(uint8_t* __restrict p0,
-                                                         uint8_t* __restrict p1,
-                                                         uint8_t* __restrict p2,
-                                                         uint8_t* __restrict p3,
-                                                         uint8_t omega,
-                                                         size_t bytes) noexcept {
-    const __m256i vom = gf256_broadcast_u8(omega);
-    for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
-        auto* q0 = reinterpret_cast<__m256i*>(p0 + pos);
-        auto* q1 = reinterpret_cast<__m256i*>(p1 + pos);
-        auto* q2 = reinterpret_cast<__m256i*>(p2 + pos);
-        auto* q3 = reinterpret_cast<__m256i*>(p3 + pos);
-        const __m256i a0 = _mm256_loadu_si256(q0);
-        const __m256i a1 = _mm256_loadu_si256(q1);
-        const __m256i a2 = _mm256_loadu_si256(q2);
-        const __m256i a3 = _mm256_loadu_si256(q3);
-        const __m256i s = _mm256_xor_si256(a1, a3);
-        const __m256i ws = _mm256_gf2p8mul_epi8(s, vom);
-        const __m256i y2 = _mm256_xor_si256(_mm256_xor_si256(a0, a2), ws);
-        _mm256_storeu_si256(q0, a0);
-        _mm256_storeu_si256(q1, _mm256_xor_si256(a0, a1));
-        _mm256_storeu_si256(q2, y2);
-        _mm256_storeu_si256(q3, _mm256_xor_si256(y2, s));
-    }
-}
-
-__attribute__((noinline)) void gf256_r4_f4_zero_inv_gfni(uint8_t* __restrict p0,
-                                                         uint8_t* __restrict p1,
-                                                         uint8_t* __restrict p2,
-                                                         uint8_t* __restrict p3,
-                                                         uint8_t omega,
-                                                         size_t bytes) noexcept {
-    const __m256i vom = gf256_broadcast_u8(omega);
-    for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
-        auto* q0 = reinterpret_cast<__m256i*>(p0 + pos);
-        auto* q1 = reinterpret_cast<__m256i*>(p1 + pos);
-        auto* q2 = reinterpret_cast<__m256i*>(p2 + pos);
-        auto* q3 = reinterpret_cast<__m256i*>(p3 + pos);
-        const __m256i y0 = _mm256_loadu_si256(q0);
-        const __m256i y1 = _mm256_loadu_si256(q1);
-        const __m256i y2 = _mm256_loadu_si256(q2);
-        const __m256i y3 = _mm256_loadu_si256(q3);
-        const __m256i u1 = _mm256_xor_si256(y0, y1);
-        const __m256i s = _mm256_xor_si256(y2, y3);
-        const __m256i ws = _mm256_gf2p8mul_epi8(s, vom);
-        const __m256i u2 = _mm256_xor_si256(_mm256_xor_si256(y0, y2), ws);
-        _mm256_storeu_si256(q0, y0);
-        _mm256_storeu_si256(q1, u1);
-        _mm256_storeu_si256(q2, u2);
-        _mm256_storeu_si256(q3, _mm256_xor_si256(u1, s));
-    }
-}
-
-__attribute__((noinline)) void gf256_r4_f4_gen_fwd_gfni(uint8_t* __restrict p0,
-                                                        uint8_t* __restrict p1,
-                                                        uint8_t* __restrict p2,
-                                                        uint8_t* __restrict p3,
-                                                        GF256DecoupledF4Prepared prep,
-                                                        size_t bytes) noexcept {
-    const __m256i vmu = gf256_broadcast_u8(prep.mu0);
-    const __m256i vk2 = gf256_broadcast_u8(prep.k2);
-    const __m256i vk3 = gf256_broadcast_u8(prep.k3);
-    const __m256i vom = gf256_broadcast_u8(prep.omega);
-    for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
-        auto* q0 = reinterpret_cast<__m256i*>(p0 + pos);
-        auto* q1 = reinterpret_cast<__m256i*>(p1 + pos);
-        auto* q2 = reinterpret_cast<__m256i*>(p2 + pos);
-        auto* q3 = reinterpret_cast<__m256i*>(p3 + pos);
-        const __m256i a0 = _mm256_loadu_si256(q0);
-        const __m256i a1 = _mm256_loadu_si256(q1);
-        const __m256i a2 = _mm256_loadu_si256(q2);
-        const __m256i a3 = _mm256_loadu_si256(q3);
-
-        // Depth-1 parallel shift S(mu0): all 5 muls independent!
-        const __m256i m1 = _mm256_gf2p8mul_epi8(a1, vmu);
-        const __m256i m2 = _mm256_gf2p8mul_epi8(a2, vk2);
-        const __m256i m3 = _mm256_gf2p8mul_epi8(a3, vk2);
-        const __m256i m4 = _mm256_gf2p8mul_epi8(a3, vk3);
-        const __m256i m5 = _mm256_gf2p8mul_epi8(a3, vmu);
-
-        const __m256i u0 = _mm256_xor_si256(_mm256_xor_si256(a0, m1), _mm256_xor_si256(m2, m4));
-        const __m256i u1 = _mm256_xor_si256(a1, m3);
-        const __m256i u2 = _mm256_xor_si256(a2, m5);
-
-        const __m256i s = _mm256_xor_si256(u1, a3);
-        const __m256i ws = _mm256_gf2p8mul_epi8(s, vom);
-        const __m256i y2 = _mm256_xor_si256(_mm256_xor_si256(u0, u2), ws);
-
-        _mm256_storeu_si256(q0, u0);
-        _mm256_storeu_si256(q1, _mm256_xor_si256(u0, u1));
-        _mm256_storeu_si256(q2, y2);
-        _mm256_storeu_si256(q3, _mm256_xor_si256(y2, s));
-    }
-}
-
-__attribute__((noinline)) void gf256_r4_f4_gen_inv_gfni(uint8_t* __restrict p0,
-                                                        uint8_t* __restrict p1,
-                                                        uint8_t* __restrict p2,
-                                                        uint8_t* __restrict p3,
-                                                        GF256DecoupledF4Prepared prep,
-                                                        size_t bytes) noexcept {
-    const __m256i vmu = gf256_broadcast_u8(prep.mu0);
-    const __m256i vk2 = gf256_broadcast_u8(prep.k2);
-    const __m256i vk3 = gf256_broadcast_u8(prep.k3);
-    const __m256i vom = gf256_broadcast_u8(prep.omega);
-    for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
-        auto* q0 = reinterpret_cast<__m256i*>(p0 + pos);
-        auto* q1 = reinterpret_cast<__m256i*>(p1 + pos);
-        auto* q2 = reinterpret_cast<__m256i*>(p2 + pos);
-        auto* q3 = reinterpret_cast<__m256i*>(p3 + pos);
-        const __m256i y0 = _mm256_loadu_si256(q0);
-        const __m256i y1 = _mm256_loadu_si256(q1);
-        const __m256i y2 = _mm256_loadu_si256(q2);
-        const __m256i y3 = _mm256_loadu_si256(q3);
-
-        const __m256i u1 = _mm256_xor_si256(y0, y1);
-        const __m256i s = _mm256_xor_si256(y2, y3);
-        const __m256i ws = _mm256_gf2p8mul_epi8(s, vom);
-        const __m256i u2 = _mm256_xor_si256(_mm256_xor_si256(y0, y2), ws);
-        const __m256i u3 = _mm256_xor_si256(u1, s);
-
-        const __m256i m1 = _mm256_gf2p8mul_epi8(u1, vmu);
-        const __m256i m2 = _mm256_gf2p8mul_epi8(u2, vk2);
-        const __m256i m3 = _mm256_gf2p8mul_epi8(u3, vk2);
-        const __m256i m4 = _mm256_gf2p8mul_epi8(u3, vk3);
-        const __m256i m5 = _mm256_gf2p8mul_epi8(u3, vmu);
-
-        _mm256_storeu_si256(q0, _mm256_xor_si256(_mm256_xor_si256(y0, m1), _mm256_xor_si256(m2, m4)));
-        _mm256_storeu_si256(q1, _mm256_xor_si256(u1, m3));
-        _mm256_storeu_si256(q2, _mm256_xor_si256(u2, m5));
-        _mm256_storeu_si256(q3, u3);
-    }
-}
-
-inline void gf256_r4_decoupled_f4_fwd_prepared(uint8_t* p0,
-                                               uint8_t* p1,
-                                               uint8_t* p2,
-                                               uint8_t* p3,
-                                               const GF256DecoupledF4Prepared& prep,
-                                               size_t bytes) noexcept {
-    if (prep.mu0 == 0) gf256_r4_f4_zero_fwd_gfni(p0, p1, p2, p3, prep.omega, bytes);
-    else gf256_r4_f4_gen_fwd_gfni(p0, p1, p2, p3, prep, bytes);
-}
-
-inline void gf256_r4_decoupled_f4_inv_prepared(uint8_t* p0,
-                                               uint8_t* p1,
-                                               uint8_t* p2,
-                                               uint8_t* p3,
-                                               const GF256DecoupledF4Prepared& prep,
-                                               size_t bytes) noexcept {
-    if (prep.mu0 == 0) gf256_r4_f4_zero_inv_gfni(p0, p1, p2, p3, prep.omega, bytes);
-    else gf256_r4_f4_gen_inv_gfni(p0, p1, p2, p3, prep, bytes);
-}
-
-// 3-stage Fused Spill-Free GF(2^8) Radix-8 (<= 12 YMMs live, 0 spills!).
-// Takes contiguous `base` + `row_step` to prevent pointer-array stack spills in callers.
-// tw7 layout: {m_hi, m_mid0, m_mid1, m_lo0, m_lo1, m_lo2, m_lo3}.
-template <bool ZHi>
-__attribute__((noinline)) void gf256_r8_fwd_t(uint8_t* __restrict base,
-                                              size_t row_step,
-                                              const uint8_t* __restrict tw7,
-                                              size_t bytes) noexcept {
-    uint8_t* p0 = base;
-    uint8_t* p1 = p0 + row_step;
-    uint8_t* p2 = p1 + row_step;
-    uint8_t* p3 = p2 + row_step;
-    uint8_t* p4 = p3 + row_step;
-    uint8_t* p5 = p4 + row_step;
-    uint8_t* p6 = p5 + row_step;
-    uint8_t* p7 = p6 + row_step;
-    for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
-        const uint8_t* tw = tw7;
-        asm("" : "+r"(tw));
-
-        __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + pos));
-        __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + pos));
-        __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + pos));
-        __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + pos));
-        __m256i d4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p4 + pos));
-        __m256i d5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p5 + pos));
-        __m256i d6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p6 + pos));
-        __m256i d7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p7 + pos));
-
-        // Stage +2 (stride 4): m_hi = tw[0]
-        if constexpr (!ZHi) {
-            const __m256i vhi = gf256_broadcast_u8(tw[0]);
-            d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d4, vhi));
-            d1 = _mm256_xor_si256(d1, _mm256_gf2p8mul_epi8(d5, vhi));
-            d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d6, vhi));
-            d3 = _mm256_xor_si256(d3, _mm256_gf2p8mul_epi8(d7, vhi));
-        }
-        d4 = _mm256_xor_si256(d4, d0);
-        d5 = _mm256_xor_si256(d5, d1);
-        d6 = _mm256_xor_si256(d6, d2);
-        d7 = _mm256_xor_si256(d7, d3);
-
-        // Stage +1 (stride 2): m_mid0 = tw[1], m_mid1 = tw[2]
-        {
-            const __m256i vm0 = gf256_broadcast_u8(tw[1]);
-            const __m256i vm1 = gf256_broadcast_u8(tw[2]);
-            d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d2, vm0));
-            d1 = _mm256_xor_si256(d1, _mm256_gf2p8mul_epi8(d3, vm0));
-            d4 = _mm256_xor_si256(d4, _mm256_gf2p8mul_epi8(d6, vm1));
-            d5 = _mm256_xor_si256(d5, _mm256_gf2p8mul_epi8(d7, vm1));
-            d2 = _mm256_xor_si256(d2, d0);
-            d3 = _mm256_xor_si256(d3, d1);
-            d6 = _mm256_xor_si256(d6, d4);
-            d7 = _mm256_xor_si256(d7, d5);
-        }
-
-        // Stage +0 (stride 1): m_lo0..m_lo3 = tw[3..6] (2 broadcasts at a time -> <= 12 YMMs)
-        {
-            const __m256i vl0 = gf256_broadcast_u8(tw[3]);
-            const __m256i vl1 = gf256_broadcast_u8(tw[4]);
-            d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d1, vl0));
-            d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d3, vl1));
-            d1 = _mm256_xor_si256(d1, d0);
-            d3 = _mm256_xor_si256(d3, d2);
-        }
-        {
-            const __m256i vl2 = gf256_broadcast_u8(tw[5]);
-            const __m256i vl3 = gf256_broadcast_u8(tw[6]);
-            d4 = _mm256_xor_si256(d4, _mm256_gf2p8mul_epi8(d5, vl2));
-            d6 = _mm256_xor_si256(d6, _mm256_gf2p8mul_epi8(d7, vl3));
-            d5 = _mm256_xor_si256(d5, d4);
-            d7 = _mm256_xor_si256(d7, d6);
-        }
-
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + pos), d0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + pos), d1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + pos), d2);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + pos), d3);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p4 + pos), d4);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p5 + pos), d5);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p6 + pos), d6);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p7 + pos), d7);
-    }
-}
-
-template <bool ZHi>
-__attribute__((noinline)) void gf256_r8_inv_t(uint8_t* __restrict base,
-                                              size_t row_step,
-                                              const uint8_t* __restrict tw7,
-                                              size_t bytes) noexcept {
-    uint8_t* p0 = base;
-    uint8_t* p1 = p0 + row_step;
-    uint8_t* p2 = p1 + row_step;
-    uint8_t* p3 = p2 + row_step;
-    uint8_t* p4 = p3 + row_step;
-    uint8_t* p5 = p4 + row_step;
-    uint8_t* p6 = p5 + row_step;
-    uint8_t* p7 = p6 + row_step;
-    for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
-        const uint8_t* tw = tw7;
-        asm("" : "+r"(tw));
-
-        __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + pos));
-        __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + pos));
-        __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + pos));
-        __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + pos));
-        __m256i d4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p4 + pos));
-        __m256i d5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p5 + pos));
-        __m256i d6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p6 + pos));
-        __m256i d7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p7 + pos));
-
-        // Stage +0 inverse
-        {
-            const __m256i vl0 = gf256_broadcast_u8(tw[3]);
-            const __m256i vl1 = gf256_broadcast_u8(tw[4]);
-            d1 = _mm256_xor_si256(d1, d0);
-            d3 = _mm256_xor_si256(d3, d2);
-            d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d1, vl0));
-            d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d3, vl1));
-        }
-        {
-            const __m256i vl2 = gf256_broadcast_u8(tw[5]);
-            const __m256i vl3 = gf256_broadcast_u8(tw[6]);
-            d5 = _mm256_xor_si256(d5, d4);
-            d7 = _mm256_xor_si256(d7, d6);
-            d4 = _mm256_xor_si256(d4, _mm256_gf2p8mul_epi8(d5, vl2));
-            d6 = _mm256_xor_si256(d6, _mm256_gf2p8mul_epi8(d7, vl3));
-        }
-
-        // Stage +1 inverse
-        {
-            const __m256i vm0 = gf256_broadcast_u8(tw[1]);
-            const __m256i vm1 = gf256_broadcast_u8(tw[2]);
-            d2 = _mm256_xor_si256(d2, d0);
-            d3 = _mm256_xor_si256(d3, d1);
-            d6 = _mm256_xor_si256(d6, d4);
-            d7 = _mm256_xor_si256(d7, d5);
-            d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d2, vm0));
-            d1 = _mm256_xor_si256(d1, _mm256_gf2p8mul_epi8(d3, vm0));
-            d4 = _mm256_xor_si256(d4, _mm256_gf2p8mul_epi8(d6, vm1));
-            d5 = _mm256_xor_si256(d5, _mm256_gf2p8mul_epi8(d7, vm1));
-        }
-
-        // Stage +2 inverse
-        d4 = _mm256_xor_si256(d4, d0);
-        d5 = _mm256_xor_si256(d5, d1);
-        d6 = _mm256_xor_si256(d6, d2);
-        d7 = _mm256_xor_si256(d7, d3);
-        if constexpr (!ZHi) {
-            const __m256i vhi = gf256_broadcast_u8(tw[0]);
-            d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d4, vhi));
-            d1 = _mm256_xor_si256(d1, _mm256_gf2p8mul_epi8(d5, vhi));
-            d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d6, vhi));
-            d3 = _mm256_xor_si256(d3, _mm256_gf2p8mul_epi8(d7, vhi));
-        }
-
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + pos), d0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + pos), d1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + pos), d2);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + pos), d3);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p4 + pos), d4);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p5 + pos), d5);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p6 + pos), d6);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p7 + pos), d7);
-    }
-}
-
-inline void gf256_r8_fwd_gfni(uint8_t* base,
-                              size_t row_step,
-                              const uint8_t* tw7,
-                              size_t bytes) noexcept {
-    if (tw7[0] == 0) gf256_r8_fwd_t<true>(base, row_step, tw7, bytes);
-    else gf256_r8_fwd_t<false>(base, row_step, tw7, bytes);
-}
-
-inline void gf256_r8_inv_gfni(uint8_t* base,
-                              size_t row_step,
-                              const uint8_t* tw7,
-                              size_t bytes) noexcept {
-    if (tw7[0] == 0) gf256_r8_inv_t<true>(base, row_step, tw7, bytes);
-    else gf256_r8_inv_t<false>(base, row_step, tw7, bytes);
-}
-
-// ============================================================================
-// General-Basis & Cantor Formal Derivative in Novel Basis X_i(x):
-//   d[r] = XOR_{bit_j(r) == 0} (c_j / b_j) * c[r | 2^j],   d[n-1] = 0.
-// ============================================================================
-
-__attribute__((noinline)) void formal_deriv_cantor_range_avx2(uint8_t* slab,
-                                                              uint32_t n,
-                                                              size_t stride,
-                                                              size_t col_begin,
-                                                              size_t col_end) noexcept {
-    if (n <= 1u || col_begin >= col_end) return;
-    for (uint32_t r = 0; r < n; ++r) {
-        uint8_t* dst = slab + static_cast<size_t>(r) * stride;
-        for (size_t off = col_begin; off + 32 <= col_end; off += 32) {
-            __m256i acc = _mm256_setzero_si256();
-            for (uint32_t bit = 1u; bit < n; bit <<= 1) {
-                if ((r & bit) == 0) {
-                    const uint8_t* src = slab + static_cast<size_t>(r | bit) * stride + off;
-                    acc = _mm256_xor_si256(
-                        acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
-                }
-            }
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), acc);
-        }
-    }
-}
-
-__attribute__((noinline)) void formal_deriv_general_row_gfni(uint8_t* slab,
-                                                             uint32_t r,
-                                                             uint32_t n,
-                                                             size_t stride,
-                                                             size_t col_begin,
-                                                             size_t col_end,
-                                                             const uint8_t* deriv_scale) noexcept {
-    uint8_t* dst = slab + static_cast<size_t>(r) * stride + col_begin;
-    const size_t len = col_end - col_begin;
-    std::memset(dst, 0, len);
-    const uint32_t log_n = log2_pow2_u32(n);
-    for (uint32_t j = 0; j < log_n; ++j) {
-        const uint32_t bit = uint32_t{1} << j;
-        if ((r & bit) == 0) {
-            const uint8_t* src = slab + static_cast<size_t>(r | bit) * stride + col_begin;
-            gf256_scale_xor_mem_gfni(dst, src, deriv_scale[j], len);
-        }
-    }
-}
-
 void formal_deriv_parallel_r1(uint8_t* slab,
                               uint32_t n,
                               size_t stride,
@@ -1187,18 +163,7 @@ void formal_deriv_parallel_r1(uint8_t* slab,
         for (uint32_t r = lt; r < n; r += ts) {
             if (static_cast<uint32_t>(std::popcount(r)) != pop) continue;
             if (all_unit_deriv) {
-                uint8_t* dst = slab + static_cast<size_t>(r) * stride;
-                for (size_t off = 0; off + 32 <= stride; off += 32) {
-                    __m256i acc = _mm256_setzero_si256();
-                    for (uint32_t bit = 1u; bit < n; bit <<= 1) {
-                        if ((r & bit) == 0) {
-                            const uint8_t* src = slab + static_cast<size_t>(r | bit) * stride + off;
-                            acc = _mm256_xor_si256(
-                                acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
-                        }
-                    }
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), acc);
-                }
+                formal_deriv_cantor_row_avx2(slab, r, n, stride);
             } else {
                 formal_deriv_general_row_gfni(slab, r, n, stride, 0, stride, deriv_scale);
             }
@@ -1322,7 +287,7 @@ struct Regime1GF256LCH::Impl {
     std::array<uint8_t, 256> mid_enc_surv_lam{};
     std::array<uint8_t, 256> mid_enc_inv_ld{};
 
-    __attribute__((noinline, optimize("no-tree-vectorize"))) uint8_t eval_s(
+    CHEETAH_NOINLINE_NOVEC uint8_t eval_s(
         uint32_t j, uint8_t x) const noexcept {
         uint8_t y = x;
         for (uint32_t r = 0; r < j; ++r) {
@@ -1331,12 +296,12 @@ struct Regime1GF256LCH::Impl {
         return y;
     }
 
-    __attribute__((noinline, optimize("no-tree-vectorize"))) uint8_t eval_s_bar(
+    CHEETAH_NOINLINE_NOVEC uint8_t eval_s_bar(
         uint32_t j, uint8_t x) const noexcept {
         return gf256_mul(eval_s(j, x), b_inv[j]);
     }
 
-    __attribute__((noinline, optimize("no-tree-vectorize"))) uint8_t normalizer_p(
+    CHEETAH_NOINLINE_NOVEC uint8_t normalizer_p(
         uint32_t idx) const noexcept {
         uint8_t res = 1;
         for (uint32_t j = 0; j < 8 && idx != 0; ++j, idx >>= 1) {
@@ -1346,7 +311,7 @@ struct Regime1GF256LCH::Impl {
     }
 
     // Active-parent O(n_par log n_par) FWHT locator over stack buffer (ZERO heap allocations!).
-    __attribute__((noinline, optimize("no-tree-vectorize"))) void eval_locator_logs(
+    CHEETAH_NOINLINE_NOVEC void eval_locator_logs(
         const uint8_t* erased_parent, uint8_t* out_logs) const noexcept {
         if (n_par <= 1u) {
             if (n_par == 1u) out_logs[0] = 0;
@@ -1387,7 +352,7 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
-    __attribute__((noinline, optimize("no-tree-vectorize"))) void init(
+    CHEETAH_NOINLINE_NOVEC void init(
         const ScheduleConfig& cfg, bool nt_stores, Regime1Profile force_profile) {
         N = cfg.N;
         K = cfg.K;
@@ -2318,7 +1283,7 @@ struct Regime1GF256LCH::Impl {
         const size_t num_tiles_64 = (shard_bytes + 63u) / 64u;
 
         auto finish_nt = [&]() {
-            if (use_nt_stores) _mm_sfence();
+            if (use_nt_stores) sfence_x86();
         };
 
         if (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread) {
@@ -2434,7 +1399,7 @@ struct Regime1GF256LCH::Impl {
                                          jb == 0, last && use_nt_stores);
                 }
             }
-            if (use_nt_stores) _mm_sfence();
+            if (use_nt_stores) sfence_x86();
         };
         if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
             strategy == ParallelStrategy::SingleThread) {
@@ -2608,7 +1573,7 @@ struct Regime1GF256LCH::Impl {
     // Core Decode Implementations (Zero-Allocation, All 3 Profiles + RAID-5)
     // ========================================================================
 
-    __attribute__((noinline, optimize("no-tree-vectorize"))) void decode_raid5_range(
+    CHEETAH_NOINLINE_NOVEC void decode_raid5_range(
         uint8_t* const* shards,
         uint32_t erased_idx,
         size_t off,
@@ -2633,10 +1598,10 @@ struct Regime1GF256LCH::Impl {
                 first = false;
             }
         }
-        if (use_nt_stores) _mm_sfence();
+        if (use_nt_stores) sfence_x86();
     }
 
-    __attribute__((noinline)) CodecStatus decode_internal(uint8_t* const* shards,
+    CHEETAH_NOINLINE CodecStatus decode_internal(uint8_t* const* shards,
                                 const uint8_t* erased_mask,
                                 size_t shard_bytes,
                                 CodecWorkspace& workspace,

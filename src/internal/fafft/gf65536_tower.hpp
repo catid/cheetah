@@ -3,9 +3,11 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
-#include <immintrin.h>
-
 #include "fafft/gf256.hpp"
+
+#if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
+#include <immintrin.h>
+#endif
 
 namespace fafft {
 
@@ -367,6 +369,7 @@ constexpr uint16_t tower_mul_twiddle_scalar(uint16_t a, const TowerTwiddle& tw) 
 // ============================================================================
 // Planar AVX2 + VEX GFNI 32-symbol (64-byte) helpers
 // ============================================================================
+#if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
 
 struct PlanarVec32 {
     __m256i lo;  // 32 low bytes  a0[0..31]
@@ -380,7 +383,7 @@ struct TowerTwiddleVec {
     TwiddleKind kind;
 };
 
-__attribute__((always_inline)) inline TowerTwiddleVec tower_broadcast_twiddle(
+CHEETAH_FORCE_INLINE TowerTwiddleVec tower_broadcast_twiddle(
     const TowerTwiddle& tw) noexcept {
     return TowerTwiddleVec{
         gf256_broadcast_u8(tw.k0),
@@ -390,18 +393,18 @@ __attribute__((always_inline)) inline TowerTwiddleVec tower_broadcast_twiddle(
     };
 }
 
-__attribute__((always_inline)) inline PlanarVec32 tower_xor_vec(PlanarVec32 a,
+CHEETAH_FORCE_INLINE PlanarVec32 tower_xor_vec(PlanarVec32 a,
                                                                 PlanarVec32 b) noexcept {
     return PlanarVec32{_mm256_xor_si256(a.lo, b.lo), _mm256_xor_si256(a.hi, b.hi)};
 }
 
 // 1-XOR SIMD Frobenius endomorphism phi_8(a0 + a1*u) = (a0 ^ a1) + a1*u.
-__attribute__((always_inline)) inline PlanarVec32 tower_frobenius_vec(PlanarVec32 a) noexcept {
+CHEETAH_FORCE_INLINE PlanarVec32 tower_frobenius_vec(PlanarVec32 a) noexcept {
     return PlanarVec32{_mm256_xor_si256(a.lo, a.hi), a.hi};
 }
 
 // General 3-vgf2p8mulb constant twiddle multiply (3 muls, 3 XORs).
-__attribute__((always_inline)) inline PlanarVec32 tower_mul_general_vec(
+CHEETAH_FORCE_INLINE PlanarVec32 tower_mul_general_vec(
     PlanarVec32 a, __m256i vk0, __m256i vk1, __m256i vk2) noexcept {
     const __m256i s = _mm256_xor_si256(a.lo, a.hi);
     const __m256i p0 = _mm256_gf2p8mul_epi8(a.lo, vk0);
@@ -411,7 +414,7 @@ __attribute__((always_inline)) inline PlanarVec32 tower_mul_general_vec(
 }
 
 // Dynamic planar multiplication of two arbitrary GF(2^16) vectors (4 vgf2p8mulb).
-__attribute__((always_inline)) inline PlanarVec32 tower_mul_dynamic_vec(
+CHEETAH_FORCE_INLINE PlanarVec32 tower_mul_dynamic_vec(
     PlanarVec32 a, PlanarVec32 b, __m256i valpha) noexcept {
     const __m256i sa = _mm256_xor_si256(a.lo, a.hi);
     const __m256i sb = _mm256_xor_si256(b.lo, b.hi);
@@ -424,7 +427,7 @@ __attribute__((always_inline)) inline PlanarVec32 tower_mul_dynamic_vec(
 
 // Compile-time specialized planar twiddle multiply for every TwiddleKind.
 template <TwiddleKind Kind>
-__attribute__((always_inline)) inline PlanarVec32 tower_mul_twiddle_vec(
+CHEETAH_FORCE_INLINE PlanarVec32 tower_mul_twiddle_vec(
     PlanarVec32 a, __m256i vk0, __m256i vk1, __m256i vk2) noexcept {
     if constexpr (Kind == TwiddleKind::Zero) {
         const __m256i z = _mm256_setzero_si256();
@@ -479,7 +482,7 @@ __attribute__((always_inline)) inline PlanarVec32 tower_mul_twiddle_vec(
     }
 }
 
-__attribute__((always_inline)) inline PlanarVec32 tower_mul_twiddle_vec(
+CHEETAH_FORCE_INLINE PlanarVec32 tower_mul_twiddle_vec(
     PlanarVec32 a, const TowerTwiddleVec& tw) noexcept {
     switch (tw.kind) {
         case TwiddleKind::Zero:
@@ -518,7 +521,7 @@ __attribute__((always_inline)) inline PlanarVec32 tower_mul_twiddle_vec(
 
 // LCH Forward butterfly:  x' = x ^ (y * w),  y' = x' ^ y.
 template <TwiddleKind Kind>
-__attribute__((always_inline)) inline void tower_butterfly_fwd_vec(
+CHEETAH_FORCE_INLINE void tower_butterfly_fwd_vec(
     PlanarVec32& x, PlanarVec32& y, __m256i vk0, __m256i vk1, __m256i vk2) noexcept {
     if constexpr (Kind == TwiddleKind::Zero) {
         y = tower_xor_vec(x, y);
@@ -535,7 +538,7 @@ __attribute__((always_inline)) inline void tower_butterfly_fwd_vec(
 
 // LCH Inverse butterfly:  y' = x ^ y,  x' = x ^ (y' * w).
 template <TwiddleKind Kind>
-__attribute__((always_inline)) inline void tower_butterfly_inv_vec(
+CHEETAH_FORCE_INLINE void tower_butterfly_inv_vec(
     PlanarVec32& x, PlanarVec32& y, __m256i vk0, __m256i vk1, __m256i vk2) noexcept {
     if constexpr (Kind == TwiddleKind::Zero) {
         y = tower_xor_vec(x, y);
@@ -550,7 +553,7 @@ __attribute__((always_inline)) inline void tower_butterfly_inv_vec(
     }
 }
 
-__attribute__((always_inline)) inline void tower_butterfly_fwd_vec(
+CHEETAH_FORCE_INLINE void tower_butterfly_fwd_vec(
     PlanarVec32& x, PlanarVec32& y, const TowerTwiddleVec& tw) noexcept {
     if (tw.kind == TwiddleKind::Zero) {
         tower_butterfly_fwd_vec<TwiddleKind::Zero>(x, y, tw.k0, tw.k1, tw.k2);
@@ -563,7 +566,7 @@ __attribute__((always_inline)) inline void tower_butterfly_fwd_vec(
     }
 }
 
-__attribute__((always_inline)) inline void tower_butterfly_inv_vec(
+CHEETAH_FORCE_INLINE void tower_butterfly_inv_vec(
     PlanarVec32& x, PlanarVec32& y, const TowerTwiddleVec& tw) noexcept {
     if (tw.kind == TwiddleKind::Zero) {
         tower_butterfly_inv_vec<TwiddleKind::Zero>(x, y, tw.k0, tw.k1, tw.k2);
@@ -580,7 +583,7 @@ __attribute__((always_inline)) inline void tower_butterfly_inv_vec(
 // Fast AVX2 Planar Pack / Unpack (interleaved 32 x uint16_t <-> planar 32x2 B)
 // ============================================================================
 
-__attribute__((always_inline)) inline __m256i tower_deinterleave_shuffle_mask() noexcept {
+CHEETAH_FORCE_INLINE __m256i tower_deinterleave_shuffle_mask() noexcept {
     return _mm256_setr_epi8(
         0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
         0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
@@ -589,7 +592,7 @@ __attribute__((always_inline)) inline __m256i tower_deinterleave_shuffle_mask() 
 // Exact-order deinterleave (6 instructions):
 //   lo_in = syms[0..15] interleaved, hi_in = syms[16..31] interleaved
 //   -> PlanarVec32 { lo = a0[0..31], hi = a1[0..31] } in exact symbol order.
-__attribute__((always_inline)) inline PlanarVec32 tower_deinterleave_64B(
+CHEETAH_FORCE_INLINE PlanarVec32 tower_deinterleave_64B(
     __m256i lo_in, __m256i hi_in) noexcept {
     const __m256i shuf = tower_deinterleave_shuffle_mask();
     const __m256i t0 = _mm256_shuffle_epi8(lo_in, shuf);
@@ -605,7 +608,7 @@ __attribute__((always_inline)) inline PlanarVec32 tower_deinterleave_64B(
 // Exact-order interleave (4 instructions, zero constants):
 //   PlanarVec32 { lo = a0[0..31], hi = a1[0..31] }
 //   -> lo_out = syms[0..15] interleaved, hi_out = syms[16..31] interleaved.
-__attribute__((always_inline)) inline void tower_interleave_64B(
+CHEETAH_FORCE_INLINE void tower_interleave_64B(
     PlanarVec32 p, __m256i& lo_out, __m256i& hi_out) noexcept {
     const __m256i q0 = _mm256_permute4x64_epi64(p.lo, 0xD8);
     const __m256i q1 = _mm256_permute4x64_epi64(p.hi, 0xD8);
@@ -616,7 +619,7 @@ __attribute__((always_inline)) inline void tower_interleave_64B(
 // Zero-cross-lane deinterleave (4 instructions) & matching interleave (2 instructions).
 // Preserves exact (a0[j], a1[j]) byte pairing in every lane for lane-independent
 // SIMD butterflies while omitting both cross-lane vpermq instructions.
-__attribute__((always_inline)) inline PlanarVec32 tower_deinterleave_inlane_64B(
+CHEETAH_FORCE_INLINE PlanarVec32 tower_deinterleave_inlane_64B(
     __m256i lo_in, __m256i hi_in) noexcept {
     const __m256i shuf = tower_deinterleave_shuffle_mask();
     const __m256i t0 = _mm256_shuffle_epi8(lo_in, shuf);
@@ -627,19 +630,19 @@ __attribute__((always_inline)) inline PlanarVec32 tower_deinterleave_inlane_64B(
     };
 }
 
-__attribute__((always_inline)) inline void tower_interleave_inlane_64B(
+CHEETAH_FORCE_INLINE void tower_interleave_inlane_64B(
     PlanarVec32 p, __m256i& lo_out, __m256i& hi_out) noexcept {
     lo_out = _mm256_unpacklo_epi8(p.lo, p.hi);
     hi_out = _mm256_unpackhi_epi8(p.lo, p.hi);
 }
 
-__attribute__((always_inline)) inline PlanarVec32 tower_load_planar_64B(
+CHEETAH_FORCE_INLINE PlanarVec32 tower_load_planar_64B(
     const void* ptr) noexcept {
     const auto* p = reinterpret_cast<const __m256i*>(ptr);
     return tower_deinterleave_64B(_mm256_loadu_si256(p), _mm256_loadu_si256(p + 1));
 }
 
-__attribute__((always_inline)) inline void tower_store_planar_64B(
+CHEETAH_FORCE_INLINE void tower_store_planar_64B(
     void* ptr, PlanarVec32 v) noexcept {
     auto* p = reinterpret_cast<__m256i*>(ptr);
     __m256i lo_out, hi_out;
@@ -647,5 +650,7 @@ __attribute__((always_inline)) inline void tower_store_planar_64B(
     _mm256_storeu_si256(p, lo_out);
     _mm256_storeu_si256(p + 1, hi_out);
 }
+
+#endif  // defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
 
 }  // namespace fafft

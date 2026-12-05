@@ -3,7 +3,8 @@
     BSD-3-Clause License — see License.md.
 
     Cheetah-RS C API Implementation:
-      - Native AVX2+GFNI optimal dispatch (zero third-party dependencies)
+      - Architecture-agnostic Reed-Solomon engines with runtime CPU ISA dispatch
+        (x86 AVX2+GFNI, x86 AVX2, x86 SSSE3, ARM NEON, portable Scalar C++20)
       - Zero-allocation reusable CheetahPlan execution
       - Thread-safe concurrent calls on const CheetahPlan*
       - Thread-safe LRU plan cache for one-shot cheetah_encode / cheetah_decode
@@ -22,15 +23,24 @@
 #include <unordered_map>
 
 #include "fafft/codec_api.hpp"
-#include "fafft/regime0_direct.hpp"
-#include "fafft/regime1_gf256_lch.hpp"
+#include "fafft/gf256.hpp"
+#include "fafft/gf65536_tower.hpp"
 #include "fafft/regime2a_frobenius_ars.hpp"
-#include "fafft/regime2b_tower_lch.hpp"
 #include "fafft/topology.hpp"
 #include "optimal_rs_dispatch.hpp"
+#include "portable/portable_factory.hpp"
+#include "regime2a/r2a_kernel_table.hpp"
+
+#if defined(CHEETAH_HAS_X86_SIMD)
+#include "fafft/regime0_direct.hpp"
+#include "fafft/regime1_gf256_lch.hpp"
+#include "fafft/regime2b_tower_lch.hpp"
+#endif
 
 namespace cheetah_internal {
 bool is_initialized_ok() noexcept;
+bool isa_is_available(CheetahCpuIsa isa) noexcept;
+CheetahCpuIsa resolve_isa(CheetahCpuIsa requested) noexcept;
 }  // namespace cheetah_internal
 
 namespace {
@@ -134,7 +144,7 @@ inline CheetahResult map_codec_status(CodecStatus st) noexcept {
 }
 
 // Silicon-tuned optimal selection strictly over Cheetah's native zero-dependency families.
-__attribute__((noinline, optimize("no-tree-vectorize")))
+CHEETAH_NOINLINE_NOVEC
 dispatch::DispatchSelection select_native_dispatch(uint32_t N,
                                                    uint32_t K,
                                                    size_t shard_bytes,
@@ -234,7 +244,9 @@ dispatch::DispatchSelection select_native_dispatch(uint32_t N,
     sel.schedule.N = N;
     sel.schedule.K = K;
     sel.schedule.M = M;
-    if (sel.schedule.family != CodecFamily::Regime0_AffineGFNI) {
+    if (sel.schedule.family == CodecFamily::Regime0_AffineGFNI) {
+        sel.schedule.symbol_bits = (N <= 256u) ? uint8_t{8} : uint8_t{16};
+    } else {
         uint8_t log2_n = 0u;
         uint32_t p = 1u;
         while (p < N && log2_n < 16u) { p <<= 1u; ++log2_n; }
@@ -276,8 +288,91 @@ inline CheetahResult validate_options(const CheetahOptions* opts, CheetahOptions
         default:
             return CHEETAH_INVALID_ARGUMENT;
     }
+    switch (opts->cpu_isa) {
+        case CHEETAH_ISA_AUTO:
+        case CHEETAH_ISA_SCALAR:
+        case CHEETAH_ISA_SSSE3:
+        case CHEETAH_ISA_AVX2:
+        case CHEETAH_ISA_AVX2_GFNI:
+        case CHEETAH_ISA_NEON:
+            break;
+        default:
+            return CHEETAH_INVALID_ARGUMENT;
+    }
     out = *opts;
     return CHEETAH_SUCCESS;
+}
+
+inline ScheduleConfig make_portable_r1_config(uint32_t N,
+                                              uint32_t K,
+                                              StageRadix primary_radix,
+                                              ParallelStrategy strategy,
+                                              uint32_t num_threads,
+                                              uint32_t chunk_bytes) noexcept {
+    constexpr uint8_t kCantor8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+    ScheduleConfig sc{};
+    sc.family = CodecFamily::Regime1_LCH_GF256;
+    sc.N = N;
+    sc.K = K;
+    sc.M = (N >= K) ? (N - K) : 0u;
+    sc.symbol_bits = 8u;
+    sc.chunk_bytes = chunk_bytes;
+    sc.unroll_factor = 2u;
+    sc.use_planar_layout = true;
+    sc.use_hugepages = true;
+    sc.num_threads = std::max<uint32_t>(1u, num_threads);
+    sc.parallel_strategy = (sc.num_threads <= 1u) ? ParallelStrategy::SingleThread : strategy;
+    uint32_t dim = 1u;
+    while ((uint32_t{1} << dim) < std::max<uint32_t>(2u, N) && dim < 8u) ++dim;
+    sc.num_stages = static_cast<uint8_t>(dim);
+    for (uint32_t s = 0; s < dim && s < sc.stage_radices.size(); ++s) sc.stage_radices[s] = primary_radix;
+    sc.basis.field_bits = 8u;
+    sc.basis.frobenius_degree = 1u;
+    sc.basis.dim = 8u;
+    sc.basis.gl8_conjugation = kGF256AffineIdentity;
+    sc.basis.is_standard_cantor = true;
+    sc.basis.f4_stage_pair_mask = 0x0Fu;
+    for (uint32_t j = 0; j < 8u; ++j) sc.basis.basis_vectors[j] = kCantor8[j];
+    return sc;
+}
+
+inline ScheduleConfig make_portable_r2b_config(uint32_t N,
+                                               uint32_t K,
+                                               uint8_t tower_alpha,
+                                               bool use_planar_layout,
+                                               StageRadix primary_radix,
+                                               ParallelStrategy strategy,
+                                               uint32_t num_threads,
+                                               uint32_t chunk_bytes) noexcept {
+    constexpr uint8_t kCantor8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+    ScheduleConfig sc{};
+    sc.family = CodecFamily::Regime2B_TowerLCH;
+    sc.N = N;
+    sc.K = K;
+    sc.M = (N >= K) ? (N - K) : 0u;
+    sc.symbol_bits = 16u;
+    sc.chunk_bytes = chunk_bytes;
+    sc.unroll_factor = 2u;
+    sc.use_planar_layout = use_planar_layout;
+    sc.use_hugepages = true;
+    sc.num_threads = std::max<uint32_t>(1u, num_threads);
+    sc.parallel_strategy = (sc.num_threads <= 1u) ? ParallelStrategy::SingleThread : strategy;
+    uint32_t dim = 1u;
+    while ((uint32_t{1} << dim) < std::max<uint32_t>(2u, N) && dim < 16u) ++dim;
+    sc.num_stages = static_cast<uint8_t>(dim);
+    for (uint32_t s = 0; s < dim && s < sc.stage_radices.size(); ++s) sc.stage_radices[s] = primary_radix;
+    sc.basis.field_bits = 16u;
+    sc.basis.frobenius_degree = 1u;
+    sc.basis.dim = 16u;
+    sc.basis.phi8_invariant_dim = 8u;
+    sc.basis.tower_alpha = tower_alpha;
+    sc.basis.gl8_conjugation = kGF256AffineIdentity;
+    sc.basis.is_standard_cantor = true;
+    for (uint32_t j = 0; j < 8u; ++j) {
+        sc.basis.basis_vectors[j] = kCantor8[j];
+        sc.basis.basis_vectors[8u + j] = static_cast<uint32_t>(kCantor8[j]) << 8;
+    }
+    return sc;
 }
 
 inline CheetahResult validate_counts(uint32_t K, uint32_t R) noexcept {
@@ -310,6 +405,7 @@ struct CheetahPlan {
     uint32_t total_count = 0u;
     uint32_t num_threads = 1u;
     CheetahEngine resolved_engine = CHEETAH_ENGINE_DIRECT;
+    CheetahCpuIsa resolved_isa = CHEETAH_ISA_SCALAR;
     std::unique_ptr<IErasureCodec> codec;          // nullptr only when recovery_count == 0
     mutable std::mutex pool_mutex;                 // Guards pool across concurrent calls on const plan
     std::unique_ptr<PinnedThreadPool> pool;        // nullptr when num_threads == 1
@@ -324,6 +420,12 @@ CheetahResult build_plan_internal(uint32_t K,
                                   std::unique_ptr<CheetahPlan>& out_plan,
                                   bool create_pool = true) {
     const uint32_t N = K + R;
+
+    // Resolve and validate requested CPU ISA before constructing anything.
+    const CheetahCpuIsa eff_isa = cheetah_internal::resolve_isa(opts.cpu_isa);
+    if (!cheetah_internal::isa_is_available(eff_isa)) {
+        return CHEETAH_PLATFORM_UNSUPPORTED;
+    }
 
     // Validate engine domain before constructing anything.
     if (opts.engine == CHEETAH_ENGINE_GF256_LCH && N > 256u) {
@@ -344,6 +446,7 @@ CheetahResult build_plan_internal(uint32_t K,
     plan->original_count = K;
     plan->recovery_count = R;
     plan->total_count = N;
+    plan->resolved_isa = eff_isa;
 
     // Fastpath: recovery_count == 0 requires no parity engine or thread pool.
     if (R == 0u) {
@@ -361,9 +464,10 @@ CheetahResult build_plan_internal(uint32_t K,
     const uint32_t hw_cpus = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_logical_cpus));
 
     // Determine thread cap for dispatch lookup.
-    const uint32_t dispatch_tcap = (opts.num_threads == 0u)
-                                       ? hw_cpus
-                                       : std::min<uint32_t>(opts.num_threads, hw_cpus);
+    // For explicit opts.num_threads > 0, do NOT clamp to host hw_cpus before dispatch selection
+    // so identical explicit options always select the exact same wire format across 1-vCPU vs
+    // multi-core hosts; worker execution concurrency is clamped to hw_cpus afterward.
+    const uint32_t dispatch_tcap = (opts.num_threads == 0u) ? hw_cpus : opts.num_threads;
     const size_t safe_hint = (hint_buffer_bytes == 0u) ? size_t(4096u) : hint_buffer_bytes;
 
     ScheduleConfig sc{};
@@ -413,6 +517,7 @@ CheetahResult build_plan_internal(uint32_t K,
                 sc.K = K;
                 sc.M = R;
                 sc.symbol_bits = (N <= 256u) ? 8u : 16u;
+                sc.basis.tower_alpha = kDefaultTowerAlpha;
                 sc.chunk_bytes = cb;
                 sc.num_threads = eff_threads;
                 sc.parallel_strategy = strat;
@@ -420,11 +525,11 @@ CheetahResult build_plan_internal(uint32_t K,
                 break;
 
             case CHEETAH_ENGINE_GF256_LCH:
-                sc = make_default_regime1_config(N, K, StageRadix::Radix8, strat, eff_threads, cb);
+                sc = make_portable_r1_config(N, K, StageRadix::Radix8, strat, eff_threads, cb);
                 break;
 
             case CHEETAH_ENGINE_TOWER_LCH:
-                sc = make_default_regime2b_config(
+                sc = make_portable_r2b_config(
                     N, K, kDefaultTowerAlpha, true, StageRadix::Radix8, strat, eff_threads, cb);
                 break;
 
@@ -494,55 +599,80 @@ CheetahResult build_plan_internal(uint32_t K,
         }
     }
 
-    // Normalize invariants before instantiation.
+    // Normalize invariants before instantiation (identical across all CPU ISAs).
     sc.N = N;
     sc.K = K;
     sc.M = R;
     sc.num_threads = std::max<uint32_t>(1u, std::min<uint32_t>(sc.num_threads, hw_cpus));
+    if (sc.num_threads <= 1u) {
+        sc.parallel_strategy = ParallelStrategy::SingleThread;
+        sc.use_smt = false;
+        pinning = PinningPolicy::PhysicalPackedByCcd;
+    }
     sc.chunk_bytes = dispatch::detail::clamp_chunk_64(sc.chunk_bytes, safe_hint);
+    if (sc.family == CodecFamily::Regime0_AffineGFNI) {
+        sc.symbol_bits = (N <= 256u) ? uint8_t{8} : uint8_t{16};
+        if (N > 256u && !gf65536_is_valid_alpha(sc.basis.tower_alpha)) {
+            sc.basis.tower_alpha = kDefaultTowerAlpha;
+        }
+    }
+
+    // Normalize variant tag before instantiation (identical across all CPU ISAs).
+    if (sc.family == CodecFamily::Regime2A_FrobeniusARS) {
+        if (variant_tag != kRegime2AVariant3A_Direct &&
+            variant_tag != kRegime2AVariant3B_Rem &&
+            variant_tag != kRegime2AVariant3B_Eval) {
+            variant_tag = kRegime2AVariant3B_Rem;
+        }
+    } else if (sc.family == CodecFamily::Regime2A_FrobeniusDeg4) {
+        if (variant_tag != kRegime2AVariant4B_Rem &&
+            variant_tag != kRegime2AVariant4B_Eval) {
+            variant_tag = kRegime2AVariant4B_Rem;
+        }
+    }
 
     try {
-        switch (sc.family) {
-            case CodecFamily::Regime0_AffineGFNI:
-                if (N <= 256u) {
-                    plan->codec = std::make_unique<Regime0DirectGF256>(N, K, sc.chunk_bytes);
-                } else {
-                    plan->codec = std::make_unique<Regime0DirectGF65536>(
-                        N, K, kDefaultTowerAlpha, sc.use_planar_layout, sc.chunk_bytes);
-                }
-                break;
+#if defined(CHEETAH_HAS_X86_SIMD)
+        if (eff_isa == CHEETAH_ISA_AVX2_GFNI) {
+            switch (sc.family) {
+                case CodecFamily::Regime0_AffineGFNI:
+                    if (N <= 256u) {
+                        plan->codec = std::make_unique<Regime0DirectGF256>(N, K, sc.chunk_bytes);
+                    } else {
+                        const uint8_t alpha = gf65536_is_valid_alpha(sc.basis.tower_alpha)
+                                                  ? sc.basis.tower_alpha
+                                                  : kDefaultTowerAlpha;
+                        plan->codec = std::make_unique<Regime0DirectGF65536>(
+                            N, K, alpha, sc.use_planar_layout, sc.chunk_bytes);
+                    }
+                    break;
 
-            case CodecFamily::Regime1_LCH_GF256:
-                plan->codec = make_regime1_codec(sc);
-                break;
+                case CodecFamily::Regime1_LCH_GF256:
+                    plan->codec = make_regime1_codec(sc);
+                    break;
 
-            case CodecFamily::Regime2B_TowerLCH:
-                plan->codec = make_regime2b_codec(sc);
-                break;
+                case CodecFamily::Regime2B_TowerLCH:
+                    plan->codec = make_regime2b_codec(sc);
+                    break;
 
-            case CodecFamily::Regime2A_FrobeniusARS:
-                if (variant_tag != kRegime2AVariant3A_Direct &&
-                    variant_tag != kRegime2AVariant3B_Rem &&
-                    variant_tag != kRegime2AVariant3B_Eval) {
-                    variant_tag = kRegime2AVariant3B_Rem;
-                }
-                plan->codec = make_regime2a_codec(sc, variant_tag);
-                break;
+                case CodecFamily::Regime2A_FrobeniusARS:
+                case CodecFamily::Regime2A_FrobeniusDeg4:
+                    plan->codec = make_regime2a_codec_with_kernels(
+                        sc, variant_tag, &r2a::r2a_kernels_avx2_gfni());
+                    break;
 
-            case CodecFamily::Regime2A_FrobeniusDeg4:
-                if (variant_tag != kRegime2AVariant4B_Rem &&
-                    variant_tag != kRegime2AVariant4B_Eval) {
-                    variant_tag = kRegime2AVariant4B_Rem;
-                }
-                plan->codec = make_regime2a_codec(sc, variant_tag);
-                break;
-
-            default:
-                return CHEETAH_INTERNAL_ERROR;
+                default:
+                    return CHEETAH_INTERNAL_ERROR;
+            }
+        } else
+#endif
+        {
+            plan->codec = fafft::portable::make_portable_codec(sc, variant_tag, eff_isa);
         }
 
         plan->num_threads = sc.num_threads;
         plan->resolved_engine = family_to_engine(sc.family, variant_tag);
+        plan->resolved_isa = eff_isa;
         if (create_pool && plan->num_threads > 1u) {
             // Never alter the calling application thread's CPU affinity (pin_caller_thread = false).
             plan->pool = std::make_unique<PinnedThreadPool>(
@@ -569,11 +699,12 @@ struct OneShotKey {
     uint32_t R;
     size_t buffer_bytes;
     CheetahEngine engine;
+    CheetahCpuIsa cpu_isa;
     uint32_t num_threads;
 
     bool operator==(const OneShotKey& o) const noexcept {
         return K == o.K && R == o.R && buffer_bytes == o.buffer_bytes &&
-               engine == o.engine && num_threads == o.num_threads;
+               engine == o.engine && cpu_isa == o.cpu_isa && num_threads == o.num_threads;
     }
 };
 
@@ -583,6 +714,7 @@ struct OneShotKeyHash {
         h ^= static_cast<size_t>(k.R) * 14029467366897019727ULL + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
         h ^= k.buffer_bytes + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
         h ^= static_cast<size_t>(k.engine) * 2654435761ULL;
+        h ^= static_cast<size_t>(k.cpu_isa) * 2246822519ULL;
         h ^= static_cast<size_t>(k.num_threads) * 40503ULL;
         return h;
     }
@@ -597,7 +729,7 @@ public:
                                 size_t buffer_bytes,
                                 const CheetahOptions& opts,
                                 std::shared_ptr<const CheetahPlan>& out) {
-        const OneShotKey key{K, R, buffer_bytes, opts.engine, opts.num_threads};
+        const OneShotKey key{K, R, buffer_bytes, opts.engine, opts.cpu_isa, opts.num_threads};
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = map_.find(key);
@@ -649,7 +781,7 @@ OneShotPlanCache& oneshot_cache() {
 }
 
 // Keep hot-path validation/staging scalar so GCC never emits auto-vectorized YMM spills.
-__attribute__((noinline, optimize("no-tree-vectorize")))
+CHEETAH_NOINLINE_NOVEC
 CheetahResult validate_encode_ptrs(uint32_t K,
                                    uint32_t R,
                                    const void* const* original_data,
@@ -668,7 +800,7 @@ CheetahResult validate_encode_ptrs(uint32_t K,
     return CHEETAH_SUCCESS;
 }
 
-__attribute__((noinline, optimize("no-tree-vectorize")))
+CHEETAH_NOINLINE_NOVEC
 CheetahResult stage_decode_ptrs(uint32_t K,
                                 uint32_t R,
                                 const void* const* original_data,
@@ -783,6 +915,7 @@ CHEETAH_EXPORT size_t cheetah_workspace_bytes(uint32_t original_count,
     }
     const CheetahOptions def = cheetah_options_default();
     if (clean_opts.engine == def.engine &&
+        clean_opts.cpu_isa == def.cpu_isa &&
         clean_opts.num_threads == def.num_threads &&
         clean_opts.flags == def.flags) {
         std::shared_ptr<const CheetahPlan> plan;
@@ -839,6 +972,10 @@ CHEETAH_EXPORT void cheetah_plan_destroy(CheetahPlan* plan) {
 
 CHEETAH_EXPORT CheetahEngine cheetah_plan_engine(const CheetahPlan* plan) {
     return plan ? plan->resolved_engine : CHEETAH_ENGINE_AUTO;
+}
+
+CHEETAH_EXPORT CheetahCpuIsa cheetah_plan_isa(const CheetahPlan* plan) {
+    return plan ? plan->resolved_isa : CHEETAH_ISA_AUTO;
 }
 
 CHEETAH_EXPORT const char* cheetah_plan_engine_detail(const CheetahPlan* plan) {

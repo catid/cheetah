@@ -4,14 +4,15 @@
 #include <bit>
 #include <cassert>
 #include <cstdint>
-#include <immintrin.h>
 
-#if !defined(__AVX2__) || !defined(__GFNI__)
-#error "fafft/gf256.hpp requires strict AVX2 + GFNI (-mavx2 -mgfni)"
-#endif
+#include "cheetah_compiler.hpp"
+
+#if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
+#include <immintrin.h>
 #if defined(__AVX512F__) || defined(__AVX512VL__) || defined(__AVX512BW__) || \
     defined(__AVX512DQ__) || defined(__AVX512CD__)
 #error "fafft/gf256.hpp forbids AVX-512 / EVEX instructions (-mno-avx512f ...)"
+#endif
 #endif
 
 namespace fafft {
@@ -379,38 +380,41 @@ static_assert(gf256_affine_rank(kGF256AffineIdentity) == 8);
 // ============================================================================
 // Strict AVX2 + VEX GFNI SIMD primitives (256-bit YMM only)
 // ============================================================================
+#if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
 
-__attribute__((always_inline)) inline __m256i gf256_broadcast_u8(uint8_t c) noexcept {
+CHEETAH_FORCE_INLINE __m256i gf256_broadcast_u8(uint8_t c) noexcept {
     return _mm256_set1_epi8(static_cast<char>(c));
 }
 
-__attribute__((always_inline)) inline __m256i gf256_affine_broadcast(uint64_t mat) noexcept {
+CHEETAH_FORCE_INLINE __m256i gf256_affine_broadcast(uint64_t mat) noexcept {
     return _mm256_set1_epi64x(static_cast<long long>(mat));
 }
 
-__attribute__((always_inline)) inline __m256i gf256_mul_vec(__m256i a, __m256i b) noexcept {
+CHEETAH_FORCE_INLINE __m256i gf256_mul_vec(__m256i a, __m256i b) noexcept {
     return _mm256_gf2p8mul_epi8(a, b);
 }
 
-__attribute__((always_inline)) inline __m256i gf256_mul_const_vec(__m256i a, uint8_t c) noexcept {
+CHEETAH_FORCE_INLINE __m256i gf256_mul_const_vec(__m256i a, uint8_t c) noexcept {
     return _mm256_gf2p8mul_epi8(a, gf256_broadcast_u8(c));
 }
 
 template <int Imm8 = 0>
-__attribute__((always_inline)) inline __m256i gf256_affine_vec(__m256i x,
-                                                               __m256i mat_vec) noexcept {
+CHEETAH_FORCE_INLINE __m256i gf256_affine_vec(__m256i x,
+                                              __m256i mat_vec) noexcept {
     static_assert(Imm8 >= 0 && Imm8 <= 255, "VGF2P8AFFINEQB imm8 must be in [0, 255]");
     return _mm256_gf2p8affine_epi64_epi8(x, mat_vec, Imm8);
 }
 
-__attribute__((always_inline)) inline __m256i gf256_linear_vec(__m256i x,
-                                                               __m256i mat_vec) noexcept {
+CHEETAH_FORCE_INLINE __m256i gf256_linear_vec(__m256i x,
+                                              __m256i mat_vec) noexcept {
     return _mm256_gf2p8affine_epi64_epi8(x, mat_vec, 0);
 }
 
-__attribute__((always_inline)) inline __m256i gf256_affine_runtime_vec(
+CHEETAH_FORCE_INLINE __m256i gf256_affine_runtime_vec(
     __m256i x, __m256i mat_vec, __m256i imm_vec) noexcept {
     return _mm256_xor_si256(_mm256_gf2p8affine_epi64_epi8(x, mat_vec, 0), imm_vec);
 }
+
+#endif  // defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
 
 }  // namespace fafft

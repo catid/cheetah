@@ -1,0 +1,68 @@
+#pragma once
+
+// Strictly pure-POD, zero-STL kernel table declarations for Cheetah's portable
+// multi-ISA backends: Scalar, x86 SSSE3, x86 AVX2 (no-GFNI), and ARM NEON.
+//
+// Each ISA leaf .cpp file compiles with its own isolated ISA flags and zero STL
+// headers, exporting ONLY one getter function and ZERO COMDAT groups.
+
+#include <cstddef>
+#include <cstdint>
+
+#include "fafft/gf65536_tower.hpp"
+#include "regime2a/r2a_kernel_table.hpp"
+
+namespace fafft::portable {
+
+struct PortableKernelTable {
+    const char* isa_name;
+
+    // Pure-GF(2^8) byte-slice primitives (nbytes may be any size; SIMD fastpaths on >= 16/32B)
+    void (*xor_buf)(uint8_t* __restrict dst, const uint8_t* __restrict src, size_t nbytes) noexcept;
+    void (*scale_buf)(uint8_t* dst, const uint8_t* src, size_t nbytes, uint8_t c) noexcept;
+    void (*scale_xor_buf)(uint8_t* __restrict dst, const uint8_t* __restrict src,
+                          size_t nbytes, uint8_t c) noexcept;
+    void (*affine_inplace)(uint8_t* __restrict buf, uint64_t mat, size_t nbytes) noexcept;
+
+    // Pure-GF(2^8) LCH Radix-2 butterflies
+    void (*gf8_r2_fwd)(uint8_t* __restrict x, uint8_t* __restrict y,
+                       size_t nbytes, uint8_t w) noexcept;
+    void (*gf8_r2_inv)(uint8_t* __restrict x, uint8_t* __restrict y,
+                       size_t nbytes, uint8_t w) noexcept;
+    void (*gf8_r2_inv_zero_hi)(uint8_t* __restrict x, uint8_t* __restrict y,
+                               size_t nbytes, uint8_t w) noexcept;
+
+    // Planar 64B ALTMAP ([32B lo | 32B hi] repeating, bytes % 64 == 0) GF(2^16) Tower primitives
+    void (*deinterleave_64B)(uint8_t* __restrict dst_planar,
+                             const uint8_t* __restrict src_interleaved,
+                             size_t bytes) noexcept;
+    void (*interleave_64B)(uint8_t* __restrict dst_interleaved,
+                           const uint8_t* __restrict src_planar,
+                           size_t bytes) noexcept;
+    void (*tower_scale_planar)(uint8_t* dst, const uint8_t* src,
+                               const TowerTwiddle& tw, size_t bytes) noexcept;
+    void (*tower_scale_xor_planar)(uint8_t* __restrict dst, const uint8_t* __restrict src,
+                                   const TowerTwiddle& tw, size_t bytes) noexcept;
+    void (*tower_r2_fwd_planar)(uint8_t* __restrict x, uint8_t* __restrict y,
+                                const TowerTwiddle& tw, size_t bytes) noexcept;
+    void (*tower_r2_inv_planar)(uint8_t* __restrict x, uint8_t* __restrict y,
+                                const TowerTwiddle& tw, size_t bytes) noexcept;
+    void (*tower_r2_inv_zero_hi_planar)(uint8_t* __restrict x, uint8_t* __restrict y,
+                                        const TowerTwiddle& tw, size_t bytes) noexcept;
+
+    // Full Regime 2A (FAFFT Variants 3A / 3B / 4B) kernel table for this ISA
+    const fafft::r2a::R2AKernelTable* r2a;
+};
+
+const PortableKernelTable& get_portable_kernels_scalar() noexcept;
+
+#if defined(CHEETAH_HAS_X86_SIMD)
+const PortableKernelTable& get_portable_kernels_ssse3() noexcept;
+const PortableKernelTable& get_portable_kernels_avx2() noexcept;
+#endif
+
+#if defined(CHEETAH_HAS_NEON)
+const PortableKernelTable& get_portable_kernels_neon() noexcept;
+#endif
+
+}  // namespace fafft::portable

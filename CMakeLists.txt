@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(cheetah
     VERSION 1.0.0
-    DESCRIPTION "Cheetah-RS: High-Throughput AVX2+GFNI Reed-Solomon Erasure Coding (FAFFT + Subfield-Collapsed Tower-LCH)"
+    DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (FAFFT + Subfield-Collapsed Tower-LCH)"
     LANGUAGES C CXX
 )
 
@@ -21,69 +21,189 @@ endif()
 
 find_package(Threads REQUIRED)
 
-# Strict VEX AVX2 + VEX GFNI ISA flags:
-#   - 16 YMM registers (ymm0..ymm15), zero EVEX / AVX-512 assumptions.
-set(CHEETAH_SIMD_FLAGS
-    -mavx2
-    -mgfni
-    -mbmi
-    -mbmi2
-    -mpopcnt
-    -mno-avx512f
-    -mno-avx512vl
-    -mno-avx512bw
-    -mno-avx512dq
-    -mno-avx512cd
-)
+# ----------------------------------------------------------------------------
+# Target Architecture Detection
+# ----------------------------------------------------------------------------
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _cheetah_proc)
+set(CHEETAH_ARCH_X86_64 OFF)
+set(CHEETAH_ARCH_ARM64 OFF)
+set(CHEETAH_ARCH_ARM32 OFF)
 
-# Best-effort microarchitecture tuning (strictly non-AVX-512).
-set(CHEETAH_TUNE_FLAG "")
-foreach(_tune znver5 znver4 znver3 generic)
-    check_cxx_compiler_flag("-mtune=${_tune}" _has_tune_${_tune})
-    if(_has_tune_${_tune})
-        set(CHEETAH_TUNE_FLAG "-mtune=${_tune}")
-        break()
-    endif()
-endforeach()
-
-set(CHEETAH_WARN_FLAGS -Wall -Wextra)
-if(CHEETAH_WARNINGS_AS_ERRORS)
-    list(APPEND CHEETAH_WARN_FLAGS -Werror)
+if(_cheetah_proc MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(CHEETAH_ARCH_X86_64 ON)
+elseif(_cheetah_proc MATCHES "^(aarch64|arm64)$")
+    set(CHEETAH_ARCH_ARM64 ON)
+elseif(_cheetah_proc MATCHES "^arm")
+    set(CHEETAH_ARCH_ARM32 ON)
 endif()
 
-set(CHEETAH_SIMD_SOURCES
+if(MSVC)
+    set(CHEETAH_WARN_FLAGS /W4 /wd4324)
+    if(CHEETAH_WARNINGS_AS_ERRORS)
+        list(APPEND CHEETAH_WARN_FLAGS /WX)
+    endif()
+else()
+    set(CHEETAH_WARN_FLAGS -Wall -Wextra)
+    if(CHEETAH_WARNINGS_AS_ERRORS)
+        list(APPEND CHEETAH_WARN_FLAGS -Werror)
+    endif()
+endif()
+
+# ----------------------------------------------------------------------------
+# Zero-SIGILL / Zero-COMDAT-Poisoning Compilation Discipline:
+#   - ALL high-level C++ orchestration & STL translation units compile strictly
+#     at the platform's baseline ISA (NO AVX/AVX2/GFNI/SSSE3/BMI/POPCNT).
+#   - ONLY pure-POD, zero-STL, zero-COMDAT leaf kernel .cpp files receive
+#     per-file SIMD compiler flags.
+# ----------------------------------------------------------------------------
+set(CHEETAH_BASELINE_SOURCES
+    src/cheetah_cpu.cpp
     src/cheetah.cpp
     src/internal/core/topology.cpp
-    src/internal/regime0/regime0_direct.cpp
-    src/internal/regime1/regime1_gf256_lch.cpp
-    src/internal/regime2a/gf8_lch_kernels.cpp
+    src/internal/regime2a/r2a_math.cpp
     src/internal/regime2a/variant3a_codec.cpp
     src/internal/regime2a/variant3b_codec.cpp
     src/internal/regime2a/variant4b_codec.cpp
     src/internal/regime2a/regime2a_factory.cpp
-    src/internal/regime2b/regime2b_tower_lch.cpp
+    src/internal/portable/portable_codecs.cpp
+    src/internal/portable/kernels_scalar.cpp
 )
 
-# CPUID / XGETBV detection MUST NOT use AVX/AVX2/GFNI instructions so
-# cheetah_init() returns CHEETAH_PLATFORM_UNSUPPORTED safely on older CPUs.
-set(CHEETAH_SCALAR_SOURCES
-    src/cheetah_cpu.cpp
-)
+set(CHEETAH_SIMD_LEAF_SOURCES "")
+set(CHEETAH_ISA_DEFINES "")
 
-set_source_files_properties(${CHEETAH_SIMD_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "${CHEETAH_SIMD_FLAGS};${CHEETAH_TUNE_FLAG}"
-)
+if(CHEETAH_ARCH_X86_64)
+    list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_X86_SIMD=1)
 
-set_source_files_properties(${CHEETAH_SCALAR_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-mno-avx;-mno-avx2;-mno-gfni;-mno-bmi;-mno-bmi2"
-)
+    # Native x86-64 orchestration TUs (still compiled at STRICT baseline ISA!).
+    list(APPEND CHEETAH_BASELINE_SOURCES
+        src/internal/regime0/regime0_direct.cpp
+        src/internal/regime1/regime1_gf256_lch.cpp
+        src/internal/regime2b/regime2b_tower_lch.cpp
+    )
+
+    set(CHEETAH_GFNI_LEAF_SOURCES
+        src/internal/regime0/regime0_kernels_gfni.cpp
+        src/internal/regime1/regime1_kernels_gfni.cpp
+        src/internal/regime2a/gf8_lch_kernels.cpp
+        src/internal/regime2b/regime2b_kernels_gfni.cpp
+    )
+    set(CHEETAH_AVX2_LEAF_SOURCES
+        src/internal/portable/kernels_avx2.cpp
+    )
+    set(CHEETAH_SSSE3_LEAF_SOURCES
+        src/internal/portable/kernels_ssse3.cpp
+    )
+    list(APPEND CHEETAH_SIMD_LEAF_SOURCES
+        ${CHEETAH_GFNI_LEAF_SOURCES}
+        ${CHEETAH_AVX2_LEAF_SOURCES}
+        ${CHEETAH_SSSE3_LEAF_SOURCES}
+    )
+
+    if(MSVC)
+        set_source_files_properties(${CHEETAH_GFNI_LEAF_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2"
+            COMPILE_DEFINITIONS "CHEETAH_ENABLE_GFNI=1"
+        )
+        set_source_files_properties(${CHEETAH_AVX2_LEAF_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2"
+        )
+    else()
+        # Explicitly disable non-baseline x86-64 ISAs on ALL orchestration TUs.
+        set(CHEETAH_X86_BASELINE_FLAGS
+            -mno-avx
+            -mno-avx2
+            -mno-gfni
+            -mno-ssse3
+            -mno-bmi
+            -mno-bmi2
+            -mno-popcnt
+        )
+        set_source_files_properties(${CHEETAH_BASELINE_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "${CHEETAH_X86_BASELINE_FLAGS}"
+        )
+
+        # Strict VEX AVX2 + VEX GFNI (16 YMMs, zero EVEX / AVX-512).
+        set(CHEETAH_GFNI_FLAGS
+            -mavx2
+            -mgfni
+            -mbmi
+            -mbmi2
+            -mpopcnt
+            -mno-avx512f
+            -mno-avx512vl
+            -mno-avx512bw
+            -mno-avx512dq
+            -mno-avx512cd
+        )
+        set(CHEETAH_TUNE_FLAG "")
+        foreach(_tune znver5 znver4 znver3 generic)
+            check_cxx_compiler_flag("-mtune=${_tune}" _has_tune_${_tune})
+            if(_has_tune_${_tune})
+                set(CHEETAH_TUNE_FLAG "-mtune=${_tune}")
+                break()
+            endif()
+        endforeach()
+        if(CHEETAH_TUNE_FLAG)
+            list(APPEND CHEETAH_GFNI_FLAGS "${CHEETAH_TUNE_FLAG}")
+        endif()
+        set_source_files_properties(${CHEETAH_GFNI_LEAF_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "${CHEETAH_GFNI_FLAGS}"
+        )
+
+        # Pure AVX2 (NO GFNI, NO BMI/BMI2/POPCNT, NO AVX-512) for Haswell/Skylake/Zen 1-3.
+        set(CHEETAH_AVX2_ONLY_FLAGS
+            -mavx2
+            -mno-gfni
+            -mno-bmi
+            -mno-bmi2
+            -mno-popcnt
+            -mno-avx512f
+            -mno-avx512vl
+            -mno-avx512bw
+            -mno-avx512dq
+            -mno-avx512cd
+        )
+        set_source_files_properties(${CHEETAH_AVX2_LEAF_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "${CHEETAH_AVX2_ONLY_FLAGS}"
+        )
+
+        # Pure SSSE3 (NO AVX/AVX2/GFNI/BMI/POPCNT) for Core 2 / Nehalem / Sandy Bridge.
+        set(CHEETAH_SSSE3_ONLY_FLAGS
+            -mssse3
+            -mno-avx
+            -mno-avx2
+            -mno-gfni
+            -mno-bmi
+            -mno-bmi2
+            -mno-popcnt
+        )
+        set_source_files_properties(${CHEETAH_SSSE3_LEAF_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "${CHEETAH_SSSE3_ONLY_FLAGS}"
+        )
+    endif()
+elseif(CHEETAH_ARCH_ARM64)
+    list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_NEON=1)
+    list(APPEND CHEETAH_SIMD_LEAF_SOURCES src/internal/portable/kernels_neon.cpp)
+elseif(CHEETAH_ARCH_ARM32)
+    check_cxx_compiler_flag("-mfpu=neon" _cheetah_has_arm32_neon)
+    if(_cheetah_has_arm32_neon)
+        list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_NEON=1)
+        set(CHEETAH_NEON_LEAF_SOURCES src/internal/portable/kernels_neon.cpp)
+        set_source_files_properties(${CHEETAH_NEON_LEAF_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "-mfpu=neon"
+        )
+        list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_LEAF_SOURCES})
+    endif()
+endif()
 
 add_library(cheetah
-    ${CHEETAH_SCALAR_SOURCES}
-    ${CHEETAH_SIMD_SOURCES}
+    ${CHEETAH_BASELINE_SOURCES}
+    ${CHEETAH_SIMD_LEAF_SOURCES}
 )
 add_library(cheetah::cheetah ALIAS cheetah)
 
+target_compile_definitions(cheetah PRIVATE ${CHEETAH_ISA_DEFINES})
 target_compile_features(cheetah PUBLIC cxx_std_20)
 set_target_properties(cheetah PROPERTIES
     CXX_STANDARD 20
@@ -100,12 +220,21 @@ target_include_directories(cheetah
         ${CMAKE_CURRENT_SOURCE_DIR}/src/internal
 )
 
-target_compile_options(cheetah
-    PRIVATE
-        ${CHEETAH_WARN_FLAGS}
-        $<$<CONFIG:Release>:-O3>
-        $<$<CONFIG:RelWithDebInfo>:-O3>
-)
+if(MSVC)
+    target_compile_options(cheetah
+        PRIVATE
+            ${CHEETAH_WARN_FLAGS}
+            $<$<CONFIG:Release>:/O2>
+            $<$<CONFIG:RelWithDebInfo>:/O2>
+    )
+else()
+    target_compile_options(cheetah
+        PRIVATE
+            ${CHEETAH_WARN_FLAGS}
+            $<$<CONFIG:Release>:-O3>
+            $<$<CONFIG:RelWithDebInfo>:-O3>
+    )
+endif()
 
 target_link_libraries(cheetah PUBLIC Threads::Threads)
 
@@ -135,15 +264,20 @@ if(CHEETAH_BUILD_TESTS)
         LINKER_LANGUAGE CXX
     )
     target_link_libraries(cheetah_c11_api_test PRIVATE cheetah::cheetah)
-    target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} -Wpedantic)
+    if(MSVC)
+        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS})
+    else()
+        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} -Wpedantic)
+    endif()
     add_test(NAME cheetah_c11_api_test COMMAND cheetah_c11_api_test)
 
     add_executable(cheetah_tests tests/cheetah_tests.cpp)
     target_link_libraries(cheetah_tests PRIVATE cheetah::cheetah)
-    target_compile_options(cheetah_tests PRIVATE
-        ${CHEETAH_WARN_FLAGS}
-        $<$<CONFIG:Release>:-O3>
-    )
+    if(MSVC)
+        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:/O2>)
+    else()
+        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:-O3>)
+    endif()
     add_test(NAME cheetah_tests COMMAND cheetah_tests)
 endif()
 

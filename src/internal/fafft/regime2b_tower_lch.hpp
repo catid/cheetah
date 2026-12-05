@@ -83,6 +83,29 @@ public:
                        PinnedThreadPool* pool = nullptr,
                        DecodeMode mode = DecodeMode::RecoverAllErased) const override;
 
+    // Reusable opaque decode plan for zero-allocation steady-state decode (mirroring
+    // UpstreamLeopard2Codec::DecodePlanHandle for apples-to-apples planned decode).
+    struct DecodePlanHandle {
+        struct Impl;
+        std::unique_ptr<Impl> impl;
+        DecodePlanHandle();
+        ~DecodePlanHandle();
+        DecodePlanHandle(DecodePlanHandle&&) noexcept;
+        DecodePlanHandle& operator=(DecodePlanHandle&&) noexcept;
+    };
+
+    // Build a reusable immutable decode plan for a fixed erasure mask (0 allocs on execute).
+    DecodePlanHandle create_decode_plan(const uint8_t* erased_mask) const;
+
+    // Execute a prebuilt decode plan with 0 dynamic allocations and 0 per-call FWHT/locator work.
+    CodecStatus decode_with_plan(const DecodePlanHandle& plan,
+                                 uint8_t* const* shards,
+                                 const uint8_t* erased_mask,
+                                 size_t shard_bytes,
+                                 CodecWorkspace& workspace,
+                                 PinnedThreadPool* pool = nullptr,
+                                 DecodeMode mode = DecodeMode::RecoverAllErased) const;
+
     // Evaluation points ordered [data_0..data_{K-1}, parity_0..parity_{M-1}] in GF(2^16).
     // When is_unshortened() is true and gl8_conjugation == identity, encode()/decode() match
     // ReferenceRSCodecGF65536(N, K, alpha, systematic_eval_points()) bit-for-bit!

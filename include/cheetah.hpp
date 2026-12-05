@@ -58,11 +58,13 @@ concept ContiguousMutPointerRange =
 
 using Result = CheetahResult;
 using Engine = CheetahEngine;
+using CpuIsa = CheetahCpuIsa;
 
 struct Options {
     Engine engine = CHEETAH_ENGINE_AUTO;
     uint32_t num_threads = 1u;
     uint32_t flags = 0u;
+    CpuIsa cpu_isa = CHEETAH_ISA_AUTO;
 
     [[nodiscard]] CheetahOptions to_c() const noexcept {
         CheetahOptions out{};
@@ -70,6 +72,7 @@ struct Options {
         out.engine = engine;
         out.num_threads = num_threads;
         out.flags = flags;
+        out.cpu_isa = cpu_isa;
         return out;
     }
 };
@@ -82,12 +85,20 @@ inline Result init() noexcept {
     return cheetah_is_supported() != 0;
 }
 
+[[nodiscard]] inline CpuIsa detected_isa() noexcept {
+    return cheetah_detected_isa();
+}
+
 [[nodiscard]] inline const char* result_string(Result r) noexcept {
     return cheetah_result_string(r);
 }
 
 [[nodiscard]] inline const char* engine_name(Engine e) noexcept {
     return cheetah_engine_name(e);
+}
+
+[[nodiscard]] inline const char* isa_name(CpuIsa isa) noexcept {
+    return cheetah_isa_name(isa);
 }
 
 [[nodiscard]] inline constexpr size_t alignment() noexcept {
@@ -228,6 +239,9 @@ public:
 
     [[nodiscard]] Engine engine() const noexcept {
         return cheetah_plan_engine(plan_.get());
+    }
+    [[nodiscard]] CpuIsa isa() const noexcept {
+        return cheetah_plan_isa(plan_.get());
     }
     [[nodiscard]] const char* engine_detail() const noexcept {
         return cheetah_plan_engine_detail(plan_.get());

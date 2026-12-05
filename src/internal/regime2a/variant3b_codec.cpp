@@ -35,10 +35,6 @@ bool is_valid_h0_cantor_basis(const std::array<uint32_t, 32>& bv) noexcept {
     return true;
 }
 
-inline uint16_t fast_tower_inv(const FwhtGF16Table& tab, uint16_t x) noexcept {
-    return (x == 0u) ? uint16_t{0u} : tab.exp_val[65535u - tab.log_val[x]];
-}
-
 // Exact Remainder-space multiplication twiddle over GF(2^8)[x] / (x^2 + x + y_tilde):
 // Given w = w0 + w1*u in u-basis (u^2 + u = alpha) and x_j = a0_tilde + u (x_j^2 + x_j = y_tilde),
 // w = (w0 ^ a0_tilde*w1) + w1*x_j. Since Tr(y_tilde) == 1, make_tower_twiddle(v0 + v1*x, y_tilde)
@@ -99,7 +95,7 @@ struct Regime2AVariant3BCodec::DecodePlan::Data {
     bool b_need_hasse_data = false;
 };
 
-struct Regime2AVariant3BCodec::Impl {
+struct Regime2AVariant3BCodec::Impl : R2ADispatch {
     uint32_t N = 0;
     uint32_t K = 0;
     uint32_t M = 0;
@@ -382,7 +378,7 @@ struct Regime2AVariant3BCodec::Impl {
     //   parity_write_mask: optional length-M mask; when non-null, ONLY parity
     //   indices p with parity_write_mask[p] != 0 are written (strict const-safety!).
     // ------------------------------------------------------------------------
-    [[gnu::noinline]] void encode_tile_coop(const uint8_t* const* data_shards,
+    CHEETAH_NOINLINE void encode_tile_coop(const uint8_t* const* data_shards,
                                             uint8_t* const* parity_shards,
                                             size_t byte_off,
                                             size_t plane_bytes,
@@ -677,7 +673,7 @@ struct Regime2AVariant3BCodec::Impl {
 
     // Exact Single-Block Coset Recovery for Mode-A HighRate (0 FWHT, 0 GF(2^16) muls, 100% encode speed!):
     //   I_{target_blk}(D_{target_blk}) = I_0(P_0) ^ XOR_{b != 0, b != target_blk} I_b(D_b)
-    [[gnu::noinline]] void recover_single_blk_tile_coop(uint8_t* const* shards,
+    CHEETAH_NOINLINE void recover_single_blk_tile_coop(uint8_t* const* shards,
                                                         const uint8_t* erased_mask,
                                                         uint32_t target_blk,
                                                         size_t byte_off,
@@ -752,7 +748,7 @@ struct Regime2AVariant3BCodec::Impl {
             [](uint32_t, const uint8_t*) {});
     }
 
-    [[gnu::noinline, gnu::optimize("no-tree-vectorize")]]
+    CHEETAH_NOINLINE_NOVEC
     CodecStatus dispatch_single_blk_recover(uint8_t* const* shards,
                                             const uint8_t* erased_mask,
                                             uint32_t target_blk,
@@ -779,7 +775,7 @@ struct Regime2AVariant3BCodec::Impl {
                 recover_single_blk_tile_coop(shards, erased_mask, target_blk, off, cur_b / 2u,
                                              base_ws, 0u, 1u, nullptr);
             }
-            if (use_nt_stores) _mm_sfence();
+            if (use_nt_stores) sfence();
         };
 
         if (!use_pool) { run_single(); return CodecStatus::Ok; }
@@ -807,7 +803,7 @@ struct Regime2AVariant3BCodec::Impl {
                         recover_single_blk_tile_coop(shards, erased_mask, target_blk, off, cur_b / 2u,
                                                      my_ws, 0u, 1u, nullptr);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -834,7 +830,7 @@ struct Regime2AVariant3BCodec::Impl {
                         recover_single_blk_tile_coop(shards, erased_mask, target_blk, off, cur_b / 2u,
                                                      ccd_ws, ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -854,7 +850,7 @@ struct Regime2AVariant3BCodec::Impl {
                     recover_single_blk_tile_coop(shards, erased_mask, target_blk, off, cur_b / 2u,
                                                  base_ws, ctx.global_tid, ctx.num_threads, ctx.global_barrier);
                 }
-                if (use_nt_stores) _mm_sfence();
+                if (use_nt_stores) sfence();
             });
         }
         return CodecStatus::Ok;
@@ -1196,7 +1192,7 @@ struct Regime2AVariant3BCodec::Impl {
     // Per-Tile Decode — Mode A (N <= 32,640: Alg-4, Alg-5, MidRateFull)
     //   100% Remainder-space arithmetic via make_rem_twiddle + fused 1-pass load/reveal!
     // ------------------------------------------------------------------------
-    [[gnu::noinline]] void decode_modeA_tile_coop(uint8_t* const* shards,
+    CHEETAH_NOINLINE void decode_modeA_tile_coop(uint8_t* const* shards,
                                                   const uint8_t* erased_mask,
                                                   const ModeALocator& loc,
                                                   DecodeMode mode,
@@ -1455,7 +1451,7 @@ struct Regime2AVariant3BCodec::Impl {
     // Per-Tile Decode — Mode B (N in (32,640, 32,896] or Hasse-promoted!)
     //   Exact Full-Parent Hybrid Orbit + Multiplicity-2 Hasse Recovery (H^[0..3])!
     // ------------------------------------------------------------------------
-    [[gnu::noinline]] void decode_modeB_tile_coop(uint8_t* const* shards,
+    CHEETAH_NOINLINE void decode_modeB_tile_coop(uint8_t* const* shards,
                                                   const ModeBLocator& loc,
                                                   DecodeMode mode,
                                                   size_t byte_off,
@@ -1747,7 +1743,7 @@ struct Regime2AVariant3BCodec::Impl {
                 encode_tile_coop(data_shards, parity_shards, off, cur_b / 2u,
                                  base_ws, 0u, 1u, nullptr, parity_write_mask);
             }
-            if (use_nt_stores) _mm_sfence();
+            if (use_nt_stores) sfence();
         };
 
         if (!use_pool) {
@@ -1780,7 +1776,7 @@ struct Regime2AVariant3BCodec::Impl {
                         encode_tile_coop(data_shards, parity_shards, off, cur_b / 2u,
                                          my_ws, 0u, 1u, nullptr, parity_write_mask);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -1808,7 +1804,7 @@ struct Regime2AVariant3BCodec::Impl {
                                          ccd_ws, ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier,
                                          parity_write_mask);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -1833,7 +1829,7 @@ struct Regime2AVariant3BCodec::Impl {
                                      base_ws, ctx.global_tid, ctx.num_threads, ctx.global_barrier,
                                      parity_write_mask);
                 }
-                if (use_nt_stores) _mm_sfence();
+                if (use_nt_stores) sfence();
             });
         }
         return CodecStatus::Ok;
@@ -1876,7 +1872,7 @@ struct Regime2AVariant3BCodec::Impl {
                 const size_t cur_b = std::min(tile_b, shard_bytes - off);
                 run_tile(off, cur_b / 2u, base_ws, 0u, 1u, nullptr);
             }
-            if (use_nt_stores) _mm_sfence();
+            if (use_nt_stores) sfence();
         };
 
         const bool use_pool = (pool != nullptr && pool->num_threads() > 1u &&
@@ -1912,7 +1908,7 @@ struct Regime2AVariant3BCodec::Impl {
                         const size_t cur_b = std::min(tile_b, se - off);
                         run_tile(off, cur_b / 2u, my_ws, 0u, 1u, nullptr);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -1939,7 +1935,7 @@ struct Regime2AVariant3BCodec::Impl {
                         run_tile(off, cur_b / 2u, ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -1963,7 +1959,7 @@ struct Regime2AVariant3BCodec::Impl {
                     run_tile(off, cur_b / 2u, base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
                 }
-                if (use_nt_stores) _mm_sfence();
+                if (use_nt_stores) sfence();
             });
         }
         return CodecStatus::Ok;
@@ -1986,6 +1982,7 @@ Regime2AVariant3BCodec::Regime2AVariant3BCodec(const ScheduleConfig& sc,
     cfg_.symbol_bits = 16;
 
     auto& d = *impl_;
+    d.kt = (opts.kernels != nullptr) ? opts.kernels : &r2a_default_kernels();
     d.N = cfg_.N;
     d.K = cfg_.K;
     d.M = cfg_.M;

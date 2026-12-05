@@ -8,11 +8,16 @@
 
 int main(void) {
     if (!cheetah_is_supported()) {
-        fprintf(stderr, "Skipping C11 smoke test: CPU lacks AVX2+GFNI\n");
-        return 0;
+        fprintf(stderr, "cheetah_is_supported returned 0 unexpectedly\n");
+        return 1;
     }
     if (cheetah_init() != CHEETAH_SUCCESS) {
         fprintf(stderr, "cheetah_init failed\n");
+        return 1;
+    }
+    const CheetahCpuIsa host_isa = cheetah_detected_isa();
+    if (host_isa == CHEETAH_ISA_AUTO || cheetah_isa_name(host_isa) == NULL) {
+        fprintf(stderr, "cheetah_detected_isa invalid\n");
         return 1;
     }
 
@@ -51,6 +56,10 @@ int main(void) {
     CheetahPlan* plan = NULL;
     if (cheetah_plan_create(K, R, S, &opts, &plan) != CHEETAH_SUCCESS) {
         fprintf(stderr, "cheetah_plan_create failed\n");
+        return 1;
+    }
+    if (cheetah_plan_isa(plan) != host_isa) {
+        fprintf(stderr, "cheetah_plan_isa mismatch\n");
         return 1;
     }
 
@@ -92,6 +101,6 @@ int main(void) {
         cheetah_free_aligned(rec[r]);
     }
 
-    printf("cheetah_c11_api_test: PASS\n");
+    printf("cheetah_c11_api_test: PASS (ISA=%s)\n", cheetah_isa_name(host_isa));
     return 0;
 }

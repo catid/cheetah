@@ -3,23 +3,36 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
-#include <dirent.h>
 #include <exception>
 #include <fstream>
 #include <map>
 #include <new>
-#include <sched.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <sys/mman.h>
 #include <tuple>
-#include <unistd.h>
+
+#if defined(__linux__)
+# include <dirent.h>
+# include <sched.h>
+# include <sys/mman.h>
+# include <unistd.h>
+#elif defined(_WIN32)
+# include <malloc.h>
+#endif
+
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(_MSC_VER)
+# include <x86intrin.h>
+#endif
 
 namespace fafft {
 
 namespace {
+
+#if defined(__linux__)
 
 bool read_sysfs_string(const std::string& path, std::string& out) {
     std::ifstream f(path);
@@ -138,6 +151,67 @@ std::map<int, int> discover_cpu_to_numa(int& num_numa_nodes_out) {
     return cpu_numa;
 }
 
+#endif  // defined(__linux__)
+
+HardwareTopology make_fallback_topology() {
+    HardwareTopology topo{};
+    const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
+    topo.num_logical_cpus = static_cast<int>(hc);
+    topo.num_physical_cores = static_cast<int>(hc);
+    topo.num_ccds = 1;
+    topo.num_numa_nodes = 1;
+    topo.smt_enabled = false;
+    topo.caches.cache_line_bytes = 64;
+    CcdDomain ccd{};
+    ccd.ccd_id = 0;
+    for (int c = 0; c < topo.num_logical_cpus; ++c) {
+        PhysicalCoreInfo core{};
+        core.physical_core_id = c;
+        core.ccd_id = 0;
+        core.numa_node = 0;
+        core.primary_cpu = c;
+        core.smt_sibling_cpu = -1;
+        topo.cores.push_back(core);
+        ccd.physical_core_indices.push_back(c);
+        ccd.primary_cpus.push_back(c);
+        ccd.all_cpus.push_back(c);
+    }
+    topo.ccds.push_back(std::move(ccd));
+    return topo;
+}
+
+// Portable ~15 ms spin-hold deadline helper for worker_loop (zero syscalls on x86/ARM64).
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+inline uint64_t read_spin_clock() noexcept {
+    return __rdtsc();
+}
+inline uint64_t spin_hold_window_ticks() noexcept {
+    return 50000000ULL;  // ~15 ms at ~3.2 GHz TSC
+}
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+inline uint64_t read_spin_clock() noexcept {
+    uint64_t v = 0;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+inline uint64_t spin_hold_window_ticks() noexcept {
+    uint64_t freq = 0;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (freq == 0u) return 360000ULL;
+    return (freq * 15ULL) / 1000ULL;  // exact 15 ms on Pi / Apple Silicon / Graviton
+}
+#else
+inline uint64_t read_spin_clock() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+inline uint64_t spin_hold_window_ticks() noexcept {
+    return 15000000ULL;  // 15 ms in nanoseconds
+}
+#endif
+
 }  // namespace
 
 std::vector<int> parse_cpu_list(const char* text) {
@@ -180,38 +254,18 @@ std::vector<int> parse_cpu_list(const char* text) {
 }
 
 HardwareTopology discover_topology() {
+#if !defined(__linux__)
+    return make_fallback_topology();
+#else
     HardwareTopology topo{};
     std::vector<int> cpus = list_online_cpus();
     if (cpus.empty()) {
-        const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
-        topo.num_logical_cpus = static_cast<int>(hc);
-        topo.num_physical_cores = static_cast<int>(hc);
-        topo.num_ccds = 1;
-        topo.num_numa_nodes = 1;
-        topo.smt_enabled = false;
-        topo.caches.cache_line_bytes = 64;
-        CcdDomain ccd{};
-        ccd.ccd_id = 0;
-        for (int c = 0; c < topo.num_logical_cpus; ++c) {
-            PhysicalCoreInfo core{};
-            core.physical_core_id = c;
-            core.ccd_id = 0;
-            core.numa_node = 0;
-            core.primary_cpu = c;
-            core.smt_sibling_cpu = -1;
-            topo.cores.push_back(core);
-            ccd.physical_core_indices.push_back(c);
-            ccd.primary_cpus.push_back(c);
-            ccd.all_cpus.push_back(c);
-        }
-        topo.ccds.push_back(std::move(ccd));
-        return topo;
+        return make_fallback_topology();
     }
 
     topo.num_logical_cpus = static_cast<int>(cpus.size());
     const auto cpu_numa = discover_cpu_to_numa(topo.num_numa_nodes);
 
-    // Map each CPU to its L3 shared_cpu_list (defining CCD domains) and cache sizes.
     std::map<int, std::string> cpu_l3_key;
     std::map<std::string, size_t> l3_key_size;
     std::map<std::string, std::vector<int>> l3_groups;
@@ -261,7 +315,6 @@ HardwareTopology discover_topology() {
         closedir(cdir);
     }
 
-    // Assign deterministic 0-based CCD IDs sorted by lowest logical CPU in each L3 domain.
     std::vector<std::pair<int, std::string>> sorted_l3;
     for (auto& [key, members] : l3_groups) {
         std::sort(members.begin(), members.end());
@@ -287,7 +340,6 @@ HardwareTopology discover_topology() {
         }
     }
 
-    // Group logical CPUs into physical cores via (pkg_id, core_id, sorted thread siblings).
     using CoreKey = std::tuple<int, int, std::vector<int>>;
     std::map<CoreKey, std::vector<int>> core_groups;
     for (int c : cpus) {
@@ -328,7 +380,6 @@ HardwareTopology discover_topology() {
         cores.push_back(info);
     }
 
-    // Sort physical cores by (ccd_id, primary_cpu) for deterministic ordering.
     std::sort(cores.begin(), cores.end(), [](const PhysicalCoreInfo& a, const PhysicalCoreInfo& b) {
         if (a.ccd_id != b.ccd_id) return a.ccd_id < b.ccd_id;
         return a.primary_cpu < b.primary_cpu;
@@ -352,6 +403,7 @@ HardwareTopology discover_topology() {
         ccd.all_cpus.insert(ccd.all_cpus.end(), ccd.smt_cpus.begin(), ccd.smt_cpus.end());
     }
     return topo;
+#endif
 }
 
 int HardwareTopology::cpu_to_ccd(int cpu_id) const noexcept {
@@ -441,6 +493,7 @@ std::vector<int> HardwareTopology::select_cpus(int num_threads, PinningPolicy po
 }
 
 bool pin_current_thread_to_cpu(int cpu_id) noexcept {
+#if defined(__linux__)
     if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) {
         return false;
     }
@@ -448,10 +501,18 @@ bool pin_current_thread_to_cpu(int cpu_id) noexcept {
     CPU_ZERO(&set);
     CPU_SET(cpu_id, &set);
     return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+#else
+    (void)cpu_id;
+    return false;
+#endif
 }
 
 int current_cpu_id() noexcept {
+#if defined(__linux__)
     return sched_getcpu();
+#else
+    return -1;
+#endif
 }
 
 // ============================================================================
@@ -502,9 +563,17 @@ AlignedBuffer& AlignedBuffer::operator=(AlignedBuffer&& other) noexcept {
 
 void AlignedBuffer::reset() noexcept {
     if (raw_mapping != nullptr && raw_mapping_bytes > 0) {
+#if defined(__linux__)
         if (mmap_backed) {
             munmap(raw_mapping, raw_mapping_bytes);
+        } else {
+            std::free(raw_mapping);
         }
+#elif defined(_WIN32)
+        _aligned_free(raw_mapping);
+#else
+        std::free(raw_mapping);
+#endif
     }
     ptr = nullptr;
     size = 0;
@@ -522,15 +591,13 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
     }
 
     constexpr size_t kPageSize = 4096;
+#if defined(__linux__)
     constexpr size_t kHugePageSize = 2ULL * 1024ULL * 1024ULL;
     if (size_bytes > (static_cast<size_t>(-1) - 2u * kHugePageSize)) {
         throw std::bad_alloc();
     }
     const size_t rounded = (size_bytes + kPageSize - 1u) & ~(kPageSize - 1u);
 
-    // For >= 2 MiB buffers with hugepages enabled, round the advised capacity up to an
-    // exact multiple of 2 MiB and align the base address to 2 MiB BEFORE issuing
-    // MADV_HUGEPAGE and faulting pages so Linux THP=madvise never splits a mid-hugepage VMA.
     if (use_hugepage && rounded >= kHugePageSize) {
         const size_t hp_rounded = (size_bytes + kHugePageSize - 1u) & ~(kHugePageSize - 1u);
         const size_t raw_len = hp_rounded + kHugePageSize;
@@ -543,7 +610,10 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
         const uintptr_t aligned_addr = (raw_addr + kHugePageSize - 1u) & ~(kHugePageSize - 1u);
         auto* aligned_ptr = reinterpret_cast<uint8_t*>(aligned_addr);
 
-        const bool advised = (madvise(aligned_ptr, hp_rounded, MADV_HUGEPAGE) == 0);
+        bool advised = false;
+# if defined(MADV_HUGEPAGE)
+        advised = (madvise(aligned_ptr, hp_rounded, MADV_HUGEPAGE) == 0);
+# endif
         if (populate) {
             for (size_t off = 0; off < hp_rounded; off += kPageSize) {
                 volatile uint8_t* p = aligned_ptr + off;
@@ -561,17 +631,26 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
     }
 
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+# if defined(MAP_POPULATE)
     if (populate) {
         flags |= MAP_POPULATE;
     }
+# endif
     void* raw = mmap(nullptr, rounded, PROT_READ | PROT_WRITE, flags, -1, 0);
     if (raw == MAP_FAILED) {
         throw std::bad_alloc();
     }
     bool advised = false;
+# if defined(MADV_HUGEPAGE)
     if (use_hugepage) {
         advised = (madvise(raw, rounded, MADV_HUGEPAGE) == 0);
     }
+# endif
+# if !defined(MAP_POPULATE)
+    if (populate) {
+        std::memset(raw, 0, rounded);
+    }
+# endif
 
     buf.ptr = static_cast<uint8_t*>(raw);
     buf.size = size_bytes;
@@ -581,6 +660,35 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
     buf.mmap_backed = true;
     buf.hugepage_advised = advised;
     return buf;
+#else
+    (void)use_hugepage;
+    if (size_bytes > (static_cast<size_t>(-1) - kPageSize)) {
+        throw std::bad_alloc();
+    }
+    const size_t rounded = (size_bytes + kPageSize - 1u) & ~(kPageSize - 1u);
+    void* raw = nullptr;
+# if defined(_WIN32)
+    raw = _aligned_malloc(rounded, kPageSize);
+    if (!raw) {
+        throw std::bad_alloc();
+    }
+# else
+    if (posix_memalign(&raw, kPageSize, rounded) != 0 || !raw) {
+        throw std::bad_alloc();
+    }
+# endif
+    if (populate) {
+        std::memset(raw, 0, rounded);
+    }
+    buf.ptr = static_cast<uint8_t*>(raw);
+    buf.size = size_bytes;
+    buf.capacity = rounded;
+    buf.raw_mapping = raw;
+    buf.raw_mapping_bytes = rounded;
+    buf.mmap_backed = false;
+    buf.hugepage_advised = false;
+    return buf;
+#endif
 }
 
 // ============================================================================
@@ -619,8 +727,6 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         num_threads_ = 1;
     }
 
-    // Group assigned CPUs by hardware CCD ID so every thread has a contiguous ccd_index,
-    // a local_tid within its CCD, and a dedicated intra-CCD SpinBarrier.
     std::map<int, std::vector<uint32_t>> hw_ccd_to_tids;
     for (uint32_t tid = 0; tid < num_threads_; ++tid) {
         const int hw_ccd = topo.cpu_to_ccd(assigned_cpus_[tid]);
@@ -632,6 +738,7 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
     ccd_thread_prefix_.resize(num_active_ccds_, 0);
     global_barrier_ = std::make_unique<SpinBarrier>(num_threads_);
     contexts_.resize(num_threads_);
+    worker_done_ = std::make_unique<WorkerDoneSlot[]>(num_threads_);
 
     uint32_t ccd_idx = 0;
     uint32_t prefix = 0;
@@ -658,6 +765,7 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         ++ccd_idx;
     }
 
+#if defined(__linux__)
     if (pin_caller_thread) {
         owner_pthread_ = pthread_self();
         CPU_ZERO(&saved_caller_cpuset_);
@@ -667,6 +775,9 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         }
         (void)pin_current_thread_to_cpu(assigned_cpus_[0]);
     }
+#else
+    (void)pin_caller_thread;
+#endif
 
     if (num_threads_ > 1u) {
         std::atomic<uint32_t> ready{0};
@@ -679,14 +790,14 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
             });
         }
         while (ready.load(std::memory_order_acquire) < num_threads_ - 1u) {
-            _mm_pause();
+            cpu_relax();
         }
     }
 }
 
 PinnedThreadPool::~PinnedThreadPool() {
     if (!workers_.empty()) {
-        stop_.store(true, std::memory_order_relaxed);
+        stop_.store(true, std::memory_order_release);
         epoch_.fetch_add(1u, std::memory_order_seq_cst);
         epoch_.notify_all();
         for (auto& t : workers_) {
@@ -695,29 +806,42 @@ PinnedThreadPool::~PinnedThreadPool() {
             }
         }
     }
+#if defined(__linux__)
     if (caller_affinity_saved_ && pthread_equal(pthread_self(), owner_pthread_)) {
         (void)pthread_setaffinity_np(owner_pthread_, sizeof(saved_caller_cpuset_),
                                      &saved_caller_cpuset_);
     }
+#endif
 }
 
 void PinnedThreadPool::worker_loop(uint32_t tid) {
-    constexpr int kSpinIterations = 2000;
+    const uint64_t spin_window = spin_hold_window_ticks();
+    constexpr int kSpinCheckChunk = 128;
     const ThreadContext& ctx = contexts_[tid];
     uint64_t seen_epoch = 0;
 
     for (;;) {
         const uint64_t next_epoch = seen_epoch + 1u;
-        bool woke = false;
-        for (int s = 0; s < kSpinIterations; ++s) {
-            if (epoch_.load(std::memory_order_acquire) >= next_epoch) {
-                woke = true;
-                break;
+        bool woke = (epoch_.load(std::memory_order_acquire) >= next_epoch);
+        if (!woke) {
+            const uint64_t t_start = read_spin_clock();
+            for (;;) {
+                for (int s = 0; s < kSpinCheckChunk; ++s) {
+                    if (epoch_.load(std::memory_order_acquire) >= next_epoch) {
+                        woke = true;
+                        break;
+                    }
+                    cpu_relax();
+                }
+                if (woke) {
+                    break;
+                }
+                if ((read_spin_clock() - t_start) >= spin_window) {
+                    break;
+                }
             }
-            _mm_pause();
         }
         if (!woke) {
-            // Dekker seq_cst fence prevents lost wakeups between sleeping_workers_ and epoch_.
             sleeping_workers_.fetch_add(1u, std::memory_order_seq_cst);
             while (epoch_.load(std::memory_order_seq_cst) < next_epoch) {
                 epoch_.wait(seen_epoch, std::memory_order_seq_cst);
@@ -729,22 +853,19 @@ void PinnedThreadPool::worker_loop(uint32_t tid) {
             return;
         }
         current_fn_(current_data_, ctx);
-        completed_.fetch_add(1u, std::memory_order_release);
+        worker_done_[tid].done_epoch.store(seen_epoch, std::memory_order_release);
     }
 }
 
 void PinnedThreadPool::dispatch_erased(ErasedTaskFn fn, void* user_data) {
     current_fn_ = fn;
     current_data_ = user_data;
-    completed_.store(0u, std::memory_order_relaxed);
 
-    // Publish task via seq_cst increment, then wake sleeping workers only if any are parked.
-    epoch_.fetch_add(1u, std::memory_order_seq_cst);
+    const uint64_t target_epoch = epoch_.fetch_add(1u, std::memory_order_seq_cst) + 1u;
     if (sleeping_workers_.load(std::memory_order_seq_cst) > 0u) {
         epoch_.notify_all();
     }
 
-    // Thread 0 runs inline on the caller thread (zero oversubscription at 128T).
     std::exception_ptr ep;
     try {
         fn(user_data, contexts_[0]);
@@ -752,9 +873,10 @@ void PinnedThreadPool::dispatch_erased(ErasedTaskFn fn, void* user_data) {
         ep = std::current_exception();
     }
 
-    const uint32_t expected_workers = num_threads_ - 1u;
-    while (completed_.load(std::memory_order_acquire) < expected_workers) {
-        _mm_pause();
+    for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
+        while (worker_done_[tid].done_epoch.load(std::memory_order_acquire) < target_epoch) {
+            cpu_relax();
+        }
     }
     if (ep) {
         std::rethrow_exception(ep);

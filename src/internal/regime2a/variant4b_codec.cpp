@@ -70,200 +70,6 @@ constexpr size_t v4b_coset_bytes(size_t plane_bytes) noexcept {
 // Thread scratch: 256 rows for in-place strided c_buf + 6 auxiliary tmp rows.
 constexpr size_t kV4BThreadScratchRows = 262u;
 
-// Fast 1-byte Taylor & Monomial <-> Cantor helpers (used ONLY in Deg-4 locator setup!)
-void taylor_expand_scalar(uint8_t* a, size_t n, size_t shift_deg) noexcept {
-    if (n <= shift_deg) return;
-    const size_t half = n >> 1;
-    const size_t step = half / shift_deg;
-    if (step >= 32u) {
-        // Process non-overlapping waves of length `step` from top down using AVX2 XOR!
-        for (size_t w_end = n; w_end > half; w_end -= step) {
-            const size_t w_beg = (w_end > half + step) ? (w_end - step) : half;
-            const size_t w_len = w_end - w_beg;
-            const size_t vec_len = w_len & ~size_t(31u);
-            if (vec_len > 0u) {
-                gf8_xor_avx2(a + (w_beg - half + step), a + w_beg, vec_len);
-            }
-            for (size_t i = vec_len; i < w_len; ++i) {
-                const size_t idx = w_beg + i;
-                a[idx - half + step] = static_cast<uint8_t>(a[idx - half + step] ^ a[idx]);
-            }
-        }
-    } else {
-        for (size_t k = n; k > half; --k) {
-            const size_t idx = k - 1u;
-            a[idx - half + step] = static_cast<uint8_t>(a[idx - half + step] ^ a[idx]);
-        }
-    }
-    taylor_expand_scalar(a, half, shift_deg);
-    taylor_expand_scalar(a + half, half, shift_deg);
-}
-
-void taylor_unexpand_scalar(uint8_t* a, size_t n, size_t shift_deg) noexcept {
-    if (n <= shift_deg) return;
-    const size_t half = n >> 1;
-    const size_t step = half / shift_deg;
-    taylor_unexpand_scalar(a, half, shift_deg);
-    taylor_unexpand_scalar(a + half, half, shift_deg);
-    if (step >= 32u) {
-        for (size_t w_beg = half; w_beg < n; w_beg += step) {
-            const size_t w_end = std::min(n, w_beg + step);
-            const size_t w_len = w_end - w_beg;
-            const size_t vec_len = w_len & ~size_t(31u);
-            if (vec_len > 0u) {
-                gf8_xor_avx2(a + (w_beg - half + step), a + w_beg, vec_len);
-            }
-            for (size_t i = vec_len; i < w_len; ++i) {
-                const size_t idx = w_beg + i;
-                a[idx - half + step] = static_cast<uint8_t>(a[idx - half + step] ^ a[idx]);
-            }
-        }
-    } else {
-        for (size_t k = half; k < n; ++k) {
-            a[k - half + step] = static_cast<uint8_t>(a[k - half + step] ^ a[k]);
-        }
-    }
-}
-
-void m2c_scalar(uint8_t* a, size_t n) noexcept {
-    if (n <= 2u) return;
-    if (n == 4u) { taylor_expand_scalar(a, 4u, 2u); return; }
-    if (n == 8u) {
-        taylor_expand_scalar(a, 8u, 4u);
-        m2c_scalar(a, 4u);
-        m2c_scalar(a + 4u, 4u);
-        return;
-    }
-    if (n == 16u) {
-        taylor_expand_scalar(a, 16u, 4u);
-        for (size_t j = 0; j < 4u; ++j) m2c_scalar(a + 4u * j, 4u);
-        for (size_t k = 0; k < 4u; ++k) {
-            uint8_t col[4] = { a[k], a[4u + k], a[8u + k], a[12u + k] };
-            m2c_scalar(col, 4u);
-            a[k] = col[0]; a[4u + k] = col[1]; a[8u + k] = col[2]; a[12u + k] = col[3];
-        }
-        return;
-    }
-    const size_t M = n / 16u;
-    if (M > 16u) return;
-    taylor_expand_scalar(a, n, 16u);
-    for (size_t j = 0; j < M; ++j) m2c_scalar(a + 16u * j, 16u);
-    uint8_t col[16];
-    for (size_t k = 0; k < 16u; ++k) {
-        for (size_t j = 0; j < M; ++j) col[j] = a[16u * j + k];
-        m2c_scalar(col, M);
-        for (size_t j = 0; j < M; ++j) a[16u * j + k] = col[j];
-    }
-}
-
-void c2m_scalar(uint8_t* a, size_t n) noexcept {
-    if (n <= 2u) return;
-    if (n == 4u) { taylor_unexpand_scalar(a, 4u, 2u); return; }
-    if (n == 8u) {
-        c2m_scalar(a, 4u);
-        c2m_scalar(a + 4u, 4u);
-        taylor_unexpand_scalar(a, 8u, 4u);
-        return;
-    }
-    if (n == 16u) {
-        for (size_t k = 0; k < 4u; ++k) {
-            uint8_t col[4] = { a[k], a[4u + k], a[8u + k], a[12u + k] };
-            c2m_scalar(col, 4u);
-            a[k] = col[0]; a[4u + k] = col[1]; a[8u + k] = col[2]; a[12u + k] = col[3];
-        }
-        for (size_t j = 0; j < 4u; ++j) c2m_scalar(a + 4u * j, 4u);
-        taylor_unexpand_scalar(a, 16u, 4u);
-        return;
-    }
-    const size_t M = n / 16u;
-    if (M > 16u) return;
-    uint8_t col[16];
-    for (size_t k = 0; k < 16u; ++k) {
-        for (size_t j = 0; j < M; ++j) col[j] = a[16u * j + k];
-        c2m_scalar(col, M);
-        for (size_t j = 0; j < M; ++j) a[16u * j + k] = col[j];
-    }
-    for (size_t j = 0; j < M; ++j) c2m_scalar(a + 16u * j, 16u);
-    taylor_unexpand_scalar(a, n, 16u);
-}
-
-void lch_fft_scalar(const LchGF8Context& ctx, uint8_t* a, uint32_t shift, uint32_t size) noexcept {
-    if (size <= 1u) return;
-    const int log_n = static_cast<int>(std::countr_zero(size));
-    for (int stage = log_n - 1; stage >= 0; --stage) {
-        const uint32_t half = 1u << stage;
-        const uint32_t step = half << 1;
-        if (half >= 32u) {
-            for (uint32_t blk = 0; blk < size; blk += step) {
-                const uint8_t tw = ctx.tw[static_cast<size_t>(stage)][(shift + blk) >> (stage + 1)];
-                gf8_r2_fwd_loop(a + blk, a + blk + half, half, tw, 1u, 0u, false);
-            }
-        } else {
-            for (uint32_t blk = 0; blk < size; blk += step) {
-                const uint8_t tw = ctx.tw[static_cast<size_t>(stage)][(shift + blk) >> (stage + 1)];
-                if (tw == 0u) {
-                    for (uint32_t i = 0; i < half; ++i) {
-                        a[blk + half + i] = static_cast<uint8_t>(a[blk + i] ^ a[blk + half + i]);
-                    }
-                } else if (tw == 1u) {
-                    for (uint32_t i = 0; i < half; ++i) {
-                        const uint8_t lo = static_cast<uint8_t>(a[blk + i] ^ a[blk + half + i]);
-                        a[blk + half + i] = a[blk + i];
-                        a[blk + i] = lo;
-                    }
-                } else {
-                    for (uint32_t i = 0; i < half; ++i) {
-                        const uint8_t x = a[blk + i];
-                        const uint8_t y = a[blk + half + i];
-                        const uint8_t lo = static_cast<uint8_t>(x ^ gf256_mul(y, tw));
-                        a[blk + i] = lo;
-                        a[blk + half + i] = static_cast<uint8_t>(lo ^ y);
-                    }
-                }
-            }
-        }
-    }
-}
-
-void lch_ifft_scalar(const LchGF8Context& ctx, uint8_t* a, uint32_t shift, uint32_t size) noexcept {
-    if (size <= 1u) return;
-    const int log_n = static_cast<int>(std::countr_zero(size));
-    for (int stage = 0; stage < log_n; ++stage) {
-        const uint32_t half = 1u << stage;
-        const uint32_t step = half << 1;
-        if (half >= 32u) {
-            for (uint32_t blk = 0; blk < size; blk += step) {
-                const uint8_t tw = ctx.tw[static_cast<size_t>(stage)][(shift + blk) >> (stage + 1)];
-                gf8_r2_inv_loop(a + blk, a + blk + half, half, tw, 1u, 0u, false);
-            }
-        } else {
-            for (uint32_t blk = 0; blk < size; blk += step) {
-                const uint8_t tw = ctx.tw[static_cast<size_t>(stage)][(shift + blk) >> (stage + 1)];
-                if (tw == 0u) {
-                    for (uint32_t i = 0; i < half; ++i) {
-                        a[blk + half + i] = static_cast<uint8_t>(a[blk + i] ^ a[blk + half + i]);
-                    }
-                } else if (tw == 1u) {
-                    for (uint32_t i = 0; i < half; ++i) {
-                        const uint8_t lo = a[blk + i];
-                        const uint8_t hi = a[blk + half + i];
-                        a[blk + half + i] = static_cast<uint8_t>(lo ^ hi);
-                        a[blk + i] = hi;
-                    }
-                } else {
-                    for (uint32_t i = 0; i < half; ++i) {
-                        const uint8_t lo = a[blk + i];
-                        const uint8_t hi = a[blk + half + i];
-                        const uint8_t y = static_cast<uint8_t>(lo ^ hi);
-                        a[blk + half + i] = y;
-                        a[blk + i] = static_cast<uint8_t>(lo ^ gf256_mul(y, tw));
-                    }
-                }
-            }
-        }
-    }
-}
-
 }  // namespace
 
 struct Regime2AVariant4BCodec::DecodePlan::Data {
@@ -293,7 +99,199 @@ struct Regime2AVariant4BCodec::DecodePlan::Data {
     std::array<std::array<uint8_t, 128>, 4> m2_inner_req_data{};
 };
 
-struct Regime2AVariant4BCodec::Impl {
+struct Regime2AVariant4BCodec::Impl : R2ADispatch {
+    // Fast 1-byte Taylor & Monomial <-> Cantor helpers (used ONLY in Deg-4 locator setup!)
+    void taylor_expand_scalar(uint8_t* a, size_t n, size_t shift_deg) const noexcept {
+        if (n <= shift_deg) return;
+        const size_t half = n >> 1;
+        const size_t step = half / shift_deg;
+        if (step >= 32u) {
+            for (size_t w_end = n; w_end > half; w_end -= step) {
+                const size_t w_beg = (w_end > half + step) ? (w_end - step) : half;
+                const size_t w_len = w_end - w_beg;
+                const size_t vec_len = w_len & ~size_t(31u);
+                if (vec_len > 0u) {
+                    gf8_xor_avx2(a + (w_beg - half + step), a + w_beg, vec_len);
+                }
+                for (size_t i = vec_len; i < w_len; ++i) {
+                    const size_t idx = w_beg + i;
+                    a[idx - half + step] = static_cast<uint8_t>(a[idx - half + step] ^ a[idx]);
+                }
+            }
+        } else {
+            for (size_t k = n; k > half; --k) {
+                const size_t idx = k - 1u;
+                a[idx - half + step] = static_cast<uint8_t>(a[idx - half + step] ^ a[idx]);
+            }
+        }
+        taylor_expand_scalar(a, half, shift_deg);
+        taylor_expand_scalar(a + half, half, shift_deg);
+    }
+
+    void taylor_unexpand_scalar(uint8_t* a, size_t n, size_t shift_deg) const noexcept {
+        if (n <= shift_deg) return;
+        const size_t half = n >> 1;
+        const size_t step = half / shift_deg;
+        taylor_unexpand_scalar(a, half, shift_deg);
+        taylor_unexpand_scalar(a + half, half, shift_deg);
+        if (step >= 32u) {
+            for (size_t w_beg = half; w_beg < n; w_beg += step) {
+                const size_t w_end = std::min(n, w_beg + step);
+                const size_t w_len = w_end - w_beg;
+                const size_t vec_len = w_len & ~size_t(31u);
+                if (vec_len > 0u) {
+                    gf8_xor_avx2(a + (w_beg - half + step), a + w_beg, vec_len);
+                }
+                for (size_t i = vec_len; i < w_len; ++i) {
+                    const size_t idx = w_beg + i;
+                    a[idx - half + step] = static_cast<uint8_t>(a[idx - half + step] ^ a[idx]);
+                }
+            }
+        } else {
+            for (size_t k = half; k < n; ++k) {
+                a[k - half + step] = static_cast<uint8_t>(a[k - half + step] ^ a[k]);
+            }
+        }
+    }
+
+    void m2c_scalar(uint8_t* a, size_t n) const noexcept {
+        if (n <= 2u) return;
+        if (n == 4u) { taylor_expand_scalar(a, 4u, 2u); return; }
+        if (n == 8u) {
+            taylor_expand_scalar(a, 8u, 4u);
+            m2c_scalar(a, 4u);
+            m2c_scalar(a + 4u, 4u);
+            return;
+        }
+        if (n == 16u) {
+            taylor_expand_scalar(a, 16u, 4u);
+            for (size_t j = 0; j < 4u; ++j) m2c_scalar(a + 4u * j, 4u);
+            for (size_t k = 0; k < 4u; ++k) {
+                uint8_t col[4] = { a[k], a[4u + k], a[8u + k], a[12u + k] };
+                m2c_scalar(col, 4u);
+                a[k] = col[0]; a[4u + k] = col[1]; a[8u + k] = col[2]; a[12u + k] = col[3];
+            }
+            return;
+        }
+        const size_t M = n / 16u;
+        if (M > 16u) return;
+        taylor_expand_scalar(a, n, 16u);
+        for (size_t j = 0; j < M; ++j) m2c_scalar(a + 16u * j, 16u);
+        uint8_t col[16];
+        for (size_t k = 0; k < 16u; ++k) {
+            for (size_t j = 0; j < M; ++j) col[j] = a[16u * j + k];
+            m2c_scalar(col, M);
+            for (size_t j = 0; j < M; ++j) a[16u * j + k] = col[j];
+        }
+    }
+
+    void c2m_scalar(uint8_t* a, size_t n) const noexcept {
+        if (n <= 2u) return;
+        if (n == 4u) { taylor_unexpand_scalar(a, 4u, 2u); return; }
+        if (n == 8u) {
+            c2m_scalar(a, 4u);
+            c2m_scalar(a + 4u, 4u);
+            taylor_unexpand_scalar(a, 8u, 4u);
+            return;
+        }
+        if (n == 16u) {
+            for (size_t k = 0; k < 4u; ++k) {
+                uint8_t col[4] = { a[k], a[4u + k], a[8u + k], a[12u + k] };
+                c2m_scalar(col, 4u);
+                a[k] = col[0]; a[4u + k] = col[1]; a[8u + k] = col[2]; a[12u + k] = col[3];
+            }
+            for (size_t j = 0; j < 4u; ++j) c2m_scalar(a + 4u * j, 4u);
+            taylor_unexpand_scalar(a, 16u, 4u);
+            return;
+        }
+        const size_t M = n / 16u;
+        if (M > 16u) return;
+        uint8_t col[16];
+        for (size_t k = 0; k < 16u; ++k) {
+            for (size_t j = 0; j < M; ++j) col[j] = a[16u * j + k];
+            c2m_scalar(col, M);
+            for (size_t j = 0; j < M; ++j) a[16u * j + k] = col[j];
+        }
+        for (size_t j = 0; j < M; ++j) c2m_scalar(a + 16u * j, 16u);
+        taylor_unexpand_scalar(a, n, 16u);
+    }
+
+    void lch_fft_scalar(const LchGF8Context& ctx, uint8_t* a, uint32_t shift, uint32_t size) const noexcept {
+        if (size <= 1u) return;
+        const int log_n = static_cast<int>(std::countr_zero(size));
+        for (int stage = log_n - 1; stage >= 0; --stage) {
+            const uint32_t half = 1u << stage;
+            const uint32_t step = half << 1;
+            if (half >= 32u) {
+                for (uint32_t blk = 0; blk < size; blk += step) {
+                    const uint8_t tw = ctx.tw[static_cast<size_t>(stage)][(shift + blk) >> (stage + 1)];
+                    gf8_r2_fwd_loop(a + blk, a + blk + half, half, tw, 1u, 0u, false);
+                }
+            } else {
+                for (uint32_t blk = 0; blk < size; blk += step) {
+                    const uint8_t tw = ctx.tw[static_cast<size_t>(stage)][(shift + blk) >> (stage + 1)];
+                    if (tw == 0u) {
+                        for (uint32_t i = 0; i < half; ++i) {
+                            a[blk + half + i] = static_cast<uint8_t>(a[blk + i] ^ a[blk + half + i]);
+                        }
+                    } else if (tw == 1u) {
+                        for (uint32_t i = 0; i < half; ++i) {
+                            const uint8_t lo = static_cast<uint8_t>(a[blk + i] ^ a[blk + half + i]);
+                            a[blk + half + i] = a[blk + i];
+                            a[blk + i] = lo;
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < half; ++i) {
+                            const uint8_t x = a[blk + i];
+                            const uint8_t y = a[blk + half + i];
+                            const uint8_t lo = static_cast<uint8_t>(x ^ gf256_mul(y, tw));
+                            a[blk + i] = lo;
+                            a[blk + half + i] = static_cast<uint8_t>(lo ^ y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void lch_ifft_scalar(const LchGF8Context& ctx, uint8_t* a, uint32_t shift, uint32_t size) const noexcept {
+        if (size <= 1u) return;
+        const int log_n = static_cast<int>(std::countr_zero(size));
+        for (int stage = 0; stage < log_n; ++stage) {
+            const uint32_t half = 1u << stage;
+            const uint32_t step = half << 1;
+            if (half >= 32u) {
+                for (uint32_t blk = 0; blk < size; blk += step) {
+                    const uint8_t tw = ctx.tw[static_cast<size_t>(stage)][(shift + blk) >> (stage + 1)];
+                    gf8_r2_inv_loop(a + blk, a + blk + half, half, tw, 1u, 0u, false);
+                }
+            } else {
+                for (uint32_t blk = 0; blk < size; blk += step) {
+                    const uint8_t tw = ctx.tw[static_cast<size_t>(stage)][(shift + blk) >> (stage + 1)];
+                    if (tw == 0u) {
+                        for (uint32_t i = 0; i < half; ++i) {
+                            a[blk + half + i] = static_cast<uint8_t>(a[blk + i] ^ a[blk + half + i]);
+                        }
+                    } else if (tw == 1u) {
+                        for (uint32_t i = 0; i < half; ++i) {
+                            const uint8_t lo = a[blk + i];
+                            const uint8_t hi = a[blk + half + i];
+                            a[blk + half + i] = static_cast<uint8_t>(lo ^ hi);
+                            a[blk + i] = hi;
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < half; ++i) {
+                            const uint8_t lo = a[blk + i];
+                            const uint8_t hi = a[blk + half + i];
+                            const uint8_t y = static_cast<uint8_t>(lo ^ hi);
+                            a[blk + half + i] = y;
+                            a[blk + i] = static_cast<uint8_t>(lo ^ gf256_mul(y, tw));
+                        }
+                    }
+                }
+            }
+        }
+    }
     uint32_t N = 0;
     uint32_t K = 0;
     uint32_t M = 0;
@@ -519,9 +517,9 @@ struct Regime2AVariant4BCodec::Impl {
     //   to depth-first L1d/L2-resident taylor_{expand,unexpand}_binomial_avx2!
     //   Eliminates 12-15 full-slab L3/DRAM sweeps and barriers per coset!
     // ------------------------------------------------------------------------
-    static void par_taylor_expand_coop(uint8_t* buf, size_t n_tot, size_t shift_deg,
-                                       size_t plane_bytes, uint32_t tid,
-                                       uint32_t team_size, SpinBarrier* bar) noexcept {
+    void par_taylor_expand_coop(uint8_t* buf, size_t n_tot, size_t shift_deg,
+                                size_t plane_bytes, uint32_t tid,
+                                uint32_t team_size, SpinBarrier* bar) const noexcept {
         for (size_t sz = n_tot; sz > shift_deg; sz >>= 1) {
             const size_t num_blks = n_tot / sz;
             if (num_blks >= team_size) {
@@ -550,9 +548,9 @@ struct Regime2AVariant4BCodec::Impl {
         }
     }
 
-    static void par_taylor_unexpand_coop(uint8_t* buf, size_t n_tot, size_t shift_deg,
-                                         size_t plane_bytes, uint32_t tid,
-                                         uint32_t team_size, SpinBarrier* bar) noexcept {
+    void par_taylor_unexpand_coop(uint8_t* buf, size_t n_tot, size_t shift_deg,
+                                  size_t plane_bytes, uint32_t tid,
+                                  uint32_t team_size, SpinBarrier* bar) const noexcept {
         // Largest power-of-2 leaf_sz <= n_tot such that n_tot / leaf_sz >= team_size
         size_t leaf_sz = n_tot;
         while (leaf_sz > shift_deg && (n_tot / leaf_sz) < team_size) {
@@ -803,7 +801,7 @@ struct Regime2AVariant4BCodec::Impl {
     // ------------------------------------------------------------------------
     // Fast 1-Byte Single-Coset Variant 4B Forward / Inverse (for M_2 > 1 Locator)
     // ------------------------------------------------------------------------
-    [[gnu::noinline, gnu::optimize("no-tree-vectorize")]]
+    CHEETAH_NOINLINE_NOVEC
     void scalar_a2_inverse_from_gf16(const uint16_t* vals16, uint8_t a2,
                                      uint8_t* poly_out_65536, uint8_t* sc_32768) const noexcept {
         uint8_t* A_v3b = sc_32768;
@@ -856,7 +854,7 @@ struct Regime2AVariant4BCodec::Impl {
         }
     }
 
-    [[gnu::noinline, gnu::optimize("no-tree-vectorize")]]
+    CHEETAH_NOINLINE_NOVEC
     void scalar_a2_forward_to_gf32(const uint8_t* poly_65536, uint8_t a2,
                                    uint32_t* out_gf32_16384, uint8_t* sc_131072) const noexcept {
         uint8_t* q = sc_131072;
@@ -1214,7 +1212,7 @@ struct Regime2AVariant4BCodec::Impl {
     // ------------------------------------------------------------------------
     // M_2 == 1 (N <= 16,384) Per-Tile Encode & Decode
     // ------------------------------------------------------------------------
-    [[gnu::noinline]] void encode_m1_tile_coop(const uint8_t* const* data_shards,
+    CHEETAH_NOINLINE void encode_m1_tile_coop(const uint8_t* const* data_shards,
                                                uint8_t* const* parity_shards,
                                                size_t byte_off,
                                                size_t shard_slice_bytes,
@@ -1416,7 +1414,7 @@ struct Regime2AVariant4BCodec::Impl {
         store_blk_parity(0u);
     }
 
-    [[gnu::noinline]] void decode_m1_tile_coop(uint8_t* const* shards,
+    CHEETAH_NOINLINE void decode_m1_tile_coop(uint8_t* const* shards,
                                                const uint8_t* erased_mask,
                                                const M1Locator& loc,
                                                DecodeMode mode,
@@ -1782,7 +1780,7 @@ struct Regime2AVariant4BCodec::Impl {
     // ------------------------------------------------------------------------
     // M_2 in {2, 3, 4} (N in (16384, 65536]) Per-Tile Encode & Decode!
     // ------------------------------------------------------------------------
-    [[gnu::noinline]] void encode_m2_tile_coop(const uint8_t* const* data_shards,
+    CHEETAH_NOINLINE void encode_m2_tile_coop(const uint8_t* const* data_shards,
                                                uint8_t* const* parity_shards,
                                                size_t byte_off,
                                                size_t shard_slice_bytes,
@@ -2118,7 +2116,7 @@ struct Regime2AVariant4BCodec::Impl {
     }
 
     // Exact Single-Block Coset Recovery for M2 == 1 HighRate (0 FWHT, 0 GF(2^16) muls!)
-    [[gnu::noinline]] void recover_single_blk_m1_tile_coop(uint8_t* const* shards,
+    CHEETAH_NOINLINE void recover_single_blk_m1_tile_coop(uint8_t* const* shards,
                                                            const uint8_t* erased_mask,
                                                            uint32_t target_blk,
                                                            size_t byte_off,
@@ -2246,7 +2244,7 @@ struct Regime2AVariant4BCodec::Impl {
 
     // Exact Single-Block Coset Recovery for M2 > 1 HighRate (0 M2 locator, 0 GF(2^32) muls, 100% encode speed!):
     //   Q_{target_c} = XOR_{c != target_c} (lagrange_rel[c] / lagrange_rel[target_c]) * Q_c
-    [[gnu::noinline]] void recover_single_blk_m2_tile_coop(uint8_t* const* shards,
+    CHEETAH_NOINLINE void recover_single_blk_m2_tile_coop(uint8_t* const* shards,
                                                            const uint8_t* erased_mask,
                                                            uint32_t target_c,
                                                            size_t byte_off,
@@ -2318,7 +2316,7 @@ struct Regime2AVariant4BCodec::Impl {
             });
     }
 
-    [[gnu::noinline, gnu::optimize("no-tree-vectorize")]]
+    CHEETAH_NOINLINE_NOVEC
     CodecStatus dispatch_single_blk_recover(uint8_t* const* shards,
                                             const uint8_t* erased_mask,
                                             uint32_t target_blk,
@@ -2349,7 +2347,7 @@ struct Regime2AVariant4BCodec::Impl {
             for (size_t off = 0; off < shard_bytes; off += tile_b) {
                 run_tile(off, std::min(tile_b, shard_bytes - off), base_ws, 0u, 1u, nullptr);
             }
-            if (use_nt_stores) _mm_sfence();
+            if (use_nt_stores) sfence();
         };
 
         const bool use_pool = (pool != nullptr && pool->num_threads() > 1u &&
@@ -2384,7 +2382,7 @@ struct Regime2AVariant4BCodec::Impl {
                     for (size_t off = sb; off < se; off += tile_b) {
                         run_tile(off, std::min(tile_b, se - off), my_ws, 0u, 1u, nullptr);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2410,7 +2408,7 @@ struct Regime2AVariant4BCodec::Impl {
                         run_tile(off, std::min(tile_b, se - off), ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2430,13 +2428,13 @@ struct Regime2AVariant4BCodec::Impl {
                     run_tile(off, std::min(tile_b, shard_bytes - off), base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
                 }
-                if (use_nt_stores) _mm_sfence();
+                if (use_nt_stores) sfence();
             });
         }
         return CodecStatus::Ok;
     }
 
-    [[gnu::noinline]] void decode_m2_tile_coop(uint8_t* const* shards,
+    CHEETAH_NOINLINE void decode_m2_tile_coop(uint8_t* const* shards,
                                                const M2Locator& loc,
                                                DecodeMode mode,
                                                size_t byte_off,
@@ -2656,7 +2654,7 @@ struct Regime2AVariant4BCodec::Impl {
         return std::min({total_plane, req_plane, cap});
     }
 
-    [[gnu::noinline, gnu::optimize("no-tree-vectorize")]]
+    CHEETAH_NOINLINE_NOVEC
     CodecStatus dispatch_direct_encode(const uint8_t* const* data_shards,
                                        uint8_t* const* parity_shards,
                                        size_t shard_bytes,
@@ -2687,7 +2685,7 @@ struct Regime2AVariant4BCodec::Impl {
             for (size_t off = 0; off < shard_bytes; off += tile_b) {
                 run_tile(off, std::min(tile_b, shard_bytes - off), base_ws, 0u, 1u, nullptr);
             }
-            if (use_nt_stores) _mm_sfence();
+            if (use_nt_stores) sfence();
         };
 
         const bool use_pool = (pool != nullptr && pool->num_threads() > 1u &&
@@ -2722,7 +2720,7 @@ struct Regime2AVariant4BCodec::Impl {
                     for (size_t off = sb; off < se; off += tile_b) {
                         run_tile(off, std::min(tile_b, se - off), my_ws, 0u, 1u, nullptr);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2748,7 +2746,7 @@ struct Regime2AVariant4BCodec::Impl {
                         run_tile(off, std::min(tile_b, se - off), ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2768,13 +2766,13 @@ struct Regime2AVariant4BCodec::Impl {
                     run_tile(off, std::min(tile_b, shard_bytes - off), base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
                 }
-                if (use_nt_stores) _mm_sfence();
+                if (use_nt_stores) sfence();
             });
         }
         return CodecStatus::Ok;
     }
 
-    [[gnu::noinline, gnu::optimize("no-tree-vectorize")]]
+    CHEETAH_NOINLINE_NOVEC
     CodecStatus dispatch_decode(uint8_t* const* shards,
                                 const uint8_t* erased_mask,
                                 const M1Locator& loc1,
@@ -2808,7 +2806,7 @@ struct Regime2AVariant4BCodec::Impl {
             for (size_t off = 0; off < shard_bytes; off += tile_b) {
                 run_tile(off, std::min(tile_b, shard_bytes - off), base_ws, 0u, 1u, nullptr);
             }
-            if (use_nt_stores) _mm_sfence();
+            if (use_nt_stores) sfence();
         };
 
         const bool use_pool = (pool != nullptr && pool->num_threads() > 1u &&
@@ -2843,7 +2841,7 @@ struct Regime2AVariant4BCodec::Impl {
                     for (size_t off = sb; off < se; off += tile_b) {
                         run_tile(off, std::min(tile_b, se - off), my_ws, 0u, 1u, nullptr);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2869,7 +2867,7 @@ struct Regime2AVariant4BCodec::Impl {
                         run_tile(off, std::min(tile_b, se - off), ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
                     }
-                    if (use_nt_stores) _mm_sfence();
+                    if (use_nt_stores) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2889,7 +2887,7 @@ struct Regime2AVariant4BCodec::Impl {
                     run_tile(off, std::min(tile_b, shard_bytes - off), base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
                 }
-                if (use_nt_stores) _mm_sfence();
+                if (use_nt_stores) sfence();
             });
         }
         return CodecStatus::Ok;
@@ -2912,6 +2910,7 @@ Regime2AVariant4BCodec::Regime2AVariant4BCodec(const ScheduleConfig& sc,
     cfg_.symbol_bits = 32;
 
     auto& d = *impl_;
+    d.kt = (opts.kernels != nullptr) ? opts.kernels : &r2a_default_kernels();
     d.N = cfg_.N;
     d.K = cfg_.K;
     d.M = cfg_.M;

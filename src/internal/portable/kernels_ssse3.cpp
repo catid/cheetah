@@ -1,0 +1,13 @@
+// Pure x86 SSSE3 leaf kernels (-mssse3 -mno-avx -mno-avx2 -mno-gfni -mno-bmi -mno-bmi2 -mno-popcnt).
+// ZERO STL headers -> ZERO COMDAT symbol poisoning!
+
+#include "vec_ops_ssse3.hpp"
+#include "portable_kernels_template.hpp"
+
+namespace fafft::portable {
+
+const PortableKernelTable& get_portable_kernels_ssse3() noexcept {
+    return PortableKernelImpl<Ssse3Ops>::portable_table();
+}
+
+}  // namespace fafft::portable

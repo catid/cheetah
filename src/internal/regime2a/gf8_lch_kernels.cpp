@@ -1,321 +1,47 @@
-#include "gf8_lch_kernels.hpp"
+// Strictly pure-POD AVX2 + VEX GFNI leaf kernels for Regime 2A (FAFFT Variants 3A/3B/4B).
+// ZERO STL containers/templates -> ZERO COMDAT symbol poisoning across baseline TUs!
 
-#include <algorithm>
-#include <array>
-#include <bit>
+#include "r2a_kernel_table.hpp"
+
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <immintrin.h>
-#include <mutex>
+
+#include "fafft/gf256.hpp"
+#include "fafft/gf65536_tower.hpp"
 
 namespace fafft::r2a {
 
-// ============================================================================
-// Pure-GF(2^8) Basis & LCH Context Implementation
-// ============================================================================
+namespace {
 
-bool gf256_solve_artin_schreier(uint8_t rhs, uint8_t& r0, uint8_t& r1) noexcept {
-    if (gf256_trace(rhs) != 0u) return false;
-    // Exact brute-force lookup over 128 pairs (called only in codec setup, never hot path)
-    for (uint16_t x = 0; x < 256; x += 2) {
-        const uint8_t a = static_cast<uint8_t>(x);
-        if (static_cast<uint8_t>(gf256_square(a) ^ a) == rhs) {
-            r0 = a;
-            r1 = static_cast<uint8_t>(a ^ 1u);
-            return true;
-        }
-    }
-    return false;
+inline uint32_t min_u32(uint32_t a, uint32_t b) noexcept { return (a < b) ? a : b; }
+inline uint32_t ctz_u32(uint32_t x) noexcept {
+    uint32_t k = 0;
+    if (x == 0u) return 32u;
+    while ((x & 1u) == 0u) { x >>= 1u; ++k; }
+    return k;
+}
+constexpr uint16_t gf32_lo(uint32_t x) noexcept { return static_cast<uint16_t>(x & 0xFFFFu); }
+constexpr uint16_t gf32_hi(uint32_t x) noexcept { return static_cast<uint16_t>(x >> 16); }
+
+void sfence_avx2_gfni() noexcept {
+    _mm_sfence();
 }
 
-std::array<uint8_t, 8> make_cantor_basis8(uint8_t root_bits) noexcept {
-    std::array<uint8_t, 8> v{};
-    v[0] = 0x01u;
-    for (int k = 1; k < 8; ++k) {
-        uint8_t r0 = 0, r1 = 0;
-        const bool ok = gf256_solve_artin_schreier(v[static_cast<size_t>(k - 1)], r0, r1);
-        assert(ok);
-        (void)ok;
-        v[static_cast<size_t>(k)] = ((root_bits >> (k - 1)) & 1u) ? r1 : r0;
-    }
-    return v;
-}
+void gf8_xor_avx2(uint8_t* __restrict dst, const uint8_t* __restrict src, size_t nbytes) noexcept;
+void gf8_xor_scale_acc_avx2(uint8_t* __restrict dst, const uint8_t* __restrict src,
+                            size_t nbytes, uint8_t c) noexcept;
 
-int f2_rank_u8(const uint8_t* vecs, int n) noexcept {
-    uint8_t basis[8]{};
-    int rank = 0;
-    for (int i = 0; i < n; ++i) {
-        uint8_t x = vecs[i];
-        for (int b = 7; b >= 0; --b) {
-            if (((x >> b) & 1u) == 0u) continue;
-            if (basis[b] == 0u) {
-                basis[b] = x;
-                ++rank;
-                break;
-            }
-            x = static_cast<uint8_t>(x ^ basis[b]);
-        }
-    }
-    return rank;
-}
-
-std::array<uint8_t, 8> complete_basis8(const uint8_t* partial, int r) noexcept {
-    std::array<uint8_t, 8> out{};
-    int cnt = 0;
-    for (int i = 0; i < r && cnt < 8; ++i) {
-        if (partial[i] == 0u) continue;
-        out[static_cast<size_t>(cnt)] = partial[i];
-        if (f2_rank_u8(out.data(), cnt + 1) == cnt + 1) {
-            ++cnt;
-        }
-    }
-    // Prefer canonical Cantor basis vectors first, then remaining elements 1..255.
-    for (uint8_t cand : kCanonicalCantorBasis8) {
-        if (cnt >= 8) break;
-        out[static_cast<size_t>(cnt)] = cand;
-        if (f2_rank_u8(out.data(), cnt + 1) == cnt + 1) {
-            ++cnt;
-        }
-    }
-    for (uint16_t cand = 1; cand < 256 && cnt < 8; ++cand) {
-        out[static_cast<size_t>(cnt)] = static_cast<uint8_t>(cand);
-        if (f2_rank_u8(out.data(), cnt + 1) == cnt + 1) {
-            ++cnt;
-        }
-    }
-    assert(cnt == 8);
-    return out;
-}
-
-std::array<uint8_t, 8> complete_basis8_tail_zero(const uint8_t* partial, int r, uint8_t gamma) noexcept {
-    std::array<uint8_t, 8> out{};
-    int cnt = 0;
-    for (int i = 0; i < r && cnt < 8; ++i) {
-        if (partial[i] == 0u) continue;
-        out[static_cast<size_t>(cnt)] = partial[i];
-        if (f2_rank_u8(out.data(), cnt + 1) == cnt + 1) {
-            ++cnt;
-        }
-    }
-    if (cnt >= 8 || gamma == 0u) {
-        return complete_basis8(partial, r);
-    }
-    // Check if gamma lies outside span(out[0..cnt-1])
-    std::array<uint8_t, 9> check{};
-    for (int i = 0; i < cnt; ++i) check[static_cast<size_t>(i)] = out[static_cast<size_t>(i)];
-    check[static_cast<size_t>(cnt)] = gamma;
-    if (f2_rank_u8(check.data(), cnt + 1) == cnt) {
-        return complete_basis8(partial, r);
-    }
-    // Complete out[0..6] while keeping gamma strictly outside span(out[0..6])
-    auto try_add = [&](uint8_t cand) {
-        if (cnt >= 7 || cand == 0u) return;
-        check[static_cast<size_t>(cnt)] = gamma;
-        check[static_cast<size_t>(cnt + 1)] = cand;
-        if (f2_rank_u8(check.data(), cnt + 2) == cnt + 2) {
-            out[static_cast<size_t>(cnt)] = cand;
-            check[static_cast<size_t>(cnt)] = cand;
-            ++cnt;
-        }
-    };
-    for (uint8_t cand : kCanonicalCantorBasis8) try_add(cand);
-    for (uint16_t cand = 1; cand < 256 && cnt < 7; ++cand) try_add(static_cast<uint8_t>(cand));
-    assert(cnt == 7);
-    uint8_t xsum = gamma;
-    for (int j = 0; j < 7; ++j) xsum = static_cast<uint8_t>(xsum ^ out[static_cast<size_t>(j)]);
-    out[7] = xsum;
-    assert(f2_rank_u8(out.data(), 8) == 8);
-    return out;
-}
-
-std::array<uint8_t, 7> complete_h0_basis7(const uint8_t* partial, int r) noexcept {
-    std::array<uint8_t, 7> out{};
-    int cnt = 0;
-    for (int i = 0; i < r && cnt < 7; ++i) {
-        if (partial[i] == 0u || gf256_trace(partial[i]) != 0u) continue;
-        out[static_cast<size_t>(cnt)] = partial[i];
-        if (f2_rank_u8(out.data(), cnt + 1) == cnt + 1) {
-            ++cnt;
-        }
-    }
-    for (int j = 0; j < 7 && cnt < 7; ++j) {
-        out[static_cast<size_t>(cnt)] = kCanonicalCantorBasis8[static_cast<size_t>(j)];
-        if (f2_rank_u8(out.data(), cnt + 1) == cnt + 1) {
-            ++cnt;
-        }
-    }
-    for (uint16_t cand = 1; cand < 256 && cnt < 7; ++cand) {
-        if (gf256_trace(static_cast<uint8_t>(cand)) != 0u) continue;
-        out[static_cast<size_t>(cnt)] = static_cast<uint8_t>(cand);
-        if (f2_rank_u8(out.data(), cnt + 1) == cnt + 1) {
-            ++cnt;
-        }
-    }
-    assert(cnt == 7);
-    return out;
-}
-
-void LchGF8Context::init(const uint8_t* v, int d_in, uint8_t g) noexcept {
-    assert(d_in >= 0 && d_in <= 8);
-    const int d = std::clamp(d_in, 0, 8);
-    dim = d;
-    gamma = g;
-    basis.fill(0);
-    b.fill(1);
-    b_inv.fill(1);
-    c.fill(1);
-    c_bar.fill(1);
-    s_t1.fill(0);
-    s_t2.fill(0);
-    f4_omega.fill(0);
-    sbar_gamma.fill(0);
-    for (auto& row : sbar_basis) row.fill(0);
-    for (auto& row : tw) row.fill(0);
-    points.fill(0);
-    subsp_pts.fill(0);
-
-    for (int j = 0; j < d; ++j) basis[static_cast<size_t>(j)] = v[j];
-
-    // Subspace points and affine points
-    const uint32_t n_pts = 1u << d;
-    subsp_pts[0] = 0u;
-    points[0] = g;
-    for (int bit = 0; bit < d; ++bit) {
-        const uint32_t stride = 1u << bit;
-        const uint8_t bv = basis[static_cast<size_t>(bit)];
-        for (uint32_t j = 0; j < stride; ++j) {
-            subsp_pts[stride + j] = static_cast<uint8_t>(subsp_pts[j] ^ bv);
-            points[stride + j] = static_cast<uint8_t>(points[j] ^ bv);
-        }
-    }
-
-    // Build s_j(v_k) iteratively:
-    //   s_0(x) = x
-    //   s_{j+1}(x) = s_j(x)^2 ^ b_j * s_j(x)  where b_j = s_j(v_j)
-    std::array<uint8_t, 8> cur_v = basis;
-    uint8_t cur_g = g;
-    uint8_t a_cur = 1u;  // linear coeff c_j = s_j'(0)
-    uint8_t d_cur = 0u;  // quadratic coeff of s_j(t)
-    is_cantor = true;
-
-    for (int stage = 0; stage < d; ++stage) {
-        const uint8_t bj = cur_v[static_cast<size_t>(stage)];
-        assert(bj != 0u);
-        const uint8_t bj_inv = gf256_inv(bj);
-        b[static_cast<size_t>(stage)] = bj;
-        b_inv[static_cast<size_t>(stage)] = bj_inv;
-        c[static_cast<size_t>(stage)] = a_cur;
-        c_bar[static_cast<size_t>(stage)] = gf256_mul(a_cur, bj_inv);
-        s_t1[static_cast<size_t>(stage)] = gf256_mul(a_cur, bj_inv);
-        s_t2[static_cast<size_t>(stage)] = gf256_mul(d_cur, bj_inv);
-        if (bj != 1u || a_cur != 1u) is_cantor = false;
-
-        sbar_gamma[static_cast<size_t>(stage)] = gf256_mul(cur_g, bj_inv);
-        for (int k = 0; k < d; ++k) {
-            sbar_basis[static_cast<size_t>(stage)][static_cast<size_t>(k)] =
-                gf256_mul(cur_v[static_cast<size_t>(k)], bj_inv);
-        }
-
-        // Precompute flat twiddle table for this stage: tw[stage][blk_id]
-        const uint32_t num_blks = (d > stage + 1) ? (1u << (d - stage - 1)) : 1u;
-        tw[static_cast<size_t>(stage)][0] = sbar_gamma[static_cast<size_t>(stage)];
-        for (int k = stage + 1; k < d; ++k) {
-            const uint32_t bit_pos = static_cast<uint32_t>(k - stage - 1);
-            const uint32_t stride = 1u << bit_pos;
-            const uint8_t diff = sbar_basis[static_cast<size_t>(stage)][static_cast<size_t>(k)];
-            for (uint32_t j = 0; j < stride; ++j) {
-                tw[static_cast<size_t>(stage)][stride + j] =
-                    static_cast<uint8_t>(tw[static_cast<size_t>(stage)][j] ^ diff);
-            }
-        }
-        (void)num_blks;
-
-        // Advance to stage + 1
-        const uint8_t a_next = gf256_mul(bj, a_cur);
-        const uint8_t d_next = static_cast<uint8_t>(gf256_square(a_cur) ^ gf256_mul(bj, d_cur));
-        a_cur = a_next;
-        d_cur = d_next;
-        for (int k = 0; k < d; ++k) {
-            const uint8_t x = cur_v[static_cast<size_t>(k)];
-            cur_v[static_cast<size_t>(k)] = static_cast<uint8_t>(gf256_square(x) ^ gf256_mul(bj, x));
-        }
-        cur_g = static_cast<uint8_t>(gf256_square(cur_g) ^ gf256_mul(bj, cur_g));
-    }
-    c[static_cast<size_t>(d)] = a_cur;
-
-    // Detect F_4-decoupled consecutive pairs (stage, stage + 1)
-    for (int stage = 0; stage + 1 < d; ++stage) {
-        const uint8_t om = sbar_basis[static_cast<size_t>(stage)][static_cast<size_t>(stage + 1)];
-        if (gf256_is_f4_primitive(om)) {
-            f4_omega[static_cast<size_t>(stage)] = om;
-        }
-    }
-
-    // Precompute Taylor expansion Xbar_q(t) mod t^4 for q = 0..n_pts-1
-    for (uint32_t q = 0; q < 256u; ++q) {
-        top_taylor[q] = {0, 0, 0, 0};
-    }
-    for (uint32_t q = 0; q < n_pts; ++q) {
-        std::array<uint8_t, 4> poly = {1u, 0u, 0u, 0u};
-        for (int k = 0; k < d; ++k) {
-            if (((q >> k) & 1u) == 0u) continue;
-            const uint8_t l1 = s_t1[static_cast<size_t>(k)];
-            const uint8_t l2 = s_t2[static_cast<size_t>(k)];
-            const uint8_t p0 = poly[0], p1 = poly[1], p2 = poly[2];
-            poly[0] = 0u;
-            poly[1] = gf256_mul(l1, p0);
-            poly[2] = static_cast<uint8_t>(gf256_mul(l1, p1) ^ gf256_mul(l2, p0));
-            poly[3] = static_cast<uint8_t>(gf256_mul(l1, p2) ^ gf256_mul(l2, p1));
-        }
-        top_taylor[q] = poly;
-    }
-}
-
-uint8_t LchGF8Context::eval_s(int stage, uint8_t x) const noexcept {
-    uint8_t val = x;
-    for (int j = 0; j < stage; ++j) {
-        val = static_cast<uint8_t>(gf256_square(val) ^ gf256_mul(b[static_cast<size_t>(j)], val));
-    }
-    return val;
-}
-
-uint8_t LchGF8Context::eval_s_bar(int stage, uint8_t x) const noexcept {
-    return gf256_mul(eval_s(stage, x), b_inv[static_cast<size_t>(stage)]);
-}
-
-uint8_t LchGF8Context::normalizer_p(uint32_t idx) const noexcept {
-    uint8_t res = 1u;
-    for (int j = 0; j < dim; ++j) {
-        if ((idx >> j) & 1u) {
-            res = gf256_mul(res, b[static_cast<size_t>(j)]);
-        }
-    }
-    return res;
-}
-
-LchKernelOpts make_kernel_opts(const ScheduleConfig& sc, uint8_t fusion_depth,
-                               bool use_nt_stores) noexcept {
-    LchKernelOpts opts{};
-    opts.num_stage_radices = static_cast<uint8_t>(std::min<uint8_t>(sc.num_stages, 16u));
-    for (uint8_t i = 0; i < opts.num_stage_radices; ++i) {
-        opts.stage_radices[i] = sc.stage_radices[i];
-    }
-    opts.unroll_factor = (sc.unroll_factor == 1u || sc.unroll_factor == 4u) ? sc.unroll_factor : 2u;
-    opts.prefetch_distance = sc.prefetch_distance;
-    opts.fusion_depth = std::clamp<uint8_t>(fusion_depth, 1u, 8u);
-    opts.use_nt_stores = use_nt_stores;
-    return opts;
-}
-
-// ============================================================================
 // Spill-Free Pure-GF(2^8) AVX2+GFNI Butterfly Primitives
-// Every hot loop uses [[gnu::noinline]] + strict <= 16 YMM registers!
+// Every hot loop uses CHEETAH_NOINLINE + strict <= 16 YMM registers!
 // ============================================================================
 
 namespace {
 
 template <bool NtStore>
-__attribute__((always_inline)) inline void store_256(uint8_t* ptr, __m256i v) noexcept {
+CHEETAH_FORCE_INLINE void store_256(uint8_t* ptr, __m256i v) noexcept {
     if constexpr (NtStore) {
         if ((reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u) {
             _mm256_stream_si256(reinterpret_cast<__m256i*>(ptr), v);
@@ -326,7 +52,7 @@ __attribute__((always_inline)) inline void store_256(uint8_t* ptr, __m256i v) no
 }
 
 template <bool NtStore>
-[[gnu::noinline]] void gf8_r2_fwd_w0(uint8_t* __restrict lo, uint8_t* __restrict hi,
+CHEETAH_NOINLINE void gf8_r2_fwd_w0(uint8_t* __restrict lo, uint8_t* __restrict hi,
                                      size_t nbytes, size_t pf_bytes) noexcept {
     size_t off = 0;
     for (; off + 128u <= nbytes; off += 128u) {
@@ -355,7 +81,7 @@ template <bool NtStore>
 }
 
 template <bool NtStore>
-[[gnu::noinline]] void gf8_r2_fwd_w1(uint8_t* __restrict lo, uint8_t* __restrict hi,
+CHEETAH_NOINLINE void gf8_r2_fwd_w1(uint8_t* __restrict lo, uint8_t* __restrict hi,
                                      size_t nbytes, size_t pf_bytes) noexcept {
     size_t off = 0;
     for (; off + 128u <= nbytes; off += 128u) {
@@ -389,7 +115,7 @@ template <bool NtStore>
 }
 
 template <bool NtStore>
-[[gnu::noinline]] void gf8_r2_inv_w1(uint8_t* __restrict lo, uint8_t* __restrict hi,
+CHEETAH_NOINLINE void gf8_r2_inv_w1(uint8_t* __restrict lo, uint8_t* __restrict hi,
                                      size_t nbytes, size_t pf_bytes) noexcept {
     size_t off = 0;
     for (; off + 128u <= nbytes; off += 128u) {
@@ -423,7 +149,7 @@ template <bool NtStore>
 }
 
 template <int Unroll, bool NtStore>
-[[gnu::noinline]] void gf8_r2_fwd_gen(uint8_t* __restrict lo, uint8_t* __restrict hi,
+CHEETAH_NOINLINE void gf8_r2_fwd_gen(uint8_t* __restrict lo, uint8_t* __restrict hi,
                                       size_t nbytes, uint8_t tw, size_t pf_bytes) noexcept {
     const __m256i vw = gf256_broadcast_u8(tw);
     size_t off = 0;
@@ -489,7 +215,7 @@ template <int Unroll, bool NtStore>
 }
 
 template <int Unroll, bool NtStore>
-[[gnu::noinline]] void gf8_r2_inv_gen(uint8_t* __restrict lo, uint8_t* __restrict hi,
+CHEETAH_NOINLINE void gf8_r2_inv_gen(uint8_t* __restrict lo, uint8_t* __restrict hi,
                                       size_t nbytes, uint8_t tw, size_t pf_bytes) noexcept {
     const __m256i vw = gf256_broadcast_u8(tw);
     size_t off = 0;
@@ -547,13 +273,13 @@ template <int Unroll, bool NtStore>
     }
 }
 
-__attribute__((always_inline)) inline void gf8_bfly_fwd_reg(__m256i& a, __m256i& b,
+CHEETAH_FORCE_INLINE void gf8_bfly_fwd_reg(__m256i& a, __m256i& b,
                                                             __m256i vw) noexcept {
     a = _mm256_xor_si256(a, _mm256_gf2p8mul_epi8(b, vw));
     b = _mm256_xor_si256(a, b);
 }
 
-__attribute__((always_inline)) inline void gf8_bfly_inv_reg(__m256i& a, __m256i& b,
+CHEETAH_FORCE_INLINE void gf8_bfly_inv_reg(__m256i& a, __m256i& b,
                                                             __m256i vw) noexcept {
     b = _mm256_xor_si256(a, b);
     a = _mm256_xor_si256(a, _mm256_gf2p8mul_epi8(b, vw));
@@ -612,7 +338,7 @@ void gf8_r2_inv_loop(uint8_t* __restrict lo, uint8_t* __restrict hi, size_t nbyt
 }
 
 // 2x-unrolled Standard Cantor Radix-4: 8 data + 3 twiddles + 2 temps = 13 YMM (0 spills!)
-[[gnu::noinline]] void gf8_r4_cantor_fwd_loop(uint8_t* base, size_t stride, size_t nbytes,
+CHEETAH_NOINLINE void gf8_r4_cantor_fwd_loop(uint8_t* base, size_t stride, size_t nbytes,
                                               uint8_t w_hi, uint8_t w0, uint8_t w1,
                                               uint8_t prefetch_dist) noexcept {
     uint8_t* p0 = base;
@@ -677,7 +403,7 @@ void gf8_r2_inv_loop(uint8_t* __restrict lo, uint8_t* __restrict hi, size_t nbyt
     }
 }
 
-[[gnu::noinline]] void gf8_r4_cantor_inv_loop(uint8_t* base, size_t stride, size_t nbytes,
+CHEETAH_NOINLINE void gf8_r4_cantor_inv_loop(uint8_t* base, size_t stride, size_t nbytes,
                                               uint8_t w_hi, uint8_t w0, uint8_t w1,
                                               uint8_t prefetch_dist) noexcept {
     uint8_t* p0 = base;
@@ -744,7 +470,7 @@ void gf8_r2_inv_loop(uint8_t* __restrict lo, uint8_t* __restrict hi, size_t nbyt
 namespace {
 
 template <int MuMode>  // 0: mu0==0 (1 mul), 1: mu0==1 (1 mul), 2: general
-[[gnu::noinline]] void gf8_r4_f4_fwd_impl(uint8_t* base, size_t stride, size_t nbytes,
+CHEETAH_NOINLINE void gf8_r4_f4_fwd_impl(uint8_t* base, size_t stride, size_t nbytes,
                                           uint8_t mu0, uint8_t omega,
                                           size_t pf) noexcept {
     uint8_t* p0 = base;
@@ -845,7 +571,7 @@ template <int MuMode>  // 0: mu0==0 (1 mul), 1: mu0==1 (1 mul), 2: general
 }
 
 template <int MuMode>
-[[gnu::noinline]] void gf8_r4_f4_inv_impl(uint8_t* base, size_t stride, size_t nbytes,
+CHEETAH_NOINLINE void gf8_r4_f4_inv_impl(uint8_t* base, size_t stride, size_t nbytes,
                                           uint8_t mu0, uint8_t omega,
                                           size_t pf) noexcept {
     uint8_t* p0 = base;
@@ -972,7 +698,7 @@ void gf8_r4_decoupled_f4_inv_loop(uint8_t* base, size_t stride, size_t nbytes,
 }
 
 // Spill-Free Pure-GF(2^8) Radix-8 (Option B: peak 12 YMM, 4 spare regs, 0 spills!)
-[[gnu::noinline]] void gf8_r8_fwd_loop(uint8_t* base, size_t stride, size_t nbytes,
+CHEETAH_NOINLINE void gf8_r8_fwd_loop(uint8_t* base, size_t stride, size_t nbytes,
                                        uint8_t w2, uint8_t w1_0, uint8_t w1_1,
                                        uint8_t w0_0, uint8_t w0_1, uint8_t w0_2,
                                        uint8_t w0_3) noexcept {
@@ -1037,7 +763,7 @@ void gf8_r4_decoupled_f4_inv_loop(uint8_t* base, size_t stride, size_t nbytes,
     }
 }
 
-[[gnu::noinline]] void gf8_r8_inv_loop(uint8_t* base, size_t stride, size_t nbytes,
+CHEETAH_NOINLINE void gf8_r8_inv_loop(uint8_t* base, size_t stride, size_t nbytes,
                                        uint8_t w2, uint8_t w1_0, uint8_t w1_1,
                                        uint8_t w0_0, uint8_t w0_1, uint8_t w0_2,
                                        uint8_t w0_3) noexcept {
@@ -1120,7 +846,7 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
     auto run_stage_r2 = [&](int stage) {
         const uint32_t half = 1u << stage;
         const uint32_t step = half << 1;
-        const uint32_t active_i = std::min(half, input_limit);
+        const uint32_t active_i = min_u32(half, input_limit);
         for (uint32_t blk = 0; blk < output_limit; blk += step) {
             const uint8_t tw = ctx.tw[static_cast<size_t>(stage)][(shift + blk) >> (stage + 1)];
             const bool need_hi = (blk + half < output_limit);
@@ -1151,8 +877,8 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
         // Peel top pruned stage, then recurse so unpruned subtrees unlock fused Radix-8 / Radix-4!
         run_stage_r2(log_size - 1);
         const uint32_t half = size >> 1;
-        const uint32_t child_in = std::min(input_limit, half);
-        const uint32_t out_lo = std::min(output_limit, half);
+        const uint32_t child_in = min_u32(input_limit, half);
+        const uint32_t out_lo = min_u32(output_limit, half);
         if (out_lo > 0u) {
             gf8_lch_fft_rec(ctx, slab, stride, nbytes, shift, log_size - 1, opts, child_in, out_lo);
         }
@@ -1167,8 +893,8 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
     if (log_size > static_cast<int>(opts.fusion_depth) &&
         static_cast<size_t>(size) * stride > 32768u) {
         // Peel top 1, 2, or 3 stages cleanly, then recurse on sub-blocks!
-        const StageRadix rad = desired_radix_for_stage(opts, log_size - 1, log_size);
-        if (rad == StageRadix::Radix8 && log_size >= 3) {
+        const uint8_t rad = desired_radix_u8(opts, log_size - 1, log_size);
+        if (rad == kR2ARadix8 && log_size >= 3) {
             const int s0 = log_size - 3;
             const uint32_t sub = 1u << s0;
             const uint8_t w2 = ctx.tw[static_cast<size_t>(s0 + 2)][shift >> (s0 + 3)];
@@ -1189,8 +915,8 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
             }
             return;
         }
-        if ((rad == StageRadix::Radix4_Cantor || rad == StageRadix::Radix4_DecoupledF4) &&
-            log_size >= 2 && !should_peel_r2_for_f4(ctx, rad, log_size - 1)) {
+        if ((rad == kR2ARadix4_Cantor || rad == kR2ARadix4_DecoupledF4) &&
+            log_size >= 2 && !should_peel_r2_for_f4_u8(ctx, rad, log_size - 1)) {
             const int s0 = log_size - 2;
             const uint32_t sub = 1u << s0;
             const size_t sub_stride = static_cast<size_t>(sub) * stride;
@@ -1199,7 +925,7 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
             const uint8_t w1 = ctx.tw[static_cast<size_t>(s0)][(shift + (2u << s0)) >> (s0 + 1)];
             const uint8_t om = ctx.f4_omega[static_cast<size_t>(s0)];
             for (uint32_t i = 0; i < sub; ++i) {
-                if (rad == StageRadix::Radix4_DecoupledF4 && om != 0u) {
+                if (rad == kR2ARadix4_DecoupledF4 && om != 0u) {
                     gf8_r4_decoupled_f4_fwd_loop(slab + static_cast<size_t>(i) * stride, sub_stride,
                                                  nbytes, w0, om, opts.prefetch_distance);
                 } else {
@@ -1224,8 +950,8 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
     // L1d-resident bottom stages: march down from log_size - 1 to 0 using Radix-8 / Radix-4 / Radix-2
     int s = log_size - 1;
     while (s >= 0) {
-        const StageRadix rad = desired_radix_for_stage(opts, s, s + 1);
-        if (rad == StageRadix::Radix8 && s >= 2) {
+        const uint8_t rad = desired_radix_u8(opts, s, s + 1);
+        if (rad == kR2ARadix8 && s >= 2) {
             const int s0 = s - 2;
             const uint32_t sub = 1u << s0;
             const uint32_t step = sub << 3;
@@ -1245,8 +971,8 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
                 }
             }
             s -= 3;
-        } else if ((rad == StageRadix::Radix4_Cantor || rad == StageRadix::Radix4_DecoupledF4) &&
-                   s >= 1 && !should_peel_r2_for_f4(ctx, rad, s)) {
+        } else if ((rad == kR2ARadix4_Cantor || rad == kR2ARadix4_DecoupledF4) &&
+                   s >= 1 && !should_peel_r2_for_f4_u8(ctx, rad, s)) {
             const int s0 = s - 1;
             const uint32_t sub = 1u << s0;
             const uint32_t step = sub << 2;
@@ -1258,7 +984,7 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
                 const uint8_t w0 = ctx.tw[static_cast<size_t>(s0)][bsh >> (s0 + 1)];
                 const uint8_t w1 = ctx.tw[static_cast<size_t>(s0)][(bsh + (2u << s0)) >> (s0 + 1)];
                 for (uint32_t i = 0; i < sub; ++i) {
-                    if (rad == StageRadix::Radix4_DecoupledF4 && om != 0u) {
+                    if (rad == kR2ARadix4_DecoupledF4 && om != 0u) {
                         gf8_r4_decoupled_f4_fwd_loop(slab + static_cast<size_t>(blk + i) * stride,
                                                      sub_stride, nbytes, w0, om, opts.prefetch_distance);
                     } else {
@@ -1276,7 +1002,7 @@ void gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, siz
 }
 
 // Zero-hi inverse stage: given hi_in == 0, hi_out = lo_in, lo_out = (1 ^ tw) * lo_in.
-[[gnu::noinline]] void gf8_r2_inv_zero_hi_loop(uint8_t* __restrict lo,
+CHEETAH_NOINLINE void gf8_r2_inv_zero_hi_loop(uint8_t* __restrict lo,
                                                uint8_t* __restrict hi,
                                                size_t nbytes,
                                                uint8_t tw) noexcept {
@@ -1347,8 +1073,8 @@ void gf8_lch_ifft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, si
 
     if (log_size > static_cast<int>(opts.fusion_depth) &&
         static_cast<size_t>(size) * stride > 32768u) {
-        const StageRadix rad = desired_radix_for_stage(opts, log_size - 1, log_size);
-        if (rad == StageRadix::Radix8 && log_size >= 3) {
+        const uint8_t rad = desired_radix_u8(opts, log_size - 1, log_size);
+        if (rad == kR2ARadix8 && log_size >= 3) {
             const int s0 = log_size - 3;
             const uint32_t sub = 1u << s0;
             const size_t sub_stride = static_cast<size_t>(sub) * stride;
@@ -1369,8 +1095,8 @@ void gf8_lch_ifft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, si
             }
             return;
         }
-        if ((rad == StageRadix::Radix4_Cantor || rad == StageRadix::Radix4_DecoupledF4) &&
-            log_size >= 2 && !should_peel_r2_for_f4(ctx, rad, log_size - 1)) {
+        if ((rad == kR2ARadix4_Cantor || rad == kR2ARadix4_DecoupledF4) &&
+            log_size >= 2 && !should_peel_r2_for_f4_u8(ctx, rad, log_size - 1)) {
             const int s0 = log_size - 2;
             const uint32_t sub = 1u << s0;
             const size_t sub_stride = static_cast<size_t>(sub) * stride;
@@ -1383,7 +1109,7 @@ void gf8_lch_ifft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, si
             const uint8_t w1 = ctx.tw[static_cast<size_t>(s0)][(shift + (2u << s0)) >> (s0 + 1)];
             const uint8_t om = ctx.f4_omega[static_cast<size_t>(s0)];
             for (uint32_t i = 0; i < sub; ++i) {
-                if (rad == StageRadix::Radix4_DecoupledF4 && om != 0u) {
+                if (rad == kR2ARadix4_DecoupledF4 && om != 0u) {
                     gf8_r4_decoupled_f4_inv_loop(slab + static_cast<size_t>(i) * stride, sub_stride,
                                                  nbytes, w0, om, opts.prefetch_distance);
                 } else {
@@ -1402,27 +1128,27 @@ void gf8_lch_ifft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, si
     }
 
     // Bottom-up inverse stages: plan forward groups, then execute in exact reverse order!
-    struct Group { int s0; int width; StageRadix rad; };
+    struct Group { int s0; int width; uint8_t rad; };
     Group groups[8];
     int ng = 0;
     int s = log_size - 1;
     while (s >= 0) {
-        const StageRadix rad = desired_radix_for_stage(opts, s, s + 1);
-        if (rad == StageRadix::Radix8 && s >= 2) {
-            groups[ng++] = {s - 2, 3, StageRadix::Radix8};
+        const uint8_t rad = desired_radix_u8(opts, s, s + 1);
+        if (rad == kR2ARadix8 && s >= 2) {
+            groups[ng++] = {s - 2, 3, kR2ARadix8};
             s -= 3;
-        } else if ((rad == StageRadix::Radix4_Cantor || rad == StageRadix::Radix4_DecoupledF4) &&
-                   s >= 1 && !should_peel_r2_for_f4(ctx, rad, s)) {
+        } else if ((rad == kR2ARadix4_Cantor || rad == kR2ARadix4_DecoupledF4) &&
+                   s >= 1 && !should_peel_r2_for_f4_u8(ctx, rad, s)) {
             groups[ng++] = {s - 1, 2, rad};
             s -= 2;
         } else {
-            groups[ng++] = {s, 1, StageRadix::Radix2};
+            groups[ng++] = {s, 1, kR2ARadix2};
             s -= 1;
         }
     }
     for (int g = ng - 1; g >= 0; --g) {
         const int s0 = groups[g].s0;
-        const StageRadix rad = groups[g].rad;
+        const uint8_t rad = groups[g].rad;
         if (groups[g].width == 3) {
             const uint32_t sub = 1u << s0;
             const uint32_t step = sub << 3;
@@ -1452,7 +1178,7 @@ void gf8_lch_ifft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride, si
                 const uint8_t w0 = ctx.tw[static_cast<size_t>(s0)][bsh >> (s0 + 1)];
                 const uint8_t w1 = ctx.tw[static_cast<size_t>(s0)][(bsh + (2u << s0)) >> (s0 + 1)];
                 for (uint32_t i = 0; i < sub; ++i) {
-                    if (rad == StageRadix::Radix4_DecoupledF4 && om != 0u) {
+                    if (rad == kR2ARadix4_DecoupledF4 && om != 0u) {
                         gf8_r4_decoupled_f4_inv_loop(slab + static_cast<size_t>(blk + i) * stride,
                                                      sub_stride, nbytes, w0, om, opts.prefetch_distance);
                     } else {
@@ -1473,7 +1199,7 @@ void gf8_lch_fft_slab(const LchGF8Context& ctx, uint8_t* slab, size_t stride, si
                       uint32_t shift, uint32_t size, const LchKernelOpts& opts,
                       uint32_t input_limit, uint32_t output_limit) noexcept {
     if (size <= 1u || nbytes == 0u) return;
-    const int log_size = static_cast<int>(std::countr_zero(size));
+    const int log_size = static_cast<int>(ctz_u32(size));
     gf8_lch_fft_rec(ctx, slab, stride, nbytes, shift, log_size, opts, input_limit, output_limit);
 }
 
@@ -1481,13 +1207,13 @@ void gf8_lch_ifft_slab(const LchGF8Context& ctx, uint8_t* slab, size_t stride, s
                        uint32_t shift, uint32_t size, const LchKernelOpts& opts,
                        uint32_t input_limit) noexcept {
     if (size <= 1u || nbytes == 0u) return;
-    const int log_size = static_cast<int>(std::countr_zero(size));
+    const int log_size = static_cast<int>(ctz_u32(size));
     gf8_lch_ifft_rec(ctx, slab, stride, nbytes, shift, log_size, opts, input_limit);
 }
 
 namespace {
 
-[[gnu::noinline]] void gf8_xor_multi_row_avx2(uint8_t* __restrict dst,
+CHEETAH_NOINLINE void gf8_xor_multi_row_avx2(uint8_t* __restrict dst,
                                               const uint8_t* const* __restrict srcs,
                                               uint32_t cnt,
                                               size_t nbytes) noexcept {
@@ -1511,7 +1237,7 @@ namespace {
     }
 }
 
-[[gnu::noinline]] void gf8_mac_multi_row_avx2(uint8_t* __restrict dst,
+CHEETAH_NOINLINE void gf8_mac_multi_row_avx2(uint8_t* __restrict dst,
                                               const uint8_t* const* __restrict srcs,
                                               const uint8_t* __restrict coefs,
                                               uint32_t cnt,
@@ -1557,7 +1283,7 @@ void gf8_lch_formal_deriv_slab(const LchGF8Context& ctx, uint8_t* __restrict dst
                                const uint8_t* __restrict src, size_t stride, size_t nbytes,
                                uint32_t size, const uint8_t* __restrict extra_xor_src) noexcept {
     if (size == 0u || nbytes == 0u) return;
-    const int log_size = static_cast<int>(std::countr_zero(size));
+    const int log_size = static_cast<int>(ctz_u32(size));
     bool all_unit = true;
     for (int j = 0; j < log_size; ++j) {
         const uint8_t cb = ctx.c_bar[static_cast<size_t>(j)];
@@ -1627,7 +1353,7 @@ namespace {
 
 // Register-resident 16-entry Monomial -> Cantor (ALL 16 rows in ymm0..ymm15, 32 vpxor, 0 spills!)
 // Matches exact schedule of monomial_to_cantor_gf256(a, 16) in prototypes/frobenius_ars.py!
-[[gnu::noinline]] void m2c_16_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
+CHEETAH_NOINLINE void m2c_16_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
     for (size_t off = 0; off + 32u <= nbytes; off += 32u) {
         __m256i r0  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 0u  * elem_stride + off));
         __m256i r1  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 1u  * elem_stride + off));
@@ -1697,7 +1423,7 @@ namespace {
     }
 }
 
-[[gnu::noinline]] void c2m_16_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
+CHEETAH_NOINLINE void c2m_16_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
     for (size_t off = 0; off + 32u <= nbytes; off += 32u) {
         __m256i r0  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 0u  * elem_stride + off));
         __m256i r1  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 1u  * elem_stride + off));
@@ -1766,7 +1492,7 @@ namespace {
     }
 }
 
-[[gnu::noinline]] void m2c_8_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
+CHEETAH_NOINLINE void m2c_8_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
     for (size_t off = 0; off + 32u <= nbytes; off += 32u) {
         __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 0u * elem_stride + off));
         __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 1u * elem_stride + off));
@@ -1795,7 +1521,7 @@ namespace {
     }
 }
 
-[[gnu::noinline]] void c2m_8_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
+CHEETAH_NOINLINE void c2m_8_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
     for (size_t off = 0; off + 32u <= nbytes; off += 32u) {
         __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 0u * elem_stride + off));
         __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 1u * elem_stride + off));
@@ -1822,7 +1548,7 @@ namespace {
     }
 }
 
-[[gnu::noinline]] void m2c_4_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
+CHEETAH_NOINLINE void m2c_4_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
     for (size_t off = 0; off + 32u <= nbytes; off += 32u) {
         __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 1u * elem_stride + off));
         __m256i r2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 2u * elem_stride + off));
@@ -1834,7 +1560,7 @@ namespace {
     }
 }
 
-[[gnu::noinline]] void c2m_4_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
+CHEETAH_NOINLINE void c2m_4_reg_avx2(uint8_t* base, size_t elem_stride, size_t nbytes) noexcept {
     for (size_t off = 0; off + 32u <= nbytes; off += 32u) {
         __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 1u * elem_stride + off));
         __m256i r2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 2u * elem_stride + off));
@@ -1890,7 +1616,7 @@ void cantor_to_monomial_gf256_avx2(uint8_t* slab, size_t stride, size_t nbytes, 
 // Vector Scaling, XOR, Rem<->Point, Fold/Unfold, Planar GF(2^16) & GF(2^32) Ops
 // ============================================================================
 
-[[gnu::noinline]] void gf8_xor_avx2(uint8_t* __restrict dst, const uint8_t* __restrict src,
+CHEETAH_NOINLINE void gf8_xor_avx2(uint8_t* __restrict dst, const uint8_t* __restrict src,
                                     size_t nbytes) noexcept {
     size_t off = 0;
     for (; off + 128u <= nbytes; off += 128u) {
@@ -1914,7 +1640,7 @@ void cantor_to_monomial_gf256_avx2(uint8_t* slab, size_t stride, size_t nbytes, 
     }
 }
 
-[[gnu::noinline]] void gf8_scale_avx2(uint8_t* dst, const uint8_t* src,
+CHEETAH_NOINLINE void gf8_scale_avx2(uint8_t* dst, const uint8_t* src,
                                       size_t nbytes, uint8_t c) noexcept {
     if (c == 0u) { std::memset(dst, 0, nbytes); return; }
     if (c == 1u) { if (dst != src) std::memcpy(dst, src, nbytes); return; }
@@ -1936,7 +1662,7 @@ void cantor_to_monomial_gf256_avx2(uint8_t* slab, size_t stride, size_t nbytes, 
     }
 }
 
-[[gnu::noinline]] void gf8_xor_scale_acc_avx2(uint8_t* __restrict dst, const uint8_t* __restrict src,
+CHEETAH_NOINLINE void gf8_xor_scale_acc_avx2(uint8_t* __restrict dst, const uint8_t* __restrict src,
                                               size_t nbytes, uint8_t c) noexcept {
     if (c == 0u) return;
     if (c == 1u) { gf8_xor_avx2(dst, src, nbytes); return; }
@@ -1974,7 +1700,7 @@ void v3b_rem_point_toggle_avx2(uint8_t* __restrict lo, const uint8_t* __restrict
 }
 
 // 4x-unrolled 1-mul Frobenius fold/unfold (13 YMM, 0 spills!)
-[[gnu::noinline]] void frob_fold_1mul_avx2(uint8_t* __restrict out_lo, uint8_t* __restrict out_hi,
+CHEETAH_NOINLINE void frob_fold_1mul_avx2(uint8_t* __restrict out_lo, uint8_t* __restrict out_hi,
                                            const uint8_t* __restrict in_a,
                                            const uint8_t* __restrict in_b,
                                            size_t nbytes, uint8_t m0) noexcept {
@@ -2058,7 +1784,7 @@ void frob_unfold_1mul_avx2(uint8_t* __restrict out_a, uint8_t* __restrict out_b,
 namespace {
 
 template <TwiddleKind Kind>
-[[gnu::noinline]] void tower_mul_planar_kind(uint8_t* dst_lo, uint8_t* dst_hi,
+CHEETAH_NOINLINE void tower_mul_planar_kind(uint8_t* dst_lo, uint8_t* dst_hi,
                                              const uint8_t* src_lo,
                                              const uint8_t* src_hi,
                                              size_t nbytes, const TowerTwiddle& tw) noexcept {
@@ -2077,7 +1803,7 @@ template <TwiddleKind Kind>
 }
 
 template <TwiddleKind Kind>
-[[gnu::noinline]] void tower_bfly_fwd_kind(uint8_t* __restrict x_lo, uint8_t* __restrict x_hi,
+CHEETAH_NOINLINE void tower_bfly_fwd_kind(uint8_t* __restrict x_lo, uint8_t* __restrict x_hi,
                                            uint8_t* __restrict y_lo, uint8_t* __restrict y_hi,
                                            size_t nbytes, const TowerTwiddle& tw) noexcept {
     const __m256i vk0 = gf256_broadcast_u8(tw.k0);
@@ -2101,7 +1827,7 @@ template <TwiddleKind Kind>
 }
 
 template <TwiddleKind Kind>
-[[gnu::noinline]] void tower_bfly_inv_kind(uint8_t* __restrict x_lo, uint8_t* __restrict x_hi,
+CHEETAH_NOINLINE void tower_bfly_inv_kind(uint8_t* __restrict x_lo, uint8_t* __restrict x_hi,
                                            uint8_t* __restrict y_lo, uint8_t* __restrict y_hi,
                                            size_t nbytes, const TowerTwiddle& tw) noexcept {
     const __m256i vk0 = gf256_broadcast_u8(tw.k0);
@@ -2262,7 +1988,7 @@ void tower_butterfly_inv_planar_avx2(uint8_t* __restrict x_lo, uint8_t* __restri
 // Planar <-> Interleaved Wire Conversions (GF(2^16) 64B & GF(2^32) 128B/64B)
 // ============================================================================
 
-[[gnu::noinline]] void load_shard_gf16_planar_avx2(uint8_t* __restrict dst_lo,
+CHEETAH_NOINLINE void load_shard_gf16_planar_avx2(uint8_t* __restrict dst_lo,
                                                    uint8_t* __restrict dst_hi,
                                                    const uint8_t* __restrict src,
                                                    size_t nbytes_plane,
@@ -2289,7 +2015,7 @@ void tower_butterfly_inv_planar_avx2(uint8_t* __restrict x_lo, uint8_t* __restri
 namespace {
 
 template <bool NtStore>
-[[gnu::noinline]] void store_shard_gf16_impl(uint8_t* __restrict dst,
+CHEETAH_NOINLINE void store_shard_gf16_impl(uint8_t* __restrict dst,
                                              const uint8_t* __restrict src_lo,
                                              const uint8_t* __restrict src_hi,
                                              size_t nbytes_plane,
@@ -2315,7 +2041,7 @@ template <bool NtStore>
     }
 }
 
-[[gnu::noinline]] void load_gf32_interleaved_128B_loop(uint8_t* __restrict p0,
+CHEETAH_NOINLINE void load_gf32_interleaved_128B_loop(uint8_t* __restrict p0,
                                                        uint8_t* __restrict p1,
                                                        uint8_t* __restrict p2,
                                                        uint8_t* __restrict p3,
@@ -2351,7 +2077,7 @@ template <bool NtStore>
 }
 
 template <bool NtStore>
-[[gnu::noinline]] void store_gf32_interleaved_128B_loop(uint8_t* __restrict dst,
+CHEETAH_NOINLINE void store_gf32_interleaved_128B_loop(uint8_t* __restrict dst,
                                                         const uint8_t* __restrict p0,
                                                         const uint8_t* __restrict p1,
                                                         const uint8_t* __restrict p2,
@@ -2379,7 +2105,7 @@ template <bool NtStore>
     }
 }
 
-[[gnu::noinline]] void load_gf32_planar_128B_loop(uint8_t* __restrict p0,
+CHEETAH_NOINLINE void load_gf32_planar_128B_loop(uint8_t* __restrict p0,
                                                   uint8_t* __restrict p1,
                                                   uint8_t* __restrict p2,
                                                   uint8_t* __restrict p3,
@@ -2400,7 +2126,7 @@ template <bool NtStore>
 }
 
 template <bool NtStore>
-[[gnu::noinline]] void store_gf32_planar_128B_loop(uint8_t* __restrict dst,
+CHEETAH_NOINLINE void store_gf32_planar_128B_loop(uint8_t* __restrict dst,
                                                    const uint8_t* __restrict p0,
                                                    const uint8_t* __restrict p1,
                                                    const uint8_t* __restrict p2,
@@ -2500,7 +2226,7 @@ void store_shard_gf32_planar_avx2(uint8_t* __restrict dst,
 // Planar GF(2^32) Constant Multiply & Variant 4B Leaf Conversion (0 Spills!)
 // ============================================================================
 
-[[gnu::noinline]] void gf32_mul_planar_const_avx2(uint8_t* d0, uint8_t* d1,
+CHEETAH_NOINLINE void gf32_mul_planar_const_avx2(uint8_t* d0, uint8_t* d1,
                                                   uint8_t* d2, uint8_t* d3,
                                                   const uint8_t* s0,
                                                   const uint8_t* s1,
@@ -2564,7 +2290,7 @@ void store_shard_gf32_planar_avx2(uint8_t* __restrict dst,
     }
 }
 
-[[gnu::noinline]] void v4b_rem_to_point_avx2(uint8_t* __restrict p0, uint8_t* __restrict p1,
+CHEETAH_NOINLINE void v4b_rem_to_point_avx2(uint8_t* __restrict p0, uint8_t* __restrict p1,
                                              uint8_t* __restrict p2, uint8_t* __restrict p3,
                                              size_t nbytes_plane, uint8_t y0_star,
                                              const TowerTwiddle& tw_a01) noexcept {
@@ -2589,7 +2315,7 @@ void store_shard_gf32_planar_avx2(uint8_t* __restrict dst,
     }
 }
 
-[[gnu::noinline]] void v4b_point_to_rem_avx2(uint8_t* __restrict p0, uint8_t* __restrict p1,
+CHEETAH_NOINLINE void v4b_point_to_rem_avx2(uint8_t* __restrict p0, uint8_t* __restrict p1,
                                              uint8_t* __restrict p2, uint8_t* __restrict p3,
                                              size_t nbytes_plane, uint8_t y0_star,
                                              const TowerTwiddle& tw_a01) noexcept {
@@ -2620,7 +2346,7 @@ void store_shard_gf32_planar_avx2(uint8_t* __restrict dst,
 // Variant 3B Batched Gather/Scatter & Fused 1-Pass Orbit Ingress/Egress
 // ============================================================================
 
-[[gnu::noinline]] void v3b_gather_scale_256_avx2(uint8_t* __restrict c_buf,
+CHEETAH_NOINLINE void v3b_gather_scale_256_avx2(uint8_t* __restrict c_buf,
                                                  const uint8_t* __restrict col_base,
                                                  size_t row_stride,
                                                  size_t plane_bytes,
@@ -2672,7 +2398,7 @@ void store_shard_gf32_planar_avx2(uint8_t* __restrict dst,
     }
 }
 
-[[gnu::noinline]] void v3b_scatter_unscale_256_avx2(uint8_t* __restrict col_base,
+CHEETAH_NOINLINE void v3b_scatter_unscale_256_avx2(uint8_t* __restrict col_base,
                                                     const uint8_t* __restrict c_buf,
                                                     size_t row_stride,
                                                     size_t plane_bytes,
@@ -2748,7 +2474,7 @@ void store_shard_gf32_planar_avx2(uint8_t* __restrict dst,
     }
 }
 
-[[gnu::noinline]] void v3b_load_orbit_gf16_avx2(uint8_t* __restrict dst_lo,
+CHEETAH_NOINLINE void v3b_load_orbit_gf16_avx2(uint8_t* __restrict dst_lo,
                                                 uint8_t* __restrict dst_hi,
                                                 const uint8_t* __restrict src,
                                                 size_t nbytes_plane,
@@ -2795,7 +2521,7 @@ void store_shard_gf32_planar_avx2(uint8_t* __restrict dst,
 namespace {
 
 template <bool NtStore>
-[[gnu::noinline]] void v3b_store_orbit_gf16_impl(uint8_t* __restrict dst,
+CHEETAH_NOINLINE void v3b_store_orbit_gf16_impl(uint8_t* __restrict dst,
                                                  const uint8_t* __restrict src_lo,
                                                  const uint8_t* __restrict src_hi,
                                                  size_t nbytes_plane,
@@ -2834,7 +2560,7 @@ template <bool NtStore>
 }
 
 template <bool NtStore>
-[[gnu::noinline]] void v3b_reveal_store_orbit_impl(uint8_t* __restrict dst,
+CHEETAH_NOINLINE void v3b_reveal_store_orbit_impl(uint8_t* __restrict dst,
                                                    const uint8_t* __restrict src_lo,
                                                    const uint8_t* __restrict src_hi,
                                                    size_t nbytes_plane,
@@ -2881,7 +2607,7 @@ void v3b_store_orbit_gf16_avx2(uint8_t* __restrict dst,
     else v3b_store_orbit_gf16_impl<false>(dst, src_lo, src_hi, nbytes_plane, wire_is_planar, toggle_a0);
 }
 
-[[gnu::noinline]] void v3b_load_orbit_weighted_gf16_avx2(uint8_t* __restrict dst_lo,
+CHEETAH_NOINLINE void v3b_load_orbit_weighted_gf16_avx2(uint8_t* __restrict dst_lo,
                                                          uint8_t* __restrict dst_hi,
                                                          const uint8_t* __restrict src,
                                                          size_t nbytes_plane,
@@ -2922,7 +2648,7 @@ void v3b_reveal_store_orbit_gf16_avx2(uint8_t* __restrict dst,
 }
 
 // Fused 2-stage planar GF(2^16) Tower Radix-4 butterflies (14 YMM live, 0 spills!)
-[[gnu::noinline]] void tower_r4_fwd_planar_avx2(uint8_t* lo0, uint8_t* hi0,
+CHEETAH_NOINLINE void tower_r4_fwd_planar_avx2(uint8_t* lo0, uint8_t* hi0,
                                                 uint8_t* lo1, uint8_t* hi1,
                                                 uint8_t* lo2, uint8_t* hi2,
                                                 uint8_t* lo3, uint8_t* hi3,
@@ -2988,7 +2714,7 @@ void v3b_reveal_store_orbit_gf16_avx2(uint8_t* __restrict dst,
     }
 }
 
-[[gnu::noinline]] void tower_r4_inv_planar_avx2(uint8_t* lo0, uint8_t* hi0,
+CHEETAH_NOINLINE void tower_r4_inv_planar_avx2(uint8_t* lo0, uint8_t* hi0,
                                                 uint8_t* lo1, uint8_t* hi1,
                                                 uint8_t* lo2, uint8_t* hi2,
                                                 uint8_t* lo3, uint8_t* hi3,
@@ -3058,7 +2784,7 @@ void v3b_reveal_store_orbit_gf16_avx2(uint8_t* __restrict dst,
 // 32-Lane VEX GFNI Hasse Log-Derivative & Variant 3B Quadratic-Factor Locator
 // ============================================================================
 
-[[gnu::noinline]] void hasse_log_deriv_gfni(const uint8_t* __restrict beta_256,
+CHEETAH_NOINLINE void hasse_log_deriv_gfni(const uint8_t* __restrict beta_256,
                                             const uint8_t* __restrict beta2_256,
                                             const uint8_t* __restrict t_e,
                                             const uint8_t* __restrict n_e,
@@ -3094,7 +2820,7 @@ void v3b_reveal_store_orbit_gf16_avx2(uint8_t* __restrict dst,
 
 namespace {
 
-[[gnu::noinline]] void v3b_quad_prod32_gfni(const uint8_t* __restrict xlo_p,
+CHEETAH_NOINLINE void v3b_quad_prod32_gfni(const uint8_t* __restrict xlo_p,
                                             const uint8_t* __restrict xhi_p,
                                             const uint8_t* __restrict x2lo_p,
                                             const uint8_t* __restrict x2hi_p,
@@ -3132,7 +2858,7 @@ namespace {
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_hi32), acc_hi);
 }
 
-[[gnu::noinline]] void v3b_quad_finalize32_gfni(const uint8_t* __restrict in_lo32,
+CHEETAH_NOINLINE void v3b_quad_finalize32_gfni(const uint8_t* __restrict in_lo32,
                                                 const uint8_t* __restrict in_hi32,
                                                 const uint8_t* __restrict a1_32,
                                                 const uint8_t* __restrict erased_32,
@@ -3217,7 +2943,7 @@ void v3b_quadratic_locator_gfni(const uint8_t* __restrict orb_xlo,
 
 namespace {
 
-[[gnu::noinline, gnu::optimize("no-tree-vectorize")]]
+CHEETAH_NOINLINE_NOVEC
 void fwht_u16_small_scalar(uint16_t* arr, uint32_t blk_n) noexcept {
     constexpr uint32_t kMod = 65535u;
     for (uint32_t h = 1u; h < blk_n && h < 16u; h <<= 1) {
@@ -3237,7 +2963,7 @@ void fwht_u16_small_scalar(uint16_t* arr, uint32_t blk_n) noexcept {
 }
 
 // 16-lane register-resident AVX2 butterflies for stages h = 1, 2, 4, 8 mod 65535 (10 YMMs, 0 spills!)
-[[gnu::noinline]] void fwht_u16_small_avx2(uint16_t* arr, uint32_t blk_n) noexcept {
+CHEETAH_NOINLINE void fwht_u16_small_avx2(uint16_t* arr, uint32_t blk_n) noexcept {
     if (blk_n < 16u) {
         fwht_u16_small_scalar(arr, blk_n);
         return;
@@ -3271,7 +2997,7 @@ void fwht_u16_small_scalar(uint16_t* arr, uint32_t blk_n) noexcept {
     }
 }
 
-[[gnu::noinline]] void fwht_stage_u16_avx2(uint16_t* __restrict lo,
+CHEETAH_NOINLINE void fwht_stage_u16_avx2(uint16_t* __restrict lo,
                                            uint16_t* __restrict hi,
                                            uint32_t count) noexcept {
     const __m256i all_ones = _mm256_set1_epi16(-1);
@@ -3290,7 +3016,7 @@ void fwht_u16_small_scalar(uint16_t* arr, uint32_t blk_n) noexcept {
     }
 }
 
-[[gnu::noinline]] void fwht_mul_mod65535_u16_avx2(uint16_t* __restrict dst,
+CHEETAH_NOINLINE void fwht_mul_mod65535_u16_avx2(uint16_t* __restrict dst,
                                                   const uint16_t* __restrict ker,
                                                   uint32_t n) noexcept {
     const __m256i all_ones = _mm256_set1_epi16(-1);
@@ -3316,7 +3042,7 @@ void fwht_u16_small_scalar(uint16_t* arr, uint32_t blk_n) noexcept {
 
 void fwht_mod65535_u16(uint16_t* arr, uint32_t n) noexcept {
     // L1d-cache-blocked bottom stages (4096 uint16_t = 8 KiB per block!)
-    const uint32_t blk_n = std::min<uint32_t>(n, 4096u);
+    const uint32_t blk_n = min_u32(n, 4096u);
     for (uint32_t base = 0u; base < n; base += blk_n) {
         uint16_t* bptr = arr + base;
         fwht_u16_small_avx2(bptr, blk_n);
@@ -3364,47 +3090,6 @@ void fwht_mod65535(uint32_t* arr, uint32_t n) noexcept {
     }
 }
 
-std::shared_ptr<const FwhtGF16Table> get_fwht_gf16_table(uint8_t alpha) {
-    assert(gf65536_is_valid_alpha(alpha));
-    static std::mutex cache_mu;
-    static std::array<std::shared_ptr<const FwhtGF16Table>, 256> cache{};
-    std::lock_guard<std::mutex> lock(cache_mu);
-    if (cache[alpha]) return cache[alpha];
-
-    auto tab = std::make_shared<FwhtGF16Table>();
-    tab->alpha = alpha;
-
-    // Find primitive element of GF(2^16) (order 65535 = 3 * 5 * 17 * 257)
-    uint16_t gen = 0;
-    for (uint32_t cand = 256u; cand < 65536u; ++cand) {
-        const uint16_t g = static_cast<uint16_t>(cand);
-        if (tower_pow(g, 65535u / 3u, alpha) != 1u &&
-            tower_pow(g, 65535u / 5u, alpha) != 1u &&
-            tower_pow(g, 65535u / 17u, alpha) != 1u &&
-            tower_pow(g, 65535u / 257u, alpha) != 1u) {
-            gen = g;
-            break;
-        }
-    }
-    assert(gen != 0u);
-
-    uint16_t cur = 1u;
-    for (uint32_t i = 0u; i < 65535u; ++i) {
-        tab->exp_val[i] = cur;
-        tab->log_val[cur] = static_cast<uint16_t>(i);
-        cur = tower_mul(cur, gen, alpha);
-    }
-    tab->exp_val[65535u] = tab->exp_val[0];
-    tab->log_val[0] = 0u;
-
-    std::vector<uint32_t> ker(65536u);
-    for (uint32_t i = 0u; i < 65536u; ++i) ker[i] = tab->log_val[i];
-    fwht_mod65535(ker.data(), 65536u);
-    for (uint32_t i = 0u; i < 65536u; ++i) tab->fwht_kernel[i] = static_cast<uint16_t>(ker[i]);
-
-    cache[alpha] = tab;
-    return tab;
-}
 
 void fwht_locator_logs_all_gf16(const FwhtGF16Table& tab,
                                 const uint16_t* erased_pts, size_t num_erased,
@@ -3415,7 +3100,7 @@ void fwht_locator_logs_all_gf16(const FwhtGF16Table& tab,
         out_log_u16[erased_pts[i]] = 1u;
     }
     fwht_mod65535_u16(out_log_u16, 65536u);
-    fwht_mul_mod65535_u16_avx2(out_log_u16, tab.fwht_kernel.data(), 65536u);
+    fwht_mul_mod65535_u16_avx2(out_log_u16, tab.fwht_kernel, 65536u);
     fwht_mod65535_u16(out_log_u16, 65536u);
 }
 
@@ -3423,12 +3108,12 @@ void fwht_locator_all_values_gf16(const FwhtGF16Table& tab,
                                   const uint16_t* erased_pts, size_t num_erased,
                                   uint32_t* scratch_u32, uint16_t* out_u16) noexcept {
     if (num_erased == 0u) {
-        std::fill_n(out_u16, 65536u, uint16_t{1u});
+        for (uint32_t i = 0u; i < 65536u; ++i) out_u16[i] = 1u;
         return;
     }
     uint16_t* buf = reinterpret_cast<uint16_t*>(scratch_u32);
     fwht_locator_logs_all_gf16(tab, erased_pts, num_erased, buf);
-    const uint16_t* exp_tbl = tab.exp_val.data();
+    const uint16_t* exp_tbl = tab.exp_val;
     for (uint32_t i = 0u; i < 65536u; ++i) {
         out_u16[i] = exp_tbl[buf[i]];
     }
@@ -3441,7 +3126,7 @@ void fwht_locator_active_parent_gf16(const FwhtGF16Table& tab,
                                      const uint32_t* erased_idx, size_t num_erased,
                                      uint32_t* scratch_u32, uint16_t* out_u16) noexcept {
     if (num_erased == 0u) {
-        std::fill_n(out_u16, n_pts, uint16_t{1u});
+        for (uint32_t i = 0u; i < n_pts; ++i) out_u16[i] = 1u;
         return;
     }
     uint16_t* buf = reinterpret_cast<uint16_t*>(scratch_u32);
@@ -3455,7 +3140,7 @@ void fwht_locator_active_parent_gf16(const FwhtGF16Table& tab,
                 buf[i] = static_cast<uint16_t>(s);
             }
         }
-        const uint16_t* exp_tbl = tab.exp_val.data();
+        const uint16_t* exp_tbl = tab.exp_val;
         for (uint32_t i = 0u; i < n_pts; ++i) {
             out_u16[i] = exp_tbl[buf[i]];
         }
@@ -3468,10 +3153,67 @@ void fwht_locator_active_parent_gf16(const FwhtGF16Table& tab,
     fwht_mod65535_u16(buf, n_pts);
     fwht_mul_mod65535_u16_avx2(buf, kernel_scaled, n_pts);
     fwht_mod65535_u16(buf, n_pts);
-    const uint16_t* exp_tbl = tab.exp_val.data();
+    const uint16_t* exp_tbl = tab.exp_val;
     for (uint32_t i = 0u; i < n_pts; ++i) {
         out_u16[i] = exp_tbl[buf[i]];
     }
+}
+
+
+
+}  // namespace
+
+const R2AKernelTable& r2a_kernels_avx2_gfni() noexcept {
+    static constexpr R2AKernelTable kTable = {
+        "AVX2+GFNI",
+        &gf8_r2_fwd_loop,
+        &gf8_r2_inv_loop,
+        &gf8_r4_cantor_fwd_loop,
+        &gf8_r4_cantor_inv_loop,
+        &gf8_r4_decoupled_f4_fwd_loop,
+        &gf8_r4_decoupled_f4_inv_loop,
+        &gf8_r8_fwd_loop,
+        &gf8_r8_inv_loop,
+        &gf8_lch_fft_slab,
+        &gf8_lch_ifft_slab,
+        &gf8_lch_formal_deriv_slab,
+        &taylor_expand_binomial_avx2,
+        &taylor_unexpand_binomial_avx2,
+        &monomial_to_cantor_gf256_avx2,
+        &cantor_to_monomial_gf256_avx2,
+        &gf8_xor_avx2,
+        &gf8_scale_avx2,
+        &gf8_xor_scale_acc_avx2,
+        &v3b_rem_point_toggle_avx2,
+        &v3b_gather_scale_256_avx2,
+        &v3b_scatter_unscale_256_avx2,
+        &v3b_load_orbit_gf16_avx2,
+        &v3b_store_orbit_gf16_avx2,
+        &v3b_load_orbit_weighted_gf16_avx2,
+        &v3b_reveal_store_orbit_gf16_avx2,
+        &tower_r4_fwd_planar_avx2,
+        &tower_r4_inv_planar_avx2,
+        &hasse_log_deriv_gfni,
+        &v3b_quadratic_locator_gfni,
+        &frob_fold_1mul_avx2,
+        &frob_unfold_1mul_avx2,
+        &tower_mul_planar_const_avx2,
+        &tower_butterfly_fwd_planar_avx2,
+        &tower_butterfly_inv_planar_avx2,
+        &load_shard_gf16_planar_avx2,
+        &store_shard_gf16_planar_avx2,
+        &load_shard_gf32_planar_avx2,
+        &store_shard_gf32_planar_avx2,
+        &gf32_mul_planar_const_avx2,
+        &v4b_rem_to_point_avx2,
+        &v4b_point_to_rem_avx2,
+        &fwht_mod65535,
+        &fwht_locator_all_values_gf16,
+        &fwht_locator_logs_all_gf16,
+        &fwht_locator_active_parent_gf16,
+        &sfence_avx2_gfni,
+    };
+    return kTable;
 }
 
 }  // namespace fafft::r2a

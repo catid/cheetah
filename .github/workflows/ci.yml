@@ -1,0 +1,201 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64 (GCC)
+            os: ubuntu-24.04
+            cc: gcc
+            cxx: g++
+            audit_elf: true
+          - name: Linux x86-64 (Clang)
+            os: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            audit_elf: true
+          - name: Linux ARM64 (GCC, NEON)
+            os: ubuntu-24.04-arm
+            cc: gcc
+            cxx: g++
+            audit_elf: false
+          - name: macOS ARM64 (Apple Silicon NEON)
+            os: macos-15
+            cc: clang
+            cxx: clang++
+            audit_elf: false
+
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCHEETAH_BUILD_TESTS=ON \
+            -DCHEETAH_BUILD_EXAMPLES=ON \
+            -DCHEETAH_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run Examples
+        run: |
+          ./build/cheetah_basic_c_api
+          ./build/cheetah_cpp_example
+          ./build/cheetah_multithreaded_example
+
+      - name: Audit x86-64 ISA Isolation & Zero-COMDAT Discipline
+        if: ${{ matrix.audit_elf }}
+        run: |
+          python3 - << 'EOF'
+          import glob, re, subprocess, sys
+
+          # 1. Zero executable (.text) COMDAT groups, zero weak/unique text symbols, and zero .init_array/.ctors in SIMD leaf objects
+          simd_objs = []
+          for pat in ["*kernels_gfni*.o", "*gf8_lch_kernels*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
+              simd_objs.extend(glob.glob(f"build/**/{pat}", recursive=True))
+          simd_objs = sorted(set(simd_objs))
+          assert len(simd_objs) == 6, f"Expected 6 x86 SIMD leaf objects, got {simd_objs}"
+          for obj in simd_objs:
+              grp = subprocess.check_output(["readelf", "-g", obj], text=True)
+              for line in grp.splitlines():
+                  if ".text" in line:
+                      sys.exit(f"FAIL: Executable .text COMDAT section in SIMD leaf {obj}:\n{grp}")
+              sec = subprocess.check_output(["readelf", "-SW", obj], text=True)
+              if re.search(r"\.(?:init_array|ctors)\b", sec):
+                  sys.exit(f"FAIL: Static constructor (.init_array/.ctors) in SIMD leaf {obj}:\n{sec}")
+              syms = subprocess.check_output(["readelf", "-Ws", obj], text=True)
+              for line in syms.splitlines():
+                  parts = line.split()
+                  if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
+                      sys.exit(f"FAIL: Weak/unique FUNC symbol in SIMD leaf {obj}: {line}")
+
+          PREFIXES = {
+              "lock", "rep", "repe", "repz", "repne", "repnz", "data16", "data32",
+              "addr32", "addr16", "rex", "rex.w", "rex.r", "rex.x", "rex.b",
+              "bnd", "notrack", "{vex}", "{vex2}", "{vex3}", "{disp8}", "{disp32}",
+              "cs", "ds", "es", "fs", "gs", "ss",
+          }
+          def parse_mnem(code_str):
+              toks = code_str.split()
+              i = 0
+              while i < len(toks) and toks[i].lower() in PREFIXES:
+                  i += 1
+              return toks[i].lower() if i < len(toks) else ""
+
+          BMI_POPCNT = (
+              r"(?:popcnt|tzcnt|lzcnt|andn|bextr|blsi|blsmsk|blsr|bzhi|"
+              r"mulx|pdep|pext|rorx|sarx|shlx|shrx)[bwlq]?"
+          )
+          SSSE3 = (
+              r"pshufb|palignr|phadd(?:w|d|sw)|phsub(?:w|d|sw)|"
+              r"pmaddubsw|pmulhrsw|psign[bwd]|pabs[bwd]"
+          )
+          SSE4 = (
+              r"pblendvb|pblendw|blendp[sd]|blendvp[sd]|ptest|pcmpeqq|pcmpgtq|packusdw|"
+              r"pmov[sz]x(?:bw|bd|bq|wd|wq|dq)|pextr[bdq]|pinsr[bdq]|"
+              r"pmax[su][bdw]|pmin[su][bdw]|pmuldq|pmulld|phminposuw|mpsadbw|"
+              r"dpp[sd]|round[ps][sd]|insertps|extractps|crc32[bwlq]?|pcmp[ei]str[im]"
+          )
+          GFNI = r"v?gf2p8(?:mulb|affineqb|affineinvqb)"
+          bad_base_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSSE3}|{SSE4}|{BMI_POPCNT})$")
+          rep_bsf_re = re.compile(r"\tf3 (?:66 )?(?:4[0-9a-f] )?0f bc ")
+          evex_re = re.compile(r"%zmm|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b")
+
+          # 2. Zero non-baseline ISA instructions in baseline orchestration objects
+          base_objs = sorted(
+              p for p in glob.glob("build/CMakeFiles/cheetah.dir/**/*.o", recursive=True)
+              if p not in simd_objs
+          )
+          assert len(base_objs) >= 10, f"Expected >=10 baseline objects, got {base_objs}"
+          for obj in base_objs:
+              dis = subprocess.check_output(["objdump", "-d", obj], text=True)
+              for line in dis.splitlines():
+                  parts = line.split("\t")
+                  if len(parts) >= 3:
+                      code = parts[2].split("#")[0].split("<")[0].strip()
+                      mnem = parse_mnem(code)
+                      if not mnem:
+                          continue
+                      # f3 [66] [4x] 0f bc is rep bsf (baseline x86-64; objdump prints as tzcnt)
+                      if mnem.startswith("tzcnt") and rep_bsf_re.search(line):
+                          continue
+                      if bad_base_mnem.match(mnem) or "%ymm" in code or evex_re.search(code):
+                          sys.exit(f"FAIL: Non-baseline instruction in {obj}: {line}")
+
+          # 3. Strict per-TU ISA ceilings on SIMD leaves (SSSE3 <= SSSE3, AVX2 <= AVX2 no-GFNI, GFNI <= AVX2+GFNI no-EVEX)
+          for obj in simd_objs:
+              dis = subprocess.check_output(["objdump", "-d", obj], text=True)
+              if "kernels_ssse3" in obj:
+                  bad_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE4}|{BMI_POPCNT})$")
+                  forbid_ymm = True
+              elif "kernels_avx2" in obj:
+                  bad_mnem = re.compile(rf"^(?:{GFNI}|{BMI_POPCNT})$")
+                  forbid_ymm = False
+              else:
+                  bad_mnem = re.compile(r"^(?:kmov|kand|kor|kxor|knot)")
+                  forbid_ymm = False
+              for line in dis.splitlines():
+                  parts = line.split("\t")
+                  if len(parts) >= 3:
+                      code = parts[2].split("#")[0].split("<")[0].strip()
+                      mnem = parse_mnem(code)
+                      if not mnem:
+                          continue
+                      if mnem.startswith("tzcnt") and rep_bsf_re.search(line):
+                          continue
+                      if bad_mnem.match(mnem) or evex_re.search(code) or (forbid_ymm and "%ymm" in code):
+                          sys.exit(f"FAIL: Forbidden instruction in {obj}: {line}")
+
+          # 4. Final linked ELF audit: zero EVEX and zero non-baseline instructions outside the 6 SIMD leaves
+          allowed_syms = set()
+          for obj in simd_objs:
+              nm_out = subprocess.check_output(["nm", "-C", "--defined-only", obj], text=True)
+              for line in nm_out.splitlines():
+                  parts = line.split(None, 2)
+                  if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+                      allowed_syms.add(parts[2])
+          sym_hdr_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+          for exe in ["build/cheetah_tests", "build/cheetah_c11_api_test"]:
+              dis = subprocess.check_output(["objdump", "-d", "-C", exe], text=True)
+              cur_sym = ""
+              for line in dis.splitlines():
+                  m = sym_hdr_re.match(line)
+                  if m:
+                      cur_sym = m.group(1)
+                      continue
+                  parts = line.split("\t")
+                  if len(parts) >= 3:
+                      code = parts[2].split("#")[0].split("<")[0].strip()
+                      mnem = parse_mnem(code)
+                      if not mnem:
+                          continue
+                      if evex_re.search(code):
+                          sys.exit(f"FAIL: EVEX instruction in {exe} ({cur_sym}): {line}")
+                      if mnem.startswith("tzcnt") and rep_bsf_re.search(line):
+                          continue
+                      if bad_base_mnem.match(mnem) or "%ymm" in code:
+                          base = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
+                          if cur_sym not in allowed_syms and base not in allowed_syms:
+                              sys.exit(f"FAIL: Non-baseline instruction leaked into {exe} ({cur_sym}): {line}")
+
+          print("PASS: All 6 x86 SIMD leaves (0 .text COMDAT, 0 weak text, 0 .init_array), all baseline objects, and linked ELFs verified clean!")
+          EOF

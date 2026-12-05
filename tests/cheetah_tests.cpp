@@ -16,10 +16,22 @@
 #include <numeric>
 #include <random>
 #include <string>
+#if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
-#include <thread>
 #include <unistd.h>
+#elif defined(_MSC_VER)
+#include <malloc.h>
+#endif
+#include <thread>
 #include <vector>
+
+#if defined(_MSC_VER)
+# define CHEETAH_TEST_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+# define CHEETAH_TEST_NOINLINE __attribute__((noinline))
+#else
+# define CHEETAH_TEST_NOINLINE
+#endif
 
 // ============================================================================
 // Global operator new hook to strictly enforce ZERO hot-path heap allocations
@@ -49,7 +61,7 @@ struct ScopedZeroAllocCheck {
 
 }  // namespace
 
-__attribute__((noinline)) void* operator new(std::size_t sz) {
+CHEETAH_TEST_NOINLINE void* operator new(std::size_t sz) {
     if (g_track_allocs.load(std::memory_order_relaxed)) {
         g_alloc_count.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -58,7 +70,7 @@ __attribute__((noinline)) void* operator new(std::size_t sz) {
     return p;
 }
 
-__attribute__((noinline)) void* operator new[](std::size_t sz) {
+CHEETAH_TEST_NOINLINE void* operator new[](std::size_t sz) {
     if (g_track_allocs.load(std::memory_order_relaxed)) {
         g_alloc_count.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -67,34 +79,53 @@ __attribute__((noinline)) void* operator new[](std::size_t sz) {
     return p;
 }
 
-__attribute__((noinline)) void* operator new(std::size_t sz, std::align_val_t al) {
+CHEETAH_TEST_NOINLINE void* operator new(std::size_t sz, std::align_val_t al) {
     if (g_track_allocs.load(std::memory_order_relaxed)) {
         g_alloc_count.fetch_add(1u, std::memory_order_relaxed);
     }
     const size_t align = std::max<size_t>(static_cast<size_t>(al), sizeof(void*));
+#if defined(_MSC_VER)
+    void* p = _aligned_malloc(sz ? sz : 1u, align);
+    if (!p) throw std::bad_alloc();
+    return p;
+#else
     void* p = nullptr;
     if (posix_memalign(&p, align, sz ? sz : 1u) != 0) throw std::bad_alloc();
     return p;
+#endif
 }
 
-__attribute__((noinline)) void* operator new[](std::size_t sz, std::align_val_t al) {
+CHEETAH_TEST_NOINLINE void* operator new[](std::size_t sz, std::align_val_t al) {
     if (g_track_allocs.load(std::memory_order_relaxed)) {
         g_alloc_count.fetch_add(1u, std::memory_order_relaxed);
     }
     const size_t align = std::max<size_t>(static_cast<size_t>(al), sizeof(void*));
+#if defined(_MSC_VER)
+    void* p = _aligned_malloc(sz ? sz : 1u, align);
+    if (!p) throw std::bad_alloc();
+    return p;
+#else
     void* p = nullptr;
     if (posix_memalign(&p, align, sz ? sz : 1u) != 0) throw std::bad_alloc();
     return p;
+#endif
 }
 
-__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+CHEETAH_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+CHEETAH_TEST_NOINLINE void operator delete[](void* p) noexcept { std::free(p); }
+CHEETAH_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+CHEETAH_TEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+#if defined(_MSC_VER)
+CHEETAH_TEST_NOINLINE void operator delete(void* p, std::align_val_t) noexcept { _aligned_free(p); }
+CHEETAH_TEST_NOINLINE void operator delete[](void* p, std::align_val_t) noexcept { _aligned_free(p); }
+CHEETAH_TEST_NOINLINE void operator delete(void* p, std::size_t, std::align_val_t) noexcept { _aligned_free(p); }
+CHEETAH_TEST_NOINLINE void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { _aligned_free(p); }
+#else
+CHEETAH_TEST_NOINLINE void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+CHEETAH_TEST_NOINLINE void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+CHEETAH_TEST_NOINLINE void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+CHEETAH_TEST_NOINLINE void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+#endif
 
 // ============================================================================
 // Test Helpers
@@ -215,9 +246,11 @@ void verify_plan_all_patterns(uint32_t K,
                               CheetahEngine engine,
                               uint32_t num_threads,
                               bool check_zero_alloc,
-                              bool check_decode_all) {
+                              bool check_decode_all,
+                              CheetahCpuIsa cpu_isa = CHEETAH_ISA_AUTO) {
     cheetah::Options opts{};
     opts.engine = engine;
+    opts.cpu_isa = cpu_isa;
     opts.num_threads = num_threads;
 
     cheetah::Codec codec;
@@ -359,7 +392,14 @@ void test_pre_init_and_diagnostics() {
     // String helpers and allocator work safely even pre-init.
     CHECK(std::strcmp(cheetah_result_string(CHEETAH_SUCCESS), "CHEETAH_SUCCESS") == 0);
     CHECK(std::strcmp(cheetah_result_string(CHEETAH_NOT_INITIALIZED), "CHEETAH_NOT_INITIALIZED") == 0);
+    CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_DIRECT), "DIRECT") == 0);
     CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_FAFFT), "FAFFT_LCH") == 0);
+    CHECK(cheetah_detected_isa() != CHEETAH_ISA_AUTO);
+    CHECK(cheetah::detected_isa() == cheetah_detected_isa());
+    CHECK(std::strlen(cheetah_isa_name(cheetah_detected_isa())) > 0u);
+    CHECK(std::strcmp(cheetah::isa_name(CHEETAH_ISA_SCALAR), "SCALAR") == 0);
+    CHECK(std::strcmp(cheetah::isa_name(CHEETAH_ISA_AVX2), "AVX2") == 0);
+    CHECK(std::strcmp(cheetah::isa_name(CHEETAH_ISA_NEON), "NEON") == 0);
     CHECK(cheetah_alloc_aligned(0u) == nullptr);
     cheetah_free_aligned(nullptr);
     void* p = cheetah_alloc_aligned(100u);
@@ -406,6 +446,25 @@ void test_error_codes() {
     bad_opts = cheetah_options_default();
     bad_opts.engine = static_cast<CheetahEngine>(99);
     CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
+    bad_opts = cheetah_options_default();
+    bad_opts.cpu_isa = static_cast<CheetahCpuIsa>(99);
+    CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
+
+    // Requesting a foreign-architecture ISA must return CHEETAH_PLATFORM_UNSUPPORTED.
+    {
+        CheetahOptions foreign = cheetah_options_default();
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        foreign.cpu_isa = CHEETAH_ISA_NEON;
+        CHECK(cheetah_plan_create(8, 4, 256, &foreign, &plan) == CHEETAH_PLATFORM_UNSUPPORTED);
+#elif defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64)
+        foreign.cpu_isa = CHEETAH_ISA_AVX2_GFNI;
+        CHECK(cheetah_plan_create(8, 4, 256, &foreign, &plan) == CHEETAH_PLATFORM_UNSUPPORTED);
+        foreign.cpu_isa = CHEETAH_ISA_AVX2;
+        CHECK(cheetah_plan_create(8, 4, 256, &foreign, &plan) == CHEETAH_PLATFORM_UNSUPPORTED);
+        foreign.cpu_isa = CHEETAH_ISA_SSSE3;
+        CHECK(cheetah_plan_create(8, 4, 256, &foreign, &plan) == CHEETAH_PLATFORM_UNSUPPORTED);
+#endif
+    }
 
     // Unsupported engine domains.
     CheetahOptions uopts = cheetah_options_default();
@@ -670,6 +729,7 @@ void test_full_range_and_all_engines() {
 }
 
 int read_process_thread_count() {
+#if defined(__linux__)
     std::ifstream in("/proc/self/status");
     std::string line;
     while (std::getline(in, line)) {
@@ -677,6 +737,7 @@ int read_process_thread_count() {
             return std::atoi(line.c_str() + 8);
         }
     }
+#endif
     return -1;
 }
 
@@ -684,7 +745,6 @@ void test_const_prot_read_and_no_thread_leak() {
     // 1. Regression test for [V-CHEETAH-BUG-2]: cheetah_workspace_bytes() with num_threads != 1
     //    must NEVER spawn/leak persistent OS worker threads!
     const int threads_before = read_process_thread_count();
-    CHECK(threads_before >= 1);
     for (uint32_t i = 0; i < 40u; ++i) {
         CheetahOptions opts = cheetah_options_default();
         opts.num_threads = (i % 3u == 0u) ? 0u : ((i % 3u == 1u) ? 8u : 16u);
@@ -692,9 +752,12 @@ void test_const_prot_read_and_no_thread_leak() {
         const size_t ws = cheetah_workspace_bytes(64u + i * 4u, 16u + (i % 8u), 4096u, &opts);
         CHECK(ws > 0u);
     }
-    const int threads_after = read_process_thread_count();
-    CHECK(threads_after == threads_before);
+    if (threads_before >= 1) {
+        const int threads_after = read_process_thread_count();
+        CHECK(threads_after == threads_before);
+    }
 
+#if defined(__unix__) || defined(__APPLE__)
     // 2. Regression test for [V-CHEETAH-BUG-1]: mprotect(PROT_READ) on ALL surviving
     //    original AND surviving parity shards across ALL 6 engines under CHEETAH_DECODE_ALL
     //    (both pure partial-parity loss AND mixed data + partial-parity loss!).
@@ -712,11 +775,28 @@ void test_const_prot_read_and_no_thread_leak() {
         {CHEETAH_ENGINE_FAFFT_DEG4,   192, 64},
     };
 
+    // Test mprotect(PROT_READ) on BOTH the host's detected ISA and portable Scalar/AVX2!
+    std::vector<CheetahCpuIsa> prot_isas = {cheetah_detected_isa()};
+    if (cheetah_detected_isa() != CHEETAH_ISA_SCALAR) prot_isas.push_back(CHEETAH_ISA_SCALAR);
+    {
+        CheetahOptions probe = cheetah_options_default();
+        probe.cpu_isa = CHEETAH_ISA_AVX2;
+        CheetahPlan* p = nullptr;
+        if (cheetah_detected_isa() != CHEETAH_ISA_AVX2 &&
+            cheetah_plan_create(8, 4, 256, &probe, &p) == CHEETAH_SUCCESS) {
+            cheetah_plan_destroy(p);
+            prot_isas.push_back(CHEETAH_ISA_AVX2);
+        }
+    }
+
+    for (CheetahCpuIsa isa : prot_isas) {
     for (const auto& pc : prot_cases) {
         cheetah::Options opts{};
         opts.engine = pc.eng;
+        opts.cpu_isa = isa;
         opts.num_threads = 1u;
         cheetah::Codec codec(pc.K, pc.R, S, opts);
+        CHECK(codec.isa() == isa);
         cheetah::Workspace ws = codec.make_workspace(S);
 
         // Allocate mmap page-aligned slabs for originals and parities so we can mprotect(PROT_READ).
@@ -795,8 +875,228 @@ void test_const_prot_read_and_no_thread_leak() {
         munmap(orig_mem, orig_bytes);
         munmap(rec_mem, rec_bytes);
     }
+    }
+#endif
 
-    std::printf("[PASS] mprotect(PROT_READ) const-correctness across all 6 engines + zero thread-pool leak\n");
+    std::printf("[PASS] mprotect(PROT_READ) const-correctness across all 6 engines & ISAs + zero thread-pool leak\n");
+}
+
+void test_multi_isa_interop_and_backends() {
+    const CheetahCpuIsa candidates[] = {
+        CHEETAH_ISA_AVX2_GFNI,
+        CHEETAH_ISA_AVX2,
+        CHEETAH_ISA_SSSE3,
+        CHEETAH_ISA_NEON,
+        CHEETAH_ISA_SCALAR,
+    };
+    std::vector<CheetahCpuIsa> avail;
+    for (CheetahCpuIsa isa : candidates) {
+        CheetahOptions probe = cheetah_options_default();
+        probe.cpu_isa = isa;
+        CheetahPlan* p = nullptr;
+        if (cheetah_plan_create(8, 4, 256, &probe, &p) == CHEETAH_SUCCESS) {
+            CHECK(cheetah_plan_isa(p) == isa);
+            cheetah_plan_destroy(p);
+            avail.push_back(isa);
+        }
+    }
+    CHECK(!avail.empty());
+    CHECK(std::find(avail.begin(), avail.end(), CHEETAH_ISA_SCALAR) != avail.end());
+    CHECK(avail[0] == cheetah_detected_isa());
+
+    // 1. Cross-ISA bit-exact wire-format interop across ALL 6 engines and all rate profiles!
+    struct InteropCase { CheetahEngine eng; uint32_t K; uint32_t R; size_t S; };
+    const std::vector<InteropCase> interop_cases = {
+        {CHEETAH_ENGINE_DIRECT,       16,   1,   256},  // RAID-5
+        {CHEETAH_ENGINE_DIRECT,       12,   2,   256},  // RAID-6
+        {CHEETAH_ENGINE_DIRECT,       10,   4,   256},  // GF(2^8) Cauchy
+        {CHEETAH_ENGINE_DIRECT,       300,  6,   256},  // GF(2^16) Cauchy
+        {CHEETAH_ENGINE_GF256_LCH,    48,   16,  256},  // GF256 LCH HighRate
+        {CHEETAH_ENGINE_GF256_LCH,    16,   48,  256},  // GF256 LCH LowRate
+        {CHEETAH_ENGINE_GF256_LCH,    150,  106, 256},  // GF256 LCH MidRateFull
+        {CHEETAH_ENGINE_TOWER_LCH,    256,  64,  256},  // Tower LCH HighRate
+        {CHEETAH_ENGINE_TOWER_LCH,    64,   256, 256},  // Tower LCH LowRate
+        {CHEETAH_ENGINE_TOWER_LCH,    300,  212, 256},  // Tower LCH MidRateFull
+        {CHEETAH_ENGINE_FAFFT,        256,   64,  256},  // FAFFT 3B Hasse-free
+        {CHEETAH_ENGINE_FAFFT,        28672, 4096, 64},  // FAFFT 3B Hasse extension (N > 32,640)
+        {CHEETAH_ENGINE_FAFFT_DIRECT, 256,   64,  256},  // FAFFT 3A Direct
+        {CHEETAH_ENGINE_FAFFT_DEG4,   256,   64,  256},  // FAFFT 4B Deg-4 (M2=1)
+        {CHEETAH_ENGINE_FAFFT_DEG4,   16000, 2000, 64},  // FAFFT 4B Deg-4 (M2=2 outer Taylor!)
+    };
+
+    const CheetahCpuIsa ref_isa = avail[0];
+    for (const auto& ic : interop_cases) {
+        cheetah::AlignedBuffer orig_slab(static_cast<size_t>(ic.K) * ic.S);
+        cheetah::AlignedBuffer ref_rec_slab(static_cast<size_t>(ic.R) * ic.S);
+        std::vector<const uint8_t*> orig_ptrs(ic.K);
+        std::vector<uint8_t*> ref_rec_ptrs(ic.R);
+        for (uint32_t i = 0; i < ic.K; ++i) {
+            uint8_t* p = orig_slab.data() + static_cast<size_t>(i) * ic.S;
+            fill_deterministic(p, ic.S, 0x7700u + static_cast<uint32_t>(ic.eng) * 1000u + i);
+            orig_ptrs[i] = p;
+        }
+        for (uint32_t r = 0; r < ic.R; ++r) {
+            ref_rec_ptrs[r] = ref_rec_slab.data() + static_cast<size_t>(r) * ic.S;
+        }
+
+        // Encode reference parities on fastest detected host ISA.
+        cheetah::Options ropts{};
+        ropts.engine = ic.eng;
+        ropts.cpu_isa = ref_isa;
+        ropts.num_threads = 1u;
+        cheetah::Codec ref_codec(ic.K, ic.R, ic.S, ropts);
+        cheetah::Workspace ref_ws = ref_codec.make_workspace(ic.S);
+        CHECK(ref_codec.encode(ic.S, orig_ptrs, ref_rec_ptrs, ref_ws) == CHEETAH_SUCCESS);
+
+        // Verify EVERY available ISA produces 100% bit-exact parity bytes AND decodes ref parities!
+        const auto mask = build_erasure_mask(ic.K, ic.R, Pattern::UniformRandom, 0xABCDu + ic.K);
+        for (CheetahCpuIsa isa : avail) {
+            cheetah::Options opts{};
+            opts.engine = ic.eng;
+            opts.cpu_isa = isa;
+            opts.num_threads = 2u;
+            cheetah::Codec codec(ic.K, ic.R, ic.S, opts);
+            CHECK(codec.isa() == isa);
+            cheetah::Workspace ws = codec.make_workspace(ic.S);
+
+            cheetah::AlignedBuffer isa_rec_slab(static_cast<size_t>(ic.R) * ic.S);
+            std::vector<uint8_t*> isa_rec_ptrs(ic.R);
+            for (uint32_t r = 0; r < ic.R; ++r) {
+                isa_rec_ptrs[r] = isa_rec_slab.data() + static_cast<size_t>(r) * ic.S;
+            }
+            {
+                ScopedZeroAllocCheck guard("cross_isa_encode");
+                CHECK(codec.encode(ic.S, orig_ptrs, isa_rec_ptrs, ws) == CHEETAH_SUCCESS);
+            }
+            // Bit-exact wire parity check against ref_isa!
+            for (uint32_t r = 0; r < ic.R; ++r) {
+                CHECK(std::memcmp(ref_rec_ptrs[r], isa_rec_ptrs[r], ic.S) == 0);
+            }
+
+            // Cross-decode ref_isa's encoded parities on `isa`!
+            cheetah::AlignedBuffer out_orig(static_cast<size_t>(ic.K) * ic.S);
+            cheetah::AlignedBuffer out_rec(static_cast<size_t>(ic.R) * ic.S);
+            std::vector<const uint8_t*> dec_orig(ic.K), dec_rec(ic.R);
+            std::vector<uint8_t*> out_orig_ptrs(ic.K), out_rec_ptrs(ic.R);
+            for (uint32_t i = 0; i < ic.K; ++i) {
+                dec_orig[i] = mask[i] ? nullptr : orig_ptrs[i];
+                out_orig_ptrs[i] = out_orig.data() + static_cast<size_t>(i) * ic.S;
+                std::memset(out_orig_ptrs[i], 0x5A, ic.S);
+            }
+            for (uint32_t r = 0; r < ic.R; ++r) {
+                dec_rec[r] = mask[ic.K + r] ? nullptr : ref_rec_ptrs[r];
+                out_rec_ptrs[r] = out_rec.data() + static_cast<size_t>(r) * ic.S;
+                std::memset(out_rec_ptrs[r], 0xA5, ic.S);
+            }
+            {
+                ScopedZeroAllocCheck guard("cross_isa_decode");
+                CHECK(codec.decode_all(ic.S, dec_orig, dec_rec, out_orig_ptrs, out_rec_ptrs, ws) ==
+                      CHEETAH_SUCCESS);
+            }
+            for (uint32_t i = 0; i < ic.K; ++i) {
+                if (mask[i]) CHECK(std::memcmp(orig_ptrs[i], out_orig_ptrs[i], ic.S) == 0);
+            }
+            for (uint32_t r = 0; r < ic.R; ++r) {
+                if (mask[ic.K + r]) CHECK(std::memcmp(ref_rec_ptrs[r], out_rec_ptrs[r], ic.S) == 0);
+            }
+        }
+    }
+
+    // 2. CHEETAH_ENGINE_AUTO cross-ISA bit-exact wire interop covering non-default tower_alpha
+    //    (0xCA in kOptimalDispatchTable) and nearest-neighbor interpolated Direct GF(2^16) cases
+    //    across 1T, explicit MT (4T), and auto-tuned (0T)!
+    struct AutoInteropCase { uint32_t K; uint32_t R; size_t S; uint32_t num_threads; };
+    const std::vector<AutoInteropCase> auto_cases = {
+        {4092, 4, 4096, 1},
+        {4092, 4, 4096, 4},
+        {4092, 4, 4096, 0},
+        {4094, 2, 4096, 1},
+        {4094, 2, 4096, 4},
+        {4094, 2, 4096, 0},
+        {3000, 4, 4096, 1},
+        {3000, 4, 4096, 4},
+        {256,  64, 4096, 1},
+        {256,  64, 4096, 4},
+        {1024, 256, 4096, 1},
+    };
+    for (const auto& ac : auto_cases) {
+        cheetah::AlignedBuffer orig_slab(static_cast<size_t>(ac.K) * ac.S);
+        cheetah::AlignedBuffer ref_rec_slab(static_cast<size_t>(ac.R) * ac.S);
+        std::vector<const uint8_t*> orig_ptrs(ac.K);
+        std::vector<uint8_t*> ref_rec_ptrs(ac.R);
+        for (uint32_t i = 0; i < ac.K; ++i) {
+            uint8_t* p = orig_slab.data() + static_cast<size_t>(i) * ac.S;
+            fill_deterministic(p, ac.S, 0x99000u + ac.K * 7u + ac.num_threads * 13u + i);
+            orig_ptrs[i] = p;
+        }
+        for (uint32_t r = 0; r < ac.R; ++r) {
+            ref_rec_ptrs[r] = ref_rec_slab.data() + static_cast<size_t>(r) * ac.S;
+        }
+        cheetah::Options ropts{};
+        ropts.engine = CHEETAH_ENGINE_AUTO;
+        ropts.cpu_isa = ref_isa;
+        ropts.num_threads = ac.num_threads;
+        cheetah::Codec ref_codec(ac.K, ac.R, ac.S, ropts);
+        cheetah::Workspace ref_ws = ref_codec.make_workspace(ac.S);
+        CHECK(ref_codec.encode(ac.S, orig_ptrs, ref_rec_ptrs, ref_ws) == CHEETAH_SUCCESS);
+
+        const auto mask = build_erasure_mask(ac.K, ac.R, Pattern::UniformRandom, 0xCAFEu + ac.K + ac.R);
+        for (CheetahCpuIsa isa : avail) {
+            if (isa == ref_isa) continue;
+            cheetah::Options opts{};
+            opts.engine = CHEETAH_ENGINE_AUTO;
+            opts.cpu_isa = isa;
+            opts.num_threads = ac.num_threads;
+            cheetah::Codec codec(ac.K, ac.R, ac.S, opts);
+            CHECK(codec.isa() == isa);
+            CHECK(codec.engine() == ref_codec.engine());
+            cheetah::Workspace ws = codec.make_workspace(ac.S);
+
+            cheetah::AlignedBuffer isa_rec_slab(static_cast<size_t>(ac.R) * ac.S);
+            std::vector<uint8_t*> isa_rec_ptrs(ac.R);
+            for (uint32_t r = 0; r < ac.R; ++r) {
+                isa_rec_ptrs[r] = isa_rec_slab.data() + static_cast<size_t>(r) * ac.S;
+            }
+            CHECK(codec.encode(ac.S, orig_ptrs, isa_rec_ptrs, ws) == CHEETAH_SUCCESS);
+            for (uint32_t r = 0; r < ac.R; ++r) {
+                CHECK(std::memcmp(ref_rec_ptrs[r], isa_rec_ptrs[r], ac.S) == 0);
+            }
+
+            cheetah::AlignedBuffer out_orig(static_cast<size_t>(ac.K) * ac.S);
+            cheetah::AlignedBuffer out_rec(static_cast<size_t>(ac.R) * ac.S);
+            std::vector<const uint8_t*> dec_orig(ac.K), dec_rec(ac.R);
+            std::vector<uint8_t*> out_orig_ptrs(ac.K), out_rec_ptrs(ac.R);
+            for (uint32_t i = 0; i < ac.K; ++i) {
+                dec_orig[i] = mask[i] ? nullptr : orig_ptrs[i];
+                out_orig_ptrs[i] = out_orig.data() + static_cast<size_t>(i) * ac.S;
+                std::memset(out_orig_ptrs[i], 0x5A, ac.S);
+            }
+            for (uint32_t r = 0; r < ac.R; ++r) {
+                dec_rec[r] = mask[ac.K + r] ? nullptr : ref_rec_ptrs[r];
+                out_rec_ptrs[r] = out_rec.data() + static_cast<size_t>(r) * ac.S;
+                std::memset(out_rec_ptrs[r], 0xA5, ac.S);
+            }
+            CHECK(codec.decode_all(ac.S, dec_orig, dec_rec, out_orig_ptrs, out_rec_ptrs, ws) ==
+                  CHEETAH_SUCCESS);
+            for (uint32_t i = 0; i < ac.K; ++i) {
+                if (mask[i]) CHECK(std::memcmp(orig_ptrs[i], out_orig_ptrs[i], ac.S) == 0);
+            }
+            for (uint32_t r = 0; r < ac.R; ++r) {
+                if (mask[ac.K + r]) CHECK(std::memcmp(ref_rec_ptrs[r], out_rec_ptrs[r], ac.S) == 0);
+            }
+        }
+    }
+
+    // 3. Full 5-pattern stress (incl. Hasse N = 32,768 and MT) on every non-default ISA!
+    for (CheetahCpuIsa isa : avail) {
+        if (isa == ref_isa) continue;
+        verify_plan_all_patterns(256, 64, 256, CHEETAH_ENGINE_AUTO, 4, true, true, isa);
+        verify_plan_all_patterns(28672, 4096, 64, CHEETAH_ENGINE_FAFFT, 4, true, false, isa);
+    }
+
+    std::printf("[PASS] cross-ISA bit-exact wire interop & multi-ISA backends (%zu ISAs verified:", avail.size());
+    for (CheetahCpuIsa isa : avail) std::printf(" %s", cheetah_isa_name(isa));
+    std::printf(")\n");
 }
 
 }  // namespace
@@ -807,6 +1107,7 @@ int main() {
     test_oneshot_and_plan_reuse();
     test_concurrent_shared_plan();
     test_const_prot_read_and_no_thread_leak();
+    test_multi_isa_interop_and_backends();
     test_full_range_and_all_engines();
 
     std::printf("ALL CHEETAH TESTS PASSED (%d checks)!\n", g_checks);

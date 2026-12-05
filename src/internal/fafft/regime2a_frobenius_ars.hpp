@@ -32,6 +32,10 @@ inline constexpr uint8_t kRegime2AVariant3B_Eval = 3;
 inline constexpr uint8_t kRegime2AVariant4B_Rem = 4;
 inline constexpr uint8_t kRegime2AVariant4B_Eval = 5;
 
+namespace r2a {
+struct R2AKernelTable;
+}
+
 enum class Regime2ARateProfile : uint8_t {
     Auto = 0,
     HighRate,
@@ -42,7 +46,8 @@ enum class Regime2ARateProfile : uint8_t {
 struct Regime2AOptions {
     Regime2ARateProfile profile = Regime2ARateProfile::Auto;
     uint8_t fusion_depth = 3;       // L1d/L2 multi-stage recursive fusion depth (1..8)
-    bool use_nt_stores = false;     // Optional _mm256_stream_si256 on large egress writes
+    bool use_nt_stores = false;     // Optional non-temporal stores on large egress writes
+    const r2a::R2AKernelTable* kernels = nullptr;  // Runtime-dispatched ISA kernel table
 };
 
 // ============================================================================
@@ -239,5 +244,10 @@ private:
 // ============================================================================
 std::unique_ptr<IErasureCodec> make_regime2a_codec(const ScheduleConfig& sc,
                                                    uint8_t variant_tag = kRegime2AVariant3B_Rem);
+
+std::unique_ptr<IErasureCodec> make_regime2a_codec_with_kernels(
+    const ScheduleConfig& sc,
+    uint8_t variant_tag,
+    const r2a::R2AKernelTable* kernels);
 
 }  // namespace fafft

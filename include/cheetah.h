@@ -30,21 +30,24 @@
 #define CHEETAH_RS_H
 
 /*
-    Cheetah-RS: High-Throughput AVX2+GFNI MDS Reed-Solomon Erasure Coding
+    Cheetah-RS: High-Throughput MDS Reed-Solomon Erasure Coding
 
     Features:
       - Exact MDS erasure recovery for 1 <= original_count,
         original_count + recovery_count <= 65,536 shards.
-      - Strictly VEX AVX2 + VEX GFNI (zero AVX-512 / EVEX assumptions).
-      - Unified engine dispatch combining:
-          * Direct GFNI Matrix / RAID-5 / RAID-6 fastpaths (small N or low parity)
+      - Unified engine suite combining:
+          * Direct Cauchy Matrix / RAID-5 / RAID-6 fastpaths (small N or low parity)
           * Native GF(2^8) Pruned LCH-AFFT (N <= 256)
           * Subfield-Collapsed Quadratic Tower LCH over GF(2^16) (N <= 65,536)
           * Frobenius-Folded Additive FFT (FAFFT + LCH) over GF(2^16)/GF(2^8)
             and Degree-4 GF(2^32)/GF(2^8) (N <= 65,536)
+      - Runtime CPU feature detection with bit-exact cross-ISA wire format:
+          * x86-64 AVX2 + GFNI, x86-64 AVX2 (no GFNI), x86-64 SSSE3,
+            ARM64/ARM32 NEON (Raspberry Pi, Apple Silicon, Graviton),
+            and portable scalar C++20 fallback on all architectures.
       - Zero dynamic heap allocations on hot encode/decode paths via reusable
         CheetahPlan + caller-owned 64-byte aligned workspace.
-      - Optional CCD-aware multi-threaded execution.
+      - Optional topology-aware multi-threaded execution.
 
     Shard buffer requirements:
       - `buffer_bytes` must be > 0 and a multiple of CHEETAH_GRANULARITY (64).
@@ -93,22 +96,38 @@ typedef enum CheetahResult {
     CHEETAH_BAD_ALIGNMENT        = -5, /* Shard or workspace pointer not 64-byte aligned. */
     CHEETAH_WORKSPACE_TOO_SMALL  = -6, /* Caller workspace smaller than required bytes. */
     CHEETAH_UNSUPPORTED          = -7, /* Forced engine cannot serve (original_count, recovery_count). */
-    CHEETAH_PLATFORM_UNSUPPORTED = -8, /* Host CPU or OS lacks VEX AVX2 + GFNI support. */
+    CHEETAH_PLATFORM_UNSUPPORTED = -8, /* Explicitly requested cpu_isa is unavailable on host CPU. */
     CHEETAH_NOT_INITIALIZED      = -9, /* cheetah_init() has not succeeded yet. */
     CHEETAH_OUT_OF_MEMORY        = -10,
     CHEETAH_INTERNAL_ERROR       = -11
 } CheetahResult;
 
-/* Reed-Solomon engine selection. */
+/* Reed-Solomon engine selection.
+   Every explicit engine (DIRECT .. FAFFT_DEG4) produces a 100% wire-invariant encoding across
+   all CPU ISAs, thread counts, and buffer size hints.
+   CHEETAH_ENGINE_AUTO selects the fastest family/basis for (K, R, hint_buffer_bytes, 1T vs MT);
+   distributed peers that may differ in host core count (with num_threads=0) or buffer hints
+   should specify an explicit CheetahEngine (e.g. CHEETAH_ENGINE_TOWER_LCH or CHEETAH_ENGINE_FAFFT)
+   or pass identical explicit (hint_buffer_bytes, num_threads >= 1). */
 typedef enum CheetahEngine {
-    CHEETAH_ENGINE_AUTO         = 0, /* Hardware-tuned automatic selection (recommended). */
-    CHEETAH_ENGINE_DIRECT       = 1, /* Direct GFNI Cauchy matrix / RAID-5 / RAID-6 fastpaths. */
+    CHEETAH_ENGINE_AUTO         = 0, /* Auto-tuned for (K, R, hint_buffer_bytes, 1T vs MT). */
+    CHEETAH_ENGINE_DIRECT       = 1, /* Direct Cauchy matrix / RAID-5 / RAID-6 fastpaths. */
     CHEETAH_ENGINE_GF256_LCH    = 2, /* Native GF(2^8) pruned LCH-AFFT (N <= 256). */
     CHEETAH_ENGINE_TOWER_LCH    = 3, /* GF(2^16) Subfield-Collapsed Quadratic Tower LCH (N <= 65536). */
     CHEETAH_ENGINE_FAFFT        = 4, /* Pure-GF(2^8) FAFFT+LCH (3B for N <= 32896; Deg-4 for N <= 65536). */
     CHEETAH_ENGINE_FAFFT_DIRECT = 5, /* Direct Frobenius-Folded FAFFT (Variant 3A, N <= 32896). */
     CHEETAH_ENGINE_FAFFT_DEG4   = 6  /* Degree-4 GF(2^32)/GF(2^8) FAFFT (Variant 4B, N <= 65536). */
 } CheetahEngine;
+
+/* Hardware SIMD backend selection (all ISAs share a 100% bit-exact wire format). */
+typedef enum CheetahCpuIsa {
+    CHEETAH_ISA_AUTO      = 0, /* Runtime-detected fastest ISA on host CPU (recommended). */
+    CHEETAH_ISA_SCALAR    = 1, /* Portable scalar C++20 backend (available on all CPUs). */
+    CHEETAH_ISA_SSSE3     = 2, /* x86-64 SSSE3 128-bit split-nibble LUT backend. */
+    CHEETAH_ISA_AVX2      = 3, /* x86-64 AVX2 256-bit split-nibble LUT backend (no GFNI required). */
+    CHEETAH_ISA_AVX2_GFNI = 4, /* x86-64 VEX AVX2 + VEX GFNI backend (256-bit, zero AVX-512). */
+    CHEETAH_ISA_NEON      = 5  /* ARM64 / ARM32 NEON 128-bit split-nibble LUT backend. */
+} CheetahCpuIsa;
 
 /* Flags for cheetah_plan_decode_ex(). */
 #define CHEETAH_DECODE_DATA_ONLY 0u /* Recover lost original shards only (erased parity may be NULL). */
@@ -117,9 +136,10 @@ typedef enum CheetahEngine {
 /* Configuration options for plan creation and workspace queries. */
 typedef struct CheetahOptions {
     uint32_t      struct_size; /* Must be sizeof(CheetahOptions). */
-    CheetahEngine engine;      /* Engine policy (default: CHEETAH_ENGINE_AUTO). */
-    uint32_t      num_threads; /* 0 = auto-tuned, 1 = single-threaded, >1 = N pinned threads. */
+    CheetahEngine engine;      /* Engine policy (default: CHEETAH_ENGINE_AUTO; explicit engine is wire-invariant across threads/hints). */
+    uint32_t      num_threads; /* 0 = auto-tuned (uses host CPU count), 1 = 1T, >1 = N worker threads (wire-deterministic across 1-vCPU vs multi-core hosts). */
     uint32_t      flags;       /* Reserved; must be 0. */
+    CheetahCpuIsa cpu_isa;     /* Backend ISA override (default: CHEETAH_ISA_AUTO). */
 } CheetahOptions;
 
 /* Opaque reusable codec plan (thread-safe across concurrent calls with disjoint workspaces). */
@@ -130,24 +150,33 @@ typedef struct CheetahPlan CheetahPlan;
    ============================================================================ */
 
 /*
-    Initialize Cheetah and verify CPU/OS support for VEX AVX2 + VEX GFNI.
+    Initialize Cheetah and perform runtime CPU feature detection.
     Thread-safe and idempotent. Must succeed before calling encode/decode/plan APIs.
-    Safe to call on CPUs without AVX2/GFNI: returns CHEETAH_PLATFORM_UNSUPPORTED.
+    Succeeds on all supported CPUs (automatically selecting AVX2+GFNI, AVX2, SSSE3,
+    ARM NEON, or portable scalar).
 */
 CHEETAH_EXPORT CheetahResult cheetah_init(void);
 
 /*
-    Returns 1 if the host CPU and OS support VEX AVX2 + GFNI, or 0 otherwise.
-    Safe to call before cheetah_init() and on pre-AVX2 CPUs.
+    Returns 1 if Cheetah can execute on this host CPU (always 1, since portable
+    scalar fallback is always available). Safe to call before cheetah_init().
 */
 CHEETAH_EXPORT int cheetah_is_supported(void);
 
-/* Return default-initialized CheetahOptions (engine = AUTO, num_threads = 1). */
+/*
+    Returns the fastest SIMD/scalar backend supported by both this binary and
+    the live host CPU/OS (never returns CHEETAH_ISA_AUTO). Safe to call before
+    cheetah_init() and on pre-AVX2/non-x86 CPUs.
+*/
+CHEETAH_EXPORT CheetahCpuIsa cheetah_detected_isa(void);
+
+/* Return default-initialized CheetahOptions (engine = AUTO, num_threads = 1, cpu_isa = AUTO). */
 CHEETAH_EXPORT CheetahOptions cheetah_options_default(void);
 
-/* Human-readable constant strings for status codes and engines. */
+/* Human-readable constant strings for status codes, engines, and CPU ISAs. */
 CHEETAH_EXPORT const char* cheetah_result_string(CheetahResult result);
 CHEETAH_EXPORT const char* cheetah_engine_name(CheetahEngine engine);
+CHEETAH_EXPORT const char* cheetah_isa_name(CheetahCpuIsa isa);
 
 /* Required pointer alignment (64) and shard byte-size granularity (64). */
 CHEETAH_EXPORT size_t cheetah_alignment(void);
@@ -236,6 +265,7 @@ CHEETAH_EXPORT void cheetah_plan_destroy(CheetahPlan* plan);
 
 /* Inspect resolved plan configuration. */
 CHEETAH_EXPORT CheetahEngine cheetah_plan_engine(const CheetahPlan* plan);
+CHEETAH_EXPORT CheetahCpuIsa cheetah_plan_isa(const CheetahPlan* plan);
 CHEETAH_EXPORT const char*   cheetah_plan_engine_detail(const CheetahPlan* plan);
 CHEETAH_EXPORT uint32_t      cheetah_plan_original_count(const CheetahPlan* plan);
 CHEETAH_EXPORT uint32_t      cheetah_plan_recovery_count(const CheetahPlan* plan);
