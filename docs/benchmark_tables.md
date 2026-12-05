@@ -2,9 +2,11 @@
 
 > Measured apples-to-apples on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** using identical aligned buffers, `CLOCK_MONOTONIC_RAW` median of 5–7 timed runs (after warmup), and mandatory 5-pattern exact MDS verification before accepting every measurement. All values report **Goodput** (`K·S / t_median`, SI decimal GB/s). Cheetah is compiled **strictly 256-bit AVX2 + VEX GFNI (`-mno-avx512*`)**, while upstream Leopard 2 is shown in **AVX2**, **AVX2+GFNI (256-bit VEX)**, **AVX-512VL (EVEX 256-bit)**, and **Native AUTO (Zen 5)** modes.
 
-![Single-Core Scaling vs Leopard](docs/charts/scaling_1t_vs_leopard.png)
-![Multi-Core L3 to True DRAM Crossover](docs/charts/scaling_mt_dram_vs_leopard.png)
-![Realistic Production Workloads](docs/charts/realistic_workloads_vs_leopard.png)
+### Headline Large-Code (`N > 256`) Benchmark Charts
+
+![Large-Code 64-Core Scaling vs Leopard](charts/headline_large_mt_vs_leopard.png)
+![Large-Code Single-Core Scaling vs Leopard](charts/headline_large_1t_vs_leopard.png)
+![Large-Code Production Workloads vs Leopard](charts/headline_large_workloads_vs_leopard.png)
 
 ### Single-Core (1T) Scaling — `S = 4 KiB`, Rate `K/N = 0.75` (`Enc / Dec` GB/s)
 
@@ -107,7 +109,10 @@
 | 49152+16384 (4GB) | **34.99 / 29.02** | 5.43 / 2.13 | 5.31 / 4.30 | 6.58 / 4.71 | 6.04 / 4.55 | **5.31x / 6.17x** |
 | 16448+16448 (2GB 50%) | **20.59 / 17.55** | 2.34 / 1.00 | 2.34 / 5.98 | 3.12 / 6.05 | 2.93 / 5.02 | **6.61x / 2.90x** |
 
-### Where Leopard 2 Is Faster
+### Small-Codeword (`N <= 256`) Charts & Where Leopard 2 Is Faster
+
+![Small-Code Single-Core Scaling vs Leopard & ISA-L](charts/small_1t_vs_leopard.png)
+![Small-Code Realistic Workloads vs Leopard & ISA-L](charts/small_workloads_vs_leopard.png)
 
 Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, and DRAM-resident Reed-Solomon erasure coding. Across our apples-to-apples benchmark suite, upstream **Leopard 2** (particularly its hand-specialized 256-bit `GFNI` backend) outperforms Cheetah in the following regimes (exact verified numbers from `results/vs_actual_leopard.csv`):
 
