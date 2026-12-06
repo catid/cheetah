@@ -1160,7 +1160,7 @@ CHEETAH_NOINLINE void leaf_stage_pass_gfni(uint8_t* planar,
 void gfni_lch_leaf5_planar(uint8_t* planar,
                            uint32_t n_blocks,
                            const LinTw32* base_tw5,
-                           const LinTw32 (*blk_diff)[24],
+                           const LinTw32 (*blk_diff)[26],
                            const uint8_t (*rel_tw)[9][16],
                            bool forward) noexcept {
     LinTw32 cur[5];
@@ -1999,7 +1999,7 @@ CHEETAH_NOINLINE void tower32_leaf_lin_loop(uint8_t* slab,
                                             uint32_t st_lo,
                                             uint32_t st_hi,
                                             const LinTw32* base_tw,
-                                            const LinTw32 (*tw_diff_lin)[24]) noexcept {
+                                            const LinTw32 (*tw_diff_lin)[26]) noexcept {
     if constexpr (Forward) {
         for (int s = static_cast<int>(st_hi); s >= static_cast<int>(st_lo); --s) {
             const uint32_t st = static_cast<uint32_t>(s);
@@ -2086,7 +2086,7 @@ void gfni_tower32_leaf_lin(uint8_t* slab,
                            uint32_t st_lo,
                            uint32_t st_hi,
                            const LinTw32* base_tw,
-                           const LinTw32 (*tw_diff_lin)[24],
+                           const LinTw32 (*tw_diff_lin)[26],
                            bool forward) noexcept {
     if (forward) {
         tower32_leaf_lin_loop<true>(slab, size, stride, st_lo, st_hi, base_tw, tw_diff_lin);

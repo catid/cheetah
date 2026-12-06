@@ -18,6 +18,10 @@ namespace fafft {
 namespace {
 
 using r1_gfni::GF256DecoupledF4Prepared;
+using r1_gfni::bary_accum_1_gf8_gfni;
+using r1_gfni::bary_accum_2_gf8_gfni;
+using r1_gfni::bary_accum_3_gf8_gfni;
+using r1_gfni::bary_accum_4_gf8_gfni;
 using r1_gfni::copy_mem_avx2;
 using r1_gfni::formal_deriv_cantor_range_avx2;
 using r1_gfni::formal_deriv_cantor_row_avx2;
@@ -25,6 +29,8 @@ using r1_gfni::formal_deriv_general_row_gfni;
 using r1_gfni::gf256_gl8_load_scale_gfni;
 using r1_gfni::gf256_r2_fwd_gfni;
 using r1_gfni::gf256_r2_fwd_lo_only_gfni;
+using r1_gfni::gf256_r2_fwd_lo_only_oop_gfni;
+using r1_gfni::gf256_r2_fwd_oop_gfni;
 using r1_gfni::gf256_r2_inv_gfni;
 using r1_gfni::gf256_r2_inv_zero_hi_gfni;
 using r1_gfni::gf256_r4_cantor_fwd_gfni;
@@ -37,6 +43,7 @@ using r1_gfni::gf256_scale_gl8_store_gfni;
 using r1_gfni::gf256_scale_mem_gfni;
 using r1_gfni::gf256_scale_store_nt_gfni;
 using r1_gfni::gf256_scale_xor_mem_gfni;
+using r1_gfni::gf256_xor_scale_inplace_gfni;
 using r1_gfni::raid5_xor_batch_avx2;
 using r1_gfni::sfence_x86;
 using r1_gfni::store_mem_nt_avx2;
@@ -51,6 +58,15 @@ inline GF256DecoupledF4Prepared prepare_gf256_decoupled_f4(uint8_t mu0, uint8_t 
 
 inline constexpr uint32_t kOrder8 = 256u;
 inline constexpr uint32_t kModulus8 = 255u;
+inline constexpr uint32_t kMaxBaryE = 12u;
+inline constexpr uint32_t kSpilloverCauchyMaxD = 32u;
+inline constexpr uint64_t kSpilloverCauchyMaxEntries = 131072ull;
+
+enum class SpilloverMode : uint8_t {
+    None = 0,
+    Cauchy = 1,
+    MiniLCH = 2
+};
 
 // Canonical GF(2^8) (0x11B) Cantor basis (s_j(v_j) == 1 for j = 0..7;
 // all 4 even stage pairs (0,1),(2,3),(4,5),(6,7) are exact F_4-decoupled with omega = kF4_W = 0xBC).
@@ -93,15 +109,6 @@ inline size_t clamp_tile_bytes(size_t chunk_bytes) noexcept {
 
 inline size_t align64(size_t n) noexcept {
     return (n + 63u) & ~size_t(63u);
-}
-
-// One-time cached hardware CCD count (zero sysfs I/O on workspace_bytes()/encode()/decode()).
-inline uint32_t cached_hw_num_ccds() noexcept {
-    static const uint32_t kCcds = []() {
-        const auto topo = discover_topology();
-        return std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_ccds));
-    }();
-    return kCcds;
 }
 
 inline void barrier_sync_r1(SpinBarrier* bar) noexcept {
@@ -179,19 +186,8 @@ void formal_deriv_parallel_r1(uint8_t* slab,
 }
 
 inline Regime1Profile choose_profile_auto(uint32_t K, uint32_t R) noexcept {
-    const uint32_t t_hi = next_pow2_u32(R);
-    const uint32_t p_lo = next_pow2_u32(K);
-    const bool high_fits = (t_hi + K) <= kOrder8;
-    const bool low_fits = (p_lo + R) <= kOrder8;
-    if (R <= K) {
-        if (high_fits) return Regime1Profile::HighRate;
-        if (low_fits) return Regime1Profile::LowRate;
-        return Regime1Profile::MidRateFull;
-    } else {
-        if (low_fits) return Regime1Profile::LowRate;
-        if (high_fits) return Regime1Profile::HighRate;
-        return Regime1Profile::MidRateFull;
-    }
+    // Stage 3: 100% Zero-MidRateFull across all (K, R) via Spillover Block-0!
+    return (R <= K) ? Regime1Profile::HighRate : Regime1Profile::LowRate;
 }
 
 }  // namespace
@@ -255,10 +251,18 @@ struct Regime1GF256LCH::Impl {
     uint32_t n_dim = 0;
     uint32_t block = 1;
     uint32_t block_dim = 0;
+    uint32_t bulk_k = 0;
+    uint32_t bulk_r = 0;
+    uint32_t spill = 0;
+    uint32_t spill_d = 0;
+    bool has_spillover = false;
+    SpilloverMode spill_mode = SpilloverMode::None;
     Regime1Profile profile = Regime1Profile::HighRate;
 
     uint32_t chunk_bytes = 4096;
     uint32_t num_threads_hint = 1;
+    uint32_t hw_num_ccds = 1;
+    size_t hw_l2_bytes = size_t{1024u} * 1024u;
     ParallelStrategy strategy = ParallelStrategy::ShardChunkParallel;
     uint8_t unroll = 2;
     size_t pf_bytes = 0;
@@ -283,11 +287,42 @@ struct Regime1GF256LCH::Impl {
     // Evaluation points & active-parent FWHT locator kernel (<= 256 entries!).
     std::array<uint8_t, 256> omega_pt{};
     std::array<uint8_t, 256> subspace_pt{};
+    std::array<uint8_t, 256> subspace_log{};
     std::array<int64_t, 256> fwht_log_g{};
+    std::array<uint8_t, 256> bary_w_logs{};
+
+    // Static Block-0 Spillover Interpolation tables (Cauchy or Mini-LCH).
+    std::vector<uint8_t> spill_cauchy{};
+    std::vector<uint8_t> spill_mini_lam_surv{};
+    std::vector<uint8_t> spill_mini_inv_lam_d{};
 
     // Precomputed MidRateFull systematic encode multipliers (zero FWHT at encode time!).
     std::array<uint8_t, 256> mid_enc_surv_lam{};
     std::array<uint8_t, 256> mid_enc_inv_ld{};
+
+    inline uint32_t coord_of_shard(uint32_t s) const noexcept {
+        if (M == 0u || profile == Regime1Profile::MidRateFull) return s;
+        if (profile == Regime1Profile::HighRate) {
+            if (s < K) {
+                if (has_spillover && s >= bulk_k) return M + (s - bulk_k);
+                return block + s;
+            }
+            return s - K;
+        }
+        if (s < K) return s;
+        const uint32_t r = s - K;
+        if (has_spillover && r >= bulk_r) return K + (r - bulk_r);
+        return block + r;
+    }
+
+    inline bool has_zero_punctured() const noexcept {
+        if (M == 0u) return false;
+        if (profile == Regime1Profile::HighRate) return has_spillover || (M == block);
+        if (profile == Regime1Profile::LowRate) {
+            return has_spillover ? (N == n_par) : ((block + M) == n_par);
+        }
+        return (N == n_par) && (M >= 2u);
+    }
 
     CHEETAH_NOINLINE_NOVEC uint8_t eval_s(
         uint32_t j, uint8_t x) const noexcept {
@@ -354,6 +389,146 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
+    CHEETAH_NOINLINE_NOVEC void eval_block0_locator_logs(
+        const uint8_t* erased_b0, uint8_t* out_logs) const noexcept {
+        const uint32_t T = block;
+        if (T <= 1u) {
+            if (T == 1u) out_logs[0] = 0u;
+            return;
+        }
+        int64_t ker[256];
+        int64_t f[256];
+        ker[0] = 0;
+        for (uint32_t i = 1u; i < T; ++i) {
+            ker[i] = static_cast<int64_t>(subspace_log[i]);
+        }
+        for (uint32_t i = 0u; i < T; ++i) {
+            f[i] = (erased_b0[i] != 0u) ? 1LL : 0LL;
+        }
+        for (uint32_t len = 1u; len < T; len <<= 1) {
+            const uint32_t step = len << 1;
+            for (uint32_t i = 0u; i < T; i += step) {
+                for (uint32_t j = 0u; j < len; ++j) {
+                    const int64_t ku = ker[i + j];
+                    const int64_t kv = ker[i + j + len];
+                    ker[i + j] = ku + kv;
+                    ker[i + j + len] = ku - kv;
+                    const int64_t fu = f[i + j];
+                    const int64_t fv = f[i + j + len];
+                    f[i + j] = fu + fv;
+                    f[i + j + len] = fu - fv;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < T; ++i) f[i] *= ker[i];
+        for (uint32_t len = 1u; len < T; len <<= 1) {
+            const uint32_t step = len << 1;
+            for (uint32_t i = 0u; i < T; i += step) {
+                for (uint32_t j = 0u; j < len; ++j) {
+                    const int64_t fu = f[i + j];
+                    const int64_t fv = f[i + j + len];
+                    f[i + j] = fu + fv;
+                    f[i + j + len] = fu - fv;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < T; ++i) {
+            out_logs[i] = mod_255_u32(static_cast<uint32_t>(f[i] >> block_dim));
+        }
+    }
+
+    CHEETAH_NOINLINE_NOVEC void init_spillover_static() {
+        const uint32_t d = spill_d;
+        if (profile == Regime1Profile::HighRate) {
+            if (d <= kSpilloverCauchyMaxD &&
+                static_cast<uint64_t>(M) * static_cast<uint64_t>(d) <= kSpilloverCauchyMaxEntries) {
+                spill_mode = SpilloverMode::Cauchy;
+                uint8_t inv_ws_der[256]{};
+                for (uint32_t j = 0u; j < d; ++j) {
+                    const uint8_t sj = omega_pt[M + j];
+                    uint8_t p = 1u;
+                    for (uint32_t l = 0u; l < d; ++l) {
+                        if (l != j) p = gf256_mul(p, static_cast<uint8_t>(sj ^ omega_pt[M + l]));
+                    }
+                    inv_ws_der[j] = gf256_inv(p);
+                }
+                spill_cauchy.resize(static_cast<size_t>(M) * d);
+                for (uint32_t i = 0u; i < M; ++i) {
+                    const uint8_t ui = omega_pt[i];
+                    uint8_t wu = 1u;
+                    for (uint32_t j = 0u; j < d; ++j) {
+                        wu = gf256_mul(wu, static_cast<uint8_t>(ui ^ omega_pt[M + j]));
+                    }
+                    for (uint32_t j = 0u; j < d; ++j) {
+                        const uint8_t diff = static_cast<uint8_t>(ui ^ omega_pt[M + j]);
+                        spill_cauchy[static_cast<size_t>(i) * d + j] =
+                            gf256_div(gf256_mul(wu, inv_ws_der[j]), diff);
+                    }
+                }
+            } else {
+                spill_mode = SpilloverMode::MiniLCH;
+                uint8_t er_b0[256]{};
+                uint8_t logs[256]{};
+                for (uint32_t i = 0u; i < M; ++i) er_b0[i] = 1u;
+                eval_block0_locator_logs(er_b0, logs);
+                spill_mini_lam_surv.resize(d);
+                for (uint32_t j = 0u; j < d; ++j) {
+                    spill_mini_lam_surv[j] = kGF256Tables.exp_table[logs[M + j]];
+                }
+                spill_mini_inv_lam_d.resize(M);
+                for (uint32_t i = 0u; i < M; ++i) {
+                    spill_mini_inv_lam_d[i] = kGF256Tables.exp_table[kModulus8 - logs[i]];
+                }
+            }
+        } else {
+            if (d <= kSpilloverCauchyMaxD &&
+                static_cast<uint64_t>(K) * static_cast<uint64_t>(d) <= kSpilloverCauchyMaxEntries) {
+                spill_mode = SpilloverMode::Cauchy;
+                uint8_t inv_wu_der[256]{};
+                for (uint32_t j = 0u; j < d; ++j) {
+                    const uint8_t uj = omega_pt[K + j];
+                    uint8_t p = 1u;
+                    for (uint32_t l = 0u; l < d; ++l) {
+                        if (l != j) p = gf256_mul(p, static_cast<uint8_t>(uj ^ omega_pt[K + l]));
+                    }
+                    inv_wu_der[j] = gf256_inv(p);
+                }
+                uint8_t wu_s[256]{};
+                for (uint32_t i = 0u; i < K; ++i) {
+                    const uint8_t si = omega_pt[i];
+                    uint8_t p = 1u;
+                    for (uint32_t j = 0u; j < d; ++j) {
+                        p = gf256_mul(p, static_cast<uint8_t>(si ^ omega_pt[K + j]));
+                    }
+                    wu_s[i] = p;
+                }
+                spill_cauchy.resize(static_cast<size_t>(d) * K);
+                for (uint32_t j = 0u; j < d; ++j) {
+                    const uint8_t uj = omega_pt[K + j];
+                    for (uint32_t i = 0u; i < K; ++i) {
+                        const uint8_t diff = static_cast<uint8_t>(uj ^ omega_pt[i]);
+                        spill_cauchy[static_cast<size_t>(j) * K + i] =
+                            gf256_div(gf256_mul(wu_s[i], inv_wu_der[j]), diff);
+                    }
+                }
+            } else {
+                spill_mode = SpilloverMode::MiniLCH;
+                uint8_t er_b0[256]{};
+                uint8_t logs[256]{};
+                for (uint32_t j = 0u; j < d; ++j) er_b0[K + j] = 1u;
+                eval_block0_locator_logs(er_b0, logs);
+                spill_mini_lam_surv.resize(K);
+                for (uint32_t i = 0u; i < K; ++i) {
+                    spill_mini_lam_surv[i] = kGF256Tables.exp_table[logs[i]];
+                }
+                spill_mini_inv_lam_d.resize(d);
+                for (uint32_t j = 0u; j < d; ++j) {
+                    spill_mini_inv_lam_d[j] = kGF256Tables.exp_table[kModulus8 - logs[K + j]];
+                }
+            }
+        }
+    }
+
     CHEETAH_NOINLINE_NOVEC void init(
         const ScheduleConfig& cfg, bool nt_stores, Regime1Profile force_profile) {
         N = cfg.N;
@@ -367,6 +542,13 @@ struct Regime1GF256LCH::Impl {
         chunk_bytes = static_cast<uint32_t>(clamp_tile_bytes(cfg.chunk_bytes));
         num_threads_hint = std::max<uint32_t>(1u, cfg.num_threads);
         strategy = cfg.parallel_strategy;
+        // Capture hardware topology once at plan creation (ZERO lazy allocs in hot/noexcept paths!).
+        {
+            const auto topo = discover_topology();
+            hw_num_ccds = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_ccds));
+            hw_l2_bytes =
+                (topo.caches.l2_bytes >= 256u * 1024u) ? topo.caches.l2_bytes : (size_t{1024u} * 1024u);
+        }
         unroll = std::clamp<uint8_t>(cfg.unroll_factor == 0 ? 2 : cfg.unroll_factor, 1u, 4u);
         pf_bytes = static_cast<size_t>(cfg.prefetch_distance) * 64u;
 
@@ -465,7 +647,13 @@ struct Regime1GF256LCH::Impl {
             }
         }
 
-        // Select 3-profile layout (HighRate -> LowRate -> MidRateFull).
+        // Select Zero-MidRateFull layout (HighRate / LowRate + Spillover; keep explicit legacy MidRateFull).
+        bulk_k = K;
+        bulk_r = M;
+        spill = 0u;
+        spill_d = 0u;
+        has_spillover = false;
+        spill_mode = SpilloverMode::None;
         if (M == 0) {
             profile = Regime1Profile::HighRate;
             block = 1;
@@ -475,16 +663,24 @@ struct Regime1GF256LCH::Impl {
                                                               : force_profile;
             if (profile == Regime1Profile::HighRate) {
                 block = next_pow2_u32(M);
-                if (block + K > kOrder8) {
-                    throw std::invalid_argument("Regime1GF256LCH: HighRate exceeds 256");
+                if (block >= kOrder8) {
+                    throw std::invalid_argument("Regime1GF256LCH: HighRate requires M <= 128");
                 }
-                n_par = next_pow2_u32(block + K);
+                n_par = std::min<uint32_t>(kOrder8, next_pow2_u32(block + K));
+                bulk_k = std::min<uint32_t>(K, n_par - block);
+                spill = K - bulk_k;
+                spill_d = block - M;
+                has_spillover = (spill > 0u);
             } else if (profile == Regime1Profile::LowRate) {
                 block = next_pow2_u32(K);
-                if (block + M > kOrder8) {
-                    throw std::invalid_argument("Regime1GF256LCH: LowRate exceeds 256");
+                if (block >= kOrder8) {
+                    throw std::invalid_argument("Regime1GF256LCH: LowRate requires K <= 128");
                 }
-                n_par = next_pow2_u32(block + M);
+                n_par = std::min<uint32_t>(kOrder8, next_pow2_u32(block + M));
+                bulk_r = std::min<uint32_t>(M, n_par - block);
+                spill = M - bulk_r;
+                spill_d = block - K;
+                has_spillover = (spill > 0u);
             } else {
                 n_par = next_pow2_u32(N);
                 block = n_par;
@@ -526,9 +722,12 @@ struct Regime1GF256LCH::Impl {
         }
 
         // Precompute active-parent FWHT kernel for g[j] = log(subspace_pt[j]).
+        subspace_log.fill(0);
         fwht_log_g.fill(0);
         for (uint32_t j = 1; j < n_par; ++j) {
-            fwht_log_g[j] = static_cast<int64_t>(kGF256Tables.log_table[subspace_pt[j]]);
+            const uint8_t lg = kGF256Tables.log_table[subspace_pt[j]];
+            subspace_log[j] = lg;
+            fwht_log_g[j] = static_cast<int64_t>(lg);
         }
         for (uint32_t len = 1u; len < n_par; len <<= 1) {
             const uint32_t step = len << 1;
@@ -540,6 +739,27 @@ struct Regime1GF256LCH::Impl {
                     fwht_log_g[i + j + len] = u - v;
                 }
             }
+        }
+
+        // Precompute generalized-RS barycentric weights W'(data)/W(parity) over exact D_full!
+        bary_w_logs.fill(0);
+        if (M > 0 && !(profile == Regime1Profile::HighRate && M == 1u)) {
+            uint8_t bmask[256]{};
+            if (profile == Regime1Profile::HighRate) {
+                const uint32_t start = has_spillover ? M : block;
+                for (uint32_t i = start; i < n_par; ++i) bmask[i] = 1u;
+            } else if (profile == Regime1Profile::LowRate) {
+                const uint32_t end = has_spillover ? K : block;
+                for (uint32_t i = 0u; i < end; ++i) bmask[i] = 1u;
+            } else {
+                for (uint32_t i = 0u; i < K; ++i) bmask[i] = 1u;
+            }
+            eval_locator_logs(bmask, bary_w_logs.data());
+        }
+
+        // Precompute static Spillover Block-0 Interpolation tables (Cauchy or Mini-LCH).
+        if (M > 0 && has_spillover) {
+            init_spillover_static();
         }
 
         // Precompute MidRateFull systematic encode multipliers (erased = [K..n_par-1]).
@@ -1167,14 +1387,66 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
+    // Out-of-place FFT reading immutable `src` into `dst` (fuses top R2 stage on 1T pruned pass).
+    void fft_slab_from_src(uint8_t* dst,
+                           const uint8_t* src,
+                           uint32_t size,
+                           uint32_t shift,
+                           size_t stride,
+                           uint32_t out_lim,
+                           uint32_t lt,
+                           uint32_t ts,
+                           SpinBarrier* bar) const noexcept {
+        if (size == 0u || out_lim == 0u) return;
+        if (size == 1u) {
+            if (lt == 0u) copy_mem_avx2(dst, src, stride);
+            if (ts > 1u) barrier_sync_r1(bar);
+            return;
+        }
+        if ((ts <= 1u || !bar) && out_lim < size) {
+            const uint32_t q = log2_pow2_u32(size);
+            const uint32_t half = size >> 1;
+            const uint32_t st = q - 1u;
+            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
+            if (out_lim <= half) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    gf256_r2_fwd_lo_only_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                                  src + static_cast<size_t>(i) * stride,
+                                                  src + static_cast<size_t>(i + half) * stride,
+                                                  tw, stride);
+                }
+                fft_serial_rec(dst, q - 1u, shift, stride, out_lim);
+                return;
+            }
+            for (uint32_t i = 0u; i < half; ++i) {
+                gf256_r2_fwd_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                      dst + static_cast<size_t>(i + half) * stride,
+                                      src + static_cast<size_t>(i) * stride,
+                                      src + static_cast<size_t>(i + half) * stride,
+                                      tw, stride);
+            }
+            fft_serial_rec(dst, q - 1u, shift, stride, half);
+            fft_serial_rec(dst + static_cast<size_t>(half) * stride, q - 1u, shift + half, stride,
+                           out_lim - half);
+            return;
+        }
+        for (uint32_t i = lt; i < size; i += ts) {
+            copy_mem_avx2(dst + static_cast<size_t>(i) * stride,
+                          src + static_cast<size_t>(i) * stride, stride);
+        }
+        if (ts > 1u) barrier_sync_r1(bar);
+        fft_slab(dst, size, shift, stride, out_lim, lt, ts, bar);
+    }
+
     // ========================================================================
     // Zero-Allocation Decode Metadata Prefix & Adaptive 4-Strategy Dispatcher
     // ========================================================================
 
     struct ErasedItem {
-        uint16_t index;
+        uint16_t index;  // local row inside block [0..block-1]
+        uint16_t slot;   // shard slot [0..N-1], or UINT16_MAX for punctured LowRate B0 slot
         uint8_t scale;
-        uint8_t pad;
+        uint8_t pad[3];
     };
 
     struct HighBlockMeta {
@@ -1188,34 +1460,180 @@ struct Regime1GF256LCH::Impl {
     struct LowParBlockMeta {
         uint32_t off;
         uint32_t in_lim;
+        uint32_t erased_out_lim;
+        uint32_t item_begin;
+        uint32_t item_count;
         uint8_t factor;
         uint8_t pad[3];
     };
+
+    // Stage-3 #6B: Sparse-Block Mask-Guided Recursive Subtree-Skipping FFT (`tw ^ 1` Right-Only).
+    static inline bool use_sparse_block_fft(uint32_t m,
+                                            uint32_t T,
+                                            uint32_t ts,
+                                            SpinBarrier* bar) noexcept {
+        return (ts <= 1u || !bar) && m > 0u && T >= 2u && (m * 4u <= T);
+    }
+
+    template <typename LeafFn>
+    void fft_sparse_rec(uint8_t* slab,
+                        uint32_t q,
+                        uint32_t shift,
+                        size_t stride,
+                        uint32_t local_base,
+                        const ErasedItem* targets,
+                        uint32_t tb,
+                        uint32_t te,
+                        LeafFn&& leaf_fn) const noexcept {
+        if (tb >= te) return;
+        if (q == 0u) {
+            leaf_fn(tb, slab);
+            return;
+        }
+        if (q > 8u) return;
+        const uint32_t size = uint32_t{1} << q;
+        const uint32_t half = size >> 1;
+        const uint32_t mid = local_base + half;
+        uint32_t tm = tb;
+        while (tm < te && targets[tm].index < mid) ++tm;
+        const bool has_lo = (tm > tb);
+        const bool has_hi = (tm < te);
+        const uint32_t st = q - 1u;
+        const uint8_t tw = stage_tw[st][shift >> q];
+
+        if (has_lo && !has_hi) {
+            for (uint32_t i = 0u; i < half; ++i) {
+                gf256_r2_fwd_lo_only_gfni(slab + static_cast<size_t>(i) * stride,
+                                          slab + static_cast<size_t>(i + half) * stride,
+                                          tw, stride);
+            }
+            fft_sparse_rec(slab, q - 1u, shift, stride, local_base, targets, tb, tm, leaf_fn);
+            return;
+        }
+        if (!has_lo && has_hi) {
+            // Right-only pruning: y' = x ^ (tw ^ 1) * y compacted contiguously into slab[0..half-1]!
+            const uint8_t tw1 = static_cast<uint8_t>(tw ^ 1u);
+            if (tw1 != 0u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    gf256_r2_fwd_lo_only_gfni(slab + static_cast<size_t>(i) * stride,
+                                              slab + static_cast<size_t>(i + half) * stride,
+                                              tw1, stride);
+                }
+            }
+            fft_sparse_rec(slab, q - 1u, shift + half, stride, mid, targets, tm, te, leaf_fn);
+            return;
+        }
+        if ((te - tb) * 4u >= size) {
+            const uint32_t lim = static_cast<uint32_t>(targets[te - 1u].index - local_base) + 1u;
+            fft_serial_rec(slab, q, shift, stride, lim);
+            for (uint32_t idx = tb; idx < te; ++idx) {
+                const uint32_t phys = static_cast<uint32_t>(targets[idx].index - local_base);
+                leaf_fn(idx, slab + static_cast<size_t>(phys) * stride);
+            }
+            return;
+        }
+        for (uint32_t i = 0u; i < half; ++i) {
+            gf256_r2_fwd_gfni(slab + static_cast<size_t>(i) * stride,
+                              slab + static_cast<size_t>(i + half) * stride,
+                              tw, stride, pf_bytes, unroll);
+        }
+        fft_sparse_rec(slab, q - 1u, shift, stride, local_base, targets, tb, tm, leaf_fn);
+        fft_sparse_rec(slab + static_cast<size_t>(half) * stride, q - 1u, shift + half, stride,
+                       mid, targets, tm, te, leaf_fn);
+    }
+
+    // Out-of-place sparse top stage keeping `src` (`z_coeffs`) completely immutable!
+    template <typename LeafFn>
+    void fft_sparse_from_src(uint8_t* dst,
+                             const uint8_t* src,
+                             uint32_t q,
+                             uint32_t shift,
+                             size_t stride,
+                             const ErasedItem* targets,
+                             uint32_t count,
+                             LeafFn&& leaf_fn) const noexcept {
+        if (count == 0u) return;
+        if (q == 0u) {
+            copy_mem_avx2(dst, src, stride);
+            leaf_fn(0u, dst);
+            return;
+        }
+        if (q > 8u) return;
+        const uint32_t size = uint32_t{1} << q;
+        const uint32_t half = size >> 1;
+        uint32_t tm = 0u;
+        while (tm < count && targets[tm].index < half) ++tm;
+        const bool has_lo = (tm > 0u);
+        const bool has_hi = (tm < count);
+        const uint32_t st = q - 1u;
+        const uint8_t tw = stage_tw[st][shift >> q];
+
+        if (has_lo && !has_hi) {
+            for (uint32_t i = 0u; i < half; ++i) {
+                gf256_r2_fwd_lo_only_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                              src + static_cast<size_t>(i) * stride,
+                                              src + static_cast<size_t>(i + half) * stride,
+                                              tw, stride);
+            }
+            fft_sparse_rec(dst, q - 1u, shift, stride, 0u, targets, 0u, tm, leaf_fn);
+            return;
+        }
+        if (!has_lo && has_hi) {
+            const uint8_t tw1 = static_cast<uint8_t>(tw ^ 1u);
+            for (uint32_t i = 0u; i < half; ++i) {
+                gf256_r2_fwd_lo_only_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                              src + static_cast<size_t>(i) * stride,
+                                              src + static_cast<size_t>(i + half) * stride,
+                                              tw1, stride);
+            }
+            fft_sparse_rec(dst, q - 1u, shift + half, stride, half, targets, tm, count, leaf_fn);
+            return;
+        }
+        for (uint32_t i = 0u; i < half; ++i) {
+            gf256_r2_fwd_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                  dst + static_cast<size_t>(i + half) * stride,
+                                  src + static_cast<size_t>(i) * stride,
+                                  src + static_cast<size_t>(i + half) * stride,
+                                  tw, stride);
+        }
+        fft_sparse_rec(dst, q - 1u, shift, stride, 0u, targets, 0u, tm, leaf_fn);
+        fft_sparse_rec(dst + static_cast<size_t>(half) * stride, q - 1u, shift + half, stride,
+                       half, targets, tm, count, leaf_fn);
+    }
 
     size_t metadata_scratch_bytes() const noexcept {
         if (M == 0 || (profile == Regime1Profile::HighRate && M == 1u)) return 0;
         const size_t b_mask = align64(static_cast<size_t>(n_par) * sizeof(uint8_t));
         const size_t b_logs = align64(static_cast<size_t>(n_par) * sizeof(uint8_t));
+        size_t alg_meta = 0u;
         if (profile == Regime1Profile::HighRate) {
             const uint32_t T = block;
             const uint32_t num_blocks = n_par / T;
-            return b_mask + b_logs +
-                   align64(static_cast<size_t>(T) * sizeof(uint8_t)) +
-                   align64(static_cast<size_t>(num_blocks) * sizeof(HighBlockMeta)) +
-                   align64(static_cast<size_t>(M) * sizeof(ErasedItem));
-        }
-        if (profile == Regime1Profile::LowRate) {
+            alg_meta = b_mask + b_logs +
+                       align64(static_cast<size_t>(T) * sizeof(uint8_t)) +
+                       align64(static_cast<size_t>(num_blocks) * sizeof(HighBlockMeta)) +
+                       align64(static_cast<size_t>(M) * sizeof(ErasedItem)) +
+                       align64(static_cast<size_t>(T) * sizeof(ErasedItem));
+        } else if (profile == Regime1Profile::LowRate) {
             const uint32_t P = block;
             const uint32_t num_blocks = n_par / P;
-            return b_mask + b_logs +
-                   align64(static_cast<size_t>(n_par) * sizeof(uint8_t)) +
-                   align64(static_cast<size_t>(K) * sizeof(ErasedItem)) +
-                   align64(static_cast<size_t>(num_blocks) * sizeof(LowParBlockMeta));
+            alg_meta = b_mask + b_logs +
+                       align64(static_cast<size_t>(n_par) * sizeof(uint8_t)) +
+                       align64(static_cast<size_t>(K) * sizeof(ErasedItem)) +
+                       align64(static_cast<size_t>(P) * sizeof(ErasedItem)) +
+                       align64(static_cast<size_t>(num_blocks) * sizeof(LowParBlockMeta)) +
+                       align64(static_cast<size_t>(M) * sizeof(ErasedItem));
+        } else {
+            // MidRateFull
+            alg_meta = b_mask + b_logs +
+                       align64(static_cast<size_t>(N) * sizeof(uint8_t)) +
+                       align64(static_cast<size_t>(M) * sizeof(ErasedItem));
         }
-        // MidRateFull
-        return b_mask + b_logs +
-               align64(static_cast<size_t>(N) * sizeof(uint8_t)) +
-               align64(static_cast<size_t>(M) * sizeof(ErasedItem));
+        // Stage-3 #6A: explicit zero-alloc scratch for Wider Barycentric (log_D[K], surv_slots[K], log_N[kMaxBaryE]).
+        const size_t bary_meta = align64(static_cast<size_t>(K) * sizeof(uint8_t)) +
+                                 align64(static_cast<size_t>(K) * sizeof(uint16_t)) +
+                                 align64(static_cast<size_t>(kMaxBaryE) * sizeof(uint8_t));
+        return std::max(alg_meta, bary_meta);
     }
 
     size_t slab_rows() const noexcept {
@@ -1233,23 +1651,31 @@ struct Regime1GF256LCH::Impl {
                                     uint32_t nt,
                                     uint32_t ccds) const noexcept {
         if (shard_bytes == 0) return 0;
-        const size_t base = std::min(shard_bytes, static_cast<size_t>(chunk_bytes));
+        size_t cap = std::min(shard_bytes, static_cast<size_t>(chunk_bytes));
         if (strat == ParallelStrategy::ShardChunkParallel && nt > 1u) {
             const size_t per_t = (shard_bytes / nt) & ~size_t(63u);
-            return std::min(shard_bytes, std::min(base, std::max<size_t>(64u, per_t)));
-        }
-        if (strat == ParallelStrategy::Hybrid2DCCD && nt > 1u) {
+            cap = std::min(cap, std::max<size_t>(64u, per_t));
+        } else if (strat == ParallelStrategy::Hybrid2DCCD && nt > 1u) {
             const uint32_t eff_ccds = std::max<uint32_t>(1u, std::min<uint32_t>(nt, ccds));
             const size_t per_ccd = (shard_bytes / eff_ccds) & ~size_t(63u);
-            return std::min(shard_bytes, std::min(base, std::max<size_t>(64u, per_ccd)));
+            cap = std::min(cap, std::max<size_t>(64u, per_ccd));
         }
-        return clamp_tile_bytes(base);
+        // Stage-3 #2A: unconditional private-L2 slab cap for BOTH SingleThread & ShardChunkParallel!
+        const size_t rows = slab_rows();
+        if (rows > 0u && (strat == ParallelStrategy::SingleThread ||
+                          strat == ParallelStrategy::ShardChunkParallel)) {
+            const size_t l2_target = (hw_l2_bytes * 5u) / 8u;
+            size_t l2_cap = (l2_target / rows) & ~size_t(63u);
+            if (l2_cap < 64u) l2_cap = 64u;
+            if (cap > l2_cap) cap = l2_cap;
+        }
+        return std::min(shard_bytes, clamp_tile_bytes(cap));
     }
 
     size_t required_workspace_bytes(size_t shard_bytes) const noexcept {
         if (M == 0 || shard_bytes == 0) return 0;
         if (profile == Regime1Profile::HighRate && M == 1u) return 0;
-        const uint32_t hw_ccds = cached_hw_num_ccds();
+        const uint32_t hw_ccds = hw_num_ccds;
         const size_t meta = metadata_scratch_bytes();
         const size_t tile = effective_tile_bytes_for(shard_bytes, strategy, num_threads_hint, hw_ccds);
         size_t sb = 0u;
@@ -1308,7 +1734,8 @@ struct Regime1GF256LCH::Impl {
         };
 
         if (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread) {
-            const size_t desired = std::min(shard_bytes, static_cast<size_t>(chunk_bytes));
+            const size_t desired =
+                effective_tile_bytes_for(shard_bytes, ParallelStrategy::SingleThread, 1u, 1u);
             const size_t tile = fit_tile_to_budget(shard_bytes, desired, 1u, avail);
             const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
             for (size_t t = 0; t < num_tiles; ++t) {
@@ -1457,6 +1884,7 @@ struct Regime1GF256LCH::Impl {
                 if (max_out == 0) return CodecStatus::Ok;
             }
             const uint32_t T = block;
+            const uint32_t mapped_k = has_spillover ? bulk_k : K;
             return dispatch_tiles(
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -1466,8 +1894,8 @@ struct Regime1GF256LCH::Impl {
                     bool acc_init = false;
                     uint32_t pos = 0;
                     uint32_t shift = T;
-                    while (pos < K) {
-                        const uint32_t take = std::min(T, K - pos);
+                    while (pos < mapped_k) {
+                        const uint32_t take = std::min(T, mapped_k - pos);
                         uint8_t* dst_blk = acc_init ? tmp : acc;
                         for (uint32_t i = lt; i < T; i += ts) {
                             if (i < take) {
@@ -1491,40 +1919,173 @@ struct Regime1GF256LCH::Impl {
                         pos += take;
                         shift += T;
                     }
-                    fft_slab(acc, T, 0u, len, max_out, lt, ts, bar);
-                    for (uint32_t r = lt; r < max_out; r += ts) {
-                        if (!parity_write_mask || parity_write_mask[r] != 0) {
-                            store_shard_slice(parity_shards[r],
-                                              acc + static_cast<size_t>(r) * len, off, len);
+                    if (!acc_init) {
+                        for (uint32_t i = lt; i < T; i += ts) {
+                            std::memset(acc + static_cast<size_t>(i) * len, 0, len);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    }
+                    if (!has_spillover) {
+                        fft_slab(acc, T, 0u, len, max_out, lt, ts, bar);
+                        for (uint32_t r = lt; r < max_out; r += ts) {
+                            if (!parity_write_mask || parity_write_mask[r] != 0) {
+                                store_shard_slice(parity_shards[r],
+                                                  acc + static_cast<size_t>(r) * len, off, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                        return;
+                    }
+                    // Spillover HighRate Block-0 Interpolation:
+                    //   h0 = FFT_0(acc, T), delta[j] = h0[M+j] ^ (data[bulk_k+j] if j < spill else 0)
+                    fft_slab(acc, T, 0u, len, T, lt, ts, bar);
+                    for (uint32_t j = lt; j < spill; j += ts) {
+                        uint8_t* dst_d = acc + static_cast<size_t>(M + j) * len;
+                        if (!has_gl8_conj) {
+                            xor_mem_avx2(dst_d, data_shards[bulk_k + j] + off, len);
+                        } else {
+                            uint8_t* scratch = tmp + static_cast<size_t>(M + j) * len;
+                            load_shard_slice(scratch, data_shards[bulk_k + j], off, len);
+                            xor_mem_avx2(dst_d, scratch, len);
                         }
                     }
                     if (ts > 1u) barrier_sync_r1(bar);
+                    if (spill_mode == SpilloverMode::Cauchy) {
+                        const uint32_t d = spill_d;
+                        for (uint32_t i = lt; i < max_out; i += ts) {
+                            if (parity_write_mask && parity_write_mask[i] == 0) continue;
+                            uint8_t* row = acc + static_cast<size_t>(i) * len;
+                            const uint8_t* crow = spill_cauchy.data() + static_cast<size_t>(i) * d;
+                            for (uint32_t j = 0u; j < d; ++j) {
+                                gf256_scale_xor_mem_gfni(
+                                    row, acc + static_cast<size_t>(M + j) * len, crow[j], len);
+                            }
+                            store_shard_slice(parity_shards[i], row, off, len);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    } else {
+                        for (uint32_t i = lt; i < M; i += ts) {
+                            std::memset(tmp + static_cast<size_t>(i) * len, 0, len);
+                        }
+                        for (uint32_t j = lt; j < spill_d; j += ts) {
+                            gf256_scale_mem_gfni(tmp + static_cast<size_t>(M + j) * len,
+                                                 acc + static_cast<size_t>(M + j) * len,
+                                                 spill_mini_lam_surv[j], len);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                        ifft_slab(tmp, T, 0u, len, T, lt, ts, bar);
+                        formal_deriv_parallel_r1(tmp, T, len, all_unit_deriv, deriv_scale.data(),
+                                                 lt, ts, bar);
+                        fft_slab(tmp, T, 0u, len, max_out, lt, ts, bar);
+                        for (uint32_t i = lt; i < max_out; i += ts) {
+                            if (parity_write_mask && parity_write_mask[i] == 0) continue;
+                            uint8_t* row = acc + static_cast<size_t>(i) * len;
+                            gf256_scale_xor_mem_gfni(row, tmp + static_cast<size_t>(i) * len,
+                                                     spill_mini_inv_lam_d[i], len);
+                            store_shard_slice(parity_shards[i], row, off, len);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    }
                 });
         }
 
         if (profile == Regime1Profile::LowRate) {
             const uint32_t P = block;
+            const uint32_t mapped_r = has_spillover ? bulk_r : M;
+            uint32_t last_active_p_done = UINT32_MAX;
+            for (uint32_t pd = 0u; pd < mapped_r; pd += P) {
+                const uint32_t take = std::min(P, mapped_r - pd);
+                uint32_t blk_out = take;
+                if (parity_write_mask) {
+                    blk_out = 0u;
+                    for (uint32_t i = 0u; i < take; ++i) {
+                        if (parity_write_mask[pd + i] != 0) blk_out = i + 1u;
+                    }
+                }
+                if (blk_out > 0u) last_active_p_done = pd;
+            }
+            bool any_spill_write = false;
+            if (has_spillover) {
+                for (uint32_t j = 0u; j < spill; ++j) {
+                    if (!parity_write_mask || parity_write_mask[bulk_r + j] != 0) {
+                        any_spill_write = true;
+                        break;
+                    }
+                }
+            }
+            if (last_active_p_done == UINT32_MAX && !any_spill_write) return CodecStatus::Ok;
+
             return dispatch_tiles(
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
                     SpinBarrier* bar) {
                     uint8_t* coeffs = slab;
                     uint8_t* ev = slab + static_cast<size_t>(P) * len;
-                    for (uint32_t i = lt; i < P; i += ts) {
-                        if (i < K) {
+                    if (!has_spillover) {
+                        for (uint32_t i = lt; i < P; i += ts) {
+                            if (i < K) {
+                                load_shard_slice(coeffs + static_cast<size_t>(i) * len,
+                                                 data_shards[i], off, len);
+                            } else {
+                                std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                        ifft_slab(coeffs, P, 0u, len, K, lt, ts, bar);
+                    } else {
+                        for (uint32_t i = lt; i < K; i += ts) {
                             load_shard_slice(coeffs + static_cast<size_t>(i) * len,
                                              data_shards[i], off, len);
-                        } else {
-                            std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
                         }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (spill_mode == SpilloverMode::Cauchy) {
+                            for (uint32_t j = lt; j < spill_d; j += ts) {
+                                uint8_t* dst_row = coeffs + static_cast<size_t>(K + j) * len;
+                                std::memset(dst_row, 0, len);
+                                const uint8_t* crow =
+                                    spill_cauchy.data() + static_cast<size_t>(j) * K;
+                                for (uint32_t i = 0u; i < K; ++i) {
+                                    gf256_scale_xor_mem_gfni(
+                                        dst_row, coeffs + static_cast<size_t>(i) * len, crow[i],
+                                        len);
+                                }
+                                if (j < spill &&
+                                    (!parity_write_mask || parity_write_mask[bulk_r + j] != 0)) {
+                                    store_shard_slice(parity_shards[bulk_r + j], dst_row, off, len);
+                                }
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        } else {
+                            for (uint32_t i = lt; i < K; i += ts) {
+                                gf256_scale_mem_gfni(ev + static_cast<size_t>(i) * len,
+                                                     coeffs + static_cast<size_t>(i) * len,
+                                                     spill_mini_lam_surv[i], len);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                            ifft_slab(ev, P, 0u, len, K, lt, ts, bar);
+                            formal_deriv_parallel_r1(ev, P, len, all_unit_deriv,
+                                                     deriv_scale.data(), lt, ts, bar);
+                            fft_slab(ev, P, 0u, len, P, lt, ts, bar);
+                            for (uint32_t j = lt; j < spill_d; j += ts) {
+                                uint8_t* dst_row = coeffs + static_cast<size_t>(K + j) * len;
+                                gf256_scale_mem_gfni(dst_row,
+                                                     ev + static_cast<size_t>(K + j) * len,
+                                                     spill_mini_inv_lam_d[j], len);
+                                if (j < spill &&
+                                    (!parity_write_mask || parity_write_mask[bulk_r + j] != 0)) {
+                                    store_shard_slice(parity_shards[bulk_r + j], dst_row, off, len);
+                                }
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        }
+                        if (last_active_p_done == UINT32_MAX) return;
+                        ifft_slab(coeffs, P, 0u, len, P, lt, ts, bar);
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
-                    ifft_slab(coeffs, P, 0u, len, K, lt, ts, bar);
 
                     uint32_t p_done = 0;
                     uint32_t shift = P;
-                    while (p_done < M) {
-                        const uint32_t take = std::min(P, M - p_done);
+                    while (p_done <= last_active_p_done) {
+                        const uint32_t take = std::min(P, mapped_r - p_done);
                         uint32_t blk_out = take;
                         if (parity_write_mask) {
                             blk_out = 0;
@@ -1533,16 +2094,18 @@ struct Regime1GF256LCH::Impl {
                             }
                         }
                         if (blk_out > 0) {
-                            for (uint32_t i = lt; i < P; i += ts) {
-                                copy_mem_avx2(ev + static_cast<size_t>(i) * len,
-                                              coeffs + static_cast<size_t>(i) * len, len);
+                            const bool is_last = (p_done == last_active_p_done);
+                            uint8_t* ev_buf = is_last ? coeffs : ev;
+                            if (is_last) {
+                                fft_slab(coeffs, P, shift, len, blk_out, lt, ts, bar);
+                            } else {
+                                fft_slab_from_src(ev, coeffs, P, shift, len, blk_out, lt, ts, bar);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
-                            fft_slab(ev, P, shift, len, blk_out, lt, ts, bar);
                             for (uint32_t i = lt; i < blk_out; i += ts) {
                                 if (!parity_write_mask || parity_write_mask[p_done + i] != 0) {
                                     store_shard_slice(parity_shards[p_done + i],
-                                                      ev + static_cast<size_t>(i) * len, off, len);
+                                                      ev_buf + static_cast<size_t>(i) * len, off,
+                                                      len);
                                 }
                             }
                             if (ts > 1u) barrier_sync_r1(bar);
@@ -1622,6 +2185,344 @@ struct Regime1GF256LCH::Impl {
         if (use_nt_stores) sfence_x86();
     }
 
+    CodecStatus exec_raid5_decode(uint8_t* const* shards,
+                                  uint32_t erased_idx,
+                                  size_t shard_bytes,
+                                  PinnedThreadPool* pool) const {
+        const size_t num_stripes = shard_bytes / 64u;
+        if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
+            strategy == ParallelStrategy::SingleThread) {
+            decode_raid5_range(shards, erased_idx, 0, shard_bytes);
+        } else {
+            pool->dispatch_shard_chunk_parallel(
+                num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                    if (sb < se) {
+                        decode_raid5_range(shards, erased_idx, sb * 64u, (se - sb) * 64u);
+                    }
+                });
+        }
+        return CodecStatus::Ok;
+    }
+
+    // ========================================================================
+    // Stage-3 #6A: Wider Zero-FWHT Barycentric Streaming (1 <= E_d <= 12)
+    // ========================================================================
+
+    inline bool should_use_direct_bary(uint32_t e_d) const noexcept {
+        if (has_gl8_conj) return false;
+        if (M <= 1u || e_d == 0u || e_d > kMaxBaryE) return false;
+        const uint32_t num_blocks = std::max<uint32_t>(1u, n_par / block);
+        const uint32_t log2_t = std::max<uint32_t>(1u, block_dim);
+        return static_cast<uint64_t>(e_d) * static_cast<uint64_t>(K) <=
+               static_cast<uint64_t>(num_blocks) * static_cast<uint64_t>(block) *
+                   static_cast<uint64_t>(log2_t);
+    }
+
+    CHEETAH_NOINLINE_NOVEC void compute_bary_numerators(const uint32_t* c_erased,
+                                                        const uint32_t* c_psurv,
+                                                        uint32_t e_d,
+                                                        uint8_t* log_N) const noexcept {
+        for (uint32_t m = 0u; m < e_d; ++m) {
+            const uint32_t ce = c_erased[m];
+            uint32_t sum = bary_w_logs[ce];
+            for (uint32_t u = 0u; u < e_d; ++u) sum += subspace_log[ce ^ c_psurv[u]];
+            for (uint32_t t = 0u; t < e_d; ++t) {
+                if (t != m) sum += (kModulus8 - subspace_log[ce ^ c_erased[t]]);
+            }
+            log_N[m] = mod_255_u32(sum);
+        }
+    }
+
+    CHEETAH_NOINLINE_NOVEC uint8_t compute_bary_log_D_for_surv(uint32_t cs,
+                                                               bool is_parity,
+                                                               const uint32_t* c_erased,
+                                                               const uint32_t* c_psurv,
+                                                               uint32_t e_d) const noexcept {
+        uint32_t sum = bary_w_logs[cs];
+        for (uint32_t u = 0u; u < e_d; ++u) {
+            if (!is_parity || c_psurv[u] != cs) sum += subspace_log[cs ^ c_psurv[u]];
+        }
+        for (uint32_t m = 0u; m < e_d; ++m) {
+            sum += (kModulus8 - subspace_log[cs ^ c_erased[m]]);
+        }
+        return mod_255_u32(sum);
+    }
+
+    inline void compute_bary_group_coeffs(uint32_t cs,
+                                          uint8_t log_D,
+                                          const uint32_t* c_erased,
+                                          const uint8_t* log_N,
+                                          uint32_t g_start,
+                                          uint32_t g_end,
+                                          uint8_t* out4) const noexcept {
+        const uint32_t inv_ld = kModulus8 - log_D;
+        for (uint32_t m = g_start; m < g_end; ++m) {
+            const uint32_t lg = static_cast<uint32_t>(log_N[m]) + inv_ld +
+                                (kModulus8 - subspace_log[c_erased[m] ^ cs]);
+            out4[m - g_start] = kGF256Tables.exp_table[mod_255_u32(lg)];
+        }
+    }
+
+    static inline void dispatch_bary_group_gf8(uint8_t* const* dsts,
+                                               uint32_t gn,
+                                               const uint8_t* const* srcs,
+                                               const uint8_t* coeffs,
+                                               uint32_t cnt,
+                                               size_t off,
+                                               size_t len,
+                                               bool first_batch,
+                                               bool nt_store) noexcept {
+        if (gn == 1u) {
+            bary_accum_1_gf8_gfni(dsts[0], srcs, coeffs, cnt, off, len, first_batch, nt_store);
+        } else if (gn == 2u) {
+            bary_accum_2_gf8_gfni(dsts[0], dsts[1], srcs, coeffs, cnt, off, len, first_batch,
+                                  nt_store);
+        } else if (gn == 3u) {
+            bary_accum_3_gf8_gfni(dsts[0], dsts[1], dsts[2], srcs, coeffs, cnt, off, len,
+                                  first_batch, nt_store);
+        } else {
+            bary_accum_4_gf8_gfni(dsts[0], dsts[1], dsts[2], dsts[3], srcs, coeffs, cnt, off, len,
+                                  first_batch, nt_store);
+        }
+    }
+
+    CodecStatus exec_direct_bary_oneshot(uint8_t* const* shards,
+                                         const uint8_t* erased_mask,
+                                         uint32_t e_d,
+                                         uint32_t erased_par_cnt,
+                                         size_t shard_bytes,
+                                         CodecWorkspace& workspace,
+                                         PinnedThreadPool* pool,
+                                         DecodeMode mode) const {
+        uint8_t* cur = workspace.data();
+        uint8_t* surv_log_D = cur;
+        cur += align64(static_cast<size_t>(K) * sizeof(uint8_t));
+        uint16_t* surv_slots = reinterpret_cast<uint16_t*>(cur);
+        cur += align64(static_cast<size_t>(K) * sizeof(uint16_t));
+        uint8_t* log_N = cur;
+
+        uint32_t c_erased[kMaxBaryE] = {};
+        uint32_t c_psurv[kMaxBaryE] = {};
+        uint8_t* dsts[kMaxBaryE] = {};
+
+        uint32_t di = 0u;
+        for (uint32_t j = 0u; j < K && di < e_d; ++j) {
+            if (erased_mask[j] != 0u) {
+                dsts[di] = shards[j];
+                c_erased[di] = coord_of_shard(j);
+                ++di;
+            }
+        }
+        uint32_t pi = 0u;
+        for (uint32_t r = 0u; r < M && pi < e_d; ++r) {
+            if (erased_mask[K + r] == 0u) {
+                c_psurv[pi] = coord_of_shard(K + r);
+                ++pi;
+            }
+        }
+        compute_bary_numerators(c_erased, c_psurv, e_d, log_N);
+
+        uint32_t s_pos = 0u;
+        for (uint32_t j = 0u; j < K; ++j) {
+            if (erased_mask[j] != 0u) continue;
+            surv_slots[s_pos] = static_cast<uint16_t>(j);
+            surv_log_D[s_pos] =
+                compute_bary_log_D_for_surv(coord_of_shard(j), false, c_erased, c_psurv, e_d);
+            ++s_pos;
+        }
+        uint32_t p_added = 0u;
+        for (uint32_t r = 0u; r < M && p_added < e_d; ++r) {
+            if (erased_mask[K + r] != 0u) continue;
+            const uint32_t slot = K + r;
+            surv_slots[s_pos] = static_cast<uint16_t>(slot);
+            surv_log_D[s_pos] =
+                compute_bary_log_D_for_surv(c_psurv[p_added], true, c_erased, c_psurv, e_d);
+            ++s_pos;
+            ++p_added;
+        }
+
+        const size_t strip_cap = (e_d <= 4u) ? size_t{4096u} : size_t{2048u};
+        const size_t strip = std::min(shard_bytes, strip_cap) & ~size_t(63u);
+        const size_t eff_strip = std::max<size_t>(64u, strip);
+
+        auto run_range = [&](size_t off, size_t len) {
+            const uint8_t* bsrcs[8];
+            uint8_t bcoeffs[8 * 4];
+            for (size_t sub = 0u; sub < len; sub += eff_strip) {
+                const size_t slen = std::min(eff_strip, len - sub);
+                for (uint32_t sb = 0u; sb < s_pos; sb += 8u) {
+                    const uint32_t bcnt = std::min<uint32_t>(8u, s_pos - sb);
+                    for (uint32_t b = 0u; b < bcnt; ++b) {
+                        bsrcs[b] = shards[surv_slots[sb + b]];
+                    }
+                    const bool first = (sb == 0u);
+                    const bool last = (sb + bcnt == s_pos);
+                    for (uint32_t g = 0u; g < e_d; g += 4u) {
+                        const uint32_t g_end = std::min<uint32_t>(e_d, g + 4u);
+                        const uint32_t gn = g_end - g;
+                        for (uint32_t b = 0u; b < bcnt; ++b) {
+                            const uint32_t cs = coord_of_shard(surv_slots[sb + b]);
+                            compute_bary_group_coeffs(cs, surv_log_D[sb + b], c_erased, log_N, g,
+                                                      g_end, bcoeffs + b * 4u);
+                        }
+                        dispatch_bary_group_gf8(dsts + g, gn, bsrcs, bcoeffs, bcnt, off + sub, slen,
+                                                first, last && use_nt_stores);
+                    }
+                }
+            }
+            if (use_nt_stores) sfence_x86();
+        };
+
+        const size_t num_stripes = shard_bytes / 64u;
+        if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
+            strategy == ParallelStrategy::SingleThread) {
+            run_range(0u, shard_bytes);
+        } else {
+            pool->dispatch_shard_chunk_parallel(
+                num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                    if (sb < se) run_range(sb * 64u, (se - sb) * 64u);
+                });
+        }
+
+        if (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u) {
+            return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace,
+                                   pool);
+        }
+        return CodecStatus::Ok;
+    }
+
+    // ========================================================================
+    // Stage-3 #1: LowRate Clean-Block Fastpath (0 FWHT, 0 Scaling!)
+    // ========================================================================
+
+    uint32_t find_clean_low_parity_block(const uint8_t* erased_mask) const noexcept {
+        if (profile != Regime1Profile::LowRate || M == 0u) return 0u;
+        const uint32_t P = block;
+        const uint32_t mapped_bulk = has_spillover ? bulk_r : M;
+        const uint32_t num_full_par_blks = mapped_bulk / P;
+        for (uint32_t pb = 0u; pb < num_full_par_blks; ++pb) {
+            bool clean = true;
+            const uint32_t r0 = pb * P;
+            for (uint32_t i = 0u; i < P; ++i) {
+                if (erased_mask[K + r0 + i] != 0u) {
+                    clean = false;
+                    break;
+                }
+            }
+            if (clean) return pb + 1u;
+        }
+        return 0u;
+    }
+
+    CodecStatus exec_low_clean_block(uint8_t* const* shards,
+                                     const uint8_t* erased_mask,
+                                     uint32_t clean_blk,
+                                     size_t shard_bytes,
+                                     CodecWorkspace& workspace,
+                                     PinnedThreadPool* pool,
+                                     DecodeMode mode) const {
+        const uint32_t P = block;
+        const uint32_t num_blocks = n_par / P;
+        const uint32_t mapped_bulk = has_spillover ? bulk_r : M;
+        const bool rec_all = (mode == DecodeMode::RecoverAllErased);
+
+        uint32_t b0_out_lim = 0u;
+        for (uint32_t j = 0u; j < K; ++j) {
+            if (erased_mask[j] != 0u) b0_out_lim = j + 1u;
+        }
+        if (rec_all && has_spillover) {
+            for (uint32_t s = 0u; s < spill; ++s) {
+                if (erased_mask[K + bulk_r + s] != 0u) b0_out_lim = K + s + 1u;
+            }
+        }
+        uint32_t last_dirty_blk = 0u;
+        if (rec_all) {
+            for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                if (blk == clean_blk) continue;
+                const uint32_t p_off = (blk - 1u) * P;
+                if (p_off >= mapped_bulk) break;
+                const uint32_t take = std::min(P, mapped_bulk - p_off);
+                for (uint32_t i = 0u; i < take; ++i) {
+                    if (erased_mask[K + p_off + i] != 0u) {
+                        last_dirty_blk = blk;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const uint32_t clean_shift = clean_blk * P;
+        const uint32_t clean_p_off = (clean_blk - 1u) * P;
+
+        return dispatch_tiles(
+            shard_bytes, workspace, pool,
+            [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                SpinBarrier* bar) {
+                uint8_t* coeffs = slab;
+                uint8_t* ev = slab + static_cast<size_t>(P) * len;
+
+                for (uint32_t i = lt; i < P; i += ts) {
+                    load_shard_slice(coeffs + static_cast<size_t>(i) * len,
+                                     shards[K + clean_p_off + i], off, len);
+                }
+                if (ts > 1u) barrier_sync_r1(bar);
+                ifft_slab(coeffs, P, clean_shift, len, P, lt, ts, bar);
+
+                if (b0_out_lim > 0u) {
+                    const bool is_last = (last_dirty_blk == 0u);
+                    uint8_t* buf = is_last ? coeffs : ev;
+                    if (is_last) {
+                        fft_slab(coeffs, P, 0u, len, b0_out_lim, lt, ts, bar);
+                    } else {
+                        fft_slab_from_src(ev, coeffs, P, 0u, len, b0_out_lim, lt, ts, bar);
+                    }
+                    for (uint32_t j = lt; j < std::min(K, b0_out_lim); j += ts) {
+                        if (erased_mask[j] != 0u) {
+                            store_shard_slice(shards[j], buf + static_cast<size_t>(j) * len, off,
+                                              len);
+                        }
+                    }
+                    if (rec_all && has_spillover && b0_out_lim > K) {
+                        for (uint32_t s = lt; s < spill && (K + s) < b0_out_lim; s += ts) {
+                            if (erased_mask[K + bulk_r + s] != 0u) {
+                                store_shard_slice(shards[K + bulk_r + s],
+                                                  buf + static_cast<size_t>(K + s) * len, off, len);
+                            }
+                        }
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                }
+
+                if (last_dirty_blk > 0u) {
+                    for (uint32_t blk = 1u; blk <= last_dirty_blk; ++blk) {
+                        if (blk == clean_blk) continue;
+                        const uint32_t p_off = (blk - 1u) * P;
+                        if (p_off >= mapped_bulk) break;
+                        const uint32_t take = std::min(P, mapped_bulk - p_off);
+                        uint32_t blk_out = 0u;
+                        for (uint32_t i = 0u; i < take; ++i) {
+                            if (erased_mask[K + p_off + i] != 0u) blk_out = i + 1u;
+                        }
+                        if (blk_out == 0u) continue;
+                        const bool is_last = (blk == last_dirty_blk);
+                        uint8_t* buf = is_last ? coeffs : ev;
+                        if (is_last) {
+                            fft_slab(coeffs, P, blk * P, len, blk_out, lt, ts, bar);
+                        } else {
+                            fft_slab_from_src(ev, coeffs, P, blk * P, len, blk_out, lt, ts, bar);
+                        }
+                        for (uint32_t i = lt; i < blk_out; i += ts) {
+                            if (erased_mask[K + p_off + i] != 0u) {
+                                store_shard_slice(shards[K + p_off + i],
+                                                  buf + static_cast<size_t>(i) * len, off, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    }
+                }
+            });
+    }
+
     CHEETAH_NOINLINE CodecStatus decode_internal(uint8_t* const* shards,
                                 const uint8_t* erased_mask,
                                 size_t shard_bytes,
@@ -1630,60 +2531,72 @@ struct Regime1GF256LCH::Impl {
                                 DecodeMode mode) const {
         uint32_t erased_data_cnt = 0;
         uint32_t erased_par_cnt = 0;
+        uint32_t single_erased_idx = 0;
         for (uint32_t i = 0; i < K; ++i) {
-            if (erased_mask[i] != 0) ++erased_data_cnt;
+            if (erased_mask[i] != 0) {
+                ++erased_data_cnt;
+                single_erased_idx = i;
+            }
         }
         for (uint32_t r = 0; r < M; ++r) {
-            if (erased_mask[K + r] != 0) ++erased_par_cnt;
+            if (erased_mask[K + r] != 0) {
+                ++erased_par_cnt;
+                single_erased_idx = K + r;
+            }
         }
         const uint32_t total_erased = erased_data_cnt + erased_par_cnt;
         if (total_erased > M) return CodecStatus::TooManyErasures;
         if (total_erased == 0 || shard_bytes == 0) return CodecStatus::Ok;
+        // RecoverDataOnly with pure parity erasures: guaranteed 0-cost no-op!
         if (mode == DecodeMode::RecoverDataOnly && erased_data_cnt == 0) return CodecStatus::Ok;
 
-        // Erasures purely in parity: directly re-encode erased parities (zero FWHT!).
+        // M == 1 RAID-5 fastpath decode (0 workspace required!).
+        if (profile == Regime1Profile::HighRate && M == 1u) {
+            return exec_raid5_decode(shards, single_erased_idx, shard_bytes, pool);
+        }
+
+        const size_t meta_bytes = metadata_scratch_bytes();
+        if (workspace.data() == nullptr ||
+            workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+
+        // Stage-3 #1: 1-Loss Pure-XOR Fastpath (valid whenever zero punctured coordinates exist,
+        // incl. 1 parity erasure under RecoverAllErased -> skips full parity re-encode!).
+        if (total_erased == 1u && has_zero_punctured()) {
+            return exec_raid5_decode(shards, single_erased_idx, shard_bytes, pool);
+        }
+
+        // Pure multi-parity erasures under RecoverAllErased: masked parity re-encode!
         if (erased_data_cnt == 0) {
             return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
         }
 
-        // M == 1 RAID-5 fastpath decode (stack-batched 32 pointers -> ZERO heap allocations!).
-        if (profile == Regime1Profile::HighRate && M == 1u) {
-            uint32_t erased_idx = 0;
-            for (uint32_t i = 0; i < N; ++i) {
-                if (erased_mask[i] != 0) {
-                    erased_idx = i;
-                    break;
-                }
-            }
-            const size_t num_stripes = shard_bytes / 64u;
-            if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
-                strategy == ParallelStrategy::SingleThread) {
-                decode_raid5_range(shards, erased_idx, 0, shard_bytes);
-            } else {
-                pool->dispatch_shard_chunk_parallel(
-                    num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
-                        if (sb < se) {
-                            decode_raid5_range(shards, erased_idx, sb * 64u, (se - sb) * 64u);
-                        }
-                    });
-            }
-            return CodecStatus::Ok;
+        // Stage-3 #6A: Wider Zero-FWHT Barycentric Streaming (1 <= E_d <= 12, all 4 profiles!).
+        if (should_use_direct_bary(erased_data_cnt)) {
+            return exec_direct_bary_oneshot(shards, erased_mask, erased_data_cnt, erased_par_cnt,
+                                            shard_bytes, workspace, pool, mode);
         }
 
+        if (profile == Regime1Profile::LowRate) {
+            const uint32_t clean_blk = find_clean_low_parity_block(erased_mask);
+            if (clean_blk != 0u) {
+                return exec_low_clean_block(shards, erased_mask, clean_blk, shard_bytes, workspace,
+                                            pool, mode);
+            }
+            return decode_low_alg4(shards, erased_mask, erased_par_cnt, shard_bytes, workspace,
+                                   pool, mode);
+        }
         if (profile == Regime1Profile::HighRate) {
             return decode_high_alg5(shards, erased_mask, erased_par_cnt, shard_bytes, workspace,
                                     pool, mode);
-        }
-        if (profile == Regime1Profile::LowRate) {
-            return decode_low_alg4(shards, erased_mask, erased_par_cnt, shard_bytes, workspace,
-                                   pool, mode);
         }
         return decode_mid_generic(shards, erased_mask, shard_bytes, workspace, pool, mode);
     }
 
     CodecStatus decode_high_alg5(uint8_t* const* shards,
                                  const uint8_t* erased_mask,
-                                 uint32_t erased_par_cnt,
+                                 uint32_t /*erased_par_cnt*/,
                                  size_t shard_bytes,
                                  CodecWorkspace& workspace,
                                  PinnedThreadPool* pool,
@@ -1695,9 +2608,11 @@ struct Regime1GF256LCH::Impl {
         }
         const uint32_t T = block;
         const uint32_t num_blocks = n_par / T;
+        const uint32_t mapped_k = has_spillover ? bulk_k : K;
+        const bool rec_all = (mode == DecodeMode::RecoverAllErased);
 
         uint8_t* cur = workspace.data();
-        uint8_t* virt_erased = cur;
+        uint8_t* erased_parent = cur;
         cur += align64(static_cast<size_t>(n_par) * sizeof(uint8_t));
         uint8_t* loc_logs = cur;
         cur += align64(static_cast<size_t>(n_par) * sizeof(uint8_t));
@@ -1706,86 +2621,102 @@ struct Regime1GF256LCH::Impl {
         HighBlockMeta* blocks = reinterpret_cast<HighBlockMeta*>(cur);
         cur += align64(static_cast<size_t>(num_blocks) * sizeof(HighBlockMeta));
         ErasedItem* erased_items = reinterpret_cast<ErasedItem*>(cur);
+        cur += align64(static_cast<size_t>(M) * sizeof(ErasedItem));
+        ErasedItem* blk0_items = reinterpret_cast<ErasedItem*>(cur);
 
-        std::memset(virt_erased, 0, n_par);
-        uint32_t v_cnt = 0;
-
-        for (uint32_t r = 0; r < M; ++r) {
-            if (erased_mask[K + r] != 0) {
-                virt_erased[r] = 1;
-                ++v_cnt;
+        // Unified Zero-Virtual-Padding erased_parent (NO virtual padding up to T!).
+        std::memset(erased_parent, 0, n_par);
+        uint32_t e_tot = 0u;
+        for (uint32_t r = 0u; r < M; ++r) {
+            if (erased_mask[K + r] != 0u) {
+                erased_parent[r] = 1u;
+                ++e_tot;
             }
         }
-        for (uint32_t i = M; i < T; ++i) {
-            virt_erased[i] = 1;
-            ++v_cnt;
-        }
-        for (uint32_t j = 0; j < K; ++j) {
-            if (erased_mask[j] != 0) {
-                virt_erased[T + j] = 1;
-                ++v_cnt;
+        if (!has_spillover) {
+            for (uint32_t i = M; i < T; ++i) {
+                erased_parent[i] = 1u;
+                ++e_tot;
+            }
+        } else {
+            for (uint32_t j = 0u; j < spill; ++j) {
+                if (erased_mask[bulk_k + j] != 0u) {
+                    erased_parent[M + j] = 1u;
+                    ++e_tot;
+                }
             }
         }
-        if (v_cnt > T) return CodecStatus::TooManyErasures;
-
-        // Pad to EXACTLY T erasures (prefer surviving parity first, then trailing surviving data).
-        for (uint32_t r = 0; r < M && v_cnt < T; ++r) {
-            if (virt_erased[r] == 0) {
-                virt_erased[r] = 1;
-                ++v_cnt;
+        for (uint32_t j = 0u; j < mapped_k; ++j) {
+            if (erased_mask[j] != 0u) {
+                erased_parent[T + j] = 1u;
+                ++e_tot;
             }
         }
-        for (uint32_t j = K; j > 0 && v_cnt < T; --j) {
-            if (virt_erased[T + j - 1u] == 0) {
-                virt_erased[T + j - 1u] = 1;
-                ++v_cnt;
-            }
-        }
+        if (e_tot > T) return CodecStatus::TooManyErasures;
 
-        eval_locator_logs(virt_erased, loc_logs);
+        eval_locator_logs(erased_parent, loc_logs);
 
-        uint32_t blk0_active_lim = 0;
-        for (uint32_t i = 0; i < T; ++i) {
-            if (virt_erased[i] == 0) {
+        uint32_t blk0_active_lim = 0u;
+        uint32_t blk0_item_count = 0u;
+        uint32_t blk0_out_lim = 0u;
+        for (uint32_t i = 0u; i < T; ++i) {
+            if (erased_parent[i] == 0u) {
                 blk0_lam[i] = kGF256Tables.exp_table[loc_logs[i]];
                 blk0_active_lim = i + 1u;
             } else {
-                blk0_lam[i] = 0;
+                blk0_lam[i] = 0u;
+                if (i < M) {
+                    if (rec_all) {
+                        const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
+                        blk0_items[blk0_item_count++] = ErasedItem{
+                            static_cast<uint16_t>(i), static_cast<uint16_t>(K + i), inv_ld, {0, 0, 0}};
+                        blk0_out_lim = i + 1u;
+                    }
+                } else if (has_spillover && (i - M) < spill) {
+                    const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
+                    blk0_items[blk0_item_count++] = ErasedItem{
+                        static_cast<uint16_t>(i), static_cast<uint16_t>(bulk_k + (i - M)), inv_ld,
+                        {0, 0, 0}};
+                    blk0_out_lim = i + 1u;
+                }
             }
         }
 
-        const uint8_t c_n = c[n_dim];
-        const uint8_t p_nt = normalizer_p(n_par - T);
-        uint32_t total_erased_items = 0;
-
+        // Exact block factor: c_T / S_T(subspace_pt[bm.off]) (exact for gamma != 0!).
+        const uint8_t c_t = c[block_dim];
+        uint32_t total_erased_items = 0u;
+        uint32_t last_erased_blk = 0u;
         blocks[0] = HighBlockMeta{0u, 0u, 0u, 0u, 0u};
         for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
             auto& bm = blocks[blk];
             bm = HighBlockMeta{blk * T, 0u, 0u, total_erased_items, 0u};
-            if (bm.off >= T + K) continue;
-            const uint32_t take = std::min(T, (T + K) - bm.off);
-            for (uint32_t i = 0; i < take; ++i) {
+            if (bm.off >= T + mapped_k) continue;
+            const uint32_t take = std::min(T, (T + mapped_k) - bm.off);
+            for (uint32_t i = 0u; i < take; ++i) {
                 const uint32_t coord = bm.off + i;
-                if (virt_erased[coord] == 0) bm.surv_in_lim = i + 1u;
-                if (erased_mask[coord - T] != 0) bm.erased_out_lim = i + 1u;
+                if (erased_parent[coord] == 0u) bm.surv_in_lim = i + 1u;
+                if (erased_mask[coord - T] != 0u) bm.erased_out_lim = i + 1u;
             }
-            if (bm.erased_out_lim > 0) {
+            if (bm.erased_out_lim > 0u) {
+                last_erased_blk = blk;
                 const uint8_t s_t_shift = eval_s(block_dim, subspace_pt[bm.off]);
-                const uint8_t blk_factor = gf256_div(c_n, gf256_mul(p_nt, s_t_shift));
-                for (uint32_t i = 0; i < take; ++i) {
+                const uint8_t blk_factor = gf256_div(c_t, s_t_shift);
+                for (uint32_t i = 0u; i < take; ++i) {
                     const uint32_t coord = bm.off + i;
-                    if (erased_mask[coord - T] != 0) {
+                    const uint32_t data_j = coord - T;
+                    if (erased_mask[data_j] != 0u) {
                         const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[coord]];
                         const uint8_t reveal = gf256_mul(blk_factor, inv_ld);
-                        erased_items[total_erased_items++] =
-                            ErasedItem{static_cast<uint16_t>(i), reveal, 0u};
+                        erased_items[total_erased_items++] = ErasedItem{
+                            static_cast<uint16_t>(i), static_cast<uint16_t>(data_j), reveal,
+                            {0, 0, 0}};
                         ++bm.item_count;
                     }
                 }
             }
         }
 
-        const CodecStatus st = dispatch_tiles(
+        return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
                 SpinBarrier* bar) {
@@ -1796,11 +2727,11 @@ struct Regime1GF256LCH::Impl {
                 bool acc_init = false;
                 for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                     const auto& bm = blocks[blk];
-                    if (bm.surv_in_lim == 0) continue;
+                    if (bm.surv_in_lim == 0u) continue;
                     uint8_t* dst_blk = acc_init ? tmp : h_later;
-                    for (uint32_t i = lt; i < T; i += ts) {
+                    for (uint32_t i = lt; i < bm.surv_in_lim; i += ts) {
                         const uint32_t coord = bm.off + i;
-                        if (i < bm.surv_in_lim && virt_erased[coord] == 0) {
+                        if (erased_parent[coord] == 0u) {
                             load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
                                              shards[coord - T], off, len);
                         } else {
@@ -1819,57 +2750,153 @@ struct Regime1GF256LCH::Impl {
                         acc_init = true;
                     }
                 }
-                if (!acc_init) {
+
+                // Step 2: h_on_vt = FFT_0(h_later) (SKIPPED completely when !acc_init! [#2C]).
+                if (acc_init) {
+                    const uint32_t h_fft_lim = std::max(blk0_active_lim, blk0_out_lim);
+                    fft_slab(h_later, T, 0u, len, h_fft_lim, lt, ts, bar);
+                    if (blk0_item_count > 0u) {
+                        for (uint32_t idx = lt; idx < blk0_item_count; idx += ts) {
+                            const uint32_t coord = blk0_items[idx].index;
+                            const uint32_t slot = blk0_items[idx].slot;
+                            const uint8_t* src_row = h_later + static_cast<size_t>(coord) * len;
+                            if (!has_gl8_conj) {
+                                copy_mem_avx2(shards[slot] + off, src_row, len);
+                            } else {
+                                gf256_scale_gl8_store_gfni(shards[slot] + off, src_row, 1u,
+                                                           gl8_inv, len, false);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    }
+                    for (uint32_t i = lt; i < blk0_active_lim; i += ts) {
+                        uint8_t* row = h_later + static_cast<size_t>(i) * len;
+                        if (erased_parent[i] == 0u) {
+                            if (i < M) {
+                                if (!has_gl8_conj) {
+                                    gf256_xor_scale_inplace_gfni(row, shards[K + i] + off,
+                                                                 blk0_lam[i], len);
+                                } else {
+                                    uint8_t* p_tmp = tmp + static_cast<size_t>(i) * len;
+                                    load_shard_slice(p_tmp, shards[K + i], off, len);
+                                    gf256_xor_scale_inplace_gfni(row, p_tmp, blk0_lam[i], len);
+                                }
+                            } else if (has_spillover && (i - M) < spill) {
+                                const uint32_t sp_slot = bulk_k + (i - M);
+                                if (!has_gl8_conj) {
+                                    gf256_xor_scale_inplace_gfni(row, shards[sp_slot] + off,
+                                                                 blk0_lam[i], len);
+                                } else {
+                                    uint8_t* p_tmp = tmp + static_cast<size_t>(i) * len;
+                                    load_shard_slice(p_tmp, shards[sp_slot], off, len);
+                                    gf256_xor_scale_inplace_gfni(row, p_tmp, blk0_lam[i], len);
+                                }
+                            } else {
+                                gf256_scale_mem_gfni(row, row, blk0_lam[i], len);
+                            }
+                        } else {
+                            std::memset(row, 0, len);
+                        }
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                } else {
+                    for (uint32_t i = lt; i < blk0_active_lim; i += ts) {
+                        uint8_t* row = h_later + static_cast<size_t>(i) * len;
+                        if (erased_parent[i] == 0u) {
+                            if (i < M) {
+                                load_and_scale_shard_slice(row, shards[K + i], off, len,
+                                                           blk0_lam[i]);
+                            } else if (has_spillover && (i - M) < spill) {
+                                load_and_scale_shard_slice(row, shards[bulk_k + (i - M)], off, len,
+                                                           blk0_lam[i]);
+                            } else {
+                                std::memset(row, 0, len);
+                            }
+                        } else {
+                            std::memset(row, 0, len);
+                        }
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                }
+
+                // Step 3: z_coeffs = IFFT_0(z_eval0).
+                if (blk0_active_lim > 0u) {
+                    ifft_slab(h_later, T, 0u, len, blk0_active_lim, lt, ts, bar);
+                } else {
                     for (uint32_t i = lt; i < T; i += ts) {
                         std::memset(h_later + static_cast<size_t>(i) * len, 0, len);
                     }
                     if (ts > 1u) barrier_sync_r1(bar);
                 }
 
-                // Step 2: h_on_vt = FFT_0(h_later) ^ ftilde_0; z_eval0 = h_on_vt * Lambda_0.
-                fft_slab(h_later, T, 0u, len, blk0_active_lim, lt, ts, bar);
-                for (uint32_t i = lt; i < T; i += ts) {
-                    uint8_t* row = h_later + static_cast<size_t>(i) * len;
-                    if (i < blk0_active_lim && virt_erased[i] == 0) {
-                        uint8_t* p_tmp = tmp + static_cast<size_t>(i) * len;
-                        load_shard_slice(p_tmp, shards[K + i], off, len);
-                        xor_mem_avx2(row, p_tmp, len);
-                        gf256_scale_mem_gfni(row, row, blk0_lam[i], len);
+                // Step 4a: Evaluate FFT_blk(z_coeffs) ONLY on bulk data blocks with erased data!
+                // Keep z_coeffs in h_later IMMUTABLE whenever blk0_item_count > 0 or blk < last_erased_blk!
+                for (uint32_t blk = 1u; blk <= last_erased_blk; ++blk) {
+                    const auto& bm = blocks[blk];
+                    if (bm.erased_out_lim == 0u) continue;
+                    const ErasedItem* items = erased_items + bm.item_begin;
+                    const bool can_clobber = (blk0_item_count == 0u) && (blk == last_erased_blk);
+                    if (use_sparse_block_fft(bm.item_count, T, ts, bar)) {
+                        auto bulk_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
+                            scale_and_store_shard_slice(shards[items[tb].slot], row_ptr, off, len,
+                                                        items[tb].scale);
+                        };
+                        if (can_clobber) {
+                            fft_sparse_rec(h_later, block_dim, bm.off, len, 0u, items, 0u,
+                                           bm.item_count, bulk_leaf);
+                        } else {
+                            fft_sparse_from_src(tmp, h_later, block_dim, bm.off, len, items,
+                                                bm.item_count, bulk_leaf);
+                        }
                     } else {
-                        std::memset(row, 0, len);
+                        uint8_t* eval_buf = can_clobber ? h_later : tmp;
+                        if (can_clobber) {
+                            fft_slab(h_later, T, bm.off, len, bm.erased_out_lim, lt, ts, bar);
+                        } else {
+                            fft_slab_from_src(tmp, h_later, T, bm.off, len, bm.erased_out_lim, lt,
+                                              ts, bar);
+                        }
+                        for (uint32_t idx = lt; idx < bm.item_count; idx += ts) {
+                            scale_and_store_shard_slice(
+                                shards[items[idx].slot],
+                                eval_buf + static_cast<size_t>(items[idx].index) * len, off, len,
+                                items[idx].scale);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
                     }
                 }
-                if (ts > 1u) barrier_sync_r1(bar);
 
-                // Step 3: z_coeffs = IFFT_0(z_eval0).
-                ifft_slab(h_later, T, 0u, len, blk0_active_lim, lt, ts, bar);
-
-                // Step 4: Evaluate FFT_blk(z_coeffs) ONLY on data blocks with real erased data!
-                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
-                    const auto& bm = blocks[blk];
-                    if (bm.erased_out_lim == 0) continue;
-                    for (uint32_t i = lt; i < T; i += ts) {
-                        copy_mem_avx2(tmp + static_cast<size_t>(i) * len,
-                                      h_later + static_cast<size_t>(i) * len, len);
+                // Step 4b: Block-0 targets (erased spillover data + erased parities, 0 re-encode!).
+                if (blk0_item_count > 0u) {
+                    formal_deriv_parallel_r1(h_later, T, len, all_unit_deriv, deriv_scale.data(),
+                                             lt, ts, bar);
+                    auto emit_b0_row = [&](uint32_t idx, uint8_t* ev_row) noexcept {
+                        const uint32_t slot = blk0_items[idx].slot;
+                        const uint8_t scale = blk0_items[idx].scale;
+                        if (!acc_init) {
+                            scale_and_store_shard_slice(shards[slot], ev_row, off, len, scale);
+                        } else if (!has_gl8_conj) {
+                            gf256_scale_xor_mem_gfni(shards[slot] + off, ev_row, scale, len);
+                        } else {
+                            uint8_t* scratch = tmp + static_cast<size_t>(blk0_items[idx].index) * len;
+                            load_shard_slice(scratch, shards[slot], off, len);
+                            gf256_scale_xor_mem_gfni(scratch, ev_row, scale, len);
+                            store_shard_slice(shards[slot], scratch, off, len);
+                        }
+                    };
+                    if (use_sparse_block_fft(blk0_item_count, T, ts, bar)) {
+                        fft_sparse_rec(h_later, block_dim, 0u, len, 0u, blk0_items, 0u,
+                                       blk0_item_count, emit_b0_row);
+                    } else {
+                        fft_slab(h_later, T, 0u, len, blk0_out_lim, lt, ts, bar);
+                        for (uint32_t idx = lt; idx < blk0_item_count; idx += ts) {
+                            emit_b0_row(idx,
+                                        h_later + static_cast<size_t>(blk0_items[idx].index) * len);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
-                    fft_slab(tmp, T, bm.off, len, bm.erased_out_lim, lt, ts, bar);
-                    for (uint32_t idx = lt; idx < bm.item_count; idx += ts) {
-                        const auto& item = erased_items[bm.item_begin + idx];
-                        const uint32_t data_j = (bm.off - T) + item.index;
-                        scale_and_store_shard_slice(
-                            shards[data_j], tmp + static_cast<size_t>(item.index) * len,
-                            off, len, item.scale);
-                    }
-                    if (ts > 1u) barrier_sync_r1(bar);
                 }
             });
-        if (st != CodecStatus::Ok) return st;
-
-        if (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0) {
-            return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
-        }
-        return CodecStatus::Ok;
     }
 
     CodecStatus decode_low_alg4(uint8_t* const* shards,
@@ -1886,6 +2913,8 @@ struct Regime1GF256LCH::Impl {
         }
         const uint32_t P = block;
         const uint32_t num_blocks = n_par / P;
+        const uint32_t mapped_bulk = has_spillover ? bulk_r : M;
+        const bool rec_all_par = (mode == DecodeMode::RecoverAllErased) && (erased_par_cnt > 0u);
 
         uint8_t* cur = workspace.data();
         uint8_t* erased_parent = cur;
@@ -1896,77 +2925,120 @@ struct Regime1GF256LCH::Impl {
         cur += align64(static_cast<size_t>(n_par) * sizeof(uint8_t));
         ErasedItem* erased_data_items = reinterpret_cast<ErasedItem*>(cur);
         cur += align64(static_cast<size_t>(K) * sizeof(ErasedItem));
+        ErasedItem* erased_b0_extra_items = reinterpret_cast<ErasedItem*>(cur);
+        cur += align64(static_cast<size_t>(P) * sizeof(ErasedItem));
         LowParBlockMeta* pblks = reinterpret_cast<LowParBlockMeta*>(cur);
+        cur += align64(static_cast<size_t>(num_blocks) * sizeof(LowParBlockMeta));
+        ErasedItem* erased_par_items = reinterpret_cast<ErasedItem*>(cur);
 
         std::memset(erased_parent, 0, n_par);
-        // Data [0..K-1], shortened known-zero [K..P-1] (MUST stay 0 in erased_parent so
-        // deg(P*Lambda) < n_par!), parity [P..P+M-1], punctured [P+M..n_par-1].
-        for (uint32_t j = 0; j < K; ++j) {
-            if (erased_mask[j] != 0) erased_parent[j] = 1;
+        for (uint32_t j = 0u; j < K; ++j) {
+            if (erased_mask[j] != 0u) erased_parent[j] = 1u;
         }
-        for (uint32_t r = 0; r < M; ++r) {
-            if (erased_mask[K + r] != 0) erased_parent[P + r] = 1;
+        if (has_spillover) {
+            for (uint32_t j = 0u; j < spill; ++j) {
+                if (erased_mask[K + bulk_r + j] != 0u) erased_parent[K + j] = 1u;
+            }
+            for (uint32_t i = K + spill; i < P; ++i) erased_parent[i] = 1u;
+            for (uint32_t r = 0u; r < bulk_r; ++r) {
+                if (erased_mask[K + r] != 0u) erased_parent[P + r] = 1u;
+            }
+        } else {
+            for (uint32_t r = 0u; r < M; ++r) {
+                if (erased_mask[K + r] != 0u) erased_parent[P + r] = 1u;
+            }
+            for (uint32_t i = P + M; i < n_par; ++i) erased_parent[i] = 1u;
         }
-        for (uint32_t i = P + M; i < n_par; ++i) erased_parent[i] = 1;
 
         eval_locator_logs(erased_parent, loc_logs);
 
-        uint32_t blk0_in_lim = 0;
-        uint32_t blk0_out_lim = 0;
-        uint32_t n_erased_data = 0;
-        for (uint32_t j = 0; j < K; ++j) {
-            if (erased_parent[j] == 0) {
+        uint32_t blk0_in_lim = 0u;
+        uint32_t blk0_data_out_lim = 0u;
+        uint32_t n_erased_data = 0u;
+        uint32_t n_erased_b0_extra = 0u;
+        for (uint32_t j = 0u; j < K; ++j) {
+            if (erased_parent[j] == 0u) {
                 surv_lam[j] = kGF256Tables.exp_table[loc_logs[j]];
                 blk0_in_lim = j + 1u;
             } else {
-                blk0_out_lim = j + 1u;
+                blk0_data_out_lim = j + 1u;
                 const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[j]];
-                erased_data_items[n_erased_data++] =
-                    ErasedItem{static_cast<uint16_t>(j), inv_ld, 0u};
+                erased_data_items[n_erased_data++] = ErasedItem{
+                    static_cast<uint16_t>(j), static_cast<uint16_t>(j), inv_ld, {0, 0, 0}};
+            }
+        }
+        if (has_spillover) {
+            for (uint32_t j = 0u; j < spill; ++j) {
+                const uint32_t coord = K + j;
+                if (erased_parent[coord] == 0u) {
+                    surv_lam[coord] = kGF256Tables.exp_table[loc_logs[coord]];
+                    blk0_in_lim = coord + 1u;
+                } else {
+                    const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[coord]];
+                    erased_b0_extra_items[n_erased_b0_extra++] = ErasedItem{
+                        static_cast<uint16_t>(coord), static_cast<uint16_t>(K + bulk_r + j),
+                        inv_ld, {0, 0, 0}};
+                }
+            }
+            for (uint32_t i = K + spill; i < P; ++i) {
+                const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
+                erased_b0_extra_items[n_erased_b0_extra++] =
+                    ErasedItem{static_cast<uint16_t>(i), UINT16_MAX, inv_ld, {0, 0, 0}};
             }
         }
 
         const uint8_t c_k = c[block_dim];
-        pblks[0] = LowParBlockMeta{0u, 0u, 0u, {0, 0, 0}};
+        uint32_t total_par_items = 0u;
+        uint32_t last_dirty_par_blk = 0u;
+        pblks[0] = LowParBlockMeta{0u, 0u, 0u, 0u, 0u, 0u, {0, 0, 0}};
         for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
             auto& pb = pblks[blk];
-            pb = LowParBlockMeta{blk * P, 0u, 0u, {0, 0, 0}};
-            if (pb.off >= P + M) continue;
-            const uint32_t take = std::min(P, (P + M) - pb.off);
-            for (uint32_t i = 0; i < take; ++i) {
+            pb = LowParBlockMeta{blk * P, 0u, 0u, total_par_items, 0u, 0u, {0, 0, 0}};
+            if (pb.off >= P + mapped_bulk) continue;
+            const uint32_t take = std::min(P, (P + mapped_bulk) - pb.off);
+            for (uint32_t i = 0u; i < take; ++i) {
                 const uint32_t coord = pb.off + i;
-                if (erased_parent[coord] == 0) {
+                if (erased_parent[coord] == 0u) {
                     surv_lam[coord] = kGF256Tables.exp_table[loc_logs[coord]];
                     pb.in_lim = i + 1u;
+                } else {
+                    pb.erased_out_lim = i + 1u;
+                    erased_par_items[total_par_items++] = ErasedItem{
+                        static_cast<uint16_t>(i), static_cast<uint16_t>(K + (coord - P)), 1u,
+                        {0, 0, 0}};
+                    ++pb.item_count;
                 }
             }
-            if (pb.in_lim > 0) {
+            if (pb.erased_out_lim > 0u) last_dirty_par_blk = blk;
+            if (pb.in_lim > 0u) {
                 const uint8_t s_shift = eval_s(block_dim, subspace_pt[pb.off]);
                 pb.factor = gf256_div(c_k, s_shift);
             }
         }
+        const uint32_t b0_out_lim = (rec_all_par && has_spillover) ? P : blk0_data_out_lim;
 
-        const CodecStatus st = dispatch_tiles(
+        return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
                 SpinBarrier* bar) {
                 uint8_t* g = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(P) * len;
 
-                // Step 1: Block 0 IFFT + formal derivative (skip if Block 0 is completely zero!).
-                if (blk0_in_lim > 0) {
-                    for (uint32_t i = lt; i < P; i += ts) {
-                        if (i < blk0_in_lim && erased_parent[i] == 0) {
+                // Step 1: Block 0 survivors (data + surviving spillover) -> IFFT + FormalDeriv.
+                if (blk0_in_lim > 0u) {
+                    for (uint32_t i = lt; i < blk0_in_lim; i += ts) {
+                        if (erased_parent[i] == 0u) {
+                            const uint32_t slot = (i < K) ? i : (K + bulk_r + (i - K));
                             load_and_scale_shard_slice(g + static_cast<size_t>(i) * len,
-                                                       shards[i], off, len, surv_lam[i]);
+                                                       shards[slot], off, len, surv_lam[i]);
                         } else {
                             std::memset(g + static_cast<size_t>(i) * len, 0, len);
                         }
                     }
                     if (ts > 1u) barrier_sync_r1(bar);
                     ifft_slab(g, P, 0u, len, blk0_in_lim, lt, ts, bar);
-                    formal_deriv_parallel_r1(g, P, len, all_unit_deriv, deriv_scale.data(),
-                                             lt, ts, bar);
+                    formal_deriv_parallel_r1(g, P, len, all_unit_deriv, deriv_scale.data(), lt, ts,
+                                             bar);
                 } else {
                     for (uint32_t i = lt; i < P; i += ts) {
                         std::memset(g + static_cast<size_t>(i) * len, 0, len);
@@ -1974,13 +3046,13 @@ struct Regime1GF256LCH::Impl {
                     if (ts > 1u) barrier_sync_r1(bar);
                 }
 
-                // Step 2: Weighted later blocks g ^= factor_b * IFFT_b(y_b).
+                // Step 2: Weighted later bulk parity blocks g ^= factor_b * IFFT_b(y_b).
                 for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                     const auto& pb = pblks[blk];
-                    if (pb.in_lim == 0) continue;
-                    for (uint32_t i = lt; i < P; i += ts) {
+                    if (pb.in_lim == 0u) continue;
+                    for (uint32_t i = lt; i < pb.in_lim; i += ts) {
                         const uint32_t coord = pb.off + i;
-                        if (i < pb.in_lim && erased_parent[coord] == 0) {
+                        if (erased_parent[coord] == 0u) {
                             load_and_scale_shard_slice(tmp + static_cast<size_t>(i) * len,
                                                        shards[K + (coord - P)], off, len,
                                                        surv_lam[coord]);
@@ -1992,27 +3064,108 @@ struct Regime1GF256LCH::Impl {
                     ifft_slab(tmp, P, pb.off, len, pb.in_lim, lt, ts, bar);
                     for (uint32_t i = lt; i < P; i += ts) {
                         gf256_scale_xor_mem_gfni(g + static_cast<size_t>(i) * len,
-                                                 tmp + static_cast<size_t>(i) * len,
-                                                 pb.factor, len);
+                                                 tmp + static_cast<size_t>(i) * len, pb.factor,
+                                                 len);
                     }
                     if (ts > 1u) barrier_sync_r1(bar);
                 }
 
-                // Step 3: Output-pruned FFT_0(g) -> recover erased data!
-                fft_slab(g, P, 0u, len, blk0_out_lim, lt, ts, bar);
-                for (uint32_t idx = lt; idx < n_erased_data; idx += ts) {
-                    const uint32_t j = erased_data_items[idx].index;
-                    scale_and_store_shard_slice(shards[j], g + static_cast<size_t>(j) * len,
-                                                off, len, erased_data_items[idx].scale);
+                // Step 3: Evaluate Block 0 -> recover erased data (+ spillover/punctured if rec_all_par!).
+                if (!rec_all_par && use_sparse_block_fft(n_erased_data, P, ts, bar)) {
+                    fft_sparse_rec(g, block_dim, 0u, len, 0u, erased_data_items, 0u, n_erased_data,
+                                   [&](uint32_t tb, uint8_t* row_ptr) noexcept {
+                                       scale_and_store_shard_slice(shards[erased_data_items[tb].slot],
+                                                                   row_ptr, off, len,
+                                                                   erased_data_items[tb].scale);
+                                   });
+                    return;
                 }
-                if (ts > 1u) barrier_sync_r1(bar);
-            });
-        if (st != CodecStatus::Ok) return st;
+                fft_slab(g, P, 0u, len, b0_out_lim, lt, ts, bar);
+                if (rec_all_par && last_dirty_par_blk > 0u) {
+                    // Populate tmp directly in internal GL8-fwd space -> zero NT-store readback hazard!
+                    const uint32_t b0_surv_lim = has_spillover ? (K + spill) : K;
+                    for (uint32_t i = lt; i < b0_surv_lim; i += ts) {
+                        if (erased_parent[i] == 0u) {
+                            const uint32_t slot = (i < K) ? i : (K + bulk_r + (i - K));
+                            load_shard_slice(tmp + static_cast<size_t>(i) * len, shards[slot], off,
+                                             len);
+                        }
+                    }
+                    for (uint32_t idx = lt; idx < n_erased_data; idx += ts) {
+                        const uint32_t j = erased_data_items[idx].index;
+                        uint8_t* dst_tmp = tmp + static_cast<size_t>(j) * len;
+                        gf256_scale_mem_gfni(dst_tmp, g + static_cast<size_t>(j) * len,
+                                             erased_data_items[idx].scale, len);
+                        store_shard_slice(shards[j], dst_tmp, off, len);
+                    }
+                    if (has_spillover) {
+                        for (uint32_t idx = lt; idx < n_erased_b0_extra; idx += ts) {
+                            const auto& it = erased_b0_extra_items[idx];
+                            uint8_t* dst_tmp = tmp + static_cast<size_t>(it.index) * len;
+                            gf256_scale_mem_gfni(dst_tmp, g + static_cast<size_t>(it.index) * len,
+                                                 it.scale, len);
+                            if (it.slot != UINT16_MAX) {
+                                store_shard_slice(shards[it.slot], dst_tmp, off, len);
+                            }
+                        }
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
 
-        if (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0) {
-            return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
-        }
-        return CodecStatus::Ok;
+                    // Step 4: Direct Zero-Cauchy / Zero-MiniLCH dirty bulk parity recovery!
+                    ifft_slab(tmp, P, 0u, len, has_spillover ? P : K, lt, ts, bar);
+
+                    for (uint32_t blk = 1u; blk <= last_dirty_par_blk; ++blk) {
+                        const auto& pb = pblks[blk];
+                        if (pb.erased_out_lim == 0u) continue;
+                        const ErasedItem* pitems = erased_par_items + pb.item_begin;
+                        const bool is_last = (blk == last_dirty_par_blk);
+                        if (use_sparse_block_fft(pb.item_count, P, ts, bar)) {
+                            auto par_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
+                                store_shard_slice(shards[pitems[tb].slot], row_ptr, off, len);
+                            };
+                            if (is_last) {
+                                fft_sparse_rec(tmp, block_dim, pb.off, len, 0u, pitems, 0u,
+                                               pb.item_count, par_leaf);
+                            } else {
+                                fft_sparse_from_src(g, tmp, block_dim, pb.off, len, pitems,
+                                                    pb.item_count, par_leaf);
+                            }
+                        } else {
+                            uint8_t* ev_buf = is_last ? tmp : g;
+                            if (is_last) {
+                                fft_slab(tmp, P, pb.off, len, pb.erased_out_lim, lt, ts, bar);
+                            } else {
+                                fft_slab_from_src(g, tmp, P, pb.off, len, pb.erased_out_lim, lt,
+                                                  ts, bar);
+                            }
+                            for (uint32_t idx = lt; idx < pb.item_count; idx += ts) {
+                                store_shard_slice(
+                                    shards[pitems[idx].slot],
+                                    ev_buf + static_cast<size_t>(pitems[idx].index) * len, off,
+                                    len);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        }
+                    }
+                } else {
+                    for (uint32_t idx = lt; idx < n_erased_data; idx += ts) {
+                        const uint32_t j = erased_data_items[idx].index;
+                        scale_and_store_shard_slice(shards[j], g + static_cast<size_t>(j) * len,
+                                                    off, len, erased_data_items[idx].scale);
+                    }
+                    if (rec_all_par && has_spillover) {
+                        for (uint32_t idx = lt; idx < n_erased_b0_extra; idx += ts) {
+                            const auto& it = erased_b0_extra_items[idx];
+                            if (it.slot != UINT16_MAX) {
+                                scale_and_store_shard_slice(shards[it.slot],
+                                                            g + static_cast<size_t>(it.index) * len,
+                                                            off, len, it.scale);
+                            }
+                        }
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                }
+            });
     }
 
     CodecStatus decode_mid_generic(uint8_t* const* shards,
@@ -2055,7 +3208,8 @@ struct Regime1GF256LCH::Impl {
             } else if (i < recover_cap) {
                 out_lim = i + 1u;
                 const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
-                recover_items[n_rec++] = ErasedItem{static_cast<uint16_t>(i), inv_ld, 0u};
+                recover_items[n_rec++] = ErasedItem{
+                    static_cast<uint16_t>(i), static_cast<uint16_t>(i), inv_ld, {0, 0, 0}};
             }
         }
         if (n_rec == 0) return CodecStatus::Ok;
@@ -2179,12 +3333,10 @@ std::vector<uint8_t> Regime1GF256LCH::systematic_eval_points() const {
     pts.reserve(cfg_.N);
     if (cfg_.M == 0 || impl_->profile == Regime1Profile::MidRateFull) {
         for (uint32_t i = 0; i < cfg_.N; ++i) pts.push_back(impl_->omega_pt[i]);
-    } else if (impl_->profile == Regime1Profile::HighRate) {
-        for (uint32_t j = 0; j < cfg_.K; ++j) pts.push_back(impl_->omega_pt[impl_->block + j]);
-        for (uint32_t r = 0; r < cfg_.M; ++r) pts.push_back(impl_->omega_pt[r]);
     } else {
-        for (uint32_t j = 0; j < cfg_.K; ++j) pts.push_back(impl_->omega_pt[j]);
-        for (uint32_t r = 0; r < cfg_.M; ++r) pts.push_back(impl_->omega_pt[impl_->block + r]);
+        for (uint32_t s = 0; s < cfg_.N; ++s) {
+            pts.push_back(impl_->omega_pt[impl_->coord_of_shard(s)]);
+        }
     }
     return pts;
 }
@@ -2193,8 +3345,11 @@ Regime1Profile Regime1GF256LCH::profile() const noexcept { return impl_->profile
 
 bool Regime1GF256LCH::is_unshortened() const noexcept {
     if (cfg_.M == 0 || impl_->profile == Regime1Profile::MidRateFull) return true;
-    if (impl_->profile == Regime1Profile::HighRate) return (impl_->block + cfg_.K) == impl_->n_par;
-    return cfg_.K == impl_->block;
+    if (impl_->profile == Regime1Profile::HighRate) {
+        return impl_->has_spillover ? (cfg_.N == impl_->n_par)
+                                    : ((impl_->block + cfg_.K) == impl_->n_par);
+    }
+    return impl_->has_spillover ? true : (cfg_.K == impl_->block);
 }
 
 uint32_t Regime1GF256LCH::parent_size() const noexcept { return impl_->n_par; }

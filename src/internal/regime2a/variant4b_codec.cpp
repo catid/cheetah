@@ -364,6 +364,7 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
     DecodePlan cached_enc_plan{};
 
     uint32_t max_team_threads = 1;
+    uint32_t hw_num_ccds = 1;
     size_t max_plane_tile = 32;
 
     uint32_t gf32_point(uint32_t a2_idx, uint32_t inner_pos) const noexcept {
@@ -3232,6 +3233,9 @@ Regime2AVariant4BCodec::Regime2AVariant4BCodec(const ScheduleConfig& sc,
 
     d.fwht_tab = get_fwht_gf16_table(d.alpha);
     d.max_team_threads = std::max<uint32_t>(1u, cfg_.num_threads);
+    d.hw_num_ccds = (d.max_team_threads > 1u)
+        ? static_cast<uint32_t>(std::max(1, discover_topology().num_ccds))
+        : 1u;
 
     // Pre-cache fallback encode plan so MidRateFull encode pays 0 locator cost!
     if (!d.has_direct_encode()) {
@@ -3263,7 +3267,7 @@ size_t Regime2AVariant4BCodec::workspace_bytes(size_t shard_bytes) const noexcep
     if (shard_bytes == 0u) return prefix_sz;
     const ParallelStrategy strat = cfg_.parallel_strategy;
     const size_t num_128_stripes = std::max<size_t>(1u, ceil_div_sz(shard_bytes, 128u));
-    const uint32_t hw_ccds = cached_hw_num_ccds();
+    const uint32_t hw_ccds = d.hw_num_ccds;
     uint32_t num_slots = 1u;
     uint32_t team_sz = 1u;
     if (strat == ParallelStrategy::ShardChunkParallel) {

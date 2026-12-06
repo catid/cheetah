@@ -1,13 +1,13 @@
 #pragma once
 
 // PhiLCH32: Double-Subfield-Collapsed GF(2^32) Tower-LCH Erasure Codec
-//   - Capacity up to N = 4,194,304 (2^22) shards
+//   - Capacity up to N = 16,777,216 (2^24) shards
 //   - Iterated quadratic tower GF(2^8) < GF(2^16) < GF(2^32) (alpha=0x20, beta=0x2000)
 //   - Double Subfield Collapse: top 8 stages pure GF(2^8), middle 8 stages pure GF(2^16),
-//     bottom <= 6 L1d-resident stages pre-folded Karatsuba GF(2^32) + per-block dynamic collapse
+//     bottom <= 8 L1d-resident stages pre-folded Karatsuba GF(2^32) + per-block dynamic collapse
 //   - Universal F_4-Endomorphism Radix-4 + Subfield Radix-8
 //   - ZERO MidRateFull: HighRate & Dual LowRate + Spillover Block-0 Interpolation
-//     (static Cauchy matrix gated by max(R,K)*d <= 131,072 or static-locator mini-LCH <= 8 MiB)
+//     (static Cauchy matrix gated by min(R,K)*d <= 131,072 or static-locator mini-LCH <= 32 MiB)
 //   - Zero-log-table Monic LCH Subproduct Tree + pure-XOR Formal Derivative + Montgomery Batch Inv
 //   - Closed-form 1-pass streaming Barycentric fastpath (1 <= E_d <= 4, zero-spillover)
 //   - Single-Block Coset Parity fastpath (HighRate, R == T, 0 parity losses, 1 dirty block)
@@ -44,7 +44,7 @@ public:
     explicit Regime2BTowerLCH32(const ScheduleConfig& config,
                                 const r2b32::R2B32KernelTable* kernels,
                                 bool allow_parent_bump = true,
-                                uint32_t max_capacity = 4194304u);
+                                uint32_t max_capacity = 16777216u);
     ~Regime2BTowerLCH32() override;
 
     Regime2BTowerLCH32(const Regime2BTowerLCH32&) = delete;

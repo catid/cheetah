@@ -377,6 +377,7 @@ struct Regime2AVariant4CCodec::Impl : R2ADispatch {
     std::shared_ptr<const FwhtGF16Table> fwht_tab;
     DecodePlan cached_enc_plan;
     uint32_t max_team_threads = 1u;
+    uint32_t hw_num_ccds = 1u;
     size_t max_plane_tile = 32u;
 
     // ------------------------------------------------------------------------
@@ -3371,7 +3372,7 @@ struct Regime2AVariant4CCodec::Impl : R2ADispatch {
     void choose_parallel_shape(size_t shard_bytes, ParallelStrategy strat,
                                uint32_t& num_slots_out, uint32_t& team_sz_out,
                                uint32_t& num_groups_out) const noexcept {
-        const uint32_t hw_ccds = cached_hw_num_ccds();
+        const uint32_t hw_ccds = hw_num_ccds;
         const size_t num_128 = std::max<size_t>(1u, ceil_div_sz(shard_bytes, 128u));
         const size_t single_32 = slot_ws_bytes(32u, 1u, 1u);
         if (strat == ParallelStrategy::SingleThread || max_team_threads <= 1u) {
@@ -5642,6 +5643,9 @@ Regime2AVariant4CCodec::Regime2AVariant4CCodec(const ScheduleConfig& sc,
 
     d.fwht_tab = get_fwht_gf16_table(d.alpha);
     d.max_team_threads = std::max<uint32_t>(1u, cfg_.num_threads);
+    d.hw_num_ccds = (d.max_team_threads > 1u)
+        ? static_cast<uint32_t>(std::max(1, discover_topology().num_ccds))
+        : 1u;
 
     // Pre-cache fallback encode plan so Hasse & MidRateFull encode pay ZERO locator setup cost!
     if (!d.has_direct_encode()) {

@@ -282,6 +282,22 @@ struct R2AKernelTable {
                                             uint32_t* scratch_u32, uint16_t* out_u16) noexcept;
 
     void (*sfence)() noexcept;
+
+    // Optional Stage-3 fused Variant 3B kernels (nullable; portable ISAs default to nullptr).
+    void (*v3b_gather_scale_taylor16_256)(uint8_t* __restrict c_buf,
+                                          const uint8_t* __restrict col_base,
+                                          size_t row_stride,
+                                          size_t plane_bytes,
+                                          const uint8_t* __restrict pow_tab_a1) noexcept = nullptr;
+    void (*v3b_taylor16_unexpand_scatter_unscale_256)(uint8_t* __restrict col_base,
+                                                      uint8_t* __restrict c_buf,
+                                                      size_t row_stride,
+                                                      size_t plane_bytes,
+                                                      const uint8_t* __restrict inv_pow_tab_a1,
+                                                      uint8_t* __restrict opt_q1_acc,
+                                                      uint8_t a1_inv) noexcept = nullptr;
+    void (*m2c_16x16_grid_256)(uint8_t* slab, size_t stride, size_t nbytes) noexcept = nullptr;
+    void (*c2m_16x16_grid_256)(uint8_t* slab, size_t stride, size_t nbytes) noexcept = nullptr;
 };
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

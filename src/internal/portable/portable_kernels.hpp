@@ -24,6 +24,15 @@ struct PortableKernelTable {
     void (*scale_xor_buf)(uint8_t* __restrict dst, const uint8_t* __restrict src,
                           size_t nbytes, uint8_t c) noexcept;
     void (*affine_inplace)(uint8_t* __restrict buf, uint64_t mat, size_t nbytes) noexcept;
+    void (*gf8_matmul_4out)(uint8_t* const* __restrict dsts,
+                            uint32_t num_dst,
+                            const uint8_t* const* __restrict srcs,
+                            uint32_t num_src,
+                            const uint8_t* __restrict row_major_mat,
+                            bool row0_is_ones,
+                            bool col0_is_ones,
+                            size_t offset,
+                            size_t len) noexcept;
 
     // Pure-GF(2^8) LCH Radix-2 butterflies
     void (*gf8_r2_fwd)(uint8_t* __restrict x, uint8_t* __restrict y,

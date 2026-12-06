@@ -1537,7 +1537,50 @@ void tower_r2_inv_zero_hi_gfni(uint8_t* x,
     tower_r2_inv_zero_hi_general_1pass(x, y, tw_1m, bytes);
 }
 
-// Planar GF(2^16) 2-stage Fused Cantor Radix-4 (8 data + 3 tw + 4 scratch = 15 YMMs, 0 spills!).
+// Accumulate acc ^= x * tw using <= 3 scratch YMMs (1 broadcast at a time -> 0 spills!).
+static CHEETAH_FORCE_INLINE void tower_mul_xor_lowreg(PlanarVec32& acc,
+                                                      PlanarVec32 x,
+                                                      const TowerTwiddle* tw) noexcept {
+    const __m256i p0 = _mm256_gf2p8mul_epi8(x.lo, gf256_broadcast_u8(tw->k0));
+    acc.lo = _mm256_xor_si256(acc.lo, p0);
+    acc.hi = _mm256_xor_si256(acc.hi, p0);
+    const __m256i p1 = _mm256_gf2p8mul_epi8(x.hi, gf256_broadcast_u8(tw->k1));
+    acc.lo = _mm256_xor_si256(acc.lo, p1);
+    const __m256i s = _mm256_xor_si256(x.lo, x.hi);
+    const __m256i p2 = _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(tw->k2));
+    acc.hi = _mm256_xor_si256(acc.hi, p2);
+}
+
+// Two simultaneous Karatsuba MACs sharing one twiddle, 1 broadcast at a time (<= 11 YMMs live!).
+static CHEETAH_FORCE_INLINE void tower_mul2_xor_lowreg(PlanarVec32& acc0,
+                                                       PlanarVec32 x0,
+                                                       PlanarVec32& acc1,
+                                                       PlanarVec32 x1,
+                                                       const TowerTwiddle* tw) noexcept {
+    {
+        const __m256i vk0 = gf256_broadcast_u8(tw->k0);
+        const __m256i p0 = _mm256_gf2p8mul_epi8(x0.lo, vk0);
+        const __m256i q0 = _mm256_gf2p8mul_epi8(x1.lo, vk0);
+        acc0.lo = _mm256_xor_si256(acc0.lo, p0);
+        acc0.hi = _mm256_xor_si256(acc0.hi, p0);
+        acc1.lo = _mm256_xor_si256(acc1.lo, q0);
+        acc1.hi = _mm256_xor_si256(acc1.hi, q0);
+    }
+    {
+        const __m256i vk1 = gf256_broadcast_u8(tw->k1);
+        acc0.lo = _mm256_xor_si256(acc0.lo, _mm256_gf2p8mul_epi8(x0.hi, vk1));
+        acc1.lo = _mm256_xor_si256(acc1.lo, _mm256_gf2p8mul_epi8(x1.hi, vk1));
+    }
+    {
+        const __m256i vk2 = gf256_broadcast_u8(tw->k2);
+        acc0.hi = _mm256_xor_si256(
+            acc0.hi, _mm256_gf2p8mul_epi8(_mm256_xor_si256(x0.lo, x0.hi), vk2));
+        acc1.hi = _mm256_xor_si256(
+            acc1.hi, _mm256_gf2p8mul_epi8(_mm256_xor_si256(x1.lo, x1.hi), vk2));
+    }
+}
+
+// Planar GF(2^16) 2-stage Fused Cantor Radix-4 (<= 11 YMMs live, 0 spills on GCC 13 & Clang 20!).
 // tw3[0] = m02 (stage hi), tw3[1] = m01 (stage lo half 0), tw3[2] = m23 (stage lo half 1).
 template <bool Z02, bool Sub02>
 static CHEETAH_NOINLINE void tower_r4_cantor_fwd_gfni_t(uint8_t* __restrict p0,
@@ -1548,7 +1591,7 @@ static CHEETAH_NOINLINE void tower_r4_cantor_fwd_gfni_t(uint8_t* __restrict p0,
                                                           size_t bytes) noexcept {
     for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
         const TowerTwiddle* tw = tw3;
-        CHEETAH_ASM_KEEP("+r"(tw));  // Keep 8 data regs live without LICM hoisting all 9 twiddle vectors!
+        CHEETAH_ASM_KEEP("+r"(tw), "+r"(pos));
 
         auto* q0 = reinterpret_cast<__m256i*>(p0 + pos);
         auto* q1 = reinterpret_cast<__m256i*>(p1 + pos);
@@ -1573,33 +1616,24 @@ static CHEETAH_NOINLINE void tower_r4_cantor_fwd_gfni_t(uint8_t* __restrict p0,
             a1.hi = _mm256_xor_si256(a1.hi, _mm256_gf2p8mul_epi8(a3.hi, vk0));
             a3 = tower_xor_vec(a3, a1);
         } else {
-            const __m256i vk0 = gf256_broadcast_u8(tw[0].k0);
-            const __m256i vk1 = gf256_broadcast_u8(tw[0].k1);
-            const __m256i vk2 = gf256_broadcast_u8(tw[0].k2);
-            tower_butterfly_fwd_vec<TwiddleKind::General>(a0, a2, vk0, vk1, vk2);
-            tower_butterfly_fwd_vec<TwiddleKind::General>(a1, a3, vk0, vk1, vk2);
+            tower_mul2_xor_lowreg(a0, a2, a1, a3, &tw[0]);
+            a2 = tower_xor_vec(a2, a0);
+            a3 = tower_xor_vec(a3, a1);
         }
 
-        // Stage lo half 0 (tw[1]): (a0, a1)
-        {
-            const __m256i vk0 = gf256_broadcast_u8(tw[1].k0);
-            const __m256i vk1 = gf256_broadcast_u8(tw[1].k1);
-            const __m256i vk2 = gf256_broadcast_u8(tw[1].k2);
-            tower_butterfly_fwd_vec<TwiddleKind::General>(a0, a1, vk0, vk1, vk2);
-        }
-
-        // Stage lo half 1 (tw[2]): (a2, a3)
-        {
-            const __m256i vk0 = gf256_broadcast_u8(tw[2].k0);
-            const __m256i vk1 = gf256_broadcast_u8(tw[2].k1);
-            const __m256i vk2 = gf256_broadcast_u8(tw[2].k2);
-            tower_butterfly_fwd_vec<TwiddleKind::General>(a2, a3, vk0, vk1, vk2);
-        }
-
+        // Stage lo half 0 (tw[1]): (a0, a1) — store immediately so a0, a1 free 4 YMMs!
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a0.lo), "+x"(a0.hi), "+x"(a1.lo), "+x"(a1.hi));
+        tower_mul_xor_lowreg(a0, a1, &tw[1]);
+        a1 = tower_xor_vec(a1, a0);
         _mm256_storeu_si256(q0, a0.lo);
         _mm256_storeu_si256(q0 + 1, a0.hi);
         _mm256_storeu_si256(q1, a1.lo);
         _mm256_storeu_si256(q1 + 1, a1.hi);
+
+        // Stage lo half 1 (tw[2]): (a2, a3) — only 4 data YMMs live!
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a2.lo), "+x"(a2.hi), "+x"(a3.lo), "+x"(a3.hi));
+        tower_mul_xor_lowreg(a2, a3, &tw[2]);
+        a3 = tower_xor_vec(a3, a2);
         _mm256_storeu_si256(q2, a2.lo);
         _mm256_storeu_si256(q2 + 1, a2.hi);
         _mm256_storeu_si256(q3, a3.lo);
@@ -1616,50 +1650,40 @@ static CHEETAH_NOINLINE void tower_r4_cantor_inv_gfni_t(uint8_t* __restrict p0,
                                                           size_t bytes) noexcept {
     for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
         const TowerTwiddle* tw = tw3;
-        CHEETAH_ASM_KEEP("+r"(tw));
+        CHEETAH_ASM_KEEP("+r"(tw), "+r"(pos));
 
         auto* q0 = reinterpret_cast<__m256i*>(p0 + pos);
         auto* q1 = reinterpret_cast<__m256i*>(p1 + pos);
         auto* q2 = reinterpret_cast<__m256i*>(p2 + pos);
         auto* q3 = reinterpret_cast<__m256i*>(p3 + pos);
 
+        // Stage lo inverse half 0 (tw[1]): load only (a0, a1) -> peak 7 YMMs!
         PlanarVec32 a0{_mm256_loadu_si256(q0), _mm256_loadu_si256(q0 + 1)};
         PlanarVec32 a1{_mm256_loadu_si256(q1), _mm256_loadu_si256(q1 + 1)};
+        a1 = tower_xor_vec(a1, a0);
+        tower_mul_xor_lowreg(a0, a1, &tw[1]);
+
+        // Stage lo inverse half 1 (tw[2]): load (a2, a3) -> peak 11 YMMs!
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a0.lo), "+x"(a0.hi), "+x"(a1.lo), "+x"(a1.hi));
         PlanarVec32 a2{_mm256_loadu_si256(q2), _mm256_loadu_si256(q2 + 1)};
         PlanarVec32 a3{_mm256_loadu_si256(q3), _mm256_loadu_si256(q3 + 1)};
+        a3 = tower_xor_vec(a3, a2);
+        tower_mul_xor_lowreg(a2, a3, &tw[2]);
 
-        // Stage lo inverse: (a0, a1), (a2, a3)
-        {
-            const __m256i vk0 = gf256_broadcast_u8(tw[1].k0);
-            const __m256i vk1 = gf256_broadcast_u8(tw[1].k1);
-            const __m256i vk2 = gf256_broadcast_u8(tw[1].k2);
-            tower_butterfly_inv_vec<TwiddleKind::General>(a0, a1, vk0, vk1, vk2);
-        }
-        {
-            const __m256i vk0 = gf256_broadcast_u8(tw[2].k0);
-            const __m256i vk1 = gf256_broadcast_u8(tw[2].k1);
-            const __m256i vk2 = gf256_broadcast_u8(tw[2].k2);
-            tower_butterfly_inv_vec<TwiddleKind::General>(a2, a3, vk0, vk1, vk2);
-        }
-
-        // Stage hi inverse: (a0, a2), (a1, a3)
+        // Stage hi inverse (tw[0]): (a0, a2), (a1, a3)
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a2.lo), "+x"(a2.hi), "+x"(a3.lo), "+x"(a3.hi));
+        a2 = tower_xor_vec(a2, a0);
+        a3 = tower_xor_vec(a3, a1);
         if constexpr (Z02) {
-            a2 = tower_xor_vec(a2, a0);
-            a3 = tower_xor_vec(a3, a1);
+            // Done: a2 ^= a0, a3 ^= a1
         } else if constexpr (Sub02) {
             const __m256i vk0 = gf256_broadcast_u8(tw[0].k0);
-            a2 = tower_xor_vec(a2, a0);
             a0.lo = _mm256_xor_si256(a0.lo, _mm256_gf2p8mul_epi8(a2.lo, vk0));
             a0.hi = _mm256_xor_si256(a0.hi, _mm256_gf2p8mul_epi8(a2.hi, vk0));
-            a3 = tower_xor_vec(a3, a1);
             a1.lo = _mm256_xor_si256(a1.lo, _mm256_gf2p8mul_epi8(a3.lo, vk0));
             a1.hi = _mm256_xor_si256(a1.hi, _mm256_gf2p8mul_epi8(a3.hi, vk0));
         } else {
-            const __m256i vk0 = gf256_broadcast_u8(tw[0].k0);
-            const __m256i vk1 = gf256_broadcast_u8(tw[0].k1);
-            const __m256i vk2 = gf256_broadcast_u8(tw[0].k2);
-            tower_butterfly_inv_vec<TwiddleKind::General>(a0, a2, vk0, vk1, vk2);
-            tower_butterfly_inv_vec<TwiddleKind::General>(a1, a3, vk0, vk1, vk2);
+            tower_mul2_xor_lowreg(a0, a2, a1, a3, &tw[0]);
         }
 
         _mm256_storeu_si256(q0, a0.lo);
@@ -1709,20 +1733,6 @@ void tower_r4_cantor_inv_gfni(uint8_t* p0,
     }
 }
 
-// Accumulate acc ^= x * tw using <= 3 scratch YMMs (1 broadcast at a time -> 0 spills!).
-static CHEETAH_FORCE_INLINE void tower_mul_xor_lowreg(PlanarVec32& acc,
-                                                                PlanarVec32 x,
-                                                                const TowerTwiddle* tw) noexcept {
-    const __m256i p0 = _mm256_gf2p8mul_epi8(x.lo, gf256_broadcast_u8(tw->k0));
-    acc.lo = _mm256_xor_si256(acc.lo, p0);
-    acc.hi = _mm256_xor_si256(acc.hi, p0);
-    const __m256i p1 = _mm256_gf2p8mul_epi8(x.hi, gf256_broadcast_u8(tw->k1));
-    acc.lo = _mm256_xor_si256(acc.lo, p1);
-    const __m256i s = _mm256_xor_si256(x.lo, x.hi);
-    const __m256i p2 = _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(tw->k2));
-    acc.hi = _mm256_xor_si256(acc.hi, p2);
-}
-
 // Planar GF(2^16) Stage-Decoupled Depth-1 F_4 Radix-4 (mu0 == 0 uses sub_r4_f4_zero_*!
 // General mu0 != 0 uses <= 12 YMMs live, true Depth-1 S(mu0) + fixed F_4-DFT, 0 spills!).
 // tw3 layout: {tw_mu0, tw_k2, tw_k3}.
@@ -1746,14 +1756,15 @@ static CHEETAH_NOINLINE void tower_r4_f4_gen_fwd_gfni(uint8_t* __restrict p0,
         const PlanarVec32 a3{_mm256_loadu_si256(q3), _mm256_loadu_si256(q3 + 1)};
 
         // Exact Depth-1 S(mu0): every mul reads original (a1, a2, a3), max 11 YMMs live!
-        CHEETAH_ASM_KEEP("+r"(tw));
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a0.lo), "+x"(a0.hi), "+x"(a1.lo), "+x"(a1.hi), "+x"(a2.lo), "+x"(a2.hi));
         tower_mul_xor_lowreg(a0, a1, &tw[0]);
-        CHEETAH_ASM_KEEP("+r"(tw));
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a0.lo), "+x"(a0.hi));
         tower_mul_xor_lowreg(a0, a2, &tw[1]);
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a1.lo), "+x"(a1.hi));
         tower_mul_xor_lowreg(a1, a3, &tw[1]);
-        CHEETAH_ASM_KEEP("+r"(tw));
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a0.lo), "+x"(a0.hi));
         tower_mul_xor_lowreg(a0, a3, &tw[2]);
-        CHEETAH_ASM_KEEP("+r"(tw));
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a2.lo), "+x"(a2.hi));
         tower_mul_xor_lowreg(a2, a3, &tw[0]);
 
         // Store y0 = u0 and y1 = u0 ^ u1 early to keep peak live YMMs <= 12!
@@ -1875,7 +1886,7 @@ static CHEETAH_NOINLINE void sub_r8_fwd_oop_gfni_t(uint8_t* __restrict dst_base,
                                                      size_t bytes) noexcept {
     for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
         const uint8_t* tw = tw7;
-        CHEETAH_ASM_KEEP("+r"(tw));
+        CHEETAH_ASM_KEEP("+r"(tw), "+r"(pos));
 
         const uint8_t* sp = src_base + pos;
         __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += row_step;
@@ -1900,6 +1911,7 @@ static CHEETAH_NOINLINE void sub_r8_fwd_oop_gfni_t(uint8_t* __restrict dst_base,
         d7 = _mm256_xor_si256(d7, d3);
 
         {
+            CHEETAH_ASM_KEEP("+r"(tw));
             const __m256i vm0 = gf256_broadcast_u8(tw[1]);
             const __m256i vm1 = gf256_broadcast_u8(tw[2]);
             d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d2, vm0));
@@ -1912,6 +1924,7 @@ static CHEETAH_NOINLINE void sub_r8_fwd_oop_gfni_t(uint8_t* __restrict dst_base,
             d7 = _mm256_xor_si256(d7, d5);
         }
         {
+            CHEETAH_ASM_KEEP("+r"(tw));
             const __m256i vl0 = gf256_broadcast_u8(tw[3]);
             const __m256i vl1 = gf256_broadcast_u8(tw[4]);
             d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d1, vl0));
@@ -1920,6 +1933,7 @@ static CHEETAH_NOINLINE void sub_r8_fwd_oop_gfni_t(uint8_t* __restrict dst_base,
             d3 = _mm256_xor_si256(d3, d2);
         }
         {
+            CHEETAH_ASM_KEEP("+r"(tw));
             const __m256i vl2 = gf256_broadcast_u8(tw[5]);
             const __m256i vl3 = gf256_broadcast_u8(tw[6]);
             d4 = _mm256_xor_si256(d4, _mm256_gf2p8mul_epi8(d5, vl2));
@@ -2271,7 +2285,7 @@ static CHEETAH_NOINLINE void sub_r8_inv_xor_acc_gfni_t(uint8_t* __restrict acc_b
                                                          size_t bytes) noexcept {
     for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
         const uint8_t* tw = tw7;
-        CHEETAH_ASM_KEEP("+r"(tw));
+        CHEETAH_ASM_KEEP("+r"(tw), "+r"(pos));
 
         const uint8_t* sp = tmp_base + pos;
         __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += row_step;
@@ -2292,6 +2306,7 @@ static CHEETAH_NOINLINE void sub_r8_inv_xor_acc_gfni_t(uint8_t* __restrict acc_b
             d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d3, vl1));
         }
         {
+            CHEETAH_ASM_KEEP("+r"(tw));
             const __m256i vl2 = gf256_broadcast_u8(tw[5]);
             const __m256i vl3 = gf256_broadcast_u8(tw[6]);
             d5 = _mm256_xor_si256(d5, d4);
@@ -2300,6 +2315,7 @@ static CHEETAH_NOINLINE void sub_r8_inv_xor_acc_gfni_t(uint8_t* __restrict acc_b
             d6 = _mm256_xor_si256(d6, _mm256_gf2p8mul_epi8(d7, vl3));
         }
         {
+            CHEETAH_ASM_KEEP("+r"(tw));
             const __m256i vm0 = gf256_broadcast_u8(tw[1]);
             const __m256i vm1 = gf256_broadcast_u8(tw[2]);
             d2 = _mm256_xor_si256(d2, d0);
@@ -2316,6 +2332,7 @@ static CHEETAH_NOINLINE void sub_r8_inv_xor_acc_gfni_t(uint8_t* __restrict acc_b
         d6 = _mm256_xor_si256(d6, d2);
         d7 = _mm256_xor_si256(d7, d3);
         if constexpr (!ZHi) {
+            CHEETAH_ASM_KEEP("+r"(tw));
             const __m256i vhi = gf256_broadcast_u8(tw[0]);
             d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d4, vhi));
             d1 = _mm256_xor_si256(d1, _mm256_gf2p8mul_epi8(d5, vhi));
@@ -2379,7 +2396,7 @@ CHEETAH_NOINLINE void sub_r4_cantor_inv_xor_acc_gfni(uint8_t* __restrict acc_bas
     }
 }
 
-// Top-Stage Fused Tower Cantor Radix-4 IFFT + XOR into `acc` (<= 15 YMMs, 0 spills!).
+// Top-Stage Fused Tower Cantor Radix-4 IFFT + XOR into `acc` (<= 11 YMMs, 0 spills on GCC 13 & Clang 20!).
 template <bool Z02, bool Sub02>
 static CHEETAH_NOINLINE void tower_r4_cantor_inv_xor_acc_gfni_t(uint8_t* __restrict acc_base,
                                                                   const uint8_t* __restrict tmp_base,
@@ -2388,47 +2405,37 @@ static CHEETAH_NOINLINE void tower_r4_cantor_inv_xor_acc_gfni_t(uint8_t* __restr
                                                                   size_t bytes) noexcept {
     for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
         const TowerTwiddle* tw = tw3;
-        CHEETAH_ASM_KEEP("+r"(tw));
+        CHEETAH_ASM_KEEP("+r"(tw), "+r"(pos));
 
         const uint8_t* sp = tmp_base + pos;
         PlanarVec32 a0{_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)),
                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32))}; sp += row_step;
         PlanarVec32 a1{_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)),
                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32))}; sp += row_step;
+        a1 = tower_xor_vec(a1, a0);
+        tower_mul_xor_lowreg(a0, a1, &tw[1]);
+
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a0.lo), "+x"(a0.hi), "+x"(a1.lo), "+x"(a1.hi));
         PlanarVec32 a2{_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)),
                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32))}; sp += row_step;
         PlanarVec32 a3{_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)),
                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32))};
+        a3 = tower_xor_vec(a3, a2);
+        tower_mul_xor_lowreg(a2, a3, &tw[2]);
 
-        {
-            const __m256i vk0 = gf256_broadcast_u8(tw[1].k0);
-            const __m256i vk1 = gf256_broadcast_u8(tw[1].k1);
-            const __m256i vk2 = gf256_broadcast_u8(tw[1].k2);
-            tower_butterfly_inv_vec<TwiddleKind::General>(a0, a1, vk0, vk1, vk2);
-        }
-        {
-            const __m256i vk0 = gf256_broadcast_u8(tw[2].k0);
-            const __m256i vk1 = gf256_broadcast_u8(tw[2].k1);
-            const __m256i vk2 = gf256_broadcast_u8(tw[2].k2);
-            tower_butterfly_inv_vec<TwiddleKind::General>(a2, a3, vk0, vk1, vk2);
-        }
+        CHEETAH_ASM_KEEP("+r"(tw), "+x"(a2.lo), "+x"(a2.hi), "+x"(a3.lo), "+x"(a3.hi));
+        a2 = tower_xor_vec(a2, a0);
+        a3 = tower_xor_vec(a3, a1);
         if constexpr (Z02) {
-            a2 = tower_xor_vec(a2, a0);
-            a3 = tower_xor_vec(a3, a1);
+            // Done: a2 ^= a0, a3 ^= a1
         } else if constexpr (Sub02) {
             const __m256i vk0 = gf256_broadcast_u8(tw[0].k0);
-            a2 = tower_xor_vec(a2, a0);
             a0.lo = _mm256_xor_si256(a0.lo, _mm256_gf2p8mul_epi8(a2.lo, vk0));
             a0.hi = _mm256_xor_si256(a0.hi, _mm256_gf2p8mul_epi8(a2.hi, vk0));
-            a3 = tower_xor_vec(a3, a1);
             a1.lo = _mm256_xor_si256(a1.lo, _mm256_gf2p8mul_epi8(a3.lo, vk0));
             a1.hi = _mm256_xor_si256(a1.hi, _mm256_gf2p8mul_epi8(a3.hi, vk0));
         } else {
-            const __m256i vk0 = gf256_broadcast_u8(tw[0].k0);
-            const __m256i vk1 = gf256_broadcast_u8(tw[0].k1);
-            const __m256i vk2 = gf256_broadcast_u8(tw[0].k2);
-            tower_butterfly_inv_vec<TwiddleKind::General>(a0, a2, vk0, vk1, vk2);
-            tower_butterfly_inv_vec<TwiddleKind::General>(a1, a3, vk0, vk1, vk2);
+            tower_mul2_xor_lowreg(a0, a2, a1, a3, &tw[0]);
         }
 
         uint8_t* ap = acc_base + pos;
@@ -2598,7 +2605,7 @@ static CHEETAH_NOINLINE void sub_r8_fwd_to_ptrs_t(const uint8_t* __restrict src_
     for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
         const uint8_t* tw = tw7;
         uint8_t* const* d = dst8;
-        CHEETAH_ASM_KEEP("+r"(tw), "+r"(d));
+        CHEETAH_ASM_KEEP("+r"(tw), "+r"(d), "+r"(pos));
 
         const uint8_t* sp = src_base + pos;
         __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_stride;
@@ -2623,6 +2630,7 @@ static CHEETAH_NOINLINE void sub_r8_fwd_to_ptrs_t(const uint8_t* __restrict src_
         d7 = _mm256_xor_si256(d7, d3);
 
         {
+            CHEETAH_ASM_KEEP("+r"(tw));
             const __m256i vm0 = gf256_broadcast_u8(tw[1]);
             const __m256i vm1 = gf256_broadcast_u8(tw[2]);
             d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d2, vm0));
@@ -2635,6 +2643,7 @@ static CHEETAH_NOINLINE void sub_r8_fwd_to_ptrs_t(const uint8_t* __restrict src_
             d7 = _mm256_xor_si256(d7, d5);
         }
         {
+            CHEETAH_ASM_KEEP("+r"(tw));
             const __m256i vl0 = gf256_broadcast_u8(tw[3]);
             const __m256i vl1 = gf256_broadcast_u8(tw[4]);
             d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d1, vl0));
@@ -2643,6 +2652,7 @@ static CHEETAH_NOINLINE void sub_r8_fwd_to_ptrs_t(const uint8_t* __restrict src_
             d3 = _mm256_xor_si256(d3, d2);
         }
         {
+            CHEETAH_ASM_KEEP("+r"(tw));
             const __m256i vl2 = gf256_broadcast_u8(tw[5]);
             const __m256i vl3 = gf256_broadcast_u8(tw[6]);
             d4 = _mm256_xor_si256(d4, _mm256_gf2p8mul_epi8(d5, vl2));

@@ -3,8 +3,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(__linux__)
@@ -100,6 +102,7 @@ HardwareTopology discover_topology();
 HardwareTopology filter_topology_by_affinity(const HardwareTopology& base);
 std::vector<int> parse_cpu_list(const char* text);
 bool pin_current_thread_to_cpu(int cpu_id) noexcept;
+bool pin_current_thread_to_cpus(const std::vector<int>& cpu_ids) noexcept;
 int current_cpu_id() noexcept;
 
 // ============================================================================
@@ -136,6 +139,10 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes,
 // Cache-Line-Padded Sense-Reversing Spin Barrier (race-free C++20 atomics)
 // ============================================================================
 
+struct SpinBarrierAborted : std::exception {
+    const char* what() const noexcept override;
+};
+
 class alignas(64) SpinBarrier {
 public:
     explicit SpinBarrier(uint32_t expected_threads = 1) noexcept
@@ -146,35 +153,28 @@ public:
 
     uint32_t expected() const noexcept { return expected_; }
 
-    void arrive_and_wait() noexcept {
-        if (expected_ <= 1u) {
-            return;
-        }
-        const uint32_t gen = generation_.load(std::memory_order_relaxed);
-        if (arrived_.fetch_add(1u, std::memory_order_acq_rel) + 1u == expected_) {
-            arrived_.store(0u, std::memory_order_relaxed);
-            generation_.store(gen + 1u, std::memory_order_release);
-        } else {
-            // Pure cpu_relax() on uncontended runs (~110us), then periodic yield()
-            // to prevent spin-barrier preemption cliffs under oversubscription/cgroups.
-            constexpr uint32_t kSpinYieldThreshold = 8192u;
-            uint32_t spins = 0u;
-            while (generation_.load(std::memory_order_acquire) == gen) {
-                if (spins < kSpinYieldThreshold) {
-                    ++spins;
-                    cpu_relax();
-                } else {
-                    std::this_thread::yield();
-                    spins = kSpinYieldThreshold - 256u;
-                }
-            }
-        }
-    }
+    // Out-of-line in topology.cpp so all TUs share one single ODR definition
+    // and identical Dekker waiters_/generation_ protocol across sanitizer configs.
+    // Returns true if the barrier phase completed normally, false if aborted.
+    [[nodiscard]] bool try_arrive_and_wait() noexcept;
+
+    // Waits for the barrier phase to complete; throws SpinBarrierAborted if the
+    // barrier was aborted by a peer exception so dependent post-barrier code never runs.
+    void arrive_and_wait();
+
+    // Unblock all threads currently or subsequently calling arrive_and_wait() until
+    // reset() is called (used to prevent barrier deadlock if a peer callback throws).
+    void abort() noexcept;
+
+    // Clear aborted state and arrival count once no participants remain in the barrier.
+    void reset() noexcept;
 
 private:
+    static constexpr uint32_t kAbortedBit = 0x80000000u;
     uint32_t expected_;
     alignas(64) std::atomic<uint32_t> arrived_{0};
     alignas(64) std::atomic<uint32_t> generation_{0};
+    alignas(64) std::atomic<uint32_t> waiters_{0};
 };
 
 // ============================================================================
@@ -196,6 +196,11 @@ struct ThreadContext {
 
 class PinnedThreadPool {
 public:
+    // Note: when pin_caller_thread == true on Linux, the constructor saves and narrows
+    // the creating thread's affinity mask and ~PinnedThreadPool() restores it only on
+    // that creating thread (avoiding UB on a potentially exited pthread_t). Destroy
+    // caller-pinned pools on the creating thread, or pass pin_caller_thread == false
+    // (the default used by the Cheetah C/C++ library) for cross-thread ownership.
     PinnedThreadPool(int num_threads,
                      PinningPolicy policy = PinningPolicy::PhysicalPackedByCcd,
                      const HardwareTopology* topo = nullptr,
@@ -212,6 +217,7 @@ public:
 
     uint32_t num_threads() const noexcept { return num_threads_; }
     uint32_t num_active_ccds() const noexcept { return num_active_ccds_; }
+    uint32_t ccd0_team_size() const noexcept { return contexts_[0].ccd_team_size; }
     const std::vector<int>& assigned_cpus() const noexcept { return assigned_cpus_; }
     const ThreadContext& thread_context(uint32_t tid) const noexcept { return contexts_[tid]; }
 
@@ -221,10 +227,55 @@ public:
             fn(contexts_[0]);
             return;
         }
-        auto trampoline = [](void* raw_fn, const ThreadContext& ctx) {
-            (*static_cast<Fn*>(raw_fn))(ctx);
+        using FnObj = std::remove_reference_t<Fn>;
+        auto trampoline = [](void* raw_fn, uint32_t, uint32_t, const ThreadContext& ctx) {
+            (*static_cast<FnObj*>(raw_fn))(ctx);
         };
-        dispatch_erased(trampoline, &fn);
+        dispatch_subset_erased(num_threads_, trampoline,
+                               const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
+    }
+
+    // CCD-aware true subset dispatch: wakes and joins ONLY `active_t - 1` helper threads
+    // ordered by `ccd_local_order_` (slot 0's CCD first, then remaining CCDs contiguously),
+    // leaving non-participating workers completely asleep/idle with zero wakeup or join traffic.
+    template <typename Fn>
+    void dispatch_subset(uint32_t active_t, Fn&& fn) {
+        const uint32_t nt = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, num_threads_);
+        if (nt <= 1u) {
+            fn(uint32_t{0}, uint32_t{1}, contexts_[0]);
+            return;
+        }
+        using FnObj = std::remove_reference_t<Fn>;
+        auto trampoline = [](void* raw_fn, uint32_t rank, uint32_t count, const ThreadContext& ctx) {
+            (*static_cast<FnObj*>(raw_fn))(rank, count, ctx);
+        };
+        dispatch_subset_erased(nt, trampoline,
+                               const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
+    }
+
+    template <typename Fn>
+    void dispatch_subset_chunks(size_t total_chunks, uint32_t active_t, Fn&& fn) {
+        if (total_chunks == 0u) {
+            return;
+        }
+        const uint32_t max_t = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, num_threads_);
+        const uint32_t nt = static_cast<uint32_t>(
+            std::min<size_t>(static_cast<size_t>(max_t), total_chunks));
+        if (nt <= 1u) {
+            fn(uint32_t{0}, size_t{0}, total_chunks);
+            return;
+        }
+        dispatch_subset(nt, [total_chunks, &fn](uint32_t rank, uint32_t count, const ThreadContext&) {
+            const size_t t = static_cast<size_t>(count);
+            const size_t id = static_cast<size_t>(rank);
+            const size_t base = total_chunks / t;
+            const size_t rem = total_chunks % t;
+            const size_t begin = id * base + (id < rem ? id : rem);
+            const size_t end = begin + base + (id < rem ? 1u : 0u);
+            if (begin < end) {
+                fn(rank, begin, end);
+            }
+        });
     }
 
     template <typename Fn>
@@ -280,18 +331,22 @@ public:
     }
 
 private:
-    using ErasedTaskFn = void (*)(void*, const ThreadContext&);
+    using ErasedSubsetTaskFn = void (*)(void*, uint32_t, uint32_t, const ThreadContext&);
 
     void init_pool(const std::vector<int>& cpus,
                    const HardwareTopology& topo,
                    bool pin_caller_thread);
-    void dispatch_erased(ErasedTaskFn fn, void* user_data);
-    void worker_loop(uint32_t tid);
+    void restore_caller_affinity() noexcept;
+    void abort_barriers() noexcept;
+    void reset_barriers() noexcept;
+    void dispatch_subset_erased(uint32_t active_t, ErasedSubsetTaskFn fn, void* user_data);
+    void worker_loop(uint32_t tid, bool allow_evict, const std::vector<int>& ccd_mask);
 
     uint32_t num_threads_ = 1;
     uint32_t num_active_ccds_ = 1;
     std::vector<int> assigned_cpus_;
     std::vector<uint32_t> ccd_thread_prefix_;
+    std::vector<uint32_t> ccd_local_order_;
     std::vector<std::unique_ptr<SpinBarrier>> ccd_barriers_;
     std::unique_ptr<SpinBarrier> global_barrier_;
     std::vector<ThreadContext> contexts_;
@@ -300,19 +355,28 @@ private:
 #if defined(__linux__)
     bool caller_affinity_saved_ = false;
     pthread_t owner_pthread_{};
-    cpu_set_t saved_caller_cpuset_{};
+    cpu_set_t* saved_caller_cpuset_ = nullptr;
+    size_t saved_caller_cpuset_bytes_ = 0;
 #endif
 
-    ErasedTaskFn current_fn_ = nullptr;
+    ErasedSubsetTaskFn current_fn_ = nullptr;
     void* current_data_ = nullptr;
 
-    struct alignas(64) WorkerDoneSlot {
-        std::atomic<uint64_t> done_epoch{0};
+    struct alignas(64) WorkerSlot {
+        std::atomic<uint32_t> wake_epoch{0};
+        std::atomic<uint32_t> sleeping{0};
+        std::atomic<uint32_t> done_epoch{0};
+        std::atomic<uint32_t> caller_waiting{0};
+        std::atomic<int> evict_cpu{-1};
+        std::atomic<int> last_cpu{-1};
+        uint32_t target_epoch = 0;            // Dispatcher-private monotonic per-worker epoch (mod 2^32)
+        uint32_t task_rank = 0;               // Synchronized via wake_epoch -> done_epoch
+        uint32_t task_count = 1;              // Synchronized via wake_epoch -> done_epoch
+        std::exception_ptr worker_exception;  // Synchronized via done_epoch release/acquire
+        bool worker_aborted = false;          // Synchronized via done_epoch release/acquire
     };
-    std::unique_ptr<WorkerDoneSlot[]> worker_done_;
+    std::unique_ptr<WorkerSlot[]> worker_slots_;
 
-    alignas(64) std::atomic<uint64_t> epoch_{0};
-    alignas(64) std::atomic<uint32_t> sleeping_workers_{0};
     alignas(64) std::atomic<bool> stop_{false};
 };
 

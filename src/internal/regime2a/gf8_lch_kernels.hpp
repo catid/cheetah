@@ -21,14 +21,6 @@ namespace fafft::r2a {
 // Common Utility Helpers
 // ============================================================================
 
-inline uint32_t cached_hw_num_ccds() noexcept {
-    static const uint32_t hw_ccds = []() noexcept -> uint32_t {
-        const HardwareTopology topo = discover_topology();
-        return static_cast<uint32_t>(std::max(1, topo.num_ccds));
-    }();
-    return hw_ccds;
-}
-
 inline uint32_t max_pool_ccd_team(const PinnedThreadPool& pool) noexcept {
     uint32_t max_team = 1u;
     const uint32_t nt = pool.num_threads();
@@ -284,6 +276,80 @@ struct R2ADispatch {
                                              uint8_t a1_inv = 0u) const noexcept {
         kt->v3b_scatter_unscale_256(col_base, c_buf, row_stride, plane_bytes,
                                     inv_pow_tab_a1, opt_q1_acc, a1_inv);
+    }
+    inline void v3b_gather_scale_taylor16_256_avx2(uint8_t* c_buf, const uint8_t* col_base,
+                                                   size_t row_stride, size_t plane_bytes,
+                                                   const uint8_t* pow_tab_a1) const noexcept {
+        if (kt->v3b_gather_scale_taylor16_256 != nullptr) {
+            kt->v3b_gather_scale_taylor16_256(c_buf, col_base, row_stride, plane_bytes, pow_tab_a1);
+        } else {
+            kt->v3b_gather_scale_256(c_buf, col_base, row_stride, plane_bytes, pow_tab_a1);
+            kt->taylor_expand_binomial(c_buf, plane_bytes, plane_bytes, 256u, 16u);
+        }
+    }
+    inline void v3b_taylor16_unexpand_scatter_unscale_256_avx2(uint8_t* col_base, uint8_t* c_buf,
+                                                               size_t row_stride, size_t plane_bytes,
+                                                               const uint8_t* inv_pow_tab_a1,
+                                                               uint8_t* opt_q1_acc = nullptr,
+                                                               uint8_t a1_inv = 0u) const noexcept {
+        if (kt->v3b_taylor16_unexpand_scatter_unscale_256 != nullptr) {
+            kt->v3b_taylor16_unexpand_scatter_unscale_256(col_base, c_buf, row_stride, plane_bytes,
+                                                          inv_pow_tab_a1, opt_q1_acc, a1_inv);
+        } else {
+            kt->taylor_unexpand_binomial(c_buf, plane_bytes, plane_bytes, 256u, 16u);
+            kt->v3b_scatter_unscale_256(col_base, c_buf, row_stride, plane_bytes,
+                                        inv_pow_tab_a1, opt_q1_acc, a1_inv);
+        }
+    }
+    inline void m2c_16x16_grid_256_avx2(uint8_t* slab, size_t stride, size_t nbytes) const noexcept {
+        if (kt->m2c_16x16_grid_256 != nullptr) {
+            kt->m2c_16x16_grid_256(slab, stride, nbytes);
+        } else {
+            for (size_t j = 0u; j < 16u; ++j) {
+                kt->monomial_to_cantor_gf256(slab + (16u * j) * stride, stride, nbytes, 16u);
+            }
+            for (size_t k = 0u; k < 16u; ++k) {
+                kt->monomial_to_cantor_gf256(slab + k * stride, 16u * stride, nbytes, 16u);
+            }
+        }
+    }
+    inline void c2m_16x16_grid_256_avx2(uint8_t* slab, size_t stride, size_t nbytes) const noexcept {
+        if (kt->c2m_16x16_grid_256 != nullptr) {
+            kt->c2m_16x16_grid_256(slab, stride, nbytes);
+        } else {
+            for (size_t k = 0u; k < 16u; ++k) {
+                kt->cantor_to_monomial_gf256(slab + k * stride, 16u * stride, nbytes, 16u);
+            }
+            for (size_t j = 0u; j < 16u; ++j) {
+                kt->cantor_to_monomial_gf256(slab + (16u * j) * stride, stride, nbytes, 16u);
+            }
+        }
+    }
+    inline void v3b_gather_scale_m2c_256_avx2(uint8_t* c_buf, const uint8_t* col_base,
+                                              size_t row_stride, size_t plane_bytes,
+                                              const uint8_t* pow_tab_a1) const noexcept {
+        if (kt->v3b_gather_scale_taylor16_256 != nullptr) {
+            kt->v3b_gather_scale_taylor16_256(c_buf, col_base, row_stride, plane_bytes, pow_tab_a1);
+            m2c_16x16_grid_256_avx2(c_buf, plane_bytes, plane_bytes);
+        } else {
+            kt->v3b_gather_scale_256(c_buf, col_base, row_stride, plane_bytes, pow_tab_a1);
+            kt->monomial_to_cantor_gf256(c_buf, plane_bytes, plane_bytes, 256u);
+        }
+    }
+    inline void v3b_c2m_scatter_unscale_256_avx2(uint8_t* col_base, uint8_t* c_buf,
+                                                 size_t row_stride, size_t plane_bytes,
+                                                 const uint8_t* inv_pow_tab_a1,
+                                                 uint8_t* opt_q1_acc = nullptr,
+                                                 uint8_t a1_inv = 0u) const noexcept {
+        if (kt->v3b_taylor16_unexpand_scatter_unscale_256 != nullptr) {
+            c2m_16x16_grid_256_avx2(c_buf, plane_bytes, plane_bytes);
+            kt->v3b_taylor16_unexpand_scatter_unscale_256(col_base, c_buf, row_stride, plane_bytes,
+                                                          inv_pow_tab_a1, opt_q1_acc, a1_inv);
+        } else {
+            kt->cantor_to_monomial_gf256(c_buf, plane_bytes, plane_bytes, 256u);
+            kt->v3b_scatter_unscale_256(col_base, c_buf, row_stride, plane_bytes,
+                                        inv_pow_tab_a1, opt_q1_acc, a1_inv);
+        }
     }
     inline void v3b_load_orbit_gf16_avx2(uint8_t* dst_lo, uint8_t* dst_hi,
                                          const uint8_t* src, size_t nbytes_plane,

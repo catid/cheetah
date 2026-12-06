@@ -1,7 +1,7 @@
 #pragma once
 
 // Strictly pure-POD, zero-STL kernel table for PhiLCH32 (Regime 2B GF(2^32)
-// Double-Subfield-Collapsed Tower-LCH, N <= 4,194,304).
+// Double-Subfield-Collapsed Tower-LCH, N <= 16,777,216).
 //
 // Packet-strided 128-byte planar slab contract:
 //   Every slab row holds (bytes / 128) independent 128B packets of 32 GF(2^32)
@@ -95,7 +95,7 @@ struct R2B32LocatorOps {
     void (*lch_leaf5_planar)(uint8_t* planar,
                              uint32_t n_blocks,
                              const LinTw32* base_tw5,
-                             const LinTw32 (*blk_diff)[24],
+                             const LinTw32 (*blk_diff)[26],
                              const uint8_t (*rel_tw)[9][16],
                              bool forward) noexcept;
 
@@ -161,7 +161,7 @@ struct R2B32LocatorOps {
                              uint32_t st_lo,
                              uint32_t st_hi,
                              const LinTw32* base_tw,
-                             const LinTw32 (*tw_diff_lin)[24],
+                             const LinTw32 (*tw_diff_lin)[26],
                              bool forward) noexcept;
     void (*tower32_st0_inv_from_ptrs)(uint8_t* slab,
                                       uint32_t size,

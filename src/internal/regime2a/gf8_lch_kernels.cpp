@@ -1925,6 +1925,10 @@ CHEETAH_NOINLINE void c2m_8_batch_avx2(uint8_t* slab, size_t elem_stride, size_t
 
 CHEETAH_NOINLINE void m2c_4_batch_avx2(uint8_t* slab, size_t elem_stride, size_t nbytes,
                                        size_t count, size_t group_stride) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
     for (size_t gi = 0u; gi < count; ++gi) {
         uint8_t* base = slab + gi * group_stride;
         for (size_t off = 0; off + 32u <= nbytes; off += 32u) {
@@ -1941,6 +1945,10 @@ CHEETAH_NOINLINE void m2c_4_batch_avx2(uint8_t* slab, size_t elem_stride, size_t
 
 CHEETAH_NOINLINE void c2m_4_batch_avx2(uint8_t* slab, size_t elem_stride, size_t nbytes,
                                        size_t count, size_t group_stride) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
     for (size_t gi = 0u; gi < count; ++gi) {
         uint8_t* base = slab + gi * group_stride;
         for (size_t off = 0; off + 32u <= nbytes; off += 32u) {
@@ -2029,6 +2037,34 @@ void cantor_to_monomial_gf256_avx2(uint8_t* slab, size_t stride, size_t nbytes, 
         c2m_16_tail_scalar(slab, stride, n32, nbytes, M, col_stride);
     }
     taylor_unexpand_binomial_avx2(slab, stride, nbytes, n, 16u);
+}
+
+void m2c_16x16_grid_256_avx2(uint8_t* slab, size_t stride, size_t nbytes) noexcept {
+    if (nbytes == 0u) return;
+    const size_t n32 = nbytes & ~size_t(31u);
+    const size_t col_stride = 16u * stride;
+    if (n32 > 0u) {
+        m2c_16_batch_avx2(slab, stride, n32, 16u, col_stride);
+        m2c_16_batch_avx2(slab, col_stride, n32, 16u, stride);
+    }
+    if (n32 < nbytes) [[unlikely]] {
+        m2c_16_tail_scalar(slab, stride, n32, nbytes, 16u, col_stride);
+        m2c_16_tail_scalar(slab, col_stride, n32, nbytes, 16u, stride);
+    }
+}
+
+void c2m_16x16_grid_256_avx2(uint8_t* slab, size_t stride, size_t nbytes) noexcept {
+    if (nbytes == 0u) return;
+    const size_t n32 = nbytes & ~size_t(31u);
+    const size_t col_stride = 16u * stride;
+    if (n32 > 0u) {
+        c2m_16_batch_avx2(slab, col_stride, n32, 16u, stride);
+        c2m_16_batch_avx2(slab, stride, n32, 16u, col_stride);
+    }
+    if (n32 < nbytes) [[unlikely]] {
+        c2m_16_tail_scalar(slab, col_stride, n32, nbytes, 16u, stride);
+        c2m_16_tail_scalar(slab, stride, n32, nbytes, 16u, col_stride);
+    }
 }
 
 // ============================================================================
@@ -2946,6 +2982,1193 @@ CHEETAH_NOINLINE void v3b_scatter_unscale_256_avx2(uint8_t* __restrict col_base,
     }
 }
 
+// ============================================================================
+// Stage-3 #4: Variant 3B 2-Half Mod-15 Register-Fused Gather+Scale+Taylor_16
+//             & Dual Inverse Taylor_16_Unexpand+Scatter+Unscale (+ F_4*/F_16*
+//             scaling elision, <= 12 live YMMs, 0 inner-loop spills!)
+// ============================================================================
+
+namespace {
+
+enum class V3bScaleMode : uint8_t { Unit = 0u, ConstChain = 1u, General = 2u };
+
+CHEETAH_FORCE_INLINE void taylor16_half8_fwd(__m256i& x0, __m256i& x1, __m256i& x2, __m256i& x3,
+                                             __m256i& x4, __m256i& x5, __m256i& x6, __m256i& x7) noexcept {
+    x3 = _mm256_xor_si256(x3, x7);
+    x2 = _mm256_xor_si256(x2, x6);
+    x1 = _mm256_xor_si256(x1, x5);
+    x0 = _mm256_xor_si256(x0, x4);
+    x1 = _mm256_xor_si256(x1, x3);
+    x0 = _mm256_xor_si256(x0, x2);
+    x0 = _mm256_xor_si256(x0, x1);
+    x2 = _mm256_xor_si256(x2, x3);
+    x5 = _mm256_xor_si256(x5, x7);
+    x4 = _mm256_xor_si256(x4, x6);
+    x4 = _mm256_xor_si256(x4, x5);
+    x6 = _mm256_xor_si256(x6, x7);
+}
+
+CHEETAH_FORCE_INLINE void taylor16_half8_inv(__m256i& x0, __m256i& x1, __m256i& x2, __m256i& x3,
+                                             __m256i& x4, __m256i& x5, __m256i& x6, __m256i& x7) noexcept {
+    x6 = _mm256_xor_si256(x6, x7);
+    x4 = _mm256_xor_si256(x4, x5);
+    x4 = _mm256_xor_si256(x4, x6);
+    x5 = _mm256_xor_si256(x5, x7);
+    x2 = _mm256_xor_si256(x2, x3);
+    x0 = _mm256_xor_si256(x0, x1);
+    x0 = _mm256_xor_si256(x0, x2);
+    x1 = _mm256_xor_si256(x1, x3);
+    x0 = _mm256_xor_si256(x0, x4);
+    x1 = _mm256_xor_si256(x1, x5);
+    x2 = _mm256_xor_si256(x2, x6);
+    x3 = _mm256_xor_si256(x3, x7);
+}
+
+CHEETAH_FORCE_INLINE void taylor16_half9_fwd(uint32_t r,
+                                             __m256i& x0, __m256i& x1, __m256i& x2, __m256i& x3,
+                                             __m256i& x4, __m256i& x5, __m256i& x6, __m256i& x7,
+                                             __m256i& x8) noexcept {
+    x4 = _mm256_xor_si256(x4, x8);
+    x3 = _mm256_xor_si256(x3, x7);
+    x2 = _mm256_xor_si256(x2, x6);
+    x1 = _mm256_xor_si256(x1, x5);
+    if (r < 4u) {
+        x2 = _mm256_xor_si256(x2, x4);
+        x1 = _mm256_xor_si256(x1, x3);
+        if (r <= 1u) {
+            x1 = _mm256_xor_si256(x1, x2);
+            if (r == 1u) x0 = _mm256_xor_si256(x0, x1);
+        } else {
+            x0 = _mm256_xor_si256(x0, x2);
+            x0 = _mm256_xor_si256(x0, x1);
+        }
+        x3 = _mm256_xor_si256(x3, x4);
+        if (r == 3u) x2 = _mm256_xor_si256(x2, x3);
+        x6 = _mm256_xor_si256(x6, x8);
+        x5 = _mm256_xor_si256(x5, x7);
+        x5 = _mm256_xor_si256(x5, x6);
+        x7 = _mm256_xor_si256(x7, x8);
+    } else {
+        x0 = _mm256_xor_si256(x0, x4);
+        x1 = _mm256_xor_si256(x1, x3);
+        x0 = _mm256_xor_si256(x0, x2);
+        x0 = _mm256_xor_si256(x0, x1);
+        x2 = _mm256_xor_si256(x2, x3);
+        x6 = _mm256_xor_si256(x6, x8);
+        x5 = _mm256_xor_si256(x5, x7);
+        if (r <= 5u) {
+            x5 = _mm256_xor_si256(x5, x6);
+            if (r == 5u) x4 = _mm256_xor_si256(x4, x5);
+            x7 = _mm256_xor_si256(x7, x8);
+        } else {
+            x4 = _mm256_xor_si256(x4, x6);
+            x4 = _mm256_xor_si256(x4, x5);
+            x7 = _mm256_xor_si256(x7, x8);
+            if (r == 7u) x6 = _mm256_xor_si256(x6, x7);
+        }
+    }
+}
+
+CHEETAH_FORCE_INLINE void taylor16_half9_inv(uint32_t r,
+                                             __m256i& x0, __m256i& x1, __m256i& x2, __m256i& x3,
+                                             __m256i& x4, __m256i& x5, __m256i& x6, __m256i& x7,
+                                             __m256i& x8) noexcept {
+    if (r < 4u) {
+        x7 = _mm256_xor_si256(x7, x8);
+        x5 = _mm256_xor_si256(x5, x6);
+        x5 = _mm256_xor_si256(x5, x7);
+        x6 = _mm256_xor_si256(x6, x8);
+        if (r == 3u) x2 = _mm256_xor_si256(x2, x3);
+        x3 = _mm256_xor_si256(x3, x4);
+        if (r <= 1u) {
+            if (r == 1u) x0 = _mm256_xor_si256(x0, x1);
+            x1 = _mm256_xor_si256(x1, x2);
+        } else {
+            x0 = _mm256_xor_si256(x0, x1);
+            x0 = _mm256_xor_si256(x0, x2);
+        }
+        x1 = _mm256_xor_si256(x1, x3);
+        x2 = _mm256_xor_si256(x2, x4);
+    } else {
+        if (r <= 5u) {
+            x7 = _mm256_xor_si256(x7, x8);
+            if (r == 5u) x4 = _mm256_xor_si256(x4, x5);
+            x5 = _mm256_xor_si256(x5, x6);
+        } else {
+            if (r == 7u) x6 = _mm256_xor_si256(x6, x7);
+            x7 = _mm256_xor_si256(x7, x8);
+            x4 = _mm256_xor_si256(x4, x5);
+            x4 = _mm256_xor_si256(x4, x6);
+        }
+        x5 = _mm256_xor_si256(x5, x7);
+        x6 = _mm256_xor_si256(x6, x8);
+        x2 = _mm256_xor_si256(x2, x3);
+        x0 = _mm256_xor_si256(x0, x1);
+        x0 = _mm256_xor_si256(x0, x2);
+        x1 = _mm256_xor_si256(x1, x3);
+        x0 = _mm256_xor_si256(x0, x4);
+    }
+    x1 = _mm256_xor_si256(x1, x5);
+    x2 = _mm256_xor_si256(x2, x6);
+    x3 = _mm256_xor_si256(x3, x7);
+    x4 = _mm256_xor_si256(x4, x8);
+}
+
+enum class V3bInnerScale : uint8_t {
+    Unit = 0,
+    ConstMul = 1,
+    General = 2,
+};
+
+template <V3bInnerScale InnerMode>
+CHEETAH_FORCE_INLINE __m256i v3b_load_opt_scale(const uint8_t* ptr,
+                                                const volatile uint8_t* tp,
+                                                size_t t_off) noexcept {
+    (void)tp;
+    (void)t_off;
+    if constexpr (InnerMode == V3bInnerScale::General) {
+        const __m256i c = gf256_broadcast_u8(tp[t_off]);
+        return _mm256_gf2p8mul_epi8(c, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)));
+    } else {
+        return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+    }
+}
+
+template <V3bInnerScale InnerMode>
+CHEETAH_FORCE_INLINE void v3b_fwd_store_one(uint8_t* dp, __m256i v, __m256i vsc) noexcept {
+    if constexpr (InnerMode == V3bInnerScale::ConstMul) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp), _mm256_gf2p8mul_epi8(v, vsc));
+    } else {
+        (void)vsc;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp), v);
+    }
+}
+
+template <V3bInnerScale InnerMode>
+CHEETAH_FORCE_INLINE void v3b_fwd_g1_hi9_inner(uint8_t* __restrict c_buf,
+                                               const uint8_t* __restrict col_base,
+                                               size_t row_stride,
+                                               size_t plane_bytes,
+                                               size_t off0,
+                                               size_t off1,
+                                               uint32_t r,
+                                               const volatile uint8_t* tp,
+                                               __m256i vsc) noexcept {
+    const uint32_t hi0 = 128u + r;
+    const uint32_t lo0 = 8u + r;
+    const size_t step_src = 15u * row_stride;
+    const size_t step_dst = 15u * plane_bytes;
+    const uint8_t* sp_base = col_base + static_cast<size_t>(hi0) * row_stride;
+    uint8_t* stp_base = c_buf + static_cast<size_t>(lo0) * plane_bytes;
+    uint8_t* dp_base = c_buf + static_cast<size_t>(hi0) * plane_bytes;
+
+    for (size_t off = off0; off < off1; off += 32u) {
+        const uint8_t* sp = sp_base + off;
+        __m256i h0 = v3b_load_opt_scale<InnerMode>(sp, tp, 0u);   sp += step_src;
+        __m256i h1 = v3b_load_opt_scale<InnerMode>(sp, tp, 15u);  sp += step_src;
+        __m256i h2 = v3b_load_opt_scale<InnerMode>(sp, tp, 30u);  sp += step_src;
+        __m256i h3 = v3b_load_opt_scale<InnerMode>(sp, tp, 45u);  sp += step_src;
+        __m256i h4 = v3b_load_opt_scale<InnerMode>(sp, tp, 60u);  sp += step_src;
+        __m256i h5 = v3b_load_opt_scale<InnerMode>(sp, tp, 75u);  sp += step_src;
+        __m256i h6 = v3b_load_opt_scale<InnerMode>(sp, tp, 90u);  sp += step_src;
+        __m256i h7 = v3b_load_opt_scale<InnerMode>(sp, tp, 105u); sp += step_src;
+        __m256i h8 = v3b_load_opt_scale<InnerMode>(sp, tp, 120u);
+
+        h0 = _mm256_xor_si256(h0, h8);
+
+        uint8_t* stp = stp_base + off;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h0); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h1); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h2); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h3); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h4); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h5); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h6); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h7);
+
+        taylor16_half9_fwd(r, h0, h1, h2, h3, h4, h5, h6, h7, h8);
+
+        uint8_t* dp = dp_base + off;
+        v3b_fwd_store_one<InnerMode>(dp, h0, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h1, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h2, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h3, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h4, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h5, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h6, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h7, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h8, vsc);
+    }
+}
+
+template <V3bScaleMode Mode>
+CHEETAH_NOINLINE void v3b_fwd_g1_hi9_avx2(uint8_t* __restrict c_buf,
+                                          const uint8_t* __restrict col_base,
+                                          size_t row_stride,
+                                          size_t plane_bytes,
+                                          size_t off0,
+                                          size_t off1,
+                                          const uint8_t* __restrict pow_tab_a1) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        const uint32_t hi0 = 128u + r;
+        const uint32_t lo0 = 8u + r;
+        const volatile uint8_t* tp = pow_tab_a1 + hi0;
+        if constexpr (Mode == V3bScaleMode::ConstChain) {
+            const uint8_t sc = pow_tab_a1[lo0];
+            if (sc == 1u) {
+                v3b_fwd_g1_hi9_inner<V3bInnerScale::Unit>(c_buf, col_base, row_stride, plane_bytes,
+                                                          off0, off1, r, tp, _mm256_setzero_si256());
+            } else {
+                const __m256i vsc = gf256_broadcast_u8(sc);
+                v3b_fwd_g1_hi9_inner<V3bInnerScale::ConstMul>(c_buf, col_base, row_stride, plane_bytes,
+                                                              off0, off1, r, tp, vsc);
+            }
+        } else if constexpr (Mode == V3bScaleMode::General) {
+            v3b_fwd_g1_hi9_inner<V3bInnerScale::General>(c_buf, col_base, row_stride, plane_bytes,
+                                                         off0, off1, r, tp, _mm256_setzero_si256());
+        } else {
+            v3b_fwd_g1_hi9_inner<V3bInnerScale::Unit>(c_buf, col_base, row_stride, plane_bytes,
+                                                      off0, off1, r, tp, _mm256_setzero_si256());
+        }
+    }
+}
+
+template <V3bInnerScale InnerMode>
+CHEETAH_FORCE_INLINE void v3b_fwd_g1_lo8_inner(uint8_t* __restrict c_buf,
+                                               const uint8_t* __restrict col_base,
+                                               size_t row_stride,
+                                               size_t plane_bytes,
+                                               size_t off0,
+                                               size_t off1,
+                                               uint32_t r,
+                                               const volatile uint8_t* tp,
+                                               __m256i vsc) noexcept {
+    const uint32_t lo0 = 8u + r;
+    const size_t step_src = 15u * row_stride;
+    const size_t step_dst = 15u * plane_bytes;
+    const uint8_t* sp_base = col_base + static_cast<size_t>(lo0) * row_stride;
+    uint8_t* dp_base = c_buf + static_cast<size_t>(lo0) * plane_bytes;
+
+    for (size_t off = off0; off < off1; off += 32u) {
+        const uint8_t* sp = sp_base + off;
+        __m256i l0 = v3b_load_opt_scale<InnerMode>(sp, tp, 0u);   sp += step_src;
+        __m256i l1 = v3b_load_opt_scale<InnerMode>(sp, tp, 15u);  sp += step_src;
+        __m256i l2 = v3b_load_opt_scale<InnerMode>(sp, tp, 30u);  sp += step_src;
+        __m256i l3 = v3b_load_opt_scale<InnerMode>(sp, tp, 45u);  sp += step_src;
+        __m256i l4 = v3b_load_opt_scale<InnerMode>(sp, tp, 60u);  sp += step_src;
+        __m256i l5 = v3b_load_opt_scale<InnerMode>(sp, tp, 75u);  sp += step_src;
+        __m256i l6 = v3b_load_opt_scale<InnerMode>(sp, tp, 90u);  sp += step_src;
+        __m256i l7 = v3b_load_opt_scale<InnerMode>(sp, tp, 105u);
+
+        uint8_t* dp = dp_base + off;
+        l0 = _mm256_xor_si256(l0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp))); dp += step_dst;
+        l1 = _mm256_xor_si256(l1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp))); dp += step_dst;
+        l2 = _mm256_xor_si256(l2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp))); dp += step_dst;
+        l3 = _mm256_xor_si256(l3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp))); dp += step_dst;
+        l4 = _mm256_xor_si256(l4, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp))); dp += step_dst;
+        l5 = _mm256_xor_si256(l5, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp))); dp += step_dst;
+        l6 = _mm256_xor_si256(l6, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp))); dp += step_dst;
+        l7 = _mm256_xor_si256(l7, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp)));
+
+        taylor16_half8_fwd(l0, l1, l2, l3, l4, l5, l6, l7);
+
+        dp = dp_base + off;
+        v3b_fwd_store_one<InnerMode>(dp, l0, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, l1, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, l2, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, l3, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, l4, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, l5, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, l6, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, l7, vsc);
+    }
+}
+
+template <V3bScaleMode Mode>
+CHEETAH_NOINLINE void v3b_fwd_g1_lo8_avx2(uint8_t* __restrict c_buf,
+                                          const uint8_t* __restrict col_base,
+                                          size_t row_stride,
+                                          size_t plane_bytes,
+                                          size_t off0,
+                                          size_t off1,
+                                          const uint8_t* __restrict pow_tab_a1) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        const uint32_t lo0 = 8u + r;
+        const volatile uint8_t* tp = pow_tab_a1 + lo0;
+        if constexpr (Mode == V3bScaleMode::ConstChain) {
+            const uint8_t sc = pow_tab_a1[lo0];
+            if (sc == 1u) {
+                v3b_fwd_g1_lo8_inner<V3bInnerScale::Unit>(c_buf, col_base, row_stride, plane_bytes,
+                                                          off0, off1, r, tp, _mm256_setzero_si256());
+            } else {
+                const __m256i vsc = gf256_broadcast_u8(sc);
+                v3b_fwd_g1_lo8_inner<V3bInnerScale::ConstMul>(c_buf, col_base, row_stride, plane_bytes,
+                                                              off0, off1, r, tp, vsc);
+            }
+        } else if constexpr (Mode == V3bScaleMode::General) {
+            v3b_fwd_g1_lo8_inner<V3bInnerScale::General>(c_buf, col_base, row_stride, plane_bytes,
+                                                         off0, off1, r, tp, _mm256_setzero_si256());
+        } else {
+            v3b_fwd_g1_lo8_inner<V3bInnerScale::Unit>(c_buf, col_base, row_stride, plane_bytes,
+                                                      off0, off1, r, tp, _mm256_setzero_si256());
+        }
+    }
+}
+
+template <V3bInnerScale InnerMode>
+CHEETAH_FORCE_INLINE void v3b_fwd_g2_hi8_inner(uint8_t* __restrict c_buf,
+                                               const uint8_t* __restrict col_base,
+                                               size_t row_stride,
+                                               size_t plane_bytes,
+                                               size_t off0,
+                                               size_t off1,
+                                               uint32_t r,
+                                               const volatile uint8_t* tp,
+                                               __m256i vsc) noexcept {
+    const uint32_t hi0 = 135u + r;
+    const uint32_t lo0 = r;
+    const size_t step_src = 15u * row_stride;
+    const size_t step_dst = 15u * plane_bytes;
+    const uint8_t* sp_base = col_base + static_cast<size_t>(hi0) * row_stride;
+    uint8_t* stp_base = c_buf + static_cast<size_t>(lo0 + 15u) * plane_bytes;
+    uint8_t* dp_base = c_buf + static_cast<size_t>(hi0) * plane_bytes;
+
+    for (size_t off = off0; off < off1; off += 32u) {
+        const uint8_t* sp = sp_base + off;
+        __m256i h0 = v3b_load_opt_scale<InnerMode>(sp, tp, 0u);   sp += step_src;
+        __m256i h1 = v3b_load_opt_scale<InnerMode>(sp, tp, 15u);  sp += step_src;
+        __m256i h2 = v3b_load_opt_scale<InnerMode>(sp, tp, 30u);  sp += step_src;
+        __m256i h3 = v3b_load_opt_scale<InnerMode>(sp, tp, 45u);  sp += step_src;
+        __m256i h4 = v3b_load_opt_scale<InnerMode>(sp, tp, 60u);  sp += step_src;
+        __m256i h5 = v3b_load_opt_scale<InnerMode>(sp, tp, 75u);  sp += step_src;
+        __m256i h6 = v3b_load_opt_scale<InnerMode>(sp, tp, 90u);  sp += step_src;
+        __m256i h7 = v3b_load_opt_scale<InnerMode>(sp, tp, 105u);
+
+        uint8_t* stp = stp_base + off;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h0); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h1); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h2); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h3); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h4); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h5); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h6); stp += step_dst;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h7);
+
+        taylor16_half8_fwd(h0, h1, h2, h3, h4, h5, h6, h7);
+
+        uint8_t* dp = dp_base + off;
+        v3b_fwd_store_one<InnerMode>(dp, h0, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h1, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h2, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h3, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h4, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h5, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h6, vsc); dp += step_dst;
+        v3b_fwd_store_one<InnerMode>(dp, h7, vsc);
+    }
+}
+
+template <V3bScaleMode Mode>
+CHEETAH_NOINLINE void v3b_fwd_g2_hi8_avx2(uint8_t* __restrict c_buf,
+                                          const uint8_t* __restrict col_base,
+                                          size_t row_stride,
+                                          size_t plane_bytes,
+                                          size_t off0,
+                                          size_t off1,
+                                          const uint8_t* __restrict pow_tab_a1) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (uint32_t r = 1u; r < 8u; ++r) {
+        const uint32_t hi0 = 135u + r;
+        const uint32_t lo0 = r;
+        const volatile uint8_t* tp = pow_tab_a1 + hi0;
+        if constexpr (Mode == V3bScaleMode::ConstChain) {
+            const uint8_t sc = pow_tab_a1[lo0];
+            if (sc == 1u) {
+                v3b_fwd_g2_hi8_inner<V3bInnerScale::Unit>(c_buf, col_base, row_stride, plane_bytes,
+                                                          off0, off1, r, tp, _mm256_setzero_si256());
+            } else {
+                const __m256i vsc = gf256_broadcast_u8(sc);
+                v3b_fwd_g2_hi8_inner<V3bInnerScale::ConstMul>(c_buf, col_base, row_stride, plane_bytes,
+                                                              off0, off1, r, tp, vsc);
+            }
+        } else if constexpr (Mode == V3bScaleMode::General) {
+            v3b_fwd_g2_hi8_inner<V3bInnerScale::General>(c_buf, col_base, row_stride, plane_bytes,
+                                                         off0, off1, r, tp, _mm256_setzero_si256());
+        } else {
+            v3b_fwd_g2_hi8_inner<V3bInnerScale::Unit>(c_buf, col_base, row_stride, plane_bytes,
+                                                      off0, off1, r, tp, _mm256_setzero_si256());
+        }
+    }
+}
+
+template <V3bInnerScale InnerMode>
+CHEETAH_FORCE_INLINE void v3b_fwd_g2_lo9_inner(uint8_t* __restrict c_buf,
+                                               const uint8_t* __restrict col_base,
+                                               size_t row_stride,
+                                               size_t plane_bytes,
+                                               size_t off0,
+                                               size_t off1,
+                                               uint32_t r,
+                                               const volatile uint8_t* tp,
+                                               __m256i vsc) noexcept {
+    const uint32_t lo0 = r;
+    const size_t step_src = 15u * row_stride;
+    const size_t step_dst = 15u * plane_bytes;
+    const uint8_t* sp_base = col_base + static_cast<size_t>(lo0) * row_stride + off0;
+    uint8_t* dp_base = c_buf + static_cast<size_t>(lo0) * plane_bytes + off0;
+    const size_t len = off1 - off0;
+
+    for (size_t off = 0u; off < len; off += 32u) {
+        const uint8_t* sp = sp_base + off;
+        uint8_t* dp = dp_base + off;
+        __m256i l5 = _mm256_xor_si256(v3b_load_opt_scale<InnerMode>(sp + 5u * step_src, tp, 75u),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 5u * step_dst)));
+        __m256i l6 = _mm256_xor_si256(v3b_load_opt_scale<InnerMode>(sp + 6u * step_src, tp, 90u),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 6u * step_dst)));
+        __m256i l7 = _mm256_xor_si256(v3b_load_opt_scale<InnerMode>(sp + 7u * step_src, tp, 105u),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 7u * step_dst)));
+        __m256i l8 = _mm256_xor_si256(v3b_load_opt_scale<InnerMode>(sp + 8u * step_src, tp, 120u),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 8u * step_dst)));
+        __m256i l1 = _mm256_xor_si256(v3b_load_opt_scale<InnerMode>(sp + 1u * step_src, tp, 15u),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 1u * step_dst)));
+        __m256i l2 = _mm256_xor_si256(v3b_load_opt_scale<InnerMode>(sp + 2u * step_src, tp, 30u),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 2u * step_dst)));
+        __m256i l3 = _mm256_xor_si256(v3b_load_opt_scale<InnerMode>(sp + 3u * step_src, tp, 45u),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 3u * step_dst)));
+        __m256i l4 = _mm256_xor_si256(v3b_load_opt_scale<InnerMode>(sp + 4u * step_src, tp, 60u),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 4u * step_dst)));
+        __m256i l0 = v3b_load_opt_scale<InnerMode>(sp, tp, 0u);
+
+        taylor16_half9_fwd(r, l0, l1, l2, l3, l4, l5, l6, l7, l8);
+
+        v3b_fwd_store_one<InnerMode>(dp + 0u * step_dst, l0, vsc);
+        v3b_fwd_store_one<InnerMode>(dp + 1u * step_dst, l1, vsc);
+        v3b_fwd_store_one<InnerMode>(dp + 2u * step_dst, l2, vsc);
+        v3b_fwd_store_one<InnerMode>(dp + 3u * step_dst, l3, vsc);
+        v3b_fwd_store_one<InnerMode>(dp + 4u * step_dst, l4, vsc);
+        v3b_fwd_store_one<InnerMode>(dp + 5u * step_dst, l5, vsc);
+        v3b_fwd_store_one<InnerMode>(dp + 6u * step_dst, l6, vsc);
+        v3b_fwd_store_one<InnerMode>(dp + 7u * step_dst, l7, vsc);
+        v3b_fwd_store_one<InnerMode>(dp + 8u * step_dst, l8, vsc);
+    }
+}
+
+template <V3bScaleMode Mode>
+CHEETAH_NOINLINE void v3b_fwd_g2_lo9_avx2(uint8_t* __restrict c_buf,
+                                          const uint8_t* __restrict col_base,
+                                          size_t row_stride,
+                                          size_t plane_bytes,
+                                          size_t off0,
+                                          size_t off1,
+                                          const uint8_t* __restrict pow_tab_a1) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (uint32_t r = 1u; r < 8u; ++r) {
+        const uint32_t lo0 = r;
+        const volatile uint8_t* tp = pow_tab_a1 + lo0;
+        if constexpr (Mode == V3bScaleMode::ConstChain) {
+            const uint8_t sc = pow_tab_a1[lo0];
+            if (sc == 1u) {
+                v3b_fwd_g2_lo9_inner<V3bInnerScale::Unit>(c_buf, col_base, row_stride, plane_bytes,
+                                                          off0, off1, r, tp, _mm256_setzero_si256());
+            } else {
+                const __m256i vsc = gf256_broadcast_u8(sc);
+                v3b_fwd_g2_lo9_inner<V3bInnerScale::ConstMul>(c_buf, col_base, row_stride, plane_bytes,
+                                                              off0, off1, r, tp, vsc);
+            }
+        } else if constexpr (Mode == V3bScaleMode::General) {
+            v3b_fwd_g2_lo9_inner<V3bInnerScale::General>(c_buf, col_base, row_stride, plane_bytes,
+                                                         off0, off1, r, tp, _mm256_setzero_si256());
+        } else {
+            v3b_fwd_g2_lo9_inner<V3bInnerScale::Unit>(c_buf, col_base, row_stride, plane_bytes,
+                                                      off0, off1, r, tp, _mm256_setzero_si256());
+        }
+    }
+}
+
+template <V3bScaleMode Mode>
+CHEETAH_FORCE_INLINE void v3b_gather_scale_taylor16_strip_avx2(uint8_t* __restrict c_buf,
+                                                               const uint8_t* __restrict col_base,
+                                                               size_t row_stride,
+                                                               size_t plane_bytes,
+                                                               size_t n32,
+                                                               const uint8_t* __restrict pow_tab_a1) noexcept {
+    // k = 0: scale is a_1^0 == 1, untouched by Taylor_16
+    std::memcpy(c_buf, col_base, n32);
+    // Tile in 128B chunks (8 KiB stashed working set between Pass A and Pass B) across 4 spill-free passes
+    for (size_t off0 = 0u; off0 < n32; off0 += 128u) {
+        const size_t off1 = (off0 + 128u <= n32) ? (off0 + 128u) : n32;
+        v3b_fwd_g1_hi9_avx2<Mode>(c_buf, col_base, row_stride, plane_bytes, off0, off1, pow_tab_a1);
+        v3b_fwd_g1_lo8_avx2<Mode>(c_buf, col_base, row_stride, plane_bytes, off0, off1, pow_tab_a1);
+        v3b_fwd_g2_hi8_avx2<Mode>(c_buf, col_base, row_stride, plane_bytes, off0, off1, pow_tab_a1);
+        v3b_fwd_g2_lo9_avx2<Mode>(c_buf, col_base, row_stride, plane_bytes, off0, off1, pow_tab_a1);
+    }
+}
+
+template <bool HasQ1>
+CHEETAH_FORCE_INLINE void v3b_store_and_q1(uint8_t* dp, uint8_t* qp, __m256i val,
+                                           __m256i va1_inv) noexcept {
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp), val);
+    if constexpr (HasQ1) {
+        const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(qp),
+                            _mm256_xor_si256(q, _mm256_gf2p8mul_epi8(val, va1_inv)));
+    } else {
+        (void)qp;
+        (void)va1_inv;
+    }
+}
+
+template <V3bInnerScale InnerMode, bool HasQ1>
+CHEETAH_FORCE_INLINE void v3b_unscale_store_one(uint8_t* dp, uint8_t* qp, __m256i val,
+                                                const volatile uint8_t* tp, size_t t_off,
+                                                __m256i vsc,
+                                                __m256i va1_inv) noexcept {
+    (void)tp;
+    (void)t_off;
+    (void)vsc;
+    __m256i out = val;
+    if constexpr (InnerMode == V3bInnerScale::ConstMul) {
+        out = _mm256_gf2p8mul_epi8(val, vsc);
+    } else if constexpr (InnerMode == V3bInnerScale::General) {
+        out = _mm256_gf2p8mul_epi8(val, gf256_broadcast_u8(tp[t_off]));
+    }
+    v3b_store_and_q1<HasQ1>(dp, qp, out, va1_inv);
+}
+
+template <V3bInnerScale InnerMode, bool HasQ1>
+CHEETAH_FORCE_INLINE void v3b_inv_g1_hi9_inner(uint8_t* __restrict col_base,
+                                               uint8_t* __restrict c_buf,
+                                               size_t row_stride,
+                                               size_t plane_bytes,
+                                               size_t off0,
+                                               size_t off1,
+                                               uint32_t r,
+                                               const volatile uint8_t* tp,
+                                               __m256i vsc,
+                                               uint8_t* __restrict opt_q1_acc,
+                                               __m256i va1_inv) noexcept {
+    const uint32_t hi0 = 128u + r;
+    const size_t step_dst = 15u * row_stride;
+    const size_t step_src = 15u * plane_bytes;
+    uint8_t* sp_base = c_buf + static_cast<size_t>(hi0) * plane_bytes;
+    uint8_t* dp_base = col_base + static_cast<size_t>(hi0) * row_stride;
+    uint8_t* qp_base = HasQ1 ? (opt_q1_acc + static_cast<size_t>(hi0) * plane_bytes) : nullptr;
+
+    for (size_t off = off0; off < off1; off += 32u) {
+        uint8_t* sp = sp_base + off;
+        __m256i h0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+
+        taylor16_half9_inv(r, h0, h1, h2, h3, h4, h5, h6, h7, h8);
+
+        // CRITICAL: Stash PRE-cross-op h[0..7] into c_buf[hi[0..7]] BEFORE h0 ^= h8!
+        uint8_t* stp = sp_base + off;
+        uint8_t* dp = dp_base + off;
+        uint8_t* qp = HasQ1 ? (qp_base + off) : nullptr;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h0); stp += step_src;
+        h0 = _mm256_xor_si256(h0, h8);
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h0, tp, 0u,   vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h1); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h1, tp, 15u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h2); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h2, tp, 30u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h3); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h3, tp, 45u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h4); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h4, tp, 60u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h5); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h5, tp, 75u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h6); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h6, tp, 90u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h7);
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h7, tp, 105u, vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h8, tp, 120u, vsc, va1_inv);
+    }
+}
+
+template <V3bScaleMode Mode, bool HasQ1>
+CHEETAH_NOINLINE void v3b_inv_g1_hi9_avx2(uint8_t* __restrict col_base,
+                                          uint8_t* __restrict c_buf,
+                                          size_t row_stride,
+                                          size_t plane_bytes,
+                                          size_t off0,
+                                          size_t off1,
+                                          const uint8_t* __restrict inv_pow_tab_a1,
+                                          uint8_t* __restrict opt_q1_acc,
+                                          uint8_t a1_inv) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
+    const __m256i va1_inv = HasQ1 ? gf256_broadcast_u8(a1_inv) : _mm256_setzero_si256();
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        const uint32_t hi0 = 128u + r;
+        const uint32_t lo0 = 8u + r;
+        const volatile uint8_t* tp = inv_pow_tab_a1 + hi0;
+        if constexpr (Mode == V3bScaleMode::ConstChain) {
+            const uint8_t sc = inv_pow_tab_a1[lo0];
+            if (sc == 1u) {
+                v3b_inv_g1_hi9_inner<V3bInnerScale::Unit, HasQ1>(
+                    col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                    _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+            } else {
+                const __m256i vsc = gf256_broadcast_u8(sc);
+                v3b_inv_g1_hi9_inner<V3bInnerScale::ConstMul, HasQ1>(
+                    col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                    vsc, opt_q1_acc, va1_inv);
+            }
+        } else if constexpr (Mode == V3bScaleMode::General) {
+            v3b_inv_g1_hi9_inner<V3bInnerScale::General, HasQ1>(
+                col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+        } else {
+            v3b_inv_g1_hi9_inner<V3bInnerScale::Unit, HasQ1>(
+                col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+        }
+    }
+}
+
+template <V3bInnerScale InnerMode, bool HasQ1>
+CHEETAH_FORCE_INLINE void v3b_inv_g1_lo8_inner(uint8_t* __restrict col_base,
+                                               uint8_t* __restrict c_buf,
+                                               size_t row_stride,
+                                               size_t plane_bytes,
+                                               size_t off0,
+                                               size_t off1,
+                                               uint32_t r,
+                                               const volatile uint8_t* tp,
+                                               __m256i vsc,
+                                               uint8_t* __restrict opt_q1_acc,
+                                               __m256i va1_inv) noexcept {
+    const uint32_t hi0 = 128u + r;
+    const uint32_t lo0 = 8u + r;
+    const size_t step_dst = 15u * row_stride;
+    const size_t step_src = 15u * plane_bytes;
+    uint8_t* sp_base = c_buf + static_cast<size_t>(lo0) * plane_bytes;
+    const uint8_t* hstp_base = c_buf + static_cast<size_t>(hi0) * plane_bytes;
+    uint8_t* dp_base = col_base + static_cast<size_t>(lo0) * row_stride;
+    uint8_t* qp_base = HasQ1 ? (opt_q1_acc + static_cast<size_t>(lo0) * plane_bytes) : nullptr;
+
+    for (size_t off = off0; off < off1; off += 32u) {
+        uint8_t* sp = sp_base + off;
+        __m256i l0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0u * step_src));
+        __m256i l1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 1u * step_src));
+        __m256i l2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 2u * step_src));
+        __m256i l3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 3u * step_src));
+        l2 = _mm256_xor_si256(l2, l3);
+        l0 = _mm256_xor_si256(l0, l1);
+        l0 = _mm256_xor_si256(l0, l2);
+        l1 = _mm256_xor_si256(l1, l3);
+
+        __m256i l4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 4u * step_src));
+        __m256i l5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 5u * step_src));
+        __m256i l6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 6u * step_src));
+        __m256i l7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 7u * step_src));
+        l6 = _mm256_xor_si256(l6, l7);
+        l4 = _mm256_xor_si256(l4, l5);
+        l4 = _mm256_xor_si256(l4, l6);
+        l5 = _mm256_xor_si256(l5, l7);
+
+        const uint8_t* hstp = hstp_base + off;
+        uint8_t* dp = dp_base + off;
+        uint8_t* qp = HasQ1 ? (qp_base + off) : nullptr;
+        l0 = _mm256_xor_si256(_mm256_xor_si256(l0, l4), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp + 0u * step_src)));
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp + 0u * step_dst, HasQ1 ? (qp + 0u * step_src) : nullptr, l0, tp, 0u,   vsc, va1_inv);
+        l4 = _mm256_xor_si256(l4, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp + 4u * step_src)));
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp + 4u * step_dst, HasQ1 ? (qp + 4u * step_src) : nullptr, l4, tp, 60u,  vsc, va1_inv);
+        l1 = _mm256_xor_si256(_mm256_xor_si256(l1, l5), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp + 1u * step_src)));
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp + 1u * step_dst, HasQ1 ? (qp + 1u * step_src) : nullptr, l1, tp, 15u,  vsc, va1_inv);
+        l5 = _mm256_xor_si256(l5, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp + 5u * step_src)));
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp + 5u * step_dst, HasQ1 ? (qp + 5u * step_src) : nullptr, l5, tp, 75u,  vsc, va1_inv);
+        l2 = _mm256_xor_si256(_mm256_xor_si256(l2, l6), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp + 2u * step_src)));
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp + 2u * step_dst, HasQ1 ? (qp + 2u * step_src) : nullptr, l2, tp, 30u,  vsc, va1_inv);
+        l6 = _mm256_xor_si256(l6, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp + 6u * step_src)));
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp + 6u * step_dst, HasQ1 ? (qp + 6u * step_src) : nullptr, l6, tp, 90u,  vsc, va1_inv);
+        l3 = _mm256_xor_si256(_mm256_xor_si256(l3, l7), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp + 3u * step_src)));
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp + 3u * step_dst, HasQ1 ? (qp + 3u * step_src) : nullptr, l3, tp, 45u,  vsc, va1_inv);
+        l7 = _mm256_xor_si256(l7, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp + 7u * step_src)));
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp + 7u * step_dst, HasQ1 ? (qp + 7u * step_src) : nullptr, l7, tp, 105u, vsc, va1_inv);
+    }
+}
+
+template <V3bScaleMode Mode, bool HasQ1>
+CHEETAH_NOINLINE void v3b_inv_g1_lo8_avx2(uint8_t* __restrict col_base,
+                                          uint8_t* __restrict c_buf,
+                                          size_t row_stride,
+                                          size_t plane_bytes,
+                                          size_t off0,
+                                          size_t off1,
+                                          const uint8_t* __restrict inv_pow_tab_a1,
+                                          uint8_t* __restrict opt_q1_acc,
+                                          uint8_t a1_inv) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
+    const __m256i va1_inv = HasQ1 ? gf256_broadcast_u8(a1_inv) : _mm256_setzero_si256();
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        const uint32_t lo0 = 8u + r;
+        const volatile uint8_t* tp = inv_pow_tab_a1 + lo0;
+        if constexpr (Mode == V3bScaleMode::ConstChain) {
+            const uint8_t sc = inv_pow_tab_a1[lo0];
+            if (sc == 1u) {
+                v3b_inv_g1_lo8_inner<V3bInnerScale::Unit, HasQ1>(
+                    col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                    _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+            } else {
+                const __m256i vsc = gf256_broadcast_u8(sc);
+                v3b_inv_g1_lo8_inner<V3bInnerScale::ConstMul, HasQ1>(
+                    col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                    vsc, opt_q1_acc, va1_inv);
+            }
+        } else if constexpr (Mode == V3bScaleMode::General) {
+            v3b_inv_g1_lo8_inner<V3bInnerScale::General, HasQ1>(
+                col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+        } else {
+            v3b_inv_g1_lo8_inner<V3bInnerScale::Unit, HasQ1>(
+                col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+        }
+    }
+}
+
+template <V3bInnerScale InnerMode, bool HasQ1>
+CHEETAH_FORCE_INLINE void v3b_inv_g2_hi8_inner(uint8_t* __restrict col_base,
+                                               uint8_t* __restrict c_buf,
+                                               size_t row_stride,
+                                               size_t plane_bytes,
+                                               size_t off0,
+                                               size_t off1,
+                                               uint32_t r,
+                                               const volatile uint8_t* tp,
+                                               __m256i vsc,
+                                               uint8_t* __restrict opt_q1_acc,
+                                               __m256i va1_inv) noexcept {
+    const uint32_t hi0 = 135u + r;
+    const size_t step_dst = 15u * row_stride;
+    const size_t step_src = 15u * plane_bytes;
+    uint8_t* sp_base = c_buf + static_cast<size_t>(hi0) * plane_bytes;
+    uint8_t* dp_base = col_base + static_cast<size_t>(hi0) * row_stride;
+    uint8_t* qp_base = HasQ1 ? (opt_q1_acc + static_cast<size_t>(hi0) * plane_bytes) : nullptr;
+
+    for (size_t off = off0; off < off1; off += 32u) {
+        uint8_t* sp = sp_base + off;
+        __m256i h0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i h7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+
+        taylor16_half8_inv(h0, h1, h2, h3, h4, h5, h6, h7);
+
+        uint8_t* stp = sp_base + off;
+        uint8_t* dp = dp_base + off;
+        uint8_t* qp = HasQ1 ? (qp_base + off) : nullptr;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h0); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h0, tp, 0u,   vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h1); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h1, tp, 15u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h2); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h2, tp, 30u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h3); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h3, tp, 45u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h4); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h4, tp, 60u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h5); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h5, tp, 75u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h6); stp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h6, tp, 90u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(stp), h7);
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, h7, tp, 105u, vsc, va1_inv);
+    }
+}
+
+template <V3bScaleMode Mode, bool HasQ1>
+CHEETAH_NOINLINE void v3b_inv_g2_hi8_avx2(uint8_t* __restrict col_base,
+                                          uint8_t* __restrict c_buf,
+                                          size_t row_stride,
+                                          size_t plane_bytes,
+                                          size_t off0,
+                                          size_t off1,
+                                          const uint8_t* __restrict inv_pow_tab_a1,
+                                          uint8_t* __restrict opt_q1_acc,
+                                          uint8_t a1_inv) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
+    const __m256i va1_inv = HasQ1 ? gf256_broadcast_u8(a1_inv) : _mm256_setzero_si256();
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (uint32_t r = 1u; r < 8u; ++r) {
+        const uint32_t hi0 = 135u + r;
+        const uint32_t lo0 = r;
+        const volatile uint8_t* tp = inv_pow_tab_a1 + hi0;
+        if constexpr (Mode == V3bScaleMode::ConstChain) {
+            const uint8_t sc = inv_pow_tab_a1[lo0];
+            if (sc == 1u) {
+                v3b_inv_g2_hi8_inner<V3bInnerScale::Unit, HasQ1>(
+                    col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                    _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+            } else {
+                const __m256i vsc = gf256_broadcast_u8(sc);
+                v3b_inv_g2_hi8_inner<V3bInnerScale::ConstMul, HasQ1>(
+                    col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                    vsc, opt_q1_acc, va1_inv);
+            }
+        } else if constexpr (Mode == V3bScaleMode::General) {
+            v3b_inv_g2_hi8_inner<V3bInnerScale::General, HasQ1>(
+                col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+        } else {
+            v3b_inv_g2_hi8_inner<V3bInnerScale::Unit, HasQ1>(
+                col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+        }
+    }
+}
+
+template <V3bInnerScale InnerMode, bool HasQ1>
+CHEETAH_FORCE_INLINE void v3b_inv_g2_lo9_inner(uint8_t* __restrict col_base,
+                                               uint8_t* __restrict c_buf,
+                                               size_t row_stride,
+                                               size_t plane_bytes,
+                                               size_t off0,
+                                               size_t off1,
+                                               uint32_t r,
+                                               const volatile uint8_t* tp,
+                                               __m256i vsc,
+                                               uint8_t* __restrict opt_q1_acc,
+                                               __m256i va1_inv) noexcept {
+    const uint32_t hi0 = 135u + r;
+    const uint32_t lo0 = r;
+    const size_t step_dst = 15u * row_stride;
+    const size_t step_src = 15u * plane_bytes;
+    uint8_t* sp_base = c_buf + static_cast<size_t>(lo0) * plane_bytes;
+    const uint8_t* hstp_base = c_buf + static_cast<size_t>(hi0) * plane_bytes;
+    uint8_t* dp_base = col_base + static_cast<size_t>(lo0) * row_stride;
+    uint8_t* qp_base = HasQ1 ? (opt_q1_acc + static_cast<size_t>(lo0) * plane_bytes) : nullptr;
+
+    for (size_t off = off0; off < off1; off += 32u) {
+        uint8_t* sp = sp_base + off;
+        __m256i l0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i l1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i l2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i l3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i l4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i l5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i l6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i l7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += step_src;
+        __m256i l8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+
+        taylor16_half9_inv(r, l0, l1, l2, l3, l4, l5, l6, l7, l8);
+
+        const uint8_t* hstp = hstp_base + off;
+        uint8_t* dp = dp_base + off;
+        uint8_t* qp = HasQ1 ? (qp_base + off) : nullptr;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, l0, tp, 0u,   vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        l1 = _mm256_xor_si256(l1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp))); hstp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, l1, tp, 15u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        l2 = _mm256_xor_si256(l2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp))); hstp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, l2, tp, 30u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        l3 = _mm256_xor_si256(l3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp))); hstp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, l3, tp, 45u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        l4 = _mm256_xor_si256(l4, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp))); hstp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, l4, tp, 60u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        l5 = _mm256_xor_si256(l5, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp))); hstp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, l5, tp, 75u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        l6 = _mm256_xor_si256(l6, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp))); hstp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, l6, tp, 90u,  vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        l7 = _mm256_xor_si256(l7, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp))); hstp += step_src;
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, l7, tp, 105u, vsc, va1_inv); dp += step_dst; if constexpr (HasQ1) qp += step_src;
+        l8 = _mm256_xor_si256(l8, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hstp)));
+        v3b_unscale_store_one<InnerMode, HasQ1>(dp, qp, l8, tp, 120u, vsc, va1_inv);
+    }
+}
+
+template <V3bScaleMode Mode, bool HasQ1>
+CHEETAH_NOINLINE void v3b_inv_g2_lo9_avx2(uint8_t* __restrict col_base,
+                                          uint8_t* __restrict c_buf,
+                                          size_t row_stride,
+                                          size_t plane_bytes,
+                                          size_t off0,
+                                          size_t off1,
+                                          const uint8_t* __restrict inv_pow_tab_a1,
+                                          uint8_t* __restrict opt_q1_acc,
+                                          uint8_t a1_inv) noexcept {
+#if defined(__clang__)
+    alignas(32) volatile uint8_t fp_anchor = 0u;
+    (void)fp_anchor;
+#endif
+    const __m256i va1_inv = HasQ1 ? gf256_broadcast_u8(a1_inv) : _mm256_setzero_si256();
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (uint32_t r = 1u; r < 8u; ++r) {
+        const uint32_t lo0 = r;
+        const volatile uint8_t* tp = inv_pow_tab_a1 + lo0;
+        if constexpr (Mode == V3bScaleMode::ConstChain) {
+            const uint8_t sc = inv_pow_tab_a1[lo0];
+            if (sc == 1u) {
+                v3b_inv_g2_lo9_inner<V3bInnerScale::Unit, HasQ1>(
+                    col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                    _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+            } else {
+                const __m256i vsc = gf256_broadcast_u8(sc);
+                v3b_inv_g2_lo9_inner<V3bInnerScale::ConstMul, HasQ1>(
+                    col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                    vsc, opt_q1_acc, va1_inv);
+            }
+        } else if constexpr (Mode == V3bScaleMode::General) {
+            v3b_inv_g2_lo9_inner<V3bInnerScale::General, HasQ1>(
+                col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+        } else {
+            v3b_inv_g2_lo9_inner<V3bInnerScale::Unit, HasQ1>(
+                col_base, c_buf, row_stride, plane_bytes, off0, off1, r, tp,
+                _mm256_setzero_si256(), opt_q1_acc, va1_inv);
+        }
+    }
+}
+
+template <V3bScaleMode Mode, bool HasQ1>
+CHEETAH_FORCE_INLINE void v3b_taylor16_unexpand_scatter_unscale_strip_avx2(uint8_t* __restrict col_base,
+                                                                           uint8_t* __restrict c_buf,
+                                                                           size_t row_stride,
+                                                                           size_t plane_bytes,
+                                                                           size_t n32,
+                                                                           const uint8_t* __restrict inv_pow_tab_a1,
+                                                                           uint8_t* __restrict opt_q1_acc,
+                                                                           uint8_t a1_inv) noexcept {
+    // k = 0: scale is inv_pow_tab_a1[0] == 1, untouched by Taylor_16
+    std::memcpy(col_base, c_buf, n32);
+    if constexpr (HasQ1) {
+        gf8_xor_scale_acc_avx2(opt_q1_acc, c_buf, n32, a1_inv);
+    }
+    // Tile in 128B chunks (256 * 128B = 32 KiB <= L1d!) across 4 spill-free passes
+    for (size_t off0 = 0u; off0 < n32; off0 += 128u) {
+        const size_t off1 = (off0 + 128u <= n32) ? (off0 + 128u) : n32;
+        v3b_inv_g1_hi9_avx2<Mode, HasQ1>(col_base, c_buf, row_stride, plane_bytes, off0, off1,
+                                         inv_pow_tab_a1, opt_q1_acc, a1_inv);
+        v3b_inv_g1_lo8_avx2<Mode, HasQ1>(col_base, c_buf, row_stride, plane_bytes, off0, off1,
+                                         inv_pow_tab_a1, opt_q1_acc, a1_inv);
+        v3b_inv_g2_hi8_avx2<Mode, HasQ1>(col_base, c_buf, row_stride, plane_bytes, off0, off1,
+                                         inv_pow_tab_a1, opt_q1_acc, a1_inv);
+        v3b_inv_g2_lo9_avx2<Mode, HasQ1>(col_base, c_buf, row_stride, plane_bytes, off0, off1,
+                                         inv_pow_tab_a1, opt_q1_acc, a1_inv);
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC void v3b_gather_scale_taylor16_tail_scalar(uint8_t* __restrict c_buf,
+                                                                   const uint8_t* __restrict col_base,
+                                                                   size_t row_stride,
+                                                                   size_t start_off,
+                                                                   size_t plane_bytes,
+                                                                   const uint8_t* __restrict pow_tab_a1) noexcept {
+    for (size_t off = start_off; off < plane_bytes; ++off) {
+        uint8_t b[256];
+        b[0] = col_base[off];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+        for (uint32_t k = 1u; k < 256u; ++k) {
+            b[k] = gf256_mul(col_base[static_cast<size_t>(k) * row_stride + off], pow_tab_a1[k]);
+        }
+        for (uint32_t m = 256u; m >= 32u; m >>= 1u) {
+            const uint32_t half = m >> 1u;
+            const uint32_t step = half >> 4u;
+            for (uint32_t start = 0u; start < 256u; start += m) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                for (uint32_t k = m; k > half; --k) {
+                    const uint32_t idx = k - 1u;
+                    b[start + idx - half + step] ^= b[start + idx];
+                }
+            }
+        }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+        for (uint32_t k = 0u; k < 256u; ++k) {
+            c_buf[static_cast<size_t>(k) * plane_bytes + off] = b[k];
+        }
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC void v3b_taylor16_unexpand_scatter_unscale_tail_scalar(uint8_t* __restrict col_base,
+                                                                               uint8_t* __restrict c_buf,
+                                                                               size_t row_stride,
+                                                                               size_t start_off,
+                                                                               size_t plane_bytes,
+                                                                               const uint8_t* __restrict inv_pow_tab_a1,
+                                                                               uint8_t* __restrict opt_q1_acc,
+                                                                               uint8_t a1_inv) noexcept {
+    for (size_t off = start_off; off < plane_bytes; ++off) {
+        uint8_t b[256];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+        for (uint32_t k = 0u; k < 256u; ++k) {
+            b[k] = c_buf[static_cast<size_t>(k) * plane_bytes + off];
+        }
+        for (uint32_t m = 32u; m <= 256u; m <<= 1u) {
+            const uint32_t half = m >> 1u;
+            const uint32_t step = half >> 4u;
+            for (uint32_t start = 0u; start < 256u; start += m) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                for (uint32_t k = half; k < m; ++k) {
+                    b[start + k - half + step] ^= b[start + k];
+                }
+            }
+        }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+        for (uint32_t k = 0u; k < 256u; ++k) {
+            const uint8_t d = gf256_mul(b[k], inv_pow_tab_a1[k]);
+            col_base[static_cast<size_t>(k) * row_stride + off] = d;
+            if (opt_q1_acc != nullptr) {
+                opt_q1_acc[static_cast<size_t>(k) * plane_bytes + off] ^= gf256_mul(d, a1_inv);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void v3b_gather_scale_taylor16_256_avx2(uint8_t* __restrict c_buf,
+                                        const uint8_t* __restrict col_base,
+                                        size_t row_stride,
+                                        size_t plane_bytes,
+                                        const uint8_t* __restrict pow_tab_a1) noexcept {
+    if (plane_bytes == 0u) return;
+    const size_t n32 = plane_bytes & ~size_t(31u);
+    if (n32 > 0u) {
+        if (pow_tab_a1[1] == 1u) {
+            v3b_gather_scale_taylor16_strip_avx2<V3bScaleMode::Unit>(
+                c_buf, col_base, row_stride, plane_bytes, n32, pow_tab_a1);
+        } else if (pow_tab_a1[15] == 1u) {
+            v3b_gather_scale_taylor16_strip_avx2<V3bScaleMode::ConstChain>(
+                c_buf, col_base, row_stride, plane_bytes, n32, pow_tab_a1);
+        } else {
+            v3b_gather_scale_taylor16_strip_avx2<V3bScaleMode::General>(
+                c_buf, col_base, row_stride, plane_bytes, n32, pow_tab_a1);
+        }
+    }
+    if (n32 < plane_bytes) [[unlikely]] {
+        v3b_gather_scale_taylor16_tail_scalar(
+            c_buf, col_base, row_stride, n32, plane_bytes, pow_tab_a1);
+    }
+}
+
+void v3b_taylor16_unexpand_scatter_unscale_256_avx2(uint8_t* __restrict col_base,
+                                                    uint8_t* __restrict c_buf,
+                                                    size_t row_stride,
+                                                    size_t plane_bytes,
+                                                    const uint8_t* __restrict inv_pow_tab_a1,
+                                                    uint8_t* __restrict opt_q1_acc,
+                                                    uint8_t a1_inv) noexcept {
+    if (plane_bytes == 0u) return;
+    const size_t n32 = plane_bytes & ~size_t(31u);
+    if (n32 > 0u) {
+        if (opt_q1_acc == nullptr) {
+            if (inv_pow_tab_a1[1] == 1u) {
+                v3b_taylor16_unexpand_scatter_unscale_strip_avx2<V3bScaleMode::Unit, false>(
+                    col_base, c_buf, row_stride, plane_bytes, n32, inv_pow_tab_a1, nullptr, 0u);
+            } else if (inv_pow_tab_a1[15] == 1u) {
+                v3b_taylor16_unexpand_scatter_unscale_strip_avx2<V3bScaleMode::ConstChain, false>(
+                    col_base, c_buf, row_stride, plane_bytes, n32, inv_pow_tab_a1, nullptr, 0u);
+            } else {
+                v3b_taylor16_unexpand_scatter_unscale_strip_avx2<V3bScaleMode::General, false>(
+                    col_base, c_buf, row_stride, plane_bytes, n32, inv_pow_tab_a1, nullptr, 0u);
+            }
+        } else {
+            if (inv_pow_tab_a1[1] == 1u) {
+                v3b_taylor16_unexpand_scatter_unscale_strip_avx2<V3bScaleMode::Unit, true>(
+                    col_base, c_buf, row_stride, plane_bytes, n32, inv_pow_tab_a1, opt_q1_acc, a1_inv);
+            } else if (inv_pow_tab_a1[15] == 1u) {
+                v3b_taylor16_unexpand_scatter_unscale_strip_avx2<V3bScaleMode::ConstChain, true>(
+                    col_base, c_buf, row_stride, plane_bytes, n32, inv_pow_tab_a1, opt_q1_acc, a1_inv);
+            } else {
+                v3b_taylor16_unexpand_scatter_unscale_strip_avx2<V3bScaleMode::General, true>(
+                    col_base, c_buf, row_stride, plane_bytes, n32, inv_pow_tab_a1, opt_q1_acc, a1_inv);
+            }
+        }
+    }
+    if (n32 < plane_bytes) [[unlikely]] {
+        v3b_taylor16_unexpand_scatter_unscale_tail_scalar(
+            col_base, c_buf, row_stride, n32, plane_bytes, inv_pow_tab_a1, opt_q1_acc, a1_inv);
+    }
+}
+
 CHEETAH_NOINLINE void v3b_load_orbit_gf16_avx2(uint8_t* __restrict dst_lo,
                                                 uint8_t* __restrict dst_hi,
                                                 const uint8_t* __restrict src,
@@ -3563,7 +4786,7 @@ void fwht_locator_logs_all_gf16(const FwhtGF16Table& tab,
     std::memset(out_log_u16, 0, 65536u * sizeof(uint16_t));
     if (num_erased == 0u) return;
     for (size_t i = 0; i < num_erased; ++i) {
-        out_log_u16[erased_pts[i]] = 1u;
+        out_log_u16[erased_pts[i]] += 1u;
     }
     fwht_mod65535_u16(out_log_u16, 65536u);
     fwht_mul_mod65535_u16_avx2(out_log_u16, tab.fwht_kernel, 65536u);
@@ -3681,6 +4904,10 @@ const R2AKernelTable& r2a_kernels_avx2_gfni() noexcept {
         &fwht_locator_logs_all_gf16,
         &fwht_locator_active_parent_gf16,
         &sfence_avx2_gfni,
+        &v3b_gather_scale_taylor16_256_avx2,
+        &v3b_taylor16_unexpand_scatter_unscale_256_avx2,
+        &m2c_16x16_grid_256_avx2,
+        &c2m_16x16_grid_256_avx2,
     };
     return kTable;
 }

@@ -29,11 +29,16 @@ CHEETAH_FORCE_INLINE NeonTbl neon_load_tbl(const uint8_t* lo_ptr,
     return NeonTbl{vld1q_u8(lo_ptr), vld1q_u8(hi_ptr)};
 }
 
+CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_nibbles(
+    uint8x16_t lo_nib, uint8x16_t hi_nib, NeonTbl tbl) noexcept {
+    return veorq_u8(vqtbl1q_u8(tbl.lo, lo_nib), vqtbl1q_u8(tbl.hi, hi_nib));
+}
+
 CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_vec(
     uint8x16_t x, NeonTbl tbl, uint8x16_t mask_0f) noexcept {
     const uint8x16_t lo_nib = vandq_u8(x, mask_0f);
     const uint8x16_t hi_nib = vshrq_n_u8(x, 4);
-    return veorq_u8(vqtbl1q_u8(tbl.lo, lo_nib), vqtbl1q_u8(tbl.hi, hi_nib));
+    return neon_gf_mul_nibbles(lo_nib, hi_nib, tbl);
 }
 #else
 // ARMv7 32-bit NEON uses vtbl2_u8 (8x2 table -> 8-byte result, twice per 16B vector).
@@ -52,15 +57,20 @@ CHEETAH_FORCE_INLINE NeonTbl neon_load_tbl(const uint8_t* lo_ptr,
     return t;
 }
 
-CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_vec(
-    uint8x16_t x, NeonTbl tbl, uint8x16_t mask_0f) noexcept {
-    const uint8x16_t lo_nib = vandq_u8(x, mask_0f);
-    const uint8x16_t hi_nib = vshrq_n_u8(x, 4);
+CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_nibbles(
+    uint8x16_t lo_nib, uint8x16_t hi_nib, NeonTbl tbl) noexcept {
     const uint8x8_t r0 = veor_u8(vtbl2_u8(tbl.lo, vget_low_u8(lo_nib)),
                                  vtbl2_u8(tbl.hi, vget_low_u8(hi_nib)));
     const uint8x8_t r1 = veor_u8(vtbl2_u8(tbl.lo, vget_high_u8(lo_nib)),
                                  vtbl2_u8(tbl.hi, vget_high_u8(hi_nib)));
     return vcombine_u8(r0, r1);
+}
+
+CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_vec(
+    uint8x16_t x, NeonTbl tbl, uint8x16_t mask_0f) noexcept {
+    const uint8x16_t lo_nib = vandq_u8(x, mask_0f);
+    const uint8x16_t hi_nib = vshrq_n_u8(x, 4);
+    return neon_gf_mul_nibbles(lo_nib, hi_nib, tbl);
 }
 #endif
 
@@ -108,7 +118,7 @@ struct NeonOps {
             return;
         }
         const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[c], kSplitNibbleTbl.hi[c]);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
         for (; i + 32u <= nbytes; i += 32u) {
             const uint8x16_t v0 = vld1q_u8(src + i);
@@ -135,7 +145,7 @@ struct NeonOps {
             return;
         }
         const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[c], kSplitNibbleTbl.hi[c]);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
         for (; i + 32u <= nbytes; i += 32u) {
             const uint8x16_t s0 = vld1q_u8(src + i);
@@ -162,7 +172,7 @@ struct NeonOps {
         alignas(16) uint8_t lo[16], hi[16];
         build_affine_nibble_tables(mat, lo, hi);
         const NeonTbl tbl = neon_load_tbl(lo, hi);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
         for (; i + 32u <= nbytes; i += 32u) {
             const uint8x16_t v0 = vld1q_u8(buf + i);
@@ -213,7 +223,7 @@ struct NeonOps {
             return;
         }
         const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[w], kSplitNibbleTbl.hi[w]);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
         for (; i + 32u <= nbytes; i += 32u) {
             const uint8x16_t a0 = vld1q_u8(x + i);
@@ -279,7 +289,7 @@ struct NeonOps {
             return;
         }
         const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[w], kSplitNibbleTbl.hi[w]);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
         for (; i + 32u <= nbytes; i += 32u) {
             const uint8x16_t a0 = vld1q_u8(x + i);
@@ -309,22 +319,129 @@ struct NeonOps {
         }
     }
 
+    template <int Rows, bool Row0Ones>
+    static void gf8_matmul_4out_t(uint8_t* const* __restrict dsts,
+                                  const uint8_t* const* __restrict srcs,
+                                  uint32_t num_src,
+                                  const uint8_t* __restrict row_major_mat,
+                                  bool col0_is_ones,
+                                  size_t offset,
+                                  size_t len) noexcept {
+        [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        const uint32_t j_start = col0_is_ones ? 1u : 0u;
+        size_t pos = 0;
+        for (; pos + 16u <= len; pos += 16u) {
+            const size_t cur = offset + pos;
+            uint8x16_t acc[Rows];
+            if (col0_is_ones) {
+                const uint8x16_t s0 = vld1q_u8(srcs[0] + cur);
+                for (int r = 0; r < Rows; ++r) acc[r] = s0;
+            } else {
+                const uint8x16_t z = vdupq_n_u8(0);
+                for (int r = 0; r < Rows; ++r) acc[r] = z;
+            }
+            for (uint32_t j = j_start; j < num_src; ++j) {
+                const uint8x16_t x = vld1q_u8(srcs[j] + cur);
+                if constexpr (Row0Ones) {
+                    acc[0] = veorq_u8(acc[0], x);
+                }
+                if constexpr (!Row0Ones || Rows > 1) {
+                    const uint8x16_t lo_nib = vandq_u8(x, mask_0f);
+                    const uint8x16_t hi_nib = vshrq_n_u8(x, 4);
+                    for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
+                        const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + j];
+                        const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[c], kSplitNibbleTbl.hi[c]);
+                        acc[r] = veorq_u8(acc[r], neon_gf_mul_nibbles(lo_nib, hi_nib, tbl));
+                    }
+                }
+            }
+            for (int r = 0; r < Rows; ++r) {
+                vst1q_u8(dsts[r] + cur, acc[r]);
+            }
+        }
+        for (; pos < len; ++pos) {
+            const size_t cur = offset + pos;
+            uint8_t acc[Rows];
+            const uint8_t init_v = col0_is_ones ? srcs[0][cur] : uint8_t{0};
+            for (int r = 0; r < Rows; ++r) acc[r] = init_v;
+            for (uint32_t j = j_start; j < num_src; ++j) {
+                const uint8_t x = srcs[j][cur];
+                if constexpr (Row0Ones) acc[0] = static_cast<uint8_t>(acc[0] ^ x);
+                if constexpr (!Row0Ones || Rows > 1) {
+                    const uint8_t lo_n = static_cast<uint8_t>(x & 0x0F);
+                    const uint8_t hi_n = static_cast<uint8_t>(x >> 4);
+                    for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
+                        const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + j];
+                        acc[r] = static_cast<uint8_t>(
+                            acc[r] ^ kSplitNibbleTbl.lo[c][lo_n] ^ kSplitNibbleTbl.hi[c][hi_n]);
+                    }
+                }
+            }
+            for (int r = 0; r < Rows; ++r) dsts[r][cur] = acc[r];
+        }
+        (void)row_major_mat;
+    }
+
+    static void gf8_matmul_4out(uint8_t* const* __restrict dsts,
+                                uint32_t num_dst,
+                                const uint8_t* const* __restrict srcs,
+                                uint32_t num_src,
+                                const uint8_t* __restrict row_major_mat,
+                                bool row0_is_ones,
+                                bool col0_is_ones,
+                                size_t offset,
+                                size_t len) noexcept {
+        if (num_dst == 0u || len == 0u) return;
+        if (num_src == 0u) {
+            for (uint32_t r = 0; r < num_dst; ++r) std::memset(dsts[r] + offset, 0, len);
+            return;
+        }
+        for (uint32_t r0 = 0; r0 < num_dst; r0 += 4u) {
+            const uint32_t rcnt = (num_dst - r0 >= 4u) ? 4u : (num_dst - r0);
+            const bool blk_row0 = row0_is_ones && (r0 == 0u);
+            uint8_t* const* d = dsts + r0;
+            const uint8_t* m = row_major_mat + static_cast<size_t>(r0) * num_src;
+            if (blk_row0) {
+                switch (rcnt) {
+                    case 4: gf8_matmul_4out_t<4, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 3: gf8_matmul_4out_t<3, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 2: gf8_matmul_4out_t<2, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 1: gf8_matmul_4out_t<1, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    default: break;
+                }
+            } else {
+                switch (rcnt) {
+                    case 4: gf8_matmul_4out_t<4, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 3: gf8_matmul_4out_t<3, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 2: gf8_matmul_4out_t<2, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 1: gf8_matmul_4out_t<1, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    default: break;
+                }
+            }
+        }
+    }
+
     static void tower_scale_planar_general(uint8_t* dst, const uint8_t* src,
                                            uint8_t k0, uint8_t k1, uint8_t k2,
                                            size_t bytes) noexcept {
         const NeonTbl t0 = neon_load_tbl(kSplitNibbleTbl.lo[k0], kSplitNibbleTbl.hi[k0]);
         const NeonTbl t1 = neon_load_tbl(kSplitNibbleTbl.lo[k1], kSplitNibbleTbl.hi[k1]);
         const NeonTbl t2 = neon_load_tbl(kSplitNibbleTbl.lo[k2], kSplitNibbleTbl.hi[k2]);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         for (size_t off = 0; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0; lane < 32u; lane += 16u) {
                 const uint8x16_t a0 = vld1q_u8(src + off + lane);
+                const uint8x16_t lo_a = vandq_u8(a0, mask_0f);
+                const uint8x16_t hi_a = vshrq_n_u8(a0, 4);
+                const uint8x16_t p0 = neon_gf_mul_nibbles(lo_a, hi_a, t0);
                 const uint8x16_t a1 = vld1q_u8(src + off + 32u + lane);
-                const uint8x16_t s = veorq_u8(a0, a1);
-                const uint8x16_t p0 = neon_gf_mul_vec(a0, t0, mask_0f);
-                const uint8x16_t p1 = neon_gf_mul_vec(a1, t1, mask_0f);
-                const uint8x16_t p2 = neon_gf_mul_vec(s, t2, mask_0f);
+                const uint8x16_t lo_b = vandq_u8(a1, mask_0f);
+                const uint8x16_t hi_b = vshrq_n_u8(a1, 4);
+                const uint8x16_t p1 = neon_gf_mul_nibbles(lo_b, hi_b, t1);
                 vst1q_u8(dst + off + lane, veorq_u8(p0, p1));
+                const uint8x16_t lo_s = veorq_u8(lo_a, lo_b);
+                const uint8x16_t hi_s = veorq_u8(hi_a, hi_b);
+                const uint8x16_t p2 = neon_gf_mul_nibbles(lo_s, hi_s, t2);
                 vst1q_u8(dst + off + 32u + lane, veorq_u8(p0, p2));
             }
         }
@@ -337,18 +454,23 @@ struct NeonOps {
         const NeonTbl t0 = neon_load_tbl(kSplitNibbleTbl.lo[k0], kSplitNibbleTbl.hi[k0]);
         const NeonTbl t1 = neon_load_tbl(kSplitNibbleTbl.lo[k1], kSplitNibbleTbl.hi[k1]);
         const NeonTbl t2 = neon_load_tbl(kSplitNibbleTbl.lo[k2], kSplitNibbleTbl.hi[k2]);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         for (size_t off = 0; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0; lane < 32u; lane += 16u) {
                 const uint8x16_t a0 = vld1q_u8(src + off + lane);
+                const uint8x16_t lo_a = vandq_u8(a0, mask_0f);
+                const uint8x16_t hi_a = vshrq_n_u8(a0, 4);
+                const uint8x16_t p0 = neon_gf_mul_nibbles(lo_a, hi_a, t0);
                 const uint8x16_t a1 = vld1q_u8(src + off + 32u + lane);
-                const uint8x16_t s = veorq_u8(a0, a1);
-                const uint8x16_t p0 = neon_gf_mul_vec(a0, t0, mask_0f);
-                const uint8x16_t p1 = neon_gf_mul_vec(a1, t1, mask_0f);
-                const uint8x16_t p2 = neon_gf_mul_vec(s, t2, mask_0f);
+                const uint8x16_t lo_b = vandq_u8(a1, mask_0f);
+                const uint8x16_t hi_b = vshrq_n_u8(a1, 4);
+                const uint8x16_t p1 = neon_gf_mul_nibbles(lo_b, hi_b, t1);
                 const uint8x16_t d0 = vld1q_u8(dst + off + lane);
-                const uint8x16_t d1 = vld1q_u8(dst + off + 32u + lane);
                 vst1q_u8(dst + off + lane, veorq_u8(d0, veorq_u8(p0, p1)));
+                const uint8x16_t lo_s = veorq_u8(lo_a, lo_b);
+                const uint8x16_t hi_s = veorq_u8(hi_a, hi_b);
+                const uint8x16_t p2 = neon_gf_mul_nibbles(lo_s, hi_s, t2);
+                const uint8x16_t d1 = vld1q_u8(dst + off + 32u + lane);
                 vst1q_u8(dst + off + 32u + lane, veorq_u8(d1, veorq_u8(p0, p2)));
             }
         }

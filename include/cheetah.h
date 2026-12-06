@@ -34,12 +34,12 @@
 
     Features:
       - Exact MDS erasure recovery for 1 <= original_count,
-        original_count + recovery_count <= 4,194,304 shards.
+        original_count + recovery_count <= 16,777,216 shards.
       - Unified engine suite combining:
           * Direct Cauchy Matrix / RAID-5 / RAID-6 fastpaths (small N or low parity, N <= 65,536)
           * Native GF(2^8) Pruned LCH-AFFT (N <= 256)
           * Subfield-Collapsed Quadratic Tower LCH over GF(2^16) (N <= 65,536)
-            and Double-Subfield-Collapsed PhiLCH32 over GF(2^32) (N <= 4,194,304)
+            and Double-Subfield-Collapsed PhiLCH32 over GF(2^32) (N <= 16,777,216)
           * Frobenius-Folded Additive FFT (FAFFT + LCH) over GF(2^16)/GF(2^8)
             and Degree-4 GF(2^32)/GF(2^8) (Variant 4B N <= 65,536; Variant 4C N <= 4,194,304)
       - Runtime CPU feature detection with bit-exact cross-ISA wire format:
@@ -91,7 +91,7 @@ extern "C" {
 #define CHEETAH_VERSION_PATCH 0u
 #define CHEETAH_API_VERSION   1u
 
-#define CHEETAH_MAX_SHARDS    4194304u
+#define CHEETAH_MAX_SHARDS    16777216u
 #define CHEETAH_ALIGNMENT     64u
 #define CHEETAH_GRANULARITY   64u
 
@@ -100,7 +100,7 @@ typedef enum CheetahResult {
     CHEETAH_SUCCESS              =  0,
     CHEETAH_NEED_MORE_DATA       = -1, /* More than recovery_count shards are missing. */
     CHEETAH_INVALID_ARGUMENT     = -2, /* NULL pointer or invalid option value. */
-    CHEETAH_INVALID_COUNTS       = -3, /* original_count == 0 or original + recovery > 4194304. */
+    CHEETAH_INVALID_COUNTS       = -3, /* original_count == 0 or original + recovery > 16777216. */
     CHEETAH_INVALID_SIZE         = -4, /* buffer_bytes == 0 or not a multiple of 64. */
     CHEETAH_BAD_ALIGNMENT        = -5, /* Shard or workspace pointer not 64-byte aligned. */
     CHEETAH_WORKSPACE_TOO_SMALL  = -6, /* Caller workspace smaller than required bytes. */
@@ -112,17 +112,15 @@ typedef enum CheetahResult {
 } CheetahResult;
 
 /* Reed-Solomon engine selection.
-   Every explicit engine (DIRECT .. FAFFT_DEG4) produces a 100% wire-invariant encoding across
-   all CPU ISAs, thread counts, and buffer size hints.
-   CHEETAH_ENGINE_AUTO selects the fastest family/basis for (K, R, hint_buffer_bytes, 1T vs MT);
-   distributed peers that may differ in host core count (with num_threads=0) or buffer hints
-   should specify an explicit CheetahEngine (e.g. CHEETAH_ENGINE_TOWER_LCH or CHEETAH_ENGINE_FAFFT)
-   or pass identical explicit (hint_buffer_bytes, num_threads >= 1). */
+   Every engine — including CHEETAH_ENGINE_AUTO and all explicit engines (DIRECT .. FAFFT_DEG4) —
+   produces a 100% wire-invariant encoding that is a pure deterministic function of
+   (original_count, recovery_count) alone, guaranteed bit-identical across all CPUs, ISAs
+   (AVX2+GFNI, AVX2, SSSE3, NEON, Scalar), thread counts, and buffer sizes. */
 typedef enum CheetahEngine {
-    CHEETAH_ENGINE_AUTO         = 0, /* Auto-tuned for (K, R, hint_buffer_bytes, 1T vs MT). */
+    CHEETAH_ENGINE_AUTO         = 0, /* Canonical wire-invariant auto engine strictly from (K, R) (N <= 16777216). */
     CHEETAH_ENGINE_DIRECT       = 1, /* Direct Cauchy matrix / RAID-5 / RAID-6 fastpaths (N <= 65536). */
     CHEETAH_ENGINE_GF256_LCH    = 2, /* Native GF(2^8) pruned LCH-AFFT (N <= 256). */
-    CHEETAH_ENGINE_TOWER_LCH    = 3, /* Tower LCH: GF(2^16) (N <= 65536) / PhiLCH32 GF(2^32) (N <= 4194304). */
+    CHEETAH_ENGINE_TOWER_LCH    = 3, /* Tower LCH: GF(2^16) (N <= 65536) / PhiLCH32 GF(2^32) (N <= 16777216). */
     CHEETAH_ENGINE_FAFFT        = 4, /* Pure-GF(2^8) FAFFT+LCH (3B <= 32896; 4B <= 65536; 4C <= 4194304). */
     CHEETAH_ENGINE_FAFFT_DIRECT = 5, /* Direct Frobenius-Folded FAFFT (Variant 3A, N <= 32896). */
     CHEETAH_ENGINE_FAFFT_DEG4   = 6  /* Degree-4 GF(2^32)/GF(2^8) FAFFT (4B <= 65536; 4C <= 4194304). */
@@ -145,8 +143,8 @@ typedef enum CheetahCpuIsa {
 /* Configuration options for plan creation and workspace queries. */
 typedef struct CheetahOptions {
     uint32_t      struct_size; /* Must be sizeof(CheetahOptions). */
-    CheetahEngine engine;      /* Engine policy (default: CHEETAH_ENGINE_AUTO; explicit engine is wire-invariant across threads/hints). */
-    uint32_t      num_threads; /* 0 = auto-tuned (uses host CPU count), 1 = 1T, >1 = N worker threads (wire-deterministic across 1-vCPU vs multi-core hosts). */
+    CheetahEngine engine;      /* Engine policy (default: CHEETAH_ENGINE_AUTO; all engines are pure-(K,R) wire-invariant). */
+    uint32_t      num_threads; /* 0 = auto-tuned, 1 = 1T, >1 = N worker threads (wire-neutral execution hint). */
     uint32_t      flags;       /* Reserved; must be 0. */
     CheetahCpuIsa cpu_isa;     /* Backend ISA override (default: CHEETAH_ISA_AUTO). */
 } CheetahOptions;
@@ -273,12 +271,8 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_create(uint32_t original_count,
 CHEETAH_EXPORT void cheetah_plan_destroy(CheetahPlan* plan);
 
 /* Inspect resolved plan configuration.
-   NOTE: For CHEETAH_ENGINE_AUTO plans, cheetah_plan_engine() is diagnostic only:
-   AUTO may tune additional internal basis/variant parameters (such as tower_alpha
-   or Remainder vs Point-Evaluated representation) as a function of
-   (original_count, recovery_count, hint_buffer_bytes, num_threads). For persistent
-   cross-host wire compatibility without matching (K, R, hint_buffer_bytes,
-   num_threads >= 1), specify an explicit CheetahEngine (DIRECT..FAFFT_DEG4). */
+   CHEETAH_ENGINE_AUTO resolves deterministically from (original_count, recovery_count) alone
+   with a frozen canonical wire descriptor across all CPU ISAs, thread counts, and buffer sizes. */
 CHEETAH_EXPORT CheetahEngine cheetah_plan_engine(const CheetahPlan* plan);
 CHEETAH_EXPORT CheetahCpuIsa cheetah_plan_isa(const CheetahPlan* plan);
 CHEETAH_EXPORT const char*   cheetah_plan_engine_detail(const CheetahPlan* plan);

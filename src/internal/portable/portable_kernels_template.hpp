@@ -1165,7 +1165,7 @@ struct PortableKernelImpl {
         std::memset(out_log_u16, 0, 65536u * sizeof(uint16_t));
         if (num_erased == 0u) return;
         for (size_t i = 0; i < num_erased; ++i) {
-            out_log_u16[erased_pts[i]] = 1u;
+            out_log_u16[erased_pts[i]] += 1u;
         }
         pk_fwht_mod65535_u16(out_log_u16, 65536u);
         pk_fwht_mul_mod65535_u16(out_log_u16, tab.fwht_kernel, 65536u);
@@ -1843,6 +1843,7 @@ struct PortableKernelImpl {
         &Ops::scale_buf,
         &Ops::scale_xor_buf,
         &Ops::affine_inplace,
+        &Ops::gf8_matmul_4out,
         &Ops::gf8_r2_fwd,
         &Ops::gf8_r2_inv,
         &gf8_r2_inv_zero_hi,

@@ -167,6 +167,41 @@ struct ScalarOps {
         }
     }
 
+    static void gf8_matmul_4out(uint8_t* const* __restrict dsts,
+                                uint32_t num_dst,
+                                const uint8_t* const* __restrict srcs,
+                                uint32_t num_src,
+                                const uint8_t* __restrict row_major_mat,
+                                bool row0_is_ones,
+                                bool col0_is_ones,
+                                size_t offset,
+                                size_t len) noexcept {
+        if (num_dst == 0u || len == 0u) return;
+        if (num_src == 0u) {
+            for (uint32_t r = 0; r < num_dst; ++r) std::memset(dsts[r] + offset, 0, len);
+            return;
+        }
+        const uint32_t j_start = col0_is_ones ? 1u : 0u;
+        for (uint32_t r = 0; r < num_dst; ++r) {
+            uint8_t* dst = dsts[r] + offset;
+            const uint8_t* mrow = row_major_mat + static_cast<size_t>(r) * num_src;
+            if (col0_is_ones) {
+                std::memcpy(dst, srcs[0] + offset, len);
+            } else {
+                std::memset(dst, 0, len);
+            }
+            if (row0_is_ones && r == 0u) {
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    xor_buf(dst, srcs[j] + offset, len);
+                }
+            } else {
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    scale_xor_buf(dst, srcs[j] + offset, len, mrow[j]);
+                }
+            }
+        }
+    }
+
     static void tower_scale_planar_general(uint8_t* dst, const uint8_t* src,
                                            uint8_t k0, uint8_t k1, uint8_t k2,
                                            size_t bytes) noexcept {

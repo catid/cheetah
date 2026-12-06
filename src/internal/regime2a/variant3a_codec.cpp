@@ -154,6 +154,7 @@ struct Regime2AVariant3ACodec::Impl : R2ADispatch {
 
     // Parallel sizing
     uint32_t max_team_threads = 1;
+    uint32_t hw_num_ccds = 1;
     size_t max_plane_tile = 32;
 
     uint16_t twiddle16_slow(int stage, uint32_t idx) const noexcept {
@@ -2694,6 +2695,9 @@ Regime2AVariant3ACodec::Regime2AVariant3ACodec(const ScheduleConfig& sc, Regime2
     }
 
     d.max_team_threads = std::max<uint32_t>(1u, cfg_.num_threads);
+    d.hw_num_ccds = (d.max_team_threads > 1u)
+        ? static_cast<uint32_t>(std::max(1, discover_topology().num_ccds))
+        : 1u;
 
     // 4. Pre-cache fallback encode plan so non-direct encode pays 0 locator cost!
     if (!d.has_direct_encode()) {
@@ -2727,7 +2731,7 @@ size_t Regime2AVariant3ACodec::workspace_bytes(size_t shard_bytes) const noexcep
         num_slots = 1u;
         team_sz = d.max_team_threads;
     } else if (strat == ParallelStrategy::Hybrid2DCCD) {
-        const uint32_t hw_ccds = cached_hw_num_ccds();
+        const uint32_t hw_ccds = d.hw_num_ccds;
         num_slots = std::max<uint32_t>(1u, std::min<uint32_t>(d.max_team_threads, hw_ccds));
         team_sz = std::max<uint32_t>(1u, (d.max_team_threads + num_slots - 1u) / num_slots);
     }

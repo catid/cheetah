@@ -164,6 +164,7 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
 
     // Parallel tiling parameters
     uint32_t max_team_threads = 1;
+    uint32_t hw_num_ccds = 1;
     uint32_t max_parallel_slots = 1;
     size_t max_plane_tile = 32;
 
@@ -239,14 +240,11 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
             }
             if (!need_coset(m)) continue;
 
-            // Step 2: Batched gather & monomial-scale by a_1^k
-            v3b_gather_scale_256_avx2(c_buf, coeffs_slab + static_cast<size_t>(m) * plane_bytes,
-                                      row_stride, plane_bytes, pow_tab[a1].data());
-            // Step 3: Zero-mul Monomial -> Cantor (L1d-resident!)
-            monomial_to_cantor_gf256_avx2(c_buf, plane_bytes, plane_bytes, 256u);
-            // Step 4: Two in-place strided 128-point Cantor LCH FFTs on H_1 (0 memcpys!)
-            gf8_lch_fft_slab(ctx_low128, c_buf, 2u * plane_bytes, plane_bytes, 0u, 128u, kopts);
-            gf8_lch_fft_slab(ctx_low128, c_buf + plane_bytes, 2u * plane_bytes, plane_bytes, 0u, 128u, kopts);
+            // Step 2+3: Fused Gather+Scale+Taylor_16 + 16x16 Monomial->Cantor (L1d-resident!)
+            v3b_gather_scale_m2c_256_avx2(c_buf, coeffs_slab + static_cast<size_t>(m) * plane_bytes,
+                                          row_stride, plane_bytes, pow_tab[a1].data());
+            // Step 4: Paired 128-point Cantor LCH FFT on H_1 (A & B contiguous 2*plane_bytes!)
+            gf8_lch_fft_slab(ctx_low128, c_buf, 2u * plane_bytes, 2u * plane_bytes, 0u, 128u, kopts);
             // Step 5: Emit Remainder (A(y~_j), B(y~_j)) directly from interleaved c_buf rows!
             const uint32_t base_pos = 128u * m;
             for (uint32_t j = 0; j < 128u; ++j) {
@@ -327,16 +325,13 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
                 }
                 continue;
             }
-            // Step 4^-1: Two in-place strided 128-point Cantor LCH IFFTs (pruned to pow2 <= 64!)
+            // Step 4^-1: Paired 128-point Cantor LCH IFFT on H_1 (pruned to pow2 <= 64!)
             const uint32_t j_lim = (last_nz_j <= 64u) ? next_pow2_u32(last_nz_j) : 0u;
-            gf8_lch_ifft_slab(ctx_low128, c_buf, 2u * plane_bytes, plane_bytes, 0u, 128u, kopts, j_lim);
-            gf8_lch_ifft_slab(ctx_low128, c_buf + plane_bytes, 2u * plane_bytes, plane_bytes, 0u, 128u, kopts, j_lim);
-            // Step 3^-1: In-place Cantor -> Monomial (already interleaved in c_buf!)
-            cantor_to_monomial_gf256_avx2(c_buf, plane_bytes, plane_bytes, 256u);
-            // Step 2^-1: Batched scatter + unscale by a_1^{-k} (+ fused Q_1 acc if non-null)
+            gf8_lch_ifft_slab(ctx_low128, c_buf, 2u * plane_bytes, 2u * plane_bytes, 0u, 128u, kopts, j_lim);
+            // Step 3^-1 + 2^-1: 16x16 Cantor->Monomial + Fused Taylor_16_Unexpand+Scatter+Unscale (+ Q_1)
             const uint8_t a1_inv = gf256_inv(a1);
-            v3b_scatter_unscale_256_avx2(col_base, c_buf, row_stride, plane_bytes,
-                                         inv_pow_tab[a1].data(), my_q1, a1_inv);
+            v3b_c2m_scatter_unscale_256_avx2(col_base, c_buf, row_stride, plane_bytes,
+                                             inv_pow_tab[a1].data(), my_q1, a1_inv);
         }
         team_sync(bar);
 
@@ -494,10 +489,8 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
                 const uint32_t base_pos = 128u * m;
                 if (!coset_has_target_parity(base_pos)) continue;
 
-                v3b_gather_scale_256_avx2(c_buf, col_base, row_stride, plane_bytes, pow_tab[a1].data());
-                monomial_to_cantor_gf256_avx2(c_buf, plane_bytes, plane_bytes, 256u);
-                gf8_lch_fft_slab(ctx_low128, c_buf, 2u * plane_bytes, plane_bytes, 0u, 128u, kopts);
-                gf8_lch_fft_slab(ctx_low128, c_buf + plane_bytes, 2u * plane_bytes, plane_bytes, 0u, 128u, kopts);
+                v3b_gather_scale_m2c_256_avx2(c_buf, col_base, row_stride, plane_bytes, pow_tab[a1].data());
+                gf8_lch_fft_slab(ctx_low128, c_buf, 2u * plane_bytes, 2u * plane_bytes, 0u, 128u, kopts);
                 for (uint32_t j = 0; j < 128u; ++j) {
                     const int32_t s = orbit_pos_to_shard[base_pos + j];
                     if (s >= static_cast<int32_t>(K)) {
@@ -1056,15 +1049,9 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
         ptr += align64_sz(32768u * sizeof(uint16_t));
         uint8_t* is_erased_orb_w = ptr;
         ptr += align64_sz(32768u);
-        uint16_t* erased_orb_pts = reinterpret_cast<uint16_t*>(ptr);
-        ptr += align64_sz(65536u * sizeof(uint16_t));
-        uint16_t* erased_h_pts = reinterpret_cast<uint16_t*>(ptr);
-        ptr += align64_sz(256u * sizeof(uint16_t));
-        uint32_t* fwht_scratch = reinterpret_cast<uint32_t*>(ptr);
-        ptr += align64_sz(65536u * sizeof(uint32_t));
-        uint16_t* lo_all = reinterpret_cast<uint16_t*>(ptr);
-        ptr += align64_sz(65536u * sizeof(uint16_t));
-        uint16_t* lh_all = reinterpret_cast<uint16_t*>(ptr);
+        uint16_t* erased_pts = reinterpret_cast<uint16_t*>(ptr);
+        ptr += align64_sz(65792u * sizeof(uint16_t));
+        uint16_t* tot_all = reinterpret_cast<uint16_t*>(ptr);
 
         loc.lam_orb_surv = lam_orb_surv_w;
         loc.lam_orb_d_inv = lam_orb_d_inv_w;
@@ -1112,25 +1099,26 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
         if (out_need_hasse_all) *out_need_hasse_all = need_hasse_all;
         if (out_need_hasse_data) *out_need_hasse_data = need_hasse_data;
 
-        size_t n_e_orb_pts = 0;
+        // Stage-3 #2F: Single-FWHT Weight-2 Hasse locator (orbits weight 1, Hasse points weight 2)
+        size_t n_epts = 0u;
         for (uint32_t pos = 0; pos < 32768u; ++pos) {
             if (is_erased_orb_w[pos]) {
                 const uint16_t xi = parent_orbit_pts[pos];
-                erased_orb_pts[n_e_orb_pts++] = xi;
-                erased_orb_pts[n_e_orb_pts++] = tower_frobenius(xi);
+                erased_pts[n_epts++] = xi;
+                erased_pts[n_epts++] = tower_frobenius(xi);
             }
         }
-        size_t n_e_hasse = 0;
         for (uint32_t r = 0; r < 256u; ++r) {
             if (loc.is_erased_hasse[r]) {
-                erased_h_pts[n_e_hasse++] = static_cast<uint16_t>(beta_256[r]);
+                const uint16_t b = static_cast<uint16_t>(beta_256[r]);
+                erased_pts[n_epts++] = b;
+                erased_pts[n_epts++] = b;
             }
         }
+        assert(n_epts <= 65792u);
 
         const FwhtGF16Table& tab = *fwht_tab;
-        (void)fwht_scratch;
-        fwht_locator_logs_all_gf16(tab, erased_orb_pts, n_e_orb_pts, lo_all);
-        fwht_locator_logs_all_gf16(tab, erased_h_pts, n_e_hasse, lh_all);
+        fwht_locator_logs_all_gf16(tab, erased_pts, n_epts, tot_all);
 
         for (uint32_t pos = 0; pos < 32768u; ++pos) {
             if (orb_a1[pos] == 0u) {
@@ -1139,8 +1127,7 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
                 continue;
             }
             const uint16_t xi = parent_orbit_pts[pos];
-            uint32_t tot = static_cast<uint32_t>(lo_all[xi]) + 2u * static_cast<uint32_t>(lh_all[xi]);
-            while (tot >= 65535u) tot -= 65535u;
+            const uint32_t tot = tot_all[xi];
             if (is_erased_orb_w[pos]) {
                 lam_orb_surv_w[pos] = 0u;
                 lam_orb_d_inv_w[pos] = tab.exp_val[65535u - tot];
@@ -1150,8 +1137,8 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
             }
         }
 
-        // 32-lane VEX GFNI Hasse logarithmic derivative (replaces 256 x n_e_orb scalar gf256_div!)
-        uint8_t* t_e = reinterpret_cast<uint8_t*>(erased_orb_pts);
+        // 32-lane VEX GFNI Hasse logarithmic derivative (reuses erased_pts after FWHT completes!)
+        uint8_t* t_e = reinterpret_cast<uint8_t*>(erased_pts);
         uint8_t* n_e = t_e + 32768u;
         size_t n_e_orb = 0;
         for (uint32_t pos = 0; pos < 32768u; ++pos) {
@@ -1166,22 +1153,18 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
 
         for (uint32_t r = 0; r < 256u; ++r) {
             const uint8_t beta = beta_256[r];
-            const uint16_t lo_b = tab.exp_val[lo_all[beta]];
-            const uint16_t lh_b = tab.exp_val[lh_all[beta]];
-            const uint8_t lo_val = tower_lo(lo_b);
-            assert(tower_hi(lo_b) == 0u);
-            const uint8_t lo_der = gf256_mul(lo_val, log_der[r]);
-            const uint8_t lh_r = tower_lo(lh_b);
-            assert(tower_hi(lh_b) == 0u);
-            const uint8_t lh_r2 = gf256_square(lh_r);
+            const uint16_t v16 = tab.exp_val[tot_all[beta]];
+            const uint8_t v_r = tower_lo(v16);
+            assert(tower_hi(v16) == 0u);
+            const uint8_t v_der = gf256_mul(v_r, log_der[r]);
             if (loc.is_erased_hasse[r]) {
                 loc.lam_h0[r] = 0u;
                 loc.lam_h1[r] = 0u;
-                loc.lam_h2_inv[r] = gf256_inv(gf256_mul(lo_val, lh_r2));
-                loc.lam_h3[r] = gf256_mul(lo_der, lh_r2);
+                loc.lam_h2_inv[r] = gf256_inv(v_r);
+                loc.lam_h3[r] = v_der;
             } else {
-                loc.lam_h0[r] = gf256_mul(lo_val, lh_r2);
-                loc.lam_h1[r] = gf256_mul(lo_der, lh_r2);
+                loc.lam_h0[r] = v_r;
+                loc.lam_h1[r] = v_der;
                 loc.lam_h2_inv[r] = 0u;
                 loc.lam_h3[r] = 0u;
             }
@@ -1667,9 +1650,8 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
         }
         return align64_sz(32768u * sizeof(uint16_t)) * 2u +
                align64_sz(32768u) +
-               align64_sz(65536u * sizeof(uint16_t)) * 3u +
-               align64_sz(256u * sizeof(uint16_t)) +
-               align64_sz(65536u * sizeof(uint32_t));
+               align64_sz(65792u * sizeof(uint16_t)) +
+               align64_sz(65536u * sizeof(uint16_t));
     }
 
     uint32_t enc_work_M() const noexcept {
@@ -2323,6 +2305,9 @@ Regime2AVariant3BCodec::Regime2AVariant3BCodec(const ScheduleConfig& sc,
 
     d.fwht_tab = get_fwht_gf16_table(d.alpha);
     d.max_team_threads = std::max<uint32_t>(1u, cfg_.num_threads);
+    d.hw_num_ccds = (d.max_team_threads > 1u)
+        ? static_cast<uint32_t>(std::max(1, discover_topology().num_ccds))
+        : 1u;
     d.max_parallel_slots = (cfg_.parallel_strategy == ParallelStrategy::ShardChunkParallel)
         ? d.max_team_threads
         : (cfg_.parallel_strategy == ParallelStrategy::Hybrid2DCCD ? std::min<uint32_t>(d.max_team_threads, 16u) : 1u);
@@ -2367,7 +2352,7 @@ size_t Regime2AVariant3BCodec::workspace_bytes(size_t shard_bytes) const noexcep
         num_slots = 1u;
         team_sz = d.max_team_threads;
     } else if (strat == ParallelStrategy::Hybrid2DCCD) {
-        const uint32_t hw_ccds = cached_hw_num_ccds();
+        const uint32_t hw_ccds = d.hw_num_ccds;
         num_slots = std::max<uint32_t>(1u, std::min<uint32_t>(d.max_team_threads, hw_ccds));
         team_sz = std::max<uint32_t>(1u, (d.max_team_threads + num_slots - 1u) / num_slots);
     }

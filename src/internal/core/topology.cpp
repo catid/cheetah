@@ -25,10 +25,6 @@
 # include <malloc.h>
 #endif
 
-#if (defined(__x86_64__) || defined(__i386__)) && !defined(_MSC_VER)
-# include <x86intrin.h>
-#endif
-
 namespace fafft {
 
 namespace {
@@ -217,37 +213,19 @@ HardwareTopology make_fallback_topology() {
     return topo;
 }
 
-// Portable ~15 ms spin-hold deadline helper for worker_loop (zero syscalls on x86/ARM64).
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-inline uint64_t read_spin_clock() noexcept {
-    return __rdtsc();
-}
-inline uint64_t spin_hold_window_ticks() noexcept {
-    return 50000000ULL;  // ~15 ms at ~3.2 GHz TSC
-}
-#elif defined(__aarch64__) && !defined(_MSC_VER)
-inline uint64_t read_spin_clock() noexcept {
-    uint64_t v = 0;
-    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
-    return v;
-}
-inline uint64_t spin_hold_window_ticks() noexcept {
-    uint64_t freq = 0;
-    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
-    if (freq == 0u) return 360000ULL;
-    return (freq * 15ULL) / 1000ULL;  // exact 15 ms on Pi / Apple Silicon / Graviton
-}
-#else
-inline uint64_t read_spin_clock() noexcept {
+// Portable frequency-exact ~1.5 ms spin-hold deadline helper for worker_loop.
+// Uses steady_clock (Linux vDSO CLOCK_MONOTONIC / macOS mach_absolute_time / Win32 QPC —
+// zero kernel syscalls) so idle spinning stays strictly below Linux EEVDF's 3 ms base slice
+// on every CPU regardless of TSC frequency, while keeping back-to-back dispatches hot.
+inline uint64_t read_spin_clock_ns() noexcept {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
 }
-inline uint64_t spin_hold_window_ticks() noexcept {
-    return 15000000ULL;  // 15 ms in nanoseconds
+inline uint64_t spin_hold_window_ns() noexcept {
+    return 1500000ULL;  // Exact 1.5 ms in nanoseconds
 }
-#endif
 
 }  // namespace
 
@@ -651,6 +629,48 @@ bool pin_current_thread_to_cpu(int cpu_id) noexcept {
 #endif
 }
 
+bool pin_current_thread_to_cpus(const std::vector<int>& cpu_ids) noexcept {
+#if defined(__linux__)
+    int max_cpu = -1;
+    for (int c : cpu_ids) {
+        if (c > max_cpu) {
+            max_cpu = c;
+        }
+    }
+    if (max_cpu < 0) {
+        return false;
+    }
+    if (max_cpu < CPU_SETSIZE) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int c : cpu_ids) {
+            if (c >= 0) {
+                CPU_SET(c, &set);
+            }
+        }
+        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+    }
+    const size_t ncpus = static_cast<size_t>(max_cpu) + 1u;
+    cpu_set_t* set = CPU_ALLOC(ncpus);
+    if (!set) {
+        return false;
+    }
+    const size_t set_sz = CPU_ALLOC_SIZE(ncpus);
+    CPU_ZERO_S(set_sz, set);
+    for (int c : cpu_ids) {
+        if (c >= 0) {
+            CPU_SET_S(static_cast<size_t>(c), set_sz, set);
+        }
+    }
+    const int rc = pthread_setaffinity_np(pthread_self(), set_sz, set);
+    CPU_FREE(set);
+    return rc == 0;
+#else
+    (void)cpu_ids;
+    return false;
+#endif
+}
+
 int current_cpu_id() noexcept {
 #if defined(__linux__)
     return sched_getcpu();
@@ -836,6 +856,92 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
 }
 
 // ============================================================================
+// SpinBarrier Implementation
+// ============================================================================
+
+const char* SpinBarrierAborted::what() const noexcept {
+    return "SpinBarrier aborted";
+}
+
+bool SpinBarrier::try_arrive_and_wait() noexcept {
+    if (expected_ <= 1u) {
+        return (generation_.load(std::memory_order_acquire) & kAbortedBit) == 0u;
+    }
+    const uint32_t gen = generation_.load(std::memory_order_acquire);
+    if ((gen & kAbortedBit) != 0u) {
+        return false;
+    }
+#if defined(__SANITIZE_THREAD__)
+    constexpr uint32_t kSpinThreshold = 0u;
+#elif defined(__has_feature)
+# if __has_feature(thread_sanitizer)
+    constexpr uint32_t kSpinThreshold = 0u;
+# else
+    constexpr uint32_t kSpinThreshold = 16384u;
+# endif
+#else
+    constexpr uint32_t kSpinThreshold = 16384u;
+#endif
+    if (arrived_.fetch_add(1u, std::memory_order_acq_rel) + 1u == expected_) {
+        arrived_.store(0u, std::memory_order_relaxed);
+        uint32_t exp = gen;
+        const uint32_t next_gen = (gen + 1u) & ~kAbortedBit;
+        const bool completed =
+            generation_.compare_exchange_strong(exp, next_gen, std::memory_order_seq_cst);
+        if (waiters_.load(std::memory_order_seq_cst) != 0u) {
+            generation_.notify_all();
+        }
+        return completed;
+    } else {
+        // Pure cpu_relax() on uncontended runs (~30us), then race-free
+        // Dekker futex block to prevent EEVDF / oversubscription stalls.
+        // Return true iff this phase completed (lower 31-bit generation advanced
+        // past `gen`), even if abort() was invoked immediately afterward for the next phase.
+        uint32_t observed = gen;
+        if constexpr (kSpinThreshold > 0u) {
+            uint32_t spins = 0u;
+            while (spins < kSpinThreshold) {
+                observed = generation_.load(std::memory_order_acquire);
+                if (observed != gen) {
+                    return (observed & ~kAbortedBit) != gen;
+                }
+                ++spins;
+                cpu_relax();
+            }
+        }
+        observed = generation_.load(std::memory_order_acquire);
+        if (observed != gen) {
+            return (observed & ~kAbortedBit) != gen;
+        }
+        waiters_.fetch_add(1u, std::memory_order_seq_cst);
+        while ((observed = generation_.load(std::memory_order_seq_cst)) == gen) {
+            generation_.wait(gen, std::memory_order_acquire);
+        }
+        waiters_.fetch_sub(1u, std::memory_order_relaxed);
+        return (observed & ~kAbortedBit) != gen;
+    }
+}
+
+void SpinBarrier::arrive_and_wait() {
+    if (!try_arrive_and_wait()) {
+        throw SpinBarrierAborted{};
+    }
+}
+
+void SpinBarrier::abort() noexcept {
+    generation_.fetch_or(kAbortedBit, std::memory_order_seq_cst);
+    if (waiters_.load(std::memory_order_seq_cst) != 0u) {
+        generation_.notify_all();
+    }
+}
+
+void SpinBarrier::reset() noexcept {
+    arrived_.store(0u, std::memory_order_relaxed);
+    const uint32_t cur = generation_.load(std::memory_order_relaxed);
+    generation_.store((cur + 1u) & ~kAbortedBit, std::memory_order_release);
+}
+
+// ============================================================================
 // PinnedThreadPool Implementation
 // ============================================================================
 
@@ -874,11 +980,12 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
     // When the caller thread is not pinned (library mode), avoid pinning a
     // worker onto the caller's current CPU (e.g. num_threads == allowed CPUs
     // under cgroups/taskset) by swapping the caller's CPU into slot 0.
+    int initial_caller_cpu = -1;
     if (!pin_caller_thread && num_threads_ > 1u) {
-        const int caller_cpu = current_cpu_id();
-        if (caller_cpu >= 0) {
+        initial_caller_cpu = current_cpu_id();
+        if (initial_caller_cpu >= 0) {
             for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
-                if (assigned_cpus_[tid] == caller_cpu) {
+                if (assigned_cpus_[tid] == initial_caller_cpu) {
                     std::swap(assigned_cpus_[0], assigned_cpus_[tid]);
                     break;
                 }
@@ -897,7 +1004,7 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
     ccd_thread_prefix_.resize(num_active_ccds_, 0);
     global_barrier_ = std::make_unique<SpinBarrier>(num_threads_);
     contexts_.resize(num_threads_);
-    worker_done_ = std::make_unique<WorkerDoneSlot[]>(num_threads_);
+    worker_slots_ = std::make_unique<WorkerSlot[]>(num_threads_);
 
     uint32_t ccd_idx = 0;
     uint32_t prefix = 0;
@@ -924,107 +1031,267 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         ++ccd_idx;
     }
 
-#if defined(__linux__)
-    if (pin_caller_thread) {
-        owner_pthread_ = pthread_self();
-        CPU_ZERO(&saved_caller_cpuset_);
-        if (pthread_getaffinity_np(owner_pthread_, sizeof(saved_caller_cpuset_),
-                                   &saved_caller_cpuset_) == 0) {
-            caller_affinity_saved_ = true;
+    // Build CCD-local subset order: slot 0 first, then all remaining pool members sharing
+    // slot 0's hardware CCD (even after caller-CPU swap!), then remaining CCDs contiguously.
+    ccd_local_order_.clear();
+    ccd_local_order_.reserve(num_threads_);
+    ccd_local_order_.push_back(0u);
+    const int slot0_ccd = contexts_[0].hardware_ccd_id;
+    auto it0 = hw_ccd_to_tids.find(slot0_ccd);
+    if (it0 != hw_ccd_to_tids.end()) {
+        for (uint32_t tid : it0->second) {
+            if (tid != 0u) ccd_local_order_.push_back(tid);
         }
-        (void)pin_current_thread_to_cpu(assigned_cpus_[0]);
     }
-#else
-    (void)pin_caller_thread;
-#endif
+    for (const auto& [hw_ccd, tids] : hw_ccd_to_tids) {
+        if (hw_ccd == slot0_ccd) continue;
+        for (uint32_t tid : tids) {
+            if (tid != 0u) ccd_local_order_.push_back(tid);
+        }
+    }
 
-    if (num_threads_ > 1u) {
-        std::atomic<uint32_t> ready{0};
-        workers_.reserve(num_threads_ - 1u);
-
-        // Exception-safe startup guard: if any std::thread creation throws,
-        // wait for all already-launched workers to finish touching `ready`,
-        // stop/wake/join them, and restore caller affinity so std::terminate
-        // can never be triggered during unwind.
-        struct StartupRollback {
-            PinnedThreadPool* self;
-            std::atomic<uint32_t>& ready_ref;
-            bool committed = false;
-            ~StartupRollback() noexcept {
-                if (!committed) {
-                    const uint32_t launched = static_cast<uint32_t>(self->workers_.size());
+    // Exception-safe startup guard created BEFORE narrowing caller affinity or allocating
+    // workers_, so any subsequent exception restores caller affinity and cleans up launched
+    // worker threads without triggering std::terminate or leaving caller affinity narrowed.
+    std::atomic<uint32_t> ready{0};
+    struct StartupRollback {
+        PinnedThreadPool* self;
+        std::atomic<uint32_t>& ready_ref;
+        bool committed = false;
+        ~StartupRollback() noexcept {
+            if (!committed) {
+                const uint32_t launched = static_cast<uint32_t>(self->workers_.size());
+                if (launched > 0u) {
                     while (ready_ref.load(std::memory_order_acquire) < launched) {
                         cpu_relax();
                     }
                     self->stop_.store(true, std::memory_order_release);
-                    self->epoch_.fetch_add(1u, std::memory_order_seq_cst);
-                    self->epoch_.notify_all();
+                    for (uint32_t w = 1u; w <= launched; ++w) {
+                        auto& slot = self->worker_slots_[w];
+                        slot.wake_epoch.fetch_add(1u, std::memory_order_seq_cst);
+                        slot.wake_epoch.notify_one();
+                    }
                     for (auto& t : self->workers_) {
                         if (t.joinable()) {
                             t.join();
                         }
                     }
                     self->workers_.clear();
+                }
+                self->restore_caller_affinity();
+            }
+        }
+    } guard{this, ready};
+
 #if defined(__linux__)
-                    if (self->caller_affinity_saved_ &&
-                        pthread_equal(pthread_self(), self->owner_pthread_)) {
-                        (void)pthread_setaffinity_np(self->owner_pthread_,
-                                                     sizeof(self->saved_caller_cpuset_),
-                                                     &self->saved_caller_cpuset_);
-                        self->caller_affinity_saved_ = false;
-                    }
+    if (pin_caller_thread) {
+        owner_pthread_ = pthread_self();
+        size_t ncpus = static_cast<size_t>(CPU_SETSIZE);
+        constexpr size_t kMaxCpus = 65536u;
+        while (ncpus <= kMaxCpus) {
+            cpu_set_t* set = CPU_ALLOC(ncpus);
+            if (!set) {
+                break;
+            }
+            const size_t set_sz = CPU_ALLOC_SIZE(ncpus);
+            CPU_ZERO_S(set_sz, set);
+            const int rc = pthread_getaffinity_np(owner_pthread_, set_sz, set);
+            if (rc == 0) {
+                saved_caller_cpuset_ = set;
+                saved_caller_cpuset_bytes_ = set_sz;
+                caller_affinity_saved_ = true;
+                break;
+            }
+            CPU_FREE(set);
+            if (rc != EINVAL) {
+                break;
+            }
+            ncpus *= 2u;
+        }
+        // Only narrow caller affinity if we successfully saved the original mask to restore.
+        if (caller_affinity_saved_) {
+            (void)pin_current_thread_to_cpu(assigned_cpus_[0]);
+        }
+    }
+#else
+    (void)pin_caller_thread;
 #endif
+
+    if (num_threads_ > 1u) {
+        workers_.reserve(num_threads_ - 1u);
+
+        // In library mode (!pin_caller_thread), give each worker a strictly DISJOINT
+        // CCD-local affinity mask: its assigned CPU plus any unassigned SMT sibling on the
+        // same physical core (or, if no sibling is free, at most one unclaimed spare CPU in
+        // the same hardware CCD, never claiming the caller's initial CPU). Because masks are
+        // pairwise disjoint across all workers:
+        //  - Workers NEVER collide with each other on the same CPU (preventing CCD-wide
+        //    worker-vs-worker EEVDF preemption cliffs),
+        //  - Every worker retains 100% same-CCD L3 cache locality, and
+        //  - When Linux EEVDF migrates an unpinned caller onto any worker's home core,
+        //    the worker immediately migrates to its exclusive free sibling/spare CPU!
+        std::vector<std::vector<int>> worker_ccd_masks;
+        if (!pin_caller_thread) {
+            worker_ccd_masks.resize(num_threads_);
+            std::vector<int> claimed_cpus;
+            claimed_cpus.reserve(static_cast<size_t>(topo.num_logical_cpus) + 1u);
+            auto is_claimed = [&](int c) {
+                return std::find(claimed_cpus.begin(), claimed_cpus.end(), c) != claimed_cpus.end();
+            };
+            for (int c : assigned_cpus_) {
+                if (c >= 0 && !is_claimed(c)) claimed_cpus.push_back(c);
+            }
+            // Reserve the unpinned caller's current CPU so no worker claims it as a spare.
+            if (initial_caller_cpu >= 0 && !is_claimed(initial_caller_cpu)) {
+                claimed_cpus.push_back(initial_caller_cpu);
+            }
+
+            // Pass 1: pair each worker with unassigned SMT sibling(s) on its own physical core.
+            for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
+                const int home_cpu = assigned_cpus_[tid];
+                if (home_cpu < 0) continue;
+                worker_ccd_masks[tid].push_back(home_cpu);
+                for (const auto& core : topo.cores) {
+                    bool match = (core.primary_cpu == home_cpu);
+                    if (!match) {
+                        for (int sib : core.smt_sibling_cpus) {
+                            if (sib == home_cpu) {
+                                match = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!match) continue;
+                    auto claim_sibling = [&](int cand) {
+                        if (cand < 0 || cand == home_cpu || is_claimed(cand)) return;
+                        claimed_cpus.push_back(cand);
+                        worker_ccd_masks[tid].push_back(cand);
+                    };
+                    claim_sibling(core.primary_cpu);
+                    for (int sib : core.smt_sibling_cpus) {
+                        claim_sibling(sib);
+                    }
+                    break;
                 }
             }
-        } guard{this, ready};
+
+            // Pass 2: if a worker still has only 1 CPU (non-SMT host or sibling assigned),
+            // pair it with at most one unclaimed spare CPU from the exact same hardware CCD.
+            for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
+                if (worker_ccd_masks[tid].size() > 1u) continue;
+                const int hw_ccd = contexts_[tid].hardware_ccd_id;
+                for (const auto& ccd : topo.ccds) {
+                    if (ccd.ccd_id != hw_ccd) continue;
+                    for (int cand : ccd.all_cpus) {
+                        if (cand >= 0 && !is_claimed(cand)) {
+                            claimed_cpus.push_back(cand);
+                            worker_ccd_masks[tid].push_back(cand);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
 
         for (uint32_t tid = 1; tid < num_threads_; ++tid) {
-            workers_.emplace_back([this, tid, &ready]() {
-                (void)pin_current_thread_to_cpu(assigned_cpus_[tid]);
+            std::vector<int> ccd_mask;
+            if (!pin_caller_thread && tid < worker_ccd_masks.size()) {
+                ccd_mask = std::move(worker_ccd_masks[tid]);
+            }
+            workers_.emplace_back([this, tid, &ready, pin_caller_thread, initial_caller_cpu,
+                                   ccd_mask = std::move(ccd_mask)]() {
+                if (pin_caller_thread || ccd_mask.size() <= 1u) {
+                    (void)pin_current_thread_to_cpu(assigned_cpus_[tid]);
+                } else {
+                    if (assigned_cpus_[tid] != initial_caller_cpu) {
+                        (void)pin_current_thread_to_cpu(assigned_cpus_[tid]);
+                    }
+                    (void)pin_current_thread_to_cpus(ccd_mask);
+                }
+                worker_slots_[tid].last_cpu.store(current_cpu_id(), std::memory_order_relaxed);
                 ready.fetch_add(1u, std::memory_order_release);
-                worker_loop(tid);
+                worker_loop(tid, !pin_caller_thread, ccd_mask);
             });
         }
         while (ready.load(std::memory_order_acquire) < num_threads_ - 1u) {
             cpu_relax();
         }
-        guard.committed = true;
+    }
+    guard.committed = true;
+}
+
+void PinnedThreadPool::restore_caller_affinity() noexcept {
+#if defined(__linux__)
+    if (saved_caller_cpuset_ != nullptr) {
+        if (caller_affinity_saved_ && pthread_equal(pthread_self(), owner_pthread_)) {
+            (void)pthread_setaffinity_np(owner_pthread_, saved_caller_cpuset_bytes_,
+                                         saved_caller_cpuset_);
+        }
+        CPU_FREE(saved_caller_cpuset_);
+        saved_caller_cpuset_ = nullptr;
+        saved_caller_cpuset_bytes_ = 0;
+        caller_affinity_saved_ = false;
+    }
+#endif
+}
+
+void PinnedThreadPool::abort_barriers() noexcept {
+    if (global_barrier_) {
+        global_barrier_->abort();
+    }
+    for (auto& bar : ccd_barriers_) {
+        if (bar) {
+            bar->abort();
+        }
+    }
+}
+
+void PinnedThreadPool::reset_barriers() noexcept {
+    if (global_barrier_) {
+        global_barrier_->reset();
+    }
+    for (auto& bar : ccd_barriers_) {
+        if (bar) {
+            bar->reset();
+        }
     }
 }
 
 PinnedThreadPool::~PinnedThreadPool() {
     if (!workers_.empty()) {
         stop_.store(true, std::memory_order_release);
-        epoch_.fetch_add(1u, std::memory_order_seq_cst);
-        epoch_.notify_all();
+        for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
+            auto& slot = worker_slots_[tid];
+            slot.wake_epoch.fetch_add(1u, std::memory_order_seq_cst);
+            slot.wake_epoch.notify_one();
+        }
         for (auto& t : workers_) {
             if (t.joinable()) {
                 t.join();
             }
         }
     }
-#if defined(__linux__)
-    if (caller_affinity_saved_ && pthread_equal(pthread_self(), owner_pthread_)) {
-        (void)pthread_setaffinity_np(owner_pthread_, sizeof(saved_caller_cpuset_),
-                                     &saved_caller_cpuset_);
-    }
-#endif
+    restore_caller_affinity();
 }
 
-void PinnedThreadPool::worker_loop(uint32_t tid) {
-    const uint64_t spin_window = spin_hold_window_ticks();
+void PinnedThreadPool::worker_loop(uint32_t tid,
+                                   bool allow_evict,
+                                   const std::vector<int>& ccd_mask) {
+    const uint64_t spin_window = spin_hold_window_ns();
     constexpr int kSpinCheckChunk = 128;
     const ThreadContext& ctx = contexts_[tid];
-    uint64_t seen_epoch = 0;
+    WorkerSlot& slot = worker_slots_[tid];
+    uint32_t seen_epoch = 0;
+    bool skip_next_spin = false;
 
     for (;;) {
-        const uint64_t next_epoch = seen_epoch + 1u;
-        bool woke = (epoch_.load(std::memory_order_acquire) >= next_epoch);
-        if (!woke) {
-            const uint64_t t_start = read_spin_clock();
+        bool woke = (slot.wake_epoch.load(std::memory_order_acquire) != seen_epoch);
+        if (!woke && !skip_next_spin) {
+            const uint64_t t_start = read_spin_clock_ns();
             for (;;) {
                 for (int s = 0; s < kSpinCheckChunk; ++s) {
-                    if (epoch_.load(std::memory_order_acquire) >= next_epoch) {
+                    if (slot.wake_epoch.load(std::memory_order_acquire) != seen_epoch) {
                         woke = true;
                         break;
                     }
@@ -1033,58 +1300,160 @@ void PinnedThreadPool::worker_loop(uint32_t tid) {
                 if (woke) {
                     break;
                 }
-                if ((read_spin_clock() - t_start) >= spin_window) {
+                if ((read_spin_clock_ns() - t_start) >= spin_window) {
                     break;
                 }
             }
         }
+        skip_next_spin = false;
         if (!woke) {
-            sleeping_workers_.fetch_add(1u, std::memory_order_seq_cst);
-            while (epoch_.load(std::memory_order_seq_cst) < next_epoch) {
-                epoch_.wait(seen_epoch, std::memory_order_seq_cst);
+            slot.sleeping.store(1u, std::memory_order_seq_cst);
+            while (slot.wake_epoch.load(std::memory_order_seq_cst) == seen_epoch) {
+                slot.wake_epoch.wait(seen_epoch, std::memory_order_seq_cst);
             }
-            sleeping_workers_.fetch_sub(1u, std::memory_order_seq_cst);
+            slot.sleeping.store(0u, std::memory_order_relaxed);
         }
-        seen_epoch = epoch_.load(std::memory_order_acquire);
+        seen_epoch = slot.wake_epoch.load(std::memory_order_acquire);
         if (stop_.load(std::memory_order_acquire)) {
             return;
         }
-        current_fn_(current_data_, ctx);
-        worker_done_[tid].done_epoch.store(seen_epoch, std::memory_order_release);
-    }
-}
-
-void PinnedThreadPool::dispatch_erased(ErasedTaskFn fn, void* user_data) {
-    current_fn_ = fn;
-    current_data_ = user_data;
-
-    const uint64_t target_epoch = epoch_.fetch_add(1u, std::memory_order_seq_cst) + 1u;
-    if (sleeping_workers_.load(std::memory_order_seq_cst) > 0u) {
-        epoch_.notify_all();
-    }
-
-    std::exception_ptr ep;
-    try {
-        fn(user_data, contexts_[0]);
-    } catch (...) {
-        ep = std::current_exception();
-    }
-
-    constexpr uint32_t kDoneYieldThreshold = 8192u;
-    for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
-        uint32_t spins = 0u;
-        while (worker_done_[tid].done_epoch.load(std::memory_order_acquire) < target_epoch) {
-            if (spins < kDoneYieldThreshold) {
-                ++spins;
-                cpu_relax();
-            } else {
-                std::this_thread::yield();
-                spins = kDoneYieldThreshold - 256u;
+        slot.last_cpu.store(current_cpu_id(), std::memory_order_relaxed);
+        try {
+            current_fn_(current_data_, slot.task_rank, slot.task_count, ctx);
+        } catch (const SpinBarrierAborted&) {
+            slot.worker_aborted = true;
+            abort_barriers();
+        } catch (...) {
+            slot.worker_exception = std::current_exception();
+            abort_barriers();
+        }
+        slot.done_epoch.store(seen_epoch, std::memory_order_seq_cst);
+        if (slot.caller_waiting.load(std::memory_order_seq_cst) != 0u) {
+            slot.done_epoch.notify_one();
+            const int avoid_cpu = slot.evict_cpu.load(std::memory_order_relaxed);
+            if (avoid_cpu >= 0 && current_cpu_id() == avoid_cpu) {
+                bool migrated = false;
+                if (allow_evict && ccd_mask.size() > 1u) {
+                    // Pin directly to an alternate CPU in ccd_mask without re-enabling
+                    // avoid_cpu so the scheduler cannot drift this worker back onto the
+                    // caller's CPU; if the caller later moves to alt_cpu, this same loop
+                    // selects another CPU from ccd_mask.
+                    for (int alt_cpu : ccd_mask) {
+                        if (alt_cpu >= 0 && alt_cpu != avoid_cpu) {
+                            if (pin_current_thread_to_cpu(alt_cpu)) {
+                                slot.last_cpu.store(alt_cpu, std::memory_order_relaxed);
+                                migrated = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!migrated) {
+                    skip_next_spin = true;
+                }
             }
         }
     }
+}
+
+void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
+                                              ErasedSubsetTaskFn fn,
+                                              void* user_data) {
+    const uint32_t nt = std::max<uint32_t>(1u, std::min<uint32_t>(active_t, num_threads_));
+    current_fn_ = fn;
+    current_data_ = user_data;
+
+    for (uint32_t k = 1u; k < nt; ++k) {
+        const uint32_t tid = ccd_local_order_[k];
+        WorkerSlot& slot = worker_slots_[tid];
+        slot.task_rank = k;
+        slot.task_count = nt;
+        const uint32_t target = slot.target_epoch + 1u;
+        slot.target_epoch = target;
+        slot.wake_epoch.store(target, std::memory_order_seq_cst);
+        if (slot.sleeping.load(std::memory_order_seq_cst) != 0u) {
+            slot.wake_epoch.notify_one();
+        }
+    }
+
+    std::exception_ptr ep;
+    bool barrier_aborted = false;
+    try {
+        fn(user_data, 0u, nt, contexts_[0]);
+    } catch (const SpinBarrierAborted&) {
+        barrier_aborted = true;
+        abort_barriers();
+    } catch (...) {
+        ep = std::current_exception();
+        abort_barriers();
+    }
+
+#if defined(__SANITIZE_THREAD__)
+    constexpr uint32_t kDoneSpinThreshold = 64u;
+    constexpr uint32_t kSameCpuSpinThreshold = 0u;
+#elif defined(__has_feature)
+# if __has_feature(thread_sanitizer)
+    constexpr uint32_t kDoneSpinThreshold = 64u;
+    constexpr uint32_t kSameCpuSpinThreshold = 0u;
+# else
+    constexpr uint32_t kDoneSpinThreshold = 16384u;
+    constexpr uint32_t kSameCpuSpinThreshold = 256u;
+# endif
+#else
+    constexpr uint32_t kDoneSpinThreshold = 16384u;
+    constexpr uint32_t kSameCpuSpinThreshold = 256u;
+#endif
+    int cached_caller_cpu = -2;
+    for (uint32_t k = 1u; k < nt; ++k) {
+        const uint32_t tid = ccd_local_order_[k];
+        WorkerSlot& slot = worker_slots_[tid];
+        const uint32_t target = slot.target_epoch;
+        uint32_t cur = slot.done_epoch.load(std::memory_order_acquire);
+        if (cur != target) {
+            if (cached_caller_cpu == -2) {
+                cached_caller_cpu = current_cpu_id();
+            }
+            const bool same_cpu =
+                (cached_caller_cpu >= 0 &&
+                 slot.last_cpu.load(std::memory_order_relaxed) == cached_caller_cpu);
+            const uint32_t spin_limit = same_cpu ? kSameCpuSpinThreshold : kDoneSpinThreshold;
+            uint32_t spins = 0u;
+            while (cur != target && spins < spin_limit) {
+                ++spins;
+                cpu_relax();
+                cur = slot.done_epoch.load(std::memory_order_acquire);
+            }
+            if (cur != target) {
+                slot.evict_cpu.store(current_cpu_id(), std::memory_order_relaxed);
+                slot.caller_waiting.store(1u, std::memory_order_seq_cst);
+                for (;;) {
+                    cur = slot.done_epoch.load(std::memory_order_seq_cst);
+                    if (cur == target) {
+                        break;
+                    }
+                    slot.done_epoch.wait(cur, std::memory_order_acquire);
+                }
+                slot.caller_waiting.store(0u, std::memory_order_relaxed);
+            }
+        }
+        if (slot.worker_exception) {
+            if (!ep) {
+                ep = slot.worker_exception;
+            }
+            slot.worker_exception = nullptr;
+        }
+        if (slot.worker_aborted) {
+            barrier_aborted = true;
+            slot.worker_aborted = false;
+        }
+    }
     if (ep) {
+        reset_barriers();
         std::rethrow_exception(ep);
+    }
+    if (barrier_aborted) {
+        reset_barriers();
+        throw SpinBarrierAborted{};
     }
 }
 

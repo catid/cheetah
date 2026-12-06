@@ -383,6 +383,38 @@ inline ScheduleConfig make_portable_r2b_config(uint32_t N,
     return sc;
 }
 
+inline CheetahEngine resolve_canonical_auto_engine(uint32_t K, uint32_t R) noexcept {
+    const uint32_t N = K + R;
+    if (N <= 256u) {
+        return (R <= 4u || K <= 4u) ? CHEETAH_ENGINE_DIRECT : CHEETAH_ENGINE_GF256_LCH;
+    }
+    if (N <= 65536u) {
+        return (R <= 2u) ? CHEETAH_ENGINE_DIRECT : CHEETAH_ENGINE_TOWER_LCH;
+    }
+    return CHEETAH_ENGINE_TOWER_LCH;
+}
+
+// Compute active Direct worker count strictly in size_t (>= 128 KiB/thread,
+// single-CCD capped only when total_data_bytes < 2 MiB; never wraps on 64-bit).
+inline uint32_t compute_direct_active_threads(uint32_t K,
+                                              size_t shard_bytes,
+                                              uint32_t max_threads,
+                                              uint32_t cores_per_ccd) noexcept {
+    if (max_threads <= 1u) return 1u;
+    const size_t k_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(K));
+    const size_t total_data_bytes =
+        (shard_bytes > std::numeric_limits<size_t>::max() / k_sz)
+            ? std::numeric_limits<size_t>::max()
+            : k_sz * shard_bytes;
+    size_t max_useful = std::max<size_t>(size_t{1u}, total_data_bytes / (size_t{128u} * 1024u));
+    if (total_data_bytes < (size_t{2u} * 1024u * 1024u) && cores_per_ccd > 0u &&
+        max_useful > static_cast<size_t>(cores_per_ccd)) {
+        max_useful = static_cast<size_t>(cores_per_ccd);
+    }
+    return static_cast<uint32_t>(
+        std::min<size_t>(static_cast<size_t>(max_threads), max_useful));
+}
+
 inline CheetahResult validate_counts(uint32_t K, uint32_t R) noexcept {
     if (K == 0u) {
         return CHEETAH_INVALID_COUNTS;
@@ -454,6 +486,9 @@ CheetahResult build_plan_internal(uint32_t K,
         if (opts.engine == CHEETAH_ENGINE_FAFFT_DIRECT && N > 32896u) {
             return CHEETAH_UNSUPPORTED;
         }
+        if (N > 4194304u) {
+            return CHEETAH_UNSUPPORTED;
+        }
     }
 
     auto plan = std::make_unique<CheetahPlan>();
@@ -476,12 +511,15 @@ CheetahResult build_plan_internal(uint32_t K,
 
     const HardwareTopology topo = filter_topology_by_affinity(cached_topology());
     const uint32_t hw_cpus = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_logical_cpus));
+    const uint32_t cores_per_ccd =
+        topo.ccds.empty()
+            ? static_cast<uint32_t>(std::max(1, topo.num_physical_cores))
+            : static_cast<uint32_t>(std::max<size_t>(1u, topo.ccds[0].physical_core_indices.size()));
 
-    // Determine thread cap for dispatch lookup.
-    // For explicit opts.num_threads > 0, do NOT clamp to host hw_cpus before dispatch selection
-    // so identical explicit options always select the exact same wire format across 1-vCPU vs
-    // multi-core hosts; worker execution concurrency is clamped to hw_cpus afterward.
-    const uint32_t dispatch_tcap = (opts.num_threads == 0u) ? hw_cpus : opts.num_threads;
+    // Resolve canonical wire engine strictly as a pure function of (K, R, opts.engine).
+    // Wire format NEVER depends on hint_buffer_bytes, num_threads, hw_cpus, or cpu_isa.
+    const CheetahEngine canonical_engine =
+        (opts.engine == CHEETAH_ENGINE_AUTO) ? resolve_canonical_auto_engine(K, R) : opts.engine;
     const size_t safe_hint = (hint_buffer_bytes == 0u) ? size_t(4096u) : hint_buffer_bytes;
 
     ScheduleConfig sc{};
@@ -489,8 +527,9 @@ CheetahResult build_plan_internal(uint32_t K,
     uint8_t variant_tag = 0u;
 
     if (N > 65536u) {
-        // Large-N (65,537 .. 4,194,304) short-circuit BEFORE select_native_dispatch:
-        // preserves 100% untouched N <= 65,536 dispatch and wire formats.
+        // Large-N (65,537 .. 16,777,216) short-circuit:
+        // PhiLCH32 up to 16,777,216 (preserving 4M wire parity for N <= 4,194,304);
+        // Variant 4C up to 4,194,304 (validated above).
         const uint32_t eff_threads =
             (opts.num_threads == 0u)
                 ? std::min<uint32_t>(hw_cpus, 64u)
@@ -503,10 +542,11 @@ CheetahResult build_plan_internal(uint32_t K,
                       ? PinningPolicy::SmtPackedByCcd
                       : PinningPolicy::PhysicalSpreadAcrossCcds;
 
-        if (opts.engine == CHEETAH_ENGINE_AUTO || opts.engine == CHEETAH_ENGINE_TOWER_LCH) {
+        if (canonical_engine == CHEETAH_ENGINE_TOWER_LCH) {
             sc = make_regime2b32_config(N, K, eff_threads, cb128);
             sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
-        } else if (opts.engine == CHEETAH_ENGINE_FAFFT || opts.engine == CHEETAH_ENGINE_FAFFT_DEG4) {
+        } else if (canonical_engine == CHEETAH_ENGINE_FAFFT ||
+                   canonical_engine == CHEETAH_ENGINE_FAFFT_DEG4) {
             sc.family = CodecFamily::Regime2A_FrobeniusDeg4;
             sc.N = N;
             sc.K = K;
@@ -525,43 +565,69 @@ CheetahResult build_plan_internal(uint32_t K,
         } else {
             return CHEETAH_UNSUPPORTED;
         }
-    } else if (opts.engine == CHEETAH_ENGINE_AUTO) {
-        const dispatch::DispatchSelection sel =
-            select_native_dispatch(N, K, safe_hint, dispatch_tcap);
-        sc = sel.schedule;
-        pinning = sel.pinning_policy;
-        variant_tag = sel.variant_tag;
-
-        if (opts.num_threads > 1u) {
-            sc.num_threads = std::min<uint32_t>(opts.num_threads, hw_cpus);
-            if (sc.num_threads > 1u && sc.parallel_strategy == ParallelStrategy::SingleThread) {
-                sc.parallel_strategy = ParallelStrategy::ShardChunkParallel;
-            }
-            sc.use_smt = (sc.num_threads > static_cast<uint32_t>(topo.num_physical_cores));
-            pinning = sc.use_smt ? PinningPolicy::SmtPackedByCcd
-                                 : PinningPolicy::PhysicalSpreadAcrossCcds;
-        } else if (opts.num_threads == 1u) {
-            sc.num_threads = 1u;
-            sc.parallel_strategy = ParallelStrategy::SingleThread;
-            sc.use_smt = false;
-            pinning = PinningPolicy::PhysicalPackedByCcd;
-        }
     } else {
-        const uint32_t eff_threads =
-            (opts.num_threads == 0u)
-                ? std::min<uint32_t>(
-                      hw_cpus,
-                      select_native_dispatch(N, K, safe_hint, hw_cpus).schedule.num_threads)
-                : std::min<uint32_t>(opts.num_threads, hw_cpus);
-        const ParallelStrategy strat = (eff_threads <= 1u)
-                                           ? ParallelStrategy::SingleThread
-                                           : ParallelStrategy::ShardChunkParallel;
-        const uint32_t cb = dispatch::detail::clamp_chunk_64(4096u, safe_hint);
-        pinning = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores))
-                      ? PinningPolicy::SmtPackedByCcd
-                      : PinningPolicy::PhysicalSpreadAcrossCcds;
+        // Wire-neutral execution schedule selection (NEVER alters canonical wire descriptor!).
+        uint32_t eff_threads = 1u;
+        ParallelStrategy strat = ParallelStrategy::SingleThread;
+        uint32_t cb = dispatch::detail::clamp_chunk_64(4096u, safe_hint);
 
-        switch (opts.engine) {
+        if (opts.num_threads == 0u) {
+            const dispatch::DispatchSelection hint_sel =
+                select_native_dispatch(N, K, safe_hint, hw_cpus);
+            eff_threads = std::max<uint32_t>(
+                1u, std::min<uint32_t>(hint_sel.schedule.num_threads, hw_cpus));
+            strat = (eff_threads <= 1u) ? ParallelStrategy::SingleThread
+                                        : hint_sel.schedule.parallel_strategy;
+            if (eff_threads > 1u && strat == ParallelStrategy::SingleThread) {
+                strat = ParallelStrategy::ShardChunkParallel;
+            }
+            cb = dispatch::detail::clamp_chunk_64(hint_sel.schedule.chunk_bytes, safe_hint);
+            pinning = hint_sel.pinning_policy;
+        } else {
+            eff_threads = std::min<uint32_t>(opts.num_threads, hw_cpus);
+            strat = (eff_threads <= 1u) ? ParallelStrategy::SingleThread
+                                        : ParallelStrategy::ShardChunkParallel;
+            pinning = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores))
+                          ? PinningPolicy::SmtPackedByCcd
+                          : PinningPolicy::PhysicalSpreadAcrossCcds;
+        }
+
+        // Small-N Direct thread sizing (>= 128 KiB/thread):
+        // - For total_data_bytes < 2 MiB (L3-resident), pack into 1 CCD (eliminating cross-CCD
+        //   thrashing while preserving 8T on 16+4 @ 64 KiB and 5T on 10+4 @ 64 KiB).
+        // - For total_data_bytes >= 2 MiB (DRAM-bandwidth bound, e.g. 16+4 @ 256 KiB / 1 MiB),
+        //   spread across CCDs up to min(phys_cores, total_data_bytes / 128 KiB) for full DRAM BW!
+        // - For explicit opts.num_threads > 0, keep the requested pool size (preserving O(1)-in-S
+        //   workspace_bytes and plan reuse across larger S).
+        if (canonical_engine == CHEETAH_ENGINE_DIRECT) {
+            const size_t k_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(K));
+            const size_t total_hint_bytes =
+                (safe_hint > std::numeric_limits<size_t>::max() / k_sz)
+                    ? std::numeric_limits<size_t>::max()
+                    : k_sz * safe_hint;
+            if (opts.num_threads == 0u) {
+                const uint32_t phys_cap = std::min<uint32_t>(
+                    hw_cpus, static_cast<uint32_t>(std::max(1, topo.num_physical_cores)));
+                eff_threads =
+                    compute_direct_active_threads(K, safe_hint, phys_cap, cores_per_ccd);
+                strat = (eff_threads <= 1u) ? ParallelStrategy::SingleThread
+                                            : ParallelStrategy::ShardChunkParallel;
+                cb = dispatch::detail::clamp_chunk_64(4096u, safe_hint);
+            }
+            if (eff_threads <= 1u) {
+                strat = ParallelStrategy::SingleThread;
+                pinning = PinningPolicy::PhysicalPackedByCcd;
+            } else if (eff_threads > static_cast<uint32_t>(topo.num_physical_cores)) {
+                pinning = PinningPolicy::SmtPackedByCcd;
+            } else if (total_hint_bytes < (size_t{2u} * 1024u * 1024u)) {
+                pinning = PinningPolicy::PhysicalPackedByCcd;
+            } else {
+                pinning = PinningPolicy::PhysicalSpreadAcrossCcds;
+            }
+        }
+
+        // Freeze the complete canonical wire descriptor strictly from (K, R, canonical_engine).
+        switch (canonical_engine) {
             case CHEETAH_ENGINE_DIRECT:
                 sc.family = CodecFamily::Regime0_AffineGFNI;
                 sc.N = N;
@@ -573,15 +639,18 @@ CheetahResult build_plan_internal(uint32_t K,
                 sc.num_threads = eff_threads;
                 sc.parallel_strategy = strat;
                 sc.use_planar_layout = true;
+                sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
                 break;
 
             case CHEETAH_ENGINE_GF256_LCH:
                 sc = make_portable_r1_config(N, K, StageRadix::Radix8, strat, eff_threads, cb);
+                sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
                 break;
 
             case CHEETAH_ENGINE_TOWER_LCH:
                 sc = make_portable_r2b_config(
                     N, K, kDefaultTowerAlpha, true, StageRadix::Radix8, strat, eff_threads, cb);
+                sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
                 break;
 
             case CHEETAH_ENGINE_FAFFT:
@@ -609,6 +678,7 @@ CheetahResult build_plan_internal(uint32_t K,
                 sc.num_threads = eff_threads;
                 sc.parallel_strategy = strat;
                 sc.use_planar_layout = true;
+                sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
                 break;
 
             case CHEETAH_ENGINE_FAFFT_DIRECT:
@@ -621,6 +691,7 @@ CheetahResult build_plan_internal(uint32_t K,
                 sc.num_threads = eff_threads;
                 sc.parallel_strategy = strat;
                 sc.use_planar_layout = true;
+                sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
                 sc.basis.field_bits = 16u;
                 sc.basis.frobenius_degree = 2u;
                 sc.basis.tower_alpha = kDefaultTowerAlpha;
@@ -639,6 +710,7 @@ CheetahResult build_plan_internal(uint32_t K,
                 sc.num_threads = eff_threads;
                 sc.parallel_strategy = strat;
                 sc.use_planar_layout = true;
+                sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
                 sc.basis.field_bits = 32u;
                 sc.basis.frobenius_degree = 4u;
                 sc.basis.tower_alpha = kDefaultTowerAlpha;
@@ -716,7 +788,8 @@ CheetahResult build_plan_internal(uint32_t K,
                 case CodecFamily::Regime2B_TowerLCH:
                     if (N > 65536u || sc.symbol_bits == 32u) {
                         plan->codec = std::make_unique<Regime2BTowerLCH32>(
-                            sc, &r2b32::r2b32_kernels_avx2_gfni());
+                            sc, &r2b32::r2b32_kernels_avx2_gfni(),
+                            /*allow_parent_bump=*/true, /*max_capacity=*/16777216u);
                     } else {
                         plan->codec = make_regime2b_codec(sc);
                     }

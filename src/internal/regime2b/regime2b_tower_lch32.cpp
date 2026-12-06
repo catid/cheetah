@@ -30,8 +30,9 @@ namespace fafft {
 namespace {
 
 constexpr uint8_t kCantor8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
-constexpr uint32_t kMaxPhiLCH32Dim = 22u;
-constexpr uint32_t kMaxPhiLCH32Cap = uint32_t{1} << kMaxPhiLCH32Dim;  // 4,194,304
+constexpr uint32_t kMaxPhiLCH32Dim = 24u;
+constexpr uint32_t kMaxPhiLCH32Cap = uint32_t{1} << kMaxPhiLCH32Dim;  // 16,777,216
+constexpr uint32_t kDimBuf = kMaxPhiLCH32Dim + 2u;                    // 26 (safe j+1 <= 24)
 constexpr uint32_t kSpilloverCauchyMaxD = 32u;
 constexpr uint64_t kSpilloverCauchyMaxEntries = 131072ull;  // <= 2 MiB dense Cauchy matrix
 constexpr size_t kTargetSlabBytes = size_t{16u} * 1024u * 1024u;
@@ -97,11 +98,6 @@ inline uint32_t compute_online_hw_num_ccds_r2b32() noexcept {
     } catch (...) {
         return 1u;
     }
-}
-
-inline uint32_t cached_hw_num_ccds_r2b32() noexcept {
-    static const uint32_t ccds = compute_online_hw_num_ccds_r2b32();
-    return ccds;
 }
 
 inline uint32_t next_pow2_u32(uint32_t v) noexcept {
@@ -224,6 +220,7 @@ struct Regime2BTowerLCH32::Impl {
     uint16_t beta = kDefaultTower32Beta;
     uint32_t gamma = 0u;
     uint32_t max_threads = 1u;
+    uint32_t hw_num_ccds = 1u;
     uint32_t cfg_chunk_bytes = 4096u;
     bool use_nt_stores = false;
 
@@ -240,29 +237,30 @@ struct Regime2BTowerLCH32::Impl {
     uint32_t spillover_count = 0u;
     uint32_t spillover_d = 0u;
 
-    // Compact LCH recurrence tables (< 6 KiB total!)
-    std::array<uint32_t, 24> basis_v{};
-    std::array<uint32_t, 24> b{};
-    std::array<uint32_t, 24> b_inv{};
-    std::array<uint32_t, 25> c{};
-    std::array<uint32_t, 24> s_gamma{};
-    std::array<uint32_t, 24> sbar_gamma{};
-    std::array<uint8_t, 24> f4_omega{};
-    std::array<std::array<uint32_t, 24>, 24> s_basis{};
-    std::array<std::array<uint32_t, 24>, 24> sbar_basis{};
+    // Compact LCH recurrence tables (< 8 KiB total!)
+    std::array<uint32_t, kDimBuf> basis_v{};
+    std::array<uint32_t, kDimBuf> b{};
+    std::array<uint32_t, kDimBuf> b_inv{};
+    std::array<uint32_t, kDimBuf> c{};
+    std::array<uint32_t, kDimBuf> s_gamma{};
+    std::array<uint32_t, kDimBuf> sbar_gamma{};
+    std::array<uint8_t, kDimBuf> f4_omega{};
+    std::array<std::array<uint32_t, kDimBuf>, kDimBuf> s_basis{};
+    std::array<std::array<uint32_t, kDimBuf>, kDimBuf> sbar_basis{};
     // Binary-increment prefix XOR table: tw_diff[st][k] = XOR_{j=0..k} sbar_basis[st][st + 1 + j]
-    std::array<std::array<uint32_t, 24>, 24> tw_diff{};
+    std::array<std::array<uint32_t, kDimBuf>, kDimBuf> tw_diff{};
     bool all_unit_deriv = true;
 
-    // Split 11-bit evaluation point tables (16 KiB, L1d-resident) for up to 2^22 points!
-    std::array<uint32_t, 2048> pt_lo{};
-    std::array<uint32_t, 2048> pt_hi{};
+    // 3x8-bit split evaluation point tables (3 KiB, L1d-resident) for up to 2^24 points!
+    std::array<uint32_t, 256> pt0{};  // pt0[0] = gamma, span basis_v[0..7]
+    std::array<uint32_t, 256> pt1{};  // pt1[0] = 0,     span basis_v[8..15]
+    std::array<uint32_t, 256> pt2{};  // pt2[0] = 0,     span basis_v[16..23]
 
-    // Compact SIMD locator & bottom-leaf tables (< 13 KiB, L1d-resident)
+    // Compact SIMD locator & bottom-leaf tables (< 15 KiB, L1d-resident)
     TowerTwiddle tw_beta{};
     r2b32::LinTw32 tw_b0{};
-    r2b32::LinTw32 tw32_diff_lin[24][24]{};
-    r2b32::LinTw32 leaf_blk_diff[5][24]{};
+    r2b32::LinTw32 tw32_diff_lin[kDimBuf][kDimBuf]{};
+    r2b32::LinTw32 leaf_blk_diff[5][kDimBuf]{};
     uint8_t leaf_rel_tw[5][9][16]{};
     r2b32::LinTw32 batch32_tw_s[5][16]{};
     std::array<uint8_t, 256> alpha_mul_tbl{};
@@ -289,9 +287,9 @@ struct Regime2BTowerLCH32::Impl {
         return r2b32::make_lin_tw32(w, alpha, beta);
     }
 
-    // Static Spillover Block-0 Interpolation tables (computed ONCE at plan time; <= 8 MiB max!):
+    // Static Spillover Block-0 Interpolation tables (computed ONCE at plan time; <= 32 MiB max!):
     //   - Cauchy:   M * d (HighRate) or d * K (LowRate) pre-folded Tower32Twiddles (<= 2 MiB)
-    //   - MiniLCH:  mini_lam_surv + mini_inv_lam_d (total T uint32_ts <= 8 MiB)
+    //   - MiniLCH:  mini_lam_surv + mini_inv_lam_d (total T uint32_ts <= 32 MiB)
     std::vector<Tower32Twiddle> cauchy_tw;
     std::vector<uint32_t> mini_lam_surv;
     std::vector<uint32_t> mini_inv_lam_d;
@@ -313,11 +311,11 @@ struct Regime2BTowerLCH32::Impl {
     }
 
     inline uint32_t point(uint32_t idx) const noexcept {
-        return pt_lo[idx & 2047u] ^ pt_hi[(idx >> 11u) & 2047u];
+        return pt0[idx & 255u] ^ pt1[(idx >> 8u) & 255u] ^ pt2[(idx >> 16u) & 255u];
     }
 
     inline uint32_t subspace_point(uint32_t idx) const noexcept {
-        return (pt_lo[idx & 2047u] ^ gamma) ^ pt_hi[(idx >> 11u) & 2047u];
+        return (pt0[idx & 255u] ^ gamma) ^ pt1[(idx >> 8u) & 255u] ^ pt2[(idx >> 16u) & 255u];
     }
 
     // Exact s_j(subspace_point(idx)) in O(popcount(idx >> j)) XORs!
@@ -327,7 +325,7 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t bits = idx >> j;
         while (bits != 0u) {
             const uint32_t k = static_cast<uint32_t>(std::countr_zero(bits));
-            if (j + k < 24u) acc ^= s_basis[j][j + k];
+            if (j + k < kMaxPhiLCH32Dim) acc ^= s_basis[j][j + k];
             bits &= bits - 1u;
         }
         return acc;
@@ -339,7 +337,7 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t bits = idx >> j;
         while (bits != 0u) {
             const uint32_t k = static_cast<uint32_t>(std::countr_zero(bits));
-            if (j + k < 24u) acc ^= sbar_basis[j][j + k];
+            if (j + k < kMaxPhiLCH32Dim) acc ^= sbar_basis[j][j + k];
             bits &= bits - 1u;
         }
         return acc;
@@ -347,13 +345,13 @@ struct Regime2BTowerLCH32::Impl {
 
     // Exact twiddle s_bar_st(point(blk)) for butterfly group at index `blk` (aligned to 2^(st+1)).
     inline uint32_t twiddle_raw(uint32_t st, uint32_t blk) const noexcept {
-        if (st >= 22u) return 0u;
+        if (st >= kMaxPhiLCH32Dim) return 0u;
         uint32_t acc = sbar_gamma[st];
         uint32_t bits = blk >> (st + 1u);
         while (bits != 0u) {
             const uint32_t k = static_cast<uint32_t>(std::countr_zero(bits));
             const uint32_t idx = st + 1u + k;
-            if (idx < 24u) acc ^= sbar_basis[st][idx];
+            if (idx < kMaxPhiLCH32Dim) acc ^= sbar_basis[st][idx];
             bits &= bits - 1u;
         }
         return acc;
@@ -361,9 +359,9 @@ struct Regime2BTowerLCH32::Impl {
 
     // Dynamic per-(shift, q) subfield collapse tier (exact match with tower_lch32.py:211-225).
     inline StageTier stage_tier_in_block(uint32_t st, uint32_t shift, uint32_t q) const noexcept {
-        if (st >= 22u) return StageTier::GF2p32;
+        if (st >= kMaxPhiLCH32Dim) return StageTier::GF2p32;
         uint32_t mask_or = twiddle_raw(st, shift);
-        const uint32_t lim = std::min<uint32_t>(q, 23u);
+        const uint32_t lim = std::min<uint32_t>(q, kMaxPhiLCH32Dim);
         for (uint32_t k = st + 1u; k < lim; ++k) {
             mask_or |= sbar_basis[st][k];
         }
@@ -499,7 +497,7 @@ struct Regime2BTowerLCH32::Impl {
     void lch_fft_scalar(uint32_t* buf, uint32_t size, uint32_t shift) const noexcept {
         if (size <= 1u) return;
         const uint32_t q = log2_pow2_u32(size);
-        if (q == 0u || q > 22u) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return;
         for (int s = static_cast<int>(q) - 1; s >= 0; --s) {
             const uint32_t st = static_cast<uint32_t>(s);
             const StageTier tier = stage_tier_in_block(st, shift, q);
@@ -510,7 +508,7 @@ struct Regime2BTowerLCH32::Impl {
             for (uint32_t g = 0u; g < num_g; ++g) {
                 if (g > 0u) {
                     const uint32_t tz = static_cast<uint32_t>(std::countr_zero(g));
-                    if (tz < 24u) tw ^= tw_diff[st][tz];
+                    if (tz < kMaxPhiLCH32Dim) tw ^= tw_diff[st][tz];
                 }
                 uint32_t* px = buf + static_cast<size_t>(g) * step;
                 uint32_t* py = px + half;
@@ -537,7 +535,7 @@ struct Regime2BTowerLCH32::Impl {
     void lch_ifft_scalar(uint32_t* buf, uint32_t size, uint32_t shift) const noexcept {
         if (size <= 1u) return;
         const uint32_t q = log2_pow2_u32(size);
-        if (q == 0u || q > 22u) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return;
         for (uint32_t st = 0u; st < q; ++st) {
             const StageTier tier = stage_tier_in_block(st, shift, q);
             const uint32_t half = uint32_t{1} << st;
@@ -547,7 +545,7 @@ struct Regime2BTowerLCH32::Impl {
             for (uint32_t g = 0u; g < num_g; ++g) {
                 if (g > 0u) {
                     const uint32_t tz = static_cast<uint32_t>(std::countr_zero(g));
-                    if (tz < 24u) tw ^= tw_diff[st][tz];
+                    if (tz < kMaxPhiLCH32Dim) tw ^= tw_diff[st][tz];
                 }
                 uint32_t* px = buf + static_cast<size_t>(g) * step;
                 uint32_t* py = px + half;
@@ -1033,7 +1031,7 @@ struct Regime2BTowerLCH32::Impl {
         }
         for (uint32_t r = 0u; r < out_len; ++r) {
             uint32_t acc = 0u;
-            for (uint32_t j = 0u; j < 23u; ++j) {
+            for (uint32_t j = 0u; j < kMaxPhiLCH32Dim + 1u; ++j) {
                 const uint32_t bit = uint32_t{1} << j;
                 if (bit >= len) break;
                 if ((r & bit) == 0u) {
@@ -1339,7 +1337,7 @@ struct Regime2BTowerLCH32::Impl {
             return;
         }
         const uint32_t q = log2_pow2_u32(size);
-        if (q == 0u || q > 22u) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return;
         const uint32_t ts_pool = pool->num_threads();
         uint32_t q_sub = q;
         while (q_sub > 0u && ((uint32_t{1} << (q - q_sub)) < ts_pool || (uint32_t{1} << q_sub) > 4096u)) {
@@ -1401,7 +1399,7 @@ struct Regime2BTowerLCH32::Impl {
             return;
         }
         const uint32_t q = log2_pow2_u32(size);
-        if (q == 0u || q > 22u) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return;
         const uint32_t ts_pool = pool->num_threads();
         uint32_t q_sub = q;
         while (q_sub > 0u && ((uint32_t{1} << (q - q_sub)) < ts_pool || (uint32_t{1} << q_sub) > 4096u)) {
@@ -1678,7 +1676,7 @@ struct Regime2BTowerLCH32::Impl {
         out_step = 1u;
         out_tier = StageTier::GF2p32;
         out_use_f4 = false;
-        if (q == 0u || q > 22u) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return;
 
         const StageTier t_hi = stage_tier_in_block(q - 1u, shift, q);
         if (q >= 3u && t_hi == StageTier::GF256 &&
@@ -1713,7 +1711,7 @@ struct Regime2BTowerLCH32::Impl {
                            uint32_t step,
                            StageTier tier,
                            bool use_f4) const noexcept {
-        if (q == 0u || q > 22u) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return;
         const uint32_t size = uint32_t{1} << q;
         if (step == 3u) {
             if (q < 3u) return;
@@ -1821,7 +1819,7 @@ struct Regime2BTowerLCH32::Impl {
                             uint32_t step,
                             StageTier tier,
                             bool use_f4) const noexcept {
-        if (q == 0u || q > 22u) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return;
         const uint32_t size = uint32_t{1} << q;
         if (step == 3u) {
             if (q < 3u) return;
@@ -1927,7 +1925,7 @@ struct Regime2BTowerLCH32::Impl {
                     uint32_t shift,
                     size_t stride,
                     uint32_t out_lim) const noexcept {
-        if (q == 0u || q > 22u || out_lim == 0u) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim || out_lim == 0u) return;
         const uint32_t size = uint32_t{1} << q;
         if (out_lim > size) out_lim = size;
 
@@ -2003,7 +2001,7 @@ struct Regime2BTowerLCH32::Impl {
                 while (st_lo > 0u && stage_tier_in_block(st_lo - 1u, shift, q) == StageTier::GF2p32) {
                     --st_lo;
                 }
-                r2b32::LinTw32 base_tw[24];
+                r2b32::LinTw32 base_tw[kDimBuf];
                 for (uint32_t st = st_lo; st < rem; ++st) {
                     base_tw[st] = make_lin_tw32_fast(twiddle_raw(st, shift));
                 }
@@ -2044,7 +2042,7 @@ struct Regime2BTowerLCH32::Impl {
                      uint32_t shift,
                      size_t stride,
                      uint32_t in_lim) const noexcept {
-        if (q == 0u || q > 22u) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return;
         const uint32_t size = uint32_t{1} << q;
         if (in_lim > size) in_lim = size;
         if (in_lim == 0u) {
@@ -2122,7 +2120,7 @@ struct Regime2BTowerLCH32::Impl {
                 ++g32_bot;
             }
             if (g32_bot > 0u) {
-                r2b32::LinTw32 base_tw[24];
+                r2b32::LinTw32 base_tw[kDimBuf];
                 for (uint32_t st = 0u; st < g32_bot; ++st) {
                     base_tw[st] = make_lin_tw32_fast(twiddle_raw(st, shift));
                 }
@@ -2130,10 +2128,10 @@ struct Regime2BTowerLCH32::Impl {
             }
         }
         struct Group { uint32_t rem; uint32_t step; StageTier tier; bool use_f4; };
-        Group groups[24]{};
+        Group groups[kDimBuf]{};
         uint32_t ng = 0u;
         uint32_t rem = q;
-        while (rem > g32_bot && ng < 24u) {
+        while (rem > g32_bot && ng < kDimBuf) {
             const StageTier t_hi = stage_tier_in_block(rem - 1u, shift, q);
             uint32_t step = 1u;
             StageTier tier = t_hi;
@@ -2213,17 +2211,17 @@ struct Regime2BTowerLCH32::Impl {
             ++g32_bot;
         }
         if (g32_bot > 1u) {
-            r2b32::LinTw32 base_tw[24];
+            r2b32::LinTw32 base_tw[kDimBuf];
             for (uint32_t st = 1u; st < g32_bot; ++st) {
                 base_tw[st] = make_lin_tw32_fast(twiddle_raw(st, shift));
             }
             kt->loc_ops->tower32_leaf_lin(slab, size, stride, 1u, g32_bot - 1u, base_tw, tw32_diff_lin, false);
         }
         struct Group { uint32_t rem; uint32_t step; StageTier tier; bool use_f4; };
-        Group groups[24]{};
+        Group groups[kDimBuf]{};
         uint32_t ng = 0u;
         uint32_t rem = q;
-        while (rem > g32_bot && ng < 24u) {
+        while (rem > g32_bot && ng < kDimBuf) {
             const StageTier t_hi = stage_tier_in_block(rem - 1u, shift, q);
             uint32_t step = 1u;
             StageTier tier = t_hi;
@@ -2344,7 +2342,7 @@ struct Regime2BTowerLCH32::Impl {
                 while (st_lo > 1u && stage_tier_in_block(st_lo - 1u, shift, q) == StageTier::GF2p32) {
                     --st_lo;
                 }
-                r2b32::LinTw32 base_tw[24];
+                r2b32::LinTw32 base_tw[kDimBuf];
                 for (uint32_t st = st_lo; st < rem; ++st) {
                     base_tw[st] = make_lin_tw32_fast(twiddle_raw(st, shift));
                 }
@@ -2390,7 +2388,7 @@ struct Regime2BTowerLCH32::Impl {
     void par_stage_sub_r8(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st_lo,
                           size_t stride, bool forward,
                           uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st_lo >= 20u) return;
+        if (st_lo + 2u >= kMaxPhiLCH32Dim) return;
         const uint32_t eighth = uint32_t{1} << st_lo;
         const uint32_t total_g = size >> 3u;
         const uint32_t gb = static_cast<uint32_t>((static_cast<uint64_t>(total_g) * lt) / ts);
@@ -2429,7 +2427,7 @@ struct Regime2BTowerLCH32::Impl {
     void par_stage_r4(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st_lo,
                       size_t stride, bool forward, StageTier tier, bool use_f4,
                       uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st_lo >= 21u) return;
+        if (st_lo + 1u >= kMaxPhiLCH32Dim) return;
         const uint32_t quarter = uint32_t{1} << st_lo;
         const uint32_t total_g = size >> 2u;
         const uint32_t gb = static_cast<uint32_t>((static_cast<uint64_t>(total_g) * lt) / ts);
@@ -2487,7 +2485,7 @@ struct Regime2BTowerLCH32::Impl {
     void par_stage_r2(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st,
                       size_t stride, bool forward, StageTier tier,
                       uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st >= 22u) return;
+        if (st >= kMaxPhiLCH32Dim) return;
         const uint32_t half = uint32_t{1} << st;
         const uint32_t total_b = size >> 1u;
         const uint32_t bb = static_cast<uint32_t>((static_cast<uint64_t>(total_b) * lt) / ts);
@@ -2527,7 +2525,7 @@ struct Regime2BTowerLCH32::Impl {
     void par_stage_r2_fwd_pruned(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st,
                                  size_t stride, uint32_t out_lim, StageTier tier,
                                  uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st >= 22u) return;
+        if (st >= kMaxPhiLCH32Dim) return;
         const uint32_t half = uint32_t{1} << st;
         const uint32_t step = half << 1u;
         const uint32_t active_end = std::min<uint32_t>(
@@ -2573,7 +2571,7 @@ struct Regime2BTowerLCH32::Impl {
     void par_stage_r2_inv_pruned(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st,
                                  size_t stride, uint32_t in_lim, StageTier tier,
                                  uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st >= 22u) return;
+        if (st >= kMaxPhiLCH32Dim) return;
         const uint32_t half = uint32_t{1} << st;
         const uint32_t step = half << 1u;
         const uint32_t active_end = std::min<uint32_t>(
@@ -2706,10 +2704,10 @@ struct Regime2BTowerLCH32::Impl {
             barrier_sync_r2b32(bar);
         }
         struct ParStage { uint32_t st_lo; uint32_t step; StageTier tier; bool use_f4; };
-        ParStage stages[24]{};
+        ParStage stages[kDimBuf]{};
         uint32_t ns = 0u;
         uint32_t rem = stop_q;
-        while (rem > q_sub && ns < 24u) {
+        while (rem > q_sub && ns < kDimBuf) {
             const StageTier t_hi = stage_tier_in_block(rem - 1u, shift, q);
             if (rem - q_sub >= 3u && rem >= 3u && t_hi == StageTier::GF256 &&
                 stage_tier_in_block(rem - 2u, shift, q) == StageTier::GF256 &&
@@ -3082,10 +3080,10 @@ struct Regime2BTowerLCH32::Impl {
         barrier_sync_r2b32(bar);
 
         struct ParStage { uint32_t st_lo; uint32_t step; StageTier tier; bool use_f4; };
-        ParStage stages[24]{};
+        ParStage stages[kDimBuf]{};
         uint32_t ns = 0u;
         uint32_t rem = stop_q;
-        while (rem > q_sub && ns < 24u) {
+        while (rem > q_sub && ns < kDimBuf) {
             const StageTier t_hi = stage_tier_in_block(rem - 1u, shift, q);
             if (rem - q_sub >= 3u && rem >= 3u && t_hi == StageTier::GF256 &&
                 stage_tier_in_block(rem - 2u, shift, q) == StageTier::GF256 &&
@@ -3615,20 +3613,17 @@ struct Regime2BTowerLCH32::Impl {
                 if (max_chunks_128 >= static_cast<size_t>(max_threads) &&
                     checked_mul_sz(need_sc, min_gb, sc_min_tot) &&
                     sc_min_tot <= kMaxTotalSlabBudget) {
-                    size_t best_tile = 128u;
-                    for (size_t cand = tile; cand >= 128u; cand = (cand > 128u) ? ((cand >> 1u) & ~size_t(127u)) : 0u) {
-                        if (cand < 128u) break;
-                        const size_t nc = compute_num_chunks(shard_bytes, cand);
-                        size_t sb_c = 0u, gb_c = 0u, tot_c = 0u;
-                        if (nc >= static_cast<size_t>(max_threads) &&
-                            checked_mul_sz(static_cast<size_t>(T), cand, sb_c) &&
-                            checked_mul_sz(size_t{2u}, sb_c, gb_c) &&
-                            checked_mul_sz(need_sc, gb_c, tot_c) &&
-                            tot_c <= kMaxTotalSlabBudget) {
-                            best_tile = cand;
-                            break;
-                        }
-                    }
+                    const size_t full128 = shard_bytes & ~size_t(127u);
+                    const size_t has_tail64 = ((shard_bytes & size_t(64u)) != 0u) ? 1u : 0u;
+                    const size_t need_full = need_sc - has_tail64;
+                    const size_t max_chunk_tile =
+                        (need_full <= 1u)
+                            ? tile
+                            : (((full128 - 1u) / (need_full - 1u)) & ~size_t(127u));
+                    const size_t budget_tile =
+                        (kMaxTotalSlabBudget / (need_sc * static_cast<size_t>(2u) * T)) & ~size_t(127u);
+                    const size_t best_tile = std::max<size_t>(
+                        size_t{128u}, std::min<size_t>({tile, max_chunk_tile, budget_tile}));
                     tile = best_tile;
                     num_chunks = compute_num_chunks(shard_bytes, tile);
                     if (!checked_mul_sz(static_cast<size_t>(T), tile, slab_bytes) ||
@@ -3640,28 +3635,24 @@ struct Regime2BTowerLCH32::Impl {
                 }
                 // Priority 2: Hybrid2DCCD (independent L3-resident slab per CCD, intra-CCD barriers only!).
                 if (!use_chunk_par) {
-                    const uint32_t hw_ccds = cached_hw_num_ccds_r2b32();
-                    const size_t eff_ccds = std::min<size_t>(static_cast<size_t>(hw_ccds),
+                    const size_t eff_ccds = std::min<size_t>(static_cast<size_t>(hw_num_ccds),
                                                              static_cast<size_t>(max_threads));
                     const size_t need_ccd = std::min<size_t>(eff_ccds, max_chunks_128);
                     size_t ccd_min_tot = 0u;
                     if (need_ccd >= 2u &&
                         checked_mul_sz(need_ccd, min_gb, ccd_min_tot) &&
                         ccd_min_tot <= kHybridSlabBudget) {
-                        size_t best_tile = 128u;
-                        for (size_t cand = tile; cand >= 128u; cand = (cand > 128u) ? ((cand >> 1u) & ~size_t(127u)) : 0u) {
-                            if (cand < 128u) break;
-                            const size_t nc = compute_num_chunks(shard_bytes, cand);
-                            size_t sb_c = 0u, gb_c = 0u, tot_c = 0u;
-                            if (std::min<size_t>(eff_ccds, nc) == need_ccd &&
-                                checked_mul_sz(static_cast<size_t>(T), cand, sb_c) &&
-                                checked_mul_sz(size_t{2u}, sb_c, gb_c) &&
-                                checked_mul_sz(need_ccd, gb_c, tot_c) &&
-                                tot_c <= kHybridSlabBudget) {
-                                best_tile = cand;
-                                break;
-                            }
-                        }
+                        const size_t full128 = shard_bytes & ~size_t(127u);
+                        const size_t has_tail64 = ((shard_bytes & size_t(64u)) != 0u) ? 1u : 0u;
+                        const size_t need_full = need_ccd - has_tail64;
+                        const size_t max_chunk_tile =
+                            (need_full <= 1u)
+                                ? tile
+                                : (((full128 - 1u) / (need_full - 1u)) & ~size_t(127u));
+                        const size_t budget_tile =
+                            (kHybridSlabBudget / (need_ccd * static_cast<size_t>(2u) * T)) & ~size_t(127u);
+                        const size_t best_tile = std::max<size_t>(
+                            size_t{128u}, std::min<size_t>({tile, max_chunk_tile, budget_tile}));
                         tile = best_tile;
                         num_chunks = compute_num_chunks(shard_bytes, tile);
                         if (!checked_mul_sz(static_cast<size_t>(T), tile, slab_bytes) ||
@@ -3712,6 +3703,90 @@ struct Regime2BTowerLCH32::Impl {
         return lay.total_bytes();
     }
 
+    // Strictly monotone high-water workspace reservation (independent of execution tile
+    // rounding/mode transitions): guarantees workspace_bytes(S1) <= workspace_bytes(S2) for
+    // all 0 < S1 <= S2 and workspace_bytes(S) >= layout_ws(s) for every 0 < s <= S!
+    size_t required_workspace_bytes_monotone(size_t shard_bytes) const noexcept {
+        if (shard_bytes == 0u || (shard_bytes & size_t(63u)) != 0u) {
+            return kWorkspaceOverflow;
+        }
+        const size_t tile_hi = compute_tile_bytes(shard_bytes);
+        size_t slab_hi = 0u, group_hi = 0u;
+        if (!checked_mul_sz(static_cast<size_t>(T), tile_hi, slab_hi) ||
+            !checked_mul_sz(size_t{2u}, slab_hi, group_hi)) {
+            return kWorkspaceOverflow;
+        }
+        size_t max_all_slabs = group_hi;
+        if (max_threads > 1u) {
+            const size_t max_chunks_128 = compute_num_chunks(shard_bytes, 128u);
+            size_t min_sb = 0u, min_gb = 0u;
+            const bool min_ok = checked_mul_sz(static_cast<size_t>(T), size_t{128u}, min_sb) &&
+                                checked_mul_sz(size_t{2u}, min_sb, min_gb);
+            if (min_ok && max_chunks_128 >= 2u) {
+                const size_t mt = static_cast<size_t>(max_threads);
+                size_t sc_min_tot = 0u;
+                const bool sc_possible = checked_mul_sz(mt, min_gb, sc_min_tot) &&
+                                         sc_min_tot <= kMaxTotalSlabBudget;
+                if (sc_possible && max_chunks_128 >= mt) {
+                    const size_t sc_budget_tile =
+                        (kMaxTotalSlabBudget / (mt * static_cast<size_t>(2u) * T)) & ~size_t(127u);
+                    const size_t sc_tile_hi = std::min<size_t>(tile_hi, sc_budget_tile);
+                    size_t sc_sb = 0u, sc_gb = 0u, sc_tot = 0u;
+                    if (checked_mul_sz(static_cast<size_t>(T), sc_tile_hi, sc_sb) &&
+                        checked_mul_sz(size_t{2u}, sc_sb, sc_gb) &&
+                        checked_mul_sz(mt, sc_gb, sc_tot) &&
+                        sc_tot > max_all_slabs) {
+                        max_all_slabs = sc_tot;
+                    }
+                }
+                const size_t ccd_s_cap =
+                    sc_possible ? std::min<size_t>(shard_bytes, (mt - 1u) * size_t{128u})
+                                : shard_bytes;
+                const size_t ccd_chunks_cap = compute_num_chunks(ccd_s_cap, 128u);
+                const size_t eff_ccds = std::min<size_t>(static_cast<size_t>(hw_num_ccds), mt);
+                const size_t ccd_lim = std::min<size_t>(eff_ccds, ccd_chunks_cap);
+                const size_t ccd_tile_hi = compute_tile_bytes(ccd_s_cap);
+                for (size_t c = 2u; c <= ccd_lim; ++c) {
+                    size_t c_min_tot = 0u;
+                    if (!checked_mul_sz(c, min_gb, c_min_tot) || c_min_tot > kHybridSlabBudget) {
+                        break;
+                    }
+                    const size_t c_budget_tile =
+                        (kHybridSlabBudget / (c * static_cast<size_t>(2u) * T)) & ~size_t(127u);
+                    const size_t c_tile_hi = std::min<size_t>(ccd_tile_hi, c_budget_tile);
+                    size_t c_sb = 0u, c_gb = 0u, c_tot = 0u;
+                    if (checked_mul_sz(static_cast<size_t>(T), c_tile_hi, c_sb) &&
+                        checked_mul_sz(size_t{2u}, c_sb, c_gb) &&
+                        checked_mul_sz(c, c_gb, c_tot) &&
+                        c_tot > max_all_slabs) {
+                        max_all_slabs = c_tot;
+                    }
+                }
+            }
+        }
+        CheckedWorkspaceLayout lay(nullptr, 0u);
+        (void)lay.alloc_bytes(max_all_slabs);
+        if (profile == PhiLCH32Profile::HighRate) {
+            const size_t t_sz = static_cast<size_t>(T);
+            (void)lay.alloc_array<uint32_t>(t_sz);
+            (void)lay.alloc_array<uint32_t>(t_sz + 1u);
+            (void)lay.alloc_array<uint32_t>(t_sz * 5u + 128u);
+            (void)lay.alloc_array<uint32_t>(t_sz * 2u);
+            (void)lay.alloc_array<uint32_t>(static_cast<size_t>(num_blocks));
+            (void)lay.alloc_array<uint8_t>(static_cast<size_t>(num_blocks));
+        } else {
+            const size_t n_sz = static_cast<size_t>(n_par);
+            const size_t t_sz = static_cast<size_t>(T);
+            const uint32_t max_e = n_par - K;
+            const size_t s_tree = static_cast<size_t>(next_pow2_u32(std::max<uint32_t>(1u, max_e)));
+            const size_t scr_words = std::max<size_t>({s_tree * 5u + 128u, n_sz * 5u, n_sz + t_sz * 3u});
+            (void)lay.alloc_array<uint32_t>(n_sz);
+            (void)lay.alloc_array<uint32_t>(n_sz + 1u);
+            (void)lay.alloc_array<uint32_t>(scr_words);
+        }
+        return lay.total_bytes();
+    }
+
     // ------------------------------------------------------------------------
     // Plan-Time Initialization (Recurrence + Split Points + Spillover Static)
     // ------------------------------------------------------------------------
@@ -3730,6 +3805,9 @@ struct Regime2BTowerLCH32::Impl {
         if (sc.N > cap) {
             throw std::invalid_argument("Regime2BTowerLCH32: N exceeds max_capacity");
         }
+        // Preserve 100% bit-exact f008eb7 wire format for ALL N <= 4,194,304 (2^22):
+        // never bump n_par from 2^22 to 2^23 on boundary spillover configs when N <= 4M.
+        const uint32_t eff_cap = (sc.N <= 4194304u) ? std::min<uint32_t>(4194304u, cap) : cap;
         kt = kernels_in;
         N = sc.N;
         K = sc.K;
@@ -3738,6 +3816,8 @@ struct Regime2BTowerLCH32::Impl {
         beta = (alpha == kDefaultTowerAlpha) ? kDefaultTower32Beta : tower_pack(0u, alpha);
         gamma = sc.basis.affine_shift;
         max_threads = std::max<uint32_t>(1u, sc.num_threads);
+        // Capture hardware CCD count once at plan creation (ZERO lazy allocs in encode/decode/noexcept!).
+        hw_num_ccds = (max_threads > 1u) ? compute_online_hw_num_ccds_r2b32() : 1u;
         cfg_chunk_bytes = (sc.chunk_bytes >= 128u) ? (sc.chunk_bytes & ~uint32_t(127u)) : 128u;
         use_nt_stores = false;
 
@@ -3758,7 +3838,7 @@ struct Regime2BTowerLCH32::Impl {
                 n_par = n_par_min;
                 has_spillover = false;
                 bulk_k = K;
-            } else if (allow_parent_bump && next_pow2_u64(need) <= cap) {
+            } else if (allow_parent_bump && next_pow2_u64(need) <= eff_cap) {
                 n_par = static_cast<uint32_t>(next_pow2_u64(need));
                 has_spillover = false;
                 bulk_k = K;
@@ -3777,7 +3857,7 @@ struct Regime2BTowerLCH32::Impl {
                 n_par = n_par_min;
                 has_spillover = false;
                 bulk_r = M;
-            } else if (allow_parent_bump && next_pow2_u64(need) <= cap) {
+            } else if (allow_parent_bump && next_pow2_u64(need) <= eff_cap) {
                 n_par = static_cast<uint32_t>(next_pow2_u64(need));
                 has_spillover = false;
                 bulk_r = M;
@@ -3841,8 +3921,8 @@ struct Regime2BTowerLCH32::Impl {
             alpha_sq_mul_tbl[x] = gf256_mul(alpha_sq, static_cast<uint8_t>(x));
         }
         std::memset(tw32_diff_lin, 0, sizeof(tw32_diff_lin));
-        for (uint32_t st = 0u; st < n_dim && st < 24u; ++st) {
-            for (uint32_t k = 0u; st + 1u + k < n_dim && k < 24u; ++k) {
+        for (uint32_t st = 0u; st < n_dim && st < kMaxPhiLCH32Dim; ++st) {
+            for (uint32_t k = 0u; st + 1u + k < n_dim && k < kMaxPhiLCH32Dim; ++k) {
                 tw32_diff_lin[st][k] = make_lin_tw32_fast(tw_diff[st][k]);
             }
         }
@@ -3851,7 +3931,7 @@ struct Regime2BTowerLCH32::Impl {
         std::memset(batch32_tw_s, 0, sizeof(batch32_tw_s));
         for (uint32_t st = 0u; st < 5u && st < n_dim; ++st) {
             uint32_t pref = 0u;
-            for (uint32_t k = 0u; 5u + k < n_dim && k < 24u; ++k) {
+            for (uint32_t k = 0u; 5u + k < n_dim && k < kMaxPhiLCH32Dim; ++k) {
                 pref ^= sbar_basis[st][5u + k];
                 leaf_blk_diff[st][k] = r2b32::make_lin_tw32(pref, alpha, beta);
             }
@@ -3874,29 +3954,40 @@ struct Regime2BTowerLCH32::Impl {
             }
         }
 
-        // Build split 11-bit evaluation point tables (16 KiB)
-        pt_lo[0] = gamma;
-        const uint32_t lo_bits = std::min<uint32_t>(11u, n_dim);
+        // Build 3x8-bit split evaluation point tables (3 KiB, L1d-resident) for up to 2^24 points!
+        pt0[0] = gamma;
+        const uint32_t lo_bits = std::min<uint32_t>(8u, n_dim);
         for (uint32_t bit = 0u; bit < lo_bits; ++bit) {
             const uint32_t w = uint32_t{1} << bit;
             const uint32_t bv = basis_v[bit];
             for (uint32_t i = 0u; i < w; ++i) {
-                pt_lo[i + w] = pt_lo[i] ^ bv;
+                pt0[i + w] = pt0[i] ^ bv;
             }
         }
-        pt_hi[0] = 0u;
-        if (n_dim > 11u) {
-            const uint32_t hi_bits = n_dim - 11u;
+        pt1[0] = 0u;
+        if (n_dim > 8u) {
+            const uint32_t mid_bits = std::min<uint32_t>(8u, n_dim - 8u);
+            for (uint32_t bit = 0u; bit < mid_bits; ++bit) {
+                const uint32_t w = uint32_t{1} << bit;
+                const uint32_t bv = basis_v[8u + bit];
+                for (uint32_t i = 0u; i < w; ++i) {
+                    pt1[i + w] = pt1[i] ^ bv;
+                }
+            }
+        }
+        pt2[0] = 0u;
+        if (n_dim > 16u) {
+            const uint32_t hi_bits = std::min<uint32_t>(8u, n_dim - 16u);
             for (uint32_t bit = 0u; bit < hi_bits; ++bit) {
                 const uint32_t w = uint32_t{1} << bit;
-                const uint32_t bv = basis_v[11u + bit];
+                const uint32_t bv = basis_v[16u + bit];
                 for (uint32_t i = 0u; i < w; ++i) {
-                    pt_hi[i + w] = pt_hi[i] ^ bv;
+                    pt2[i + w] = pt2[i] ^ bv;
                 }
             }
         }
 
-        // Static Spillover Block-0 Interpolation setup (ONLY at capacity boundary; <= 8 MiB!)
+        // Static Spillover Block-0 Interpolation setup (ONLY at capacity boundary; <= 32 MiB!)
         if (has_spillover) {
             if (profile == PhiLCH32Profile::HighRate) {
                 init_high_spillover_static();
@@ -5727,8 +5818,7 @@ Regime2BTowerLCH32::Regime2BTowerLCH32(const ScheduleConfig& config,
 Regime2BTowerLCH32::~Regime2BTowerLCH32() = default;
 
 size_t Regime2BTowerLCH32::workspace_bytes(size_t shard_bytes) const noexcept {
-    Impl::WsLayout lay{};
-    return impl_->layout_ws(shard_bytes, nullptr, 0u, lay);
+    return impl_->required_workspace_bytes_monotone(shard_bytes);
 }
 
 CodecStatus Regime2BTowerLCH32::encode(const uint8_t* const* data_shards,
