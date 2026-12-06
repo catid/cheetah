@@ -36,7 +36,7 @@ inline constexpr bool checked_align64_sz(size_t n, size_t& out) noexcept {
 // Monotone verify tile cap shared by `verify_workspace_bytes` and `verify_fused`
 // across all codecs (independent of `shard_bytes`, always a positive multiple of
 // `pkt_bytes`, keeping total scratch bounded while avoiding small-tile stalls at high R):
-//   align_down_pkt(max(16 MiB / R, min(4096, 128 MiB / max(1, 2 * slab_rows))))
+//   align_down_pkt(max(16 MiB / R, min(4096, 256 MiB / max(1, 2 * slab_rows))))
 inline constexpr size_t compute_verify_tile_cap(size_t R,
                                                 size_t pkt_bytes,
                                                 size_t slab_rows) noexcept {
@@ -48,7 +48,7 @@ inline constexpr size_t compute_verify_tile_cap(size_t R,
                              : ((slab_rows > (std::numeric_limits<size_t>::max() / size_t{2u}))
                                     ? std::numeric_limits<size_t>::max()
                                     : (size_t{2u} * slab_rows));
-    const size_t by_slab = (size_t{128u} * 1024u * 1024u) / denom;
+    const size_t by_slab = (size_t{256u} * 1024u * 1024u) / denom;
     const size_t floor_cap = (by_slab < size_t{4096u}) ? by_slab : size_t{4096u};
     const size_t raw = (by_r > floor_cap) ? by_r : floor_cap;
     return (raw >= pkt) ? ((raw / pkt) * pkt) : pkt;
@@ -435,6 +435,11 @@ public:
     //     genuine terminal 64B quarter-lane tail (`[16B b0 | 16B b1 | 16B b2 | 16B b3]`) at the
     //     physical end of a shard (`byte_offset + slice_bytes == total_shard_bytes`).
     //   - `workspace` has capacity >= `workspace_bytes(slice_bytes)`.
+    //   - Infallible Deterministic Replay Contract: once `encode_slice_zero_null` succeeds
+    //     (`CodecStatus::Ok`) on a pre-validated `(data_shards, byte_offset, parity_out,
+    //     slice_bytes, workspace, pool)` slice during Pass 1 of Mode-2 Shard-EC, replaying
+    //     that exact pre-validated slice in Pass 2 MUST be deterministic, allocation-free,
+    //     non-throwing, and infallible (`CodecStatus::Ok`) so Pass-2 commit upholds atomicity.
     virtual CodecStatus encode_slice_zero_null(const void* const* data_shards,
                                                size_t byte_offset,
                                                uint8_t* const* parity_out,

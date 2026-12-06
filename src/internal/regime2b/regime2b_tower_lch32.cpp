@@ -6388,6 +6388,10 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
         return CodecStatus::InvalidArguments;
     }
     if (impl_->M == 0u) return CodecStatus::UnsupportedConfig;
+    if (shard_bytes == 0u) {
+        out_match = true;
+        return CodecStatus::Ok;
+    }
     if (!prevalidated) {
         for (uint32_t j = 0u; j < impl_->K; ++j) {
             if (!original_data[j]) return CodecStatus::InvalidArguments;
@@ -6397,10 +6401,6 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
             if (!recovery_data[r]) return CodecStatus::InvalidArguments;
             if (!is_aligned64(recovery_data[r])) return CodecStatus::UnalignedBuffer;
         }
-    }
-    if (shard_bytes == 0u) {
-        out_match = true;
-        return CodecStatus::Ok;
     }
 
     const auto& sec = shard_ec::get_shard_ec_kernels(impl_->sec_isa_tier);
@@ -6454,19 +6454,17 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
     }
 
     // All non-terminal slices are multiples of 128B (64B quarter-lane tail only at terminal slice).
+    // Check published high-water `verify_workspace_bytes(shard_bytes)` BEFORE `UnalignedBuffer`
+    // so `WorkspaceTooSmall` vs `UnalignedBuffer` precedence matches the published API contract!
+    const size_t req_ws = verify_workspace_bytes(shard_bytes);
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+        return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
+    }
     const size_t v_tile_cap = compute_verify_tile_cap(
         static_cast<size_t>(impl_->M), size_t{128u}, static_cast<size_t>(impl_->T));
-    const size_t first_slice = std::min(v_tile_cap, shard_bytes);
-    {
-        Impl::WsLayout ws_sz{};
-        const size_t req_sz = impl_->layout_ws(first_slice, nullptr, 0u, ws_sz);
-        if (req_sz == kWorkspaceOverflow || req_sz > workspace.capacity_bytes()) {
-            return CodecStatus::WorkspaceTooSmall;
-        }
-        if (!workspace.data() || !is_aligned64(workspace.data())) {
-            return CodecStatus::UnalignedBuffer;
-        }
-    }
 
     const R2b32PtrSlice data_ptrs{nullptr, original_data, 0u};
     const R2b32PtrSlice rec_ptrs{nullptr, recovery_data, 0u};

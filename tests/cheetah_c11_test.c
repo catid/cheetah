@@ -249,10 +249,11 @@ static int test_c11_shard_ec(void) {
         const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
         const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
         const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
+        C11_CHECK(ver_wsb == 0u);
         void* enc_ws = cheetah_alloc_aligned(enc_wsb);
-        void* ver_ws = cheetah_alloc_aligned(ver_wsb);
+        void* ver_ws = NULL;
         void* cor_ws = cheetah_alloc_aligned(cor_wsb);
-        C11_CHECK(enc_ws != NULL && ver_ws != NULL && cor_ws != NULL);
+        C11_CHECK(enc_ws != NULL && cor_ws != NULL);
 
         C11_CHECK(cheetah_plan_encode(plan, S, c_orig, m_rec, enc_ws, enc_wsb) == CHEETAH_SUCCESS);
 

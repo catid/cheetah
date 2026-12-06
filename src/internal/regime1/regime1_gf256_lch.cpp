@@ -4694,6 +4694,10 @@ CodecStatus Regime1GF256LCH::verify_fused(const void* const* original_data,
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+    if (shard_bytes == 0u) {
+        out_match = true;
+        return CodecStatus::Ok;
+    }
     const uint8_t* d_ptrs[256];
     const uint8_t* p_ptrs[256];
     for (uint32_t j = 0u; j < cfg_.K; ++j) {

@@ -2642,6 +2642,10 @@ CodecStatus Regime2AVariant3BCodec::verify_fused(const void* const* original_dat
         return CodecStatus::InvalidArguments;
     }
     if (d.M == 0u) return CodecStatus::UnsupportedConfig;
+    if (shard_bytes == 0u) {
+        out_match = true;
+        return CodecStatus::Ok;
+    }
     if (!prevalidated) {
         for (uint32_t j = 0u; j < d.K; ++j) {
             if (!original_data[j]) return CodecStatus::InvalidArguments;
@@ -2651,10 +2655,6 @@ CodecStatus Regime2AVariant3BCodec::verify_fused(const void* const* original_dat
             if (!recovery_data[r]) return CodecStatus::InvalidArguments;
             if (!is_aligned64(recovery_data[r])) return CodecStatus::UnalignedBuffer;
         }
-    }
-    if (shard_bytes == 0u) {
-        out_match = true;
-        return CodecStatus::Ok;
     }
     const size_t req_ws = verify_workspace_bytes(shard_bytes);
     if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {

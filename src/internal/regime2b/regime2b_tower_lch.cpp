@@ -5381,6 +5381,10 @@ CodecStatus Regime2BTowerLCH::verify_fused(const void* const* original_data,
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+    if (shard_bytes == 0u) {
+        out_match = true;
+        return CodecStatus::Ok;
+    }
     if (!prevalidated) {
         for (uint32_t j = 0u; j < cfg_.K; ++j) {
             if (!original_data[j]) return CodecStatus::InvalidArguments;
@@ -5394,10 +5398,6 @@ CodecStatus Regime2BTowerLCH::verify_fused(const void* const* original_data,
                 return CodecStatus::UnalignedBuffer;
             }
         }
-    }
-    if (shard_bytes == 0u) {
-        out_match = true;
-        return CodecStatus::Ok;
     }
     return impl_->verify_fused_internal(original_data, recovery_data, shard_bytes, workspace,
                                         out_match, pool);

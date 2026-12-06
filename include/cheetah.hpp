@@ -344,26 +344,30 @@ public:
         return ws;
     }
 
-    [[nodiscard]] Workspace make_verify_workspace(size_t buffer_bytes,
-                                                  bool reserve_range_staging = true) const {
+    [[nodiscard]] Workspace make_verify_workspace(size_t buffer_bytes) const {
         Workspace ws(verify_workspace_bytes(buffer_bytes));
-        if (reserve_range_staging) {
-            const size_t total =
-                static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
-            ws.reserve_pointer_staging(total, 0u);
-        }
+        const size_t total =
+            static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
+        ws.reserve_pointer_staging(total, 0u);
         return ws;
     }
 
-    [[nodiscard]] Workspace make_correct_workspace(size_t buffer_bytes,
-                                                   bool reserve_range_staging = true) const {
+    [[nodiscard]] Workspace make_correct_workspace(size_t buffer_bytes) const {
         Workspace ws(correct_workspace_bytes(buffer_bytes));
-        if (reserve_range_staging) {
-            const size_t total =
-                static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
-            ws.reserve_pointer_staging(total, 2u * total);
-        }
+        const size_t total =
+            static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
+        ws.reserve_pointer_staging(total, 2u * total);
         return ws;
+    }
+
+    // Raw-pointer workspace factories omitting C++ typed-range pointer staging
+    // (saves O(N) staging memory at multi-million-shard counts when calling raw-pointer overloads).
+    [[nodiscard]] Workspace make_verify_workspace_raw(size_t buffer_bytes) const {
+        return Workspace(verify_workspace_bytes(buffer_bytes));
+    }
+
+    [[nodiscard]] Workspace make_correct_workspace_raw(size_t buffer_bytes) const {
+        return Workspace(correct_workspace_bytes(buffer_bytes));
     }
 
     // Raw pointer overloads (zero allocations, zero copies).
@@ -747,16 +751,21 @@ public:
             (out_orig_sz != 0u && out_orig_sz != K)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        bool has_erased_d = false;
+        size_t s_D = 0u;
+        size_t s_P = 0u;
         if (out_orig_sz == K) {
             const auto* orig_raw = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
-                if (orig_raw[i] == nullptr) {
-                    has_erased_d = true;
-                    break;
+                if (orig_raw[i] == nullptr) ++s_D;
+            }
+            if (s_D > 0u && s_D <= R) {
+                const auto* rec_raw = std::data(recovery_data);
+                for (size_t r = 0u; r < R; ++r) {
+                    if (rec_raw[r] == nullptr) ++s_P;
                 }
             }
         }
+        const bool has_erased_d = (out_orig_sz == K) && (s_D > 0u) && (s_D <= R) && (s_D + s_P <= R);
         const bool stage_out_orig =
             has_erased_d && !detail::kIsDirectMutVoidRange<OutOrigRange>;
         const size_t need_const = detail::kIsDirectConstVoidRange<RecRange> ? 0u : R;
@@ -842,26 +851,25 @@ public:
         const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
         const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
 
-        bool has_erased_d = false;
-        if (valid_flags && !locate_only && out_orig_sz == K) {
+        size_t s_D = 0u;
+        size_t s_P = 0u;
+        const bool may_need_out_orig = valid_flags && !locate_only && (out_orig_sz == K);
+        const bool may_need_out_rec = valid_flags && !locate_only && correct_all && (out_rec_sz == R);
+        if (may_need_out_orig || may_need_out_rec) {
             const auto* orig_raw = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
-                if (orig_raw[i] == nullptr) {
-                    has_erased_d = true;
-                    break;
+                if (orig_raw[i] == nullptr) ++s_D;
+            }
+            if (s_D <= R) {
+                const auto* rec_raw = std::data(recovery_data);
+                for (size_t r = 0u; r < R; ++r) {
+                    if (rec_raw[r] == nullptr) ++s_P;
                 }
             }
         }
-        bool has_erased_p = false;
-        if (valid_flags && !locate_only && correct_all && out_rec_sz == R) {
-            const auto* rec_raw = std::data(recovery_data);
-            for (size_t r = 0u; r < R; ++r) {
-                if (rec_raw[r] == nullptr) {
-                    has_erased_p = true;
-                    break;
-                }
-            }
-        }
+        const bool eras_within_cap = (s_D <= R) && (s_D + s_P <= R);
+        const bool has_erased_d = may_need_out_orig && eras_within_cap && (s_D > 0u);
+        const bool has_erased_p = may_need_out_rec && eras_within_cap && (s_P > 0u);
 
         const bool stage_out_orig =
             has_erased_d && !detail::kIsDirectMutVoidRange<OutOrigRange>;

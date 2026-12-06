@@ -136,25 +136,35 @@ inline size_t clamp_chunk_bytes(size_t req) noexcept {
     return std::max<size_t>(64u, c);
 }
 
-// Compute active Direct worker count strictly in size_t (>= 128 KiB/thread,
-// capped to one CCD only when total_data_bytes < 2 MiB; never wraps on 64-bit).
+constexpr uint32_t kDirectGF16VerifyStackMaxK = 1024u;
+
+// Compute active Direct worker count strictly in uint64_t (>= 128 KiB work/thread,
+// accounting for recovery-row passes `num_dst` so high-M shapes like K=64, M=128, S=2048
+// never stall at 1T; capped to one CCD when work < 2 MiB; never wraps).
 inline uint32_t compute_direct_active_threads(uint32_t K,
                                               size_t shard_bytes,
-                                              PinnedThreadPool* pool) noexcept {
+                                              PinnedThreadPool* pool,
+                                              uint32_t num_dst = 1u) noexcept {
     if (!pool || pool->num_threads() <= 1u) return 1u;
     const uint32_t pool_t = pool->num_threads();
-    const size_t k_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(K));
-    const size_t total_data_bytes =
-        (shard_bytes > std::numeric_limits<size_t>::max() / k_sz)
-            ? std::numeric_limits<size_t>::max()
-            : k_sz * shard_bytes;
-    size_t max_useful = std::max<size_t>(size_t{1u}, total_data_bytes / (size_t{128u} * 1024u));
+    const uint64_t k_sz = std::max<uint64_t>(uint64_t{1u}, static_cast<uint64_t>(K));
+    const uint64_t m_sz = std::max<uint64_t>(uint64_t{1u}, static_cast<uint64_t>(num_dst));
+    const uint64_t row_passes = (m_sz <= 4ull) ? 1ull : ((m_sz + 3ull) / 4ull);
+    const uint64_t s64 = static_cast<uint64_t>(shard_bytes);
+    auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        return (a != 0ull && b > std::numeric_limits<uint64_t>::max() / a)
+                   ? std::numeric_limits<uint64_t>::max()
+                   : (a * b);
+    };
+    const uint64_t total_work_bytes =
+        std::max<uint64_t>(sat_mul(sat_mul(k_sz, s64), row_passes), sat_mul(k_sz + m_sz, s64));
+    uint64_t max_useful = std::max<uint64_t>(uint64_t{1u}, total_work_bytes / (uint64_t{128u} * 1024u));
     const uint32_t ccd0_team = pool->thread_context(0u).ccd_team_size;
-    if (total_data_bytes < (size_t{2u} * 1024u * 1024u) && ccd0_team > 0u &&
-        max_useful > static_cast<size_t>(ccd0_team)) {
-        max_useful = static_cast<size_t>(ccd0_team);
+    if (total_work_bytes < (uint64_t{2u} * 1024u * 1024u) && ccd0_team > 0u &&
+        max_useful > static_cast<uint64_t>(ccd0_team)) {
+        max_useful = static_cast<uint64_t>(ccd0_team);
     }
-    return static_cast<uint32_t>(std::min<size_t>(static_cast<size_t>(pool_t), max_useful));
+    return static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(pool_t), max_useful));
 }
 
 template <typename Fn>
@@ -245,7 +255,7 @@ void run_matmul_2d_parallel(uint32_t K,
                             size_t shard_bytes,
                             PinnedThreadPool* pool,
                             Fn&& fn) {
-    const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool);
+    const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool, num_dst);
     run_matmul_2d_parallel_active(active_t, num_dst, shard_bytes, pool, std::forward<Fn>(fn));
 }
 
@@ -516,9 +526,9 @@ size_t Regime0DirectGF256::workspace_bytes(size_t shard_bytes) const noexcept {
     return lay.total_bytes();
 }
 
-size_t Regime0DirectGF256::verify_workspace_bytes(size_t shard_bytes) const noexcept {
-    if (cfg_.M <= 2u || shard_bytes == 0u) return 0u;
-    return IErasureCodec::verify_workspace_bytes(shard_bytes);
+size_t Regime0DirectGF256::verify_workspace_bytes(size_t /*shard_bytes*/) const noexcept {
+    // 100% stack-resident across all M (K <= 256): 0B external workspace!
+    return 0u;
 }
 
 CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
@@ -850,7 +860,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                 }
             }
 
-            const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool);
+            const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool, ed);
             const bool use_two_phase =
                 has_syn_buf &&
                 (ed > 32u ||
@@ -963,7 +973,7 @@ ShardECWireDescriptor Regime0DirectGF256::describe_shard_ec() const noexcept {
 CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                                              const void* const* recovery_data,
                                              size_t shard_bytes,
-                                             CodecWorkspace& workspace,
+                                             CodecWorkspace& /*workspace*/,
                                              bool& out_match,
                                              PinnedThreadPool* pool,
                                              bool prevalidated) const {
@@ -972,6 +982,10 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+    if (shard_bytes == 0u) {
+        out_match = true;
+        return CodecStatus::Ok;
+    }
     if (!prevalidated) {
         for (uint32_t j = 0u; j < cfg_.K; ++j) {
             if (!original_data[j]) return CodecStatus::InvalidArguments;
@@ -981,10 +995,6 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
             if (!recovery_data[r]) return CodecStatus::InvalidArguments;
             if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
         }
-    }
-    if (shard_bytes == 0u) {
-        out_match = true;
-        return CodecStatus::Ok;
     }
 
     const auto& sec = shard_ec::get_shard_ec_kernels_gfni();
@@ -1064,16 +1074,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
         return CodecStatus::Ok;
     }
 
-    const size_t req_ws = verify_workspace_bytes(shard_bytes);
-    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
-        return CodecStatus::WorkspaceTooSmall;
-    }
-    if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
-        return CodecStatus::UnalignedBuffer;
-    }
-
-    // Single parallel dispatch over full shard_bytes (OPT-1): eliminates serial 4 KiB
-    // barrier starvation at 64T while keeping 12-row GFNI tiles hot in L1d.
+    // Single parallel dispatch over full shard_bytes (OPT-1): 100% stack-resident (0B WS!).
     run_matmul_2d_parallel(
         cfg_.K, cfg_.M, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
             constexpr uint32_t kMaxRows = 12u;
@@ -1275,8 +1276,11 @@ size_t Regime0DirectGF65536::workspace_bytes(size_t shard_bytes) const noexcept 
 }
 
 size_t Regime0DirectGF65536::verify_workspace_bytes(size_t shard_bytes) const noexcept {
-    if (cfg_.M <= 1u || shard_bytes == 0u) return 0u;
-    return IErasureCodec::verify_workspace_bytes(shard_bytes);
+    if (cfg_.M <= 1u || shard_bytes == 0u || cfg_.K <= kDirectGF16VerifyStackMaxK) return 0u;
+    // Large K > 1024 only needs the K-entry shifted source pointer table!
+    CheckedWorkspaceLayout lay;
+    (void)lay.alloc_array<const uint8_t*>(cfg_.K);
+    return lay.total_bytes();
 }
 
 CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
@@ -1466,7 +1470,7 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                 }
             }
 
-            const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool);
+            const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool, ed);
             const bool use_two_phase =
                 has_syn_buf &&
                 (ed > 32u ||
@@ -1589,6 +1593,10 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+    if (shard_bytes == 0u) {
+        out_match = true;
+        return CodecStatus::Ok;
+    }
     if (!prevalidated) {
         for (uint32_t j = 0u; j < cfg_.K; ++j) {
             if (!original_data[j]) return CodecStatus::InvalidArguments;
@@ -1598,10 +1606,6 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
             if (!recovery_data[r]) return CodecStatus::InvalidArguments;
             if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
         }
-    }
-    if (shard_bytes == 0u) {
-        out_match = true;
-        return CodecStatus::Ok;
     }
 
     const auto& sec = shard_ec::get_shard_ec_kernels_gfni();
@@ -1650,17 +1654,8 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
         return CodecStatus::Ok;
     }
 
-    const size_t req_ws = verify_workspace_bytes(shard_bytes);
-    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
-        return CodecStatus::WorkspaceTooSmall;
-    }
-    if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
-        return CodecStatus::UnalignedBuffer;
-    }
-
-    constexpr uint32_t kStackMaxK = 1024u;
-    if (cfg_.K <= kStackMaxK) {
-        // Single parallel dispatch over full shard_bytes (OPT-1) with 5-row GF16 tiles.
+    if (cfg_.K <= kDirectGF16VerifyStackMaxK) {
+        // Single parallel dispatch over full shard_bytes (OPT-1) with 5-row GF16 tiles (0B WS!).
         run_matmul_2d_parallel(
             cfg_.K, cfg_.M, shard_bytes, pool,
             [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
@@ -1669,7 +1664,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                 alignas(64) uint8_t tmp[kMaxRows * kSub];
                 uint8_t* dst5[kMaxRows];
                 for (uint32_t u = 0u; u < kMaxRows; ++u) dst5[u] = tmp + u * kSub;
-                const uint8_t* wsrcs[kStackMaxK];
+                const uint8_t* wsrcs[kDirectGF16VerifyStackMaxK];
                 for (size_t sub = 0u; sub < len; sub += kSub) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(kSub, len - sub);
@@ -1701,18 +1696,24 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
         return CodecStatus::Ok;
     }
 
-    // Large K > 1024 fallback: K * 8 KiB > 8 MiB saturates all 64 threads per tile.
+    // Large K > 1024 fallback: external scratch holds ONLY the K-entry pointer table!
+    const size_t req_ws = verify_workspace_bytes(shard_bytes);
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+        return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
+    }
     CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
-    const DirectGF65536Scratch ws_s = layout_direct_gf65536_ws(
-        lay, cfg_.K, cfg_.M, cfg_.chunk_bytes, size_t{0u});
-    if (lay.overflow) return CodecStatus::WorkspaceTooSmall;
+    const uint8_t** srcs_buf = lay.alloc_array<const uint8_t*>(cfg_.K);
+    if (lay.overflow || !srcs_buf) return CodecStatus::WorkspaceTooSmall;
 
     constexpr size_t kBigTile = 8192u;
     for (size_t base = 0u; base < shard_bytes; base += kBigTile) {
         if (mismatch.load(std::memory_order_acquire) != 0u) break;
         const size_t cur_len = std::min(kBigTile, shard_bytes - base);
         for (uint32_t j = 0u; j < cfg_.K; ++j) {
-            ws_s.srcs_buf[j] = static_cast<const uint8_t*>(original_data[j]) + base;
+            srcs_buf[j] = static_cast<const uint8_t*>(original_data[j]) + base;
         }
         run_matmul_2d_parallel(
             cfg_.K, cfg_.M, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
@@ -1723,7 +1724,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                     const uint32_t rows = std::min<uint32_t>(2u, rcnt - dr);
                     const uint32_t r_abs = r0 + dr;
                     gf65536_matmul_dispatch_range(
-                        dst2, rows, ws_s.srcs_buf, cfg_.K,
+                        dst2, rows, srcs_buf, cfg_.K,
                         parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, alpha_, off, len,
                         planar_altmap_, kBigTile, /*row0_is_ones=*/(r_abs == 0u),
                         /*col0_is_ones=*/true);

@@ -2734,8 +2734,8 @@ void test_shard_ec_abi_and_precedence() {
         const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
         const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
         const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
-        CHECK(ver_wsb > 0u && cor_wsb > 0u);
-        cheetah::AlignedBuffer enc_ws(enc_wsb), ver_ws(ver_wsb + 64u), cor_ws(cor_wsb + 64u);
+        CHECK(ver_wsb == 0u && cor_wsb > 0u);  // Carbon [OPT-W2-5]: DirectGF8 verify is 100% stack-resident!
+        cheetah::AlignedBuffer enc_ws(enc_wsb), ver_ws(128u), cor_ws(cor_wsb + 64u);
 
         cheetah::AlignedBuffer orig_s(K * S + 64u), rec_s(R * S + 64u);
         cheetah::AlignedBuffer out_d_s(K * S + 64u), out_p_s(R * S + 64u);
@@ -2891,12 +2891,10 @@ void test_shard_ec_abi_and_precedence() {
             CHECK(std::memcmp(orig_s.data(), snap_orig.data(), K * S) == 0);
         }
 
-        // Step 7: Workspace checks (verify exact WS, WS-1, NULL, 1B-misaligned; correct WS-1, NULL, 1B-misaligned)
-        CHECK(cheetah_plan_verify(plan, S, c_orig.data(), c_rec.data(), ver_ws.data(), ver_wsb) == CHEETAH_SUCCESS);
-        CHECK(cheetah_plan_verify(plan, S, c_orig.data(), c_rec.data(), ver_ws.data(), ver_wsb - 1u) ==
-              CHEETAH_WORKSPACE_TOO_SMALL);
-        CHECK(cheetah_plan_verify(plan, S, c_orig.data(), c_rec.data(), nullptr, 0u) == CHEETAH_INVALID_ARGUMENT);
-        CHECK(cheetah_plan_verify(plan, S, c_orig.data(), c_rec.data(), ver_ws.data() + 1u, ver_wsb) ==
+        // Step 7: Workspace checks on DIRECT 4+4 (0B stack-resident verify -> (NULL,0) succeeds,
+        //         misaligned non-NULL ws -> BAD_ALIGNMENT; correct WS-1, NULL, 1B-misaligned)
+        CHECK(cheetah_plan_verify(plan, S, c_orig.data(), c_rec.data(), nullptr, 0u) == CHEETAH_SUCCESS);
+        CHECK(cheetah_plan_verify(plan, S, c_orig.data(), c_rec.data(), ver_ws.data() + 1u, 64u) ==
               CHEETAH_BAD_ALIGNMENT);
 
         reset_idx();
@@ -2937,6 +2935,41 @@ void test_shard_ec_abi_and_precedence() {
             rec_s.data()[2u * S + 41u] ^= 0xC3u;
         }
 
+        cheetah_plan_destroy(plan);
+    }
+
+    // Step 7: Non-zero verify workspace checks (exact WS, WS-1, NULL, 1B-misaligned) on Regime 1 200+50 & PhiLCH16 256+64!
+    struct VerWsCase { CheetahEngine eng; uint32_t K; uint32_t R; };
+    for (const VerWsCase& vc : std::array<VerWsCase, 2>{
+             VerWsCase{CHEETAH_ENGINE_GF256_LCH, 200u, 50u},
+             VerWsCase{CHEETAH_ENGINE_TOWER_LCH, 256u, 64u}}) {
+        const CheetahEngine eng = vc.eng;
+        const uint32_t K = vc.K;
+        const uint32_t R = vc.R;
+        const size_t S = 128u;
+        CheetahOptions opts = cheetah_options_default();
+        opts.engine = eng;
+        CheetahPlan* plan = nullptr;
+        CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+        const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
+        const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
+        CHECK(ver_wsb > 0u);
+        cheetah::AlignedBuffer enc_ws(enc_wsb), ver_ws(ver_wsb + 64u);
+        cheetah::AlignedBuffer orig_s(K * S), rec_s(R * S);
+        std::vector<const void*> co(K), cr(R);
+        std::vector<void*> mr(R);
+        for (uint32_t i = 0u; i < K; ++i) {
+            fill_deterministic(orig_s.data() + i * S, S, 0x7700u + K + i);
+            co[i] = orig_s.data() + i * S;
+        }
+        for (uint32_t r = 0u; r < R; ++r) { mr[r] = rec_s.data() + r * S; cr[r] = mr[r]; }
+        CHECK(cheetah_plan_encode(plan, S, co.data(), mr.data(), enc_ws.data(), enc_wsb) == CHEETAH_SUCCESS);
+        CHECK(cheetah_plan_verify(plan, S, co.data(), cr.data(), ver_ws.data(), ver_wsb) == CHEETAH_SUCCESS);
+        CHECK(cheetah_plan_verify(plan, S, co.data(), cr.data(), ver_ws.data(), ver_wsb - 1u) ==
+              CHEETAH_WORKSPACE_TOO_SMALL);
+        CHECK(cheetah_plan_verify(plan, S, co.data(), cr.data(), nullptr, 0u) == CHEETAH_INVALID_ARGUMENT);
+        CHECK(cheetah_plan_verify(plan, S, co.data(), cr.data(), ver_ws.data() + 1u, ver_wsb) ==
+              CHEETAH_BAD_ALIGNMENT);
         cheetah_plan_destroy(plan);
     }
 
@@ -3777,9 +3810,62 @@ void test_shard_ec_wave1_regressions() {
             CHECK(codec.correct(S, mop_er, mrp_er, empty_span, bad_one,
                                 CHEETAH_CORRECT_LOCATE_ONLY, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
         }
+
+        // (d) Astra P2 #2: When s_D + s_P > R (NEED_MORE_DATA), C++20 range Codec::correct(...) MUST skip
+        //     staging recovered_original / recovered_recovery (works with empty spans, poisoned spans, AND
+        //     0-staged Workspace under ScopedZeroAllocCheck!).
+        {
+            std::vector<void*> many_d(K), many_p(R);
+            for (uint32_t i = 0u; i < K; ++i) many_d[i] = (i < R) ? nullptr : static_cast<void*>(wo.data() + i * S);
+            for (uint32_t r = 0u; r < R; ++r) many_p[r] = (r == 0u) ? nullptr : static_cast<void*>(wr.data() + r * S);
+            // Total erasures s = min(K, R) + 1 > R (for 10+4: s=5; for 200+50: s=51)
+            const uint32_t expected_s = std::min(K, R) + 1u;
+            std::vector<const void*> many_p_const(R);
+            for (uint32_t r = 0u; r < R; ++r) many_p_const[r] = many_p[r];
+
+            // Poisoned 1B-misaligned destination spans (must NOT be staged/read before NEED_MORE_DATA!)
+            std::vector<uint8_t*> poison_d(K, wo.data() + 1u);
+            std::vector<uint8_t*> poison_p(R, wr.data() + 1u);
+            // Unstaged workspace (stage_mut_ptrs_.size() == 0): if Codec::correct skips dest staging, 0 allocs!
+            cheetah::Workspace ws_nostage(codec.correct_workspace_bytes(S));
+
+            uint32_t idx_s[4] = {kRepSentIdx, kRepSentIdx, kRepSentIdx, kRepSentIdx};
+            CheetahErrorReport rep = make_sentinel_report(idx_s, 4u);
+            {
+                ScopedZeroAllocCheck guard("range_need_more_data_skip_dest_staging_4arg");
+                CHECK(codec.correct(S, many_d, many_p, poison_d, poison_p,
+                                    CHEETAH_CORRECT_ALL, &rep, ws_nostage) == CHEETAH_NEED_MORE_DATA);
+            }
+            CHECK(rep.num_errors == 0u && rep.num_erasures == expected_s && rep.flags_out == 0u);
+            CHECK(idx_s[0] == kRepSentIdx);
+
+            rep = make_sentinel_report(idx_s, 4u);
+            {
+                ScopedZeroAllocCheck guard("range_need_more_data_skip_dest_staging_3arg");
+                CHECK(codec.correct(S, many_d, many_p_const, poison_d, &rep, ws_nostage) ==
+                      CHEETAH_NEED_MORE_DATA);
+            }
+            CHECK(rep.num_errors == 0u && rep.num_erasures == expected_s && rep.flags_out == 0u);
+            CHECK(idx_s[0] == kRepSentIdx);
+
+            // Empty destination spans also return NEED_MORE_DATA cleanly!
+            rep = make_sentinel_report(idx_s, 4u);
+            CHECK(codec.correct(S, many_d, many_p, empty_span, empty_span,
+                                CHEETAH_CORRECT_ALL, &rep, ws_nostage) == CHEETAH_NEED_MORE_DATA);
+            CHECK(rep.num_errors == 0u && rep.num_erasures == expected_s && idx_s[0] == kRepSentIdx);
+        }
     }
 
-    // 2. Carbon [BUG-4] + Astra P1 #3: ALL R == 1 RAID-5 engines across ALL host ISAs
+    // 1b. Astra P2 #5: Preserve exact 1-arg member-function pointer signatures on make_{verify,correct}_workspace!
+    static_assert(std::is_same_v<decltype(&cheetah::Codec::make_verify_workspace),
+                                 cheetah::Workspace (cheetah::Codec::*)(size_t) const>,
+                  "make_verify_workspace must keep exact 1-arg signature");
+    static_assert(std::is_same_v<decltype(&cheetah::Codec::make_correct_workspace),
+                                 cheetah::Workspace (cheetah::Codec::*)(size_t) const>,
+                  "make_correct_workspace must keep exact 1-arg signature");
+
+    // 2. Carbon [BUG-4] + Astra P1 #3 + Carbon [OPT-W2-5]: ALL R == 1 RAID-5 engines AND stack-resident
+    //    Direct engines (DIRECT 4+4 GF8, DIRECT 300+6 GF16 K<=1024) across ALL host ISAs
     //    MUST report verify_workspace_bytes == 0 and succeed with (nullptr, 0)!
     {
         const CheetahCpuIsa candidates[] = {
@@ -3795,22 +3881,24 @@ void test_shard_ec_wave1_regressions() {
                 avail.push_back(isa);
             }
         }
-        struct Raid5Case { CheetahEngine eng; uint32_t K; size_t S; };
-        const Raid5Case r5_cases[] = {
-            {CHEETAH_ENGINE_DIRECT,    10u,    128u},  // DirectGF8
-            {CHEETAH_ENGINE_DIRECT,    300u,   128u},  // DirectGF16
-            {CHEETAH_ENGINE_GF256_LCH, 10u,    128u},  // Regime1GF8LCH
-            {CHEETAH_ENGINE_TOWER_LCH, 300u,   128u},  // PhiLCH16
-            {CHEETAH_ENGINE_TOWER_LCH, 65536u, 192u},  // PhiLCH32 (128B pkt + 64B tail!)
+        struct ZeroWsVerifyCase { CheetahEngine eng; uint32_t K; uint32_t R; size_t S; };
+        const ZeroWsVerifyCase z_cases[] = {
+            {CHEETAH_ENGINE_DIRECT,    10u,    1u, 128u},  // DirectGF8 RAID-5
+            {CHEETAH_ENGINE_DIRECT,    4u,     4u,  64u},  // DirectGF8 Cauchy (Carbon [OPT-W2-5]!)
+            {CHEETAH_ENGINE_DIRECT,    300u,   1u, 128u},  // DirectGF16 RAID-5
+            {CHEETAH_ENGINE_DIRECT,    300u,   6u, 128u},  // DirectGF16 K<=1024 (Carbon [OPT-W2-5]!)
+            {CHEETAH_ENGINE_GF256_LCH, 10u,    1u, 128u},  // Regime1GF8LCH RAID-5
+            {CHEETAH_ENGINE_TOWER_LCH, 300u,   1u, 128u},  // PhiLCH16 RAID-5
+            {CHEETAH_ENGINE_TOWER_LCH, 65536u, 1u, 192u},  // PhiLCH32 RAID-5 (128B pkt + 64B tail!)
         };
         for (CheetahCpuIsa isa : avail) {
-            for (const auto& tc : r5_cases) {
+            for (const auto& tc : z_cases) {
                 if (test_under_sanitizer() && isa == CHEETAH_ISA_SCALAR && tc.K >= 65536u) continue;
                 CheetahOptions opts = cheetah_options_default();
                 opts.engine = tc.eng;
                 opts.cpu_isa = isa;
                 CheetahPlan* plan = nullptr;
-                CHECK(cheetah_plan_create(tc.K, 1u, tc.S, &opts, &plan) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_create(tc.K, tc.R, tc.S, &opts, &plan) == CHEETAH_SUCCESS);
                 CHECK(cheetah_plan_verify_workspace_bytes(plan, tc.S) == 0u);
 
                 // Sparse bank keeps 65536+1 tiny & fast
@@ -3819,28 +3907,32 @@ void test_shard_ec_wave1_regressions() {
                 std::memset(bank.data(), 0, tc.S);
                 for (uint32_t b = 0u; b < bank_n; ++b) {
                     fill_deterministic(bank.data() + static_cast<size_t>(b + 1u) * tc.S, tc.S,
-                                       0x51000u + tc.K + b);
+                                       0x51000u + tc.K + tc.R + b);
                 }
                 std::vector<const void*> co(tc.K, bank.data());
                 for (uint32_t b = 0u; b < bank_n; ++b) {
                     const uint32_t slot = static_cast<uint32_t>((static_cast<uint64_t>(b) * tc.K) / bank_n);
                     co[slot] = bank.data() + static_cast<size_t>(b + 1u) * tc.S;
                 }
-                cheetah::AlignedBuffer rec_s(tc.S);
-                void* mr[1] = {rec_s.data()};
-                const void* cr[1] = {rec_s.data()};
+                cheetah::AlignedBuffer rec_s(static_cast<size_t>(tc.R) * tc.S);
+                std::vector<void*> mr(tc.R);
+                std::vector<const void*> cr(tc.R);
+                for (uint32_t r = 0u; r < tc.R; ++r) {
+                    mr[r] = rec_s.data() + static_cast<size_t>(r) * tc.S;
+                    cr[r] = mr[r];
+                }
                 const size_t ewsb = cheetah_plan_workspace_bytes(plan, tc.S);
                 cheetah::AlignedBuffer ews(ewsb);
-                CHECK(cheetah_plan_encode(plan, tc.S, co.data(), mr, ews.data(), ewsb) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_encode(plan, tc.S, co.data(), mr.data(), ews.data(), ewsb) == CHEETAH_SUCCESS);
                 {
-                    ScopedZeroAllocCheck guard("raid5_zero_ws_verify");
-                    CHECK(cheetah_plan_verify(plan, tc.S, co.data(), cr, nullptr, 0u) == CHEETAH_SUCCESS);
+                    ScopedZeroAllocCheck guard("zero_ws_verify_all_isas");
+                    CHECK(cheetah_plan_verify(plan, tc.S, co.data(), cr.data(), nullptr, 0u) == CHEETAH_SUCCESS);
                 }
                 rec_s.data()[17] ^= 0x04u;
-                CHECK(cheetah_plan_verify(plan, tc.S, co.data(), cr, nullptr, 0u) == CHEETAH_DATA_CORRUPTED);
+                CHECK(cheetah_plan_verify(plan, tc.S, co.data(), cr.data(), nullptr, 0u) == CHEETAH_DATA_CORRUPTED);
                 rec_s.data()[17] ^= 0x04u;
-                rec_s.data()[tc.S - 1u] ^= 0x80u;  // 64B tail on S=192!
-                CHECK(cheetah_plan_verify(plan, tc.S, co.data(), cr, nullptr, 0u) == CHEETAH_DATA_CORRUPTED);
+                rec_s.data()[static_cast<size_t>(tc.R - 1u) * tc.S + tc.S - 1u] ^= 0x80u;  // 64B tail on S=192!
+                CHECK(cheetah_plan_verify(plan, tc.S, co.data(), cr.data(), nullptr, 0u) == CHEETAH_DATA_CORRUPTED);
                 cheetah_plan_destroy(plan);
             }
         }

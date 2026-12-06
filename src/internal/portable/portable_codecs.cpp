@@ -165,21 +165,28 @@ inline PortableProfile choose_profile_auto(uint32_t K, uint32_t R) noexcept {
 
 inline uint32_t compute_direct_active_threads(uint32_t K,
                                               size_t shard_bytes,
-                                              PinnedThreadPool* pool) noexcept {
+                                              PinnedThreadPool* pool,
+                                              uint32_t num_dst = 1u) noexcept {
     if (!pool || pool->num_threads() <= 1u) return 1u;
     const uint32_t pool_t = pool->num_threads();
-    const size_t k_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(K));
-    const size_t total_data_bytes =
-        (shard_bytes > std::numeric_limits<size_t>::max() / k_sz)
-            ? std::numeric_limits<size_t>::max()
-            : k_sz * shard_bytes;
-    size_t max_useful = std::max<size_t>(size_t{1u}, total_data_bytes / (size_t{128u} * 1024u));
+    const uint64_t k_sz = std::max<uint64_t>(uint64_t{1u}, static_cast<uint64_t>(K));
+    const uint64_t m_sz = std::max<uint64_t>(uint64_t{1u}, static_cast<uint64_t>(num_dst));
+    const uint64_t row_passes = (m_sz <= 4ull) ? 1ull : ((m_sz + 3ull) / 4ull);
+    const uint64_t s64 = static_cast<uint64_t>(shard_bytes);
+    auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        return (a != 0ull && b > std::numeric_limits<uint64_t>::max() / a)
+                   ? std::numeric_limits<uint64_t>::max()
+                   : (a * b);
+    };
+    const uint64_t total_work_bytes =
+        std::max<uint64_t>(sat_mul(sat_mul(k_sz, s64), row_passes), sat_mul(k_sz + m_sz, s64));
+    uint64_t max_useful = std::max<uint64_t>(uint64_t{1u}, total_work_bytes / (uint64_t{128u} * 1024u));
     const uint32_t ccd0_team = pool->thread_context(0u).ccd_team_size;
-    if (total_data_bytes < (size_t{2u} * 1024u * 1024u) && ccd0_team > 0u &&
-        max_useful > static_cast<size_t>(ccd0_team)) {
-        max_useful = static_cast<size_t>(ccd0_team);
+    if (total_work_bytes < (uint64_t{2u} * 1024u * 1024u) && ccd0_team > 0u &&
+        max_useful > static_cast<uint64_t>(ccd0_team)) {
+        max_useful = static_cast<uint64_t>(ccd0_team);
     }
-    return static_cast<uint32_t>(std::min<size_t>(static_cast<size_t>(pool_t), max_useful));
+    return static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(pool_t), max_useful));
 }
 
 template <typename Fn>
@@ -196,10 +203,14 @@ void run_stripe_parallel(size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
 }
 
 template <typename Fn>
-void run_direct_stripe_parallel(uint32_t K, size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
+void run_direct_matmul_parallel(uint32_t K,
+                                uint32_t num_dst,
+                                size_t shard_bytes,
+                                PinnedThreadPool* pool,
+                                Fn&& fn) {
     if (shard_bytes == 0u) return;
     const size_t num_stripes = shard_bytes / 64u;
-    const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool);
+    const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool, num_dst);
     if (!pool || active_t <= 1u || num_stripes <= 1u) {
         fn(size_t{0}, shard_bytes);
         return;
@@ -210,14 +221,20 @@ void run_direct_stripe_parallel(uint32_t K, size_t shard_bytes, PinnedThreadPool
 }
 
 template <typename Fn>
+void run_direct_stripe_parallel(uint32_t K, size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
+    run_direct_matmul_parallel(K, 1u, shard_bytes, pool, std::forward<Fn>(fn));
+}
+
+template <typename Fn>
 void run_direct_stripe_parallel_tid(uint32_t K,
+                                    uint32_t num_dst,
                                     size_t shard_bytes,
                                     size_t max_slots,
                                     PinnedThreadPool* pool,
                                     Fn&& fn) {
     if (shard_bytes == 0u) return;
     const size_t num_stripes = shard_bytes / 64u;
-    const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool);
+    const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool, num_dst);
     const uint32_t nt = static_cast<uint32_t>(
         std::min<size_t>(static_cast<size_t>(active_t),
                          std::min<size_t>(max_slots, num_stripes)));
@@ -397,9 +414,9 @@ public:
         return lay.total_bytes();
     }
 
-    size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
-        if (cfg_.M <= 2u || shard_bytes == 0u) return 0u;
-        return IErasureCodec::verify_workspace_bytes(shard_bytes);
+    size_t verify_workspace_bytes(size_t /*shard_bytes*/) const noexcept override {
+        // 100% stack-resident across all M: 0B external workspace!
+        return 0u;
     }
 
     CodecStatus encode(const uint8_t* const* data_shards,
@@ -414,7 +431,7 @@ public:
         for (uint32_t r = 0; r < cfg_.M; ++r) if (!parity_shards[r]) return CodecStatus::InvalidArguments;
 
         const size_t cb = cfg_.chunk_bytes;
-        run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+        run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 const size_t cur = off + sub;
@@ -496,7 +513,7 @@ public:
             for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
             if (!gf256_invert_matrix(b_mat, b_inv, ed)) return CodecStatus::InternalError;
 
-            run_direct_stripe_parallel_tid(cfg_.K, shard_bytes, s.num_slots, pool,
+            run_direct_stripe_parallel_tid(cfg_.K, ed, shard_bytes, s.num_slots, pool,
                                            [&](size_t tid, size_t off, size_t len) {
                 uint8_t* slot_syn = syn_buf + tid * s.slot_stride;
                 uint8_t* syn_wptrs[256];
@@ -532,7 +549,7 @@ public:
         }
 
         if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
-            run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+            run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
                 uint8_t row4_mat[4u * 256u];
                 uint8_t* row4_dst[4];
                 for (size_t sub = 0; sub < len; sub += cb) {
@@ -586,7 +603,7 @@ public:
     CodecStatus verify_fused(const void* const* original_data,
                              const void* const* recovery_data,
                              size_t shard_bytes,
-                             CodecWorkspace& workspace,
+                             CodecWorkspace& /*workspace*/,
                              bool& out_match,
                              PinnedThreadPool* pool,
                              bool prevalidated = false) const override {
@@ -595,6 +612,10 @@ public:
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+        if (shard_bytes == 0u) {
+            out_match = true;
+            return CodecStatus::Ok;
+        }
         if (!prevalidated) {
             for (uint32_t j = 0u; j < cfg_.K; ++j) {
                 if (!original_data[j]) return CodecStatus::InvalidArguments;
@@ -604,10 +625,6 @@ public:
                 if (!recovery_data[r]) return CodecStatus::InvalidArguments;
                 if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
             }
-        }
-        if (shard_bytes == 0u) {
-            out_match = true;
-            return CodecStatus::Ok;
         }
 
         const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
@@ -649,15 +666,7 @@ public:
             return CodecStatus::Ok;
         }
 
-        const size_t req_ws = verify_workspace_bytes(shard_bytes);
-        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
-            return CodecStatus::WorkspaceTooSmall;
-        }
-        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
-            return CodecStatus::UnalignedBuffer;
-        }
-
-        run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+        run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             alignas(64) uint8_t tmp[4][4096];
             uint8_t* dst4[4] = {tmp[0], tmp[1], tmp[2], tmp[3]};
             const uint8_t* srcs_shifted[256];
@@ -725,7 +734,7 @@ public:
 
         const size_t cb = cfg_.chunk_bytes;
         if (live_cnt == cfg_.K) {
-            run_direct_stripe_parallel(cfg_.K, slice_bytes, pool, [&](size_t off, size_t len) {
+            run_direct_matmul_parallel(cfg_.K, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
                 for (size_t sub = 0u; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     kt_->gf8_matmul_4out(parity_out, cfg_.M, live_srcs, cfg_.K,
@@ -737,7 +746,7 @@ public:
         }
 
         const bool col0_ones = (live_idx[0] == 0u);
-        run_direct_stripe_parallel(live_cnt, slice_bytes, pool, [&](size_t off, size_t len) {
+        run_direct_matmul_parallel(live_cnt, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
             uint8_t row4_mat[4u * 256u];
             uint8_t* row4_dst[4];
             for (size_t sub = 0u; sub < len; sub += cb) {
@@ -871,9 +880,9 @@ public:
         return lay.total_bytes();
     }
 
-    size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
-        if (cfg_.M <= 1u || shard_bytes == 0u) return 0u;
-        return IErasureCodec::verify_workspace_bytes(shard_bytes);
+    size_t verify_workspace_bytes(size_t /*shard_bytes*/) const noexcept override {
+        // 100% stack-resident across all M: 0B external workspace!
+        return 0u;
     }
 
     CodecStatus encode(const uint8_t* const* data_shards,
@@ -888,7 +897,7 @@ public:
         for (uint32_t r = 0; r < cfg_.M; ++r) if (!parity_shards[r]) return CodecStatus::InvalidArguments;
 
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, 4096u);
-        run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+        run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             alignas(64) uint8_t src_tmp[4096];
             alignas(64) uint8_t dst_tmp[4096];
             for (size_t sub = 0; sub < len; sub += cb) {
@@ -983,7 +992,7 @@ public:
             if (!gf65536_invert_matrix(b_mat, b_inv, ed, alpha_)) return CodecStatus::InternalError;
             for (uint32_t i = 0; i < ed * ed; ++i) b_inv_tw[i] = make_tower_twiddle(b_inv[i], alpha_);
 
-            run_direct_stripe_parallel_tid(cfg_.K, shard_bytes, s.num_slots, pool,
+            run_direct_stripe_parallel_tid(cfg_.K, ed, shard_bytes, s.num_slots, pool,
                                            [&](size_t tid, size_t off, size_t len) {
                 alignas(64) uint8_t src_tmp[4096];
                 alignas(64) uint8_t dst_tmp[4096];
@@ -1020,7 +1029,7 @@ public:
         }
 
         if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
-            run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+            run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
                 alignas(64) uint8_t src_tmp[4096];
                 alignas(64) uint8_t dst_tmp[4096];
                 for (size_t sub = 0; sub < len; sub += cb) {
@@ -1072,7 +1081,7 @@ public:
     CodecStatus verify_fused(const void* const* original_data,
                              const void* const* recovery_data,
                              size_t shard_bytes,
-                             CodecWorkspace& workspace,
+                             CodecWorkspace& /*workspace*/,
                              bool& out_match,
                              PinnedThreadPool* pool,
                              bool prevalidated = false) const override {
@@ -1081,6 +1090,10 @@ public:
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+        if (shard_bytes == 0u) {
+            out_match = true;
+            return CodecStatus::Ok;
+        }
         if (!prevalidated) {
             for (uint32_t j = 0u; j < cfg_.K; ++j) {
                 if (!original_data[j]) return CodecStatus::InvalidArguments;
@@ -1090,10 +1103,6 @@ public:
                 if (!recovery_data[r]) return CodecStatus::InvalidArguments;
                 if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
             }
-        }
-        if (shard_bytes == 0u) {
-            out_match = true;
-            return CodecStatus::Ok;
         }
 
         const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
@@ -1135,15 +1144,7 @@ public:
             return CodecStatus::Ok;
         }
 
-        const size_t req_ws = verify_workspace_bytes(shard_bytes);
-        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
-            return CodecStatus::WorkspaceTooSmall;
-        }
-        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
-            return CodecStatus::UnalignedBuffer;
-        }
-
-        run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+        run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             alignas(64) uint8_t src_tmp[4096];
             alignas(64) uint8_t dst_tmp[4096];
             alignas(64) uint8_t wire_tmp[4096];
@@ -1220,7 +1221,7 @@ public:
             return CodecStatus::Ok;
         }
 
-        run_direct_stripe_parallel(cfg_.K, slice_bytes, pool, [&](size_t off, size_t len) {
+        run_direct_matmul_parallel(cfg_.K, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
             alignas(64) uint8_t src_tmp[4096];
             alignas(64) uint8_t dst_tmp[4096];
             for (size_t sub = 0u; sub < len; sub += cb) {
@@ -1633,6 +1634,10 @@ public:
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u) return CodecStatus::UnsupportedConfig;
+        if (shard_bytes == 0u) {
+            out_match = true;
+            return CodecStatus::Ok;
+        }
         if (!prevalidated) {
             for (uint32_t j = 0u; j < K_; ++j) {
                 if (!original_data[j]) return CodecStatus::InvalidArguments;
@@ -1642,10 +1647,6 @@ public:
                 if (!recovery_data[r]) return CodecStatus::InvalidArguments;
                 if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
             }
-        }
-        if (shard_bytes == 0u) {
-            out_match = true;
-            return CodecStatus::Ok;
         }
 
         const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
@@ -3158,6 +3159,10 @@ public:
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u) return CodecStatus::UnsupportedConfig;
+        if (shard_bytes == 0u) {
+            out_match = true;
+            return CodecStatus::Ok;
+        }
         if (!prevalidated) {
             for (uint32_t j = 0u; j < K_; ++j) {
                 if (!original_data[j]) return CodecStatus::InvalidArguments;
@@ -3167,10 +3172,6 @@ public:
                 if (!recovery_data[r]) return CodecStatus::InvalidArguments;
                 if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
             }
-        }
-        if (shard_bytes == 0u) {
-            out_match = true;
-            return CodecStatus::Ok;
         }
 
         const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
