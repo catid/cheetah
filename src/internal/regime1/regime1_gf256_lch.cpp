@@ -31,14 +31,29 @@ using r1_gfni::gf256_r2_fwd_gfni;
 using r1_gfni::gf256_r2_fwd_lo_only_gfni;
 using r1_gfni::gf256_r2_fwd_lo_only_oop_gfni;
 using r1_gfni::gf256_r2_fwd_oop_gfni;
+using r1_gfni::gf256_r2_fwd_to_ptrs_gfni;
+using r1_gfni::gf256_r2_inv_from_ptrs_gfni;
+using r1_gfni::gf256_r2_inv_from_ptrs_xor_acc_gfni;
 using r1_gfni::gf256_r2_inv_gfni;
+using r1_gfni::gf256_r2_inv_xor_acc_gfni;
 using r1_gfni::gf256_r2_inv_zero_hi_gfni;
+using r1_gfni::gf256_r2_inv_zero_hi_xor_acc_gfni;
 using r1_gfni::gf256_r4_cantor_fwd_gfni;
+using r1_gfni::gf256_r4_cantor_fwd_oop_gfni;
+using r1_gfni::gf256_r4_cantor_fwd_to_ptrs_gfni;
+using r1_gfni::gf256_r4_cantor_inv_from_ptrs_gfni;
+using r1_gfni::gf256_r4_cantor_inv_from_ptrs_xor_acc_gfni;
 using r1_gfni::gf256_r4_cantor_inv_gfni;
+using r1_gfni::gf256_r4_cantor_inv_xor_acc_gfni;
 using r1_gfni::gf256_r4_decoupled_f4_fwd_prepared;
 using r1_gfni::gf256_r4_decoupled_f4_inv_prepared;
 using r1_gfni::gf256_r8_fwd_gfni;
+using r1_gfni::gf256_r8_fwd_oop_gfni;
+using r1_gfni::gf256_r8_fwd_to_ptrs_gfni;
+using r1_gfni::gf256_r8_inv_from_ptrs_gfni;
+using r1_gfni::gf256_r8_inv_from_ptrs_xor_acc_gfni;
 using r1_gfni::gf256_r8_inv_gfni;
+using r1_gfni::gf256_r8_inv_xor_acc_gfni;
 using r1_gfni::gf256_scale_gl8_store_gfni;
 using r1_gfni::gf256_scale_mem_gfni;
 using r1_gfni::gf256_scale_store_nt_gfni;
@@ -1100,6 +1115,444 @@ struct Regime1GF256LCH::Impl {
     }
 
     // ========================================================================
+    // Fused Ingress / XOR-Accumulate / Out-of-Place / Egress LCH Helpers
+    // (All direct-pointer fastpaths strictly require !has_gl8_conj!)
+    // ========================================================================
+
+    void exec_top_fft_step_oop(uint8_t* dst,
+                               const uint8_t* src,
+                               uint32_t q,
+                               uint32_t shift,
+                               size_t stride,
+                               uint32_t step) const noexcept {
+        if (q == 0u || q > 8u) return;
+        const uint32_t size = uint32_t{1} << q;
+        if (step == 3u) {
+            if (q < 3u) return;
+            const uint32_t eighth = size >> 3;
+            const uint32_t st_hi = q - 1u;
+            const uint32_t st_mid = q - 2u;
+            const uint32_t st_lo = q - 3u;
+            const uint8_t tw7[7] = {
+                stage_tw[st_hi][shift >> (st_hi + 1u)],
+                stage_tw[st_mid][shift >> (st_mid + 1u)],
+                stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)],
+                stage_tw[st_lo][shift >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)],
+            };
+            const size_t row_step = static_cast<size_t>(eighth) * stride;
+            for (uint32_t i = 0u; i < eighth; ++i) {
+                const size_t roff = static_cast<size_t>(i) * stride;
+                gf256_r8_fwd_oop_gfni(dst + roff, src + roff, row_step, tw7, stride);
+            }
+            return;
+        }
+        if (step == 2u) {
+            if (q < 2u) return;
+            const uint32_t quarter = size >> 2;
+            const uint32_t st_hi = q - 1u;
+            const uint32_t st_lo = q - 2u;
+            const uint8_t tw02 = stage_tw[st_hi][shift >> (st_hi + 1u)];
+            const uint8_t tw01 = stage_tw[st_lo][shift >> (st_lo + 1u)];
+            const uint8_t tw23 = stage_tw[st_lo][(shift + 2u * quarter) >> (st_lo + 1u)];
+            const size_t row_step = static_cast<size_t>(quarter) * stride;
+            for (uint32_t i = 0u; i < quarter; ++i) {
+                const size_t roff = static_cast<size_t>(i) * stride;
+                gf256_r4_cantor_fwd_oop_gfni(dst + roff, src + roff, row_step, tw02, tw01, tw23, stride);
+            }
+            return;
+        }
+        const uint32_t half = size >> 1;
+        const uint32_t st = q - 1u;
+        const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
+        for (uint32_t i = 0u; i < half; ++i) {
+            gf256_r2_fwd_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                  dst + static_cast<size_t>(i + half) * stride,
+                                  src + static_cast<size_t>(i) * stride,
+                                  src + static_cast<size_t>(i + half) * stride,
+                                  tw, stride);
+        }
+    }
+
+    void exec_top_ifft_step_xor_acc(uint8_t* acc,
+                                    const uint8_t* src,
+                                    uint32_t q,
+                                    uint32_t shift,
+                                    size_t stride,
+                                    uint32_t step) const noexcept {
+        if (q == 0u || q > 8u) return;
+        const uint32_t size = uint32_t{1} << q;
+        if (step == 3u) {
+            if (q < 3u) return;
+            const uint32_t eighth = size >> 3;
+            const uint32_t st_hi = q - 1u;
+            const uint32_t st_mid = q - 2u;
+            const uint32_t st_lo = q - 3u;
+            const uint8_t tw7[7] = {
+                stage_tw[st_hi][shift >> (st_hi + 1u)],
+                stage_tw[st_mid][shift >> (st_mid + 1u)],
+                stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)],
+                stage_tw[st_lo][shift >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)],
+            };
+            const size_t row_step = static_cast<size_t>(eighth) * stride;
+            for (uint32_t i = 0u; i < eighth; ++i) {
+                const size_t roff = static_cast<size_t>(i) * stride;
+                gf256_r8_inv_xor_acc_gfni(acc + roff, src + roff, row_step, tw7, stride);
+            }
+            return;
+        }
+        if (step == 2u) {
+            if (q < 2u) return;
+            const uint32_t quarter = size >> 2;
+            const uint32_t st_hi = q - 1u;
+            const uint32_t st_lo = q - 2u;
+            const uint8_t tw02 = stage_tw[st_hi][shift >> (st_hi + 1u)];
+            const uint8_t tw01 = stage_tw[st_lo][shift >> (st_lo + 1u)];
+            const uint8_t tw23 = stage_tw[st_lo][(shift + 2u * quarter) >> (st_lo + 1u)];
+            const size_t row_step = static_cast<size_t>(quarter) * stride;
+            for (uint32_t i = 0u; i < quarter; ++i) {
+                const size_t roff = static_cast<size_t>(i) * stride;
+                gf256_r4_cantor_inv_xor_acc_gfni(acc + roff, src + roff, row_step, tw02, tw01, tw23, stride);
+            }
+            return;
+        }
+        const uint32_t half = size >> 1;
+        const uint32_t st = q - 1u;
+        const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
+        for (uint32_t i = 0u; i < half; ++i) {
+            gf256_r2_inv_xor_acc_gfni(acc + static_cast<size_t>(i) * stride,
+                                      acc + static_cast<size_t>(i + half) * stride,
+                                      src + static_cast<size_t>(i) * stride,
+                                      src + static_cast<size_t>(i + half) * stride,
+                                      tw, stride);
+        }
+    }
+
+    // Single-pass leaf IFFT reading directly from src_ptrs[0..min(size, in_lim)-1] (zero-padded past in_lim).
+    void exec_leaf_ifft_from_ptrs(uint8_t* dst,
+                                  const uint8_t* const* src_ptrs,
+                                  size_t src_off,
+                                  uint32_t q,
+                                  uint32_t shift,
+                                  size_t stride,
+                                  uint32_t in_lim,
+                                  bool xor_acc) const noexcept {
+        if (q == 3u) {
+            const uint8_t tw7[7] = {
+                stage_tw[2][shift >> 3],
+                stage_tw[1][shift >> 2],
+                stage_tw[1][(shift + 4u) >> 2],
+                stage_tw[0][shift >> 1],
+                stage_tw[0][(shift + 2u) >> 1],
+                stage_tw[0][(shift + 4u) >> 1],
+                stage_tw[0][(shift + 6u) >> 1],
+            };
+            const uint8_t* sp8[8] = {};
+            const uint8_t* const* sp = src_ptrs;
+            if (in_lim < 8u) {
+                for (uint32_t i = 0u; i < in_lim; ++i) sp8[i] = src_ptrs[i];
+                sp = sp8;
+            }
+            if (xor_acc) {
+                gf256_r8_inv_from_ptrs_xor_acc_gfni(dst, stride, sp, src_off, tw7, stride);
+            } else {
+                gf256_r8_inv_from_ptrs_gfni(dst, stride, sp, src_off, tw7, stride);
+            }
+            return;
+        }
+        if (q == 2u) {
+            const uint8_t tw02 = stage_tw[1][shift >> 2];
+            const uint8_t tw01 = stage_tw[0][shift >> 1];
+            const uint8_t tw23 = stage_tw[0][(shift + 2u) >> 1];
+            const uint8_t* sp4[4] = {};
+            const uint8_t* const* sp = src_ptrs;
+            if (in_lim < 4u) {
+                for (uint32_t i = 0u; i < in_lim; ++i) sp4[i] = src_ptrs[i];
+                sp = sp4;
+            }
+            if (xor_acc) {
+                gf256_r4_cantor_inv_from_ptrs_xor_acc_gfni(dst, stride, sp, src_off, tw02, tw01, tw23, stride);
+            } else {
+                gf256_r4_cantor_inv_from_ptrs_gfni(dst, stride, sp, src_off, tw02, tw01, tw23, stride);
+            }
+            return;
+        }
+        const uint8_t tw = stage_tw[0][shift >> 1];
+        const uint8_t* s0 = (in_lim > 0u) ? src_ptrs[0] : nullptr;
+        const uint8_t* s1 = (in_lim > 1u) ? src_ptrs[1] : nullptr;
+        if (xor_acc) {
+            gf256_r2_inv_from_ptrs_xor_acc_gfni(dst, dst + stride, s0, s1, src_off, tw, stride);
+        } else {
+            gf256_r2_inv_from_ptrs_gfni(dst, dst + stride, s0, s1, src_off, tw, stride);
+        }
+    }
+
+    // Single-pass leaf FFT reading immutable `src` and writing directly to non-null dst_ptrs[0..min(size, out_lim)-1].
+    void exec_leaf_fft_to_ptrs(uint8_t* const* dst_ptrs,
+                               size_t dst_off,
+                               const uint8_t* src,
+                               uint32_t q,
+                               uint32_t shift,
+                               size_t stride,
+                               uint32_t out_lim,
+                               bool nt_store) const noexcept {
+        if (q == 3u) {
+            const uint8_t tw7[7] = {
+                stage_tw[2][shift >> 3],
+                stage_tw[1][shift >> 2],
+                stage_tw[1][(shift + 4u) >> 2],
+                stage_tw[0][shift >> 1],
+                stage_tw[0][(shift + 2u) >> 1],
+                stage_tw[0][(shift + 4u) >> 1],
+                stage_tw[0][(shift + 6u) >> 1],
+            };
+            uint8_t* dp8[8] = {};
+            uint8_t* const* dp = dst_ptrs;
+            if (out_lim < 8u) {
+                for (uint32_t i = 0u; i < out_lim; ++i) dp8[i] = dst_ptrs[i];
+                dp = dp8;
+            }
+            gf256_r8_fwd_to_ptrs_gfni(dp, dst_off, src, stride, tw7, stride, nt_store);
+            return;
+        }
+        if (q == 2u) {
+            const uint8_t tw02 = stage_tw[1][shift >> 2];
+            const uint8_t tw01 = stage_tw[0][shift >> 1];
+            const uint8_t tw23 = stage_tw[0][(shift + 2u) >> 1];
+            uint8_t* dp4[4] = {};
+            uint8_t* const* dp = dst_ptrs;
+            if (out_lim < 4u) {
+                for (uint32_t i = 0u; i < out_lim; ++i) dp4[i] = dst_ptrs[i];
+                dp = dp4;
+            }
+            gf256_r4_cantor_fwd_to_ptrs_gfni(dp, dst_off, src, stride, tw02, tw01, tw23, stride, nt_store);
+            return;
+        }
+        const uint8_t tw = stage_tw[0][shift >> 1];
+        uint8_t* d0 = (out_lim > 0u) ? dst_ptrs[0] : nullptr;
+        uint8_t* d1 = (out_lim > 1u) ? dst_ptrs[1] : nullptr;
+        gf256_r2_fwd_to_ptrs_gfni(d0, d1, dst_off, src, src + stride, tw, stride, nt_store);
+    }
+
+    void ifft_serial_from_ptrs_rec(uint8_t* dst,
+                                   const uint8_t* const* src_ptrs,
+                                   size_t src_off,
+                                   uint32_t q,
+                                   uint32_t shift,
+                                   size_t stride,
+                                   uint32_t in_lim) const noexcept {
+        if (q == 0u) {
+            if (in_lim > 0u && src_ptrs[0] != nullptr) {
+                copy_mem_avx2(dst, src_ptrs[0] + src_off, stride);
+            } else {
+                std::memset(dst, 0, stride);
+            }
+            return;
+        }
+        const uint32_t size = uint32_t{1} << q;
+        if (in_lim == 0u) {
+            std::memset(dst, 0, static_cast<size_t>(size) * stride);
+            return;
+        }
+        uint32_t step = 1u;
+        bool use_f4 = false;
+        choose_step(q, step, use_f4);
+        if (q == step && !use_f4) {
+            exec_leaf_ifft_from_ptrs(dst, src_ptrs, src_off, q, shift, stride, in_lim, false);
+            return;
+        }
+        if (in_lim < size) {
+            const uint32_t half = size >> 1;
+            const uint32_t st = q - 1u;
+            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
+            if (in_lim <= half) {
+                ifft_serial_from_ptrs_rec(dst, src_ptrs, src_off, q - 1u, shift, stride, in_lim);
+                for (uint32_t i = 0u; i < half; ++i) {
+                    gf256_r2_inv_zero_hi_gfni(dst + static_cast<size_t>(i) * stride,
+                                              dst + static_cast<size_t>(i + half) * stride,
+                                              tw, stride);
+                }
+                return;
+            }
+            ifft_serial_from_ptrs_rec(dst, src_ptrs, src_off, q - 1u, shift, stride, half);
+            ifft_serial_from_ptrs_rec(dst + static_cast<size_t>(half) * stride, src_ptrs + half,
+                                      src_off, q - 1u, shift + half, stride, in_lim - half);
+            for (uint32_t i = 0u; i < half; ++i) {
+                gf256_r2_inv_gfni(dst + static_cast<size_t>(i) * stride,
+                                  dst + static_cast<size_t>(i + half) * stride,
+                                  tw, stride, pf_bytes, unroll);
+            }
+            return;
+        }
+        if (q > step) {
+            const uint32_t sub_q = q - step;
+            const uint32_t sub_sz = uint32_t{1} << sub_q;
+            const uint32_t branches = uint32_t{1} << step;
+            for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                ifft_serial_from_ptrs_rec(dst + static_cast<size_t>(b_idx * sub_sz) * stride,
+                                          src_ptrs + b_idx * sub_sz, src_off, sub_q,
+                                          shift + b_idx * sub_sz, stride, sub_sz);
+            }
+            exec_top_ifft_step(dst, q, shift, stride, step, use_f4);
+            return;
+        }
+        // Fallback only for explicit StageRadix::Radix4_DecoupledF4 leaf.
+        for (uint32_t i = 0u; i < size; ++i) {
+            if (i < in_lim && src_ptrs[i] != nullptr) {
+                copy_mem_avx2(dst + static_cast<size_t>(i) * stride, src_ptrs[i] + src_off, stride);
+            } else {
+                std::memset(dst + static_cast<size_t>(i) * stride, 0, stride);
+            }
+        }
+        exec_top_ifft_step(dst, q, shift, stride, step, true);
+    }
+
+    void ifft_serial_from_ptrs_xor_acc(uint8_t* acc,
+                                       uint8_t* tmp,
+                                       const uint8_t* const* src_ptrs,
+                                       size_t src_off,
+                                       uint32_t q,
+                                       uint32_t shift,
+                                       size_t stride,
+                                       uint32_t in_lim) const noexcept {
+        if (in_lim == 0u) return;
+        if (q == 0u) {
+            if (src_ptrs[0] != nullptr) {
+                xor_mem_avx2(acc, src_ptrs[0] + src_off, stride);
+            }
+            return;
+        }
+        const uint32_t size = uint32_t{1} << q;
+        uint32_t step = 1u;
+        bool use_f4 = false;
+        choose_step(q, step, use_f4);
+        if (q == step && !use_f4) {
+            exec_leaf_ifft_from_ptrs(acc, src_ptrs, src_off, q, shift, stride, in_lim, true);
+            return;
+        }
+        if (in_lim < size) {
+            const uint32_t half = size >> 1;
+            const uint32_t st = q - 1u;
+            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
+            if (in_lim <= half) {
+                ifft_serial_from_ptrs_rec(tmp, src_ptrs, src_off, q - 1u, shift, stride, in_lim);
+                for (uint32_t i = 0u; i < half; ++i) {
+                    gf256_r2_inv_zero_hi_xor_acc_gfni(acc + static_cast<size_t>(i) * stride,
+                                                      acc + static_cast<size_t>(i + half) * stride,
+                                                      tmp + static_cast<size_t>(i) * stride,
+                                                      tw, stride);
+                }
+                return;
+            }
+            ifft_serial_from_ptrs_rec(tmp, src_ptrs, src_off, q - 1u, shift, stride, half);
+            ifft_serial_from_ptrs_rec(tmp + static_cast<size_t>(half) * stride, src_ptrs + half,
+                                      src_off, q - 1u, shift + half, stride, in_lim - half);
+            for (uint32_t i = 0u; i < half; ++i) {
+                gf256_r2_inv_xor_acc_gfni(acc + static_cast<size_t>(i) * stride,
+                                          acc + static_cast<size_t>(i + half) * stride,
+                                          tmp + static_cast<size_t>(i) * stride,
+                                          tmp + static_cast<size_t>(i + half) * stride,
+                                          tw, stride);
+            }
+            return;
+        }
+        if (q > step && !use_f4) {
+            const uint32_t sub_q = q - step;
+            const uint32_t sub_sz = uint32_t{1} << sub_q;
+            const uint32_t branches = uint32_t{1} << step;
+            for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                ifft_serial_from_ptrs_rec(tmp + static_cast<size_t>(b_idx * sub_sz) * stride,
+                                          src_ptrs + b_idx * sub_sz, src_off, sub_q,
+                                          shift + b_idx * sub_sz, stride, sub_sz);
+            }
+            exec_top_ifft_step_xor_acc(acc, tmp, q, shift, stride, step);
+            return;
+        }
+        // Fallback only for explicit StageRadix::Radix4_DecoupledF4 top/leaf.
+        ifft_serial_from_ptrs_rec(tmp, src_ptrs, src_off, q, shift, stride, in_lim);
+        for (uint32_t i = 0u; i < size; ++i) {
+            xor_mem_avx2(acc + static_cast<size_t>(i) * stride,
+                         tmp + static_cast<size_t>(i) * stride, stride);
+        }
+    }
+
+    void fft_serial_to_ptrs_rec(uint8_t* const* dst_ptrs,
+                                size_t dst_off,
+                                uint8_t* slab,
+                                uint32_t q,
+                                uint32_t shift,
+                                size_t stride,
+                                uint32_t out_lim,
+                                bool nt_store) const noexcept {
+        if (out_lim == 0u) return;
+        if (q == 0u) {
+            if (dst_ptrs[0] != nullptr) {
+                if (nt_store) store_mem_nt_avx2(dst_ptrs[0] + dst_off, slab, stride);
+                else copy_mem_avx2(dst_ptrs[0] + dst_off, slab, stride);
+            }
+            return;
+        }
+        const uint32_t size = uint32_t{1} << q;
+        uint32_t step = 1u;
+        bool use_f4 = false;
+        choose_step(q, step, use_f4);
+        if (q == step && !use_f4) {
+            exec_leaf_fft_to_ptrs(dst_ptrs, dst_off, slab, q, shift, stride, out_lim, nt_store);
+            return;
+        }
+        if (out_lim < size) {
+            const uint32_t half = size >> 1;
+            const uint32_t st = q - 1u;
+            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
+            if (out_lim <= half) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    gf256_r2_fwd_lo_only_gfni(slab + static_cast<size_t>(i) * stride,
+                                              slab + static_cast<size_t>(i + half) * stride,
+                                              tw, stride);
+                }
+                fft_serial_to_ptrs_rec(dst_ptrs, dst_off, slab, q - 1u, shift, stride, out_lim,
+                                       nt_store);
+                return;
+            }
+            for (uint32_t i = 0u; i < half; ++i) {
+                gf256_r2_fwd_gfni(slab + static_cast<size_t>(i) * stride,
+                                  slab + static_cast<size_t>(i + half) * stride,
+                                  tw, stride, pf_bytes, unroll);
+            }
+            fft_serial_to_ptrs_rec(dst_ptrs, dst_off, slab, q - 1u, shift, stride, half, nt_store);
+            fft_serial_to_ptrs_rec(dst_ptrs + half, dst_off,
+                                   slab + static_cast<size_t>(half) * stride, q - 1u,
+                                   shift + half, stride, out_lim - half, nt_store);
+            return;
+        }
+        exec_top_fft_step(slab, q, shift, stride, step, use_f4);
+        if (q > step) {
+            const uint32_t sub_q = q - step;
+            const uint32_t sub_sz = uint32_t{1} << sub_q;
+            const uint32_t branches = uint32_t{1} << step;
+            for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                fft_serial_to_ptrs_rec(dst_ptrs + b_idx * sub_sz, dst_off,
+                                       slab + static_cast<size_t>(b_idx * sub_sz) * stride, sub_q,
+                                       shift + b_idx * sub_sz, stride, sub_sz, nt_store);
+            }
+            return;
+        }
+        // Fallback only for explicit StageRadix::Radix4_DecoupledF4 leaf.
+        for (uint32_t i = 0u; i < out_lim; ++i) {
+            if (dst_ptrs[i] != nullptr) {
+                const uint8_t* src_row = slab + static_cast<size_t>(i) * stride;
+                if (nt_store) store_mem_nt_avx2(dst_ptrs[i] + dst_off, src_row, stride);
+                else copy_mem_avx2(dst_ptrs[i] + dst_off, src_row, stride);
+            }
+        }
+    }
+
+    // ========================================================================
     // Cooperative Multi-Thread / Intra-CCD FFT & IFFT
     // ========================================================================
 
@@ -1387,7 +1840,7 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
-    // Out-of-place FFT reading immutable `src` into `dst` (fuses top R2 stage on 1T pruned pass).
+    // Out-of-place FFT reading immutable `src` into `dst` (fuses top stage on 1T pass).
     void fft_slab_from_src(uint8_t* dst,
                            const uint8_t* src,
                            uint32_t size,
@@ -1403,32 +1856,50 @@ struct Regime1GF256LCH::Impl {
             if (ts > 1u) barrier_sync_r1(bar);
             return;
         }
-        if ((ts <= 1u || !bar) && out_lim < size) {
+        if (ts <= 1u || !bar) {
             const uint32_t q = log2_pow2_u32(size);
-            const uint32_t half = size >> 1;
-            const uint32_t st = q - 1u;
-            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
-            if (out_lim <= half) {
-                for (uint32_t i = 0u; i < half; ++i) {
-                    gf256_r2_fwd_lo_only_oop_gfni(dst + static_cast<size_t>(i) * stride,
-                                                  src + static_cast<size_t>(i) * stride,
-                                                  src + static_cast<size_t>(i + half) * stride,
-                                                  tw, stride);
+            if (out_lim < size) {
+                const uint32_t half = size >> 1;
+                const uint32_t st = q - 1u;
+                const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
+                if (out_lim <= half) {
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        gf256_r2_fwd_lo_only_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                                      src + static_cast<size_t>(i) * stride,
+                                                      src + static_cast<size_t>(i + half) * stride,
+                                                      tw, stride);
+                    }
+                    fft_serial_rec(dst, q - 1u, shift, stride, out_lim);
+                    return;
                 }
-                fft_serial_rec(dst, q - 1u, shift, stride, out_lim);
+                for (uint32_t i = 0u; i < half; ++i) {
+                    gf256_r2_fwd_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                          dst + static_cast<size_t>(i + half) * stride,
+                                          src + static_cast<size_t>(i) * stride,
+                                          src + static_cast<size_t>(i + half) * stride,
+                                          tw, stride);
+                }
+                fft_serial_rec(dst, q - 1u, shift, stride, half);
+                fft_serial_rec(dst + static_cast<size_t>(half) * stride, q - 1u, shift + half, stride,
+                               out_lim - half);
                 return;
             }
-            for (uint32_t i = 0u; i < half; ++i) {
-                gf256_r2_fwd_oop_gfni(dst + static_cast<size_t>(i) * stride,
-                                      dst + static_cast<size_t>(i + half) * stride,
-                                      src + static_cast<size_t>(i) * stride,
-                                      src + static_cast<size_t>(i + half) * stride,
-                                      tw, stride);
+            uint32_t step = 1u;
+            bool use_f4 = false;
+            choose_step(q, step, use_f4);
+            if (!use_f4) {
+                exec_top_fft_step_oop(dst, src, q, shift, stride, step);
+                if (q > step) {
+                    const uint32_t sub_q = q - step;
+                    const uint32_t sub_sz = uint32_t{1} << sub_q;
+                    const uint32_t branches = uint32_t{1} << step;
+                    for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                        fft_serial_rec(dst + static_cast<size_t>(b_idx * sub_sz) * stride, sub_q,
+                                       shift + b_idx * sub_sz, stride, sub_sz);
+                    }
+                }
+                return;
             }
-            fft_serial_rec(dst, q - 1u, shift, stride, half);
-            fft_serial_rec(dst + static_cast<size_t>(half) * stride, q - 1u, shift + half, stride,
-                           out_lim - half);
-            return;
         }
         for (uint32_t i = lt; i < size; i += ts) {
             copy_mem_avx2(dst + static_cast<size_t>(i) * stride,
@@ -1436,6 +1907,276 @@ struct Regime1GF256LCH::Impl {
         }
         if (ts > 1u) barrier_sync_r1(bar);
         fft_slab(dst, size, shift, stride, out_lim, lt, ts, bar);
+    }
+
+    // Fused ingress IFFT: reads directly from src_ptrs[0..in_lim-1] (+ src_off) into dst slab (!has_gl8_conj).
+    void ifft_slab_from_ptrs(uint8_t* dst,
+                             const uint8_t* const* src_ptrs,
+                             size_t src_off,
+                             uint32_t size,
+                             uint32_t shift,
+                             size_t stride,
+                             uint32_t in_lim,
+                             uint32_t lt,
+                             uint32_t ts,
+                             SpinBarrier* bar) const noexcept {
+        if (size == 0u) return;
+        const uint32_t q = log2_pow2_u32(size);
+        if (ts <= 1u || !bar) {
+            ifft_serial_from_ptrs_rec(dst, src_ptrs, src_off, q, shift, stride, in_lim);
+            return;
+        }
+        if (in_lim == 0u) {
+            for (uint32_t i = lt; i < size; i += ts) {
+                std::memset(dst + static_cast<size_t>(i) * stride, 0, stride);
+            }
+            barrier_sync_r1(bar);
+            return;
+        }
+        const bool pow2_ts = (ts & (ts - 1u)) == 0u;
+        if (pow2_ts && size >= ts) {
+            const uint32_t p = log2_pow2_u32(ts);
+            const uint32_t sub_q = q - p;
+            const uint32_t sub_sz = size >> p;
+            const uint32_t my_off = lt * sub_sz;
+            if (my_off < in_lim) {
+                const uint32_t my_lim = std::min(sub_sz, in_lim - my_off);
+                ifft_serial_from_ptrs_rec(dst + static_cast<size_t>(my_off) * stride,
+                                          src_ptrs + my_off, src_off, sub_q, shift + my_off, stride,
+                                          my_lim);
+            }
+            barrier_sync_r1(bar);
+
+            if (in_lim < size) {
+                for (uint32_t st = sub_q; st < q; ++st) {
+                    par_stage_r2_ifft(dst, size, shift, st, stride, in_lim, lt, ts, bar);
+                }
+            } else {
+                uint32_t st = sub_q;
+                while (st < q) {
+                    const uint32_t rem = q - st;
+                    const StageRadix sr = stage_radices[st];
+                    if (rem >= 3u && sr == StageRadix::Radix8) {
+                        par_stage_r8(dst, size, shift, st, stride, false, lt, ts, bar);
+                        st += 3u;
+                    } else if (rem >= 2u && sr == StageRadix::Radix4_DecoupledF4) {
+                        if (f4_omega[st] != 0) {
+                            par_stage_r4(dst, size, shift, st, stride, false, true, lt, ts, bar);
+                            st += 2u;
+                        } else if (rem >= 3u && f4_omega[st + 1u] != 0) {
+                            par_stage_r2_ifft(dst, size, shift, st, stride, size, lt, ts, bar);
+                            st += 1u;
+                        } else {
+                            par_stage_r4(dst, size, shift, st, stride, false, false, lt, ts, bar);
+                            st += 2u;
+                        }
+                    } else if (rem >= 2u &&
+                               (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8)) {
+                        par_stage_r4(dst, size, shift, st, stride, false, false, lt, ts, bar);
+                        st += 2u;
+                    } else {
+                        par_stage_r2_ifft(dst, size, shift, st, stride, size, lt, ts, bar);
+                        st += 1u;
+                    }
+                }
+            }
+            return;
+        }
+        for (uint32_t i = lt; i < size; i += ts) {
+            if (i < in_lim && src_ptrs[i] != nullptr) {
+                copy_mem_avx2(dst + static_cast<size_t>(i) * stride, src_ptrs[i] + src_off, stride);
+            } else {
+                std::memset(dst + static_cast<size_t>(i) * stride, 0, stride);
+            }
+        }
+        barrier_sync_r1(bar);
+        ifft_slab(dst, size, shift, stride, in_lim, lt, ts, bar);
+    }
+
+    // Fused ingress + XOR-accumulate IFFT: acc ^= IFFT(src_ptrs[0..in_lim-1]) (!has_gl8_conj).
+    void ifft_slab_from_ptrs_xor_acc(uint8_t* acc,
+                                     uint8_t* tmp,
+                                     const uint8_t* const* src_ptrs,
+                                     size_t src_off,
+                                     uint32_t size,
+                                     uint32_t shift,
+                                     size_t stride,
+                                     uint32_t in_lim,
+                                     uint32_t lt,
+                                     uint32_t ts,
+                                     SpinBarrier* bar) const noexcept {
+        if (size == 0u || in_lim == 0u) return;
+        const uint32_t q = log2_pow2_u32(size);
+        if (ts <= 1u || !bar) {
+            ifft_serial_from_ptrs_xor_acc(acc, tmp, src_ptrs, src_off, q, shift, stride, in_lim);
+            return;
+        }
+        ifft_slab_from_ptrs(tmp, src_ptrs, src_off, size, shift, stride, in_lim, lt, ts, bar);
+        for (uint32_t i = lt; i < size; i += ts) {
+            xor_mem_avx2(acc + static_cast<size_t>(i) * stride,
+                         tmp + static_cast<size_t>(i) * stride, stride);
+        }
+        barrier_sync_r1(bar);
+    }
+
+    // Fused egress FFT: evaluates slab and writes final stage directly to non-null dst_ptrs (!has_gl8_conj).
+    void fft_slab_to_ptrs(uint8_t* const* dst_ptrs,
+                          size_t dst_off,
+                          uint8_t* slab,
+                          uint32_t size,
+                          uint32_t shift,
+                          size_t stride,
+                          uint32_t out_lim,
+                          bool nt_store,
+                          uint32_t lt,
+                          uint32_t ts,
+                          SpinBarrier* bar) const noexcept {
+        if (size == 0u || out_lim == 0u) return;
+        const uint32_t q = log2_pow2_u32(size);
+        if (ts <= 1u || !bar) {
+            fft_serial_to_ptrs_rec(dst_ptrs, dst_off, slab, q, shift, stride, out_lim, nt_store);
+            return;
+        }
+        const bool pow2_ts = (ts & (ts - 1u)) == 0u;
+        if (pow2_ts && size >= ts) {
+            const uint32_t p = log2_pow2_u32(ts);
+            const uint32_t sub_q = q - p;
+            const uint32_t sub_sz = size >> p;
+            if (out_lim < size) {
+                for (uint32_t s = 0u; s < p; ++s) {
+                    par_stage_r2_fft(slab, size, shift, q - 1u - s, stride, out_lim, lt, ts, bar);
+                }
+            } else {
+                uint32_t cur_q = q;
+                while (cur_q > sub_q) {
+                    const uint32_t rem = cur_q - sub_q;
+                    const StageRadix sr = stage_radices[cur_q - 1u];
+                    if (rem >= 3u && sr == StageRadix::Radix8) {
+                        par_stage_r8(slab, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
+                        cur_q -= 3u;
+                    } else if (rem >= 2u && sr == StageRadix::Radix4_DecoupledF4) {
+                        if (f4_omega[cur_q - 2u] != 0) {
+                            par_stage_r4(slab, size, shift, cur_q - 2u, stride, true, true, lt, ts, bar);
+                            cur_q -= 2u;
+                        } else if (rem >= 3u && f4_omega[cur_q - 3u] != 0) {
+                            par_stage_r2_fft(slab, size, shift, cur_q - 1u, stride, size, lt, ts, bar);
+                            cur_q -= 1u;
+                        } else {
+                            par_stage_r4(slab, size, shift, cur_q - 2u, stride, true, false, lt, ts, bar);
+                            cur_q -= 2u;
+                        }
+                    } else if (rem >= 2u &&
+                               (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8)) {
+                        par_stage_r4(slab, size, shift, cur_q - 2u, stride, true, false, lt, ts, bar);
+                        cur_q -= 2u;
+                    } else {
+                        par_stage_r2_fft(slab, size, shift, cur_q - 1u, stride, size, lt, ts, bar);
+                        cur_q -= 1u;
+                    }
+                }
+            }
+            const uint32_t my_off = lt * sub_sz;
+            if (my_off < out_lim) {
+                const uint32_t my_lim = std::min(sub_sz, out_lim - my_off);
+                fft_serial_to_ptrs_rec(dst_ptrs + my_off, dst_off,
+                                       slab + static_cast<size_t>(my_off) * stride, sub_q,
+                                       shift + my_off, stride, my_lim, nt_store);
+            }
+            barrier_sync_r1(bar);
+            return;
+        }
+        fft_slab(slab, size, shift, stride, out_lim, lt, ts, bar);
+        for (uint32_t i = lt; i < out_lim; i += ts) {
+            if (dst_ptrs[i] != nullptr) {
+                const uint8_t* src_row = slab + static_cast<size_t>(i) * stride;
+                if (nt_store) store_mem_nt_avx2(dst_ptrs[i] + dst_off, src_row, stride);
+                else copy_mem_avx2(dst_ptrs[i] + dst_off, src_row, stride);
+            }
+        }
+        barrier_sync_r1(bar);
+    }
+
+    // Fused out-of-place egress FFT keeping `src` immutable (!has_gl8_conj).
+    // For single-pass sizes (P <= 8), reads `src` directly into `dst_ptrs` without touching `scratch`!
+    void fft_slab_from_src_to_ptrs(uint8_t* const* dst_ptrs,
+                                   size_t dst_off,
+                                   uint8_t* scratch,
+                                   const uint8_t* src,
+                                   uint32_t size,
+                                   uint32_t shift,
+                                   size_t stride,
+                                   uint32_t out_lim,
+                                   bool nt_store,
+                                   uint32_t lt,
+                                   uint32_t ts,
+                                   SpinBarrier* bar) const noexcept {
+        if (size == 0u || out_lim == 0u) return;
+        if (size == 1u) {
+            if (lt == 0u && dst_ptrs[0] != nullptr) {
+                if (nt_store) store_mem_nt_avx2(dst_ptrs[0] + dst_off, src, stride);
+                else copy_mem_avx2(dst_ptrs[0] + dst_off, src, stride);
+            }
+            if (ts > 1u) barrier_sync_r1(bar);
+            return;
+        }
+        if (ts <= 1u || !bar) {
+            const uint32_t q = log2_pow2_u32(size);
+            uint32_t step = 1u;
+            bool use_f4 = false;
+            choose_step(q, step, use_f4);
+            if (q == step && !use_f4) {
+                exec_leaf_fft_to_ptrs(dst_ptrs, dst_off, src, q, shift, stride, out_lim, nt_store);
+                return;
+            }
+            if (out_lim < size) {
+                const uint32_t half = size >> 1;
+                const uint32_t st = q - 1u;
+                const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
+                if (out_lim <= half) {
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        gf256_r2_fwd_lo_only_oop_gfni(scratch + static_cast<size_t>(i) * stride,
+                                                      src + static_cast<size_t>(i) * stride,
+                                                      src + static_cast<size_t>(i + half) * stride,
+                                                      tw, stride);
+                    }
+                    fft_serial_to_ptrs_rec(dst_ptrs, dst_off, scratch, q - 1u, shift, stride,
+                                           out_lim, nt_store);
+                    return;
+                }
+                for (uint32_t i = 0u; i < half; ++i) {
+                    gf256_r2_fwd_oop_gfni(scratch + static_cast<size_t>(i) * stride,
+                                          scratch + static_cast<size_t>(i + half) * stride,
+                                          src + static_cast<size_t>(i) * stride,
+                                          src + static_cast<size_t>(i + half) * stride,
+                                          tw, stride);
+                }
+                fft_serial_to_ptrs_rec(dst_ptrs, dst_off, scratch, q - 1u, shift, stride, half,
+                                       nt_store);
+                fft_serial_to_ptrs_rec(dst_ptrs + half, dst_off,
+                                       scratch + static_cast<size_t>(half) * stride, q - 1u,
+                                       shift + half, stride, out_lim - half, nt_store);
+                return;
+            }
+            if (!use_f4) {
+                exec_top_fft_step_oop(scratch, src, q, shift, stride, step);
+                const uint32_t sub_q = q - step;
+                const uint32_t sub_sz = uint32_t{1} << sub_q;
+                const uint32_t branches = uint32_t{1} << step;
+                for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                    fft_serial_to_ptrs_rec(dst_ptrs + b_idx * sub_sz, dst_off,
+                                           scratch + static_cast<size_t>(b_idx * sub_sz) * stride,
+                                           sub_q, shift + b_idx * sub_sz, stride, sub_sz, nt_store);
+                }
+                return;
+            }
+        }
+        for (uint32_t i = lt; i < size; i += ts) {
+            copy_mem_avx2(scratch + static_cast<size_t>(i) * stride,
+                          src + static_cast<size_t>(i) * stride, stride);
+        }
+        if (ts > 1u) barrier_sync_r1(bar);
+        fft_slab_to_ptrs(dst_ptrs, dst_off, scratch, size, shift, stride, out_lim, nt_store, lt,
+                         ts, bar);
     }
 
     // ========================================================================
@@ -1885,6 +2626,14 @@ struct Regime1GF256LCH::Impl {
             }
             const uint32_t T = block;
             const uint32_t mapped_k = has_spillover ? bulk_k : K;
+            uint8_t* masked_out_ptrs[128] = {};
+            uint8_t* const* direct_out_ptrs = parity_shards;
+            if (!has_gl8_conj && !has_spillover && parity_write_mask != nullptr) {
+                for (uint32_t r = 0u; r < max_out; ++r) {
+                    masked_out_ptrs[r] = (parity_write_mask[r] != 0u) ? parity_shards[r] : nullptr;
+                }
+                direct_out_ptrs = masked_out_ptrs;
+            }
             return dispatch_tiles(
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -1896,25 +2645,36 @@ struct Regime1GF256LCH::Impl {
                     uint32_t shift = T;
                     while (pos < mapped_k) {
                         const uint32_t take = std::min(T, mapped_k - pos);
-                        uint8_t* dst_blk = acc_init ? tmp : acc;
-                        for (uint32_t i = lt; i < T; i += ts) {
-                            if (i < take) {
-                                load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
-                                                 data_shards[pos + i], off, len);
+                        if (!has_gl8_conj) {
+                            if (!acc_init) {
+                                ifft_slab_from_ptrs(acc, data_shards + pos, off, T, shift, len,
+                                                    take, lt, ts, bar);
+                                acc_init = true;
                             } else {
-                                std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
+                                ifft_slab_from_ptrs_xor_acc(acc, tmp, data_shards + pos, off, T,
+                                                            shift, len, take, lt, ts, bar);
                             }
-                        }
-                        if (ts > 1u) barrier_sync_r1(bar);
-                        ifft_slab(dst_blk, T, shift, len, take, lt, ts, bar);
-                        if (acc_init) {
+                        } else {
+                            uint8_t* dst_blk = acc_init ? tmp : acc;
                             for (uint32_t i = lt; i < T; i += ts) {
-                                xor_mem_avx2(acc + static_cast<size_t>(i) * len,
-                                             tmp + static_cast<size_t>(i) * len, len);
+                                if (i < take) {
+                                    load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
+                                                     data_shards[pos + i], off, len);
+                                } else {
+                                    std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
+                                }
                             }
                             if (ts > 1u) barrier_sync_r1(bar);
-                        } else {
-                            acc_init = true;
+                            ifft_slab(dst_blk, T, shift, len, take, lt, ts, bar);
+                            if (acc_init) {
+                                for (uint32_t i = lt; i < T; i += ts) {
+                                    xor_mem_avx2(acc + static_cast<size_t>(i) * len,
+                                                 tmp + static_cast<size_t>(i) * len, len);
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                            } else {
+                                acc_init = true;
+                            }
                         }
                         pos += take;
                         shift += T;
@@ -1926,6 +2686,11 @@ struct Regime1GF256LCH::Impl {
                         if (ts > 1u) barrier_sync_r1(bar);
                     }
                     if (!has_spillover) {
+                        if (!has_gl8_conj) {
+                            fft_slab_to_ptrs(direct_out_ptrs, off, acc, T, 0u, len, max_out,
+                                             use_nt_stores, lt, ts, bar);
+                            return;
+                        }
                         fft_slab(acc, T, 0u, len, max_out, lt, ts, bar);
                         for (uint32_t r = lt; r < max_out; r += ts) {
                             if (!parity_write_mask || parity_write_mask[r] != 0) {
@@ -2015,6 +2780,15 @@ struct Regime1GF256LCH::Impl {
             }
             if (last_active_p_done == UINT32_MAX && !any_spill_write) return CodecStatus::Ok;
 
+            uint8_t* masked_par_ptrs[256] = {};
+            uint8_t* const* direct_par_ptrs = parity_shards;
+            if (!has_gl8_conj && parity_write_mask != nullptr) {
+                for (uint32_t r = 0u; r < mapped_r; ++r) {
+                    masked_par_ptrs[r] = (parity_write_mask[r] != 0u) ? parity_shards[r] : nullptr;
+                }
+                direct_par_ptrs = masked_par_ptrs;
+            }
+
             return dispatch_tiles(
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -2022,16 +2796,21 @@ struct Regime1GF256LCH::Impl {
                     uint8_t* coeffs = slab;
                     uint8_t* ev = slab + static_cast<size_t>(P) * len;
                     if (!has_spillover) {
-                        for (uint32_t i = lt; i < P; i += ts) {
-                            if (i < K) {
-                                load_shard_slice(coeffs + static_cast<size_t>(i) * len,
-                                                 data_shards[i], off, len);
-                            } else {
-                                std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
+                        if (!has_gl8_conj) {
+                            ifft_slab_from_ptrs(coeffs, data_shards, off, P, 0u, len, K, lt, ts,
+                                                bar);
+                        } else {
+                            for (uint32_t i = lt; i < P; i += ts) {
+                                if (i < K) {
+                                    load_shard_slice(coeffs + static_cast<size_t>(i) * len,
+                                                     data_shards[i], off, len);
+                                } else {
+                                    std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
+                                }
                             }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                            ifft_slab(coeffs, P, 0u, len, K, lt, ts, bar);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
-                        ifft_slab(coeffs, P, 0u, len, K, lt, ts, bar);
                     } else {
                         for (uint32_t i = lt; i < K; i += ts) {
                             load_shard_slice(coeffs + static_cast<size_t>(i) * len,
@@ -2095,20 +2874,33 @@ struct Regime1GF256LCH::Impl {
                         }
                         if (blk_out > 0) {
                             const bool is_last = (p_done == last_active_p_done);
-                            uint8_t* ev_buf = is_last ? coeffs : ev;
-                            if (is_last) {
-                                fft_slab(coeffs, P, shift, len, blk_out, lt, ts, bar);
-                            } else {
-                                fft_slab_from_src(ev, coeffs, P, shift, len, blk_out, lt, ts, bar);
-                            }
-                            for (uint32_t i = lt; i < blk_out; i += ts) {
-                                if (!parity_write_mask || parity_write_mask[p_done + i] != 0) {
-                                    store_shard_slice(parity_shards[p_done + i],
-                                                      ev_buf + static_cast<size_t>(i) * len, off,
-                                                      len);
+                            if (!has_gl8_conj) {
+                                if (is_last) {
+                                    fft_slab_to_ptrs(direct_par_ptrs + p_done, off, coeffs, P,
+                                                     shift, len, blk_out, use_nt_stores, lt, ts,
+                                                     bar);
+                                } else {
+                                    fft_slab_from_src_to_ptrs(direct_par_ptrs + p_done, off, ev,
+                                                              coeffs, P, shift, len, blk_out,
+                                                              use_nt_stores, lt, ts, bar);
                                 }
+                            } else {
+                                uint8_t* ev_buf = is_last ? coeffs : ev;
+                                if (is_last) {
+                                    fft_slab(coeffs, P, shift, len, blk_out, lt, ts, bar);
+                                } else {
+                                    fft_slab_from_src(ev, coeffs, P, shift, len, blk_out, lt, ts,
+                                                      bar);
+                                }
+                                for (uint32_t i = lt; i < blk_out; i += ts) {
+                                    if (!parity_write_mask || parity_write_mask[p_done + i] != 0) {
+                                        store_shard_slice(parity_shards[p_done + i],
+                                                          ev_buf + static_cast<size_t>(i) * len,
+                                                          off, len);
+                                    }
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
                         }
                         p_done += take;
                         shift += P;
@@ -2453,6 +3245,25 @@ struct Regime1GF256LCH::Impl {
 
         const uint32_t clean_shift = clean_blk * P;
         const uint32_t clean_p_off = (clean_blk - 1u) * P;
+        uint8_t* b0_dst_ptrs[128] = {};
+        uint8_t* par_dst_ptrs[256] = {};
+        if (!has_gl8_conj) {
+            for (uint32_t j = 0u; j < std::min(K, b0_out_lim); ++j) {
+                if (erased_mask[j] != 0u) b0_dst_ptrs[j] = shards[j];
+            }
+            if (rec_all && has_spillover && b0_out_lim > K) {
+                for (uint32_t s = 0u; s < spill && (K + s) < b0_out_lim; ++s) {
+                    if (erased_mask[K + bulk_r + s] != 0u) {
+                        b0_dst_ptrs[K + s] = shards[K + bulk_r + s];
+                    }
+                }
+            }
+            if (last_dirty_blk > 0u) {
+                for (uint32_t r = 0u; r < mapped_bulk; ++r) {
+                    if (erased_mask[K + r] != 0u) par_dst_ptrs[r] = shards[K + r];
+                }
+            }
+        }
 
         return dispatch_tiles(
             shard_bytes, workspace, pool,
@@ -2461,36 +3272,52 @@ struct Regime1GF256LCH::Impl {
                 uint8_t* coeffs = slab;
                 uint8_t* ev = slab + static_cast<size_t>(P) * len;
 
-                for (uint32_t i = lt; i < P; i += ts) {
-                    load_shard_slice(coeffs + static_cast<size_t>(i) * len,
-                                     shards[K + clean_p_off + i], off, len);
+                if (!has_gl8_conj) {
+                    ifft_slab_from_ptrs(coeffs, shards + K + clean_p_off, off, P, clean_shift, len,
+                                        P, lt, ts, bar);
+                } else {
+                    for (uint32_t i = lt; i < P; i += ts) {
+                        load_shard_slice(coeffs + static_cast<size_t>(i) * len,
+                                         shards[K + clean_p_off + i], off, len);
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                    ifft_slab(coeffs, P, clean_shift, len, P, lt, ts, bar);
                 }
-                if (ts > 1u) barrier_sync_r1(bar);
-                ifft_slab(coeffs, P, clean_shift, len, P, lt, ts, bar);
 
                 if (b0_out_lim > 0u) {
                     const bool is_last = (last_dirty_blk == 0u);
-                    uint8_t* buf = is_last ? coeffs : ev;
-                    if (is_last) {
-                        fft_slab(coeffs, P, 0u, len, b0_out_lim, lt, ts, bar);
-                    } else {
-                        fft_slab_from_src(ev, coeffs, P, 0u, len, b0_out_lim, lt, ts, bar);
-                    }
-                    for (uint32_t j = lt; j < std::min(K, b0_out_lim); j += ts) {
-                        if (erased_mask[j] != 0u) {
-                            store_shard_slice(shards[j], buf + static_cast<size_t>(j) * len, off,
-                                              len);
+                    if (!has_gl8_conj) {
+                        if (is_last) {
+                            fft_slab_to_ptrs(b0_dst_ptrs, off, coeffs, P, 0u, len, b0_out_lim,
+                                             use_nt_stores, lt, ts, bar);
+                        } else {
+                            fft_slab_from_src_to_ptrs(b0_dst_ptrs, off, ev, coeffs, P, 0u, len,
+                                                      b0_out_lim, use_nt_stores, lt, ts, bar);
                         }
-                    }
-                    if (rec_all && has_spillover && b0_out_lim > K) {
-                        for (uint32_t s = lt; s < spill && (K + s) < b0_out_lim; s += ts) {
-                            if (erased_mask[K + bulk_r + s] != 0u) {
-                                store_shard_slice(shards[K + bulk_r + s],
-                                                  buf + static_cast<size_t>(K + s) * len, off, len);
+                    } else {
+                        uint8_t* buf = is_last ? coeffs : ev;
+                        if (is_last) {
+                            fft_slab(coeffs, P, 0u, len, b0_out_lim, lt, ts, bar);
+                        } else {
+                            fft_slab_from_src(ev, coeffs, P, 0u, len, b0_out_lim, lt, ts, bar);
+                        }
+                        for (uint32_t j = lt; j < std::min(K, b0_out_lim); j += ts) {
+                            if (erased_mask[j] != 0u) {
+                                store_shard_slice(shards[j], buf + static_cast<size_t>(j) * len,
+                                                  off, len);
                             }
                         }
+                        if (rec_all && has_spillover && b0_out_lim > K) {
+                            for (uint32_t s = lt; s < spill && (K + s) < b0_out_lim; s += ts) {
+                                if (erased_mask[K + bulk_r + s] != 0u) {
+                                    store_shard_slice(shards[K + bulk_r + s],
+                                                      buf + static_cast<size_t>(K + s) * len, off,
+                                                      len);
+                                }
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
                 }
 
                 if (last_dirty_blk > 0u) {
@@ -2505,19 +3332,31 @@ struct Regime1GF256LCH::Impl {
                         }
                         if (blk_out == 0u) continue;
                         const bool is_last = (blk == last_dirty_blk);
-                        uint8_t* buf = is_last ? coeffs : ev;
-                        if (is_last) {
-                            fft_slab(coeffs, P, blk * P, len, blk_out, lt, ts, bar);
-                        } else {
-                            fft_slab_from_src(ev, coeffs, P, blk * P, len, blk_out, lt, ts, bar);
-                        }
-                        for (uint32_t i = lt; i < blk_out; i += ts) {
-                            if (erased_mask[K + p_off + i] != 0u) {
-                                store_shard_slice(shards[K + p_off + i],
-                                                  buf + static_cast<size_t>(i) * len, off, len);
+                        if (!has_gl8_conj) {
+                            if (is_last) {
+                                fft_slab_to_ptrs(par_dst_ptrs + p_off, off, coeffs, P, blk * P, len,
+                                                 blk_out, use_nt_stores, lt, ts, bar);
+                            } else {
+                                fft_slab_from_src_to_ptrs(par_dst_ptrs + p_off, off, ev, coeffs, P,
+                                                          blk * P, len, blk_out, use_nt_stores, lt,
+                                                          ts, bar);
                             }
+                        } else {
+                            uint8_t* buf = is_last ? coeffs : ev;
+                            if (is_last) {
+                                fft_slab(coeffs, P, blk * P, len, blk_out, lt, ts, bar);
+                            } else {
+                                fft_slab_from_src(ev, coeffs, P, blk * P, len, blk_out, lt, ts,
+                                                  bar);
+                            }
+                            for (uint32_t i = lt; i < blk_out; i += ts) {
+                                if (erased_mask[K + p_off + i] != 0u) {
+                                    store_shard_slice(shards[K + p_off + i],
+                                                      buf + static_cast<size_t>(i) * len, off, len);
+                                }
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
                     }
                 }
             });
@@ -2716,6 +3555,19 @@ struct Regime1GF256LCH::Impl {
             }
         }
 
+        const uint8_t* bulk_in_ptrs[256] = {};
+        if (!has_gl8_conj) {
+            for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                const auto& bm = blocks[blk];
+                for (uint32_t i = 0u; i < bm.surv_in_lim; ++i) {
+                    const uint32_t coord = bm.off + i;
+                    if (erased_parent[coord] == 0u) {
+                        bulk_in_ptrs[coord] = shards[coord - T];
+                    }
+                }
+            }
+        }
+
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -2728,26 +3580,37 @@ struct Regime1GF256LCH::Impl {
                 for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                     const auto& bm = blocks[blk];
                     if (bm.surv_in_lim == 0u) continue;
-                    uint8_t* dst_blk = acc_init ? tmp : h_later;
-                    for (uint32_t i = lt; i < bm.surv_in_lim; i += ts) {
-                        const uint32_t coord = bm.off + i;
-                        if (erased_parent[coord] == 0u) {
-                            load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
-                                             shards[coord - T], off, len);
+                    if (!has_gl8_conj) {
+                        if (!acc_init) {
+                            ifft_slab_from_ptrs(h_later, bulk_in_ptrs + bm.off, off, T, bm.off, len,
+                                                bm.surv_in_lim, lt, ts, bar);
+                            acc_init = true;
                         } else {
-                            std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
+                            ifft_slab_from_ptrs_xor_acc(h_later, tmp, bulk_in_ptrs + bm.off, off, T,
+                                                        bm.off, len, bm.surv_in_lim, lt, ts, bar);
                         }
-                    }
-                    if (ts > 1u) barrier_sync_r1(bar);
-                    ifft_slab(dst_blk, T, bm.off, len, bm.surv_in_lim, lt, ts, bar);
-                    if (acc_init) {
-                        for (uint32_t i = lt; i < T; i += ts) {
-                            xor_mem_avx2(h_later + static_cast<size_t>(i) * len,
-                                         tmp + static_cast<size_t>(i) * len, len);
+                    } else {
+                        uint8_t* dst_blk = acc_init ? tmp : h_later;
+                        for (uint32_t i = lt; i < bm.surv_in_lim; i += ts) {
+                            const uint32_t coord = bm.off + i;
+                            if (erased_parent[coord] == 0u) {
+                                load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
+                                                 shards[coord - T], off, len);
+                            } else {
+                                std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
+                            }
                         }
                         if (ts > 1u) barrier_sync_r1(bar);
-                    } else {
-                        acc_init = true;
+                        ifft_slab(dst_blk, T, bm.off, len, bm.surv_in_lim, lt, ts, bar);
+                        if (acc_init) {
+                            for (uint32_t i = lt; i < T; i += ts) {
+                                xor_mem_avx2(h_later + static_cast<size_t>(i) * len,
+                                             tmp + static_cast<size_t>(i) * len, len);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        } else {
+                            acc_init = true;
+                        }
                     }
                 }
 
@@ -3016,6 +3879,12 @@ struct Regime1GF256LCH::Impl {
             }
         }
         const uint32_t b0_out_lim = (rec_all_par && has_spillover) ? P : blk0_data_out_lim;
+        uint8_t* dirty_par_ptrs[256] = {};
+        if (!has_gl8_conj && rec_all_par && last_dirty_par_blk > 0u) {
+            for (uint32_t r = 0u; r < mapped_bulk; ++r) {
+                if (erased_mask[K + r] != 0u) dirty_par_ptrs[r] = shards[K + r];
+            }
+        }
 
         return dispatch_tiles(
             shard_bytes, workspace, pool,
@@ -3129,6 +3998,16 @@ struct Regime1GF256LCH::Impl {
                             } else {
                                 fft_sparse_from_src(g, tmp, block_dim, pb.off, len, pitems,
                                                     pb.item_count, par_leaf);
+                            }
+                        } else if (!has_gl8_conj) {
+                            uint8_t* const* blk_dst = dirty_par_ptrs + (pb.off - P);
+                            if (is_last) {
+                                fft_slab_to_ptrs(blk_dst, off, tmp, P, pb.off, len,
+                                                 pb.erased_out_lim, use_nt_stores, lt, ts, bar);
+                            } else {
+                                fft_slab_from_src_to_ptrs(blk_dst, off, g, tmp, P, pb.off, len,
+                                                          pb.erased_out_lim, use_nt_stores, lt, ts,
+                                                          bar);
                             }
                         } else {
                             uint8_t* ev_buf = is_last ? tmp : g;

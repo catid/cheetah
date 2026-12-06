@@ -49,6 +49,112 @@ void gf256_r4_decoupled_f4_inv_prepared(uint8_t* p0, uint8_t* p1, uint8_t* p2, u
 void gf256_r8_fwd_gfni(uint8_t* base, size_t row_step, const uint8_t* tw7, size_t bytes) noexcept;
 void gf256_r8_inv_gfni(uint8_t* base, size_t row_step, const uint8_t* tw7, size_t bytes) noexcept;
 
+// Fused out-of-place / direct-pointer ingress, XOR-accumulate, and egress LCH kernels
+// (strictly 256-bit VEX AVX2 + GFNI, 0 EVEX, 0 inner-loop YMM spills; caller guards !has_gl8_conj).
+void gf256_r2_inv_from_ptrs_gfni(uint8_t* __restrict dst_x,
+                                 uint8_t* __restrict dst_y,
+                                 const uint8_t* __restrict src_x,
+                                 const uint8_t* __restrict src_y,
+                                 size_t src_off,
+                                 uint8_t tw,
+                                 size_t bytes) noexcept;
+void gf256_r2_inv_xor_acc_gfni(uint8_t* __restrict acc_x,
+                               uint8_t* __restrict acc_y,
+                               const uint8_t* __restrict src_x,
+                               const uint8_t* __restrict src_y,
+                               uint8_t tw,
+                               size_t bytes) noexcept;
+void gf256_r2_inv_zero_hi_xor_acc_gfni(uint8_t* __restrict acc_x,
+                                       uint8_t* __restrict acc_y,
+                                       const uint8_t* __restrict src_x,
+                                       uint8_t tw,
+                                       size_t bytes) noexcept;
+void gf256_r2_inv_from_ptrs_xor_acc_gfni(uint8_t* __restrict acc_x,
+                                         uint8_t* __restrict acc_y,
+                                         const uint8_t* __restrict src_x,
+                                         const uint8_t* __restrict src_y,
+                                         size_t src_off,
+                                         uint8_t tw,
+                                         size_t bytes) noexcept;
+void gf256_r2_fwd_to_ptrs_gfni(uint8_t* __restrict dst_x,
+                               uint8_t* __restrict dst_y,
+                               size_t dst_off,
+                               const uint8_t* __restrict src_x,
+                               const uint8_t* __restrict src_y,
+                               uint8_t tw,
+                               size_t bytes,
+                               bool nt_store) noexcept;
+
+void gf256_r4_cantor_inv_from_ptrs_gfni(uint8_t* __restrict dst_base,
+                                        size_t dst_row_step,
+                                        const uint8_t* const* __restrict src_ptrs,
+                                        size_t src_off,
+                                        uint8_t tw02,
+                                        uint8_t tw01,
+                                        uint8_t tw23,
+                                        size_t bytes) noexcept;
+void gf256_r4_cantor_inv_xor_acc_gfni(uint8_t* __restrict acc_base,
+                                      const uint8_t* __restrict src_base,
+                                      size_t row_step,
+                                      uint8_t tw02,
+                                      uint8_t tw01,
+                                      uint8_t tw23,
+                                      size_t bytes) noexcept;
+void gf256_r4_cantor_inv_from_ptrs_xor_acc_gfni(uint8_t* __restrict acc_base,
+                                                size_t acc_row_step,
+                                                const uint8_t* const* __restrict src_ptrs,
+                                                size_t src_off,
+                                                uint8_t tw02,
+                                                uint8_t tw01,
+                                                uint8_t tw23,
+                                                size_t bytes) noexcept;
+void gf256_r4_cantor_fwd_oop_gfni(uint8_t* __restrict dst_base,
+                                  const uint8_t* __restrict src_base,
+                                  size_t row_step,
+                                  uint8_t tw02,
+                                  uint8_t tw01,
+                                  uint8_t tw23,
+                                  size_t bytes) noexcept;
+void gf256_r4_cantor_fwd_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs,
+                                      size_t dst_off,
+                                      const uint8_t* __restrict src_base,
+                                      size_t src_row_step,
+                                      uint8_t tw02,
+                                      uint8_t tw01,
+                                      uint8_t tw23,
+                                      size_t bytes,
+                                      bool nt_store) noexcept;
+
+void gf256_r8_inv_from_ptrs_gfni(uint8_t* __restrict dst_base,
+                                 size_t dst_row_step,
+                                 const uint8_t* const* __restrict src_ptrs,
+                                 size_t src_off,
+                                 const uint8_t* __restrict tw7,
+                                 size_t bytes) noexcept;
+void gf256_r8_inv_xor_acc_gfni(uint8_t* __restrict acc_base,
+                               const uint8_t* __restrict src_base,
+                               size_t row_step,
+                               const uint8_t* __restrict tw7,
+                               size_t bytes) noexcept;
+void gf256_r8_inv_from_ptrs_xor_acc_gfni(uint8_t* __restrict acc_base,
+                                         size_t acc_row_step,
+                                         const uint8_t* const* __restrict src_ptrs,
+                                         size_t src_off,
+                                         const uint8_t* __restrict tw7,
+                                         size_t bytes) noexcept;
+void gf256_r8_fwd_oop_gfni(uint8_t* __restrict dst_base,
+                           const uint8_t* __restrict src_base,
+                           size_t row_step,
+                           const uint8_t* __restrict tw7,
+                           size_t bytes) noexcept;
+void gf256_r8_fwd_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs,
+                               size_t dst_off,
+                               const uint8_t* __restrict src_base,
+                               size_t src_row_step,
+                               const uint8_t* __restrict tw7,
+                               size_t bytes,
+                               bool nt_store) noexcept;
+
 void formal_deriv_cantor_range_avx2(uint8_t* slab, uint32_t n, size_t stride, size_t col_begin, size_t col_end) noexcept;
 void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;
 void formal_deriv_general_row_gfni(uint8_t* slab, uint32_t r, uint32_t n, size_t stride, size_t col_begin, size_t col_end, const uint8_t* deriv_scale) noexcept;
