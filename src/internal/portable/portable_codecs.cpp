@@ -22,6 +22,7 @@
 #include "fafft/gf256.hpp"
 #include "fafft/gf65536_tower.hpp"
 #include "fafft/regime2a_frobenius_ars.hpp"
+#include "regime2b/regime2b_tower_lch32.hpp"
 
 namespace fafft::portable {
 
@@ -2225,6 +2226,9 @@ std::unique_ptr<IErasureCodec> make_portable_codec(const ScheduleConfig& sc,
         case CodecFamily::Regime1_LCH_GF256:
             return std::make_unique<PortableLCHGF256>(sc, kt);
         case CodecFamily::Regime2B_TowerLCH:
+            if (sc.N > 65536u || sc.symbol_bits == 32u) {
+                return std::make_unique<Regime2BTowerLCH32>(sc, kt->r2b32);
+            }
             return std::make_unique<PortableTowerLCH>(sc, kt);
         case CodecFamily::Regime2A_FrobeniusARS:
         case CodecFamily::Regime2A_FrobeniusDeg4:

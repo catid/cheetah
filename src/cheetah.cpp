@@ -32,11 +32,13 @@
 #include "optimal_rs_dispatch.hpp"
 #include "portable/portable_factory.hpp"
 #include "regime2a/r2a_kernel_table.hpp"
+#include "regime2b/regime2b_tower_lch32.hpp"
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 #include "fafft/regime0_direct.hpp"
 #include "fafft/regime1_gf256_lch.hpp"
 #include "fafft/regime2b_tower_lch.hpp"
+#include "regime2b/regime2b32_kernels_gfni.hpp"
 #endif
 
 namespace cheetah_internal {
@@ -440,6 +442,9 @@ CheetahResult build_plan_internal(uint32_t K,
     if (opts.engine == CHEETAH_ENGINE_GF256_LCH && N > 256u) {
         return CHEETAH_UNSUPPORTED;
     }
+    if (opts.engine == CHEETAH_ENGINE_DIRECT && N > 65536u) {
+        return CHEETAH_UNSUPPORTED;
+    }
     if (opts.engine == CHEETAH_ENGINE_FAFFT ||
         opts.engine == CHEETAH_ENGINE_FAFFT_DIRECT ||
         opts.engine == CHEETAH_ENGINE_FAFFT_DEG4) {
@@ -483,7 +488,44 @@ CheetahResult build_plan_internal(uint32_t K,
     PinningPolicy pinning = PinningPolicy::PhysicalPackedByCcd;
     uint8_t variant_tag = 0u;
 
-    if (opts.engine == CHEETAH_ENGINE_AUTO) {
+    if (N > 65536u) {
+        // Large-N (65,537 .. 4,194,304) short-circuit BEFORE select_native_dispatch:
+        // preserves 100% untouched N <= 65,536 dispatch and wire formats.
+        const uint32_t eff_threads =
+            (opts.num_threads == 0u)
+                ? std::min<uint32_t>(hw_cpus, 64u)
+                : std::min<uint32_t>(opts.num_threads, hw_cpus);
+        const uint32_t cb128 = (safe_hint <= 128u)
+                                   ? 128u
+                                   : static_cast<uint32_t>(
+                                         std::min<size_t>(size_t{4096u}, safe_hint & ~size_t(127u)));
+        pinning = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores))
+                      ? PinningPolicy::SmtPackedByCcd
+                      : PinningPolicy::PhysicalSpreadAcrossCcds;
+
+        if (opts.engine == CHEETAH_ENGINE_AUTO || opts.engine == CHEETAH_ENGINE_TOWER_LCH) {
+            sc = make_regime2b32_config(N, K, eff_threads, cb128);
+            sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
+        } else if (opts.engine == CHEETAH_ENGINE_FAFFT || opts.engine == CHEETAH_ENGINE_FAFFT_DEG4) {
+            sc.family = CodecFamily::Regime2A_FrobeniusDeg4;
+            sc.N = N;
+            sc.K = K;
+            sc.M = R;
+            sc.symbol_bits = 32u;
+            sc.chunk_bytes = cb128;
+            sc.num_threads = eff_threads;
+            sc.parallel_strategy = (eff_threads <= 1u) ? ParallelStrategy::SingleThread
+                                                       : ParallelStrategy::ShardChunkParallel;
+            sc.use_planar_layout = true;
+            sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
+            sc.basis.field_bits = 32u;
+            sc.basis.frobenius_degree = 4u;
+            sc.basis.tower_alpha = kDefaultTowerAlpha;
+            variant_tag = kRegime2AVariant4C_Rem;
+        } else {
+            return CHEETAH_UNSUPPORTED;
+        }
+    } else if (opts.engine == CHEETAH_ENGINE_AUTO) {
         const dispatch::DispatchSelection sel =
             select_native_dispatch(N, K, safe_hint, dispatch_tcap);
         sc = sel.schedule;
@@ -640,8 +682,13 @@ CheetahResult build_plan_internal(uint32_t K,
             variant_tag = kRegime2AVariant3B_Rem;
         }
     } else if (sc.family == CodecFamily::Regime2A_FrobeniusDeg4) {
-        if (variant_tag != kRegime2AVariant4B_Rem &&
-            variant_tag != kRegime2AVariant4B_Eval) {
+        if (N > 65536u) {
+            if (variant_tag != kRegime2AVariant4C_Rem &&
+                variant_tag != kRegime2AVariant4C_Eval) {
+                variant_tag = kRegime2AVariant4C_Rem;
+            }
+        } else if (variant_tag != kRegime2AVariant4B_Rem &&
+                   variant_tag != kRegime2AVariant4B_Eval) {
             variant_tag = kRegime2AVariant4B_Rem;
         }
     }
@@ -667,7 +714,12 @@ CheetahResult build_plan_internal(uint32_t K,
                     break;
 
                 case CodecFamily::Regime2B_TowerLCH:
-                    plan->codec = make_regime2b_codec(sc);
+                    if (N > 65536u || sc.symbol_bits == 32u) {
+                        plan->codec = std::make_unique<Regime2BTowerLCH32>(
+                            sc, &r2b32::r2b32_kernels_avx2_gfni());
+                    } else {
+                        plan->codec = make_regime2b_codec(sc);
+                    }
                     break;
 
                 case CodecFamily::Regime2A_FrobeniusARS:

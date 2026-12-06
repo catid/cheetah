@@ -24,6 +24,8 @@ namespace fafft {
 //   variant_tag == 3 : Variant 3B  (FAFFT_PureGF8_Eval, N <= 32,896, 2B symbols)
 //   variant_tag == 4 : Variant 4B  (Deg4_Rem,  N <= 65,536, 4B symbols)
 //   variant_tag == 5 : Variant 4B  (Deg4_Eval, N <= 65,536, 4B symbols)
+//   variant_tag == 6 : Variant 4C  (Deg4_4M_Rem,  N <= 4,194,304, 4B symbols)
+//   variant_tag == 7 : Variant 4C  (Deg4_4M_Eval, N <= 4,194,304, 4B symbols)
 // ============================================================================
 
 inline constexpr uint8_t kRegime2AVariant3A_Direct = 1;
@@ -31,6 +33,8 @@ inline constexpr uint8_t kRegime2AVariant3B_Rem = 2;
 inline constexpr uint8_t kRegime2AVariant3B_Eval = 3;
 inline constexpr uint8_t kRegime2AVariant4B_Rem = 4;
 inline constexpr uint8_t kRegime2AVariant4B_Eval = 5;
+inline constexpr uint8_t kRegime2AVariant4C_Rem = 6;
+inline constexpr uint8_t kRegime2AVariant4C_Eval = 7;
 
 namespace r2a {
 struct R2AKernelTable;
@@ -236,6 +240,71 @@ public:
     uint32_t num_a2_blocks() const noexcept;
     Regime2ARateProfile active_profile() const noexcept;
     const std::vector<uint32_t>& eval_points_gf32() const noexcept;
+
+private:
+    struct Impl;
+    ScheduleConfig cfg_{};
+    std::unique_ptr<Impl> impl_;
+};
+
+// ============================================================================
+// 4. Variant 4C: Extended Degree-4 GF(2^32)/GF(2^8) Pure-GF(2^8) FAFFT
+//    (N = 2..4,194,304 = 2^22, 4-byte symbols)
+//    - variant_tag = 6 (Deg4_4M Remainder-Encoded MDS, 0 leaf muls)
+//    - variant_tag = 7 (Deg4_4M Point-Evaluated GF(2^32))
+//    - 255 nonzero a_2 cosets (N <= 4,177,920) + a_2 = 0 Multiplicity-2 Hasse
+//      extension (up to 16,384 Hasse shards, N <= 4,194,304)
+//    - Pruned coset-factored pure-GF(2^8) binary subproduct-tree locator
+// ============================================================================
+class Regime2AVariant4CCodec final : public IErasureCodec {
+public:
+    explicit Regime2AVariant4CCodec(const ScheduleConfig& sc,
+                                    bool point_evaluated = false,
+                                    Regime2AOptions opts = {});
+    ~Regime2AVariant4CCodec() override;
+
+    const char* name() const noexcept override;
+    CodecFamily family() const noexcept override { return CodecFamily::Regime2A_FrobeniusDeg4; }
+    const ScheduleConfig& config() const noexcept override { return cfg_; }
+    size_t min_shard_alignment() const noexcept override { return 64; }
+    size_t shard_size_granularity() const noexcept override { return 64; }
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override;
+
+    CodecStatus encode(const uint8_t* const* data_shards,
+                       uint8_t* const* parity_shards,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr) const override;
+
+    CodecStatus decode(uint8_t* const* shards,
+                       const uint8_t* erased_mask,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr,
+                       DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    struct DecodePlan {
+        struct Data;
+        std::shared_ptr<const Data> data;
+        explicit operator bool() const noexcept { return data != nullptr; }
+    };
+
+    DecodePlan create_decode_plan(const uint8_t* erased_mask) const;
+
+    CodecStatus decode_with_plan(const DecodePlan& plan,
+                                 uint8_t* const* shards,
+                                 const uint8_t* erased_mask,
+                                 size_t shard_bytes,
+                                 CodecWorkspace& workspace,
+                                 PinnedThreadPool* pool = nullptr,
+                                 DecodeMode mode = DecodeMode::RecoverAllErased) const;
+
+    bool is_point_evaluated() const noexcept;
+    uint8_t alpha() const noexcept;
+    uint16_t beta() const noexcept;
+    uint32_t num_a2_blocks() const noexcept;
+    uint32_t num_hasse_points() const noexcept;
+    Regime2ARateProfile active_profile() const noexcept;
 
 private:
     struct Impl;

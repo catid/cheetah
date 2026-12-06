@@ -21,7 +21,14 @@ std::unique_ptr<IErasureCodec> make_regime2a_codec_with_kernels(
             return std::make_unique<Regime2AVariant4BCodec>(sc, false, opts);
         case kRegime2AVariant4B_Eval:
             return std::make_unique<Regime2AVariant4BCodec>(sc, true, opts);
+        case kRegime2AVariant4C_Rem:
+            return std::make_unique<Regime2AVariant4CCodec>(sc, false, opts);
+        case kRegime2AVariant4C_Eval:
+            return std::make_unique<Regime2AVariant4CCodec>(sc, true, opts);
         default:
+            if (sc.N > 65536u) {
+                return std::make_unique<Regime2AVariant4CCodec>(sc, false, opts);
+            }
             if (sc.family == CodecFamily::Regime2A_FrobeniusDeg4 || sc.symbol_bits == 32u || sc.N > 32896u) {
                 return std::make_unique<Regime2AVariant4BCodec>(sc, false, opts);
             }

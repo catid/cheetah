@@ -34,13 +34,14 @@
 
     Features:
       - Exact MDS erasure recovery for 1 <= original_count,
-        original_count + recovery_count <= 65,536 shards.
+        original_count + recovery_count <= 4,194,304 shards.
       - Unified engine suite combining:
-          * Direct Cauchy Matrix / RAID-5 / RAID-6 fastpaths (small N or low parity)
+          * Direct Cauchy Matrix / RAID-5 / RAID-6 fastpaths (small N or low parity, N <= 65,536)
           * Native GF(2^8) Pruned LCH-AFFT (N <= 256)
           * Subfield-Collapsed Quadratic Tower LCH over GF(2^16) (N <= 65,536)
+            and Double-Subfield-Collapsed PhiLCH32 over GF(2^32) (N <= 4,194,304)
           * Frobenius-Folded Additive FFT (FAFFT + LCH) over GF(2^16)/GF(2^8)
-            and Degree-4 GF(2^32)/GF(2^8) (N <= 65,536)
+            and Degree-4 GF(2^32)/GF(2^8) (Variant 4B N <= 65,536; Variant 4C N <= 4,194,304)
       - Runtime CPU feature detection with bit-exact cross-ISA wire format:
           * x86-64 AVX2 + GFNI, x86-64 AVX2 (no GFNI), x86-64 SSSE3,
             ARM64/ARM32 NEON (Raspberry Pi, Apple Silicon, Graviton),
@@ -90,7 +91,7 @@ extern "C" {
 #define CHEETAH_VERSION_PATCH 0u
 #define CHEETAH_API_VERSION   1u
 
-#define CHEETAH_MAX_SHARDS    65536u
+#define CHEETAH_MAX_SHARDS    4194304u
 #define CHEETAH_ALIGNMENT     64u
 #define CHEETAH_GRANULARITY   64u
 
@@ -99,7 +100,7 @@ typedef enum CheetahResult {
     CHEETAH_SUCCESS              =  0,
     CHEETAH_NEED_MORE_DATA       = -1, /* More than recovery_count shards are missing. */
     CHEETAH_INVALID_ARGUMENT     = -2, /* NULL pointer or invalid option value. */
-    CHEETAH_INVALID_COUNTS       = -3, /* original_count == 0 or original + recovery > 65536. */
+    CHEETAH_INVALID_COUNTS       = -3, /* original_count == 0 or original + recovery > 4194304. */
     CHEETAH_INVALID_SIZE         = -4, /* buffer_bytes == 0 or not a multiple of 64. */
     CHEETAH_BAD_ALIGNMENT        = -5, /* Shard or workspace pointer not 64-byte aligned. */
     CHEETAH_WORKSPACE_TOO_SMALL  = -6, /* Caller workspace smaller than required bytes. */
@@ -119,12 +120,12 @@ typedef enum CheetahResult {
    or pass identical explicit (hint_buffer_bytes, num_threads >= 1). */
 typedef enum CheetahEngine {
     CHEETAH_ENGINE_AUTO         = 0, /* Auto-tuned for (K, R, hint_buffer_bytes, 1T vs MT). */
-    CHEETAH_ENGINE_DIRECT       = 1, /* Direct Cauchy matrix / RAID-5 / RAID-6 fastpaths. */
+    CHEETAH_ENGINE_DIRECT       = 1, /* Direct Cauchy matrix / RAID-5 / RAID-6 fastpaths (N <= 65536). */
     CHEETAH_ENGINE_GF256_LCH    = 2, /* Native GF(2^8) pruned LCH-AFFT (N <= 256). */
-    CHEETAH_ENGINE_TOWER_LCH    = 3, /* GF(2^16) Subfield-Collapsed Quadratic Tower LCH (N <= 65536). */
-    CHEETAH_ENGINE_FAFFT        = 4, /* Pure-GF(2^8) FAFFT+LCH (3B for N <= 32896; Deg-4 for N <= 65536). */
+    CHEETAH_ENGINE_TOWER_LCH    = 3, /* Tower LCH: GF(2^16) (N <= 65536) / PhiLCH32 GF(2^32) (N <= 4194304). */
+    CHEETAH_ENGINE_FAFFT        = 4, /* Pure-GF(2^8) FAFFT+LCH (3B <= 32896; 4B <= 65536; 4C <= 4194304). */
     CHEETAH_ENGINE_FAFFT_DIRECT = 5, /* Direct Frobenius-Folded FAFFT (Variant 3A, N <= 32896). */
-    CHEETAH_ENGINE_FAFFT_DEG4   = 6  /* Degree-4 GF(2^32)/GF(2^8) FAFFT (Variant 4B, N <= 65536). */
+    CHEETAH_ENGINE_FAFFT_DEG4   = 6  /* Degree-4 GF(2^32)/GF(2^8) FAFFT (4B <= 65536; 4C <= 4194304). */
 } CheetahEngine;
 
 /* Hardware SIMD backend selection (all ISAs share a 100% bit-exact wire format). */

@@ -11,6 +11,7 @@
 
 #include "fafft/gf65536_tower.hpp"
 #include "regime2a/r2a_kernel_table.hpp"
+#include "regime2b/r2b32_kernel_table.hpp"
 
 namespace fafft::portable {
 
@@ -50,8 +51,11 @@ struct PortableKernelTable {
     void (*tower_r2_inv_zero_hi_planar)(uint8_t* __restrict x, uint8_t* __restrict y,
                                         const TowerTwiddle& tw, size_t bytes) noexcept;
 
-    // Full Regime 2A (FAFFT Variants 3A / 3B / 4B) kernel table for this ISA
+    // Full Regime 2A (FAFFT Variants 3A / 3B / 4B / 4C) kernel table for this ISA
     const fafft::r2a::R2AKernelTable* r2a;
+
+    // Full PhiLCH32 (Regime 2B GF(2^32) up to 4M shards) kernel table for this ISA
+    const fafft::r2b32::R2B32KernelTable* r2b32;
 };
 
 const PortableKernelTable& get_portable_kernels_scalar() noexcept;

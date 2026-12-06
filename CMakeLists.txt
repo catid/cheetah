@@ -91,7 +91,9 @@ set(CHEETAH_BASELINE_SOURCES
     src/internal/regime2a/variant3a_codec.cpp
     src/internal/regime2a/variant3b_codec.cpp
     src/internal/regime2a/variant4b_codec.cpp
+    src/internal/regime2a/variant4c_codec.cpp
     src/internal/regime2a/regime2a_factory.cpp
+    src/internal/regime2b/regime2b_tower_lch32.cpp
     src/internal/portable/portable_codecs.cpp
     src/internal/portable/kernels_scalar.cpp
 )
@@ -115,6 +117,7 @@ if(CHEETAH_ARCH_X86_64)
         src/internal/regime1/regime1_kernels_gfni.cpp
         src/internal/regime2a/gf8_lch_kernels.cpp
         src/internal/regime2b/regime2b_kernels_gfni.cpp
+        src/internal/regime2b/regime2b32_kernels_gfni.cpp
     )
     set(CHEETAH_AVX2_LEAF_SOURCES
         src/internal/portable/kernels_avx2.cpp

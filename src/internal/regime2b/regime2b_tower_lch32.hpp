@@ -1,0 +1,88 @@
+#pragma once
+
+// PhiLCH32: Double-Subfield-Collapsed GF(2^32) Tower-LCH Erasure Codec
+//   - Capacity up to N = 4,194,304 (2^22) shards
+//   - Iterated quadratic tower GF(2^8) < GF(2^16) < GF(2^32) (alpha=0x20, beta=0x2000)
+//   - Double Subfield Collapse: top 8 stages pure GF(2^8), middle 8 stages pure GF(2^16),
+//     bottom <= 6 L1d-resident stages pre-folded Karatsuba GF(2^32) + per-block dynamic collapse
+//   - Universal F_4-Endomorphism Radix-4 + Subfield Radix-8
+//   - ZERO MidRateFull: HighRate & Dual LowRate + Spillover Block-0 Interpolation
+//     (static Cauchy matrix gated by max(R,K)*d <= 131,072 or static-locator mini-LCH <= 8 MiB)
+//   - Zero-log-table Monic LCH Subproduct Tree + pure-XOR Formal Derivative + Montgomery Batch Inv
+//   - Closed-form 1-pass streaming Barycentric fastpath (1 <= E_d <= 4, zero-spillover)
+//   - Single-Block Coset Parity fastpath (HighRate, R == T, 0 parity losses, 1 dirty block)
+//   - Baseline-ISA orchestrator accepting R2B32KernelTable* -> 100% bit-exact across all 5 CPU ISAs
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+#include "fafft/codec_api.hpp"
+#include "fafft/gf65536_tower.hpp"
+#include "regime2b/r2b32_kernel_table.hpp"
+
+namespace fafft {
+
+enum class PhiLCH32Profile : uint8_t {
+    HighRate = 1,
+    LowRate = 2,
+};
+
+enum class PhiLCH32SpilloverMode : uint8_t {
+    None = 0,
+    Cauchy = 1,
+    MiniLCH = 2,
+};
+
+ScheduleConfig make_regime2b32_config(uint32_t N,
+                                      uint32_t K,
+                                      uint32_t num_threads = 1u,
+                                      uint32_t chunk_bytes = 4096u) noexcept;
+
+class Regime2BTowerLCH32 final : public IErasureCodec {
+public:
+    explicit Regime2BTowerLCH32(const ScheduleConfig& config,
+                                const r2b32::R2B32KernelTable* kernels,
+                                bool allow_parent_bump = true,
+                                uint32_t max_capacity = 4194304u);
+    ~Regime2BTowerLCH32() override;
+
+    Regime2BTowerLCH32(const Regime2BTowerLCH32&) = delete;
+    Regime2BTowerLCH32& operator=(const Regime2BTowerLCH32&) = delete;
+
+    const char* name() const noexcept override { return "Regime2B_PhiLCH32_GF2p32"; }
+    CodecFamily family() const noexcept override { return CodecFamily::Regime2B_TowerLCH; }
+    const ScheduleConfig& config() const noexcept override { return cfg_; }
+    size_t min_shard_alignment() const noexcept override { return 64u; }
+    size_t shard_size_granularity() const noexcept override { return 64u; }
+
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override;
+
+    CodecStatus encode(const uint8_t* const* data_shards,
+                       uint8_t* const* parity_shards,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr) const override;
+
+    CodecStatus decode(uint8_t* const* shards,
+                       const uint8_t* erased_mask,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr,
+                       DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    // Diagnostic / oracle-alignment accessors
+    PhiLCH32Profile profile() const noexcept;
+    PhiLCH32SpilloverMode spillover_mode() const noexcept;
+    bool has_spillover() const noexcept;
+    uint32_t parent_size() const noexcept;
+    uint32_t block_size() const noexcept;
+    uint32_t eval_point(uint32_t user_slot) const noexcept;
+
+private:
+    struct Impl;
+    ScheduleConfig cfg_{};
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace fafft

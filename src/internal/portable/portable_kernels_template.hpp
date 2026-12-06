@@ -17,12 +17,16 @@
 namespace {
 
 using fafft::TowerTwiddle;
+using fafft::Tower32Twiddle;
 using fafft::TwiddleKind;
+using fafft::Twiddle32Kind;
 using fafft::portable::PortableKernelTable;
 using fafft::r2a::FwhtGF16Table;
 using fafft::r2a::LchGF8Context;
 using fafft::r2a::LchKernelOpts;
 using fafft::r2a::R2AKernelTable;
+using fafft::r2b32::R2B32DecoupledF4;
+using fafft::r2b32::R2B32KernelTable;
 
 // Strictly private GF(2^8) & GF(2^16) scalar arithmetic (zero external COMDAT calls!).
 inline uint8_t pk_gf256_mul(uint8_t a, uint8_t b) noexcept {
@@ -1264,6 +1268,567 @@ struct PortableKernelImpl {
         &Ops::sfence,
     };
 
+    // ========================================================================
+    // Part 3: Complete PhiLCH32 (Regime 2B GF(2^32)) R2B32KernelTable
+    // ========================================================================
+
+    static void r2b32_copy_mem(uint8_t* __restrict dst,
+                               const uint8_t* __restrict src,
+                               size_t bytes) noexcept {
+        if (dst != src && bytes > 0u) std::memcpy(dst, src, bytes);
+    }
+
+    static void r2b32_sub_r8_fwd(uint8_t* base, size_t row_step,
+                                 const uint8_t* tw7, size_t bytes) noexcept {
+        uint8_t* p[8];
+        for (int i = 0; i < 8; ++i) p[i] = base + static_cast<size_t>(i) * row_step;
+        for (int i = 0; i < 4; ++i) Ops::gf8_r2_fwd(p[i], p[i + 4], bytes, tw7[0]);
+        Ops::gf8_r2_fwd(p[0], p[2], bytes, tw7[1]);
+        Ops::gf8_r2_fwd(p[1], p[3], bytes, tw7[1]);
+        Ops::gf8_r2_fwd(p[4], p[6], bytes, tw7[2]);
+        Ops::gf8_r2_fwd(p[5], p[7], bytes, tw7[2]);
+        Ops::gf8_r2_fwd(p[0], p[1], bytes, tw7[3]);
+        Ops::gf8_r2_fwd(p[2], p[3], bytes, tw7[4]);
+        Ops::gf8_r2_fwd(p[4], p[5], bytes, tw7[5]);
+        Ops::gf8_r2_fwd(p[6], p[7], bytes, tw7[6]);
+    }
+
+    static void r2b32_sub_r8_inv(uint8_t* base, size_t row_step,
+                                 const uint8_t* tw7, size_t bytes) noexcept {
+        uint8_t* p[8];
+        for (int i = 0; i < 8; ++i) p[i] = base + static_cast<size_t>(i) * row_step;
+        Ops::gf8_r2_inv(p[0], p[1], bytes, tw7[3]);
+        Ops::gf8_r2_inv(p[2], p[3], bytes, tw7[4]);
+        Ops::gf8_r2_inv(p[4], p[5], bytes, tw7[5]);
+        Ops::gf8_r2_inv(p[6], p[7], bytes, tw7[6]);
+        Ops::gf8_r2_inv(p[0], p[2], bytes, tw7[1]);
+        Ops::gf8_r2_inv(p[1], p[3], bytes, tw7[1]);
+        Ops::gf8_r2_inv(p[4], p[6], bytes, tw7[2]);
+        Ops::gf8_r2_inv(p[5], p[7], bytes, tw7[2]);
+        for (int i = 0; i < 4; ++i) Ops::gf8_r2_inv(p[i], p[i + 4], bytes, tw7[0]);
+    }
+
+    static void r2b32_sub_r8_fwd_oop(uint8_t* dst_base, const uint8_t* src_base,
+                                     size_t row_step, const uint8_t* tw7, size_t bytes) noexcept {
+        for (size_t i = 0; i < 8u; ++i) {
+            std::memcpy(dst_base + i * row_step, src_base + i * row_step, bytes);
+        }
+        r2b32_sub_r8_fwd(dst_base, row_step, tw7, bytes);
+    }
+
+    CHEETAH_NOINLINE static void r2b32_sub_r8_inv_xor_acc_128(
+        uint8_t* acc_base, const uint8_t* tmp_base,
+        size_t row_step, size_t pos, const uint8_t* tw7) noexcept {
+        alignas(64) uint8_t buf[8 * 128];
+        for (size_t i = 0; i < 8u; ++i) {
+            std::memcpy(buf + i * 128u, tmp_base + i * row_step + pos, 128u);
+        }
+        r2b32_sub_r8_inv(buf, 128u, tw7, 128u);
+        for (size_t i = 0; i < 8u; ++i) {
+            Ops::xor_buf(acc_base + i * row_step + pos, buf + i * 128u, 128u);
+        }
+    }
+
+    static void r2b32_sub_r8_inv_xor_acc(uint8_t* acc_base, const uint8_t* tmp_base,
+                                         size_t row_step, const uint8_t* tw7, size_t bytes) noexcept {
+        for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
+            r2b32_sub_r8_inv_xor_acc_128(acc_base, tmp_base, row_step, pos, tw7);
+        }
+    }
+
+    static void r2b32_sub_r4_fwd(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
+                                 uint8_t m02, uint8_t m01, uint8_t m23, size_t bytes) noexcept {
+        Ops::gf8_r2_fwd(p0, p2, bytes, m02);
+        Ops::gf8_r2_fwd(p1, p3, bytes, m02);
+        Ops::gf8_r2_fwd(p0, p1, bytes, m01);
+        Ops::gf8_r2_fwd(p2, p3, bytes, m23);
+    }
+
+    static void r2b32_sub_r4_inv(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
+                                 uint8_t m02, uint8_t m01, uint8_t m23, size_t bytes) noexcept {
+        Ops::gf8_r2_inv(p0, p1, bytes, m01);
+        Ops::gf8_r2_inv(p2, p3, bytes, m23);
+        Ops::gf8_r2_inv(p0, p2, bytes, m02);
+        Ops::gf8_r2_inv(p1, p3, bytes, m02);
+    }
+
+    CHEETAH_NOINLINE static void r2b32_sub_r4_inv_xor_acc_128(
+        uint8_t* acc_base, const uint8_t* tmp_base, size_t row_step, size_t pos,
+        uint8_t m02, uint8_t m01, uint8_t m23) noexcept {
+        alignas(64) uint8_t buf[4 * 128];
+        for (size_t i = 0; i < 4u; ++i) {
+            std::memcpy(buf + i * 128u, tmp_base + i * row_step + pos, 128u);
+        }
+        r2b32_sub_r4_inv(buf, buf + 128u, buf + 256u, buf + 384u, m02, m01, m23, 128u);
+        for (size_t i = 0; i < 4u; ++i) {
+            Ops::xor_buf(acc_base + i * row_step + pos, buf + i * 128u, 128u);
+        }
+    }
+
+    static void r2b32_sub_r4_inv_xor_acc(uint8_t* acc_base, const uint8_t* tmp_base,
+                                         size_t row_step, uint8_t m02, uint8_t m01,
+                                         uint8_t m23, size_t bytes) noexcept {
+        for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
+            r2b32_sub_r4_inv_xor_acc_128(acc_base, tmp_base, row_step, pos, m02, m01, m23);
+        }
+    }
+
+    static void r2b32_tower16_r4_fwd(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
+                                     const TowerTwiddle& tw02, const TowerTwiddle& tw01,
+                                     const TowerTwiddle& tw23, size_t bytes) noexcept {
+        tower_r2_fwd_planar(p0, p2, tw02, bytes);
+        tower_r2_fwd_planar(p1, p3, tw02, bytes);
+        tower_r2_fwd_planar(p0, p1, tw01, bytes);
+        tower_r2_fwd_planar(p2, p3, tw23, bytes);
+    }
+
+    static void r2b32_tower16_r4_inv(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
+                                     const TowerTwiddle& tw02, const TowerTwiddle& tw01,
+                                     const TowerTwiddle& tw23, size_t bytes) noexcept {
+        tower_r2_inv_planar(p0, p1, tw01, bytes);
+        tower_r2_inv_planar(p2, p3, tw23, bytes);
+        tower_r2_inv_planar(p0, p2, tw02, bytes);
+        tower_r2_inv_planar(p1, p3, tw02, bytes);
+    }
+
+    CHEETAH_NOINLINE static void r2b32_tower16_r4_inv_xor_acc_128(
+        uint8_t* acc_base, const uint8_t* tmp_base, size_t row_step, size_t pos,
+        const TowerTwiddle& tw02, const TowerTwiddle& tw01, const TowerTwiddle& tw23) noexcept {
+        alignas(64) uint8_t buf[4 * 128];
+        for (size_t i = 0; i < 4u; ++i) {
+            std::memcpy(buf + i * 128u, tmp_base + i * row_step + pos, 128u);
+        }
+        r2b32_tower16_r4_inv(buf, buf + 128u, buf + 256u, buf + 384u, tw02, tw01, tw23, 128u);
+        for (size_t i = 0; i < 4u; ++i) {
+            Ops::xor_buf(acc_base + i * row_step + pos, buf + i * 128u, 128u);
+        }
+    }
+
+    static void r2b32_tower16_r4_inv_xor_acc(uint8_t* acc_base, const uint8_t* tmp_base,
+                                             size_t row_step, const TowerTwiddle& tw02,
+                                             const TowerTwiddle& tw01, const TowerTwiddle& tw23,
+                                             size_t bytes) noexcept {
+        for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
+            r2b32_tower16_r4_inv_xor_acc_128(acc_base, tmp_base, row_step, pos, tw02, tw01, tw23);
+        }
+    }
+
+    static void r2b32_tower16_r4_f4_fwd(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
+                                        const R2B32DecoupledF4& prep, size_t bytes) noexcept {
+        if (prep.is_zero) {
+            r2b32_sub_r4_fwd(p0, p1, p2, p3, 0u, 0u, prep.omega, bytes);
+            return;
+        }
+        if (prep.is_subfield) {
+            const uint8_t m01 = static_cast<uint8_t>(prep.mu0);
+            const uint8_t m23 = static_cast<uint8_t>(m01 ^ prep.omega);
+            const uint8_t m02 = static_cast<uint8_t>(pk_gf256_sq(m01) ^ m01);
+            r2b32_sub_r4_fwd(p0, p1, p2, p3, m02, m01, m23, bytes);
+            return;
+        }
+        const TowerTwiddle tw01 = prep.tw3[0];
+        const TowerTwiddle tw02 = prep.tw3[1];
+        const TowerTwiddle tw23{
+            static_cast<uint8_t>(tw01.k0 ^ prep.omega),
+            tw01.k1,
+            static_cast<uint8_t>(tw01.k2 ^ prep.omega),
+            TwiddleKind::General
+        };
+        r2b32_tower16_r4_fwd(p0, p1, p2, p3, tw02, tw01, tw23, bytes);
+    }
+
+    static void r2b32_tower16_r4_f4_inv(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
+                                        const R2B32DecoupledF4& prep, size_t bytes) noexcept {
+        if (prep.is_zero) {
+            r2b32_sub_r4_inv(p0, p1, p2, p3, 0u, 0u, prep.omega, bytes);
+            return;
+        }
+        if (prep.is_subfield) {
+            const uint8_t m01 = static_cast<uint8_t>(prep.mu0);
+            const uint8_t m23 = static_cast<uint8_t>(m01 ^ prep.omega);
+            const uint8_t m02 = static_cast<uint8_t>(pk_gf256_sq(m01) ^ m01);
+            r2b32_sub_r4_inv(p0, p1, p2, p3, m02, m01, m23, bytes);
+            return;
+        }
+        const TowerTwiddle tw01 = prep.tw3[0];
+        const TowerTwiddle tw02 = prep.tw3[1];
+        const TowerTwiddle tw23{
+            static_cast<uint8_t>(tw01.k0 ^ prep.omega),
+            tw01.k1,
+            static_cast<uint8_t>(tw01.k2 ^ prep.omega),
+            TwiddleKind::General
+        };
+        r2b32_tower16_r4_inv(p0, p1, p2, p3, tw02, tw01, tw23, bytes);
+    }
+
+    static void r2b32_tower16_r2_fwd_lo_only(uint8_t* x, const uint8_t* y,
+                                             const TowerTwiddle& tw, size_t bytes) noexcept {
+        tower_scale_xor_planar(x, y, tw, bytes);
+    }
+
+    static void r2b32_tower16_r2_inv_zero_hi(uint8_t* x, uint8_t* y,
+                                             const TowerTwiddle& tw, uint8_t /*alpha*/,
+                                             size_t bytes) noexcept {
+        tower_r2_inv_zero_hi_planar(x, y, tw, bytes);
+    }
+
+    static void r2b32_tower16_r2_fwd_oop(uint8_t* dx, uint8_t* dy,
+                                         const uint8_t* sx, const uint8_t* sy,
+                                         const TowerTwiddle& tw, size_t bytes) noexcept {
+        std::memcpy(dx, sx, bytes);
+        std::memcpy(dy, sy, bytes);
+        tower_r2_fwd_planar(dx, dy, tw, bytes);
+    }
+
+    CHEETAH_NOINLINE static void r2b32_tower16_r2_inv_xor_acc_128(
+        uint8_t* ax, uint8_t* ay, const uint8_t* tx, const uint8_t* ty,
+        const TowerTwiddle& tw) noexcept {
+        alignas(64) uint8_t bx[128];
+        alignas(64) uint8_t by[128];
+        std::memcpy(bx, tx, 128u);
+        std::memcpy(by, ty, 128u);
+        tower_r2_inv_planar(bx, by, tw, 128u);
+        Ops::xor_buf(ax, bx, 128u);
+        Ops::xor_buf(ay, by, 128u);
+    }
+
+    static void r2b32_tower16_r2_inv_xor_acc(uint8_t* ax, uint8_t* ay,
+                                             const uint8_t* tx, const uint8_t* ty,
+                                             const TowerTwiddle& tw, size_t bytes) noexcept {
+        for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
+            r2b32_tower16_r2_inv_xor_acc_128(ax + pos, ay + pos, tx + pos, ty + pos, tw);
+        }
+    }
+
+    // Core 128B packet multiply C = A * W over GF(2^32) using Ops' SIMD GF(2^16) engine.
+    // Marked NOINLINE (zero internal loops) so AVX2 outer loops emit zero stack YMM spills!
+    CHEETAH_NOINLINE static void r2b32_mul_packet_scale(uint8_t* dst128,
+                                                        const uint8_t* in128,
+                                                        const Tower32Twiddle& tw) noexcept {
+        const uint8_t* a0 = in128;
+        const uint8_t* a1 = in128 + 64u;
+        alignas(64) uint8_t out[128];
+        uint8_t* c0 = out;
+        uint8_t* c1 = out + 64u;
+        if (tw.kind == Twiddle32Kind::ImaginaryV) {
+            alignas(64) uint8_t s[64];
+            std::memcpy(s, a0, 64u);
+            Ops::xor_buf(s, a1, 64u);
+            tower_scale_planar(c0, a1, tw.m1, 64u);
+            tower_scale_planar(c1, s, tw.m2, 64u);
+            std::memcpy(dst128, out, 128u);
+            return;
+        }
+        if (tw.kind == Twiddle32Kind::DiagonalV) {
+            alignas(64) uint8_t p0[64];
+            tower_scale_planar(p0, a0, tw.m0, 64u);
+            std::memcpy(c1, p0, 64u);
+            std::memcpy(c0, p0, 64u);
+            tower_scale_xor_planar(c0, a1, tw.m1, 64u);
+            std::memcpy(dst128, out, 128u);
+            return;
+        }
+        alignas(64) uint8_t p0[64];
+        alignas(64) uint8_t s[64];
+        std::memcpy(s, a0, 64u);
+        Ops::xor_buf(s, a1, 64u);
+        tower_scale_planar(p0, a0, tw.m0, 64u);
+        std::memcpy(c0, p0, 64u);
+        tower_scale_xor_planar(c0, a1, tw.m1, 64u);
+        std::memcpy(c1, p0, 64u);
+        tower_scale_xor_planar(c1, s, tw.m2, 64u);
+        std::memcpy(dst128, out, 128u);
+    }
+
+    CHEETAH_NOINLINE static void r2b32_mul_packet_scale_xor(uint8_t* __restrict dst128,
+                                                            const uint8_t* __restrict in128,
+                                                            const Tower32Twiddle& tw) noexcept {
+        alignas(64) uint8_t out[128];
+        r2b32_mul_packet_scale(out, in128, tw);
+        Ops::xor_buf(dst128, out, 128u);
+    }
+
+    CHEETAH_NOINLINE static void r2b32_tower32_scale(uint8_t* dst, const uint8_t* src,
+                                                     const Tower32Twiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == Twiddle32Kind::Zero) {
+            std::memset(dst, 0, bytes);
+            return;
+        }
+        if (tw.kind == Twiddle32Kind::One) {
+            if (dst != src) std::memcpy(dst, src, bytes);
+            return;
+        }
+        if (tw.kind == Twiddle32Kind::GF256 || tw.kind == Twiddle32Kind::GF65536) {
+            tower_scale_planar(dst, src, tw.m0, bytes);
+            return;
+        }
+        for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
+            r2b32_mul_packet_scale(dst + pos, src + pos, tw);
+        }
+    }
+
+    CHEETAH_NOINLINE static void r2b32_tower32_scale_xor(uint8_t* __restrict dst,
+                                                         const uint8_t* __restrict src,
+                                                         const Tower32Twiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == Twiddle32Kind::Zero) return;
+        if (tw.kind == Twiddle32Kind::One) {
+            Ops::xor_buf(dst, src, bytes);
+            return;
+        }
+        if (tw.kind == Twiddle32Kind::GF256 || tw.kind == Twiddle32Kind::GF65536) {
+            tower_scale_xor_planar(dst, src, tw.m0, bytes);
+            return;
+        }
+        for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
+            r2b32_mul_packet_scale_xor(dst + pos, src + pos, tw);
+        }
+    }
+
+    static void r2b32_tower32_xor_scale_inplace(uint8_t* __restrict dst,
+                                                const uint8_t* __restrict xor_src,
+                                                const Tower32Twiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == Twiddle32Kind::Zero) {
+            std::memset(dst, 0, bytes);
+            return;
+        }
+        Ops::xor_buf(dst, xor_src, bytes);
+        if (tw.kind == Twiddle32Kind::One) return;
+        r2b32_tower32_scale(dst, dst, tw, bytes);
+    }
+
+    static void r2b32_tower32_r2_fwd(uint8_t* __restrict x, uint8_t* __restrict y,
+                                     const Tower32Twiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == Twiddle32Kind::Zero || tw.kind == Twiddle32Kind::One ||
+            tw.kind == Twiddle32Kind::GF256 || tw.kind == Twiddle32Kind::GF65536) {
+            tower_r2_fwd_planar(x, y, tw.m0, bytes);
+            return;
+        }
+        r2b32_tower32_scale_xor(x, y, tw, bytes);
+        Ops::xor_buf(y, x, bytes);
+    }
+
+    static void r2b32_tower32_r2_inv(uint8_t* __restrict x, uint8_t* __restrict y,
+                                     const Tower32Twiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == Twiddle32Kind::Zero || tw.kind == Twiddle32Kind::One ||
+            tw.kind == Twiddle32Kind::GF256 || tw.kind == Twiddle32Kind::GF65536) {
+            tower_r2_inv_planar(x, y, tw.m0, bytes);
+            return;
+        }
+        Ops::xor_buf(y, x, bytes);
+        r2b32_tower32_scale_xor(x, y, tw, bytes);
+    }
+
+    static void r2b32_tower32_r2_fwd_lo_only(uint8_t* __restrict x, const uint8_t* __restrict y,
+                                             const Tower32Twiddle& tw, size_t bytes) noexcept {
+        r2b32_tower32_scale_xor(x, y, tw, bytes);
+    }
+
+    static void r2b32_tower32_r2_inv_zero_hi(uint8_t* __restrict x, uint8_t* __restrict y,
+                                             const Tower32Twiddle& tw_1xor, size_t bytes) noexcept {
+        std::memcpy(y, x, bytes);
+        r2b32_tower32_scale(x, x, tw_1xor, bytes);
+    }
+
+    static void r2b32_tower32_r2_fwd_oop(uint8_t* __restrict dx, uint8_t* __restrict dy,
+                                         const uint8_t* __restrict sx, const uint8_t* __restrict sy,
+                                         const Tower32Twiddle& tw, size_t bytes) noexcept {
+        std::memcpy(dx, sx, bytes);
+        std::memcpy(dy, sy, bytes);
+        r2b32_tower32_r2_fwd(dx, dy, tw, bytes);
+    }
+
+    CHEETAH_NOINLINE static void r2b32_tower32_r2_inv_xor_acc_128(
+        uint8_t* __restrict ax, uint8_t* __restrict ay,
+        const uint8_t* __restrict tx, const uint8_t* __restrict ty,
+        const Tower32Twiddle& tw) noexcept {
+        alignas(64) uint8_t bx[128];
+        alignas(64) uint8_t by[128];
+        std::memcpy(bx, tx, 128u);
+        std::memcpy(by, ty, 128u);
+        r2b32_tower32_r2_inv(bx, by, tw, 128u);
+        Ops::xor_buf(ax, bx, 128u);
+        Ops::xor_buf(ay, by, 128u);
+    }
+
+    static void r2b32_tower32_r2_inv_xor_acc(uint8_t* __restrict ax, uint8_t* __restrict ay,
+                                             const uint8_t* __restrict tx,
+                                             const uint8_t* __restrict ty,
+                                             const Tower32Twiddle& tw, size_t bytes) noexcept {
+        for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
+            r2b32_tower32_r2_inv_xor_acc_128(ax + pos, ay + pos, tx + pos, ty + pos, tw);
+        }
+    }
+
+    CHEETAH_NOINLINE static void r2b32_pad64(uint8_t* dst128, const uint8_t* src64) noexcept {
+        std::memset(dst128, 0, 128u);
+        std::memcpy(dst128 + 0u, src64 + 0u, 16u);
+        std::memcpy(dst128 + 32u, src64 + 16u, 16u);
+        std::memcpy(dst128 + 64u, src64 + 32u, 16u);
+        std::memcpy(dst128 + 96u, src64 + 48u, 16u);
+    }
+
+    CHEETAH_NOINLINE static void r2b32_unpad64(uint8_t* dst64, const uint8_t* src128) noexcept {
+        std::memcpy(dst64 + 0u, src128 + 0u, 16u);
+        std::memcpy(dst64 + 16u, src128 + 32u, 16u);
+        std::memcpy(dst64 + 32u, src128 + 64u, 16u);
+        std::memcpy(dst64 + 48u, src128 + 96u, 16u);
+    }
+
+    static void r2b32_bary_accum_k(uint32_t k_out,
+                                   uint8_t* const* __restrict dsts,
+                                   const uint8_t* const* __restrict srcs,
+                                   const Tower32Twiddle* const* __restrict tws,
+                                   uint32_t count, size_t off, size_t len,
+                                   bool first_batch) noexcept {
+        const size_t full128 = len & ~size_t(127u);
+        if (full128 > 0u) {
+            for (uint32_t j = 0u; j < count; ++j) {
+                const uint8_t* sp = srcs[j] + off;
+                if (first_batch && j == 0u) {
+                    for (uint32_t d = 0u; d < k_out; ++d) {
+                        r2b32_tower32_scale(dsts[d] + off, sp, tws[d][j], full128);
+                    }
+                } else {
+                    for (uint32_t d = 0u; d < k_out; ++d) {
+                        r2b32_tower32_scale_xor(dsts[d] + off, sp, tws[d][j], full128);
+                    }
+                }
+            }
+        }
+        if ((len & size_t(64u)) != 0u) {
+            const size_t tail_off = off + full128;
+            alignas(64) uint8_t s128[128];
+            alignas(64) uint8_t acc128[4][128];
+            if (first_batch) {
+                for (uint32_t d = 0u; d < k_out; ++d) std::memset(acc128[d], 0, 128u);
+            } else {
+                for (uint32_t d = 0u; d < k_out; ++d) r2b32_pad64(acc128[d], dsts[d] + tail_off);
+            }
+            for (uint32_t j = 0u; j < count; ++j) {
+                r2b32_pad64(s128, srcs[j] + tail_off);
+                for (uint32_t d = 0u; d < k_out; ++d) {
+                    r2b32_tower32_scale_xor(acc128[d], s128, tws[d][j], 128u);
+                }
+            }
+            for (uint32_t d = 0u; d < k_out; ++d) {
+                r2b32_unpad64(dsts[d] + tail_off, acc128[d]);
+            }
+        }
+    }
+
+    static void r2b32_bary_accum_1(uint8_t* __restrict dst0,
+                                   const uint8_t* const* __restrict srcs,
+                                   const Tower32Twiddle* __restrict tw0,
+                                   uint32_t count, size_t off, size_t len,
+                                   bool first_batch, bool /*nt_store*/) noexcept {
+        uint8_t* ds[1] = {dst0};
+        const Tower32Twiddle* ts[1] = {tw0};
+        r2b32_bary_accum_k(1u, ds, srcs, ts, count, off, len, first_batch);
+    }
+
+    static void r2b32_bary_accum_2(uint8_t* __restrict dst0, uint8_t* __restrict dst1,
+                                   const uint8_t* const* __restrict srcs,
+                                   const Tower32Twiddle* __restrict tw0,
+                                   const Tower32Twiddle* __restrict tw1,
+                                   uint32_t count, size_t off, size_t len,
+                                   bool first_batch, bool /*nt_store*/) noexcept {
+        uint8_t* ds[2] = {dst0, dst1};
+        const Tower32Twiddle* ts[2] = {tw0, tw1};
+        r2b32_bary_accum_k(2u, ds, srcs, ts, count, off, len, first_batch);
+    }
+
+    static void r2b32_bary_accum_3(uint8_t* const* __restrict dsts,
+                                   const uint8_t* const* __restrict srcs,
+                                   const Tower32Twiddle* __restrict tw0,
+                                   const Tower32Twiddle* __restrict tw1,
+                                   const Tower32Twiddle* __restrict tw2,
+                                   uint32_t count, size_t off, size_t len,
+                                   bool first_batch, bool /*nt_store*/) noexcept {
+        const Tower32Twiddle* ts[3] = {tw0, tw1, tw2};
+        r2b32_bary_accum_k(3u, dsts, srcs, ts, count, off, len, first_batch);
+    }
+
+    static void r2b32_bary_accum_4(uint8_t* const* __restrict dsts,
+                                   const uint8_t* const* __restrict srcs,
+                                   const Tower32Twiddle* __restrict tw0,
+                                   const Tower32Twiddle* __restrict tw1,
+                                   const Tower32Twiddle* __restrict tw2,
+                                   const Tower32Twiddle* __restrict tw3,
+                                   uint32_t count, size_t off, size_t len,
+                                   bool first_batch, bool /*nt_store*/) noexcept {
+        const Tower32Twiddle* ts[4] = {tw0, tw1, tw2, tw3};
+        r2b32_bary_accum_k(4u, dsts, srcs, ts, count, off, len, first_batch);
+    }
+
+    static void r2b32_formal_deriv_cantor_range(uint8_t* slab, uint32_t n, size_t stride,
+                                                size_t col_begin, size_t col_end) noexcept {
+        if (n <= 1u || col_begin >= col_end) return;
+        const size_t len = col_end - col_begin;
+        for (uint32_t r = 0u; r < n; ++r) {
+            uint8_t* dst = slab + static_cast<size_t>(r) * stride + col_begin;
+            std::memset(dst, 0, len);
+            for (uint32_t bit = 1u; bit < n; bit <<= 1u) {
+                if ((r & bit) == 0u) {
+                    const uint8_t* src = slab + static_cast<size_t>(r | bit) * stride + col_begin;
+                    Ops::xor_buf(dst, src, len);
+                }
+            }
+        }
+    }
+
+    static void r2b32_formal_deriv_cantor_row(uint8_t* slab, uint32_t r,
+                                              uint32_t n, size_t stride) noexcept {
+        uint8_t* dst = slab + static_cast<size_t>(r) * stride;
+        std::memset(dst, 0, stride);
+        for (uint32_t bit = 1u; bit < n; bit <<= 1u) {
+            if ((r & bit) == 0u) {
+                const uint8_t* src = slab + static_cast<size_t>(r | bit) * stride;
+                Ops::xor_buf(dst, src, stride);
+            }
+        }
+    }
+
+    static constexpr R2B32KernelTable kR2B32 = {
+        Ops::kName,
+        &r2b32_copy_mem,
+        &r2b32_copy_mem,
+        &Ops::xor_buf,
+        &Ops::sfence,
+        &r2b32_sub_r8_fwd,
+        &r2b32_sub_r8_inv,
+        &r2b32_sub_r8_fwd_oop,
+        &r2b32_sub_r8_inv_xor_acc,
+        &r2b32_sub_r4_fwd,
+        &r2b32_sub_r4_inv,
+        &r2b32_sub_r4_inv_xor_acc,
+        &r2b32_tower16_r4_fwd,
+        &r2b32_tower16_r4_inv,
+        &r2b32_tower16_r4_inv_xor_acc,
+        &r2b32_tower16_r4_f4_fwd,
+        &r2b32_tower16_r4_f4_inv,
+        &tower_r2_fwd_planar,
+        &tower_r2_inv_planar,
+        &r2b32_tower16_r2_fwd_lo_only,
+        &r2b32_tower16_r2_inv_zero_hi,
+        &r2b32_tower16_r2_fwd_oop,
+        &r2b32_tower16_r2_inv_xor_acc,
+        &r2b32_tower32_scale,
+        &r2b32_tower32_scale_xor,
+        &r2b32_tower32_xor_scale_inplace,
+        &r2b32_tower32_r2_fwd,
+        &r2b32_tower32_r2_inv,
+        &r2b32_tower32_r2_fwd_lo_only,
+        &r2b32_tower32_r2_inv_zero_hi,
+        &r2b32_tower32_r2_fwd_oop,
+        &r2b32_tower32_r2_inv_xor_acc,
+        &r2b32_bary_accum_1,
+        &r2b32_bary_accum_2,
+        &r2b32_bary_accum_3,
+        &r2b32_bary_accum_4,
+        &r2b32_formal_deriv_cantor_range,
+        &r2b32_formal_deriv_cantor_row,
+    };
+
     static constexpr PortableKernelTable kTable = {
         Ops::kName,
         &Ops::xor_buf,
@@ -1281,6 +1846,7 @@ struct PortableKernelImpl {
         &tower_r2_inv_planar,
         &tower_r2_inv_zero_hi_planar,
         &kR2A,
+        &kR2B32,
     };
 
     static const PortableKernelTable& portable_table() noexcept {

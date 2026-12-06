@@ -367,6 +367,190 @@ static inline constexpr uint16_t tower_mul_twiddle_scalar(uint16_t a, const Towe
 }
 
 // ============================================================================
+// Iterated Quadratic Tower GF(2^32) = GF(2^16)[v] / (v^2 + v + beta)
+// over GF(2^16) = GF(2^8)[u] / (u^2 + u + alpha), with default:
+//   alpha = 0x20 (Tr_8(alpha) = 1), beta = alpha * u = 0x2000 (Tr_{16/2}(beta) = 1).
+//
+// Packed uint32_t layout:
+//   a = a0 + a1*u + a2*v + a3*uv = A0 + A1*v
+//   where A0 = uint16_t(a & 0xFFFF), A1 = uint16_t(a >> 16).
+// ============================================================================
+
+inline constexpr uint16_t kDefaultTower32Beta = 0x2000u;  // alpha * u for alpha = 0x20
+
+static inline constexpr uint32_t tower32_pack(uint16_t a0, uint16_t a1) noexcept {
+    return static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16);
+}
+
+static inline constexpr uint32_t tower32_pack4(uint8_t a0, uint8_t a1, uint8_t a2, uint8_t a3) noexcept {
+    return static_cast<uint32_t>(a0) |
+           (static_cast<uint32_t>(a1) << 8) |
+           (static_cast<uint32_t>(a2) << 16) |
+           (static_cast<uint32_t>(a3) << 24);
+}
+
+static inline constexpr uint16_t tower32_lo16(uint32_t a) noexcept {
+    return static_cast<uint16_t>(a & 0xFFFFu);
+}
+
+static inline constexpr uint16_t tower32_hi16(uint32_t a) noexcept {
+    return static_cast<uint16_t>(a >> 16);
+}
+
+static inline constexpr uint32_t tower32_frobenius16(uint32_t a) noexcept {
+    const uint16_t a0 = tower32_lo16(a);
+    const uint16_t a1 = tower32_hi16(a);
+    return tower32_pack(static_cast<uint16_t>(a0 ^ a1), a1);
+}
+
+static inline constexpr uint32_t tower32_mul(uint32_t a,
+                                             uint32_t b,
+                                             uint8_t alpha = kDefaultTowerAlpha,
+                                             uint16_t beta = kDefaultTower32Beta) noexcept {
+    const uint16_t a0 = tower32_lo16(a);
+    const uint16_t a1 = tower32_hi16(a);
+    const uint16_t b0 = tower32_lo16(b);
+    const uint16_t b1 = tower32_hi16(b);
+    const uint16_t p0 = tower_mul(a0, b0, alpha);
+    const uint16_t a1b1 = tower_mul(a1, b1, alpha);
+    const uint16_t p1 = tower_mul(beta, a1b1, alpha);
+    const uint16_t p2 = tower_mul(static_cast<uint16_t>(a0 ^ a1),
+                                  static_cast<uint16_t>(b0 ^ b1), alpha);
+    return tower32_pack(static_cast<uint16_t>(p0 ^ p1), static_cast<uint16_t>(p0 ^ p2));
+}
+
+static inline constexpr uint32_t tower32_square(uint32_t a,
+                                                uint8_t alpha = kDefaultTowerAlpha,
+                                                uint16_t beta = kDefaultTower32Beta) noexcept {
+    const uint16_t a0 = tower32_lo16(a);
+    const uint16_t a1 = tower32_hi16(a);
+    const uint16_t a0_sq = tower_square(a0, alpha);
+    const uint16_t a1_sq = tower_square(a1, alpha);
+    return tower32_pack(static_cast<uint16_t>(a0_sq ^ tower_mul(beta, a1_sq, alpha)), a1_sq);
+}
+
+static inline constexpr uint16_t tower32_norm16(uint32_t a,
+                                                uint8_t alpha = kDefaultTowerAlpha,
+                                                uint16_t beta = kDefaultTower32Beta) noexcept {
+    const uint16_t a0 = tower32_lo16(a);
+    const uint16_t a1 = tower32_hi16(a);
+    const uint16_t t0 = tower_mul(a0, static_cast<uint16_t>(a0 ^ a1), alpha);
+    const uint16_t t1 = tower_mul(beta, tower_square(a1, alpha), alpha);
+    return static_cast<uint16_t>(t0 ^ t1);
+}
+
+static inline constexpr uint32_t tower32_inv(uint32_t a,
+                                             uint8_t alpha = kDefaultTowerAlpha,
+                                             uint16_t beta = kDefaultTower32Beta) noexcept {
+    if (a == 0u) return 0u;
+    const uint16_t n16 = tower32_norm16(a, alpha, beta);
+    const uint16_t inv_n = tower_inv(n16, alpha);
+    const uint16_t a0 = tower32_lo16(a);
+    const uint16_t a1 = tower32_hi16(a);
+    return tower32_pack(tower_mul(static_cast<uint16_t>(a0 ^ a1), inv_n, alpha),
+                        tower_mul(a1, inv_n, alpha));
+}
+
+static inline constexpr uint32_t tower32_div(uint32_t a,
+                                             uint32_t b,
+                                             uint8_t alpha = kDefaultTowerAlpha,
+                                             uint16_t beta = kDefaultTower32Beta) noexcept {
+    assert(b != 0u && "GF(2^32) division by zero");
+    if (a == 0u || b == 0u) return 0u;
+    return tower32_mul(a, tower32_inv(b, alpha, beta), alpha, beta);
+}
+
+// 2-level pre-folded Karatsuba constant twiddle over GF(2^32) = GF(2^16)[v]/(v^2+v+beta).
+// For W = W0 + W1*v:
+//   m0 = make_tower_twiddle(W0, alpha)
+//   m1 = make_tower_twiddle(beta * W1, alpha)
+//   m2 = make_tower_twiddle(W0 ^ W1, alpha)
+// For A = A0 + A1*v:
+//   P0 = A0 * m0, P1 = A1 * m1, P2 = (A0 ^ A1) * m2
+//   C0 = P0 ^ P1, C1 = P0 ^ P2.
+enum class Twiddle32Kind : uint8_t {
+    Zero = 0,       // W == 0
+    One,            // W == 1
+    GF256,          // W1 == 0, W0 in [2..255]
+    GF65536,        // W1 == 0, W0 >= 256
+    ImaginaryV,     // W0 == 0, W1 != 0  -> C0 = A1*m1, C1 = (A0^A1)*m2
+    DiagonalV,      // W0 == W1 != 0     -> P0 = A0*m0, C0 = P0 ^ (A1*m1), C1 = P0
+    General32       // General W0 != 0, W1 != 0, W0 != W1
+};
+
+struct Tower32Twiddle {
+    TowerTwiddle m0{};
+    TowerTwiddle m1{};
+    TowerTwiddle m2{};
+    Twiddle32Kind kind = Twiddle32Kind::Zero;
+    uint8_t pad[3]{};
+};
+
+static inline constexpr Twiddle32Kind classify_tower32_twiddle(uint16_t w0, uint16_t w1) noexcept {
+    if (w1 == 0u) {
+        if (w0 == 0u) return Twiddle32Kind::Zero;
+        if (w0 == 1u) return Twiddle32Kind::One;
+        if ((w0 >> 8) == 0u) return Twiddle32Kind::GF256;
+        return Twiddle32Kind::GF65536;
+    }
+    if (w0 == 0u) return Twiddle32Kind::ImaginaryV;
+    if (w0 == w1) return Twiddle32Kind::DiagonalV;
+    return Twiddle32Kind::General32;
+}
+
+static inline constexpr Tower32Twiddle make_tower32_twiddle(
+    uint32_t w,
+    uint8_t alpha = kDefaultTowerAlpha,
+    uint16_t beta = kDefaultTower32Beta) noexcept {
+    const uint16_t w0 = tower32_lo16(w);
+    const uint16_t w1 = tower32_hi16(w);
+    const Twiddle32Kind kind = classify_tower32_twiddle(w0, w1);
+    const TowerTwiddle m0 = make_tower_twiddle(w0, alpha);
+    const TowerTwiddle m1 = (w1 == 0u) ? TowerTwiddle{}
+                                       : make_tower_twiddle(tower_mul(beta, w1, alpha), alpha);
+    const TowerTwiddle m2 = (w1 == 0u || w0 == w1)
+                                ? TowerTwiddle{}
+                                : make_tower_twiddle(static_cast<uint16_t>(w0 ^ w1), alpha);
+    return Tower32Twiddle{m0, m1, m2, kind, {0u, 0u, 0u}};
+}
+
+static inline constexpr uint32_t gf32_mul_const(uint32_t a, const Tower32Twiddle& tw) noexcept {
+    const uint16_t a0 = tower32_lo16(a);
+    const uint16_t a1 = tower32_hi16(a);
+    switch (tw.kind) {
+        case Twiddle32Kind::Zero:
+            return 0u;
+        case Twiddle32Kind::One:
+            return a;
+        case Twiddle32Kind::GF256:
+            return tower32_pack(
+                tower_pack(gf256_mul(tower_lo(a0), tw.m0.k0), gf256_mul(tower_hi(a0), tw.m0.k0)),
+                tower_pack(gf256_mul(tower_lo(a1), tw.m0.k0), gf256_mul(tower_hi(a1), tw.m0.k0)));
+        case Twiddle32Kind::GF65536:
+            return tower32_pack(tower_mul_twiddle_scalar(a0, tw.m0),
+                                tower_mul_twiddle_scalar(a1, tw.m0));
+        case Twiddle32Kind::ImaginaryV: {
+            const uint16_t s = static_cast<uint16_t>(a0 ^ a1);
+            return tower32_pack(tower_mul_twiddle_scalar(a1, tw.m1),
+                                tower_mul_twiddle_scalar(s, tw.m2));
+        }
+        case Twiddle32Kind::DiagonalV: {
+            const uint16_t p0 = tower_mul_twiddle_scalar(a0, tw.m0);
+            const uint16_t p1 = tower_mul_twiddle_scalar(a1, tw.m1);
+            return tower32_pack(static_cast<uint16_t>(p0 ^ p1), p0);
+        }
+        case Twiddle32Kind::General32: {
+            const uint16_t s = static_cast<uint16_t>(a0 ^ a1);
+            const uint16_t p0 = tower_mul_twiddle_scalar(a0, tw.m0);
+            const uint16_t p1 = tower_mul_twiddle_scalar(a1, tw.m1);
+            const uint16_t p2 = tower_mul_twiddle_scalar(s, tw.m2);
+            return tower32_pack(static_cast<uint16_t>(p0 ^ p1), static_cast<uint16_t>(p0 ^ p2));
+        }
+    }
+    return 0u;
+}
+
+// ============================================================================
 // Planar AVX2 + VEX GFNI 32-symbol (64-byte) helpers
 // ============================================================================
 #if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
