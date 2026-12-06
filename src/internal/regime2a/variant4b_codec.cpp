@@ -3,17 +3,43 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
 
+#include "shard_ec/shard_ec_kernels.hpp"
+
 namespace fafft {
 
 using namespace r2a;
 
 namespace {
+
+struct V4bPtrSlice {
+    const uint8_t* const* u8 = nullptr;
+    const void* const* vp = nullptr;
+
+    inline const uint8_t* get(uint32_t idx) const noexcept {
+        return u8 ? u8[idx] : static_cast<const uint8_t*>(vp[idx]);
+    }
+};
+
+struct V4bVerifyCtx {
+    const shard_ec::ShardECKernelTable* sec = nullptr;
+    std::atomic<uint32_t>* mismatch = nullptr;
+};
+
+inline uint32_t sec_isa_tier_from_r2a_name_4b(const char* name) noexcept {
+    if (!name) return 1u;
+    if (std::strcmp(name, "AVX2+GFNI") == 0 || std::strcmp(name, "AVX2_GFNI") == 0) return 4u;
+    if (std::strcmp(name, "AVX2") == 0) return 3u;
+    if (std::strcmp(name, "SSSE3") == 0) return 2u;
+    if (std::strcmp(name, "NEON") == 0) return 5u;
+    return 1u;
+}
 
 inline void team_sync(SpinBarrier* bar) noexcept {
     if (bar != nullptr) {
@@ -1213,8 +1239,39 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
     // ------------------------------------------------------------------------
     // M_2 == 1 (N <= 16,384) Per-Tile Encode & Decode
     // ------------------------------------------------------------------------
-    CHEETAH_NOINLINE void encode_m1_tile_coop(const uint8_t* const* data_shards,
+    // Unified Store-or-Verify Egress Helper (0 external R*v_tile buffer!)
+    //   Supports 128B full packets + final 64B quarter-lane tail cleanly.
+    // ------------------------------------------------------------------------
+    inline void emit_shard_gf32(uint8_t* dst_or_rec,
+                                const uint8_t* p0,
+                                const uint8_t* p1,
+                                const uint8_t* p2,
+                                const uint8_t* p3,
+                                size_t shard_slice_bytes,
+                                const V4bVerifyCtx* vctx) const noexcept {
+        if (!vctx) {
+            store_shard_gf32_planar_avx2(dst_or_rec, p0, p1, p2, p3, shard_slice_bytes,
+                                         wire_is_planar, use_nt_stores);
+            return;
+        }
+        constexpr size_t kChunkWire = 4096u;
+        alignas(64) uint8_t vbuf[kChunkWire];
+        for (size_t off_w = 0u; off_w < shard_slice_bytes; off_w += kChunkWire) {
+            const size_t cw = std::min(kChunkWire, shard_slice_bytes - off_w);
+            const size_t off_p = off_w / 4u;
+            store_shard_gf32_planar_avx2(vbuf, p0 + off_p, p1 + off_p, p2 + off_p, p3 + off_p,
+                                         cw, wire_is_planar, false);
+            if (vctx->sec->xor_cmp_or_reduce(vbuf, dst_or_rec + off_w, cw) != 0u) {
+                vctx->mismatch->store(1u, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    CHEETAH_NOINLINE void encode_m1_tile_coop(V4bPtrSlice data_shards,
                                                uint8_t* const* parity_shards,
+                                               const void* const* verify_rec_shards,
                                                size_t byte_off,
                                                size_t shard_slice_bytes,
                                                size_t plane_bytes,
@@ -1222,7 +1279,13 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                                                uint32_t tid,
                                                uint32_t team_size,
                                                SpinBarrier* bar,
-                                               const uint8_t* parity_write_mask = nullptr) const noexcept {
+                                               const uint8_t* parity_write_mask = nullptr,
+                                               const V4bVerifyCtx* vctx = nullptr) const noexcept {
+        auto parity_ptr = [&](uint32_t p_idx) noexcept -> uint8_t* {
+            return vctx
+                       ? const_cast<uint8_t*>(static_cast<const uint8_t*>(verify_rec_shards[p_idx]))
+                       : parity_shards[p_idx];
+        };
         const size_t row_stride = v4b_row_stride(blk_M1, plane_bytes);
         const size_t row_bytes = static_cast<size_t>(blk_M1) * plane_bytes;
         const size_t slab_sz = v4b_slab_bytes(blk_M1, plane_bytes);
@@ -1259,7 +1322,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                 const size_t o = static_cast<size_t>(lp) * plane_bytes;
                 if (s >= 0 && static_cast<uint32_t>(s) < K) {
                     load_shard_gf32_planar_avx2(p_a0 + o, p_a1 + o, p_b0 + o, p_b1 + o,
-                                                data_shards[s] + byte_off, shard_slice_bytes, wire_is_planar);
+                                                data_shards.get(static_cast<uint32_t>(s)) + byte_off,
+                                                shard_slice_bytes, wire_is_planar);
                     if (point_evaluated) {
                         v4b_point_to_rem_avx2(p_a0 + o, p_a1 + o, p_b0 + o, p_b1 + o,
                                               plane_bytes, y0_star[pos], tw_a01[pos]);
@@ -1286,9 +1350,9 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                         v4b_rem_to_point_avx2(p_a0 + o, p_a1 + o, p_b0 + o, p_b1 + o,
                                               plane_bytes, y0_star[pos], tw_a01[pos]);
                     }
-                    store_shard_gf32_planar_avx2(parity_shards[p_idx] + byte_off,
-                                                 p_a0 + o, p_a1 + o, p_b0 + o, p_b1 + o,
-                                                 shard_slice_bytes, wire_is_planar, use_nt_stores);
+                    emit_shard_gf32(parity_ptr(p_idx) + byte_off,
+                                    p_a0 + o, p_a1 + o, p_b0 + o, p_b1 + o,
+                                    shard_slice_bytes, vctx);
                 }
             }
             team_sync(bar);
@@ -1425,7 +1489,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                                                uint8_t* slot_ws,
                                                uint32_t tid,
                                                uint32_t team_size,
-                                               SpinBarrier* bar) const noexcept {
+                                               SpinBarrier* bar,
+                                               const V4bVerifyCtx* vctx = nullptr) const noexcept {
         const size_t row_stride = v4b_row_stride(blk_M1, plane_bytes);
         const size_t row_bytes = static_cast<size_t>(blk_M1) * plane_bytes;
         const size_t slab_sz = v4b_slab_bytes(blk_M1, plane_bytes);
@@ -1471,8 +1536,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                 v3b_rem_point_toggle_avx2(a0, a1, plane_bytes, y0_star[pos]);
                 v3b_rem_point_toggle_avx2(b0, b1, plane_bytes, y0_star[pos]);
             }
-            store_shard_gf32_planar_avx2(shards[shard_s] + byte_off, a0, a1, b0, b1,
-                                         shard_slice_bytes, wire_is_planar, use_nt_stores);
+            emit_shard_gf32(shards[shard_s] + byte_off, a0, a1, b0, b1,
+                            shard_slice_bytes, vctx);
         };
 
         const auto& coset_need_out = (mode == DecodeMode::RecoverAllErased)
@@ -1627,9 +1692,9 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                 team_sync(bar);
             }
             if (loc.need_parity_reencode) {
-                encode_m1_tile_coop(const_cast<const uint8_t* const*>(shards), shards + K,
-                                    byte_off, shard_slice_bytes, plane_bytes, slot_ws, tid, team_size, bar,
-                                    erased_mask + K);
+                encode_m1_tile_coop(V4bPtrSlice{const_cast<const uint8_t* const*>(shards), nullptr},
+                                    shards + K, nullptr, byte_off, shard_slice_bytes, plane_bytes,
+                                    slot_ws, tid, team_size, bar, erased_mask + K, vctx);
             }
             return;
         }
@@ -1772,17 +1837,18 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
             }
         }
         if (loc.need_parity_reencode) {
-            encode_m1_tile_coop(const_cast<const uint8_t* const*>(shards), shards + K,
-                                byte_off, shard_slice_bytes, plane_bytes, slot_ws, tid, team_size, bar,
-                                erased_mask + K);
+            encode_m1_tile_coop(V4bPtrSlice{const_cast<const uint8_t* const*>(shards), nullptr},
+                                shards + K, nullptr, byte_off, shard_slice_bytes, plane_bytes,
+                                slot_ws, tid, team_size, bar, erased_mask + K, vctx);
         }
     }
 
     // ------------------------------------------------------------------------
     // M_2 in {2, 3, 4} (N in (16384, 65536]) Per-Tile Encode & Decode!
     // ------------------------------------------------------------------------
-    CHEETAH_NOINLINE void encode_m2_tile_coop(const uint8_t* const* data_shards,
+    CHEETAH_NOINLINE void encode_m2_tile_coop(V4bPtrSlice data_shards,
                                                uint8_t* const* parity_shards,
+                                               const void* const* verify_rec_shards,
                                                size_t byte_off,
                                                size_t shard_slice_bytes,
                                                size_t plane_bytes,
@@ -1790,7 +1856,13 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                                                uint32_t tid,
                                                uint32_t team_size,
                                                SpinBarrier* bar,
-                                               const uint8_t* parity_write_mask = nullptr) const noexcept {
+                                               const uint8_t* parity_write_mask = nullptr,
+                                               const V4bVerifyCtx* vctx = nullptr) const noexcept {
+        auto parity_ptr = [&](uint32_t p_idx) noexcept -> uint8_t* {
+            return vctx
+                       ? const_cast<uint8_t*>(static_cast<const uint8_t*>(verify_rec_shards[p_idx]))
+                       : parity_shards[p_idx];
+        };
         const size_t coset_sz = v4b_coset_bytes(plane_bytes);
         uint8_t* poly_slabs = slot_ws;
         uint8_t* ab_slab = poly_slabs + static_cast<size_t>(M_par) * coset_sz;
@@ -1821,7 +1893,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     [&](uint32_t j, uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3) -> bool {
                         const int32_t s = pos_to_shard[(c << 14) | j];
                         if (s < 0 || static_cast<uint32_t>(s) >= K) return false;
-                        load_shard_gf32_planar_avx2(p0, p1, p2, p3, data_shards[s] + byte_off,
+                        load_shard_gf32_planar_avx2(p0, p1, p2, p3,
+                                                    data_shards.get(static_cast<uint32_t>(s)) + byte_off,
                                                     shard_slice_bytes, wire_is_planar);
                         return true;
                     });
@@ -1863,9 +1936,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                                 if (point_evaluated) {
                                     v4b_rem_to_point_avx2(p0, p1, p2, p3, plane_bytes, y0_star[j], tw_a01[j]);
                                 }
-                                store_shard_gf32_planar_avx2(
-                                    parity_shards[p_idx] + byte_off,
-                                    p0, p1, p2, p3, shard_slice_bytes, wire_is_planar, use_nt_stores);
+                                emit_shard_gf32(parity_ptr(p_idx) + byte_off, p0, p1, p2, p3,
+                                                shard_slice_bytes, vctx);
                             }
                         });
                 } else {
@@ -1899,9 +1971,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                                     if (point_evaluated) {
                                         v4b_rem_to_point_avx2(p0, p1, p2, p3, plane_bytes, y0_star[j], tw_a01[j]);
                                     }
-                                    store_shard_gf32_planar_avx2(
-                                        parity_shards[p_idx] + byte_off,
-                                        p0, p1, p2, p3, shard_slice_bytes, wire_is_planar, use_nt_stores);
+                                    emit_shard_gf32(parity_ptr(p_idx) + byte_off, p0, p1, p2, p3,
+                                                    shard_slice_bytes, vctx);
                                 }
                             });
                     }
@@ -1918,7 +1989,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                 [&](uint32_t j, uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3) -> bool {
                     const int32_t s = pos_to_shard[(c << 14) | j];
                     if (s < 0 || static_cast<uint32_t>(s) >= K) return false;
-                    load_shard_gf32_planar_avx2(p0, p1, p2, p3, data_shards[s] + byte_off,
+                    load_shard_gf32_planar_avx2(p0, p1, p2, p3,
+                                                data_shards.get(static_cast<uint32_t>(s)) + byte_off,
                                                 shard_slice_bytes, wire_is_planar);
                     return true;
                 });
@@ -1967,10 +2039,9 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                         v4b_rem_to_point_avx2(H_a0 + o, H_a1 + o, H_b0 + o, H_b1 + o,
                                               plane_bytes, y0_star[j], tw_a01[j]);
                     }
-                    store_shard_gf32_planar_avx2(
-                        parity_shards[p_idx] + byte_off,
-                        H_a0 + o, H_a1 + o, H_b0 + o, H_b1 + o,
-                        shard_slice_bytes, wire_is_planar, use_nt_stores);
+                    emit_shard_gf32(parity_ptr(p_idx) + byte_off,
+                                    H_a0 + o, H_a1 + o, H_b0 + o, H_b1 + o,
+                                    shard_slice_bytes, vctx);
                 }
             }
             team_sync(bar);
@@ -2010,7 +2081,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                 const int32_t s = pos_to_shard[j];
                 if (s >= 0 && static_cast<uint32_t>(s) < K) {
                     load_shard_gf32_planar_avx2(d_a0 + lo, d_a1 + lo, d_b0 + lo, d_b1 + lo,
-                                                data_shards[s] + byte_off, shard_slice_bytes, wire_is_planar);
+                                                data_shards.get(static_cast<uint32_t>(s)) + byte_off,
+                                                shard_slice_bytes, wire_is_planar);
                     if (point_evaluated) {
                         v4b_point_to_rem_avx2(d_a0 + lo, d_a1 + lo, d_b0 + lo, d_b1 + lo,
                                               plane_bytes, y0_star[j], tw_a01[j]);
@@ -2074,10 +2146,9 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     v4b_rem_to_point_avx2(H_a0 + o, H_a1 + o, H_b0 + o, H_b1 + o,
                                           plane_bytes, y0_star[j], tw_a01[j]);
                 }
-                store_shard_gf32_planar_avx2(
-                    parity_shards[p_idx] + byte_off,
-                    H_a0 + o, H_a1 + o, H_b0 + o, H_b1 + o,
-                    shard_slice_bytes, wire_is_planar, use_nt_stores);
+                emit_shard_gf32(parity_ptr(p_idx) + byte_off,
+                                H_a0 + o, H_a1 + o, H_b0 + o, H_b1 + o,
+                                shard_slice_bytes, vctx);
             }
         }
         team_sync(bar);
@@ -2444,7 +2515,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                                                uint8_t* slot_ws,
                                                uint32_t tid,
                                                uint32_t team_size,
-                                               SpinBarrier* bar) const noexcept {
+                                               SpinBarrier* bar,
+                                               const V4bVerifyCtx* vctx = nullptr) const noexcept {
         const size_t coset_sz = v4b_coset_bytes(plane_bytes);
         uint8_t* poly_slabs = slot_ws;
         uint8_t* ab_slab = poly_slabs + static_cast<size_t>(M_par) * coset_sz;
@@ -2589,8 +2661,8 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     if (!point_evaluated) {
                         v4b_point_to_rem_avx2(p0, p1, p2, p3, plane_bytes, y0_star[j], tw_a01[j]);
                     }
-                    store_shard_gf32_planar_avx2(shards[s] + byte_off, p0, p1, p2, p3,
-                                                 shard_slice_bytes, wire_is_planar, use_nt_stores);
+                    emit_shard_gf32(shards[s] + byte_off, p0, p1, p2, p3,
+                                    shard_slice_bytes, vctx);
                 });
         }
     }
@@ -2656,26 +2728,32 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
     }
 
     CHEETAH_NOINLINE_NOVEC
-    CodecStatus dispatch_direct_encode(const uint8_t* const* data_shards,
+    CodecStatus dispatch_direct_encode(V4bPtrSlice data_shards,
                                        uint8_t* const* parity_shards,
+                                       const void* const* verify_rec_shards,
                                        size_t shard_bytes,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool,
                                        ParallelStrategy strat,
-                                       const uint8_t* parity_write_mask) const noexcept {
+                                       const uint8_t* parity_write_mask,
+                                       size_t base_byte_off = 0u,
+                                       const V4bVerifyCtx* vctx = nullptr) const noexcept {
         const size_t base_off = encode_fallback_ws_bytes() + align64_sz(locator_ws_bytes());
         uint8_t* base_ws = workspace.data() + base_off;
         const size_t avail_ws = workspace.capacity_bytes() - base_off;
+        const bool do_sfence = (use_nt_stores && vctx == nullptr);
 
         auto run_tile = [&](size_t byte_off, size_t slice_b, uint8_t* slot_ws,
                             uint32_t tid, uint32_t team_sz, SpinBarrier* bar) {
             const size_t p_bytes = ((slice_b + 127u) / 128u) * 32u;
             if (M2 == 1u) {
-                encode_m1_tile_coop(data_shards, parity_shards, byte_off, slice_b, p_bytes,
-                                    slot_ws, tid, team_sz, bar, parity_write_mask);
+                encode_m1_tile_coop(data_shards, parity_shards, verify_rec_shards,
+                                    base_byte_off + byte_off, slice_b, p_bytes, slot_ws, tid,
+                                    team_sz, bar, parity_write_mask, vctx);
             } else {
-                encode_m2_tile_coop(data_shards, parity_shards, byte_off, slice_b, p_bytes,
-                                    slot_ws, tid, team_sz, bar, parity_write_mask);
+                encode_m2_tile_coop(data_shards, parity_shards, verify_rec_shards,
+                                    base_byte_off + byte_off, slice_b, p_bytes, slot_ws, tid,
+                                    team_sz, bar, parity_write_mask, vctx);
             }
         };
 
@@ -2684,9 +2762,10 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
             while (p_tile > 32u && slot_ws_bytes(p_tile, 1u) > avail_ws) p_tile = shrink_plane_tile_32(p_tile);
             const size_t tile_b = 4u * p_tile;
             for (size_t off = 0; off < shard_bytes; off += tile_b) {
+                if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
                 run_tile(off, std::min(tile_b, shard_bytes - off), base_ws, 0u, 1u, nullptr);
             }
-            if (use_nt_stores) sfence();
+            if (do_sfence) sfence();
         };
 
         const bool use_pool = (pool != nullptr && pool->num_threads() > 1u &&
@@ -2719,9 +2798,10 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     const size_t se = std::min(shard_bytes, s_end * 128u);
                     const size_t tile_b = 4u * p_tile;
                     for (size_t off = sb; off < se; off += tile_b) {
+                        if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
                         run_tile(off, std::min(tile_b, se - off), my_ws, 0u, 1u, nullptr);
                     }
-                    if (use_nt_stores) sfence();
+                    if (do_sfence) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2747,7 +2827,7 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                         run_tile(off, std::min(tile_b, se - off), ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
                     }
-                    if (use_nt_stores) sfence();
+                    if (do_sfence) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2767,10 +2847,21 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     run_tile(off, std::min(tile_b, shard_bytes - off), base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
                 }
-                if (use_nt_stores) sfence();
+                if (do_sfence) sfence();
             });
         }
         return CodecStatus::Ok;
+    }
+
+    inline CodecStatus dispatch_direct_encode(const uint8_t* const* data_shards,
+                                              uint8_t* const* parity_shards,
+                                              size_t shard_bytes,
+                                              CodecWorkspace& workspace,
+                                              PinnedThreadPool* pool,
+                                              ParallelStrategy strat,
+                                              const uint8_t* parity_write_mask) const noexcept {
+        return dispatch_direct_encode(V4bPtrSlice{data_shards, nullptr}, parity_shards, nullptr,
+                                      shard_bytes, workspace, pool, strat, parity_write_mask);
     }
 
     CHEETAH_NOINLINE_NOVEC
@@ -2782,21 +2873,24 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                                 CodecWorkspace& workspace,
                                 PinnedThreadPool* pool,
                                 ParallelStrategy strat,
-                                DecodeMode mode) const noexcept {
+                                DecodeMode mode,
+                                size_t base_byte_off = 0u,
+                                const V4bVerifyCtx* vctx = nullptr) const noexcept {
         const size_t fb_off = encode_fallback_ws_bytes();
         const size_t base_off = fb_off + align64_sz(locator_ws_bytes());
         uint8_t* base_ws = workspace.data() + base_off;
         const size_t avail_ws = workspace.capacity_bytes() - base_off;
+        const bool do_sfence = (use_nt_stores && vctx == nullptr);
 
         auto run_tile = [&](size_t byte_off, size_t slice_b, uint8_t* slot_ws,
                             uint32_t tid, uint32_t team_sz, SpinBarrier* bar) {
             const size_t p_bytes = ((slice_b + 127u) / 128u) * 32u;
             if (M2 == 1u) {
-                decode_m1_tile_coop(shards, erased_mask, loc1, mode, byte_off, slice_b, p_bytes,
-                                    slot_ws, tid, team_sz, bar);
+                decode_m1_tile_coop(shards, erased_mask, loc1, mode, base_byte_off + byte_off,
+                                    slice_b, p_bytes, slot_ws, tid, team_sz, bar, vctx);
             } else {
-                decode_m2_tile_coop(shards, loc2, mode, byte_off, slice_b, p_bytes,
-                                    slot_ws, tid, team_sz, bar);
+                decode_m2_tile_coop(shards, loc2, mode, base_byte_off + byte_off, slice_b,
+                                    p_bytes, slot_ws, tid, team_sz, bar, vctx);
             }
         };
 
@@ -2805,9 +2899,10 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
             while (p_tile > 32u && slot_ws_bytes(p_tile, 1u) > avail_ws) p_tile = shrink_plane_tile_32(p_tile);
             const size_t tile_b = 4u * p_tile;
             for (size_t off = 0; off < shard_bytes; off += tile_b) {
+                if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
                 run_tile(off, std::min(tile_b, shard_bytes - off), base_ws, 0u, 1u, nullptr);
             }
-            if (use_nt_stores) sfence();
+            if (do_sfence) sfence();
         };
 
         const bool use_pool = (pool != nullptr && pool->num_threads() > 1u &&
@@ -2840,9 +2935,10 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     const size_t se = std::min(shard_bytes, s_end * 128u);
                     const size_t tile_b = 4u * p_tile;
                     for (size_t off = sb; off < se; off += tile_b) {
+                        if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
                         run_tile(off, std::min(tile_b, se - off), my_ws, 0u, 1u, nullptr);
                     }
-                    if (use_nt_stores) sfence();
+                    if (do_sfence) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2868,7 +2964,7 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                         run_tile(off, std::min(tile_b, se - off), ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
                     }
-                    if (use_nt_stores) sfence();
+                    if (do_sfence) sfence();
                 });
                 return CodecStatus::Ok;
             }
@@ -2888,7 +2984,7 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     run_tile(off, std::min(tile_b, shard_bytes - off), base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
                 }
-                if (use_nt_stores) sfence();
+                if (do_sfence) sfence();
             });
         }
         return CodecStatus::Ok;
@@ -3387,6 +3483,128 @@ CodecStatus Regime2AVariant4BCodec::encode(const uint8_t* const* data_shards,
 
     return d.dispatch_direct_encode(data_shards, parity_shards, shard_bytes, workspace, pool,
                                     cfg_.parallel_strategy, nullptr);
+}
+
+ShardECWireDescriptor Regime2AVariant4BCodec::describe_shard_ec() const noexcept {
+    const auto& d = *impl_;
+    ShardECWireDescriptor desc{};
+    desc.family = ShardECFamily::FafftVerifyOnly;
+    desc.supports_verify = (d.M > 0u);
+    desc.supports_correct = false;
+    desc.field_bits = 32u;
+    desc.sym_bytes = 4u;
+    desc.packet_bytes = 128u;
+    desc.planar_altmap = d.wire_is_planar;
+    desc.tower_alpha = d.alpha;
+    desc.tower_beta = d.beta;
+    desc.K = d.K;
+    desc.R = d.M;
+    desc.N = d.N;
+    desc.max_threads = d.max_team_threads;
+    desc.hw_ccds = d.hw_num_ccds;
+    return desc;
+}
+
+CodecStatus Regime2AVariant4BCodec::verify_fused(const void* const* original_data,
+                                                 const void* const* recovery_data,
+                                                 size_t shard_bytes,
+                                                 CodecWorkspace& workspace,
+                                                 bool& out_match,
+                                                 PinnedThreadPool* pool) const {
+    const auto& d = *impl_;
+    if ((shard_bytes & 63u) != 0u) {
+        out_match = false;
+        return CodecStatus::InvalidArguments;
+    }
+    if (d.M == 0u || shard_bytes == 0u) {
+        out_match = true;
+        return CodecStatus::Ok;
+    }
+    if (!original_data || !recovery_data) {
+        out_match = false;
+        return CodecStatus::InvalidArguments;
+    }
+    const size_t req_ws = verify_workspace_bytes(shard_bytes);
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+        out_match = false;
+        return CodecStatus::WorkspaceTooSmall;
+    }
+    if (!workspace.data() || !is_aligned64(workspace.data())) {
+        out_match = false;
+        return CodecStatus::UnalignedBuffer;
+    }
+
+    const uint32_t isa_tier = sec_isa_tier_from_r2a_name_4b(d.kt ? d.kt->isa_name : nullptr);
+    const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier);
+    std::atomic<uint32_t> mismatch{0u};
+    const V4bVerifyCtx vctx{&sec, &mismatch};
+
+    const size_t raw_cap = (size_t{16u} * 1024u * 1024u) / static_cast<size_t>(d.M);
+    const size_t v_tile_cap = (raw_cap >= 128u) ? ((raw_cap / 128u) * 128u) : size_t{128u};
+
+    if (!d.has_direct_encode()) {
+        auto** all_shards = reinterpret_cast<uint8_t**>(workspace.data());
+        uint8_t* mask = workspace.data() + align64_sz(static_cast<size_t>(d.N) * sizeof(uint8_t*));
+        std::memset(mask, 0, d.N);
+        for (uint32_t i = 0u; i < d.K; ++i) {
+            all_shards[i] = const_cast<uint8_t*>(static_cast<const uint8_t*>(original_data[i]));
+        }
+        for (uint32_t i = 0u; i < d.M; ++i) {
+            all_shards[d.K + i] =
+                const_cast<uint8_t*>(static_cast<const uint8_t*>(recovery_data[i]));
+            mask[d.K + i] = 1u;
+        }
+        const auto& p = *d.cached_enc_plan.data;
+        Impl::M1Locator loc1{};
+        Impl::M2Locator loc2{};
+        if (d.M2 == 1u) {
+            loc1.lam = p.m1_lam.data();
+            loc1.lam_d_inv = p.m1_lam_d_inv.data();
+            loc1.is_erased = p.m1_is_erased.data();
+            loc1.is_virt = p.m1_is_virt.data();
+            loc1.coset_erased_all = p.m1_coset_erased_all;
+            loc1.coset_erased_data = p.m1_coset_erased_data;
+            loc1.coset_surv_virt = p.m1_coset_surv_virt;
+            loc1.has_erased_data = false;
+            loc1.need_parity_reencode = true;
+        } else {
+            loc2.lam = p.m2_lam.data();
+            loc2.lam_d_inv = p.m2_lam_d_inv.data();
+            loc2.is_erased = p.m2_is_erased.data();
+            for (int c = 0; c < 4; ++c) {
+                loc2.coset_has_surviving[c] = p.m2_coset_has_surv[c];
+                loc2.coset_has_requested[c] = p.m2_coset_req_all[c];
+            }
+            loc2.inner_req = p.m2_inner_req_all;
+        }
+        for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+            if (mismatch.load(std::memory_order_acquire) != 0u) break;
+            const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
+            const CodecStatus st = d.dispatch_decode(
+                all_shards, mask, loc1, loc2, cur_slice, workspace, pool, cfg_.parallel_strategy,
+                DecodeMode::RecoverAllErased, base, &vctx);
+            if (st != CodecStatus::Ok) {
+                out_match = false;
+                return st;
+            }
+        }
+        out_match = (mismatch.load(std::memory_order_acquire) == 0u);
+        return CodecStatus::Ok;
+    }
+
+    for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+        if (mismatch.load(std::memory_order_acquire) != 0u) break;
+        const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
+        const CodecStatus st = d.dispatch_direct_encode(
+            V4bPtrSlice{nullptr, original_data}, nullptr, recovery_data, cur_slice, workspace, pool,
+            cfg_.parallel_strategy, nullptr, base, &vctx);
+        if (st != CodecStatus::Ok) {
+            out_match = false;
+            return st;
+        }
+    }
+    out_match = (mismatch.load(std::memory_order_acquire) == 0u);
+    return CodecStatus::Ok;
 }
 
 CodecStatus Regime2AVariant4BCodec::decode_with_plan(const DecodePlan& plan,

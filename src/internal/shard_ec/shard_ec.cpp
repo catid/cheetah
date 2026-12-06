@@ -1,0 +1,6045 @@
+// Baseline-ISA Shard-Level Verification & Errors-and-Erasures Orchestrator (v1.1+)
+//   - Implements docs/shard_ec_design.md (V2.3) with 0 hot-path heap allocations,
+//     0 non-baseline SIMD instructions, 0 mutable global state, and 100% 5-ISA parity.
+
+#include "shard_ec/shard_ec.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+#include "fafft/gf256.hpp"
+#include "fafft/gf65536_tower.hpp"
+#include "shard_ec/shard_ec_kernels.hpp"
+
+namespace fafft::shard_ec {
+
+// ============================================================================
+// Runtime ISA Kernel Table Dispatch (Defined ONLY in this Baseline-ISA TU)
+// ============================================================================
+
+const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept {
+    switch (static_cast<CheetahCpuIsa>(isa_tier)) {
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        case CHEETAH_ISA_AVX2_GFNI:
+            return get_shard_ec_kernels_gfni();
+        case CHEETAH_ISA_AVX2:
+            return get_shard_ec_kernels_avx2();
+        case CHEETAH_ISA_SSSE3:
+            return get_shard_ec_kernels_ssse3();
+#endif
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+        case CHEETAH_ISA_NEON:
+            return get_shard_ec_kernels_neon();
+#endif
+        case CHEETAH_ISA_SCALAR:
+        default:
+            return get_shard_ec_kernels_scalar();
+    }
+}
+
+namespace {
+
+// ============================================================================
+// Section 1: Constants, Compile-Time Field Tables & Uniform FieldOps Adapter
+// ============================================================================
+
+constexpr uint32_t kPathAMaxTargets = 16u;
+constexpr size_t   kDefaultCapSynBytes = size_t{64u} * 1024u * 1024u;
+constexpr size_t   kMode1SliceMinBytes = size_t{4096u};
+constexpr uint64_t kProjSalt = 0x5EED1234ULL;
+constexpr size_t   kDirectFmaCap = size_t{2000000u};
+constexpr uint32_t kPrefixBmLen = 512u;
+constexpr uint32_t kHgcdLeafDeg = 64u;
+constexpr uint32_t kMaxHgcdFrames = 24u;  // ceil(log2(2^24 / 64)) + 1 = 19; 24 gives margin.
+
+constexpr std::array<uint8_t, 8> kCantor8 = {
+    0x01u, 0xBCu, 0x5Cu, 0x0Cu, 0xAEu, 0x5Au, 0x0Eu, 0x84u
+};
+
+inline bool is_aligned64(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & uintptr_t{63u}) == 0u;
+}
+
+inline constexpr uint32_t next_pow2_u32(uint32_t v) noexcept {
+    if (v <= 1u) return 1u;
+    return uint32_t{1u} << (32u - static_cast<uint32_t>(std::countl_zero(v - 1u)));
+}
+
+inline constexpr uint32_t log2_pow2_u32(uint32_t v) noexcept {
+    return (v <= 1u) ? 0u : static_cast<uint32_t>(std::countr_zero(v));
+}
+
+inline constexpr uint64_t splitmix64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+// Compile-time immutable Cantor-8 forward/inverse LUTs & Artin-Schreier GF(2^8) solver LUT.
+struct CompileTimeGF8Tables {
+    std::array<uint8_t, 256> cb8_fwd{};
+    std::array<uint8_t, 256> cb8_inv{};
+    std::array<uint8_t, 256> as_solve8{};  // For Tr(tau)==0, t^2 ^ t == tau.
+    std::array<uint8_t, 256> exp_g3{};     // 0x03^j (matches Regime0DirectGF256 RAID-6).
+    std::array<uint8_t, 256> log_g3{};     // log_{0x03}(x) for x != 0.
+
+    constexpr CompileTimeGF8Tables() noexcept {
+        for (uint32_t idx = 0u; idx < 256u; ++idx) {
+            uint8_t v = 0u;
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                if ((idx >> b) & 1u) v ^= kCantor8[b];
+            }
+            cb8_fwd[idx] = v;
+            cb8_inv[v] = static_cast<uint8_t>(idx);
+        }
+        for (uint32_t t = 0u; t < 256u; ++t) {
+            const uint8_t tt = static_cast<uint8_t>(t);
+            const uint8_t tau = static_cast<uint8_t>(gf256_square(tt) ^ tt);
+            if (as_solve8[tau] == 0u && tau != 0u) {
+                as_solve8[tau] = tt;
+            }
+        }
+        as_solve8[0] = 0u;
+
+        uint8_t cur = 1u;
+        for (uint32_t j = 0u; j < 255u; ++j) {
+            exp_g3[j] = cur;
+            log_g3[cur] = static_cast<uint8_t>(j);
+            cur = gf256_mul(cur, 0x03u);
+        }
+        exp_g3[255] = 1u;
+        log_g3[0] = 0u;
+    }
+};
+
+constexpr CompileTimeGF8Tables kGF8Tbl{};
+
+// Uniform zero-overhead arithmetic adapter over GF(2^8), GF(2^16), and GF(2^32).
+struct FieldOps {
+    uint8_t  bits = 8u;
+    uint8_t  sym_bytes = 1u;
+    uint8_t  alpha = kDefaultTowerAlpha;
+    uint16_t beta = kDefaultTower32Beta;
+
+    static constexpr FieldOps make(uint8_t field_bits,
+                                   uint8_t tower_alpha = kDefaultTowerAlpha,
+                                   uint16_t tower_beta = kDefaultTower32Beta) noexcept {
+        FieldOps f{};
+        f.bits = field_bits;
+        f.sym_bytes = static_cast<uint8_t>(field_bits >> 3u);
+        f.alpha = tower_alpha;
+        f.beta = tower_beta;
+        return f;
+    }
+
+    inline uint32_t mask() const noexcept {
+        return (bits == 32u) ? 0xFFFFFFFFu : ((uint32_t{1u} << bits) - 1u);
+    }
+
+    inline uint32_t max_fft_cap() const noexcept {
+        if (bits == 8u) return 256u;
+        if (bits == 16u) return 65536u;
+        return 1u << 24u;
+    }
+
+    inline uint32_t mul(uint32_t a, uint32_t b) const noexcept {
+        if (a == 0u || b == 0u) return 0u;
+        if (a == 1u) return b;
+        if (b == 1u) return a;
+        if (bits == 8u) {
+            return gf256_mul(static_cast<uint8_t>(a), static_cast<uint8_t>(b));
+        }
+        if (bits == 16u) {
+            return tower_mul(static_cast<uint16_t>(a), static_cast<uint16_t>(b), alpha);
+        }
+        return tower32_mul(a, b, alpha, beta);
+    }
+
+    inline uint32_t sq(uint32_t a) const noexcept {
+        if (a <= 1u) return a;
+        if (bits == 8u) {
+            return gf256_square(static_cast<uint8_t>(a));
+        }
+        if (bits == 16u) {
+            return tower_square(static_cast<uint16_t>(a), alpha);
+        }
+        return tower32_square(a, alpha, beta);
+    }
+
+    inline uint32_t inv(uint32_t a) const noexcept {
+        if (a <= 1u) return a;
+        if (bits == 8u) {
+            return gf256_inv(static_cast<uint8_t>(a));
+        }
+        if (bits == 16u) {
+            return tower_inv(static_cast<uint16_t>(a), alpha);
+        }
+        return tower32_inv(a, alpha, beta);
+    }
+
+    inline uint32_t div(uint32_t a, uint32_t b) const noexcept {
+        if (a == 0u || b == 0u) return 0u;
+        if (b == 1u) return a;
+        return mul(a, inv(b));
+    }
+
+    inline uint8_t trace(uint32_t x) const noexcept {
+        if (bits == 8u) return gf256_trace(static_cast<uint8_t>(x));
+        if (bits == 16u) return gf256_trace(static_cast<uint8_t>((x >> 8u) & 0xFFu));
+        return gf256_trace(static_cast<uint8_t>((x >> 24u) & 0xFFu));
+    }
+
+    // Solve t^2 + t = tau in F_{2^bits}; returns true and writes one root (other is t ^ 1).
+    inline bool artin_schreier_solve(uint32_t tau, uint32_t& out_t) const noexcept {
+        if (bits == 8u) {
+            const uint8_t t8 = static_cast<uint8_t>(tau);
+            if (gf256_trace(t8) != 0u) return false;
+            out_t = kGF8Tbl.as_solve8[t8];
+            return true;
+        }
+        if (bits == 16u) {
+            const uint8_t tau0 = static_cast<uint8_t>(tau & 0xFFu);
+            const uint8_t tau1 = static_cast<uint8_t>((tau >> 8u) & 0xFFu);
+            if (gf256_trace(tau1) != 0u) return false;
+            uint8_t t1 = kGF8Tbl.as_solve8[tau1];
+            uint8_t rhs0 = static_cast<uint8_t>(tau0 ^ gf256_mul(alpha, gf256_square(t1)));
+            if (gf256_trace(rhs0) != 0u) {
+                t1 ^= 1u;
+                rhs0 ^= alpha;
+            }
+            const uint8_t t0 = kGF8Tbl.as_solve8[rhs0];
+            out_t = static_cast<uint32_t>(t0) | (static_cast<uint32_t>(t1) << 8u);
+            return true;
+        }
+        // GF(2^32) = GF(2^16)[v] / (v^2 + v + beta)
+        const FieldOps f16 = FieldOps::make(16u, alpha, beta);
+        const uint16_t T0 = static_cast<uint16_t>(tau & 0xFFFFu);
+        const uint16_t T1 = static_cast<uint16_t>((tau >> 16u) & 0xFFFFu);
+        if (f16.trace(T1) != 0u) return false;
+        uint32_t t1_32 = 0u;
+        if (!f16.artin_schreier_solve(T1, t1_32)) return false;
+        uint16_t t1 = static_cast<uint16_t>(t1_32);
+        uint16_t R0 = static_cast<uint16_t>(T0 ^ tower_mul(beta, tower_square(t1, alpha), alpha));
+        if (f16.trace(R0) != 0u) {
+            t1 ^= 1u;
+            R0 ^= beta;
+        }
+        uint32_t t0_32 = 0u;
+        if (!f16.artin_schreier_solve(R0, t0_32)) return false;
+        out_t = (t0_32 & 0xFFFFu) | (static_cast<uint32_t>(t1) << 16u);
+        return true;
+    }
+
+    // Solve X^2 + b*X + c = 0 for two distinct roots (r1, r2).
+    inline bool solve_monic_quadratic(uint32_t b, uint32_t c,
+                                      uint32_t& r1, uint32_t& r2) const noexcept {
+        if (b == 0u) return false;
+        if (c == 0u) {
+            r1 = 0u;
+            r2 = b;
+            return true;
+        }
+        const uint32_t inv_b = inv(b);
+        const uint32_t tau = mul(c, sq(inv_b));
+        uint32_t t = 0u;
+        if (!artin_schreier_solve(tau, t)) return false;
+        r1 = mul(b, t);
+        r2 = r1 ^ b;
+        return true;
+    }
+
+    // Element accessors on typed raw buffers (1B / 2B / 4B per symbol).
+    inline uint32_t load_sym(const uint8_t* base, size_t idx) const noexcept {
+        if (sym_bytes == 1u) return base[idx];
+        if (sym_bytes == 2u) {
+            uint16_t v = 0u;
+            std::memcpy(&v, base + idx * 2u, 2u);
+            return v;
+        }
+        uint32_t v = 0u;
+        std::memcpy(&v, base + idx * 4u, 4u);
+        return v;
+    }
+
+    inline void store_sym(uint8_t* base, size_t idx, uint32_t val) const noexcept {
+        if (sym_bytes == 1u) {
+            base[idx] = static_cast<uint8_t>(val);
+        } else if (sym_bytes == 2u) {
+            const uint16_t v = static_cast<uint16_t>(val);
+            std::memcpy(base + idx * 2u, &v, 2u);
+        } else {
+            std::memcpy(base + idx * 4u, &val, 4u);
+        }
+    }
+
+    inline void xor_sym(uint8_t* base, size_t idx, uint32_t val) const noexcept {
+        if (val == 0u) return;
+        store_sym(base, idx, load_sym(base, idx) ^ val);
+    }
+
+    // Montgomery batch inversion in-place or out-of-place (1 inversion + 3n muls, 0 heap allocs).
+    // `vals` and `out` may alias only if `scratch` is disjoint (len >= n).
+    // Note: if vals[i] == 0, out[i] is set to 0 safely.
+    void batch_inv(const uint32_t* vals, uint32_t* out, uint32_t* scratch, size_t n) const noexcept {
+        if (n == 0u) return;
+        uint32_t acc = 1u;
+        for (size_t i = 0u; i < n; ++i) {
+            scratch[i] = acc;
+            if (vals[i] != 0u) {
+                acc = mul(acc, vals[i]);
+            }
+        }
+        uint32_t inv_acc = inv(acc);
+        for (size_t i = n; i > 0u; --i) {
+            const size_t idx = i - 1u;
+            const uint32_t v = vals[idx];
+            if (v == 0u) {
+                out[idx] = 0u;
+            } else {
+                out[idx] = mul(inv_acc, scratch[idx]);
+                inv_acc = mul(inv_acc, v);
+            }
+        }
+    }
+};
+
+// ============================================================================
+// Section 2: Cantor Points, Dyadic Coset Products & Stack-Only FastCantorCtx
+// ============================================================================
+
+inline uint32_t cantor_point(uint8_t bits, uint32_t idx) noexcept {
+    uint32_t p = kGF8Tbl.cb8_fwd[idx & 0xFFu];
+    if (bits >= 16u) {
+        p |= static_cast<uint32_t>(kGF8Tbl.cb8_fwd[(idx >> 8u) & 0xFFu]) << 8u;
+    }
+    if (bits >= 32u) {
+        p |= static_cast<uint32_t>(kGF8Tbl.cb8_fwd[(idx >> 16u) & 0xFFu]) << 16u;
+    }
+    return p;
+}
+
+inline bool cantor_point_to_index(uint8_t bits, uint32_t pt, uint32_t n_par, uint32_t& out_idx) noexcept {
+    if (bits == 32u && (pt >> 24u) != 0u) return false;
+    uint32_t idx = kGF8Tbl.cb8_inv[pt & 0xFFu];
+    if (bits >= 16u) {
+        idx |= static_cast<uint32_t>(kGF8Tbl.cb8_inv[(pt >> 8u) & 0xFFu]) << 8u;
+    }
+    if (bits >= 32u) {
+        idx |= static_cast<uint32_t>(kGF8Tbl.cb8_inv[(pt >> 16u) & 0xFFu]) << 16u;
+    }
+    if (idx >= n_par) return false;
+    out_idx = idx;
+    return true;
+}
+
+inline uint32_t eval_cantor_s_k(const FieldOps& f, uint32_t k, uint32_t x) noexcept {
+    uint32_t y = x;
+    for (uint32_t j = 0u; j < k; ++j) {
+        y = f.sq(y) ^ y;
+    }
+    return y;
+}
+
+struct DyadicCoset {
+    uint32_t base = 0u;
+    uint8_t  k = 0u;
+};
+
+// Fixed-capacity stack list of <= 48 aligned dyadic cosets partitioning [lo, hi) (hi <= 2^24).
+struct DyadicInterval {
+    std::array<DyadicCoset, 50> cosets{};
+    uint32_t count = 0u;
+
+    static DyadicInterval decompose(uint32_t lo, uint32_t hi) noexcept {
+        DyadicInterval di{};
+        uint32_t cur = lo;
+        while (cur < hi && di.count < di.cosets.size()) {
+            const uint32_t rem = hi - cur;
+            uint8_t k = 0u;
+            while (k < 24u) {
+                const uint32_t next_sz = uint32_t{1u} << (k + 1u);
+                if (next_sz > rem || (cur & (next_sz - 1u)) != 0u) break;
+                ++k;
+            }
+            di.cosets[di.count++] = DyadicCoset{cur, k};
+            cur += (uint32_t{1u} << k);
+        }
+        return di;
+    }
+
+    // Evaluate prod_{u in union(cosets)} (omega_{x_coord} ^ omega_u) (Cantor basis).
+    // If deriv_at_root == true, omits the factor (x ^ x) inside the containing coset
+    // (where s'_k(x ^ w_base) == 1 identically in Cantor basis!).
+    uint32_t eval_cantor(const FieldOps& f, uint32_t x_coord, bool deriv_at_root) const noexcept {
+        const uint32_t x_pt = cantor_point(f.bits, x_coord);
+        uint32_t acc = 1u;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t base = cosets[i].base;
+            const uint32_t k = cosets[i].k;
+            const uint32_t sz = uint32_t{1u} << k;
+            if (deriv_at_root && x_coord >= base && x_coord < base + sz) {
+                continue;
+            }
+            const uint32_t diff = x_pt ^ cantor_point(f.bits, base);
+            acc = f.mul(acc, eval_cantor_s_k(f, k, diff));
+        }
+        return acc;
+    }
+};
+
+// Standard binary-basis subspace polynomial context for DirectGF8/GF16 fast O(log^2 R) v_par!
+// W_k = {0, 1, ..., 2^k - 1} spanned by {2^0, 2^1, ..., 2^{k-1}}.
+struct StdSubspacePolyCtx {
+    std::array<uint32_t, 16> p_basis{};  // p_j(2^j) for j = 0..15
+    std::array<uint32_t, 17> p_deriv{};  // p'_k = prod_{j=0..k-1} p_j(2^j)
+
+    void init(const FieldOps& f) noexcept {
+        p_deriv[0] = 1u;
+        const uint32_t lim = std::min<uint32_t>(16u, f.bits);
+        for (uint32_t j = 0u; j < lim; ++j) {
+            const uint32_t pj = eval_p(f, j, uint32_t{1u} << j);
+            p_basis[j] = pj;
+            p_deriv[j + 1u] = f.mul(p_deriv[j], pj);
+        }
+    }
+
+    uint32_t eval_p(const FieldOps& f, uint32_t k, uint32_t x) const noexcept {
+        uint32_t y = x;
+        for (uint32_t j = 0u; j < k; ++j) {
+            y = f.mul(y, y ^ p_basis[j]);
+        }
+        return y;
+    }
+
+    uint32_t eval_interval_deriv(const FieldOps& f,
+                                 const DyadicInterval& di,
+                                 uint32_t x_val) const noexcept {
+        uint32_t acc = 1u;
+        for (uint32_t i = 0u; i < di.count; ++i) {
+            const uint32_t base = di.cosets[i].base;
+            const uint32_t k = di.cosets[i].k;
+            const uint32_t sz = uint32_t{1u} << k;
+            if (x_val >= base && x_val < base + sz) {
+                acc = f.mul(acc, p_deriv[k]);
+            } else {
+                acc = f.mul(acc, eval_p(f, k, x_val ^ base));
+            }
+        }
+        return acc;
+    }
+};
+
+// Zero-heap, 4.7 KiB stack-only Cantor LCH-FFT context for ANY dim <= 24 and arbitrary gamma!
+struct FastCantorCtx {
+    FieldOps f{};
+    uint32_t dim = 0u;
+    uint32_t size = 1u;
+    uint32_t gamma = 0u;
+    std::array<uint32_t, 24> s_gamma{};
+    std::array<std::array<uint32_t, 24>, 24> s_basis{};
+    std::array<std::array<uint32_t, 24>, 24> tw_diff{};
+
+    void init(const FieldOps& field_ops, uint32_t m, uint32_t gamma_in = 0u) noexcept {
+        f = field_ops;
+        dim = m;
+        size = uint32_t{1u} << m;
+        gamma = gamma_in;
+        std::array<uint32_t, 24> cur_b{};
+        for (uint32_t j = 0u; j < m; ++j) {
+            const uint32_t tier = j >> 3u;
+            cur_b[j] = static_cast<uint32_t>(kCantor8[j & 7u]) << (8u * tier);
+        }
+        uint32_t cur_g = gamma_in;
+        for (uint32_t s = 0u; s < m; ++s) {
+            s_gamma[s] = cur_g;
+            for (uint32_t j = 0u; j < m; ++j) {
+                s_basis[s][j] = cur_b[j];
+            }
+            // Binary-increment prefix XOR table: tw_diff[s][k] = XOR_{j=0..k} s_basis[s][s+1+j]
+            uint32_t acc = 0u;
+            for (uint32_t k = 0u; s + 1u + k < m; ++k) {
+                acc ^= cur_b[s + 1u + k];
+                tw_diff[s][k] = acc;
+            }
+            // Advance Cantor subspace polynomial: y -> y^2 + y
+            for (uint32_t j = 0u; j < m; ++j) {
+                cur_b[j] = f.sq(cur_b[j]) ^ cur_b[j];
+            }
+            cur_g = f.sq(cur_g) ^ cur_g;
+        }
+    }
+
+    inline uint32_t stage_twiddle(uint32_t s, uint32_t blk_idx) const noexcept {
+        uint32_t tw = s_gamma[s];
+        uint32_t v = blk_idx;
+        while (v != 0u) {
+            const uint32_t k = static_cast<uint32_t>(std::countr_zero(v));
+            tw ^= s_basis[s][s + 1u + k];
+            v &= v - 1u;
+        }
+        return tw;
+    }
+};
+
+// Pure-XOR in-place Monomial <-> Cantor basis conversion (0 field multiplies, 0 heap allocs).
+// Works directly on typed arrays (uint8_t*, uint16_t*, uint32_t*).
+template <typename Elem>
+void taylor_expand_strided(Elem* arr, size_t off, size_t stride, size_t n, size_t D) noexcept {
+    if (n <= D) return;
+    const size_t half = n >> 1u;
+    const size_t shift = half - (half / D);
+    for (size_t i = n; i > half; --i) {
+        const size_t idx = i - 1u;
+        arr[off + (idx - shift) * stride] ^= arr[off + idx * stride];
+    }
+    taylor_expand_strided(arr, off, stride, half, D);
+    taylor_expand_strided(arr, off + half * stride, stride, half, D);
+}
+
+template <typename Elem>
+void taylor_unexpand_strided(Elem* arr, size_t off, size_t stride, size_t n, size_t D) noexcept {
+    if (n <= D) return;
+    const size_t half = n >> 1u;
+    taylor_unexpand_strided(arr, off, stride, half, D);
+    taylor_unexpand_strided(arr, off + half * stride, stride, half, D);
+    const size_t shift = half - (half / D);
+    for (size_t i = half; i < n; ++i) {
+        arr[off + (i - shift) * stride] ^= arr[off + i * stride];
+    }
+}
+
+template <typename Elem>
+void m2c_strided_inplace(Elem* arr, size_t off, size_t stride, size_t n) noexcept {
+    const uint32_t m = log2_pow2_u32(static_cast<uint32_t>(n));
+    if (m <= 1u) return;
+    uint32_t L = 1u;
+    while ((L << 1u) < m) L <<= 1u;
+    const size_t D = size_t{1u} << L;
+    const size_t M_out = n >> L;
+    taylor_expand_strided(arr, off, stride, n, D);
+    for (size_t r = 0u; r < D; ++r) {
+        m2c_strided_inplace(arr, off + r * stride, stride * D, M_out);
+    }
+    for (size_t q = 0u; q < M_out; ++q) {
+        m2c_strided_inplace(arr, off + q * D * stride, stride, D);
+    }
+}
+
+template <typename Elem>
+void c2m_strided_inplace(Elem* arr, size_t off, size_t stride, size_t n) noexcept {
+    const uint32_t m = log2_pow2_u32(static_cast<uint32_t>(n));
+    if (m <= 1u) return;
+    uint32_t L = 1u;
+    while ((L << 1u) < m) L <<= 1u;
+    const size_t D = size_t{1u} << L;
+    const size_t M_out = n >> L;
+    for (size_t q = 0u; q < M_out; ++q) {
+        c2m_strided_inplace(arr, off + q * D * stride, stride, D);
+    }
+    for (size_t r = 0u; r < D; ++r) {
+        c2m_strided_inplace(arr, off + r * stride, stride * D, M_out);
+    }
+    taylor_unexpand_strided(arr, off, stride, n, D);
+}
+
+inline void monomial_to_cantor_inplace_typed(const FieldOps& f, uint8_t* buf, size_t n) noexcept {
+    if (n <= 2u) return;
+    if (f.sym_bytes == 1u) {
+        m2c_strided_inplace<uint8_t>(buf, 0u, 1u, n);
+    } else if (f.sym_bytes == 2u) {
+        m2c_strided_inplace<uint16_t>(reinterpret_cast<uint16_t*>(buf), 0u, 1u, n);
+    } else {
+        m2c_strided_inplace<uint32_t>(reinterpret_cast<uint32_t*>(buf), 0u, 1u, n);
+    }
+}
+
+inline void cantor_to_monomial_inplace_typed(const FieldOps& f, uint8_t* buf, size_t n) noexcept {
+    if (n <= 2u) return;
+    if (f.sym_bytes == 1u) {
+        c2m_strided_inplace<uint8_t>(buf, 0u, 1u, n);
+    } else if (f.sym_bytes == 2u) {
+        c2m_strided_inplace<uint16_t>(reinterpret_cast<uint16_t*>(buf), 0u, 1u, n);
+    } else {
+        c2m_strided_inplace<uint32_t>(reinterpret_cast<uint32_t*>(buf), 0u, 1u, n);
+    }
+}
+
+// In-place scalar LCH forward & inverse FFT over typed buffers (0 heap allocs!).
+template <typename Elem>
+void lch_fft_inplace_elem(const FastCantorCtx& ctx, Elem* a) noexcept {
+    const FieldOps& f = ctx.f;
+    const uint32_t n = ctx.size;
+    for (uint32_t s = ctx.dim; s > 0u; --s) {
+        const uint32_t st = s - 1u;
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        const uint32_t num_grps = n >> (st + 1u);
+        uint32_t tw = ctx.s_gamma[st];
+        for (uint32_t blk_i = 0u; blk_i < num_grps; ++blk_i) {
+            const uint32_t blk = blk_i * step;
+            if (tw == 0u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    a[blk + half + i] ^= a[blk + i];
+                }
+            } else if (tw == 1u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const Elem lo = static_cast<Elem>(a[blk + i] ^ a[blk + half + i]);
+                    a[blk + half + i] = a[blk + i];
+                    a[blk + i] = lo;
+                }
+            } else {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint32_t hi = a[blk + half + i];
+                    const Elem lo = static_cast<Elem>(a[blk + i] ^ (hi != 0u ? f.mul(hi, tw) : 0u));
+                    a[blk + i] = lo;
+                    a[blk + half + i] = static_cast<Elem>(lo ^ hi);
+                }
+            }
+            if (blk_i + 1u < num_grps) {
+                tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + 1u))];
+            }
+        }
+    }
+}
+
+template <typename Elem>
+void lch_ifft_inplace_elem(const FastCantorCtx& ctx, Elem* a) noexcept {
+    const FieldOps& f = ctx.f;
+    const uint32_t n = ctx.size;
+    for (uint32_t st = 0u; st < ctx.dim; ++st) {
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        const uint32_t num_grps = n >> (st + 1u);
+        uint32_t tw = ctx.s_gamma[st];
+        for (uint32_t blk_i = 0u; blk_i < num_grps; ++blk_i) {
+            const uint32_t blk = blk_i * step;
+            if (tw == 0u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    a[blk + half + i] ^= a[blk + i];
+                }
+            } else if (tw == 1u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const Elem lo = a[blk + i];
+                    const Elem hi = a[blk + half + i];
+                    a[blk + i] = hi;
+                    a[blk + half + i] = static_cast<Elem>(lo ^ hi);
+                }
+            } else {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const Elem lo = a[blk + i];
+                    const Elem hi = static_cast<Elem>(lo ^ a[blk + half + i]);
+                    a[blk + half + i] = hi;
+                    a[blk + i] = static_cast<Elem>(lo ^ (hi != 0u ? f.mul(hi, tw) : 0u));
+                }
+            }
+            if (blk_i + 1u < num_grps) {
+                tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + 1u))];
+            }
+        }
+    }
+}
+
+inline void lch_fft_inplace_typed(const FastCantorCtx& ctx, uint8_t* buf) noexcept {
+    if (ctx.dim == 0u) return;
+    if (ctx.f.sym_bytes == 1u) {
+        lch_fft_inplace_elem<uint8_t>(ctx, buf);
+    } else if (ctx.f.sym_bytes == 2u) {
+        lch_fft_inplace_elem<uint16_t>(ctx, reinterpret_cast<uint16_t*>(buf));
+    } else {
+        lch_fft_inplace_elem<uint32_t>(ctx, reinterpret_cast<uint32_t*>(buf));
+    }
+}
+
+inline void lch_ifft_inplace_typed(const FastCantorCtx& ctx, uint8_t* buf) noexcept {
+    if (ctx.dim == 0u) return;
+    if (ctx.f.sym_bytes == 1u) {
+        lch_ifft_inplace_elem<uint8_t>(ctx, buf);
+    } else if (ctx.f.sym_bytes == 2u) {
+        lch_ifft_inplace_elem<uint16_t>(ctx, reinterpret_cast<uint16_t*>(buf));
+    } else {
+        lch_ifft_inplace_elem<uint32_t>(ctx, reinterpret_cast<uint32_t*>(buf));
+    }
+}
+
+// Compute the exact binary Laurent-division shifts {M - 2^j : sigma_{m,j} == 1, j < m}
+// for s_m(X) = sum_{j=0}^m sigma_{m,j} X^{2^j} in O(m) bit ops (0 heap allocs!).
+struct LaurentShifts {
+    std::array<uint32_t, 25> shifts{};
+    uint32_t count = 0u;
+
+    static LaurentShifts compute(uint32_t m) noexcept {
+        LaurentShifts out{};
+        // Bitmask of active powers 2^j in s_k(X): s_0(X) = X^{2^0} => mask = 1u.
+        // Recurrence s_{k+1}(X) = s_k(X)^2 ^ s_k(X) => mask ^= (mask << 1u)!
+        uint32_t mask = 1u;
+        for (uint32_t k = 0u; k < m; ++k) {
+            mask ^= (mask << 1u);
+        }
+        const uint32_t M = uint32_t{1u} << m;
+        // Iterate from highest j < m down to 0 so shifts (M - 2^j) are sorted ascending!
+        for (uint32_t j = m; j > 0u; --j) {
+            const uint32_t bit = j - 1u;
+            if ((mask >> bit) & 1u) {
+                out.shifts[out.count++] = M - (uint32_t{1u} << bit);
+            }
+        }
+        return out;
+    }
+};
+
+// ============================================================================
+// Section 3: Zero-Allocation PolyArena, LCH-FFT Poly-Mul, Prefix-BM & Half-GCD
+// ============================================================================
+
+struct PolySpan {
+    size_t off = 0u;
+    size_t len = 0u;
+
+    inline bool empty() const noexcept { return len == 0u; }
+    inline int64_t deg() const noexcept { return static_cast<int64_t>(len) - 1; }
+};
+
+struct Mat2Span {
+    PolySpan m00{};
+    PolySpan m01{};
+    PolySpan m10{};
+    PolySpan m11{};
+};
+
+// Strictly caller-workspace-backed bump-and-compact polynomial arena (0 heap allocs!).
+struct PolyArena {
+    FieldOps f{};
+    uint8_t* base = nullptr;
+    size_t   cap_syms = 0u;
+    size_t   top = 0u;
+    bool     oom = false;
+
+    void init(const FieldOps& field_ops, uint8_t* ptr, size_t byte_cap) noexcept {
+        f = field_ops;
+        base = ptr;
+        cap_syms = (f.sym_bytes > 0u) ? (byte_cap / f.sym_bytes) : 0u;
+        top = 0u;
+        oom = false;
+    }
+
+    inline size_t mark() const noexcept { return top; }
+    inline void restore(size_t m) noexcept { top = m; }
+
+    inline uint8_t* ptr_of(size_t sym_off) const noexcept {
+        return base + sym_off * f.sym_bytes;
+    }
+
+    inline uint32_t get(PolySpan p, size_t idx) const noexcept {
+        return (idx < p.len) ? f.load_sym(base, p.off + idx) : 0u;
+    }
+
+    inline void set(PolySpan p, size_t idx, uint32_t v) const noexcept {
+        f.store_sym(base, p.off + idx, v);
+    }
+
+    inline void xor_at(PolySpan p, size_t idx, uint32_t v) const noexcept {
+        if (v != 0u) f.xor_sym(base, p.off + idx, v);
+    }
+
+    PolySpan alloc_zero(size_t len) noexcept {
+        if (oom || len == 0u) return PolySpan{top, 0u};
+        if (len > cap_syms - top) {
+            oom = true;
+            return PolySpan{0u, 0u};
+        }
+        const size_t off = top;
+        top += len;
+        std::memset(ptr_of(off), 0, len * f.sym_bytes);
+        return PolySpan{off, len};
+    }
+
+    PolySpan alloc_uninit(size_t len) noexcept {
+        if (oom || len == 0u) return PolySpan{top, 0u};
+        if (len > cap_syms - top) {
+            oom = true;
+            return PolySpan{0u, 0u};
+        }
+        const size_t off = top;
+        top += len;
+        return PolySpan{off, len};
+    }
+
+    PolySpan trim(PolySpan p) const noexcept {
+        while (p.len > 0u && get(p, p.len - 1u) == 0u) {
+            --p.len;
+        }
+        return p;
+    }
+
+    PolySpan clone(PolySpan p) noexcept {
+        p = trim(p);
+        if (p.empty()) return PolySpan{top, 0u};
+        PolySpan out = alloc_uninit(p.len);
+        if (oom) return PolySpan{};
+        std::memcpy(ptr_of(out.off), ptr_of(p.off), p.len * f.sym_bytes);
+        return out;
+    }
+
+    PolySpan make_const(uint32_t c) noexcept {
+        if (c == 0u) return PolySpan{top, 0u};
+        PolySpan out = alloc_uninit(1u);
+        if (!oom) set(out, 0u, c);
+        return out;
+    }
+
+    PolySpan make_from_raw(const uint8_t* src, size_t len) noexcept {
+        while (len > 0u && f.load_sym(src, len - 1u) == 0u) --len;
+        if (len == 0u) return PolySpan{top, 0u};
+        PolySpan out = alloc_uninit(len);
+        if (oom) return PolySpan{};
+        std::memcpy(ptr_of(out.off), src, len * f.sym_bytes);
+        return out;
+    }
+
+    // Compact `p` down to `dst_mark` (requires dst_mark <= p.off or p.empty()).
+    PolySpan compact_to(size_t dst_mark, PolySpan p) noexcept {
+        p = trim(p);
+        if (oom) return PolySpan{};
+        if (p.empty()) {
+            top = dst_mark;
+            return PolySpan{dst_mark, 0u};
+        }
+        if (p.off != dst_mark) {
+            std::memmove(ptr_of(dst_mark), ptr_of(p.off), p.len * f.sym_bytes);
+        }
+        top = dst_mark + p.len;
+        return PolySpan{dst_mark, p.len};
+    }
+
+    // Compact 2 spans (requires dst_mark <= a.off <= b.off for non-empty spans).
+    void compact_pair_to(size_t dst_mark, PolySpan& a, PolySpan& b) noexcept {
+        a = trim(a);
+        b = trim(b);
+        if (oom) return;
+        size_t cur = dst_mark;
+        if (!a.empty()) {
+            if (a.off != cur) std::memmove(ptr_of(cur), ptr_of(a.off), a.len * f.sym_bytes);
+            a.off = cur;
+            cur += a.len;
+        } else {
+            a.off = cur;
+        }
+        if (!b.empty()) {
+            if (b.off != cur) std::memmove(ptr_of(cur), ptr_of(b.off), b.len * f.sym_bytes);
+            b.off = cur;
+            cur += b.len;
+        } else {
+            b.off = cur;
+        }
+        top = cur;
+    }
+
+    // Compact Mat2Span (requires dst_mark <= m00.off <= m01.off <= m10.off <= m11.off for non-empty).
+    Mat2Span compact_mat2_to(size_t dst_mark, Mat2Span m) noexcept {
+        PolySpan* ps[4] = {&m.m00, &m.m01, &m.m10, &m.m11};
+        size_t cur = dst_mark;
+        for (int i = 0; i < 4; ++i) {
+            *ps[i] = trim(*ps[i]);
+            if (oom) return Mat2Span{};
+            if (!ps[i]->empty()) {
+                if (ps[i]->off != cur) {
+                    std::memmove(ptr_of(cur), ptr_of(ps[i]->off), ps[i]->len * f.sym_bytes);
+                }
+                ps[i]->off = cur;
+                cur += ps[i]->len;
+            } else {
+                ps[i]->off = cur;
+            }
+        }
+        top = cur;
+        return m;
+    }
+
+    PolySpan add(PolySpan a, PolySpan b) noexcept {
+        a = trim(a);
+        b = trim(b);
+        const size_t n = std::max(a.len, b.len);
+        if (n == 0u) return PolySpan{top, 0u};
+        PolySpan out = alloc_zero(n);
+        if (oom) return PolySpan{};
+        for (size_t i = 0u; i < a.len; ++i) set(out, i, get(a, i));
+        for (size_t i = 0u; i < b.len; ++i) xor_at(out, i, get(b, i));
+        out = trim(out);
+        top = out.off + out.len;
+        return out;
+    }
+
+    PolySpan scale(PolySpan a, uint32_t c) noexcept {
+        a = trim(a);
+        if (c == 0u || a.empty()) return PolySpan{top, 0u};
+        if (c == 1u) return clone(a);
+        PolySpan out = alloc_uninit(a.len);
+        if (oom) return PolySpan{};
+        for (size_t i = 0u; i < a.len; ++i) {
+            set(out, i, f.mul(get(a, i), c));
+        }
+        return trim(out);
+    }
+
+    PolySpan shift_right(PolySpan a, size_t k) noexcept {
+        a = trim(a);
+        if (k == 0u) return clone(a);
+        if (k >= a.len) return PolySpan{top, 0u};
+        const size_t n = a.len - k;
+        PolySpan out = alloc_uninit(n);
+        if (oom) return PolySpan{};
+        std::memcpy(ptr_of(out.off), ptr_of(a.off + k), n * f.sym_bytes);
+        return trim(out);
+    }
+
+    PolySpan slice_low(PolySpan a, size_t max_len) noexcept {
+        a = trim(a);
+        const size_t n = std::min(a.len, max_len);
+        if (n == 0u) return PolySpan{top, 0u};
+        PolySpan out = alloc_uninit(n);
+        if (oom) return PolySpan{};
+        std::memcpy(ptr_of(out.off), ptr_of(a.off), n * f.sym_bytes);
+        out = trim(out);
+        top = out.off + out.len;
+        return out;
+    }
+
+    PolySpan square_char2(PolySpan a) noexcept {
+        a = trim(a);
+        if (a.empty()) return PolySpan{top, 0u};
+        const size_t n = 2u * a.len - 1u;
+        PolySpan out = alloc_zero(n);
+        if (oom) return PolySpan{};
+        for (size_t i = 0u; i < a.len; ++i) {
+            const uint32_t c = get(a, i);
+            if (c != 0u) set(out, 2u * i, f.sq(c));
+        }
+        return trim(out);
+    }
+
+    uint32_t eval_horner(PolySpan p, uint32_t x) const noexcept {
+        p = trim(p);
+        uint32_t acc = 0u;
+        for (size_t i = p.len; i > 0u; --i) {
+            acc = f.mul(acc, x) ^ get(p, i - 1u);
+        }
+        return acc;
+    }
+};
+
+// Strictly caller-workspace-backed FFT scratch (carved from Overlay 2.solv_fft_mul: 5 * align64(fft_sz * sb)).
+struct FftMulScratch {
+    FieldOps f{};
+    uint8_t* buf[5]{};
+    size_t   slot_syms = 0u;
+    uint32_t max_cap = 256u;
+
+    void init(const FieldOps& field_ops, uint8_t* ptr, size_t slot_bytes_aligned, uint32_t fft_sz) noexcept {
+        f = field_ops;
+        slot_syms = fft_sz;
+        max_cap = field_ops.max_fft_cap();
+        for (int i = 0; i < 5; ++i) {
+            buf[i] = ptr + static_cast<size_t>(i) * slot_bytes_aligned;
+        }
+    }
+};
+
+PolySpan poly_mul_schoolbook(PolyArena& arena, PolySpan a, PolySpan b, size_t trunc_n = SIZE_MAX) noexcept {
+    a = arena.trim(a);
+    b = arena.trim(b);
+    if (trunc_n < a.len) a = arena.trim(PolySpan{a.off, trunc_n});
+    if (trunc_n < b.len) b = arena.trim(PolySpan{b.off, trunc_n});
+    if (a.empty() || b.empty()) return PolySpan{arena.top, 0u};
+    const size_t full_len = a.len + b.len - 1u;
+    const size_t out_len = std::min(full_len, trunc_n);
+    PolySpan out = arena.alloc_zero(out_len);
+    if (arena.oom) return PolySpan{};
+    const FieldOps& f = arena.f;
+    for (size_t i = 0u; i < a.len; ++i) {
+        const uint32_t ai = arena.get(a, i);
+        if (ai == 0u) continue;
+        const size_t j_lim = std::min(b.len, out_len - i);
+        for (size_t j = 0u; j < j_lim; ++j) {
+            const uint32_t bj = arena.get(b, j);
+            if (bj != 0u) {
+                arena.xor_at(out, i + j, f.mul(ai, bj));
+            }
+        }
+    }
+    out = arena.trim(out);
+    arena.top = out.off + out.len;
+    return out;
+}
+
+// Universal strictly in-place 2-buffer Cantor LCH-FFT polynomial multiplication (Astra [P0-6]!):
+//   - Single-transform branch uses strictly buf[0] (`ea`) and buf[1] (`eb`).
+//   - Blocked chunk-pair branch (when full_len > max_cap) ALSO uses strictly buf[0] & buf[1].
+PolySpan poly_mul_lch(PolyArena& arena,
+                      FftMulScratch& fft,
+                      PolySpan a,
+                      PolySpan b,
+                      bool use_fft,
+                      size_t trunc_n = SIZE_MAX) noexcept {
+    a = arena.trim(a);
+    b = arena.trim(b);
+    if (trunc_n < a.len) a = arena.trim(PolySpan{a.off, trunc_n});
+    if (trunc_n < b.len) b = arena.trim(PolySpan{b.off, trunc_n});
+    if (a.empty() || b.empty()) return PolySpan{arena.top, 0u};
+    const size_t full_len = a.len + b.len - 1u;
+    const size_t out_len = std::min(full_len, trunc_n);
+    if (!use_fft || std::min(a.len, b.len) <= 16u || out_len <= 32u) {
+        return poly_mul_schoolbook(arena, a, b, trunc_n);
+    }
+
+    const FieldOps& f = arena.f;
+    const size_t sb = f.sym_bytes;
+    const uint32_t cap = std::min<uint32_t>(fft.max_cap, static_cast<uint32_t>(fft.slot_syms));
+
+    if (full_len <= cap) {
+        const uint32_t sz = next_pow2_u32(static_cast<uint32_t>(full_len));
+        const uint32_t dim = log2_pow2_u32(sz);
+        FastCantorCtx ctx{};
+        ctx.init(f, dim, 0u);
+
+        uint8_t* ea = fft.buf[0];
+        uint8_t* eb = fft.buf[1];
+        std::memcpy(ea, arena.ptr_of(a.off), a.len * sb);
+        if (sz > a.len) std::memset(ea + a.len * sb, 0, (sz - a.len) * sb);
+        monomial_to_cantor_inplace_typed(f, ea, sz);
+        lch_fft_inplace_typed(ctx, ea);
+
+        std::memcpy(eb, arena.ptr_of(b.off), b.len * sb);
+        if (sz > b.len) std::memset(eb + b.len * sb, 0, (sz - b.len) * sb);
+        monomial_to_cantor_inplace_typed(f, eb, sz);
+        lch_fft_inplace_typed(ctx, eb);
+
+        for (uint32_t i = 0u; i < sz; ++i) {
+            const uint32_t va = f.load_sym(ea, i);
+            const uint32_t vb = f.load_sym(eb, i);
+            f.store_sym(ea, i, (va != 0u && vb != 0u) ? f.mul(va, vb) : 0u);
+        }
+        lch_ifft_inplace_typed(ctx, ea);
+        cantor_to_monomial_inplace_typed(f, ea, sz);
+
+        size_t trimmed = out_len;
+        while (trimmed > 0u && f.load_sym(ea, trimmed - 1u) == 0u) --trimmed;
+        if (trimmed == 0u) return PolySpan{arena.top, 0u};
+        PolySpan out = arena.alloc_uninit(trimmed);
+        if (arena.oom) return PolySpan{};
+        std::memcpy(arena.ptr_of(out.off), ea, trimmed * sb);
+        return out;
+    }
+
+    // Blocked chunked convolution: strictly 2 size-cap in-place FFT buffers (`ea`, `eb`)!
+    const uint32_t B = cap >> 1u;
+    const uint32_t n_a = static_cast<uint32_t>((a.len + B - 1u) / B);
+    const uint32_t n_b = static_cast<uint32_t>((b.len + B - 1u) / B);
+    FastCantorCtx ctx{};
+    ctx.init(f, log2_pow2_u32(cap), 0u);
+
+    PolySpan out = arena.alloc_zero(out_len);
+    if (arena.oom) return PolySpan{};
+    uint8_t* ea = fft.buf[0];
+    uint8_t* eb = fft.buf[1];
+
+    for (uint32_t i = 0u; i < n_a; ++i) {
+        if (static_cast<size_t>(i) * B >= out_len) break;
+        const size_t lo_a = static_cast<size_t>(i) * B;
+        const size_t cnt_a = std::min<size_t>(B, a.len - lo_a);
+        std::memcpy(ea, arena.ptr_of(a.off + lo_a), cnt_a * sb);
+        std::memset(ea + cnt_a * sb, 0, (cap - cnt_a) * sb);
+        monomial_to_cantor_inplace_typed(f, ea, cap);
+        lch_fft_inplace_typed(ctx, ea);
+
+        for (uint32_t j = 0u; j < n_b; ++j) {
+            const size_t base_pos = static_cast<size_t>(i + j) * B;
+            if (base_pos >= out_len) continue;
+            const size_t lo_b = static_cast<size_t>(j) * B;
+            const size_t cnt_b = std::min<size_t>(B, b.len - lo_b);
+            std::memcpy(eb, arena.ptr_of(b.off + lo_b), cnt_b * sb);
+            std::memset(eb + cnt_b * sb, 0, (cap - cnt_b) * sb);
+            monomial_to_cantor_inplace_typed(f, eb, cap);
+            lch_fft_inplace_typed(ctx, eb);
+
+            for (uint32_t k = 0u; k < cap; ++k) {
+                const uint32_t va = f.load_sym(ea, k);
+                const uint32_t vb = f.load_sym(eb, k);
+                f.store_sym(eb, k, (va != 0u && vb != 0u) ? f.mul(va, vb) : 0u);
+            }
+            lch_ifft_inplace_typed(ctx, eb);
+            cantor_to_monomial_inplace_typed(f, eb, cap);
+
+            const size_t lim = std::min<size_t>(size_t{2u} * B - 1u, out_len - base_pos);
+            for (size_t k = 0u; k < lim; ++k) {
+                const uint32_t v = f.load_sym(eb, k);
+                if (v != 0u) arena.xor_at(out, base_pos + k, v);
+            }
+        }
+    }
+    out = arena.trim(out);
+    arena.top = out.off + out.len;
+    return out;
+}
+
+// Schoolbook polynomial divmod in PolyArena. Compacted to `dst_mark` on return.
+void poly_divmod_schoolbook(PolyArena& arena,
+                            PolySpan a,
+                            PolySpan b,
+                            PolySpan& out_q,
+                            PolySpan& out_r) noexcept {
+    const size_t m0 = arena.mark();
+    PolySpan r = arena.clone(a);
+    b = arena.trim(b);
+    if (arena.oom || b.empty()) {
+        out_q = PolySpan{};
+        out_r = PolySpan{};
+        return;
+    }
+    const size_t db = b.len - 1u;
+    if (r.len <= db) {
+        out_q = PolySpan{m0, 0u};
+        out_r = arena.compact_to(m0, r);
+        return;
+    }
+    const FieldOps& f = arena.f;
+    const uint32_t inv_lb = f.inv(arena.get(b, db));
+    PolySpan q = arena.alloc_zero(r.len - db);
+    if (arena.oom) return;
+
+    while (r.len > db) {
+        const size_t dr = r.len - 1u;
+        const uint32_t coef = f.mul(arena.get(r, dr), inv_lb);
+        const size_t sh = dr - db;
+        arena.set(q, sh, coef);
+        for (size_t j = 0u; j <= db; ++j) {
+            const uint32_t bj = arena.get(b, j);
+            if (bj != 0u) {
+                arena.xor_at(r, sh + j, f.mul(coef, bj));
+            }
+        }
+        r = arena.trim(r);
+    }
+    // Note: r was allocated BEFORE q! Swap-compact cleanly via temp or allocate q first!
+    // Wait: copy q above r, or allocate q BEFORE r so q.off < r.off!
+    // Let's preserve strict ascending order by copying r after q cleanly:
+    PolySpan q_tr = arena.trim(q);
+    PolySpan r_tr = arena.trim(r);
+    // Since r.off == m0 and q.off >= m0 + original_r.len, move q to m0 + r_tr.len? No, just copy r_tr after q_tr!
+    PolySpan r_copy = arena.clone(r_tr);
+    arena.compact_pair_to(m0, q_tr, r_copy);
+    out_q = q_tr;
+    out_r = r_copy;
+}
+
+// Characteristic-2 Newton-reciprocal fast polynomial division (Astra [P1-4]):
+//   g_{2k} = (rev(b) mod x^{2k}) * g_k(x)^2 mod x^{2k}  (1 poly mul per doubling step!)
+//   r = a[:db] ^ (q * b[:db])[:db]  (half-width remainder!)
+void poly_divmod_newton(PolyArena& arena,
+                        FftMulScratch& fft,
+                        PolySpan a,
+                        PolySpan b,
+                        bool use_fft,
+                        PolySpan& out_q,
+                        PolySpan& out_r) noexcept {
+    a = arena.trim(a);
+    b = arena.trim(b);
+    if (arena.oom || b.empty()) {
+        out_q = PolySpan{};
+        out_r = PolySpan{};
+        return;
+    }
+    const size_t m0 = arena.mark();
+    if (a.len < b.len) {
+        out_q = PolySpan{m0, 0u};
+        out_r = arena.clone(a);
+        return;
+    }
+    const size_t da = a.len - 1u;
+    const size_t db = b.len - 1u;
+    const size_t q_len = da - db + 1u;
+    if (!use_fft || q_len < kHgcdLeafDeg || db < kHgcdLeafDeg) {
+        poly_divmod_schoolbook(arena, a, b, out_q, out_r);
+        return;
+    }
+
+    const FieldOps& f = arena.f;
+    // Build rev_a[0..q_len-1] and rev_b[0..min(q_len, db+1)-1]
+    PolySpan rev_a = arena.alloc_uninit(q_len);
+    const size_t rb_len = std::min(q_len, db + 1u);
+    PolySpan rev_b = arena.alloc_uninit(rb_len);
+    if (arena.oom) return;
+    for (size_t i = 0u; i < q_len; ++i) arena.set(rev_a, i, arena.get(a, da - i));
+    for (size_t i = 0u; i < rb_len; ++i) arena.set(rev_b, i, arena.get(b, db - i));
+
+    const size_t g_mark = arena.mark();
+    PolySpan g = arena.make_const(f.inv(arena.get(rev_b, 0u)));
+    size_t k = 1u;
+    while (k < q_len && !arena.oom) {
+        const size_t k2 = std::min(2u * k, q_len);
+        const size_t g_sq_len = std::min(k2, 2u * g.len - 1u);
+        PolySpan g_sq = arena.alloc_zero(g_sq_len);
+        if (arena.oom) return;
+        for (size_t i = 0u; i < g.len; ++i) {
+            const size_t idx = 2u * i;
+            if (idx >= g_sq_len) break;
+            const uint32_t gi = arena.get(g, i);
+            if (gi != 0u) arena.set(g_sq, idx, f.sq(gi));
+        }
+        // Release old g immediately by compacting g_sq down to g_mark!
+        g_sq = arena.compact_to(g_mark, g_sq);
+        const PolySpan rb_slice{rev_b.off, std::min(k2, rev_b.len)};
+        PolySpan g_new = poly_mul_lch(arena, fft, rb_slice, g_sq, true, k2);
+        g = arena.compact_to(g_mark, g_new);
+        k = k2;
+    }
+
+    // Compute rev_q = rev_a * g mod x^{q_len}, then reverse into q at m0!
+    PolySpan rev_q = poly_mul_lch(arena, fft, rev_a, g, true, q_len);
+    if (arena.oom) return;
+    // Reverse rev_q into fresh q right above rev_q, then compact q down to m0!
+    PolySpan q_tmp = arena.alloc_zero(q_len);
+    if (arena.oom) return;
+    const size_t rq_lim = std::min(rev_q.len, q_len);
+    for (size_t i = 0u; i < rq_lim; ++i) {
+        arena.set(q_tmp, q_len - 1u - i, arena.get(rev_q, i));
+    }
+    PolySpan q = arena.compact_to(m0, q_tmp);
+
+    // Half-width remainder: r = a[:db] ^ (q * b[:db])[:db]
+    const size_t r_mark = arena.mark();
+    const PolySpan b_lo{b.off, db};
+    PolySpan qb_lo = poly_mul_lch(arena, fft, q, b_lo, true, db);
+    if (arena.oom) return;
+    PolySpan r_tmp = arena.alloc_zero(db);
+    if (arena.oom) return;
+    const size_t a_lim = std::min(a.len, db);
+    for (size_t i = 0u; i < a_lim; ++i) arena.set(r_tmp, i, arena.get(a, i));
+    const size_t qb_lim = std::min(qb_lo.len, db);
+    for (size_t i = 0u; i < qb_lim; ++i) arena.xor_at(r_tmp, i, arena.get(qb_lo, i));
+    PolySpan r = arena.compact_to(r_mark, r_tmp);
+
+    out_q = q;
+    out_r = r;
+}
+
+PolySpan poly_gcd(PolyArena& arena, PolySpan a, PolySpan b) noexcept {
+    const size_t m0 = arena.mark();
+    PolySpan r0 = arena.clone(a);
+    PolySpan r1 = arena.clone(b);
+    while (!r1.empty() && !arena.oom) {
+        PolySpan q{}, r2{};
+        poly_divmod_schoolbook(arena, r0, r1, q, r2);
+        // Move (r1, r2) down to m0: r1.off <= r2.off always!
+        r0 = r1;
+        r1 = r2;
+        arena.compact_pair_to(m0, r0, r1);
+    }
+    if (arena.oom || r0.empty()) return PolySpan{m0, 0u};
+    const uint32_t inv_lead = arena.f.inv(arena.get(r0, r0.len - 1u));
+    if (inv_lead != 1u) {
+        for (size_t i = 0u; i < r0.len; ++i) {
+            arena.set(r0, i, arena.f.mul(arena.get(r0, i), inv_lead));
+        }
+    }
+    return arena.compact_to(m0, r0);
+}
+
+// Balanced binary product tree for Gamma(z) = prod_{a != 0} (1 + a*z) in O(s log^2 s) (0 heap allocs!).
+// Uses a flat level-by-level layout inside PolyArena (total size at each level <= s + num_polys <= 2s)!
+PolySpan build_gamma_product_tree(PolyArena& arena,
+                                  FftMulScratch& fft,
+                                  const uint32_t* erased_alphas,
+                                  uint32_t s,
+                                  bool use_fft) noexcept {
+    const size_t m0 = arena.mark();
+    // Collect nonzero erased alphas into consecutive degree-1 polynomials [1, a] at m0!
+    uint32_t nz_cnt = 0u;
+    for (uint32_t i = 0u; i < s; ++i) {
+        if (erased_alphas[i] != 0u) ++nz_cnt;
+    }
+    if (nz_cnt == 0u) {
+        return arena.make_const(1u);
+    }
+    // We store each level as packed polynomials of exact uniform stride `stride = step + 1`,
+    // where `step` doubles each round (1 -> 2 -> 4 -> ...).
+    // At level L, there are `cnt` polynomials, each stored in `slot_len = min(step + 1, nz_cnt + 1)`
+    // (Wait: exact lengths vary only for the last odd polynomial! Track `cur_cnt` and exact
+    // `cur_len_last` so ALL other polynomials have exact degree `step`!).
+    // Even simpler: compute level-by-level into `next_mark`, then compact `next_level` down to `m0`!
+    // Total memory at any time: cur_level (<= nz_cnt + cur_cnt <= 2*nz_cnt) + next_level (<= 2*nz_cnt)!
+    // Fits trivially in <= 4*s <= 4*R inside PolyArena!
+    PolySpan cur_buf = arena.alloc_uninit(size_t{2u} * nz_cnt);
+    if (arena.oom) return PolySpan{};
+    uint32_t pos = 0u;
+    for (uint32_t i = 0u; i < s; ++i) {
+        if (erased_alphas[i] != 0u) {
+            arena.set(cur_buf, size_t{2u} * pos, 1u);
+            arena.set(cur_buf, size_t{2u} * pos + 1u, erased_alphas[i]);
+            ++pos;
+        }
+    }
+
+    uint32_t cur_cnt = nz_cnt;
+    size_t   reg_deg = 1u;   // Degree of every polynomial 0 .. cur_cnt - 2
+    size_t   last_deg = 1u;  // Degree of polynomial cur_cnt - 1 (<= reg_deg)
+
+    while (cur_cnt > 1u && !arena.oom) {
+        const size_t reg_len = reg_deg + 1u;
+        const uint32_t nxt_cnt = (cur_cnt + 1u) >> 1u;
+        const size_t nxt_reg_deg = reg_deg * 2u;
+        const size_t nxt_reg_len = nxt_reg_deg + 1u;
+        const size_t nxt_last_deg =
+            ((cur_cnt & 1u) == 0u) ? (reg_deg + last_deg) : last_deg;
+        const size_t nxt_last_len = nxt_last_deg + 1u;
+        const size_t nxt_total =
+            static_cast<size_t>(nxt_cnt - 1u) * nxt_reg_len + nxt_last_len;
+
+        PolySpan nxt_buf = arena.alloc_zero(nxt_total);
+        if (arena.oom) return PolySpan{};
+
+        for (uint32_t pair = 0u; pair < (cur_cnt >> 1u); ++pair) {
+            const size_t off_a = cur_buf.off + static_cast<size_t>(2u * pair) * reg_len;
+            const size_t off_b = cur_buf.off + static_cast<size_t>(2u * pair + 1u) * reg_len;
+            const size_t len_b = (2u * pair + 1u == cur_cnt - 1u) ? (last_deg + 1u) : reg_len;
+            const size_t tmp_m = arena.mark();
+            PolySpan prod = poly_mul_lch(
+                arena, fft, PolySpan{off_a, reg_len}, PolySpan{off_b, len_b},
+                use_fft && (reg_len > 16u));
+            if (arena.oom) return PolySpan{};
+            const size_t dst_off = static_cast<size_t>(pair) * nxt_reg_len;
+            if (!prod.empty()) {
+                std::memcpy(arena.ptr_of(nxt_buf.off + dst_off),
+                            arena.ptr_of(prod.off),
+                            prod.len * arena.f.sym_bytes);
+            }
+            arena.restore(tmp_m);
+        }
+        if ((cur_cnt & 1u) != 0u) {
+            const size_t src_off = cur_buf.off + static_cast<size_t>(cur_cnt - 1u) * reg_len;
+            const size_t dst_off = static_cast<size_t>(nxt_cnt - 1u) * nxt_reg_len;
+            std::memcpy(arena.ptr_of(nxt_buf.off + dst_off),
+                        arena.ptr_of(src_off),
+                        nxt_last_len * arena.f.sym_bytes);
+        }
+        // Compact nxt_buf down to m0!
+        if (nxt_buf.off != m0) {
+            std::memmove(arena.ptr_of(m0), arena.ptr_of(nxt_buf.off),
+                         nxt_total * arena.f.sym_bytes);
+        }
+        cur_buf = PolySpan{m0, nxt_total};
+        arena.top = m0 + nxt_total;
+        cur_cnt = nxt_cnt;
+        reg_deg = nxt_reg_deg;
+        last_deg = nxt_last_deg;
+    }
+    return arena.trim(cur_buf);
+}
+
+// Tier 1: O(1) closed-form forward monic locator tilde_Lambda(X) for e <= 2.
+// Writes monic polynomial [c0, ..., c_{L-1}, 1] into PolyArena; returns true if solved.
+bool closed_form_small_errors(PolyArena& arena,
+                              const uint8_t* T_raw,
+                              uint32_t R_prime,
+                              PolySpan& out_tlam) noexcept {
+    const FieldOps& f = arena.f;
+    bool all_zero = true;
+    for (uint32_t i = 0u; i < R_prime; ++i) {
+        if (f.load_sym(T_raw, i) != 0u) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) {
+        out_tlam = arena.make_const(1u);
+        return true;
+    }
+    if (R_prime < 2u) return false;
+
+    const uint32_t T0 = f.load_sym(T_raw, 0u);
+    const uint32_t T1 = f.load_sym(T_raw, 1u);
+
+    // Try e = 1:
+    if (T0 != 0u) {
+        bool rest_zero = true;
+        for (uint32_t t = 1u; t < R_prime; ++t) {
+            if (f.load_sym(T_raw, t) != 0u) {
+                rest_zero = false;
+                break;
+            }
+        }
+        if (rest_zero) {
+            out_tlam = arena.alloc_zero(2u);
+            if (!arena.oom) arena.set(out_tlam, 1u, 1u);
+            return !arena.oom;
+        }
+        if (T1 != 0u) {
+            const uint32_t x1 = f.div(T1, T0);
+            bool ok = true;
+            for (uint32_t t = 2u; t < R_prime; ++t) {
+                if (f.load_sym(T_raw, t) != f.mul(x1, f.load_sym(T_raw, t - 1u))) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                out_tlam = arena.alloc_uninit(2u);
+                if (!arena.oom) {
+                    arena.set(out_tlam, 0u, x1);
+                    arena.set(out_tlam, 1u, 1u);
+                }
+                return !arena.oom;
+            }
+        }
+    }
+
+    if (R_prime < 4u) return false;
+
+    // Try e = 2 (unified Delta_2 != 0 handles alpha_0 = 0 AND A == B -> T0 == 0!):
+    const uint32_t T2 = f.load_sym(T_raw, 2u);
+    const uint32_t T3 = f.load_sym(T_raw, 3u);
+    const uint32_t det2 = f.mul(T0, T2) ^ f.sq(T1);
+    if (det2 != 0u) {
+        const uint32_t l1 = f.div(f.mul(T0, T3) ^ f.mul(T1, T2), det2);
+        const uint32_t l2 = f.div(f.mul(T1, T3) ^ f.sq(T2), det2);
+        bool ok = true;
+        for (uint32_t t = 2u; t < R_prime; ++t) {
+            const uint32_t lhs = f.load_sym(T_raw, t) ^
+                                 f.mul(l1, f.load_sym(T_raw, t - 1u)) ^
+                                 f.mul(l2, f.load_sym(T_raw, t - 2u));
+            if (lhs != 0u) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            out_tlam = arena.alloc_uninit(3u);
+            if (!arena.oom) {
+                arena.set(out_tlam, 0u, l2);
+                arena.set(out_tlam, 1u, l1);
+                arena.set(out_tlam, 2u, 1u);
+            }
+            return !arena.oom;
+        }
+    }
+    return false;
+}
+
+// Convert BM / Half-GCD connection polynomial (L, C) to forward monic locator tilde_Lambda(X) = X^L C(1/X).
+PolySpan forward_locator_from_bm(PolyArena& arena, uint32_t L, PolySpan C) noexcept {
+    PolySpan out = arena.alloc_zero(static_cast<size_t>(L) + 1u);
+    if (arena.oom) return PolySpan{};
+    const size_t lim = std::min<size_t>(static_cast<size_t>(L) + 1u, C.len);
+    for (size_t k = 0u; k < lim; ++k) {
+        arena.set(out, L - k, arena.get(C, k));
+    }
+    return out;
+}
+
+// Standard scalar Berlekamp-Massey for n <= 512 (zero heap allocs, uses small stack arrays!).
+// Outputs `out_L` and connection polynomial `out_C` (allocated in `arena`).
+bool berlekamp_massey_small(PolyArena& arena,
+                            const uint8_t* S_raw,
+                            uint32_t n,
+                            uint32_t& out_L,
+                            PolySpan& out_C) noexcept {
+    const FieldOps& f = arena.f;
+    // n <= 512 ALWAYS here! Stack arrays hold C, B, T of length <= 513 (<= 6 KiB total).
+    std::array<uint32_t, 514> C{};
+    std::array<uint32_t, 514> B{};
+    std::array<uint32_t, 514> T_tmp{};
+    C[0] = 1u;
+    B[0] = 1u;
+    uint32_t c_len = 1u;
+    uint32_t b_len = 1u;
+    uint32_t L = 0u;
+    uint32_t m = 1u;
+    uint32_t b_val = 1u;
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint32_t d = f.load_sym(S_raw, i);
+        for (uint32_t j = 1u; j < c_len; ++j) {
+            if (C[j] != 0u) {
+                const uint32_t sij = f.load_sym(S_raw, i - j);
+                if (sij != 0u) d ^= f.mul(C[j], sij);
+            }
+        }
+        if (d == 0u) {
+            ++m;
+        } else {
+            const uint32_t old_c_len = c_len;
+            for (uint32_t j = 0u; j < old_c_len; ++j) T_tmp[j] = C[j];
+            const uint32_t coef = f.div(d, b_val);
+            const uint32_t need = b_len + m;
+            if (c_len < need) {
+                for (uint32_t j = c_len; j < need; ++j) C[j] = 0u;
+                c_len = need;
+            }
+            for (uint32_t j = 0u; j < b_len; ++j) {
+                if (B[j] != 0u) C[j + m] ^= f.mul(coef, B[j]);
+            }
+            while (c_len > 0u && C[c_len - 1u] == 0u) --c_len;
+            if (2u * L <= i) {
+                L = i + 1u - L;
+                for (uint32_t j = 0u; j < old_c_len; ++j) B[j] = T_tmp[j];
+                b_len = old_c_len;
+                b_val = d;
+                m = 1u;
+            } else {
+                ++m;
+            }
+        }
+    }
+
+    out_L = L;
+    out_C = arena.alloc_uninit(c_len);
+    if (arena.oom) return false;
+    for (uint32_t j = 0u; j < c_len; ++j) arena.set(out_C, j, C[j]);
+    return true;
+}
+
+// Tier 1.5: Prefix Berlekamp-Massey + Adaptive Tail Verification (Carbon [PERF-1], Astra [P1-5]):
+//   - Runs BM on T[0..511] to get (L, C) where C(z) is the BM connection polynomial (NOT reversed!).
+//   - Verifies C(z) * T(z) == 0 on [512, R') via direct scan (L*(R'-512) <= 2e6) OR
+//     L1d-resident overlap-save LCH-FFT (L*(R'-512) > 2e6)!
+bool prefix_berlekamp_massey(PolyArena& arena,
+                             FftMulScratch& fft,
+                             const uint8_t* T_raw,
+                             uint32_t R_prime,
+                             uint32_t& out_L,
+                             PolySpan& out_C) noexcept {
+    const size_t m0 = arena.mark();
+    const uint32_t p = std::min<uint32_t>(R_prime, kPrefixBmLen);
+    uint32_t L = 0u;
+    PolySpan C{};
+    if (!berlekamp_massey_small(arena, T_raw, p, L, C)) return false;
+    if (L == 0u || L > (R_prime >> 1u)) {
+        arena.restore(m0);
+        return false;
+    }
+    if (p < R_prime) {
+        if (2u * L >= p) {
+            arena.restore(m0);
+            return false;
+        }
+        const FieldOps& f = arena.f;
+        const size_t tail_fmas = static_cast<size_t>(L) * static_cast<size_t>(R_prime - p);
+        const uint32_t max_cap = std::min<uint32_t>(fft.max_cap, static_cast<uint32_t>(fft.slot_syms));
+        const uint32_t blk_sz = std::min<uint32_t>(max_cap, next_pow2_u32(std::max<uint32_t>(64u, 2u * L + 1u)));
+
+        if (tail_fmas <= kDirectFmaCap || blk_sz <= L) {
+            for (uint32_t i = p; i < R_prime; ++i) {
+                uint32_t d = f.load_sym(T_raw, i);
+                for (size_t j = 1u; j < C.len; ++j) {
+                    const uint32_t cj = arena.get(C, j);
+                    if (cj != 0u) {
+                        const uint32_t tij = f.load_sym(T_raw, i - j);
+                        if (tij != 0u) d ^= f.mul(cj, tij);
+                    }
+                }
+                if (d != 0u) {
+                    arena.restore(m0);
+                    return false;
+                }
+            }
+        } else {
+            // L1d-resident overlap-save LCH-FFT verification of C(z) * T(z) == 0 on [p, R')!
+            // Pre-transform C(z) ONCE into fft.buf[0] (size blk_sz <= 512)!
+            FastCantorCtx ctx{};
+            ctx.init(f, log2_pow2_u32(blk_sz), 0u);
+            const size_t sb = f.sym_bytes;
+            uint8_t* ec = fft.buf[0];
+            uint8_t* es = fft.buf[1];
+            std::memcpy(ec, arena.ptr_of(C.off), C.len * sb);
+            std::memset(ec + C.len * sb, 0, (blk_sz - C.len) * sb);
+            monomial_to_cantor_inplace_typed(f, ec, blk_sz);
+            lch_fft_inplace_typed(ctx, ec);
+
+            const uint32_t step = blk_sz - L;
+            uint32_t start = (p > L) ? (p - L) : 0u;
+            while (start + L < R_prime) {
+                const uint32_t end = std::min<uint32_t>(R_prime, start + blk_sz);
+                const uint32_t seg_len = end - start;
+                std::memcpy(es, T_raw + static_cast<size_t>(start) * sb, static_cast<size_t>(seg_len) * sb);
+                if (seg_len < blk_sz) {
+                    std::memset(es + static_cast<size_t>(seg_len) * sb, 0,
+                                static_cast<size_t>(blk_sz - seg_len) * sb);
+                }
+                monomial_to_cantor_inplace_typed(f, es, blk_sz);
+                lch_fft_inplace_typed(ctx, es);
+                for (uint32_t k = 0u; k < blk_sz; ++k) {
+                    const uint32_t vc = f.load_sym(ec, k);
+                    const uint32_t vs = f.load_sym(es, k);
+                    f.store_sym(es, k, (vc != 0u && vs != 0u) ? f.mul(vc, vs) : 0u);
+                }
+                lch_ifft_inplace_typed(ctx, es);
+                cantor_to_monomial_inplace_typed(f, es, blk_sz);
+
+                const uint32_t k_lo = std::max<uint32_t>(L, (p > start) ? (p - start) : 0u);
+                for (uint32_t k = k_lo; k < seg_len; ++k) {
+                    if (f.load_sym(es, k) != 0u) {
+                        arena.restore(m0);
+                        return false;
+                    }
+                }
+                start += step;
+            }
+        }
+    }
+    out_L = L;
+    out_C = C;
+    return true;
+}
+
+// Helper: 2x2 polynomial matrix multiplication A * B (frees intermediates immediately!).
+Mat2Span mat2_mul(PolyArena& arena, FftMulScratch& fft, Mat2Span A, Mat2Span B, bool use_fft) noexcept {
+    const size_t m0 = arena.mark();
+    const PolySpan pairs[4][4] = {
+        {A.m00, B.m00, A.m01, B.m10},
+        {A.m00, B.m01, A.m01, B.m11},
+        {A.m10, B.m00, A.m11, B.m10},
+        {A.m10, B.m01, A.m11, B.m11},
+    };
+    PolySpan res[4]{};
+    size_t cur_mark = m0;
+    for (int i = 0; i < 4 && !arena.oom; ++i) {
+        PolySpan t1 = poly_mul_lch(arena, fft, pairs[i][0], pairs[i][1], use_fft);
+        PolySpan t2 = poly_mul_lch(arena, fft, pairs[i][2], pairs[i][3], use_fft);
+        PolySpan c = arena.add(t1, t2);
+        res[i] = arena.compact_to(cur_mark, c);
+        cur_mark = arena.mark();
+    }
+    return Mat2Span{res[0], res[1], res[2], res[3]};
+}
+
+// Helper: 2x2 matrix-vector apply M * (x0, x1) (frees row 0 products BEFORE row 1!).
+void mat2_apply(PolyArena& arena,
+                FftMulScratch& fft,
+                Mat2Span M,
+                PolySpan x0,
+                PolySpan x1,
+                bool use_fft,
+                PolySpan& out_y0,
+                PolySpan& out_y1) noexcept {
+    const size_t m0 = arena.mark();
+    PolySpan t0a = poly_mul_lch(arena, fft, M.m00, x0, use_fft);
+    PolySpan t0b = poly_mul_lch(arena, fft, M.m01, x1, use_fft);
+    PolySpan y0 = arena.add(t0a, t0b);
+    out_y0 = arena.compact_to(m0, y0);
+    const size_t m1 = arena.mark();
+    PolySpan t1a = poly_mul_lch(arena, fft, M.m10, x0, use_fft);
+    PolySpan t1b = poly_mul_lch(arena, fft, M.m11, x1, use_fft);
+    PolySpan y1 = arena.add(t1a, t1b);
+    out_y1 = arena.compact_to(m1, y1);
+}
+
+// Concrete degree-64 Half-GCD leaf (100% stack-resident — ZERO arena usage during loop!).
+Mat2Span hgcd_leaf_64(PolyArena& arena, PolySpan r0_in, PolySpan r1_in) noexcept {
+    const FieldOps& f = arena.f;
+    std::array<uint32_t, 68> b0{}, b1{}, m00{}, m01{}, m10{}, m11{};
+    std::array<uint32_t, 68> q{}, n00{}, n01{};
+    auto trim_arr = [](const std::array<uint32_t, 68>& a, size_t len) noexcept -> size_t {
+        while (len > 0u && a[len - 1u] == 0u) --len;
+        return len;
+    };
+
+    size_t l_b0 = r0_in.len;
+    size_t l_b1 = r1_in.len;
+    for (size_t i = 0u; i < l_b0; ++i) b0[i] = arena.get(r0_in, i);
+    for (size_t i = 0u; i < l_b1; ++i) b1[i] = arena.get(r1_in, i);
+    l_b0 = trim_arr(b0, l_b0);
+    l_b1 = trim_arr(b1, l_b1);
+    const size_t d0 = l_b0 - 1u;
+    const size_t m_deg = (d0 + 1u) >> 1u;
+
+    m00[0] = 1u; size_t l_m00 = 1u;
+    size_t l_m01 = 0u;
+    size_t l_m10 = 0u;
+    m11[0] = 1u; size_t l_m11 = 1u;
+
+    while (l_b1 > m_deg) {
+        // Schoolbook divmod(b0, b1) -> (q, remainder in b0)
+        const size_t db = l_b1 - 1u;
+        const uint32_t inv_lb = f.inv(b1[db]);
+        const size_t q_cap = l_b0 - db;
+        for (size_t i = 0u; i < q_cap; ++i) q[i] = 0u;
+        while (l_b0 > db) {
+            const size_t dr = l_b0 - 1u;
+            const uint32_t coef = f.mul(b0[dr], inv_lb);
+            const size_t sh = dr - db;
+            q[sh] = coef;
+            for (size_t j = 0u; j <= db; ++j) {
+                if (b1[j] != 0u) b0[sh + j] ^= f.mul(coef, b1[j]);
+            }
+            l_b0 = trim_arr(b0, l_b0);
+        }
+        const size_t l_q = trim_arr(q, q_cap);
+
+        // n00 = m00 + q * m10, n01 = m01 + q * m11
+        auto add_mul = [&](const std::array<uint32_t, 68>& ma, size_t l_ma,
+                           const std::array<uint32_t, 68>& mb, size_t l_mb,
+                           std::array<uint32_t, 68>& dst) noexcept -> size_t {
+            const size_t prod_len = (l_q > 0u && l_mb > 0u) ? (l_q + l_mb - 1u) : 0u;
+            const size_t out_l = std::max(l_ma, prod_len);
+            for (size_t i = 0u; i < out_l; ++i) dst[i] = (i < l_ma) ? ma[i] : 0u;
+            for (size_t i = 0u; i < l_q; ++i) {
+                if (q[i] == 0u) continue;
+                for (size_t j = 0u; j < l_mb; ++j) {
+                    if (mb[j] != 0u) dst[i + j] ^= f.mul(q[i], mb[j]);
+                }
+            }
+            return trim_arr(dst, out_l);
+        };
+        const size_t l_n00 = add_mul(m00, l_m00, m10, l_m10, n00);
+        const size_t l_n01 = add_mul(m01, l_m01, m11, l_m11, n01);
+
+        // Shift: (b0, b1) = (b1, rem_in_b0); (m00, m01, m10, m11) = (m10, m11, n00, n01)
+        std::swap(b0, b1);
+        std::swap(l_b0, l_b1);
+        m00 = m10; l_m00 = l_m10;
+        m01 = m11; l_m01 = l_m11;
+        m10 = n00; l_m10 = l_n00;
+        m11 = n01; l_m11 = l_n01;
+    }
+
+    auto emit = [&](const std::array<uint32_t, 68>& src, size_t len) noexcept -> PolySpan {
+        if (len == 0u) return PolySpan{arena.top, 0u};
+        PolySpan sp = arena.alloc_uninit(len);
+        if (!arena.oom) {
+            for (size_t i = 0u; i < len; ++i) arena.set(sp, i, src[i]);
+        }
+        return sp;
+    };
+    Mat2Span out{};
+    out.m00 = emit(m00, l_m00);
+    out.m01 = emit(m01, l_m01);
+    out.m10 = emit(m10, l_m10);
+    out.m11 = emit(m11, l_m11);
+    return out;
+}
+
+inline bool is_identity_mat2(const PolyArena& arena, Mat2Span M) noexcept {
+    return M.m00.len == 1u && arena.get(M.m00, 0u) == 1u &&
+           M.m01.empty() && M.m10.empty() &&
+           M.m11.len == 1u && arena.get(M.m11, 0u) == 1u;
+}
+
+// Explicit-stack iterative Half-GCD (ZERO recursion, <= 19 frames for N <= 2^24, mark-compacted!).
+// Inputs `r0_init`, `r1_init` are cloned into the root frame; result is compacted to `entry_mark`.
+Mat2Span hgcd_iterative(PolyArena& arena,
+                        FftMulScratch& fft,
+                        PolySpan r0_init,
+                        PolySpan r1_init,
+                        bool use_fft) noexcept {
+    struct Frame {
+        uint8_t  stage = 0u;
+        size_t   m = 0u;
+        size_t   base_mark = 0u;
+        PolySpan r0{};
+        PolySpan r1{};
+        Mat2Span QR{};
+    };
+    std::array<Frame, kMaxHgcdFrames> stack{};
+    uint32_t sp = 0u;
+
+    const size_t entry_mark = arena.mark();
+    Frame& root = stack[sp++];
+    root.stage = 0u;
+    root.base_mark = entry_mark;
+    root.r0 = arena.clone(r0_init);
+    root.r1 = arena.clone(r1_init);
+
+    Mat2Span ret_mat{};
+
+    while (sp > 0u && !arena.oom) {
+        Frame& fr = stack[sp - 1u];
+
+        if (fr.stage == 0u) {
+            const int64_t d0 = fr.r0.deg();
+            const size_t m = static_cast<size_t>((d0 + 1) >> 1);
+            if (fr.r1.deg() < static_cast<int64_t>(m)) {
+                arena.restore(fr.base_mark);
+                ret_mat = Mat2Span{arena.make_const(1u), PolySpan{arena.top, 0u},
+                                   PolySpan{arena.top, 0u}, arena.make_const(1u)};
+                --sp;
+                continue;
+            }
+            if (d0 <= static_cast<int64_t>(kHgcdLeafDeg)) {
+                Mat2Span leaf = hgcd_leaf_64(arena, fr.r0, fr.r1);
+                ret_mat = arena.compact_mat2_to(fr.base_mark, leaf);
+                --sp;
+                continue;
+            }
+            if (sp >= kMaxHgcdFrames) {
+                arena.oom = true;
+                return Mat2Span{};
+            }
+            fr.stage = 1u;
+            fr.m = m;
+            const size_t ch_mark = arena.mark();
+            PolySpan ch0 = arena.shift_right(fr.r0, m);
+            PolySpan ch1 = arena.shift_right(fr.r1, m);
+            Frame& ch = stack[sp++];
+            ch.stage = 0u;
+            ch.base_mark = ch_mark;
+            ch.r0 = ch0;
+            ch.r1 = ch1;
+        } else if (fr.stage == 1u) {
+            const Mat2Span R = ret_mat;
+            const size_t m = fr.m;
+            PolySpan b0{}, b1{};
+            mat2_apply(arena, fft, R, fr.r0, fr.r1, use_fft, b0, b1);
+            if (arena.oom) return Mat2Span{};
+
+            if (b1.deg() < static_cast<int64_t>(m)) {
+                // Free (fr.r0, fr.r1, b0, b1) by compacting R down to fr.base_mark!
+                ret_mat = arena.compact_mat2_to(fr.base_mark, R);
+                --sp;
+                continue;
+            }
+
+            // Free (fr.r0, fr.r1) IMMEDIATELY by compacting (R, b0, b1) down to fr.base_mark!
+            // Note: fr.base_mark <= R.m00.off <= ... <= R.m11.off <= b0.off <= b1.off!
+            const Mat2Span R_c = arena.compact_mat2_to(fr.base_mark, R);
+            const size_t b_mark = arena.mark();
+            arena.compact_pair_to(b_mark, b0, b1);
+
+            PolySpan q{}, c{};
+            poly_divmod_newton(arena, fft, b0, b1, use_fft, q, c);
+            if (arena.oom) return Mat2Span{};
+            // Fast Q * R = [r10, r11; r00 + q*r10, r01 + q*r11] (2 poly muls!)
+            const size_t n10_mark = arena.mark();
+            PolySpan qr10 = poly_mul_lch(arena, fft, q, R_c.m10, use_fft);
+            PolySpan n10 = arena.compact_to(n10_mark, arena.add(R_c.m00, qr10));
+            const size_t n11_mark = arena.mark();
+            PolySpan qr11 = poly_mul_lch(arena, fft, q, R_c.m11, use_fft);
+            PolySpan n11 = arena.compact_to(n11_mark, arena.add(R_c.m01, qr11));
+            if (arena.oom) return Mat2Span{};
+
+            // Ordering check: fr.base_mark <= R_c.m10.off <= R_c.m11.off <= b1.off <= c.off <= n10.off <= n11.off!
+            Mat2Span QR{R_c.m10, R_c.m11, n10, n11};
+
+            if (c.deg() < static_cast<int64_t>(m)) {
+                ret_mat = arena.compact_mat2_to(fr.base_mark, QR);
+                --sp;
+                continue;
+            }
+
+            const size_t k = 2u * m - static_cast<size_t>(b1.deg());
+            // Compute (c_hi0, c_hi1) BEFORE compacting QR (since b1, c sit between R_c.m11 and n10!).
+            PolySpan c_hi0 = arena.shift_right(b1, k);
+            PolySpan c_hi1 = arena.shift_right(c, k);
+            // Now fr.base_mark <= R_c.m10 <= R_c.m11 <= n10 <= n11 <= c_hi0 <= c_hi1!
+            // Compact QR down to fr.base_mark, then compact (c_hi0, c_hi1) right on top of QR!
+            // Parent now holds ONLY QR!
+            QR = arena.compact_mat2_to(fr.base_mark, QR);
+            const size_t ch2_mark = arena.mark();
+            arena.compact_pair_to(ch2_mark, c_hi0, c_hi1);
+
+            if (sp >= kMaxHgcdFrames) {
+                arena.oom = true;
+                return Mat2Span{};
+            }
+            fr.stage = 2u;
+            fr.QR = QR;
+            Frame& ch2 = stack[sp++];
+            ch2.stage = 0u;
+            ch2.base_mark = ch2_mark;
+            ch2.r0 = c_hi0;
+            ch2.r1 = c_hi1;
+        } else {  // stage == 2
+            const Mat2Span S = ret_mat;
+            Mat2Span res = mat2_mul(arena, fft, S, fr.QR, use_fft);
+            ret_mat = arena.compact_mat2_to(fr.base_mark, res);
+            --sp;
+        }
+    }
+    return ret_mat;
+}
+
+// Tier 2: Half-GCD key equation solver (e >= 256, R' > 512, 0 heap allocs!).
+bool half_gcd_key_eq(PolyArena& arena,
+                     FftMulScratch& fft,
+                     const uint8_t* T_raw,
+                     uint32_t R_prime,
+                     bool use_fft,
+                     uint32_t& out_L,
+                     PolySpan& out_lam) noexcept {
+    const size_t m0 = arena.mark();
+    PolySpan r1 = arena.make_from_raw(T_raw, R_prime);
+    if (r1.empty()) {
+        out_L = 0u;
+        out_lam = arena.make_const(1u);
+        return !arena.oom;
+    }
+    const uint32_t e_max = R_prime >> 1u;
+    if (e_max == 0u) return false;
+
+    // Layout at m0: [r0 | r1 | v0 | v1] compacted after every outer step!
+    PolySpan r0 = arena.alloc_zero(static_cast<size_t>(R_prime) + 1u);
+    if (arena.oom) return false;
+    arena.set(r0, R_prime, 1u);
+    // Re-order so r0 comes before r1 at m0:
+    PolySpan r1_copy = arena.clone(r1);
+    arena.compact_pair_to(m0, r0, r1_copy);
+    r1 = r1_copy;
+    PolySpan v0{arena.top, 0u};
+    PolySpan v1 = arena.make_const(1u);
+    if (arena.oom) return false;
+
+    auto compact_outer = [&]() noexcept {
+        // Requires m0 <= r0.off <= r1.off <= v0.off <= v1.off!
+        Mat2Span tmp{r0, r1, v0, v1};
+        tmp = arena.compact_mat2_to(m0, tmp);
+        r0 = tmp.m00;
+        r1 = tmp.m01;
+        v0 = tmp.m10;
+        v1 = tmp.m11;
+    };
+
+    auto do_euclid_step = [&]() noexcept {
+        PolySpan q{}, r2{};
+        poly_divmod_newton(arena, fft, r0, r1, use_fft, q, r2);
+        const size_t v2_mark = arena.mark();
+        PolySpan qv1 = poly_mul_lch(arena, fft, q, v1, use_fft);
+        PolySpan v2 = arena.compact_to(v2_mark, arena.add(v0, qv1));
+        if (arena.oom) return;
+        // Order: r1 <= v1 <= r2 <= v2; clone v1 after r2 so r1 <= r2 <= v1 <= v2!
+        PolySpan v1_c = arena.clone(v1);
+        PolySpan v2_c = arena.clone(v2);
+        r0 = r1;
+        r1 = r2;
+        v0 = v1_c;
+        v1 = v2_c;
+        compact_outer();
+    };
+
+    while (r1.deg() >= static_cast<int64_t>(e_max) && !arena.oom) {
+        const int64_t d0 = r0.deg();
+        if (d0 - static_cast<int64_t>(e_max) <= 16) {
+            do_euclid_step();
+        } else {
+            const size_t s = (2u * e_max > static_cast<uint32_t>(d0))
+                                 ? static_cast<size_t>(2u * e_max - static_cast<uint32_t>(d0))
+                                 : 0u;
+            const size_t h_mark = arena.mark();
+            PolySpan sh0 = arena.shift_right(r0, s);
+            PolySpan sh1 = arena.shift_right(r1, s);
+            Mat2Span M = hgcd_iterative(arena, fft, sh0, sh1, use_fft);
+            M = arena.compact_mat2_to(h_mark, M);
+            if (arena.oom) return false;
+            if (is_identity_mat2(arena, M)) {
+                arena.restore(h_mark);
+                do_euclid_step();
+            } else {
+                // Apply M to (r0, r1) first, then to (v0, v1), then compact (nr0, nr1, nv0, nv1) -> m0!
+                PolySpan nr0{}, nr1{}, nv0{}, nv1{};
+                mat2_apply(arena, fft, M, r0, r1, use_fft, nr0, nr1);
+                mat2_apply(arena, fft, M, v0, v1, use_fft, nv0, nv1);
+                if (arena.oom) return false;
+                r0 = nr0;
+                r1 = nr1;
+                v0 = nv0;
+                v1 = nv1;
+                compact_outer();
+            }
+        }
+    }
+
+    if (arena.oom || v1.empty() || arena.get(v1, 0u) == 0u) return false;
+    const uint32_t inv_v0 = arena.f.inv(arena.get(v1, 0u));
+    const int64_t deg_lam = v1.deg();
+    const int64_t deg_omg = r1.deg();
+    const int64_t L_s = std::max<int64_t>(deg_lam, deg_omg + 1);
+    if (L_s <= 0 || L_s > static_cast<int64_t>(e_max)) return false;
+
+    for (size_t i = 0u; i < v1.len; ++i) {
+        arena.set(v1, i, arena.f.mul(arena.get(v1, i), inv_v0));
+    }
+    out_L = static_cast<uint32_t>(L_s);
+    out_lam = arena.compact_to(m0, v1);
+    return !arena.oom;
+}
+
+// Unified 4-tier key-equation solver (Closed-Form e<=2 -> BM / Tier 1.5 Prefix-BM -> Half-GCD).
+// Inputs: GRS syndromes `S_raw[0..R-1]` (in Overlay 2.solv_syndrome), `erased_alphas[0..s-1]`.
+// Outputs: forward monic locator `out_tlam` at offset 0 of `arena` (trimmed, monic, degree L <= (R-s)/2).
+bool solve_key_equation(PolyArena& arena,
+                        FftMulScratch& fft,
+                        const uint8_t* S_raw,
+                        uint32_t R,
+                        const uint32_t* erased_alphas,
+                        uint32_t s,
+                        PolySpan& out_tlam) noexcept {
+    arena.restore(0u);
+    if (s > R) return false;
+    if (s == R) {
+        out_tlam = arena.make_const(1u);
+        return !arena.oom;
+    }
+    const bool use_fft = (R > 256u);
+    const FieldOps& f = arena.f;
+    const size_t sb = f.sym_bytes;
+
+    // 1. Build Gamma(z) and Xi(z) = Gamma(z) * S(z) mod z^R, extract T = Xi[s..R-1] at offset 0!
+    PolySpan T_span{};
+    const uint32_t R_prime = R - s;
+    if (s == 0u) {
+        T_span = arena.alloc_uninit(R_prime);
+        if (arena.oom) return false;
+        std::memcpy(arena.ptr_of(T_span.off), S_raw, static_cast<size_t>(R_prime) * sb);
+    } else {
+        PolySpan gamma = build_gamma_product_tree(arena, fft, erased_alphas, s, use_fft && (s > 32u));
+        PolySpan S_sp = arena.make_from_raw(S_raw, R);
+        PolySpan xi = poly_mul_lch(arena, fft, gamma, S_sp, use_fft, R);
+        if (arena.oom) return false;
+        // Extract T[0..R_prime-1] = xi[s..R-1] (zero-padded) and compact down to offset 0!
+        PolySpan t_tmp = arena.alloc_zero(R_prime);
+        if (arena.oom) return false;
+        if (xi.len > s) {
+            const size_t cp = std::min<size_t>(xi.len - s, R_prime);
+            std::memcpy(arena.ptr_of(t_tmp.off), arena.ptr_of(xi.off + s), cp * sb);
+        }
+        // Compact T down to offset 0 (preserving exact length R_prime even with trailing zeros!)
+        if (t_tmp.off != 0u) {
+            std::memmove(arena.ptr_of(0u), arena.ptr_of(t_tmp.off), static_cast<size_t>(R_prime) * sb);
+        }
+        T_span = PolySpan{0u, R_prime};
+        arena.top = R_prime;
+    }
+
+    const uint8_t* T_raw = arena.ptr_of(T_span.off);
+    bool all_zero = true;
+    for (uint32_t i = 0u; i < R_prime; ++i) {
+        if (f.load_sym(T_raw, i) != 0u) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) {
+        arena.restore(0u);
+        out_tlam = arena.make_const(1u);
+        return !arena.oom;
+    }
+    if (R_prime < 2u) return false;
+
+    // Tier 1: O(1) closed-form e <= 2
+    {
+        PolySpan cf{};
+        if (closed_form_small_errors(arena, T_raw, R_prime, cf)) {
+            out_tlam = arena.compact_to(0u, cf);
+            return !arena.oom;
+        }
+    }
+
+    // Tier 1.5 / Small BM: R_prime <= 512 -> direct BM; R_prime > 512 -> Prefix-BM + adaptive tail!
+    if (R_prime <= kPrefixBmLen) {
+        uint32_t L = 0u;
+        PolySpan C{};
+        if (!berlekamp_massey_small(arena, T_raw, R_prime, L, C)) return false;
+        if (L == 0u || L > (R_prime >> 1u)) return false;
+        PolySpan fl = forward_locator_from_bm(arena, L, C);
+        out_tlam = arena.compact_to(0u, fl);
+        return !arena.oom;
+    }
+
+    {
+        uint32_t L = 0u;
+        PolySpan C{};
+        if (prefix_berlekamp_massey(arena, fft, T_raw, R_prime, L, C)) {
+            PolySpan fl = forward_locator_from_bm(arena, L, C);
+            out_tlam = arena.compact_to(0u, fl);
+            return !arena.oom;
+        }
+    }
+
+    // Tier 2: Explicit-stack iterative Half-GCD (e >= 256, R' > 512)
+    uint32_t L = 0u;
+    PolySpan lam{};
+    if (!half_gcd_key_eq(arena, fft, T_raw, R_prime, use_fft, L, lam)) return false;
+    if (L == 0u || L > (R_prime >> 1u)) return false;
+    PolySpan fl = forward_locator_from_bm(arena, L, lam);
+    out_tlam = arena.compact_to(0u, fl);
+    return !arena.oom;
+}
+
+// ============================================================================
+// Section 4: Tiered Deterministic `noexcept` Root Finders (Zero Heap Allocs)
+// ============================================================================
+
+// Compute Tr_{F/F_2}(c * X) mod mod_p using O(d) char-2 Frobenius squaring.
+PolySpan trace_poly_mod_frobenius(PolyArena& arena, uint32_t c, PolySpan mod_p) noexcept {
+    const size_t m0 = arena.mark();
+    PolySpan cx = arena.alloc_zero(2u);
+    if (arena.oom) return PolySpan{};
+    arena.set(cx, 1u, c);
+    PolySpan q_unused{}, cur{};
+    poly_divmod_schoolbook(arena, cx, mod_p, q_unused, cur);
+    cur = arena.compact_to(m0, cur);
+    PolySpan acc = arena.clone(cur);
+    if (arena.oom) return PolySpan{};
+
+    for (uint8_t bit = 1u; bit < arena.f.bits && !arena.oom; ++bit) {
+        const size_t step_m = arena.mark();
+        PolySpan sq_p = arena.square_char2(cur);
+        PolySpan rem{};
+        poly_divmod_schoolbook(arena, sq_p, mod_p, q_unused, rem);
+        rem = arena.compact_to(step_m, rem);
+        PolySpan new_acc = arena.add(acc, rem);
+        // Compact (rem, new_acc) down to m0!
+        cur = rem;
+        acc = new_acc;
+        arena.compact_pair_to(m0, cur, acc);
+    }
+    return arena.compact_to(m0, acc);
+}
+
+// 100% Deterministic `noexcept` Cantor-Zassenhaus (32 SplitMix64 trials + provably terminating
+// F_2-basis escape c = 2^0..2^{b-1}!). Writes sorted distinct field roots to `out_roots[0..d-1]`.
+bool cantor_zassenhaus_roots(PolyArena& arena,
+                             PolySpan poly_in,
+                             uint32_t* out_roots,
+                             uint32_t max_roots,
+                             uint32_t& out_count) noexcept {
+    out_count = 0u;
+    const FieldOps& f = arena.f;
+    const size_t m0 = arena.mark();
+    PolySpan p = arena.clone(poly_in);
+    const int64_t d_s = p.deg();
+    if (d_s < 0) return false;
+    if (d_s == 0) return true;
+    const uint32_t d = static_cast<uint32_t>(d_s);
+    if (d > max_roots) return false;
+
+    // Make monic
+    const uint32_t inv_lc = f.inv(arena.get(p, p.len - 1u));
+    if (inv_lc != 1u) {
+        for (size_t i = 0u; i < p.len; ++i) arena.set(p, i, f.mul(arena.get(p, i), inv_lc));
+    }
+
+    // Factor out X = 0 if present (reject multiplicity >= 2 at 0!)
+    if (arena.get(p, 0u) == 0u) {
+        out_roots[out_count++] = 0u;
+        PolySpan ps = arena.shift_right(p, 1u);
+        p = arena.compact_to(m0, ps);
+        if (!p.empty() && arena.get(p, 0u) == 0u) return false;
+    }
+    if (p.deg() == 0) return true;
+    if (p.deg() == 1) {
+        out_roots[out_count++] = arena.get(p, 0u);
+        std::sort(out_roots, out_roots + out_count);
+        return true;
+    }
+
+    // Exact splitting + square-free test: X^{2^b} == X (mod p) via O(d) Frobenius squaring!
+    {
+        const size_t test_m = arena.mark();
+        PolySpan x_poly = arena.alloc_zero(2u);
+        if (arena.oom) return false;
+        arena.set(x_poly, 1u, 1u);
+        PolySpan q_unused{}, x_rem{};
+        poly_divmod_schoolbook(arena, x_poly, p, q_unused, x_rem);
+        x_rem = arena.compact_to(test_m, x_rem);
+        const size_t xq_m = arena.mark();
+        PolySpan x_q = arena.clone(x_rem);
+        for (uint8_t bit = 0u; bit < f.bits && !arena.oom; ++bit) {
+            PolySpan sq_p = arena.square_char2(x_q);
+            PolySpan rem{};
+            poly_divmod_schoolbook(arena, sq_p, p, q_unused, rem);
+            x_q = arena.compact_to(xq_m, rem);
+        }
+        PolySpan diff = arena.add(x_q, x_rem);
+        const bool splits = diff.empty();
+        arena.restore(test_m);
+        if (!splits || arena.oom) return false;
+    }
+
+    // Explicit factor stack (max 512 entries; CZ is used for L <= 64 in auto mode!).
+    std::array<PolySpan, 512> fstack{};
+    uint32_t fsp = 0u;
+    fstack[fsp++] = p;
+    const uint32_t mask = f.mask();
+    uint64_t sm_state = splitmix64(0xC0FFEEULL ^ (static_cast<uint64_t>(d) * 0x9E3779B97F4A7C15ULL));
+
+    while (fsp > 0u && !arena.oom) {
+        PolySpan cur_f = fstack[--fsp];
+        const size_t cur_mark = cur_f.off;
+        const int64_t df = cur_f.deg();
+        if (df <= 0) {
+            arena.restore(cur_mark);
+            continue;
+        }
+        if (df == 1) {
+            out_roots[out_count++] = arena.get(cur_f, 0u);
+            arena.restore(cur_mark);
+            continue;
+        }
+        if (df == 2) {
+            uint32_t r1 = 0u, r2 = 0u;
+            if (!f.solve_monic_quadratic(arena.get(cur_f, 1u), arena.get(cur_f, 0u), r1, r2)) {
+                return false;
+            }
+            out_roots[out_count++] = r1;
+            out_roots[out_count++] = r2;
+            arena.restore(cur_mark);
+            continue;
+        }
+
+        // Factor `cur_f` lives at the top of PolyArena (`cur_mark .. cur_mark + cur_f.len`)!
+        bool split_done = false;
+        auto try_split = [&](uint32_t c) noexcept -> bool {
+            const size_t try_m = arena.mark();
+            PolySpan tr = trace_poly_mod_frobenius(arena, c, cur_f);
+            PolySpan g = poly_gcd(arena, cur_f, tr);
+            const int64_t dg = g.deg();
+            if (dg > 0 && dg < df && !arena.oom) {
+                PolySpan h{}, rem{};
+                poly_divmod_schoolbook(arena, cur_f, g, h, rem);
+                if (!rem.empty() || arena.oom) {
+                    arena.restore(try_m);
+                    return false;
+                }
+                // Compact (g, h) directly over cur_f at cur_mark (cur_mark < try_m <= g.off <= h.off)!
+                arena.compact_pair_to(cur_mark, g, h);
+                if (fsp + 2u > fstack.size()) {
+                    arena.oom = true;
+                    return false;
+                }
+                fstack[fsp++] = g;
+                fstack[fsp++] = h;
+                return true;
+            }
+            arena.restore(try_m);
+            return false;
+        };
+
+        for (int trial = 0; trial < 32 && !split_done && !arena.oom; ++trial) {
+            sm_state = splitmix64(sm_state);
+            const uint32_t c = static_cast<uint32_t>(sm_state & mask);
+            split_done = try_split(c != 0u ? c : 1u);
+        }
+        // Provably terminating deterministic escape over the F_2-basis {2^0 .. 2^{b-1}}!
+        for (uint8_t bit = 0u; bit < f.bits && !split_done && !arena.oom; ++bit) {
+            split_done = try_split(uint32_t{1u} << bit);
+        }
+        if (!split_done || arena.oom) return false;
+    }
+
+    if (arena.oom || out_count != d) return false;
+    std::sort(out_roots, out_roots + out_count);
+    for (uint32_t i = 1u; i < out_count; ++i) {
+        if (out_roots[i] == out_roots[i - 1u]) return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Section 5: Wire-Exact GRS Descriptor Model (`ShardECModel`)
+// ============================================================================
+
+struct ShardECModel {
+    ShardECWireDescriptor desc{};
+    FieldOps f{};
+    uint32_t K = 0u;
+    uint32_t R = 0u;
+    uint32_t N = 0u;
+    uint32_t T = 1u;
+    uint32_t t_dim = 0u;
+    uint32_t n_par = 1u;
+    uint32_t n_dim = 0u;
+    uint32_t num_blocks = 1u;
+    uint32_t d_gap = 0u;
+    bool     is_direct = false;
+
+    DyadicInterval punc_di{};
+    DyadicInterval qd_di{};
+    uint32_t       punc_lo = 0u;
+    uint32_t       punc_hi = 0u;
+
+    // For DirectGF8/GF16 NormCauchy fast O(log^2 R) v_par computation:
+    StdSubspacePolyCtx std_sub{};
+    DyadicInterval     direct_par_di{};
+
+    void init(const ShardECWireDescriptor& d) noexcept {
+        desc = d;
+        f = FieldOps::make(d.field_bits, d.tower_alpha, d.tower_beta);
+        K = d.K;
+        R = d.R;
+        N = d.N;
+        is_direct = (d.family == ShardECFamily::DirectGF8 || d.family == ShardECFamily::DirectGF16);
+        if (is_direct) {
+            T = 1u;
+            t_dim = 0u;
+            n_par = std::max<uint32_t>(1u, N);
+            n_dim = 0u;
+            num_blocks = 1u;
+            d_gap = 0u;
+            if (!d.is_raid5 && !d.is_raid6 && R >= 2u) {
+                std_sub.init(f);
+                direct_par_di = DyadicInterval::decompose(K, K + R);
+            }
+        } else {
+            T = std::max<uint32_t>(1u, d.T);
+            t_dim = log2_pow2_u32(T);
+            n_par = std::max<uint32_t>(T, d.n_par);
+            n_dim = log2_pow2_u32(n_par);
+            num_blocks = n_par / T;
+            d_gap = d.is_highrate ? (T - R) : (T - K);
+            if (d.is_highrate) {
+                punc_lo = d.has_spillover ? 0u : R;
+                punc_hi = d.has_spillover ? 0u : T;
+            } else {
+                punc_lo = d.has_spillover ? (K + d.spill_count) : (T + R);
+                punc_hi = d.has_spillover ? T : n_par;
+            }
+            punc_di = DyadicInterval::decompose(punc_lo, punc_hi);
+            if (d.has_spillover) {
+                const uint32_t qd_lo = d.is_highrate ? R : K;
+                qd_di = DyadicInterval::decompose(qd_lo, T);
+            }
+        }
+    }
+
+    inline uint32_t data_coord(uint32_t j) const noexcept {
+        if (!desc.is_highrate) return j;
+        if (!desc.has_spillover || j < desc.bulk_k) return T + j;
+        return R + (j - desc.bulk_k);
+    }
+
+    inline uint32_t parity_coord(uint32_t r) const noexcept {
+        if (desc.is_highrate) return r;
+        if (!desc.has_spillover || r < desc.bulk_r) return T + r;
+        return K + (r - desc.bulk_r);
+    }
+
+    inline bool coord_to_slot(uint32_t c, uint32_t& out_slot) const noexcept {
+        if (desc.is_highrate) {
+            if (c < R) {
+                out_slot = K + c;
+                return true;
+            }
+            if (c < T) {
+                if (desc.has_spillover && c < R + desc.spill_count) {
+                    out_slot = desc.bulk_k + (c - R);
+                    return true;
+                }
+                return false;
+            }
+            const uint32_t j = c - T;
+            if (j < desc.bulk_k) {
+                out_slot = j;
+                return true;
+            }
+            return false;
+        }
+        if (c < K) {
+            out_slot = c;
+            return true;
+        }
+        if (c < T) {
+            if (desc.has_spillover && c < K + desc.spill_count) {
+                out_slot = K + desc.bulk_r + (c - K);
+                return true;
+            }
+            return false;
+        }
+        const uint32_t r = c - T;
+        if (r < desc.bulk_r) {
+            out_slot = K + r;
+            return true;
+        }
+        return false;
+    }
+
+    inline uint32_t alpha_of(uint32_t slot) const noexcept {
+        if (is_direct) {
+            if (desc.is_raid6) {
+                if (slot < K) {
+                    return desc.raid6_q_coefs_8 ? desc.raid6_q_coefs_8[slot] : kGF8Tbl.exp_g3[slot];
+                }
+                return (slot == K) ? 0u : 0xFFFFFFFFu;
+            }
+            return slot;
+        }
+        const uint32_t c = (slot < K) ? data_coord(slot) : parity_coord(slot - K);
+        return cantor_point(f.bits, c);
+    }
+
+    inline bool slot_of_alpha(uint32_t pt, uint32_t& out_slot) const noexcept {
+        if (is_direct) {
+            if (desc.is_raid6) {
+                if (pt == 0u) {
+                    out_slot = K;
+                    return true;
+                }
+                if (pt == 0xFFFFFFFFu) {
+                    out_slot = K + 1u;
+                    return true;
+                }
+                if (pt >= 256u) return false;
+                const uint32_t j = kGF8Tbl.log_g3[pt];
+                if (j < K) {
+                    out_slot = j;
+                    return true;
+                }
+                return false;
+            }
+            if (pt < N) {
+                out_slot = pt;
+                return true;
+            }
+            return false;
+        }
+        uint32_t c = 0u;
+        if (!cantor_point_to_index(f.bits, pt, n_par, c)) return false;
+        return coord_to_slot(c, out_slot);
+    }
+
+    inline uint32_t mini_inv_lam_d_at(uint32_t idx) const noexcept {
+        if (f.bits == 8u && desc.spill_mini_inv_lam_d_8) {
+            return desc.spill_mini_inv_lam_d_8[idx];
+        }
+        if (f.bits == 16u) {
+            if (desc.spill_mini_inv_lam_d_16) return desc.spill_mini_inv_lam_d_16[idx];
+            if (desc.spill_mini_inv_lam_d_16_tw) {
+                const TowerTwiddle& tw = desc.spill_mini_inv_lam_d_16_tw[idx];
+                return tower_pack(tw.k0, static_cast<uint8_t>(tw.k0 ^ tw.k2));
+            }
+        }
+        if (f.bits == 32u && desc.spill_mini_inv_lam_d_32) {
+            return desc.spill_mini_inv_lam_d_32[idx];
+        }
+        return 0u;
+    }
+
+    inline uint32_t mini_lam_surv_at(uint32_t idx) const noexcept {
+        if (f.bits == 8u && desc.spill_mini_lam_surv_8) {
+            return desc.spill_mini_lam_surv_8[idx];
+        }
+        if (f.bits == 16u) {
+            if (desc.spill_mini_lam_surv_16) return desc.spill_mini_lam_surv_16[idx];
+            if (desc.spill_mini_lam_surv_16_tw) {
+                const TowerTwiddle& tw = desc.spill_mini_lam_surv_16_tw[idx];
+                return tower_pack(tw.k0, static_cast<uint8_t>(tw.k0 ^ tw.k2));
+            }
+        }
+        if (f.bits == 32u && desc.spill_mini_lam_surv_32) {
+            return desc.spill_mini_lam_surv_32[idx];
+        }
+        return 0u;
+    }
+
+    inline bool has_plan_mini_tables() const noexcept {
+        if (!desc.use_minilch) return false;
+        if (f.bits == 8u) return desc.spill_mini_lam_surv_8 && desc.spill_mini_inv_lam_d_8;
+        if (f.bits == 16u) {
+            return (desc.spill_mini_lam_surv_16 && desc.spill_mini_inv_lam_d_16) ||
+                   (desc.spill_mini_lam_surv_16_tw && desc.spill_mini_inv_lam_d_16_tw);
+        }
+        return desc.spill_mini_lam_surv_32 && desc.spill_mini_inv_lam_d_32;
+    }
+
+    inline uint32_t dual_weight_parity(uint32_t r) const noexcept {
+        if (is_direct) {
+            if (desc.is_raid5 || desc.is_raid6) return 1u;
+            const uint32_t xr = K + r;
+            const uint32_t bp = std_sub.eval_interval_deriv(f, direct_par_di, xr);
+            return f.div(K, f.mul(xr, bp));
+        }
+        if (punc_di.count == 0u) return 1u;
+        return punc_di.eval_cantor(f, parity_coord(r), false);
+    }
+
+    // Exact O(1) / O(log^2 N) systematic generator matrix entry G[r, d] (NEVER dense on LCH!).
+    inline uint32_t g_entry(uint32_t r, uint32_t d) const noexcept {
+        if (is_direct) {
+            if (desc.is_raid5) return 1u;
+            if (desc.is_raid6) {
+                if (r == 0u) return 1u;
+                return desc.raid6_q_coefs_8 ? desc.raid6_q_coefs_8[d] : kGF8Tbl.exp_g3[d];
+            }
+            if (f.bits == 8u && desc.direct_parity_mat_8) {
+                return desc.direct_parity_mat_8[static_cast<size_t>(r) * K + d];
+            }
+            if (f.bits == 16u && desc.direct_parity_mat_16) {
+                return desc.direct_parity_mat_16[static_cast<size_t>(r) * K + d];
+            }
+            const uint32_t xr = K + r;
+            const uint32_t num = f.mul(f.div(xr, K), K ^ d);
+            return f.div(num, xr ^ d);
+        }
+
+        const uint32_t ar = alpha_of(K + r);
+        const uint32_t ad = alpha_of(d);
+        const uint32_t diff_inv = f.inv(ar ^ ad);
+        if (!desc.has_spillover) {
+            const uint32_t c_blk = desc.is_highrate ? data_coord(d) : parity_coord(r);
+            const uint32_t blk = c_blk / T;
+            const uint32_t st_val = eval_cantor_s_k(f, t_dim, cantor_point(f.bits, blk * T));
+            return f.mul(st_val, diff_inv);
+        }
+        const bool have_mini = has_plan_mini_tables();
+        if (desc.is_highrate) {
+            const uint32_t cr = r;
+            const uint32_t cd = data_coord(d);
+            const uint32_t qd_r = have_mini ? mini_inv_lam_d_at(cr)
+                                            : qd_di.eval_cantor(f, cr, false);
+            uint32_t mp_d = 0u;
+            if (cd < T) {
+                mp_d = have_mini ? mini_lam_surv_at(cd - R)
+                                 : f.inv(qd_di.eval_cantor(f, cd, true));
+            } else {
+                const uint32_t qd_d = qd_di.eval_cantor(f, cd, false);
+                mp_d = f.div(eval_cantor_s_k(f, t_dim, ad), qd_d);
+            }
+            return f.mul(f.mul(mp_d, qd_r), diff_inv);
+        }
+        // LowRate Spillover
+        const uint32_t cd = d;
+        const uint32_t cr = parity_coord(r);
+        const uint32_t qd_d = have_mini ? mini_lam_surv_at(cd)
+                                        : qd_di.eval_cantor(f, cd, false);
+        uint32_t ab_r = 0u;
+        if (cr < T) {
+            ab_r = have_mini ? mini_inv_lam_d_at(cr - K)
+                             : f.inv(qd_di.eval_cantor(f, cr, true));
+        } else {
+            const uint32_t qd_r = qd_di.eval_cantor(f, cr, false);
+            ab_r = f.div(eval_cantor_s_k(f, t_dim, ar), qd_r);
+        }
+        return f.mul(f.mul(ab_r, qd_d), diff_inv);
+    }
+
+    // Precompute per-target invariant `target_factor[b]` for Path A on-the-fly check-row batching!
+    // In LCH HighRate: G[r, d] = target_factor[b] * row_factor(r) / (ar ^ ad)!
+    // In LCH LowRate:  G[r, d] = target_factor[b] * row_factor(r) / (ar ^ ad)!
+    // Reduces each check row r to O(1) row_factor + 1 Montgomery batch_inv across m_D <= 16 targets!
+    void prepare_lch_target_factors(const uint32_t* u_data,
+                                    uint32_t m_D,
+                                    uint32_t* out_ad,
+                                    uint32_t* out_tf) const noexcept {
+        const bool have_mini = has_plan_mini_tables();
+        for (uint32_t b = 0u; b < m_D; ++b) {
+            const uint32_t d = u_data[b];
+            const uint32_t ad = alpha_of(d);
+            out_ad[b] = ad;
+            if (!desc.has_spillover) {
+                if (desc.is_highrate) {
+                    const uint32_t blk = data_coord(d) / T;
+                    out_tf[b] = eval_cantor_s_k(f, t_dim, cantor_point(f.bits, blk * T));
+                } else {
+                    out_tf[b] = 1u;
+                }
+            } else if (desc.is_highrate) {
+                const uint32_t cd = data_coord(d);
+                if (cd < T) {
+                    out_tf[b] = have_mini ? mini_lam_surv_at(cd - R)
+                                          : f.inv(qd_di.eval_cantor(f, cd, true));
+                } else {
+                    const uint32_t qd_d = qd_di.eval_cantor(f, cd, false);
+                    out_tf[b] = f.div(eval_cantor_s_k(f, t_dim, ad), qd_d);
+                }
+            } else {
+                out_tf[b] = have_mini ? mini_lam_surv_at(d)
+                                      : qd_di.eval_cantor(f, d, false);
+            }
+        }
+    }
+
+    inline uint32_t lch_row_factor(uint32_t r) const noexcept {
+        const bool have_mini = has_plan_mini_tables();
+        if (!desc.has_spillover) {
+            if (desc.is_highrate) return 1u;
+            const uint32_t blk = parity_coord(r) / T;
+            return eval_cantor_s_k(f, t_dim, cantor_point(f.bits, blk * T));
+        }
+        if (desc.is_highrate) {
+            return have_mini ? mini_inv_lam_d_at(r) : qd_di.eval_cantor(f, r, false);
+        }
+        const uint32_t cr = parity_coord(r);
+        if (cr < T) {
+            return have_mini ? mini_inv_lam_d_at(cr - K)
+                             : f.inv(qd_di.eval_cantor(f, cr, true));
+        }
+        const uint32_t ar = alpha_of(K + r);
+        const uint32_t qd_r = qd_di.eval_cantor(f, cr, false);
+        return f.div(eval_cantor_s_k(f, t_dim, ar), qd_r);
+    }
+
+    // Compute G[r, u_data[0..m_D-1]] into tiny stack array `out_g[0..m_D-1]` in 1 batch_inv!
+    void eval_g_row_batch(uint32_t r,
+                          const uint32_t* u_data,
+                          uint32_t m_D,
+                          const uint32_t* cached_ad,
+                          const uint32_t* cached_tf,
+                          uint32_t* out_g,
+                          uint32_t* tmp_diffs,
+                          uint32_t* tmp_inv,
+                          uint32_t* tmp_scr) const noexcept {
+        if (is_direct) {
+            for (uint32_t b = 0u; b < m_D; ++b) {
+                out_g[b] = g_entry(r, u_data[b]);
+            }
+            return;
+        }
+        const uint32_t ar = alpha_of(K + r);
+        const uint32_t rf = lch_row_factor(r);
+        for (uint32_t b = 0u; b < m_D; ++b) {
+            tmp_diffs[b] = ar ^ cached_ad[b];
+        }
+        f.batch_inv(tmp_diffs, tmp_inv, tmp_scr, m_D);
+        for (uint32_t b = 0u; b < m_D; ++b) {
+            out_g[b] = f.mul(f.mul(cached_tf[b], rf), tmp_inv[b]);
+        }
+    }
+
+    // Fast O(M log M log log M) GRS Syndrome Extraction (NO T <= 262,144 cutoff — works up to 2^24!).
+    // Uses `syn_slot0` (size >= M_syn * sb) and writes S[0..R-1] into `out_S` (size >= R * sb).
+    // For DirectGF16 with large R >= 3277, optionally uses `fft_tmp64k` (65536 * 2B = 128 KiB) via
+    // exact Cantor-bijection FFT on all 65,536 elements of GF(2^16)!
+    void compute_grs_syndromes(const uint8_t* y_par,
+                               uint8_t* syn_slot0,
+                               uint8_t* out_S,
+                               uint8_t* opt_gf16_64k_buf) const noexcept {
+        const size_t sb = f.sym_bytes;
+        if (!is_direct && R > 32u) {
+            const uint32_t M = desc.is_highrate ? T : n_par;
+            const uint32_t m = desc.is_highrate ? t_dim : n_dim;
+            std::memset(syn_slot0, 0, static_cast<size_t>(M) * sb);
+            for (uint32_t r = 0u; r < R; ++r) {
+                const uint32_t yr = f.load_sym(y_par, r);
+                if (yr != 0u) {
+                    const uint32_t c = desc.is_highrate ? r : parity_coord(r);
+                    f.store_sym(syn_slot0, c, f.mul(dual_weight_parity(r), yr));
+                }
+            }
+            FastCantorCtx ctx{};
+            ctx.init(f, m, 0u);
+            lch_ifft_inplace_typed(ctx, syn_slot0);
+            cantor_to_monomial_inplace_typed(f, syn_slot0, M);
+            const LaurentShifts ls = LaurentShifts::compute(m);
+            for (uint32_t t = 0u; t < R; ++t) {
+                uint32_t acc = f.load_sym(syn_slot0, M - 1u - t);
+                for (uint32_t j = 0u; j < ls.count; ++j) {
+                    const uint32_t sh = ls.shifts[j];
+                    if (t >= sh) acc ^= f.load_sym(out_S, t - sh);
+                }
+                f.store_sym(out_S, t, acc);
+            }
+            return;
+        }
+
+        // Fast DirectGF16 large-R Cantor-bijection syndrome extraction (O(65536 log 65536) for R >= 3277!):
+        if (is_direct && f.bits == 16u && R >= 3277u && opt_gf16_64k_buf != nullptr) {
+            constexpr uint32_t M16 = 65536u;
+            std::memset(opt_gf16_64k_buf, 0, size_t{M16} * 2u);
+            for (uint32_t r = 0u; r < R; ++r) {
+                const uint32_t yr = f.load_sym(y_par, r);
+                if (yr != 0u) {
+                    uint32_t c_idx = 0u;
+                    (void)cantor_point_to_index(16u, K + r, M16, c_idx);
+                    f.store_sym(opt_gf16_64k_buf, c_idx, f.mul(dual_weight_parity(r), yr));
+                }
+            }
+            FastCantorCtx ctx{};
+            ctx.init(f, 16u, 0u);
+            lch_ifft_inplace_typed(ctx, opt_gf16_64k_buf);
+            cantor_to_monomial_inplace_typed(f, opt_gf16_64k_buf, M16);
+            // s_16(X) = X^65536 + X => Laurent shift = 65535 > R-1 (0 XORs for all t < 65535!).
+            for (uint32_t t = 0u; t < R; ++t) {
+                f.store_sym(out_S, t, f.load_sym(opt_gf16_64k_buf, M16 - 1u - t));
+            }
+            return;
+        }
+
+        // Direct small-R Vandermonde moment accumulation: S_t = XOR_r (v_par[r] * y_par[r]) * alpha_{K+r}^t
+        std::memset(out_S, 0, static_cast<size_t>(R) * sb);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const uint32_t yr = f.load_sym(y_par, r);
+            if (yr == 0u) continue;
+            uint32_t term = f.mul(dual_weight_parity(r), yr);
+            const uint32_t a = alpha_of(K + r);
+            f.xor_sym(out_S, 0u, term);
+            for (uint32_t t = 1u; t < R; ++t) {
+                term = f.mul(term, a);
+                if (term == 0u) break;
+                f.xor_sym(out_S, t, term);
+            }
+        }
+    }
+
+    // Tiered deterministic `noexcept` root finder & validator (0 heap allocations!).
+    // Validates exactly L distinct surviving user slots in [0, N) \ erased_slots.
+    // Writes sorted ascending slots into `out_slots[0..out_count-1]`.
+    bool locate_roots(PolyArena& arena,
+                      FftMulScratch& fft,
+                      PolySpan tilde_lam,
+                      const uint32_t* erased_d,
+                      uint32_t s_D,
+                      const uint32_t* erased_p,
+                      uint32_t s_P,
+                      uint32_t* out_slots,
+                      uint32_t max_slots,
+                      uint32_t& out_count) const noexcept {
+        out_count = 0u;
+        tilde_lam = arena.trim(tilde_lam);
+        const int64_t L_s = tilde_lam.deg();
+        if (L_s < 0) return false;
+        if (L_s == 0) return true;
+        const uint32_t L = static_cast<uint32_t>(L_s);
+        if (L > max_slots) return false;
+
+        auto is_erased = [&](uint32_t slot) noexcept -> bool {
+            if (slot < K) {
+                return std::binary_search(erased_d, erased_d + s_D, slot);
+            }
+            return std::binary_search(erased_p, erased_p + s_P, slot - K);
+        };
+
+        // Tier 1: L == 1 -> O(1) lookup
+        if (L == 1u) {
+            uint32_t slot = 0u;
+            if (!slot_of_alpha(arena.get(tilde_lam, 0u), slot) || is_erased(slot)) return false;
+            out_slots[0] = slot;
+            out_count = 1u;
+            return true;
+        }
+
+        // Tier 2: L == 2 -> O(1) recursive Artin-Schreier quadratic solver
+        if (L == 2u) {
+            uint32_t r1 = 0u, r2 = 0u;
+            if (!f.solve_monic_quadratic(arena.get(tilde_lam, 1u), arena.get(tilde_lam, 0u), r1, r2)) {
+                return false;
+            }
+            uint32_t s1 = 0u, s2 = 0u;
+            if (!slot_of_alpha(r1, s1) || !slot_of_alpha(r2, s2) || s1 == s2 ||
+                is_erased(s1) || is_erased(s2)) {
+                return false;
+            }
+            if (s1 > s2) std::swap(s1, s2);
+            out_slots[0] = s1;
+            out_slots[1] = s2;
+            out_count = 2u;
+            return true;
+        }
+
+        // Tier 3a: Small N (N <= 256) -> Direct Horner Chien search
+        if (N <= 256u) {
+            for (uint32_t slot = 0u; slot < N; ++slot) {
+                if (is_erased(slot)) continue;
+                if (arena.eval_horner(tilde_lam, alpha_of(slot)) == 0u) {
+                    if (out_count >= L) return false;
+                    out_slots[out_count++] = slot;
+                }
+            }
+            return out_count == L;
+        }
+
+        // Tier 3b: Large L (L > 64) -> Input-pruned LCH-FFT in O(domain * log L)
+        if (L > 64u) {
+            const uint32_t domain = is_direct ? (uint32_t{1u} << f.bits) : n_par;
+            const uint32_t q_sz = std::min<uint32_t>(domain, next_pow2_u32(L + 1u));
+            const uint32_t q_dim = log2_pow2_u32(q_sz);
+            if (q_sz > fft.slot_syms) return false;
+            const size_t sb = f.sym_bytes;
+            uint8_t* cantor_c = fft.buf[0];
+            uint8_t* blk_vals = fft.buf[1];
+            std::memcpy(cantor_c, arena.ptr_of(tilde_lam.off), tilde_lam.len * sb);
+            if (q_sz > tilde_lam.len) {
+                std::memset(cantor_c + tilde_lam.len * sb, 0, (q_sz - tilde_lam.len) * sb);
+            }
+            monomial_to_cantor_inplace_typed(f, cantor_c, q_sz);
+
+            const uint32_t n_blks = domain / q_sz;
+            for (uint32_t b = 0u; b < n_blks; ++b) {
+                const uint32_t base_c = b * q_sz;
+                FastCantorCtx b_ctx{};
+                b_ctx.init(f, q_dim, cantor_point(f.bits, base_c));
+                std::memcpy(blk_vals, cantor_c, static_cast<size_t>(q_sz) * sb);
+                lch_fft_inplace_typed(b_ctx, blk_vals);
+                for (uint32_t i = 0u; i < q_sz; ++i) {
+                    if (f.load_sym(blk_vals, i) == 0u) {
+                        const uint32_t c = base_c + i;
+                        uint32_t slot = 0u;
+                        bool ok = false;
+                        if (is_direct) {
+                            ok = slot_of_alpha(cantor_point(f.bits, c), slot);
+                        } else {
+                            ok = coord_to_slot(c, slot);
+                        }
+                        if (!ok || is_erased(slot)) return false;
+                        if (out_count >= L) return false;
+                        out_slots[out_count++] = slot;
+                    }
+                }
+            }
+            if (out_count != L) return false;
+            std::sort(out_slots, out_slots + out_count);
+            for (uint32_t i = 1u; i < out_count; ++i) {
+                if (out_slots[i] == out_slots[i - 1u]) return false;
+            }
+            return true;
+        }
+
+        // Tier 3c: Small/Medium L (3 <= L <= 64) at large N -> Deterministic `noexcept` CZ!
+        std::array<uint32_t, 64> raw_roots{};
+        uint32_t n_raw = 0u;
+        if (!cantor_zassenhaus_roots(arena, tilde_lam, raw_roots.data(), 64u, n_raw) || n_raw != L) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < n_raw; ++i) {
+            uint32_t slot = 0u;
+            if (!slot_of_alpha(raw_roots[i], slot) || is_erased(slot)) return false;
+            out_slots[out_count++] = slot;
+        }
+        std::sort(out_slots, out_slots + out_count);
+        for (uint32_t i = 1u; i < out_count; ++i) {
+            if (out_slots[i] == out_slots[i - 1u]) return false;
+        }
+        return out_count == L;
+    }
+};
+
+// ============================================================================
+// Section 6: Unified TilePartition & CheckedWorkspaceLayout (Sizing + Carving)
+// ============================================================================
+
+struct TilePartition {
+    bool   is_mode1 = true;
+    size_t pkt_bytes = 64u;
+    size_t b_tile_cap = 64u;
+    size_t b_tile = 64u;
+    size_t exec_tile_bytes = 64u;
+    size_t num_exec_tiles = 1u;
+    size_t bitmap_bits = 1u;
+};
+
+TilePartition compute_tile_partition(const ShardECWireDescriptor& desc, size_t S) noexcept {
+    TilePartition part{};
+    const size_t pkt = (desc.sym_bytes == 4u) ? size_t{128u} : size_t{64u};
+    const size_t R = std::max<size_t>(1u, static_cast<size_t>(desc.R));
+    const size_t raw_cap = kDefaultCapSynBytes / R;
+    const size_t b_tile_cap = (raw_cap >= pkt) ? ((raw_cap / pkt) * pkt) : pkt;
+    const size_t b_tile = std::min<size_t>(S, b_tile_cap);
+    const bool is_mode1 = (S <= b_tile_cap);
+    const size_t b_slice_min = std::max<size_t>(pkt, (kMode1SliceMinBytes / pkt) * pkt);
+    // CRITICAL (Astra [P0-1] & Carbon [BUG-1]): Do NOT floor min(S, b_slice_min) down to pkt!
+    // When S <= b_slice_min (e.g. GF32 S=192..4032), [0, S) is ONE legal final slice.
+    const size_t exec_tile = is_mode1 ? std::min<size_t>(S, b_slice_min) : b_tile_cap;
+    const size_t num_exec = ceil_div_sz(S, exec_tile);
+    const size_t bits_m1 = ceil_div_sz(b_tile, b_slice_min);
+    const size_t bits_m2 = ceil_div_sz(S, b_tile_cap);
+
+    part.is_mode1 = is_mode1;
+    part.pkt_bytes = pkt;
+    part.b_tile_cap = b_tile_cap;
+    part.b_tile = b_tile;
+    part.exec_tile_bytes = exec_tile;
+    part.num_exec_tiles = num_exec;
+    part.bitmap_bits = std::max(bits_m1, bits_m2);
+    return part;
+}
+
+inline void carve_lch_setup_scratch(CheckedWorkspaceLayout& lay,
+                                    const ShardECWireDescriptor& desc,
+                                    uint8_t** out_loc_roots = nullptr,
+                                    uint8_t** out_loc_lam_poly = nullptr,
+                                    uint8_t** out_loc_scratch = nullptr,
+                                    size_t*   out_loc_scratch_bytes = nullptr,
+                                    uint8_t** out_loc_aux = nullptr,
+                                    uint32_t** out_dirty_blk_list = nullptr,
+                                    uint8_t** out_blk_erased_flag = nullptr) noexcept {
+    const size_t sb = desc.sym_bytes;
+    const size_t T = std::max<size_t>(1u, static_cast<size_t>(desc.T));
+    const size_t n_par = std::max<size_t>(T, static_cast<size_t>(desc.n_par));
+    const size_t num_blocks = std::max<size_t>(1u, n_par / T);
+
+    auto mul_alloc = [&](size_t elems, size_t elem_sz) noexcept -> uint8_t* {
+        size_t bytes = 0u;
+        if (!checked_mul_sz(elems, elem_sz, bytes)) {
+            lay.overflow = true;
+            return nullptr;
+        }
+        return lay.alloc_bytes(bytes);
+    };
+
+    if (desc.is_highrate) {
+        uint8_t* p_roots = mul_alloc(T, sb);
+        uint8_t* p_lam = mul_alloc(T + 1u, sb);
+        size_t scr_elems = 0u;
+        size_t scr_bytes = 0u;
+        if (!checked_mul_sz(size_t{5u}, T, scr_elems) ||
+            !checked_add_sz(scr_elems, size_t{128u}, scr_elems) ||
+            !checked_mul_sz(scr_elems, sb, scr_bytes)) {
+            lay.overflow = true;
+            return;
+        }
+        uint8_t* p_scr = lay.alloc_bytes(scr_bytes);
+        uint8_t* p_aux = mul_alloc(size_t{2u} * T, sb);
+        uint32_t* p_dbl = lay.alloc_array<uint32_t>(num_blocks);
+        uint8_t* p_bef = lay.alloc_bytes(num_blocks);
+        if (out_loc_roots) *out_loc_roots = p_roots;
+        if (out_loc_lam_poly) *out_loc_lam_poly = p_lam;
+        if (out_loc_scratch) *out_loc_scratch = p_scr;
+        if (out_loc_scratch_bytes) *out_loc_scratch_bytes = scr_bytes;
+        if (out_loc_aux) *out_loc_aux = p_aux;
+        if (out_dirty_blk_list) *out_dirty_blk_list = p_dbl;
+        if (out_blk_erased_flag) *out_blk_erased_flag = p_bef;
+    } else {
+        const size_t max_e = (n_par > desc.K) ? (n_par - desc.K) : size_t{1u};
+        const size_t s_tree = next_pow2_u32(static_cast<uint32_t>(std::min<size_t>(max_e, uint32_t{1u} << 24u)));
+        size_t w1 = 0u, w2 = 0u, w3 = 0u;
+        if (!checked_mul_sz(size_t{5u}, s_tree, w1) || !checked_add_sz(w1, size_t{128u}, w1) ||
+            !checked_mul_sz(size_t{5u}, n_par, w2) ||
+            !checked_mul_sz(size_t{3u}, T, w3) || !checked_add_sz(n_par, w3, w3)) {
+            lay.overflow = true;
+            return;
+        }
+        const size_t scr_words = std::max(w1, std::max(w2, w3));
+        size_t scr_bytes = 0u;
+        if (!checked_mul_sz(scr_words, sb, scr_bytes)) {
+            lay.overflow = true;
+            return;
+        }
+        uint8_t* p_roots = mul_alloc(n_par, sb);
+        uint8_t* p_lam = mul_alloc(n_par + 1u, sb);
+        uint8_t* p_scr = lay.alloc_bytes(scr_bytes);
+        if (out_loc_roots) *out_loc_roots = p_roots;
+        if (out_loc_lam_poly) *out_loc_lam_poly = p_lam;
+        if (out_loc_scratch) *out_loc_scratch = p_scr;
+        if (out_loc_scratch_bytes) *out_loc_scratch_bytes = scr_bytes;
+    }
+}
+
+struct HrDirtyItem {
+    uint32_t data_idx;
+    uint32_t u_data_pos;
+};
+
+struct ShardECWorkView {
+    TilePartition part{};
+    size_t total_bytes = 0u;
+    size_t persist_end = 0u;
+
+    // Region A (Persistent — NEVER clobbered by Overlays 1..3b!)
+    uint8_t*   syn_buf = nullptr;
+    uint8_t*   dirty_tile_bits = nullptr;
+    uint8_t**  syn_ptrs = nullptr;
+    uint32_t*  support_slot0 = nullptr;  // erased_d[0..s_D) | erased_p[s_D..s)
+    uint32_t*  support_slot1 = nullptr;  // cand_err[0..e)
+    uint32_t*  support_slot2 = nullptr;  // u_data[0..m_D) | u_par[m_D..m)
+    uint32_t*  support_slot3 = nullptr;  // erased_slots_sorted / r_solve / scratch
+    uint8_t*   proj_cols = nullptr;      // P_0 * R * sym_bytes
+    uint8_t*   support_tables = nullptr; // Path A M_inv OR LCH lam_par[R] + inv_lam_u[T]
+    uint32_t*  hr_blk_offsets = nullptr; // CSR offsets [0..num_blocks] (HR LCH only)
+    HrDirtyItem* hr_blk_items = nullptr; // CSR items [0..min(K,R)) (HR LCH only)
+
+    uint32_t m_a_max = 1u;
+    uint32_t p0 = 2u;
+    size_t   r_tile_a = 64u;
+    size_t   r_tile_bc = 64u;
+
+    // Overlay 1 (Tile Encode)
+    uint8_t* ov1_enc_ws = nullptr;
+    size_t   ov1_enc_bytes = 0u;
+
+    // Overlay 2 (Key-Equation Solver & Root Finder)
+    uint8_t* ov2_syn_buf = nullptr;
+    size_t   ov2_syn_slot_bytes = 0u;  // align64(M_syn * sb)
+    uint8_t* ov2_arena = nullptr;
+    size_t   ov2_arena_bytes = 0u;
+    uint8_t* ov2_fft = nullptr;
+    size_t   ov2_fft_slot_bytes = 0u;
+    uint32_t ov2_fft_sz = 4u;
+
+    // Overlay 3a (Support Setup)
+    uint8_t*  ov3a_direct_m = nullptr;
+    uint8_t*  ov3a_loc_roots = nullptr;
+    uint8_t*  ov3a_loc_lam_poly = nullptr;
+    uint8_t*  ov3a_loc_scratch = nullptr;
+    size_t    ov3a_loc_scratch_bytes = 0u;
+    uint8_t*  ov3a_loc_aux = nullptr;
+    uint32_t* ov3a_dirty_blk_list = nullptr;
+    uint8_t*  ov3a_blk_erased_flag = nullptr;
+
+    // Overlay 3b (Tile Repair Slabs)
+    uint8_t* ov3b_slabs = nullptr;
+    size_t   ov3b_slab_stride_bc = 0u;  // align64(T * r_tile_bc)
+};
+
+// SINGLE authoritative sizing + carving routine (docs/shard_ec_design.md §6.3B).
+// Pass `ws_base == nullptr` for pure sizing; pass caller buffer for carving.
+bool build_shard_ec_layout(const IErasureCodec* codec,
+                           const ShardECWireDescriptor& desc,
+                           size_t S,
+                           uint8_t* ws_base,
+                           size_t ws_cap,
+                           ShardECWorkView& out) noexcept {
+    out = ShardECWorkView{};
+    if (!codec || !desc.supports_correct || desc.R == 0u || desc.K == 0u) return false;
+    if (S == 0u || S > (std::numeric_limits<size_t>::max() / 4u) || (S & size_t{63u}) != 0u) {
+        return false;
+    }
+
+    const size_t K = desc.K;
+    const size_t R = desc.R;
+    const size_t sb = desc.sym_bytes;
+    const bool is_direct = (desc.family == ShardECFamily::DirectGF8 ||
+                            desc.family == ShardECFamily::DirectGF16);
+    const TilePartition part = compute_tile_partition(desc, S);
+    const size_t pkt = part.pkt_bytes;
+    const size_t b_tile = part.b_tile;
+    const uint32_t p0 = (sb == 1u) ? 4u : 2u;
+
+    out.part = part;
+    out.p0 = p0;
+
+    size_t syn_bytes = 0u;
+    if (!checked_mul_sz(R, b_tile, syn_bytes)) return false;
+
+    const uint32_t min_kr = static_cast<uint32_t>(std::min(K, R));
+    const uint32_t m_a_max = is_direct
+                                 ? min_kr
+                                 : std::min<uint32_t>(kPathAMaxTargets, std::max<uint32_t>(1u, min_kr));
+    out.m_a_max = m_a_max;
+
+    size_t lch_tables = 0u;
+    if (!is_direct) {
+        size_t rt = 0u;
+        if (!checked_add_sz(R, std::max<size_t>(1u, desc.T), rt) ||
+            !checked_mul_sz(rt, sb, lch_tables)) {
+            return false;
+        }
+    }
+    size_t m_a_sq = 0u, path_a_tables = 0u;
+    if (!checked_mul_sz(m_a_max, m_a_max, m_a_sq) ||
+        !checked_mul_sz(m_a_sq, sb, path_a_tables)) {
+        return false;
+    }
+    size_t lch_al = 0u, pa_al = 0u;
+    if (!checked_align64_sz(lch_tables, lch_al) || !checked_align64_sz(path_a_tables, pa_al)) {
+        return false;
+    }
+    const size_t support_tables_bytes = std::max(lch_al, pa_al);
+
+    const size_t T_eff = std::max<size_t>(1u, static_cast<size_t>(desc.T));
+    const size_t n_par_eff = std::max<size_t>(T_eff, static_cast<size_t>(desc.n_par));
+    const size_t num_blocks = is_direct ? size_t{1u} : std::max<size_t>(1u, n_par_eff / T_eff);
+
+    // --- Region A: Persistent ---
+    CheckedWorkspaceLayout lay_p(ws_base, ws_cap);
+    out.syn_buf = lay_p.alloc_bytes(syn_bytes);
+    out.dirty_tile_bits = lay_p.alloc_bytes((part.bitmap_bits + 7u) / 8u);
+    out.syn_ptrs = lay_p.alloc_array<uint8_t*>(R);
+
+    size_t r_u32_bytes = 0u, r_u32_al = 0u;
+    if (!checked_mul_sz(R, sizeof(uint32_t), r_u32_bytes) ||
+        !checked_align64_sz(r_u32_bytes, r_u32_al)) {
+        return false;
+    }
+    out.support_slot0 = reinterpret_cast<uint32_t*>(lay_p.alloc_bytes(r_u32_al));
+    out.support_slot1 = reinterpret_cast<uint32_t*>(lay_p.alloc_bytes(r_u32_al));
+    out.support_slot2 = reinterpret_cast<uint32_t*>(lay_p.alloc_bytes(r_u32_al));
+    out.support_slot3 = reinterpret_cast<uint32_t*>(lay_p.alloc_bytes(r_u32_al));
+
+    size_t proj_bytes = 0u;
+    if (!checked_mul_sz(static_cast<size_t>(p0), R, proj_bytes) ||
+        !checked_mul_sz(proj_bytes, sb, proj_bytes)) {
+        return false;
+    }
+    out.proj_cols = lay_p.alloc_bytes(proj_bytes);
+    out.support_tables = lay_p.alloc_bytes(support_tables_bytes);
+
+    if (!is_direct && desc.is_highrate) {
+        out.hr_blk_offsets = lay_p.alloc_array<uint32_t>(num_blocks + 1u);
+        out.hr_blk_items = lay_p.alloc_array<HrDirtyItem>(min_kr);
+    }
+    if (lay_p.overflow) return false;
+    const size_t persist_end = lay_p.offset;
+    out.persist_end = persist_end;
+
+    auto make_overlay = [&]() noexcept -> CheckedWorkspaceLayout {
+        CheckedWorkspaceLayout ov(ws_base, ws_cap);
+        ov.offset = persist_end;
+        return ov;
+    };
+
+    // --- Overlay 1: Live Codec Tile Encode Workspace ---
+    const size_t enc_ws = codec->workspace_bytes(b_tile);
+    if (enc_ws == kWorkspaceOverflow) return false;
+    CheckedWorkspaceLayout ov1 = make_overlay();
+    out.ov1_enc_ws = ov1.alloc_bytes(enc_ws);
+    out.ov1_enc_bytes = enc_ws;
+
+    // --- Overlay 2: Key-Equation Solver & Root Finder ---
+    const size_t M_syn = is_direct ? R : (desc.is_highrate ? T_eff : n_par_eff);
+    const uint32_t max_cap = (sb == 4u) ? (uint32_t{1u} << 24u) : ((sb == 2u) ? 65536u : 256u);
+    const uint32_t r_p2 = next_pow2_u32(std::max<uint32_t>(2u, desc.R));
+    const uint32_t fft_sz = (r_p2 >= (max_cap >> 1u)) ? max_cap : (r_p2 << 1u);
+    const size_t syn_cols = std::max<size_t>(2u, p0);
+
+    size_t msyn_bytes = 0u, msyn_al = 0u, ov2_syn_tot = 0u;
+    size_t rsb_bytes = 0u, rsb_al = 0u, ov2_arena_tot = 0u;
+    size_t fft_bytes = 0u, fft_al = 0u, ov2_fft_tot = 0u;
+    if (!checked_mul_sz(M_syn, sb, msyn_bytes) || !checked_align64_sz(msyn_bytes, msyn_al) ||
+        !checked_mul_sz(syn_cols, msyn_al, ov2_syn_tot) ||
+        !checked_mul_sz(R, sb, rsb_bytes) || !checked_align64_sz(rsb_bytes, rsb_al) ||
+        !checked_mul_sz(size_t{20u}, rsb_al, ov2_arena_tot) ||
+        !checked_mul_sz(fft_sz, sb, fft_bytes) || !checked_align64_sz(fft_bytes, fft_al) ||
+        !checked_mul_sz(size_t{5u}, fft_al, ov2_fft_tot)) {
+        return false;
+    }
+    CheckedWorkspaceLayout ov2 = make_overlay();
+    out.ov2_syn_buf = ov2.alloc_bytes(ov2_syn_tot);
+    out.ov2_syn_slot_bytes = msyn_al;
+    out.ov2_arena = ov2.alloc_bytes(ov2_arena_tot);
+    out.ov2_arena_bytes = ov2_arena_tot;
+    out.ov2_fft = ov2.alloc_bytes(ov2_fft_tot);
+    out.ov2_fft_slot_bytes = fft_al;
+    out.ov2_fft_sz = fft_sz;
+
+    // --- Overlay 3a: Support Setup ---
+    CheckedWorkspaceLayout ov3a = make_overlay();
+    if (is_direct) {
+        out.ov3a_direct_m = ov3a.alloc_bytes(pa_al);
+    } else {
+        carve_lch_setup_scratch(ov3a, desc,
+                                &out.ov3a_loc_roots,
+                                &out.ov3a_loc_lam_poly,
+                                &out.ov3a_loc_scratch,
+                                &out.ov3a_loc_scratch_bytes,
+                                &out.ov3a_loc_aux,
+                                &out.ov3a_dirty_blk_list,
+                                &out.ov3a_blk_erased_flag);
+    }
+
+    // --- Overlay 3b: Per-Tile Sub-Tiled Repair Slabs ---
+    const size_t r_tile_a = std::min<size_t>(b_tile, std::max<size_t>(pkt, size_t{4096u}));
+    const size_t r_tile_bc = std::min<size_t>(b_tile, std::max<size_t>(pkt, size_t{256u}));
+    out.r_tile_a = r_tile_a;
+    out.r_tile_bc = r_tile_bc;
+
+    size_t pa_tile = 0u, pa_tile_al = 0u;
+    if (!checked_mul_sz(m_a_max, r_tile_a, pa_tile) ||
+        !checked_align64_sz(pa_tile, pa_tile_al)) {
+        return false;
+    }
+    size_t bc_one = 0u, bc_one_al = 0u, bc_two = 0u;
+    if (!is_direct) {
+        if (!checked_mul_sz(T_eff, r_tile_bc, bc_one) ||
+            !checked_align64_sz(bc_one, bc_one_al) ||
+            !checked_mul_sz(size_t{2u}, bc_one_al, bc_two)) {
+            return false;
+        }
+    }
+    out.ov3b_slab_stride_bc = bc_one_al;
+    CheckedWorkspaceLayout ov3b = make_overlay();
+    out.ov3b_slabs = ov3b.alloc_bytes(std::max(pa_tile_al, bc_two));
+
+    if (ov1.overflow || ov2.overflow || ov3a.overflow || ov3b.overflow) return false;
+    out.total_bytes = std::max(std::max(ov1.offset, ov2.offset),
+                               std::max(ov3a.offset, ov3b.offset));
+    return true;
+}
+
+// ============================================================================
+// Section 7: Wire-Packet Helpers, SplitMix64 Projection, Fallback LCH & Atomic Min-Key
+// ============================================================================
+
+// Non-owning RAII CodecWorkspace view (never frees caller memory).
+struct NonOwningWs {
+    CodecWorkspace ws{};
+    NonOwningWs(uint8_t* ptr, size_t bytes) noexcept {
+        ws.storage.ptr = ptr;
+        ws.storage.size = bytes;
+        ws.storage.capacity = bytes;
+        ws.storage.raw_mapping = nullptr;
+        ws.storage.raw_mapping_bytes = 0u;
+        ws.storage.mmap_backed = false;
+        ws.storage.hugepage_advised = false;
+    }
+    ~NonOwningWs() noexcept {
+        ws.storage.ptr = nullptr;
+        ws.storage.size = 0u;
+        ws.storage.capacity = 0u;
+    }
+    NonOwningWs(const NonOwningWs&) = delete;
+    NonOwningWs& operator=(const NonOwningWs&) = delete;
+};
+
+// Extract a single symbol at local symbol lane `ell` from a wire-packet buffer `buf[0..len)`.
+inline uint32_t extract_wire_lane(const ShardECWireDescriptor& desc,
+                                  const uint8_t* buf,
+                                  size_t len,
+                                  size_t ell) noexcept {
+    if (desc.field_bits == 8u) {
+        return buf[ell];
+    }
+    if (desc.field_bits == 16u) {
+        if (desc.planar_altmap) {
+            const size_t pkt = ell >> 5u;
+            const size_t k = ell & 31u;
+            const uint8_t lo = buf[pkt * 64u + k];
+            const uint8_t hi = buf[pkt * 64u + 32u + k];
+            return tower_pack(lo, hi);
+        }
+        return tower_pack(buf[2u * ell], buf[2u * ell + 1u]);
+    }
+    // GF(2^32): full 128B planar packets (32 lanes each) + optional final 64B tail (16 lanes)!
+    const size_t full_bytes = len & ~size_t{127u};
+    const size_t full_lanes = full_bytes >> 2u;
+    if (ell < full_lanes) {
+        const size_t pkt = ell >> 5u;
+        const size_t k = ell & 31u;
+        const uint8_t* p = buf + pkt * 128u;
+        return static_cast<uint32_t>(p[k]) |
+               (static_cast<uint32_t>(p[32u + k]) << 8u) |
+               (static_cast<uint32_t>(p[64u + k]) << 16u) |
+               (static_cast<uint32_t>(p[96u + k]) << 24u);
+    }
+    const size_t k = ell - full_lanes;  // 0..15 inside final 64B quarter-lane tail!
+    const uint8_t* p = buf + full_bytes;
+    return static_cast<uint32_t>(p[k]) |
+           (static_cast<uint32_t>(p[16u + k]) << 8u) |
+           (static_cast<uint32_t>(p[32u + k]) << 16u) |
+           (static_cast<uint32_t>(p[48u + k]) << 24u);
+}
+
+// Fill wire-packet projection weight buffers `w_cols[0..P_0-1]` for a sub-chunk `[abs_off, abs_off + sub_len)`
+// (`sub_len <= 4096`, `abs_off % pkt_bytes == 0`), matching prototypes/shard_ec_verify.py:4166-4193 verbatim!
+void fill_projection_weights_chunk(const ShardECModel& model,
+                                   size_t abs_off,
+                                   size_t sub_len,
+                                   uint32_t p0,
+                                   uint8_t (*w_cols)[4096]) noexcept {
+    const FieldOps& f = model.f;
+    const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t pkt_syms = pkt_bytes / f.sym_bytes;  // 64 (GF8), 32 (GF16/GF32)
+    const uint32_t mask = f.mask();
+    const size_t first_pkt = abs_off / pkt_bytes;
+
+    for (uint32_t p = 0u; p < p0; ++p) {
+        std::array<uint32_t, 64> lam{};
+        uint64_t st_lam = splitmix64(kProjSalt ^ (static_cast<uint64_t>(p) * 0xD1B54A32D192ED03ULL));
+        for (size_t l = 0u; l < pkt_syms; ++l) {
+            st_lam = splitmix64(st_lam);
+            const uint32_t v = static_cast<uint32_t>(st_lam & mask);
+            lam[l] = (v != 0u) ? v : 1u;
+        }
+
+        uint8_t* dst = w_cols[p];
+        size_t off = 0u;
+        size_t abs_p = first_pkt;
+        while (off + pkt_bytes <= sub_len) {
+            const uint64_t h = splitmix64(
+                kProjSalt ^ (static_cast<uint64_t>(p) * 0x9E3779B97F4A7C15ULL) ^
+                (static_cast<uint64_t>(abs_p) * 0xBF58476D1CE4E5B9ULL));
+            const uint32_t raw_mu = static_cast<uint32_t>(h & mask);
+            const uint32_t mu = (raw_mu != 0u) ? raw_mu : 1u;
+
+            if (f.bits == 8u) {
+                for (size_t l = 0u; l < 64u; ++l) {
+                    dst[off + l] = static_cast<uint8_t>(f.mul(mu, lam[l]));
+                }
+            } else if (f.bits == 16u) {
+                if (model.desc.planar_altmap) {
+                    for (size_t l = 0u; l < 32u; ++l) {
+                        const uint32_t w = f.mul(mu, lam[l]);
+                        dst[off + l] = static_cast<uint8_t>(w & 0xFFu);
+                        dst[off + 32u + l] = static_cast<uint8_t>((w >> 8u) & 0xFFu);
+                    }
+                } else {
+                    for (size_t l = 0u; l < 32u; ++l) {
+                        const uint32_t w = f.mul(mu, lam[l]);
+                        dst[off + 2u * l] = static_cast<uint8_t>(w & 0xFFu);
+                        dst[off + 2u * l + 1u] = static_cast<uint8_t>((w >> 8u) & 0xFFu);
+                    }
+                }
+            } else {
+                for (size_t l = 0u; l < 32u; ++l) {
+                    const uint32_t w = f.mul(mu, lam[l]);
+                    dst[off + l] = static_cast<uint8_t>(w & 0xFFu);
+                    dst[off + 32u + l] = static_cast<uint8_t>((w >> 8u) & 0xFFu);
+                    dst[off + 64u + l] = static_cast<uint8_t>((w >> 16u) & 0xFFu);
+                    dst[off + 96u + l] = static_cast<uint8_t>((w >> 24u) & 0xFFu);
+                }
+            }
+            off += pkt_bytes;
+            ++abs_p;
+        }
+        // Final 64B quarter-lane tail on GF(2^32): 16 symbols [16B b0 | 16B b1 | 16B b2 | 16B b3]
+        if (off < sub_len) {
+            const uint64_t h = splitmix64(
+                kProjSalt ^ (static_cast<uint64_t>(p) * 0x9E3779B97F4A7C15ULL) ^
+                (static_cast<uint64_t>(abs_p) * 0xBF58476D1CE4E5B9ULL));
+            const uint32_t raw_mu = static_cast<uint32_t>(h & mask);
+            const uint32_t mu = (raw_mu != 0u) ? raw_mu : 1u;
+            for (size_t l = 0u; l < 16u; ++l) {
+                const uint32_t w = f.mul(mu, lam[l]);
+                dst[off + l] = static_cast<uint8_t>(w & 0xFFu);
+                dst[off + 16u + l] = static_cast<uint8_t>((w >> 8u) & 0xFFu);
+                dst[off + 32u + l] = static_cast<uint8_t>((w >> 16u) & 0xFFu);
+                dst[off + 48u + l] = static_cast<uint8_t>((w >> 24u) & 0xFFu);
+            }
+        }
+    }
+}
+
+// XOR-accumulate native-packet projection of `syn_rows[0..R-1]` (slice `[abs_off, abs_off + slen)`)
+// into `proj_cols` (`p0` columns of `R` symbols each, stride `R * sb`).
+void project_syn_slice_accumulate(const ShardECModel& model,
+                                  const ShardECKernelTable& kt,
+                                  const uint8_t* syn_buf,
+                                  size_t row_stride,
+                                  size_t row_rel_off,
+                                  size_t abs_off,
+                                  size_t slen,
+                                  uint32_t p0,
+                                  uint8_t* proj_cols,
+                                  PinnedThreadPool* pool) noexcept {
+    const FieldOps& f = model.f;
+    const size_t sb = f.sym_bytes;
+    const uint32_t R = model.R;
+    const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t chunk_cap = (size_t{4096u} / pkt_bytes) * pkt_bytes;
+
+    alignas(64) uint8_t w_cols[4][4096];
+    const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
+
+    size_t pos = 0u;
+    while (pos < slen) {
+        const size_t rem = slen - pos;
+        const size_t take = (rem <= chunk_cap) ? rem : chunk_cap;
+        fill_projection_weights_chunk(model, abs_off + pos, take, p0, w_cols);
+
+        auto run_rows = [&](uint32_t r_lo, uint32_t r_hi) noexcept {
+            for (uint32_t r = r_lo; r < r_hi; ++r) {
+                const uint8_t* row = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + pos;
+                if (f.bits == 8u) {
+                    uint8_t acc[4]{};
+                    kt.project_dot_gf8(row, w_ptrs, p0, take, acc);
+                    for (uint32_t p = 0u; p < p0; ++p) {
+                        proj_cols[static_cast<size_t>(p) * R + r] ^= acc[p];
+                    }
+                } else if (f.bits == 16u) {
+                    uint16_t acc[2]{};
+                    kt.project_dot_gf16(row, w_ptrs, p0, take, f.alpha, model.desc.planar_altmap, acc);
+                    for (uint32_t p = 0u; p < p0; ++p) {
+                        f.xor_sym(proj_cols + static_cast<size_t>(p) * R * sb, r, acc[p]);
+                    }
+                } else {
+                    uint32_t acc[2]{};
+                    kt.project_dot_gf32(row, w_ptrs, p0, take, f.alpha, f.beta, acc);
+                    for (uint32_t p = 0u; p < p0; ++p) {
+                        f.xor_sym(proj_cols + static_cast<size_t>(p) * R * sb, r, acc[p]);
+                    }
+                }
+            }
+        };
+
+        if (pool != nullptr && pool->num_threads() > 1u && R >= 64u) {
+            const uint32_t nt = std::min<uint32_t>(pool->num_threads(), R / 32u);
+            if (nt > 1u) {
+                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
+                    const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
+                    run_rows(r_lo, r_hi);
+                });
+            } else {
+                run_rows(0u, R);
+            }
+        } else {
+            run_rows(0u, R);
+        }
+        pos += take;
+    }
+}
+
+// Dispatch helper for constant-scalar row multiply / multiply-accumulate (`len % 64 == 0`).
+inline void dispatch_scale_row(const ShardECModel& model,
+                               const ShardECKernelTable& kt,
+                               uint8_t* dst,
+                               const uint8_t* src,
+                               size_t len,
+                               uint32_t coef,
+                               bool xor_acc) noexcept {
+    if (coef == 0u) {
+        if (!xor_acc) std::memset(dst, 0, len);
+        return;
+    }
+    if (coef == 1u) {
+        if (xor_acc) {
+            kt.mem_xor(dst, src, len);
+        } else if (dst != src) {
+            std::memcpy(dst, src, len);
+        }
+        return;
+    }
+    if (model.f.bits == 8u) {
+        kt.scale_gf8(dst, src, len, static_cast<uint8_t>(coef), xor_acc);
+    } else if (model.f.bits == 16u) {
+        kt.scale_gf16(dst, src, len, static_cast<uint16_t>(coef),
+                      model.f.alpha, model.desc.planar_altmap, xor_acc);
+    } else {
+        kt.scale_gf32(dst, src, len, coef, model.f.alpha, model.f.beta, xor_acc);
+    }
+}
+
+inline size_t dispatch_first_nonzero_lane(const ShardECModel& model,
+                                          const ShardECKernelTable& kt,
+                                          const uint8_t* buf,
+                                          size_t len) noexcept {
+    if (model.f.bits == 8u) return kt.first_nonzero_lane_gf8(buf, len);
+    if (model.f.bits == 16u) return kt.first_nonzero_lane_gf16(buf, len, model.desc.planar_altmap);
+    return kt.first_nonzero_lane_gf32(buf, len);
+}
+
+inline size_t dispatch_first_diff_lane(const ShardECModel& model,
+                                       const ShardECKernelTable& kt,
+                                       const uint8_t* a,
+                                       const uint8_t* b,
+                                       size_t len) noexcept {
+    if (model.f.bits == 8u) return kt.first_diff_lane_gf8(a, b, len);
+    if (model.f.bits == 16u) return kt.first_diff_lane_gf16(a, b, len, model.desc.planar_altmap);
+    return kt.first_diff_lane_gf32(a, b, len);
+}
+
+// Native-or-fallback slab LCH Block FFT / IFFT (`T` rows x `stride` bytes).
+// Calls `codec->lch_block_fft` whenever `stride % packet_bytes == 0`; falls back cleanly to
+// radix-2 LCH over `ShardECKernelTable` (which ALSO natively handles GF32 64B quarter-lane tails!).
+void slab_lch_block_fft(const IErasureCodec* codec,
+                        const ShardECModel& model,
+                        const ShardECKernelTable& kt,
+                        uint8_t* slab,
+                        uint32_t block_idx,
+                        size_t stride,
+                        bool inverse,
+                        PinnedThreadPool* pool) noexcept {
+    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    if ((stride % pkt) == 0u &&
+        codec->lch_block_fft(slab, block_idx, stride, inverse, pool)) {
+        return;
+    }
+    if (model.t_dim == 0u) return;
+    FastCantorCtx ctx{};
+    ctx.init(model.f, model.t_dim, cantor_point(model.f.bits, block_idx * model.T));
+    const uint32_t T = model.T;
+
+    if (!inverse) {
+        for (uint32_t s = model.t_dim; s > 0u; --s) {
+            const uint32_t st = s - 1u;
+            const uint32_t half = uint32_t{1u} << st;
+            const uint32_t step = half << 1u;
+            const uint32_t num_grps = T >> (st + 1u);
+            uint32_t tw = ctx.s_gamma[st];
+            for (uint32_t blk_i = 0u; blk_i < num_grps; ++blk_i) {
+                const uint32_t blk = blk_i * step;
+                for (uint32_t i = 0u; i < half; ++i) {
+                    uint8_t* lo = slab + static_cast<size_t>(blk + i) * stride;
+                    uint8_t* hi = slab + static_cast<size_t>(blk + half + i) * stride;
+                    if (tw == 0u) {
+                        kt.mem_xor(hi, lo, stride);
+                    } else if (tw == 1u) {
+                        kt.mem_xor(lo, hi, stride);
+                        kt.mem_xor(hi, lo, stride);
+                        // Wait: for tw==1: lo' = lo ^ hi, hi' = lo_orig = lo' ^ hi! Exact!
+                    } else {
+                        dispatch_scale_row(model, kt, lo, hi, stride, tw, true);
+                        kt.mem_xor(hi, lo, stride);
+                    }
+                }
+                if (blk_i + 1u < num_grps) {
+                    tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + 1u))];
+                }
+            }
+        }
+    } else {
+        for (uint32_t st = 0u; st < model.t_dim; ++st) {
+            const uint32_t half = uint32_t{1u} << st;
+            const uint32_t step = half << 1u;
+            const uint32_t num_grps = T >> (st + 1u);
+            uint32_t tw = ctx.s_gamma[st];
+            for (uint32_t blk_i = 0u; blk_i < num_grps; ++blk_i) {
+                const uint32_t blk = blk_i * step;
+                for (uint32_t i = 0u; i < half; ++i) {
+                    uint8_t* lo = slab + static_cast<size_t>(blk + i) * stride;
+                    uint8_t* hi = slab + static_cast<size_t>(blk + half + i) * stride;
+                    if (tw == 0u) {
+                        kt.mem_xor(hi, lo, stride);
+                    } else if (tw == 1u) {
+                        kt.mem_xor(hi, lo, stride);
+                        kt.mem_xor(lo, hi, stride);
+                        // Check: hi' = hi ^ lo, lo' = lo ^ (hi ^ lo) = hi_orig! Exact!
+                    } else {
+                        kt.mem_xor(hi, lo, stride);
+                        dispatch_scale_row(model, kt, lo, hi, stride, tw, true);
+                    }
+                }
+                if (blk_i + 1u < num_grps) {
+                    tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + 1u))];
+                }
+            }
+        }
+    }
+}
+
+// Native-or-fallback slab Cantor formal derivative (`T` rows x `stride` bytes).
+// Wait: Cantor formal derivative in-place: for popcount = 0..t_dim-1 (ascending Hamming weight!),
+//   row[r] = XOR_{j: (r & (1<<j)) == 0} row[r | (1<<j)] (always reads strictly HIGHER popcount!).
+void slab_lch_formal_deriv(const IErasureCodec* codec,
+                           const ShardECModel& model,
+                           const ShardECKernelTable& kt,
+                           uint8_t* slab,
+                           size_t stride,
+                           PinnedThreadPool* pool) noexcept {
+    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    if ((stride % pkt) == 0u && codec->lch_formal_deriv(slab, stride, pool)) {
+        return;
+    }
+    const uint32_t T = model.T;
+    const uint32_t dim = model.t_dim;
+    if (T <= 1u) {
+        std::memset(slab, 0, stride);
+        return;
+    }
+    // Iterate rows in ascending Hamming weight so row[r | bit] is NEVER overwritten before being read!
+    for (uint32_t pop = 0u; pop < dim; ++pop) {
+        for (uint32_t r = 0u; r < T; ++r) {
+            if (static_cast<uint32_t>(std::popcount(r)) != pop) continue;
+            uint8_t* dst = slab + static_cast<size_t>(r) * stride;
+            bool first = true;
+            for (uint32_t j = 0u; j < dim; ++j) {
+                const uint32_t bit = uint32_t{1u} << j;
+                if ((r & bit) == 0u) {
+                    const uint8_t* src = slab + static_cast<size_t>(r | bit) * stride;
+                    if (first) {
+                        std::memcpy(dst, src, stride);
+                        first = false;
+                    } else {
+                        kt.mem_xor(dst, src, stride);
+                    }
+                }
+            }
+        }
+    }
+    std::memset(slab + static_cast<size_t>(T - 1u) * stride, 0, stride);
+}
+
+// Exact 4-step atomic min-key CAS helper (docs/shard_ec_design.md §3.3, Astra [P0-5] & [P1-6]):
+//   key = (uint64_t(local_lane) << 32) | uint32_t(r)
+inline void atomic_min_key_update(std::atomic<uint64_t>& tile_min_key,
+                                  size_t local_lane,
+                                  uint32_t r) noexcept {
+    const uint64_t cand = (static_cast<uint64_t>(local_lane) << 32u) | static_cast<uint64_t>(r);
+    uint64_t cur = tile_min_key.load(std::memory_order_relaxed);
+    while (cand < cur &&
+           !tile_min_key.compare_exchange_weak(cur, cand,
+                                               std::memory_order_release,
+                                               std::memory_order_relaxed)) {
+    }
+}
+
+// Bounded in-place zero-fill for clean tiles / clean stripes with s > 0 (0 second reads!).
+void zero_erased_slice(void* const* recovered_original,
+                       void* const* recovered_recovery,
+                       const uint32_t* erased_d,
+                       uint32_t s_D,
+                       const uint32_t* erased_p,
+                       uint32_t s_P,
+                       bool correct_all,
+                       bool locate_only,
+                       size_t abs_off,
+                       size_t slen) noexcept {
+    if (locate_only || (s_D == 0u && (!correct_all || s_P == 0u))) return;
+    for (uint32_t i = 0u; i < s_D; ++i) {
+        uint8_t* dst = static_cast<uint8_t*>(recovered_original[erased_d[i]]);
+        std::memset(dst + abs_off, 0, slen);
+    }
+    if (correct_all) {
+        for (uint32_t i = 0u; i < s_P; ++i) {
+            uint8_t* dst = static_cast<uint8_t*>(recovered_recovery[erased_p[i]]);
+            std::memset(dst + abs_off, 0, slen);
+        }
+    }
+}
+
+// ============================================================================
+// Section 8: Per-Support Table Setup (`Overlay 3a` -> `Region A.support_tables`)
+// ============================================================================
+
+struct SupportState {
+    bool     valid = false;
+    bool     use_path_bc = false;
+    bool     lr_has_clean_blk = false;
+    uint32_t lr_clean_blk = 0u;
+    uint32_t m_D = 0u;
+    uint32_t m_P = 0u;
+    uint32_t* u_data = nullptr;   // sorted ascending in [0..K), inside support_slot2
+    uint32_t* u_par = nullptr;    // sorted ascending in [0..R), inside support_slot2 + m_D
+    uint32_t* r_solve = nullptr;  // first m_D clean parity rows (Path A), inside support_slot3
+};
+
+// Build monic monomial polynomial P(x) = prod_{i=0..E-1} (x ^ roots[i]) into `out_cantor[0..dom_sz-1]`
+// (converted to Cantor basis) + `out_lead_st` (= 1 iff E == dom_sz, so P(x) == s_d(x) ^ out_cantor(x)!).
+// Requires `dom_sz` power of 2 >= max(1, E), `scratch` >= (4 * s_tree + 128) * sb bytes (s_tree = next_pow2(max(1, E))).
+void build_monic_locator_cantor(const FieldOps& f,
+                                const uint8_t* roots_buf,
+                                uint32_t E,
+                                uint32_t dom_sz,
+                                uint8_t* scratch,
+                                uint8_t* out_cantor,
+                                uint8_t& out_lead_st) noexcept {
+    const size_t sb = f.sym_bytes;
+    out_lead_st = 0u;
+    std::memset(out_cantor, 0, static_cast<size_t>(dom_sz) * sb);
+    if (E == 0u) {
+        f.store_sym(out_cantor, 0u, 1u);
+        return;
+    }
+
+    // Small E <= 64: direct O(E^2) monic linear product!
+    if (E <= 64u) {
+        f.store_sym(out_cantor, 0u, 1u);
+        uint32_t cur_deg = 0u;
+        for (uint32_t i = 0u; i < E; ++i) {
+            const uint32_t rt = f.load_sym(roots_buf, i);
+            const uint32_t nxt_deg = cur_deg + 1u;
+            if (nxt_deg == dom_sz) {
+                // Monic degree == dom_sz: track implicit x^{dom_sz} separately!
+                out_lead_st = 1u;
+                for (uint32_t k = dom_sz - 1u; k > 0u; --k) {
+                    const uint32_t prev = f.load_sym(out_cantor, k - 1u);
+                    const uint32_t cur = f.load_sym(out_cantor, k);
+                    f.store_sym(out_cantor, k, prev ^ f.mul(cur, rt));
+                }
+                f.store_sym(out_cantor, 0u, f.mul(f.load_sym(out_cantor, 0u), rt));
+            } else {
+                f.store_sym(out_cantor, nxt_deg, 1u);
+                for (uint32_t k = cur_deg; k > 0u; --k) {
+                    const uint32_t prev = f.load_sym(out_cantor, k - 1u);
+                    const uint32_t cur = f.load_sym(out_cantor, k);
+                    f.store_sym(out_cantor, k, prev ^ f.mul(cur, rt));
+                }
+                f.store_sym(out_cantor, 0u, f.mul(f.load_sym(out_cantor, 0u), rt));
+            }
+            cur_deg = nxt_deg;
+        }
+        if (out_lead_st != 0u) {
+            // Convert x^{dom_sz} = s_m(x) ^ sum_{j < m, sigma=1} x^{2^j} before monomial_to_cantor!
+            const uint32_t m = log2_pow2_u32(dom_sz);
+            const LaurentShifts ls = LaurentShifts::compute(m);
+            for (uint32_t j = 0u; j < ls.count; ++j) {
+                const uint32_t deg_term = dom_sz - ls.shifts[j];
+                f.xor_sym(out_cantor, deg_term, 1u);
+            }
+        }
+        monomial_to_cantor_inplace_typed(f, out_cantor, dom_sz);
+        return;
+    }
+
+    // General O(E log^2 E) monic binary subproduct tree inside `scratch`!
+    // Layout inside `scratch` (s_tree = next_pow2(E) <= dom_sz):
+    //   cur_buf: [0 .. s_tree + 1)         (stores NON-MONIC low coefficients: degree d has d coeffs, implicit x^d!)
+    //   nxt_buf: [s_tree + 1 .. 2*s_tree + 2)
+    //   ea:      [2*s_tree + 2 .. 3*s_tree + 2)  (size s_tree FFT buf 0)
+    //   eb:      [3*s_tree + 2 .. 4*s_tree + 2)  (size s_tree FFT buf 1)
+    // Total = 4*s_tree + 2 <= 5*s_tree + 128 symbols ALWAYS!
+    // Storing ONLY the low d coefficients of a monic degree-d polynomial (implicit 1 * x^d) means:
+    //   - Every level has EXACT total size `E` symbols (`cur_buf[0..E-1]`)!
+    //   - Multiplying monic A = x^{da} + A_lo and B = x^{db} + B_lo:
+    //     C_lo = A_lo * B_lo  ^  (A_lo << db)  ^  (B_lo << da)  (implicit x^{da + db})!
+    //   - Even at the very top merge where da + db == s_tree == dom_sz:
+    //     deg(A_lo * B_lo) <= da + db - 2 < s_tree -> ALWAYS fits in a SINGLE size-`s_tree` FFT!!
+    const uint32_t s_tree = next_pow2_u32(E);
+    uint8_t* cur_buf = scratch;
+    uint8_t* nxt_buf = cur_buf + static_cast<size_t>(s_tree + 1u) * sb;
+    uint8_t* ea = nxt_buf + static_cast<size_t>(s_tree + 1u) * sb;
+    uint8_t* eb = ea + static_cast<size_t>(s_tree) * sb;
+
+    // Level 0: E degree-1 monic polynomials (x ^ r_i) -> low coeff is just r_i!
+    std::memcpy(cur_buf, roots_buf, static_cast<size_t>(E) * sb);
+
+    uint32_t cur_cnt = E;
+    uint32_t reg_deg = 1u;
+    uint32_t last_deg = 1u;
+
+    while (cur_cnt > 1u) {
+        const uint32_t pairs = cur_cnt >> 1u;
+        for (uint32_t p = 0u; p < pairs; ++p) {
+            const uint32_t da = reg_deg;
+            const uint32_t db = (2u * p + 1u == cur_cnt - 1u) ? last_deg : reg_deg;
+            const uint32_t dc = da + db;
+            const uint8_t* pa = cur_buf + static_cast<size_t>(2u * p) * reg_deg * sb;
+            const uint8_t* pb = cur_buf + static_cast<size_t>(2u * p + 1u) * reg_deg * sb;
+            uint8_t* pc = nxt_buf + static_cast<size_t>(p) * (2u * reg_deg) * sb;
+
+            std::memset(pc, 0, static_cast<size_t>(dc) * sb);
+            // Implicit monic cross-terms: (A_lo << db) ^ (B_lo << da)
+            for (uint32_t i = 0u; i < da; ++i) f.xor_sym(pc, i + db, f.load_sym(pa, i));
+            for (uint32_t j = 0u; j < db; ++j) f.xor_sym(pc, j + da, f.load_sym(pb, j));
+
+            // Product A_lo * B_lo (length <= da + db - 1 < dc <= s_tree)
+            if (da <= 16u || db <= 16u || dc <= 32u) {
+                for (uint32_t i = 0u; i < da; ++i) {
+                    const uint32_t ai = f.load_sym(pa, i);
+                    if (ai == 0u) continue;
+                    for (uint32_t j = 0u; j < db; ++j) {
+                        const uint32_t bj = f.load_sym(pb, j);
+                        if (bj != 0u) f.xor_sym(pc, i + j, f.mul(ai, bj));
+                    }
+                }
+            } else {
+                const uint32_t sz = next_pow2_u32(dc - 1u);
+                const uint32_t dim = log2_pow2_u32(sz);
+                FastCantorCtx ctx{};
+                ctx.init(f, dim, 0u);
+                std::memcpy(ea, pa, static_cast<size_t>(da) * sb);
+                if (sz > da) std::memset(ea + static_cast<size_t>(da) * sb, 0, static_cast<size_t>(sz - da) * sb);
+                monomial_to_cantor_inplace_typed(f, ea, sz);
+                lch_fft_inplace_typed(ctx, ea);
+
+                std::memcpy(eb, pb, static_cast<size_t>(db) * sb);
+                if (sz > db) std::memset(eb + static_cast<size_t>(db) * sb, 0, static_cast<size_t>(sz - db) * sb);
+                monomial_to_cantor_inplace_typed(f, eb, sz);
+                lch_fft_inplace_typed(ctx, eb);
+
+                for (uint32_t k = 0u; k < sz; ++k) {
+                    const uint32_t va = f.load_sym(ea, k);
+                    const uint32_t vb = f.load_sym(eb, k);
+                    f.store_sym(ea, k, (va != 0u && vb != 0u) ? f.mul(va, vb) : 0u);
+                }
+                lch_ifft_inplace_typed(ctx, ea);
+                cantor_to_monomial_inplace_typed(f, ea, sz);
+                for (uint32_t k = 0u; k < dc - 1u; ++k) {
+                    const uint32_t v = f.load_sym(ea, k);
+                    if (v != 0u) f.xor_sym(pc, k, v);
+                }
+            }
+        }
+        if ((cur_cnt & 1u) != 0u) {
+            const uint8_t* src_last = cur_buf + static_cast<size_t>(cur_cnt - 1u) * reg_deg * sb;
+            uint8_t* dst_last = nxt_buf + static_cast<size_t>(pairs) * (2u * reg_deg) * sb;
+            std::memcpy(dst_last, src_last, static_cast<size_t>(last_deg) * sb);
+        }
+        std::memcpy(cur_buf, nxt_buf, static_cast<size_t>(E) * sb);
+        last_deg = ((cur_cnt & 1u) == 0u) ? (reg_deg + last_deg) : last_deg;
+        reg_deg <<= 1u;
+        cur_cnt = (cur_cnt + 1u) >> 1u;
+    }
+
+    // Final monic polynomial is x^E + cur_buf[0..E-1]!
+    std::memcpy(out_cantor, cur_buf, static_cast<size_t>(E) * sb);
+    if (E == dom_sz) {
+        out_lead_st = 1u;
+        const uint32_t m = log2_pow2_u32(dom_sz);
+        const LaurentShifts ls = LaurentShifts::compute(m);
+        for (uint32_t j = 0u; j < ls.count; ++j) {
+            const uint32_t deg_term = dom_sz - ls.shifts[j];
+            f.xor_sym(out_cantor, deg_term, 1u);
+        }
+    } else {
+        f.store_sym(out_cantor, E, 1u);
+    }
+    monomial_to_cantor_inplace_typed(f, out_cantor, dom_sz);
+}
+
+// Gauss-Jordan matrix inversion of `m_D x m_D` matrix `M` -> `M_inv` (0 heap allocations!).
+bool gauss_jordan_invert(const FieldOps& f,
+                         uint8_t* mat_m,
+                         uint8_t* mat_inv,
+                         uint32_t n) noexcept {
+    const size_t sb = f.sym_bytes;
+    std::memset(mat_inv, 0, static_cast<size_t>(n) * n * sb);
+    for (uint32_t i = 0u; i < n; ++i) {
+        f.store_sym(mat_inv, static_cast<size_t>(i) * n + i, 1u);
+    }
+    for (uint32_t col = 0u; col < n; ++col) {
+        uint32_t piv = col;
+        while (piv < n && f.load_sym(mat_m, static_cast<size_t>(piv) * n + col) == 0u) ++piv;
+        if (piv == n) return false;
+        if (piv != col) {
+            for (uint32_t j = 0u; j < n; ++j) {
+                const uint32_t am = f.load_sym(mat_m, static_cast<size_t>(col) * n + j);
+                const uint32_t bm = f.load_sym(mat_m, static_cast<size_t>(piv) * n + j);
+                f.store_sym(mat_m, static_cast<size_t>(col) * n + j, bm);
+                f.store_sym(mat_m, static_cast<size_t>(piv) * n + j, am);
+                const uint32_t ai = f.load_sym(mat_inv, static_cast<size_t>(col) * n + j);
+                const uint32_t bi = f.load_sym(mat_inv, static_cast<size_t>(piv) * n + j);
+                f.store_sym(mat_inv, static_cast<size_t>(col) * n + j, bi);
+                f.store_sym(mat_inv, static_cast<size_t>(piv) * n + j, ai);
+            }
+        }
+        const uint32_t inv_p = f.inv(f.load_sym(mat_m, static_cast<size_t>(col) * n + col));
+        if (inv_p != 1u) {
+            for (uint32_t j = 0u; j < n; ++j) {
+                f.store_sym(mat_m, static_cast<size_t>(col) * n + j,
+                            f.mul(f.load_sym(mat_m, static_cast<size_t>(col) * n + j), inv_p));
+                f.store_sym(mat_inv, static_cast<size_t>(col) * n + j,
+                            f.mul(f.load_sym(mat_inv, static_cast<size_t>(col) * n + j), inv_p));
+            }
+        }
+        for (uint32_t row = 0u; row < n; ++row) {
+            if (row == col) continue;
+            const uint32_t factor = f.load_sym(mat_m, static_cast<size_t>(row) * n + col);
+            if (factor == 0u) continue;
+            for (uint32_t j = col; j < n; ++j) {
+                const uint32_t v = f.load_sym(mat_m, static_cast<size_t>(col) * n + j);
+                if (v != 0u) {
+                    f.xor_sym(mat_m, static_cast<size_t>(row) * n + j, f.mul(factor, v));
+                }
+            }
+            for (uint32_t j = 0u; j < n; ++j) {
+                const uint32_t v = f.load_sym(mat_inv, static_cast<size_t>(col) * n + j);
+                if (v != 0u) {
+                    f.xor_sym(mat_inv, static_cast<size_t>(row) * n + j, f.mul(factor, v));
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Prepare per-support tables ONCE in Region A (`support_tables` + `hr_blk_meta`) using `Overlay 3a`.
+bool prepare_support_tables(const ShardECModel& model,
+                            ShardECWorkView& ws,
+                            const uint32_t* erased_d,
+                            uint32_t s_D,
+                            const uint32_t* erased_p,
+                            uint32_t s_P,
+                            const uint32_t* cand_err,
+                            uint32_t e_cnt,
+                            SupportState& sup) noexcept {
+    const FieldOps& f = model.f;
+    const size_t sb = f.sym_bytes;
+    const uint32_t K = model.K;
+    const uint32_t R = model.R;
+
+    // Build sorted `u_data` and sorted `u_par` in `support_slot2`!
+    uint32_t* u_data = ws.support_slot2;
+    uint32_t m_D = 0u;
+    for (uint32_t i = 0u; i < s_D; ++i) u_data[m_D++] = erased_d[i];
+    for (uint32_t i = 0u; i < e_cnt; ++i) {
+        if (cand_err[i] < K) u_data[m_D++] = cand_err[i];
+    }
+    std::sort(u_data, u_data + m_D);
+
+    uint32_t* u_par = ws.support_slot2 + m_D;
+    uint32_t m_P = 0u;
+    for (uint32_t i = 0u; i < s_P; ++i) u_par[m_P++] = erased_p[i];
+    for (uint32_t i = 0u; i < e_cnt; ++i) {
+        if (cand_err[i] >= K) u_par[m_P++] = cand_err[i] - K;
+    }
+    std::sort(u_par, u_par + m_P);
+
+    if (m_D + m_P > R) return false;
+
+    sup.valid = true;
+    sup.m_D = m_D;
+    sup.m_P = m_P;
+    sup.u_data = u_data;
+    sup.u_par = u_par;
+    sup.r_solve = ws.support_slot3;
+    sup.lr_has_clean_blk = false;
+    sup.lr_clean_blk = 0u;
+
+    // Unconditional Path A cap: kPathAMaxTargets = 16 on ALL LCH codecs (Astra [P0-3]!)
+    sup.use_path_bc = (!model.is_direct && m_D > kPathAMaxTargets);
+
+    if (!sup.use_path_bc) {
+        if (m_D == 0u) return true;
+        // Collect first `m_D` clean parity rows into `sup.r_solve[0..m_D-1]`
+        uint32_t rs_cnt = 0u;
+        uint32_t up_i = 0u;
+        for (uint32_t r = 0u; r < R && rs_cnt < m_D; ++r) {
+            if (up_i < m_P && u_par[up_i] == r) {
+                ++up_i;
+                continue;
+            }
+            sup.r_solve[rs_cnt++] = r;
+        }
+        if (rs_cnt < m_D) return false;
+
+        if (m_D == 1u) {
+            const uint32_t g00 = model.g_entry(sup.r_solve[0], u_data[0]);
+            if (g00 == 0u) return false;
+            f.store_sym(ws.support_tables, 0u, f.inv(g00));
+            return true;
+        }
+
+        // Build M[a][b] = G[r_solve[a], u_data[b]] and invert into Region A.support_tables!
+        alignas(64) uint8_t stack_m[16u * 16u * 4u];  // 1 KiB stack for LCH (m_D <= 16!)
+        uint8_t* mat_m = model.is_direct ? ws.ov3a_direct_m : stack_m;
+        for (uint32_t a = 0u; a < m_D; ++a) {
+            for (uint32_t b = 0u; b < m_D; ++b) {
+                f.store_sym(mat_m, static_cast<size_t>(a) * m_D + b,
+                            model.g_entry(sup.r_solve[a], u_data[b]));
+            }
+        }
+        return gauss_jordan_invert(f, mat_m, ws.support_tables, m_D);
+    }
+
+    // --- Path B: High-Rate LCH Alg 5 Setup (O(T log^2 T), 0 heap allocs!) ---
+    if (model.desc.is_highrate) {
+        const uint32_t T = model.T;
+        const uint32_t num_blocks = model.num_blocks;
+
+        // 1. Build CSR dirty-block grouping in Region A (`hr_blk_offsets`, `hr_blk_items`)
+        //    Block 0 holds Block-0 spillover u_data; blocks 1..num_blocks-1 hold bulk u_data.
+        std::memset(ws.hr_blk_offsets, 0, static_cast<size_t>(num_blocks + 1u) * sizeof(uint32_t));
+        for (uint32_t idx = 0u; idx < m_D; ++idx) {
+            const uint32_t cd = model.data_coord(u_data[idx]);
+            const uint32_t blk = cd / T;
+            ws.hr_blk_offsets[blk + 1u] += 1u;
+        }
+        for (uint32_t blk = 0u; blk < num_blocks; ++blk) {
+            ws.hr_blk_offsets[blk + 1u] += ws.hr_blk_offsets[blk];
+        }
+        // Use ov3a_dirty_blk_list as temporary write cursors!
+        std::memcpy(ws.ov3a_dirty_blk_list, ws.hr_blk_offsets,
+                    static_cast<size_t>(num_blocks) * sizeof(uint32_t));
+        for (uint32_t idx = 0u; idx < m_D; ++idx) {
+            const uint32_t d = u_data[idx];
+            const uint32_t blk = model.data_coord(d) / T;
+            const uint32_t dst = ws.ov3a_dirty_blk_list[blk]++;
+            ws.hr_blk_items[dst] = HrDirtyItem{d, idx};
+        }
+
+        // 2. Collect all erased coordinates' evaluation points into `ov3a_loc_roots`
+        uint32_t E = 0u;
+        for (uint32_t i = 0u; i < m_D; ++i) {
+            f.store_sym(ws.ov3a_loc_roots, E++, cantor_point(f.bits, model.data_coord(u_data[i])));
+        }
+        for (uint32_t i = 0u; i < m_P; ++i) {
+            f.store_sym(ws.ov3a_loc_roots, E++, cantor_point(f.bits, u_par[i]));
+        }
+        if (!model.desc.has_spillover) {
+            for (uint32_t c = R; c < T; ++c) {
+                f.store_sym(ws.ov3a_loc_roots, E++, cantor_point(f.bits, c));
+            }
+        }
+
+        // 3. Build monic locator Lambda(x) = lead_st * s_t(x) ^ lam0_cantor(x)
+        uint8_t lead_st = 0u;
+        build_monic_locator_cantor(f, ws.ov3a_loc_roots, E, T,
+                                   ws.ov3a_loc_scratch, ws.ov3a_loc_lam_poly, lead_st);
+
+        // 4. Evaluate Lambda(w_r) on Block 0 -> Region A `lam_par[0..R-1]`
+        FastCantorCtx ctx0{};
+        ctx0.init(f, model.t_dim, 0u);
+        uint8_t* aux = ws.ov3a_loc_aux;  // 2*T symbols
+        std::memcpy(aux, ws.ov3a_loc_lam_poly, static_cast<size_t>(T) * sb);
+        lch_fft_inplace_typed(ctx0, aux);
+
+        uint8_t* lam_par = ws.support_tables;
+        uint32_t up_i = 0u;
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (up_i < m_P && u_par[up_i] == r) {
+                f.store_sym(lam_par, r, 0u);
+                ++up_i;
+            } else {
+                f.store_sym(lam_par, r, f.load_sym(aux, r));
+            }
+        }
+
+        // 5. Compute Cantor formal derivative d_lam0[0..T-1] in `ov3a_loc_scratch[0..T-1]`
+        uint8_t* d_lam0 = ws.ov3a_loc_scratch;
+        for (uint32_t r = 0u; r < T; ++r) {
+            uint32_t acc = 0u;
+            for (uint32_t j = 0u; j < model.t_dim; ++j) {
+                const uint32_t bit = uint32_t{1u} << j;
+                if ((r & bit) == 0u) acc ^= f.load_sym(ws.ov3a_loc_lam_poly, r | bit);
+            }
+            f.store_sym(d_lam0, r, acc);
+        }
+        if (lead_st != 0u) f.xor_sym(d_lam0, 0u, 1u);
+
+        // 6. Evaluate Lambda'(omega_ec) for Block-0 targets + dirty bulk blocks -> Montgomery batch_inv!
+        //    Store raw derivative values temporarily into `ov3a_loc_roots[0..m-1]` (m = m_D + m_P <= R <= T).
+        uint8_t* der_vals = ws.ov3a_loc_roots;
+        std::memcpy(aux, d_lam0, static_cast<size_t>(T) * sb);
+        lch_fft_inplace_typed(ctx0, aux);
+        for (uint32_t k = ws.hr_blk_offsets[0]; k < ws.hr_blk_offsets[1]; ++k) {
+            const HrDirtyItem it = ws.hr_blk_items[k];
+            const uint32_t cd = model.data_coord(it.data_idx);
+            f.store_sym(der_vals, it.u_data_pos, f.load_sym(aux, cd));
+        }
+        for (uint32_t i = 0u; i < m_P; ++i) {
+            f.store_sym(der_vals, m_D + i, f.load_sym(aux, u_par[i]));
+        }
+        for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+            const uint32_t b_lo = ws.hr_blk_offsets[blk];
+            const uint32_t b_hi = ws.hr_blk_offsets[blk + 1u];
+            if (b_lo == b_hi) continue;
+            FastCantorCtx ctx_b{};
+            ctx_b.init(f, model.t_dim, cantor_point(f.bits, blk * T));
+            std::memcpy(aux, d_lam0, static_cast<size_t>(T) * sb);
+            lch_fft_inplace_typed(ctx_b, aux);
+            for (uint32_t k = b_lo; k < b_hi; ++k) {
+                const HrDirtyItem it = ws.hr_blk_items[k];
+                const uint32_t local_i = model.data_coord(it.data_idx) - blk * T;
+                f.store_sym(der_vals, it.u_data_pos, f.load_sym(aux, local_i));
+            }
+        }
+
+        // Montgomery batch inversion (1 inv + 3m muls) into Region A `support_tables + R * sb`!
+        const uint32_t m_tot = m_D + m_P;
+        uint8_t* inv_lam_u = ws.support_tables + static_cast<size_t>(R) * sb;
+        uint8_t* prefix_buf = aux;  // T >= m_tot symbols
+        uint32_t acc = 1u;
+        for (uint32_t i = 0u; i < m_tot; ++i) {
+            f.store_sym(prefix_buf, i, acc);
+            const uint32_t v = f.load_sym(der_vals, i);
+            if (v != 0u) acc = f.mul(acc, v);
+        }
+        uint32_t inv_acc = f.inv(acc);
+        for (uint32_t i = m_tot; i > 0u; --i) {
+            const uint32_t idx = i - 1u;
+            const uint32_t v = f.load_sym(der_vals, idx);
+            if (v == 0u) {
+                f.store_sym(inv_lam_u, idx, 0u);
+            } else {
+                f.store_sym(inv_lam_u, idx, f.mul(inv_acc, f.load_sym(prefix_buf, idx)));
+                inv_acc = f.mul(inv_acc, v);
+            }
+        }
+        return true;
+    }
+
+    // --- Path C: Low-Rate LCH Clean-Block Shortcut & Alg 4 Setup ---
+    const uint32_t T = model.T;
+    const uint32_t num_blocks = model.num_blocks;
+    // 1. Carbon [PERF-5] Clean-Block Shortcut: O(K log K) whenever ANY full bulk parity block is clean!
+    {
+        uint32_t up_i = 0u;
+        for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+            const uint32_t base = (blk - 1u) * T;
+            if (base + T > model.desc.bulk_r) break;
+            while (up_i < m_P && u_par[up_i] < base) ++up_i;
+            if (up_i >= m_P || u_par[up_i] >= base + T) {
+                sup.lr_has_clean_blk = true;
+                sup.lr_clean_blk = blk;
+                return true;
+            }
+        }
+    }
+
+    // 2. General Alg 4 Fallback Setup: build monic locator over u_data U parity_coord(u_par) U punctured!
+    const uint32_t n_par = model.n_par;
+    uint32_t E = 0u;
+    for (uint32_t i = 0u; i < m_D; ++i) {
+        f.store_sym(ws.ov3a_loc_roots, E++, cantor_point(f.bits, u_data[i]));
+    }
+    for (uint32_t i = 0u; i < m_P; ++i) {
+        f.store_sym(ws.ov3a_loc_roots, E++, cantor_point(f.bits, model.parity_coord(u_par[i])));
+    }
+    for (uint32_t c = model.punc_lo; c < model.punc_hi; ++c) {
+        f.store_sym(ws.ov3a_loc_roots, E++, cantor_point(f.bits, c));
+    }
+
+    uint8_t lead_unused = 0u;
+    build_monic_locator_cantor(f, ws.ov3a_loc_roots, E, n_par,
+                               ws.ov3a_loc_scratch, ws.ov3a_loc_lam_poly, lead_unused);
+
+    // Compute Block-0 formal derivative coefficients d_lam_b0[0..T-1] BEFORE FFT overwrites lam_poly!
+    uint8_t* d_lam_b0 = ws.ov3a_loc_scratch;
+    for (uint32_t r = 0u; r < T; ++r) {
+        uint32_t acc = 0u;
+        for (uint32_t j = 0u; j < model.n_dim; ++j) {
+            const uint32_t bit = uint32_t{1u} << j;
+            if ((r & bit) == 0u) acc ^= f.load_sym(ws.ov3a_loc_lam_poly, r | bit);
+        }
+        f.store_sym(d_lam_b0, r, acc);
+    }
+    FastCantorCtx ctx0{};
+    ctx0.init(f, model.t_dim, 0u);
+    lch_fft_inplace_typed(ctx0, d_lam_b0);
+
+    // Montgomery batch_inv for `inv_lam_d[d]` (`d in u_data`) -> Region A `support_tables + R * sb`!
+    uint8_t* inv_lam_d = ws.support_tables + static_cast<size_t>(R) * sb;
+    std::memset(inv_lam_d, 0, static_cast<size_t>(T) * sb);
+    uint8_t* prefix_buf = ws.ov3a_loc_scratch + static_cast<size_t>(T) * sb;
+    uint32_t acc = 1u;
+    for (uint32_t i = 0u; i < m_D; ++i) {
+        f.store_sym(prefix_buf, i, acc);
+        const uint32_t v = f.load_sym(d_lam_b0, u_data[i]);
+        if (v != 0u) acc = f.mul(acc, v);
+    }
+    uint32_t inv_acc = f.inv(acc);
+    for (uint32_t i = m_D; i > 0u; --i) {
+        const uint32_t idx = i - 1u;
+        const uint32_t d = u_data[idx];
+        const uint32_t v = f.load_sym(d_lam_b0, d);
+        if (v != 0u) {
+            f.store_sym(inv_lam_d, d, f.mul(inv_acc, f.load_sym(prefix_buf, idx)));
+            inv_acc = f.mul(inv_acc, v);
+        }
+    }
+
+    // Full size-n_par LCH-FFT of `lam_poly` -> Region A `lam_par[0..R-1]`!
+    FastCantorCtx ctx_full{};
+    ctx_full.init(f, model.n_dim, 0u);
+    lch_fft_inplace_typed(ctx_full, ws.ov3a_loc_lam_poly);
+
+    uint8_t* lam_par = ws.support_tables;
+    uint32_t up_i = 0u;
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (up_i < m_P && u_par[up_i] == r) {
+            f.store_sym(lam_par, r, 0u);
+            ++up_i;
+        } else {
+            f.store_sym(lam_par, r, f.load_sym(ws.ov3a_loc_lam_poly, model.parity_coord(r)));
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Section 9: 2-Phase Tiled Verify-Only & Direct-Emit Commit (Paths A, B, C)
+// ============================================================================
+
+constexpr size_t kNoBadLane = std::numeric_limits<size_t>::max();
+
+// Packet-aware sub-tile step helper: splits `[0, slen)` into slices <= `max_sub`.
+// On GF32 (`pkt == 128`), ensures interior slices are multiples of 128 AND splits any
+// `rem > 64 && (rem & 127) == 64` cleanly into `floor_128(rem)` + trailing `64`!
+inline size_t next_sub_tile_len(size_t pkt, size_t rem, size_t max_sub, bool split_gf32_tail) noexcept {
+    if (rem <= max_sub) {
+        if (split_gf32_tail && pkt == 128u && rem > 64u && (rem & 127u) == 64u) {
+            return rem - 64u;
+        }
+        return rem;
+    }
+    return (max_sub / pkt) * pkt;
+}
+
+// --- Path A: Direct Submatrix Inverse (Verify-Only & Commit) ---
+
+size_t path_a_verify_only_tile(const ShardECModel& model,
+                               const ShardECKernelTable& kt,
+                               const ShardECWorkView& ws,
+                               const SupportState& sup,
+                               const uint8_t* syn_buf,
+                               size_t row_stride,
+                               size_t row_rel_off,
+                               size_t slen,
+                               PinnedThreadPool* pool) noexcept {
+    const uint32_t R = model.R;
+    const uint32_t m_D = sup.m_D;
+    const uint32_t m_P = sup.m_P;
+    const size_t sb = model.f.sym_bytes;
+    const size_t pkt = ws.part.pkt_bytes;
+
+    // Fastpath: m_D == 0 (parity-only) -> every clean parity row MUST be identically zero!
+    if (m_D == 0u) {
+        std::atomic<uint64_t> tile_min_key{std::numeric_limits<uint64_t>::max()};
+        auto scan_range = [&](uint32_t r_lo, uint32_t r_hi) noexcept {
+            uint32_t up_i = static_cast<uint32_t>(
+                std::lower_bound(sup.u_par, sup.u_par + m_P, r_lo) - sup.u_par);
+            for (uint32_t r = r_lo; r < r_hi; ++r) {
+                if (up_i < m_P && sup.u_par[up_i] == r) {
+                    ++up_i;
+                    continue;
+                }
+                const uint8_t* row = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off;
+                if (kt.or_reduce(row, slen) != 0u) {
+                    const size_t lane = dispatch_first_nonzero_lane(model, kt, row, slen);
+                    if (lane != kNoBadLane) atomic_min_key_update(tile_min_key, lane, r);
+                }
+            }
+        };
+        if (pool != nullptr && pool->num_threads() > 1u && R >= 64u) {
+            const uint32_t nt = std::min<uint32_t>(pool->num_threads(), R / 32u);
+            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
+                const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
+                scan_range(r_lo, r_hi);
+            });
+        } else {
+            scan_range(0u, R);
+        }
+        const uint64_t best = tile_min_key.load(std::memory_order_acquire);
+        return (best == std::numeric_limits<uint64_t>::max())
+                   ? kNoBadLane
+                   : static_cast<size_t>(best >> 32u);
+    }
+
+    // Precompute per-target LCH factors on stack (m_D <= 16 on LCH!)
+    std::array<uint32_t, kPathAMaxTargets> cached_ad{};
+    std::array<uint32_t, kPathAMaxTargets> cached_tf{};
+    if (!model.is_direct) {
+        model.prepare_lch_target_factors(sup.u_data, m_D, cached_ad.data(), cached_tf.data());
+    }
+
+    const uint8_t* m_inv = ws.support_tables;
+    uint8_t* ed_sub = ws.ov3b_slabs;  // m_D * sub_len <= Overlay 3b!
+    const uint32_t r_solve_last = sup.r_solve[m_D - 1u];
+
+    size_t rel = 0u;
+    while (rel < slen) {
+        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_a, false);
+        const size_t sub_base_lane = rel / sb;
+
+        // 1. Compute E_D_sub[0..m_D-1] for this sub-tile inside Overlay 3b!
+        if (m_D == 1u) {
+            const uint32_t c00 = model.f.load_sym(m_inv, 0u);
+            const uint8_t* src = syn_buf + static_cast<size_t>(sup.r_solve[0]) * row_stride + row_rel_off + rel;
+            dispatch_scale_row(model, kt, ed_sub, src, sub_len, c00, false);
+        } else {
+            for (uint32_t b = 0u; b < m_D; ++b) {
+                uint8_t* dst = ed_sub + static_cast<size_t>(b) * sub_len;
+                bool first = true;
+                for (uint32_t a = 0u; a < m_D; ++a) {
+                    const uint32_t coef = model.f.load_sym(m_inv, static_cast<size_t>(b) * m_D + a);
+                    if (coef == 0u) continue;
+                    const uint8_t* src = syn_buf + static_cast<size_t>(sup.r_solve[a]) * row_stride + row_rel_off + rel;
+                    dispatch_scale_row(model, kt, dst, src, sub_len, coef, !first);
+                    first = false;
+                }
+                if (first) std::memset(dst, 0, sub_len);
+            }
+        }
+
+        // 2. Verify ONLY clean check rows r in V_P \ r_solve (on-the-fly G[r, d_b], ZERO check matrix in Overlay 3b!)
+        //    Exact 4-step atomic min-key reduction guarantees 1T == 64T determinism!
+        if (R > m_D + m_P) {
+            std::atomic<uint64_t> sub_min_key{std::numeric_limits<uint64_t>::max()};
+            const uint32_t check_start = r_solve_last + 1u;  // All clean rows < r_solve_last are in r_solve!
+            auto verify_rows = [&](uint32_t r_lo, uint32_t r_hi) noexcept {
+                alignas(64) uint8_t worker_row[4096];
+                std::array<uint32_t, kPathAMaxTargets> g_lch{};
+                std::array<uint32_t, kPathAMaxTargets> t_diff{}, t_inv{}, t_scr{};
+                uint32_t up_i = static_cast<uint32_t>(
+                    std::lower_bound(sup.u_par, sup.u_par + m_P, r_lo) - sup.u_par);
+                for (uint32_t r = r_lo; r < r_hi; ++r) {
+                    if (up_i < m_P && sup.u_par[up_i] == r) {
+                        ++up_i;
+                        continue;
+                    }
+                    bool first = true;
+                    if (!model.is_direct) {
+                        model.eval_g_row_batch(r, sup.u_data, m_D, cached_ad.data(), cached_tf.data(),
+                                               g_lch.data(), t_diff.data(), t_inv.data(), t_scr.data());
+                        for (uint32_t b = 0u; b < m_D; ++b) {
+                            if (g_lch[b] == 0u) continue;
+                            dispatch_scale_row(model, kt, worker_row,
+                                               ed_sub + static_cast<size_t>(b) * sub_len,
+                                               sub_len, g_lch[b], !first);
+                            first = false;
+                        }
+                    } else {
+                        for (uint32_t b = 0u; b < m_D; ++b) {
+                            const uint32_t g_rb = model.g_entry(r, sup.u_data[b]);
+                            if (g_rb == 0u) continue;
+                            dispatch_scale_row(model, kt, worker_row,
+                                               ed_sub + static_cast<size_t>(b) * sub_len,
+                                               sub_len, g_rb, !first);
+                            first = false;
+                        }
+                    }
+                    if (first) std::memset(worker_row, 0, sub_len);
+
+                    const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                    if (kt.xor_cmp_or_reduce(worker_row, syn_r, sub_len) != 0u) {
+                        const size_t lane = dispatch_first_diff_lane(model, kt, worker_row, syn_r, sub_len);
+                        if (lane != kNoBadLane) atomic_min_key_update(sub_min_key, lane, r);
+                    }
+                }
+            };
+
+            const uint32_t n_check_span = (R > check_start) ? (R - check_start) : 0u;
+            if (pool != nullptr && pool->num_threads() > 1u && n_check_span >= 32u) {
+                const uint32_t nt = std::min<uint32_t>(pool->num_threads(), n_check_span / 16u);
+                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    const uint32_t r_lo = check_start +
+                        static_cast<uint32_t>((static_cast<uint64_t>(n_check_span) * tid) / nthr);
+                    const uint32_t r_hi = check_start +
+                        static_cast<uint32_t>((static_cast<uint64_t>(n_check_span) * (tid + 1u)) / nthr);
+                    verify_rows(r_lo, r_hi);
+                });
+            } else if (n_check_span > 0u) {
+                verify_rows(check_start, R);
+            }
+
+            const uint64_t best = sub_min_key.load(std::memory_order_acquire);
+            if (best != std::numeric_limits<uint64_t>::max()) {
+                return sub_base_lane + static_cast<size_t>(best >> 32u);
+            }
+        }
+        rel += sub_len;
+    }
+    return kNoBadLane;
+}
+
+void path_a_commit_tile(const ShardECModel& model,
+                        const ShardECKernelTable& kt,
+                        const ShardECWorkView& ws,
+                        const SupportState& sup,
+                        const uint8_t* syn_buf,
+                        size_t row_stride,
+                        size_t row_rel_off,
+                        size_t abs_off,
+                        size_t slen,
+                        void* const* orig_shards,
+                        void* const* par_shards,
+                        void* const* rec_orig,
+                        void* const* rec_par,
+                        bool correct_all) noexcept {
+    const uint32_t m_D = sup.m_D;
+    const uint32_t m_P = sup.m_P;
+    const size_t pkt = ws.part.pkt_bytes;
+
+    // Fastpath: m_D == 0 (parity-only)
+    if (m_D == 0u) {
+        if (!correct_all) return;
+        for (uint32_t i = 0u; i < m_P; ++i) {
+            const uint32_t p = sup.u_par[i];
+            const uint8_t* src = syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off;
+            if (par_shards[p] == nullptr) {
+                std::memcpy(static_cast<uint8_t*>(rec_par[p]) + abs_off, src, slen);
+            } else {
+                kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + abs_off, src, slen);
+            }
+        }
+        return;
+    }
+
+    std::array<uint32_t, kPathAMaxTargets> cached_ad{};
+    std::array<uint32_t, kPathAMaxTargets> cached_tf{};
+    if (!model.is_direct) {
+        model.prepare_lch_target_factors(sup.u_data, m_D, cached_ad.data(), cached_tf.data());
+    }
+    const uint8_t* m_inv = ws.support_tables;
+    uint8_t* ed_sub = ws.ov3b_slabs;
+    alignas(64) uint8_t row_tmp[4096];
+
+    size_t rel = 0u;
+    while (rel < slen) {
+        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_a, false);
+        const size_t sub_abs = abs_off + rel;
+
+        // 1. Compute E_D_sub[0..m_D-1] and emit directly into caller data buffers!
+        if (m_D == 1u) {
+            const uint32_t c00 = model.f.load_sym(m_inv, 0u);
+            const uint8_t* src = syn_buf + static_cast<size_t>(sup.r_solve[0]) * row_stride + row_rel_off + rel;
+            dispatch_scale_row(model, kt, ed_sub, src, sub_len, c00, false);
+        } else {
+            for (uint32_t b = 0u; b < m_D; ++b) {
+                uint8_t* dst = ed_sub + static_cast<size_t>(b) * sub_len;
+                bool first = true;
+                for (uint32_t a = 0u; a < m_D; ++a) {
+                    const uint32_t coef = model.f.load_sym(m_inv, static_cast<size_t>(b) * m_D + a);
+                    if (coef == 0u) continue;
+                    const uint8_t* src = syn_buf + static_cast<size_t>(sup.r_solve[a]) * row_stride + row_rel_off + rel;
+                    dispatch_scale_row(model, kt, dst, src, sub_len, coef, !first);
+                    first = false;
+                }
+                if (first) std::memset(dst, 0, sub_len);
+            }
+        }
+        for (uint32_t b = 0u; b < m_D; ++b) {
+            const uint32_t d = sup.u_data[b];
+            const uint8_t* mask = ed_sub + static_cast<size_t>(b) * sub_len;
+            if (orig_shards[d] == nullptr) {
+                std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + sub_abs, mask, sub_len);
+            } else {
+                kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, mask, sub_len);
+            }
+        }
+
+        // 2. When CORRECT_ALL, emit dirty parities one row at a time via reusable stack `row_tmp`!
+        if (correct_all && m_P > 0u) {
+            std::array<uint32_t, kPathAMaxTargets> g_lch{};
+            std::array<uint32_t, kPathAMaxTargets> t_diff{}, t_inv{}, t_scr{};
+            for (uint32_t i = 0u; i < m_P; ++i) {
+                const uint32_t p = sup.u_par[i];
+                const uint8_t* syn_p = syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off + rel;
+                std::memcpy(row_tmp, syn_p, sub_len);
+                if (!model.is_direct) {
+                    model.eval_g_row_batch(p, sup.u_data, m_D, cached_ad.data(), cached_tf.data(),
+                                           g_lch.data(), t_diff.data(), t_inv.data(), t_scr.data());
+                    for (uint32_t b = 0u; b < m_D; ++b) {
+                        if (g_lch[b] != 0u) {
+                            dispatch_scale_row(model, kt, row_tmp,
+                                               ed_sub + static_cast<size_t>(b) * sub_len,
+                                               sub_len, g_lch[b], true);
+                        }
+                    }
+                } else {
+                    for (uint32_t b = 0u; b < m_D; ++b) {
+                        const uint32_t g_pb = model.g_entry(p, sup.u_data[b]);
+                        if (g_pb != 0u) {
+                            dispatch_scale_row(model, kt, row_tmp,
+                                               ed_sub + static_cast<size_t>(b) * sub_len,
+                                               sub_len, g_pb, true);
+                        }
+                    }
+                }
+                if (par_shards[p] == nullptr) {
+                    std::memcpy(static_cast<uint8_t*>(rec_par[p]) + sub_abs, row_tmp, sub_len);
+                } else {
+                    kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + sub_abs, row_tmp, sub_len);
+                }
+            }
+        }
+        rel += sub_len;
+    }
+}
+
+// --- Path B: High-Rate Syndrome-Domain Alg 5 + Zero-Tail Degree Theorem ---
+
+size_t path_b_hr_verify_only_tile(const IErasureCodec* codec,
+                                  const ShardECModel& model,
+                                  const ShardECKernelTable& kt,
+                                  const ShardECWorkView& ws,
+                                  const SupportState& sup,
+                                  const uint8_t* syn_buf,
+                                  size_t row_stride,
+                                  size_t row_rel_off,
+                                  size_t slen,
+                                  PinnedThreadPool* pool) noexcept {
+    const uint32_t R = model.R;
+    const uint32_t T = model.T;
+    const uint32_t m = sup.m_D + sup.m_P;
+    if (m > R) return 0u;
+    const uint32_t tail_start = T - (R - m);
+    if (tail_start >= T) return kNoBadLane;
+
+    const uint8_t* lam_par = ws.support_tables;
+    uint8_t* slab1 = ws.ov3b_slabs;
+    const size_t sb = model.f.sym_bytes;
+    const size_t pkt = ws.part.pkt_bytes;
+
+    size_t rel = 0u;
+    while (rel < slen) {
+        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_bc, true);
+        const size_t sub_base_lane = rel / sb;
+
+        std::memset(slab1, 0, static_cast<size_t>(T) * sub_len);
+        uint32_t up_i = 0u;
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (up_i < sup.m_P && sup.u_par[up_i] == r) {
+                ++up_i;
+                continue;
+            }
+            const uint32_t lp = model.f.load_sym(lam_par, r);
+            if (lp != 0u) {
+                const uint8_t* src = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                dispatch_scale_row(model, kt, slab1 + static_cast<size_t>(r) * sub_len,
+                                   src, sub_len, lp, false);
+            }
+        }
+        slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
+
+        // Zero-Tail Degree Check: z[T - (R - m) .. T - 1] == 0 across all lanes!
+        std::atomic<uint64_t> sub_min_key{std::numeric_limits<uint64_t>::max()};
+        const uint32_t tail_cnt = T - tail_start;
+        auto check_tail = [&](uint32_t k_lo, uint32_t k_hi) noexcept {
+            for (uint32_t k = k_lo; k < k_hi; ++k) {
+                const uint8_t* row = slab1 + static_cast<size_t>(k) * sub_len;
+                if (kt.or_reduce(row, sub_len) != 0u) {
+                    const size_t lane = dispatch_first_nonzero_lane(model, kt, row, sub_len);
+                    if (lane != kNoBadLane) atomic_min_key_update(sub_min_key, lane, k);
+                }
+            }
+        };
+        if (pool != nullptr && pool->num_threads() > 1u && tail_cnt >= 64u) {
+            const uint32_t nt = std::min<uint32_t>(pool->num_threads(), tail_cnt / 32u);
+            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                const uint32_t k_lo = tail_start +
+                    static_cast<uint32_t>((static_cast<uint64_t>(tail_cnt) * tid) / nthr);
+                const uint32_t k_hi = tail_start +
+                    static_cast<uint32_t>((static_cast<uint64_t>(tail_cnt) * (tid + 1u)) / nthr);
+                check_tail(k_lo, k_hi);
+            });
+        } else {
+            check_tail(tail_start, T);
+        }
+        const uint64_t best = sub_min_key.load(std::memory_order_acquire);
+        if (best != std::numeric_limits<uint64_t>::max()) {
+            return sub_base_lane + static_cast<size_t>(best >> 32u);
+        }
+        rel += sub_len;
+    }
+    return kNoBadLane;
+}
+
+void path_b_hr_commit_tile(const IErasureCodec* codec,
+                           const ShardECModel& model,
+                           const ShardECKernelTable& kt,
+                           const ShardECWorkView& ws,
+                           const SupportState& sup,
+                           const uint8_t* syn_buf,
+                           size_t row_stride,
+                           size_t row_rel_off,
+                           size_t abs_off,
+                           size_t slen,
+                           void* const* orig_shards,
+                           void* const* par_shards,
+                           void* const* rec_orig,
+                           void* const* rec_par,
+                           bool correct_all,
+                           PinnedThreadPool* pool) noexcept {
+    const uint32_t R = model.R;
+    const uint32_t T = model.T;
+    const size_t sb = model.f.sym_bytes;
+    const size_t pkt = ws.part.pkt_bytes;
+    const uint8_t* lam_par = ws.support_tables;
+    const uint8_t* inv_lam_u = ws.support_tables + static_cast<size_t>(R) * sb;
+    uint8_t* slab1 = ws.ov3b_slabs;
+    uint8_t* slab2 = ws.ov3b_slabs + ws.ov3b_slab_stride_bc;
+
+    size_t rel = 0u;
+    while (rel < slen) {
+        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_bc, true);
+        const size_t sub_abs = abs_off + rel;
+
+        // 1. Compute z = IFFT_0(Syn_sub * lam_par) into slab1!
+        std::memset(slab1, 0, static_cast<size_t>(T) * sub_len);
+        uint32_t up_i = 0u;
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (up_i < sup.m_P && sup.u_par[up_i] == r) {
+                ++up_i;
+                continue;
+            }
+            const uint32_t lp = model.f.load_sym(lam_par, r);
+            if (lp != 0u) {
+                const uint8_t* src = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                dispatch_scale_row(model, kt, slab1 + static_cast<size_t>(r) * sub_len,
+                                   src, sub_len, lp, false);
+            }
+        }
+        slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
+
+        // 2. Emit dirty bulk data blocks via CSR hr_blk_meta using slab2!
+        for (uint32_t blk = 1u; blk < model.num_blocks; ++blk) {
+            const uint32_t b_lo = ws.hr_blk_offsets[blk];
+            const uint32_t b_hi = ws.hr_blk_offsets[blk + 1u];
+            if (b_lo == b_hi) continue;
+            std::memcpy(slab2, slab1, static_cast<size_t>(T) * sub_len);
+            slab_lch_block_fft(codec, model, kt, slab2, blk, sub_len, /*inverse=*/false, pool);
+            const uint32_t bf = model.f.inv(
+                eval_cantor_s_k(model.f, model.t_dim, cantor_point(model.f.bits, blk * T)));
+            for (uint32_t k = b_lo; k < b_hi; ++k) {
+                const HrDirtyItem it = ws.hr_blk_items[k];
+                const uint32_t local_i = model.data_coord(it.data_idx) - blk * T;
+                const uint32_t sc = model.f.mul(bf, model.f.load_sym(inv_lam_u, it.u_data_pos));
+                uint8_t* row = slab2 + static_cast<size_t>(local_i) * sub_len;
+                dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                if (orig_shards[it.data_idx] == nullptr) {
+                    std::memcpy(static_cast<uint8_t*>(rec_orig[it.data_idx]) + sub_abs, row, sub_len);
+                } else {
+                    kt.mem_xor(static_cast<uint8_t*>(orig_shards[it.data_idx]) + sub_abs, row, sub_len);
+                }
+            }
+        }
+
+        // 3. Emit Block-0 spillover data & dirty parities via pure-XOR deriv(z) + FFT_0 in slab2!
+        const bool need_blk0_spill = (ws.hr_blk_offsets[0] < ws.hr_blk_offsets[1]);
+        if (need_blk0_spill || (correct_all && sup.m_P > 0u)) {
+            std::memcpy(slab2, slab1, static_cast<size_t>(T) * sub_len);
+            slab_lch_formal_deriv(codec, model, kt, slab2, sub_len, pool);
+            slab_lch_block_fft(codec, model, kt, slab2, 0u, sub_len, /*inverse=*/false, pool);
+
+            for (uint32_t k = ws.hr_blk_offsets[0]; k < ws.hr_blk_offsets[1]; ++k) {
+                const HrDirtyItem it = ws.hr_blk_items[k];
+                const uint32_t cd = model.data_coord(it.data_idx);
+                const uint32_t sc = model.f.load_sym(inv_lam_u, it.u_data_pos);
+                uint8_t* row = slab2 + static_cast<size_t>(cd) * sub_len;
+                dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                if (orig_shards[it.data_idx] == nullptr) {
+                    std::memcpy(static_cast<uint8_t*>(rec_orig[it.data_idx]) + sub_abs, row, sub_len);
+                } else {
+                    kt.mem_xor(static_cast<uint8_t*>(orig_shards[it.data_idx]) + sub_abs, row, sub_len);
+                }
+            }
+            if (correct_all) {
+                for (uint32_t i = 0u; i < sup.m_P; ++i) {
+                    const uint32_t p = sup.u_par[i];
+                    const uint32_t sc = model.f.load_sym(inv_lam_u, sup.m_D + i);
+                    uint8_t* row = slab2 + static_cast<size_t>(p) * sub_len;
+                    dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                    const uint8_t* syn_p = syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off + rel;
+                    kt.mem_xor(row, syn_p, sub_len);
+                    if (par_shards[p] == nullptr) {
+                        std::memcpy(static_cast<uint8_t*>(rec_par[p]) + sub_abs, row, sub_len);
+                    } else {
+                        kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + sub_abs, row, sub_len);
+                    }
+                }
+            }
+        }
+        rel += sub_len;
+    }
+}
+
+// --- Path C: Low-Rate Clean-Block Shortcut & Streaming Syndrome-Domain Alg 4 ---
+
+// Compute `b0` into `slab1` for sub-tile `[rel, rel + sub_len)`.
+// - If Clean-Block Shortcut: also leaves `coeffs` live in `slab2`, and in verify mode checks
+//   degree (`coeffs[K..T-1]==0` on spillover) and clean data (`b0[j]==0` for j not in u_data,
+//   plus `b0[K..T-1]==0` on zero-spillover); returns bad local lane if check fails!
+// - If General Alg 4: MANDATORY full Block-0 clear (`memset(slab1, 0, T * sub_len)`) on EVERY
+//   sub-tile reuse before loading scaled surviving spillover parities (Astra [P0-1]!), then
+//   computes `b0` (incl. spillover extrapolation) into `slab1`.
+size_t path_c_compute_b0_subtile(const IErasureCodec* codec,
+                                 const ShardECModel& model,
+                                 const ShardECKernelTable& kt,
+                                 const ShardECWorkView& ws,
+                                 const SupportState& sup,
+                                 const uint8_t* syn_buf,
+                                 size_t row_stride,
+                                 size_t row_rel_off,
+                                 size_t rel,
+                                 size_t sub_len,
+                                 bool verify_mode,
+                                 PinnedThreadPool* pool) noexcept {
+    const uint32_t K = model.K;
+    const uint32_t R = model.R;
+    const uint32_t T = model.T;
+    const size_t sb = model.f.sym_bytes;
+    uint8_t* slab1 = ws.ov3b_slabs;
+    uint8_t* slab2 = ws.ov3b_slabs + ws.ov3b_slab_stride_bc;
+
+    if (sup.lr_has_clean_blk) {
+        const uint32_t cb = sup.lr_clean_blk;
+        const uint32_t base_cb = (cb - 1u) * T;
+        for (uint32_t i = 0u; i < T; ++i) {
+            std::memcpy(slab2 + static_cast<size_t>(i) * sub_len,
+                        syn_buf + static_cast<size_t>(base_cb + i) * row_stride + row_rel_off + rel,
+                        sub_len);
+        }
+        slab_lch_block_fft(codec, model, kt, slab2, cb, sub_len, /*inverse=*/true, pool);
+
+        size_t min_bad = kNoBadLane;
+        if (verify_mode && model.desc.has_spillover) {
+            for (uint32_t i = K; i < T; ++i) {
+                const uint8_t* row = slab2 + static_cast<size_t>(i) * sub_len;
+                if (kt.or_reduce(row, sub_len) != 0u) {
+                    const size_t lane = dispatch_first_nonzero_lane(model, kt, row, sub_len);
+                    if (lane < min_bad) min_bad = lane;
+                }
+            }
+            if (min_bad != kNoBadLane) return min_bad;
+        }
+        std::memcpy(slab1, slab2, static_cast<size_t>(T) * sub_len);
+        slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/false, pool);
+
+        if (verify_mode) {
+            uint32_t ud_i = 0u;
+            for (uint32_t j = 0u; j < K; ++j) {
+                if (ud_i < sup.m_D && sup.u_data[ud_i] == j) {
+                    ++ud_i;
+                    continue;
+                }
+                const uint8_t* row = slab1 + static_cast<size_t>(j) * sub_len;
+                if (kt.or_reduce(row, sub_len) != 0u) {
+                    const size_t lane = dispatch_first_nonzero_lane(model, kt, row, sub_len);
+                    if (lane < min_bad) min_bad = lane;
+                }
+            }
+            if (!model.desc.has_spillover) {
+                for (uint32_t j = K; j < T; ++j) {
+                    const uint8_t* row = slab1 + static_cast<size_t>(j) * sub_len;
+                    if (kt.or_reduce(row, sub_len) != 0u) {
+                        const size_t lane = dispatch_first_nonzero_lane(model, kt, row, sub_len);
+                        if (lane < min_bad) min_bad = lane;
+                    }
+                }
+            }
+            if (min_bad != kNoBadLane) return min_bad;
+        }
+        return kNoBadLane;
+    }
+
+    // General Alg 4 Fallback: MANDATORY full Block-0 clear on EVERY sub-tile reuse (Astra [P0-1]!)
+    const uint8_t* lam_par = ws.support_tables;
+    const uint8_t* inv_lam_d = ws.support_tables + static_cast<size_t>(R) * sb;
+    std::memset(slab1, 0, static_cast<size_t>(T) * sub_len);
+
+    if (model.desc.has_spillover) {
+        uint32_t up_i = static_cast<uint32_t>(
+            std::lower_bound(sup.u_par, sup.u_par + sup.m_P, model.desc.bulk_r) - sup.u_par);
+        for (uint32_t s_i = 0u; s_i < model.desc.spill_count; ++s_i) {
+            const uint32_t r = model.desc.bulk_r + s_i;
+            if (up_i < sup.m_P && sup.u_par[up_i] == r) {
+                ++up_i;
+                continue;
+            }
+            const uint32_t lp = model.f.load_sym(lam_par, r);
+            if (lp != 0u) {
+                const uint8_t* src = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                dispatch_scale_row(model, kt, slab1 + static_cast<size_t>(K + s_i) * sub_len,
+                                   src, sub_len, lp, false);
+            }
+        }
+    }
+    slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
+    slab_lch_formal_deriv(codec, model, kt, slab1, sub_len, pool);
+
+    // Accumulate bulk parity blocks blk = 1 .. num_blocks - 1 into slab1 (using slab2)!
+    uint32_t up_cursor = 0u;
+    for (uint32_t blk = 1u; blk < model.num_blocks; ++blk) {
+        const uint32_t base = (blk - 1u) * T;
+        if (base >= model.desc.bulk_r) break;
+        const uint32_t cnt = std::min<uint32_t>(T, model.desc.bulk_r - base);
+        std::memset(slab2, 0, static_cast<size_t>(T) * sub_len);
+        bool any_nz = false;
+        while (up_cursor < sup.m_P && sup.u_par[up_cursor] < base) ++up_cursor;
+        uint32_t u_local = up_cursor;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const uint32_t r = base + i;
+            if (u_local < sup.m_P && sup.u_par[u_local] == r) {
+                ++u_local;
+                continue;
+            }
+            const uint32_t lp = model.f.load_sym(lam_par, r);
+            if (lp != 0u) {
+                const uint8_t* src = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                if (kt.or_reduce(src, sub_len) != 0u) {
+                    dispatch_scale_row(model, kt, slab2 + static_cast<size_t>(i) * sub_len,
+                                       src, sub_len, lp, false);
+                    any_nz = true;
+                }
+            }
+        }
+        if (!any_nz) continue;
+        slab_lch_block_fft(codec, model, kt, slab2, blk, sub_len, /*inverse=*/true, pool);
+        const uint32_t bf = model.f.inv(
+            eval_cantor_s_k(model.f, model.t_dim, cantor_point(model.f.bits, blk * T)));
+        for (uint32_t i = 0u; i < T; ++i) {
+            dispatch_scale_row(model, kt, slab1 + static_cast<size_t>(i) * sub_len,
+                               slab2 + static_cast<size_t>(i) * sub_len, sub_len, bf, true);
+        }
+    }
+
+    // Evaluate ev0 = FFT_0(g) in-place in slab1, then extract b0[d] = ev0[d] * inv_lam_d[d]!
+    slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/false, pool);
+    uint32_t ud_i = 0u;
+    for (uint32_t j = 0u; j < T; ++j) {
+        uint8_t* row = slab1 + static_cast<size_t>(j) * sub_len;
+        if (ud_i < sup.m_D && sup.u_data[ud_i] == j) {
+            const uint32_t sc = model.f.load_sym(inv_lam_d, j);
+            dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+            ++ud_i;
+        } else {
+            std::memset(row, 0, sub_len);
+        }
+    }
+
+    // Extrapolate Block-0 spillover slots b0[K .. T-1] when LR Spillover!
+    if (model.desc.has_spillover) {
+        const uint32_t d_gap = model.d_gap;
+        if (model.has_plan_mini_tables()) {
+            std::memset(slab2, 0, static_cast<size_t>(T) * sub_len);
+            for (uint32_t i = 0u; i < sup.m_D; ++i) {
+                const uint32_t d = sup.u_data[i];
+                dispatch_scale_row(model, kt, slab2 + static_cast<size_t>(d) * sub_len,
+                                   slab1 + static_cast<size_t>(d) * sub_len,
+                                   sub_len, model.mini_lam_surv_at(d), false);
+            }
+            slab_lch_block_fft(codec, model, kt, slab2, 0u, sub_len, /*inverse=*/true, pool);
+            slab_lch_formal_deriv(codec, model, kt, slab2, sub_len, pool);
+            slab_lch_block_fft(codec, model, kt, slab2, 0u, sub_len, /*inverse=*/false, pool);
+            for (uint32_t j = 0u; j < d_gap; ++j) {
+                dispatch_scale_row(model, kt, slab1 + static_cast<size_t>(K + j) * sub_len,
+                                   slab2 + static_cast<size_t>(K + j) * sub_len,
+                                   sub_len, model.mini_inv_lam_d_at(j), false);
+            }
+        } else {
+            // Cauchy spillover (d_gap <= 32): exact Lagrange via dyadic-coset Q_d!
+            for (uint32_t j = 0u; j < d_gap; ++j) {
+                uint8_t* dst = slab1 + static_cast<size_t>(K + j) * sub_len;
+                const uint32_t inv_qd_der = model.f.inv(model.qd_di.eval_cantor(model.f, K + j, true));
+                const uint32_t w_kj = cantor_point(model.f.bits, K + j);
+                for (uint32_t i = 0u; i < sup.m_D; ++i) {
+                    const uint32_t d = sup.u_data[i];
+                    const uint32_t qd_d = model.qd_di.eval_cantor(model.f, d, false);
+                    const uint32_t coef = model.f.mul(
+                        model.f.mul(inv_qd_der, qd_d),
+                        model.f.inv(w_kj ^ cantor_point(model.f.bits, d)));
+                    if (coef != 0u) {
+                        dispatch_scale_row(model, kt, dst,
+                                           slab1 + static_cast<size_t>(d) * sub_len,
+                                           sub_len, coef, true);
+                    }
+                }
+            }
+        }
+    }
+    return kNoBadLane;
+}
+
+size_t path_c_lr_verify_only_tile(const IErasureCodec* codec,
+                                  const ShardECModel& model,
+                                  const ShardECKernelTable& kt,
+                                  const ShardECWorkView& ws,
+                                  const SupportState& sup,
+                                  const uint8_t* syn_buf,
+                                  size_t row_stride,
+                                  size_t row_rel_off,
+                                  size_t slen,
+                                  PinnedThreadPool* pool) noexcept {
+    const uint32_t K = model.K;
+    const uint32_t T = model.T;
+    const size_t sb = model.f.sym_bytes;
+    const size_t pkt = ws.part.pkt_bytes;
+    uint8_t* slab1 = ws.ov3b_slabs;
+    uint8_t* slab2 = ws.ov3b_slabs + ws.ov3b_slab_stride_bc;
+
+    size_t rel = 0u;
+    while (rel < slen) {
+        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_bc, true);
+        const size_t sub_base_lane = rel / sb;
+
+        size_t min_bad = path_c_compute_b0_subtile(
+            codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, rel, sub_len,
+            /*verify_mode=*/true, pool);
+        if (min_bad != kNoBadLane) return sub_base_lane + min_bad;
+
+        // LIVE-b0 ORDERING (Astra [P0-2]): check clean Block-0 spillover parities WHILE b0 is live in slab1!
+        if (model.desc.has_spillover) {
+            uint32_t up_i = static_cast<uint32_t>(
+                std::lower_bound(sup.u_par, sup.u_par + sup.m_P, model.desc.bulk_r) - sup.u_par);
+            for (uint32_t s_i = 0u; s_i < model.desc.spill_count; ++s_i) {
+                const uint32_t r = model.desc.bulk_r + s_i;
+                if (up_i < sup.m_P && sup.u_par[up_i] == r) {
+                    ++up_i;
+                    continue;
+                }
+                const uint8_t* b0_row = slab1 + static_cast<size_t>(K + s_i) * sub_len;
+                const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                if (kt.xor_cmp_or_reduce(b0_row, syn_r, sub_len) != 0u) {
+                    const size_t lane = dispatch_first_diff_lane(model, kt, b0_row, syn_r, sub_len);
+                    if (lane < min_bad) min_bad = lane;
+                }
+            }
+            if (min_bad != kNoBadLane) return sub_base_lane + min_bad;
+        }
+
+        // NOW obtain `coeffs` in slab1 (either copy from slab2 on clean-block, or in-place IFFT_0(b0))!
+        if (sup.lr_has_clean_blk) {
+            std::memcpy(slab1, slab2, static_cast<size_t>(T) * sub_len);
+        } else {
+            slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
+        }
+
+        // Stream bulk parity blocks into slab2, checking clean parities ONLY!
+        uint32_t up_cursor = 0u;
+        for (uint32_t blk = 1u; blk < model.num_blocks; ++blk) {
+            const uint32_t base = (blk - 1u) * T;
+            if (base >= model.desc.bulk_r) break;
+            if (sup.lr_has_clean_blk && blk == sup.lr_clean_blk) continue;
+            const uint32_t cnt = std::min<uint32_t>(T, model.desc.bulk_r - base);
+            while (up_cursor < sup.m_P && sup.u_par[up_cursor] < base) ++up_cursor;
+
+            // Count how many dirty parities sit in this block; skip FFT if all `cnt` are dirty!
+            uint32_t dirty_in_blk = 0u;
+            for (uint32_t u = up_cursor; u < sup.m_P && sup.u_par[u] < base + cnt; ++u) ++dirty_in_blk;
+            if (dirty_in_blk == cnt) continue;
+
+            std::memcpy(slab2, slab1, static_cast<size_t>(T) * sub_len);
+            slab_lch_block_fft(codec, model, kt, slab2, blk, sub_len, /*inverse=*/false, pool);
+            uint32_t u_local = up_cursor;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint32_t r = base + i;
+                if (u_local < sup.m_P && sup.u_par[u_local] == r) {
+                    ++u_local;
+                    continue;
+                }
+                const uint8_t* ev_i = slab2 + static_cast<size_t>(i) * sub_len;
+                const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                if (kt.xor_cmp_or_reduce(ev_i, syn_r, sub_len) != 0u) {
+                    const size_t lane = dispatch_first_diff_lane(model, kt, ev_i, syn_r, sub_len);
+                    if (lane < min_bad) min_bad = lane;
+                }
+            }
+        }
+        if (min_bad != kNoBadLane) return sub_base_lane + min_bad;
+        rel += sub_len;
+    }
+    return kNoBadLane;
+}
+
+void path_c_lr_commit_tile(const IErasureCodec* codec,
+                           const ShardECModel& model,
+                           const ShardECKernelTable& kt,
+                           const ShardECWorkView& ws,
+                           const SupportState& sup,
+                           const uint8_t* syn_buf,
+                           size_t row_stride,
+                           size_t row_rel_off,
+                           size_t abs_off,
+                           size_t slen,
+                           void* const* orig_shards,
+                           void* const* par_shards,
+                           void* const* rec_orig,
+                           void* const* rec_par,
+                           bool correct_all,
+                           PinnedThreadPool* pool) noexcept {
+    const uint32_t K = model.K;
+    const uint32_t T = model.T;
+    const size_t pkt = ws.part.pkt_bytes;
+    uint8_t* slab1 = ws.ov3b_slabs;
+    uint8_t* slab2 = ws.ov3b_slabs + ws.ov3b_slab_stride_bc;
+
+    size_t rel = 0u;
+    while (rel < slen) {
+        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_bc, true);
+        const size_t sub_abs = abs_off + rel;
+
+        (void)path_c_compute_b0_subtile(
+            codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, rel, sub_len,
+            /*verify_mode=*/false, pool);
+
+        // LIVE-b0 ORDERING (Astra [P0-2]): emit dirty data AND dirty Block-0 spillover parities
+        // (`Syn_sub[r] ^ b0[K + s_i]`, NEVER bare `b0[K + s_i]`!) BEFORE overwriting slab1!
+        for (uint32_t i = 0u; i < sup.m_D; ++i) {
+            const uint32_t d = sup.u_data[i];
+            const uint8_t* b0_d = slab1 + static_cast<size_t>(d) * sub_len;
+            if (orig_shards[d] == nullptr) {
+                std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + sub_abs, b0_d, sub_len);
+            } else {
+                kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, b0_d, sub_len);
+            }
+        }
+
+        if (correct_all && sup.m_P > 0u) {
+            if (model.desc.has_spillover) {
+                uint32_t up_i = static_cast<uint32_t>(
+                    std::lower_bound(sup.u_par, sup.u_par + sup.m_P, model.desc.bulk_r) - sup.u_par);
+                for (uint32_t s_i = 0u; s_i < model.desc.spill_count; ++s_i) {
+                    const uint32_t r = model.desc.bulk_r + s_i;
+                    if (up_i >= sup.m_P || sup.u_par[up_i] != r) continue;
+                    ++up_i;
+                    const uint8_t* b0_row = slab1 + static_cast<size_t>(K + s_i) * sub_len;
+                    const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                    if (par_shards[r] == nullptr) {
+                        kt.mem_xor3(static_cast<uint8_t*>(rec_par[r]) + sub_abs, syn_r, b0_row, sub_len);
+                    } else {
+                        uint8_t* dst = static_cast<uint8_t*>(par_shards[r]) + sub_abs;
+                        kt.mem_xor(dst, syn_r, sub_len);
+                        kt.mem_xor(dst, b0_row, sub_len);
+                    }
+                }
+            }
+
+            // Check if any dirty parity lies in bulk blocks [0 .. bulk_r)
+            if (sup.u_par[0] < model.desc.bulk_r) {
+                if (sup.lr_has_clean_blk) {
+                    std::memcpy(slab1, slab2, static_cast<size_t>(T) * sub_len);
+                } else {
+                    slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
+                }
+
+                uint32_t up_cursor = 0u;
+                for (uint32_t blk = 1u; blk < model.num_blocks; ++blk) {
+                    const uint32_t base = (blk - 1u) * T;
+                    if (base >= model.desc.bulk_r) break;
+                    if (sup.lr_has_clean_blk && blk == sup.lr_clean_blk) continue;
+                    const uint32_t cnt = std::min<uint32_t>(T, model.desc.bulk_r - base);
+                    while (up_cursor < sup.m_P && sup.u_par[up_cursor] < base) ++up_cursor;
+                    if (up_cursor >= sup.m_P || sup.u_par[up_cursor] >= base + cnt) continue;
+
+                    std::memcpy(slab2, slab1, static_cast<size_t>(T) * sub_len);
+                    slab_lch_block_fft(codec, model, kt, slab2, blk, sub_len, /*inverse=*/false, pool);
+                    while (up_cursor < sup.m_P && sup.u_par[up_cursor] < base + cnt) {
+                        const uint32_t r = sup.u_par[up_cursor++];
+                        const uint32_t i = r - base;
+                        const uint8_t* ev_i = slab2 + static_cast<size_t>(i) * sub_len;
+                        const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                        if (par_shards[r] == nullptr) {
+                            kt.mem_xor3(static_cast<uint8_t*>(rec_par[r]) + sub_abs, syn_r, ev_i, sub_len);
+                        } else {
+                            uint8_t* dst = static_cast<uint8_t*>(par_shards[r]) + sub_abs;
+                            kt.mem_xor(dst, syn_r, sub_len);
+                            kt.mem_xor(dst, ev_i, sub_len);
+                        }
+                    }
+                }
+            }
+        }
+        rel += sub_len;
+    }
+}
+
+// ============================================================================
+// Section 10: Drivers (Mode 1 & Mode 2) & Public Entry Points
+// ============================================================================
+
+inline void set_dirty_bit(uint8_t* bits, size_t idx) noexcept {
+    bits[idx >> 3u] |= static_cast<uint8_t>(1u << (idx & 7u));
+}
+
+inline bool is_dirty_bit(const uint8_t* bits, size_t idx) noexcept {
+    return (bits[idx >> 3u] & static_cast<uint8_t>(1u << (idx & 7u))) != 0u;
+}
+
+// Compute raw syndrome slice Syn[0..R-1][0..slen) for stripe byte range [abs_off, abs_off + slen)
+// into `syn_buf + r * row_stride + row_rel_off`. Returns true iff ANY byte in the slice is nonzero.
+bool compute_syn_slice(const IErasureCodec* codec,
+                       const ShardECModel& model,
+                       const ShardECKernelTable& kt,
+                       ShardECWorkView& ws,
+                       const void* const* orig_shards,
+                       const void* const* par_shards,
+                       size_t row_stride,
+                       size_t row_rel_off,
+                       size_t abs_off,
+                       size_t slen,
+                       PinnedThreadPool* pool,
+                       CodecStatus& out_st) noexcept {
+    const uint32_t R = model.R;
+    for (uint32_t r = 0u; r < R; ++r) {
+        ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off;
+    }
+    NonOwningWs enc_ws(ws.ov1_enc_ws, ws.ov1_enc_bytes);
+    out_st = codec->encode_slice_zero_null(orig_shards, abs_off, ws.syn_ptrs, slen, enc_ws.ws, pool);
+    if (out_st != CodecStatus::Ok) return false;
+
+    std::atomic<uint32_t> any_nz{0u};
+    auto xor_range = [&](uint32_t r_lo, uint32_t r_hi) noexcept {
+        uint8_t local_or = 0u;
+        for (uint32_t r = r_lo; r < r_hi; ++r) {
+            uint8_t* syn_r = ws.syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off;
+            if (par_shards[r] != nullptr) {
+                const uint8_t* p_r = static_cast<const uint8_t*>(par_shards[r]) + abs_off;
+                local_or |= kt.xor_and_or_reduce(syn_r, p_r, slen);
+            } else {
+                local_or |= kt.or_reduce(syn_r, slen);
+            }
+        }
+        if (local_or != 0u) any_nz.store(1u, std::memory_order_relaxed);
+    };
+
+    if (pool != nullptr && pool->num_threads() > 1u && R >= 64u) {
+        const uint32_t nt = std::min<uint32_t>(pool->num_threads(), R / 32u);
+        pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
+            const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
+            xor_range(r_lo, r_hi);
+        });
+    } else {
+        xor_range(0u, R);
+    }
+    return any_nz.load(std::memory_order_acquire) != 0u;
+}
+
+// Merge sorted `more[0..more_cnt)` into sorted `cand[0..cand_cnt)`, checking total <= e_max.
+// Returns true if total <= e_max (sets `out_grew` iff new elements were added).
+bool union_sorted_errors(uint32_t* cand,
+                         uint32_t& cand_cnt,
+                         const uint32_t* more,
+                         uint32_t more_cnt,
+                         uint32_t e_max,
+                         bool& out_grew) noexcept {
+    out_grew = false;
+    for (uint32_t i = 0u; i < more_cnt; ++i) {
+        const uint32_t v = more[i];
+        uint32_t* pos = std::lower_bound(cand, cand + cand_cnt, v);
+        if (pos != cand + cand_cnt && *pos == v) continue;
+        if (cand_cnt >= e_max) return false;
+        const size_t idx = static_cast<size_t>(pos - cand);
+        if (idx < cand_cnt) {
+            std::memmove(cand + idx + 1u, cand + idx,
+                         static_cast<size_t>(cand_cnt - idx) * sizeof(uint32_t));
+        }
+        cand[idx] = v;
+        ++cand_cnt;
+        out_grew = true;
+    }
+    return true;
+}
+
+// Solve one projected or deterministic single-lane column `y_col[0..R-1]` (using Overlay 2 ONLY!)
+// and union its roots into sorted `cand_err[0..e_cnt)`.
+bool solve_and_union_column(const ShardECModel& model,
+                            ShardECWorkView& ws,
+                            const uint8_t* y_col,
+                            const uint32_t* erased_d,
+                            uint32_t s_D,
+                            const uint32_t* erased_p,
+                            uint32_t s_P,
+                            uint32_t* cand_err,
+                            uint32_t& e_cnt,
+                            uint32_t e_max,
+                            bool& out_grew) noexcept {
+    out_grew = false;
+    const uint32_t s = s_D + s_P;
+    const uint32_t R = model.R;
+
+    PolyArena arena{};
+    arena.init(model.f, ws.ov2_arena, ws.ov2_arena_bytes);
+    FftMulScratch fft{};
+    fft.init(model.f, ws.ov2_fft, ws.ov2_fft_slot_bytes, ws.ov2_fft_sz);
+
+    uint8_t* syn_slot0 = ws.ov2_syn_buf;
+    uint8_t* S_out = ws.ov2_syn_buf + ws.ov2_syn_slot_bytes;
+    uint8_t* gf16_64k = (model.is_direct && model.f.bits == 16u && ws.ov2_arena_bytes >= 131072u)
+                            ? ws.ov2_arena
+                            : nullptr;
+    model.compute_grs_syndromes(y_col, syn_slot0, S_out, gf16_64k);
+
+    // Zero-alloc staging of `erased_alphas[0..s-1]` and `more_slots[0..e_max-1]`
+    // (stack for GF8 R<=256; fft.buf[2..4] for GF16/GF32 — strictly disjoint from fft.buf[0..1]!).
+    std::array<uint32_t, 256> ea_stack{};
+    std::array<uint32_t, 256> ms_stack{};
+    uint32_t* erased_alphas = nullptr;
+    uint32_t* more_slots = nullptr;
+    if (model.f.bits == 8u) {
+        erased_alphas = ea_stack.data();
+        more_slots = ms_stack.data();
+    } else if (model.f.bits == 16u) {
+        erased_alphas = reinterpret_cast<uint32_t*>(fft.buf[2]);  // buf[2..3]: 4*fft_sz >= 4*R >= 4*s
+        more_slots = reinterpret_cast<uint32_t*>(fft.buf[4]);     // buf[4]: 2*fft_sz >= 4*(R/2) >= 4*e_max
+    } else {
+        erased_alphas = reinterpret_cast<uint32_t*>(fft.buf[2]);  // buf[2]: 4*fft_sz >= 4*R >= 4*s
+        more_slots = reinterpret_cast<uint32_t*>(fft.buf[3]);     // buf[3]: 4*fft_sz >= 4*e_max
+    }
+    for (uint32_t i = 0u; i < s_D; ++i) erased_alphas[i] = model.alpha_of(erased_d[i]);
+    for (uint32_t i = 0u; i < s_P; ++i) erased_alphas[s_D + i] = model.alpha_of(model.K + erased_p[i]);
+
+    PolySpan tlam{};
+    if (!solve_key_equation(arena, fft, S_out, R, erased_alphas, s, tlam)) {
+        return false;
+    }
+    uint32_t more_cnt = 0u;
+    if (!model.locate_roots(arena, fft, tlam, erased_d, s_D, erased_p, s_P,
+                            more_slots, e_max, more_cnt)) {
+        return false;
+    }
+    return union_sorted_errors(cand_err, e_cnt, more_slots, more_cnt, e_max, out_grew);
+}
+
+// Dispatch Verify-Only across Path A / Path B / Path C for one dirty tile.
+size_t verify_only_tile_dispatch(const IErasureCodec* codec,
+                                 const ShardECModel& model,
+                                 const ShardECKernelTable& kt,
+                                 const ShardECWorkView& ws,
+                                 const SupportState& sup,
+                                 const uint8_t* syn_buf,
+                                 size_t row_stride,
+                                 size_t row_rel_off,
+                                 size_t slen,
+                                 PinnedThreadPool* pool) noexcept {
+    if (!sup.use_path_bc) {
+        return path_a_verify_only_tile(model, kt, ws, sup, syn_buf, row_stride, row_rel_off, slen, pool);
+    }
+    if (model.desc.is_highrate) {
+        return path_b_hr_verify_only_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, slen, pool);
+    }
+    return path_c_lr_verify_only_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, slen, pool);
+}
+
+// Dispatch Infallible Direct-Emit Commit across Path A / Path B / Path C for one dirty tile.
+void commit_tile_dispatch(const IErasureCodec* codec,
+                          const ShardECModel& model,
+                          const ShardECKernelTable& kt,
+                          const ShardECWorkView& ws,
+                          const SupportState& sup,
+                          const uint8_t* syn_buf,
+                          size_t row_stride,
+                          size_t row_rel_off,
+                          size_t abs_off,
+                          size_t slen,
+                          void* const* orig_shards,
+                          void* const* par_shards,
+                          void* const* rec_orig,
+                          void* const* rec_par,
+                          bool correct_all,
+                          PinnedThreadPool* pool) noexcept {
+    if (!sup.use_path_bc) {
+        path_a_commit_tile(model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
+                           orig_shards, par_shards, rec_orig, rec_par, correct_all);
+    } else if (model.desc.is_highrate) {
+        path_b_hr_commit_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
+                              orig_shards, par_shards, rec_orig, rec_par, correct_all, pool);
+    } else {
+        path_c_lr_commit_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
+                              orig_shards, par_shards, rec_orig, rec_par, correct_all, pool);
+    }
+}
+
+// Extract single-lane column `Syn_tile[:, local_lane]` into `out_col[0..R-1]` (using wire layout!).
+void extract_syn_column_lane(const ShardECModel& model,
+                             const uint8_t* syn_buf,
+                             size_t row_stride,
+                             size_t row_rel_off,
+                             size_t slen,
+                             size_t local_lane,
+                             uint8_t* out_col) noexcept {
+    for (uint32_t r = 0u; r < model.R; ++r) {
+        const uint8_t* row = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off;
+        const uint32_t v = extract_wire_lane(model.desc, row, slen, local_lane);
+        model.f.store_sym(out_col, r, v);
+    }
+}
+
+// Helper: verify exact scaling relation `syn1 == coef * syn0` across `[0..slen)` using SIMD kernel!
+bool verify_scaled_pair(const ShardECModel& model,
+                        const ShardECKernelTable& kt,
+                        const uint8_t* syn0,
+                        const uint8_t* syn1,
+                        size_t slen,
+                        uint32_t coef) noexcept {
+    alignas(64) uint8_t tmp[4096];
+    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
+    size_t pos = 0u;
+    while (pos < slen) {
+        const size_t take = std::min<size_t>(chunk_cap, slen - pos);
+        dispatch_scale_row(model, kt, tmp, syn0 + pos, take, coef, false);
+        if (kt.xor_cmp_or_reduce(tmp, syn1 + pos, take) != 0u) return false;
+        pos += take;
+    }
+    return true;
+}
+
+inline void write_report_success(CheetahErrorReport* rep,
+                                 const uint32_t* err_sorted,
+                                 uint32_t num_errors,
+                                 uint32_t num_erasures) noexcept {
+    if (!rep) return;
+    rep->num_errors = num_errors;
+    rep->num_erasures = num_erasures;
+    rep->flags_out = (num_errors > rep->max_locations) ? CHEETAH_REPORT_TRUNCATED : 0u;
+    const uint32_t w = std::min<uint32_t>(num_errors, rep->max_locations);
+    if (w > 0u && rep->error_indices != nullptr) {
+        std::memcpy(rep->error_indices, err_sorted, static_cast<size_t>(w) * sizeof(uint32_t));
+    }
+}
+
+inline void write_report_failure(CheetahErrorReport* rep, uint32_t num_erasures) noexcept {
+    if (!rep) return;
+    rep->num_errors = 0u;
+    rep->num_erasures = num_erasures;
+    rep->flags_out = 0u;
+}
+
+inline CheetahResult map_internal_codec_status(CodecStatus st) noexcept {
+    switch (st) {
+        case CodecStatus::Ok:                return CHEETAH_SUCCESS;
+        case CodecStatus::InvalidArguments:  return CHEETAH_INVALID_ARGUMENT;
+        case CodecStatus::TooManyErasures:   return CHEETAH_NEED_MORE_DATA;
+        case CodecStatus::UnalignedBuffer:   return CHEETAH_BAD_ALIGNMENT;
+        case CodecStatus::WorkspaceTooSmall: return CHEETAH_WORKSPACE_TOO_SMALL;
+        case CodecStatus::UnsupportedConfig: return CHEETAH_UNSUPPORTED;
+        case CodecStatus::InternalError:     return CHEETAH_INTERNAL_ERROR;
+    }
+    return CHEETAH_INTERNAL_ERROR;
+}
+
+inline bool is_valid_buffer_size(size_t S) noexcept {
+    return S > 0u && S <= (std::numeric_limits<size_t>::max() / 4u) && (S & size_t{63u}) == 0u;
+}
+
+inline bool is_fafft_engine(CheetahEngine eng) noexcept {
+    return eng == CHEETAH_ENGINE_FAFFT ||
+           eng == CHEETAH_ENGINE_FAFFT_DIRECT ||
+           eng == CHEETAH_ENGINE_FAFFT_DEG4;
+}
+
+// Compute next TilePartition slice `(abs_off, slen)` iteratively (zero array allocation!).
+inline size_t next_partition_slice(const TilePartition& part, size_t S, size_t off) noexcept {
+    const size_t rem = S - off;
+    if (rem <= part.exec_tile_bytes) return rem;
+    return (part.exec_tile_bytes / part.pkt_bytes) * part.pkt_bytes;
+}
+
+}  // namespace
+
+// ============================================================================
+// Exported Internal Entry Points (Called From src/cheetah.cpp)
+// ============================================================================
+
+bool layout_verify_workspace(const IErasureCodec* codec,
+                             uint32_t K,
+                             uint32_t R,
+                             size_t buffer_bytes,
+                             size_t& out_bytes) noexcept {
+    out_bytes = 0u;
+    if (!codec || K == 0u || R == 0u) return false;
+    if (!is_valid_buffer_size(buffer_bytes)) return false;
+    const ShardECWireDescriptor desc = codec->describe_shard_ec();
+    if (!desc.supports_verify) return false;
+    const size_t req = codec->verify_workspace_bytes(buffer_bytes);
+    if (req == kWorkspaceOverflow) return false;
+    out_bytes = req;
+    return true;
+}
+
+bool layout_correct_workspace(const IErasureCodec* codec,
+                              uint32_t K,
+                              uint32_t R,
+                              size_t buffer_bytes,
+                              size_t& out_bytes) noexcept {
+    out_bytes = 0u;
+    if (!codec || K == 0u || R == 0u) return false;
+    if (!is_valid_buffer_size(buffer_bytes)) return false;
+    const ShardECWireDescriptor desc = codec->describe_shard_ec();
+    if (!desc.supports_correct || desc.is_midrate_full || desc.has_gl8_conj || !desc.use_standard_cantor) {
+        return false;
+    }
+    ShardECWorkView view{};
+    if (!build_shard_ec_layout(codec, desc, buffer_bytes, nullptr, 0u, view)) return false;
+    out_bytes = view.total_bytes;
+    return true;
+}
+
+CheetahResult execute_plan_verify(const IErasureCodec* codec,
+                                  uint32_t K,
+                                  uint32_t R,
+                                  CheetahEngine /*resolved_engine*/,
+                                  CheetahCpuIsa /*resolved_isa*/,
+                                  size_t buffer_bytes,
+                                  const void* const* original_data,
+                                  const void* const* recovery_data,
+                                  void* workspace,
+                                  size_t workspace_bytes,
+                                  PinnedThreadPool* pool) noexcept {
+    // Step 2: Buffer size check (BEFORE R == 0!)
+    if (!is_valid_buffer_size(buffer_bytes)) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    // Step 5: R == 0 & engine support check (BEFORE shard/workspace checks!)
+    if (R == 0u || !codec) {
+        return CHEETAH_UNSUPPORTED;
+    }
+    const ShardECWireDescriptor desc = codec->describe_shard_ec();
+    if (!desc.supports_verify) {
+        return CHEETAH_UNSUPPORTED;
+    }
+    // Step 6: Shard pointer & 64B alignment preflight (intact-stripe API: every shard non-NULL!)
+    if (!original_data || !recovery_data) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    for (uint32_t j = 0u; j < K; ++j) {
+        if (!original_data[j]) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_aligned64(original_data[j])) return CHEETAH_BAD_ALIGNMENT;
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (!recovery_data[r]) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_aligned64(recovery_data[r])) return CHEETAH_BAD_ALIGNMENT;
+    }
+    // Step 7: Workspace check (accepts (NULL, 0) for valid 0-byte XOR-only codecs!)
+    size_t req_ws = 0u;
+    if (!layout_verify_workspace(codec, K, R, buffer_bytes, req_ws)) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    if (req_ws > 0u && !workspace) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    if (workspace != nullptr && !is_aligned64(workspace)) {
+        return CHEETAH_BAD_ALIGNMENT;
+    }
+    if (workspace_bytes < req_ws) {
+        return CHEETAH_WORKSPACE_TOO_SMALL;
+    }
+
+    NonOwningWs ws_view(static_cast<uint8_t*>(workspace), workspace_bytes);
+    bool match = false;
+    const CodecStatus st = codec->verify_fused(original_data, recovery_data, buffer_bytes,
+                                               ws_view.ws, match, pool);
+    if (st != CodecStatus::Ok) {
+        return map_internal_codec_status(st);
+    }
+    return match ? CHEETAH_SUCCESS : CHEETAH_DATA_CORRUPTED;
+}
+
+CheetahResult execute_plan_correct(const IErasureCodec* codec,
+                                   uint32_t K,
+                                   uint32_t R,
+                                   CheetahEngine resolved_engine,
+                                   CheetahCpuIsa resolved_isa,
+                                   size_t buffer_bytes,
+                                   void* const* original_data,
+                                   void* const* recovery_data,
+                                   void* const* recovered_original,
+                                   void* const* recovered_recovery,
+                                   uint32_t correct_flags,
+                                   CheetahErrorReport* out_report,
+                                   void* workspace,
+                                   size_t workspace_bytes,
+                                   PinnedThreadPool* pool) noexcept {
+    // --- Strict 7-Step Validation Precedence (docs/shard_ec_design.md §6.2) ---
+    // Step 2: Buffer size check (BEFORE R == 0 / FAFFT* checks; NEVER touches out_report!)
+    if (!is_valid_buffer_size(buffer_bytes)) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    // Step 3: Flags validation
+    if ((correct_flags & ~uint32_t{3u}) != 0u) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
+    const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
+
+    // Step 4: Report validation (24B ILP32 / 32B LP64; NEVER touches out_report!)
+    if (out_report != nullptr) {
+        if (out_report->struct_size != static_cast<uint32_t>(sizeof(CheetahErrorReport))) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (out_report->max_locations > 0u && out_report->error_indices == nullptr) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+    }
+
+    // Step 5: Engine & R == 0 support check (BEFORE workspace checks!)
+    if (is_fafft_engine(resolved_engine)) {
+        return CHEETAH_UNSUPPORTED;
+    }
+    if (R == 0u) {
+        if (!original_data) return CHEETAH_INVALID_ARGUMENT;
+        uint32_t s_D0 = 0u;
+        for (uint32_t j = 0u; j < K; ++j) {
+            if (original_data[j] == nullptr) {
+                ++s_D0;
+            } else if (!is_aligned64(original_data[j])) {
+                return CHEETAH_BAD_ALIGNMENT;
+            }
+        }
+        if (s_D0 > 0u) {
+            write_report_failure(out_report, s_D0);
+            return CHEETAH_NEED_MORE_DATA;
+        }
+        return CHEETAH_UNSUPPORTED;
+    }
+    if (!codec) {
+        return CHEETAH_UNSUPPORTED;
+    }
+    const ShardECWireDescriptor desc = codec->describe_shard_ec();
+    if (!desc.supports_correct || desc.is_midrate_full || desc.has_gl8_conj || !desc.use_standard_cantor) {
+        return CHEETAH_UNSUPPORTED;
+    }
+
+    // Step 6: Shard pointer, 64B alignment, erasure count & writable destination preflight!
+    if (!original_data || !recovery_data) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    uint32_t s_D = 0u;
+    uint32_t s_P = 0u;
+    for (uint32_t j = 0u; j < K; ++j) {
+        if (original_data[j] == nullptr) {
+            ++s_D;
+        } else if (!is_aligned64(original_data[j])) {
+            return CHEETAH_BAD_ALIGNMENT;
+        }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (recovery_data[r] == nullptr) {
+            ++s_P;
+        } else if (!is_aligned64(recovery_data[r])) {
+            return CHEETAH_BAD_ALIGNMENT;
+        }
+    }
+    const uint32_t s = s_D + s_P;
+    if (s > R) {
+        write_report_failure(out_report, s);
+        return CHEETAH_NEED_MORE_DATA;
+    }
+    if (!locate_only) {
+        if (s_D > 0u) {
+            if (!recovered_original) return CHEETAH_INVALID_ARGUMENT;
+            for (uint32_t j = 0u; j < K; ++j) {
+                if (original_data[j] == nullptr) {
+                    if (!recovered_original[j]) return CHEETAH_INVALID_ARGUMENT;
+                    if (!is_aligned64(recovered_original[j])) return CHEETAH_BAD_ALIGNMENT;
+                }
+            }
+        }
+        if (correct_all && s_P > 0u) {
+            if (!recovered_recovery) return CHEETAH_INVALID_ARGUMENT;
+            for (uint32_t r = 0u; r < R; ++r) {
+                if (recovery_data[r] == nullptr) {
+                    if (!recovered_recovery[r]) return CHEETAH_INVALID_ARGUMENT;
+                    if (!is_aligned64(recovered_recovery[r])) return CHEETAH_BAD_ALIGNMENT;
+                }
+            }
+        }
+    }
+
+    // Step 7: Unified CheckedWorkspaceLayout sizing + carving!
+    ShardECWorkView size_view{};
+    if (!build_shard_ec_layout(codec, desc, buffer_bytes, nullptr, 0u, size_view)) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    if (!workspace) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    if (!is_aligned64(workspace)) {
+        return CHEETAH_BAD_ALIGNMENT;
+    }
+    if (workspace_bytes < size_view.total_bytes) {
+        return CHEETAH_WORKSPACE_TOO_SMALL;
+    }
+
+    ShardECWorkView ws{};
+    if (!build_shard_ec_layout(codec, desc, buffer_bytes,
+                               static_cast<uint8_t*>(workspace), workspace_bytes, ws)) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+
+    ShardECModel model{};
+    model.init(desc);
+    const ShardECKernelTable& kt = get_shard_ec_kernels(static_cast<uint32_t>(resolved_isa));
+    const TilePartition& part = ws.part;
+    const uint32_t e_max = (R - s) >> 1u;
+
+    // Populate sorted erased_d[0..s_D) and erased_p[0..s_P) in Region A `support_slot0`!
+    uint32_t* erased_d = ws.support_slot0;
+    uint32_t* erased_p = ws.support_slot0 + s_D;
+    {
+        uint32_t di = 0u, pi = 0u;
+        for (uint32_t j = 0u; j < K; ++j) {
+            if (original_data[j] == nullptr) erased_d[di++] = j;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (recovery_data[r] == nullptr) erased_p[pi++] = r;
+        }
+    }
+    std::memset(ws.dirty_tile_bits, 0, (part.bitmap_bits + 7u) / 8u);
+
+    const void* const* orig_c = static_cast<const void* const*>(original_data);
+    const void* const* par_c = static_cast<const void* const*>(recovery_data);
+
+    // ========================================================================
+    // MODE 2: Bounded-Workspace Packet-Tiled Policy (S > b_tile_cap(R))
+    // ========================================================================
+    if (!part.is_mode1) {
+        const size_t syn_stride = part.b_tile;
+        bool any_dirty = false;
+
+        // --- Mode 2 Native Bounded RAID-5 (R == 1) ---
+        if (R == 1u) {
+            size_t t_idx = 0u;
+            for (size_t off = 0u; off < buffer_bytes;) {
+                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+                CodecStatus st = CodecStatus::Ok;
+                const bool nz = compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
+                                                  syn_stride, 0u, off, slen, pool, st);
+                if (st != CodecStatus::Ok) return map_internal_codec_status(st);
+                if (nz) {
+                    if (s == 0u) {
+                        write_report_failure(out_report, s);
+                        return CHEETAH_UNCORRECTABLE;
+                    }
+                    set_dirty_bit(ws.dirty_tile_bits, t_idx);
+                    any_dirty = true;
+                }
+                off += slen;
+                ++t_idx;
+            }
+            if (locate_only) {
+                write_report_success(out_report, nullptr, 0u, s);
+                return CHEETAH_SUCCESS;
+            }
+            if (!any_dirty) {
+                zero_erased_slice(recovered_original, recovered_recovery,
+                                  erased_d, s_D, erased_p, s_P, correct_all, false, 0u, buffer_bytes);
+                write_report_success(out_report, nullptr, 0u, s);
+                return CHEETAH_SUCCESS;
+            }
+            t_idx = 0u;
+            for (size_t off = 0u; off < buffer_bytes;) {
+                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+                if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
+                    zero_erased_slice(recovered_original, recovered_recovery,
+                                      erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
+                } else {
+                    CodecStatus st = CodecStatus::Ok;
+                    (void)compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
+                                            syn_stride, 0u, off, slen, pool, st);
+                    if (st != CodecStatus::Ok) return map_internal_codec_status(st);
+                    if (s_D > 0u) {
+                        std::memcpy(static_cast<uint8_t*>(recovered_original[erased_d[0]]) + off,
+                                    ws.syn_buf, slen);
+                    } else if (correct_all && s_P > 0u) {
+                        std::memcpy(static_cast<uint8_t*>(recovered_recovery[erased_p[0]]) + off,
+                                    ws.syn_buf, slen);
+                    }
+                }
+                off += slen;
+                ++t_idx;
+            }
+            write_report_success(out_report, nullptr, 0u, s);
+            return CHEETAH_SUCCESS;
+        }
+
+        // --- Mode 2 Native Bounded O(1) RAID-6 (DirectGF8 R == 2) & DirectGF16 R == 2 when s == 0 ---
+        if (model.is_direct && R == 2u && s == 0u && (desc.is_raid6 || model.f.bits == 16u)) {
+            bool has_cand = false;
+            uint32_t cand_slot = 0u;
+            uint32_t coef_r1 = 0u;
+
+            size_t t_idx = 0u;
+            for (size_t off = 0u; off < buffer_bytes;) {
+                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+                CodecStatus st = CodecStatus::Ok;
+                const bool nz = compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
+                                                  syn_stride, 0u, off, slen, pool, st);
+                if (st != CodecStatus::Ok) return map_internal_codec_status(st);
+                if (nz) {
+                    set_dirty_bit(ws.dirty_tile_bits, t_idx);
+                    any_dirty = true;
+                    const uint8_t* syn0 = ws.syn_buf;
+                    const uint8_t* syn1 = ws.syn_buf + syn_stride;
+                    if (!has_cand) {
+                        const size_t e0 = dispatch_first_nonzero_lane(model, kt, syn0, slen);
+                        const size_t e1 = dispatch_first_nonzero_lane(model, kt, syn1, slen);
+                        if (e0 != kNoBadLane && e1 == kNoBadLane) {
+                            has_cand = true;
+                            cand_slot = K;
+                        } else if (e0 == kNoBadLane && e1 != kNoBadLane) {
+                            has_cand = true;
+                            cand_slot = K + 1u;
+                        } else {
+                            const uint32_t v0 = extract_wire_lane(desc, syn0, slen, e0);
+                            const uint32_t v1 = extract_wire_lane(desc, syn1, slen, e0);
+                            if (v1 == 0u) {
+                                write_report_failure(out_report, s);
+                                return CHEETAH_UNCORRECTABLE;
+                            }
+                            if (desc.is_raid6) {
+                                const uint8_t ratio = gf256_mul(static_cast<uint8_t>(v1),
+                                                                gf256_inv(static_cast<uint8_t>(v0)));
+                                const uint32_t j_star = kGF8Tbl.log_g3[ratio];
+                                if (j_star >= K) {
+                                    write_report_failure(out_report, s);
+                                    return CHEETAH_UNCORRECTABLE;
+                                }
+                                has_cand = true;
+                                cand_slot = j_star;
+                                coef_r1 = desc.raid6_q_coefs_8 ? desc.raid6_q_coefs_8[j_star]
+                                                               : kGF8Tbl.exp_g3[j_star];
+                            } else {
+                                const uint32_t rho = model.f.div(v1, v0);
+                                const uint32_t t_val = 1u ^ model.f.mul(model.f.div(K, K + 1u), rho);
+                                if (t_val == 0u) {
+                                    write_report_failure(out_report, s);
+                                    return CHEETAH_UNCORRECTABLE;
+                                }
+                                const uint32_t j_star = (K + 1u) ^ model.f.div(K ^ (K + 1u), t_val);
+                                if (j_star >= K) {
+                                    write_report_failure(out_report, s);
+                                    return CHEETAH_UNCORRECTABLE;
+                                }
+                                has_cand = true;
+                                cand_slot = j_star;
+                                coef_r1 = model.g_entry(1u, j_star);
+                            }
+                        }
+                    }
+                    bool tile_ok = false;
+                    if (cand_slot == K) {
+                        tile_ok = (kt.or_reduce(syn1, slen) == 0u);
+                    } else if (cand_slot == K + 1u) {
+                        tile_ok = (kt.or_reduce(syn0, slen) == 0u);
+                    } else {
+                        tile_ok = verify_scaled_pair(model, kt, syn0, syn1, slen, coef_r1);
+                    }
+                    if (!tile_ok) {
+                        write_report_failure(out_report, s);
+                        return CHEETAH_UNCORRECTABLE;
+                    }
+                }
+                off += slen;
+                ++t_idx;
+            }
+            if (!has_cand) {
+                write_report_success(out_report, nullptr, 0u, s);
+                return CHEETAH_SUCCESS;
+            }
+            if (locate_only) {
+                write_report_success(out_report, &cand_slot, 1u, s);
+                return CHEETAH_SUCCESS;
+            }
+            t_idx = 0u;
+            for (size_t off = 0u; off < buffer_bytes;) {
+                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+                if (is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
+                    CodecStatus st = CodecStatus::Ok;
+                    (void)compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
+                                            syn_stride, 0u, off, slen, pool, st);
+                    if (st != CodecStatus::Ok) return map_internal_codec_status(st);
+                    if (cand_slot == K) {
+                        if (correct_all) {
+                            kt.mem_xor(static_cast<uint8_t*>(recovery_data[0]) + off, ws.syn_buf, slen);
+                        }
+                    } else if (cand_slot == K + 1u) {
+                        if (correct_all) {
+                            kt.mem_xor(static_cast<uint8_t*>(recovery_data[1]) + off,
+                                       ws.syn_buf + syn_stride, slen);
+                        }
+                    } else {
+                        kt.mem_xor(static_cast<uint8_t*>(original_data[cand_slot]) + off,
+                                   ws.syn_buf, slen);
+                    }
+                }
+                off += slen;
+                ++t_idx;
+            }
+            write_report_success(out_report, &cand_slot, 1u, s);
+            return CHEETAH_SUCCESS;
+        }
+
+        // --- Mode 2 General Unified 2-Phase Bounded-Tiled Driver ---
+        uint32_t* cand_err = ws.support_slot1;
+        uint32_t  e_cnt = 0u;
+        bool      support_initialized = false;  // Explicit flag (Astra [P1-2]!): NEVER re-project erasure-only!
+        bool      tables_dirty = true;
+        SupportState sup{};
+
+        auto ensure_tables = [&]() noexcept -> bool {
+            if (!tables_dirty && sup.valid) return true;
+            tables_dirty = false;
+            return prepare_support_tables(model, ws, erased_d, s_D, erased_p, s_P, cand_err, e_cnt, sup);
+        };
+
+        // Pass 1: Certify EVERY tile privately in bounded R * B_tile scratch & union global support!
+        size_t t_idx = 0u;
+        for (size_t off = 0u; off < buffer_bytes;) {
+            const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            CodecStatus st = CodecStatus::Ok;
+            const bool nz = compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
+                                              syn_stride, 0u, off, slen, pool, st);
+            if (st != CodecStatus::Ok) return map_internal_codec_status(st);
+            if (!nz) {
+                off += slen;
+                ++t_idx;
+                continue;
+            }
+            set_dirty_bit(ws.dirty_tile_bits, t_idx);
+            any_dirty = true;
+            bool tile_projected = false;
+
+            if (!support_initialized) {
+                support_initialized = true;
+                if (s < R && !(model.is_direct && desc.is_raid6)) {
+                    tile_projected = true;
+                    std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
+                    project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, 0u, off, slen,
+                                                 ws.p0, ws.proj_cols, pool);
+                    for (uint32_t p = 0u; p < ws.p0; ++p) {
+                        const uint8_t* yp = ws.proj_cols + static_cast<size_t>(p) * R * model.f.sym_bytes;
+                        bool grew = false;
+                        if (!solve_and_union_column(model, ws, yp, erased_d, s_D, erased_p, s_P,
+                                                    cand_err, e_cnt, e_max, grew)) {
+                            write_report_failure(out_report, s);
+                            return CHEETAH_UNCORRECTABLE;
+                        }
+                        if (grew) tables_dirty = true;
+                    }
+                }
+            }
+
+            // Verify-Only on this tile with batch-projection + deterministic bad_lane retry!
+            bool tile_verified = false;
+            const uint32_t max_retries = e_max + 3u;
+            for (uint32_t retry = 0u; retry < max_retries; ++retry) {
+                if (!ensure_tables()) {
+                    write_report_failure(out_report, s);
+                    return CHEETAH_UNCORRECTABLE;
+                }
+                const size_t bad_lane = verify_only_tile_dispatch(
+                    codec, model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, slen, pool);
+                if (bad_lane == kNoBadLane) {
+                    tile_verified = true;
+                    break;
+                }
+                if (e_cnt >= e_max || (model.is_direct && desc.is_raid6)) {
+                    write_report_failure(out_report, s);
+                    return CHEETAH_UNCORRECTABLE;
+                }
+                if (!tile_projected) {
+                    tile_projected = true;
+                    bool batch_grew = false;
+                    std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
+                    project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, 0u, off, slen,
+                                                 ws.p0, ws.proj_cols, pool);
+                    for (uint32_t p = 0u; p < ws.p0; ++p) {
+                        const uint8_t* yp = ws.proj_cols + static_cast<size_t>(p) * R * model.f.sym_bytes;
+                        bool grew = false;
+                        if (!solve_and_union_column(model, ws, yp, erased_d, s_D, erased_p, s_P,
+                                                    cand_err, e_cnt, e_max, grew)) {
+                            write_report_failure(out_report, s);
+                            return CHEETAH_UNCORRECTABLE;
+                        }
+                        if (grew) {
+                            batch_grew = true;
+                            tables_dirty = true;
+                        }
+                    }
+                    if (batch_grew) continue;
+                }
+                // Deterministic single-lane column solve against preserved `ws.syn_buf`!
+                uint8_t* det_col = ws.proj_cols;  // Reuse proj_cols[0] safely!
+                extract_syn_column_lane(model, ws.syn_buf, syn_stride, 0u, slen, bad_lane, det_col);
+                bool grew = false;
+                if (!solve_and_union_column(model, ws, det_col, erased_d, s_D, erased_p, s_P,
+                                            cand_err, e_cnt, e_max, grew) || !grew) {
+                    write_report_failure(out_report, s);
+                    return CHEETAH_UNCORRECTABLE;
+                }
+                tables_dirty = true;
+            }
+            if (!tile_verified) {
+                write_report_failure(out_report, s);
+                return CHEETAH_UNCORRECTABLE;
+            }
+
+            off += slen;
+            ++t_idx;
+        }
+
+        if (locate_only) {
+            write_report_success(out_report, cand_err, e_cnt, s);
+            return CHEETAH_SUCCESS;
+        }
+        if (!any_dirty) {
+            zero_erased_slice(recovered_original, recovered_recovery,
+                              erased_d, s_D, erased_p, s_P, correct_all, false, 0u, buffer_bytes);
+            write_report_success(out_report, cand_err, e_cnt, s);
+            return CHEETAH_SUCCESS;
+        }
+
+        // Pass 2: Infallible Direct-Emit Commit (dirty tiles replayed only; clean tiles zero-filled with 0 reads!)
+        if (!ensure_tables()) {
+            write_report_failure(out_report, s);
+            return CHEETAH_UNCORRECTABLE;
+        }
+        t_idx = 0u;
+        for (size_t off = 0u; off < buffer_bytes;) {
+            const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
+                zero_erased_slice(recovered_original, recovered_recovery,
+                                  erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
+            } else {
+                CodecStatus st = CodecStatus::Ok;
+                (void)compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
+                                        syn_stride, 0u, off, slen, pool, st);
+                if (st != CodecStatus::Ok) return map_internal_codec_status(st);
+                commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, off, slen,
+                                     original_data, recovery_data, recovered_original, recovered_recovery,
+                                     correct_all, pool);
+            }
+            off += slen;
+            ++t_idx;
+        }
+        write_report_success(out_report, cand_err, e_cnt, s);
+        return CHEETAH_SUCCESS;
+    }
+
+    // ========================================================================
+    // MODE 1: Full-Syn 1-Pass Tile-Sliced Policy (S <= b_tile_cap(R))
+    // ========================================================================
+    const size_t syn_stride = buffer_bytes;  // Full S bytes per row in Region A.syn_buf!
+    std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
+    bool any_nz = false;
+
+    {
+        size_t t_idx = 0u;
+        for (size_t off = 0u; off < buffer_bytes;) {
+            const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            CodecStatus st = CodecStatus::Ok;
+            const bool nz = compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
+                                              syn_stride, off, off, slen, pool, st);
+            if (st != CodecStatus::Ok) return map_internal_codec_status(st);
+            if (nz) {
+                any_nz = true;
+                set_dirty_bit(ws.dirty_tile_bits, t_idx);
+                if (R >= 2u && s < R && !(model.is_direct && desc.is_raid6)) {
+                    project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, off, off, slen,
+                                                 ws.p0, ws.proj_cols, pool);
+                }
+            }
+            off += slen;
+            ++t_idx;
+        }
+    }
+
+    // Clean Happy Path (1 single pass, 0 DRAM re-reads!)
+    if (!any_nz) {
+        zero_erased_slice(recovered_original, recovered_recovery,
+                          erased_d, s_D, erased_p, s_P, correct_all, locate_only, 0u, buffer_bytes);
+        write_report_success(out_report, nullptr, 0u, s);
+        return CHEETAH_SUCCESS;
+    }
+
+    // --- Mode 1 Fastpath 1: RAID-5 (R == 1) ---
+    if (R == 1u) {
+        if (s == 0u) {
+            write_report_failure(out_report, s);
+            return CHEETAH_UNCORRECTABLE;
+        }
+        if (!locate_only) {
+            if (s_D > 0u) {
+                std::memcpy(recovered_original[erased_d[0]], ws.syn_buf, buffer_bytes);
+            } else if (correct_all && s_P > 0u) {
+                std::memcpy(recovered_recovery[erased_p[0]], ws.syn_buf, buffer_bytes);
+            }
+        }
+        write_report_success(out_report, nullptr, 0u, s);
+        return CHEETAH_SUCCESS;
+    }
+
+    // --- Mode 1 Fastpath 2: DirectGF8 RAID-6 & DirectGF16 R == 2 when s == 0 ---
+    if (model.is_direct && R == 2u && s == 0u && (desc.is_raid6 || model.f.bits == 16u)) {
+        const uint8_t* syn0 = ws.syn_buf;
+        const uint8_t* syn1 = ws.syn_buf + syn_stride;
+        const size_t e0 = dispatch_first_nonzero_lane(model, kt, syn0, buffer_bytes);
+        const size_t e1 = dispatch_first_nonzero_lane(model, kt, syn1, buffer_bytes);
+
+        if (e0 != kNoBadLane && e1 == kNoBadLane) {
+            const uint32_t err_idx = K;
+            if (!locate_only && correct_all) {
+                kt.mem_xor(static_cast<uint8_t*>(recovery_data[0]), syn0, buffer_bytes);
+            }
+            write_report_success(out_report, &err_idx, 1u, s);
+            return CHEETAH_SUCCESS;
+        }
+        if (e0 == kNoBadLane && e1 != kNoBadLane) {
+            const uint32_t err_idx = K + 1u;
+            if (!locate_only && correct_all) {
+                kt.mem_xor(static_cast<uint8_t*>(recovery_data[1]), syn1, buffer_bytes);
+            }
+            write_report_success(out_report, &err_idx, 1u, s);
+            return CHEETAH_SUCCESS;
+        }
+        const uint32_t v0 = extract_wire_lane(desc, syn0, buffer_bytes, e0);
+        const uint32_t v1 = extract_wire_lane(desc, syn1, buffer_bytes, e0);
+        if (v1 == 0u) {
+            write_report_failure(out_report, s);
+            return CHEETAH_UNCORRECTABLE;
+        }
+        uint32_t j_star = 0u;
+        uint32_t coef = 0u;
+        if (desc.is_raid6) {
+            const uint8_t ratio = gf256_mul(static_cast<uint8_t>(v1),
+                                            gf256_inv(static_cast<uint8_t>(v0)));
+            j_star = kGF8Tbl.log_g3[ratio];
+            if (j_star >= K) {
+                write_report_failure(out_report, s);
+                return CHEETAH_UNCORRECTABLE;
+            }
+            coef = desc.raid6_q_coefs_8 ? desc.raid6_q_coefs_8[j_star] : kGF8Tbl.exp_g3[j_star];
+        } else {
+            const uint32_t rho = model.f.div(v1, v0);
+            const uint32_t t_val = 1u ^ model.f.mul(model.f.div(K, K + 1u), rho);
+            if (t_val == 0u) {
+                write_report_failure(out_report, s);
+                return CHEETAH_UNCORRECTABLE;
+            }
+            j_star = (K + 1u) ^ model.f.div(K ^ (K + 1u), t_val);
+            if (j_star >= K) {
+                write_report_failure(out_report, s);
+                return CHEETAH_UNCORRECTABLE;
+            }
+            coef = model.g_entry(1u, j_star);
+        }
+        if (!verify_scaled_pair(model, kt, syn0, syn1, buffer_bytes, coef)) {
+            write_report_failure(out_report, s);
+            return CHEETAH_UNCORRECTABLE;
+        }
+        if (!locate_only) {
+            kt.mem_xor(static_cast<uint8_t*>(original_data[j_star]), syn0, buffer_bytes);
+        }
+        write_report_success(out_report, &j_star, 1u, s);
+        return CHEETAH_SUCCESS;
+    }
+
+    // --- Mode 1 General Unified GRS Solver + 2-Phase Tiled Verify-Then-Commit ---
+    uint32_t* cand_err = ws.support_slot1;
+    uint32_t  e_cnt = 0u;
+
+    if (s < R && !(model.is_direct && desc.is_raid6)) {
+        for (uint32_t p = 0u; p < ws.p0; ++p) {
+            const uint8_t* yp = ws.proj_cols + static_cast<size_t>(p) * R * model.f.sym_bytes;
+            bool grew_unused = false;
+            if (!solve_and_union_column(model, ws, yp, erased_d, s_D, erased_p, s_P,
+                                        cand_err, e_cnt, e_max, grew_unused)) {
+                write_report_failure(out_report, s);
+                return CHEETAH_UNCORRECTABLE;
+            }
+        }
+    }
+
+    const uint32_t max_retries = e_max + 2u;
+    for (uint32_t retry = 0u; retry < max_retries; ++retry) {
+        SupportState sup{};
+        if (!prepare_support_tables(model, ws, erased_d, s_D, erased_p, s_P, cand_err, e_cnt, sup)) {
+            write_report_failure(out_report, s);
+            return CHEETAH_UNCORRECTABLE;
+        }
+
+        // Phase 2a: Verify-Only scan across ALL dirty tiles (0 caller mutations!)
+        bool   failed = false;
+        size_t fail_off = 0u;
+        size_t fail_slen = 0u;
+        size_t fail_lane = kNoBadLane;
+
+        size_t t_idx = 0u;
+        for (size_t off = 0u; off < buffer_bytes;) {
+            const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            if (is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
+                const size_t bl = verify_only_tile_dispatch(
+                    codec, model, kt, ws, sup, ws.syn_buf, syn_stride, off, slen, pool);
+                if (bl != kNoBadLane) {
+                    failed = true;
+                    fail_off = off;
+                    fail_slen = slen;
+                    fail_lane = bl;
+                    break;
+                }
+            }
+            off += slen;
+            ++t_idx;
+        }
+
+        if (!failed) {
+            if (locate_only) {
+                write_report_success(out_report, cand_err, e_cnt, s);
+                return CHEETAH_SUCCESS;
+            }
+            // Phase 2b: Infallible Direct-Emit Commit scan across ALL tiles!
+            t_idx = 0u;
+            for (size_t off = 0u; off < buffer_bytes;) {
+                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+                if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
+                    zero_erased_slice(recovered_original, recovered_recovery,
+                                      erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
+                } else {
+                    commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, off, off, slen,
+                                         original_data, recovery_data, recovered_original, recovered_recovery,
+                                         correct_all, pool);
+                }
+                off += slen;
+                ++t_idx;
+            }
+            write_report_success(out_report, cand_err, e_cnt, s);
+            return CHEETAH_SUCCESS;
+        }
+
+        // Residual != 0 at (fail_off, fail_lane): deterministic Las-Vegas fallback on preserved ws.syn_buf!
+        if (e_cnt >= e_max || (model.is_direct && desc.is_raid6)) {
+            write_report_failure(out_report, s);
+            return CHEETAH_UNCORRECTABLE;
+        }
+        uint8_t* det_col = ws.proj_cols;
+        extract_syn_column_lane(model, ws.syn_buf, syn_stride, fail_off, fail_slen, fail_lane, det_col);
+        bool grew = false;
+        if (!solve_and_union_column(model, ws, det_col, erased_d, s_D, erased_p, s_P,
+                                    cand_err, e_cnt, e_max, grew) || !grew) {
+            write_report_failure(out_report, s);
+            return CHEETAH_UNCORRECTABLE;
+        }
+    }
+
+    write_report_failure(out_report, s);
+    return CHEETAH_UNCORRECTABLE;
+}
+
+}  // namespace fafft::shard_ec

@@ -476,6 +476,125 @@ struct Avx2LutOps {
                                 _mm256_xor_si256(d1, _mm256_xor_si256(p0, p2)));
         }
     }
+
+    static CHEETAH_FORCE_INLINE uint8_t avx2_h_or_u8(__m256i v) noexcept {
+        __m128i x = _mm_or_si128(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        x = _mm_or_si128(x, _mm_srli_si128(x, 8));
+        uint64_t w = static_cast<uint64_t>(_mm_cvtsi128_si64(x));
+        w |= (w >> 32u);
+        w |= (w >> 16u);
+        w |= (w >> 8u);
+        return static_cast<uint8_t>(w & 0xFFu);
+    }
+
+    CHEETAH_NOINLINE static uint8_t or_reduce(const uint8_t* __restrict buf, size_t nbytes) noexcept {
+        __m256i a0 = _mm256_setzero_si256();
+        __m256i a1 = _mm256_setzero_si256();
+        size_t i = 0u;
+        for (; i + 128u <= nbytes; i += 128u) {
+            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + i));
+            const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + i + 32u));
+            const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + i + 64u));
+            const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + i + 96u));
+            a0 = _mm256_or_si256(a0, _mm256_or_si256(v0, v2));
+            a1 = _mm256_or_si256(a1, _mm256_or_si256(v1, v3));
+        }
+        for (; i + 32u <= nbytes; i += 32u) {
+            a0 = _mm256_or_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + i)));
+        }
+        uint8_t out = avx2_h_or_u8(_mm256_or_si256(a0, a1));
+        for (; i < nbytes; ++i) out = static_cast<uint8_t>(out | buf[i]);
+        return out;
+    }
+
+    CHEETAH_NOINLINE static uint8_t xor_and_or_reduce(uint8_t* __restrict dst,
+                                                      const uint8_t* __restrict src,
+                                                      size_t nbytes) noexcept {
+        if (src == nullptr) return or_reduce(dst, nbytes);
+        __m256i a0 = _mm256_setzero_si256();
+        __m256i a1 = _mm256_setzero_si256();
+        size_t i = 0u;
+        for (; i + 64u <= nbytes; i += 64u) {
+            const __m256i r0 = _mm256_xor_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+            const __m256i r1 = _mm256_xor_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i + 32u)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32u)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32u), r1);
+            a0 = _mm256_or_si256(a0, r0);
+            a1 = _mm256_or_si256(a1, r1);
+        }
+        for (; i + 32u <= nbytes; i += 32u) {
+            const __m256i r0 = _mm256_xor_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r0);
+            a0 = _mm256_or_si256(a0, r0);
+        }
+        uint8_t out = avx2_h_or_u8(_mm256_or_si256(a0, a1));
+        for (; i < nbytes; ++i) {
+            const uint8_t r = static_cast<uint8_t>(dst[i] ^ src[i]);
+            dst[i] = r;
+            out = static_cast<uint8_t>(out | r);
+        }
+        return out;
+    }
+
+    CHEETAH_NOINLINE static uint8_t xor_cmp_or_reduce(const uint8_t* __restrict a,
+                                                      const uint8_t* __restrict b,
+                                                      size_t nbytes) noexcept {
+        __m256i a0 = _mm256_setzero_si256();
+        __m256i a1 = _mm256_setzero_si256();
+        size_t i = 0u;
+        for (; i + 64u <= nbytes; i += 64u) {
+            const __m256i x0 = _mm256_xor_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+            const __m256i x1 = _mm256_xor_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 32u)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 32u)));
+            a0 = _mm256_or_si256(a0, x0);
+            a1 = _mm256_or_si256(a1, x1);
+        }
+        for (; i + 32u <= nbytes; i += 32u) {
+            a0 = _mm256_or_si256(a0, _mm256_xor_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i))));
+        }
+        uint8_t out = avx2_h_or_u8(_mm256_or_si256(a0, a1));
+        for (; i < nbytes; ++i) out = static_cast<uint8_t>(out | static_cast<uint8_t>(a[i] ^ b[i]));
+        return out;
+    }
+
+    CHEETAH_NOINLINE static void xor3_buf(uint8_t* __restrict dst,
+                                          const uint8_t* __restrict a,
+                                          const uint8_t* __restrict b,
+                                          size_t nbytes) noexcept {
+        size_t i = 0u;
+        for (; i + 128u <= nbytes; i += 128u) {
+            const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+            const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 32u));
+            const __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 64u));
+            const __m256i a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 96u));
+            const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+            const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 32u));
+            const __m256i b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 64u));
+            const __m256i b3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 96u));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(a0, b0));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32u), _mm256_xor_si256(a1, b1));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 64u), _mm256_xor_si256(a2, b2));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 96u), _mm256_xor_si256(a3, b3));
+        }
+        for (; i + 32u <= nbytes; i += 32u) {
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst + i),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i))));
+        }
+        for (; i < nbytes; ++i) dst[i] = static_cast<uint8_t>(a[i] ^ b[i]);
+    }
 };
 
 }  // namespace

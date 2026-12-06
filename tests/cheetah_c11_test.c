@@ -1,12 +1,482 @@
-/* Pure C11 API compilation and smoke test for include/cheetah.h. */
+/* Pure C11 API compilation and smoke test for include/cheetah.h (including v1.1 Shard-EC). */
 
 #include "cheetah.h"
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+_Static_assert(CHEETAH_VERSION_MAJOR == 1u, "CHEETAH_VERSION_MAJOR must be 1");
+_Static_assert(CHEETAH_VERSION_MINOR == 1u, "CHEETAH_VERSION_MINOR must be 1");
+_Static_assert(CHEETAH_HAS_SHARD_EC == 1u, "CHEETAH_HAS_SHARD_EC must be 1");
+_Static_assert(CHEETAH_DATA_CORRUPTED == -12, "CHEETAH_DATA_CORRUPTED must be -12");
+_Static_assert(CHEETAH_UNCORRECTABLE == -13, "CHEETAH_UNCORRECTABLE must be -13");
+_Static_assert(CHEETAH_CORRECT_DATA_ONLY == 0u, "CHEETAH_CORRECT_DATA_ONLY must be 0");
+_Static_assert(CHEETAH_CORRECT_ALL == 1u, "CHEETAH_CORRECT_ALL must be 1");
+_Static_assert(CHEETAH_CORRECT_LOCATE_ONLY == 2u, "CHEETAH_CORRECT_LOCATE_ONLY must be 2");
+_Static_assert(CHEETAH_REPORT_TRUNCATED == 1u, "CHEETAH_REPORT_TRUNCATED must be 1");
+_Static_assert(sizeof(CheetahErrorReport) == (sizeof(void*) == 4u ? 24u : 32u),
+               "CheetahErrorReport ABI size must be 24B on ILP32 or 32B on LP64/LLP64");
+
+#define C11_CHECK(cond)                                                              \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            fprintf(stderr, "C11 FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+            return 1;                                                                \
+        }                                                                            \
+    } while (0)
+
+static void fill_shard(uint8_t* dst, size_t len, uint32_t seed) {
+    uint32_t x = seed ^ 0x9E3779B9u;
+    for (size_t i = 0u; i < len; ++i) {
+        x ^= x << 13u;
+        x ^= x >> 17u;
+        x ^= x << 5u;
+        dst[i] = (uint8_t)(x & 0xFFu);
+    }
+}
+
+static CheetahErrorReport make_sentinel_report(uint32_t* indices, uint32_t max_locs) {
+    CheetahErrorReport rep;
+    rep.struct_size = (uint32_t)sizeof(CheetahErrorReport);
+    rep.max_locations = max_locs;
+    rep.error_indices = indices;
+    rep.num_errors = 0xCAFEBABEu;
+    rep.num_erasures = 0x12345678u;
+    rep.flags_out = 0xA5A5A5A5u;
+    return rep;
+}
+
+static int test_c11_shard_ec(void) {
+    /* 1. DIRECT 10+1 (RAID-5): verify, 1-err UNCORRECTABLE, 1-erasure recovery */
+    {
+        const uint32_t K = 10u;
+        const uint32_t R = 1u;
+        const size_t S = 256u;
+        uint8_t* orig[10];
+        uint8_t* rec[1];
+        uint8_t* out_d[10];
+        const void* c_orig[10];
+        const void* c_rec[1];
+        void* m_orig[10];
+        void* m_rec[1];
+        void* o_orig[10];
+        uint32_t err_idx[4] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
+
+        for (uint32_t i = 0u; i < K; ++i) {
+            orig[i] = (uint8_t*)cheetah_alloc_aligned(S);
+            out_d[i] = (uint8_t*)cheetah_alloc_aligned(S);
+            C11_CHECK(orig[i] != NULL && out_d[i] != NULL);
+            fill_shard(orig[i], S, 0x101u + i);
+            memset(out_d[i], 0x5A, S);
+            c_orig[i] = orig[i];
+            m_orig[i] = orig[i];
+            o_orig[i] = out_d[i];
+        }
+        rec[0] = (uint8_t*)cheetah_alloc_aligned(S);
+        C11_CHECK(rec[0] != NULL);
+        memset(rec[0], 0, S);
+        c_rec[0] = rec[0];
+        m_rec[0] = rec[0];
+
+        CheetahOptions opts = cheetah_options_default();
+        opts.engine = CHEETAH_ENGINE_DIRECT;
+        CheetahPlan* plan = NULL;
+        C11_CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+
+        const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
+        void* enc_ws = enc_wsb > 0u ? cheetah_alloc_aligned(enc_wsb) : NULL;
+        C11_CHECK(cheetah_plan_encode(plan, S, c_orig, m_rec, enc_ws, enc_wsb) == CHEETAH_SUCCESS);
+
+        const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
+        void* ver_ws = ver_wsb > 0u ? cheetah_alloc_aligned(ver_wsb) : NULL;
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_SUCCESS);
+
+        const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
+        C11_CHECK(cor_wsb > 0u);
+        void* cor_ws = cheetah_alloc_aligned(cor_wsb);
+        C11_CHECK(cor_ws != NULL);
+
+        /* Clean locate */
+        CheetahErrorReport rep = make_sentinel_report(err_idx, 4u);
+        C11_CHECK(cheetah_plan_locate(plan, S, c_orig, c_rec, &rep, cor_ws, cor_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(rep.num_errors == 0u && rep.num_erasures == 0u && rep.flags_out == 0u);
+        C11_CHECK(err_idx[0] == 0xDEADBEEFu);
+
+        /* Corrupt 1 byte -> verify DATA_CORRUPTED, locate/correct UNCORRECTABLE (sentinels preserved!) */
+        orig[3][77] ^= 0x80u;
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_DATA_CORRUPTED);
+        rep = make_sentinel_report(err_idx, 4u);
+        C11_CHECK(cheetah_plan_locate(plan, S, c_orig, c_rec, &rep, cor_ws, cor_wsb) == CHEETAH_UNCORRECTABLE);
+        C11_CHECK(rep.num_errors == 0u && rep.num_erasures == 0u && rep.flags_out == 0u);
+        C11_CHECK(err_idx[0] == 0xDEADBEEFu);
+        orig[3][77] ^= 0x80u;
+
+        /* 1 known erasure -> exact RAID-5 recovery via cheetah_plan_correct */
+        m_orig[4] = NULL;
+        rep = make_sentinel_report(err_idx, 4u);
+        C11_CHECK(cheetah_plan_correct(plan, S, m_orig, m_rec, o_orig, NULL,
+                                       CHEETAH_CORRECT_DATA_ONLY, &rep, cor_ws, cor_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(rep.num_errors == 0u && rep.num_erasures == 1u && rep.flags_out == 0u);
+        C11_CHECK(memcmp(orig[4], out_d[4], S) == 0);
+
+        cheetah_free_aligned(cor_ws);
+        cheetah_free_aligned(ver_ws);
+        cheetah_free_aligned(enc_ws);
+        cheetah_plan_destroy(plan);
+        for (uint32_t i = 0u; i < K; ++i) {
+            cheetah_free_aligned(orig[i]);
+            cheetah_free_aligned(out_d[i]);
+        }
+        cheetah_free_aligned(rec[0]);
+    }
+
+    /* 2. DIRECT 10+2 (RAID-6): verify, 1-error locate+correct, bad struct_size sentinel preservation */
+    {
+        const uint32_t K = 10u;
+        const uint32_t R = 2u;
+        const size_t S = 256u;
+        uint8_t* orig[10];
+        uint8_t* rec[2];
+        const void* c_orig[10];
+        const void* c_rec[2];
+        void* m_orig[10];
+        void* m_rec[2];
+        uint32_t err_idx[4] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
+
+        for (uint32_t i = 0u; i < K; ++i) {
+            orig[i] = (uint8_t*)cheetah_alloc_aligned(S);
+            C11_CHECK(orig[i] != NULL);
+            fill_shard(orig[i], S, 0x202u + i);
+            c_orig[i] = orig[i];
+            m_orig[i] = orig[i];
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            rec[r] = (uint8_t*)cheetah_alloc_aligned(S);
+            C11_CHECK(rec[r] != NULL);
+            c_rec[r] = rec[r];
+            m_rec[r] = rec[r];
+        }
+
+        CheetahOptions opts = cheetah_options_default();
+        opts.engine = CHEETAH_ENGINE_DIRECT;
+        CheetahPlan* plan = NULL;
+        C11_CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+
+        const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
+        const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
+        const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
+        void* enc_ws = enc_wsb > 0u ? cheetah_alloc_aligned(enc_wsb) : NULL;
+        void* ver_ws = ver_wsb > 0u ? cheetah_alloc_aligned(ver_wsb) : NULL;
+        void* cor_ws = cheetah_alloc_aligned(cor_wsb);
+        C11_CHECK(cor_ws != NULL);
+
+        C11_CHECK(cheetah_plan_encode(plan, S, c_orig, m_rec, enc_ws, enc_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_SUCCESS);
+
+        /* Bad struct_size -> INVALID_ARGUMENT leaving ALL report fields & sentinels untouched! */
+        CheetahErrorReport bad_rep = make_sentinel_report(err_idx, 4u);
+        bad_rep.struct_size = 0u;
+        C11_CHECK(cheetah_plan_locate(plan, S, c_orig, c_rec, &bad_rep, cor_ws, cor_wsb) == CHEETAH_INVALID_ARGUMENT);
+        C11_CHECK(bad_rep.num_errors == 0xCAFEBABEu && bad_rep.num_erasures == 0x12345678u &&
+                  bad_rep.flags_out == 0xA5A5A5A5u && err_idx[0] == 0xDEADBEEFu);
+
+        /* Corrupt data shard 7 and self-heal */
+        const uint8_t orig_byte = orig[7][199];
+        orig[7][199] ^= 0x3Du;
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_DATA_CORRUPTED);
+        CheetahErrorReport rep = make_sentinel_report(err_idx, 4u);
+        C11_CHECK(cheetah_plan_locate(plan, S, c_orig, c_rec, &rep, cor_ws, cor_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(rep.num_errors == 1u && rep.num_erasures == 0u && rep.flags_out == 0u);
+        C11_CHECK(err_idx[0] == 7u && err_idx[1] == 0xDEADBEEFu);
+        C11_CHECK(orig[7][199] == (uint8_t)(orig_byte ^ 0x3Du)); /* locate must NOT mutate! */
+
+        rep = make_sentinel_report(err_idx, 4u);
+        C11_CHECK(cheetah_plan_correct(plan, S, m_orig, m_rec, NULL, NULL,
+                                       CHEETAH_CORRECT_ALL, &rep, cor_ws, cor_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(rep.num_errors == 1u && err_idx[0] == 7u && orig[7][199] == orig_byte);
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_SUCCESS);
+
+        cheetah_free_aligned(cor_ws);
+        cheetah_free_aligned(ver_ws);
+        cheetah_free_aligned(enc_ws);
+        cheetah_plan_destroy(plan);
+        for (uint32_t i = 0u; i < K; ++i) cheetah_free_aligned(orig[i]);
+        for (uint32_t r = 0u; r < R; ++r) cheetah_free_aligned(rec[r]);
+    }
+
+    /* 3. DIRECT 10+4 (Cauchy): 2-error truncation + sentinel preservation + mixed 2e+s=4 */
+    {
+        const uint32_t K = 10u;
+        const uint32_t R = 4u;
+        const size_t S = 256u;
+        uint8_t* orig[10];
+        uint8_t* rec[4];
+        uint8_t* out_d[10];
+        uint8_t* out_p[4];
+        const void* c_orig[10];
+        const void* c_rec[4];
+        void* m_orig[10];
+        void* m_rec[4];
+        void* o_orig[10];
+        void* o_rec[4];
+        uint32_t err_idx[4] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
+
+        for (uint32_t i = 0u; i < K; ++i) {
+            orig[i] = (uint8_t*)cheetah_alloc_aligned(S);
+            out_d[i] = (uint8_t*)cheetah_alloc_aligned(S);
+            C11_CHECK(orig[i] != NULL && out_d[i] != NULL);
+            fill_shard(orig[i], S, 0x404u + i);
+            c_orig[i] = orig[i];
+            m_orig[i] = orig[i];
+            o_orig[i] = out_d[i];
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            rec[r] = (uint8_t*)cheetah_alloc_aligned(S);
+            out_p[r] = (uint8_t*)cheetah_alloc_aligned(S);
+            C11_CHECK(rec[r] != NULL && out_p[r] != NULL);
+            c_rec[r] = rec[r];
+            m_rec[r] = rec[r];
+            o_rec[r] = out_p[r];
+        }
+
+        CheetahOptions opts = cheetah_options_default();
+        opts.engine = CHEETAH_ENGINE_DIRECT;
+        CheetahPlan* plan = NULL;
+        C11_CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+
+        const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
+        const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
+        const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
+        void* enc_ws = cheetah_alloc_aligned(enc_wsb);
+        void* ver_ws = cheetah_alloc_aligned(ver_wsb);
+        void* cor_ws = cheetah_alloc_aligned(cor_wsb);
+        C11_CHECK(enc_ws != NULL && ver_ws != NULL && cor_ws != NULL);
+
+        C11_CHECK(cheetah_plan_encode(plan, S, c_orig, m_rec, enc_ws, enc_wsb) == CHEETAH_SUCCESS);
+
+        /* Corrupt orig[2] and rec[1] (indices 2 and 11), ask for max_locations = 1 (truncation!) */
+        const uint8_t b_d2 = orig[2][13];
+        const uint8_t b_p1 = rec[1][211];
+        orig[2][13] ^= 0x55u;
+        rec[1][211] ^= 0xAAu;
+
+        CheetahErrorReport rep = make_sentinel_report(err_idx, 1u);
+        C11_CHECK(cheetah_plan_correct(plan, S, m_orig, m_rec, o_orig, o_rec,
+                                       CHEETAH_CORRECT_ALL, &rep, cor_ws, cor_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(rep.num_errors == 2u && rep.num_erasures == 0u &&
+                  rep.flags_out == CHEETAH_REPORT_TRUNCATED);
+        C11_CHECK(err_idx[0] == 2u && err_idx[1] == 0xDEADBEEFu);
+        C11_CHECK(orig[2][13] == b_d2 && rec[1][211] == b_p1);
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_SUCCESS);
+
+        /* Mixed: 1 unknown error (orig[8]) + 2 known erasures (orig[0], rec[3]): 2*1 + 2 = 4 <= R */
+        const uint8_t b_d8 = orig[8][64];
+        orig[8][64] ^= 0x7Eu;
+        m_orig[0] = NULL;
+        m_rec[3] = NULL;
+        memset(out_d[0], 0xEE, S);
+        memset(out_p[3], 0xEE, S);
+        err_idx[0] = err_idx[1] = 0xDEADBEEFu;
+        rep = make_sentinel_report(err_idx, 4u);
+        C11_CHECK(cheetah_plan_correct(plan, S, m_orig, m_rec, o_orig, o_rec,
+                                       CHEETAH_CORRECT_ALL, &rep, cor_ws, cor_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(rep.num_errors == 1u && rep.num_erasures == 2u && rep.flags_out == 0u);
+        C11_CHECK(err_idx[0] == 8u && err_idx[1] == 0xDEADBEEFu);
+        C11_CHECK(orig[8][64] == b_d8);
+        C11_CHECK(memcmp(orig[0], out_d[0], S) == 0);
+        C11_CHECK(memcmp(rec[3], out_p[3], S) == 0);
+
+        cheetah_free_aligned(cor_ws);
+        cheetah_free_aligned(ver_ws);
+        cheetah_free_aligned(enc_ws);
+        cheetah_plan_destroy(plan);
+        for (uint32_t i = 0u; i < K; ++i) {
+            cheetah_free_aligned(orig[i]);
+            cheetah_free_aligned(out_d[i]);
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            cheetah_free_aligned(rec[r]);
+            cheetah_free_aligned(out_p[r]);
+        }
+    }
+
+    /* 4. Regime 1 (200+50): verify, 8 errors + 4 erasures, truncation + sentinel preservation */
+    {
+        const uint32_t K = 200u;
+        const uint32_t R = 50u;
+        const size_t S = 256u;
+        uint8_t* orig_slab = (uint8_t*)cheetah_alloc_aligned((size_t)K * S);
+        uint8_t* gt_orig = (uint8_t*)cheetah_alloc_aligned((size_t)K * S);
+        uint8_t* rec_slab = (uint8_t*)cheetah_alloc_aligned((size_t)R * S);
+        uint8_t* gt_rec = (uint8_t*)cheetah_alloc_aligned((size_t)R * S);
+        uint8_t* out_d_slab = (uint8_t*)cheetah_alloc_aligned((size_t)K * S);
+        uint8_t* out_p_slab = (uint8_t*)cheetah_alloc_aligned((size_t)R * S);
+        const void* c_orig[200];
+        const void* c_rec[50];
+        void* m_orig[200];
+        void* m_rec[50];
+        void* o_orig[200];
+        void* o_rec[50];
+        C11_CHECK(orig_slab && gt_orig && rec_slab && gt_rec && out_d_slab && out_p_slab);
+
+        for (uint32_t i = 0u; i < K; ++i) {
+            fill_shard(orig_slab + (size_t)i * S, S, 0x20050u + i);
+            c_orig[i] = orig_slab + (size_t)i * S;
+            m_orig[i] = orig_slab + (size_t)i * S;
+            o_orig[i] = out_d_slab + (size_t)i * S;
+        }
+        memcpy(gt_orig, orig_slab, (size_t)K * S);
+        for (uint32_t r = 0u; r < R; ++r) {
+            c_rec[r] = rec_slab + (size_t)r * S;
+            m_rec[r] = rec_slab + (size_t)r * S;
+            o_rec[r] = out_p_slab + (size_t)r * S;
+        }
+
+        CheetahOptions opts = cheetah_options_default();
+        opts.engine = CHEETAH_ENGINE_GF256_LCH;
+        CheetahPlan* plan = NULL;
+        C11_CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+
+        const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
+        const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
+        const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
+        void* enc_ws = cheetah_alloc_aligned(enc_wsb);
+        void* ver_ws = cheetah_alloc_aligned(ver_wsb);
+        void* cor_ws = cheetah_alloc_aligned(cor_wsb);
+        C11_CHECK(enc_ws && ver_ws && cor_ws);
+
+        C11_CHECK(cheetah_plan_encode(plan, S, c_orig, m_rec, enc_ws, enc_wsb) == CHEETAH_SUCCESS);
+        memcpy(gt_rec, rec_slab, (size_t)R * S);
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_SUCCESS);
+
+        /* Corrupt 5 data + 3 parities, erase 2 data + 2 parities (2*8 + 4 = 20 <= 50) */
+        const uint32_t err_d[5] = {0u, 17u, 63u, 128u, 199u};
+        const uint32_t err_p[3] = {0u, 23u, 49u};
+        for (int i = 0; i < 5; ++i) {
+            orig_slab[(size_t)err_d[i] * S + (size_t)(i * 37 + 3)] ^= (uint8_t)(0x11u + (uint32_t)i);
+        }
+        for (int i = 0; i < 3; ++i) {
+            rec_slab[(size_t)err_p[i] * S + (size_t)(i * 51 + 9)] ^= (uint8_t)(0x41u + (uint32_t)i);
+        }
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_DATA_CORRUPTED);
+
+        m_orig[5] = NULL;
+        m_orig[194] = NULL;
+        m_rec[10] = NULL;
+        m_rec[40] = NULL;
+        c_orig[5] = NULL;
+        c_orig[194] = NULL;
+        c_rec[10] = NULL;
+        c_rec[40] = NULL;
+
+        /* Truncated locate (max_locations = 3) preserves sentinel slots [3..7] */
+        uint32_t err_idx[8];
+        for (int i = 0; i < 8; ++i) err_idx[i] = 0xDEADBEEFu;
+        CheetahErrorReport rep = make_sentinel_report(err_idx, 3u);
+        C11_CHECK(cheetah_plan_locate(plan, S, c_orig, c_rec, &rep, cor_ws, cor_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(rep.num_errors == 8u && rep.num_erasures == 4u &&
+                  rep.flags_out == CHEETAH_REPORT_TRUNCATED);
+        C11_CHECK(err_idx[0] == 0u && err_idx[1] == 17u && err_idx[2] == 63u);
+        for (int i = 3; i < 8; ++i) C11_CHECK(err_idx[i] == 0xDEADBEEFu);
+
+        /* Full correct(ALL) restores all 8 corrupted + 4 erased shards bit-exact */
+        rep = make_sentinel_report(err_idx, 8u);
+        C11_CHECK(cheetah_plan_correct(plan, S, m_orig, m_rec, o_orig, o_rec,
+                                       CHEETAH_CORRECT_ALL, &rep, cor_ws, cor_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(rep.num_errors == 8u && rep.num_erasures == 4u && rep.flags_out == 0u);
+        const uint32_t exp[8] = {0u, 17u, 63u, 128u, 199u, 200u, 223u, 249u};
+        for (int i = 0; i < 8; ++i) C11_CHECK(err_idx[i] == exp[i]);
+        C11_CHECK(memcmp(orig_slab, gt_orig, (size_t)K * S) == 0);
+        C11_CHECK(memcmp(rec_slab, gt_rec, (size_t)R * S) == 0);
+        C11_CHECK(memcmp(out_d_slab + 5u * S, gt_orig + 5u * S, S) == 0);
+        C11_CHECK(memcmp(out_d_slab + 194u * S, gt_orig + 194u * S, S) == 0);
+        C11_CHECK(memcmp(out_p_slab + 10u * S, gt_rec + 10u * S, S) == 0);
+        C11_CHECK(memcmp(out_p_slab + 40u * S, gt_rec + 40u * S, S) == 0);
+
+        cheetah_free_aligned(cor_ws);
+        cheetah_free_aligned(ver_ws);
+        cheetah_free_aligned(enc_ws);
+        cheetah_plan_destroy(plan);
+        cheetah_free_aligned(orig_slab);
+        cheetah_free_aligned(gt_orig);
+        cheetah_free_aligned(rec_slab);
+        cheetah_free_aligned(gt_rec);
+        cheetah_free_aligned(out_d_slab);
+        cheetah_free_aligned(out_p_slab);
+    }
+
+    /* 5. Explicit FAFFT (100+20): verify PASS/DATA_CORRUPTED, correct/locate -> UNSUPPORTED */
+    {
+        const uint32_t K = 100u;
+        const uint32_t R = 20u;
+        const size_t S = 256u;
+        uint8_t* orig_slab = (uint8_t*)cheetah_alloc_aligned((size_t)K * S);
+        uint8_t* rec_slab = (uint8_t*)cheetah_alloc_aligned((size_t)R * S);
+        const void* c_orig[100];
+        const void* c_rec[20];
+        void* m_orig[100];
+        void* m_rec[20];
+        C11_CHECK(orig_slab && rec_slab);
+
+        for (uint32_t i = 0u; i < K; ++i) {
+            fill_shard(orig_slab + (size_t)i * S, S, 0xFAFF7u + i);
+            c_orig[i] = orig_slab + (size_t)i * S;
+            m_orig[i] = orig_slab + (size_t)i * S;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            c_rec[r] = rec_slab + (size_t)r * S;
+            m_rec[r] = rec_slab + (size_t)r * S;
+        }
+
+        CheetahOptions opts = cheetah_options_default();
+        opts.engine = CHEETAH_ENGINE_FAFFT;
+        CheetahPlan* plan = NULL;
+        C11_CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+
+        const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
+        const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
+        C11_CHECK(ver_wsb > 0u);
+        C11_CHECK(cheetah_plan_correct_workspace_bytes(plan, S) == 0u);
+        void* enc_ws = cheetah_alloc_aligned(enc_wsb);
+        void* ver_ws = cheetah_alloc_aligned(ver_wsb);
+        C11_CHECK(enc_ws && ver_ws);
+
+        C11_CHECK(cheetah_plan_encode(plan, S, c_orig, m_rec, enc_ws, enc_wsb) == CHEETAH_SUCCESS);
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_SUCCESS);
+
+        rec_slab[19u * S + 255u] ^= 0x01u;
+        C11_CHECK(cheetah_plan_verify(plan, S, c_orig, c_rec, ver_ws, ver_wsb) == CHEETAH_DATA_CORRUPTED);
+
+        uint32_t err_idx[4] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
+        CheetahErrorReport rep = make_sentinel_report(err_idx, 4u);
+        C11_CHECK(cheetah_plan_locate(plan, S, c_orig, c_rec, &rep, NULL, 0u) == CHEETAH_UNSUPPORTED);
+        C11_CHECK(rep.num_errors == 0xCAFEBABEu && rep.num_erasures == 0x12345678u &&
+                  rep.flags_out == 0xA5A5A5A5u && err_idx[0] == 0xDEADBEEFu);
+        C11_CHECK(cheetah_plan_correct(plan, S, m_orig, m_rec, NULL, NULL,
+                                       CHEETAH_CORRECT_ALL, &rep, NULL, 0u) == CHEETAH_UNSUPPORTED);
+        C11_CHECK(rep.num_errors == 0xCAFEBABEu && err_idx[0] == 0xDEADBEEFu);
+
+        cheetah_free_aligned(ver_ws);
+        cheetah_free_aligned(enc_ws);
+        cheetah_plan_destroy(plan);
+        cheetah_free_aligned(orig_slab);
+        cheetah_free_aligned(rec_slab);
+    }
+
+    return 0;
+}
+
 int main(void) {
+    /* Pre-init checks (Step 1) + result strings work safely before cheetah_init(). */
+    C11_CHECK(strcmp(cheetah_result_string(CHEETAH_DATA_CORRUPTED), "CHEETAH_DATA_CORRUPTED") == 0);
+    C11_CHECK(strcmp(cheetah_result_string(CHEETAH_UNCORRECTABLE), "CHEETAH_UNCORRECTABLE") == 0);
+    C11_CHECK(cheetah_plan_verify(NULL, 64u, NULL, NULL, NULL, 0u) == CHEETAH_NOT_INITIALIZED);
+    C11_CHECK(cheetah_plan_locate(NULL, 64u, NULL, NULL, NULL, NULL, 0u) == CHEETAH_NOT_INITIALIZED);
+    C11_CHECK(cheetah_plan_correct(NULL, 64u, NULL, NULL, NULL, NULL, 0u, NULL, NULL, 0u) ==
+              CHEETAH_NOT_INITIALIZED);
+
     if (!cheetah_is_supported()) {
         fprintf(stderr, "cheetah_is_supported returned 0 unexpectedly\n");
         return 1;
@@ -101,6 +571,13 @@ int main(void) {
         cheetah_free_aligned(rec[r]);
     }
 
-    printf("cheetah_c11_api_test: PASS (ISA=%s)\n", cheetah_isa_name(host_isa));
+    if (test_c11_shard_ec() != 0) {
+        return 1;
+    }
+
+    printf("cheetah_c11_api_test: PASS (ISA=%s, v%u.%u.%u, ShardEC=%u)\n",
+           cheetah_isa_name(host_isa),
+           CHEETAH_VERSION_MAJOR, CHEETAH_VERSION_MINOR, CHEETAH_VERSION_PATCH,
+           CHEETAH_HAS_SHARD_EC);
     return 0;
 }

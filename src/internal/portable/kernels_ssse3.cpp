@@ -14,4 +14,12 @@ const PortableKernelTable& get_portable_kernels_ssse3() noexcept {
 
 }  // namespace fafft::portable
 
+namespace fafft::shard_ec {
+
+const ShardECKernelTable& get_shard_ec_kernels_ssse3() noexcept {
+    return PortableKernelImpl<Ssse3Ops>::shard_ec_table();
+}
+
+}  // namespace fafft::shard_ec
+
 #endif  // defined(__x86_64__) || defined(_M_X64)

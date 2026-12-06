@@ -83,6 +83,32 @@ public:
                        PinnedThreadPool* pool = nullptr,
                        DecodeMode mode = DecodeMode::RecoverAllErased) const override;
 
+    ShardECWireDescriptor describe_shard_ec() const noexcept override;
+
+    CodecStatus verify_fused(const void* const* original_data,
+                             const void* const* recovery_data,
+                             size_t shard_bytes,
+                             CodecWorkspace& workspace,
+                             bool& out_match,
+                             PinnedThreadPool* pool = nullptr) const override;
+
+    CodecStatus encode_slice_zero_null(const void* const* data_shards,
+                                       size_t byte_offset,
+                                       uint8_t* const* parity_out,
+                                       size_t slice_bytes,
+                                       CodecWorkspace& workspace,
+                                       PinnedThreadPool* pool = nullptr) const override;
+
+    bool lch_block_fft(uint8_t* slab,
+                       uint32_t block_idx,
+                       size_t stride,
+                       bool inverse,
+                       PinnedThreadPool* pool = nullptr) const noexcept override;
+
+    bool lch_formal_deriv(uint8_t* slab,
+                          size_t stride,
+                          PinnedThreadPool* pool = nullptr) const noexcept override;
+
     // Reusable opaque decode plan for zero-allocation steady-state decode (mirroring
     // UpstreamLeopard2Codec::DecodePlanHandle for apples-to-apples planned decode).
     struct DecodePlanHandle {

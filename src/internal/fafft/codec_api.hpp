@@ -225,6 +225,90 @@ struct CodecWorkspace {
     }
 };
 
+// ============================================================================
+// Shard-Level Errors-and-Erasures Wire Descriptor (Shared Across All Engines)
+// ============================================================================
+
+struct TowerTwiddle;
+
+enum class ShardECFamily : uint8_t {
+    Unsupported = 0,
+    DirectGF8,        // Regime0DirectGF256 / PortableDirectGF256
+    DirectGF16,       // Regime0DirectGF65536 / PortableDirectGF65536
+    Regime1GF8LCH,    // Regime1GF256LCH / PortableLCHGF256
+    PhiLCH16,         // Regime2BTowerLCH / PortableTowerLCH
+    PhiLCH32,         // Regime2BTowerLCH32 (GF(2^32) up to 2^24)
+    FafftVerifyOnly   // Regime2A FAFFT 3A/3B/4B/4C (verify supported; correct/locate -> UNSUPPORTED)
+};
+
+// Complete read-only wire descriptor exposed by IErasureCodec::describe_shard_ec().
+// Every table pointer is owned by the codec for the lifetime of the CheetahPlan (zero copying).
+struct ShardECWireDescriptor {
+    ShardECFamily family = ShardECFamily::Unsupported;
+    bool     supports_verify = false;
+    bool     supports_correct = false;
+
+    uint8_t  field_bits = 8u;           // 8, 16, or 32
+    uint8_t  sym_bytes = 1u;            // 1, 2, or 4
+    uint16_t packet_bytes = 64u;        // 64 (GF8/GF16) or 128 (GF32: PhiLCH32 / FAFFT 4B/4C)
+    bool     planar_altmap = true;      // true: 64B [32B lo|32B hi] GF16 or 128B [32B b0..b3] GF32
+    uint8_t  tower_alpha = 0x20u;       // GF(2^16) tower parameter alpha (Tr(alpha) == 1)
+    uint16_t tower_beta = 0x2000u;      // GF(2^32) tower parameter beta (Tr_{GF16/F2}(beta) == 1)
+
+    // Shape & LCH profile geometry
+    uint32_t K = 0u;                    // Systematic data shards
+    uint32_t R = 0u;                    // Parity shards (M)
+    uint32_t N = 0u;                    // Total shards (K + R)
+    uint32_t T = 1u;                    // LCH block size (next_pow2(R) HR, next_pow2(K) LR, n_par MidRate)
+    uint32_t n_par = 1u;                // LCH parent FFT domain size (power of 2)
+    uint32_t eff_cap = 0u;              // Effective domain cap (256 / 65536 / 4194304 / 16777216)
+    uint32_t bulk_k = 0u;               // HighRate bulk data count in [T..n_par)
+    uint32_t bulk_r = 0u;               // LowRate bulk parity count in [T..n_par)
+    uint32_t spill_count = 0u;          // d spillover shards inside Block 0
+    bool     is_highrate = true;        // true => HighRate (R <= K); false => LowRate (K < R)
+    bool     is_midrate_full = false;   // Legacy MidRateFull if explicitly forced
+    bool     has_spillover = false;     // Spillover Block-0 Interpolation active
+    bool     has_zero_punctured = false;// Zero punctured coordinates in parent domain
+    bool     use_minilch = false;       // true => MiniLCH spillover static locator; false => Cauchy/none
+    bool     is_raid5 = false;          // R == 1 XOR fastpath
+    bool     is_raid6 = false;          // DirectGF8 R == 2 (P = XOR, Q = g^j * D_j)
+
+    // Ordered F_2-basis & affine shift (for all LCH engines; standard Cantor by default)
+    bool     use_standard_cantor = true;
+    uint32_t gamma = 0u;                // Affine shift gamma
+    uint32_t basis_dim = 0u;            // 8 (GF8), 16 (GF16), or 24 (GF32)
+    std::array<uint32_t, 24> basis_v{}; // Ordered F_2 basis vectors v_0..v_{basis_dim-1}
+    bool     has_gl8_conj = false;      // Non-identity GL_8(F_2) conjugation (always false in C API)
+    uint64_t gl8_fwd = 0x0102040810204080ULL;
+    uint64_t gl8_inv = 0x0102040810204080ULL;
+
+    // Hardware & schedule metadata
+    uint32_t max_threads = 1u;
+    uint32_t hw_ccds = 1u;
+
+    // Immutable plan-owned table pointers (valid for lifetime of IErasureCodec):
+    //   - DirectGF8:  direct_parity_mat_8 (R*K row-major, or nullptr for R<=2),
+    //                 raid6_q_coefs_8 (K bytes: g^j for R==2).
+    //   - DirectGF16: direct_parity_mat_16 (R*K row-major, or nullptr for R==1).
+    //   - LCH MiniLCH spillover static locator tables (indexed by Block-0 slot in [0..T)):
+    //       spill_mini_lam_surv_{8,16,32}:  1 / Q'_d(w_u) for Block-0 spillover slots u
+    //       spill_mini_inv_lam_d_{8,16,32}: Q_d(w_r)      for Block-0 non-spillover slots r
+    //     On GF16, codecs storing TowerTwiddle arrays may populate *_16_tw instead of *_16
+    //     (each TowerTwiddle encodes exact w0 = k0, w1 = k0 ^ k2).
+    const uint8_t*      direct_parity_mat_8 = nullptr;
+    const uint8_t*      raid6_q_coefs_8 = nullptr;
+    const uint16_t*     direct_parity_mat_16 = nullptr;
+
+    const uint8_t*      spill_mini_lam_surv_8 = nullptr;
+    const uint8_t*      spill_mini_inv_lam_d_8 = nullptr;
+    const uint16_t*     spill_mini_lam_surv_16 = nullptr;
+    const uint16_t*     spill_mini_inv_lam_d_16 = nullptr;
+    const TowerTwiddle* spill_mini_lam_surv_16_tw = nullptr;
+    const TowerTwiddle* spill_mini_inv_lam_d_16_tw = nullptr;
+    const uint32_t*     spill_mini_lam_surv_32 = nullptr;
+    const uint32_t*     spill_mini_inv_lam_d_32 = nullptr;
+};
+
 // Abstract systematic erasure codec interface shared by all regimes, baselines,
 // reference oracles, optimizers, and verification suites.
 class IErasureCodec {
@@ -265,6 +349,107 @@ public:
                                CodecWorkspace& workspace,
                                PinnedThreadPool* pool = nullptr,
                                DecodeMode mode = DecodeMode::RecoverAllErased) const = 0;
+
+    // ------------------------------------------------------------------------
+    // Optional Shard-Level Verification & Errors-and-Erasures Hooks (v1.1+)
+    // Safe defaults allow existing codecs to compile unmodified; concrete
+    // engines override for fused verify, zero-skip slice encode, and LCH slabs.
+    // ------------------------------------------------------------------------
+
+    // Read-only wire & geometry descriptor for Shard-EC orchestration.
+    virtual ShardECWireDescriptor describe_shard_ec() const noexcept {
+        return ShardECWireDescriptor{};
+    }
+
+    // Exact minimum workspace bytes required for `verify_fused(shard_bytes)`.
+    // Returns `kWorkspaceOverflow` on overflow; returns `0` for valid 0-byte XOR-only codecs.
+    virtual size_t verify_workspace_bytes(size_t shard_bytes) const noexcept {
+        const uint32_t R = config().M;
+        if (R == 0u || shard_bytes == 0u) return 0u;
+        const size_t pkt = (config().symbol_bits == 32u) ? size_t{128u} : size_t{64u};
+        const size_t raw_cap = (size_t{16u} * 1024u * 1024u) / static_cast<size_t>(R);
+        const size_t v_tile_cap = (raw_cap >= pkt) ? ((raw_cap / pkt) * pkt) : pkt;
+        const size_t v_tile = (shard_bytes < v_tile_cap) ? shard_bytes : v_tile_cap;
+        const size_t enc_ws = workspace_bytes(v_tile);
+        if (enc_ws == kWorkspaceOverflow) return kWorkspaceOverflow;
+        size_t aligned = 0u;
+        if (!checked_align64_sz(enc_ws, aligned)) return kWorkspaceOverflow;
+        return aligned;
+    }
+
+    // Fused intact-stripe parity verification (zero external R * v_tile syndrome buffer,
+    // zero K-pointer staging, zero heap allocations).
+    // All `original_data[0..K-1]` and `recovery_data[0..R-1]` are guaranteed non-NULL and
+    // 64B-aligned by the caller. Sets `out_match = true` iff all parity bytes match.
+    // On mismatch, workers synchronize cleanly at tile boundaries before early exit.
+    virtual CodecStatus verify_fused(const void* const* original_data,
+                                     const void* const* recovery_data,
+                                     size_t shard_bytes,
+                                     CodecWorkspace& workspace,
+                                     bool& out_match,
+                                     PinnedThreadPool* pool = nullptr) const {
+        (void)original_data;
+        (void)recovery_data;
+        (void)shard_bytes;
+        (void)workspace;
+        (void)pool;
+        out_match = false;
+        return CodecStatus::UnsupportedConfig;
+    }
+
+    // Zero-skip slice systematic encode (zero K-pointer staging, zero heap allocations):
+    //   - `data_shards[0..K-1]`: caller pointers to START of each original shard; any NULL
+    //     entry represents a known erasure and MUST be treated as all-zero bytes!
+    //   - Reads `[byte_offset, byte_offset + slice_bytes)` from each non-NULL `data_shards[j]`.
+    //   - Writes computed parities directly to `parity_out[r][0 .. slice_bytes)` (64B-aligned).
+    //   - `byte_offset % packet_bytes == 0`; `slice_bytes % 64 == 0`; on GF32 (`packet_bytes == 128`),
+    //     `slice_bytes % 128 == 64` occurs ONLY on the genuine final 64B tail of the stripe.
+    //   - `workspace` has capacity >= `workspace_bytes(slice_bytes)`.
+    virtual CodecStatus encode_slice_zero_null(const void* const* data_shards,
+                                               size_t byte_offset,
+                                               uint8_t* const* parity_out,
+                                               size_t slice_bytes,
+                                               CodecWorkspace& workspace,
+                                               PinnedThreadPool* pool = nullptr) const {
+        (void)data_shards;
+        (void)byte_offset;
+        (void)parity_out;
+        (void)slice_bytes;
+        (void)workspace;
+        (void)pool;
+        return CodecStatus::UnsupportedConfig;
+    }
+
+    // Optional native-speed LCH block FFT / IFFT hook for Shard-EC Paths B & C:
+    //   - Operates in-place on a 64B-aligned slab of `T` rows x `stride` bytes
+    //     (`stride % packet_bytes == 0`, row `i` at `slab + i * stride`).
+    //   - `inverse == false` => forward FFT_{block_idx}; `inverse == true` => inverse IFFT_{block_idx}.
+    //   - Returns `true` if handled natively; `false` instructs Shard-EC to use its built-in
+    //     portable radix-2 LCH transform over `ShardECKernelTable`.
+    virtual bool lch_block_fft(uint8_t* slab,
+                               uint32_t block_idx,
+                               size_t stride,
+                               bool inverse,
+                               PinnedThreadPool* pool = nullptr) const noexcept {
+        (void)slab;
+        (void)block_idx;
+        (void)stride;
+        (void)inverse;
+        (void)pool;
+        return false;
+    }
+
+    // Optional native-speed LCH formal derivative hook on a `T` x `stride` slab
+    // (`stride % packet_bytes == 0`). Returns `true` if handled natively; `false` falls back
+    // to Shard-EC's built-in formal derivative over `ShardECKernelTable`.
+    virtual bool lch_formal_deriv(uint8_t* slab,
+                                  size_t stride,
+                                  PinnedThreadPool* pool = nullptr) const noexcept {
+        (void)slab;
+        (void)stride;
+        (void)pool;
+        return false;
+    }
 };
 
 inline CodecWorkspace make_workspace(const IErasureCodec& codec,

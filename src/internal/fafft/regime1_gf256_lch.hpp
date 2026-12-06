@@ -80,6 +80,28 @@ public:
                        PinnedThreadPool* pool = nullptr,
                        DecodeMode mode = DecodeMode::RecoverAllErased) const override;
 
+    ShardECWireDescriptor describe_shard_ec() const noexcept override;
+    CodecStatus verify_fused(const void* const* original_data,
+                             const void* const* recovery_data,
+                             size_t shard_bytes,
+                             CodecWorkspace& workspace,
+                             bool& out_match,
+                             PinnedThreadPool* pool = nullptr) const override;
+    CodecStatus encode_slice_zero_null(const void* const* data_shards,
+                                       size_t byte_offset,
+                                       uint8_t* const* parity_out,
+                                       size_t slice_bytes,
+                                       CodecWorkspace& workspace,
+                                       PinnedThreadPool* pool = nullptr) const override;
+    bool lch_block_fft(uint8_t* slab,
+                       uint32_t block_idx,
+                       size_t stride,
+                       bool inverse,
+                       PinnedThreadPool* pool = nullptr) const noexcept override;
+    bool lch_formal_deriv(uint8_t* slab,
+                          size_t stride,
+                          PinnedThreadPool* pool = nullptr) const noexcept override;
+
     // Evaluation points ordered [data_0..data_{K-1}, parity_0..parity_{M-1}] in GF(2^8).
     // When is_unshortened() is true and gl8_conjugation == identity, encode()/decode() match
     // ReferenceRSCodecGF256(N, K, systematic_eval_points()) bit-for-bit!

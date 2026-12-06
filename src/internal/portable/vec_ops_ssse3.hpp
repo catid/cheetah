@@ -465,6 +465,124 @@ struct Ssse3Ops {
             }
         }
     }
+
+    static CHEETAH_FORCE_INLINE uint8_t ssse3_h_or_u8(__m128i x) noexcept {
+        x = _mm_or_si128(x, _mm_srli_si128(x, 8));
+        uint64_t w = static_cast<uint64_t>(_mm_cvtsi128_si64(x));
+        w |= (w >> 32u);
+        w |= (w >> 16u);
+        w |= (w >> 8u);
+        return static_cast<uint8_t>(w & 0xFFu);
+    }
+
+    CHEETAH_NOINLINE static uint8_t or_reduce(const uint8_t* __restrict buf, size_t nbytes) noexcept {
+        __m128i a0 = _mm_setzero_si128();
+        __m128i a1 = _mm_setzero_si128();
+        size_t i = 0u;
+        for (; i + 64u <= nbytes; i += 64u) {
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + i));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + i + 16u));
+            const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + i + 32u));
+            const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + i + 48u));
+            a0 = _mm_or_si128(a0, _mm_or_si128(v0, v2));
+            a1 = _mm_or_si128(a1, _mm_or_si128(v1, v3));
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            a0 = _mm_or_si128(a0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + i)));
+        }
+        uint8_t out = ssse3_h_or_u8(_mm_or_si128(a0, a1));
+        for (; i < nbytes; ++i) out = static_cast<uint8_t>(out | buf[i]);
+        return out;
+    }
+
+    CHEETAH_NOINLINE static uint8_t xor_and_or_reduce(uint8_t* __restrict dst,
+                                                      const uint8_t* __restrict src,
+                                                      size_t nbytes) noexcept {
+        if (src == nullptr) return or_reduce(dst, nbytes);
+        __m128i a0 = _mm_setzero_si128();
+        __m128i a1 = _mm_setzero_si128();
+        size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            const __m128i r0 = _mm_xor_si128(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i)));
+            const __m128i r1 = _mm_xor_si128(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i + 16u)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16u)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), r0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 16u), r1);
+            a0 = _mm_or_si128(a0, r0);
+            a1 = _mm_or_si128(a1, r1);
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            const __m128i r0 = _mm_xor_si128(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), r0);
+            a0 = _mm_or_si128(a0, r0);
+        }
+        uint8_t out = ssse3_h_or_u8(_mm_or_si128(a0, a1));
+        for (; i < nbytes; ++i) {
+            const uint8_t r = static_cast<uint8_t>(dst[i] ^ src[i]);
+            dst[i] = r;
+            out = static_cast<uint8_t>(out | r);
+        }
+        return out;
+    }
+
+    CHEETAH_NOINLINE static uint8_t xor_cmp_or_reduce(const uint8_t* __restrict a,
+                                                      const uint8_t* __restrict b,
+                                                      size_t nbytes) noexcept {
+        __m128i a0 = _mm_setzero_si128();
+        __m128i a1 = _mm_setzero_si128();
+        size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            const __m128i x0 = _mm_xor_si128(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i)));
+            const __m128i x1 = _mm_xor_si128(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 16u)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 16u)));
+            a0 = _mm_or_si128(a0, x0);
+            a1 = _mm_or_si128(a1, x1);
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            a0 = _mm_or_si128(a0, _mm_xor_si128(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i))));
+        }
+        uint8_t out = ssse3_h_or_u8(_mm_or_si128(a0, a1));
+        for (; i < nbytes; ++i) out = static_cast<uint8_t>(out | static_cast<uint8_t>(a[i] ^ b[i]));
+        return out;
+    }
+
+    CHEETAH_NOINLINE static void xor3_buf(uint8_t* __restrict dst,
+                                          const uint8_t* __restrict a,
+                                          const uint8_t* __restrict b,
+                                          size_t nbytes) noexcept {
+        size_t i = 0u;
+        for (; i + 64u <= nbytes; i += 64u) {
+            const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+            const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 16u));
+            const __m128i a2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 32u));
+            const __m128i a3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 48u));
+            const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+            const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 16u));
+            const __m128i b2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 32u));
+            const __m128i b3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 48u));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(a0, b0));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 16u), _mm_xor_si128(a1, b1));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 32u), _mm_xor_si128(a2, b2));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 48u), _mm_xor_si128(a3, b3));
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            _mm_storeu_si128(
+                reinterpret_cast<__m128i*>(dst + i),
+                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)),
+                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i))));
+        }
+        for (; i < nbytes; ++i) dst[i] = static_cast<uint8_t>(a[i] ^ b[i]);
+    }
 };
 
 }  // namespace

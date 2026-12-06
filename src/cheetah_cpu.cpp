@@ -258,6 +258,8 @@ CHEETAH_EXPORT const char* cheetah_result_string(CheetahResult result) {
         case static_cast<ResInt>(CHEETAH_NOT_INITIALIZED):      return "CHEETAH_NOT_INITIALIZED";
         case static_cast<ResInt>(CHEETAH_OUT_OF_MEMORY):        return "CHEETAH_OUT_OF_MEMORY";
         case static_cast<ResInt>(CHEETAH_INTERNAL_ERROR):       return "CHEETAH_INTERNAL_ERROR";
+        case static_cast<ResInt>(CHEETAH_DATA_CORRUPTED):       return "CHEETAH_DATA_CORRUPTED";
+        case static_cast<ResInt>(CHEETAH_UNCORRECTABLE):        return "CHEETAH_UNCORRECTABLE";
         default:                                                return "CHEETAH_UNKNOWN_RESULT";
     }
 }

@@ -79,6 +79,20 @@ inline constexpr bool kIsDirectMutVoidRange =
 using Result = CheetahResult;
 using Engine = CheetahEngine;
 using CpuIsa = CheetahCpuIsa;
+using ErrorReport = CheetahErrorReport;
+
+// Helper creating a properly sized CheetahErrorReport for locate() / correct().
+[[nodiscard]] inline ErrorReport make_error_report(uint32_t* error_indices = nullptr,
+                                                   uint32_t max_locations = 0u) noexcept {
+    ErrorReport rep{};
+    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+    rep.max_locations = max_locations;
+    rep.error_indices = error_indices;
+    rep.num_errors = 0u;
+    rep.num_erasures = 0u;
+    rep.flags_out = 0u;
+    return rep;
+}
 
 struct Options {
     Engine engine = CHEETAH_ENGINE_AUTO;
@@ -315,12 +329,34 @@ public:
     [[nodiscard]] size_t workspace_bytes(size_t buffer_bytes) const noexcept {
         return cheetah_plan_workspace_bytes(plan_.get(), buffer_bytes);
     }
+    [[nodiscard]] size_t verify_workspace_bytes(size_t buffer_bytes) const noexcept {
+        return cheetah_plan_verify_workspace_bytes(plan_.get(), buffer_bytes);
+    }
+    [[nodiscard]] size_t correct_workspace_bytes(size_t buffer_bytes) const noexcept {
+        return cheetah_plan_correct_workspace_bytes(plan_.get(), buffer_bytes);
+    }
 
     [[nodiscard]] Workspace make_workspace(size_t buffer_bytes) const {
         Workspace ws(workspace_bytes(buffer_bytes));
         const size_t total =
             static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
         ws.reserve_pointer_staging(total, total);
+        return ws;
+    }
+
+    [[nodiscard]] Workspace make_verify_workspace(size_t buffer_bytes) const {
+        Workspace ws(verify_workspace_bytes(buffer_bytes));
+        const size_t total =
+            static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
+        ws.reserve_pointer_staging(total, 0u);
+        return ws;
+    }
+
+    [[nodiscard]] Workspace make_correct_workspace(size_t buffer_bytes) const {
+        Workspace ws(correct_workspace_bytes(buffer_bytes));
+        const size_t total =
+            static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
+        ws.reserve_pointer_staging(total, 2u * total);
         return ws;
     }
 
@@ -351,6 +387,50 @@ public:
         return cheetah_plan_decode_ex(plan_.get(), buffer_bytes, original_data, recovery_data,
                                       recovered_original, recovered_recovery, CHEETAH_DECODE_ALL,
                                       workspace.data(), workspace.size());
+    }
+
+    Result verify(size_t buffer_bytes,
+                  const void* const* original_data,
+                  const void* const* recovery_data,
+                  Workspace& workspace) const noexcept {
+        return cheetah_plan_verify(plan_.get(), buffer_bytes, original_data, recovery_data,
+                                   workspace.data(), workspace.size());
+    }
+
+    Result locate(size_t buffer_bytes,
+                  const void* const* original_data,
+                  const void* const* recovery_data,
+                  ErrorReport* out_report,
+                  Workspace& workspace) const noexcept {
+        return cheetah_plan_locate(plan_.get(), buffer_bytes, original_data, recovery_data,
+                                   out_report, workspace.data(), workspace.size());
+    }
+
+    // Full raw-pointer errors-and-erasures correction overload.
+    Result correct(size_t buffer_bytes,
+                   void* const* original_data,
+                   void* const* recovery_data,
+                   void* const* recovered_original,
+                   void* const* recovered_recovery,
+                   uint32_t correct_flags,
+                   ErrorReport* out_report,
+                   Workspace& workspace) const noexcept {
+        return cheetah_plan_correct(plan_.get(), buffer_bytes, original_data, recovery_data,
+                                    recovered_original, recovered_recovery, correct_flags,
+                                    out_report, workspace.data(), workspace.size());
+    }
+
+    // DATA_ONLY raw-pointer overload accepting strictly read-only `const void* const* recovery_data`.
+    Result correct(size_t buffer_bytes,
+                   void* const* original_data,
+                   const void* const* recovery_data,
+                   void* const* recovered_original,
+                   ErrorReport* out_report,
+                   Workspace& workspace) const noexcept {
+        return cheetah_plan_correct(plan_.get(), buffer_bytes, original_data,
+                                    const_cast<void* const*>(recovery_data), recovered_original,
+                                    nullptr, CHEETAH_CORRECT_DATA_ONLY, out_report,
+                                    workspace.data(), workspace.size());
     }
 
     // C++20 contiguous range overloads (accepts std::vector/array/span of void*, const void*,
@@ -547,6 +627,251 @@ public:
         return cheetah_plan_decode_ex(plan_.get(), buffer_bytes, orig_c, rec_c,
                                       out_orig_c, out_rec_c, CHEETAH_DECODE_ALL,
                                       workspace.data(), workspace.size());
+    }
+
+    template <detail::ContiguousPointerRange OrigRange, detail::ContiguousPointerRange RecRange>
+    Result verify(size_t buffer_bytes,
+                  const OrigRange& original_data,
+                  const RecRange& recovery_data,
+                  Workspace& workspace) const noexcept {
+        const size_t K = original_count();
+        const size_t R = recovery_count();
+        if (std::size(original_data) != K || std::size(recovery_data) != R) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        const size_t need_const =
+            (detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K) +
+            (detail::kIsDirectConstVoidRange<RecRange> ? 0u : R);
+        if (need_const > 0u && !workspace.ensure_pointer_staging_noexcept(need_const, 0u)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
+
+        size_t const_off = 0u;
+        const void* const* orig_c = nullptr;
+        if constexpr (detail::kIsDirectConstVoidRange<OrigRange>) {
+            orig_c = std::data(original_data);
+        } else {
+            const auto* src = std::data(original_data);
+            for (size_t i = 0u; i < K; ++i) {
+                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(src[i]);
+            }
+            orig_c = workspace.stage_const_ptrs_.data() + const_off;
+            const_off += K;
+        }
+
+        const void* const* rec_c = nullptr;
+        if constexpr (detail::kIsDirectConstVoidRange<RecRange>) {
+            rec_c = std::data(recovery_data);
+        } else {
+            const auto* src = std::data(recovery_data);
+            for (size_t r = 0u; r < R; ++r) {
+                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(src[r]);
+            }
+            rec_c = (R > 0u) ? (workspace.stage_const_ptrs_.data() + const_off) : nullptr;
+            const_off += R;
+        }
+
+        return cheetah_plan_verify(plan_.get(), buffer_bytes, orig_c, rec_c,
+                                   workspace.data(), workspace.size());
+    }
+
+    template <detail::ContiguousPointerRange OrigRange, detail::ContiguousPointerRange RecRange>
+    Result locate(size_t buffer_bytes,
+                  const OrigRange& original_data,
+                  const RecRange& recovery_data,
+                  ErrorReport* out_report,
+                  Workspace& workspace) const noexcept {
+        const size_t K = original_count();
+        const size_t R = recovery_count();
+        if (std::size(original_data) != K || std::size(recovery_data) != R) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        const size_t need_const =
+            (detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K) +
+            (detail::kIsDirectConstVoidRange<RecRange> ? 0u : R);
+        if (need_const > 0u && !workspace.ensure_pointer_staging_noexcept(need_const, 0u)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
+
+        size_t const_off = 0u;
+        const void* const* orig_c = nullptr;
+        if constexpr (detail::kIsDirectConstVoidRange<OrigRange>) {
+            orig_c = std::data(original_data);
+        } else {
+            const auto* src = std::data(original_data);
+            for (size_t i = 0u; i < K; ++i) {
+                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(src[i]);
+            }
+            orig_c = workspace.stage_const_ptrs_.data() + const_off;
+            const_off += K;
+        }
+
+        const void* const* rec_c = nullptr;
+        if constexpr (detail::kIsDirectConstVoidRange<RecRange>) {
+            rec_c = std::data(recovery_data);
+        } else {
+            const auto* src = std::data(recovery_data);
+            for (size_t r = 0u; r < R; ++r) {
+                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(src[r]);
+            }
+            rec_c = (R > 0u) ? (workspace.stage_const_ptrs_.data() + const_off) : nullptr;
+            const_off += R;
+        }
+
+        return cheetah_plan_locate(plan_.get(), buffer_bytes, orig_c, rec_c,
+                                   out_report, workspace.data(), workspace.size());
+    }
+
+    // C++20 contiguous range overload for DATA_ONLY (accepts read-only recovery_data range!).
+    template <detail::ContiguousMutPointerRange OrigRange,
+              detail::ContiguousPointerRange RecRange,
+              detail::ContiguousMutPointerRange OutOrigRange>
+    Result correct(size_t buffer_bytes,
+                   const OrigRange& original_data,
+                   const RecRange& recovery_data,
+                   const OutOrigRange& recovered_original,
+                   ErrorReport* out_report,
+                   Workspace& workspace) const noexcept {
+        const size_t K = original_count();
+        const size_t R = recovery_count();
+        if (std::size(original_data) != K ||
+            std::size(recovery_data) != R ||
+            std::size(recovered_original) != K) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        const size_t need_const = detail::kIsDirectConstVoidRange<RecRange> ? 0u : R;
+        const size_t need_mut =
+            (detail::kIsDirectMutVoidRange<OrigRange> ? 0u : K) +
+            (detail::kIsDirectMutVoidRange<OutOrigRange> ? 0u : K);
+        if ((need_const > 0u || need_mut > 0u) &&
+            !workspace.ensure_pointer_staging_noexcept(need_const, need_mut)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
+
+        size_t mut_off = 0u;
+        void* const* orig_c = nullptr;
+        if constexpr (detail::kIsDirectMutVoidRange<OrigRange>) {
+            orig_c = std::data(original_data);
+        } else {
+            const auto* src = std::data(original_data);
+            for (size_t i = 0u; i < K; ++i) {
+                workspace.stage_mut_ptrs_[mut_off + i] = static_cast<void*>(src[i]);
+            }
+            orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
+            mut_off += K;
+        }
+
+        const void* const* rec_c = nullptr;
+        if constexpr (detail::kIsDirectConstVoidRange<RecRange>) {
+            rec_c = std::data(recovery_data);
+        } else {
+            const auto* src = std::data(recovery_data);
+            for (size_t r = 0u; r < R; ++r) {
+                workspace.stage_const_ptrs_[r] = static_cast<const void*>(src[r]);
+            }
+            rec_c = (R > 0u) ? workspace.stage_const_ptrs_.data() : nullptr;
+        }
+
+        void* const* out_orig_c = nullptr;
+        if constexpr (detail::kIsDirectMutVoidRange<OutOrigRange>) {
+            out_orig_c = std::data(recovered_original);
+        } else {
+            const auto* src = std::data(recovered_original);
+            for (size_t i = 0u; i < K; ++i) {
+                workspace.stage_mut_ptrs_[mut_off + i] = static_cast<void*>(src[i]);
+            }
+            out_orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
+            mut_off += K;
+        }
+
+        return cheetah_plan_correct(plan_.get(), buffer_bytes, orig_c,
+                                    const_cast<void* const*>(rec_c), out_orig_c, nullptr,
+                                    CHEETAH_CORRECT_DATA_ONLY, out_report,
+                                    workspace.data(), workspace.size());
+    }
+
+    // C++20 contiguous range overload for full correct() (DATA_ONLY / ALL / LOCATE_ONLY).
+    template <detail::ContiguousMutPointerRange OrigRange,
+              detail::ContiguousMutPointerRange RecRange,
+              detail::ContiguousMutPointerRange OutOrigRange,
+              detail::ContiguousMutPointerRange OutRecRange>
+    Result correct(size_t buffer_bytes,
+                   const OrigRange& original_data,
+                   const RecRange& recovery_data,
+                   const OutOrigRange& recovered_original,
+                   const OutRecRange& recovered_recovery,
+                   uint32_t correct_flags,
+                   ErrorReport* out_report,
+                   Workspace& workspace) const noexcept {
+        const size_t K = original_count();
+        const size_t R = recovery_count();
+        if (std::size(original_data) != K ||
+            std::size(recovery_data) != R ||
+            std::size(recovered_original) != K ||
+            std::size(recovered_recovery) != R) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        const size_t need_mut =
+            (detail::kIsDirectMutVoidRange<OrigRange> ? 0u : K) +
+            (detail::kIsDirectMutVoidRange<RecRange> ? 0u : R) +
+            (detail::kIsDirectMutVoidRange<OutOrigRange> ? 0u : K) +
+            (detail::kIsDirectMutVoidRange<OutRecRange> ? 0u : R);
+        if (need_mut > 0u && !workspace.ensure_pointer_staging_noexcept(0u, need_mut)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
+
+        size_t mut_off = 0u;
+        void* const* orig_c = nullptr;
+        if constexpr (detail::kIsDirectMutVoidRange<OrigRange>) {
+            orig_c = std::data(original_data);
+        } else {
+            const auto* src = std::data(original_data);
+            for (size_t i = 0u; i < K; ++i) {
+                workspace.stage_mut_ptrs_[mut_off + i] = static_cast<void*>(src[i]);
+            }
+            orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
+            mut_off += K;
+        }
+
+        void* const* rec_c = nullptr;
+        if constexpr (detail::kIsDirectMutVoidRange<RecRange>) {
+            rec_c = std::data(recovery_data);
+        } else {
+            const auto* src = std::data(recovery_data);
+            for (size_t r = 0u; r < R; ++r) {
+                workspace.stage_mut_ptrs_[mut_off + r] = static_cast<void*>(src[r]);
+            }
+            rec_c = (R > 0u) ? (workspace.stage_mut_ptrs_.data() + mut_off) : nullptr;
+            mut_off += R;
+        }
+
+        void* const* out_orig_c = nullptr;
+        if constexpr (detail::kIsDirectMutVoidRange<OutOrigRange>) {
+            out_orig_c = std::data(recovered_original);
+        } else {
+            const auto* src = std::data(recovered_original);
+            for (size_t i = 0u; i < K; ++i) {
+                workspace.stage_mut_ptrs_[mut_off + i] = static_cast<void*>(src[i]);
+            }
+            out_orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
+            mut_off += K;
+        }
+
+        void* const* out_rec_c = nullptr;
+        if constexpr (detail::kIsDirectMutVoidRange<OutRecRange>) {
+            out_rec_c = std::data(recovered_recovery);
+        } else {
+            const auto* src = std::data(recovered_recovery);
+            for (size_t r = 0u; r < R; ++r) {
+                workspace.stage_mut_ptrs_[mut_off + r] = static_cast<void*>(src[r]);
+            }
+            out_rec_c = (R > 0u) ? (workspace.stage_mut_ptrs_.data() + mut_off) : nullptr;
+            mut_off += R;
+        }
+
+        return cheetah_plan_correct(plan_.get(), buffer_bytes, orig_c, rec_c,
+                                    out_orig_c, out_rec_c, correct_flags, out_report,
+                                    workspace.data(), workspace.size());
     }
 
 private:

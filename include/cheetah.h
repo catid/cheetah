@@ -87,9 +87,10 @@ extern "C" {
 #endif
 
 #define CHEETAH_VERSION_MAJOR 1u
-#define CHEETAH_VERSION_MINOR 0u
+#define CHEETAH_VERSION_MINOR 1u
 #define CHEETAH_VERSION_PATCH 0u
 #define CHEETAH_API_VERSION   1u
+#define CHEETAH_HAS_SHARD_EC  1u
 
 #define CHEETAH_MAX_SHARDS    16777216u
 #define CHEETAH_ALIGNMENT     64u
@@ -108,7 +109,9 @@ typedef enum CheetahResult {
     CHEETAH_PLATFORM_UNSUPPORTED = -8, /* Explicitly requested cpu_isa is unavailable on host CPU. */
     CHEETAH_NOT_INITIALIZED      = -9, /* cheetah_init() has not succeeded yet. */
     CHEETAH_OUT_OF_MEMORY        = -10,
-    CHEETAH_INTERNAL_ERROR       = -11
+    CHEETAH_INTERNAL_ERROR       = -11,
+    CHEETAH_DATA_CORRUPTED       = -12, /* Intact-stripe verify detected parity mismatch. */
+    CHEETAH_UNCORRECTABLE        = -13  /* Errors + erasures exceed RS correction radius or cannot be uniquely corrected. */
 } CheetahResult;
 
 /* Reed-Solomon engine selection.
@@ -137,8 +140,28 @@ typedef enum CheetahCpuIsa {
 } CheetahCpuIsa;
 
 /* Flags for cheetah_plan_decode_ex(). */
-#define CHEETAH_DECODE_DATA_ONLY 0u /* Recover lost original shards only (erased parity may be NULL). */
-#define CHEETAH_DECODE_ALL       1u /* Recover both lost original shards and lost recovery shards. */
+#define CHEETAH_DECODE_DATA_ONLY    0u /* Recover lost original shards only (erased parity may be NULL). */
+#define CHEETAH_DECODE_ALL          1u /* Recover both lost original shards and lost recovery shards. */
+
+/* Shard-level errors-and-erasures correction flags for cheetah_plan_correct(). */
+#define CHEETAH_CORRECT_DATA_ONLY   0u /* Repair corrupted + recover erased original shards only (parities read-only). */
+#define CHEETAH_CORRECT_ALL         1u /* Repair corrupted + recover erased original and recovery shards. */
+#define CHEETAH_CORRECT_LOCATE_ONLY 2u /* Detect & report error_indices without mutating any shard or recovered_* buffer. */
+#define CHEETAH_REPORT_TRUNCATED    1u /* CheetahErrorReport.flags_out bit 0: set iff num_errors > max_locations. */
+
+/* Output report for cheetah_plan_locate() and cheetah_plan_correct().
+   Caller must initialize `struct_size = sizeof(CheetahErrorReport)` (24 B on ILP32, 32 B on LP64),
+   `max_locations`, and `error_indices` (required non-NULL iff `max_locations > 0`). */
+typedef struct CheetahErrorReport {
+    uint32_t  struct_size;    /* IN:  must equal sizeof(CheetahErrorReport). */
+    uint32_t  max_locations;  /* IN:  capacity of error_indices[]; may be 0 (error_indices ignored). */
+    uint32_t* error_indices;  /* IN/OUT: buffer of >= max_locations uint32_t (non-NULL iff max_locations > 0).
+                                         On CHEETAH_SUCCESS, receives min(num_errors, max_locations) sorted ascending
+                                         indices in [0, K+R): [0..K-1] original, [K..K+R-1] recovery. */
+    uint32_t  num_errors;     /* OUT: total unknown corrupted shard count found (full count even when truncated). */
+    uint32_t  num_erasures;   /* OUT: total known NULL erasure count s = s_D + s_P observed. */
+    uint32_t  flags_out;      /* OUT: bit 0 = CHEETAH_REPORT_TRUNCATED iff num_errors > max_locations; others 0. */
+} CheetahErrorReport;
 
 /* Configuration options for plan creation and workspace queries. */
 typedef struct CheetahOptions {
@@ -329,6 +352,98 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_decode_ex(const CheetahPlan* plan,
                                                     uint32_t decode_flags,
                                                     void* workspace,
                                                     size_t workspace_bytes);
+
+/* ============================================================================
+   Shard-Level Integrity Verification & Errors-and-Erasures Correction (v1.1+)
+   ============================================================================ */
+
+/*
+    Minimum workspace size in bytes required for cheetah_plan_verify() at `buffer_bytes`.
+    Returns 0 if `plan` is NULL, `buffer_bytes` is invalid, `recovery_count == 0`, sizing
+    overflows, OR the plan is a valid 0-byte XOR-only verifier (e.g., R == 1 RAID-5 where
+    workspace == NULL, workspace_bytes == 0 succeeds).
+*/
+CHEETAH_EXPORT size_t cheetah_plan_verify_workspace_bytes(const CheetahPlan* plan,
+                                                          size_t buffer_bytes);
+
+/*
+    Fast fused intact-stripe parity verification (zero external R * tile syndrome buffer,
+    zero hot-path heap allocations, 100% supported across ALL engines including FAFFT*).
+    All original_data[0..K-1] and recovery_data[0..R-1] entries must be non-NULL and
+    64-byte aligned.
+    Returns:
+      - CHEETAH_SUCCESS        iff every computed parity byte matches recovery_data[]
+      - CHEETAH_DATA_CORRUPTED iff any parity mismatch is detected (with early tile exit)
+      - CHEETAH_UNSUPPORTED    if recovery_count == 0
+      - Standard argument / size / alignment / workspace error codes otherwise.
+*/
+CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
+                                                 size_t buffer_bytes,
+                                                 const void* const* original_data,
+                                                 const void* const* recovery_data,
+                                                 void* workspace,
+                                                 size_t workspace_bytes);
+
+/*
+    Minimum workspace size in bytes required for cheetah_plan_locate() and
+    cheetah_plan_correct() at `buffer_bytes`.
+    Returns 0 if `plan` is NULL, `buffer_bytes` is invalid, `recovery_count == 0`, the plan
+    uses an explicit FAFFT* engine (verify-only), or target-width sizing overflows.
+*/
+CHEETAH_EXPORT size_t cheetah_plan_correct_workspace_bytes(const CheetahPlan* plan,
+                                                           size_t buffer_bytes);
+
+/*
+    Pure read-only shard-level error location across intact or partially erased stripes
+    (equivalent to cheetah_plan_correct() with CHEETAH_CORRECT_LOCATE_ONLY and zero
+    const_cast for read-only / mmap'd buffers).
+    Supported on DIRECT, GF256_LCH, TOWER_LCH, and AUTO (up to N = 16,777,216).
+    Explicit FAFFT / FAFFT_DIRECT / FAFFT_DEG4 return CHEETAH_UNSUPPORTED.
+    Detects up to e corrupted unknown shards alongside s NULL erasures whenever
+    2*e + s <= recovery_count (bounded-distance RS decoding).
+    Never mutates any input shard buffer.
+*/
+CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
+                                                 size_t buffer_bytes,
+                                                 const void* const* original_data,
+                                                 const void* const* recovery_data,
+                                                 CheetahErrorReport* out_report,
+                                                 void* workspace,
+                                                 size_t workspace_bytes);
+
+/*
+    Atomic shard-level errors-and-erasures self-healing (Verify-Then-Commit):
+      - `original_data[i] == NULL` => known erasure recovered into `recovered_original[i]`
+      - `original_data[i] != NULL` => surviving shard; repaired in-place iff corrupted
+      - `recovery_data[r] == NULL` => known erasure recovered into `recovered_recovery[r]`
+                                      when `(correct_flags & CHEETAH_CORRECT_ALL)`
+      - `recovery_data[r] != NULL` => surviving parity; repaired in-place iff corrupted
+                                      and `(correct_flags & CHEETAH_CORRECT_ALL)`
+                                      (strictly read-only under CHEETAH_CORRECT_DATA_ONLY!)
+      - `correct_flags`: CHEETAH_CORRECT_DATA_ONLY (0), CHEETAH_CORRECT_ALL (1),
+                         CHEETAH_CORRECT_LOCATE_ONLY (2), or (ALL | LOCATE_ONLY) (3;
+                         LOCATE_ONLY takes precedence and recovered_* may be NULL).
+      - `out_report`: optional (may be NULL). On preflight / argument / size / alignment /
+                      workspace / unsupported errors, `out_report` and `error_indices[]`
+                      are NEVER touched. On CHEETAH_NEED_MORE_DATA or CHEETAH_UNCORRECTABLE,
+                      `num_errors = 0, num_erasures = s, flags_out = 0` is written and
+                      `error_indices[]` is untouched.
+    Atomicity: if CHEETAH_UNCORRECTABLE or any error is returned, ZERO bytes of any
+    caller shard or recovered_* buffer are modified.
+    Disjointness: all writable shard buffers, recovered_* buffers, pointer arrays,
+    out_report, error_indices, and workspace must be mutually non-overlapping, and input
+    buffers / pointer arrays must remain stable for the duration of the call.
+*/
+CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,
+                                                  size_t buffer_bytes,
+                                                  void* const* original_data,
+                                                  void* const* recovery_data,
+                                                  void* const* recovered_original,
+                                                  void* const* recovered_recovery,
+                                                  uint32_t correct_flags,
+                                                  CheetahErrorReport* out_report,
+                                                  void* workspace,
+                                                  size_t workspace_bytes);
 
 #ifdef __cplusplus
 }

@@ -33,6 +33,7 @@
 #include "portable/portable_factory.hpp"
 #include "regime2a/r2a_kernel_table.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
+#include "shard_ec/shard_ec.hpp"
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 #include "fafft/regime0_direct.hpp"
@@ -1375,6 +1376,121 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_decode(const CheetahPlan* plan,
     return cheetah_plan_decode_ex(plan, buffer_bytes, original_data, recovery_data,
                                   recovered_original, nullptr, CHEETAH_DECODE_DATA_ONLY,
                                   workspace, workspace_bytes);
+}
+
+CHEETAH_EXPORT size_t cheetah_plan_verify_workspace_bytes(const CheetahPlan* plan,
+                                                          size_t buffer_bytes) {
+    try {
+        if (!plan) return 0u;
+        size_t req = 0u;
+        if (!fafft::shard_ec::layout_verify_workspace(
+                plan->codec.get(), plan->original_count, plan->recovery_count, buffer_bytes, req)) {
+            return 0u;
+        }
+        return req;
+    } catch (...) {
+        return 0u;
+    }
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
+                                                 size_t buffer_bytes,
+                                                 const void* const* original_data,
+                                                 const void* const* recovery_data,
+                                                 void* workspace,
+                                                 size_t workspace_bytes) {
+    try {
+        if (!cheetah_internal::is_initialized_ok()) {
+            return CHEETAH_NOT_INITIALIZED;
+        }
+        if (!plan) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (plan->pool) {
+            std::lock_guard<std::mutex> lk(plan->pool_mutex);
+            return fafft::shard_ec::execute_plan_verify(
+                plan->codec.get(), plan->original_count, plan->recovery_count,
+                plan->resolved_engine, plan->resolved_isa, buffer_bytes,
+                original_data, recovery_data, workspace, workspace_bytes,
+                plan->pool.get());
+        }
+        return fafft::shard_ec::execute_plan_verify(
+            plan->codec.get(), plan->original_count, plan->recovery_count,
+            plan->resolved_engine, plan->resolved_isa, buffer_bytes,
+            original_data, recovery_data, workspace, workspace_bytes, nullptr);
+    } catch (const std::bad_alloc&) {
+        return CHEETAH_OUT_OF_MEMORY;
+    } catch (...) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+}
+
+CHEETAH_EXPORT size_t cheetah_plan_correct_workspace_bytes(const CheetahPlan* plan,
+                                                           size_t buffer_bytes) {
+    try {
+        if (!plan) return 0u;
+        size_t req = 0u;
+        if (!fafft::shard_ec::layout_correct_workspace(
+                plan->codec.get(), plan->original_count, plan->recovery_count, buffer_bytes, req)) {
+            return 0u;
+        }
+        return req;
+    } catch (...) {
+        return 0u;
+    }
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
+                                                 size_t buffer_bytes,
+                                                 const void* const* original_data,
+                                                 const void* const* recovery_data,
+                                                 CheetahErrorReport* out_report,
+                                                 void* workspace,
+                                                 size_t workspace_bytes) {
+    return cheetah_plan_correct(
+        plan, buffer_bytes,
+        const_cast<void* const*>(original_data),
+        const_cast<void* const*>(recovery_data),
+        nullptr, nullptr, CHEETAH_CORRECT_LOCATE_ONLY,
+        out_report, workspace, workspace_bytes);
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,
+                                                  size_t buffer_bytes,
+                                                  void* const* original_data,
+                                                  void* const* recovery_data,
+                                                  void* const* recovered_original,
+                                                  void* const* recovered_recovery,
+                                                  uint32_t correct_flags,
+                                                  CheetahErrorReport* out_report,
+                                                  void* workspace,
+                                                  size_t workspace_bytes) {
+    try {
+        if (!cheetah_internal::is_initialized_ok()) {
+            return CHEETAH_NOT_INITIALIZED;
+        }
+        if (!plan) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (plan->pool) {
+            std::lock_guard<std::mutex> lk(plan->pool_mutex);
+            return fafft::shard_ec::execute_plan_correct(
+                plan->codec.get(), plan->original_count, plan->recovery_count,
+                plan->resolved_engine, plan->resolved_isa, buffer_bytes,
+                original_data, recovery_data, recovered_original, recovered_recovery,
+                correct_flags, out_report, workspace, workspace_bytes,
+                plan->pool.get());
+        }
+        return fafft::shard_ec::execute_plan_correct(
+            plan->codec.get(), plan->original_count, plan->recovery_count,
+            plan->resolved_engine, plan->resolved_isa, buffer_bytes,
+            original_data, recovery_data, recovered_original, recovered_recovery,
+            correct_flags, out_report, workspace, workspace_bytes, nullptr);
+    } catch (const std::bad_alloc&) {
+        return CHEETAH_OUT_OF_MEMORY;
+    } catch (...) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
 }
 
 CHEETAH_EXPORT CheetahResult cheetah_encode(size_t buffer_bytes,

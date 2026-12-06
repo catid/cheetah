@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "portable_kernels.hpp"
+#include "shard_ec/shard_ec_kernels.hpp"
 #include "split_nibble_tables.hpp"
 
 namespace {
@@ -1860,6 +1861,411 @@ struct PortableKernelImpl {
 
     static const PortableKernelTable& portable_table() noexcept {
         return kTable;
+    }
+
+    // ========================================================================
+    // Part 4: Shard-EC Kernel Table (Exact 5-ISA Bit-For-Bit Parity)
+    // ========================================================================
+
+    static uint32_t pk_tower32_mul(uint32_t a, uint32_t b, uint8_t alpha, uint16_t beta) noexcept {
+        const uint16_t a0 = static_cast<uint16_t>(a & 0xFFFFu);
+        const uint16_t a1 = static_cast<uint16_t>(a >> 16u);
+        const uint16_t b0 = static_cast<uint16_t>(b & 0xFFFFu);
+        const uint16_t b1 = static_cast<uint16_t>(b >> 16u);
+        const uint16_t p0 = pk_tower_mul(a0, b0, alpha);
+        const uint16_t p1 = pk_tower_mul(beta, pk_tower_mul(a1, b1, alpha), alpha);
+        const uint16_t p2 = pk_tower_mul(static_cast<uint16_t>(a0 ^ a1),
+                                         static_cast<uint16_t>(b0 ^ b1), alpha);
+        return static_cast<uint32_t>(static_cast<uint16_t>(p0 ^ p1)) |
+               (static_cast<uint32_t>(static_cast<uint16_t>(p0 ^ p2)) << 16u);
+    }
+
+    static Tower32Twiddle pk_make_twiddle32(uint32_t w, uint8_t alpha, uint16_t beta) noexcept {
+        Tower32Twiddle tw{};
+        const uint16_t w0 = static_cast<uint16_t>(w & 0xFFFFu);
+        const uint16_t w1 = static_cast<uint16_t>(w >> 16u);
+        tw.m0 = pk_make_twiddle(w0, alpha);
+        tw.m1 = pk_make_twiddle(pk_tower_mul(beta, w1, alpha), alpha);
+        tw.m2 = pk_make_twiddle(static_cast<uint16_t>(w0 ^ w1), alpha);
+        if (w1 == 0u) {
+            if (w0 == 0u) tw.kind = Twiddle32Kind::Zero;
+            else if (w0 == 1u) tw.kind = Twiddle32Kind::One;
+            else if ((w0 >> 8u) == 0u) tw.kind = Twiddle32Kind::GF256;
+            else tw.kind = Twiddle32Kind::GF65536;
+        } else if (w0 == 0u) {
+            tw.kind = Twiddle32Kind::ImaginaryV;
+        } else if (w0 == w1) {
+            tw.kind = Twiddle32Kind::DiagonalV;
+        } else {
+            tw.kind = Twiddle32Kind::General32;
+        }
+        return tw;
+    }
+
+    static size_t sec_first_nonzero_lane_gf8(const uint8_t* buf, size_t len) noexcept {
+        size_t i = 0u;
+        for (; i + 8u <= len; i += 8u) {
+            uint64_t w;
+            std::memcpy(&w, buf + i, 8u);
+            if (w != 0u) {
+                for (size_t k = 0u; k < 8u; ++k) {
+                    if (buf[i + k] != 0u) return i + k;
+                }
+            }
+        }
+        for (; i < len; ++i) {
+            if (buf[i] != 0u) return i;
+        }
+        return ~size_t{0u};
+    }
+
+    static size_t sec_first_diff_lane_gf8(
+        const uint8_t* a, const uint8_t* b, size_t len) noexcept {
+        size_t i = 0u;
+        for (; i + 8u <= len; i += 8u) {
+            uint64_t va, vb;
+            std::memcpy(&va, a + i, 8u);
+            std::memcpy(&vb, b + i, 8u);
+            if (va != vb) {
+                for (size_t k = 0u; k < 8u; ++k) {
+                    if (a[i + k] != b[i + k]) return i + k;
+                }
+            }
+        }
+        for (; i < len; ++i) {
+            if (a[i] != b[i]) return i;
+        }
+        return ~size_t{0u};
+    }
+
+    static size_t sec_first_nonzero_lane_gf16(
+        const uint8_t* buf, size_t len, bool planar_altmap) noexcept {
+        if (planar_altmap) {
+            for (size_t i = 0u; i + 64u <= len; i += 64u) {
+                for (size_t j = 0u; j < 32u; j += 8u) {
+                    uint64_t w0, w1;
+                    std::memcpy(&w0, buf + i + j, 8u);
+                    std::memcpy(&w1, buf + i + 32u + j, 8u);
+                    if ((w0 | w1) != 0u) {
+                        for (size_t k = 0u; k < 8u; ++k) {
+                            if ((buf[i + j + k] | buf[i + 32u + j + k]) != 0u) {
+                                return (i >> 1u) + j + k;
+                            }
+                        }
+                    }
+                }
+            }
+            return ~size_t{0u};
+        }
+        const size_t pos = sec_first_nonzero_lane_gf8(buf, len);
+        return (pos == ~size_t{0u}) ? pos : (pos >> 1u);
+    }
+
+    static size_t sec_first_diff_lane_gf16(
+        const uint8_t* a, const uint8_t* b, size_t len, bool planar_altmap) noexcept {
+        if (planar_altmap) {
+            for (size_t i = 0u; i + 64u <= len; i += 64u) {
+                for (size_t j = 0u; j < 32u; j += 8u) {
+                    uint64_t a0, b0, a1, b1;
+                    std::memcpy(&a0, a + i + j, 8u);
+                    std::memcpy(&b0, b + i + j, 8u);
+                    std::memcpy(&a1, a + i + 32u + j, 8u);
+                    std::memcpy(&b1, b + i + 32u + j, 8u);
+                    if (((a0 ^ b0) | (a1 ^ b1)) != 0u) {
+                        for (size_t k = 0u; k < 8u; ++k) {
+                            if (((a[i + j + k] ^ b[i + j + k]) |
+                                 (a[i + 32u + j + k] ^ b[i + 32u + j + k])) != 0u) {
+                                return (i >> 1u) + j + k;
+                            }
+                        }
+                    }
+                }
+            }
+            return ~size_t{0u};
+        }
+        const size_t pos = sec_first_diff_lane_gf8(a, b, len);
+        return (pos == ~size_t{0u}) ? pos : (pos >> 1u);
+    }
+
+    static size_t sec_first_nonzero_lane_gf32(const uint8_t* buf, size_t len) noexcept {
+        size_t i = 0u;
+        for (; i + 128u <= len; i += 128u) {
+            for (size_t j = 0u; j < 32u; j += 8u) {
+                uint64_t w0, w1, w2, w3;
+                std::memcpy(&w0, buf + i + j, 8u);
+                std::memcpy(&w1, buf + i + 32u + j, 8u);
+                std::memcpy(&w2, buf + i + 64u + j, 8u);
+                std::memcpy(&w3, buf + i + 96u + j, 8u);
+                if ((w0 | w1 | w2 | w3) != 0u) {
+                    for (size_t k = 0u; k < 8u; ++k) {
+                        if ((buf[i + j + k] | buf[i + 32u + j + k] |
+                             buf[i + 64u + j + k] | buf[i + 96u + j + k]) != 0u) {
+                            return (i >> 2u) + j + k;
+                        }
+                    }
+                }
+            }
+        }
+        if (i + 64u <= len) {
+            for (size_t k = 0u; k < 16u; ++k) {
+                if ((buf[i + k] | buf[i + 16u + k] |
+                     buf[i + 32u + k] | buf[i + 48u + k]) != 0u) {
+                    return (i >> 2u) + k;
+                }
+            }
+        }
+        return ~size_t{0u};
+    }
+
+    static size_t sec_first_diff_lane_gf32(
+        const uint8_t* a, const uint8_t* b, size_t len) noexcept {
+        size_t i = 0u;
+        for (; i + 128u <= len; i += 128u) {
+            for (size_t j = 0u; j < 32u; j += 8u) {
+                uint64_t a0, b0, a1, b1, a2, b2, a3, b3;
+                std::memcpy(&a0, a + i + j, 8u);
+                std::memcpy(&b0, b + i + j, 8u);
+                std::memcpy(&a1, a + i + 32u + j, 8u);
+                std::memcpy(&b1, b + i + 32u + j, 8u);
+                std::memcpy(&a2, a + i + 64u + j, 8u);
+                std::memcpy(&b2, b + i + 64u + j, 8u);
+                std::memcpy(&a3, a + i + 96u + j, 8u);
+                std::memcpy(&b3, b + i + 96u + j, 8u);
+                if (((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) != 0u) {
+                    for (size_t k = 0u; k < 8u; ++k) {
+                        if (((a[i + j + k] ^ b[i + j + k]) |
+                             (a[i + 32u + j + k] ^ b[i + 32u + j + k]) |
+                             (a[i + 64u + j + k] ^ b[i + 64u + j + k]) |
+                             (a[i + 96u + j + k] ^ b[i + 96u + j + k])) != 0u) {
+                            return (i >> 2u) + j + k;
+                        }
+                    }
+                }
+            }
+        }
+        if (i + 64u <= len) {
+            for (size_t k = 0u; k < 16u; ++k) {
+                if (((a[i + k] ^ b[i + k]) |
+                     (a[i + 16u + k] ^ b[i + 16u + k]) |
+                     (a[i + 32u + k] ^ b[i + 32u + k]) |
+                     (a[i + 48u + k] ^ b[i + 48u + k])) != 0u) {
+                    return (i >> 2u) + k;
+                }
+            }
+        }
+        return ~size_t{0u};
+    }
+
+    static void sec_project_dot_gf8(const uint8_t* __restrict syn_row,
+                                    const uint8_t* const* __restrict weight_cols,
+                                    uint32_t num_cols,
+                                    size_t len,
+                                    uint8_t* __restrict acc_out) noexcept {
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            const uint8_t* __restrict wc = weight_cols[c];
+            uint8_t r = 0u;
+            for (size_t i = 0u; i < len; ++i) {
+                r ^= pk_gf256_mul(syn_row[i], wc[i]);
+            }
+            acc_out[c] ^= r;
+        }
+    }
+
+    static void sec_project_dot_gf16(const uint8_t* __restrict syn_row,
+                                     const uint8_t* const* __restrict weight_cols,
+                                     uint32_t num_cols,
+                                     size_t len,
+                                     uint8_t alpha,
+                                     bool planar_altmap,
+                                     uint16_t* __restrict acc_out) noexcept {
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            const uint8_t* __restrict wc = weight_cols[c];
+            uint8_t p0 = 0u, p1 = 0u, p2 = 0u;
+            if (planar_altmap) {
+                for (size_t i = 0u; i + 64u <= len; i += 64u) {
+                    for (size_t k = 0u; k < 32u; ++k) {
+                        const uint8_t a0 = syn_row[i + k];
+                        const uint8_t a1 = syn_row[i + 32u + k];
+                        const uint8_t b0 = wc[i + k];
+                        const uint8_t b1 = wc[i + 32u + k];
+                        p0 ^= pk_gf256_mul(a0, b0);
+                        p1 ^= pk_gf256_mul(a1, b1);
+                        p2 ^= pk_gf256_mul(static_cast<uint8_t>(a0 ^ a1),
+                                           static_cast<uint8_t>(b0 ^ b1));
+                    }
+                }
+            } else {
+                for (size_t i = 0u; i + 2u <= len; i += 2u) {
+                    const uint8_t a0 = syn_row[i];
+                    const uint8_t a1 = syn_row[i + 1u];
+                    const uint8_t b0 = wc[i];
+                    const uint8_t b1 = wc[i + 1u];
+                    p0 ^= pk_gf256_mul(a0, b0);
+                    p1 ^= pk_gf256_mul(a1, b1);
+                    p2 ^= pk_gf256_mul(static_cast<uint8_t>(a0 ^ a1),
+                                       static_cast<uint8_t>(b0 ^ b1));
+                }
+            }
+            acc_out[c] ^= static_cast<uint16_t>(
+                static_cast<uint8_t>(p0 ^ pk_gf256_mul(alpha, p1)) |
+                (static_cast<uint16_t>(static_cast<uint8_t>(p0 ^ p2)) << 8u));
+        }
+    }
+
+    static void sec_project_dot_gf32(const uint8_t* __restrict syn_row,
+                                     const uint8_t* const* __restrict weight_cols,
+                                     uint32_t num_cols,
+                                     size_t len,
+                                     uint8_t alpha,
+                                     uint16_t beta,
+                                     uint32_t* __restrict acc_out) noexcept {
+        const size_t full_len = len & ~size_t{127u};
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            const uint8_t* __restrict wc = weight_cols[c];
+            uint32_t acc = 0u;
+            for (size_t i = 0u; i < full_len; i += 128u) {
+                for (size_t k = 0u; k < 32u; ++k) {
+                    const uint32_t a = static_cast<uint32_t>(syn_row[i + k]) |
+                                       (static_cast<uint32_t>(syn_row[i + 32u + k]) << 8u) |
+                                       (static_cast<uint32_t>(syn_row[i + 64u + k]) << 16u) |
+                                       (static_cast<uint32_t>(syn_row[i + 96u + k]) << 24u);
+                    const uint32_t b = static_cast<uint32_t>(wc[i + k]) |
+                                       (static_cast<uint32_t>(wc[i + 32u + k]) << 8u) |
+                                       (static_cast<uint32_t>(wc[i + 64u + k]) << 16u) |
+                                       (static_cast<uint32_t>(wc[i + 96u + k]) << 24u);
+                    acc ^= pk_tower32_mul(a, b, alpha, beta);
+                }
+            }
+            if (full_len + 64u <= len) {
+                const uint8_t* sp = syn_row + full_len;
+                const uint8_t* wp = wc + full_len;
+                for (size_t k = 0u; k < 16u; ++k) {
+                    const uint32_t a = static_cast<uint32_t>(sp[k]) |
+                                       (static_cast<uint32_t>(sp[16u + k]) << 8u) |
+                                       (static_cast<uint32_t>(sp[32u + k]) << 16u) |
+                                       (static_cast<uint32_t>(sp[48u + k]) << 24u);
+                    const uint32_t b = static_cast<uint32_t>(wp[k]) |
+                                       (static_cast<uint32_t>(wp[16u + k]) << 8u) |
+                                       (static_cast<uint32_t>(wp[32u + k]) << 16u) |
+                                       (static_cast<uint32_t>(wp[48u + k]) << 24u);
+                    acc ^= pk_tower32_mul(a, b, alpha, beta);
+                }
+            }
+            acc_out[c] ^= acc;
+        }
+    }
+
+    static void sec_scale_gf8(uint8_t* dst, const uint8_t* src,
+                              size_t len, uint8_t c, bool xor_acc) noexcept {
+        if (xor_acc) Ops::scale_xor_buf(dst, src, len, c);
+        else Ops::scale_buf(dst, src, len, c);
+    }
+
+    static void sec_scale_gf16(uint8_t* dst, const uint8_t* src, size_t len,
+                               uint16_t c, uint8_t alpha,
+                               bool planar_altmap, bool xor_acc) noexcept {
+        if (c == 0u) {
+            if (!xor_acc) std::memset(dst, 0, len);
+            return;
+        }
+        if (c == 1u) {
+            if (xor_acc) Ops::xor_buf(dst, src, len);
+            else if (dst != src) std::memcpy(dst, src, len);
+            return;
+        }
+        const TowerTwiddle tw = pk_make_twiddle(c, alpha);
+        if (tw.kind == TwiddleKind::Subfield) {
+            sec_scale_gf8(dst, src, len, tw.k0, xor_acc);
+            return;
+        }
+        if (planar_altmap) {
+            if (xor_acc) tower_scale_xor_planar(dst, src, tw, len);
+            else tower_scale_planar(dst, src, tw, len);
+            return;
+        }
+        alignas(64) uint8_t tmp_pl[64];
+        alignas(64) uint8_t tmp_il[64];
+        for (size_t i = 0u; i + 64u <= len; i += 64u) {
+            deinterleave_64B(tmp_pl, src + i, 64u);
+            tower_scale_planar(tmp_pl, tmp_pl, tw, 64u);
+            if (xor_acc) {
+                interleave_64B(tmp_il, tmp_pl, 64u);
+                Ops::xor_buf(dst + i, tmp_il, 64u);
+            } else {
+                interleave_64B(dst + i, tmp_pl, 64u);
+            }
+        }
+    }
+
+    static void sec_scale_gf32(uint8_t* dst, const uint8_t* src, size_t len,
+                               uint32_t c, uint8_t alpha, uint16_t beta,
+                               bool xor_acc) noexcept {
+        if (c == 0u) {
+            if (!xor_acc) std::memset(dst, 0, len);
+            return;
+        }
+        if (c == 1u) {
+            if (xor_acc) Ops::xor_buf(dst, src, len);
+            else if (dst != src) std::memcpy(dst, src, len);
+            return;
+        }
+        const Tower32Twiddle tw = pk_make_twiddle32(c, alpha, beta);
+        if (tw.kind == Twiddle32Kind::GF256) {
+            sec_scale_gf8(dst, src, len, tw.m0.k0, xor_acc);
+            return;
+        }
+        const size_t full_len = len & ~size_t{127u};
+        if (full_len > 0u) {
+            if (xor_acc) r2b32_tower32_scale_xor(dst, src, tw, full_len);
+            else r2b32_tower32_scale(dst, src, tw, full_len);
+        }
+        if (full_len + 64u <= len) {
+            const uint8_t* sp = src + full_len;
+            uint8_t* dp = dst + full_len;
+            for (size_t k = 0u; k < 16u; ++k) {
+                const uint32_t a = static_cast<uint32_t>(sp[k]) |
+                                   (static_cast<uint32_t>(sp[16u + k]) << 8u) |
+                                   (static_cast<uint32_t>(sp[32u + k]) << 16u) |
+                                   (static_cast<uint32_t>(sp[48u + k]) << 24u);
+                const uint32_t r = pk_tower32_mul(a, c, alpha, beta);
+                if (xor_acc) {
+                    dp[k] ^= static_cast<uint8_t>(r & 0xFFu);
+                    dp[16u + k] ^= static_cast<uint8_t>((r >> 8u) & 0xFFu);
+                    dp[32u + k] ^= static_cast<uint8_t>((r >> 16u) & 0xFFu);
+                    dp[48u + k] ^= static_cast<uint8_t>((r >> 24u) & 0xFFu);
+                } else {
+                    dp[k] = static_cast<uint8_t>(r & 0xFFu);
+                    dp[16u + k] = static_cast<uint8_t>((r >> 8u) & 0xFFu);
+                    dp[32u + k] = static_cast<uint8_t>((r >> 16u) & 0xFFu);
+                    dp[48u + k] = static_cast<uint8_t>((r >> 24u) & 0xFFu);
+                }
+            }
+        }
+    }
+
+    static constexpr fafft::shard_ec::ShardECKernelTable kShardECTable = {
+        Ops::kName,
+        &Ops::xor_and_or_reduce,
+        &Ops::xor_cmp_or_reduce,
+        &Ops::or_reduce,
+        &Ops::xor_buf,
+        &Ops::xor3_buf,
+        &sec_first_nonzero_lane_gf8,
+        &sec_first_nonzero_lane_gf16,
+        &sec_first_nonzero_lane_gf32,
+        &sec_first_diff_lane_gf8,
+        &sec_first_diff_lane_gf16,
+        &sec_first_diff_lane_gf32,
+        &sec_project_dot_gf8,
+        &sec_project_dot_gf16,
+        &sec_project_dot_gf32,
+        &sec_scale_gf8,
+        &sec_scale_gf16,
+        &sec_scale_gf32,
+    };
+
+    static const fafft::shard_ec::ShardECKernelTable& shard_ec_table() noexcept {
+        return kShardECTable;
     }
 };
 

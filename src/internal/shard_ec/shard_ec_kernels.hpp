@@ -1,0 +1,167 @@
+#pragma once
+
+// Strictly pure-POD, zero-STL, zero-COMDAT kernel table for Cheetah Shard-EC
+// (verify_fused, syndrome formation, deterministic first-nonzero/diff lane scanning,
+// native-packet multi-column projection dot products, and GF8/GF16/GF32 row scaling).
+//
+// Architectural discipline (Zero-SIGILL / Zero-COMDAT / 5-ISA Bit-Exact Wire Parity):
+//   - Scalar, SSSE3, AVX2 (no-GFNI), and ARM NEON tables are exported from their
+//     respective isolated-ISA leaf TUs (or portable_kernels_template.hpp).
+//   - AVX2+GFNI table is exported from `src/internal/shard_ec/shard_ec_kernels_gfni.cpp`
+//     (strictly 256-bit VEX AVX2 + VEX GFNI, 0 EVEX, 0 inner-loop YMM spills).
+//   - `get_shard_ec_kernels(uint32_t isa_tier)` is defined ONLY in baseline-ISA
+//     `src/internal/shard_ec/shard_ec.cpp` so this header emits ZERO weak/COMDAT symbols.
+
+#include <cstddef>
+#include <cstdint>
+
+namespace fafft::shard_ec {
+
+struct ShardECKernelTable {
+    const char* isa_name;
+
+    // ------------------------------------------------------------------------
+    // Field-independent 64B-aligned bytewise primitives (`len % 64 == 0`)
+    // ------------------------------------------------------------------------
+
+    // Computes `dst[i] ^= src[i]` for `i in [0..len)` and returns the bitwise OR
+    // of all resulting bytes in `dst[0..len)` (0 iff resulting `dst` is all-zero).
+    uint8_t (*xor_and_or_reduce)(uint8_t* __restrict dst,
+                                 const uint8_t* __restrict src,
+                                 size_t len) noexcept;
+
+    // Read-only fused compare: returns bitwise OR of `(a[i] ^ b[i])` over `[0..len)`
+    // (0 iff `a` and `b` are byte-identical). Does NOT modify `a` or `b`.
+    uint8_t (*xor_cmp_or_reduce)(const uint8_t* __restrict a,
+                                 const uint8_t* __restrict b,
+                                 size_t len) noexcept;
+
+    // Returns bitwise OR of all bytes in `buf[0..len)` (0 iff `buf` is all-zero).
+    uint8_t (*or_reduce)(const uint8_t* __restrict buf,
+                         size_t len) noexcept;
+
+    // Computes `dst[i] ^= src[i]` for `i in [0..len)`.
+    void (*mem_xor)(uint8_t* __restrict dst,
+                    const uint8_t* __restrict src,
+                    size_t len) noexcept;
+
+    // Non-destructive 3-operand XOR: `dst[i] = a[i] ^ b[i]` for `i in [0..len)`.
+    void (*mem_xor3)(uint8_t* __restrict dst,
+                     const uint8_t* __restrict a,
+                     const uint8_t* __restrict b,
+                     size_t len) noexcept;
+
+    // ------------------------------------------------------------------------
+    // Deterministic first-nonzero / first-diff symbol lane scanners
+    //   - Guarantee exact `1T == 64T` deterministic `bad_lane` selection.
+    //   - Return smallest symbol lane index `l` where `sym != 0` (or `a != b`),
+    //     or `~size_t{0}` (`SIZE_MAX`) if every lane is zero (or equal).
+    //   - Layouts (`len % 64 == 0`):
+    //       GF8:  lane `l` at byte `l` (`l in [0..len)`).
+    //       GF16: if `planar_altmap`: 64B packets `[32B lo | 32B hi]`, lane `32*p + k`
+    //             at `(64*p + k, 64*p + 32 + k)`; else interleaved `(2*l, 2*l + 1)`.
+    //       GF32: 128B planar packets `[32B b0 | 32B b1 | 32B b2 | 32B b3]` (32 lanes
+    //             per 128B packet), plus optional final 64B quarter-lane tail when
+    //             `(len & 127) == 64` (16 lanes `[16B b0 | 16B b1 | 16B b2 | 16B b3]`).
+    // ------------------------------------------------------------------------
+
+    size_t (*first_nonzero_lane_gf8)(const uint8_t* buf, size_t len) noexcept;
+    size_t (*first_nonzero_lane_gf16)(const uint8_t* buf,
+                                      size_t len,
+                                      bool planar_altmap) noexcept;
+    size_t (*first_nonzero_lane_gf32)(const uint8_t* buf, size_t len) noexcept;
+
+    size_t (*first_diff_lane_gf8)(const uint8_t* a,
+                                  const uint8_t* b,
+                                  size_t len) noexcept;
+    size_t (*first_diff_lane_gf16)(const uint8_t* a,
+                                   const uint8_t* b,
+                                   size_t len,
+                                   bool planar_altmap) noexcept;
+    size_t (*first_diff_lane_gf32)(const uint8_t* a,
+                                   const uint8_t* b,
+                                   size_t len) noexcept;
+
+    // ------------------------------------------------------------------------
+    // Native-packet multi-column syndrome projection dot products
+    //   - Weight arrays `weight_cols[c]` (`0 <= c < num_cols`) are pre-filled by the
+    //     baseline-ISA orchestrator in the EXACT wire-packet layout of `syn_row`
+    //     (reused across all `R` rows -> O(1) SplitMix64 work per tile!).
+    //   - XOR-accumulates into `acc_out[0..num_cols-1]` (caller initializes `acc_out`).
+    //   - `len % 64 == 0`; all pointers 64B-aligned.
+    // ------------------------------------------------------------------------
+
+    // GF(2^8) (0x11B): `1 <= num_cols <= 4`, `acc_out[c] ^= XOR_i gf256_mul(syn[i], w[c][i])`.
+    void (*project_dot_gf8)(const uint8_t* __restrict syn_row,
+                            const uint8_t* const* __restrict weight_cols,
+                            uint32_t num_cols,
+                            size_t len,
+                            uint8_t* __restrict acc_out) noexcept;
+
+    // GF(2^16) tower `u^2 + u + alpha`: `1 <= num_cols <= 2`.
+    void (*project_dot_gf16)(const uint8_t* __restrict syn_row,
+                             const uint8_t* const* __restrict weight_cols,
+                             uint32_t num_cols,
+                             size_t len,
+                             uint8_t alpha,
+                             bool planar_altmap,
+                             uint16_t* __restrict acc_out) noexcept;
+
+    // GF(2^32) iterated tower `(alpha, beta)`: `1 <= num_cols <= 2`, supports
+    // full 128B planar packets + optional final 64B quarter-lane tail (`(len & 127) == 64`).
+    void (*project_dot_gf32)(const uint8_t* __restrict syn_row,
+                             const uint8_t* const* __restrict weight_cols,
+                             uint32_t num_cols,
+                             size_t len,
+                             uint8_t alpha,
+                             uint16_t beta,
+                             uint32_t* __restrict acc_out) noexcept;
+
+    // ------------------------------------------------------------------------
+    // Constant-scalar row multiply / multiply-accumulate (`len % 64 == 0`)
+    //   - `xor_acc == false`: `dst = c * src` (`dst == src` in-place is SAFE!)
+    //   - `xor_acc == true`:  `dst ^= c * src` (`dst` must not alias `src`)
+    // ------------------------------------------------------------------------
+
+    void (*scale_gf8)(uint8_t* dst,
+                      const uint8_t* src,
+                      size_t len,
+                      uint8_t c,
+                      bool xor_acc) noexcept;
+
+    void (*scale_gf16)(uint8_t* dst,
+                       const uint8_t* src,
+                       size_t len,
+                       uint16_t c,
+                       uint8_t alpha,
+                       bool planar_altmap,
+                       bool xor_acc) noexcept;
+
+    void (*scale_gf32)(uint8_t* dst,
+                       const uint8_t* src,
+                       size_t len,
+                       uint32_t c,
+                       uint8_t alpha,
+                       uint16_t beta,
+                       bool xor_acc) noexcept;
+};
+
+// Per-ISA kernel table getters (implemented in isolated leaf TUs).
+const ShardECKernelTable& get_shard_ec_kernels_scalar() noexcept;
+
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+const ShardECKernelTable& get_shard_ec_kernels_ssse3() noexcept;
+const ShardECKernelTable& get_shard_ec_kernels_avx2() noexcept;
+const ShardECKernelTable& get_shard_ec_kernels_gfni() noexcept;
+#endif
+
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+const ShardECKernelTable& get_shard_ec_kernels_neon() noexcept;
+#endif
+
+// Runtime ISA dispatch by numeric CheetahCpuIsa value:
+//   1 = CHEETAH_ISA_SCALAR, 2 = CHEETAH_ISA_SSSE3, 3 = CHEETAH_ISA_AVX2,
+//   4 = CHEETAH_ISA_AVX2_GFNI, 5 = CHEETAH_ISA_NEON (unknown/unavailable falls back to Scalar).
+const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept;
+
+}  // namespace fafft::shard_ec

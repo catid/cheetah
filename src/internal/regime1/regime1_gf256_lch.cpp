@@ -2,9 +2,11 @@
 
 #include "fafft/regime1_gf256_lch.hpp"
 #include "regime1_kernels_gfni.hpp"
+#include "shard_ec/shard_ec_kernels.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -2607,12 +2609,49 @@ struct Regime1GF256LCH::Impl {
                                 const uint8_t* parity_write_mask,
                                 size_t shard_bytes,
                                 CodecWorkspace& workspace,
-                                PinnedThreadPool* pool) const {
+                                PinnedThreadPool* pool,
+                                size_t data_base_off = 0u,
+                                bool allow_null_data = false) const {
         if (M == 0 || shard_bytes == 0) return CodecStatus::Ok;
 
         if (profile == Regime1Profile::HighRate && M == 1u) {
             if (parity_write_mask && parity_write_mask[0] == 0) return CodecStatus::Ok;
-            return encode_raid5_fastpath(data_shards, parity_shards[0], shard_bytes, pool);
+            if (!allow_null_data && data_base_off == 0u) {
+                return encode_raid5_fastpath(data_shards, parity_shards[0], shard_bytes, pool);
+            }
+            const uint8_t* active_ptrs[256];
+            uint32_t sd = 0u;
+            for (uint32_t j = 0u; j < K; ++j) {
+                if (data_shards[j] != nullptr) active_ptrs[sd++] = data_shards[j] + data_base_off;
+            }
+            if (sd == 0u) {
+                std::memset(parity_shards[0], 0, shard_bytes);
+                return CodecStatus::Ok;
+            }
+            const size_t num_stripes = shard_bytes / 64u;
+            const size_t cb = chunk_bytes;
+            auto run_r = [&](size_t off, size_t len) {
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    const size_t slen = std::min(cb, len - sub);
+                    for (uint32_t jb = 0u; jb < sd; jb += 32u) {
+                        const uint32_t jcnt = std::min<uint32_t>(32u, sd - jb);
+                        const bool last = (jb + jcnt == sd);
+                        raid5_xor_batch_avx2(parity_shards[0], active_ptrs + jb, jcnt, off + sub,
+                                             slen, jb == 0u, last && use_nt_stores);
+                    }
+                }
+                if (use_nt_stores) sfence_x86();
+            };
+            if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
+                strategy == ParallelStrategy::SingleThread) {
+                run_r(0u, shard_bytes);
+            } else {
+                pool->dispatch_shard_chunk_parallel(
+                    num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                        if (sb < se) run_r(sb * 64u, (se - sb) * 64u);
+                    });
+            }
+            return CodecStatus::Ok;
         }
 
         if (profile == Regime1Profile::HighRate) {
@@ -2638,6 +2677,7 @@ struct Regime1GF256LCH::Impl {
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
                     SpinBarrier* bar) {
+                    const size_t src_off = data_base_off + off;
                     uint8_t* acc = slab;
                     uint8_t* tmp = slab + static_cast<size_t>(T) * len;
                     bool acc_init = false;
@@ -2647,19 +2687,19 @@ struct Regime1GF256LCH::Impl {
                         const uint32_t take = std::min(T, mapped_k - pos);
                         if (!has_gl8_conj) {
                             if (!acc_init) {
-                                ifft_slab_from_ptrs(acc, data_shards + pos, off, T, shift, len,
+                                ifft_slab_from_ptrs(acc, data_shards + pos, src_off, T, shift, len,
                                                     take, lt, ts, bar);
                                 acc_init = true;
                             } else {
-                                ifft_slab_from_ptrs_xor_acc(acc, tmp, data_shards + pos, off, T,
+                                ifft_slab_from_ptrs_xor_acc(acc, tmp, data_shards + pos, src_off, T,
                                                             shift, len, take, lt, ts, bar);
                             }
                         } else {
                             uint8_t* dst_blk = acc_init ? tmp : acc;
                             for (uint32_t i = lt; i < T; i += ts) {
-                                if (i < take) {
+                                if (i < take && data_shards[pos + i] != nullptr) {
                                     load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
-                                                     data_shards[pos + i], off, len);
+                                                     data_shards[pos + i], src_off, len);
                                 } else {
                                     std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
                                 }
@@ -2705,12 +2745,14 @@ struct Regime1GF256LCH::Impl {
                     //   h0 = FFT_0(acc, T), delta[j] = h0[M+j] ^ (data[bulk_k+j] if j < spill else 0)
                     fft_slab(acc, T, 0u, len, T, lt, ts, bar);
                     for (uint32_t j = lt; j < spill; j += ts) {
+                        const uint8_t* sp_ptr = data_shards[bulk_k + j];
+                        if (sp_ptr == nullptr) continue;
                         uint8_t* dst_d = acc + static_cast<size_t>(M + j) * len;
                         if (!has_gl8_conj) {
-                            xor_mem_avx2(dst_d, data_shards[bulk_k + j] + off, len);
+                            xor_mem_avx2(dst_d, sp_ptr + src_off, len);
                         } else {
                             uint8_t* scratch = tmp + static_cast<size_t>(M + j) * len;
-                            load_shard_slice(scratch, data_shards[bulk_k + j], off, len);
+                            load_shard_slice(scratch, sp_ptr, src_off, len);
                             xor_mem_avx2(dst_d, scratch, len);
                         }
                     }
@@ -2793,17 +2835,18 @@ struct Regime1GF256LCH::Impl {
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
                     SpinBarrier* bar) {
+                    const size_t src_off = data_base_off + off;
                     uint8_t* coeffs = slab;
                     uint8_t* ev = slab + static_cast<size_t>(P) * len;
                     if (!has_spillover) {
                         if (!has_gl8_conj) {
-                            ifft_slab_from_ptrs(coeffs, data_shards, off, P, 0u, len, K, lt, ts,
+                            ifft_slab_from_ptrs(coeffs, data_shards, src_off, P, 0u, len, K, lt, ts,
                                                 bar);
                         } else {
                             for (uint32_t i = lt; i < P; i += ts) {
-                                if (i < K) {
+                                if (i < K && data_shards[i] != nullptr) {
                                     load_shard_slice(coeffs + static_cast<size_t>(i) * len,
-                                                     data_shards[i], off, len);
+                                                     data_shards[i], src_off, len);
                                 } else {
                                     std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
                                 }
@@ -2813,8 +2856,12 @@ struct Regime1GF256LCH::Impl {
                         }
                     } else {
                         for (uint32_t i = lt; i < K; i += ts) {
-                            load_shard_slice(coeffs + static_cast<size_t>(i) * len,
-                                             data_shards[i], off, len);
+                            if (data_shards[i] != nullptr) {
+                                load_shard_slice(coeffs + static_cast<size_t>(i) * len,
+                                                 data_shards[i], src_off, len);
+                            } else {
+                                std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
+                            }
                         }
                         if (ts > 1u) barrier_sync_r1(bar);
                         if (spill_mode == SpilloverMode::Cauchy) {
@@ -2921,10 +2968,12 @@ struct Regime1GF256LCH::Impl {
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
                 SpinBarrier* bar) {
+                const size_t src_off = data_base_off + off;
                 for (uint32_t i = lt; i < n_par; i += ts) {
-                    if (i < K) {
+                    if (i < K && data_shards[i] != nullptr) {
                         load_and_scale_shard_slice(slab + static_cast<size_t>(i) * len,
-                                                   data_shards[i], off, len, mid_enc_surv_lam[i]);
+                                                   data_shards[i], src_off, len,
+                                                   mid_enc_surv_lam[i]);
                     } else {
                         std::memset(slab + static_cast<size_t>(i) * len, 0, len);
                     }
@@ -2943,6 +2992,360 @@ struct Regime1GF256LCH::Impl {
                 }
                 if (ts > 1u) barrier_sync_r1(bar);
             });
+    }
+
+    // Fused zero-external-syndrome-buffer parity verification (all 3 profiles + M==1 RAID-5).
+    CodecStatus verify_fused_internal(const uint8_t* const* data_shards,
+                                      const uint8_t* const* parity_shards,
+                                      size_t shard_bytes,
+                                      CodecWorkspace& workspace,
+                                      bool& out_match,
+                                      PinnedThreadPool* pool) const {
+        out_match = false;
+        if (M == 0u) return CodecStatus::UnsupportedConfig;
+        if (shard_bytes == 0u) {
+            out_match = true;
+            return CodecStatus::Ok;
+        }
+        const auto& sec = shard_ec::get_shard_ec_kernels_gfni();
+        std::atomic<uint32_t> mismatch{0u};
+
+        // M == 1 RAID-5: 0B workspace (stack-buffered), accepts (NULL, 0) cleanly!
+        if (profile == Regime1Profile::HighRate && M == 1u) {
+            const size_t num_stripes = shard_bytes / 64u;
+            const uint8_t* p_rec = parity_shards[0];
+            auto run_r = [&](size_t off, size_t len) {
+                constexpr size_t kSub = 4096u;
+                alignas(64) uint8_t tmp[kSub];
+                const uint8_t* bsrcs[32];
+                for (size_t sub = 0u; sub < len; sub += kSub) {
+                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                    const size_t slen = std::min(kSub, len - sub);
+                    const size_t cur = off + sub;
+                    for (uint32_t jb = 0u; jb < K; jb += 32u) {
+                        const uint32_t jcnt = std::min<uint32_t>(32u, K - jb);
+                        for (uint32_t u = 0u; u < jcnt; ++u) bsrcs[u] = data_shards[jb + u] + cur;
+                        raid5_xor_batch_avx2(tmp, bsrcs, jcnt, 0u, slen, jb == 0u, false);
+                    }
+                    if (sec.xor_cmp_or_reduce(tmp, p_rec + cur, slen) != 0u) {
+                        mismatch.store(1u, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            };
+            if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
+                strategy == ParallelStrategy::SingleThread) {
+                run_r(0u, shard_bytes);
+            } else {
+                pool->dispatch_shard_chunk_parallel(
+                    num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                        if (sb < se) run_r(sb * 64u, (se - sb) * 64u);
+                    });
+            }
+            out_match = (mismatch.load(std::memory_order_acquire) == 0u);
+            return CodecStatus::Ok;
+        }
+
+        const size_t raw_cap = (size_t{16u} * 1024u * 1024u) / static_cast<size_t>(M);
+        const size_t v_tile_cap = (raw_cap >= 64u) ? ((raw_cap / 64u) * 64u) : size_t{64u};
+
+        auto cmp_row = [&](uint8_t* slab_row, const uint8_t* rec_shard, size_t abs_off,
+                           size_t len, uint8_t scale) noexcept {
+            if (has_gl8_conj) {
+                alignas(64) uint8_t gl8_tmp[4096];
+                for (size_t sub = 0u; sub < len; sub += sizeof(gl8_tmp)) {
+                    const size_t slen = std::min(sizeof(gl8_tmp), len - sub);
+                    gf256_scale_gl8_store_gfni(gl8_tmp, slab_row + sub, scale, gl8_inv, slen,
+                                               false);
+                    if (sec.xor_cmp_or_reduce(gl8_tmp, rec_shard + abs_off + sub, slen) != 0u) {
+                        mismatch.store(1u, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+                return;
+            }
+            if (scale != 1u) {
+                gf256_scale_mem_gfni(slab_row, slab_row, scale, len);
+            }
+            if (sec.xor_cmp_or_reduce(slab_row, rec_shard + abs_off, len) != 0u) {
+                mismatch.store(1u, std::memory_order_relaxed);
+            }
+        };
+
+        for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+            if (mismatch.load(std::memory_order_acquire) != 0u) break;
+            const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
+            CodecStatus st = CodecStatus::Ok;
+
+            if (profile == Regime1Profile::HighRate) {
+                const uint32_t T = block;
+                const uint32_t mapped_k = has_spillover ? bulk_k : K;
+                st = dispatch_tiles(
+                    cur_slice, workspace, pool,
+                    [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                        SpinBarrier* bar) {
+                        if (ts == 1u && mismatch.load(std::memory_order_relaxed) != 0u) return;
+                        const size_t abs_off = base + off;
+                        uint8_t* acc = slab;
+                        uint8_t* tmp = slab + static_cast<size_t>(T) * len;
+                        bool acc_init = false;
+                        uint32_t pos = 0u;
+                        uint32_t shift = T;
+                        while (pos < mapped_k) {
+                            const uint32_t take = std::min(T, mapped_k - pos);
+                            if (!has_gl8_conj) {
+                                if (!acc_init) {
+                                    ifft_slab_from_ptrs(acc, data_shards + pos, abs_off, T, shift,
+                                                        len, take, lt, ts, bar);
+                                    acc_init = true;
+                                } else {
+                                    ifft_slab_from_ptrs_xor_acc(acc, tmp, data_shards + pos,
+                                                                abs_off, T, shift, len, take, lt,
+                                                                ts, bar);
+                                }
+                            } else {
+                                uint8_t* dst_blk = acc_init ? tmp : acc;
+                                for (uint32_t i = lt; i < T; i += ts) {
+                                    if (i < take) {
+                                        load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
+                                                         data_shards[pos + i], abs_off, len);
+                                    } else {
+                                        std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
+                                    }
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                                ifft_slab(dst_blk, T, shift, len, take, lt, ts, bar);
+                                if (acc_init) {
+                                    for (uint32_t i = lt; i < T; i += ts) {
+                                        xor_mem_avx2(acc + static_cast<size_t>(i) * len,
+                                                     tmp + static_cast<size_t>(i) * len, len);
+                                    }
+                                    if (ts > 1u) barrier_sync_r1(bar);
+                                } else {
+                                    acc_init = true;
+                                }
+                            }
+                            pos += take;
+                            shift += T;
+                        }
+                        if (!acc_init) {
+                            for (uint32_t i = lt; i < T; i += ts) {
+                                std::memset(acc + static_cast<size_t>(i) * len, 0, len);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        }
+                        if (!has_spillover) {
+                            fft_slab(acc, T, 0u, len, M, lt, ts, bar);
+                            for (uint32_t r = lt; r < M; r += ts) {
+                                cmp_row(acc + static_cast<size_t>(r) * len, parity_shards[r],
+                                        abs_off, len, 1u);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                            return;
+                        }
+                        fft_slab(acc, T, 0u, len, T, lt, ts, bar);
+                        for (uint32_t j = lt; j < spill; j += ts) {
+                            uint8_t* dst_d = acc + static_cast<size_t>(M + j) * len;
+                            if (!has_gl8_conj) {
+                                xor_mem_avx2(dst_d, data_shards[bulk_k + j] + abs_off, len);
+                            } else {
+                                uint8_t* scratch = tmp + static_cast<size_t>(M + j) * len;
+                                load_shard_slice(scratch, data_shards[bulk_k + j], abs_off, len);
+                                xor_mem_avx2(dst_d, scratch, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (spill_mode == SpilloverMode::Cauchy) {
+                            const uint32_t d = spill_d;
+                            for (uint32_t i = lt; i < M; i += ts) {
+                                uint8_t* row = acc + static_cast<size_t>(i) * len;
+                                const uint8_t* crow =
+                                    spill_cauchy.data() + static_cast<size_t>(i) * d;
+                                for (uint32_t j = 0u; j < d; ++j) {
+                                    gf256_scale_xor_mem_gfni(
+                                        row, acc + static_cast<size_t>(M + j) * len, crow[j], len);
+                                }
+                                cmp_row(row, parity_shards[i], abs_off, len, 1u);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        } else {
+                            for (uint32_t i = lt; i < M; i += ts) {
+                                std::memset(tmp + static_cast<size_t>(i) * len, 0, len);
+                            }
+                            for (uint32_t j = lt; j < spill_d; j += ts) {
+                                gf256_scale_mem_gfni(tmp + static_cast<size_t>(M + j) * len,
+                                                     acc + static_cast<size_t>(M + j) * len,
+                                                     spill_mini_lam_surv[j], len);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                            ifft_slab(tmp, T, 0u, len, T, lt, ts, bar);
+                            formal_deriv_parallel_r1(tmp, T, len, all_unit_deriv,
+                                                     deriv_scale.data(), lt, ts, bar);
+                            fft_slab(tmp, T, 0u, len, M, lt, ts, bar);
+                            for (uint32_t i = lt; i < M; i += ts) {
+                                uint8_t* row = acc + static_cast<size_t>(i) * len;
+                                gf256_scale_xor_mem_gfni(row, tmp + static_cast<size_t>(i) * len,
+                                                         spill_mini_inv_lam_d[i], len);
+                                cmp_row(row, parity_shards[i], abs_off, len, 1u);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        }
+                    });
+            } else if (profile == Regime1Profile::LowRate) {
+                const uint32_t P = block;
+                const uint32_t mapped_r = has_spillover ? bulk_r : M;
+                st = dispatch_tiles(
+                    cur_slice, workspace, pool,
+                    [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                        SpinBarrier* bar) {
+                        if (ts == 1u && mismatch.load(std::memory_order_relaxed) != 0u) return;
+                        const size_t abs_off = base + off;
+                        uint8_t* coeffs = slab;
+                        uint8_t* ev = slab + static_cast<size_t>(P) * len;
+                        if (!has_spillover) {
+                            if (!has_gl8_conj) {
+                                ifft_slab_from_ptrs(coeffs, data_shards, abs_off, P, 0u, len, K,
+                                                    lt, ts, bar);
+                            } else {
+                                for (uint32_t i = lt; i < P; i += ts) {
+                                    if (i < K) {
+                                        load_shard_slice(coeffs + static_cast<size_t>(i) * len,
+                                                         data_shards[i], abs_off, len);
+                                    } else {
+                                        std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
+                                    }
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                                ifft_slab(coeffs, P, 0u, len, K, lt, ts, bar);
+                            }
+                        } else {
+                            for (uint32_t i = lt; i < K; i += ts) {
+                                load_shard_slice(coeffs + static_cast<size_t>(i) * len,
+                                                 data_shards[i], abs_off, len);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (spill_mode == SpilloverMode::Cauchy) {
+                                for (uint32_t j = lt; j < spill_d; j += ts) {
+                                    uint8_t* dst_row = coeffs + static_cast<size_t>(K + j) * len;
+                                    std::memset(dst_row, 0, len);
+                                    const uint8_t* crow =
+                                        spill_cauchy.data() + static_cast<size_t>(j) * K;
+                                    for (uint32_t i = 0u; i < K; ++i) {
+                                        gf256_scale_xor_mem_gfni(
+                                            dst_row, coeffs + static_cast<size_t>(i) * len,
+                                            crow[i], len);
+                                    }
+                                    if (j < spill) {
+                                        if (has_gl8_conj) {
+                                            uint8_t* scratch =
+                                                ev + static_cast<size_t>(K + j) * len;
+                                            gf256_scale_gl8_store_gfni(scratch, dst_row, 1u,
+                                                                       gl8_inv, len, false);
+                                            if (sec.xor_cmp_or_reduce(
+                                                    scratch, parity_shards[bulk_r + j] + abs_off,
+                                                    len) != 0u) {
+                                                mismatch.store(1u, std::memory_order_relaxed);
+                                            }
+                                        } else if (sec.xor_cmp_or_reduce(
+                                                       dst_row, parity_shards[bulk_r + j] + abs_off,
+                                                       len) != 0u) {
+                                            mismatch.store(1u, std::memory_order_relaxed);
+                                        }
+                                    }
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                            } else {
+                                for (uint32_t i = lt; i < K; i += ts) {
+                                    gf256_scale_mem_gfni(ev + static_cast<size_t>(i) * len,
+                                                         coeffs + static_cast<size_t>(i) * len,
+                                                         spill_mini_lam_surv[i], len);
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                                ifft_slab(ev, P, 0u, len, K, lt, ts, bar);
+                                formal_deriv_parallel_r1(ev, P, len, all_unit_deriv,
+                                                         deriv_scale.data(), lt, ts, bar);
+                                fft_slab(ev, P, 0u, len, P, lt, ts, bar);
+                                for (uint32_t j = lt; j < spill_d; j += ts) {
+                                    uint8_t* dst_row = coeffs + static_cast<size_t>(K + j) * len;
+                                    gf256_scale_mem_gfni(dst_row,
+                                                         ev + static_cast<size_t>(K + j) * len,
+                                                         spill_mini_inv_lam_d[j], len);
+                                    if (j < spill) {
+                                        if (has_gl8_conj) {
+                                            uint8_t* scratch =
+                                                ev + static_cast<size_t>(K + j) * len;
+                                            gf256_scale_gl8_store_gfni(scratch, dst_row, 1u,
+                                                                       gl8_inv, len, false);
+                                            if (sec.xor_cmp_or_reduce(
+                                                    scratch, parity_shards[bulk_r + j] + abs_off,
+                                                    len) != 0u) {
+                                                mismatch.store(1u, std::memory_order_relaxed);
+                                            }
+                                        } else if (sec.xor_cmp_or_reduce(
+                                                       dst_row, parity_shards[bulk_r + j] + abs_off,
+                                                       len) != 0u) {
+                                            mismatch.store(1u, std::memory_order_relaxed);
+                                        }
+                                    }
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                            }
+                            if (mapped_r == 0u) return;
+                            ifft_slab(coeffs, P, 0u, len, P, lt, ts, bar);
+                        }
+                        uint32_t p_done = 0u;
+                        uint32_t shift = P;
+                        while (p_done < mapped_r) {
+                            const uint32_t take = std::min(P, mapped_r - p_done);
+                            const bool is_last = (p_done + take >= mapped_r);
+                            uint8_t* ev_buf = is_last ? coeffs : ev;
+                            if (is_last) {
+                                fft_slab(coeffs, P, shift, len, take, lt, ts, bar);
+                            } else {
+                                fft_slab_from_src(ev, coeffs, P, shift, len, take, lt, ts, bar);
+                            }
+                            for (uint32_t i = lt; i < take; i += ts) {
+                                cmp_row(ev_buf + static_cast<size_t>(i) * len,
+                                        parity_shards[p_done + i], abs_off, len, 1u);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                            p_done += take;
+                            shift += P;
+                        }
+                    });
+            } else {
+                // MidRateFull
+                st = dispatch_tiles(
+                    cur_slice, workspace, pool,
+                    [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                        SpinBarrier* bar) {
+                        if (ts == 1u && mismatch.load(std::memory_order_relaxed) != 0u) return;
+                        const size_t abs_off = base + off;
+                        for (uint32_t i = lt; i < n_par; i += ts) {
+                            if (i < K) {
+                                load_and_scale_shard_slice(slab + static_cast<size_t>(i) * len,
+                                                           data_shards[i], abs_off, len,
+                                                           mid_enc_surv_lam[i]);
+                            } else {
+                                std::memset(slab + static_cast<size_t>(i) * len, 0, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                        ifft_slab(slab, n_par, 0u, len, K, lt, ts, bar);
+                        formal_deriv_parallel_r1(slab, n_par, len, all_unit_deriv,
+                                                 deriv_scale.data(), lt, ts, bar);
+                        fft_slab(slab, n_par, 0u, len, N, lt, ts, bar);
+                        for (uint32_t r = lt; r < M; r += ts) {
+                            cmp_row(slab + static_cast<size_t>(K + r) * len, parity_shards[r],
+                                    abs_off, len, mid_enc_inv_ld[r]);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    });
+            }
+            if (st != CodecStatus::Ok) return st;
+        }
+        out_match = (mismatch.load(std::memory_order_acquire) == 0u);
+        return CodecStatus::Ok;
     }
 
     // ========================================================================
@@ -4205,6 +4608,144 @@ CodecStatus Regime1GF256LCH::decode(uint8_t* const* shards,
         if (need && !shards[i]) return CodecStatus::InvalidArguments;
     }
     return impl_->decode_internal(shards, erased_mask, shard_bytes, workspace, pool, mode);
+}
+
+ShardECWireDescriptor Regime1GF256LCH::describe_shard_ec() const noexcept {
+    ShardECWireDescriptor d{};
+    d.family = ShardECFamily::Regime1GF8LCH;
+    d.supports_verify = (impl_->M > 0u);
+    d.supports_correct = (impl_->M > 0u && !impl_->has_gl8_conj &&
+                          impl_->profile != Regime1Profile::MidRateFull);
+    d.field_bits = 8u;
+    d.sym_bytes = 1u;
+    d.packet_bytes = 64u;
+    d.planar_altmap = false;
+    d.K = impl_->K;
+    d.R = impl_->M;
+    d.N = impl_->N;
+    d.T = impl_->block;
+    d.n_par = impl_->n_par;
+    d.eff_cap = kOrder8;
+    d.bulk_k = impl_->bulk_k;
+    d.bulk_r = impl_->bulk_r;
+    d.spill_count = impl_->spill;
+    d.is_highrate = (impl_->profile == Regime1Profile::HighRate);
+    d.is_midrate_full = (impl_->profile == Regime1Profile::MidRateFull);
+    d.has_spillover = impl_->has_spillover;
+    d.has_zero_punctured = impl_->has_zero_punctured();
+    d.use_minilch = (impl_->spill_mode == SpilloverMode::MiniLCH);
+    d.is_raid5 = (impl_->profile == Regime1Profile::HighRate && impl_->M == 1u);
+    bool is_std = (impl_->gamma == 0u);
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        d.basis_v[j] = impl_->basis_v[j];
+        if (impl_->basis_v[j] != kCantor8[j]) is_std = false;
+    }
+    d.use_standard_cantor = is_std;
+    d.gamma = impl_->gamma;
+    d.basis_dim = 8u;
+    d.has_gl8_conj = impl_->has_gl8_conj;
+    d.gl8_fwd = impl_->gl8_fwd;
+    d.gl8_inv = impl_->gl8_inv;
+    d.max_threads = impl_->num_threads_hint;
+    d.hw_ccds = impl_->hw_num_ccds;
+    d.spill_mini_lam_surv_8 =
+        impl_->spill_mini_lam_surv.empty() ? nullptr : impl_->spill_mini_lam_surv.data();
+    d.spill_mini_inv_lam_d_8 =
+        impl_->spill_mini_inv_lam_d.empty() ? nullptr : impl_->spill_mini_inv_lam_d.data();
+    return d;
+}
+
+CodecStatus Regime1GF256LCH::verify_fused(const void* const* original_data,
+                                          const void* const* recovery_data,
+                                          size_t shard_bytes,
+                                          CodecWorkspace& workspace,
+                                          bool& out_match,
+                                          PinnedThreadPool* pool) const {
+    out_match = false;
+    if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
+        return CodecStatus::InvalidArguments;
+    }
+    if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+    const uint8_t* d_ptrs[256];
+    const uint8_t* p_ptrs[256];
+    for (uint32_t j = 0u; j < cfg_.K; ++j) {
+        d_ptrs[j] = static_cast<const uint8_t*>(original_data[j]);
+    }
+    for (uint32_t r = 0u; r < cfg_.M; ++r) {
+        p_ptrs[r] = static_cast<const uint8_t*>(recovery_data[r]);
+    }
+    return impl_->verify_fused_internal(d_ptrs, p_ptrs, shard_bytes, workspace, out_match, pool);
+}
+
+CodecStatus Regime1GF256LCH::encode_slice_zero_null(const void* const* data_shards,
+                                                    size_t byte_offset,
+                                                    uint8_t* const* parity_out,
+                                                    size_t slice_bytes,
+                                                    CodecWorkspace& workspace,
+                                                    PinnedThreadPool* pool) const {
+    if ((slice_bytes & 63u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out) {
+        return CodecStatus::InvalidArguments;
+    }
+    if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
+    for (uint32_t r = 0u; r < cfg_.M; ++r) {
+        if (!parity_out[r]) return CodecStatus::InvalidArguments;
+    }
+    const uint8_t* d_ptrs[256];
+    for (uint32_t j = 0u; j < cfg_.K; ++j) {
+        d_ptrs[j] = static_cast<const uint8_t*>(data_shards[j]);
+    }
+    return impl_->encode_internal(d_ptrs, parity_out, nullptr, slice_bytes, workspace, pool,
+                                  byte_offset, /*allow_null_data=*/true);
+}
+
+bool Regime1GF256LCH::lch_block_fft(uint8_t* slab,
+                                    uint32_t block_idx,
+                                    size_t stride,
+                                    bool inverse,
+                                    PinnedThreadPool* pool) const noexcept {
+    if (!slab || (stride & 63u) != 0u || stride == 0u || impl_->M == 0u ||
+        impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj) {
+        return false;
+    }
+    const uint32_t T = impl_->block;
+    if (T == 0u || static_cast<uint64_t>(block_idx) * T >= impl_->n_par) return false;
+    const uint32_t shift = block_idx * T;
+    if (!pool || pool->num_threads() <= 1u || T <= 4u) {
+        if (inverse) impl_->ifft_slab(slab, T, shift, stride, T, 0u, 1u, nullptr);
+        else impl_->fft_slab(slab, T, shift, stride, T, 0u, 1u, nullptr);
+    } else {
+        pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
+            if (inverse) {
+                impl_->ifft_slab(slab, T, shift, stride, T, ctx.global_tid, ctx.num_threads,
+                                 ctx.global_barrier);
+            } else {
+                impl_->fft_slab(slab, T, shift, stride, T, ctx.global_tid, ctx.num_threads,
+                                ctx.global_barrier);
+            }
+        });
+    }
+    return true;
+}
+
+bool Regime1GF256LCH::lch_formal_deriv(uint8_t* slab,
+                                       size_t stride,
+                                       PinnedThreadPool* pool) const noexcept {
+    if (!slab || (stride & 63u) != 0u || stride == 0u || impl_->M == 0u ||
+        impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj) {
+        return false;
+    }
+    const uint32_t T = impl_->block;
+    if (!pool || pool->num_threads() <= 1u || T <= 4u) {
+        formal_deriv_parallel_r1(slab, T, stride, impl_->all_unit_deriv,
+                                 impl_->deriv_scale.data(), 0u, 1u, nullptr);
+    } else {
+        pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
+            formal_deriv_parallel_r1(slab, T, stride, impl_->all_unit_deriv,
+                                     impl_->deriv_scale.data(), ctx.global_tid, ctx.num_threads,
+                                     ctx.global_barrier);
+        });
+    }
+    return true;
 }
 
 std::vector<uint8_t> Regime1GF256LCH::systematic_eval_points() const {

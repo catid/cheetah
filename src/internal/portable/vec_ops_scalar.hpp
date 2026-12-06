@@ -244,6 +244,82 @@ struct ScalarOps {
             }
         }
     }
+
+    static uint8_t or_reduce(const uint8_t* __restrict buf, size_t nbytes) noexcept {
+        uint64_t acc = 0u;
+        size_t i = 0u;
+        for (; i + 8u <= nbytes; i += 8u) {
+            uint64_t v;
+            std::memcpy(&v, buf + i, 8u);
+            acc |= v;
+        }
+        acc |= (acc >> 32u);
+        acc |= (acc >> 16u);
+        acc |= (acc >> 8u);
+        uint8_t out = static_cast<uint8_t>(acc & 0xFFu);
+        for (; i < nbytes; ++i) out = static_cast<uint8_t>(out | buf[i]);
+        return out;
+    }
+
+    static uint8_t xor_and_or_reduce(uint8_t* __restrict dst,
+                                     const uint8_t* __restrict src,
+                                     size_t nbytes) noexcept {
+        if (src == nullptr) return or_reduce(dst, nbytes);
+        uint64_t acc = 0u;
+        size_t i = 0u;
+        for (; i + 8u <= nbytes; i += 8u) {
+            uint64_t a, b;
+            std::memcpy(&a, dst + i, 8u);
+            std::memcpy(&b, src + i, 8u);
+            a ^= b;
+            std::memcpy(dst + i, &a, 8u);
+            acc |= a;
+        }
+        acc |= (acc >> 32u);
+        acc |= (acc >> 16u);
+        acc |= (acc >> 8u);
+        uint8_t out = static_cast<uint8_t>(acc & 0xFFu);
+        for (; i < nbytes; ++i) {
+            const uint8_t r = static_cast<uint8_t>(dst[i] ^ src[i]);
+            dst[i] = r;
+            out = static_cast<uint8_t>(out | r);
+        }
+        return out;
+    }
+
+    static uint8_t xor_cmp_or_reduce(const uint8_t* __restrict a,
+                                     const uint8_t* __restrict b,
+                                     size_t nbytes) noexcept {
+        uint64_t acc = 0u;
+        size_t i = 0u;
+        for (; i + 8u <= nbytes; i += 8u) {
+            uint64_t va, vb;
+            std::memcpy(&va, a + i, 8u);
+            std::memcpy(&vb, b + i, 8u);
+            acc |= (va ^ vb);
+        }
+        acc |= (acc >> 32u);
+        acc |= (acc >> 16u);
+        acc |= (acc >> 8u);
+        uint8_t out = static_cast<uint8_t>(acc & 0xFFu);
+        for (; i < nbytes; ++i) out = static_cast<uint8_t>(out | static_cast<uint8_t>(a[i] ^ b[i]));
+        return out;
+    }
+
+    static void xor3_buf(uint8_t* __restrict dst,
+                         const uint8_t* __restrict a,
+                         const uint8_t* __restrict b,
+                         size_t nbytes) noexcept {
+        size_t i = 0u;
+        for (; i + 8u <= nbytes; i += 8u) {
+            uint64_t va, vb;
+            std::memcpy(&va, a + i, 8u);
+            std::memcpy(&vb, b + i, 8u);
+            const uint64_t vr = va ^ vb;
+            std::memcpy(dst + i, &vr, 8u);
+        }
+        for (; i < nbytes; ++i) dst[i] = static_cast<uint8_t>(a[i] ^ b[i]);
+    }
 };
 
 }  // namespace

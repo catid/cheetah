@@ -15,4 +15,12 @@ const PortableKernelTable& get_portable_kernels_neon() noexcept {
 
 }  // namespace fafft::portable
 
+namespace fafft::shard_ec {
+
+const ShardECKernelTable& get_shard_ec_kernels_neon() noexcept {
+    return PortableKernelImpl<NeonOps>::shard_ec_table();
+}
+
+}  // namespace fafft::shard_ec
+
 #endif  // defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64)

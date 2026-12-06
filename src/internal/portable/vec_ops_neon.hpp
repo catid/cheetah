@@ -475,6 +475,92 @@ struct NeonOps {
             }
         }
     }
+
+    static CHEETAH_FORCE_INLINE uint8_t neon_h_or_u8(uint8x16_t v) noexcept {
+        const uint8x8_t p = vorr_u8(vget_low_u8(v), vget_high_u8(v));
+        uint8_t tmp[8];
+        vst1_u8(tmp, p);
+        return static_cast<uint8_t>(tmp[0] | tmp[1] | tmp[2] | tmp[3] |
+                                    tmp[4] | tmp[5] | tmp[6] | tmp[7]);
+    }
+
+    static uint8_t or_reduce(const uint8_t* __restrict buf, size_t nbytes) noexcept {
+        uint8x16_t a0 = vdupq_n_u8(0u);
+        uint8x16_t a1 = vdupq_n_u8(0u);
+        size_t i = 0u;
+        for (; i + 64u <= nbytes; i += 64u) {
+            a0 = vorrq_u8(a0, vorrq_u8(vld1q_u8(buf + i), vld1q_u8(buf + i + 32u)));
+            a1 = vorrq_u8(a1, vorrq_u8(vld1q_u8(buf + i + 16u), vld1q_u8(buf + i + 48u)));
+        }
+        for (; i + 16u <= nbytes; i += 16u) a0 = vorrq_u8(a0, vld1q_u8(buf + i));
+        uint8_t out = neon_h_or_u8(vorrq_u8(a0, a1));
+        for (; i < nbytes; ++i) out = static_cast<uint8_t>(out | buf[i]);
+        return out;
+    }
+
+    static uint8_t xor_and_or_reduce(uint8_t* __restrict dst,
+                                     const uint8_t* __restrict src,
+                                     size_t nbytes) noexcept {
+        if (src == nullptr) return or_reduce(dst, nbytes);
+        uint8x16_t a0 = vdupq_n_u8(0u);
+        uint8x16_t a1 = vdupq_n_u8(0u);
+        size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            const uint8x16_t r0 = veorq_u8(vld1q_u8(dst + i), vld1q_u8(src + i));
+            const uint8x16_t r1 = veorq_u8(vld1q_u8(dst + i + 16u), vld1q_u8(src + i + 16u));
+            vst1q_u8(dst + i, r0);
+            vst1q_u8(dst + i + 16u, r1);
+            a0 = vorrq_u8(a0, r0);
+            a1 = vorrq_u8(a1, r1);
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            const uint8x16_t r0 = veorq_u8(vld1q_u8(dst + i), vld1q_u8(src + i));
+            vst1q_u8(dst + i, r0);
+            a0 = vorrq_u8(a0, r0);
+        }
+        uint8_t out = neon_h_or_u8(vorrq_u8(a0, a1));
+        for (; i < nbytes; ++i) {
+            const uint8_t r = static_cast<uint8_t>(dst[i] ^ src[i]);
+            dst[i] = r;
+            out = static_cast<uint8_t>(out | r);
+        }
+        return out;
+    }
+
+    static uint8_t xor_cmp_or_reduce(const uint8_t* __restrict a,
+                                     const uint8_t* __restrict b,
+                                     size_t nbytes) noexcept {
+        uint8x16_t a0 = vdupq_n_u8(0u);
+        uint8x16_t a1 = vdupq_n_u8(0u);
+        size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            a0 = vorrq_u8(a0, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+            a1 = vorrq_u8(a1, veorq_u8(vld1q_u8(a + i + 16u), vld1q_u8(b + i + 16u)));
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            a0 = vorrq_u8(a0, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+        }
+        uint8_t out = neon_h_or_u8(vorrq_u8(a0, a1));
+        for (; i < nbytes; ++i) out = static_cast<uint8_t>(out | static_cast<uint8_t>(a[i] ^ b[i]));
+        return out;
+    }
+
+    static void xor3_buf(uint8_t* __restrict dst,
+                         const uint8_t* __restrict a,
+                         const uint8_t* __restrict b,
+                         size_t nbytes) noexcept {
+        size_t i = 0u;
+        for (; i + 64u <= nbytes; i += 64u) {
+            vst1q_u8(dst + i, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+            vst1q_u8(dst + i + 16u, veorq_u8(vld1q_u8(a + i + 16u), vld1q_u8(b + i + 16u)));
+            vst1q_u8(dst + i + 32u, veorq_u8(vld1q_u8(a + i + 32u), vld1q_u8(b + i + 32u)));
+            vst1q_u8(dst + i + 48u, veorq_u8(vld1q_u8(a + i + 48u), vld1q_u8(b + i + 48u)));
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            vst1q_u8(dst + i, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+        }
+        for (; i < nbytes; ++i) dst[i] = static_cast<uint8_t>(a[i] ^ b[i]);
+    }
 };
 
 }  // namespace

@@ -93,6 +93,15 @@ public:
                        PinnedThreadPool* pool = nullptr,
                        DecodeMode mode = DecodeMode::RecoverAllErased) const override;
 
+    ShardECWireDescriptor describe_shard_ec() const noexcept override;
+
+    CodecStatus verify_fused(const void* const* original_data,
+                             const void* const* recovery_data,
+                             size_t shard_bytes,
+                             CodecWorkspace& workspace,
+                             bool& out_match,
+                             PinnedThreadPool* pool = nullptr) const override;
+
     struct DecodePlan {
         struct Data;
         std::shared_ptr<const Data> data;
@@ -154,6 +163,15 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool = nullptr,
                        DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    ShardECWireDescriptor describe_shard_ec() const noexcept override;
+
+    CodecStatus verify_fused(const void* const* original_data,
+                             const void* const* recovery_data,
+                             size_t shard_bytes,
+                             CodecWorkspace& workspace,
+                             bool& out_match,
+                             PinnedThreadPool* pool = nullptr) const override;
 
     struct DecodePlan {
         struct Data;
@@ -217,6 +235,15 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool = nullptr,
                        DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    ShardECWireDescriptor describe_shard_ec() const noexcept override;
+
+    CodecStatus verify_fused(const void* const* original_data,
+                             const void* const* recovery_data,
+                             size_t shard_bytes,
+                             CodecWorkspace& workspace,
+                             bool& out_match,
+                             PinnedThreadPool* pool = nullptr) const override;
 
     struct DecodePlan {
         struct Data;
@@ -282,6 +309,15 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool = nullptr,
                        DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    ShardECWireDescriptor describe_shard_ec() const noexcept override;
+
+    CodecStatus verify_fused(const void* const* original_data,
+                             const void* const* recovery_data,
+                             size_t shard_bytes,
+                             CodecWorkspace& workspace,
+                             bool& out_match,
+                             PinnedThreadPool* pool = nullptr) const override;
 
     struct DecodePlan {
         struct Data;

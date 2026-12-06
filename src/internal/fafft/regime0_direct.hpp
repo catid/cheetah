@@ -104,6 +104,20 @@ public:
                        PinnedThreadPool* pool = nullptr,
                        DecodeMode mode = DecodeMode::RecoverAllErased) const override;
 
+    ShardECWireDescriptor describe_shard_ec() const noexcept override;
+    CodecStatus verify_fused(const void* const* original_data,
+                             const void* const* recovery_data,
+                             size_t shard_bytes,
+                             CodecWorkspace& workspace,
+                             bool& out_match,
+                             PinnedThreadPool* pool = nullptr) const override;
+    CodecStatus encode_slice_zero_null(const void* const* data_shards,
+                                       size_t byte_offset,
+                                       uint8_t* const* parity_out,
+                                       size_t slice_bytes,
+                                       CodecWorkspace& workspace,
+                                       PinnedThreadPool* pool = nullptr) const override;
+
     const std::vector<uint8_t>& parity_matrix() const noexcept { return parity_mat_; }
 
 private:
@@ -148,6 +162,20 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool = nullptr,
                        DecodeMode mode = DecodeMode::RecoverAllErased) const override;
+
+    ShardECWireDescriptor describe_shard_ec() const noexcept override;
+    CodecStatus verify_fused(const void* const* original_data,
+                             const void* const* recovery_data,
+                             size_t shard_bytes,
+                             CodecWorkspace& workspace,
+                             bool& out_match,
+                             PinnedThreadPool* pool = nullptr) const override;
+    CodecStatus encode_slice_zero_null(const void* const* data_shards,
+                                       size_t byte_offset,
+                                       uint8_t* const* parity_out,
+                                       size_t slice_bytes,
+                                       CodecWorkspace& workspace,
+                                       PinnedThreadPool* pool = nullptr) const override;
 
     uint8_t alpha() const noexcept { return alpha_; }
     bool planar_altmap() const noexcept { return planar_altmap_; }

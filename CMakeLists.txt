@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(cheetah
-    VERSION 1.0.0
+    VERSION 1.1.0
     DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (FAFFT + Subfield-Collapsed Tower-LCH)"
     LANGUAGES C CXX
 )
@@ -96,6 +96,7 @@ set(CHEETAH_BASELINE_SOURCES
     src/internal/regime2b/regime2b_tower_lch32.cpp
     src/internal/portable/portable_codecs.cpp
     src/internal/portable/kernels_scalar.cpp
+    src/internal/shard_ec/shard_ec.cpp
 )
 
 set(CHEETAH_SIMD_LEAF_SOURCES "")
@@ -118,6 +119,7 @@ if(CHEETAH_ARCH_X86_64)
         src/internal/regime2a/gf8_lch_kernels.cpp
         src/internal/regime2b/regime2b_kernels_gfni.cpp
         src/internal/regime2b/regime2b32_kernels_gfni.cpp
+        src/internal/shard_ec/shard_ec_kernels_gfni.cpp
     )
     set(CHEETAH_AVX2_LEAF_SOURCES
         src/internal/portable/kernels_avx2.cpp
