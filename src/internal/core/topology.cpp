@@ -871,6 +871,21 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         num_threads_ = 1;
     }
 
+    // When the caller thread is not pinned (library mode), avoid pinning a
+    // worker onto the caller's current CPU (e.g. num_threads == allowed CPUs
+    // under cgroups/taskset) by swapping the caller's CPU into slot 0.
+    if (!pin_caller_thread && num_threads_ > 1u) {
+        const int caller_cpu = current_cpu_id();
+        if (caller_cpu >= 0) {
+            for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
+                if (assigned_cpus_[tid] == caller_cpu) {
+                    std::swap(assigned_cpus_[0], assigned_cpus_[tid]);
+                    break;
+                }
+            }
+        }
+    }
+
     std::map<int, std::vector<uint32_t>> hw_ccd_to_tids;
     for (uint32_t tid = 0; tid < num_threads_; ++tid) {
         const int hw_ccd = topo.cpu_to_ccd(assigned_cpus_[tid]);
@@ -1055,9 +1070,17 @@ void PinnedThreadPool::dispatch_erased(ErasedTaskFn fn, void* user_data) {
         ep = std::current_exception();
     }
 
+    constexpr uint32_t kDoneYieldThreshold = 8192u;
     for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
+        uint32_t spins = 0u;
         while (worker_done_[tid].done_epoch.load(std::memory_order_acquire) < target_epoch) {
-            cpu_relax();
+            if (spins < kDoneYieldThreshold) {
+                ++spins;
+                cpu_relax();
+            } else {
+                std::this_thread::yield();
+                spins = kDoneYieldThreshold - 256u;
+            }
         }
     }
     if (ep) {

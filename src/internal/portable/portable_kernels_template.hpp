@@ -1680,6 +1680,14 @@ struct PortableKernelImpl {
                                    const Tower32Twiddle* const* __restrict tws,
                                    uint32_t count, size_t off, size_t len,
                                    bool first_batch) noexcept {
+        if (count == 0u) {
+            if (first_batch && len > 0u) {
+                for (uint32_t d = 0u; d < k_out; ++d) {
+                    std::memset(dsts[d] + off, 0, len);
+                }
+            }
+            return;
+        }
         const size_t full128 = len & ~size_t(127u);
         if (full128 > 0u) {
             for (uint32_t j = 0u; j < count; ++j) {

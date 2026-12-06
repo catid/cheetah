@@ -52,6 +52,157 @@ static inline R2B32DecoupledF4 prepare_r2b32_decoupled_f4(uint16_t mu0,
     return p;
 }
 
+// Unconditional 16-byte F2-linear pre-folded GF(2^32) twiddle:
+//   L(W0 + W1*v) = (F(W0), F(beta*W1), F(W0^W1)) with NO kind-based zeroing.
+//   Satisfies L(A ^ B) == L(A) ^ L(B) for ALL A, B in GF(2^32) without exception.
+struct LinTw32 {
+    uint8_t k[16];  // [0..2]=m0, [3..5]=m1, [6..8]=m2, [9..15]=0
+};
+
+static inline constexpr LinTw32 make_lin_tw32(uint32_t w,
+                                              uint8_t alpha = kDefaultTowerAlpha,
+                                              uint16_t beta = kDefaultTower32Beta) noexcept {
+    const uint16_t w0 = tower32_lo16(w);
+    const uint16_t w1 = tower32_hi16(w);
+    const TowerTwiddle m0 = make_tower_twiddle(w0, alpha);
+    const TowerTwiddle m1 = make_tower_twiddle(tower_mul(beta, w1, alpha), alpha);
+    const TowerTwiddle m2 = make_tower_twiddle(static_cast<uint16_t>(w0 ^ w1), alpha);
+    return LinTw32{{m0.k0, m0.k1, m0.k2,
+                    m1.k0, m1.k1, m1.k2,
+                    m2.k0, m2.k1, m2.k2,
+                    0u, 0u, 0u, 0u, 0u, 0u, 0u}};
+}
+
+// Optional SIMD locator & utility ops (nullptr on portable backends -> 100% bit-exact scalar fallback).
+struct R2B32LocatorOps {
+    // Pack/unpack n uint32_t words (n % 32 == 0) <-> n/32 128B planar packets (aliasing dst==src SAFE).
+    void (*pack_u32_to_planar)(uint8_t* dst_planar, const uint32_t* src_u32, uint32_t n) noexcept;
+    void (*unpack_planar_to_u32)(uint32_t* dst_u32, const uint8_t* src_planar, uint32_t n) noexcept;
+
+    // Dynamic 32-wide GF(2^32) pointwise multiply: dst_a[i] = gf_mul(dst_a[i], src_b[i]).
+    void (*gf32_mul_planar)(uint8_t* __restrict dst_a,
+                            const uint8_t* __restrict src_b,
+                            size_t bytes,
+                            uint8_t alpha,
+                            const TowerTwiddle& tw_beta) noexcept;
+    void (*gf32_mul_u32)(uint32_t* __restrict dst_a,
+                         const uint32_t* __restrict src_b,
+                         uint32_t n,
+                         uint8_t alpha,
+                         const TowerTwiddle& tw_beta) noexcept;
+
+    // Within-32-element stages st=0..4 on n_blocks (>= 2, even) 128B planar packets.
+    void (*lch_leaf5_planar)(uint8_t* planar,
+                             uint32_t n_blocks,
+                             const LinTw32* base_tw5,
+                             const LinTw32 (*blk_diff)[24],
+                             const uint8_t (*rel_tw)[9][16],
+                             bool forward) noexcept;
+
+    // 32-lane batched monic subproduct tree for 32 leaves of degrees degs32[0..31] <= 32.
+    // `work16k` must be 64B-aligned with capacity >= 16384 bytes.
+    void (*subproduct_batch32)(const uint32_t* roots,
+                               const uint32_t* starts32,
+                               const uint8_t* degs32,
+                               uint32_t* out_polys,
+                               uint8_t* work16k,
+                               const LinTw32 (*tw_s)[16],
+                               const uint32_t* s_gamma6,
+                               const uint32_t* b6,
+                               const LinTw32& tw_b0,
+                               uint8_t alpha,
+                               const TowerTwiddle& tw_beta) noexcept;
+
+    // 32-lane SIMD Montgomery batch inversion (2-phase: fwd -> baseline 32 scalar inv -> bwd).
+    // `n_blocks = n / 32 >= 2`, `out` must not alias `vals`.
+    void (*mont_fwd_pass)(const uint32_t* __restrict vals,
+                          uint32_t* __restrict out,
+                          uint32_t n_blocks,
+                          uint32_t* __restrict final32_out,
+                          uint8_t alpha,
+                          const TowerTwiddle& tw_beta) noexcept;
+    void (*mont_bwd_pass)(const uint32_t* __restrict vals,
+                          uint32_t* __restrict out,
+                          uint32_t n_blocks,
+                          const uint32_t* __restrict inv32_in,
+                          uint8_t* __restrict scratch256,
+                          uint8_t alpha,
+                          const TowerTwiddle& tw_beta) noexcept;
+
+    // Register-resident branchless LinTw32 few-loss / barycentric accumulators (len > 0, len % 64 == 0).
+    // Note: `srcs[j]` already points to the tile offset; writes to `dst[0 .. len)`.
+    void (*bary32_xor_accum)(uint8_t* __restrict dst0,
+                             const uint8_t* const* __restrict srcs,
+                             uint32_t count, size_t len,
+                             bool first_batch, bool nt_store) noexcept;
+    void (*bary32_accum_1_lin)(uint8_t* __restrict dst0,
+                               const uint8_t* const* __restrict srcs,
+                               const LinTw32* __restrict tw0,
+                               uint32_t count, size_t len,
+                               bool first_batch, bool nt_store) noexcept;
+    void (*bary32_accum_2_lin)(uint8_t* __restrict dst0,
+                               uint8_t* __restrict dst1,
+                               const uint8_t* const* __restrict srcs,
+                               const LinTw32* __restrict tw0,
+                               const LinTw32* __restrict tw1,
+                               uint32_t count, size_t len,
+                               bool first_batch, bool nt_store) noexcept;
+    void (*bary32_accum_1_xor_lin)(uint8_t* __restrict dst_w0,
+                                   uint8_t* __restrict dst_xor,
+                                   const uint8_t* const* __restrict srcs,
+                                   const LinTw32* __restrict tw0,
+                                   uint32_t count, size_t len,
+                                   bool first_batch, bool nt_store) noexcept;
+
+    // Step 6B: Fused L1d GF(2^32) LinTw32 leaf, zero-copy St0 ingress/egress, and batched row stages.
+    void (*tower32_leaf_lin)(uint8_t* slab,
+                             uint32_t size,
+                             size_t stride,
+                             uint32_t st_lo,
+                             uint32_t st_hi,
+                             const LinTw32* base_tw,
+                             const LinTw32 (*tw_diff_lin)[24],
+                             bool forward) noexcept;
+    void (*tower32_st0_inv_from_ptrs)(uint8_t* slab,
+                                      uint32_t size,
+                                      size_t stride,
+                                      const uint8_t* const* src_shards,
+                                      size_t src_off,
+                                      const LinTw32& base_tw0,
+                                      const LinTw32* tw_diff_lin0) noexcept;
+    void (*tower32_st0_fwd_to_ptrs)(const uint8_t* slab,
+                                    uint32_t size,
+                                    size_t stride,
+                                    uint8_t* const* dst_shards,
+                                    size_t dst_off,
+                                    uint32_t out_lim,
+                                    const LinTw32& base_tw0,
+                                    const LinTw32* tw_diff_lin0,
+                                    bool nt_store) noexcept;
+    void (*tower32_r2_rows_lin)(uint8_t* x_base,
+                                uint8_t* y_base,
+                                uint32_t nrows,
+                                size_t stride,
+                                const LinTw32& tw,
+                                bool forward) noexcept;
+    void (*tower16_r4_rows)(uint8_t* p0_base,
+                            uint8_t* p1_base,
+                            uint8_t* p2_base,
+                            uint8_t* p3_base,
+                            uint32_t nrows,
+                            size_t stride,
+                            const TowerTwiddle& tw02,
+                            const TowerTwiddle& tw01,
+                            const TowerTwiddle& tw23,
+                            bool forward) noexcept;
+    void (*sub_r8_rows)(uint8_t* base,
+                        size_t row_step,
+                        uint32_t nrows,
+                        size_t stride,
+                        const uint8_t* tw7,
+                        bool forward) noexcept;
+};
+
 struct R2B32KernelTable {
     const char* isa_name;
 
@@ -157,6 +308,9 @@ struct R2B32KernelTable {
     void (*formal_deriv_cantor_range)(uint8_t* slab, uint32_t n, size_t stride,
                                       size_t col_begin, size_t col_end) noexcept;
     void (*formal_deriv_cantor_row)(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;
+
+    // Optional accelerated SIMD locator ops (defaults to nullptr on portable backends!)
+    const R2B32LocatorOps* loc_ops = nullptr;
 };
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

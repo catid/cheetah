@@ -155,8 +155,18 @@ public:
             arrived_.store(0u, std::memory_order_relaxed);
             generation_.store(gen + 1u, std::memory_order_release);
         } else {
+            // Pure cpu_relax() on uncontended runs (~110us), then periodic yield()
+            // to prevent spin-barrier preemption cliffs under oversubscription/cgroups.
+            constexpr uint32_t kSpinYieldThreshold = 8192u;
+            uint32_t spins = 0u;
             while (generation_.load(std::memory_order_acquire) == gen) {
-                cpu_relax();
+                if (spins < kSpinYieldThreshold) {
+                    ++spins;
+                    cpu_relax();
+                } else {
+                    std::this_thread::yield();
+                    spins = kSpinYieldThreshold - 256u;
+                }
             }
         }
     }
