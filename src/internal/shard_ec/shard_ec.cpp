@@ -53,7 +53,7 @@ constexpr uint32_t kPathAMaxTargets = 16u;
 constexpr size_t   kDefaultCapSynBytes = size_t{64u} * 1024u * 1024u;
 constexpr size_t   kMode1SliceMinBytes = size_t{4096u};
 constexpr uint64_t kProjSalt = 0x5EED1234ULL;
-constexpr size_t   kDirectFmaCap = size_t{2000000u};
+constexpr uint64_t kDirectFmaCap = uint64_t{2000000u};
 constexpr uint32_t kPrefixBmLen = 1024u;
 constexpr uint32_t kHgcdLeafDeg = 64u;
 constexpr uint32_t kMaxHgcdFrames = 24u;  // ceil(log2(2^24 / 64)) + 1 = 19; 24 gives margin.
@@ -2025,7 +2025,7 @@ bool prefix_berlekamp_massey(PolyArena& arena,
         const size_t sb = f.sym_bytes;
         const uint32_t deg_c = (C.len > 0u) ? static_cast<uint32_t>(C.len - 1u) : 0u;
         const uint32_t lag = std::max<uint32_t>(L, deg_c);
-        const size_t tail_fmas = static_cast<size_t>(L) * static_cast<size_t>(R_prime - p);
+        const uint64_t tail_fmas = static_cast<uint64_t>(L) * static_cast<uint64_t>(R_prime - p);
         const uint32_t max_cap = std::min<uint32_t>(fft.max_cap, static_cast<uint32_t>(fft.slot_syms));
         // Zero-pad FFT block to `>= 4 * lag` (<= 2048 since L <= 511) so `seg_cap = blk_sz - deg_c`
         // satisfies `deg(seg) + deg(C) < blk_sz` (ZERO wraparound mod s_m(X)!) AND `step >= 2 * lag`!

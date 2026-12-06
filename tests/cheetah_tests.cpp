@@ -4043,7 +4043,121 @@ void test_shard_ec_wave1_regressions() {
         }
     }
 
-    std::printf("[PASS] Shard-EC Wave-1 regressions (empty C++20 spans, 0B RAID-5 all ISAs, OPT-1/5/6 lazy p0->p1)\n");
+    // 5. Astra R3 P2: Forced DirectGF16 K=383, R=130, S=64 with e=65 errors on slots 0..63 + 512
+    //    (L = 65 > 64 Tier-3b coset pruning + non-contiguous Cantor high-byte mapping for slot 512!).
+    {
+        const uint32_t K = 383u, R = 130u;
+        const size_t S = 64u;
+        cheetah::Options opts{};
+        opts.engine = CHEETAH_ENGINE_DIRECT;
+        opts.num_threads = 2u;
+        cheetah::Codec codec(K, R, S, opts);
+        cheetah::Workspace ews = codec.make_workspace(S);
+        cheetah::Workspace cws = codec.make_correct_workspace(S);
+        cheetah::AlignedBuffer gt_o(static_cast<size_t>(K) * S);
+        cheetah::AlignedBuffer gt_r(static_cast<size_t>(R) * S);
+        cheetah::AlignedBuffer wo(static_cast<size_t>(K) * S);
+        cheetah::AlignedBuffer wr(static_cast<size_t>(R) * S);
+        std::vector<const uint8_t*> gop(K);
+        std::vector<uint8_t*> grp(R), mop(K), mrp(R);
+        for (uint32_t i = 0u; i < K; ++i) {
+            fill_deterministic(gt_o.data() + static_cast<size_t>(i) * S, S, 0xD160u + i);
+            gop[i] = gt_o.data() + static_cast<size_t>(i) * S;
+            mop[i] = wo.data() + static_cast<size_t>(i) * S;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            grp[r] = gt_r.data() + static_cast<size_t>(r) * S;
+            mrp[r] = wr.data() + static_cast<size_t>(r) * S;
+        }
+        CHECK(codec.encode(S, gop, grp, ews) == CHEETAH_SUCCESS);
+        std::memcpy(wo.data(), gt_o.data(), static_cast<size_t>(K) * S);
+        std::memcpy(wr.data(), gt_r.data(), static_cast<size_t>(R) * S);
+
+        // Corrupt lane 0 (interleaved bytes [0, 1]) in original slots 0..63 and recovery slot 512 (par idx 129).
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            wo.data()[static_cast<size_t>(i) * S + 0u] ^= static_cast<uint8_t>(0x31u + i);
+            wo.data()[static_cast<size_t>(i) * S + 1u] ^= static_cast<uint8_t>(0xA5u ^ i);
+        }
+        wr.data()[static_cast<size_t>(512u - K) * S + 0u] ^= 0x5Du;
+        wr.data()[static_cast<size_t>(512u - K) * S + 1u] ^= 0xC3u;
+
+        std::vector<uint32_t> idx(68u, kRepSentIdx);
+        CheetahErrorReport rep = make_sentinel_report(idx.data(), static_cast<uint32_t>(idx.size()));
+        std::span<uint8_t*> empty_span{};
+        CHECK(codec.correct(S, mop, mrp, empty_span, empty_span, CHEETAH_CORRECT_ALL, &rep, cws) == CHEETAH_SUCCESS);
+        CHECK(rep.num_errors == 65u && rep.num_erasures == 0u && rep.flags_out == 0u);
+        for (uint32_t i = 0u; i < 64u; ++i) CHECK(idx[i] == i);
+        CHECK(idx[64u] == 512u);
+        CHECK(idx[65u] == kRepSentIdx);
+        CHECK(std::memcmp(wo.data(), gt_o.data(), static_cast<size_t>(K) * S) == 0);
+        CHECK(std::memcmp(wr.data(), gt_r.data(), static_cast<size_t>(R) * S) == 0);
+    }
+
+    // 6. Astra R3 P2: Mode-2 HR 192+64, S = 1 MiB + 64 with 5 errors in tile 0 + 12 new errors in tile 1:
+    //    Tile 0 uses Path A with `path_a_g_cache` carved in `hr_blk_items` (295B > 192B support_tables tail);
+    //    Tile 1 grows m_D to 17 > 16, cleanly resetting the cache and transitioning to Path B (`hr_blk_items` CSR)!
+    if (detect_available_ram_bytes() >= (2ULL * 1024ULL * 1024ULL * 1024ULL)) {
+        const uint32_t K = 192u, R = 64u;
+        const size_t S = size_t{1024u} * 1024u + 64u;
+        cheetah::Options opts{};
+        opts.engine = CHEETAH_ENGINE_GF256_LCH;
+        opts.num_threads = 2u;
+        cheetah::Codec codec(K, R, S, opts);
+        cheetah::Workspace ews = codec.make_workspace(S);
+        cheetah::Workspace cws = codec.make_correct_workspace(S);
+        cheetah::AlignedBuffer wo(static_cast<size_t>(K) * S);
+        cheetah::AlignedBuffer wr(static_cast<size_t>(R) * S);
+        std::vector<const uint8_t*> cop(K);
+        std::vector<uint8_t*> mop(K), mrp(R);
+        for (uint32_t i = 0u; i < K; ++i) {
+            fill_deterministic(wo.data() + static_cast<size_t>(i) * S, S, 0xA3C0u + i);
+            cop[i] = wo.data() + static_cast<size_t>(i) * S;
+            mop[i] = wo.data() + static_cast<size_t>(i) * S;
+        }
+        for (uint32_t r = 0u; r < R; ++r) mrp[r] = wr.data() + static_cast<size_t>(r) * S;
+        CHECK(codec.encode(S, cop, mrp, ews) == CHEETAH_SUCCESS);
+
+        const uint64_t h_o_ref = fnv1a_64(wo.data(), static_cast<size_t>(K) * S);
+        const uint64_t h_r_ref = fnv1a_64(wr.data(), static_cast<size_t>(R) * S);
+
+        const uint32_t tile0_errs[5] = {2u, 17u, 53u, 109u, 177u};
+        const uint32_t tile1_errs[12] = {5u, 19u, 31u, 47u, 67u, 83u, 97u, 113u, 131u, 149u, 163u, 191u};
+        uint8_t saved_t0[5];
+        uint8_t saved_t1[12];
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            uint8_t& b = wo.data()[static_cast<size_t>(tile0_errs[k]) * S + 128u];
+            saved_t0[k] = b;
+            b ^= static_cast<uint8_t>(0x41u + k);
+        }
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            uint8_t& b = wo.data()[static_cast<size_t>(tile1_errs[k]) * S + (S - 32u)];
+            saved_t1[k] = b;
+            b ^= static_cast<uint8_t>(0x81u + k);
+        }
+
+        std::vector<uint32_t> expected_slots;
+        expected_slots.insert(expected_slots.end(), std::begin(tile0_errs), std::end(tile0_errs));
+        expected_slots.insert(expected_slots.end(), std::begin(tile1_errs), std::end(tile1_errs));
+        std::sort(expected_slots.begin(), expected_slots.end());
+
+        std::vector<uint32_t> idx(20u, kRepSentIdx);
+        CheetahErrorReport rep = make_sentinel_report(idx.data(), static_cast<uint32_t>(idx.size()));
+        std::span<uint8_t*> empty_span{};
+        CHECK(codec.correct(S, mop, mrp, empty_span, empty_span, CHEETAH_CORRECT_ALL, &rep, cws) == CHEETAH_SUCCESS);
+        CHECK(rep.num_errors == 17u && rep.num_erasures == 0u && rep.flags_out == 0u);
+        for (uint32_t k = 0u; k < 17u; ++k) CHECK(idx[k] == expected_slots[k]);
+        CHECK(idx[17u] == kRepSentIdx);
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            CHECK(wo.data()[static_cast<size_t>(tile0_errs[k]) * S + 128u] == saved_t0[k]);
+        }
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            CHECK(wo.data()[static_cast<size_t>(tile1_errs[k]) * S + (S - 32u)] == saved_t1[k]);
+        }
+        CHECK(fnv1a_64(wo.data(), static_cast<size_t>(K) * S) == h_o_ref);
+        CHECK(fnv1a_64(wr.data(), static_cast<size_t>(R) * S) == h_r_ref);
+    }
+
+    std::printf("[PASS] Shard-EC Wave-1/Wave-2 regressions (empty C++20 spans, 0B RAID-5 all ISAs, OPT-1/5/6, DirectGF16 e=65 coset prune, Mode-2 HR PathA->PathB)\n");
 }
 
 }  // namespace

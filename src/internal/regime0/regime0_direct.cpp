@@ -184,19 +184,24 @@ void dispatch_subset_chunks(PinnedThreadPool* pool,
 }
 
 template <typename Fn>
-void run_stripe_parallel(uint32_t K, size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
+void run_stripe_parallel_active(uint32_t active_t, size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
     if (shard_bytes == 0) {
         return;
     }
     const size_t num_stripes = shard_bytes / 64u;
-    const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool);
-    if (active_t <= 1u || num_stripes <= 1u) {
+    if (!pool || active_t <= 1u || num_stripes <= 1u) {
         fn(size_t{0}, shard_bytes);
         return;
     }
     dispatch_subset_chunks(pool, active_t, num_stripes, [&](size_t sb, size_t se) {
         fn(sb * 64u, (se - sb) * 64u);
     });
+}
+
+template <typename Fn>
+void run_stripe_parallel(uint32_t K, size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
+    const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool);
+    run_stripe_parallel_active(active_t, shard_bytes, pool, std::forward<Fn>(fn));
 }
 
 // Decouples thread partitioning (64B cache-line stripes, plus 2D row-tile x 64B-stripe
@@ -867,7 +872,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                  (active_t > 1u && (shard_bytes / 64u) < active_t && ed > 1u));
             if (!use_two_phase) {
                 // 1D fused L1d-local syndrome + B^{-1} solve (ed <= 32, stack-only, zero allocs!).
-                run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                run_stripe_parallel_active(active_t, shard_bytes, pool, [&](size_t off, size_t len) {
                     constexpr size_t kSub = 256;
                     alignas(64) uint8_t stack_syn[32u * kSub];
                     uint8_t* dst_sub_ptrs[32];
@@ -1476,7 +1481,7 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                 (ed > 32u ||
                  (active_t > 1u && (shard_bytes / 64u) < active_t && ed > 1u));
             if (!use_two_phase) {
-                run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                run_stripe_parallel_active(active_t, shard_bytes, pool, [&](size_t off, size_t len) {
                     constexpr size_t kSub = 256;
                     alignas(64) uint8_t stack_syn[32u * kSub];
                     uint8_t* dst_sub_ptrs[32];
