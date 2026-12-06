@@ -69,6 +69,7 @@ public:
     const ScheduleConfig& config() const noexcept override { return cfg_; }
 
     size_t workspace_bytes(size_t shard_bytes) const noexcept override;
+    size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override;
 
     CodecStatus encode(const uint8_t* const* data_shards,
                        uint8_t* const* parity_shards,
@@ -90,7 +91,8 @@ public:
                              size_t shard_bytes,
                              CodecWorkspace& workspace,
                              bool& out_match,
-                             PinnedThreadPool* pool = nullptr) const override;
+                             PinnedThreadPool* pool = nullptr,
+                             bool prevalidated = false) const override;
 
     CodecStatus encode_slice_zero_null(const void* const* data_shards,
                                        size_t byte_offset,

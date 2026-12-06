@@ -2243,6 +2243,75 @@ struct PortableKernelImpl {
         }
     }
 
+    static void sec_scale_gf32_interleaved(uint8_t* dst, const uint8_t* src, size_t len,
+                                           uint32_t c, uint8_t alpha, uint16_t beta,
+                                           bool xor_acc) noexcept {
+        if (c == 0u) {
+            if (!xor_acc) std::memset(dst, 0, len);
+            return;
+        }
+        if (c == 1u) {
+            if (xor_acc) Ops::xor_buf(dst, src, len);
+            else if (dst != src) std::memcpy(dst, src, len);
+            return;
+        }
+        const Tower32Twiddle tw = pk_make_twiddle32(c, alpha, beta);
+        if (tw.kind == Twiddle32Kind::GF256) {
+            sec_scale_gf8(dst, src, len, tw.m0.k0, xor_acc);
+            return;
+        }
+        const size_t full_len = len & ~size_t{127u};
+        alignas(64) uint8_t tmp_pl[128];
+        for (size_t i = 0u; i < full_len; i += 128u) {
+            const uint8_t* sp = src + i;
+            for (size_t k = 0u; k < 32u; ++k) {
+                tmp_pl[k] = sp[4u * k + 0u];
+                tmp_pl[32u + k] = sp[4u * k + 1u];
+                tmp_pl[64u + k] = sp[4u * k + 2u];
+                tmp_pl[96u + k] = sp[4u * k + 3u];
+            }
+            r2b32_tower32_scale(tmp_pl, tmp_pl, tw, 128u);
+            uint8_t* dp = dst + i;
+            if (xor_acc) {
+                for (size_t k = 0u; k < 32u; ++k) {
+                    dp[4u * k + 0u] ^= tmp_pl[k];
+                    dp[4u * k + 1u] ^= tmp_pl[32u + k];
+                    dp[4u * k + 2u] ^= tmp_pl[64u + k];
+                    dp[4u * k + 3u] ^= tmp_pl[96u + k];
+                }
+            } else {
+                for (size_t k = 0u; k < 32u; ++k) {
+                    dp[4u * k + 0u] = tmp_pl[k];
+                    dp[4u * k + 1u] = tmp_pl[32u + k];
+                    dp[4u * k + 2u] = tmp_pl[64u + k];
+                    dp[4u * k + 3u] = tmp_pl[96u + k];
+                }
+            }
+        }
+        if (full_len + 64u <= len) {
+            const uint8_t* sp = src + full_len;
+            uint8_t* dp = dst + full_len;
+            for (size_t k = 0u; k < 16u; ++k) {
+                const uint32_t a = static_cast<uint32_t>(sp[4u * k + 0u]) |
+                                   (static_cast<uint32_t>(sp[4u * k + 1u]) << 8u) |
+                                   (static_cast<uint32_t>(sp[4u * k + 2u]) << 16u) |
+                                   (static_cast<uint32_t>(sp[4u * k + 3u]) << 24u);
+                const uint32_t r = pk_tower32_mul(a, c, alpha, beta);
+                if (xor_acc) {
+                    dp[4u * k + 0u] ^= static_cast<uint8_t>(r & 0xFFu);
+                    dp[4u * k + 1u] ^= static_cast<uint8_t>((r >> 8u) & 0xFFu);
+                    dp[4u * k + 2u] ^= static_cast<uint8_t>((r >> 16u) & 0xFFu);
+                    dp[4u * k + 3u] ^= static_cast<uint8_t>((r >> 24u) & 0xFFu);
+                } else {
+                    dp[4u * k + 0u] = static_cast<uint8_t>(r & 0xFFu);
+                    dp[4u * k + 1u] = static_cast<uint8_t>((r >> 8u) & 0xFFu);
+                    dp[4u * k + 2u] = static_cast<uint8_t>((r >> 16u) & 0xFFu);
+                    dp[4u * k + 3u] = static_cast<uint8_t>((r >> 24u) & 0xFFu);
+                }
+            }
+        }
+    }
+
     static constexpr fafft::shard_ec::ShardECKernelTable kShardECTable = {
         Ops::kName,
         &Ops::xor_and_or_reduce,
@@ -2262,6 +2331,7 @@ struct PortableKernelImpl {
         &sec_scale_gf8,
         &sec_scale_gf16,
         &sec_scale_gf32,
+        &sec_scale_gf32_interleaved,
     };
 
     static const fafft::shard_ec::ShardECKernelTable& shard_ec_table() noexcept {

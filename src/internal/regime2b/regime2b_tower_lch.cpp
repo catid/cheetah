@@ -3384,6 +3384,18 @@ struct Regime2BTowerLCH::Impl {
             const size_t num_stripes = shard_bytes / 64u;
             constexpr size_t kSub = 4096u;
             auto run_r = [&](size_t off, size_t len) noexcept {
+                if (K == 1u) {
+                    const uint8_t* d0 = data_ptrs.get(0u);
+                    for (size_t sub = 0u; sub < len; sub += kSub) {
+                        if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                        const size_t slen = std::min(kSub, len - sub);
+                        if (sec.xor_cmp_or_reduce(d0 + off + sub, p_rec + off + sub, slen) != 0u) {
+                            mismatch.store(1u, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    return;
+                }
                 alignas(64) uint8_t tmp[kSub];
                 const uint8_t* bsrcs[32];
                 for (size_t sub = 0u; sub < len; sub += kSub) {
@@ -3414,8 +3426,20 @@ struct Regime2BTowerLCH::Impl {
             return CodecStatus::Ok;
         }
 
-        const size_t raw_cap = (size_t{16u} * 1024u * 1024u) / static_cast<size_t>(M);
-        const size_t v_tile_cap = (raw_cap >= 64u) ? ((raw_cap / 64u) * 64u) : size_t{64u};
+        const size_t v_tile_cap = compute_verify_tile_cap(
+            static_cast<size_t>(M), size_t{64u}, static_cast<size_t>(block));
+        const size_t v_tile = std::min(shard_bytes, v_tile_cap);
+        const size_t enc_ws = required_workspace_bytes(v_tile);
+        size_t req_ws = 0u;
+        if (enc_ws == kWorkspaceOverflow || !checked_align64_sz(enc_ws, req_ws) ||
+            workspace.capacity_bytes() < req_ws) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (req_ws > 0u &&
+            (!workspace.data() ||
+             (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u)) {
+            return CodecStatus::UnalignedBuffer;
+        }
 
         auto cmp_row = [&](const uint8_t* slab_row, const uint8_t* rec_shard, size_t abs_off,
                            size_t len) noexcept {
@@ -5250,6 +5274,19 @@ size_t Regime2BTowerLCH::workspace_bytes(size_t shard_bytes) const noexcept {
     return impl_->required_workspace_bytes(shard_bytes);
 }
 
+size_t Regime2BTowerLCH::verify_workspace_bytes(size_t shard_bytes) const noexcept {
+    if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
+    if (impl_->profile == LCHProfile::HighRate && cfg_.M == 1u) return 0u;
+    const size_t v_tile_cap = compute_verify_tile_cap(
+        static_cast<size_t>(cfg_.M), size_t{64u}, static_cast<size_t>(impl_->block));
+    const size_t v_tile = std::min(shard_bytes, v_tile_cap);
+    const size_t enc_ws = impl_->required_workspace_bytes(v_tile);
+    if (enc_ws == kWorkspaceOverflow) return kWorkspaceOverflow;
+    size_t aligned = 0u;
+    if (!checked_align64_sz(enc_ws, aligned)) return kWorkspaceOverflow;
+    return aligned;
+}
+
 CodecStatus Regime2BTowerLCH::encode(const uint8_t* const* data_shards,
                                      uint8_t* const* parity_shards,
                                      size_t shard_bytes,
@@ -5337,18 +5374,30 @@ CodecStatus Regime2BTowerLCH::verify_fused(const void* const* original_data,
                                            size_t shard_bytes,
                                            CodecWorkspace& workspace,
                                            bool& out_match,
-                                           PinnedThreadPool* pool) const {
-    if ((shard_bytes & 63u) != 0u) {
-        out_match = false;
+                                           PinnedThreadPool* pool,
+                                           bool prevalidated) const {
+    out_match = false;
+    if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
     }
-    if (cfg_.M == 0u || shard_bytes == 0u) {
+    if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+    if (!prevalidated) {
+        for (uint32_t j = 0u; j < cfg_.K; ++j) {
+            if (!original_data[j]) return CodecStatus::InvalidArguments;
+            if ((reinterpret_cast<uintptr_t>(original_data[j]) & size_t{63u}) != 0u) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
+        for (uint32_t r = 0u; r < cfg_.M; ++r) {
+            if (!recovery_data[r]) return CodecStatus::InvalidArguments;
+            if ((reinterpret_cast<uintptr_t>(recovery_data[r]) & size_t{63u}) != 0u) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
+    }
+    if (shard_bytes == 0u) {
         out_match = true;
         return CodecStatus::Ok;
-    }
-    if (!original_data || !recovery_data) {
-        out_match = false;
-        return CodecStatus::InvalidArguments;
     }
     return impl_->verify_fused_internal(original_data, recovery_data, shard_bytes, workspace,
                                         out_match, pool);
@@ -5382,8 +5431,13 @@ bool Regime2BTowerLCH::lch_block_fft(uint8_t* slab,
     if (static_cast<uint64_t>(block_idx) * static_cast<uint64_t>(T) >= impl_->n_par) return false;
     if (T <= 1u || stride == 0u) return true;
     const uint32_t shift = block_idx * T;
+    const uint64_t slab_bytes = static_cast<uint64_t>(T) * static_cast<uint64_t>(stride);
+    const uint64_t min_par =
+        pool ? std::max<uint64_t>(uint64_t{512u} * 1024u,
+                                  uint64_t{16u} * 1024u * static_cast<uint64_t>(pool->num_threads()))
+             : uint64_t{0u};
     if (!pool || pool->num_threads() <= 1u || impl_->strategy == ParallelStrategy::SingleThread ||
-        T < 16u) {
+        T < 16u || slab_bytes < min_par) {
         if (inverse) impl_->ifft_slab(slab, T, shift, stride, T, 0u, 1u, nullptr);
         else impl_->fft_slab(slab, T, shift, stride, T, 0u, 1u, nullptr);
     } else {
@@ -5410,8 +5464,13 @@ bool Regime2BTowerLCH::lch_formal_deriv(uint8_t* slab,
         std::memset(slab, 0, stride);
         return true;
     }
+    const uint64_t slab_bytes = static_cast<uint64_t>(T) * static_cast<uint64_t>(stride);
+    const uint64_t min_par =
+        pool ? std::max<uint64_t>(uint64_t{512u} * 1024u,
+                                  uint64_t{16u} * 1024u * static_cast<uint64_t>(pool->num_threads()))
+             : uint64_t{0u};
     if (!pool || pool->num_threads() <= 1u || impl_->strategy == ParallelStrategy::SingleThread ||
-        T < 16u) {
+        T < 16u || slab_bytes < min_par) {
         formal_deriv_parallel_r2b(slab, T, stride, impl_->all_unit_deriv, impl_->deriv_tw.data(),
                                   0u, 1u, nullptr);
     } else {

@@ -144,6 +144,18 @@ struct ShardECKernelTable {
                        uint8_t alpha,
                        uint16_t beta,
                        bool xor_acc) noexcept;
+
+    // Interleaved little-endian uint32_t GF(2^32) row scaling (`len % 64 == 0`,
+    // 16 elements per 64B, used by Shard-EC solver LCH FFT/IFFT stages `st >= 5`).
+    //   - `xor_acc == false`: `dst = c * src` (`dst == src` in-place is SAFE!)
+    //   - `xor_acc == true`:  `dst ^= c * src` (`dst` must not alias `src`)
+    void (*scale_gf32_interleaved)(uint8_t* dst,
+                                   const uint8_t* src,
+                                   size_t len,
+                                   uint32_t c,
+                                   uint8_t alpha,
+                                   uint16_t beta,
+                                   bool xor_acc) noexcept;
 };
 
 // Per-ISA kernel table getters (implemented in isolated leaf TUs).

@@ -45,18 +45,16 @@ inline constexpr size_t align64(size_t n) noexcept {
     return (n + 63u) & ~size_t(63u);
 }
 
+inline bool is_aligned64_ptr(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & size_t{63u}) == 0u;
+}
+
 inline uint32_t isa_tier_from_portable_table(const PortableKernelTable* kt) noexcept {
     if (!kt || !kt->isa_name) return static_cast<uint32_t>(CHEETAH_ISA_SCALAR);
     if (std::strcmp(kt->isa_name, "AVX2") == 0) return static_cast<uint32_t>(CHEETAH_ISA_AVX2);
     if (std::strcmp(kt->isa_name, "SSSE3") == 0) return static_cast<uint32_t>(CHEETAH_ISA_SSSE3);
     if (std::strcmp(kt->isa_name, "NEON") == 0) return static_cast<uint32_t>(CHEETAH_ISA_NEON);
     return static_cast<uint32_t>(CHEETAH_ISA_SCALAR);
-}
-
-inline size_t compute_verify_v_tile_64(uint32_t R) noexcept {
-    if (R == 0u) return size_t{64u};
-    const size_t raw_cap = (size_t{16u} * 1024u * 1024u) / static_cast<size_t>(R);
-    return (raw_cap >= size_t{64u}) ? ((raw_cap / size_t{64u}) * size_t{64u}) : size_t{64u};
 }
 
 struct PortPtrSlice {
@@ -66,9 +64,13 @@ struct PortPtrSlice {
     }
 };
 
+// Clamp tile bytes BEFORE 64B round-up & uint32_t narrowing so UINT32_MAX never wraps to 0.
+inline constexpr size_t kMaxTileBytesU32 = size_t{0xFFFFFFC0u};
+
 inline size_t clamp_tile_bytes(size_t req) noexcept {
-    size_t c = (req == 0u) ? kDefaultChunkBytes : req;
-    c = align64(c);
+    if (req == 0u) return kDefaultChunkBytes;
+    if (req >= kMaxTileBytesU32) return kMaxTileBytesU32;
+    const size_t c = align64(req);
     return std::max<size_t>(kMinTileBytes, c);
 }
 
@@ -395,6 +397,11 @@ public:
         return lay.total_bytes();
     }
 
+    size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
+        if (cfg_.M <= 2u || shard_bytes == 0u) return 0u;
+        return IErasureCodec::verify_workspace_bytes(shard_bytes);
+    }
+
     CodecStatus encode(const uint8_t* const* data_shards,
                        uint8_t* const* parity_shards,
                        size_t shard_bytes,
@@ -581,93 +588,105 @@ public:
                              size_t shard_bytes,
                              CodecWorkspace& workspace,
                              bool& out_match,
-                             PinnedThreadPool* pool) const override {
+                             PinnedThreadPool* pool,
+                             bool prevalidated = false) const override {
         out_match = false;
         if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+        if (!prevalidated) {
+            for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                if (!original_data[j]) return CodecStatus::InvalidArguments;
+                if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
+            }
+            for (uint32_t r = 0u; r < cfg_.M; ++r) {
+                if (!recovery_data[r]) return CodecStatus::InvalidArguments;
+                if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
+            }
+        }
         if (shard_bytes == 0u) {
             out_match = true;
             return CodecStatus::Ok;
         }
-        for (uint32_t j = 0u; j < cfg_.K; ++j) {
-            if (!original_data[j]) return CodecStatus::InvalidArguments;
-        }
-        for (uint32_t r = 0u; r < cfg_.M; ++r) {
-            if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-        }
-        const size_t req_ws = verify_workspace_bytes(shard_bytes);
-        if (req_ws == kWorkspaceOverflow ||
-            (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
-            return CodecStatus::WorkspaceTooSmall;
-        }
 
         const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
         std::atomic<uint32_t> mismatch{0u};
-        const size_t kVTile = compute_verify_v_tile_64(cfg_.M);
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
 
         if (cfg_.M == 1u) {
             const auto* rec0 = static_cast<const uint8_t*>(recovery_data[0]);
-            for (size_t base = 0u; base < shard_bytes; base += kVTile) {
-                if (mismatch.load(std::memory_order_acquire) != 0u) break;
-                const size_t cur_len = std::min(kVTile, shard_bytes - base);
-                run_direct_stripe_parallel(cfg_.K, cur_len, pool, [&](size_t off, size_t len) {
-                    alignas(64) uint8_t acc[4096];
+            run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (cfg_.K == 1u) {
+                    const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
                     for (size_t sub = 0u; sub < len; sub += cb) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t slen = std::min(cb, len - sub);
-                        const size_t pos = base + off + sub;
-                        std::memcpy(acc, static_cast<const uint8_t*>(original_data[0]) + pos, slen);
-                        for (uint32_t j = 1u; j < cfg_.K; ++j) {
-                            kt_->xor_buf(acc, static_cast<const uint8_t*>(original_data[j]) + pos, slen);
-                        }
-                        if (sec.xor_cmp_or_reduce(acc, rec0 + pos, slen) != 0u) {
-                            mismatch.store(1u, std::memory_order_release);
+                        if (sec.xor_cmp_or_reduce(d0 + off + sub, rec0 + off + sub, slen) != 0u) {
+                            mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
                     }
-                });
-            }
+                    return;
+                }
+                alignas(64) uint8_t acc[4096];
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                    const size_t slen = std::min(cb, len - sub);
+                    const size_t pos = off + sub;
+                    sec.mem_xor3(acc, static_cast<const uint8_t*>(original_data[0]) + pos,
+                                 static_cast<const uint8_t*>(original_data[1]) + pos, slen);
+                    for (uint32_t j = 2u; j < cfg_.K; ++j) {
+                        kt_->xor_buf(acc, static_cast<const uint8_t*>(original_data[j]) + pos, slen);
+                    }
+                    if (sec.xor_cmp_or_reduce(acc, rec0 + pos, slen) != 0u) {
+                        mismatch.store(1u, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
             return CodecStatus::Ok;
         }
 
-        for (size_t base = 0u; base < shard_bytes; base += kVTile) {
-            if (mismatch.load(std::memory_order_acquire) != 0u) break;
-            const size_t cur_len = std::min(kVTile, shard_bytes - base);
-            run_direct_stripe_parallel(cfg_.K, cur_len, pool, [&](size_t off, size_t len) {
-                alignas(64) uint8_t tmp[4][4096];
-                uint8_t* dst4[4] = {tmp[0], tmp[1], tmp[2], tmp[3]};
-                const uint8_t* srcs_shifted[256];
-                for (size_t sub = 0u; sub < len; sub += cb) {
+        const size_t req_ws = verify_workspace_bytes(shard_bytes);
+        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+            return CodecStatus::UnalignedBuffer;
+        }
+
+        run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+            alignas(64) uint8_t tmp[4][4096];
+            uint8_t* dst4[4] = {tmp[0], tmp[1], tmp[2], tmp[3]};
+            const uint8_t* srcs_shifted[256];
+            for (size_t sub = 0u; sub < len; sub += cb) {
+                if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                const size_t slen = std::min(cb, len - sub);
+                const size_t pos = off + sub;
+                for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                    srcs_shifted[j] = static_cast<const uint8_t*>(original_data[j]) + pos;
+                }
+                for (uint32_t r0 = 0u; r0 < cfg_.M; r0 += 4u) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const size_t slen = std::min(cb, len - sub);
-                    const size_t pos = base + off + sub;
-                    for (uint32_t j = 0u; j < cfg_.K; ++j) {
-                        srcs_shifted[j] = static_cast<const uint8_t*>(original_data[j]) + pos;
-                    }
-                    for (uint32_t r0 = 0u; r0 < cfg_.M; r0 += 4u) {
-                        if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                        const uint32_t rcnt = std::min<uint32_t>(4u, cfg_.M - r0);
-                        kt_->gf8_matmul_4out(dst4, rcnt, srcs_shifted, cfg_.K,
-                                             parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K,
-                                             /*row0_is_ones=*/(r0 == 0u),
-                                             /*col0_is_ones=*/true,
-                                             size_t{0u}, slen);
-                        for (uint32_t r = 0u; r < rcnt; ++r) {
-                            const auto* rec =
-                                static_cast<const uint8_t*>(recovery_data[r0 + r]) + pos;
-                            if (sec.xor_cmp_or_reduce(tmp[r], rec, slen) != 0u) {
-                                mismatch.store(1u, std::memory_order_release);
-                                return;
-                            }
+                    const uint32_t rcnt = std::min<uint32_t>(4u, cfg_.M - r0);
+                    kt_->gf8_matmul_4out(dst4, rcnt, srcs_shifted, cfg_.K,
+                                         parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K,
+                                         /*row0_is_ones=*/(r0 == 0u),
+                                         /*col0_is_ones=*/true,
+                                         size_t{0u}, slen);
+                    for (uint32_t r = 0u; r < rcnt; ++r) {
+                        const auto* rec =
+                            static_cast<const uint8_t*>(recovery_data[r0 + r]) + pos;
+                        if (sec.xor_cmp_or_reduce(tmp[r], rec, slen) != 0u) {
+                            mismatch.store(1u, std::memory_order_relaxed);
+                            return;
                         }
                     }
                 }
-            });
-        }
+            }
+        });
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
     }
@@ -850,6 +869,11 @@ public:
         CheckedWorkspaceLayout lay;
         (void)layout_ws(lay, shard_bytes);
         return lay.total_bytes();
+    }
+
+    size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
+        if (cfg_.M <= 1u || shard_bytes == 0u) return 0u;
+        return IErasureCodec::verify_workspace_bytes(shard_bytes);
     }
 
     CodecStatus encode(const uint8_t* const* data_shards,
@@ -1050,97 +1074,109 @@ public:
                              size_t shard_bytes,
                              CodecWorkspace& workspace,
                              bool& out_match,
-                             PinnedThreadPool* pool) const override {
+                             PinnedThreadPool* pool,
+                             bool prevalidated = false) const override {
         out_match = false;
         if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
+        if (!prevalidated) {
+            for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                if (!original_data[j]) return CodecStatus::InvalidArguments;
+                if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
+            }
+            for (uint32_t r = 0u; r < cfg_.M; ++r) {
+                if (!recovery_data[r]) return CodecStatus::InvalidArguments;
+                if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
+            }
+        }
         if (shard_bytes == 0u) {
             out_match = true;
             return CodecStatus::Ok;
         }
-        for (uint32_t j = 0u; j < cfg_.K; ++j) {
-            if (!original_data[j]) return CodecStatus::InvalidArguments;
-        }
-        for (uint32_t r = 0u; r < cfg_.M; ++r) {
-            if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-        }
-        const size_t req_ws = verify_workspace_bytes(shard_bytes);
-        if (req_ws == kWorkspaceOverflow ||
-            (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
-            return CodecStatus::WorkspaceTooSmall;
-        }
 
         const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
         std::atomic<uint32_t> mismatch{0u};
-        const size_t kVTile = compute_verify_v_tile_64(cfg_.M);
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
 
         if (cfg_.M == 1u) {
             const auto* rec0 = static_cast<const uint8_t*>(recovery_data[0]);
-            for (size_t base = 0u; base < shard_bytes; base += kVTile) {
-                if (mismatch.load(std::memory_order_acquire) != 0u) break;
-                const size_t cur_len = std::min(kVTile, shard_bytes - base);
-                run_direct_stripe_parallel(cfg_.K, cur_len, pool, [&](size_t off, size_t len) {
-                    alignas(64) uint8_t acc[4096];
+            run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (cfg_.K == 1u) {
+                    const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
                     for (size_t sub = 0u; sub < len; sub += cb) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t slen = std::min(cb, len - sub);
-                        const size_t pos = base + off + sub;
-                        std::memcpy(acc, static_cast<const uint8_t*>(original_data[0]) + pos, slen);
-                        for (uint32_t j = 1u; j < cfg_.K; ++j) {
-                            kt_->xor_buf(acc, static_cast<const uint8_t*>(original_data[j]) + pos, slen);
-                        }
-                        if (sec.xor_cmp_or_reduce(acc, rec0 + pos, slen) != 0u) {
-                            mismatch.store(1u, std::memory_order_release);
+                        if (sec.xor_cmp_or_reduce(d0 + off + sub, rec0 + off + sub, slen) != 0u) {
+                            mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
                     }
-                });
-            }
+                    return;
+                }
+                alignas(64) uint8_t acc[4096];
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                    const size_t slen = std::min(cb, len - sub);
+                    const size_t pos = off + sub;
+                    sec.mem_xor3(acc, static_cast<const uint8_t*>(original_data[0]) + pos,
+                                 static_cast<const uint8_t*>(original_data[1]) + pos, slen);
+                    for (uint32_t j = 2u; j < cfg_.K; ++j) {
+                        kt_->xor_buf(acc, static_cast<const uint8_t*>(original_data[j]) + pos, slen);
+                    }
+                    if (sec.xor_cmp_or_reduce(acc, rec0 + pos, slen) != 0u) {
+                        mismatch.store(1u, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
             return CodecStatus::Ok;
         }
 
-        for (size_t base = 0u; base < shard_bytes; base += kVTile) {
-            if (mismatch.load(std::memory_order_acquire) != 0u) break;
-            const size_t cur_len = std::min(kVTile, shard_bytes - base);
-            run_direct_stripe_parallel(cfg_.K, cur_len, pool, [&](size_t off, size_t len) {
-                alignas(64) uint8_t src_tmp[4096];
-                alignas(64) uint8_t dst_tmp[4096];
-                alignas(64) uint8_t wire_tmp[4096];
-                for (size_t sub = 0u; sub < len; sub += cb) {
+        const size_t req_ws = verify_workspace_bytes(shard_bytes);
+        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+            return CodecStatus::UnalignedBuffer;
+        }
+
+        run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+            alignas(64) uint8_t src_tmp[4096];
+            alignas(64) uint8_t dst_tmp[4096];
+            alignas(64) uint8_t wire_tmp[4096];
+            for (size_t sub = 0u; sub < len; sub += cb) {
+                if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                const size_t slen = std::min(cb, len - sub);
+                const size_t pos = off + sub;
+                for (uint32_t r = 0u; r < cfg_.M; ++r) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const size_t slen = std::min(cb, len - sub);
-                    const size_t pos = base + off + sub;
-                    for (uint32_t r = 0u; r < cfg_.M; ++r) {
-                        if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                        const TowerTwiddle* row =
-                            parity_tw_.data() + static_cast<size_t>(r) * cfg_.K;
-                        for (uint32_t j = 0u; j < cfg_.K; ++j) {
-                            const uint8_t* s = static_cast<const uint8_t*>(original_data[j]) + pos;
-                            if (!planar_) {
-                                kt_->deinterleave_64B(src_tmp, s, slen);
-                                s = src_tmp;
-                            }
-                            if (j == 0u) kt_->tower_scale_planar(dst_tmp, s, row[0], slen);
-                            else kt_->tower_scale_xor_planar(dst_tmp, s, row[j], slen);
-                        }
-                        const uint8_t* cmp_buf = dst_tmp;
+                    const TowerTwiddle* row =
+                        parity_tw_.data() + static_cast<size_t>(r) * cfg_.K;
+                    for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                        const uint8_t* s = static_cast<const uint8_t*>(original_data[j]) + pos;
                         if (!planar_) {
-                            kt_->interleave_64B(wire_tmp, dst_tmp, slen);
-                            cmp_buf = wire_tmp;
+                            kt_->deinterleave_64B(src_tmp, s, slen);
+                            s = src_tmp;
                         }
-                        const auto* rec = static_cast<const uint8_t*>(recovery_data[r]) + pos;
-                        if (sec.xor_cmp_or_reduce(cmp_buf, rec, slen) != 0u) {
-                            mismatch.store(1u, std::memory_order_release);
-                            return;
-                        }
+                        if (j == 0u) kt_->tower_scale_planar(dst_tmp, s, row[0], slen);
+                        else kt_->tower_scale_xor_planar(dst_tmp, s, row[j], slen);
+                    }
+                    const uint8_t* cmp_buf = dst_tmp;
+                    if (!planar_) {
+                        kt_->interleave_64B(wire_tmp, dst_tmp, slen);
+                        cmp_buf = wire_tmp;
+                    }
+                    const auto* rec = static_cast<const uint8_t*>(recovery_data[r]) + pos;
+                    if (sec.xor_cmp_or_reduce(cmp_buf, rec, slen) != 0u) {
+                        mismatch.store(1u, std::memory_order_relaxed);
+                        return;
                     }
                 }
-            });
-        }
+            }
+        });
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
     }
@@ -1476,6 +1512,19 @@ public:
         return total;
     }
 
+    size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
+        if (M_ == 0u || shard_bytes == 0u) return 0u;
+        if (profile_ == PortableProfile::HighRate && M_ == 1u) return 0u;
+        const size_t v_tile_cap = compute_verify_tile_cap(
+            static_cast<size_t>(M_), size_t{64u}, static_cast<size_t>(block_));
+        const size_t v_tile = std::min(shard_bytes, v_tile_cap);
+        const size_t enc_ws = workspace_bytes(v_tile);
+        if (enc_ws == kWorkspaceOverflow) return kWorkspaceOverflow;
+        size_t aligned = 0u;
+        if (!checked_align64_sz(enc_ws, aligned)) return kWorkspaceOverflow;
+        return aligned;
+    }
+
     CodecStatus encode(const uint8_t* const* data_shards,
                        uint8_t* const* parity_shards,
                        size_t shard_bytes,
@@ -1577,59 +1626,77 @@ public:
                              size_t shard_bytes,
                              CodecWorkspace& workspace,
                              bool& out_match,
-                             PinnedThreadPool* pool) const override {
+                             PinnedThreadPool* pool,
+                             bool prevalidated = false) const override {
         out_match = false;
         if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u) return CodecStatus::UnsupportedConfig;
+        if (!prevalidated) {
+            for (uint32_t j = 0u; j < K_; ++j) {
+                if (!original_data[j]) return CodecStatus::InvalidArguments;
+                if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
+            }
+            for (uint32_t r = 0u; r < M_; ++r) {
+                if (!recovery_data[r]) return CodecStatus::InvalidArguments;
+                if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
+            }
+        }
         if (shard_bytes == 0u) {
             out_match = true;
             return CodecStatus::Ok;
         }
-        for (uint32_t j = 0u; j < K_; ++j) {
-            if (!original_data[j]) return CodecStatus::InvalidArguments;
-        }
-        for (uint32_t r = 0u; r < M_; ++r) {
-            if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-        }
-        const size_t req_ws = verify_workspace_bytes(shard_bytes);
-        if (req_ws == kWorkspaceOverflow ||
-            (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
-            return CodecStatus::WorkspaceTooSmall;
-        }
 
         const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
         std::atomic<uint32_t> mismatch{0u};
-        const size_t kVTile = compute_verify_v_tile_64(M_);
 
         if (profile_ == PortableProfile::HighRate && M_ == 1u) {
             const auto* rec0 = static_cast<const uint8_t*>(recovery_data[0]);
             const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
-            for (size_t base = 0u; base < shard_bytes; base += kVTile) {
-                if (mismatch.load(std::memory_order_acquire) != 0u) break;
-                const size_t cur_len = std::min(kVTile, shard_bytes - base);
-                run_stripe_parallel(cur_len, pool, [&](size_t off, size_t len) {
-                    alignas(64) uint8_t acc[4096];
+            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+                if (K_ == 1u) {
+                    const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
                     for (size_t sub = 0u; sub < len; sub += cb) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t slen = std::min(cb, len - sub);
-                        const size_t pos = base + off + sub;
-                        std::memcpy(acc, static_cast<const uint8_t*>(original_data[0]) + pos, slen);
-                        for (uint32_t j = 1u; j < K_; ++j) {
-                            kt_->xor_buf(acc, static_cast<const uint8_t*>(original_data[j]) + pos, slen);
-                        }
-                        if (sec.xor_cmp_or_reduce(acc, rec0 + pos, slen) != 0u) {
-                            mismatch.store(1u, std::memory_order_release);
+                        if (sec.xor_cmp_or_reduce(d0 + off + sub, rec0 + off + sub, slen) != 0u) {
+                            mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
                     }
-                });
-            }
+                    return;
+                }
+                alignas(64) uint8_t acc[4096];
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                    const size_t slen = std::min(cb, len - sub);
+                    const size_t pos = off + sub;
+                    sec.mem_xor3(acc, static_cast<const uint8_t*>(original_data[0]) + pos,
+                                 static_cast<const uint8_t*>(original_data[1]) + pos, slen);
+                    for (uint32_t j = 2u; j < K_; ++j) {
+                        kt_->xor_buf(acc, static_cast<const uint8_t*>(original_data[j]) + pos, slen);
+                    }
+                    if (sec.xor_cmp_or_reduce(acc, rec0 + pos, slen) != 0u) {
+                        mismatch.store(1u, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
             return CodecStatus::Ok;
         }
 
+        const size_t req_ws = verify_workspace_bytes(shard_bytes);
+        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+            return CodecStatus::UnalignedBuffer;
+        }
+
+        const size_t kVTile = compute_verify_tile_cap(
+            static_cast<size_t>(M_), size_t{64u}, static_cast<size_t>(block_));
         for (size_t base = 0u; base < shard_bytes; base += kVTile) {
             if (mismatch.load(std::memory_order_acquire) != 0u) break;
             const size_t cur_len = std::min(kVTile, shard_bytes - base);
@@ -2017,18 +2084,28 @@ private:
     CodecStatus run_tiles(size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool, TileFn&& fn) const {
         const size_t meta = align64(4096u);
         const size_t rows = slab_rows();
-        const size_t min_sb = align64(rows * 64u);
-        if (!ws.data() || ws.capacity_bytes() < meta + min_sb) return CodecStatus::WorkspaceTooSmall;
+        size_t min_raw = 0u, min_sb = 0u, min_need = 0u;
+        if (!checked_mul_sz(rows, size_t{64u}, min_raw) ||
+            !checked_align64_sz(min_raw, min_sb) ||
+            !checked_add_sz(meta, min_sb, min_need) ||
+            ws.capacity_bytes() < min_need) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (!ws.data() || !is_aligned64_ptr(ws.data())) return CodecStatus::UnalignedBuffer;
         uint8_t* slab_base = ws.data() + meta;
         const size_t avail = ws.capacity_bytes() - meta;
         uint32_t nt = (pool && pool->num_threads() > 1u) ? pool->num_threads() : 1u;
-        if (avail < static_cast<size_t>(nt) * min_sb) nt = 1u;
-        size_t tile = std::min<size_t>(shard_bytes, cfg_.chunk_bytes);
-        while (tile > 64u && static_cast<size_t>(nt) * align64(rows * tile) > avail) {
-            tile = align64(tile / 2u);
-            if (tile < 64u) tile = 64u;
+        if (min_sb == 0u || (avail / min_sb) < static_cast<size_t>(nt)) nt = 1u;
+        const size_t max_slab_per_t = avail / static_cast<size_t>(nt);
+        const size_t max_tile_budget = (rows > 0u) ? ((max_slab_per_t / rows) & ~size_t{63u}) : size_t{64u};
+        size_t tile = std::min<size_t>(shard_bytes, static_cast<size_t>(cfg_.chunk_bytes));
+        if (tile > max_tile_budget) tile = std::max<size_t>(size_t{64u}, max_tile_budget);
+        size_t raw_sb = 0u, sb = 0u;
+        if (!checked_mul_sz(rows, tile, raw_sb) || !checked_align64_sz(raw_sb, sb) ||
+            sb > max_slab_per_t) {
+            tile = size_t{64u};
+            sb = min_sb;
         }
-        const size_t sb = align64(rows * tile);
         const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
         if (nt <= 1u || num_tiles <= 1u) {
             for (size_t t = 0; t < num_tiles; ++t) {
@@ -2953,6 +3030,19 @@ public:
         return total;
     }
 
+    size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
+        if (M_ == 0u || shard_bytes == 0u) return 0u;
+        if (profile_ == PortableProfile::HighRate && M_ == 1u) return 0u;
+        const size_t v_tile_cap = compute_verify_tile_cap(
+            static_cast<size_t>(M_), size_t{64u}, static_cast<size_t>(block_));
+        const size_t v_tile = std::min(shard_bytes, v_tile_cap);
+        const size_t enc_ws = workspace_bytes(v_tile);
+        if (enc_ws == kWorkspaceOverflow) return kWorkspaceOverflow;
+        size_t aligned = 0u;
+        if (!checked_align64_sz(enc_ws, aligned)) return kWorkspaceOverflow;
+        return aligned;
+    }
+
     CodecStatus encode(const uint8_t* const* data_shards,
                        uint8_t* const* parity_shards,
                        size_t shard_bytes,
@@ -3061,59 +3151,77 @@ public:
                              size_t shard_bytes,
                              CodecWorkspace& workspace,
                              bool& out_match,
-                             PinnedThreadPool* pool) const override {
+                             PinnedThreadPool* pool,
+                             bool prevalidated = false) const override {
         out_match = false;
         if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u) return CodecStatus::UnsupportedConfig;
+        if (!prevalidated) {
+            for (uint32_t j = 0u; j < K_; ++j) {
+                if (!original_data[j]) return CodecStatus::InvalidArguments;
+                if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
+            }
+            for (uint32_t r = 0u; r < M_; ++r) {
+                if (!recovery_data[r]) return CodecStatus::InvalidArguments;
+                if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
+            }
+        }
         if (shard_bytes == 0u) {
             out_match = true;
             return CodecStatus::Ok;
         }
-        for (uint32_t j = 0u; j < K_; ++j) {
-            if (!original_data[j]) return CodecStatus::InvalidArguments;
-        }
-        for (uint32_t r = 0u; r < M_; ++r) {
-            if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-        }
-        const size_t req_ws = verify_workspace_bytes(shard_bytes);
-        if (req_ws == kWorkspaceOverflow ||
-            (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
-            return CodecStatus::WorkspaceTooSmall;
-        }
 
         const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
         std::atomic<uint32_t> mismatch{0u};
-        const size_t kVTile = compute_verify_v_tile_64(M_);
 
         if (profile_ == PortableProfile::HighRate && M_ == 1u) {
             const auto* rec0 = static_cast<const uint8_t*>(recovery_data[0]);
             const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
-            for (size_t base = 0u; base < shard_bytes; base += kVTile) {
-                if (mismatch.load(std::memory_order_acquire) != 0u) break;
-                const size_t cur_len = std::min(kVTile, shard_bytes - base);
-                run_stripe_parallel(cur_len, pool, [&](size_t off, size_t len) {
-                    alignas(64) uint8_t acc[4096];
+            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+                if (K_ == 1u) {
+                    const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
                     for (size_t sub = 0u; sub < len; sub += cb) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t slen = std::min(cb, len - sub);
-                        const size_t pos = base + off + sub;
-                        std::memcpy(acc, static_cast<const uint8_t*>(original_data[0]) + pos, slen);
-                        for (uint32_t j = 1u; j < K_; ++j) {
-                            kt_->xor_buf(acc, static_cast<const uint8_t*>(original_data[j]) + pos, slen);
-                        }
-                        if (sec.xor_cmp_or_reduce(acc, rec0 + pos, slen) != 0u) {
-                            mismatch.store(1u, std::memory_order_release);
+                        if (sec.xor_cmp_or_reduce(d0 + off + sub, rec0 + off + sub, slen) != 0u) {
+                            mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
                     }
-                });
-            }
+                    return;
+                }
+                alignas(64) uint8_t acc[4096];
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                    const size_t slen = std::min(cb, len - sub);
+                    const size_t pos = off + sub;
+                    sec.mem_xor3(acc, static_cast<const uint8_t*>(original_data[0]) + pos,
+                                 static_cast<const uint8_t*>(original_data[1]) + pos, slen);
+                    for (uint32_t j = 2u; j < K_; ++j) {
+                        kt_->xor_buf(acc, static_cast<const uint8_t*>(original_data[j]) + pos, slen);
+                    }
+                    if (sec.xor_cmp_or_reduce(acc, rec0 + pos, slen) != 0u) {
+                        mismatch.store(1u, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
             return CodecStatus::Ok;
         }
 
+        const size_t req_ws = verify_workspace_bytes(shard_bytes);
+        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+            return CodecStatus::UnalignedBuffer;
+        }
+
+        const size_t kVTile = compute_verify_tile_cap(
+            static_cast<size_t>(M_), size_t{64u}, static_cast<size_t>(block_));
         for (size_t base = 0u; base < shard_bytes; base += kVTile) {
             if (mismatch.load(std::memory_order_acquire) != 0u) break;
             const size_t cur_len = std::min(kVTile, shard_bytes - base);
@@ -3510,18 +3618,28 @@ private:
     CodecStatus run_tiles(size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool, TileFn&& fn) const {
         const size_t meta = meta_bytes();
         const size_t rows = slab_rows();
-        const size_t min_sb = align64(rows * 64u);
-        if (!ws.data() || ws.capacity_bytes() < meta + min_sb) return CodecStatus::WorkspaceTooSmall;
+        size_t min_raw = 0u, min_sb = 0u, min_need = 0u;
+        if (!checked_mul_sz(rows, size_t{64u}, min_raw) ||
+            !checked_align64_sz(min_raw, min_sb) ||
+            !checked_add_sz(meta, min_sb, min_need) ||
+            ws.capacity_bytes() < min_need) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (!ws.data() || !is_aligned64_ptr(ws.data())) return CodecStatus::UnalignedBuffer;
         uint8_t* slab_base = ws.data() + meta;
         const size_t avail = ws.capacity_bytes() - meta;
         uint32_t nt = (pool && pool->num_threads() > 1u) ? pool->num_threads() : 1u;
-        if (avail < static_cast<size_t>(nt) * min_sb) nt = 1u;
-        size_t tile = std::min<size_t>(shard_bytes, cfg_.chunk_bytes);
-        while (tile > 64u && static_cast<size_t>(nt) * align64(rows * tile) > avail) {
-            tile = align64(tile / 2u);
-            if (tile < 64u) tile = 64u;
+        if (min_sb == 0u || (avail / min_sb) < static_cast<size_t>(nt)) nt = 1u;
+        const size_t max_slab_per_t = avail / static_cast<size_t>(nt);
+        const size_t max_tile_budget = (rows > 0u) ? ((max_slab_per_t / rows) & ~size_t{63u}) : size_t{64u};
+        size_t tile = std::min<size_t>(shard_bytes, static_cast<size_t>(cfg_.chunk_bytes));
+        if (tile > max_tile_budget) tile = std::max<size_t>(size_t{64u}, max_tile_budget);
+        size_t raw_sb = 0u, sb = 0u;
+        if (!checked_mul_sz(rows, tile, raw_sb) || !checked_align64_sz(raw_sb, sb) ||
+            sb > max_slab_per_t) {
+            tile = size_t{64u};
+            sb = min_sb;
         }
-        const size_t sb = align64(rows * tile);
         const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
         if (nt <= 1u || num_tiles <= 1u) {
             for (size_t t = 0; t < num_tiles; ++t) {

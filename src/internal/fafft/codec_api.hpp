@@ -33,6 +33,27 @@ inline constexpr bool checked_align64_sz(size_t n, size_t& out) noexcept {
     return true;
 }
 
+// Monotone verify tile cap shared by `verify_workspace_bytes` and `verify_fused`
+// across all codecs (independent of `shard_bytes`, always a positive multiple of
+// `pkt_bytes`, keeping total scratch bounded while avoiding small-tile stalls at high R):
+//   align_down_pkt(max(16 MiB / R, min(4096, 128 MiB / max(1, 2 * slab_rows))))
+inline constexpr size_t compute_verify_tile_cap(size_t R,
+                                                size_t pkt_bytes,
+                                                size_t slab_rows) noexcept {
+    const size_t pkt = (pkt_bytes >= size_t{64u}) ? pkt_bytes : size_t{64u};
+    const size_t r_eff = (R > size_t{0u}) ? R : size_t{1u};
+    const size_t by_r = (size_t{16u} * 1024u * 1024u) / r_eff;
+    const size_t denom = (slab_rows == size_t{0u})
+                             ? size_t{1u}
+                             : ((slab_rows > (std::numeric_limits<size_t>::max() / size_t{2u}))
+                                    ? std::numeric_limits<size_t>::max()
+                                    : (size_t{2u} * slab_rows));
+    const size_t by_slab = (size_t{128u} * 1024u * 1024u) / denom;
+    const size_t floor_cap = (by_slab < size_t{4096u}) ? by_slab : size_t{4096u};
+    const size_t raw = (by_r > floor_cap) ? by_r : floor_cap;
+    return (raw >= pkt) ? ((raw / pkt) * pkt) : pkt;
+}
+
 inline constexpr size_t ceil_div_sz(size_t a, size_t b) noexcept {
     return (b == 0u) ? 0u : (a / b + ((a % b) != 0u ? size_t{1u} : size_t{0u}));
 }
@@ -367,8 +388,9 @@ public:
         const uint32_t R = config().M;
         if (R == 0u || shard_bytes == 0u) return 0u;
         const size_t pkt = (config().symbol_bits == 32u) ? size_t{128u} : size_t{64u};
-        const size_t raw_cap = (size_t{16u} * 1024u * 1024u) / static_cast<size_t>(R);
-        const size_t v_tile_cap = (raw_cap >= pkt) ? ((raw_cap / pkt) * pkt) : pkt;
+        const size_t v_tile_cap = compute_verify_tile_cap(static_cast<size_t>(R),
+                                                          pkt,
+                                                          static_cast<size_t>(R));
         const size_t v_tile = (shard_bytes < v_tile_cap) ? shard_bytes : v_tile_cap;
         const size_t enc_ws = workspace_bytes(v_tile);
         if (enc_ws == kWorkspaceOverflow) return kWorkspaceOverflow;
@@ -379,20 +401,25 @@ public:
 
     // Fused intact-stripe parity verification (zero external R * v_tile syndrome buffer,
     // zero K-pointer staging, zero heap allocations).
-    // All `original_data[0..K-1]` and `recovery_data[0..R-1]` are guaranteed non-NULL and
-    // 64B-aligned by the caller. Sets `out_match = true` iff all parity bytes match.
+    // If `prevalidated == false`, concrete overrides MUST validate every entry in
+    // `original_data[0..K-1]` and `recovery_data[0..R-1]` (non-NULL and `min_shard_alignment()`
+    // aligned) before dispatch. If `prevalidated == true`, caller guarantees all entries are
+    // already validated non-NULL and 64B-aligned.
+    // Sets `out_match = true` iff all parity bytes match.
     // On mismatch, workers synchronize cleanly at tile boundaries before early exit.
     virtual CodecStatus verify_fused(const void* const* original_data,
                                      const void* const* recovery_data,
                                      size_t shard_bytes,
                                      CodecWorkspace& workspace,
                                      bool& out_match,
-                                     PinnedThreadPool* pool = nullptr) const {
+                                     PinnedThreadPool* pool = nullptr,
+                                     bool prevalidated = false) const {
         (void)original_data;
         (void)recovery_data;
         (void)shard_bytes;
         (void)workspace;
         (void)pool;
+        (void)prevalidated;
         out_match = false;
         return CodecStatus::UnsupportedConfig;
     }
@@ -402,8 +429,11 @@ public:
     //     entry represents a known erasure and MUST be treated as all-zero bytes!
     //   - Reads `[byte_offset, byte_offset + slice_bytes)` from each non-NULL `data_shards[j]`.
     //   - Writes computed parities directly to `parity_out[r][0 .. slice_bytes)` (64B-aligned).
-    //   - `byte_offset % packet_bytes == 0`; `slice_bytes % 64 == 0`; on GF32 (`packet_bytes == 128`),
-    //     `slice_bytes % 128 == 64` occurs ONLY on the genuine final 64B tail of the stripe.
+    //   - `byte_offset % packet_bytes == 0`; `slice_bytes % 64 == 0`.
+    //   - Terminal-tail precondition on GF32 (`packet_bytes == 128`): every non-terminal slice
+    //     MUST have `slice_bytes % 128 == 0`; `slice_bytes % 128 == 64` is ONLY valid for the
+    //     genuine terminal 64B quarter-lane tail (`[16B b0 | 16B b1 | 16B b2 | 16B b3]`) at the
+    //     physical end of a shard (`byte_offset + slice_bytes == total_shard_bytes`).
     //   - `workspace` has capacity >= `workspace_bytes(slice_bytes)`.
     virtual CodecStatus encode_slice_zero_null(const void* const* data_shards,
                                                size_t byte_offset,

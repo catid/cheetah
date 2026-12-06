@@ -100,7 +100,8 @@ public:
                              size_t shard_bytes,
                              CodecWorkspace& workspace,
                              bool& out_match,
-                             PinnedThreadPool* pool = nullptr) const override;
+                             PinnedThreadPool* pool = nullptr,
+                             bool prevalidated = false) const override;
 
     struct DecodePlan {
         struct Data;
@@ -171,7 +172,8 @@ public:
                              size_t shard_bytes,
                              CodecWorkspace& workspace,
                              bool& out_match,
-                             PinnedThreadPool* pool = nullptr) const override;
+                             PinnedThreadPool* pool = nullptr,
+                             bool prevalidated = false) const override;
 
     struct DecodePlan {
         struct Data;
@@ -243,7 +245,8 @@ public:
                              size_t shard_bytes,
                              CodecWorkspace& workspace,
                              bool& out_match,
-                             PinnedThreadPool* pool = nullptr) const override;
+                             PinnedThreadPool* pool = nullptr,
+                             bool prevalidated = false) const override;
 
     struct DecodePlan {
         struct Data;
@@ -317,7 +320,8 @@ public:
                              size_t shard_bytes,
                              CodecWorkspace& workspace,
                              bool& out_match,
-                             PinnedThreadPool* pool = nullptr) const override;
+                             PinnedThreadPool* pool = nullptr,
+                             bool prevalidated = false) const override;
 
     struct DecodePlan {
         struct Data;

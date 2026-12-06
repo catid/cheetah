@@ -3449,6 +3449,7 @@ struct Regime2AVariant4CCodec::Impl : R2ADispatch {
                                          wire_is_planar, use_nt_stores);
             return;
         }
+        if (vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
         constexpr size_t kChunkWire = 4096u;
         alignas(64) uint8_t vbuf[kChunkWire];
         for (size_t off_w = 0u; off_w < shard_slice_bytes; off_w += kChunkWire) {
@@ -3481,7 +3482,7 @@ struct Regime2AVariant4CCodec::Impl : R2ADispatch {
                                  const uint8_t* parity_write_mask = nullptr,
                                  const V4cVerifyCtx* vctx = nullptr) const noexcept {
         auto parity_ptr = [&](uint32_t p_idx) noexcept -> uint8_t* {
-            return vctx
+            return (vctx && verify_rec_shards)
                        ? const_cast<uint8_t*>(static_cast<const uint8_t*>(verify_rec_shards[p_idx]))
                        : parity_shards[p_idx];
         };
@@ -5963,27 +5964,33 @@ CodecStatus Regime2AVariant4CCodec::verify_fused(const void* const* original_dat
                                                  size_t shard_bytes,
                                                  CodecWorkspace& workspace,
                                                  bool& out_match,
-                                                 PinnedThreadPool* pool) const {
+                                                 PinnedThreadPool* pool,
+                                                 bool prevalidated) const {
     const auto& d = *impl_;
-    if ((shard_bytes & 63u) != 0u) {
-        out_match = false;
+    out_match = false;
+    if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
     }
-    if (d.M == 0u || shard_bytes == 0u) {
+    if (d.M == 0u) return CodecStatus::UnsupportedConfig;
+    if (!prevalidated) {
+        for (uint32_t j = 0u; j < d.K; ++j) {
+            if (!original_data[j]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64(original_data[j])) return CodecStatus::UnalignedBuffer;
+        }
+        for (uint32_t r = 0u; r < d.M; ++r) {
+            if (!recovery_data[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64(recovery_data[r])) return CodecStatus::UnalignedBuffer;
+        }
+    }
+    if (shard_bytes == 0u) {
         out_match = true;
         return CodecStatus::Ok;
     }
-    if (!original_data || !recovery_data) {
-        out_match = false;
-        return CodecStatus::InvalidArguments;
-    }
     const size_t req_ws = verify_workspace_bytes(shard_bytes);
     if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
-        out_match = false;
         return CodecStatus::WorkspaceTooSmall;
     }
-    if (!workspace.data() || !is_aligned64(workspace.data())) {
-        out_match = false;
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64(workspace.data()))) {
         return CodecStatus::UnalignedBuffer;
     }
 
@@ -5992,8 +5999,8 @@ CodecStatus Regime2AVariant4CCodec::verify_fused(const void* const* original_dat
     std::atomic<uint32_t> mismatch{0u};
     const V4cVerifyCtx vctx{&sec, &mismatch};
 
-    const size_t raw_cap = (size_t{16u} * 1024u * 1024u) / static_cast<size_t>(d.M);
-    const size_t v_tile_cap = (raw_cap >= 128u) ? ((raw_cap / 128u) * 128u) : size_t{128u};
+    const size_t v_tile_cap = compute_verify_tile_cap(
+        static_cast<size_t>(d.M), size_t{128u}, static_cast<size_t>(d.M));
 
     if (!d.has_direct_encode()) {
         CheckedWorkspaceLayout fb_lay(workspace.data(), d.encode_fallback_ws_bytes());

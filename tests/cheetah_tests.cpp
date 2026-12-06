@@ -16,6 +16,7 @@
 #include <new>
 #include <numeric>
 #include <random>
+#include <span>
 #include <string>
 #include <type_traits>
 #if defined(__linux__)
@@ -3651,6 +3652,308 @@ void test_shard_ec_regimes_modes_and_isa() {
     std::printf("[PASS] Shard-EC all regimes, Mode 1/2, mprotect(PROT_READ), 0-alloc, TSan & multi-ISA parity\n");
 }
 
+void test_shard_ec_wave1_regressions() {
+    auto sm64 = [](uint64_t x) noexcept -> uint64_t {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31u);
+    };
+
+    // 1. Carbon [BUG-1] + Astra P2 #9: C++20 range Codec::correct(...) with empty std::span<uint8_t*>{}
+    //    AND strict rejection of non-empty wrong-size ranges!
+    for (auto shape : std::vector<std::pair<uint32_t, uint32_t>>{{10u, 4u}, {200u, 50u}}) {
+        const uint32_t K = shape.first, R = shape.second;
+        const size_t S = 256u;
+        cheetah::Codec codec(K, R, S);
+        cheetah::Workspace ews = codec.make_workspace(S);
+        cheetah::Workspace cws = codec.make_correct_workspace(S);
+        cheetah::AlignedBuffer gt_o(K * S), gt_r(R * S), wo(K * S), wr(R * S), oo(K * S);
+        std::vector<const uint8_t*> gop(K);
+        std::vector<uint8_t*> grp(R);
+        for (uint32_t i = 0u; i < K; ++i) {
+            fill_deterministic(gt_o.data() + i * S, S, 0xB100u + K + i);
+            gop[i] = gt_o.data() + i * S;
+        }
+        for (uint32_t r = 0u; r < R; ++r) grp[r] = gt_r.data() + r * S;
+        CHECK(codec.encode(S, gop, grp, ews) == CHEETAH_SUCCESS);
+
+        std::span<uint8_t*> empty_span{};
+        uint32_t idx[4] = {kRepSentIdx, kRepSentIdx, kRepSentIdx, kRepSentIdx};
+        std::vector<uint8_t*> bad_one(1u, oo.data());
+
+        // (a) Intact in-place bit-rot repair (s_D == 0, s_P == 0) with empty recovered_original & recovered_recovery!
+        std::memcpy(wo.data(), gt_o.data(), K * S);
+        std::memcpy(wr.data(), gt_r.data(), R * S);
+        wo.data()[1u * S + 19u] ^= 0x5Au;
+        wr.data()[0u * S + 200u] ^= 0xA5u;
+        std::vector<uint8_t*> mop(K), mrp(R), oop(K);
+        std::vector<const uint8_t*> crp(R);
+        for (uint32_t i = 0u; i < K; ++i) { mop[i] = wo.data() + i * S; oop[i] = oo.data() + i * S; }
+        for (uint32_t r = 0u; r < R; ++r) { mrp[r] = wr.data() + r * S; crp[r] = wr.data() + r * S; }
+
+        // 3-range DATA_ONLY overload (const recovery) with empty recovered_original (s_D == 0):
+        {
+            cheetah::AlignedBuffer wo2(K * S);
+            std::memcpy(wo2.data(), wo.data(), K * S);
+            std::vector<uint8_t*> mop2(K);
+            for (uint32_t i = 0u; i < K; ++i) mop2[i] = wo2.data() + i * S;
+            CheetahErrorReport rep = make_sentinel_report(idx, 4u);
+            {
+                ScopedZeroAllocCheck guard("range_data_only_empty_out");
+                CHECK(codec.correct(S, mop2, crp, empty_span, &rep, cws) == CHEETAH_SUCCESS);
+            }
+            CHECK(rep.num_errors == 2u && rep.num_erasures == 0u && idx[0] == 1u && idx[1] == K);
+            CHECK(std::memcmp(wo2.data(), gt_o.data(), K * S) == 0);
+            // Wrong non-empty size (size == 1 != K) MUST return INVALID_ARGUMENT!
+            rep = make_sentinel_report(idx, 4u);
+            CHECK(codec.correct(S, mop2, crp, bad_one, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
+        }
+
+        // 4-range CORRECT_ALL overload with BOTH empty spans (s_D == 0, s_P == 0):
+        {
+            CheetahErrorReport rep = make_sentinel_report(idx, 4u);
+            {
+                ScopedZeroAllocCheck guard("range_all_empty_outs");
+                CHECK(codec.correct(S, mop, mrp, empty_span, empty_span, CHEETAH_CORRECT_ALL, &rep, cws) ==
+                      CHEETAH_SUCCESS);
+            }
+            CHECK(rep.num_errors == 2u && rep.num_erasures == 0u);
+            CHECK(std::memcmp(wo.data(), gt_o.data(), K * S) == 0);
+            CHECK(std::memcmp(wr.data(), gt_r.data(), R * S) == 0);
+        }
+
+        // (b) DATA_ONLY with s_P > 0 and empty recovered_recovery (both s_D == 1 and s_D == 0):
+        {
+            std::memcpy(wo.data(), gt_o.data(), K * S);
+            std::memcpy(wr.data(), gt_r.data(), R * S);
+            std::memset(oo.data(), 0xEE, K * S);
+            wo.data()[3u * S + 7u] ^= 0x33u;
+            auto mop_er = mop;
+            auto mrp_er = mrp;
+            mop_er[2] = nullptr;  // s_D = 1
+            mrp_er[0] = nullptr;  // s_P = 1
+            CheetahErrorReport rep = make_sentinel_report(idx, 4u);
+            CHECK(codec.correct(S, mop_er, mrp_er, oop, empty_span, CHEETAH_CORRECT_DATA_ONLY, &rep, cws) ==
+                  CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 1u && rep.num_erasures == 2u && idx[0] == 3u);
+            CHECK(std::memcmp(wo.data() + 3u * S, gt_o.data() + 3u * S, S) == 0);
+            CHECK(std::memcmp(oo.data() + 2u * S, gt_o.data() + 2u * S, S) == 0);
+
+            // Empty recovered_original when s_D > 0 under DATA_ONLY MUST fail in Step 6 with INVALID_ARGUMENT!
+            rep = make_sentinel_report(idx, 4u);
+            CHECK(codec.correct(S, mop_er, mrp_er, empty_span, empty_span, CHEETAH_CORRECT_DATA_ONLY, &rep, cws) ==
+                  CHEETAH_INVALID_ARGUMENT);
+
+            // s_D == 0, s_P == 1 under DATA_ONLY with BOTH empty spans MUST succeed!
+            wo.data()[3u * S + 7u] ^= 0x44u;
+            rep = make_sentinel_report(idx, 4u);
+            CHECK(codec.correct(S, mop, mrp_er, empty_span, empty_span, CHEETAH_CORRECT_DATA_ONLY, &rep, cws) ==
+                  CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 1u && rep.num_erasures == 1u && idx[0] == 3u);
+            CHECK(std::memcmp(wo.data(), gt_o.data(), K * S) == 0);
+        }
+
+        // (c) LOCATE_ONLY (and ALL | LOCATE_ONLY) with s_D > 0, s_P > 0 and BOTH empty spans!
+        {
+            std::memcpy(wo.data(), gt_o.data(), K * S);
+            std::memcpy(wr.data(), gt_r.data(), R * S);
+            wo.data()[0u * S + 11u] ^= 0x7Fu;
+            std::vector<uint8_t> snap_o(wo.data(), wo.data() + K * S);
+            auto mop_er = mop;
+            auto mrp_er = mrp;
+            mop_er[4] = nullptr;
+            mrp_er[1] = nullptr;
+            CheetahErrorReport rep = make_sentinel_report(idx, 4u);
+            CHECK(codec.correct(S, mop_er, mrp_er, empty_span, empty_span,
+                                CHEETAH_CORRECT_LOCATE_ONLY, &rep, cws) == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 1u && rep.num_erasures == 2u && idx[0] == 0u);
+            CHECK(std::memcmp(wo.data(), snap_o.data(), K * S) == 0);
+
+            // Wrong non-empty sizes (size == 1 != K or size == 1 != R) MUST STILL return INVALID_ARGUMENT!
+            rep = make_sentinel_report(idx, 4u);
+            CHECK(codec.correct(S, mop_er, mrp_er, bad_one, empty_span,
+                                CHEETAH_CORRECT_LOCATE_ONLY, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
+            CHECK(codec.correct(S, mop_er, mrp_er, empty_span, bad_one,
+                                CHEETAH_CORRECT_LOCATE_ONLY, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
+        }
+    }
+
+    // 2. Carbon [BUG-4] + Astra P1 #3: ALL R == 1 RAID-5 engines across ALL host ISAs
+    //    MUST report verify_workspace_bytes == 0 and succeed with (nullptr, 0)!
+    {
+        const CheetahCpuIsa candidates[] = {
+            CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
+        };
+        std::vector<CheetahCpuIsa> avail;
+        for (CheetahCpuIsa isa : candidates) {
+            CheetahOptions probe = cheetah_options_default();
+            probe.cpu_isa = isa;
+            CheetahPlan* p = nullptr;
+            if (cheetah_plan_create(8u, 4u, 64u, &probe, &p) == CHEETAH_SUCCESS) {
+                cheetah_plan_destroy(p);
+                avail.push_back(isa);
+            }
+        }
+        struct Raid5Case { CheetahEngine eng; uint32_t K; size_t S; };
+        const Raid5Case r5_cases[] = {
+            {CHEETAH_ENGINE_DIRECT,    10u,    128u},  // DirectGF8
+            {CHEETAH_ENGINE_DIRECT,    300u,   128u},  // DirectGF16
+            {CHEETAH_ENGINE_GF256_LCH, 10u,    128u},  // Regime1GF8LCH
+            {CHEETAH_ENGINE_TOWER_LCH, 300u,   128u},  // PhiLCH16
+            {CHEETAH_ENGINE_TOWER_LCH, 65536u, 192u},  // PhiLCH32 (128B pkt + 64B tail!)
+        };
+        for (CheetahCpuIsa isa : avail) {
+            for (const auto& tc : r5_cases) {
+                if (test_under_sanitizer() && isa == CHEETAH_ISA_SCALAR && tc.K >= 65536u) continue;
+                CheetahOptions opts = cheetah_options_default();
+                opts.engine = tc.eng;
+                opts.cpu_isa = isa;
+                CheetahPlan* plan = nullptr;
+                CHECK(cheetah_plan_create(tc.K, 1u, tc.S, &opts, &plan) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_verify_workspace_bytes(plan, tc.S) == 0u);
+
+                // Sparse bank keeps 65536+1 tiny & fast
+                const uint32_t bank_n = std::min<uint32_t>(tc.K, 8u);
+                cheetah::AlignedBuffer bank((static_cast<size_t>(bank_n) + 1u) * tc.S);
+                std::memset(bank.data(), 0, tc.S);
+                for (uint32_t b = 0u; b < bank_n; ++b) {
+                    fill_deterministic(bank.data() + static_cast<size_t>(b + 1u) * tc.S, tc.S,
+                                       0x51000u + tc.K + b);
+                }
+                std::vector<const void*> co(tc.K, bank.data());
+                for (uint32_t b = 0u; b < bank_n; ++b) {
+                    const uint32_t slot = static_cast<uint32_t>((static_cast<uint64_t>(b) * tc.K) / bank_n);
+                    co[slot] = bank.data() + static_cast<size_t>(b + 1u) * tc.S;
+                }
+                cheetah::AlignedBuffer rec_s(tc.S);
+                void* mr[1] = {rec_s.data()};
+                const void* cr[1] = {rec_s.data()};
+                const size_t ewsb = cheetah_plan_workspace_bytes(plan, tc.S);
+                cheetah::AlignedBuffer ews(ewsb);
+                CHECK(cheetah_plan_encode(plan, tc.S, co.data(), mr, ews.data(), ewsb) == CHEETAH_SUCCESS);
+                {
+                    ScopedZeroAllocCheck guard("raid5_zero_ws_verify");
+                    CHECK(cheetah_plan_verify(plan, tc.S, co.data(), cr, nullptr, 0u) == CHEETAH_SUCCESS);
+                }
+                rec_s.data()[17] ^= 0x04u;
+                CHECK(cheetah_plan_verify(plan, tc.S, co.data(), cr, nullptr, 0u) == CHEETAH_DATA_CORRUPTED);
+                rec_s.data()[17] ^= 0x04u;
+                rec_s.data()[tc.S - 1u] ^= 0x80u;  // 64B tail on S=192!
+                CHECK(cheetah_plan_verify(plan, tc.S, co.data(), cr, nullptr, 0u) == CHEETAH_DATA_CORRUPTED);
+                cheetah_plan_destroy(plan);
+            }
+        }
+    }
+
+    // 3. Carbon [OPT-1] (s == 0 clean speculative verify_fused path) & Carbon [OPT-5] (s == R - 1 e_max == 0 clean!)
+    for (auto shape : std::vector<std::pair<uint32_t, uint32_t>>{
+             {10u, 1u}, {10u, 2u}, {10u, 4u}, {300u, 2u}, {200u, 50u}, {50u, 200u}, {256u, 64u}}) {
+        const uint32_t K = shape.first, R = shape.second;
+        const size_t S = 256u;
+        // (a) Clean s == 0, e == 0 through locate + DATA_ONLY + ALL (0-alloc speculative verify_fused!)
+        run_shard_ec_case(K, R, S, CHEETAH_ENGINE_AUTO, CHEETAH_ISA_AUTO, 2u, {}, {}, {}, {}, true);
+        // (b) Clean s == R - 1 (e_max == 0): skips projection/solver & recovers all R - 1 erasures!
+        if (R >= 2u) {
+            std::vector<uint32_t> ep_rm1(R - 1u);
+            std::iota(ep_rm1.begin(), ep_rm1.end(), 0u);
+            run_shard_ec_case(K, R, S, CHEETAH_ENGINE_AUTO, CHEETAH_ISA_AUTO, 1u, {}, {}, {}, ep_rm1, true);
+        }
+    }
+    // Also clean s == 0 speculative verify_fused on PhiLCH32 4+65533 S=192!
+    run_shard_ec_case(4u, 65533u, 192u, CHEETAH_ENGINE_AUTO, CHEETAH_ISA_AUTO, 2u, {}, {}, {}, {}, !test_under_sanitizer());
+
+    // 4. Carbon [OPT-6]: GF(2^16) & GF(2^32) lazy p=0 -> p=1 fallback against a p=0-only nullspace adversary!
+    //    Put e_0 = lam_p0[1] at lane 0 and e_1 = lam_p0[0] at lane 1 of hidden shard `h` in pkt 0:
+    //    in char 2, mu * lam_p0[0] * lam_p0[1] ^ mu * lam_p0[1] * lam_p0[0] === 0 identically in p=0,
+    //    while remaining nonzero in p=1!
+    {
+        struct LazyProjCase { CheetahEngine eng; uint32_t K; uint32_t R; size_t S; uint8_t bits; bool planar; };
+        const LazyProjCase lcases[] = {
+            {CHEETAH_ENGINE_DIRECT,    300u, 6u,     64u,  16u, false},  // DirectGF16 interleaved
+            {CHEETAH_ENGINE_TOWER_LCH, 256u, 64u,    64u,  16u, true},   // PhiLCH16 planar [32B lo | 32B hi]
+            {CHEETAH_ENGINE_TOWER_LCH, 4u,   65533u, 128u, 32u, true},   // PhiLCH32 planar [4 x 32B]
+        };
+        for (const auto& lc : lcases) {
+            const uint32_t mask = (lc.bits == 32u) ? 0xFFFFFFFFu : 0xFFFFu;
+            uint64_t st = sm64(0x5EED1234ULL);
+            st = sm64(st);
+            const uint32_t lam0 = (static_cast<uint32_t>(st & mask) != 0u) ? static_cast<uint32_t>(st & mask) : 1u;
+            st = sm64(st);
+            const uint32_t lam1 = (static_cast<uint32_t>(st & mask) != 0u) ? static_cast<uint32_t>(st & mask) : 1u;
+            const uint32_t e0 = lam1;
+            const uint32_t e1 = lam0;
+
+            cheetah::Options opts{};
+            opts.engine = lc.eng;
+            opts.num_threads = 2u;
+            cheetah::Codec codec(lc.K, lc.R, lc.S, opts);
+            cheetah::Workspace ews = codec.make_workspace(lc.S);
+            cheetah::Workspace cws = codec.make_correct_workspace(lc.S);
+            cheetah::AlignedBuffer gt_o(static_cast<size_t>(lc.K) * lc.S);
+            cheetah::AlignedBuffer gt_r(static_cast<size_t>(lc.R) * lc.S);
+            cheetah::AlignedBuffer wo(static_cast<size_t>(lc.K) * lc.S);
+            cheetah::AlignedBuffer wr(static_cast<size_t>(lc.R) * lc.S);
+            std::vector<const uint8_t*> gop(lc.K);
+            std::vector<uint8_t*> grp(lc.R), mop(lc.K), mrp(lc.R);
+            for (uint32_t i = 0u; i < lc.K; ++i) {
+                fill_deterministic(gt_o.data() + static_cast<size_t>(i) * lc.S, lc.S, 0xE600u + lc.K + i);
+                gop[i] = gt_o.data() + static_cast<size_t>(i) * lc.S;
+                mop[i] = wo.data() + static_cast<size_t>(i) * lc.S;
+            }
+            for (uint32_t r = 0u; r < lc.R; ++r) {
+                grp[r] = gt_r.data() + static_cast<size_t>(r) * lc.S;
+                mrp[r] = wr.data() + static_cast<size_t>(r) * lc.S;
+            }
+            CHECK(codec.encode(lc.S, gop, grp, ews) == CHEETAH_SUCCESS);
+            std::memcpy(wo.data(), gt_o.data(), static_cast<size_t>(lc.K) * lc.S);
+            std::memcpy(wr.data(), gt_r.data(), static_cast<size_t>(lc.R) * lc.S);
+
+            // Visible corrupted shard `v0 = 0` at lane 10; hidden corrupted shard `h = lc.K - 1` at lanes (0, 1)
+            // with (e0, e1) = (lam1, lam0) cancelling p = 0 identically!
+            const uint32_t v0 = 0u;
+            const uint32_t h = lc.K - 1u;
+            uint8_t* pv = wo.data() + static_cast<size_t>(v0) * lc.S;
+            uint8_t* ph = wo.data() + static_cast<size_t>(h) * lc.S;
+            if (lc.bits == 16u && !lc.planar) {
+                pv[20] ^= 0x5Au;
+                ph[0] ^= static_cast<uint8_t>(e0 & 0xFFu);
+                ph[1] ^= static_cast<uint8_t>((e0 >> 8u) & 0xFFu);
+                ph[2] ^= static_cast<uint8_t>(e1 & 0xFFu);
+                ph[3] ^= static_cast<uint8_t>((e1 >> 8u) & 0xFFu);
+            } else if (lc.bits == 16u) {
+                pv[10] ^= 0x5Au;
+                ph[0]  ^= static_cast<uint8_t>(e0 & 0xFFu);
+                ph[32] ^= static_cast<uint8_t>((e0 >> 8u) & 0xFFu);
+                ph[1]  ^= static_cast<uint8_t>(e1 & 0xFFu);
+                ph[33] ^= static_cast<uint8_t>((e1 >> 8u) & 0xFFu);
+            } else {
+                pv[10] ^= 0x5Au;
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    ph[b * 32u + 0u] ^= static_cast<uint8_t>((e0 >> (8u * b)) & 0xFFu);
+                    ph[b * 32u + 1u] ^= static_cast<uint8_t>((e1 >> (8u * b)) & 0xFFu);
+                }
+            }
+            uint32_t idx[4] = {kRepSentIdx, kRepSentIdx, kRepSentIdx, kRepSentIdx};
+            CheetahErrorReport rep = make_sentinel_report(idx, 4u);
+            std::span<uint8_t*> empty_span{};
+            if (!test_under_sanitizer()) {
+                ScopedZeroAllocCheck guard("lazy_p0_to_p1_fallback");
+                CHECK(codec.correct(lc.S, mop, mrp, empty_span, empty_span, CHEETAH_CORRECT_ALL, &rep, cws) ==
+                      CHEETAH_SUCCESS);
+            } else {
+                CHECK(codec.correct(lc.S, mop, mrp, empty_span, empty_span, CHEETAH_CORRECT_ALL, &rep, cws) ==
+                      CHEETAH_SUCCESS);
+            }
+            CHECK(rep.num_errors == 2u && rep.num_erasures == 0u && idx[0] == v0 && idx[1] == h);
+            CHECK(std::memcmp(wo.data(), gt_o.data(), static_cast<size_t>(lc.K) * lc.S) == 0);
+            CHECK(std::memcmp(wr.data(), gt_r.data(), static_cast<size_t>(lc.R) * lc.S) == 0);
+        }
+    }
+
+    std::printf("[PASS] Shard-EC Wave-1 regressions (empty C++20 spans, 0B RAID-5 all ISAs, OPT-1/5/6 lazy p0->p1)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3666,6 +3969,7 @@ int main() {
     test_stage3_features_and_16m();
     test_shard_ec_abi_and_precedence();
     test_shard_ec_regimes_modes_and_isa();
+    test_shard_ec_wave1_regressions();
 
     std::printf("ALL CHEETAH TESTS PASSED (%d checks)!\n", g_checks.load());
     return 0;

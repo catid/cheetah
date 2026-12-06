@@ -128,6 +128,10 @@ inline size_t align64(size_t n) noexcept {
     return (n + 63u) & ~size_t(63u);
 }
 
+inline bool is_aligned64_ptr(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & size_t{63u}) == 0u;
+}
+
 inline void barrier_sync_r1(SpinBarrier* bar) noexcept {
     if (bar) bar->arrive_and_wait();
 }
@@ -3046,8 +3050,18 @@ struct Regime1GF256LCH::Impl {
             return CodecStatus::Ok;
         }
 
-        const size_t raw_cap = (size_t{16u} * 1024u * 1024u) / static_cast<size_t>(M);
-        const size_t v_tile_cap = (raw_cap >= 64u) ? ((raw_cap / 64u) * 64u) : size_t{64u};
+        const size_t v_tile_cap = compute_verify_tile_cap(
+            static_cast<size_t>(M), size_t{64u}, static_cast<size_t>(block));
+        const size_t v_tile = std::min(shard_bytes, v_tile_cap);
+        const size_t enc_ws = required_workspace_bytes(v_tile);
+        size_t req_ws = 0u;
+        if (enc_ws == kWorkspaceOverflow || !checked_align64_sz(enc_ws, req_ws) ||
+            workspace.capacity_bytes() < req_ws) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+            return CodecStatus::UnalignedBuffer;
+        }
 
         auto cmp_row = [&](uint8_t* slab_row, const uint8_t* rec_shard, size_t abs_off,
                            size_t len, uint8_t scale) noexcept {
@@ -4576,6 +4590,19 @@ size_t Regime1GF256LCH::workspace_bytes(size_t shard_bytes) const noexcept {
     return impl_->required_workspace_bytes(shard_bytes);
 }
 
+size_t Regime1GF256LCH::verify_workspace_bytes(size_t shard_bytes) const noexcept {
+    if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
+    if (impl_->profile == Regime1Profile::HighRate && cfg_.M == 1u) return 0u;
+    const size_t v_tile_cap = compute_verify_tile_cap(
+        static_cast<size_t>(cfg_.M), size_t{64u}, static_cast<size_t>(impl_->block));
+    const size_t v_tile = std::min(shard_bytes, v_tile_cap);
+    const size_t enc_ws = impl_->required_workspace_bytes(v_tile);
+    if (enc_ws == kWorkspaceOverflow) return kWorkspaceOverflow;
+    size_t aligned = 0u;
+    if (!checked_align64_sz(enc_ws, aligned)) return kWorkspaceOverflow;
+    return aligned;
+}
+
 CodecStatus Regime1GF256LCH::encode(const uint8_t* const* data_shards,
                                     uint8_t* const* parity_shards,
                                     size_t shard_bytes,
@@ -4660,7 +4687,8 @@ CodecStatus Regime1GF256LCH::verify_fused(const void* const* original_data,
                                           size_t shard_bytes,
                                           CodecWorkspace& workspace,
                                           bool& out_match,
-                                          PinnedThreadPool* pool) const {
+                                          PinnedThreadPool* pool,
+                                          bool prevalidated) const {
     out_match = false;
     if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
@@ -4669,9 +4697,17 @@ CodecStatus Regime1GF256LCH::verify_fused(const void* const* original_data,
     const uint8_t* d_ptrs[256];
     const uint8_t* p_ptrs[256];
     for (uint32_t j = 0u; j < cfg_.K; ++j) {
+        if (!prevalidated) {
+            if (!original_data[j]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
+        }
         d_ptrs[j] = static_cast<const uint8_t*>(original_data[j]);
     }
     for (uint32_t r = 0u; r < cfg_.M; ++r) {
+        if (!prevalidated) {
+            if (!recovery_data[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
+        }
         p_ptrs[r] = static_cast<const uint8_t*>(recovery_data[r]);
     }
     return impl_->verify_fused_internal(d_ptrs, p_ptrs, shard_bytes, workspace, out_match, pool);
@@ -4710,7 +4746,12 @@ bool Regime1GF256LCH::lch_block_fft(uint8_t* slab,
     const uint32_t T = impl_->block;
     if (T == 0u || static_cast<uint64_t>(block_idx) * T >= impl_->n_par) return false;
     const uint32_t shift = block_idx * T;
-    if (!pool || pool->num_threads() <= 1u || T <= 4u) {
+    const uint64_t slab_bytes = static_cast<uint64_t>(T) * static_cast<uint64_t>(stride);
+    const uint64_t min_par =
+        pool ? std::max<uint64_t>(uint64_t{512u} * 1024u,
+                                  uint64_t{16u} * 1024u * static_cast<uint64_t>(pool->num_threads()))
+             : uint64_t{0u};
+    if (!pool || pool->num_threads() <= 1u || T <= 4u || slab_bytes < min_par) {
         if (inverse) impl_->ifft_slab(slab, T, shift, stride, T, 0u, 1u, nullptr);
         else impl_->fft_slab(slab, T, shift, stride, T, 0u, 1u, nullptr);
     } else {
@@ -4735,7 +4776,12 @@ bool Regime1GF256LCH::lch_formal_deriv(uint8_t* slab,
         return false;
     }
     const uint32_t T = impl_->block;
-    if (!pool || pool->num_threads() <= 1u || T <= 4u) {
+    const uint64_t slab_bytes = static_cast<uint64_t>(T) * static_cast<uint64_t>(stride);
+    const uint64_t min_par =
+        pool ? std::max<uint64_t>(uint64_t{512u} * 1024u,
+                                  uint64_t{16u} * 1024u * static_cast<uint64_t>(pool->num_threads()))
+             : uint64_t{0u};
+    if (!pool || pool->num_threads() <= 1u || T <= 4u || slab_bytes < min_par) {
         formal_deriv_parallel_r1(slab, T, stride, impl_->all_unit_deriv,
                                  impl_->deriv_scale.data(), 0u, 1u, nullptr);
     } else {

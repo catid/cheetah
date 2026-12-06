@@ -35,6 +35,7 @@ bool layout_correct_workspace(const IErasureCodec* codec,
 
 // Execute cheetah_plan_verify() with strict 7-step validation precedence.
 // Delegates directly to the plan's live `IErasureCodec::verify_fused()`.
+// Not noexcept: exceptions from virtual codec hooks propagate to src/cheetah.cpp's try/catch.
 CheetahResult execute_plan_verify(const IErasureCodec* codec,
                                   uint32_t K,
                                   uint32_t R,
@@ -45,10 +46,11 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
                                   const void* const* recovery_data,
                                   void* workspace,
                                   size_t workspace_bytes,
-                                  PinnedThreadPool* pool) noexcept;
+                                  PinnedThreadPool* pool);
 
 // Execute cheetah_plan_correct() / cheetah_plan_locate() with strict 7-step validation
 // precedence, atomic 2-phase tiled Verify-Then-Commit, and 0 hot-path heap allocations.
+// Not noexcept: exceptions from virtual codec hooks propagate to src/cheetah.cpp's try/catch.
 CheetahResult execute_plan_correct(const IErasureCodec* codec,
                                    uint32_t K,
                                    uint32_t R,
@@ -63,6 +65,6 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                                    CheetahErrorReport* out_report,
                                    void* workspace,
                                    size_t workspace_bytes,
-                                   PinnedThreadPool* pool) noexcept;
+                                   PinnedThreadPool* pool);
 
 }  // namespace fafft::shard_ec
