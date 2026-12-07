@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(cheetah
-    VERSION 1.1.0
+    VERSION 2.0.0
     DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (Direct GFNI + Subfield-Collapsed Tower-LCH)"
     LANGUAGES C CXX
 )

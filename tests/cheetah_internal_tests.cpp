@@ -1,12 +1,13 @@
 // Whitebox internal test suite for Cheetah-RS:
-//   1. Unconditional capped-parent (131072) PhiLCH32 Mini-LCH spillover across 1T..8T
-//      (explicitly asserting parent_size == 131072, has_spillover, spillover_mode == MiniLCH,
+//   1. Unconditional capped-parent (131072) PhiLCH32 Mini-LCH spillover across all 1..min(8, cpus)
+//      widths (explicitly asserting parent_size == 131072, has_spillover, spillover_mode == MiniLCH,
 //      and running full mixed bulk+spillover+parity recovery on every width).
 //   2. Isolated Direct-NT 256 B floor check, isolated below-L3 >= 256 B check, 1T L3 detection
-//      parity with 2T, and live Direct-NT vs temporal encode_slice_zero_null bit-exact round-trip.
-//   3. Diagnostic workspace validation (null / unaligned +1 B rejection) and pruning-aware
-//      low-rate will_use_l2_staging fidelity (K=131073, R=131074, S=64, 3T).
-//   4. Aggregate-L3-aware live 4M cooperative L2 staging selection verification.
+//      parity with 2T, positive-control null/unaligned workspace validation, and live Direct-NT
+//      vs temporal encode_slice_zero_null bit-exact round-trip.
+//   3. Pruning-aware low-rate will_use_l2_staging fidelity (K=131073, R=131074, S=64, 3T).
+//   4. Aggregate-L3-aware live 4M cooperative L2 staging selection, positive-control null/unaligned
+//      workspace validation, and direct staged encode/verify/decode round-trip on the selected plan.
 
 #include "cheetah.h"
 #include "cheetah.hpp"
@@ -73,20 +74,76 @@ bool test_under_tsan() noexcept {
 #endif
 }
 
+bool parse_u64_decimal(const std::string& tok, uint64_t& out) noexcept {
+    if (tok.empty()) return false;
+    uint64_t val = 0u;
+    for (char ch : tok) {
+        if (ch < '0' || ch > '9') return false;
+        const uint64_t d = static_cast<uint64_t>(ch - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - d) / 10ull) return false;
+        val = val * 10ull + d;
+    }
+    out = val;
+    return true;
+}
+
+// Effective available RAM in bytes, clamped by Linux cgroup v2/v1 memory limits (headroom).
 uint64_t detect_available_ram_bytes() noexcept {
 #if defined(__linux__)
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    uint64_t kb = 0u;
-    std::string unit;
-    while (f >> key >> kb >> unit) {
-        if (key == "MemAvailable:") return kb * 1024ull;
+    uint64_t avail = 0u;
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string key;
+        uint64_t kb = 0u;
+        std::string rest;
+        while (meminfo >> key >> kb) {
+            std::getline(meminfo, rest);
+            if (key == "MemAvailable:") {
+                avail = kb * 1024ull;
+                break;
+            }
+        }
     }
-#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    if (avail == 0u) {
+# if defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+        const long pages = sysconf(_SC_AVPHYS_PAGES);
+        const long pg_sz = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && pg_sz > 0) {
+            avail = static_cast<uint64_t>(pages) * static_cast<uint64_t>(pg_sz);
+        }
+# endif
+    }
+    struct CgroupPair { const char* lim_path; const char* cur_path; };
+    const CgroupPair cg_pairs[] = {
+        {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"},
+        {"/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"},
+    };
+    bool has_cg_cap = false;
+    for (const auto& cg : cg_pairs) {
+        std::ifstream flim(cg.lim_path);
+        std::string tok;
+        uint64_t lim = 0u;
+        if (flim >> tok && tok != "max" && parse_u64_decimal(tok, lim) &&
+            lim > 0ull && lim < (uint64_t{1u} << 60u)) {
+            uint64_t headroom = lim;
+            std::ifstream fcur(cg.cur_path);
+            std::string cur_tok;
+            uint64_t cur = 0u;
+            if (fcur >> cur_tok && parse_u64_decimal(cur_tok, cur)) {
+                headroom = (lim > cur) ? (lim - cur) : 0ull;
+            }
+            has_cg_cap = true;
+            if (avail == 0u || headroom < avail) avail = headroom;
+            break;
+        }
+    }
+    if (has_cg_cap || avail > 0u) return avail;
+#endif
+#if (defined(__unix__) || defined(__APPLE__)) && defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
     const long pages = sysconf(_SC_PHYS_PAGES);
-    const long psize = sysconf(_SC_PAGESIZE);
-    if (pages > 0 && psize > 0) {
-        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+    const long pg_sz = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && pg_sz > 0) {
+        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(pg_sz);
     }
 #endif
     return 0ull;
@@ -150,8 +207,8 @@ void test_minilch_spillover_capped_all_widths(const cheetah_core::r2b32::R2B32Ke
     std::vector<uint8_t> erased(K + R, 0u);
     std::vector<const void*> crp(R);
 
-    for (uint32_t nt_req : {1u, 2u, 3u, 4u, 8u}) {
-        const uint32_t eff_nt = std::min<uint32_t>(nt_req, avail_cpus);
+    const uint32_t max_w = std::min<uint32_t>(8u, avail_cpus);
+    for (uint32_t eff_nt = 1u; eff_nt <= max_w; ++eff_nt) {
         cheetah_core::ScheduleConfig sc = cheetah_core::make_regime2b32_config(K + R, K, eff_nt, 4096u);
         cheetah_core::Regime2BTowerLCH32 codec(sc, kt, /*allow_parent_bump=*/false, /*max_capacity=*/131072u);
         CHECK(codec.parent_size() == 131072u);
@@ -214,7 +271,8 @@ void test_minilch_spillover_capped_all_widths(const cheetah_core::r2b32::R2B32Ke
             CHECK(std::memcmp(rp_ref_u8[lp[i]], op_out.data() + static_cast<size_t>(i) * S, S) == 0);
         }
     }
-    std::printf("[PASS] Internal PhiLCH32 capped Mini-LCH spillover (parent=131072, 1T..8T encode/verify/decode)\n");
+    std::printf("[PASS] Internal PhiLCH32 capped Mini-LCH spillover (parent=131072, 1T..%uT encode/verify/decode)\n",
+                max_w);
 }
 
 void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable* kt,
@@ -230,28 +288,7 @@ void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable*
     cheetah_core::Regime2BTowerLCH32 codec_2t(
         cheetah_core::make_regime2b32_config(N_nt, K_nt, 2u, 4096u), kt);
 
-    // 1. Diagnostic workspace validation (null base & unaligned +1 B must return false!)
-    {
-        cheetah_core::CodecWorkspace null_ws;
-        null_ws.storage.ptr = nullptr;
-        null_ws.storage.size = codec_1t.workspace_bytes(256u) + 4096u;
-        CHECK(!codec_1t.will_use_direct_nt(256u, null_ws, nullptr));
-        CHECK(!codec_1t.will_use_l2_staging(256u, null_ws, nullptr));
-        null_ws.storage.size = 0u;
-
-        std::vector<uint8_t> raw(codec_1t.workspace_bytes(256u) + 128u, 0u);
-        uintptr_t addr = reinterpret_cast<uintptr_t>(raw.data());
-        uintptr_t aligned = (addr + 63u) & ~uintptr_t{63u};
-        cheetah_core::CodecWorkspace unaligned_ws;
-        unaligned_ws.storage.ptr = reinterpret_cast<uint8_t*>(aligned + 1u);
-        unaligned_ws.storage.size = codec_1t.workspace_bytes(256u);
-        CHECK(!codec_1t.will_use_direct_nt(256u, unaligned_ws, nullptr));
-        CHECK(!codec_1t.will_use_l2_staging(256u, unaligned_ws, nullptr));
-        unaligned_ws.storage.ptr = nullptr;
-        unaligned_ws.storage.size = 0u;
-    }
-
-    // 2. Pruning-aware will_use_l2_staging check on LowRate K=131073, R=131074, S=64, 3T
+    // 1. Pruning-aware will_use_l2_staging check on LowRate K=131073, R=131074, S=64, 3T
     //    (both block transforms prune below T=262144 -> half-block 16 MiB < 32 MiB floor -> false!).
     if (avail_cpus >= 3u) {
         const uint32_t K_pr = 131073u;
@@ -267,7 +304,7 @@ void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable*
         }
     }
 
-    // 3. Direct-NT selector isolation + live threshold-crossing round-trip
+    // 2. Direct-NT selector isolation, positive-control workspace checks, and live round-trip
     size_t tested_nt_s = 0u;
     if (kt->has_nt_stores) {
         const uint64_t det_l3 = codec_1t.detected_l3_bytes_per_ccd();
@@ -305,9 +342,26 @@ void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable*
             lo_ws.ensure(lo_codec.workspace_bytes(size_t{256u}), false, false);
             CHECK(!lo_codec.will_use_direct_nt(size_t{256u}, lo_ws, nullptr));
         }
+        // Positive control for Direct-NT, then vary ONLY workspace pointer (null / +1 B unaligned).
         CHECK(codec_1t.will_use_direct_nt(S_nt, ws_nt, nullptr));
+        {
+            cheetah_core::CodecWorkspace null_ws;
+            null_ws.storage.ptr = nullptr;
+            null_ws.storage.size = ws_nt.storage.size;
+            CHECK(!codec_1t.will_use_direct_nt(S_nt, null_ws, nullptr));
+            null_ws.storage.size = 0u;
 
-        // (c) Live Direct-NT encode/verify/decode round-trip (RAM/size-capped for CI safety).
+            std::vector<uint8_t> raw_nt(codec_1t.workspace_bytes(S_nt) + 128u, 0u);
+            uintptr_t a = (reinterpret_cast<uintptr_t>(raw_nt.data()) + 63u) & ~uintptr_t{63u};
+            cheetah_core::CodecWorkspace unaligned_ws;
+            unaligned_ws.storage.ptr = reinterpret_cast<uint8_t*>(a + 1u);
+            unaligned_ws.storage.size = codec_1t.workspace_bytes(S_nt);
+            CHECK(!codec_1t.will_use_direct_nt(S_nt, unaligned_ws, nullptr));
+            unaligned_ws.storage.ptr = nullptr;
+            unaligned_ws.storage.size = 0u;
+        }
+
+        // (c) Live Direct-NT encode/verify/decode round-trip (cgroup-capped RAM/size safe).
         const bool run_nt_rt = !test_under_tsan() &&
                                S_nt <= size_t{4096u} &&
                                avail_ram >= (1ULL * 1024ULL * 1024ULL * 1024ULL) &&
@@ -379,7 +433,8 @@ void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable*
         }
     }
 
-    // 4. Aggregate-L3-aware live 4M cooperative L2 staging selection verification
+    // 3. Aggregate-L3-aware live 4M cooperative L2 staging selection, positive-control workspace
+    //    negative checks, and direct bit-exact round-trip on the selected staged codec/pool/workspace.
     const bool run_4m_probe = !test_under_tsan() && !test_under_sanitizer() &&
                               avail_ram >= (2ULL * 1024ULL * 1024ULL * 1024ULL);
     bool staged_4m = false;
@@ -387,11 +442,15 @@ void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable*
     if (run_4m_probe && avail_cpus >= 3u) {
         const uint32_t K = 3145728u;
         const uint32_t R = 1048576u;
+        const size_t S = 64u;
         const uint64_t slab_bytes = uint64_t{128u} * 1024u * 1024u;
         const uint32_t pref_nt = (avail_cpus >= 5u) ? std::min<uint32_t>(64u, avail_cpus) : 3u;
         uint32_t candidates[2] = {pref_nt, 3u};
         const uint32_t ncand = (pref_nt == 3u) ? 1u : 2u;
-        bool any_eligible = false;
+        bool eligible_3t = false;
+
+        // Scan candidate widths cleanly BEFORE asserting (e.g. 1-CCD 32 MiB L3 @ 8T legitimately
+        // fuses top 3 stages into 1 radix-8 pass and declines staging, whereas 3T stages cleanly).
         for (uint32_t ci = 0u; ci < ncand; ++ci) {
             const uint32_t try_nt = candidates[ci];
             const auto cpus = eff_topo.select_cpus(
@@ -415,26 +474,122 @@ void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable*
                     : (team_ccds * l3_ccd);
             const uint64_t team_gate = std::max<uint64_t>(
                 uint64_t{32u} * 1024u * 1024u, team_l3 >> 1u);
-            const bool eligible = (slab_bytes >= ws_gate && slab_bytes >= team_gate);
+            if (pool.num_threads() == 3u && slab_bytes >= ws_gate && slab_bytes >= team_gate) {
+                eligible_3t = true;
+            }
+            const size_t wsb = codec.workspace_bytes(S);
+            const size_t vwsb = codec.verify_workspace_bytes(S);
             cheetah_core::CodecWorkspace ws_4m;
-            ws_4m.ensure(codec.workspace_bytes(size_t{64u}), false, false);
-            const bool sel = codec.will_use_l2_staging(size_t{64u}, ws_4m, &pool);
-            if (eligible) {
-                any_eligible = true;
-                CHECK(sel);
+            ws_4m.ensure(std::max(wsb, vwsb) + size_t{64u}, false, false);
+            if (!codec.will_use_l2_staging(S, ws_4m, &pool)) continue;
+
+            staged_4m = true;
+            staged_nt = pool.num_threads();
+
+            // Positive-control negative workspace checks for will_use_l2_staging:
+            // vary ONLY workspace base pointer (null / +1 B unaligned) on this staging-positive plan!
+            {
+                cheetah_core::CodecWorkspace null_ws;
+                null_ws.storage.ptr = nullptr;
+                null_ws.storage.size = wsb;
+                CHECK(!codec.will_use_l2_staging(S, null_ws, &pool));
+                null_ws.storage.size = 0u;
+
+                cheetah_core::CodecWorkspace unaligned_ws;
+                unaligned_ws.storage.ptr = ws_4m.storage.ptr + 1u;
+                unaligned_ws.storage.size = wsb;
+                CHECK(!codec.will_use_l2_staging(S, unaligned_ws, &pool));
+                unaligned_ws.storage.ptr = nullptr;
+                unaligned_ws.storage.size = 0u;
             }
-            if (sel) {
-                staged_4m = true;
-                staged_nt = pool.num_threads();
-                break;
+
+            // Direct bit-exact staged encode/verify/decode round-trip on this exact (codec, pool, ws_4m)!
+            cheetah::AlignedBuffer orig_slab(static_cast<size_t>(K) * S);
+            cheetah::AlignedBuffer ref_rec(static_cast<size_t>(R) * S);
+            cheetah::AlignedBuffer cur_rec(static_cast<size_t>(R) * S);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = orig_slab.data() + static_cast<size_t>(i) * S;
+                const uint32_t v = i * 2654435761u ^ 0x5A3C9611u;
+                std::memset(p, static_cast<int>(v & 0xFFu), S);
+                p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+                p[S - 1u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
             }
+            std::vector<const uint8_t*> op_u8(K);
+            std::vector<const void*> op_vp(K);
+            std::vector<uint8_t*> rp_ref_u8(R), rp_cur_u8(R);
+            std::vector<const void*> crp_cur(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                op_u8[i] = orig_slab.data() + static_cast<size_t>(i) * S;
+                op_vp[i] = op_u8[i];
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                rp_ref_u8[r] = ref_rec.data() + static_cast<size_t>(r) * S;
+                rp_cur_u8[r] = cur_rec.data() + static_cast<size_t>(r) * S;
+                crp_cur[r] = rp_cur_u8[r];
+            }
+
+            // 1T non-staged reference (freed before staged decode to keep peak RAM low).
+            {
+                cheetah_core::Regime2BTowerLCH32 ref_codec(
+                    cheetah_core::make_regime2b32_config(K + R, K, 1u, 4096u), kt);
+                cheetah_core::CodecWorkspace ref_ws;
+                ref_ws.ensure(ref_codec.workspace_bytes(S), false, false);
+                CHECK(!ref_codec.will_use_l2_staging(S, ref_ws, nullptr));
+                CHECK(ref_codec.encode(op_u8.data(), rp_ref_u8.data(), S, ref_ws, nullptr) ==
+                      cheetah_core::CodecStatus::Ok);
+            }
+
+            // Staged encode & bit-exact parity match against 1T reference
+            std::memset(cur_rec.data(), 0xA5, cur_rec.size());
+            CHECK(codec.encode(op_u8.data(), rp_cur_u8.data(), S, ws_4m, &pool) ==
+                  cheetah_core::CodecStatus::Ok);
+            CHECK(std::memcmp(ref_rec.data(), cur_rec.data(), ref_rec.size()) == 0);
+
+            // Staged verify (clean + 1-bit corruption)
+            bool match = false;
+            CHECK(codec.verify_fused(op_vp.data(), crp_cur.data(), S, ws_4m, match, &pool) ==
+                  cheetah_core::CodecStatus::Ok);
+            CHECK(match);
+            cur_rec.data()[0] ^= 0x01u;
+            CHECK(codec.verify_fused(op_vp.data(), crp_cur.data(), S, ws_4m, match, &pool) ==
+                  cheetah_core::CodecStatus::Ok);
+            CHECK(!match);
+            cur_rec.data()[0] ^= 0x01u;
+
+            // Staged mixed data+parity decode directly on (codec, pool, ws_4m)
+            const uint32_t ld[6] = {0u, 1u, 65535u, 1048575u, 2097152u, K - 1u};
+            const uint32_t lp[3] = {0u, 524288u, R - 1u};
+            cheetah::AlignedBuffer od(6u * S), op_out(3u * S);
+            std::memset(od.data(), 0x5A, od.size());
+            std::memset(op_out.data(), 0xC3, op_out.size());
+            std::vector<uint8_t*> shards(K + R, nullptr);
+            std::vector<uint8_t> erased(K + R, 0u);
+            for (uint32_t i = 0u; i < K; ++i) shards[i] = orig_slab.data() + static_cast<size_t>(i) * S;
+            for (uint32_t r = 0u; r < R; ++r) shards[K + r] = cur_rec.data() + static_cast<size_t>(r) * S;
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                shards[ld[i]] = od.data() + static_cast<size_t>(i) * S;
+                erased[ld[i]] = 1u;
+            }
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                shards[K + lp[i]] = op_out.data() + static_cast<size_t>(i) * S;
+                erased[K + lp[i]] = 1u;
+            }
+            CHECK(codec.decode(shards.data(), erased.data(), S, ws_4m, &pool,
+                               cheetah_core::DecodeMode::RecoverAllErased) == cheetah_core::CodecStatus::Ok);
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                CHECK(std::memcmp(op_u8[ld[i]], od.data() + static_cast<size_t>(i) * S, S) == 0);
+            }
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                CHECK(std::memcmp(rp_ref_u8[lp[i]], op_out.data() + static_cast<size_t>(i) * S, S) == 0);
+            }
+            break;
         }
-        if (any_eligible) CHECK(staged_4m);
+        if (eligible_3t) CHECK(staged_4m);
     }
 
     std::printf("[PASS] Internal PhiLCH32 diagnostics & Direct-NT (S=%zu, 4M-staging=%s[nt=%u])\n",
                 tested_nt_s,
-                !run_4m_probe ? "skipped" : (staged_4m ? "staged" : "fallback"),
+                !run_4m_probe ? "skipped" : (staged_4m ? "staged+rt" : "fallback"),
                 staged_nt);
 }
 

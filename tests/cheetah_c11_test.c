@@ -7,8 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(CHEETAH_VERSION_MAJOR == 1u, "CHEETAH_VERSION_MAJOR must be 1");
-_Static_assert(CHEETAH_VERSION_MINOR == 1u, "CHEETAH_VERSION_MINOR must be 1");
+_Static_assert(CHEETAH_VERSION_MAJOR == 2u, "CHEETAH_VERSION_MAJOR must be 2");
+_Static_assert(CHEETAH_VERSION_MINOR == 0u, "CHEETAH_VERSION_MINOR must be 0");
+_Static_assert(CHEETAH_API_VERSION == 2u, "CHEETAH_API_VERSION must be 2");
 _Static_assert(CHEETAH_HAS_SHARD_EC == 1u, "CHEETAH_HAS_SHARD_EC must be 1");
 _Static_assert(CHEETAH_DATA_CORRUPTED == -12, "CHEETAH_DATA_CORRUPTED must be -12");
 _Static_assert(CHEETAH_UNCORRECTABLE == -13, "CHEETAH_UNCORRECTABLE must be -13");
@@ -419,6 +420,9 @@ static int test_c11_shard_ec(void) {
             C11_CHECK(plan == NULL);
             C11_CHECK(strcmp(cheetah_engine_name(opts.engine), "UNKNOWN_ENGINE") == 0);
         }
+        C11_CHECK(strcmp(cheetah_engine_name((CheetahEngine)-1), "UNKNOWN_ENGINE") == 0);
+        C11_CHECK(strcmp(cheetah_isa_name((CheetahCpuIsa)6), "UNKNOWN_ISA") == 0);
+        C11_CHECK(strcmp(cheetah_result_string((CheetahResult)-99), "CHEETAH_UNKNOWN_RESULT") == 0);
     }
 
     return 0;

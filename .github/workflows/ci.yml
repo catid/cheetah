@@ -150,7 +150,7 @@ jobs:
           def audit_build_dir(bdir, check_elFs):
               simd_objs = []
               for pat in ["*kernels_gfni*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
-                  simd_objs.extend(glob.glob(f"{bdir}/**/{pat}", recursive=True))
+                  simd_objs.extend(glob.glob(f"{bdir}/CMakeFiles/cheetah.dir/**/{pat}", recursive=True))
               simd_objs = sorted(set(simd_objs))
               assert len(simd_objs) == 7, f"Expected 7 x86 SIMD leaf objects in {bdir}, got {simd_objs}"
               for obj in simd_objs:
@@ -226,7 +226,7 @@ jobs:
                           if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
                               allowed_syms.add(parts[2])
                   sym_hdr_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
-                  for exe in [f"{bdir}/cheetah_tests", f"{bdir}/cheetah_c11_api_test", f"{bdir}/cheetah"]:
+                  for exe in [f"{bdir}/cheetah_tests", f"{bdir}/cheetah_internal_tests", f"{bdir}/cheetah_c11_api_test", f"{bdir}/cheetah"]:
                       dis = subprocess.check_output(["objdump", "-d", "-C", "--show-raw-insn", "--insn-width=16", exe], text=True)
                       cur_sym = ""
                       for line in dis.splitlines():

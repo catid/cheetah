@@ -182,7 +182,7 @@ enum class Pattern : int {
     MaxData = 1,
     UniformRandom = 2,
     BurstAcrossCoset = 3,
-    AdversarialFrobeniusHasse = 4
+    AdversarialStridedTail = 4
 };
 
 std::vector<uint8_t> build_erasure_mask(uint32_t K, uint32_t R, Pattern pat, uint32_t seed) {
@@ -221,16 +221,16 @@ std::vector<uint8_t> build_erasure_mask(uint32_t K, uint32_t R, Pattern pat, uin
             break;
         }
 
-        case Pattern::AdversarialFrobeniusHasse: {
+        case Pattern::AdversarialStridedTail: {
             uint32_t placed = 0u;
-            // When N > 32,640, erase Hasse-extension points [32640..N-1] first!
+            // When N > 32,640, erase high tail indices [32640..N-1] first.
             if (N > 32640u) {
                 for (uint32_t i = 32640u; i < N && placed < R; ++i) {
                     mask[i] = 1u;
                     ++placed;
                 }
             }
-            // Erase Frobenius-paired / strided indices (0, 1, 128, 129, 256, 257, ...).
+            // Erase paired strided indices (0, 1, 128, 129, 256, 257, ...).
             for (uint32_t base = 0u; base < N && placed < R; base += 128u) {
                 if (mask[base] == 0u && placed < R) { mask[base] = 1u; ++placed; }
                 if (base + 1u < N && mask[base + 1u] == 0u && placed < R) {
@@ -391,8 +391,9 @@ void test_pre_init_and_diagnostics() {
     CHECK(cheetah::is_supported());
 
     // Before cheetah_init(), plan/encode/decode/shard-ec MUST return CHEETAH_NOT_INITIALIZED.
-    static_assert(CHEETAH_VERSION_MAJOR == 1u, "CHEETAH_VERSION_MAJOR");
-    static_assert(CHEETAH_VERSION_MINOR == 1u, "CHEETAH_VERSION_MINOR");
+    static_assert(CHEETAH_VERSION_MAJOR == 2u, "CHEETAH_VERSION_MAJOR");
+    static_assert(CHEETAH_VERSION_MINOR == 0u, "CHEETAH_VERSION_MINOR");
+    static_assert(CHEETAH_API_VERSION == 2u, "CHEETAH_API_VERSION");
     static_assert(CHEETAH_HAS_SHARD_EC == 1u, "CHEETAH_HAS_SHARD_EC");
     static_assert(CHEETAH_DATA_CORRUPTED == -12, "CHEETAH_DATA_CORRUPTED");
     static_assert(CHEETAH_UNCORRECTABLE == -13, "CHEETAH_UNCORRECTABLE");
@@ -430,6 +431,11 @@ void test_pre_init_and_diagnostics() {
     CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_DIRECT), "DIRECT") == 0);
     CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_GF256_LCH), "GF256_LCH") == 0);
     CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_TOWER_LCH), "TOWER_LCH_GF65536") == 0);
+    for (int bad_eng : {4, 5, 6, -1}) {
+        CHECK(std::strcmp(cheetah_engine_name(static_cast<CheetahEngine>(bad_eng)), "UNKNOWN_ENGINE") == 0);
+    }
+    CHECK(std::strcmp(cheetah_isa_name(static_cast<CheetahCpuIsa>(6)), "UNKNOWN_ISA") == 0);
+    CHECK(std::strcmp(cheetah_result_string(static_cast<CheetahResult>(-99)), "CHEETAH_UNKNOWN_RESULT") == 0);
     CHECK(cheetah_detected_isa() != CHEETAH_ISA_AUTO);
     CHECK(cheetah::detected_isa() == cheetah_detected_isa());
     CHECK(std::strlen(cheetah_isa_name(cheetah_detected_isa())) > 0u);
@@ -497,6 +503,41 @@ void test_error_codes() {
         const auto v = static_cast<std::underlying_type_t<CheetahCpuIsa>>(bad_isa_val);
         std::memcpy(&bad_opts.cpu_isa, &v, sizeof(v));
         CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
+    }
+
+    // Auto-tuned multi-threading (num_threads == 0) must not collapse to 1T on large shapes
+    // whose exact table entry is a 1T sample (when host has > 1 usable CPU).
+    {
+        CheetahOptions probe = cheetah_options_default();
+        probe.num_threads = 64u;
+        CheetahPlan* p_probe = nullptr;
+        CHECK(cheetah_plan_create(64u, 16u, 64u, &probe, &p_probe) == CHEETAH_SUCCESS);
+        const uint32_t hw_cpus = cheetah_plan_num_threads(p_probe);
+        cheetah_plan_destroy(p_probe);
+        if (hw_cpus > 1u) {
+            struct AutoMtShape { uint32_t K; uint32_t R; size_t S; };
+            const AutoMtShape mt_shapes[] = {
+                {8192u,  8192u, 4096u},
+                {4096u,  4096u, 4096u},
+                {1024u,  1024u, 4096u},
+                {256u,    256u, 4096u},
+                {14336u, 2048u, 1024u},
+            };
+            for (const auto& sh : mt_shapes) {
+                CheetahOptions ao = cheetah_options_default();
+                ao.engine = CHEETAH_ENGINE_AUTO;
+                ao.num_threads = 0u;
+                CheetahPlan* ap = nullptr;
+                CHECK(cheetah_plan_create(sh.K, sh.R, sh.S, &ao, &ap) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_num_threads(ap) > 1u);
+                cheetah_plan_destroy(ap);
+
+                ao.num_threads = 1u;
+                CHECK(cheetah_plan_create(sh.K, sh.R, sh.S, &ao, &ap) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_num_threads(ap) == 1u);
+                cheetah_plan_destroy(ap);
+            }
+        }
     }
 
     // Overflow / huge buffer_bytes upper bound checks ([H1]).
@@ -1512,7 +1553,7 @@ void verify_large_n_case(uint32_t K,
         std::vector<uint32_t> ed, ep;
         ed.reserve(e_data_cnt);
         ep.reserve(e_par_cnt);
-        // Include tail spillover/Hasse slots near K - 1 AND front/middle spread slots!
+        // Include tail spillover slots near K - 1 AND front/middle spread slots.
         const uint32_t tail_take = std::min<uint32_t>(e_data_cnt, 64u);
         for (uint32_t i = 0u; i < tail_take; ++i) ed.push_back(K - 1u - i);
         const uint32_t rem_ed = e_data_cnt - tail_take;
@@ -1559,8 +1600,8 @@ void test_large_n_4m() {
         {CHEETAH_ENGINE_TOWER_LCH, 128000u, 3000u,   64u,  4u},  // N = 131,072 S = 64B
         {CHEETAH_ENGINE_TOWER_LCH, 261120u, 1024u,  128u,  8u},  // N = 262,144
         {CHEETAH_ENGINE_TOWER_LCH, 1044480u, 4096u,  64u,  8u},  // N = 1,048,576
-        {CHEETAH_ENGINE_TOWER_LCH, 4177664u,  256u,  64u, 16u},  // N = 4,177,920 (255-coset boundary)
-        {CHEETAH_ENGINE_TOWER_LCH, 4177665u,  256u,  64u, 16u},  // N = 4,177,921 (Hasse boundary)
+        {CHEETAH_ENGINE_TOWER_LCH, 4177664u,  256u,  64u, 16u},  // N = 4,177,920 (large non-pow2 Tower-LCH32)
+        {CHEETAH_ENGINE_TOWER_LCH, 4177665u,  256u,  64u, 16u},  // N = 4,177,921 (odd non-pow2 Tower-LCH32)
         {CHEETAH_ENGINE_TOWER_LCH, 4193304u, 1000u,  64u, 16u},  // N = 4,194,304 Spillover HighRate CAUCHY (d=24)!
         {CHEETAH_ENGINE_TOWER_LCH, 4191304u, 3000u,  64u, 16u},  // N = 4,194,304 Spillover HighRate MINI-LCH (d=1096)!
         {CHEETAH_ENGINE_TOWER_LCH, 256u,  130816u,   64u,  4u},  // N = 131,072 LowRate Zero-Spill

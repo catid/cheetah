@@ -86,12 +86,21 @@
 
 #ifdef __cplusplus
 extern "C" {
+# if defined(_MSC_VER)
+#  define CHEETAH_ENUM_BASE_U32 : int
+# else
+#  define CHEETAH_ENUM_BASE_U32 : unsigned int
+# endif
+# define CHEETAH_ENUM_BASE_I32 : int
+#else
+# define CHEETAH_ENUM_BASE_U32
+# define CHEETAH_ENUM_BASE_I32
 #endif
 
-#define CHEETAH_VERSION_MAJOR 1u
-#define CHEETAH_VERSION_MINOR 1u
+#define CHEETAH_VERSION_MAJOR 2u
+#define CHEETAH_VERSION_MINOR 0u
 #define CHEETAH_VERSION_PATCH 0u
-#define CHEETAH_API_VERSION   1u
+#define CHEETAH_API_VERSION   2u
 #define CHEETAH_HAS_SHARD_EC  1u
 
 #define CHEETAH_MAX_SHARDS    16777216u
@@ -99,7 +108,7 @@ extern "C" {
 #define CHEETAH_GRANULARITY   64u
 
 /* Result codes returned by all Cheetah API functions. */
-typedef enum CheetahResult {
+typedef enum CheetahResult CHEETAH_ENUM_BASE_I32 {
     CHEETAH_SUCCESS              =  0,
     CHEETAH_NEED_MORE_DATA       = -1, /* More than recovery_count shards are missing. */
     CHEETAH_INVALID_ARGUMENT     = -2, /* NULL pointer or invalid option value. */
@@ -122,7 +131,7 @@ typedef enum CheetahResult {
    (original_count, recovery_count) alone, guaranteed bit-identical across all CPUs, ISAs
    (AVX2+GFNI, AVX2, SSSE3, NEON, Scalar), thread counts, and buffer sizes, and supports
    full encode, decode, verify, locate, correct, and recovery_count == 0. */
-typedef enum CheetahEngine {
+typedef enum CheetahEngine CHEETAH_ENUM_BASE_U32 {
     CHEETAH_ENGINE_AUTO      = 0, /* Canonical wire-invariant auto engine strictly from (K, R) (N <= 16777216). */
     CHEETAH_ENGINE_DIRECT    = 1, /* Direct Cauchy matrix / RAID-5 / RAID-6 fastpaths (N <= 65536). */
     CHEETAH_ENGINE_GF256_LCH = 2, /* Native GF(2^8) pruned LCH-AFFT (N <= 256). */
@@ -130,7 +139,7 @@ typedef enum CheetahEngine {
 } CheetahEngine;
 
 /* Hardware SIMD backend selection (all ISAs share a 100% bit-exact wire format). */
-typedef enum CheetahCpuIsa {
+typedef enum CheetahCpuIsa CHEETAH_ENUM_BASE_U32 {
     CHEETAH_ISA_AUTO      = 0, /* Runtime-detected fastest ISA on host CPU (recommended). */
     CHEETAH_ISA_SCALAR    = 1, /* Portable scalar C++20 backend (available on all CPUs). */
     CHEETAH_ISA_SSSE3     = 2, /* x86-64 SSSE3 128-bit split-nibble LUT backend. */
@@ -138,6 +147,9 @@ typedef enum CheetahCpuIsa {
     CHEETAH_ISA_AVX2_GFNI = 4, /* x86-64 VEX AVX2 + VEX GFNI backend (256-bit, zero AVX-512). */
     CHEETAH_ISA_NEON      = 5  /* ARM64 / ARM32 NEON 128-bit split-nibble LUT backend. */
 } CheetahCpuIsa;
+
+#undef CHEETAH_ENUM_BASE_U32
+#undef CHEETAH_ENUM_BASE_I32
 
 /* Flags for cheetah_plan_decode_ex(). */
 #define CHEETAH_DECODE_DATA_ONLY    0u /* Recover lost original shards only (erased parity may be NULL). */

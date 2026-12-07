@@ -180,7 +180,7 @@ dispatch::DispatchSelection select_native_dispatch(uint32_t N,
         if (e.N != N || e.K != K || static_cast<size_t>(e.shard_bytes) != shard_bytes) continue;
         if (tcap <= 1u) {
             if (e.schedule.num_threads > 1u) continue;
-        } else if (!e.is_overall_best && e.schedule.num_threads > tcap) {
+        } else if (!e.is_overall_best) {
             continue;
         }
         if (!exact || e.combined_score > exact->combined_score) {
