@@ -2016,12 +2016,18 @@ struct NeonOps {
                                                             size_t count,
                                                             uint8_t alpha) noexcept {
         // Specialized tower case beta = alpha * u (production GF(2^32) tower):
-        //   (x + y*u) * (alpha*u) = alpha * (alpha * y) + alpha * (x ^ y) * u  mod (u^2 + u + alpha)
-        // Reuses already-live tbl_alpha (5 loop-invariant Q-regs -> 18 pmull/pmull2, 0 Q-spills).
+        //   (x + y*u) * (alpha*u) = (alpha^2 * y) + alpha * (x ^ y) * u  mod (u^2 + u + alpha)
+        // With +sha3, EOR3 frees enough registers to keep precomputed tbl_alpha2 spill-free
+        // (129 insns, 18 pmull/pmull2, 0 Q-spills). On baseline ARMv8-A, reusing tbl_alpha
+        // via alpha * (alpha * y) keeps 5 loop-invariant Q-regs (148 insns, 18 pmull, 0 Q-spills).
         const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
         const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         const NeonTbl tbl_alpha = neon_load_tbl(kSplitNibbleTbl.lo[alpha], kSplitNibbleTbl.hi[alpha]);
+#if defined(__ARM_FEATURE_SHA3)
+        const uint8_t alpha2 = neon_s_gf8_mul(alpha, alpha);
+        const NeonTbl tbl_alpha2 = neon_load_tbl(kSplitNibbleTbl.lo[alpha2], kSplitNibbleTbl.hi[alpha2]);
+#endif
         const auto* pa = reinterpret_cast<const uint8_t*>(a);
         const auto* pb = reinterpret_cast<const uint8_t*>(b);
         auto* pd = reinterpret_cast<uint8_t*>(dst);
@@ -2032,8 +2038,12 @@ struct NeonOps {
             uint8x16_t p0_0, p0_1, p1_0, p1_1, p2_0, p2_1;
             neon_pmull_gf16_mul_pair(va.val[2], va.val[3], vb.val[2], vb.val[3],
                                      p1_0, p1_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
+#if defined(__ARM_FEATURE_SHA3)
+            const uint8x16_t bp1_lo = neon_gf_mul_vec(p1_1, tbl_alpha2, mask_0f);
+#else
             const uint8x16_t bp1_lo = neon_gf_mul_vec(neon_gf_mul_vec(p1_1, tbl_alpha, mask_0f),
                                                       tbl_alpha, mask_0f);
+#endif
             const uint8x16_t bp1_hi = neon_gf_mul_vec(veorq_u8(p1_0, p1_1), tbl_alpha, mask_0f);
             va.val[2] = veorq_u8(va.val[0], va.val[2]);
             va.val[3] = veorq_u8(va.val[1], va.val[3]);

@@ -366,16 +366,53 @@ if(CHEETAH_BUILD_TESTS)
 
     add_executable(cheetah_tests tests/cheetah_tests.cpp)
     target_link_libraries(cheetah_tests PRIVATE cheetah::cheetah)
-    if(NOT (BUILD_SHARED_LIBS AND (WIN32 OR CYGWIN)))
-        target_include_directories(cheetah_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal)
-        target_compile_definitions(cheetah_tests PRIVATE CHEETAH_TESTS_HAVE_INTERNAL=1 ${CHEETAH_ISA_DEFINES})
-    endif()
     if(MSVC)
         target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:/O2>)
     else()
         target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS} $<$<CONFIG:Release>:-O3>)
     endif()
     add_test(NAME cheetah_tests COMMAND cheetah_tests)
+
+    # Whitebox internal tests (capped Mini-LCH spillover, L2 staging & direct-NT selectors).
+    # Keeps cheetah_tests strictly public-API while linking internal symbols cleanly even on
+    # hidden-visibility shared libraries and Windows DLL builds.
+    if(BUILD_SHARED_LIBS)
+        add_library(cheetah_internal_static STATIC
+            ${CHEETAH_BASELINE_SOURCES}
+            ${CHEETAH_SIMD_LEAF_SOURCES}
+        )
+        target_compile_definitions(cheetah_internal_static PRIVATE ${CHEETAH_ISA_DEFINES})
+        target_compile_features(cheetah_internal_static PUBLIC cxx_std_20)
+        set_target_properties(cheetah_internal_static PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            POSITION_INDEPENDENT_CODE ON
+        )
+        target_include_directories(cheetah_internal_static
+            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal
+        )
+        if(MSVC)
+            target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:/O2> $<$<CONFIG:RelWithDebInfo>:/O2>)
+        else()
+            target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:-O3> $<$<CONFIG:RelWithDebInfo>:-O3>)
+        endif()
+        target_link_libraries(cheetah_internal_static PUBLIC Threads::Threads)
+        set(_cheetah_internal_test_lib cheetah_internal_static)
+    else()
+        set(_cheetah_internal_test_lib cheetah)
+    endif()
+    add_executable(cheetah_internal_tests tests/cheetah_internal_tests.cpp)
+    target_link_libraries(cheetah_internal_tests PRIVATE ${_cheetah_internal_test_lib})
+    target_include_directories(cheetah_internal_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal)
+    target_compile_definitions(cheetah_internal_tests PRIVATE ${CHEETAH_ISA_DEFINES})
+    if(MSVC)
+        target_compile_options(cheetah_internal_tests PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:/O2>)
+    else()
+        target_compile_options(cheetah_internal_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS} $<$<CONFIG:Release>:-O3>)
+    endif()
+    add_test(NAME cheetah_internal_tests COMMAND cheetah_internal_tests)
 
     if(CHEETAH_BUILD_CLI)
         find_package(Python3 COMPONENTS Interpreter QUIET)

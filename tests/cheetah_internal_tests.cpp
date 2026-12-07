@@ -1,0 +1,456 @@
+// Whitebox internal test suite for Cheetah-RS:
+//   1. Unconditional capped-parent (131072) PhiLCH32 Mini-LCH spillover across 1T..8T
+//      (explicitly asserting parent_size == 131072, has_spillover, spillover_mode == MiniLCH,
+//      and running full mixed bulk+spillover+parity recovery on every width).
+//   2. Isolated Direct-NT 256 B floor check, isolated below-L3 >= 256 B check, 1T L3 detection
+//      parity with 2T, and live Direct-NT vs temporal encode_slice_zero_null bit-exact round-trip.
+//   3. Diagnostic workspace validation (null / unaligned +1 B rejection) and pruning-aware
+//      low-rate will_use_l2_staging fidelity (K=131073, R=131074, S=64, 3T).
+//   4. Aggregate-L3-aware live 4M cooperative L2 staging selection verification.
+
+#include "cheetah.h"
+#include "cheetah.hpp"
+#include "fafft/topology.hpp"
+#include "portable/portable_kernels.hpp"
+#include "regime2b/regime2b_tower_lch32.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+
+namespace {
+
+std::atomic<int> g_checks{0};
+
+#define CHECK(cond)                                                                         \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::fprintf(stderr, "INTERNAL CHECK FAILED at %s:%d: %s\n",                    \
+                         __FILE__, __LINE__, #cond);                                        \
+            std::abort();                                                                   \
+        }                                                                                   \
+        g_checks.fetch_add(1, std::memory_order_relaxed);                                   \
+    } while (0)
+
+bool test_under_sanitizer() noexcept {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return true;
+#elif defined(__has_feature)
+# if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+    return true;
+# else
+    return false;
+# endif
+#else
+    return false;
+#endif
+}
+
+bool test_under_tsan() noexcept {
+#if defined(__SANITIZE_THREAD__)
+    return true;
+#elif defined(__has_feature)
+# if __has_feature(thread_sanitizer)
+    return true;
+# else
+    return false;
+# endif
+#else
+    return false;
+#endif
+}
+
+uint64_t detect_available_ram_bytes() noexcept {
+#if defined(__linux__)
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    uint64_t kb = 0u;
+    std::string unit;
+    while (f >> key >> kb >> unit) {
+        if (key == "MemAvailable:") return kb * 1024ull;
+    }
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+    }
+#endif
+    return 0ull;
+}
+
+const fafft::r2b32::R2B32KernelTable* select_best_r2b32_kt() noexcept {
+    CheetahOptions opts = cheetah_options_default();
+    opts.engine = CHEETAH_ENGINE_AUTO;
+    opts.num_threads = 1u;
+    CheetahPlan* plan = nullptr;
+    CheetahCpuIsa isa = CHEETAH_ISA_SCALAR;
+    CHECK(cheetah_plan_create(8u, 2u, 64u, &opts, &plan) == CHEETAH_SUCCESS && plan != nullptr);
+    isa = cheetah_plan_isa(plan);
+    cheetah_plan_destroy(plan);
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (isa == CHEETAH_ISA_AVX2_GFNI) return &fafft::r2b32::r2b32_kernels_avx2_gfni();
+    if (isa == CHEETAH_ISA_AVX2) return fafft::portable::get_portable_kernels_avx2().r2b32;
+    if (isa == CHEETAH_ISA_SSSE3) return fafft::portable::get_portable_kernels_ssse3().r2b32;
+#endif
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+    if (isa == CHEETAH_ISA_NEON) return fafft::portable::get_portable_kernels_neon().r2b32;
+#endif
+    (void)isa;
+    return fafft::portable::get_portable_kernels_scalar().r2b32;
+}
+
+void test_minilch_spillover_capped_all_widths(const fafft::r2b32::R2B32KernelTable* kt,
+                                              const fafft::HardwareTopology& eff_topo,
+                                              uint32_t avail_cpus) {
+    const uint32_t K = 128000u;
+    const uint32_t R = 3000u;
+    const size_t S = 192u;
+    cheetah::AlignedBuffer orig_slab(static_cast<size_t>(K) * S);
+    cheetah::AlignedBuffer ref_rec(static_cast<size_t>(R) * S);
+    cheetah::AlignedBuffer cur_rec(static_cast<size_t>(R) * S);
+    for (uint32_t i = 0u; i < K; ++i) {
+        uint8_t* p = orig_slab.data() + static_cast<size_t>(i) * S;
+        const uint32_t v = i * 2654435761u ^ 0xA1B2C3D4u;
+        std::memset(p, static_cast<int>(v & 0xFFu), S);
+        p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        p[128] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        p[S - 1u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    }
+    std::vector<const uint8_t*> op_u8(K);
+    std::vector<const void*> op_vp(K);
+    std::vector<uint8_t*> rp_ref_u8(R), rp_cur_u8(R);
+    for (uint32_t i = 0u; i < K; ++i) {
+        op_u8[i] = orig_slab.data() + static_cast<size_t>(i) * S;
+        op_vp[i] = op_u8[i];
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        rp_ref_u8[r] = ref_rec.data() + static_cast<size_t>(r) * S;
+        rp_cur_u8[r] = cur_rec.data() + static_cast<size_t>(r) * S;
+    }
+
+    bool have_ref = false;
+    const uint32_t ld[6] = {0u, 1u, 4095u, 65535u, 127000u, 127999u};
+    const uint32_t lp[3] = {0u, 1500u, 2999u};
+    cheetah::AlignedBuffer od(6u * S), op_out(3u * S);
+    std::vector<uint8_t*> shards(K + R, nullptr);
+    std::vector<uint8_t> erased(K + R, 0u);
+    std::vector<const void*> crp(R);
+
+    for (uint32_t nt_req : {1u, 2u, 3u, 4u, 8u}) {
+        const uint32_t eff_nt = std::min<uint32_t>(nt_req, avail_cpus);
+        fafft::ScheduleConfig sc = fafft::make_regime2b32_config(K + R, K, eff_nt, 4096u);
+        fafft::Regime2BTowerLCH32 codec(sc, kt, /*allow_parent_bump=*/false, /*max_capacity=*/131072u);
+        CHECK(codec.parent_size() == 131072u);
+        CHECK(codec.has_spillover());
+        CHECK(codec.spillover_mode() == fafft::PhiLCH32SpilloverMode::MiniLCH);
+
+        std::unique_ptr<fafft::PinnedThreadPool> pool;
+        if (eff_nt > 1u) {
+            const auto cpus = eff_topo.select_cpus(
+                static_cast<int>(eff_nt), fafft::PinningPolicy::PhysicalPackedByCcd);
+            if (cpus.size() > 1u) {
+                pool = std::make_unique<fafft::PinnedThreadPool>(
+                    cpus, &eff_topo, /*pin_caller_thread=*/false);
+            }
+        }
+        const size_t wsb = codec.workspace_bytes(S);
+        const size_t vwsb = codec.verify_workspace_bytes(S);
+        fafft::CodecWorkspace ws;
+        ws.ensure(std::max(wsb, vwsb), false, false);
+
+        uint8_t** dst_rp = have_ref ? rp_cur_u8.data() : rp_ref_u8.data();
+        CHECK(codec.encode(op_u8.data(), dst_rp, S, ws, pool.get()) == fafft::CodecStatus::Ok);
+        if (have_ref) {
+            CHECK(std::memcmp(ref_rec.data(), cur_rec.data(), ref_rec.size()) == 0);
+        } else {
+            have_ref = true;
+            for (uint32_t r = 0u; r < R; ++r) crp[r] = rp_ref_u8[r];
+        }
+
+        bool match = false;
+        CHECK(codec.verify_fused(op_vp.data(), crp.data(), S, ws, match, pool.get()) ==
+              fafft::CodecStatus::Ok);
+        CHECK(match);
+        ref_rec.data()[0] ^= 0x01u;
+        CHECK(codec.verify_fused(op_vp.data(), crp.data(), S, ws, match, pool.get()) ==
+              fafft::CodecStatus::Ok);
+        CHECK(!match);
+        ref_rec.data()[0] ^= 0x01u;
+
+        // Run full mixed bulk + spillover data (>= 126976) + parity recovery at EVERY width!
+        std::memset(od.data(), 0x5A, od.size());
+        std::memset(op_out.data(), 0xA5, op_out.size());
+        std::fill(erased.begin(), erased.end(), uint8_t{0u});
+        for (uint32_t i = 0u; i < K; ++i) shards[i] = orig_slab.data() + static_cast<size_t>(i) * S;
+        for (uint32_t r = 0u; r < R; ++r) shards[K + r] = ref_rec.data() + static_cast<size_t>(r) * S;
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            shards[ld[i]] = od.data() + static_cast<size_t>(i) * S;
+            erased[ld[i]] = 1u;
+        }
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            shards[K + lp[i]] = op_out.data() + static_cast<size_t>(i) * S;
+            erased[K + lp[i]] = 1u;
+        }
+        CHECK(codec.decode(shards.data(), erased.data(), S, ws, pool.get(),
+                           fafft::DecodeMode::RecoverAllErased) == fafft::CodecStatus::Ok);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            CHECK(std::memcmp(op_u8[ld[i]], od.data() + static_cast<size_t>(i) * S, S) == 0);
+        }
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            CHECK(std::memcmp(rp_ref_u8[lp[i]], op_out.data() + static_cast<size_t>(i) * S, S) == 0);
+        }
+    }
+    std::printf("[PASS] Internal PhiLCH32 capped Mini-LCH spillover (parent=131072, 1T..8T encode/verify/decode)\n");
+}
+
+void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
+                                    const fafft::HardwareTopology& eff_topo,
+                                    uint32_t avail_cpus) {
+    const uint64_t avail_ram = detect_available_ram_bytes();
+    const uint32_t K_nt = 131072u;
+    const uint32_t R_nt = 1024u;
+    const uint32_t N_nt = K_nt + R_nt;
+
+    fafft::Regime2BTowerLCH32 codec_1t(
+        fafft::make_regime2b32_config(N_nt, K_nt, 1u, 4096u), kt);
+    fafft::Regime2BTowerLCH32 codec_2t(
+        fafft::make_regime2b32_config(N_nt, K_nt, 2u, 4096u), kt);
+
+    // 1. Diagnostic workspace validation (null base & unaligned +1 B must return false!)
+    {
+        fafft::CodecWorkspace null_ws;
+        null_ws.storage.ptr = nullptr;
+        null_ws.storage.size = codec_1t.workspace_bytes(256u) + 4096u;
+        CHECK(!codec_1t.will_use_direct_nt(256u, null_ws, nullptr));
+        CHECK(!codec_1t.will_use_l2_staging(256u, null_ws, nullptr));
+        null_ws.storage.size = 0u;
+
+        std::vector<uint8_t> raw(codec_1t.workspace_bytes(256u) + 128u, 0u);
+        uintptr_t addr = reinterpret_cast<uintptr_t>(raw.data());
+        uintptr_t aligned = (addr + 63u) & ~uintptr_t{63u};
+        fafft::CodecWorkspace unaligned_ws;
+        unaligned_ws.storage.ptr = reinterpret_cast<uint8_t*>(aligned + 1u);
+        unaligned_ws.storage.size = codec_1t.workspace_bytes(256u);
+        CHECK(!codec_1t.will_use_direct_nt(256u, unaligned_ws, nullptr));
+        CHECK(!codec_1t.will_use_l2_staging(256u, unaligned_ws, nullptr));
+        unaligned_ws.storage.ptr = nullptr;
+        unaligned_ws.storage.size = 0u;
+    }
+
+    // 2. Pruning-aware will_use_l2_staging check on LowRate K=131073, R=131074, S=64, 3T
+    //    (both block transforms prune below T=262144 -> half-block 16 MiB < 32 MiB floor -> false!).
+    if (avail_cpus >= 3u) {
+        const uint32_t K_pr = 131073u;
+        const uint32_t R_pr = 131074u;
+        const auto cpus = eff_topo.select_cpus(3, fafft::PinningPolicy::PhysicalPackedByCcd);
+        if (cpus.size() == 3u) {
+            fafft::PinnedThreadPool pool(cpus, &eff_topo, /*pin_caller_thread=*/false);
+            fafft::Regime2BTowerLCH32 pr_codec(
+                fafft::make_regime2b32_config(K_pr + R_pr, K_pr, 3u, 4096u), kt);
+            fafft::CodecWorkspace pr_ws;
+            pr_ws.ensure(pr_codec.workspace_bytes(size_t{64u}), false, false);
+            CHECK(!pr_codec.will_use_l2_staging(size_t{64u}, pr_ws, &pool));
+        }
+    }
+
+    // 3. Direct-NT selector isolation + live threshold-crossing round-trip
+    size_t tested_nt_s = 0u;
+    if (kt->has_nt_stores) {
+        const uint64_t det_l3 = codec_1t.detected_l3_bytes_per_ccd();
+        CHECK(det_l3 >= (uint64_t{1u} * 1024u * 1024u));
+        CHECK(det_l3 == codec_2t.detected_l3_bytes_per_ccd());
+
+        // (a) Isolate the 256 B floor: pick N_fl such that N_fl * 192 >= det_l3 (if <= 16M).
+        const uint64_t n_fl_need = (det_l3 + 191ull) / 192ull;
+        if (n_fl_need <= 16000000ull) {
+            const uint32_t R_fl = 1024u;
+            const uint32_t K_fl = std::max<uint32_t>(131072u, static_cast<uint32_t>(n_fl_need));
+            fafft::Regime2BTowerLCH32 fl_codec(
+                fafft::make_regime2b32_config(K_fl + R_fl, K_fl, 1u, 4096u), kt);
+            fafft::CodecWorkspace fl_ws;
+            fl_ws.ensure(fl_codec.workspace_bytes(size_t{256u}), false, false);
+            CHECK(static_cast<uint64_t>(K_fl + R_fl) * 192ull >= det_l3);
+            CHECK(!fl_codec.will_use_direct_nt(size_t{192u}, fl_ws, nullptr));
+            CHECK(fl_codec.will_use_direct_nt(size_t{256u}, fl_ws, nullptr));
+        }
+
+        // (b) Isolate the below-L3 predicate at S >= 256 B (unbounded by 4096 B cap!).
+        const uint64_t min_nt_s = (det_l3 - 1ull) / static_cast<uint64_t>(N_nt) + 1ull;
+        const size_t S_nt = std::max<size_t>(
+            size_t{256u}, static_cast<size_t>((min_nt_s + 63ull) & ~uint64_t{63ull}));
+        fafft::CodecWorkspace ws_nt;
+        ws_nt.ensure(std::max(codec_1t.workspace_bytes(S_nt),
+                              codec_1t.verify_workspace_bytes(S_nt)),
+                     false, false);
+        if (S_nt > size_t{256u}) {
+            CHECK(!codec_1t.will_use_direct_nt(S_nt - size_t{64u}, ws_nt, nullptr));
+        } else if (det_l3 > static_cast<uint64_t>(65537u) * 256ull) {
+            fafft::Regime2BTowerLCH32 lo_codec(
+                fafft::make_regime2b32_config(65537u, 65536u, 1u, 4096u), kt);
+            fafft::CodecWorkspace lo_ws;
+            lo_ws.ensure(lo_codec.workspace_bytes(size_t{256u}), false, false);
+            CHECK(!lo_codec.will_use_direct_nt(size_t{256u}, lo_ws, nullptr));
+        }
+        CHECK(codec_1t.will_use_direct_nt(S_nt, ws_nt, nullptr));
+
+        // (c) Live Direct-NT encode/verify/decode round-trip (RAM/size-capped for CI safety).
+        const bool run_nt_rt = !test_under_tsan() &&
+                               S_nt <= size_t{4096u} &&
+                               avail_ram >= (1ULL * 1024ULL * 1024ULL * 1024ULL) &&
+                               (!test_under_sanitizer() || S_nt <= size_t{512u});
+        if (run_nt_rt) {
+            cheetah::AlignedBuffer orig_nt(static_cast<size_t>(K_nt) * S_nt);
+            cheetah::AlignedBuffer par_nt(static_cast<size_t>(R_nt) * S_nt);
+            cheetah::AlignedBuffer par_ref(static_cast<size_t>(R_nt) * S_nt);
+            for (uint32_t i = 0u; i < K_nt; ++i) {
+                uint8_t* p = orig_nt.data() + static_cast<size_t>(i) * S_nt;
+                const uint32_t v = i * 2654435761u ^ 0x13572468u;
+                std::memset(p, static_cast<int>(v & 0xFFu), S_nt);
+                p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+                p[128] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+                p[S_nt - 1u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+            }
+            std::vector<const uint8_t*> op_u8(K_nt);
+            std::vector<const void*> op_vp(K_nt);
+            std::vector<uint8_t*> rp_nt(R_nt), rp_ref(R_nt);
+            std::vector<const void*> crp_nt(R_nt);
+            for (uint32_t i = 0u; i < K_nt; ++i) {
+                op_u8[i] = orig_nt.data() + static_cast<size_t>(i) * S_nt;
+                op_vp[i] = op_u8[i];
+            }
+            for (uint32_t r = 0u; r < R_nt; ++r) {
+                rp_nt[r] = par_nt.data() + static_cast<size_t>(r) * S_nt;
+                rp_ref[r] = par_ref.data() + static_cast<size_t>(r) * S_nt;
+                crp_nt[r] = rp_nt[r];
+            }
+            std::memset(par_nt.data(), 0x5A, par_nt.size());
+            std::memset(par_ref.data(), 0xA5, par_ref.size());
+            CHECK(codec_1t.encode(op_u8.data(), rp_nt.data(), S_nt, ws_nt, nullptr) ==
+                  fafft::CodecStatus::Ok);
+            CHECK(codec_1t.encode_slice_zero_null(op_vp.data(), 0u, rp_ref.data(),
+                                                  S_nt, ws_nt, nullptr) == fafft::CodecStatus::Ok);
+            CHECK(std::memcmp(par_nt.data(), par_ref.data(), par_nt.size()) == 0);
+
+            bool nt_match = false;
+            CHECK(codec_1t.verify_fused(op_vp.data(), crp_nt.data(), S_nt,
+                                        ws_nt, nt_match, nullptr) == fafft::CodecStatus::Ok);
+            CHECK(nt_match);
+
+            const uint32_t ld[6] = {0u, 1u, 1023u, 65535u, 100000u, 131071u};
+            const uint32_t lp[3] = {0u, 511u, 1023u};
+            cheetah::AlignedBuffer od(6u * S_nt), op_out(3u * S_nt);
+            std::memset(od.data(), 0x3C, od.size());
+            std::memset(op_out.data(), 0xC3, op_out.size());
+            std::vector<uint8_t*> shards(N_nt, nullptr);
+            std::vector<uint8_t> erased(N_nt, 0u);
+            for (uint32_t i = 0u; i < K_nt; ++i) shards[i] = orig_nt.data() + static_cast<size_t>(i) * S_nt;
+            for (uint32_t r = 0u; r < R_nt; ++r) shards[K_nt + r] = par_nt.data() + static_cast<size_t>(r) * S_nt;
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                shards[ld[i]] = od.data() + static_cast<size_t>(i) * S_nt;
+                erased[ld[i]] = 1u;
+            }
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                shards[K_nt + lp[i]] = op_out.data() + static_cast<size_t>(i) * S_nt;
+                erased[K_nt + lp[i]] = 1u;
+            }
+            CHECK(codec_1t.decode(shards.data(), erased.data(), S_nt, ws_nt, nullptr,
+                                  fafft::DecodeMode::RecoverAllErased) == fafft::CodecStatus::Ok);
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                CHECK(std::memcmp(op_u8[ld[i]], od.data() + static_cast<size_t>(i) * S_nt, S_nt) == 0);
+            }
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                CHECK(std::memcmp(rp_ref[lp[i]], op_out.data() + static_cast<size_t>(i) * S_nt, S_nt) == 0);
+            }
+            tested_nt_s = S_nt;
+        }
+    }
+
+    // 4. Aggregate-L3-aware live 4M cooperative L2 staging selection verification
+    const bool run_4m_probe = !test_under_tsan() && !test_under_sanitizer() &&
+                              avail_ram >= (2ULL * 1024ULL * 1024ULL * 1024ULL);
+    bool staged_4m = false;
+    uint32_t staged_nt = 1u;
+    if (run_4m_probe && avail_cpus >= 3u) {
+        const uint32_t K = 3145728u;
+        const uint32_t R = 1048576u;
+        const uint64_t slab_bytes = uint64_t{128u} * 1024u * 1024u;
+        const uint32_t pref_nt = (avail_cpus >= 5u) ? std::min<uint32_t>(64u, avail_cpus) : 3u;
+        uint32_t candidates[2] = {pref_nt, 3u};
+        const uint32_t ncand = (pref_nt == 3u) ? 1u : 2u;
+        bool any_eligible = false;
+        for (uint32_t ci = 0u; ci < ncand; ++ci) {
+            const uint32_t try_nt = candidates[ci];
+            const auto cpus = eff_topo.select_cpus(
+                static_cast<int>(try_nt), fafft::PinningPolicy::PhysicalPackedByCcd);
+            if (cpus.size() < 3u || cpus.size() == 4u) continue;
+            fafft::PinnedThreadPool pool(cpus, &eff_topo, /*pin_caller_thread=*/false);
+            fafft::Regime2BTowerLCH32 codec(
+                fafft::make_regime2b32_config(K + R, K, pool.num_threads(), 4096u), kt);
+            const uint32_t hw_ccds = std::max<uint32_t>(1u, codec.describe_shard_ec().hw_ccds);
+            const uint64_t l3_ccd = codec.detected_l3_bytes_per_ccd();
+            const uint64_t stage_l3 = std::clamp<uint64_t>(
+                l3_ccd, uint64_t{4u} * 1024u * 1024u, uint64_t{256u} * 1024u * 1024u);
+            const uint64_t plan_eff_ccds = static_cast<uint64_t>(
+                std::max<uint32_t>(1u, std::min<uint32_t>(hw_ccds, pool.num_threads())));
+            const uint64_t ws_gate = std::max<uint64_t>(
+                uint64_t{32u} * 1024u * 1024u, (plan_eff_ccds * stage_l3) >> 1u);
+            const uint64_t team_ccds = static_cast<uint64_t>(std::max<uint32_t>(1u, pool.num_active_ccds()));
+            const uint64_t team_l3 =
+                (l3_ccd > std::numeric_limits<uint64_t>::max() / team_ccds)
+                    ? std::numeric_limits<uint64_t>::max()
+                    : (team_ccds * l3_ccd);
+            const uint64_t team_gate = std::max<uint64_t>(
+                uint64_t{32u} * 1024u * 1024u, team_l3 >> 1u);
+            const bool eligible = (slab_bytes >= ws_gate && slab_bytes >= team_gate);
+            fafft::CodecWorkspace ws_4m;
+            ws_4m.ensure(codec.workspace_bytes(size_t{64u}), false, false);
+            const bool sel = codec.will_use_l2_staging(size_t{64u}, ws_4m, &pool);
+            if (eligible) {
+                any_eligible = true;
+                CHECK(sel);
+            }
+            if (sel) {
+                staged_4m = true;
+                staged_nt = pool.num_threads();
+                break;
+            }
+        }
+        if (any_eligible) CHECK(staged_4m);
+    }
+
+    std::printf("[PASS] Internal PhiLCH32 diagnostics & Direct-NT (S=%zu, 4M-staging=%s[nt=%u])\n",
+                tested_nt_s,
+                !run_4m_probe ? "skipped" : (staged_4m ? "staged" : "fallback"),
+                staged_nt);
+}
+
+}  // namespace
+
+int main() {
+    CHECK(cheetah_init() == CHEETAH_SUCCESS);
+    const fafft::r2b32::R2B32KernelTable* kt = select_best_r2b32_kt();
+    const fafft::HardwareTopology eff_topo =
+        fafft::filter_topology_by_affinity(fafft::discover_topology());
+    const uint32_t avail_cpus =
+        std::max<uint32_t>(1u, static_cast<uint32_t>(eff_topo.num_logical_cpus));
+
+    test_minilch_spillover_capped_all_widths(kt, eff_topo, avail_cpus);
+    test_direct_nt_and_diagnostics(kt, eff_topo, avail_cpus);
+
+    std::printf("ALL CHEETAH INTERNAL TESTS PASSED (%d checks)!\n", g_checks.load());
+    return 0;
+}

@@ -16,7 +16,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -123,7 +122,7 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
         if (expected == 2u) {
             return OnlineHwInfoR2b32{s_cached_ccds, s_cached_l3};
         }
-        std::this_thread::yield();
+        s_state.wait(1u, std::memory_order_acquire);
         expected = 0u;
     }
 
@@ -256,9 +255,11 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
         s_cached_ccds = out.num_ccds;
         s_cached_l3 = out.l3_bytes_per_ccd;
         s_state.store(2u, std::memory_order_release);
+        s_state.notify_all();
         return out;
     }
     s_state.store(0u, std::memory_order_release);
+    s_state.notify_all();
     return out;
 }
 
@@ -3201,6 +3202,56 @@ struct Regime2BTowerLCH32::Impl {
         out.q_bot = q_bot;
         out.num_windows = nw;
         return true;
+    }
+
+    bool transform_uses_staging(uint32_t size,
+                                uint32_t shift,
+                                uint32_t limit,
+                                size_t stride,
+                                uint32_t ts,
+                                StageCtx stg) const noexcept {
+        if (size <= 2u || limit == 0u) return false;
+        if (limit > size) limit = size;
+        const uint32_t q = log2_pow2_u32(size);
+        if (limit == size) {
+            StagePlan sp{};
+            return plan_staged_top_windows(q, q, shift, stride, ts, stg, sp);
+        }
+        const uint32_t half = size >> 1u;
+        if (limit <= half) {
+            return transform_uses_staging(half, shift, limit, stride, ts, stg);
+        }
+        return transform_uses_staging(half, shift, half, stride, ts, stg) ||
+               transform_uses_staging(half, shift + half, limit - half, stride, ts, stg);
+    }
+
+    bool encode_uses_staging(size_t stride, uint32_t ts, StageCtx stg) const noexcept {
+        if (profile == PhiLCH32Profile::LowRate) {
+            if (!has_spillover) {
+                if (transform_uses_staging(T, 0u, K, stride, ts, stg)) return true;
+                uint32_t written = 0u;
+                for (uint32_t blk = 1u; written < M; ++blk) {
+                    const uint32_t take = std::min<uint32_t>(T, M - written);
+                    if (transform_uses_staging(T, blk * T, take, stride, ts, stg)) return true;
+                    written += take;
+                }
+                return false;
+            }
+            if (transform_uses_staging(T, 0u, T, stride, ts, stg)) return true;
+            for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                if (transform_uses_staging(T, blk * T, T, stride, ts, stg)) return true;
+            }
+            return false;
+        }
+        uint32_t pos = 0u;
+        uint32_t blk = 1u;
+        while (pos < bulk_k) {
+            const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+            if (transform_uses_staging(T, blk * T, take, stride, ts, stg)) return true;
+            pos += take;
+            ++blk;
+        }
+        return transform_uses_staging(T, 0u, has_spillover ? T : M, stride, ts, stg);
     }
 
     void exec_staged_window(uint8_t* dst_or_acc,
@@ -7758,9 +7809,16 @@ uint64_t Regime2BTowerLCH32::detected_l3_bytes_per_ccd() const noexcept {
 bool Regime2BTowerLCH32::will_use_l2_staging(size_t shard_bytes,
                                              const CodecWorkspace& workspace,
                                              PinnedThreadPool* pool) const noexcept {
-    Impl::WsLayout ws{};
-    uint8_t* base = const_cast<uint8_t*>(workspace.data());
+    if (impl_->M == 0u || shard_bytes == 0u || (shard_bytes & size_t(63u)) != 0u) {
+        return false;
+    }
+    const uint8_t* cbase = workspace.data();
     const size_t cap = workspace.capacity_bytes();
+    if (!cbase || !is_aligned64(cbase)) {
+        return false;
+    }
+    Impl::WsLayout ws{};
+    uint8_t* base = const_cast<uint8_t*>(cbase);
     const size_t req = impl_->layout_ws(shard_bytes, base, cap, ws);
     if (req == kWorkspaceOverflow || req > cap || ws.stage_base == nullptr) {
         return false;
@@ -7785,8 +7843,7 @@ bool Regime2BTowerLCH32::will_use_l2_staging(size_t shard_bytes,
     for (size_t c_idx = 0u; c_idx < ws.num_chunks; ++c_idx) {
         const ChunkDesc cd = impl_->chunk_desc(shard_bytes, ws.tile_bytes, c_idx);
         const size_t stride = (cd.len == 64u) ? size_t{128u} : cd.len;
-        StagePlan sp{};
-        if (impl_->plan_staged_top_windows(impl_->t_dim, impl_->t_dim, 0u, stride, ts, stg, sp)) {
+        if (impl_->encode_uses_staging(stride, ts, stg)) {
             return true;
         }
     }
@@ -7796,9 +7853,16 @@ bool Regime2BTowerLCH32::will_use_l2_staging(size_t shard_bytes,
 bool Regime2BTowerLCH32::will_use_direct_nt(size_t shard_bytes,
                                             const CodecWorkspace& workspace,
                                             PinnedThreadPool* pool) const noexcept {
-    Impl::WsLayout ws{};
-    uint8_t* base = const_cast<uint8_t*>(workspace.data());
+    if (impl_->M == 0u || shard_bytes == 0u || (shard_bytes & size_t(63u)) != 0u) {
+        return false;
+    }
+    const uint8_t* cbase = workspace.data();
     const size_t cap = workspace.capacity_bytes();
+    if (!cbase || !is_aligned64(cbase)) {
+        return false;
+    }
+    Impl::WsLayout ws{};
+    uint8_t* base = const_cast<uint8_t*>(cbase);
     const size_t req = impl_->layout_ws(shard_bytes, base, cap, ws);
     if (req == kWorkspaceOverflow || req > cap) {
         return false;
