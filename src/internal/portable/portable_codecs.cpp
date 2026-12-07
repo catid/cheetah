@@ -427,8 +427,14 @@ public:
         if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
         if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
-        for (uint32_t j = 0; j < cfg_.K; ++j) if (!data_shards[j]) return CodecStatus::InvalidArguments;
-        for (uint32_t r = 0; r < cfg_.M; ++r) if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+        for (uint32_t j = 0; j < cfg_.K; ++j) {
+            if (!data_shards[j]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
+        }
+        for (uint32_t r = 0; r < cfg_.M; ++r) {
+            if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
+        }
 
         const size_t cb = cfg_.chunk_bytes;
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
@@ -452,10 +458,18 @@ public:
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
         if ((shard_bytes & 63u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
+        if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+            return CodecStatus::InvalidArguments;
+        }
         uint32_t total_erased = 0, ed_cnt = 0;
         for (uint32_t i = 0; i < cfg_.N; ++i) {
             const bool need = (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < cfg_.K);
-            if (need && !shards[i]) return CodecStatus::InvalidArguments;
+            if (need) {
+                if (!shards[i]) return CodecStatus::InvalidArguments;
+                if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                    return CodecStatus::UnalignedBuffer;
+                }
+            }
             if (erased_mask[i] != 0) {
                 ++total_erased;
                 if (i < cfg_.K) ++ed_cnt;
@@ -466,9 +480,11 @@ public:
         if (mode == DecodeMode::RecoverDataOnly && ed_cnt == 0u) return CodecStatus::Ok;
 
         const size_t req_ws = workspace_bytes(shard_bytes);
-        if (req_ws == kWorkspaceOverflow ||
-            (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
+        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+            return CodecStatus::UnalignedBuffer;
         }
         CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
         const DirectGF256Scratch s = layout_ws(lay, shard_bytes);
@@ -636,18 +652,19 @@ public:
             run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                 if (cfg_.K == 1u) {
                     const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
-                    for (size_t sub = 0u; sub < len; sub += cb) {
+                    for (size_t sub = 0u; sub < len; ) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t slen = std::min(cb, len - sub);
                         if (sec.xor_cmp_or_reduce(d0 + off + sub, rec0 + off + sub, slen) != 0u) {
                             mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
+                        sub += slen;
                     }
                     return;
                 }
                 alignas(64) uint8_t acc[4096];
-                for (size_t sub = 0u; sub < len; sub += cb) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
@@ -660,6 +677,7 @@ public:
                         mismatch.store(1u, std::memory_order_relaxed);
                         return;
                     }
+                    sub += slen;
                 }
             });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -670,7 +688,7 @@ public:
             alignas(64) uint8_t tmp[4][4096];
             uint8_t* dst4[4] = {tmp[0], tmp[1], tmp[2], tmp[3]};
             const uint8_t* srcs_shifted[256];
-            for (size_t sub = 0u; sub < len; sub += cb) {
+            for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                 const size_t slen = std::min(cb, len - sub);
                 const size_t pos = off + sub;
@@ -694,6 +712,7 @@ public:
                         }
                     }
                 }
+                sub += slen;
             }
         });
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -706,13 +725,21 @@ public:
                                        size_t slice_bytes,
                                        CodecWorkspace&,
                                        PinnedThreadPool* pool) const override {
-        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u) {
+        size_t slice_end = 0u;
+        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+            !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
+        for (uint32_t j = 0u; j < cfg_.K; ++j) {
+            if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
         for (uint32_t r = 0u; r < cfg_.M; ++r) {
             if (!parity_out[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
         }
 
         uint32_t live_idx[256];
@@ -893,8 +920,14 @@ public:
         if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
         if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
-        for (uint32_t j = 0; j < cfg_.K; ++j) if (!data_shards[j]) return CodecStatus::InvalidArguments;
-        for (uint32_t r = 0; r < cfg_.M; ++r) if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+        for (uint32_t j = 0; j < cfg_.K; ++j) {
+            if (!data_shards[j]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
+        }
+        for (uint32_t r = 0; r < cfg_.M; ++r) {
+            if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
+        }
 
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, 4096u);
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
@@ -929,10 +962,18 @@ public:
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
         if ((shard_bytes & 63u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
+        if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+            return CodecStatus::InvalidArguments;
+        }
         uint32_t total_erased = 0, ed_cnt = 0;
         for (uint32_t i = 0; i < cfg_.N; ++i) {
             const bool need = (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < cfg_.K);
-            if (need && !shards[i]) return CodecStatus::InvalidArguments;
+            if (need) {
+                if (!shards[i]) return CodecStatus::InvalidArguments;
+                if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                    return CodecStatus::UnalignedBuffer;
+                }
+            }
             if (erased_mask[i] != 0) {
                 ++total_erased;
                 if (i < cfg_.K) ++ed_cnt;
@@ -943,9 +984,11 @@ public:
         if (mode == DecodeMode::RecoverDataOnly && ed_cnt == 0u) return CodecStatus::Ok;
 
         const size_t req_ws = workspace_bytes(shard_bytes);
-        if (req_ws == kWorkspaceOverflow ||
-            (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
+        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+            return CodecStatus::UnalignedBuffer;
         }
         CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
         const DirectGF65536Scratch s = layout_ws(lay, shard_bytes);
@@ -1114,18 +1157,19 @@ public:
             run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                 if (cfg_.K == 1u) {
                     const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
-                    for (size_t sub = 0u; sub < len; sub += cb) {
+                    for (size_t sub = 0u; sub < len; ) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t slen = std::min(cb, len - sub);
                         if (sec.xor_cmp_or_reduce(d0 + off + sub, rec0 + off + sub, slen) != 0u) {
                             mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
+                        sub += slen;
                     }
                     return;
                 }
                 alignas(64) uint8_t acc[4096];
-                for (size_t sub = 0u; sub < len; sub += cb) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
@@ -1138,6 +1182,7 @@ public:
                         mismatch.store(1u, std::memory_order_relaxed);
                         return;
                     }
+                    sub += slen;
                 }
             });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1148,7 +1193,7 @@ public:
             alignas(64) uint8_t src_tmp[4096];
             alignas(64) uint8_t dst_tmp[4096];
             alignas(64) uint8_t wire_tmp[4096];
-            for (size_t sub = 0u; sub < len; sub += cb) {
+            for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                 const size_t slen = std::min(cb, len - sub);
                 const size_t pos = off + sub;
@@ -1176,6 +1221,7 @@ public:
                         return;
                     }
                 }
+                sub += slen;
             }
         });
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1188,13 +1234,21 @@ public:
                                        size_t slice_bytes,
                                        CodecWorkspace&,
                                        PinnedThreadPool* pool) const override {
-        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u) {
+        size_t slice_end = 0u;
+        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+            !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
+        for (uint32_t j = 0u; j < cfg_.K; ++j) {
+            if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
         for (uint32_t r = 0u; r < cfg_.M; ++r) {
             if (!parity_out[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
         }
 
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
@@ -1534,8 +1588,14 @@ public:
         if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
         if (M_ == 0u || shard_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
-        for (uint32_t j = 0; j < K_; ++j) if (!data_shards[j]) return CodecStatus::InvalidArguments;
-        for (uint32_t r = 0; r < M_; ++r) if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+        for (uint32_t j = 0; j < K_; ++j) {
+            if (!data_shards[j]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
+        }
+        for (uint32_t r = 0; r < M_; ++r) {
+            if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
+        }
         return encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
     }
 
@@ -1546,10 +1606,18 @@ public:
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
         if ((shard_bytes & 63u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
+        if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+            return CodecStatus::InvalidArguments;
+        }
         uint32_t ed_cnt = 0, ep_cnt = 0;
         for (uint32_t i = 0; i < N_; ++i) {
             const bool need = (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < K_);
-            if (need && !shards[i]) return CodecStatus::InvalidArguments;
+            if (need) {
+                if (!shards[i]) return CodecStatus::InvalidArguments;
+                if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                    return CodecStatus::UnalignedBuffer;
+                }
+            }
             if (erased_mask[i] != 0) {
                 if (i < K_) ++ed_cnt; else ++ep_cnt;
             }
@@ -1658,18 +1726,19 @@ public:
             run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
                 if (K_ == 1u) {
                     const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
-                    for (size_t sub = 0u; sub < len; sub += cb) {
+                    for (size_t sub = 0u; sub < len; ) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t slen = std::min(cb, len - sub);
                         if (sec.xor_cmp_or_reduce(d0 + off + sub, rec0 + off + sub, slen) != 0u) {
                             mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
+                        sub += slen;
                     }
                     return;
                 }
                 alignas(64) uint8_t acc[4096];
-                for (size_t sub = 0u; sub < len; sub += cb) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
@@ -1682,6 +1751,7 @@ public:
                         mismatch.store(1u, std::memory_order_relaxed);
                         return;
                     }
+                    sub += slen;
                 }
             });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1698,7 +1768,7 @@ public:
 
         const size_t kVTile = compute_verify_tile_cap(
             static_cast<size_t>(M_), size_t{64u}, static_cast<size_t>(block_));
-        for (size_t base = 0u; base < shard_bytes; base += kVTile) {
+        for (size_t base = 0u; base < shard_bytes; ) {
             if (mismatch.load(std::memory_order_acquire) != 0u) break;
             const size_t cur_len = std::min(kVTile, shard_bytes - base);
             CodecStatus st = CodecStatus::Ok;
@@ -1874,6 +1944,7 @@ public:
                 });
             }
             if (st != CodecStatus::Ok) return st;
+            base += cur_len;
         }
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
@@ -1885,13 +1956,21 @@ public:
                                        size_t slice_bytes,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool) const override {
-        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u) {
+        size_t slice_end = 0u;
+        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+            !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u || slice_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
+        for (uint32_t j = 0u; j < K_; ++j) {
+            if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
         for (uint32_t r = 0u; r < M_; ++r) {
             if (!parity_out[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
         }
         return encode_internal_t(PortPtrSlice{data_shards}, byte_offset, parity_out, nullptr,
                                  slice_bytes, workspace, pool);
@@ -3052,8 +3131,14 @@ public:
         if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
         if (M_ == 0u || shard_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
-        for (uint32_t j = 0; j < K_; ++j) if (!data_shards[j]) return CodecStatus::InvalidArguments;
-        for (uint32_t r = 0; r < M_; ++r) if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+        for (uint32_t j = 0; j < K_; ++j) {
+            if (!data_shards[j]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
+        }
+        for (uint32_t r = 0; r < M_; ++r) {
+            if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
+        }
         return encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
     }
 
@@ -3064,10 +3149,18 @@ public:
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
         if ((shard_bytes & 63u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
+        if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+            return CodecStatus::InvalidArguments;
+        }
         uint32_t ed_cnt = 0, ep_cnt = 0;
         for (uint32_t i = 0; i < N_; ++i) {
             const bool need = (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < K_);
-            if (need && !shards[i]) return CodecStatus::InvalidArguments;
+            if (need) {
+                if (!shards[i]) return CodecStatus::InvalidArguments;
+                if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                    return CodecStatus::UnalignedBuffer;
+                }
+            }
             if (erased_mask[i] != 0) {
                 if (i < K_) ++ed_cnt; else ++ep_cnt;
             }
@@ -3183,18 +3276,19 @@ public:
             run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
                 if (K_ == 1u) {
                     const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
-                    for (size_t sub = 0u; sub < len; sub += cb) {
+                    for (size_t sub = 0u; sub < len; ) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t slen = std::min(cb, len - sub);
                         if (sec.xor_cmp_or_reduce(d0 + off + sub, rec0 + off + sub, slen) != 0u) {
                             mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
+                        sub += slen;
                     }
                     return;
                 }
                 alignas(64) uint8_t acc[4096];
-                for (size_t sub = 0u; sub < len; sub += cb) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
@@ -3207,6 +3301,7 @@ public:
                         mismatch.store(1u, std::memory_order_relaxed);
                         return;
                     }
+                    sub += slen;
                 }
             });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -3223,7 +3318,7 @@ public:
 
         const size_t kVTile = compute_verify_tile_cap(
             static_cast<size_t>(M_), size_t{64u}, static_cast<size_t>(block_));
-        for (size_t base = 0u; base < shard_bytes; base += kVTile) {
+        for (size_t base = 0u; base < shard_bytes; ) {
             if (mismatch.load(std::memory_order_acquire) != 0u) break;
             const size_t cur_len = std::min(kVTile, shard_bytes - base);
             CodecStatus st = CodecStatus::Ok;
@@ -3402,6 +3497,7 @@ public:
                 });
             }
             if (st != CodecStatus::Ok) return st;
+            base += cur_len;
         }
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
@@ -3413,13 +3509,21 @@ public:
                                        size_t slice_bytes,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool) const override {
-        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u) {
+        size_t slice_end = 0u;
+        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+            !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u || slice_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
+        for (uint32_t j = 0u; j < K_; ++j) {
+            if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
         for (uint32_t r = 0u; r < M_; ++r) {
             if (!parity_out[r]) return CodecStatus::InvalidArguments;
+            if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
         }
         return encode_internal_t(PortPtrSlice{data_shards}, byte_offset, parity_out, nullptr,
                                  slice_bytes, workspace, pool);
@@ -3896,8 +4000,11 @@ private:
     CodecStatus decode_high_alg5(uint8_t* const* shards, const uint8_t* erased_mask, uint32_t /*ep_cnt*/,
                                  size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool,
                                  DecodeMode mode) const {
-        if (!ws.data() || ws.capacity_bytes() < meta_bytes() + align64(slab_rows() * 64u)) {
+        if (ws.capacity_bytes() < meta_bytes() + align64(slab_rows() * 64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (!ws.data() || !is_aligned64_ptr(ws.data())) {
+            return CodecStatus::UnalignedBuffer;
         }
         uint8_t* cur = ws.data();
         uint8_t* erased_parent = cur;
@@ -4060,8 +4167,11 @@ private:
     CodecStatus decode_low_alg4(uint8_t* const* shards, const uint8_t* erased_mask, uint32_t /*ep_cnt*/,
                                 size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool,
                                 DecodeMode mode) const {
-        if (!ws.data() || ws.capacity_bytes() < meta_bytes() + align64(slab_rows() * 64u)) {
+        if (ws.capacity_bytes() < meta_bytes() + align64(slab_rows() * 64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (!ws.data() || !is_aligned64_ptr(ws.data())) {
+            return CodecStatus::UnalignedBuffer;
         }
         const uint32_t P = block_;
         const uint32_t num_blocks = n_par_ / P;

@@ -76,13 +76,37 @@ size_t parse_cache_size_bytes(const std::string& s) {
     return static_cast<size_t>(val) * mult;
 }
 
+struct ScopedDir {
+    DIR* dir = nullptr;
+    explicit ScopedDir(DIR* d) noexcept : dir(d) {}
+    ~ScopedDir() noexcept {
+        if (dir) {
+            closedir(dir);
+        }
+    }
+    ScopedDir(const ScopedDir&) = delete;
+    ScopedDir& operator=(const ScopedDir&) = delete;
+};
+
+struct ScopedCpuSet {
+    cpu_set_t* set = nullptr;
+    explicit ScopedCpuSet(cpu_set_t* s) noexcept : set(s) {}
+    ~ScopedCpuSet() noexcept {
+        if (set) {
+            CPU_FREE(set);
+        }
+    }
+    ScopedCpuSet(const ScopedCpuSet&) = delete;
+    ScopedCpuSet& operator=(const ScopedCpuSet&) = delete;
+};
+
 std::vector<int> list_online_cpus() {
     std::vector<int> cpus;
-    DIR* dir = opendir("/sys/devices/system/cpu");
-    if (!dir) {
+    ScopedDir dir(opendir("/sys/devices/system/cpu"));
+    if (!dir.dir) {
         return cpus;
     }
-    while (dirent* ent = readdir(dir)) {
+    while (dirent* ent = readdir(dir.dir)) {
         const char* name = ent->d_name;
         if (std::strncmp(name, "cpu", 3) != 0 || !std::isdigit(static_cast<unsigned char>(name[3]))) {
             continue;
@@ -106,7 +130,6 @@ std::vector<int> list_online_cpus() {
         }
         cpus.push_back(cpu);
     }
-    closedir(dir);
     std::sort(cpus.begin(), cpus.end());
     return cpus;
 }
@@ -114,20 +137,19 @@ std::vector<int> list_online_cpus() {
 std::vector<int> query_allowed_cpus(int max_cpu_hint) {
     std::vector<int> allowed;
     const size_t ncpus = static_cast<size_t>(std::max<int>(CPU_SETSIZE, max_cpu_hint + 1));
-    cpu_set_t* set = CPU_ALLOC(ncpus);
-    if (!set) {
+    ScopedCpuSet set(CPU_ALLOC(ncpus));
+    if (!set.set) {
         return allowed;
     }
     const size_t set_sz = CPU_ALLOC_SIZE(ncpus);
-    CPU_ZERO_S(set_sz, set);
-    if (sched_getaffinity(0, set_sz, set) == 0) {
+    CPU_ZERO_S(set_sz, set.set);
+    if (sched_getaffinity(0, set_sz, set.set) == 0) {
         for (size_t c = 0; c < ncpus; ++c) {
-            if (CPU_ISSET_S(c, set_sz, set)) {
+            if (CPU_ISSET_S(c, set_sz, set.set)) {
                 allowed.push_back(static_cast<int>(c));
             }
         }
     }
-    CPU_FREE(set);
     return allowed;
 }
 
@@ -150,12 +172,12 @@ std::vector<int> intersect_with_affinity(const std::vector<int>& online) {
 std::map<int, int> discover_cpu_to_numa(int& num_numa_nodes_out) {
     std::map<int, int> cpu_numa;
     int count = 0;
-    DIR* dir = opendir("/sys/devices/system/node");
-    if (!dir) {
+    ScopedDir dir(opendir("/sys/devices/system/node"));
+    if (!dir.dir) {
         num_numa_nodes_out = 1;
         return cpu_numa;
     }
-    while (dirent* ent = readdir(dir)) {
+    while (dirent* ent = readdir(dir.dir)) {
         const char* name = ent->d_name;
         if (std::strncmp(name, "node", 4) != 0 || !std::isdigit(static_cast<unsigned char>(name[4]))) {
             continue;
@@ -179,7 +201,6 @@ std::map<int, int> discover_cpu_to_numa(int& num_numa_nodes_out) {
             }
         }
     }
-    closedir(dir);
     num_numa_nodes_out = (count > 0) ? count : 1;
     return cpu_numa;
 }
@@ -287,11 +308,11 @@ HardwareTopology discover_topology() {
 
     for (int c : cpus) {
         const std::string cache_root = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cache";
-        DIR* cdir = opendir(cache_root.c_str());
-        if (!cdir) {
+        ScopedDir cdir(opendir(cache_root.c_str()));
+        if (!cdir.dir) {
             continue;
         }
-        while (dirent* ent = readdir(cdir)) {
+        while (dirent* ent = readdir(cdir.dir)) {
             if (std::strncmp(ent->d_name, "index", 5) != 0) {
                 continue;
             }
@@ -327,7 +348,6 @@ HardwareTopology discover_topology() {
                 }
             }
         }
-        closedir(cdir);
     }
 
     std::vector<std::pair<int, std::string>> sorted_l3;

@@ -58,6 +58,182 @@ inline constexpr size_t ceil_div_sz(size_t a, size_t b) noexcept {
     return (b == 0u) ? 0u : (a / b + ((a % b) != 0u ? size_t{1u} : size_t{0u}));
 }
 
+// Overflow-safe `(total * num) / den` for any `size_t total` and `uint32_t num <= den`
+// across both 32-bit ILP32 and 64-bit LP64 targets.
+inline constexpr size_t mul_div_size_safe(size_t total, uint32_t num, uint32_t den) noexcept {
+    if (den == 0u) return 0u;
+    const size_t q = total / static_cast<size_t>(den);
+    const size_t r = total % static_cast<size_t>(den);
+    return q * static_cast<size_t>(num) +
+           static_cast<size_t>((static_cast<uint64_t>(r) * static_cast<uint64_t>(num)) /
+                               static_cast<uint64_t>(den));
+}
+
+// ============================================================================
+// Zero-Alloc Runtime Address-Wraparound & Buffer-Overlap Validation Helpers
+// ============================================================================
+namespace overlap {
+
+struct ByteSpan {
+    uintptr_t lo = 0u;
+    size_t    len = 0u;
+};
+
+inline bool span_valid(const void* p, size_t len) noexcept {
+    if (len == 0u) return true;
+    if (!p) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    return len <= (std::numeric_limits<uintptr_t>::max() - addr);
+}
+
+inline ByteSpan make_span(const void* p, size_t len) noexcept {
+    return ByteSpan{reinterpret_cast<uintptr_t>(p), len};
+}
+
+// True iff non-empty half-open intervals [a.lo, a.lo + a.len) and [b.lo, b.lo + b.len) overlap.
+// Precondition: both spans already validated with span_valid().
+inline bool spans_overlap(ByteSpan a, ByteSpan b) noexcept {
+    if (a.len == 0u || b.len == 0u) return false;
+    return (a.lo < b.lo) ? (a.len > (b.lo - a.lo)) : (b.len > (a.lo - b.lo));
+}
+
+inline bool ptr_array_span(const void* arr, uint32_t count, ByteSpan& out) noexcept {
+    if (!arr || count == 0u) {
+        out = ByteSpan{};
+        return true;
+    }
+    size_t bytes = 0u;
+    if (!checked_mul_sz(static_cast<size_t>(count), sizeof(void*), bytes) ||
+        !span_valid(arr, bytes)) {
+        return false;
+    }
+    out = make_span(arr, bytes);
+    return true;
+}
+
+// Iterative O(1)-stack worst-case O(n log n) heapsort on `uintptr_t` arrays (0 heap allocs).
+inline void heapsort_uptr(uintptr_t* a, size_t n) noexcept {
+    if (n <= 1u) return;
+    auto sift_down = [&](size_t start, size_t end) noexcept {
+        size_t root = start;
+        while (true) {
+            const size_t child = root * size_t{2u} + size_t{1u};
+            if (child >= end) break;
+            size_t swap_idx = root;
+            if (a[swap_idx] < a[child]) swap_idx = child;
+            if (child + size_t{1u} < end && a[swap_idx] < a[child + size_t{1u}]) {
+                swap_idx = child + size_t{1u};
+            }
+            if (swap_idx == root) break;
+            const uintptr_t tmp = a[root];
+            a[root] = a[swap_idx];
+            a[swap_idx] = tmp;
+            root = swap_idx;
+        }
+    };
+    for (size_t i = n / size_t{2u}; i > 0u; --i) {
+        sift_down(i - size_t{1u}, n);
+    }
+    for (size_t end = n; end > 1u; --end) {
+        const uintptr_t tmp = a[0];
+        a[0] = a[end - size_t{1u}];
+        a[end - size_t{1u}] = tmp;
+        sift_down(0u, end - size_t{1u});
+    }
+}
+
+// True iff uniform-length `shard_bytes` interval [x, x + shard_bytes) overlaps any interval in
+// strictly ascending mutually-disjoint `sorted_w[0..w_cnt)` (each of length `shard_bytes`).
+inline bool sorted_overlaps_point(const uintptr_t* sorted_w,
+                                  size_t w_cnt,
+                                  size_t shard_bytes,
+                                  uintptr_t x) noexcept {
+    if (w_cnt == 0u || shard_bytes == 0u) return false;
+    const uintptr_t w_min = sorted_w[0];
+    if (x < w_min) {
+        return (w_min - x) < shard_bytes;
+    }
+    const uintptr_t w_max = sorted_w[w_cnt - size_t{1u}];
+    if (x >= w_max) {
+        return (x - w_max) < shard_bytes;
+    }
+    // Binary search for smallest index `lo` with `sorted_w[lo] >= x`.
+    size_t lo = 0u;
+    size_t hi = w_cnt;
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1u);
+        if (sorted_w[mid] < x) {
+            lo = mid + size_t{1u};
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < w_cnt && (sorted_w[lo] - x) < shard_bytes) return true;
+    if (lo > 0u && (x - sorted_w[lo - size_t{1u}]) < shard_bytes) return true;
+    return false;
+}
+
+// True iff uniform-length `shard_bytes` interval [x, x + shard_bytes) overlaps any interval in
+// strictly descending mutually-disjoint `desc_w[0..w_cnt)` (each of length `shard_bytes`).
+inline bool desc_overlaps_point(const void* const* desc_w,
+                                size_t w_cnt,
+                                size_t shard_bytes,
+                                uintptr_t x) noexcept {
+    if (w_cnt == 0u || shard_bytes == 0u) return false;
+    const uintptr_t w_max = reinterpret_cast<uintptr_t>(desc_w[0]);
+    if (x >= w_max) {
+        return (x - w_max) < shard_bytes;
+    }
+    const uintptr_t w_min = reinterpret_cast<uintptr_t>(desc_w[w_cnt - size_t{1u}]);
+    if (x < w_min) {
+        return (w_min - x) < shard_bytes;
+    }
+    // Binary search for smallest index `lo` with `addr(desc_w[lo]) <= x`.
+    size_t lo = 0u;
+    size_t hi = w_cnt;
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1u);
+        if (reinterpret_cast<uintptr_t>(desc_w[mid]) > x) {
+            lo = mid + size_t{1u};
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < w_cnt && (x - reinterpret_cast<uintptr_t>(desc_w[lo])) < shard_bytes) return true;
+    if (lo > 0u && (reinterpret_cast<uintptr_t>(desc_w[lo - size_t{1u}]) - x) < shard_bytes) return true;
+    return false;
+}
+
+inline bool asc_overlaps_point(const void* const* asc_w,
+                               size_t w_cnt,
+                               size_t shard_bytes,
+                               uintptr_t x) noexcept {
+    if (w_cnt == 0u || shard_bytes == 0u) return false;
+    const uintptr_t w_min = reinterpret_cast<uintptr_t>(asc_w[0]);
+    if (x < w_min) {
+        return (w_min - x) < shard_bytes;
+    }
+    const uintptr_t w_max = reinterpret_cast<uintptr_t>(asc_w[w_cnt - size_t{1u}]);
+    if (x >= w_max) {
+        return (x - w_max) < shard_bytes;
+    }
+    size_t lo = 0u;
+    size_t hi = w_cnt;
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1u);
+        if (reinterpret_cast<uintptr_t>(asc_w[mid]) < x) {
+            lo = mid + size_t{1u};
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < w_cnt && (reinterpret_cast<uintptr_t>(asc_w[lo]) - x) < shard_bytes) return true;
+    if (lo > 0u && (x - reinterpret_cast<uintptr_t>(asc_w[lo - size_t{1u}])) < shard_bytes) return true;
+    return false;
+}
+
+}  // namespace overlap
+
 // Single-source-of-truth overflow-checked bump allocator for codec workspaces.
 //   - Sizing mode (`base == nullptr`): accumulates 64B-aligned byte offsets;
 //     sets `overflow = true` on any arithmetic wrap.
@@ -493,6 +669,9 @@ inline CodecWorkspace make_workspace(const IErasureCodec& codec,
                                      bool populate = true) {
     CodecWorkspace ws;
     const size_t req = codec.workspace_bytes(shard_bytes);
+    if (req == kWorkspaceOverflow) {
+        throw std::bad_alloc();
+    }
     if (req > 0) {
         ws.storage = allocate_aligned_buffer(req, use_hugepage, populate);
     }

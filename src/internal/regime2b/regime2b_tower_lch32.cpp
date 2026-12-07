@@ -3760,7 +3760,10 @@ struct Regime2BTowerLCH32::Impl {
     // rounding/mode transitions): guarantees workspace_bytes(S1) <= workspace_bytes(S2) for
     // all 0 < S1 <= S2 and workspace_bytes(S) >= layout_ws(s) for every 0 < s <= S!
     size_t required_workspace_bytes_monotone(size_t shard_bytes) const noexcept {
-        if (shard_bytes == 0u || (shard_bytes & size_t(63u)) != 0u) {
+        if (M == 0u || shard_bytes == 0u) {
+            return 0u;
+        }
+        if ((shard_bytes & size_t(63u)) != 0u) {
             return kWorkspaceOverflow;
         }
         const size_t tile_hi = compute_tile_bytes(shard_bytes);
@@ -6160,8 +6163,8 @@ size_t Regime2BTowerLCH32::workspace_bytes(size_t shard_bytes) const noexcept {
 
 size_t Regime2BTowerLCH32::verify_workspace_bytes(size_t shard_bytes) const noexcept {
     if (impl_->M == 0u || shard_bytes == 0u) return 0u;
-    if (impl_->profile == PhiLCH32Profile::HighRate && impl_->M == 1u) return 0u;
     if ((shard_bytes & size_t(63u)) != 0u) return kWorkspaceOverflow;
+    if (impl_->profile == PhiLCH32Profile::HighRate && impl_->M == 1u) return 0u;
     const size_t v_tile_cap = compute_verify_tile_cap(
         static_cast<size_t>(impl_->M), size_t{128u}, static_cast<size_t>(impl_->T));
     const size_t v_tile = std::min(shard_bytes, v_tile_cap);
@@ -6177,8 +6180,11 @@ CodecStatus Regime2BTowerLCH32::encode(const uint8_t* const* data_shards,
                                        size_t shard_bytes,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool) const {
-    if (!data_shards || !parity_shards || shard_bytes == 0u || (shard_bytes & size_t(63u)) != 0u) {
+    if (!data_shards || !parity_shards || (shard_bytes & size_t(63u)) != 0u) {
         return CodecStatus::InvalidArguments;
+    }
+    if (impl_->M == 0u || shard_bytes == 0u) {
+        return CodecStatus::Ok;
     }
     for (uint32_t i = 0u; i < impl_->K; ++i) {
         if (!data_shards[i]) return CodecStatus::InvalidArguments;
@@ -6211,7 +6217,10 @@ CodecStatus Regime2BTowerLCH32::decode(uint8_t* const* shards,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool,
                                        DecodeMode mode) const {
-    if (!shards || !erased_mask || shard_bytes == 0u || (shard_bytes & size_t(63u)) != 0u) {
+    if (!shards || !erased_mask || (shard_bytes & size_t(63u)) != 0u) {
+        return CodecStatus::InvalidArguments;
+    }
+    if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
         return CodecStatus::InvalidArguments;
     }
 
@@ -6227,7 +6236,7 @@ CodecStatus Regime2BTowerLCH32::decode(uint8_t* const* shards,
             ++total_erased;
         }
         if (!shards[i]) return CodecStatus::InvalidArguments;
-        if (!is_aligned64(shards[i])) return CodecStatus::UnalignedBuffer;
+        if (shard_bytes > 0u && !is_aligned64(shards[i])) return CodecStatus::UnalignedBuffer;
     }
     for (uint32_t j = 0u; j < impl_->M; ++j) {
         const uint32_t idx = impl_->K + j;
@@ -6237,17 +6246,18 @@ CodecStatus Regime2BTowerLCH32::decode(uint8_t* const* shards,
             ++total_erased;
             if (mode == DecodeMode::RecoverAllErased) {
                 if (!shards[idx]) return CodecStatus::InvalidArguments;
-                if (!is_aligned64(shards[idx])) return CodecStatus::UnalignedBuffer;
+                if (shard_bytes > 0u && !is_aligned64(shards[idx])) return CodecStatus::UnalignedBuffer;
             }
         } else {
             if (!shards[idx]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64(shards[idx])) return CodecStatus::UnalignedBuffer;
+            if (shard_bytes > 0u && !is_aligned64(shards[idx])) return CodecStatus::UnalignedBuffer;
         }
     }
     if (total_erased > impl_->M) {
         return CodecStatus::TooManyErasures;
     }
-    if (total_erased == 0u || (mode == DecodeMode::RecoverDataOnly && erased_data == 0u)) {
+    if (total_erased == 0u || shard_bytes == 0u ||
+        (mode == DecodeMode::RecoverDataOnly && erased_data == 0u)) {
         return CodecStatus::Ok;
     }
 
@@ -6414,18 +6424,19 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
             constexpr size_t kSub = 4096u;
             if (impl_->K == 1u) {
                 const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
-                for (size_t sub = 0u; sub < len; sub += kSub) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(kSub, len - sub);
                     if (sec.xor_cmp_or_reduce(d0 + off + sub, p_rec + off + sub, slen) != 0u) {
                         mismatch.store(1u, std::memory_order_relaxed);
                         return;
                     }
+                    sub += slen;
                 }
                 return;
             }
             alignas(64) uint8_t tmp[kSub];
-            for (size_t sub = 0u; sub < len; sub += kSub) {
+            for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                 const size_t slen = std::min(kSub, len - sub);
                 const size_t cur = off + sub;
@@ -6439,6 +6450,7 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
                     mismatch.store(1u, std::memory_order_relaxed);
                     return;
                 }
+                sub += slen;
             }
         };
         if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u) {
@@ -6468,7 +6480,7 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
 
     const R2b32PtrSlice data_ptrs{nullptr, original_data, 0u};
     const R2b32PtrSlice rec_ptrs{nullptr, recovery_data, 0u};
-    for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+    for (size_t base = 0u; base < shard_bytes; ) {
         if (mismatch.load(std::memory_order_acquire) != 0u) break;
         const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
         Impl::WsLayout ws{};
@@ -6485,6 +6497,7 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
                 impl_->verify_chunk(data_ptrs, rec_ptrs, base, cd.off, cd.len, slab_a, slab_b,
                                     sec, mismatch, lt, ts, bar);
             });
+        base += cur_slice;
     }
     out_match = (mismatch.load(std::memory_order_acquire) == 0u);
     return CodecStatus::Ok;
@@ -6497,11 +6510,17 @@ CodecStatus Regime2BTowerLCH32::encode_slice_zero_null(const void* const* data_s
                                                        CodecWorkspace& workspace,
                                                        PinnedThreadPool* pool) const {
     // Non-terminal GF32 slices must start/end on 128B packet boundaries (64B tail only at end).
+    size_t slice_end = 0u;
     if (!data_shards || !parity_out || (byte_offset & size_t(127u)) != 0u ||
-        (slice_bytes & size_t(63u)) != 0u) {
+        (slice_bytes & size_t(63u)) != 0u || !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
         return CodecStatus::InvalidArguments;
     }
     if (impl_->M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
+    for (uint32_t j = 0u; j < impl_->K; ++j) {
+        if (data_shards[j] != nullptr && !is_aligned64(data_shards[j])) {
+            return CodecStatus::UnalignedBuffer;
+        }
+    }
     for (uint32_t r = 0u; r < impl_->M; ++r) {
         if (!parity_out[r]) return CodecStatus::InvalidArguments;
         if (!is_aligned64(parity_out[r])) return CodecStatus::UnalignedBuffer;

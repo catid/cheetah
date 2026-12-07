@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -68,12 +69,47 @@ concept ContiguousMutPointerRange =
     !std::is_const_v<std::remove_pointer_t<RangeElemPtr<R>>>;
 
 template <typename R>
+concept OptionalMutPointerRange =
+    std::is_same_v<std::remove_cvref_t<R>, std::nullptr_t> ||
+    ContiguousMutPointerRange<R>;
+
+// Constrain raw pointer overloads to non-array pointers or nullptr so fixed-extent C-arrays
+// (e.g. `const void* const orig[1]`) NEVER silently decay past range-length validation.
+template <typename T, typename TargetPtr>
+concept RawPointerArg =
+    !std::is_array_v<std::remove_reference_t<T>> &&
+    (std::is_same_v<std::remove_cvref_t<T>, std::nullptr_t> ||
+     (std::is_pointer_v<std::remove_cvref_t<T>> &&
+      std::is_convertible_v<std::remove_cvref_t<T>, TargetPtr>));
+
+template <typename R>
 inline constexpr bool kIsDirectConstVoidRange =
     std::is_same_v<RangeElemPtr<R>, const void*> || std::is_same_v<RangeElemPtr<R>, void*>;
 
 template <typename R>
 inline constexpr bool kIsDirectMutVoidRange =
     std::is_same_v<RangeElemPtr<R>, void*>;
+
+template <ContiguousPointerRange R>
+inline bool extract_range_view(const R& r,
+                               const RangeElemPtr<R>*& out_ptr,
+                               size_t& out_size) noexcept {
+    if constexpr (noexcept(std::data(r)) && noexcept(std::size(r))) {
+        out_ptr = std::data(r);
+        out_size = static_cast<size_t>(std::size(r));
+        return true;
+    } else {
+        try {
+            out_ptr = std::data(r);
+            out_size = static_cast<size_t>(std::size(r));
+            return true;
+        } catch (...) {
+            out_ptr = nullptr;
+            out_size = 0u;
+            return false;
+        }
+    }
+}
 }  // namespace detail
 
 using Result = CheetahResult;
@@ -180,11 +216,17 @@ public:
     }
 
     void allocate(size_t bytes) {
-        reset();
-        if (bytes == 0u) return;
+        if (bytes == 0u) {
+            reset();
+            return;
+        }
+        // Acquire new buffer before releasing existing allocation (strong exception safety).
         void* p = cheetah_alloc_aligned(bytes);
         if (!p) {
             throw std::bad_alloc();
+        }
+        if (ptr_) {
+            cheetah_free_aligned(ptr_);
         }
         ptr_ = static_cast<uint8_t*>(p);
         size_ = bytes;
@@ -337,7 +379,12 @@ public:
     }
 
     [[nodiscard]] Workspace make_workspace(size_t buffer_bytes) const {
-        Workspace ws(workspace_bytes(buffer_bytes));
+        validate_workspace_query_common(buffer_bytes);
+        const size_t req = workspace_bytes(buffer_bytes);
+        if (recovery_count() > 0u && req == 0u) {
+            throw std::overflow_error("cheetah::Codec::make_workspace: workspace sizing overflow");
+        }
+        Workspace ws(req);
         const size_t total =
             static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
         ws.reserve_pointer_staging(total, total);
@@ -345,6 +392,7 @@ public:
     }
 
     [[nodiscard]] Workspace make_verify_workspace(size_t buffer_bytes) const {
+        validate_verify_workspace_query(buffer_bytes);
         Workspace ws(verify_workspace_bytes(buffer_bytes));
         const size_t total =
             static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
@@ -353,7 +401,8 @@ public:
     }
 
     [[nodiscard]] Workspace make_correct_workspace(size_t buffer_bytes) const {
-        Workspace ws(correct_workspace_bytes(buffer_bytes));
+        const size_t req = validate_correct_workspace_query(buffer_bytes);
+        Workspace ws(req);
         const size_t total =
             static_cast<size_t>(original_count()) + static_cast<size_t>(recovery_count());
         ws.reserve_pointer_staging(total, 2u * total);
@@ -363,88 +412,137 @@ public:
     // Raw-pointer workspace factories omitting C++ typed-range pointer staging
     // (saves O(N) staging memory at multi-million-shard counts when calling raw-pointer overloads).
     [[nodiscard]] Workspace make_verify_workspace_raw(size_t buffer_bytes) const {
+        validate_verify_workspace_query(buffer_bytes);
         return Workspace(verify_workspace_bytes(buffer_bytes));
     }
 
     [[nodiscard]] Workspace make_correct_workspace_raw(size_t buffer_bytes) const {
-        return Workspace(correct_workspace_bytes(buffer_bytes));
+        const size_t req = validate_correct_workspace_query(buffer_bytes);
+        return Workspace(req);
     }
 
-    // Raw pointer overloads (zero allocations, zero copies).
+    // Raw pointer overloads (zero allocations, zero copies; non-array pointers / nullptr only so
+    // fixed-extent C-arrays route to the size-checked range overloads below).
+    template <typename OrigPtr, typename RecPtr>
+        requires detail::RawPointerArg<OrigPtr, const void* const*> &&
+                 detail::RawPointerArg<RecPtr, void* const*>
     Result encode(size_t buffer_bytes,
-                  const void* const* original_data,
-                  void* const* recovery_data,
+                  OrigPtr&& original_data,
+                  RecPtr&& recovery_data,
                   Workspace& workspace) const noexcept {
-        return cheetah_plan_encode(plan_.get(), buffer_bytes, original_data, recovery_data,
+        return cheetah_plan_encode(plan_.get(), buffer_bytes,
+                                   static_cast<const void* const*>(original_data),
+                                   static_cast<void* const*>(recovery_data),
                                    workspace.data(), workspace.size());
     }
 
+    template <typename OrigPtr, typename RecPtr, typename OutOrigPtr>
+        requires detail::RawPointerArg<OrigPtr, const void* const*> &&
+                 detail::RawPointerArg<RecPtr, const void* const*> &&
+                 detail::RawPointerArg<OutOrigPtr, void* const*>
     Result decode(size_t buffer_bytes,
-                  const void* const* original_data,
-                  const void* const* recovery_data,
-                  void* const* recovered_original,
+                  OrigPtr&& original_data,
+                  RecPtr&& recovery_data,
+                  OutOrigPtr&& recovered_original,
                   Workspace& workspace) const noexcept {
-        return cheetah_plan_decode(plan_.get(), buffer_bytes, original_data, recovery_data,
-                                   recovered_original, workspace.data(), workspace.size());
+        return cheetah_plan_decode(plan_.get(), buffer_bytes,
+                                   static_cast<const void* const*>(original_data),
+                                   static_cast<const void* const*>(recovery_data),
+                                   static_cast<void* const*>(recovered_original),
+                                   workspace.data(), workspace.size());
     }
 
+    template <typename OrigPtr, typename RecPtr, typename OutOrigPtr, typename OutRecPtr>
+        requires detail::RawPointerArg<OrigPtr, const void* const*> &&
+                 detail::RawPointerArg<RecPtr, const void* const*> &&
+                 detail::RawPointerArg<OutOrigPtr, void* const*> &&
+                 detail::RawPointerArg<OutRecPtr, void* const*>
     Result decode_all(size_t buffer_bytes,
-                      const void* const* original_data,
-                      const void* const* recovery_data,
-                      void* const* recovered_original,
-                      void* const* recovered_recovery,
+                      OrigPtr&& original_data,
+                      RecPtr&& recovery_data,
+                      OutOrigPtr&& recovered_original,
+                      OutRecPtr&& recovered_recovery,
                       Workspace& workspace) const noexcept {
-        return cheetah_plan_decode_ex(plan_.get(), buffer_bytes, original_data, recovery_data,
-                                      recovered_original, recovered_recovery, CHEETAH_DECODE_ALL,
+        return cheetah_plan_decode_ex(plan_.get(), buffer_bytes,
+                                      static_cast<const void* const*>(original_data),
+                                      static_cast<const void* const*>(recovery_data),
+                                      static_cast<void* const*>(recovered_original),
+                                      static_cast<void* const*>(recovered_recovery),
+                                      CHEETAH_DECODE_ALL,
                                       workspace.data(), workspace.size());
     }
 
+    template <typename OrigPtr, typename RecPtr>
+        requires detail::RawPointerArg<OrigPtr, const void* const*> &&
+                 detail::RawPointerArg<RecPtr, const void* const*>
     Result verify(size_t buffer_bytes,
-                  const void* const* original_data,
-                  const void* const* recovery_data,
+                  OrigPtr&& original_data,
+                  RecPtr&& recovery_data,
                   Workspace& workspace) const noexcept {
-        return cheetah_plan_verify(plan_.get(), buffer_bytes, original_data, recovery_data,
+        return cheetah_plan_verify(plan_.get(), buffer_bytes,
+                                   static_cast<const void* const*>(original_data),
+                                   static_cast<const void* const*>(recovery_data),
                                    workspace.data(), workspace.size());
     }
 
+    template <typename OrigPtr, typename RecPtr>
+        requires detail::RawPointerArg<OrigPtr, const void* const*> &&
+                 detail::RawPointerArg<RecPtr, const void* const*>
     Result locate(size_t buffer_bytes,
-                  const void* const* original_data,
-                  const void* const* recovery_data,
+                  OrigPtr&& original_data,
+                  RecPtr&& recovery_data,
                   ErrorReport* out_report,
                   Workspace& workspace) const noexcept {
-        return cheetah_plan_locate(plan_.get(), buffer_bytes, original_data, recovery_data,
+        return cheetah_plan_locate(plan_.get(), buffer_bytes,
+                                   static_cast<const void* const*>(original_data),
+                                   static_cast<const void* const*>(recovery_data),
                                    out_report, workspace.data(), workspace.size());
     }
 
     // Full raw-pointer errors-and-erasures correction overload.
+    template <typename OrigPtr, typename RecPtr, typename OutOrigPtr, typename OutRecPtr>
+        requires detail::RawPointerArg<OrigPtr, void* const*> &&
+                 detail::RawPointerArg<RecPtr, void* const*> &&
+                 detail::RawPointerArg<OutOrigPtr, void* const*> &&
+                 detail::RawPointerArg<OutRecPtr, void* const*>
     Result correct(size_t buffer_bytes,
-                   void* const* original_data,
-                   void* const* recovery_data,
-                   void* const* recovered_original,
-                   void* const* recovered_recovery,
+                   OrigPtr&& original_data,
+                   RecPtr&& recovery_data,
+                   OutOrigPtr&& recovered_original,
+                   OutRecPtr&& recovered_recovery,
                    uint32_t correct_flags,
                    ErrorReport* out_report,
                    Workspace& workspace) const noexcept {
-        return cheetah_plan_correct(plan_.get(), buffer_bytes, original_data, recovery_data,
-                                    recovered_original, recovered_recovery, correct_flags,
-                                    out_report, workspace.data(), workspace.size());
+        return cheetah_plan_correct(plan_.get(), buffer_bytes,
+                                    static_cast<void* const*>(original_data),
+                                    static_cast<void* const*>(recovery_data),
+                                    static_cast<void* const*>(recovered_original),
+                                    static_cast<void* const*>(recovered_recovery),
+                                    correct_flags, out_report,
+                                    workspace.data(), workspace.size());
     }
 
     // DATA_ONLY raw-pointer overload accepting strictly read-only `const void* const* recovery_data`.
+    template <typename OrigPtr, typename RecPtr, typename OutOrigPtr>
+        requires detail::RawPointerArg<OrigPtr, void* const*> &&
+                 detail::RawPointerArg<RecPtr, const void* const*> &&
+                 detail::RawPointerArg<OutOrigPtr, void* const*>
     Result correct(size_t buffer_bytes,
-                   void* const* original_data,
-                   const void* const* recovery_data,
-                   void* const* recovered_original,
+                   OrigPtr&& original_data,
+                   RecPtr&& recovery_data,
+                   OutOrigPtr&& recovered_original,
                    ErrorReport* out_report,
                    Workspace& workspace) const noexcept {
-        return cheetah_plan_correct(plan_.get(), buffer_bytes, original_data,
-                                    const_cast<void* const*>(recovery_data), recovered_original,
+        return cheetah_plan_correct(plan_.get(), buffer_bytes,
+                                    static_cast<void* const*>(original_data),
+                                    const_cast<void* const*>(static_cast<const void* const*>(recovery_data)),
+                                    static_cast<void* const*>(recovered_original),
                                     nullptr, CHEETAH_CORRECT_DATA_ONLY, out_report,
                                     workspace.data(), workspace.size());
     }
 
-    // C++20 contiguous range overloads (accepts std::vector/array/span of void*, const void*,
-    // uint8_t*, const uint8_t*, char*, const char*, std::byte*, const std::byte*).
+    // C++20 contiguous range overloads (accepts std::vector/array/span and fixed-extent C-arrays
+    // of void*, const void*, uint8_t*, const uint8_t*, char*, const char*, std::byte*, const std::byte*).
     // Direct zero-copy pass-through for void*/const void* ranges; strict-aliasing-safe
     // element-by-element staging into `workspace` (zero hot-path allocs with make_workspace)
     // for byte-pointer ranges.
@@ -453,9 +551,15 @@ public:
                   const OrigRange& original_data,
                   const RecRange& recovery_data,
                   Workspace& workspace) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
         const size_t K = original_count();
         const size_t R = recovery_count();
-        if (std::size(original_data) != K || std::size(recovery_data) != R) {
+        const detail::RangeElemPtr<OrigRange>* orig_raw = nullptr;
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        size_t orig_sz = 0u, rec_sz = 0u;
+        if (!detail::extract_range_view(original_data, orig_raw, orig_sz) ||
+            !detail::extract_range_view(recovery_data, rec_raw, rec_sz) ||
+            orig_sz != K || rec_sz != R) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         const size_t need_const = detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K;
@@ -467,22 +571,20 @@ public:
 
         const void* const* orig_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<OrigRange>) {
-            orig_c = std::data(original_data);
+            orig_c = orig_raw;
         } else {
-            const auto* src = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
-                workspace.stage_const_ptrs_[i] = static_cast<const void*>(src[i]);
+                workspace.stage_const_ptrs_[i] = static_cast<const void*>(orig_raw[i]);
             }
             orig_c = workspace.stage_const_ptrs_.data();
         }
 
         void* const* rec_c = nullptr;
         if constexpr (detail::kIsDirectMutVoidRange<RecRange>) {
-            rec_c = std::data(recovery_data);
+            rec_c = rec_raw;
         } else {
-            const auto* src = std::data(recovery_data);
             for (size_t r = 0u; r < R; ++r) {
-                workspace.stage_mut_ptrs_[r] = static_cast<void*>(src[r]);
+                workspace.stage_mut_ptrs_[r] = static_cast<void*>(rec_raw[r]);
             }
             rec_c = (R > 0u) ? workspace.stage_mut_ptrs_.data() : nullptr;
         }
@@ -499,17 +601,36 @@ public:
                   const RecRange& recovery_data,
                   const OutRange& recovered_original,
                   Workspace& workspace) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
         const size_t K = original_count();
         const size_t R = recovery_count();
-        if (std::size(original_data) != K ||
-            std::size(recovery_data) != R ||
-            std::size(recovered_original) != K) {
+        const detail::RangeElemPtr<OrigRange>* orig_raw = nullptr;
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        const detail::RangeElemPtr<OutRange>* out_raw = nullptr;
+        size_t orig_sz = 0u, rec_sz = 0u, out_sz = 0u;
+        if (!detail::extract_range_view(original_data, orig_raw, orig_sz) ||
+            !detail::extract_range_view(recovery_data, rec_raw, rec_sz) ||
+            !detail::extract_range_view(recovered_original, out_raw, out_sz) ||
+            orig_sz != K || rec_sz != R || out_sz != K) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+        // Only stage recovered_original entries for genuinely erased original slots when s <= R
+        // (never read caller-uninitialized destination slots for surviving shards!).
+        size_t s_D = 0u, s_P = 0u;
+        for (size_t i = 0u; i < K; ++i) {
+            if (orig_raw[i] == nullptr) ++s_D;
+        }
+        if (s_D > 0u && s_D <= R) {
+            for (size_t r = 0u; r < R; ++r) {
+                if (rec_raw[r] == nullptr) ++s_P;
+            }
+        }
+        const bool need_out_orig = (s_D > 0u) && (s_D <= R) && (s_D + s_P <= R);
+        const bool stage_out_orig = need_out_orig && !detail::kIsDirectMutVoidRange<OutRange>;
         const size_t need_const =
             (detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K) +
             (detail::kIsDirectConstVoidRange<RecRange> ? 0u : R);
-        const size_t need_mut = detail::kIsDirectMutVoidRange<OutRange> ? 0u : K;
+        const size_t need_mut = stage_out_orig ? K : 0u;
         if ((need_const > 0u || need_mut > 0u) &&
             !workspace.ensure_pointer_staging_noexcept(need_const, need_mut)) {
             return CHEETAH_OUT_OF_MEMORY;
@@ -518,11 +639,10 @@ public:
         size_t const_off = 0u;
         const void* const* orig_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<OrigRange>) {
-            orig_c = std::data(original_data);
+            orig_c = orig_raw;
         } else {
-            const auto* src = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
-                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(src[i]);
+                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(orig_raw[i]);
             }
             orig_c = workspace.stage_const_ptrs_.data() + const_off;
             const_off += K;
@@ -530,25 +650,26 @@ public:
 
         const void* const* rec_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<RecRange>) {
-            rec_c = std::data(recovery_data);
+            rec_c = rec_raw;
         } else {
-            const auto* src = std::data(recovery_data);
             for (size_t r = 0u; r < R; ++r) {
-                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(src[r]);
+                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(rec_raw[r]);
             }
             rec_c = (R > 0u) ? (workspace.stage_const_ptrs_.data() + const_off) : nullptr;
             const_off += R;
         }
 
         void* const* out_c = nullptr;
-        if constexpr (detail::kIsDirectMutVoidRange<OutRange>) {
-            out_c = std::data(recovered_original);
-        } else {
-            const auto* src = std::data(recovered_original);
-            for (size_t i = 0u; i < K; ++i) {
-                workspace.stage_mut_ptrs_[i] = static_cast<void*>(src[i]);
+        if (need_out_orig) {
+            if constexpr (detail::kIsDirectMutVoidRange<OutRange>) {
+                out_c = out_raw;
+            } else {
+                for (size_t i = 0u; i < K; ++i) {
+                    workspace.stage_mut_ptrs_[i] =
+                        (orig_c[i] == nullptr) ? static_cast<void*>(out_raw[i]) : nullptr;
+                }
+                out_c = workspace.stage_mut_ptrs_.data();
             }
-            out_c = workspace.stage_mut_ptrs_.data();
         }
 
         return cheetah_plan_decode(plan_.get(), buffer_bytes, orig_c, rec_c, out_c,
@@ -565,20 +686,40 @@ public:
                       const OutOrigRange& recovered_original,
                       const OutRecRange& recovered_recovery,
                       Workspace& workspace) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
         const size_t K = original_count();
         const size_t R = recovery_count();
-        if (std::size(original_data) != K ||
-            std::size(recovery_data) != R ||
-            std::size(recovered_original) != K ||
-            std::size(recovered_recovery) != R) {
+        const detail::RangeElemPtr<OrigRange>* orig_raw = nullptr;
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        const detail::RangeElemPtr<OutOrigRange>* out_orig_raw = nullptr;
+        const detail::RangeElemPtr<OutRecRange>* out_rec_raw = nullptr;
+        size_t orig_sz = 0u, rec_sz = 0u, out_orig_sz = 0u, out_rec_sz = 0u;
+        if (!detail::extract_range_view(original_data, orig_raw, orig_sz) ||
+            !detail::extract_range_view(recovery_data, rec_raw, rec_sz) ||
+            !detail::extract_range_view(recovered_original, out_orig_raw, out_orig_sz) ||
+            !detail::extract_range_view(recovered_recovery, out_rec_raw, out_rec_sz) ||
+            orig_sz != K || rec_sz != R || out_orig_sz != K || out_rec_sz != R) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+        size_t s_D = 0u, s_P = 0u;
+        for (size_t i = 0u; i < K; ++i) {
+            if (orig_raw[i] == nullptr) ++s_D;
+        }
+        if (s_D <= R) {
+            for (size_t r = 0u; r < R; ++r) {
+                if (rec_raw[r] == nullptr) ++s_P;
+            }
+        }
+        const bool eras_ok = (s_D <= R) && (s_D + s_P <= R);
+        const bool need_out_orig = eras_ok && (s_D > 0u);
+        const bool need_out_rec = eras_ok && (s_P > 0u);
+        const bool stage_out_orig = need_out_orig && !detail::kIsDirectMutVoidRange<OutOrigRange>;
+        const bool stage_out_rec = need_out_rec && !detail::kIsDirectMutVoidRange<OutRecRange>;
+
         const size_t need_const =
             (detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K) +
             (detail::kIsDirectConstVoidRange<RecRange> ? 0u : R);
-        const size_t need_mut =
-            (detail::kIsDirectMutVoidRange<OutOrigRange> ? 0u : K) +
-            (detail::kIsDirectMutVoidRange<OutRecRange> ? 0u : R);
+        const size_t need_mut = (stage_out_orig ? K : 0u) + (stage_out_rec ? R : 0u);
         if ((need_const > 0u || need_mut > 0u) &&
             !workspace.ensure_pointer_staging_noexcept(need_const, need_mut)) {
             return CHEETAH_OUT_OF_MEMORY;
@@ -587,11 +728,10 @@ public:
         size_t const_off = 0u;
         const void* const* orig_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<OrigRange>) {
-            orig_c = std::data(original_data);
+            orig_c = orig_raw;
         } else {
-            const auto* src = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
-                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(src[i]);
+                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(orig_raw[i]);
             }
             orig_c = workspace.stage_const_ptrs_.data() + const_off;
             const_off += K;
@@ -599,11 +739,10 @@ public:
 
         const void* const* rec_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<RecRange>) {
-            rec_c = std::data(recovery_data);
+            rec_c = rec_raw;
         } else {
-            const auto* src = std::data(recovery_data);
             for (size_t r = 0u; r < R; ++r) {
-                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(src[r]);
+                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(rec_raw[r]);
             }
             rec_c = (R > 0u) ? (workspace.stage_const_ptrs_.data() + const_off) : nullptr;
             const_off += R;
@@ -611,27 +750,31 @@ public:
 
         size_t mut_off = 0u;
         void* const* out_orig_c = nullptr;
-        if constexpr (detail::kIsDirectMutVoidRange<OutOrigRange>) {
-            out_orig_c = std::data(recovered_original);
-        } else {
-            const auto* src = std::data(recovered_original);
-            for (size_t i = 0u; i < K; ++i) {
-                workspace.stage_mut_ptrs_[mut_off + i] = static_cast<void*>(src[i]);
+        if (need_out_orig) {
+            if constexpr (detail::kIsDirectMutVoidRange<OutOrigRange>) {
+                out_orig_c = out_orig_raw;
+            } else {
+                for (size_t i = 0u; i < K; ++i) {
+                    workspace.stage_mut_ptrs_[mut_off + i] =
+                        (orig_c[i] == nullptr) ? static_cast<void*>(out_orig_raw[i]) : nullptr;
+                }
+                out_orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
+                mut_off += K;
             }
-            out_orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
-            mut_off += K;
         }
 
         void* const* out_rec_c = nullptr;
-        if constexpr (detail::kIsDirectMutVoidRange<OutRecRange>) {
-            out_rec_c = std::data(recovered_recovery);
-        } else {
-            const auto* src = std::data(recovered_recovery);
-            for (size_t r = 0u; r < R; ++r) {
-                workspace.stage_mut_ptrs_[mut_off + r] = static_cast<void*>(src[r]);
+        if (need_out_rec) {
+            if constexpr (detail::kIsDirectMutVoidRange<OutRecRange>) {
+                out_rec_c = out_rec_raw;
+            } else {
+                for (size_t r = 0u; r < R; ++r) {
+                    workspace.stage_mut_ptrs_[mut_off + r] =
+                        (rec_c[r] == nullptr) ? static_cast<void*>(out_rec_raw[r]) : nullptr;
+                }
+                out_rec_c = (R > 0u) ? (workspace.stage_mut_ptrs_.data() + mut_off) : nullptr;
+                mut_off += R;
             }
-            out_rec_c = (R > 0u) ? (workspace.stage_mut_ptrs_.data() + mut_off) : nullptr;
-            mut_off += R;
         }
 
         return cheetah_plan_decode_ex(plan_.get(), buffer_bytes, orig_c, rec_c,
@@ -644,9 +787,15 @@ public:
                   const OrigRange& original_data,
                   const RecRange& recovery_data,
                   Workspace& workspace) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
         const size_t K = original_count();
         const size_t R = recovery_count();
-        if (std::size(original_data) != K || std::size(recovery_data) != R) {
+        const detail::RangeElemPtr<OrigRange>* orig_raw = nullptr;
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        size_t orig_sz = 0u, rec_sz = 0u;
+        if (!detail::extract_range_view(original_data, orig_raw, orig_sz) ||
+            !detail::extract_range_view(recovery_data, rec_raw, rec_sz) ||
+            orig_sz != K || rec_sz != R) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         const size_t need_const =
@@ -659,11 +808,10 @@ public:
         size_t const_off = 0u;
         const void* const* orig_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<OrigRange>) {
-            orig_c = std::data(original_data);
+            orig_c = orig_raw;
         } else {
-            const auto* src = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
-                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(src[i]);
+                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(orig_raw[i]);
             }
             orig_c = workspace.stage_const_ptrs_.data() + const_off;
             const_off += K;
@@ -671,11 +819,10 @@ public:
 
         const void* const* rec_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<RecRange>) {
-            rec_c = std::data(recovery_data);
+            rec_c = rec_raw;
         } else {
-            const auto* src = std::data(recovery_data);
             for (size_t r = 0u; r < R; ++r) {
-                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(src[r]);
+                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(rec_raw[r]);
             }
             rec_c = (R > 0u) ? (workspace.stage_const_ptrs_.data() + const_off) : nullptr;
             const_off += R;
@@ -691,9 +838,15 @@ public:
                   const RecRange& recovery_data,
                   ErrorReport* out_report,
                   Workspace& workspace) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
         const size_t K = original_count();
         const size_t R = recovery_count();
-        if (std::size(original_data) != K || std::size(recovery_data) != R) {
+        const detail::RangeElemPtr<OrigRange>* orig_raw = nullptr;
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        size_t orig_sz = 0u, rec_sz = 0u;
+        if (!detail::extract_range_view(original_data, orig_raw, orig_sz) ||
+            !detail::extract_range_view(recovery_data, rec_raw, rec_sz) ||
+            orig_sz != K || rec_sz != R) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         const size_t need_const =
@@ -706,11 +859,10 @@ public:
         size_t const_off = 0u;
         const void* const* orig_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<OrigRange>) {
-            orig_c = std::data(original_data);
+            orig_c = orig_raw;
         } else {
-            const auto* src = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
-                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(src[i]);
+                workspace.stage_const_ptrs_[const_off + i] = static_cast<const void*>(orig_raw[i]);
             }
             orig_c = workspace.stage_const_ptrs_.data() + const_off;
             const_off += K;
@@ -718,11 +870,10 @@ public:
 
         const void* const* rec_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<RecRange>) {
-            rec_c = std::data(recovery_data);
+            rec_c = rec_raw;
         } else {
-            const auto* src = std::data(recovery_data);
             for (size_t r = 0u; r < R; ++r) {
-                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(src[r]);
+                workspace.stage_const_ptrs_[const_off + r] = static_cast<const void*>(rec_raw[r]);
             }
             rec_c = (R > 0u) ? (workspace.stage_const_ptrs_.data() + const_off) : nullptr;
             const_off += R;
@@ -733,41 +884,57 @@ public:
     }
 
     // C++20 contiguous range overload for DATA_ONLY (accepts read-only recovery_data range!).
-    // `recovered_original` may be empty (passed as nullptr) when no original shards are erased.
+    // `recovered_original` may be empty (or nullptr) whenever no original shards are erased.
     template <detail::ContiguousMutPointerRange OrigRange,
               detail::ContiguousPointerRange RecRange,
-              detail::ContiguousMutPointerRange OutOrigRange>
+              detail::OptionalMutPointerRange OutOrigRange>
     Result correct(size_t buffer_bytes,
                    const OrigRange& original_data,
                    const RecRange& recovery_data,
                    const OutOrigRange& recovered_original,
                    ErrorReport* out_report,
                    Workspace& workspace) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_valid_buffer_size_cpp(buffer_bytes)) return CHEETAH_INVALID_SIZE;
         const size_t K = original_count();
         const size_t R = recovery_count();
-        const size_t out_orig_sz = std::size(recovered_original);
-        if (std::size(original_data) != K ||
-            std::size(recovery_data) != R ||
-            (out_orig_sz != 0u && out_orig_sz != K)) {
+        const detail::RangeElemPtr<OrigRange>* orig_raw = nullptr;
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        size_t orig_sz = 0u, rec_sz = 0u;
+        if (!detail::extract_range_view(original_data, orig_raw, orig_sz) ||
+            !detail::extract_range_view(recovery_data, rec_raw, rec_sz) ||
+            orig_sz != K || rec_sz != R) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+
+        size_t out_orig_sz = 0u;
+        constexpr bool kOutOrigIsNull = std::is_same_v<std::remove_cvref_t<OutOrigRange>, std::nullptr_t>;
+        using OutOrigPtrT = std::conditional_t<kOutOrigIsNull, void*, detail::RangeElemPtr<OutOrigRange>>;
+        const OutOrigPtrT* out_orig_raw = nullptr;
+        if constexpr (!kOutOrigIsNull) {
+            if (!detail::extract_range_view(recovered_original, out_orig_raw, out_orig_sz) ||
+                (out_orig_sz != 0u && out_orig_sz != K)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+
         size_t s_D = 0u;
         size_t s_P = 0u;
         if (out_orig_sz == K) {
-            const auto* orig_raw = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
                 if (orig_raw[i] == nullptr) ++s_D;
             }
             if (s_D > 0u && s_D <= R) {
-                const auto* rec_raw = std::data(recovery_data);
                 for (size_t r = 0u; r < R; ++r) {
                     if (rec_raw[r] == nullptr) ++s_P;
                 }
             }
         }
         const bool has_erased_d = (out_orig_sz == K) && (s_D > 0u) && (s_D <= R) && (s_D + s_P <= R);
-        const bool stage_out_orig =
-            has_erased_d && !detail::kIsDirectMutVoidRange<OutOrigRange>;
+        bool stage_out_orig = false;
+        if constexpr (!kOutOrigIsNull) {
+            stage_out_orig = has_erased_d && !detail::kIsDirectMutVoidRange<OutOrigRange>;
+        }
         const size_t need_const = detail::kIsDirectConstVoidRange<RecRange> ? 0u : R;
         const size_t need_mut =
             (detail::kIsDirectMutVoidRange<OrigRange> ? 0u : K) +
@@ -780,11 +947,10 @@ public:
         size_t mut_off = 0u;
         void* const* orig_c = nullptr;
         if constexpr (detail::kIsDirectMutVoidRange<OrigRange>) {
-            orig_c = std::data(original_data);
+            orig_c = orig_raw;
         } else {
-            const auto* src = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
-                workspace.stage_mut_ptrs_[mut_off + i] = static_cast<void*>(src[i]);
+                workspace.stage_mut_ptrs_[mut_off + i] = static_cast<void*>(orig_raw[i]);
             }
             orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
             mut_off += K;
@@ -792,27 +958,27 @@ public:
 
         const void* const* rec_c = nullptr;
         if constexpr (detail::kIsDirectConstVoidRange<RecRange>) {
-            rec_c = std::data(recovery_data);
+            rec_c = rec_raw;
         } else {
-            const auto* src = std::data(recovery_data);
             for (size_t r = 0u; r < R; ++r) {
-                workspace.stage_const_ptrs_[r] = static_cast<const void*>(src[r]);
+                workspace.stage_const_ptrs_[r] = static_cast<const void*>(rec_raw[r]);
             }
             rec_c = (R > 0u) ? workspace.stage_const_ptrs_.data() : nullptr;
         }
 
         void* const* out_orig_c = nullptr;
-        if (has_erased_d) {
-            if constexpr (detail::kIsDirectMutVoidRange<OutOrigRange>) {
-                out_orig_c = std::data(recovered_original);
-            } else {
-                const auto* src = std::data(recovered_original);
-                for (size_t i = 0u; i < K; ++i) {
-                    workspace.stage_mut_ptrs_[mut_off + i] =
-                        (orig_c[i] == nullptr) ? static_cast<void*>(src[i]) : nullptr;
+        if constexpr (!kOutOrigIsNull) {
+            if (has_erased_d) {
+                if constexpr (detail::kIsDirectMutVoidRange<OutOrigRange>) {
+                    out_orig_c = out_orig_raw;
+                } else {
+                    for (size_t i = 0u; i < K; ++i) {
+                        workspace.stage_mut_ptrs_[mut_off + i] =
+                            (orig_c[i] == nullptr) ? static_cast<void*>(out_orig_raw[i]) : nullptr;
+                    }
+                    out_orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
+                    mut_off += K;
                 }
-                out_orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
-                mut_off += K;
             }
         }
 
@@ -823,12 +989,12 @@ public:
     }
 
     // C++20 contiguous range overload for full correct() (DATA_ONLY / ALL / LOCATE_ONLY).
-    // Optional destination ranges may be empty (passed as nullptr) whenever unused by mode/erasures;
+    // Optional destination ranges may be empty (or nullptr) whenever unused by mode/erasures;
     // ignored destination entries are never read or staged.
     template <detail::ContiguousMutPointerRange OrigRange,
               detail::ContiguousMutPointerRange RecRange,
-              detail::ContiguousMutPointerRange OutOrigRange,
-              detail::ContiguousMutPointerRange OutRecRange>
+              detail::OptionalMutPointerRange OutOrigRange,
+              detail::OptionalMutPointerRange OutRecRange>
     Result correct(size_t buffer_bytes,
                    const OrigRange& original_data,
                    const RecRange& recovery_data,
@@ -837,31 +1003,56 @@ public:
                    uint32_t correct_flags,
                    ErrorReport* out_report,
                    Workspace& workspace) const noexcept {
-        const size_t K = original_count();
-        const size_t R = recovery_count();
-        const size_t out_orig_sz = std::size(recovered_original);
-        const size_t out_rec_sz = std::size(recovered_recovery);
-        if (std::size(original_data) != K ||
-            std::size(recovery_data) != R ||
-            (out_orig_sz != 0u && out_orig_sz != K) ||
-            (out_rec_sz != 0u && out_rec_sz != R)) {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_valid_buffer_size_cpp(buffer_bytes)) return CHEETAH_INVALID_SIZE;
+        if ((correct_flags & ~uint32_t{3u}) != 0u) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        const bool valid_flags = (correct_flags & ~uint32_t{3u}) == 0u;
+        const size_t K = original_count();
+        const size_t R = recovery_count();
+        const detail::RangeElemPtr<OrigRange>* orig_raw = nullptr;
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        size_t orig_sz = 0u, rec_sz = 0u;
+        if (!detail::extract_range_view(original_data, orig_raw, orig_sz) ||
+            !detail::extract_range_view(recovery_data, rec_raw, rec_sz) ||
+            orig_sz != K || rec_sz != R) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+
+        size_t out_orig_sz = 0u;
+        constexpr bool kOutOrigIsNull = std::is_same_v<std::remove_cvref_t<OutOrigRange>, std::nullptr_t>;
+        using OutOrigPtrT = std::conditional_t<kOutOrigIsNull, void*, detail::RangeElemPtr<OutOrigRange>>;
+        const OutOrigPtrT* out_orig_raw = nullptr;
+        if constexpr (!kOutOrigIsNull) {
+            if (!detail::extract_range_view(recovered_original, out_orig_raw, out_orig_sz) ||
+                (out_orig_sz != 0u && out_orig_sz != K)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+
+        size_t out_rec_sz = 0u;
+        constexpr bool kOutRecIsNull = std::is_same_v<std::remove_cvref_t<OutRecRange>, std::nullptr_t>;
+        using OutRecPtrT = std::conditional_t<kOutRecIsNull, void*, detail::RangeElemPtr<OutRecRange>>;
+        const OutRecPtrT* out_rec_raw = nullptr;
+        if constexpr (!kOutRecIsNull) {
+            if (!detail::extract_range_view(recovered_recovery, out_rec_raw, out_rec_sz) ||
+                (out_rec_sz != 0u && out_rec_sz != R)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+
         const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
         const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
 
         size_t s_D = 0u;
         size_t s_P = 0u;
-        const bool may_need_out_orig = valid_flags && !locate_only && (out_orig_sz == K);
-        const bool may_need_out_rec = valid_flags && !locate_only && correct_all && (out_rec_sz == R);
+        const bool may_need_out_orig = !locate_only && (out_orig_sz == K);
+        const bool may_need_out_rec = !locate_only && correct_all && (out_rec_sz == R);
         if (may_need_out_orig || may_need_out_rec) {
-            const auto* orig_raw = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
                 if (orig_raw[i] == nullptr) ++s_D;
             }
             if (s_D <= R) {
-                const auto* rec_raw = std::data(recovery_data);
                 for (size_t r = 0u; r < R; ++r) {
                     if (rec_raw[r] == nullptr) ++s_P;
                 }
@@ -871,10 +1062,14 @@ public:
         const bool has_erased_d = may_need_out_orig && eras_within_cap && (s_D > 0u);
         const bool has_erased_p = may_need_out_rec && eras_within_cap && (s_P > 0u);
 
-        const bool stage_out_orig =
-            has_erased_d && !detail::kIsDirectMutVoidRange<OutOrigRange>;
-        const bool stage_out_rec =
-            has_erased_p && !detail::kIsDirectMutVoidRange<OutRecRange>;
+        bool stage_out_orig = false;
+        bool stage_out_rec = false;
+        if constexpr (!kOutOrigIsNull) {
+            stage_out_orig = has_erased_d && !detail::kIsDirectMutVoidRange<OutOrigRange>;
+        }
+        if constexpr (!kOutRecIsNull) {
+            stage_out_rec = has_erased_p && !detail::kIsDirectMutVoidRange<OutRecRange>;
+        }
         const size_t need_mut =
             (detail::kIsDirectMutVoidRange<OrigRange> ? 0u : K) +
             (detail::kIsDirectMutVoidRange<RecRange> ? 0u : R) +
@@ -887,11 +1082,10 @@ public:
         size_t mut_off = 0u;
         void* const* orig_c = nullptr;
         if constexpr (detail::kIsDirectMutVoidRange<OrigRange>) {
-            orig_c = std::data(original_data);
+            orig_c = orig_raw;
         } else {
-            const auto* src = std::data(original_data);
             for (size_t i = 0u; i < K; ++i) {
-                workspace.stage_mut_ptrs_[mut_off + i] = static_cast<void*>(src[i]);
+                workspace.stage_mut_ptrs_[mut_off + i] = static_cast<void*>(orig_raw[i]);
             }
             orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
             mut_off += K;
@@ -899,43 +1093,44 @@ public:
 
         void* const* rec_c = nullptr;
         if constexpr (detail::kIsDirectMutVoidRange<RecRange>) {
-            rec_c = std::data(recovery_data);
+            rec_c = rec_raw;
         } else {
-            const auto* src = std::data(recovery_data);
             for (size_t r = 0u; r < R; ++r) {
-                workspace.stage_mut_ptrs_[mut_off + r] = static_cast<void*>(src[r]);
+                workspace.stage_mut_ptrs_[mut_off + r] = static_cast<void*>(rec_raw[r]);
             }
             rec_c = (R > 0u) ? (workspace.stage_mut_ptrs_.data() + mut_off) : nullptr;
             mut_off += R;
         }
 
         void* const* out_orig_c = nullptr;
-        if (has_erased_d) {
-            if constexpr (detail::kIsDirectMutVoidRange<OutOrigRange>) {
-                out_orig_c = std::data(recovered_original);
-            } else {
-                const auto* src = std::data(recovered_original);
-                for (size_t i = 0u; i < K; ++i) {
-                    workspace.stage_mut_ptrs_[mut_off + i] =
-                        (orig_c[i] == nullptr) ? static_cast<void*>(src[i]) : nullptr;
+        if constexpr (!kOutOrigIsNull) {
+            if (has_erased_d) {
+                if constexpr (detail::kIsDirectMutVoidRange<OutOrigRange>) {
+                    out_orig_c = out_orig_raw;
+                } else {
+                    for (size_t i = 0u; i < K; ++i) {
+                        workspace.stage_mut_ptrs_[mut_off + i] =
+                            (orig_c[i] == nullptr) ? static_cast<void*>(out_orig_raw[i]) : nullptr;
+                    }
+                    out_orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
+                    mut_off += K;
                 }
-                out_orig_c = workspace.stage_mut_ptrs_.data() + mut_off;
-                mut_off += K;
             }
         }
 
         void* const* out_rec_c = nullptr;
-        if (has_erased_p) {
-            if constexpr (detail::kIsDirectMutVoidRange<OutRecRange>) {
-                out_rec_c = std::data(recovered_recovery);
-            } else {
-                const auto* src = std::data(recovered_recovery);
-                for (size_t r = 0u; r < R; ++r) {
-                    workspace.stage_mut_ptrs_[mut_off + r] =
-                        (rec_c[r] == nullptr) ? static_cast<void*>(src[r]) : nullptr;
+        if constexpr (!kOutRecIsNull) {
+            if (has_erased_p) {
+                if constexpr (detail::kIsDirectMutVoidRange<OutRecRange>) {
+                    out_rec_c = out_rec_raw;
+                } else {
+                    for (size_t r = 0u; r < R; ++r) {
+                        workspace.stage_mut_ptrs_[mut_off + r] =
+                            (rec_c[r] == nullptr) ? static_cast<void*>(out_rec_raw[r]) : nullptr;
+                    }
+                    out_rec_c = (R > 0u) ? (workspace.stage_mut_ptrs_.data() + mut_off) : nullptr;
+                    mut_off += R;
                 }
-                out_rec_c = (R > 0u) ? (workspace.stage_mut_ptrs_.data() + mut_off) : nullptr;
-                mut_off += R;
             }
         }
 
@@ -945,6 +1140,48 @@ public:
     }
 
 private:
+    static constexpr bool is_valid_buffer_size_cpp(size_t buffer_bytes) noexcept {
+        return buffer_bytes > 0u &&
+               buffer_bytes <= (std::numeric_limits<size_t>::max() / size_t{4u}) &&
+               (buffer_bytes & size_t{63u}) == 0u;
+    }
+
+    void validate_workspace_query_common(size_t buffer_bytes) const {
+        if (!plan_) {
+            throw std::logic_error("cheetah::Codec is empty or moved-from");
+        }
+        if (!is_valid_buffer_size_cpp(buffer_bytes)) {
+            throw std::invalid_argument(
+                "cheetah::Codec: buffer_bytes must be > 0, <= SIZE_MAX/4, and a multiple of 64");
+        }
+    }
+
+    void validate_verify_workspace_query(size_t buffer_bytes) const {
+        validate_workspace_query_common(buffer_bytes);
+        if (recovery_count() == 0u) {
+            throw std::runtime_error("cheetah::Codec: verify requires recovery_count > 0");
+        }
+    }
+
+    size_t validate_correct_workspace_query(size_t buffer_bytes) const {
+        validate_workspace_query_common(buffer_bytes);
+        if (recovery_count() == 0u) {
+            throw std::runtime_error("cheetah::Codec: locate/correct requires recovery_count > 0");
+        }
+        const Engine eng = engine();
+        if (eng == CHEETAH_ENGINE_FAFFT ||
+            eng == CHEETAH_ENGINE_FAFFT_DIRECT ||
+            eng == CHEETAH_ENGINE_FAFFT_DEG4) {
+            throw std::runtime_error("cheetah::Codec: explicit FAFFT engines are verify-only");
+        }
+        const size_t req = correct_workspace_bytes(buffer_bytes);
+        if (req == 0u) {
+            throw std::runtime_error(
+                "cheetah::Codec: plan does not support correct or workspace size overflowed");
+        }
+        return req;
+    }
+
     struct PlanDeleter {
         void operator()(CheetahPlan* p) const noexcept {
             cheetah_plan_destroy(p);

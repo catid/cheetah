@@ -2468,8 +2468,11 @@ struct Regime1GF256LCH::Impl {
                                TileFn&& tile_fn) const {
         const size_t meta = metadata_scratch_bytes();
         const size_t min_sb = slab_bytes_for_tile(64u);
-        if (workspace.data() == nullptr || workspace.capacity_bytes() < meta + min_sb) {
+        if (workspace.capacity_bytes() < meta + min_sb) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr || !is_aligned64_ptr(workspace.data())) {
+            return CodecStatus::UnalignedBuffer;
         }
         uint8_t* slab_base = workspace.data() + meta;
         const size_t avail = workspace.capacity_bytes() - meta;
@@ -3022,7 +3025,7 @@ struct Regime1GF256LCH::Impl {
                 constexpr size_t kSub = 4096u;
                 alignas(64) uint8_t tmp[kSub];
                 const uint8_t* bsrcs[32];
-                for (size_t sub = 0u; sub < len; sub += kSub) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(kSub, len - sub);
                     const size_t cur = off + sub;
@@ -3035,6 +3038,7 @@ struct Regime1GF256LCH::Impl {
                         mismatch.store(1u, std::memory_order_relaxed);
                         return;
                     }
+                    sub += slen;
                 }
             };
             if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
@@ -3086,7 +3090,7 @@ struct Regime1GF256LCH::Impl {
             }
         };
 
-        for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+        for (size_t base = 0u; base < shard_bytes; ) {
             if (mismatch.load(std::memory_order_acquire) != 0u) break;
             const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
             CodecStatus st = CodecStatus::Ok;
@@ -3357,6 +3361,7 @@ struct Regime1GF256LCH::Impl {
                     });
             }
             if (st != CodecStatus::Ok) return st;
+            base += cur_slice;
         }
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
@@ -3812,9 +3817,11 @@ struct Regime1GF256LCH::Impl {
         }
 
         const size_t meta_bytes = metadata_scratch_bytes();
-        if (workspace.data() == nullptr ||
-            workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr || !is_aligned64_ptr(workspace.data())) {
+            return CodecStatus::UnalignedBuffer;
         }
 
         // Stage-3 #1: 1-Loss Pure-XOR Fastpath (valid whenever zero punctured coordinates exist,
@@ -3858,9 +3865,11 @@ struct Regime1GF256LCH::Impl {
                                  PinnedThreadPool* pool,
                                  DecodeMode mode) const {
         const size_t meta_bytes = metadata_scratch_bytes();
-        if (workspace.data() == nullptr ||
-            workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr || !is_aligned64_ptr(workspace.data())) {
+            return CodecStatus::UnalignedBuffer;
         }
         const uint32_t T = block;
         const uint32_t num_blocks = n_par / T;
@@ -4187,9 +4196,11 @@ struct Regime1GF256LCH::Impl {
                                 PinnedThreadPool* pool,
                                 DecodeMode mode) const {
         const size_t meta_bytes = metadata_scratch_bytes();
-        if (workspace.data() == nullptr ||
-            workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr || !is_aligned64_ptr(workspace.data())) {
+            return CodecStatus::UnalignedBuffer;
         }
         const uint32_t P = block;
         const uint32_t num_blocks = n_par / P;
@@ -4471,9 +4482,11 @@ struct Regime1GF256LCH::Impl {
                                    PinnedThreadPool* pool,
                                    DecodeMode mode) const {
         const size_t meta_bytes = metadata_scratch_bytes();
-        if (workspace.data() == nullptr ||
-            workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr || !is_aligned64_ptr(workspace.data())) {
+            return CodecStatus::UnalignedBuffer;
         }
 
         uint8_t* cur = workspace.data();
@@ -4613,9 +4626,11 @@ CodecStatus Regime1GF256LCH::encode(const uint8_t* const* data_shards,
     if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
     for (uint32_t j = 0; j < cfg_.K; ++j) {
         if (!data_shards[j]) return CodecStatus::InvalidArguments;
+        if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
     }
     for (uint32_t r = 0; r < cfg_.M; ++r) {
         if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+        if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
     }
     return impl_->encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
 }
@@ -4629,10 +4644,18 @@ CodecStatus Regime1GF256LCH::decode(uint8_t* const* shards,
     if ((shard_bytes & 63u) != 0 || !shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
+    if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+        return CodecStatus::InvalidArguments;
+    }
     for (uint32_t i = 0; i < cfg_.N; ++i) {
         const bool need =
             (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < cfg_.K);
-        if (need && !shards[i]) return CodecStatus::InvalidArguments;
+        if (need) {
+            if (!shards[i]) return CodecStatus::InvalidArguments;
+            if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
     }
     return impl_->decode_internal(shards, erased_mask, shard_bytes, workspace, pool, mode);
 }
@@ -4723,15 +4746,21 @@ CodecStatus Regime1GF256LCH::encode_slice_zero_null(const void* const* data_shar
                                                     size_t slice_bytes,
                                                     CodecWorkspace& workspace,
                                                     PinnedThreadPool* pool) const {
-    if ((slice_bytes & 63u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out) {
+    size_t slice_end = 0u;
+    if ((slice_bytes & 63u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out ||
+        !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
     for (uint32_t r = 0u; r < cfg_.M; ++r) {
         if (!parity_out[r]) return CodecStatus::InvalidArguments;
+        if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
     }
     const uint8_t* d_ptrs[256];
     for (uint32_t j = 0u; j < cfg_.K; ++j) {
+        if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
+            return CodecStatus::UnalignedBuffer;
+        }
         d_ptrs[j] = static_cast<const uint8_t*>(data_shards[j]);
     }
     return impl_->encode_internal(d_ptrs, parity_out, nullptr, slice_bytes, workspace, pool,

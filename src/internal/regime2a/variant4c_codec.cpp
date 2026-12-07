@@ -5785,7 +5785,7 @@ size_t Regime2AVariant4CCodec::workspace_bytes(size_t shard_bytes) const noexcep
         !checked_add_sz(fb_sz, loc_sz, prefix_sz)) {
         return kWorkspaceOverflow;
     }
-    if (shard_bytes == 0u) return prefix_sz;
+    if (shard_bytes == 0u) return 0u;
 
     auto eval_ws = [&](size_t s) noexcept -> size_t {
         uint32_t num_slots = 1u, team_sz = 1u, num_groups = 1u;
@@ -5919,6 +5919,9 @@ CodecStatus Regime2AVariant4CCodec::encode(const uint8_t* const* data_shards,
     if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
     }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
+    }
 
     if (!d.has_direct_encode()) {
         CheckedWorkspaceLayout fb_lay(workspace.data(), d.encode_fallback_ws_bytes());
@@ -6041,7 +6044,7 @@ CodecStatus Regime2AVariant4CCodec::verify_fused(const void* const* original_dat
         loc.B_hasse = p.B_hasse;
         loc.run_full_parent_hasse = p.run_full_parent_hasse;
 
-        for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+        for (size_t base = 0u; base < shard_bytes; ) {
             if (mismatch.load(std::memory_order_acquire) != 0u) break;
             const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
             const CodecStatus st = d.dispatch_decode(
@@ -6051,12 +6054,13 @@ CodecStatus Regime2AVariant4CCodec::verify_fused(const void* const* original_dat
                 out_match = false;
                 return st;
             }
+            base += cur_slice;
         }
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
     }
 
-    for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+    for (size_t base = 0u; base < shard_bytes; ) {
         if (mismatch.load(std::memory_order_acquire) != 0u) break;
         const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
         const CodecStatus st = d.dispatch_direct_encode(
@@ -6066,6 +6070,7 @@ CodecStatus Regime2AVariant4CCodec::verify_fused(const void* const* original_dat
             out_match = false;
             return st;
         }
+        base += cur_slice;
     }
     out_match = (mismatch.load(std::memory_order_acquire) == 0u);
     return CodecStatus::Ok;
@@ -6081,6 +6086,9 @@ CodecStatus Regime2AVariant4CCodec::decode_with_plan(const DecodePlan& plan,
     const auto& d = *impl_;
     if (shards == nullptr || erased_mask == nullptr) return CodecStatus::InvalidArguments;
     if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
+    if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+        return CodecStatus::InvalidArguments;
+    }
 
     uint32_t erased_cnt = 0u;
     uint32_t erased_data_cnt = 0u;
@@ -6110,6 +6118,9 @@ CodecStatus Regime2AVariant4CCodec::decode_with_plan(const DecodePlan& plan,
     const size_t req_ws = workspace_bytes(shard_bytes);
     if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
     }
 
     if (erased_data_cnt == 0u && d.has_direct_encode()) {
@@ -6153,6 +6164,9 @@ CodecStatus Regime2AVariant4CCodec::decode(uint8_t* const* shards,
     const auto& d = *impl_;
     if (shards == nullptr || erased_mask == nullptr) return CodecStatus::InvalidArguments;
     if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
+    if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+        return CodecStatus::InvalidArguments;
+    }
 
     uint32_t erased_cnt = 0u;
     uint32_t erased_data_cnt = 0u;
@@ -6174,6 +6188,9 @@ CodecStatus Regime2AVariant4CCodec::decode(uint8_t* const* shards,
     const size_t req_ws = workspace_bytes(shard_bytes);
     if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
     }
 
     if (erased_data_cnt == 0u && d.has_direct_encode()) {

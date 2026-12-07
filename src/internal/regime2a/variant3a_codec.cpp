@@ -86,6 +86,13 @@ constexpr size_t v3a_slab_bytes(size_t num_pts, size_t plane_bytes) noexcept {
 // Thread scratch: 128 lo + 128 hi + 6 auxiliary tmp rows (eliminates 256-row w8 copy!)
 constexpr size_t kV3AThreadScratchRows = 262u;
 
+inline constexpr size_t v3a_mul_div_u32(size_t n, size_t b, uint32_t d) noexcept {
+    if (d == 0u) return 0u;
+    const size_t q = n / d;
+    const size_t r = n % d;
+    return q * b + static_cast<size_t>((static_cast<uint64_t>(r) * static_cast<uint64_t>(b)) / d);
+}
+
 }  // namespace
 
 struct Regime2AVariant3ACodec::DecodePlan::Data {
@@ -1488,8 +1495,8 @@ struct Regime2AVariant3ACodec::Impl : R2ADispatch {
                 pool->dispatch_shard_chunk_parallel(active_slots, [&](const ThreadContext& ctx,
                                                                       size_t cb, size_t ce) {
                     uint8_t* my_ws = base_ws + static_cast<size_t>(ctx.global_tid) * s_sz;
-                    const size_t s_beg = (num_stripes * cb) / active_slots;
-                    const size_t s_end = (num_stripes * ce) / active_slots;
+                    const size_t s_beg = v3a_mul_div_u32(num_stripes, cb, active_slots);
+                    const size_t s_end = v3a_mul_div_u32(num_stripes, ce, active_slots);
                     const size_t sb = s_beg * 64u;
                     const size_t se = std::min(shard_bytes, s_end * 64u);
                     for (size_t off = sb; off < se; off += 2u * p_tile) {
@@ -2193,13 +2200,42 @@ struct Regime2AVariant3ACodec::Impl : R2ADispatch {
     }
 
     size_t slot_ws_bytes_for(size_t work_pts, size_t plane_bytes, uint32_t team_sz) const noexcept {
-        const size_t slab_sz = v3a_slab_bytes(work_pts, plane_bytes);
-        const size_t team_sc = align64_sz(static_cast<size_t>(team_sz) * kV3AThreadScratchRows * plane_bytes);
-        const size_t aux = hybrid_mode
-            ? (align64_sz(static_cast<size_t>(team_sz) * 256u * plane_bytes) +
-               align64_sz(24u * 256u * plane_bytes))
-            : 0u;
-        return 2u * slab_sz + team_sc + aux;
+        const size_t num_slices = (work_pts + 255u) >> 8;
+        size_t slice_raw = 0u, slice_stride = 0u, slab_raw = 0u, slab_sz = 0u, two_slabs = 0u;
+        if (!checked_mul_sz(size_t{256u}, plane_bytes, slice_raw)) return kWorkspaceOverflow;
+        if (slice_raw >= 1024u && (slice_raw & 1023u) == 0u) {
+            if (!checked_add_sz(slice_raw, size_t{64u}, slice_stride)) return kWorkspaceOverflow;
+        } else {
+            slice_stride = slice_raw;
+        }
+        if (!checked_mul_sz(num_slices, slice_stride, slab_raw) ||
+            !checked_align64_sz(slab_raw, slab_sz) ||
+            !checked_mul_sz(size_t{2u}, slab_sz, two_slabs)) {
+            return kWorkspaceOverflow;
+        }
+        size_t t_rows = 0u, t_bytes = 0u, team_sc = 0u;
+        if (!checked_mul_sz(static_cast<size_t>(team_sz), kV3AThreadScratchRows, t_rows) ||
+            !checked_mul_sz(t_rows, plane_bytes, t_bytes) ||
+            !checked_align64_sz(t_bytes, team_sc)) {
+            return kWorkspaceOverflow;
+        }
+        size_t aux = 0u;
+        if (hybrid_mode) {
+            size_t a1_rows = 0u, a1_bytes = 0u, a1 = 0u, a2_bytes = 0u, a2 = 0u;
+            if (!checked_mul_sz(static_cast<size_t>(team_sz), size_t{256u}, a1_rows) ||
+                !checked_mul_sz(a1_rows, plane_bytes, a1_bytes) ||
+                !checked_align64_sz(a1_bytes, a1) ||
+                !checked_mul_sz(size_t{24u * 256u}, plane_bytes, a2_bytes) ||
+                !checked_align64_sz(a2_bytes, a2) ||
+                !checked_add_sz(a1, a2, aux)) {
+                return kWorkspaceOverflow;
+            }
+        }
+        size_t s1 = 0u, total = 0u;
+        if (!checked_add_sz(two_slabs, team_sc, s1) || !checked_add_sz(s1, aux, total)) {
+            return kWorkspaceOverflow;
+        }
+        return total;
     }
 
     size_t choose_plane_tile_for(size_t work_pts, size_t shard_bytes,
@@ -2274,8 +2310,8 @@ struct Regime2AVariant3ACodec::Impl : R2ADispatch {
                 pool->dispatch_shard_chunk_parallel(active_slots, [&](const ThreadContext& ctx,
                                                                       size_t cb, size_t ce) {
                     uint8_t* my_ws = base_ws + static_cast<size_t>(ctx.global_tid) * s_sz;
-                    const size_t s_beg = (num_stripes * cb) / active_slots;
-                    const size_t s_end = (num_stripes * ce) / active_slots;
+                    const size_t s_beg = v3a_mul_div_u32(num_stripes, cb, active_slots);
+                    const size_t s_end = v3a_mul_div_u32(num_stripes, ce, active_slots);
                     const size_t sb = s_beg * 64u;
                     const size_t se = std::min(shard_bytes, s_end * 64u);
                     for (size_t off = sb; off < se; off += 2u * p_tile) {
@@ -2419,8 +2455,8 @@ struct Regime2AVariant3ACodec::Impl : R2ADispatch {
                 pool->dispatch_shard_chunk_parallel(active_slots, [&](const ThreadContext& ctx,
                                                                       size_t cb, size_t ce) {
                     uint8_t* my_ws = base_ws + static_cast<size_t>(ctx.global_tid) * s_sz;
-                    const size_t s_beg = (num_stripes * cb) / active_slots;
-                    const size_t s_end = (num_stripes * ce) / active_slots;
+                    const size_t s_beg = v3a_mul_div_u32(num_stripes, cb, active_slots);
+                    const size_t s_end = v3a_mul_div_u32(num_stripes, ce, active_slots);
                     const size_t sb = s_beg * 64u;
                     const size_t se = std::min(shard_bytes, s_end * 64u);
                     for (size_t off = sb; off < se; off += 2u * p_tile) {
@@ -2813,7 +2849,7 @@ size_t Regime2AVariant3ACodec::workspace_bytes(size_t shard_bytes) const noexcep
     const size_t fb_sz = d.encode_fallback_ws_bytes();
     const size_t loc_sz = align64_sz(d.locator_ws_bytes());
     const size_t prefix_sz = fb_sz + loc_sz;
-    if (shard_bytes == 0u) return prefix_sz;
+    if (shard_bytes == 0u) return 0u;
     const ParallelStrategy strat = cfg_.parallel_strategy;
     uint32_t num_slots = 1u;
     uint32_t team_sz = 1u;
@@ -2833,10 +2869,15 @@ size_t Regime2AVariant3ACodec::workspace_bytes(size_t shard_bytes) const noexcep
     const size_t enc_wp = d.enc_work_pts();
     const size_t p_tile_dec = d.choose_plane_tile_for(dec_wp, shard_bytes, strat, num_slots);
     const size_t p_tile_enc = d.choose_plane_tile_for(enc_wp, shard_bytes, strat, num_slots);
-    const size_t min_single = align64_sz(d.slot_ws_bytes_for(dec_wp, 32u, 1u));
-    size_t dec_slot = 0u, enc_slot = 0u, strat_dec = 0u, strat_enc = 0u, total = 0u;
-    if (!checked_align64_sz(d.slot_ws_bytes_for(dec_wp, p_tile_dec, team_sz), dec_slot) ||
-        !checked_align64_sz(d.slot_ws_bytes_for(enc_wp, p_tile_enc, team_sz), enc_slot) ||
+    const size_t min_single_raw = d.slot_ws_bytes_for(dec_wp, 32u, 1u);
+    const size_t dec_raw = d.slot_ws_bytes_for(dec_wp, p_tile_dec, team_sz);
+    const size_t enc_raw = d.slot_ws_bytes_for(enc_wp, p_tile_enc, team_sz);
+    size_t min_single = 0u, dec_slot = 0u, enc_slot = 0u, strat_dec = 0u, strat_enc = 0u, total = 0u;
+    if (min_single_raw == kWorkspaceOverflow || dec_raw == kWorkspaceOverflow ||
+        enc_raw == kWorkspaceOverflow ||
+        !checked_align64_sz(min_single_raw, min_single) ||
+        !checked_align64_sz(dec_raw, dec_slot) ||
+        !checked_align64_sz(enc_raw, enc_slot) ||
         !checked_mul_sz(static_cast<size_t>(num_slots), dec_slot, strat_dec) ||
         !checked_mul_sz(static_cast<size_t>(num_slots), enc_slot, strat_enc) ||
         !checked_add_sz(prefix_sz, std::max({min_single, strat_dec, strat_enc}), total)) {
@@ -2926,8 +2967,12 @@ CodecStatus Regime2AVariant3ACodec::encode(const uint8_t* const* data_shards,
         if (parity_shards[i] == nullptr) return CodecStatus::InvalidArguments;
         if (!is_aligned64(parity_shards[i])) return CodecStatus::UnalignedBuffer;
     }
-    if (workspace.capacity_bytes() < workspace_bytes(shard_bytes)) {
+    const size_t req_ws = workspace_bytes(shard_bytes);
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
     }
 
     if (!d.has_direct_encode()) {
@@ -3051,7 +3096,7 @@ CodecStatus Regime2AVariant3ACodec::verify_fused(const void* const* original_dat
             locH.need_orb_rec = p.h_need_orb_all;
             locH.need_hasse_rec = p.h_need_hasse_all;
         }
-        for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+        for (size_t base = 0u; base < shard_bytes; ) {
             if (mismatch.load(std::memory_order_acquire) != 0u) break;
             const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
             const CodecStatus st = d.dispatch_decode(
@@ -3061,12 +3106,13 @@ CodecStatus Regime2AVariant3ACodec::verify_fused(const void* const* original_dat
                 out_match = false;
                 return st;
             }
+            base += cur_slice;
         }
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
     }
 
-    for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+    for (size_t base = 0u; base < shard_bytes; ) {
         if (mismatch.load(std::memory_order_acquire) != 0u) break;
         const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
         const CodecStatus st = d.dispatch_direct_encode(
@@ -3076,6 +3122,7 @@ CodecStatus Regime2AVariant3ACodec::verify_fused(const void* const* original_dat
             out_match = false;
             return st;
         }
+        base += cur_slice;
     }
     out_match = (mismatch.load(std::memory_order_acquire) == 0u);
     return CodecStatus::Ok;
@@ -3091,6 +3138,9 @@ CodecStatus Regime2AVariant3ACodec::decode_with_plan(const DecodePlan& plan,
     const auto& d = *impl_;
     if (shards == nullptr || erased_mask == nullptr) return CodecStatus::InvalidArguments;
     if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
+    if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+        return CodecStatus::InvalidArguments;
+    }
 
     uint32_t erased_cnt = 0;
     uint32_t erased_data_cnt = 0;
@@ -3117,8 +3167,12 @@ CodecStatus Regime2AVariant3ACodec::decode_with_plan(const DecodePlan& plan,
     }
     if (erased_cnt == 0u || shard_bytes == 0u) return CodecStatus::Ok;
     if (mode == DecodeMode::RecoverDataOnly && erased_data_cnt == 0u) return CodecStatus::Ok;
-    if (workspace.capacity_bytes() < workspace_bytes(shard_bytes)) {
+    const size_t req_ws = workspace_bytes(shard_bytes);
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
     }
 
     if (erased_data_cnt == 0u && d.has_direct_encode()) {
@@ -3177,6 +3231,9 @@ CodecStatus Regime2AVariant3ACodec::decode(uint8_t* const* shards,
     const auto& d = *impl_;
     if (shards == nullptr || erased_mask == nullptr) return CodecStatus::InvalidArguments;
     if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
+    if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+        return CodecStatus::InvalidArguments;
+    }
 
     uint32_t erased_cnt = 0;
     uint32_t erased_data_cnt = 0;
@@ -3195,8 +3252,12 @@ CodecStatus Regime2AVariant3ACodec::decode(uint8_t* const* shards,
     if (erased_cnt > d.M) return CodecStatus::TooManyErasures;
     if (erased_cnt == 0u || shard_bytes == 0u) return CodecStatus::Ok;
     if (mode == DecodeMode::RecoverDataOnly && erased_data_cnt == 0u) return CodecStatus::Ok;
-    if (workspace.capacity_bytes() < workspace_bytes(shard_bytes)) {
+    const size_t req_ws = workspace_bytes(shard_bytes);
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
     }
 
     if (erased_data_cnt == 0u && d.has_direct_encode()) {

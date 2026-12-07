@@ -525,7 +525,7 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
 }
 
 size_t Regime0DirectGF256::workspace_bytes(size_t shard_bytes) const noexcept {
-    if (cfg_.M == 0u) return 0u;
+    if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
     CheckedWorkspaceLayout lay;
     (void)layout_direct_gf256_ws(lay, cfg_.K, cfg_.M, cfg_.chunk_bytes, shard_bytes);
     return lay.total_bytes();
@@ -552,9 +552,11 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
     }
     for (uint32_t j = 0; j < cfg_.K; ++j) {
         if (!data_shards[j]) return CodecStatus::InvalidArguments;
+        if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
     }
     for (uint32_t r = 0; r < cfg_.M; ++r) {
         if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+        if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
     }
 
     const size_t cb = cfg_.chunk_bytes;
@@ -605,10 +607,18 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
     if ((shard_bytes & 63u) != 0 || !shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
+    if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+        return CodecStatus::InvalidArguments;
+    }
     for (uint32_t i = 0; i < cfg_.N; ++i) {
         const bool need =
             (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < cfg_.K);
-        if (need && !shards[i]) return CodecStatus::InvalidArguments;
+        if (need) {
+            if (!shards[i]) return CodecStatus::InvalidArguments;
+            if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
     }
 
     uint32_t erased_count = 0;
@@ -630,9 +640,11 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
     }
 
     const size_t req_ws = workspace_bytes(shard_bytes);
-    if (req_ws == kWorkspaceOverflow ||
-        (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
     }
 
     CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
@@ -1011,13 +1023,14 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
             const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
             run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                 constexpr size_t kSub = 4096u;
-                for (size_t sub = 0u; sub < len; sub += kSub) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(kSub, len - sub);
                     if (sec.xor_cmp_or_reduce(d0 + off + sub, p_rec + off + sub, slen) != 0u) {
                         mismatch.store(1u, std::memory_order_relaxed);
                         return;
                     }
+                    sub += slen;
                 }
             });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1027,7 +1040,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
             constexpr size_t kSub = 4096u;
             alignas(64) uint8_t tmp[kSub];
             const uint8_t* bsrcs[kSourceBatch];
-            for (size_t sub = 0u; sub < len; sub += kSub) {
+            for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                 const size_t slen = std::min(kSub, len - sub);
                 const size_t cur = off + sub;
@@ -1042,6 +1055,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                     mismatch.store(1u, std::memory_order_relaxed);
                     return;
                 }
+                sub += slen;
             }
         });
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1056,7 +1070,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
             alignas(64) uint8_t tmp_p[kSub];
             alignas(64) uint8_t tmp_q[kSub];
             const uint8_t* bsrcs[kSourceBatch];
-            for (size_t sub = 0u; sub < len; sub += kSub) {
+            for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                 const size_t slen = std::min(kSub, len - sub);
                 const size_t cur = off + sub;
@@ -1073,6 +1087,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                     mismatch.store(1u, std::memory_order_relaxed);
                     return;
                 }
+                sub += slen;
             }
         });
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1089,7 +1104,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
             uint8_t* dsts[kMaxRows];
             for (uint32_t u = 0u; u < n_slots; ++u) dsts[u] = tmp + u * sub_bytes;
             const uint8_t* wsrcs[256];
-            for (size_t sub = 0u; sub < len; sub += sub_bytes) {
+            for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                 const size_t slen = std::min(sub_bytes, len - sub);
                 const size_t cur = off + sub;
@@ -1113,6 +1128,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                         }
                     }
                 }
+                sub += slen;
             }
         });
     out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1125,18 +1141,28 @@ CodecStatus Regime0DirectGF256::encode_slice_zero_null(const void* const* data_s
                                                        size_t slice_bytes,
                                                        CodecWorkspace& workspace,
                                                        PinnedThreadPool* pool) const {
-    if ((slice_bytes & 63u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out) {
+    size_t slice_end = 0u;
+    if ((slice_bytes & 63u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out ||
+        !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
+    for (uint32_t j = 0u; j < cfg_.K; ++j) {
+        if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
+            return CodecStatus::UnalignedBuffer;
+        }
+    }
     for (uint32_t r = 0u; r < cfg_.M; ++r) {
         if (!parity_out[r]) return CodecStatus::InvalidArguments;
+        if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
     }
 
     const size_t req_ws = workspace_bytes(slice_bytes);
-    if (req_ws == kWorkspaceOverflow ||
-        (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
     }
     CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
     const DirectGF256Scratch ws_s =
@@ -1274,7 +1300,7 @@ Regime0DirectGF65536::Regime0DirectGF65536(uint32_t N,
 }
 
 size_t Regime0DirectGF65536::workspace_bytes(size_t shard_bytes) const noexcept {
-    if (cfg_.M == 0u) return 0u;
+    if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
     CheckedWorkspaceLayout lay;
     (void)layout_direct_gf65536_ws(lay, cfg_.K, cfg_.M, cfg_.chunk_bytes, shard_bytes);
     return lay.total_bytes();
@@ -1304,9 +1330,11 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
     }
     for (uint32_t j = 0; j < cfg_.K; ++j) {
         if (!data_shards[j]) return CodecStatus::InvalidArguments;
+        if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
     }
     for (uint32_t r = 0; r < cfg_.M; ++r) {
         if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+        if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
     }
 
     const size_t cb = cfg_.chunk_bytes;
@@ -1344,10 +1372,18 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
     if ((shard_bytes & 63u) != 0 || !shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
+    if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+        return CodecStatus::InvalidArguments;
+    }
     for (uint32_t i = 0; i < cfg_.N; ++i) {
         const bool need =
             (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < cfg_.K);
-        if (need && !shards[i]) return CodecStatus::InvalidArguments;
+        if (need) {
+            if (!shards[i]) return CodecStatus::InvalidArguments;
+            if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
     }
 
     uint32_t erased_count = 0;
@@ -1369,9 +1405,11 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
     }
 
     const size_t req_ws = workspace_bytes(shard_bytes);
-    if (req_ws == kWorkspaceOverflow ||
-        (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
     }
 
     CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
@@ -1622,13 +1660,14 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
             const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
             run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                 constexpr size_t kSub = 4096u;
-                for (size_t sub = 0u; sub < len; sub += kSub) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(kSub, len - sub);
                     if (sec.xor_cmp_or_reduce(d0 + off + sub, p_rec + off + sub, slen) != 0u) {
                         mismatch.store(1u, std::memory_order_relaxed);
                         return;
                     }
+                    sub += slen;
                 }
             });
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1638,7 +1677,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
             constexpr size_t kSub = 4096u;
             alignas(64) uint8_t tmp[kSub];
             const uint8_t* bsrcs[kSourceBatch];
-            for (size_t sub = 0u; sub < len; sub += kSub) {
+            for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                 const size_t slen = std::min(kSub, len - sub);
                 const size_t cur = off + sub;
@@ -1653,6 +1692,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                     mismatch.store(1u, std::memory_order_relaxed);
                     return;
                 }
+                sub += slen;
             }
         });
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1670,7 +1710,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                 uint8_t* dst5[kMaxRows];
                 for (uint32_t u = 0u; u < kMaxRows; ++u) dst5[u] = tmp + u * kSub;
                 const uint8_t* wsrcs[kDirectGF16VerifyStackMaxK];
-                for (size_t sub = 0u; sub < len; sub += kSub) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(kSub, len - sub);
                     const size_t cur = off + sub;
@@ -1695,6 +1735,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                             }
                         }
                     }
+                    sub += slen;
                 }
             });
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -1714,7 +1755,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
     if (lay.overflow || !srcs_buf) return CodecStatus::WorkspaceTooSmall;
 
     constexpr size_t kBigTile = 8192u;
-    for (size_t base = 0u; base < shard_bytes; base += kBigTile) {
+    for (size_t base = 0u; base < shard_bytes; ) {
         if (mismatch.load(std::memory_order_acquire) != 0u) break;
         const size_t cur_len = std::min(kBigTile, shard_bytes - base);
         for (uint32_t j = 0u; j < cfg_.K; ++j) {
@@ -1743,6 +1784,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                     }
                 }
             });
+        base += cur_len;
     }
     out_match = (mismatch.load(std::memory_order_acquire) == 0u);
     return CodecStatus::Ok;
@@ -1754,18 +1796,28 @@ CodecStatus Regime0DirectGF65536::encode_slice_zero_null(const void* const* data
                                                          size_t slice_bytes,
                                                          CodecWorkspace& workspace,
                                                          PinnedThreadPool* pool) const {
-    if ((slice_bytes & 63u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out) {
+    size_t slice_end = 0u;
+    if ((slice_bytes & 63u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out ||
+        !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
+    for (uint32_t j = 0u; j < cfg_.K; ++j) {
+        if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
+            return CodecStatus::UnalignedBuffer;
+        }
+    }
     for (uint32_t r = 0u; r < cfg_.M; ++r) {
         if (!parity_out[r]) return CodecStatus::InvalidArguments;
+        if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
     }
 
     const size_t req_ws = workspace_bytes(slice_bytes);
-    if (req_ws == kWorkspaceOverflow ||
-        (req_ws > 0u && (!workspace.data() || workspace.capacity_bytes() < req_ws))) {
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+        return CodecStatus::UnalignedBuffer;
     }
     CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
     const DirectGF65536Scratch ws_s =

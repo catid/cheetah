@@ -2821,8 +2821,12 @@ struct Regime2BTowerLCH::Impl {
                                TileFn&& tile_fn) const {
         const size_t meta = metadata_scratch_bytes();
         const size_t min_sb = slab_bytes_for_tile(64u);
-        if (workspace.data() == nullptr || workspace.capacity_bytes() < meta + min_sb) {
+        if (workspace.capacity_bytes() < meta + min_sb) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr ||
+            (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
         }
         const size_t req = required_workspace_bytes(shard_bytes);
         const size_t effective_cap =
@@ -3386,19 +3390,20 @@ struct Regime2BTowerLCH::Impl {
             auto run_r = [&](size_t off, size_t len) noexcept {
                 if (K == 1u) {
                     const uint8_t* d0 = data_ptrs.get(0u);
-                    for (size_t sub = 0u; sub < len; sub += kSub) {
+                    for (size_t sub = 0u; sub < len; ) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t slen = std::min(kSub, len - sub);
                         if (sec.xor_cmp_or_reduce(d0 + off + sub, p_rec + off + sub, slen) != 0u) {
                             mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
+                        sub += slen;
                     }
                     return;
                 }
                 alignas(64) uint8_t tmp[kSub];
                 const uint8_t* bsrcs[32];
-                for (size_t sub = 0u; sub < len; sub += kSub) {
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(kSub, len - sub);
                     const size_t cur = off + sub;
@@ -3411,6 +3416,7 @@ struct Regime2BTowerLCH::Impl {
                         mismatch.store(1u, std::memory_order_relaxed);
                         return;
                     }
+                    sub += slen;
                 }
             };
             if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
@@ -3452,7 +3458,7 @@ struct Regime2BTowerLCH::Impl {
             constexpr size_t kTmp = 4096u;
             alignas(64) uint8_t tmp_a[kTmp];
             alignas(64) uint8_t tmp_b[kTmp];
-            for (size_t sub = 0u; sub < len; sub += kTmp) {
+            for (size_t sub = 0u; sub < len; ) {
                 const size_t slen = std::min(kTmp, len - sub);
                 const uint8_t* src_cur = slab_row + sub;
                 if (has_gl8_conj) {
@@ -3469,10 +3475,11 @@ struct Regime2BTowerLCH::Impl {
                     mismatch.store(1u, std::memory_order_relaxed);
                     return;
                 }
+                sub += slen;
             }
         };
 
-        for (size_t base = 0u; base < shard_bytes; base += v_tile_cap) {
+        for (size_t base = 0u; base < shard_bytes; ) {
             if (mismatch.load(std::memory_order_acquire) != 0u) break;
             const size_t cur_slice = std::min(v_tile_cap, shard_bytes - base);
             CodecStatus st = CodecStatus::Ok;
@@ -3714,6 +3721,7 @@ struct Regime2BTowerLCH::Impl {
                 out_match = false;
                 return st;
             }
+            base += cur_slice;
         }
 
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -4785,9 +4793,12 @@ struct Regime2BTowerLCH::Impl {
 
         // Preserve strict workspace contract check across all non-R1 profiles.
         const size_t meta_bytes = metadata_scratch_bytes();
-        if (workspace.data() == nullptr ||
-            workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr ||
+            (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
         }
 
         // 1-Loss Pure-XOR Fastpath (valid whenever zero punctured coordinates exist — incl.
@@ -4841,9 +4852,12 @@ struct Regime2BTowerLCH::Impl {
                                  PinnedThreadPool* pool,
                                  DecodeMode mode) const {
         const size_t meta_bytes = metadata_scratch_bytes();
-        if (workspace.data() == nullptr ||
-            workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr ||
+            (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
         }
         const uint32_t T = block;
         const uint32_t num_blocks = n_par / T;
@@ -4967,9 +4981,12 @@ struct Regime2BTowerLCH::Impl {
                                 PinnedThreadPool* pool,
                                 DecodeMode mode) const {
         const size_t meta_bytes = metadata_scratch_bytes();
-        if (workspace.data() == nullptr ||
-            workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr ||
+            (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
         }
         const uint32_t P = block;
         const uint32_t num_blocks = n_par / P;
@@ -5092,9 +5109,12 @@ struct Regime2BTowerLCH::Impl {
                                    PinnedThreadPool* pool,
                                    DecodeMode mode) const {
         const size_t meta_bytes = metadata_scratch_bytes();
-        if (workspace.data() == nullptr ||
-            workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
             return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr ||
+            (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
         }
 
         uint8_t* cur = workspace.data();
@@ -5194,19 +5214,29 @@ Regime2BTowerLCH::DecodePlanHandle& Regime2BTowerLCH::DecodePlanHandle::operator
 
 namespace {
 
-CHEETAH_NOINLINE_NOVEC bool r2b_validate_decode_ptrs(
+CHEETAH_NOINLINE_NOVEC CodecStatus r2b_validate_decode_ptrs(
     uint8_t* const* shards,
     const uint8_t* erased_mask,
     uint32_t N,
     uint32_t K,
+    size_t shard_bytes,
     DecodeMode mode) noexcept {
-    if (!shards || !erased_mask) return false;
+    if (!shards || !erased_mask) return CodecStatus::InvalidArguments;
+    if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
+        return CodecStatus::InvalidArguments;
+    }
     for (uint32_t i = 0; i < N; ++i) {
         const bool needed =
             (erased_mask[i] == 0u) || (mode == DecodeMode::RecoverAllErased) || (i < K);
-        if (needed && !shards[i]) return false;
+        if (needed) {
+            if (!shards[i]) return CodecStatus::InvalidArguments;
+            if (shard_bytes > 0u &&
+                (reinterpret_cast<uintptr_t>(shards[i]) & size_t{63u}) != 0u) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
     }
-    return true;
+    return CodecStatus::Ok;
 }
 
 CHEETAH_NOINLINE_NOVEC bool r2b_mask_matches(
@@ -5297,9 +5327,15 @@ CodecStatus Regime2BTowerLCH::encode(const uint8_t* const* data_shards,
     if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
     for (uint32_t j = 0; j < cfg_.K; ++j) {
         if (!data_shards[j]) return CodecStatus::InvalidArguments;
+        if ((reinterpret_cast<uintptr_t>(data_shards[j]) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
+        }
     }
     for (uint32_t r = 0; r < cfg_.M; ++r) {
         if (!parity_shards[r]) return CodecStatus::InvalidArguments;
+        if ((reinterpret_cast<uintptr_t>(parity_shards[r]) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
+        }
     }
     return impl_->encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
 }
@@ -5313,8 +5349,10 @@ CodecStatus Regime2BTowerLCH::decode(uint8_t* const* shards,
     if ((shard_bytes & 63u) != 0 || !shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
-    if (!r2b_validate_decode_ptrs(shards, erased_mask, cfg_.N, cfg_.K, mode)) {
-        return CodecStatus::InvalidArguments;
+    const CodecStatus ptr_st =
+        r2b_validate_decode_ptrs(shards, erased_mask, cfg_.N, cfg_.K, shard_bytes, mode);
+    if (ptr_st != CodecStatus::Ok) {
+        return ptr_st;
     }
     return impl_->decode_internal(shards, erased_mask, shard_bytes, workspace, pool, mode);
 }
@@ -5409,13 +5447,24 @@ CodecStatus Regime2BTowerLCH::encode_slice_zero_null(const void* const* data_sha
                                                      size_t slice_bytes,
                                                      CodecWorkspace& workspace,
                                                      PinnedThreadPool* pool) const {
-    if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u) {
+    size_t slice_end = 0u;
+    if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+        !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
     if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
+    for (uint32_t j = 0u; j < cfg_.K; ++j) {
+        if (data_shards[j] != nullptr &&
+            (reinterpret_cast<uintptr_t>(data_shards[j]) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
+        }
+    }
     for (uint32_t r = 0u; r < cfg_.M; ++r) {
         if (!parity_out[r]) return CodecStatus::InvalidArguments;
+        if ((reinterpret_cast<uintptr_t>(parity_out[r]) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
+        }
     }
     return impl_->encode_internal(R2bPtrSlice{nullptr, data_shards, 0u}, byte_offset, parity_out,
                                   nullptr, slice_bytes, workspace, pool);
@@ -5808,8 +5857,10 @@ CodecStatus Regime2BTowerLCH::decode_with_plan(const DecodePlanHandle& plan,
     if ((shard_bytes & 63u) != 0 || !shards || !erased_mask || !plan.impl) {
         return CodecStatus::InvalidArguments;
     }
-    if (!r2b_validate_decode_ptrs(shards, erased_mask, cfg_.N, cfg_.K, mode)) {
-        return CodecStatus::InvalidArguments;
+    const CodecStatus ptr_st =
+        r2b_validate_decode_ptrs(shards, erased_mask, cfg_.N, cfg_.K, shard_bytes, mode);
+    if (ptr_st != CodecStatus::Ok) {
+        return ptr_st;
     }
     const auto& p = *plan.impl;
     if (p.owner != impl_.get() || p.expected_erased.size() != cfg_.N ||
@@ -5825,9 +5876,12 @@ CodecStatus Regime2BTowerLCH::decode_with_plan(const DecodePlanHandle& plan,
         return impl_->exec_raid5_decode(shards, p.raid5_target, shard_bytes, pool);
     }
     const size_t meta_bytes = impl_->metadata_scratch_bytes();
-    if (workspace.data() == nullptr ||
-        workspace.capacity_bytes() < meta_bytes + impl_->slab_bytes_for_tile(64u)) {
+    if (workspace.capacity_bytes() < meta_bytes + impl_->slab_bytes_for_tile(64u)) {
         return CodecStatus::WorkspaceTooSmall;
+    }
+    if (workspace.data() == nullptr ||
+        (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+        return CodecStatus::UnalignedBuffer;
     }
     if (p.use_single_xor) {
         return impl_->exec_raid5_decode(shards, p.raid5_target, shard_bytes, pool);

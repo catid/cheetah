@@ -56,13 +56,17 @@
       - Every shard pointer and the workspace pointer must be aligned to
         CHEETAH_ALIGNMENT (64) bytes. Use cheetah_alloc_aligned() /
         cheetah_free_aligned() or std::aligned_alloc / posix_memalign.
-      - Non-overlap contract: within any encode/decode call, all writable output
-        shard buffers (recovery_data on encode; recovered_original and, under
-        CHEETAH_DECODE_ALL, recovered_recovery for erased slots on decode) must
-        be mutually non-overlapping and must not overlap any readable surviving
-        input shard, pointer array, or `workspace`. Across concurrent calls on a
-        shared const CheetahPlan*, each call must use a disjoint `workspace` and
-        disjoint writable output buffers.
+      - Non-overlap contract: within any Cheetah call (encode, decode, verify,
+        locate, or correct), all writable byte ranges — including writable output
+        or in-place repaired shard buffers, `workspace`, `out_report`, and
+        `out_report->error_indices` — must be mutually non-overlapping and must
+        not overlap the `CheetahPlan`, any caller pointer array, or any readable
+        input shard buffer (including read-only parity shards under
+        CHEETAH_CORRECT_DATA_ONLY). Read-only input shards may share backing
+        storage (e.g., zero-page deduplication in encode/decode/verify/locate or
+        unmodified intact shards in correct). Across concurrent calls on a shared
+        const CheetahPlan*, each call must use a disjoint `workspace`, report, and
+        writable output buffers.
 */
 
 #include <stddef.h>
@@ -151,11 +155,12 @@ typedef enum CheetahCpuIsa {
 
 /* Output report for cheetah_plan_locate() and cheetah_plan_correct().
    Caller must initialize `struct_size = sizeof(CheetahErrorReport)` (24 B on ILP32, 32 B on LP64),
-   `max_locations`, and `error_indices` (required non-NULL iff `max_locations > 0`). */
+   `max_locations`, and `error_indices` (required non-NULL when `max_locations > 0`; ignored and
+   may be NULL or non-NULL when `max_locations == 0`). */
 typedef struct CheetahErrorReport {
     uint32_t  struct_size;    /* IN:  must equal sizeof(CheetahErrorReport). */
     uint32_t  max_locations;  /* IN:  capacity of error_indices[]; may be 0 (error_indices ignored). */
-    uint32_t* error_indices;  /* IN/OUT: buffer of >= max_locations uint32_t (non-NULL iff max_locations > 0).
+    uint32_t* error_indices;  /* IN/OUT: buffer of >= max_locations uint32_t (required non-NULL when max_locations > 0; ignored when 0).
                                          On CHEETAH_SUCCESS, receives min(num_errors, max_locations) sorted ascending
                                          indices in [0, K+R): [0..K-1] original, [K..K+R-1] recovery. */
     uint32_t  num_errors;     /* OUT: total unknown corrupted shard count found (full count even when truncated). */
@@ -370,7 +375,8 @@ CHEETAH_EXPORT size_t cheetah_plan_verify_workspace_bytes(const CheetahPlan* pla
     Fast fused intact-stripe parity verification (zero external R * tile syndrome buffer,
     zero hot-path heap allocations, 100% supported across ALL engines including FAFFT*).
     All original_data[0..K-1] and recovery_data[0..R-1] entries must be non-NULL and
-    64-byte aligned.
+    64-byte aligned, and `workspace` (when non-NULL / non-empty) must be disjoint from
+    all input shard buffers, pointer arrays, and the plan.
     Returns:
       - CHEETAH_SUCCESS        iff every computed parity byte matches recovery_data[]
       - CHEETAH_DATA_CORRUPTED iff any parity mismatch is detected (with early tile exit)
@@ -401,7 +407,8 @@ CHEETAH_EXPORT size_t cheetah_plan_correct_workspace_bytes(const CheetahPlan* pl
     Explicit FAFFT / FAFFT_DIRECT / FAFFT_DEG4 return CHEETAH_UNSUPPORTED.
     Detects up to e corrupted unknown shards alongside s NULL erasures whenever
     2*e + s <= recovery_count (bounded-distance RS decoding).
-    Never mutates any input shard buffer.
+    Never mutates any input shard buffer; `workspace`, `out_report`, and `error_indices`
+    must be mutually disjoint and disjoint from all input shards, pointer arrays, and the plan.
 */
 CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                                                  size_t buffer_bytes,
@@ -430,9 +437,10 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                       `error_indices[]` is untouched.
     Atomicity: if CHEETAH_UNCORRECTABLE or any error is returned, ZERO bytes of any
     caller shard or recovered_* buffer are modified.
-    Disjointness: all writable shard buffers, recovered_* buffers, pointer arrays,
-    out_report, error_indices, and workspace must be mutually non-overlapping, and input
-    buffers / pointer arrays must remain stable for the duration of the call.
+    Disjointness: all writable shard buffers, recovered_* buffers, out_report,
+    error_indices, and workspace must be mutually non-overlapping and disjoint from
+    every readable shard buffer (including read-only parity under DATA_ONLY), pointer
+    array, and plan; inputs must remain stable for the duration of the call.
 */
 CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,
                                                   size_t buffer_bytes,
