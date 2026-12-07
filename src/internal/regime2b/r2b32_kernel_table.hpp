@@ -201,6 +201,22 @@ struct R2B32LocatorOps {
                         size_t stride,
                         const uint8_t* tw7,
                         bool forward) noexcept;
+    void (*gather_strided)(uint8_t* __restrict dst,
+                           const uint8_t* __restrict src,
+                           uint32_t num_runs,
+                           size_t run_bytes,
+                           size_t run_stride) noexcept;
+    void (*scatter_strided)(uint8_t* __restrict dst,
+                            const uint8_t* __restrict src,
+                            uint32_t num_runs,
+                            size_t run_bytes,
+                            size_t run_stride,
+                            bool nt_store) noexcept;
+    void (*scatter_xor_strided)(uint8_t* __restrict acc,
+                                const uint8_t* __restrict src,
+                                uint32_t num_runs,
+                                size_t run_bytes,
+                                size_t run_stride) noexcept;
 };
 
 struct R2B32KernelTable {

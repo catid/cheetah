@@ -2401,6 +2401,9 @@ constexpr R2B32LocatorOps kR2B32LocatorOpsGfni = {
     &gfni_tower32_r2_rows_lin,
     &gfni_tower16_r4_rows,
     &gfni_sub_r8_rows,
+    &r2b_gfni::gather_strided_avx2,
+    &r2b_gfni::scatter_strided_avx2,
+    &r2b_gfni::scatter_xor_strided_avx2,
 };
 
 constexpr R2B32KernelTable kR2B32GfniTable = {

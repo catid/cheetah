@@ -879,6 +879,177 @@ CHEETAH_NOINLINE void store_mem_nt_avx2(uint8_t* __restrict dst,
     }
 }
 
+namespace {
+
+template <bool DoNt>
+static CHEETAH_NOINLINE void scatter_strided_avx2_impl(uint8_t* __restrict dst,
+                                                       const uint8_t* __restrict src,
+                                                       uint32_t num_runs,
+                                                       size_t run_bytes,
+                                                       size_t run_stride) noexcept {
+    constexpr uint32_t kPfDist = 6u;
+    if constexpr (!DoNt) {
+        const uint32_t prime = (num_runs < kPfDist) ? num_runs : kPfDist;
+        for (uint32_t p = 0u; p < prime; ++p) {
+            const uint8_t* pfp = dst + static_cast<size_t>(p) * run_stride;
+            for (size_t off = 0u; off < run_bytes; off += 64u) {
+                _mm_prefetch(reinterpret_cast<const char*>(pfp + off), _MM_HINT_T0);
+            }
+        }
+    }
+    for (uint32_t m = 0u; m < num_runs; ++m) {
+        if constexpr (!DoNt) {
+            if (m + kPfDist < num_runs) {
+                const uint8_t* pfp = dst + static_cast<size_t>(m + kPfDist) * run_stride;
+                for (size_t off = 0u; off < run_bytes; off += 64u) {
+                    _mm_prefetch(reinterpret_cast<const char*>(pfp + off), _MM_HINT_T0);
+                }
+            }
+        }
+        uint8_t* dp = dst + static_cast<size_t>(m) * run_stride;
+        const uint8_t* sp = src + static_cast<size_t>(m) * run_bytes;
+        size_t pos = 0u;
+        for (; pos + 128u <= run_bytes; pos += 128u) {
+            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+            const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos + 32u));
+            const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos + 64u));
+            const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos + 96u));
+            if constexpr (DoNt) {
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + pos), v0);
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + pos + 32u), v1);
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + pos + 64u), v2);
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + pos + 96u), v3);
+            } else {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), v0);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos + 32u), v1);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos + 64u), v2);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos + 96u), v3);
+            }
+        }
+        for (; pos + 32u <= run_bytes; pos += 32u) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+            if constexpr (DoNt) {
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(dp + pos), v);
+            } else {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), v);
+            }
+        }
+        if constexpr (!DoNt) {
+            for (; pos < run_bytes; ++pos) {
+                dp[pos] = sp[pos];
+            }
+        }
+    }
+}
+
+}  // namespace
+
+CHEETAH_NOINLINE void gather_strided_avx2(uint8_t* __restrict dst,
+                                          const uint8_t* __restrict src,
+                                          uint32_t num_runs,
+                                          size_t run_bytes,
+                                          size_t run_stride) noexcept {
+    constexpr uint32_t kPfDist = 6u;
+    const uint32_t prime = (num_runs < kPfDist) ? num_runs : kPfDist;
+    for (uint32_t p = 0u; p < prime; ++p) {
+        const uint8_t* pfp = src + static_cast<size_t>(p) * run_stride;
+        for (size_t off = 0u; off < run_bytes; off += 64u) {
+            _mm_prefetch(reinterpret_cast<const char*>(pfp + off), _MM_HINT_T0);
+        }
+    }
+    for (uint32_t m = 0u; m < num_runs; ++m) {
+        if (m + kPfDist < num_runs) {
+            const uint8_t* pfp = src + static_cast<size_t>(m + kPfDist) * run_stride;
+            for (size_t off = 0u; off < run_bytes; off += 64u) {
+                _mm_prefetch(reinterpret_cast<const char*>(pfp + off), _MM_HINT_T0);
+            }
+        }
+        uint8_t* dp = dst + static_cast<size_t>(m) * run_bytes;
+        const uint8_t* sp = src + static_cast<size_t>(m) * run_stride;
+        size_t pos = 0u;
+        for (; pos + 128u <= run_bytes; pos += 128u) {
+            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+            const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos + 32u));
+            const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos + 64u));
+            const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos + 96u));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), v0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos + 32u), v1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos + 64u), v2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos + 96u), v3);
+        }
+        for (; pos + 32u <= run_bytes; pos += 32u) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + pos));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + pos), v);
+        }
+        for (; pos < run_bytes; ++pos) {
+            dp[pos] = sp[pos];
+        }
+    }
+}
+
+CHEETAH_NOINLINE void scatter_strided_avx2(uint8_t* __restrict dst,
+                                           const uint8_t* __restrict src,
+                                           uint32_t num_runs,
+                                           size_t run_bytes,
+                                           size_t run_stride,
+                                           bool nt_store) noexcept {
+    const bool do_nt = nt_store &&
+                       ((reinterpret_cast<uintptr_t>(dst) & 31u) == 0u) &&
+                       ((run_bytes & 31u) == 0u) &&
+                       ((run_stride & 31u) == 0u);
+    if (do_nt) {
+        scatter_strided_avx2_impl<true>(dst, src, num_runs, run_bytes, run_stride);
+    } else {
+        scatter_strided_avx2_impl<false>(dst, src, num_runs, run_bytes, run_stride);
+    }
+}
+
+CHEETAH_NOINLINE void scatter_xor_strided_avx2(uint8_t* __restrict acc,
+                                               const uint8_t* __restrict src,
+                                               uint32_t num_runs,
+                                               size_t run_bytes,
+                                               size_t run_stride) noexcept {
+    constexpr uint32_t kPfDist = 6u;
+    const uint32_t prime = (num_runs < kPfDist) ? num_runs : kPfDist;
+    for (uint32_t p = 0u; p < prime; ++p) {
+        const uint8_t* pfp = acc + static_cast<size_t>(p) * run_stride;
+        for (size_t off = 0u; off < run_bytes; off += 64u) {
+            _mm_prefetch(reinterpret_cast<const char*>(pfp + off), _MM_HINT_T0);
+        }
+    }
+    for (uint32_t m = 0u; m < num_runs; ++m) {
+        if (m + kPfDist < num_runs) {
+            const uint8_t* pfp = acc + static_cast<size_t>(m + kPfDist) * run_stride;
+            for (size_t off = 0u; off < run_bytes; off += 64u) {
+                _mm_prefetch(reinterpret_cast<const char*>(pfp + off), _MM_HINT_T0);
+            }
+        }
+        uint8_t* ap = acc + static_cast<size_t>(m) * run_stride;
+        const uint8_t* sp = src + static_cast<size_t>(m) * run_bytes;
+        size_t pos = 0u;
+        for (; pos + 128u <= run_bytes; pos += 128u) {
+            auto* dp = reinterpret_cast<__m256i*>(ap + pos);
+            const auto* qp = reinterpret_cast<const __m256i*>(sp + pos);
+            const __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256(dp), _mm256_loadu_si256(qp));
+            const __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256(dp + 1), _mm256_loadu_si256(qp + 1));
+            const __m256i d2 = _mm256_xor_si256(_mm256_loadu_si256(dp + 2), _mm256_loadu_si256(qp + 2));
+            const __m256i d3 = _mm256_xor_si256(_mm256_loadu_si256(dp + 3), _mm256_loadu_si256(qp + 3));
+            _mm256_storeu_si256(dp, d0);
+            _mm256_storeu_si256(dp + 1, d1);
+            _mm256_storeu_si256(dp + 2, d2);
+            _mm256_storeu_si256(dp + 3, d3);
+        }
+        for (; pos + 32u <= run_bytes; pos += 32u) {
+            auto* dp = reinterpret_cast<__m256i*>(ap + pos);
+            const auto* qp = reinterpret_cast<const __m256i*>(sp + pos);
+            _mm256_storeu_si256(dp, _mm256_xor_si256(_mm256_loadu_si256(dp), _mm256_loadu_si256(qp)));
+        }
+        for (; pos < run_bytes; ++pos) {
+            ap[pos] ^= sp[pos];
+        }
+    }
+}
+
 CHEETAH_NOINLINE void copy_deinterleave_64B(uint8_t* __restrict dst_planar,
                                                      const uint8_t* __restrict src_interleaved,
                                                      size_t bytes) noexcept {

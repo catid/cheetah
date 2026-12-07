@@ -113,6 +113,22 @@ void copy_mem_avx2(uint8_t* __restrict dst,
 void store_mem_nt_avx2(uint8_t* __restrict dst,
                        const uint8_t* __restrict src,
                        size_t bytes) noexcept;
+void gather_strided_avx2(uint8_t* __restrict dst,
+                         const uint8_t* __restrict src,
+                         uint32_t num_runs,
+                         size_t run_bytes,
+                         size_t run_stride) noexcept;
+void scatter_strided_avx2(uint8_t* __restrict dst,
+                          const uint8_t* __restrict src,
+                          uint32_t num_runs,
+                          size_t run_bytes,
+                          size_t run_stride,
+                          bool nt_store) noexcept;
+void scatter_xor_strided_avx2(uint8_t* __restrict acc,
+                              const uint8_t* __restrict src,
+                              uint32_t num_runs,
+                              size_t run_bytes,
+                              size_t run_stride) noexcept;
 void copy_deinterleave_64B(uint8_t* __restrict dst_planar,
                            const uint8_t* __restrict src_interleaved,
                            size_t bytes) noexcept;

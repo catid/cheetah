@@ -6122,6 +6122,278 @@ void test_portable_radix4_and_pmull_p8_algebra() {
     std::printf("[PASS] Portable Radix-4 batching, cross-ISA golden wire/Shard-EC, workspace cap, & AArch64 PMULL.P8 0x11B suite\n");
 }
 
+void test_philch32_l2_staging() {
+    // 1. Strict workspace monotonicity for workspace_bytes(S) & verify_workspace_bytes(S)
+    //    across PhiLCH32 HighRate, LowRate, Mini-LCH Spillover, and 16.7M shapes at 1T..64T,
+    //    plus verification that 2T & 4T (ineligible for >=2 cooperative top passes) add +0 B!
+    {
+        struct MonotoneShape { uint32_t K; uint32_t R; bool big_bp; };
+        const MonotoneShape shapes[] = {
+            {98304u,    32768u,   false},  // 131K HighRate
+            {786432u,   262144u,  false},  // 1M HighRate
+            {524288u,   524288u,  false},  // 1M 50/50 HighRate
+            {3145728u,  1048576u, true},   // 4M HighRate (eff_cap=4M)
+            {1048576u,  3145728u, true},   // 4M LowRate
+            {2097152u,  2097152u, true},   // 4M 50/50 HighRate
+            {2796202u,  1398102u, true},   // 4M HighRate Mini-LCH Spillover (T=2^21, spillover_d=699050)
+            {12582912u, 4194304u, true},   // 16.7M HighRate
+        };
+        const size_t sizes[] = {64u, 128u, 192u, 256u, 384u, 512u, 1024u, 4096u, 65536u};
+        for (const auto& sh : shapes) {
+            size_t ws_1t_128 = 0u;
+            for (uint32_t nt : {1u, 2u, 3u, 4u, 8u, 16u, 64u}) {
+                CheetahOptions opts = cheetah_options_default();
+                opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+                opts.num_threads = nt;
+                CheetahPlan* plan = nullptr;
+                CHECK(cheetah_plan_create(sh.K, sh.R, 4096u, &opts, &plan) == CHEETAH_SUCCESS);
+                size_t prev_ws = 0u;
+                size_t prev_vws = 0u;
+                for (size_t s : sizes) {
+                    const size_t ws = cheetah_plan_workspace_bytes(plan, s);
+                    const size_t vws = cheetah_plan_verify_workspace_bytes(plan, s);
+                    CHECK(ws > 0u);
+                    CHECK(vws > 0u);
+                    CHECK(ws >= prev_ws);
+                    CHECK(vws >= prev_vws);
+                    if (s == 128u) {
+                        if (nt == 1u) ws_1t_128 = ws;
+                        else if (sh.big_bp) { const uint32_t eff_nt = cheetah_plan_num_threads(plan); if (eff_nt == 2u || eff_nt == 4u) CHECK(ws == ws_1t_128); }
+                    }
+                    prev_ws = ws;
+                    prev_vws = vws;
+                }
+                cheetah_plan_destroy(plan);
+            }
+        }
+    }
+
+    // 2. Unconditional low-RAM PhiLCH32 Mini-LCH Spillover (128,000 + 3,000, S = 192 = 128B+64B tail)
+    //    across 1T, 2T, 3T, 4T, 8T (runs even under ASan/UBSan/TSan and memory-constrained CI!).
+    {
+        const uint32_t K = 128000u;
+        const uint32_t R = 3000u;
+        const size_t S = 192u;
+        cheetah::AlignedBuffer orig_slab(static_cast<size_t>(K) * S);
+        cheetah::AlignedBuffer ref_rec(static_cast<size_t>(R) * S);
+        cheetah::AlignedBuffer cur_rec(static_cast<size_t>(R) * S);
+        for (uint32_t i = 0u; i < K; ++i) {
+            uint8_t* p = orig_slab.data() + static_cast<size_t>(i) * S;
+            const uint32_t v = i * 2654435761u ^ 0xA1B2C3D4u;
+            std::memset(p, static_cast<int>(v & 0xFFu), S);
+            p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+            p[128] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            p[S - 1u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+        }
+        std::vector<const void*> op(K);
+        std::vector<void*> rp_ref(R), rp_cur(R);
+        for (uint32_t i = 0u; i < K; ++i) op[i] = orig_slab.data() + static_cast<size_t>(i) * S;
+        for (uint32_t r = 0u; r < R; ++r) {
+            rp_ref[r] = ref_rec.data() + static_cast<size_t>(r) * S;
+            rp_cur[r] = cur_rec.data() + static_cast<size_t>(r) * S;
+        }
+        bool have_ref = false;
+        for (uint32_t nt : {1u, 2u, 3u, 4u, 8u}) {
+            CheetahOptions opts = cheetah_options_default();
+            opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+            opts.num_threads = nt;
+            CheetahPlan* plan = nullptr;
+            CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+            const size_t wsb = cheetah_plan_workspace_bytes(plan, S);
+            const size_t vwsb = cheetah_plan_verify_workspace_bytes(plan, S);
+            cheetah::AlignedBuffer ws(std::max(wsb, vwsb));
+            void** dst_rp = have_ref ? rp_cur.data() : rp_ref.data();
+            {
+                ScopedZeroAllocCheck guard("philch32_spillover_192_encode");
+                CHECK(cheetah_plan_encode(plan, S, op.data(), dst_rp, ws.data(), wsb) == CHEETAH_SUCCESS);
+            }
+            if (have_ref) {
+                CHECK(std::memcmp(ref_rec.data(), cur_rec.data(), ref_rec.size()) == 0);
+            } else {
+                have_ref = true;
+            }
+            std::vector<const void*> crp(R);
+            for (uint32_t r = 0u; r < R; ++r) crp[r] = rp_ref[r];
+            {
+                ScopedZeroAllocCheck guard("philch32_spillover_192_verify");
+                CHECK(cheetah_plan_verify(plan, S, op.data(), crp.data(), ws.data(), vwsb) == CHEETAH_SUCCESS);
+            }
+            if (nt == 8u) {
+                const uint32_t ld[6] = {0u, 1u, 4095u, 65535u, 127000u, 127999u};
+                const uint32_t lp[3] = {0u, 1500u, 2999u};
+                cheetah::AlignedBuffer od(6u * S), op_out(3u * S);
+                std::vector<const void*> dop = op, drp = crp;
+                std::vector<void*> out_d(K, nullptr), out_p(R, nullptr);
+                for (uint32_t i = 0u; i < 6u; ++i) { dop[ld[i]] = nullptr; out_d[ld[i]] = od.data() + i * S; }
+                for (uint32_t i = 0u; i < 3u; ++i) { drp[lp[i]] = nullptr; out_p[lp[i]] = op_out.data() + i * S; }
+                {
+                    ScopedZeroAllocCheck guard("philch32_spillover_192_decode_all");
+                    CHECK(cheetah_plan_decode_ex(plan, S, dop.data(), drp.data(),
+                                                 out_d.data(), out_p.data(), CHEETAH_DECODE_ALL,
+                                                 ws.data(), wsb) == CHEETAH_SUCCESS);
+                }
+                for (uint32_t i = 0u; i < 6u; ++i) CHECK(std::memcmp(op[ld[i]], out_d[ld[i]], S) == 0);
+                for (uint32_t i = 0u; i < 3u; ++i) CHECK(std::memcmp(crp[lp[i]], out_p[lp[i]], S) == 0);
+            }
+            cheetah_plan_destroy(plan);
+        }
+    }
+
+    // 3. RAM-guarded live cooperative L2-staged PhiLCH32 4M (3,145,728 + 1,048,576, slab = 128 MiB):
+    //    Bit-exact parity between 1T non-staged DFS reference and 64T staged path across
+    //    S = 64 (64B tail) & S = 192 (128B full packet + 64B tail), ScopedZeroAllocCheck,
+    //    burst decode, mixed random DECODE_ALL, verify, and cross-ISA parity!
+    const uint64_t avail_ram = detect_available_ram_bytes();
+    const bool run_4m_live = !test_under_tsan() && !test_under_sanitizer() &&
+                             avail_ram >= (4ULL * 1024ULL * 1024ULL * 1024ULL);
+    if (run_4m_live) {
+        const uint32_t K = 3145728u;
+        const uint32_t R = 1048576u;
+        const auto avail = probe_available_isas();
+        for (size_t S : {size_t{64u}, size_t{192u}}) {
+            cheetah::AlignedBuffer orig_slab(static_cast<size_t>(K) * S);
+            cheetah::AlignedBuffer ref_rec(static_cast<size_t>(R) * S);
+            cheetah::AlignedBuffer cur_rec(static_cast<size_t>(R) * S);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = orig_slab.data() + static_cast<size_t>(i) * S;
+                const uint32_t v = i * 2654435761u ^ 0x5A3C9611u;
+                std::memset(p, static_cast<int>(v & 0xFFu), S);
+                p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+                if (S > 128u) p[128] = static_cast<uint8_t>((v >> 12u) & 0xFFu);
+                p[S - 1u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            }
+            std::vector<const void*> op(K);
+            std::vector<void*> rp_ref(R), rp_cur(R);
+            for (uint32_t i = 0u; i < K; ++i) op[i] = orig_slab.data() + static_cast<size_t>(i) * S;
+            for (uint32_t r = 0u; r < R; ++r) {
+                rp_ref[r] = ref_rec.data() + static_cast<size_t>(r) * S;
+                rp_cur[r] = cur_rec.data() + static_cast<size_t>(r) * S;
+            }
+
+            // Reference: 1T non-staged DFS
+            {
+                CheetahOptions opts = cheetah_options_default();
+                opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+                opts.num_threads = 1u;
+                CheetahPlan* plan = nullptr;
+                CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+                const size_t wsb = cheetah_plan_workspace_bytes(plan, S);
+                cheetah::AlignedBuffer ws(wsb);
+                CHECK(cheetah_plan_encode(plan, S, op.data(), rp_ref.data(), ws.data(), wsb) == CHEETAH_SUCCESS);
+                cheetah_plan_destroy(plan);
+            }
+
+            // Cooperative L2-staged 64T across primary ISA + portable AVX2
+            std::vector<CheetahCpuIsa> test_isas = {avail[0]};
+            if (S == 192u) {
+                for (CheetahCpuIsa isa : avail) {
+                    if (isa == CHEETAH_ISA_AVX2 && isa != avail[0]) {
+                        test_isas.push_back(isa);
+                        break;
+                    }
+                }
+            }
+            for (CheetahCpuIsa isa : test_isas) {
+                CheetahOptions opts = cheetah_options_default();
+                opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+                opts.cpu_isa = isa;
+                opts.num_threads = 64u;
+                CheetahPlan* plan = nullptr;
+                CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+                const size_t wsb = cheetah_plan_workspace_bytes(plan, S);
+                const size_t vwsb = cheetah_plan_verify_workspace_bytes(plan, S);
+                cheetah::AlignedBuffer ws(std::max(wsb, vwsb));
+
+                // Short workspace rejection (encode + verify public advertised checks)
+                CHECK(cheetah_plan_encode(plan, S, op.data(), rp_cur.data(), ws.data(), wsb - 1u) ==
+                      CHEETAH_WORKSPACE_TOO_SMALL);
+                std::vector<const void*> crp_ref(R);
+                for (uint32_t r = 0u; r < R; ++r) crp_ref[r] = rp_ref[r];
+                CHECK(cheetah_plan_verify(plan, S, op.data(), crp_ref.data(), ws.data(), vwsb - 1u) ==
+                      CHEETAH_WORKSPACE_TOO_SMALL);
+
+                // Bit-exact staged encode with 0 hot-path heap allocs!
+                std::memset(cur_rec.data(), 0xA5, cur_rec.size());
+                {
+                    ScopedZeroAllocCheck guard("philch32_4m_staged_encode");
+                    CHECK(cheetah_plan_encode(plan, S, op.data(), rp_cur.data(), ws.data(), wsb) == CHEETAH_SUCCESS);
+                }
+                CHECK(std::memcmp(ref_rec.data(), cur_rec.data(), ref_rec.size()) == 0);
+
+                // Staged verify (clean + 1-bit corruption)
+                std::vector<const void*> crp(R);
+                for (uint32_t r = 0u; r < R; ++r) crp[r] = rp_cur[r];
+                {
+                    ScopedZeroAllocCheck guard("philch32_4m_staged_verify");
+                    CHECK(cheetah_plan_verify(plan, S, op.data(), crp.data(), ws.data(), vwsb) == CHEETAH_SUCCESS);
+                }
+                cur_rec.data()[0] ^= 0x01u;
+                CHECK(cheetah_plan_verify(plan, S, op.data(), crp.data(), ws.data(), vwsb) ==
+                      CHEETAH_DATA_CORRUPTED);
+                cur_rec.data()[0] ^= 0x01u;
+
+                // Staged burst decode (entire Block 1 [0..R) erased -> hits from_ptrs + to_ptrs staged path!)
+                if (isa == avail[0]) {
+                    cheetah::AlignedBuffer burst_out(static_cast<size_t>(R) * S);
+                    std::memset(burst_out.data(), 0x5A, burst_out.size());
+                    std::vector<const void*> dec_orig = op;
+                    std::vector<void*> out_orig(K, nullptr);
+                    for (uint32_t i = 0u; i < R; ++i) {
+                        dec_orig[i] = nullptr;
+                        out_orig[i] = burst_out.data() + static_cast<size_t>(i) * S;
+                    }
+                    {
+                        ScopedZeroAllocCheck guard("philch32_4m_staged_burst_decode");
+                        CHECK(cheetah_plan_decode_ex(plan, S, dec_orig.data(), crp.data(),
+                                                     out_orig.data(), nullptr, CHEETAH_DECODE_DATA_ONLY,
+                                                     ws.data(), wsb) == CHEETAH_SUCCESS);
+                    }
+                    CHECK(std::memcmp(orig_slab.data(), burst_out.data(), burst_out.size()) == 0);
+
+                    // Mixed data+parity DECODE_ALL (hits Alg 5 staged fft_slab / ifft_slab / fft_slab_from_src!)
+                    if (S == 192u) {
+                        const uint32_t e_d = 32u;
+                        const uint32_t e_p = 8u;
+                        cheetah::AlignedBuffer md_out(static_cast<size_t>(e_d) * S);
+                        cheetah::AlignedBuffer mp_out(static_cast<size_t>(e_p) * S);
+                        std::vector<const void*> m_orig = op;
+                        std::vector<const void*> m_rec = crp;
+                        std::vector<void*> mo(K, nullptr), mr(R, nullptr);
+                        for (uint32_t i = 0u; i < e_d; ++i) {
+                            const uint32_t idx = i * 97123u;
+                            m_orig[idx] = nullptr;
+                            mo[idx] = md_out.data() + static_cast<size_t>(i) * S;
+                        }
+                        for (uint32_t i = 0u; i < e_p; ++i) {
+                            const uint32_t idx = i * 131071u;
+                            m_rec[idx] = nullptr;
+                            mr[idx] = mp_out.data() + static_cast<size_t>(i) * S;
+                        }
+                        {
+                            ScopedZeroAllocCheck guard("philch32_4m_staged_mixed_decode_all");
+                            CHECK(cheetah_plan_decode_ex(plan, S, m_orig.data(), m_rec.data(),
+                                                         mo.data(), mr.data(), CHEETAH_DECODE_ALL,
+                                                         ws.data(), wsb) == CHEETAH_SUCCESS);
+                        }
+                        for (uint32_t i = 0u; i < e_d; ++i) {
+                            const uint32_t idx = i * 97123u;
+                            CHECK(std::memcmp(op[idx], mo[idx], S) == 0);
+                        }
+                        for (uint32_t i = 0u; i < e_p; ++i) {
+                            const uint32_t idx = i * 131071u;
+                            CHECK(std::memcmp(crp[idx], mr[idx], S) == 0);
+                        }
+                    }
+                }
+                cheetah_plan_destroy(plan);
+            }
+        }
+    }
+
+    std::printf("[PASS] PhiLCH32 Multi-Stage Strided L2 Staging (monotone WS, Mini-LCH S=192, 4M live=%s)\n",
+                run_4m_live ? "ran" : "skipped-ram-or-sanitizer");
+}
+
 }  // namespace
 
 int main() {
@@ -6141,6 +6413,7 @@ int main() {
     test_adversarial_api_misuse();
     test_shard_ec_solver_v2();
     test_portable_radix4_and_pmull_p8_algebra();
+    test_philch32_l2_staging();
 
     std::printf("ALL CHEETAH TESTS PASSED (%d checks)!\n", g_checks.load());
     return 0;
