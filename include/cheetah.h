@@ -438,8 +438,20 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                       are NEVER touched. On CHEETAH_NEED_MORE_DATA or CHEETAH_UNCORRECTABLE,
                       `num_errors = 0, num_erasures = s, flags_out = 0` is written and
                       `error_indices[]` is untouched.
-    Atomicity: if CHEETAH_UNCORRECTABLE or any error is returned, ZERO bytes of any
-    caller shard or recovered_* buffer are modified.
+      - Unread destination slots: entries of `recovered_original[]` / `recovered_recovery[]`
+                      are read ONLY when `!(correct_flags & CHEETAH_CORRECT_LOCATE_ONLY)`,
+                      `s <= recovery_count`, and the corresponding shard is erased (and
+                      `(correct_flags & CHEETAH_CORRECT_ALL)` for parity). When
+                      `s > recovery_count` (including `recovery_count == 0` with erased
+                      originals), under `CHEETAH_CORRECT_LOCATE_ONLY`, or at surviving shard
+                      indices, destination entries are intentionally never dereferenced (they
+                      may be NULL, uninitialized, or unmapped); runtime overlap checks on
+                      `s > recovery_count` therefore guard `plan`, `workspace`, surviving
+                      shards, and any supplied active `recovered_*` pointer arrays themselves
+                      without dereferencing unread destination entries.
+    Atomicity: if CHEETAH_UNCORRECTABLE or any error is returned, ZERO bytes are written to
+    any caller shard or recovered_* buffer (provided the Disjointness contract below holds so
+    `out_report` does not alias caller buffers on CHEETAH_NEED_MORE_DATA / UNCORRECTABLE).
     Disjointness: all writable shard buffers, recovered_* buffers, out_report,
     error_indices, and workspace must be mutually non-overlapping and disjoint from
     every readable shard buffer (including read-only parity under DATA_ONLY), pointer

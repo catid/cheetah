@@ -126,6 +126,52 @@ inline bool extract_range_view(const R& r,
     }
     return true;
 }
+
+inline bool cpp_span_valid(const void* p, size_t n) noexcept {
+    if (n == 0u) return true;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+    return base <= std::numeric_limits<uintptr_t>::max() - n;
+}
+
+inline bool cpp_spans_overlap(const void* a, size_t an, const void* b, size_t bn) noexcept {
+    if (an == 0u || bn == 0u) return false;
+    const uintptr_t ab = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bb = reinterpret_cast<uintptr_t>(b);
+    return ab < bb + bn && bb < ab + an;
+}
+
+// Check whether a valid `out_report` or `out_report->error_indices` overlaps a caller
+// pointer-array backing span [arr_ptr, arr_ptr + arr_bytes) WITHOUT dereferencing any
+// element of `arr_ptr` (preserves 0-alloc and PROT_NONE unread-entry behavior on s > R).
+inline bool report_overlaps_caller_array(const CheetahErrorReport* out_report,
+                                         const void* arr_ptr,
+                                         size_t arr_bytes) noexcept {
+    if (out_report == nullptr || arr_ptr == nullptr || arr_bytes == 0u) return false;
+    if (!cpp_span_valid(out_report, sizeof(CheetahErrorReport)) ||
+        out_report->struct_size != static_cast<uint32_t>(sizeof(CheetahErrorReport))) {
+        return false;
+    }
+    if (!cpp_span_valid(arr_ptr, arr_bytes)) {
+        return true;
+    }
+    if (cpp_spans_overlap(out_report, sizeof(CheetahErrorReport), arr_ptr, arr_bytes)) {
+        return true;
+    }
+    if (out_report->max_locations > 0u && out_report->error_indices != nullptr) {
+        const size_t max_loc = static_cast<size_t>(out_report->max_locations);
+        if (max_loc > std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
+            return false;
+        }
+        const size_t idx_bytes = max_loc * sizeof(uint32_t);
+        if (!cpp_span_valid(out_report->error_indices, idx_bytes)) {
+            return false;
+        }
+        if (cpp_spans_overlap(out_report->error_indices, idx_bytes, arr_ptr, arr_bytes)) {
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace detail
 
 using Result = CheetahResult;
@@ -865,6 +911,18 @@ public:
             orig_sz != K || rec_sz != R) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+        if (out_report != nullptr && is_valid_buffer_size_cpp(buffer_bytes)) {
+            const bool staged_overlap =
+                (!detail::kIsDirectConstVoidRange<OrigRange> &&
+                 detail::report_overlaps_caller_array(
+                     out_report, orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>))) ||
+                (!detail::kIsDirectConstVoidRange<RecRange> && R > 0u &&
+                 detail::report_overlaps_caller_array(
+                     out_report, rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>)));
+            if (staged_overlap && !should_defer_report_array_overlap(orig_raw, K, rec_raw, R)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
         const size_t need_const =
             (detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K) +
             (detail::kIsDirectConstVoidRange<RecRange> ? 0u : R);
@@ -930,6 +988,32 @@ public:
         if constexpr (!kOutOrigIsNull) {
             if (!detail::extract_range_view(recovered_original, out_orig_raw, out_orig_sz) ||
                 (out_orig_sz != 0u && out_orig_sz != K)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+
+        // Guard caller backing pointer tables against `out_report` / `error_indices` WITHOUT
+        // dereferencing any destination element (covers s > R, R == 0, and staged typed ranges).
+        if (out_report != nullptr) {
+            bool arr_overlap = false;
+            if constexpr (!kOutOrigIsNull) {
+                if (out_orig_sz == K &&
+                    detail::report_overlaps_caller_array(
+                        out_report, out_orig_raw, out_orig_sz * sizeof(OutOrigPtrT))) {
+                    arr_overlap = true;
+                }
+            }
+            if (!arr_overlap && !detail::kIsDirectMutVoidRange<OrigRange> &&
+                detail::report_overlaps_caller_array(
+                    out_report, orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>))) {
+                arr_overlap = true;
+            }
+            if (!arr_overlap && !detail::kIsDirectConstVoidRange<RecRange> && R > 0u &&
+                detail::report_overlaps_caller_array(
+                    out_report, rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>))) {
+                arr_overlap = true;
+            }
+            if (arr_overlap && !should_defer_report_array_overlap(orig_raw, K, rec_raw, R)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
         }
@@ -1060,6 +1144,41 @@ public:
         const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
         const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
 
+        // Guard caller backing pointer tables against `out_report` / `error_indices` WITHOUT
+        // dereferencing any destination element (covers s > R, R == 0, and staged typed ranges).
+        if (out_report != nullptr) {
+            bool arr_overlap = false;
+            if (!locate_only) {
+                if constexpr (!kOutOrigIsNull) {
+                    if (out_orig_sz == K &&
+                        detail::report_overlaps_caller_array(
+                            out_report, out_orig_raw, out_orig_sz * sizeof(OutOrigPtrT))) {
+                        arr_overlap = true;
+                    }
+                }
+                if constexpr (!kOutRecIsNull) {
+                    if (!arr_overlap && correct_all && out_rec_sz == R && R > 0u &&
+                        detail::report_overlaps_caller_array(
+                            out_report, out_rec_raw, out_rec_sz * sizeof(OutRecPtrT))) {
+                        arr_overlap = true;
+                    }
+                }
+            }
+            if (!arr_overlap && !detail::kIsDirectMutVoidRange<OrigRange> &&
+                detail::report_overlaps_caller_array(
+                    out_report, orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>))) {
+                arr_overlap = true;
+            }
+            if (!arr_overlap && !detail::kIsDirectMutVoidRange<RecRange> && R > 0u &&
+                detail::report_overlaps_caller_array(
+                    out_report, rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>))) {
+                arr_overlap = true;
+            }
+            if (arr_overlap && !should_defer_report_array_overlap(orig_raw, K, rec_raw, R)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+
         size_t s_D = 0u;
         size_t s_P = 0u;
         const bool may_need_out_orig = !locate_only && (out_orig_sz == K);
@@ -1156,6 +1275,37 @@ public:
     }
 
 private:
+    template <typename OrigPtrT, typename RecPtrT>
+    bool should_defer_report_array_overlap(const OrigPtrT* orig_raw,
+                                           size_t K,
+                                           const RecPtrT* rec_raw,
+                                           size_t R) const noexcept {
+        const Engine eng = engine();
+        if (eng == CHEETAH_ENGINE_FAFFT ||
+            eng == CHEETAH_ENGINE_FAFFT_DIRECT ||
+            eng == CHEETAH_ENGINE_FAFFT_DEG4) {
+            return true;
+        }
+        size_t s_D = 0u;
+        for (size_t i = 0u; i < K; ++i) {
+            if (orig_raw[i] == nullptr) {
+                ++s_D;
+            } else if ((reinterpret_cast<uintptr_t>(orig_raw[i]) & uintptr_t{63u}) != 0u) {
+                return true;
+            }
+        }
+        if (R == 0u) {
+            return (s_D == 0u);
+        }
+        for (size_t r = 0u; r < R; ++r) {
+            if (rec_raw[r] != nullptr &&
+                (reinterpret_cast<uintptr_t>(rec_raw[r]) & uintptr_t{63u}) != 0u) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static constexpr bool is_valid_buffer_size_cpp(size_t buffer_bytes) noexcept {
         return buffer_bytes > 0u &&
                buffer_bytes <= (std::numeric_limits<size_t>::max() / size_t{4u}) &&

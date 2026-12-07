@@ -1446,11 +1446,15 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
                 return CHEETAH_SUCCESS;
             }
         }
+        if ((!workspace && workspace_bytes > 0u) ||
+            (workspace != nullptr &&
+             (!is_aligned64(workspace) || !span_valid(workspace, workspace_bytes)))) {
+            return CHEETAH_SUCCESS;
+        }
         if (spans_overlap(plan_span, rep_span) || spans_overlap(plan_span, idx_span)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         if (workspace != nullptr && workspace_bytes > 0u &&
-            is_aligned64(workspace) && span_valid(workspace, workspace_bytes) &&
             spans_overlap(plan_span, make_span(workspace, workspace_bytes))) {
             return CHEETAH_INVALID_ARGUMENT;
         }
@@ -1492,14 +1496,18 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
         }
     }
 
-    // Reject out_report / error_indices overlapping `plan` BEFORE `s > R` can write a report.
-    if (spans_overlap(plan_span, rep_span) || spans_overlap(plan_span, idx_span)) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
+    // When s > R, execute_plan_correct writes ONLY `out_report` (never shards/workspace/indices).
+    // Guard `plan` against `out_report` / `error_indices` BEFORE `write_report_failure`.
     if (s_D + s_P > R) {
+        if (spans_overlap(plan_span, rep_span) || spans_overlap(plan_span, idx_span)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
         return CHEETAH_SUCCESS;
     }
 
+    // When s <= R, execute_plan_correct writes ZERO bytes until ALL Step-6 destination checks
+    // and Step-7 workspace checks pass. Validate Step-6 destinations first so BAD_ALIGNMENT
+    // on erased destinations always takes precedence over plan-overlap diagnostics.
     const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
     const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
     if (!locate_only) {
@@ -1531,34 +1539,49 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
                 }
             }
         }
-        // Reject ANY writable shard (in-place repair or erased destination) overlapping `plan`.
+    }
+
+    bool any_plan_overlap =
+        spans_overlap(plan_span, rep_span) || spans_overlap(plan_span, idx_span);
+    if (!any_plan_overlap && workspace != nullptr && workspace_bytes > 0u &&
+        is_aligned64(workspace) && span_valid(workspace, workspace_bytes) &&
+        spans_overlap(plan_span, make_span(workspace, workspace_bytes))) {
+        any_plan_overlap = true;
+    }
+    if (!any_plan_overlap && !locate_only) {
         for (uint32_t j = 0u; j < K; ++j) {
             const void* p = original_data[j] ? original_data[j] : recovered_original[j];
             if (spans_overlap(plan_span, make_span(p, buffer_bytes))) {
-                return CHEETAH_INVALID_ARGUMENT;
+                any_plan_overlap = true;
+                break;
             }
         }
-        if (correct_all) {
+        if (!any_plan_overlap && correct_all) {
             for (uint32_t r = 0u; r < R; ++r) {
                 const void* p = recovery_data[r] ? recovery_data[r] : recovered_recovery[r];
                 if (spans_overlap(plan_span, make_span(p, buffer_bytes))) {
-                    return CHEETAH_INVALID_ARGUMENT;
+                    any_plan_overlap = true;
+                    break;
                 }
             }
         }
     }
-
-    if (workspace != nullptr && workspace_bytes > 0u &&
-        is_aligned64(workspace) && span_valid(workspace, workspace_bytes) &&
-        spans_overlap(plan_span, make_span(workspace, workspace_bytes))) {
-        size_t req_ws = 0u;
-        if (fafft::shard_ec::layout_correct_workspace(plan->codec.get(), K, R, buffer_bytes,
-                                                      req_ws) &&
-            workspace_bytes >= req_ws) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
+    if (!any_plan_overlap) {
+        return CHEETAH_SUCCESS;
     }
-    return CHEETAH_SUCCESS;
+
+    // Cold path: a writable range overlaps `plan`. Preserve Step-7 workspace precedence
+    // (INVALID_SIZE / NULL / BAD_ALIGNMENT / WORKSPACE_TOO_SMALL) before returning INVALID_ARGUMENT
+    // (execute_plan_correct rejects those before writing a single byte!).
+    size_t req_ws = 0u;
+    if (!fafft::shard_ec::layout_correct_workspace(plan->codec.get(), K, R, buffer_bytes,
+                                                   req_ws) ||
+        !workspace || !is_aligned64(workspace) ||
+        !span_valid(workspace, workspace_bytes) ||
+        workspace_bytes < req_ws) {
+        return CHEETAH_SUCCESS;
+    }
+    return CHEETAH_INVALID_ARGUMENT;
 }
 
 }  // namespace

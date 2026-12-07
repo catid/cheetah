@@ -5268,6 +5268,200 @@ void test_adversarial_api_misuse() {
             }
             CHECK(handled_without_terminate);
         }
+
+        // 3h. Astra R3 (#602/#605):
+        //     (1) C++20 range Codec::correct on s > R (both R > 0 and R == 0, DATA_ONLY & CORRECT_ALL):
+        //         out_report / error_indices overlapping supplied recovered_* backing pointer tables -> INVALID_ARGUMENT
+        //         (0 mutations, 0 allocs), while disjoint PROT_NONE destination tables stay completely unread -> NEED_MORE_DATA!
+        //     (2) Mixed-invalid precedence in cheetah_plan_correct: BAD_ALIGNMENT on erased dest & WORKSPACE_TOO_SMALL
+        //         MUST beat plan-overlap INVALID_ARGUMENT (and valid alignment/ws still rejects plan-overlap cleanly!).
+        {
+            union alignas(64) OutTableRepOverlap {
+                CheetahErrorReport rep;
+                uint32_t idx[32];
+                uint8_t* ptrs[16];
+            };
+            OutTableRepOverlap ov{};
+            std::vector<uint8_t*> mo_er(K), mr_er(R);
+            std::vector<const uint8_t*> cr_er(R);
+            for (uint32_t i = 0u; i < K; ++i) mo_er[i] = (i < 5u) ? nullptr : (orig_s.data() + i * S);  // s = 5 > R = 4
+            for (uint32_t r = 0u; r < R; ++r) { mr_er[r] = rec_s.data() + r * S; cr_er[r] = mr_er[r]; }
+            std::vector<uint8_t*> od_ok(K), op_ok(R);
+            for (uint32_t i = 0u; i < K; ++i) od_ok[i] = out_d.data() + i * S;
+            for (uint32_t r = 0u; r < R; ++r) op_ok[r] = out_p.data() + r * S;
+            std::span<uint8_t*> ov_k(ov.ptrs, K);
+            std::span<uint8_t*> ov_r(ov.ptrs, R);
+            uint32_t s_idx[4] = {kRepSentIdx, kRepSentIdx, kRepSentIdx, kRepSentIdx};
+
+            // R > 0 (10+4, s = 5 > 4): report & error_indices vs recovered_original / recovered_recovery tables
+            ov.rep = make_rep(s_idx, 4u);
+            {
+                ScopedZeroAllocCheck guard("sr_cpp_data_only_rep_ov_out_d_tbl");
+                CHECK(c.correct(S, mo_er, cr_er, ov_k, &ov.rep, cws) == CHEETAH_INVALID_ARGUMENT);
+            }
+            verify_rep_untouched(ov.rep, s_idx, 4u);
+
+            for (int i = 0; i < 4; ++i) ov.idx[i] = kRepSentIdx;
+            rep = make_rep(ov.idx, 4u);
+            {
+                ScopedZeroAllocCheck guard("sr_cpp_data_only_idx_ov_out_d_tbl");
+                CHECK(c.correct(S, mo_er, cr_er, ov_k, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
+            }
+            verify_rep_untouched(rep, ov.idx, 4u);
+
+            ov.rep = make_rep(s_idx, 4u);
+            {
+                ScopedZeroAllocCheck guard("sr_cpp_all_rep_ov_out_d_tbl");
+                CHECK(c.correct(S, mo_er, mr_er, ov_k, op_ok, CHEETAH_CORRECT_ALL, &ov.rep, cws) ==
+                      CHEETAH_INVALID_ARGUMENT);
+            }
+            verify_rep_untouched(ov.rep, s_idx, 4u);
+
+            ov.rep = make_rep(s_idx, 4u);
+            {
+                ScopedZeroAllocCheck guard("sr_cpp_all_rep_ov_out_p_tbl");
+                CHECK(c.correct(S, mo_er, mr_er, od_ok, ov_r, CHEETAH_CORRECT_ALL, &ov.rep, cws) ==
+                      CHEETAH_INVALID_ARGUMENT);
+            }
+            verify_rep_untouched(ov.rep, s_idx, 4u);
+
+            for (int i = 0; i < 4; ++i) ov.idx[i] = kRepSentIdx;
+            rep = make_rep(ov.idx, 4u);
+            {
+                ScopedZeroAllocCheck guard("sr_cpp_all_idx_ov_out_p_tbl");
+                CHECK(c.correct(S, mo_er, mr_er, od_ok, ov_r, CHEETAH_CORRECT_ALL, &rep, cws) ==
+                      CHEETAH_INVALID_ARGUMENT);
+            }
+            verify_rep_untouched(rep, ov.idx, 4u);
+
+            // R == 0 (10+0, s = 1 > 0): report & error_indices vs recovered_original backing pointer table
+            {
+                cheetah::Workspace ws0 = codec_r0.make_workspace(S);
+                std::vector<uint8_t*> mo0(K);
+                for (uint32_t i = 0u; i < K; ++i) mo0[i] = (i == 0u) ? nullptr : (orig_s.data() + i * S);
+                std::span<const uint8_t*> empty_cr{};
+                std::span<uint8_t*> empty_mr{};
+                ov.rep = make_rep(s_idx, 4u);
+                CHECK(codec_r0.correct(S, mo0, empty_cr, ov_k, &ov.rep, ws0) == CHEETAH_INVALID_ARGUMENT);
+                verify_rep_untouched(ov.rep, s_idx, 4u);
+
+                for (int i = 0; i < 4; ++i) ov.idx[i] = kRepSentIdx;
+                rep = make_rep(ov.idx, 4u);
+                CHECK(codec_r0.correct(S, mo0, empty_cr, ov_k, &rep, ws0) == CHEETAH_INVALID_ARGUMENT);
+                verify_rep_untouched(rep, ov.idx, 4u);
+
+                ov.rep = make_rep(s_idx, 4u);
+                CHECK(codec_r0.correct(S, mo0, empty_mr, ov_k, empty_mr, CHEETAH_CORRECT_ALL, &ov.rep, ws0) ==
+                      CHEETAH_INVALID_ARGUMENT);
+                verify_rep_untouched(ov.rep, s_idx, 4u);
+
+                // Disjoint PROT_NONE destination pointer tables on s > R MUST NEVER be read (-> NEED_MORE_DATA)!
+#if defined(__unix__) || defined(__APPLE__)
+                const long ps_raw = ::sysconf(_SC_PAGESIZE);
+                const size_t ps = (ps_raw > 0) ? static_cast<size_t>(ps_raw) : size_t{4096u};
+                void* pnone_d = ::mmap(nullptr, ps, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                void* pnone_p = ::mmap(nullptr, ps, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                CHECK(pnone_d != MAP_FAILED && pnone_p != MAP_FAILED);
+                std::span<uint8_t*> sp_none_d(static_cast<uint8_t**>(pnone_d), K);
+                std::span<uint8_t*> sp_none_p(static_cast<uint8_t**>(pnone_p), R);
+
+                rep = make_rep(s_idx, 4u);
+                {
+                    ScopedZeroAllocCheck guard("sr_cpp_disjoint_prot_none_data_only");
+                    CHECK(c.correct(S, mo_er, cr_er, sp_none_d, &rep, cws) == CHEETAH_NEED_MORE_DATA);
+                }
+                CHECK(rep.num_errors == 0u && rep.num_erasures == 5u && rep.flags_out == 0u);
+                CHECK(s_idx[0] == kRepSentIdx);
+
+                rep = make_rep(s_idx, 4u);
+                {
+                    ScopedZeroAllocCheck guard("sr_cpp_disjoint_prot_none_all");
+                    CHECK(c.correct(S, mo_er, mr_er, sp_none_d, sp_none_p, CHEETAH_CORRECT_ALL, &rep, cws) ==
+                          CHEETAH_NEED_MORE_DATA);
+                }
+                CHECK(rep.num_errors == 0u && rep.num_erasures == 5u && rep.flags_out == 0u);
+                CHECK(s_idx[0] == kRepSentIdx);
+
+                rep = make_rep(s_idx, 4u);
+                CHECK(codec_r0.correct(S, mo0, empty_cr, sp_none_d, &rep, ws0) == CHEETAH_NEED_MORE_DATA);
+                CHECK(rep.num_errors == 0u && rep.num_erasures == 1u && rep.flags_out == 0u);
+                CHECK(s_idx[0] == kRepSentIdx);
+
+                ::munmap(pnone_d, ps);
+                ::munmap(pnone_p, ps);
+#endif
+            }
+
+            // (2) Mixed-invalid precedence in cheetah_plan_correct:
+            //     (a) BAD_ALIGNMENT on erased destination beats plan-overlapping error_indices;
+            //     (b) WORKSPACE_TOO_SMALL beats plan-overlapping writable shard;
+            //     (c) With valid alignment & workspace, both plan-overlap cases return INVALID_ARGUMENT cleanly!
+            {
+                const CheetahPlan* plan_p = c.handle();
+                const size_t cor_wsb = c.correct_workspace_bytes(S);
+                CHECK(plan_p != nullptr && cor_wsb > 0u);
+                void* mo1[10];
+                void* mr1[4];
+                void* od_mis[10];
+                void* od_ok_raw[10];
+                for (uint32_t i = 0u; i < K; ++i) {
+                    mo1[i] = (i == 0u) ? nullptr : static_cast<void*>(orig_s.data() + i * S);
+                    od_mis[i] = static_cast<void*>(out_d.data() + i * S);
+                    od_ok_raw[i] = static_cast<void*>(out_d.data() + i * S);
+                }
+                for (uint32_t r = 0u; r < R; ++r) mr1[r] = static_cast<void*>(rec_s.data() + r * S);
+                od_mis[0] = static_cast<void*>(out_d.data() + 1u);  // 1B misaligned erased destination
+
+                uint32_t* plan_idx = reinterpret_cast<uint32_t*>(const_cast<CheetahPlan*>(plan_p));
+                CheetahErrorReport plan_rep = make_rep(plan_idx, 4u);
+                CHECK(cheetah_plan_correct(plan_p, S, mo1, mr1, od_mis, nullptr, CHEETAH_CORRECT_DATA_ONLY,
+                                           &plan_rep, cws.data(), cor_wsb) == CHEETAH_BAD_ALIGNMENT);
+                CHECK(plan_rep.num_errors == kRepSentErr && plan_rep.num_erasures == kRepSentEra &&
+                      plan_rep.flags_out == kRepSentFlg);
+
+                // With aligned erased destination, plan-overlapping error_indices -> INVALID_ARGUMENT!
+                CHECK(cheetah_plan_correct(plan_p, S, mo1, mr1, od_ok_raw, nullptr, CHEETAH_CORRECT_DATA_ONLY,
+                                           &plan_rep, cws.data(), cor_wsb) == CHEETAH_INVALID_ARGUMENT);
+                CHECK(plan_rep.num_errors == kRepSentErr && plan_rep.num_erasures == kRepSentEra &&
+                      plan_rep.flags_out == kRepSentFlg);
+
+                // 64B-aligned span overlapping CheetahPlan as writable erased destination or surviving shard:
+                // short workspace (cor_wsb - 1) MUST return WORKSPACE_TOO_SMALL before plan-overlap INVALID_ARGUMENT!
+                const uintptr_t plan_addr = reinterpret_cast<uintptr_t>(plan_p);
+                void* plan_aligned_shard = reinterpret_cast<void*>(plan_addr & ~uintptr_t{63u});
+                void* od_plan[10];
+                void* mo_plan[10];
+                for (uint32_t i = 0u; i < K; ++i) {
+                    od_plan[i] = od_ok_raw[i];
+                    mo_plan[i] = static_cast<void*>(orig_s.data() + i * S);
+                }
+                od_plan[0] = plan_aligned_shard;
+                mo_plan[0] = plan_aligned_shard;
+
+                rep = make_rep(s_idx, 4u);
+                CHECK(cheetah_plan_correct(plan_p, S, mo1, mr1, od_plan, nullptr, CHEETAH_CORRECT_DATA_ONLY,
+                                           &rep, cws.data(), cor_wsb - 1u) == CHEETAH_WORKSPACE_TOO_SMALL);
+                verify_rep_untouched(rep, s_idx, 4u);
+
+                rep = make_rep(s_idx, 4u);
+                CHECK(cheetah_plan_correct(plan_p, S, mo1, mr1, od_plan, nullptr, CHEETAH_CORRECT_DATA_ONLY,
+                                           &rep, cws.data(), cor_wsb) == CHEETAH_INVALID_ARGUMENT);
+                verify_rep_untouched(rep, s_idx, 4u);
+
+                rep = make_rep(s_idx, 4u);
+                CHECK(cheetah_plan_correct(plan_p, S, mo_plan, mr1, od_ok_raw, nullptr, CHEETAH_CORRECT_DATA_ONLY,
+                                           &rep, cws.data(), cor_wsb - 1u) == CHEETAH_WORKSPACE_TOO_SMALL);
+                verify_rep_untouched(rep, s_idx, 4u);
+
+                rep = make_rep(s_idx, 4u);
+                CHECK(cheetah_plan_correct(plan_p, S, mo_plan, mr1, od_ok_raw, nullptr, CHEETAH_CORRECT_DATA_ONLY,
+                                           &rep, cws.data(), cor_wsb) == CHEETAH_INVALID_ARGUMENT);
+                verify_rep_untouched(rep, s_idx, 4u);
+
+                // Plan itself remains 100% intact and functional after all hostile overlap attempts!
+                CHECK(c.verify(S, full_co, full_cr, vws) == CHEETAH_SUCCESS);
+            }
+        }
     }
 
     std::printf("[PASS] Adversarial API-misuse red-team suite (overlap/alias/wraparound, W>256 0-alloc, dedup, R=0/0B-WS, C++20 factories/arrays/exceptions)\n");

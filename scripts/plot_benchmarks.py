@@ -134,7 +134,7 @@ CODEC_STYLE: Dict[str, Dict[str, Any]] = {
     "isal_gfni": {
         "label": "Intel ISA-L v2.31 (AVX2+GFNI, N<=256)",
         "short": "ISA-L (AVX2+GFNI)",
-        "color": "#1B9E77",      # Deep teal
+        "color": "#9333EA",      # High-contrast vivid purple
         "marker": "*",
         "ls": "-.",
         "lw": 1.9,
@@ -143,7 +143,7 @@ CODEC_STYLE: Dict[str, Dict[str, Any]] = {
     "isal_avx2": {
         "label": "Intel ISA-L v2.31 (AVX2, N<=256)",
         "short": "ISA-L (AVX2)",
-        "color": "#8DA0CB",      # Muted periwinkle
+        "color": "#C084FC",      # Light lavender (ISA-L purple family)
         "marker": "h",
         "ls": ":",
         "lw": 1.6,

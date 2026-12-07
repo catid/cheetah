@@ -7135,11 +7135,13 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             }
         }
         if (s_D0 > 0u) {
+            // Unread-destination rule (cheetah.h): on R == 0 with erasures, recovered_original[]
+            // entries are never dereferenced; guard the supplied pointer array span itself.
             if (out_report != nullptr && !locate_only && recovered_original != nullptr) {
                 overlap::ByteSpan tmp_out_orig{};
-                if (overlap::ptr_array_span(recovered_original, K, tmp_out_orig) &&
-                    (overlap::spans_overlap(meta.rep, tmp_out_orig) ||
-                     overlap::spans_overlap(meta.idx, tmp_out_orig))) {
+                if (!overlap::ptr_array_span(recovered_original, K, tmp_out_orig) ||
+                    overlap::spans_overlap(meta.rep, tmp_out_orig) ||
+                    overlap::spans_overlap(meta.idx, tmp_out_orig)) {
                     return CHEETAH_INVALID_ARGUMENT;
                 }
             }
@@ -7212,19 +7214,21 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                 }
             }
             if (!locate_only) {
+                // Unread-destination rule (cheetah.h): on s > R, destination entries are never
+                // dereferenced; guard any supplied active recovery pointer array spans themselves.
                 if (s_D > 0u && recovered_original != nullptr) {
                     overlap::ByteSpan tmp_out_orig{};
-                    if (overlap::ptr_array_span(recovered_original, K, tmp_out_orig) &&
-                        (overlap::spans_overlap(meta.rep, tmp_out_orig) ||
-                         overlap::spans_overlap(meta.idx, tmp_out_orig))) {
+                    if (!overlap::ptr_array_span(recovered_original, K, tmp_out_orig) ||
+                        overlap::spans_overlap(meta.rep, tmp_out_orig) ||
+                        overlap::spans_overlap(meta.idx, tmp_out_orig)) {
                         return CHEETAH_INVALID_ARGUMENT;
                     }
                 }
                 if (correct_all && recovered_recovery != nullptr) {
                     overlap::ByteSpan tmp_out_rec{};
-                    if (overlap::ptr_array_span(recovered_recovery, R, tmp_out_rec) &&
-                        (overlap::spans_overlap(meta.rep, tmp_out_rec) ||
-                         overlap::spans_overlap(meta.idx, tmp_out_rec))) {
+                    if (!overlap::ptr_array_span(recovered_recovery, R, tmp_out_rec) ||
+                        overlap::spans_overlap(meta.rep, tmp_out_rec) ||
+                        overlap::spans_overlap(meta.idx, tmp_out_rec)) {
                         return CHEETAH_INVALID_ARGUMENT;
                     }
                 }
