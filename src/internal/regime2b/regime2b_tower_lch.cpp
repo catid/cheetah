@@ -1373,7 +1373,8 @@ struct Regime2BTowerLCH::Impl {
     }
 
     // Dynamic DRAM-threshold NT activation: activate streaming NT egress when explicitly requested
-    // OR when the full stripe (N * shard_bytes) reaches/exceeds active CCD L3 capacity (zero warm-L3 regression).
+    // OR when the full stripe (N * shard_bytes) strictly exceeds active CCD L3 capacity
+    // (keeps exact-L3 stripes like 3072+1024 @ 64 KiB = 256 MiB warm in L3).
     inline bool effective_nt_for(size_t shard_bytes, PinnedThreadPool* pool) const noexcept {
         if (use_nt_stores) return true;
         if (shard_bytes < 256u || N == 0u) return false;
@@ -1386,8 +1387,7 @@ struct Regime2BTowerLCH::Impl {
             return false;
         }
         const uint64_t l3_total = ccd_cnt * per_ccd;
-        const uint64_t min_shard = (l3_total - 1u) / static_cast<uint64_t>(N) + 1u;
-        return static_cast<uint64_t>(shard_bytes) >= min_shard;
+        return static_cast<uint64_t>(shard_bytes) > (l3_total / static_cast<uint64_t>(N));
     }
 
     // Egress a single 64B ALTMAP planar workspace slice out to user shard buffer [off .. off + len).

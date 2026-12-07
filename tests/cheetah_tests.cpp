@@ -505,8 +505,8 @@ void test_error_codes() {
         CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
     }
 
-    // Auto-tuned multi-threading (num_threads == 0) must not collapse to 1T on large shapes
-    // whose exact table entry is a 1T sample (when host has > 1 usable CPU).
+    // Auto-tuned multi-threading (num_threads == 0) must keep full 64T schedule hints
+    // (clamped to min(hw_cpus, 64u)) on all 7 Tower-LCH 64T benchmark shapes!
     {
         CheetahOptions probe = cheetah_options_default();
         probe.num_threads = 64u;
@@ -515,12 +515,15 @@ void test_error_codes() {
         const uint32_t hw_cpus = cheetah_plan_num_threads(p_probe);
         cheetah_plan_destroy(p_probe);
         if (hw_cpus > 1u) {
+            const uint32_t expect_64t = std::min<uint32_t>(hw_cpus, 64u);
             struct AutoMtShape { uint32_t K; uint32_t R; size_t S; };
             const AutoMtShape mt_shapes[] = {
-                {8192u,  8192u, 4096u},
-                {4096u,  4096u, 4096u},
-                {1024u,  1024u, 4096u},
-                {256u,    256u, 4096u},
+                {  256u,  256u, 4096u},
+                {  384u,  128u, 4096u},
+                {  512u,  512u, 4096u},
+                { 1024u, 1024u, 4096u},
+                { 4096u, 4096u, 4096u},
+                { 8192u, 8192u, 4096u},
                 {14336u, 2048u, 1024u},
             };
             for (const auto& sh : mt_shapes) {
@@ -529,7 +532,7 @@ void test_error_codes() {
                 ao.num_threads = 0u;
                 CheetahPlan* ap = nullptr;
                 CHECK(cheetah_plan_create(sh.K, sh.R, sh.S, &ao, &ap) == CHEETAH_SUCCESS);
-                CHECK(cheetah_plan_num_threads(ap) > 1u);
+                CHECK(cheetah_plan_num_threads(ap) == expect_64t);
                 cheetah_plan_destroy(ap);
 
                 ao.num_threads = 1u;
