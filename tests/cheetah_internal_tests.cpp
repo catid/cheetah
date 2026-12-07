@@ -10,7 +10,7 @@
 
 #include "cheetah.h"
 #include "cheetah.hpp"
-#include "fafft/topology.hpp"
+#include "core/topology.hpp"
 #include "portable/portable_kernels.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 
@@ -92,7 +92,7 @@ uint64_t detect_available_ram_bytes() noexcept {
     return 0ull;
 }
 
-const fafft::r2b32::R2B32KernelTable* select_best_r2b32_kt() noexcept {
+const cheetah_core::r2b32::R2B32KernelTable* select_best_r2b32_kt() noexcept {
     CheetahOptions opts = cheetah_options_default();
     opts.engine = CHEETAH_ENGINE_AUTO;
     opts.num_threads = 1u;
@@ -102,19 +102,19 @@ const fafft::r2b32::R2B32KernelTable* select_best_r2b32_kt() noexcept {
     isa = cheetah_plan_isa(plan);
     cheetah_plan_destroy(plan);
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
-    if (isa == CHEETAH_ISA_AVX2_GFNI) return &fafft::r2b32::r2b32_kernels_avx2_gfni();
-    if (isa == CHEETAH_ISA_AVX2) return fafft::portable::get_portable_kernels_avx2().r2b32;
-    if (isa == CHEETAH_ISA_SSSE3) return fafft::portable::get_portable_kernels_ssse3().r2b32;
+    if (isa == CHEETAH_ISA_AVX2_GFNI) return &cheetah_core::r2b32::r2b32_kernels_avx2_gfni();
+    if (isa == CHEETAH_ISA_AVX2) return cheetah_core::portable::get_portable_kernels_avx2().r2b32;
+    if (isa == CHEETAH_ISA_SSSE3) return cheetah_core::portable::get_portable_kernels_ssse3().r2b32;
 #endif
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
-    if (isa == CHEETAH_ISA_NEON) return fafft::portable::get_portable_kernels_neon().r2b32;
+    if (isa == CHEETAH_ISA_NEON) return cheetah_core::portable::get_portable_kernels_neon().r2b32;
 #endif
     (void)isa;
-    return fafft::portable::get_portable_kernels_scalar().r2b32;
+    return cheetah_core::portable::get_portable_kernels_scalar().r2b32;
 }
 
-void test_minilch_spillover_capped_all_widths(const fafft::r2b32::R2B32KernelTable* kt,
-                                              const fafft::HardwareTopology& eff_topo,
+void test_minilch_spillover_capped_all_widths(const cheetah_core::r2b32::R2B32KernelTable* kt,
+                                              const cheetah_core::HardwareTopology& eff_topo,
                                               uint32_t avail_cpus) {
     const uint32_t K = 128000u;
     const uint32_t R = 3000u;
@@ -152,28 +152,28 @@ void test_minilch_spillover_capped_all_widths(const fafft::r2b32::R2B32KernelTab
 
     for (uint32_t nt_req : {1u, 2u, 3u, 4u, 8u}) {
         const uint32_t eff_nt = std::min<uint32_t>(nt_req, avail_cpus);
-        fafft::ScheduleConfig sc = fafft::make_regime2b32_config(K + R, K, eff_nt, 4096u);
-        fafft::Regime2BTowerLCH32 codec(sc, kt, /*allow_parent_bump=*/false, /*max_capacity=*/131072u);
+        cheetah_core::ScheduleConfig sc = cheetah_core::make_regime2b32_config(K + R, K, eff_nt, 4096u);
+        cheetah_core::Regime2BTowerLCH32 codec(sc, kt, /*allow_parent_bump=*/false, /*max_capacity=*/131072u);
         CHECK(codec.parent_size() == 131072u);
         CHECK(codec.has_spillover());
-        CHECK(codec.spillover_mode() == fafft::PhiLCH32SpilloverMode::MiniLCH);
+        CHECK(codec.spillover_mode() == cheetah_core::PhiLCH32SpilloverMode::MiniLCH);
 
-        std::unique_ptr<fafft::PinnedThreadPool> pool;
+        std::unique_ptr<cheetah_core::PinnedThreadPool> pool;
         if (eff_nt > 1u) {
             const auto cpus = eff_topo.select_cpus(
-                static_cast<int>(eff_nt), fafft::PinningPolicy::PhysicalPackedByCcd);
+                static_cast<int>(eff_nt), cheetah_core::PinningPolicy::PhysicalPackedByCcd);
             if (cpus.size() > 1u) {
-                pool = std::make_unique<fafft::PinnedThreadPool>(
+                pool = std::make_unique<cheetah_core::PinnedThreadPool>(
                     cpus, &eff_topo, /*pin_caller_thread=*/false);
             }
         }
         const size_t wsb = codec.workspace_bytes(S);
         const size_t vwsb = codec.verify_workspace_bytes(S);
-        fafft::CodecWorkspace ws;
+        cheetah_core::CodecWorkspace ws;
         ws.ensure(std::max(wsb, vwsb), false, false);
 
         uint8_t** dst_rp = have_ref ? rp_cur_u8.data() : rp_ref_u8.data();
-        CHECK(codec.encode(op_u8.data(), dst_rp, S, ws, pool.get()) == fafft::CodecStatus::Ok);
+        CHECK(codec.encode(op_u8.data(), dst_rp, S, ws, pool.get()) == cheetah_core::CodecStatus::Ok);
         if (have_ref) {
             CHECK(std::memcmp(ref_rec.data(), cur_rec.data(), ref_rec.size()) == 0);
         } else {
@@ -183,11 +183,11 @@ void test_minilch_spillover_capped_all_widths(const fafft::r2b32::R2B32KernelTab
 
         bool match = false;
         CHECK(codec.verify_fused(op_vp.data(), crp.data(), S, ws, match, pool.get()) ==
-              fafft::CodecStatus::Ok);
+              cheetah_core::CodecStatus::Ok);
         CHECK(match);
         ref_rec.data()[0] ^= 0x01u;
         CHECK(codec.verify_fused(op_vp.data(), crp.data(), S, ws, match, pool.get()) ==
-              fafft::CodecStatus::Ok);
+              cheetah_core::CodecStatus::Ok);
         CHECK(!match);
         ref_rec.data()[0] ^= 0x01u;
 
@@ -206,7 +206,7 @@ void test_minilch_spillover_capped_all_widths(const fafft::r2b32::R2B32KernelTab
             erased[K + lp[i]] = 1u;
         }
         CHECK(codec.decode(shards.data(), erased.data(), S, ws, pool.get(),
-                           fafft::DecodeMode::RecoverAllErased) == fafft::CodecStatus::Ok);
+                           cheetah_core::DecodeMode::RecoverAllErased) == cheetah_core::CodecStatus::Ok);
         for (uint32_t i = 0u; i < 6u; ++i) {
             CHECK(std::memcmp(op_u8[ld[i]], od.data() + static_cast<size_t>(i) * S, S) == 0);
         }
@@ -217,22 +217,22 @@ void test_minilch_spillover_capped_all_widths(const fafft::r2b32::R2B32KernelTab
     std::printf("[PASS] Internal PhiLCH32 capped Mini-LCH spillover (parent=131072, 1T..8T encode/verify/decode)\n");
 }
 
-void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
-                                    const fafft::HardwareTopology& eff_topo,
+void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable* kt,
+                                    const cheetah_core::HardwareTopology& eff_topo,
                                     uint32_t avail_cpus) {
     const uint64_t avail_ram = detect_available_ram_bytes();
     const uint32_t K_nt = 131072u;
     const uint32_t R_nt = 1024u;
     const uint32_t N_nt = K_nt + R_nt;
 
-    fafft::Regime2BTowerLCH32 codec_1t(
-        fafft::make_regime2b32_config(N_nt, K_nt, 1u, 4096u), kt);
-    fafft::Regime2BTowerLCH32 codec_2t(
-        fafft::make_regime2b32_config(N_nt, K_nt, 2u, 4096u), kt);
+    cheetah_core::Regime2BTowerLCH32 codec_1t(
+        cheetah_core::make_regime2b32_config(N_nt, K_nt, 1u, 4096u), kt);
+    cheetah_core::Regime2BTowerLCH32 codec_2t(
+        cheetah_core::make_regime2b32_config(N_nt, K_nt, 2u, 4096u), kt);
 
     // 1. Diagnostic workspace validation (null base & unaligned +1 B must return false!)
     {
-        fafft::CodecWorkspace null_ws;
+        cheetah_core::CodecWorkspace null_ws;
         null_ws.storage.ptr = nullptr;
         null_ws.storage.size = codec_1t.workspace_bytes(256u) + 4096u;
         CHECK(!codec_1t.will_use_direct_nt(256u, null_ws, nullptr));
@@ -242,7 +242,7 @@ void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
         std::vector<uint8_t> raw(codec_1t.workspace_bytes(256u) + 128u, 0u);
         uintptr_t addr = reinterpret_cast<uintptr_t>(raw.data());
         uintptr_t aligned = (addr + 63u) & ~uintptr_t{63u};
-        fafft::CodecWorkspace unaligned_ws;
+        cheetah_core::CodecWorkspace unaligned_ws;
         unaligned_ws.storage.ptr = reinterpret_cast<uint8_t*>(aligned + 1u);
         unaligned_ws.storage.size = codec_1t.workspace_bytes(256u);
         CHECK(!codec_1t.will_use_direct_nt(256u, unaligned_ws, nullptr));
@@ -256,12 +256,12 @@ void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
     if (avail_cpus >= 3u) {
         const uint32_t K_pr = 131073u;
         const uint32_t R_pr = 131074u;
-        const auto cpus = eff_topo.select_cpus(3, fafft::PinningPolicy::PhysicalPackedByCcd);
+        const auto cpus = eff_topo.select_cpus(3, cheetah_core::PinningPolicy::PhysicalPackedByCcd);
         if (cpus.size() == 3u) {
-            fafft::PinnedThreadPool pool(cpus, &eff_topo, /*pin_caller_thread=*/false);
-            fafft::Regime2BTowerLCH32 pr_codec(
-                fafft::make_regime2b32_config(K_pr + R_pr, K_pr, 3u, 4096u), kt);
-            fafft::CodecWorkspace pr_ws;
+            cheetah_core::PinnedThreadPool pool(cpus, &eff_topo, /*pin_caller_thread=*/false);
+            cheetah_core::Regime2BTowerLCH32 pr_codec(
+                cheetah_core::make_regime2b32_config(K_pr + R_pr, K_pr, 3u, 4096u), kt);
+            cheetah_core::CodecWorkspace pr_ws;
             pr_ws.ensure(pr_codec.workspace_bytes(size_t{64u}), false, false);
             CHECK(!pr_codec.will_use_l2_staging(size_t{64u}, pr_ws, &pool));
         }
@@ -279,9 +279,9 @@ void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
         if (n_fl_need <= 16000000ull) {
             const uint32_t R_fl = 1024u;
             const uint32_t K_fl = std::max<uint32_t>(131072u, static_cast<uint32_t>(n_fl_need));
-            fafft::Regime2BTowerLCH32 fl_codec(
-                fafft::make_regime2b32_config(K_fl + R_fl, K_fl, 1u, 4096u), kt);
-            fafft::CodecWorkspace fl_ws;
+            cheetah_core::Regime2BTowerLCH32 fl_codec(
+                cheetah_core::make_regime2b32_config(K_fl + R_fl, K_fl, 1u, 4096u), kt);
+            cheetah_core::CodecWorkspace fl_ws;
             fl_ws.ensure(fl_codec.workspace_bytes(size_t{256u}), false, false);
             CHECK(static_cast<uint64_t>(K_fl + R_fl) * 192ull >= det_l3);
             CHECK(!fl_codec.will_use_direct_nt(size_t{192u}, fl_ws, nullptr));
@@ -292,16 +292,16 @@ void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
         const uint64_t min_nt_s = (det_l3 - 1ull) / static_cast<uint64_t>(N_nt) + 1ull;
         const size_t S_nt = std::max<size_t>(
             size_t{256u}, static_cast<size_t>((min_nt_s + 63ull) & ~uint64_t{63ull}));
-        fafft::CodecWorkspace ws_nt;
+        cheetah_core::CodecWorkspace ws_nt;
         ws_nt.ensure(std::max(codec_1t.workspace_bytes(S_nt),
                               codec_1t.verify_workspace_bytes(S_nt)),
                      false, false);
         if (S_nt > size_t{256u}) {
             CHECK(!codec_1t.will_use_direct_nt(S_nt - size_t{64u}, ws_nt, nullptr));
         } else if (det_l3 > static_cast<uint64_t>(65537u) * 256ull) {
-            fafft::Regime2BTowerLCH32 lo_codec(
-                fafft::make_regime2b32_config(65537u, 65536u, 1u, 4096u), kt);
-            fafft::CodecWorkspace lo_ws;
+            cheetah_core::Regime2BTowerLCH32 lo_codec(
+                cheetah_core::make_regime2b32_config(65537u, 65536u, 1u, 4096u), kt);
+            cheetah_core::CodecWorkspace lo_ws;
             lo_ws.ensure(lo_codec.workspace_bytes(size_t{256u}), false, false);
             CHECK(!lo_codec.will_use_direct_nt(size_t{256u}, lo_ws, nullptr));
         }
@@ -340,14 +340,14 @@ void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
             std::memset(par_nt.data(), 0x5A, par_nt.size());
             std::memset(par_ref.data(), 0xA5, par_ref.size());
             CHECK(codec_1t.encode(op_u8.data(), rp_nt.data(), S_nt, ws_nt, nullptr) ==
-                  fafft::CodecStatus::Ok);
+                  cheetah_core::CodecStatus::Ok);
             CHECK(codec_1t.encode_slice_zero_null(op_vp.data(), 0u, rp_ref.data(),
-                                                  S_nt, ws_nt, nullptr) == fafft::CodecStatus::Ok);
+                                                  S_nt, ws_nt, nullptr) == cheetah_core::CodecStatus::Ok);
             CHECK(std::memcmp(par_nt.data(), par_ref.data(), par_nt.size()) == 0);
 
             bool nt_match = false;
             CHECK(codec_1t.verify_fused(op_vp.data(), crp_nt.data(), S_nt,
-                                        ws_nt, nt_match, nullptr) == fafft::CodecStatus::Ok);
+                                        ws_nt, nt_match, nullptr) == cheetah_core::CodecStatus::Ok);
             CHECK(nt_match);
 
             const uint32_t ld[6] = {0u, 1u, 1023u, 65535u, 100000u, 131071u};
@@ -368,7 +368,7 @@ void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
                 erased[K_nt + lp[i]] = 1u;
             }
             CHECK(codec_1t.decode(shards.data(), erased.data(), S_nt, ws_nt, nullptr,
-                                  fafft::DecodeMode::RecoverAllErased) == fafft::CodecStatus::Ok);
+                                  cheetah_core::DecodeMode::RecoverAllErased) == cheetah_core::CodecStatus::Ok);
             for (uint32_t i = 0u; i < 6u; ++i) {
                 CHECK(std::memcmp(op_u8[ld[i]], od.data() + static_cast<size_t>(i) * S_nt, S_nt) == 0);
             }
@@ -395,11 +395,11 @@ void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
         for (uint32_t ci = 0u; ci < ncand; ++ci) {
             const uint32_t try_nt = candidates[ci];
             const auto cpus = eff_topo.select_cpus(
-                static_cast<int>(try_nt), fafft::PinningPolicy::PhysicalPackedByCcd);
+                static_cast<int>(try_nt), cheetah_core::PinningPolicy::PhysicalPackedByCcd);
             if (cpus.size() < 3u || cpus.size() == 4u) continue;
-            fafft::PinnedThreadPool pool(cpus, &eff_topo, /*pin_caller_thread=*/false);
-            fafft::Regime2BTowerLCH32 codec(
-                fafft::make_regime2b32_config(K + R, K, pool.num_threads(), 4096u), kt);
+            cheetah_core::PinnedThreadPool pool(cpus, &eff_topo, /*pin_caller_thread=*/false);
+            cheetah_core::Regime2BTowerLCH32 codec(
+                cheetah_core::make_regime2b32_config(K + R, K, pool.num_threads(), 4096u), kt);
             const uint32_t hw_ccds = std::max<uint32_t>(1u, codec.describe_shard_ec().hw_ccds);
             const uint64_t l3_ccd = codec.detected_l3_bytes_per_ccd();
             const uint64_t stage_l3 = std::clamp<uint64_t>(
@@ -416,7 +416,7 @@ void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
             const uint64_t team_gate = std::max<uint64_t>(
                 uint64_t{32u} * 1024u * 1024u, team_l3 >> 1u);
             const bool eligible = (slab_bytes >= ws_gate && slab_bytes >= team_gate);
-            fafft::CodecWorkspace ws_4m;
+            cheetah_core::CodecWorkspace ws_4m;
             ws_4m.ensure(codec.workspace_bytes(size_t{64u}), false, false);
             const bool sel = codec.will_use_l2_staging(size_t{64u}, ws_4m, &pool);
             if (eligible) {
@@ -442,9 +442,9 @@ void test_direct_nt_and_diagnostics(const fafft::r2b32::R2B32KernelTable* kt,
 
 int main() {
     CHECK(cheetah_init() == CHEETAH_SUCCESS);
-    const fafft::r2b32::R2B32KernelTable* kt = select_best_r2b32_kt();
-    const fafft::HardwareTopology eff_topo =
-        fafft::filter_topology_by_affinity(fafft::discover_topology());
+    const cheetah_core::r2b32::R2B32KernelTable* kt = select_best_r2b32_kt();
+    const cheetah_core::HardwareTopology eff_topo =
+        cheetah_core::filter_topology_by_affinity(cheetah_core::discover_topology());
     const uint32_t avail_cpus =
         std::max<uint32_t>(1u, static_cast<uint32_t>(eff_topo.num_logical_cpus));
 

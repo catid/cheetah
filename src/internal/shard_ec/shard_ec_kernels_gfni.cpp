@@ -16,7 +16,7 @@
 
 #include "cheetah_compiler.hpp"
 
-namespace fafft::shard_ec {
+namespace cheetah_core::shard_ec {
 
 namespace {
 
@@ -1450,6 +1450,6 @@ const ShardECKernelTable& get_shard_ec_kernels_gfni() noexcept {
     return kShardECGfniTable;
 }
 
-}  // namespace fafft::shard_ec
+}  // namespace cheetah_core::shard_ec
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

@@ -17,11 +17,11 @@
 #include <cstdint>
 #include <memory>
 
-#include "fafft/codec_api.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/codec_api.hpp"
+#include "core/gf65536_tower.hpp"
 #include "regime2b/r2b32_kernel_table.hpp"
 
-namespace fafft {
+namespace cheetah_core {
 
 enum class PhiLCH32Profile : uint8_t {
     HighRate = 1,
@@ -120,4 +120,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace fafft
+}  // namespace cheetah_core

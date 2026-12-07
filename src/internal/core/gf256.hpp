@@ -12,11 +12,11 @@
 #include <immintrin.h>
 #if defined(__AVX512F__) || defined(__AVX512VL__) || defined(__AVX512BW__) || \
     defined(__AVX512DQ__) || defined(__AVX512CD__)
-#error "fafft/gf256.hpp forbids AVX-512 / EVEX instructions (-mno-avx512f ...)"
+#error "core/gf256.hpp forbids AVX-512 / EVEX instructions (-mno-avx512f ...)"
 #endif
 #endif
 
-namespace fafft {
+namespace cheetah_core {
 
 // ============================================================================
 // GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x + 1)  (AES polynomial 0x11B)
@@ -418,4 +418,4 @@ static CHEETAH_FORCE_INLINE __m256i gf256_affine_runtime_vec(
 
 #endif  // defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
 
-}  // namespace fafft
+}  // namespace cheetah_core

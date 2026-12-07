@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace fafft::r1_gfni {
+namespace cheetah_core::r1_gfni {
 
 struct GF256DecoupledF4Prepared {
     uint8_t mu0 = 0;
@@ -159,4 +159,4 @@ void formal_deriv_cantor_range_avx2(uint8_t* slab, uint32_t n, size_t stride, si
 void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;
 void formal_deriv_general_row_gfni(uint8_t* slab, uint32_t r, uint32_t n, size_t stride, size_t col_begin, size_t col_end, const uint8_t* deriv_scale) noexcept;
 
-}  // namespace fafft::r1_gfni
+}  // namespace cheetah_core::r1_gfni

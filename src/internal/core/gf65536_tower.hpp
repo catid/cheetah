@@ -3,13 +3,13 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
-#include "fafft/gf256.hpp"
+#include "core/gf256.hpp"
 
 #if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
 #include <immintrin.h>
 #endif
 
-namespace fafft {
+namespace cheetah_core {
 
 // ============================================================================
 // Quadratic Tower GF(2^16) = GF(2^8)[u] / (u^2 + u + alpha)
@@ -837,4 +837,4 @@ static CHEETAH_FORCE_INLINE void tower_store_planar_64B(
 
 #endif  // defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
 
-}  // namespace fafft
+}  // namespace cheetah_core

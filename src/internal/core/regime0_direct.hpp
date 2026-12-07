@@ -4,11 +4,11 @@
 #include <cstdint>
 #include <vector>
 
-#include "fafft/codec_api.hpp"
-#include "fafft/gf256.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/codec_api.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 
-namespace fafft {
+namespace cheetah_core {
 
 // ============================================================================
 // Regime 0: Fast Direct Erasure Coding Kernels (AVX2 + VEX GFNI)
@@ -193,4 +193,4 @@ private:
     std::vector<uint16_t> parity_mat_;  // M x K row-major systematic parity matrix
 };
 
-}  // namespace fafft
+}  // namespace cheetah_core

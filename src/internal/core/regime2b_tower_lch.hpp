@@ -5,11 +5,11 @@
 #include <memory>
 #include <vector>
 
-#include "fafft/codec_api.hpp"
-#include "fafft/gf256.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/codec_api.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 
-namespace fafft {
+namespace cheetah_core {
 
 // ============================================================================
 // Regime 2B (> 2^8): Pre-Folded Subfield-Collapsed Quadratic Tower LCH-AFFT
@@ -155,4 +155,4 @@ private:
 // Factory hook matching src/optimizer/level2_systems_hc.cpp (`make_regime2b_codec(sc)`).
 std::unique_ptr<IErasureCodec> make_regime2b_codec(const ScheduleConfig& config);
 
-}  // namespace fafft
+}  // namespace cheetah_core

@@ -17,9 +17,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf65536_tower.hpp"
 
-namespace fafft::r2b32 {
+namespace cheetah_core::r2b32 {
 
 struct R2B32DecoupledF4 {
     uint16_t mu0 = 0;
@@ -336,4 +336,4 @@ struct R2B32KernelTable {
 const R2B32KernelTable& r2b32_kernels_avx2_gfni() noexcept;
 #endif
 
-}  // namespace fafft::r2b32
+}  // namespace cheetah_core::r2b32

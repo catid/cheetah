@@ -9,9 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf65536_tower.hpp"
 
-namespace fafft::r2b_gfni {
+namespace cheetah_core::r2b_gfni {
 
 // Pre-folded Stage-Decoupled F_4 twiddle bundle hoisted outside butterfly loops.
 struct DecoupledF4Prepared {
@@ -381,4 +381,4 @@ void formal_deriv_general_row_gfni(uint8_t* slab,
 
 void sfence_x86() noexcept;
 
-}  // namespace fafft::r2b_gfni
+}  // namespace cheetah_core::r2b_gfni

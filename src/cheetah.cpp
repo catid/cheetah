@@ -24,19 +24,19 @@
 #include <type_traits>
 #include <unordered_map>
 
-#include "fafft/codec_api.hpp"
-#include "fafft/gf256.hpp"
-#include "fafft/gf65536_tower.hpp"
-#include "fafft/topology.hpp"
+#include "core/codec_api.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
+#include "core/topology.hpp"
 #include "optimal_rs_dispatch.hpp"
 #include "portable/portable_factory.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec.hpp"
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
-#include "fafft/regime0_direct.hpp"
-#include "fafft/regime1_gf256_lch.hpp"
-#include "fafft/regime2b_tower_lch.hpp"
+#include "core/regime0_direct.hpp"
+#include "core/regime1_gf256_lch.hpp"
+#include "core/regime2b_tower_lch.hpp"
 #include "regime2b/regime2b32_kernels_gfni.hpp"
 #endif
 
@@ -48,7 +48,7 @@ CheetahCpuIsa resolve_isa(CheetahCpuIsa requested) noexcept;
 
 namespace {
 
-using namespace fafft;
+using namespace cheetah_core;
 
 inline bool is_aligned64(const void* p) noexcept {
     return (reinterpret_cast<uintptr_t>(p) & uintptr_t(63u)) == 0u;
@@ -674,7 +674,7 @@ CheetahResult build_plan_internal(uint32_t K,
         } else
 #endif
         {
-            plan->codec = fafft::portable::make_portable_codec(sc, eff_isa);
+            plan->codec = cheetah_core::portable::make_portable_codec(sc, eff_isa);
         }
 
         plan->resolved_engine = family_to_engine(sc.family);
@@ -818,24 +818,24 @@ CheetahResult stage_encode_ptrs(uint32_t K,
     if (!original_data || (R > 0u && !recovery_data)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
-    fafft::overlap::ByteSpan orig_arr{};
-    fafft::overlap::ByteSpan rec_arr{};
-    if (!fafft::overlap::ptr_array_span(original_data, K, orig_arr) ||
-        (R > 0u && !fafft::overlap::ptr_array_span(recovery_data, R, rec_arr))) {
+    cheetah_core::overlap::ByteSpan orig_arr{};
+    cheetah_core::overlap::ByteSpan rec_arr{};
+    if (!cheetah_core::overlap::ptr_array_span(original_data, K, orig_arr) ||
+        (R > 0u && !cheetah_core::overlap::ptr_array_span(recovery_data, R, rec_arr))) {
         return CHEETAH_INVALID_ARGUMENT;
     }
     for (uint32_t i = 0u; i < K; ++i) {
         const void* p = original_data[i];
         if (!p) return CHEETAH_INVALID_ARGUMENT;
         if (!is_aligned64(p)) return CHEETAH_BAD_ALIGNMENT;
-        if (!fafft::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        if (!cheetah_core::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         if (out_orig) out_orig[i] = static_cast<const uint8_t*>(p);
     }
     for (uint32_t r = 0u; r < R; ++r) {
         void* p = recovery_data[r];
         if (!p) return CHEETAH_INVALID_ARGUMENT;
         if (!is_aligned64(p)) return CHEETAH_BAD_ALIGNMENT;
-        if (!fafft::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        if (!cheetah_core::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         if (out_rec) out_rec[r] = static_cast<uint8_t*>(p);
     }
     return CHEETAH_SUCCESS;
@@ -855,7 +855,7 @@ CheetahResult validate_encode_disjoint(const CheetahPlan* plan,
                                        void* const* recovery_data,
                                        void* workspace,
                                        size_t workspace_bytes) noexcept {
-    using namespace fafft::overlap;
+    using namespace cheetah_core::overlap;
     const ByteSpan plan_span = make_span(plan, sizeof(CheetahPlan));
     const ByteSpan ws_span =
         (workspace && workspace_bytes > 0u) ? make_span(workspace, workspace_bytes) : ByteSpan{};
@@ -961,10 +961,10 @@ CheetahResult stage_decode_ptrs(uint32_t K,
     if (!original_data || (R > 0u && !recovery_data)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
-    fafft::overlap::ByteSpan orig_arr{};
-    fafft::overlap::ByteSpan rec_arr{};
-    if (!fafft::overlap::ptr_array_span(original_data, K, orig_arr) ||
-        (R > 0u && !fafft::overlap::ptr_array_span(recovery_data, R, rec_arr))) {
+    cheetah_core::overlap::ByteSpan orig_arr{};
+    cheetah_core::overlap::ByteSpan rec_arr{};
+    if (!cheetah_core::overlap::ptr_array_span(original_data, K, orig_arr) ||
+        (R > 0u && !cheetah_core::overlap::ptr_array_span(recovery_data, R, rec_arr))) {
         return CHEETAH_INVALID_ARGUMENT;
     }
 
@@ -976,7 +976,7 @@ CheetahResult stage_decode_ptrs(uint32_t K,
             ++lost_orig;
         } else {
             if (!is_aligned64(p)) return CHEETAH_BAD_ALIGNMENT;
-            if (!fafft::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+            if (!cheetah_core::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         }
     }
     for (uint32_t r = 0u; r < R; ++r) {
@@ -985,7 +985,7 @@ CheetahResult stage_decode_ptrs(uint32_t K,
             ++lost_rec;
         } else {
             if (!is_aligned64(p)) return CHEETAH_BAD_ALIGNMENT;
-            if (!fafft::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+            if (!cheetah_core::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         }
     }
     out_lost_orig = lost_orig;
@@ -995,16 +995,16 @@ CheetahResult stage_decode_ptrs(uint32_t K,
         return CHEETAH_NEED_MORE_DATA;
     }
     if (lost_orig > 0u) {
-        fafft::overlap::ByteSpan out_orig_arr{};
+        cheetah_core::overlap::ByteSpan out_orig_arr{};
         if (!recovered_original ||
-            !fafft::overlap::ptr_array_span(recovered_original, K, out_orig_arr)) {
+            !cheetah_core::overlap::ptr_array_span(recovered_original, K, out_orig_arr)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
     }
     if (recover_all && lost_rec > 0u) {
-        fafft::overlap::ByteSpan out_rec_arr{};
+        cheetah_core::overlap::ByteSpan out_rec_arr{};
         if (!recovered_recovery ||
-            !fafft::overlap::ptr_array_span(recovered_recovery, R, out_rec_arr)) {
+            !cheetah_core::overlap::ptr_array_span(recovered_recovery, R, out_rec_arr)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
     }
@@ -1019,7 +1019,7 @@ CheetahResult stage_decode_ptrs(uint32_t K,
             void* dst = recovered_original[i];
             if (!dst) return CHEETAH_INVALID_ARGUMENT;
             if (!is_aligned64(dst)) return CHEETAH_BAD_ALIGNMENT;
-            if (!fafft::overlap::span_valid(dst, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+            if (!cheetah_core::overlap::span_valid(dst, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
             if (out_shards) {
                 out_shards[i] = static_cast<uint8_t*>(dst);
                 out_mask[i] = 1u;
@@ -1038,7 +1038,7 @@ CheetahResult stage_decode_ptrs(uint32_t K,
             void* dst = recovered_recovery[r];
             if (!dst) return CHEETAH_INVALID_ARGUMENT;
             if (!is_aligned64(dst)) return CHEETAH_BAD_ALIGNMENT;
-            if (!fafft::overlap::span_valid(dst, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+            if (!cheetah_core::overlap::span_valid(dst, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
             if (out_shards) {
                 out_shards[idx] = static_cast<uint8_t*>(dst);
                 out_mask[idx] = 1u;
@@ -1067,7 +1067,7 @@ CheetahResult validate_decode_disjoint(const CheetahPlan* plan,
                                        uint32_t lost_rec,
                                        void* workspace,
                                        size_t workspace_bytes) noexcept {
-    using namespace fafft::overlap;
+    using namespace cheetah_core::overlap;
     const ByteSpan plan_span = make_span(plan, sizeof(CheetahPlan));
     const ByteSpan ws_span =
         (workspace && workspace_bytes > 0u) ? make_span(workspace, workspace_bytes) : ByteSpan{};
@@ -1204,7 +1204,7 @@ CheetahResult validate_verify_plan_disjoint(const CheetahPlan* plan,
                                             const void* const* recovery_data,
                                             void* workspace,
                                             size_t workspace_bytes) noexcept {
-    using namespace fafft::overlap;
+    using namespace cheetah_core::overlap;
     if (validate_buffer_size(buffer_bytes) != CHEETAH_SUCCESS ||
         plan->recovery_count == 0u || !plan->codec ||
         workspace == nullptr || workspace_bytes == 0u ||
@@ -1263,7 +1263,7 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
                                              CheetahErrorReport* out_report,
                                              void* workspace,
                                              size_t workspace_bytes) noexcept {
-    using namespace fafft::overlap;
+    using namespace cheetah_core::overlap;
     if (validate_buffer_size(buffer_bytes) != CHEETAH_SUCCESS ||
         (correct_flags & ~uint32_t{3u}) != 0u) {
         return CHEETAH_SUCCESS;
@@ -1436,7 +1436,7 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
     // (INVALID_SIZE / NULL / BAD_ALIGNMENT / WORKSPACE_TOO_SMALL) before returning INVALID_ARGUMENT
     // (execute_plan_correct rejects those before writing a single byte!).
     size_t req_ws = 0u;
-    if (!fafft::shard_ec::layout_correct_workspace(plan->codec.get(), K, R, buffer_bytes,
+    if (!cheetah_core::shard_ec::layout_correct_workspace(plan->codec.get(), K, R, buffer_bytes,
                                                    req_ws) ||
         !workspace || !is_aligned64(workspace) ||
         !span_valid(workspace, workspace_bytes) ||
@@ -1630,7 +1630,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
             if (rc != CHEETAH_SUCCESS) return rc;
             if (!workspace && workspace_bytes > 0u) return CHEETAH_INVALID_ARGUMENT;
             if (workspace != nullptr && !is_aligned64(workspace)) return CHEETAH_BAD_ALIGNMENT;
-            if (workspace != nullptr && !fafft::overlap::span_valid(workspace, workspace_bytes)) {
+            if (workspace != nullptr && !cheetah_core::overlap::span_valid(workspace, workspace_bytes)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
             return CHEETAH_SUCCESS;
@@ -1651,7 +1651,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
         if (!is_aligned64(workspace)) {
             return CHEETAH_BAD_ALIGNMENT;
         }
-        if (!fafft::overlap::span_valid(workspace, workspace_bytes)) {
+        if (!cheetah_core::overlap::span_valid(workspace, workspace_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         if (workspace_bytes < req_ws) {
@@ -1733,20 +1733,20 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_decode_ex(const CheetahPlan* plan,
 
         // Fastpath: recovery_count == 0 (verify all originals exist, are 64B-aligned, and workspace valid).
         if (R == 0u || !plan->codec) {
-            fafft::overlap::ByteSpan orig_arr{};
-            if (!original_data || !fafft::overlap::ptr_array_span(original_data, K, orig_arr)) {
+            cheetah_core::overlap::ByteSpan orig_arr{};
+            if (!original_data || !cheetah_core::overlap::ptr_array_span(original_data, K, orig_arr)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
             for (uint32_t i = 0u; i < K; ++i) {
                 if (!original_data[i]) return CHEETAH_NEED_MORE_DATA;
                 if (!is_aligned64(original_data[i])) return CHEETAH_BAD_ALIGNMENT;
-                if (!fafft::overlap::span_valid(original_data[i], buffer_bytes)) {
+                if (!cheetah_core::overlap::span_valid(original_data[i], buffer_bytes)) {
                     return CHEETAH_INVALID_ARGUMENT;
                 }
             }
             if (!workspace && workspace_bytes > 0u) return CHEETAH_INVALID_ARGUMENT;
             if (workspace != nullptr && !is_aligned64(workspace)) return CHEETAH_BAD_ALIGNMENT;
-            if (workspace != nullptr && !fafft::overlap::span_valid(workspace, workspace_bytes)) {
+            if (workspace != nullptr && !cheetah_core::overlap::span_valid(workspace, workspace_bytes)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
             return CHEETAH_SUCCESS;
@@ -1765,7 +1765,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_decode_ex(const CheetahPlan* plan,
         if (req_ws == 0u) return CHEETAH_INVALID_SIZE;
         if (!workspace) return CHEETAH_INVALID_ARGUMENT;
         if (!is_aligned64(workspace)) return CHEETAH_BAD_ALIGNMENT;
-        if (!fafft::overlap::span_valid(workspace, workspace_bytes)) {
+        if (!cheetah_core::overlap::span_valid(workspace, workspace_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         if (workspace_bytes < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
@@ -1856,7 +1856,7 @@ CHEETAH_EXPORT size_t cheetah_plan_verify_workspace_bytes(const CheetahPlan* pla
     try {
         if (!plan) return 0u;
         size_t req = 0u;
-        if (!fafft::shard_ec::layout_verify_workspace(
+        if (!cheetah_core::shard_ec::layout_verify_workspace(
                 plan->codec.get(), plan->original_count, plan->recovery_count, buffer_bytes, req)) {
             return 0u;
         }
@@ -1887,13 +1887,13 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
         }
         if (plan->pool) {
             std::lock_guard<std::mutex> lk(plan->pool_mutex);
-            return fafft::shard_ec::execute_plan_verify(
+            return cheetah_core::shard_ec::execute_plan_verify(
                 plan->codec.get(), plan->original_count, plan->recovery_count,
                 plan->resolved_engine, plan->resolved_isa, buffer_bytes,
                 original_data, recovery_data, workspace, workspace_bytes,
                 plan->pool.get());
         }
-        return fafft::shard_ec::execute_plan_verify(
+        return cheetah_core::shard_ec::execute_plan_verify(
             plan->codec.get(), plan->original_count, plan->recovery_count,
             plan->resolved_engine, plan->resolved_isa, buffer_bytes,
             original_data, recovery_data, workspace, workspace_bytes, nullptr);
@@ -1909,7 +1909,7 @@ CHEETAH_EXPORT size_t cheetah_plan_correct_workspace_bytes(const CheetahPlan* pl
     try {
         if (!plan) return 0u;
         size_t req = 0u;
-        if (!fafft::shard_ec::layout_correct_workspace(
+        if (!cheetah_core::shard_ec::layout_correct_workspace(
                 plan->codec.get(), plan->original_count, plan->recovery_count, buffer_bytes, req)) {
             return 0u;
         }
@@ -1961,14 +1961,14 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,
         }
         if (plan->pool) {
             std::lock_guard<std::mutex> lk(plan->pool_mutex);
-            return fafft::shard_ec::execute_plan_correct(
+            return cheetah_core::shard_ec::execute_plan_correct(
                 plan->codec.get(), plan->original_count, plan->recovery_count,
                 plan->resolved_engine, plan->resolved_isa, buffer_bytes,
                 original_data, recovery_data, recovered_original, recovered_recovery,
                 correct_flags, out_report, workspace, workspace_bytes,
                 plan->pool.get());
         }
-        return fafft::shard_ec::execute_plan_correct(
+        return cheetah_core::shard_ec::execute_plan_correct(
             plan->codec.get(), plan->original_count, plan->recovery_count,
             plan->resolved_engine, plan->resolved_isa, buffer_bytes,
             original_data, recovery_data, recovered_original, recovered_recovery,

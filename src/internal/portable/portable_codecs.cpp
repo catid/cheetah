@@ -21,12 +21,12 @@
 #include <stdexcept>
 #include <vector>
 
-#include "fafft/gf256.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
-namespace fafft::portable {
+namespace cheetah_core::portable {
 
 namespace {
 
@@ -4639,4 +4639,4 @@ std::unique_ptr<IErasureCodec> make_portable_codec(const ScheduleConfig& sc,
     }
 }
 
-}  // namespace fafft::portable
+}  // namespace cheetah_core::portable

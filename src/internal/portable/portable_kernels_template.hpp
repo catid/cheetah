@@ -16,13 +16,13 @@
 
 namespace {
 
-using fafft::TowerTwiddle;
-using fafft::Tower32Twiddle;
-using fafft::TwiddleKind;
-using fafft::Twiddle32Kind;
-using fafft::portable::PortableKernelTable;
-using fafft::r2b32::R2B32DecoupledF4;
-using fafft::r2b32::R2B32KernelTable;
+using cheetah_core::TowerTwiddle;
+using cheetah_core::Tower32Twiddle;
+using cheetah_core::TwiddleKind;
+using cheetah_core::Twiddle32Kind;
+using cheetah_core::portable::PortableKernelTable;
+using cheetah_core::r2b32::R2B32DecoupledF4;
+using cheetah_core::r2b32::R2B32KernelTable;
 
 // Strictly private GF(2^8) & GF(2^16) scalar arithmetic (zero external COMDAT calls!).
 inline uint8_t pk_gf256_mul(uint8_t a, uint8_t b) noexcept {
@@ -2215,7 +2215,7 @@ struct PortableKernelImpl {
     }
 #endif
 
-    static constexpr fafft::shard_ec::ShardECKernelTable kShardECTable = {
+    static constexpr cheetah_core::shard_ec::ShardECKernelTable kShardECTable = {
         Ops::kName,
         &Ops::xor_and_or_reduce,
         &Ops::xor_cmp_or_reduce,
@@ -2240,7 +2240,7 @@ struct PortableKernelImpl {
         &sec_pointwise_mul_gf32,
     };
 
-    static const fafft::shard_ec::ShardECKernelTable& shard_ec_table() noexcept {
+    static const cheetah_core::shard_ec::ShardECKernelTable& shard_ec_table() noexcept {
         return kShardECTable;
     }
 };

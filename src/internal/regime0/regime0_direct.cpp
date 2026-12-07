@@ -1,6 +1,6 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
-#include "fafft/regime0_direct.hpp"
+#include "core/regime0_direct.hpp"
 #include "regime0_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
@@ -11,7 +11,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace fafft {
+namespace cheetah_core {
 
 using r0_gfni::copy_shard_avx2;
 using r0_gfni::gf256_matmul_dispatch_range;
@@ -1873,6 +1873,6 @@ CodecStatus Regime0DirectGF65536::encode_slice_zero_null(const void* const* data
     return CodecStatus::Ok;
 }
 
-}  // namespace fafft
+}  // namespace cheetah_core
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

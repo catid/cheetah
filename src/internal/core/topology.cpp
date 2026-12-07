@@ -1,4 +1,4 @@
-#include "fafft/topology.hpp"
+#include "core/topology.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -25,7 +25,7 @@
 # include <malloc.h>
 #endif
 
-namespace fafft {
+namespace cheetah_core {
 
 namespace {
 
@@ -1530,4 +1530,4 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
     }
 }
 
-}  // namespace fafft
+}  // namespace cheetah_core

@@ -9,20 +9,20 @@
 #include "vec_ops_avx2.hpp"
 #include "portable_kernels_template.hpp"
 
-namespace fafft::portable {
+namespace cheetah_core::portable {
 
 const PortableKernelTable& get_portable_kernels_avx2() noexcept {
     return PortableKernelImpl<Avx2LutOps>::portable_table();
 }
 
-}  // namespace fafft::portable
+}  // namespace cheetah_core::portable
 
-namespace fafft::shard_ec {
+namespace cheetah_core::shard_ec {
 
 const ShardECKernelTable& get_shard_ec_kernels_avx2() noexcept {
     return PortableKernelImpl<Avx2LutOps>::shard_ec_table();
 }
 
-}  // namespace fafft::shard_ec
+}  // namespace cheetah_core::shard_ec
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

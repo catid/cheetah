@@ -15,7 +15,7 @@
 #include <cstring>
 
 #include "cheetah_compiler.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf65536_tower.hpp"
 #include "split_nibble_tables.hpp"
 
 namespace {
@@ -176,9 +176,9 @@ CHEETAH_FORCE_INLINE void neon_pmull_tower16_acc(
     uint8x16_t& c0_lo, uint8x16_t& c0_hi,
     uint8x16_t& c1_lo, uint8x16_t& c1_hi,
     poly8x16_t pa0, poly8x16_t pa1, poly8x16_t pa_s,
-    const fafft::TowerTwiddle& tw) noexcept {
-    if (tw.kind == fafft::TwiddleKind::Zero) return;
-    if (tw.kind == fafft::TwiddleKind::One || tw.kind == fafft::TwiddleKind::Subfield) {
+    const cheetah_core::TowerTwiddle& tw) noexcept {
+    if (tw.kind == cheetah_core::TwiddleKind::Zero) return;
+    if (tw.kind == cheetah_core::TwiddleKind::One || tw.kind == cheetah_core::TwiddleKind::Subfield) {
         const poly8x16_t vk = neon_dup_p8(tw.k0);
         neon_pmull_p8_acc(c0_lo, c0_hi, pa0, vk);
         neon_pmull_p8_acc(c1_lo, c1_hi, pa1, vk);
@@ -206,8 +206,8 @@ CHEETAH_FORCE_INLINE void neon_pmull_tower32_acc(
     uint8x16_t& c2_lo, uint8x16_t& c2_hi,
     uint8x16_t& c3_lo, uint8x16_t& c3_hi,
     uint8x16_t a0, uint8x16_t a1, uint8x16_t a2, uint8x16_t a3,
-    const fafft::Tower32Twiddle& tw) noexcept {
-    using fafft::Twiddle32Kind;
+    const cheetah_core::Tower32Twiddle& tw) noexcept {
+    using cheetah_core::Twiddle32Kind;
     if (tw.kind == Twiddle32Kind::Zero) return;
     const poly8x16_t pa0 = vreinterpretq_p8_u8(a0);
     const poly8x16_t pa1 = vreinterpretq_p8_u8(a1);
@@ -1782,7 +1782,7 @@ struct NeonOps {
     CHEETAH_NOINLINE static void bary_accum_gf32_16_block(
         uint8_t* const* __restrict dsts,
         const uint8_t* const* __restrict srcs,
-        const fafft::Tower32Twiddle* const* __restrict tws,
+        const cheetah_core::Tower32Twiddle* const* __restrict tws,
         uint32_t count,
         size_t pos,
         size_t plane_step,
@@ -1854,7 +1854,7 @@ struct NeonOps {
         uint32_t k_out,
         uint8_t* const* __restrict dsts,
         const uint8_t* const* __restrict srcs,
-        const fafft::Tower32Twiddle* const* __restrict tws,
+        const cheetah_core::Tower32Twiddle* const* __restrict tws,
         uint32_t count,
         size_t off,
         size_t len,
@@ -1870,7 +1870,7 @@ struct NeonOps {
         for (uint32_t d0 = 0u; d0 < k_out; d0 += 2u) {
             const uint32_t cnt_d = (k_out - d0 >= 2u) ? 2u : 1u;
             uint8_t* const* d_blk = dsts + d0;
-            const fafft::Tower32Twiddle* const* t_blk = tws + d0;
+            const cheetah_core::Tower32Twiddle* const* t_blk = tws + d0;
             if (cnt_d == 2u) {
                 for (size_t pos = 0u; pos < full128; pos += 128u) {
                     bary_accum_gf32_16_block<2u>(d_blk, srcs, t_blk, count, off + pos, 32u, first_batch);

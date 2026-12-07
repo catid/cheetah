@@ -15,7 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace fafft::shard_ec {
+namespace cheetah_core::shard_ec {
 
 struct ShardECKernelTable {
     const char* isa_name;
@@ -198,4 +198,4 @@ const ShardECKernelTable& get_shard_ec_kernels_neon() noexcept;
 //   4 = CHEETAH_ISA_AVX2_GFNI, 5 = CHEETAH_ISA_NEON (unknown/unavailable falls back to Scalar).
 const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept;
 
-}  // namespace fafft::shard_ec
+}  // namespace cheetah_core::shard_ec

@@ -8,20 +8,20 @@
 #include "vec_ops_neon.hpp"
 #include "portable_kernels_template.hpp"
 
-namespace fafft::portable {
+namespace cheetah_core::portable {
 
 const PortableKernelTable& get_portable_kernels_neon() noexcept {
     return PortableKernelImpl<NeonOps>::portable_table();
 }
 
-}  // namespace fafft::portable
+}  // namespace cheetah_core::portable
 
-namespace fafft::shard_ec {
+namespace cheetah_core::shard_ec {
 
 const ShardECKernelTable& get_shard_ec_kernels_neon() noexcept {
     return PortableKernelImpl<NeonOps>::shard_ec_table();
 }
 
-}  // namespace fafft::shard_ec
+}  // namespace cheetah_core::shard_ec
 
 #endif  // defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64)

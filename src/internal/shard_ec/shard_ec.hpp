@@ -11,9 +11,9 @@
 #include <cstdint>
 
 #include "cheetah.h"
-#include "fafft/codec_api.hpp"
+#include "core/codec_api.hpp"
 
-namespace fafft::shard_ec {
+namespace cheetah_core::shard_ec {
 
 // Unified checked sizing for cheetah_plan_verify_workspace_bytes():
 //   Returns true and sets `out_bytes` (which MAY be 0 for valid 0-byte XOR-only codecs!)
@@ -26,7 +26,7 @@ bool layout_verify_workspace(const IErasureCodec* codec,
 
 // Unified checked sizing for cheetah_plan_correct_workspace_bytes():
 //   Returns true and sets `out_bytes` (> 0) on valid supported plans;
-//   returns false on invalid size, R == 0, explicit FAFFT*, or target-width overflow.
+//   returns false on invalid size, R == 0, or target-width overflow.
 bool layout_correct_workspace(const IErasureCodec* codec,
                               uint32_t K,
                               uint32_t R,
@@ -67,4 +67,4 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                                    size_t workspace_bytes,
                                    PinnedThreadPool* pool);
 
-}  // namespace fafft::shard_ec
+}  // namespace cheetah_core::shard_ec

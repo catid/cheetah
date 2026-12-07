@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace fafft::r0_gfni {
+namespace cheetah_core::r0_gfni {
 
 void copy_shard_avx2(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept;
 
@@ -54,4 +54,4 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    bool row0_is_ones = false,
                                    bool col0_is_ones = false) noexcept;
 
-}  // namespace fafft::r0_gfni
+}  // namespace cheetah_core::r0_gfni

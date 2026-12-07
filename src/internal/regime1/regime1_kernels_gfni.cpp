@@ -10,9 +10,9 @@
 #include <cstring>
 #include <immintrin.h>
 
-#include "fafft/gf256.hpp"
+#include "core/gf256.hpp"
 
-namespace fafft::r1_gfni {
+namespace cheetah_core::r1_gfni {
 
 namespace {
 
@@ -2743,6 +2743,6 @@ CHEETAH_NOINLINE void formal_deriv_general_row_gfni(uint8_t* slab, uint32_t r, u
     }
 }
 
-}  // namespace fafft::r1_gfni
+}  // namespace cheetah_core::r1_gfni
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

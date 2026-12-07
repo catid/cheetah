@@ -9,10 +9,10 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf65536_tower.hpp"
 #include "regime2b/r2b32_kernel_table.hpp"
 
-namespace fafft::portable {
+namespace cheetah_core::portable {
 
 struct PortableKernelTable {
     const char* isa_name;
@@ -96,7 +96,7 @@ struct PortableKernelTable {
                                       const TowerTwiddle& tw23) noexcept;
 
     // Full PhiLCH32 (Regime 2B GF(2^32) up to 16.7M shards) kernel table for this ISA
-    const fafft::r2b32::R2B32KernelTable* r2b32;
+    const cheetah_core::r2b32::R2B32KernelTable* r2b32;
 };
 
 const PortableKernelTable& get_portable_kernels_scalar() noexcept;
@@ -110,4 +110,4 @@ const PortableKernelTable& get_portable_kernels_avx2() noexcept;
 const PortableKernelTable& get_portable_kernels_neon() noexcept;
 #endif
 
-}  // namespace fafft::portable
+}  // namespace cheetah_core::portable

@@ -10,10 +10,10 @@
 #include <cstring>
 #include <immintrin.h>
 
-#include "fafft/gf256.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 
-namespace fafft::r0_gfni {
+namespace cheetah_core::r0_gfni {
 
 namespace {
 
@@ -640,6 +640,6 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
     while (r + 1u <= num_dst) { run_row_block(r, 1u); r += 1u; }
 }
 
-}  // namespace fafft::r0_gfni
+}  // namespace cheetah_core::r0_gfni
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

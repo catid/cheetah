@@ -7,10 +7,10 @@
 #include <memory>
 
 #include "cheetah.h"
-#include "fafft/codec_api.hpp"
+#include "core/codec_api.hpp"
 #include "portable_kernels.hpp"
 
-namespace fafft::portable {
+namespace cheetah_core::portable {
 
 // Return the PortableKernelTable for a resolved non-GFNI ISA.
 // Returns nullptr if `isa` is unsupported on this architecture/build.
@@ -21,4 +21,4 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
 std::unique_ptr<IErasureCodec> make_portable_codec(const ScheduleConfig& sc,
                                                    CheetahCpuIsa isa);
 
-}  // namespace fafft::portable
+}  // namespace cheetah_core::portable

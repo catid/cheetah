@@ -12,10 +12,10 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "fafft/codec_api.hpp"
-#include "fafft/topology.hpp"
+#include "core/codec_api.hpp"
+#include "core/topology.hpp"
 
-namespace fafft::dispatch {
+namespace cheetah_core::dispatch {
 
 struct OptimalDispatchEntry {
     uint32_t N = 0;
@@ -31492,4 +31492,4 @@ constexpr PinningPolicy select_optimal_pinning(uint32_t N,
     return select_optimal_dispatch(N, K, shard_bytes, max_threads).pinning_policy;
 }
 
-}  // namespace fafft::dispatch
+}  // namespace cheetah_core::dispatch

@@ -13,11 +13,11 @@
 #include <cstring>
 #include <limits>
 
-#include "fafft/gf256.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
-namespace fafft::shard_ec {
+namespace cheetah_core::shard_ec {
 
 // ============================================================================
 // Runtime ISA Kernel Table Dispatch (Defined ONLY in this Baseline-ISA TU)
@@ -7490,7 +7490,7 @@ bool validate_writable_commit_disjoint(uint32_t K,
                                        uint8_t* scratch_bytes,
                                        size_t scratch_cap,
                                        bool& borrowed_scratch) noexcept {
-    using namespace fafft::overlap;
+    using namespace cheetah_core::overlap;
     borrowed_scratch = false;
     const uint32_t w_par = correct_all ? m_P : 0u;
     const uint32_t W = m_D + w_par;
@@ -8782,4 +8782,4 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     return CHEETAH_UNCORRECTABLE;
 }
 
-}  // namespace fafft::shard_ec
+}  // namespace cheetah_core::shard_ec

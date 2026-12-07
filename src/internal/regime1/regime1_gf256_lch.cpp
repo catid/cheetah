@@ -1,6 +1,6 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
-#include "fafft/regime1_gf256_lch.hpp"
+#include "core/regime1_gf256_lch.hpp"
 #include "regime1_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
@@ -14,9 +14,9 @@
 #include <stdexcept>
 #include <vector>
 
-#include "fafft/topology.hpp"
+#include "core/topology.hpp"
 
-namespace fafft {
+namespace cheetah_core {
 namespace {
 
 using r1_gfni::GF256DecoupledF4Prepared;
@@ -5064,6 +5064,6 @@ std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config) 
     return std::make_unique<Regime1GF256LCH>(config);
 }
 
-}  // namespace fafft
+}  // namespace cheetah_core
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

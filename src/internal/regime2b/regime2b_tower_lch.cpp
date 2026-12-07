@@ -1,6 +1,6 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
-#include "fafft/regime2b_tower_lch.hpp"
+#include "core/regime2b_tower_lch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,11 +13,11 @@
 #include <stdexcept>
 #include <vector>
 
-namespace fafft {
+namespace cheetah_core {
 
 namespace {
 
-using namespace fafft::r2b_gfni;
+using namespace cheetah_core::r2b_gfni;
 
 struct R2bPtrSlice {
     const uint8_t* const* u8 = nullptr;
@@ -6497,6 +6497,6 @@ std::unique_ptr<IErasureCodec> make_regime2b_codec(const ScheduleConfig& config)
     return std::make_unique<Regime2BTowerLCH>(config);
 }
 
-}  // namespace fafft
+}  // namespace cheetah_core
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

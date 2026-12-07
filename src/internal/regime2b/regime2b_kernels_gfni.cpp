@@ -13,10 +13,10 @@
 #include <intrin.h>
 #endif
 
-#include "fafft/gf256.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 
-namespace fafft::r2b_gfni {
+namespace cheetah_core::r2b_gfni {
 
 namespace {
 
@@ -4241,6 +4241,6 @@ void sfence_x86() noexcept {
     _mm_sfence();
 }
 
-}  // namespace fafft::r2b_gfni
+}  // namespace cheetah_core::r2b_gfni
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

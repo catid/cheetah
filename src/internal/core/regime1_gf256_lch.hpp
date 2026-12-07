@@ -5,10 +5,10 @@
 #include <memory>
 #include <vector>
 
-#include "fafft/codec_api.hpp"
-#include "fafft/gf256.hpp"
+#include "core/codec_api.hpp"
+#include "core/gf256.hpp"
 
-namespace fafft {
+namespace cheetah_core {
 
 // ============================================================================
 // Regime 1 (N = 1..256): Native GF(2^8) (0x11B) Pruned/Truncated LCH-AFFT
@@ -125,4 +125,4 @@ private:
 // Factory hook matching src/optimizer/level2_systems_hc.cpp (`make_regime1_codec(sc)`).
 std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config);
 
-}  // namespace fafft
+}  // namespace cheetah_core

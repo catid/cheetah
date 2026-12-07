@@ -5,9 +5,9 @@
 #include <cstdint>
 #include <limits>
 
-#include "fafft/topology.hpp"
+#include "core/topology.hpp"
 
-namespace fafft {
+namespace cheetah_core {
 
 // ============================================================================
 // Overflow-Checked Workspace Sizing & Layout Helpers (Shared Across All Codecs)
@@ -734,4 +734,4 @@ inline const char* to_string(CodecStatus s) noexcept {
     return "Unknown";
 }
 
-}  // namespace fafft
+}  // namespace cheetah_core

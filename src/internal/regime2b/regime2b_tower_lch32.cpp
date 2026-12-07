@@ -23,11 +23,11 @@
 #endif
 
 #include "cheetah_compiler.hpp"
-#include "fafft/gf256.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
-namespace fafft {
+namespace cheetah_core {
 
 namespace {
 
@@ -7870,4 +7870,4 @@ bool Regime2BTowerLCH32::will_use_direct_nt(size_t shard_bytes,
     return impl_->effective_nt_for(shard_bytes, ws, pool);
 }
 
-}  // namespace fafft
+}  // namespace cheetah_core

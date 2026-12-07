@@ -15,10 +15,10 @@
 #endif
 
 #include "cheetah_compiler.hpp"
-#include "fafft/gf256.hpp"
-#include "fafft/gf65536_tower.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 
-namespace fafft::r2b32 {
+namespace cheetah_core::r2b32 {
 
 namespace {
 
@@ -2455,6 +2455,6 @@ const R2B32KernelTable& r2b32_kernels_avx2_gfni() noexcept {
     return kR2B32GfniTable;
 }
 
-}  // namespace fafft::r2b32
+}  // namespace cheetah_core::r2b32
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

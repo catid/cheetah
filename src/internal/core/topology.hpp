@@ -18,7 +18,7 @@
 # include <intrin.h>
 #endif
 
-namespace fafft {
+namespace cheetah_core {
 
 // ============================================================================
 // Portable CPU Spin-Wait Relax & Overflow-Safe 64/32-bit Scaling Helpers
@@ -380,4 +380,4 @@ private:
     alignas(64) std::atomic<bool> stop_{false};
 };
 
-}  // namespace fafft
+}  // namespace cheetah_core
