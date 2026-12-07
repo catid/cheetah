@@ -4,7 +4,7 @@ Publication-quality benchmark plotter and Markdown table generator for Cheetah
 (full-range N = 16 .. 16,777,216 = 2^24) and apples-to-apples comparisons vs
 Actual Upstream Leopard (v1 & v2) and Intel ISA-L v2.31.0 (N <= 65,536).
 
-Generates 10 high-DPI (300 DPI) PNG charts readable on both light & dark GitHub themes
+Generates 11 high-DPI (300 DPI) PNG charts readable on both light & dark GitHub themes
 (with all N > 256 Leopard-comparison headline suites split into vertical, near-square
 A/B pairs for high-magnification social sharing):
   1. docs/charts/cheetah_full_range_16m.png
@@ -38,6 +38,7 @@ import argparse
 import csv
 import math
 import os
+import re
 import sys
 import tempfile
 from collections import defaultdict
@@ -195,12 +196,23 @@ def setup_square_rcparams() -> None:
     })
 
 
+def fmt_binary_units(label: str) -> str:
+    """Normalize legacy power-of-2 CSV unit suffixes ('64KB', '256KB', '1MB', '2GB') to IEC KiB/MiB/GiB for display."""
+    s = re.sub(r"(?<![0-9.])1\.4KB\b", "1408 B", label)
+    s = re.sub(r"(?<![0-9.])(1|4|64|256)KB\b", r"\1 KiB", s)
+    s = re.sub(r"(?<![0-9.])1MB\b", "1 MiB", s)
+    s = re.sub(r"(?<![0-9.])([1-4])GB\b", r"\1 GiB", s)
+    s = re.sub(r"(?<![0-9.])(64|256|512)B\b", r"\1 B", s)
+    return s
+
+
 def fmt_workload_2line(label: str) -> str:
-    """Convert '4096+1024 (64KB)' -> '4096+1024\\n(64KB)' for crisp horizontal x-ticks."""
-    idx = label.find(" (")
+    """Convert '4096+1024 (64KB)' -> '4096+1024\\n(64 KiB)' for crisp horizontal x-ticks."""
+    disp = fmt_binary_units(label)
+    idx = disp.find(" (")
     if idx != -1:
-        return label[:idx] + "\n" + label[idx + 1:]
-    return label
+        return disp[:idx] + "\n" + disp[idx + 1:]
+    return disp
 
 
 def fmt_n_tick(x: float, _pos: int = 0) -> str:
@@ -1165,7 +1177,7 @@ def plot_headline_large_mt_b_random_dec(rows: List[Dict[str, Any]], out_path: Pa
     ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
 
     box_kw = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="#E2E8F0", linewidth=0.8, pad=3.0)
-    ax.text(490, ymax_top * 0.85, "Cheetah AUTO Wins Every Point;\nFAFFT Leads 2 GiB DRAM Random",
+    ax.text(490, ymax_top * 0.85, "Cheetah AUTO Beats Leopard at Every Point;\nFAFFT Leads 2 GiB DRAM Random",
             fontsize=9.2, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
 
     fafft_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "cheetah_fafft"), None)
@@ -1483,7 +1495,7 @@ def plot_small_1t(rows: List[Dict[str, Any]], out_path: Path) -> None:
                 if isg["decode_goodput_gbs"] > 0:
                     isal_max = max(isal_max, r["decode_goodput_gbs"] / isg["decode_goodput_gbs"])
     sub_line = (
-        f"Cheetah Competitive on Small-N Encode, Leads All 1T Decodes & Beats ISA-L up to {isal_max:.0f}× at N = 64..256"
+        f"Cheetah Competitive on Small-N Encode, Leads Leopard on All 1T Decodes & Beats ISA-L up to {isal_max:.0f}× at N = 64..256"
         if isal_max >= 2.0
         else "Cheetah vs Upstream Leopard (v1 & v2) and Intel ISA-L v2.31 (N = 16..256, 1T)"
     )
@@ -1584,7 +1596,7 @@ def _plot_workloads_2x2(
                         )
 
             ax.set_xticks(x)
-            ax.set_xticklabels(labels, rotation=15, ha="right", fontsize=8.5)
+            ax.set_xticklabels([fmt_binary_units(wl) for wl in labels], rotation=15, ha="right", fontsize=8.5)
             ax.set_ylim(0, max(1.0, ymax * (1.30 if show_speedup_badges else 1.24)))
             if col_i == 0:
                 ax.set_ylabel("Goodput (GB/s)")
@@ -1647,9 +1659,9 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
         ("12288+4096_4K",    "12K+4K\n4 KiB\n(PhiLCH16)"),
         ("43690+21846_4K",   "43.7K+21.8K\n4 KiB\n(Spill)"),
         ("98304+32768_4K",   "98K+33K\n4 KiB\n(PhiLCH32)"),
-        ("524288+524288_4K", "524K+524K\n4 KiB\n(2 GiB)"),
-        ("4194248+56_4K",    "4.19M+56\n4 KiB\n(16 GiB)"),
-        ("16777152+64_4K",   "16.7M+64\n4 KiB\n(64 GiB)"),
+        ("524288+524288_4K", "524K+524K\n4 KiB\n(2 GiB data)"),
+        ("4194248+56_4K",    "4.19M+56\n4 KiB\n(16 GiB data)"),
+        ("16777152+64_4K",   "16.7M+64\n4 KiB\n(64 GiB data)"),
     ]
 
     lut: Dict[Tuple[str, str, int, str], Dict[str, Any]] = {}
@@ -1660,6 +1672,8 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
 
     # Prefer AVX2_GFNI; fall back to whatever ISA is present in synthetic self-tests
     isa = "AVX2_GFNI" if any(r["isa"] == "AVX2_GFNI" for r in sec_rows) else sec_rows[0]["isa"]
+    isa_disp = "Strictly 256-bit VEX AVX2+GFNI" if isa == "AVX2_GFNI" else f"ISA: {isa}"
+    isa_footer = "Strictly 256-bit VEX AVX2+GFNI (0 EVEX)" if isa == "AVX2_GFNI" else f"ISA: {isa}"
     active = [(s, lbl) for s, lbl in shape_order if (isa, s, 64, "encode") in lut]
     if not active:
         return
@@ -1685,8 +1699,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
         if ops == ("correct_bige", "correct_mix") and shape in pinned_bige:
             pop, pec = pinned_bige[shape]
             r = lut_ec.get((isa, shape, thr, pop, pec))
-            if r is not None:
-                return float(r[field])
+            return float(r[field]) if r is not None else None
         for op in ops:
             r = lut.get((isa, shape, thr, op))
             if r is not None:
@@ -1696,7 +1709,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13.6, 9.8), dpi=300, sharex=True)
     fig.suptitle(
         "Cheetah-RS Shard-Level Error Detection & Self-Healing: N = 14 to 16,777,216 (2²⁴) Shards\n"
-        "Zero Wire-Format Changes (2e + s ≤ R Exact MDS) • Strictly 256-bit AVX2+GFNI • Threadripper 9980X",
+        f"Zero Wire-Format Changes (2e + s ≤ R Exact MDS) • {isa_disp} • Threadripper 9980X",
         y=0.986, fontweight="bold", color="#0F172A",
     )
 
@@ -1718,7 +1731,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
 
     bar_specs = [
         ("Encode (baseline)",                 ("encode",),                             "#D55E00"),
-        ("Verify (clean, 0-buf)",             ("verify_clean",),                       "#0072B2"),
+        ("Verify (clean, fused)",             ("verify_clean",),                       "#0072B2"),
         ("Correct (0-err clean)",             ("correct_0e",),                         "#009E73"),
         ("Correct (1-err)",                   ("correct_1e",),                         "#E69F00"),
         ("Correct (large-e: 16–100 / mix)",   ("correct_bige", "correct_mix"),         "#CC79A7"),
@@ -1751,7 +1764,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
                  bbox=dict(facecolor="#D1FAE5", edgecolor="#6EE7B7", pad=2.2, lw=0.8), **pkw)
         ax1.text(4.5, pill_y, "PhiLCH16\n(N ≤ 65,536)", color="#B45309",
                  bbox=dict(facecolor="#FEF3C7", edgecolor="#FCD34D", pad=2.2, lw=0.8), **pkw)
-        ax1.text(7.5, pill_y, "Double-Subfield PhiLCH32 — Beyond 2¹⁶ Ceiling\n(N = 131K .. 16.7M Shards, up to 64 GiB Stripes)", color="#6B21A8",
+        ax1.text(7.5, pill_y, "Double-Subfield PhiLCH32 — Beyond 2¹⁶ Ceiling\n(N = 131K .. 16.7M Shards, up to 64 GiB Orig. Data)", color="#6B21A8",
                  bbox=dict(facecolor="#EDE9FE", edgecolor="#C4B5FD", pad=2.4, lw=0.9), **pkw)
 
         # Clean non-overlapping hero value annotations on Panel A
@@ -1779,7 +1792,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
         v8_e16 = get_metric("4194248+56_4K", 64, ("correct_bige",), "throughput_gbs")
         if v8_e16:
             ax1.annotate(
-                f"4.19M (16 GiB)\ne=16: {v8_e16:.1f} GB/s",
+                f"4.19M (16 GiB data)\ne=16: {v8_e16:.1f} GB/s",
                 xy=(8 + offsets[4], v8_e16), xytext=(7.25, 290.0),
                 ha="center", va="center", fontsize=7.6, fontweight="bold", color="#0F172A",
                 bbox=c_box, arrowprops=dict(color="#CC79A7", **akw), zorder=12,
@@ -1788,7 +1801,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
         v9_v = get_metric("16777152+64_4K", 64, ("verify_clean",), "throughput_gbs")
         if v9_c1 and v9_v:
             ax1.annotate(
-                f"16.7M (2²⁴, 64 GiB)\nVerify {v9_v:.1f} • 1e {v9_c1:.1f} GB/s\n(1.00× Encode!)",
+                f"16.7M (2²⁴, 64 GiB data)\nVerify {v9_v:.1f} • 1e {v9_c1:.1f} GB/s\n(1.00× Encode Time!)",
                 xy=(9 + offsets[3], v9_c1), xytext=(8.72, 760.0),
                 ha="center", va="center", fontsize=7.7, fontweight="bold", color="#9A3412",
                 bbox=h_box, arrowprops=dict(color="#D55E00", **akw), zorder=12,
@@ -1841,16 +1854,16 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
         ver_rng = f"{min(ver_ratios):.2f}×–{max(ver_ratios):.2f}×" if ver_ratios else "≤1.0×"
         c0_rng = f"{min(c0_ratios):.2f}×–{max(c0_ratios):.2f}×" if c0_ratios else "≤1.3×"
         ax2.text(
-            7.45, 0.44, f"1.0× Parity Band: Fused Verify Runs at {ver_rng} Encode\nAcross Every Regime (Clean Scrub: {c0_rng})",
-            ha="center", va="center", fontsize=7.9, fontweight="bold", color="#166534",
+            7.45, 0.44, f"1.0× Parity Band: Fused Verify Runs at {ver_rng} Encode Time\nAcross All 10 Plotted 64T Shapes (Correct 0-err: {c0_rng})",
+            ha="center", va="center", fontsize=7.8, fontweight="bold", color="#166534",
             bbox=dict(facecolor="#F0FDF4", alpha=0.96, edgecolor="#86EFAC", lw=0.85, pad=2.6), zorder=11,
         )
         r9_1e = get_metric("16777152+64_4K", 64, ("correct_1e",), "ratio_vs_encode")
         r9_16 = get_metric("16777152+64_4K", 64, ("correct_bige",), "ratio_vs_encode")
         if r9_1e and r9_16:
             ax2.annotate(
-                f"16.7M (64 GiB)\n1e: {r9_1e:.2f}× • e=16: {r9_16:.2f}× enc",
-                xy=(9.0, r9_16), xytext=(8.2, 6.2),
+                f"16.7M (64 GiB data)\n1e: {r9_1e:.2f}× • e=16: {r9_16:.2f}× enc time",
+                xy=(9.0, r9_16), xytext=(8.15, 6.2),
                 ha="center", va="center", fontsize=7.8, fontweight="bold", color="#0F172A",
                 bbox=dict(facecolor="#FFF7ED", alpha=0.96, edgecolor="#D55E00", lw=1.0, pad=2.5),
                 arrowprops=dict(arrowstyle="-|>", mutation_scale=10, lw=1.15, color="#D55E00", shrinkB=4),
@@ -1859,9 +1872,9 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
 
     fig.text(
         0.5, 0.008,
-        "Idle AMD Threadripper 9980X (64C/128T) • GCC 13.3 -O3 • Strictly 256-bit VEX AVX2+GFNI (0 EVEX) • CLOCK_MONOTONIC_RAW median (3–31 runs).\n"
-        "Large-e bars/points show e=16 (200+50, 4.19M, 16.7M), e=20 (192+64), e=100 (12K..524K); Direct GF(2⁸) (R=4) shows mixed e=1, s=2 (results/shard_ec_benchmarks.csv).",
-        ha="center", va="bottom", fontsize=7.7, color="#475569",
+        f"Idle AMD Threadripper 9980X (64C/128T) • GCC 13.3 -O3 • {isa_footer} • CLOCK_MONOTONIC_RAW median (3–31 runs).\n"
+        "Large-e bars/points show e=16 (200+50, 4.19M, 16.7M), e=20 (192+64), e=100 (12K..524K); Direct GF(2⁸) (R=4) shows mixed e=1, s=2; GiB = orig. data K·S (results/shard_ec_benchmarks.csv).",
+        ha="center", va="bottom", fontsize=7.6, color="#475569",
     )
     plt.tight_layout(rect=[0.0, 0.042, 1.0, 0.935], h_pad=2.3)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1923,7 +1936,11 @@ def generate_markdown_tables(
                     if r64 else "—"
                 )
                 mt_t_str = f"{r64['resolved_threads']}T" if r64 else "—"
-                ws_str = f"{r64['workspace_mib']:.1f} MiB" if r64 else "—"
+                if r64:
+                    ws_mib = r64["workspace_mib"]
+                    ws_str = f"{ws_mib:.2f} MiB" if (0.0 < ws_mib < 0.1) else f"{ws_mib:.1f} MiB"
+                else:
+                    ws_str = "—"
                 lines.append(
                     f"| {n:,} (`2^{p}`) | `{ref['K']:,}+{ref['R']:,}` | {s_str} | {eng} | {t1_str} | {t64_str} | {mt_t_str} | {ws_str} |"
                 )
@@ -1956,7 +1973,7 @@ def generate_markdown_tables(
                     if r64 else "—"
                 )
                 ws_str = f"{r64['workspace_mib']:.1f} MiB" if r64 else "—"
-                lines.append(f"| {lbl} | {s_str} | {stripe_str} | {t1_str} | {t64_str} | {ws_str} |")
+                lines.append(f"| {fmt_binary_units(lbl)} | {s_str} | {stripe_str} | {t1_str} | {t64_str} | {ws_str} |")
             lines.append("")
 
     if nogfni_rows:
@@ -1986,12 +2003,12 @@ def generate_markdown_tables(
                     if r64 else "—"
                 )
                 mt_t_str = f"{r64['resolved_threads']}T" if r64 else "—"
-                lines.append(f"| {lbl} | {eng} | {t1_str} | {t64_str} | {mt_t_str} |")
+                lines.append(f"| {fmt_binary_units(lbl)} | {eng} | {t1_str} | {t64_str} | {mt_t_str} |")
             lines.append("")
 
     lines.append("### Headline Large-Code (`256 < N <= 65,536`) Benchmark Charts vs Leopard (v1 & v2)")
     lines.append("")
-    lines.append("> In all `Enc / Dec` comparison tables below (`results/vs_actual_leopard.csv`), `Enc` is systematic encode goodput and `Dec` is **max-data erasure decode** goodput (shuffled `E_d = M = R` lost data shards; seeded uniform random decode is shown in Part B above).")
+    lines.append("> In all `Enc / Dec` comparison tables below (`results/vs_actual_leopard.csv`), `Enc` is systematic encode goodput and `Dec` is **max-data erasure decode** goodput (shuffled `E_d = M = R` lost data shards; seeded uniform random decode is shown in Part B below).")
     lines.append("")
     lines.append("| Part A | Part B |")
     lines.append("| :---: | :---: |")
@@ -2128,7 +2145,7 @@ def generate_markdown_tables(
             l2x = lut.get((wl, "leopard2_avx512"))
             l2u = lut.get((wl, "leopard2_auto"))
             isg = lut.get((wl, "isal_gfni"))
-            row_cells = [wl, f"**{fmt_pair(ch)}**", fmt_pair(l1), fmt_pair(l2a), fmt_pair(l2g), fmt_pair(l2x)]
+            row_cells = [fmt_binary_units(wl), f"**{fmt_pair(ch)}**", fmt_pair(l1), fmt_pair(l2a), fmt_pair(l2g), fmt_pair(l2x)]
             if has_l2u:
                 row_cells.append(fmt_pair(l2u))
             if has_isg:
@@ -2284,7 +2301,10 @@ def generate_markdown_tables(
         lines.append("")
         lines.append(
             "> Measured on an idle **AMD Ryzen Threadripper 9980X (64C/128T)** (`CLOCK_MONOTONIC_RAW` median of 3–31 runs, GCC 13.3 `-O3`, "
-            "exact `2e + s <= R` MDS recovery verified on every call, zero wire-format changes). Full 478-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)."
+            "exact `2e + s <= R` MDS recovery verified on every call, zero wire-format changes). "
+            "Throughput values report original-payload goodput (`K·S / t_median`, SI decimal GB/s). "
+            "Parenthesized ratios in **Verify (Clean)** and **Correct (`0e`)** report **operation latency divided by encode latency** (`t_op / t_enc`; `< 1.00×` is faster than encode, `> 1.00×` is slower). "
+            "Full 478-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)."
         )
         lines.append("")
         lines.append("![Cheetah Shard-EC Performance](charts/cheetah_shard_ec.png)")
@@ -2319,7 +2339,7 @@ def generate_markdown_tables(
                 lc1_s = f"{l1['throughput_gbs']:.2f} / {c1['throughput_gbs']:.2f}" if (l1 and c1) else "—"
                 c4, cm = ops.get("correct_4e"), ops.get("correct_mix")
                 if c4 and cm:
-                    c4m_s = f"{c4['throughput_gbs']:.2f} / {cm['throughput_gbs']:.2f}"
+                    c4m_s = f"{c4['throughput_gbs']:.2f} / {cm['throughput_gbs']:.2f} (`e={cm['e_cnt']},s={cm['s_cnt']}`)"
                 elif cm:
                     c4m_s = f"— / {cm['throughput_gbs']:.2f} (`e={cm['e_cnt']},s={cm['s_cnt']}`)"
                 else:
@@ -2331,7 +2351,8 @@ def generate_markdown_tables(
                     big_s = f"{cb1['throughput_gbs']:.2f} (`e={cb1['e_cnt']}`)"
                 else:
                     big_s = "—"
-                ws_s = f"{fmt_ws_bytes(ref['verify_ws_bytes'])} / {fmt_ws_bytes(ref['correct_ws_bytes'])}"
+                cor_ws_s = fmt_ws_bytes(ref['correct_ws_bytes']) if c0 is not None else "—"
+                ws_s = f"{fmt_ws_bytes(ref['verify_ws_bytes'])} / {cor_ws_s}"
                 lines.append(
                     f"| `{ref['K']:,}+{ref['R']:,}` ({s_str}) | `{ref['engine']}` | {enc_s} | {ver_s} | {c0_s} | {lc1_s} | {c4m_s} | {big_s} | {ws_s} |"
                 )
@@ -2458,8 +2479,8 @@ def run_self_test() -> None:
         fr_rows = load_full_range_csv(fr_csv)
 
         ng_csv = tdir / "mock_nogfni.csv"
-        ng_raw = [dict(fr_raw[0], group="nogfni_avx2", label="10+4 (1.4KB)", isa="AVX2", resolved_threads=1),
-                  dict(fr_raw[21], group="nogfni_avx2", label="10+4 (1.4KB)", isa="AVX2", resolved_threads=1)]
+        ng_raw = [dict(fr_raw[0], group="nogfni_avx2", label="12+4 (64KB)", isa="AVX2", resolved_threads=1),
+                  dict(fr_raw[21], group="nogfni_avx2", label="12+4 (64KB)", isa="AVX2", resolved_threads=1)]
         with ng_csv.open("w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fr_fields)
             w.writeheader()
@@ -2474,15 +2495,22 @@ def run_self_test() -> None:
         sec_raw: List[Dict[str, Any]] = []
         for shp, k, r, sb, eng, bige in (
             ("10+4_1M", 10, 4, 1048576, "DIRECT", 0),
+            ("60+4_64K", 60, 4, 65536, "DIRECT", 0),
             ("192+64_64K", 192, 64, 65536, "GF8_LCH", 20),
+            ("200+50_64K", 200, 50, 65536, "GF8_LCH", 16),
             ("12288+4096_4K", 12288, 4096, 4096, "TOWER_LCH", 100),
+            ("43690+21846_4K", 43690, 21846, 4096, "TOWER_LCH", 100),
+            ("98304+32768_4K", 98304, 32768, 4096, "TOWER_LCH", 100),
+            ("524288+524288_4K", 524288, 524288, 4096, "TOWER_LCH", 100),
+            ("4194248+56_4K", 4194248, 56, 4096, "TOWER_LCH", 16),
             ("16777152+64_4K", 16777152, 64, 4096, "TOWER_LCH", 16),
         ):
             for thr, base in ((1, 10.0), (64, 100.0)):
+                mix_e = 1 if r == 4 else 3
                 for op, mult, ec, sc in (
                     ("encode", 1.0, 0, 0), ("verify_clean", 1.1, 0, 0),
                     ("correct_0e", 1.05, 0, 0), ("locate_1e", 0.5, 1, 0),
-                    ("correct_1e", 0.45, 1, 0), ("correct_mix", 0.4, 1, 2),
+                    ("correct_1e", 0.45, 1, 0), ("correct_mix", 0.4, mix_e, 2),
                 ):
                     sec_raw.append({
                         "shape": shp, "K": k, "R": r, "N": k + r, "shard_bytes": sb,
@@ -2492,6 +2520,14 @@ def run_self_test() -> None:
                         "verify_ws_bytes": 0 if eng == "DIRECT" else 4096,
                         "correct_ws_bytes": 65536,
                     })
+                if r > 4:
+                    sec_raw.append({
+                        "shape": shp, "K": k, "R": r, "N": k + r, "shard_bytes": sb,
+                        "engine": eng, "isa": "AVX2_GFNI", "threads": thr, "op": "correct_4e",
+                        "e_cnt": 4, "s_cnt": 0, "median_ms": 2.2,
+                        "throughput_gbs": base / 2.2, "ratio_vs_encode": 2.2,
+                        "verify_ws_bytes": 4096, "correct_ws_bytes": 65536,
+                    })
                 if bige > 0:
                     sec_raw.append({
                         "shape": shp, "K": k, "R": r, "N": k + r, "shard_bytes": sb,
@@ -2500,6 +2536,15 @@ def run_self_test() -> None:
                         "throughput_gbs": base / 3.0, "ratio_vs_encode": 3.0,
                         "verify_ws_bytes": 4096, "correct_ws_bytes": 65536,
                     })
+        # Also include a verify-only FAFFT row to test "—" Correct WS rendering
+        for op, mult in (("encode", 1.0), ("verify_clean", 1.1)):
+            sec_raw.append({
+                "shape": "12288+4096_4K_fafft", "K": 12288, "R": 4096, "N": 16384, "shard_bytes": 4096,
+                "engine": "FAFFT", "isa": "AVX2_GFNI", "threads": 64, "op": op,
+                "e_cnt": 0, "s_cnt": 0, "median_ms": 1.0 / mult,
+                "throughput_gbs": 95.0 * mult, "ratio_vs_encode": 1.0 / mult,
+                "verify_ws_bytes": 67108864, "correct_ws_bytes": 0,
+            })
         sec_csv = tdir / "mock_shard_ec.csv"
         with sec_csv.open("w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=sec_fields)
@@ -2550,6 +2595,11 @@ def run_self_test() -> None:
             assert p.exists() and p.stat().st_size > 1000, f"Missing or tiny output: {p}"
         md_txt = (tdir / "tables.md").read_text(encoding="utf-8")
         assert "Power-of-2 Full-Range Sweep" in md_txt and "Non-GFNI `AVX2`" in md_txt and "Shard-Level Error Detection" in md_txt
+        assert "12+4 (64 KiB)" in md_txt and "64.0 MiB / —" in md_txt and "operation latency divided by encode latency" in md_txt
+        # Also verify non-GFNI-only input renders cleanly in plot_shard_ec
+        sec_avx2_only = [dict(r, isa="AVX2") for r in sec_rows if r["shape"] != "12288+4096_4K_fafft"]
+        plot_shard_ec(sec_avx2_only, tdir / "shard_ec_avx2.png")
+        assert (tdir / "shard_ec_avx2.png").stat().st_size > 1000
     print("[self-test] plot_benchmarks.py PASSED (all 11 charts + CSV/verification guards + benchmark_tables.md).")
 
 

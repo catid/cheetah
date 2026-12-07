@@ -461,29 +461,30 @@ Cheetah eliminates `MidRateFull` completely across **all three** LCH engines—*
 
 #### Systematic Encode (Zero-Spillover & Spillover Block-0 Interpolation)
 
-1. **Zero-Spillover HighRate ($`O(N \log R)`$ payload transforms):** Since $`\deg P \lt N_{\text{par}} - T`$, the top $`T`$ novel-basis coefficients vanish identically, giving the block-sum conservation identity:
+**1. Zero-Spillover HighRate ($`O(N \log R)`$ payload transforms):** Since $`\deg P \lt N_{\text{par}} - T`$, the top $`T`$ novel-basis coefficients vanish identically, giving the block-sum conservation identity:
 
 ```math
 \bigoplus_{b=0}^{B-1} \mathrm{IFFT}_b(\text{block}_b) = 0 \implies \mathrm{IFFT}_0(\text{parity}) = \bigoplus_{b=1}^{B-1} \mathrm{IFFT}_b(\text{data}_b).
 ```
 
-   One output-pruned size-$`T`$ $`\mathrm{FFT}_0`$ emits all $`R`$ parity shards.
+One output-pruned size-$`T`$ $`\mathrm{FFT}_0`$ emits all $`R`$ parity shards.
 
-2. **Spillover HighRate ($`O(N \log R)`$ payload transforms + Static Block-0 Solver):** Write $`t := \log_2 T`$ and $`n := \log_2 N_{\text{par}}`$ so that $`\lvert V_t \rvert = 2^t = T`$ and $`\lvert V_n \rvert = 2^n = N_{\text{par}}`$. Because $`\deg P \lt N_{\text{par}} - R = (B - 1)T + d`$, the block-sum polynomial no longer vanishes—instead, the residual $`\Delta(x) := P|_{\gamma \oplus V_t}(x) \oplus h_0(x)`$ has exact degree **$`\deg \Delta \lt d`$**!
-   - Step 1: Accumulate bulk data blocks identically to Zero-Spillover: $`h_{\text{acc}} = \bigoplus_{b=1}^{B-1} \mathrm{IFFT}_b(\text{bulk\_data}_b)`$, then compute $`h_0 = \mathrm{FFT}_0(h_{\text{acc}})`$ on all $`T`$ points of Block 0.
-   - Step 2: Form the $`d`$ discrepancies on $`[R, T)`$: $`\delta_j = h_0[R + j] \oplus (\text{data}[\text{bulk\_k} + j] \text{ if } j \lt \text{spill else } 0)`$ for $`j \in [0, d)`$.
-   - Step 3: Interpolate the unique degree-$`\lt d`$ polynomial $`\Delta(x)`$ from $`\{\omega_R, \dots, \omega_{T-1}\}`$ onto $`\{\omega_0, \dots, \omega_{R-1}\}`$ using one of two precomputed static solvers selected at plan setup:
-     - **Static `Cauchy`** (selected whenever $`d \le 32`$ and $`R \cdot d \le 131{,}072`$): multiply $`\delta`$ by the precomputed $`R \times d`$ Lagrange interpolation matrix (note $`d = 1 \implies C_{i, 0} \equiv 1`$, pure XOR!):
+**2. Spillover HighRate ($`O(N \log R)`$ payload transforms + Static Block-0 Solver):** Write $`t := \log_2 T`$ and $`n := \log_2 N_{\text{par}}`$ so that $`\lvert V_t \rvert = 2^t = T`$ and $`\lvert V_n \rvert = 2^n = N_{\text{par}}`$. Because $`\deg P \lt N_{\text{par}} - R = (B - 1)T + d`$, the block-sum polynomial no longer vanishes—instead, the residual $`\Delta(x) := P|_{\gamma \oplus V_t}(x) \oplus h_0(x)`$ has exact degree **$`\deg \Delta \lt d`$**!
+- Step 1: Accumulate bulk data blocks identically to Zero-Spillover: $`h_{\text{acc}} = \bigoplus_{b=1}^{B-1} \mathrm{IFFT}_b(\text{bulk\_data}_b)`$, then compute $`h_0 = \mathrm{FFT}_0(h_{\text{acc}})`$ on all $`T`$ points of Block 0.
+- Step 2: Form the $`d`$ discrepancies on $`[R, T)`$: $`\delta_j = h_0[R + j] \oplus (\text{data}[\text{bulk\_k} + j] \text{ if } j \lt \text{spill else } 0)`$ for $`j \in [0, d)`$.
+- Step 3: Interpolate the unique degree-$`\lt d`$ polynomial $`\Delta(x)`$ from $`\{\omega_R, \dots, \omega_{T-1}\}`$ onto $`\{\omega_0, \dots, \omega_{R-1}\}`$ using one of two precomputed static solvers selected at plan setup:
 
-       ```math
-       P(\omega_i) = h_0[i] \;\oplus\; \bigoplus_{j=0}^{d-1} C_{i, j}\,\delta_j, \qquad C_{i, j} = \frac{\prod_{l=0}^{d-1}(\omega_i \oplus \omega_{R+l})}{(\omega_i \oplus \omega_{R+j})\prod_{l \neq j}(\omega_{R+j} \oplus \omega_{R+l})}.
-       ```
+*Static `Cauchy`* (selected whenever $`d \le 32`$ and $`R \cdot d \le 131{,}072`$): multiply $`\delta`$ by the precomputed $`R \times d`$ Lagrange interpolation matrix (note $`d = 1 \implies C_{i, 0} \equiv 1`$, pure XOR!):
 
-     - **Static Size-$`T`$ `MiniLCH`** (otherwise): using a static Block-0 locator $`\Lambda_{\text{mini}}(x) = \prod_{i=0}^{R-1}(x - \omega_i)`$ precomputed once at plan setup (`mini_lam_surv[0..d-1]` and `mini_inv_lam_d[0..R-1]`), weight $`W[R + j] = \delta_j \cdot \Lambda_{\text{mini}}(\omega_{R+j})`$ ($`W[0..R-1] = 0`$), run $`w_c = \mathrm{IFFT}_0(W)`$, pure-XOR formal derivative $`w'_c`$, and $`e_v = \mathrm{FFT}_0(w'_c)`$, giving $`P(\omega_i) = h_0[i] \oplus e_v[i] \cdot \Lambda'_{\text{mini}}(\omega_i)^{-1}`$.
+```math
+P(\omega_i) = h_0[i] \;\oplus\; \bigoplus_{j=0}^{d-1} C_{i, j}\,\delta_j, \qquad C_{i, j} = \frac{\prod_{l=0}^{d-1}(\omega_i \oplus \omega_{R+l})}{(\omega_i \oplus \omega_{R+j})\prod_{l \neq j}(\omega_{R+j} \oplus \omega_{R+l})}.
+```
 
-3. **Zero-Spillover & Spillover Dual LowRate ($`O(N \log K)`$ payload transforms):**
-   - When $`\text{spill} = 0`$: pad Block 0 with shortened zeros on $`[K, T)`$, run one input-pruned $`\mathrm{IFFT}_0`$, and evaluate $`\mathrm{FFT}_b`$ across bulk parity blocks $`b = 1, \dots, B - 1`$.
-   - When $`\text{spill} \gt 0`$: first interpolate the unique degree-$`\lt K`$ polynomial $`P`$ from $`[0, K)`$ onto the $`d = T - K`$ slots $`[K, T)`$ via static `Cauchy` ($`d \le 32`$ and $`K \cdot d \le 131{,}072`$) or static size-$`T`$ `MiniLCH`; emit the $`\text{spill}`$ spillover parities directly from $`b_0[K \dots K + \text{spill} - 1]`$; then run $`\text{coeffs} = \mathrm{IFFT}_0(b_0)`$ and evaluate $`\mathrm{FFT}_b(\text{coeffs})`$ on bulk parity blocks $`b \ge 1`$.
+*Static Size-$`T`$ `MiniLCH`* (otherwise): using a static Block-0 locator $`\Lambda_{\text{mini}}(x) = \prod_{i=0}^{R-1}(x - \omega_i)`$ precomputed once at plan setup (`mini_lam_surv[0..d-1]` and `mini_inv_lam_d[0..R-1]`), weight $`W[R + j] = \delta_j \cdot \Lambda_{\text{mini}}(\omega_{R+j})`$ ($`W[0..R-1] = 0`$), run $`w_c = \mathrm{IFFT}_0(W)`$, pure-XOR formal derivative $`w'_c`$, and $`e_v = \mathrm{FFT}_0(w'_c)`$, giving $`P(\omega_i) = h_0[i] \oplus e_v[i] \cdot \Lambda'_{\text{mini}}(\omega_i)^{-1}`$.
+
+**3. Zero-Spillover & Spillover Dual LowRate ($`O(N \log K)`$ payload transforms):**
+- When $`\text{spill} = 0`$: pad Block 0 with shortened zeros on $`[K, T)`$, run one input-pruned $`\mathrm{IFFT}_0`$, and evaluate $`\mathrm{FFT}_b`$ across bulk parity blocks $`b = 1, \dots, B - 1`$.
+- When $`\text{spill} \gt 0`$: first interpolate the unique degree-$`\lt K`$ polynomial $`P`$ from $`[0, K)`$ onto the $`d = T - K`$ slots $`[K, T)`$ via static `Cauchy` ($`d \le 32`$ and $`K \cdot d \le 131{,}072`$) or static size-$`T`$ `MiniLCH`; emit the $`\text{spill}`$ spillover parities directly from $`b_0[K \dots K + \text{spill} - 1]`$; then run $`\text{coeffs} = \mathrm{IFFT}_0(b_0)`$ and evaluate $`\mathrm{FFT}_b(\text{coeffs})`$ on bulk parity blocks $`b \ge 1`$.
 
 #### Theorem — Unified Zero-Virtual-Padding Algorithm 5 (HighRate) & Dual Algorithm 4 (LowRate)
 
@@ -734,23 +735,23 @@ At full $`N_{\text{par}} = 2^{24}`$ ($`m = 24`$), this produces the exact **symm
 
 Three architectural components make `PhiLCH32` practical at $`16{,}777{,}216`$ shards without gigabyte tables or hot-path heap allocations:
 
-1. **L1d-Resident `3 KiB` 3×8-Bit Evaluation Point LUT:** Instead of storing $`2^{24}`$ 32-bit points (`64 MiB`), `PhiLCH32` stores three 256-entry tables spanning `basis_v[0..7]`, `basis_v[8..15]`, and `basis_v[16..23]` ($`3 \times 256 \times 4\text{ B} = \mathbf{3\text{ KiB}}`$ in L1d, with $`\mathrm{pt}_0[0] = \gamma`$, $`\mathrm{pt}_1[0] = \mathrm{pt}_2[0] = 0`$):
+**1. L1d-Resident `3 KiB` 3×8-Bit Evaluation Point LUT:** Instead of storing $`2^{24}`$ 32-bit points (`64 MiB`), `PhiLCH32` stores three 256-entry tables spanning `basis_v[0..7]`, `basis_v[8..15]`, and `basis_v[16..23]` ($`3 \times 256 \times 4\text{ B} = \mathbf{3\text{ KiB}}`$ in L1d, with $`\mathrm{pt}_0[0] = \gamma`$, $`\mathrm{pt}_1[0] = \mathrm{pt}_2[0] = 0`$):
 
 ```math
 \omega_{\text{idx}} = \mathrm{pt}_0[\text{idx} \mathbin{\&} \mathtt{0xFF}] \;\oplus\; \mathrm{pt}_1[(\text{idx} \gg 8) \mathbin{\&} \mathtt{0xFF}] \;\oplus\; \mathrm{pt}_2[(\text{idx} \gg 16) \mathbin{\&} \mathtt{0xFF}].
 ```
 
-   Subspace shifts $`\omega_{\text{idx}} \oplus \omega_0`$ simply XOR out $`\gamma`$.
+Subspace shifts $`\omega_{\text{idx}} \oplus \omega_0`$ simply XOR out $`\gamma`$.
 
-2. **`4M` Wire-Compatible `effective_cap`:** To keep all $`N \le 4{,}194{,}304`$ codewords 100% bit-exact with Cheetah's original `4M` wire format while expanding the ceiling to $`16{,}777{,}216`$, `Regime2BTowerLCH32` caps parent-bump capacity at:
+**2. `4M` Wire-Compatible `effective_cap`:** To keep all $`N \le 4{,}194{,}304`$ codewords 100% bit-exact with Cheetah's original `4M` wire format while expanding the ceiling to $`16{,}777{,}216`$, `Regime2BTowerLCH32` caps parent-bump capacity at:
 
 ```math
 \text{eff\_cap}(N) = \begin{cases} 2^{22} = 4{,}194{,}304 & \text{if } N \le 4{,}194{,}304, \\ 2^{24} = 16{,}777{,}216 & \text{if } 4{,}194{,}304 \lt N \le 16{,}777{,}216. \end{cases}
 ```
 
-3. **Zero-Log-Table Monic LCH Subproduct Tree + Montgomery Batch Inversion:** An explicit discrete-log table over $`\mathbb{F}_{2^{32}}^*`$ would consume **16 GiB** of RAM! Instead, `PhiLCH32` constructs $`\Lambda(x) = \prod_{e \in \mathcal{E}}(x - \omega_e)`$ directly in the novel LCH basis from caller-owned workspace via a **binary subproduct tree** (`lch_mul_monic_polys`, $`O(E \log^2 E)`$ scalar ops, SIMD-accelerated via planar LCH-FFT for sizes $`\ge 64`$):
-   - **Dyadic-Coset Aligned Splits (`choose_aligned_split`, `lch_mul_poly_by_coset`):** Whenever an erasure interval forms an aligned power-of-two coset of size $`2^k`$, its monic vanishing polynomial collapses immediately to the 2-term polynomial $`s_k(x) \oplus s_k(\omega_{\text{base}})`$, multiplying an accumulated locator in a single FFT + scalar tier-scale + IFFT!
-   - **Pure-XOR Derivative + Montgomery Batch Inversion (`montgomery_batch_inv`):** After evaluating $`\Lambda`$ on survivors and $`\Lambda'`$ (via pure-XOR formal derivative) on erasures, `PhiLCH32` inverts all $`E`$ denominator values $`\Lambda'(\omega_e)`$ in one pass using **32-lane SIMD Montgomery Batch Inversion**: it multiplies all aligned 32-lane SIMD blocks across the batch together to pay only **1** recursive quadratic-norm inversion ($`\mathbb{F}_{2^{32}} \to \mathbb{F}_{2^{16}} \to \mathbb{F}_{2^8}`$) for the entire aligned batch (plus $`3(B - 1)`$ vectorized multiplies over $`B`$ SIMD blocks, with separate tail handling for the final partial block)!
+**3. Zero-Log-Table Monic LCH Subproduct Tree + Montgomery Batch Inversion:** An explicit discrete-log table over $`\mathbb{F}_{2^{32}}^*`$ would consume **16 GiB** of RAM! Instead, `PhiLCH32` constructs $`\Lambda(x) = \prod_{e \in \mathcal{E}}(x - \omega_e)`$ directly in the novel LCH basis from caller-owned workspace via a **binary subproduct tree** (`lch_mul_monic_polys`, $`O(E \log^2 E)`$ scalar ops, SIMD-accelerated via planar LCH-FFT for sizes $`\ge 64`$):
+- **Dyadic-Coset Aligned Splits (`choose_aligned_split`, `lch_mul_poly_by_coset`):** Whenever an erasure interval forms an aligned power-of-two coset of size $`2^k`$, its monic vanishing polynomial collapses immediately to the 2-term polynomial $`s_k(x) \oplus s_k(\omega_{\text{base}})`$, multiplying an accumulated locator in a single FFT + scalar tier-scale + IFFT!
+- **Pure-XOR Derivative + Montgomery Batch Inversion (`montgomery_batch_inv`):** After evaluating $`\Lambda`$ on survivors and $`\Lambda'`$ (via pure-XOR formal derivative) on erasures, `PhiLCH32` inverts all $`E`$ denominator values $`\Lambda'(\omega_e)`$ in one pass using **32-lane SIMD Montgomery Batch Inversion**: it multiplies all aligned 32-lane SIMD blocks across the batch together to pay only **1** recursive quadratic-norm inversion ($`\mathbb{F}_{2^{32}} \to \mathbb{F}_{2^{16}} \to \mathbb{F}_{2^8}`$) for the entire aligned batch (plus $`3(B - 1)`$ vectorized multiplies over $`B`$ SIMD blocks, with separate tail handling for the final partial block)!
 
 ### 4.5 Why $`\mathbb{F}_{2^{32}}`$ Binary Towers Outperform $`\mathbb{F}_{2^{24}}`$ Degree-3 Cubic Extensions on GFNI Hardware ($`16 \nmid 24`$)
 
@@ -912,7 +913,7 @@ Inside the full 256-coset parent ($`65{,}536`$ $`\mathbb{F}_{2^8}`$ degrees), th
 
 Because $`z(\beta) = 0`$ identically on all 256 points of $`a_1 = 0`$, the inverse transform skips `zero_coset` completely (**0 ops**, zero Hasse machinery required).
 
-*Block-Aligned Auto-Hasse Promotion (`variant3b_codec.cpp:2011–2033`):* Note that although ordinary orbits alone cover up to $`N = 32{,}640`$, Remainder-mode HighRate (`!point_evaluated`, `R <= K`, default upper basis) may proactively promote up to 256 parity slots onto $`a_1 = 0`$ Hasse points even when $`N \le 32{,}640`$ if neither zero-Hasse placement (`zero_coset = 0` nor `zero_coset = 255`) fits inside 256 cosets without doubling the block size `bm = nextpow2(ceil(R / 128))`. For example, $`(K = 24{,}480, R = 8{,}160)`$ has $`N = 32{,}640`$ yet selects `bm = 64` and promotes $`8{,}160 - 128 \times 63 = 96`$ parity slots to Hasse points to stay in fast HighRate rather than falling back to `MidRateFull`.
+*Block-Aligned Auto-Hasse Promotion (`variant3b_codec.cpp:2138`):* Note that although ordinary orbits alone cover up to $`N = 32{,}640`$, Remainder-mode HighRate (`!point_evaluated`, `R <= K`, default upper basis) may proactively promote up to 256 parity slots onto $`a_1 = 0`$ Hasse points even when $`N \le 32{,}640`$ if neither zero-Hasse placement (`zero_coset = 0` nor `zero_coset = 255`) fits inside 256 cosets without doubling the block size `bm = nextpow2(ceil(R / 128))`. For example, $`(K = 24{,}480, R = 8{,}160)`$ has $`N = 32{,}640`$ yet selects `bm = 64` and promotes $`8{,}160 - 128 \times 63 = 96`$ parity slots to Hasse points to stay in fast HighRate rather than falling back to `MidRateFull`.
 
 #### 5. 2-Half Mod-15 Register-Fused `Gather+Scale+Taylor_16` & $`\mathbb{F}_4^* / \mathbb{F}_{16}^*`$ Scaling Elision
 
@@ -1074,7 +1075,7 @@ Because the vertical tile loop processes slice $`[t, t + T_B)`$ across all shard
 Sections 1–5 constructed systematic MDS **erasure** codes (`cheetah_plan_encode` / `cheetah_plan_decode_ex`), where the caller already knows which shard indices are missing (`NULL`). In storage scrubbing, silent bit-rot self-healing, network corruption, and archival verification, corrupted shards arrive with **unknown** locations alongside known erasures. Cheetah v1.1 adds three zero-allocation primitives directly over its existing canonical wire formats—with **zero parity bytes changed**:
 
 - **`cheetah_plan_verify`**: fused single-pass codeword-membership scrub across **every** Cheetah engine (including explicit `FAFFT`, `FAFFT_DIRECT`, and `FAFFT_DEG4`).
-- **`cheetah_plan_locate`**: read-only (`const void* const*`) error-and-erasure locator returning exact sorted corrupted shard indices in $`[0, K + R)`$ without mutating any caller byte.
+- **`cheetah_plan_locate`**: read-only on caller shard buffers (`const void* const*`), writing `CheetahErrorReport` and up to `max_locations` sorted corrupted shard indices in $`[0, K + R)`$ (flagging `CHEETAH_REPORT_TRUNCATED` if `num_errors > max_locations`) without mutating any caller shard byte.
 - **`cheetah_plan_correct`**: atomic Verify-Then-Commit self-healer for $`e`$ unknown corrupted shards and $`s`$ known erasures across **100% of Cheetah's canonical `CHEETAH_ENGINE_AUTO` wire formats** ($`N = 2 \dots 16{,}777{,}216`$).
 
 ### 6.1 Bounded-Distance MDS Decoding Contract ($`d_{\min} = R + 1`$)
@@ -1088,8 +1089,10 @@ d_{\min} = N - K + 1 = R + 1
 shard positions. Suppose a valid codeword $`\mathbf{c} = (D_0, \dots, D_{K-1}, P_0, \dots, P_{R-1})`$ is transmitted, $`s = s_D + s_P`$ shards at known indices $`\mathcal{S}_{\text{er}}`$ are erased (`NULL`), and $`e_{\text{true}}`$ unknown surviving shards at indices $`\mathcal{E}_{\text{true}} \subseteq [0, N) \setminus \mathcal{S}_{\text{er}}`$ suffer arbitrary nonzero byte corruption $`\mathbf{E}_{\text{true}}`$.
 
 **Theorem 6.1 (Bounded-Distance Uniqueness & Outside-Radius Behavior).**
-1. **Exactness Inside Radius ($`2 e_{\text{true}} + s \le R`$):** Puncturing the code to the $`N - s`$ surviving coordinates produces an MDS code of minimum distance $`d'_{\min} = d_{\min} - s = R - s + 1`$. Because the open Hamming balls of radius $`e_{\max} := \lfloor (R - s) / 2 \rfloor`$ around distinct punctured codewords are pairwise disjoint ($`2 e_{\max} \le R - s \lt d'_{\min}`$), there exists a **unique** codeword within radius $`e_{\max}`$ of the received surviving stripe—namely $`\mathbf{c}`$ itself. Bounded-distance decoding therefore recovers $`\mathbf{c}`$ bit-for-bit across all $`S`$ bytes and reports $`\mathcal{E}_{\text{true}}`$ deterministically.
-2. **Honest Outside-Radius Semantics ($`2 e_{\text{true}} + s \gt R`$):** Outside the unique-decoding radius, the received surviving stripe either lies outside every radius-$`e_{\max}`$ codeword ball—in which case `cheetah_plan_correct` returns `CHEETAH_UNCORRECTABLE` with **zero caller bytes modified**—or happens to lie within distance $`\le e_{\max}`$ of a *different* valid codeword, in which case any bounded-distance decoder converges to that nearer codeword.
+1. **Exactness Inside Radius ($`2 e_{\text{true}} + s \le R`$, $`R \ge 1`$):** Puncturing the code to the $`N - s`$ surviving coordinates produces an MDS code of minimum distance $`d'_{\min} = d_{\min} - s = R - s + 1`$. Because the **closed** Hamming balls of radius $`e_{\max} := \lfloor (R - s) / 2 \rfloor`$ around distinct punctured codewords are pairwise disjoint ($`2 e_{\max} \le R - s \lt d'_{\min}`$, including $`e_{\max} = 0`$), there exists a **unique** codeword within radius $`e_{\max}`$ of the received surviving stripe—namely $`\mathbf{c}`$ itself. Bounded-distance decoding therefore recovers $`\mathbf{c}`$ bit-for-bit across all $`S`$ bytes and reports $`\mathcal{E}_{\text{true}}`$ deterministically (with `error_indices[]` capped at `max_locations` and `CHEETAH_REPORT_TRUNCATED` flagged if truncated).
+2. **Boundary Statuses & Honest Outside-Radius Semantics ($`s \gt R`$, $`R = 0`$, or $`2 e_{\text{true}} + s \gt R`$):**
+   - If $`s \gt R`$ (including $`R = 0`$ with an erased original shard), `locate`/`correct` immediately returns `CHEETAH_NEED_MORE_DATA`; an intact $`R = 0`$ plan returns `CHEETAH_UNSUPPORTED`.
+   - When $`s \le R`$ and $`2 e_{\text{true}} + s \gt R`$, the received surviving stripe either lies outside every closed radius-$`e_{\max}`$ codeword ball—in which case `cheetah_plan_correct` returns `CHEETAH_UNCORRECTABLE` with **zero caller shard or recovery-destination bytes modified** (while `CheetahErrorReport`, if supplied, records diagnostic failure metadata on `NEED_MORE_DATA` and `UNCORRECTABLE`)—or happens to lie within distance $`\le e_{\max}`$ of a *different* valid codeword, in which case any bounded-distance decoder converges to that nearer codeword.
    - *Concrete `1 + 2` Counterexample:* For the $`(3, 1)`$ repetition code $`\mathcal{C} = \{(x, x, x)\}`$ ($`K = 1, R = 2, d_{\min} = 3`$) starting from $`\mathbf{c} = (0, 0, 0)`$: receiving $`(1, 1, \text{erased})`$ ($`e_{\text{true}} = 2, s = 1, 2e_{\text{true}} + s = 5 \gt 2`$) sits at distance $`0`$ from valid codeword $`(1, 1, 1)`$ and recovers $`(1, 1, 1)`$ with `num_errors = 0`; receiving $`(1, 1, 0)`$ ($`e_{\text{true}} = 2, s = 0`$) sits at distance $`1 \le e_{\max} = 1`$ from $`(1, 1, 1)`$ and reports `error_indices = [2]`, repairing shard 2 to `1`. ■
 
 ### 6.2 Theorem 6.2 — Syndrome-Only Equivalence ($`H_P \, \mathrm{Syn} = H \, E`$)
@@ -1109,8 +1112,16 @@ Let the received stripe (with known-erased `NULL` shards treated as zero) be $`(
 **Theorem 6.2 (Syndrome-Only Equivalence).** *For every systematic linear code over a characteristic-2 field with parity-check matrix $`H = [H_D \mid H_P]`$ and systematic generator $`[I_K \mid G_{\text{sys}}^\top]^\top`$, the full-stripe algebraic syndrome $`H \cdot E`$ depends strictly on the $`R`$ parity rows of $`\mathrm{Syn}`$:*
 
 ```math
-H_P \cdot \mathrm{Syn} = H \cdot E \implies S_t = \bigoplus_{r=0}^{R-1} v_{K+r} \, \alpha_{K+r}^t \, \mathrm{Syn}[r] \qquad (0 \le t \lt R).
+H_P \cdot \mathrm{Syn} = H \cdot E.
 ```
+
+*In particular, whenever $`H`$ is an affine GRS parity-check matrix $`H_{t, i} = v_i \alpha_i^t`$ ($`0 \le t \lt R`$), evaluating the $`t`$-th row gives the moment expansion*
+
+```math
+S_t = \bigoplus_{r=0}^{R-1} v_{K+r} \, \alpha_{K+r}^t \, \mathrm{Syn}[r] \qquad (0 \le t \lt R).
+```
+
+*(Projective $`R = 2`$ RAID-6 uses $`H_P = I_2`$ with an $`\infty`$ column and is solved directly by Tier 0 rather than affine GRS moments.)*
 
 *Proof.* Every systematic codeword $`(D, G_{\text{sys}} D)`$ lies in $`\ker H`$, so $`H_D D \oplus H_P G_{\text{sys}} D = 0`$ for all $`D \in \mathbb{F}^K`$. In characteristic 2 this gives $`H_D = H_P G_{\text{sys}}`$. Multiplying $`\mathrm{Syn} = G_{\text{sys}} E_D \oplus E_P`$ on the left by $`H_P`$ yields
 
@@ -1118,7 +1129,7 @@ H_P \cdot \mathrm{Syn} = H \cdot E \implies S_t = \bigoplus_{r=0}^{R-1} v_{K+r} 
 H_P \cdot \mathrm{Syn} = H_P G_{\text{sys}} E_D \oplus H_P E_P = H_D E_D \oplus H_P E_P = H \cdot E.
 ```
 
-Evaluating the $`t`$-th row of $`H_P`$ gives $`S_t = \bigoplus_{r=0}^{R-1} v_{K+r} \alpha_{K+r}^t \mathrm{Syn}[r]`$. ■
+For an affine GRS parity-check matrix, evaluating row $`t`$ of $`H_P`$ yields $`S_t = \bigoplus_{r=0}^{R-1} v_{K+r} \alpha_{K+r}^t \mathrm{Syn}[r]`$. ■
 
 **Algorithmic Consequence:** Computing all $`R`$ GRS syndromes $`(S_0, \dots, S_{R-1})`$ never re-reads the $`K`$ data shards after generating $`\mathrm{Syn}`$; moreover, when $`\mathrm{Syn} \equiv 0`$ on an intact stripe ($`s = 0`$), the stripe is immediately certified valid in one pass.
 
@@ -1143,9 +1154,13 @@ In every Zero-`MidRateFull` LCH profile (`Regime 1`, `PhiLCH16`, `PhiLCH32` with
 G_{r, d} = \frac{A_{\mathcal{B}}(\alpha_{K+r})}{A'_{\mathcal{B}}(\alpha_d) \, (\alpha_{K+r} \oplus \alpha_d)}.
 ```
 
-Because the subspace vanishing polynomial $`s_t(x) = \prod_{u=0}^{T-1}(x - \omega_u)`$ is additive and satisfies $`s_t'(x) \equiv 1`$ identically over any binary field, $`A_{\mathcal{B}}(x)`$ collapses cleanly in all profiles:
+Because Cheetah's normalized Cantor basis ($`\omega_0 = 0, \omega_1 = 1`$) yields additive subspace vanishing polynomials $`s_t(x) = \prod_{u=0}^{T-1}(x - \omega_u)`$ with unit linear term $`c_t = 1`$, we have $`s_t'(x) \equiv 1`$ identically (whereas an unnormalized subspace such as $`\{0, a\}`$ has constant derivative $`a`$). Consequently, $`A_{\mathcal{B}}(x)`$ collapses cleanly across all profiles:
 
-**1. Zero-Spillover (HighRate & LowRate, all 3 fields — $`O(1)`$, zero tables):** The full-block product has constant derivative $`s_q'(\alpha_d) / s_t'(\alpha_d) = 1`$, leaving the exact single-division formula
+**1. Zero-Spillover (HighRate & LowRate, all 3 fields — zero lookup tables):**
+- In **HighRate Zero-Spillover**, $`A_{\mathcal{B}}(x) = s_q(x) / s_t(x)`$. At any Block-0 parity point $`\alpha_{K+r} \in V_t`$, L'Hôpital's rule gives the *value* $`A_{\mathcal{B}}(\alpha_{K+r}) = s_q'(\alpha_{K+r}) / s_t'(\alpha_{K+r}) = 1`$. At any bulk data root $`\alpha_d \notin V_t`$, differentiating $`A_{\mathcal{B}}(x) s_t(x) = s_q(x)`$ gives $`A'_{\mathcal{B}}(\alpha_d) s_t(\alpha_d) = s_q'(\alpha_d) = 1 \implies A'_{\mathcal{B}}(\alpha_d) = 1 / s_t(\alpha_d) = 1 / s_t(\omega_{bT})`$.
+- Dually in **LowRate Zero-Spillover**, $`A_{\mathcal{B}}(x) = s_t(x)`$, giving $`A_{\mathcal{B}}(\alpha_{K+r}) = s_t(\omega_{bT})`$ and $`A'_{\mathcal{B}}(\alpha_d) = s_t'(\alpha_d) = 1`$.
+
+Substituting into Lagrange's formula gives the exact closed-form generator entry (evaluated standalone by `g_entry` in $`t = \log_2 T`$ square-and-XOR steps for $`s_t(\omega_{bT})`$, or $`O(1)`$ per entry when hoisted per block):
 
 ```math
 G_{r, d} = \frac{s_t(\omega_{b T})}{\alpha_{K+r} \oplus \alpha_d}, \qquad b = \begin{cases} \lfloor \text{coord}(d) / T \rfloor & \text{(HighRate)}, \\ \lfloor \text{coord}(K+r) / T \rfloor & \text{(LowRate)}. \end{cases}
@@ -1157,21 +1172,21 @@ G_{r, d} = \frac{s_t(\omega_{b T})}{\alpha_{K+r} \oplus \alpha_d}, \qquad b = \b
 \Lambda_{\text{mini}}(x) \cdot Q_d(x) = s_t(x), \qquad \Lambda_{\text{mini}}(x) := \prod_{r=0}^{R-1}(x - \omega_r).
 ```
 
-Differentiating both sides using $`s_t'(x) \equiv 1`$ gives $`\Lambda'_{\text{mini}}(x) Q_d(x) \oplus \Lambda_{\text{mini}}(x) Q'_d(x) \equiv 1`$. Evaluating at $`x = \omega_r`$ (where $`\Lambda_{\text{mini}}(\omega_r) = 0`$) and at $`x = \omega_{R+j}`$ (where $`Q_d(\omega_{R+j}) = 0`$) directly reuses the plan's precomputed MiniLCH erasure tables in **$`O(1)`$ time with zero extra RAM**:
+Differentiating both sides using $`s_t'(x) \equiv 1`$ gives $`\Lambda'_{\text{mini}}(x) Q_d(x) \oplus \Lambda_{\text{mini}}(x) Q'_d(x) \equiv 1`$. Evaluating at $`x = \omega_r`$ (where $`\Lambda_{\text{mini}}(\omega_r) = 0`$) and at $`x = \omega_{R+j}`$ (where $`Q_d(\omega_{R+j}) = 0`$) directly reuses the plan's precomputed MiniLCH erasure tables in **$`O(1)`$ time with zero extra RAM** whenever `use_minilch` is enabled with populated tables (falling back to the dyadic-coset evaluator below when Static `Cauchy` is active):
 
 ```math
 Q_d(\omega_r) = \frac{1}{\Lambda'_{\text{mini}}(\omega_r)} \equiv \texttt{spill\_mini\_inv\_lam\_d}[r], \qquad \frac{1}{Q'_d(\omega_{R+j})} = \Lambda_{\text{mini}}(\omega_{R+j}) \equiv \texttt{spill\_mini\_lam\_surv}[j].
 ```
 
-Dually, in **LowRate Spillover** ($`Q_d(x) := \prod_{u=K}^{T-1}(x - \omega_u)`$ over spillover parities), $`Q_d(\omega_d) \equiv \texttt{spill\_mini\_lam\_surv}[d]`$ and $`1 / Q'_d(\omega_{K+j}) \equiv \texttt{spill\_mini\_inv\_lam\_d}[j]`$.
+Dually, in **LowRate Spillover** ($`Q_d(x) := \prod_{u=K}^{T-1}(x - \omega_u)`$ over spillover parities), $`Q_d(\omega_d) \equiv \texttt{spill\_mini\_lam\_surv}[d]`$ and $`1 / Q'_d(\omega_{K+j}) \equiv \texttt{spill\_mini\_inv\_lam\_d}[j]`$ whenever `use_minilch` tables are populated.
 
-**3. $`O(\log^2 T)`$ Dyadic-Coset Interval Products:** Whenever $`Q_d(\alpha)`$ (for bulk data targets $`d`$) or the punctured dual weight $`Z_{\text{punc}}(\alpha) = \prod_{u \in \mathcal{I}_{\text{punc}}}(\alpha \oplus \omega_u)`$ must be evaluated outside Block 0, any contiguous coordinate interval $`[L, U) \subseteq [0, 2^q)`$ decomposes greedily into at most $`2 \log_2(U - L) \le 48`$ aligned power-of-two cosets $`[c_i, c_i + 2^{k_i})`$ (each aligned to $`2^{k_i}`$). On every such coset, the additive subspace polynomial satisfies $`\prod_{u = c_i}^{c_i + 2^{k_i} - 1}(\alpha \oplus \omega_u) = s_{k_i}(\alpha \oplus \omega_{c_i})`$, so
+**3. $`O(\log^2 T)`$ Dyadic-Coset Interval Products:** Whenever $`Q_d(\alpha)`$ (for bulk data targets $`d`$) or the punctured dual weight $`Z_{\text{punc}}(\alpha) = \prod_{u \in \mathcal{I}_{\text{punc}}}(\alpha \oplus \omega_u)`$ must be evaluated outside Block 0, any non-empty contiguous coordinate interval $`[L, U) \subseteq [0, 2^q)`$ decomposes greedily into at most $`\max(1,\, 2 \log_2(U - L)) \le 48`$ aligned power-of-two cosets $`[c_i, c_i + 2^{k_i})`$ (each aligned to $`2^{k_i}`$). On every such coset, the additive subspace polynomial satisfies $`\prod_{u = c_i}^{c_i + 2^{k_i} - 1}(\alpha \oplus \omega_u) = s_{k_i}(\alpha \oplus \omega_{c_i})`$, so
 
 ```math
 \prod_{u=L}^{U-1}(\alpha \oplus \omega_u) = \prod_{i} s_{k_i}(\alpha \oplus \omega_{c_i})
 ```
 
-evaluates in **$`O(\log^2 N)`$ ($`\lt 300`$ field operations)** using zero dense tables! When $`\mathcal{I}_{\text{punc}} \neq \emptyset`$, the parity weights $`v_{K+r}`$ are computed lazily on demand (and cached inside Overlay 2 across solver calls), costing **zero plan RAM and zero setup work on clean stripes**.
+evaluates in **$`O(\log^2 N)`$ field operations** (at most `48` cosets and $`\le 506`$ squaring steps on $`N \le 2^{24}`$) using zero dense tables! When $`\mathcal{I}_{\text{punc}} \neq \emptyset`$, the parity weights $`v_{K+r}`$ are computed lazily on demand and cached inside Overlay 2 across solver calls (for `GF(2^{16})`, cached when $`R \le 32{,}768`$), costing **zero plan RAM and zero setup work on clean stripes**.
 
 ### 6.4 $`O(M \log M \log\log M)`$ Zero-Multiply Cantor-to-Monomial Syndrome Extraction
 
@@ -1187,21 +1202,21 @@ a(m) = a(L) + a(m - L) + \frac{m - L}{2}, \qquad a(1) = 0,
 
 which evaluates to $`a(m) = \frac{1}{4} m \log_2 m`$ whenever $`m`$ is a power of two (total **$`O(M \log M \log\log M)`$ pure XORs**; e.g., $`201{,}326{,}592`$ XORs at $`M = 2^{23}`$).
 
-At every recursion level of width $`2 \cdot \text{half}`$ with $`D = 2^L \ge 2`$, define $`q := \text{half} / D`$ and $`\text{shift} := \text{half} - q`$. Because $`D \ge 2 \implies \text{shift} \ge q`$, the Taylor shift pairs completely separate into **two mutually disjoint contiguous memory spans** (`m2c_blocked_inplace` / `c2m_blocked_inplace`):
+At every recursion level of width $`2 \cdot \text{half}`$ with $`D = 2^L \ge 2`$, define $`q := \text{half} / D`$ and $`\text{shift} := \text{half} - q`$. Because $`D \ge 2 \implies \text{shift} \ge q`$, each of the two ordered Taylor shift XOR calls (`m2c_blocked_inplace` / `c2m_blocked_inplace`) operates on mutually disjoint contiguous source and destination spans (with the second expansion call reading values updated by the first):
 
 ```math
 [\text{half}, \; \text{half} + q) \cap [\text{half} + \text{shift}, \; 2\cdot\text{half}) = \emptyset, \qquad [q, \; \text{half}) \cap [\text{half}, \; \text{half} + \text{shift}) = \emptyset.
 ```
 
-Every Taylor expand/unexpand stage therefore executes as at most two contiguous vector `kt->mem_xor` sweeps (endian-independent, zero scatter/gather!), and each $`D`$-strided recursive sub-problem operates directly on contiguous $`D \cdot \text{sym\_bytes}`$-byte super-blocks dispatched in parallel across the thread pool.
+Every Taylor expand/unexpand stage therefore executes as two ordered contiguous XOR sweeps (dispatched to vector `kt->mem_xor` on aligned spans—endian-independent, zero scatter/gather!), and each $`D`$-strided recursive sub-problem operates directly on contiguous $`D \cdot \text{sym\_bytes}`$-byte super-blocks dispatched across the thread pool above the parallel size gate.
 
-**Step 3 — In-Place Reverse-Order $`s_m(X)`$ Laurent Division ($`0`$ Multiplies!):** By the partial-fraction expansion of $`U(X) / s_m(X)`$ over $`V_m`$ (using $`s_m'(\omega_c) \equiv 1`$):
+**Step 3 — Reverse-Order $`s_m(X)`$ Laurent Division ($`0`$ Multiplies!):** By the partial-fraction expansion of $`U(X) / s_m(X)`$ over $`V_m`$ (using $`s_m'(\omega_c) \equiv 1`$):
 
 ```math
 \frac{U(X)}{s_m(X)} = \sum_{c=0}^{M-1} \frac{U(\omega_c)}{X - \omega_c} = \sum_{t=0}^{\infty} \left(\bigoplus_{c=0}^{M-1} U(\omega_c) \, \omega_c^t\right) X^{-1 - t} = \sum_{t=0}^{\infty} S_t \, X^{-1 - t}.
 ```
 
-Multiplying through by the additive polynomial $`s_m(X) = X^M \oplus \bigoplus_{0 \le j \lt m, \, \sigma_{m, j} = 1} X^{2^j}`$ (whose nonzero coefficients $`\sigma_{m, j}`$ are strictly in $`\{0, 1\}`$!) and equating coefficients of $`X^{M - 1 - t}`$ gives the **exact in-place reverse-order recurrence**:
+Multiplying through by the additive polynomial $`s_m(X) = X^M \oplus \bigoplus_{0 \le j \lt m, \, \sigma_{m, j} = 1} X^{2^j}`$ (whose nonzero coefficients $`\sigma_{m, j}`$ are strictly in $`\{0, 1\}`$!) and equating coefficients of $`X^{M - 1 - t}`$ gives the **exact reverse-order recurrence** reading reversed monomial coefficients from `syn_slot0` into a separate `out_S` syndrome buffer:
 
 ```math
 S_t = u_{M - 1 - t} \;\oplus\; \bigoplus_{\substack{0 \le j \lt m \\ \sigma_{m, j} = 1 \\ t \ge M - 2^j}} S_{t - (M - 2^j)} \qquad (t = 0, \dots, R - 1),
@@ -1220,10 +1235,10 @@ requiring **zero field multiplications**—and **zero XORs** for all $`t \lt M -
 Cheetah stores symbols in SIMD-aligned native wire packets of width $`P_{\text{pkt}}`$:
 
 - **`GF(2^8)`** (`DirectGF8`, `Regime 1`): $`P_{\text{pkt}} = 64\text{ B}`$ ($`64`$ contiguous symbols per packet).
-- **`GF(2^{16})`** (`DirectGF16` interleaved, `PhiLCH16` & `FAFFT 3A/3B` planar `[32B lo | 32B hi]`): $`P_{\text{pkt}} = 64\text{ B}`$ ($`32`$ symbols per packet).
+- **`GF(2^{16})`** (`DirectGF16`, `PhiLCH16` & `FAFFT 3A/3B` planar `[32B lo | 32B hi]`): $`P_{\text{pkt}} = 64\text{ B}`$ ($`32`$ symbols per packet).
 - **`GF(2^{32})`** (`PhiLCH32`, `FAFFT 4B/4C`): $`P_{\text{pkt}} = 128\text{ B}`$ planar (`[32B b0 | 32B b1 | 32B b2 | 32B b3]`, $`32`$ symbols per packet), with a $`64\text{ B}`$ quarter-lane tail (`[16B b0 | 16B b1 | 16B b2 | 16B b3]`, $`16`$ symbols) permitted **strictly** on the final slice $`[S - 64, S)`$ when $`S \bmod 128 = 64`$.
 
-Every internal tiled encode/verify/project/repair hook enforces three invariants on `(total_shard_bytes, abs_off, slice_bytes)`: (1) $`\text{abs\_off} \equiv 0 \pmod{P_{\text{pkt}}}`$, (2) every non-terminal slice has $`\text{slice\_bytes} \equiv 0 \pmod{P_{\text{pkt}}}`$, and (3) only the terminal slice ($`\text{abs\_off} + \text{slice\_bytes} = S`$) may have $`\text{slice\_bytes} \bmod 128 = 64`$ on 32-bit engines. In Mode 1, `exec_tile = min(S, b_slice_min)` is **never** floored down when $`S \lt b_{\text{slice\_min}}`$, ensuring small 32-bit tail stripes ($`S \in \{64, 192, \dots, 4032\}`$) remain one legal terminal slice $`[0, S)`$ with `num_exec_tiles = 1`.
+`TilePartition` enforces three invariants on every scheduled `(abs_off, slice_bytes)` over a stripe of size $`S`$: (1) $`\text{abs\_off} \equiv 0 \pmod{P_{\text{pkt}}}`$, (2) every non-terminal slice has $`\text{slice\_bytes} \equiv 0 \pmod{P_{\text{pkt}}}`$, and (3) only the terminal slice ($`\text{abs\_off} + \text{slice\_bytes} = S`$) may have $`\text{slice\_bytes} \bmod 128 = 64`$ on 32-bit engines (`encode_slice_zero_null` consumes these pre-validated slices directly without taking a separate `total_shard_bytes` parameter). In Mode 1, `exec_tile = min(S, b_slice_min)` is **never** floored down when $`S \lt b_{\text{slice\_min}}`$, ensuring small 32-bit tail stripes ($`S \in \{64, 192, \dots, 4032\}`$) remain one legal terminal slice $`[0, S)`$ with `num_exec_tiles = 1`.
 
 #### Native-Packet SplitMix64 Projection (Acceleration Heuristic)
 
@@ -1233,19 +1248,19 @@ Because every symbol lane across an $`S`$-byte stripe shares the **same** set of
 y^{(p)}_r = \bigoplus_{c} \mu(c, p) \bigoplus_{\ell=0}^{L_c - 1} \lambda(\ell, p) \, \mathrm{Syn}[r, c, \ell] \qquad (0 \le p \lt P_0, \; 0 \le r \lt R),
 ```
 
-where per-lane weights $`\lambda(\ell, p) \in \mathbb{F}^*`$ and aperiodic per-packet weights $`\mu(c, p) \in \mathbb{F}^*`$ (seeded from absolute packet index $`c`$, defeating fixed-period traps such as period-255 flips in $`\mathbb{F}_{2^8}`$) are generated via SplitMix64 (mapping `0 -> 1`). Weight buffers are filled in SIMD via `scale_gf{8,16,32}` on pre-packed $`\lambda`$-packets, `project_dot_gf32_col_128_gfni` uses 9 byte-plane YMM accumulators folding $`\alpha`$ and $`\beta`$ once in the scalar epilogue (`9` vs `12` `vgf2p8mulb`, 0 spills), and on $`\mathbb{F}_{2^{16}}`$ / $`\mathbb{F}_{2^{32}}`$ Cheetah solves column $`p = 0`$ first and evaluates $`p = 1`$ **lazily** only if full-buffer verification detects a nonzero residual!
+where per-lane weights $`\lambda(\ell, p) \in \mathbb{F}^*`$ and aperiodic per-packet weights $`\mu(c, p) \in \mathbb{F}^*`$ (seeded from absolute packet index $`c`$, defeating fixed-period traps such as period-255 flips in $`\mathbb{F}_{2^8}`$) are generated via SplitMix64 (mapping `0 -> 1`). Weight buffers are filled in SIMD via `scale_gf{8,16,32}` on pre-packed $`\lambda`$-packets; on GFNI hosts, `project_dot_gf32_col_128_gfni` uses 9 byte-plane YMM accumulators folding $`\alpha`$ and $`\beta`$ once in the scalar epilogue (`9` vs `12` `vgf2p8mulb`, 0 spills). On $`\mathbb{F}_{2^{16}}`$ / $`\mathbb{F}_{2^{32}}`$, both projection columns $`p = 0, 1`$ are computed eagerly during the tile pass, while the **second solve ($`p = 1`$)** is deferred lazily—running before Verify-Only if $`s = 0`$ and $`p = 0`$ found zero errors, or after Verify-Only if a nonzero residual remains!
 
 > **Honest Correctness Basis:** SplitMix64 projection is strictly a **fast, deterministic, reproducible acceleration heuristic**. Cheetah makes no cryptographic or uniform random-oracle claim for projection alone; **100% deterministic correctness** comes exclusively from Theorem 7.1 below.
 
 #### Theorem 7.1 — Zero-Silent-Miscorrection Inside Radius & Seed-Aware Adversarial Immunity
 
-**Theorem 7.1.** *Suppose candidate error support $`\hat{\mathcal{E}} \subseteq [0, N) \setminus \mathcal{S}_{\text{er}}`$ with $`|\hat{\mathcal{E}}| \le e_{\max} = \lfloor(R - s)/2\rfloor`$ is verified across all $`R \times S`$ bytes by the Verify-Only residual scan (Section 7.4), producing candidate masks $`\hat{\mathbf{E}}`$ with $`\mathrm{supp}(\hat{\mathbf{E}}) \subseteq \hat{\mathcal{E}} \cup \mathcal{S}_{\text{er}}`$ and full-stripe residual $`\mathrm{Res} := G_{\text{sys}} \hat{\mathbf{E}}_D \oplus \hat{\mathbf{E}}_P \oplus \mathrm{Syn} \equiv 0`$.*
-1. *If $`2 e_{\text{true}} + s \le R`$, then $`\hat{\mathbf{E}} \equiv \mathbf{E}_{\text{true}}`$ bit-for-bit across all $`S`$ bytes with probability 1.*
-2. *If $`\mathrm{Res} \not\equiv 0`$ (e.g., because a seed-aware adversary crafted corruptions lying in the exact nullspace of all $`P_0`$ projections), extracting the exact single-lane column $`\mathrm{Syn}[:, \ell^*]`$ at the deterministic minimum nonzero lane $`\ell^* = \min\{\ell : \exists r,\; \mathrm{Res}[r, \ell] \neq 0\}`$ strictly enlarges $`\hat{\mathcal{E}}`$ toward $`\mathcal{E}_{\text{true}}`$ whenever $`2 e_{\text{true}} + s \le R`$, converging in at most $`e_{\text{true}} - |\hat{\mathcal{E}}_0|`$ iterations (or aborting atomically with `CHEETAH_UNCORRECTABLE` if $`|\hat{\mathcal{E}}| \gt e_{\max}`$).*
+**Theorem 7.1.** *Suppose candidate error support $`\hat{\mathcal{E}} \subseteq [0, N) \setminus \mathcal{S}_{\text{er}}`$ with $`|\hat{\mathcal{E}}| \le e_{\max} = \lfloor(R - s)/2\rfloor`$ is tested across all $`R \times S`$ bytes by the Verify-Only residual scan (Section 7.4), producing candidate masks $`\hat{\mathbf{E}}`$ with $`\mathrm{supp}(\hat{\mathbf{E}}) \subseteq \hat{\mathcal{E}} \cup \mathcal{S}_{\text{er}}`$ and full-stripe residual $`\mathrm{Res} := G_{\text{sys}} \hat{\mathbf{E}}_D \oplus \hat{\mathbf{E}}_P \oplus \mathrm{Syn}`$.*
+1. **Zero Residual Inside Radius ($`2 e_{\text{true}} + s \le R`$):** *If $`\mathrm{Res} \equiv 0`$, then $`\hat{\mathbf{E}} \equiv \mathbf{E}_{\text{true}}`$ bit-for-bit across all $`S`$ bytes with probability 1.*
+2. **Nonzero Residual & Guaranteed Convergence ($`2 e_{\text{true}} + s \le R`$):** *Every linear projection column $`y^{(p)}`$ of an in-radius stripe has error support contained in $`\mathcal{E}_{\text{true}}`$ (of weight $`\le e_{\text{true}} \le e_{\max}`$), so solving the initial projection columns produces $`\hat{\mathcal{E}}_0 \subseteq \mathcal{E}_{\text{true}}`$. Whenever $`\mathrm{Res} \not\equiv 0`$ (e.g., because a seed-aware adversary crafted corruptions lying in the exact nullspace of all $`P_0`$ projections), extracting the exact single-lane column $`\mathrm{Syn}[:, \ell^*]`$ at the deterministic minimum nonzero lane $`\ell^* = \min\{\ell : \exists r,\; \mathrm{Res}[r, \ell] \neq 0\}`$ recovers $`\mathrm{supp}(\mathbf{E}_{\text{true}}[:, \ell^*]) \subseteq \mathcal{E}_{\text{true}}`$ containing at least one new index $`i^* \in \mathcal{E}_{\text{true}} \setminus \hat{\mathcal{E}}`$. Unioning it preserves $`\hat{\mathcal{E}} \subseteq \mathcal{E}_{\text{true}}`$ and strictly enlarges $`|\hat{\mathcal{E}}|`$, converging in at most $`e_{\text{true}} - |\hat{\mathcal{E}}_0|`$ fallback iterations. (Outside radius, any candidate exceeding $`e_{\max}`$ or failing validation aborts atomically with `CHEETAH_UNCORRECTABLE`.)*
 
 *Proof.*
 1. For every symbol lane $`\ell`$, $`\mathrm{Res}[:, \ell] = 0`$ implies $`G_{\text{sys}}(\mathbf{E}_{\text{true}, D}[:, \ell] \oplus \hat{\mathbf{E}}_D[:, \ell]) = \mathbf{E}_{\text{true}, P}[:, \ell] \oplus \hat{\mathbf{E}}_P[:, \ell]`$, so $`\mathbf{E}_{\text{true}}[:, \ell] \oplus \hat{\mathbf{E}}[:, \ell]`$ is a valid codeword. Its support is contained in $`\mathcal{E}_{\text{true}} \cup \hat{\mathcal{E}} \cup \mathcal{S}_{\text{er}}`$, whose cardinality is at most $`e_{\text{true}} + e_{\max} + s \le R \lt d_{\min} = R + 1`$. Because the only codeword of weight $`\le R`$ is the zero codeword, $`\hat{\mathbf{E}}[:, \ell] = \mathbf{E}_{\text{true}}[:, \ell]`$ identically for every lane $`\ell`$.
-2. If $`\mathrm{Res}[:, \ell^*] \neq 0`$, then $`\mathbf{E}_{\text{true}}[:, \ell^*]`$ MUST be nonzero on at least one index $`i^* \in \mathcal{E}_{\text{true}} \setminus \hat{\mathcal{E}}`$ (otherwise the unique in-radius solution on support $`\hat{\mathcal{E}} \cup \mathcal{S}_{\text{er}}`$ would match $`\mathrm{Syn}[:, \ell^*]`$ identically). Solving the exact lane $`\mathrm{Syn}[:, \ell^*]`$ directly (zero projection cancellation!) recovers $`\mathrm{supp}(\mathbf{E}_{\text{true}}[:, \ell^*]) \ni i^*`$, strictly increasing $`|\hat{\mathcal{E}}|`$ by at least 1. ■
+2. By Theorem 6.1, solving any linear combination of syndrome lanes (including $`y^{(p)}`$ or a single exact lane $`\mathrm{Syn}[:, \ell^*]`$) whose true error support lies in $`\mathcal{E}_{\text{true}}`$ ($`2|\mathcal{E}_{\text{true}}| + s \le R`$) uniquely recovers that column's exact error support—a subset of $`\mathcal{E}_{\text{true}}`$. Hence $`\hat{\mathcal{E}}_0 \subseteq \mathcal{E}_{\text{true}}`$ initially and $`\hat{\mathcal{E}} \subseteq \mathcal{E}_{\text{true}}`$ inductively across retries. If $`\mathrm{Res}[:, \ell^*] \neq 0`$, then $`\mathbf{E}_{\text{true}}[:, \ell^*]`$ MUST be nonzero on at least one index $`i^* \in \mathcal{E}_{\text{true}} \setminus \hat{\mathcal{E}}`$ (otherwise the unique in-radius solution on support $`\hat{\mathcal{E}} \cup \mathcal{S}_{\text{er}}`$ would match $`\mathrm{Syn}[:, \ell^*]`$ identically). Solving $`\mathrm{Syn}[:, \ell^*]`$ directly (zero projection cancellation!) recovers $`\mathrm{supp}(\mathbf{E}_{\text{true}}[:, \ell^*]) \ni i^*`$, strictly increasing $`|\hat{\mathcal{E}}|`$ by at least 1 while remaining inside $`\mathcal{E}_{\text{true}}`$, so termination occurs in at most $`e_{\text{true}} - |\hat{\mathcal{E}}_0|`$ iterations. ■
 
 To guarantee **`1T == 64T` determinism** even on shards exceeding $`4\text{ GiB}`$, Verify-Only tracks the minimum failing lane inside each tile ($`B_{\text{tile}} \le 64\text{ MiB} \implies \text{local\_lane} \lt 2^{26} \lt 2^{32}`$) via a 4-step atomic minimum-key protocol:
 1. Initialize `std::atomic<uint64_t> tile_min_key{UINT64_MAX}`.
@@ -1255,7 +1270,7 @@ To guarantee **`1T == 64T` determinism** even on shards exceeding $`4\text{ GiB}
 
 ### 7.2 Unified Shifted Forney Key Equation & 4-Tier Solver Cascade
 
-Given a projected (or exact fallback) syndrome column $`S(z) = \sum_{t=0}^{R-1} S_t z^t`$ and known erasure indices $`\mathcal{S}_{\text{er}}`$ ($`|\mathcal{S}_{\text{er}}| = s`$), Cheetah handles $`\alpha_0 = 0`$ uniformly with zero special cases via the **shifted Forney key equation** ([Forney, 1965](#ref-forney1965)):
+Given a projected (or exact fallback) syndrome column $`S(z) = \sum_{t=0}^{R-1} S_t z^t`$ and known erasure indices $`\mathcal{S}_{\text{er}}`$ ($`|\mathcal{S}_{\text{er}}| = s`$), Cheetah handles whichever slot carries evaluation point $`\alpha_i = 0`$ (slot `K` in HighRate LCH and RAID-6; slot `0` in LowRate LCH and `DIRECT` Cauchy) uniformly with zero special cases via the **shifted Forney key equation** ([Forney, 1965](#ref-forney1965)):
 
 **1. Balanced Binary Product Tree for $`\Gamma(z)`$:** Build the erasure locator $`\Gamma(z) := \prod_{j \in \mathcal{S}_{\text{er}},\, \alpha_j \neq 0}(1 \oplus \alpha_j z)`$ in $`O(s \log^2 s)`$ using a balanced binary product tree over blocked LCH-FFT polynomial multiplication.
 
@@ -1271,7 +1286,7 @@ Then the unknown error locator $`\Lambda(z) = \prod_{i \in \mathcal{E},\, \alpha
 \tilde{\Lambda}(X) := X^L \, \Lambda(1 / X)
 ```
 
-automatically carries $`X = 0`$ as a simple root whenever $`\alpha_0 = 0 \in \mathcal{E}`$ (since $`\deg \Lambda = L - 1`$), unifying $`0 \in \mathcal{S}_{\text{er}}`$, $`0 \in \mathcal{E}`$, and $`0 \notin \mathcal{S}_{\text{er}} \cup \mathcal{E}`$!
+automatically carries $`X = 0`$ as a simple root whenever the zero-point slot ($`\alpha_i = 0`$) lies in $`\mathcal{E}`$ (since $`\deg \Lambda = L - 1`$), unifying $`0 \in \mathcal{S}_{\text{er}}`$, $`0 \in \mathcal{E}`$, and $`0 \notin \mathcal{S}_{\text{er}} \cup \mathcal{E}`$!
 
 Cheetah solves $`(T_0, \dots, T_{R'-1}) \mapsto (L, \tilde{\Lambda})`$ through a **4-Tier Solver Cascade** (`shard_ec.cpp`), gated upfront on $`e_{\max} \gt 0`$ (so $`s = R - 1`$ skips 100% of projection and key-equation solving while Verify-Only checks the remaining parity equation):
 
@@ -1280,34 +1295,39 @@ Cheetah solves $`(T_0, \dots, T_{R'-1}) \mapsto (L, \tilde{\Lambda})`$ through a
 - `R = 2, s = 0` (RAID-6): $`O(1)`$ discrete-log ratio $`d = \log_{\mathtt{0x03}}(\mathrm{Syn}[1] / \mathrm{Syn}[0])`$ (or parity-only if one row is zero), certified across all $`S`$ bytes.
 - `R = 2, s = 0` (`Direct GF(2^{16})`): $`O(1)`$ Möbius inversion of $`C'_{1, d} / C'_{0, d} = \frac{(K + 1)(K \oplus d)}{K((K + 1) \oplus d)}`$ directly yields $`d`$, certified across all $`S`$ bytes.
 
-**Tier 1 — $`O(1)`$ Closed-Form $`e \le 2`$ ($`R' \ge 2`$):**
-- $`e = 1`$: $`T_0 \neq 0, T_{1 \dots R'-1} = 0 \implies \tilde{\Lambda}(X) = X`$; or $`T_0, T_1 \neq 0`$ with $`T_t = (T_1 / T_0) T_{t-1}`$ for all $`t \in [2, R') \implies \tilde{\Lambda}(X) = X \oplus (T_1 / T_0)`$.
-- $`e = 2`$ ($`R' \ge 4`$): single unified Hankel determinant $`\Delta_2 := T_0 T_2 \oplus T_1^2 \neq 0`$ giving
+**Tier 1 — Closed-Form $`e \le 2`$ ($`O(1)`$ Candidate Coefficients + $`\Theta(R')`$ Recurrence Verification, $`R' \ge 2`$):**
+
+*Case $`e = 1`$:* $`T_0 \neq 0, T_{1 \dots R'-1} = 0 \implies \tilde{\Lambda}(X) = X`$; or $`T_0, T_1 \neq 0`$ with $`T_t = (T_1 / T_0) T_{t-1}`$ for all $`t \in [2, R') \implies \tilde{\Lambda}(X) = X \oplus (T_1 / T_0)`$.
+
+*Case $`e = 2`$ ($`R' \ge 4`$):* Single unified Hankel determinant $`\Delta_2 := T_0 T_2 \oplus T_1^2 \neq 0`$ gives
 
 ```math
 \Lambda_1 = \frac{T_0 T_3 \oplus T_1 T_2}{\Delta_2}, \qquad \Lambda_2 = \frac{T_1 T_3 \oplus T_2^2}{\Delta_2},
 ```
 
-verified across all $`t \in [2, R')`$—uniformly covering both $`\alpha_0 = 0`$ AND identical-error-value cancellation $`A = B \implies T_0 = 0`$ (where $`\Delta_2 = T_1^2 \neq 0`$)!
+verified in $`\Theta(R')`$ across all $`t \in [2, R')`$—uniformly covering both the $`\alpha_i = 0`$ slot AND identical-error-value cancellation $`A = B \implies T_0 = 0`$ (where $`\Delta_2 = T_1^2 \neq 0`$)!
 
 **Tier 1.5 — Prefix Berlekamp–Massey (`kPrefixBmLen = 1024`) + Zero-Padded Overlap-Save Additive Cantor FFT Tail Check:**
 - For $`R' \gt 1024`$, run compile-time field-specialized scalar Berlekamp–Massey ([Berlekamp, 1968](#ref-berlekamp1968); [Massey, 1969](#ref-massey1969)) on the prefix $`T[0 \dots 1023]`$ to obtain connection polynomial $`C(z) = \sum_{j=0}^{L} C_j z^j`$ ($`C_0 = 1`$).
 - Whenever $`2L \lt 1024`$ ($`L \le 511`$), verify the tail recurrence $`[z^t]\big(C(z) \cdot T(z)\big) \equiv 0`$ across all $`t \in [1024, R')`$:
-  - If $`L \cdot (R' - 1024) \le 2 \times 10^6`$ (`kDirectFmaCap`, computed in `uint64_t` for ILP32 safety), run a zero-memory scalar recurrence scan.
+  - If $`L \cdot (R' - 1024) \le 2 \times 10^6`$ (`kDirectFmaCap`, computed in `uint64_t` for ILP32 safety), run a zero-memory scalar recurrence scan in $`O(L(R' - 1024))`$ field ops.
   - Otherwise, run parallel L1d-resident **zero-padded overlap-save additive Cantor FFT** verification with transform size $`\text{blk\_sz} = \text{next\_pow2}(\max(64, 4L)) \le 2048`$, segment capacity $`\text{seg\_cap} = \text{blk\_sz} - \deg(C)`$, and step $`\text{seg\_cap} - L`$.
   - *Why strict zero-padding is essential for additive Cantor FFT:* Unlike cyclic multiplicative FFTs (which reduce modulo $`X^{\text{blk\_sz}} - 1`$, confining wraparound strictly to indices $`[0, L)`$), an additive Cantor FFT of length $`\text{blk\_sz}`$ computes the polynomial product modulo $`s_m(X) = X^{\text{blk\_sz}} \oplus \bigoplus \sigma_{m,j} X^{2^j}`$, whose intermediate powers $`X^{2^j}`$ can fold wraparound terms into $`[L, \text{seg\_cap})`$ if $`\deg(\text{seg}) + \deg(C) \ge \text{blk\_sz}`$. Choosing $`\text{seg\_cap} = \text{blk\_sz} - \deg(C)`$ guarantees $`\deg(\text{seg}) + \deg(C) \le \text{blk\_sz} - 1`$ (**zero modular wraparound!**).
-- By Massey's LFSR uniqueness theorem, zero tail discrepancy across $`[1024, R')`$ certifies that $`(L, C)`$ is exact in $`O(R' \log L)`$ field ops; any nonzero discrepancy escalates cleanly to Tier 2. (For $`R' \le 1024`$, scalar BM solves all $`e \le 512`$ directly.)
+- By Massey's LFSR uniqueness theorem, zero tail discrepancy across $`[1024, R')`$ certifies that $`(L, C)`$ is exact—costing $`O(L(R' - 1024))`$ on the scalar tail path or $`O(R' \log L)`$ field multiplies plus $`O(R' \log L \log\log L)`$ basis-conversion XORs on the FFT tail path; any nonzero discrepancy escalates cleanly to Tier 2. (For $`R' \le 1024`$, scalar BM solves all $`e \le 512`$ directly.)
 
 **Tier 2 — Explicit-Stack Iterative Half-GCD ($`e \ge 512, R' \gt 1024`$):**
-- Implements iterative Half-GCD ([von zur Gathen & Gerhard, 2013](#ref-vzgg2013), Alg. 11.4) over an explicit fixed-depth stack ($`\le \lceil \log_2(2^{24}/64) \rceil + 1 = 19`$ frames, zero recursion, zero heap allocations) with a degree-64 Euclidean leaf (`kHgcdLeafDeg = 64`).
-- Fast polynomial division uses **characteristic-2 Frobenius Newton-reciprocal doubling**:
+
+*Explicit-Stack Architecture:* Implements iterative Half-GCD ([von zur Gathen & Gerhard, 2013](#ref-vzgg2013), Alg. 11.4) over an explicit fixed-capacity stack (`kMaxHgcdFrames = 24` slots covering the $`\le \lceil \log_2(2^{24}/64) \rceil + 1 = 19`$ maximum active depth; zero recursion, zero heap allocations) with a degree-64 Euclidean leaf (`kHgcdLeafDeg = 64`).
+
+*Characteristic-2 Frobenius Newton-Reciprocal Division:* Fast polynomial division doubles the reciprocal via
 
 ```math
 g_{2k}(x) = \big(\mathrm{rev}(b) \bmod x^{2k}\big) \cdot g_k(x)^2 \bmod x^{2k},
 ```
 
-which requires only **one** polynomial multiplication per doubling step (since squaring $`g_k(x)^2 = \sum g_{k,i}^2 x^{2i}`$ is $`O(k)`$ in characteristic 2!), followed by the half-width remainder $`a_{0 \dots \deg b - 1} \oplus (q \cdot b)_{0 \dots \deg b - 1}`$.
-- Polynomial multiplication uses strictly in-place 2-buffer (and chunk-pair blocked when exceeding field FFT cap) LCH-FFT, yielding total Tier-2 complexity **$`O(R' \log^2 R')`$ field multiplies + $`O(R' \log^2 R' \log\log R')`$ pure XORs** inside the fixed Overlay-2 workspace budget (`20 * align64(R * sb) + 5 * align64(fft_sz * sb)`).
+requiring only **one** polynomial multiplication per doubling step (since squaring $`g_k(x)^2 = \sum g_{k,i}^2 x^{2i}`$ is $`O(k)`$ in characteristic 2!), followed by the half-width remainder $`a_{0 \dots \deg b - 1} \oplus (q \cdot b)_{0 \dots \deg b - 1}`$.
+
+*Complexity & Workspace:* Polynomial multiplication uses strictly in-place 2-buffer (and chunk-pair blocked when exceeding field FFT cap) LCH-FFT, yielding total Tier-2 complexity **$`O(R' \log^2 R')`$ field multiplies + $`O(R' \log^2 R' \log\log R')`$ pure XORs** inside the fixed Overlay-2 workspace budget (`max(2, p0) * align64(M_syn * sb) + 20 * align64(R * sb) + 5 * align64(fft_sz * sb)`).
 
 ### 7.3 Tiered Deterministic `noexcept` Root Finders
 
@@ -1326,7 +1346,7 @@ requiring 1, 2, or 4 `GF(2^8)` 256-byte LUT lookups over $`\mathbb{F}_{2^8}`$, $
 **3. $`L \ge 3`$:**
 - **Small $`N \le 256`$:** Direct Horner Chien evaluation across surviving points.
 - **Small/Medium $`L \le 64`$ at Large $`N`$ — 100% Deterministic `noexcept` Cantor–Zassenhaus ([Cantor & Zassenhaus, 1981](#ref-cz1981)):** Uses $`O(d)`$ characteristic-2 Frobenius squaring to run the exact splitting + square-free test $`p(X) \mid (X^{2^b} + X)`$ and compute trace polynomials $`\mathrm{Tr}(c X) \bmod f(X)`$. Runs up to 32 deterministic SplitMix64 trials, followed by a **provably terminating basis escape** over $`c = 2^0, 2^1, \dots, 2^{b-1}`$: because the binary trace pairing $`(c, \delta) \mapsto \mathrm{Tr}_{\mathbb{F}_{2^b}/\mathbb{F}_2}(c \delta)`$ is non-degenerate, for any two distinct roots $`\alpha \neq \beta`$ at least one basis vector $`c = 2^k`$ satisfies $`\mathrm{Tr}(c \alpha) \neq \mathrm{Tr}(c \beta)`$ and is mathematically guaranteed to split $`f`$ in $`\le b`$ trials.
-- **Large $`L \gt 64`$ — Parallel Input-Pruned LCH-FFT:** Evaluates $`\tilde{\Lambda}(X)`$ in parallel across $`q = \text{next\_pow2}(L + 1)`$-sized cosets of $`V_{N_{\text{par}}}`$ in $`O(N_{\text{par}} \log L)`$ field ops. For forced `DirectGF16` (where user slots are integers $`[0, N)`$ while Cantor maps high bytes via `cb8_fwd`), coset pruning tests exact `cb8_fwd[hb] <= ((N - 1) >> 8)` across every high byte `hb` in the coset—skipping empty cosets (up to $`128\times`$ fewer FFTs) without missing non-contiguous high-byte slots for $`N \gt 512`$.
+- **Large $`L \gt 64`$ — Parallel Input-Pruned LCH-FFT:** Evaluates $`\tilde{\Lambda}(X)`$ in parallel across $`q = \text{next\_pow2}(L + 1)`$-sized cosets of the parent domain $`V_{\log_2 N_{\text{par}}}`$ in $`O(N_{\text{par}} \log L)`$ field multiplies (plus $`O(L \log L \log\log L)`$ basis-conversion XORs). For forced `DirectGF16` (where user slots are integers $`[0, N)`$ while Cantor maps high bytes via `cb8_fwd`), evaluation starts from the full `65,536`-element field domain $`V_{16}`$ and prunes cosets by testing exact `cb8_fwd[hb] <= ((N - 1) >> 8)` across every high byte `hb` in the coset—skipping empty cosets (up to $`128\times`$ fewer FFTs) without missing non-contiguous high-byte slots for $`N \gt 512`$.
 
 **4. Strict Validation:** Every root must map to a distinct surviving user index in $`[0, N) \setminus \mathcal{S}_{\text{er}}`$; otherwise `CHEETAH_UNCORRECTABLE` is returned with zero caller mutations.
 
@@ -1334,54 +1354,56 @@ requiring 1, 2, or 4 `GF(2^8)` 256-byte LUT lookups over $`\mathbb{F}_{2^8}`$, $
 
 #### Fused Zero-Buffer Verification (`cheetah_plan_verify`)
 
-Every codec implements `verify_fused` using a shared monotone tile cap (`src/internal/fafft/codec_api.hpp`):
+Every codec implements `verify_fused` with **zero external $`R \times v_{\text{tile}}`$ syndrome matrix**; LCH, FAFFT, and portable codecs share the monotone tile cap (`src/internal/fafft/codec_api.hpp`):
 
 ```math
 v_{\text{tile\_cap}}(R, P_{\text{pkt}}, \text{slab\_rows}) := \max\!\left(P_{\text{pkt}},\; \left\lfloor \frac{\max\!\left(\lfloor 16\text{ MiB} / R \rfloor,\; \min\!\left(4096,\; \lfloor 256\text{ MiB} / \max(1, 2 \cdot \text{slab\_rows}) \rfloor\right)\right)}{P_{\text{pkt}}} \right\rfloor P_{\text{pkt}}\right).
 ```
 
-Parity outputs are XOR-compared and OR-reduced directly in SIMD registers against `recovery_data[]` with **zero external $`R \times v_{\text{tile}}`$ syndrome buffer** and **zero $`K`$-pointer staging**. Stack-resident codecs—all `DirectGF8` shapes, `DirectGF16` ($`K \le 1024`$), all `PortableDirect*` codecs, and every `R = 1` RAID-5 engine across all 5 ISAs—report **`0 B`** verify workspace and accept `(NULL, 0)`.
+Parity outputs are XOR-compared and OR-reduced directly in SIMD registers (or stack tiles on portable GF8 Direct) against `recovery_data[]`. Two codecs stage shifted shard pointers for verification: native `DirectGF16` stages pointers on the stack for $`K \le 1024`$ and allocates a $`K`$-pointer workspace table using an `8,192 B` tile when $`K \gt 1024, R \gt 1`$ (`regime0_direct.cpp:1672, 1713`), and explicit `FAFFT` fallback verification stages shard pointers (`variant4b_codec.cpp:3552`). Stack-resident codecs—all `DirectGF8` shapes, `DirectGF16` ($`K \le 1024`$), all `PortableDirect*` codecs, and every `R = 1` RAID-5 engine across all 5 ISAs—report **`0 B`** verify workspace and accept `(NULL, 0)`.
 
 #### Dual Memory Policy (`TilePartition`) & Single Overflow-Checked Workspace Layout
 
-To avoid multi-gigabyte syndrome blowups on `4M`/`16M` stripes while preserving single-pass speed on small/medium stripes, `cheetah_plan_correct` and `cheetah_plan_locate` partition the $`S`$-byte stripe through one shared `TilePartition` capped at `cap_syn = 64 MiB`:
+To avoid multi-gigabyte syndrome blowups on `4M`/`16M` stripes while preserving single-pass speed on small/medium stripes, `cheetah_plan_correct` and `cheetah_plan_locate` partition the $`S`$-byte stripe through one shared `TilePartition` sized against a target of `cap_syn = 64 MiB` (subject to the 1-packet floor $`P_{\text{pkt}}`$, so $`R \cdot B_{\text{tile}}`$ can exceed `64 MiB` when $`R \cdot P_{\text{pkt}} \gt 64\text{ MiB}`$, e.g., balanced $`2^{24}`$):
 
 ```math
 b_{\text{tile\_cap}}(R) := \max\!\left(P_{\text{pkt}},\; \left\lfloor \frac{\lfloor 64\text{ MiB} / R \rfloor}{P_{\text{pkt}}} \right\rfloor P_{\text{pkt}}\right), \qquad B_{\text{tile}}(R, S) := \min(S, b_{\text{tile\_cap}}(R)).
 ```
 
-- **Mode 1 (1-Pass, $`S \le b_{\text{tile\_cap}}(R)`$):** Computes `Syn` in scaled slices $`b_{\text{slice\_min}} = \mathrm{align\_down}_{P_{\text{pkt}}}(\mathrm{clamp}(4\text{ MiB}/R, 4096, b_{\text{tile\_cap}}))`$ (skipping clean zero tiles and cost-model-gating speculative zero-write `verify_fused` on intact $`s = 0`$ stripes so clean scrubs run at $`1.0\times`$ `verify` speed!), solves once, runs full-stripe Verify-Only, and commits directly into caller buffers.
+- **Mode 1 (1-Pass, $`S \le b_{\text{tile\_cap}}(R)`$):** Computes `Syn` in scaled slices $`b_{\text{slice\_min}} = \mathrm{align\_down}_{P_{\text{pkt}}}\!\big(\mathrm{clamp}(4\text{ MiB}/R,\; \min(4096, b_{\text{tile\_cap}}),\; b_{\text{tile\_cap}})\big)`$ (skipping clean zero tiles and cost-model-gating speculative zero-write `verify_fused` on intact $`s = 0`$ stripes so clean scrubs run at $`1.0\times`$ `verify` speed!), solves once, runs full-stripe Verify-Only, and commits directly into caller buffers.
 - **Mode 2 (Bounded-Workspace Packet-Tiled, $`S \gt b_{\text{tile\_cap}}(R)`$):** Pass 1 certifies and unions the global support $`\hat{\mathcal{E}}_{\text{global}}`$ across super-tiles of size $`B_{\text{tile}}`$ (skipping clean tiles completely, aborting atomically if $`2|\hat{\mathcal{E}}_{\text{global}}| + s \gt R`$); Pass 2 replays only dirty tiles via the infallible pre-validated `encode_slice_zero_null` contract (zero-filling clean erased slices with zero data reads).
 
-One unified overflow-checked bump allocator (`build_shard_ec_layout`) performs both sizing and 64B-aligned carving into **Region A (Persistent)** (`syn_buf`, `dirty_tile_bits`, `syn_ptrs`, `support_arrays`, `proj_cols`, `support_tables`, `hr_blk_meta`—never clobbered by Mode-2 Pass 2) and **Region B (Mutually-Exclusive Overlays)** `max(Overlay 1 Tile Encode [live codec->workspace_bytes(B_tile)], Overlay 2 Solver, Overlay 3a Support Setup, Overlay 3b Sub-Tiled Repair)`.
+One unified overflow-checked bump allocator (`build_shard_ec_layout`) performs both sizing and 64B-aligned carving into **Region A (Persistent)** (`syn_buf`, `dirty_tile_bits`, `syn_ptrs`, `support_slot0..3`, `proj_cols`, `support_tables`, `hr_blk_offsets`, `hr_blk_items`—never clobbered by Mode-2 Pass 2) and **Region B (Mutually-Exclusive Overlays)** `max(Overlay 1 Tile Encode [live codec->workspace_bytes(B_tile)], Overlay 2 Solver, Overlay 3a Support Setup, Overlay 3b Sub-Tiled Repair)`, with total `correct`/`locate` workspace $`\max(\text{Region A} + \text{Region B},\; \text{verify\_ws}(S))`$ (`shard_ec.cpp:3799–3802`) so speculative zero-write `verify_fused` never exceeds the caller workspace.
 
 #### Three 2-Phase Syndrome-Domain Repair Paths
 
-Let $`\mathcal{U} = \hat{\mathcal{E}} \cup \mathcal{S}_{\text{er}}`$ ($`m = m_D + m_P \le R`$) and clean parities $`\mathcal{V}_P = [0, R) \setminus \mathcal{U}_P`$. Every repair path executes a mutation-free **Verify-Only Scan** before any byte is written, and streams directly into caller buffers during **Commit** inside bounded sub-tiles (`r_tile_a = min(B_tile, max(P_pkt, 4096))`; `r_tile_bc = min(B_tile, align_down_pkt(clamp(16 MiB / (2T), 256, 65536)))`):
+Let $`\mathcal{U} = \mathcal{U}_D \cup \mathcal{U}_P = \hat{\mathcal{E}} \cup \mathcal{S}_{\text{er}}`$ ($`|\mathcal{U}_D| = m_D`$, $`|\mathcal{U}_P| = m_P`$, $`m = m_D + m_P \le R`$) and clean parities $`\mathcal{V}_P = [0, R) \setminus \mathcal{U}_P`$ ($`|\mathcal{V}_P| = R - m_P`$). Every repair path executes a mutation-free **Verify-Only Scan** before any byte is written, and streams directly into caller buffers during **Commit** inside bounded sub-tiles (`r_tile_a = min(B_tile, max(P_pkt, 4096))`; `r_tile_bc = min(B_tile, align_down_pkt(clamp(16 MiB / (2T), 256, 65536)))`):
 
 **Path A — Direct Submatrix Inverse on `Syn` (unconditionally capped at `kPathAMaxTargets = 16` on all LCH engines; plus `DIRECT`):**
-- Factors $`M^{-1}`$ ($`M_{a, b} = G_{r_a, d_b}`$) once per distinct support into persistent `Region A.support_tables` (using specialized $`m_D = 0, 1`$ fastpaths and an exact $`O(m_D^2)`$ characteristic-2 normalized Cauchy inverse `cauchy_invert_direct` on `DIRECT`).
+- Factors $`M^{-1}`$ ($`M_{a, b} = G_{r_a, d_b}`$) once per distinct support into persistent `Region A.support_tables` (using specialized $`m_D = 0, 1`$ fastpaths, Gauss–Jordan for $`m_D \in \{2, 3, 4\}`$, and an exact $`O(m_D^2)`$ characteristic-2 normalized Cauchy inverse `cauchy_invert_direct` on normalized `DIRECT` when $`m_D \gt 4`$).
 - When $`m_D + m_P = R`$ (zero clean check equations), Verify-Only immediately returns `kNoBadLane` (eliminating 50% of matrix passes on full-erasure Path A!).
-- Otherwise, Verify-Only computes clean check rows on-the-fly in 64-row Montgomery `batch_inv` batches (or from a persistent Region-A tail $`G[r, 0 \dots m_D)`$ cache across Mode-2 super-tiles), parallelized across rows (large $`R`$) or packet-aligned byte chunks (small $`R`$).
+- Otherwise, Verify-Only computes clean check rows on-the-fly—using 64-row Montgomery `batch_inv` batches on LCH engines—or from a persistent Mode-2 check-row cache storing columns selected by `u_data` in unused `support_tables` tail or `hr_blk_items`, parallelized across rows (large $`R`$) or packet-aligned byte chunks (small $`R`$).
 
 **Path B — High-Rate Syndrome-Domain Alg 5 + Zero-Tail Degree Theorem ($`m_D \gt 16, R \le K`$):**
-Let $`\lambda_{\text{par}}[r] = \Lambda_{\text{err}}(\omega_r)`$ (or $`\Lambda_{\text{err}}(\omega_r) / Q_d(\omega_r)`$ on HighRate Spillover) be the scaled parity locator weights for the $`m`$ dirty positions.
+Define the Path B locator polynomial $`\Lambda_{\text{B}}(X)`$ (matching Section 3.5's zero-virtual-padding locator) as $`\Lambda_{\text{B}}(X) := \Lambda_{\mathcal{U}}(X) Q_d(X)`$ on **Zero-Spillover** (degree $`m + T - R`$, where $`\Lambda_{\mathcal{U}}(X) = \prod_{u \in \mathcal{U}}(X \oplus \alpha_u)`$ and $`Q_d(X) = \prod_{c=R}^{T-1}(X \oplus \omega_c)`$) and $`\Lambda_{\text{B}}(X) := \Lambda_{\mathcal{U}}(X)`$ on **Spillover** (degree $`m`$). Let $`\lambda_{\text{par}}[r] := \Lambda_{\text{B}}(\omega_r)`$ for $`r \in [0, R)`$ (automatically zero **weight** on dirty parities $`r \in \mathcal{U}_P`$, while the raw `Syn[r]` values remain nonzero and are used during Commit).
 
-**Theorem 7.2 (High-Rate Zero-Tail Degree Theorem).** *For both Zero-Spillover and Spillover HighRate LCH profiles (including corrupted spillover data), let $`z := \mathrm{IFFT}_0(\mathrm{Syn}_{\text{sub}} \cdot \lambda_{\text{par}}) \in \mathbb{F}^T`$ (with $`\mathrm{Syn}[r] = 0`$ on dirty parities $`r \in \mathcal{U}_P`$ and padding zeros on $`[R, T)`$). Then $`\mathrm{Syn}_{\text{sub}}`$ is consistent with some error vector supported on $`\mathcal{U}`$ if and only if the top $`R - m`$ novel-basis coefficients vanish:*
+**Theorem 7.2 (High-Rate Zero-Tail Degree Theorem).** *For both Zero-Spillover and Spillover HighRate LCH profiles (including corrupted spillover data), let $`z := \mathrm{IFFT}_0(\mathrm{Syn}_{\text{sub}} \cdot \lambda_{\text{par}}) \in \mathbb{F}^T`$ (with length-$`T`$ input equal to $`\mathrm{Syn}[r] \cdot \lambda_{\text{par}}[r]`$ on $`r \in [0, R)`$—automatically zero on dirty parities $`r \in \mathcal{U}_P`$ since $`\lambda_{\text{par}}[r] = 0`$—and zero on $`[R, T)`$). Then $`\mathrm{Syn}_{\text{sub}}`$ is consistent with some error vector supported on $`\mathcal{U}`$ if and only if the top $`R - m`$ novel-basis coefficients vanish:*
 
 ```math
 z\big[T - (R - m) \dots T - 1\big] \equiv 0 \iff \mathrm{Res}[r] \equiv 0 \quad \forall r \in \mathcal{V}_P.
 ```
 
-*Proof.* In the syndrome domain, every clean data shard is identically zero, so the Alg 5 message accumulation $`h_0 \equiv 0`$ vanishes identically. The interpolated polynomial $`H(X)`$ of degree $`\lt T`$ matching $`\mathrm{Syn}[r] \cdot \lambda_{\text{par}}[r]`$ on the $`R - m`$ clean parity coordinates $`r \in \mathcal{V}_P`$ equals the product $`\Lambda_{\mathcal{U}}(X) \cdot P_{\text{err}}(X)`$ (modulo the bulk error factor) if and only if $`\deg H \lt T - (R - m)`$—a system of $`R - m`$ independent linear parity checks matching the exact codimension $`|\mathcal{V}_P| = R - m`$. ■
+*Proof.* Fitting $`m_D`$ dirty data unknowns against $`|\mathcal{V}_P| = R - m_P`$ clean parity equations leaves $`(R - m_P) - m_D = R - m`$ independent linear parity checks.
+- *($`\implies`$, consistency implies zero tail):* Suppose $`\mathrm{Syn}|_{\mathcal{V}_P} = G_{\mathcal{V}_P, \mathcal{U}_D} \mathbf{E}_D`$ for some error vector $`\mathbf{E}_D`$ supported on $`\mathcal{U}_D`$, and let $`P_{\text{err}}(X)`$ be the systematic codeword polynomial encoding $`(\mathbf{E}_D, G_{\text{sys}} \mathbf{E}_D)`$. Because $`P_{\text{err}}(\omega_c) = 0`$ on every clean or shortened bulk coordinate while $`\Lambda_{\text{B}}(\omega_c) = 0`$ on every dirty bulk coordinate, the bulk vanishing quotient $`U(X) := s_n(X) / s_t(X)`$ (degree $`N_{\text{par}} - T`$) divides $`P_{\text{err}}(X) \Lambda_{\text{B}}(X)`$: write $`P_{\text{err}}(X) \Lambda_{\text{B}}(X) = U(X) Q(X)`$. Counting degrees in both profiles—Zero-Spillover ($`\deg P_{\text{err}} \lt N_{\text{par}} - T`$, $`\deg \Lambda_{\text{B}} = m + T - R`$) and Spillover ($`\deg P_{\text{err}} \lt N_{\text{par}} - R`$, $`\deg \Lambda_{\text{B}} = m`$)—yields $`\deg Q \lt T - (R - m)`$. On Block 0 ($`V_t`$), $`U(\omega_i) \equiv 1`$, so $`Q(\omega_i) = P_{\text{err}}(\omega_i)\Lambda_{\text{B}}(\omega_i)`$, which equals $`\mathrm{Syn}[r]\cdot\lambda_{\text{par}}[r]`$ on $`\mathcal{V}_P`$ and vanishes on $`\mathcal{U}_P \cup [R, T)`$. Hence $`z(X) \equiv Q(X)`$ and $`z[T - (R - m) \dots T - 1] \equiv 0`$.
+- *($`\Longleftarrow`$, zero tail implies consistency):* Any polynomial $`z(X)`$ of degree $`\lt T - (R - m) = m_D + m_P + (T - R)`$ vanishing at all $`m_P + (T - R)`$ distinct points of $`\mathcal{U}_P \cup [R, T)`$ lies in a subspace of exact dimension $`m_D`$. Since $`\lambda_{\text{par}}[r] \neq 0`$ on every $`r \in \mathcal{V}_P`$, the linear map $`\mathrm{Syn}|_{\mathcal{V}_P} \mapsto z`$ is injective; therefore the kernel of the $`(R - m)`$-coefficient tail check inside $`\mathbb{F}^{\mathcal{V}_P}`$ has dimension at most $`m_D`$. Because the MDS submatrix image $`\mathrm{im}(G_{\mathcal{V}_P, \mathcal{U}_D})`$ already lies inside this kernel and has full column rank $`m_D \le R - m_P`$, the two subspaces coincide identically, forcing $`\mathrm{Res}[r] \equiv 0`$ for all $`r \in \mathcal{V}_P`$. ■
 
-Verify-Only therefore runs **only one $`T`$-point `IFFT_0`** (zero dirty-block `FFT_b` calls!), and in Mode 1 single-sub-tile Commit directly **reuses Slab 1 $`z`$** to emit dirty bulk data via sparse-block `FFT_b(z)` (using CSR dirty-block metadata in `Region A.hr_blk_meta`) and dirty spillover/parity masks via formal derivative $`z'`$ + `FFT_0(z')` in Slab 2!
+Verify-Only therefore runs **only one $`T`$-point `IFFT_0`** (zero dirty-block `FFT_b` calls!), and in Mode 1 when there is a single sub-tile **and** exactly one dirty execution tile (`dirty_tile_count == 1`), Commit directly **reuses Slab 1 $`z`$** to emit dirty bulk data via sparse-block `FFT_b(z)` (using CSR dirty-block metadata in `Region A.hr_blk_offsets` / `hr_blk_items`) and dirty spillover/parity masks via formal derivative $`z'`$ + `FFT_0(z')` in Slab 2!
 
 **Path C — Low-Rate Clean-Block Shortcut & 2-Slab Streaming Alg 4 ($`m_D \gt 16, K \lt R`$):**
-- **Clean-Block Shortcut:** If any full bulk parity block $`b^* \ge 1`$ contains zero dirty parities ($`\mathcal{U}_P \cap \text{blk}(b^*) = \emptyset`$), recover $`\mathrm{coeffs} = \mathrm{IFFT}_{b^*}(\mathrm{Syn}_{b^*})`$ (Slab 1) and $`b_0 = \mathrm{FFT}_0(\mathrm{coeffs})`$ (Slab 2) in $`O(K \log K)`$. Verify clean data $`b_0[j] = 0`$ ($`j \notin \mathcal{U}_D`$), degree/shortening (`b0[K..T-1] == 0` Zero-Spillover or `coeffs[K..T-1] == 0` Spillover), clean Block-0 spillover parities $`b_0[K + s] = \mathrm{Syn}[\text{bulk\_r} + s]`$, and bulk blocks `blk != b*`—accumulating the minimum `bad_lane` across **both** Block 0 and all bulk blocks!
+- **Clean-Block Shortcut:** If any full bulk parity block $`b^* \ge 1`$ contains zero dirty parities ($`\mathcal{U}_P \cap \text{blk}(b^*) = \emptyset`$), recover $`\mathrm{coeffs} = \mathrm{IFFT}_{b^*}(\mathrm{Syn}_{b^*})`$ in **Slab 2** and $`b_0 = \mathrm{FFT}_0(\mathrm{coeffs})`$ in **Slab 1** (`shard_ec.cpp:5873, 5893`) in $`O(K \log K)`$. Verify clean data $`b_0[j] = 0`$ ($`j \notin \mathcal{U}_D`$), degree/shortening (`b0[K..T-1] == 0` Zero-Spillover or `coeffs[K..T-1] == 0` Spillover), clean Block-0 spillover parities $`b_0[K + s] = \mathrm{Syn}[\text{bulk\_r} + s]`$, and bulk blocks `blk != b*`—accumulating the minimum `bad_lane` across **both** Block 0 and all bulk blocks!
 - **General 2-Slab Streaming Alg 4 Fallback:** When every full bulk parity block contains a dirty parity, run strictly in 2 reusable $`T \times r_{\text{tile\_bc}}`$ slabs:
   1. Explicitly zero all $`T`$ coordinates of Block-0 Slab 1 before loading clean spillover parities $`y_0[K + s] = \mathrm{Syn}[\text{bulk\_r} + s] \cdot \lambda_{\text{par}}[\text{bulk\_r} + s]`$.
-  2. Accumulate $`g = \mathrm{deriv}(\mathrm{IFFT}_0(y_0)) \oplus \bigoplus_{\text{blk} \ge 1} \mathrm{deriv}(\mathrm{IFFT}_{\text{blk}}(y_{\text{blk}}))`$, run `ev0 = FFT_0(g)` in-place in Slab 1, extract $`b_0[d] = \text{ev}_0[d] \cdot \texttt{inv\_lam\_d}[d]`$ ($`d \in \mathcal{U}_D`$), and extrapolate Block-0 spillover slots $`b_0[K \dots T - 1]`$ on LowRate Spillover.
+  2. Accumulate $`g = \mathrm{deriv}\!\big(\mathrm{IFFT}_0(y_0)\big) \;\oplus\; \bigoplus_{\text{blk} \ge 1} s_t(\omega_{\text{blk}\cdot T})^{-1} \, \mathrm{IFFT}_{\text{blk}}(y_{\text{blk}})`$ (matching Section 3.5: formal derivative applies **only** to Block 0, while each bulk block $`\text{blk} \ge 1`$ is scaled by $`s_t(\omega_{\text{blk}\cdot T})^{-1}`$ with no derivative!), run `ev0 = FFT_0(g)` in-place in Slab 1, extract $`b_0[d] = \text{ev}_0[d] \cdot \texttt{inv\_lam\_d}[d]`$ ($`d \in \mathcal{U}_D`$), and extrapolate Block-0 spillover slots $`b_0[K \dots T - 1]`$ on LowRate Spillover.
   3. **Live-$`b_0`$ Ordering Before In-Place `IFFT_0`:** While $`b_0`$ is still live in Slab 1, Verify-Only checks clean Block-0 spillover parities $`b_0[K + s] = \mathrm{Syn}[\text{bulk\_r} + s]`$, and Commit emits dirty data masks $`b_0[d]`$ AND dirty Block-0 spillover parity masks **`Syn[bulk_r + s] ^ b0[K + s]`** (since $`\mathrm{Syn}[r] = b_0[K + s] \oplus E_P[r]`$). Only **after** Block-0 emission does Slab 1 overwrite in-place with $`\mathrm{coeffs} = \mathrm{IFFT}_0(b_0)`$ and stream bulk blocks `blk = 1 .. num_blocks - 1` into Slab 2, verifying `ev == Syn` on clean parities or emitting `Syn ^ ev` directly into caller parity buffers!
 
 ---
@@ -1419,10 +1441,10 @@ Cheetah strictly decouples **wire-format selection** (`resolve_canonical_auto_en
 | Algorithm 2: FAFFT Variant 3A (Direct Folded on $`\Sigma_1 \dots \Sigma_8`$) | [`src/internal/regime2a/variant3a_codec.cpp`](src/internal/regime2a/variant3a_codec.cpp) |
 | Algorithm 2: FAFFT Variant 3B (Pure-$`\mathbb{F}_{2^8}`$ Cantor, 2-Half Mod-15 fused `Gather+Scale+Taylor_16`, $`\mathbb{F}_4^*/\mathbb{F}_{16}^*`$ elision, Single-FWHT weight-2 Hasse) | [`src/internal/regime2a/variant3b_codec.cpp`](src/internal/regime2a/variant3b_codec.cpp), [`r2a_math.cpp`](src/internal/regime2a/r2a_math.cpp), [`gf8_lch_kernels.cpp`](src/internal/regime2a/gf8_lch_kernels.cpp), [`r2a_kernel_table.hpp`](src/internal/regime2a/r2a_kernel_table.hpp) |
 | Algorithm 2: Degree-4 $`\mathbb{F}_{2^{32}}/\mathbb{F}_{2^8}`$ FAFFT (Variant 4B $`N \le 65{,}536`$; Variant 4C $`N \le 4{,}194{,}304`$ over $`W_{24}`$ + Hasse) | [`src/internal/regime2a/variant4b_codec.cpp`](src/internal/regime2a/variant4b_codec.cpp), [`variant4c_codec.cpp`](src/internal/regime2a/variant4c_codec.cpp) |
-| Portable 5-ISA split-nibble backends (`AVX2`, `SSSE3`, `ARM NEON`, `Scalar`) + hoisted-nibble `gf8_matmul_4out` | [`src/internal/portable/portable_codecs.cpp`](src/internal/portable/portable_codecs.cpp), [`portable_kernels_template.hpp`](src/internal/portable/portable_kernels_template.hpp), [`vec_ops_*.hpp`](src/internal/portable/) |
+| Portable 4-ISA split-nibble backends (`AVX2`, `SSSE3`, `ARM NEON`, `Scalar`, alongside native `AVX2+GFNI` for 5 ISAs total) + hoisted-nibble `gf8_matmul_4out` | [`src/internal/portable/portable_codecs.cpp`](src/internal/portable/portable_codecs.cpp), [`portable_kernels_template.hpp`](src/internal/portable/portable_kernels_template.hpp), [`vec_ops_*.hpp`](src/internal/portable/) |
 | Pure-`(K, R)` canonical wire dispatch, runtime CPU detection & public C API | [`include/cheetah.h`](include/cheetah.h), [`src/cheetah.cpp`](src/cheetah.cpp), [`src/cheetah_cpu.cpp`](src/cheetah_cpu.cpp) |
 | Shard-EC orchestrator (GRS duals, 2-span `m2c`/`c2m`, 4-tier Prefix-BM/Half-GCD, basis-escape CZ, pruned LCH-FFT, Mode 1/2, Path A/B/C) | [`src/internal/shard_ec/shard_ec.hpp`](src/internal/shard_ec/shard_ec.hpp), [`src/internal/shard_ec/shard_ec.cpp`](src/internal/shard_ec/shard_ec.cpp) |
-| Shard-EC 5-ISA leaf kernels (`xor_and_or_reduce`, `first_nonzero_lane`, 9-plane `project_dot_gf32`, `scale_gf32_interleaved`) | [`src/internal/shard_ec/shard_ec_kernels.hpp`](src/internal/shard_ec/shard_ec_kernels.hpp), [`src/internal/shard_ec/shard_ec_kernels_gfni.cpp`](src/internal/shard_ec/shard_ec_kernels_gfni.cpp), [`src/internal/portable/portable_kernels_template.hpp`](src/internal/portable/portable_kernels_template.hpp) |
+| Shard-EC 5-ISA leaf kernels (`xor_and_or_reduce`, `first_nonzero_lane_gf{8,16,32}`, GFNI 9-plane `project_dot_gf32_col_128_gfni`, `scale_gf32_interleaved`) | [`src/internal/shard_ec/shard_ec_kernels.hpp`](src/internal/shard_ec/shard_ec_kernels.hpp), [`src/internal/shard_ec/shard_ec_kernels_gfni.cpp`](src/internal/shard_ec/shard_ec_kernels_gfni.cpp), [`src/internal/portable/portable_kernels_template.hpp`](src/internal/portable/portable_kernels_template.hpp) |
 | Shard-EC public C11/C++20 API (`verify`, `locate`, `correct`) & `IErasureCodec` `verify_fused`/`encode_slice_zero_null` hooks | [`include/cheetah.h`](include/cheetah.h), [`include/cheetah.hpp`](include/cheetah.hpp), [`src/internal/fafft/codec_api.hpp`](src/internal/fafft/codec_api.hpp), [`src/cheetah.cpp`](src/cheetah.cpp) |
 
 ---
@@ -1467,7 +1489,7 @@ Cheetah strictly decouples **wire-format selection** (`resolve_canonical_auto_en
 
 - <a id="ref-leopard"></a>**Leopard-RS (API Heritage & Reference Benchmarks):**  
   Christopher A. Taylor (`catid`), *Leopard-RS: Fast $`O(N \log N)`$ Reed–Solomon Erasure Correction*, [github.com/catid/leopard](https://github.com/catid/leopard).
-- <a id="ref-forney1965"></a>**Generalized Minimum Distance & Erasures-and-Errors Key Equation:**\
+- <a id="ref-forney1965"></a>**Erasures-and-Errors Key Equation & BCH Decoding:**\
   G. David Forney, Jr., *"On Decoding BCH Codes,"* IEEE Transactions on Information Theory, vol. 11, no. 4, pp. 549–557, 1965.\
   [DOI: 10.1109/TIT.1965.1053825](https://doi.org/10.1109/TIT.1965.1053825)
 

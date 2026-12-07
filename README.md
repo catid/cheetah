@@ -11,7 +11,7 @@ Cheetah encodes, decodes, verifies, locates, and atomically self-heals stripes u
 ## Features
 
 - **Full `N = 1 .. 16,777,216 (2^24)` exact MDS coverage**: spans small packet/QUIC FEC, distributed object storage, multi-gigabyte archival stripes, and ultra-wide `131K..16.7M` stripes — exceeding the traditional 16-bit Reed–Solomon `65,536`-shard ceiling by **256×** behind one unified API.
-- **Shard-level error detection & atomic self-healing (`v1.1.0`, zero wire-format changes)**: `cheetah_plan_verify`, `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`) across **100% of `CHEETAH_ENGINE_AUTO` wire formats up to `16.7M` shards** on all 5 CPU ISAs (`0 B` verify workspace on Direct & RAID-5; atomic Verify-Then-Commit with 0 bytes mutated on failure).
+- **Shard-level error detection & atomic self-healing (`v1.1.0`, zero wire-format changes)**: `cheetah_plan_verify`, `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`) across **100% of `CHEETAH_ENGINE_AUTO` wire formats up to `16.7M` shards** on all 5 CPU ISAs (`0 B` verify workspace on Direct `GF(2^8)`, Direct `GF(2^16)` with `K <= 1024`, `PortableDirect*`, & RAID-5; atomic Verify-Then-Commit with 0 shard/output bytes mutated on failure).
 - **CPU-agnostic fast algorithms**: combines Direct Cauchy / RAID-5 / RAID-6 fastpaths (`N <= 65,536`), Native `GF(2^8)` Pruned LCH-FFT (`N <= 256`, with fused ingress/egress kernels and 1-pass streaming barycentric repair for up to `12` losses), Subfield-Collapsed Quadratic Tower-LCH (`PhiLCH16`, `N <= 65,536`, with 1-pass streaming barycentric repair for up to `16` losses and zero-overhead high-rate/spillover encoding), Double-Subfield-Collapsed Quartic Tower-LCH (`PhiLCH32`, `N <= 16,777,216`), and Pure-`GF(2^8)` Frobenius-Folded Additive FFT (`FAFFT + LCH`, Deg-2 Hasse up to `N = 32,896`, Deg-4 Variant 4B up to `65,536` and Variant 4C up to `4,194,304`). See [math.md](math.md).
 - **Runs on every CPU with runtime ISA dispatch**: x86-64 (`AVX2+GFNI`, `AVX2` without GFNI, `SSSE3`), ARM64 / ARM32 (`NEON` on Apple Silicon, Raspberry Pi, AWS Graviton), and portable `Scalar` C++20 (RISC-V, PowerPC, s390x, LoongArch, WebAssembly, or any C++20 target).
 - **100% pure-`(K, R)` bit-exact cross-ISA wire format**: every engine policy — **including `CHEETAH_ENGINE_AUTO`** and every explicit engine (`DIRECT` .. `FAFFT_DEG4`) — selects a frozen canonical wire descriptor strictly from `(K, R)` and the selected `CheetahEngine` alone. Any two peers using the same `CheetahEngine` policy (e.g., both `CHEETAH_ENGINE_AUTO`, both `CHEETAH_ENGINE_TOWER_LCH`, or both `CHEETAH_ENGINE_FAFFT`) decode bit-for-bit identically across all CPUs, ISAs (`AVX2+GFNI`, `AVX2`, `SSSE3`, `NEON`, `Scalar`), thread counts (`1T`, `MT`, or `num_threads=0`), and buffer sizes.
@@ -64,7 +64,7 @@ For complete first-principles derivations, equations, butterfly diagrams, cache-
 | **16.7M (`2^24`)** | `16,106,127 + 671,089` (`r=0.96`, `256 B`, `4.0 GiB`) | 3.37 / 3.29 / 1.41 / 4.66 | **12.42 / 12.00** / 5.52 / **69.43** | 436.0 MiB |
 | **16.7M (`2^24`)** | `16,777,152 + 64` (low-`R`, `64 B`, `1.0 GiB`) | 3.85 / 3.63 / 3.63 / 1.50 | **2.51 / 2.37** / 2.47 / **20.57** | 145.3 MiB |
 
-See [docs/benchmark_tables.md](docs/benchmark_tables.md) for the complete power-of-2 sweep (`N = 2^4 .. 2^24`) and the non-GFNI `AVX2` portability spot-check ([results/stage3_avx2_nogfni.csv](results/stage3_avx2_nogfni.csv)) up to `16.7M` (`7.20 / 7.04 / 28.02 GB/s` 4-loss at `2^24` on `64T`).
+See [docs/benchmark_tables.md](docs/benchmark_tables.md) for the complete power-of-2 sweep (`N = 2^4 .. 2^24`) and the non-GFNI `AVX2` portability spot-check ([results/stage3_avx2_nogfni.csv](results/stage3_avx2_nogfni.csv)) up to `16.7M` (`7.20` enc / `7.04` burst dec / `28.02 GB/s` 4-loss dec at `2^24` on `64T`).
 
 ---
 
@@ -72,15 +72,15 @@ See [docs/benchmark_tables.md](docs/benchmark_tables.md) for the complete power-
 
 In real storage clusters, cold archives, and noisy networks, shards don't always disappear cleanly (`NULL` erasures) — drives and links also deliver **silently corrupted shards** (bit-rot) with unknown locations. Starting in **`v1.1.0`**, Cheetah detects silent corruption and heals corrupted + erased shards **directly over its existing canonical wire format (`0` extra parity bytes, `N = 2 .. 16,777,216`, all 5 CPU ISAs)** with zero hot-path heap allocations:
 
-- **`verify` (`cheetah_plan_verify` / `Codec::verify`):** Fused, single-pass codeword-membership scrub across **every** Cheetah engine (including explicit `FAFFT`, `FAFFT_DIRECT`, and `FAFFT_DEG4`), comparing computed parity in registers against `recovery_data[]` with early-exit on first mismatch and **`0 B` verify workspace** on all `DIRECT` `GF(2^8)` codecs, `DIRECT` `GF(2^16)` (`K <= 1024`), `PortableDirect*`, and every `R = 1` RAID-5 configuration across all 5 ISAs.
-- **`locate` (`cheetah_plan_locate` / `Codec::locate`):** Pure read-only (`const void* const*`) error-and-erasure locator returning exact sorted corrupted shard indices in `[0, K + R)` without modifying a single caller byte (safe on `PROT_READ` / `mmap` buffers).
+- **`verify` (`cheetah_plan_verify` / `Codec::verify`):** Fused, single-pass codeword-membership scrub across **every** Cheetah engine (including explicit `FAFFT`, `FAFFT_DIRECT`, and `FAFFT_DEG4`), comparing computed parity directly against `recovery_data[]` (in SIMD registers on GFNI/LCH paths, or via stack-resident tiles on portable Direct `GF(2^8)`) with early-exit on first mismatch and **`0 B` C-API verify workspace** on all `DIRECT` `GF(2^8)` codecs, `DIRECT` `GF(2^16)` (`K <= 1024`), `PortableDirect*`, and every `R = 1` RAID-5 configuration across all 5 ISAs (native `DIRECT` `GF(2^16)` with `K > 1024` and `R > 1` requires `K` pointer slots in workspace — e.g., `16 KiB` at `2048+2` on 64-bit targets; C++20 typed-range factories separately reserve pointer-staging storage).
+- **`locate` (`cheetah_plan_locate` / `Codec::locate`):** Pure read-only (`const void* const*`) error-and-erasure locator returning exact sorted corrupted shard indices in `[0, K + R)` without modifying any caller shard buffer (safe on `PROT_READ` / `mmap` shard buffers; writes only to the optional `CheetahErrorReport` and its `error_indices[]`).
 - **`correct` (`cheetah_plan_correct` / `Codec::correct`):** Atomic **Verify-Then-Commit** self-healer that locates and repairs unknown corrupted shards in-place (and recovers known `NULL` erasures into `recovered_*`) in one call across **100% of `CHEETAH_ENGINE_AUTO` wire formats** (`DIRECT`, `GF256_LCH`, `TOWER_LCH` `PhiLCH16` & `PhiLCH32` up to `N = 16,777,216`).
 
 ### Honest Bounded-Distance MDS Contract
 
 - **Exact deterministic recovery inside radius (`2e + s <= R`):** Because every Cheetah code is exact MDS (`d_min = R + 1`), any combination of `e` unknown corrupted shards and `s` known `NULL` erasures satisfying **`2e + s <= R`** lies in a unique Hamming ball and is located and repaired bit-for-bit across all `S` bytes — even against seed-aware adversarial bit-flips (certified by full-stripe residual verification + deterministic first-nonzero-lane fallback).
-- **Outside-radius behavior (`2e + s > R`):** Outside the unique-decoding radius, bounded-distance decoding either detects no codeword within radius `floor((R - s) / 2)` and returns `CHEETAH_UNCORRECTABLE`, or converges to a different valid codeword if one happens to lie within radius `floor((R - s) / 2)` (see the explicit `1 + 2` counterexample in [math.md §6.1](math.md#6-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction)).
-- **Strict Verify-Then-Commit atomicity:** On `CHEETAH_UNCORRECTABLE`, `CHEETAH_NEED_MORE_DATA`, `CHEETAH_CORRECT_LOCATE_ONLY`, or any argument/alignment/workspace error, **zero bytes** of any caller shard or output buffer are modified. Under `CHEETAH_CORRECT_DATA_ONLY`, surviving parity buffers are strictly read-only.
+- **Outside-radius behavior (`2e + s > R`):** When `s > R` known shards are erased, `locate` and `correct` immediately return `CHEETAH_NEED_MORE_DATA` before decoding. When `s <= R` and `2e + s > R`, bounded-distance decoding either detects no codeword within radius `floor((R - s) / 2)` and returns `CHEETAH_UNCORRECTABLE`, or converges to a different valid codeword if one happens to lie within radius `floor((R - s) / 2)` (see the explicit `1 + 2` counterexample in [math.md §6.1](math.md#61-bounded-distance-mds-decoding-contract-d_min--r--1)).
+- **Strict Verify-Then-Commit atomicity:** On `CHEETAH_UNCORRECTABLE`, `CHEETAH_NEED_MORE_DATA`, or any argument/alignment/workspace error — and whenever the `CHEETAH_CORRECT_LOCATE_ONLY` input flag is passed — **zero bytes** of any caller shard or recovery-destination buffer are modified (the optional `CheetahErrorReport` still records `(num_errors = 0, num_erasures = s, flags_out = 0)` on `CHEETAH_NEED_MORE_DATA` / `CHEETAH_UNCORRECTABLE`, or up to `max_locations` sorted error indices on successful locate). Under `CHEETAH_CORRECT_DATA_ONLY`, surviving parity buffers are strictly read-only.
 - **Engine scope:** `verify` works on **all** engines (`AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH`, `FAFFT`, `FAFFT_DIRECT`, `FAFFT_DEG4`). `locate` and `correct` work on `AUTO`, `DIRECT`, `GF256_LCH`, and `TOWER_LCH` (`N = 2 .. 16,777,216`); explicit `FAFFT*` engines return `CHEETAH_UNSUPPORTED` on `locate`/`correct`.
 
 ![Cheetah Shard-Level Error Detection & Self-Healing Throughput & Overhead](docs/charts/cheetah_shard_ec.png)
@@ -89,7 +89,7 @@ In real storage clusters, cold archives, and noisy networks, shards don't always
 
 > Measured on an idle **AMD Ryzen Threadripper 9980X (64C/128T)** (GCC 13.3 `-O3`, strictly 256-bit VEX `AVX2+GFNI`, `CLOCK_MONOTONIC_RAW` median of 3–31 runs, every call verified bit-exact). Complete 478-row dataset (including all `1T`, `64T`, `FAFFT*` verify, and non-GFNI `AVX2` spot-checks) in [results/shard_ec_benchmarks.csv](results/shard_ec_benchmarks.csv) and [docs/benchmark_tables.md](docs/benchmark_tables.md).
 
-| Shape (`K + R`, `S`) | Engine | `1T` Enc / Ver / `1e` Cor (GB/s) | `64T` Enc / Ver / `0e` Cor (GB/s) | `64T` `1e` / Mix / Large-`e` Cor (GB/s) | `64T` Ver / Cor WS |
+| Shape (`K + R`, `S`, Orig. Data) | Engine | `1T` Enc / Ver / `1e` Cor (GB/s) | `64T` Enc / Ver / `0e` Cor (GB/s) | `64T` `1e` / Mix (`e=3,s=2` unless noted) / Large-`e` Cor (GB/s) | `64T` Ver / Cor WS |
 | :--- | :--- | :---: | :---: | :---: | ---: |
 | `10+4` (`1 MiB`, `10 MiB`) | `DIRECT` | 40.61 / **45.41** / 16.78 | 690.22 / **861.04** / **885.85** | **217.04** / **232.41** (`e=1,s=2`) / — | **0 B** / 4.0 MiB |
 | `60+4` (`64 KiB`, `3.8 MiB`) | `DIRECT` | 42.56 / **44.31** / 33.90 | 595.87 / **610.58** / **604.95** | 89.33 / **104.56** (`e=1,s=2`) / — | **0 B** / 274.6 KiB |
@@ -101,7 +101,7 @@ In real storage clusters, cold archives, and noisy networks, shards don't always
 | `98,304+32,768` (`4 KiB`, `384 MiB`) | `TOWER_LCH` | 4.03 / **3.35** / 2.16 | 46.17 / **53.81** / **52.77** | 14.97 / 19.31 / 7.38 (`e=100`), 7.14 (`e=300`) | 129.1 MiB / 194.6 MiB |
 | `524,288+524,288` (`4 KiB`, `2 GiB`) | `TOWER_LCH` | 2.18 / **1.60** / 1.42 | 17.49 / **17.90** / **17.89** | 10.35 / 4.77 / **8.84** (`e=100`) | 274.0 MiB / 274.0 MiB |
 | `4,194,248+56` (`4 KiB`, `16 GiB`) | `TOWER_LCH` | — | 45.80 / **46.73** / **46.54** | **46.56** / 45.00 / **46.74** (`e=16`) | 4.3 MiB / 4.8 MiB |
-| `16,777,152+64` (`4 KiB`, `64 GiB`) | `TOWER_LCH` | — | 73.72 / **73.10** / **74.04** | **73.88** (`1.00× enc`) / 43.96 / **44.10** (`e=16`) | 5.3 MiB / 6.5 MiB |
+| `16,777,152+64` (`4 KiB`, `64 GiB`) | `TOWER_LCH` | — | 73.72 / **73.10** / **74.04** | **73.88** (`1.00× enc time`) / 43.96 / **44.10** (`e=16`) | 5.3 MiB / 6.5 MiB |
 
 ### Quickstart: Verify, Locate & Self-Heal (C++20 & C11)
 
@@ -109,7 +109,6 @@ In real storage clusters, cold archives, and noisy networks, shards don't always
 
 ```cpp
 #include "cheetah.hpp"
-#include <cassert>
 #include <vector>
 
 int main() {
@@ -126,6 +125,10 @@ int main() {
     cheetah::AlignedBuffer out_orig_slab(size_t(K) * S);
     cheetah::AlignedBuffer out_rec_slab(size_t(R) * S);
 
+    for (size_t i = 0; i < orig_slab.size(); ++i) {
+        orig_slab.data()[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+
     std::vector<uint8_t*> orig(K), rec(R), out_orig(K), out_rec(R);
     for (uint32_t i = 0; i < K; ++i) {
         orig[i] = orig_slab.data() + size_t(i) * S;
@@ -137,8 +140,8 @@ int main() {
     }
 
     // 1. Encode & fast-scrub intact stripe
-    assert(codec.encode(S, orig, rec, enc_ws) == CHEETAH_SUCCESS);
-    assert(codec.verify(S, orig, rec, ver_ws) == CHEETAH_SUCCESS);
+    if (codec.encode(S, orig, rec, enc_ws) != CHEETAH_SUCCESS) return 1;
+    if (codec.verify(S, orig, rec, ver_ws) != CHEETAH_SUCCESS) return 1;
 
     // 2. Simulate 2 silent corruptions + 2 known erasures (2*2 + 2 = 6 <= R)
     orig[3][42] ^= 0xA5u;
@@ -146,15 +149,16 @@ int main() {
     orig[1] = nullptr;  // known data erasure
     rec[0]  = nullptr;  // known parity erasure
 
-    // 3. Read-only locate (zero mutations)
+    // 3. Read-only locate (zero shard mutations)
     std::vector<uint32_t> bad(R);
     cheetah::ErrorReport rep = cheetah::make_error_report(bad.data(), R);
-    assert(codec.locate(S, orig, rec, &rep, cor_ws) == CHEETAH_SUCCESS);
-    assert(rep.num_errors == 2u && rep.num_erasures == 2u);
+    if (codec.locate(S, orig, rec, &rep, cor_ws) != CHEETAH_SUCCESS) return 1;
+    if (rep.num_errors != 2u || rep.num_erasures != 2u) return 1;
 
     // 4. Atomic self-heal (repairs corrupted shards in-place + recovers NULL erasures)
-    assert(codec.correct(S, orig, rec, out_orig, out_rec,
-                         CHEETAH_CORRECT_ALL, &rep, cor_ws) == CHEETAH_SUCCESS);
+    if (codec.correct(S, orig, rec, out_orig, out_rec,
+                      CHEETAH_CORRECT_ALL, &rep, cor_ws) != CHEETAH_SUCCESS) return 1;
+    return 0;
 }
 ```
 
@@ -162,16 +166,19 @@ int main() {
 
 ```c
 #include "cheetah.h"
-#include <assert.h>
+#include <stdio.h>
 
 /* After cheetah_init() and cheetah_plan_create(K, R, S, NULL, &plan): */
 size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
 size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
-void* ver_ws = cheetah_alloc_aligned(ver_wsb); /* NULL ok when ver_wsb == 0 (Direct/RAID-5) */
+void* ver_ws = cheetah_alloc_aligned(ver_wsb); /* NULL ok when ver_wsb == 0 (e.g., Direct GF(2^8), RAID-5) */
 void* cor_ws = cheetah_alloc_aligned(cor_wsb);
 
 /* 1. Fast intact-stripe parity scrub (CHEETAH_SUCCESS or CHEETAH_DATA_CORRUPTED) */
 CheetahResult vr = cheetah_plan_verify(plan, S, orig_const, rec_const, ver_ws, ver_wsb);
+if (vr != CHEETAH_SUCCESS && vr != CHEETAH_DATA_CORRUPTED) {
+    fprintf(stderr, "verify error: %d\n", (int)vr);
+}
 
 /* 2. Atomic errors-and-erasures self-healing (2*e + s <= R) */
 uint32_t bad_indices[64];
@@ -179,13 +186,15 @@ CheetahErrorReport rep = { sizeof(CheetahErrorReport), 64u, bad_indices, 0u, 0u,
 CheetahResult cr = cheetah_plan_correct(plan, S, orig_mut, rec_mut,
                                         recovered_orig, recovered_rec,
                                         CHEETAH_CORRECT_ALL, &rep, cor_ws, cor_wsb);
-assert(cr == CHEETAH_SUCCESS);
+if (cr != CHEETAH_SUCCESS) {
+    fprintf(stderr, "correct failed: %d\n", (int)cr);
+}
 
 cheetah_free_aligned(cor_ws);
 cheetah_free_aligned(ver_ws);
 ```
 
-> **Mathematical derivations:** For complete proofs of Syndrome-Only Equivalence ($H_P\,\mathrm{Syn} = H\,E$), exact GRS dual descriptors, zero-multiply 2-span SIMD Cantor-to-Monomial conversion, 4-tier Prefix-BM / Half-GCD key-equation solvers, basis-escape Cantor–Zassenhaus root finding, and the High-Rate Zero-Tail Degree Theorem, read **[math.md §6](math.md#6-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction)** and **[math.md §7](math.md#7-native-packet-projection-4-tier-key-equation-solvers--2-phase-syndrome-domain-repair)**.
+> **Mathematical derivations:** For complete proofs of Syndrome-Only Equivalence ($`H_P\,\mathrm{Syn} = H\,E`$), exact GRS dual descriptors, zero-multiply 2-span SIMD Cantor-to-Monomial conversion, 4-tier Prefix-BM / Half-GCD key-equation solvers, basis-escape Cantor–Zassenhaus root finding, and the High-Rate Zero-Tail Degree Theorem, read **[math.md §6](math.md#6-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction)** and **[math.md §7](math.md#7-native-packet-projection-4-tier-key-equation-solvers--2-phase-syndrome-domain-repair)**.
 
 ---
 
@@ -244,7 +253,7 @@ Cheetah's primary engineering focus is large-codeword (`N > 256` up to `16.7M`),
 
 Across our apples-to-apples benchmark suite, upstream **Leopard 2** (particularly its hand-specialized 256-bit `GFNI` backend) outperforms Cheetah in the following regimes (exact verified numbers from [results/vs_actual_leopard.csv](results/vs_actual_leopard.csv)):
 
-1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** With fused `Regime 1` ingress/egress kernels (`v1.1.0`), Cheetah leads `10+4`..`64+16` and `200+50` packet FEC (`1.4 KiB` 1T: `32+8` `67.11` vs `39.31`, `64+16` `39.16` vs `36.80`, `200+50` `15.65` vs `15.55 GB/s`), beats Leopard on `1T` decode across `N = 16..256`, and beats Leopard on `64+16` cold-DRAM storage encode (`75.09` vs `44.18 GB/s`). Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) still outperform Cheetah on select small-`N` `1T` encode and small-stripe cold-DRAM Direct shapes:
+1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** With fused `Regime 1` ingress/egress kernels (`v1.1.0`), Cheetah leads `10+4`..`64+16` and `200+50` packet FEC (`1,408 B` 1T: `32+8` `67.11` vs `39.31`, `64+16` `39.16` vs `36.80`, `200+50` `15.65` vs `15.55 GB/s`), beats Leopard on `1T` decode across `N = 16..256`, and beats Leopard on `64+16` cold-DRAM storage encode (`75.09` vs `44.18 GB/s`). Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) still outperform Cheetah on select small-`N` `1T` encode and small-stripe cold-DRAM Direct shapes:
    - `12+4` (`S=64 KiB`, warm, 1T): Cheetah `36.82 / 32.94` vs Leo2-GFNI `67.87 / 24.03 GB/s`
    - `128+128` (`S=64 KiB`, warm, 1T): Cheetah `10.92 / 9.95` vs Leo2-GFNI `13.29 / 6.63 GB/s`
    - `10+4` (`S=64 KiB`, cold, MT): Cheetah `17.03 / 17.12` vs Leo2-GFNI `55.98 / 33.52 GB/s`
@@ -388,7 +397,7 @@ cheetah_free_aligned(workspace);
 
 **API Contract & Edge Cases:**
 - **Global & Engine Domain Errors:** `K == 0` or `K + R > 16,777,216` returns `CHEETAH_INVALID_COUNTS`. Requesting an explicit engine outside its algebraic domain (e.g., `CHEETAH_ENGINE_GF256_LCH` at `N > 256`, `CHEETAH_ENGINE_FAFFT_DIRECT` at `N > 32,896`, `CHEETAH_ENGINE_DIRECT` at `N > 65,536`, or `CHEETAH_ENGINE_FAFFT` / `CHEETAH_ENGINE_FAFFT_DEG4` at `N > 4,194,304`) returns `CHEETAH_UNSUPPORTED`.
-- **Zero-Parity (`R = 0`):** `CHEETAH_ENGINE_AUTO` and non-FAFFT engines accept `R = 0` on encode/decode with zero workspace and zero parity computation, while still validating all `K` original shard pointers (returning `CHEETAH_NEED_MORE_DATA` on decode if any original is `NULL`); explicit `FAFFT*` engines reject `R = 0` with `CHEETAH_UNSUPPORTED`, and `verify`/`locate`/`correct` require `R >= 1` (`CHEETAH_UNSUPPORTED` when `R = 0`).
+- **Zero-Parity (`R = 0`):** `CHEETAH_ENGINE_AUTO` and non-FAFFT engines accept `R = 0` on encode/decode with zero workspace and zero parity computation, while still validating all `K` original shard pointers (returning `CHEETAH_NEED_MORE_DATA` on decode if any original is `NULL`); explicit `FAFFT*` engines reject `R = 0` with `CHEETAH_UNSUPPORTED`; `verify` requires `R >= 1` (`CHEETAH_UNSUPPORTED` when `R = 0`), while `locate`/`correct` on `R = 0` validate all `K` original pointers and return `CHEETAH_NEED_MORE_DATA` if any original is `NULL` (`s > R = 0`) and `CHEETAH_UNSUPPORTED` on intact `R = 0` stripes.
 
 See [examples/basic_c_api.cpp](examples/basic_c_api.cpp), [examples/cpp_example.cpp](examples/cpp_example.cpp), and [examples/multithreaded_example.cpp](examples/multithreaded_example.cpp) for complete runnable programs.
 
