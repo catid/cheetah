@@ -187,6 +187,12 @@ def setup_square_rcparams() -> None:
     })
 
 
+_KEEP_LABEL_MODIFIERS = frozenset({
+    "warm", "cold", "dram", "l1", "l1d", "l2", "l3",
+    "quic", "packet", "storage", "archival", "burst", "random", "clean", "1t", "mt",
+})
+
+
 def fmt_binary_units(label: str) -> str:
     """Normalize legacy power-of-2 CSV unit suffixes ('64KB', '256KB', '1MB', '2GB') to IEC KiB/MiB/GiB for display."""
     s = re.sub(r"(?<![0-9.])1\.4KB\b", "1408 B", label)
@@ -194,8 +200,15 @@ def fmt_binary_units(label: str) -> str:
     s = re.sub(r"(?<![0-9.])1MB\b", "1 MiB", s)
     s = re.sub(r"(?<![0-9.])([1-4])GB\b", r"\1 GiB", s)
     s = re.sub(r"(?<![0-9.])(64|256|512)B\b", r"\1 B", s)
-    # Strip any trailing legacy alphabetic descriptor tag after a binary size inside parentheses (e.g. "(2 GiB <tag>)" -> "(2 GiB)")
-    s = re.sub(r"\((\d+(?:\.\d+)?\s*(?:B|KiB|MiB|GiB))\s+[A-Za-z][A-Za-z0-9_-]*\)", r"(\1)", s)
+    # Strip retired archival algorithm suffixes after a binary size (e.g. "(2 GiB <Algo>)" -> "(2 GiB)"),
+    # while preserving meaningful cache/workload modifiers like "warm", "cold", "DRAM", or "50%".
+    def _strip_legacy_algo(m: re.Match[str]) -> str:
+        size_part, tag = m.group(1), m.group(2)
+        if tag.lower() in _KEEP_LABEL_MODIFIERS:
+            return m.group(0)
+        return f"({size_part})"
+
+    s = re.sub(r"\((\d+(?:\.\d+)?\s*(?:B|KiB|MiB|GiB))\s+([A-Za-z][A-Za-z0-9_-]*)\)", _strip_legacy_algo, s)
     return s
 
 
@@ -442,6 +455,9 @@ def plot_cheetah_architecture(
     r2b_enc_tier = ""
 
     def _norm_tier_from_cmp(r: Dict[str, Any]) -> str:
+        eff_ws = float(r.get("working_set_bytes", 0)) * max(1, int(r.get("buffer_rotations", 1)))
+        if str(r.get("cache_mode", "")).lower() == "cold" or eff_ws > 256.0 * 1024.0 * 1024.0:
+            return "DRAM"
         ct = str(r.get("cache_tier", "")).upper()
         if "DRAM" in ct:
             return "DRAM"
@@ -451,11 +467,14 @@ def plot_cheetah_architecture(
             return "L2"
         if "L1" in ct:
             return "L1"
-        ws = float(r.get("working_set_bytes", 0))
-        return "DRAM" if ws > 256.0 * 1024.0 * 1024.0 else "L3"
+        return "L3"
 
     def _norm_tier_from_full(r: Dict[str, Any]) -> str:
         return "DRAM" if float(r.get("stripe_mib", 0.0)) > 256.0 else "L3"
+
+    def _full_thr_str(r: Dict[str, Any]) -> str:
+        t = int(r.get("resolved_threads") or r.get("req_threads") or 0)
+        return f"{t}T" if t > 0 else ""
 
     if rows:
         def _peak_row(pred, metric: str) -> Optional[Dict[str, Any]]:
@@ -485,7 +504,7 @@ def plot_cheetah_architecture(
                 best_fr1 = max(fr_r1, key=lambda r: r["enc_gbs"])
                 if best_fr1["enc_gbs"] > r1_enc:
                     r1_enc = best_fr1["enc_gbs"]
-                    r1_thr = f"{best_fr1['req_threads']}T"
+                    r1_thr = _full_thr_str(best_fr1)
         if r1_enc > 0 and isal_ratios:
             r1_line = f"Peak {r1_enc:.2f} GB/s enc; up to {max(isal_ratios):.0f}× vs ISA-L"
         elif r1_enc > 0:
@@ -506,13 +525,13 @@ def plot_cheetah_architecture(
                 best_fe = max(fr_r2b_e, key=lambda r: r["enc_gbs"])
                 if best_fe["enc_gbs"] > r2b_enc:
                     r2b_enc = best_fe["enc_gbs"]
-                    r2b_enc_thr = f"{best_fe['req_threads']}T"
+                    r2b_enc_thr = _full_thr_str(best_fe)
                     r2b_enc_tier = _norm_tier_from_full(best_fe)
             if fr_r2b_d:
                 best_fd = max(fr_r2b_d, key=lambda r: r["dec_burst_gbs"])
                 if best_fd["dec_burst_gbs"] > r2b_dec:
                     r2b_dec = best_fd["dec_burst_gbs"]
-                    r2b_dec_thr = f"{best_fd['req_threads']}T"
+                    r2b_dec_thr = _full_thr_str(best_fd)
         if r2b_enc > 0 and r2b_dec > 0:
             thr_note = f" ({r2b_enc_thr})" if (r2b_enc_thr and r2b_enc_thr == r2b_dec_thr) else ""
             r2b16_line = f"Peak {r2b_enc:.2f} enc / {r2b_dec:.2f} dec GB/s{thr_note}"
@@ -641,7 +660,7 @@ def plot_cheetah_architecture(
     draw_box(
         60.4, 21.4, 17.5, 14.8,
         "4. Decode & Shard-EC",
-        "On Decode / Locate / Correct\n(Bypassed on Encode)\n\n• PhiLCH16 Coset FWHT &\n  barycentric / dual-Lagrange\n• Prefix-BM (64/256/1024)\n  & Prefix-HGCD (4K×4ᵏ)\n• (1+zA)(1+zB) + y=x² mul",
+        "On Decode / Locate / Correct\n(Bypassed on Encode)\n\n• Phi16 Coset FWHT + bary;\n  Phi32 dual-Lagrange / bary\n• Prefix-BM (64/256/1024)\n  & Prefix-HGCD (4K×4ᵏ)\n• (1+zA)(1+zB) + y=x² mul",
         "#FCE7F3", "#DB2777", "#9D174D", body_size=7.4, title_size=8.9,
     )
     draw_box(
@@ -691,7 +710,7 @@ def plot_cheetah_architecture(
     draw_box(
         34.7, 1.8, 30.5, 11.4,
         "Subfield-Collapsed Tower-LCH (PhiLCH16 & 32)",
-        "• PhiLCH16 (≤ 2¹⁶): top 8/16 stages collapse to GF(2⁸)\n"
+        "• PhiLCH16 (≤ 2¹⁶): top 8 of m stages collapse to GF(2⁸)\n"
         "• PhiLCH32 (≤ 2²⁴): top 8 GF(2⁸) + mid 8 GF(2¹⁶) collapse!\n"
         "• PhiLCH32 L2 staging · engine-tuned NT · Phi16 coset FWHT\n"
         f"{tower_bottom_line}",
@@ -701,10 +720,10 @@ def plot_cheetah_architecture(
         67.4, 1.8, 30.6, 11.4,
         "5 Bit-Exact CPU Backends & Shard-EC",
         "• AVX2+GFNI (256-bit VEX, 0 AVX-512) · AVX2 · SSSE3\n"
-        "• ARM64 NEON baseline PMULL.P8 (+sha3-guarded EOR3)\n"
-        "• Scalar C++20; 0-B verify WS (R=1 & Direct K ≤ 1024)\n"
+        "• ARM64 PMULL.P8 deferred 0x11B (+sha3 EOR3; ARMv7 strip)\n"
+        "• Scalar C++20; 0-B verify WS (R=1 or Direct K ≤ 1024)\n"
         "• Atomic 2e + s ≤ R self-healing (0 extra parity bytes)",
-        "#FDF2F8", "#DB2777", "#9D174D", body_size=7.65, title_size=8.8,
+        "#FDF2F8", "#DB2777", "#9D174D", body_size=7.45, title_size=8.8,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1245,23 +1264,29 @@ def plot_headline_large_mt_b_random_dec(rows: List[Dict[str, Any]], out_path: Pa
     box_kw = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="#E2E8F0", linewidth=0.8, pad=3.0)
     rand_lut = {(r["N"], r["codec_id"]): r[metric] for r in sub if r[metric] > 0}
     rand_rats = []
+    rand_ns = []
     for n in sorted({r["N"] for r in sub}):
         cv = rand_lut.get((n, "cheetah_auto"), 0.0)
         lv = rand_lut.get((n, "leopard2_gfni"), 0.0)
         if cv > 0 and lv > 0:
             rand_rats.append(cv / lv)
-    if rand_rats and min(rand_rats) > 1.0:
-        rand_box_txt = (
-            f"Cheetah AUTO Leads Leo2-GFNI ({min(rand_rats):.1f}×–{max(rand_rats):.1f}×)\n"
-            "Across L3-Resident & Multi-GB DRAM Stripes"
-        )
-    elif rand_rats:
-        rand_box_txt = (
-            f"Cheetah AUTO vs Leo2-GFNI ({min(rand_rats):.2f}×–{max(rand_rats):.1f}×)\n"
-            "Across L3-Resident & Multi-GB DRAM Stripes"
-        )
+            rand_ns.append(n)
+    has_l3 = any(n <= 4096 for n in rand_ns)
+    has_dram = any(n > 4096 for n in rand_ns)
+    if has_l3 and has_dram:
+        scope_line = "Across L3-Resident & Multi-GB DRAM Stripes"
+    elif has_dram:
+        scope_line = "Across Multi-GB DRAM Stripes"
+    elif has_l3:
+        scope_line = "Across L3-Resident Stripes"
     else:
-        rand_box_txt = "Seeded Uniform Random Erasure Decode\nAcross L3-Resident & Multi-GB DRAM Stripes"
+        scope_line = "Seeded Uniform Random Erasure Decode"
+    if rand_rats and min(rand_rats) > 1.0:
+        rand_box_txt = f"Cheetah AUTO Leads Leo2-GFNI ({min(rand_rats):.1f}×–{max(rand_rats):.1f}×)\n{scope_line}"
+    elif rand_rats:
+        rand_box_txt = f"Cheetah AUTO vs Leo2-GFNI ({min(rand_rats):.2f}×–{max(rand_rats):.1f}×)\n{scope_line}"
+    else:
+        rand_box_txt = f"Seeded Uniform Random Erasure Decode\n{scope_line}"
     ax.text(490, ymax_top * 0.85, rand_box_txt,
             fontsize=9.2, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
 
@@ -2281,11 +2306,6 @@ def generate_markdown_tables(
     lines.append("![Small-Code Single-Core Scaling vs Leopard & ISA-L](charts/small_1t_vs_leopard.png)")
     lines.append("![Small-Code Realistic Workloads vs Leopard & ISA-L](charts/small_workloads_vs_leopard.png)")
     lines.append("")
-    lines.append(
-        "Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, and DRAM-resident Reed-Solomon erasure coding. "
-        "Across our apples-to-apples benchmark suite, upstream **Leopard 2** (particularly its hand-specialized 256-bit `GFNI` backend) outperforms Cheetah in the following regimes (exact verified numbers from `results/vs_actual_leopard.csv`):"
-    )
-    lines.append("")
 
     # Compute exact summary examples from CSV so nothing is hardcoded out of sync
     all_lut = {
@@ -2305,6 +2325,7 @@ def generate_markdown_tables(
     mid_1t_wins: List[str] = []
     mid_1t_ratios: List[float] = []
     mid_1t_ns: List[int] = []
+    mid_1t_refs: set[str] = set()
     other_wins: List[str] = []
     seen_keys = []
     for r in rows:
@@ -2354,6 +2375,7 @@ def generate_markdown_tables(
         elif tm == "1T" and ch["N"] <= 8192 and ref_e > ce * 1.02 and cd > ref_d:
             mid_1t_ratios.append(ref_e / ce)
             mid_1t_ns.append(ch["N"])
+            mid_1t_refs.add(ref_lbl)
             mid_1t_wins.append(
                 f"`{ch['K']}+{ch['M']}` (`S={s_str}`, {cm}, 1T): {ref_lbl} enc `{ref_e:.2f}` vs Cheetah `{ce:.2f} GB/s` (**{ref_e/ce:.2f}x**; Cheetah still wins decode `{cd:.2f}` vs `{ref_d:.2f} GB/s`)"
             )
@@ -2373,48 +2395,6 @@ def generate_markdown_tables(
         if mid_1t_ns else "`N > 256`"
     )
 
-    lines.append(
-        f"1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah by {sn_rng} on many small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage). Representative single-backend examples:"
-    )
-    for item in small_n_wins[:6]:
-        lines.append(f"   - {item}")
-    if mid_1t_wins:
-        # Check actual sweep facts against CSV before asserting them
-        s4k_pairs = [
-            (all_lut[k], all_lut.get((k[0], k[1], k[2], k[3], "leopard2_gfni")))
-            for k in all_lut
-            if k[4] == "cheetah_auto" and k[0] == "scaling_a" and k[2] == "warm" and k[3] == "1T"
-            and all_lut[k]["shard_bytes"] == 4096 and all_lut[k]["N"] >= 512
-        ]
-        sweeps_4k_1t = bool(s4k_pairs) and all(
-            l2 is not None and c["encode_goodput_gbs"] > l2["encode_goodput_gbs"] and c["decode_goodput_gbs"] > l2["decode_goodput_gbs"]
-            for c, l2 in s4k_pairs
-        )
-        mt64_pairs = [
-            (all_lut[k], all_lut.get((k[0], k[1], k[2], k[3], "leopard2_gfni")))
-            for k in all_lut
-            if k[4] == "cheetah_auto" and k[0] == "scaling_a" and k[2] == "warm" and k[3] == "MT"
-            and all_lut[k]["shard_bytes"] == 65536 and all_lut[k]["N"] >= 512
-        ]
-        wins_mt64_enc = bool(mt64_pairs) and all(
-            l2 is not None and c["encode_goodput_gbs"] > l2["encode_goodput_gbs"]
-            for c, l2 in mt64_pairs
-        )
-        extra_clauses = ["Cheetah wins decode across those cells"]
-        if sweeps_4k_1t:
-            extra_clauses.append("sweeps all `S = 4 KiB` `1T` cells (`N = 512..65,536`)")
-        if wins_mt64_enc:
-            extra_clauses.append("wins all multi-core `S = 64 KiB` encode points across `N = 512..65,536`")
-        lines.append(
-            f"2. **Select mid-size single-core (`1T`) encode cells ({m1_n_band}):** Leopard 2 (`leopard2_gfni`) narrowly edges out Cheetah on `1T` encode by {m1_rng} on these cells while " + ", and ".join(extra_clauses) + ":"
-        )
-        for item in mid_1t_wins[:6]:
-            lines.append(f"   - {item}")
-    if other_wins:
-        sec_num = "3" if mid_1t_wins else "2"
-        lines.append(f"{sec_num}. **Other isolated `N > 256` cells where Leopard 2 is faster:**")
-        for item in other_wins[:6]:
-            lines.append(f"   - {item}")
     # Dynamically check planned/random decode exceptions on N > 256 (zero hardcoded numbers)
     extra_notes: List[str] = []
     for suite, wl, cm, tm in seen_keys:
@@ -2434,14 +2414,77 @@ def generate_markdown_tables(
                 f"`{ch['K']}+{ch['M']}` (`S={ch['shard_bytes']//1024} KiB`, {cm}, {tm}) random decode: "
                 f"Leo2 `{br['decode_random_goodput_gbs']:.1f}` vs Cheetah `{ch['decode_random_goodput_gbs']:.1f} GB/s`"
             )
+
+    has_any_l2_win = bool(small_n_ratios or small_n_wins or mid_1t_wins or other_wins or extra_notes)
+    if has_any_l2_win:
+        lines.append(
+            "Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, and DRAM-resident Reed-Solomon erasure coding. "
+            "Across our apples-to-apples benchmark suite, upstream **Leopard 2** outperforms Cheetah in the following regimes (exact verified numbers from `results/vs_actual_leopard.csv`):"
+        )
+        lines.append("")
+
+    sec_idx = 1
+    if small_n_ratios or small_n_wins:
+        lines.append(
+            f"{sec_idx}. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah by {sn_rng} on select small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage). Representative single-backend examples:"
+        )
+        for item in small_n_wins[:6]:
+            lines.append(f"   - {item}")
+        sec_idx += 1
+    if mid_1t_wins:
+        # Check actual sweep coverage & wins against CSV before asserting them
+        s4k_pairs = [
+            (all_lut[k], all_lut.get((k[0], k[1], k[2], k[3], "leopard2_gfni")))
+            for k in all_lut
+            if k[4] == "cheetah_auto" and k[0] == "scaling_a" and k[2] == "warm" and k[3] == "1T"
+            and all_lut[k]["shard_bytes"] == 4096 and all_lut[k]["N"] >= 512
+        ]
+        s4k_matched = [(c, l2) for c, l2 in s4k_pairs if l2 is not None]
+        s4k_ns = sorted({c["N"] for c, _ in s4k_matched})
+        sweeps_4k_1t = len(s4k_ns) >= 2 and all(
+            c["encode_goodput_gbs"] > l2["encode_goodput_gbs"] and c["decode_goodput_gbs"] > l2["decode_goodput_gbs"]
+            for c, l2 in s4k_matched
+        )
+        mt64_pairs = [
+            (all_lut[k], all_lut.get((k[0], k[1], k[2], k[3], "leopard2_gfni")))
+            for k in all_lut
+            if k[4] == "cheetah_auto" and k[0] == "scaling_a" and k[2] == "warm" and k[3] == "MT"
+            and all_lut[k]["shard_bytes"] == 65536 and all_lut[k]["N"] >= 512
+        ]
+        mt64_matched = [(c, l2) for c, l2 in mt64_pairs if l2 is not None]
+        mt64_ns = sorted({c["N"] for c, _ in mt64_matched})
+        wins_mt64_enc = len(mt64_ns) >= 2 and all(
+            c["encode_goodput_gbs"] > l2["encode_goodput_gbs"]
+            for c, l2 in mt64_matched
+        )
+        ref_summary = " / ".join(sorted(mid_1t_refs)) if mid_1t_refs else "Leopard 2"
+        extra_clauses = ["Cheetah wins decode across those cells"]
+        if sweeps_4k_1t:
+            extra_clauses.append(f"sweeps all measured `S = 4 KiB` `1T` cells (`N = {s4k_ns[0]:,}..{s4k_ns[-1]:,}`)")
+        if wins_mt64_enc:
+            extra_clauses.append(f"wins all measured multi-core `S = 64 KiB` encode points (`N = {mt64_ns[0]:,}..{mt64_ns[-1]:,}`)")
+        lines.append(
+            f"{sec_idx}. **Select mid-size single-core (`1T`) encode cells ({m1_n_band}):** {ref_summary} narrowly edges out Cheetah on `1T` encode by {m1_rng} on these cells while " + ", and ".join(extra_clauses) + ":"
+        )
+        for item in mid_1t_wins[:6]:
+            lines.append(f"   - {item}")
+        sec_idx += 1
+    if other_wins:
+        lines.append(f"{sec_idx}. **Other isolated `N > 256` cells where Leopard 2 is faster:**")
+        for item in other_wins[:6]:
+            lines.append(f"   - {item}")
+        sec_idx += 1
     if extra_notes:
         lines.append("   - **Planned / random decode exceptions (`N > 256`):**")
         for note in extra_notes[:5]:
             lines.append(f"     - {note}")
+    if sec_idx == 1 and not extra_notes:
+        lines.append("*(No Leopard 2 comparison cells exceeded Cheetah by >2% in the supplied CSV.)*")
     lines.append("")
 
     # Section S: Shard-Level Error Detection & Self-Healing (verify / locate / correct)
-    if shard_ec_rows:
+    active_sec_rows = [r for r in shard_ec_rows if r["engine"] in ACTIVE_SHARD_EC_ENGINES] if shard_ec_rows else []
+    if active_sec_rows:
         lines.append("---")
         lines.append("")
         lines.append("### Shard-Level Error Detection & Self-Healing (`verify`, `locate`, `correct`)")
@@ -2451,7 +2494,7 @@ def generate_markdown_tables(
             "exact `2e + s <= R` MDS recovery verified on every call, zero wire-format changes). "
             "Throughput values report original-payload goodput (`K·S / t_median`, SI decimal GB/s). "
             "Parenthesized ratios in **Verify (Clean)** and **Correct (`0e`)** report **operation latency divided by encode latency** (`t_op / t_enc`; `< 1.00×` is faster than encode, `> 1.00×` is slower). "
-            f"Full {len(shard_ec_rows)}-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)."
+            f"Active {len(active_sec_rows)}-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)."
         )
         lines.append("")
         lines.append("![Cheetah Shard-EC Performance](charts/cheetah_shard_ec.png)")
@@ -2459,9 +2502,8 @@ def generate_markdown_tables(
 
         def append_sec_table(title: str, isa_filter: str, thr_filter: int) -> None:
             sub = [
-                r for r in shard_ec_rows
+                r for r in active_sec_rows
                 if r["isa"] == isa_filter and r["threads"] == thr_filter
-                and r["engine"] in ACTIVE_SHARD_EC_ENGINES
             ]
             if not sub:
                 return
@@ -2702,6 +2744,8 @@ def run_self_test() -> None:
         sec_rows = load_shard_ec_csv(sec_csv)
         assert all(r["engine"] != "RETIRED_ENGINE" for r in sec_rows), "load_shard_ec_csv failed to filter retired engine!"
         assert fmt_binary_units("24672+8224 (2GB LegacyTag)") == "24672+8224 (2 GiB)"
+        assert fmt_binary_units("24672+8224 (2GB warm)") == "24672+8224 (2 GiB warm)"
+        assert fmt_binary_units("24672+8224 (2GB cold)") == "24672+8224 (2 GiB cold)"
         assert fmt_binary_units("16448+16448 (2GB 50%)") == "16448+16448 (2 GiB 50%)"
         assert not _is_auto_direct(1024, 1024, 0) and _is_auto_tower_lch(1024, 1024, 0)
         assert _is_auto_direct(64, 64, 0) and not _is_auto_tower_lch(64, 64, 0)
