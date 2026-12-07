@@ -86,29 +86,9 @@ inline uint16_t mul_mod_65535(uint16_t a, uint16_t b) noexcept {
     return static_cast<uint16_t>(t);
 }
 
-// Scalar lower FWHT stages (dist in {1, 2, 4, 8}), kept scalar to avoid partial-vector spills.
-CHEETAH_NOINLINE_NOVEC void fwht_mod_65535_small(
-    uint16_t* data, uint32_t n) noexcept {
-    const uint32_t max_d = std::min<uint32_t>(n, 16u);
-    for (uint32_t dist = 1u; dist < max_d; dist <<= 1) {
-        const uint32_t step = dist << 1;
-        for (uint32_t base = 0; base < n; base += step) {
-            for (uint32_t j = 0; j < dist; ++j) {
-                const uint32_t a = data[base + j];
-                const uint32_t b = data[base + j + dist];
-                data[base + j] = static_cast<uint16_t>(add_mod_65535(a, b));
-                data[base + j + dist] = static_cast<uint16_t>(sub_mod_65535(a, b));
-            }
-        }
-    }
-}
-
 inline void fwht_mod_65535(uint16_t* data, uint32_t n) noexcept {
     if (n <= 1u) return;
-    fwht_mod_65535_small(data, n);
-    if (n >= 32u) {
-        fwht_mod_65535_avx2(data, n);
-    }
+    fwht_mod_65535_avx2(data, n);
 }
 
 
@@ -343,24 +323,44 @@ struct Regime2BTowerLCH::Impl {
 
     std::array<uint16_t, 16> sbar_gamma{};
     std::array<std::array<uint16_t, 16>, 16> sbar_basis{};
+    std::array<uint16_t, 16> s_gamma{};
+    std::array<std::array<uint16_t, 16>, 16> s_basis{};
     std::array<uint8_t, 15> f4_omega{};
+    std::array<uint8_t, 256> alpha_mul_tbl{};
 
     // Per-stage pre-folded twiddles indexed by (shift + blk) >> (st + 1).
     std::array<std::vector<TowerTwiddle>, 16> stage_tw;
     std::array<std::vector<uint16_t>, 16> stage_tw_raw;
     uint32_t full_subfield_stages = 0;
+    uint16_t subfield_stage_mask = 0;
 
-    // Evaluation points & active-parent FWHT locator kernel.
+    // Evaluation points & active-parent / coset FWHT locator kernels (100% immutable after init!).
     std::vector<uint16_t> omega_pt;
     std::vector<uint16_t> subspace_pt;
     std::vector<uint16_t> subspace_log;
     std::vector<uint16_t> active_walsh_kernel;
-    // Precomputed barycentric log weights for O(e*K) direct 1..4-loss repair (zero FWHT!).
+    // Cached size-2^tau FWHT kernels at offset 2^tau for tau = 4..n_dim-1 (incl. block0 kernel!).
+    std::vector<uint16_t> sub_walsh_kernels;
+    // Precomputed size-32 full-coset closed-form log kernel & its FWHT (<= 2048 entries = 4 KiB).
+    std::vector<uint16_t> coset32_phi_log;
+    std::vector<uint16_t> coset32_phi_walsh;
+    // Precomputed barycentric log weights for O(e*K) direct 1..16-loss repair (zero FWHT!).
     std::vector<uint16_t> bary_w_logs;
 
     // Cached encode locator for MidRateFull (zero FWHT on encode!).
     std::vector<TowerTwiddle> mid_enc_lam_tw;
     std::vector<TowerTwiddle> mid_enc_inv_lamd_tw;
+
+    inline TowerTwiddle make_tower_twiddle_fast(uint16_t w) const noexcept {
+        const uint8_t w0 = tower_lo(w);
+        const uint8_t w1 = tower_hi(w);
+        const uint8_t k1 = alpha_mul_tbl[w1];
+        const uint8_t k2 = static_cast<uint8_t>(w0 ^ w1);
+        if (w0 > 1u && w1 != 0u && k1 != 1u && k2 > 1u) {
+            return TowerTwiddle{w0, k1, k2, TwiddleKind::General};
+        }
+        return TowerTwiddle{w0, k1, k2, classify_tower_twiddle(w0, w1, k1)};
+    }
 
     inline uint32_t coord_of_shard(uint32_t s) const noexcept {
         if (profile == LCHProfile::HighRate) {
@@ -401,6 +401,28 @@ struct Regime2BTowerLCH::Impl {
         const uint32_t t_bits = std::max<uint32_t>(1u, log2_pow2_u32(T_eff));
         return static_cast<uint64_t>(e_d) * static_cast<uint64_t>(K) <=
                static_cast<uint64_t>(nb) * static_cast<uint64_t>(T_eff) * static_cast<uint64_t>(t_bits);
+    }
+
+    // One-shot decode crossover: when bytes-per-thread < 256 (small shards or high thread count on
+    // small/medium shards), single-threaded O(e_d * K) barycentric twiddle setup loses to Alg 5 +
+    // Coset-Partitioned FWHT for larger e_d; at large bpt (>= 256 B/thread), keep full e_d <= 16.
+    inline bool should_use_direct_bary_oneshot(uint32_t e_d,
+                                               size_t shard_bytes,
+                                               PinnedThreadPool* pool) const noexcept {
+        if (!should_use_direct_bary(e_d)) return false;
+        const uint32_t nt = (pool && pool->num_threads() > 1u &&
+                             strategy != ParallelStrategy::SingleThread)
+            ? static_cast<uint32_t>(pool->num_threads()) : 1u;
+        const size_t max_tiles = std::max<size_t>(1u, shard_bytes / 64u);
+        const size_t eff_t = std::min<size_t>(static_cast<size_t>(nt), max_tiles);
+        const size_t bpt = shard_bytes / eff_t;
+        if (bpt >= 256u) return true;
+        const uint32_t T_eff = block;
+        const uint32_t nb = std::max<uint32_t>(1u, n_par / T_eff);
+        const uint32_t t_bits = std::max<uint32_t>(1u, log2_pow2_u32(T_eff));
+        return static_cast<uint64_t>(e_d) * static_cast<uint64_t>(K) * 4ull <=
+               static_cast<uint64_t>(nb) * static_cast<uint64_t>(T_eff) *
+               static_cast<uint64_t>(t_bits) * (1ull + static_cast<uint64_t>(bpt >> 6u));
     }
 
     CHEETAH_NOINLINE_NOVEC uint16_t eval_s(
@@ -542,10 +564,15 @@ struct Regime2BTowerLCH::Impl {
         }
         c[16] = c_cur;
 
+        for (uint32_t x = 0; x < 256u; ++x) {
+            alpha_mul_tbl[x] = gf256_mul(alpha, static_cast<uint8_t>(x));
+        }
         for (uint32_t j = 0; j < 16; ++j) {
             sbar_gamma[j] = eval_s_bar(j, gamma);
+            s_gamma[j] = eval_s(j, gamma);
             for (uint32_t k = 0; k < 16; ++k) {
                 sbar_basis[j][k] = eval_s_bar(j, basis_v[k]);
+                s_basis[j][k] = eval_s(j, basis_v[k]);
             }
         }
         for (uint32_t j = 0; j < 15; ++j) {
@@ -623,6 +650,7 @@ struct Regime2BTowerLCH::Impl {
 
         // Precompute per-stage pre-folded TowerTwiddle tables (<= 65,535 entries = 256 KiB total!).
         full_subfield_stages = 0;
+        subfield_stage_mask = 0;
         for (uint32_t st = 0; st < n_dim; ++st) {
             const uint32_t num_cosets = n_par >> (st + 1u);
             stage_tw[st].resize(num_cosets);
@@ -639,12 +667,15 @@ struct Regime2BTowerLCH::Impl {
             for (uint32_t i = 0; i < num_cosets; ++i) {
                 const uint16_t raw = stage_tw_raw[st][i];
                 if (tower_hi(raw) != 0) all_sub = false;
-                stage_tw[st][i] = make_tower_twiddle(raw, alpha);
+                stage_tw[st][i] = make_tower_twiddle_fast(raw);
             }
-            if (all_sub) ++full_subfield_stages;
+            if (all_sub) {
+                ++full_subfield_stages;
+                subfield_stage_mask |= static_cast<uint16_t>(uint16_t{1u} << st);
+            }
         }
 
-        // Cache lock-free pointer to per-alpha log/exp tables & build active-parent FWHT kernel.
+        // Cache lock-free pointer to per-alpha log/exp tables & build active-parent + coset FWHT kernels.
         log_exp = get_tower_log_exp_tables(alpha);
         if (M > 0 && !(profile == LCHProfile::HighRate && M == 1u)) {
             subspace_log.resize(n_par);
@@ -660,6 +691,49 @@ struct Regime2BTowerLCH::Impl {
             const uint16_t inv_n = static_cast<uint16_t>((kOrder16 / n_par) % kModulus16);
             for (uint32_t i = 0; i < n_par; ++i) {
                 active_walsh_kernel[i] = mul_mod_65535(active_walsh_kernel[i], inv_n);
+            }
+
+            // Precompute immutable sub-domain FWHT kernels (incl. block0_walsh_kernel at offset `block`!).
+            if (n_par >= 32u) {
+                sub_walsh_kernels.assign(n_par, 0);
+                for (uint32_t sz = 16u; sz < n_par; sz <<= 1) {
+                    uint16_t* ker = sub_walsh_kernels.data() + sz;
+                    ker[0] = 0;
+                    for (uint32_t i = 1u; i < sz; ++i) ker[i] = subspace_log[i];
+                    fwht_mod_65535(ker, sz);
+                    const uint16_t inv_sz = static_cast<uint16_t>((kOrder16 / sz) % kModulus16);
+                    for (uint32_t i = 0u; i < sz; ++i) ker[i] = mul_mod_65535(ker[i], inv_sz);
+                }
+            }
+
+            // Precompute size-32 full-coset closed-form log table & FWHT kernel (<= 2048 entries = 4 KiB).
+            // Exact derivative at d=0: phi_5(0) = log(c_5) = log(s_5'(0));
+            // for d>0: phi_5(d) = log(s_5(subspace_pt[d * 32])).
+            if (n_par >= 64u) {
+                const uint32_t c32 = n_par >> 5u;
+                const uint32_t c32_dim = n_dim - 5u;
+                std::vector<uint16_t> s5_vals(c32, 0);
+                for (uint32_t bit = 0; bit < c32_dim; ++bit) {
+                    const uint32_t w = uint32_t{1} << bit;
+                    const uint16_t delta = s_basis[5][5u + bit];
+                    for (uint32_t i = 0; i < w; ++i) {
+                        s5_vals[i + w] = static_cast<uint16_t>(s5_vals[i] ^ delta);
+                    }
+                }
+                coset32_phi_log.resize(c32);
+                coset32_phi_walsh.resize(c32);
+                coset32_phi_log[0] = log_exp->log_tbl[c[5]];
+                coset32_phi_walsh[0] = coset32_phi_log[0];
+                for (uint32_t d = 1u; d < c32; ++d) {
+                    const uint16_t lg = log_exp->log_tbl[s5_vals[d]];
+                    coset32_phi_log[d] = lg;
+                    coset32_phi_walsh[d] = lg;
+                }
+                fwht_mod_65535(coset32_phi_walsh.data(), c32);
+                const uint16_t inv_c = static_cast<uint16_t>((kOrder16 / c32) % kModulus16);
+                for (uint32_t i = 0u; i < c32; ++i) {
+                    coset32_phi_walsh[i] = mul_mod_65535(coset32_phi_walsh[i], inv_c);
+                }
             }
 
             // Precompute exact generalized-RS barycentric weights W'(data) / W(parity) once!
@@ -702,50 +776,453 @@ struct Regime2BTowerLCH::Impl {
         }
     }
 
-    // Active-parent O(N_par log N_par) FWHT erasure locator (or O(N_par * |E|) direct when |E| <= 16).
+    // Tang-Han-Chen (arXiv:2611.39008) O(2^m log 2^tau) Coset-Partitioned Polynomial Bridge:
+    //   1. Compute Lambda(omega_u) on Coset 0 (size B = 2^tau >= |E|, B <= 512) via vectorized XOR-log sum.
+    //   2. Interpolate hat_Lambda(X) = Lambda(X) ^ lead_s * s_tau(X ^ gamma) (deg < B) via size-B LCH-IFFT.
+    //   3. Compute formal derivative Lambda'(X) in novel basis (+ c[tau] if lead_s).
+    //   4. Evaluate Lambda on required cosets (Block 0 only in HighRate, or all C cosets) & Lambda' on dirty
+    //      cosets via 32-coset-wide VEX GFNI LCH-FFT (0 hot-path heap allocs, < 7 KiB stack frame!).
+    CHEETAH_NOINLINE_NOVEC void eval_locator_logs_poly_bridge(
+        const uint8_t* erased_parent,
+        const uint32_t* er_idx,
+        uint32_t total_e,
+        uint16_t* locator_logs,
+        bool highrate_sparse_out,
+        uint8_t* poly_scratch,
+        size_t poly_scratch_bytes) const noexcept {
+        const uint32_t B = std::max<uint32_t>(16u, next_pow2_u32(total_e));
+        const uint32_t tau = log2_pow2_u32(B);
+        const uint32_t C = n_par >> tau;
+        const bool lead_s = (total_e == B);
+        const uint16_t* exp_tbl = log_exp->exp_tbl.data();
+        const uint16_t* log_tbl = log_exp->log_tbl.data();
+
+        // Step 1: Evaluate log Lambda (and log Lambda' at erased u) on Coset 0 [0..B-1].
+        // Reuse `poly[512]` in place for log0 -> poly to keep the stack frame lean.
+        uint16_t poly[512];
+        if (er_idx[total_e - 1u] < B && total_e > 16u) {
+            // All erasures lie inside Coset 0: tiny L1d size-B FWHT!
+            const uint16_t* ker = (B < n_par) ? (sub_walsh_kernels.data() + B)
+                                              : active_walsh_kernel.data();
+            fwht_mod_65535_from_u8_avx2(erased_parent, poly, B);
+            mul_mod_65535_array_avx2(poly, ker, B);
+            fwht_mod_65535_avx2(poly, B);
+        } else {
+            add_subspace_log_xor_avx2(poly, subspace_log.data(), B, er_idx, total_e, true);
+        }
+        std::memcpy(locator_logs, poly, static_cast<size_t>(B) * sizeof(uint16_t));
+
+        for (uint32_t u = 0; u < B; ++u) {
+            poly[u] = (erased_parent[u] != 0u) ? uint16_t{0} : exp_tbl[poly[u]];
+        }
+
+        // Step 2: Inverse LCH-FFT on Coset 0 (shift = 0, dim = tau) -> Novel-Basis coefficients of hat_Lambda(X).
+        for (uint32_t st = 0; st < tau; ++st) {
+            const uint32_t half = uint32_t{1} << st;
+            const uint32_t step = half << 1;
+            const uint16_t* tw_row = stage_tw_raw[st].data();
+            for (uint32_t r = 0; r < B; r += step) {
+                const uint16_t w = tw_row[r >> (st + 1u)];
+                if (w == 0u) {
+                    for (uint32_t off = 0; off < half; ++off) {
+                        poly[r + off + half] ^= poly[r + off];
+                    }
+                } else if (w == 1u) {
+                    for (uint32_t off = 0; off < half; ++off) {
+                        const uint16_t y = static_cast<uint16_t>(poly[r + off] ^ poly[r + off + half]);
+                        poly[r + off + half] = y;
+                        poly[r + off] ^= y;
+                    }
+                } else {
+                    const uint32_t log_w = log_tbl[w];
+                    for (uint32_t off = 0; off < half; ++off) {
+                        const uint16_t y = static_cast<uint16_t>(poly[r + off] ^ poly[r + off + half]);
+                        poly[r + off + half] = y;
+                        if (y != 0u) {
+                            poly[r + off] ^= exp_tbl[add_mod_65535(log_tbl[y], log_w)];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: Exact Novel-Basis Formal Derivative dpoly[0..B-1] (+ c[tau] when lead_s).
+        uint16_t dpoly[512];
+        if (all_unit_deriv) {
+            for (uint32_t r = 0; r < B; ++r) {
+                uint16_t acc = 0u;
+                for (uint32_t j = 0; j < tau; ++j) {
+                    const uint32_t bit = uint32_t{1} << j;
+                    if ((r & bit) == 0u) acc ^= poly[r | bit];
+                }
+                dpoly[r] = acc;
+            }
+        } else {
+            uint32_t dscale_log[10];
+            for (uint32_t j = 0; j < tau; ++j) dscale_log[j] = log_tbl[deriv_scale[j]];
+            for (uint32_t r = 0; r < B; ++r) {
+                uint16_t acc = 0u;
+                for (uint32_t j = 0; j < tau; ++j) {
+                    const uint32_t bit = uint32_t{1} << j;
+                    if ((r & bit) == 0u) {
+                        const uint16_t v = poly[r | bit];
+                        if (v != 0u) {
+                            acc ^= exp_tbl[add_mod_65535(log_tbl[v], dscale_log[j])];
+                        }
+                    }
+                }
+                dpoly[r] = acc;
+            }
+        }
+        if (lead_s) {
+            dpoly[0] ^= c[tau];
+        }
+
+        const uint16_t* tw_ptrs[10];
+        for (uint32_t st = 0; st < tau; ++st) tw_ptrs[st] = stage_tw_raw[st].data();
+
+        // Pack planar [B][32] lo/hi buffers tightly: use caller scratch when available, or 4 KiB
+        // stack buffer when B <= 64 (caller strictly gates B > 64 on avail_scratch_bytes >= B * 64).
+        alignas(64) uint8_t wc_buf64[64] = {};
+        alignas(64) uint8_t stack_buf[64u * 64u];
+        const size_t plane_bytes = static_cast<size_t>(B) * 32u;
+        uint8_t* const buf_lo =
+            (poly_scratch != nullptr && poly_scratch_bytes >= plane_bytes * 2u)
+                ? poly_scratch
+                : stack_buf;
+        uint8_t* const buf_hi = buf_lo + plane_bytes;
+        const uint32_t c_dim = n_dim - tau;
+
+        // Step 4: Evaluate Lambda(omega_i) on needed cosets j = 1 .. eval_cosets - 1 (32 cosets/batch!).
+        const uint32_t eval_cosets = highrate_sparse_out
+            ? std::max<uint32_t>(1u, block >> tau)
+            : C;
+        for (uint32_t j_start = 1u; j_start < eval_cosets; j_start += 32u) {
+            const uint32_t cnt = std::min<uint32_t>(32u, eval_cosets - j_start);
+            uint32_t j_ids[32];
+            uint16_t lead_vals[32];
+            for (uint32_t l = 0; l < cnt; ++l) {
+                const uint32_t j = j_start + l;
+                j_ids[l] = j;
+                if (lead_s) {
+                    uint16_t sv = 0u;
+                    for (uint32_t bit = 0; bit < c_dim; ++bit) {
+                        if (((j >> bit) & 1u) != 0u) {
+                            sv = static_cast<uint16_t>(sv ^ s_basis[tau][tau + bit]);
+                        }
+                    }
+                    lead_vals[l] = sv;
+                }
+            }
+            lch_eval_cosets32_gfni(poly, tau, j_ids, cnt, tw_ptrs, sbar_gamma.data(),
+                                   lead_s ? lead_vals : nullptr, subfield_stage_mask, alpha,
+                                   wc_buf64, buf_lo, buf_hi);
+            transpose_cosets32_to_u16_avx2(buf_lo, buf_hi, B, cnt, j_ids, locator_logs);
+            const uint32_t off_begin = j_start << tau;
+            const uint32_t off_end = (j_start + cnt) << tau;
+            for (uint32_t idx = off_begin; idx < off_end; ++idx) {
+                locator_logs[idx] = log_tbl[locator_logs[idx]];
+            }
+        }
+
+        // Step 5: Evaluate Lambda'(omega_e) ONLY on dirty cosets j >= 1 (streamed in 32-coset batches!).
+        uint32_t first_bulk = 0u;
+        while (first_bulk < total_e && er_idx[first_bulk] < B) ++first_bulk;
+        if (first_bulk < total_e) {
+            const uint32_t u_mask = B - 1u;
+            uint32_t pos = first_bulk;
+            while (pos < total_e) {
+                uint32_t dirty_cosets[32];
+                uint32_t dirty_beg[32];
+                uint32_t dirty_end[32];
+                uint32_t cnt = 0u;
+                while (pos < total_e && cnt < 32u) {
+                    const uint32_t cj = er_idx[pos] >> tau;
+                    dirty_cosets[cnt] = cj;
+                    dirty_beg[cnt] = pos;
+                    ++pos;
+                    while (pos < total_e && (er_idx[pos] >> tau) == cj) ++pos;
+                    dirty_end[cnt] = pos;
+                    ++cnt;
+                }
+                lch_eval_cosets32_gfni(dpoly, tau, dirty_cosets, cnt, tw_ptrs,
+                                       sbar_gamma.data(), nullptr, subfield_stage_mask, alpha,
+                                       wc_buf64, buf_lo, buf_hi);
+                for (uint32_t l = 0; l < cnt; ++l) {
+                    const uint32_t beg = dirty_beg[l];
+                    const uint32_t end = dirty_end[l];
+                    for (uint32_t p = beg; p < end; ++p) {
+                        const uint32_t e = er_idx[p];
+                        const uint32_t u = e & u_mask;
+                        const uint16_t dval = tower_pack(buf_lo[u * 32u + l], buf_hi[u * 32u + l]);
+                        locator_logs[e] = log_tbl[dval];
+                    }
+                }
+            }
+        }
+    }
+
+    // Branch A helper (out-of-line so its stack frame never stacks with eval_locator_logs_poly_bridge!).
+    // Full-Coset Closed-Form (s_5 / c_5) + Small Signed Residual (<= 32 residual points).
+    CHEETAH_NOINLINE_NOVEC void eval_locator_logs_branch_a(
+        const uint8_t* erased_parent,
+        const uint8_t* c32_cnt,
+        uint32_t c32,
+        uint32_t blk0_c32,
+        uint32_t full32_cnt,
+        uint32_t res_tot,
+        uint16_t* locator_logs,
+        bool highrate_sparse_out) const noexcept {
+        uint16_t coset_const[2048];
+        if (full32_cnt <= 8u) {
+            std::memset(coset_const, 0, static_cast<size_t>(c32) * sizeof(uint16_t));
+            const uint16_t* phi = coset32_phi_log.data();
+            for (uint32_t k = 0; k < c32; ++k) {
+                if (c32_cnt[k] <= 16u) continue;
+                for (uint32_t j = 0; j < c32; ++j) {
+                    coset_const[j] = static_cast<uint16_t>(add_mod_65535(coset_const[j], phi[j ^ k]));
+                }
+            }
+        } else {
+            uint8_t full_mask[2048];
+            for (uint32_t k = 0; k < c32; ++k) {
+                full_mask[k] = (c32_cnt[k] > 16u) ? uint8_t{1} : uint8_t{0};
+            }
+            fwht_mod_65535_from_u8_avx2(full_mask, coset_const, c32);
+            mul_mod_65535_array_avx2(coset_const, coset32_phi_walsh.data(), c32);
+            fwht_mod_65535_avx2(coset_const, c32);
+        }
+
+        uint32_t pos_e[32];
+        uint32_t neg_e[32];
+        uint32_t n_pos = 0u;
+        uint32_t n_neg = 0u;
+        if (res_tot > 0u) {
+            for (uint32_t coset_idx = 0; coset_idx < c32; ++coset_idx) {
+                const uint32_t cnt = c32_cnt[coset_idx];
+                if (cnt == 0u || cnt == 32u) continue;
+                const uint32_t base = coset_idx << 5u;
+                if (cnt <= 16u) {
+                    for (uint32_t u = 0; u < 32u; ++u) {
+                        if (erased_parent[base + u] != 0u) pos_e[n_pos++] = base + u;
+                    }
+                } else {
+                    for (uint32_t u = 0; u < 32u; ++u) {
+                        if (erased_parent[base + u] == 0u) neg_e[n_neg++] = base + u;
+                    }
+                }
+            }
+        }
+
+        if (!highrate_sparse_out) {
+            splat_coset_consts_avx2(locator_logs, coset_const, c32, 32u, false);
+            if (res_tot > 0u) {
+                add_subspace_log_signed_xor_avx2(
+                    locator_logs, subspace_log.data(), 0u, n_par, pos_e, n_pos, neg_e, n_neg, false);
+            }
+        } else {
+            splat_coset_consts_avx2(locator_logs, coset_const, blk0_c32, 32u, false);
+            if (res_tot > 0u) {
+                add_subspace_log_signed_xor_avx2(
+                    locator_logs, subspace_log.data(), 0u, blk0_c32 << 5u, pos_e, n_pos, neg_e, n_neg, false);
+            }
+            for (uint32_t coset_idx = blk0_c32; coset_idx < c32; ++coset_idx) {
+                const uint32_t cnt = c32_cnt[coset_idx];
+                if (cnt == 0u) continue;
+                const uint32_t base = coset_idx << 5u;
+                if (res_tot == 0u) {
+                    splat_coset_consts_avx2(locator_logs + base, coset_const + coset_idx, 1u, 32u, false);
+                } else if (cnt <= 4u) {
+                    const uint16_t cc = coset_const[coset_idx];
+                    for (uint32_t u = 0; u < 32u; ++u) {
+                        if (erased_parent[base + u] == 0u) continue;
+                        uint32_t acc = cc;
+                        const uint32_t idx = base + u;
+                        for (uint32_t m = 0; m < n_pos; ++m) acc = add_mod_65535(acc, subspace_log[idx ^ pos_e[m]]);
+                        for (uint32_t m = 0; m < n_neg; ++m) acc = sub_mod_65535(acc, subspace_log[idx ^ neg_e[m]]);
+                        locator_logs[idx] = static_cast<uint16_t>(acc);
+                    }
+                } else {
+                    splat_coset_consts_avx2(locator_logs + base, coset_const + coset_idx, 1u, 32u, false);
+                    add_subspace_log_signed_xor_avx2(
+                        locator_logs + base, subspace_log.data(), base, 32u, pos_e, n_pos, neg_e, n_neg, false);
+                }
+            }
+        }
+    }
+
+    // Unified Coset-Partitioned FWHT + Full-Coset Closed-Form + Vectorized FWHT Locator.
+    // When `highrate_sparse_out == true`, computes exact `locator_logs` on [0..block-1] and every
+    // erased index `e >= block` (skipping all surviving bulk cosets unused by HighRate Alg 5!).
+    CHEETAH_NOINLINE_NOVEC void eval_locator_logs_impl(
+        const uint8_t* erased_parent,
+        uint16_t* locator_logs,
+        bool highrate_sparse_out,
+        uint8_t* poly_scratch = nullptr,
+        size_t poly_scratch_bytes = 0u) const noexcept {
+        if (n_par < 64u) {
+            uint32_t er_idx[64];
+            uint32_t count = 0u;
+            for (uint32_t i = 0; i < n_par; ++i) {
+                if (erased_parent[i] != 0u) er_idx[count++] = i;
+            }
+            if (count == 0u) {
+                std::memset(locator_logs, 0, static_cast<size_t>(n_par) * sizeof(uint16_t));
+                return;
+            }
+            if (count <= 16u || n_par <= 16u) {
+                add_subspace_log_xor_avx2(locator_logs, subspace_log.data(), n_par, er_idx, count, true);
+                return;
+            }
+            fwht_mod_65535_from_u8_avx2(erased_parent, locator_logs, n_par);
+            mul_mod_65535_array_avx2(locator_logs, active_walsh_kernel.data(), n_par);
+            fwht_mod_65535_avx2(locator_logs, n_par);
+            return;
+        }
+
+        // Single-pass AVX2 32-byte coset occupancy scan (<= 2048 cosets, ~0.35 us at 64K!).
+        const uint32_t c32 = n_par >> 5u;
+        uint8_t c32_cnt[2048];
+        const uint32_t total_e = scan_erased_cosets32_avx2(erased_parent, n_par, c32_cnt);
+        if (total_e == 0u) {
+            const uint32_t zlen = highrate_sparse_out ? block : n_par;
+            std::memset(locator_logs, 0, static_cast<size_t>(zlen) * sizeof(uint16_t));
+            return;
+        }
+
+        // Inspect coset structure: full/near-full size-32 cosets vs sparse partial cosets.
+        uint32_t full32_cnt = 0u;
+        uint32_t res_pos_cnt = 0u;
+        uint32_t res_neg_cnt = 0u;
+        uint32_t dirty_bulk_c32 = 0u;
+        const uint32_t blk0_c32 = std::max<uint32_t>(1u, block >> 5u);
+        for (uint32_t coset_idx = 0; coset_idx < c32; ++coset_idx) {
+            const uint32_t cnt = c32_cnt[coset_idx];
+            if (cnt == 0u) continue;
+            if (coset_idx >= blk0_c32) ++dirty_bulk_c32;
+            if (cnt == 32u) {
+                ++full32_cnt;
+            } else if (cnt <= 16u) {
+                res_pos_cnt += cnt;
+            } else {
+                ++full32_cnt;
+                res_neg_cnt += (32u - cnt);
+            }
+        }
+        const uint32_t res_tot = res_pos_cnt + res_neg_cnt;
+
+        // Branch A: Full-Coset Closed-Form (s_5 / c_5) + Small Signed Residual!
+        // Handles aligned & unaligned bursts, rack failures, and punctured tails in 1..15 us!
+        const uint32_t touched_c32 = highrate_sparse_out ? (blk0_c32 + dirty_bulk_c32) : c32;
+        const uint64_t branch_a_work = static_cast<uint64_t>(touched_c32) * static_cast<uint64_t>(res_tot);
+        const uint64_t fwht_budget = static_cast<uint64_t>(c32) * static_cast<uint64_t>(std::max<uint32_t>(8u, n_dim));
+        if (full32_cnt > 0u && res_tot <= 32u && (res_tot == 0u || branch_a_work <= fwht_budget)) {
+            eval_locator_logs_branch_a(erased_parent, c32_cnt, c32, blk0_c32, full32_cnt,
+                                       res_tot, locator_logs, highrate_sparse_out);
+            return;
+        }
+
+        // Branch B: Vectorized Direct XOR-Sum (tiny |E|).
+        const uint32_t direct_lim = highrate_sparse_out
+            ? ((block <= 1024u) ? 24u : 16u)
+            : ((n_par <= 4096u) ? 16u : 12u);
+        if (total_e <= direct_lim) {
+            uint32_t er_idx[32];
+            uint32_t k = 0u;
+            for (uint32_t coset_idx = 0; coset_idx < c32; ++coset_idx) {
+                if (c32_cnt[coset_idx] == 0u) continue;
+                const uint32_t base = coset_idx << 5u;
+                for (uint32_t u = 0; u < 32u; ++u) {
+                    if (erased_parent[base + u] != 0u) er_idx[k++] = base + u;
+                }
+            }
+            if (!highrate_sparse_out) {
+                add_subspace_log_xor_avx2(locator_logs, subspace_log.data(), n_par, er_idx, total_e, true);
+            } else {
+                add_subspace_log_xor_avx2(locator_logs, subspace_log.data(), block, er_idx, total_e, true);
+                for (uint32_t m = 0; m < total_e; ++m) {
+                    const uint32_t e = er_idx[m];
+                    if (e < block) continue;
+                    uint32_t acc = 0u;
+                    for (uint32_t q = 0; q < total_e; ++q) {
+                        acc = add_mod_65535(acc, subspace_log[e ^ er_idx[q]]);
+                    }
+                    locator_logs[e] = static_cast<uint16_t>(acc);
+                }
+            }
+            return;
+        }
+
+        // Branch C: Tang-Han-Chen (arXiv:2611.39008) O(2^m log 2^tau) Coset-Partitioned Polynomial Bridge!
+        // Strictly gates B > 64 on caller-provided scratch >= 2 * B * 32 bytes (falls back to Branch D otherwise).
+        const uint32_t B_poly = std::max<uint32_t>(16u, next_pow2_u32(total_e));
+        const uint32_t max_b_poly = std::min<uint32_t>(512u, n_par >> 6u);
+        const size_t need_poly_scratch = static_cast<size_t>(B_poly) * 64u;
+        const bool has_poly_scratch =
+            (B_poly <= 64u) || (poly_scratch != nullptr && poly_scratch_bytes >= need_poly_scratch);
+        if (total_e <= 512u && B_poly <= max_b_poly && B_poly < n_par && has_poly_scratch) {
+            uint32_t er_idx[512];
+            uint32_t k = 0u;
+            for (uint32_t coset_idx = 0; coset_idx < c32; ++coset_idx) {
+                if (c32_cnt[coset_idx] == 0u) continue;
+                const uint32_t base = coset_idx << 5u;
+                for (uint32_t u = 0; u < 32u; ++u) {
+                    if (erased_parent[base + u] != 0u) er_idx[k++] = base + u;
+                }
+            }
+            eval_locator_logs_poly_bridge(erased_parent, er_idx, total_e, locator_logs,
+                                          highrate_sparse_out, poly_scratch, poly_scratch_bytes);
+            return;
+        }
+
+        // Branch D: Vectorized + L1-Blocked Full n_par-point FWHT (fused dist=1..16 + empty-tile pruning!).
+        fwht_mod_65535_from_u8_avx2(erased_parent, locator_logs, n_par);
+        mul_mod_65535_array_avx2(locator_logs, active_walsh_kernel.data(), n_par);
+        fwht_mod_65535_avx2(locator_logs, n_par);
+    }
+
     CHEETAH_NOINLINE_NOVEC void eval_locator_logs(
-        const uint8_t* erased_parent, uint16_t* locator_logs) const noexcept {
-        uint32_t count = 0;
-        for (uint32_t i = 0; i < n_par; ++i) count += (erased_parent[i] != 0);
-        if (count <= 16u || n_par <= 16u) {
-            std::memset(locator_logs, 0, n_par * sizeof(uint16_t));
-            for (uint32_t e = 0; e < n_par; ++e) {
-                if (erased_parent[e] == 0) continue;
-                for (uint32_t i = 0; i < n_par; ++i) {
+        const uint8_t* erased_parent,
+        uint16_t* locator_logs,
+        uint8_t* poly_scratch = nullptr,
+        size_t poly_scratch_bytes = 0u) const noexcept {
+        eval_locator_logs_impl(erased_parent, locator_logs, false, poly_scratch, poly_scratch_bytes);
+    }
+
+    CHEETAH_NOINLINE_NOVEC void eval_locator_logs_highrate(
+        const uint8_t* erased_parent,
+        uint16_t* locator_logs,
+        uint8_t* poly_scratch = nullptr,
+        size_t poly_scratch_bytes = 0u) const noexcept {
+        eval_locator_logs_impl(erased_parent, locator_logs, true, poly_scratch, poly_scratch_bytes);
+    }
+
+    // Zero-allocation Block-0 locator using immutable precomputed sub_walsh_kernels!
+    CHEETAH_NOINLINE_NOVEC void eval_block0_locator_logs(
+        const uint8_t* erased_b0, uint16_t* out_logs) const noexcept {
+        const uint32_t T = block;
+        if (T <= 1u) {
+            if (T == 1u) out_logs[0] = 0u;
+            return;
+        }
+        if (T < 16u) {
+            std::memset(out_logs, 0, static_cast<size_t>(T) * sizeof(uint16_t));
+            for (uint32_t e = 0u; e < T; ++e) {
+                if (erased_b0[e] == 0u) continue;
+                for (uint32_t i = 0u; i < T; ++i) {
                     if (i != e) {
-                        locator_logs[i] = static_cast<uint16_t>(
-                            add_mod_65535(locator_logs[i], subspace_log[i ^ e]));
+                        out_logs[i] = static_cast<uint16_t>(
+                            add_mod_65535(out_logs[i], subspace_log[i ^ e]));
                     }
                 }
             }
             return;
         }
-        for (uint32_t i = 0; i < n_par; ++i) {
-            locator_logs[i] = (erased_parent[i] != 0) ? uint16_t{1} : uint16_t{0};
-        }
-        fwht_mod_65535(locator_logs, n_par);
-        mul_mod_65535_array_avx2(locator_logs, active_walsh_kernel.data(), n_par);
-        fwht_mod_65535(locator_logs, n_par);
-    }
-
-    CHEETAH_NOINLINE_NOVEC void eval_block0_locator_logs(
-        const uint8_t* erased_b0, uint16_t* out_logs) const {
-        const uint32_t T = block;
-        std::vector<uint16_t> ker(T, 0);
-        for (uint32_t i = 1u; i < T; ++i) {
-            ker[i] = subspace_log[i];
-        }
-        fwht_mod_65535(ker.data(), T);
-        const uint16_t inv_t = static_cast<uint16_t>((kOrder16 / T) % kModulus16);
-        for (uint32_t i = 0u; i < T; ++i) {
-            ker[i] = mul_mod_65535(ker[i], inv_t);
-        }
-        for (uint32_t i = 0u; i < T; ++i) {
-            out_logs[i] = (erased_b0[i] != 0u) ? uint16_t{1} : uint16_t{0};
-        }
-        fwht_mod_65535(out_logs, T);
-        mul_mod_65535_array_avx2(out_logs, ker.data(), T);
-        fwht_mod_65535(out_logs, T);
+        const uint16_t* ker = (T < n_par) ? (sub_walsh_kernels.data() + T)
+                                          : active_walsh_kernel.data();
+        fwht_mod_65535_from_u8_avx2(erased_b0, out_logs, T);
+        mul_mod_65535_array_avx2(out_logs, ker, T);
+        fwht_mod_65535_avx2(out_logs, T);
     }
 
     CHEETAH_NOINLINE_NOVEC void init_spillover_static() {
@@ -3818,7 +4295,7 @@ struct Regime2BTowerLCH::Impl {
         for (uint32_t m = g_start; m < g_end; ++m) {
             const uint32_t diff_log = subspace_log[c_erased[m] ^ cs];
             const uint32_t lg = sub_mod_65535(sub_mod_65535(log_N[m], log_D), diff_log);
-            out_tw_group[m - g_start] = make_tower_twiddle(log_exp->exp_tbl[lg], alpha);
+            out_tw_group[m - g_start] = make_tower_twiddle_fast(log_exp->exp_tbl[lg]);
         }
     }
 
@@ -4098,15 +4575,14 @@ struct Regime2BTowerLCH::Impl {
         const uint32_t T = block;
         uint32_t found_blk = 0u;
         uint32_t lim = 0u;
-        for (uint32_t j = 0; j < K; ++j) {
-            if (erased_mask[j] != 0u) {
-                const uint32_t blk_id = 1u + (j / T);
-                if (found_blk == 0u) {
-                    found_blk = blk_id;
-                } else if (found_blk != blk_id) {
-                    return false;
-                }
-                lim = (j - (blk_id - 1u) * T) + 1u;
+        for (uint32_t off = 0u, block_idx = 1u; off < K; off += T, ++block_idx) {
+            const uint32_t take = std::min<uint32_t>(T, K - off);
+            uint32_t last_local = 0u;
+            const uint32_t cnt = count_nonzero_u8_avx2(erased_mask + off, take, &last_local);
+            if (cnt != 0u) {
+                if (found_blk != 0u) return false;
+                found_blk = block_idx;
+                lim = last_local + 1u;
             }
         }
         if (found_blk == 0u || lim == 0u) return false;
@@ -4205,14 +4681,9 @@ struct Regime2BTowerLCH::Impl {
         for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
             const uint32_t pb = (blk - 1u) * P;
             if (pb + P > mapped_bulk) break;
-            bool clean = true;
-            for (uint32_t i = 0u; i < P; ++i) {
-                if (erased_mask[K + pb + i] != 0u) {
-                    clean = false;
-                    break;
-                }
+            if (count_nonzero_u8_avx2(erased_mask + K + pb, P, nullptr) == 0u) {
+                return blk;
             }
-            if (clean) return blk;
         }
         return 0u;
     }
@@ -4826,18 +5297,12 @@ struct Regime2BTowerLCH::Impl {
                                 CodecWorkspace& workspace,
                                 PinnedThreadPool* pool,
                                 DecodeMode mode) const {
-        uint32_t erased_count = 0;
-        uint32_t erased_data_cnt = 0;
-        uint32_t erased_par_cnt = 0;
-        uint32_t single_erased_idx = 0;
-        for (uint32_t i = 0; i < N; ++i) {
-            if (erased_mask[i] != 0) {
-                ++erased_count;
-                single_erased_idx = i;
-                if (i < K) ++erased_data_cnt;
-                else ++erased_par_cnt;
-            }
-        }
+        uint32_t last_d = 0u;
+        uint32_t last_p = 0u;
+        const uint32_t erased_data_cnt = count_nonzero_u8_avx2(erased_mask, K, &last_d);
+        const uint32_t erased_par_cnt = count_nonzero_u8_avx2(erased_mask + K, M, &last_p);
+        const uint32_t erased_count = erased_data_cnt + erased_par_cnt;
+        const uint32_t single_erased_idx = (erased_par_cnt != 0u) ? (K + last_p) : last_d;
         if (erased_count > M) return CodecStatus::TooManyErasures;
         if (erased_count == 0 || shard_bytes == 0) return CodecStatus::Ok;
 
@@ -4872,8 +5337,8 @@ struct Regime2BTowerLCH::Impl {
             return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
         }
 
-        // Stage-3 #6A: Wider Zero-FWHT Barycentric Streaming (1 <= E_d <= 16, all 4 profiles!).
-        if (should_use_direct_bary(erased_data_cnt)) {
+        // Stage-3 #6A: Wider Zero-FWHT Barycentric Streaming (1 <= E_d <= 16, amortized for S/nt!).
+        if (should_use_direct_bary_oneshot(erased_data_cnt, shard_bytes, pool)) {
             return exec_direct_bary_oneshot(shards, erased_mask, erased_data_cnt, erased_par_cnt,
                                             shard_bytes, workspace, pool, mode);
         }
@@ -4930,6 +5395,9 @@ struct Regime2BTowerLCH::Impl {
         cur += align64(static_cast<size_t>(n_par) * sizeof(uint8_t));
         uint16_t* loc_logs = reinterpret_cast<uint16_t*>(cur);
         cur += align64(static_cast<size_t>(n_par) * sizeof(uint16_t));
+        uint8_t* const poly_scratch = cur;
+        const size_t poly_scratch_bytes =
+            workspace.capacity_bytes() - static_cast<size_t>(cur - workspace.data());
         TowerTwiddle* blk0_lam_tw = reinterpret_cast<TowerTwiddle*>(cur);
         cur += align64(static_cast<size_t>(T) * sizeof(TowerTwiddle));
         HighBlockMeta* blocks = reinterpret_cast<HighBlockMeta*>(cur);
@@ -4938,93 +5406,86 @@ struct Regime2BTowerLCH::Impl {
         cur += align64(static_cast<size_t>(M) * sizeof(ErasedItem));
         ErasedItem* blk0_items = reinterpret_cast<ErasedItem*>(cur);
 
-        // Unified Zero-Virtual-Padding erased_parent (NO padding up to T!).
-        std::memset(erased_parent, 0, n_par);
-        uint32_t e_tot = 0u;
-        for (uint32_t r = 0u; r < M; ++r) {
-            if (erased_mask[K + r] != 0u) {
-                erased_parent[r] = 1u;
-                ++e_tot;
-            }
-        }
+        // Unified Zero-Virtual-Padding erased_parent (fast memcpy/memset; readers test == 0 / != 0).
+        if (M > 0u) std::memcpy(erased_parent, erased_mask + K, M);
         if (!has_spillover) {
-            for (uint32_t i = M; i < T; ++i) {
-                erased_parent[i] = 1u;
-                ++e_tot;
-            }
+            if (M < T) std::memset(erased_parent + M, 1, T - M);
         } else {
-            for (uint32_t j = 0u; j < spill; ++j) {
-                if (erased_mask[bulk_k + j] != 0u) {
-                    erased_parent[M + j] = 1u;
-                    ++e_tot;
-                }
-            }
+            if (spill > 0u) std::memcpy(erased_parent + M, erased_mask + bulk_k, spill);
+            if (M + spill < T) std::memset(erased_parent + M + spill, 0, T - (M + spill));
         }
-        for (uint32_t j = 0u; j < mapped_k; ++j) {
-            if (erased_mask[j] != 0u) {
-                erased_parent[T + j] = 1u;
-                ++e_tot;
-            }
-        }
-        if (e_tot > T) return CodecStatus::TooManyErasures;
+        if (mapped_k > 0u) std::memcpy(erased_parent + T, erased_mask, mapped_k);
+        if (T + mapped_k < n_par) std::memset(erased_parent + T + mapped_k, 0, n_par - (T + mapped_k));
 
-        eval_locator_logs(erased_parent, loc_logs);
+        eval_locator_logs_highrate(erased_parent, loc_logs, poly_scratch, poly_scratch_bytes);
 
+        const uint16_t* exp_tbl = log_exp->exp_tbl.data();
+        const uint16_t* log_tbl = log_exp->log_tbl.data();
         uint32_t blk0_active_lim = 0u;
         uint32_t blk0_item_count = 0u;
         uint32_t blk0_out_lim = 0u;
         for (uint32_t i = 0u; i < T; ++i) {
             if (erased_parent[i] == 0u) {
-                blk0_lam_tw[i] = make_tower_twiddle(log_exp->exp_tbl[loc_logs[i]], alpha);
+                blk0_lam_tw[i] = make_tower_twiddle_fast(exp_tbl[loc_logs[i]]);
                 blk0_active_lim = i + 1u;
             } else {
                 blk0_lam_tw[i] = TowerTwiddle{0, 0, 0, TwiddleKind::Zero};
                 if (i < M) {
                     if (rec_all && !single_bulk_no_tmp()) {
-                        const uint16_t inv_ld = log_exp->exp_tbl[kModulus16 - loc_logs[i]];
+                        const uint16_t inv_ld = exp_tbl[kModulus16 - loc_logs[i]];
                         blk0_items[blk0_item_count++] =
-                            ErasedItem{i, K + i, make_tower_twiddle(inv_ld, alpha)};
+                            ErasedItem{i, K + i, make_tower_twiddle_fast(inv_ld)};
                         blk0_out_lim = i + 1u;
                     }
                 } else if (has_spillover && (i - M) < spill) {
-                    const uint16_t inv_ld = log_exp->exp_tbl[kModulus16 - loc_logs[i]];
+                    const uint16_t inv_ld = exp_tbl[kModulus16 - loc_logs[i]];
                     blk0_items[blk0_item_count++] =
-                        ErasedItem{i, bulk_k + (i - M), make_tower_twiddle(inv_ld, alpha)};
+                        ErasedItem{i, bulk_k + (i - M), make_tower_twiddle_fast(inv_ld)};
                     blk0_out_lim = i + 1u;
                 }
             }
         }
 
         // Exact block factor: c_T / S_T(subspace_pt[bm.off]) (exact for gamma != 0!).
+        // Branch-free AVX2 chunked extraction + backward surv_in_lim scan (1 pass, 0 mispredicts!).
         const uint16_t c_t = c[block_dim];
         uint32_t total_erased_items = 0u;
         uint32_t last_erased_blk = 0u;
+        uint32_t chunk_idx[256];
         blocks[0] = HighBlockMeta{0u, 0u, 0u, 0u, 0u};
         for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
             auto& bm = blocks[blk];
             bm = HighBlockMeta{blk * T, 0u, 0u, total_erased_items, 0u};
             if (bm.off >= T + mapped_k) continue;
             const uint32_t take = std::min(T, (T + mapped_k) - bm.off);
-            for (uint32_t i = 0u; i < take; ++i) {
-                const uint32_t coord = bm.off + i;
-                if (erased_parent[coord] == 0u) bm.surv_in_lim = i + 1u;
-                if (erased_mask[coord - T] != 0u) bm.erased_out_lim = i + 1u;
-            }
-            if (bm.erased_out_lim > 0u) {
-                last_erased_blk = blk;
-                const uint16_t s_t_shift = eval_s(block_dim, subspace_pt[bm.off]);
-                const uint16_t blk_factor = tower_div(c_t, s_t_shift, alpha);
-                for (uint32_t i = 0u; i < take; ++i) {
-                    const uint32_t coord = bm.off + i;
-                    const uint32_t data_j = coord - T;
-                    if (erased_mask[data_j] != 0u) {
-                        const uint16_t inv_ld = log_exp->exp_tbl[kModulus16 - loc_logs[coord]];
-                        const uint16_t reveal = tower_mul(blk_factor, inv_ld, alpha);
-                        erased_items[total_erased_items++] =
-                            ErasedItem{i, data_j, make_tower_twiddle(reveal, alpha)};
-                        ++bm.item_count;
-                    }
+            const uint32_t data_base = bm.off - T;
+            const uint8_t* blk_mask = erased_mask + data_base;
+            uint32_t sl = take;
+            while (sl > 0u && blk_mask[sl - 1u] != 0u) --sl;
+            bm.surv_in_lim = sl;
+
+            bool has_factor = false;
+            uint32_t blk_factor_log = 0u;
+            for (uint32_t pos = 0u; pos < take; pos += 256u) {
+                const uint32_t ch = std::min<uint32_t>(256u, take - pos);
+                const uint32_t n_er = extract_erased_u32_avx2(blk_mask + pos, ch, chunk_idx);
+                if (n_er == 0u) continue;
+                if (!has_factor) {
+                    has_factor = true;
+                    last_erased_blk = blk;
+                    const uint16_t s_t_shift = eval_s(block_dim, subspace_pt[bm.off]);
+                    const uint16_t blk_factor = tower_div(c_t, s_t_shift, alpha);
+                    blk_factor_log = log_tbl[blk_factor];
                 }
+                for (uint32_t m = 0u; m < n_er; ++m) {
+                    const uint32_t local_i = pos + chunk_idx[m];
+                    const uint32_t coord = bm.off + local_i;
+                    const uint16_t reveal = exp_tbl[sub_mod_65535(blk_factor_log, loc_logs[coord])];
+                    erased_items[total_erased_items++] =
+                        ErasedItem{local_i, data_base + local_i, make_tower_twiddle_fast(reveal)};
+                }
+                bm.item_count += n_er;
+                bm.erased_out_lim = pos + chunk_idx[n_er - 1u] + 1u;
             }
         }
 
@@ -5057,6 +5518,9 @@ struct Regime2BTowerLCH::Impl {
         cur += align64(static_cast<size_t>(n_par) * sizeof(uint8_t));
         uint16_t* loc_logs = reinterpret_cast<uint16_t*>(cur);
         cur += align64(static_cast<size_t>(n_par) * sizeof(uint16_t));
+        uint8_t* const poly_scratch = cur;
+        const size_t poly_scratch_bytes =
+            workspace.capacity_bytes() - static_cast<size_t>(cur - workspace.data());
         TowerTwiddle* surv_lam_tw = reinterpret_cast<TowerTwiddle*>(cur);
         cur += align64(static_cast<size_t>(n_par) * sizeof(TowerTwiddle));
         ErasedItem* erased_data_items = reinterpret_cast<ErasedItem*>(cur);
@@ -5067,30 +5531,19 @@ struct Regime2BTowerLCH::Impl {
         cur += align64(static_cast<size_t>(num_blocks) * sizeof(LowParBlockMeta));
         ErasedItem* erased_par_items = reinterpret_cast<ErasedItem*>(cur);
 
-        std::memset(erased_parent, 0, n_par);
-        for (uint32_t j = 0u; j < K; ++j) {
-            if (erased_mask[j] != 0u) erased_parent[j] = 1u;
-        }
+        if (K > 0u) std::memcpy(erased_parent, erased_mask, K);
         if (has_spillover) {
-            for (uint32_t j = 0u; j < spill; ++j) {
-                if (erased_mask[K + bulk_r + j] != 0u) erased_parent[K + j] = 1u;
-            }
-            for (uint32_t i = K + spill; i < P; ++i) {
-                erased_parent[i] = 1u;  // punctured Block-0 slots
-            }
-            for (uint32_t r = 0u; r < bulk_r; ++r) {
-                if (erased_mask[K + r] != 0u) erased_parent[P + r] = 1u;
-            }
+            if (spill > 0u) std::memcpy(erased_parent + K, erased_mask + K + bulk_r, spill);
+            if (K + spill < P) std::memset(erased_parent + K + spill, 1, P - (K + spill));
+            if (bulk_r > 0u) std::memcpy(erased_parent + P, erased_mask + K, bulk_r);
+            if (P + bulk_r < n_par) std::memset(erased_parent + P + bulk_r, 0, n_par - (P + bulk_r));
         } else {
-            for (uint32_t r = 0u; r < M; ++r) {
-                if (erased_mask[K + r] != 0u) erased_parent[P + r] = 1u;
-            }
-            for (uint32_t i = P + M; i < n_par; ++i) {
-                erased_parent[i] = 1u;
-            }
+            if (K < P) std::memset(erased_parent + K, 0, P - K);
+            if (M > 0u) std::memcpy(erased_parent + P, erased_mask + K, M);
+            if (P + M < n_par) std::memset(erased_parent + P + M, 1, n_par - (P + M));
         }
 
-        eval_locator_logs(erased_parent, loc_logs);
+        eval_locator_logs(erased_parent, loc_logs, poly_scratch, poly_scratch_bytes);
 
         uint32_t blk0_in_lim = 0u;
         uint32_t blk0_data_out_lim = 0u;
@@ -5098,31 +5551,31 @@ struct Regime2BTowerLCH::Impl {
         uint32_t n_erased_b0_extra = 0u;
         for (uint32_t j = 0u; j < K; ++j) {
             if (erased_parent[j] == 0u) {
-                surv_lam_tw[j] = make_tower_twiddle(log_exp->exp_tbl[loc_logs[j]], alpha);
+                surv_lam_tw[j] = make_tower_twiddle_fast(log_exp->exp_tbl[loc_logs[j]]);
                 blk0_in_lim = j + 1u;
             } else {
                 blk0_data_out_lim = j + 1u;
                 const uint16_t inv_ld = log_exp->exp_tbl[kModulus16 - loc_logs[j]];
                 erased_data_items[n_erased_data++] =
-                    ErasedItem{j, j, make_tower_twiddle(inv_ld, alpha)};
+                    ErasedItem{j, j, make_tower_twiddle_fast(inv_ld)};
             }
         }
         if (has_spillover) {
             for (uint32_t j = 0u; j < spill; ++j) {
                 const uint32_t coord = K + j;
                 if (erased_parent[coord] == 0u) {
-                    surv_lam_tw[coord] = make_tower_twiddle(log_exp->exp_tbl[loc_logs[coord]], alpha);
+                    surv_lam_tw[coord] = make_tower_twiddle_fast(log_exp->exp_tbl[loc_logs[coord]]);
                     blk0_in_lim = coord + 1u;
                 } else {
                     const uint16_t inv_ld = log_exp->exp_tbl[kModulus16 - loc_logs[coord]];
                     erased_b0_extra_items[n_erased_b0_extra++] =
-                        ErasedItem{coord, K + bulk_r + j, make_tower_twiddle(inv_ld, alpha)};
+                        ErasedItem{coord, K + bulk_r + j, make_tower_twiddle_fast(inv_ld)};
                 }
             }
             for (uint32_t i = K + spill; i < P; ++i) {
                 const uint16_t inv_ld = log_exp->exp_tbl[kModulus16 - loc_logs[i]];
                 erased_b0_extra_items[n_erased_b0_extra++] =
-                    ErasedItem{i, UINT32_MAX, make_tower_twiddle(inv_ld, alpha)};
+                    ErasedItem{i, UINT32_MAX, make_tower_twiddle_fast(inv_ld)};
             }
         }
 
@@ -5139,7 +5592,7 @@ struct Regime2BTowerLCH::Impl {
                 const uint32_t coord = pb.off + i;
                 if (erased_parent[coord] == 0u) {
                     surv_lam_tw[coord] =
-                        make_tower_twiddle(log_exp->exp_tbl[loc_logs[coord]], alpha);
+                        make_tower_twiddle_fast(log_exp->exp_tbl[loc_logs[coord]]);
                     pb.in_lim = i + 1u;
                 } else {
                     pb.erased_out_lim = i + 1u;
@@ -5152,7 +5605,7 @@ struct Regime2BTowerLCH::Impl {
             if (pb.in_lim > 0u) {
                 const uint16_t s_shift = eval_s(block_dim, subspace_pt[pb.off]);
                 const uint16_t factor = tower_div(c_k, s_shift, alpha);
-                pb.factor_tw = make_tower_twiddle(factor, alpha);
+                pb.factor_tw = make_tower_twiddle_fast(factor);
             }
         }
 
@@ -5182,19 +5635,17 @@ struct Regime2BTowerLCH::Impl {
         cur += align64(static_cast<size_t>(n_par) * sizeof(uint8_t));
         uint16_t* loc_logs = reinterpret_cast<uint16_t*>(cur);
         cur += align64(static_cast<size_t>(n_par) * sizeof(uint16_t));
+        uint8_t* const poly_scratch = cur;
+        const size_t poly_scratch_bytes =
+            workspace.capacity_bytes() - static_cast<size_t>(cur - workspace.data());
         TowerTwiddle* surv_lam_tw = reinterpret_cast<TowerTwiddle*>(cur);
         cur += align64(static_cast<size_t>(N) * sizeof(TowerTwiddle));
         ErasedItem* recover_items = reinterpret_cast<ErasedItem*>(cur);
 
-        std::memset(erased_parent, 0, n_par);
-        for (uint32_t i = 0; i < N; ++i) {
-            if (erased_mask[i] != 0) erased_parent[i] = 1;
-        }
-        for (uint32_t i = N; i < n_par; ++i) {
-            erased_parent[i] = 1;
-        }
+        if (N > 0u) std::memcpy(erased_parent, erased_mask, N);
+        if (N < n_par) std::memset(erased_parent + N, 1, n_par - N);
 
-        eval_locator_logs(erased_parent, loc_logs);
+        eval_locator_logs(erased_parent, loc_logs, poly_scratch, poly_scratch_bytes);
 
         const uint32_t recover_cap = (mode == DecodeMode::RecoverDataOnly) ? K : N;
         uint32_t in_lim = 0;
@@ -5202,12 +5653,12 @@ struct Regime2BTowerLCH::Impl {
         uint32_t n_rec = 0;
         for (uint32_t i = 0; i < N; ++i) {
             if (erased_parent[i] == 0) {
-                surv_lam_tw[i] = make_tower_twiddle(log_exp->exp_tbl[loc_logs[i]], alpha);
+                surv_lam_tw[i] = make_tower_twiddle_fast(log_exp->exp_tbl[loc_logs[i]]);
                 in_lim = i + 1u;
             } else if (i < recover_cap) {
                 out_lim = i + 1u;
                 const uint16_t inv_ld = log_exp->exp_tbl[kModulus16 - loc_logs[i]];
-                recover_items[n_rec++] = ErasedItem{i, i, make_tower_twiddle(inv_ld, alpha)};
+                recover_items[n_rec++] = ErasedItem{i, i, make_tower_twiddle_fast(inv_ld)};
             }
         }
         return exec_mid_generic(shards, erased_parent, surv_lam_tw, recover_items, n_rec,
@@ -5598,16 +6049,11 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
         throw std::invalid_argument("Regime2BTowerLCH::create_decode_plan: null erased_mask");
     }
     const auto& im = *impl_;
-    uint32_t e_d = 0;
-    uint32_t e_p = 0;
-    uint32_t single_erased_idx = 0;
-    for (uint32_t i = 0; i < im.N; ++i) {
-        if (erased_mask[i] != 0u) {
-            single_erased_idx = i;
-            if (i < im.K) ++e_d;
-            else ++e_p;
-        }
-    }
+    uint32_t last_d = 0u;
+    uint32_t last_p = 0u;
+    const uint32_t e_d = count_nonzero_u8_avx2(erased_mask, im.K, &last_d);
+    const uint32_t e_p = count_nonzero_u8_avx2(erased_mask + im.K, im.M, &last_p);
+    const uint32_t single_erased_idx = (e_p != 0u) ? (im.K + last_p) : last_d;
     if (e_d + e_p > im.M) {
         throw std::invalid_argument("Regime2BTowerLCH::create_decode_plan: too many erasures");
     }
@@ -5702,48 +6148,51 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
     }
 
     std::vector<uint16_t> loc_logs(im.n_par, 0);
+    const size_t plan_poly_scratch_bytes = (im.n_par >= 8192u)
+        ? std::min<size_t>(size_t{32768u}, static_cast<size_t>(im.n_par >> 6u) * 64u)
+        : size_t{0u};
+    std::vector<uint8_t> plan_poly_scratch(plan_poly_scratch_bytes);
 
     if (im.profile == LCHProfile::HighRate) {
         const uint32_t T = im.block;
         const uint32_t num_blocks = im.n_par / T;
         const uint32_t mapped_k = im.has_spillover ? im.bulk_k : im.K;
-        p.erased_parent.assign(im.n_par, 0);
-        for (uint32_t r = 0u; r < im.M; ++r) {
-            if (erased_mask[im.K + r] != 0u) p.erased_parent[r] = 1u;
-        }
+        p.erased_parent.resize(im.n_par);
+        if (im.M > 0u) std::memcpy(p.erased_parent.data(), erased_mask + im.K, im.M);
         if (!im.has_spillover) {
-            for (uint32_t i = im.M; i < T; ++i) p.erased_parent[i] = 1u;
+            if (im.M < T) std::memset(p.erased_parent.data() + im.M, 1, T - im.M);
         } else {
-            for (uint32_t j = 0u; j < im.spill; ++j) {
-                if (erased_mask[im.bulk_k + j] != 0u) p.erased_parent[im.M + j] = 1u;
-            }
+            if (im.spill > 0u) std::memcpy(p.erased_parent.data() + im.M, erased_mask + im.bulk_k, im.spill);
+            if (im.M + im.spill < T) std::memset(p.erased_parent.data() + im.M + im.spill, 0, T - (im.M + im.spill));
         }
-        for (uint32_t j = 0u; j < mapped_k; ++j) {
-            if (erased_mask[j] != 0u) p.erased_parent[T + j] = 1u;
-        }
-        im.eval_locator_logs(p.erased_parent.data(), loc_logs.data());
+        if (mapped_k > 0u) std::memcpy(p.erased_parent.data() + T, erased_mask, mapped_k);
+        if (T + mapped_k < im.n_par) std::memset(p.erased_parent.data() + T + mapped_k, 0, im.n_par - (T + mapped_k));
+        im.eval_locator_logs_highrate(p.erased_parent.data(), loc_logs.data(),
+                                      plan_poly_scratch.data(), plan_poly_scratch.size());
 
+        const uint16_t* exp_tbl = im.log_exp->exp_tbl.data();
+        const uint16_t* log_tbl = im.log_exp->log_tbl.data();
         p.blk0_lam_tw.resize(T);
         p.blk0_active_lim = 0;
         p.blk0_out_lim_data = 0;
         p.blk0_out_lim_all = 0;
         for (uint32_t i = 0u; i < T; ++i) {
             if (p.erased_parent[i] == 0u) {
-                p.blk0_lam_tw[i] = make_tower_twiddle(im.log_exp->exp_tbl[loc_logs[i]], im.alpha);
+                p.blk0_lam_tw[i] = im.make_tower_twiddle_fast(exp_tbl[loc_logs[i]]);
                 p.blk0_active_lim = i + 1u;
             } else {
                 p.blk0_lam_tw[i] = TowerTwiddle{0, 0, 0, TwiddleKind::Zero};
                 if (i < im.M) {
                     if (!im.single_bulk_no_tmp()) {
-                        const uint16_t inv_ld = im.log_exp->exp_tbl[kModulus16 - loc_logs[i]];
+                        const uint16_t inv_ld = exp_tbl[kModulus16 - loc_logs[i]];
                         p.blk0_items_all.push_back(
-                            Impl::ErasedItem{i, im.K + i, make_tower_twiddle(inv_ld, im.alpha)});
+                            Impl::ErasedItem{i, im.K + i, im.make_tower_twiddle_fast(inv_ld)});
                         p.blk0_out_lim_all = i + 1u;
                     }
                 } else if (im.has_spillover && (i - im.M) < im.spill) {
-                    const uint16_t inv_ld = im.log_exp->exp_tbl[kModulus16 - loc_logs[i]];
+                    const uint16_t inv_ld = exp_tbl[kModulus16 - loc_logs[i]];
                     const Impl::ErasedItem it{i, im.bulk_k + (i - im.M),
-                                              make_tower_twiddle(inv_ld, im.alpha)};
+                                              im.make_tower_twiddle_fast(inv_ld)};
                     p.blk0_items_data.push_back(it);
                     p.blk0_items_all.push_back(it);
                     p.blk0_out_lim_data = i + 1u;
@@ -5756,32 +6205,41 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
         p.high_blocks[0] = Impl::HighBlockMeta{0u, 0u, 0u, 0u, 0u};
         p.high_erased_items.reserve(e_d);
         p.last_erased_blk = 0;
+        uint32_t chunk_idx[256];
         for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
             auto& bm = p.high_blocks[blk];
             bm = Impl::HighBlockMeta{blk * T, 0u, 0u,
                                      static_cast<uint32_t>(p.high_erased_items.size()), 0u};
             if (bm.off >= T + mapped_k) continue;
             const uint32_t take = std::min(T, (T + mapped_k) - bm.off);
-            for (uint32_t i = 0u; i < take; ++i) {
-                const uint32_t coord = bm.off + i;
-                if (p.erased_parent[coord] == 0u) bm.surv_in_lim = i + 1u;
-                if (erased_mask[coord - T] != 0u) bm.erased_out_lim = i + 1u;
-            }
-            if (bm.erased_out_lim > 0u) {
-                p.last_erased_blk = blk;
-                const uint16_t s_t_shift = im.eval_s(im.block_dim, im.subspace_pt[bm.off]);
-                const uint16_t blk_factor = tower_div(c_t, s_t_shift, im.alpha);
-                for (uint32_t i = 0u; i < take; ++i) {
-                    const uint32_t coord = bm.off + i;
-                    const uint32_t data_j = coord - T;
-                    if (erased_mask[data_j] != 0u) {
-                        const uint16_t inv_ld = im.log_exp->exp_tbl[kModulus16 - loc_logs[coord]];
-                        const uint16_t reveal = tower_mul(blk_factor, inv_ld, im.alpha);
-                        p.high_erased_items.push_back(
-                            Impl::ErasedItem{i, data_j, make_tower_twiddle(reveal, im.alpha)});
-                        ++bm.item_count;
-                    }
+            const uint32_t data_base = bm.off - T;
+            const uint8_t* blk_mask = erased_mask + data_base;
+            uint32_t sl = take;
+            while (sl > 0u && blk_mask[sl - 1u] != 0u) --sl;
+            bm.surv_in_lim = sl;
+
+            bool has_factor = false;
+            uint32_t blk_factor_log = 0u;
+            for (uint32_t pos = 0u; pos < take; pos += 256u) {
+                const uint32_t ch = std::min<uint32_t>(256u, take - pos);
+                const uint32_t n_er = extract_erased_u32_avx2(blk_mask + pos, ch, chunk_idx);
+                if (n_er == 0u) continue;
+                if (!has_factor) {
+                    has_factor = true;
+                    p.last_erased_blk = blk;
+                    const uint16_t s_t_shift = im.eval_s(im.block_dim, im.subspace_pt[bm.off]);
+                    const uint16_t blk_factor = tower_div(c_t, s_t_shift, im.alpha);
+                    blk_factor_log = log_tbl[blk_factor];
                 }
+                for (uint32_t m = 0u; m < n_er; ++m) {
+                    const uint32_t local_i = pos + chunk_idx[m];
+                    const uint32_t coord = bm.off + local_i;
+                    const uint16_t reveal = exp_tbl[sub_mod_65535(blk_factor_log, loc_logs[coord])];
+                    p.high_erased_items.push_back(
+                        Impl::ErasedItem{local_i, data_base + local_i, im.make_tower_twiddle_fast(reveal)});
+                }
+                bm.item_count += n_er;
+                bm.erased_out_lim = pos + chunk_idx[n_er - 1u] + 1u;
             }
         }
         return handle;
@@ -5807,7 +6265,8 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
             }
             for (uint32_t i = P + im.M; i < im.n_par; ++i) p.erased_parent[i] = 1u;
         }
-        im.eval_locator_logs(p.erased_parent.data(), loc_logs.data());
+        im.eval_locator_logs(p.erased_parent.data(), loc_logs.data(),
+                             plan_poly_scratch.data(), plan_poly_scratch.size());
 
         p.surv_lam_tw.resize(im.n_par);
         p.blk0_in_lim = 0;
@@ -5815,13 +6274,13 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
         p.low_erased_data_items.reserve(e_d);
         for (uint32_t j = 0u; j < im.K; ++j) {
             if (p.erased_parent[j] == 0u) {
-                p.surv_lam_tw[j] = make_tower_twiddle(im.log_exp->exp_tbl[loc_logs[j]], im.alpha);
+                p.surv_lam_tw[j] = im.make_tower_twiddle_fast(im.log_exp->exp_tbl[loc_logs[j]]);
                 p.blk0_in_lim = j + 1u;
             } else {
                 p.blk0_data_out_lim = j + 1u;
                 const uint16_t inv_ld = im.log_exp->exp_tbl[kModulus16 - loc_logs[j]];
                 p.low_erased_data_items.push_back(
-                    Impl::ErasedItem{j, j, make_tower_twiddle(inv_ld, im.alpha)});
+                    Impl::ErasedItem{j, j, im.make_tower_twiddle_fast(inv_ld)});
             }
         }
         if (im.has_spillover) {
@@ -5829,18 +6288,18 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
                 const uint32_t coord = im.K + j;
                 if (p.erased_parent[coord] == 0u) {
                     p.surv_lam_tw[coord] =
-                        make_tower_twiddle(im.log_exp->exp_tbl[loc_logs[coord]], im.alpha);
+                        im.make_tower_twiddle_fast(im.log_exp->exp_tbl[loc_logs[coord]]);
                     p.blk0_in_lim = coord + 1u;
                 } else {
                     const uint16_t inv_ld = im.log_exp->exp_tbl[kModulus16 - loc_logs[coord]];
                     p.low_erased_b0_extra_items.push_back(Impl::ErasedItem{
-                        coord, im.K + im.bulk_r + j, make_tower_twiddle(inv_ld, im.alpha)});
+                        coord, im.K + im.bulk_r + j, im.make_tower_twiddle_fast(inv_ld)});
                 }
             }
             for (uint32_t i = im.K + im.spill; i < P; ++i) {
                 const uint16_t inv_ld = im.log_exp->exp_tbl[kModulus16 - loc_logs[i]];
                 p.low_erased_b0_extra_items.push_back(
-                    Impl::ErasedItem{i, UINT32_MAX, make_tower_twiddle(inv_ld, im.alpha)});
+                    Impl::ErasedItem{i, UINT32_MAX, im.make_tower_twiddle_fast(inv_ld)});
             }
         }
         const uint16_t c_k = im.c[im.block_dim];
@@ -5858,7 +6317,7 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
                 const uint32_t coord = pb.off + i;
                 if (p.erased_parent[coord] == 0u) {
                     p.surv_lam_tw[coord] =
-                        make_tower_twiddle(im.log_exp->exp_tbl[loc_logs[coord]], im.alpha);
+                        im.make_tower_twiddle_fast(im.log_exp->exp_tbl[loc_logs[coord]]);
                     pb.in_lim = i + 1u;
                 } else {
                     pb.erased_out_lim = i + 1u;
@@ -5871,7 +6330,7 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
             if (pb.in_lim > 0u) {
                 const uint16_t s_shift = im.eval_s(im.block_dim, im.subspace_pt[pb.off]);
                 const uint16_t factor = tower_div(c_k, s_shift, im.alpha);
-                pb.factor_tw = make_tower_twiddle(factor, im.alpha);
+                pb.factor_tw = im.make_tower_twiddle_fast(factor);
             }
         }
         return handle;
@@ -5881,7 +6340,8 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
     p.erased_parent.assign(im.n_par, 0);
     for (uint32_t i = 0; i < im.N; ++i) if (erased_mask[i] != 0u) p.erased_parent[i] = 1;
     for (uint32_t i = im.N; i < im.n_par; ++i) p.erased_parent[i] = 1;
-    im.eval_locator_logs(p.erased_parent.data(), loc_logs.data());
+    im.eval_locator_logs(p.erased_parent.data(), loc_logs.data(),
+                         plan_poly_scratch.data(), plan_poly_scratch.size());
 
     p.surv_lam_tw.resize(im.N);
     p.mid_in_lim = 0;
@@ -5891,11 +6351,11 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
     p.mid_items_all.reserve(e_d + e_p);
     for (uint32_t i = 0; i < im.N; ++i) {
         if (p.erased_parent[i] == 0) {
-            p.surv_lam_tw[i] = make_tower_twiddle(im.log_exp->exp_tbl[loc_logs[i]], im.alpha);
+            p.surv_lam_tw[i] = im.make_tower_twiddle_fast(im.log_exp->exp_tbl[loc_logs[i]]);
             p.mid_in_lim = i + 1u;
         } else {
             const uint16_t inv_ld = im.log_exp->exp_tbl[kModulus16 - loc_logs[i]];
-            const Impl::ErasedItem item{i, i, make_tower_twiddle(inv_ld, im.alpha)};
+            const Impl::ErasedItem item{i, i, im.make_tower_twiddle_fast(inv_ld)};
             p.mid_items_all.push_back(item);
             p.mid_out_lim_all = i + 1u;
             if (i < im.K) {

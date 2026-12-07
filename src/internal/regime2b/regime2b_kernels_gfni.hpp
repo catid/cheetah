@@ -44,10 +44,68 @@ inline DecoupledF4Prepared prepare_decoupled_f4(uint16_t mu0,
     return p;
 }
 
+// Power-of-two n (or 0 no-op); outputs strictly canonical in [0, 65534].
 void fwht_mod_65535_avx2(uint16_t* data, uint32_t n) noexcept;
+// Power-of-two n (or 0 no-op); normalizes arbitrary nonzero u8 mask bytes to 1.
+void fwht_mod_65535_from_u8_avx2(const uint8_t* __restrict erased,
+                                 uint16_t* __restrict dst,
+                                 uint32_t n) noexcept;
+// Arbitrary n; exact pointwise product mod 65535, outputs canonical in [0, 65534].
 void mul_mod_65535_array_avx2(uint16_t* __restrict dst,
                               const uint16_t* __restrict rhs,
                               uint32_t n) noexcept;
+// Arbitrary out_len; subspace_log must cover XOR domain of [0..out_len-1] with erasures.
+void add_subspace_log_xor_avx2(uint16_t* __restrict dst,
+                               const uint16_t* __restrict subspace_log,
+                               uint32_t out_len,
+                               const uint32_t* __restrict erasures,
+                               uint32_t num_e,
+                               bool init_zero) noexcept;
+// Arbitrary base_offset and out_len; subspace_log must cover XOR domain with pos_e/neg_e.
+void add_subspace_log_signed_xor_avx2(uint16_t* __restrict dst,
+                                      const uint16_t* __restrict subspace_log,
+                                      uint32_t base_offset,
+                                      uint32_t out_len,
+                                      const uint32_t* __restrict pos_e,
+                                      uint32_t num_pos,
+                                      const uint32_t* __restrict neg_e,
+                                      uint32_t num_neg,
+                                      bool init_zero) noexcept;
+// Arbitrary coset_size; outputs strictly canonical in [0, 65534].
+void splat_coset_consts_avx2(uint16_t* __restrict dst,
+                             const uint16_t* __restrict coset_const,
+                             uint32_t num_cosets,
+                             uint32_t coset_size,
+                             bool add_to_dst) noexcept;
+// n_par must be a multiple of 32 (>= 32); coset_counts has length n_par / 32.
+uint32_t scan_erased_cosets32_avx2(const uint8_t* __restrict erased,
+                                   uint32_t n_par,
+                                   uint8_t* __restrict coset_counts) noexcept;
+uint32_t count_nonzero_u8_avx2(const uint8_t* __restrict mask,
+                               uint32_t len,
+                               uint32_t* __restrict out_last_idx) noexcept;
+uint32_t extract_erased_u32_avx2(const uint8_t* __restrict mask,
+                                 uint32_t len,
+                                 uint32_t* __restrict out_idx) noexcept;
+void lch_eval_cosets32_gfni(const uint16_t* __restrict poly,
+                            uint32_t tau,
+                            const uint32_t* __restrict coset_ids,
+                            uint32_t num_cosets,
+                            const uint16_t* const* __restrict stage_tw_raw,
+                            const uint16_t* __restrict sbar_gamma,
+                            const uint16_t* __restrict lead_s_vals,
+                            uint16_t subfield_stage_mask,
+                            uint8_t alpha,
+                            uint8_t* __restrict wc_buf64,
+                            uint8_t* __restrict out_lo,
+                            uint8_t* __restrict out_hi) noexcept;
+// coset_size must be a multiple of 8; num_cosets <= 32.
+void transpose_cosets32_to_u16_avx2(const uint8_t* __restrict in_lo,
+                                    const uint8_t* __restrict in_hi,
+                                    uint32_t coset_size,
+                                    uint32_t num_cosets,
+                                    const uint32_t* __restrict coset_ids,
+                                    uint16_t* __restrict dst_vals) noexcept;
 
 void copy_mem_avx2(uint8_t* __restrict dst,
                    const uint8_t* __restrict src,
