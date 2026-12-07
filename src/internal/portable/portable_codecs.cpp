@@ -1083,13 +1083,13 @@ public:
                         const TowerTwiddle* row = parity_tw_.data() + static_cast<size_t>(pidx) * cfg_.K;
                         uint8_t* dst = planar_ ? (shards[cfg_.K + pidx] + pos) : dst_tmp;
                         for (uint32_t j = 0; j < cfg_.K; ++j) {
-                            const uint8_t* s = shards[j] + pos;
+                            const uint8_t* src_p = shards[j] + pos;
                             if (!planar_) {
-                                kt_->deinterleave_64B(src_tmp, s, slen);
-                                s = src_tmp;
+                                kt_->deinterleave_64B(src_tmp, src_p, slen);
+                                src_p = src_tmp;
                             }
-                            if (j == 0u) kt_->tower_scale_planar(dst, s, row[0], slen);
-                            else kt_->tower_scale_xor_planar(dst, s, row[j], slen);
+                            if (j == 0u) kt_->tower_scale_planar(dst, src_p, row[0], slen);
+                            else kt_->tower_scale_xor_planar(dst, src_p, row[j], slen);
                         }
                         if (!planar_) kt_->interleave_64B(shards[cfg_.K + pidx] + pos, dst_tmp, slen);
                     }

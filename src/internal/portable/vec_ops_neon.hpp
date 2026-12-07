@@ -1967,33 +1967,29 @@ struct NeonOps {
         const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         const NeonTbl tbl_alpha = neon_load_tbl(kSplitNibbleTbl.lo[alpha], kSplitNibbleTbl.hi[alpha]);
-        const uint8_t b0_c = static_cast<uint8_t>(beta & 0xFFu);
-        const uint8_t b1_c = static_cast<uint8_t>(beta >> 8u);
-        const NeonTbl tb0 = neon_load_tbl(kSplitNibbleTbl.lo[b0_c], kSplitNibbleTbl.hi[b0_c]);
-        const uint8_t bk1 = neon_s_gf8_mul(alpha, b1_c);
-        const NeonTbl tb1 = neon_load_tbl(kSplitNibbleTbl.lo[bk1], kSplitNibbleTbl.hi[bk1]);
-        const uint8_t bk2 = static_cast<uint8_t>(b0_c ^ b1_c);
-        const NeonTbl tb2 = neon_load_tbl(kSplitNibbleTbl.lo[bk2], kSplitNibbleTbl.hi[bk2]);
+        const uint8x16_t vb0 = vdupq_n_u8(static_cast<uint8_t>(beta & 0xFFu));
+        const uint8x16_t vb1 = vdupq_n_u8(static_cast<uint8_t>(beta >> 8u));
         const auto* pa = reinterpret_cast<const uint8_t*>(a);
         const auto* pb = reinterpret_cast<const uint8_t*>(b);
         auto* pd = reinterpret_cast<uint8_t*>(dst);
         size_t i = 0u;
 #if !defined(__AARCH64EB__)
         for (; i + 16u <= count; i += 16u) {
-            const uint8x16x4_t va = vld4q_u8(pa + 4u * i);
-            const uint8x16x4_t vb = vld4q_u8(pb + 4u * i);
-            uint8x16_t p0_0, p0_1, p1_0, p1_1, p2_0, p2_1;
+            uint8x16x4_t va = vld4q_u8(pa + 4u * i);
+            uint8x16x4_t vb = vld4q_u8(pb + 4u * i);
+            uint8x16_t p0_0, p0_1, p1_0, p1_1, p2_0, p2_1, bp1_lo, bp1_hi;
             neon_pmull_gf16_mul_pair(va.val[0], va.val[1], vb.val[0], vb.val[1],
                                      p0_0, p0_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
+            va.val[0] = veorq_u8(va.val[0], va.val[2]);
+            va.val[1] = veorq_u8(va.val[1], va.val[3]);
+            vb.val[0] = veorq_u8(vb.val[0], vb.val[2]);
+            vb.val[1] = veorq_u8(vb.val[1], vb.val[3]);
+            neon_pmull_gf16_mul_pair(va.val[0], va.val[1], vb.val[0], vb.val[1],
+                                     p2_0, p2_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
             neon_pmull_gf16_mul_pair(va.val[2], va.val[3], vb.val[2], vb.val[3],
                                      p1_0, p1_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
-            neon_pmull_gf16_mul_pair(veorq_u8(va.val[0], va.val[2]), veorq_u8(va.val[1], va.val[3]),
-                                     veorq_u8(vb.val[0], vb.val[2]), veorq_u8(vb.val[1], vb.val[3]),
-                                     p2_0, p2_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
-            // Multiply (p1_0, p1_1) by constant beta = (b0_c, b1_c):
-            const uint8x16_t bp0 = neon_gf_mul_vec(p1_0, tb0, mask_0f);
-            const uint8x16_t bp1_lo = neon_gf_mul_xor_vec(bp0, p1_1, tb1, mask_0f);
-            const uint8x16_t bp1_hi = neon_gf_mul_xor_vec(bp0, veorq_u8(p1_0, p1_1), tb2, mask_0f);
+            neon_pmull_gf16_mul_pair(p1_0, p1_1, vb0, vb1,
+                                     bp1_lo, bp1_hi, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
             uint8x16x4_t out;
             out.val[0] = veorq_u8(p0_0, bp1_lo);
             out.val[1] = veorq_u8(p0_1, bp1_hi);
@@ -2003,7 +1999,7 @@ struct NeonOps {
         }
 #else
         (void)red_lo_tbl; (void)red_hi_tbl; (void)mask_0f; (void)tbl_alpha;
-        (void)tb0; (void)tb1; (void)tb2; (void)pa; (void)pb; (void)pd;
+        (void)vb0; (void)vb1; (void)pa; (void)pb; (void)pd;
 #endif
         for (; i < count; ++i) {
             const uint16_t a0 = static_cast<uint16_t>(a[i] & 0xFFFFu);

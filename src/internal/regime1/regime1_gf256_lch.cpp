@@ -3628,18 +3628,18 @@ struct Regime1GF256LCH::Impl {
                 const size_t slen = std::min(eff_strip, len - sub);
                 for (uint32_t sb = 0u; sb < s_pos; sb += 8u) {
                     const uint32_t bcnt = std::min<uint32_t>(8u, s_pos - sb);
-                    for (uint32_t b = 0u; b < bcnt; ++b) {
-                        bsrcs[b] = shards[surv_slots[sb + b]];
+                    for (uint32_t bi = 0u; bi < bcnt; ++bi) {
+                        bsrcs[bi] = shards[surv_slots[sb + bi]];
                     }
                     const bool first = (sb == 0u);
                     const bool last = (sb + bcnt == s_pos);
                     for (uint32_t g = 0u; g < e_d; g += 4u) {
                         const uint32_t g_end = std::min<uint32_t>(e_d, g + 4u);
                         const uint32_t gn = g_end - g;
-                        for (uint32_t b = 0u; b < bcnt; ++b) {
-                            const uint32_t cs = coord_of_shard(surv_slots[sb + b]);
-                            compute_bary_group_coeffs(cs, surv_log_D[sb + b], c_erased, log_N, g,
-                                                      g_end, bcoeffs + b * 4u);
+                        for (uint32_t bi = 0u; bi < bcnt; ++bi) {
+                            const uint32_t cs = coord_of_shard(surv_slots[sb + bi]);
+                            compute_bary_group_coeffs(cs, surv_log_D[sb + bi], c_erased, log_N, g,
+                                                      g_end, bcoeffs + bi * 4u);
                         }
                         dispatch_bary_group_gf8(dsts + g, gn, bsrcs, bcoeffs, bcnt, off + sub, slen,
                                                 first, last && eff_nt);
