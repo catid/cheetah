@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Comprehensive end-to-end & hostile-input test suite for the `cheetah` CLI."""
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def run(cmd, *, timeout=60, cwd=None):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("Usage: cheetah_cli_test.py <path-to-cheetah-binary>")
+    exe = os.path.abspath(sys.argv[1])
+    assert os.path.isfile(exe), f"CLI binary not found: {exe}"
+
+    # 1. --version, --help, info (--json)
+    r = run([exe, "--version"])
+    assert r.returncode == 0 and r.stdout.startswith("cheetah 1.1.0 "), r.stdout + r.stderr
+
+    r = run([exe, "--help"])
+    assert r.returncode == 0 and "selftest" in r.stdout
+
+    r = run([exe, "info", "--json"])
+    assert r.returncode == 0, r.stderr
+    info = json.loads(r.stdout)
+    assert info["version"] == "1.1.0" and info["has_shard_ec"] is True
+    assert "SCALAR" in info["supported_isas"]
+
+    r = run([exe, "info", "-k", "10", "-r", "4", "-s", "4096", "--json"])
+    assert r.returncode == 0, r.stderr
+    pinfo = json.loads(r.stdout)["plan"]
+    assert pinfo["resolved_engine"] == "DIRECT"
+    assert pinfo["verify_supported"] is True and pinfo["verify_workspace_bytes"] == 0
+    assert pinfo["correct_supported"] is True and pinfo["max_unknown_errors"] == 2
+
+    # DIRECT GF16 zero-workspace verify support (native 260+20 and portable/scalar 2000+4)
+    for extra_args in (
+        ["-k", "260", "-r", "20", "-s", "1024", "--engine", "direct"],
+        ["-k", "2000", "-r", "4", "-s", "1024", "--engine", "direct", "--isa", "scalar"],
+    ):
+        r = run([exe, "info"] + extra_args + ["--json"])
+        assert r.returncode == 0, r.stderr
+        pi = json.loads(r.stdout)["plan"]
+        assert pi["resolved_engine"] == "DIRECT", pi
+        assert pi["verify_supported"] is True and pi["verify_workspace_bytes"] == 0, pi
+
+    # 2. selftest (verifies DIRECT GF16 260+20, GF256_LCH, TOWER_LCH16, FAFFT 3A/3B/4B + Shard-EC!)
+    r = run([exe, "selftest", "--json"], timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    st = json.loads(r.stdout)
+    assert st["status"] == "pass"
+    names = {c["name"] for c in st["checks"]}
+    assert "DIRECT_GF16_260+20" in names and "FAFFT_4B_2000+512" in names
+
+    # 3. bench (human, --json, --csv, strict error bounds, --max-mem-mb cap)
+    r = run([exe, "bench", "-k", "10", "-r", "4", "-s", "4096", "--iters", "3", "--warmup", "1", "--json"])
+    assert r.returncode == 0, r.stderr
+    bjson = json.loads(r.stdout)
+    ops = {row["op"] for row in bjson["results"]}
+    assert {"encode", "decode", "verify", "correct_clean", "locate", "correct"}.issubset(ops)
+
+    r = run([exe, "bench", "-k", "10", "-r", "4", "-s", "4096", "--iters", "2", "--warmup", "0", "--csv"])
+    assert r.returncode == 0 and "median_ms" in r.stdout
+
+    # Strict validation: reject out-of-radius -e, invalid --erasures, invalid ints, tiny --max-mem-mb
+    for bad in [
+        ["bench", "-k", "0", "-r", "1"],
+        ["bench", "-k", "-1", "-r", "1"],
+        ["bench", "-k", "10abc", "-r", "1"],
+        ["bench", "-k", "10", "-r", "4", "-s", "63"],
+        ["bench", "-k", "10", "-r", "4", "-s", "0"],
+        ["bench", "-k", "10", "-r", "4", "-e", "3"],  # 2*3 = 6 > 4
+        ["bench", "-k", "10", "-r", "4", "--mode", "decode", "--erasures", "0"],
+        ["bench", "-k", "10", "-r", "4", "--mode", "decode", "--erasures", "5"],
+        ["bench", "-k", "4", "-r", "10", "--mode", "all", "--erasures", "6"],
+        ["bench", "-k", "10", "-r", "4", "--mode", "all", "--erasures", "0"],
+        ["bench", "-k", "10", "-r", "0", "--mode", "all", "--erasures", "1"],
+        ["bench", "-k", "10", "-r", "0", "--mode", "all", "-e", "1"],
+        ["bench", "-k", "100", "-r", "50", "-s", "65536", "--max-mem-mb", "1"],
+        ["bench", "-k", "1024", "-r", "1024", "-s", "64", "--engine", "direct", "--isa", "scalar", "--max-mem-mb", "3"],
+        ["bench", "-k", "16300", "-r", "0", "-s", "64", "--max-mem-mb", "1"],
+    ]:
+        r = run([exe] + bad)
+        assert r.returncode == 1, f"Expected rc=1 for {bad}, got {r.returncode}: {r.stdout}"
+
+    with tempfile.TemporaryDirectory(prefix="cheetah_cli_test_") as td:
+        # 4. 0-byte file round-trip + R=0 stripe verify
+        empty_in = os.path.join(td, "empty.bin")
+        open(empty_in, "wb").close()
+        empty_stripe = os.path.join(td, "empty_stripe")
+        r = run([exe, "encode", "-k", "4", "-r", "2", empty_in, "-o", empty_stripe])
+        assert r.returncode == 0, r.stderr
+        assert run([exe, "verify", empty_stripe]).returncode == 0
+        os.remove(os.path.join(empty_stripe, "data_000000.bin"))
+        empty_out = os.path.join(td, "empty_out.bin")
+        assert run([exe, "decode", empty_stripe, "-o", empty_out]).returncode == 0
+        assert os.path.getsize(empty_out) == 0
+
+        r0_stripe = os.path.join(td, "r0_stripe")
+        assert run([exe, "encode", "-k", "4", "-r", "0", empty_in, "-o", r0_stripe]).returncode == 0
+        assert run([exe, "verify", r0_stripe, "--json"]).returncode == 0
+
+        # 5. Real file round-trip: encode -> verify -> corrupt -> locate -> correct -> decode
+        sample = os.path.join(td, "sample.bin")
+        payload = bytes((i * 173 + 29) & 0xFF for i in range(50001))
+        with open(sample, "wb") as f:
+            f.write(payload)
+
+        stripe = os.path.join(td, "stripe")
+        r = run([exe, "encode", "-k", "10", "-r", "4", sample, "-o", stripe, "--json"])
+        assert r.returncode == 0, r.stderr
+        enc_j = json.loads(r.stdout)
+        assert enc_j["original_file_bytes"] == len(payload)
+
+        # Dirty out_dir guard + atomic no-clobber: re-encode without --force MUST fail; with --force cleans stale shards!
+        r = run([exe, "encode", "-k", "4", "-r", "2", empty_in, "-o", stripe])
+        assert r.returncode == 1
+        assert os.path.isfile(os.path.join(stripe, "data_000009.bin"))  # untouched!
+
+        # Nested newly created directory (tests recursive parent-dir fsync on creation)
+        nested_dir = os.path.join(td, "nested_a", "nested_b")
+        assert run([exe, "encode", "-k", "2", "-r", "1", empty_in, "-o", nested_dir]).returncode == 0
+        assert run([exe, "verify", nested_dir]).returncode == 0
+        # Existing non-empty directory with single stale shard refuses no-clobber without --force
+        r = run([exe, "encode", "-k", "2", "-r", "1", sample, "-o", nested_dir])
+        assert r.returncode == 1
+        # Forced retry after manifest already removed (durability barrier path)
+        os.remove(os.path.join(nested_dir, "cheetah_stripe.json"))
+        assert run([exe, "encode", "-k", "2", "-r", "1", "--force", sample, "-o", nested_dir]).returncode == 0
+        assert run([exe, "verify", nested_dir]).returncode == 0
+        # POSIX symlink + `..` output directory creation resolves real parent for sync
+        if os.name == "posix":
+            vault_sub = os.path.join(td, "vault", "sub")
+            work_dir = os.path.join(td, "work")
+            os.makedirs(vault_sub)
+            os.makedirs(work_dir)
+            os.symlink(vault_sub, os.path.join(work_dir, "alias"))
+            sym_out = os.path.join(work_dir, "alias", "..", "sym_stripe")
+            assert run([exe, "encode", "-k", "2", "-r", "1", empty_in, "-o", sym_out]).returncode == 0
+            assert os.path.isfile(os.path.join(td, "vault", "sym_stripe", "cheetah_stripe.json"))
+            assert run([exe, "verify", os.path.join(td, "vault", "sym_stripe")]).returncode == 0
+
+        dirty_test = os.path.join(td, "dirty_force")
+        assert run([exe, "encode", "-k", "6", "-r", "3", sample, "-o", dirty_test]).returncode == 0
+        assert os.path.isfile(os.path.join(dirty_test, "data_000005.bin"))
+        assert run([exe, "encode", "-k", "4", "-r", "2", "--force", empty_in, "-o", dirty_test]).returncode == 0
+        assert not os.path.exists(os.path.join(dirty_test, "data_000005.bin"))
+        assert not os.path.exists(os.path.join(dirty_test, "parity_000002.bin"))
+        assert run([exe, "verify", dirty_test]).returncode == 0
+
+        # Self-destructive -o inside stripe_dir MUST be rejected (including relative missing basename in cwd=stripe_dir)!
+        r = run([exe, "decode", stripe, "-o", os.path.join(stripe, "cheetah_stripe.json")])
+        assert r.returncode == 1
+        r = run([exe, "correct", stripe, "-o", os.path.join(stripe, "data_000000.bin")])
+        assert r.returncode == 1
+        cwd_stripe = os.path.join(td, "cwd_collision")
+        assert run([exe, "encode", "-k", "4", "-r", "2", sample, "-o", cwd_stripe]).returncode == 0
+        os.remove(os.path.join(cwd_stripe, "data_000000.bin"))
+        r = run([exe, "decode", ".", "-o", "data_000000.bin"], cwd=cwd_stripe)
+        assert r.returncode == 1 and not os.path.exists(os.path.join(cwd_stripe, "data_000000.bin"))
+        r = run([exe, "correct", ".", "-o", "data_000000.bin"], cwd=cwd_stripe)
+        assert r.returncode == 1
+
+        # 6. Codeword-collision integrity check:
+        #    Encode 4+1 RAID-5, flip bit 0 of BOTH data_000000 and parity_000000 -> valid RS codeword,
+        #    invalid payload FNV-1a64! verify MUST exit 2 (NOT 0), locate MUST exit 3 (NOT 0)!
+        r5_stripe = os.path.join(td, "r5_collision")
+        assert run([exe, "encode", "-k", "4", "-r", "1", sample, "-o", r5_stripe]).returncode == 0
+        for fname in ("data_000000.bin", "parity_000000.bin"):
+            p = os.path.join(r5_stripe, fname)
+            b = bytearray(open(p, "rb").read())
+            b[0] ^= 0x01
+            open(p, "wb").write(b)
+        r = run([exe, "verify", r5_stripe, "--json"])
+        assert r.returncode == 2 and json.loads(r.stdout)["status"] == "corrupted", r.stdout
+        r = run([exe, "locate", r5_stripe, "--json"])
+        assert r.returncode == 3 and json.loads(r.stdout)["status"] == "uncorrectable", r.stdout
+        r = run([exe, "correct", r5_stripe, "--json"])
+        assert r.returncode == 3 and json.loads(r.stdout)["mutated_files"] == 0, r.stdout
+        r = run([exe, "decode", r5_stripe, "-o", os.path.join(td, "bad_r5.bin"), "--json"])
+        assert r.returncode == 3 and json.loads(r.stdout)["status"] == "uncorrectable", r.stdout
+        assert not os.path.exists(os.path.join(td, "bad_r5.bin"))
+
+        # 6b. RAID-5 missing parity + corrupted data -> locate MUST exit 3 (uncorrectable), NEVER 2 (located)!
+        os.remove(os.path.join(r5_stripe, "parity_000000.bin"))
+        r = run([exe, "locate", r5_stripe, "--json"])
+        assert r.returncode == 3 and json.loads(r.stdout)["status"] == "uncorrectable", r.stdout
+
+        # 7. Non-zero tail padding check: flip last padding byte in BOTH data_000003 and parity_000000
+        r5_pad = os.path.join(td, "r5_pad")
+        assert run([exe, "encode", "-k", "4", "-r", "1", sample, "-o", r5_pad]).returncode == 0
+        for fname in ("data_000003.bin", "parity_000000.bin"):
+            p = os.path.join(r5_pad, fname)
+            b = bytearray(open(p, "rb").read())
+            b[-1] ^= 0x80
+            open(p, "wb").write(b)
+        r = run([exe, "verify", r5_pad, "--json"])
+        assert r.returncode == 2 and json.loads(r.stdout)["tail_nonzero"] is True, r.stdout
+
+        # 8. --data-only honest reporting when only parity is damaged (0 files written)
+        stripe_p_only = os.path.join(td, "stripe_p_only")
+        assert run([exe, "encode", "-k", "10", "-r", "4", sample, "-o", stripe_p_only]).returncode == 0
+        p0 = os.path.join(stripe_p_only, "parity_000000.bin")
+        b = bytearray(open(p0, "rb").read())
+        b[0] ^= 0xFF
+        open(p0, "wb").write(b)
+        r = run([exe, "correct", "--data-only", stripe_p_only, "--json"])
+        assert r.returncode == 0, r.stderr
+        cj = json.loads(r.stdout)
+        assert cj["shards_written"] == 0 and cj["status"] == "data_clean_parity_unmodified", cj
+
+        # 8b. --data-only with BOTH data & parity damaged -> honest "healed_data_only" status!
+        d0 = os.path.join(stripe_p_only, "data_000000.bin")
+        bd0 = bytearray(open(d0, "rb").read())
+        bd0[0] ^= 0x55
+        open(d0, "wb").write(bd0)
+        r = run([exe, "correct", "--data-only", stripe_p_only, "--json"])
+        assert r.returncode == 0, r.stderr
+        cj2 = json.loads(r.stdout)
+        assert cj2["shards_written"] == 1 and cj2["status"] == "healed_data_only", cj2
+
+        # 9. Beyond-radius atomicity (e=3 > floor(4/2)=2): exit 3, 0 bytes mutated
+        stripe_over = os.path.join(td, "stripe_over")
+        assert run([exe, "encode", "-k", "10", "-r", "4", sample, "-o", stripe_over]).returncode == 0
+        for idx in ("000000", "000001", "000002"):
+            p = os.path.join(stripe_over, f"data_{idx}.bin")
+            b = bytearray(open(p, "rb").read())
+            b[7] ^= 0xAA
+            open(p, "wb").write(b)
+        before_hashes = {
+            fn: sha256_file(os.path.join(stripe_over, fn))
+            for fn in sorted(os.listdir(stripe_over))
+        }
+        r = run([exe, "correct", stripe_over, "--json"])
+        assert r.returncode == 3 and json.loads(r.stdout)["mutated_files"] == 0
+        after_hashes = {
+            fn: sha256_file(os.path.join(stripe_over, fn))
+            for fn in sorted(os.listdir(stripe_over))
+        }
+        assert before_hashes == after_hashes
+
+        # 10. Real self-healing (e=1, s=2) + POSIX 0600 mode preservation + decode (4 missing) + exit 3 (5 missing)
+        d2 = os.path.join(stripe, "data_000002.bin")
+        if os.name == "posix":
+            os.chmod(d2, 0o600)
+        b = bytearray(open(d2, "rb").read())
+        b[0] ^= 0xFF
+        b[-1] ^= 0x01
+        open(d2, "wb").write(b)
+        assert run([exe, "verify", stripe]).returncode == 2
+        os.remove(os.path.join(stripe, "data_000005.bin"))
+        os.remove(os.path.join(stripe, "parity_000001.bin"))
+        r = run([exe, "locate", stripe, "--json"])
+        assert r.returncode == 2
+        lj = json.loads(r.stdout)
+        assert lj["corrupted_indices"] == [2] and lj["missing_indices"] == [5, 11]
+
+        healed = os.path.join(td, "healed.bin")
+        r = run([exe, "correct", stripe, "-o", healed, "--json"])
+        assert r.returncode == 0, r.stderr
+        assert open(healed, "rb").read() == payload
+        if os.name == "posix":
+            assert stat.S_IMODE(os.stat(d2).st_mode) == 0o600
+        assert run([exe, "verify", stripe]).returncode == 0
+
+        for idx in ("000000", "000001", "000002", "000003"):
+            os.remove(os.path.join(stripe, f"data_{idx}.bin"))
+        decoded = os.path.join(td, "decoded.bin")
+        assert run([exe, "decode", stripe, "-o", decoded]).returncode == 0
+        assert open(decoded, "rb").read() == payload
+
+        # 5 missing > R=4 -> decode exits 3!
+        os.remove(os.path.join(stripe, "data_000004.bin"))
+        r = run([exe, "decode", stripe, "-o", os.path.join(td, "fail_dec.bin"), "--json"])
+        assert r.returncode == 3 and json.loads(r.stdout)["result"] == "CHEETAH_NEED_MORE_DATA"
+
+        # 11. POSIX-specific checks: FIFO non-blocking rejection, symlink rejection, -- leading-dash path, /dev/full stdout check
+        if os.name == "posix":
+            fifo = os.path.join(td, "evil.fifo")
+            os.mkfifo(fifo)
+            r = run([exe, "encode", "-k", "4", "-r", "2", fifo, "-o", os.path.join(td, "fifo_out")], timeout=5)
+            assert r.returncode == 1
+
+            # Leading-dash input file via `--`
+            dash_file = os.path.join(td, "-weird.bin")
+            open(dash_file, "wb").write(b"hello-cheetah")
+            dash_out = os.path.join(td, "dash_stripe")
+            r = run([exe, "encode", "-k", "2", "-r", "1", "-o", dash_out, "--", dash_file])
+            assert r.returncode == 0, r.stderr
+            assert run([exe, "verify", dash_out]).returncode == 0
+
+            # /dev/full stdout write failure MUST exit non-zero!
+            if os.path.exists("/dev/full"):
+                with open("/dev/full", "wb") as df:
+                    pr = subprocess.run([exe, "info", "--json"], stdout=df, stderr=subprocess.PIPE)
+                    assert pr.returncode != 0, "Expected non-zero exit on /dev/full stdout failure!"
+
+            # Zero-reported-size procfs file MUST be rejected by tail EOF check (never silent empty stripe!)
+            if os.path.exists("/proc/cpuinfo"):
+                r = run([exe, "encode", "-k", "2", "-r", "1", "/proc/cpuinfo", "-o", os.path.join(td, "proc_out")])
+                assert r.returncode == 1, f"Expected rc=1 on /proc/cpuinfo, got {r.returncode}: {r.stdout}"
+
+            # Write+execute-only (non-listable 0300) output directory MUST fail scan (when not root)!
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                nolist_dir = os.path.join(td, "nolist_dir")
+                assert run([exe, "encode", "-k", "2", "-r", "1", empty_in, "-o", nolist_dir]).returncode == 0
+                os.chmod(nolist_dir, 0o300)
+                try:
+                    r = run([exe, "encode", "-k", "2", "-r", "1", sample, "-o", nolist_dir])
+                    assert r.returncode == 1, f"Expected rc=1 on non-listable dir, got {r.returncode}"
+                finally:
+                    os.chmod(nolist_dir, 0o700)
+
+        # 12. Valid \uXXXX manifest escape acceptance & malformed JSON rejection
+        u_stripe = os.path.join(td, "u_stripe")
+        assert run([exe, "encode", "-k", "2", "-r", "1", empty_in, "-o", u_stripe]).returncode == 0
+        mp = os.path.join(u_stripe, "cheetah_stripe.json")
+        mtxt = open(mp, "r", encoding="utf-8").read().replace('"auto"', '"\\u0061uto"')
+        open(mp, "w", encoding="utf-8").write(mtxt)
+        assert run([exe, "verify", u_stripe]).returncode == 0
+
+    print("[PASS] cheetah_cli_test: all CLI functional, integrity, atomicity, and hostile-input checks passed!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

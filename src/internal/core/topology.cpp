@@ -43,17 +43,37 @@ bool read_sysfs_string(const std::string& path, std::string& out) {
     return !out.empty();
 }
 
+bool parse_signed_int_prefix(const char* p, int& out) noexcept {
+    if (!p) return false;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    bool neg = false;
+    if (*p == '-') { neg = true; ++p; }
+    else if (*p == '+') { ++p; }
+    if (*p < '0' || *p > '9') return false;
+    uint64_t acc = 0u;
+    const uint64_t lim = neg
+        ? (static_cast<uint64_t>(std::numeric_limits<int>::max()) + UINT64_C(1))
+        : static_cast<uint64_t>(std::numeric_limits<int>::max());
+    while (*p >= '0' && *p <= '9') {
+        const uint64_t d = static_cast<uint64_t>(*p - '0');
+        if (acc > (lim - d) / UINT64_C(10)) return false;
+        acc = acc * UINT64_C(10) + d;
+        ++p;
+    }
+    if (neg) {
+        out = (acc == lim) ? std::numeric_limits<int>::min() : -static_cast<int>(acc);
+    } else {
+        out = static_cast<int>(acc);
+    }
+    return true;
+}
+
 bool read_sysfs_int(const std::string& path, int& out) {
     std::string s;
     if (!read_sysfs_string(path, s)) {
         return false;
     }
-    try {
-        out = std::stoi(s);
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return parse_signed_int_prefix(s.c_str(), out);
 }
 
 size_t parse_cache_size_bytes(const std::string& s) {
@@ -61,19 +81,34 @@ size_t parse_cache_size_bytes(const std::string& s) {
         return 0;
     }
     size_t idx = 0;
-    const unsigned long long val = std::stoull(s, &idx);
-    size_t mult = 1;
+    while (idx < s.size() && (s[idx] == ' ' || s[idx] == '\t')) ++idx;
+    if (idx >= s.size() || s[idx] < '0' || s[idx] > '9') {
+        return 0;
+    }
+    uint64_t val = 0u;
+    while (idx < s.size() && s[idx] >= '0' && s[idx] <= '9') {
+        const uint64_t d = static_cast<uint64_t>(s[idx] - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - d) / UINT64_C(10)) {
+            return 0;
+        }
+        val = val * UINT64_C(10) + d;
+        ++idx;
+    }
+    uint64_t mult = 1u;
     if (idx < s.size()) {
         const char u = static_cast<char>(std::toupper(static_cast<unsigned char>(s[idx])));
         if (u == 'K') {
-            mult = 1024ULL;
+            mult = UINT64_C(1024);
         } else if (u == 'M') {
-            mult = 1024ULL * 1024ULL;
+            mult = UINT64_C(1024) * UINT64_C(1024);
         } else if (u == 'G') {
-            mult = 1024ULL * 1024ULL * 1024ULL;
+            mult = UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
         }
     }
-    return static_cast<size_t>(val) * mult;
+    if (val > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / mult) {
+        return 0;
+    }
+    return static_cast<size_t>(val * mult);
 }
 
 struct ScopedDir {
@@ -121,7 +156,10 @@ std::vector<int> list_online_cpus() {
         if (!all_digits) {
             continue;
         }
-        const int cpu = std::atoi(name + 3);
+        int cpu = 0;
+        if (!parse_signed_int_prefix(name + 3, cpu) || cpu < 0) {
+            continue;
+        }
         int online = 1;
         if (read_sysfs_int("/sys/devices/system/cpu/" + std::string(name) + "/online", online)) {
             if (online == 0) {
@@ -192,7 +230,10 @@ std::map<int, int> discover_cpu_to_numa(int& num_numa_nodes_out) {
         if (!all_digits) {
             continue;
         }
-        const int node_id = std::atoi(name + 4);
+        int node_id = 0;
+        if (!parse_signed_int_prefix(name + 4, node_id) || node_id < 0) {
+            continue;
+        }
         std::string cpulist;
         if (read_sysfs_string("/sys/devices/system/node/" + std::string(name) + "/cpulist", cpulist)) {
             ++count;
@@ -255,6 +296,22 @@ std::vector<int> parse_cpu_list(const char* text) {
     if (!text) {
         return out;
     }
+    auto parse_nonneg_int = [](const char*& cur, int& val_out) noexcept -> bool {
+        if (*cur < '0' || *cur > '9') {
+            return false;
+        }
+        uint64_t acc = 0u;
+        while (*cur >= '0' && *cur <= '9') {
+            const uint64_t d = static_cast<uint64_t>(*cur - '0');
+            if (acc > (static_cast<uint64_t>(std::numeric_limits<int>::max()) - d) / UINT64_C(10)) {
+                return false;
+            }
+            acc = acc * UINT64_C(10) + d;
+            ++cur;
+        }
+        val_out = static_cast<int>(acc);
+        return true;
+    };
     const char* p = text;
     while (*p != '\0') {
         while (*p != '\0' && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
@@ -263,25 +320,21 @@ std::vector<int> parse_cpu_list(const char* text) {
         if (*p == '\0') {
             break;
         }
-        char* end1 = nullptr;
-        long lo = std::strtol(p, &end1, 10);
-        if (end1 == p) {
+        int lo = 0;
+        if (!parse_nonneg_int(p, lo)) {
             break;
         }
-        p = end1;
         if (*p == '-') {
             ++p;
-            char* end2 = nullptr;
-            long hi = std::strtol(p, &end2, 10);
-            if (end2 == p) {
+            int hi = 0;
+            if (!parse_nonneg_int(p, hi) || hi < lo || (hi - lo) > 65536) {
                 break;
             }
-            p = end2;
-            for (long c = lo; c <= hi; ++c) {
+            for (int64_t c = static_cast<int64_t>(lo); c <= static_cast<int64_t>(hi); ++c) {
                 out.push_back(static_cast<int>(c));
             }
         } else {
-            out.push_back(static_cast<int>(lo));
+            out.push_back(lo);
         }
     }
     std::sort(out.begin(), out.end());

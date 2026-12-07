@@ -403,6 +403,41 @@ See [examples/basic_c_api.cpp](examples/basic_c_api.cpp), [examples/cpp_example.
 
 ---
 
+## Command-Line Tool & Linux Releases
+
+Cheetah ships a standalone reference and research command-line utility (`cheetah`, built by default with `-DCHEETAH_BUILD_CLI=ON` and installed to `bin/cheetah`). Prebuilt portable Linux binaries (statically linked against `libgcc`/`libstdc++`, compiled at baseline ISA with runtime SIMD dispatch, requiring only `glibc >= 2.35`) are published for both **`linux-x86_64`** and **`linux-arm64`** on [GitHub Releases](https://github.com/catid/cheetah/releases):
+
+```bash
+# Download and verify a Linux release tarball (replace TAG and ARCH with e.g. v1.1.0 and x86_64/arm64)
+curl -fsSLO "https://github.com/catid/cheetah/releases/download/${TAG}/cheetah-${TAG}-linux-${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/catid/cheetah/releases/download/${TAG}/SHA256SUMS.txt"
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf "cheetah-${TAG}-linux-${ARCH}.tar.gz"
+./cheetah-${TAG}-linux-${ARCH}/bin/cheetah --version
+```
+
+### Quick CLI Examples
+
+```bash
+# 1. Inspect host CPU ISA support and resolved plan/workspace geometry
+cheetah info -k 1000 -r 256 -s 4096
+
+# 2. Run built-in cross-ISA wire-parity & Shard-EC self-certification
+cheetah selftest            # adds PhiLCH32 70000+16 with --full
+
+# 3. Reproducible benchmark across encode, decode, verify, locate, and correct
+cheetah bench -k 192 -r 64 -s 65536 -t 4 -e 8 --iters 11 --json
+
+# 4. Encode a file, scrub, locate corruption/erasures, self-heal, and reassemble
+cheetah encode -k 10 -r 4 input.bin -o stripe_dir
+cheetah verify stripe_dir                            # exit: 0=valid, 2=corrupted, 1=error
+cheetah locate stripe_dir --json                     # exit: 0=clean, 2=located, 3=uncorrectable
+cheetah correct stripe_dir -o healed.bin             # verify-before-write staged heal + FNV-1a64 + zero-tail check
+cheetah decode stripe_dir -o recovered.bin           # erasure decode + FNV-1a64 check
+```
+
+---
+
 ## Credits & References
 
 Cheetah builds directly on decades of foundational research in binary-field additive FFTs, Frobenius folding, and fast Reed–Solomon erasure decoding. We gratefully credit the authors of these algorithms:

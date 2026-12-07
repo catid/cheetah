@@ -90,7 +90,21 @@ inline uint32_t compute_online_hw_num_ccds_r2b32() noexcept {
                     FILE* lf = std::fopen((idx_path + "/level").c_str(), "r");
                     if (!lf) continue;
                     int lvl = 0;
-                    const int got = std::fscanf(lf, "%d", &lvl);
+                    char lbuf[32]{};
+                    int got = 0;
+                    if (std::fgets(lbuf, sizeof(lbuf), lf) != nullptr) {
+                        const char* lp = lbuf;
+                        while (*lp == ' ' || *lp == '\t') ++lp;
+                        if (*lp >= '0' && *lp <= '9') {
+                            int acc = 0;
+                            while (*lp >= '0' && *lp <= '9' && acc < 1000) {
+                                acc = acc * 10 + (*lp - '0');
+                                ++lp;
+                            }
+                            lvl = acc;
+                            got = 1;
+                        }
+                    }
                     std::fclose(lf);
                     if (got == 1 && lvl == 3) {
                         FILE* sf = std::fopen((idx_path + "/shared_cpu_list").c_str(), "r");

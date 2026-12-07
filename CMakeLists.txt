@@ -12,6 +12,7 @@ include(CMakePackageConfigHelpers)
 
 option(CHEETAH_BUILD_TESTS "Build Cheetah unit and stress tests" ON)
 option(CHEETAH_BUILD_EXAMPLES "Build Cheetah C and C++20 example programs" ON)
+option(CHEETAH_BUILD_CLI "Build Cheetah command-line utility (cheetah)" ON)
 option(CHEETAH_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 
@@ -319,6 +320,31 @@ if(CHEETAH_BUILD_EXAMPLES)
     target_compile_options(cheetah_multithreaded_example PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS})
 endif()
 
+if(CHEETAH_BUILD_CLI)
+    add_executable(cheetah_cli tools/cheetah_cli.cpp)
+    set_target_properties(cheetah_cli PROPERTIES
+        OUTPUT_NAME cheetah
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(cheetah_cli PRIVATE cheetah::cheetah)
+    if(MSVC)
+        target_compile_options(cheetah_cli PRIVATE
+            ${CHEETAH_WARN_FLAGS}
+            $<$<CONFIG:Release>:/O2>
+            $<$<CONFIG:RelWithDebInfo>:/O2>
+        )
+    else()
+        target_compile_options(cheetah_cli PRIVATE
+            ${CHEETAH_WARN_FLAGS}
+            ${CHEETAH_X86_BASELINE_FLAGS}
+            $<$<CONFIG:Release>:-O3>
+            $<$<CONFIG:RelWithDebInfo>:-O3>
+        )
+    endif()
+endif()
+
 if(CHEETAH_BUILD_TESTS)
     enable_testing()
 
@@ -346,6 +372,18 @@ if(CHEETAH_BUILD_TESTS)
         target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS} $<$<CONFIG:Release>:-O3>)
     endif()
     add_test(NAME cheetah_tests COMMAND cheetah_tests)
+
+    if(CHEETAH_BUILD_CLI)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            add_test(
+                NAME cheetah_cli_test
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/cheetah_cli_test.py
+                        $<TARGET_FILE:cheetah_cli>
+            )
+        endif()
+    endif()
 endif()
 
 if(CHEETAH_INSTALL)
@@ -355,6 +393,11 @@ if(CHEETAH_INSTALL)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
+    if(CHEETAH_BUILD_CLI)
+        install(TARGETS cheetah_cli
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        )
+    endif()
     install(FILES
         include/cheetah.h
         include/cheetah.hpp

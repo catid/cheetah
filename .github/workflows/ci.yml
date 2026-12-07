@@ -48,6 +48,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCHEETAH_BUILD_TESTS=ON \
             -DCHEETAH_BUILD_EXAMPLES=ON \
+            -DCHEETAH_BUILD_CLI=ON \
             -DCHEETAH_WARNINGS_AS_ERRORS=ON
 
       - name: Build
@@ -62,6 +63,13 @@ jobs:
           ./build/cheetah_cpp_example
           ./build/cheetah_multithreaded_example
 
+      - name: Run CLI Smoke Tests
+        run: |
+          ./build/cheetah --version
+          ./build/cheetah info -k 10 -r 4 -s 4096
+          ./build/cheetah selftest
+          ./build/cheetah bench -k 10 -r 4 -s 4096 --iters 3 --warmup 1
+
       - name: Audit x86-64 ISA Isolation, Raw-Byte EVEX & Zero-COMDAT Discipline (Release + Debug)
         if: ${{ matrix.audit_elf }}
         env:
@@ -72,6 +80,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Debug \
             -DCHEETAH_BUILD_TESTS=OFF \
             -DCHEETAH_BUILD_EXAMPLES=OFF \
+            -DCHEETAH_BUILD_CLI=OFF \
             -DCHEETAH_WARNINGS_AS_ERRORS=ON
           cmake --build build-debug -j
           python3 - << 'EOF'
@@ -131,7 +140,7 @@ jobs:
           SSE4 = (
               r"pblendvb|pblendw|blendp[sd]|blendvp[sd]|ptest|pcmpeqq|pcmpgtq|packusdw|"
               r"pmov[sz]x(?:bw|bd|bq|wd|wq|dq)|pextr[bdq]|pinsr[bdq]|"
-              r"pmax[su][bdw]|pmin[su][bdw]|pmuldq|pmulld|phminposuw|mpsadbw|"
+              r"pmax(?:sb|sd|uw|ud)|pmin(?:sb|sd|uw|ud)|pmuldq|pmulld|phminposuw|mpsadbw|"
               r"dpp[sd]|round[ps][sd]|insertps|extractps|crc32[bwlq]?|pcmp[ei]str[im]"
           )
           GFNI = r"v?gf2p8(?:mulb|affineqb|affineinvqb)"
@@ -217,7 +226,7 @@ jobs:
                           if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
                               allowed_syms.add(parts[2])
                   sym_hdr_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
-                  for exe in [f"{bdir}/cheetah_tests", f"{bdir}/cheetah_c11_api_test"]:
+                  for exe in [f"{bdir}/cheetah_tests", f"{bdir}/cheetah_c11_api_test", f"{bdir}/cheetah"]:
                       dis = subprocess.check_output(["objdump", "-d", "-C", "--show-raw-insn", "--insn-width=16", exe], text=True)
                       cur_sym = ""
                       for line in dis.splitlines():

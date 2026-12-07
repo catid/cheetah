@@ -1,0 +1,275 @@
+name: Release (Linux CLI)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64 (Ubuntu 22.04 glibc<=2.35, GCC 12, static libstdc++)
+            os: ubuntu-24.04
+            arch: x86_64
+            audit_elf: true
+          - name: Linux ARM64 (Ubuntu 22.04 glibc<=2.35, GCC 12 NEON, static libstdc++)
+            os: ubuntu-24.04-arm
+            arch: arm64
+            audit_elf: false
+
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    name: ${{ matrix.name }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Build & Audit Toolchain (Ubuntu 22.04 / GCC 12)
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            gcc-12 g++-12 cmake ninja-build binutils python3 ca-certificates
+
+      - name: Configure Release CLI (Static libgcc/libstdc++)
+        env:
+          CC: gcc-12
+          CXX: g++-12
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++" \
+            -DCHEETAH_BUILD_CLI=ON \
+            -DCHEETAH_BUILD_TESTS=OFF \
+            -DCHEETAH_BUILD_EXAMPLES=OFF \
+            -DCHEETAH_WARNINGS_AS_ERRORS=ON
+
+      - name: Build CLI
+        run: cmake --build build -j
+
+      - name: Determine Release Tag & Verify Binary Version
+        id: meta
+        env:
+          REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          BIN_VER="$(./build/cheetah --version | awk '{print $2}')"
+          echo "Binary version: ${BIN_VER}"
+          if [[ "${REF_FULL}" == refs/tags/* ]]; then
+            TAG="${REF_NAME}"
+            if [[ "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-.*)?$ ]]; then
+              if [[ "${BASH_REMATCH[1]}" != "${BIN_VER}" ]]; then
+                echo "FAIL: Tag '${TAG}' (base v${BASH_REMATCH[1]}) does not match binary version '${BIN_VER}'!"
+                exit 1
+              fi
+            else
+              echo "FAIL: Release tag '${TAG}' must start with v<MAJOR>.<MINOR>.<PATCH>!"
+              exit 1
+            fi
+          else
+            TAG="v${BIN_VER}-dev-${COMMIT_SHA:0:7}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Release tag: ${TAG}"
+
+      - name: Verify Shared-Library & GLIBC Portability (<= GLIBC_2.35, No libstdc++/libgcc_s)
+        run: |
+          ldd build/cheetah
+          if ldd build/cheetah | grep -E 'libstdc\+\+|libgcc_s'; then
+            echo "FAIL: Release binary dynamically links libstdc++ or libgcc_s!"
+            exit 1
+          fi
+          python3 - << 'EOF'
+          import re, subprocess, sys
+          out = subprocess.check_output(["objdump", "-T", "build/cheetah"], text=True)
+          vers = sorted(set(re.findall(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", out)),
+                        key=lambda t: (int(t[0]), int(t[1]), int(t[2] or 0)))
+          max_ver = vers[-1] if vers else ("0", "0", "")
+          print("Dynamic GLIBC symbol versions:", [".".join(x for x in v if x) for v in vers])
+          if vers and (int(max_ver[0]), int(max_ver[1])) > (2, 35):
+              sys.exit(f"FAIL: Binary requires GLIBC_{max_ver[0]}.{max_ver[1]} > GLIBC_2.35!")
+          print("PASS: All dynamic GLIBC symbols are <= GLIBC_2.35!")
+          EOF
+
+      - name: Audit x86-64 Release Binary (Zero EVEX, Zero Baseline Leakage)
+        if: ${{ matrix.audit_elf }}
+        run: |
+          python3 - << 'EOF'
+          import glob, re, subprocess, sys
+
+          PREFIXES = {
+              "lock", "rep", "repe", "repz", "repne", "repnz", "data16", "data32",
+              "addr32", "addr16", "rex", "rex.w", "rex.r", "rex.x", "rex.b",
+              "bnd", "notrack", "{vex}", "{vex2}", "{vex3}", "{disp8}", "{disp32}",
+              "cs", "ds", "es", "fs", "gs", "ss",
+          }
+          PRE_EVEX_LEGACY = {0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x67}
+          INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\t([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$")
+
+          def has_evex_prefix_byte(raw_bytes):
+              i = 0
+              while i < len(raw_bytes) and raw_bytes[i] in PRE_EVEX_LEGACY:
+                  i += 1
+              return i < len(raw_bytes) and raw_bytes[i] == 0x62
+
+          def is_rep_bsf(raw_bytes):
+              i = 0
+              if i >= len(raw_bytes) or raw_bytes[i] != 0xF3:
+                  return False
+              i += 1
+              if i < len(raw_bytes) and raw_bytes[i] == 0x66:
+                  i += 1
+              if i < len(raw_bytes) and 0x40 <= raw_bytes[i] <= 0x4F:
+                  i += 1
+              return (i + 1) < len(raw_bytes) and raw_bytes[i] == 0x0F and raw_bytes[i + 1] == 0xBC
+
+          def is_sse4_pextrw(raw_bytes):
+              for k in range(len(raw_bytes) - 2):
+                  if raw_bytes[k] == 0x0F and raw_bytes[k + 1] == 0x3A and raw_bytes[k + 2] == 0x15:
+                      return True
+              return False
+
+          def parse_mnem(code_str):
+              toks = code_str.split()
+              i = 0
+              while i < len(toks) and toks[i].lower() in PREFIXES:
+                  i += 1
+              return toks[i].lower() if i < len(toks) else ""
+
+          BMI_POPCNT = (
+              r"(?:popcnt|tzcnt|lzcnt|andn|bextr|blsi|blsmsk|blsr|bzhi|"
+              r"mulx|pdep|pext|rorx|sarx|shlx|shrx)[bwlq]?"
+          )
+          SSE3 = (
+              r"movddup|movshdup|movsldup|addsubp[sd]|haddp[sd]|hsubp[sd]|"
+              r"lddqu|fisttp(?:s|l|ll|q)?"
+          )
+          SSSE3 = (
+              r"pshufb|palignr|phadd(?:w|d|sw)|phsub(?:w|d|sw)|"
+              r"pmaddubsw|pmulhrsw|psign[bwd]|pabs[bwd]"
+          )
+          SSE4 = (
+              r"pblendvb|pblendw|blendp[sd]|blendvp[sd]|ptest|pcmpeqq|pcmpgtq|packusdw|"
+              r"pmov[sz]x(?:bw|bd|bq|wd|wq|dq)|pextr[bdq]|pinsr[bdq]|"
+              r"pmax(?:sb|sd|uw|ud)|pmin(?:sb|sd|uw|ud)|pmuldq|pmulld|phminposuw|mpsadbw|"
+              r"dpp[sd]|round[ps][sd]|insertps|extractps|crc32[bwlq]?|pcmp[ei]str[im]"
+          )
+          GFNI = r"v?gf2p8(?:mulb|affineqb|affineinvqb)"
+          bad_base_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE3}|{SSSE3}|{SSE4}|{BMI_POPCNT})$")
+          evex_re = re.compile(r"%zmm|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b")
+
+          simd_objs = []
+          for pat in ["*kernels_gfni*.o", "*gf8_lch_kernels*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
+              simd_objs.extend(glob.glob(f"build/**/{pat}", recursive=True))
+          simd_objs = sorted(set(simd_objs))
+          assert len(simd_objs) == 8, f"Expected 8 SIMD leaf objects, got {simd_objs}"
+
+          allowed_syms = set()
+          for obj in simd_objs:
+              grp = subprocess.check_output(["readelf", "-g", obj], text=True)
+              for line in grp.splitlines():
+                  if ".text" in line:
+                      sys.exit(f"FAIL: .text COMDAT in SIMD leaf {obj}")
+              sec = subprocess.check_output(["readelf", "-SW", obj], text=True)
+              if re.search(r"\.(?:init_array|ctors)\b", sec):
+                  sys.exit(f"FAIL: static ctor in SIMD leaf {obj}")
+              nm_out = subprocess.check_output(["nm", "-C", "--defined-only", obj], text=True)
+              for line in nm_out.splitlines():
+                  parts = line.split(None, 2)
+                  if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+                      allowed_syms.add(parts[2])
+
+          sym_hdr_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+          dis = subprocess.check_output(["objdump", "-d", "-C", "--show-raw-insn", "--insn-width=16", "build/cheetah"], text=True)
+          cur_sym = ""
+          for line in dis.splitlines():
+              mh = sym_hdr_re.match(line)
+              if mh:
+                  cur_sym = mh.group(1)
+                  continue
+              m = INSN_RE.match(line)
+              if not m:
+                  continue
+              raw = [int(x, 16) for x in m.group(1).split()]
+              code = m.group(2).split("#")[0].split("<")[0].strip()
+              mnem = parse_mnem(code)
+              if not mnem:
+                  continue
+              if has_evex_prefix_byte(raw) or evex_re.search(code):
+                  sys.exit(f"FAIL: EVEX instruction in build/cheetah ({cur_sym}): {line}")
+              if mnem.startswith("tzcnt") and is_rep_bsf(raw):
+                  continue
+              if (mnem == "pextrw" and is_sse4_pextrw(raw)) or bad_base_mnem.match(mnem) or "%ymm" in code:
+                  base = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
+                  if cur_sym not in allowed_syms and base not in allowed_syms:
+                      sys.exit(f"FAIL: Non-baseline instruction leaked into build/cheetah ({cur_sym}): {line}")
+          print("PASS: build/cheetah x86-64 static release binary verified clean (0 EVEX, 0 baseline leaks)!")
+          EOF
+
+      - name: Strip Release Binary & Run Full CLI Certification Suite
+        run: |
+          strip --strip-unneeded build/cheetah
+          ls -lh build/cheetah
+          python3 tests/cheetah_cli_test.py ./build/cheetah
+
+      - name: Package Tarball
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          PKG="cheetah-${RELEASE_TAG}-linux-${TARGET_ARCH}"
+          mkdir -p "dist/${PKG}/bin"
+          cp build/cheetah "dist/${PKG}/bin/cheetah"
+          cp README.md License.md "dist/${PKG}/"
+          chmod 0755 "dist/${PKG}/bin/cheetah"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cheetah-linux-${{ matrix.arch }}
+          path: dist/cheetah-*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    name: Publish GitHub Release
+
+    steps:
+      - name: Download All Linux Release Tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and Verify SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum cheetah-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/cheetah-*.tar.gz
+            release-assets/SHA256SUMS.txt
