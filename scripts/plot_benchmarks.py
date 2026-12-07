@@ -188,7 +188,7 @@ def setup_square_rcparams() -> None:
 
 
 _KEEP_LABEL_MODIFIERS = frozenset({
-    "warm", "cold", "dram", "l1", "l1d", "l2", "l3",
+    "warm", "cold", "dram", "l1", "l1d", "l2", "l3", "l3-ccd", "l3-agg",
     "quic", "packet", "storage", "archival", "burst", "random", "clean", "1t", "mt",
 })
 
@@ -555,10 +555,10 @@ def plot_cheetah_architecture(
             )
 
     if full_rows:
-        fr_32_e = [r["enc_gbs"] for r in full_rows if r["group"] == "sweep_r75" and r["N"] > 65536 and r["enc_gbs"] > 0]
+        fr_32_e = [r["enc_gbs"] for r in full_rows if r["N"] > 65536 and r["enc_gbs"] > 0]
         r_16m = next((r for r in full_rows if r["group"] == "sweep_r75" and r["N"] == 16777216 and r["req_threads"] == 64), None)
         if fr_32_e and r_16m:
-            r2b32_line = f"Peak {max(fr_32_e):.1f} GB/s; {r_16m['enc_gbs']:.2f} / {r_16m['dec_4loss_gbs']:.2f} at 16.7M"
+            r2b32_line = f"Peak {max(fr_32_e):.2f} GB/s; {r_16m['enc_gbs']:.2f} / {r_16m['dec_4loss_gbs']:.2f} at 16.7M"
         elif r_16m:
             r2b32_line = f"{r_16m['enc_gbs']:.2f} enc / {r_16m['dec_4loss_gbs']:.2f} 4L GB/s at 16.7M"
         if r_16m:
@@ -1273,10 +1273,12 @@ def plot_headline_large_mt_b_random_dec(rows: List[Dict[str, Any]], out_path: Pa
             rand_ns.append(n)
     has_l3 = any(n <= 4096 for n in rand_ns)
     has_dram = any(n > 4096 for n in rand_ns)
+    has_multi_gb = any(n >= 16384 for n in rand_ns)
+    dram_desc = "Multi-GB DRAM" if has_multi_gb else "DRAM"
     if has_l3 and has_dram:
-        scope_line = "Across L3-Resident & Multi-GB DRAM Stripes"
+        scope_line = f"Across L3-Resident & {dram_desc} Stripes"
     elif has_dram:
-        scope_line = "Across Multi-GB DRAM Stripes"
+        scope_line = f"Across {dram_desc} Stripes"
     elif has_l3:
         scope_line = "Across L3-Resident Stripes"
     else:
@@ -2099,7 +2101,7 @@ def generate_markdown_tables(
             if r["group"] == "callout_gt64k" and r["label"] not in c_labels:
                 c_labels.append(r["label"])
         if c_labels:
-            lines.append("#### Beyond-`2^16` High-Rate (`r = 0.96`) & Low-Parity Operating Points (`PhiLCH32`)")
+            lines.append("#### Beyond-`2^16` Additional Operating Points (`r = 0.75 / 0.96` & Low-Parity, `PhiLCH32`)")
             lines.append("")
             lines.append("| Operating Point | `S` | Stripe | `1T` Enc / Burst / Rand / 4-Loss (GB/s) | `64T` Enc / Burst / Rand / 4-Loss (GB/s) | `64T` WS |")
             lines.append("| :--- | :---: | ---: | :---: | :---: | ---: |")
@@ -2439,11 +2441,10 @@ def generate_markdown_tables(
             if k[4] == "cheetah_auto" and k[0] == "scaling_a" and k[2] == "warm" and k[3] == "1T"
             and all_lut[k]["shard_bytes"] == 4096 and all_lut[k]["N"] >= 512
         ]
-        s4k_matched = [(c, l2) for c, l2 in s4k_pairs if l2 is not None]
-        s4k_ns = sorted({c["N"] for c, _ in s4k_matched})
+        s4k_ns = sorted({c["N"] for c, _ in s4k_pairs})
         sweeps_4k_1t = len(s4k_ns) >= 2 and all(
-            c["encode_goodput_gbs"] > l2["encode_goodput_gbs"] and c["decode_goodput_gbs"] > l2["decode_goodput_gbs"]
-            for c, l2 in s4k_matched
+            l2 is not None and c["encode_goodput_gbs"] > l2["encode_goodput_gbs"] and c["decode_goodput_gbs"] > l2["decode_goodput_gbs"]
+            for c, l2 in s4k_pairs
         )
         mt64_pairs = [
             (all_lut[k], all_lut.get((k[0], k[1], k[2], k[3], "leopard2_gfni")))
@@ -2451,11 +2452,10 @@ def generate_markdown_tables(
             if k[4] == "cheetah_auto" and k[0] == "scaling_a" and k[2] == "warm" and k[3] == "MT"
             and all_lut[k]["shard_bytes"] == 65536 and all_lut[k]["N"] >= 512
         ]
-        mt64_matched = [(c, l2) for c, l2 in mt64_pairs if l2 is not None]
-        mt64_ns = sorted({c["N"] for c, _ in mt64_matched})
+        mt64_ns = sorted({c["N"] for c, _ in mt64_pairs})
         wins_mt64_enc = len(mt64_ns) >= 2 and all(
-            c["encode_goodput_gbs"] > l2["encode_goodput_gbs"]
-            for c, l2 in mt64_matched
+            l2 is not None and c["encode_goodput_gbs"] > l2["encode_goodput_gbs"]
+            for c, l2 in mt64_pairs
         )
         ref_summary = " / ".join(sorted(mid_1t_refs)) if mid_1t_refs else "Leopard 2"
         extra_clauses = ["Cheetah wins decode across those cells"]

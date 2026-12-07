@@ -32,7 +32,7 @@
 | 8,388,608 (`2^23`) | `6,291,456+2,097,152` | 512 B | PhiLCH32 GF(2^32) | 3.05 / 3.00 / 0.89 / 5.43 | **16.97 / 15.21** / 4.15 / **52.66** | 64T | 688.0 MiB |
 | 16,777,216 (`2^24`) | `12,582,912+4,194,304` | 256 B | PhiLCH32 GF(2^32) | 2.91 / 2.62 / 0.78 / 3.71 | **14.93 / 12.96** / 3.14 / **37.40** | 64T | 1344.0 MiB |
 
-#### Beyond-`2^16` High-Rate (`r = 0.96`) & Low-Parity Operating Points (`PhiLCH32`)
+#### Beyond-`2^16` Additional Operating Points (`r = 0.75 / 0.96` & Low-Parity, `PhiLCH32`)
 
 | Operating Point | `S` | Stripe | `1T` Enc / Burst / Rand / 4-Loss (GB/s) | `64T` Enc / Burst / Rand / 4-Loss (GB/s) | `64T` WS |
 | :--- | :---: | ---: | :---: | :---: | ---: |
