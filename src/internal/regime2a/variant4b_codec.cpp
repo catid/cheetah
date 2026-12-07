@@ -103,6 +103,23 @@ inline constexpr size_t v4b_mul_div_u32(size_t n, size_t b, uint32_t d) noexcept
     return q * b + static_cast<size_t>((static_cast<uint64_t>(r) * static_cast<uint64_t>(b)) / d);
 }
 
+inline constexpr size_t v4b_stripe_byte_end(size_t stripe_idx, size_t shard_bytes) noexcept {
+    return (stripe_idx > shard_bytes / 128u) ? shard_bytes : (stripe_idx * 128u);
+}
+
+inline constexpr bool v4b_slot_fits_one(size_t raw, size_t avail) noexcept {
+    return raw != kWorkspaceOverflow && raw <= avail;
+}
+
+inline constexpr bool v4b_slot_aligned(size_t raw, size_t& out) noexcept {
+    return raw != kWorkspaceOverflow && checked_align64_sz(raw, out);
+}
+
+inline constexpr bool v4b_slots_fit(uint32_t count, size_t s_sz, size_t avail) noexcept {
+    size_t prod = 0u;
+    return s_sz > 0u && checked_mul_sz(static_cast<size_t>(count), s_sz, prod) && prod <= avail;
+}
+
 }  // namespace
 
 struct Regime2AVariant4BCodec::DecodePlan::Data {
@@ -2422,10 +2439,12 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
 
         auto run_single = [&]() noexcept {
             size_t p_tile = choose_plane_tile(shard_bytes, ParallelStrategy::SingleThread, 1u);
-            while (p_tile > 32u && slot_ws_bytes(p_tile, 1u) > avail_ws) p_tile = shrink_plane_tile_32(p_tile);
+            while (p_tile > 32u && !v4b_slot_fits_one(slot_ws_bytes(p_tile, 1u), avail_ws)) p_tile = shrink_plane_tile_32(p_tile);
             const size_t tile_b = 4u * p_tile;
-            for (size_t off = 0; off < shard_bytes; off += tile_b) {
-                run_tile(off, std::min(tile_b, shard_bytes - off), base_ws, 0u, 1u, nullptr);
+            for (size_t off = 0; off < shard_bytes; ) {
+                const size_t cur_b = std::min(tile_b, shard_bytes - off);
+                run_tile(off, cur_b, base_ws, 0u, 1u, nullptr);
+                off += cur_b;
             }
             if (use_nt_stores) sfence();
         };
@@ -2442,12 +2461,15 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
         if (strat == ParallelStrategy::ShardChunkParallel && M2 == 1u && num_128_stripes >= 2u) {
             const uint32_t req_slots = static_cast<uint32_t>(std::min<size_t>(pool->num_threads(), num_128_stripes));
             size_t p_tile = choose_plane_tile(shard_bytes, strat, req_slots);
-            size_t s_sz = align64_sz(slot_ws_bytes(p_tile, 1u));
-            while (p_tile > 32u && static_cast<size_t>(req_slots) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, 1u), s_sz);
+            while (p_tile > 32u && (!s_ok || !v4b_slots_fit(req_slots, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes(p_tile, 1u));
+                s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, 1u), s_sz);
             }
-            const uint32_t max_fit = static_cast<uint32_t>(avail_ws / s_sz);
+            const uint32_t max_fit = (s_ok && s_sz > 0u)
+                ? static_cast<uint32_t>(std::min<size_t>(avail_ws / s_sz, std::numeric_limits<uint32_t>::max()))
+                : 0u;
             const uint32_t active_slots = static_cast<uint32_t>(
                 std::min<size_t>({static_cast<size_t>(pool->num_threads()), num_128_stripes, static_cast<size_t>(max_fit)}));
             if (active_slots >= 2u) {
@@ -2456,11 +2478,13 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     uint8_t* my_ws = base_ws + static_cast<size_t>(ctx.global_tid) * s_sz;
                     const size_t s_beg = v4b_mul_div_u32(num_128_stripes, cb, active_slots);
                     const size_t s_end = v4b_mul_div_u32(num_128_stripes, ce, active_slots);
-                    const size_t sb = s_beg * 128u;
-                    const size_t se = std::min(shard_bytes, s_end * 128u);
+                    const size_t sb = v4b_stripe_byte_end(s_beg, shard_bytes);
+                    const size_t se = v4b_stripe_byte_end(s_end, shard_bytes);
                     const size_t tile_b = 4u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
-                        run_tile(off, std::min(tile_b, se - off), my_ws, 0u, 1u, nullptr);
+                    for (size_t off = sb; off < se; ) {
+                        const size_t cur_b = std::min(tile_b, se - off);
+                        run_tile(off, cur_b, my_ws, 0u, 1u, nullptr);
+                        off += cur_b;
                     }
                     if (use_nt_stores) sfence();
                 });
@@ -2472,21 +2496,24 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
             const uint32_t n_ccds = pool->num_active_ccds();
             const uint32_t max_team = max_pool_ccd_team(*pool);
             size_t p_tile = choose_plane_tile(shard_bytes, ParallelStrategy::Hybrid2DCCD, n_ccds);
-            size_t s_sz = align64_sz(slot_ws_bytes(p_tile, max_team));
-            while (p_tile > 32u && static_cast<size_t>(n_ccds) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, max_team), s_sz);
+            while (p_tile > 32u && (!s_ok || !v4b_slots_fit(n_ccds, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes(p_tile, max_team));
+                s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, max_team), s_sz);
             }
-            if (static_cast<size_t>(n_ccds) * s_sz <= avail_ws) {
+            if (s_ok && v4b_slots_fit(n_ccds, s_sz, avail_ws)) {
                 pool->dispatch_2d_ccd_hybrid(num_128_stripes, [&](const ThreadContext& ctx,
                                                                   size_t sb_str, size_t se_str) {
                     uint8_t* ccd_ws = base_ws + static_cast<size_t>(ctx.ccd_index) * s_sz;
-                    const size_t sb = sb_str * 128u;
-                    const size_t se = std::min(shard_bytes, se_str * 128u);
+                    const size_t sb = v4b_stripe_byte_end(sb_str, shard_bytes);
+                    const size_t se = v4b_stripe_byte_end(se_str, shard_bytes);
                     const size_t tile_b = 4u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
-                        run_tile(off, std::min(tile_b, se - off), ccd_ws,
+                    for (size_t off = sb; off < se; ) {
+                        const size_t cur_b = std::min(tile_b, se - off);
+                        run_tile(off, cur_b, ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
+                        off += cur_b;
                     }
                     if (use_nt_stores) sfence();
                 });
@@ -2497,16 +2524,18 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
         {
             const uint32_t team_sz = pool->num_threads();
             size_t p_tile = choose_plane_tile(shard_bytes, ParallelStrategy::ButterflyParallel, 1u);
-            while (p_tile > 32u && slot_ws_bytes(p_tile, team_sz) > avail_ws) p_tile = shrink_plane_tile_32(p_tile);
-            if (slot_ws_bytes(p_tile, team_sz) > avail_ws) {
+            while (p_tile > 32u && !v4b_slot_fits_one(slot_ws_bytes(p_tile, team_sz), avail_ws)) p_tile = shrink_plane_tile_32(p_tile);
+            if (!v4b_slot_fits_one(slot_ws_bytes(p_tile, team_sz), avail_ws)) {
                 run_single();
                 return CodecStatus::Ok;
             }
             const size_t tile_b = 4u * p_tile;
             pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
-                for (size_t off = 0; off < shard_bytes; off += tile_b) {
-                    run_tile(off, std::min(tile_b, shard_bytes - off), base_ws,
+                for (size_t off = 0; off < shard_bytes; ) {
+                    const size_t cur_b = std::min(tile_b, shard_bytes - off);
+                    run_tile(off, cur_b, base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
+                    off += cur_b;
                 }
                 if (use_nt_stores) sfence();
             });
@@ -2803,11 +2832,13 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
 
         auto run_single = [&]() noexcept {
             size_t p_tile = choose_plane_tile(shard_bytes, ParallelStrategy::SingleThread, 1u);
-            while (p_tile > 32u && slot_ws_bytes(p_tile, 1u) > avail_ws) p_tile = shrink_plane_tile_32(p_tile);
+            while (p_tile > 32u && !v4b_slot_fits_one(slot_ws_bytes(p_tile, 1u), avail_ws)) p_tile = shrink_plane_tile_32(p_tile);
             const size_t tile_b = 4u * p_tile;
-            for (size_t off = 0; off < shard_bytes; off += tile_b) {
+            for (size_t off = 0; off < shard_bytes; ) {
                 if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
-                run_tile(off, std::min(tile_b, shard_bytes - off), base_ws, 0u, 1u, nullptr);
+                const size_t cur_b = std::min(tile_b, shard_bytes - off);
+                run_tile(off, cur_b, base_ws, 0u, 1u, nullptr);
+                off += cur_b;
             }
             if (do_sfence) sfence();
         };
@@ -2824,12 +2855,15 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
         if (strat == ParallelStrategy::ShardChunkParallel && M2 == 1u && num_128_stripes >= 2u) {
             const uint32_t req_slots = static_cast<uint32_t>(std::min<size_t>(pool->num_threads(), num_128_stripes));
             size_t p_tile = choose_plane_tile(shard_bytes, strat, req_slots);
-            size_t s_sz = align64_sz(slot_ws_bytes(p_tile, 1u));
-            while (p_tile > 32u && static_cast<size_t>(req_slots) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, 1u), s_sz);
+            while (p_tile > 32u && (!s_ok || !v4b_slots_fit(req_slots, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes(p_tile, 1u));
+                s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, 1u), s_sz);
             }
-            const uint32_t max_fit = static_cast<uint32_t>(avail_ws / s_sz);
+            const uint32_t max_fit = (s_ok && s_sz > 0u)
+                ? static_cast<uint32_t>(std::min<size_t>(avail_ws / s_sz, std::numeric_limits<uint32_t>::max()))
+                : 0u;
             const uint32_t active_slots = static_cast<uint32_t>(
                 std::min<size_t>({static_cast<size_t>(pool->num_threads()), num_128_stripes, static_cast<size_t>(max_fit)}));
             if (active_slots >= 2u) {
@@ -2838,12 +2872,14 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     uint8_t* my_ws = base_ws + static_cast<size_t>(ctx.global_tid) * s_sz;
                     const size_t s_beg = v4b_mul_div_u32(num_128_stripes, cb, active_slots);
                     const size_t s_end = v4b_mul_div_u32(num_128_stripes, ce, active_slots);
-                    const size_t sb = s_beg * 128u;
-                    const size_t se = std::min(shard_bytes, s_end * 128u);
+                    const size_t sb = v4b_stripe_byte_end(s_beg, shard_bytes);
+                    const size_t se = v4b_stripe_byte_end(s_end, shard_bytes);
                     const size_t tile_b = 4u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
+                    for (size_t off = sb; off < se; ) {
                         if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
-                        run_tile(off, std::min(tile_b, se - off), my_ws, 0u, 1u, nullptr);
+                        const size_t cur_b = std::min(tile_b, se - off);
+                        run_tile(off, cur_b, my_ws, 0u, 1u, nullptr);
+                        off += cur_b;
                     }
                     if (do_sfence) sfence();
                 });
@@ -2855,21 +2891,24 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
             const uint32_t n_ccds = pool->num_active_ccds();
             const uint32_t max_team = max_pool_ccd_team(*pool);
             size_t p_tile = choose_plane_tile(shard_bytes, ParallelStrategy::Hybrid2DCCD, n_ccds);
-            size_t s_sz = align64_sz(slot_ws_bytes(p_tile, max_team));
-            while (p_tile > 32u && static_cast<size_t>(n_ccds) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, max_team), s_sz);
+            while (p_tile > 32u && (!s_ok || !v4b_slots_fit(n_ccds, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes(p_tile, max_team));
+                s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, max_team), s_sz);
             }
-            if (static_cast<size_t>(n_ccds) * s_sz <= avail_ws) {
+            if (s_ok && v4b_slots_fit(n_ccds, s_sz, avail_ws)) {
                 pool->dispatch_2d_ccd_hybrid(num_128_stripes, [&](const ThreadContext& ctx,
                                                                   size_t sb_str, size_t se_str) {
                     uint8_t* ccd_ws = base_ws + static_cast<size_t>(ctx.ccd_index) * s_sz;
-                    const size_t sb = sb_str * 128u;
-                    const size_t se = std::min(shard_bytes, se_str * 128u);
+                    const size_t sb = v4b_stripe_byte_end(sb_str, shard_bytes);
+                    const size_t se = v4b_stripe_byte_end(se_str, shard_bytes);
                     const size_t tile_b = 4u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
-                        run_tile(off, std::min(tile_b, se - off), ccd_ws,
+                    for (size_t off = sb; off < se; ) {
+                        const size_t cur_b = std::min(tile_b, se - off);
+                        run_tile(off, cur_b, ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
+                        off += cur_b;
                     }
                     if (do_sfence) sfence();
                 });
@@ -2880,16 +2919,18 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
         {
             const uint32_t team_sz = pool->num_threads();
             size_t p_tile = choose_plane_tile(shard_bytes, ParallelStrategy::ButterflyParallel, 1u);
-            while (p_tile > 32u && slot_ws_bytes(p_tile, team_sz) > avail_ws) p_tile = shrink_plane_tile_32(p_tile);
-            if (slot_ws_bytes(p_tile, team_sz) > avail_ws) {
+            while (p_tile > 32u && !v4b_slot_fits_one(slot_ws_bytes(p_tile, team_sz), avail_ws)) p_tile = shrink_plane_tile_32(p_tile);
+            if (!v4b_slot_fits_one(slot_ws_bytes(p_tile, team_sz), avail_ws)) {
                 run_single();
                 return CodecStatus::Ok;
             }
             const size_t tile_b = 4u * p_tile;
             pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
-                for (size_t off = 0; off < shard_bytes; off += tile_b) {
-                    run_tile(off, std::min(tile_b, shard_bytes - off), base_ws,
+                for (size_t off = 0; off < shard_bytes; ) {
+                    const size_t cur_b = std::min(tile_b, shard_bytes - off);
+                    run_tile(off, cur_b, base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
+                    off += cur_b;
                 }
                 if (do_sfence) sfence();
             });
@@ -2940,11 +2981,13 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
 
         auto run_single = [&]() noexcept {
             size_t p_tile = choose_plane_tile(shard_bytes, ParallelStrategy::SingleThread, 1u);
-            while (p_tile > 32u && slot_ws_bytes(p_tile, 1u) > avail_ws) p_tile = shrink_plane_tile_32(p_tile);
+            while (p_tile > 32u && !v4b_slot_fits_one(slot_ws_bytes(p_tile, 1u), avail_ws)) p_tile = shrink_plane_tile_32(p_tile);
             const size_t tile_b = 4u * p_tile;
-            for (size_t off = 0; off < shard_bytes; off += tile_b) {
+            for (size_t off = 0; off < shard_bytes; ) {
                 if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
-                run_tile(off, std::min(tile_b, shard_bytes - off), base_ws, 0u, 1u, nullptr);
+                const size_t cur_b = std::min(tile_b, shard_bytes - off);
+                run_tile(off, cur_b, base_ws, 0u, 1u, nullptr);
+                off += cur_b;
             }
             if (do_sfence) sfence();
         };
@@ -2961,12 +3004,15 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
         if (strat == ParallelStrategy::ShardChunkParallel && M2 == 1u && num_128_stripes >= 2u) {
             const uint32_t req_slots = static_cast<uint32_t>(std::min<size_t>(pool->num_threads(), num_128_stripes));
             size_t p_tile = choose_plane_tile(shard_bytes, strat, req_slots);
-            size_t s_sz = align64_sz(slot_ws_bytes(p_tile, 1u));
-            while (p_tile > 32u && static_cast<size_t>(req_slots) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, 1u), s_sz);
+            while (p_tile > 32u && (!s_ok || !v4b_slots_fit(req_slots, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes(p_tile, 1u));
+                s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, 1u), s_sz);
             }
-            const uint32_t max_fit = static_cast<uint32_t>(avail_ws / s_sz);
+            const uint32_t max_fit = (s_ok && s_sz > 0u)
+                ? static_cast<uint32_t>(std::min<size_t>(avail_ws / s_sz, std::numeric_limits<uint32_t>::max()))
+                : 0u;
             const uint32_t active_slots = static_cast<uint32_t>(
                 std::min<size_t>({static_cast<size_t>(pool->num_threads()), num_128_stripes, static_cast<size_t>(max_fit)}));
             if (active_slots >= 2u) {
@@ -2975,12 +3021,14 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
                     uint8_t* my_ws = base_ws + static_cast<size_t>(ctx.global_tid) * s_sz;
                     const size_t s_beg = v4b_mul_div_u32(num_128_stripes, cb, active_slots);
                     const size_t s_end = v4b_mul_div_u32(num_128_stripes, ce, active_slots);
-                    const size_t sb = s_beg * 128u;
-                    const size_t se = std::min(shard_bytes, s_end * 128u);
+                    const size_t sb = v4b_stripe_byte_end(s_beg, shard_bytes);
+                    const size_t se = v4b_stripe_byte_end(s_end, shard_bytes);
                     const size_t tile_b = 4u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
+                    for (size_t off = sb; off < se; ) {
                         if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
-                        run_tile(off, std::min(tile_b, se - off), my_ws, 0u, 1u, nullptr);
+                        const size_t cur_b = std::min(tile_b, se - off);
+                        run_tile(off, cur_b, my_ws, 0u, 1u, nullptr);
+                        off += cur_b;
                     }
                     if (do_sfence) sfence();
                 });
@@ -2992,21 +3040,24 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
             const uint32_t n_ccds = pool->num_active_ccds();
             const uint32_t max_team = max_pool_ccd_team(*pool);
             size_t p_tile = choose_plane_tile(shard_bytes, ParallelStrategy::Hybrid2DCCD, n_ccds);
-            size_t s_sz = align64_sz(slot_ws_bytes(p_tile, max_team));
-            while (p_tile > 32u && static_cast<size_t>(n_ccds) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, max_team), s_sz);
+            while (p_tile > 32u && (!s_ok || !v4b_slots_fit(n_ccds, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes(p_tile, max_team));
+                s_ok = v4b_slot_aligned(slot_ws_bytes(p_tile, max_team), s_sz);
             }
-            if (static_cast<size_t>(n_ccds) * s_sz <= avail_ws) {
+            if (s_ok && v4b_slots_fit(n_ccds, s_sz, avail_ws)) {
                 pool->dispatch_2d_ccd_hybrid(num_128_stripes, [&](const ThreadContext& ctx,
                                                                   size_t sb_str, size_t se_str) {
                     uint8_t* ccd_ws = base_ws + static_cast<size_t>(ctx.ccd_index) * s_sz;
-                    const size_t sb = sb_str * 128u;
-                    const size_t se = std::min(shard_bytes, se_str * 128u);
+                    const size_t sb = v4b_stripe_byte_end(sb_str, shard_bytes);
+                    const size_t se = v4b_stripe_byte_end(se_str, shard_bytes);
                     const size_t tile_b = 4u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
-                        run_tile(off, std::min(tile_b, se - off), ccd_ws,
+                    for (size_t off = sb; off < se; ) {
+                        const size_t cur_b = std::min(tile_b, se - off);
+                        run_tile(off, cur_b, ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
+                        off += cur_b;
                     }
                     if (do_sfence) sfence();
                 });
@@ -3017,16 +3068,18 @@ struct Regime2AVariant4BCodec::Impl : R2ADispatch {
         {
             const uint32_t team_sz = pool->num_threads();
             size_t p_tile = choose_plane_tile(shard_bytes, ParallelStrategy::ButterflyParallel, 1u);
-            while (p_tile > 32u && slot_ws_bytes(p_tile, team_sz) > avail_ws) p_tile = shrink_plane_tile_32(p_tile);
-            if (slot_ws_bytes(p_tile, team_sz) > avail_ws) {
+            while (p_tile > 32u && !v4b_slot_fits_one(slot_ws_bytes(p_tile, team_sz), avail_ws)) p_tile = shrink_plane_tile_32(p_tile);
+            if (!v4b_slot_fits_one(slot_ws_bytes(p_tile, team_sz), avail_ws)) {
                 run_single();
                 return CodecStatus::Ok;
             }
             const size_t tile_b = 4u * p_tile;
             pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
-                for (size_t off = 0; off < shard_bytes; off += tile_b) {
-                    run_tile(off, std::min(tile_b, shard_bytes - off), base_ws,
+                for (size_t off = 0; off < shard_bytes; ) {
+                    const size_t cur_b = std::min(tile_b, shard_bytes - off);
+                    run_tile(off, cur_b, base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
+                    off += cur_b;
                 }
                 if (do_sfence) sfence();
             });
@@ -3413,7 +3466,7 @@ size_t Regime2AVariant4BCodec::workspace_bytes(size_t shard_bytes) const noexcep
     if (strat == ParallelStrategy::ShardChunkParallel) {
         if (d.M2 > 1u) {
             num_slots = std::max<uint32_t>(1u, std::min<uint32_t>(d.max_team_threads, hw_ccds));
-            team_sz = std::max<uint32_t>(1u, (d.max_team_threads + num_slots - 1u) / num_slots);
+            team_sz = std::max<uint32_t>(1u, static_cast<uint32_t>(ceil_div_sz(d.max_team_threads, num_slots)));
         } else {
             num_slots = static_cast<uint32_t>(std::min<size_t>(d.max_team_threads, num_128_stripes));
             team_sz = 1u;
@@ -3423,7 +3476,7 @@ size_t Regime2AVariant4BCodec::workspace_bytes(size_t shard_bytes) const noexcep
         team_sz = d.max_team_threads;
     } else if (strat == ParallelStrategy::Hybrid2DCCD) {
         num_slots = std::max<uint32_t>(1u, std::min<uint32_t>(d.max_team_threads, hw_ccds));
-        team_sz = std::max<uint32_t>(1u, (d.max_team_threads + num_slots - 1u) / num_slots);
+        team_sz = std::max<uint32_t>(1u, static_cast<uint32_t>(ceil_div_sz(d.max_team_threads, num_slots)));
     }
     const size_t p_tile = d.choose_plane_tile(shard_bytes, strat, num_slots);
     const size_t min_single_raw = d.slot_ws_bytes(32u, 1u);

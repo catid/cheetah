@@ -4380,20 +4380,25 @@ void test_adversarial_api_misuse() {
                 uint8_t shard[128];
             };
             RepOverlap ro{};
+            // (f1) out_report overlapping out_report->error_indices (disjoint shards)
             ro.rep = make_rep(ro.idx, 4u);
             CHECK(cheetah_plan_locate(plan, S, co.data(), cr.data(), &ro.rep, cor_ws.data(), cor_wsb) ==
                   CHEETAH_INVALID_ARGUMENT);
             CHECK(cheetah_plan_correct(plan, S, mo.data(), mr.data(), od.data(), op.data(),
                                        CHEETAH_CORRECT_ALL, &ro.rep, cor_ws.data(), cor_wsb) ==
                   CHEETAH_INVALID_ARGUMENT);
+            // (f2) out_report overlapping a shard buffer (error_indices points to disjoint ext_idx!)
             auto co_ro = co; co_ro[0] = ro.shard;
-            ext_rep = make_rep(ext_idx, 4u);
+            ro.rep = make_rep(ext_idx, 4u);
             CHECK(cheetah_plan_locate(plan, S, co_ro.data(), cr.data(), &ro.rep, cor_ws.data(), cor_wsb) ==
                   CHEETAH_INVALID_ARGUMENT);
+            verify_rep_untouched(ro.rep, ext_idx, 4u);
+            // (f3) out_report->error_indices overlapping a shard buffer (out_report is disjoint ext_rep!)
+            for (int i = 0; i < 4; ++i) ro.idx[i] = kRepSentIdx;
             ext_rep = make_rep(ro.idx, 4u);
             CHECK(cheetah_plan_locate(plan, S, co_ro.data(), cr.data(), &ext_rep, cor_ws.data(), cor_wsb) ==
                   CHEETAH_INVALID_ARGUMENT);
-            verify_rep_untouched(ext_rep, ext_idx, 4u);
+            verify_rep_untouched(ext_rep, ro.idx, 4u);
             check_zero_mut();
 
             cheetah_plan_destroy(plan);
@@ -4579,6 +4584,7 @@ void test_adversarial_api_misuse() {
 
             // Partial 64B overlap between two in-place surviving shards (slot 0 corrupted, overlaps slot 1 by 64B)
             cheetah::AlignedBuffer part_slab(3u * S);
+            std::memset(part_slab.data(), 0, 3u * S);
             std::memcpy(part_slab.data(), orig_s.data(), S);
             part_slab.data()[0] ^= 0x55u;
             std::vector<uint8_t> snap_part(part_slab.data(), part_slab.data() + 3u * S);
@@ -4698,6 +4704,23 @@ void test_adversarial_api_misuse() {
         }
         CHECK(std::memcmp(out_d_s.data(), snap_od2.data(), K * S) == 0);
         CHECK(std::memcmp(out_p_s.data(), snap_op2.data(), R * S) == 0);
+
+        // Large decode_ex (W = 265 > 256) where the FINAL destination (W - 1) overlaps workspace:
+        // MUST return INVALID_ARGUMENT with ZERO bytes of workspace (or outputs) mutated!
+        {
+            fill_deterministic(enc_ws.data(), enc_wsb, 0xD3C0DEu);
+            std::vector<uint8_t> snap_ws(enc_ws.data(), enc_ws.data() + enc_wsb);
+            auto op_ws_ov = op_shuf;
+            op_ws_ov[64] = enc_ws.data() + 64u;
+            {
+                ScopedZeroAllocCheck guard("w_gt_256_decode_last_dest_overlaps_ws");
+                CHECK(cheetah_plan_decode_ex(plan, S, dec_o.data(), dec_r.data(), od_shuf.data(), op_ws_ov.data(),
+                                             CHEETAH_DECODE_ALL, enc_ws.data(), enc_wsb) == CHEETAH_INVALID_ARGUMENT);
+            }
+            CHECK(std::memcmp(enc_ws.data(), snap_ws.data(), enc_wsb) == 0);
+            CHECK(std::memcmp(out_d_s.data(), snap_od2.data(), K * S) == 0);
+            CHECK(std::memcmp(out_p_s.data(), snap_op2.data(), R * S) == 0);
+        }
 
         // Shuffled W=265 > 256 correct (CORRECT_ALL: erase 200 data + 60 parity + corrupt 5 surviving data; 2*5+260=270<=300)
         cheetah::AlignedBuffer wo(K * S), wr(R * S);
@@ -5079,32 +5102,121 @@ void test_adversarial_api_misuse() {
               CHEETAH_INVALID_ARGUMENT);
         verify_rep_untouched(rep, idx, 4u);
 
-        // 3c. Astra P1-2: Codec::decode & decode_all MUST NOT read poisoned non-erased destination entries!
+        // 3c. Astra P1-2: Codec::decode & decode_all MUST NOT read non-erased destination entries
+        //     (hardware-enforced with PROT_NONE guard page on non-erased slots [1..K-1] / [1..R-1]!).
         {
             std::vector<const uint8_t*> dec_o(K), dec_r(R);
-            std::vector<uint8_t*> poison_od(K, reinterpret_cast<uint8_t*>(uintptr_t{1u}));
-            std::vector<uint8_t*> poison_op(R, reinterpret_cast<uint8_t*>(uintptr_t{1u}));
             for (uint32_t i = 0u; i < K; ++i) dec_o[i] = orig_s.data() + i * S;
             for (uint32_t r = 0u; r < R; ++r) dec_r[r] = rec_s.data() + r * S;
-            dec_o[2] = nullptr;
-            dec_r[1] = nullptr;
-            poison_od[2] = out_d.data() + 2u * S;
-            poison_op[1] = out_p.data() + 1u * S;
-            std::memset(poison_od[2], 0xCC, S);
-            std::memset(poison_op[1], 0xCC, S);
+            dec_o[0] = nullptr;
+            dec_r[0] = nullptr;
+            std::memset(out_d.data(), 0xCC, S);
+            std::memset(out_p.data(), 0xCC, S);
+
+#if defined(__unix__) || defined(__APPLE__)
+            const long ps_raw = ::sysconf(_SC_PAGESIZE);
+            const size_t ps = (ps_raw > 0) ? static_cast<size_t>(ps_raw) : size_t{4096u};
+            void* map_d = ::mmap(nullptr, 2u * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void* map_p = ::mmap(nullptr, 2u * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            CHECK(map_d != MAP_FAILED && map_p != MAP_FAILED);
+            CHECK(::mprotect(static_cast<uint8_t*>(map_d) + ps, ps, PROT_NONE) == 0);
+            CHECK(::mprotect(static_cast<uint8_t*>(map_p) + ps, ps, PROT_NONE) == 0);
+            // Place entry [0] as the final pointer of page 0; entries [1..] lie in PROT_NONE page 1!
+            uint8_t** guard_od = reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(map_d) + ps) - 1;
+            uint8_t** guard_op = reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(map_p) + ps) - 1;
+            guard_od[0] = out_d.data();
+            guard_op[0] = out_p.data();
+            std::span<uint8_t*> sp_od(guard_od, K);
+            std::span<uint8_t*> sp_op(guard_op, R);
+            {
+                ScopedZeroAllocCheck guard("decode_prot_none_nonerased_dest");
+                CHECK(c.decode(S, dec_o, dec_r, sp_od, ews) == CHEETAH_SUCCESS);
+            }
+            CHECK(std::memcmp(out_d.data(), orig_s.data(), S) == 0);
+            std::memset(out_d.data(), 0xCC, S);
+            std::memset(out_p.data(), 0xCC, S);
+            {
+                ScopedZeroAllocCheck guard("decode_all_prot_none_nonerased_dest");
+                CHECK(c.decode_all(S, dec_o, dec_r, sp_od, sp_op, ews) == CHEETAH_SUCCESS);
+            }
+            CHECK(std::memcmp(out_d.data(), orig_s.data(), S) == 0);
+            CHECK(std::memcmp(out_p.data(), rec_s.data(), S) == 0);
+            ::munmap(map_d, 2u * ps);
+            ::munmap(map_p, 2u * ps);
+#else
+            std::vector<uint8_t*> poison_od(K, reinterpret_cast<uint8_t*>(uintptr_t{1u}));
+            std::vector<uint8_t*> poison_op(R, reinterpret_cast<uint8_t*>(uintptr_t{1u}));
+            poison_od[0] = out_d.data();
+            poison_op[0] = out_p.data();
             {
                 ScopedZeroAllocCheck guard("decode_poison_nonerased_dest");
                 CHECK(c.decode(S, dec_o, dec_r, poison_od, ews) == CHEETAH_SUCCESS);
             }
-            CHECK(std::memcmp(poison_od[2], orig_s.data() + 2u * S, S) == 0);
-            std::memset(poison_od[2], 0xCC, S);
-            std::memset(poison_op[1], 0xCC, S);
+            CHECK(std::memcmp(out_d.data(), orig_s.data(), S) == 0);
             {
                 ScopedZeroAllocCheck guard("decode_all_poison_nonerased_dest");
                 CHECK(c.decode_all(S, dec_o, dec_r, poison_od, poison_op, ews) == CHEETAH_SUCCESS);
             }
-            CHECK(std::memcmp(poison_od[2], orig_s.data() + 2u * S, S) == 0);
-            CHECK(std::memcmp(poison_op[1], rec_s.data() + 1u * S, S) == 0);
+            CHECK(std::memcmp(out_d.data(), orig_s.data(), S) == 0);
+            CHECK(std::memcmp(out_p.data(), rec_s.data(), S) == 0);
+#endif
+        }
+
+        // 3g. Astra R2: Literal nullptr optional destination ranges on C++20 Codec::correct +
+        //     hostile custom (size > 0, data == nullptr) range -> INVALID_ARGUMENT!
+        {
+            std::vector<uint8_t*> mo_v(K), mr_v(R);
+            std::vector<const uint8_t*> cr_v(R);
+            for (uint32_t i = 0u; i < K; ++i) mo_v[i] = orig_s.data() + i * S;
+            for (uint32_t r = 0u; r < R; ++r) { mr_v[r] = rec_s.data() + r * S; cr_v[r] = mr_v[r]; }
+
+            // Literal nullptr destinations on 3-arg DATA_ONLY, 4-arg CORRECT_ALL, and LOCATE_ONLY!
+            rep = make_rep(idx, 4u);
+            CHECK(c.correct(S, mo_v, cr_v, nullptr, &rep, cws) == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 0u && rep.num_erasures == 0u);
+
+            rep = make_rep(idx, 4u);
+            CHECK(c.correct(S, mo_v, mr_v, nullptr, nullptr, CHEETAH_CORRECT_ALL, &rep, cws) == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 0u && rep.num_erasures == 0u);
+
+            auto mo_er_v = mo_v; mo_er_v[0] = nullptr;
+            auto mr_er_v = mr_v; mr_er_v[0] = nullptr;
+            rep = make_rep(idx, 4u);
+            CHECK(c.correct(S, mo_er_v, mr_er_v, nullptr, nullptr, CHEETAH_CORRECT_LOCATE_ONLY, &rep, cws) ==
+                  CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 0u && rep.num_erasures == 2u);
+
+            // Hostile custom range with size() == K > 0 and data() == nullptr -> INVALID_ARGUMENT (zero null deref!)
+            struct NullDataConstRange {
+                size_t n;
+                const uint8_t* const* data() const noexcept { return nullptr; }
+                size_t size() const noexcept { return n; }
+            };
+            struct NullDataMutRange {
+                size_t n;
+                uint8_t* const* data() const noexcept { return nullptr; }
+                size_t size() const noexcept { return n; }
+            };
+            NullDataConstRange null_orig{K};
+            NullDataMutRange null_mut_orig{K};
+            std::vector<uint8_t*> od_v(K), op_v(R);
+            for (uint32_t i = 0u; i < K; ++i) od_v[i] = out_d.data() + i * S;
+            for (uint32_t r = 0u; r < R; ++r) op_v[r] = out_p.data() + r * S;
+
+            CHECK(c.encode(S, null_orig, mr_v, ews) == CHEETAH_INVALID_ARGUMENT);
+            CHECK(c.decode(S, null_orig, cr_v, od_v, ews) == CHEETAH_INVALID_ARGUMENT);
+            CHECK(c.decode_all(S, null_orig, cr_v, od_v, op_v, ews) == CHEETAH_INVALID_ARGUMENT);
+            CHECK(c.verify(S, null_orig, cr_v, vws) == CHEETAH_INVALID_ARGUMENT);
+            rep = make_rep(idx, 4u);
+            CHECK(c.locate(S, null_orig, cr_v, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
+            verify_rep_untouched(rep, idx, 4u);
+            rep = make_rep(idx, 4u);
+            CHECK(c.correct(S, null_mut_orig, cr_v, od_v, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
+            verify_rep_untouched(rep, idx, 4u);
+            rep = make_rep(idx, 4u);
+            CHECK(c.correct(S, null_mut_orig, mr_v, od_v, op_v, CHEETAH_CORRECT_ALL, &rep, cws) ==
+                  CHEETAH_INVALID_ARGUMENT);
+            verify_rep_untouched(rep, idx, 4u);
         }
 
         // 3d. Astra P2: AlignedBuffer::ensure(SIZE_MAX) strong exception safety (old buffer & bytes preserved!)

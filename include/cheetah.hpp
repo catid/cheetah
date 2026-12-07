@@ -90,25 +90,41 @@ template <typename R>
 inline constexpr bool kIsDirectMutVoidRange =
     std::is_same_v<RangeElemPtr<R>, void*>;
 
+template <typename R>
+struct OptionalRangeElemPtr {
+    using type = RangeElemPtr<R>;
+};
+template <>
+struct OptionalRangeElemPtr<std::nullptr_t> {
+    using type = void*;
+};
+template <typename R>
+using OptionalRangeElemPtr_t = typename OptionalRangeElemPtr<std::remove_cvref_t<R>>::type;
+
 template <ContiguousPointerRange R>
 inline bool extract_range_view(const R& r,
                                const RangeElemPtr<R>*& out_ptr,
                                size_t& out_size) noexcept {
-    if constexpr (noexcept(std::data(r)) && noexcept(std::size(r))) {
+    if constexpr (noexcept(out_ptr = std::data(r)) &&
+                  noexcept(out_size = static_cast<size_t>(std::size(r)))) {
         out_ptr = std::data(r);
         out_size = static_cast<size_t>(std::size(r));
-        return true;
     } else {
         try {
             out_ptr = std::data(r);
             out_size = static_cast<size_t>(std::size(r));
-            return true;
         } catch (...) {
             out_ptr = nullptr;
             out_size = 0u;
             return false;
         }
     }
+    if (out_size > 0u && out_ptr == nullptr) {
+        out_ptr = nullptr;
+        out_size = 0u;
+        return false;
+    }
+    return true;
 }
 }  // namespace detail
 
@@ -909,7 +925,7 @@ public:
 
         size_t out_orig_sz = 0u;
         constexpr bool kOutOrigIsNull = std::is_same_v<std::remove_cvref_t<OutOrigRange>, std::nullptr_t>;
-        using OutOrigPtrT = std::conditional_t<kOutOrigIsNull, void*, detail::RangeElemPtr<OutOrigRange>>;
+        using OutOrigPtrT = detail::OptionalRangeElemPtr_t<OutOrigRange>;
         const OutOrigPtrT* out_orig_raw = nullptr;
         if constexpr (!kOutOrigIsNull) {
             if (!detail::extract_range_view(recovered_original, out_orig_raw, out_orig_sz) ||
@@ -1021,7 +1037,7 @@ public:
 
         size_t out_orig_sz = 0u;
         constexpr bool kOutOrigIsNull = std::is_same_v<std::remove_cvref_t<OutOrigRange>, std::nullptr_t>;
-        using OutOrigPtrT = std::conditional_t<kOutOrigIsNull, void*, detail::RangeElemPtr<OutOrigRange>>;
+        using OutOrigPtrT = detail::OptionalRangeElemPtr_t<OutOrigRange>;
         const OutOrigPtrT* out_orig_raw = nullptr;
         if constexpr (!kOutOrigIsNull) {
             if (!detail::extract_range_view(recovered_original, out_orig_raw, out_orig_sz) ||
@@ -1032,7 +1048,7 @@ public:
 
         size_t out_rec_sz = 0u;
         constexpr bool kOutRecIsNull = std::is_same_v<std::remove_cvref_t<OutRecRange>, std::nullptr_t>;
-        using OutRecPtrT = std::conditional_t<kOutRecIsNull, void*, detail::RangeElemPtr<OutRecRange>>;
+        using OutRecPtrT = detail::OptionalRangeElemPtr_t<OutRecRange>;
         const OutRecPtrT* out_rec_raw = nullptr;
         if constexpr (!kOutRecIsNull) {
             if (!detail::extract_range_view(recovered_recovery, out_rec_raw, out_rec_sz) ||

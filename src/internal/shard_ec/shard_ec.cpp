@@ -7135,6 +7135,14 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             }
         }
         if (s_D0 > 0u) {
+            if (out_report != nullptr && !locate_only && recovered_original != nullptr) {
+                overlap::ByteSpan tmp_out_orig{};
+                if (overlap::ptr_array_span(recovered_original, K, tmp_out_orig) &&
+                    (overlap::spans_overlap(meta.rep, tmp_out_orig) ||
+                     overlap::spans_overlap(meta.idx, tmp_out_orig))) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
             write_report_failure(out_report, s_D0);
             return CHEETAH_NEED_MORE_DATA;
         }
@@ -7192,6 +7200,36 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     }
     const uint32_t s = s_D + s_P;
     if (s > R) {
+        // Before writing failure report, verify out_report / error_indices do NOT overlap
+        // caller workspace or supplied active recovery pointer arrays (never mutate aliased memory!).
+        if (out_report != nullptr) {
+            if (workspace != nullptr && workspace_bytes > 0u &&
+                overlap::span_valid(workspace, workspace_bytes)) {
+                const overlap::ByteSpan ws_tmp = overlap::make_span(workspace, workspace_bytes);
+                if (overlap::spans_overlap(meta.rep, ws_tmp) ||
+                    overlap::spans_overlap(meta.idx, ws_tmp)) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+            if (!locate_only) {
+                if (s_D > 0u && recovered_original != nullptr) {
+                    overlap::ByteSpan tmp_out_orig{};
+                    if (overlap::ptr_array_span(recovered_original, K, tmp_out_orig) &&
+                        (overlap::spans_overlap(meta.rep, tmp_out_orig) ||
+                         overlap::spans_overlap(meta.idx, tmp_out_orig))) {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
+                }
+                if (correct_all && recovered_recovery != nullptr) {
+                    overlap::ByteSpan tmp_out_rec{};
+                    if (overlap::ptr_array_span(recovered_recovery, R, tmp_out_rec) &&
+                        (overlap::spans_overlap(meta.rep, tmp_out_rec) ||
+                         overlap::spans_overlap(meta.idx, tmp_out_rec))) {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
+                }
+            }
+        }
         write_report_failure(out_report, s);
         return CHEETAH_NEED_MORE_DATA;
     }

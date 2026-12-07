@@ -93,6 +93,19 @@ inline constexpr size_t v3b_mul_div_u32(size_t n, size_t b, uint32_t d) noexcept
     return q * b + static_cast<size_t>((static_cast<uint64_t>(r) * static_cast<uint64_t>(b)) / d);
 }
 
+inline constexpr bool v3b_slot_fits_one(size_t raw, size_t avail) noexcept {
+    return raw != kWorkspaceOverflow && raw <= avail;
+}
+
+inline constexpr bool v3b_slot_aligned(size_t raw, size_t& out) noexcept {
+    return raw != kWorkspaceOverflow && checked_align64_sz(raw, out);
+}
+
+inline constexpr bool v3b_slots_fit(uint32_t count, size_t s_sz, size_t avail) noexcept {
+    size_t prod = 0u;
+    return s_sz > 0u && checked_mul_sz(static_cast<size_t>(count), s_sz, prod) && prod <= avail;
+}
+
 }  // namespace
 
 struct Regime2AVariant3BCodec::DecodePlan::Data {
@@ -872,14 +885,15 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
 
         auto run_single = [&]() noexcept {
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, ParallelStrategy::SingleThread, 1u);
-            while (p_tile > 32u && slot_ws_bytes_for(wm, p_tile, 1u) > avail_ws) {
+            while (p_tile > 32u && !v3b_slot_fits_one(slot_ws_bytes_for(wm, p_tile, 1u), avail_ws)) {
                 p_tile = shrink_plane_tile_32(p_tile);
             }
             const size_t tile_b = 2u * p_tile;
-            for (size_t off = 0; off < shard_bytes; off += tile_b) {
+            for (size_t off = 0; off < shard_bytes; ) {
                 const size_t cur_b = std::min(tile_b, shard_bytes - off);
                 recover_single_blk_tile_coop(shards, erased_mask, target_blk, off, cur_b / 2u,
                                              base_ws, 0u, 1u, nullptr);
+                off += cur_b;
             }
             if (use_nt_stores) sfence();
         };
@@ -889,12 +903,15 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
         if (strat == ParallelStrategy::ShardChunkParallel && num_stripes >= 2u) {
             const uint32_t req_slots = static_cast<uint32_t>(std::min<size_t>(pool->num_threads(), num_stripes));
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, strat, req_slots);
-            size_t s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, 1u));
-            while (p_tile > 32u && static_cast<size_t>(req_slots) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, 1u), s_sz);
+            while (p_tile > 32u && (!s_ok || !v3b_slots_fit(req_slots, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, 1u));
+                s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, 1u), s_sz);
             }
-            const uint32_t max_fit = static_cast<uint32_t>(avail_ws / s_sz);
+            const uint32_t max_fit = (s_ok && s_sz > 0u)
+                ? static_cast<uint32_t>(std::min<size_t>(avail_ws / s_sz, std::numeric_limits<uint32_t>::max()))
+                : 0u;
             const uint32_t active_slots = static_cast<uint32_t>(
                 std::min<size_t>({static_cast<size_t>(pool->num_threads()), num_stripes, static_cast<size_t>(max_fit)}));
             if (active_slots >= 2u) {
@@ -904,10 +921,11 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
                     const size_t sb = v3b_mul_div_u32(num_stripes, cb, active_slots) * 64u;
                     const size_t se = std::min(shard_bytes, v3b_mul_div_u32(num_stripes, ce, active_slots) * 64u);
                     const size_t tile_b = 2u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
+                    for (size_t off = sb; off < se; ) {
                         const size_t cur_b = std::min(tile_b, se - off);
                         recover_single_blk_tile_coop(shards, erased_mask, target_blk, off, cur_b / 2u,
                                                      my_ws, 0u, 1u, nullptr);
+                        off += cur_b;
                     }
                     if (use_nt_stores) sfence();
                 });
@@ -919,22 +937,24 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
             const uint32_t n_ccds = pool->num_active_ccds();
             const uint32_t max_team = max_pool_ccd_team(*pool);
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, ParallelStrategy::Hybrid2DCCD, n_ccds);
-            size_t s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, max_team));
-            while (p_tile > 32u && static_cast<size_t>(n_ccds) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, max_team), s_sz);
+            while (p_tile > 32u && (!s_ok || !v3b_slots_fit(n_ccds, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, max_team));
+                s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, max_team), s_sz);
             }
-            if (static_cast<size_t>(n_ccds) * s_sz <= avail_ws) {
+            if (s_ok && v3b_slots_fit(n_ccds, s_sz, avail_ws)) {
                 pool->dispatch_2d_ccd_hybrid(num_stripes, [&](const ThreadContext& ctx,
                                                               size_t sb_str, size_t se_str) {
                     uint8_t* ccd_ws = base_ws + static_cast<size_t>(ctx.ccd_index) * s_sz;
                     const size_t sb = sb_str * 64u;
                     const size_t se = se_str * 64u;
                     const size_t tile_b = 2u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
+                    for (size_t off = sb; off < se; ) {
                         const size_t cur_b = std::min(tile_b, se - off);
                         recover_single_blk_tile_coop(shards, erased_mask, target_blk, off, cur_b / 2u,
                                                      ccd_ws, ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
+                        off += cur_b;
                     }
                     if (use_nt_stores) sfence();
                 });
@@ -945,16 +965,17 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
         {
             const uint32_t team_sz = pool->num_threads();
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, ParallelStrategy::ButterflyParallel, 1u);
-            while (p_tile > 32u && slot_ws_bytes_for(wm, p_tile, team_sz) > avail_ws) {
+            while (p_tile > 32u && !v3b_slot_fits_one(slot_ws_bytes_for(wm, p_tile, team_sz), avail_ws)) {
                 p_tile = shrink_plane_tile_32(p_tile);
             }
-            if (slot_ws_bytes_for(wm, p_tile, team_sz) > avail_ws) { run_single(); return CodecStatus::Ok; }
+            if (!v3b_slot_fits_one(slot_ws_bytes_for(wm, p_tile, team_sz), avail_ws)) { run_single(); return CodecStatus::Ok; }
             const size_t tile_b = 2u * p_tile;
             pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
-                for (size_t off = 0; off < shard_bytes; off += tile_b) {
+                for (size_t off = 0; off < shard_bytes; ) {
                     const size_t cur_b = std::min(tile_b, shard_bytes - off);
                     recover_single_blk_tile_coop(shards, erased_mask, target_blk, off, cur_b / 2u,
                                                  base_ws, ctx.global_tid, ctx.num_threads, ctx.global_barrier);
+                    off += cur_b;
                 }
                 if (use_nt_stores) sfence();
             });
@@ -1863,15 +1884,16 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
 
         auto run_single = [&]() noexcept {
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, ParallelStrategy::SingleThread, 1u);
-            while (p_tile > 32u && slot_ws_bytes_for(wm, p_tile, 1u) > avail_ws) {
+            while (p_tile > 32u && !v3b_slot_fits_one(slot_ws_bytes_for(wm, p_tile, 1u), avail_ws)) {
                 p_tile = shrink_plane_tile_32(p_tile);
             }
             const size_t tile_b = 2u * p_tile;
-            for (size_t off = 0; off < shard_bytes; off += tile_b) {
+            for (size_t off = 0; off < shard_bytes; ) {
                 if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
                 const size_t cur_b = std::min(tile_b, shard_bytes - off);
                 encode_tile_coop(data_shards, parity_shards, verify_rec_shards, base_byte_off + off,
                                  cur_b / 2u, base_ws, 0u, 1u, nullptr, parity_write_mask, vctx);
+                off += cur_b;
             }
             if (do_sfence) sfence();
         };
@@ -1884,12 +1906,15 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
         if (strat == ParallelStrategy::ShardChunkParallel && num_stripes >= 2u) {
             const uint32_t req_slots = static_cast<uint32_t>(std::min<size_t>(pool->num_threads(), num_stripes));
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, strat, req_slots);
-            size_t s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, 1u));
-            while (p_tile > 32u && static_cast<size_t>(req_slots) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, 1u), s_sz);
+            while (p_tile > 32u && (!s_ok || !v3b_slots_fit(req_slots, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, 1u));
+                s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, 1u), s_sz);
             }
-            const uint32_t max_fit = static_cast<uint32_t>(avail_ws / s_sz);
+            const uint32_t max_fit = (s_ok && s_sz > 0u)
+                ? static_cast<uint32_t>(std::min<size_t>(avail_ws / s_sz, std::numeric_limits<uint32_t>::max()))
+                : 0u;
             const uint32_t active_slots = static_cast<uint32_t>(
                 std::min<size_t>({static_cast<size_t>(pool->num_threads()), num_stripes, static_cast<size_t>(max_fit)}));
             if (active_slots >= 2u) {
@@ -1901,12 +1926,13 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
                     const size_t sb = s_beg * 64u;
                     const size_t se = std::min(shard_bytes, s_end * 64u);
                     const size_t tile_b = 2u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
+                    for (size_t off = sb; off < se; ) {
                         if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
                         const size_t cur_b = std::min(tile_b, se - off);
                         encode_tile_coop(data_shards, parity_shards, verify_rec_shards,
                                          base_byte_off + off, cur_b / 2u, my_ws, 0u, 1u, nullptr,
                                          parity_write_mask, vctx);
+                        off += cur_b;
                     }
                     if (do_sfence) sfence();
                 });
@@ -1918,24 +1944,26 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
             const uint32_t n_ccds = pool->num_active_ccds();
             const uint32_t max_team = max_pool_ccd_team(*pool);
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, ParallelStrategy::Hybrid2DCCD, n_ccds);
-            size_t s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, max_team));
-            while (p_tile > 32u && static_cast<size_t>(n_ccds) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, max_team), s_sz);
+            while (p_tile > 32u && (!s_ok || !v3b_slots_fit(n_ccds, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, max_team));
+                s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, max_team), s_sz);
             }
-            if (static_cast<size_t>(n_ccds) * s_sz <= avail_ws) {
+            if (s_ok && v3b_slots_fit(n_ccds, s_sz, avail_ws)) {
                 pool->dispatch_2d_ccd_hybrid(num_stripes, [&](const ThreadContext& ctx,
                                                               size_t sb_str, size_t se_str) {
                     uint8_t* ccd_ws = base_ws + static_cast<size_t>(ctx.ccd_index) * s_sz;
                     const size_t sb = sb_str * 64u;
                     const size_t se = se_str * 64u;
                     const size_t tile_b = 2u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
+                    for (size_t off = sb; off < se; ) {
                         const size_t cur_b = std::min(tile_b, se - off);
                         encode_tile_coop(data_shards, parity_shards, verify_rec_shards,
                                          base_byte_off + off, cur_b / 2u, ccd_ws, ctx.local_tid,
                                          ctx.ccd_team_size, ctx.ccd_barrier, parity_write_mask,
                                          vctx);
+                        off += cur_b;
                     }
                     if (do_sfence) sfence();
                 });
@@ -1947,20 +1975,21 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
         {
             const uint32_t team_sz = pool->num_threads();
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, ParallelStrategy::ButterflyParallel, 1u);
-            while (p_tile > 32u && slot_ws_bytes_for(wm, p_tile, team_sz) > avail_ws) {
+            while (p_tile > 32u && !v3b_slot_fits_one(slot_ws_bytes_for(wm, p_tile, team_sz), avail_ws)) {
                 p_tile = shrink_plane_tile_32(p_tile);
             }
-            if (slot_ws_bytes_for(wm, p_tile, team_sz) > avail_ws) {
+            if (!v3b_slot_fits_one(slot_ws_bytes_for(wm, p_tile, team_sz), avail_ws)) {
                 run_single();
                 return CodecStatus::Ok;
             }
             const size_t tile_b = 2u * p_tile;
             pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
-                for (size_t off = 0; off < shard_bytes; off += tile_b) {
+                for (size_t off = 0; off < shard_bytes; ) {
                     const size_t cur_b = std::min(tile_b, shard_bytes - off);
                     encode_tile_coop(data_shards, parity_shards, verify_rec_shards,
                                      base_byte_off + off, cur_b / 2u, base_ws, ctx.global_tid,
                                      ctx.num_threads, ctx.global_barrier, parity_write_mask, vctx);
+                    off += cur_b;
                 }
                 if (do_sfence) sfence();
             });
@@ -2011,14 +2040,15 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
 
         auto run_single = [&]() noexcept {
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, ParallelStrategy::SingleThread, 1u);
-            while (p_tile > 32u && slot_ws_bytes_for(wm, p_tile, 1u) > avail_ws) {
+            while (p_tile > 32u && !v3b_slot_fits_one(slot_ws_bytes_for(wm, p_tile, 1u), avail_ws)) {
                 p_tile = shrink_plane_tile_32(p_tile);
             }
             const size_t tile_b = 2u * p_tile;
-            for (size_t off = 0; off < shard_bytes; off += tile_b) {
+            for (size_t off = 0; off < shard_bytes; ) {
                 if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
                 const size_t cur_b = std::min(tile_b, shard_bytes - off);
                 run_tile(base_byte_off + off, cur_b / 2u, base_ws, 0u, 1u, nullptr);
+                off += cur_b;
             }
             if (do_sfence) sfence();
         };
@@ -2035,12 +2065,15 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
         if (strat == ParallelStrategy::ShardChunkParallel && num_stripes >= 2u) {
             const uint32_t req_slots = static_cast<uint32_t>(std::min<size_t>(pool->num_threads(), num_stripes));
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, strat, req_slots);
-            size_t s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, 1u));
-            while (p_tile > 32u && static_cast<size_t>(req_slots) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, 1u), s_sz);
+            while (p_tile > 32u && (!s_ok || !v3b_slots_fit(req_slots, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, 1u));
+                s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, 1u), s_sz);
             }
-            const uint32_t max_fit = static_cast<uint32_t>(avail_ws / s_sz);
+            const uint32_t max_fit = (s_ok && s_sz > 0u)
+                ? static_cast<uint32_t>(std::min<size_t>(avail_ws / s_sz, std::numeric_limits<uint32_t>::max()))
+                : 0u;
             const uint32_t active_slots = static_cast<uint32_t>(
                 std::min<size_t>({static_cast<size_t>(pool->num_threads()), num_stripes, static_cast<size_t>(max_fit)}));
             if (active_slots >= 2u) {
@@ -2052,10 +2085,11 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
                     const size_t sb = s_beg * 64u;
                     const size_t se = std::min(shard_bytes, s_end * 64u);
                     const size_t tile_b = 2u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
+                    for (size_t off = sb; off < se; ) {
                         if (vctx && vctx->mismatch->load(std::memory_order_relaxed) != 0u) return;
                         const size_t cur_b = std::min(tile_b, se - off);
                         run_tile(base_byte_off + off, cur_b / 2u, my_ws, 0u, 1u, nullptr);
+                        off += cur_b;
                     }
                     if (do_sfence) sfence();
                 });
@@ -2067,22 +2101,24 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
             const uint32_t n_ccds = pool->num_active_ccds();
             const uint32_t max_team = max_pool_ccd_team(*pool);
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, ParallelStrategy::Hybrid2DCCD, n_ccds);
-            size_t s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, max_team));
-            while (p_tile > 32u && static_cast<size_t>(n_ccds) * s_sz > avail_ws) {
+            size_t s_sz = 0u;
+            bool s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, max_team), s_sz);
+            while (p_tile > 32u && (!s_ok || !v3b_slots_fit(n_ccds, s_sz, avail_ws))) {
                 p_tile = shrink_plane_tile_32(p_tile);
-                s_sz = align64_sz(slot_ws_bytes_for(wm, p_tile, max_team));
+                s_ok = v3b_slot_aligned(slot_ws_bytes_for(wm, p_tile, max_team), s_sz);
             }
-            if (static_cast<size_t>(n_ccds) * s_sz <= avail_ws) {
+            if (s_ok && v3b_slots_fit(n_ccds, s_sz, avail_ws)) {
                 pool->dispatch_2d_ccd_hybrid(num_stripes, [&](const ThreadContext& ctx,
                                                               size_t sb_str, size_t se_str) {
                     uint8_t* ccd_ws = base_ws + static_cast<size_t>(ctx.ccd_index) * s_sz;
                     const size_t sb = sb_str * 64u;
                     const size_t se = se_str * 64u;
                     const size_t tile_b = 2u * p_tile;
-                    for (size_t off = sb; off < se; off += tile_b) {
+                    for (size_t off = sb; off < se; ) {
                         const size_t cur_b = std::min(tile_b, se - off);
                         run_tile(base_byte_off + off, cur_b / 2u, ccd_ws,
                                  ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier);
+                        off += cur_b;
                     }
                     if (do_sfence) sfence();
                 });
@@ -2094,19 +2130,20 @@ struct Regime2AVariant3BCodec::Impl : R2ADispatch {
         {
             const uint32_t team_sz = pool->num_threads();
             size_t p_tile = choose_plane_tile_for(wm, shard_bytes, ParallelStrategy::ButterflyParallel, 1u);
-            while (p_tile > 32u && slot_ws_bytes_for(wm, p_tile, team_sz) > avail_ws) {
+            while (p_tile > 32u && !v3b_slot_fits_one(slot_ws_bytes_for(wm, p_tile, team_sz), avail_ws)) {
                 p_tile = shrink_plane_tile_32(p_tile);
             }
-            if (slot_ws_bytes_for(wm, p_tile, team_sz) > avail_ws) {
+            if (!v3b_slot_fits_one(slot_ws_bytes_for(wm, p_tile, team_sz), avail_ws)) {
                 run_single();
                 return CodecStatus::Ok;
             }
             const size_t tile_b = 2u * p_tile;
             pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
-                for (size_t off = 0; off < shard_bytes; off += tile_b) {
+                for (size_t off = 0; off < shard_bytes; ) {
                     const size_t cur_b = std::min(tile_b, shard_bytes - off);
                     run_tile(base_byte_off + off, cur_b / 2u, base_ws,
                              ctx.global_tid, ctx.num_threads, ctx.global_barrier);
+                    off += cur_b;
                 }
                 if (do_sfence) sfence();
             });
@@ -2521,7 +2558,7 @@ size_t Regime2AVariant3BCodec::workspace_bytes(size_t shard_bytes) const noexcep
     } else if (strat == ParallelStrategy::Hybrid2DCCD) {
         const uint32_t hw_ccds = d.hw_num_ccds;
         num_slots = std::max<uint32_t>(1u, std::min<uint32_t>(d.max_team_threads, hw_ccds));
-        team_sz = std::max<uint32_t>(1u, (d.max_team_threads + num_slots - 1u) / num_slots);
+        team_sz = std::max<uint32_t>(1u, static_cast<uint32_t>(ceil_div_sz(d.max_team_threads, num_slots)));
     }
     const uint32_t dec_wm = d.dec_work_M();
     const uint32_t enc_wm = d.enc_work_M();

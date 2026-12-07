@@ -315,8 +315,9 @@ CHEETAH_EXPORT size_t cheetah_plan_workspace_bytes(const CheetahPlan* plan,
 /*
     Zero-allocation systematic encode using a prebuilt plan.
     Thread-safe across concurrent callers with disjoint `workspace` and output buffers.
-    All recovery_data[] output buffers, original_data[] inputs, pointer arrays, and
-    `workspace` must be mutually non-overlapping.
+    All writable recovery_data[] output buffers and `workspace` must be mutually
+    non-overlapping and disjoint from original_data[] inputs, pointer arrays, and `plan`
+    (read-only original_data[] inputs may share backing storage, e.g. zero-page dedup).
 */
 CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
                                                  size_t buffer_bytes,
@@ -329,9 +330,10 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
     Zero-allocation systematic decode recovering all lost original shards.
       original_data[i] == NULL => lost original shard written to recovered_original[i].
       recovery_data[j] == NULL => lost recovery shard (no output buffer required).
-    All writable recovered_original[] buffers (for lost indices), readable surviving
-    original_data[] / recovery_data[] shards, pointer arrays, and `workspace` must be
-    mutually non-overlapping (and disjoint across concurrent calls).
+    All writable recovered_original[] buffers (for lost indices) and `workspace` must be
+    mutually non-overlapping and disjoint from surviving original_data[] / recovery_data[]
+    shards, pointer arrays, and `plan` (and disjoint across concurrent calls; read-only
+    surviving input shards may share backing storage, e.g. zero-page dedup).
 */
 CHEETAH_EXPORT CheetahResult cheetah_plan_decode(const CheetahPlan* plan,
                                                  size_t buffer_bytes,
@@ -345,8 +347,9 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_decode(const CheetahPlan* plan,
     Extended zero-allocation decode supporting CHEETAH_DECODE_DATA_ONLY or CHEETAH_DECODE_ALL.
     When CHEETAH_DECODE_ALL is specified, recovered_recovery[j] must provide a writable
     64B-aligned output buffer for every index j where recovery_data[j] == NULL.
-    All writable output buffers, surviving input shards, pointer arrays, and `workspace`
-    must be mutually non-overlapping (and disjoint across concurrent calls).
+    All writable output buffers and `workspace` must be mutually non-overlapping and
+    disjoint from surviving input shards, pointer arrays, and `plan` (and disjoint across
+    concurrent calls; read-only surviving input shards may share backing storage).
 */
 CHEETAH_EXPORT CheetahResult cheetah_plan_decode_ex(const CheetahPlan* plan,
                                                     size_t buffer_bytes,
