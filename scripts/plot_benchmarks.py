@@ -1177,7 +1177,7 @@ def plot_headline_large_mt_b_random_dec(rows: List[Dict[str, Any]], out_path: Pa
     ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
 
     box_kw = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="#E2E8F0", linewidth=0.8, pad=3.0)
-    ax.text(490, ymax_top * 0.85, "Cheetah AUTO Beats Leopard at Every Point;\nFAFFT Leads 2 GiB DRAM Random",
+    ax.text(490, ymax_top * 0.85, "Cheetah AUTO Beats Leopard at Every Point;\nFAFFT Leads N=32,896 DRAM Random",
             fontsize=9.2, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
 
     fafft_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "cheetah_fafft"), None)
@@ -1706,9 +1706,17 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
                 return float(r[field])
         return None
 
+    n_vals = [lut[(isa, s, 64, "encode")]["N"] for s, _ in active]
+    n_lo, n_hi = min(n_vals), max(n_vals)
+    n_range_txt = (
+        f"N = {n_lo:,} to {n_hi:,} (2²⁴) Shards"
+        if n_hi == 16777216
+        else (f"N = {n_lo:,} to {n_hi:,} Shards" if n_lo != n_hi else f"N = {n_lo:,} Shards")
+    )
+
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13.6, 9.8), dpi=300, sharex=True)
     fig.suptitle(
-        "Cheetah-RS Shard-Level Error Detection & Self-Healing: N = 14 to 16,777,216 (2²⁴) Shards\n"
+        f"Cheetah-RS Shard-Level Error Detection & Self-Healing: {n_range_txt}\n"
         f"Zero Wire-Format Changes (2e + s ≤ R Exact MDS) • {isa_disp} • Threadripper 9980X",
         y=0.986, fontweight="bold", color="#0F172A",
     )
@@ -1789,7 +1797,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
                 ha="center", va="center", fontsize=7.6, fontweight="bold", color="#0F172A",
                 bbox=c_box, arrowprops=dict(color="#0072B2", **akw), zorder=12,
             )
-        v8_e16 = get_metric("4194248+56_4K", 64, ("correct_bige",), "throughput_gbs")
+        v8_e16 = get_metric("4194248+56_4K", 64, ("correct_bige", "correct_mix"), "throughput_gbs")
         if v8_e16:
             ax1.annotate(
                 f"4.19M (16 GiB data)\ne=16: {v8_e16:.1f} GB/s",
@@ -1799,9 +1807,11 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
             )
         v9_c1 = get_metric("16777152+64_4K", 64, ("correct_1e",), "throughput_gbs")
         v9_v = get_metric("16777152+64_4K", 64, ("verify_clean",), "throughput_gbs")
+        v9_r1e = get_metric("16777152+64_4K", 64, ("correct_1e",), "ratio_vs_encode")
         if v9_c1 and v9_v:
+            r1e_line = f"\n({v9_r1e:.2f}× Encode Time!)" if v9_r1e is not None else ""
             ax1.annotate(
-                f"16.7M (2²⁴, 64 GiB data)\nVerify {v9_v:.1f} • 1e {v9_c1:.1f} GB/s\n(1.00× Encode Time!)",
+                f"16.7M (2²⁴, 64 GiB data)\nVerify {v9_v:.1f} • 1e {v9_c1:.1f} GB/s{r1e_line}",
                 xy=(9 + offsets[3], v9_c1), xytext=(8.72, 760.0),
                 ha="center", va="center", fontsize=7.7, fontweight="bold", color="#9A3412",
                 bbox=h_box, arrowprops=dict(color="#D55E00", **akw), zorder=12,
@@ -1851,15 +1861,22 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
     if len(active) == 10:
         ver_ratios = [v for v in (get_metric(s, 64, ("verify_clean",), "ratio_vs_encode") for s, _ in active) if v is not None]
         c0_ratios = [v for v in (get_metric(s, 64, ("correct_0e",), "ratio_vs_encode") for s, _ in active) if v is not None]
-        ver_rng = f"{min(ver_ratios):.2f}×–{max(ver_ratios):.2f}×" if ver_ratios else "≤1.0×"
-        c0_rng = f"{min(c0_ratios):.2f}×–{max(c0_ratios):.2f}×" if c0_ratios else "≤1.3×"
-        ax2.text(
-            7.45, 0.44, f"1.0× Parity Band: Fused Verify Runs at {ver_rng} Encode Time\nAcross All 10 Plotted 64T Shapes (Correct 0-err: {c0_rng})",
-            ha="center", va="center", fontsize=7.8, fontweight="bold", color="#166534",
-            bbox=dict(facecolor="#F0FDF4", alpha=0.96, edgecolor="#86EFAC", lw=0.85, pad=2.6), zorder=11,
-        )
+        if ver_ratios:
+            ver_rng = f"{min(ver_ratios):.2f}×–{max(ver_ratios):.2f}×"
+            n_v = len(ver_ratios)
+            scope_lbl = f"All {n_v} Plotted 64T Shapes" if n_v == len(active) else f"{n_v}/{len(active)} Plotted 64T Shapes"
+            if c0_ratios:
+                c0_rng = f"{min(c0_ratios):.2f}×–{max(c0_ratios):.2f}×"
+                c0_part = f" (Correct 0-err: {c0_rng})" if len(c0_ratios) == n_v else f" (Correct 0-err {len(c0_ratios)}/{len(active)}: {c0_rng})"
+            else:
+                c0_part = ""
+            ax2.text(
+                7.45, 0.44, f"1.0× Parity Band: Fused Verify Runs at {ver_rng} Encode Time\nAcross {scope_lbl}{c0_part}",
+                ha="center", va="center", fontsize=7.8, fontweight="bold", color="#166534",
+                bbox=dict(facecolor="#F0FDF4", alpha=0.96, edgecolor="#86EFAC", lw=0.85, pad=2.6), zorder=11,
+            )
         r9_1e = get_metric("16777152+64_4K", 64, ("correct_1e",), "ratio_vs_encode")
-        r9_16 = get_metric("16777152+64_4K", 64, ("correct_bige",), "ratio_vs_encode")
+        r9_16 = get_metric("16777152+64_4K", 64, ("correct_bige", "correct_mix"), "ratio_vs_encode")
         if r9_1e and r9_16:
             ax2.annotate(
                 f"16.7M (64 GiB data)\n1e: {r9_1e:.2f}× • e=16: {r9_16:.2f}× enc time",
@@ -1870,10 +1887,15 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
                 zorder=12,
             )
 
+    footer_line2 = (
+        "Large-e bars/points show e=16 (200+50, 4.19M, 16.7M), e=20 (192+64), e=100 (12K..524K); Direct GF(2⁸) (R=4) shows mixed e=1, s=2; GiB = orig. data K·S (results/shard_ec_benchmarks.csv)."
+        if len(active) == 10
+        else f"Plotted shapes ({len(active)}): {', '.join(s for s, _ in active)}; GiB = orig. data K·S (results/shard_ec_benchmarks.csv)."
+    )
     fig.text(
         0.5, 0.008,
         f"Idle AMD Threadripper 9980X (64C/128T) • GCC 13.3 -O3 • {isa_footer} • CLOCK_MONOTONIC_RAW median (3–31 runs).\n"
-        "Large-e bars/points show e=16 (200+50, 4.19M, 16.7M), e=20 (192+64), e=100 (12K..524K); Direct GF(2⁸) (R=4) shows mixed e=1, s=2; GiB = orig. data K·S (results/shard_ec_benchmarks.csv).",
+        f"{footer_line2}",
         ha="center", va="bottom", fontsize=7.6, color="#475569",
     )
     plt.tight_layout(rect=[0.0, 0.042, 1.0, 0.935], h_pad=2.3)
@@ -2351,7 +2373,7 @@ def generate_markdown_tables(
                     big_s = f"{cb1['throughput_gbs']:.2f} (`e={cb1['e_cnt']}`)"
                 else:
                     big_s = "—"
-                cor_ws_s = fmt_ws_bytes(ref['correct_ws_bytes']) if c0 is not None else "—"
+                cor_ws_s = fmt_ws_bytes(ref['correct_ws_bytes']) if ref['correct_ws_bytes'] > 0 else "—"
                 ws_s = f"{fmt_ws_bytes(ref['verify_ws_bytes'])} / {cor_ws_s}"
                 lines.append(
                     f"| `{ref['K']:,}+{ref['R']:,}` ({s_str}) | `{ref['engine']}` | {enc_s} | {ver_s} | {c0_s} | {lc1_s} | {c4m_s} | {big_s} | {ws_s} |"
