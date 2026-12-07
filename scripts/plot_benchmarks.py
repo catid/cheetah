@@ -16,7 +16,7 @@ A/B pairs for high-magnification social sharing):
   7. docs/charts/headline_large_workloads_b_archival.png
   8. docs/charts/small_1t_vs_leopard.png
   9. docs/charts/small_workloads_vs_leopard.png
- 10. docs/charts/fafft_architecture.png
+ 10. docs/charts/cheetah_architecture.png
  11. docs/charts/cheetah_shard_ec.png
 Plus an auto-generated Markdown tables snippet:
   - docs/benchmark_tables.md
@@ -67,15 +67,6 @@ CODEC_STYLE: Dict[str, Dict[str, Any]] = {
         "ls": "-",
         "lw": 2.6,
         "zorder": 10,
-    },
-    "cheetah_fafft": {
-        "label": "Cheetah FAFFT+LCH (Pure-GF8 256b)",
-        "short": "Cheetah FAFFT",
-        "color": "#CC79A7",      # Magenta-purple
-        "marker": "D",
-        "ls": "--",
-        "lw": 2.0,
-        "zorder": 8,
     },
     "cheetah_tower": {
         "label": "Cheetah Tower-LCH (PhiLCH16 256b)",
@@ -399,10 +390,10 @@ def _is_auto_tower_lch(n: int, _k: int, r: int) -> bool:
 
 
 # =============================================================================
-# Chart 10: Clean Visual FAFFT + Tower-LCH + PhiLCH32 Architecture Diagram
+# Chart 10: Clean Visual Cheetah v2.0.0 Architecture Diagram
 # =============================================================================
 
-def plot_fafft_architecture(
+def plot_cheetah_architecture(
     out_path: Path,
     rows: Optional[List[Dict[str, Any]]] = None,
     full_rows: Optional[List[Dict[str, Any]]] = None,
@@ -414,13 +405,13 @@ def plot_fafft_architecture(
     ax.axis("off")
 
     # Compute live verified metrics when CSVs are supplied (zero stale hardcoded numbers)
-    r0_line = "Zero-scratch Normalized Cauchy + RAID-5/6"
-    r1_line = "Native GF(2⁸) Radix-8 + E_d ≤ 12 barycentric"
-    r2b_line = "L2/L3-Tiled PhiLCH16 & PhiLCH32 (≤ 2²⁴)"
-    r2a_line = "Pure-GF(2⁸) Cache Blocking (Explicit ≤ 4M)"
-    fafft_callout = (
-        "Key Architectural Design:  Large-m GF(2¹⁶) FFTs exceed L3 on multi-pass 1–4 GiB stripes; FAFFT factors the transform into 255 nonzero cosets\n"
-        "(each running 2×128-pt pure-GF(2⁸) LCH sub-transforms + separate zero-coset Hasse), staying inside L2/L3 across multi-gigabyte DRAM stripes."
+    r0_line = "0 B verify WS · 4-out Hoisted-Nibble"
+    r1_line = "Fused ingress/egress · Coset FWHT"
+    r2b16_line = "Zero-pad Alg 4/5 · Hybrid2DCCD"
+    r2b32_line = "Double Collapse (8+8+8) + L2 Staging (≤ 2²⁴)"
+    arch_callout = (
+        "Key Architectural Design:  Subfield-Collapsed Tower-LCH reduces GF(2¹⁶)/GF(2³²) butterflies into cache-resident GF(2⁸)/GF(2¹⁶) stages,\n"
+        "combining L2 strided staging, strict-L3 L1-staged 64B NT bursts, coset-partitioned FWHT, and zero-overhead 2e+s ≤ R Shard-EC up to 16.7M shards."
     )
     tower_bottom_line = "• Scales smoothly from N = 257 to 16.7M (2²⁴) shards!"
     r2b_enc = 0.0
@@ -454,38 +445,42 @@ def plot_fafft_architecture(
         elif r1_enc > 0:
             r1_line = f"Peak {r1_enc:.2f} GB/s enc (MT)"
 
-        r2b_enc = _peak(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]), "encode_goodput_gbs")
-        r2b_dec = _peak(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]), "decode_goodput_gbs")
+        r2b_enc = _peak(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "encode_goodput_gbs")
+        r2b_dec = _peak(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "decode_goodput_gbs")
         if full_rows:
-            fr_r2b_e = [r["enc_gbs"] for r in full_rows if r["group"] == "sweep_r75" and _is_auto_tower_lch(r["N"], r["K"], r["R"])]
-            fr_r2b_d = [r["dec_burst_gbs"] for r in full_rows if r["group"] == "sweep_r75" and _is_auto_tower_lch(r["N"], r["K"], r["R"])]
+            fr_r2b_e = [r["enc_gbs"] for r in full_rows if r["group"] == "sweep_r75" and _is_auto_tower_lch(r["N"], r["K"], r["R"]) and r["N"] <= 65536]
+            fr_r2b_d = [r["dec_burst_gbs"] for r in full_rows if r["group"] == "sweep_r75" and _is_auto_tower_lch(r["N"], r["K"], r["R"]) and r["N"] <= 65536]
             if fr_r2b_e:
                 r2b_enc = max(r2b_enc, max(fr_r2b_e))
             if fr_r2b_d:
                 r2b_dec = max(r2b_dec, max(fr_r2b_d))
         if r2b_enc > 0 and r2b_dec > 0:
-            r2b_line = f"Peak {r2b_enc:.2f} enc / {r2b_dec:.2f} dec GB/s (64T)"
+            r2b16_line = f"Peak {r2b_enc:.2f} enc / {r2b_dec:.2f} dec GB/s (64T)"
             tower_bottom_line = f"• Peak {r2b_enc:.2f} GB/s (L3); scales to 16.7M (2²⁴)!"
 
-        fafft_vs_l2 = 0.0
-        fafft_vs_l1 = 0.0
+        auto_vs_l2 = 0.0
+        auto_vs_l1 = 0.0
         for (su, wl, cm, tm, cid), r in lut_all.items():
-            if su == "scaling_a" and tm == "MT" and cm == "warm" and cid == "cheetah_fafft" and r["decode_random_goodput_gbs"] > 0:
+            if su == "scaling_a" and tm == "MT" and cm == "warm" and cid == "cheetah_auto" and r["N"] > 256 and r["decode_random_goodput_gbs"] > 0:
                 l2 = lut_all.get((su, wl, cm, tm, "leopard2_gfni"))
                 l1 = lut_all.get((su, wl, cm, tm, "leopard_v1"))
                 if l2 and l2["decode_random_goodput_gbs"] > 0:
-                    fafft_vs_l2 = max(fafft_vs_l2, r["decode_random_goodput_gbs"] / l2["decode_random_goodput_gbs"])
+                    auto_vs_l2 = max(auto_vs_l2, r["decode_random_goodput_gbs"] / l2["decode_random_goodput_gbs"])
                 if l1 and l1["decode_random_goodput_gbs"] > 0:
-                    fafft_vs_l1 = max(fafft_vs_l1, r["decode_random_goodput_gbs"] / l1["decode_random_goodput_gbs"])
-        if fafft_vs_l2 > 1.0 and fafft_vs_l1 > 1.0:
-            r2a_line = f"Up to {fafft_vs_l2:.1f}× rand dec vs Leo2; {fafft_vs_l1:.1f}× vs Leo1"
-            fafft_callout = (
-                "Key Architectural Design:  Large-m GF(2¹⁶) FFTs exceed L3 on multi-pass 1–4 GiB stripes; FAFFT factors the transform into 255 nonzero cosets\n"
-                f"(each running 2×128-pt pure-GF(2⁸) LCH sub-transforms + separate zero-coset Hasse), reaching {fafft_vs_l2:.1f}× seeded rand dec vs Leo2-GFNI ({fafft_vs_l1:.1f}× vs Leo1)."
+                    auto_vs_l1 = max(auto_vs_l1, r["decode_random_goodput_gbs"] / l1["decode_random_goodput_gbs"])
+        if auto_vs_l2 > 1.0 and auto_vs_l1 > 1.0:
+            arch_callout = (
+                "Key Architectural Design:  Subfield-Collapsed Tower-LCH reduces GF(2¹⁶)/GF(2³²) butterflies into cache-resident GF(2⁸)/GF(2¹⁶) stages,\n"
+                f"combining L2 strided staging, strict-L3 L1-staged NT bursts, and coset FWHT — up to {auto_vs_l2:.1f}× rand dec vs Leo2-GFNI ({auto_vs_l1:.1f}× vs Leo1)."
             )
 
     if full_rows:
+        fr_32_e = [r["enc_gbs"] for r in full_rows if r["group"] == "sweep_r75" and r["N"] > 65536 and r["enc_gbs"] > 0]
         r_16m = next((r for r in full_rows if r["group"] == "sweep_r75" and r["N"] == 16777216 and r["req_threads"] == 64), None)
+        if fr_32_e and r_16m:
+            r2b32_line = f"Peak {max(fr_32_e):.1f} GB/s; {r_16m['enc_gbs']:.2f} / {r_16m['dec_4loss_gbs']:.2f} at 16.7M"
+        elif r_16m:
+            r2b32_line = f"{r_16m['enc_gbs']:.2f} enc / {r_16m['dec_4loss_gbs']:.2f} 4L GB/s at 16.7M"
         if r_16m:
             tower_bottom_line = (
                 f"• Peak {r2b_enc:.2f} GB/s (L3); {r_16m['enc_gbs']:.2f} / {r_16m['dec_4loss_gbs']:.2f} GB/s at 16.7M!"
@@ -496,13 +491,13 @@ def plot_fafft_architecture(
     # Background title banner
     ax.text(
         50, 59.6,
-        "Cheetah Architecture: Pure-(K, R) Wire-Invariant Dispatch (N ≤ 16.7M / 2²⁴) & Subfield-Collapsed Pipelines",
-        ha="center", va="center", fontsize=13.4, fontweight="bold", color="#0F172A",
+        "Cheetah v2.0.0 Architecture: Pure-(K, R) Wire-Invariant Dispatch (N ≤ 16.7M / 2²⁴) & Subfield-Collapsed Pipelines",
+        ha="center", va="center", fontsize=13.2, fontweight="bold", color="#0F172A",
     )
     ax.text(
         50, 56.9,
-        "Algorithms: Direct Cauchy · GF(2⁸) LCH · Quadratic/Quartic Tower-LCH (PhiLCH16 & PhiLCH32) · Pure-GF(2⁸) FAFFT  •  Backends: AVX2+GFNI · AVX2 · SSSE3 · NEON · Scalar",
-        ha="center", va="center", fontsize=8.8, color="#475569",
+        "Engines: Direct Cauchy · GF(2⁸) LCH · PhiLCH16 · PhiLCH32 + Zero-Overhead Shard-EC  •  ISAs: AVX2+GFNI · AVX2 · SSSE3 · ARM64 NEON (PMULL.P8 + EOR3) · Scalar",
+        ha="center", va="center", fontsize=8.4, color="#475569",
     )
 
     def draw_box(x: float, y: float, w: float, h: float, title: str, body: str,
@@ -528,10 +523,10 @@ def plot_fafft_architecture(
         ax.add_patch(arr)
 
     # -------------------------------------------------------------------------
-    # Top Band: Pure-(K, R) Wire-Invariant 4-Regime Engine Spectrum (N = 1..2^24)
+    # Top Band: Pure-(K, R) Wire-Invariant 4-Engine AUTO Spectrum (N = 1..2^24)
     # -------------------------------------------------------------------------
-    ax.text(2.0, 53.5, "1. PURE-(K, R) WIRE-INVARIANT ENGINE SPECTRUM (AUTO + EXPLICIT OVERRIDES; N = 1 .. 16,777,216 = 2²⁴)",
-            fontsize=9.4, fontweight="bold", color="#0F172A", ha="left", va="center")
+    ax.text(2.0, 53.5, "1. PURE-(K, R) WIRE-INVARIANT 4-ENGINE AUTO SPECTRUM (ALL ENGINES SUPPORT ENCODE/DECODE/VERIFY/LOCATE/CORRECT & R = 0)",
+            fontsize=9.1, fontweight="bold", color="#0F172A", ha="left", va="center")
 
     regimes = [
         (2.0, 22.3, "Regime 0: Direct [AUTO]",
@@ -540,21 +535,21 @@ def plot_fafft_architecture(
         (25.7, 21.8, "Regime 1: GF(2⁸) LCH [AUTO]",
          f"N ≤ 256  (K ≥ 5 and R ≥ 5)\nNative 1-byte GF(2⁸) Radix-8 + E_d ≤ 12\n{r1_line}",
          "#ECFDF5", "#059669", "#047857"),
-        (48.9, 24.4, "Regime 2B: Tower-LCH [AUTO]",
-         f"PhiLCH16 (257..2¹⁶, R ≥ 3) · PhiLCH32 (> 2¹⁶)\nSubfield Collapse + E_d ≤ 16 (16b) / ≤ 4 (32b)\n{r2b_line}",
+        (48.9, 24.4, "Regime 2B: PhiLCH16 [AUTO]",
+         f"257 ≤ N ≤ 65,536 (R ≥ 3) · GF(2¹⁶)\n8× GF(2⁸) Collapse + E_d ≤ 16 + L1 NT\n{r2b16_line}",
          "#FFFBEB", "#D97706", "#B45309"),
-        (74.7, 23.3, "Regime 2A: FAFFT [Explicit]",
-         f"Explicit FAFFT*: 3B ≤ 32,896 · 4B ≤ 64K · 4C ≤ 4M\nPure-GF(2⁸) Algebraic Cache Blocking\n{r2a_line}",
+        (74.7, 23.3, "Regime 2B: PhiLCH32 [AUTO]",
+         f"65,537 ≤ N ≤ 16,777,216 (2²⁴) · GF(2³²)\n8+8+8 Collapse + L2 Staging + E_d ≤ 4\n{r2b32_line}",
          "#FDF2F8", "#DB2777", "#BE185D"),
     ]
     for rx, rw, rtitle, rbody, rfc, rec, rtc in regimes:
         draw_box(rx, 42.5, rw, 9.6, rtitle, rbody, rfc, rec, title_color=rtc, body_size=7.45, title_size=8.8)
 
     # -------------------------------------------------------------------------
-    # Middle Band: Pure-GF(2^8) FAFFT + LCH Core Pipeline
+    # Middle Band: Subfield-Collapsed Tower-LCH + Zero-Overhead Shard-EC Pipeline
     # -------------------------------------------------------------------------
-    ax.text(2.0, 39.6, "2. PURE-GF(2⁸) FROBENIUS ADDITIVE FFT (FAFFT + LCH) — ALGEBRAIC CACHE BLOCKING FOR MULTI-GB DRAM",
-            fontsize=9.6, fontweight="bold", color="#0F172A", ha="left", va="center")
+    ax.text(2.0, 39.6, "2. SUBFIELD-COLLAPSED TOWER-LCH & ZERO-OVERHEAD SHARD-EC PIPELINE (64B/128B PLANAR PACKETS UP TO 16.7M SHARDS)",
+            fontsize=9.3, fontweight="bold", color="#0F172A", ha="left", va="center")
 
     pipe_frame = FancyBboxPatch(
         (1.6, 16.6), 96.8, 21.8,
@@ -565,33 +560,33 @@ def plot_fafft_architecture(
 
     draw_box(
         2.8, 21.8, 16.5, 15.0,
-        "Input Polynomial",
-        "Frobenius Split (deg 256):\nP(x) = Σₖ₌₀..₂₅₅ xᵏ Pₖ(x²⁵⁶+x)\n\n• 256 GF(2⁸) coefficient rows\n• Deg-2: GF(2¹⁶) orbits (lo+hi·u)\n• Deg-4: GF(2³²) orbits (4B/4C)\n• All inner butterflies run on\n  native 1-byte GF(2⁸) planes",
-        "#FFFFFF", "#475569", "#0F172A", body_size=7.7, title_size=9.0,
+        "1. Planar Ingress",
+        "64B / 128B ALTMAP Layout:\nGF(2¹⁶): [32B lo | 32B hi]\nGF(2³²): [4 × 32B planes]\n\n• Native 0x11B tower basis\n• Zero ingress/egress LUT\n• Pure-(K, R) canonical wire\n• Zero hot-path heap allocs",
+        "#FFFFFF", "#475569", "#0F172A", body_size=7.65, title_size=9.0,
     )
     draw_box(
         22.0, 21.8, 16.5, 15.0,
-        "Step 1: Upper LCH",
-        "Evaluate Pₖ(y) across\nup to 256 a₁ cosets\n\n• 255 nonzero + 1 zero coset\n• Pure GF(2⁸) Radix-8\n• Native 1-byte GF(2⁸) mul\n• Zero-Hasse s₈(x) trick:\n  255×128 = 32,640 orbits",
-        "#FEF3C7", "#D97706", "#92400E", body_size=7.7, title_size=9.0,
+        "2. Subfield Collapse",
+        "Block-Sum Conservation\nIFFT & Pruned LCH\n\n• 8× GF(2⁸) bottom stages\n• 8× GF(2¹⁶) mid stages\n  (PhiLCH32 8+8+8 tower)\n• Zero-virtual-pad Alg 4/5\n• Block-0 MiniLCH spillover",
+        "#FEF3C7", "#D97706", "#92400E", body_size=7.65, title_size=9.0,
     )
     draw_box(
         41.2, 21.8, 16.5, 15.0,
-        "Step 2: Basis Twist",
-        "Zero-Mul Binomial XOR\n& Frobenius Trace Fold\n\n• Monomial <-> Cantor\n  via pure XOR tensor\n• Scale by a₁ᵏ in GF(2⁸)\n• Zero 16-bit Karatsuba\n  carry overhead",
-        "#E0F2FE", "#0284C7", "#0369A1", body_size=7.7, title_size=9.0,
+        "3. Cache & NT Tiling",
+        "L2 Strided Staging +\nL1-Staged 64B NT Bursts\n\n• Multi-stage L2 staging\n  tiles for 4M–16M stripes\n• Strict N·S > L3 NT gate\n  (keeps warm L3 in cache)\n• Lock-free Hybrid2DCCD",
+        "#E0F2FE", "#0284C7", "#0369A1", body_size=7.65, title_size=9.0,
     )
     draw_box(
         60.4, 21.8, 17.5, 15.0,
-        "Step 3: Lower LCH",
-        "255 Nonzero Cosets\n(2×128-pt Pure GF(2⁸) LCH)\n\n• 2×128-pt blocks target\n  L1d / L2 / 32 MiB CCD L3\n• Lock-free Hybrid2DCCD\n• Separate zero-coset Hasse\n  extension (+256 -> 32,896)",
-        "#FCE7F3", "#DB2777", "#9D174D", body_size=7.6, title_size=9.0,
+        "4. Locator & Shard-EC",
+        "Coset-Partitioned FWHT &\nAdaptive 4-Tier Solvers\n\n• Tang–Han–Chen FWHT +\n  barycentric fastpaths\n• Adaptive Prefix-BM &\n  Tier 1.75 Prefix-HGCD\n• Unit-const (1+zA)(1+zB)",
+        "#FCE7F3", "#DB2777", "#9D174D", body_size=7.55, title_size=9.0,
     )
     draw_box(
         80.6, 21.8, 16.5, 15.0,
-        "MDS Codeword",
-        "Deg-2 ≤ 32,896 (3A/3B)\nDeg-4 4B ≤ 64K · 4C ≤ 4M\n\n• Exact MDS recovery\n  for any R erasures\n• Pure-(K, R) wire format\n• Zero heap allocs",
-        "#DCFCE7", "#16A34A", "#166534", body_size=7.7, title_size=9.0,
+        "5. Bit-Exact MDS Out",
+        "Encode · Decode · Verify\nLocate · Correct (2e+s≤R)\n\n• Exact MDS recovery\n  up to 16.7M (2²⁴) shards\n• 0 extra parity bytes\n• Bit-identical across\n  all 5 CPU ISAs & threads",
+        "#DCFCE7", "#16A34A", "#166534", body_size=7.65, title_size=9.0,
     )
 
     draw_arrow(19.5, 29.3, 21.8, 29.3)
@@ -601,7 +596,7 @@ def plot_fafft_architecture(
 
     ax.text(
         50, 18.7,
-        fafft_callout,
+        arch_callout,
         ha="center", va="center", fontsize=8.0, fontweight="bold", color="#831843", linespacing=1.32, zorder=4,
     )
 
@@ -625,18 +620,18 @@ def plot_fafft_architecture(
         "Subfield-Collapsed Tower-LCH (PhiLCH16 & 32)",
         "• PhiLCH16 (≤ 2¹⁶): 8/16 stages collapse to GF(2⁸)\n"
         "• PhiLCH32 (≤ 2²⁴): 8 GF(2⁸) + 8 GF(2¹⁶) collapsed stages!\n"
-        "• L2/L3 tiling + fast low-loss repair (≤ 16 / ≤ 4)\n"
+        "• L2 strided staging + L1-staged 64B NT + coset FWHT\n"
         f"{tower_bottom_line}",
         "#FFFBEB", "#D97706", "#92400E", body_size=7.65, title_size=8.8,
     )
     draw_box(
         67.4, 1.8, 30.6, 11.4,
-        "Pure-GF(2⁸) FAFFT & Portable Backends",
-        "• 100% 1-byte GF(2⁸) planes: 0.50 log₂N mul slope\n"
-        "• 255 nonzero cosets (2×128-pt Radix-8) + Hasse coset\n"
-        "• Bit-exact pure-(K, R) wire format across all CPUs:\n"
-        "  AVX2+GFNI · AVX2 · SSSE3 · ARM NEON · Scalar",
-        "#FDF2F8", "#DB2777", "#9D174D", body_size=7.9, title_size=8.8,
+        "5 Bit-Exact CPU Backends & Shard-EC",
+        "• AVX2+GFNI (256-bit VEX, 0 AVX-512) · AVX2 · SSSE3\n"
+        "• ARM64 NEON baseline PMULL.P8 deferred 0x11B + EOR3\n"
+        "• Portable Scalar C++20; 0-B verify WS on Direct & R=1\n"
+        "• Atomic 2e + s ≤ R self-healing across all 4 AUTO engines",
+        "#FDF2F8", "#DB2777", "#9D174D", body_size=7.75, title_size=8.8,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -991,7 +986,6 @@ def plot_headline_large_mt_a_enc_dec(rows: List[Dict[str, Any]], out_path: Path)
     codecs_order = [
         "cheetah_auto",
         "cheetah_tower",
-        "cheetah_fafft",
         "leopard2_gfni",
         "leopard2_avx512",
         "leopard2_avx2",
@@ -1123,7 +1117,6 @@ def plot_headline_large_mt_b_random_dec(rows: List[Dict[str, Any]], out_path: Pa
     codecs_order = [
         "cheetah_auto",
         "cheetah_tower",
-        "cheetah_fafft",
         "leopard2_gfni",
         "leopard2_avx512",
         "leopard2_avx2",
@@ -1177,26 +1170,32 @@ def plot_headline_large_mt_b_random_dec(rows: List[Dict[str, Any]], out_path: Pa
     ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
 
     box_kw = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="#E2E8F0", linewidth=0.8, pad=3.0)
-    ax.text(490, ymax_top * 0.85, "Cheetah AUTO Beats Leopard at Every Point;\nFAFFT Leads N=32,896 DRAM Random",
+    ax.text(490, ymax_top * 0.85, "Cheetah AUTO (Tower-LCH) Beats Leopard\nAcross L3-Resident & Multi-GB DRAM Stripes",
             fontsize=9.2, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
 
-    fafft_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "cheetah_fafft"), None)
-    l2_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "leopard2_gfni"), None)
-    l1_32k = next((r[metric] for r in sub if r["N"] == 32896 and r["codec_id"] == "leopard_v1"), None)
-    if fafft_32k and l2_32k and l2_32k > 0:
-        ratio_l2 = fafft_32k / l2_32k
-        note = f"FAFFT+LCH (24,672+8,224, 2 GiB)\n{fafft_32k:.1f} vs {l2_32k:.2f} GB/s\n{ratio_l2:.1f}× vs Leo2-GFNI"
-        if l1_32k and l1_32k > 0:
-            note += f"  •  {fafft_32k/l1_32k:.0f}× vs Leo1"
-        ax.annotate(
-            note,
-            xy=(32896, fafft_32k),
-            xytext=(4800, ymax_top * 0.83),
-            fontsize=9.3, fontweight="bold", color="#9D174D", va="top",
-            bbox=dict(facecolor="#FFF1F2", alpha=0.96, edgecolor="#DB2777", linewidth=1.2, pad=3.4),
-            arrowprops=dict(arrowstyle="-|>", mutation_scale=14, color="#DB2777", lw=1.7, shrinkB=6, connectionstyle="arc3,rad=-0.14"),
-            zorder=11,
-        )
+    # Highlight largest DRAM point (prefer N = 65536, else largest N >= 16384 present)
+    dram_ns = sorted({r["N"] for r in sub if r["N"] >= 16384 and r["codec_id"] == "cheetah_auto" and r[metric] > 0})
+    hi_n = dram_ns[-1] if dram_ns else None
+    if hi_n is not None:
+        auto_hi = next((r[metric] for r in sub if r["N"] == hi_n and r["codec_id"] == "cheetah_auto"), None)
+        l2_hi = next((r[metric] for r in sub if r["N"] == hi_n and r["codec_id"] == "leopard2_gfni"), None)
+        l1_hi = next((r[metric] for r in sub if r["N"] == hi_n and r["codec_id"] == "leopard_v1"), None)
+        hi_row = next((r for r in sub if r["N"] == hi_n and r["codec_id"] == "cheetah_auto"), None)
+        if auto_hi and l2_hi and l2_hi > 0 and hi_row:
+            ratio_l2 = auto_hi / l2_hi
+            gb_sz = hi_n * hi_row["shard_bytes"] / (1024.0 ** 3)
+            note = f"Cheetah AUTO ({hi_row['K']:,}+{hi_row['M']:,}, {gb_sz:.0f} GiB)\n{auto_hi:.1f} vs {l2_hi:.2f} GB/s\n{ratio_l2:.1f}× vs Leo2-GFNI"
+            if l1_hi and l1_hi > 0:
+                note += f"  •  {auto_hi/l1_hi:.1f}× vs Leo1"
+            ax.annotate(
+                note,
+                xy=(hi_n, auto_hi),
+                xytext=(4800, ymax_top * 0.83),
+                fontsize=9.3, fontweight="bold", color="#9D174D", va="top",
+                bbox=dict(facecolor="#FFF1F2", alpha=0.96, edgecolor="#DB2777", linewidth=1.2, pad=3.4),
+                arrowprops=dict(arrowstyle="-|>", mutation_scale=14, color="#DB2777", lw=1.7, shrinkB=6, connectionstyle="arc3,rad=-0.14"),
+                zorder=11,
+            )
 
     ordered_handles = [handles_map[c] for c in codecs_order if c in handles_map]
     ordered_labels = [CODEC_STYLE[c]["label"] for c in codecs_order if c in handles_map]
@@ -2326,7 +2325,7 @@ def generate_markdown_tables(
             "exact `2e + s <= R` MDS recovery verified on every call, zero wire-format changes). "
             "Throughput values report original-payload goodput (`K·S / t_median`, SI decimal GB/s). "
             "Parenthesized ratios in **Verify (Clean)** and **Correct (`0e`)** report **operation latency divided by encode latency** (`t_op / t_enc`; `< 1.00×` is faster than encode, `> 1.00×` is slower). "
-            "Full 478-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)."
+            f"Full {len(shard_ec_rows)}-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)."
         )
         lines.append("")
         lines.append("![Cheetah Shard-EC Performance](charts/cheetah_shard_ec.png)")
@@ -2409,13 +2408,12 @@ def run_self_test() -> None:
         ]
         mock_rows: List[Dict[str, Any]] = []
         for s in (4096, 65536):
-            for n in (16, 64, 256, 512, 4096, 16384, 32640, 32896, 65536):
+            for n in (16, 64, 256, 512, 4096, 16384, 32768, 65536):
                 k = round(n * 0.75)
                 for tm, nt in (("1T", 1), ("MT", 64)):
                     for cid, mult in (
                         ("cheetah_auto", 1.0),
-                        ("cheetah_fafft", 0.9 if n < 16384 else 1.05),
-                        ("cheetah_tower", 1.0 if n < 16384 else 0.55),
+                        ("cheetah_tower", 1.0),
                         ("leopard2_avx512", 0.8),
                         ("leopard2_gfni", 0.65),
                         ("leopard2_avx2", 0.45),
@@ -2424,7 +2422,7 @@ def run_self_test() -> None:
                     ):
                         if cid == "isal_gfni" and n > 256:
                             continue
-                        if cid in ("cheetah_fafft", "cheetah_tower") and n <= 256:
+                        if cid == "cheetah_tower" and n <= 256:
                             continue
                         base = (40.0 if tm == "1T" else 180.0) / math.log2(n) * mult
                         mock_rows.append({
@@ -2433,7 +2431,7 @@ def run_self_test() -> None:
                             "working_set_bytes": n * s, "cache_tier": "DRAM" if n * s > 256 * 1024 * 1024 else "L3-Agg",
                             "cache_mode": "warm", "buffer_rotations": 1, "threads_mode": tm,
                             "num_threads": nt, "codec_id": cid, "codec_label": cid,
-                            "isa_class": "AVX2+GFNI", "engine_detail": "Regime2A" if n >= 16384 else "Regime2B",
+                            "isa_class": "AVX2+GFNI", "engine_detail": "Regime2B_TowerLCH",
                             "encode_goodput_gbs": base, "encode_wire_gbs": base / 0.75,
                             "decode_goodput_gbs": base * 0.55, "decode_wire_gbs": base * 0.55 / 0.75,
                             "encode_median_ns": 1000.0, "encode_p10_ns": 950.0, "encode_p90_ns": 1050.0,
@@ -2558,15 +2556,6 @@ def run_self_test() -> None:
                         "throughput_gbs": base / 3.0, "ratio_vs_encode": 3.0,
                         "verify_ws_bytes": 4096, "correct_ws_bytes": 65536,
                     })
-        # Also include a verify-only FAFFT row to test "—" Correct WS rendering
-        for op, mult in (("encode", 1.0), ("verify_clean", 1.1)):
-            sec_raw.append({
-                "shape": "12288+4096_4K_fafft", "K": 12288, "R": 4096, "N": 16384, "shard_bytes": 4096,
-                "engine": "FAFFT", "isa": "AVX2_GFNI", "threads": 64, "op": op,
-                "e_cnt": 0, "s_cnt": 0, "median_ms": 1.0 / mult,
-                "throughput_gbs": 95.0 * mult, "ratio_vs_encode": 1.0 / mult,
-                "verify_ws_bytes": 67108864, "correct_ws_bytes": 0,
-            })
         sec_csv = tdir / "mock_shard_ec.csv"
         with sec_csv.open("w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=sec_fields)
@@ -2606,7 +2595,7 @@ def run_self_test() -> None:
         plot_headline_large_workloads_b_archival(loaded, tdir / "h_wl_b.png")
         plot_small_1t(loaded, tdir / "s_1t.png")
         plot_small_workloads(loaded, tdir / "s_wl.png")
-        plot_fafft_architecture(tdir / "arch.png", rows=loaded, full_rows=fr_rows)
+        plot_cheetah_architecture(tdir / "arch.png", rows=loaded, full_rows=fr_rows)
         plot_shard_ec(sec_rows, tdir / "shard_ec.png")
         generate_markdown_tables(loaded, tdir / "tables.md", full_rows=fr_rows, nogfni_rows=ng_rows, shard_ec_rows=sec_rows)
         for fn in (
@@ -2617,9 +2606,9 @@ def run_self_test() -> None:
             assert p.exists() and p.stat().st_size > 1000, f"Missing or tiny output: {p}"
         md_txt = (tdir / "tables.md").read_text(encoding="utf-8")
         assert "Power-of-2 Full-Range Sweep" in md_txt and "Non-GFNI `AVX2`" in md_txt and "Shard-Level Error Detection" in md_txt
-        assert "12+4 (64 KiB)" in md_txt and "64.0 MiB / —" in md_txt and "operation latency divided by encode latency" in md_txt
+        assert "12+4 (64 KiB)" in md_txt and "0 B / 64.0 KiB" in md_txt and "operation latency divided by encode latency" in md_txt
         # Also verify non-GFNI-only input renders cleanly in plot_shard_ec
-        sec_avx2_only = [dict(r, isa="AVX2") for r in sec_rows if r["shape"] != "12288+4096_4K_fafft"]
+        sec_avx2_only = [dict(r, isa="AVX2") for r in sec_rows]
         plot_shard_ec(sec_avx2_only, tdir / "shard_ec_avx2.png")
         assert (tdir / "shard_ec_avx2.png").stat().st_size > 1000
     print("[self-test] plot_benchmarks.py PASSED (all 11 charts + CSV/verification guards + benchmark_tables.md).")
@@ -2634,7 +2623,7 @@ def main() -> int:
     ap.add_argument("--shard-ec-csv", type=Path, default=None, help="Path to shard_ec_benchmarks.csv")
     ap.add_argument("--out-charts", type=Path, default=repo_root / "docs" / "charts")
     ap.add_argument("--out-tables", type=Path, default=repo_root / "docs" / "benchmark_tables.md")
-    ap.add_argument("--arch-only", action="store_true", help="Only render fafft_architecture.png")
+    ap.add_argument("--arch-only", action="store_true", help="Only render cheetah_architecture.png")
     ap.add_argument("--full-range-only", action="store_true", help="Only render cheetah_full_range_16m.png")
     ap.add_argument("--shard-ec-only", action="store_true", help="Only render cheetah_shard_ec.png")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic smoke test in temp dir")
@@ -2696,8 +2685,8 @@ def main() -> int:
 
     if args.arch_only:
         rows_opt = load_csv_rows(args.csv) if args.csv else None
-        plot_fafft_architecture(args.out_charts / "fafft_architecture.png", rows=rows_opt, full_rows=full_rows)
-        print(f"Wrote {args.out_charts / 'fafft_architecture.png'}")
+        plot_cheetah_architecture(args.out_charts / "cheetah_architecture.png", rows=rows_opt, full_rows=full_rows)
+        print(f"Wrote {args.out_charts / 'cheetah_architecture.png'}")
         return 0
 
     if not args.csv:
@@ -2719,8 +2708,8 @@ def main() -> int:
         print(f"Wrote {args.out_charts / 'cheetah_shard_ec.png'}")
         chart_cnt += 1
 
-    plot_fafft_architecture(args.out_charts / "fafft_architecture.png", rows=rows, full_rows=full_rows)
-    print(f"Wrote {args.out_charts / 'fafft_architecture.png'}")
+    plot_cheetah_architecture(args.out_charts / "cheetah_architecture.png", rows=rows, full_rows=full_rows)
+    print(f"Wrote {args.out_charts / 'cheetah_architecture.png'}")
     plot_headline_large_mt_a_enc_dec(rows, args.out_charts / "headline_large_mt_a_enc_dec.png")
     plot_headline_large_mt_b_random_dec(rows, args.out_charts / "headline_large_mt_b_random_dec.png")
     plot_headline_large_1t_a_4k(rows, args.out_charts / "headline_large_1t_a_4k.png")
