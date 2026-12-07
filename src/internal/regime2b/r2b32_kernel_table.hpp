@@ -311,6 +311,9 @@ struct R2B32KernelTable {
 
     // Optional accelerated SIMD locator ops (defaults to nullptr on portable backends!)
     const R2B32LocatorOps* loc_ops = nullptr;
+
+    // Explicit streaming non-temporal store capability (requires distinct store_mem_nt + sfence).
+    bool has_nt_stores = false;
 };
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

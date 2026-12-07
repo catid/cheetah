@@ -284,6 +284,7 @@ struct Regime1GF256LCH::Impl {
     uint32_t num_threads_hint = 1;
     uint32_t hw_num_ccds = 1;
     size_t hw_l2_bytes = size_t{1024u} * 1024u;
+    size_t hw_l3_bytes_per_ccd = size_t{32u} * 1024u * 1024u;
     ParallelStrategy strategy = ParallelStrategy::ShardChunkParallel;
     uint8_t unroll = 2;
     size_t pf_bytes = 0;
@@ -569,6 +570,9 @@ struct Regime1GF256LCH::Impl {
             hw_num_ccds = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_ccds));
             hw_l2_bytes =
                 (topo.caches.l2_bytes >= 256u * 1024u) ? topo.caches.l2_bytes : (size_t{1024u} * 1024u);
+            hw_l3_bytes_per_ccd =
+                (topo.caches.l3_bytes_per_ccd >= (1ULL << 20)) ? topo.caches.l3_bytes_per_ccd
+                                                               : (size_t{32u} * 1024u * 1024u);
         }
         unroll = std::clamp<uint8_t>(cfg.unroll_factor == 0 ? 2 : cfg.unroll_factor, 1u, 4u);
         pf_bytes = static_cast<size_t>(cfg.prefetch_distance) * 64u;
@@ -825,13 +829,32 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
+    // Dynamic DRAM-threshold NT activation: activate streaming NT egress when explicitly requested
+    // OR when the full stripe (N * shard_bytes) reaches/exceeds active CCD L3 capacity (zero warm-L3 regression).
+    inline bool effective_nt_for(size_t shard_bytes, PinnedThreadPool* pool) const noexcept {
+        if (use_nt_stores) return true;
+        if (shard_bytes < 256u || N == 0u) return false;
+        const bool is_mt = (pool != nullptr && pool->num_threads() > 1u &&
+                            strategy != ParallelStrategy::SingleThread);
+        const uint32_t eff_ccds = is_mt ? std::max<uint32_t>(1u, pool->num_active_ccds()) : 1u;
+        const uint64_t per_ccd = static_cast<uint64_t>(hw_l3_bytes_per_ccd);
+        const uint64_t ccd_cnt = static_cast<uint64_t>(eff_ccds);
+        if (per_ccd == 0u || ccd_cnt > std::numeric_limits<uint64_t>::max() / per_ccd) {
+            return false;
+        }
+        const uint64_t l3_total = ccd_cnt * per_ccd;
+        const uint64_t min_shard = (l3_total - 1u) / static_cast<uint64_t>(N) + 1u;
+        return static_cast<uint64_t>(shard_bytes) >= min_shard;
+    }
+
     inline void store_shard_slice(uint8_t* dst_shard,
                                   const uint8_t* src,
                                   size_t off,
-                                  size_t len) const noexcept {
+                                  size_t len,
+                                  bool nt_store) const noexcept {
         if (has_gl8_conj) {
-            gf256_scale_gl8_store_gfni(dst_shard + off, src, 1u, gl8_inv, len, use_nt_stores);
-        } else if (use_nt_stores) {
+            gf256_scale_gl8_store_gfni(dst_shard + off, src, 1u, gl8_inv, len, nt_store);
+        } else if (nt_store) {
             store_mem_nt_avx2(dst_shard + off, src, len);
         } else {
             copy_mem_avx2(dst_shard + off, src, len);
@@ -842,10 +865,11 @@ struct Regime1GF256LCH::Impl {
                                             const uint8_t* src,
                                             size_t off,
                                             size_t len,
-                                            uint8_t scale) const noexcept {
+                                            uint8_t scale,
+                                            bool nt_store) const noexcept {
         if (has_gl8_conj) {
-            gf256_scale_gl8_store_gfni(dst_shard + off, src, scale, gl8_inv, len, use_nt_stores);
-        } else if (use_nt_stores) {
+            gf256_scale_gl8_store_gfni(dst_shard + off, src, scale, gl8_inv, len, nt_store);
+        } else if (nt_store) {
             gf256_scale_store_nt_gfni(dst_shard + off, src, scale, len);
         } else {
             gf256_scale_mem_gfni(dst_shard + off, src, scale, len);
@@ -2396,7 +2420,8 @@ struct Regime1GF256LCH::Impl {
     size_t effective_tile_bytes_for(size_t shard_bytes,
                                     ParallelStrategy strat,
                                     uint32_t nt,
-                                    uint32_t ccds) const noexcept {
+                                    uint32_t ccds,
+                                    uint32_t max_t_per_ccd_override = 0u) const noexcept {
         if (shard_bytes == 0) return 0;
         size_t cap = std::min(shard_bytes, static_cast<size_t>(chunk_bytes));
         if (strat == ParallelStrategy::ShardChunkParallel && nt > 1u) {
@@ -2407,14 +2432,25 @@ struct Regime1GF256LCH::Impl {
             const size_t per_ccd = (shard_bytes / eff_ccds) & ~size_t(63u);
             cap = std::min(cap, std::max<size_t>(64u, per_ccd));
         }
-        // Stage-3 #2A: unconditional private-L2 slab cap for BOTH SingleThread & ShardChunkParallel!
+        // Stage-3 #2A + L3-budget defense: private-L2 slab cap (5/8 L2) PLUS per-CCD L3 cap
+        // (5/8 L3 / max_threads_on_ccd) for ShardChunkParallel on dense or unbalanced CCDs!
         const size_t rows = slab_rows();
         if (rows > 0u && (strat == ParallelStrategy::SingleThread ||
                           strat == ParallelStrategy::ShardChunkParallel)) {
-            const size_t l2_target = (hw_l2_bytes * 5u) / 8u;
+            const size_t l2_target = (hw_l2_bytes / 8u) * 5u;
             size_t l2_cap = (l2_target / rows) & ~size_t(63u);
             if (l2_cap < 64u) l2_cap = 64u;
             if (cap > l2_cap) cap = l2_cap;
+            if (strat == ParallelStrategy::ShardChunkParallel && nt > 1u) {
+                const uint32_t eff_ccds = std::max<uint32_t>(1u, std::min<uint32_t>(nt, ccds));
+                const size_t bal_t_per_ccd = (static_cast<size_t>(nt) + eff_ccds - 1u) / eff_ccds;
+                const size_t t_per_ccd =
+                    std::max<size_t>(bal_t_per_ccd, static_cast<size_t>(max_t_per_ccd_override));
+                const size_t l3_budget = (hw_l3_bytes_per_ccd / 8u) * 5u;
+                size_t l3_cap = ((l3_budget / t_per_ccd) / rows) & ~size_t(63u);
+                if (l3_cap < 64u) l3_cap = 64u;
+                if (cap > l3_cap) cap = l3_cap;
+            }
         }
         return std::min(shard_bytes, clamp_tile_bytes(cap));
     }
@@ -2465,7 +2501,8 @@ struct Regime1GF256LCH::Impl {
     CodecStatus dispatch_tiles(size_t shard_bytes,
                                CodecWorkspace& workspace,
                                PinnedThreadPool* pool,
-                               TileFn&& tile_fn) const {
+                               TileFn&& tile_fn,
+                               bool eff_nt = false) const {
         const size_t meta = metadata_scratch_bytes();
         const size_t min_sb = slab_bytes_for_tile(64u);
         if (workspace.capacity_bytes() < meta + min_sb) {
@@ -2480,7 +2517,7 @@ struct Regime1GF256LCH::Impl {
         const size_t num_tiles_64 = ceil_div_sz(shard_bytes, 64u);
 
         auto finish_nt = [&]() {
-            if (use_nt_stores) sfence_x86();
+            if (eff_nt) sfence_x86();
         };
 
         if (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread) {
@@ -2520,7 +2557,13 @@ struct Regime1GF256LCH::Impl {
         }
 
         if (eff_strat == ParallelStrategy::ShardChunkParallel) {
-            const size_t desired = effective_tile_bytes_for(shard_bytes, eff_strat, nt, pool_ccds);
+            uint32_t max_ccd_team = 1u;
+            for (uint32_t tid = 0u; tid < nt; ++tid) {
+                max_ccd_team =
+                    std::max<uint32_t>(max_ccd_team, pool->thread_context(tid).ccd_team_size);
+            }
+            const size_t desired =
+                effective_tile_bytes_for(shard_bytes, eff_strat, nt, pool_ccds, max_ccd_team);
             const size_t tile = fit_tile_to_budget(shard_bytes, desired, nt, avail);
             const size_t sb = slab_bytes_for_tile(tile);
             const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
@@ -2584,9 +2627,11 @@ struct Regime1GF256LCH::Impl {
     CodecStatus encode_raid5_fastpath(const uint8_t* const* data_shards,
                                       uint8_t* dst_parity,
                                       size_t shard_bytes,
-                                      PinnedThreadPool* pool) const {
+                                      PinnedThreadPool* pool,
+                                      bool allow_nt = true) const {
         const size_t num_stripes = shard_bytes / 64u;
         const size_t cb = chunk_bytes;
+        const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool);
         auto run_range = [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
@@ -2594,10 +2639,10 @@ struct Regime1GF256LCH::Impl {
                     const uint32_t jcnt = std::min<uint32_t>(32u, K - jb);
                     const bool last = (jb + jcnt == K);
                     raid5_xor_batch_avx2(dst_parity, data_shards + jb, jcnt, off + sub, slen,
-                                         jb == 0, last && use_nt_stores);
+                                         jb == 0, last && eff_nt);
                 }
             }
-            if (use_nt_stores) sfence_x86();
+            if (eff_nt) sfence_x86();
         };
         if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
             strategy == ParallelStrategy::SingleThread) {
@@ -2618,13 +2663,15 @@ struct Regime1GF256LCH::Impl {
                                 CodecWorkspace& workspace,
                                 PinnedThreadPool* pool,
                                 size_t data_base_off = 0u,
-                                bool allow_null_data = false) const {
+                                bool allow_null_data = false,
+                                bool allow_nt = true) const {
         if (M == 0 || shard_bytes == 0) return CodecStatus::Ok;
 
         if (profile == Regime1Profile::HighRate && M == 1u) {
             if (parity_write_mask && parity_write_mask[0] == 0) return CodecStatus::Ok;
             if (!allow_null_data && data_base_off == 0u) {
-                return encode_raid5_fastpath(data_shards, parity_shards[0], shard_bytes, pool);
+                return encode_raid5_fastpath(data_shards, parity_shards[0], shard_bytes, pool,
+                                             allow_nt);
             }
             const uint8_t* active_ptrs[256];
             uint32_t sd = 0u;
@@ -2637,6 +2684,7 @@ struct Regime1GF256LCH::Impl {
             }
             const size_t num_stripes = shard_bytes / 64u;
             const size_t cb = chunk_bytes;
+            const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool);
             auto run_r = [&](size_t off, size_t len) {
                 for (size_t sub = 0u; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
@@ -2644,10 +2692,10 @@ struct Regime1GF256LCH::Impl {
                         const uint32_t jcnt = std::min<uint32_t>(32u, sd - jb);
                         const bool last = (jb + jcnt == sd);
                         raid5_xor_batch_avx2(parity_shards[0], active_ptrs + jb, jcnt, off + sub,
-                                             slen, jb == 0u, last && use_nt_stores);
+                                             slen, jb == 0u, last && eff_nt);
                     }
                 }
-                if (use_nt_stores) sfence_x86();
+                if (eff_nt) sfence_x86();
             };
             if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
                 strategy == ParallelStrategy::SingleThread) {
@@ -2662,6 +2710,7 @@ struct Regime1GF256LCH::Impl {
         }
 
         if (profile == Regime1Profile::HighRate) {
+            const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool);
             uint32_t max_out = M;
             if (parity_write_mask) {
                 max_out = 0;
@@ -2735,14 +2784,15 @@ struct Regime1GF256LCH::Impl {
                     if (!has_spillover) {
                         if (!has_gl8_conj) {
                             fft_slab_to_ptrs(direct_out_ptrs, off, acc, T, 0u, len, max_out,
-                                             use_nt_stores, lt, ts, bar);
+                                             eff_nt, lt, ts, bar);
                             return;
                         }
                         fft_slab(acc, T, 0u, len, max_out, lt, ts, bar);
                         for (uint32_t r = lt; r < max_out; r += ts) {
                             if (!parity_write_mask || parity_write_mask[r] != 0) {
                                 store_shard_slice(parity_shards[r],
-                                                  acc + static_cast<size_t>(r) * len, off, len);
+                                                  acc + static_cast<size_t>(r) * len, off, len,
+                                                  eff_nt);
                             }
                         }
                         if (ts > 1u) barrier_sync_r1(bar);
@@ -2774,7 +2824,7 @@ struct Regime1GF256LCH::Impl {
                                 gf256_scale_xor_mem_gfni(
                                     row, acc + static_cast<size_t>(M + j) * len, crow[j], len);
                             }
-                            store_shard_slice(parity_shards[i], row, off, len);
+                            store_shard_slice(parity_shards[i], row, off, len, eff_nt);
                         }
                         if (ts > 1u) barrier_sync_r1(bar);
                     } else {
@@ -2796,14 +2846,16 @@ struct Regime1GF256LCH::Impl {
                             uint8_t* row = acc + static_cast<size_t>(i) * len;
                             gf256_scale_xor_mem_gfni(row, tmp + static_cast<size_t>(i) * len,
                                                      spill_mini_inv_lam_d[i], len);
-                            store_shard_slice(parity_shards[i], row, off, len);
+                            store_shard_slice(parity_shards[i], row, off, len, eff_nt);
                         }
                         if (ts > 1u) barrier_sync_r1(bar);
                     }
-                });
+                },
+                eff_nt);
         }
 
         if (profile == Regime1Profile::LowRate) {
+            const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool);
             const uint32_t P = block;
             const uint32_t mapped_r = has_spillover ? bulk_r : M;
             uint32_t last_active_p_done = UINT32_MAX;
@@ -2884,7 +2936,8 @@ struct Regime1GF256LCH::Impl {
                                 }
                                 if (j < spill &&
                                     (!parity_write_mask || parity_write_mask[bulk_r + j] != 0)) {
-                                    store_shard_slice(parity_shards[bulk_r + j], dst_row, off, len);
+                                    store_shard_slice(parity_shards[bulk_r + j], dst_row, off, len,
+                                                      eff_nt);
                                 }
                             }
                             if (ts > 1u) barrier_sync_r1(bar);
@@ -2906,7 +2959,8 @@ struct Regime1GF256LCH::Impl {
                                                      spill_mini_inv_lam_d[j], len);
                                 if (j < spill &&
                                     (!parity_write_mask || parity_write_mask[bulk_r + j] != 0)) {
-                                    store_shard_slice(parity_shards[bulk_r + j], dst_row, off, len);
+                                    store_shard_slice(parity_shards[bulk_r + j], dst_row, off, len,
+                                                      eff_nt);
                                 }
                             }
                             if (ts > 1u) barrier_sync_r1(bar);
@@ -2931,12 +2985,12 @@ struct Regime1GF256LCH::Impl {
                             if (!has_gl8_conj) {
                                 if (is_last) {
                                     fft_slab_to_ptrs(direct_par_ptrs + p_done, off, coeffs, P,
-                                                     shift, len, blk_out, use_nt_stores, lt, ts,
+                                                     shift, len, blk_out, eff_nt, lt, ts,
                                                      bar);
                                 } else {
                                     fft_slab_from_src_to_ptrs(direct_par_ptrs + p_done, off, ev,
                                                               coeffs, P, shift, len, blk_out,
-                                                              use_nt_stores, lt, ts, bar);
+                                                              eff_nt, lt, ts, bar);
                                 }
                             } else {
                                 uint8_t* ev_buf = is_last ? coeffs : ev;
@@ -2950,7 +3004,7 @@ struct Regime1GF256LCH::Impl {
                                     if (!parity_write_mask || parity_write_mask[p_done + i] != 0) {
                                         store_shard_slice(parity_shards[p_done + i],
                                                           ev_buf + static_cast<size_t>(i) * len,
-                                                          off, len);
+                                                          off, len, eff_nt);
                                     }
                                 }
                                 if (ts > 1u) barrier_sync_r1(bar);
@@ -2959,10 +3013,12 @@ struct Regime1GF256LCH::Impl {
                         p_done += take;
                         shift += P;
                     }
-                });
+                },
+                eff_nt);
         }
 
         // MidRateFull systematic encode using precomputed mid_enc_surv_lam / mid_enc_inv_ld!
+        const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool);
         uint32_t max_out = N;
         if (parity_write_mask) {
             max_out = 0;
@@ -2994,11 +3050,12 @@ struct Regime1GF256LCH::Impl {
                     if (!parity_write_mask || parity_write_mask[r] != 0) {
                         scale_and_store_shard_slice(parity_shards[r],
                                                     slab + static_cast<size_t>(K + r) * len, off,
-                                                    len, mid_enc_inv_ld[r]);
+                                                    len, mid_enc_inv_ld[r], eff_nt);
                     }
                 }
                 if (ts > 1u) barrier_sync_r1(bar);
-            });
+            },
+            eff_nt);
     }
 
     // Fused zero-external-syndrome-buffer parity verification (all 3 profiles + M==1 RAID-5).
@@ -3375,7 +3432,8 @@ struct Regime1GF256LCH::Impl {
         uint8_t* const* shards,
         uint32_t erased_idx,
         size_t off,
-        size_t len) const noexcept {
+        size_t len,
+        bool eff_nt) const noexcept {
         uint8_t* dst = shards[erased_idx];
         const size_t cb = chunk_bytes;
         const uint8_t* batch[32];
@@ -3392,11 +3450,11 @@ struct Regime1GF256LCH::Impl {
                 if (cnt == 0) break;
                 const bool more = (i < N && (i + 1u < N || i != erased_idx));
                 raid5_xor_batch_avx2(dst, batch, cnt, off + sub, slen, first,
-                                     !more && use_nt_stores);
+                                     !more && eff_nt);
                 first = false;
             }
         }
-        if (use_nt_stores) sfence_x86();
+        if (eff_nt) sfence_x86();
     }
 
     CodecStatus exec_raid5_decode(uint8_t* const* shards,
@@ -3404,14 +3462,15 @@ struct Regime1GF256LCH::Impl {
                                   size_t shard_bytes,
                                   PinnedThreadPool* pool) const {
         const size_t num_stripes = shard_bytes / 64u;
+        const bool eff_nt = effective_nt_for(shard_bytes, pool);
         if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
             strategy == ParallelStrategy::SingleThread) {
-            decode_raid5_range(shards, erased_idx, 0, shard_bytes);
+            decode_raid5_range(shards, erased_idx, 0, shard_bytes, eff_nt);
         } else {
             pool->dispatch_shard_chunk_parallel(
                 num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
                     if (sb < se) {
-                        decode_raid5_range(shards, erased_idx, sb * 64u, (se - sb) * 64u);
+                        decode_raid5_range(shards, erased_idx, sb * 64u, (se - sb) * 64u, eff_nt);
                     }
                 });
         }
@@ -3558,6 +3617,9 @@ struct Regime1GF256LCH::Impl {
         const size_t strip_cap = (e_d <= 4u) ? size_t{4096u} : size_t{2048u};
         const size_t strip = std::min(shard_bytes, strip_cap) & ~size_t(63u);
         const size_t eff_strip = std::max<size_t>(64u, strip);
+        const bool eff_nt = (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u)
+                                ? false
+                                : effective_nt_for(shard_bytes, pool);
 
         auto run_range = [&](size_t off, size_t len) {
             const uint8_t* bsrcs[8];
@@ -3580,11 +3642,11 @@ struct Regime1GF256LCH::Impl {
                                                       g_end, bcoeffs + b * 4u);
                         }
                         dispatch_bary_group_gf8(dsts + g, gn, bsrcs, bcoeffs, bcnt, off + sub, slen,
-                                                first, last && use_nt_stores);
+                                                first, last && eff_nt);
                     }
                 }
             }
-            if (use_nt_stores) sfence_x86();
+            if (eff_nt) sfence_x86();
         };
 
         const size_t num_stripes = shard_bytes / 64u;
@@ -3608,6 +3670,129 @@ struct Regime1GF256LCH::Impl {
     // ========================================================================
     // Stage-3 #1: LowRate Clean-Block Fastpath (0 FWHT, 0 Scaling!)
     // ========================================================================
+
+    // Exact Single-Block Coset Parity fastpath (HighRate, !has_spillover, M == block, 0 erased parities).
+    bool find_single_erased_data_block(const uint8_t* erased_mask,
+                                       uint32_t erased_par_cnt,
+                                       uint32_t& out_blk,
+                                       uint32_t& out_lim) const noexcept {
+        if (profile != Regime1Profile::HighRate || has_spillover || M != block ||
+            erased_par_cnt != 0u) {
+            return false;
+        }
+        const uint32_t T = block;
+        uint32_t found_blk = 0u;
+        uint32_t lim = 0u;
+        for (uint32_t j = 0u; j < K; ++j) {
+            if (erased_mask[j] != 0u) {
+                const uint32_t blk_id = 1u + (j / T);
+                if (found_blk == 0u) {
+                    found_blk = blk_id;
+                } else if (found_blk != blk_id) {
+                    return false;
+                }
+                lim = (j - (blk_id - 1u) * T) + 1u;
+            }
+        }
+        if (found_blk == 0u || lim == 0u) return false;
+        out_blk = found_blk;
+        out_lim = lim;
+        return true;
+    }
+
+    CodecStatus exec_high_single_block(uint8_t* const* shards,
+                                       const uint8_t* erased_mask,
+                                       uint32_t erased_blk,
+                                       uint32_t erased_out_lim,
+                                       size_t shard_bytes,
+                                       CodecWorkspace& workspace,
+                                       PinnedThreadPool* pool) const {
+        const uint32_t T = block;
+        const uint32_t num_blocks = n_par / T;
+        const uint32_t erased_pos = (erased_blk - 1u) * T;
+        const uint32_t erased_shift = erased_blk * T;
+        uint8_t* dst_ptrs[128] = {};
+        const uint8_t* in_ptrs[256] = {};
+        if (!has_gl8_conj) {
+            for (uint32_t i = 0u; i < erased_out_lim; ++i) {
+                if (erased_mask[erased_pos + i] != 0u) {
+                    dst_ptrs[i] = shards[erased_pos + i];
+                }
+            }
+            for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                if (blk == erased_blk) continue;
+                const uint32_t pos = (blk - 1u) * T;
+                if (pos >= K) break;
+                const uint32_t take = std::min(T, K - pos);
+                for (uint32_t i = 0u; i < take; ++i) {
+                    in_ptrs[blk * T + i] = shards[pos + i];
+                }
+            }
+        }
+
+        const bool eff_nt = effective_nt_for(shard_bytes, pool);
+
+        return dispatch_tiles(
+            shard_bytes, workspace, pool,
+            [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                SpinBarrier* bar) {
+                uint8_t* acc = slab;
+                uint8_t* tmp = slab + static_cast<size_t>(T) * len;
+
+                // Block 0 (all T parity shards) -> acc via IFFT_0.
+                if (!has_gl8_conj) {
+                    ifft_slab_from_ptrs(acc, shards + K, off, T, 0u, len, T, lt, ts, bar);
+                } else {
+                    for (uint32_t i = lt; i < T; i += ts) {
+                        load_shard_slice(acc + static_cast<size_t>(i) * len, shards[K + i], off,
+                                         len);
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                    ifft_slab(acc, T, 0u, len, T, lt, ts, bar);
+                }
+
+                // Accumulate all surviving data blocks blk != erased_blk into acc.
+                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                    if (blk == erased_blk) continue;
+                    const uint32_t pos = (blk - 1u) * T;
+                    if (pos >= K) break;
+                    const uint32_t take = std::min(T, K - pos);
+                    const uint32_t shift = blk * T;
+                    if (!has_gl8_conj) {
+                        ifft_slab_from_ptrs_xor_acc(acc, tmp, in_ptrs + shift, off, T, shift, len,
+                                                    take, lt, ts, bar);
+                    } else {
+                        for (uint32_t i = lt; i < take; i += ts) {
+                            load_shard_slice(tmp + static_cast<size_t>(i) * len, shards[pos + i],
+                                             off, len);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                        ifft_slab(tmp, T, shift, len, take, lt, ts, bar);
+                        for (uint32_t i = lt; i < T; i += ts) {
+                            xor_mem_avx2(acc + static_cast<size_t>(i) * len,
+                                         tmp + static_cast<size_t>(i) * len, len);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    }
+                }
+
+                // Output-pruned forward FFT on erased_blk directly into erased data shards.
+                if (!has_gl8_conj) {
+                    fft_slab_to_ptrs(dst_ptrs, off, acc, T, erased_shift, len, erased_out_lim,
+                                     eff_nt, lt, ts, bar);
+                } else {
+                    fft_slab(acc, T, erased_shift, len, erased_out_lim, lt, ts, bar);
+                    for (uint32_t i = lt; i < erased_out_lim; i += ts) {
+                        if (erased_mask[erased_pos + i] != 0u) {
+                            store_shard_slice(shards[erased_pos + i],
+                                              acc + static_cast<size_t>(i) * len, off, len, eff_nt);
+                        }
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                }
+            },
+            eff_nt);
+    }
 
     uint32_t find_clean_low_parity_block(const uint8_t* erased_mask) const noexcept {
         if (profile != Regime1Profile::LowRate || M == 0u) return 0u;
@@ -3687,6 +3872,7 @@ struct Regime1GF256LCH::Impl {
             }
         }
 
+        const bool eff_nt = effective_nt_for(shard_bytes, pool);
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -3711,10 +3897,10 @@ struct Regime1GF256LCH::Impl {
                     if (!has_gl8_conj) {
                         if (is_last) {
                             fft_slab_to_ptrs(b0_dst_ptrs, off, coeffs, P, 0u, len, b0_out_lim,
-                                             use_nt_stores, lt, ts, bar);
+                                             eff_nt, lt, ts, bar);
                         } else {
                             fft_slab_from_src_to_ptrs(b0_dst_ptrs, off, ev, coeffs, P, 0u, len,
-                                                      b0_out_lim, use_nt_stores, lt, ts, bar);
+                                                      b0_out_lim, eff_nt, lt, ts, bar);
                         }
                     } else {
                         uint8_t* buf = is_last ? coeffs : ev;
@@ -3726,7 +3912,7 @@ struct Regime1GF256LCH::Impl {
                         for (uint32_t j = lt; j < std::min(K, b0_out_lim); j += ts) {
                             if (erased_mask[j] != 0u) {
                                 store_shard_slice(shards[j], buf + static_cast<size_t>(j) * len,
-                                                  off, len);
+                                                  off, len, eff_nt);
                             }
                         }
                         if (rec_all && has_spillover && b0_out_lim > K) {
@@ -3734,7 +3920,7 @@ struct Regime1GF256LCH::Impl {
                                 if (erased_mask[K + bulk_r + s] != 0u) {
                                     store_shard_slice(shards[K + bulk_r + s],
                                                       buf + static_cast<size_t>(K + s) * len, off,
-                                                      len);
+                                                      len, eff_nt);
                                 }
                             }
                         }
@@ -3757,10 +3943,10 @@ struct Regime1GF256LCH::Impl {
                         if (!has_gl8_conj) {
                             if (is_last) {
                                 fft_slab_to_ptrs(par_dst_ptrs + p_off, off, coeffs, P, blk * P, len,
-                                                 blk_out, use_nt_stores, lt, ts, bar);
+                                                 blk_out, eff_nt, lt, ts, bar);
                             } else {
                                 fft_slab_from_src_to_ptrs(par_dst_ptrs + p_off, off, ev, coeffs, P,
-                                                          blk * P, len, blk_out, use_nt_stores, lt,
+                                                          blk * P, len, blk_out, eff_nt, lt,
                                                           ts, bar);
                             }
                         } else {
@@ -3774,14 +3960,16 @@ struct Regime1GF256LCH::Impl {
                             for (uint32_t i = lt; i < blk_out; i += ts) {
                                 if (erased_mask[K + p_off + i] != 0u) {
                                     store_shard_slice(shards[K + p_off + i],
-                                                      buf + static_cast<size_t>(i) * len, off, len);
+                                                      buf + static_cast<size_t>(i) * len, off, len,
+                                                      eff_nt);
                                 }
                             }
                             if (ts > 1u) barrier_sync_r1(bar);
                         }
                     }
                 }
-            });
+            },
+            eff_nt);
     }
 
     CHEETAH_NOINLINE CodecStatus decode_internal(uint8_t* const* shards,
@@ -3851,6 +4039,13 @@ struct Regime1GF256LCH::Impl {
                                    pool, mode);
         }
         if (profile == Regime1Profile::HighRate) {
+            uint32_t single_blk = 0u;
+            uint32_t single_out_lim = 0u;
+            if (find_single_erased_data_block(erased_mask, erased_par_cnt, single_blk,
+                                              single_out_lim)) {
+                return exec_high_single_block(shards, erased_mask, single_blk, single_out_lim,
+                                              shard_bytes, workspace, pool);
+            }
             return decode_high_alg5(shards, erased_mask, erased_par_cnt, shard_bytes, workspace,
                                     pool, mode);
         }
@@ -3994,6 +4189,7 @@ struct Regime1GF256LCH::Impl {
             }
         }
 
+        const bool eff_nt = effective_nt_for(shard_bytes, pool);
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -4128,7 +4324,7 @@ struct Regime1GF256LCH::Impl {
                     if (use_sparse_block_fft(bm.item_count, T, ts, bar)) {
                         auto bulk_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
                             scale_and_store_shard_slice(shards[items[tb].slot], row_ptr, off, len,
-                                                        items[tb].scale);
+                                                        items[tb].scale, eff_nt);
                         };
                         if (can_clobber) {
                             fft_sparse_rec(h_later, block_dim, bm.off, len, 0u, items, 0u,
@@ -4149,7 +4345,7 @@ struct Regime1GF256LCH::Impl {
                             scale_and_store_shard_slice(
                                 shards[items[idx].slot],
                                 eval_buf + static_cast<size_t>(items[idx].index) * len, off, len,
-                                items[idx].scale);
+                                items[idx].scale, eff_nt);
                         }
                         if (ts > 1u) barrier_sync_r1(bar);
                     }
@@ -4163,14 +4359,15 @@ struct Regime1GF256LCH::Impl {
                         const uint32_t slot = blk0_items[idx].slot;
                         const uint8_t scale = blk0_items[idx].scale;
                         if (!acc_init) {
-                            scale_and_store_shard_slice(shards[slot], ev_row, off, len, scale);
+                            scale_and_store_shard_slice(shards[slot], ev_row, off, len, scale,
+                                                        eff_nt);
                         } else if (!has_gl8_conj) {
                             gf256_scale_xor_mem_gfni(shards[slot] + off, ev_row, scale, len);
                         } else {
                             uint8_t* scratch = tmp + static_cast<size_t>(blk0_items[idx].index) * len;
                             load_shard_slice(scratch, shards[slot], off, len);
                             gf256_scale_xor_mem_gfni(scratch, ev_row, scale, len);
-                            store_shard_slice(shards[slot], scratch, off, len);
+                            store_shard_slice(shards[slot], scratch, off, len, eff_nt);
                         }
                     };
                     if (use_sparse_block_fft(blk0_item_count, T, ts, bar)) {
@@ -4185,7 +4382,8 @@ struct Regime1GF256LCH::Impl {
                         if (ts > 1u) barrier_sync_r1(bar);
                     }
                 }
-            });
+            },
+            eff_nt);
     }
 
     CodecStatus decode_low_alg4(uint8_t* const* shards,
@@ -4314,6 +4512,7 @@ struct Regime1GF256LCH::Impl {
             }
         }
 
+        const bool eff_nt = effective_nt_for(shard_bytes, pool);
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -4373,7 +4572,8 @@ struct Regime1GF256LCH::Impl {
                                    [&](uint32_t tb, uint8_t* row_ptr) noexcept {
                                        scale_and_store_shard_slice(shards[erased_data_items[tb].slot],
                                                                    row_ptr, off, len,
-                                                                   erased_data_items[tb].scale);
+                                                                   erased_data_items[tb].scale,
+                                                                   eff_nt);
                                    });
                     return;
                 }
@@ -4393,7 +4593,7 @@ struct Regime1GF256LCH::Impl {
                         uint8_t* dst_tmp = tmp + static_cast<size_t>(j) * len;
                         gf256_scale_mem_gfni(dst_tmp, g + static_cast<size_t>(j) * len,
                                              erased_data_items[idx].scale, len);
-                        store_shard_slice(shards[j], dst_tmp, off, len);
+                        store_shard_slice(shards[j], dst_tmp, off, len, eff_nt);
                     }
                     if (has_spillover) {
                         for (uint32_t idx = lt; idx < n_erased_b0_extra; idx += ts) {
@@ -4402,7 +4602,7 @@ struct Regime1GF256LCH::Impl {
                             gf256_scale_mem_gfni(dst_tmp, g + static_cast<size_t>(it.index) * len,
                                                  it.scale, len);
                             if (it.slot != UINT16_MAX) {
-                                store_shard_slice(shards[it.slot], dst_tmp, off, len);
+                                store_shard_slice(shards[it.slot], dst_tmp, off, len, eff_nt);
                             }
                         }
                     }
@@ -4418,7 +4618,8 @@ struct Regime1GF256LCH::Impl {
                         const bool is_last = (blk == last_dirty_par_blk);
                         if (use_sparse_block_fft(pb.item_count, P, ts, bar)) {
                             auto par_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
-                                store_shard_slice(shards[pitems[tb].slot], row_ptr, off, len);
+                                store_shard_slice(shards[pitems[tb].slot], row_ptr, off, len,
+                                                  eff_nt);
                             };
                             if (is_last) {
                                 fft_sparse_rec(tmp, block_dim, pb.off, len, 0u, pitems, 0u,
@@ -4431,10 +4632,10 @@ struct Regime1GF256LCH::Impl {
                             uint8_t* const* blk_dst = dirty_par_ptrs + (pb.off - P);
                             if (is_last) {
                                 fft_slab_to_ptrs(blk_dst, off, tmp, P, pb.off, len,
-                                                 pb.erased_out_lim, use_nt_stores, lt, ts, bar);
+                                                 pb.erased_out_lim, eff_nt, lt, ts, bar);
                             } else {
                                 fft_slab_from_src_to_ptrs(blk_dst, off, g, tmp, P, pb.off, len,
-                                                          pb.erased_out_lim, use_nt_stores, lt, ts,
+                                                          pb.erased_out_lim, eff_nt, lt, ts,
                                                           bar);
                             }
                         } else {
@@ -4449,7 +4650,7 @@ struct Regime1GF256LCH::Impl {
                                 store_shard_slice(
                                     shards[pitems[idx].slot],
                                     ev_buf + static_cast<size_t>(pitems[idx].index) * len, off,
-                                    len);
+                                    len, eff_nt);
                             }
                             if (ts > 1u) barrier_sync_r1(bar);
                         }
@@ -4458,7 +4659,7 @@ struct Regime1GF256LCH::Impl {
                     for (uint32_t idx = lt; idx < n_erased_data; idx += ts) {
                         const uint32_t j = erased_data_items[idx].index;
                         scale_and_store_shard_slice(shards[j], g + static_cast<size_t>(j) * len,
-                                                    off, len, erased_data_items[idx].scale);
+                                                    off, len, erased_data_items[idx].scale, eff_nt);
                     }
                     if (rec_all_par && has_spillover) {
                         for (uint32_t idx = lt; idx < n_erased_b0_extra; idx += ts) {
@@ -4466,13 +4667,14 @@ struct Regime1GF256LCH::Impl {
                             if (it.slot != UINT16_MAX) {
                                 scale_and_store_shard_slice(shards[it.slot],
                                                             g + static_cast<size_t>(it.index) * len,
-                                                            off, len, it.scale);
+                                                            off, len, it.scale, eff_nt);
                             }
                         }
                     }
                     if (ts > 1u) barrier_sync_r1(bar);
                 }
-            });
+            },
+            eff_nt);
     }
 
     CodecStatus decode_mid_generic(uint8_t* const* shards,
@@ -4523,6 +4725,7 @@ struct Regime1GF256LCH::Impl {
         }
         if (n_rec == 0) return CodecStatus::Ok;
 
+        const bool eff_nt = effective_nt_for(shard_bytes, pool);
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -4544,10 +4747,11 @@ struct Regime1GF256LCH::Impl {
                     const uint32_t shard_i = recover_items[idx].index;
                     scale_and_store_shard_slice(shards[shard_i],
                                                 slab + static_cast<size_t>(shard_i) * len, off,
-                                                len, recover_items[idx].scale);
+                                                len, recover_items[idx].scale, eff_nt);
                 }
                 if (ts > 1u) barrier_sync_r1(bar);
-            });
+            },
+            eff_nt);
     }
 };
 
@@ -4764,7 +4968,7 @@ CodecStatus Regime1GF256LCH::encode_slice_zero_null(const void* const* data_shar
         d_ptrs[j] = static_cast<const uint8_t*>(data_shards[j]);
     }
     return impl_->encode_internal(d_ptrs, parity_out, nullptr, slice_bytes, workspace, pool,
-                                  byte_offset, /*allow_null_data=*/true);
+                                  byte_offset, /*allow_null_data=*/true, /*allow_nt=*/false);
 }
 
 bool Regime1GF256LCH::lch_block_fft(uint8_t* slab,

@@ -1007,6 +1007,22 @@ CHEETAH_NOINLINE void gf256_r4_cantor_fwd_oop_t(uint8_t* __restrict dst_base,
     }
 }
 
+static inline void flush_nt_64b_burst(uint8_t* __restrict dst,
+                                      const uint8_t* __restrict src,
+                                      size_t cur) noexcept {
+    size_t j = 0;
+    for (; j + 64 <= cur; j += 64) {
+        const __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + j));
+        const __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + j + 32));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + j), v0);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + j + 32), v1);
+    }
+    if (j + 32 <= cur) {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + j),
+                            _mm256_load_si256(reinterpret_cast<const __m256i*>(src + j)));
+    }
+}
+
 template <bool ZHi, bool AllOut, bool DoNt>
 CHEETAH_NOINLINE void gf256_r4_cantor_fwd_to_ptrs_t(uint8_t* const* __restrict dst_ptrs,
                                                     size_t dst_off,
@@ -1028,6 +1044,69 @@ CHEETAH_NOINLINE void gf256_r4_cantor_fwd_to_ptrs_t(uint8_t* const* __restrict d
     const __m256i v02 = gf256_broadcast_u8(tw02);
     const __m256i v01 = gf256_broadcast_u8(tw01);
     const __m256i v23 = gf256_broadcast_u8(tw23);
+    if constexpr (DoNt) {
+        constexpr size_t kStageB = 512u;
+        alignas(64) uint8_t stage[4u * kStageB];
+        uint8_t* stg = stage;
+        CHEETAH_ASM_KEEP("+r"(stg));
+        for (size_t base = 0; base + 32 <= bytes; ) {
+            const size_t rem = (bytes - base) & ~size_t(31u);
+            const size_t cur = (rem < kStageB) ? rem : kStageB;
+            const __m256i lv02 = gf256_broadcast_u8(tw02);
+            const __m256i lv01 = gf256_broadcast_u8(tw01);
+            const __m256i lv23 = gf256_broadcast_u8(tw23);
+            for (size_t i = 0; i < cur; i += 32) {
+                const size_t pos = base + i;
+                __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos));
+                __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos));
+                __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + pos));
+                __m256i a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + pos));
+                if constexpr (!ZHi) {
+                    a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(a2, lv02));
+                    a1 = _mm256_xor_si256(a1, _mm256_gf2p8mul_epi8(a3, lv02));
+                }
+                a2 = _mm256_xor_si256(a2, a0);
+                a3 = _mm256_xor_si256(a3, a1);
+                if constexpr (AllOut) {
+                    a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(a1, lv01));
+                    a1 = _mm256_xor_si256(a1, a0);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 0u * kStageB + i), a0);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 1u * kStageB + i), a1);
+                    a2 = _mm256_xor_si256(a2, _mm256_gf2p8mul_epi8(a3, lv23));
+                    a3 = _mm256_xor_si256(a3, a2);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 2u * kStageB + i), a2);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 3u * kStageB + i), a3);
+                } else {
+                    if (dst_mask & 0x03u) {
+                        a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(a1, lv01));
+                        a1 = _mm256_xor_si256(a1, a0);
+                        if (dst_mask & 0x01u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 0u * kStageB + i), a0);
+                        if (dst_mask & 0x02u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 1u * kStageB + i), a1);
+                    }
+                    if (dst_mask & 0x0Cu) {
+                        a2 = _mm256_xor_si256(a2, _mm256_gf2p8mul_epi8(a3, lv23));
+                        a3 = _mm256_xor_si256(a3, a2);
+                        if (dst_mask & 0x04u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 2u * kStageB + i), a2);
+                        if (dst_mask & 0x08u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 3u * kStageB + i), a3);
+                    }
+                }
+            }
+            const size_t dbase = dst_off + base;
+            if constexpr (AllOut) {
+                for (uint32_t k = 0; k < 4u; ++k) {
+                    flush_nt_64b_burst(dst_ptrs[k] + dbase, stg + static_cast<size_t>(k) * kStageB, cur);
+                }
+            } else {
+                for (uint32_t k = 0; k < 4u; ++k) {
+                    if ((dst_mask >> k) & 1u) {
+                        flush_nt_64b_burst(dst_ptrs[k] + dbase, stg + static_cast<size_t>(k) * kStageB, cur);
+                    }
+                }
+            }
+            base += cur;
+        }
+        return;
+    }
     for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
         __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos));
         __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos));
@@ -1042,24 +1121,24 @@ CHEETAH_NOINLINE void gf256_r4_cantor_fwd_to_ptrs_t(uint8_t* const* __restrict d
         if constexpr (AllOut) {
             a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(a1, v01));
             a1 = _mm256_xor_si256(a1, a0);
-            store_vec256<DoNt>(d0 + pos, a0);
-            store_vec256<DoNt>(d1 + pos, a1);
+            store_vec256<false>(d0 + pos, a0);
+            store_vec256<false>(d1 + pos, a1);
             a2 = _mm256_xor_si256(a2, _mm256_gf2p8mul_epi8(a3, v23));
             a3 = _mm256_xor_si256(a3, a2);
-            store_vec256<DoNt>(d2 + pos, a2);
-            store_vec256<DoNt>(d3 + pos, a3);
+            store_vec256<false>(d2 + pos, a2);
+            store_vec256<false>(d3 + pos, a3);
         } else {
             if (dst_mask & 0x03u) {
                 a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(a1, v01));
                 a1 = _mm256_xor_si256(a1, a0);
-                if (dst_mask & 0x01u) store_vec256<DoNt>(d0 + pos, a0);
-                if (dst_mask & 0x02u) store_vec256<DoNt>(d1 + pos, a1);
+                if (dst_mask & 0x01u) store_vec256<false>(d0 + pos, a0);
+                if (dst_mask & 0x02u) store_vec256<false>(d1 + pos, a1);
             }
             if (dst_mask & 0x0Cu) {
                 a2 = _mm256_xor_si256(a2, _mm256_gf2p8mul_epi8(a3, v23));
                 a3 = _mm256_xor_si256(a3, a2);
-                if (dst_mask & 0x04u) store_vec256<DoNt>(d2 + pos, a2);
-                if (dst_mask & 0x08u) store_vec256<DoNt>(d3 + pos, a3);
+                if (dst_mask & 0x04u) store_vec256<false>(d2 + pos, a2);
+                if (dst_mask & 0x08u) store_vec256<false>(d3 + pos, a3);
             }
         }
     }
@@ -1365,6 +1444,125 @@ CHEETAH_NOINLINE void gf256_r8_fwd_to_ptrs_t(uint8_t* const* __restrict dst_ptrs
                                              const uint8_t* __restrict tw7,
                                              uint8_t dst_mask,
                                              size_t bytes) noexcept {
+    if constexpr (DoNt) {
+        // L1-staged sequential 64B NT-burst egress: compute 8 x kStageB in L1d,
+        // then flush ONE destination shard at a time as contiguous 64B NT bursts
+        // (eliminates 8-way interleaved 32B half-line WC buffer evictions!).
+        constexpr size_t kStageB = 512u;
+        alignas(64) uint8_t stage[8u * kStageB];
+        uint8_t* stg = stage;
+        CHEETAH_ASM_KEEP("+r"(stg));
+        for (size_t base = 0; base + 32 <= bytes; ) {
+            const size_t rem = (bytes - base) & ~size_t(31u);
+            const size_t cur = (rem < kStageB) ? rem : kStageB;
+            const uint8_t* sbase = src_base + base;
+            for (size_t i = 0; i < cur; i += 32) {
+                const uint8_t* tw = tw7;
+                CHEETAH_ASM_KEEP("+r"(tw), "+r"(i));
+
+                const uint8_t* sp = sbase + i;
+                __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+                __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+                __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+                __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+                __m256i d4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+                __m256i d5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+                __m256i d6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+                __m256i d7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+
+                if constexpr (!ZHi) {
+                    const __m256i vhi = gf256_broadcast_u8(tw[0]);
+                    d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d4, vhi));
+                    d1 = _mm256_xor_si256(d1, _mm256_gf2p8mul_epi8(d5, vhi));
+                    d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d6, vhi));
+                    d3 = _mm256_xor_si256(d3, _mm256_gf2p8mul_epi8(d7, vhi));
+                }
+                d4 = _mm256_xor_si256(d4, d0);
+                d5 = _mm256_xor_si256(d5, d1);
+                d6 = _mm256_xor_si256(d6, d2);
+                d7 = _mm256_xor_si256(d7, d3);
+
+                {
+                    const __m256i vm0 = gf256_broadcast_u8(tw[1]);
+                    const __m256i vm1 = gf256_broadcast_u8(tw[2]);
+                    d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d2, vm0));
+                    d1 = _mm256_xor_si256(d1, _mm256_gf2p8mul_epi8(d3, vm0));
+                    d4 = _mm256_xor_si256(d4, _mm256_gf2p8mul_epi8(d6, vm1));
+                    d5 = _mm256_xor_si256(d5, _mm256_gf2p8mul_epi8(d7, vm1));
+                    d2 = _mm256_xor_si256(d2, d0);
+                    d3 = _mm256_xor_si256(d3, d1);
+                    d6 = _mm256_xor_si256(d6, d4);
+                    d7 = _mm256_xor_si256(d7, d5);
+                }
+
+                if constexpr (AllOut) {
+                    {
+                        const __m256i vl0 = gf256_broadcast_u8(tw[3]);
+                        const __m256i vl1 = gf256_broadcast_u8(tw[4]);
+                        d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d1, vl0));
+                        d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d3, vl1));
+                        d1 = _mm256_xor_si256(d1, d0);
+                        d3 = _mm256_xor_si256(d3, d2);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 0u * kStageB + i), d0);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 1u * kStageB + i), d1);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 2u * kStageB + i), d2);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 3u * kStageB + i), d3);
+                    }
+                    {
+                        const __m256i vl2 = gf256_broadcast_u8(tw[5]);
+                        const __m256i vl3 = gf256_broadcast_u8(tw[6]);
+                        d4 = _mm256_xor_si256(d4, _mm256_gf2p8mul_epi8(d5, vl2));
+                        d6 = _mm256_xor_si256(d6, _mm256_gf2p8mul_epi8(d7, vl3));
+                        d5 = _mm256_xor_si256(d5, d4);
+                        d7 = _mm256_xor_si256(d7, d6);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 4u * kStageB + i), d4);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 5u * kStageB + i), d5);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 6u * kStageB + i), d6);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 7u * kStageB + i), d7);
+                    }
+                } else {
+                    if (dst_mask & 0x0Fu) {
+                        const __m256i vl0 = gf256_broadcast_u8(tw[3]);
+                        const __m256i vl1 = gf256_broadcast_u8(tw[4]);
+                        d0 = _mm256_xor_si256(d0, _mm256_gf2p8mul_epi8(d1, vl0));
+                        d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d3, vl1));
+                        d1 = _mm256_xor_si256(d1, d0);
+                        d3 = _mm256_xor_si256(d3, d2);
+                        if (dst_mask & 0x01u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 0u * kStageB + i), d0);
+                        if (dst_mask & 0x02u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 1u * kStageB + i), d1);
+                        if (dst_mask & 0x04u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 2u * kStageB + i), d2);
+                        if (dst_mask & 0x08u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 3u * kStageB + i), d3);
+                    }
+                    if (dst_mask & 0xF0u) {
+                        const __m256i vl2 = gf256_broadcast_u8(tw[5]);
+                        const __m256i vl3 = gf256_broadcast_u8(tw[6]);
+                        d4 = _mm256_xor_si256(d4, _mm256_gf2p8mul_epi8(d5, vl2));
+                        d6 = _mm256_xor_si256(d6, _mm256_gf2p8mul_epi8(d7, vl3));
+                        d5 = _mm256_xor_si256(d5, d4);
+                        d7 = _mm256_xor_si256(d7, d6);
+                        if (dst_mask & 0x10u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 4u * kStageB + i), d4);
+                        if (dst_mask & 0x20u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 5u * kStageB + i), d5);
+                        if (dst_mask & 0x40u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 6u * kStageB + i), d6);
+                        if (dst_mask & 0x80u) _mm256_store_si256(reinterpret_cast<__m256i*>(stg + 7u * kStageB + i), d7);
+                    }
+                }
+            }
+            const size_t dbase = dst_off + base;
+            if constexpr (AllOut) {
+                for (uint32_t k = 0; k < 8u; ++k) {
+                    flush_nt_64b_burst(dst_ptrs[k] + dbase, stg + static_cast<size_t>(k) * kStageB, cur);
+                }
+            } else {
+                for (uint32_t k = 0; k < 8u; ++k) {
+                    if ((dst_mask >> k) & 1u) {
+                        flush_nt_64b_burst(dst_ptrs[k] + dbase, stg + static_cast<size_t>(k) * kStageB, cur);
+                    }
+                }
+            }
+            base += cur;
+        }
+        return;
+    }
     for (size_t pos = 0; pos + 32 <= bytes; pos += 32) {
         const uint8_t* tw = tw7;
         CHEETAH_ASM_KEEP("+r"(tw), "+r"(pos));
@@ -1413,10 +1611,10 @@ CHEETAH_NOINLINE void gf256_r8_fwd_to_ptrs_t(uint8_t* const* __restrict dst_ptrs
                 d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d3, vl1));
                 d1 = _mm256_xor_si256(d1, d0);
                 d3 = _mm256_xor_si256(d3, d2);
-                store_vec256<DoNt>(dst_ptrs[0] + dpos, d0);
-                store_vec256<DoNt>(dst_ptrs[1] + dpos, d1);
-                store_vec256<DoNt>(dst_ptrs[2] + dpos, d2);
-                store_vec256<DoNt>(dst_ptrs[3] + dpos, d3);
+                store_vec256<false>(dst_ptrs[0] + dpos, d0);
+                store_vec256<false>(dst_ptrs[1] + dpos, d1);
+                store_vec256<false>(dst_ptrs[2] + dpos, d2);
+                store_vec256<false>(dst_ptrs[3] + dpos, d3);
             }
             {
                 const __m256i vl2 = gf256_broadcast_u8(tw[5]);
@@ -1425,10 +1623,10 @@ CHEETAH_NOINLINE void gf256_r8_fwd_to_ptrs_t(uint8_t* const* __restrict dst_ptrs
                 d6 = _mm256_xor_si256(d6, _mm256_gf2p8mul_epi8(d7, vl3));
                 d5 = _mm256_xor_si256(d5, d4);
                 d7 = _mm256_xor_si256(d7, d6);
-                store_vec256<DoNt>(dst_ptrs[4] + dpos, d4);
-                store_vec256<DoNt>(dst_ptrs[5] + dpos, d5);
-                store_vec256<DoNt>(dst_ptrs[6] + dpos, d6);
-                store_vec256<DoNt>(dst_ptrs[7] + dpos, d7);
+                store_vec256<false>(dst_ptrs[4] + dpos, d4);
+                store_vec256<false>(dst_ptrs[5] + dpos, d5);
+                store_vec256<false>(dst_ptrs[6] + dpos, d6);
+                store_vec256<false>(dst_ptrs[7] + dpos, d7);
             }
         } else {
             if (dst_mask & 0x0Fu) {
@@ -1438,10 +1636,10 @@ CHEETAH_NOINLINE void gf256_r8_fwd_to_ptrs_t(uint8_t* const* __restrict dst_ptrs
                 d2 = _mm256_xor_si256(d2, _mm256_gf2p8mul_epi8(d3, vl1));
                 d1 = _mm256_xor_si256(d1, d0);
                 d3 = _mm256_xor_si256(d3, d2);
-                if (dst_mask & 0x01u) store_vec256<DoNt>(dst_ptrs[0] + dpos, d0);
-                if (dst_mask & 0x02u) store_vec256<DoNt>(dst_ptrs[1] + dpos, d1);
-                if (dst_mask & 0x04u) store_vec256<DoNt>(dst_ptrs[2] + dpos, d2);
-                if (dst_mask & 0x08u) store_vec256<DoNt>(dst_ptrs[3] + dpos, d3);
+                if (dst_mask & 0x01u) store_vec256<false>(dst_ptrs[0] + dpos, d0);
+                if (dst_mask & 0x02u) store_vec256<false>(dst_ptrs[1] + dpos, d1);
+                if (dst_mask & 0x04u) store_vec256<false>(dst_ptrs[2] + dpos, d2);
+                if (dst_mask & 0x08u) store_vec256<false>(dst_ptrs[3] + dpos, d3);
             }
             if (dst_mask & 0xF0u) {
                 const __m256i vl2 = gf256_broadcast_u8(tw[5]);
@@ -1450,10 +1648,10 @@ CHEETAH_NOINLINE void gf256_r8_fwd_to_ptrs_t(uint8_t* const* __restrict dst_ptrs
                 d6 = _mm256_xor_si256(d6, _mm256_gf2p8mul_epi8(d7, vl3));
                 d5 = _mm256_xor_si256(d5, d4);
                 d7 = _mm256_xor_si256(d7, d6);
-                if (dst_mask & 0x10u) store_vec256<DoNt>(dst_ptrs[4] + dpos, d4);
-                if (dst_mask & 0x20u) store_vec256<DoNt>(dst_ptrs[5] + dpos, d5);
-                if (dst_mask & 0x40u) store_vec256<DoNt>(dst_ptrs[6] + dpos, d6);
-                if (dst_mask & 0x80u) store_vec256<DoNt>(dst_ptrs[7] + dpos, d7);
+                if (dst_mask & 0x10u) store_vec256<false>(dst_ptrs[4] + dpos, d4);
+                if (dst_mask & 0x20u) store_vec256<false>(dst_ptrs[5] + dpos, d5);
+                if (dst_mask & 0x40u) store_vec256<false>(dst_ptrs[6] + dpos, d6);
+                if (dst_mask & 0x80u) store_vec256<false>(dst_ptrs[7] + dpos, d7);
             }
         }
     }
@@ -2449,33 +2647,85 @@ void gf256_r8_fwd_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs,
 }
 
 CHEETAH_NOINLINE void formal_deriv_cantor_range_avx2(uint8_t* slab, uint32_t n, size_t stride, size_t col_begin, size_t col_end) noexcept {
-    if (n <= 1u || col_begin >= col_end) return;
-    for (uint32_t r = 0; r < n; ++r) {
-        uint8_t* dst = slab + static_cast<size_t>(r) * stride;
-        for (size_t off = col_begin; off + 32 <= col_end; off += 32) {
-            __m256i acc = _mm256_setzero_si256();
-            for (uint32_t bit = 1u; bit < n; bit <<= 1) {
-                if ((r & bit) == 0) {
-                    const uint8_t* src = slab + static_cast<size_t>(r | bit) * stride + off;
-                    acc = _mm256_xor_si256(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
-                }
+    if (!slab || n <= 1u || (n & (n - 1u)) != 0u || col_begin >= col_end) return;
+    const size_t vec_bytes = (col_end - col_begin) & ~size_t(31u);
+    if (vec_bytes == 0u) return;
+    const size_t vec_end = col_begin + vec_bytes;
+    const uint8_t* srcs[32];
+    for (uint32_t r = 0u; r < n; ++r) {
+        uint32_t cnt = 0u;
+        for (uint32_t j = 0u; j < 31u; ++j) {
+            const uint32_t bit = uint32_t{1} << j;
+            if (bit >= n) break;
+            if ((r & bit) == 0u) {
+                srcs[cnt++] = slab + static_cast<size_t>(r | bit) * stride;
             }
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), acc);
+        }
+        uint8_t* dst = slab + static_cast<size_t>(r) * stride;
+        if (cnt == 0u) {
+            std::memset(dst + col_begin, 0, vec_bytes);
+            continue;
+        }
+        size_t off = col_begin;
+        for (; off + 64u <= vec_end; off += 64u) {
+            const uint8_t* s0 = srcs[0] + off;
+            __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0));
+            __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + 32u));
+            for (uint32_t k = 1u; k < cnt; ++k) {
+                const uint8_t* sk = srcs[k] + off;
+                a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sk)));
+                a1 = _mm256_xor_si256(a1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sk + 32u)));
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), a0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off + 32u), a1);
+        }
+        if (off + 32u <= vec_end) {
+            __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[0] + off));
+            for (uint32_t k = 1u; k < cnt; ++k) {
+                a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[k] + off)));
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), a0);
         }
     }
 }
 
 CHEETAH_NOINLINE void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept {
-    uint8_t* dst = slab + static_cast<size_t>(r) * stride;
-    for (size_t off = 0; off + 32 <= stride; off += 32) {
-        __m256i acc = _mm256_setzero_si256();
-        for (uint32_t bit = 1u; bit < n; bit <<= 1) {
-            if ((r & bit) == 0) {
-                const uint8_t* src = slab + static_cast<size_t>(r | bit) * stride + off;
-                acc = _mm256_xor_si256(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
-            }
+    if (!slab || n == 0u || (n & (n - 1u)) != 0u || r >= n) return;
+    const size_t vec_bytes = stride & ~size_t(31u);
+    if (vec_bytes == 0u) return;
+    const uint8_t* srcs[32];
+    uint32_t cnt = 0u;
+    for (uint32_t j = 0u; j < 31u; ++j) {
+        const uint32_t bit = uint32_t{1} << j;
+        if (bit >= n) break;
+        if ((r & bit) == 0u) {
+            srcs[cnt++] = slab + static_cast<size_t>(r | bit) * stride;
         }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), acc);
+    }
+    uint8_t* dst = slab + static_cast<size_t>(r) * stride;
+    if (cnt == 0u) {
+        std::memset(dst, 0, vec_bytes);
+        return;
+    }
+    size_t off = 0u;
+    for (; off + 64u <= vec_bytes; off += 64u) {
+        const uint8_t* s0 = srcs[0] + off;
+        __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0));
+        __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + 32u));
+        for (uint32_t k = 1u; k < cnt; ++k) {
+            const uint8_t* sk = srcs[k] + off;
+            a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sk)));
+            a1 = _mm256_xor_si256(a1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sk + 32u)));
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), a0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off + 32u), a1);
+    }
+    if (off + 32u <= vec_bytes) {
+        __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[0] + off));
+        for (uint32_t k = 1u; k < cnt; ++k) {
+            a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[k] + off)));
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), a0);
     }
 }
 

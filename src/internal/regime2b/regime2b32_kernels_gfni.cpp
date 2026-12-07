@@ -2443,6 +2443,7 @@ constexpr R2B32KernelTable kR2B32GfniTable = {
     &r2b_gfni::formal_deriv_cantor_range_avx2,
     &r2b_gfni::formal_deriv_cantor_row_avx2,
     &kR2B32LocatorOpsGfni,
+    true,
 };
 
 }  // namespace
