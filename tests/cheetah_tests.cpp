@@ -33,6 +33,12 @@
 #include <thread>
 #include <vector>
 
+#if defined(CHEETAH_TESTS_HAVE_INTERNAL)
+#include "fafft/topology.hpp"
+#include "portable/portable_kernels.hpp"
+#include "regime2b/regime2b_tower_lch32.hpp"
+#endif
+
 #if defined(_MSC_VER)
 # define CHEETAH_TEST_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
@@ -6170,6 +6176,26 @@ void test_philch32_l2_staging() {
 
     // 2. Unconditional low-RAM PhiLCH32 Mini-LCH Spillover (128,000 + 3,000, S = 192 = 128B+64B tail)
     //    across 1T, 2T, 3T, 4T, 8T (runs even under ASan/UBSan/TSan and memory-constrained CI!).
+    //    When internal symbols are linked, force max_capacity=131072 / allow_parent_bump=false
+    //    and explicitly assert spillover_mode() == MiniLCH before exercising encode/verify/decode!
+    const auto avail_isas = probe_available_isas();
+#if defined(CHEETAH_TESTS_HAVE_INTERNAL)
+    auto select_internal_r2b32_kt = [](CheetahCpuIsa isa) noexcept -> const fafft::r2b32::R2B32KernelTable* {
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        if (isa == CHEETAH_ISA_AVX2_GFNI) return &fafft::r2b32::r2b32_kernels_avx2_gfni();
+        if (isa == CHEETAH_ISA_AVX2) return fafft::portable::get_portable_kernels_avx2().r2b32;
+        if (isa == CHEETAH_ISA_SSSE3) return fafft::portable::get_portable_kernels_ssse3().r2b32;
+#endif
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+        if (isa == CHEETAH_ISA_NEON) return fafft::portable::get_portable_kernels_neon().r2b32;
+#endif
+        (void)isa;
+        return fafft::portable::get_portable_kernels_scalar().r2b32;
+    };
+    const fafft::r2b32::R2B32KernelTable* primary_r2b32_kt = select_internal_r2b32_kt(avail_isas[0]);
+    const fafft::HardwareTopology eff_topo = fafft::filter_topology_by_affinity(fafft::discover_topology());
+    const uint32_t avail_cpus = std::max<uint32_t>(1u, static_cast<uint32_t>(eff_topo.num_logical_cpus));
+#endif
     {
         const uint32_t K = 128000u;
         const uint32_t R = 3000u;
@@ -6185,6 +6211,104 @@ void test_philch32_l2_staging() {
             p[128] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
             p[S - 1u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
         }
+#if defined(CHEETAH_TESTS_HAVE_INTERNAL)
+        std::vector<const uint8_t*> op_u8(K);
+        std::vector<const void*> op_vp(K);
+        std::vector<uint8_t*> rp_ref_u8(R), rp_cur_u8(R);
+        for (uint32_t i = 0u; i < K; ++i) {
+            op_u8[i] = orig_slab.data() + static_cast<size_t>(i) * S;
+            op_vp[i] = op_u8[i];
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            rp_ref_u8[r] = ref_rec.data() + static_cast<size_t>(r) * S;
+            rp_cur_u8[r] = cur_rec.data() + static_cast<size_t>(r) * S;
+        }
+        bool have_ref = false;
+        for (uint32_t nt_req : {1u, 2u, 3u, 4u, 8u}) {
+            const uint32_t eff_nt = std::min<uint32_t>(nt_req, avail_cpus);
+            fafft::ScheduleConfig sc = fafft::make_regime2b32_config(K + R, K, eff_nt, 4096u);
+            fafft::Regime2BTowerLCH32 codec(sc, primary_r2b32_kt,
+                                            /*allow_parent_bump=*/false,
+                                            /*max_capacity=*/131072u);
+            CHECK(codec.parent_size() == 131072u);
+            CHECK(codec.has_spillover());
+            CHECK(codec.spillover_mode() == fafft::PhiLCH32SpilloverMode::MiniLCH);
+
+            std::unique_ptr<fafft::PinnedThreadPool> pool;
+            if (eff_nt > 1u) {
+                const auto cpus = eff_topo.select_cpus(
+                    static_cast<int>(eff_nt), fafft::PinningPolicy::PhysicalPackedByCcd);
+                if (cpus.size() > 1u) {
+                    pool = std::make_unique<fafft::PinnedThreadPool>(
+                        cpus, &eff_topo, /*pin_caller_thread=*/false);
+                }
+            }
+            const size_t wsb = codec.workspace_bytes(S);
+            const size_t vwsb = codec.verify_workspace_bytes(S);
+            fafft::CodecWorkspace ws;
+            ws.ensure(std::max(wsb, vwsb), false, false);
+            uint8_t** dst_rp = have_ref ? rp_cur_u8.data() : rp_ref_u8.data();
+            {
+                ScopedZeroAllocCheck guard("philch32_minilch_spillover_192_encode");
+                CHECK(codec.encode(op_u8.data(), dst_rp, S, ws, pool.get()) == fafft::CodecStatus::Ok);
+            }
+            if (have_ref) {
+                CHECK(std::memcmp(ref_rec.data(), cur_rec.data(), ref_rec.size()) == 0);
+            } else {
+                have_ref = true;
+            }
+            std::vector<const void*> crp(R);
+            for (uint32_t r = 0u; r < R; ++r) crp[r] = rp_ref_u8[r];
+            bool match = false;
+            {
+                ScopedZeroAllocCheck guard("philch32_minilch_spillover_192_verify");
+                CHECK(codec.verify_fused(op_vp.data(), crp.data(), S, ws, match, pool.get()) ==
+                      fafft::CodecStatus::Ok);
+            }
+            CHECK(match);
+            ref_rec.data()[0] ^= 0x01u;
+            CHECK(codec.verify_fused(op_vp.data(), crp.data(), S, ws, match, pool.get()) ==
+                  fafft::CodecStatus::Ok);
+            CHECK(!match);
+            ref_rec.data()[0] ^= 0x01u;
+            if (nt_req == 8u) {
+                // Erase both bulk data (0..126975), spillover data (127000, 127999 >= 126976),
+                // and parity slots (9 total > 4 -> full Alg 5 Mini-LCH spillover recovery).
+                const uint32_t ld[6] = {0u, 1u, 4095u, 65535u, 127000u, 127999u};
+                const uint32_t lp[3] = {0u, 1500u, 2999u};
+                cheetah::AlignedBuffer od(6u * S), op_out(3u * S);
+                std::memset(od.data(), 0x5A, od.size());
+                std::memset(op_out.data(), 0xA5, op_out.size());
+                std::vector<uint8_t*> shards(K + R, nullptr);
+                std::vector<uint8_t> erased(K + R, 0u);
+                for (uint32_t i = 0u; i < K; ++i) {
+                    shards[i] = orig_slab.data() + static_cast<size_t>(i) * S;
+                }
+                for (uint32_t r = 0u; r < R; ++r) {
+                    shards[K + r] = ref_rec.data() + static_cast<size_t>(r) * S;
+                }
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    shards[ld[i]] = od.data() + static_cast<size_t>(i) * S;
+                    erased[ld[i]] = 1u;
+                }
+                for (uint32_t i = 0u; i < 3u; ++i) {
+                    shards[K + lp[i]] = op_out.data() + static_cast<size_t>(i) * S;
+                    erased[K + lp[i]] = 1u;
+                }
+                {
+                    ScopedZeroAllocCheck guard("philch32_minilch_spillover_192_decode_all");
+                    CHECK(codec.decode(shards.data(), erased.data(), S, ws, pool.get(),
+                                       fafft::DecodeMode::RecoverAllErased) == fafft::CodecStatus::Ok);
+                }
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    CHECK(std::memcmp(op_u8[ld[i]], od.data() + static_cast<size_t>(i) * S, S) == 0);
+                }
+                for (uint32_t i = 0u; i < 3u; ++i) {
+                    CHECK(std::memcmp(rp_ref_u8[lp[i]], op_out.data() + static_cast<size_t>(i) * S, S) == 0);
+                }
+            }
+        }
+#else
         std::vector<const void*> op(K);
         std::vector<void*> rp_ref(R), rp_cur(R);
         for (uint32_t i = 0u; i < K; ++i) op[i] = orig_slab.data() + static_cast<size_t>(i) * S;
@@ -6237,19 +6361,187 @@ void test_philch32_l2_staging() {
             }
             cheetah_plan_destroy(plan);
         }
+#endif
     }
 
-    // 3. RAM-guarded live cooperative L2-staged PhiLCH32 4M (3,145,728 + 1,048,576, slab = 128 MiB):
-    //    Bit-exact parity between 1T non-staged DFS reference and 64T staged path across
-    //    S = 64 (64B tail) & S = 192 (128B full packet + 64B tail), ScopedZeroAllocCheck,
-    //    burst decode, mixed random DECODE_ALL, verify, and cross-ISA parity!
+    // 3. Direct-NT threshold-crossing test (>= 256 B floor AND >= detected L3 threshold on 1T plan,
+    //    verifying 1T NT-capable plans keep detected L3 and match temporal encode_slice_zero_null bit-for-bit).
     const uint64_t avail_ram = detect_available_ram_bytes();
+    size_t direct_nt_tested_s = 0u;
+#if defined(CHEETAH_TESTS_HAVE_INTERNAL)
+    if (primary_r2b32_kt->has_nt_stores) {
+        const uint32_t K_nt = 131072u;
+        const uint32_t R_nt = 1024u;
+        const uint32_t N_nt = K_nt + R_nt;
+        fafft::Regime2BTowerLCH32 codec_1t(
+            fafft::make_regime2b32_config(N_nt, K_nt, 1u, 4096u), primary_r2b32_kt);
+        fafft::Regime2BTowerLCH32 codec_2t(
+            fafft::make_regime2b32_config(N_nt, K_nt, 2u, 4096u), primary_r2b32_kt);
+        const uint64_t det_l3 = codec_1t.detected_l3_bytes_per_ccd();
+        CHECK(det_l3 >= (uint64_t{1u} * 1024u * 1024u));
+        CHECK(det_l3 == codec_2t.detected_l3_bytes_per_ccd());
+
+        const uint64_t min_nt_s = (det_l3 - 1ull) / static_cast<uint64_t>(N_nt) + 1ull;
+        const size_t S_nt = std::max<size_t>(
+            size_t{256u}, static_cast<size_t>((min_nt_s + 63ull) & ~uint64_t{63ull}));
+        if (S_nt <= size_t{4096u}) {
+            fafft::CodecWorkspace ws_nt;
+            ws_nt.ensure(std::max(codec_1t.workspace_bytes(S_nt),
+                                  codec_1t.verify_workspace_bytes(S_nt)),
+                         false, false);
+            CHECK(!codec_1t.will_use_direct_nt(192u, ws_nt, nullptr));
+            if (S_nt > size_t{256u}) {
+                CHECK(!codec_1t.will_use_direct_nt(S_nt - size_t{64u}, ws_nt, nullptr));
+            }
+            CHECK(codec_1t.will_use_direct_nt(S_nt, ws_nt, nullptr));
+
+            const bool run_nt_rt = !test_under_tsan() &&
+                                   avail_ram >= (1ULL * 1024ULL * 1024ULL * 1024ULL) &&
+                                   (!test_under_sanitizer() || S_nt <= size_t{512u});
+            if (run_nt_rt) {
+                cheetah::AlignedBuffer orig_nt(static_cast<size_t>(K_nt) * S_nt);
+                cheetah::AlignedBuffer par_nt(static_cast<size_t>(R_nt) * S_nt);
+                cheetah::AlignedBuffer par_ref(static_cast<size_t>(R_nt) * S_nt);
+                for (uint32_t i = 0u; i < K_nt; ++i) {
+                    uint8_t* p = orig_nt.data() + static_cast<size_t>(i) * S_nt;
+                    const uint32_t v = i * 2654435761u ^ 0x13572468u;
+                    std::memset(p, static_cast<int>(v & 0xFFu), S_nt);
+                    p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+                    p[128] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+                    p[S_nt - 1u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+                }
+                std::vector<const uint8_t*> op_u8(K_nt);
+                std::vector<const void*> op_vp(K_nt);
+                std::vector<uint8_t*> rp_nt(R_nt), rp_ref(R_nt);
+                std::vector<const void*> crp_nt(R_nt);
+                for (uint32_t i = 0u; i < K_nt; ++i) {
+                    op_u8[i] = orig_nt.data() + static_cast<size_t>(i) * S_nt;
+                    op_vp[i] = op_u8[i];
+                }
+                for (uint32_t r = 0u; r < R_nt; ++r) {
+                    rp_nt[r] = par_nt.data() + static_cast<size_t>(r) * S_nt;
+                    rp_ref[r] = par_ref.data() + static_cast<size_t>(r) * S_nt;
+                    crp_nt[r] = rp_nt[r];
+                }
+                std::memset(par_nt.data(), 0x5A, par_nt.size());
+                std::memset(par_ref.data(), 0xA5, par_ref.size());
+                {
+                    ScopedZeroAllocCheck guard("philch32_direct_nt_encode");
+                    CHECK(codec_1t.encode(op_u8.data(), rp_nt.data(), S_nt, ws_nt, nullptr) ==
+                          fafft::CodecStatus::Ok);
+                }
+                // Temporal reference (encode_slice_zero_null forces allow_nt=false)
+                CHECK(codec_1t.encode_slice_zero_null(op_vp.data(), 0u, rp_ref.data(),
+                                                      S_nt, ws_nt, nullptr) == fafft::CodecStatus::Ok);
+                CHECK(std::memcmp(par_nt.data(), par_ref.data(), par_nt.size()) == 0);
+
+                bool nt_match = false;
+                {
+                    ScopedZeroAllocCheck guard("philch32_direct_nt_verify");
+                    CHECK(codec_1t.verify_fused(op_vp.data(), crp_nt.data(), S_nt,
+                                                ws_nt, nt_match, nullptr) == fafft::CodecStatus::Ok);
+                }
+                CHECK(nt_match);
+
+                // Decode 6 data + 3 parity shards crossing Direct-NT egress
+                const uint32_t ld[6] = {0u, 1u, 1023u, 65535u, 100000u, 131071u};
+                const uint32_t lp[3] = {0u, 511u, 1023u};
+                cheetah::AlignedBuffer od(6u * S_nt), op_out(3u * S_nt);
+                std::memset(od.data(), 0x3C, od.size());
+                std::memset(op_out.data(), 0xC3, op_out.size());
+                std::vector<uint8_t*> shards(N_nt, nullptr);
+                std::vector<uint8_t> erased(N_nt, 0u);
+                for (uint32_t i = 0u; i < K_nt; ++i) {
+                    shards[i] = orig_nt.data() + static_cast<size_t>(i) * S_nt;
+                }
+                for (uint32_t r = 0u; r < R_nt; ++r) {
+                    shards[K_nt + r] = par_nt.data() + static_cast<size_t>(r) * S_nt;
+                }
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    shards[ld[i]] = od.data() + static_cast<size_t>(i) * S_nt;
+                    erased[ld[i]] = 1u;
+                }
+                for (uint32_t i = 0u; i < 3u; ++i) {
+                    shards[K_nt + lp[i]] = op_out.data() + static_cast<size_t>(i) * S_nt;
+                    erased[K_nt + lp[i]] = 1u;
+                }
+                {
+                    ScopedZeroAllocCheck guard("philch32_direct_nt_decode_all");
+                    CHECK(codec_1t.decode(shards.data(), erased.data(), S_nt, ws_nt, nullptr,
+                                          fafft::DecodeMode::RecoverAllErased) == fafft::CodecStatus::Ok);
+                }
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    CHECK(std::memcmp(op_u8[ld[i]], od.data() + static_cast<size_t>(i) * S_nt, S_nt) == 0);
+                }
+                for (uint32_t i = 0u; i < 3u; ++i) {
+                    CHECK(std::memcmp(rp_ref[lp[i]], op_out.data() + static_cast<size_t>(i) * S_nt, S_nt) == 0);
+                }
+                direct_nt_tested_s = S_nt;
+            }
+        }
+    }
+#endif
+
+    // 4. RAM-guarded live cooperative L2-staged PhiLCH32 4M (3,145,728 + 1,048,576, slab = 128 MiB):
+    //    Explicitly picks a staging-eligible thread count (incl. 3T on 3-4 CPU hosts!), asserts
+    //    positive staged selection on eligible hosts, reports fallback separately on <=2-CPU hosts,
+    //    and verifies bit-exact parity vs 1T DFS across S = 64 & S = 192, burst decode, mixed
+    //    DECODE_ALL, verify, and cross-ISA parity!
     const bool run_4m_live = !test_under_tsan() && !test_under_sanitizer() &&
                              avail_ram >= (4ULL * 1024ULL * 1024ULL * 1024ULL);
+    uint32_t live_nt_used = 1u;
+    bool live_staged_selected = false;
     if (run_4m_live) {
         const uint32_t K = 3145728u;
         const uint32_t R = 1048576u;
-        const auto avail = probe_available_isas();
+        uint32_t live_nt = 64u;
+#if defined(CHEETAH_TESTS_HAVE_INTERNAL)
+        live_nt = (avail_cpus >= 5u)
+                      ? std::min<uint32_t>(64u, avail_cpus)
+                      : ((avail_cpus >= 3u) ? 3u : avail_cpus);
+        auto check_4m_staged = [&](uint32_t try_nt) -> bool {
+            if (try_nt <= 1u) return false;
+            const auto cpus = eff_topo.select_cpus(
+                static_cast<int>(try_nt), fafft::PinningPolicy::PhysicalPackedByCcd);
+            if (cpus.size() <= 1u) return false;
+            fafft::PinnedThreadPool pool(cpus, &eff_topo, /*pin_caller_thread=*/false);
+            fafft::ScheduleConfig sc = fafft::make_regime2b32_config(K + R, K, pool.num_threads(), 4096u);
+            fafft::Regime2BTowerLCH32 codec(sc, primary_r2b32_kt);
+            fafft::CodecWorkspace ws_probe;
+            ws_probe.ensure(codec.workspace_bytes(size_t{64u}), false, false);
+            return codec.will_use_l2_staging(size_t{64u}, ws_probe, &pool);
+        };
+        live_staged_selected = check_4m_staged(live_nt);
+        if (!live_staged_selected && live_nt != 3u && avail_cpus >= 3u) {
+            // On very wide multi-CCD hosts where 64T spans >256 MiB aggregate L3, 3T runs on
+            // a single CCD and guarantees positive L2 staging selection on the 128 MiB slab.
+            if (check_4m_staged(3u)) {
+                live_nt = 3u;
+                live_staged_selected = true;
+            }
+        }
+        {
+            fafft::Regime2BTowerLCH32 l3_probe(
+                fafft::make_regime2b32_config(K + R, K, std::min<uint32_t>(3u, avail_cpus), 4096u),
+                primary_r2b32_kt);
+            if (avail_cpus >= 3u &&
+                l3_probe.detected_l3_bytes_per_ccd() <= (uint64_t{256u} * 1024u * 1024u)) {
+                CHECK(live_staged_selected);
+            }
+        }
+#else
+        {
+            CheetahOptions p_opts = cheetah_options_default();
+            p_opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+            p_opts.num_threads = 64u;
+            CheetahPlan* p_probe = nullptr;
+            CHECK(cheetah_plan_create(64u, 16u, 64u, &p_opts, &p_probe) == CHEETAH_SUCCESS);
+            const uint32_t p_cpus = cheetah_plan_num_threads(p_probe);
+            cheetah_plan_destroy(p_probe);
+            live_nt = (p_cpus >= 5u) ? p_cpus : ((p_cpus >= 3u) ? 3u : p_cpus);
+        }
+#endif
+        live_nt_used = live_nt;
         for (size_t S : {size_t{64u}, size_t{192u}}) {
             cheetah::AlignedBuffer orig_slab(static_cast<size_t>(K) * S);
             cheetah::AlignedBuffer ref_rec(static_cast<size_t>(R) * S);
@@ -6271,23 +6563,24 @@ void test_philch32_l2_staging() {
             }
 
             // Reference: 1T non-staged DFS
+            size_t ws_1t_4m = 0u;
             {
                 CheetahOptions opts = cheetah_options_default();
                 opts.engine = CHEETAH_ENGINE_TOWER_LCH;
                 opts.num_threads = 1u;
                 CheetahPlan* plan = nullptr;
                 CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
-                const size_t wsb = cheetah_plan_workspace_bytes(plan, S);
-                cheetah::AlignedBuffer ws(wsb);
-                CHECK(cheetah_plan_encode(plan, S, op.data(), rp_ref.data(), ws.data(), wsb) == CHEETAH_SUCCESS);
+                ws_1t_4m = cheetah_plan_workspace_bytes(plan, S);
+                cheetah::AlignedBuffer ws(ws_1t_4m);
+                CHECK(cheetah_plan_encode(plan, S, op.data(), rp_ref.data(), ws.data(), ws_1t_4m) == CHEETAH_SUCCESS);
                 cheetah_plan_destroy(plan);
             }
 
-            // Cooperative L2-staged 64T across primary ISA + portable AVX2
-            std::vector<CheetahCpuIsa> test_isas = {avail[0]};
+            // Cooperative L2-staged live_nt across primary ISA + portable AVX2
+            std::vector<CheetahCpuIsa> test_isas = {avail_isas[0]};
             if (S == 192u) {
-                for (CheetahCpuIsa isa : avail) {
-                    if (isa == CHEETAH_ISA_AVX2 && isa != avail[0]) {
+                for (CheetahCpuIsa isa : avail_isas) {
+                    if (isa == CHEETAH_ISA_AVX2 && isa != avail_isas[0]) {
                         test_isas.push_back(isa);
                         break;
                     }
@@ -6297,11 +6590,14 @@ void test_philch32_l2_staging() {
                 CheetahOptions opts = cheetah_options_default();
                 opts.engine = CHEETAH_ENGINE_TOWER_LCH;
                 opts.cpu_isa = isa;
-                opts.num_threads = 64u;
+                opts.num_threads = live_nt;
                 CheetahPlan* plan = nullptr;
                 CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
                 const size_t wsb = cheetah_plan_workspace_bytes(plan, S);
                 const size_t vwsb = cheetah_plan_verify_workspace_bytes(plan, S);
+                if (live_staged_selected) {
+                    CHECK(wsb > ws_1t_4m);
+                }
                 cheetah::AlignedBuffer ws(std::max(wsb, vwsb));
 
                 // Short workspace rejection (encode + verify public advertised checks)
@@ -6333,7 +6629,7 @@ void test_philch32_l2_staging() {
                 cur_rec.data()[0] ^= 0x01u;
 
                 // Staged burst decode (entire Block 1 [0..R) erased -> hits from_ptrs + to_ptrs staged path!)
-                if (isa == avail[0]) {
+                if (isa == avail_isas[0]) {
                     cheetah::AlignedBuffer burst_out(static_cast<size_t>(R) * S);
                     std::memset(burst_out.data(), 0x5A, burst_out.size());
                     std::vector<const void*> dec_orig = op;
@@ -6390,8 +6686,12 @@ void test_philch32_l2_staging() {
         }
     }
 
-    std::printf("[PASS] PhiLCH32 Multi-Stage Strided L2 Staging (monotone WS, Mini-LCH S=192, 4M live=%s)\n",
-                run_4m_live ? "ran" : "skipped-ram-or-sanitizer");
+    const char* live_tag = !run_4m_live
+                               ? "skipped-ram-or-sanitizer"
+                               : (live_staged_selected ? "staged" : "fallback");
+    std::printf("[PASS] PhiLCH32 Multi-Stage Strided L2 Staging (monotone WS, Mini-LCH S=192, "
+                "direct-NT S=%zu, 4M live=%s[nt=%u])\n",
+                direct_nt_tested_s, live_tag, live_nt_used);
 }
 
 }  // namespace

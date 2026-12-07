@@ -1957,12 +1957,13 @@ struct NeonOps {
         out1 = veorq_u8(p0, p2);
     }
 
-    static void pointwise_mul_gf32(uint32_t* dst,
-                                   const uint32_t* a,
-                                   const uint32_t* b,
-                                   size_t count,
-                                   uint8_t alpha,
-                                   uint16_t beta) noexcept {
+#if !defined(__AARCH64EB__)
+    static CHEETAH_NOINLINE void pointwise_mul_gf32_general(uint32_t* dst,
+                                                            const uint32_t* a,
+                                                            const uint32_t* b,
+                                                            size_t count,
+                                                            uint8_t alpha,
+                                                            uint16_t beta) noexcept {
         const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
         const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
@@ -1973,7 +1974,6 @@ struct NeonOps {
         const auto* pb = reinterpret_cast<const uint8_t*>(b);
         auto* pd = reinterpret_cast<uint8_t*>(dst);
         size_t i = 0u;
-#if !defined(__AARCH64EB__)
         for (; i + 16u <= count; i += 16u) {
             uint8x16x4_t va = vld4q_u8(pa + 4u * i);
             uint8x16x4_t vb = vld4q_u8(pb + 4u * i);
@@ -1997,10 +1997,6 @@ struct NeonOps {
             out.val[3] = veorq_u8(p0_1, p2_1);
             vst4q_u8(pd + 4u * i, out);
         }
-#else
-        (void)red_lo_tbl; (void)red_hi_tbl; (void)mask_0f; (void)tbl_alpha;
-        (void)vb0; (void)vb1; (void)pa; (void)pb; (void)pd;
-#endif
         for (; i < count; ++i) {
             const uint16_t a0 = static_cast<uint16_t>(a[i] & 0xFFFFu);
             const uint16_t a1 = static_cast<uint16_t>(a[i] >> 16u);
@@ -2013,6 +2009,89 @@ struct NeonOps {
             dst[i] = static_cast<uint32_t>(static_cast<uint16_t>(q0 ^ q1)) |
                      (static_cast<uint32_t>(static_cast<uint16_t>(q0 ^ q2)) << 16u);
         }
+    }
+    static CHEETAH_NOINLINE void pointwise_mul_gf32_alpha_u(uint32_t* dst,
+                                                            const uint32_t* a,
+                                                            const uint32_t* b,
+                                                            size_t count,
+                                                            uint8_t alpha) noexcept {
+        // Specialized tower case beta = alpha * u (production GF(2^32) tower):
+        //   (x + y*u) * (alpha*u) = alpha * (alpha * y) + alpha * (x ^ y) * u  mod (u^2 + u + alpha)
+        // Reuses already-live tbl_alpha (5 loop-invariant Q-regs -> 18 pmull/pmull2, 0 Q-spills).
+        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        const NeonTbl tbl_alpha = neon_load_tbl(kSplitNibbleTbl.lo[alpha], kSplitNibbleTbl.hi[alpha]);
+        const auto* pa = reinterpret_cast<const uint8_t*>(a);
+        const auto* pb = reinterpret_cast<const uint8_t*>(b);
+        auto* pd = reinterpret_cast<uint8_t*>(dst);
+        size_t i = 0u;
+        for (; i + 16u <= count; i += 16u) {
+            uint8x16x4_t va = vld4q_u8(pa + 4u * i);
+            uint8x16x4_t vb = vld4q_u8(pb + 4u * i);
+            uint8x16_t p0_0, p0_1, p1_0, p1_1, p2_0, p2_1;
+            neon_pmull_gf16_mul_pair(va.val[2], va.val[3], vb.val[2], vb.val[3],
+                                     p1_0, p1_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
+            const uint8x16_t bp1_lo = neon_gf_mul_vec(neon_gf_mul_vec(p1_1, tbl_alpha, mask_0f),
+                                                      tbl_alpha, mask_0f);
+            const uint8x16_t bp1_hi = neon_gf_mul_vec(veorq_u8(p1_0, p1_1), tbl_alpha, mask_0f);
+            va.val[2] = veorq_u8(va.val[0], va.val[2]);
+            va.val[3] = veorq_u8(va.val[1], va.val[3]);
+            vb.val[2] = veorq_u8(vb.val[0], vb.val[2]);
+            vb.val[3] = veorq_u8(vb.val[1], vb.val[3]);
+            neon_pmull_gf16_mul_pair(va.val[0], va.val[1], vb.val[0], vb.val[1],
+                                     p0_0, p0_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
+            neon_pmull_gf16_mul_pair(va.val[2], va.val[3], vb.val[2], vb.val[3],
+                                     p2_0, p2_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
+            uint8x16x4_t out;
+            out.val[0] = veorq_u8(p0_0, bp1_lo);
+            out.val[1] = veorq_u8(p0_1, bp1_hi);
+            out.val[2] = veorq_u8(p0_0, p2_0);
+            out.val[3] = veorq_u8(p0_1, p2_1);
+            vst4q_u8(pd + 4u * i, out);
+        }
+        const uint16_t beta = static_cast<uint16_t>(static_cast<uint16_t>(alpha) << 8u);
+        for (; i < count; ++i) {
+            const uint16_t a0 = static_cast<uint16_t>(a[i] & 0xFFFFu);
+            const uint16_t a1 = static_cast<uint16_t>(a[i] >> 16u);
+            const uint16_t b0 = static_cast<uint16_t>(b[i] & 0xFFFFu);
+            const uint16_t b1 = static_cast<uint16_t>(b[i] >> 16u);
+            const uint16_t q0 = neon_s_gf16_mul(a0, b0, alpha);
+            const uint16_t q1 = neon_s_gf16_mul(beta, neon_s_gf16_mul(a1, b1, alpha), alpha);
+            const uint16_t q2 = neon_s_gf16_mul(static_cast<uint16_t>(a0 ^ a1),
+                                                static_cast<uint16_t>(b0 ^ b1), alpha);
+            dst[i] = static_cast<uint32_t>(static_cast<uint16_t>(q0 ^ q1)) |
+                     (static_cast<uint32_t>(static_cast<uint16_t>(q0 ^ q2)) << 16u);
+        }
+    }
+#endif
+
+    static void pointwise_mul_gf32(uint32_t* dst,
+                                   const uint32_t* a,
+                                   const uint32_t* b,
+                                   size_t count,
+                                   uint8_t alpha,
+                                   uint16_t beta) noexcept {
+#if !defined(__AARCH64EB__)
+        if (beta == static_cast<uint16_t>(static_cast<uint16_t>(alpha) << 8u)) {
+            pointwise_mul_gf32_alpha_u(dst, a, b, count, alpha);
+            return;
+        }
+        pointwise_mul_gf32_general(dst, a, b, count, alpha, beta);
+#else
+        for (size_t i = 0u; i < count; ++i) {
+            const uint16_t a0 = static_cast<uint16_t>(a[i] & 0xFFFFu);
+            const uint16_t a1 = static_cast<uint16_t>(a[i] >> 16u);
+            const uint16_t b0 = static_cast<uint16_t>(b[i] & 0xFFFFu);
+            const uint16_t b1 = static_cast<uint16_t>(b[i] >> 16u);
+            const uint16_t q0 = neon_s_gf16_mul(a0, b0, alpha);
+            const uint16_t q1 = neon_s_gf16_mul(beta, neon_s_gf16_mul(a1, b1, alpha), alpha);
+            const uint16_t q2 = neon_s_gf16_mul(static_cast<uint16_t>(a0 ^ a1),
+                                                static_cast<uint16_t>(b0 ^ b1), alpha);
+            dst[i] = static_cast<uint32_t>(static_cast<uint16_t>(q0 ^ q1)) |
+                     (static_cast<uint32_t>(static_cast<uint16_t>(q0 ^ q2)) << 16u);
+        }
+#endif
     }
 #endif  // defined(__aarch64__) || defined(_M_ARM64)
 

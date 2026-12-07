@@ -16,6 +16,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -103,93 +104,126 @@ inline uint64_t parse_cache_size_bytes_r2b32(const char* s) noexcept {
 }
 
 inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
-    constexpr uint64_t kMinL3 = uint64_t{4u} * 1024u * 1024u;
-    constexpr uint64_t kMaxL3 = uint64_t{256u} * 1024u * 1024u;
+    constexpr uint64_t kMinL3 = uint64_t{1u} * 1024u * 1024u;
     constexpr uint64_t kDefL3 = uint64_t{32u} * 1024u * 1024u;
-    // Constant-initialized .bss atomics: ZERO .init_array, ZERO fscanf/__isoc23_*, affinity-independent!
-    static std::atomic<uint32_t> s_cached_ccds{0u};
-    static std::atomic<uint64_t> s_cached_l3{0ull};
-    const uint32_t c_ccds = s_cached_ccds.load(std::memory_order_acquire);
-    const uint64_t c_l3 = s_cached_l3.load(std::memory_order_acquire);
-    if (c_ccds != 0u && c_l3 != 0ull) {
-        return OnlineHwInfoR2b32{c_ccds, c_l3};
+    // States: 0 = uninitialized, 1 = probing, 2 = published.
+    // Constant-initialized .bss storage: ZERO .init_array, ZERO fscanf/__isoc23_*,
+    // coherent (num_ccds, l3_bytes_per_ccd) publication, single sysfs walk under contention.
+    static std::atomic<uint32_t> s_state{0u};
+    static uint32_t s_cached_ccds = 0u;
+    static uint64_t s_cached_l3 = 0ull;
+    if (s_state.load(std::memory_order_acquire) == 2u) {
+        return OnlineHwInfoR2b32{s_cached_ccds, s_cached_l3};
+    }
+
+    uint32_t expected = 0u;
+    while (!s_state.compare_exchange_weak(expected, 1u,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+        if (expected == 2u) {
+            return OnlineHwInfoR2b32{s_cached_ccds, s_cached_l3};
+        }
+        std::this_thread::yield();
+        expected = 0u;
     }
 
     OnlineHwInfoR2b32 out{1u, kDefL3};
     bool probed_ok = false;
     try {
 #if defined(__linux__)
+        struct DirGuard {
+            DIR* d = nullptr;
+            explicit DirGuard(DIR* p) noexcept : d(p) {}
+            ~DirGuard() noexcept { if (d) closedir(d); }
+            DirGuard(const DirGuard&) = delete;
+            DirGuard& operator=(const DirGuard&) = delete;
+        };
+        struct FileGuard {
+            FILE* f = nullptr;
+            explicit FileGuard(FILE* p) noexcept : f(p) {}
+            ~FileGuard() noexcept { if (f) std::fclose(f); }
+            FileGuard(const FileGuard&) = delete;
+            FileGuard& operator=(const FileGuard&) = delete;
+        };
         // Query physical L3/CCD domains AND minimum per-CCD L3 capacity across ALL online CPUs
         // (ignoring caller thread sched_getaffinity!) so pinning the caller thread never poisons
         // workspace planning with num_ccds == 1, while taking the conservative min L3 on X3D.
         bool have_ccds = false;
         uint64_t min_l3 = 0ull;
-        DIR* dir = opendir("/sys/devices/system/cpu");
-        if (dir != nullptr) {
-            std::vector<std::string> l3_keys;
-            while (dirent* ent = readdir(dir)) {
-                const char* nm = ent->d_name;
-                if (std::strncmp(nm, "cpu", 3) != 0 || nm[3] < '0' || nm[3] > '9') continue;
-                bool all_dig = true;
-                for (const char* p = nm + 3; *p != '\0'; ++p) {
-                    if (*p < '0' || *p > '9') { all_dig = false; break; }
-                }
-                if (!all_dig) continue;
-                const std::string cpu_dir = std::string("/sys/devices/system/cpu/") + nm;
-                if (FILE* of = std::fopen((cpu_dir + "/online").c_str(), "r")) {
-                    char obuf[16]{};
-                    const bool is_offline =
-                        (std::fgets(obuf, sizeof(obuf), of) != nullptr && obuf[0] == '0');
-                    std::fclose(of);
-                    if (is_offline) continue;
-                }
-                const std::string cpath = cpu_dir + "/cache";
-                DIR* cdir = opendir(cpath.c_str());
-                if (!cdir) continue;
-                while (dirent* cent = readdir(cdir)) {
-                    if (std::strncmp(cent->d_name, "index", 5) != 0) continue;
-                    const std::string idx_path = cpath + "/" + cent->d_name;
-                    FILE* lf = std::fopen((idx_path + "/level").c_str(), "r");
-                    if (!lf) continue;
-                    char lbuf[16]{};
-                    const bool got_lvl = (std::fgets(lbuf, sizeof(lbuf), lf) != nullptr);
-                    std::fclose(lf);
-                    if (got_lvl && lbuf[0] == '3' &&
-                        (lbuf[1] == '\0' || lbuf[1] == '\n' || lbuf[1] == '\r' || lbuf[1] == ' ')) {
-                        FILE* sf = std::fopen((idx_path + "/shared_cpu_list").c_str(), "r");
-                        if (sf) {
-                            char buf[256]{};
-                            if (std::fgets(buf, sizeof(buf), sf) != nullptr) {
-                                size_t n = std::strlen(buf);
-                                while (n > 0u && (buf[n - 1u] == '\n' || buf[n - 1u] == '\r' || buf[n - 1u] == ' ')) {
-                                    buf[--n] = '\0';
-                                }
-                                if (n > 0u) l3_keys.emplace_back(buf, n);
-                            }
-                            std::fclose(sf);
+        {
+            DirGuard dir{opendir("/sys/devices/system/cpu")};
+            if (dir.d != nullptr) {
+                std::vector<std::string> l3_keys;
+                while (dirent* ent = readdir(dir.d)) {
+                    const char* nm = ent->d_name;
+                    if (std::strncmp(nm, "cpu", 3) != 0 || nm[3] < '0' || nm[3] > '9') continue;
+                    bool all_dig = true;
+                    for (const char* p = nm + 3; *p != '\0'; ++p) {
+                        if (*p < '0' || *p > '9') { all_dig = false; break; }
+                    }
+                    if (!all_dig) continue;
+                    const std::string cpu_dir = std::string("/sys/devices/system/cpu/") + nm;
+                    {
+                        FileGuard of{std::fopen((cpu_dir + "/online").c_str(), "r")};
+                        if (of.f != nullptr) {
+                            char obuf[16]{};
+                            const bool is_offline =
+                                (std::fgets(obuf, sizeof(obuf), of.f) != nullptr && obuf[0] == '0');
+                            if (is_offline) continue;
                         }
-                        FILE* szf = std::fopen((idx_path + "/size").c_str(), "r");
-                        if (szf) {
-                            char sbuf[64]{};
-                            if (std::fgets(sbuf, sizeof(sbuf), szf) != nullptr) {
-                                const uint64_t bytes = parse_cache_size_bytes_r2b32(sbuf);
-                                if (bytes >= kMinL3 && bytes <= kMaxL3) {
-                                    min_l3 = (min_l3 == 0ull || bytes < min_l3) ? bytes : min_l3;
+                    }
+                    const std::string cpath = cpu_dir + "/cache";
+                    DirGuard cdir{opendir(cpath.c_str())};
+                    if (cdir.d == nullptr) continue;
+                    while (dirent* cent = readdir(cdir.d)) {
+                        if (std::strncmp(cent->d_name, "index", 5) != 0) continue;
+                        const std::string idx_path = cpath + "/" + cent->d_name;
+                        bool is_l3 = false;
+                        {
+                            FileGuard lf{std::fopen((idx_path + "/level").c_str(), "r")};
+                            if (lf.f == nullptr) continue;
+                            char lbuf[16]{};
+                            const bool got_lvl = (std::fgets(lbuf, sizeof(lbuf), lf.f) != nullptr);
+                            is_l3 = got_lvl && lbuf[0] == '3' &&
+                                    (lbuf[1] == '\0' || lbuf[1] == '\n' || lbuf[1] == '\r' || lbuf[1] == ' ');
+                        }
+                        if (is_l3) {
+                            {
+                                FileGuard sf{std::fopen((idx_path + "/shared_cpu_list").c_str(), "r")};
+                                if (sf.f != nullptr) {
+                                    char buf[256]{};
+                                    if (std::fgets(buf, sizeof(buf), sf.f) != nullptr) {
+                                        size_t n = std::strlen(buf);
+                                        while (n > 0u &&
+                                               (buf[n - 1u] == '\n' || buf[n - 1u] == '\r' || buf[n - 1u] == ' ')) {
+                                            buf[--n] = '\0';
+                                        }
+                                        if (n > 0u) l3_keys.emplace_back(buf, n);
+                                    }
                                 }
                             }
-                            std::fclose(szf);
+                            {
+                                FileGuard szf{std::fopen((idx_path + "/size").c_str(), "r")};
+                                if (szf.f != nullptr) {
+                                    char sbuf[64]{};
+                                    if (std::fgets(sbuf, sizeof(sbuf), szf.f) != nullptr) {
+                                        const uint64_t bytes = parse_cache_size_bytes_r2b32(sbuf);
+                                        if (bytes >= kMinL3) {
+                                            min_l3 = (min_l3 == 0ull || bytes < min_l3) ? bytes : min_l3;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
-                closedir(cdir);
-            }
-            closedir(dir);
-            if (!l3_keys.empty()) {
-                std::sort(l3_keys.begin(), l3_keys.end());
-                l3_keys.erase(std::unique(l3_keys.begin(), l3_keys.end()), l3_keys.end());
-                out.num_ccds = static_cast<uint32_t>(l3_keys.size());
-                have_ccds = true;
+                if (!l3_keys.empty()) {
+                    std::sort(l3_keys.begin(), l3_keys.end());
+                    l3_keys.erase(std::unique(l3_keys.begin(), l3_keys.end()), l3_keys.end());
+                    out.num_ccds = static_cast<uint32_t>(l3_keys.size());
+                    have_ccds = true;
+                }
             }
         }
         const bool have_l3 = (min_l3 != 0ull);
@@ -200,7 +234,7 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
                 out.num_ccds = static_cast<uint32_t>(topo.num_ccds);
             }
             const uint64_t topo_l3 = static_cast<uint64_t>(topo.caches.l3_bytes_per_ccd);
-            if (!have_l3 && topo_l3 >= kMinL3 && topo_l3 <= kMaxL3) {
+            if (!have_l3 && topo_l3 >= kMinL3) {
                 out.l3_bytes_per_ccd = topo_l3;
             }
         }
@@ -209,7 +243,7 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
         const auto topo = discover_topology();
         out.num_ccds = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_ccds));
         const uint64_t topo_l3 = static_cast<uint64_t>(topo.caches.l3_bytes_per_ccd);
-        if (topo_l3 >= kMinL3 && topo_l3 <= kMaxL3) {
+        if (topo_l3 >= kMinL3) {
             out.l3_bytes_per_ccd = topo_l3;
         }
         probed_ok = true;
@@ -219,24 +253,13 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
     }
 
     if (probed_ok) {
-        uint32_t exp_ccds = 0u;
-        if (!s_cached_ccds.compare_exchange_strong(exp_ccds, out.num_ccds,
-                                                   std::memory_order_acq_rel,
-                                                   std::memory_order_acquire)) {
-            out.num_ccds = exp_ccds;
-        }
-        uint64_t exp_l3 = 0ull;
-        if (!s_cached_l3.compare_exchange_strong(exp_l3, out.l3_bytes_per_ccd,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_acquire)) {
-            out.l3_bytes_per_ccd = exp_l3;
-        }
+        s_cached_ccds = out.num_ccds;
+        s_cached_l3 = out.l3_bytes_per_ccd;
+        s_state.store(2u, std::memory_order_release);
         return out;
     }
-    const uint32_t w_ccds = s_cached_ccds.load(std::memory_order_acquire);
-    const uint64_t w_l3 = s_cached_l3.load(std::memory_order_acquire);
-    return OnlineHwInfoR2b32{(w_ccds != 0u) ? w_ccds : out.num_ccds,
-                             (w_l3 != 0ull) ? w_l3 : out.l3_bytes_per_ccd};
+    s_state.store(0u, std::memory_order_release);
+    return out;
 }
 
 inline uint32_t next_pow2_u32(uint32_t v) noexcept {
@@ -4524,8 +4547,12 @@ struct Regime2BTowerLCH32::Impl {
     inline uint64_t stage_min_ws_slab_bytes() const noexcept {
         const uint64_t eff_ccds = static_cast<uint64_t>(
             std::max<uint32_t>(1u, std::min<uint32_t>(hw_num_ccds, max_threads)));
+        const uint64_t stage_l3 = std::clamp<uint64_t>(
+            hw_l3_bytes_per_ccd,
+            uint64_t{4u} * 1024u * 1024u,
+            uint64_t{256u} * 1024u * 1024u);
         return std::max<uint64_t>(uint64_t{32u} * 1024u * 1024u,
-                                  (eff_ccds * hw_l3_bytes_per_ccd) >> 1u);
+                                  (eff_ccds * stage_l3) >> 1u);
     }
 
     size_t compute_tile_bytes(size_t shard_bytes) const noexcept {
@@ -4844,10 +4871,10 @@ struct Regime2BTowerLCH32::Impl {
         gamma = sc.basis.affine_shift;
         max_threads = std::max<uint32_t>(1u, sc.num_threads);
         // Capture cached hardware topology once at plan creation (ZERO lazy allocs in hot paths,
-        // ZERO .init_array, ZERO sysfs walk for single-threaded plans!).
-        if (max_threads > 1u) {
+        // ZERO .init_array; 1T non-NT plans skip sysfs while 1T NT-capable plans keep detected L3).
+        if (max_threads > 1u || can_use_nt_stores()) {
             const OnlineHwInfoR2b32 hw = cached_online_hw_info_r2b32();
-            hw_num_ccds = hw.num_ccds;
+            hw_num_ccds = (max_threads > 1u) ? hw.num_ccds : 1u;
             hw_l3_bytes_per_ccd = hw.l3_bytes_per_ccd;
         } else {
             hw_num_ccds = 1u;
@@ -7170,9 +7197,12 @@ struct Regime2BTowerLCH32::Impl {
         const uint32_t p_threads = pool->num_threads();
         const bool team_stg = (ws.stage_base != nullptr && ws.stage_slots >= p_threads);
         const bool single_ccd_team = (plan.mode == ChunkDispatchMode::ButterflySingleCCD);
+        const uint64_t team_ccds =
+            static_cast<uint64_t>(single_ccd_team ? 1u : std::max<uint32_t>(1u, pool_ccds));
         const uint64_t bp_team_l3 =
-            static_cast<uint64_t>(single_ccd_team ? 1u : std::max<uint32_t>(1u, pool_ccds)) *
-            hw_l3_bytes_per_ccd;
+            (hw_l3_bytes_per_ccd > std::numeric_limits<uint64_t>::max() / team_ccds)
+                ? std::numeric_limits<uint64_t>::max()
+                : (team_ccds * hw_l3_bytes_per_ccd);
         pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
             if (single_ccd_team && ctx.ccd_index != 0u) return;
             uint8_t* slab_a = ws.slabs_base;
@@ -7719,6 +7749,61 @@ uint32_t Regime2BTowerLCH32::eval_point(uint32_t user_slot) const noexcept {
     if (user_slot < impl_->K) return impl_->point(impl_->data_parent_idx(user_slot));
     if (user_slot < impl_->N) return impl_->point(impl_->parity_parent_idx(user_slot - impl_->K));
     return 0u;
+}
+
+uint64_t Regime2BTowerLCH32::detected_l3_bytes_per_ccd() const noexcept {
+    return impl_->hw_l3_bytes_per_ccd;
+}
+
+bool Regime2BTowerLCH32::will_use_l2_staging(size_t shard_bytes,
+                                             const CodecWorkspace& workspace,
+                                             PinnedThreadPool* pool) const noexcept {
+    Impl::WsLayout ws{};
+    uint8_t* base = const_cast<uint8_t*>(workspace.data());
+    const size_t cap = workspace.capacity_bytes();
+    const size_t req = impl_->layout_ws(shard_bytes, base, cap, ws);
+    if (req == kWorkspaceOverflow || req > cap || ws.stage_base == nullptr) {
+        return false;
+    }
+    const auto plan = impl_->select_chunk_dispatch(ws, pool);
+    if (plan.mode != Impl::ChunkDispatchMode::ButterflySingleCCD &&
+        plan.mode != Impl::ChunkDispatchMode::ButterflyAllCCD) {
+        return false;
+    }
+    if (!pool) return false;
+    const uint32_t p_threads = pool->num_threads();
+    if (ws.stage_slots < p_threads) return false;
+    const bool single_ccd_team = (plan.mode == Impl::ChunkDispatchMode::ButterflySingleCCD);
+    const uint32_t pool_ccds = std::max<uint32_t>(1u, pool->num_active_ccds());
+    const uint32_t ts = single_ccd_team ? pool->ccd0_team_size() : p_threads;
+    const uint64_t team_ccds = static_cast<uint64_t>(single_ccd_team ? 1u : pool_ccds);
+    const uint64_t bp_team_l3 =
+        (impl_->hw_l3_bytes_per_ccd > std::numeric_limits<uint64_t>::max() / team_ccds)
+            ? std::numeric_limits<uint64_t>::max()
+            : (team_ccds * impl_->hw_l3_bytes_per_ccd);
+    const StageCtx stg{ws.stage_base, ws.stage_tile_bytes, bp_team_l3};
+    for (size_t c_idx = 0u; c_idx < ws.num_chunks; ++c_idx) {
+        const ChunkDesc cd = impl_->chunk_desc(shard_bytes, ws.tile_bytes, c_idx);
+        const size_t stride = (cd.len == 64u) ? size_t{128u} : cd.len;
+        StagePlan sp{};
+        if (impl_->plan_staged_top_windows(impl_->t_dim, impl_->t_dim, 0u, stride, ts, stg, sp)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Regime2BTowerLCH32::will_use_direct_nt(size_t shard_bytes,
+                                            const CodecWorkspace& workspace,
+                                            PinnedThreadPool* pool) const noexcept {
+    Impl::WsLayout ws{};
+    uint8_t* base = const_cast<uint8_t*>(workspace.data());
+    const size_t cap = workspace.capacity_bytes();
+    const size_t req = impl_->layout_ws(shard_bytes, base, cap, ws);
+    if (req == kWorkspaceOverflow || req > cap) {
+        return false;
+    }
+    return impl_->effective_nt_for(shard_bytes, ws, pool);
 }
 
 }  // namespace fafft

@@ -106,6 +106,13 @@ public:
     uint32_t parent_size() const noexcept;
     uint32_t block_size() const noexcept;
     uint32_t eval_point(uint32_t user_slot) const noexcept;
+    uint64_t detected_l3_bytes_per_ccd() const noexcept;
+    bool will_use_l2_staging(size_t shard_bytes,
+                             const CodecWorkspace& workspace,
+                             PinnedThreadPool* pool = nullptr) const noexcept;
+    bool will_use_direct_nt(size_t shard_bytes,
+                            const CodecWorkspace& workspace,
+                            PinnedThreadPool* pool = nullptr) const noexcept;
 
 private:
     struct Impl;
