@@ -897,10 +897,56 @@ void lch_fft_inplace_specialized(const FastCantorCtx& ctx,
             continue;
         }
 
-        // Low stage (`half_bytes < 64`): branch-free compile-time FastField<Bits>!
+        // Low stage (`half_bytes < 64`): SIMD-batched via `kt->pointwise_mul_gf*` on vector ISAs
+        // for GF16/GF32 (GF8 stays on its 1-load L1d `FastField<8>` LUT!), or `FastField<Bits>` on Scalar.
+        const bool use_simd_low =
+            (Bits >= 16u) && (half_bytes < size_t{64u}) && (kt != nullptr) &&
+            (std::endian::native == std::endian::little) &&
+            !(kt->isa_name[0] == 'S' && kt->isa_name[1] == 'c');
         auto run_scalar_range = [&](uint32_t g_lo, uint32_t g_hi) noexcept {
             if (g_lo >= g_hi) return;
             uint32_t tw = (g_lo == 0u) ? ctx.s_gamma[st] : ctx.stage_twiddle(st, g_lo);
+            if (use_simd_low && (g_hi - g_lo) * half >= 32u) {
+                constexpr uint32_t kBatchPairs = 128u;
+                alignas(64) Elem hi_buf[kBatchPairs];
+                alignas(64) Elem tw_buf[kBatchPairs];
+                const uint32_t grps_per_batch = kBatchPairs / half;
+                for (uint32_t blk_i = g_lo; blk_i < g_hi; blk_i += grps_per_batch) {
+                    const uint32_t take = std::min<uint32_t>(grps_per_batch, g_hi - blk_i);
+                    const uint32_t pairs = take * half;
+                    uint32_t p = 0u;
+                    for (uint32_t g = 0u; g < take; ++g) {
+                        const Elem* hi_p = a + static_cast<size_t>(blk_i + g) * step + half;
+                        const Elem tw_e = static_cast<Elem>(tw);
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            hi_buf[p] = hi_p[i];
+                            tw_buf[p] = tw_e;
+                            ++p;
+                        }
+                        if (blk_i + g + 1u < g_hi) {
+                            tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + g + 1u))];
+                        }
+                    }
+                    if constexpr (Bits == 8u) {
+                        kt->pointwise_mul_gf8(hi_buf, tw_buf, pairs);
+                    } else if constexpr (Bits == 16u) {
+                        kt->pointwise_mul_gf16(hi_buf, tw_buf, pairs, ff.alpha);
+                    } else {
+                        kt->pointwise_mul_gf32(hi_buf, tw_buf, pairs, ff.alpha, ff.beta);
+                    }
+                    p = 0u;
+                    for (uint32_t g = 0u; g < take; ++g) {
+                        Elem* lo_p = a + static_cast<size_t>(blk_i + g) * step;
+                        Elem* hi_p = lo_p + half;
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            const Elem lo = static_cast<Elem>(lo_p[i] ^ hi_buf[p++]);
+                            lo_p[i] = lo;
+                            hi_p[i] = static_cast<Elem>(hi_p[i] ^ lo);
+                        }
+                    }
+                }
+                return;
+            }
             for (uint32_t blk_i = g_lo; blk_i < g_hi; ++blk_i) {
                 Elem* lo_p = a + static_cast<size_t>(blk_i) * step;
                 Elem* hi_p = lo_p + half;
@@ -1022,9 +1068,54 @@ void lch_ifft_inplace_specialized(const FastCantorCtx& ctx,
             continue;
         }
 
+        const bool use_simd_low =
+            (Bits >= 16u) && (half_bytes < size_t{64u}) && (kt != nullptr) &&
+            (std::endian::native == std::endian::little) &&
+            !(kt->isa_name[0] == 'S' && kt->isa_name[1] == 'c');
         auto run_scalar_range = [&](uint32_t g_lo, uint32_t g_hi) noexcept {
             if (g_lo >= g_hi) return;
             uint32_t tw = (g_lo == 0u) ? ctx.s_gamma[st] : ctx.stage_twiddle(st, g_lo);
+            if (use_simd_low && (g_hi - g_lo) * half >= 32u) {
+                constexpr uint32_t kBatchPairs = 128u;
+                alignas(64) Elem hi_buf[kBatchPairs];
+                alignas(64) Elem tw_buf[kBatchPairs];
+                const uint32_t grps_per_batch = kBatchPairs / half;
+                for (uint32_t blk_i = g_lo; blk_i < g_hi; blk_i += grps_per_batch) {
+                    const uint32_t take = std::min<uint32_t>(grps_per_batch, g_hi - blk_i);
+                    const uint32_t pairs = take * half;
+                    uint32_t p = 0u;
+                    for (uint32_t g = 0u; g < take; ++g) {
+                        const Elem* lo_p = a + static_cast<size_t>(blk_i + g) * step;
+                        Elem* hi_p = a + static_cast<size_t>(blk_i + g) * step + half;
+                        const Elem tw_e = static_cast<Elem>(tw);
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            const Elem hi_new = static_cast<Elem>(lo_p[i] ^ hi_p[i]);
+                            hi_p[i] = hi_new;
+                            hi_buf[p] = hi_new;
+                            tw_buf[p] = tw_e;
+                            ++p;
+                        }
+                        if (blk_i + g + 1u < g_hi) {
+                            tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + g + 1u))];
+                        }
+                    }
+                    if constexpr (Bits == 8u) {
+                        kt->pointwise_mul_gf8(hi_buf, tw_buf, pairs);
+                    } else if constexpr (Bits == 16u) {
+                        kt->pointwise_mul_gf16(hi_buf, tw_buf, pairs, ff.alpha);
+                    } else {
+                        kt->pointwise_mul_gf32(hi_buf, tw_buf, pairs, ff.alpha, ff.beta);
+                    }
+                    p = 0u;
+                    for (uint32_t g = 0u; g < take; ++g) {
+                        Elem* lo_p = a + static_cast<size_t>(blk_i + g) * step;
+                        for (uint32_t i = 0u; i < half; ++i) {
+                            lo_p[i] = static_cast<Elem>(lo_p[i] ^ hi_buf[p++]);
+                        }
+                    }
+                }
+                return;
+            }
             for (uint32_t blk_i = g_lo; blk_i < g_hi; ++blk_i) {
                 Elem* lo_p = a + static_cast<size_t>(blk_i) * step;
                 Elem* hi_p = lo_p + half;
@@ -1406,7 +1497,38 @@ inline void pointwise_mul_inplace_typed(const FieldOps& f,
                                         uint8_t* dst,
                                         const uint8_t* src,
                                         uint32_t n,
+                                        const ShardECKernelTable* kt = nullptr,
                                         PinnedThreadPool* pool = nullptr) noexcept {
+    if (n == 0u) return;
+    if (kt != nullptr && (f.bits == 8u || std::endian::native == std::endian::little)) {
+        // SIMD pointwise_mul is ~50-60x faster than scalar, so only dispatch to the
+        // thread pool on large vectors (>= 32K elements / >= 256 KiB) to avoid wake overhead!
+        if (f.bits == 8u) {
+            auto* a = dst;
+            const auto* b = src;
+            parallel_for_u32(n, 32768u, size_t{1u}, pool, [&](uint32_t lo, uint32_t hi) noexcept {
+                kt->pointwise_mul_gf8(a + lo, b + lo, static_cast<size_t>(hi - lo));
+            });
+            return;
+        }
+        if (f.bits == 16u) {
+            auto* a = reinterpret_cast<uint16_t*>(dst);
+            const auto* b = reinterpret_cast<const uint16_t*>(src);
+            const uint8_t alpha = f.alpha;
+            parallel_for_u32(n, 32768u, size_t{2u}, pool, [&](uint32_t lo, uint32_t hi) noexcept {
+                kt->pointwise_mul_gf16(a + lo, b + lo, static_cast<size_t>(hi - lo), alpha);
+            });
+            return;
+        }
+        auto* a = reinterpret_cast<uint32_t*>(dst);
+        const auto* b = reinterpret_cast<const uint32_t*>(src);
+        const uint8_t alpha = f.alpha;
+        const uint16_t beta = f.beta;
+        parallel_for_u32(n, 16384u, size_t{4u}, pool, [&](uint32_t lo, uint32_t hi) noexcept {
+            kt->pointwise_mul_gf32(a + lo, b + lo, static_cast<size_t>(hi - lo), alpha, beta);
+        });
+        return;
+    }
     if (f.bits == 8u) {
         pointwise_mul_inplace_specialized<8u>(f, dst, src, n, pool);
     } else if (f.bits == 16u) {
@@ -1443,9 +1565,71 @@ PolySpan poly_mul_schoolbook(PolyArena& arena, PolySpan a, PolySpan b, size_t tr
     return out;
 }
 
-// Universal strictly in-place 2-buffer Cantor LCH-FFT polynomial multiplication (Astra [P0-6]!):
-//   - Single-transform branch uses strictly buf[0] (`ea`) and buf[1] (`eb`).
-//   - Blocked chunk-pair branch (when full_len > max_cap) ALSO uses strictly buf[0] & buf[1].
+// Acquire `need_slots` (<= 8) strictly 64B-aligned size-`sz` FFT buffers WITHOUT EVER touching
+// `fft.buf[2..4]` (which may hold live `erased_alphas` / `more_slots` / `v_par_cache` in Overlay 2!).
+// First sub-slices `fft.buf[0..1]` (0 arena bytes); any remaining slots are carved from `PolyArena`
+// ONLY if ample headroom exists (returning false otherwise for safe 2-buffer fallback).
+struct TempFftSlots {
+    uint8_t* ptr[8]{};
+    size_t   arena_mark = 0u;
+    bool     used_arena = false;
+
+    bool acquire(PolyArena& arena,
+                 const FftMulScratch& fft,
+                 uint32_t sz,
+                 uint32_t need_slots,
+                 size_t reserve_extra_syms = 0u) noexcept {
+        arena_mark = arena.mark();
+        used_arena = false;
+        const size_t sb = arena.f.sym_bytes;
+        const size_t slot_bytes = (static_cast<size_t>(sz) * sb + size_t{63u}) & ~size_t{63u};
+        const size_t fft_cap_bytes = fft.slot_syms * sb;
+        const uint32_t per_buf = static_cast<uint32_t>(fft_cap_bytes / slot_bytes);
+        uint32_t got = 0u;
+        for (int b = 0; b < 2 && got < need_slots; ++b) {
+            for (uint32_t k = 0u; k < per_buf && got < need_slots; ++k) {
+                ptr[got++] = fft.buf[b] + static_cast<size_t>(k) * slot_bytes;
+            }
+        }
+        if (got == need_slots) return true;
+
+        const uint32_t rem = need_slots - got;
+        const size_t slot_syms_al = slot_bytes / sb;
+        const size_t al_syms = size_t{64u} / sb;
+        const size_t aligned_top = (arena.top + al_syms - 1u) & ~(al_syms - 1u);
+        if (arena.oom || aligned_top > arena.cap_syms) return false;
+        const size_t pad_syms = aligned_top - arena.top;
+        const size_t need_arena = pad_syms + static_cast<size_t>(rem) * slot_syms_al;
+        if (need_arena > arena.cap_syms - arena.top ||
+            reserve_extra_syms > (arena.cap_syms - arena.top) - need_arena) {
+            return false;
+        }
+        (void)arena.alloc_uninit(need_arena);
+        if (arena.oom) {
+            arena.restore(arena_mark);
+            return false;
+        }
+        used_arena = true;
+        uint8_t* p = arena.ptr_of(aligned_top);
+        for (uint32_t k = 0u; k < rem; ++k) {
+            ptr[got++] = p + static_cast<size_t>(k) * slot_bytes;
+        }
+        return true;
+    }
+
+    void release(PolyArena& arena) noexcept {
+        if (used_arena) {
+            arena.restore(arena_mark);
+            used_arena = false;
+        }
+    }
+};
+
+// Universal Cantor LCH-FFT polynomial multiplication (strictly `fft.buf[0..1]` + `PolyArena`!):
+//   - `full_len <= cap`: 3-transform single LCH-FFT strictly in `fft.buf[0..1]`.
+//   - `cap < full_len <= 2*cap`: pure-strided `y = x^2` (IACR 2026/1588 Thm. 1, K = F):
+//     4 forward + 2 inverse size-`cap` transforms (1.67x fewer than 2x2 blocked chunks!) when
+//     3 temporary `PolyArena` slots fit; otherwise safe 2-buffer blocked chunk fallback.
 PolySpan poly_mul_lch(PolyArena& arena,
                       FftMulScratch& fft,
                       PolySpan a,
@@ -1485,7 +1669,7 @@ PolySpan poly_mul_lch(PolyArena& arena,
         monomial_to_cantor_inplace_typed(f, eb, sz, fft.kt, fft.pool);
         lch_fft_inplace_typed(ctx, eb, fft.kt, fft.pool);
 
-        pointwise_mul_inplace_typed(f, ea, eb, sz, fft.pool);
+        pointwise_mul_inplace_typed(f, ea, eb, sz, fft.kt, fft.pool);
         lch_ifft_inplace_typed(ctx, ea, fft.kt, fft.pool);
         cantor_to_monomial_inplace_typed(f, ea, sz, fft.kt, fft.pool);
 
@@ -1498,7 +1682,82 @@ PolySpan poly_mul_lch(PolyArena& arena,
         return out;
     }
 
-    // Blocked chunked convolution: strictly 2 size-cap in-place FFT buffers (`ea`, `eb`)!
+    // Pure-strided `y = x^2` LCH multiplication for `cap < full_len <= 2 * cap`:
+    //   a(x) = a0(x^2) + x*a1(x^2), b(x) = b0(x^2) + x*b1(x^2),
+    //   c0(y) = a0*b0 + y*(a1*b1),  c1(y) = a0*b1 + a1*b0, both deg_y < cap!
+    // Uses 4 forward + 2 inverse size-`cap` transforms (vs 10 in 2x2 blocked chunks).
+    if (full_len <= size_t{2u} * cap) {
+        const size_t m0 = arena.mark();
+        if (!arena.oom && out_len <= arena.cap_syms - arena.top) {
+            PolySpan out = arena.alloc_uninit(out_len);
+            TempFftSlots slots{};
+            if (!arena.oom && slots.acquire(arena, fft, cap, 5u, 0u)) {
+                uint8_t* fb0 = slots.ptr[0];
+                uint8_t* fb1 = slots.ptr[1];
+                uint8_t* pa0 = slots.ptr[2];
+                uint8_t* pa1 = slots.ptr[3];
+                uint8_t* pt  = slots.ptr[4];
+                const size_t cap_bytes = static_cast<size_t>(cap) * sb;
+
+                const size_t a0_len = (a.len + 1u) >> 1u;
+                const size_t a1_len = a.len >> 1u;
+                const size_t b0_len = (b.len + 1u) >> 1u;
+                const size_t b1_len = b.len >> 1u;
+                for (size_t j = 0u; j < a0_len; ++j) f.store_sym(pa0, j, arena.get(a, 2u * j));
+                if (cap > a0_len) std::memset(pa0 + a0_len * sb, 0, (cap - a0_len) * sb);
+                for (size_t j = 0u; j < a1_len; ++j) f.store_sym(pa1, j, arena.get(a, 2u * j + 1u));
+                if (cap > a1_len) std::memset(pa1 + a1_len * sb, 0, (cap - a1_len) * sb);
+                for (size_t j = 0u; j < b0_len; ++j) f.store_sym(fb0, j, arena.get(b, 2u * j));
+                if (cap > b0_len) std::memset(fb0 + b0_len * sb, 0, (cap - b0_len) * sb);
+                for (size_t j = 0u; j < b1_len; ++j) f.store_sym(fb1, j, arena.get(b, 2u * j + 1u));
+                if (cap > b1_len) std::memset(fb1 + b1_len * sb, 0, (cap - b1_len) * sb);
+
+                FastCantorCtx ctx{};
+                ctx.init(f, log2_pow2_u32(cap), 0u);
+                monomial_to_cantor_inplace_typed(f, pa0, cap, fft.kt, fft.pool);
+                lch_fft_inplace_typed(ctx, pa0, fft.kt, fft.pool);
+                monomial_to_cantor_inplace_typed(f, pa1, cap, fft.kt, fft.pool);
+                lch_fft_inplace_typed(ctx, pa1, fft.kt, fft.pool);
+                monomial_to_cantor_inplace_typed(f, fb0, cap, fft.kt, fft.pool);
+                lch_fft_inplace_typed(ctx, fb0, fft.kt, fft.pool);
+                monomial_to_cantor_inplace_typed(f, fb1, cap, fft.kt, fft.pool);
+                lch_fft_inplace_typed(ctx, fb1, fft.kt, fft.pool);
+
+                // PT = A0*B0; FB0 = A1*B0; PA0 = A0*B1 ^ A1*B0 (C1!); PA1 = omega_i * A1*B1; PT ^= PA1 (C0!)
+                parallel_memcpy_slab(pt, pa0, cap_bytes, fft.pool);
+                pointwise_mul_inplace_typed(f, pt, fb0, cap, fft.kt, fft.pool);
+                pointwise_mul_inplace_typed(f, fb0, pa1, cap, fft.kt, fft.pool);
+                pointwise_mul_inplace_typed(f, pa0, fb1, cap, fft.kt, fft.pool);
+                xor_bytes_fast(pa0, fb0, cap_bytes, fft.kt, fft.pool);
+                pointwise_mul_inplace_typed(f, pa1, fb1, cap, fft.kt, fft.pool);
+                parallel_for_u32(cap, 32768u, sb, fft.pool, [&](uint32_t lo, uint32_t hi) noexcept {
+                    for (uint32_t i = lo; i < hi; ++i) {
+                        f.store_sym(fb0, i, cantor_point(f.bits, i));
+                    }
+                });
+                pointwise_mul_inplace_typed(f, pa1, fb0, cap, fft.kt, fft.pool);
+                xor_bytes_fast(pt, pa1, cap_bytes, fft.kt, fft.pool);
+
+                lch_ifft_inplace_typed(ctx, pt, fft.kt, fft.pool);
+                cantor_to_monomial_inplace_typed(f, pt, cap, fft.kt, fft.pool);
+                lch_ifft_inplace_typed(ctx, pa0, fft.kt, fft.pool);
+                cantor_to_monomial_inplace_typed(f, pa0, cap, fft.kt, fft.pool);
+
+                const size_t c0_lim = (out_len + 1u) >> 1u;
+                const size_t c1_lim = out_len >> 1u;
+                for (size_t j = 0u; j < c0_lim; ++j) arena.set(out, 2u * j, f.load_sym(pt, j));
+                for (size_t j = 0u; j < c1_lim; ++j) arena.set(out, 2u * j + 1u, f.load_sym(pa0, j));
+
+                slots.release(arena);
+                out = arena.trim(out);
+                arena.top = out.off + out.len;
+                return out;
+            }
+            arena.restore(m0);
+        }
+    }
+
+    // Blocked chunked convolution fallback: strictly 2 size-cap in-place FFT buffers (`ea`, `eb`)!
     const uint32_t B = cap >> 1u;
     const uint32_t n_a = static_cast<uint32_t>((a.len + B - 1u) / B);
     const uint32_t n_b = static_cast<uint32_t>((b.len + B - 1u) / B);
@@ -1529,7 +1788,7 @@ PolySpan poly_mul_lch(PolyArena& arena,
             monomial_to_cantor_inplace_typed(f, eb, cap, fft.kt, fft.pool);
             lch_fft_inplace_typed(ctx, eb, fft.kt, fft.pool);
 
-            pointwise_mul_inplace_typed(f, eb, ea, cap, fft.pool);
+            pointwise_mul_inplace_typed(f, eb, ea, cap, fft.kt, fft.pool);
             lch_ifft_inplace_typed(ctx, eb, fft.kt, fft.pool);
             cantor_to_monomial_inplace_typed(f, eb, cap, fft.kt, fft.pool);
 
@@ -1764,19 +2023,39 @@ PolySpan build_gamma_product_tree(PolyArena& arena,
         for (uint32_t pair = 0u; pair < (cur_cnt >> 1u); ++pair) {
             const size_t off_a = cur_buf.off + static_cast<size_t>(2u * pair) * reg_len;
             const size_t off_b = cur_buf.off + static_cast<size_t>(2u * pair + 1u) * reg_len;
-            const size_t len_b = (2u * pair + 1u == cur_cnt - 1u) ? (last_deg + 1u) : reg_len;
-            const size_t tmp_m = arena.mark();
-            PolySpan prod = poly_mul_lch(
-                arena, fft, PolySpan{off_a, reg_len}, PolySpan{off_b, len_b},
-                use_fft && (reg_len > 16u));
-            if (arena.oom) return PolySpan{};
-            const size_t dst_off = static_cast<size_t>(pair) * nxt_reg_len;
-            if (!prod.empty()) {
-                std::memcpy(arena.ptr_of(nxt_buf.off + dst_off),
-                            arena.ptr_of(prod.off),
-                            prod.len * arena.f.sym_bytes);
+            const size_t deg_b = (2u * pair + 1u == cur_cnt - 1u) ? last_deg : reg_deg;
+            const size_t dst_off = nxt_buf.off + static_cast<size_t>(pair) * nxt_reg_len;
+            const size_t sb = arena.f.sym_bytes;
+
+            // Unit-constant factorization:
+            //   (1 + z*A(z)) * (1 + z*B(z)) = 1 + z*(A(z) ^ B(z)) ^ z^2*(A(z)*B(z))
+            // Halves dyadic FFT size at every power-of-two level (e.g. deg=128: 512 -> 256) with 0 extra scratch!
+            arena.set(PolySpan{dst_off, 1u}, 0u, 1u);
+            const PolySpan span_a = (reg_deg > 0u) ? arena.trim(PolySpan{off_a + 1u, reg_deg}) : PolySpan{off_a, 0u};
+            const PolySpan span_b = (deg_b > 0u) ? arena.trim(PolySpan{off_b + 1u, deg_b}) : PolySpan{off_b, 0u};
+            if (!span_a.empty()) {
+                std::memcpy(arena.ptr_of(dst_off + 1u), arena.ptr_of(span_a.off), span_a.len * sb);
             }
-            arena.restore(tmp_m);
+            if (!span_b.empty()) {
+                uint8_t* dst_b = arena.ptr_of(dst_off + 1u);
+                const uint8_t* src_b = arena.ptr_of(span_b.off);
+                const size_t b_bytes = span_b.len * sb;
+                for (size_t bi = 0u; bi < b_bytes; ++bi) dst_b[bi] ^= src_b[bi];
+            }
+            if (!span_a.empty() && !span_b.empty()) {
+                const size_t tmp_m = arena.mark();
+                PolySpan prod = poly_mul_lch(
+                    arena, fft, span_a, span_b,
+                    use_fft && (std::min(span_a.len, span_b.len) > 16u));
+                if (arena.oom) return PolySpan{};
+                if (!prod.empty()) {
+                    uint8_t* dst_p = arena.ptr_of(dst_off + 2u);
+                    const uint8_t* src_p = arena.ptr_of(prod.off);
+                    const size_t p_bytes = prod.len * sb;
+                    for (size_t pi = 0u; pi < p_bytes; ++pi) dst_p[pi] ^= src_p[pi];
+                }
+                arena.restore(tmp_m);
+            }
         }
         if ((cur_cnt & 1u) != 0u) {
             const size_t src_off = cur_buf.off + static_cast<size_t>(cur_cnt - 1u) * reg_len;
@@ -1899,28 +2178,56 @@ PolySpan forward_locator_from_bm(PolyArena& arena, uint32_t L, PolySpan C) noexc
     return out;
 }
 
-// Standard scalar Berlekamp-Massey for n <= kPrefixBmLen (1024; zero heap allocs, compile-time FastField!).
-template <uint8_t Bits>
-bool berlekamp_massey_small_specialized(PolyArena& arena,
-                                        const uint8_t* S_raw,
-                                        uint32_t n,
-                                        uint32_t& out_L,
-                                        PolySpan& out_C) noexcept {
-    using Elem = typename FastField<Bits>::Elem;
-    const FastField<Bits> ff = FastField<Bits>::from(arena.f);
-    const Elem* S = reinterpret_cast<const Elem*>(S_raw);
-    std::array<Elem, kPrefixBmLen + 2u> C{};
-    std::array<Elem, kPrefixBmLen + 2u> B{};
-    std::array<Elem, kPrefixBmLen + 2u> T_tmp{};
-    C[0] = static_cast<Elem>(1u);
-    B[0] = static_cast<Elem>(1u);
+// Resumable scalar Berlekamp-Massey state backed strictly by PolyArena (ZERO large stack arrays!).
+struct BmArenaState {
+    PolySpan C{};
+    PolySpan B{};
+    PolySpan T_tmp{};
     uint32_t c_len = 1u;
     uint32_t b_len = 1u;
     uint32_t L = 0u;
     uint32_t m = 1u;
     uint32_t b_val = 1u;
+    uint32_t i_cur = 0u;
+    uint32_t cap = 0u;
 
-    for (uint32_t i = 0u; i < n; ++i) {
+    bool init(PolyArena& arena, uint32_t max_n) noexcept {
+        cap = max_n + 2u;
+        C = arena.alloc_zero(cap);
+        B = arena.alloc_zero(cap);
+        T_tmp = arena.alloc_zero(cap);
+        if (arena.oom) return false;
+        arena.set(C, 0u, 1u);
+        arena.set(B, 0u, 1u);
+        c_len = 1u;
+        b_len = 1u;
+        L = 0u;
+        m = 1u;
+        b_val = 1u;
+        i_cur = 0u;
+        return true;
+    }
+};
+
+template <uint8_t Bits>
+void bm_advance_specialized(PolyArena& arena,
+                            BmArenaState& st,
+                            const uint8_t* S_raw,
+                            uint32_t n_target) noexcept {
+    using Elem = typename FastField<Bits>::Elem;
+    const FastField<Bits> ff = FastField<Bits>::from(arena.f);
+    const Elem* S = reinterpret_cast<const Elem*>(S_raw);
+    Elem* C = reinterpret_cast<Elem*>(arena.ptr_of(st.C.off));
+    Elem* B = reinterpret_cast<Elem*>(arena.ptr_of(st.B.off));
+    Elem* T_tmp = reinterpret_cast<Elem*>(arena.ptr_of(st.T_tmp.off));
+
+    uint32_t c_len = st.c_len;
+    uint32_t b_len = st.b_len;
+    uint32_t L = st.L;
+    uint32_t m = st.m;
+    uint32_t b_val = st.b_val;
+
+    for (uint32_t i = st.i_cur; i < n_target; ++i) {
         uint32_t d = S[i];
         for (uint32_t j = 1u; j < c_len; ++j) {
             const uint32_t cj = C[j];
@@ -1957,21 +2264,21 @@ bool berlekamp_massey_small_specialized(PolyArena& arena,
         }
     }
 
-    out_L = L;
-    out_C = arena.alloc_uninit(c_len);
-    if (arena.oom) return false;
-    std::memcpy(arena.ptr_of(out_C.off), C.data(), static_cast<size_t>(c_len) * sizeof(Elem));
-    return true;
+    st.c_len = c_len;
+    st.b_len = b_len;
+    st.L = L;
+    st.m = m;
+    st.b_val = b_val;
+    st.i_cur = n_target;
 }
 
-bool berlekamp_massey_small(PolyArena& arena,
-                            const uint8_t* S_raw,
-                            uint32_t n,
-                            uint32_t& out_L,
-                            PolySpan& out_C) noexcept {
-    if (arena.f.bits == 8u) return berlekamp_massey_small_specialized<8u>(arena, S_raw, n, out_L, out_C);
-    if (arena.f.bits == 16u) return berlekamp_massey_small_specialized<16u>(arena, S_raw, n, out_L, out_C);
-    return berlekamp_massey_small_specialized<32u>(arena, S_raw, n, out_L, out_C);
+inline void bm_advance(PolyArena& arena,
+                       BmArenaState& st,
+                       const uint8_t* S_raw,
+                       uint32_t n_target) noexcept {
+    if (arena.f.bits == 8u) bm_advance_specialized<8u>(arena, st, S_raw, n_target);
+    else if (arena.f.bits == 16u) bm_advance_specialized<16u>(arena, st, S_raw, n_target);
+    else bm_advance_specialized<32u>(arena, st, S_raw, n_target);
 }
 
 template <uint8_t Bits>
@@ -1999,133 +2306,317 @@ bool verify_bm_tail_direct_specialized(const FieldOps& f,
     return true;
 }
 
-// Tier 1.5: Prefix Berlekamp-Massey + Adaptive Zero-Padded Tail Verification (Carbon [PERF-1],
-// Astra [P1-5] & Round-1 P2 #6 fix):
-//   - Runs BM on T[0..511] to get (L, C) where C(z) is the BM connection polynomial (deg_c <= L).
-//   - Verifies C(z) * T(z) == 0 on [512, R') via direct scan (L*(R'-512) <= 2e6) OR
-//     L1d-resident zero-padded overlap-save LCH-FFT where `seg_len + deg_c <= blk_sz` so
-//     `seg(X) * C(X)` NEVER wraps modulo `s_m(X)` into `[L .. seg_len - 1]`!
-bool prefix_berlekamp_massey(PolyArena& arena,
-                             FftMulScratch& fft,
-                             const uint8_t* T_raw,
-                             uint32_t R_prime,
-                             uint32_t& out_L,
-                             PolySpan& out_C) noexcept {
-    const size_t m0 = arena.mark();
-    const uint32_t p = std::min<uint32_t>(R_prime, kPrefixBmLen);
-    uint32_t L = 0u;
-    PolySpan C{};
-    if (!berlekamp_massey_small(arena, T_raw, p, L, C)) return false;
-    if (L == 0u || L > (R_prime >> 1u)) {
-        arena.restore(m0);
-        return false;
-    }
-    if (p < R_prime) {
-        if (2u * L >= p) {
-            arena.restore(m0);
-            return false;
+// Verify C(z) * T(z) == 0 on [p, R_prime) using either direct scan (tiny tail work)
+// or zero-padded overlap-save LCH-FFT strictly in `fft.buf[0..1]` (ZERO stack blowup!).
+bool verify_key_eq_tail(const FieldOps& f,
+                        FftMulScratch& fft,
+                        const uint8_t* C_raw,
+                        size_t c_len,
+                        uint32_t L,
+                        const uint8_t* T_raw,
+                        uint32_t p,
+                        uint32_t R_prime) noexcept {
+    if (p >= R_prime) return true;
+    const size_t sb = f.sym_bytes;
+    const uint32_t deg_c = (c_len > 0u) ? static_cast<uint32_t>(c_len - 1u) : 0u;
+    const uint32_t lag = std::max<uint32_t>(L, deg_c);
+    const uint64_t tail_fmas = static_cast<uint64_t>(deg_c) * static_cast<uint64_t>(R_prime - p);
+    const uint32_t max_cap = std::min<uint32_t>(fft.max_cap, static_cast<uint32_t>(fft.slot_syms));
+    // Calibrated per-field scalar-vs-SIMD-FFT crossover (keep tiny e<=4 direct, SIMD-FFT for e>=16!).
+    const uint64_t direct_cap = (f.bits == 8u) ? kDirectFmaCap : uint64_t{131072u};
+    // Zero-pad FFT block to `>= 4 * lag` so `seg_cap = blk_sz - deg_c` satisfies
+    // `deg(seg) + deg(C) < blk_sz` (ZERO wraparound mod s_m(X)!) AND `step >= 2 * lag`!
+    const uint32_t blk_sz = std::min<uint32_t>(
+        max_cap, next_pow2_u32(std::max<uint32_t>(64u, 4u * lag)));
+
+    if (tail_fmas <= direct_cap || blk_sz <= lag + deg_c || f.bits == 8u) {
+        if (f.bits == 8u) {
+            return verify_bm_tail_direct_specialized<8u>(f, C_raw, c_len, T_raw, p, R_prime);
         }
-        const FieldOps& f = arena.f;
-        const size_t sb = f.sym_bytes;
-        const uint32_t deg_c = (C.len > 0u) ? static_cast<uint32_t>(C.len - 1u) : 0u;
-        const uint32_t lag = std::max<uint32_t>(L, deg_c);
-        const uint64_t tail_fmas = static_cast<uint64_t>(L) * static_cast<uint64_t>(R_prime - p);
-        const uint32_t max_cap = std::min<uint32_t>(fft.max_cap, static_cast<uint32_t>(fft.slot_syms));
-        // Zero-pad FFT block to `>= 4 * lag` (<= 2048 since L <= 511) so `seg_cap = blk_sz - deg_c`
-        // satisfies `deg(seg) + deg(C) < blk_sz` (ZERO wraparound mod s_m(X)!) AND `step >= 2 * lag`!
-        const uint32_t blk_sz = std::min<uint32_t>(
-            max_cap, next_pow2_u32(std::max<uint32_t>(64u, 4u * lag)));
-
-        if (tail_fmas <= kDirectFmaCap || blk_sz <= lag + deg_c ||
-            static_cast<size_t>(blk_sz) * sb > size_t{8192u}) {
-            bool ok = false;
-            if (f.bits == 8u) {
-                ok = verify_bm_tail_direct_specialized<8u>(f, arena.ptr_of(C.off), C.len, T_raw, p, R_prime);
-            } else if (f.bits == 16u) {
-                ok = verify_bm_tail_direct_specialized<16u>(f, arena.ptr_of(C.off), C.len, T_raw, p, R_prime);
-            } else {
-                ok = verify_bm_tail_direct_specialized<32u>(f, arena.ptr_of(C.off), C.len, T_raw, p, R_prime);
-            }
-            if (!ok) {
-                arena.restore(m0);
-                return false;
-            }
-        } else {
-            // L1d-resident zero-padded overlap-save LCH-FFT verification of C(z) * T(z) == 0 on [p, R')!
-            FastCantorCtx ctx{};
-            ctx.init(f, log2_pow2_u32(blk_sz), 0u);
-            uint8_t* ec = fft.buf[0];
-            std::memcpy(ec, arena.ptr_of(C.off), C.len * sb);
-            std::memset(ec + C.len * sb, 0, (blk_sz - C.len) * sb);
-            monomial_to_cantor_inplace_typed(f, ec, blk_sz, fft.kt, nullptr);
-            lch_fft_inplace_typed(ctx, ec, fft.kt, nullptr);
-
-            const uint32_t seg_cap = blk_sz - deg_c;
-            const uint32_t step = seg_cap - lag;
-            const uint32_t start0 = (p > lag) ? (p - lag) : 0u;
-            const uint32_t rem_tail = (R_prime > start0 + lag) ? (R_prime - (start0 + lag)) : 0u;
-            const uint32_t num_chunks = (rem_tail + step - 1u) / step;
-
-            auto check_chunk = [&](uint32_t c_idx, uint8_t* es) noexcept -> bool {
-                const uint32_t start = start0 + c_idx * step;
-                const uint32_t end = std::min<uint32_t>(R_prime, start + seg_cap);
-                const uint32_t seg_len = end - start;
-                std::memcpy(es, T_raw + static_cast<size_t>(start) * sb, static_cast<size_t>(seg_len) * sb);
-                if (seg_len < blk_sz) {
-                    std::memset(es + static_cast<size_t>(seg_len) * sb, 0,
-                                static_cast<size_t>(blk_sz - seg_len) * sb);
-                }
-                monomial_to_cantor_inplace_typed(f, es, blk_sz, fft.kt, nullptr);
-                lch_fft_inplace_typed(ctx, es, fft.kt, nullptr);
-                pointwise_mul_inplace_typed(f, es, ec, blk_sz, nullptr);
-                lch_ifft_inplace_typed(ctx, es, fft.kt, nullptr);
-                cantor_to_monomial_inplace_typed(f, es, blk_sz, fft.kt, nullptr);
-
-                const uint32_t k_lo = std::max<uint32_t>(lag, (p > start) ? (p - start) : 0u);
-                for (uint32_t k = k_lo; k < seg_len; ++k) {
-                    if (f.load_sym(es, k) != 0u) return false;
-                }
-                return true;
-            };
-
-            if (fft.pool != nullptr && fft.pool->num_threads() > 1u && num_chunks >= 4u) {
-                std::atomic<bool> failed{false};
-                const uint32_t nt = std::min<uint32_t>(fft.pool->num_threads(), num_chunks / 2u);
-                fft.pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                    alignas(64) uint8_t es_local[8192];
-                    const uint32_t c_lo = static_cast<uint32_t>((static_cast<uint64_t>(num_chunks) * tid) / nthr);
-                    const uint32_t c_hi = static_cast<uint32_t>((static_cast<uint64_t>(num_chunks) * (tid + 1u)) / nthr);
-                    for (uint32_t c_idx = c_lo; c_idx < c_hi; ++c_idx) {
-                        if (failed.load(std::memory_order_relaxed)) return;
-                        if (!check_chunk(c_idx, es_local)) {
-                            failed.store(true, std::memory_order_relaxed);
-                            return;
-                        }
-                    }
-                });
-                if (failed.load(std::memory_order_acquire)) {
-                    arena.restore(m0);
-                    return false;
-                }
-            } else {
-                uint8_t* es = fft.buf[1];
-                for (uint32_t c_idx = 0u; c_idx < num_chunks; ++c_idx) {
-                    if (!check_chunk(c_idx, es)) {
-                        arena.restore(m0);
-                        return false;
-                    }
-                }
-            }
+        if (f.bits == 16u) {
+            return verify_bm_tail_direct_specialized<16u>(f, C_raw, c_len, T_raw, p, R_prime);
         }
+        return verify_bm_tail_direct_specialized<32u>(f, C_raw, c_len, T_raw, p, R_prime);
     }
-    out_L = L;
-    out_C = C;
+
+    // Zero-padded overlap-save LCH-FFT verification strictly using `fft.buf[0]` (ec) & `fft.buf[1]` (es)!
+    FastCantorCtx ctx{};
+    ctx.init(f, log2_pow2_u32(blk_sz), 0u);
+    uint8_t* ec = fft.buf[0];
+    std::memcpy(ec, C_raw, c_len * sb);
+    if (blk_sz > c_len) {
+        std::memset(ec + c_len * sb, 0, (blk_sz - c_len) * sb);
+    }
+    monomial_to_cantor_inplace_typed(f, ec, blk_sz, fft.kt, nullptr);
+    lch_fft_inplace_typed(ctx, ec, fft.kt, nullptr);
+
+    const uint32_t seg_cap = blk_sz - deg_c;
+    const uint32_t step = seg_cap - lag;
+    const uint32_t start0 = (p > lag) ? (p - lag) : 0u;
+    const uint32_t rem_tail = (R_prime > start0 + lag) ? (R_prime - (start0 + lag)) : 0u;
+    const uint32_t num_chunks = (rem_tail + step - 1u) / step;
+
+    auto check_chunk = [&](uint32_t c_idx, uint8_t* es, PinnedThreadPool* fft_pool) noexcept -> bool {
+        const uint32_t start = start0 + c_idx * step;
+        const uint32_t end = std::min<uint32_t>(R_prime, start + seg_cap);
+        const uint32_t seg_len = end - start;
+        std::memcpy(es, T_raw + static_cast<size_t>(start) * sb, static_cast<size_t>(seg_len) * sb);
+        if (seg_len < blk_sz) {
+            std::memset(es + static_cast<size_t>(seg_len) * sb, 0,
+                        static_cast<size_t>(blk_sz - seg_len) * sb);
+        }
+        monomial_to_cantor_inplace_typed(f, es, blk_sz, fft.kt, fft_pool);
+        lch_fft_inplace_typed(ctx, es, fft.kt, fft_pool);
+        pointwise_mul_inplace_typed(f, es, ec, blk_sz, fft.kt, fft_pool);
+        lch_ifft_inplace_typed(ctx, es, fft.kt, fft_pool);
+        cantor_to_monomial_inplace_typed(f, es, blk_sz, fft.kt, fft_pool);
+
+        const uint32_t k_lo = std::max<uint32_t>(lag, (p > start) ? (p - start) : 0u);
+        for (uint32_t k = k_lo; k < seg_len; ++k) {
+            if (f.load_sym(es, k) != 0u) return false;
+        }
+        return true;
+    };
+
+    // Multi-threaded chunk-parallel path ONLY when `blk_sz * sb <= 8192` (bounded L1d worker scratch!).
+    // Larger `blk_sz` runs strictly in `fft.buf[1]` (ZERO stack alloc!) with internal FFT parallelism.
+    if (fft.pool != nullptr && fft.pool->num_threads() > 1u &&
+        num_chunks >= 4u && static_cast<size_t>(blk_sz) * sb <= size_t{8192u}) {
+        std::atomic<bool> failed{false};
+        const uint32_t nt = std::min<uint32_t>(fft.pool->num_threads(), num_chunks / 2u);
+        fft.pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            alignas(64) uint8_t es_local[8192];
+            const uint32_t c_lo = static_cast<uint32_t>((static_cast<uint64_t>(num_chunks) * tid) / nthr);
+            const uint32_t c_hi = static_cast<uint32_t>((static_cast<uint64_t>(num_chunks) * (tid + 1u)) / nthr);
+            for (uint32_t c_idx = c_lo; c_idx < c_hi; ++c_idx) {
+                if (failed.load(std::memory_order_relaxed)) return;
+                if (!check_chunk(c_idx, es_local, nullptr)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        return !failed.load(std::memory_order_acquire);
+    }
+
+    uint8_t* es = fft.buf[1];
+    for (uint32_t c_idx = 0u; c_idx < num_chunks; ++c_idx) {
+        if (!check_chunk(c_idx, es, fft.pool)) return false;
+    }
     return true;
 }
 
-// Helper: 2x2 polynomial matrix multiplication A * B (frees intermediates immediately!).
+// Tier 1.5: Incremental Adaptive Doubling Prefix-BM (`64 -> 256 -> 1024`).
+// Runs resumable PolyArena-backed BM (0 large stack arrays!), stopping at the first checkpoint `p`
+// where `2*L < p` and the full tail `[p, R')` passes zero-padded overlap-save verification!
+bool adaptive_prefix_berlekamp_massey(PolyArena& arena,
+                                      FftMulScratch& fft,
+                                      const uint8_t* T_raw,
+                                      uint32_t R_prime,
+                                      uint32_t& out_L,
+                                      PolySpan& out_C) noexcept {
+    const size_t m0 = arena.mark();
+    const uint32_t p_max = std::min<uint32_t>(R_prime, kPrefixBmLen);
+
+    BmArenaState st{};
+    if (!st.init(arena, p_max)) {
+        arena.restore(m0);
+        return false;
+    }
+
+    const uint32_t cps[3] = {64u, 256u, kPrefixBmLen};
+
+    for (int ci = 0; ci < 3; ++ci) {
+        const uint32_t p = std::min<uint32_t>(R_prime, cps[ci]);
+        if (p <= st.i_cur) continue;
+        bm_advance(arena, st, T_raw, p);
+        if (p == R_prime) {
+            if (st.L == 0u || st.L > (R_prime >> 1u)) {
+                arena.restore(m0);
+                return false;
+            }
+            out_L = st.L;
+            out_C = arena.compact_to(m0, PolySpan{st.C.off, st.c_len});
+            return !arena.oom;
+        }
+        if (st.L > 0u && 2u * st.L < p && st.L <= (R_prime >> 1u)) {
+            if (verify_key_eq_tail(arena.f, fft, arena.ptr_of(st.C.off), st.c_len,
+                                   st.L, T_raw, p, R_prime)) {
+                out_L = st.L;
+                out_C = arena.compact_to(m0, PolySpan{st.C.off, st.c_len});
+                return !arena.oom;
+            }
+        }
+    }
+
+    arena.restore(m0);
+    return false;
+}
+
+// Helper: 2x2 polynomial matrix multiplication A * B with cached forward LCH transforms!
+//   - Cuts 24 transforms (16 FFT + 8 IFFT) down to 12 transforms (8 FFT + 4 IFFT) = 2.00x!
+//   - Strictly uses `fft.buf[0..1]` + headroom-checked `PolyArena` (ZERO touch of `fft.buf[2..4]`).
 Mat2Span mat2_mul(PolyArena& arena, FftMulScratch& fft, Mat2Span A, Mat2Span B, bool use_fft) noexcept {
     const size_t m0 = arena.mark();
+    A.m00 = arena.trim(A.m00);
+    A.m01 = arena.trim(A.m01);
+    A.m10 = arena.trim(A.m10);
+    A.m11 = arena.trim(A.m11);
+    B.m00 = arena.trim(B.m00);
+    B.m01 = arena.trim(B.m01);
+    B.m10 = arena.trim(B.m10);
+    B.m11 = arena.trim(B.m11);
+
+    const PolySpan a_arr[2][2] = {{A.m00, A.m01}, {A.m10, A.m11}};
+    const PolySpan b_arr[2][2] = {{B.m00, B.m01}, {B.m10, B.m11}};
+    size_t out_lens[4]{};
+    size_t max_prod = 0u;
+    uint32_t fft_worthy_pairs = 0u;
+    for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 2; ++c) {
+            const size_t l0 = (!a_arr[r][0].empty() && !b_arr[0][c].empty())
+                                  ? (a_arr[r][0].len + b_arr[0][c].len - 1u)
+                                  : 0u;
+            const size_t l1 = (!a_arr[r][1].empty() && !b_arr[1][c].empty())
+                                  ? (a_arr[r][1].len + b_arr[1][c].len - 1u)
+                                  : 0u;
+            if (l0 > 32u && std::min(a_arr[r][0].len, b_arr[0][c].len) > 16u) ++fft_worthy_pairs;
+            if (l1 > 32u && std::min(a_arr[r][1].len, b_arr[1][c].len) > 16u) ++fft_worthy_pairs;
+            const size_t lm = std::max(l0, l1);
+            out_lens[r * 2 + c] = lm;
+            if (lm > max_prod) max_prod = lm;
+        }
+    }
+
+    const FieldOps& f = arena.f;
+    const size_t sb = f.sym_bytes;
+    const uint32_t cap = std::min<uint32_t>(fft.max_cap, static_cast<uint32_t>(fft.slot_syms));
+
+    if (use_fft && fft_worthy_pairs >= 4u && max_prod > 32u && max_prod <= cap) {
+        const uint32_t sz = next_pow2_u32(static_cast<uint32_t>(max_prod));
+        const size_t total_out_syms = out_lens[0] + out_lens[1] + out_lens[2] + out_lens[3];
+        if (!arena.oom && total_out_syms <= arena.cap_syms - arena.top) {
+            PolySpan out_sp[4]{};
+            for (int i = 0; i < 4; ++i) {
+                out_sp[i] = (out_lens[i] > 0u) ? arena.alloc_uninit(out_lens[i])
+                                               : PolySpan{arena.top, 0u};
+            }
+            TempFftSlots slots{};
+            if (!arena.oom && slots.acquire(arena, fft, sz, 8u, 0u)) {
+                FastCantorCtx ctx{};
+                ctx.init(f, log2_pow2_u32(sz), 0u);
+                const size_t sz_bytes = static_cast<size_t>(sz) * sb;
+                uint8_t* fa[2] = {slots.ptr[0], slots.ptr[1]};
+                uint8_t* fb[2][2] = {{slots.ptr[2], slots.ptr[3]},
+                                     {slots.ptr[4], slots.ptr[5]}};
+                uint8_t* t0 = slots.ptr[6];
+                uint8_t* t1 = slots.ptr[7];
+
+                auto fwd_load = [&](uint8_t* dst, PolySpan src) noexcept {
+                    std::memcpy(dst, arena.ptr_of(src.off), src.len * sb);
+                    if (sz > src.len) std::memset(dst + src.len * sb, 0, (sz - src.len) * sb);
+                    monomial_to_cantor_inplace_typed(f, dst, sz, fft.kt, fft.pool);
+                    lch_fft_inplace_typed(ctx, dst, fft.kt, fft.pool);
+                };
+
+                bool fb_nz[2][2]{};
+                for (int j = 0; j < 2; ++j) {
+                    const bool a_col_nz = !a_arr[0][j].empty() || !a_arr[1][j].empty();
+                    if (!a_col_nz) continue;
+                    for (int c = 0; c < 2; ++c) {
+                        if (!b_arr[j][c].empty()) {
+                            fwd_load(fb[j][c], b_arr[j][c]);
+                            fb_nz[j][c] = true;
+                        }
+                    }
+                }
+
+                auto emit_ifft = [&](uint8_t* buf, PolySpan& dst_sp) noexcept {
+                    lch_ifft_inplace_typed(ctx, buf, fft.kt, fft.pool);
+                    cantor_to_monomial_inplace_typed(f, buf, sz, fft.kt, fft.pool);
+                    size_t tr = dst_sp.len;
+                    while (tr > 0u && f.load_sym(buf, tr - 1u) == 0u) --tr;
+                    dst_sp.len = tr;
+                    if (tr > 0u) std::memcpy(arena.ptr_of(dst_sp.off), buf, tr * sb);
+                };
+
+                const bool b_row0_nz = fb_nz[0][0] || fb_nz[0][1];
+                const bool b_row1_nz = fb_nz[1][0] || fb_nz[1][1];
+                for (int r = 0; r < 2; ++r) {
+                    const bool fa0_nz = !a_arr[r][0].empty() && b_row0_nz;
+                    const bool fa1_nz = !a_arr[r][1].empty() && b_row1_nz;
+                    if (fa0_nz) fwd_load(fa[0], a_arr[r][0]);
+                    if (fa1_nz) fwd_load(fa[1], a_arr[r][1]);
+
+                    // Column 0 (`c = 0`): on row 0 preserve FB[*,0] & FA[*]; on row 1 overwrite FB[*,0]!
+                    {
+                        const bool h0 = fa0_nz && fb_nz[0][0];
+                        const bool h1 = fa1_nz && fb_nz[1][0];
+                        PolySpan& dst = out_sp[r * 2 + 0];
+                        if (!h0 && !h1) {
+                            dst.len = 0u;
+                        } else if (r == 0) {
+                            if (h0 && h1) {
+                                parallel_memcpy_slab(t0, fb[0][0], sz_bytes, fft.pool);
+                                pointwise_mul_inplace_typed(f, t0, fa[0], sz, fft.kt, fft.pool);
+                                parallel_memcpy_slab(t1, fb[1][0], sz_bytes, fft.pool);
+                                pointwise_mul_inplace_typed(f, t1, fa[1], sz, fft.kt, fft.pool);
+                                xor_bytes_fast(t0, t1, sz_bytes, fft.kt, fft.pool);
+                                emit_ifft(t0, dst);
+                            } else if (h0) {
+                                parallel_memcpy_slab(t0, fb[0][0], sz_bytes, fft.pool);
+                                pointwise_mul_inplace_typed(f, t0, fa[0], sz, fft.kt, fft.pool);
+                                emit_ifft(t0, dst);
+                            } else {
+                                parallel_memcpy_slab(t0, fb[1][0], sz_bytes, fft.pool);
+                                pointwise_mul_inplace_typed(f, t0, fa[1], sz, fft.kt, fft.pool);
+                                emit_ifft(t0, dst);
+                            }
+                        } else {
+                            if (h0 && h1) {
+                                pointwise_mul_inplace_typed(f, fb[0][0], fa[0], sz, fft.kt, fft.pool);
+                                pointwise_mul_inplace_typed(f, fb[1][0], fa[1], sz, fft.kt, fft.pool);
+                                xor_bytes_fast(fb[0][0], fb[1][0], sz_bytes, fft.kt, fft.pool);
+                                emit_ifft(fb[0][0], dst);
+                            } else if (h0) {
+                                pointwise_mul_inplace_typed(f, fb[0][0], fa[0], sz, fft.kt, fft.pool);
+                                emit_ifft(fb[0][0], dst);
+                            } else {
+                                pointwise_mul_inplace_typed(f, fb[1][0], fa[1], sz, fft.kt, fft.pool);
+                                emit_ifft(fb[1][0], dst);
+                            }
+                        }
+                    }
+
+                    // Column 1 (`c = 1`): FA[0..1] are dead after this, so always consume FA in-place!
+                    {
+                        const bool h0 = fa0_nz && fb_nz[0][1];
+                        const bool h1 = fa1_nz && fb_nz[1][1];
+                        PolySpan& dst = out_sp[r * 2 + 1];
+                        if (!h0 && !h1) {
+                            dst.len = 0u;
+                        } else if (h0 && h1) {
+                            pointwise_mul_inplace_typed(f, fa[0], fb[0][1], sz, fft.kt, fft.pool);
+                            pointwise_mul_inplace_typed(f, fa[1], fb[1][1], sz, fft.kt, fft.pool);
+                            xor_bytes_fast(fa[0], fa[1], sz_bytes, fft.kt, fft.pool);
+                            emit_ifft(fa[0], dst);
+                        } else if (h0) {
+                            pointwise_mul_inplace_typed(f, fa[0], fb[0][1], sz, fft.kt, fft.pool);
+                            emit_ifft(fa[0], dst);
+                        } else {
+                            pointwise_mul_inplace_typed(f, fa[1], fb[1][1], sz, fft.kt, fft.pool);
+                            emit_ifft(fa[1], dst);
+                        }
+                    }
+                }
+
+                slots.release(arena);
+                return arena.compact_mat2_to(m0, Mat2Span{out_sp[0], out_sp[1], out_sp[2], out_sp[3]});
+            }
+            arena.restore(m0);
+        }
+    }
+
     const PolySpan pairs[4][4] = {
         {A.m00, B.m00, A.m01, B.m10},
         {A.m00, B.m01, A.m01, B.m11},
@@ -2144,7 +2635,9 @@ Mat2Span mat2_mul(PolyArena& arena, FftMulScratch& fft, Mat2Span A, Mat2Span B, 
     return Mat2Span{res[0], res[1], res[2], res[3]};
 }
 
-// Helper: 2x2 matrix-vector apply M * (x0, x1) (frees row 0 products BEFORE row 1!).
+// Helper: 2x2 matrix-vector apply M * (x0, x1) with cached forward transforms of (x0, x1)!
+//   - Cuts 12 transforms (8 FFT + 4 IFFT) down to 8 transforms (6 FFT + 2 IFFT) = 1.50x!
+//   - Strictly uses `fft.buf[0..1]` + headroom-checked `PolyArena` (ZERO touch of `fft.buf[2..4]`).
 void mat2_apply(PolyArena& arena,
                 FftMulScratch& fft,
                 Mat2Span M,
@@ -2154,6 +2647,101 @@ void mat2_apply(PolyArena& arena,
                 PolySpan& out_y0,
                 PolySpan& out_y1) noexcept {
     const size_t m0 = arena.mark();
+    M.m00 = arena.trim(M.m00);
+    M.m01 = arena.trim(M.m01);
+    M.m10 = arena.trim(M.m10);
+    M.m11 = arena.trim(M.m11);
+    x0 = arena.trim(x0);
+    x1 = arena.trim(x1);
+
+    const PolySpan m_arr[2][2] = {{M.m00, M.m01}, {M.m10, M.m11}};
+    size_t y_lens[2]{};
+    size_t max_prod = 0u;
+    uint32_t fft_worthy_pairs = 0u;
+    for (int r = 0; r < 2; ++r) {
+        const size_t l0 = (!m_arr[r][0].empty() && !x0.empty()) ? (m_arr[r][0].len + x0.len - 1u) : 0u;
+        const size_t l1 = (!m_arr[r][1].empty() && !x1.empty()) ? (m_arr[r][1].len + x1.len - 1u) : 0u;
+        if (l0 > 32u && std::min(m_arr[r][0].len, x0.len) > 16u) ++fft_worthy_pairs;
+        if (l1 > 32u && std::min(m_arr[r][1].len, x1.len) > 16u) ++fft_worthy_pairs;
+        y_lens[r] = std::max(l0, l1);
+        if (y_lens[r] > max_prod) max_prod = y_lens[r];
+    }
+
+    const FieldOps& f = arena.f;
+    const size_t sb = f.sym_bytes;
+    const uint32_t cap = std::min<uint32_t>(fft.max_cap, static_cast<uint32_t>(fft.slot_syms));
+
+    if (use_fft && fft_worthy_pairs >= 2u && max_prod > 32u && max_prod <= cap) {
+        const uint32_t sz = next_pow2_u32(static_cast<uint32_t>(max_prod));
+        const size_t total_out_syms = y_lens[0] + y_lens[1];
+        if (!arena.oom && total_out_syms <= arena.cap_syms - arena.top) {
+            PolySpan y_sp[2]{};
+            y_sp[0] = (y_lens[0] > 0u) ? arena.alloc_uninit(y_lens[0]) : PolySpan{arena.top, 0u};
+            y_sp[1] = (y_lens[1] > 0u) ? arena.alloc_uninit(y_lens[1]) : PolySpan{arena.top, 0u};
+            TempFftSlots slots{};
+            if (!arena.oom && slots.acquire(arena, fft, sz, 4u, 0u)) {
+                FastCantorCtx ctx{};
+                ctx.init(f, log2_pow2_u32(sz), 0u);
+                const size_t sz_bytes = static_cast<size_t>(sz) * sb;
+                uint8_t* w0 = slots.ptr[0];
+                uint8_t* w1 = slots.ptr[1];
+                uint8_t* fx0 = slots.ptr[2];
+                uint8_t* fx1 = slots.ptr[3];
+
+                auto fwd_load = [&](uint8_t* dst, PolySpan src) noexcept {
+                    std::memcpy(dst, arena.ptr_of(src.off), src.len * sb);
+                    if (sz > src.len) std::memset(dst + src.len * sb, 0, (sz - src.len) * sb);
+                    monomial_to_cantor_inplace_typed(f, dst, sz, fft.kt, fft.pool);
+                    lch_fft_inplace_typed(ctx, dst, fft.kt, fft.pool);
+                };
+
+                const bool fx0_nz = !x0.empty() && (!m_arr[0][0].empty() || !m_arr[1][0].empty());
+                const bool fx1_nz = !x1.empty() && (!m_arr[0][1].empty() || !m_arr[1][1].empty());
+                if (fx0_nz) fwd_load(fx0, x0);
+                if (fx1_nz) fwd_load(fx1, x1);
+
+                for (int r = 0; r < 2; ++r) {
+                    const bool h0 = fx0_nz && !m_arr[r][0].empty();
+                    const bool h1 = fx1_nz && !m_arr[r][1].empty();
+                    if (!h0 && !h1) {
+                        y_sp[r].len = 0u;
+                        continue;
+                    }
+                    uint8_t* acc = nullptr;
+                    if (h0 && h1) {
+                        fwd_load(w0, m_arr[r][0]);
+                        pointwise_mul_inplace_typed(f, w0, fx0, sz, fft.kt, fft.pool);
+                        fwd_load(w1, m_arr[r][1]);
+                        pointwise_mul_inplace_typed(f, w1, fx1, sz, fft.kt, fft.pool);
+                        xor_bytes_fast(w0, w1, sz_bytes, fft.kt, fft.pool);
+                        acc = w0;
+                    } else if (h0) {
+                        fwd_load(w0, m_arr[r][0]);
+                        pointwise_mul_inplace_typed(f, w0, fx0, sz, fft.kt, fft.pool);
+                        acc = w0;
+                    } else {
+                        fwd_load(w1, m_arr[r][1]);
+                        pointwise_mul_inplace_typed(f, w1, fx1, sz, fft.kt, fft.pool);
+                        acc = w1;
+                    }
+                    lch_ifft_inplace_typed(ctx, acc, fft.kt, fft.pool);
+                    cantor_to_monomial_inplace_typed(f, acc, sz, fft.kt, fft.pool);
+                    size_t tr = y_sp[r].len;
+                    while (tr > 0u && f.load_sym(acc, tr - 1u) == 0u) --tr;
+                    y_sp[r].len = tr;
+                    if (tr > 0u) std::memcpy(arena.ptr_of(y_sp[r].off), acc, tr * sb);
+                }
+
+                slots.release(arena);
+                out_y0 = y_sp[0];
+                out_y1 = y_sp[1];
+                arena.compact_pair_to(m0, out_y0, out_y1);
+                return;
+            }
+            arena.restore(m0);
+        }
+    }
+
     PolySpan t0a = poly_mul_lch(arena, fft, M.m00, x0, use_fft);
     PolySpan t0b = poly_mul_lch(arena, fft, M.m01, x1, use_fft);
     PolySpan y0 = arena.add(t0a, t0b);
@@ -2347,13 +2935,61 @@ Mat2Span hgcd_iterative(PolyArena& arena,
             PolySpan q{}, c{};
             poly_divmod_newton(arena, fft, b0, b1, use_fft, q, c);
             if (arena.oom) return Mat2Span{};
-            // Fast Q * R = [r10, r11; r00 + q*r10, r01 + q*r11] (2 poly muls!)
-            const size_t n10_mark = arena.mark();
-            PolySpan qr10 = poly_mul_lch(arena, fft, q, R_c.m10, use_fft);
-            PolySpan n10 = arena.compact_to(n10_mark, arena.add(R_c.m00, qr10));
-            const size_t n11_mark = arena.mark();
-            PolySpan qr11 = poly_mul_lch(arena, fft, q, R_c.m11, use_fft);
-            PolySpan n11 = arena.compact_to(n11_mark, arena.add(R_c.m01, qr11));
+            // Fast Q * R = [r10, r11; r00 + q*r10, r01 + q*r11] sharing FFT(q) across both products (0 extra bytes!)
+            PolySpan n10{}, n11{};
+            const PolySpan qt = arena.trim(q);
+            const PolySpan r10t = arena.trim(R_c.m10);
+            const PolySpan r11t = arena.trim(R_c.m11);
+            const size_t l10 = (!qt.empty() && !r10t.empty()) ? (qt.len + r10t.len - 1u) : 0u;
+            const size_t l11 = (!qt.empty() && !r11t.empty()) ? (qt.len + r11t.len - 1u) : 0u;
+            const size_t lmax = std::max(l10, l11);
+            const uint32_t cap_q = std::min<uint32_t>(fft.max_cap, static_cast<uint32_t>(fft.slot_syms));
+            if (use_fft && qt.len > 16u && r10t.len > 16u && r11t.len > 16u && lmax <= cap_q) {
+                const FieldOps& f = arena.f;
+                const size_t sb = f.sym_bytes;
+                const uint32_t sz = next_pow2_u32(static_cast<uint32_t>(lmax));
+                FastCantorCtx ctx{};
+                ctx.init(f, log2_pow2_u32(sz), 0u);
+                uint8_t* eq = fft.buf[0];
+                uint8_t* eb = fft.buf[1];
+                std::memcpy(eq, arena.ptr_of(qt.off), qt.len * sb);
+                if (sz > qt.len) std::memset(eq + qt.len * sb, 0, (sz - qt.len) * sb);
+                monomial_to_cantor_inplace_typed(f, eq, sz, fft.kt, fft.pool);
+                lch_fft_inplace_typed(ctx, eq, fft.kt, fft.pool);
+
+                auto mul_add_row = [&](PolySpan r_in, PolySpan add_in, size_t prod_l) noexcept -> PolySpan {
+                    std::memcpy(eb, arena.ptr_of(r_in.off), r_in.len * sb);
+                    if (sz > r_in.len) std::memset(eb + r_in.len * sb, 0, (sz - r_in.len) * sb);
+                    monomial_to_cantor_inplace_typed(f, eb, sz, fft.kt, fft.pool);
+                    lch_fft_inplace_typed(ctx, eb, fft.kt, fft.pool);
+                    pointwise_mul_inplace_typed(f, eb, eq, sz, fft.kt, fft.pool);
+                    lch_ifft_inplace_typed(ctx, eb, fft.kt, fft.pool);
+                    cantor_to_monomial_inplace_typed(f, eb, sz, fft.kt, fft.pool);
+                    const PolySpan a_tr = arena.trim(add_in);
+                    const size_t out_l = std::max(prod_l, a_tr.len);
+                    PolySpan dst = arena.alloc_zero(out_l);
+                    if (arena.oom) return PolySpan{};
+                    if (prod_l > 0u) std::memcpy(arena.ptr_of(dst.off), eb, prod_l * sb);
+                    if (!a_tr.empty()) {
+                        uint8_t* dp = arena.ptr_of(dst.off);
+                        const uint8_t* add_p = arena.ptr_of(a_tr.off);
+                        const size_t nb = a_tr.len * sb;
+                        for (size_t bi = 0u; bi < nb; ++bi) dp[bi] ^= add_p[bi];
+                    }
+                    dst = arena.trim(dst);
+                    arena.top = dst.off + dst.len;
+                    return dst;
+                };
+                n10 = mul_add_row(r10t, R_c.m00, l10);
+                n11 = mul_add_row(r11t, R_c.m01, l11);
+            } else {
+                const size_t n10_mark = arena.mark();
+                PolySpan qr10 = poly_mul_lch(arena, fft, q, R_c.m10, use_fft);
+                n10 = arena.compact_to(n10_mark, arena.add(R_c.m00, qr10));
+                const size_t n11_mark = arena.mark();
+                PolySpan qr11 = poly_mul_lch(arena, fft, q, R_c.m11, use_fft);
+                n11 = arena.compact_to(n11_mark, arena.add(R_c.m01, qr11));
+            }
             if (arena.oom) return Mat2Span{};
 
             // Ordering check: fr.base_mark <= R_c.m10.off <= R_c.m11.off <= b1.off <= c.off <= n10.off <= n11.off!
@@ -2572,28 +3208,45 @@ bool solve_key_equation(PolyArena& arena,
         }
     }
 
-    // Tier 1.5 / Small BM: R_prime <= 512 -> direct BM; R_prime > 512 -> Prefix-BM + adaptive tail!
-    if (R_prime <= kPrefixBmLen) {
-        uint32_t L = 0u;
-        PolySpan C{};
-        if (!berlekamp_massey_small(arena, T_raw, R_prime, L, C)) return false;
-        if (L == 0u || L > (R_prime >> 1u)) return false;
-        PolySpan fl = forward_locator_from_bm(arena, L, C);
-        out_tlam = arena.compact_to(0u, fl);
-        return !arena.oom;
-    }
-
+    // Tier 1.5: Incremental Adaptive Doubling Prefix-BM (`64 -> 256 -> 1024`)
     {
         uint32_t L = 0u;
         PolySpan C{};
-        if (prefix_berlekamp_massey(arena, fft, T_raw, R_prime, L, C)) {
+        if (adaptive_prefix_berlekamp_massey(arena, fft, T_raw, R_prime, L, C)) {
             PolySpan fl = forward_locator_from_bm(arena, L, C);
             out_tlam = arena.compact_to(0u, fl);
             return !arena.oom;
         }
+        // If R_prime was completely solved inside BM without finding a valid locator, stop early.
+        if (R_prime <= kPrefixBmLen) return false;
     }
 
-    // Tier 2: Explicit-stack iterative Half-GCD (e >= 256, R' > 512)
+    // Tier 1.75: Adaptive Prefix-Half-GCD (`4x` jumps: `4096, 16384, ...` while `p <= R'/3`)!
+    // Solves medium/large `e` (e.g. e = 512..2047 on R' >= 12288, or e <= 8191 on R' >= 49152)
+    // with O(e log^2 e) prefix-solve work + O(R' log e) SIMD overlap-save tail verification,
+    // keeping worst-case overhead on e ≈ R'/2 strictly <= ~12%!
+    if (use_fft) {
+        const size_t ph_mark = arena.mark();
+        const uint32_t p_limit = R_prime / 3u;
+        uint32_t p = 4096u;
+        while (p <= p_limit) {
+            uint32_t L = 0u;
+            PolySpan lam{};
+            if (half_gcd_key_eq(arena, fft, T_raw, p, true, L, lam)) {
+                if (L > 0u && 2u * L < p && L <= (R_prime >> 1u) &&
+                    verify_key_eq_tail(f, fft, arena.ptr_of(lam.off), lam.len, L, T_raw, p, R_prime)) {
+                    PolySpan fl = forward_locator_from_bm(arena, L, lam);
+                    out_tlam = arena.compact_to(0u, fl);
+                    return !arena.oom;
+                }
+            }
+            arena.restore(ph_mark);
+            if (p > (p_limit >> 2u)) break;
+            p <<= 2u;
+        }
+    }
+
+    // Tier 2: Full Explicit-stack iterative Half-GCD
     uint32_t L = 0u;
     PolySpan lam{};
     if (!half_gcd_key_eq(arena, fft, T_raw, R_prime, use_fft, L, lam)) return false;
@@ -3218,6 +3871,35 @@ struct ShardECModel {
             for (uint32_t t = 0u; t < R; ++t) {
                 f.store_sym(out_S, t, f.load_sym(opt_gf16_64k_buf, M16 - 1u - t));
             }
+            return;
+        }
+
+        // Direct R == 4 unrolled 4-moment fastpath (register-resident S0..S3, zero memset/xor_sym traffic).
+        if (R == 4u) {
+            uint32_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                const uint32_t yr = f.load_sym(y_par, r);
+                if (yr == 0u) continue;
+                const uint32_t vp = !need_dual_weights
+                                        ? 1u
+                                        : (use_cache ? f.load_sym(v_par_cache, r)
+                                                     : dual_weight_parity(r));
+                const uint32_t w0 = (vp == 1u) ? yr : f.mul(vp, yr);
+                s0 ^= w0;
+                const uint32_t a = alpha_of(K + r);
+                if (a != 0u) {
+                    const uint32_t w1 = f.mul(w0, a);
+                    const uint32_t w2 = f.mul(w1, a);
+                    const uint32_t w3 = f.mul(w2, a);
+                    s1 ^= w1;
+                    s2 ^= w2;
+                    s3 ^= w3;
+                }
+            }
+            f.store_sym(out_S, 0u, s0);
+            f.store_sym(out_S, 1u, s1);
+            f.store_sym(out_S, 2u, s2);
+            f.store_sym(out_S, 3u, s3);
             return;
         }
 
@@ -4452,7 +5134,7 @@ void build_monic_locator_cantor(const FieldOps& f,
                 monomial_to_cantor_inplace_typed(f, eb, sz, kt, pool);
                 lch_fft_inplace_typed(ctx, eb, kt, pool);
 
-                pointwise_mul_inplace_typed(f, ea, eb, sz, pool);
+                pointwise_mul_inplace_typed(f, ea, eb, sz, kt, pool);
                 lch_ifft_inplace_typed(ctx, ea, kt, pool);
                 cantor_to_monomial_inplace_typed(f, ea, sz, kt, pool);
                 for (uint32_t k = 0u; k < dc - 1u; ++k) {

@@ -3,6 +3,7 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 
+#define CHEETAH_PK_IMPL_SSSE3 1
 #include "vec_ops_ssse3.hpp"
 #include "portable_kernels_template.hpp"
 

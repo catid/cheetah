@@ -156,6 +156,28 @@ struct ShardECKernelTable {
                                    uint8_t alpha,
                                    uint16_t beta,
                                    bool xor_acc) noexcept;
+
+    // ------------------------------------------------------------------------
+    // Elementwise Galois field polynomial evaluation products (arbitrary `count`)
+    //   - Computes `dst[i] = mul(dst[i], src[i])` for `i in [0..count)`.
+    //   - `dst` and `src` MUST NOT alias (`__restrict`).
+    //   - Little-endian interleaved elements (`uint8_t`, `uint16_t`, `uint32_t`).
+    // ------------------------------------------------------------------------
+
+    void (*pointwise_mul_gf8)(uint8_t* __restrict dst,
+                              const uint8_t* __restrict src,
+                              size_t count) noexcept;
+
+    void (*pointwise_mul_gf16)(uint16_t* __restrict dst,
+                               const uint16_t* __restrict src,
+                               size_t count,
+                               uint8_t alpha) noexcept;
+
+    void (*pointwise_mul_gf32)(uint32_t* __restrict dst,
+                               const uint32_t* __restrict src,
+                               size_t count,
+                               uint8_t alpha,
+                               uint16_t beta) noexcept;
 };
 
 // Per-ISA kernel table getters (implemented in isolated leaf TUs).

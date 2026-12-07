@@ -1,5 +1,6 @@
 // Pure portable C++20 Scalar leaf kernels (ZERO SIMD flags, ZERO STL, ZERO COMDAT).
 
+#define CHEETAH_PK_IMPL_SCALAR 1
 #include "vec_ops_scalar.hpp"
 #include "portable_kernels_template.hpp"
 

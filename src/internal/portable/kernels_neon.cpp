@@ -4,6 +4,7 @@
 
 #if defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64)
 
+#define CHEETAH_PK_IMPL_NEON 1
 #include "vec_ops_neon.hpp"
 #include "portable_kernels_template.hpp"
 

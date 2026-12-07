@@ -5,6 +5,7 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 
+#define CHEETAH_PK_IMPL_AVX2 1
 #include "vec_ops_avx2.hpp"
 #include "portable_kernels_template.hpp"
 

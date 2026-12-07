@@ -46,6 +46,46 @@ static CHEETAH_FORCE_INLINE uint16_t s_gf16_mul(uint16_t a, uint16_t b, uint8_t 
                                  (static_cast<uint16_t>(static_cast<uint8_t>(p0 ^ p2)) << 8u));
 }
 
+static CHEETAH_FORCE_INLINE uint32_t s_gf32_mul(
+    uint32_t a, uint32_t b, uint8_t alpha, uint16_t beta) noexcept {
+    const uint16_t a0 = static_cast<uint16_t>(a & 0xFFFFu);
+    const uint16_t a1 = static_cast<uint16_t>(a >> 16u);
+    const uint16_t b0 = static_cast<uint16_t>(b & 0xFFFFu);
+    const uint16_t b1 = static_cast<uint16_t>(b >> 16u);
+    const uint16_t p0 = s_gf16_mul(a0, b0, alpha);
+    const uint16_t p1 = s_gf16_mul(beta, s_gf16_mul(a1, b1, alpha), alpha);
+    const uint16_t p2 = s_gf16_mul(static_cast<uint16_t>(a0 ^ a1),
+                                   static_cast<uint16_t>(b0 ^ b1), alpha);
+    return static_cast<uint32_t>(static_cast<uint16_t>(p0 ^ p1)) |
+           (static_cast<uint32_t>(static_cast<uint16_t>(p0 ^ p2)) << 16u);
+}
+
+CHEETAH_NOINLINE_NOVEC void s_gf8_pw_tail(
+    uint8_t* __restrict dst, const uint8_t* __restrict src, size_t i, size_t count) noexcept {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+    for (; i < count; ++i) dst[i] = s_gf8_mul(dst[i], src[i]);
+}
+
+CHEETAH_NOINLINE_NOVEC void s_gf16_pw_tail(
+    uint16_t* __restrict dst, const uint16_t* __restrict src,
+    size_t i, size_t count, uint8_t alpha) noexcept {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+    for (; i < count; ++i) dst[i] = s_gf16_mul(dst[i], src[i], alpha);
+}
+
+CHEETAH_NOINLINE_NOVEC void s_gf32_pw_tail(
+    uint32_t* __restrict dst, const uint32_t* __restrict src,
+    size_t i, size_t count, uint8_t alpha, uint16_t beta) noexcept {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+    for (; i < count; ++i) dst[i] = s_gf32_mul(dst[i], src[i], alpha, beta);
+}
+
 // Out-of-line scalar tail helpers (prevent compiler from auto-vectorizing tiny/dead tails
 // with excessive YMM pressure inside hot SIMD functions).
 CHEETAH_NOINLINE_NOVEC uint8_t s_gf8_dot_tail(
@@ -1216,6 +1256,169 @@ CHEETAH_NOINLINE void scale_gf32_interleaved_gfni(uint8_t* dst,
     }
 }
 
+// ============================================================================
+// 5. Elementwise Galois field polynomial evaluation products (strict VEX GFNI)
+// ============================================================================
+
+CHEETAH_NOINLINE void pointwise_mul_gf8_gfni(uint8_t* __restrict dst,
+                                             const uint8_t* __restrict src,
+                                             size_t count) noexcept {
+    size_t i = 0u;
+    for (; i + 128u <= count; i += 128u) {
+        const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+        const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i + 32u));
+        const __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i + 64u));
+        const __m256i a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i + 96u));
+        const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32u));
+        const __m256i b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 64u));
+        const __m256i b3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 96u));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_gf2p8mul_epi8(a0, b0));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32u), _mm256_gf2p8mul_epi8(a1, b1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 64u), _mm256_gf2p8mul_epi8(a2, b2));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 96u), _mm256_gf2p8mul_epi8(a3, b3));
+    }
+    for (; i + 32u <= count; i += 32u) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_gf2p8mul_epi8(a, b));
+    }
+    if (i < count) {
+        s_gf8_pw_tail(dst, src, i, count);
+    }
+}
+
+CHEETAH_NOINLINE void pointwise_mul_gf16_gfni(uint16_t* __restrict dst,
+                                              const uint16_t* __restrict src,
+                                              size_t count,
+                                              uint8_t alpha) noexcept {
+    const __m256i shuf_de = _mm256_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    const __m256i shuf_re = _mm256_setr_epi8(
+        0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+        0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+    const __m256i valpha = _mm256_set1_epi8(static_cast<char>(alpha));
+
+    size_t i = 0u;
+    for (; i + 32u <= count; i += 32u) {
+        auto* dp = reinterpret_cast<__m256i*>(dst + i);
+        const auto* sp = reinterpret_cast<const __m256i*>(src + i);
+        const __m256i ta0 = _mm256_shuffle_epi8(_mm256_loadu_si256(dp), shuf_de);
+        const __m256i ta1 = _mm256_shuffle_epi8(_mm256_loadu_si256(dp + 1), shuf_de);
+        const __m256i a0 = _mm256_unpacklo_epi64(ta0, ta1);
+        const __m256i a1 = _mm256_unpackhi_epi64(ta0, ta1);
+
+        const __m256i tb0 = _mm256_shuffle_epi8(_mm256_loadu_si256(sp), shuf_de);
+        const __m256i tb1 = _mm256_shuffle_epi8(_mm256_loadu_si256(sp + 1), shuf_de);
+        const __m256i b0 = _mm256_unpacklo_epi64(tb0, tb1);
+        const __m256i b1 = _mm256_unpackhi_epi64(tb0, tb1);
+
+        const __m256i p0 = _mm256_gf2p8mul_epi8(a0, b0);
+        const __m256i p1 = _mm256_gf2p8mul_epi8(_mm256_gf2p8mul_epi8(a1, b1), valpha);
+        const __m256i p2 = _mm256_gf2p8mul_epi8(
+            _mm256_xor_si256(a0, a1), _mm256_xor_si256(b0, b1));
+        const __m256i r0 = _mm256_xor_si256(p0, p1);
+        const __m256i r1 = _mm256_xor_si256(p0, p2);
+
+        _mm256_storeu_si256(dp, _mm256_shuffle_epi8(_mm256_unpacklo_epi64(r0, r1), shuf_re));
+        _mm256_storeu_si256(dp + 1, _mm256_shuffle_epi8(_mm256_unpackhi_epi64(r0, r1), shuf_re));
+    }
+    if (i < count) {
+        s_gf16_pw_tail(dst, src, i, count, alpha);
+    }
+}
+
+struct Pw32Consts {
+    uint8_t alpha;
+    uint8_t bk0, bk1, bk2;
+};
+
+static CHEETAH_FORCE_INLINE void mul16_dyn_mem(
+    __m256i a0, __m256i a1, __m256i b0, __m256i b1, const uint8_t* alphap,
+    __m256i& o0, __m256i& o1) noexcept {
+    const __m256i p0 = _mm256_gf2p8mul_epi8(a0, b0);
+    const __m256i p1 = _mm256_gf2p8mul_epi8(_mm256_gf2p8mul_epi8(a1, b1), bc_u8_mem(alphap));
+    const __m256i p2 = _mm256_gf2p8mul_epi8(_mm256_xor_si256(a0, a1), _mm256_xor_si256(b0, b1));
+    o0 = _mm256_xor_si256(p0, p1);
+    o1 = _mm256_xor_si256(p0, p2);
+}
+
+CHEETAH_NOINLINE void pointwise_mul_gf32_gfni(uint32_t* __restrict dst,
+                                              const uint32_t* __restrict src,
+                                              size_t count,
+                                              uint8_t alpha,
+                                              uint16_t beta) noexcept {
+    Pw32Consts pc{};
+    pc.alpha = alpha;
+    fill_m16(beta, alpha, pc.bk0, pc.bk1, pc.bk2);
+
+    const __m256i shuf = _mm256_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+
+    size_t i = 0u;
+    for (; i + 32u <= count; i += 32u) {
+        const Pw32Consts* cp = pin_ptr(&pc);
+        auto* pa = reinterpret_cast<__m256i*>(dst + i);
+        const auto* pb = reinterpret_cast<const __m256i*>(src + i);
+
+        // In-place in-lane 4x4 transpose of `dst[i..i+31]` keeps planar `a0..a3` in L1d (0 YMM spills!).
+        __m256i a0 = _mm256_loadu_si256(pa);
+        __m256i a1 = _mm256_loadu_si256(pa + 1);
+        __m256i a2 = _mm256_loadu_si256(pa + 2);
+        __m256i a3 = _mm256_loadu_si256(pa + 3);
+        transpose4x4_u32_256(a0, a1, a2, a3, shuf);
+        _mm256_storeu_si256(pa, a0);
+        _mm256_storeu_si256(pa + 1, a1);
+        _mm256_storeu_si256(pa + 2, a2);
+        _mm256_storeu_si256(pa + 3, a3);
+
+        // In-lane 4x4 transpose of `src[i..i+31]` directly into 4 YMMs (`b0..b3`).
+        __m256i b0 = _mm256_loadu_si256(pb);
+        __m256i b1 = _mm256_loadu_si256(pb + 1);
+        __m256i b2 = _mm256_loadu_si256(pb + 2);
+        __m256i b3 = _mm256_loadu_si256(pb + 3);
+        transpose4x4_u32_256(b0, b1, b2, b3, shuf);
+
+        __m256i p0_lo, p0_hi;
+        mul16_dyn_mem(_mm256_loadu_si256(pa), _mm256_loadu_si256(pa + 1),
+                      b0, b1, &cp->alpha, p0_lo, p0_hi);
+
+        // Immediately fold (a0^a2, a1^a3) into pa[0..1] and (b0^b2, b1^b3) into b0..b1!
+        const __m256i hi_a0 = _mm256_loadu_si256(pa + 2);
+        const __m256i hi_a1 = _mm256_loadu_si256(pa + 3);
+        const __m256i sa0 = _mm256_xor_si256(_mm256_loadu_si256(pa), hi_a0);
+        const __m256i sa1 = _mm256_xor_si256(_mm256_loadu_si256(pa + 1), hi_a1);
+        b0 = _mm256_xor_si256(b0, b2);
+        b1 = _mm256_xor_si256(b1, b3);
+
+        __m256i p2_lo, p2_hi;
+        mul16_dyn_mem(sa0, sa1, b0, b1, &cp->alpha, p2_lo, p2_hi);
+        _mm256_storeu_si256(pa, _mm256_xor_si256(p0_lo, p2_lo));
+        _mm256_storeu_si256(pa + 1, _mm256_xor_si256(p0_hi, p2_hi));
+
+        __m256i t_lo, t_hi, p1_lo, p1_hi;
+        mul16_dyn_mem(hi_a0, hi_a1, b2, b3, &cp->alpha, t_lo, t_hi);
+        mul16_mem(t_lo, t_hi, &cp->bk0, &cp->bk1, &cp->bk2, p1_lo, p1_hi);
+
+        const __m256i r0 = _mm256_xor_si256(p0_lo, p1_lo);
+        const __m256i r1 = _mm256_xor_si256(p0_hi, p1_hi);
+        const __m256i r2 = _mm256_loadu_si256(pa);
+        const __m256i r3 = _mm256_loadu_si256(pa + 1);
+
+        __m256i o0, o1, o2, o3;
+        untranspose4x4_u32_256(r0, r1, r2, r3, shuf, o0, o1, o2, o3);
+        _mm256_storeu_si256(pa, o0);
+        _mm256_storeu_si256(pa + 1, o1);
+        _mm256_storeu_si256(pa + 2, o2);
+        _mm256_storeu_si256(pa + 3, o3);
+    }
+    if (i < count) {
+        s_gf32_pw_tail(dst, src, i, count, alpha, beta);
+    }
+}
+
 static constexpr ShardECKernelTable kShardECGfniTable = {
     "AVX2+GFNI",
     &xor_and_or_reduce_gfni,
@@ -1236,6 +1439,9 @@ static constexpr ShardECKernelTable kShardECGfniTable = {
     &scale_gf16_gfni,
     &scale_gf32_gfni,
     &scale_gf32_interleaved_gfni,
+    &pointwise_mul_gf8_gfni,
+    &pointwise_mul_gf16_gfni,
+    &pointwise_mul_gf32_gfni,
 };
 
 }  // namespace
