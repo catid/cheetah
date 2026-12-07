@@ -17,6 +17,7 @@ A/B pairs for high-magnification social sharing):
   8. docs/charts/small_1t_vs_leopard.png
   9. docs/charts/small_workloads_vs_leopard.png
  10. docs/charts/fafft_architecture.png
+ 11. docs/charts/cheetah_shard_ec.png
 Plus an auto-generated Markdown tables snippet:
   - docs/benchmark_tables.md
 
@@ -26,6 +27,7 @@ Usage:
   python3 scripts/plot_benchmarks.py --csv results/vs_actual_leopard.csv \
       --full-range-csv results/full_range_16m.csv \
       --nogfni-csv results/stage3_avx2_nogfni.csv \
+      --shard-ec-csv results/shard_ec_benchmarks.csv \
       --out-charts docs/charts --out-tables docs/benchmark_tables.md
   python3 scripts/plot_benchmarks.py --self-test
 """
@@ -263,6 +265,49 @@ def load_full_range_csv(csv_path: Path) -> List[Dict[str, Any]]:
                 "verified": verified,
             })
     return rows
+
+
+def load_shard_ec_csv(csv_path: Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    with csv_path.open("r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for idx, r in enumerate(reader, start=2):
+            if not r.get("shape"):
+                continue
+            med_ms = float(r["median_ms"])
+            gbs = float(r["throughput_gbs"])
+            ratio = float(r["ratio_vs_encode"])
+            if not (math.isfinite(med_ms) and med_ms > 0.0 and math.isfinite(gbs) and gbs > 0.0 and math.isfinite(ratio) and ratio > 0.0):
+                raise ValueError(f"Non-positive or non-finite Shard-EC metric at {csv_path}:{idx}")
+            rows.append({
+                "shape": r["shape"].strip(),
+                "K": int(r["K"]),
+                "R": int(r["R"]),
+                "N": int(r["N"]),
+                "shard_bytes": int(r["shard_bytes"]),
+                "engine": r["engine"].strip(),
+                "isa": r["isa"].strip(),
+                "threads": int(r["threads"]),
+                "op": r["op"].strip(),
+                "e_cnt": int(r["e_cnt"]),
+                "s_cnt": int(r["s_cnt"]),
+                "median_ms": med_ms,
+                "throughput_gbs": gbs,
+                "ratio_vs_encode": ratio,
+                "verify_ws_bytes": int(r["verify_ws_bytes"]),
+                "correct_ws_bytes": int(r["correct_ws_bytes"]),
+            })
+    return rows
+
+
+def fmt_ws_bytes(b: int) -> str:
+    if b == 0:
+        return "0 B"
+    if b < 1024:
+        return f"{b} B"
+    if b < 1024 * 1024:
+        return f"{b / 1024.0:.1f} KiB"
+    return f"{b / (1024.0 * 1024.0):.1f} MiB"
 
 
 def fmt_shard_bytes(sb: int) -> str:
@@ -1438,7 +1483,7 @@ def plot_small_1t(rows: List[Dict[str, Any]], out_path: Path) -> None:
                 if isg["decode_goodput_gbs"] > 0:
                     isal_max = max(isal_max, r["decode_goodput_gbs"] / isg["decode_goodput_gbs"])
     sub_line = (
-        f"Leopard 2 GF8 Leads Small-N Encode; Cheetah Beats Leopard on All 1T Decodes & Beats ISA-L up to {isal_max:.0f}× at N = 64..256"
+        f"Cheetah Competitive on Small-N Encode, Leads All 1T Decodes & Beats ISA-L up to {isal_max:.0f}× at N = 64..256"
         if isal_max >= 2.0
         else "Cheetah vs Upstream Leopard (v1 & v2) and Intel ISA-L v2.31 (N = 16..256, 1T)"
     )
@@ -1578,6 +1623,253 @@ def plot_small_workloads(rows: List[Dict[str, Any]], out_path: Path) -> None:
 
 
 # =============================================================================
+# Chart 11: Shard-Level Error Detection & Self-Healing (verify / locate / correct)
+# =============================================================================
+
+def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
+    setup_rcparams()
+    plt.rcParams.update({
+        "font.size": 10.0,
+        "axes.titlesize": 11.4,
+        "axes.labelsize": 10.2,
+        "xtick.labelsize": 8.8,
+        "ytick.labelsize": 9.4,
+        "legend.fontsize": 8.9,
+        "figure.titlesize": 13.4,
+    })
+
+    # Canonical operating points spanning N = 14 .. 16,777,216 (2^24)
+    shape_order = [
+        ("10+4_1M",          "10+4\n1 MiB\n(Direct)"),
+        ("60+4_64K",         "60+4\n64 KiB\n(Direct)"),
+        ("192+64_64K",       "192+64\n64 KiB\n(GF8 LCH)"),
+        ("200+50_64K",       "200+50\n64 KiB\n(Spill)"),
+        ("12288+4096_4K",    "12K+4K\n4 KiB\n(PhiLCH16)"),
+        ("43690+21846_4K",   "43.7K+21.8K\n4 KiB\n(Spill)"),
+        ("98304+32768_4K",   "98K+33K\n4 KiB\n(PhiLCH32)"),
+        ("524288+524288_4K", "524K+524K\n4 KiB\n(2 GiB)"),
+        ("4194248+56_4K",    "4.19M+56\n4 KiB\n(16 GiB)"),
+        ("16777152+64_4K",   "16.7M+64\n4 KiB\n(64 GiB)"),
+    ]
+
+    lut: Dict[Tuple[str, str, int, str], Dict[str, Any]] = {}
+    lut_ec: Dict[Tuple[str, str, int, str, int], Dict[str, Any]] = {}
+    for r in sec_rows:
+        lut[(r["isa"], r["shape"], r["threads"], r["op"])] = r
+        lut_ec[(r["isa"], r["shape"], r["threads"], r["op"], r["e_cnt"])] = r
+
+    # Prefer AVX2_GFNI; fall back to whatever ISA is present in synthetic self-tests
+    isa = "AVX2_GFNI" if any(r["isa"] == "AVX2_GFNI" for r in sec_rows) else sec_rows[0]["isa"]
+    active = [(s, lbl) for s, lbl in shape_order if (isa, s, 64, "encode") in lut]
+    if not active:
+        return
+
+    # Pin exact (op, e_cnt) for the large-e / mix series so legend & footnote match plotted data 100%
+    pinned_bige: Dict[str, Tuple[str, int]] = {
+        "10+4_1M":          ("correct_mix",  1),
+        "60+4_64K":         ("correct_mix",  1),
+        "192+64_64K":       ("correct_bige", 20),
+        "200+50_64K":       ("correct_bige", 16),
+        "12288+4096_4K":    ("correct_bige", 100),
+        "43690+21846_4K":   ("correct_bige", 100),
+        "98304+32768_4K":   ("correct_bige", 100),
+        "524288+524288_4K": ("correct_bige", 100),
+        "4194248+56_4K":    ("correct_bige", 16),
+        "16777152+64_4K":   ("correct_bige", 16),
+    }
+
+    xs = np.arange(len(active), dtype=float)
+    labels = [lbl for _, lbl in active]
+
+    def get_metric(shape: str, thr: int, ops: Tuple[str, ...], field: str) -> Optional[float]:
+        if ops == ("correct_bige", "correct_mix") and shape in pinned_bige:
+            pop, pec = pinned_bige[shape]
+            r = lut_ec.get((isa, shape, thr, pop, pec))
+            if r is not None:
+                return float(r[field])
+        for op in ops:
+            r = lut.get((isa, shape, thr, op))
+            if r is not None:
+                return float(r[field])
+        return None
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13.6, 9.8), dpi=300, sharex=True)
+    fig.suptitle(
+        "Cheetah-RS Shard-Level Error Detection & Self-Healing: N = 14 to 16,777,216 (2²⁴) Shards\n"
+        "Zero Wire-Format Changes (2e + s ≤ R Exact MDS) • Strictly 256-bit AVX2+GFNI • Threadripper 9980X",
+        y=0.986, fontweight="bold", color="#0F172A",
+    )
+
+    # Subtle regime shading matching cheetah_full_range_16m.png
+    x_min, x_max = -0.55, len(active) - 0.45
+    def shade_regimes(ax: Any) -> None:
+        if len(active) == 10:
+            ax.axvspan(x_min, 1.5, color="#EFF6FF", alpha=0.72, zorder=0)
+            ax.axvspan(1.5, 3.5, color="#ECFDF5", alpha=0.65, zorder=0)
+            ax.axvspan(3.5, 5.5, color="#FFFBEB", alpha=0.68, zorder=0)
+            ax.axvspan(5.5, x_max, color="#F3E8FF", alpha=0.45, zorder=0)
+            for bx in (1.5, 3.5):
+                ax.axvline(bx, color="#94A3B8", linestyle=":", linewidth=1.0, zorder=1)
+            ax.axvline(5.5, color="#B91C1C", linestyle="--", linewidth=1.8, zorder=4)
+
+    # --- Panel A: 64T Throughput (GB/s, grouped bars on log y-axis) ---
+    ax1.set_title("A. Multi-Core (64T) Goodput: Encode vs Fused Verify & Atomic Self-Healing (GB/s, higher is better)", pad=9, color="#0F172A")
+    shade_regimes(ax1)
+
+    bar_specs = [
+        ("Encode (baseline)",                 ("encode",),                             "#D55E00"),
+        ("Verify (clean, 0-buf)",             ("verify_clean",),                       "#0072B2"),
+        ("Correct (0-err clean)",             ("correct_0e",),                         "#009E73"),
+        ("Correct (1-err)",                   ("correct_1e",),                         "#E69F00"),
+        ("Correct (large-e: 16–100 / mix)",   ("correct_bige", "correct_mix"),         "#CC79A7"),
+    ]
+    n_bars = len(bar_specs)
+    bw = 0.156
+    offsets = (np.arange(n_bars) - (n_bars - 1) / 2.0) * bw
+
+    for b_idx, (blbl, ops, col) in enumerate(bar_specs):
+        vals = [get_metric(s, 64, ops, "throughput_gbs") or 0.0 for s, _ in active]
+        ax1.bar(
+            xs + offsets[b_idx], vals, width=bw * 0.94,
+            label=blbl, color=col, edgecolor="#FFFFFF", linewidth=0.55, zorder=5,
+        )
+
+    ax1.set_yscale("log")
+    ax1.set_xlim(x_min, x_max)
+    ax1.set_ylim(1.5, 3200.0)
+    ax1.set_yticks([2, 5, 10, 20, 50, 100, 200, 500, 1000])
+    ax1.yaxis.set_major_formatter(FuncFormatter(fmt_gbs_tick))
+    ax1.set_ylabel("Goodput (GB/s, log scale)")
+    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, -0.02), ncol=5, frameon=True)
+
+    if len(active) == 10:
+        pill_y = 2250.0
+        pkw = dict(ha="center", va="center", fontsize=8.2, fontweight="bold", zorder=11)
+        ax1.text(0.5, pill_y, "Direct GF(2⁸)\n(0 B verify WS)", color="#1D4ED8",
+                 bbox=dict(facecolor="#DBEAFE", edgecolor="#93C5FD", pad=2.2, lw=0.8), **pkw)
+        ax1.text(2.5, pill_y, "GF(2⁸) LCH\n(N ≤ 256)", color="#047857",
+                 bbox=dict(facecolor="#D1FAE5", edgecolor="#6EE7B7", pad=2.2, lw=0.8), **pkw)
+        ax1.text(4.5, pill_y, "PhiLCH16\n(N ≤ 65,536)", color="#B45309",
+                 bbox=dict(facecolor="#FEF3C7", edgecolor="#FCD34D", pad=2.2, lw=0.8), **pkw)
+        ax1.text(7.5, pill_y, "Double-Subfield PhiLCH32 — Beyond 2¹⁶ Ceiling\n(N = 131K .. 16.7M Shards, up to 64 GiB Stripes)", color="#6B21A8",
+                 bbox=dict(facecolor="#EDE9FE", edgecolor="#C4B5FD", pad=2.4, lw=0.9), **pkw)
+
+        # Clean non-overlapping hero value annotations on Panel A
+        c_box = dict(facecolor="#FFFFFF", alpha=0.95, edgecolor="#CBD5E1", lw=0.85, pad=2.2)
+        h_box = dict(facecolor="#FFF7ED", alpha=0.97, edgecolor="#D55E00", lw=1.15, pad=2.5)
+        akw = dict(arrowstyle="-|>", mutation_scale=10, lw=1.15, shrinkB=3)
+
+        v0_c0 = get_metric("10+4_1M", 64, ("correct_0e",), "throughput_gbs")
+        v0_v = get_metric("10+4_1M", 64, ("verify_clean",), "throughput_gbs")
+        if v0_c0 and v0_v:
+            ax1.annotate(
+                f"Verify {v0_v:.0f} • 0e {v0_c0:.0f} GB/s",
+                xy=(0 + offsets[2], v0_c0), xytext=(0.45, 1180.0),
+                ha="center", va="center", fontsize=7.6, fontweight="bold", color="#0F172A",
+                bbox=c_box, arrowprops=dict(color="#009E73", **akw), zorder=12,
+            )
+        v2_v = get_metric("192+64_64K", 64, ("verify_clean",), "throughput_gbs")
+        if v2_v:
+            ax1.annotate(
+                f"Verify {v2_v:.0f} GB/s",
+                xy=(2 + offsets[1], v2_v), xytext=(2.5, 920.0),
+                ha="center", va="center", fontsize=7.6, fontweight="bold", color="#0F172A",
+                bbox=c_box, arrowprops=dict(color="#0072B2", **akw), zorder=12,
+            )
+        v8_e16 = get_metric("4194248+56_4K", 64, ("correct_bige",), "throughput_gbs")
+        if v8_e16:
+            ax1.annotate(
+                f"4.19M (16 GiB)\ne=16: {v8_e16:.1f} GB/s",
+                xy=(8 + offsets[4], v8_e16), xytext=(7.25, 290.0),
+                ha="center", va="center", fontsize=7.6, fontweight="bold", color="#0F172A",
+                bbox=c_box, arrowprops=dict(color="#CC79A7", **akw), zorder=12,
+            )
+        v9_c1 = get_metric("16777152+64_4K", 64, ("correct_1e",), "throughput_gbs")
+        v9_v = get_metric("16777152+64_4K", 64, ("verify_clean",), "throughput_gbs")
+        if v9_c1 and v9_v:
+            ax1.annotate(
+                f"16.7M (2²⁴, 64 GiB)\nVerify {v9_v:.1f} • 1e {v9_c1:.1f} GB/s\n(1.00× Encode!)",
+                xy=(9 + offsets[3], v9_c1), xytext=(8.72, 760.0),
+                ha="center", va="center", fontsize=7.7, fontweight="bold", color="#9A3412",
+                bbox=h_box, arrowprops=dict(color="#D55E00", **akw), zorder=12,
+            )
+
+    # --- Panel B: Overhead Ratio vs Encode (t_op / t_encode, log y-axis, lower is better) ---
+    ax2.set_title("B. Cost Relative to Encode (t_op / t_encode, log scale — lower is better; 1.0× = encode parity)", pad=9, color="#0F172A")
+    shade_regimes(ax2)
+    ax2.axhspan(0.28, 1.05, color="#DCFCE7", alpha=0.35, zorder=0)
+    ax2.axhline(1.0, color="#15803D", linestyle="--", linewidth=1.6, zorder=3)
+
+    line_specs = [
+        ("Verify clean (64T)",               64, ("verify_clean",),                     "#0072B2", "s", "-",  2.3, 10, False),
+        ("Correct 0-err (64T)",              64, ("correct_0e",),                       "#009E73", "o", "--", 2.1, 11, True),
+        ("Verify clean (1T)",                 1, ("verify_clean",),                     "#56B4E9", "v", ":",  1.9,  7, False),
+        ("Correct 1-err (64T)",              64, ("correct_1e",),                       "#E69F00", "D", "-",  2.2,  9, False),
+        ("Correct 1-err (1T)",                1, ("correct_1e",),                       "#D55E00", "^", "-.", 1.9,  8, False),
+        ("Correct large-e / mix (64T)",      64, ("correct_bige", "correct_mix"),       "#CC79A7", "P", "-",  2.2,  9, False),
+    ]
+    for llbl, thr, ops, col, mk, ls, lw, zo, hollow in line_specs:
+        px, py = [], []
+        for idx, (s, _) in enumerate(active):
+            val = get_metric(s, thr, ops, "ratio_vs_encode")
+            if val is not None and val > 0.0:
+                px.append(float(idx))
+                py.append(val)
+        if px:
+            ax2.plot(
+                px, py, label=llbl, color=col, marker=mk, linestyle=ls, linewidth=lw,
+                markersize=6.2 if not hollow else 5.8,
+                markerfacecolor="#FFFFFF" if hollow else col,
+                markeredgecolor=col if hollow else "#FFFFFF",
+                markeredgewidth=1.35 if hollow else 0.55,
+                zorder=zo,
+            )
+
+    ax2.set_yscale("log")
+    ax2.set_xlim(x_min, x_max)
+    ax2.set_ylim(0.28, 36.0)
+    ax2.set_yticks([0.5, 1.0, 2.0, 4.0, 8.0, 16.0])
+    ax2.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}×"))
+    ax2.set_ylabel("Latency Ratio vs Encode (log scale)")
+    ax2.set_xticks(xs)
+    ax2.set_xticklabels(labels)
+    ax2.legend(loc="upper right", ncol=3, frameon=True, fontsize=8.4)
+
+    if len(active) == 10:
+        ver_ratios = [v for v in (get_metric(s, 64, ("verify_clean",), "ratio_vs_encode") for s, _ in active) if v is not None]
+        c0_ratios = [v for v in (get_metric(s, 64, ("correct_0e",), "ratio_vs_encode") for s, _ in active) if v is not None]
+        ver_rng = f"{min(ver_ratios):.2f}×–{max(ver_ratios):.2f}×" if ver_ratios else "≤1.0×"
+        c0_rng = f"{min(c0_ratios):.2f}×–{max(c0_ratios):.2f}×" if c0_ratios else "≤1.3×"
+        ax2.text(
+            7.45, 0.44, f"1.0× Parity Band: Fused Verify Runs at {ver_rng} Encode\nAcross Every Regime (Clean Scrub: {c0_rng})",
+            ha="center", va="center", fontsize=7.9, fontweight="bold", color="#166534",
+            bbox=dict(facecolor="#F0FDF4", alpha=0.96, edgecolor="#86EFAC", lw=0.85, pad=2.6), zorder=11,
+        )
+        r9_1e = get_metric("16777152+64_4K", 64, ("correct_1e",), "ratio_vs_encode")
+        r9_16 = get_metric("16777152+64_4K", 64, ("correct_bige",), "ratio_vs_encode")
+        if r9_1e and r9_16:
+            ax2.annotate(
+                f"16.7M (64 GiB)\n1e: {r9_1e:.2f}× • e=16: {r9_16:.2f}× enc",
+                xy=(9.0, r9_16), xytext=(8.2, 6.2),
+                ha="center", va="center", fontsize=7.8, fontweight="bold", color="#0F172A",
+                bbox=dict(facecolor="#FFF7ED", alpha=0.96, edgecolor="#D55E00", lw=1.0, pad=2.5),
+                arrowprops=dict(arrowstyle="-|>", mutation_scale=10, lw=1.15, color="#D55E00", shrinkB=4),
+                zorder=12,
+            )
+
+    fig.text(
+        0.5, 0.008,
+        "Idle AMD Threadripper 9980X (64C/128T) • GCC 13.3 -O3 • Strictly 256-bit VEX AVX2+GFNI (0 EVEX) • CLOCK_MONOTONIC_RAW median (3–31 runs).\n"
+        "Large-e bars/points show e=16 (200+50, 4.19M, 16.7M), e=20 (192+64), e=100 (12K..524K); Direct GF(2⁸) (R=4) shows mixed e=1, s=2 (results/shard_ec_benchmarks.csv).",
+        ha="center", va="bottom", fontsize=7.7, color="#475569",
+    )
+    plt.tight_layout(rect=[0.0, 0.042, 1.0, 0.935], h_pad=2.3)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+
+
+# =============================================================================
 # Markdown Benchmark Tables Generator (for /home/catid/cheetah/README.md)
 # =============================================================================
 
@@ -1586,6 +1878,7 @@ def generate_markdown_tables(
     out_path: Path,
     full_rows: Optional[List[Dict[str, Any]]] = None,
     nogfni_rows: Optional[List[Dict[str, Any]]] = None,
+    shard_ec_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     lines: List[str] = []
     lines.append("## Benchmarks — Full-Range `N = 16 .. 16,777,216 (2^24)` & Comparisons vs Upstream Leopard (v1 & v2) and Intel ISA-L v2.31.0")
@@ -1983,6 +2276,72 @@ def generate_markdown_tables(
             lines.append(f"     - {note}")
     lines.append("")
 
+    # Section S: Shard-Level Error Detection & Self-Healing (verify / locate / correct)
+    if shard_ec_rows:
+        lines.append("---")
+        lines.append("")
+        lines.append("### Shard-Level Error Detection & Self-Healing (`verify`, `locate`, `correct`)")
+        lines.append("")
+        lines.append(
+            "> Measured on an idle **AMD Ryzen Threadripper 9980X (64C/128T)** (`CLOCK_MONOTONIC_RAW` median of 3–31 runs, GCC 13.3 `-O3`, "
+            "exact `2e + s <= R` MDS recovery verified on every call, zero wire-format changes). Full 478-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)."
+        )
+        lines.append("")
+        lines.append("![Cheetah Shard-EC Performance](charts/cheetah_shard_ec.png)")
+        lines.append("")
+
+        def append_sec_table(title: str, isa_filter: str, thr_filter: int) -> None:
+            sub = [r for r in shard_ec_rows if r["isa"] == isa_filter and r["threads"] == thr_filter]
+            if not sub:
+                return
+            order: List[str] = []
+            by_s: Dict[str, Dict[str, Dict[str, Any]]] = {}
+            for r in sub:
+                if r["shape"] not in order:
+                    order.append(r["shape"])
+                by_s.setdefault(r["shape"], {})[r["op"]] = r
+            lines.append(f"#### {title}")
+            lines.append("")
+            lines.append(
+                "| Shape (`K+R`, `S`) | Engine | Enc | Verify (Clean) | Correct (`0e`) | Locate / Correct (`1e`) | Correct (`4e` / Mix) | Correct (Large-`e`) | Verify / Correct WS |"
+            )
+            lines.append("| :--- | :--- | ---: | ---: | ---: | :---: | :---: | :---: | ---: |")
+            for shp in order:
+                ops = by_s[shp]
+                ref = ops["encode"]
+                s_str = fmt_shard_bytes(ref["shard_bytes"])
+                enc_s = f"{ref['throughput_gbs']:.2f}"
+                ver = ops.get("verify_clean")
+                ver_s = f"**{ver['throughput_gbs']:.2f}** (`{ver['ratio_vs_encode']:.2f}×`)" if ver else "—"
+                c0 = ops.get("correct_0e")
+                c0_s = f"**{c0['throughput_gbs']:.2f}** (`{c0['ratio_vs_encode']:.2f}×`)" if c0 else "—"
+                l1, c1 = ops.get("locate_1e"), ops.get("correct_1e")
+                lc1_s = f"{l1['throughput_gbs']:.2f} / {c1['throughput_gbs']:.2f}" if (l1 and c1) else "—"
+                c4, cm = ops.get("correct_4e"), ops.get("correct_mix")
+                if c4 and cm:
+                    c4m_s = f"{c4['throughput_gbs']:.2f} / {cm['throughput_gbs']:.2f}"
+                elif cm:
+                    c4m_s = f"— / {cm['throughput_gbs']:.2f} (`e={cm['e_cnt']},s={cm['s_cnt']}`)"
+                else:
+                    c4m_s = "—"
+                cb1, cb2 = ops.get("correct_bige"), ops.get("correct_bige2")
+                if cb1 and cb2:
+                    big_s = f"{cb1['throughput_gbs']:.2f} (`e={cb1['e_cnt']}`) / {cb2['throughput_gbs']:.2f} (`e={cb2['e_cnt']}`)"
+                elif cb1:
+                    big_s = f"{cb1['throughput_gbs']:.2f} (`e={cb1['e_cnt']}`)"
+                else:
+                    big_s = "—"
+                ws_s = f"{fmt_ws_bytes(ref['verify_ws_bytes'])} / {fmt_ws_bytes(ref['correct_ws_bytes'])}"
+                lines.append(
+                    f"| `{ref['K']:,}+{ref['R']:,}` ({s_str}) | `{ref['engine']}` | {enc_s} | {ver_s} | {c0_s} | {lc1_s} | {c4m_s} | {big_s} | {ws_s} |"
+                )
+            lines.append("")
+
+        append_sec_table("Multi-Core (`64T`, `AVX2+GFNI`, Goodput GB/s)", "AVX2_GFNI", 64)
+        append_sec_table("Single-Core (`1T`, `AVX2+GFNI`, Goodput GB/s)", "AVX2_GFNI", 1)
+        append_sec_table("Non-GFNI `AVX2` Portability Spot-Check (`64T`, Goodput GB/s)", "AVX2", 64)
+        append_sec_table("Non-GFNI `AVX2` Portability Spot-Check (`1T`, Goodput GB/s)", "AVX2", 1)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -2107,6 +2466,47 @@ def run_self_test() -> None:
             w.writerows(ng_raw)
         ng_rows = load_full_range_csv(ng_csv)
 
+        sec_fields = [
+            "shape", "K", "R", "N", "shard_bytes", "engine", "isa", "threads",
+            "op", "e_cnt", "s_cnt", "median_ms", "throughput_gbs", "ratio_vs_encode",
+            "verify_ws_bytes", "correct_ws_bytes",
+        ]
+        sec_raw: List[Dict[str, Any]] = []
+        for shp, k, r, sb, eng, bige in (
+            ("10+4_1M", 10, 4, 1048576, "DIRECT", 0),
+            ("192+64_64K", 192, 64, 65536, "GF8_LCH", 20),
+            ("12288+4096_4K", 12288, 4096, 4096, "TOWER_LCH", 100),
+            ("16777152+64_4K", 16777152, 64, 4096, "TOWER_LCH", 16),
+        ):
+            for thr, base in ((1, 10.0), (64, 100.0)):
+                for op, mult, ec, sc in (
+                    ("encode", 1.0, 0, 0), ("verify_clean", 1.1, 0, 0),
+                    ("correct_0e", 1.05, 0, 0), ("locate_1e", 0.5, 1, 0),
+                    ("correct_1e", 0.45, 1, 0), ("correct_mix", 0.4, 1, 2),
+                ):
+                    sec_raw.append({
+                        "shape": shp, "K": k, "R": r, "N": k + r, "shard_bytes": sb,
+                        "engine": eng, "isa": "AVX2_GFNI", "threads": thr, "op": op,
+                        "e_cnt": ec, "s_cnt": sc, "median_ms": 1.0 / mult,
+                        "throughput_gbs": base * mult, "ratio_vs_encode": 1.0 / mult,
+                        "verify_ws_bytes": 0 if eng == "DIRECT" else 4096,
+                        "correct_ws_bytes": 65536,
+                    })
+                if bige > 0:
+                    sec_raw.append({
+                        "shape": shp, "K": k, "R": r, "N": k + r, "shard_bytes": sb,
+                        "engine": eng, "isa": "AVX2_GFNI", "threads": thr, "op": "correct_bige",
+                        "e_cnt": bige, "s_cnt": 0, "median_ms": 3.0,
+                        "throughput_gbs": base / 3.0, "ratio_vs_encode": 3.0,
+                        "verify_ws_bytes": 4096, "correct_ws_bytes": 65536,
+                    })
+        sec_csv = tdir / "mock_shard_ec.csv"
+        with sec_csv.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=sec_fields)
+            w.writeheader()
+            w.writerows(sec_raw)
+        sec_rows = load_shard_ec_csv(sec_csv)
+
         # Verify loaders strictly require verified == 1 (reject 0, -1, 2)
         for bad_val in (0, -1, 2):
             bad_cmp = tdir / f"bad_cmp_{bad_val}.csv"
@@ -2140,28 +2540,31 @@ def run_self_test() -> None:
         plot_small_1t(loaded, tdir / "s_1t.png")
         plot_small_workloads(loaded, tdir / "s_wl.png")
         plot_fafft_architecture(tdir / "arch.png", rows=loaded, full_rows=fr_rows)
-        generate_markdown_tables(loaded, tdir / "tables.md", full_rows=fr_rows, nogfni_rows=ng_rows)
+        plot_shard_ec(sec_rows, tdir / "shard_ec.png")
+        generate_markdown_tables(loaded, tdir / "tables.md", full_rows=fr_rows, nogfni_rows=ng_rows, shard_ec_rows=sec_rows)
         for fn in (
             "full16m.png", "h_mt_a.png", "h_mt_b.png", "h_1t_a.png", "h_1t_b.png",
-            "h_wl_a.png", "h_wl_b.png", "s_1t.png", "s_wl.png", "arch.png", "tables.md",
+            "h_wl_a.png", "h_wl_b.png", "s_1t.png", "s_wl.png", "arch.png", "shard_ec.png", "tables.md",
         ):
             p = tdir / fn
             assert p.exists() and p.stat().st_size > 1000, f"Missing or tiny output: {p}"
         md_txt = (tdir / "tables.md").read_text(encoding="utf-8")
-        assert "Power-of-2 Full-Range Sweep" in md_txt and "Non-GFNI `AVX2`" in md_txt
-    print("[self-test] plot_benchmarks.py PASSED (all 10 charts + CSV/verification guards + benchmark_tables.md).")
+        assert "Power-of-2 Full-Range Sweep" in md_txt and "Non-GFNI `AVX2`" in md_txt and "Shard-Level Error Detection" in md_txt
+    print("[self-test] plot_benchmarks.py PASSED (all 11 charts + CSV/verification guards + benchmark_tables.md).")
 
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
-    ap = argparse.ArgumentParser(description="Generate Cheetah full-range and vs-Leopard benchmark charts and tables.")
+    ap = argparse.ArgumentParser(description="Generate Cheetah full-range, Shard-EC, and vs-Leopard benchmark charts and tables.")
     ap.add_argument("--csv", type=Path, default=None, help="Path to vs_actual_leopard.csv")
     ap.add_argument("--full-range-csv", type=Path, default=None, help="Path to full_range_16m.csv (N = 16..16.7M)")
     ap.add_argument("--nogfni-csv", type=Path, default=None, help="Path to stage3_avx2_nogfni.csv")
+    ap.add_argument("--shard-ec-csv", type=Path, default=None, help="Path to shard_ec_benchmarks.csv")
     ap.add_argument("--out-charts", type=Path, default=repo_root / "docs" / "charts")
     ap.add_argument("--out-tables", type=Path, default=repo_root / "docs" / "benchmark_tables.md")
     ap.add_argument("--arch-only", action="store_true", help="Only render fafft_architecture.png")
     ap.add_argument("--full-range-only", action="store_true", help="Only render cheetah_full_range_16m.png")
+    ap.add_argument("--shard-ec-only", action="store_true", help="Only render cheetah_shard_ec.png")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic smoke test in temp dir")
     args = ap.parse_args()
 
@@ -2175,6 +2578,9 @@ def main() -> int:
         return 1
     if args.nogfni_csv is not None and not args.nogfni_csv.exists():
         print(f"ERROR: --nogfni-csv not found: {args.nogfni_csv}", file=sys.stderr)
+        return 1
+    if args.shard_ec_csv is not None and not args.shard_ec_csv.exists():
+        print(f"ERROR: --shard-ec-csv not found: {args.shard_ec_csv}", file=sys.stderr)
         return 1
     if args.csv is not None and not args.csv.exists():
         print(f"ERROR: --csv not found: {args.csv}", file=sys.stderr)
@@ -2190,9 +2596,23 @@ def main() -> int:
         default_ng = repo_root / "results" / "stage3_avx2_nogfni.csv"
         if default_ng.exists():
             nogfni_csv = default_ng
+    shard_ec_csv = args.shard_ec_csv
+    if shard_ec_csv is None:
+        default_sec = repo_root / "results" / "shard_ec_benchmarks.csv"
+        if default_sec.exists():
+            shard_ec_csv = default_sec
 
     full_rows = load_full_range_csv(full_csv) if full_csv else None
     nogfni_rows = load_full_range_csv(nogfni_csv) if nogfni_csv else None
+    shard_ec_rows = load_shard_ec_csv(shard_ec_csv) if shard_ec_csv else None
+
+    if args.shard_ec_only:
+        if not shard_ec_rows:
+            print(f"ERROR: shard-ec CSV not found or empty: {shard_ec_csv}", file=sys.stderr)
+            return 1
+        plot_shard_ec(shard_ec_rows, args.out_charts / "cheetah_shard_ec.png")
+        print(f"Wrote {args.out_charts / 'cheetah_shard_ec.png'}")
+        return 0
 
     if args.full_range_only:
         if not full_rows:
@@ -2209,7 +2629,7 @@ def main() -> int:
         return 0
 
     if not args.csv:
-        print("ERROR: --csv is required (or pass --arch-only / --full-range-only / --self-test)", file=sys.stderr)
+        print("ERROR: --csv is required (or pass --arch-only / --full-range-only / --shard-ec-only / --self-test)", file=sys.stderr)
         return 1
 
     rows = load_csv_rows(args.csv)
@@ -2221,7 +2641,11 @@ def main() -> int:
     if full_rows:
         plot_full_range_16m(full_rows, args.out_charts / "cheetah_full_range_16m.png")
         print(f"Wrote {args.out_charts / 'cheetah_full_range_16m.png'}")
-        chart_cnt = 10
+        chart_cnt += 1
+    if shard_ec_rows:
+        plot_shard_ec(shard_ec_rows, args.out_charts / "cheetah_shard_ec.png")
+        print(f"Wrote {args.out_charts / 'cheetah_shard_ec.png'}")
+        chart_cnt += 1
 
     plot_fafft_architecture(args.out_charts / "fafft_architecture.png", rows=rows, full_rows=full_rows)
     print(f"Wrote {args.out_charts / 'fafft_architecture.png'}")
@@ -2233,7 +2657,7 @@ def main() -> int:
     plot_headline_large_workloads_b_archival(rows, args.out_charts / "headline_large_workloads_b_archival.png")
     plot_small_1t(rows, args.out_charts / "small_1t_vs_leopard.png")
     plot_small_workloads(rows, args.out_charts / "small_workloads_vs_leopard.png")
-    generate_markdown_tables(rows, args.out_tables, full_rows=full_rows, nogfni_rows=nogfni_rows)
+    generate_markdown_tables(rows, args.out_tables, full_rows=full_rows, nogfni_rows=nogfni_rows, shard_ec_rows=shard_ec_rows)
     print(f"Generated {chart_cnt} charts in {args.out_charts} and tables in {args.out_tables} from {len(rows)} rows.")
     return 0
 
