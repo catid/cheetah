@@ -194,6 +194,8 @@ def fmt_binary_units(label: str) -> str:
     s = re.sub(r"(?<![0-9.])1MB\b", "1 MiB", s)
     s = re.sub(r"(?<![0-9.])([1-4])GB\b", r"\1 GiB", s)
     s = re.sub(r"(?<![0-9.])(64|256|512)B\b", r"\1 B", s)
+    # Strip any trailing legacy alphabetic descriptor tag after a binary size inside parentheses (e.g. "(2 GiB <tag>)" -> "(2 GiB)")
+    s = re.sub(r"\((\d+(?:\.\d+)?\s*(?:B|KiB|MiB|GiB))\s+[A-Za-z][A-Za-z0-9_-]*\)", r"(\1)", s)
     return s
 
 
@@ -270,12 +272,30 @@ def load_full_range_csv(csv_path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
+ACTIVE_SHARD_EC_ENGINES = frozenset({
+    "AUTO",
+    "DIRECT",
+    "DIRECT_GF8",
+    "DIRECT_GF16",
+    "GF8_LCH",
+    "GF256_LCH",
+    "TOWER_LCH",
+    "TOWER_LCH_GF65536",
+    "TOWER_LCH_GF2P32",
+    "PhiLCH16",
+    "PhiLCH32",
+})
+
+
 def load_shard_ec_csv(csv_path: Path) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     with csv_path.open("r", newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for idx, r in enumerate(reader, start=2):
             if not r.get("shape"):
+                continue
+            eng = r["engine"].strip()
+            if eng not in ACTIVE_SHARD_EC_ENGINES:
                 continue
             med_ms = float(r["median_ms"])
             gbs = float(r["throughput_gbs"])
@@ -288,7 +308,7 @@ def load_shard_ec_csv(csv_path: Path) -> List[Dict[str, Any]]:
                 "R": int(r["R"]),
                 "N": int(r["N"]),
                 "shard_bytes": int(r["shard_bytes"]),
-                "engine": r["engine"].strip(),
+                "engine": eng,
                 "isa": r["isa"].strip(),
                 "threads": int(r["threads"]),
                 "op": r["op"].strip(),
@@ -378,6 +398,8 @@ def load_csv_rows(csv_path: Path) -> List[Dict[str, Any]]:
 
 
 def _is_auto_direct(n: int, k: int, r: int) -> bool:
+    if r == 0:
+        return n <= 256
     return (n <= 256 and (k <= 4 or r <= 4)) or (256 < n <= 65536 and r <= 2)
 
 
@@ -386,6 +408,8 @@ def _is_auto_gf256_lch(n: int, k: int, r: int) -> bool:
 
 
 def _is_auto_tower_lch(n: int, _k: int, r: int) -> bool:
+    if r == 0:
+        return n > 256
     return n > 256 and not (n <= 65536 and r <= 2)
 
 
@@ -399,34 +423,53 @@ def plot_cheetah_architecture(
     full_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     setup_rcparams()
-    fig, ax = plt.subplots(figsize=(14.6, 8.4), dpi=300)
+    fig, ax = plt.subplots(figsize=(14.6, 8.6), dpi=300)
     ax.set_xlim(0, 100)
-    ax.set_ylim(0, 62)
+    ax.set_ylim(0, 63)
     ax.axis("off")
 
     # Compute live verified metrics when CSVs are supplied (zero stale hardcoded numbers)
-    r0_line = "0 B verify WS · 4-out Hoisted-Nibble"
-    r1_line = "Fused ingress/egress · Coset FWHT"
-    r2b16_line = "Zero-pad Alg 4/5 · Hybrid2DCCD"
-    r2b32_line = "Double Collapse (8+8+8) + L2 Staging (≤ 2²⁴)"
+    r0_line = "0 B verify WS (K ≤ 1024 / R=1) · 4-out Nibble"
+    r1_line = "Single-block fastpath · L1 64B NT"
+    r2b16_line = "Coset FWHT + Alg 4/5 · L1 64B NT"
+    r2b32_line = "8+8+(m-16) Collapse · L2 Staging (≤ 2²⁴)"
     arch_callout = (
-        "Key Architectural Design:  Subfield-Collapsed Tower-LCH reduces GF(2¹⁶)/GF(2³²) butterflies into cache-resident GF(2⁸)/GF(2¹⁶) stages,\n"
-        "combining L2 strided staging, strict-L3 L1-staged 64B NT bursts, coset-partitioned FWHT, and zero-overhead 2e+s ≤ R Shard-EC up to 16.7M shards."
+        "Key Architectural Design:  Subfield-Collapsed Tower-LCH collapses upper GF(2¹⁶)/GF(2³²) stages into GF(2⁸)/GF(2¹⁶),\n"
+        "combining PhiLCH32 L2 staging, engine-tuned NT egress, PhiLCH16 coset FWHT, and 0-extra-parity 2e+s ≤ R Shard-EC up to 16.7M shards."
     )
     tower_bottom_line = "• Scales smoothly from N = 257 to 16.7M (2²⁴) shards!"
     r2b_enc = 0.0
+    r2b_enc_tier = ""
+
+    def _norm_tier_from_cmp(r: Dict[str, Any]) -> str:
+        ct = str(r.get("cache_tier", "")).upper()
+        if "DRAM" in ct:
+            return "DRAM"
+        if "L3" in ct:
+            return "L3"
+        if "L2" in ct:
+            return "L2"
+        if "L1" in ct:
+            return "L1"
+        ws = float(r.get("working_set_bytes", 0))
+        return "DRAM" if ws > 256.0 * 1024.0 * 1024.0 else "L3"
+
+    def _norm_tier_from_full(r: Dict[str, Any]) -> str:
+        return "DRAM" if float(r.get("stripe_mib", 0.0)) > 256.0 else "L3"
 
     if rows:
-        def _peak(pred, metric: str) -> float:
-            vals = [r[metric] for r in rows if pred(r) and r[metric] > 0]
-            return max(vals) if vals else 0.0
+        def _peak_row(pred, metric: str) -> Optional[Dict[str, Any]]:
+            cands = [r for r in rows if pred(r) and r[metric] > 0]
+            return max(cands, key=lambda r: r[metric]) if cands else None
 
-        r0_enc = _peak(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_direct(r["N"], r["K"], r["M"]), "encode_goodput_gbs")
-        r0_dec = _peak(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_direct(r["N"], r["K"], r["M"]), "decode_goodput_gbs")
-        if r0_enc > 0 and r0_dec > 0:
-            r0_line = f"Peak {r0_enc:.2f} enc / {r0_dec:.2f} dec GB/s"
+        r0_enc_r = _peak_row(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_direct(r["N"], r["K"], r["M"]), "encode_goodput_gbs")
+        r0_dec_r = _peak_row(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_direct(r["N"], r["K"], r["M"]), "decode_goodput_gbs")
+        if r0_enc_r and r0_dec_r:
+            r0_line = f"Peak {r0_enc_r['encode_goodput_gbs']:.2f} enc / {r0_dec_r['decode_goodput_gbs']:.2f} dec GB/s"
 
-        r1_enc = _peak(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_gf256_lch(r["N"], r["K"], r["M"]), "encode_goodput_gbs")
+        r1_enc_r = _peak_row(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_gf256_lch(r["N"], r["K"], r["M"]), "encode_goodput_gbs")
+        r1_enc = r1_enc_r["encode_goodput_gbs"] if r1_enc_r else 0.0
+        r1_thr = f"{r1_enc_r['num_threads']}T" if r1_enc_r else ""
         isal_ratios = []
         lut_all = {(r["suite"], r["workload_label"], r["cache_mode"], r["threads_mode"], r["codec_id"]): r for r in rows}
         for (su, wl, cm, tm, cid), r in lut_all.items():
@@ -437,26 +480,44 @@ def plot_cheetah_architecture(
                 if isg and isg["decode_goodput_gbs"] > 0:
                     isal_ratios.append(r["decode_goodput_gbs"] / isg["decode_goodput_gbs"])
         if full_rows:
-            fr_r1 = [r["enc_gbs"] for r in full_rows if r["group"] == "sweep_r75" and _is_auto_gf256_lch(r["N"], r["K"], r["R"])]
+            fr_r1 = [r for r in full_rows if r["group"] == "sweep_r75" and _is_auto_gf256_lch(r["N"], r["K"], r["R"]) and r["enc_gbs"] > 0]
             if fr_r1:
-                r1_enc = max(r1_enc, max(fr_r1))
+                best_fr1 = max(fr_r1, key=lambda r: r["enc_gbs"])
+                if best_fr1["enc_gbs"] > r1_enc:
+                    r1_enc = best_fr1["enc_gbs"]
+                    r1_thr = f"{best_fr1['req_threads']}T"
         if r1_enc > 0 and isal_ratios:
             r1_line = f"Peak {r1_enc:.2f} GB/s enc; up to {max(isal_ratios):.0f}× vs ISA-L"
         elif r1_enc > 0:
-            r1_line = f"Peak {r1_enc:.2f} GB/s enc (MT)"
+            thr_suf = f" ({r1_thr})" if r1_thr else ""
+            r1_line = f"Peak {r1_enc:.2f} GB/s enc{thr_suf}"
 
-        r2b_enc = _peak(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "encode_goodput_gbs")
-        r2b_dec = _peak(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "decode_goodput_gbs")
+        r2b_enc_r = _peak_row(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "encode_goodput_gbs")
+        r2b_dec_r = _peak_row(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "decode_goodput_gbs")
+        r2b_enc = r2b_enc_r["encode_goodput_gbs"] if r2b_enc_r else 0.0
+        r2b_dec = r2b_dec_r["decode_goodput_gbs"] if r2b_dec_r else 0.0
+        r2b_enc_thr = f"{r2b_enc_r['num_threads']}T" if r2b_enc_r else ""
+        r2b_dec_thr = f"{r2b_dec_r['num_threads']}T" if r2b_dec_r else ""
+        r2b_enc_tier = _norm_tier_from_cmp(r2b_enc_r) if r2b_enc_r else ""
         if full_rows:
-            fr_r2b_e = [r["enc_gbs"] for r in full_rows if r["group"] == "sweep_r75" and _is_auto_tower_lch(r["N"], r["K"], r["R"]) and r["N"] <= 65536]
-            fr_r2b_d = [r["dec_burst_gbs"] for r in full_rows if r["group"] == "sweep_r75" and _is_auto_tower_lch(r["N"], r["K"], r["R"]) and r["N"] <= 65536]
+            fr_r2b_e = [r for r in full_rows if r["group"] == "sweep_r75" and _is_auto_tower_lch(r["N"], r["K"], r["R"]) and r["N"] <= 65536 and r["enc_gbs"] > 0]
+            fr_r2b_d = [r for r in full_rows if r["group"] == "sweep_r75" and _is_auto_tower_lch(r["N"], r["K"], r["R"]) and r["N"] <= 65536 and r["dec_burst_gbs"] > 0]
             if fr_r2b_e:
-                r2b_enc = max(r2b_enc, max(fr_r2b_e))
+                best_fe = max(fr_r2b_e, key=lambda r: r["enc_gbs"])
+                if best_fe["enc_gbs"] > r2b_enc:
+                    r2b_enc = best_fe["enc_gbs"]
+                    r2b_enc_thr = f"{best_fe['req_threads']}T"
+                    r2b_enc_tier = _norm_tier_from_full(best_fe)
             if fr_r2b_d:
-                r2b_dec = max(r2b_dec, max(fr_r2b_d))
+                best_fd = max(fr_r2b_d, key=lambda r: r["dec_burst_gbs"])
+                if best_fd["dec_burst_gbs"] > r2b_dec:
+                    r2b_dec = best_fd["dec_burst_gbs"]
+                    r2b_dec_thr = f"{best_fd['req_threads']}T"
         if r2b_enc > 0 and r2b_dec > 0:
-            r2b16_line = f"Peak {r2b_enc:.2f} enc / {r2b_dec:.2f} dec GB/s (64T)"
-            tower_bottom_line = f"• Peak {r2b_enc:.2f} GB/s (L3); scales to 16.7M (2²⁴)!"
+            thr_note = f" ({r2b_enc_thr})" if (r2b_enc_thr and r2b_enc_thr == r2b_dec_thr) else ""
+            r2b16_line = f"Peak {r2b_enc:.2f} enc / {r2b_dec:.2f} dec GB/s{thr_note}"
+            tier_note = f" ({r2b_enc_tier})" if r2b_enc_tier else ""
+            tower_bottom_line = f"• Peak {r2b_enc:.2f} GB/s{tier_note}; scales to 16.7M (2²⁴)!"
 
         auto_vs_l2 = 0.0
         auto_vs_l1 = 0.0
@@ -470,8 +531,8 @@ def plot_cheetah_architecture(
                     auto_vs_l1 = max(auto_vs_l1, r["decode_random_goodput_gbs"] / l1["decode_random_goodput_gbs"])
         if auto_vs_l2 > 1.0 and auto_vs_l1 > 1.0:
             arch_callout = (
-                "Key Architectural Design:  Subfield-Collapsed Tower-LCH reduces GF(2¹⁶)/GF(2³²) butterflies into cache-resident GF(2⁸)/GF(2¹⁶) stages,\n"
-                f"combining L2 strided staging, strict-L3 L1-staged NT bursts, and coset FWHT — up to {auto_vs_l2:.1f}× rand dec vs Leo2-GFNI ({auto_vs_l1:.1f}× vs Leo1)."
+                "Key Architectural Design:  Subfield-Collapsed Tower-LCH collapses upper GF(2¹⁶)/GF(2³²) stages into GF(2⁸)/GF(2¹⁶),\n"
+                f"combining PhiLCH32 L2 staging, engine-tuned NT egress, and PhiLCH16 coset FWHT — up to {auto_vs_l2:.1f}× rand dec vs Leo2-GFNI ({auto_vs_l1:.1f}× vs Leo1)."
             )
 
     if full_rows:
@@ -482,22 +543,23 @@ def plot_cheetah_architecture(
         elif r_16m:
             r2b32_line = f"{r_16m['enc_gbs']:.2f} enc / {r_16m['dec_4loss_gbs']:.2f} 4L GB/s at 16.7M"
         if r_16m:
+            tier_note = f" ({r2b_enc_tier})" if r2b_enc_tier else ""
             tower_bottom_line = (
-                f"• Peak {r2b_enc:.2f} GB/s (L3); {r_16m['enc_gbs']:.2f} / {r_16m['dec_4loss_gbs']:.2f} GB/s at 16.7M!"
+                f"• Peak {r2b_enc:.2f} GB/s{tier_note}; {r_16m['enc_gbs']:.2f} / {r_16m['dec_4loss_gbs']:.2f} GB/s at 16.7M!"
                 if rows and r2b_enc > 0
                 else f"• Sustained {r_16m['enc_gbs']:.2f} / {r_16m['dec_4loss_gbs']:.2f} GB/s (enc/4L) at 16.7M!"
             )
 
     # Background title banner
     ax.text(
-        50, 59.6,
+        50, 60.6,
         "Cheetah v2.0.0 Architecture: Pure-(K, R) Wire-Invariant Dispatch (N ≤ 16.7M / 2²⁴) & Subfield-Collapsed Pipelines",
         ha="center", va="center", fontsize=13.2, fontweight="bold", color="#0F172A",
     )
     ax.text(
-        50, 56.9,
-        "Engines: Direct Cauchy · GF(2⁸) LCH · PhiLCH16 · PhiLCH32 + Zero-Overhead Shard-EC  •  ISAs: AVX2+GFNI · AVX2 · SSSE3 · ARM64 NEON (PMULL.P8 + EOR3) · Scalar",
-        ha="center", va="center", fontsize=8.4, color="#475569",
+        50, 57.9,
+        "Engines: Direct Cauchy · GF(2⁸) LCH · PhiLCH16 · PhiLCH32 + 0-Extra-Parity Shard-EC  •  ISAs: AVX2+GFNI · AVX2 · SSSE3 · ARM64 NEON (PMULL.P8, +sha3 EOR3) · Scalar",
+        ha="center", va="center", fontsize=8.2, color="#475569",
     )
 
     def draw_box(x: float, y: float, w: float, h: float, title: str, body: str,
@@ -509,10 +571,10 @@ def plot_cheetah_architecture(
             facecolor=fc, edgecolor=ec, linewidth=1.6, zorder=3,
         )
         ax.add_patch(box)
-        ax.text(x + w / 2, y + h - 1.45, title, ha="center", va="top",
+        ax.text(x + w / 2, y + h - 1.4, title, ha="center", va="top",
                 fontsize=title_size, fontweight="bold", color=title_color, zorder=4)
         ax.text(x + w / 2, y + (h - 2.2) / 2, body, ha="center", va="center",
-                fontsize=body_size, color="#1E293B", linespacing=1.34, zorder=4)
+                fontsize=body_size, color="#1E293B", linespacing=1.32, zorder=4)
 
     def draw_arrow(x0: float, y0: float, x1: float, y1: float, color: str = "#334155") -> None:
         arr = FancyArrowPatch(
@@ -525,79 +587,90 @@ def plot_cheetah_architecture(
     # -------------------------------------------------------------------------
     # Top Band: Pure-(K, R) Wire-Invariant 4-Engine AUTO Spectrum (N = 1..2^24)
     # -------------------------------------------------------------------------
-    ax.text(2.0, 53.5, "1. PURE-(K, R) WIRE-INVARIANT 4-ENGINE AUTO SPECTRUM (ALL ENGINES SUPPORT ENCODE/DECODE/VERIFY/LOCATE/CORRECT & R = 0)",
-            fontsize=9.1, fontweight="bold", color="#0F172A", ha="left", va="center")
+    ax.text(2.0, 54.6, "1. PURE-(K, R) WIRE-INVARIANT 4-ENGINE AUTO SPECTRUM (ALL 4 SUPPORT ENCODE/DECODE/VERIFY/LOCATE/CORRECT; ENCODE/DECODE ACCEPT R = 0)",
+            fontsize=8.7, fontweight="bold", color="#0F172A", ha="left", va="center")
 
     regimes = [
         (2.0, 22.3, "Regime 0: Direct [AUTO]",
-         f"N ≤ 256 (K ≤ 4 or R ≤ 4); N ≤ 64K (R ≤ 2)\nNormalized Cauchy + RAID-5 / RAID-6\n{r0_line}",
+         f"N ≤ 256 (K ≤ 4 or R ≤ 4); N ≤ 64K (1 ≤ R ≤ 2)\nNormalized Cauchy + RAID-5 / RAID-6\n{r0_line}",
          "#EFF6FF", "#2563EB", "#1D4ED8"),
         (25.7, 21.8, "Regime 1: GF(2⁸) LCH [AUTO]",
          f"N ≤ 256  (K ≥ 5 and R ≥ 5)\nNative 1-byte GF(2⁸) Radix-8 + E_d ≤ 12\n{r1_line}",
          "#ECFDF5", "#059669", "#047857"),
         (48.9, 24.4, "Regime 2B: PhiLCH16 [AUTO]",
-         f"257 ≤ N ≤ 65,536 (R ≥ 3) · GF(2¹⁶)\n8× GF(2⁸) Collapse + E_d ≤ 16 + L1 NT\n{r2b16_line}",
+         f"257 ≤ N ≤ 65,536 (R ≥ 3) · GF(2¹⁶)\nTop 8× GF(2⁸) · Coset FWHT · E_d ≤ 16\n{r2b16_line}",
          "#FFFBEB", "#D97706", "#B45309"),
         (74.7, 23.3, "Regime 2B: PhiLCH32 [AUTO]",
-         f"65,537 ≤ N ≤ 16,777,216 (2²⁴) · GF(2³²)\n8+8+8 Collapse + L2 Staging + E_d ≤ 4\n{r2b32_line}",
+         f"65,537 ≤ N ≤ 16,777,216 (2²⁴) · GF(2³²)\n8+8+(m-16) Collapse · L2 Stage · ≤4-Loss\n{r2b32_line}",
          "#FDF2F8", "#DB2777", "#BE185D"),
     ]
     for rx, rw, rtitle, rbody, rfc, rec, rtc in regimes:
-        draw_box(rx, 42.5, rw, 9.6, rtitle, rbody, rfc, rec, title_color=rtc, body_size=7.45, title_size=8.8)
+        draw_box(rx, 43.6, rw, 9.6, rtitle, rbody, rfc, rec, title_color=rtc, body_size=7.4, title_size=8.8)
 
     # -------------------------------------------------------------------------
-    # Middle Band: Subfield-Collapsed Tower-LCH + Zero-Overhead Shard-EC Pipeline
+    # Middle Band: Subfield-Collapsed Tower-LCH + 0-Extra-Parity Shard-EC Pipeline
     # -------------------------------------------------------------------------
-    ax.text(2.0, 39.6, "2. SUBFIELD-COLLAPSED TOWER-LCH & ZERO-OVERHEAD SHARD-EC PIPELINE (64B/128B PLANAR PACKETS UP TO 16.7M SHARDS)",
-            fontsize=9.3, fontweight="bold", color="#0F172A", ha="left", va="center")
+    ax.text(2.0, 40.7, "2. SUBFIELD-COLLAPSED TOWER-LCH PIPELINE & 0-EXTRA-PARITY SHARD-EC ARCHITECTURE (64B/128B PLANAR PACKETS UP TO 16.7M SHARDS)",
+            fontsize=8.9, fontweight="bold", color="#0F172A", ha="left", va="center")
 
     pipe_frame = FancyBboxPatch(
-        (1.6, 16.6), 96.8, 21.8,
+        (1.6, 16.6), 96.8, 22.9,
         boxstyle="round,pad=0.3,rounding_size=1.0",
         facecolor="#F8FAFC", edgecolor="#94A3B8", linewidth=1.2, linestyle="--", zorder=1,
     )
     ax.add_patch(pipe_frame)
 
     draw_box(
-        2.8, 21.8, 16.5, 15.0,
+        2.8, 21.4, 16.5, 14.8,
         "1. Planar Ingress",
         "64B / 128B ALTMAP Layout:\nGF(2¹⁶): [32B lo | 32B hi]\nGF(2³²): [4 × 32B planes]\n\n• Native 0x11B tower basis\n• Zero ingress/egress LUT\n• Pure-(K, R) canonical wire\n• Zero hot-path heap allocs",
-        "#FFFFFF", "#475569", "#0F172A", body_size=7.65, title_size=9.0,
+        "#FFFFFF", "#475569", "#0F172A", body_size=7.55, title_size=8.9,
     )
     draw_box(
-        22.0, 21.8, 16.5, 15.0,
+        22.0, 21.4, 16.5, 14.8,
         "2. Subfield Collapse",
-        "Block-Sum Conservation\nIFFT & Pruned LCH\n\n• 8× GF(2⁸) bottom stages\n• 8× GF(2¹⁶) mid stages\n  (PhiLCH32 8+8+8 tower)\n• Zero-virtual-pad Alg 4/5\n• Block-0 MiniLCH spillover",
-        "#FEF3C7", "#D97706", "#92400E", body_size=7.65, title_size=9.0,
+        "Block-Sum Conservation\nIFFT & Pruned LCH\n\n• Top 8× GF(2⁸) stages\n• Mid 8× GF(2¹⁶) stages\n• Bottom m−16 ≤ 8 GF(2³²)\n• Zero-virtual-pad Alg 4/5\n• Block-0 Cauchy / MiniLCH",
+        "#FEF3C7", "#D97706", "#92400E", body_size=7.55, title_size=8.9,
     )
     draw_box(
-        41.2, 21.8, 16.5, 15.0,
+        41.2, 21.4, 16.5, 14.8,
         "3. Cache & NT Tiling",
-        "L2 Strided Staging +\nL1-Staged 64B NT Bursts\n\n• Multi-stage L2 staging\n  tiles for 4M–16M stripes\n• Strict N·S > L3 NT gate\n  (keeps warm L3 in cache)\n• Lock-free Hybrid2DCCD",
-        "#E0F2FE", "#0284C7", "#0369A1", body_size=7.65, title_size=9.0,
+        "L2 Strided Staging +\nEngine-Tuned NT Egress\n\n• PhiLCH32 L2 staging:\n  slab ≥ max(32M,L3/2), ≥2p\n• L1 64B NT (Reg1 ≥L3,\n  Phi16 >L3); 128B Phi32\n• Lock-free Hybrid2DCCD",
+        "#E0F2FE", "#0284C7", "#0369A1", body_size=7.45, title_size=8.9,
     )
     draw_box(
-        60.4, 21.8, 17.5, 15.0,
-        "4. Locator & Shard-EC",
-        "Coset-Partitioned FWHT &\nAdaptive 4-Tier Solvers\n\n• Tang–Han–Chen FWHT +\n  barycentric fastpaths\n• Adaptive Prefix-BM &\n  Tier 1.75 Prefix-HGCD\n• Unit-const (1+zA)(1+zB)",
-        "#FCE7F3", "#DB2777", "#9D174D", body_size=7.55, title_size=9.0,
+        60.4, 21.4, 17.5, 14.8,
+        "4. Decode & Shard-EC",
+        "On Decode / Locate / Correct\n(Bypassed on Encode)\n\n• PhiLCH16 Coset FWHT &\n  barycentric / dual-Lagrange\n• Prefix-BM (64/256/1024)\n  & Prefix-HGCD (4K×4ᵏ)\n• (1+zA)(1+zB) + y=x² mul",
+        "#FCE7F3", "#DB2777", "#9D174D", body_size=7.4, title_size=8.9,
     )
     draw_box(
-        80.6, 21.8, 16.5, 15.0,
+        80.6, 21.4, 16.5, 14.8,
         "5. Bit-Exact MDS Out",
         "Encode · Decode · Verify\nLocate · Correct (2e+s≤R)\n\n• Exact MDS recovery\n  up to 16.7M (2²⁴) shards\n• 0 extra parity bytes\n• Bit-identical across\n  all 5 CPU ISAs & threads",
-        "#DCFCE7", "#16A34A", "#166534", body_size=7.65, title_size=9.0,
+        "#DCFCE7", "#16A34A", "#166534", body_size=7.55, title_size=8.9,
     )
 
-    draw_arrow(19.5, 29.3, 21.8, 29.3)
-    draw_arrow(38.7, 29.3, 41.0, 29.3)
-    draw_arrow(57.9, 29.3, 60.2, 29.3)
-    draw_arrow(78.1, 29.3, 80.4, 29.3)
+    draw_arrow(19.5, 28.8, 21.8, 28.8)
+    draw_arrow(38.7, 28.8, 41.0, 28.8)
+    draw_arrow(57.9, 28.8, 60.2, 28.8)
+    draw_arrow(78.1, 28.8, 80.4, 28.8)
+
+    # Encode / Verify bypass path above Box 4 so Decode/Shard-EC is not misread as an encode stage
+    bypass_y = 37.55
+    ax.plot([49.45, 49.45, 88.85], [36.5, bypass_y, bypass_y], color="#0284C7", linewidth=1.45, linestyle="-", zorder=5)
+    draw_arrow(88.85, bypass_y, 88.85, 36.55, color="#0284C7")
+    ax.text(
+        69.15, bypass_y + 0.12,
+        "Encode / Verify Direct Egress (bypasses Locator & Shard-EC Solvers)",
+        ha="center", va="bottom", fontsize=7.25, fontweight="bold", color="#0369A1",
+        bbox=dict(facecolor="#F8FAFC", edgecolor="none", pad=0.4), zorder=6,
+    )
 
     ax.text(
         50, 18.7,
         arch_callout,
-        ha="center", va="center", fontsize=8.0, fontweight="bold", color="#831843", linespacing=1.32, zorder=4,
+        ha="center", va="center", fontsize=7.9, fontweight="bold", color="#831843", linespacing=1.32, zorder=4,
     )
 
     # -------------------------------------------------------------------------
@@ -618,20 +691,20 @@ def plot_cheetah_architecture(
     draw_box(
         34.7, 1.8, 30.5, 11.4,
         "Subfield-Collapsed Tower-LCH (PhiLCH16 & 32)",
-        "• PhiLCH16 (≤ 2¹⁶): 8/16 stages collapse to GF(2⁸)\n"
-        "• PhiLCH32 (≤ 2²⁴): 8 GF(2⁸) + 8 GF(2¹⁶) collapsed stages!\n"
-        "• L2 strided staging + L1-staged 64B NT + coset FWHT\n"
+        "• PhiLCH16 (≤ 2¹⁶): top 8/16 stages collapse to GF(2⁸)\n"
+        "• PhiLCH32 (≤ 2²⁴): top 8 GF(2⁸) + mid 8 GF(2¹⁶) collapse!\n"
+        "• PhiLCH32 L2 staging · engine-tuned NT · Phi16 coset FWHT\n"
         f"{tower_bottom_line}",
-        "#FFFBEB", "#D97706", "#92400E", body_size=7.65, title_size=8.8,
+        "#FFFBEB", "#D97706", "#92400E", body_size=7.55, title_size=8.8,
     )
     draw_box(
         67.4, 1.8, 30.6, 11.4,
         "5 Bit-Exact CPU Backends & Shard-EC",
         "• AVX2+GFNI (256-bit VEX, 0 AVX-512) · AVX2 · SSSE3\n"
-        "• ARM64 NEON baseline PMULL.P8 deferred 0x11B + EOR3\n"
-        "• Portable Scalar C++20; 0-B verify WS on Direct & R=1\n"
-        "• Atomic 2e + s ≤ R self-healing across all 4 AUTO engines",
-        "#FDF2F8", "#DB2777", "#9D174D", body_size=7.75, title_size=8.8,
+        "• ARM64 NEON baseline PMULL.P8 (+sha3-guarded EOR3)\n"
+        "• Scalar C++20; 0-B verify WS (R=1 & Direct K ≤ 1024)\n"
+        "• Atomic 2e + s ≤ R self-healing (0 extra parity bytes)",
+        "#FDF2F8", "#DB2777", "#9D174D", body_size=7.65, title_size=8.8,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1058,10 +1131,10 @@ def plot_headline_large_mt_a_enc_dec(rows: List[Dict[str, Any]], out_path: Path)
             return (min(rats), max(rats)) if rats else (0.0, 0.0)
 
         if idx == 0:
-            ch_peak = max((r[metric] for r in sub if r["codec_id"] == "cheetah_auto"), default=0.0)
+            ch_l3_peak = max((r[metric] for r in sub if r["codec_id"] == "cheetah_auto" and r["N"] <= 4096), default=0.0)
             l3_lo, l3_hi = _ratio_band(512, 4096, "leopard2_gfni")
             dr_lo, dr_hi = _ratio_band(16384, 65536, "leopard2_gfni")
-            l3_txt = f"L3 Cache Resident\nUp to {ch_peak:.2f} GB/s"
+            l3_txt = f"L3 Cache Resident\nUp to {ch_l3_peak:.2f} GB/s" if ch_l3_peak > 0 else "L3 Cache Resident"
             if l3_hi > 0:
                 l3_txt += f" ({l3_lo:.1f}×–{l3_hi:.1f}× vs Leo2)"
             dr_txt = (
@@ -1170,7 +1243,26 @@ def plot_headline_large_mt_b_random_dec(rows: List[Dict[str, Any]], out_path: Pa
     ax.set_xlabel("Total Shards N = K + M (log₂ scale)")
 
     box_kw = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="#E2E8F0", linewidth=0.8, pad=3.0)
-    ax.text(490, ymax_top * 0.85, "Cheetah AUTO (Tower-LCH) Beats Leopard\nAcross L3-Resident & Multi-GB DRAM Stripes",
+    rand_lut = {(r["N"], r["codec_id"]): r[metric] for r in sub if r[metric] > 0}
+    rand_rats = []
+    for n in sorted({r["N"] for r in sub}):
+        cv = rand_lut.get((n, "cheetah_auto"), 0.0)
+        lv = rand_lut.get((n, "leopard2_gfni"), 0.0)
+        if cv > 0 and lv > 0:
+            rand_rats.append(cv / lv)
+    if rand_rats and min(rand_rats) > 1.0:
+        rand_box_txt = (
+            f"Cheetah AUTO Leads Leo2-GFNI ({min(rand_rats):.1f}×–{max(rand_rats):.1f}×)\n"
+            "Across L3-Resident & Multi-GB DRAM Stripes"
+        )
+    elif rand_rats:
+        rand_box_txt = (
+            f"Cheetah AUTO vs Leo2-GFNI ({min(rand_rats):.2f}×–{max(rand_rats):.1f}×)\n"
+            "Across L3-Resident & Multi-GB DRAM Stripes"
+        )
+    else:
+        rand_box_txt = "Seeded Uniform Random Erasure Decode\nAcross L3-Resident & Multi-GB DRAM Stripes"
+    ax.text(490, ymax_top * 0.85, rand_box_txt,
             fontsize=9.2, fontweight="bold", color="#92400E", va="top", bbox=box_kw, zorder=10)
 
     # Highlight largest DRAM point (prefer N = 65536, else largest N >= 16384 present)
@@ -1477,27 +1569,35 @@ def plot_headline_large_workloads_b_archival(rows: List[Dict[str, Any]], out_pat
 # =============================================================================
 
 def plot_small_1t(rows: List[Dict[str, Any]], out_path: Path) -> None:
-    # Dynamically compute max speedup vs ISA-L GFNI at N = 64..256 (zero stale hardcoded strings)
-    s_sub = [
+    # Dynamically compute max speedup vs ISA-L GFNI at N = 64..256 and actual 1T decode comparison vs Leopard 2
+    s_all = [
         r for r in rows
         if r["suite"] == "scaling_a" and r["threads_mode"] == "1T" and r["cache_mode"] == "warm"
-        and abs(r["rate"] - 0.75) < 0.03 and 64 <= r["N"] <= 256
+        and abs(r["rate"] - 0.75) < 0.03 and 16 <= r["N"] <= 256
     ]
-    lut = {(r["N"], r["shard_bytes"], r["codec_id"]): r for r in s_sub}
+    lut = {(r["N"], r["shard_bytes"], r["codec_id"]): r for r in s_all}
     isal_max = 0.0
+    dec_pairs: List[Tuple[float, float]] = []
     for (n, sb, cid), r in lut.items():
-        if cid == "cheetah_auto":
+        if cid != "cheetah_auto":
+            continue
+        if n >= 64:
             isg = lut.get((n, sb, "isal_gfni"))
             if isg:
                 if isg["encode_goodput_gbs"] > 0:
                     isal_max = max(isal_max, r["encode_goodput_gbs"] / isg["encode_goodput_gbs"])
                 if isg["decode_goodput_gbs"] > 0:
                     isal_max = max(isal_max, r["decode_goodput_gbs"] / isg["decode_goodput_gbs"])
-    sub_line = (
-        f"Cheetah Competitive on Small-N Encode, Leads Leopard on All 1T Decodes & Beats ISA-L up to {isal_max:.0f}× at N = 64..256"
-        if isal_max >= 2.0
-        else "Cheetah vs Upstream Leopard (v1 & v2) and Intel ISA-L v2.31 (N = 16..256, 1T)"
-    )
+        l2 = lut.get((n, sb, "leopard2_gfni"))
+        if l2 and r["decode_goodput_gbs"] > 0 and l2["decode_goodput_gbs"] > 0:
+            dec_pairs.append((r["decode_goodput_gbs"], l2["decode_goodput_gbs"]))
+    leads_all_l2_dec = bool(dec_pairs) and all(c > l for c, l in dec_pairs)
+    if leads_all_l2_dec and isal_max >= 2.0:
+        sub_line = f"Cheetah Leads Leo2-GFNI on All 1T Decodes & Beats ISA-L up to {isal_max:.0f}× at N = 64..256"
+    elif isal_max >= 2.0:
+        sub_line = f"Cheetah vs Upstream Leopard (v1 & v2) & Beats ISA-L up to {isal_max:.0f}× at N = 64..256"
+    else:
+        sub_line = "Cheetah vs Upstream Leopard (v1 & v2) and Intel ISA-L v2.31 (N = 16..256, 1T)"
     _plot_scaling_1t_regime(
         rows, out_path,
         n_min=16, n_max=256,
@@ -2251,7 +2351,7 @@ def generate_markdown_tables(
                (suite == "packet_fec" and tm == "1T" and ch["N"] in (80, 250)) or \
                (suite == "scaling_a" and sb == 65536 and tm == "1T" and ch["N"] in (16, 256)):
                 small_n_wins.append(desc)
-        elif tm == "1T" and ch["N"] <= 8192 and ref_e > ce * 1.02 and cd >= ref_d * 0.98:
+        elif tm == "1T" and ch["N"] <= 8192 and ref_e > ce * 1.02 and cd > ref_d:
             mid_1t_ratios.append(ref_e / ce)
             mid_1t_ns.append(ch["N"])
             mid_1t_wins.append(
@@ -2279,8 +2379,34 @@ def generate_markdown_tables(
     for item in small_n_wins[:6]:
         lines.append(f"   - {item}")
     if mid_1t_wins:
+        # Check actual sweep facts against CSV before asserting them
+        s4k_pairs = [
+            (all_lut[k], all_lut.get((k[0], k[1], k[2], k[3], "leopard2_gfni")))
+            for k in all_lut
+            if k[4] == "cheetah_auto" and k[0] == "scaling_a" and k[2] == "warm" and k[3] == "1T"
+            and all_lut[k]["shard_bytes"] == 4096 and all_lut[k]["N"] >= 512
+        ]
+        sweeps_4k_1t = bool(s4k_pairs) and all(
+            l2 is not None and c["encode_goodput_gbs"] > l2["encode_goodput_gbs"] and c["decode_goodput_gbs"] > l2["decode_goodput_gbs"]
+            for c, l2 in s4k_pairs
+        )
+        mt64_pairs = [
+            (all_lut[k], all_lut.get((k[0], k[1], k[2], k[3], "leopard2_gfni")))
+            for k in all_lut
+            if k[4] == "cheetah_auto" and k[0] == "scaling_a" and k[2] == "warm" and k[3] == "MT"
+            and all_lut[k]["shard_bytes"] == 65536 and all_lut[k]["N"] >= 512
+        ]
+        wins_mt64_enc = bool(mt64_pairs) and all(
+            l2 is not None and c["encode_goodput_gbs"] > l2["encode_goodput_gbs"]
+            for c, l2 in mt64_pairs
+        )
+        extra_clauses = ["Cheetah wins decode across those cells"]
+        if sweeps_4k_1t:
+            extra_clauses.append("sweeps all `S = 4 KiB` `1T` cells (`N = 512..65,536`)")
+        if wins_mt64_enc:
+            extra_clauses.append("wins all multi-core `S = 64 KiB` encode points across `N = 512..65,536`")
         lines.append(
-            f"2. **Select mid-size `S = 64 KiB` single-core (`1T`) encode cells ({m1_n_band}):** Leopard 2 (`leopard2_gfni`) narrowly edges out Cheetah on `1T` encode by {m1_rng} on those cells while Cheetah wins decode across the same band, sweeps all `S = 4 KiB` `1T` cells (`N = 512..65,536`), wins both `1T` encode & decode for `N = 4,096..65,536`, and wins all multi-core `S = 64 KiB` encode points across `N = 512..65,536`:"
+            f"2. **Select mid-size single-core (`1T`) encode cells ({m1_n_band}):** Leopard 2 (`leopard2_gfni`) narrowly edges out Cheetah on `1T` encode by {m1_rng} on these cells while " + ", and ".join(extra_clauses) + ":"
         )
         for item in mid_1t_wins[:6]:
             lines.append(f"   - {item}")
@@ -2332,7 +2458,11 @@ def generate_markdown_tables(
         lines.append("")
 
         def append_sec_table(title: str, isa_filter: str, thr_filter: int) -> None:
-            sub = [r for r in shard_ec_rows if r["isa"] == isa_filter and r["threads"] == thr_filter]
+            sub = [
+                r for r in shard_ec_rows
+                if r["isa"] == isa_filter and r["threads"] == thr_filter
+                and r["engine"] in ACTIVE_SHARD_EC_ENGINES
+            ]
             if not sub:
                 return
             order: List[str] = []
@@ -2556,12 +2686,25 @@ def run_self_test() -> None:
                         "throughput_gbs": base / 3.0, "ratio_vs_encode": 3.0,
                         "verify_ws_bytes": 4096, "correct_ws_bytes": 65536,
                     })
+        # Verify retired engine rows & legacy parenthetical descriptors are stripped cleanly
+        sec_raw.append({
+            "shape": "100+20_4K", "K": 100, "R": 20, "N": 120, "shard_bytes": 4096,
+            "engine": "RETIRED_ENGINE", "isa": "AVX2_GFNI", "threads": 64, "op": "encode",
+            "e_cnt": 0, "s_cnt": 0, "median_ms": 1.0,
+            "throughput_gbs": 10.0, "ratio_vs_encode": 1.0,
+            "verify_ws_bytes": 0, "correct_ws_bytes": 0,
+        })
         sec_csv = tdir / "mock_shard_ec.csv"
         with sec_csv.open("w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=sec_fields)
             w.writeheader()
             w.writerows(sec_raw)
         sec_rows = load_shard_ec_csv(sec_csv)
+        assert all(r["engine"] != "RETIRED_ENGINE" for r in sec_rows), "load_shard_ec_csv failed to filter retired engine!"
+        assert fmt_binary_units("24672+8224 (2GB LegacyTag)") == "24672+8224 (2 GiB)"
+        assert fmt_binary_units("16448+16448 (2GB 50%)") == "16448+16448 (2 GiB 50%)"
+        assert not _is_auto_direct(1024, 1024, 0) and _is_auto_tower_lch(1024, 1024, 0)
+        assert _is_auto_direct(64, 64, 0) and not _is_auto_tower_lch(64, 64, 0)
 
         # Verify loaders strictly require verified == 1 (reject 0, -1, 2)
         for bad_val in (0, -1, 2):
@@ -2607,6 +2750,7 @@ def run_self_test() -> None:
         md_txt = (tdir / "tables.md").read_text(encoding="utf-8")
         assert "Power-of-2 Full-Range Sweep" in md_txt and "Non-GFNI `AVX2`" in md_txt and "Shard-Level Error Detection" in md_txt
         assert "12+4 (64 KiB)" in md_txt and "0 B / 64.0 KiB" in md_txt and "operation latency divided by encode latency" in md_txt
+        assert "RETIRED_ENGINE" not in md_txt
         # Also verify non-GFNI-only input renders cleanly in plot_shard_ec
         sec_avx2_only = [dict(r, isa="AVX2") for r in sec_rows]
         plot_shard_ec(sec_avx2_only, tdir / "shard_ec_avx2.png")
@@ -2684,7 +2828,12 @@ def main() -> int:
         return 0
 
     if args.arch_only:
-        rows_opt = load_csv_rows(args.csv) if args.csv else None
+        cmp_csv = args.csv
+        if cmp_csv is None:
+            default_cmp = repo_root / "results" / "vs_actual_leopard.csv"
+            if default_cmp.exists():
+                cmp_csv = default_cmp
+        rows_opt = load_csv_rows(cmp_csv) if cmp_csv else None
         plot_cheetah_architecture(args.out_charts / "cheetah_architecture.png", rows=rows_opt, full_rows=full_rows)
         print(f"Wrote {args.out_charts / 'cheetah_architecture.png'}")
         return 0
