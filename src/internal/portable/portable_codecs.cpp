@@ -1553,10 +1553,32 @@ public:
         return 2u * static_cast<size_t>(block_);
     }
 
+    size_t cache_tile_cap(uint32_t nt) const noexcept {
+        const size_t rows = slab_rows();
+        const size_t base = static_cast<size_t>(cfg_.chunk_bytes);
+        if (rows == 0u) return base;
+        const size_t active_rows = std::max<size_t>(size_t{1u}, rows >> 1u);
+        const size_t l2_cap = ((512u * 1024u) / active_rows) & ~size_t{63u};
+        size_t cache_tile = base;
+        if (nt <= 1u) {
+            if (l2_cap >= 256u) {
+                cache_tile = l2_cap;
+            } else {
+                const size_t l3_cap = ((8u * 1024u * 1024u) / active_rows) & ~size_t{63u};
+                cache_tile = std::max<size_t>(size_t{256u}, l3_cap);
+            }
+        } else {
+            const size_t mt_target = (active_rows <= 1024u) ? (512u * 1024u) : (1024u * 1024u);
+            cache_tile = std::max<size_t>(size_t{64u}, (mt_target / active_rows) & ~size_t{63u});
+        }
+        return std::min<size_t>(base, std::max<size_t>(size_t{64u}, cache_tile));
+    }
+
     size_t workspace_bytes(size_t shard_bytes) const noexcept override {
         if (M_ == 0u || shard_bytes == 0u) return 0u;
-        const size_t tile = std::min<size_t>(shard_bytes, cfg_.chunk_bytes);
-        const size_t slabs = std::max<size_t>(1u, cfg_.num_threads);
+        const uint32_t plan_nt = std::max<uint32_t>(1u, cfg_.num_threads);
+        const size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap(plan_nt));
+        const size_t slabs = static_cast<size_t>(plan_nt);
         size_t raw_slab = 0u, aligned_slab = 0u, slabs_bytes = 0u, total = 0u;
         if (!checked_mul_sz(slab_rows(), tile, raw_slab) ||
             !checked_align64_sz(raw_slab, aligned_slab) ||
@@ -2096,6 +2118,26 @@ private:
             fft_rec_sub(slab, q - 1u, shift, row_stride, len, out_lim);
             return;
         }
+        if (q >= 2u) {
+            const uint32_t quarter = sz >> 2;
+            const uint32_t st_lo = q - 2u;
+            const uint8_t tw01 = stage_tw_[st_lo][shift >> (q - 1u)];
+            const uint8_t tw23 = stage_tw_[st_lo][(shift + half) >> (q - 1u)];
+            kt_->gf8_r4_fwd_batch(slab, quarter, row_stride, len, tw, tw01, tw23);
+            if (q > 2u) {
+                fft_rec_sub(slab, q - 2u, shift, row_stride, len, quarter);
+                fft_rec_sub(slab + static_cast<size_t>(quarter) * row_stride, q - 2u,
+                            shift + quarter, row_stride, len, quarter);
+                const uint32_t rem_hi = out_lim - half;
+                fft_rec_sub(slab + static_cast<size_t>(half) * row_stride, q - 2u,
+                            shift + half, row_stride, len, std::min(quarter, rem_hi));
+                if (rem_hi > quarter) {
+                    fft_rec_sub(slab + static_cast<size_t>(half + quarter) * row_stride, q - 2u,
+                                shift + half + quarter, row_stride, len, rem_hi - quarter);
+                }
+            }
+            return;
+        }
         for (uint32_t i = 0; i < half; ++i) {
             kt_->gf8_r2_fwd(slab + static_cast<size_t>(i) * row_stride,
                             slab + static_cast<size_t>(half + i) * row_stride, len, tw);
@@ -2119,6 +2161,25 @@ private:
                                         slab + static_cast<size_t>(half + i) * row_stride, len, tw);
             }
             return;
+        }
+        if (q >= 2u) {
+            const uint32_t quarter = sz >> 2;
+            if (in_lim > half + quarter) {
+                if (q > 2u) {
+                    ifft_rec_sub(slab, q - 2u, shift, row_stride, len, quarter);
+                    ifft_rec_sub(slab + static_cast<size_t>(quarter) * row_stride, q - 2u,
+                                 shift + quarter, row_stride, len, quarter);
+                    ifft_rec_sub(slab + static_cast<size_t>(half) * row_stride, q - 2u,
+                                 shift + half, row_stride, len, quarter);
+                    ifft_rec_sub(slab + static_cast<size_t>(half + quarter) * row_stride, q - 2u,
+                                 shift + half + quarter, row_stride, len, in_lim - half - quarter);
+                }
+                const uint32_t st_lo = q - 2u;
+                const uint8_t tw01 = stage_tw_[st_lo][shift >> (q - 1u)];
+                const uint8_t tw23 = stage_tw_[st_lo][(shift + half) >> (q - 1u)];
+                kt_->gf8_r4_inv_batch(slab, quarter, row_stride, len, tw, tw01, tw23);
+                return;
+            }
         }
         ifft_rec_sub(slab, q - 1u, shift, row_stride, len, half);
         ifft_rec_sub(slab + static_cast<size_t>(half) * row_stride, q - 1u, shift + half,
@@ -2175,10 +2236,28 @@ private:
         uint8_t* slab_base = ws.data() + meta;
         const size_t avail = ws.capacity_bytes() - meta;
         uint32_t nt = (pool && pool->num_threads() > 1u) ? pool->num_threads() : 1u;
-        if (min_sb == 0u || (avail / min_sb) < static_cast<size_t>(nt)) nt = 1u;
+        const size_t max_nt_fit = (min_sb > 0u) ? (avail / min_sb) : size_t{1u};
+        if (max_nt_fit < static_cast<size_t>(nt)) {
+            nt = static_cast<uint32_t>(std::max<size_t>(size_t{1u}, max_nt_fit));
+        }
         const size_t max_slab_per_t = avail / static_cast<size_t>(nt);
         const size_t max_tile_budget = (rows > 0u) ? ((max_slab_per_t / rows) & ~size_t{63u}) : size_t{64u};
-        size_t tile = std::min<size_t>(shard_bytes, static_cast<size_t>(cfg_.chunk_bytes));
+        size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap(nt));
+        if (nt > 1u && shard_bytes >= 128u) {
+            size_t total_work = 0u;
+            size_t desired_tiles = static_cast<size_t>(nt);
+            if (checked_mul_sz(static_cast<size_t>(N_), shard_bytes, total_work)) {
+                constexpr size_t kMinWorkPerThread = 64u * 1024u;
+                desired_tiles = std::min<size_t>(
+                    static_cast<size_t>(nt),
+                    std::max<size_t>(size_t{1u}, total_work / kMinWorkPerThread));
+            }
+            if (desired_tiles > 1u) {
+                const size_t par_tile = std::max<size_t>(
+                    size_t{64u}, (shard_bytes / desired_tiles) & ~size_t{63u});
+                if (tile > par_tile) tile = par_tile;
+            }
+        }
         if (tile > max_tile_budget) tile = std::max<size_t>(size_t{64u}, max_tile_budget);
         size_t raw_sb = 0u, sb = 0u;
         if (!checked_mul_sz(rows, tile, raw_sb) || !checked_align64_sz(raw_sb, sb) ||
@@ -2194,9 +2273,9 @@ private:
             }
             return CodecStatus::Ok;
         }
-        pool->dispatch_shard_chunk_parallel(num_tiles, [&](const ThreadContext& ctx, size_t tb, size_t te) {
+        pool->dispatch_subset_chunks(num_tiles, nt, [&](uint32_t rank, size_t tb, size_t te) {
             if (tb >= te) return;
-            uint8_t* slab = slab_base + static_cast<size_t>(ctx.global_tid) * sb;
+            uint8_t* slab = slab_base + static_cast<size_t>(rank) * sb;
             for (size_t t = tb; t < te; ++t) {
                 const size_t off = t * tile;
                 fn(slab, off, std::min(tile, shard_bytes - off));
@@ -3096,10 +3175,32 @@ public:
         return 2u * static_cast<size_t>(block_);
     }
 
+    size_t cache_tile_cap(uint32_t nt) const noexcept {
+        const size_t rows = slab_rows();
+        const size_t base = static_cast<size_t>(cfg_.chunk_bytes);
+        if (rows == 0u) return base;
+        const size_t active_rows = std::max<size_t>(size_t{1u}, rows >> 1u);
+        const size_t l2_cap = ((512u * 1024u) / active_rows) & ~size_t{63u};
+        size_t cache_tile = base;
+        if (nt <= 1u) {
+            if (l2_cap >= 256u) {
+                cache_tile = l2_cap;
+            } else {
+                const size_t l3_cap = ((8u * 1024u * 1024u) / active_rows) & ~size_t{63u};
+                cache_tile = std::max<size_t>(size_t{256u}, l3_cap);
+            }
+        } else {
+            const size_t mt_target = (active_rows <= 1024u) ? (512u * 1024u) : (1024u * 1024u);
+            cache_tile = std::max<size_t>(size_t{64u}, (mt_target / active_rows) & ~size_t{63u});
+        }
+        return std::min<size_t>(base, std::max<size_t>(size_t{64u}, cache_tile));
+    }
+
     size_t workspace_bytes(size_t shard_bytes) const noexcept override {
         if (M_ == 0u || shard_bytes == 0u) return 0u;
-        const size_t tile = std::min<size_t>(shard_bytes, cfg_.chunk_bytes);
-        const size_t slabs = std::max<size_t>(1u, cfg_.num_threads);
+        const uint32_t plan_nt = std::max<uint32_t>(1u, cfg_.num_threads);
+        const size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap(plan_nt));
+        const size_t slabs = static_cast<size_t>(plan_nt);
         size_t raw_slab = 0u, aligned_slab = 0u, slabs_bytes = 0u, total = 0u;
         if (!checked_mul_sz(slab_rows(), tile, raw_slab) ||
             !checked_align64_sz(raw_slab, aligned_slab) ||
@@ -3655,6 +3756,29 @@ private:
             fft_rec_sub(slab, q - 1u, shift, row_stride, len, out_lim);
             return;
         }
+        // For odd q > 8 (e.g. q = 15 in 43690+21846), peel one cheap subfield radix-2 stage
+        // at the top so the subfield stages (st >= 8) and general stages (st <= 7) pair cleanly
+        // into pure subfield R4 and pure general R4 without crossing the st=8 / st=7 boundary!
+        if (q >= 2u && ((q & 1u) == 0u || q <= 8u)) {
+            const uint32_t quarter = sz >> 2;
+            const uint32_t st_lo = q - 2u;
+            const TowerTwiddle& tw01 = stage_tw_[st_lo][shift >> (q - 1u)];
+            const TowerTwiddle& tw23 = stage_tw_[st_lo][(shift + half) >> (q - 1u)];
+            kt_->tower_r4_fwd_planar_batch(slab, quarter, row_stride, len, tw, tw01, tw23);
+            if (q > 2u) {
+                fft_rec_sub(slab, q - 2u, shift, row_stride, len, quarter);
+                fft_rec_sub(slab + static_cast<size_t>(quarter) * row_stride, q - 2u,
+                            shift + quarter, row_stride, len, quarter);
+                const uint32_t rem_hi = out_lim - half;
+                fft_rec_sub(slab + static_cast<size_t>(half) * row_stride, q - 2u,
+                            shift + half, row_stride, len, std::min(quarter, rem_hi));
+                if (rem_hi > quarter) {
+                    fft_rec_sub(slab + static_cast<size_t>(half + quarter) * row_stride, q - 2u,
+                                shift + half + quarter, row_stride, len, rem_hi - quarter);
+                }
+            }
+            return;
+        }
         for (uint32_t i = 0; i < half; ++i) {
             kt_->tower_r2_fwd_planar(slab + static_cast<size_t>(i) * row_stride,
                                      slab + static_cast<size_t>(half + i) * row_stride, tw, len);
@@ -3678,6 +3802,25 @@ private:
                                                  slab + static_cast<size_t>(half + i) * row_stride, tw, len);
             }
             return;
+        }
+        if (q >= 2u && ((q & 1u) == 0u || q <= 8u)) {
+            const uint32_t quarter = sz >> 2;
+            if (in_lim > half + quarter) {
+                if (q > 2u) {
+                    ifft_rec_sub(slab, q - 2u, shift, row_stride, len, quarter);
+                    ifft_rec_sub(slab + static_cast<size_t>(quarter) * row_stride, q - 2u,
+                                 shift + quarter, row_stride, len, quarter);
+                    ifft_rec_sub(slab + static_cast<size_t>(half) * row_stride, q - 2u,
+                                 shift + half, row_stride, len, quarter);
+                    ifft_rec_sub(slab + static_cast<size_t>(half + quarter) * row_stride, q - 2u,
+                                 shift + half + quarter, row_stride, len, in_lim - half - quarter);
+                }
+                const uint32_t st_lo = q - 2u;
+                const TowerTwiddle& tw01 = stage_tw_[st_lo][shift >> (q - 1u)];
+                const TowerTwiddle& tw23 = stage_tw_[st_lo][(shift + half) >> (q - 1u)];
+                kt_->tower_r4_inv_planar_batch(slab, quarter, row_stride, len, tw, tw01, tw23);
+                return;
+            }
         }
         ifft_rec_sub(slab, q - 1u, shift, row_stride, len, half);
         ifft_rec_sub(slab + static_cast<size_t>(half) * row_stride, q - 1u, shift + half,
@@ -3734,10 +3877,28 @@ private:
         uint8_t* slab_base = ws.data() + meta;
         const size_t avail = ws.capacity_bytes() - meta;
         uint32_t nt = (pool && pool->num_threads() > 1u) ? pool->num_threads() : 1u;
-        if (min_sb == 0u || (avail / min_sb) < static_cast<size_t>(nt)) nt = 1u;
+        const size_t max_nt_fit = (min_sb > 0u) ? (avail / min_sb) : size_t{1u};
+        if (max_nt_fit < static_cast<size_t>(nt)) {
+            nt = static_cast<uint32_t>(std::max<size_t>(size_t{1u}, max_nt_fit));
+        }
         const size_t max_slab_per_t = avail / static_cast<size_t>(nt);
         const size_t max_tile_budget = (rows > 0u) ? ((max_slab_per_t / rows) & ~size_t{63u}) : size_t{64u};
-        size_t tile = std::min<size_t>(shard_bytes, static_cast<size_t>(cfg_.chunk_bytes));
+        size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap(nt));
+        if (nt > 1u && shard_bytes >= 128u) {
+            size_t total_work = 0u;
+            size_t desired_tiles = static_cast<size_t>(nt);
+            if (checked_mul_sz(static_cast<size_t>(N_), shard_bytes, total_work)) {
+                constexpr size_t kMinWorkPerThread = 64u * 1024u;
+                desired_tiles = std::min<size_t>(
+                    static_cast<size_t>(nt),
+                    std::max<size_t>(size_t{1u}, total_work / kMinWorkPerThread));
+            }
+            if (desired_tiles > 1u) {
+                const size_t par_tile = std::max<size_t>(
+                    size_t{64u}, (shard_bytes / desired_tiles) & ~size_t{63u});
+                if (tile > par_tile) tile = par_tile;
+            }
+        }
         if (tile > max_tile_budget) tile = std::max<size_t>(size_t{64u}, max_tile_budget);
         size_t raw_sb = 0u, sb = 0u;
         if (!checked_mul_sz(rows, tile, raw_sb) || !checked_align64_sz(raw_sb, sb) ||
@@ -3753,9 +3914,9 @@ private:
             }
             return CodecStatus::Ok;
         }
-        pool->dispatch_shard_chunk_parallel(num_tiles, [&](const ThreadContext& ctx, size_t tb, size_t te) {
+        pool->dispatch_subset_chunks(num_tiles, nt, [&](uint32_t rank, size_t tb, size_t te) {
             if (tb >= te) return;
-            uint8_t* slab = slab_base + static_cast<size_t>(ctx.global_tid) * sb;
+            uint8_t* slab = slab_base + static_cast<size_t>(rank) * sb;
             for (size_t t = tb; t < te; ++t) {
                 const size_t off = t * tile;
                 fn(slab, off, std::min(tile, shard_bytes - off));

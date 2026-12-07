@@ -93,6 +93,12 @@ inline TowerTwiddle pk_make_twiddle(uint16_t w, uint8_t alpha) noexcept {
     return TowerTwiddle{k0, k1, k2, kind};
 }
 
+inline bool pk_twiddle_is_subfield(const TowerTwiddle& tw) noexcept {
+    return tw.kind == TwiddleKind::Zero ||
+           tw.kind == TwiddleKind::One ||
+           tw.kind == TwiddleKind::Subfield;
+}
+
 inline uint32_t pk_min_u32(uint32_t a, uint32_t b) noexcept { return (a < b) ? a : b; }
 inline size_t pk_min_sz(size_t a, size_t b) noexcept { return (a < b) ? a : b; }
 inline uint32_t pk_ctz_u32(uint32_t x) noexcept {
@@ -219,8 +225,7 @@ struct PortableKernelImpl {
             Ops::gf8_r2_fwd(x, y, bytes, tw.k0);
             return;
         }
-        tower_scale_xor_planar(x, y, tw, bytes);
-        Ops::xor_buf(y, x, bytes);
+        Ops::tower_r2_fwd_planar_general(x, y, tw.k0, tw.k1, tw.k2, bytes);
     }
 
     static void tower_r2_inv_planar(uint8_t* __restrict x, uint8_t* __restrict y,
@@ -237,8 +242,283 @@ struct PortableKernelImpl {
             Ops::gf8_r2_inv(x, y, bytes, tw.k0);
             return;
         }
-        Ops::xor_buf(y, x, bytes);
-        tower_scale_xor_planar(x, y, tw, bytes);
+        Ops::tower_r2_inv_planar_general(x, y, tw.k0, tw.k1, tw.k2, bytes);
+    }
+
+    static void tower_r2_fwd_2pair_planar(uint8_t* __restrict x0, uint8_t* __restrict y0,
+                                          uint8_t* __restrict x1, uint8_t* __restrict y1,
+                                          const TowerTwiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == TwiddleKind::Zero) {
+            Ops::xor_buf(y0, x0, bytes);
+            Ops::xor_buf(y1, x1, bytes);
+            return;
+        }
+        if (tw.kind == TwiddleKind::One) {
+            Ops::gf8_r2_fwd(x0, y0, bytes, 1u);
+            Ops::gf8_r2_fwd(x1, y1, bytes, 1u);
+            return;
+        }
+        if (tw.kind == TwiddleKind::Subfield) {
+            Ops::gf8_r2_fwd(x0, y0, bytes, tw.k0);
+            Ops::gf8_r2_fwd(x1, y1, bytes, tw.k0);
+            return;
+        }
+        Ops::tower_r2_fwd_2pair_planar_general(x0, y0, x1, y1, tw.k0, tw.k1, tw.k2, bytes);
+    }
+
+    static void tower_r2_inv_2pair_planar(uint8_t* __restrict x0, uint8_t* __restrict y0,
+                                          uint8_t* __restrict x1, uint8_t* __restrict y1,
+                                          const TowerTwiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == TwiddleKind::Zero) {
+            Ops::xor_buf(y0, x0, bytes);
+            Ops::xor_buf(y1, x1, bytes);
+            return;
+        }
+        if (tw.kind == TwiddleKind::One) {
+            Ops::gf8_r2_inv(x0, y0, bytes, 1u);
+            Ops::gf8_r2_inv(x1, y1, bytes, 1u);
+            return;
+        }
+        if (tw.kind == TwiddleKind::Subfield) {
+            Ops::gf8_r2_inv(x0, y0, bytes, tw.k0);
+            Ops::gf8_r2_inv(x1, y1, bytes, tw.k0);
+            return;
+        }
+        Ops::tower_r2_inv_2pair_planar_general(x0, y0, x1, y1, tw.k0, tw.k1, tw.k2, bytes);
+    }
+
+    static void tower_r4_fwd_planar(uint8_t* __restrict p0, uint8_t* __restrict p1,
+                                    uint8_t* __restrict p2, uint8_t* __restrict p3,
+                                    const TowerTwiddle& tw02,
+                                    const TowerTwiddle& tw01,
+                                    const TowerTwiddle& tw23,
+                                    size_t bytes) noexcept {
+        if (pk_twiddle_is_subfield(tw02) &&
+            pk_twiddle_is_subfield(tw01) &&
+            pk_twiddle_is_subfield(tw23)) {
+            Ops::gf8_r4_fwd(p0, p1, p2, p3, bytes, tw02.k0, tw01.k0, tw23.k0);
+            return;
+        }
+        constexpr size_t kStrip = 512u;
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = pk_min_sz(kStrip, bytes - off);
+            tower_r2_fwd_2pair_planar(p0 + off, p2 + off, p1 + off, p3 + off, tw02, chunk);
+            tower_r2_fwd_planar(p0 + off, p1 + off, tw01, chunk);
+            tower_r2_fwd_planar(p2 + off, p3 + off, tw23, chunk);
+        }
+    }
+
+    static void tower_r4_inv_planar(uint8_t* __restrict p0, uint8_t* __restrict p1,
+                                    uint8_t* __restrict p2, uint8_t* __restrict p3,
+                                    const TowerTwiddle& tw02,
+                                    const TowerTwiddle& tw01,
+                                    const TowerTwiddle& tw23,
+                                    size_t bytes) noexcept {
+        if (pk_twiddle_is_subfield(tw02) &&
+            pk_twiddle_is_subfield(tw01) &&
+            pk_twiddle_is_subfield(tw23)) {
+            Ops::gf8_r4_inv(p0, p1, p2, p3, bytes, tw02.k0, tw01.k0, tw23.k0);
+            return;
+        }
+        constexpr size_t kStrip = 512u;
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = pk_min_sz(kStrip, bytes - off);
+            tower_r2_inv_planar(p0 + off, p1 + off, tw01, chunk);
+            tower_r2_inv_planar(p2 + off, p3 + off, tw23, chunk);
+            tower_r2_inv_2pair_planar(p0 + off, p2 + off, p1 + off, p3 + off, tw02, chunk);
+        }
+    }
+
+    static void tower_r2_fwd_planar_batch(uint8_t* base, uint32_t count,
+                                          size_t row_stride, size_t pair_step,
+                                          const TowerTwiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == TwiddleKind::Zero) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x = base + static_cast<size_t>(r) * row_stride;
+                Ops::xor_buf(x + pair_step, x, bytes);
+            }
+            return;
+        }
+        if (tw.kind == TwiddleKind::One) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x = base + static_cast<size_t>(r) * row_stride;
+                Ops::gf8_r2_fwd(x, x + pair_step, bytes, 1u);
+            }
+            return;
+        }
+        if (tw.kind == TwiddleKind::Subfield) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x = base + static_cast<size_t>(r) * row_stride;
+                Ops::gf8_r2_fwd(x, x + pair_step, bytes, tw.k0);
+            }
+            return;
+        }
+        Ops::tower_r2_fwd_planar_general_batch(
+            base, count, row_stride, pair_step, tw.k0, tw.k1, tw.k2, bytes);
+    }
+
+    static void tower_r2_inv_planar_batch(uint8_t* base, uint32_t count,
+                                          size_t row_stride, size_t pair_step,
+                                          const TowerTwiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == TwiddleKind::Zero) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x = base + static_cast<size_t>(r) * row_stride;
+                Ops::xor_buf(x + pair_step, x, bytes);
+            }
+            return;
+        }
+        if (tw.kind == TwiddleKind::One) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x = base + static_cast<size_t>(r) * row_stride;
+                Ops::gf8_r2_inv(x, x + pair_step, bytes, 1u);
+            }
+            return;
+        }
+        if (tw.kind == TwiddleKind::Subfield) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x = base + static_cast<size_t>(r) * row_stride;
+                Ops::gf8_r2_inv(x, x + pair_step, bytes, tw.k0);
+            }
+            return;
+        }
+        Ops::tower_r2_inv_planar_general_batch(
+            base, count, row_stride, pair_step, tw.k0, tw.k1, tw.k2, bytes);
+    }
+
+    static void tower_r2_fwd_2batch_planar(uint8_t* base0, uint8_t* base1, uint32_t count,
+                                           size_t row_stride, size_t pair_step,
+                                           const TowerTwiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == TwiddleKind::Zero) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x0 = base0 + static_cast<size_t>(r) * row_stride;
+                uint8_t* x1 = base1 + static_cast<size_t>(r) * row_stride;
+                Ops::xor_buf(x0 + pair_step, x0, bytes);
+                Ops::xor_buf(x1 + pair_step, x1, bytes);
+            }
+            return;
+        }
+        if (tw.kind == TwiddleKind::One) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x0 = base0 + static_cast<size_t>(r) * row_stride;
+                uint8_t* x1 = base1 + static_cast<size_t>(r) * row_stride;
+                Ops::gf8_r2_fwd(x0, x0 + pair_step, bytes, 1u);
+                Ops::gf8_r2_fwd(x1, x1 + pair_step, bytes, 1u);
+            }
+            return;
+        }
+        if (tw.kind == TwiddleKind::Subfield) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x0 = base0 + static_cast<size_t>(r) * row_stride;
+                uint8_t* x1 = base1 + static_cast<size_t>(r) * row_stride;
+                Ops::gf8_r2_fwd(x0, x0 + pair_step, bytes, tw.k0);
+                Ops::gf8_r2_fwd(x1, x1 + pair_step, bytes, tw.k0);
+            }
+            return;
+        }
+        Ops::tower_r2_fwd_2batch_planar_general(
+            base0, base1, count, row_stride, pair_step, tw.k0, tw.k1, tw.k2, bytes);
+    }
+
+    static void tower_r2_inv_2batch_planar(uint8_t* base0, uint8_t* base1, uint32_t count,
+                                           size_t row_stride, size_t pair_step,
+                                           const TowerTwiddle& tw, size_t bytes) noexcept {
+        if (tw.kind == TwiddleKind::Zero) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x0 = base0 + static_cast<size_t>(r) * row_stride;
+                uint8_t* x1 = base1 + static_cast<size_t>(r) * row_stride;
+                Ops::xor_buf(x0 + pair_step, x0, bytes);
+                Ops::xor_buf(x1 + pair_step, x1, bytes);
+            }
+            return;
+        }
+        if (tw.kind == TwiddleKind::One) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x0 = base0 + static_cast<size_t>(r) * row_stride;
+                uint8_t* x1 = base1 + static_cast<size_t>(r) * row_stride;
+                Ops::gf8_r2_inv(x0, x0 + pair_step, bytes, 1u);
+                Ops::gf8_r2_inv(x1, x1 + pair_step, bytes, 1u);
+            }
+            return;
+        }
+        if (tw.kind == TwiddleKind::Subfield) {
+            for (uint32_t r = 0u; r < count; ++r) {
+                uint8_t* x0 = base0 + static_cast<size_t>(r) * row_stride;
+                uint8_t* x1 = base1 + static_cast<size_t>(r) * row_stride;
+                Ops::gf8_r2_inv(x0, x0 + pair_step, bytes, tw.k0);
+                Ops::gf8_r2_inv(x1, x1 + pair_step, bytes, tw.k0);
+            }
+            return;
+        }
+        Ops::tower_r2_inv_2batch_planar_general(
+            base0, base1, count, row_stride, pair_step, tw.k0, tw.k1, tw.k2, bytes);
+    }
+
+    static void tower_r4_fwd_planar_batch(uint8_t* base, uint32_t quarter,
+                                          size_t row_stride, size_t bytes,
+                                          const TowerTwiddle& tw02,
+                                          const TowerTwiddle& tw01,
+                                          const TowerTwiddle& tw23) noexcept {
+        if (quarter == 0u || bytes == 0u) return;
+        if (pk_twiddle_is_subfield(tw02) &&
+            pk_twiddle_is_subfield(tw01) &&
+            pk_twiddle_is_subfield(tw23)) {
+            Ops::gf8_r4_fwd_batch(base, quarter, row_stride, bytes, tw02.k0, tw01.k0, tw23.k0);
+            return;
+        }
+        constexpr size_t kStrip = 512u;
+        const size_t strip_cap = pk_min_sz(kStrip, bytes);
+        const uint32_t b_rows = (strip_cap <= 4096u)
+                                    ? static_cast<uint32_t>(4096u / strip_cap)
+                                    : 1u;
+        const size_t q_step = static_cast<size_t>(quarter) * row_stride;
+        const size_t h_step = q_step << 1u;
+        for (uint32_t i0 = 0u; i0 < quarter; i0 += b_rows) {
+            const uint32_t cnt = pk_min_u32(b_rows, quarter - i0);
+            uint8_t* row_base = base + static_cast<size_t>(i0) * row_stride;
+            for (size_t off = 0u; off < bytes; off += kStrip) {
+                const size_t chunk = pk_min_sz(kStrip, bytes - off);
+                uint8_t* p0 = row_base + off;
+                uint8_t* p1 = p0 + q_step;
+                uint8_t* p2 = p0 + h_step;
+                tower_r2_fwd_2batch_planar(p0, p1, cnt, row_stride, h_step, tw02, chunk);
+                tower_r2_fwd_planar_batch(p0, cnt, row_stride, q_step, tw01, chunk);
+                tower_r2_fwd_planar_batch(p2, cnt, row_stride, q_step, tw23, chunk);
+            }
+        }
+    }
+
+    static void tower_r4_inv_planar_batch(uint8_t* base, uint32_t quarter,
+                                          size_t row_stride, size_t bytes,
+                                          const TowerTwiddle& tw02,
+                                          const TowerTwiddle& tw01,
+                                          const TowerTwiddle& tw23) noexcept {
+        if (quarter == 0u || bytes == 0u) return;
+        if (pk_twiddle_is_subfield(tw02) &&
+            pk_twiddle_is_subfield(tw01) &&
+            pk_twiddle_is_subfield(tw23)) {
+            Ops::gf8_r4_inv_batch(base, quarter, row_stride, bytes, tw02.k0, tw01.k0, tw23.k0);
+            return;
+        }
+        constexpr size_t kStrip = 512u;
+        const size_t strip_cap = pk_min_sz(kStrip, bytes);
+        const uint32_t b_rows = (strip_cap <= 4096u)
+                                    ? static_cast<uint32_t>(4096u / strip_cap)
+                                    : 1u;
+        const size_t q_step = static_cast<size_t>(quarter) * row_stride;
+        const size_t h_step = q_step << 1u;
+        for (uint32_t i0 = 0u; i0 < quarter; i0 += b_rows) {
+            const uint32_t cnt = pk_min_u32(b_rows, quarter - i0);
+            uint8_t* row_base = base + static_cast<size_t>(i0) * row_stride;
+            for (size_t off = 0u; off < bytes; off += kStrip) {
+                const size_t chunk = pk_min_sz(kStrip, bytes - off);
+                uint8_t* p0 = row_base + off;
+                uint8_t* p1 = p0 + q_step;
+                uint8_t* p2 = p0 + h_step;
+                tower_r2_inv_planar_batch(p0, cnt, row_stride, q_step, tw01, chunk);
+                tower_r2_inv_planar_batch(p2, cnt, row_stride, q_step, tw23, chunk);
+                tower_r2_inv_2batch_planar(p0, p1, cnt, row_stride, h_step, tw02, chunk);
+            }
+        }
     }
 
     static void tower_r2_inv_zero_hi_planar(uint8_t* __restrict x, uint8_t* __restrict y,
@@ -280,10 +560,7 @@ struct PortableKernelImpl {
         uint8_t* p1 = base + stride;
         uint8_t* p2 = base + 2u * stride;
         uint8_t* p3 = base + 3u * stride;
-        Ops::gf8_r2_fwd(p0, p2, nbytes, w_hi);
-        Ops::gf8_r2_fwd(p1, p3, nbytes, w_hi);
-        Ops::gf8_r2_fwd(p0, p1, nbytes, w0);
-        Ops::gf8_r2_fwd(p2, p3, nbytes, w1);
+        Ops::gf8_r4_fwd(p0, p1, p2, p3, nbytes, w_hi, w0, w1);
     }
 
     static void r2a_gf8_r4_cantor_inv(uint8_t* base, size_t stride, size_t nbytes,
@@ -292,10 +569,7 @@ struct PortableKernelImpl {
         uint8_t* p1 = base + stride;
         uint8_t* p2 = base + 2u * stride;
         uint8_t* p3 = base + 3u * stride;
-        Ops::gf8_r2_inv(p0, p1, nbytes, w0);
-        Ops::gf8_r2_inv(p2, p3, nbytes, w1);
-        Ops::gf8_r2_inv(p0, p2, nbytes, w_hi);
-        Ops::gf8_r2_inv(p1, p3, nbytes, w_hi);
+        Ops::gf8_r4_inv(p0, p1, p2, p3, nbytes, w_hi, w0, w1);
     }
 
     static void r2a_apply_s_mu0(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
@@ -398,22 +672,32 @@ struct PortableKernelImpl {
     static void r2a_gf8_lch_fft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride,
                                     size_t nbytes, uint32_t shift, int log_size,
                                     uint32_t input_limit, uint32_t output_limit) noexcept {
-        if (log_size <= 0) return;
+        if (log_size <= 0 || log_size > 8) return;
         const uint32_t size = 1u << log_size;
         if (output_limit == 0u || output_limit > size) output_limit = size;
         if (input_limit == 0u || input_limit > size) input_limit = size;
 
         if (input_limit >= size && output_limit >= size) {
-            for (int stage = log_size - 1; stage >= 0; --stage) {
-                const uint32_t half = 1u << stage;
-                const uint32_t step = half << 1;
+            int stage = log_size - 1;
+            while (stage >= 1) {
+                const uint32_t quarter = 1u << (stage - 1);
+                const uint32_t step = quarter << 2;
                 for (uint32_t blk = 0; blk < size; blk += step) {
-                    const uint8_t tw = ctx.tw[stage][(shift + blk) >> (stage + 1)];
-                    for (uint32_t i = 0; i < half; ++i) {
-                        Ops::gf8_r2_fwd(slab + static_cast<size_t>(blk + i) * stride,
-                                        slab + static_cast<size_t>(blk + half + i) * stride,
-                                        nbytes, tw);
-                    }
+                    const uint8_t tw02 = ctx.tw[stage][(shift + blk) >> (stage + 1)];
+                    const uint8_t tw01 = ctx.tw[stage - 1][(shift + blk) >> stage];
+                    const uint8_t tw23 = ctx.tw[stage - 1][(shift + blk + 2u * quarter) >> stage];
+                    Ops::gf8_r4_fwd_batch(
+                        slab + static_cast<size_t>(blk) * stride,
+                        quarter, stride, nbytes, tw02, tw01, tw23);
+                }
+                stage -= 2;
+            }
+            if (stage == 0) {
+                for (uint32_t blk = 0; blk < size; blk += 2u) {
+                    const uint8_t tw = ctx.tw[0][(shift + blk) >> 1];
+                    Ops::gf8_r2_fwd(slab + static_cast<size_t>(blk) * stride,
+                                    slab + static_cast<size_t>(blk + 1u) * stride,
+                                    nbytes, tw);
                 }
             }
             return;
@@ -460,12 +744,26 @@ struct PortableKernelImpl {
     static void r2a_gf8_lch_ifft_rec(const LchGF8Context& ctx, uint8_t* slab, size_t stride,
                                      size_t nbytes, uint32_t shift, int log_size,
                                      uint32_t input_limit) noexcept {
-        if (log_size <= 0) return;
+        if (log_size <= 0 || log_size > 8) return;
         const uint32_t size = 1u << log_size;
         if (input_limit == 0u || input_limit > size) input_limit = size;
 
         if (input_limit >= size) {
-            for (int stage = 0; stage < log_size; ++stage) {
+            int stage = 0;
+            while (stage + 1 < log_size) {
+                const uint32_t quarter = 1u << stage;
+                const uint32_t step = quarter << 2;
+                for (uint32_t blk = 0; blk < size; blk += step) {
+                    const uint8_t tw02 = ctx.tw[stage + 1][(shift + blk) >> (stage + 2)];
+                    const uint8_t tw01 = ctx.tw[stage][(shift + blk) >> (stage + 1)];
+                    const uint8_t tw23 = ctx.tw[stage][(shift + blk + 2u * quarter) >> (stage + 1)];
+                    Ops::gf8_r4_inv_batch(
+                        slab + static_cast<size_t>(blk) * stride,
+                        quarter, stride, nbytes, tw02, tw01, tw23);
+                }
+                stage += 2;
+            }
+            if (stage < log_size) {
                 const uint32_t half = 1u << stage;
                 const uint32_t step = half << 1;
                 for (uint32_t blk = 0; blk < size; blk += step) {
@@ -1283,30 +1581,36 @@ struct PortableKernelImpl {
                                  const uint8_t* tw7, size_t bytes) noexcept {
         uint8_t* p[8];
         for (int i = 0; i < 8; ++i) p[i] = base + static_cast<size_t>(i) * row_step;
-        for (int i = 0; i < 4; ++i) Ops::gf8_r2_fwd(p[i], p[i + 4], bytes, tw7[0]);
-        Ops::gf8_r2_fwd(p[0], p[2], bytes, tw7[1]);
-        Ops::gf8_r2_fwd(p[1], p[3], bytes, tw7[1]);
-        Ops::gf8_r2_fwd(p[4], p[6], bytes, tw7[2]);
-        Ops::gf8_r2_fwd(p[5], p[7], bytes, tw7[2]);
-        Ops::gf8_r2_fwd(p[0], p[1], bytes, tw7[3]);
-        Ops::gf8_r2_fwd(p[2], p[3], bytes, tw7[4]);
-        Ops::gf8_r2_fwd(p[4], p[5], bytes, tw7[5]);
-        Ops::gf8_r2_fwd(p[6], p[7], bytes, tw7[6]);
+        constexpr size_t kStrip = 512u;
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = pk_min_sz(kStrip, bytes - off);
+            Ops::gf8_r4_fwd(p[0] + off, p[2] + off, p[4] + off, p[6] + off,
+                            chunk, tw7[0], tw7[1], tw7[2]);
+            Ops::gf8_r4_fwd(p[1] + off, p[3] + off, p[5] + off, p[7] + off,
+                            chunk, tw7[0], tw7[1], tw7[2]);
+            Ops::gf8_r2_fwd(p[0] + off, p[1] + off, chunk, tw7[3]);
+            Ops::gf8_r2_fwd(p[2] + off, p[3] + off, chunk, tw7[4]);
+            Ops::gf8_r2_fwd(p[4] + off, p[5] + off, chunk, tw7[5]);
+            Ops::gf8_r2_fwd(p[6] + off, p[7] + off, chunk, tw7[6]);
+        }
     }
 
     static void r2b32_sub_r8_inv(uint8_t* base, size_t row_step,
                                  const uint8_t* tw7, size_t bytes) noexcept {
         uint8_t* p[8];
         for (int i = 0; i < 8; ++i) p[i] = base + static_cast<size_t>(i) * row_step;
-        Ops::gf8_r2_inv(p[0], p[1], bytes, tw7[3]);
-        Ops::gf8_r2_inv(p[2], p[3], bytes, tw7[4]);
-        Ops::gf8_r2_inv(p[4], p[5], bytes, tw7[5]);
-        Ops::gf8_r2_inv(p[6], p[7], bytes, tw7[6]);
-        Ops::gf8_r2_inv(p[0], p[2], bytes, tw7[1]);
-        Ops::gf8_r2_inv(p[1], p[3], bytes, tw7[1]);
-        Ops::gf8_r2_inv(p[4], p[6], bytes, tw7[2]);
-        Ops::gf8_r2_inv(p[5], p[7], bytes, tw7[2]);
-        for (int i = 0; i < 4; ++i) Ops::gf8_r2_inv(p[i], p[i + 4], bytes, tw7[0]);
+        constexpr size_t kStrip = 512u;
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = pk_min_sz(kStrip, bytes - off);
+            Ops::gf8_r2_inv(p[0] + off, p[1] + off, chunk, tw7[3]);
+            Ops::gf8_r2_inv(p[2] + off, p[3] + off, chunk, tw7[4]);
+            Ops::gf8_r2_inv(p[4] + off, p[5] + off, chunk, tw7[5]);
+            Ops::gf8_r2_inv(p[6] + off, p[7] + off, chunk, tw7[6]);
+            Ops::gf8_r4_inv(p[0] + off, p[2] + off, p[4] + off, p[6] + off,
+                            chunk, tw7[0], tw7[1], tw7[2]);
+            Ops::gf8_r4_inv(p[1] + off, p[3] + off, p[5] + off, p[7] + off,
+                            chunk, tw7[0], tw7[1], tw7[2]);
+        }
     }
 
     static void r2b32_sub_r8_fwd_oop(uint8_t* dst_base, const uint8_t* src_base,
@@ -1339,18 +1643,12 @@ struct PortableKernelImpl {
 
     static void r2b32_sub_r4_fwd(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
                                  uint8_t m02, uint8_t m01, uint8_t m23, size_t bytes) noexcept {
-        Ops::gf8_r2_fwd(p0, p2, bytes, m02);
-        Ops::gf8_r2_fwd(p1, p3, bytes, m02);
-        Ops::gf8_r2_fwd(p0, p1, bytes, m01);
-        Ops::gf8_r2_fwd(p2, p3, bytes, m23);
+        Ops::gf8_r4_fwd(p0, p1, p2, p3, bytes, m02, m01, m23);
     }
 
     static void r2b32_sub_r4_inv(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
                                  uint8_t m02, uint8_t m01, uint8_t m23, size_t bytes) noexcept {
-        Ops::gf8_r2_inv(p0, p1, bytes, m01);
-        Ops::gf8_r2_inv(p2, p3, bytes, m23);
-        Ops::gf8_r2_inv(p0, p2, bytes, m02);
-        Ops::gf8_r2_inv(p1, p3, bytes, m02);
+        Ops::gf8_r4_inv(p0, p1, p2, p3, bytes, m02, m01, m23);
     }
 
     CHEETAH_NOINLINE static void r2b32_sub_r4_inv_xor_acc_128(
@@ -1377,19 +1675,13 @@ struct PortableKernelImpl {
     static void r2b32_tower16_r4_fwd(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
                                      const TowerTwiddle& tw02, const TowerTwiddle& tw01,
                                      const TowerTwiddle& tw23, size_t bytes) noexcept {
-        tower_r2_fwd_planar(p0, p2, tw02, bytes);
-        tower_r2_fwd_planar(p1, p3, tw02, bytes);
-        tower_r2_fwd_planar(p0, p1, tw01, bytes);
-        tower_r2_fwd_planar(p2, p3, tw23, bytes);
+        tower_r4_fwd_planar(p0, p1, p2, p3, tw02, tw01, tw23, bytes);
     }
 
     static void r2b32_tower16_r4_inv(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
                                      const TowerTwiddle& tw02, const TowerTwiddle& tw01,
                                      const TowerTwiddle& tw23, size_t bytes) noexcept {
-        tower_r2_inv_planar(p0, p1, tw01, bytes);
-        tower_r2_inv_planar(p2, p3, tw23, bytes);
-        tower_r2_inv_planar(p0, p2, tw02, bytes);
-        tower_r2_inv_planar(p1, p3, tw02, bytes);
+        tower_r4_inv_planar(p0, p1, p2, p3, tw02, tw01, tw23, bytes);
     }
 
     CHEETAH_NOINLINE static void r2b32_tower16_r4_inv_xor_acc_128(
@@ -1681,6 +1973,10 @@ struct PortableKernelImpl {
                                    const Tower32Twiddle* const* __restrict tws,
                                    uint32_t count, size_t off, size_t len,
                                    bool first_batch) noexcept {
+        if constexpr (Ops::kHasSimdBary32) {
+            Ops::bary_accum_gf32(k_out, dsts, srcs, tws, count, off, len, first_batch);
+            return;
+        }
         if (count == 0u) {
             if (first_batch && len > 0u) {
                 for (uint32_t d = 0u; d < k_out; ++d) {
@@ -1848,6 +2144,10 @@ struct PortableKernelImpl {
         &Ops::gf8_r2_fwd,
         &Ops::gf8_r2_inv,
         &gf8_r2_inv_zero_hi,
+        &Ops::gf8_r4_fwd,
+        &Ops::gf8_r4_inv,
+        &Ops::gf8_r4_fwd_batch,
+        &Ops::gf8_r4_inv_batch,
         &deinterleave_64B,
         &interleave_64B,
         &tower_scale_planar,
@@ -1855,6 +2155,10 @@ struct PortableKernelImpl {
         &tower_r2_fwd_planar,
         &tower_r2_inv_planar,
         &tower_r2_inv_zero_hi_planar,
+        &tower_r4_fwd_planar,
+        &tower_r4_inv_planar,
+        &tower_r4_fwd_planar_batch,
+        &tower_r4_inv_planar_batch,
         &kR2A,
         &kR2B32,
     };
@@ -2061,6 +2365,10 @@ struct PortableKernelImpl {
                                     uint32_t num_cols,
                                     size_t len,
                                     uint8_t* __restrict acc_out) noexcept {
+        if constexpr (Ops::kHasSimdProjectDot) {
+            Ops::project_dot_gf8(syn_row, weight_cols, num_cols, len, acc_out);
+            return;
+        }
         for (uint32_t c = 0u; c < num_cols; ++c) {
             const uint8_t* __restrict wc = weight_cols[c];
             uint8_t r = 0u;
@@ -2078,6 +2386,10 @@ struct PortableKernelImpl {
                                      uint8_t alpha,
                                      bool planar_altmap,
                                      uint16_t* __restrict acc_out) noexcept {
+        if constexpr (Ops::kHasSimdProjectDot) {
+            Ops::project_dot_gf16(syn_row, weight_cols, num_cols, len, alpha, planar_altmap, acc_out);
+            return;
+        }
         for (uint32_t c = 0u; c < num_cols; ++c) {
             const uint8_t* __restrict wc = weight_cols[c];
             uint8_t p0 = 0u, p1 = 0u, p2 = 0u;
@@ -2119,6 +2431,10 @@ struct PortableKernelImpl {
                                      uint8_t alpha,
                                      uint16_t beta,
                                      uint32_t* __restrict acc_out) noexcept {
+        if constexpr (Ops::kHasSimdProjectDot) {
+            Ops::project_dot_gf32(syn_row, weight_cols, num_cols, len, alpha, beta, acc_out);
+            return;
+        }
         const size_t full_len = len & ~size_t{127u};
         for (uint32_t c = 0u; c < num_cols; ++c) {
             const uint8_t* __restrict wc = weight_cols[c];
@@ -2775,6 +3091,28 @@ struct PortableKernelImpl {
         for (; i < count; ++i) dst[i] = pk_tower32_mul(dst[i], src[i], alpha, beta);
     }
 #elif defined(CHEETAH_PK_IMPL_NEON)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__AARCH64EB__)
+    static CHEETAH_NOINLINE void sec_pointwise_mul_gf8(uint8_t* __restrict dst,
+                                                       const uint8_t* __restrict src,
+                                                       size_t count) noexcept {
+        Ops::pointwise_mul_gf8(dst, dst, src, count);
+    }
+
+    static CHEETAH_NOINLINE void sec_pointwise_mul_gf16(uint16_t* __restrict dst,
+                                                        const uint16_t* __restrict src,
+                                                        size_t count,
+                                                        uint8_t alpha) noexcept {
+        Ops::pointwise_mul_gf16(dst, dst, src, count, alpha);
+    }
+
+    static CHEETAH_NOINLINE void sec_pointwise_mul_gf32(uint32_t* __restrict dst,
+                                                        const uint32_t* __restrict src,
+                                                        size_t count,
+                                                        uint8_t alpha,
+                                                        uint16_t beta) noexcept {
+        Ops::pointwise_mul_gf32(dst, dst, src, count, alpha, beta);
+    }
+#else
     static CHEETAH_FORCE_INLINE uint8x16_t pk_neon_gf8_mul_dyn(uint8x16_t a, uint8x16_t b) noexcept {
         const uint8x16_t poly = vdupq_n_u8(0x1Bu);
         uint8x16_t p = vandq_u8(
@@ -2880,6 +3218,7 @@ struct PortableKernelImpl {
 #endif
         for (; i < count; ++i) dst[i] = pk_tower32_mul(dst[i], src[i], alpha, beta);
     }
+#endif
 #else
     static void sec_pointwise_mul_gf8(uint8_t* __restrict dst,
                                       const uint8_t* __restrict src,

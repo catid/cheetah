@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "cheetah_compiler.hpp"
 #include "split_nibble_tables.hpp"
 
 namespace {
@@ -30,6 +31,8 @@ static constexpr ScalarMulTable256 kScalarMul = build_scalar_mul256();
 
 struct ScalarOps {
     static constexpr const char* kName = "Scalar";
+    static constexpr bool kHasSimdProjectDot = false;
+    static constexpr bool kHasSimdBary32 = false;
 
     static void sfence() noexcept {}
 
@@ -167,6 +170,94 @@ struct ScalarOps {
         }
     }
 
+    CHEETAH_NOINLINE_NOVEC static void gf8_r4_fwd(uint8_t* __restrict p0,
+                           uint8_t* __restrict p1,
+                           uint8_t* __restrict p2,
+                           uint8_t* __restrict p3,
+                           size_t nbytes,
+                           uint8_t tw02,
+                           uint8_t tw01,
+                           uint8_t tw23) noexcept {
+        const uint8_t* t02 = kScalarMul.tab[tw02];
+        const uint8_t* t01 = kScalarMul.tab[tw01];
+        const uint8_t* t23 = kScalarMul.tab[tw23];
+        for (size_t i = 0; i < nbytes; ++i) {
+            uint8_t a0 = p0[i];
+            uint8_t a1 = p1[i];
+            uint8_t a2 = p2[i];
+            uint8_t a3 = p3[i];
+            if (tw02 != 0u) {
+                a0 = static_cast<uint8_t>(a0 ^ t02[a2]);
+                a1 = static_cast<uint8_t>(a1 ^ t02[a3]);
+            }
+            a2 = static_cast<uint8_t>(a2 ^ a0);
+            a3 = static_cast<uint8_t>(a3 ^ a1);
+            if (tw01 != 0u) a0 = static_cast<uint8_t>(a0 ^ t01[a1]);
+            a1 = static_cast<uint8_t>(a1 ^ a0);
+            if (tw23 != 0u) a2 = static_cast<uint8_t>(a2 ^ t23[a3]);
+            a3 = static_cast<uint8_t>(a3 ^ a2);
+            p0[i] = a0;
+            p1[i] = a1;
+            p2[i] = a2;
+            p3[i] = a3;
+        }
+    }
+
+    CHEETAH_NOINLINE_NOVEC static void gf8_r4_inv(uint8_t* __restrict p0,
+                           uint8_t* __restrict p1,
+                           uint8_t* __restrict p2,
+                           uint8_t* __restrict p3,
+                           size_t nbytes,
+                           uint8_t tw02,
+                           uint8_t tw01,
+                           uint8_t tw23) noexcept {
+        const uint8_t* t02 = kScalarMul.tab[tw02];
+        const uint8_t* t01 = kScalarMul.tab[tw01];
+        const uint8_t* t23 = kScalarMul.tab[tw23];
+        for (size_t i = 0; i < nbytes; ++i) {
+            uint8_t a0 = p0[i];
+            uint8_t a1 = p1[i];
+            uint8_t a2 = p2[i];
+            uint8_t a3 = p3[i];
+            a1 = static_cast<uint8_t>(a1 ^ a0);
+            if (tw01 != 0u) a0 = static_cast<uint8_t>(a0 ^ t01[a1]);
+            a3 = static_cast<uint8_t>(a3 ^ a2);
+            if (tw23 != 0u) a2 = static_cast<uint8_t>(a2 ^ t23[a3]);
+            a2 = static_cast<uint8_t>(a2 ^ a0);
+            a3 = static_cast<uint8_t>(a3 ^ a1);
+            if (tw02 != 0u) {
+                a0 = static_cast<uint8_t>(a0 ^ t02[a2]);
+                a1 = static_cast<uint8_t>(a1 ^ t02[a3]);
+            }
+            p0[i] = a0;
+            p1[i] = a1;
+            p2[i] = a2;
+            p3[i] = a3;
+        }
+    }
+
+    static void gf8_r4_fwd_batch(uint8_t* base, uint32_t quarter,
+                                 size_t row_stride, size_t nbytes,
+                                 uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        const size_t q_step = static_cast<size_t>(quarter) * row_stride;
+        for (uint32_t r = 0u; r < quarter; ++r) {
+            uint8_t* p0 = base + static_cast<size_t>(r) * row_stride;
+            gf8_r4_fwd(p0, p0 + q_step, p0 + 2u * q_step, p0 + 3u * q_step,
+                       nbytes, tw02, tw01, tw23);
+        }
+    }
+
+    static void gf8_r4_inv_batch(uint8_t* base, uint32_t quarter,
+                                 size_t row_stride, size_t nbytes,
+                                 uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        const size_t q_step = static_cast<size_t>(quarter) * row_stride;
+        for (uint32_t r = 0u; r < quarter; ++r) {
+            uint8_t* p0 = base + static_cast<size_t>(r) * row_stride;
+            gf8_r4_inv(p0, p0 + q_step, p0 + 2u * q_step, p0 + 3u * q_step,
+                       nbytes, tw02, tw01, tw23);
+        }
+    }
+
     static void gf8_matmul_4out(uint8_t* const* __restrict dsts,
                                 uint32_t num_dst,
                                 const uint8_t* const* __restrict srcs,
@@ -243,6 +334,116 @@ struct ScalarOps {
                 d1[j] = static_cast<uint8_t>(d1[j] ^ p0 ^ t2[static_cast<uint8_t>(x0 ^ x1)]);
             }
         }
+    }
+
+    CHEETAH_NOINLINE_NOVEC static void tower_r2_fwd_planar_general(uint8_t* __restrict x,
+                                            uint8_t* __restrict y,
+                                            uint8_t k0, uint8_t k1, uint8_t k2,
+                                            size_t bytes) noexcept {
+        const uint8_t* t0 = kScalarMul.tab[k0];
+        const uint8_t* t1 = kScalarMul.tab[k1];
+        const uint8_t* t2 = kScalarMul.tab[k2];
+        for (size_t off = 0; off + 64u <= bytes; off += 64u) {
+            uint8_t* x0 = x + off;
+            uint8_t* x1 = x + off + 32u;
+            uint8_t* y0 = y + off;
+            uint8_t* y1 = y + off + 32u;
+            for (size_t j = 0; j < 32u; ++j) {
+                const uint8_t b0 = y0[j];
+                const uint8_t b1 = y1[j];
+                const uint8_t p0 = t0[b0];
+                const uint8_t nx0 = static_cast<uint8_t>(x0[j] ^ p0 ^ t1[b1]);
+                const uint8_t nx1 = static_cast<uint8_t>(x1[j] ^ p0 ^ t2[static_cast<uint8_t>(b0 ^ b1)]);
+                x0[j] = nx0;
+                x1[j] = nx1;
+                y0[j] = static_cast<uint8_t>(nx0 ^ b0);
+                y1[j] = static_cast<uint8_t>(nx1 ^ b1);
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE_NOVEC static void tower_r2_inv_planar_general(uint8_t* __restrict x,
+                                            uint8_t* __restrict y,
+                                            uint8_t k0, uint8_t k1, uint8_t k2,
+                                            size_t bytes) noexcept {
+        const uint8_t* t0 = kScalarMul.tab[k0];
+        const uint8_t* t1 = kScalarMul.tab[k1];
+        const uint8_t* t2 = kScalarMul.tab[k2];
+        for (size_t off = 0; off + 64u <= bytes; off += 64u) {
+            uint8_t* x0 = x + off;
+            uint8_t* x1 = x + off + 32u;
+            uint8_t* y0 = y + off;
+            uint8_t* y1 = y + off + 32u;
+            for (size_t j = 0; j < 32u; ++j) {
+                const uint8_t a0 = x0[j];
+                const uint8_t a1 = x1[j];
+                const uint8_t ny0 = static_cast<uint8_t>(a0 ^ y0[j]);
+                const uint8_t ny1 = static_cast<uint8_t>(a1 ^ y1[j]);
+                y0[j] = ny0;
+                y1[j] = ny1;
+                const uint8_t p0 = t0[ny0];
+                x0[j] = static_cast<uint8_t>(a0 ^ p0 ^ t1[ny1]);
+                x1[j] = static_cast<uint8_t>(a1 ^ p0 ^ t2[static_cast<uint8_t>(ny0 ^ ny1)]);
+            }
+        }
+    }
+
+    static void tower_r2_fwd_2pair_planar_general(uint8_t* __restrict x0,
+                                                  uint8_t* __restrict y0,
+                                                  uint8_t* __restrict x1,
+                                                  uint8_t* __restrict y1,
+                                                  uint8_t k0, uint8_t k1, uint8_t k2,
+                                                  size_t bytes) noexcept {
+        tower_r2_fwd_planar_general(x0, y0, k0, k1, k2, bytes);
+        tower_r2_fwd_planar_general(x1, y1, k0, k1, k2, bytes);
+    }
+
+    static void tower_r2_inv_2pair_planar_general(uint8_t* __restrict x0,
+                                                  uint8_t* __restrict y0,
+                                                  uint8_t* __restrict x1,
+                                                  uint8_t* __restrict y1,
+                                                  uint8_t k0, uint8_t k1, uint8_t k2,
+                                                  size_t bytes) noexcept {
+        tower_r2_inv_planar_general(x0, y0, k0, k1, k2, bytes);
+        tower_r2_inv_planar_general(x1, y1, k0, k1, k2, bytes);
+    }
+
+    static void tower_r2_fwd_planar_general_batch(uint8_t* base, uint32_t count,
+                                                  size_t row_stride, size_t pair_step,
+                                                  uint8_t k0, uint8_t k1, uint8_t k2,
+                                                  size_t bytes) noexcept {
+        for (uint32_t r = 0u; r < count; ++r) {
+            uint8_t* x = base + static_cast<size_t>(r) * row_stride;
+            tower_r2_fwd_planar_general(x, x + pair_step, k0, k1, k2, bytes);
+        }
+    }
+
+    static void tower_r2_inv_planar_general_batch(uint8_t* base, uint32_t count,
+                                                  size_t row_stride, size_t pair_step,
+                                                  uint8_t k0, uint8_t k1, uint8_t k2,
+                                                  size_t bytes) noexcept {
+        for (uint32_t r = 0u; r < count; ++r) {
+            uint8_t* x = base + static_cast<size_t>(r) * row_stride;
+            tower_r2_inv_planar_general(x, x + pair_step, k0, k1, k2, bytes);
+        }
+    }
+
+    static void tower_r2_fwd_2batch_planar_general(uint8_t* base0, uint8_t* base1,
+                                                   uint32_t count, size_t row_stride,
+                                                   size_t pair_step,
+                                                   uint8_t k0, uint8_t k1, uint8_t k2,
+                                                   size_t bytes) noexcept {
+        tower_r2_fwd_planar_general_batch(base0, count, row_stride, pair_step, k0, k1, k2, bytes);
+        tower_r2_fwd_planar_general_batch(base1, count, row_stride, pair_step, k0, k1, k2, bytes);
+    }
+
+    static void tower_r2_inv_2batch_planar_general(uint8_t* base0, uint8_t* base1,
+                                                   uint32_t count, size_t row_stride,
+                                                   size_t pair_step,
+                                                   uint8_t k0, uint8_t k1, uint8_t k2,
+                                                   size_t bytes) noexcept {
+        tower_r2_inv_planar_general_batch(base0, count, row_stride, pair_step, k0, k1, k2, bytes);
+        tower_r2_inv_planar_general_batch(base1, count, row_stride, pair_step, k0, k1, k2, bytes);
     }
 
     static uint8_t or_reduce(const uint8_t* __restrict buf, size_t nbytes) noexcept {

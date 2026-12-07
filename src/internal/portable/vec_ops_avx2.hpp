@@ -30,6 +30,8 @@ CHEETAH_FORCE_INLINE __m256i avx2_gf_mul_vec(
 
 struct Avx2LutOps {
     static constexpr const char* kName = "AVX2";
+    static constexpr bool kHasSimdProjectDot = false;
+    static constexpr bool kHasSimdBary32 = false;
 
     static void sfence() noexcept {
         _mm_sfence();
@@ -298,6 +300,316 @@ struct Avx2LutOps {
         }
     }
 
+    CHEETAH_NOINLINE_NOVEC static void gf8_r4_fwd_tail(
+        uint8_t* __restrict p0, uint8_t* __restrict p1,
+        uint8_t* __restrict p2, uint8_t* __restrict p3,
+        size_t i, size_t nbytes,
+        uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        const uint8_t* lo02 = kSplitNibbleTbl.lo[tw02];
+        const uint8_t* hi02 = kSplitNibbleTbl.hi[tw02];
+        const uint8_t* lo01 = kSplitNibbleTbl.lo[tw01];
+        const uint8_t* hi01 = kSplitNibbleTbl.hi[tw01];
+        const uint8_t* lo23 = kSplitNibbleTbl.lo[tw23];
+        const uint8_t* hi23 = kSplitNibbleTbl.hi[tw23];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+        for (; i < nbytes; ++i) {
+            uint8_t a0 = p0[i], a1 = p1[i], a2 = p2[i], a3 = p3[i];
+            if (tw02 != 0u) {
+                a0 = static_cast<uint8_t>(a0 ^ lo02[a2 & 0x0F] ^ hi02[a2 >> 4]);
+                a1 = static_cast<uint8_t>(a1 ^ lo02[a3 & 0x0F] ^ hi02[a3 >> 4]);
+            }
+            a2 = static_cast<uint8_t>(a2 ^ a0);
+            a3 = static_cast<uint8_t>(a3 ^ a1);
+            if (tw01 != 0u) a0 = static_cast<uint8_t>(a0 ^ lo01[a1 & 0x0F] ^ hi01[a1 >> 4]);
+            a1 = static_cast<uint8_t>(a1 ^ a0);
+            if (tw23 != 0u) a2 = static_cast<uint8_t>(a2 ^ lo23[a3 & 0x0F] ^ hi23[a3 >> 4]);
+            a3 = static_cast<uint8_t>(a3 ^ a2);
+            p0[i] = a0; p1[i] = a1; p2[i] = a2; p3[i] = a3;
+        }
+    }
+
+    CHEETAH_NOINLINE_NOVEC static void gf8_r4_inv_tail(
+        uint8_t* __restrict p0, uint8_t* __restrict p1,
+        uint8_t* __restrict p2, uint8_t* __restrict p3,
+        size_t i, size_t nbytes,
+        uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        const uint8_t* lo02 = kSplitNibbleTbl.lo[tw02];
+        const uint8_t* hi02 = kSplitNibbleTbl.hi[tw02];
+        const uint8_t* lo01 = kSplitNibbleTbl.lo[tw01];
+        const uint8_t* hi01 = kSplitNibbleTbl.hi[tw01];
+        const uint8_t* lo23 = kSplitNibbleTbl.lo[tw23];
+        const uint8_t* hi23 = kSplitNibbleTbl.hi[tw23];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+        for (; i < nbytes; ++i) {
+            uint8_t a0 = p0[i], a1 = p1[i], a2 = p2[i], a3 = p3[i];
+            a1 = static_cast<uint8_t>(a1 ^ a0);
+            if (tw01 != 0u) a0 = static_cast<uint8_t>(a0 ^ lo01[a1 & 0x0F] ^ hi01[a1 >> 4]);
+            a3 = static_cast<uint8_t>(a3 ^ a2);
+            if (tw23 != 0u) a2 = static_cast<uint8_t>(a2 ^ lo23[a3 & 0x0F] ^ hi23[a3 >> 4]);
+            a2 = static_cast<uint8_t>(a2 ^ a0);
+            a3 = static_cast<uint8_t>(a3 ^ a1);
+            if (tw02 != 0u) {
+                a0 = static_cast<uint8_t>(a0 ^ lo02[a2 & 0x0F] ^ hi02[a2 >> 4]);
+                a1 = static_cast<uint8_t>(a1 ^ lo02[a3 & 0x0F] ^ hi02[a3 >> 4]);
+            }
+            p0[i] = a0; p1[i] = a1; p2[i] = a2; p3[i] = a3;
+        }
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void gf8_r4_fwd_t(uint8_t* __restrict p0,
+                                              uint8_t* __restrict p1,
+                                              uint8_t* __restrict p2,
+                                              uint8_t* __restrict p3,
+                                              size_t nbytes,
+                                              uint8_t tw02,
+                                              uint8_t tw01,
+                                              uint8_t tw23) noexcept {
+        [[maybe_unused]] const __m256i lo02 = Z02 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.lo[tw02]);
+        [[maybe_unused]] const __m256i hi02 = Z02 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.hi[tw02]);
+        [[maybe_unused]] const __m256i lo01 = Z01 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.lo[tw01]);
+        [[maybe_unused]] const __m256i hi01 = Z01 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.hi[tw01]);
+        const __m256i lo23 = avx2_broadcast_16B(kSplitNibbleTbl.lo[tw23]);
+        const __m256i hi23 = avx2_broadcast_16B(kSplitNibbleTbl.hi[tw23]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + i));
+            __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + i));
+            __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + i));
+            __m256i a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + i));
+            if constexpr (!Z02) {
+                a0 = _mm256_xor_si256(a0, avx2_gf_mul_vec(a2, lo02, hi02, mask_0f));
+                a1 = _mm256_xor_si256(a1, avx2_gf_mul_vec(a3, lo02, hi02, mask_0f));
+            }
+            a2 = _mm256_xor_si256(a2, a0);
+            a3 = _mm256_xor_si256(a3, a1);
+            if constexpr (!Z01) {
+                a0 = _mm256_xor_si256(a0, avx2_gf_mul_vec(a1, lo01, hi01, mask_0f));
+            }
+            a1 = _mm256_xor_si256(a1, a0);
+            a2 = _mm256_xor_si256(a2, avx2_gf_mul_vec(a3, lo23, hi23, mask_0f));
+            a3 = _mm256_xor_si256(a3, a2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + i), a0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + i), a1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + i), a2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + i), a3);
+        }
+        if (i < nbytes) gf8_r4_fwd_tail(p0, p1, p2, p3, i, nbytes, tw02, tw01, tw23);
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void gf8_r4_inv_t(uint8_t* __restrict p0,
+                                              uint8_t* __restrict p1,
+                                              uint8_t* __restrict p2,
+                                              uint8_t* __restrict p3,
+                                              size_t nbytes,
+                                              uint8_t tw02,
+                                              uint8_t tw01,
+                                              uint8_t tw23) noexcept {
+        [[maybe_unused]] const __m256i lo02 = Z02 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.lo[tw02]);
+        [[maybe_unused]] const __m256i hi02 = Z02 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.hi[tw02]);
+        [[maybe_unused]] const __m256i lo01 = Z01 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.lo[tw01]);
+        [[maybe_unused]] const __m256i hi01 = Z01 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.hi[tw01]);
+        const __m256i lo23 = avx2_broadcast_16B(kSplitNibbleTbl.lo[tw23]);
+        const __m256i hi23 = avx2_broadcast_16B(kSplitNibbleTbl.hi[tw23]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + i));
+            __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + i));
+            __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + i));
+            __m256i a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + i));
+            a1 = _mm256_xor_si256(a1, a0);
+            if constexpr (!Z01) {
+                a0 = _mm256_xor_si256(a0, avx2_gf_mul_vec(a1, lo01, hi01, mask_0f));
+            }
+            a3 = _mm256_xor_si256(a3, a2);
+            a2 = _mm256_xor_si256(a2, avx2_gf_mul_vec(a3, lo23, hi23, mask_0f));
+            a2 = _mm256_xor_si256(a2, a0);
+            a3 = _mm256_xor_si256(a3, a1);
+            if constexpr (!Z02) {
+                a0 = _mm256_xor_si256(a0, avx2_gf_mul_vec(a2, lo02, hi02, mask_0f));
+                a1 = _mm256_xor_si256(a1, avx2_gf_mul_vec(a3, lo02, hi02, mask_0f));
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + i), a0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + i), a1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + i), a2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + i), a3);
+        }
+        if (i < nbytes) gf8_r4_inv_tail(p0, p1, p2, p3, i, nbytes, tw02, tw01, tw23);
+    }
+
+    static void gf8_r4_fwd(uint8_t* __restrict p0,
+                           uint8_t* __restrict p1,
+                           uint8_t* __restrict p2,
+                           uint8_t* __restrict p3,
+                           size_t nbytes,
+                           uint8_t tw02,
+                           uint8_t tw01,
+                           uint8_t tw23) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) gf8_r4_fwd_t<true, true>(p0, p1, p2, p3, nbytes, 0u, 0u, tw23);
+            else gf8_r4_fwd_t<true, false>(p0, p1, p2, p3, nbytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) gf8_r4_fwd_t<false, true>(p0, p1, p2, p3, nbytes, tw02, 0u, tw23);
+            else gf8_r4_fwd_t<false, false>(p0, p1, p2, p3, nbytes, tw02, tw01, tw23);
+        }
+    }
+
+    static void gf8_r4_inv(uint8_t* __restrict p0,
+                           uint8_t* __restrict p1,
+                           uint8_t* __restrict p2,
+                           uint8_t* __restrict p3,
+                           size_t nbytes,
+                           uint8_t tw02,
+                           uint8_t tw01,
+                           uint8_t tw23) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) gf8_r4_inv_t<true, true>(p0, p1, p2, p3, nbytes, 0u, 0u, tw23);
+            else gf8_r4_inv_t<true, false>(p0, p1, p2, p3, nbytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) gf8_r4_inv_t<false, true>(p0, p1, p2, p3, nbytes, tw02, 0u, tw23);
+            else gf8_r4_inv_t<false, false>(p0, p1, p2, p3, nbytes, tw02, tw01, tw23);
+        }
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void gf8_r4_fwd_batch_t(uint8_t* base, uint32_t quarter,
+                                                    size_t row_stride, size_t nbytes,
+                                                    uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        [[maybe_unused]] const __m256i lo02 = Z02 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.lo[tw02]);
+        [[maybe_unused]] const __m256i hi02 = Z02 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.hi[tw02]);
+        [[maybe_unused]] const __m256i lo01 = Z01 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.lo[tw01]);
+        [[maybe_unused]] const __m256i hi01 = Z01 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.hi[tw01]);
+        const __m256i lo23 = avx2_broadcast_16B(kSplitNibbleTbl.lo[tw23]);
+        const __m256i hi23 = avx2_broadcast_16B(kSplitNibbleTbl.hi[tw23]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        const size_t q_step = static_cast<size_t>(quarter) * row_stride;
+        const size_t vec_end = nbytes & ~size_t{31u};
+        if (vec_end > 0u) {
+            for (uint32_t r = 0u; r < quarter; ++r) {
+                uint8_t* row_base = base + static_cast<size_t>(r) * row_stride;
+                uint8_t* p0 = row_base;
+                uint8_t* p1 = row_base + q_step;
+                uint8_t* p2 = row_base + 2u * q_step;
+                uint8_t* p3 = row_base + 3u * q_step;
+                for (size_t i = 0u; i < vec_end; i += 32u) {
+                    __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + i));
+                    __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + i));
+                    __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + i));
+                    __m256i a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + i));
+                    if constexpr (!Z02) {
+                        a0 = _mm256_xor_si256(a0, avx2_gf_mul_vec(a2, lo02, hi02, mask_0f));
+                        a1 = _mm256_xor_si256(a1, avx2_gf_mul_vec(a3, lo02, hi02, mask_0f));
+                    }
+                    a2 = _mm256_xor_si256(a2, a0);
+                    a3 = _mm256_xor_si256(a3, a1);
+                    if constexpr (!Z01) {
+                        a0 = _mm256_xor_si256(a0, avx2_gf_mul_vec(a1, lo01, hi01, mask_0f));
+                    }
+                    a1 = _mm256_xor_si256(a1, a0);
+                    a2 = _mm256_xor_si256(a2, avx2_gf_mul_vec(a3, lo23, hi23, mask_0f));
+                    a3 = _mm256_xor_si256(a3, a2);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + i), a0);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + i), a1);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + i), a2);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + i), a3);
+                }
+            }
+        }
+        if (vec_end < nbytes) {
+            for (uint32_t r = 0u; r < quarter; ++r) {
+                uint8_t* row_base = base + static_cast<size_t>(r) * row_stride;
+                gf8_r4_fwd_tail(row_base, row_base + q_step,
+                                row_base + 2u * q_step, row_base + 3u * q_step,
+                                vec_end, nbytes, tw02, tw01, tw23);
+            }
+        }
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void gf8_r4_inv_batch_t(uint8_t* base, uint32_t quarter,
+                                                    size_t row_stride, size_t nbytes,
+                                                    uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        [[maybe_unused]] const __m256i lo02 = Z02 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.lo[tw02]);
+        [[maybe_unused]] const __m256i hi02 = Z02 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.hi[tw02]);
+        [[maybe_unused]] const __m256i lo01 = Z01 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.lo[tw01]);
+        [[maybe_unused]] const __m256i hi01 = Z01 ? _mm256_setzero_si256() : avx2_broadcast_16B(kSplitNibbleTbl.hi[tw01]);
+        const __m256i lo23 = avx2_broadcast_16B(kSplitNibbleTbl.lo[tw23]);
+        const __m256i hi23 = avx2_broadcast_16B(kSplitNibbleTbl.hi[tw23]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        const size_t q_step = static_cast<size_t>(quarter) * row_stride;
+        const size_t vec_end = nbytes & ~size_t{31u};
+        if (vec_end > 0u) {
+            for (uint32_t r = 0u; r < quarter; ++r) {
+                uint8_t* row_base = base + static_cast<size_t>(r) * row_stride;
+                uint8_t* p0 = row_base;
+                uint8_t* p1 = row_base + q_step;
+                uint8_t* p2 = row_base + 2u * q_step;
+                uint8_t* p3 = row_base + 3u * q_step;
+                for (size_t i = 0u; i < vec_end; i += 32u) {
+                    __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + i));
+                    __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + i));
+                    __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + i));
+                    __m256i a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + i));
+                    a1 = _mm256_xor_si256(a1, a0);
+                    if constexpr (!Z01) {
+                        a0 = _mm256_xor_si256(a0, avx2_gf_mul_vec(a1, lo01, hi01, mask_0f));
+                    }
+                    a3 = _mm256_xor_si256(a3, a2);
+                    a2 = _mm256_xor_si256(a2, avx2_gf_mul_vec(a3, lo23, hi23, mask_0f));
+                    a2 = _mm256_xor_si256(a2, a0);
+                    a3 = _mm256_xor_si256(a3, a1);
+                    if constexpr (!Z02) {
+                        a0 = _mm256_xor_si256(a0, avx2_gf_mul_vec(a2, lo02, hi02, mask_0f));
+                        a1 = _mm256_xor_si256(a1, avx2_gf_mul_vec(a3, lo02, hi02, mask_0f));
+                    }
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + i), a0);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + i), a1);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + i), a2);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + i), a3);
+                }
+            }
+        }
+        if (vec_end < nbytes) {
+            for (uint32_t r = 0u; r < quarter; ++r) {
+                uint8_t* row_base = base + static_cast<size_t>(r) * row_stride;
+                gf8_r4_inv_tail(row_base, row_base + q_step,
+                                row_base + 2u * q_step, row_base + 3u * q_step,
+                                vec_end, nbytes, tw02, tw01, tw23);
+            }
+        }
+    }
+
+    static void gf8_r4_fwd_batch(uint8_t* base, uint32_t quarter,
+                                 size_t row_stride, size_t nbytes,
+                                 uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) gf8_r4_fwd_batch_t<true, true>(base, quarter, row_stride, nbytes, 0u, 0u, tw23);
+            else gf8_r4_fwd_batch_t<true, false>(base, quarter, row_stride, nbytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) gf8_r4_fwd_batch_t<false, true>(base, quarter, row_stride, nbytes, tw02, 0u, tw23);
+            else gf8_r4_fwd_batch_t<false, false>(base, quarter, row_stride, nbytes, tw02, tw01, tw23);
+        }
+    }
+
+    static void gf8_r4_inv_batch(uint8_t* base, uint32_t quarter,
+                                 size_t row_stride, size_t nbytes,
+                                 uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) gf8_r4_inv_batch_t<true, true>(base, quarter, row_stride, nbytes, 0u, 0u, tw23);
+            else gf8_r4_inv_batch_t<true, false>(base, quarter, row_stride, nbytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) gf8_r4_inv_batch_t<false, true>(base, quarter, row_stride, nbytes, tw02, 0u, tw23);
+            else gf8_r4_inv_batch_t<false, false>(base, quarter, row_stride, nbytes, tw02, tw01, tw23);
+        }
+    }
+
     template <int Rows, bool Row0Ones>
     CHEETAH_NOINLINE static void gf8_matmul_4out_t(uint8_t* const* __restrict dsts,
                                                    const uint8_t* const* __restrict srcs,
@@ -474,6 +786,230 @@ struct Avx2LutOps {
             const __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + off + 32u));
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off + 32u),
                                 _mm256_xor_si256(d1, _mm256_xor_si256(p0, p2)));
+        }
+    }
+
+    static CHEETAH_FORCE_INLINE void avx2_tower_r2_fwd_step64(
+        uint8_t* __restrict x, uint8_t* __restrict y, size_t off,
+        __m256i lo0, __m256i hi0, __m256i lo1, __m256i hi1,
+        __m256i lo2, __m256i hi2, __m256i mask_0f) noexcept {
+        const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + off));
+        const __m256i lo_a = _mm256_and_si256(y0, mask_0f);
+        const __m256i hi_a = _mm256_and_si256(_mm256_srli_epi16(y0, 4), mask_0f);
+        const __m256i p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo0, lo_a),
+                                            _mm256_shuffle_epi8(hi0, hi_a));
+        const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + off + 32u));
+        const __m256i lo_b = _mm256_and_si256(y1, mask_0f);
+        const __m256i p1_lo = _mm256_shuffle_epi8(lo1, lo_b);
+        const __m256i lo_s = _mm256_xor_si256(lo_a, lo_b);
+        const __m256i hi_b = _mm256_and_si256(_mm256_srli_epi16(y1, 4), mask_0f);
+        const __m256i p1 = _mm256_xor_si256(p1_lo, _mm256_shuffle_epi8(hi1, hi_b));
+        const __m256i hi_s = _mm256_xor_si256(hi_a, hi_b);
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + off));
+        const __m256i nx0 = _mm256_xor_si256(x0, _mm256_xor_si256(p0, p1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(x + off), nx0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + off), _mm256_xor_si256(nx0, y0));
+        const __m256i p2 = _mm256_xor_si256(_mm256_shuffle_epi8(lo2, lo_s),
+                                            _mm256_shuffle_epi8(hi2, hi_s));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + off + 32u));
+        const __m256i nx1 = _mm256_xor_si256(x1, _mm256_xor_si256(p0, p2));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(x + off + 32u), nx1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + off + 32u), _mm256_xor_si256(nx1, y1));
+    }
+
+    static CHEETAH_FORCE_INLINE void avx2_tower_r2_inv_step64(
+        uint8_t* __restrict x, uint8_t* __restrict y, size_t off,
+        __m256i lo0, __m256i hi0, __m256i lo1, __m256i hi1,
+        __m256i lo2, __m256i hi2, __m256i mask_0f) noexcept {
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + off));
+        const __m256i ny0 = _mm256_xor_si256(
+            x0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + off)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + off), ny0);
+        const __m256i lo_a = _mm256_and_si256(ny0, mask_0f);
+        const __m256i hi_a = _mm256_and_si256(_mm256_srli_epi16(ny0, 4), mask_0f);
+        const __m256i p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo0, lo_a),
+                                            _mm256_shuffle_epi8(hi0, hi_a));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + off + 32u));
+        const __m256i ny1 = _mm256_xor_si256(
+            x1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + off + 32u)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + off + 32u), ny1);
+        const __m256i lo_b = _mm256_and_si256(ny1, mask_0f);
+        const __m256i p1_lo = _mm256_shuffle_epi8(lo1, lo_b);
+        const __m256i lo_s = _mm256_xor_si256(lo_a, lo_b);
+        const __m256i hi_b = _mm256_and_si256(_mm256_srli_epi16(ny1, 4), mask_0f);
+        const __m256i p1 = _mm256_xor_si256(p1_lo, _mm256_shuffle_epi8(hi1, hi_b));
+        const __m256i hi_s = _mm256_xor_si256(hi_a, hi_b);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(x + off),
+                            _mm256_xor_si256(x0, _mm256_xor_si256(p0, p1)));
+        const __m256i p2 = _mm256_xor_si256(_mm256_shuffle_epi8(lo2, lo_s),
+                                            _mm256_shuffle_epi8(hi2, hi_s));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(x + off + 32u),
+                            _mm256_xor_si256(x1, _mm256_xor_si256(p0, p2)));
+    }
+
+    CHEETAH_NOINLINE static void tower_r2_fwd_planar_general(uint8_t* __restrict x,
+                                                             uint8_t* __restrict y,
+                                                             uint8_t k0, uint8_t k1, uint8_t k2,
+                                                             size_t bytes) noexcept {
+        const __m256i lo0 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k0]);
+        const __m256i hi0 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k0]);
+        const __m256i lo1 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k1]);
+        const __m256i hi1 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k1]);
+        const __m256i lo2 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k2]);
+        const __m256i hi2 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k2]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+            avx2_tower_r2_fwd_step64(x, y, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r2_inv_planar_general(uint8_t* __restrict x,
+                                                             uint8_t* __restrict y,
+                                                             uint8_t k0, uint8_t k1, uint8_t k2,
+                                                             size_t bytes) noexcept {
+        const __m256i lo0 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k0]);
+        const __m256i hi0 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k0]);
+        const __m256i lo1 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k1]);
+        const __m256i hi1 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k1]);
+        const __m256i lo2 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k2]);
+        const __m256i hi2 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k2]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+            avx2_tower_r2_inv_step64(x, y, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r2_fwd_2pair_planar_general(
+        uint8_t* __restrict x0, uint8_t* __restrict y0,
+        uint8_t* __restrict x1, uint8_t* __restrict y1,
+        uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
+        const __m256i lo0 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k0]);
+        const __m256i hi0 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k0]);
+        const __m256i lo1 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k1]);
+        const __m256i hi1 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k1]);
+        const __m256i lo2 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k2]);
+        const __m256i hi2 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k2]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+            avx2_tower_r2_fwd_step64(x0, y0, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+        }
+        for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+            avx2_tower_r2_fwd_step64(x1, y1, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r2_inv_2pair_planar_general(
+        uint8_t* __restrict x0, uint8_t* __restrict y0,
+        uint8_t* __restrict x1, uint8_t* __restrict y1,
+        uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
+        const __m256i lo0 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k0]);
+        const __m256i hi0 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k0]);
+        const __m256i lo1 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k1]);
+        const __m256i hi1 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k1]);
+        const __m256i lo2 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k2]);
+        const __m256i hi2 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k2]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+            avx2_tower_r2_inv_step64(x0, y0, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+        }
+        for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+            avx2_tower_r2_inv_step64(x1, y1, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r2_fwd_planar_general_batch(
+        uint8_t* base, uint32_t count, size_t row_stride, size_t pair_step,
+        uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
+        const __m256i lo0 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k0]);
+        const __m256i hi0 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k0]);
+        const __m256i lo1 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k1]);
+        const __m256i hi1 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k1]);
+        const __m256i lo2 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k2]);
+        const __m256i hi2 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k2]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        for (uint32_t r = 0u; r < count; ++r) {
+            uint8_t* row_base = base + static_cast<size_t>(r) * row_stride;
+            uint8_t* x = row_base;
+            uint8_t* y = row_base + pair_step;
+            for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+                avx2_tower_r2_fwd_step64(x, y, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r2_inv_planar_general_batch(
+        uint8_t* base, uint32_t count, size_t row_stride, size_t pair_step,
+        uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
+        const __m256i lo0 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k0]);
+        const __m256i hi0 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k0]);
+        const __m256i lo1 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k1]);
+        const __m256i hi1 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k1]);
+        const __m256i lo2 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k2]);
+        const __m256i hi2 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k2]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        for (uint32_t r = 0u; r < count; ++r) {
+            uint8_t* row_base = base + static_cast<size_t>(r) * row_stride;
+            uint8_t* x = row_base;
+            uint8_t* y = row_base + pair_step;
+            for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+                avx2_tower_r2_inv_step64(x, y, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r2_fwd_2batch_planar_general(
+        uint8_t* base0, uint8_t* base1, uint32_t count, size_t row_stride, size_t pair_step,
+        uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
+        const __m256i lo0 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k0]);
+        const __m256i hi0 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k0]);
+        const __m256i lo1 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k1]);
+        const __m256i hi1 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k1]);
+        const __m256i lo2 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k2]);
+        const __m256i hi2 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k2]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        for (uint32_t r = 0u; r < count; ++r) {
+            uint8_t* row_base = base0 + static_cast<size_t>(r) * row_stride;
+            uint8_t* x = row_base;
+            uint8_t* y = row_base + pair_step;
+            for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+                avx2_tower_r2_fwd_step64(x, y, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+            }
+        }
+        for (uint32_t r = 0u; r < count; ++r) {
+            uint8_t* row_base = base1 + static_cast<size_t>(r) * row_stride;
+            uint8_t* x = row_base;
+            uint8_t* y = row_base + pair_step;
+            for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+                avx2_tower_r2_fwd_step64(x, y, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r2_inv_2batch_planar_general(
+        uint8_t* base0, uint8_t* base1, uint32_t count, size_t row_stride, size_t pair_step,
+        uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
+        const __m256i lo0 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k0]);
+        const __m256i hi0 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k0]);
+        const __m256i lo1 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k1]);
+        const __m256i hi1 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k1]);
+        const __m256i lo2 = avx2_broadcast_16B(kSplitNibbleTbl.lo[k2]);
+        const __m256i hi2 = avx2_broadcast_16B(kSplitNibbleTbl.hi[k2]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        for (uint32_t r = 0u; r < count; ++r) {
+            uint8_t* row_base = base0 + static_cast<size_t>(r) * row_stride;
+            uint8_t* x = row_base;
+            uint8_t* y = row_base + pair_step;
+            for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+                avx2_tower_r2_inv_step64(x, y, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+            }
+        }
+        for (uint32_t r = 0u; r < count; ++r) {
+            uint8_t* row_base = base1 + static_cast<size_t>(r) * row_stride;
+            uint8_t* x = row_base;
+            uint8_t* y = row_base + pair_step;
+            for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+                avx2_tower_r2_inv_step64(x, y, off, lo0, hi0, lo1, hi1, lo2, hi2, mask_0f);
+            }
         }
     }
 

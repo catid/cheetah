@@ -34,13 +34,27 @@ struct PortableKernelTable {
                             size_t offset,
                             size_t len) noexcept;
 
-    // Pure-GF(2^8) LCH Radix-2 butterflies
+    // Pure-GF(2^8) LCH Radix-2 and fused Radix-4 butterflies
     void (*gf8_r2_fwd)(uint8_t* __restrict x, uint8_t* __restrict y,
                        size_t nbytes, uint8_t w) noexcept;
     void (*gf8_r2_inv)(uint8_t* __restrict x, uint8_t* __restrict y,
                        size_t nbytes, uint8_t w) noexcept;
     void (*gf8_r2_inv_zero_hi)(uint8_t* __restrict x, uint8_t* __restrict y,
                                size_t nbytes, uint8_t w) noexcept;
+    void (*gf8_r4_fwd)(uint8_t* __restrict p0, uint8_t* __restrict p1,
+                       uint8_t* __restrict p2, uint8_t* __restrict p3,
+                       size_t nbytes,
+                       uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept;
+    void (*gf8_r4_inv)(uint8_t* __restrict p0, uint8_t* __restrict p1,
+                       uint8_t* __restrict p2, uint8_t* __restrict p3,
+                       size_t nbytes,
+                       uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept;
+    void (*gf8_r4_fwd_batch)(uint8_t* base, uint32_t quarter,
+                             size_t row_stride, size_t nbytes,
+                             uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept;
+    void (*gf8_r4_inv_batch)(uint8_t* base, uint32_t quarter,
+                             size_t row_stride, size_t nbytes,
+                             uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept;
 
     // Planar 64B ALTMAP ([32B lo | 32B hi] repeating, bytes % 64 == 0) GF(2^16) Tower primitives
     void (*deinterleave_64B)(uint8_t* __restrict dst_planar,
@@ -59,6 +73,28 @@ struct PortableKernelTable {
                                 const TowerTwiddle& tw, size_t bytes) noexcept;
     void (*tower_r2_inv_zero_hi_planar)(uint8_t* __restrict x, uint8_t* __restrict y,
                                         const TowerTwiddle& tw, size_t bytes) noexcept;
+    void (*tower_r4_fwd_planar)(uint8_t* __restrict p0, uint8_t* __restrict p1,
+                                uint8_t* __restrict p2, uint8_t* __restrict p3,
+                                const TowerTwiddle& tw02,
+                                const TowerTwiddle& tw01,
+                                const TowerTwiddle& tw23,
+                                size_t bytes) noexcept;
+    void (*tower_r4_inv_planar)(uint8_t* __restrict p0, uint8_t* __restrict p1,
+                                uint8_t* __restrict p2, uint8_t* __restrict p3,
+                                const TowerTwiddle& tw02,
+                                const TowerTwiddle& tw01,
+                                const TowerTwiddle& tw23,
+                                size_t bytes) noexcept;
+    void (*tower_r4_fwd_planar_batch)(uint8_t* base, uint32_t quarter,
+                                      size_t row_stride, size_t bytes,
+                                      const TowerTwiddle& tw02,
+                                      const TowerTwiddle& tw01,
+                                      const TowerTwiddle& tw23) noexcept;
+    void (*tower_r4_inv_planar_batch)(uint8_t* base, uint32_t quarter,
+                                      size_t row_stride, size_t bytes,
+                                      const TowerTwiddle& tw02,
+                                      const TowerTwiddle& tw01,
+                                      const TowerTwiddle& tw23) noexcept;
 
     // Full Regime 2A (FAFFT Variants 3A / 3B / 4B / 4C) kernel table for this ISA
     const fafft::r2a::R2AKernelTable* r2a;
