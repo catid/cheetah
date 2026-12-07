@@ -5217,6 +5217,59 @@ void test_adversarial_api_misuse() {
             CHECK(c.correct(S, null_mut_orig, mr_v, od_v, op_v, CHEETAH_CORRECT_ALL, &rep, cws) ==
                   CHEETAH_INVALID_ARGUMENT);
             verify_rep_untouched(rep, idx, 4u);
+
+            // Wrapping custom pointer-table range (base near UINTPTR_MAX, size() == K) -> INVALID_ARGUMENT
+            // without ever dereferencing the wrapping table (incl. mixed direct/typed locate & correct!).
+            struct WrappingConstVoidRange {
+                size_t n;
+                const void* const* data() const noexcept {
+                    return reinterpret_cast<const void* const*>(
+                        std::numeric_limits<uintptr_t>::max() - sizeof(void*) + 1u);
+                }
+                size_t size() const noexcept { return n; }
+            };
+            struct WrappingMutVoidRange {
+                size_t n;
+                void* const* data() const noexcept {
+                    return reinterpret_cast<void* const*>(
+                        std::numeric_limits<uintptr_t>::max() - sizeof(void*) + 1u);
+                }
+                size_t size() const noexcept { return n; }
+            };
+            WrappingConstVoidRange wrap_const_orig{K};
+            WrappingMutVoidRange wrap_mut_orig{K};
+            CHECK(c.encode(S, wrap_const_orig, mr_v, ews) == CHEETAH_INVALID_ARGUMENT);
+            CHECK(c.decode(S, wrap_const_orig, cr_v, od_v, ews) == CHEETAH_INVALID_ARGUMENT);
+            CHECK(c.verify(S, wrap_const_orig, cr_v, vws) == CHEETAH_INVALID_ARGUMENT);
+            rep = make_rep(idx, 4u);
+            CHECK(c.locate(S, wrap_const_orig, cr_v, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
+            verify_rep_untouched(rep, idx, 4u);
+            rep = make_rep(idx, 4u);
+            CHECK(c.correct(S, wrap_mut_orig, cr_v, od_v, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
+            verify_rep_untouched(rep, idx, 4u);
+            rep = make_rep(idx, 4u);
+            CHECK(c.correct(S, wrap_mut_orig, mr_v, od_v, op_v, CHEETAH_CORRECT_ALL, &rep, cws) ==
+                  CHEETAH_INVALID_ARGUMENT);
+            verify_rep_untouched(rep, idx, 4u);
+
+            // Mixed-invalid C++20 precedence: s <= R, s_D > 0, misaligned erased out_orig_raw[0]
+            // takes precedence (BAD_ALIGNMENT) over out_report overlapping parity dest table out_rec_raw!
+            {
+                std::vector<uint8_t*> mo_e1 = mo_v;
+                mo_e1[0] = nullptr;
+                std::vector<uint8_t*> od_mis = od_v;
+                od_mis[0] = out_d.data() + 1u;  // 1B misaligned
+                union {
+                    CheetahErrorReport rep_slot;
+                    uint8_t* ptrs[8];
+                } op_alias{};
+                op_alias.rep_slot = make_rep(idx, 4u);
+                const CheetahErrorReport saved_rep = op_alias.rep_slot;
+                std::span<uint8_t*> sp_op_alias(op_alias.ptrs, R);
+                CHECK(c.correct(S, mo_e1, mr_v, od_mis, sp_op_alias, CHEETAH_CORRECT_ALL,
+                                &op_alias.rep_slot, cws) == CHEETAH_BAD_ALIGNMENT);
+                CHECK(std::memcmp(&op_alias.rep_slot, &saved_rep, sizeof(CheetahErrorReport)) == 0);
+            }
         }
 
         // 3d. Astra P2: AlignedBuffer::ensure(SIZE_MAX) strong exception safety (old buffer & bytes preserved!)
