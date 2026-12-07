@@ -269,14 +269,11 @@ CHEETAH_EXPORT const char* cheetah_engine_name(CheetahEngine engine) {
     EngInt raw = 0;
     std::memcpy(&raw, &engine, sizeof(raw));
     switch (raw) {
-        case static_cast<EngInt>(CHEETAH_ENGINE_AUTO):         return "AUTO";
-        case static_cast<EngInt>(CHEETAH_ENGINE_DIRECT):       return "DIRECT";
-        case static_cast<EngInt>(CHEETAH_ENGINE_GF256_LCH):    return "GF256_LCH";
-        case static_cast<EngInt>(CHEETAH_ENGINE_TOWER_LCH):    return "TOWER_LCH_GF65536";
-        case static_cast<EngInt>(CHEETAH_ENGINE_FAFFT):        return "FAFFT_LCH";
-        case static_cast<EngInt>(CHEETAH_ENGINE_FAFFT_DIRECT): return "FAFFT_DIRECT_3A";
-        case static_cast<EngInt>(CHEETAH_ENGINE_FAFFT_DEG4):   return "FAFFT_DEG4_4B";
-        default:                                               return "UNKNOWN_ENGINE";
+        case static_cast<EngInt>(CHEETAH_ENGINE_AUTO):      return "AUTO";
+        case static_cast<EngInt>(CHEETAH_ENGINE_DIRECT):    return "DIRECT";
+        case static_cast<EngInt>(CHEETAH_ENGINE_GF256_LCH): return "GF256_LCH";
+        case static_cast<EngInt>(CHEETAH_ENGINE_TOWER_LCH): return "TOWER_LCH_GF65536";
+        default:                                            return "UNKNOWN_ENGINE";
     }
 }
 

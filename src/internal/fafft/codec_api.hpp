@@ -301,12 +301,9 @@ struct CheckedWorkspaceLayout {
 enum class CodecFamily : uint8_t {
     ReferenceOracleGF256 = 0,
     ReferenceOracleGF65536,
-    ReferenceOracleFrobeniusARS,  // Pure-scalar GF(2^8)-linear CRT + Hasse oracle (Regime 2A ground truth)
     Regime0_AffineGFNI,      // N <= 64, direct GFNI matrix / pruned affine
     Regime1_LCH_GF256,       // N <= 256, GF(2^8) LCH-AFFT
-    Regime2A_FrobeniusARS,   // N <= 32,896, GF(2^16)/GF(2^8) Frobenius-Folded ARS + Hasse
-    Regime2A_FrobeniusDeg4,  // N <= 65,536+, GF(2^32)/GF(2^8) Degree-4 Frobenius + LCH
-    Regime2B_TowerLCH,       // N <= 65,536, GF(2^16) quadratic tower LCH-AFFT
+    Regime2B_TowerLCH,       // N <= 65,536 (GF(2^16)) / N <= 16,777,216 (GF(2^32)) tower LCH-AFFT
     Baseline_SplitNibble,    // Leopard / PSHUFB split-nibble baseline
     Baseline_GFNI_Standard,  // Standard Cantor GFNI baseline
     Baseline_ISAL            // Intel ISA-L (when available)
@@ -386,7 +383,7 @@ struct AlgebraicBasis {
 };
 
 struct ScheduleConfig {
-    CodecFamily family = CodecFamily::Regime2A_FrobeniusARS;
+    CodecFamily family = CodecFamily::Regime2B_TowerLCH;
     uint32_t N = 0;                       // Total shards (K + M)
     uint32_t K = 0;                       // Systematic data shards
     uint32_t M = 0;                       // Parity shards (N - K)
@@ -434,8 +431,7 @@ enum class ShardECFamily : uint8_t {
     DirectGF16,       // Regime0DirectGF65536 / PortableDirectGF65536
     Regime1GF8LCH,    // Regime1GF256LCH / PortableLCHGF256
     PhiLCH16,         // Regime2BTowerLCH / PortableTowerLCH
-    PhiLCH32,         // Regime2BTowerLCH32 (GF(2^32) up to 2^24)
-    FafftVerifyOnly   // Regime2A FAFFT 3A/3B/4B/4C (verify supported; correct/locate -> UNSUPPORTED)
+    PhiLCH32          // Regime2BTowerLCH32 (GF(2^32) up to 2^24)
 };
 
 // Complete read-only wire descriptor exposed by IErasureCodec::describe_shard_ec().
@@ -447,7 +443,7 @@ struct ShardECWireDescriptor {
 
     uint8_t  field_bits = 8u;           // 8, 16, or 32
     uint8_t  sym_bytes = 1u;            // 1, 2, or 4
-    uint16_t packet_bytes = 64u;        // 64 (GF8/GF16) or 128 (GF32: PhiLCH32 / FAFFT 4B/4C)
+    uint16_t packet_bytes = 64u;        // 64 (GF8/GF16) or 128 (GF32: PhiLCH32)
     bool     planar_altmap = true;      // true: 64B [32B lo|32B hi] GF16 or 128B [32B b0..b3] GF32
     uint8_t  tower_alpha = 0x20u;       // GF(2^16) tower parameter alpha (Tr(alpha) == 1)
     uint16_t tower_beta = 0x2000u;      // GF(2^32) tower parameter beta (Tr_{GF16/F2}(beta) == 1)
@@ -682,11 +678,8 @@ inline const char* to_string(CodecFamily f) noexcept {
     switch (f) {
         case CodecFamily::ReferenceOracleGF256: return "ReferenceOracleGF256";
         case CodecFamily::ReferenceOracleGF65536: return "ReferenceOracleGF65536";
-        case CodecFamily::ReferenceOracleFrobeniusARS: return "ReferenceOracleFrobeniusARS";
         case CodecFamily::Regime0_AffineGFNI: return "Regime0_AffineGFNI";
         case CodecFamily::Regime1_LCH_GF256: return "Regime1_LCH_GF256";
-        case CodecFamily::Regime2A_FrobeniusARS: return "Regime2A_FrobeniusARS";
-        case CodecFamily::Regime2A_FrobeniusDeg4: return "Regime2A_FrobeniusDeg4";
         case CodecFamily::Regime2B_TowerLCH: return "Regime2B_TowerLCH";
         case CodecFamily::Baseline_SplitNibble: return "Baseline_SplitNibble";
         case CodecFamily::Baseline_GFNI_Standard: return "Baseline_GFNI_Standard";

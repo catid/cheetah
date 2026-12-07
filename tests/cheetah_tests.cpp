@@ -428,7 +428,8 @@ void test_pre_init_and_diagnostics() {
     CHECK(std::strcmp(cheetah_result_string(CHEETAH_DATA_CORRUPTED), "CHEETAH_DATA_CORRUPTED") == 0);
     CHECK(std::strcmp(cheetah_result_string(CHEETAH_UNCORRECTABLE), "CHEETAH_UNCORRECTABLE") == 0);
     CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_DIRECT), "DIRECT") == 0);
-    CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_FAFFT), "FAFFT_LCH") == 0);
+    CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_GF256_LCH), "GF256_LCH") == 0);
+    CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_TOWER_LCH), "TOWER_LCH_GF65536") == 0);
     CHECK(cheetah_detected_isa() != CHEETAH_ISA_AUTO);
     CHECK(cheetah::detected_isa() == cheetah_detected_isa());
     CHECK(std::strlen(cheetah_isa_name(cheetah_detected_isa())) > 0u);
@@ -473,8 +474,6 @@ void test_error_codes() {
         CHECK(cheetah_plan_create(65530u, 7u, 256, &unsup, &plan) == CHEETAH_UNSUPPORTED);
         unsup.engine = CHEETAH_ENGINE_GF256_LCH;
         CHECK(cheetah_plan_create(250u, 7u, 256, &unsup, &plan) == CHEETAH_UNSUPPORTED);
-        unsup.engine = CHEETAH_ENGINE_FAFFT_DIRECT;
-        CHECK(cheetah_plan_create(32800u, 100u, 256, &unsup, &plan) == CHEETAH_UNSUPPORTED);
     }
     CHECK(cheetah_plan_create(8, 4, 0, nullptr, &plan) == CHEETAH_INVALID_SIZE);
     CHECK(cheetah_plan_create(8, 4, 63, nullptr, &plan) == CHEETAH_INVALID_SIZE);
@@ -487,7 +486,7 @@ void test_error_codes() {
     bad_opts = cheetah_options_default();
     bad_opts.flags = 1u;
     CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
-    for (int bad_eng_val : {7, 99, -1}) {
+    for (int bad_eng_val : {4, 5, 6, 7, 99, -1}) {
         bad_opts = cheetah_options_default();
         const auto v = static_cast<std::underlying_type_t<CheetahEngine>>(bad_eng_val);
         std::memcpy(&bad_opts.engine, &v, sizeof(v));
@@ -530,12 +529,6 @@ void test_error_codes() {
     CheetahOptions uopts = cheetah_options_default();
     uopts.engine = CHEETAH_ENGINE_GF256_LCH;
     CHECK(cheetah_plan_create(200, 57, 256, &uopts, &plan) == CHEETAH_UNSUPPORTED);
-    uopts.engine = CHEETAH_ENGINE_FAFFT;
-    CHECK(cheetah_plan_create(8, 0, 256, &uopts, &plan) == CHEETAH_UNSUPPORTED);
-    uopts.engine = CHEETAH_ENGINE_FAFFT_DIRECT;
-    CHECK(cheetah_plan_create(32000, 897, 256, &uopts, &plan) == CHEETAH_UNSUPPORTED);
-    uopts.engine = CHEETAH_ENGINE_FAFFT_DEG4;
-    CHECK(cheetah_plan_create(1, 0, 256, &uopts, &plan) == CHEETAH_UNSUPPORTED);
 
     // Valid plan error checks.
     CHECK(cheetah_plan_create(8, 4, 256, nullptr, &plan) == CHEETAH_SUCCESS);
@@ -749,9 +742,9 @@ void test_full_range_and_all_engines() {
         {1024,  256,  256,  4, true},   // N = 1280 MT
         {3072,  1024, 256,  4, true},   // N = 4096 MT
         {12288, 4096, 128,  8, true},   // N = 16384 MT (incl. DECODE_ALL)
-        {24480, 8160, 128,  8, true},   // N = 32640 (3B Rem block-aligned Hasse promotion + DECODE_ALL)
-        {28672, 4096, 128,  8, true},   // N = 32768 (Hasse extension + DECODE_ALL)
-        {28800, 4096, 128,  8, true},   // N = 32896 (max 16-bit FAFFT+Hasse + DECODE_ALL)
+        {24480, 8160, 128,  8, true},   // N = 32640 (incl. DECODE_ALL)
+        {28672, 4096, 128,  8, true},   // N = 32768 (incl. DECODE_ALL)
+        {28800, 4096, 128,  8, true},   // N = 32896 (incl. DECODE_ALL)
         {45056, 4096, 64,   8, true},   // N = 49152 (incl. DECODE_ALL)
         {61440, 4096, 64,   8, true},   // N = 65536 (full 16-bit limit + DECODE_ALL)
         {1024,  256,  1024, 0, true},   // num_threads = 0 (auto-tuned!)
@@ -776,22 +769,14 @@ void test_full_range_and_all_engines() {
         {CHEETAH_ENGINE_TOWER_LCH,    10,    4,    256, 1},
         {CHEETAH_ENGINE_TOWER_LCH,    256,   64,   256, 4},
         {CHEETAH_ENGINE_TOWER_LCH,    3072,  1024, 128, 4},
-        {CHEETAH_ENGINE_FAFFT,        10,    4,    256, 1},
-        {CHEETAH_ENGINE_FAFFT,        256,   64,   256, 4},
-        {CHEETAH_ENGINE_FAFFT,        24480, 8160, 64,  8},  // N = 32640 Variant 3B Rem (96 Hasse parity slots)
-        {CHEETAH_ENGINE_FAFFT,        28800, 4096, 64,  8},  // N = 32896 Variant 3B Hasse!
-        {CHEETAH_ENGINE_FAFFT,        45056, 4096, 64,  8},  // N = 49152 auto-promotes to Deg-4 4B
-        {CHEETAH_ENGINE_FAFFT_DIRECT, 256,   64,   256, 4},  // Variant 3A
-        {CHEETAH_ENGINE_FAFFT_DIRECT, 28800, 4096, 64,  8},  // Variant 3A Hasse!
-        {CHEETAH_ENGINE_FAFFT_DEG4,   256,   64,   256, 4},  // Variant 4B
-        {CHEETAH_ENGINE_FAFFT_DEG4,   61440, 4096, 64,  8},  // Variant 4B N = 65536!
+        {CHEETAH_ENGINE_TOWER_LCH,    61440, 4096, 64,  8},
     };
 
     for (const auto& fc : forced_cases) {
         verify_plan_all_patterns(fc.K, fc.R, fc.S, fc.eng, fc.threads,
                                  /*check_zero_alloc=*/true, /*check_decode_all=*/true);
     }
-    std::printf("[PASS] all 6 explicit engines verified across 1T/MT with ZERO hot-path heap allocs\n");
+    std::printf("[PASS] all explicit engines verified across 1T/MT with ZERO hot-path heap allocs\n");
 }
 
 int read_process_thread_count() {
@@ -825,7 +810,7 @@ void test_const_prot_read_and_no_thread_leak() {
 
 #if defined(__unix__) || defined(__APPLE__)
     // 2. Regression test for [V-CHEETAH-BUG-1]: mprotect(PROT_READ) on ALL surviving
-    //    original AND surviving parity shards across ALL 6 engines under CHEETAH_DECODE_ALL
+    //    original AND surviving parity shards across all engines under CHEETAH_DECODE_ALL
     //    (both pure partial-parity loss AND mixed data + partial-parity loss!).
     const long page_sz_raw = sysconf(_SC_PAGESIZE);
     const size_t page_sz = (page_sz_raw > 0) ? static_cast<size_t>(page_sz_raw) : size_t(4096u);
@@ -836,9 +821,6 @@ void test_const_prot_read_and_no_thread_leak() {
         {CHEETAH_ENGINE_DIRECT,       12, 4},
         {CHEETAH_ENGINE_GF256_LCH,    48, 16},
         {CHEETAH_ENGINE_TOWER_LCH,    192, 64},
-        {CHEETAH_ENGINE_FAFFT,        192, 64},
-        {CHEETAH_ENGINE_FAFFT_DIRECT, 192, 64},
-        {CHEETAH_ENGINE_FAFFT_DEG4,   192, 64},
     };
 
     // Test mprotect(PROT_READ) on BOTH the host's detected ISA and portable Scalar/AVX2!
@@ -1002,7 +984,7 @@ void test_multi_isa_interop_and_backends() {
     CHECK(std::find(avail.begin(), avail.end(), CHEETAH_ISA_SCALAR) != avail.end());
     CHECK(avail[0] == cheetah_detected_isa());
 
-    // 1. Cross-ISA bit-exact wire-format interop across ALL 6 engines and all rate profiles!
+    // 1. Cross-ISA bit-exact wire-format interop across all engines and all rate profiles!
     struct InteropCase { CheetahEngine eng; uint32_t K; uint32_t R; size_t S; };
     const std::vector<InteropCase> interop_cases = {
         {CHEETAH_ENGINE_DIRECT,       16,   1,   256},  // RAID-5
@@ -1016,11 +998,6 @@ void test_multi_isa_interop_and_backends() {
         {CHEETAH_ENGINE_TOWER_LCH,    64,   256, 256},  // Tower LCH LowRate
         {CHEETAH_ENGINE_TOWER_LCH,    300,   212,   256},  // Tower LCH HighRate (N=512)
         {CHEETAH_ENGINE_TOWER_LCH,    40000, 25536, 64},   // Tower LCH Spillover HighRate (N=65536)
-        {CHEETAH_ENGINE_FAFFT,        256,   64,    256},  // FAFFT 3B Hasse-free
-        {CHEETAH_ENGINE_FAFFT,        28672, 4096, 64},  // FAFFT 3B Hasse extension (N > 32,640)
-        {CHEETAH_ENGINE_FAFFT_DIRECT, 256,   64,  256},  // FAFFT 3A Direct
-        {CHEETAH_ENGINE_FAFFT_DEG4,   256,   64,  256},  // FAFFT 4B Deg-4 (M2=1)
-        {CHEETAH_ENGINE_FAFFT_DEG4,   16000, 2000, 64},  // FAFFT 4B Deg-4 (M2=2 outer Taylor!)
     };
 
     const CheetahCpuIsa ref_isa = avail[0];
@@ -1222,12 +1199,12 @@ void test_multi_isa_interop_and_backends() {
         }
     }
 
-    // 3. Full 5-pattern stress (incl. Hasse N = 32,768 and MT) on every non-default ISA!
+    // 3. Full 5-pattern stress (incl. N = 32,768 and MT) on every non-default ISA!
     for (CheetahCpuIsa isa : avail) {
         if (isa == ref_isa) continue;
         verify_plan_all_patterns(256, 64, 256, CHEETAH_ENGINE_AUTO, 4, true, true, isa);
         if (!(test_under_sanitizer() && isa == CHEETAH_ISA_SCALAR)) {
-            verify_plan_all_patterns(28672, 4096, 64, CHEETAH_ENGINE_FAFFT, 4, true, false, isa);
+            verify_plan_all_patterns(28672, 4096, 64, CHEETAH_ENGINE_TOWER_LCH, 4, true, false, isa);
         }
     }
 
@@ -1597,7 +1574,7 @@ void test_large_n_4m() {
     }
 
     // 2. Cross-ISA bit-exact encode + decode wire parity & hint/thread invariance
-    //    for BOTH PhiLCH32 (TOWER_LCH) and Variant 4C (FAFFT_DEG4) at N > 65,536!
+    //    for PhiLCH32 (TOWER_LCH) at N > 65,536!
     {
         const CheetahCpuIsa isa_list[] = {
             CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
@@ -1607,8 +1584,6 @@ void test_large_n_4m() {
             {CHEETAH_ENGINE_TOWER_LCH,  65281u,   256u,  64u},
             {CHEETAH_ENGINE_TOWER_LCH,  65281u,   256u, 192u},
             {CHEETAH_ENGINE_TOWER_LCH, 130072u,  1000u, 128u},
-            {CHEETAH_ENGINE_FAFFT_DEG4, 65281u,   256u,  64u},
-            {CHEETAH_ENGINE_FAFFT_DEG4, 65281u,   256u, 192u},
         };
         for (const auto& xc : xcases) {
             cheetah::AlignedBuffer orig_slab(static_cast<size_t>(xc.K) * xc.S);
@@ -1694,24 +1669,7 @@ void test_large_n_4m() {
         }
     }
 
-    // 3. Variant 4C (CHEETAH_ENGINE_FAFFT & CHEETAH_ENGINE_FAFFT_DEG4) up to N = 4,194,304
-    {
-        struct V4CCase { CheetahEngine engine; uint32_t K; uint32_t R; size_t S; uint32_t threads; bool full; };
-        const V4CCase v4c_cases[] = {
-            {CHEETAH_ENGINE_FAFFT,      65281u,   256u,  64u,  4u, true},
-            {CHEETAH_ENGINE_FAFFT_DEG4, 65281u,   256u, 192u,  4u, true},
-            {CHEETAH_ENGINE_FAFFT_DEG4, 130072u, 1000u, 128u,  8u, true},
-            {CHEETAH_ENGINE_FAFFT_DEG4, 4177664u, 256u,  64u, 16u, false},
-            {CHEETAH_ENGINE_FAFFT_DEG4, 4177665u, 256u,  64u, 16u, false},
-            {CHEETAH_ENGINE_FAFFT_DEG4, 4194048u, 256u,  64u, 16u, true},
-        };
-        for (const auto& tc : v4c_cases) {
-            if (test_under_tsan() && (tc.K + tc.R) > 262144u) continue;
-            verify_large_n_case(tc.K, tc.R, tc.S, tc.engine, tc.threads, CHEETAH_ISA_AUTO, true, ++seed, tc.full);
-        }
-    }
-
-    // 4. mprotect(PROT_READ) const-safety on N = 65,537 for BOTH PhiLCH32 and Variant 4C!
+    // 3. mprotect(PROT_READ) const-safety on N = 65,537 for PhiLCH32!
 #if defined(__unix__) || defined(__APPLE__)
     {
         const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
@@ -1719,7 +1677,7 @@ void test_large_n_4m() {
         const size_t S = 64u;
         const size_t data_bytes = ((static_cast<size_t>(K) * S + page_sz - 1u) / page_sz) * page_sz;
         const size_t par_bytes = ((static_cast<size_t>(R) * S + page_sz - 1u) / page_sz) * page_sz;
-        for (CheetahEngine eng : {CHEETAH_ENGINE_TOWER_LCH, CHEETAH_ENGINE_FAFFT_DEG4}) {
+        for (CheetahEngine eng : {CHEETAH_ENGINE_TOWER_LCH}) {
             void* ro_data = mmap(nullptr, data_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             void* ro_par  = mmap(nullptr, par_bytes,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             CHECK(ro_data != MAP_FAILED && ro_par != MAP_FAILED);
@@ -1769,7 +1727,7 @@ void test_large_n_4m() {
     }
 #endif
 
-    std::printf("[PASS] large-N 4M suite (PhiLCH32 + Variant 4C + cross-ISA + PROT_READ up to N=4,194,304)\n");
+    std::printf("[PASS] large-N 4M suite (PhiLCH32 + cross-ISA + PROT_READ up to N=4,194,304)\n");
 }
 
 uint64_t detect_available_ram_bytes() noexcept {
@@ -2223,17 +2181,14 @@ void test_stage3_features_and_16m() {
             }
         }
 
-        // Astra P1-2 + Carbon [BUG-1]: Cold workspace_bytes(4096) AND cold first encode at S=192
-        // (NEVER pre-querying at S=192!) across ALL native families (GF256, PhiLCH16, PhiLCH32,
-        // FAFFT 3B, FAFFT_DIRECT 3A, FAFFT_DEG4 4B) -> MUST perform ZERO heap allocations!
+        // Cold workspace_bytes(4096) AND cold first encode at S=192
+        // (NEVER pre-querying at S=192!) across all native LCH families (GF256, PhiLCH16, PhiLCH32)
+        // -> MUST perform ZERO heap allocations!
         struct ColdCase { CheetahEngine eng; uint32_t K; uint32_t R; };
         const ColdCase cold_cases[] = {
             {CHEETAH_ENGINE_GF256_LCH,    200u,    50u},
             {CHEETAH_ENGINE_TOWER_LCH,    1024u,   256u},
             {CHEETAH_ENGINE_TOWER_LCH,    130816u, 256u},
-            {CHEETAH_ENGINE_FAFFT,        192u,    64u},
-            {CHEETAH_ENGINE_FAFFT_DIRECT, 192u,    64u},
-            {CHEETAH_ENGINE_FAFFT_DEG4,   192u,    64u},
         };
         for (const auto& cc : cold_cases) {
             CheetahOptions opts = cheetah_options_default();
@@ -2289,7 +2244,6 @@ void test_stage3_features_and_16m() {
             {CHEETAH_ENGINE_TOWER_LCH,  43690u, 21846u, 64u},
             {CHEETAH_ENGINE_TOWER_LCH,  16448u, 16448u, 64u},
             {CHEETAH_ENGINE_AUTO,       16448u, 16448u, 64u},
-            {CHEETAH_ENGINE_FAFFT,      16448u, 16448u, 64u},
             {CHEETAH_ENGINE_TOWER_LCH,  20000u, 45536u, 64u},
         };
         uint64_t seed = 0x530000u;
@@ -2443,10 +2397,8 @@ void test_stage3_features_and_16m() {
     // 6. 2^24 (16,777,216) Public API, Error Codes, R == 0 & Workspace Queries (always runs!)
     {
         CheetahPlan* plan = nullptr;
-        // N = 4,194,305: FAFFT / FAFFT_DEG4 / DIRECT / GF256_LCH / FAFFT_DIRECT -> CHEETAH_UNSUPPORTED!
-        for (CheetahEngine bad : {CHEETAH_ENGINE_FAFFT, CHEETAH_ENGINE_FAFFT_DEG4,
-                                  CHEETAH_ENGINE_DIRECT, CHEETAH_ENGINE_GF256_LCH,
-                                  CHEETAH_ENGINE_FAFFT_DIRECT}) {
+        // N = 4,194,305: DIRECT / GF256_LCH -> CHEETAH_UNSUPPORTED!
+        for (CheetahEngine bad : {CHEETAH_ENGINE_DIRECT, CHEETAH_ENGINE_GF256_LCH}) {
             CheetahOptions opts = cheetah_options_default();
             opts.engine = bad;
             CHECK(cheetah_plan_create(4194304u, 1u, 64u, &opts, &plan) == CHEETAH_UNSUPPORTED);
@@ -2462,7 +2414,7 @@ void test_stage3_features_and_16m() {
             cheetah_plan_destroy(plan);
             plan = nullptr;
         }
-        // N = 16,777,216, R = 0: AUTO & TOWER_LCH -> NOOP_ZERO_RECOVERY (0 ws, 0 work); FAFFT -> UNSUPPORTED!
+        // N = 16,777,216, R = 0: AUTO & TOWER_LCH -> NOOP_ZERO_RECOVERY (0 ws, 0 work)!
         for (CheetahEngine ok : {CHEETAH_ENGINE_AUTO, CHEETAH_ENGINE_TOWER_LCH}) {
             CheetahOptions opts = cheetah_options_default();
             opts.engine = ok;
@@ -2471,11 +2423,6 @@ void test_stage3_features_and_16m() {
             CHECK(cheetah_encode_work_count(16777216u, 0u) == 0u);
             cheetah_plan_destroy(plan);
             plan = nullptr;
-        }
-        for (CheetahEngine bad : {CHEETAH_ENGINE_FAFFT, CHEETAH_ENGINE_FAFFT_DEG4}) {
-            CheetahOptions opts = cheetah_options_default();
-            opts.engine = bad;
-            CHECK(cheetah_plan_create(16777216u, 0u, 64u, &opts, &plan) == CHEETAH_UNSUPPORTED);
         }
         // N = 16,777,217 -> CHEETAH_INVALID_COUNTS!
         CHECK(cheetah_plan_create(16777216u, 1u, 64u, nullptr, &plan) == CHEETAH_INVALID_COUNTS);
@@ -3010,78 +2957,7 @@ void test_shard_ec_abi_and_precedence() {
         cheetah_plan_destroy(plan);
     }
 
-    // Explicit FAFFT / FAFFT_DIRECT / FAFFT_DEG4 (incl. N = 32,897 S = 192 GF32 tail):
-    // verify PASS + DATA_CORRUPTED; correct/locate -> UNSUPPORTED (and Step 2 INVALID_SIZE beats UNSUPPORTED!)
-    {
-        struct FafftCase { CheetahEngine eng; uint32_t K; uint32_t R; size_t S; };
-        const FafftCase fcases[] = {
-            {CHEETAH_ENGINE_FAFFT,        100u,   20u,  256u},
-            {CHEETAH_ENGINE_FAFFT_DIRECT, 100u,   20u,  256u},
-            {CHEETAH_ENGINE_FAFFT_DEG4,   100u,   20u,  192u},
-            {CHEETAH_ENGINE_FAFFT,        32768u, 129u, 192u},  // GF32 128B packet + 64B tail!
-        };
-        for (const auto& fc : fcases) {
-            CheetahOptions opts = cheetah_options_default();
-            opts.engine = fc.eng;
-            CheetahPlan* plan = nullptr;
-            CHECK(cheetah_plan_create(fc.K, fc.R, fc.S, &opts, &plan) == CHEETAH_SUCCESS);
-            CHECK(cheetah_plan_correct_workspace_bytes(plan, fc.S) == 0u);
-            const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, fc.S);
-            const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, fc.S);
-            CHECK(ver_wsb > 0u);
-
-            // Step 2 (S == 0) MUST beat Step 5 (FAFFT UNSUPPORTED)!
-            reset_idx();
-            CheetahErrorReport rep = make_sentinel_report(idx_buf, 4u);
-            CHECK(cheetah_plan_locate(plan, 0u, nullptr, nullptr, &rep, nullptr, 0u) == CHEETAH_INVALID_SIZE);
-            check_report_untouched(rep, idx_buf, 4u);
-
-            // Sparse bank for K = 32,768 keeps RAM tiny (~1 MiB) while exercising nonzero lanes in both 128B & 64B tail!
-            const uint32_t bank_n = std::min<uint32_t>(fc.K, 16u);
-            cheetah::AlignedBuffer bank((static_cast<size_t>(bank_n) + 1u) * fc.S);
-            std::memset(bank.data(), 0, fc.S);
-            for (uint32_t b = 0u; b < bank_n; ++b) {
-                fill_deterministic(bank.data() + static_cast<size_t>(b + 1u) * fc.S, fc.S,
-                                   0xFA000u + static_cast<uint32_t>(fc.eng) * 100u + b);
-            }
-            std::vector<const void*> co(fc.K, bank.data());
-            for (uint32_t b = 0u; b < bank_n; ++b) {
-                const uint32_t slot = static_cast<uint32_t>((static_cast<uint64_t>(b) * fc.K) / bank_n);
-                co[slot] = bank.data() + static_cast<size_t>(b + 1u) * fc.S;
-            }
-            cheetah::AlignedBuffer rec_s(static_cast<size_t>(fc.R) * fc.S);
-            std::vector<void*> mr(fc.R);
-            std::vector<const void*> cr(fc.R);
-            for (uint32_t r = 0u; r < fc.R; ++r) {
-                mr[r] = rec_s.data() + static_cast<size_t>(r) * fc.S;
-                cr[r] = mr[r];
-            }
-            cheetah::AlignedBuffer enc_ws(enc_wsb), ver_ws(ver_wsb);
-            CHECK(cheetah_plan_encode(plan, fc.S, co.data(), mr.data(), enc_ws.data(), enc_wsb) == CHEETAH_SUCCESS);
-            {
-                ScopedZeroAllocCheck guard("fafft_plan_verify");
-                CHECK(cheetah_plan_verify(plan, fc.S, co.data(), cr.data(), ver_ws.data(), ver_wsb) == CHEETAH_SUCCESS);
-            }
-            // Flip byte in first 128B packet
-            rec_s.data()[11] ^= 0x04u;
-            CHECK(cheetah_plan_verify(plan, fc.S, co.data(), cr.data(), ver_ws.data(), ver_wsb) ==
-                  CHEETAH_DATA_CORRUPTED);
-            rec_s.data()[11] ^= 0x04u;
-            // Flip byte in final 64B tail (offset S - 1)!
-            rec_s.data()[static_cast<size_t>(fc.R - 1u) * fc.S + fc.S - 1u] ^= 0x80u;
-            CHECK(cheetah_plan_verify(plan, fc.S, co.data(), cr.data(), ver_ws.data(), ver_wsb) ==
-                  CHEETAH_DATA_CORRUPTED);
-
-            // locate & correct -> UNSUPPORTED (report untouched!)
-            reset_idx();
-            rep = make_sentinel_report(idx_buf, 4u);
-            CHECK(cheetah_plan_locate(plan, fc.S, co.data(), cr.data(), &rep, nullptr, 0u) == CHEETAH_UNSUPPORTED);
-            check_report_untouched(rep, idx_buf, 4u);
-            cheetah_plan_destroy(plan);
-        }
-    }
-
-    std::printf("[PASS] Shard-EC 7-step ABI, precedence, sentinels, 0-mutation preflight & FAFFT* verify\n");
+    std::printf("[PASS] Shard-EC 7-step ABI, precedence, sentinels & 0-mutation preflight\n");
 }
 
 void run_shard_ec_case(uint32_t K,
@@ -3657,29 +3533,6 @@ void test_shard_ec_regimes_modes_and_isa() {
             if (!(test_under_sanitizer() && isa == CHEETAH_ISA_SCALAR)) {
                 run_shard_ec_case(4u, 65533u, 192u, CHEETAH_ENGINE_TOWER_LCH, isa, 1u,
                                   {0u}, {32766u, 65532u}, {2u}, {10u}, !test_under_sanitizer());
-            }
-            // Also verify FAFFT* parity across all ISAs!
-            for (CheetahEngine feng : {CHEETAH_ENGINE_FAFFT, CHEETAH_ENGINE_FAFFT_DIRECT, CHEETAH_ENGINE_FAFFT_DEG4}) {
-                const uint32_t K = 100u, R = 20u;
-                const size_t S = 192u;
-                cheetah::Options fopts{};
-                fopts.engine = feng;
-                fopts.cpu_isa = isa;
-                cheetah::Codec fc(K, R, S, fopts);
-                cheetah::Workspace ews = fc.make_workspace(S);
-                cheetah::Workspace vws = fc.make_verify_workspace(S);
-                cheetah::AlignedBuffer os(K * S), rs(R * S);
-                std::vector<const uint8_t*> cop(K), crp(R);
-                std::vector<uint8_t*> mrp(R);
-                for (uint32_t i = 0u; i < K; ++i) {
-                    fill_deterministic(os.data() + i * S, S, 0xFA10u + i);
-                    cop[i] = os.data() + i * S;
-                }
-                for (uint32_t r = 0u; r < R; ++r) { mrp[r] = rs.data() + r * S; crp[r] = mrp[r]; }
-                CHECK(fc.encode(S, cop, mrp, ews) == CHEETAH_SUCCESS);
-                CHECK(fc.verify(S, cop, crp, vws) == CHEETAH_SUCCESS);
-                rs.data()[S - 1u] ^= 0x01u;
-                CHECK(fc.verify(S, cop, crp, vws) == CHEETAH_DATA_CORRUPTED);
             }
         }
     }
@@ -5009,8 +4862,8 @@ void test_adversarial_api_misuse() {
             CHECK(threw);
         };
 
-        // 3a. Carbon [P1-2]: make_*_workspace factories MUST throw on uninitialized/moved-from Codec,
-        //     invalid S (0, 63, SIZE_MAX), R==0 verify/correct, and FAFFT* correct!
+        // 3a. make_*_workspace factories MUST throw on uninitialized/moved-from Codec,
+        //     invalid S (0, 63, SIZE_MAX), and R==0 verify/correct!
         cheetah::Codec empty_codec;
         cheetah::Codec src_codec(10u, 4u, 256u);
         cheetah::Codec dst_codec(std::move(src_codec));
@@ -5037,14 +4890,7 @@ void test_adversarial_api_misuse() {
         expect_runtime_err([&] { return codec_r0.make_correct_workspace(256u); });
         expect_runtime_err([&] { return codec_r0.make_correct_workspace_raw(256u); });
 
-        cheetah::Options fopts{};
-        fopts.engine = CHEETAH_ENGINE_FAFFT;
-        cheetah::Codec fafft_c(100u, 20u, 256u, fopts);
-        CHECK(fafft_c.make_verify_workspace(256u).size() > 0u);
-        expect_runtime_err([&] { return fafft_c.make_correct_workspace(256u); });
-        expect_runtime_err([&] { return fafft_c.make_correct_workspace_raw(256u); });
-
-        // 3b. Astra P1-1: Short fixed-extent C-arrays MUST hit the size-checked range overload (NOT raw pointer decay!)
+        // 3b. Short fixed-extent C-arrays MUST hit the size-checked range overload (NOT raw pointer decay!)
         const uint32_t K = 10u, R = 4u;
         const size_t S = 128u;
         cheetah::Codec c(K, R, S);

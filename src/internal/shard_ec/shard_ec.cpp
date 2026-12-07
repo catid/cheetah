@@ -7410,12 +7410,6 @@ inline bool is_valid_buffer_size(size_t S) noexcept {
     return S > 0u && S <= (std::numeric_limits<size_t>::max() / 4u) && (S & size_t{63u}) == 0u;
 }
 
-inline bool is_fafft_engine(CheetahEngine eng) noexcept {
-    return eng == CHEETAH_ENGINE_FAFFT ||
-           eng == CHEETAH_ENGINE_FAFFT_DIRECT ||
-           eng == CHEETAH_ENGINE_FAFFT_DEG4;
-}
-
 // Compute next TilePartition slice `(abs_off, slen)` iteratively (zero array allocation!).
 inline size_t next_partition_slice(const TilePartition& part, size_t S, size_t off) noexcept {
     const size_t rem = S - off;
@@ -7729,7 +7723,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                                    size_t workspace_bytes,
                                    PinnedThreadPool* pool) {
     // --- Strict 7-Step Validation Precedence (docs/shard_ec_design.md §6.2) ---
-    // Step 2: Buffer size check (BEFORE R == 0 / FAFFT* checks; NEVER touches out_report!)
+    // Step 2: Buffer size check (BEFORE R == 0 check; NEVER touches out_report!)
     if (!is_valid_buffer_size(buffer_bytes)) {
         return CHEETAH_INVALID_SIZE;
     }
@@ -7767,10 +7761,8 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         }
     }
 
-    // Step 5: Engine & R == 0 support check (BEFORE workspace checks!)
-    if (is_fafft_engine(resolved_engine)) {
-        return CHEETAH_UNSUPPORTED;
-    }
+    // Step 5: R == 0 support check (BEFORE workspace checks!)
+    (void)resolved_engine;
     if (R == 0u) {
         if (!original_data || !overlap::ptr_array_span(original_data, K, meta.orig_arr)) {
             return CHEETAH_INVALID_ARGUMENT;

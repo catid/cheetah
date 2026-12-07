@@ -346,9 +346,6 @@ bool parse_engine_name(const char* raw, CheetahEngine& out) {
     if (s == "direct") { out = CHEETAH_ENGINE_DIRECT; return true; }
     if (s == "gf256_lch" || s == "gf256-lch" || s == "lch8") { out = CHEETAH_ENGINE_GF256_LCH; return true; }
     if (s == "tower_lch" || s == "tower-lch" || s == "philch") { out = CHEETAH_ENGINE_TOWER_LCH; return true; }
-    if (s == "fafft") { out = CHEETAH_ENGINE_FAFFT; return true; }
-    if (s == "fafft_direct" || s == "fafft-direct") { out = CHEETAH_ENGINE_FAFFT_DIRECT; return true; }
-    if (s == "fafft_deg4" || s == "fafft-deg4") { out = CHEETAH_ENGINE_FAFFT_DEG4; return true; }
     return false;
 }
 
@@ -358,9 +355,6 @@ const char* canonical_engine_cli_name(CheetahEngine e) noexcept {
         case CHEETAH_ENGINE_DIRECT: return "direct";
         case CHEETAH_ENGINE_GF256_LCH: return "gf256_lch";
         case CHEETAH_ENGINE_TOWER_LCH: return "tower_lch";
-        case CHEETAH_ENGINE_FAFFT: return "fafft";
-        case CHEETAH_ENGINE_FAFFT_DIRECT: return "fafft_direct";
-        case CHEETAH_ENGINE_FAFFT_DEG4: return "fafft_deg4";
         default: return "unknown";
     }
 }
@@ -1420,7 +1414,7 @@ void print_usage() {
 void print_info_usage() {
     std::printf(
         "Usage: cheetah info [-k K] [-r R] [-s|--shard-bytes S] [--engine E] [--isa I] [-t T] [--json]\n"
-        "  Engines: auto, direct, gf256_lch, tower_lch, fafft, fafft_direct, fafft_deg4\n"
+        "  Engines: auto, direct, gf256_lch, tower_lch\n"
         "  ISAs:    auto, avx2_gfni, avx2, ssse3, neon, scalar\n");
 }
 
@@ -1545,11 +1539,7 @@ int cmd_info(int argc, char** argv) {
         const bool is_valid_zero_ws_verify =
             (r == 1u) || (res_eng == CHEETAH_ENGINE_DIRECT);
         ver_supported = (r > 0u) && (ver_ws > 0u || is_valid_zero_ws_verify);
-        cor_supported = (r > 0u) &&
-                        res_eng != CHEETAH_ENGINE_FAFFT &&
-                        res_eng != CHEETAH_ENGINE_FAFFT_DIRECT &&
-                        res_eng != CHEETAH_ENGINE_FAFFT_DEG4 &&
-                        cor_ws > 0u;
+        cor_supported = (r > 0u) && cor_ws > 0u;
     }
 
     if (json) {
@@ -1771,11 +1761,7 @@ int cmd_bench(int argc, char** argv) {
     const size_t enc_wsb = cheetah_plan_workspace_bytes(plan.get(), sb_sz);
     const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan.get(), sb_sz);
     const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan.get(), sb_sz);
-    const bool cor_supported = (r > 0u) &&
-                               res_eng != CHEETAH_ENGINE_FAFFT &&
-                               res_eng != CHEETAH_ENGINE_FAFFT_DIRECT &&
-                               res_eng != CHEETAH_ENGINE_FAFFT_DEG4 &&
-                               cor_wsb > 0u;
+    const bool cor_supported = (r > 0u) && cor_wsb > 0u;
 
     const bool want_enc = (mode == "all" || mode == "encode");
     const bool want_dec = (mode == "all" || mode == "decode");
@@ -3584,9 +3570,6 @@ int cmd_selftest(int argc, char** argv) {
         {"DIRECT_GF16_260+20",   260u,  20u,  1024u, CHEETAH_ENGINE_DIRECT,       true},
         {"GF256_LCH_128+64",     128u,  64u,  1024u, CHEETAH_ENGINE_GF256_LCH,    true},
         {"TOWER_LCH16_300+64",   300u,  64u,  1024u, CHEETAH_ENGINE_TOWER_LCH,    true},
-        {"FAFFT_3B_1000+256",   1000u, 256u,   256u, CHEETAH_ENGINE_FAFFT,        false},
-        {"FAFFT_3A_1000+256",   1000u, 256u,   256u, CHEETAH_ENGINE_FAFFT_DIRECT, false},
-        {"FAFFT_4B_2000+512",   2000u, 512u,   256u, CHEETAH_ENGINE_FAFFT_DEG4,   false},
     };
     if (full) {
         cases.push_back({"TOWER_LCH16_1000+256",  1000u, 256u,  512u, CHEETAH_ENGINE_TOWER_LCH, true});

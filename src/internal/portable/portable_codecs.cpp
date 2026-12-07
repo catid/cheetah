@@ -3,7 +3,7 @@
 //   - PortableDirectGF65536 (wire-exact with Regime0DirectGF65536)
 //   - PortableLCHGF256      (wire-exact with Regime1GF256LCH, High/Low/MidRate)
 //   - PortableTowerLCH      (wire-exact with Regime2BTowerLCH, High/Low/MidRate)
-//   - Regime2A FAFFT 3A/3B/4B routed directly via R2AKernelTable!
+//   - Regime2BTowerLCH32    (wire-exact PhiLCH32 GF(2^32) via R2B32KernelTable)
 //
 // Compiles with ZERO non-baseline SIMD flags on every CPU architecture.
 // Zero heap allocations in encode()/decode(); strict const-safety on surviving
@@ -23,7 +23,6 @@
 
 #include "fafft/gf256.hpp"
 #include "fafft/gf65536_tower.hpp"
-#include "fafft/regime2a_frobenius_ars.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
@@ -4616,7 +4615,6 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
 }
 
 std::unique_ptr<IErasureCodec> make_portable_codec(const ScheduleConfig& sc,
-                                                   uint8_t variant_tag,
                                                    CheetahCpuIsa isa) {
     const PortableKernelTable* kt = get_portable_kernels_for_isa(isa);
     if (!kt) {
@@ -4636,9 +4634,6 @@ std::unique_ptr<IErasureCodec> make_portable_codec(const ScheduleConfig& sc,
                     sc, kt->r2b32, /*allow_parent_bump=*/true, /*max_capacity=*/16777216u);
             }
             return std::make_unique<PortableTowerLCH>(sc, kt);
-        case CodecFamily::Regime2A_FrobeniusARS:
-        case CodecFamily::Regime2A_FrobeniusDeg4:
-            return make_regime2a_codec_with_kernels(sc, variant_tag, kt->r2a);
         default:
             throw std::invalid_argument("Unsupported codec family for portable backend");
     }

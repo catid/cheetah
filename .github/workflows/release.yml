@@ -171,10 +171,10 @@ jobs:
           evex_re = re.compile(r"%zmm|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b")
 
           simd_objs = []
-          for pat in ["*kernels_gfni*.o", "*gf8_lch_kernels*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
+          for pat in ["*kernels_gfni*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
               simd_objs.extend(glob.glob(f"build/**/{pat}", recursive=True))
           simd_objs = sorted(set(simd_objs))
-          assert len(simd_objs) == 8, f"Expected 8 SIMD leaf objects, got {simd_objs}"
+          assert len(simd_objs) == 7, f"Expected 7 SIMD leaf objects, got {simd_objs}"
 
           allowed_syms = set()
           for obj in simd_objs:

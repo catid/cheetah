@@ -44,9 +44,9 @@ struct DispatchSelection {
     bool exact_match = false;
 };
 
-inline constexpr size_t kOptimalDispatchCount = 620u;
+inline constexpr size_t kOptimalDispatchCount = 611u;
 
-inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {{
+inline constexpr std::array<OptimalDispatchEntry, 611> kOptimalDispatchTable = {{
     OptimalDispatchEntry{
         .N = 1u,
         .K = 1u,
@@ -17850,57 +17850,6 @@ inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {
         .N = 512u,
         .K = 256u,
         .M = 256u,
-        .shard_bytes = 4096u,
-        .family = CodecFamily::Regime2A_FrobeniusARS,
-        .variant_tag = 1u,
-        .basis_rank = 6u,
-        .pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds,
-        .schedule = ScheduleConfig{
-            .family = CodecFamily::Regime2A_FrobeniusARS,
-            .N = 512u,
-            .K = 256u,
-            .M = 256u,
-            .symbol_bits = 16u,
-            .stage_radices = {StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8},
-            .num_stages = 9u,
-            .chunk_bytes = 128u,
-            .l2_tile_shards = 0u,
-            .l3_tile_shards = 0u,
-            .unroll_factor = 1u,
-            .prefetch_distance = 1u,
-            .use_planar_layout = true,
-            .use_hugepages = false,
-            .use_smt = false,
-            .num_threads = 64u,
-            .parallel_strategy = ParallelStrategy::ShardChunkParallel,
-            .basis = AlgebraicBasis{
-                .field_bits = 16u,
-                .frobenius_degree = 2u,
-                .tower_alpha = 0xCAu,
-                .dim = 10u,
-                .phi8_invariant_dim = 10u,
-                .deg4_repr = Deg4Representation::None,
-                .deg4_extension_poly = 0x0u,
-                .affine_shift = 0x4263u,
-                .basis_vectors = {0xEDu, 0x6Fu, 0x42u, 0x7Cu, 0x5Du, 0x99u, 0x94u, 0x3u, 0xED9Fu, 0x6F22u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
-                .gl8_conjugation = 0x102040810204080ULL,
-                .f4_stage_pair_mask = 0x6u,
-                .num_hasse_points = 0u,
-                .is_standard_cantor = false
-            }
-        },
-        .encode_goodput_gbs = 64.669696,
-        .decode_goodput_gbs = 27.005666,
-        .encode_wire_gbs = 129.339391,
-        .decode_wire_gbs = 54.011332,
-        .combined_score = 38.100710,
-        .verified_all_5_patterns = true,
-        .is_overall_best = true
-    },
-    OptimalDispatchEntry{
-        .N = 512u,
-        .K = 256u,
-        .M = 256u,
         .shard_bytes = 65536u,
         .family = CodecFamily::Regime2B_TowerLCH,
         .variant_tag = 0u,
@@ -18151,57 +18100,6 @@ inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {
         .combined_score = 12.336043,
         .verified_all_5_patterns = true,
         .is_overall_best = false
-    },
-    OptimalDispatchEntry{
-        .N = 512u,
-        .K = 384u,
-        .M = 128u,
-        .shard_bytes = 4096u,
-        .family = CodecFamily::Regime2A_FrobeniusARS,
-        .variant_tag = 1u,
-        .basis_rank = 3u,
-        .pinning_policy = PinningPolicy::PhysicalPackedByCcd,
-        .schedule = ScheduleConfig{
-            .family = CodecFamily::Regime2A_FrobeniusARS,
-            .N = 512u,
-            .K = 384u,
-            .M = 128u,
-            .symbol_bits = 16u,
-            .stage_radices = {StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8},
-            .num_stages = 9u,
-            .chunk_bytes = 2048u,
-            .l2_tile_shards = 0u,
-            .l3_tile_shards = 0u,
-            .unroll_factor = 1u,
-            .prefetch_distance = 1u,
-            .use_planar_layout = true,
-            .use_hugepages = false,
-            .use_smt = false,
-            .num_threads = 64u,
-            .parallel_strategy = ParallelStrategy::ShardChunkParallel,
-            .basis = AlgebraicBasis{
-                .field_bits = 16u,
-                .frobenius_degree = 2u,
-                .tower_alpha = 0xCAu,
-                .dim = 10u,
-                .phi8_invariant_dim = 10u,
-                .deg4_repr = Deg4Representation::None,
-                .deg4_extension_poly = 0x0u,
-                .affine_shift = 0x4263u,
-                .basis_vectors = {0xEDu, 0x82u, 0x42u, 0x7Cu, 0x5Du, 0x74u, 0xDu, 0x3u, 0xED9Fu, 0x8222u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
-                .gl8_conjugation = 0x102040810204080ULL,
-                .f4_stage_pair_mask = 0x6u,
-                .num_hasse_points = 0u,
-                .is_standard_cantor = false
-            }
-        },
-        .encode_goodput_gbs = 142.741084,
-        .decode_goodput_gbs = 32.434867,
-        .encode_wire_gbs = 190.321445,
-        .decode_wire_gbs = 43.246489,
-        .combined_score = 52.858718,
-        .verified_all_5_patterns = true,
-        .is_overall_best = true
     },
     OptimalDispatchEntry{
         .N = 512u,
@@ -19477,57 +19375,6 @@ inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {
         .combined_score = 9.330566,
         .verified_all_5_patterns = true,
         .is_overall_best = false
-    },
-    OptimalDispatchEntry{
-        .N = 1024u,
-        .K = 512u,
-        .M = 512u,
-        .shard_bytes = 4096u,
-        .family = CodecFamily::Regime2A_FrobeniusARS,
-        .variant_tag = 2u,
-        .basis_rank = 7u,
-        .pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds,
-        .schedule = ScheduleConfig{
-            .family = CodecFamily::Regime2A_FrobeniusARS,
-            .N = 1024u,
-            .K = 512u,
-            .M = 512u,
-            .symbol_bits = 16u,
-            .stage_radices = {StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8},
-            .num_stages = 10u,
-            .chunk_bytes = 128u,
-            .l2_tile_shards = 0u,
-            .l3_tile_shards = 0u,
-            .unroll_factor = 1u,
-            .prefetch_distance = 1u,
-            .use_planar_layout = true,
-            .use_hugepages = true,
-            .use_smt = false,
-            .num_threads = 64u,
-            .parallel_strategy = ParallelStrategy::ShardChunkParallel,
-            .basis = AlgebraicBasis{
-                .field_bits = 16u,
-                .frobenius_degree = 2u,
-                .tower_alpha = 0x79u,
-                .dim = 10u,
-                .phi8_invariant_dim = 10u,
-                .deg4_repr = Deg4Representation::None,
-                .deg4_extension_poly = 0x0u,
-                .affine_shift = 0xBCu,
-                .basis_vectors = {0x1u, 0xBDu, 0xE1u, 0xEDu, 0x43u, 0x19u, 0x16u, 0xECu, 0xB0u, 0xBDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
-                .gl8_conjugation = 0x102040810204080ULL,
-                .f4_stage_pair_mask = 0xFu,
-                .num_hasse_points = 0u,
-                .is_standard_cantor = false
-            }
-        },
-        .encode_goodput_gbs = 54.206782,
-        .decode_goodput_gbs = 26.519708,
-        .encode_wire_gbs = 108.413565,
-        .decode_wire_gbs = 53.039416,
-        .combined_score = 35.615274,
-        .verified_all_5_patterns = true,
-        .is_overall_best = true
     },
     OptimalDispatchEntry{
         .N = 1024u,
@@ -21007,57 +20854,6 @@ inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {
         .combined_score = 6.884491,
         .verified_all_5_patterns = true,
         .is_overall_best = false
-    },
-    OptimalDispatchEntry{
-        .N = 2048u,
-        .K = 1024u,
-        .M = 1024u,
-        .shard_bytes = 4096u,
-        .family = CodecFamily::Regime2A_FrobeniusARS,
-        .variant_tag = 1u,
-        .basis_rank = 0u,
-        .pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds,
-        .schedule = ScheduleConfig{
-            .family = CodecFamily::Regime2A_FrobeniusARS,
-            .N = 2048u,
-            .K = 1024u,
-            .M = 1024u,
-            .symbol_bits = 16u,
-            .stage_radices = {StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8},
-            .num_stages = 11u,
-            .chunk_bytes = 64u,
-            .l2_tile_shards = 0u,
-            .l3_tile_shards = 0u,
-            .unroll_factor = 1u,
-            .prefetch_distance = 0u,
-            .use_planar_layout = true,
-            .use_hugepages = true,
-            .use_smt = false,
-            .num_threads = 64u,
-            .parallel_strategy = ParallelStrategy::ShardChunkParallel,
-            .basis = AlgebraicBasis{
-                .field_bits = 16u,
-                .frobenius_degree = 2u,
-                .tower_alpha = 0x99u,
-                .dim = 12u,
-                .phi8_invariant_dim = 12u,
-                .deg4_repr = Deg4Representation::None,
-                .deg4_extension_poly = 0x0u,
-                .affine_shift = 0x51F6u,
-                .basis_vectors = {0xF2u, 0xB0u, 0xFu, 0x1Eu, 0x51u, 0x8Au, 0xD5u, 0xD2u, 0xF294u, 0xB05Du, 0xF88u, 0x1E67u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
-                .gl8_conjugation = 0x102040810204080ULL,
-                .f4_stage_pair_mask = 0x0u,
-                .num_hasse_points = 0u,
-                .is_standard_cantor = false
-            }
-        },
-        .encode_goodput_gbs = 72.936807,
-        .decode_goodput_gbs = 31.720001,
-        .encode_wire_gbs = 145.873613,
-        .decode_wire_gbs = 63.440002,
-        .combined_score = 44.212233,
-        .verified_all_5_patterns = true,
-        .is_overall_best = true
     },
     OptimalDispatchEntry{
         .N = 2048u,
@@ -22696,57 +22492,6 @@ inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {
         .K = 2048u,
         .M = 2048u,
         .shard_bytes = 4096u,
-        .family = CodecFamily::Regime2A_FrobeniusARS,
-        .variant_tag = 1u,
-        .basis_rank = 0u,
-        .pinning_policy = PinningPolicy::PhysicalPackedByCcd,
-        .schedule = ScheduleConfig{
-            .family = CodecFamily::Regime2A_FrobeniusARS,
-            .N = 4096u,
-            .K = 2048u,
-            .M = 2048u,
-            .symbol_bits = 16u,
-            .stage_radices = {StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8},
-            .num_stages = 12u,
-            .chunk_bytes = 1024u,
-            .l2_tile_shards = 0u,
-            .l3_tile_shards = 0u,
-            .unroll_factor = 1u,
-            .prefetch_distance = 0u,
-            .use_planar_layout = true,
-            .use_hugepages = true,
-            .use_smt = false,
-            .num_threads = 1u,
-            .parallel_strategy = ParallelStrategy::SingleThread,
-            .basis = AlgebraicBasis{
-                .field_bits = 16u,
-                .frobenius_degree = 2u,
-                .tower_alpha = 0x9Cu,
-                .dim = 13u,
-                .phi8_invariant_dim = 13u,
-                .deg4_repr = Deg4Representation::None,
-                .deg4_extension_poly = 0x0u,
-                .affine_shift = 0xA3E2u,
-                .basis_vectors = {0x99u, 0x3Bu, 0x86u, 0x29u, 0x89u, 0xA3u, 0x93u, 0xF2u, 0x9945u, 0x3BC8u, 0x861Au, 0x29D5u, 0x89ECu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
-                .gl8_conjugation = 0x102040810204080ULL,
-                .f4_stage_pair_mask = 0x0u,
-                .num_hasse_points = 0u,
-                .is_standard_cantor = false
-            }
-        },
-        .encode_goodput_gbs = 4.022331,
-        .decode_goodput_gbs = 3.844786,
-        .encode_wire_gbs = 8.044662,
-        .decode_wire_gbs = 7.689572,
-        .combined_score = 3.931555,
-        .verified_all_5_patterns = true,
-        .is_overall_best = false
-    },
-    OptimalDispatchEntry{
-        .N = 4096u,
-        .K = 2048u,
-        .M = 2048u,
-        .shard_bytes = 4096u,
         .family = CodecFamily::Regime2B_TowerLCH,
         .variant_tag = 0u,
         .basis_rank = 7u,
@@ -22792,57 +22537,6 @@ inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {
         .combined_score = 44.661353,
         .verified_all_5_patterns = true,
         .is_overall_best = true
-    },
-    OptimalDispatchEntry{
-        .N = 4096u,
-        .K = 2048u,
-        .M = 2048u,
-        .shard_bytes = 65536u,
-        .family = CodecFamily::Regime2A_FrobeniusARS,
-        .variant_tag = 1u,
-        .basis_rank = 0u,
-        .pinning_policy = PinningPolicy::PhysicalPackedByCcd,
-        .schedule = ScheduleConfig{
-            .family = CodecFamily::Regime2A_FrobeniusARS,
-            .N = 4096u,
-            .K = 2048u,
-            .M = 2048u,
-            .symbol_bits = 16u,
-            .stage_radices = {StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8},
-            .num_stages = 12u,
-            .chunk_bytes = 1024u,
-            .l2_tile_shards = 0u,
-            .l3_tile_shards = 0u,
-            .unroll_factor = 1u,
-            .prefetch_distance = 0u,
-            .use_planar_layout = true,
-            .use_hugepages = true,
-            .use_smt = false,
-            .num_threads = 1u,
-            .parallel_strategy = ParallelStrategy::SingleThread,
-            .basis = AlgebraicBasis{
-                .field_bits = 16u,
-                .frobenius_degree = 2u,
-                .tower_alpha = 0x9Cu,
-                .dim = 13u,
-                .phi8_invariant_dim = 13u,
-                .deg4_repr = Deg4Representation::None,
-                .deg4_extension_poly = 0x0u,
-                .affine_shift = 0xA3E2u,
-                .basis_vectors = {0x99u, 0x3Bu, 0x86u, 0x29u, 0x89u, 0xA3u, 0x93u, 0xF2u, 0x9945u, 0x3BC8u, 0x861Au, 0x29D5u, 0x89ECu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
-                .gl8_conjugation = 0x102040810204080ULL,
-                .f4_stage_pair_mask = 0x0u,
-                .num_hasse_points = 0u,
-                .is_standard_cantor = false
-            }
-        },
-        .encode_goodput_gbs = 3.710355,
-        .decode_goodput_gbs = 3.711484,
-        .encode_wire_gbs = 7.420710,
-        .decode_wire_gbs = 7.422969,
-        .combined_score = 3.710920,
-        .verified_all_5_patterns = true,
-        .is_overall_best = false
     },
     OptimalDispatchEntry{
         .N = 4096u,
@@ -24684,57 +24378,6 @@ inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {
         .N = 8192u,
         .K = 4096u,
         .M = 4096u,
-        .shard_bytes = 4096u,
-        .family = CodecFamily::Regime2A_FrobeniusARS,
-        .variant_tag = 3u,
-        .basis_rank = 3u,
-        .pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds,
-        .schedule = ScheduleConfig{
-            .family = CodecFamily::Regime2A_FrobeniusARS,
-            .N = 8192u,
-            .K = 4096u,
-            .M = 4096u,
-            .symbol_bits = 16u,
-            .stage_radices = {StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8},
-            .num_stages = 13u,
-            .chunk_bytes = 1024u,
-            .l2_tile_shards = 0u,
-            .l3_tile_shards = 0u,
-            .unroll_factor = 2u,
-            .prefetch_distance = 2u,
-            .use_planar_layout = true,
-            .use_hugepages = true,
-            .use_smt = false,
-            .num_threads = 64u,
-            .parallel_strategy = ParallelStrategy::ShardChunkParallel,
-            .basis = AlgebraicBasis{
-                .field_bits = 16u,
-                .frobenius_degree = 2u,
-                .tower_alpha = 0x95u,
-                .dim = 13u,
-                .phi8_invariant_dim = 13u,
-                .deg4_repr = Deg4Representation::None,
-                .deg4_extension_poly = 0x0u,
-                .affine_shift = 0x73u,
-                .basis_vectors = {0x1u, 0xBDu, 0xE1u, 0xEDu, 0x42u, 0xA5u, 0x4Bu, 0xF7u, 0x52u, 0x1Au, 0x7Cu, 0xB2u, 0x68u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
-                .gl8_conjugation = 0x102040810204080ULL,
-                .f4_stage_pair_mask = 0x37u,
-                .num_hasse_points = 0u,
-                .is_standard_cantor = false
-            }
-        },
-        .encode_goodput_gbs = 50.891711,
-        .decode_goodput_gbs = 40.044051,
-        .encode_wire_gbs = 101.783423,
-        .decode_wire_gbs = 80.088102,
-        .combined_score = 44.820876,
-        .verified_all_5_patterns = true,
-        .is_overall_best = true
-    },
-    OptimalDispatchEntry{
-        .N = 8192u,
-        .K = 4096u,
-        .M = 4096u,
         .shard_bytes = 65536u,
         .family = CodecFamily::Regime2B_TowerLCH,
         .variant_tag = 0u,
@@ -25806,57 +25449,6 @@ inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {
         .N = 16384u,
         .K = 8192u,
         .M = 8192u,
-        .shard_bytes = 4096u,
-        .family = CodecFamily::Regime2A_FrobeniusARS,
-        .variant_tag = 3u,
-        .basis_rank = 0u,
-        .pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds,
-        .schedule = ScheduleConfig{
-            .family = CodecFamily::Regime2A_FrobeniusARS,
-            .N = 16384u,
-            .K = 8192u,
-            .M = 8192u,
-            .symbol_bits = 16u,
-            .stage_radices = {StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8},
-            .num_stages = 14u,
-            .chunk_bytes = 512u,
-            .l2_tile_shards = 0u,
-            .l3_tile_shards = 0u,
-            .unroll_factor = 1u,
-            .prefetch_distance = 0u,
-            .use_planar_layout = true,
-            .use_hugepages = true,
-            .use_smt = false,
-            .num_threads = 64u,
-            .parallel_strategy = ParallelStrategy::Hybrid2DCCD,
-            .basis = AlgebraicBasis{
-                .field_bits = 16u,
-                .frobenius_degree = 2u,
-                .tower_alpha = 0x20u,
-                .dim = 14u,
-                .phi8_invariant_dim = 14u,
-                .deg4_repr = Deg4Representation::None,
-                .deg4_extension_poly = 0x0u,
-                .affine_shift = 0x4Cu,
-                .basis_vectors = {0x1u, 0xBCu, 0x5Cu, 0xCu, 0xAEu, 0x5Au, 0xEu, 0x94u, 0xD4u, 0x53u, 0xB9u, 0x5Au, 0x22u, 0xBu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
-                .gl8_conjugation = 0x102040810204080ULL,
-                .f4_stage_pair_mask = 0x3Fu,
-                .num_hasse_points = 0u,
-                .is_standard_cantor = false
-            }
-        },
-        .encode_goodput_gbs = 44.048966,
-        .decode_goodput_gbs = 45.285629,
-        .encode_wire_gbs = 88.097932,
-        .decode_wire_gbs = 90.571258,
-        .combined_score = 44.658738,
-        .verified_all_5_patterns = true,
-        .is_overall_best = true
-    },
-    OptimalDispatchEntry{
-        .N = 16384u,
-        .K = 8192u,
-        .M = 8192u,
         .shard_bytes = 65536u,
         .family = CodecFamily::Regime2B_TowerLCH,
         .variant_tag = 0u,
@@ -26311,57 +25903,6 @@ inline constexpr std::array<OptimalDispatchEntry, 620> kOptimalDispatchTable = {
         .combined_score = 5.089756,
         .verified_all_5_patterns = true,
         .is_overall_best = false
-    },
-    OptimalDispatchEntry{
-        .N = 16384u,
-        .K = 14336u,
-        .M = 2048u,
-        .shard_bytes = 1024u,
-        .family = CodecFamily::Regime2A_FrobeniusARS,
-        .variant_tag = 2u,
-        .basis_rank = 0u,
-        .pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds,
-        .schedule = ScheduleConfig{
-            .family = CodecFamily::Regime2A_FrobeniusARS,
-            .N = 16384u,
-            .K = 14336u,
-            .M = 2048u,
-            .symbol_bits = 16u,
-            .stage_radices = {StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8, StageRadix::Radix8},
-            .num_stages = 14u,
-            .chunk_bytes = 128u,
-            .l2_tile_shards = 0u,
-            .l3_tile_shards = 0u,
-            .unroll_factor = 1u,
-            .prefetch_distance = 0u,
-            .use_planar_layout = true,
-            .use_hugepages = true,
-            .use_smt = false,
-            .num_threads = 64u,
-            .parallel_strategy = ParallelStrategy::Hybrid2DCCD,
-            .basis = AlgebraicBasis{
-                .field_bits = 16u,
-                .frobenius_degree = 2u,
-                .tower_alpha = 0x2Au,
-                .dim = 14u,
-                .phi8_invariant_dim = 14u,
-                .deg4_repr = Deg4Representation::None,
-                .deg4_extension_poly = 0x0u,
-                .affine_shift = 0xB4u,
-                .basis_vectors = {0x1u, 0xBCu, 0x5Cu, 0xDu, 0x13u, 0xBBu, 0xE2u, 0xB2u, 0x3Du, 0x96u, 0x23u, 0xEAu, 0x52u, 0xFAu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
-                .gl8_conjugation = 0x102040810204080ULL,
-                .f4_stage_pair_mask = 0x3Fu,
-                .num_hasse_points = 0u,
-                .is_standard_cantor = false
-            }
-        },
-        .encode_goodput_gbs = 72.831506,
-        .decode_goodput_gbs = 8.084337,
-        .encode_wire_gbs = 83.236007,
-        .decode_wire_gbs = 9.239242,
-        .combined_score = 14.553254,
-        .verified_all_5_patterns = true,
-        .is_overall_best = true
     },
     OptimalDispatchEntry{
         .N = 16384u,
@@ -31711,19 +31252,6 @@ constexpr bool is_entry_domain_valid(const OptimalDispatchEntry& e,
                    (static_cast<uint64_t>(K) * static_cast<uint64_t>(M) <= 32768ULL);
         case CodecFamily::Regime1_LCH_GF256:
             return (N <= 256u) && (e.schedule.basis.dim >= 8u || (1u << e.schedule.basis.dim) >= N);
-        case CodecFamily::Regime2A_FrobeniusARS:
-            if (N <= 256u || N > 32896u) return false;
-            // Partition strictly across 32,640 so Hasse-free (affine_shift != 0) and
-            // Multiplicity-2 Hasse (affine_shift == 0, slice-0 Hasse coset) bases never cross.
-            if (N <= 32640u) {
-                return (e.N <= 32640u) && (e.N >= N) && (e.schedule.basis.num_hasse_points == 0u);
-            }
-            return (e.N > 32640u) && (e.schedule.basis.num_hasse_points > 0u);
-        case CodecFamily::Regime2A_FrobeniusDeg4:
-            if (N <= 256u || N > 65536u) return false;
-            // Never mix M_2 == 1 (N <= 16384, a2_gamma == 0) with M_2 > 1 (N > 16384, a2_gamma != 0).
-            if ((N <= 16384u) != (e.N <= 16384u)) return false;
-            return (e.N >= N) && (e.schedule.basis.dim >= 32u || (1ULL << e.schedule.basis.dim) >= N);
         case CodecFamily::Regime2B_TowerLCH:
             if (N <= 256u || N > 65536u) return false;
             return (e.schedule.basis.dim >= 32u) || ((1ULL << e.schedule.basis.dim) >= N);
@@ -31810,11 +31338,6 @@ constexpr bool validate_dispatch_table() noexcept {
         if (e.schedule.symbol_bits == 8u && e.N > 256u) return false;
         if (e.family == CodecFamily::Regime1_LCH_GF256 && e.N > 256u) return false;
         if (e.family == CodecFamily::Baseline_ISAL && e.N > 256u) return false;
-        if (e.family == CodecFamily::Regime2A_FrobeniusARS) {
-            if (e.N > 32896u) return false;
-            if (e.N > 32640u && e.schedule.basis.num_hasse_points != static_cast<uint16_t>(e.N - 32640u)) return false;
-            if (e.N <= 32640u && e.schedule.basis.num_hasse_points != 0u) return false;
-        }
         if (e.schedule.basis.dim > 0u && e.schedule.basis.basis_vectors[0] == 0u) return false;
         if (e.encode_goodput_gbs < 0.0 || e.decode_goodput_gbs < 0.0) return false;
     }
@@ -31951,18 +31474,10 @@ constexpr DispatchSelection select_optimal_dispatch(uint32_t N,
     }
     sel.schedule.chunk_bytes = detail::clamp_chunk_64(sel.schedule.chunk_bytes, shard_bytes);
     finalize_threads(sel);
-    if (sel.schedule.family == CodecFamily::Regime2A_FrobeniusARS) {
-        sel.schedule.basis.num_hasse_points =
-            (N > 32640u) ? static_cast<uint16_t>(N - 32640u) : uint16_t{0};
-    }
     return sel;
 }
 
 // Convenience wrapper returning ScheduleConfig only.
-// NOTE: Callers instantiating Regime2A_FrobeniusARS, Regime2A_FrobeniusDeg4, or Baseline_ISAL
-//       MUST use select_optimal_dispatch(...) to retrieve `variant_tag` alongside
-//       `schedule` (1=FAFFT_Direct, 2=PureGF8_Rem, 3=PureGF8_Eval, 4=Deg4_Rem, 5=Deg4_Eval;
-//       for Baseline_ISAL: 0=AVX2 vpshufb, 1=AVX2+GFNI).
 constexpr ScheduleConfig select_optimal_schedule(uint32_t N,
                                                  uint32_t K,
                                                  size_t shard_bytes,

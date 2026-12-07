@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(cheetah
     VERSION 1.1.0
-    DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (FAFFT + Subfield-Collapsed Tower-LCH)"
+    DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (Direct GFNI + Subfield-Collapsed Tower-LCH)"
     LANGUAGES C CXX
 )
 
@@ -88,12 +88,6 @@ set(CHEETAH_BASELINE_SOURCES
     src/cheetah_cpu.cpp
     src/cheetah.cpp
     src/internal/core/topology.cpp
-    src/internal/regime2a/r2a_math.cpp
-    src/internal/regime2a/variant3a_codec.cpp
-    src/internal/regime2a/variant3b_codec.cpp
-    src/internal/regime2a/variant4b_codec.cpp
-    src/internal/regime2a/variant4c_codec.cpp
-    src/internal/regime2a/regime2a_factory.cpp
     src/internal/regime2b/regime2b_tower_lch32.cpp
     src/internal/portable/portable_codecs.cpp
     src/internal/portable/kernels_scalar.cpp
@@ -117,7 +111,6 @@ if(CHEETAH_ARCH_X86_64)
     set(CHEETAH_GFNI_LEAF_SOURCES
         src/internal/regime0/regime0_kernels_gfni.cpp
         src/internal/regime1/regime1_kernels_gfni.cpp
-        src/internal/regime2a/gf8_lch_kernels.cpp
         src/internal/regime2b/regime2b_kernels_gfni.cpp
         src/internal/regime2b/regime2b32_kernels_gfni.cpp
         src/internal/shard_ec/shard_ec_kernels_gfni.cpp

@@ -27,11 +27,9 @@
 #include "fafft/codec_api.hpp"
 #include "fafft/gf256.hpp"
 #include "fafft/gf65536_tower.hpp"
-#include "fafft/regime2a_frobenius_ars.hpp"
 #include "fafft/topology.hpp"
 #include "optimal_rs_dispatch.hpp"
 #include "portable/portable_factory.hpp"
-#include "regime2a/r2a_kernel_table.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec.hpp"
 
@@ -117,8 +115,6 @@ inline bool is_native_cheetah_family(CodecFamily f) noexcept {
     switch (f) {
         case CodecFamily::Regime0_AffineGFNI:
         case CodecFamily::Regime1_LCH_GF256:
-        case CodecFamily::Regime2A_FrobeniusARS:
-        case CodecFamily::Regime2A_FrobeniusDeg4:
         case CodecFamily::Regime2B_TowerLCH:
             return true;
         default:
@@ -126,7 +122,7 @@ inline bool is_native_cheetah_family(CodecFamily f) noexcept {
     }
 }
 
-inline CheetahEngine family_to_engine(CodecFamily f, uint8_t variant_tag) noexcept {
+inline CheetahEngine family_to_engine(CodecFamily f) noexcept {
     switch (f) {
         case CodecFamily::Regime0_AffineGFNI:
             return CHEETAH_ENGINE_DIRECT;
@@ -134,12 +130,6 @@ inline CheetahEngine family_to_engine(CodecFamily f, uint8_t variant_tag) noexce
             return CHEETAH_ENGINE_GF256_LCH;
         case CodecFamily::Regime2B_TowerLCH:
             return CHEETAH_ENGINE_TOWER_LCH;
-        case CodecFamily::Regime2A_FrobeniusARS:
-            return (variant_tag == kRegime2AVariant3A_Direct)
-                       ? CHEETAH_ENGINE_FAFFT_DIRECT
-                       : CHEETAH_ENGINE_FAFFT;
-        case CodecFamily::Regime2A_FrobeniusDeg4:
-            return CHEETAH_ENGINE_FAFFT_DEG4;
         default:
             return CHEETAH_ENGINE_AUTO;
     }
@@ -273,10 +263,6 @@ dispatch::DispatchSelection select_native_dispatch(uint32_t N,
     }
     sel.schedule.chunk_bytes = dispatch::detail::clamp_chunk_64(sel.schedule.chunk_bytes, shard_bytes);
     finalize_threads(sel);
-    if (sel.schedule.family == CodecFamily::Regime2A_FrobeniusARS) {
-        sel.schedule.basis.num_hasse_points =
-            (N > 32640u) ? static_cast<uint16_t>(N - 32640u) : uint16_t{0};
-    }
     return sel;
 }
 
@@ -298,7 +284,7 @@ inline CheetahResult validate_options(const CheetahOptions* opts, CheetahOptions
     std::memcpy(&raw_engine, &opts->engine, sizeof(raw_engine));
     std::memcpy(&raw_isa, &opts->cpu_isa, sizeof(raw_isa));
     if (raw_engine < static_cast<EngInt>(CHEETAH_ENGINE_AUTO) ||
-        raw_engine > static_cast<EngInt>(CHEETAH_ENGINE_FAFFT_DEG4)) {
+        raw_engine > static_cast<EngInt>(CHEETAH_ENGINE_TOWER_LCH)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
     if (raw_isa < static_cast<IsaInt>(CHEETAH_ISA_AUTO) ||
@@ -479,19 +465,6 @@ CheetahResult build_plan_internal(uint32_t K,
     if (opts.engine == CHEETAH_ENGINE_DIRECT && N > 65536u) {
         return CHEETAH_UNSUPPORTED;
     }
-    if (opts.engine == CHEETAH_ENGINE_FAFFT ||
-        opts.engine == CHEETAH_ENGINE_FAFFT_DIRECT ||
-        opts.engine == CHEETAH_ENGINE_FAFFT_DEG4) {
-        if (R == 0u || N < 2u) {
-            return CHEETAH_UNSUPPORTED;
-        }
-        if (opts.engine == CHEETAH_ENGINE_FAFFT_DIRECT && N > 32896u) {
-            return CHEETAH_UNSUPPORTED;
-        }
-        if (N > 4194304u) {
-            return CHEETAH_UNSUPPORTED;
-        }
-    }
 
     auto plan = std::make_unique<CheetahPlan>();
     plan->original_count = K;
@@ -526,12 +499,10 @@ CheetahResult build_plan_internal(uint32_t K,
 
     ScheduleConfig sc{};
     PinningPolicy pinning = PinningPolicy::PhysicalPackedByCcd;
-    uint8_t variant_tag = 0u;
 
     if (N > 65536u) {
         // Large-N (65,537 .. 16,777,216) short-circuit:
-        // PhiLCH32 up to 16,777,216 (preserving 4M wire parity for N <= 4,194,304);
-        // Variant 4C up to 4,194,304 (validated above).
+        // PhiLCH32 up to 16,777,216 (preserving 4M wire parity for N <= 4,194,304).
         const uint32_t eff_threads =
             (opts.num_threads == 0u)
                 ? std::min<uint32_t>(hw_cpus, 64u)
@@ -547,23 +518,6 @@ CheetahResult build_plan_internal(uint32_t K,
         if (canonical_engine == CHEETAH_ENGINE_TOWER_LCH) {
             sc = make_regime2b32_config(N, K, eff_threads, cb128);
             sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
-        } else if (canonical_engine == CHEETAH_ENGINE_FAFFT ||
-                   canonical_engine == CHEETAH_ENGINE_FAFFT_DEG4) {
-            sc.family = CodecFamily::Regime2A_FrobeniusDeg4;
-            sc.N = N;
-            sc.K = K;
-            sc.M = R;
-            sc.symbol_bits = 32u;
-            sc.chunk_bytes = cb128;
-            sc.num_threads = eff_threads;
-            sc.parallel_strategy = (eff_threads <= 1u) ? ParallelStrategy::SingleThread
-                                                       : ParallelStrategy::ShardChunkParallel;
-            sc.use_planar_layout = true;
-            sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
-            sc.basis.field_bits = 32u;
-            sc.basis.frobenius_degree = 4u;
-            sc.basis.tower_alpha = kDefaultTowerAlpha;
-            variant_tag = kRegime2AVariant4C_Rem;
         } else {
             return CHEETAH_UNSUPPORTED;
         }
@@ -655,70 +609,6 @@ CheetahResult build_plan_internal(uint32_t K,
                 sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
                 break;
 
-            case CHEETAH_ENGINE_FAFFT:
-                if (N <= 32896u) {
-                    sc.family = CodecFamily::Regime2A_FrobeniusARS;
-                    sc.symbol_bits = 16u;
-                    sc.basis.field_bits = 16u;
-                    sc.basis.frobenius_degree = 2u;
-                    sc.basis.tower_alpha = kDefaultTowerAlpha;
-                    sc.basis.num_hasse_points =
-                        (N > 32640u) ? static_cast<uint16_t>(N - 32640u) : uint16_t{0};
-                    variant_tag = kRegime2AVariant3B_Rem;
-                } else {
-                    sc.family = CodecFamily::Regime2A_FrobeniusDeg4;
-                    sc.symbol_bits = 32u;
-                    sc.basis.field_bits = 32u;
-                    sc.basis.frobenius_degree = 4u;
-                    sc.basis.tower_alpha = kDefaultTowerAlpha;
-                    variant_tag = kRegime2AVariant4B_Rem;
-                }
-                sc.N = N;
-                sc.K = K;
-                sc.M = R;
-                sc.chunk_bytes = cb;
-                sc.num_threads = eff_threads;
-                sc.parallel_strategy = strat;
-                sc.use_planar_layout = true;
-                sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
-                break;
-
-            case CHEETAH_ENGINE_FAFFT_DIRECT:
-                sc.family = CodecFamily::Regime2A_FrobeniusARS;
-                sc.N = N;
-                sc.K = K;
-                sc.M = R;
-                sc.symbol_bits = 16u;
-                sc.chunk_bytes = cb;
-                sc.num_threads = eff_threads;
-                sc.parallel_strategy = strat;
-                sc.use_planar_layout = true;
-                sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
-                sc.basis.field_bits = 16u;
-                sc.basis.frobenius_degree = 2u;
-                sc.basis.tower_alpha = kDefaultTowerAlpha;
-                sc.basis.num_hasse_points =
-                    (N > 32640u) ? static_cast<uint16_t>(N - 32640u) : uint16_t{0};
-                variant_tag = kRegime2AVariant3A_Direct;
-                break;
-
-            case CHEETAH_ENGINE_FAFFT_DEG4:
-                sc.family = CodecFamily::Regime2A_FrobeniusDeg4;
-                sc.N = N;
-                sc.K = K;
-                sc.M = R;
-                sc.symbol_bits = 32u;
-                sc.chunk_bytes = cb;
-                sc.num_threads = eff_threads;
-                sc.parallel_strategy = strat;
-                sc.use_planar_layout = true;
-                sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
-                sc.basis.field_bits = 32u;
-                sc.basis.frobenius_degree = 4u;
-                sc.basis.tower_alpha = kDefaultTowerAlpha;
-                variant_tag = kRegime2AVariant4B_Rem;
-                break;
-
             default:
                 return CHEETAH_INVALID_ARGUMENT;
         }
@@ -745,25 +635,6 @@ CheetahResult build_plan_internal(uint32_t K,
         sc.symbol_bits = (N <= 256u) ? uint8_t{8} : uint8_t{16};
         if (N > 256u && !gf65536_is_valid_alpha(sc.basis.tower_alpha)) {
             sc.basis.tower_alpha = kDefaultTowerAlpha;
-        }
-    }
-
-    // Normalize variant tag before instantiation (identical across all CPU ISAs).
-    if (sc.family == CodecFamily::Regime2A_FrobeniusARS) {
-        if (variant_tag != kRegime2AVariant3A_Direct &&
-            variant_tag != kRegime2AVariant3B_Rem &&
-            variant_tag != kRegime2AVariant3B_Eval) {
-            variant_tag = kRegime2AVariant3B_Rem;
-        }
-    } else if (sc.family == CodecFamily::Regime2A_FrobeniusDeg4) {
-        if (N > 65536u) {
-            if (variant_tag != kRegime2AVariant4C_Rem &&
-                variant_tag != kRegime2AVariant4C_Eval) {
-                variant_tag = kRegime2AVariant4C_Rem;
-            }
-        } else if (variant_tag != kRegime2AVariant4B_Rem &&
-                   variant_tag != kRegime2AVariant4B_Eval) {
-            variant_tag = kRegime2AVariant4B_Rem;
         }
     }
 
@@ -797,22 +668,16 @@ CheetahResult build_plan_internal(uint32_t K,
                     }
                     break;
 
-                case CodecFamily::Regime2A_FrobeniusARS:
-                case CodecFamily::Regime2A_FrobeniusDeg4:
-                    plan->codec = make_regime2a_codec_with_kernels(
-                        sc, variant_tag, &r2a::r2a_kernels_avx2_gfni());
-                    break;
-
                 default:
                     return CHEETAH_INTERNAL_ERROR;
             }
         } else
 #endif
         {
-            plan->codec = fafft::portable::make_portable_codec(sc, variant_tag, eff_isa);
+            plan->codec = fafft::portable::make_portable_codec(sc, eff_isa);
         }
 
-        plan->resolved_engine = family_to_engine(sc.family, variant_tag);
+        plan->resolved_engine = family_to_engine(sc.family);
         plan->resolved_isa = eff_isa;
         if (create_pool && sc.num_threads > 1u && selected_cpus.size() > 1u) {
             // Never alter the calling application thread's CPU affinity (pin_caller_thread = false).
@@ -1400,10 +1265,7 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
                                              size_t workspace_bytes) noexcept {
     using namespace fafft::overlap;
     if (validate_buffer_size(buffer_bytes) != CHEETAH_SUCCESS ||
-        (correct_flags & ~uint32_t{3u}) != 0u ||
-        plan->resolved_engine == CHEETAH_ENGINE_FAFFT ||
-        plan->resolved_engine == CHEETAH_ENGINE_FAFFT_DIRECT ||
-        plan->resolved_engine == CHEETAH_ENGINE_FAFFT_DEG4) {
+        (correct_flags & ~uint32_t{3u}) != 0u) {
         return CHEETAH_SUCCESS;
     }
 

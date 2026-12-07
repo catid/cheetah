@@ -62,13 +62,18 @@ def main():
         assert pi["resolved_engine"] == "DIRECT", pi
         assert pi["verify_supported"] is True and pi["verify_workspace_bytes"] == 0, pi
 
-    # 2. selftest (verifies DIRECT GF16 260+20, GF256_LCH, TOWER_LCH16, FAFFT 3A/3B/4B + Shard-EC!)
+    # 2. selftest (verifies DIRECT GF16 260+20, GF256_LCH, TOWER_LCH16 + Shard-EC!)
     r = run([exe, "selftest", "--json"], timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
     st = json.loads(r.stdout)
     assert st["status"] == "pass"
     names = {c["name"] for c in st["checks"]}
-    assert "DIRECT_GF16_260+20" in names and "FAFFT_4B_2000+512" in names
+    assert "DIRECT_GF16_260+20" in names and "TOWER_LCH16_300+64" in names
+
+    # Unknown engine names must be rejected cleanly by CLI argument parsing
+    for bad_eng in ("invalid_engine", "unknown", "bogus"):
+        rb = run([exe, "info", "-k", "10", "-r", "4", "-s", "64", "--engine", bad_eng])
+        assert rb.returncode != 0, f"expected CLI rejection for --engine {bad_eng}"
 
     # 3. bench (human, --json, --csv, strict error bounds, --max-mem-mb cap)
     r = run([exe, "bench", "-k", "10", "-r", "4", "-s", "4096", "--iters", "3", "--warmup", "1", "--json"])

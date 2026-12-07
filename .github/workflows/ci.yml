@@ -149,10 +149,10 @@ jobs:
 
           def audit_build_dir(bdir, check_elFs):
               simd_objs = []
-              for pat in ["*kernels_gfni*.o", "*gf8_lch_kernels*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
+              for pat in ["*kernels_gfni*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
                   simd_objs.extend(glob.glob(f"{bdir}/**/{pat}", recursive=True))
               simd_objs = sorted(set(simd_objs))
-              assert len(simd_objs) == 8, f"Expected 8 x86 SIMD leaf objects in {bdir}, got {simd_objs}"
+              assert len(simd_objs) == 7, f"Expected 7 x86 SIMD leaf objects in {bdir}, got {simd_objs}"
               for obj in simd_objs:
                   grp = subprocess.check_output(["readelf", "-g", obj], text=True)
                   for line in grp.splitlines():

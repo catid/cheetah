@@ -40,8 +40,6 @@
           * Native GF(2^8) Pruned LCH-AFFT (N <= 256)
           * Subfield-Collapsed Quadratic Tower LCH over GF(2^16) (N <= 65,536)
             and Double-Subfield-Collapsed PhiLCH32 over GF(2^32) (N <= 16,777,216)
-          * Frobenius-Folded Additive FFT (FAFFT + LCH) over GF(2^16)/GF(2^8)
-            and Degree-4 GF(2^32)/GF(2^8) (Variant 4B N <= 65,536; Variant 4C N <= 4,194,304)
       - Runtime CPU feature detection with bit-exact cross-ISA wire format:
           * x86-64 AVX2 + GFNI, x86-64 AVX2 (no GFNI), x86-64 SSSE3,
             ARM64/ARM32 NEON (Raspberry Pi, Apple Silicon, Graviton),
@@ -119,18 +117,16 @@ typedef enum CheetahResult {
 } CheetahResult;
 
 /* Reed-Solomon engine selection.
-   Every engine — including CHEETAH_ENGINE_AUTO and all explicit engines (DIRECT .. FAFFT_DEG4) —
+   Every engine — including CHEETAH_ENGINE_AUTO and all explicit engines (DIRECT .. TOWER_LCH) —
    produces a 100% wire-invariant encoding that is a pure deterministic function of
    (original_count, recovery_count) alone, guaranteed bit-identical across all CPUs, ISAs
-   (AVX2+GFNI, AVX2, SSSE3, NEON, Scalar), thread counts, and buffer sizes. */
+   (AVX2+GFNI, AVX2, SSSE3, NEON, Scalar), thread counts, and buffer sizes, and supports
+   full encode, decode, verify, locate, correct, and recovery_count == 0. */
 typedef enum CheetahEngine {
-    CHEETAH_ENGINE_AUTO         = 0, /* Canonical wire-invariant auto engine strictly from (K, R) (N <= 16777216). */
-    CHEETAH_ENGINE_DIRECT       = 1, /* Direct Cauchy matrix / RAID-5 / RAID-6 fastpaths (N <= 65536). */
-    CHEETAH_ENGINE_GF256_LCH    = 2, /* Native GF(2^8) pruned LCH-AFFT (N <= 256). */
-    CHEETAH_ENGINE_TOWER_LCH    = 3, /* Tower LCH: GF(2^16) (N <= 65536) / PhiLCH32 GF(2^32) (N <= 16777216). */
-    CHEETAH_ENGINE_FAFFT        = 4, /* Pure-GF(2^8) FAFFT+LCH (3B <= 32896; 4B <= 65536; 4C <= 4194304). */
-    CHEETAH_ENGINE_FAFFT_DIRECT = 5, /* Direct Frobenius-Folded FAFFT (Variant 3A, N <= 32896). */
-    CHEETAH_ENGINE_FAFFT_DEG4   = 6  /* Degree-4 GF(2^32)/GF(2^8) FAFFT (4B <= 65536; 4C <= 4194304). */
+    CHEETAH_ENGINE_AUTO      = 0, /* Canonical wire-invariant auto engine strictly from (K, R) (N <= 16777216). */
+    CHEETAH_ENGINE_DIRECT    = 1, /* Direct Cauchy matrix / RAID-5 / RAID-6 fastpaths (N <= 65536). */
+    CHEETAH_ENGINE_GF256_LCH = 2, /* Native GF(2^8) pruned LCH-AFFT (N <= 256). */
+    CHEETAH_ENGINE_TOWER_LCH = 3  /* Tower LCH: GF(2^16) (N <= 65536) / PhiLCH32 GF(2^32) (N <= 16777216). */
 } CheetahEngine;
 
 /* Hardware SIMD backend selection (all ISAs share a 100% bit-exact wire format). */
@@ -376,7 +372,7 @@ CHEETAH_EXPORT size_t cheetah_plan_verify_workspace_bytes(const CheetahPlan* pla
 
 /*
     Fast fused intact-stripe parity verification (zero external R * tile syndrome buffer,
-    zero hot-path heap allocations, 100% supported across ALL engines including FAFFT*).
+    zero hot-path heap allocations, 100% supported across all engines).
     All original_data[0..K-1] and recovery_data[0..R-1] entries must be non-NULL and
     64-byte aligned, and `workspace` (when non-NULL / non-empty) must be disjoint from
     all input shard buffers, pointer arrays, and the plan.
@@ -396,8 +392,8 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
 /*
     Minimum workspace size in bytes required for cheetah_plan_locate() and
     cheetah_plan_correct() at `buffer_bytes`.
-    Returns 0 if `plan` is NULL, `buffer_bytes` is invalid, `recovery_count == 0`, the plan
-    uses an explicit FAFFT* engine (verify-only), or target-width sizing overflows.
+    Returns 0 if `plan` is NULL, `buffer_bytes` is invalid, `recovery_count == 0`,
+    or target-width sizing overflows.
 */
 CHEETAH_EXPORT size_t cheetah_plan_correct_workspace_bytes(const CheetahPlan* plan,
                                                            size_t buffer_bytes);
@@ -407,7 +403,6 @@ CHEETAH_EXPORT size_t cheetah_plan_correct_workspace_bytes(const CheetahPlan* pl
     (equivalent to cheetah_plan_correct() with CHEETAH_CORRECT_LOCATE_ONLY and zero
     const_cast for read-only / mmap'd buffers).
     Supported on DIRECT, GF256_LCH, TOWER_LCH, and AUTO (up to N = 16,777,216).
-    Explicit FAFFT / FAFFT_DIRECT / FAFFT_DEG4 return CHEETAH_UNSUPPORTED.
     Detects up to e corrupted unknown shards alongside s NULL erasures whenever
     2*e + s <= recovery_count (bounded-distance RS decoding).
     Never mutates any input shard buffer; `workspace`, `out_report`, and `error_indices`

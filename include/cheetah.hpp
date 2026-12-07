@@ -1344,12 +1344,6 @@ private:
                 return CHEETAH_INVALID_ARGUMENT;
             }
         }
-        const Engine eng = engine();
-        if (eng == CHEETAH_ENGINE_FAFFT ||
-            eng == CHEETAH_ENGINE_FAFFT_DIRECT ||
-            eng == CHEETAH_ENGINE_FAFFT_DEG4) {
-            return CHEETAH_UNSUPPORTED;
-        }
         for (size_t i = 0u; i < K; ++i) {
             if (orig_raw[i] == nullptr) {
                 ++out_sd;
@@ -1401,12 +1395,6 @@ private:
         validate_workspace_query_common(buffer_bytes);
         if (recovery_count() == 0u) {
             throw std::runtime_error("cheetah::Codec: locate/correct requires recovery_count > 0");
-        }
-        const Engine eng = engine();
-        if (eng == CHEETAH_ENGINE_FAFFT ||
-            eng == CHEETAH_ENGINE_FAFFT_DIRECT ||
-            eng == CHEETAH_ENGINE_FAFFT_DEG4) {
-            throw std::runtime_error("cheetah::Codec: explicit FAFFT engines are verify-only");
         }
         const size_t req = correct_workspace_bytes(buffer_bytes);
         if (req == 0u) {
