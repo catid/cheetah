@@ -36,10 +36,12 @@ Cheetah strictly decouples **wire-format selection** (`resolve_canonical_auto_en
 | `65,536 < N <= 16,777,216` and `R >= 1` | `CHEETAH_ENGINE_TOWER_LCH` | `PhiLCH32`, `α = 0x20`, `β = 0x2000`, unit-normalized `W_24` tower-24, `γ = 0`, 128 B planar (64 B wire granularity), `eff_cap` (`2^22` / `2^24`), Two-Profile Zero-`MidRateFull`. See [math.md §4.3](math.md#43-philch32-scaling-to-n--16777216--224-via-symmetric-8--8--8-double-subfield-collapse). |
 
 - **Validation & Explicit Engine Ceilings:** Count validation runs first (`K == 0` or `K + R > 16,777,216` returns `CHEETAH_INVALID_COUNTS`). Explicit overrides remain available within their algebraic domains—`DIRECT` up to `65,536`, `GF256_LCH` up to `256`, and `TOWER_LCH` up to `16,777,216`—returning `CHEETAH_UNSUPPORTED` when valid counts exceed the requested engine's ceiling.
-- **`4M` Wire-Compatible `effective_cap` (`PhiLCH32`):** To preserve 100% bit-exactness with Cheetah's original `4M` wire format while scaling up to `16,777,216`, `Regime2BTowerLCH32` sets its parent-bump capacity ceiling to:
-  ```math
-  \text{eff\_cap}(N) = \begin{cases} 2^{22} = 4{,}194{,}304 & \text{if } N \le 4{,}194{,}304, \\ 2^{24} = 16{,}777{,}216 & \text{if } 4{,}194{,}304 \lt N \le 16{,}777{,}216. \end{cases}
-  ```
+**`4M` Wire-Compatible `effective_cap` (`PhiLCH32`):** To preserve 100% bit-exactness with Cheetah's original `4M` wire format while scaling up to `16,777,216`, `Regime2BTowerLCH32` sets its parent-bump capacity ceiling to:
+
+```math
+\text{eff\_cap}(N) = \begin{cases} 2^{22} = 4{,}194{,}304 & \text{if } N \le 4{,}194{,}304, \\ 2^{24} = 16{,}777{,}216 & \text{if } 4{,}194{,}304 \lt N \le 16{,}777{,}216. \end{cases}
+```
+
 - **Public C11/C++20 Primitives & Atomicity ([`include/cheetah.h`](include/cheetah.h), [`include/cheetah.hpp`](include/cheetah.hpp)):**
   - `cheetah_plan_encode` / `cheetah_plan_decode_ex`: zero hot-path heap allocations; caller supplies 64-byte-aligned buffers (`CHEETAH_GRANULARITY = 64`) and reusable workspace (`cheetah_plan_workspace_bytes`).
   - `cheetah_plan_verify`: fused single-pass codeword-membership scrub across every engine (zero external syndrome matrix).
@@ -91,11 +93,13 @@ Using Cheetah's pre-folded Karatsuba constants `(K0, K1, K2) = (w0, α·w1, w0 �
 ### 2.3 GF(2<sup>32</sup>) `LinTw32` Folding & L1d-Resident `3 KiB` Point LUT (`PhiLCH32`)
 
 - **Pre-Folded `LinTw32`:** In `PhiLCH32` (`regime2b_tower_lch32.cpp` / `r2b32_kernel_table.hpp`), every 32-bit twiddle is pre-folded into nested 3×3 Karatsuba GF(2<sup>8</sup>) constants (`9` byte-lane multiplies). Because canonical `β = α u = 0x2000`, pre-folding `Z1 = β W1` requires only two 256-byte LUTs (`alpha_mul_tbl` and `alpha_sq_mul_tbl`).
-- **L1d-Resident `3 KiB` 3×8-Bit Evaluation Point LUT:** Instead of storing `2^24` 32-bit points (`64 MiB`), `PhiLCH32` stores three 256-entry tables spanning `basis_v[0..7]`, `basis_v[8..15]`, and `basis_v[16..23]` (`3 × 256 × 4 B = 3 KiB` in L1d, with `pt0[0] = γ`, `pt1[0] = pt2[0] = 0`):
-  ```math
-  \omega_{\text{idx}} = \mathrm{pt}_0[\text{idx} \mathbin{\&} \mathtt{0xFF}] \;\oplus\; \mathrm{pt}_1[(\text{idx} \gg 8) \mathbin{\&} \mathtt{0xFF}] \;\oplus\; \mathrm{pt}_2[(\text{idx} \gg 16) \mathbin{\&} \mathtt{0xFF}].
-  ```
-  Unshifted subspace points `ω_idx ⊕ γ` simply XOR out `γ`.
+**L1d-Resident `3 KiB` 3×8-Bit Evaluation Point LUT:** Instead of storing `2^24` 32-bit points (`64 MiB`), `PhiLCH32` stores three 256-entry tables spanning `basis_v[0..7]`, `basis_v[8..15]`, and `basis_v[16..23]` (`3 × 256 × 4 B = 3 KiB` in L1d, with `pt0[0] = γ`, `pt1[0] = pt2[0] = 0`):
+
+```math
+\omega_{\text{idx}} = \mathrm{pt}_0[\text{idx} \mathbin{\&} \mathtt{0xFF}] \;\oplus\; \mathrm{pt}_1[(\text{idx} \gg 8) \mathbin{\&} \mathtt{0xFF}] \;\oplus\; \mathrm{pt}_2[(\text{idx} \gg 16) \mathbin{\&} \mathtt{0xFF}].
+```
+
+Unshifted subspace points `ω_idx ⊕ γ` simply XOR out `γ`.
 
 ---
 
