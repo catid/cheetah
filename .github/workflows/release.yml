@@ -167,6 +167,11 @@ jobs:
               r"dpp[sd]|round[ps][sd]|insertps|extractps|crc32[bwlq]?|pcmp[ei]str[im]"
           )
           GFNI = r"v?gf2p8(?:mulb|affineqb|affineinvqb)"
+          FORBIDDEN_AVX512_EXT = re.compile(
+              r"^(?:vperm[ti]2b|vpermb|vpmultishiftqb|vpshufbitqmb|vpcompress[bw]|vpexpand[bw]|"
+              r"vpshld|vpshrd|vpdp(?:busd|wssd|bsud|buud|bssd)s?|vdpbf16ps|vcvtne|vpmadd52|"
+              r"vp2intersect|vpopcnt[bwdq]|vpclmulqdq|vaes)"
+          )
           bad_base_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE3}|{SSSE3}|{SSE4}|{BMI_POPCNT})$")
           evex_re = re.compile(r"%zmm|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b")
 
@@ -196,6 +201,16 @@ jobs:
                       allowed_syms.add(parts[2])
                       if obj in avx512_objs:
                           allowed_avx512_syms.add(parts[2])
+          for obj in avx512_objs:
+              dis_obj = subprocess.check_output(["objdump", "-d", "--show-raw-insn", "--insn-width=16", obj], text=True)
+              for line in dis_obj.splitlines():
+                  m = INSN_RE.match(line)
+                  if not m:
+                      continue
+                  code = m.group(2).split("#")[0].split("<")[0].strip()
+                  mnem = parse_mnem(code)
+                  if mnem and FORBIDDEN_AVX512_EXT.match(mnem):
+                      sys.exit(f"FAIL: Unauthorized AVX-512 extension instruction in {obj}: {line}")
 
           sym_hdr_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
           dis = subprocess.check_output(["objdump", "-d", "-C", "--show-raw-insn", "--insn-width=16", "build/cheetah"], text=True)

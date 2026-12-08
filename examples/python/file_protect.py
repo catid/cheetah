@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -62,13 +63,12 @@ def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int, force: bool = 
         raise ValueError(f"invalid counts k={k}, r={r} (require k >= 1, r >= 0, k + r <= {cheetah.MAX_SHARDS})")
     if shard_dir.is_symlink():
         raise ValueError(f"refusing to write into symlink directory: {shard_dir}")
-    if shard_dir.exists():
-        if not shard_dir.is_dir():
-            raise ValueError(f"destination exists and is not a directory: {shard_dir}")
-        if any(shard_dir.iterdir()) and not force:
-            raise ValueError(
-                f"destination directory {shard_dir} is not empty (pass --force to overwrite)"
-            )
+    if shard_dir.exists() and not shard_dir.is_dir():
+        raise ValueError(f"destination exists and is not a directory: {shard_dir}")
+    if shard_dir.exists() and any(shard_dir.iterdir()) and not force:
+        raise ValueError(
+            f"destination directory {shard_dir} is not empty (pass --force to overwrite)"
+        )
 
     payload = _read_regular_file(input_file)
     data_shards, orig_len = cheetah.split_bytes(payload, k=k)
@@ -77,24 +77,59 @@ def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int, force: bool = 
     codec = cheetah.Codec(k, r, shard_bytes)
     parity_shards = codec.encode(data_shards)
 
-    shard_dir.mkdir(parents=True, exist_ok=True)
-    for i, shard in enumerate(data_shards):
-        _atomic_write_bytes(_shard_path(shard_dir, "data", i), shard)
-    for j, shard in enumerate(parity_shards):
-        _atomic_write_bytes(_shard_path(shard_dir, "parity", j), shard)
+    shard_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Stage the entire stripe generation in a sibling directory, then publish in one switch.
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{shard_dir.name}.stage.", dir=str(shard_dir.parent)))
+    backup_dir: Optional[Path] = None
+    try:
+        for i, shard in enumerate(data_shards):
+            _atomic_write_bytes(_shard_path(stage_dir, "data", i), shard)
+        for j, shard in enumerate(parity_shards):
+            _atomic_write_bytes(_shard_path(stage_dir, "parity", j), shard)
 
-    manifest = {
-        "k": k,
-        "r": r,
-        "shard_bytes": shard_bytes,
-        "original_length": orig_len,
-        "engine": codec.engine.name,
-        "engine_detail": codec.engine_detail,
-    }
-    _atomic_write_bytes(
-        shard_dir / MANIFEST_NAME,
-        (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
-    )
+        manifest = {
+            "k": k,
+            "r": r,
+            "shard_bytes": shard_bytes,
+            "original_length": orig_len,
+            "engine": codec.engine.name,
+            "engine_detail": codec.engine_detail,
+        }
+        _atomic_write_bytes(
+            stage_dir / MANIFEST_NAME,
+            (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+        )
+
+        if not shard_dir.exists():
+            try:
+                os.rename(stage_dir, shard_dir)
+            except OSError as exc:
+                raise ValueError(
+                    f"destination directory {shard_dir} was created concurrently"
+                ) from exc
+        else:
+            if not force and any(shard_dir.iterdir()):
+                raise ValueError(
+                    f"destination directory {shard_dir} is not empty (pass --force to overwrite)"
+                )
+            backup_dir = Path(
+                tempfile.mkdtemp(prefix=f".{shard_dir.name}.old.", dir=str(shard_dir.parent))
+            )
+            backup_dir.rmdir()
+            os.rename(shard_dir, backup_dir)
+            try:
+                os.rename(stage_dir, shard_dir)
+            except BaseException:
+                os.rename(backup_dir, shard_dir)
+                raise
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            backup_dir = None
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists() and not shard_dir.exists():
+            os.rename(backup_dir, shard_dir)
+        raise
+
     print(
         f"Encoded {orig_len:,} bytes -> {k} data + {r} parity shards "
         f"({shard_bytes:,} B each) using {codec.engine_detail} [{codec.isa.name}]"
@@ -156,6 +191,14 @@ def cmd_verify(shard_dir: Path) -> int:
 
 
 def cmd_heal(shard_dir: Path, output_file: Path) -> None:
+    if output_file.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {output_file}")
+    resolved_dir = shard_dir.resolve()
+    resolved_out = output_file.resolve()
+    if resolved_out == resolved_dir or resolved_dir in resolved_out.parents:
+        raise ValueError(
+            f"output_file ({output_file}) must not collide with shard directory ({shard_dir})"
+        )
     k, r, shard_bytes, orig_len, data_shards, parity_shards = _load_shards(shard_dir)
     codec = cheetah.Codec(k, r, shard_bytes)
 

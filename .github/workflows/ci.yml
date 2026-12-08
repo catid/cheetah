@@ -144,10 +144,11 @@ jobs:
               r"dpp[sd]|round[ps][sd]|insertps|extractps|crc32[bwlq]?|pcmp[ei]str[im]"
           )
           GFNI = r"v?gf2p8(?:mulb|affineqb|affineinvqb)"
-          # AVX-512 subsets outside F+CD+DQ+BW+VL+GFNI (e.g. VBMI/VBMI2/VNNI/IFMA/BF16/VP2INTERSECT)
+          # AVX-512 subsets outside F+BW+VL+GFNI (e.g. VBMI/VBMI2/VNNI/IFMA/BF16/VP2INTERSECT/VAES/VPCLMULQDQ)
           FORBIDDEN_AVX512_EXT = re.compile(
-              r"^(?:vperm[ti]2b|vpshufbitqmb|vpcompress[bw]|vpexpand[bw]|vpshld|vpshrd|"
-              r"vpdp(?:busd|wssd)s?|vcvtne|vpmadd52|vp2intersect|vpopcnt[bwdq])"
+              r"^(?:vperm[ti]2b|vpermb|vpmultishiftqb|vpshufbitqmb|vpcompress[bw]|vpexpand[bw]|"
+              r"vpshld|vpshrd|vpdp(?:busd|wssd|bsud|buud|bssd)s?|vdpbf16ps|vcvtne|vpmadd52|"
+              r"vp2intersect|vpopcnt[bwdq]|vpclmulqdq|vaes)"
           )
           bad_base_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE3}|{SSSE3}|{SSE4}|{BMI_POPCNT})$")
           evex_re = re.compile(r"%zmm|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b")

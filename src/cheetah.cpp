@@ -1705,7 +1705,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
             return CHEETAH_INVALID_SIZE;
         }
 
-        // Carbon [P0-1]: Validate zero overlap BEFORE writing a single byte into workspace or parity!
+        // Validate zero overlap BEFORE writing a single byte into workspace or parity!
         rc = validate_encode_disjoint(plan, plan->original_count, plan->recovery_count,
                                       buffer_bytes, original_data, recovery_data,
                                       workspace, workspace_bytes);
@@ -1793,7 +1793,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_decode_ex(const CheetahPlan* plan,
             return CHEETAH_SUCCESS;
         }
 
-        // Carbon [P2-1]: Validate shard pointers, 64B alignment, s > R (NEED_MORE_DATA), and
+        // Validate shard pointers, 64B alignment, s > R (NEED_MORE_DATA), and
         // required recovery destinations BEFORE workspace validation (matching encode & correct!).
         uint32_t lost_orig = 0u;
         uint32_t lost_rec = 0u;
@@ -1816,7 +1816,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_decode_ex(const CheetahPlan* plan,
             return CHEETAH_INVALID_SIZE;
         }
 
-        // Carbon [P0-1]: Validate zero overlap BEFORE writing a single byte into workspace or outputs!
+        // Validate zero overlap BEFORE writing a single byte into workspace or outputs!
         rc = validate_decode_disjoint(plan, K, R, buffer_bytes,
                                       original_data, recovery_data,
                                       recovered_original, recovered_recovery,

@@ -2175,7 +2175,7 @@ void test_stage3_features_and_16m() {
             }
         }
 
-        // (d) Astra P1-4 regression: Large 2-phase DIRECT decode (K=64, R=64, E_d=33 > 32, 4T, S=16384)!
+        // (d) regression: Large 2-phase DIRECT decode (K=64, R=64, E_d=33 > 32, 4T, S=16384)!
         {
             std::vector<uint32_t> ld33;
             for (uint32_t i = 0; i < 33u; ++i) ld33.push_back(i * 2u - (i >= 32u ? 1u : 0u));
@@ -2184,8 +2184,8 @@ void test_stage3_features_and_16m() {
         }
     }
 
-    // 2. Workspace monotonicity (Direct + PhiLCH32 incl. Astra P1-1 S=320 vs S=384) &
-    //    Astra P1-2 cold first-encode zero-alloc at a different S (S=192 after workspace_bytes(4096))!
+    // 2. Workspace monotonicity (Direct + PhiLCH32 incl. S=320 vs S=384) &
+    // cold first-encode zero-alloc at a different S (S=192 after workspace_bytes(4096))!
     {
         const size_t sizes[] = {64u, 4096u, 8128u, 8192u, 16384u, 16u * 1024u * 1024u};
         for (uint32_t K : {10u, 300u}) {
@@ -2209,7 +2209,7 @@ void test_stage3_features_and_16m() {
             }
         }
 
-        // Astra P1-1: PhiLCH32 workspace MUST be monotone non-decreasing across tile transitions
+        // PhiLCH32 workspace MUST be monotone non-decreasing across tile transitions
         // (explicitly checking K=16,777,152, R=64, 2T, hint=4096 across S=64..4096 incl. 320 vs 384!).
         {
             const size_t p32_sizes[] = {64u, 128u, 192u, 256u, 320u, 384u, 512u, 1024u, 4096u, 16384u};
@@ -2732,7 +2732,7 @@ void test_shard_ec_abi_and_precedence() {
         const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
         const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
         const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
-        CHECK(ver_wsb == 0u && cor_wsb > 0u);  // Carbon [OPT-W2-5]: DirectGF8 verify is 100% stack-resident!
+        CHECK(ver_wsb == 0u && cor_wsb > 0u);  // DirectGF8 verify is 100% stack-resident!
         cheetah::AlignedBuffer enc_ws(enc_wsb), ver_ws(128u), cor_ws(cor_wsb + 64u);
 
         cheetah::AlignedBuffer orig_s(K * S + 64u), rec_s(R * S + 64u);
@@ -3597,7 +3597,7 @@ void test_shard_ec_wave1_regressions() {
         return x ^ (x >> 31u);
     };
 
-    // 1. Carbon [BUG-1] + Astra P2 #9: C++20 range Codec::correct(...) with empty std::span<uint8_t*>{}
+    // 1. C++20 range Codec::correct(...) with empty std::span<uint8_t*>{}
     //    AND strict rejection of non-empty wrong-size ranges!
     for (auto shape : std::vector<std::pair<uint32_t, uint32_t>>{{10u, 4u}, {200u, 50u}}) {
         const uint32_t K = shape.first, R = shape.second;
@@ -3715,7 +3715,7 @@ void test_shard_ec_wave1_regressions() {
                                 CHEETAH_CORRECT_LOCATE_ONLY, &rep, cws) == CHEETAH_INVALID_ARGUMENT);
         }
 
-        // (d) Astra P2 #2: When s_D + s_P > R (NEED_MORE_DATA), C++20 range Codec::correct(...) MUST skip
+        // (d) When s_D + s_P > R (NEED_MORE_DATA), C++20 range Codec::correct(...) MUST skip
         //     staging recovered_original / recovered_recovery (works with empty spans, poisoned spans, AND
         //     0-staged Workspace under ScopedZeroAllocCheck!).
         {
@@ -3760,7 +3760,7 @@ void test_shard_ec_wave1_regressions() {
         }
     }
 
-    // 1b. Astra P2 #5: Preserve exact 1-arg member-function pointer signatures on make_{verify,correct}_workspace!
+    // 1b. Preserve exact 1-arg member-function pointer signatures on make_{verify,correct}_workspace!
     static_assert(std::is_same_v<decltype(&cheetah::Codec::make_verify_workspace),
                                  cheetah::Workspace (cheetah::Codec::*)(size_t) const>,
                   "make_verify_workspace must keep exact 1-arg signature");
@@ -3768,7 +3768,7 @@ void test_shard_ec_wave1_regressions() {
                                  cheetah::Workspace (cheetah::Codec::*)(size_t) const>,
                   "make_correct_workspace must keep exact 1-arg signature");
 
-    // 2. Carbon [BUG-4] + Astra P1 #3 + Carbon [OPT-W2-5]: ALL R == 1 RAID-5 engines AND stack-resident
+    // 2. ALL R == 1 RAID-5 engines AND stack-resident
     //    Direct engines (DIRECT 4+4 GF8, DIRECT 300+6 GF16 K<=1024) across ALL host ISAs
     //    MUST report verify_workspace_bytes == 0 and succeed with (nullptr, 0)!
     {
@@ -3788,9 +3788,9 @@ void test_shard_ec_wave1_regressions() {
         struct ZeroWsVerifyCase { CheetahEngine eng; uint32_t K; uint32_t R; size_t S; };
         const ZeroWsVerifyCase z_cases[] = {
             {CHEETAH_ENGINE_DIRECT,    10u,    1u, 128u},  // DirectGF8 RAID-5
-            {CHEETAH_ENGINE_DIRECT,    4u,     4u,  64u},  // DirectGF8 Cauchy (Carbon [OPT-W2-5]!)
+            {CHEETAH_ENGINE_DIRECT,    4u,     4u,  64u},  // DirectGF8 Cauchy
             {CHEETAH_ENGINE_DIRECT,    300u,   1u, 128u},  // DirectGF16 RAID-5
-            {CHEETAH_ENGINE_DIRECT,    300u,   6u, 128u},  // DirectGF16 K<=1024 (Carbon [OPT-W2-5]!)
+            {CHEETAH_ENGINE_DIRECT,    300u,   6u, 128u},  // DirectGF16 K<=1024
             {CHEETAH_ENGINE_GF256_LCH, 10u,    1u, 128u},  // Regime1GF8LCH RAID-5
             {CHEETAH_ENGINE_TOWER_LCH, 300u,   1u, 128u},  // PhiLCH16 RAID-5
             {CHEETAH_ENGINE_TOWER_LCH, 65536u, 1u, 192u},  // PhiLCH32 RAID-5 (128B pkt + 64B tail!)
@@ -3842,7 +3842,7 @@ void test_shard_ec_wave1_regressions() {
         }
     }
 
-    // 3. Carbon [OPT-1] (s == 0 clean speculative verify_fused path) & Carbon [OPT-5] (s == R - 1 e_max == 0 clean!)
+    // 3. (s == 0 clean speculative verify_fused path) & (s == R - 1 e_max == 0 clean!)
     for (auto shape : std::vector<std::pair<uint32_t, uint32_t>>{
              {10u, 1u}, {10u, 2u}, {10u, 4u}, {300u, 2u}, {200u, 50u}, {50u, 200u}, {256u, 64u}}) {
         const uint32_t K = shape.first, R = shape.second;
@@ -3859,7 +3859,7 @@ void test_shard_ec_wave1_regressions() {
     // Also clean s == 0 speculative verify_fused on PhiLCH32 4+65533 S=192!
     run_shard_ec_case(4u, 65533u, 192u, CHEETAH_ENGINE_AUTO, CHEETAH_ISA_AUTO, 2u, {}, {}, {}, {}, !test_under_sanitizer());
 
-    // 4. Carbon [OPT-6]: GF(2^16) & GF(2^32) lazy p=0 -> p=1 fallback against a p=0-only nullspace adversary!
+    // 4. GF(2^16) & GF(2^32) lazy p=0 -> p=1 fallback against a p=0-only nullspace adversary!
     //    Put e_0 = lam_p0[1] at lane 0 and e_1 = lam_p0[0] at lane 1 of hidden shard `h` in pkt 0:
     //    in char 2, mu * lam_p0[0] * lam_p0[1] ^ mu * lam_p0[1] * lam_p0[0] === 0 identically in p=0,
     //    while remaining nonzero in p=1!
@@ -3947,7 +3947,7 @@ void test_shard_ec_wave1_regressions() {
         }
     }
 
-    // 5. Astra R3 P2: Forced DirectGF16 K=383, R=130, S=64 with e=65 errors on slots 0..63 + 512
+    // 5. Forced DirectGF16 K=383, R=130, S=64 with e=65 errors on slots 0..63 + 512
     //    (L = 65 > 64 Tier-3b coset pruning + non-contiguous Cantor high-byte mapping for slot 512!).
     {
         const uint32_t K = 383u, R = 130u;
@@ -3997,7 +3997,7 @@ void test_shard_ec_wave1_regressions() {
         CHECK(std::memcmp(wr.data(), gt_r.data(), static_cast<size_t>(R) * S) == 0);
     }
 
-    // 6. Astra R3 P2: Mode-2 HR 192+64, S = 1 MiB + 64 with 5 errors in tile 0 + 12 new errors in tile 1:
+    // 6. Mode-2 HR 192+64, S = 1 MiB + 64 with 5 errors in tile 0 + 12 new errors in tile 1:
     //    Tile 0 uses Path A with `path_a_g_cache` carved in `hr_blk_items` (295B > 192B support_tables tail);
     //    Tile 1 grows m_D to 17 > 16, cleanly resetting the cache and transitioning to Path B (`hr_blk_items` CSR)!
     if (detect_available_ram_bytes() >= (2ULL * 1024ULL * 1024ULL * 1024ULL)) {
@@ -4076,7 +4076,7 @@ void test_adversarial_api_misuse() {
     };
 
     // ========================================================================
-    // 1. Carbon [P0-1]: Workspace / Metadata / Shard Overlap, Aliasing & Near-UINTPTR_MAX
+    // 1. Workspace / Metadata / Shard Overlap, Aliasing & Near-UINTPTR_MAX
     // ========================================================================
     {
         // Typed 64B-aligned arena so workspace overlaps each target individually with zero UB!
@@ -4307,7 +4307,7 @@ void test_adversarial_api_misuse() {
         }
     }
 
-    // 1b. Aliased in-place writable shards in correct (Carbon [P0-1] exact reproducer + e=1 + partial 64B overlap!)
+    // 1b. Aliased in-place writable shards in correct
     for (uint32_t threads : {1u, 2u}) {
         const uint32_t K = 4u, R = 4u;
         const size_t S = 64u;
@@ -4320,7 +4320,7 @@ void test_adversarial_api_misuse() {
         const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
         cheetah::AlignedBuffer enc_ws(enc_wsb), cor_ws(cor_wsb);
 
-        // Carbon exact reproducer: all-zero stripe with orig[0] == orig[1] == shared_buf; flip shared_buf[0] = 0xFF (e=2)
+        // all-zero stripe with orig[0] == orig[1] == shared_buf; flip shared_buf[0] = 0xFF (e=2)
         cheetah::AlignedBuffer shared_buf(S), o2(S), o3(S), rec_s(R * S);
         std::memset(shared_buf.data(), 0, S);
         std::memset(o2.data(), 0, S);
@@ -4812,7 +4812,7 @@ void test_adversarial_api_misuse() {
     }
 
     // ========================================================================
-    // 2. Carbon [P1-1] & [P2-1]: (NULL, >0) & Misaligned Workspace on 0B-WS / R==0, decode_ex Precedence
+    // 2. & [P2-1]: (NULL, >0) & Misaligned Workspace on 0B-WS / R==0, decode_ex Precedence
     // ========================================================================
     {
         void* const mis_ws = reinterpret_cast<void*>(uintptr_t{1u});
@@ -4841,7 +4841,7 @@ void test_adversarial_api_misuse() {
             CHECK(cheetah_plan_verify(plan, S, co.data(), cr.data(), mis_ws, 0u) == CHEETAH_BAD_ALIGNMENT);
             CHECK(cheetah_plan_verify(plan, S, co.data(), cr.data(), mis_ws, 4096u) == CHEETAH_BAD_ALIGNMENT);
 
-            // 2c. Carbon [P2-1]: decode_ex with s > R and (NULL, 0) workspace MUST return NEED_MORE_DATA!
+            // 2c. decode_ex with s > R and (NULL, 0) workspace MUST return NEED_MORE_DATA!
             std::vector<const void*> co_many = co;
             for (uint32_t i = 0u; i <= R; ++i) co_many[i] = nullptr;
             CHECK(cheetah_plan_decode_ex(plan, S, co_many.data(), cr.data(), nullptr, nullptr,
@@ -4892,7 +4892,7 @@ void test_adversarial_api_misuse() {
     }
 
     // ========================================================================
-    // 3. Carbon [P1-2] & Astra P1-1, P1-2, P2s: C++20 Wrapper Hardening (include/cheetah.hpp)
+    // 3. & , P1-2, P2s: C++20 Wrapper Hardening (include/cheetah.hpp)
     // ========================================================================
     {
         auto expect_logic_err = [](auto&& fn) {
@@ -4997,7 +4997,7 @@ void test_adversarial_api_misuse() {
               CHEETAH_INVALID_ARGUMENT);
         verify_rep_untouched(rep, idx, 4u);
 
-        // 3c. Astra P1-2: Codec::decode & decode_all MUST NOT read non-erased destination entries
+        // 3c. Codec::decode & decode_all MUST NOT read non-erased destination entries
         //     (hardware-enforced with PROT_NONE guard page on non-erased slots [1..K-1] / [1..R-1]!).
         {
             std::vector<const uint8_t*> dec_o(K), dec_r(R);
@@ -5057,7 +5057,7 @@ void test_adversarial_api_misuse() {
 #endif
         }
 
-        // 3g. Astra R2: Literal nullptr optional destination ranges on C++20 Codec::correct +
+        // 3g. Literal nullptr optional destination ranges on C++20 Codec::correct +
         //     hostile custom (size > 0, data == nullptr) range -> INVALID_ARGUMENT!
         {
             std::vector<uint8_t*> mo_v(K), mr_v(R);
@@ -5167,7 +5167,7 @@ void test_adversarial_api_misuse() {
             }
         }
 
-        // 3d. Astra P2: AlignedBuffer::ensure(SIZE_MAX) strong exception safety (old buffer & bytes preserved!)
+        // 3d. AlignedBuffer::ensure(SIZE_MAX) strong exception safety (old buffer & bytes preserved!)
         {
             cheetah::AlignedBuffer ab(256u);
             fill_deterministic(ab.data(), 256u, 0x5AFE01u);
@@ -5183,7 +5183,7 @@ void test_adversarial_api_misuse() {
             CHECK(std::memcmp(ab.data(), saved.data(), 256u) == 0);
         }
 
-        // 3e. Astra P2: Invalid correct_flags = 4 on raw/unstaged Workspace returns INVALID_ARGUMENT with 0 allocs!
+        // 3e. Invalid correct_flags = 4 on raw/unstaged Workspace returns INVALID_ARGUMENT with 0 allocs!
         {
             cheetah::Workspace raw_cws = c.make_correct_workspace_raw(S);
             std::vector<uint8_t*> mo_v(K), mr_v(R), od_v(K), op_v(R);
@@ -5197,7 +5197,7 @@ void test_adversarial_api_misuse() {
             verify_rep_untouched(rep, idx, 4u);
         }
 
-        // 3f. Astra P2: Throwing custom contiguous pointer range MUST NOT call std::terminate!
+        // 3f. Throwing custom contiguous pointer range MUST NOT call std::terminate!
         {
             struct ThrowingRange {
                 const uint8_t* dummy = nullptr;
@@ -5217,7 +5217,7 @@ void test_adversarial_api_misuse() {
             CHECK(handled_without_terminate);
         }
 
-        // 3h. Astra R3 (#602/#605):
+        // 3h. (#602/#605):
         //     (1) C++20 range Codec::correct on s > R (both R > 0 and R == 0, DATA_ONLY & CORRECT_ALL):
         //         out_report / error_indices overlapping supplied recovered_* backing pointer tables -> INVALID_ARGUMENT
         //         (0 mutations, 0 allocs), while disjoint PROT_NONE destination tables stay completely unread -> NEED_MORE_DATA!

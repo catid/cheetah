@@ -1858,7 +1858,7 @@ void poly_divmod_schoolbook(PolyArena& arena,
     out_r = r_copy;
 }
 
-// Characteristic-2 Newton-reciprocal fast polynomial division (Astra [P1-4]):
+// Characteristic-2 Newton-reciprocal fast polynomial division:
 //   g_{2k} = (rev(b) mod x^{2k}) * g_k(x)^2 mod x^{2k}  (1 poly mul per doubling step!)
 //   r = a[:db] ^ (q * b[:db])[:db]  (half-width remainder!)
 void poly_divmod_newton(PolyArena& arena,
@@ -3995,8 +3995,7 @@ struct ShardECModel {
         }
 
         // Tier 3b: Large L (L > 64) -> Input-pruned LCH-FFT in O(domain * log L), parallel across cosets!
-        // For DirectGF16, prunes cosets strictly via `kGF8Tbl.cb8_fwd[hb] <= ((N - 1) >> 8)` (Carbon #535
-        // guardrail: cb8_fwd[2] != 2, so never assume `base_c < next_pow2(N)`!).
+        // For DirectGF16, prunes cosets strictly via `kGF8Tbl.cb8_fwd[hb] <= ((N - 1) >> 8)` (        // guardrail: cb8_fwd[2] != 2, so never assume `base_c < next_pow2(N)`!).
         if (L > 64u) {
             const uint32_t domain = is_direct ? (uint32_t{1u} << f.bits) : n_par;
             const uint32_t q_sz = std::min<uint32_t>(domain, next_pow2_u32(L + 1u));
@@ -4158,7 +4157,7 @@ TilePartition compute_tile_partition(const ShardECWireDescriptor& desc, size_t S
     const size_t raw_slice = (size_t{4u} * 1024u * 1024u) / R;
     const size_t clamped_slice = std::max<size_t>(min_slice, std::min<size_t>(raw_slice, b_tile_cap));
     const size_t b_slice_min = std::max<size_t>(pkt, (clamped_slice / pkt) * pkt);
-    // CRITICAL (Astra [P0-1] & Carbon [BUG-1]): Do NOT floor min(S, b_slice_min) down to pkt!
+    // CRITICAL: Do NOT floor min(S, b_slice_min) down to pkt!
     // When S <= b_slice_min (e.g. GF32 S=192..4032), [0, S) is ONE legal final slice.
     const size_t exec_tile = is_mode1 ? std::min<size_t>(S, b_slice_min) : b_tile_cap;
     const size_t num_exec = ceil_div_sz(S, exec_tile);
@@ -4967,7 +4966,7 @@ void slab_lch_formal_deriv(const IErasureCodec* codec,
     std::memset(slab + static_cast<size_t>(T - 1u) * stride, 0, stride);
 }
 
-// Exact 4-step atomic min-key CAS helper (docs/shard_ec_design.md §3.3, Astra [P0-5] & [P1-6]):
+// Exact 4-step atomic min-key CAS helper (docs/shard_ec_design.md §3.3, & [P1-6]):
 //   key = (uint64_t(local_lane) << 32) | uint32_t(r)
 inline void atomic_min_key_update(std::atomic<uint64_t>& tile_min_key,
                                   size_t local_lane,
@@ -5176,7 +5175,7 @@ void build_monic_locator_cantor(const FieldOps& f,
     monomial_to_cantor_inplace_typed(f, out_cantor, m2c_sz, kt, pool);
 }
 
-// Exact O(n^2) Normalized Cauchy Matrix Inverse for DirectGF8/DirectGF16 (Astra A.OPT-3):
+// Exact O(n^2) Normalized Cauchy Matrix Inverse for DirectGF8/DirectGF16:
 //   M[a, b] = u_a * v_b / (x_a ^ y_b) with x_a = K + r_solve[a], y_b = u_data[b],
 //   u_a = x_a / K, v_b = K ^ y_b  =>  M_inv[b, a] = (A_b / v_b) * (B_a / u_a) / (x_a ^ y_b).
 // Requires `scratch` >= 2 * n * sb bytes (`ov3a_direct_m` has >= n * n * sb bytes for n >= 2!).
@@ -5345,7 +5344,7 @@ bool prepare_support_tables(const ShardECModel& model,
     sup.path_a_g_cache = nullptr;
     sup.path_a_g_start = 0u;
 
-    // Unconditional Path A cap: kPathAMaxTargets = 16 on ALL LCH codecs (Astra [P0-3]!)
+    // Unconditional Path A cap: kPathAMaxTargets = 16 on ALL LCH codecs
     sup.use_path_bc = (!model.is_direct && m_D > kPathAMaxTargets);
 
     if (!sup.use_path_bc) {
@@ -5745,7 +5744,7 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
     const size_t sb = model.f.sym_bytes;
     const size_t pkt = ws.part.pkt_bytes;
 
-    // Astra Wave-2 OPT #1: Zero independent check rows when `m_D + m_P == R`!
+    // OPT #1: Zero independent check rows when `m_D + m_P == R`!
     // Skip computing and discarding `ed_sub` across the entire tile (2x faster full-erasure Path A!).
     if (R <= m_D + m_P) return kNoBadLane;
 
@@ -6526,9 +6525,9 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
 // Compute `b0` into `slab1` for sub-tile `[rel, rel + sub_len)`.
 // - If Clean-Block Shortcut: ALSO leaves `coeffs` live in `slab2`, and in verify mode ALWAYS
 //   populates BOTH `slab1` (`b0`) and `slab2` (`coeffs`) while accumulating minimum `bad_lane`
-//   across degree checks and clean-data checks (Astra P2 #8: never early-exit before bulk checks!).
+// across degree checks and clean-data checks.
 // - If General Alg 4: MANDATORY full Block-0 clear (`memset(slab1, 0, T * sub_len)`) on EVERY
-//   sub-tile reuse before loading scaled surviving spillover parities (Astra [P0-1]!), then
+// sub-tile reuse before loading scaled surviving spillover parities, then
 //   computes `b0` (incl. spillover extrapolation) into `slab1`.
 size_t path_c_compute_b0_subtile(const IErasureCodec* codec,
                                  const ShardECModel& model,
@@ -6619,7 +6618,7 @@ size_t path_c_compute_b0_subtile(const IErasureCodec* codec,
         return kNoBadLane;
     }
 
-    // General Alg 4 Fallback: MANDATORY full Block-0 clear on EVERY sub-tile reuse (Astra [P0-1]!)
+    // General Alg 4 Fallback: MANDATORY full Block-0 clear on EVERY sub-tile reuse
     const uint8_t* lam_par = ws.support_tables;
     const uint8_t* inv_lam_d = ws.support_tables + static_cast<size_t>(R) * sb;
     parallel_memset_slab(slab1, slab_bytes, pool);
@@ -6768,10 +6767,10 @@ size_t path_c_lr_verify_only_tile(const IErasureCodec* codec,
         size_t min_bad = path_c_compute_b0_subtile(
             codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, rel, sub_len,
             /*verify_mode=*/true, pool);
-        // Astra P2 #8: Early-exit ONLY on lane 0; otherwise keep checking spillover + bulk blocks!
+        // Early-exit ONLY on lane 0; otherwise keep checking spillover + bulk blocks!
         if (min_bad == 0u) return sub_base_lane;
 
-        // LIVE-b0 ORDERING (Astra [P0-2]): check clean Block-0 spillover parities WHILE b0 is live in slab1!
+        // LIVE-b0 ORDERING: check clean Block-0 spillover parities WHILE b0 is live in slab1!
         if (model.desc.has_spillover && model.desc.spill_count > 0u) {
             std::atomic<uint64_t> spill_min{std::numeric_limits<uint64_t>::max()};
             parallel_for_u32(model.desc.spill_count, 32u, sub_len, pool,
@@ -6898,7 +6897,7 @@ void path_c_lr_commit_tile(const IErasureCodec* codec,
                 /*verify_mode=*/false, pool);
         }
 
-        // LIVE-b0 ORDERING (Astra [P0-2]): emit dirty data AND dirty Block-0 spillover parities
+        // LIVE-b0 ORDERING: emit dirty data AND dirty Block-0 spillover parities
         // (`Syn_sub[r] ^ b0[K + s_i]`, NEVER bare `b0[K + s_i]`!) BEFORE overwriting b0!
         parallel_for_u32(sup.m_D, 16u, sub_len, pool, [&](uint32_t i_lo, uint32_t i_hi) noexcept {
             for (uint32_t i = i_lo; i < i_hi; ++i) {
@@ -7083,7 +7082,7 @@ bool compute_syn_slice(const IErasureCodec* codec,
 
 // Infallible `noexcept` direct single-row syndrome recomputation for Mode-2 Pass-2 commit
 // on RAID-5 (R == 1, row 0 = pure XOR) and Direct R == 2 (row 0 = pure XOR, row 1 = G[1, j]).
-// Eliminates any fallible virtual hook call during Mode-2 RAID-5 / RAID-6 Pass-2 commit (Astra P1 #1!).
+// Eliminates any fallible virtual hook call during Mode-2 RAID-5 / RAID-6 Pass-2 commit.
 void infallible_direct_syn_row(const ShardECModel& model,
                                const ShardECKernelTable& kt,
                                const void* const* orig_shards,
@@ -7144,7 +7143,7 @@ void infallible_direct_syn_row(const ShardECModel& model,
 }
 
 // Merge sorted `more[0..more_cnt)` into sorted `cand[0..cand_cnt)` in O(cand_cnt + more_cnt)
-// via 2-pass backward linear merge (Astra A.OPT-3!).
+// via 2-pass backward linear merge.
 // Returns true if total <= e_max (sets `out_grew` iff new elements were added); leaves `cand`
 // untouched if union size would exceed `e_max`.
 bool union_sorted_errors(uint32_t* cand,
@@ -7404,7 +7403,7 @@ inline CheetahResult map_internal_codec_status(CodecStatus st) noexcept {
 
 // Map errors from internal slice/verify hooks inside `execute_plan_correct` AFTER Step 6
 // preflight (`s <= R`): `TooManyErasures` is impossible here and must NEVER return
-// `CHEETAH_NEED_MORE_DATA` with unwritten report fields (Astra P2 #7!).
+// `CHEETAH_NEED_MORE_DATA` with unwritten report fields.
 inline CheetahResult map_slice_hook_error(CodecStatus st) noexcept {
     if (st == CodecStatus::TooManyErasures) return CHEETAH_INTERNAL_ERROR;
     return map_internal_codec_status(st);
@@ -7471,7 +7470,7 @@ struct CorrectMetaSpans {
     overlap::ByteSpan out_rec_arr{};
 };
 
-// Zero-alloc pre-Commit writable-shard disjointness check (Carbon [P0-1]):
+// Zero-alloc pre-Commit writable-shard disjointness check:
 //   Verifies that the exact `W = m_D + (correct_all ? m_P : 0)` shards about to be mutated
 //   are mutually non-overlapping AND disjoint from all unmodified surviving shards and active
 //   pointer arrays, while preserving valid read-only zero-page deduplication among untouched shards.
@@ -7665,7 +7664,7 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
         if (!overlap::span_valid(recovery_data[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
     }
     // Step 7: Workspace check reusing validated `desc` (accepts (NULL, 0) for valid 0B codecs;
-    // rejects bogus (NULL, >0) and misaligned workspace even when req_ws == 0 — Carbon [P1-1]!).
+    // rejects bogus (NULL, >0) and misaligned workspace even when req_ws == 0 — !).
     const size_t req_ws = codec->verify_workspace_bytes(buffer_bytes);
     if (req_ws == kWorkspaceOverflow) {
         return CHEETAH_INVALID_SIZE;
@@ -7682,7 +7681,7 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
     if (workspace_bytes < req_ws) {
         return CHEETAH_WORKSPACE_TOO_SMALL;
     }
-    // Carbon [P0-1]: Verify writable workspace is disjoint from pointer arrays and all input shards
+    // Verify writable workspace is disjoint from pointer arrays and all input shards
     // (preserving valid read-only shard deduplication).
     if (workspace != nullptr && workspace_bytes > 0u) {
         const overlap::ByteSpan ws_span = overlap::make_span(workspace, workspace_bytes);
@@ -7981,7 +7980,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     if (workspace_bytes < size_view.total_bytes) {
         return CHEETAH_WORKSPACE_TOO_SMALL;
     }
-    // Carbon [P0-1]: Reject workspace overlapping report, error_indices, pointer arrays, or ANY shard
+    // Reject workspace overlapping report, error_indices, pointer arrays, or ANY shard
     // BEFORE writing a single byte into workspace or invoking speculative verify_fused!
     meta.ws = overlap::make_span(workspace, workspace_bytes);
     if (overlap::spans_overlap(meta.ws, meta.rep) ||
@@ -8019,7 +8018,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     const void* const* orig_c = static_cast<const void* const*>(original_data);
     const void* const* par_c = static_cast<const void* const*>(recovery_data);
 
-    // Carbon [OPT-1] + [OPT-W2-1]: Cost-model-gated speculative zero-write `verify_fused` when `s == 0`!
+    // Cost-model-gated speculative zero-write `verify_fused` when `s == 0`!
     // Preserves 13x-24x clean `cor(0e)` wins on Direct, Mode-2, RAID-5, and multi-slice Mode-1 while
     // eliminating the 2x double-encode tax on `locate()` and single-slice Mode-1 4K/64B LCH!
     const bool is_direct_family =
@@ -8059,7 +8058,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     const ShardECKernelTable& kt = get_shard_ec_kernels(static_cast<uint32_t>(resolved_isa));
     const TilePartition& part = ws.part;
 
-    // Populate sorted erased_d[0..s_D) and erased_p[0..s_P) ONLY when s_D / s_P > 0 (Astra A.OPT-1!)
+    // Populate sorted erased_d[0..s_D) and erased_p[0..s_P) ONLY when s_D / s_P > 0
     uint32_t* erased_d = ws.support_slot0;
     uint32_t* erased_p = ws.support_slot0 + s_D;
     if (s_D > 0u) {
@@ -8074,7 +8073,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             if (recovery_data[r] == nullptr) erased_p[pi++] = r;
         }
     }
-    // Carbon [P0-1]: Validate erased writable destinations are mutually disjoint and disjoint from
+    // Validate erased writable destinations are mutually disjoint and disjoint from
     // all surviving shards and pointer arrays BEFORE any clean zero-fill or RAID-5/general write!
     if (!locate_only && (s_D > 0u || (correct_all && s_P > 0u))) {
         bool borrowed_unused = false;
@@ -8126,7 +8125,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                 write_report_success(out_report, nullptr, 0u, s);
                 return CHEETAH_SUCCESS;
             }
-            // Pass 2: 100% infallible `noexcept` direct XOR replay (zero fallible hook calls — Astra P1 #1!)
+            // Pass 2: 100% infallible `noexcept` direct XOR replay (zero fallible hook calls — !)
             t_idx = 0u;
             for (size_t off = 0u; off < buffer_bytes;) {
                 const size_t slen = next_partition_slice(part, buffer_bytes, off);
@@ -8247,7 +8246,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                     return CHEETAH_INVALID_ARGUMENT;
                 }
             }
-            // Pass 2: 100% infallible `noexcept` direct single-row replay (Astra P1 #1!)
+            // Pass 2: 100% infallible `noexcept` direct single-row replay
             t_idx = 0u;
             for (size_t off = 0u; off < buffer_bytes;) {
                 const size_t slen = next_partition_slice(part, buffer_bytes, off);
@@ -8272,7 +8271,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         // --- Mode 2 General Unified 2-Phase Bounded-Tiled Driver ---
         uint32_t* cand_err = ws.support_slot1;
         uint32_t  e_cnt = 0u;
-        bool      support_initialized = false;  // Explicit flag (Astra [P1-2]!): NEVER re-project erasure-only!
+        bool      support_initialized = false;  // Explicit flag: NEVER re-project erasure-only!
         bool      tables_dirty = true;
         SupportState sup{};
 
@@ -8309,13 +8308,13 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
 
             if (!support_initialized) {
                 support_initialized = true;
-                // Gate projection & solver on `e_max > 0u` (Carbon [OPT-5]!)
+                // Gate projection & solver on `e_max > 0u`
                 if (e_max > 0u && !(model.is_direct && desc.is_raid6)) {
                     tile_projected = true;
                     std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
                     project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, 0u, off, slen,
                                                  ws.p0, ws.proj_cols, pool);
-                    // Carbon [OPT-6]: solve p=0 first on GF16/GF32; solve p=1 lazily on residual or (s==0 && e==0)!
+                    // solve p=0 first on GF16/GF32; solve p=1 lazily on residual or (s==0 && e==0)!
                     const uint32_t init_solve = (model.f.bits >= 16u) ? 1u : ws.p0;
                     bool v_par_ready = false;
                     for (uint32_t p = 0u; p < init_solve; ++p) {
@@ -8447,7 +8446,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             write_report_failure(out_report, s);
             return CHEETAH_UNCORRECTABLE;
         }
-        // Carbon [P0-1]: Validate exact certified writable shards BEFORE Pass 2 mutates any buffer!
+        // Validate exact certified writable shards BEFORE Pass 2 mutates any buffer!
         {
             bool borrowed_unused = false;
             if (!validate_writable_commit_disjoint(
@@ -8646,7 +8645,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     uint32_t  next_proj_col = ws.p0;
 
     if (need_proj) {
-        // Carbon [OPT-6]: solve p=0 first on GF16/GF32; lazily solve p=1 only on residual or (s==0 && e==0)!
+        // solve p=0 first on GF16/GF32; lazily solve p=1 only on residual or (s==0 && e==0)!
         const uint32_t init_solve = (model.f.bits >= 16u) ? 1u : ws.p0;
         bool v_par_ready = false;
         for (uint32_t p = 0u; p < init_solve; ++p) {
@@ -8714,7 +8713,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                 write_report_success(out_report, cand_err, e_cnt, s);
                 return CHEETAH_SUCCESS;
             }
-            // Carbon [P0-1]: Validate exact certified writable shards BEFORE Phase 2b mutates any buffer!
+            // Validate exact certified writable shards BEFORE Phase 2b mutates any buffer!
             // Uses 0 scratch on monotonic layouts & W <= 256 (preserving `single_slab1_ready`); only
             // clears `single_slab1_ready` if shuffled W > 256 borrows `ws.ov2_arena`.
             bool borrowed_region_b = false;

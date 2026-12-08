@@ -330,7 +330,7 @@ enum class ErasurePattern : uint8_t {
     MaxDataErasures,           // (b) E = min(N - K, K) erasures purely on data shards
     UniformRandom,             // (c) Uniform random erasures (E <= N - K)
     BurstAcrossCoset,          // (d) Contiguous burst straddling an affine coset boundary
-    AdversarialFrobeniusHasse  // (e) Adversarial Frobenius-pair / Hasse-point mixes
+    AdversarialFrobeniusPair   // (e) Adversarial Frobenius-pair mixes
 };
 
 enum class DecodeMode : uint8_t {
@@ -361,8 +361,8 @@ enum class Deg4Representation : uint8_t {
 };
 
 // Describes an ordered F_2-basis (v_0..v_{dim-1}), affine shift gamma,
-// tower extension parameter(s), optional GL_8(F_2) conjugation, and Frobenius /
-// Hasse metadata. Uses uint32_t elements so GF(2^8), GF(2^16), and Degree-4
+// tower extension parameter(s), optional GL_8(F_2) conjugation, and Frobenius
+// metadata. Uses uint32_t elements so GF(2^8), GF(2^16), and Degree-4
 // GF(2^32)/GF(2^8) bases share one uniform layout.
 struct AlgebraicBasis {
     uint8_t field_bits = 8;                     // 8, 16, or 32
@@ -378,7 +378,7 @@ struct AlgebraicBasis {
     std::array<uint32_t, 32> basis_vectors{};   // Ordered F_2-basis (v_0 .. v_{dim-1})
     uint64_t gl8_conjugation = 0x0102040810204080ULL;  // VGF2P8AFFINEQB matrix (identity default)
     uint32_t f4_stage_pair_mask = 0;            // Bit j set iff stage pair (2j, 2j+1) is F_4-decoupled
-    uint16_t num_hasse_points = 0;              // Count of multiplicity-2 Hasse points (0..256)
+    uint16_t num_multiplicity_points = 0;       // Count of multiplicity-2 evaluation points (0..256)
     bool is_standard_cantor = false;
 };
 
@@ -716,7 +716,7 @@ inline const char* to_string(ErasurePattern e) noexcept {
         case ErasurePattern::MaxDataErasures: return "MaxDataErasures";
         case ErasurePattern::UniformRandom: return "UniformRandom";
         case ErasurePattern::BurstAcrossCoset: return "BurstAcrossCoset";
-        case ErasurePattern::AdversarialFrobeniusHasse: return "AdversarialFrobeniusHasse";
+        case ErasurePattern::AdversarialFrobeniusPair: return "AdversarialFrobeniusPair";
     }
     return "Unknown";
 }

@@ -574,8 +574,17 @@ def test_python_example_app_end_to_end(tmp_path):
     d3.write_bytes(bytes(raw))
 
     assert mod.main(["verify", str(shard_dir)]) == 1
+    # Refusing to overwrite stripe files inside shard_dir
+    with pytest.raises(ValueError):
+        mod.main(["heal", str(shard_dir), str(shard_dir / "manifest.json")])
     assert mod.main(["heal", str(shard_dir), str(out_file)]) == 0
     assert out_file.read_bytes() == payload
+    assert mod.main(["verify", str(shard_dir)]) == 0
+
+    # Refusing non-empty destination without --force, atomic swap with --force
+    with pytest.raises(ValueError):
+        mod.main(["encode", str(src_file), str(shard_dir), "-k", "10", "-r", "4"])
+    assert mod.main(["encode", str(src_file), str(shard_dir), "-k", "8", "-r", "2", "--force"]) == 0
     assert mod.main(["verify", str(shard_dir)]) == 0
 
 

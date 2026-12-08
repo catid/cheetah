@@ -53,7 +53,23 @@ else()
     endif()
 endif()
 
+# For set_source_files_properties(... COMPILE_OPTIONS ...): do NOT use SHELL:,
+# because Ninja/Makefile generators pass source-file COMPILE_OPTIONS verbatim.
 function(_cheetah_wrap_x86_flags out_var)
+    set(_wrapped "")
+    foreach(_flag IN LISTS ARGN)
+        if(CHEETAH_MACOS_UNIVERSAL)
+            list(APPEND _wrapped "-Xarch_x86_64" "${_flag}")
+        else()
+            list(APPEND _wrapped "${_flag}")
+        endif()
+    endforeach()
+    set(${out_var} "${_wrapped}" PARENT_SCOPE)
+endfunction()
+
+# For target_compile_options(...): wrap with SHELL: so CMake does not deduplicate
+# repeated -Xarch_x86_64 prefixes on universal macOS builds.
+function(_cheetah_wrap_x86_target_flags out_var)
     set(_wrapped "")
     foreach(_flag IN LISTS ARGN)
         if(CHEETAH_MACOS_UNIVERSAL)
@@ -81,8 +97,8 @@ endif()
 # Zero-SIGILL / Zero-COMDAT-Poisoning Compilation Discipline:
 #   - ALL high-level C++ orchestration & STL translation units compile strictly
 #     at the platform's baseline ISA (NO AVX/AVX2/GFNI/SSSE3/BMI/POPCNT).
-#   - ONLY pure-POD, zero-STL, zero-COMDAT leaf kernel .cpp files receive
-#     per-file SIMD compiler flags.
+#   - ONLY pure-POD, zero-STL-instantiation, zero-COMDAT leaf kernel .cpp files
+#     receive per-file SIMD compiler flags.
 # ----------------------------------------------------------------------------
 set(CHEETAH_BASELINE_SOURCES
     src/cheetah_cpu.cpp
@@ -97,6 +113,7 @@ set(CHEETAH_BASELINE_SOURCES
 set(CHEETAH_SIMD_LEAF_SOURCES "")
 set(CHEETAH_ISA_DEFINES "")
 set(CHEETAH_X86_BASELINE_FLAGS "")
+set(CHEETAH_X86_BASELINE_TARGET_FLAGS "")
 
 if(CHEETAH_ARCH_X86_64)
     list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_X86_SIMD=1)
@@ -142,6 +159,13 @@ if(CHEETAH_ARCH_X86_64)
             src/internal/regime2b/regime2b_tower_lch_avx512.cpp
         )
         list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+        check_cxx_compiler_flag("/arch:SSE2" _cheetah_msvc_has_arch_sse2)
+        if(_cheetah_msvc_has_arch_sse2)
+            set_source_files_properties(${CHEETAH_BASELINE_SOURCES} ${CHEETAH_SSSE3_LEAF_SOURCES} PROPERTIES
+                COMPILE_OPTIONS "/arch:SSE2"
+            )
+            set(CHEETAH_X86_BASELINE_TARGET_FLAGS "/arch:SSE2")
+        endif()
         set_source_files_properties(${CHEETAH_GFNI_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2"
             COMPILE_DEFINITIONS "CHEETAH_ENABLE_GFNI=1"
@@ -156,7 +180,7 @@ if(CHEETAH_ARCH_X86_64)
     else()
         # Explicitly pin ALL orchestration TUs to strict baseline x86-64 (SSE2 only),
         # overriding any inherited -march=haswell / -march=native in CMAKE_CXX_FLAGS.
-        _cheetah_wrap_x86_flags(CHEETAH_X86_BASELINE_FLAGS
+        set(_cheetah_x86_baseline_raw
             -march=x86-64
             -mtune=generic
             -mno-sse3
@@ -180,6 +204,8 @@ if(CHEETAH_ARCH_X86_64)
             -mno-fma
             -mno-f16c
         )
+        _cheetah_wrap_x86_flags(CHEETAH_X86_BASELINE_FLAGS ${_cheetah_x86_baseline_raw})
+        _cheetah_wrap_x86_target_flags(CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_x86_baseline_raw})
         set_source_files_properties(${CHEETAH_BASELINE_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_X86_BASELINE_FLAGS}"
         )
@@ -381,15 +407,15 @@ target_link_libraries(cheetah PUBLIC Threads::Threads)
 if(CHEETAH_BUILD_EXAMPLES)
     add_executable(cheetah_basic_c_api examples/basic_c_api.cpp)
     target_link_libraries(cheetah_basic_c_api PRIVATE cheetah::cheetah)
-    target_compile_options(cheetah_basic_c_api PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS})
+    target_compile_options(cheetah_basic_c_api PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS})
 
     add_executable(cheetah_cpp_example examples/cpp_example.cpp)
     target_link_libraries(cheetah_cpp_example PRIVATE cheetah::cheetah)
-    target_compile_options(cheetah_cpp_example PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS})
+    target_compile_options(cheetah_cpp_example PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS})
 
     add_executable(cheetah_multithreaded_example examples/multithreaded_example.cpp)
     target_link_libraries(cheetah_multithreaded_example PRIVATE cheetah::cheetah)
-    target_compile_options(cheetah_multithreaded_example PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS})
+    target_compile_options(cheetah_multithreaded_example PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS})
 endif()
 
 if(CHEETAH_BUILD_CLI)
@@ -404,13 +430,14 @@ if(CHEETAH_BUILD_CLI)
     if(MSVC)
         target_compile_options(cheetah_cli PRIVATE
             ${CHEETAH_WARN_FLAGS}
+            ${CHEETAH_X86_BASELINE_TARGET_FLAGS}
             $<$<CONFIG:Release>:/O2>
             $<$<CONFIG:RelWithDebInfo>:/O2>
         )
     else()
         target_compile_options(cheetah_cli PRIVATE
             ${CHEETAH_WARN_FLAGS}
-            ${CHEETAH_X86_BASELINE_FLAGS}
+            ${CHEETAH_X86_BASELINE_TARGET_FLAGS}
             $<$<CONFIG:Release>:-O3>
             $<$<CONFIG:RelWithDebInfo>:-O3>
         )
@@ -430,18 +457,18 @@ if(CHEETAH_BUILD_TESTS)
     )
     target_link_libraries(cheetah_c11_api_test PRIVATE cheetah::cheetah)
     if(MSVC)
-        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS})
+        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS})
     else()
-        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS} -Wpedantic)
+        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} -Wpedantic)
     endif()
     add_test(NAME cheetah_c11_api_test COMMAND cheetah_c11_api_test)
 
     add_executable(cheetah_tests tests/cheetah_tests.cpp)
     target_link_libraries(cheetah_tests PRIVATE cheetah::cheetah)
     if(MSVC)
-        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:/O2>)
+        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:/O2>)
     else()
-        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS} $<$<CONFIG:Release>:-O3>)
+        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:-O3>)
     endif()
     add_test(NAME cheetah_tests COMMAND cheetah_tests)
 
@@ -480,9 +507,9 @@ if(CHEETAH_BUILD_TESTS)
     target_include_directories(cheetah_internal_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal)
     target_compile_definitions(cheetah_internal_tests PRIVATE ${CHEETAH_ISA_DEFINES})
     if(MSVC)
-        target_compile_options(cheetah_internal_tests PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:/O2>)
+        target_compile_options(cheetah_internal_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:/O2>)
     else()
-        target_compile_options(cheetah_internal_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_FLAGS} $<$<CONFIG:Release>:-O3>)
+        target_compile_options(cheetah_internal_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:-O3>)
     endif()
     add_test(NAME cheetah_internal_tests COMMAND cheetah_internal_tests)
 
@@ -555,22 +582,31 @@ if(CHEETAH_INSTALL)
     endif()
     set(_cheetah_pc_private_list "")
     if(NOT MSVC)
+        set(_cheetah_pc_has_cxx_rt FALSE)
         foreach(_imp_lib IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
             if(_imp_lib MATCHES "^(stdc\\+\\+|c\\+\\+|c\\+\\+abi|supc\\+\\+|m|pthread|atomic)$")
                 list(APPEND _cheetah_pc_private_list "-l${_imp_lib}")
+                if(_imp_lib MATCHES "^(stdc\\+\\+|c\\+\\+)$")
+                    set(_cheetah_pc_has_cxx_rt TRUE)
+                endif()
             endif()
         endforeach()
+        # Multi-arch Apple builds clear CMAKE_CXX_IMPLICIT_LINK_LIBRARIES; always
+        # ensure a C++ standard library is present before adding thread/math flags.
+        if(NOT _cheetah_pc_has_cxx_rt)
+            if(APPLE)
+                list(APPEND _cheetah_pc_private_list "-lc++")
+            elseif(UNIX OR MINGW)
+                list(APPEND _cheetah_pc_private_list "-lstdc++")
+            endif()
+        endif()
         if(CMAKE_THREAD_LIBS_INIT)
             list(APPEND _cheetah_pc_private_list "${CMAKE_THREAD_LIBS_INIT}")
         elseif(UNIX OR MINGW)
             list(APPEND _cheetah_pc_private_list "-lpthread")
         endif()
-        if(NOT _cheetah_pc_private_list)
-            if(APPLE)
-                list(APPEND _cheetah_pc_private_list "-lc++" "-lpthread")
-            elseif(UNIX OR MINGW)
-                list(APPEND _cheetah_pc_private_list "-lstdc++" "-lpthread" "-lm")
-            endif()
+        if((UNIX AND NOT APPLE) OR MINGW)
+            list(APPEND _cheetah_pc_private_list "-lm")
         endif()
         list(REMOVE_DUPLICATES _cheetah_pc_private_list)
     endif()

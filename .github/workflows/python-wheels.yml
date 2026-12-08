@@ -69,7 +69,7 @@ jobs:
     name: Publish to PyPI (Trusted Publishing)
     needs: [build_sdist, build_wheels]
     if: >-
-      (startsWith(github.ref, 'refs/tags/v') && github.repository_owner == 'catid') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository_owner == 'catid') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
     runs-on: ubuntu-24.04
     environment:
@@ -89,6 +89,7 @@ jobs:
       - name: Verify package versions match tag & pyproject.toml
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           python3 - <<'PY'
@@ -97,16 +98,17 @@ jobs:
           with open("pyproject.toml", "rb") as f:
               pkg_ver = tomllib.load(f)["project"]["version"].strip()
 
-          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          full_ref = os.environ.get("GITHUB_REF", "")
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          if event == "push" and ref_name.startswith("v"):
+          if full_ref.startswith("refs/tags/"):
+              if not ref_name.startswith("v"):
+                  sys.exit(f"Refusing PyPI publish for tag '{ref_name}' without leading 'v'")
               tag_ver = ref_name[1:]
               if tag_ver != pkg_ver:
                   sys.exit(
                       f"Refusing PyPI publish: tag '{ref_name}' (version '{tag_ver}') "
                       f"does not match pyproject.toml version '{pkg_ver}'"
                   )
-              # Require strict X.Y.Z for final tag publishing unless pyproject.toml explicitly carries matching prerelease
               if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?", tag_ver):
                   sys.exit(f"Refusing PyPI publish for non-PEP440 tag '{ref_name}'")
 
