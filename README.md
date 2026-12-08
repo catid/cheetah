@@ -1,8 +1,12 @@
 # Cheetah-RS
 
-**High-throughput, zero-dependency Reed–Solomon erasure coding & shard-level self-healing (`v2.0.0`) for C11 and C++20.**
+**High-throughput, zero-dependency Reed–Solomon erasure coding & shard-level self-healing (`v2.1.0`) for C11, C++20, and Python (`cheetah-rs`).**
 
-Cheetah encodes, decodes, verifies, locates, and atomically self-heals stripes up to **16,777,216 (`2^24`) total shards** (`1 <= K`, `K + R <= 16,777,216`) with exact Maximum Distance Separable (MDS) fault tolerance: any `K` surviving shards out of `K + R` reconstruct all lost data bit-for-bit, and any combination of `e` unknown corrupted shards plus `s` known erasures satisfying **`2e + s <= R`** is located and repaired bit-for-bit using the **exact same canonical wire format (`0` extra parity bytes)**. Built around **Subfield-Collapsed Tower-LCH** (`PhiLCH16` over `GF(2^16)` up to `65,536` shards and **Double-Subfield-Collapsed `PhiLCH32`** over `GF(2^32)` up to `16,777,216` shards), Cheetah collapses the upper stages of large-field transforms into cache-resident `GF(2^8)` and `GF(2^16)` arithmetic and dispatches automatically at runtime across `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARM64 NEON` (`PMULL.P8` + `+sha3`-guarded `EOR3`), and portable `Scalar` C++20 — with **100% pure-`(K, R)` bit-exact wire compatibility across every CPU architecture, ISA, thread count, and shard size**.
+Cheetah encodes, decodes, verifies, locates, and atomically self-heals stripes up to **16,777,216 (`2^24`) total shards** (`1 <= K`, `K + R <= 16,777,216`) with exact Maximum Distance Separable (MDS) fault tolerance: any `K` surviving shards out of `K + R` reconstruct all lost data bit-for-bit, and any combination of `e` unknown corrupted shards plus `s` known erasures satisfying **`2e + s <= R`** is located and repaired bit-for-bit using the **exact same canonical wire format (`0` extra parity bytes)**. Built around **Subfield-Collapsed Tower-LCH** (`PhiLCH16` over `GF(2^16)` up to `65,536` shards and **Double-Subfield-Collapsed `PhiLCH32`** over `GF(2^32)` up to `16,777,216` shards), Cheetah collapses the upper stages of large-field transforms into cache-resident `GF(2^8)` and `GF(2^16)` arithmetic and dispatches automatically at runtime across **`AVX-512+GFNI` (512-bit ZMM)**, **`AVX2+GFNI` (256-bit VEX)**, **`AVX2`**, **`SSSE3`**, **`ARM64 NEON`** (`PMULL.P8` + `+sha3`-guarded `EOR3`), and portable **`Scalar`** C++20 — with **100% pure-`(K, R)` bit-exact wire compatibility across every CPU architecture, ISA, thread count, language binding, and shard size** (certified against frozen `v2.0.0` golden wire vectors in [`tests/wire_vectors.json`](tests/wire_vectors.json)).
+
+```bash
+pip install cheetah-rs   # Python 3.9–3.13 (zero external dependencies; see Python Quickstart below)
+```
 
 > **Deep dive:** For a self-contained, first-principles mathematical guide with full derivations, equations, diagrams, and code-to-math mapping (including Sections 5–6 on Shard-Level Errors-and-Erasures), see **[math.md](math.md)**.
 
@@ -11,13 +15,13 @@ Cheetah encodes, decodes, verifies, locates, and atomically self-heals stripes u
 ## Features
 
 - **Full `N = 1 .. 16,777,216 (2^24)` exact MDS coverage**: spans small packet/QUIC FEC, distributed object storage, multi-gigabyte archival stripes, and ultra-wide `131K..16.7M` stripes — exceeding the traditional 16-bit Reed–Solomon `65,536`-shard ceiling by **256×** behind one unified API.
-- **Shard-level error detection & atomic self-healing (`v2.0.0`, zero wire-format changes)**: `cheetah_plan_verify`, `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`) across **every Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH`) up to `16.7M` shards** on all 5 CPU ISAs (`0 B` verify workspace on Direct `GF(2^8)`, Direct `GF(2^16)` with `K <= 1024`, `PortableDirect*`, & RAID-5; Adaptive Prefix-BM + Tier 1.75 Prefix-HGCD + unit-constant `(1+zA)(1+zB)` gamma tree; atomic Verify-Then-Commit with 0 shard/recovery bytes mutated on failure).
+- **Shard-level error detection & atomic self-healing (`0` wire-format changes)**: `cheetah_plan_verify`, `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`) across **every Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH`) up to `16.7M` shards** on all 6 CPU ISAs (`0 B` verify workspace on Direct `GF(2^8)`, Direct `GF(2^16)` with `K <= 1024`, `PortableDirect*`, & RAID-5; Adaptive Prefix-BM + Tier 1.75 Prefix-HGCD + unit-constant `(1+zA)(1+zB)` gamma tree; atomic Verify-Then-Commit with 0 shard/recovery bytes mutated on failure).
 - **CPU-agnostic fast algorithms**: combines Direct Cauchy / RAID-5 / RAID-6 fastpaths (`N <= 65,536`), Native `GF(2^8)` Pruned LCH-FFT (`N <= 256`, with fused ingress/egress kernels, L1-staged 64 B NT bursts at `N * S >= L3`, and 1-pass streaming barycentric repair for up to `12` losses), Subfield-Collapsed Quadratic Tower-LCH (`PhiLCH16`, `N <= 65,536`, with 4-branch coset-partitioned locator including the Tang–Han–Chen polynomial bridge, strict-L3 L1-staged 64 B NT bursts, 1-pass streaming barycentric repair for up to `16` losses, and spillover-aware Block-0 high-rate encoding), and Double-Subfield-Collapsed Quartic Tower-LCH (`PhiLCH32`, `N <= 16,777,216`, with cooperative multi-stage strided L2 staging tiles and direct 128 B / staged NT egress). See [math.md](math.md).
-- **Runs on every CPU with runtime ISA dispatch**: x86-64 (`AVX2+GFNI` with 0 AVX-512, register-fused Radix-4 `AVX2` without GFNI, `SSSE3`), ARM64 (`NEON` with baseline ARMv8-A `PMULL.P8` deferred `0x11B` reduction + guarded ARMv8.2-SHA3 `EOR3` on Apple Silicon, Neoverse, Raspberry Pi, AWS Graviton), ARM32 (`NEON` `vtbl2_u8` LUT path), and portable `Scalar` C++20 (RISC-V, PowerPC, s390x, LoongArch, WebAssembly, or any C++20 target).
-- **100% pure-`(K, R)` bit-exact cross-ISA wire format**: every engine policy — **including `CHEETAH_ENGINE_AUTO`** and every explicit engine (`DIRECT`, `GF256_LCH`, `TOWER_LCH`) — selects a frozen canonical wire descriptor strictly from `(K, R)` and the selected `CheetahEngine` alone. Any two peers using the same `CheetahEngine` policy (e.g., both `CHEETAH_ENGINE_AUTO` or both `CHEETAH_ENGINE_TOWER_LCH`) decode bit-for-bit identically across all CPUs, ISAs (`AVX2+GFNI`, `AVX2`, `SSSE3`, `NEON`, `Scalar`), thread counts (`1T`, `MT`, or `num_threads=0`), and buffer sizes.
+- **Runs on every CPU with runtime ISA dispatch & zero 128b/256b regression (`v2.1.0`)**: x86-64 (**`AVX-512+GFNI`** 512-bit ZMM with 32 ZMMs, `VPTERNLOGD`, and 64 B `VMOVNTDQ` in 5 isolated leaf TUs; untouched **`AVX2+GFNI`** 256-bit VEX with 0 EVEX; register-fused Radix-4 **`AVX2`** without GFNI; **`SSSE3`**), ARM64 (`NEON` with baseline ARMv8-A `PMULL.P8` deferred `0x11B` reduction + guarded ARMv8.2-SHA3 `EOR3` on Apple Silicon, Neoverse, Raspberry Pi, AWS Graviton), ARM32 (`NEON` `vtbl2_u8` LUT path), and portable `Scalar` C++20 (RISC-V, PowerPC, s390x, LoongArch, WebAssembly, or any C++20 target).
+- **100% pure-`(K, R)` bit-exact cross-ISA wire format**: every engine policy — **including `CHEETAH_ENGINE_AUTO`** and every explicit engine (`DIRECT`, `GF256_LCH`, `TOWER_LCH`) — selects a frozen canonical wire descriptor strictly from `(K, R)` and the selected `CheetahEngine` alone. Any two peers using the same `CheetahEngine` policy decode bit-for-bit identically across all 6 ISAs (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `NEON`, `Scalar`), thread counts (`1T`, `MT`, or `num_threads=0`), and buffer sizes — verified by 11 frozen `v2.0.0` golden wire vectors ([`tests/wire_vectors.json`](tests/wire_vectors.json)) across C++, Python, Rust, and Go.
 - **Zero dynamic heap allocations on hot paths**: reusable `CheetahPlan` + caller-owned 64-byte aligned workspace.
 - **Thread-safe & topology-aware**: concurrent calls on a shared `const CheetahPlan*` (lock-free at `1T`) plus optional CCD-aware multi-threading (`num_threads > 1` or `0` for hardware auto-tuning).
-- **Clean C11 & C++20 APIs**: Leopard-style one-shot C functions (`cheetah_encode` / `cheetah_decode`), reusable Plan API (`cheetah_plan_*`), and ergonomic header-only RAII C++20 wrapper (`include/cheetah.hpp`).
+- **Clean C11, C++20, Python (`cheetah-rs`), plus Rust & Go examples**: Leopard-style one-shot C functions (`cheetah_encode` / `cheetah_decode`), reusable Plan API (`cheetah_plan_*`), header-only RAII C++20 wrapper (`include/cheetah.hpp`), zero-dependency C11 Python package (`import cheetah_rs` with GIL release, `AlignedBuffer` PEP 3118 zero-copy / NumPy / `mmap` interop), self-contained Rust & Go FFI examples under [`examples/`](examples/), and relocatable `find_package(cheetah CONFIG)` + `pkg-config` (`cheetah.pc`) consumer packaging.
 - **Permissive BSD-3-Clause license** with zero external library dependencies.
 
 ---
@@ -30,13 +34,13 @@ Cheetah's performance comes from **architecture-agnostic finite-field algebra an
 - **Subfield-Collapsed Quadratic Tower-LCH (`PhiLCH16`, `N = 257 .. 65,536`):** Representing `GF(2^16)` as an Artin–Schreier quadratic tower over `GF(2^8)` collapses **the top 8 of `m` transform stages (`8` of `16` at `65,536` shards)** into plane-decoupled `GF(2^8)` butterflies (fused up to Radix-8), paired with `O(N log R)` / `O(N log K)` block transforms, spillover-aware Block-0 encoding without full-codeword fallback, a 4-branch coset-partitioned locator (featuring the Tang–Han–Chen `O(N_par log B)` polynomial bridge for `E <= 512` and vectorized `O(N_par log N_par)` FWHT fallback), strict-L3 (`N * S > L3`) L1-staged 64 B NT egress bursts, 1-pass streaming barycentric repair (`E_d <= 16` losses), and single-block coset recovery.
 - **Small-Codeword Engines (`N <= 256`):** Dispatches to Direct Cauchy Matrix / RAID-5 / RAID-6 fastpaths for low parity (`R <= 4` or `K <= 4`), and Native `GF(2^8)` Pruned LCH-FFT (with L1-staged 64 B NT egress at `N * S >= L3` and `E_d <= 12` streaming barycentric repair) otherwise.
 
-![Cheetah v2.0.0 Architecture: Pure-(K, R) Wire-Invariant Dispatch up to 16.7M Shards & Subfield-Collapsed Pipelines](docs/charts/cheetah_architecture.png)
+![Cheetah v2.1.0 Architecture: Pure-(K, R) Wire-Invariant Dispatch up to 16.7M Shards & Subfield-Collapsed Pipelines](docs/charts/cheetah_architecture.png)
 
 ### Why Cheetah Is Faster Than Leopard's LCH-FFT (in Simple Terms)
 
 1. **The bottleneck in Leopard's `GF(2^16)` LCH-FFT (`FF16`):** Classic 16-bit LCH-FFT hits a hard algebraic ceiling at `N = 65,536 (2^16)` shards, and above `256` shards its butterflies perform general 16-bit finite-field multiplies (~4× the work of an 8-bit multiply). On large `1–4 GiB` stripes—especially during multi-pass erasure decoding or large-`m` blocks—the active working set exceeds CPU L3 cache and causes heavy DRAM traffic across 64 cores.
-2. **How Subfield-Collapsed Tower-LCH (`PhiLCH16` & `PhiLCH32`) beats it:** Cheetah represents `GF(2^16)` as a 2-byte quadratic tower (`PhiLCH16`) and `GF(2^32)` as a 4-byte quartic tower (`PhiLCH32`) over `GF(2^8)` using a Frobenius-aligned Cantor basis: **`PhiLCH16` collapses the top 8 of `m` stages (`8` of `16` at `65,536` shards) into pure 8-bit `GF(2^8)` multiplies**, while **`PhiLCH32` collapses 16 upper stages into subfields (top `8` pure `GF(2^8)` + middle `8` pure `GF(2^16)`, leaving at most `8` bottom `GF(2^32)` stages)**. On `1–4 GiB` stripes (`S = 64 KiB`, 64T), `PhiLCH16` pairs L2/L3 live-set tiling, its 4-branch coset-partitioned locator (with Tang–Han–Chen polynomial bridge), 1-pass streaming barycentric repair (`E_d <= 16` losses), and single-block coset repair to deliver **`4.49×–7.37×` faster encode** and **`4.42×–9.40×` faster max-data decode** than Leopard 2 GFNI across the `r = 0.75` scaling sweep (up to **`20.12×`** faster decode vs Leopard v1), and up to **`9.93×` encode** / **`10.07×` max-data decode** vs Leopard 2 GFNI (and **`32.05×` decode vs Leopard v1**) on the `1–4 GiB` archival workloads (`24,672+8,224` and `50%`-rate `16,448+16,448`) — while `PhiLCH32` (with subproduct-tree general locator, HighRate dual-Lagrange few-loss repair, and zero-spillover `E_d <= 4` barycentric repair) scales cleanly 256× past the `2^16` ceiling to **`16.7M` (`2^24`) shards**.
-3. **How Cache-Hierarchy Blocking & Portable SIMD Beat Classic LCH Across Every CPU (`v2.0.0`):** On DRAM-bound stripes, native `PhiLCH16` (strictly above active L3, `N * S > L3`, keeping exact-L3 stripes like `3072+1024 @ 64 KiB = 256 MiB` warm) and `Regime 1` (`N * S >= L3`) flush **L1-staged 64 B `VMOVNTDQ` non-temporal egress bursts** (eliminating RFO traffic), while `PhiLCH32` combines direct 128 B non-temporal egress (automatically at `S >= 256 B` and `N * S >= L3`) with **cooperative multi-stage strided L2 staging tiles** and staged NT egress when eligible (active slab `>= max(32 MiB, team_L3 / 2)`, `>= 2` unstaged passes, and sufficient staging capacity and window parallelism; staged NT activates when `slab >= team_L3 / 2`). Across portable ISAs, register-fused 4-row Radix-4 butterflies (`AVX2`, `SSSE3`, AArch64 `NEON`; 256 B radix-2 strips on ARMv7) and **ARM64 baseline `PMULL.P8` deferred `0x11B` reduction + `+sha3`-guarded `EOR3`** (zero `+crypto` flags required!) deliver high throughput with zero vector register spills on every platform.
+2. **How Subfield-Collapsed Tower-LCH (`PhiLCH16` & `PhiLCH32`) beats it:** Cheetah represents `GF(2^16)` as a 2-byte quadratic tower (`PhiLCH16`) and `GF(2^32)` as a 4-byte quartic tower (`PhiLCH32`) over `GF(2^8)` using a Frobenius-aligned Cantor basis: **`PhiLCH16` collapses the top 8 of `m` stages (`8` of `16` at `65,536` shards) into pure 8-bit `GF(2^8)` multiplies**, while **`PhiLCH32` collapses 16 upper stages into subfields (top `8` pure `GF(2^8)` + middle `8` pure `GF(2^16)`, leaving at most `8` bottom `GF(2^32)` stages)**. On `1–4 GiB` archival DRAM stripes (`S = 64 KiB`, 64T, `AVX-512+GFNI`), `PhiLCH16` pairs L2/L3 live-set tiling, its 4-branch coset-partitioned locator (with Tang–Han–Chen polynomial bridge), 1-pass streaming barycentric repair (`E_d <= 16` losses), and single-block coset repair to deliver **`4.63×–7.50×` faster encode** and **`4.31×–9.70×` faster max-data decode** than Leopard 2 GFNI across the `r = 0.75` archival workloads (up to **`20.75×`** faster decode vs Leopard v1 on `24,672+8,224`, and **`10.69×` encode** / **`34.64×` decode vs Leopard v1** on `50%`-rate `16,448+16,448`) — while `PhiLCH32` (with subproduct-tree general locator, HighRate dual-Lagrange few-loss repair, and zero-spillover `E_d <= 4` barycentric repair) scales cleanly 256× past the `2^16` ceiling to **`16.7M` (`2^24`) shards**.
+3. **How Cache-Hierarchy Blocking, 512-bit ZMM Leaves & Portable SIMD Beat Classic LCH Across Every CPU (`v2.1.0`):** On DRAM-bound stripes, native `PhiLCH16` (strictly above active L3, `N * S > L3`) and `Regime 1` (`N * S >= L3`) flush **L1-staged 64 B `VMOVNTDQ` non-temporal egress bursts** (single 64 B ZMM stores on `AVX-512+GFNI` or paired 32 B YMM stores on `AVX2+GFNI`, eliminating RFO traffic), while `PhiLCH32` combines direct 128 B non-temporal egress with **cooperative multi-stage strided L2 staging tiles**. On AVX-512+GFNI hosts (Zen 4/5, Intel Ice Lake / Tiger Lake / Sapphire Rapids+), 5 isolated pure-POD 512-bit leaf TUs use 32 ZMM registers, `VPTERNLOGD`, and 2-packet `vshufi64x2` planar transposes (speeding up `Direct` by up to `+123%`, `GF8-LCH` by `+24%–32%`, `PhiLCH16` by `+20%–46%`, and `PhiLCH32` by `+23%–47%` over 256-bit `AVX2+GFNI`), while direct-call dual instantiation keeps all 7 existing `SSSE3`, `AVX2`, and VEX `AVX2+GFNI` leaves 100% untouched (**0.0% regression**). Across ARM64/portable CPUs, register-fused 4-row Radix-4 butterflies and **ARM64 baseline `PMULL.P8` deferred `0x11B` reduction + `+sha3`-guarded `EOR3`** deliver high throughput with zero vector register spills.
 
 For complete first-principles derivations, equations, butterfly diagrams, cache-blocking calculations, and a full code-to-math map, read **[math.md](math.md)**.
 
@@ -44,34 +48,34 @@ For complete first-principles derivations, equations, butterfly diagrams, cache-
 
 ## Full-Range Scaling: `N = 16 (2^4)` to `16,777,216 (2^24)` Shards
 
-> Measured on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** using `CHEETAH_ENGINE_AUTO` compiled strictly **256-bit VEX AVX2 + VEX GFNI (`-mno-avx512*`)**, `CLOCK_MONOTONIC_RAW` median of 7 runs (5 if `>= 150 ms`, 3 if `>= 800 ms`) after warmup, and bit-exact MDS verification on burst, seeded random, and 4-loss erasure masks. All values report **Goodput** (`K·S / t_median`, SI decimal GB/s); in the plotted `r = 0.75` sweep (`S = 64 KiB` / `4 KiB` / `1 KiB` / `512 B` / `256 B`), multi-core runs request 64 threads and auto-tune down to `6/8/16T` on `N = 16/32/64` (`64T` for all `N >= 128`; the additional `4 KiB` continuity probes at `N = 16` and `N = 64` in the linked CSV auto-tune to `1T`). Full 68-row verified dataset in [results/full_range_16m.csv](results/full_range_16m.csv).
+> Measured on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** using `CHEETAH_ENGINE_AUTO` with **`AVX-512+GFNI` (512-bit ZMM)** isolated leaf kernels, `CLOCK_MONOTONIC_RAW` median of 7 runs (5 if `>= 150 ms`, 3 if `>= 800 ms`) after warmup, and bit-exact MDS verification on burst, seeded random, and 4-loss erasure masks. All values report **Goodput** (`K·S / t_median`, SI decimal GB/s); in the plotted `r = 0.75` sweep (`S = 64 KiB` / `4 KiB` / `1 KiB` / `512 B` / `256 B`), multi-core runs request 64 threads and auto-tune down to `6/8/16T` on `N = 16/32/64` (`64T` for all `N >= 128`). Full 68-row verified dataset in [results/full_range_16m.csv](results/full_range_16m.csv).
 
 ![Cheetah Full-Range Scaling from 16 to 16.7M Shards (64T and 1T)](docs/charts/cheetah_full_range_16m.png)
 
-### Beyond the `2^16` Ceiling — `131K` to `16.7M (2^24)` Highlights (`PhiLCH32`, `AVX2+GFNI`)
+### Beyond the `2^16` Ceiling — `131K` to `16.7M (2^24)` Highlights (`PhiLCH32`, `AVX-512+GFNI`)
 
 | Scale (`N`) | Configuration (`K + R`, `S`, Stripe) | `1T` Enc / Burst / Rand / 4-Loss (GB/s) | `64T` Enc / Burst / Rand / 4-Loss (GB/s) | `64T` WS |
 | :--- | :--- | :---: | :---: | ---: |
-| **131K (`2^17`)** | `98,304 + 32,768` (`r=0.75`, `4 KiB`, `512 MiB`) | 5.18 / 5.11 / 2.00 / 13.09 | **53.00 / 48.98** / 22.53 / **86.69** | 130.2 MiB |
-| **131K (`2^17`)** | `125,829 + 5,243` (`r=0.96`, `4 KiB`, `512 MiB`) | 7.13 / 6.19 / 3.88 / 13.42 | **81.45 / 60.39** / 44.95 / **128.93** | 129.4 MiB |
-| **1M (`2^20`)** | `786,432 + 262,144` (`r=0.75`, `4 KiB`, `4.0 GiB`) | 3.98 / 3.87 / 1.21 / 11.78 | **26.95 / 25.36** / 5.58 / **98.85** | 274.0 MiB |
-| **1M (`2^20`)** | `1,006,632 + 41,944` (`r=0.96`, `4 KiB`, `4.0 GiB`) | 5.84 / 4.49 / 2.34 / 14.07 | **73.62 / 59.48** / 39.99 / **134.82** | 139.2 MiB |
-| **4M (`2^22`)** | `3,145,728 + 1,048,576` (`r=0.75`, `1 KiB`, `4.0 GiB`) | 3.33 / 3.37 / 0.95 / 7.93 | **20.95 / 20.08** / 4.70 / **72.74** | 344.0 MiB |
-| **4M (`2^22`)** | `4,026,531 + 167,773` (`r=0.96`, `512 B`, `2.0 GiB`) | 3.78 / 3.75 / 1.74 / 6.97 | **23.37 / 18.73** / 10.96 / **63.78** | 301.0 MiB |
-| **8M (`2^23`)** | `6,291,456 + 2,097,152` (`r=0.75`, `512 B`, `4.0 GiB`) | 3.05 / 3.00 / 0.89 / 5.43 | **16.97 / 15.21** / 4.15 / **52.66** | 688.0 MiB |
-| **16.7M (`2^24`)** | `12,582,912 + 4,194,304` (`r=0.75`, `256 B`, `4.0 GiB`) | 2.91 / 2.62 / 0.78 / 3.71 | **14.93 / 12.96** / 3.14 / **37.40** | 1,344.0 MiB |
-| **16.7M (`2^24`)** | `16,106,127 + 671,089` (`r=0.96`, `256 B`, `4.0 GiB`) | 3.37 / 3.13 / 1.33 / 4.54 | **15.64 / 14.42** / 5.42 / **46.85** | 452.0 MiB |
-| **16.7M (`2^24`)** | `16,777,152 + 64` (low-`R`, `64 B`, `1.0 GiB`) | 3.88 / 3.68 / 3.51 / 1.51 | **2.08 / 1.01** / 2.13 / **12.77** | 145.3 MiB |
+| **131K (`2^17`)** | `98,304 + 32,768` (`r=0.75`, `4 KiB`, `512 MiB`) | 6.19 / 6.17 / 2.46 / 14.36 | **59.74 / 51.30** / 25.98 / **85.17** | 130.2 MiB |
+| **131K (`2^17`)** | `125,829 + 5,243` (`r=0.96`, `4 KiB`, `512 MiB`) | 8.21 / 7.44 / 4.55 / 16.45 | **94.27 / 72.44** / 52.42 / **132.15** | 129.4 MiB |
+| **1M (`2^20`)** | `786,432 + 262,144` (`r=0.75`, `4 KiB`, `4.0 GiB`) | 4.11 / 4.18 / 1.02 / 14.26 | **29.93 / 29.66** / 5.72 / **94.20** | 274.0 MiB |
+| **1M (`2^20`)** | `1,006,632 + 41,944` (`r=0.96`, `4 KiB`, `4.0 GiB`) | 6.28 / 4.86 / 2.05 / 16.33 | **78.39 / 54.11** / 28.40 / **125.04** | 139.2 MiB |
+| **4M (`2^22`)** | `3,145,728 + 1,048,576` (`r=0.75`, `1 KiB`, `4.0 GiB`) | 3.77 / 3.71 / 0.82 / 9.01 | **22.88 / 21.37** / 4.74 / **69.36** | 344.0 MiB |
+| **4M (`2^22`)** | `4,026,531 + 167,773` (`r=0.96`, `512 B`, `2.0 GiB`) | 4.25 / 3.44 / 1.57 / 7.99 | **22.75 / 17.90** / 10.32 / **63.61** | 301.0 MiB |
+| **8M (`2^23`)** | `6,291,456 + 2,097,152` (`r=0.75`, `512 B`, `4.0 GiB`) | 3.45 / 3.40 / 0.77 / 6.32 | **18.13 / 16.04** / 4.12 / **54.79** | 688.0 MiB |
+| **16.7M (`2^24`)** | `12,582,912 + 4,194,304` (`r=0.75`, `256 B`, `4.0 GiB`) | 3.18 / 3.12 / 0.75 / 4.02 | **15.80 / 13.58** / 3.21 / **37.54** | 1,344.0 MiB |
+| **16.7M (`2^24`)** | `16,106,127 + 671,089` (`r=0.96`, `256 B`, `4.0 GiB`) | 3.55 / 3.31 / 1.33 / 5.10 | **15.81 / 14.32** / 5.32 / **47.03** | 452.0 MiB |
+| **16.7M (`2^24`)** | `16,777,152 + 64` (low-`R`, `64 B`, `1.0 GiB`) | 3.60 / 3.53 / 3.45 / 1.49 | **2.49 / 2.40** / 1.01 / **13.83** | 145.3 MiB |
 
-See [docs/benchmark_tables.md](docs/benchmark_tables.md) for the complete power-of-2 sweep (`N = 2^4 .. 2^24`) and the non-GFNI `AVX2` portability spot-check ([results/stage3_avx2_nogfni.csv](results/stage3_avx2_nogfni.csv)) up to `16.7M` (`9.59` enc / `8.72` burst dec / `24.55 GB/s` 4-loss dec at `2^24` on `64T`).
+See [docs/benchmark_tables.md](docs/benchmark_tables.md) for the complete power-of-2 sweep (`N = 2^4 .. 2^24`) and the non-GFNI `AVX2` portability spot-check ([results/stage3_avx2_nogfni.csv](results/stage3_avx2_nogfni.csv)) up to `16.7M` (`9.19` enc / `8.48` burst dec / `23.00 GB/s` 4-loss dec at `2^24` on `64T`).
 
 ---
 
 ## Shard-Level Error Detection & Self-Healing (`verify`, `locate`, `correct`)
 
-In real storage clusters, cold archives, and noisy networks, shards don't always disappear cleanly (`NULL` erasures) — drives and links also deliver **silently corrupted shards** (bit-rot) with unknown locations. Cheetah detects silent corruption and heals corrupted + erased shards **directly over its existing canonical wire format (`0` extra parity bytes, `N = 2 .. 16,777,216`, all 5 CPU ISAs)** with zero hot-path heap allocations:
+In real storage clusters, cold archives, and noisy networks, shards don't always disappear cleanly (`NULL` erasures) — drives and links also deliver **silently corrupted shards** (bit-rot) with unknown locations. Cheetah detects silent corruption and heals corrupted + erased shards **directly over its existing canonical wire format (`0` extra parity bytes, `N = 2 .. 16,777,216`, all 6 CPU ISAs)** with zero hot-path heap allocations:
 
-- **`verify` (`cheetah_plan_verify` / `Codec::verify`):** Fused, single-pass codeword-membership scrub across **every** Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, and `TOWER_LCH`), comparing computed parity against `recovery_data[]` with **zero** external syndrome matrix (via L1-resident stack parity tiles on native and portable `DIRECT` `GF(2^8)` / `GF(2^16)`, and directly against the in-place transform workspace slab or small stack post-transform tile on LCH paths, reduced in SIMD registers on GFNI/AVX2/NEON or scalar XOR on Scalar) with early-exit on first mismatch and **`0 B` C-API verify workspace** on all `DIRECT` `GF(2^8)` codecs, `DIRECT` `GF(2^16)` (`K <= 1024`), `PortableDirect*`, and every `R = 1` RAID-5 configuration across all 5 ISAs (native `DIRECT` `GF(2^16)` with `K > 1024` and `R > 1` requires `K` pointer slots in workspace — e.g., `16 KiB` at `2048+2` on 64-bit targets; C++20 typed-range factories separately reserve pointer-staging storage).
+- **`verify` (`cheetah_plan_verify` / `Codec::verify`):** Fused, single-pass codeword-membership scrub across **every** Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, and `TOWER_LCH`), comparing computed parity against `recovery_data[]` with **zero** external syndrome matrix (via L1-resident stack parity tiles on native and portable `DIRECT` `GF(2^8)` / `GF(2^16)`, and directly against the in-place transform workspace slab or small stack post-transform tile on LCH paths, reduced in SIMD registers on GFNI/AVX2/NEON or scalar XOR on Scalar) with early-exit on first mismatch and **`0 B` C-API verify workspace** on all `DIRECT` `GF(2^8)` codecs, `DIRECT` `GF(2^16)` (`K <= 1024`), `PortableDirect*`, and every `R = 1` RAID-5 configuration across all 6 ISAs (native `DIRECT` `GF(2^16)` with `K > 1024` and `R > 1` requires `K` pointer slots in workspace — e.g., `16 KiB` at `2048+2` on 64-bit targets; C++20 typed-range factories separately reserve pointer-staging storage).
 - **`locate` (`cheetah_plan_locate` / `Codec::locate`):** Pure read-only (`const void* const*`) error-and-erasure locator returning exact sorted corrupted shard indices in `[0, K + R)` without modifying any caller shard buffer (safe on `PROT_READ` / `mmap` shard buffers; writes only to caller-supplied workspace and the optional `CheetahErrorReport` / `error_indices[]`).
 - **`correct` (`cheetah_plan_correct` / `Codec::correct`):** Atomic **Verify-Then-Commit** self-healer that locates and repairs unknown corrupted shards in-place (and recovers known `NULL` erasures into `recovered_*`) in one call across **every Cheetah engine** (`AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH` `PhiLCH16` & `PhiLCH32` up to `N = 16,777,216`).
 
@@ -84,22 +88,22 @@ In real storage clusters, cold archives, and noisy networks, shards don't always
 
 ![Cheetah Shard-Level Error Detection & Self-Healing Throughput & Overhead](docs/charts/cheetah_shard_ec.png)
 
-### Verified Idle-Host Shard-EC Performance (`N = 14 .. 16,777,216`, `AVX2+GFNI`, GB/s)
+### Verified Idle-Host Shard-EC Performance (`N = 14 .. 16,777,216`, `AVX-512+GFNI`, GB/s)
 
-> Measured on an idle **AMD Ryzen Threadripper 9980X (64C/128T)** (GCC 13.3 `-O3`, strictly 256-bit VEX `AVX2+GFNI`, `CLOCK_MONOTONIC_RAW` median of 3–31 runs, every call verified bit-exact). Complete dataset (including all `1T`, `64T`, and non-GFNI `AVX2` spot-checks) in [results/shard_ec_benchmarks.csv](results/shard_ec_benchmarks.csv) and [docs/benchmark_tables.md](docs/benchmark_tables.md).
+> Measured on an idle **AMD Ryzen Threadripper 9980X (64C/128T)** (GCC 13.3 `-O3`, 512-bit `AVX-512+GFNI` ZMM leaves, `CLOCK_MONOTONIC_RAW` median of 3–31 runs, every call verified bit-exact). Complete 490-row dataset (including all `1T`, `64T`, and non-GFNI `AVX2` spot-checks) in [results/shard_ec_benchmarks.csv](results/shard_ec_benchmarks.csv) and [docs/benchmark_tables.md](docs/benchmark_tables.md).
 
 | Shape (`K + R`, `S`, Orig. Data) | Engine | `1T` Enc / Ver / `1e` Cor (GB/s) | `64T` Enc / Ver / `0e` Cor (GB/s) | `64T` `1e` / Mix (`e=3,s=2` unless noted) / Large-`e` Cor (GB/s) | `64T` Ver / Cor WS |
 | :--- | :--- | :---: | :---: | :---: | ---: |
-| `10+4` (`1 MiB`, `10 MiB`) | `DIRECT` | 40.22 / **46.34** / 17.82 | 866.66 / **790.19** / **949.20** | **229.10** / **236.23** (`e=1,s=2`) / — | **0 B** / 4.0 MiB |
-| `60+4` (`64 KiB`, `3.8 MiB`) | `DIRECT` | 43.75 / **44.95** / 34.15 | 429.56 / **481.17** / **557.67** | 89.95 / **101.01** (`e=1,s=2`) / — | **0 B** / 274.6 KiB |
-| `192+64` (`64 KiB`, `12 MiB`) | `GF8_LCH` | 21.90 / **21.38** / 14.49 | 172.58 / **386.23** / **401.02** | 32.20 / 31.10 / 7.77 (`e=20`) | 8.0 MiB / 12.0 MiB |
-| `200+50` (`64 KiB`, `12.5 MiB`) | `GF8_LCH` | 14.12 / **13.94** / 10.92 | 222.20 / **312.21** / **352.48** | 34.34 / 46.96 / 22.85 (`e=16`) | 8.0 MiB / 11.1 MiB |
-| `12,288+4,096` (`4 KiB`, `48 MiB`) | `TOWER_LCH` | 6.60 / **5.93** / 5.15 | 49.43 / **62.02** / 44.68 | **41.41** / 37.37 / 13.46 (`e=100`), 9.37 (`e=300`) | 32.2 MiB / 48.3 MiB |
-| `43,690+21,846` (`4 KiB`, `171 MiB`) | `TOWER_LCH` | 1.80 / **1.65** / 0.86 | 20.05 / **20.82** / **20.45** | 5.34 / 6.98 / 3.10 (`e=100`), 3.03 (`e=300`) | 256.9 MiB / 256.9 MiB |
-| `98,304+32,768` (`4 KiB`, `384 MiB`) | `TOWER_LCH` | 4.50 / **3.81** / 2.27 | 53.34 / **50.12** / **48.57** | 13.56 / 19.87 / 8.28 (`e=100`), 7.65 (`e=300`) | 129.1 MiB / 194.6 MiB |
-| `524,288+524,288` (`4 KiB`, `2 GiB`) | `TOWER_LCH` | 2.47 / **1.70** / 1.50 | 23.31 / **16.71** / **16.64** | 9.26 / 4.44 / **8.62** (`e=100`) | 274.0 MiB / 274.0 MiB |
-| `4,194,248+56` (`4 KiB`, `16 GiB`) | `TOWER_LCH` | — | 43.64 / **44.26** / **44.01** | **43.56** / 42.75 / **42.53** (`e=16`) | 4.3 MiB / 4.8 MiB |
-| `16,777,152+64` (`4 KiB`, `64 GiB`) | `TOWER_LCH` | — | 47.49 / **44.23** / **67.59** | **41.87** (`1.13× enc time`) / 61.42 / **39.09** (`e=16`) | 5.3 MiB / 6.5 MiB |
+| `10+4` (`1 MiB`, `10 MiB`) | `DIRECT` | 69.72 / **57.58** / 19.52 | 1297.42 / **1107.96** / **1159.42** | **201.19** / **215.43** (`e=1,s=2`) / — | **0 B** / 4.0 MiB |
+| `60+4` (`64 KiB`, `3.8 MiB`) | `DIRECT` | 88.83 / **87.56** / 57.79 | 693.62 / **799.54** / **672.28** | 85.21 / **97.14** (`e=1,s=2`) / — | **0 B** / 274.6 KiB |
+| `192+64` (`64 KiB`, `12 MiB`) | `GF8_LCH` | 31.53 / **30.37** / 19.58 | 198.61 / **359.79** / **363.44** | 32.60 / 34.60 / 7.65 (`e=20`) | 8.0 MiB / 12.0 MiB |
+| `200+50` (`64 KiB`, `12.5 MiB`) | `GF8_LCH` | 20.26 / **20.51** / 14.14 | 234.17 / **318.20** / **338.97** | 32.95 / 41.10 / 23.06 (`e=16`) | 8.0 MiB / 11.1 MiB |
+| `12,288+4,096` (`4 KiB`, `48 MiB`) | `TOWER_LCH` | 7.75 / **7.96** / 5.99 | 97.82 / **115.65** / 70.68 | **54.68** / 45.61 / 13.20 (`e=100`), 9.54 (`e=300`) | 32.2 MiB / 48.3 MiB |
+| `43,690+21,846` (`4 KiB`, `171 MiB`) | `TOWER_LCH` | 2.15 / **2.20** / 1.06 | 21.45 / **23.53** / **25.38** | 5.87 / 7.68 / 3.17 (`e=100`), 3.02 (`e=300`) | 256.9 MiB / 256.9 MiB |
+| `98,304+32,768` (`4 KiB`, `384 MiB`) | `TOWER_LCH` | 5.99 / **5.48** / 3.00 | 62.00 / **64.15** / **61.83** | 15.01 / 20.61 / 8.28 (`e=100`), 7.69 (`e=300`) | 129.1 MiB / 194.6 MiB |
+| `524,288+524,288` (`4 KiB`, `2 GiB`) | `TOWER_LCH` | 2.64 / **1.54** / 1.43 | 25.03 / **18.03** / **15.83** | 10.07 / 4.36 / **9.17** (`e=100`) | 274.0 MiB / 274.0 MiB |
+| `4,194,248+56` (`4 KiB`, `16 GiB`) | `TOWER_LCH` | 13.25 / **13.26** / 12.96 | 49.60 / **51.66** / **48.71** | **73.16** / 67.27 / **64.26** (`e=16`) | 4.3 MiB / 4.8 MiB |
+| `16,777,152+64` (`4 KiB`, `64 GiB`) | `TOWER_LCH` | 12.91 / **12.73** / 12.48 | 46.34 / **47.21** / **71.03** | **70.44** (`0.66× enc time`) / 67.76 / **62.38** (`e=16`) | 5.3 MiB / 6.5 MiB |
 
 ### Quickstart: Verify, Locate & Self-Heal (C++20 & C11)
 
@@ -198,7 +202,7 @@ cheetah_free_aligned(ver_ws);
 
 ## Benchmarks vs Upstream Leopard (v1 & v2) and Intel ISA-L (`N <= 65,536`)
 
-> Measured apples-to-apples on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** using identical 64B-aligned buffers, `CLOCK_MONOTONIC_RAW` median of 3–9 runs (`>= 15` repeats for short unbatched calls) after warmup, and mandatory 5-pattern exact MDS verification before accepting every measurement. Primary timed decode measures shuffled max-data-erasure (`E_d = M`); secondary timed decode measures a seeded uniform random mask. All values report **Goodput** (`K·S / t_median`, SI decimal GB/s). Cheetah is compiled strictly **256-bit VEX AVX2 + VEX GFNI (`-mno-avx512*`)** on the benchmark host; full 1,206-row verified dataset in [results/vs_actual_leopard.csv](results/vs_actual_leopard.csv) and full tables in [docs/benchmark_tables.md](docs/benchmark_tables.md).
+> Measured apples-to-apples on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** using identical 64B-aligned buffers, `CLOCK_MONOTONIC_RAW` median of 3–9 runs (`>= 15` repeats for short unbatched calls) after warmup, and mandatory 5-pattern exact MDS verification before accepting every measurement. Primary timed decode measures shuffled max-data-erasure (`E_d = M`); secondary timed decode measures a seeded uniform random mask. All values report **Goodput** (`K·S / t_median`, SI decimal GB/s). Cheetah `AUTO` runs **512-bit `AVX-512+GFNI` (32 ZMMs)** in isolated leaf TUs (while 128-bit `SSSE3` and 256-bit `AVX2` / `AVX2+GFNI` leaves remain untouched at `-mno-avx512*` with 0 EVEX); full 1,206-row verified dataset in [results/vs_actual_leopard.csv](results/vs_actual_leopard.csv) and full tables in [docs/benchmark_tables.md](docs/benchmark_tables.md).
 
 *(Click any chart to open the full-resolution, near-square 300-DPI PNG.)*
 
@@ -222,19 +226,19 @@ cheetah_free_aligned(ver_ws);
 
 ### Highlights — Multi-Core (64C/128T) Scaling & 1–4 GiB True DRAM (`S = 64 KiB`, Rate `K/N = 0.75`, `Enc / Dec` GB/s)
 
-| `N` | `K` | Tier | Cheetah AUTO | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Cheetah vs Leo2-GFNI |
+| `N` | `K` | Tier | Cheetah AUTO (`AVX-512+GFNI`) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Cheetah vs Leo2-GFNI |
 | ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 512 | 384 | L3-CCD | **100.58 / 47.67** | 49.90 / 17.45 | 32.47 / 63.61 | 51.48 / 77.51 | 32.09 / 67.44 | **1.95x / 0.62x** |
-| 1,024 | 768 | L3-Agg | **145.85 / 74.49** | 25.81 / 15.74 | 26.90 / 61.10 | 68.16 / 79.11 | 23.01 / 67.10 | **2.14x / 0.94x** |
-| 2,048 | 1,536 | L3-Agg | **171.10 / 77.62** | 25.84 / 18.72 | 25.76 / 52.74 | 32.11 / 72.23 | 25.98 / 57.56 | **5.33x / 1.07x** |
-| 4,096 | 3,072 | L3-Agg | **93.23 / 56.89** | 29.33 / 10.77 | 27.68 / 37.47 | 34.00 / 43.55 | 24.97 / 38.31 | **2.74x / 1.31x** |
-| 8,192 | 6,144 | DRAM | **73.53 / 52.40** | 23.84 / 4.52 | 26.13 / 12.36 | 31.01 / 25.85 | 24.66 / 21.78 | **2.37x / 2.03x** |
-| 16,384 | 12,288 | 1 GiB DRAM | **74.15 / 51.82** | 14.26 / 2.77 | 13.93 / 10.86 | 16.52 / 11.72 | 12.03 / 10.61 | **4.49x / 4.42x** |
-| 32,640 | 24,480 | 2 GiB DRAM | **48.83 / 39.03** | 7.44 / 2.35 | 7.39 / 5.60 | 8.65 / 5.46 | 6.97 / 5.48 | **5.65x / 7.15x** |
-| 32,768 | 24,576 | 2 GiB DRAM | **64.05 / 44.52** | 7.15 / 2.37 | 7.46 / 5.58 | 8.69 / 6.02 | 7.44 / 5.71 | **7.37x / 7.40x** |
-| 32,896 | 24,672 | 2 GiB DRAM | **40.60 / 29.76** | 5.00 / 1.48 | 4.76 / 2.92 | 6.28 / 3.17 | 5.84 / 3.20 | **6.46x / 9.40x** |
-| 49,152 | 36,864 | 3 GiB DRAM | **42.88 / 31.35** | 5.02 / 1.85 | 5.12 / 3.65 | 6.33 / 3.92 | 5.66 / 3.83 | **6.78x / 8.00x** |
-| 65,536 | 49,152 | 4 GiB DRAM | **41.05 / 33.47** | 5.42 / 2.15 | 5.42 / 4.36 | 6.72 / 4.70 | 6.17 / 4.67 | **6.11x / 7.11x** |
+| 512 | 384 | L3-CCD | **162.67 / 63.24** | 49.90 / 17.45 | 32.47 / 63.61 | 51.48 / 77.51 | 32.09 / 67.44 | **3.16x / 0.82x** |
+| 1,024 | 768 | L3-Agg | **121.68 / 53.06** | 25.81 / 15.74 | 26.90 / 61.10 | 68.16 / 79.11 | 23.01 / 67.10 | **1.79x / 0.67x** |
+| 2,048 | 1,536 | L3-Agg | **196.65 / 106.63** | 25.84 / 18.72 | 25.76 / 52.74 | 32.11 / 72.23 | 25.98 / 57.56 | **6.12x / 1.48x** |
+| 4,096 | 3,072 | L3-Agg | **151.06 / 81.28** | 29.33 / 10.77 | 27.68 / 37.47 | 34.00 / 43.55 | 24.97 / 38.31 | **4.44x / 1.87x** |
+| 8,192 | 6,144 | DRAM | **87.59 / 64.20** | 23.84 / 4.52 | 26.13 / 12.36 | 31.01 / 25.85 | 24.66 / 21.78 | **2.82x / 2.48x** |
+| 16,384 | 12,288 | 1 GiB DRAM | **76.41 / 50.46** | 14.26 / 2.77 | 13.93 / 10.86 | 16.52 / 11.72 | 12.03 / 10.61 | **4.63x / 4.31x** |
+| 32,640 | 24,480 | 2 GiB DRAM | **56.36 / 37.24** | 7.44 / 2.35 | 7.39 / 5.60 | 8.65 / 5.46 | 6.97 / 5.48 | **6.52x / 6.82x** |
+| 32,768 | 24,576 | 2 GiB DRAM | **47.20 / 45.10** | 7.15 / 2.37 | 7.46 / 5.58 | 8.69 / 6.02 | 7.44 / 5.71 | **5.43x / 7.50x** |
+| 32,896 | 24,672 | 2 GiB DRAM | **45.49 / 30.71** | 5.00 / 1.48 | 4.76 / 2.92 | 6.28 / 3.17 | 5.84 / 3.20 | **7.24x / 9.70x** |
+| 49,152 | 36,864 | 3 GiB DRAM | **41.52 / 29.93** | 5.02 / 1.85 | 5.12 / 3.65 | 6.33 / 3.92 | 5.66 / 3.83 | **6.56x / 7.64x** |
+| 65,536 | 49,152 | 4 GiB DRAM | **50.40 / 36.24** | 5.42 / 2.15 | 5.42 / 4.36 | 6.72 / 4.70 | 6.17 / 4.67 | **7.50x / 7.70x** |
 
 See [docs/benchmark_tables.md](docs/benchmark_tables.md) for the complete single-core (`1T` `4 KiB` & `64 KiB`), Packet/QUIC FEC, Distributed Object Storage (`Ceph`/`S3`), 50%-rate archival, and `16..16.7M` full-range tables.
 
@@ -249,23 +253,17 @@ Cheetah's primary engineering focus is large-codeword (`N > 256` up to `16.7M`),
 
 ### Where Leopard 2 Is Faster
 
-Across our apples-to-apples benchmark suite, upstream **Leopard 2** (particularly its hand-specialized 256-bit `GFNI` backend) outperforms Cheetah in the following regimes (exact verified numbers from [results/vs_actual_leopard.csv](results/vs_actual_leopard.csv)):
+With the 512-bit `AVX-512+GFNI` backend, Cheetah now sweeps **all** measured `1T` `S = 64 KiB` encode & decode points across `N = 16..65,536`, **all** measured `1T` `S = 4 KiB` encode & decode points for `N >= 128..65,536`, **all** measured `1T` decode points across `N = 16..65,536`, and **all** `256+64`..`4096+1024` cold-DRAM storage workloads. Upstream **Leopard 2** still outperforms Cheetah in a few isolated regimes (exact verified numbers from [results/vs_actual_leopard.csv](results/vs_actual_leopard.csv)):
 
-1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** With `Direct GF(2^8)` (`10+4`..`16+4`) and fused `Regime 1` ingress/egress kernels (`32+8`..`64+16`), Cheetah leads `10+4`..`64+16` packet FEC (`1,408 B` 1T: `32+8` `62.44` vs `39.31`, `64+16` `37.74` vs `36.80 GB/s`), beats Leopard on `1T` decode across `N = 16..256`, beats Leopard on `128+128` (`64 KiB` 1T: `16.12 / 13.34` vs `13.29 / 6.63 GB/s`), and beats Leopard on `64+16` cold-DRAM storage encode (`71.68` vs `44.18 GB/s`). Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) still outperform Cheetah on select small-`N` `1T` encode and small-stripe cold-DRAM Direct shapes:
-   - `12+4` (`S=64 KiB`, warm, 1T): Cheetah `40.60 / 33.37` vs Leo2-GFNI `67.87 / 24.03 GB/s`
-   - `10+4` (`S=64 KiB`, cold, MT): Cheetah `14.55 / 15.52` vs Leo2-GFNI `55.98 / 33.52 GB/s`
-   - `16+4` (`S=64 KiB`, cold, MT): Cheetah `19.83 / 19.51` vs Leo2-GFNI `52.30 / 34.94 GB/s`
-   - `64+16` (`S=64 KiB`, cold, MT): Cheetah `71.68 / 52.15` vs Leo2-GFNI `44.18 / 63.45 GB/s` (Cheetah wins encode `1.62×`; Leo2-GFNI edges decode `1.22×`)
-2. **Select mid-size single-core (`1T`) encode cells (`N = 512..2,048`):** Cheetah sweeps all `1T` decode cells across `N = 512..65,536` and all measured multi-core `S = 64 KiB` encode points (`N = 512..65,536`), while Leopard 2 (`leopard2_gfni`) narrowly edges out Cheetah on `1T` encode by `1.03x–1.39x` on four mid-size points:
-   - `1536+512` (`S=4 KiB`, warm, 1T): Leo2-GFNI enc `12.64` vs Cheetah `12.22 GB/s` (**1.03x**; Cheetah wins decode `6.25` vs `4.07 GB/s`)
-   - `384+128` (`S=64 KiB`, warm, 1T): Leo2-GFNI enc `10.82` vs Cheetah `7.79 GB/s` (**1.39x**; Cheetah wins decode `6.78` vs `4.60 GB/s`)
-   - `1536+512` (`S=64 KiB`, warm, 1T): Leo2-GFNI enc `7.05` vs Cheetah `5.79 GB/s` (**1.22x**; Cheetah wins decode `4.36` vs `3.73 GB/s`)
-   - `256+256` (`S=64 KiB`, warm, 1T): Leo2-GFNI enc `7.48` vs Cheetah `6.08 GB/s` (**1.23x**; Cheetah wins decode `6.93` vs `4.99 GB/s`)
-3. **Isolated `N > 256` multi-core cells where a Leopard 2 backend leads:**
-   - `1000+250` (`S=1408 B`, warm, MT): Cheetah `25.41 / 12.40` vs Leo2-GFNI `32.31 / 7.22 GB/s` (Leo2-AVX2 `25.29 / 7.83 GB/s`)
-   - `384+128` (`S=4 KiB`, warm, MT): Cheetah `43.21 / 27.98` vs Leo2-GFNI `33.08 / 16.36 GB/s` (Leo2-AVX2 `45.14 / 15.60 GB/s`)
-   - `384+128` (`S=64 KiB`, warm, MT): Cheetah `100.58 / 47.67` vs Leo2-GFNI `51.48 / 77.51 GB/s` (Cheetah wins encode `1.95x` and seeded random decode `54.38` vs `38.80 GB/s`)
-   - `768+256` (`S=64 KiB`, warm, MT): Cheetah `145.85 / 74.49` vs Leo2-GFNI `68.16 / 79.11 GB/s` (Cheetah wins encode `2.14x` and seeded random decode `60.93` vs `36.04 GB/s`)
+1. **Select small-codeword `GF(2^8)` points (`N <= 256`):**
+   - `48+16` (`S=4 KiB`, warm, 1T): Cheetah `38.03 / 21.34` vs Leo2-GFNI `42.26 / 12.29 GB/s` (Cheetah wins decode `1.74×`)
+   - `10+4` (`S=64 KiB`, cold, MT): Cheetah `37.58 / 30.69` vs Leo2-GFNI `55.98 / 33.52 GB/s`
+   - `16+4` (`S=64 KiB`, cold, MT): Cheetah `24.16 / 26.71` vs Leo2-GFNI `52.30 / 34.94 GB/s`
+2. **Isolated `N > 256` multi-core cells where a Leopard 2 backend leads:**
+   - `1000+250` (`S=1408 B`, warm, MT): Cheetah `29.55 / 13.29` vs Leo2-GFNI `32.31 / 7.22 GB/s` (Cheetah wins decode `1.84×`)
+   - `384+128` (`S=4 KiB`, warm, MT): Cheetah `40.70 / 21.07` vs Leo2-GFNI `33.08 / 16.36 GB/s` (Leo2-AVX2 `45.14 / 15.60 GB/s`)
+   - `384+128` (`S=64 KiB`, warm, MT): Cheetah `162.67 / 63.24` vs Leo2-GFNI `51.48 / 77.51 GB/s` (Cheetah wins encode `3.16×` and random decode `48.64` vs `38.80 GB/s`)
+   - `768+256` (`S=64 KiB`, warm, MT): Cheetah `121.68 / 53.06` vs Leo2-GFNI `68.16 / 79.11 GB/s` (Cheetah wins encode `1.79×`)
 
 ---
 
@@ -275,14 +273,15 @@ Cheetah probes CPU capabilities safely at runtime inside `cheetah_init()` (via b
 
 | ISA Backend | `CheetahCpuIsa` | Arithmetic Kernel | Target Hardware |
 | :--- | :--- | :--- | :--- |
-| **AVX2 + GFNI** | `CHEETAH_ISA_AVX2_GFNI` | 256-bit VEX `vgf2p8mulb` / `vgf2p8affineqb` (`-mno-avx512*`) | AMD Zen 4/5, Intel Ice Lake / Alder Lake / Raptor Lake / Sapphire Rapids+ |
+| **AVX-512 + GFNI** | `CHEETAH_ISA_AVX512_GFNI` | 512-bit ZMM `vgf2p8mulb` / `vgf2p8affineqb`, `VPTERNLOGD`, 64 B `VMOVNTDQ` (5 isolated leaves) | AMD Zen 4/5, Intel Ice Lake / Tiger Lake / Rocket Lake / Sapphire Rapids+ |
+| **AVX2 + GFNI** | `CHEETAH_ISA_AVX2_GFNI` | 256-bit VEX `vgf2p8mulb` / `vgf2p8affineqb` (`-mno-avx512*`, 0 EVEX, untouched) | Intel Alder Lake / Raptor Lake (no AVX-512), VMs without AVX-512, Zen 4/5 |
 | **AVX2 (No GFNI)** | `CHEETAH_ISA_AVX2` | 256-bit `vpshufb` register-fused Radix-4 split-nibble LUT over `0x11B` | Intel Haswell / Broadwell / Skylake / Coffee Lake, AMD Zen 1/2/3 |
 | **SSSE3** | `CHEETAH_ISA_SSSE3` | 128-bit `pshufb` register-fused Radix-4 split-nibble LUT over `0x11B` | Intel Core 2 / Nehalem / Sandy Bridge / Ivy Bridge, older x86-64 |
 | **ARM NEON** | `CHEETAH_ISA_NEON` | ARM64 baseline `PMULL.P8` deferred `0x11B` + guarded `EOR3` (`0` `+crypto` flags) & `vqtbl1q_u8` / ARMv7 `vtbl2_u8` | Apple Silicon (M1–M4), AWS Graviton / Neoverse, Raspberry Pi 3/4/5, Snapdragon ARM64 |
 | **Scalar C++20** | `CHEETAH_ISA_SCALAR` | 64-bit XOR + `0x11B` byte-table lookup | RISC-V, PowerPC, s390x, LoongArch, WebAssembly, any C++20 CPU |
 
-- **High throughput even without GFNI**: on non-GFNI `AVX2` (`CHEETAH_ISA_AVX2`), register-fused Radix-4 butterflies and subset-chunk dispatch sustain `83.02 / 102.28 GB/s` on `16+4 (64 KiB, resolved 8T)`, `70.91 / 50.13 GB/s` on `3,072+1,024 (4 KiB, 64T)`, `46.32 / 35.03 GB/s` on `49,152+16,384 (4 KiB, 64T)`, `31.60 / 31.08 / 57.23 GB/s` (enc / burst / 4-loss, `64T`) at `131K`, `16.82 / 16.38 / 62.59 GB/s` (`64T`) at `1M`, **`9.59 / 8.72 / 24.55 GB/s` (`64T`) at `16.7M (2^24)`**, and `105.85 GB/s` fused Shard-EC verify (`90.45 GB/s` encode, `32.95 GB/s` `1e` correct) on `12,288+4,096 (4 KiB, 64T)` (see [results/stage3_avx2_nogfni.csv](results/stage3_avx2_nogfni.csv), [results/shard_ec_benchmarks.csv](results/shard_ec_benchmarks.csv), and [docs/benchmark_tables.md](docs/benchmark_tables.md)).
-- **Zero-`SIGILL` compilation discipline**: all high-level C++ orchestration and STL translation units compile strictly at the platform's baseline ISA (on x86-64: `-mno-avx -mno-avx2 -mno-gfni -mno-ssse3 -mno-bmi -mno-bmi2 -mno-popcnt`). Only isolated, pure-POD, zero-STL leaf kernel files receive per-file SIMD flags, guaranteeing zero COMDAT symbol poisoning on older CPUs.
+- **Zero 128-bit / 256-bit regression & zero-`SIGILL` compilation discipline**: all high-level C++ orchestration and STL translation units compile strictly at the platform's baseline ISA (on x86-64: `-mno-avx -mno-avx2 -mno-avx512* -mno-gfni -mno-ssse3 -mno-bmi -mno-bmi2 -mno-popcnt`). All 7 existing lower-tier x86 SIMD leaf files (`SSSE3`, `AVX2`, and 5 VEX `AVX2+GFNI` leaves) stay untouched with 0 EVEX and direct-call dispatch (`0.0%` regression vs `v2.0.0`), while the 5 new `AVX-512+GFNI` leaves are strictly isolated behind runtime `XCR0 & 0xE6 == 0xE6` + CPUID gating and audited in CI for 0 `.text` COMDATs, 0 weak functions, and 0 `.init_array`.
+- **High throughput even without GFNI**: on non-GFNI `AVX2` (`CHEETAH_ISA_AVX2`), register-fused Radix-4 butterflies and subset-chunk dispatch sustain `69.66 / 62.66 GB/s` on `16+4 (64 KiB, resolved 8T)`, `82.14 / 66.36 GB/s` on `3,072+1,024 (4 KiB, 64T)`, `45.51 / 35.06 GB/s` on `49,152+16,384 (4 KiB, 64T)`, `33.93 / 33.50 / 56.53 GB/s` (enc / burst / 4-loss, `64T`) at `131K`, `15.85 / 15.24 / 58.95 GB/s` (`64T`) at `1M`, **`9.19 / 8.48 / 23.00 GB/s` (`64T`) at `16.7M (2^24)`**, and `100.72 GB/s` fused Shard-EC verify (`89.10 GB/s` encode, `32.52 GB/s` `1e` correct) on `12,288+4,096 (4 KiB, 64T)` (see [results/stage3_avx2_nogfni.csv](results/stage3_avx2_nogfni.csv), [results/shard_ec_benchmarks.csv](results/shard_ec_benchmarks.csv), and [docs/benchmark_tables.md](docs/benchmark_tables.md)).
 - **Explicit ISA selection for testing/benchmarking**: set `opts.cpu_isa` (default `CHEETAH_ISA_AUTO`) and inspect the active backend with `cheetah_detected_isa()` / `cheetah_plan_isa(plan)` / `cheetah_isa_name(isa)`.
 
 ---
@@ -306,14 +305,61 @@ ctest --test-dir build_cheetah --output-on-failure
 ./build_cheetah/cheetah_multithreaded_example
 ```
 
-### Integrating via CMake
+### Integrating via CMake or `pkg-config`
 
 ```cmake
+# Subdirectory or installed package (find_package(cheetah CONFIG REQUIRED)):
 add_subdirectory(cheetah)
 target_link_libraries(your_target PRIVATE cheetah::cheetah)
 ```
 
+Installing via `cmake --install build --prefix /your/prefix` installs a relocatable `cheetahConfig.cmake` (`find_package(cheetah CONFIG REQUIRED)`) and a relocatable `pkg-config` manifest (`cheetah.pc`):
+
+```bash
+cc app.c $(pkg-config --cflags --libs --static cheetah) -o app
+```
+
 Downstream targets only include `cheetah.h` or `cheetah.hpp` and do **not** require special CPU architecture or SIMD compiler flags.
+
+---
+
+## Python Package (`cheetah-rs`) & Cross-Language Examples
+
+### Python (`pip install cheetah-rs`)
+
+Cheetah ships a zero-dependency C11 CPython extension (`python/cheetah_rs/`) that releases the GIL around every C codec call, provides 64-byte aligned PEP 3118 buffers (`AlignedBuffer`) for zero-copy interop with `memoryview`, `mmap`, and NumPy (with transparent staging fallback for unaligned buffers and `O(M log M)` write-overlap validation), and exposes the full `encode`/`decode`/`verify`/`locate`/`correct` API:
+
+```python
+import cheetah_rs as cheetah
+
+codec = cheetah.Codec(k=16, r=6, shard_bytes=4096)
+data, orig_len = cheetah.split_bytes(b"hello world " * 4000, k=16)
+parity = codec.encode(data)
+assert codec.verify(data, parity)
+
+# Corrupt 2 shards + erase 2 shards (2*2 + 2 = 6 <= R) and atomically self-heal
+bad_data, bad_par = list(data), list(parity)
+bad_data[0] = None
+bad_par[0] = None
+bad_data[3] = bytes([bad_data[3][0] ^ 0xFF]) + bad_data[3][1:]
+bad_par[2]  = bytes([bad_par[2][0]  ^ 0x5A]) + bad_par[2][1:]
+
+healed_data, healed_par, report = codec.correct(bad_data, bad_par, correct_parity=True)
+assert report.error_indices == (3, 18) and report.num_erasures == 2
+assert cheetah.join_bytes(healed_data, orig_len) == b"hello world " * 4000
+```
+
+Build from source locally with `pip install .` (requires CMake >= 3.20 and a C++20 compiler) and run tests with `pytest python/tests`.
+
+### Self-Contained Examples & Frozen Golden Wire Vectors
+
+All cross-language example dependencies are optional and localized inside [`examples/`](examples/):
+
+- **Python:** [`examples/python/file_protect.py`](examples/python/file_protect.py) ([README](examples/python/README.md)) — end-to-end demo (incl. zero-copy `AlignedBuffer` throughput snippet) and atomic file `encode`/`verify`/`heal` CLI.
+- **Rust (zero external crates):** [`examples/rust/`](examples/rust/README.md) — safe FFI wrapper around `include/cheetah.h` (`cargo run --release`, `cargo test --release` verifying all 11 frozen golden wire vectors).
+- **Go (zero external modules, `cgocheck=2` safe):** [`examples/go/`](examples/go/README.md) — cgo wrapper with C-heap pointer arrays (`go run .`, `go test ./...` verifying frozen golden wire vectors).
+- **C11 / C++20:** [`examples/basic_c_api.cpp`](examples/basic_c_api.cpp), [`examples/cpp_example.cpp`](examples/cpp_example.cpp), and [`examples/multithreaded_example.cpp`](examples/multithreaded_example.cpp).
+- **Frozen `v2.0.0` Golden Wire Vectors:** [`tests/wire_vectors.json`](tests/wire_vectors.json) pins 11 canonical `(K, R, S)` test vectors spanning Direct `GF(2^8)`/`GF(2^16)`, `GF256_LCH`, `PhiLCH16`, `AUTO`, and `PhiLCH32` (`65,537+4`), cross-verified across C++, Python, Rust, Go, and every supported host ISA.
 
 ---
 
@@ -383,7 +429,7 @@ cheetah_decode(S, K, R, dec_orig_ptrs, dec_rec_ptrs, recovered_ptrs, workspace, 
 cheetah_free_aligned(workspace);
 ```
 
-### API Summary (`v2.0.0`)
+### API Summary (`v2.1.0`)
 
 | Operation | C11 Plan API (`include/cheetah.h`) | C++20 RAII API (`include/cheetah.hpp`) | Workspace Sizer |
 | :--- | :--- | :--- | :--- |
@@ -406,7 +452,7 @@ See [examples/basic_c_api.cpp](examples/basic_c_api.cpp), [examples/cpp_example.
 Cheetah ships a standalone reference and research command-line utility (`cheetah`, built by default with `-DCHEETAH_BUILD_CLI=ON` and installed to `bin/cheetah`). Prebuilt portable Linux binaries (statically linked against `libgcc`/`libstdc++`, compiled at baseline ISA with runtime SIMD dispatch, requiring only `glibc >= 2.35`) are published for both **`linux-x86_64`** and **`linux-arm64`** on [GitHub Releases](https://github.com/catid/cheetah/releases):
 
 ```bash
-# Download and verify a Linux release tarball (replace TAG and ARCH with e.g. v2.0.0 and x86_64/arm64)
+# Download and verify a Linux release tarball (replace TAG and ARCH with e.g. v2.1.0 and x86_64/arm64)
 curl -fsSLO "https://github.com/catid/cheetah/releases/download/${TAG}/cheetah-${TAG}-linux-${ARCH}.tar.gz"
 curl -fsSLO "https://github.com/catid/cheetah/releases/download/${TAG}/SHA256SUMS.txt"
 sha256sum -c --ignore-missing SHA256SUMS.txt

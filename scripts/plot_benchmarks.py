@@ -60,8 +60,8 @@ import numpy as np
 
 CODEC_STYLE: Dict[str, Dict[str, Any]] = {
     "cheetah_auto": {
-        "label": "Cheetah AUTO (AVX2+GFNI 256b)",
-        "short": "Cheetah (AVX2+GFNI)",
+        "label": "Cheetah AUTO (AVX-512+GFNI 512b)",
+        "short": "Cheetah (AVX-512+GFNI)",
         "color": "#D55E00",      # Vivid vermilion (hero)
         "marker": "o",
         "ls": "-",
@@ -69,7 +69,7 @@ CODEC_STYLE: Dict[str, Dict[str, Any]] = {
         "zorder": 10,
     },
     "cheetah_tower": {
-        "label": "Cheetah Tower-LCH (PhiLCH16 256b)",
+        "label": "Cheetah Tower-LCH (PhiLCH16 512b)",
         "short": "Cheetah Tower-LCH",
         "color": "#E69F00",      # Amber gold
         "marker": "^",
@@ -572,13 +572,13 @@ def plot_cheetah_architecture(
     # Background title banner
     ax.text(
         50, 60.6,
-        "Cheetah v2.0.0 Architecture: Pure-(K, R) Wire-Invariant Dispatch (N ≤ 16.7M / 2²⁴) & Subfield-Collapsed Pipelines",
+        "Cheetah v2.1.0 Architecture: Pure-(K, R) Wire-Invariant Dispatch (N ≤ 16.7M / 2²⁴) & Subfield-Collapsed Pipelines",
         ha="center", va="center", fontsize=13.2, fontweight="bold", color="#0F172A",
     )
     ax.text(
         50, 57.9,
-        "Engines: Direct Cauchy · GF(2⁸) LCH · PhiLCH16 · PhiLCH32 + 0-Extra-Parity Shard-EC  •  ISAs: AVX2+GFNI · AVX2 · SSSE3 · ARM64 NEON (PMULL.P8, +sha3 EOR3) · Scalar",
-        ha="center", va="center", fontsize=8.2, color="#475569",
+        "Engines: Direct Cauchy · GF(2⁸) LCH · PhiLCH16 · PhiLCH32 + 0-Extra-Parity Shard-EC  •  ISAs: AVX-512+GFNI · AVX2+GFNI · AVX2 · SSSE3 · ARM64 NEON · Scalar",
+        ha="center", va="center", fontsize=8.0, color="#475569",
     )
 
     def draw_box(x: float, y: float, w: float, h: float, title: str, body: str,
@@ -666,7 +666,7 @@ def plot_cheetah_architecture(
     draw_box(
         80.6, 21.4, 16.5, 14.8,
         "5. Bit-Exact MDS Out",
-        "Encode · Decode · Verify\nLocate · Correct (2e+s≤R)\n\n• Exact MDS recovery\n  up to 16.7M (2²⁴) shards\n• 0 extra parity bytes\n• Bit-identical across\n  all 5 CPU ISAs & threads",
+        "Encode · Decode · Verify\nLocate · Correct (2e+s≤R)\n\n• Exact MDS recovery\n  up to 16.7M (2²⁴) shards\n• 0 extra parity bytes\n• Bit-identical across\n  all 6 CPU ISAs & threads",
         "#DCFCE7", "#16A34A", "#166534", body_size=7.55, title_size=8.9,
     )
 
@@ -718,12 +718,12 @@ def plot_cheetah_architecture(
     )
     draw_box(
         67.4, 1.8, 30.6, 11.4,
-        "5 Bit-Exact CPU Backends & Shard-EC",
-        "• AVX2+GFNI (256-bit VEX, 0 AVX-512) · AVX2 · SSSE3\n"
+        "6 Bit-Exact CPU Backends & Shard-EC",
+        "• AVX-512+GFNI (512b ZMM) · AVX2+GFNI (256b) · AVX2 · SSSE3\n"
         "• ARM64 PMULL.P8 deferred 0x11B (+sha3 EOR3; ARMv7 strip)\n"
         "• Scalar C++20; 0-B verify WS (R=1 or Direct K ≤ 1024)\n"
         "• Atomic 2e + s ≤ R self-healing (0 extra parity bytes)",
-        "#FDF2F8", "#DB2777", "#9D174D", body_size=7.45, title_size=8.8,
+        "#FDF2F8", "#DB2777", "#9D174D", body_size=7.35, title_size=8.8,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -747,10 +747,15 @@ def plot_full_range_16m(full_rows: List[Dict[str, Any]], out_path: Path) -> None
         "figure.titlesize": 13.6,
     })
 
+    fr_isa = full_rows[0]["isa"] if full_rows else "AVX512_GFNI"
+    fr_isa_disp = (
+        "512-bit AVX-512+GFNI (ZMM)" if fr_isa == "AVX512_GFNI"
+        else ("Strictly 256-bit AVX2+GFNI" if fr_isa == "AVX2_GFNI" else fr_isa)
+    )
     fig, axes = plt.subplots(2, 1, figsize=(13.2, 9.4), dpi=300, sharex=True)
     fig.suptitle(
         "Cheetah-RS Full-Range Throughput Scaling: N = 16 (2⁴) to 16,777,216 (2²⁴) Shards\n"
-        "CHEETAH_ENGINE_AUTO (Pure-(K, R) Wire-Invariant) • Strictly 256-bit AVX2+GFNI • Rate K/N = 0.75",
+        f"CHEETAH_ENGINE_AUTO (Pure-(K, R) Wire-Invariant) • {fr_isa_disp} • Rate K/N = 0.75",
         y=0.988, fontweight="bold", color="#0F172A",
     )
 
@@ -1796,10 +1801,22 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
         lut[(r["isa"], r["shape"], r["threads"], r["op"])] = r
         lut_ec[(r["isa"], r["shape"], r["threads"], r["op"], r["e_cnt"])] = r
 
-    # Prefer AVX2_GFNI; fall back to whatever ISA is present in synthetic self-tests
-    isa = "AVX2_GFNI" if any(r["isa"] == "AVX2_GFNI" for r in sec_rows) else sec_rows[0]["isa"]
-    isa_disp = "Strictly 256-bit VEX AVX2+GFNI" if isa == "AVX2_GFNI" else f"ISA: {isa}"
-    isa_footer = "Strictly 256-bit VEX AVX2+GFNI (0 EVEX)" if isa == "AVX2_GFNI" else f"ISA: {isa}"
+    # Prefer AVX512_GFNI, then AVX2_GFNI; fall back to whatever ISA is present in synthetic self-tests
+    if any(r["isa"] == "AVX512_GFNI" for r in sec_rows):
+        isa = "AVX512_GFNI"
+    elif any(r["isa"] == "AVX2_GFNI" for r in sec_rows):
+        isa = "AVX2_GFNI"
+    else:
+        isa = sec_rows[0]["isa"]
+    if isa == "AVX512_GFNI":
+        isa_disp = "512-bit AVX-512+GFNI (ZMM)"
+        isa_footer = "512-bit AVX-512+GFNI (32 ZMMs, VPTERNLOGD, 64B VMOVNTDQ)"
+    elif isa == "AVX2_GFNI":
+        isa_disp = "Strictly 256-bit VEX AVX2+GFNI"
+        isa_footer = "Strictly 256-bit VEX AVX2+GFNI (0 EVEX)"
+    else:
+        isa_disp = f"ISA: {isa}"
+        isa_footer = f"ISA: {isa}"
     active = [(s, lbl) for s, lbl in shape_order if (isa, s, 64, "encode") in lut]
     if not active:
         return
@@ -2044,18 +2061,32 @@ def generate_markdown_tables(
     lines: List[str] = []
     lines.append("## Benchmarks — Full-Range `N = 16 .. 16,777,216 (2^24)` & Comparisons vs Upstream Leopard (v1 & v2) and Intel ISA-L v2.31.0")
     lines.append("")
+    primary_isa = (
+        "AVX512_GFNI"
+        if (full_rows and any(r["isa"] == "AVX512_GFNI" for r in full_rows))
+        or (shard_ec_rows and any(r["isa"] == "AVX512_GFNI" for r in shard_ec_rows))
+        or any("512" in r.get("isa_class", "") for r in rows if r.get("codec_id") == "cheetah_auto")
+        else "AVX2_GFNI"
+    )
+    ch_isa_hdr = "512b AVX-512+GFNI" if primary_isa == "AVX512_GFNI" else "256b GFNI"
+    ch_isa_md = "`AVX-512+GFNI`" if primary_isa == "AVX512_GFNI" else "`AVX2+GFNI`"
+    ch_isa_note = (
+        "Cheetah `AUTO` runs **512-bit AVX-512F/BW/VL + GFNI (32 ZMMs)** in isolated leaf TUs (while 128-bit `SSSE3` and 256-bit `AVX2` / `AVX2+GFNI` leaf TUs stay untouched at `-mno-avx512*` with 0 EVEX)"
+        if primary_isa == "AVX512_GFNI"
+        else "Cheetah is compiled **strictly 256-bit AVX2 + VEX GFNI (`-mno-avx512*`)**"
+    )
     lines.append(
         "> Measured apples-to-apples on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** "
         "using identical 64B-aligned buffers and `CLOCK_MONOTONIC_RAW` medians after warmup: `vs_actual_leopard` uses 3–9 repeats (`>= 15` for short unbatched calls) with mandatory 5-pattern exact MDS verification; "
         "`full_range_16m` & `stage3_avx2_nogfni` use 7 repeats (5 if `>= 150 ms`, 3 if `>= 800 ms`; 5/3 on non-GFNI) verified bit-exact on burst, seeded random, and 4-loss masks. "
         "All values report **Goodput** (`K·S / t_median`, SI decimal GB/s); in all `Enc / Dec` comparison tables below, `Dec` reports **max-data erasure decode** (shuffled `E_d = M = R` lost data shards). "
-        "Cheetah is compiled **strictly 256-bit AVX2 + VEX GFNI (`-mno-avx512*`)**, while upstream Leopard 2 is shown in **AVX2**, **AVX2+GFNI (256-bit VEX)**, **AVX-512VL (EVEX 256-bit)**, and **Native AUTO (Zen 5)** modes."
+        f"{ch_isa_note}, while upstream Leopard 2 is shown in **AVX2**, **AVX2+GFNI (256-bit VEX)**, **AVX-512VL (EVEX 256-bit)**, and **Native AUTO (Zen 5)** modes."
     )
     lines.append("")
 
     # Section 0: Full-Range 16 .. 16,777,216 (2^24) Cheetah AUTO Scaling
     if full_rows:
-        lines.append("### Full-Range Scaling (`N = 16 .. 16,777,216 = 2^24`, Cheetah `AUTO`, `AVX2+GFNI`)")
+        lines.append(f"### Full-Range Scaling (`N = 16 .. 16,777,216 = 2^24`, Cheetah `AUTO`, {ch_isa_md})")
         lines.append("")
         lines.append("![Cheetah Full-Range Scaling 16 to 16.7M Shards](charts/cheetah_full_range_16m.png)")
         lines.append("")
@@ -2193,10 +2224,10 @@ def generate_markdown_tables(
         lines.append(f"### Single-Core (1T) Scaling — `S = {s_lbl}`, Rate `K/N = 0.75` (`Enc / Dec` GB/s)")
         lines.append("")
         if has_l2u:
-            lines.append("| `N` | `K` | Cheetah AUTO (256b GFNI) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Leopard 2 (AUTO) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |")
+            lines.append(f"| `N` | `K` | Cheetah AUTO ({ch_isa_hdr}) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Leopard 2 (AUTO) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |")
             lines.append("| ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         else:
-            lines.append("| `N` | `K` | Cheetah AUTO (256b GFNI) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |")
+            lines.append(f"| `N` | `K` | Cheetah AUTO ({ch_isa_hdr}) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |")
             lines.append("| ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for n in ns:
             ch = lut.get((n, "cheetah_auto"))
@@ -2277,7 +2308,7 @@ def generate_markdown_tables(
         has_isg = any(r["codec_id"] == "isal_gfni" for r in sub)
         lines.append(heading)
         lines.append("")
-        hdr = ["Workload", "Cheetah AUTO (256b GFNI)", "Leopard v1 (AVX2)", "Leopard 2 (AVX2)", "Leopard 2 (256b GFNI)", "Leopard 2 (AVX-512VL)"]
+        hdr = ["Workload", f"Cheetah AUTO ({ch_isa_hdr})", "Leopard v1 (AVX2)", "Leopard 2 (AVX2)", "Leopard 2 (256b GFNI)", "Leopard 2 (AVX-512VL)"]
         if has_l2u:
             hdr.append("Leopard 2 (AUTO)")
         if has_isg:
@@ -2551,8 +2582,10 @@ def generate_markdown_tables(
                 )
             lines.append("")
 
-        append_sec_table("Multi-Core (`64T`, `AVX2+GFNI`, Goodput GB/s)", "AVX2_GFNI", 64)
-        append_sec_table("Single-Core (`1T`, `AVX2+GFNI`, Goodput GB/s)", "AVX2_GFNI", 1)
+        sec_isa = "AVX512_GFNI" if any(r["isa"] == "AVX512_GFNI" for r in shard_ec_rows) else "AVX2_GFNI"
+        sec_isa_lbl = "AVX-512+GFNI" if sec_isa == "AVX512_GFNI" else "AVX2+GFNI"
+        append_sec_table(f"Multi-Core (`64T`, `{sec_isa_lbl}`, Goodput GB/s)", sec_isa, 64)
+        append_sec_table(f"Single-Core (`1T`, `{sec_isa_lbl}`, Goodput GB/s)", sec_isa, 1)
         append_sec_table("Non-GFNI `AVX2` Portability Spot-Check (`64T`, Goodput GB/s)", "AVX2", 64)
         append_sec_table("Non-GFNI `AVX2` Portability Spot-Check (`1T`, Goodput GB/s)", "AVX2", 1)
 
