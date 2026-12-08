@@ -148,11 +148,14 @@ jobs:
           evex_re = re.compile(r"%zmm|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b")
 
           def audit_build_dir(bdir, check_elFs):
-              simd_objs = []
-              for pat in ["*kernels_gfni*.o", "*kernels_avx2*.o", "*kernels_ssse3*.o"]:
-                  simd_objs.extend(glob.glob(f"{bdir}/CMakeFiles/cheetah.dir/**/{pat}", recursive=True))
-              simd_objs = sorted(set(simd_objs))
-              assert len(simd_objs) == 7, f"Expected 7 x86 SIMD leaf objects in {bdir}, got {simd_objs}"
+              avx512_objs = sorted(glob.glob(f"{bdir}/CMakeFiles/cheetah.dir/**/*kernels_avx512_gfni*.o", recursive=True))
+              assert len(avx512_objs) == 5, f"Expected 5 AVX-512+GFNI leaf objects in {bdir}, got {avx512_objs}"
+              non512_simd_objs = []
+              for pat in ["*kernels_gfni.cpp.o", "*kernels_avx2.cpp.o", "*kernels_ssse3.cpp.o"]:
+                  non512_simd_objs.extend(glob.glob(f"{bdir}/CMakeFiles/cheetah.dir/**/{pat}", recursive=True))
+              non512_simd_objs = sorted(set(non512_simd_objs))
+              assert len(non512_simd_objs) == 7, f"Expected 7 non-AVX512 x86 SIMD leaf objects in {bdir}, got {non512_simd_objs}"
+              simd_objs = sorted(set(non512_simd_objs + avx512_objs))
               for obj in simd_objs:
                   grp = subprocess.check_output(["readelf", "-g", obj], text=True)
                   for line in grp.splitlines():
@@ -171,7 +174,7 @@ jobs:
                   p for p in glob.glob(f"{bdir}/CMakeFiles/cheetah.dir/**/*.o", recursive=True)
                   if p not in simd_objs
               )
-              assert len(base_objs) >= 10, f"Expected >=10 baseline objects in {bdir}, got {base_objs}"
+              assert len(base_objs) >= 13, f"Expected >=13 baseline objects in {bdir}, got {base_objs}"
               for obj in base_objs:
                   dis = subprocess.check_output(["objdump", "-d", "--show-raw-insn", "--insn-width=16", obj], text=True)
                   for line in dis.splitlines():
@@ -184,13 +187,13 @@ jobs:
                       if not mnem:
                           continue
                       if has_evex_prefix_byte(raw) or evex_re.search(code):
-                          sys.exit(f"FAIL: EVEX instruction in {obj}: {line}")
+                          sys.exit(f"FAIL: EVEX instruction in baseline {obj}: {line}")
                       if mnem.startswith("tzcnt") and is_rep_bsf(raw):
                           continue
                       if (mnem == "pextrw" and is_sse4_pextrw(raw)) or bad_base_mnem.match(mnem) or "%ymm" in code:
                           sys.exit(f"FAIL: Non-baseline instruction in {obj}: {line}")
 
-              for obj in simd_objs:
+              for obj in non512_simd_objs:
                   dis = subprocess.check_output(["objdump", "-d", "--show-raw-insn", "--insn-width=16", obj], text=True)
                   if "kernels_ssse3" in obj:
                       bad_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE4}|{BMI_POPCNT})$")
@@ -211,7 +214,7 @@ jobs:
                       if not mnem:
                           continue
                       if has_evex_prefix_byte(raw) or evex_re.search(code):
-                          sys.exit(f"FAIL: EVEX instruction in {obj}: {line}")
+                          sys.exit(f"FAIL: EVEX instruction in non-AVX512 SIMD leaf {obj}: {line}")
                       if mnem.startswith("tzcnt") and is_rep_bsf(raw):
                           continue
                       if bad_mnem.match(mnem) or (forbid_ymm and "%ymm" in code) or ("kernels_ssse3" in obj and mnem == "pextrw" and is_sse4_pextrw(raw)):
@@ -219,12 +222,15 @@ jobs:
 
               if check_elFs:
                   allowed_syms = set()
+                  allowed_avx512_syms = set()
                   for obj in simd_objs:
                       nm_out = subprocess.check_output(["nm", "-C", "--defined-only", obj], text=True)
                       for line in nm_out.splitlines():
                           parts = line.split(None, 2)
                           if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
                               allowed_syms.add(parts[2])
+                              if obj in avx512_objs:
+                                  allowed_avx512_syms.add(parts[2])
                   sym_hdr_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
                   for exe in [f"{bdir}/cheetah_tests", f"{bdir}/cheetah_internal_tests", f"{bdir}/cheetah_c11_api_test", f"{bdir}/cheetah"]:
                       dis = subprocess.check_output(["objdump", "-d", "-C", "--show-raw-insn", "--insn-width=16", exe], text=True)
@@ -242,18 +248,20 @@ jobs:
                           mnem = parse_mnem(code)
                           if not mnem:
                               continue
+                          base = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
                           if has_evex_prefix_byte(raw) or evex_re.search(code):
-                              sys.exit(f"FAIL: EVEX instruction in {exe} ({cur_sym}): {line}")
+                              if cur_sym not in allowed_avx512_syms and base not in allowed_avx512_syms:
+                                  sys.exit(f"FAIL: EVEX instruction leaked outside AVX512 leaf in {exe} ({cur_sym}): {line}")
+                              continue
                           if mnem.startswith("tzcnt") and is_rep_bsf(raw):
                               continue
                           if (mnem == "pextrw" and is_sse4_pextrw(raw)) or bad_base_mnem.match(mnem) or "%ymm" in code:
-                              base = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
                               if cur_sym not in allowed_syms and base not in allowed_syms:
                                   sys.exit(f"FAIL: Non-baseline instruction leaked into {exe} ({cur_sym}): {line}")
 
           audit_build_dir("build", True)
           audit_build_dir("build-debug", False)
-          print("PASS: Release + Debug x86 SIMD leaves (0 .text COMDAT, 0 weak text, 0 .init_array, 0 raw 0x62 EVEX), baseline objects, and linked ELFs verified clean!")
+          print("PASS: Release + Debug x86 SIMD leaves (7 non-AVX512 0-EVEX + 5 isolated AVX512_GFNI, 0 .text COMDAT, 0 weak text, 0 .init_array), baseline objects, and linked ELFs verified clean!")
           EOF
 
   sanitizers:
@@ -283,3 +291,95 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build-asan --output-on-failure
+
+  consumer-packaging:
+    runs-on: ubuntu-24.04
+    name: Consumer Packaging (find_package + pkg-config)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install into prefix
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/cheetah-prefix -DCHEETAH_BUILD_TESTS=OFF -DCHEETAH_BUILD_EXAMPLES=OFF
+          cmake --build build -j
+          cmake --install build
+      - name: Verify pkg-config consumer
+        run: |
+          export PKG_CONFIG_PATH="/tmp/cheetah-prefix/lib/pkgconfig:/tmp/cheetah-prefix/lib/x86_64-linux-gnu/pkgconfig:/tmp/cheetah-prefix/lib64/pkgconfig"
+          pkg-config --modversion cheetah
+          cat << 'EOF' > /tmp/pc_smoke.c
+          #include "cheetah.h"
+          #include <stdio.h>
+          int main(void) {
+              if (cheetah_init() != CHEETAH_SUCCESS) return 1;
+              printf("pkg-config smoke OK: ISA=%s\n", cheetah_isa_name(cheetah_detected_isa()));
+              return 0;
+          }
+          EOF
+          cc /tmp/pc_smoke.c $(pkg-config --cflags --libs --static cheetah) -o /tmp/pc_smoke
+          /tmp/pc_smoke
+      - name: Verify CMake find_package(cheetah CONFIG REQUIRED) consumer
+        run: |
+          mkdir -p /tmp/cm_consumer
+          cat << 'EOF' > /tmp/cm_consumer/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.18)
+          project(cheetah_consumer LANGUAGES CXX)
+          find_package(cheetah CONFIG REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE cheetah::cheetah)
+          EOF
+          cat << 'EOF' > /tmp/cm_consumer/main.cpp
+          #include "cheetah.hpp"
+          #include <cstdio>
+          int main() {
+              if (cheetah::init() != CHEETAH_SUCCESS) return 1;
+              std::printf("CMake find_package smoke OK: ISA=%s\n", cheetah::isa_name(cheetah::detected_isa()));
+              return 0;
+          }
+          EOF
+          cmake -S /tmp/cm_consumer -B /tmp/cm_consumer/build -DCMAKE_PREFIX_PATH=/tmp/cheetah-prefix
+          cmake --build /tmp/cm_consumer/build -j
+          /tmp/cm_consumer/build/consumer
+
+  python-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    name: Python Package & Example (${{ matrix.os }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build & test tools
+        run: python -m pip install --upgrade pip setuptools wheel pytest numpy
+      - name: Build & install cheetah-rs
+        run: python -m pip install --no-build-isolation --verbose .
+      - name: Run pytest suite (incl. golden wire vectors & example app)
+        run: pytest -v python/tests
+
+  examples-rust-go:
+    runs-on: ubuntu-24.04
+    name: Rust & Go Examples (incl. Golden Wire Vectors)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build libcheetah.a
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCHEETAH_BUILD_TESTS=OFF -DCHEETAH_BUILD_EXAMPLES=OFF -DCHEETAH_BUILD_CLI=OFF
+          cmake --build build --target cheetah -j
+      - name: Test Rust Example
+        working-directory: examples/rust
+        env:
+          CHEETAH_LIB_DIR: ${{ github.workspace }}/build
+        run: |
+          cargo run --release
+          cargo test --release
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Test Go Example
+        working-directory: examples/go
+        run: |
+          go run .
+          go test -v ./...

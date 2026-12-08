@@ -6308,6 +6308,138 @@ void test_philch32_l2_staging() {
                 live_tag, live_nt_used);
 }
 
+void test_frozen_golden_wire_vectors() {
+    // Minimal self-contained SHA-256 to verify frozen v2.0.0 wire-format vectors
+    // from tests/wire_vectors.json across every host-supported CPU ISA.
+    struct Sha256 {
+        uint32_t s[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+        uint64_t bits = 0u;
+        uint8_t buf[64]{};
+        size_t len = 0u;
+        static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+        void compress(const uint8_t blk[64]) {
+            static constexpr uint32_t k[64] = {
+                0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+                0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+                0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+                0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+                0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+                0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+                0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+                0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+            };
+            uint32_t w[64];
+            for (int i = 0; i < 16; ++i) {
+                w[i] = (uint32_t(blk[4 * i]) << 24) | (uint32_t(blk[4 * i + 1]) << 16) |
+                       (uint32_t(blk[4 * i + 2]) << 8) | uint32_t(blk[4 * i + 3]);
+            }
+            for (int i = 16; i < 64; ++i) {
+                const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+                const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+            }
+            uint32_t a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+            for (int i = 0; i < 64; ++i) {
+                const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+                const uint32_t ch = (e & f) ^ ((~e) & g);
+                const uint32_t t1 = h + S1 + ch + k[i] + w[i];
+                const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+                const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+                const uint32_t t2 = S0 + maj;
+                h = g; g = f; f = e; e = d + t1;
+                d = c; c = b; b = a; a = t1 + t2;
+            }
+            s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+            s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+        }
+        void update(const uint8_t* p, size_t n) {
+            bits += uint64_t(n) * 8ull;
+            while (n > 0u) {
+                const size_t take = std::min<size_t>(64u - len, n);
+                std::memcpy(buf + len, p, take);
+                len += take; p += take; n -= take;
+                if (len == 64u) { compress(buf); len = 0u; }
+            }
+        }
+        std::string hex() {
+            const uint8_t pad = 0x80u;
+            update(&pad, 1u);
+            bits -= 8ull;
+            while (len != 56u) {
+                buf[len++] = 0u;
+                if (len == 64u) { compress(buf); len = 0u; }
+            }
+            for (int i = 7; i >= 0; --i) buf[len++] = static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu);
+            compress(buf);
+            char out[65];
+            for (int i = 0; i < 8; ++i) std::snprintf(out + i * 8, 9, "%08x", s[i]);
+            out[64] = '\0';
+            return std::string(out);
+        }
+    };
+
+    struct GoldenVec {
+        const char* name;
+        CheetahEngine eng;
+        CheetahEngine resolved;
+        uint32_t k;
+        uint32_t r;
+        size_t sb;
+        uint32_t seed;
+        const char* sha256;
+    };
+    const GoldenVec vecs[] = {
+        {"direct_gf8_raid5",     CHEETAH_ENGINE_DIRECT,    CHEETAH_ENGINE_DIRECT,    8u,     1u,  64u,  7u, "c343fe7c8daa2a19cc6a787cb4169fd6092f66dea1e15b322e79e3ac39ff3451"},
+        {"direct_gf8_raid6",     CHEETAH_ENGINE_DIRECT,    CHEETAH_ENGINE_DIRECT,    10u,    2u,  64u, 11u, "75dd21df043f3a8e7c88556d8ccf4e837e637d62ad81a7b573ec46016433a3c9"},
+        {"direct_gf8_cauchy",    CHEETAH_ENGINE_DIRECT,    CHEETAH_ENGINE_DIRECT,    16u,    4u,  64u, 19u, "db9c0d3b99ac618e06912086f7872f1a52be3df82b238b0b88ef74a0822399ae"},
+        {"direct_gf16_cauchy",   CHEETAH_ENGINE_DIRECT,    CHEETAH_ENGINE_DIRECT,    260u,   4u,  64u, 23u, "dae8b511dd9538b13a8a3ec3a4091207eaecde5269bfb6afcb7851f104454245"},
+        {"gf256_lch_highrate",   CHEETAH_ENGINE_GF256_LCH, CHEETAH_ENGINE_GF256_LCH, 48u,   16u,  64u, 29u, "ffbd0122f79a4bf84d7d417b85a01d48a171c2fdd411790ff0d89a25f1bbcfbd"},
+        {"gf256_lch_lowrate",    CHEETAH_ENGINE_GF256_LCH, CHEETAH_ENGINE_GF256_LCH, 16u,   48u,  64u, 31u, "40a6e5f26e315468e6252a7f74d926b3b2d123740f3e0ca8ef7e1e56078a2881"},
+        {"tower_lch16_highrate", CHEETAH_ENGINE_TOWER_LCH, CHEETAH_ENGINE_TOWER_LCH, 300u,  40u,  64u, 37u, "dda1a0d452050aece54cafda6ef78cff22fc0347b7ab5edc8007e66118ba443f"},
+        {"tower_lch16_lowrate",  CHEETAH_ENGINE_TOWER_LCH, CHEETAH_ENGINE_TOWER_LCH, 40u,  300u,  64u, 41u, "4ea70a08cc30716cf5d43c37bdcda010302330fcbcbffb48529bd4d1efcd61df"},
+        {"auto_gf256_16_6",      CHEETAH_ENGINE_AUTO,      CHEETAH_ENGINE_GF256_LCH, 16u,    6u, 128u, 43u, "c75b1b89c6e678258355e9c4664466d1d7c4bd262043020b4e717b08ebab133f"},
+        {"auto_tower16_512_128", CHEETAH_ENGINE_AUTO,      CHEETAH_ENGINE_TOWER_LCH, 512u, 128u,  64u, 47u, "967d8d0d697766fef2dc3b5f16a74bf571ce0efa18c6a19793e8a8e27ff53c6d"},
+        {"tower_lch32_65537_4",  CHEETAH_ENGINE_TOWER_LCH, CHEETAH_ENGINE_TOWER_LCH, 65537u, 4u, 128u, 53u, "da077586fc3d1a5ccc5d581a95dc410c6e567eedbd084c9a85a1c87f27443193"},
+    };
+
+    const std::vector<CheetahCpuIsa> avail = probe_available_isas();
+    CHECK(!avail.empty());
+    for (const auto& v : vecs) {
+        cheetah::AlignedBuffer data_slab(static_cast<size_t>(v.k) * v.sb);
+        std::vector<const void*> data_ptrs(v.k);
+        for (uint32_t i = 0u; i < v.k; ++i) {
+            uint8_t* p = data_slab.data() + static_cast<size_t>(i) * v.sb;
+            for (size_t j = 0u; j < v.sb; ++j) {
+                p[j] = static_cast<uint8_t>((uint64_t(i) * 37ull + uint64_t(j) * 13ull + uint64_t(v.seed)) & 0xFFu);
+            }
+            data_ptrs[i] = p;
+        }
+        const std::vector<CheetahCpuIsa> check_isas =
+            (v.k <= 1000u) ? avail : std::vector<CheetahCpuIsa>{avail.front(), CHEETAH_ISA_SCALAR};
+        for (CheetahCpuIsa isa : check_isas) {
+            CheetahOptions opts = cheetah_options_default();
+            opts.engine = v.eng;
+            opts.cpu_isa = isa;
+            opts.num_threads = 1u;
+            CheetahPlan* plan = nullptr;
+            CHECK(cheetah_plan_create(v.k, v.r, v.sb, &opts, &plan) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_engine(plan) == v.resolved);
+            const size_t wsb = cheetah_plan_workspace_bytes(plan, v.sb);
+            cheetah::AlignedBuffer ws(wsb);
+            cheetah::AlignedBuffer par_slab(static_cast<size_t>(v.r) * v.sb);
+            std::vector<void*> par_ptrs(v.r);
+            for (uint32_t r = 0u; r < v.r; ++r) par_ptrs[r] = par_slab.data() + static_cast<size_t>(r) * v.sb;
+            CHECK(cheetah_plan_encode(plan, v.sb, data_ptrs.data(), par_ptrs.data(), ws.data(), wsb) == CHEETAH_SUCCESS);
+            Sha256 h;
+            h.update(par_slab.data(), static_cast<size_t>(v.r) * v.sb);
+            CHECK(h.hex() == v.sha256);
+            cheetah_plan_destroy(plan);
+        }
+    }
+    std::printf("[PASS] Frozen v2.0.0 Golden Wire Vectors (11 shapes across all host ISAs)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6328,6 +6460,7 @@ int main() {
     test_shard_ec_solver_v2();
     test_portable_radix4_and_pmull_p8_algebra();
     test_philch32_l2_staging();
+    test_frozen_golden_wire_vectors();
 
     std::printf("ALL CHEETAH TESTS PASSED (%d checks)!\n", g_checks.load());
     return 0;

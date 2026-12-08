@@ -1,0 +1,9 @@
+[package]
+name = "cheetah-rs-example"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Self-contained Rust FFI example for Cheetah-RS (zero external crate dependencies)"
+
+# All dependencies are strictly zero-crate stdlib; build.rs links libcheetah via CMake.
+[dependencies]

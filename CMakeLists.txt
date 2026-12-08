@@ -525,4 +525,37 @@ if(CHEETAH_INSTALL)
         ${CMAKE_CURRENT_BINARY_DIR}/cheetahConfigVersion.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah
     )
+
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set(CHEETAH_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+        set(CHEETAH_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        file(RELATIVE_PATH _cheetah_pc_rel_prefix
+            "/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+            "/")
+        string(REGEX REPLACE "/$" "" _cheetah_pc_rel_prefix "${_cheetah_pc_rel_prefix}")
+        set(CHEETAH_PC_PREFIX "\${pcfiledir}/${_cheetah_pc_rel_prefix}")
+        set(CHEETAH_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(CHEETAH_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+    else()
+        set(CHEETAH_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+    endif()
+    if(APPLE)
+        set(CHEETAH_PC_LIBS_PRIVATE "-lc++ -lpthread")
+    elseif(UNIX)
+        set(CHEETAH_PC_LIBS_PRIVATE "-lstdc++ -lpthread -lm")
+    else()
+        set(CHEETAH_PC_LIBS_PRIVATE "")
+    endif()
+    configure_file(
+        cmake/cheetah.pc.in
+        ${CMAKE_CURRENT_BINARY_DIR}/cheetah.pc
+        @ONLY
+    )
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/cheetah.pc
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+    )
 endif()

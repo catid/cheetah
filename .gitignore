@@ -24,8 +24,14 @@ cmake-build-*/
 *~
 .DS_Store
 
-# Python caches
+# Python caches and packaging
 __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+dist/
+*.egg-info/
+.eggs/
+wheelhouse/
+examples/rust/target/
+examples/rust/Cargo.lock

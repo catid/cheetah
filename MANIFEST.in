@@ -1,0 +1,13 @@
+include CMakeLists.txt
+include License.md
+include README.md
+include pyproject.toml
+include setup.py
+recursive-include cmake *
+recursive-include include *.h *.hpp
+recursive-include src *.h *.hpp *.c *.cpp
+recursive-include python/cheetah_rs *.py *.pyi *.c py.typed
+recursive-include python/tests *.py
+include tests/wire_vectors.json
+include examples/python/file_protect.py
+global-exclude *.o *.a *.so *.dylib *.dll *.pyc __pycache__
