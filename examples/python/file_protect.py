@@ -58,16 +58,12 @@ def _read_regular_file(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int, force: bool = False) -> None:
+def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int) -> None:
     if k < 1 or r < 0 or k + r > cheetah.MAX_SHARDS:
         raise ValueError(f"invalid counts k={k}, r={r} (require k >= 1, r >= 0, k + r <= {cheetah.MAX_SHARDS})")
-    if shard_dir.is_symlink():
-        raise ValueError(f"refusing to write into symlink directory: {shard_dir}")
-    if shard_dir.exists() and not shard_dir.is_dir():
-        raise ValueError(f"destination exists and is not a directory: {shard_dir}")
-    if shard_dir.exists() and any(shard_dir.iterdir()) and not force:
+    if shard_dir.is_symlink() or shard_dir.exists():
         raise ValueError(
-            f"destination directory {shard_dir} is not empty (pass --force to overwrite)"
+            f"destination path {shard_dir} already exists (provide a new directory path for each stripe)"
         )
 
     payload = _read_regular_file(input_file)
@@ -78,9 +74,8 @@ def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int, force: bool = 
     parity_shards = codec.encode(data_shards)
 
     shard_dir.parent.mkdir(parents=True, exist_ok=True)
-    # Stage the entire stripe generation in a sibling directory, then publish in one switch.
+    # Stage the entire stripe generation in a sibling directory, then publish in one atomic rename.
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{shard_dir.name}.stage.", dir=str(shard_dir.parent)))
-    backup_dir: Optional[Path] = None
     try:
         for i, shard in enumerate(data_shards):
             _atomic_write_bytes(_shard_path(stage_dir, "data", i), shard)
@@ -100,34 +95,17 @@ def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int, force: bool = 
             (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
         )
 
-        if not shard_dir.exists():
-            try:
-                os.rename(stage_dir, shard_dir)
-            except OSError as exc:
-                raise ValueError(
-                    f"destination directory {shard_dir} was created concurrently"
-                ) from exc
-        else:
-            if not force and any(shard_dir.iterdir()):
-                raise ValueError(
-                    f"destination directory {shard_dir} is not empty (pass --force to overwrite)"
-                )
-            backup_dir = Path(
-                tempfile.mkdtemp(prefix=f".{shard_dir.name}.old.", dir=str(shard_dir.parent))
-            )
-            backup_dir.rmdir()
-            os.rename(shard_dir, backup_dir)
-            try:
-                os.rename(stage_dir, shard_dir)
-            except BaseException:
-                os.rename(backup_dir, shard_dir)
-                raise
-            shutil.rmtree(backup_dir, ignore_errors=True)
-            backup_dir = None
+        # Single atomic publish: never overwrites or deletes an existing destination directory.
+        if shard_dir.is_symlink() or shard_dir.exists():
+            raise ValueError(f"destination path {shard_dir} already exists")
+        try:
+            os.rename(stage_dir, shard_dir)
+        except OSError as exc:
+            raise ValueError(
+                f"destination path {shard_dir} already exists or could not be published atomically"
+            ) from exc
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
-        if backup_dir is not None and backup_dir.exists() and not shard_dir.exists():
-            os.rename(backup_dir, shard_dir)
         raise
 
     print(
@@ -295,12 +273,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("demo", help="Run self-contained end-to-end demo (default)")
 
-    p_enc = sub.add_parser("encode", help="Encode a file into k data + r parity shards")
+    p_enc = sub.add_parser("encode", help="Encode a file into a new k data + r parity shard directory")
     p_enc.add_argument("input_file", type=Path)
     p_enc.add_argument("shard_dir", type=Path)
     p_enc.add_argument("-k", type=int, default=16)
     p_enc.add_argument("-r", type=int, default=4)
-    p_enc.add_argument("--force", action="store_true", help="Allow writing into a non-empty shard directory")
 
     p_ver = sub.add_parser("verify", help="Verify shard integrity or locate corrupted shards")
     p_ver.add_argument("shard_dir", type=Path)
@@ -314,7 +291,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_demo()
         return 0
     if args.cmd == "encode":
-        cmd_encode(args.input_file, args.shard_dir, args.k, args.r, force=args.force)
+        cmd_encode(args.input_file, args.shard_dir, args.k, args.r)
         return 0
     if args.cmd == "verify":
         return cmd_verify(args.shard_dir)

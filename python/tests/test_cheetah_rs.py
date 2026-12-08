@@ -581,11 +581,12 @@ def test_python_example_app_end_to_end(tmp_path):
     assert out_file.read_bytes() == payload
     assert mod.main(["verify", str(shard_dir)]) == 0
 
-    # Refusing non-empty destination without --force, atomic swap with --force
+    # Refusing existing destination directory (never overwrites or deletes existing files)
     with pytest.raises(ValueError):
         mod.main(["encode", str(src_file), str(shard_dir), "-k", "10", "-r", "4"])
-    assert mod.main(["encode", str(src_file), str(shard_dir), "-k", "8", "-r", "2", "--force"]) == 0
-    assert mod.main(["verify", str(shard_dir)]) == 0
+    shard_dir2 = tmp_path / "shards_v2"
+    assert mod.main(["encode", str(src_file), str(shard_dir2), "-k", "8", "-r", "2"]) == 0
+    assert mod.main(["verify", str(shard_dir2)]) == 0
 
 
 def test_frozen_golden_wire_vectors():

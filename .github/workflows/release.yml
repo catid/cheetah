@@ -170,7 +170,7 @@ jobs:
           FORBIDDEN_AVX512_EXT = re.compile(
               r"^(?:vperm[ti]2b|vpermb|vpmultishiftqb|vpshufbitqmb|vpcompress[bw]|vpexpand[bw]|"
               r"vpshld|vpshrd|vpdp(?:busd|wssd|bsud|buud|bssd)s?|vdpbf16ps|vcvtne|vpmadd52|"
-              r"vp2intersect|vpopcnt[bwdq]|vpclmulqdq|vaes)"
+              r"vp2intersect|vpopcnt[bwdq]|vpclmul|vaes)"
           )
           bad_base_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE3}|{SSSE3}|{SSE4}|{BMI_POPCNT})$")
           evex_re = re.compile(r"%zmm|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b")
