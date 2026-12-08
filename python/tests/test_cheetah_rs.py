@@ -581,9 +581,21 @@ def test_python_example_app_end_to_end(tmp_path):
     assert out_file.read_bytes() == payload
     assert mod.main(["verify", str(shard_dir)]) == 0
 
-    # Refusing existing destination directory (never overwrites or deletes existing files)
+    # Refusing existing destination directory (including an empty directory via RENAME_NOREPLACE)
     with pytest.raises(ValueError):
         mod.main(["encode", str(src_file), str(shard_dir), "-k", "10", "-r", "4"])
+    empty_dir = tmp_path / "empty_existing"
+    empty_dir.mkdir()
+    with pytest.raises(FileExistsError):
+        stage_probe = tmp_path / "stage_probe"
+        stage_probe.mkdir()
+        try:
+            mod._atomic_rename_noreplace(stage_probe, empty_dir)
+        finally:
+            if stage_probe.exists():
+                stage_probe.rmdir()
+    with pytest.raises(ValueError):
+        mod.main(["encode", str(src_file), str(empty_dir), "-k", "10", "-r", "4"])
     shard_dir2 = tmp_path / "shards_v2"
     assert mod.main(["encode", str(src_file), str(shard_dir2), "-k", "8", "-r", "2"]) == 0
     assert mod.main(["verify", str(shard_dir2)]) == 0

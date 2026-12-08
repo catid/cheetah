@@ -14,6 +14,8 @@ zero-copy AlignedBuffer micro-demo), or use subcommands to protect real files:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import json
 import os
 import shutil
@@ -50,6 +52,43 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_rename_noreplace(src: Path, dst: Path) -> None:
+    """Atomically rename src -> dst without replacing any existing path (even an
+    empty directory). Fail-closed on POSIX if kernel exclusive rename is unavailable."""
+    if os.name == "nt":
+        # On Windows, os.rename (MoveFileW) always fails with FileExistsError if dst exists.
+        os.rename(src, dst)
+        return
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is None:
+            raise OSError(errno.ENOSYS, "renameat2(RENAME_NOREPLACE) is unavailable on this libc")
+        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        renameat2.restype = ctypes.c_int
+        AT_FDCWD = -100
+        RENAME_NOREPLACE = 1
+        rc = renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_NOREPLACE)
+        if rc == 0:
+            return
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        renamex_np = getattr(libc, "renamex_np", None)
+        if renamex_np is None:
+            raise OSError(errno.ENOSYS, "renamex_np(RENAME_EXCL) is unavailable on this libc")
+        renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        renamex_np.restype = ctypes.c_int
+        RENAME_EXCL = 0x00000004
+        rc = renamex_np(os.fsencode(src), os.fsencode(dst), RENAME_EXCL)
+        if rc == 0:
+            return
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+    raise OSError(errno.ENOSYS, f"exclusive atomic directory rename is unsupported on {sys.platform}")
 
 
 def _read_regular_file(path: Path) -> bytes:
@@ -95,11 +134,9 @@ def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int) -> None:
             (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
         )
 
-        # Single atomic publish: never overwrites or deletes an existing destination directory.
-        if shard_dir.is_symlink() or shard_dir.exists():
-            raise ValueError(f"destination path {shard_dir} already exists")
+        # Single kernel-atomic no-replace publish (refuses even a concurrently created empty dir).
         try:
-            os.rename(stage_dir, shard_dir)
+            _atomic_rename_noreplace(stage_dir, shard_dir)
         except OSError as exc:
             raise ValueError(
                 f"destination path {shard_dir} already exists or could not be published atomically"
