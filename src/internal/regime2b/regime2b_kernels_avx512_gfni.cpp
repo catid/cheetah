@@ -1813,18 +1813,21 @@ static CHEETAH_NOINLINE void sub_r2_fwd_512_impl(uint8_t* __restrict x,
                                                  size_t pf_bytes,
                                                  uint8_t unroll) noexcept {
     const __m512i vw = bcast_u8_512(w8);
+    const size_t pf_limit = (DoPrefetch && pf_bytes < bytes) ? (bytes - pf_bytes) : 0u;
     size_t pos = 0u;
     if (unroll >= 2u) {
         for (; pos + 256u <= bytes; pos += 256u) {
             if constexpr (DoPrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 128u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 128u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 192u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
+                if (pos + 192u < pf_limit) {
+                    _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(x + pos + 128u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(y + pos + 128u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(x + pos + 192u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
+                }
             }
             const __m512i y0 = loadu512(y + pos);
             const __m512i y1 = loadu512(y + pos + 64u);
@@ -1850,10 +1853,12 @@ static CHEETAH_NOINLINE void sub_r2_fwd_512_impl(uint8_t* __restrict x,
     }
     for (; pos + 128u <= bytes; pos += 128u) {
         if constexpr (DoPrefetch) {
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+            if (pos + 64u < pf_limit) {
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+            }
         }
         const __m512i y0 = loadu512(y + pos);
         const __m512i y1 = loadu512(y + pos + 64u);
@@ -1883,18 +1888,21 @@ static CHEETAH_NOINLINE void sub_r2_inv_512_impl(uint8_t* __restrict x,
                                                  size_t pf_bytes,
                                                  uint8_t unroll) noexcept {
     const __m512i vw = bcast_u8_512(w8);
+    const size_t pf_limit = (DoPrefetch && pf_bytes < bytes) ? (bytes - pf_bytes) : 0u;
     size_t pos = 0u;
     if (unroll >= 2u) {
         for (; pos + 256u <= bytes; pos += 256u) {
             if constexpr (DoPrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 128u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 128u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 192u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
+                if (pos + 192u < pf_limit) {
+                    _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(x + pos + 128u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(y + pos + 128u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(x + pos + 192u + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
+                }
             }
             const __m512i x0 = loadu512(x + pos);
             const __m512i x1 = loadu512(x + pos + 64u);
@@ -1916,10 +1924,12 @@ static CHEETAH_NOINLINE void sub_r2_inv_512_impl(uint8_t* __restrict x,
     }
     for (; pos + 128u <= bytes; pos += 128u) {
         if constexpr (DoPrefetch) {
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+            if (pos + 64u < pf_limit) {
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+            }
         }
         const __m512i x0 = loadu512(x + pos);
         const __m512i x1 = loadu512(x + pos + 64u);
@@ -3774,17 +3784,20 @@ static CHEETAH_NOINLINE void tower_r2_fwd_general_512_u2(uint8_t* __restrict x,
     const __m512i vk0 = bcast_u8_512(tw.k0);
     const __m512i vk1 = bcast_u8_512(tw.k1);
     const __m512i vk2 = bcast_u8_512(tw.k2);
+    const size_t pf_limit = (DoPrefetch && pf_bytes < bytes) ? (bytes - pf_bytes) : 0u;
     size_t pos = 0u;
     for (; pos + 256u <= bytes; pos += 256u) {
         if constexpr (DoPrefetch) {
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 128u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 128u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 192u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
+            if (pos + 192u < pf_limit) {
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 128u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 128u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 192u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
+            }
         }
         const __m512i x0 = loadu512(x + pos);
         const __m512i x1 = loadu512(x + pos + 64u);
@@ -3816,10 +3829,12 @@ static CHEETAH_NOINLINE void tower_r2_fwd_general_512_u2(uint8_t* __restrict x,
     }
     for (; pos + 128u <= bytes; pos += 128u) {
         if constexpr (DoPrefetch) {
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+            if (pos + 64u < pf_limit) {
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+            }
         }
         const __m512i x0 = loadu512(x + pos);
         const __m512i x1 = loadu512(x + pos + 64u);
@@ -3855,17 +3870,20 @@ static CHEETAH_NOINLINE void tower_r2_inv_general_512_u2(uint8_t* __restrict x,
     const __m512i vk0 = bcast_u8_512(tw.k0);
     const __m512i vk1 = bcast_u8_512(tw.k1);
     const __m512i vk2 = bcast_u8_512(tw.k2);
+    const size_t pf_limit = (DoPrefetch && pf_bytes < bytes) ? (bytes - pf_bytes) : 0u;
     size_t pos = 0u;
     for (; pos + 256u <= bytes; pos += 256u) {
         if constexpr (DoPrefetch) {
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 128u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 128u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 192u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
+            if (pos + 192u < pf_limit) {
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 128u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 128u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 192u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
+            }
         }
         const __m512i x0 = loadu512(x + pos);
         const __m512i x1 = loadu512(x + pos + 64u);
@@ -3898,10 +3916,12 @@ static CHEETAH_NOINLINE void tower_r2_inv_general_512_u2(uint8_t* __restrict x,
     }
     for (; pos + 128u <= bytes; pos += 128u) {
         if constexpr (DoPrefetch) {
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+            if (pos + 64u < pf_limit) {
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
+            }
         }
         const __m512i x0 = loadu512(x + pos);
         const __m512i x1 = loadu512(x + pos + 64u);

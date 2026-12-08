@@ -136,18 +136,21 @@ CHEETAH_NOINLINE void gf256_r2_fwd_gen_t(uint8_t* __restrict px,
                                          size_t bytes,
                                          size_t pf_bytes) noexcept {
     const __m512i vw = zmm_broadcast_u8(tw);
+    const size_t pf_limit = (UsePrefetch && pf_bytes < bytes) ? (bytes - pf_bytes) : 0u;
     size_t pos = 0;
     if constexpr (Unroll == 4) {
         for (; pos + 256 <= bytes; pos += 256) {
             if constexpr (UsePrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 128 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 128 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 192 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 192 + pf_bytes), _MM_HINT_T0);
+                if (pos + 192 < pf_limit) {
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + 128 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + 128 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + 192 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + 192 + pf_bytes), _MM_HINT_T0);
+                }
             }
             const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
             const __m512i y0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos));
@@ -173,10 +176,12 @@ CHEETAH_NOINLINE void gf256_r2_fwd_gen_t(uint8_t* __restrict px,
     } else if constexpr (Unroll == 2) {
         for (; pos + 128 <= bytes; pos += 128) {
             if constexpr (UsePrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
+                if (pos + 64 < pf_limit) {
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
+                }
             }
             const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
             const __m512i y0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos));
@@ -192,8 +197,10 @@ CHEETAH_NOINLINE void gf256_r2_fwd_gen_t(uint8_t* __restrict px,
     }
     for (; pos + 64 <= bytes; pos += 64) {
         if constexpr (UsePrefetch) {
-            _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
+            if (pos < pf_limit) {
+                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
+            }
         }
         const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
         const __m512i y0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos));
@@ -218,18 +225,21 @@ CHEETAH_NOINLINE void gf256_r2_inv_gen_t(uint8_t* __restrict px,
                                          size_t bytes,
                                          size_t pf_bytes) noexcept {
     const __m512i vw = zmm_broadcast_u8(tw);
+    const size_t pf_limit = (UsePrefetch && pf_bytes < bytes) ? (bytes - pf_bytes) : 0u;
     size_t pos = 0;
     if constexpr (Unroll == 4) {
         for (; pos + 256 <= bytes; pos += 256) {
             if constexpr (UsePrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 128 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 128 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 192 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 192 + pf_bytes), _MM_HINT_T0);
+                if (pos + 192 < pf_limit) {
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + 128 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + 128 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + 192 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + 192 + pf_bytes), _MM_HINT_T0);
+                }
             }
             const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
             const __m512i y0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos));
@@ -259,10 +269,12 @@ CHEETAH_NOINLINE void gf256_r2_inv_gen_t(uint8_t* __restrict px,
     } else if constexpr (Unroll == 2) {
         for (; pos + 128 <= bytes; pos += 128) {
             if constexpr (UsePrefetch) {
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
+                if (pos + 64 < pf_limit) {
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(px + pos + 64 + pf_bytes), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(py + pos + 64 + pf_bytes), _MM_HINT_T0);
+                }
             }
             const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
             const __m512i y0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos));
@@ -280,8 +292,10 @@ CHEETAH_NOINLINE void gf256_r2_inv_gen_t(uint8_t* __restrict px,
     }
     for (; pos + 64 <= bytes; pos += 64) {
         if constexpr (UsePrefetch) {
-            _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
+            if (pos < pf_limit) {
+                _mm_prefetch(reinterpret_cast<const char*>(px + pos + pf_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(py + pos + pf_bytes), _MM_HINT_T0);
+            }
         }
         const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
         const __m512i y0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos));

@@ -57,7 +57,7 @@ function(_cheetah_wrap_x86_flags out_var)
     set(_wrapped "")
     foreach(_flag IN LISTS ARGN)
         if(CHEETAH_MACOS_UNIVERSAL)
-            list(APPEND _wrapped "-Xarch_x86_64" "${_flag}")
+            list(APPEND _wrapped "SHELL:-Xarch_x86_64 ${_flag}")
         else()
             list(APPEND _wrapped "${_flag}")
         endif()
@@ -220,8 +220,15 @@ if(CHEETAH_ARCH_X86_64)
         )
 
         # Isolated 512-bit AVX-512F/BW/VL + GFNI leaf TUs (32 ZMMs, VPTERNLOGD, 64B NT stores).
-        check_cxx_compiler_flag("-mavx512f -mavx512bw -mavx512vl -mgfni" _cheetah_has_avx512_gfni_flags)
-        if(_cheetah_has_avx512_gfni_flags OR CHEETAH_MACOS_UNIVERSAL)
+        if(CHEETAH_MACOS_UNIVERSAL)
+            check_cxx_compiler_flag(
+                "-Xarch_x86_64 -mavx512f -Xarch_x86_64 -mavx512bw -Xarch_x86_64 -mavx512vl -Xarch_x86_64 -mgfni"
+                _cheetah_has_avx512_gfni_flags
+            )
+        else()
+            check_cxx_compiler_flag("-mavx512f -mavx512bw -mavx512vl -mgfni" _cheetah_has_avx512_gfni_flags)
+        endif()
+        if(_cheetah_has_avx512_gfni_flags)
             list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
             set(CHEETAH_AVX512_BASELINE_WRAPPERS
                 src/internal/regime0/regime0_direct_avx512.cpp
@@ -243,6 +250,10 @@ if(CHEETAH_ARCH_X86_64)
                 -mbmi
                 -mbmi2
                 -mpopcnt
+                -mno-avx512dq
+                -mno-avx512cd
+                -mno-avx512vbmi
+                -mno-avx512vbmi2
             )
             if(CHEETAH_TUNE_FLAG)
                 list(APPEND _cheetah_avx512_gfni_raw "${CHEETAH_TUNE_FLAG}")
@@ -542,13 +553,28 @@ if(CHEETAH_INSTALL)
     else()
         set(CHEETAH_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
     endif()
-    if(APPLE)
-        set(CHEETAH_PC_LIBS_PRIVATE "-lc++ -lpthread")
-    elseif(UNIX)
-        set(CHEETAH_PC_LIBS_PRIVATE "-lstdc++ -lpthread -lm")
-    else()
-        set(CHEETAH_PC_LIBS_PRIVATE "")
+    set(_cheetah_pc_private_list "")
+    if(NOT MSVC)
+        foreach(_imp_lib IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+            if(_imp_lib MATCHES "^(stdc\\+\\+|c\\+\\+|c\\+\\+abi|supc\\+\\+|m|pthread|atomic)$")
+                list(APPEND _cheetah_pc_private_list "-l${_imp_lib}")
+            endif()
+        endforeach()
+        if(CMAKE_THREAD_LIBS_INIT)
+            list(APPEND _cheetah_pc_private_list "${CMAKE_THREAD_LIBS_INIT}")
+        elseif(UNIX OR MINGW)
+            list(APPEND _cheetah_pc_private_list "-lpthread")
+        endif()
+        if(NOT _cheetah_pc_private_list)
+            if(APPLE)
+                list(APPEND _cheetah_pc_private_list "-lc++" "-lpthread")
+            elseif(UNIX OR MINGW)
+                list(APPEND _cheetah_pc_private_list "-lstdc++" "-lpthread" "-lm")
+            endif()
+        endif()
+        list(REMOVE_DUPLICATES _cheetah_pc_private_list)
     endif()
+    string(JOIN " " CHEETAH_PC_LIBS_PRIVATE ${_cheetah_pc_private_list})
     configure_file(
         cmake/cheetah.pc.in
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah.pc

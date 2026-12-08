@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import List, Optional
@@ -31,8 +32,45 @@ def _shard_path(shard_dir: Path, prefix: str, index: int) -> Path:
     return shard_dir / f"{prefix}_{index:06d}.bin"
 
 
-def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int) -> None:
-    payload = input_file.read_bytes()
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    if dest.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+        os.replace(tmp_path, dest)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_regular_file(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"expected regular non-symlink file: {path}")
+    return path.read_bytes()
+
+
+def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int, force: bool = False) -> None:
+    if k < 1 or r < 0 or k + r > cheetah.MAX_SHARDS:
+        raise ValueError(f"invalid counts k={k}, r={r} (require k >= 1, r >= 0, k + r <= {cheetah.MAX_SHARDS})")
+    if shard_dir.is_symlink():
+        raise ValueError(f"refusing to write into symlink directory: {shard_dir}")
+    if shard_dir.exists():
+        if not shard_dir.is_dir():
+            raise ValueError(f"destination exists and is not a directory: {shard_dir}")
+        if any(shard_dir.iterdir()) and not force:
+            raise ValueError(
+                f"destination directory {shard_dir} is not empty (pass --force to overwrite)"
+            )
+
+    payload = _read_regular_file(input_file)
     data_shards, orig_len = cheetah.split_bytes(payload, k=k)
     shard_bytes = len(data_shards[0])
 
@@ -41,9 +79,9 @@ def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int) -> None:
 
     shard_dir.mkdir(parents=True, exist_ok=True)
     for i, shard in enumerate(data_shards):
-        _shard_path(shard_dir, "data", i).write_bytes(shard)
+        _atomic_write_bytes(_shard_path(shard_dir, "data", i), shard)
     for j, shard in enumerate(parity_shards):
-        _shard_path(shard_dir, "parity", j).write_bytes(shard)
+        _atomic_write_bytes(_shard_path(shard_dir, "parity", j), shard)
 
     manifest = {
         "k": k,
@@ -53,7 +91,10 @@ def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int) -> None:
         "engine": codec.engine.name,
         "engine_detail": codec.engine_detail,
     }
-    (shard_dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_bytes(
+        shard_dir / MANIFEST_NAME,
+        (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+    )
     print(
         f"Encoded {orig_len:,} bytes -> {k} data + {r} parity shards "
         f"({shard_bytes:,} B each) using {codec.engine_detail} [{codec.isa.name}]"
@@ -61,22 +102,35 @@ def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int) -> None:
 
 
 def _load_shards(shard_dir: Path):
-    manifest = json.loads((shard_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
+    if shard_dir.is_symlink() or not shard_dir.is_dir():
+        raise ValueError(f"invalid shard directory: {shard_dir}")
+    manifest_path = shard_dir / MANIFEST_NAME
+    manifest = json.loads(_read_regular_file(manifest_path).decode("utf-8"))
     k = int(manifest["k"])
     r = int(manifest["r"])
     shard_bytes = int(manifest["shard_bytes"])
     orig_len = int(manifest["original_length"])
 
-    data_shards: List[Optional[bytes]] = []
-    for i in range(k):
-        p = _shard_path(shard_dir, "data", i)
-        data_shards.append(p.read_bytes() if p.is_file() else None)
+    if k < 1 or r < 0 or k + r > cheetah.MAX_SHARDS:
+        raise ValueError(f"manifest has invalid counts: k={k}, r={r}")
+    if shard_bytes <= 0 or (shard_bytes % cheetah.GRANULARITY) != 0:
+        raise ValueError(f"manifest has invalid shard_bytes: {shard_bytes}")
+    if orig_len < 0 or orig_len > k * shard_bytes:
+        raise ValueError(f"manifest has invalid original_length: {orig_len} (max {k * shard_bytes})")
 
-    parity_shards: List[Optional[bytes]] = []
-    for j in range(r):
-        p = _shard_path(shard_dir, "parity", j)
-        parity_shards.append(p.read_bytes() if p.is_file() else None)
+    def _read_shard(path: Path) -> Optional[bytes]:
+        if not path.exists() and not path.is_symlink():
+            return None
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"refusing non-regular or symlink shard path: {path}")
+        raw = path.read_bytes()
+        if len(raw) != shard_bytes:
+            # Treat truncated/size-corrupted shard as erased so MDS recovery can heal it.
+            return None
+        return raw
 
+    data_shards: List[Optional[bytes]] = [_read_shard(_shard_path(shard_dir, "data", i)) for i in range(k)]
+    parity_shards: List[Optional[bytes]] = [_read_shard(_shard_path(shard_dir, "parity", j)) for j in range(r)]
     return k, r, shard_bytes, orig_len, data_shards, parity_shards
 
 
@@ -108,15 +162,16 @@ def cmd_heal(shard_dir: Path, output_file: Path) -> None:
     repaired_data, repaired_parity, rep = codec.correct(
         data_shards, parity_shards, correct_parity=True
     )
+    # Validate reconstructed payload length before mutating any on-disk shard or output file.
+    restored = cheetah.join_bytes(repaired_data, orig_len)
     for i, shard in enumerate(repaired_data):
         if data_shards[i] is None or i in rep.error_indices:
-            _shard_path(shard_dir, "data", i).write_bytes(shard)
+            _atomic_write_bytes(_shard_path(shard_dir, "data", i), shard)
     for j, shard in enumerate(repaired_parity):
         if shard is not None and (parity_shards[j] is None or (k + j) in rep.error_indices):
-            _shard_path(shard_dir, "parity", j).write_bytes(shard)
+            _atomic_write_bytes(_shard_path(shard_dir, "parity", j), shard)
 
-    restored = cheetah.join_bytes(repaired_data, orig_len)
-    output_file.write_bytes(restored)
+    _atomic_write_bytes(output_file, restored)
     print(
         f"Healed {rep.num_erasures} erasure(s) + {rep.num_errors} silent error(s) "
         f"{list(rep.error_indices)} -> wrote {len(restored):,} bytes to {output_file}"
@@ -202,6 +257,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_enc.add_argument("shard_dir", type=Path)
     p_enc.add_argument("-k", type=int, default=16)
     p_enc.add_argument("-r", type=int, default=4)
+    p_enc.add_argument("--force", action="store_true", help="Allow writing into a non-empty shard directory")
 
     p_ver = sub.add_parser("verify", help="Verify shard integrity or locate corrupted shards")
     p_ver.add_argument("shard_dir", type=Path)
@@ -215,7 +271,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_demo()
         return 0
     if args.cmd == "encode":
-        cmd_encode(args.input_file, args.shard_dir, args.k, args.r)
+        cmd_encode(args.input_file, args.shard_dir, args.k, args.r, force=args.force)
         return 0
     if args.cmd == "verify":
         return cmd_verify(args.shard_dir)

@@ -26,8 +26,10 @@ Please include:
 - **Not a cryptographic MAC:** Reed-Solomon parity detects and corrects random or
   accidental bit/shard corruptions up to the MDS bound (`2*e + s <= R`), not
   adversarial forgery by an attacker who can rewrite both data and parity. Pair
-  Cheetah-RS with an authenticated digest (e.g., SHA-256 / BLAKE3 / AEAD) when
-  threat models include malicious tampering.
+  Cheetah-RS with a cryptographic MAC or authenticated encryption (e.g.,
+  HMAC-SHA256, keyed BLAKE3, AEAD such as AES-GCM or ChaCha20-Poly1305, or a
+  hash stored in a separately signed/trusted manifest) when threat models
+  include malicious tampering.
 - **Buffer contract:** C/C++ callers must supply 64-byte aligned, mutually
   non-overlapping writable shard and workspace buffers (`buffer_bytes` a
   multiple of 64, `<= SIZE_MAX / 4`). The Python package enforces alignment

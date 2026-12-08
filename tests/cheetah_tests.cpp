@@ -6415,9 +6415,7 @@ void test_frozen_golden_wire_vectors() {
             }
             data_ptrs[i] = p;
         }
-        const std::vector<CheetahCpuIsa> check_isas =
-            (v.k <= 1000u) ? avail : std::vector<CheetahCpuIsa>{avail.front(), CHEETAH_ISA_SCALAR};
-        for (CheetahCpuIsa isa : check_isas) {
+        for (CheetahCpuIsa isa : avail) {
             CheetahOptions opts = cheetah_options_default();
             opts.engine = v.eng;
             opts.cpu_isa = isa;

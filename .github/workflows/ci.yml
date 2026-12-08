@@ -138,12 +138,17 @@ jobs:
               r"pmaddubsw|pmulhrsw|psign[bwd]|pabs[bwd]"
           )
           SSE4 = (
-              r"pblendvb|pblendw|blendp[sd]|blendvp[sd]|ptest|pcmpeqq|pcmpgtq|packusdw|"
+              r"movntdqa|pblendvb|pblendw|blendp[sd]|blendvp[sd]|ptest|pcmpeqq|pcmpgtq|packusdw|"
               r"pmov[sz]x(?:bw|bd|bq|wd|wq|dq)|pextr[bdq]|pinsr[bdq]|"
               r"pmax(?:sb|sd|uw|ud)|pmin(?:sb|sd|uw|ud)|pmuldq|pmulld|phminposuw|mpsadbw|"
               r"dpp[sd]|round[ps][sd]|insertps|extractps|crc32[bwlq]?|pcmp[ei]str[im]"
           )
           GFNI = r"v?gf2p8(?:mulb|affineqb|affineinvqb)"
+          # AVX-512 subsets outside F+CD+DQ+BW+VL+GFNI (e.g. VBMI/VBMI2/VNNI/IFMA/BF16/VP2INTERSECT)
+          FORBIDDEN_AVX512_EXT = re.compile(
+              r"^(?:vperm[ti]2b|vpshufbitqmb|vpcompress[bw]|vpexpand[bw]|vpshld|vpshrd|"
+              r"vpdp(?:busd|wssd)s?|vcvtne|vpmadd52|vp2intersect|vpopcnt[bwdq])"
+          )
           bad_base_mnem = re.compile(rf"^(?:v[a-z0-9]+|{GFNI}|{SSE3}|{SSSE3}|{SSE4}|{BMI_POPCNT})$")
           evex_re = re.compile(r"%zmm|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b")
 
@@ -219,6 +224,17 @@ jobs:
                           continue
                       if bad_mnem.match(mnem) or (forbid_ymm and "%ymm" in code) or ("kernels_ssse3" in obj and mnem == "pextrw" and is_sse4_pextrw(raw)):
                           sys.exit(f"FAIL: Forbidden instruction in {obj}: {line}")
+
+              for obj in avx512_objs:
+                  dis = subprocess.check_output(["objdump", "-d", "--show-raw-insn", "--insn-width=16", obj], text=True)
+                  for line in dis.splitlines():
+                      m = INSN_RE.match(line)
+                      if not m:
+                          continue
+                      code = m.group(2).split("#")[0].split("<")[0].strip()
+                      mnem = parse_mnem(code)
+                      if mnem and FORBIDDEN_AVX512_EXT.match(mnem):
+                          sys.exit(f"FAIL: Unauthorized AVX-512 extension instruction in {obj}: {line}")
 
               if check_elFs:
                   allowed_syms = set()
@@ -297,21 +313,47 @@ jobs:
     name: Consumer Packaging (find_package + pkg-config)
     steps:
       - uses: actions/checkout@v4
-      - name: Install into prefix
+      - name: Install into prefix and relocate to verify relocatable packaging
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/cheetah-prefix -DCHEETAH_BUILD_TESTS=OFF -DCHEETAH_BUILD_EXAMPLES=OFF
           cmake --build build -j
           cmake --install build
-      - name: Verify pkg-config consumer
+          mv /tmp/cheetah-prefix /tmp/cheetah-relocated
+      - name: Verify pkg-config static C consumer (plan create + encode + verify)
         run: |
-          export PKG_CONFIG_PATH="/tmp/cheetah-prefix/lib/pkgconfig:/tmp/cheetah-prefix/lib/x86_64-linux-gnu/pkgconfig:/tmp/cheetah-prefix/lib64/pkgconfig"
+          export PKG_CONFIG_PATH="/tmp/cheetah-relocated/lib/pkgconfig:/tmp/cheetah-relocated/lib/x86_64-linux-gnu/pkgconfig:/tmp/cheetah-relocated/lib64/pkgconfig"
           pkg-config --modversion cheetah
           cat << 'EOF' > /tmp/pc_smoke.c
           #include "cheetah.h"
           #include <stdio.h>
+          #include <stdint.h>
+          #include <string.h>
           int main(void) {
               if (cheetah_init() != CHEETAH_SUCCESS) return 1;
-              printf("pkg-config smoke OK: ISA=%s\n", cheetah_isa_name(cheetah_detected_isa()));
+              CheetahPlan* plan = NULL;
+              if (cheetah_plan_create(8u, 4u, 64u, NULL, &plan) != CHEETAH_SUCCESS) return 2;
+              size_t wsb = cheetah_plan_workspace_bytes(plan, 64u);
+              void* ws = cheetah_alloc_aligned(wsb);
+              uint8_t* orig_slab = (uint8_t*)cheetah_alloc_aligned(8u * 64u);
+              uint8_t* par_slab = (uint8_t*)cheetah_alloc_aligned(4u * 64u);
+              const void* orig[8];
+              void* par[4];
+              const void* par_c[4];
+              for (uint32_t i = 0; i < 8u; ++i) {
+                  memset(orig_slab + i * 64u, (int)(i + 1u), 64u);
+                  orig[i] = orig_slab + i * 64u;
+              }
+              for (uint32_t r = 0; r < 4u; ++r) {
+                  par[r] = par_slab + r * 64u;
+                  par_c[r] = par[r];
+              }
+              if (cheetah_plan_encode(plan, 64u, orig, par, ws, wsb) != CHEETAH_SUCCESS) return 3;
+              if (cheetah_plan_verify(plan, 64u, orig, par_c, ws, wsb) != CHEETAH_SUCCESS) return 4;
+              cheetah_free_aligned(par_slab);
+              cheetah_free_aligned(orig_slab);
+              cheetah_free_aligned(ws);
+              cheetah_plan_destroy(plan);
+              printf("pkg-config static C smoke OK: ISA=%s\n", cheetah_isa_name(cheetah_detected_isa()));
               return 0;
           }
           EOF
@@ -332,11 +374,12 @@ jobs:
           #include <cstdio>
           int main() {
               if (cheetah::init() != CHEETAH_SUCCESS) return 1;
-              std::printf("CMake find_package smoke OK: ISA=%s\n", cheetah::isa_name(cheetah::detected_isa()));
+              cheetah::Codec codec(8, 4, 64);
+              std::printf("CMake find_package smoke OK: ISA=%s\n", cheetah::isa_name(codec.isa()));
               return 0;
           }
           EOF
-          cmake -S /tmp/cm_consumer -B /tmp/cm_consumer/build -DCMAKE_PREFIX_PATH=/tmp/cheetah-prefix
+          cmake -S /tmp/cm_consumer -B /tmp/cm_consumer/build -DCMAKE_PREFIX_PATH=/tmp/cheetah-relocated
           cmake --build /tmp/cm_consumer/build -j
           /tmp/cm_consumer/build/consumer
 
@@ -346,16 +389,31 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
-    name: Python Package & Example (${{ matrix.os }})
+    name: Python Package (sdist -> wheel + pytest) (${{ matrix.os }})
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install build & test tools
-        run: python -m pip install --upgrade pip setuptools wheel pytest numpy
-      - name: Build & install cheetah-rs
-        run: python -m pip install --no-build-isolation --verbose .
+        run: python -m pip install --upgrade pip build setuptools wheel cmake pytest numpy
+      - name: Build sdist and build wheel from sdist
+        env:
+          CHEETAH_PYTHON_STATIC_STDCPP: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: |
+          python -m build --sdist --outdir dist_sdist/
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir dist_whl/ dist_sdist/*.tar.gz
+          python -m pip install --force-reinstall dist_whl/*.whl
+      - name: Verify clean-process import & Linux static libstdc++ isolation
+        run: |
+          python -c "import cheetah_rs as c; print('Imported', c.__version__, c.detected_isa().name)"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            SO_PATH=$(python -c "import cheetah_rs._cheetah_rs as m; print(m.__file__)")
+            echo "Inspecting $SO_PATH"
+            readelf -d "$SO_PATH" | grep -q "libstdc++.so" && { echo "FAIL: dynamic libstdc++.so dependency found!"; exit 1; } || true
+            nm -u "$SO_PATH" | grep -E "_Znwm|_ZdlPv|__gxx_personality_v0" && { echo "FAIL: unresolved C++ runtime symbol!"; exit 1; } || true
+            nm -D --defined-only "$SO_PATH" | awk '$2 ~ /^[TW]$/ {print $3}' | grep -vx "PyInit__cheetah_rs" && { echo "FAIL: unexpected exported symbol!"; exit 1; } || true
+          fi
       - name: Run pytest suite (incl. golden wire vectors & example app)
         run: pytest -v python/tests
 

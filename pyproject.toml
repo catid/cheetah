@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=77", "wheel", "cmake>=3.20"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -63,6 +63,9 @@ include-package-data = true
 [tool.setuptools.package-data]
 cheetah_rs = ["py.typed", "*.pyi"]
 
+[tool.setuptools.exclude-package-data]
+cheetah_rs = ["*.c"]
+
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]
 
@@ -76,3 +79,6 @@ test-command = "pytest {project}/python/tests"
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 environment = { CHEETAH_PYTHON_STATIC_STDCPP = "1" }
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

@@ -226,7 +226,9 @@ class Codec:
 
     A single ``Codec`` instance can safely be shared across concurrent Python
     threads (all C operations release the GIL; pass per-call ``workspace``
-    ``AlignedBuffer`` objects for zero heap allocations on hot loops).
+    ``AlignedBuffer`` objects to avoid native Cheetah scratch allocations on
+    hot loops — small CPython wrapper pointer/view arrays are still staged
+    per call).
     """
 
     __slots__ = ("_plan",)

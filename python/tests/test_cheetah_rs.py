@@ -290,14 +290,16 @@ def test_shard_ec_locate_and_correct_bytes_and_inplace():
         assert [bytes(b) for b in too_many] == snapshot
 
 
-def test_zero_copy_into_aligned_and_unaligned_and_numpy_and_mmap():
+def test_zero_copy_into_aligned_and_unaligned_and_mmap():
     k, r, sb = 12, 4, 4096
     codec = cheetah.Codec(k, r, sb)
     ws = codec.alloc_workspace(sb, for_correct=True)
 
-    # 1. AlignedBuffer zero-copy encode_into / decode_into
+    # 1. AlignedBuffer zero-copy encode_into / decode_into + repr()
     ab_data = [cheetah.AlignedBuffer.from_bytes(b) for b in _make_shards(k, sb, seed=99)]
     ab_par = cheetah.alloc_shards(r, sb)
+    assert "AlignedBuffer(size=4096" in repr(ab_data[0])
+    assert "AlignedBuffer(size=0" in repr(cheetah.AlignedBuffer(0))
     codec.encode_into(ab_data, ab_par, workspace=ws)
     assert codec.verify(ab_data, ab_par, workspace=ws) is True
 
@@ -315,14 +317,7 @@ def test_zero_copy_into_aligned_and_unaligned_and_numpy_and_mmap():
     codec.encode_into(ba_data, ba_par)
     assert [bytes(p) for p in ba_par] == [p.tobytes() for p in ab_par]
 
-    # 3. NumPy zero-copy interop (if numpy is installed)
-    np = pytest.importorskip("numpy")
-    np_views = [np.frombuffer(b, dtype=np.uint8) for b in ab_data]
-    np_out = [np.frombuffer(b, dtype=np.uint8) for b in cheetah.alloc_shards(r, sb)]
-    codec.encode_into(np_views, np_out, workspace=ws)
-    assert all(np.array_equal(np_out[j], np.frombuffer(ab_par[j], dtype=np.uint8)) for j in range(r))
-
-    # 4. mmap page-aligned (4096B -> 64B aligned) zero-copy interop
+    # 3. mmap page-aligned (4096B -> 64B aligned) zero-copy interop (runs even without NumPy)
     with tempfile.TemporaryFile() as f:
         f.write(b"".join(b.tobytes() for b in ab_data))
         f.flush()
@@ -331,6 +326,77 @@ def test_zero_copy_into_aligned_and_unaligned_and_numpy_and_mmap():
             assert codec.encode(mm_views) == [p.tobytes() for p in ab_par]
             for v in mm_views:
                 v.release()
+
+
+def test_numpy_zero_copy_interop():
+    np = pytest.importorskip("numpy")
+    k, r, sb = 12, 4, 4096
+    codec = cheetah.Codec(k, r, sb)
+    ws = codec.alloc_workspace(sb)
+    ab_data = [cheetah.AlignedBuffer.from_bytes(b) for b in _make_shards(k, sb, seed=99)]
+    ab_par = cheetah.alloc_shards(r, sb)
+    codec.encode_into(ab_data, ab_par, workspace=ws)
+    np_views = [np.frombuffer(b, dtype=np.uint8) for b in ab_data]
+    np_out = [np.frombuffer(b, dtype=np.uint8) for b in cheetah.alloc_shards(r, sb)]
+    codec.encode_into(np_views, np_out, workspace=ws)
+    assert all(np.array_equal(np_out[j], np.frombuffer(ab_par[j], dtype=np.uint8)) for j in range(r))
+
+
+def test_security_and_abi_regressions():
+    import sys
+
+    # 1. Oversized and negative integer wraparound must never silently wrap
+    with pytest.raises(cheetah.InvalidArgumentError):
+        cheetah.Codec((1 << 64) + 4, 2, 64)
+    with pytest.raises(cheetah.InvalidArgumentError):
+        cheetah.Codec(-(1 << 64) + 4, 2, 64)
+    with pytest.raises(cheetah.InvalidArgumentError):
+        cheetah.Codec(4, (1 << 64) + 2, 64)
+    with pytest.raises(cheetah.InvalidArgumentError):
+        cheetah.Codec(4, 2, 64, num_threads=(1 << 64) + 1)
+    with pytest.raises(cheetah.InvalidArgumentError):
+        cheetah.Codec(4, 2, 64, num_threads=-1)
+
+    codec = cheetah.Codec(4, 2, 64)
+    d = cheetah.alloc_shards(4, 64, fill=1)
+    p = cheetah.alloc_shards(2, 64)
+    codec.encode_into(d, p)
+    with pytest.raises(cheetah.InvalidArgumentError):
+        codec.correct_into(d, p, flags=1 << 32)
+    with pytest.raises(cheetah.InvalidArgumentError):
+        codec.correct_into(d, p, flags=-1)
+
+    # 2. Diagnostic helpers must not truncate 64-bit ints to 32-bit enums
+    assert cheetah.isa_name((1 << 32) + int(cheetah.CpuIsa.AVX2_GFNI)) == "UNKNOWN_ISA"
+    assert cheetah.engine_name((1 << 32) + int(cheetah.Engine.DIRECT)) == "UNKNOWN_ENGINE"
+    assert cheetah.result_string(1 << 32) == "CHEETAH_UNKNOWN_RESULT"
+
+    # 3. _Plan is immutable: cannot construct NULL-handle instance, and __init__ is a safe no-op
+    plan_cls = type(codec._plan)
+    with pytest.raises(TypeError):
+        plan_cls.__new__(plan_cls)
+    codec._plan.__init__(8, 4, 64)  # type: ignore[misc]
+    assert codec.k == 4 and codec.r == 2
+    assert codec.verify(d, p) is True
+
+    # 4. Reentrant __buffer__ mutating caller's list mid-acquisition must not UAF (Python 3.12+)
+    if sys.version_info >= (3, 12):
+        shards: List[object] = []
+
+        class MutatingExporter:
+            def __init__(self, payload: bytes) -> None:
+                self._buf = payload
+
+            def __buffer__(self, flags: int) -> memoryview:
+                shards.clear()
+                return memoryview(self._buf)
+
+        raw = _make_shards(4, 64, seed=55)
+        shards.extend([MutatingExporter(raw[0]), raw[1], raw[2], raw[3]])
+        out = cheetah.alloc_shards(2, 64)
+        codec.encode_into(shards, out)  # type: ignore[arg-type]
+        assert shards == []
+        assert [b.tobytes() for b in out] == codec.encode(raw)
 
 
 def test_r_zero_and_edge_cases():
@@ -542,9 +608,8 @@ def test_frozen_golden_wire_vectors():
                 for i in range(k)
             ]
 
-        # Verify on fastest host ISA + SCALAR (and all host ISAs for N <= 1000)
-        check_isas = isas if k <= 1000 else (isas[0], cheetah.CpuIsa.SCALAR)
-        for isa in check_isas:
+        # Verify across all host-supported ISAs for every frozen golden vector
+        for isa in isas:
             codec = cheetah.Codec(k, r, sb, engine=v["engine"], cpu_isa=isa)
             assert cheetah.engine_name(codec.engine) == v["resolved_engine"]
             par = codec.encode(data)
@@ -557,5 +622,3 @@ def test_frozen_golden_wire_vectors():
             if "parity_hex" in v:
                 assert joined.hex() == v["parity_hex"]
             assert codec.verify(data, par) is True
-
-

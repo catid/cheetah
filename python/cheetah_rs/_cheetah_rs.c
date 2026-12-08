@@ -24,37 +24,53 @@
 #include "cheetah.h"
 
 /* ============================================================================
-   Module Exception Hierarchy
+   Module Exception Hierarchy (PEP 3121 Module-Owned State)
    ============================================================================ */
 
-static PyObject* g_exc_cheetah = NULL;
-static PyObject* g_exc_need_more_data = NULL;
-static PyObject* g_exc_data_corrupted = NULL;
-static PyObject* g_exc_uncorrectable = NULL;
-static PyObject* g_exc_unsupported = NULL;
-static PyObject* g_exc_invalid_arg = NULL;
+typedef struct {
+    PyObject* exc_cheetah;
+    PyObject* exc_need_more_data;
+    PyObject* exc_data_corrupted;
+    PyObject* exc_uncorrectable;
+    PyObject* exc_unsupported;
+    PyObject* exc_invalid_arg;
+} CheetahModState;
+
+static struct PyModuleDef cheetah_module;
+
+static CheetahModState* get_mod_state(void) {
+    PyObject* mod = PyState_FindModule(&cheetah_module);
+    if (mod == NULL) {
+        return NULL;
+    }
+    return (CheetahModState*)PyModule_GetState(mod);
+}
 
 static PyObject* exc_type_for_result(CheetahResult rc) {
+    CheetahModState* st = get_mod_state();
+    if (st == NULL) {
+        return PyExc_RuntimeError;
+    }
     switch (rc) {
         case CHEETAH_NEED_MORE_DATA:
-            return g_exc_need_more_data;
+            return st->exc_need_more_data ? st->exc_need_more_data : PyExc_RuntimeError;
         case CHEETAH_DATA_CORRUPTED:
-            return g_exc_data_corrupted;
+            return st->exc_data_corrupted ? st->exc_data_corrupted : PyExc_RuntimeError;
         case CHEETAH_UNCORRECTABLE:
-            return g_exc_uncorrectable;
+            return st->exc_uncorrectable ? st->exc_uncorrectable : PyExc_RuntimeError;
         case CHEETAH_UNSUPPORTED:
         case CHEETAH_PLATFORM_UNSUPPORTED:
-            return g_exc_unsupported;
+            return st->exc_unsupported ? st->exc_unsupported : PyExc_RuntimeError;
         case CHEETAH_INVALID_ARGUMENT:
         case CHEETAH_INVALID_COUNTS:
         case CHEETAH_INVALID_SIZE:
         case CHEETAH_BAD_ALIGNMENT:
         case CHEETAH_WORKSPACE_TOO_SMALL:
-            return g_exc_invalid_arg;
+            return st->exc_invalid_arg ? st->exc_invalid_arg : PyExc_ValueError;
         case CHEETAH_OUT_OF_MEMORY:
             return PyExc_MemoryError;
         default:
-            return g_exc_cheetah;
+            return st->exc_cheetah ? st->exc_cheetah : PyExc_RuntimeError;
     }
 }
 
@@ -91,6 +107,28 @@ static void raise_cheetah_error(CheetahResult rc, const char* detail) {
 /* ============================================================================
    Helpers: Overflow-Safe Math & O(M log M) Memory Overlap Validation
    ============================================================================ */
+
+static int parse_u32_strict(PyObject* obj, uint32_t* out, uint32_t max_val,
+                            CheetahResult err_code, const char* name) {
+    PyObject* idx = PyNumber_Index(obj);
+    if (idx == NULL) {
+        return -1;
+    }
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(idx, &overflow);
+    Py_DECREF(idx);
+    if (v == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    if (overflow != 0 || v < 0 || (unsigned long long)v > (unsigned long long)max_val) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "%s out of range (must be in 0..%u)", name, max_val);
+        raise_cheetah_error(err_code, msg);
+        return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
 
 static int mul_size_overflow(size_t a, size_t b, size_t* out) {
     if (a != 0u && b > SIZE_MAX / a) {
@@ -227,13 +265,15 @@ static int buffer_list_acquire(PyObject* seq_obj,
                                BufferList* out,
                                size_t* io_shard_bytes) {
     buffer_list_init(out);
-    PyObject* fast = PySequence_Fast(seq_obj, "expected a sequence of shard buffers");
-    if (fast == NULL) {
+    /* Snapshot into an immutable tuple so reentrant __buffer__ callbacks on an
+       element cannot mutate/reallocate a caller-owned list mid-iteration. */
+    PyObject* tup = PySequence_Tuple(seq_obj);
+    if (tup == NULL) {
         return -1;
     }
-    const Py_ssize_t seq_len = PySequence_Fast_GET_SIZE(fast);
+    const Py_ssize_t seq_len = PyTuple_GET_SIZE(tup);
     if (seq_len != (Py_ssize_t)expected_count) {
-        Py_DECREF(fast);
+        Py_DECREF(tup);
         char msg[160];
         snprintf(msg, sizeof(msg), "%s length must be %u (got %zd)", arg_name, expected_count, seq_len);
         raise_cheetah_error(CHEETAH_INVALID_COUNTS, msg);
@@ -241,21 +281,20 @@ static int buffer_list_acquire(PyObject* seq_obj,
     }
 
     if (expected_count == 0u) {
-        Py_DECREF(fast);
+        Py_DECREF(tup);
         return 0;
     }
 
     out->views = (Py_buffer*)calloc(expected_count, sizeof(Py_buffer));
     out->present = (uint8_t*)calloc(expected_count, sizeof(uint8_t));
     if (out->views == NULL || out->present == NULL) {
-        Py_DECREF(fast);
+        Py_DECREF(tup);
         buffer_list_release(out);
         PyErr_NoMemory();
         return -1;
     }
     out->count = expected_count;
 
-    PyObject** items = PySequence_Fast_ITEMS(fast);
     const int buf_flags = writable ? PyBUF_WRITABLE : PyBUF_SIMPLE;
     const size_t max_shard_bytes = SIZE_MAX / 4u;
 
@@ -263,10 +302,10 @@ static int buffer_list_acquire(PyObject* seq_obj,
         if (need_mask != NULL && !need_mask[i]) {
             continue;
         }
-        PyObject* item = items[i];
+        PyObject* item = PyTuple_GET_ITEM(tup, (Py_ssize_t)i);
         if (item == Py_None) {
             if (!allow_none) {
-                Py_DECREF(fast);
+                Py_DECREF(tup);
                 buffer_list_release(out);
                 char msg[160];
                 snprintf(msg, sizeof(msg), "%s[%u] must not be None", arg_name, i);
@@ -276,7 +315,7 @@ static int buffer_list_acquire(PyObject* seq_obj,
             continue;
         }
         if (PyObject_GetBuffer(item, &out->views[i], buf_flags) != 0) {
-            Py_DECREF(fast);
+            Py_DECREF(tup);
             buffer_list_release(out);
             return -1;
         }
@@ -284,7 +323,7 @@ static int buffer_list_acquire(PyObject* seq_obj,
 
         const Py_ssize_t blen = out->views[i].len;
         if (blen <= 0 || (size_t)blen > max_shard_bytes || ((size_t)blen & 63u) != 0u) {
-            Py_DECREF(fast);
+            Py_DECREF(tup);
             buffer_list_release(out);
             char msg[160];
             snprintf(msg, sizeof(msg),
@@ -297,7 +336,7 @@ static int buffer_list_acquire(PyObject* seq_obj,
         if (*io_shard_bytes == 0u) {
             *io_shard_bytes = ulen;
         } else if (ulen != *io_shard_bytes) {
-            Py_DECREF(fast);
+            Py_DECREF(tup);
             buffer_list_release(out);
             char msg[192];
             snprintf(msg, sizeof(msg),
@@ -308,7 +347,7 @@ static int buffer_list_acquire(PyObject* seq_obj,
         }
     }
 
-    Py_DECREF(fast);
+    Py_DECREF(tup);
     return 0;
 }
 
@@ -511,7 +550,8 @@ static PyObject* AlignedBuffer_from_bytes(PyTypeObject* type, PyObject* arg) {
     return (PyObject*)obj;
 }
 
-static PyObject* AlignedBuffer_tobytes(AlignedBufferObject* self, PyObject* Py_UNUSED(ignored)) {
+static PyObject* AlignedBuffer_tobytes(AlignedBufferObject* self, PyObject* ignored) {
+    (void)ignored;
     const char* ptr = (self->size > 0u) ? (const char*)self->data : "";
     return PyBytes_FromStringAndSize(ptr, (Py_ssize_t)self->size);
 }
@@ -550,9 +590,9 @@ static PyObject* AlignedBuffer_get_is_aligned(AlignedBufferObject* self, void* c
 
 static PyObject* AlignedBuffer_repr(AlignedBufferObject* self) {
     void* ptr = (self->size > 0u) ? self->data : (void*)g_empty_aligned_dummy;
-    return PyUnicode_FromFormat("AlignedBuffer(size=%zu, address=0x%llx)",
+    return PyUnicode_FromFormat("AlignedBuffer(size=%zu, address=%p)",
                                 self->size,
-                                (unsigned long long)(uintptr_t)ptr);
+                                ptr);
 }
 
 static PyBufferProcs AlignedBuffer_as_buffer = {
@@ -617,69 +657,79 @@ static void Plan_dealloc(PlanObject* self) {
     Py_TYPE(self)->tp_free((PyObject*)self);
 }
 
-static int Plan_init(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {"k", "r", "shard_bytes", "engine", "cpu_isa", "num_threads", NULL};
-    unsigned long long k_ull = 0ull;
-    unsigned long long r_ull = 0ull;
+    PyObject* k_obj = NULL;
+    PyObject* r_obj = NULL;
     Py_ssize_t shard_bytes_ss = 4096;
     int engine_i = (int)CHEETAH_ENGINE_AUTO;
     int isa_i = (int)CHEETAH_ISA_AUTO;
-    unsigned long long threads_ull = 1ull;
+    PyObject* threads_obj = NULL;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "KK|niiK", kwlist,
-                                     &k_ull, &r_ull, &shard_bytes_ss,
-                                     &engine_i, &isa_i, &threads_ull)) {
-        return -1;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|niiO", kwlist,
+                                     &k_obj, &r_obj, &shard_bytes_ss,
+                                     &engine_i, &isa_i, &threads_obj)) {
+        return NULL;
     }
-    if (k_ull == 0ull || k_ull > (unsigned long long)CHEETAH_MAX_SHARDS ||
-        r_ull > (unsigned long long)CHEETAH_MAX_SHARDS ||
-        k_ull + r_ull > (unsigned long long)CHEETAH_MAX_SHARDS) {
+    uint32_t k_u32 = 0u;
+    uint32_t r_u32 = 0u;
+    uint32_t threads_u32 = 1u;
+    if (parse_u32_strict(k_obj, &k_u32, CHEETAH_MAX_SHARDS, CHEETAH_INVALID_COUNTS, "k") != 0) {
+        return NULL;
+    }
+    if (parse_u32_strict(r_obj, &r_u32, CHEETAH_MAX_SHARDS, CHEETAH_INVALID_COUNTS, "r") != 0) {
+        return NULL;
+    }
+    if (threads_obj != NULL) {
+        if (parse_u32_strict(threads_obj, &threads_u32, UINT32_MAX,
+                             CHEETAH_INVALID_ARGUMENT, "num_threads") != 0) {
+            return NULL;
+        }
+    }
+    if (k_u32 == 0u || (uint64_t)k_u32 + (uint64_t)r_u32 > (uint64_t)CHEETAH_MAX_SHARDS) {
         raise_cheetah_error(CHEETAH_INVALID_COUNTS,
                             "require 1 <= k and k + r <= 16777216");
-        return -1;
+        return NULL;
     }
     if (shard_bytes_ss <= 0 || ((size_t)shard_bytes_ss & 63u) != 0u) {
         raise_cheetah_error(CHEETAH_INVALID_SIZE,
                             "shard_bytes must be > 0 and a multiple of 64");
-        return -1;
-    }
-    if (threads_ull > (unsigned long long)UINT32_MAX) {
-        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "num_threads exceeds uint32 range");
-        return -1;
+        return NULL;
     }
     if (engine_i < 0 || engine_i > (int)CHEETAH_ENGINE_TOWER_LCH) {
         raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "invalid engine value");
-        return -1;
+        return NULL;
     }
     if (isa_i < 0 || isa_i > (int)CHEETAH_ISA_AVX512_GFNI) {
         raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "invalid cpu_isa value");
-        return -1;
-    }
-
-    if (self->plan != NULL) {
-        cheetah_plan_destroy(self->plan);
-        self->plan = NULL;
+        return NULL;
     }
 
     CheetahOptions opts = cheetah_options_default();
     opts.engine = (CheetahEngine)engine_i;
     opts.cpu_isa = (CheetahCpuIsa)isa_i;
-    opts.num_threads = (uint32_t)threads_ull;
+    opts.num_threads = threads_u32;
 
     CheetahPlan* plan = NULL;
     CheetahResult rc = CHEETAH_SUCCESS;
     Py_BEGIN_ALLOW_THREADS
-    rc = cheetah_plan_create((uint32_t)k_ull, (uint32_t)r_ull, (size_t)shard_bytes_ss, &opts, &plan);
+    rc = cheetah_plan_create(k_u32, r_u32, (size_t)shard_bytes_ss, &opts, &plan);
     Py_END_ALLOW_THREADS
 
     if (rc != CHEETAH_SUCCESS) {
         raise_cheetah_error(rc, "cheetah_plan_create failed");
-        return -1;
+        return NULL;
+    }
+
+    PlanObject* self = (PlanObject*)type->tp_alloc(type, 0);
+    if (self == NULL) {
+        cheetah_plan_destroy(plan);
+        return NULL;
     }
     self->plan = plan;
-    self->k = (uint32_t)k_ull;
-    self->r = (uint32_t)r_ull;
-    return 0;
+    self->k = k_u32;
+    self->r = r_u32;
+    return (PyObject*)self;
 }
 
 static PyObject* Plan_get_k(PlanObject* self, void* closure) {
@@ -1827,14 +1877,21 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
     PyObject* par_obj = NULL;
     PyObject* rec_data_obj = Py_None;
     PyObject* rec_par_obj = Py_None;
-    unsigned int flags = CHEETAH_CORRECT_DATA_ONLY;
+    PyObject* flags_obj = NULL;
     Py_ssize_t max_loc_ss = -1;
     PyObject* ws_obj = Py_None;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|OOInO", kwlist,
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|OOOnO", kwlist,
                                      &data_obj, &par_obj, &rec_data_obj,
-                                     &rec_par_obj, &flags, &max_loc_ss, &ws_obj)) {
+                                     &rec_par_obj, &flags_obj, &max_loc_ss, &ws_obj)) {
         return NULL;
+    }
+    uint32_t flags = CHEETAH_CORRECT_DATA_ONLY;
+    if (flags_obj != NULL) {
+        if (parse_u32_strict(flags_obj, &flags, UINT32_MAX,
+                             CHEETAH_INVALID_ARGUMENT, "flags") != 0) {
+            return NULL;
+        }
     }
 
     const uint32_t K = self->k;
@@ -2388,12 +2445,12 @@ static PyGetSetDef Plan_getset[] = {
 static PyTypeObject PlanType = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "cheetah_rs._cheetah_rs._Plan",
-    .tp_doc = "Thread-safe reusable Cheetah-RS codec plan.",
+    .tp_doc = "Immutable, thread-safe reusable Cheetah-RS codec plan.",
     .tp_basicsize = sizeof(PlanObject),
     .tp_itemsize = 0,
     .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = PyType_GenericNew,
-    .tp_init = (initproc)Plan_init,
+    .tp_new = Plan_new,
+    .tp_init = NULL,
     .tp_dealloc = (destructor)Plan_dealloc,
     .tp_methods = Plan_methods,
     .tp_getset = Plan_getset,
@@ -2403,39 +2460,54 @@ static PyTypeObject PlanType = {
    Module-Level Diagnostic Functions
    ============================================================================ */
 
-static PyObject* mod_is_supported(PyObject* self, PyObject* Py_UNUSED(ignored)) {
+static PyObject* mod_is_supported(PyObject* self, PyObject* ignored) {
     (void)self;
+    (void)ignored;
     return PyBool_FromLong(cheetah_is_supported() != 0);
 }
 
-static PyObject* mod_detected_isa(PyObject* self, PyObject* Py_UNUSED(ignored)) {
+static PyObject* mod_detected_isa(PyObject* self, PyObject* ignored) {
     (void)self;
+    (void)ignored;
     return PyLong_FromUnsignedLong((unsigned long)cheetah_detected_isa());
 }
 
 static PyObject* mod_isa_name(PyObject* self, PyObject* arg) {
     (void)self;
-    long v = PyLong_AsLong(arg);
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(arg, &overflow);
     if (v == -1 && PyErr_Occurred()) return NULL;
-    return PyUnicode_FromString(cheetah_isa_name((CheetahCpuIsa)v));
+    if (overflow != 0 || v < (long long)INT_MIN || v > (long long)INT_MAX) {
+        return PyUnicode_FromString(cheetah_isa_name((CheetahCpuIsa)-1));
+    }
+    return PyUnicode_FromString(cheetah_isa_name((CheetahCpuIsa)(int)v));
 }
 
 static PyObject* mod_engine_name(PyObject* self, PyObject* arg) {
     (void)self;
-    long v = PyLong_AsLong(arg);
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(arg, &overflow);
     if (v == -1 && PyErr_Occurred()) return NULL;
-    return PyUnicode_FromString(cheetah_engine_name((CheetahEngine)v));
+    if (overflow != 0 || v < (long long)INT_MIN || v > (long long)INT_MAX) {
+        return PyUnicode_FromString(cheetah_engine_name((CheetahEngine)-1));
+    }
+    return PyUnicode_FromString(cheetah_engine_name((CheetahEngine)(int)v));
 }
 
 static PyObject* mod_result_string(PyObject* self, PyObject* arg) {
     (void)self;
-    long v = PyLong_AsLong(arg);
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(arg, &overflow);
     if (v == -1 && PyErr_Occurred()) return NULL;
-    return PyUnicode_FromString(cheetah_result_string((CheetahResult)v));
+    if (overflow != 0 || v < (long long)INT_MIN || v > (long long)INT_MAX) {
+        return PyUnicode_FromString(cheetah_result_string((CheetahResult)INT_MIN));
+    }
+    return PyUnicode_FromString(cheetah_result_string((CheetahResult)(int)v));
 }
 
-static PyObject* mod_supported_isas(PyObject* self, PyObject* Py_UNUSED(ignored)) {
+static PyObject* mod_supported_isas(PyObject* self, PyObject* ignored) {
     (void)self;
+    (void)ignored;
     static const CheetahCpuIsa kAllIsas[] = {
         CHEETAH_ISA_AVX512_GFNI,
         CHEETAH_ISA_AVX2_GFNI,
@@ -2482,16 +2554,46 @@ static PyMethodDef module_methods[] = {
     {NULL, NULL, 0, NULL}
 };
 
+static int cheetah_mod_traverse(PyObject* mod, visitproc visit, void* arg) {
+    CheetahModState* st = (CheetahModState*)PyModule_GetState(mod);
+    if (st != NULL) {
+        Py_VISIT(st->exc_cheetah);
+        Py_VISIT(st->exc_need_more_data);
+        Py_VISIT(st->exc_data_corrupted);
+        Py_VISIT(st->exc_uncorrectable);
+        Py_VISIT(st->exc_unsupported);
+        Py_VISIT(st->exc_invalid_arg);
+    }
+    return 0;
+}
+
+static int cheetah_mod_clear(PyObject* mod) {
+    CheetahModState* st = (CheetahModState*)PyModule_GetState(mod);
+    if (st != NULL) {
+        Py_CLEAR(st->exc_cheetah);
+        Py_CLEAR(st->exc_need_more_data);
+        Py_CLEAR(st->exc_data_corrupted);
+        Py_CLEAR(st->exc_uncorrectable);
+        Py_CLEAR(st->exc_unsupported);
+        Py_CLEAR(st->exc_invalid_arg);
+    }
+    return 0;
+}
+
+static void cheetah_mod_free(void* mod) {
+    (void)cheetah_mod_clear((PyObject*)mod);
+}
+
 static struct PyModuleDef cheetah_module = {
     PyModuleDef_HEAD_INIT,
     "_cheetah_rs",
     "Native C11 CPython extension for Cheetah-RS.",
-    -1,
+    sizeof(CheetahModState),
     module_methods,
     NULL,
-    NULL,
-    NULL,
-    NULL,
+    cheetah_mod_traverse,
+    cheetah_mod_clear,
+    cheetah_mod_free,
 };
 
 static int add_exception(PyObject* mod, const char* qualname, const char* attr,
@@ -2521,21 +2623,27 @@ PyMODINIT_FUNC PyInit__cheetah_rs(void) {
     PyObject* mod = PyModule_Create(&cheetah_module);
     if (mod == NULL) return NULL;
 
+    CheetahModState* st = (CheetahModState*)PyModule_GetState(mod);
+    if (st == NULL) {
+        Py_DECREF(mod);
+        return NULL;
+    }
+
     if (add_exception(mod, "cheetah_rs.CheetahError", "CheetahError",
-                      PyExc_RuntimeError, &g_exc_cheetah) < 0) goto fail;
+                      PyExc_RuntimeError, &st->exc_cheetah) < 0) goto fail;
     if (add_exception(mod, "cheetah_rs.NeedMoreDataError", "NeedMoreDataError",
-                      g_exc_cheetah, &g_exc_need_more_data) < 0) goto fail;
+                      st->exc_cheetah, &st->exc_need_more_data) < 0) goto fail;
     if (add_exception(mod, "cheetah_rs.DataCorruptedError", "DataCorruptedError",
-                      g_exc_cheetah, &g_exc_data_corrupted) < 0) goto fail;
+                      st->exc_cheetah, &st->exc_data_corrupted) < 0) goto fail;
     if (add_exception(mod, "cheetah_rs.UncorrectableError", "UncorrectableError",
-                      g_exc_cheetah, &g_exc_uncorrectable) < 0) goto fail;
+                      st->exc_cheetah, &st->exc_uncorrectable) < 0) goto fail;
     if (add_exception(mod, "cheetah_rs.UnsupportedError", "UnsupportedError",
-                      g_exc_cheetah, &g_exc_unsupported) < 0) goto fail;
+                      st->exc_cheetah, &st->exc_unsupported) < 0) goto fail;
     {
-        PyObject* bases = PyTuple_Pack(2, g_exc_cheetah, PyExc_ValueError);
+        PyObject* bases = PyTuple_Pack(2, st->exc_cheetah, PyExc_ValueError);
         if (bases == NULL) goto fail;
         int rc = add_exception(mod, "cheetah_rs.InvalidArgumentError", "InvalidArgumentError",
-                               bases, &g_exc_invalid_arg);
+                               bases, &st->exc_invalid_arg);
         Py_DECREF(bases);
         if (rc < 0) goto fail;
     }

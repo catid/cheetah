@@ -9,6 +9,10 @@
     SIMD instructions on any CPU.
 */
 
+#if defined(_MSC_VER) && (defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__))
+#  error "src/cheetah_cpu.cpp must be compiled at baseline x86-64 SSE2 without /arch:AVX* to prevent SIGILL"
+#endif
+
 #include "cheetah.h"
 
 #include <atomic>
@@ -117,11 +121,16 @@ uint32_t probe_host_isa_caps() noexcept {
                     caps |= kCapAvx2Gfni;
 #  if defined(CHEETAH_HAS_AVX512_GFNI)
                     // Confirm OS saves XMM (1), YMM (2), opmask k0-k7 (5), ZMM_Hi256 (6), and Hi16_ZMM (7).
+                    // Require F + CD + DQ + BW + VL so GCC/Clang (-mavx512f/bw/vl) and MSVC (/arch:AVX512,
+                    // which enables F+CD+DQ+BW+VL) are both strictly covered by the runtime CPUID gate.
                     const bool os_avx512 = (xcr0 & 0xE6u) == 0xE6u;
                     const bool has_avx512f  = ((ebx >> 16u) & 1u) != 0u;
+                    const bool has_avx512dq = ((ebx >> 17u) & 1u) != 0u;
+                    const bool has_avx512cd = ((ebx >> 28u) & 1u) != 0u;
                     const bool has_avx512bw = ((ebx >> 30u) & 1u) != 0u;
                     const bool has_avx512vl = ((ebx >> 31u) & 1u) != 0u;
-                    if (os_avx512 && has_avx512f && has_avx512bw && has_avx512vl) {
+                    if (os_avx512 && has_avx512f && has_avx512dq && has_avx512cd &&
+                        has_avx512bw && has_avx512vl) {
                         caps |= kCapAvx512Gfni;
                     }
 #  endif
