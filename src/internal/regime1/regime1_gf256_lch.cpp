@@ -17,54 +17,15 @@
 #include "core/topology.hpp"
 
 namespace cheetah_core {
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+namespace r1_avx512_detail {
+using namespace cheetah_core::r1_avx512_gfni;
+# define CHEETAH_R1_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_avx512_gfni()
+#else
 namespace {
-
-using r1_gfni::GF256DecoupledF4Prepared;
-using r1_gfni::bary_accum_1_gf8_gfni;
-using r1_gfni::bary_accum_2_gf8_gfni;
-using r1_gfni::bary_accum_3_gf8_gfni;
-using r1_gfni::bary_accum_4_gf8_gfni;
-using r1_gfni::copy_mem_avx2;
-using r1_gfni::formal_deriv_cantor_range_avx2;
-using r1_gfni::formal_deriv_cantor_row_avx2;
-using r1_gfni::formal_deriv_general_row_gfni;
-using r1_gfni::gf256_gl8_load_scale_gfni;
-using r1_gfni::gf256_r2_fwd_gfni;
-using r1_gfni::gf256_r2_fwd_lo_only_gfni;
-using r1_gfni::gf256_r2_fwd_lo_only_oop_gfni;
-using r1_gfni::gf256_r2_fwd_oop_gfni;
-using r1_gfni::gf256_r2_fwd_to_ptrs_gfni;
-using r1_gfni::gf256_r2_inv_from_ptrs_gfni;
-using r1_gfni::gf256_r2_inv_from_ptrs_xor_acc_gfni;
-using r1_gfni::gf256_r2_inv_gfni;
-using r1_gfni::gf256_r2_inv_xor_acc_gfni;
-using r1_gfni::gf256_r2_inv_zero_hi_gfni;
-using r1_gfni::gf256_r2_inv_zero_hi_xor_acc_gfni;
-using r1_gfni::gf256_r4_cantor_fwd_gfni;
-using r1_gfni::gf256_r4_cantor_fwd_oop_gfni;
-using r1_gfni::gf256_r4_cantor_fwd_to_ptrs_gfni;
-using r1_gfni::gf256_r4_cantor_inv_from_ptrs_gfni;
-using r1_gfni::gf256_r4_cantor_inv_from_ptrs_xor_acc_gfni;
-using r1_gfni::gf256_r4_cantor_inv_gfni;
-using r1_gfni::gf256_r4_cantor_inv_xor_acc_gfni;
-using r1_gfni::gf256_r4_decoupled_f4_fwd_prepared;
-using r1_gfni::gf256_r4_decoupled_f4_inv_prepared;
-using r1_gfni::gf256_r8_fwd_gfni;
-using r1_gfni::gf256_r8_fwd_oop_gfni;
-using r1_gfni::gf256_r8_fwd_to_ptrs_gfni;
-using r1_gfni::gf256_r8_inv_from_ptrs_gfni;
-using r1_gfni::gf256_r8_inv_from_ptrs_xor_acc_gfni;
-using r1_gfni::gf256_r8_inv_gfni;
-using r1_gfni::gf256_r8_inv_xor_acc_gfni;
-using r1_gfni::gf256_scale_gl8_store_gfni;
-using r1_gfni::gf256_scale_mem_gfni;
-using r1_gfni::gf256_scale_store_nt_gfni;
-using r1_gfni::gf256_scale_xor_mem_gfni;
-using r1_gfni::gf256_xor_scale_inplace_gfni;
-using r1_gfni::raid5_xor_batch_avx2;
-using r1_gfni::sfence_x86;
-using r1_gfni::store_mem_nt_avx2;
-using r1_gfni::xor_mem_avx2;
+using namespace cheetah_core::r1_gfni;
+# define CHEETAH_R1_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_gfni()
+#endif
 
 inline GF256DecoupledF4Prepared prepare_gf256_decoupled_f4(uint8_t mu0, uint8_t omega) noexcept {
     if (mu0 == 0) return GF256DecoupledF4Prepared{0, 0, 0, omega};
@@ -213,6 +174,11 @@ inline Regime1Profile choose_profile_auto(uint32_t K, uint32_t R) noexcept {
 
 }  // namespace
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+using namespace r1_avx512_detail;
+#endif
+
+#if !defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
 ScheduleConfig make_default_regime1_config(uint32_t N,
                                            uint32_t K,
                                            StageRadix primary_radix,
@@ -253,6 +219,11 @@ ScheduleConfig make_default_regime1_config(uint32_t N,
     }
     return sc;
 }
+#endif  // !defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+namespace avx512_backend {
+#endif
 
 // ============================================================================
 // Regime1GF256LCH::Impl (Complete Arbitrary-Basis Native GF(2^8) LCH Engine)
@@ -3071,7 +3042,7 @@ struct Regime1GF256LCH::Impl {
             out_match = true;
             return CodecStatus::Ok;
         }
-        const auto& sec = shard_ec::get_shard_ec_kernels_gfni();
+        const auto& sec = CHEETAH_R1_SEC_KERNELS();
         std::atomic<uint32_t> mismatch{0u};
 
         // M == 1 RAID-5: 0B workspace (stack-buffered), accepts (NULL, 0) cleanly!
@@ -5060,9 +5031,17 @@ uint32_t Regime1GF256LCH::block_size() const noexcept { return impl_->block; }
 uint32_t Regime1GF256LCH::f4_pair_mask() const noexcept { return impl_->f4_mask; }
 bool Regime1GF256LCH::use_nt_stores() const noexcept { return impl_->use_nt_stores; }
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+}  // namespace avx512_backend
+
+std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config) {
+    return std::make_unique<avx512_backend::Regime1GF256LCH>(config);
+}
+#else
 std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config) {
     return std::make_unique<Regime1GF256LCH>(config);
 }
+#endif
 
 }  // namespace cheetah_core
 

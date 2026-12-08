@@ -33,7 +33,7 @@ def main():
 
     # 1. --version, --help, info (--json)
     r = run([exe, "--version"])
-    assert r.returncode == 0 and r.stdout.startswith("cheetah 2.0.0 "), r.stdout + r.stderr
+    assert r.returncode == 0 and r.stdout.startswith("cheetah 2.1.0 "), r.stdout + r.stderr
 
     r = run([exe, "--help"])
     assert r.returncode == 0 and "selftest" in r.stdout
@@ -41,7 +41,7 @@ def main():
     r = run([exe, "info", "--json"])
     assert r.returncode == 0, r.stderr
     info = json.loads(r.stdout)
-    assert info["version"] == "2.0.0" and info["api_version"] == 2 and info["has_shard_ec"] is True
+    assert info["version"] == "2.1.0" and info["api_version"] == 2 and info["has_shard_ec"] is True
     assert "SCALAR" in info["supported_isas"]
 
     r = run([exe, "info", "-k", "10", "-r", "4", "-s", "4096", "--json"])

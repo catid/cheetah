@@ -392,7 +392,7 @@ void test_pre_init_and_diagnostics() {
 
     // Before cheetah_init(), plan/encode/decode/shard-ec MUST return CHEETAH_NOT_INITIALIZED.
     static_assert(CHEETAH_VERSION_MAJOR == 2u, "CHEETAH_VERSION_MAJOR");
-    static_assert(CHEETAH_VERSION_MINOR == 0u, "CHEETAH_VERSION_MINOR");
+    static_assert(CHEETAH_VERSION_MINOR == 1u, "CHEETAH_VERSION_MINOR");
     static_assert(CHEETAH_API_VERSION == 2u, "CHEETAH_API_VERSION");
     static_assert(CHEETAH_HAS_SHARD_EC == 1u, "CHEETAH_HAS_SHARD_EC");
     static_assert(CHEETAH_DATA_CORRUPTED == -12, "CHEETAH_DATA_CORRUPTED");
@@ -434,7 +434,8 @@ void test_pre_init_and_diagnostics() {
     for (int bad_eng : {4, 5, 6, -1}) {
         CHECK(std::strcmp(cheetah_engine_name(static_cast<CheetahEngine>(bad_eng)), "UNKNOWN_ENGINE") == 0);
     }
-    CHECK(std::strcmp(cheetah_isa_name(static_cast<CheetahCpuIsa>(6)), "UNKNOWN_ISA") == 0);
+    CHECK(std::strcmp(cheetah_isa_name(CHEETAH_ISA_AVX512_GFNI), "AVX512_GFNI") == 0);
+    CHECK(std::strcmp(cheetah_isa_name(static_cast<CheetahCpuIsa>(7)), "UNKNOWN_ISA") == 0);
     CHECK(std::strcmp(cheetah_result_string(static_cast<CheetahResult>(-99)), "CHEETAH_UNKNOWN_RESULT") == 0);
     CHECK(cheetah_detected_isa() != CHEETAH_ISA_AUTO);
     CHECK(cheetah::detected_isa() == cheetah_detected_isa());
@@ -498,7 +499,7 @@ void test_error_codes() {
         std::memcpy(&bad_opts.engine, &v, sizeof(v));
         CHECK(cheetah_plan_create(8, 4, 256, &bad_opts, &plan) == CHEETAH_INVALID_ARGUMENT);
     }
-    for (int bad_isa_val : {6, 99, -1}) {
+    for (int bad_isa_val : {7, 99, -1}) {
         bad_opts = cheetah_options_default();
         const auto v = static_cast<std::underlying_type_t<CheetahCpuIsa>>(bad_isa_val);
         std::memcpy(&bad_opts.cpu_isa, &v, sizeof(v));
@@ -560,6 +561,8 @@ void test_error_codes() {
         foreign.cpu_isa = CHEETAH_ISA_NEON;
         CHECK(cheetah_plan_create(8, 4, 256, &foreign, &plan) == CHEETAH_PLATFORM_UNSUPPORTED);
 #elif defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64)
+        foreign.cpu_isa = CHEETAH_ISA_AVX512_GFNI;
+        CHECK(cheetah_plan_create(8, 4, 256, &foreign, &plan) == CHEETAH_PLATFORM_UNSUPPORTED);
         foreign.cpu_isa = CHEETAH_ISA_AVX2_GFNI;
         CHECK(cheetah_plan_create(8, 4, 256, &foreign, &plan) == CHEETAH_PLATFORM_UNSUPPORTED);
         foreign.cpu_isa = CHEETAH_ISA_AVX2;
@@ -1006,6 +1009,7 @@ bool test_under_sanitizer() noexcept {
 
 void test_multi_isa_interop_and_backends() {
     const CheetahCpuIsa candidates[] = {
+        CHEETAH_ISA_AVX512_GFNI,
         CHEETAH_ISA_AVX2_GFNI,
         CHEETAH_ISA_AVX2,
         CHEETAH_ISA_SSSE3,
@@ -1337,7 +1341,7 @@ void test_hardening_regressions() {
     // 2. [H1] Bounded O(1) Direct workspace_bytes + multi-tile ed > 32 decode on ALL available ISAs!
     {
         const CheetahCpuIsa candidates[] = {
-            CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
+            CHEETAH_ISA_AVX512_GFNI, CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
         };
         for (CheetahCpuIsa isa : candidates) {
             CheetahOptions probe = cheetah_options_default();
@@ -1621,7 +1625,7 @@ void test_large_n_4m() {
     //    for PhiLCH32 (TOWER_LCH) at N > 65,536!
     {
         const CheetahCpuIsa isa_list[] = {
-            CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
+            CHEETAH_ISA_AVX512_GFNI, CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
         };
         struct CrossCase { CheetahEngine engine; uint32_t K; uint32_t R; size_t S; };
         const CrossCase xcases[] = {
@@ -1828,6 +1832,7 @@ uint64_t detect_available_ram_bytes() noexcept {
 
 std::vector<CheetahCpuIsa> probe_available_isas() {
     const CheetahCpuIsa candidates[] = {
+        CHEETAH_ISA_AVX512_GFNI,
         CHEETAH_ISA_AVX2_GFNI,
         CHEETAH_ISA_AVX2,
         CHEETAH_ISA_SSSE3,
@@ -3545,10 +3550,10 @@ void test_shard_ec_regimes_modes_and_isa() {
                           {0u, 44u, 199u}, {0u, 49u}, {10u}, {20u}, !test_under_tsan());
     }
 
-    // 7. Multi-ISA Parity across ALL available host ISAs (AVX2+GFNI, AVX2, SSSE3, NEON, SCALAR)!
+    // 7. Multi-ISA Parity across ALL available host ISAs (AVX512+GFNI, AVX2+GFNI, AVX2, SSSE3, NEON, SCALAR)!
     {
         const CheetahCpuIsa candidates[] = {
-            CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
+            CHEETAH_ISA_AVX512_GFNI, CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
         };
         std::vector<CheetahCpuIsa> avail;
         for (CheetahCpuIsa isa : candidates) {
@@ -3768,7 +3773,7 @@ void test_shard_ec_wave1_regressions() {
     //    MUST report verify_workspace_bytes == 0 and succeed with (nullptr, 0)!
     {
         const CheetahCpuIsa candidates[] = {
-            CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
+            CHEETAH_ISA_AVX512_GFNI, CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3, CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR
         };
         std::vector<CheetahCpuIsa> avail;
         for (CheetahCpuIsa isa : candidates) {
@@ -5533,7 +5538,7 @@ void test_shard_ec_solver_v2() {
 
     std::vector<CheetahCpuIsa> isas;
     const CheetahCpuIsa all_isas[] = {
-        CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3,
+        CHEETAH_ISA_AVX512_GFNI, CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX2, CHEETAH_ISA_SSSE3,
         CHEETAH_ISA_NEON, CHEETAH_ISA_SCALAR};
     for (CheetahCpuIsa cand : all_isas) {
         CheetahOptions o = cheetah_options_default();
@@ -5777,6 +5782,7 @@ void test_portable_radix4_and_pmull_p8_algebra() {
     //    across ALL host-supported ISAs at both 1T and 4T!
     // ========================================================================
     const CheetahCpuIsa candidates[] = {
+        CHEETAH_ISA_AVX512_GFNI,
         CHEETAH_ISA_AVX2_GFNI,
         CHEETAH_ISA_AVX2,
         CHEETAH_ISA_SSSE3,

@@ -13,12 +13,20 @@
 
 namespace cheetah_core {
 
-using r0_gfni::copy_shard_avx2;
-using r0_gfni::gf256_matmul_dispatch_range;
-using r0_gfni::gf65536_matmul_dispatch_range;
-using r0_gfni::raid5_xor_stripe;
-using r0_gfni::raid6_pq_stripe;
-using r0_gfni::raid6_solve_two_data_inplace_gfni;
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+namespace r0_kns = cheetah_core::r0_avx512_gfni;
+# define CHEETAH_R0_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_avx512_gfni()
+#else
+namespace r0_kns = cheetah_core::r0_gfni;
+# define CHEETAH_R0_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_gfni()
+#endif
+
+using r0_kns::copy_shard_avx2;
+using r0_kns::gf256_matmul_dispatch_range;
+using r0_kns::gf65536_matmul_dispatch_range;
+using r0_kns::raid5_xor_stripe;
+using r0_kns::raid6_pq_stripe;
+using r0_kns::raid6_solve_two_data_inplace_gfni;
 
 namespace {
 
@@ -378,6 +386,7 @@ DirectGF65536Scratch layout_direct_gf65536_ws(CheckedWorkspaceLayout& lay,
 // Public Kernel Functions
 // ============================================================================
 
+#if !defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
 void regime0_copy_shard_avx2(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept {
     copy_shard_avx2(dst, src, bytes);
 }
@@ -447,6 +456,11 @@ void regime0_matmul_gf65536_gfni(uint8_t* const* dsts,
     gf65536_matmul_dispatch_range(dsts, num_dst, srcs, num_src, row_major_mat, alpha, 0, bytes,
                                   planar_altmap, clamp_chunk_bytes(chunk_bytes));
 }
+#endif  // !defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+namespace avx512_backend {
+#endif
 
 // ============================================================================
 // Regime0DirectGF256 Implementation
@@ -803,9 +817,9 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 if (rem_k == 0) {
-                    regime0_copy_shard_avx2(shards[ea] + off + sub, shards[cfg_.K] + off + sub, slen);
-                    regime0_copy_shard_avx2(shards[eb] + off + sub, shards[cfg_.K + 1] + off + sub,
-                                            slen);
+                    copy_shard_avx2(shards[ea] + off + sub, shards[cfg_.K] + off + sub, slen);
+                    copy_shard_avx2(shards[eb] + off + sub, shards[cfg_.K + 1] + off + sub,
+                                    slen);
                 } else {
                     for (uint32_t jb = 0; jb < rem_k; jb += kSourceBatch) {
                         const uint32_t jcnt = std::min(kSourceBatch, rem_k - jb);
@@ -903,7 +917,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                             const size_t cur = off + outer + sub;
                             for (uint32_t a = 0; a < ed; ++a) {
                                 uint8_t* buf = stack_syn + static_cast<size_t>(a) * slen;
-                                regime0_copy_shard_avx2(buf, dst_ptrs[a] + cur, slen);
+                                copy_shard_avx2(buf, dst_ptrs[a] + cur, slen);
                                 syn_ptrs[a] = buf;
                                 dst_sub_ptrs[a] = dst_ptrs[a] + cur;
                             }
@@ -1014,7 +1028,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
         }
     }
 
-    const auto& sec = shard_ec::get_shard_ec_kernels_gfni();
+    const auto& sec = CHEETAH_R0_SEC_KERNELS();
     std::atomic<uint32_t> mismatch{0u};
 
     if (is_raid5_fastpath_) {
@@ -1539,7 +1553,7 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                             const size_t cur = off + outer + sub;
                             for (uint32_t a = 0; a < ed; ++a) {
                                 uint8_t* buf = stack_syn + static_cast<size_t>(a) * slen;
-                                regime0_copy_shard_avx2(buf, dst_ptrs[a] + cur, slen);
+                                copy_shard_avx2(buf, dst_ptrs[a] + cur, slen);
                                 syn_ptrs[a] = buf;
                                 dst_sub_ptrs[a] = dst_ptrs[a] + cur;
                             }
@@ -1651,7 +1665,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
         }
     }
 
-    const auto& sec = shard_ec::get_shard_ec_kernels_gfni();
+    const auto& sec = CHEETAH_R0_SEC_KERNELS();
     std::atomic<uint32_t> mismatch{0u};
 
     if (is_raid5_fastpath_) {
@@ -1872,6 +1886,27 @@ CodecStatus Regime0DirectGF65536::encode_slice_zero_null(const void* const* data
                            });
     return CodecStatus::Ok;
 }
+
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+}  // namespace avx512_backend
+
+std::unique_ptr<IErasureCodec> make_regime0_direct_gf256_avx512(
+    uint32_t N,
+    uint32_t K,
+    uint32_t chunk_bytes) {
+    return std::make_unique<avx512_backend::Regime0DirectGF256>(N, K, chunk_bytes);
+}
+
+std::unique_ptr<IErasureCodec> make_regime0_direct_gf65536_avx512(
+    uint32_t N,
+    uint32_t K,
+    uint8_t alpha,
+    bool planar_altmap,
+    uint32_t chunk_bytes) {
+    return std::make_unique<avx512_backend::Regime0DirectGF65536>(
+        N, K, alpha, planar_altmap, chunk_bytes);
+}
+#endif
 
 }  // namespace cheetah_core
 

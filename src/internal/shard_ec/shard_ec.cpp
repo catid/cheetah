@@ -26,6 +26,10 @@ namespace cheetah_core::shard_ec {
 const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept {
     switch (static_cast<CheetahCpuIsa>(isa_tier)) {
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        case CHEETAH_ISA_AVX512_GFNI:
+            return get_shard_ec_kernels_avx512_gfni();
+# endif
         case CHEETAH_ISA_AVX2_GFNI:
             return get_shard_ec_kernels_gfni();
         case CHEETAH_ISA_AVX2:

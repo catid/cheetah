@@ -15,9 +15,15 @@
 
 namespace cheetah_core {
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+namespace r2b_avx512_detail {
+using namespace cheetah_core::r2b_avx512_gfni;
+# define CHEETAH_R2B_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_avx512_gfni()
+#else
 namespace {
-
 using namespace cheetah_core::r2b_gfni;
+# define CHEETAH_R2B_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_gfni()
+#endif
 
 struct R2bPtrSlice {
     const uint8_t* const* u8 = nullptr;
@@ -222,6 +228,11 @@ inline LCHProfile choose_profile_auto(uint32_t K, uint32_t R, uint32_t /*capacit
 
 }  // namespace
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+using namespace r2b_avx512_detail;
+#endif
+
+#if !defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
 ScheduleConfig make_default_regime2b_config(uint32_t N,
                                             uint32_t K,
                                             uint8_t tower_alpha,
@@ -266,6 +277,11 @@ ScheduleConfig make_default_regime2b_config(uint32_t N,
     }
     return sc;
 }
+#endif  // !defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+namespace avx512_backend {
+#endif
 
 // ============================================================================
 // Regime2BTowerLCH::Impl (Complete Arbitrary-Basis Tower LCH Context & Engine)
@@ -3888,7 +3904,7 @@ struct Regime2BTowerLCH::Impl {
             out_match = true;
             return CodecStatus::Ok;
         }
-        const auto& sec = shard_ec::get_shard_ec_kernels_gfni();
+        const auto& sec = CHEETAH_R2B_SEC_KERNELS();
         const R2bPtrSlice data_ptrs{nullptr, original_data, 0u};
         const R2bPtrSlice rec_ptrs{nullptr, recovery_data, 0u};
         std::atomic<uint32_t> mismatch{0u};
@@ -6493,9 +6509,17 @@ uint32_t Regime2BTowerLCH::subfield_stage_count() const noexcept {
 }
 bool Regime2BTowerLCH::use_nt_stores() const noexcept { return impl_->use_nt_stores; }
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+}  // namespace avx512_backend
+
+std::unique_ptr<IErasureCodec> make_regime2b_codec_avx512(const ScheduleConfig& config) {
+    return std::make_unique<avx512_backend::Regime2BTowerLCH>(config);
+}
+#else
 std::unique_ptr<IErasureCodec> make_regime2b_codec(const ScheduleConfig& config) {
     return std::make_unique<Regime2BTowerLCH>(config);
 }
+#endif
 
 }  // namespace cheetah_core
 

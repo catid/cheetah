@@ -39,11 +39,12 @@ namespace cheetah_internal {
 
 namespace {
 
-constexpr uint32_t kCapScalar   = 1u << 0u;
-constexpr uint32_t kCapSsse3    = 1u << 1u;
-constexpr uint32_t kCapAvx2     = 1u << 2u;
-constexpr uint32_t kCapAvx2Gfni = 1u << 3u;
-constexpr uint32_t kCapNeon     = 1u << 4u;
+constexpr uint32_t kCapScalar     = 1u << 0u;
+constexpr uint32_t kCapSsse3      = 1u << 1u;
+constexpr uint32_t kCapAvx2       = 1u << 2u;
+constexpr uint32_t kCapAvx2Gfni   = 1u << 3u;
+constexpr uint32_t kCapNeon       = 1u << 4u;
+constexpr uint32_t kCapAvx512Gfni = 1u << 5u;
 
 uint32_t probe_host_isa_caps() noexcept {
     uint32_t caps = kCapScalar;
@@ -114,6 +115,16 @@ uint32_t probe_host_isa_caps() noexcept {
                 caps |= kCapAvx2;
                 if (has_gfni && has_bmi1 && has_bmi2 && has_popcnt) {
                     caps |= kCapAvx2Gfni;
+#  if defined(CHEETAH_HAS_AVX512_GFNI)
+                    // Confirm OS saves XMM (1), YMM (2), opmask k0-k7 (5), ZMM_Hi256 (6), and Hi16_ZMM (7).
+                    const bool os_avx512 = (xcr0 & 0xE6u) == 0xE6u;
+                    const bool has_avx512f  = ((ebx >> 16u) & 1u) != 0u;
+                    const bool has_avx512bw = ((ebx >> 30u) & 1u) != 0u;
+                    const bool has_avx512vl = ((ebx >> 31u) & 1u) != 0u;
+                    if (os_avx512 && has_avx512f && has_avx512bw && has_avx512vl) {
+                        caps |= kCapAvx512Gfni;
+                    }
+#  endif
                 }
             }
         }
@@ -188,9 +199,10 @@ bool isa_is_available(CheetahCpuIsa isa) noexcept {
         case static_cast<IsaInt>(CHEETAH_ISA_SCALAR):    return (caps & kCapScalar) != 0u;
         case static_cast<IsaInt>(CHEETAH_ISA_SSSE3):     return (caps & kCapSsse3) != 0u;
         case static_cast<IsaInt>(CHEETAH_ISA_AVX2):      return (caps & kCapAvx2) != 0u;
-        case static_cast<IsaInt>(CHEETAH_ISA_AVX2_GFNI): return (caps & kCapAvx2Gfni) != 0u;
-        case static_cast<IsaInt>(CHEETAH_ISA_NEON):      return (caps & kCapNeon) != 0u;
-        default:                                         return false;
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX2_GFNI):   return (caps & kCapAvx2Gfni) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_NEON):        return (caps & kCapNeon) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI): return (caps & kCapAvx512Gfni) != 0u;
+        default:                                           return false;
     }
 }
 
@@ -202,10 +214,11 @@ CheetahCpuIsa resolve_isa(CheetahCpuIsa requested) noexcept {
         return requested;
     }
     const uint32_t caps = cached_host_caps();
-    if (caps & kCapAvx2Gfni) return CHEETAH_ISA_AVX2_GFNI;
-    if (caps & kCapAvx2)     return CHEETAH_ISA_AVX2;
-    if (caps & kCapNeon)     return CHEETAH_ISA_NEON;
-    if (caps & kCapSsse3)    return CHEETAH_ISA_SSSE3;
+    if (caps & kCapAvx512Gfni) return CHEETAH_ISA_AVX512_GFNI;
+    if (caps & kCapAvx2Gfni)   return CHEETAH_ISA_AVX2_GFNI;
+    if (caps & kCapAvx2)       return CHEETAH_ISA_AVX2;
+    if (caps & kCapNeon)       return CHEETAH_ISA_NEON;
+    if (caps & kCapSsse3)      return CHEETAH_ISA_SSSE3;
     return CHEETAH_ISA_SCALAR;
 }
 
@@ -286,9 +299,10 @@ CHEETAH_EXPORT const char* cheetah_isa_name(CheetahCpuIsa isa) {
         case static_cast<IsaInt>(CHEETAH_ISA_SCALAR):    return "SCALAR";
         case static_cast<IsaInt>(CHEETAH_ISA_SSSE3):     return "SSSE3";
         case static_cast<IsaInt>(CHEETAH_ISA_AVX2):      return "AVX2";
-        case static_cast<IsaInt>(CHEETAH_ISA_AVX2_GFNI): return "AVX2_GFNI";
-        case static_cast<IsaInt>(CHEETAH_ISA_NEON):      return "NEON";
-        default:                                         return "UNKNOWN_ISA";
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX2_GFNI):   return "AVX2_GFNI";
+        case static_cast<IsaInt>(CHEETAH_ISA_NEON):        return "NEON";
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI): return "AVX512_GFNI";
+        default:                                           return "UNKNOWN_ISA";
     }
 }
 

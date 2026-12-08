@@ -10,8 +10,9 @@
 
 #if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
 #include <immintrin.h>
-#if defined(__AVX512F__) || defined(__AVX512VL__) || defined(__AVX512BW__) || \
-    defined(__AVX512DQ__) || defined(__AVX512CD__)
+#if !defined(CHEETAH_ALLOW_AVX512_LEAF) && \
+    (defined(__AVX512F__) || defined(__AVX512VL__) || defined(__AVX512BW__) || \
+     defined(__AVX512DQ__) || defined(__AVX512CD__))
 #error "core/gf256.hpp forbids AVX-512 / EVEX instructions (-mno-avx512f ...)"
 #endif
 #endif

@@ -334,6 +334,9 @@ struct R2B32KernelTable {
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 const R2B32KernelTable& r2b32_kernels_avx2_gfni() noexcept;
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+const R2B32KernelTable& r2b32_kernels_avx512_gfni() noexcept;
+# endif
 #endif
 
 }  // namespace cheetah_core::r2b32

@@ -159,6 +159,9 @@ const cheetah_core::r2b32::R2B32KernelTable* select_best_r2b32_kt() noexcept {
     isa = cheetah_plan_isa(plan);
     cheetah_plan_destroy(plan);
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (isa == CHEETAH_ISA_AVX512_GFNI) return &cheetah_core::r2b32::r2b32_kernels_avx512_gfni();
+# endif
     if (isa == CHEETAH_ISA_AVX2_GFNI) return &cheetah_core::r2b32::r2b32_kernels_avx2_gfni();
     if (isa == CHEETAH_ISA_AVX2) return cheetah_core::portable::get_portable_kernels_avx2().r2b32;
     if (isa == CHEETAH_ISA_SSSE3) return cheetah_core::portable::get_portable_kernels_ssse3().r2b32;

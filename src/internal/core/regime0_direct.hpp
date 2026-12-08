@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "core/codec_api.hpp"
@@ -70,6 +71,10 @@ void regime0_matmul_gf65536_gfni(uint8_t* const* dsts,
 // ============================================================================
 // Systematic Regime 0 Codecs implementing IErasureCodec
 // ============================================================================
+
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+namespace avx512_backend {
+#endif
 
 class Regime0DirectGF256 final : public IErasureCodec {
 public:
@@ -192,5 +197,23 @@ private:
     bool is_raid5_fastpath_ = false;
     std::vector<uint16_t> parity_mat_;  // M x K row-major systematic parity matrix
 };
+
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+}  // namespace avx512_backend
+#endif
+
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+std::unique_ptr<IErasureCodec> make_regime0_direct_gf256_avx512(
+    uint32_t N,
+    uint32_t K,
+    uint32_t chunk_bytes = 4096);
+
+std::unique_ptr<IErasureCodec> make_regime0_direct_gf65536_avx512(
+    uint32_t N,
+    uint32_t K,
+    uint8_t alpha = kDefaultTowerAlpha,
+    bool planar_altmap = true,
+    uint32_t chunk_bytes = 4096);
+#endif
 
 }  // namespace cheetah_core

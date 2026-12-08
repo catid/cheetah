@@ -46,6 +46,7 @@ struct R2b32PtrSlice {
 
 inline uint32_t sec_isa_tier_from_r2b32_name(const char* name) noexcept {
     if (!name) return 1u;
+    if (std::strcmp(name, "AVX512_GFNI") == 0) return 6u;
     if (std::strcmp(name, "AVX2_GFNI") == 0) return 4u;
     if (std::strcmp(name, "AVX2") == 0) return 3u;
     if (std::strcmp(name, "SSSE3") == 0) return 2u;

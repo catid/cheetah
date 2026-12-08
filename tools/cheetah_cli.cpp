@@ -367,12 +367,14 @@ bool parse_isa_name(const char* raw, CheetahCpuIsa& out) {
     if (s == "ssse3") { out = CHEETAH_ISA_SSSE3; return true; }
     if (s == "avx2") { out = CHEETAH_ISA_AVX2; return true; }
     if (s == "avx2_gfni" || s == "avx2-gfni" || s == "gfni") { out = CHEETAH_ISA_AVX2_GFNI; return true; }
+    if (s == "avx512_gfni" || s == "avx512-gfni" || s == "avx512") { out = CHEETAH_ISA_AVX512_GFNI; return true; }
     if (s == "neon") { out = CHEETAH_ISA_NEON; return true; }
     return false;
 }
 
 std::vector<CheetahCpuIsa> probe_supported_isas() {
     static constexpr CheetahCpuIsa kCandidates[] = {
+        CHEETAH_ISA_AVX512_GFNI,
         CHEETAH_ISA_AVX2_GFNI,
         CHEETAH_ISA_AVX2,
         CHEETAH_ISA_SSSE3,
@@ -1415,7 +1417,7 @@ void print_info_usage() {
     std::printf(
         "Usage: cheetah info [-k K] [-r R] [-s|--shard-bytes S] [--engine E] [--isa I] [-t T] [--json]\n"
         "  Engines: auto, direct, gf256_lch, tower_lch\n"
-        "  ISAs:    auto, avx2_gfni, avx2, ssse3, neon, scalar\n");
+        "  ISAs:    auto, avx512_gfni, avx2_gfni, avx2, ssse3, neon, scalar\n");
 }
 
 void print_bench_usage() {

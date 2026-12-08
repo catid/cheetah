@@ -98,7 +98,7 @@ extern "C" {
 #endif
 
 #define CHEETAH_VERSION_MAJOR 2u
-#define CHEETAH_VERSION_MINOR 0u
+#define CHEETAH_VERSION_MINOR 1u
 #define CHEETAH_VERSION_PATCH 0u
 #define CHEETAH_API_VERSION   2u
 #define CHEETAH_HAS_SHARD_EC  1u
@@ -144,8 +144,9 @@ typedef enum CheetahCpuIsa CHEETAH_ENUM_BASE_U32 {
     CHEETAH_ISA_SCALAR    = 1, /* Portable scalar C++20 backend (available on all CPUs). */
     CHEETAH_ISA_SSSE3     = 2, /* x86-64 SSSE3 128-bit split-nibble LUT backend. */
     CHEETAH_ISA_AVX2      = 3, /* x86-64 AVX2 256-bit split-nibble LUT backend (no GFNI required). */
-    CHEETAH_ISA_AVX2_GFNI = 4, /* x86-64 VEX AVX2 + VEX GFNI backend (256-bit, zero AVX-512). */
-    CHEETAH_ISA_NEON      = 5  /* ARM64 / ARM32 NEON 128-bit split-nibble LUT backend. */
+    CHEETAH_ISA_AVX2_GFNI   = 4, /* x86-64 VEX AVX2 + VEX GFNI backend (256-bit, zero AVX-512). */
+    CHEETAH_ISA_NEON        = 5, /* ARM64 / ARM32 NEON 128-bit split-nibble LUT backend. */
+    CHEETAH_ISA_AVX512_GFNI = 6  /* x86-64 AVX-512F/BW/VL + GFNI backend (512-bit ZMM, 32 regs). */
 } CheetahCpuIsa;
 
 #undef CHEETAH_ENUM_BASE_U32

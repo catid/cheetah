@@ -288,7 +288,7 @@ inline CheetahResult validate_options(const CheetahOptions* opts, CheetahOptions
         return CHEETAH_INVALID_ARGUMENT;
     }
     if (raw_isa < static_cast<IsaInt>(CHEETAH_ISA_AUTO) ||
-        raw_isa > static_cast<IsaInt>(CHEETAH_ISA_NEON)) {
+        raw_isa > static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
     out.struct_size = opts->struct_size;
@@ -640,31 +640,72 @@ CheetahResult build_plan_internal(uint32_t K,
 
     try {
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
-        if (eff_isa == CHEETAH_ISA_AVX2_GFNI) {
+        const bool is_avx2_gfni = (eff_isa == CHEETAH_ISA_AVX2_GFNI);
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        const bool is_avx512_gfni = (eff_isa == CHEETAH_ISA_AVX512_GFNI);
+# else
+        const bool is_avx512_gfni = false;
+# endif
+        if (is_avx2_gfni || is_avx512_gfni) {
+            const r2b32::R2B32KernelTable* r2b32_kt = &r2b32::r2b32_kernels_avx2_gfni();
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+            if (is_avx512_gfni) {
+                r2b32_kt = &r2b32::r2b32_kernels_avx512_gfni();
+            }
+# endif
             switch (sc.family) {
                 case CodecFamily::Regime0_AffineGFNI:
                     if (N <= 256u) {
-                        plan->codec = std::make_unique<Regime0DirectGF256>(N, K, sc.chunk_bytes);
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                        if (is_avx512_gfni) {
+                            plan->codec = make_regime0_direct_gf256_avx512(N, K, sc.chunk_bytes);
+                        } else
+# endif
+                        {
+                            plan->codec = std::make_unique<Regime0DirectGF256>(N, K, sc.chunk_bytes);
+                        }
                     } else {
                         const uint8_t alpha = gf65536_is_valid_alpha(sc.basis.tower_alpha)
                                                   ? sc.basis.tower_alpha
                                                   : kDefaultTowerAlpha;
-                        plan->codec = std::make_unique<Regime0DirectGF65536>(
-                            N, K, alpha, sc.use_planar_layout, sc.chunk_bytes);
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                        if (is_avx512_gfni) {
+                            plan->codec = make_regime0_direct_gf65536_avx512(
+                                N, K, alpha, sc.use_planar_layout, sc.chunk_bytes);
+                        } else
+# endif
+                        {
+                            plan->codec = std::make_unique<Regime0DirectGF65536>(
+                                N, K, alpha, sc.use_planar_layout, sc.chunk_bytes);
+                        }
                     }
                     break;
 
                 case CodecFamily::Regime1_LCH_GF256:
-                    plan->codec = make_regime1_codec(sc);
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                    if (is_avx512_gfni) {
+                        plan->codec = make_regime1_codec_avx512(sc);
+                    } else
+# endif
+                    {
+                        plan->codec = make_regime1_codec(sc);
+                    }
                     break;
 
                 case CodecFamily::Regime2B_TowerLCH:
                     if (N > 65536u || sc.symbol_bits == 32u) {
                         plan->codec = std::make_unique<Regime2BTowerLCH32>(
-                            sc, &r2b32::r2b32_kernels_avx2_gfni(),
+                            sc, r2b32_kt,
                             /*allow_parent_bump=*/true, /*max_capacity=*/16777216u);
                     } else {
-                        plan->codec = make_regime2b_codec(sc);
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                        if (is_avx512_gfni) {
+                            plan->codec = make_regime2b_codec_avx512(sc);
+                        } else
+# endif
+                        {
+                            plan->codec = make_regime2b_codec(sc);
+                        }
                     }
                     break;
 

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(cheetah
-    VERSION 2.0.0
+    VERSION 2.1.0
     DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (Direct GFNI + Subfield-Collapsed Tower-LCH)"
     LANGUAGES C CXX
 )
@@ -115,6 +115,13 @@ if(CHEETAH_ARCH_X86_64)
         src/internal/regime2b/regime2b32_kernels_gfni.cpp
         src/internal/shard_ec/shard_ec_kernels_gfni.cpp
     )
+    set(CHEETAH_AVX512_GFNI_LEAF_SOURCES
+        src/internal/regime0/regime0_kernels_avx512_gfni.cpp
+        src/internal/regime1/regime1_kernels_avx512_gfni.cpp
+        src/internal/regime2b/regime2b_kernels_avx512_gfni.cpp
+        src/internal/regime2b/regime2b32_kernels_avx512_gfni.cpp
+        src/internal/shard_ec/shard_ec_kernels_avx512_gfni.cpp
+    )
     set(CHEETAH_AVX2_LEAF_SOURCES
         src/internal/portable/kernels_avx2.cpp
     )
@@ -128,9 +135,20 @@ if(CHEETAH_ARCH_X86_64)
     )
 
     if(MSVC)
+        list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
+        list(APPEND CHEETAH_BASELINE_SOURCES
+            src/internal/regime0/regime0_direct_avx512.cpp
+            src/internal/regime1/regime1_gf256_lch_avx512.cpp
+            src/internal/regime2b/regime2b_tower_lch_avx512.cpp
+        )
+        list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
         set_source_files_properties(${CHEETAH_GFNI_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2"
             COMPILE_DEFINITIONS "CHEETAH_ENABLE_GFNI=1"
+        )
+        set_source_files_properties(${CHEETAH_AVX512_GFNI_LEAF_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX512"
+            COMPILE_DEFINITIONS "CHEETAH_ENABLE_GFNI=1;CHEETAH_ENABLE_AVX512_GFNI=1;CHEETAH_ALLOW_AVX512_LEAF=1"
         )
         set_source_files_properties(${CHEETAH_AVX2_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2"
@@ -147,6 +165,13 @@ if(CHEETAH_ARCH_X86_64)
             -mno-sse4.2
             -mno-avx
             -mno-avx2
+            -mno-avx512f
+            -mno-avx512vl
+            -mno-avx512bw
+            -mno-avx512dq
+            -mno-avx512cd
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
             -mno-gfni
             -mno-lzcnt
             -mno-bmi
@@ -194,6 +219,42 @@ if(CHEETAH_ARCH_X86_64)
             COMPILE_OPTIONS "${CHEETAH_GFNI_FLAGS}"
         )
 
+        # Isolated 512-bit AVX-512F/BW/VL + GFNI leaf TUs (32 ZMMs, VPTERNLOGD, 64B NT stores).
+        check_cxx_compiler_flag("-mavx512f -mavx512bw -mavx512vl -mgfni" _cheetah_has_avx512_gfni_flags)
+        if(_cheetah_has_avx512_gfni_flags OR CHEETAH_MACOS_UNIVERSAL)
+            list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
+            set(CHEETAH_AVX512_BASELINE_WRAPPERS
+                src/internal/regime0/regime0_direct_avx512.cpp
+                src/internal/regime1/regime1_gf256_lch_avx512.cpp
+                src/internal/regime2b/regime2b_tower_lch_avx512.cpp
+            )
+            list(APPEND CHEETAH_BASELINE_SOURCES ${CHEETAH_AVX512_BASELINE_WRAPPERS})
+            set_source_files_properties(${CHEETAH_AVX512_BASELINE_WRAPPERS} PROPERTIES
+                COMPILE_OPTIONS "${CHEETAH_X86_BASELINE_FLAGS}"
+            )
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+            set(_cheetah_avx512_gfni_raw
+                -march=x86-64
+                -mavx2
+                -mavx512f
+                -mavx512bw
+                -mavx512vl
+                -mgfni
+                -mbmi
+                -mbmi2
+                -mpopcnt
+            )
+            if(CHEETAH_TUNE_FLAG)
+                list(APPEND _cheetah_avx512_gfni_raw "${CHEETAH_TUNE_FLAG}")
+            endif()
+            _cheetah_wrap_x86_flags(CHEETAH_AVX512_GFNI_FLAGS ${_cheetah_avx512_gfni_raw})
+            list(APPEND CHEETAH_AVX512_GFNI_FLAGS -fno-exceptions)
+            set_source_files_properties(${CHEETAH_AVX512_GFNI_LEAF_SOURCES} PROPERTIES
+                COMPILE_OPTIONS "${CHEETAH_AVX512_GFNI_FLAGS}"
+                COMPILE_DEFINITIONS "CHEETAH_ALLOW_AVX512_LEAF=1"
+            )
+        endif()
+
         # Pure AVX2 (NO GFNI, NO BMI/BMI2/POPCNT/LZCNT, NO AVX-512) for Haswell/Skylake/Zen 1-3.
         _cheetah_wrap_x86_flags(CHEETAH_AVX2_ONLY_FLAGS
             -march=x86-64
@@ -216,7 +277,7 @@ if(CHEETAH_ARCH_X86_64)
             COMPILE_OPTIONS "${CHEETAH_AVX2_ONLY_FLAGS}"
         )
 
-        # Pure SSSE3 (NO SSE4/AVX/AVX2/GFNI/LZCNT/BMI/POPCNT) for Core 2 / Nehalem / Sandy Bridge.
+        # Pure SSSE3 (NO SSE4/AVX/AVX2/AVX-512/GFNI/LZCNT/BMI/POPCNT) for Core 2 / Nehalem / Sandy Bridge.
         _cheetah_wrap_x86_flags(CHEETAH_SSSE3_ONLY_FLAGS
             -march=x86-64
             -mssse3
@@ -224,6 +285,13 @@ if(CHEETAH_ARCH_X86_64)
             -mno-sse4.2
             -mno-avx
             -mno-avx2
+            -mno-avx512f
+            -mno-avx512vl
+            -mno-avx512bw
+            -mno-avx512dq
+            -mno-avx512cd
+            -mno-avx512vbmi
+            -mno-avx512vbmi2
             -mno-gfni
             -mno-lzcnt
             -mno-bmi

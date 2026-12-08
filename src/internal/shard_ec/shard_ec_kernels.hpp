@@ -187,6 +187,9 @@ const ShardECKernelTable& get_shard_ec_kernels_scalar() noexcept;
 const ShardECKernelTable& get_shard_ec_kernels_ssse3() noexcept;
 const ShardECKernelTable& get_shard_ec_kernels_avx2() noexcept;
 const ShardECKernelTable& get_shard_ec_kernels_gfni() noexcept;
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+const ShardECKernelTable& get_shard_ec_kernels_avx512_gfni() noexcept;
+# endif
 #endif
 
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
@@ -195,7 +198,8 @@ const ShardECKernelTable& get_shard_ec_kernels_neon() noexcept;
 
 // Runtime ISA dispatch by numeric CheetahCpuIsa value:
 //   1 = CHEETAH_ISA_SCALAR, 2 = CHEETAH_ISA_SSSE3, 3 = CHEETAH_ISA_AVX2,
-//   4 = CHEETAH_ISA_AVX2_GFNI, 5 = CHEETAH_ISA_NEON (unknown/unavailable falls back to Scalar).
+//   4 = CHEETAH_ISA_AVX2_GFNI, 5 = CHEETAH_ISA_NEON, 6 = CHEETAH_ISA_AVX512_GFNI
+//   (unknown/unavailable falls back to Scalar).
 const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept;
 
 }  // namespace cheetah_core::shard_ec

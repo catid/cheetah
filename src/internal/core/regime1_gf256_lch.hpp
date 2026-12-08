@@ -51,6 +51,10 @@ ScheduleConfig make_default_regime1_config(
     uint32_t num_threads = 1,
     uint32_t chunk_bytes = 4096);
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+namespace avx512_backend {
+#endif
+
 class Regime1GF256LCH final : public IErasureCodec {
 public:
     explicit Regime1GF256LCH(const ScheduleConfig& config,
@@ -122,7 +126,15 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+}  // namespace avx512_backend
+#endif
+
 // Factory hook matching src/optimizer/level2_systems_hc.cpp (`make_regime1_codec(sc)`).
 std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config);
+
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config);
+#endif
 
 }  // namespace cheetah_core
