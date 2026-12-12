@@ -4,7 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <new>
+#include <type_traits>
 
+#include "core/repair_contract.hpp"
 #include "core/topology.hpp"
 
 namespace cheetah_core {
@@ -234,6 +238,38 @@ inline bool asc_overlaps_point(const void* const* asc_w,
 
 }  // namespace overlap
 
+// Explicit C++20 object-lifetime activation for FRESH/UNINITIALIZED scratch arrays carved
+// out of raw byte storage (BUG-01). Uses default-initialization (`::new (p) T[count]`, no
+// parentheses) so trivially default-constructible types incur zero fill overhead while
+// establishing a fresh array lifetime across workspace reuse/overlay phases.
+//
+// WARNING: Strictly for fresh/uninitialized scratch (NEVER call on pre-populated storage
+// whose existing bytes must be preserved, because types with default member initializers
+// such as `TowerTwiddle` overwrite bytes on default-initialization). Caller must ensure
+// `p` is aligned to at least `alignof(T)`.
+//
+// Preserves non-null `reinterpret_cast<T*>(p)` when `count == 0u && p != nullptr`
+// so carving-mode callers checking `!ptr` for overflow/capacity failure keep exact
+// behavior on zero-element arrays.
+template <typename T>
+inline T* start_lifetime_array(void* p, size_t count) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>,
+                  "start_lifetime_array requires trivially copyable T");
+    static_assert(std::is_trivially_destructible_v<T>,
+                  "start_lifetime_array requires trivially destructible T");
+    static_assert(std::is_nothrow_default_constructible_v<T>,
+                  "start_lifetime_array requires nothrow default-constructible T");
+    static_assert(alignof(T) <= size_t{64u},
+                  "start_lifetime_array requires alignof(T) <= 64");
+    if (!p) {
+        return nullptr;
+    }
+    if (count == size_t{0u}) {
+        return reinterpret_cast<T*>(p);
+    }
+    return ::new (p) T[count];
+}
+
 // Single-source-of-truth overflow-checked bump allocator for codec workspaces.
 //   - Sizing mode (`base == nullptr`): accumulates 64B-aligned byte offsets;
 //     sets `overflow = true` on any arithmetic wrap.
@@ -271,12 +307,27 @@ struct CheckedWorkspaceLayout {
 
     template <typename T>
     T* alloc_array(size_t count) noexcept {
+        static_assert(std::is_trivially_copyable_v<T>,
+                      "CheckedWorkspaceLayout::alloc_array requires trivially copyable T");
+        static_assert(std::is_trivially_destructible_v<T>,
+                      "CheckedWorkspaceLayout::alloc_array requires trivially destructible T");
+        static_assert(std::is_nothrow_default_constructible_v<T>,
+                      "CheckedWorkspaceLayout::alloc_array requires nothrow default-constructible T");
+        static_assert(alignof(T) <= size_t{64u},
+                      "CheckedWorkspaceLayout::alloc_array requires alignof(T) <= 64");
         size_t bytes = 0u;
         if (!checked_mul_sz(count, sizeof(T), bytes)) {
             overflow = true;
             return nullptr;
         }
-        return reinterpret_cast<T*>(alloc_bytes(bytes));
+        uint8_t* p = alloc_bytes(bytes);
+        if (!p) {
+            return nullptr;
+        }
+        if (count == size_t{0u}) {
+            return reinterpret_cast<T*>(p);
+        }
+        return ::new (static_cast<void*>(p)) T[count];
     }
 
     template <typename T>
@@ -331,21 +382,6 @@ enum class ErasurePattern : uint8_t {
     UniformRandom,             // (c) Uniform random erasures (E <= N - K)
     BurstAcrossCoset,          // (d) Contiguous burst straddling an affine coset boundary
     AdversarialFrobeniusPair   // (e) Adversarial Frobenius-pair mixes
-};
-
-enum class DecodeMode : uint8_t {
-    RecoverDataOnly = 0,   // Guarantee byte-exact recovery of erased data shards [0..K)
-    RecoverAllErased = 1,  // Guarantee byte-exact recovery of ALL erased shards [0..N)
-};
-
-enum class CodecStatus : int32_t {
-    Ok = 0,
-    InvalidArguments = -1,
-    TooManyErasures = -2,
-    UnalignedBuffer = -3,
-    WorkspaceTooSmall = -4,
-    UnsupportedConfig = -5,
-    InternalError = -6
 };
 
 // Encoding mode for AlgebraicBasis::deg4_extension_poly when frobenius_degree == 4.
@@ -508,6 +544,9 @@ class IErasureCodec {
 public:
     virtual ~IErasureCodec() = default;
 
+    IErasureCodec(const IErasureCodec&) = delete;
+    IErasureCodec& operator=(const IErasureCodec&) = delete;
+
     virtual const char* name() const noexcept = 0;
     virtual CodecFamily family() const noexcept = 0;
     virtual const ScheduleConfig& config() const noexcept = 0;
@@ -627,6 +666,209 @@ public:
         return CodecStatus::UnsupportedConfig;
     }
 
+    // BUG-17 Preflight & Infallible Noexcept Replay Contract for Mode-2 Shard-EC:
+    //   - `preflight_encode_slice_zero_null()` validates every argument, alignment,
+    //     packet-granularity, address-span, and workspace requirement BEFORE Pass 2
+    //     mutates any caller shard.
+    //   - `total_shard_bytes`: when nonzero (recommended for all Mode-2 Shard-EC callers),
+    //     enforces `byte_offset + slice_bytes <= total_shard_bytes` and the GF32 terminal-tail
+    //     invariant (`slice_bytes % 128 == 0 || byte_offset + slice_bytes == total_shard_bytes`
+    //     when `packet_bytes == 128`). When `total_shard_bytes == 0u`, the caller MUST
+    //     independently guarantee that a 64B-mod-128 GF32 slice is strictly terminal.
+    //   - Once `preflight_encode_slice_zero_null()` returns `true` (and Pass 1 succeeded
+    //     on every dirty tile), `encode_slice_zero_null_noexcept()` MUST execute
+    //     deterministically with zero heap allocations, zero thrown exceptions, and
+    //     infallible `CodecStatus::Ok` completion on all built-in engines.
+    virtual bool preflight_encode_slice_zero_null(const void* const* data_shards,
+                                                  size_t byte_offset,
+                                                  uint8_t* const* parity_out,
+                                                  size_t slice_bytes,
+                                                  const CodecWorkspace& workspace,
+                                                  PinnedThreadPool* pool = nullptr,
+                                                  size_t total_shard_bytes = 0u) const noexcept {
+        (void)pool;
+        const ShardECWireDescriptor desc = describe_shard_ec();
+        if (!desc.supports_verify || desc.family == ShardECFamily::Unsupported) {
+            return false;
+        }
+        const ScheduleConfig& sc = config();
+        const size_t pkt = (desc.packet_bytes >= size_t{64u})
+                               ? static_cast<size_t>(desc.packet_bytes)
+                               : size_t{64u};
+        const size_t align = min_shard_alignment();
+        auto is_aligned = [align](const void* p) noexcept -> bool {
+            if (align <= size_t{1u}) return true;
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+            return ((align & (align - size_t{1u})) == 0u) ? ((addr & (align - size_t{1u})) == 0u)
+                                                           : ((addr % align) == 0u);
+        };
+        size_t slice_end = 0u;
+        if (!data_shards || !parity_out ||
+            (slice_bytes & size_t{63u}) != 0u ||
+            (byte_offset % pkt) != 0u ||
+            !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
+            return false;
+        }
+        if (total_shard_bytes != size_t{0u}) {
+            if ((total_shard_bytes & size_t{63u}) != 0u || slice_end > total_shard_bytes) {
+                return false;
+            }
+            if (pkt == size_t{128u} && slice_bytes > size_t{0u} &&
+                (slice_bytes % size_t{128u}) != 0u && slice_end != total_shard_bytes) {
+                return false;
+            }
+        }
+        if (sc.M == 0u || slice_bytes == 0u) {
+            return true;
+        }
+        for (uint32_t j = 0u; j < sc.K; ++j) {
+            if (data_shards[j] != nullptr &&
+                (!is_aligned(data_shards[j]) || !overlap::span_valid(data_shards[j], slice_end))) {
+                return false;
+            }
+        }
+        for (uint32_t r = 0u; r < sc.M; ++r) {
+            if (!parity_out[r] || !is_aligned(parity_out[r]) ||
+                !overlap::span_valid(parity_out[r], slice_bytes)) {
+                return false;
+            }
+        }
+        const size_t req_ws = workspace_bytes(slice_bytes);
+        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+            return false;
+        }
+        if (req_ws > 0u && (!workspace.data() || !is_aligned(workspace.data()) ||
+                            !overlap::span_valid(workspace.data(), workspace.capacity_bytes()))) {
+            return false;
+        }
+        return true;
+    }
+
+    // Non-throwing Mode-2 Shard-EC replay hook (BUG-17). Callers MUST satisfy
+    // `preflight_encode_slice_zero_null(...) == true` before crossing the Pass-2 commit boundary.
+    virtual CodecStatus encode_slice_zero_null_noexcept(const void* const* data_shards,
+                                                        size_t byte_offset,
+                                                        uint8_t* const* parity_out,
+                                                        size_t slice_bytes,
+                                                        CodecWorkspace& workspace,
+                                                        PinnedThreadPool* pool = nullptr) const noexcept {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+        try {
+            return encode_slice_zero_null(data_shards, byte_offset, parity_out,
+                                          slice_bytes, workspace, pool);
+        } catch (...) {
+            return CodecStatus::InternalError;
+        }
+#else
+        return encode_slice_zero_null(data_shards, byte_offset, parity_out,
+                                      slice_bytes, workspace, pool);
+#endif
+    }
+
+    // ------------------------------------------------------------------------
+    // Internal Prepared Repair Plan & Shared Immutable Decode Plan (T0.2 / ALGO-01 / 7.5a)
+    //   - Default fallback snapshots `erased_mask` and delegates to `decode()`, so all
+    //     engines compile and pass independently across parallel tracks.
+    //   - Concrete engines may either override these virtual methods directly OR install a
+    //     static `RepairPlanVtable` via `set_repair_plan_vtable()` inside their `.cpp`
+    //     constructor without editing frozen Track-0 headers.
+    // ------------------------------------------------------------------------
+
+    virtual size_t prepared_repair_workspace_bytes(const PreparedRepairPlan& plan,
+                                                   size_t shard_bytes) const noexcept {
+        if (!plan_matches_this(plan)) {
+            return kWorkspaceOverflow;
+        }
+        if (repair_vtable_ != nullptr && repair_vtable_->workspace_bytes != nullptr) {
+            return repair_vtable_->workspace_bytes(this, repair_ctx_, plan, shard_bytes);
+        }
+        return workspace_bytes(shard_bytes);
+    }
+
+    virtual CodecStatus prepare_repair_plan(const uint8_t* erased_mask,
+                                            DecodeMode mode,
+                                            PreparedRepairPlan& out_plan) const {
+        if (repair_vtable_ != nullptr && repair_vtable_->prepare != nullptr) {
+            PreparedRepairPlan tmp{};
+            const CodecStatus st =
+                repair_vtable_->prepare(this, repair_ctx_, erased_mask, mode, tmp);
+            if (st != CodecStatus::Ok) {
+                out_plan = PreparedRepairPlan{};
+                return st;
+            }
+            if (!plan_matches_this(tmp)) {
+                out_plan = PreparedRepairPlan{};
+                return CodecStatus::InternalError;
+            }
+            out_plan = std::move(tmp);
+            return CodecStatus::Ok;
+        }
+        if (!erased_mask) {
+            out_plan = PreparedRepairPlan{};
+            return CodecStatus::InvalidArguments;
+        }
+        const ScheduleConfig& sc = config();
+        const ShardECWireDescriptor desc = describe_shard_ec();
+        const uint8_t fb = (desc.family != ShardECFamily::Unsupported)
+                               ? desc.field_bits
+                               : static_cast<uint8_t>(sc.symbol_bits);
+        const uint16_t pkt = (desc.family != ShardECFamily::Unsupported)
+                                 ? desc.packet_bytes
+                                 : static_cast<uint16_t>(sc.symbol_bits == 32u ? 128u : 64u);
+        const bool planar = (desc.family != ShardECFamily::Unsupported)
+                                ? desc.planar_altmap
+                                : sc.use_planar_layout;
+        PreparedRepairPlan tmp{};
+        const CodecStatus st = build_repair_descriptor(
+            sc.K, sc.M, fb, pkt, planar, erased_mask, mode, tmp.desc);
+        if (st != CodecStatus::Ok) {
+            out_plan = PreparedRepairPlan{};
+            return st;
+        }
+        tmp.owner_codec = static_cast<const void*>(this);
+        tmp.codec_tag = static_cast<uint64_t>(family());
+        tmp.desc.strategy =
+            (tmp.desc.total_erased_count == 0u ||
+             (mode == DecodeMode::RecoverDataOnly && tmp.desc.erased_data_count == 0u))
+                ? RepairStrategy::ZeroLoss
+                : RepairStrategy::FallbackDecode;
+        out_plan = std::move(tmp);
+        return CodecStatus::Ok;
+    }
+
+    virtual CodecStatus execute_repair_plan(const PreparedRepairPlan& plan,
+                                            uint8_t* const* shards,
+                                            size_t shard_bytes,
+                                            CodecWorkspace& workspace,
+                                            PinnedThreadPool* pool = nullptr) const {
+        if (!plan_matches_this(plan)) {
+            return CodecStatus::InvalidArguments;
+        }
+        if (repair_vtable_ != nullptr && repair_vtable_->execute != nullptr) {
+            return repair_vtable_->execute(this, repair_ctx_, plan, shards,
+                                           shard_bytes, workspace, pool);
+        }
+        return decode(shards, plan.desc.erased_mask.data(), shard_bytes,
+                      workspace, pool, plan.desc.decode_mode);
+    }
+
+    // Convenience helper producing a 7.5a immutable shared decode plan for lockstep multi-stripe
+    // callers sharing one erasure mask across threads (with disjoint outputs, disjoint
+    // workspaces, and `pool == nullptr` or disjoint/externally-serialized `PinnedThreadPool*`).
+    // Self-reprepare safe even if `erased_mask` aliases `out_shared->desc.erased_mask`.
+    CodecStatus prepare_shared_decode_plan(const uint8_t* erased_mask,
+                                           DecodeMode mode,
+                                           SharedDecodePlan& out_shared) const {
+        auto plan = std::make_shared<PreparedRepairPlan>();
+        const CodecStatus st = prepare_repair_plan(erased_mask, mode, *plan);
+        if (st != CodecStatus::Ok) {
+            out_shared.reset();
+            return st;
+        }
+        out_shared = std::move(plan);
+        return CodecStatus::Ok;
+    }
+
     // Optional native-speed LCH block FFT / IFFT hook for Shard-EC Paths B & C:
     //   - Operates in-place on a 64B-aligned slab of `T` rows x `stride` bytes
     //     (`stride % packet_bytes == 0`, row `i` at `slab + i * stride`).
@@ -657,6 +899,31 @@ public:
         (void)pool;
         return false;
     }
+
+protected:
+    IErasureCodec() = default;
+
+    // Install a static `RepairPlanVtable` and optional instance-bound `ctx` (e.g. `impl_.get()`).
+    // Note: `IErasureCodec` deletes copy operations so `repair_ctx_` can never alias another
+    // instance; any movable subclass must explicitly reset `repair_vtable_`/`repair_ctx_` on move.
+    void set_repair_plan_vtable(const RepairPlanVtable* vt,
+                                const void* ctx = nullptr) noexcept {
+        repair_vtable_ = vt;
+        repair_ctx_ = ctx;
+    }
+
+private:
+    bool plan_matches_this(const PreparedRepairPlan& plan) const noexcept {
+        const ScheduleConfig& sc = config();
+        return plan.matches_codec(this) &&
+               plan.valid() &&
+               plan.codec_tag == static_cast<uint64_t>(family()) &&
+               plan.desc.K == sc.K &&
+               plan.desc.M == sc.M;
+    }
+
+    const RepairPlanVtable* repair_vtable_ = nullptr;
+    const void* repair_ctx_ = nullptr;
 };
 
 inline CodecWorkspace make_workspace(const IErasureCodec& codec,

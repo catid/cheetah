@@ -48,7 +48,20 @@
 // Enabled strictly inside x86 AVX2+GFNI leaf TUs:
 //   - GCC/Clang: -mavx2 -mgfni defines both __AVX2__ and __GFNI__
 //   - MSVC:      /arch:AVX2 defines __AVX2__, and CMake adds per-file CHEETAH_ENABLE_GFNI=1
-//                ONLY on the 4 GFNI leaf sources (never on kernels_avx2.cpp or baseline TUs).
+//                ONLY on the 5 GFNI leaf sources (never on kernels_avx2.cpp or baseline TUs).
 #if defined(__AVX2__) && (defined(__GFNI__) || defined(CHEETAH_ENABLE_GFNI))
 # define CHEETAH_HAS_AVX2_GFNI_INTRINSICS 1
+#endif
+
+// Enabled strictly inside x86 plain AVX-512F/BW/VL leaf TUs (no GFNI required):
+//   - GCC/Clang: -mavx512f -mavx512bw -mavx512vl defines __AVX512F__, __AVX512BW__, __AVX512VL__
+//   - MSVC:      /arch:AVX512 defines __AVX512F__, __AVX512BW__, __AVX512VL__
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+# define CHEETAH_HAS_AVX512_BWVL_INTRINSICS 1
+#endif
+
+// Enabled strictly inside x86 AVX-512F/BW/VL + GFNI leaf TUs:
+#if defined(CHEETAH_HAS_AVX512_BWVL_INTRINSICS) && \
+    (defined(__GFNI__) || defined(CHEETAH_ENABLE_AVX512_GFNI))
+# define CHEETAH_HAS_AVX512_GFNI_INTRINSICS 1
 #endif

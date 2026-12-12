@@ -2414,6 +2414,58 @@ void tower_r2_fwd_lo_only_gfni(uint8_t* x,
     }
 }
 
+static CHEETAH_NOINLINE void sub_r2_inv_lo_only_gfni(uint8_t* __restrict x,
+                                                     const uint8_t* __restrict y,
+                                                     uint8_t w8,
+                                                     size_t bytes) noexcept {
+    const __m256i vw = gf256_broadcast_u8(w8);
+    for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
+        auto* xp = reinterpret_cast<__m256i*>(x + pos);
+        const auto* yp = reinterpret_cast<const __m256i*>(y + pos);
+        const __m256i x0 = _mm256_loadu_si256(xp);
+        const __m256i x1 = _mm256_loadu_si256(xp + 1);
+        const __m256i d0 = _mm256_xor_si256(x0, _mm256_loadu_si256(yp));
+        const __m256i d1 = _mm256_xor_si256(x1, _mm256_loadu_si256(yp + 1));
+        _mm256_storeu_si256(xp, _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(d0, vw)));
+        _mm256_storeu_si256(xp + 1, _mm256_xor_si256(x1, _mm256_gf2p8mul_epi8(d1, vw)));
+    }
+}
+
+static CHEETAH_NOINLINE void tower_r2_inv_lo_only_general_gfni(uint8_t* __restrict x,
+                                                               const uint8_t* __restrict y,
+                                                               TowerTwiddle tw,
+                                                               size_t bytes) noexcept {
+    const __m256i vk0 = gf256_broadcast_u8(tw.k0);
+    const __m256i vk1 = gf256_broadcast_u8(tw.k1);
+    const __m256i vk2 = gf256_broadcast_u8(tw.k2);
+    for (size_t pos = 0; pos + 64 <= bytes; pos += 64) {
+        auto* xp = reinterpret_cast<__m256i*>(x + pos);
+        const auto* yp = reinterpret_cast<const __m256i*>(y + pos);
+        const PlanarVec32 vx{_mm256_loadu_si256(xp), _mm256_loadu_si256(xp + 1)};
+        const PlanarVec32 vd{_mm256_xor_si256(vx.lo, _mm256_loadu_si256(yp)),
+                             _mm256_xor_si256(vx.hi, _mm256_loadu_si256(yp + 1))};
+        const PlanarVec32 p = tower_mul_twiddle_vec<TwiddleKind::General>(vd, vk0, vk1, vk2);
+        _mm256_storeu_si256(xp, _mm256_xor_si256(vx.lo, p.lo));
+        _mm256_storeu_si256(xp + 1, _mm256_xor_si256(vx.hi, p.hi));
+    }
+}
+
+void tower_r2_inv_lo_only_gfni(uint8_t* __restrict x,
+                               const uint8_t* __restrict y,
+                               const TowerTwiddle& tw,
+                               size_t bytes) noexcept {
+    if (tw.kind == TwiddleKind::Zero || bytes == 0u) return;
+    if (tw.kind == TwiddleKind::One) {
+        copy_mem_avx2(x, y, bytes);
+        return;
+    }
+    if (tw.kind == TwiddleKind::Subfield) {
+        sub_r2_inv_lo_only_gfni(x, y, tw.k0, bytes);
+    } else {
+        tower_r2_inv_lo_only_general_gfni(x, y, tw, bytes);
+    }
+}
+
 static CHEETAH_NOINLINE void tower_r2_inv_zero_hi_general_1pass(uint8_t* __restrict x,
                                                                   uint8_t* __restrict y,
                                                                   TowerTwiddle tw_1m,
@@ -3147,8 +3199,9 @@ void sub_r8_inv_from_ptrs_gfni(uint8_t* dst_base,
                                       uint8_t present_mask,
                                       const uint8_t* tw7,
                                       size_t bytes) noexcept {
+    if (bytes == 0u) return;
     if (present_mask == 0u) {
-        std::memset(dst_base, 0, 8u * dst_stride);
+        for (uint32_t r = 0u; r < 8u; ++r) std::memset(dst_base + r * dst_stride, 0, bytes);
         return;
     }
     if (present_mask == 0xFFu) {
@@ -3169,8 +3222,9 @@ CHEETAH_NOINLINE void sub_r4_cantor_inv_from_ptrs_gfni(uint8_t* __restrict dst_b
                                                                 uint8_t m01,
                                                                 uint8_t m23,
                                                                 size_t bytes) noexcept {
+    if (bytes == 0u) return;
     if (present_mask == 0u) {
-        std::memset(dst_base, 0, 4u * dst_stride);
+        for (uint32_t r = 0u; r < 4u; ++r) std::memset(dst_base + r * dst_stride, 0, bytes);
         return;
     }
     const __m256i v02 = gf256_broadcast_u8(m02);

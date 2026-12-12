@@ -8,6 +8,7 @@
       - Releases the GIL around every C codec & staging operation
       - Zero-copy fast path for 64-byte aligned PEP 3118 buffers (AlignedBuffer,
         mmap, 64B-aligned NumPy arrays) with transparent 64B staging fallback
+      - Thread-safe stack fast-path (K + R <= 64, 0 wrapper heap mallocs)
       - O(M log M) range-overlap checker preventing C aliasing UB
       - Atomic Verify-Then-Commit preservation across all Shard-EC operations
 */
@@ -22,6 +23,8 @@
 #include <string.h>
 
 #include "cheetah.h"
+
+#define CHEETAH_PY_STACK_MAX 64u
 
 /* ============================================================================
    Module Exception Hierarchy (PEP 3121 Module-Owned State)
@@ -96,20 +99,26 @@ static void raise_cheetah_error(CheetahResult rc, const char* detail) {
         return;
     }
     PyObject* code_obj = PyLong_FromLong((long)rc);
-    if (code_obj != NULL) {
-        (void)PyObject_SetAttrString(err, "code", code_obj);
-        Py_DECREF(code_obj);
+    if (code_obj == NULL || PyObject_SetAttrString(err, "code", code_obj) < 0) {
+        Py_XDECREF(code_obj);
+        Py_DECREF(err);
+        return;
     }
+    Py_DECREF(code_obj);
     PyErr_SetObject(exc_cls, err);
     Py_DECREF(err);
 }
 
 /* ============================================================================
-   Helpers: Overflow-Safe Math & O(M log M) Memory Overlap Validation
+   Helpers: Strict Integer Parsing, Overflow-Safe Math & Overlap Validation
    ============================================================================ */
 
 static int parse_u32_strict(PyObject* obj, uint32_t* out, uint32_t max_val,
                             CheetahResult err_code, const char* name) {
+    if (PyBool_Check(obj)) {
+        PyErr_Format(PyExc_TypeError, "%s must be an integer, not bool", name);
+        return -1;
+    }
     PyObject* idx = PyNumber_Index(obj);
     if (idx == NULL) {
         return -1;
@@ -127,6 +136,72 @@ static int parse_u32_strict(PyObject* obj, uint32_t* out, uint32_t max_val,
         return -1;
     }
     *out = (uint32_t)v;
+    return 0;
+}
+
+static int parse_shard_bytes_strict(PyObject* obj, size_t* out) {
+    if (PyBool_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "shard_bytes must be an integer, not bool");
+        return -1;
+    }
+    PyObject* idx = PyNumber_Index(obj);
+    if (idx == NULL) {
+        return -1;
+    }
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(idx, &overflow);
+    Py_DECREF(idx);
+    if (v == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    const size_t max_sb = SIZE_MAX / 4u;
+    if (overflow != 0 || v <= 0 ||
+        (unsigned long long)v > (unsigned long long)max_sb ||
+        ((size_t)v & 63u) != 0u) {
+        raise_cheetah_error(
+            CHEETAH_INVALID_SIZE,
+            "shard_bytes must be > 0, <= SIZE_MAX/4, and a multiple of 64");
+        return -1;
+    }
+    *out = (size_t)v;
+    return 0;
+}
+
+/* Parse optional max_locations argument (None or -1 => default; >= 0 clamped to R / 2u).
+   Because bounded-distance RS decoding satisfies 2*e + s <= R, any successful call has
+   num_errors <= R / 2u, so clamping to R / 2u preserves exact report & truncation
+   semantics while preventing 64 MiB DoS allocations from huge max_locations requests. */
+static int parse_max_locations_strict(PyObject* obj, uint32_t R, uint32_t* out_max_loc) {
+    const uint32_t limit = R / 2u;
+    if (obj == NULL || obj == Py_None) {
+        *out_max_loc = limit;
+        return 0;
+    }
+    if (PyBool_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "max_locations must be an integer, not bool");
+        return -1;
+    }
+    PyObject* idx = PyNumber_Index(obj);
+    if (idx == NULL) {
+        return -1;
+    }
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(idx, &overflow);
+    Py_DECREF(idx);
+    if (v == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    if (overflow < 0 || (overflow == 0 && v < -1)) {
+        raise_cheetah_error(
+            CHEETAH_INVALID_ARGUMENT,
+            "max_locations must be >= 0 (or -1 for default)");
+        return -1;
+    }
+    if (overflow > 0 || v == -1 || (unsigned long long)v > (unsigned long long)limit) {
+        *out_max_loc = limit;
+    } else {
+        *out_max_loc = (uint32_t)v;
+    }
     return 0;
 }
 
@@ -156,6 +231,12 @@ typedef struct {
     uint8_t writable;
 } MemInterval;
 
+static int mem_interval_lt(const MemInterval* a, const MemInterval* b) {
+    if (a->start != b->start) return a->start < b->start;
+    if (a->writable != b->writable) return a->writable != 0u;
+    return a->end < b->end;
+}
+
 static int cmp_mem_interval(const void* lhs, const void* rhs) {
     const MemInterval* a = (const MemInterval*)lhs;
     const MemInterval* b = (const MemInterval*)rhs;
@@ -171,13 +252,35 @@ static int cmp_mem_interval(const void* lhs, const void* rhs) {
     return 0;
 }
 
-static int check_intervals_no_write_overlap(MemInterval* ivs, size_t count) {
+static int check_intervals_no_write_overlap_ex(MemInterval* ivs,
+                                               size_t count,
+                                               int reject_partial_ro_overlap,
+                                               int* out_has_ro_dedup) {
+    if (out_has_ro_dedup != NULL) {
+        *out_has_ro_dedup = 0;
+    }
     if (count <= 1u) {
         return 0;
     }
-    qsort(ivs, count, sizeof(MemInterval), cmp_mem_interval);
+    if (count <= 32u) {
+        for (size_t i = 1u; i < count; ++i) {
+            MemInterval key = ivs[i];
+            size_t j = i;
+            while (j > 0u && mem_interval_lt(&key, &ivs[j - 1u])) {
+                ivs[j] = ivs[j - 1u];
+                --j;
+            }
+            ivs[j] = key;
+        }
+    } else {
+        qsort(ivs, count, sizeof(MemInterval), cmp_mem_interval);
+    }
     uintptr_t max_end = 0u;
     uintptr_t max_w_end = 0u;
+    int has_ro = 0;
+    uintptr_t prev_ro_s = 0u;
+    uintptr_t prev_ro_e = 0u;
+    uintptr_t max_ro_end = 0u;
     for (size_t i = 0u; i < count; ++i) {
         const uintptr_t s = ivs[i].start;
         const uintptr_t e = ivs[i].end;
@@ -198,12 +301,34 @@ static int check_intervals_no_write_overlap(MemInterval* ivs, size_t count) {
                     "input shard buffers must not overlap writable output or workspace buffers");
                 return -1;
             }
+            if (reject_partial_ro_overlap && has_ro) {
+                if (s == prev_ro_s && e == prev_ro_e) {
+                    if (out_has_ro_dedup != NULL) {
+                        *out_has_ro_dedup = 1;
+                    }
+                } else if (s < max_ro_end) {
+                    raise_cheetah_error(
+                        CHEETAH_INVALID_ARGUMENT,
+                        "surviving shard buffers must not partially overlap");
+                    return -1;
+                }
+            }
+            prev_ro_s = s;
+            prev_ro_e = e;
+            if (e > max_ro_end) {
+                max_ro_end = e;
+            }
+            has_ro = 1;
         }
         if (e > max_end) {
             max_end = e;
         }
     }
     return 0;
+}
+
+static int check_intervals_no_write_overlap(MemInterval* ivs, size_t count) {
+    return check_intervals_no_write_overlap_ex(ivs, count, 0, NULL);
 }
 
 static int push_interval(MemInterval* ivs, size_t* idx, const void* ptr, size_t len, uint8_t writable) {
@@ -230,12 +355,14 @@ typedef struct {
     uint32_t count;
     Py_buffer* views;
     uint8_t* present;
+    int heap_owned;
 } BufferList;
 
 static void buffer_list_init(BufferList* bl) {
     bl->count = 0u;
     bl->views = NULL;
     bl->present = NULL;
+    bl->heap_owned = 0;
 }
 
 static void buffer_list_release(BufferList* bl) {
@@ -246,34 +373,69 @@ static void buffer_list_release(BufferList* bl) {
             }
         }
     }
-    free(bl->views);
-    free(bl->present);
+    if (bl->heap_owned) {
+        free(bl->views);
+        free(bl->present);
+    }
     bl->views = NULL;
     bl->present = NULL;
     bl->count = 0u;
+    bl->heap_owned = 0;
 }
 
 /* Acquire a Python sequence of `expected_count` buffer-like objects (or None when allowed).
    If `need_mask != NULL`, only slots with `need_mask[i] != 0` are acquired (other slots are
-   ignored without touching the corresponding Python object, matching cheetah.h unread-slot rules). */
-static int buffer_list_acquire(PyObject* seq_obj,
-                               uint32_t expected_count,
-                               int writable,
-                               int allow_none,
-                               const uint8_t* need_mask,
-                               const char* arg_name,
-                               BufferList* out,
-                               size_t* io_shard_bytes) {
+   ignored without touching the corresponding Python object, matching cheetah.h unread-slot rules).
+   Uses caller-provided stack arrays when `expected_count <= stack_cap` for zero wrapper mallocs. */
+static int buffer_list_acquire_ex(PyObject* seq_obj,
+                                  uint32_t expected_count,
+                                  int writable,
+                                  int allow_none,
+                                  const uint8_t* need_mask,
+                                  const char* arg_name,
+                                  BufferList* out,
+                                  size_t* io_shard_bytes,
+                                  Py_buffer* stack_views,
+                                  uint8_t* stack_present,
+                                  uint32_t stack_cap) {
     buffer_list_init(out);
-    /* Snapshot into an immutable tuple so reentrant __buffer__ callbacks on an
-       element cannot mutate/reallocate a caller-owned list mid-iteration. */
-    PyObject* tup = PySequence_Tuple(seq_obj);
-    if (tup == NULL) {
-        return -1;
+
+    PyObject* tup = NULL;
+    PyObject* stack_items[CHEETAH_PY_STACK_MAX];
+    int use_stack_snap = 0;
+    int use_direct_tuple = 0;
+    Py_ssize_t seq_len = 0;
+
+    if (PyTuple_CheckExact(seq_obj)) {
+        use_direct_tuple = 1;
+        seq_len = PyTuple_GET_SIZE(seq_obj);
+    } else if (PyList_CheckExact(seq_obj) && expected_count <= CHEETAH_PY_STACK_MAX) {
+        seq_len = PyList_GET_SIZE(seq_obj);
+        if (seq_len == (Py_ssize_t)expected_count) {
+            /* Snapshot strong refs into C stack BEFORE any __buffer__ callback can execute
+               and mutate/reallocate the caller's list mid-iteration. */
+            use_stack_snap = 1;
+            for (uint32_t i = 0u; i < expected_count; ++i) {
+                if (need_mask != NULL && !need_mask[i]) {
+                    stack_items[i] = NULL;
+                } else {
+                    PyObject* it = PyList_GET_ITEM(seq_obj, (Py_ssize_t)i);
+                    Py_INCREF(it);
+                    stack_items[i] = it;
+                }
+            }
+        }
+    } else {
+        /* General sequence: snapshot into an immutable tuple for reentrant __buffer__ safety. */
+        tup = PySequence_Tuple(seq_obj);
+        if (tup == NULL) {
+            return -1;
+        }
+        seq_len = PyTuple_GET_SIZE(tup);
     }
-    const Py_ssize_t seq_len = PyTuple_GET_SIZE(tup);
+
     if (seq_len != (Py_ssize_t)expected_count) {
-        Py_DECREF(tup);
+        Py_XDECREF(tup);
         char msg[160];
         snprintf(msg, sizeof(msg), "%s length must be %u (got %zd)", arg_name, expected_count, seq_len);
         raise_cheetah_error(CHEETAH_INVALID_COUNTS, msg);
@@ -281,74 +443,92 @@ static int buffer_list_acquire(PyObject* seq_obj,
     }
 
     if (expected_count == 0u) {
-        Py_DECREF(tup);
+        Py_XDECREF(tup);
         return 0;
     }
 
-    out->views = (Py_buffer*)calloc(expected_count, sizeof(Py_buffer));
-    out->present = (uint8_t*)calloc(expected_count, sizeof(uint8_t));
-    if (out->views == NULL || out->present == NULL) {
-        Py_DECREF(tup);
-        buffer_list_release(out);
-        PyErr_NoMemory();
-        return -1;
+    if (stack_views != NULL && stack_present != NULL && expected_count <= stack_cap) {
+        out->views = stack_views;
+        out->present = stack_present;
+        memset(out->present, 0, expected_count);
+        out->heap_owned = 0;
+    } else {
+        out->views = (Py_buffer*)calloc(expected_count, sizeof(Py_buffer));
+        out->present = (uint8_t*)calloc(expected_count, sizeof(uint8_t));
+        out->heap_owned = 1;
+        if (out->views == NULL || out->present == NULL) {
+            if (use_stack_snap) {
+                for (uint32_t i = 0u; i < expected_count; ++i) Py_XDECREF(stack_items[i]);
+            }
+            Py_XDECREF(tup);
+            buffer_list_release(out);
+            PyErr_NoMemory();
+            return -1;
+        }
     }
     out->count = expected_count;
 
     const int buf_flags = writable ? PyBUF_WRITABLE : PyBUF_SIMPLE;
     const size_t max_shard_bytes = SIZE_MAX / 4u;
+    int status = 0;
 
     for (uint32_t i = 0u; i < expected_count; ++i) {
         if (need_mask != NULL && !need_mask[i]) {
             continue;
         }
-        PyObject* item = PyTuple_GET_ITEM(tup, (Py_ssize_t)i);
+        PyObject* item = use_stack_snap
+                             ? stack_items[i]
+                             : PyTuple_GET_ITEM(use_direct_tuple ? seq_obj : tup, (Py_ssize_t)i);
         if (item == Py_None) {
             if (!allow_none) {
-                Py_DECREF(tup);
-                buffer_list_release(out);
                 char msg[160];
                 snprintf(msg, sizeof(msg), "%s[%u] must not be None", arg_name, i);
                 raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, msg);
-                return -1;
+                status = -1;
+                break;
             }
             continue;
         }
         if (PyObject_GetBuffer(item, &out->views[i], buf_flags) != 0) {
-            Py_DECREF(tup);
-            buffer_list_release(out);
-            return -1;
+            status = -1;
+            break;
         }
         out->present[i] = 1u;
 
         const Py_ssize_t blen = out->views[i].len;
         if (blen <= 0 || (size_t)blen > max_shard_bytes || ((size_t)blen & 63u) != 0u) {
-            Py_DECREF(tup);
-            buffer_list_release(out);
             char msg[160];
             snprintf(msg, sizeof(msg),
                      "%s[%u] size (%zd) must be > 0 and a multiple of 64 bytes",
                      arg_name, i, blen);
             raise_cheetah_error(CHEETAH_INVALID_SIZE, msg);
-            return -1;
+            status = -1;
+            break;
         }
         const size_t ulen = (size_t)blen;
         if (*io_shard_bytes == 0u) {
             *io_shard_bytes = ulen;
         } else if (ulen != *io_shard_bytes) {
-            Py_DECREF(tup);
-            buffer_list_release(out);
             char msg[192];
             snprintf(msg, sizeof(msg),
                      "%s[%u] size (%zu) does not match expected shard_bytes (%zu)",
                      arg_name, i, ulen, *io_shard_bytes);
             raise_cheetah_error(CHEETAH_INVALID_SIZE, msg);
-            return -1;
+            status = -1;
+            break;
         }
     }
 
-    Py_DECREF(tup);
-    return 0;
+    if (use_stack_snap) {
+        for (uint32_t i = 0u; i < expected_count; ++i) {
+            Py_XDECREF(stack_items[i]);
+        }
+    }
+    Py_XDECREF(tup);
+    if (status != 0) {
+        buffer_list_release(out);
+    }
+    return status;
 }
 
 typedef struct {
@@ -472,37 +652,64 @@ static void AlignedBuffer_dealloc(AlignedBufferObject* self) {
 
 static int AlignedBuffer_init(AlignedBufferObject* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {"size", "fill", NULL};
-    Py_ssize_t req_size = 0;
-    int fill = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "n|i", kwlist, &req_size, &fill)) {
+    PyObject* size_obj = NULL;
+    PyObject* fill_obj = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O", kwlist, &size_obj, &fill_obj)) {
         return -1;
+    }
+    if (PyBool_Check(size_obj)) {
+        PyErr_SetString(PyExc_TypeError, "size must be an integer, not bool");
+        return -1;
+    }
+    Py_ssize_t req_size = PyNumber_AsSsize_t(size_obj, PyExc_OverflowError);
+    if (req_size == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    int fill = 0;
+    if (fill_obj != NULL) {
+        if (PyBool_Check(fill_obj)) {
+            PyErr_SetString(PyExc_TypeError, "fill must be an integer, not bool");
+            return -1;
+        }
+        PyObject* fill_idx = PyNumber_Index(fill_obj);
+        if (fill_idx == NULL) {
+            return -1;
+        }
+        int overflow = 0;
+        long fill_v = PyLong_AsLongAndOverflow(fill_idx, &overflow);
+        Py_DECREF(fill_idx);
+        if (fill_v == -1 && PyErr_Occurred()) {
+            return -1;
+        }
+        if (overflow != 0 || fill_v < 0 || fill_v > 255) {
+            PyErr_SetString(PyExc_ValueError, "fill byte must be in range 0..255");
+            return -1;
+        }
+        fill = (int)fill_v;
     }
     if (req_size < 0) {
         PyErr_SetString(PyExc_ValueError, "size must be >= 0");
-        return -1;
-    }
-    if (fill < 0 || fill > 255) {
-        PyErr_SetString(PyExc_ValueError, "fill byte must be in range 0..255");
         return -1;
     }
     if (self->exports > 0) {
         PyErr_SetString(PyExc_BufferError, "cannot reinitialize AlignedBuffer while exported");
         return -1;
     }
-    if (self->data != NULL) {
-        cheetah_free_aligned(self->data);
-        self->data = NULL;
-        self->size = 0u;
-    }
+    /* Transactional reallocation (BUG-22): acquire replacement storage BEFORE freeing old buffer. */
+    void* new_data = NULL;
     if (req_size > 0) {
-        self->data = cheetah_alloc_aligned((size_t)req_size);
-        if (self->data == NULL) {
+        new_data = cheetah_alloc_aligned((size_t)req_size);
+        if (new_data == NULL) {
             PyErr_NoMemory();
             return -1;
         }
-        memset(self->data, fill, (size_t)req_size);
-        self->size = (size_t)req_size;
+        memset(new_data, fill, (size_t)req_size);
     }
+    if (self->data != NULL) {
+        cheetah_free_aligned(self->data);
+    }
+    self->data = new_data;
+    self->size = (size_t)req_size;
     return 0;
 }
 
@@ -557,7 +764,16 @@ static PyObject* AlignedBuffer_tobytes(AlignedBufferObject* self, PyObject* igno
 }
 
 static PyObject* AlignedBuffer_fill(AlignedBufferObject* self, PyObject* arg) {
-    long val = PyLong_AsLong(arg);
+    if (PyBool_Check(arg)) {
+        PyErr_SetString(PyExc_TypeError, "fill byte must be an integer, not bool");
+        return NULL;
+    }
+    PyObject* idx = PyNumber_Index(arg);
+    if (idx == NULL) {
+        return NULL;
+    }
+    long val = PyLong_AsLong(idx);
+    Py_DECREF(idx);
     if (val == -1 && PyErr_Occurred()) {
         return NULL;
     }
@@ -661,24 +877,45 @@ static PyObject* Plan_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {"k", "r", "shard_bytes", "engine", "cpu_isa", "num_threads", NULL};
     PyObject* k_obj = NULL;
     PyObject* r_obj = NULL;
-    Py_ssize_t shard_bytes_ss = 4096;
-    int engine_i = (int)CHEETAH_ENGINE_AUTO;
-    int isa_i = (int)CHEETAH_ISA_AUTO;
+    PyObject* sb_obj = NULL;
+    PyObject* engine_obj = NULL;
+    PyObject* isa_obj = NULL;
     PyObject* threads_obj = NULL;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|niiO", kwlist,
-                                     &k_obj, &r_obj, &shard_bytes_ss,
-                                     &engine_i, &isa_i, &threads_obj)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|OOOO", kwlist,
+                                     &k_obj, &r_obj, &sb_obj,
+                                     &engine_obj, &isa_obj, &threads_obj)) {
         return NULL;
     }
     uint32_t k_u32 = 0u;
     uint32_t r_u32 = 0u;
+    size_t shard_bytes = 4096u;
+    uint32_t engine_u32 = (uint32_t)CHEETAH_ENGINE_AUTO;
+    uint32_t isa_u32 = (uint32_t)CHEETAH_ISA_AUTO;
     uint32_t threads_u32 = 1u;
+
     if (parse_u32_strict(k_obj, &k_u32, CHEETAH_MAX_SHARDS, CHEETAH_INVALID_COUNTS, "k") != 0) {
         return NULL;
     }
     if (parse_u32_strict(r_obj, &r_u32, CHEETAH_MAX_SHARDS, CHEETAH_INVALID_COUNTS, "r") != 0) {
         return NULL;
+    }
+    if (sb_obj != NULL) {
+        if (parse_shard_bytes_strict(sb_obj, &shard_bytes) != 0) {
+            return NULL;
+        }
+    }
+    if (engine_obj != NULL) {
+        if (parse_u32_strict(engine_obj, &engine_u32, (uint32_t)CHEETAH_ENGINE_TOWER_LCH,
+                             CHEETAH_INVALID_ARGUMENT, "engine") != 0) {
+            return NULL;
+        }
+    }
+    if (isa_obj != NULL) {
+        if (parse_u32_strict(isa_obj, &isa_u32, (uint32_t)CHEETAH_ISA_AVX512,
+                             CHEETAH_INVALID_ARGUMENT, "cpu_isa") != 0) {
+            return NULL;
+        }
     }
     if (threads_obj != NULL) {
         if (parse_u32_strict(threads_obj, &threads_u32, UINT32_MAX,
@@ -691,29 +928,16 @@ static PyObject* Plan_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
                             "require 1 <= k and k + r <= 16777216");
         return NULL;
     }
-    if (shard_bytes_ss <= 0 || ((size_t)shard_bytes_ss & 63u) != 0u) {
-        raise_cheetah_error(CHEETAH_INVALID_SIZE,
-                            "shard_bytes must be > 0 and a multiple of 64");
-        return NULL;
-    }
-    if (engine_i < 0 || engine_i > (int)CHEETAH_ENGINE_TOWER_LCH) {
-        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "invalid engine value");
-        return NULL;
-    }
-    if (isa_i < 0 || isa_i > (int)CHEETAH_ISA_AVX512_GFNI) {
-        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "invalid cpu_isa value");
-        return NULL;
-    }
 
     CheetahOptions opts = cheetah_options_default();
-    opts.engine = (CheetahEngine)engine_i;
-    opts.cpu_isa = (CheetahCpuIsa)isa_i;
+    opts.engine = (CheetahEngine)engine_u32;
+    opts.cpu_isa = (CheetahCpuIsa)isa_u32;
     opts.num_threads = threads_u32;
 
     CheetahPlan* plan = NULL;
     CheetahResult rc = CHEETAH_SUCCESS;
     Py_BEGIN_ALLOW_THREADS
-    rc = cheetah_plan_create(k_u32, r_u32, (size_t)shard_bytes_ss, &opts, &plan);
+    rc = cheetah_plan_create(k_u32, r_u32, shard_bytes, &opts, &plan);
     Py_END_ALLOW_THREADS
 
     if (rc != CHEETAH_SUCCESS) {
@@ -763,33 +987,31 @@ static PyObject* Plan_get_num_threads(PlanObject* self, void* closure) {
 }
 
 static PyObject* Plan_workspace_bytes(PlanObject* self, PyObject* arg) {
-    Py_ssize_t sb = PyLong_AsSsize_t(arg);
-    if (sb == -1 && PyErr_Occurred()) return NULL;
-    if (sb <= 0 || ((size_t)sb & 63u) != 0u) {
-        raise_cheetah_error(CHEETAH_INVALID_SIZE, "shard_bytes must be > 0 and a multiple of 64");
+    size_t sb = 0u;
+    if (parse_shard_bytes_strict(arg, &sb) != 0) return NULL;
+    const size_t res = cheetah_plan_workspace_bytes(self->plan, sb);
+    if (self->r > 0u && res == 0u) {
+        raise_cheetah_error(CHEETAH_INVALID_SIZE, "workspace size overflow");
         return NULL;
     }
-    return PyLong_FromSize_t(cheetah_plan_workspace_bytes(self->plan, (size_t)sb));
+    return PyLong_FromSize_t(res);
 }
 
 static PyObject* Plan_verify_workspace_bytes(PlanObject* self, PyObject* arg) {
-    Py_ssize_t sb = PyLong_AsSsize_t(arg);
-    if (sb == -1 && PyErr_Occurred()) return NULL;
-    if (sb <= 0 || ((size_t)sb & 63u) != 0u) {
-        raise_cheetah_error(CHEETAH_INVALID_SIZE, "shard_bytes must be > 0 and a multiple of 64");
-        return NULL;
-    }
-    return PyLong_FromSize_t(cheetah_plan_verify_workspace_bytes(self->plan, (size_t)sb));
+    size_t sb = 0u;
+    if (parse_shard_bytes_strict(arg, &sb) != 0) return NULL;
+    return PyLong_FromSize_t(cheetah_plan_verify_workspace_bytes(self->plan, sb));
 }
 
 static PyObject* Plan_correct_workspace_bytes(PlanObject* self, PyObject* arg) {
-    Py_ssize_t sb = PyLong_AsSsize_t(arg);
-    if (sb == -1 && PyErr_Occurred()) return NULL;
-    if (sb <= 0 || ((size_t)sb & 63u) != 0u) {
-        raise_cheetah_error(CHEETAH_INVALID_SIZE, "shard_bytes must be > 0 and a multiple of 64");
+    size_t sb = 0u;
+    if (parse_shard_bytes_strict(arg, &sb) != 0) return NULL;
+    const size_t res = cheetah_plan_correct_workspace_bytes(self->plan, sb);
+    if (self->r > 0u && res == 0u) {
+        raise_cheetah_error(CHEETAH_INVALID_SIZE, "correct workspace size overflow");
         return NULL;
     }
-    return PyLong_FromSize_t(cheetah_plan_correct_workspace_bytes(self->plan, (size_t)sb));
+    return PyLong_FromSize_t(res);
 }
 
 /* --- encode_into(data_shards, parity_out, workspace=None) --- */
@@ -804,6 +1026,16 @@ static PyObject* Plan_encode_into(PlanObject* self, PyObject* args, PyObject* kw
 
     const uint32_t K = self->k;
     const uint32_t R = self->r;
+    const int use_stack = ((uint64_t)K + (uint64_t)R <= (uint64_t)CHEETAH_PY_STACK_MAX);
+
+    Py_buffer st_views[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres[CHEETAH_PY_STACK_MAX];
+    MemInterval st_ivs[CHEETAH_PY_STACK_MAX + 1u];
+    const void* st_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_ptrs[CHEETAH_PY_STACK_MAX];
+    uint32_t st_unaligned_in[CHEETAH_PY_STACK_MAX];
+    uint32_t st_unaligned_out[CHEETAH_PY_STACK_MAX];
+
     BufferList data_bl, par_bl;
     WorkspaceHolder ws;
     buffer_list_init(&data_bl);
@@ -819,8 +1051,14 @@ static PyObject* Plan_encode_into(PlanObject* self, PyObject* args, PyObject* kw
     PyObject* ret = NULL;
 
     size_t S = 0u;
-    if (buffer_list_acquire(data_obj, K, 0, 0, NULL, "data_shards", &data_bl, &S) != 0) goto cleanup;
-    if (buffer_list_acquire(parity_obj, R, 1, 0, NULL, "parity_out", &par_bl, &S) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(data_obj, K, 0, 0, NULL, "data_shards", &data_bl, &S,
+                               use_stack ? st_views : NULL,
+                               use_stack ? st_pres : NULL,
+                               use_stack ? K : 0u) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(parity_obj, R, 1, 0, NULL, "parity_out", &par_bl, &S,
+                               use_stack ? (st_views + K) : NULL,
+                               use_stack ? (st_pres + K) : NULL,
+                               use_stack ? R : 0u) != 0) goto cleanup;
 
     if (R == 0u) {
         Py_INCREF(Py_None);
@@ -832,10 +1070,14 @@ static PyObject* Plan_encode_into(PlanObject* self, PyObject* args, PyObject* kw
     if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
 
     const size_t max_iv = (size_t)K + (size_t)R + (ws.has_view ? 1u : 0u);
-    ivs = (MemInterval*)malloc(max_iv * sizeof(MemInterval));
-    if (ivs == NULL) {
-        PyErr_NoMemory();
-        goto cleanup;
+    if (use_stack) {
+        ivs = st_ivs;
+    } else {
+        ivs = (MemInterval*)malloc(max_iv * sizeof(MemInterval));
+        if (ivs == NULL) {
+            PyErr_NoMemory();
+            goto cleanup;
+        }
     }
     size_t iv_n = 0u;
     for (uint32_t i = 0u; i < K; ++i) {
@@ -849,11 +1091,16 @@ static PyObject* Plan_encode_into(PlanObject* self, PyObject* args, PyObject* kw
     }
     if (check_intervals_no_write_overlap(ivs, iv_n) != 0) goto cleanup;
 
-    orig_ptrs = (const void**)malloc((size_t)K * sizeof(const void*));
-    rec_ptrs = (void**)malloc((size_t)R * sizeof(void*));
-    if (orig_ptrs == NULL || rec_ptrs == NULL) {
-        PyErr_NoMemory();
-        goto cleanup;
+    if (use_stack) {
+        orig_ptrs = st_orig_ptrs;
+        rec_ptrs = st_rec_ptrs;
+    } else {
+        orig_ptrs = (const void**)malloc((size_t)K * sizeof(const void*));
+        rec_ptrs = (void**)malloc((size_t)R * sizeof(void*));
+        if (orig_ptrs == NULL || rec_ptrs == NULL) {
+            PyErr_NoMemory();
+            goto cleanup;
+        }
     }
 
     size_t n_stage_in = 0u;
@@ -877,14 +1124,14 @@ static PyObject* Plan_encode_into(PlanObject* self, PyObject* args, PyObject* kw
             goto cleanup;
         }
         if (n_stage_in > 0u) {
-            unaligned_in = (uint32_t*)malloc(n_stage_in * sizeof(uint32_t));
+            unaligned_in = use_stack ? st_unaligned_in : (uint32_t*)malloc(n_stage_in * sizeof(uint32_t));
             if (unaligned_in == NULL) {
                 PyErr_NoMemory();
                 goto cleanup;
             }
         }
         if (n_stage_out > 0u) {
-            unaligned_out = (uint32_t*)malloc(n_stage_out * sizeof(uint32_t));
+            unaligned_out = use_stack ? st_unaligned_out : (uint32_t*)malloc(n_stage_out * sizeof(uint32_t));
             if (unaligned_out == NULL) {
                 PyErr_NoMemory();
                 goto cleanup;
@@ -937,12 +1184,12 @@ static PyObject* Plan_encode_into(PlanObject* self, PyObject* args, PyObject* kw
     ret = Py_None;
 
 cleanup:
-    free(ivs);
-    free(unaligned_in);
-    free(unaligned_out);
+    if (ivs != NULL && ivs != st_ivs) free(ivs);
+    if (unaligned_in != NULL && unaligned_in != st_unaligned_in) free(unaligned_in);
+    if (unaligned_out != NULL && unaligned_out != st_unaligned_out) free(unaligned_out);
     if (stage_slab != NULL) cheetah_free_aligned(stage_slab);
-    free(orig_ptrs);
-    free(rec_ptrs);
+    if (orig_ptrs != NULL && orig_ptrs != st_orig_ptrs) free(orig_ptrs);
+    if (rec_ptrs != NULL && rec_ptrs != st_rec_ptrs) free(rec_ptrs);
     workspace_holder_release(&ws);
     buffer_list_release(&par_bl);
     buffer_list_release(&data_bl);
@@ -960,6 +1207,15 @@ static PyObject* Plan_encode_bytes(PlanObject* self, PyObject* args, PyObject* k
 
     const uint32_t K = self->k;
     const uint32_t R = self->r;
+    const int use_stack = ((uint64_t)K + (uint64_t)R <= (uint64_t)CHEETAH_PY_STACK_MAX);
+
+    Py_buffer st_views[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres[CHEETAH_PY_STACK_MAX];
+    MemInterval st_ivs[CHEETAH_PY_STACK_MAX + 1u];
+    const void* st_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_ptrs[CHEETAH_PY_STACK_MAX];
+    uint32_t st_unaligned_in[CHEETAH_PY_STACK_MAX];
+
     BufferList data_bl;
     WorkspaceHolder ws;
     buffer_list_init(&data_bl);
@@ -973,7 +1229,10 @@ static PyObject* Plan_encode_bytes(PlanObject* self, PyObject* args, PyObject* k
     PyObject* ret = NULL;
 
     size_t S = 0u;
-    if (buffer_list_acquire(data_obj, K, 0, 0, NULL, "data_shards", &data_bl, &S) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(data_obj, K, 0, 0, NULL, "data_shards", &data_bl, &S,
+                               use_stack ? st_views : NULL,
+                               use_stack ? st_pres : NULL,
+                               use_stack ? K : 0u) != 0) goto cleanup;
 
     if (R == 0u) {
         ret = PyList_New(0);
@@ -984,10 +1243,14 @@ static PyObject* Plan_encode_bytes(PlanObject* self, PyObject* args, PyObject* k
     if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
 
     if (ws.has_view && ws.ptr != NULL) {
-        ivs = (MemInterval*)malloc(((size_t)K + 1u) * sizeof(MemInterval));
-        if (ivs == NULL) {
-            PyErr_NoMemory();
-            goto cleanup;
+        if (use_stack) {
+            ivs = st_ivs;
+        } else {
+            ivs = (MemInterval*)malloc(((size_t)K + 1u) * sizeof(MemInterval));
+            if (ivs == NULL) {
+                PyErr_NoMemory();
+                goto cleanup;
+            }
         }
         size_t iv_n = 0u;
         for (uint32_t i = 0u; i < K; ++i) {
@@ -1009,14 +1272,19 @@ static PyObject* Plan_encode_bytes(PlanObject* self, PyObject* args, PyObject* k
         goto cleanup;
     }
     slab = (uint8_t*)cheetah_alloc_aligned(slab_bytes);
-    orig_ptrs = (const void**)malloc((size_t)K * sizeof(const void*));
-    rec_ptrs = (void**)malloc((size_t)R * sizeof(void*));
+    if (use_stack) {
+        orig_ptrs = st_orig_ptrs;
+        rec_ptrs = st_rec_ptrs;
+    } else {
+        orig_ptrs = (const void**)malloc((size_t)K * sizeof(const void*));
+        rec_ptrs = (void**)malloc((size_t)R * sizeof(void*));
+    }
     if (slab == NULL || orig_ptrs == NULL || rec_ptrs == NULL) {
         PyErr_NoMemory();
         goto cleanup;
     }
     if (n_stage_in > 0u) {
-        unaligned_in = (uint32_t*)malloc(n_stage_in * sizeof(uint32_t));
+        unaligned_in = use_stack ? st_unaligned_in : (uint32_t*)malloc(n_stage_in * sizeof(uint32_t));
         if (unaligned_in == NULL) {
             PyErr_NoMemory();
             goto cleanup;
@@ -1065,10 +1333,10 @@ static PyObject* Plan_encode_bytes(PlanObject* self, PyObject* args, PyObject* k
     }
 
 cleanup:
-    free(ivs);
-    free(unaligned_in);
-    free(orig_ptrs);
-    free(rec_ptrs);
+    if (ivs != NULL && ivs != st_ivs) free(ivs);
+    if (unaligned_in != NULL && unaligned_in != st_unaligned_in) free(unaligned_in);
+    if (orig_ptrs != NULL && orig_ptrs != st_orig_ptrs) free(orig_ptrs);
+    if (rec_ptrs != NULL && rec_ptrs != st_rec_ptrs) free(rec_ptrs);
     if (slab != NULL) cheetah_free_aligned(slab);
     workspace_holder_release(&ws);
     buffer_list_release(&data_bl);
@@ -1096,6 +1364,24 @@ static PyObject* Plan_decode_into(PlanObject* self, PyObject* args, PyObject* kw
 
     const uint32_t K = self->k;
     const uint32_t R = self->r;
+    const int use_stack = ((uint64_t)K + (uint64_t)R <= (uint64_t)CHEETAH_PY_STACK_MAX);
+
+    Py_buffer st_views_in[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres_in[CHEETAH_PY_STACK_MAX];
+    Py_buffer st_views_out[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres_out[CHEETAH_PY_STACK_MAX];
+    uint8_t st_need_data[CHEETAH_PY_STACK_MAX];
+    uint8_t st_need_par[CHEETAH_PY_STACK_MAX];
+    MemInterval st_ivs[2u * CHEETAH_PY_STACK_MAX + 1u];
+    const void* st_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    const void* st_par_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_par_ptrs[CHEETAH_PY_STACK_MAX];
+    uint32_t st_in_d_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_in_p_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_out_d_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_out_p_buf[CHEETAH_PY_STACK_MAX];
+
     BufferList data_bl, par_bl, out_data_bl, out_par_bl;
     WorkspaceHolder ws;
     buffer_list_init(&data_bl);
@@ -1119,15 +1405,26 @@ static PyObject* Plan_decode_into(PlanObject* self, PyObject* args, PyObject* kw
     PyObject* ret = NULL;
 
     size_t S = 0u;
-    if (buffer_list_acquire(data_obj, K, 0, 1, NULL, "data_shards", &data_bl, &S) != 0) goto cleanup;
-    if (buffer_list_acquire(par_obj, R, 0, 1, NULL, "parity_shards", &par_bl, &S) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(data_obj, K, 0, 1, NULL, "data_shards", &data_bl, &S,
+                               use_stack ? st_views_in : NULL,
+                               use_stack ? st_pres_in : NULL,
+                               use_stack ? K : 0u) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(par_obj, R, 0, 1, NULL, "parity_shards", &par_bl, &S,
+                               use_stack ? (st_views_in + K) : NULL,
+                               use_stack ? (st_pres_in + K) : NULL,
+                               use_stack ? R : 0u) != 0) goto cleanup;
 
     uint32_t lost_d = 0u;
     uint32_t lost_p = 0u;
-    need_data = (uint8_t*)calloc(K, 1u);
-    if (need_data == NULL) {
-        PyErr_NoMemory();
-        goto cleanup;
+    if (use_stack) {
+        need_data = st_need_data;
+        memset(need_data, 0, K);
+    } else {
+        need_data = (uint8_t*)calloc(K, 1u);
+        if (need_data == NULL) {
+            PyErr_NoMemory();
+            goto cleanup;
+        }
     }
     for (uint32_t i = 0u; i < K; ++i) {
         if (!data_bl.present[i]) {
@@ -1136,10 +1433,15 @@ static PyObject* Plan_decode_into(PlanObject* self, PyObject* args, PyObject* kw
         }
     }
     if (R > 0u) {
-        need_par = (uint8_t*)calloc(R, 1u);
-        if (need_par == NULL) {
-            PyErr_NoMemory();
-            goto cleanup;
+        if (use_stack) {
+            need_par = st_need_par;
+            memset(need_par, 0, R);
+        } else {
+            need_par = (uint8_t*)calloc(R, 1u);
+            if (need_par == NULL) {
+                PyErr_NoMemory();
+                goto cleanup;
+            }
         }
         for (uint32_t r = 0u; r < R; ++r) {
             if (!par_bl.present[r]) {
@@ -1164,7 +1466,10 @@ static PyObject* Plan_decode_into(PlanObject* self, PyObject* args, PyObject* kw
                                 "recovered_data must be provided when original shards are missing");
             goto cleanup;
         }
-        if (buffer_list_acquire(rec_data_obj, K, 1, 0, need_data, "recovered_data", &out_data_bl, &S) != 0) {
+        if (buffer_list_acquire_ex(rec_data_obj, K, 1, 0, need_data, "recovered_data", &out_data_bl, &S,
+                                   use_stack ? st_views_out : NULL,
+                                   use_stack ? st_pres_out : NULL,
+                                   use_stack ? K : 0u) != 0) {
             goto cleanup;
         }
     }
@@ -1174,7 +1479,10 @@ static PyObject* Plan_decode_into(PlanObject* self, PyObject* args, PyObject* kw
                                 "recovered_parity must be provided when decode_all=True and parity shards are missing");
             goto cleanup;
         }
-        if (buffer_list_acquire(rec_par_obj, R, 1, 0, need_par, "recovered_parity", &out_par_bl, &S) != 0) {
+        if (buffer_list_acquire_ex(rec_par_obj, R, 1, 0, need_par, "recovered_parity", &out_par_bl, &S,
+                                   use_stack ? (st_views_out + K) : NULL,
+                                   use_stack ? (st_pres_out + K) : NULL,
+                                   use_stack ? R : 0u) != 0) {
             goto cleanup;
         }
     }
@@ -1189,10 +1497,14 @@ static PyObject* Plan_decode_into(PlanObject* self, PyObject* args, PyObject* kw
     if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
 
     const size_t max_iv = (size_t)K + (size_t)R + (size_t)lost_d + (decode_all ? (size_t)lost_p : 0u) + 1u;
-    ivs = (MemInterval*)malloc(max_iv * sizeof(MemInterval));
-    if (ivs == NULL) {
-        PyErr_NoMemory();
-        goto cleanup;
+    if (use_stack) {
+        ivs = st_ivs;
+    } else {
+        ivs = (MemInterval*)malloc(max_iv * sizeof(MemInterval));
+        if (ivs == NULL) {
+            PyErr_NoMemory();
+            goto cleanup;
+        }
     }
     size_t iv_n = 0u;
     for (uint32_t i = 0u; i < K; ++i) {
@@ -1214,16 +1526,29 @@ static PyObject* Plan_decode_into(PlanObject* self, PyObject* args, PyObject* kw
     }
     if (check_intervals_no_write_overlap(ivs, iv_n) != 0) goto cleanup;
 
-    orig_ptrs = (const void**)calloc(K, sizeof(const void*));
-    rec_orig_ptrs = (void**)calloc(K, sizeof(void*));
-    if (R > 0u) {
-        par_ptrs = (const void**)calloc(R, sizeof(const void*));
-        rec_par_ptrs = (void**)calloc(R, sizeof(void*));
-    }
-    if (orig_ptrs == NULL || rec_orig_ptrs == NULL ||
-        (R > 0u && (par_ptrs == NULL || rec_par_ptrs == NULL))) {
-        PyErr_NoMemory();
-        goto cleanup;
+    if (use_stack) {
+        orig_ptrs = st_orig_ptrs;
+        rec_orig_ptrs = st_rec_orig_ptrs;
+        memset(orig_ptrs, 0, (size_t)K * sizeof(const void*));
+        memset(rec_orig_ptrs, 0, (size_t)K * sizeof(void*));
+        if (R > 0u) {
+            par_ptrs = st_par_ptrs;
+            rec_par_ptrs = st_rec_par_ptrs;
+            memset(par_ptrs, 0, (size_t)R * sizeof(const void*));
+            memset(rec_par_ptrs, 0, (size_t)R * sizeof(void*));
+        }
+    } else {
+        orig_ptrs = (const void**)calloc(K, sizeof(const void*));
+        rec_orig_ptrs = (void**)calloc(K, sizeof(void*));
+        if (R > 0u) {
+            par_ptrs = (const void**)calloc(R, sizeof(const void*));
+            rec_par_ptrs = (void**)calloc(R, sizeof(void*));
+        }
+        if (orig_ptrs == NULL || rec_orig_ptrs == NULL ||
+            (R > 0u && (par_ptrs == NULL || rec_par_ptrs == NULL))) {
+            PyErr_NoMemory();
+            goto cleanup;
+        }
     }
 
     size_t n_in_d = 0u, n_in_p = 0u, n_out_d = 0u, n_out_p = 0u;
@@ -1248,10 +1573,22 @@ static PyObject* Plan_decode_into(PlanObject* self, PyObject* args, PyObject* kw
             PyErr_NoMemory();
             goto cleanup;
         }
-        if (n_in_d > 0u && (st_in_d = (uint32_t*)malloc(n_in_d * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
-        if (n_in_p > 0u && (st_in_p = (uint32_t*)malloc(n_in_p * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
-        if (n_out_d > 0u && (st_out_d = (uint32_t*)malloc(n_out_d * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
-        if (n_out_p > 0u && (st_out_p = (uint32_t*)malloc(n_out_p * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
+        if (n_in_d > 0u) {
+            st_in_d = use_stack ? st_in_d_buf : (uint32_t*)malloc(n_in_d * sizeof(uint32_t));
+            if (st_in_d == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
+        if (n_in_p > 0u) {
+            st_in_p = use_stack ? st_in_p_buf : (uint32_t*)malloc(n_in_p * sizeof(uint32_t));
+            if (st_in_p == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
+        if (n_out_d > 0u) {
+            st_out_d = use_stack ? st_out_d_buf : (uint32_t*)malloc(n_out_d * sizeof(uint32_t));
+            if (st_out_d == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
+        if (n_out_p > 0u) {
+            st_out_p = use_stack ? st_out_p_buf : (uint32_t*)malloc(n_out_p * sizeof(uint32_t));
+            if (st_out_p == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
     }
 
     size_t slot = 0u, ci_d = 0u, ci_p = 0u, co_d = 0u, co_p = 0u;
@@ -1328,18 +1665,18 @@ static PyObject* Plan_decode_into(PlanObject* self, PyObject* args, PyObject* kw
     ret = Py_None;
 
 cleanup:
-    free(ivs);
-    free(st_in_d);
-    free(st_in_p);
-    free(st_out_d);
-    free(st_out_p);
+    if (ivs != NULL && ivs != st_ivs) free(ivs);
+    if (st_in_d != NULL && st_in_d != st_in_d_buf) free(st_in_d);
+    if (st_in_p != NULL && st_in_p != st_in_p_buf) free(st_in_p);
+    if (st_out_d != NULL && st_out_d != st_out_d_buf) free(st_out_d);
+    if (st_out_p != NULL && st_out_p != st_out_p_buf) free(st_out_p);
     if (stage_slab != NULL) cheetah_free_aligned(stage_slab);
-    free(orig_ptrs);
-    free(par_ptrs);
-    free(rec_orig_ptrs);
-    free(rec_par_ptrs);
-    free(need_data);
-    free(need_par);
+    if (orig_ptrs != NULL && orig_ptrs != st_orig_ptrs) free(orig_ptrs);
+    if (par_ptrs != NULL && par_ptrs != st_par_ptrs) free(par_ptrs);
+    if (rec_orig_ptrs != NULL && rec_orig_ptrs != st_rec_orig_ptrs) free(rec_orig_ptrs);
+    if (rec_par_ptrs != NULL && rec_par_ptrs != st_rec_par_ptrs) free(rec_par_ptrs);
+    if (need_data != NULL && need_data != st_need_data) free(need_data);
+    if (need_par != NULL && need_par != st_need_par) free(need_par);
     workspace_holder_release(&ws);
     buffer_list_release(&out_par_bl);
     buffer_list_release(&out_data_bl);
@@ -1363,6 +1700,18 @@ static PyObject* Plan_decode_bytes(PlanObject* self, PyObject* args, PyObject* k
 
     const uint32_t K = self->k;
     const uint32_t R = self->r;
+    const int use_stack = ((uint64_t)K + (uint64_t)R <= (uint64_t)CHEETAH_PY_STACK_MAX);
+
+    Py_buffer st_views[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres[CHEETAH_PY_STACK_MAX];
+    MemInterval st_ivs[CHEETAH_PY_STACK_MAX + 1u];
+    const void* st_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    const void* st_par_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_par_ptrs[CHEETAH_PY_STACK_MAX];
+    uint32_t st_in_d_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_in_p_buf[CHEETAH_PY_STACK_MAX];
+
     BufferList data_bl, par_bl;
     WorkspaceHolder ws;
     buffer_list_init(&data_bl);
@@ -1380,8 +1729,14 @@ static PyObject* Plan_decode_bytes(PlanObject* self, PyObject* args, PyObject* k
     PyObject* ret = NULL;
 
     size_t S = 0u;
-    if (buffer_list_acquire(data_obj, K, 0, 1, NULL, "data_shards", &data_bl, &S) != 0) goto cleanup;
-    if (buffer_list_acquire(par_obj, R, 0, 1, NULL, "parity_shards", &par_bl, &S) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(data_obj, K, 0, 1, NULL, "data_shards", &data_bl, &S,
+                               use_stack ? st_views : NULL,
+                               use_stack ? st_pres : NULL,
+                               use_stack ? K : 0u) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(par_obj, R, 0, 1, NULL, "parity_shards", &par_bl, &S,
+                               use_stack ? (st_views + K) : NULL,
+                               use_stack ? (st_pres + K) : NULL,
+                               use_stack ? R : 0u) != 0) goto cleanup;
 
     uint32_t lost_d = 0u, lost_p = 0u;
     size_t n_in_d = 0u, n_in_p = 0u;
@@ -1409,10 +1764,14 @@ static PyObject* Plan_decode_bytes(PlanObject* self, PyObject* args, PyObject* k
         if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
 
         if (ws.has_view && ws.ptr != NULL) {
-            ivs = (MemInterval*)malloc(((size_t)K + (size_t)R + 1u) * sizeof(MemInterval));
-            if (ivs == NULL) {
-                PyErr_NoMemory();
-                goto cleanup;
+            if (use_stack) {
+                ivs = st_ivs;
+            } else {
+                ivs = (MemInterval*)malloc(((size_t)K + (size_t)R + 1u) * sizeof(MemInterval));
+                if (ivs == NULL) {
+                    PyErr_NoMemory();
+                    goto cleanup;
+                }
             }
             size_t iv_n = 0u;
             for (uint32_t i = 0u; i < K; ++i) {
@@ -1432,19 +1791,38 @@ static PyObject* Plan_decode_bytes(PlanObject* self, PyObject* args, PyObject* k
             goto cleanup;
         }
         slab = (uint8_t*)cheetah_alloc_aligned(slab_bytes);
-        orig_ptrs = (const void**)calloc(K, sizeof(const void*));
-        rec_orig_ptrs = (void**)calloc(K, sizeof(void*));
-        if (R > 0u) {
-            par_ptrs = (const void**)calloc(R, sizeof(const void*));
-            rec_par_ptrs = (void**)calloc(R, sizeof(void*));
+        if (use_stack) {
+            orig_ptrs = st_orig_ptrs;
+            rec_orig_ptrs = st_rec_orig_ptrs;
+            memset(orig_ptrs, 0, (size_t)K * sizeof(const void*));
+            memset(rec_orig_ptrs, 0, (size_t)K * sizeof(void*));
+            if (R > 0u) {
+                par_ptrs = st_par_ptrs;
+                rec_par_ptrs = st_rec_par_ptrs;
+                memset(par_ptrs, 0, (size_t)R * sizeof(const void*));
+                memset(rec_par_ptrs, 0, (size_t)R * sizeof(void*));
+            }
+        } else {
+            orig_ptrs = (const void**)calloc(K, sizeof(const void*));
+            rec_orig_ptrs = (void**)calloc(K, sizeof(void*));
+            if (R > 0u) {
+                par_ptrs = (const void**)calloc(R, sizeof(const void*));
+                rec_par_ptrs = (void**)calloc(R, sizeof(void*));
+            }
         }
         if (slab == NULL || orig_ptrs == NULL || rec_orig_ptrs == NULL ||
             (R > 0u && (par_ptrs == NULL || rec_par_ptrs == NULL))) {
             PyErr_NoMemory();
             goto cleanup;
         }
-        if (n_in_d > 0u && (st_in_d = (uint32_t*)malloc(n_in_d * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
-        if (n_in_p > 0u && (st_in_p = (uint32_t*)malloc(n_in_p * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
+        if (n_in_d > 0u) {
+            st_in_d = use_stack ? st_in_d_buf : (uint32_t*)malloc(n_in_d * sizeof(uint32_t));
+            if (st_in_d == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
+        if (n_in_p > 0u) {
+            st_in_p = use_stack ? st_in_p_buf : (uint32_t*)malloc(n_in_p * sizeof(uint32_t));
+            if (st_in_p == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
 
         size_t slot = 0u, ci_d = 0u, ci_p = 0u;
         for (uint32_t i = 0u; i < K; ++i) {
@@ -1538,13 +1916,13 @@ static PyObject* Plan_decode_bytes(PlanObject* self, PyObject* args, PyObject* k
     }
 
 cleanup:
-    free(ivs);
-    free(st_in_d);
-    free(st_in_p);
-    free(orig_ptrs);
-    free(par_ptrs);
-    free(rec_orig_ptrs);
-    free(rec_par_ptrs);
+    if (ivs != NULL && ivs != st_ivs) free(ivs);
+    if (st_in_d != NULL && st_in_d != st_in_d_buf) free(st_in_d);
+    if (st_in_p != NULL && st_in_p != st_in_p_buf) free(st_in_p);
+    if (orig_ptrs != NULL && orig_ptrs != st_orig_ptrs) free(orig_ptrs);
+    if (par_ptrs != NULL && par_ptrs != st_par_ptrs) free(par_ptrs);
+    if (rec_orig_ptrs != NULL && rec_orig_ptrs != st_rec_orig_ptrs) free(rec_orig_ptrs);
+    if (rec_par_ptrs != NULL && rec_par_ptrs != st_rec_par_ptrs) free(rec_par_ptrs);
     if (slab != NULL) cheetah_free_aligned(slab);
     workspace_holder_release(&ws);
     buffer_list_release(&par_bl);
@@ -1569,6 +1947,15 @@ static PyObject* Plan_verify(PlanObject* self, PyObject* args, PyObject* kwds) {
         return NULL;
     }
 
+    const int use_stack = ((uint64_t)K + (uint64_t)R <= (uint64_t)CHEETAH_PY_STACK_MAX);
+    Py_buffer st_views[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres[CHEETAH_PY_STACK_MAX];
+    MemInterval st_ivs[CHEETAH_PY_STACK_MAX + 1u];
+    const void* st_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    const void* st_par_ptrs[CHEETAH_PY_STACK_MAX];
+    uint32_t st_d_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_p_buf[CHEETAH_PY_STACK_MAX];
+
     BufferList data_bl, par_bl;
     WorkspaceHolder ws;
     buffer_list_init(&data_bl);
@@ -1584,17 +1971,27 @@ static PyObject* Plan_verify(PlanObject* self, PyObject* args, PyObject* kwds) {
     PyObject* ret = NULL;
 
     size_t S = 0u;
-    if (buffer_list_acquire(data_obj, K, 0, 0, NULL, "data_shards", &data_bl, &S) != 0) goto cleanup;
-    if (buffer_list_acquire(par_obj, R, 0, 0, NULL, "parity_shards", &par_bl, &S) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(data_obj, K, 0, 0, NULL, "data_shards", &data_bl, &S,
+                               use_stack ? st_views : NULL,
+                               use_stack ? st_pres : NULL,
+                               use_stack ? K : 0u) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(par_obj, R, 0, 0, NULL, "parity_shards", &par_bl, &S,
+                               use_stack ? (st_views + K) : NULL,
+                               use_stack ? (st_pres + K) : NULL,
+                               use_stack ? R : 0u) != 0) goto cleanup;
 
     const size_t req_ws = cheetah_plan_verify_workspace_bytes(self->plan, S);
     if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
 
     if (ws.has_view && ws.ptr != NULL) {
-        ivs = (MemInterval*)malloc(((size_t)K + (size_t)R + 1u) * sizeof(MemInterval));
-        if (ivs == NULL) {
-            PyErr_NoMemory();
-            goto cleanup;
+        if (use_stack) {
+            ivs = st_ivs;
+        } else {
+            ivs = (MemInterval*)malloc(((size_t)K + (size_t)R + 1u) * sizeof(MemInterval));
+            if (ivs == NULL) {
+                PyErr_NoMemory();
+                goto cleanup;
+            }
         }
         size_t iv_n = 0u;
         for (uint32_t i = 0u; i < K; ++i) {
@@ -1625,15 +2022,26 @@ static PyObject* Plan_verify(PlanObject* self, PyObject* args, PyObject* kwds) {
             PyErr_NoMemory();
             goto cleanup;
         }
-        if (n_d > 0u && (st_d = (uint32_t*)malloc(n_d * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
-        if (n_p > 0u && (st_p = (uint32_t*)malloc(n_p * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
+        if (n_d > 0u) {
+            st_d = use_stack ? st_d_buf : (uint32_t*)malloc(n_d * sizeof(uint32_t));
+            if (st_d == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
+        if (n_p > 0u) {
+            st_p = use_stack ? st_p_buf : (uint32_t*)malloc(n_p * sizeof(uint32_t));
+            if (st_p == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
     }
 
-    orig_ptrs = (const void**)malloc((size_t)K * sizeof(const void*));
-    par_ptrs = (const void**)malloc((size_t)R * sizeof(const void*));
-    if (orig_ptrs == NULL || par_ptrs == NULL) {
-        PyErr_NoMemory();
-        goto cleanup;
+    if (use_stack) {
+        orig_ptrs = st_orig_ptrs;
+        par_ptrs = st_par_ptrs;
+    } else {
+        orig_ptrs = (const void**)malloc((size_t)K * sizeof(const void*));
+        par_ptrs = (const void**)malloc((size_t)R * sizeof(const void*));
+        if (orig_ptrs == NULL || par_ptrs == NULL) {
+            PyErr_NoMemory();
+            goto cleanup;
+        }
     }
     size_t slot = 0u, cd = 0u, cp = 0u;
     for (uint32_t i = 0u; i < K; ++i) {
@@ -1679,12 +2087,12 @@ static PyObject* Plan_verify(PlanObject* self, PyObject* args, PyObject* kwds) {
     }
 
 cleanup:
-    free(ivs);
-    free(st_d);
-    free(st_p);
+    if (ivs != NULL && ivs != st_ivs) free(ivs);
+    if (st_d != NULL && st_d != st_d_buf) free(st_d);
+    if (st_p != NULL && st_p != st_p_buf) free(st_p);
     if (stage_slab != NULL) cheetah_free_aligned(stage_slab);
-    free(orig_ptrs);
-    free(par_ptrs);
+    if (orig_ptrs != NULL && orig_ptrs != st_orig_ptrs) free(orig_ptrs);
+    if (par_ptrs != NULL && par_ptrs != st_par_ptrs) free(par_ptrs);
     workspace_holder_release(&ws);
     buffer_list_release(&par_bl);
     buffer_list_release(&data_bl);
@@ -1696,10 +2104,10 @@ static PyObject* Plan_locate(PlanObject* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {"data_shards", "parity_shards", "max_locations", "workspace", NULL};
     PyObject* data_obj = NULL;
     PyObject* par_obj = NULL;
-    Py_ssize_t max_loc_ss = -1;
+    PyObject* max_loc_obj = NULL;
     PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|nO", kwlist,
-                                     &data_obj, &par_obj, &max_loc_ss, &ws_obj)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|OO", kwlist,
+                                     &data_obj, &par_obj, &max_loc_obj, &ws_obj)) {
         return NULL;
     }
 
@@ -1709,17 +2117,20 @@ static PyObject* Plan_locate(PlanObject* self, PyObject* args, PyObject* kwds) {
         raise_cheetah_error(CHEETAH_UNSUPPORTED, "locate requires r >= 1");
         return NULL;
     }
-    uint32_t max_loc = R;
-    if (max_loc_ss >= 0) {
-        if ((unsigned long long)max_loc_ss > (unsigned long long)CHEETAH_MAX_SHARDS) {
-            max_loc = CHEETAH_MAX_SHARDS;
-        } else {
-            max_loc = (uint32_t)max_loc_ss;
-        }
-    } else if (max_loc_ss < -1) {
-        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "max_locations must be >= 0 (or -1 for default)");
+    uint32_t max_loc = 0u;
+    if (parse_max_locations_strict(max_loc_obj, R, &max_loc) != 0) {
         return NULL;
     }
+
+    const int use_stack = ((uint64_t)K + (uint64_t)R <= (uint64_t)CHEETAH_PY_STACK_MAX);
+    Py_buffer st_views[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres[CHEETAH_PY_STACK_MAX];
+    MemInterval st_ivs[CHEETAH_PY_STACK_MAX + 1u];
+    const void* st_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    const void* st_par_ptrs[CHEETAH_PY_STACK_MAX];
+    uint32_t st_d_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_p_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_err_idx[CHEETAH_PY_STACK_MAX / 2u];
 
     BufferList data_bl, par_bl;
     WorkspaceHolder ws;
@@ -1737,8 +2148,14 @@ static PyObject* Plan_locate(PlanObject* self, PyObject* args, PyObject* kwds) {
     PyObject* ret = NULL;
 
     size_t S = 0u;
-    if (buffer_list_acquire(data_obj, K, 0, 1, NULL, "data_shards", &data_bl, &S) != 0) goto cleanup;
-    if (buffer_list_acquire(par_obj, R, 0, 1, NULL, "parity_shards", &par_bl, &S) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(data_obj, K, 0, 1, NULL, "data_shards", &data_bl, &S,
+                               use_stack ? st_views : NULL,
+                               use_stack ? st_pres : NULL,
+                               use_stack ? K : 0u) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(par_obj, R, 0, 1, NULL, "parity_shards", &par_bl, &S,
+                               use_stack ? (st_views + K) : NULL,
+                               use_stack ? (st_pres + K) : NULL,
+                               use_stack ? R : 0u) != 0) goto cleanup;
 
     uint32_t lost = 0u;
     size_t n_d = 0u, n_p = 0u;
@@ -1756,13 +2173,21 @@ static PyObject* Plan_locate(PlanObject* self, PyObject* args, PyObject* kwds) {
     }
 
     const size_t req_ws = cheetah_plan_correct_workspace_bytes(self->plan, S);
+    if (req_ws == 0u) {
+        raise_cheetah_error(CHEETAH_INVALID_SIZE, "correct workspace sizing failed or overflowed");
+        goto cleanup;
+    }
     if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
 
     if (ws.has_view && ws.ptr != NULL) {
-        ivs = (MemInterval*)malloc(((size_t)K + (size_t)R + 1u) * sizeof(MemInterval));
-        if (ivs == NULL) {
-            PyErr_NoMemory();
-            goto cleanup;
+        if (use_stack) {
+            ivs = st_ivs;
+        } else {
+            ivs = (MemInterval*)malloc(((size_t)K + (size_t)R + 1u) * sizeof(MemInterval));
+            if (ivs == NULL) {
+                PyErr_NoMemory();
+                goto cleanup;
+            }
         }
         size_t iv_n = 0u;
         for (uint32_t i = 0u; i < K; ++i) {
@@ -1786,21 +2211,39 @@ static PyObject* Plan_locate(PlanObject* self, PyObject* args, PyObject* kwds) {
             PyErr_NoMemory();
             goto cleanup;
         }
-        if (n_d > 0u && (st_d = (uint32_t*)malloc(n_d * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
-        if (n_p > 0u && (st_p = (uint32_t*)malloc(n_p * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
+        if (n_d > 0u) {
+            st_d = use_stack ? st_d_buf : (uint32_t*)malloc(n_d * sizeof(uint32_t));
+            if (st_d == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
+        if (n_p > 0u) {
+            st_p = use_stack ? st_p_buf : (uint32_t*)malloc(n_p * sizeof(uint32_t));
+            if (st_p == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
     }
 
-    orig_ptrs = (const void**)calloc(K, sizeof(const void*));
-    par_ptrs = (const void**)calloc(R, sizeof(const void*));
-    if (orig_ptrs == NULL || par_ptrs == NULL) {
-        PyErr_NoMemory();
-        goto cleanup;
-    }
-    if (max_loc > 0u) {
-        err_idx = (uint32_t*)calloc(max_loc, sizeof(uint32_t));
-        if (err_idx == NULL) {
+    if (use_stack) {
+        orig_ptrs = st_orig_ptrs;
+        par_ptrs = st_par_ptrs;
+        memset(orig_ptrs, 0, (size_t)K * sizeof(const void*));
+        memset(par_ptrs, 0, (size_t)R * sizeof(const void*));
+    } else {
+        orig_ptrs = (const void**)calloc(K, sizeof(const void*));
+        par_ptrs = (const void**)calloc(R, sizeof(const void*));
+        if (orig_ptrs == NULL || par_ptrs == NULL) {
             PyErr_NoMemory();
             goto cleanup;
+        }
+    }
+    if (max_loc > 0u) {
+        if (use_stack && max_loc <= (CHEETAH_PY_STACK_MAX / 2u)) {
+            err_idx = st_err_idx;
+            memset(err_idx, 0, (size_t)max_loc * sizeof(uint32_t));
+        } else {
+            err_idx = (uint32_t*)calloc(max_loc, sizeof(uint32_t));
+            if (err_idx == NULL) {
+                PyErr_NoMemory();
+                goto cleanup;
+            }
         }
     }
 
@@ -1854,13 +2297,13 @@ static PyObject* Plan_locate(PlanObject* self, PyObject* args, PyObject* kwds) {
     ret = build_error_report_tuple(err_idx, max_loc, &rep);
 
 cleanup:
-    free(ivs);
-    free(err_idx);
-    free(st_d);
-    free(st_p);
+    if (ivs != NULL && ivs != st_ivs) free(ivs);
+    if (err_idx != NULL && err_idx != st_err_idx) free(err_idx);
+    if (st_d != NULL && st_d != st_d_buf) free(st_d);
+    if (st_p != NULL && st_p != st_p_buf) free(st_p);
     if (stage_slab != NULL) cheetah_free_aligned(stage_slab);
-    free(orig_ptrs);
-    free(par_ptrs);
+    if (orig_ptrs != NULL && orig_ptrs != st_orig_ptrs) free(orig_ptrs);
+    if (par_ptrs != NULL && par_ptrs != st_par_ptrs) free(par_ptrs);
     workspace_holder_release(&ws);
     buffer_list_release(&par_bl);
     buffer_list_release(&data_bl);
@@ -1878,12 +2321,12 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
     PyObject* rec_data_obj = Py_None;
     PyObject* rec_par_obj = Py_None;
     PyObject* flags_obj = NULL;
-    Py_ssize_t max_loc_ss = -1;
+    PyObject* max_loc_obj = NULL;
     PyObject* ws_obj = Py_None;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|OOOnO", kwlist,
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|OOOOO", kwlist,
                                      &data_obj, &par_obj, &rec_data_obj,
-                                     &rec_par_obj, &flags_obj, &max_loc_ss, &ws_obj)) {
+                                     &rec_par_obj, &flags_obj, &max_loc_obj, &ws_obj)) {
         return NULL;
     }
     uint32_t flags = CHEETAH_CORRECT_DATA_ONLY;
@@ -1904,15 +2347,8 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
         raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "invalid correct_flags bitmask");
         return NULL;
     }
-    uint32_t max_loc = R;
-    if (max_loc_ss >= 0) {
-        if ((unsigned long long)max_loc_ss > (unsigned long long)CHEETAH_MAX_SHARDS) {
-            max_loc = CHEETAH_MAX_SHARDS;
-        } else {
-            max_loc = (uint32_t)max_loc_ss;
-        }
-    } else if (max_loc_ss < -1) {
-        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "max_locations must be >= 0 (or -1 for default)");
+    uint32_t max_loc = 0u;
+    if (parse_max_locations_strict(max_loc_obj, R, &max_loc) != 0) {
         return NULL;
     }
 
@@ -1920,6 +2356,28 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
     const int correct_all = (!locate_only && (flags & CHEETAH_CORRECT_ALL) != 0u);
     const int data_writable = !locate_only;
     const int par_writable = correct_all;
+
+    const int use_stack = ((uint64_t)K + (uint64_t)R <= (uint64_t)CHEETAH_PY_STACK_MAX);
+    Py_buffer st_views_in[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres_in[CHEETAH_PY_STACK_MAX];
+    Py_buffer st_views_out[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres_out[CHEETAH_PY_STACK_MAX];
+    uint8_t st_need_data[CHEETAH_PY_STACK_MAX];
+    uint8_t st_need_par[CHEETAH_PY_STACK_MAX];
+    MemInterval st_ivs[2u * CHEETAH_PY_STACK_MAX + 1u];
+    void* st_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_par_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_par_ptrs[CHEETAH_PY_STACK_MAX];
+    typedef struct {
+        void* py_buf;
+        uint8_t* staged;
+        uint8_t writable;
+    } StagedUnalignedSurv;
+    StagedUnalignedSurv st_surv_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_out_d_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_out_p_buf[CHEETAH_PY_STACK_MAX];
+    uint32_t st_err_idx[CHEETAH_PY_STACK_MAX / 2u];
 
     BufferList data_bl, par_bl, out_data_bl, out_par_bl;
     WorkspaceHolder ws;
@@ -1936,8 +2394,7 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
     void** rec_orig_ptrs = NULL;
     void** rec_par_ptrs = NULL;
     uint8_t* stage_slab = NULL;
-    uint32_t* st_in_d = NULL;
-    uint32_t* st_in_p = NULL;
+    StagedUnalignedSurv* st_surv = NULL;
     uint32_t* st_out_d = NULL;
     uint32_t* st_out_p = NULL;
     uint32_t* err_idx = NULL;
@@ -1945,15 +2402,28 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
     PyObject* ret = NULL;
 
     size_t S = 0u;
-    if (buffer_list_acquire(data_obj, K, data_writable, 1, NULL, "data_shards", &data_bl, &S) != 0) goto cleanup;
-    if (buffer_list_acquire(par_obj, R, par_writable, 1, NULL, "parity_shards", &par_bl, &S) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(data_obj, K, data_writable, 1, NULL, "data_shards", &data_bl, &S,
+                               use_stack ? st_views_in : NULL,
+                               use_stack ? st_pres_in : NULL,
+                               use_stack ? K : 0u) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(par_obj, R, par_writable, 1, NULL, "parity_shards", &par_bl, &S,
+                               use_stack ? (st_views_in + K) : NULL,
+                               use_stack ? (st_pres_in + K) : NULL,
+                               use_stack ? R : 0u) != 0) goto cleanup;
 
     uint32_t lost_d = 0u, lost_p = 0u;
-    need_data = (uint8_t*)calloc(K, 1u);
-    need_par = (uint8_t*)calloc(R, 1u);
-    if (need_data == NULL || need_par == NULL) {
-        PyErr_NoMemory();
-        goto cleanup;
+    if (use_stack) {
+        need_data = st_need_data;
+        need_par = st_need_par;
+        memset(need_data, 0, K);
+        memset(need_par, 0, R);
+    } else {
+        need_data = (uint8_t*)calloc(K, 1u);
+        need_par = (uint8_t*)calloc(R, 1u);
+        if (need_data == NULL || need_par == NULL) {
+            PyErr_NoMemory();
+            goto cleanup;
+        }
     }
     for (uint32_t i = 0u; i < K; ++i) {
         if (!data_bl.present[i]) {
@@ -1978,7 +2448,10 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
                                 "recovered_data must be provided when original shards are missing");
             goto cleanup;
         }
-        if (buffer_list_acquire(rec_data_obj, K, 1, 0, need_data, "recovered_data", &out_data_bl, &S) != 0) {
+        if (buffer_list_acquire_ex(rec_data_obj, K, 1, 0, need_data, "recovered_data", &out_data_bl, &S,
+                                   use_stack ? st_views_out : NULL,
+                                   use_stack ? st_pres_out : NULL,
+                                   use_stack ? K : 0u) != 0) {
             goto cleanup;
         }
     }
@@ -1988,31 +2461,46 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
                                 "recovered_parity must be provided when flags includes CORRECT_ALL and parity shards are missing");
             goto cleanup;
         }
-        if (buffer_list_acquire(rec_par_obj, R, 1, 0, need_par, "recovered_parity", &out_par_bl, &S) != 0) {
+        if (buffer_list_acquire_ex(rec_par_obj, R, 1, 0, need_par, "recovered_parity", &out_par_bl, &S,
+                                   use_stack ? (st_views_out + K) : NULL,
+                                   use_stack ? (st_pres_out + K) : NULL,
+                                   use_stack ? R : 0u) != 0) {
             goto cleanup;
         }
     }
 
     const size_t req_ws = cheetah_plan_correct_workspace_bytes(self->plan, S);
+    if (req_ws == 0u) {
+        raise_cheetah_error(CHEETAH_INVALID_SIZE, "correct workspace sizing failed or overflowed");
+        goto cleanup;
+    }
     if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
 
     const size_t max_iv = (size_t)K + (size_t)R + (size_t)lost_d + (size_t)lost_p + 1u;
-    ivs = (MemInterval*)malloc(max_iv * sizeof(MemInterval));
-    if (ivs == NULL) {
-        PyErr_NoMemory();
-        goto cleanup;
+    if (use_stack) {
+        ivs = st_ivs;
+    } else {
+        ivs = (MemInterval*)malloc(max_iv * sizeof(MemInterval));
+        if (ivs == NULL) {
+            PyErr_NoMemory();
+            goto cleanup;
+        }
     }
     size_t iv_n = 0u;
+    /* Surviving shards may share exact backing storage (zero-page deduplication, include/cheetah.h:64-66):
+       treat surviving shards as read-only against writable outputs/workspace while rejecting partial
+       non-identical overlaps among surviving shards; C's cheetah_plan_correct atomically rejects any
+       aliased shard that actually requires in-place repair. */
     for (uint32_t i = 0u; i < K; ++i) {
         if (data_bl.present[i]) {
-            if (push_interval(ivs, &iv_n, data_bl.views[i].buf, S, (uint8_t)data_writable) != 0) goto cleanup;
+            if (push_interval(ivs, &iv_n, data_bl.views[i].buf, S, 0u) != 0) goto cleanup;
         } else if (!locate_only && out_data_bl.present != NULL && out_data_bl.present[i]) {
             if (push_interval(ivs, &iv_n, out_data_bl.views[i].buf, S, 1u) != 0) goto cleanup;
         }
     }
     for (uint32_t r = 0u; r < R; ++r) {
         if (par_bl.present[r]) {
-            if (push_interval(ivs, &iv_n, par_bl.views[r].buf, S, (uint8_t)par_writable) != 0) goto cleanup;
+            if (push_interval(ivs, &iv_n, par_bl.views[r].buf, S, 0u) != 0) goto cleanup;
         } else if (correct_all && out_par_bl.present != NULL && out_par_bl.present[r]) {
             if (push_interval(ivs, &iv_n, out_par_bl.views[r].buf, S, 1u) != 0) goto cleanup;
         }
@@ -2020,21 +2508,38 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
     if (ws.has_view && ws.ptr != NULL) {
         if (push_interval(ivs, &iv_n, ws.ptr, ws.size, 1u) != 0) goto cleanup;
     }
-    if (check_intervals_no_write_overlap(ivs, iv_n) != 0) goto cleanup;
+    int has_ro_dedup = 0;
+    if (check_intervals_no_write_overlap_ex(ivs, iv_n, 1, &has_ro_dedup) != 0) goto cleanup;
 
-    orig_ptrs = (void**)calloc(K, sizeof(void*));
-    par_ptrs = (void**)calloc(R, sizeof(void*));
-    rec_orig_ptrs = (void**)calloc(K, sizeof(void*));
-    rec_par_ptrs = (void**)calloc(R, sizeof(void*));
-    if (orig_ptrs == NULL || par_ptrs == NULL || rec_orig_ptrs == NULL || rec_par_ptrs == NULL) {
-        PyErr_NoMemory();
-        goto cleanup;
-    }
-    if (max_loc > 0u) {
-        err_idx = (uint32_t*)calloc(max_loc, sizeof(uint32_t));
-        if (err_idx == NULL) {
+    if (use_stack) {
+        orig_ptrs = st_orig_ptrs;
+        par_ptrs = st_par_ptrs;
+        rec_orig_ptrs = st_rec_orig_ptrs;
+        rec_par_ptrs = st_rec_par_ptrs;
+        memset(orig_ptrs, 0, (size_t)K * sizeof(void*));
+        memset(par_ptrs, 0, (size_t)R * sizeof(void*));
+        memset(rec_orig_ptrs, 0, (size_t)K * sizeof(void*));
+        memset(rec_par_ptrs, 0, (size_t)R * sizeof(void*));
+    } else {
+        orig_ptrs = (void**)calloc(K, sizeof(void*));
+        par_ptrs = (void**)calloc(R, sizeof(void*));
+        rec_orig_ptrs = (void**)calloc(K, sizeof(void*));
+        rec_par_ptrs = (void**)calloc(R, sizeof(void*));
+        if (orig_ptrs == NULL || par_ptrs == NULL || rec_orig_ptrs == NULL || rec_par_ptrs == NULL) {
             PyErr_NoMemory();
             goto cleanup;
+        }
+    }
+    if (max_loc > 0u) {
+        if (use_stack && max_loc <= (CHEETAH_PY_STACK_MAX / 2u)) {
+            err_idx = st_err_idx;
+            memset(err_idx, 0, (size_t)max_loc * sizeof(uint32_t));
+        } else {
+            err_idx = (uint32_t*)calloc(max_loc, sizeof(uint32_t));
+            if (err_idx == NULL) {
+                PyErr_NoMemory();
+                goto cleanup;
+            }
         }
     }
 
@@ -2048,7 +2553,8 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
         if (correct_all && lost_p > 0u && out_par_bl.present[r] && !is_aligned64(out_par_bl.views[r].buf)) n_out_p++;
     }
 
-    const size_t total_st = n_in_d + n_in_p + n_out_d + n_out_p;
+    const size_t n_in_surv = n_in_d + n_in_p;
+    const size_t total_st = n_in_surv + n_out_d + n_out_p;
     if (total_st > 0u) {
         size_t stage_bytes = 0u;
         if (mul_size_overflow(total_st, S, &stage_bytes)) {
@@ -2060,21 +2566,49 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
             PyErr_NoMemory();
             goto cleanup;
         }
-        if (n_in_d > 0u && (st_in_d = (uint32_t*)malloc(n_in_d * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
-        if (n_in_p > 0u && (st_in_p = (uint32_t*)malloc(n_in_p * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
-        if (n_out_d > 0u && (st_out_d = (uint32_t*)malloc(n_out_d * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
-        if (n_out_p > 0u && (st_out_p = (uint32_t*)malloc(n_out_p * sizeof(uint32_t))) == NULL) { PyErr_NoMemory(); goto cleanup; }
+        if (n_in_surv > 0u) {
+            st_surv = use_stack ? st_surv_buf
+                                : (StagedUnalignedSurv*)malloc(n_in_surv * sizeof(StagedUnalignedSurv));
+            if (st_surv == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
+        if (n_out_d > 0u) {
+            st_out_d = use_stack ? st_out_d_buf : (uint32_t*)malloc(n_out_d * sizeof(uint32_t));
+            if (st_out_d == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
+        if (n_out_p > 0u) {
+            st_out_p = use_stack ? st_out_p_buf : (uint32_t*)malloc(n_out_p * sizeof(uint32_t));
+            if (st_out_p == NULL) { PyErr_NoMemory(); goto cleanup; }
+        }
     }
 
-    size_t slot = 0u, ci_d = 0u, ci_p = 0u, co_d = 0u, co_p = 0u;
+    /* Deduplicate identical unaligned surviving addresses onto one shared staged slot so C's
+       cheetah_plan_correct sees identical pointers and atomically rejects corrupted aliases. */
+    size_t slot = 0u, n_surv_unique = 0u, co_d = 0u, co_p = 0u;
     for (uint32_t i = 0u; i < K; ++i) {
         if (data_bl.present[i]) {
-            if (is_aligned64(data_bl.views[i].buf)) {
-                orig_ptrs[i] = data_bl.views[i].buf;
+            void* buf = data_bl.views[i].buf;
+            if (is_aligned64(buf)) {
+                orig_ptrs[i] = buf;
             } else {
-                orig_ptrs[i] = stage_slab + slot * S;
-                st_in_d[ci_d++] = i;
-                slot++;
+                uint8_t* staged_ptr = NULL;
+                if (has_ro_dedup) {
+                    for (size_t u = 0u; u < n_surv_unique; ++u) {
+                        if (st_surv[u].py_buf == buf) {
+                            staged_ptr = st_surv[u].staged;
+                            st_surv[u].writable |= (uint8_t)data_writable;
+                            break;
+                        }
+                    }
+                }
+                if (staged_ptr == NULL) {
+                    staged_ptr = stage_slab + slot * S;
+                    slot++;
+                    st_surv[n_surv_unique].py_buf = buf;
+                    st_surv[n_surv_unique].staged = staged_ptr;
+                    st_surv[n_surv_unique].writable = (uint8_t)data_writable;
+                    n_surv_unique++;
+                }
+                orig_ptrs[i] = staged_ptr;
             }
         } else if (!locate_only && lost_d > 0u && out_data_bl.present[i]) {
             if (is_aligned64(out_data_bl.views[i].buf)) {
@@ -2088,12 +2622,29 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
     }
     for (uint32_t r = 0u; r < R; ++r) {
         if (par_bl.present[r]) {
-            if (is_aligned64(par_bl.views[r].buf)) {
-                par_ptrs[r] = par_bl.views[r].buf;
+            void* buf = par_bl.views[r].buf;
+            if (is_aligned64(buf)) {
+                par_ptrs[r] = buf;
             } else {
-                par_ptrs[r] = stage_slab + slot * S;
-                st_in_p[ci_p++] = r;
-                slot++;
+                uint8_t* staged_ptr = NULL;
+                if (has_ro_dedup) {
+                    for (size_t u = 0u; u < n_surv_unique; ++u) {
+                        if (st_surv[u].py_buf == buf) {
+                            staged_ptr = st_surv[u].staged;
+                            st_surv[u].writable |= (uint8_t)par_writable;
+                            break;
+                        }
+                    }
+                }
+                if (staged_ptr == NULL) {
+                    staged_ptr = stage_slab + slot * S;
+                    slot++;
+                    st_surv[n_surv_unique].py_buf = buf;
+                    st_surv[n_surv_unique].staged = staged_ptr;
+                    st_surv[n_surv_unique].writable = (uint8_t)par_writable;
+                    n_surv_unique++;
+                }
+                par_ptrs[r] = staged_ptr;
             }
         } else if (correct_all && lost_p > 0u && out_par_bl.present[r]) {
             if (is_aligned64(out_par_bl.views[r].buf)) {
@@ -2114,29 +2665,19 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
 
     CheetahResult rc = CHEETAH_SUCCESS;
     Py_BEGIN_ALLOW_THREADS
-    for (size_t t = 0u; t < n_in_d; ++t) {
-        const uint32_t idx = st_in_d[t];
-        memcpy(orig_ptrs[idx], data_bl.views[idx].buf, S);
-    }
-    for (size_t t = 0u; t < n_in_p; ++t) {
-        const uint32_t idx = st_in_p[t];
-        memcpy(par_ptrs[idx], par_bl.views[idx].buf, S);
+    for (size_t u = 0u; u < n_surv_unique; ++u) {
+        memcpy(st_surv[u].staged, st_surv[u].py_buf, S);
     }
     rc = cheetah_plan_correct(self->plan, S, orig_ptrs, par_ptrs,
                               (!locate_only && lost_d > 0u) ? rec_orig_ptrs : NULL,
                               (correct_all && lost_p > 0u) ? rec_par_ptrs : NULL,
                               flags, &rep, ws.ptr, ws.size);
     if (rc == CHEETAH_SUCCESS) {
-        if (data_writable && rep.num_errors > 0u) {
-            for (size_t t = 0u; t < n_in_d; ++t) {
-                const uint32_t idx = st_in_d[t];
-                memcpy(data_bl.views[idx].buf, orig_ptrs[idx], S);
-            }
-        }
-        if (par_writable && rep.num_errors > 0u) {
-            for (size_t t = 0u; t < n_in_p; ++t) {
-                const uint32_t idx = st_in_p[t];
-                memcpy(par_bl.views[idx].buf, par_ptrs[idx], S);
+        if (rep.num_errors > 0u) {
+            for (size_t u = 0u; u < n_surv_unique; ++u) {
+                if (st_surv[u].writable && memcmp(st_surv[u].py_buf, st_surv[u].staged, S) != 0) {
+                    memcpy(st_surv[u].py_buf, st_surv[u].staged, S);
+                }
             }
         }
         for (size_t t = 0u; t < n_out_d; ++t) {
@@ -2157,19 +2698,18 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
     ret = build_error_report_tuple(err_idx, max_loc, &rep);
 
 cleanup:
-    free(ivs);
-    free(err_idx);
-    free(st_in_d);
-    free(st_in_p);
-    free(st_out_d);
-    free(st_out_p);
+    if (ivs != NULL && ivs != st_ivs) free(ivs);
+    if (err_idx != NULL && err_idx != st_err_idx) free(err_idx);
+    if (st_surv != NULL && st_surv != st_surv_buf) free(st_surv);
+    if (st_out_d != NULL && st_out_d != st_out_d_buf) free(st_out_d);
+    if (st_out_p != NULL && st_out_p != st_out_p_buf) free(st_out_p);
     if (stage_slab != NULL) cheetah_free_aligned(stage_slab);
-    free(orig_ptrs);
-    free(par_ptrs);
-    free(rec_orig_ptrs);
-    free(rec_par_ptrs);
-    free(need_data);
-    free(need_par);
+    if (orig_ptrs != NULL && orig_ptrs != st_orig_ptrs) free(orig_ptrs);
+    if (par_ptrs != NULL && par_ptrs != st_par_ptrs) free(par_ptrs);
+    if (rec_orig_ptrs != NULL && rec_orig_ptrs != st_rec_orig_ptrs) free(rec_orig_ptrs);
+    if (rec_par_ptrs != NULL && rec_par_ptrs != st_rec_par_ptrs) free(rec_par_ptrs);
+    if (need_data != NULL && need_data != st_need_data) free(need_data);
+    if (need_par != NULL && need_par != st_need_par) free(need_par);
     workspace_holder_release(&ws);
     buffer_list_release(&out_par_bl);
     buffer_list_release(&out_data_bl);
@@ -2186,11 +2726,11 @@ static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* args, PyObject* 
     PyObject* data_obj = NULL;
     PyObject* par_obj = NULL;
     int correct_parity = 0;
-    Py_ssize_t max_loc_ss = -1;
+    PyObject* max_loc_obj = NULL;
     PyObject* ws_obj = Py_None;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|pnO", kwlist,
-                                     &data_obj, &par_obj, &correct_parity, &max_loc_ss, &ws_obj)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|pOO", kwlist,
+                                     &data_obj, &par_obj, &correct_parity, &max_loc_obj, &ws_obj)) {
         return NULL;
     }
 
@@ -2200,17 +2740,20 @@ static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* args, PyObject* 
         raise_cheetah_error(CHEETAH_UNSUPPORTED, "correct requires r >= 1");
         return NULL;
     }
-    uint32_t max_loc = R;
-    if (max_loc_ss >= 0) {
-        if ((unsigned long long)max_loc_ss > (unsigned long long)CHEETAH_MAX_SHARDS) {
-            max_loc = CHEETAH_MAX_SHARDS;
-        } else {
-            max_loc = (uint32_t)max_loc_ss;
-        }
-    } else if (max_loc_ss < -1) {
-        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "max_locations must be >= 0 (or -1 for default)");
+    uint32_t max_loc = 0u;
+    if (parse_max_locations_strict(max_loc_obj, R, &max_loc) != 0) {
         return NULL;
     }
+
+    const int use_stack = ((uint64_t)K + (uint64_t)R <= (uint64_t)CHEETAH_PY_STACK_MAX);
+    Py_buffer st_views[CHEETAH_PY_STACK_MAX];
+    uint8_t st_pres[CHEETAH_PY_STACK_MAX];
+    MemInterval st_ivs[CHEETAH_PY_STACK_MAX + 1u];
+    void* st_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_par_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_orig_ptrs[CHEETAH_PY_STACK_MAX];
+    void* st_rec_par_ptrs[CHEETAH_PY_STACK_MAX];
+    uint32_t st_err_idx[CHEETAH_PY_STACK_MAX / 2u];
 
     BufferList data_bl, par_bl;
     WorkspaceHolder ws;
@@ -2228,8 +2771,14 @@ static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* args, PyObject* 
     PyObject* ret = NULL;
 
     size_t S = 0u;
-    if (buffer_list_acquire(data_obj, K, 0, 1, NULL, "data_shards", &data_bl, &S) != 0) goto cleanup;
-    if (buffer_list_acquire(par_obj, R, 0, 1, NULL, "parity_shards", &par_bl, &S) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(data_obj, K, 0, 1, NULL, "data_shards", &data_bl, &S,
+                               use_stack ? st_views : NULL,
+                               use_stack ? st_pres : NULL,
+                               use_stack ? K : 0u) != 0) goto cleanup;
+    if (buffer_list_acquire_ex(par_obj, R, 0, 1, NULL, "parity_shards", &par_bl, &S,
+                               use_stack ? (st_views + K) : NULL,
+                               use_stack ? (st_pres + K) : NULL,
+                               use_stack ? R : 0u) != 0) goto cleanup;
 
     uint32_t lost_d = 0u, lost_p = 0u;
     size_t n_unaligned_ro_p = 0u;
@@ -2246,13 +2795,21 @@ static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* args, PyObject* 
     }
 
     const size_t req_ws = cheetah_plan_correct_workspace_bytes(self->plan, S);
+    if (req_ws == 0u) {
+        raise_cheetah_error(CHEETAH_INVALID_SIZE, "correct workspace sizing failed or overflowed");
+        goto cleanup;
+    }
     if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
 
     if (ws.has_view && ws.ptr != NULL) {
-        ivs = (MemInterval*)malloc(((size_t)K + (size_t)R + 1u) * sizeof(MemInterval));
-        if (ivs == NULL) {
-            PyErr_NoMemory();
-            goto cleanup;
+        if (use_stack) {
+            ivs = st_ivs;
+        } else {
+            ivs = (MemInterval*)malloc(((size_t)K + (size_t)R + 1u) * sizeof(MemInterval));
+            if (ivs == NULL) {
+                PyErr_NoMemory();
+                goto cleanup;
+            }
         }
         size_t iv_n = 0u;
         for (uint32_t i = 0u; i < K; ++i) {
@@ -2274,20 +2831,36 @@ static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* args, PyObject* 
         goto cleanup;
     }
     slab = (uint8_t*)cheetah_alloc_aligned(slab_bytes);
-    orig_ptrs = (void**)calloc(K, sizeof(void*));
-    par_ptrs = (void**)calloc(R, sizeof(void*));
-    rec_orig_ptrs = (void**)calloc(K, sizeof(void*));
-    rec_par_ptrs = (void**)calloc(R, sizeof(void*));
+    if (use_stack) {
+        orig_ptrs = st_orig_ptrs;
+        par_ptrs = st_par_ptrs;
+        rec_orig_ptrs = st_rec_orig_ptrs;
+        rec_par_ptrs = st_rec_par_ptrs;
+        memset(orig_ptrs, 0, (size_t)K * sizeof(void*));
+        memset(par_ptrs, 0, (size_t)R * sizeof(void*));
+        memset(rec_orig_ptrs, 0, (size_t)K * sizeof(void*));
+        memset(rec_par_ptrs, 0, (size_t)R * sizeof(void*));
+    } else {
+        orig_ptrs = (void**)calloc(K, sizeof(void*));
+        par_ptrs = (void**)calloc(R, sizeof(void*));
+        rec_orig_ptrs = (void**)calloc(K, sizeof(void*));
+        rec_par_ptrs = (void**)calloc(R, sizeof(void*));
+    }
     if (slab == NULL || orig_ptrs == NULL || par_ptrs == NULL ||
         rec_orig_ptrs == NULL || rec_par_ptrs == NULL) {
         PyErr_NoMemory();
         goto cleanup;
     }
     if (max_loc > 0u) {
-        err_idx = (uint32_t*)calloc(max_loc, sizeof(uint32_t));
-        if (err_idx == NULL) {
-            PyErr_NoMemory();
-            goto cleanup;
+        if (use_stack && max_loc <= (CHEETAH_PY_STACK_MAX / 2u)) {
+            err_idx = st_err_idx;
+            memset(err_idx, 0, (size_t)max_loc * sizeof(uint32_t));
+        } else {
+            err_idx = (uint32_t*)calloc(max_loc, sizeof(uint32_t));
+            if (err_idx == NULL) {
+                PyErr_NoMemory();
+                goto cleanup;
+            }
         }
     }
 
@@ -2347,12 +2920,18 @@ static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* args, PyObject* 
     }
 
     PyObject* data_list = PyList_New((Py_ssize_t)K);
+    if (data_list == NULL) {
+        goto cleanup;
+    }
     PyObject* par_list = PyList_New((Py_ssize_t)R);
+    if (par_list == NULL) {
+        Py_DECREF(data_list);
+        goto cleanup;
+    }
     PyObject* rep_tuple = build_error_report_tuple(err_idx, max_loc, &rep);
-    if (data_list == NULL || par_list == NULL || rep_tuple == NULL) {
-        Py_XDECREF(data_list);
-        Py_XDECREF(par_list);
-        Py_XDECREF(rep_tuple);
+    if (rep_tuple == NULL) {
+        Py_DECREF(data_list);
+        Py_DECREF(par_list);
         goto cleanup;
     }
     for (uint32_t i = 0u; i < K; ++i) {
@@ -2393,12 +2972,12 @@ static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* args, PyObject* 
     Py_DECREF(rep_tuple);
 
 cleanup:
-    free(ivs);
-    free(err_idx);
-    free(orig_ptrs);
-    free(par_ptrs);
-    free(rec_orig_ptrs);
-    free(rec_par_ptrs);
+    if (ivs != NULL && ivs != st_ivs) free(ivs);
+    if (err_idx != NULL && err_idx != st_err_idx) free(err_idx);
+    if (orig_ptrs != NULL && orig_ptrs != st_orig_ptrs) free(orig_ptrs);
+    if (par_ptrs != NULL && par_ptrs != st_par_ptrs) free(par_ptrs);
+    if (rec_orig_ptrs != NULL && rec_orig_ptrs != st_rec_orig_ptrs) free(rec_orig_ptrs);
+    if (rec_par_ptrs != NULL && rec_par_ptrs != st_rec_par_ptrs) free(rec_par_ptrs);
     if (slab != NULL) cheetah_free_aligned(slab);
     workspace_holder_release(&ws);
     buffer_list_release(&par_bl);
@@ -2460,6 +3039,24 @@ static PyTypeObject PlanType = {
    Module-Level Diagnostic Functions
    ============================================================================ */
 
+static int parse_enum_int_strict(PyObject* arg, long long* out, int* out_overflow, const char* name) {
+    if (PyBool_Check(arg)) {
+        PyErr_Format(PyExc_TypeError, "%s must be an integer, not bool", name);
+        return -1;
+    }
+    PyObject* idx = PyNumber_Index(arg);
+    if (idx == NULL) {
+        return -1;
+    }
+    *out_overflow = 0;
+    *out = PyLong_AsLongLongAndOverflow(idx, out_overflow);
+    Py_DECREF(idx);
+    if (*out == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    return 0;
+}
+
 static PyObject* mod_is_supported(PyObject* self, PyObject* ignored) {
     (void)self;
     (void)ignored;
@@ -2475,8 +3072,8 @@ static PyObject* mod_detected_isa(PyObject* self, PyObject* ignored) {
 static PyObject* mod_isa_name(PyObject* self, PyObject* arg) {
     (void)self;
     int overflow = 0;
-    long long v = PyLong_AsLongLongAndOverflow(arg, &overflow);
-    if (v == -1 && PyErr_Occurred()) return NULL;
+    long long v = 0;
+    if (parse_enum_int_strict(arg, &v, &overflow, "isa") != 0) return NULL;
     if (overflow != 0 || v < (long long)INT_MIN || v > (long long)INT_MAX) {
         return PyUnicode_FromString(cheetah_isa_name((CheetahCpuIsa)-1));
     }
@@ -2486,8 +3083,8 @@ static PyObject* mod_isa_name(PyObject* self, PyObject* arg) {
 static PyObject* mod_engine_name(PyObject* self, PyObject* arg) {
     (void)self;
     int overflow = 0;
-    long long v = PyLong_AsLongLongAndOverflow(arg, &overflow);
-    if (v == -1 && PyErr_Occurred()) return NULL;
+    long long v = 0;
+    if (parse_enum_int_strict(arg, &v, &overflow, "engine") != 0) return NULL;
     if (overflow != 0 || v < (long long)INT_MIN || v > (long long)INT_MAX) {
         return PyUnicode_FromString(cheetah_engine_name((CheetahEngine)-1));
     }
@@ -2497,8 +3094,8 @@ static PyObject* mod_engine_name(PyObject* self, PyObject* arg) {
 static PyObject* mod_result_string(PyObject* self, PyObject* arg) {
     (void)self;
     int overflow = 0;
-    long long v = PyLong_AsLongLongAndOverflow(arg, &overflow);
-    if (v == -1 && PyErr_Occurred()) return NULL;
+    long long v = 0;
+    if (parse_enum_int_strict(arg, &v, &overflow, "code") != 0) return NULL;
     if (overflow != 0 || v < (long long)INT_MIN || v > (long long)INT_MAX) {
         return PyUnicode_FromString(cheetah_result_string((CheetahResult)INT_MIN));
     }
@@ -2511,6 +3108,7 @@ static PyObject* mod_supported_isas(PyObject* self, PyObject* ignored) {
     static const CheetahCpuIsa kAllIsas[] = {
         CHEETAH_ISA_AVX512_GFNI,
         CHEETAH_ISA_AVX2_GFNI,
+        CHEETAH_ISA_AVX512,
         CHEETAH_ISA_AVX2,
         CHEETAH_ISA_SSSE3,
         CHEETAH_ISA_NEON,
@@ -2537,6 +3135,11 @@ static PyObject* mod_supported_isas(PyObject* self, PyObject* ignored) {
                 return NULL;
             }
             Py_DECREF(v);
+        } else if (rc != CHEETAH_PLATFORM_UNSUPPORTED) {
+            /* BUG-24: propagate unexpected probe errors (e.g. OOM/internal) instead of swallowing. */
+            Py_DECREF(list);
+            raise_cheetah_error(rc, "supported_isas probe failed");
+            return NULL;
         }
     }
     PyObject* tup = PyList_AsTuple(list);

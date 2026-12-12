@@ -1,6 +1,12 @@
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
-from typing import List, Optional, Sequence, Tuple, Union
+import sys
+from typing import List, Optional, Sequence, SupportsIndex, Tuple, Union
+
+if sys.version_info >= (3, 12):
+    from collections.abc import Buffer as _Buffer
+else:
+    from typing import Any as _Buffer
 
 __version__: str
 VERSION_INFO: Tuple[int, int, int]
@@ -34,8 +40,9 @@ class AlignedBuffer:
     @property
     def is_aligned(self) -> bool: ...
 
-ReadableBuffer = Union[bytes, bytearray, memoryview, AlignedBuffer]
-WritableBuffer = Union[bytearray, memoryview, AlignedBuffer]
+ReadableBuffer = Union[bytes, bytearray, memoryview, AlignedBuffer, _Buffer]
+WritableBuffer = Union[bytearray, memoryview, AlignedBuffer, _Buffer]
+IntLike = SupportsIndex
 
 class Result(IntEnum):
     SUCCESS = 0
@@ -67,6 +74,7 @@ class CpuIsa(IntEnum):
     AVX2_GFNI = 4
     NEON = 5
     AVX512_GFNI = 6
+    AVX512 = 7
 
 class DecodeFlags(IntFlag):
     DATA_ONLY = 0
@@ -87,15 +95,20 @@ class ErrorReport:
 def is_supported() -> bool: ...
 def detected_isa() -> CpuIsa: ...
 def supported_isas() -> Tuple[CpuIsa, ...]: ...
-def isa_name(isa: Union[CpuIsa, int]) -> str: ...
-def engine_name(engine: Union[Engine, int]) -> str: ...
-def result_string(code: Union[Result, int]) -> str: ...
-def alloc_aligned(size: int, *, fill: int = 0) -> AlignedBuffer: ...
-def alloc_shards(count: int, shard_bytes: int, *, fill: int = 0) -> List[AlignedBuffer]: ...
-def split_bytes(data: Union[bytes, bytearray, memoryview], k: int) -> Tuple[List[bytes], int]: ...
-def join_bytes(shards: Sequence[ReadableBuffer], original_length: int) -> bytes: ...
+def isa_name(isa: Union[CpuIsa, IntLike]) -> str: ...
+def engine_name(engine: Union[Engine, IntLike]) -> str: ...
+def result_string(code: Union[Result, IntLike]) -> str: ...
+def alloc_aligned(size: IntLike, *, fill: IntLike = 0) -> AlignedBuffer: ...
+def alloc_shards(count: IntLike, shard_bytes: IntLike, *, fill: IntLike = 0) -> List[AlignedBuffer]: ...
+def split_bytes(data: ReadableBuffer, k: IntLike) -> Tuple[List[bytes], int]: ...
+def join_bytes(shards: Sequence[ReadableBuffer], original_length: IntLike) -> bytes: ...
 
 class Codec:
+    """Reusable, thread-safe Cheetah-RS codec plan.
+
+    Readable inputs must remain byte-stable and writable shards / ``workspace``
+    require exclusive access across concurrent GIL-released calls.
+    """
     def __init__(
         self,
         k: int,

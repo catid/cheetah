@@ -1987,6 +1987,38 @@ void gf256_r2_fwd_lo_only_gfni(uint8_t* px, const uint8_t* py, uint8_t tw, size_
     gf256_scale_xor_mem_gfni(px, py, tw, bytes);
 }
 
+CHEETAH_NOINLINE void gf256_r2_inv_lo_only_gfni(uint8_t* __restrict px,
+                                                const uint8_t* __restrict py,
+                                                uint8_t tw,
+                                                size_t bytes) noexcept {
+    if (tw == 0u || bytes == 0u) return;
+    if (tw == 1u) {
+        copy_mem_avx2(px, py, bytes);
+        return;
+    }
+    const __m256i vw = gf256_broadcast_u8(tw);
+    size_t pos = 0;
+    for (; pos + 64 <= bytes; pos += 64) {
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
+        const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
+        const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos + 32));
+        const __m256i d0 = _mm256_xor_si256(x0, y0);
+        const __m256i d1 = _mm256_xor_si256(x1, y1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos),
+                            _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(d0, vw)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos + 32),
+                            _mm256_xor_si256(x1, _mm256_gf2p8mul_epi8(d1, vw)));
+    }
+    for (; pos + 32 <= bytes; pos += 32) {
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
+        const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
+        const __m256i d0 = _mm256_xor_si256(x0, y0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos),
+                            _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(d0, vw)));
+    }
+}
+
 CHEETAH_NOINLINE void gf256_r2_fwd_lo_only_oop_gfni(uint8_t* __restrict dst, const uint8_t* __restrict px, const uint8_t* __restrict py, uint8_t tw, size_t bytes) noexcept {
     if (tw == 0) { copy_mem_avx2(dst, px, bytes); return; }
     if (tw == 1) {

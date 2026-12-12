@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import os
 import re
@@ -484,20 +485,18 @@ def plot_cheetah_architecture(
         r0_enc_r = _peak_row(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_direct(r["N"], r["K"], r["M"]), "encode_goodput_gbs")
         r0_dec_r = _peak_row(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_direct(r["N"], r["K"], r["M"]), "decode_goodput_gbs")
         if r0_enc_r and r0_dec_r:
-            r0_line = f"Peak {r0_enc_r['encode_goodput_gbs']:.2f} enc / {r0_dec_r['decode_goodput_gbs']:.2f} dec GB/s"
+            r0_line = f"Peak {r0_enc_r['encode_goodput_gbs']:.2f} enc / {r0_dec_r['decode_goodput_gbs']:.2f} dec (vs-Leo)"
 
         r1_enc_r = _peak_row(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_gf256_lch(r["N"], r["K"], r["M"]), "encode_goodput_gbs")
         r1_enc = r1_enc_r["encode_goodput_gbs"] if r1_enc_r else 0.0
         r1_thr = f"{r1_enc_r['num_threads']}T" if r1_enc_r else ""
-        isal_ratios = []
+        isal_dec_ratios = []
         lut_all = {(r["suite"], r["workload_label"], r["cache_mode"], r["threads_mode"], r["codec_id"]): r for r in rows}
         for (su, wl, cm, tm, cid), r in lut_all.items():
             if cid == "cheetah_auto" and _is_auto_gf256_lch(r["N"], r["K"], r["M"]):
                 isg = lut_all.get((su, wl, cm, tm, "isal_gfni"))
-                if isg and isg["encode_goodput_gbs"] > 0:
-                    isal_ratios.append(r["encode_goodput_gbs"] / isg["encode_goodput_gbs"])
                 if isg and isg["decode_goodput_gbs"] > 0:
-                    isal_ratios.append(r["decode_goodput_gbs"] / isg["decode_goodput_gbs"])
+                    isal_dec_ratios.append(r["decode_goodput_gbs"] / isg["decode_goodput_gbs"])
         if full_rows:
             fr_r1 = [r for r in full_rows if r["group"] == "sweep_r75" and _is_auto_gf256_lch(r["N"], r["K"], r["R"]) and r["enc_gbs"] > 0]
             if fr_r1:
@@ -505,14 +504,14 @@ def plot_cheetah_architecture(
                 if best_fr1["enc_gbs"] > r1_enc:
                     r1_enc = best_fr1["enc_gbs"]
                     r1_thr = _full_thr_str(best_fr1)
-        if r1_enc > 0 and isal_ratios:
-            r1_line = f"Peak {r1_enc:.2f} GB/s enc; up to {max(isal_ratios):.0f}× vs ISA-L"
+        if r1_enc > 0 and isal_dec_ratios:
+            r1_line = f"Peak {r1_enc:.2f} GB/s enc; up to {max(isal_dec_ratios):.0f}× dec vs ISA-L"
         elif r1_enc > 0:
             thr_suf = f" ({r1_thr})" if r1_thr else ""
             r1_line = f"Peak {r1_enc:.2f} GB/s enc{thr_suf}"
 
-        r2b_enc_r = _peak_row(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "encode_goodput_gbs")
-        r2b_dec_r = _peak_row(lambda r: r["codec_id"] in ("cheetah_auto", "cheetah_tower") and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "decode_goodput_gbs")
+        r2b_enc_r = _peak_row(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "encode_goodput_gbs")
+        r2b_dec_r = _peak_row(lambda r: r["codec_id"] == "cheetah_auto" and _is_auto_tower_lch(r["N"], r["K"], r["M"]) and r["N"] <= 65536, "decode_goodput_gbs")
         r2b_enc = r2b_enc_r["encode_goodput_gbs"] if r2b_enc_r else 0.0
         r2b_dec = r2b_dec_r["decode_goodput_gbs"] if r2b_dec_r else 0.0
         r2b_enc_thr = f"{r2b_enc_r['num_threads']}T" if r2b_enc_r else ""
@@ -577,8 +576,8 @@ def plot_cheetah_architecture(
     )
     ax.text(
         50, 57.9,
-        "Engines: Direct Cauchy · GF(2⁸) LCH · PhiLCH16 · PhiLCH32 + 0-Extra-Parity Shard-EC  •  ISAs: AVX-512+GFNI · AVX2+GFNI · AVX2 · SSSE3 · ARM64 NEON · Scalar",
-        ha="center", va="center", fontsize=8.0, color="#475569",
+        "Engines: Direct Cauchy · GF(2⁸) LCH · PhiLCH16 · PhiLCH32 + 0-Extra-Parity Shard-EC  •  ISAs: AVX-512+GFNI · AVX2+GFNI · AVX-512 · AVX2 · SSSE3 · ARM64 NEON · Scalar",
+        ha="center", va="center", fontsize=7.55, color="#475569",
     )
 
     def draw_box(x: float, y: float, w: float, h: float, title: str, body: str,
@@ -666,7 +665,7 @@ def plot_cheetah_architecture(
     draw_box(
         80.6, 21.4, 16.5, 14.8,
         "5. Bit-Exact MDS Out",
-        "Encode · Decode · Verify\nLocate · Correct (2e+s≤R)\n\n• Exact MDS recovery\n  up to 16.7M (2²⁴) shards\n• 0 extra parity bytes\n• Bit-identical across\n  all 6 CPU ISAs & threads",
+        "Encode · Decode · Verify\nLocate · Correct (2e+s≤R)\n\n• Exact MDS recovery\n  up to 16.7M (2²⁴) shards\n• 0 extra parity bytes\n• Bit-identical across\n  all 7 CPU ISAs & threads",
         "#DCFCE7", "#16A34A", "#166534", body_size=7.55, title_size=8.9,
     )
 
@@ -718,8 +717,8 @@ def plot_cheetah_architecture(
     )
     draw_box(
         67.4, 1.8, 30.6, 11.4,
-        "6 Bit-Exact CPU Backends & Shard-EC",
-        "• AVX-512+GFNI (512b ZMM) · AVX2+GFNI (256b) · AVX2 · SSSE3\n"
+        "7 Bit-Exact CPU Backends & Shard-EC",
+        "• AVX-512+GFNI · AVX2+GFNI · AVX-512 · AVX2 · SSSE3\n"
         "• ARM64 PMULL.P8 deferred 0x11B (+sha3 EOR3; ARMv7 strip)\n"
         "• Scalar C++20; 0-B verify WS (R=1 or Direct K ≤ 1024)\n"
         "• Atomic 2e + s ≤ R self-healing (0 extra parity bytes)",
@@ -768,7 +767,7 @@ def plot_full_range_16m(full_rows: List[Dict[str, Any]], out_path: Path) -> None
 
     sweep = [r for r in full_rows if r["group"] == "sweep_r75"]
     panel_cfgs = [
-        (64, "A. Multi-Core (Req. 64T; Auto-Tuned 6..64T on Small N) — 1 MiB .. 4 GiB Stripes"),
+        (64, "A. Multi-Core (64 Threads Across All N = 16 .. 16.7M) — 1 MiB .. 4 GiB Stripes"),
         (1, "B. Single-Core (1 Thread, Pinned Core) — 1 MiB .. 4 GiB Stripes"),
     ]
 
@@ -1993,8 +1992,8 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
 
     ax2.set_yscale("log")
     ax2.set_xlim(x_min, x_max)
-    ax2.set_ylim(0.28, 36.0)
-    ax2.set_yticks([0.5, 1.0, 2.0, 4.0, 8.0, 16.0])
+    ax2.set_ylim(0.28, 56.0)
+    ax2.set_yticks([0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0])
     ax2.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}×"))
     ax2.set_ylabel("Latency Ratio vs Encode (log scale)")
     ax2.set_xticks(xs)
@@ -2048,7 +2047,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
 
 
 # =============================================================================
-# Markdown Benchmark Tables Generator (for /home/catid/cheetah/README.md)
+# Markdown Benchmark Tables Generator (for README.md / docs/benchmark_tables.md)
 # =============================================================================
 
 def generate_markdown_tables(
@@ -2057,6 +2056,8 @@ def generate_markdown_tables(
     full_rows: Optional[List[Dict[str, Any]]] = None,
     nogfni_rows: Optional[List[Dict[str, Any]]] = None,
     shard_ec_rows: Optional[List[Dict[str, Any]]] = None,
+    isa_sweep_rows: Optional[List[Dict[str, Any]]] = None,
+    highlights_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     lines: List[str] = []
     lines.append("## Benchmarks — Full-Range `N = 16 .. 16,777,216 (2^24)` & Comparisons vs Upstream Leopard (v1 & v2) and Intel ISA-L v2.31.0")
@@ -2071,7 +2072,8 @@ def generate_markdown_tables(
     ch_isa_hdr = "512b AVX-512+GFNI" if primary_isa == "AVX512_GFNI" else "256b GFNI"
     ch_isa_md = "`AVX-512+GFNI`" if primary_isa == "AVX512_GFNI" else "`AVX2+GFNI`"
     ch_isa_note = (
-        "Cheetah `AUTO` runs **512-bit AVX-512F/BW/VL + GFNI (32 ZMMs)** in isolated leaf TUs (while 128-bit `SSSE3` and 256-bit `AVX2` / `AVX2+GFNI` leaf TUs stay untouched at `-mno-avx512*` with 0 EVEX)"
+        "Cheetah `AUTO` runs **512-bit AVX-512F/BW/VL + GFNI (32 ZMMs)** in isolated leaf TUs "
+        "(across 7 supported CPU ISAs including plain non-GFNI `CHEETAH_ISA_AVX512 = 7`, while 128-bit `SSSE3` and 256-bit `AVX2` / `AVX2+GFNI` leaf TUs stay untouched at `-mno-avx512*` with 0 EVEX)"
         if primary_isa == "AVX512_GFNI"
         else "Cheetah is compiled **strictly 256-bit AVX2 + VEX GFNI (`-mno-avx512*`)**"
     )
@@ -2080,7 +2082,9 @@ def generate_markdown_tables(
         "using identical 64B-aligned buffers and `CLOCK_MONOTONIC_RAW` medians after warmup: `vs_actual_leopard` uses 3–9 repeats (`>= 15` for short unbatched calls) with mandatory 5-pattern exact MDS verification; "
         "`full_range_16m` & `stage3_avx2_nogfni` use 7 repeats (5 if `>= 150 ms`, 3 if `>= 800 ms`; 5/3 on non-GFNI) verified bit-exact on burst, seeded random, and 4-loss masks. "
         "All values report **Goodput** (`K·S / t_median`, SI decimal GB/s); in all `Enc / Dec` comparison tables below, `Dec` reports **max-data erasure decode** (shuffled `E_d = M = R` lost data shards). "
-        f"{ch_isa_note}, while upstream Leopard 2 is shown in **AVX2**, **AVX2+GFNI (256-bit VEX)**, **AVX-512VL (EVEX 256-bit)**, and **Native AUTO (Zen 5)** modes."
+        f"{ch_isa_note}. "
+        "In `results/vs_actual_leopard.csv`, 100% (`282/282`) of `cheetah_auto` and `cheetah_tower` rows were refreshed on the idle 9980X alongside preserved verified `leopard*`/`isal*` reference rows "
+        "(upstream Leopard 2 in **AVX2**, **AVX2+GFNI (256-bit VEX)**, **AVX-512VL (EVEX 256-bit)**, and **Native AUTO (Zen 5)** modes)."
     )
     lines.append("")
 
@@ -2308,6 +2312,12 @@ def generate_markdown_tables(
         has_isg = any(r["codec_id"] == "isal_gfni" for r in sub)
         lines.append(heading)
         lines.append("")
+        if suite_name == "object_storage":
+            lines.append(
+                "> Note: `MT` rows in this cold-storage table cap at `64T` per codec; across `results/vs_actual_leopard.csv`, "
+                "auto-tuned `MT` rows span `1T` (tiny L1/L2 stripes avoiding thread-pool overhead) up to `64T` (storage/scaling/archival) and `128T` (`200+50 1.4 KiB`)."
+            )
+            lines.append("")
         hdr = ["Workload", f"Cheetah AUTO ({ch_isa_hdr})", "Leopard v1 (AVX2)", "Leopard 2 (AVX2)", "Leopard 2 (256b GFNI)", "Leopard 2 (AVX-512VL)"]
         if has_l2u:
             hdr.append("Leopard 2 (AUTO)")
@@ -2355,11 +2365,13 @@ def generate_markdown_tables(
 
     small_n_wins: List[str] = []
     small_n_ratios: List[float] = []
+    small_n_dec_ratios: List[Tuple[float, str]] = []
     mid_1t_wins: List[str] = []
     mid_1t_ratios: List[float] = []
     mid_1t_ns: List[int] = []
     mid_1t_refs: set[str] = set()
     other_wins: List[str] = []
+    other_dec_ratios: List[Tuple[float, str]] = []
     seen_keys = []
     for r in rows:
         k = (r["suite"], r["workload_label"], r["cache_mode"], r["threads_mode"])
@@ -2397,10 +2409,17 @@ def generate_markdown_tables(
             alt_note = f"; {l2_tag.get(be['codec_id'], be['codec_id'])} `{be['encode_goodput_gbs']:.2f}/{be['decode_goodput_gbs']:.2f} GB/s`"
         elif bd["codec_id"] != ref["codec_id"] and bd["decode_goodput_gbs"] > ref_d * 1.01:
             alt_note = f"; {l2_tag.get(bd['codec_id'], bd['codec_id'])} `{bd['encode_goodput_gbs']:.2f}/{bd['decode_goodput_gbs']:.2f} GB/s`"
-        desc = f"`{ch['K']}+{ch['M']}` (`S={s_str}`, {cm}, {tm}): Cheetah `{ce:.2f}/{cd:.2f}` vs {ref_lbl} `{ref_e:.2f}/{ref_d:.2f} GB/s`{alt_note}"
+        extra_ctx = ""
+        if suite == "object_storage" and cm == "cold" and tm == "MT" and cd > 0 and ref_d > cd * 2.0:
+            rand_part = f" and random decode `{ch['decode_random_goodput_gbs']:.2f} GB/s`" if ch["decode_random_goodput_gbs"] > 0 else ""
+            enc_part = f"; Cheetah wins encode `{ce/ref_e:.2f}×`{rand_part}" if ref_e > 0 and ce > ref_e else ""
+            extra_ctx = f" (`{ref_d/cd:.2f}×` shuffled max-data decode{enc_part})"
+        desc = f"`{ch['K']}+{ch['M']}` (`S={s_str}`, {cm}, {tm}): Cheetah `{ce:.2f}/{cd:.2f}` vs {ref_lbl} `{ref_e:.2f}/{ref_d:.2f} GB/s`{alt_note}{extra_ctx}"
         if ch["N"] <= 256:
             if ce > 0 and re_max > ce * 1.02:
                 small_n_ratios.append(re_max / ce)
+            if suite == "object_storage" and cm == "cold" and tm == "MT" and cd > 0 and ref_d > cd * 1.02:
+                small_n_dec_ratios.append((ref_d / cd, f"`{ch['K']}+{ch['M']}` (`{ref_d:.2f} / {cd:.2f} GB/s`)"))
             if (suite == "object_storage" and cm == "cold" and tm == "MT" and ch["N"] in (14, 20, 80) and sb == 65536) or \
                (suite == "packet_fec" and tm == "1T" and ch["N"] in (80, 250)) or \
                (suite == "scaling_a" and sb == 65536 and tm == "1T" and ch["N"] in (16, 256)):
@@ -2413,19 +2432,24 @@ def generate_markdown_tables(
                 f"`{ch['K']}+{ch['M']}` (`S={s_str}`, {cm}, 1T): {ref_lbl} enc `{ref_e:.2f}` vs Cheetah `{ce:.2f} GB/s` (**{ref_e/ce:.2f}x**; Cheetah still wins decode `{cd:.2f}` vs `{ref_d:.2f} GB/s`)"
             )
         elif ch["N"] > 256:
+            if suite == "object_storage" and cm == "cold" and tm == "MT" and cd > 0 and ref_d > cd * 1.02:
+                other_dec_ratios.append((ref_d / cd, f"`{ch['K']}+{ch['M']}` (`{ref_d:.2f} / {cd:.2f} GB/s`)"))
             other_wins.append(desc)
 
     sn_rng = (
-        f"`{min(small_n_ratios):.1f}x–{max(small_n_ratios):.1f}x`"
-        if small_n_ratios else "measurably"
+        f"`{min(small_n_ratios):.2f}×–{max(small_n_ratios):.2f}×`"
+        if len(small_n_ratios) >= 2 and abs(max(small_n_ratios) - min(small_n_ratios)) >= 0.01
+        else (f"`{small_n_ratios[0]:.2f}×`" if small_n_ratios else "measurably")
     )
     m1_rng = (
-        f"`{min(mid_1t_ratios):.2f}x–{max(mid_1t_ratios):.2f}x`"
-        if mid_1t_ratios else "modestly"
+        f"`{min(mid_1t_ratios):.2f}x`"
+        if len(mid_1t_ratios) == 1
+        else (f"`{min(mid_1t_ratios):.2f}x–{max(mid_1t_ratios):.2f}x`" if mid_1t_ratios else "modestly")
     )
     m1_n_band = (
-        f"`N = {min(mid_1t_ns):,}..{max(mid_1t_ns):,}`"
-        if mid_1t_ns else "`N > 256`"
+        f"`N = {mid_1t_ns[0]:,}`"
+        if len(set(mid_1t_ns)) == 1
+        else (f"`N = {min(mid_1t_ns):,}..{max(mid_1t_ns):,}`" if mid_1t_ns else "`N > 256`")
     )
 
     # Dynamically check planned/random decode exceptions on N > 256 (zero hardcoded numbers)
@@ -2458,8 +2482,12 @@ def generate_markdown_tables(
 
     sec_idx = 1
     if small_n_ratios or small_n_wins:
+        dec_clause = ""
+        if small_n_dec_ratios:
+            max_r, max_lbl = max(small_n_dec_ratios, key=lambda x: x[0])
+            dec_clause = f", and on cold-DRAM multi-core shuffled max-data decode reach `{max_r:.2f}×` on {max_lbl}"
         lines.append(
-            f"{sec_idx}. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah by {sn_rng} on select small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage). Representative single-backend examples:"
+            f"{sec_idx}. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah on encode by {sn_rng} on select small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage){dec_clause}. Representative single-backend examples:"
         )
         for item in small_n_wins[:6]:
             lines.append(f"   - {item}")
@@ -2489,13 +2517,15 @@ def generate_markdown_tables(
             for c, l2 in mt64_pairs
         )
         ref_summary = " / ".join(sorted(mid_1t_refs)) if mid_1t_refs else "Leopard 2"
-        extra_clauses = ["Cheetah wins decode across those cells"]
+        cell_lbl = "Isolated mid-size single-core (`1T`) encode cell" if len(mid_1t_wins) == 1 else "Select mid-size single-core (`1T`) encode cells"
+        this_lbl = "this cell" if len(mid_1t_wins) == 1 else "these cells"
+        extra_clauses = ["Cheetah wins decode across " + this_lbl]
         if sweeps_4k_1t:
             extra_clauses.append(f"sweeps all measured `S = 4 KiB` `1T` cells (`N = {s4k_ns[0]:,}..{s4k_ns[-1]:,}`)")
         if wins_mt64_enc:
             extra_clauses.append(f"wins all measured multi-core `S = 64 KiB` encode points (`N = {mt64_ns[0]:,}..{mt64_ns[-1]:,}`)")
         lines.append(
-            f"{sec_idx}. **Select mid-size single-core (`1T`) encode cells ({m1_n_band}):** {ref_summary} narrowly edges out Cheetah on `1T` encode by {m1_rng} on these cells while " + ", and ".join(extra_clauses) + ":"
+            f"{sec_idx}. **{cell_lbl} ({m1_n_band}):** {ref_summary} narrowly edges out Cheetah on `1T` encode by {m1_rng} on {this_lbl} while " + ", and ".join(extra_clauses) + ":"
         )
         for item in mid_1t_wins[:6]:
             lines.append(f"   - {item}")
@@ -2525,7 +2555,8 @@ def generate_markdown_tables(
             "exact `2e + s <= R` MDS recovery verified on every call, zero wire-format changes). "
             "Throughput values report original-payload goodput (`K·S / t_median`, SI decimal GB/s). "
             "Parenthesized ratios in **Verify (Clean)** and **Correct (`0e`)** report **operation latency divided by encode latency** (`t_op / t_enc`; `< 1.00×` is faster than encode, `> 1.00×` is slower). "
-            f"Active {len(active_sec_rows)}-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)."
+            f"Active {len(active_sec_rows)}-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv) "
+            "(note: `TOWER_LCH_GF65536` is the backward-compatible `cheetah_engine_name()` string for `CHEETAH_ENGINE_TOWER_LCH`, covering both `PhiLCH16` at `N <= 65,536` and `PhiLCH32` at `N > 65,536`)."
         )
         lines.append("")
         lines.append("![Cheetah Shard-EC Performance](charts/cheetah_shard_ec.png)")
@@ -2588,6 +2619,133 @@ def generate_markdown_tables(
         append_sec_table(f"Single-Core (`1T`, `{sec_isa_lbl}`, Goodput GB/s)", sec_isa, 1)
         append_sec_table("Non-GFNI `AVX2` Portability Spot-Check (`64T`, Goodput GB/s)", "AVX2", 64)
         append_sec_table("Non-GFNI `AVX2` Portability Spot-Check (`1T`, Goodput GB/s)", "AVX2", 1)
+
+    if isa_sweep_rows:
+        shape_order: List[str] = []
+        by_shape: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for r in isa_sweep_rows:
+            if int(r["verified"]) != 1:
+                raise ValueError(f"Unverified ISA sweep row: {r}")
+            if r["shape"] not in shape_order:
+                shape_order.append(r["shape"])
+            by_shape.setdefault(r["shape"], {})[r["isa"]] = r
+        enc_ratios = [float(by_shape[s]["AVX512"]["enc_gbs"]) / float(by_shape[s]["AVX2"]["enc_gbs"]) for s in shape_order if "AVX512" in by_shape[s] and "AVX2" in by_shape[s]]
+        cor_ratios = [float(by_shape[s]["AVX512"]["correct_1e_gbs"]) / float(by_shape[s]["AVX2"]["correct_1e_gbs"]) for s in shape_order if "AVX512" in by_shape[s] and "AVX2" in by_shape[s]]
+        lines.append("---")
+        lines.append("")
+        lines.append("### Forced-ISA 6-Backend x86-64 Portability Sweep (`1T`, `results/cheetah_isa_sweep.csv`)")
+        lines.append("")
+        lines.append(
+            f"> Measured on the idle Threadripper 9980X (`1T`, `Enc / 1e Cor` Goodput GB/s, every row `verified == 1`). "
+            f"Demonstrates plain 512-bit **`AVX-512` (`CHEETAH_ISA_AVX512 = 7`, non-GFNI)** delivering **`{min(enc_ratios):.2f}×–{max(enc_ratios):.2f}×`** encode "
+            f"and **`{min(cor_ratios):.2f}×–{max(cor_ratios):.2f}×`** `1e` Shard-EC speedup over 256-bit non-GFNI `AVX2` across all four engines (`Direct`, `GF256_LCH`, `PhiLCH16`, `PhiLCH32`)."
+        )
+        lines.append("")
+        lines.append("| Shape (`K+R`, `S`) | `AVX-512+GFNI` | `AVX2+GFNI` | `AVX-512` (No GFNI) | `AVX2` (No GFNI) | `SSSE3` | `Scalar` | `AVX-512` vs `AVX2` (`Enc / 1e Cor`) |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for shp in shape_order:
+            d = by_shape[shp]
+            ref = next(iter(d.values()))
+            s_lbl = f"`{int(ref['K']):,}+{int(ref['R']):,}` ({fmt_shard_bytes(int(ref['shard_bytes']))})"
+            def _ip(isa_k: str) -> str:
+                return f"{float(d[isa_k]['enc_gbs']):.2f} / {float(d[isa_k]['correct_1e_gbs']):.2f}" if isa_k in d else "—"
+            r_enc = float(d["AVX512"]["enc_gbs"]) / float(d["AVX2"]["enc_gbs"])
+            r_cor = float(d["AVX512"]["correct_1e_gbs"]) / float(d["AVX2"]["correct_1e_gbs"])
+            lines.append(
+                f"| {s_lbl} | **{_ip('AVX512_GFNI')}** | {_ip('AVX2_GFNI')} | **{_ip('AVX512')}** | {_ip('AVX2')} | {_ip('SSSE3')} | {_ip('SCALAR')} | **{r_enc:.2f}× / {r_cor:.2f}×** |"
+            )
+        lines.append("")
+
+    if highlights_rows:
+        xfer5 = [r for r in highlights_rows if r["feature"] == "XFER-05_AVX512"]
+        if xfer5:
+            x_shapes: List[str] = []
+            x_by: Dict[str, Dict[str, Dict[str, Any]]] = {}
+            for r in xfer5:
+                if r["shape"] not in x_shapes:
+                    x_shapes.append(r["shape"])
+                x_by.setdefault(r["shape"], {})[r["isa"]] = r
+            lines.append("#### Plain `AVX-512` (Non-GFNI) vs `AVX2` & `AVX-512+GFNI` Cold-Slab Encode Scaling (`results/cheetah_phase3_r2_highlights.json`)")
+            lines.append("")
+            lines.append("| Shape (`K+R`, `S`, Threads) | `AVX-512+GFNI` (GB/s) | `AVX-512` No-GFNI (GB/s) | `AVX2` No-GFNI (GB/s) | `AVX-512` vs `AVX2` |")
+            lines.append("| :--- | ---: | ---: | ---: | ---: |")
+            for shp in x_shapes:
+                d = x_by[shp]
+                ref = next(iter(d.values()))
+                s_lbl = f"`{int(ref['K']):,}+{int(ref['R']):,}` ({fmt_shard_bytes(int(ref['S']))}, `{int(ref['threads'])}T`)"
+                g5 = float(d["AVX512_GFNI"]["throughput_gbs"])
+                a5 = float(d["AVX512"]["throughput_gbs"])
+                a2 = float(d["AVX2"]["throughput_gbs"])
+                lines.append(f"| {s_lbl} | {g5:.2f} | **{a5:.2f}** | {a2:.2f} | **{a5/a2:.2f}×** |")
+            lines.append("")
+
+        hr = [r for r in highlights_rows if r["feature"] == "ALGO-02/03/08"]
+        if hr:
+            hr_order: List[str] = []
+            hr_by: Dict[str, Dict[int, Dict[str, Any]]] = {}
+            for r in hr:
+                if r["shape"] not in hr_order:
+                    hr_order.append(r["shape"])
+                hr_by.setdefault(r["shape"], {})[int(r["e_cnt"])] = r
+            lines.append("---")
+            lines.append("")
+            lines.append("### High-Rate Small-Loss Erasure Recovery (`AVX-512+GFNI`, `results/cheetah_phase3_r2_highlights.json`)")
+            lines.append("")
+            lines.append(
+                "> Unified reduced-quotient locator, cropped shifted bulk inverse transform, and subfield-factored `GF(2^32)` residual recovery "
+                "(goodput GB/s, median of idle-host runs, 100% bit-exact verified)."
+            )
+            lines.append("")
+            lines.append("| Shape (`K+R`, `S`, Threads) | `E_d = 1` (GB/s) | `E_d = 4` (GB/s) | `E_d = 8` (GB/s) | `E_d = 16` (GB/s) | `E_d = 32` (GB/s) |")
+            lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
+            for shp in hr_order:
+                d = hr_by[shp]
+                ref = next(iter(d.values()))
+                s_lbl = f"`{int(ref['K']):,}+{int(ref['R']):,}` ({fmt_shard_bytes(int(ref['S']))}, `{int(ref['threads'])}T`)"
+                cells = []
+                for ec in (1, 4, 8, 16, 32):
+                    if ec in d:
+                        v = float(d[ec]["throughput_gbs"])
+                        cells.append(f"**{v:.2f}**" if ec in (1, 4) else f"{v:.2f}")
+                    else:
+                        cells.append("—")
+                lines.append(f"| {s_lbl} | " + " | ".join(cells) + " |")
+            lines.append("")
+
+        me = [r for r in highlights_rows if r["feature"] == "R2-3B.3+3B.5/ALGO-06"]
+        if me:
+            me_order: List[str] = []
+            me_by: Dict[str, Dict[Tuple[str, int], Dict[str, Any]]] = {}
+            for r in me:
+                if r["shape"] not in me_order:
+                    me_order.append(r["shape"])
+                me_by.setdefault(r["shape"], {})[(r["op"], int(r["e_cnt"]))] = r
+            lines.append("---")
+            lines.append("")
+            lines.append("### Multi-Error Shard-EC Scaling (`e = 1 .. 128`, `AVX-512+GFNI`, `results/cheetah_phase3_r2_highlights.json`)")
+            lines.append("")
+            lines.append(
+                "> Showcases Tier-0.5 scaled-Cauchy `e = 1` fastpath, closed-form characteristic-2 degree-3/4 solvers, and deterministic "
+                "Coordinate-Bit Subspace-GCD & `GF(2^32)/GF(2^16)` Subfield-GCD root finders (`Locate / Correct` Goodput GB/s, `+0 B` workspace, 100% bit-exact verified)."
+            )
+            lines.append("")
+            lines.append("| Shape (`K+R`, `S`, Threads) | `e = 1` (GB/s) | `e = 3` (GB/s) | `e = 4` (GB/s) | `e = 16` (GB/s) | `e = 64` (GB/s) | `e = 128` (GB/s) |")
+            lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+            for shp in me_order:
+                d = me_by[shp]
+                ref = next(iter(d.values()))
+                s_lbl = f"`{int(ref['K']):,}+{int(ref['R']):,}` ({fmt_shard_bytes(int(ref['S']))}, `{int(ref['threads'])}T`)"
+                cells = []
+                for ec in (1, 3, 4, 16, 64, 128):
+                    loc = d.get(("locate", ec))
+                    cor = d.get(("correct", ec))
+                    if loc and cor:
+                        lv, cv = float(loc["throughput_gbs"]), float(cor["throughput_gbs"])
+                        cells.append(f"**{lv:.2f} / {cv:.2f}**" if ec in (1, 128) else f"{lv:.2f} / {cv:.2f}")
+                    else:
+                        cells.append("—")
+                lines.append(f"| {s_lbl} | " + " | ".join(cells) + " |")
+            lines.append("")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
@@ -2842,6 +3000,8 @@ def main() -> int:
     ap.add_argument("--full-range-csv", type=Path, default=None, help="Path to full_range_16m.csv (N = 16..16.7M)")
     ap.add_argument("--nogfni-csv", type=Path, default=None, help="Path to stage3_avx2_nogfni.csv")
     ap.add_argument("--shard-ec-csv", type=Path, default=None, help="Path to shard_ec_benchmarks.csv")
+    ap.add_argument("--isa-sweep-csv", type=Path, default=None, help="Path to cheetah_isa_sweep.csv")
+    ap.add_argument("--highlights-json", type=Path, default=None, help="Path to cheetah_phase3_r2_highlights.json")
     ap.add_argument("--out-charts", type=Path, default=repo_root / "docs" / "charts")
     ap.add_argument("--out-tables", type=Path, default=repo_root / "docs" / "benchmark_tables.md")
     ap.add_argument("--arch-only", action="store_true", help="Only render cheetah_architecture.png")
@@ -2864,6 +3024,12 @@ def main() -> int:
     if args.shard_ec_csv is not None and not args.shard_ec_csv.exists():
         print(f"ERROR: --shard-ec-csv not found: {args.shard_ec_csv}", file=sys.stderr)
         return 1
+    if args.isa_sweep_csv is not None and not args.isa_sweep_csv.exists():
+        print(f"ERROR: --isa-sweep-csv not found: {args.isa_sweep_csv}", file=sys.stderr)
+        return 1
+    if args.highlights_json is not None and not args.highlights_json.exists():
+        print(f"ERROR: --highlights-json not found: {args.highlights_json}", file=sys.stderr)
+        return 1
     if args.csv is not None and not args.csv.exists():
         print(f"ERROR: --csv not found: {args.csv}", file=sys.stderr)
         return 1
@@ -2883,10 +3049,25 @@ def main() -> int:
         default_sec = repo_root / "results" / "shard_ec_benchmarks.csv"
         if default_sec.exists():
             shard_ec_csv = default_sec
+    isa_sweep_csv = args.isa_sweep_csv
+    if isa_sweep_csv is None:
+        default_isa = repo_root / "results" / "cheetah_isa_sweep.csv"
+        if default_isa.exists():
+            isa_sweep_csv = default_isa
+    highlights_json = args.highlights_json
+    if highlights_json is None:
+        default_hi = repo_root / "results" / "cheetah_phase3_r2_highlights.json"
+        if default_hi.exists():
+            highlights_json = default_hi
 
     full_rows = load_full_range_csv(full_csv) if full_csv else None
     nogfni_rows = load_full_range_csv(nogfni_csv) if nogfni_csv else None
     shard_ec_rows = load_shard_ec_csv(shard_ec_csv) if shard_ec_csv else None
+    isa_sweep_rows = None
+    if isa_sweep_csv:
+        with isa_sweep_csv.open("r", newline="", encoding="utf-8") as f:
+            isa_sweep_rows = list(csv.DictReader(f))
+    highlights_rows = json.loads(highlights_json.read_text(encoding="utf-8")).get("results") if highlights_json else None
 
     if args.shard_ec_only:
         if not shard_ec_rows:
@@ -2944,7 +3125,15 @@ def main() -> int:
     plot_headline_large_workloads_b_archival(rows, args.out_charts / "headline_large_workloads_b_archival.png")
     plot_small_1t(rows, args.out_charts / "small_1t_vs_leopard.png")
     plot_small_workloads(rows, args.out_charts / "small_workloads_vs_leopard.png")
-    generate_markdown_tables(rows, args.out_tables, full_rows=full_rows, nogfni_rows=nogfni_rows, shard_ec_rows=shard_ec_rows)
+    generate_markdown_tables(
+        rows,
+        args.out_tables,
+        full_rows=full_rows,
+        nogfni_rows=nogfni_rows,
+        shard_ec_rows=shard_ec_rows,
+        isa_sweep_rows=isa_sweep_rows,
+        highlights_rows=highlights_rows,
+    )
     print(f"Generated {chart_cnt} charts in {args.out_charts} and tables in {args.out_tables} from {len(rows)} rows.")
     return 0
 

@@ -9,9 +9,21 @@
     SIMD instructions on any CPU.
 */
 
-#if defined(_MSC_VER) && \
-    (defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSE4_2__))
-#  error "src/cheetah_cpu.cpp must be compiled at baseline x86-64 SSE2 without /arch:SSE4.2/AVX* to prevent SIGILL"
+#if !defined(_M_ARM64EC) && \
+    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+# if defined(_MSC_VER) && !defined(__clang__)
+#  if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSE4_2__)
+#   error "src/cheetah_cpu.cpp must be compiled at baseline x86-64 SSE2 without /arch:SSE4.2/AVX* to prevent SIGILL"
+#  endif
+# else
+#  if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
+      defined(__SSE4A__) || defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || \
+      defined(__GFNI__) || defined(__BMI__) || defined(__BMI2__) || defined(__POPCNT__) || \
+      defined(__LZCNT__) || defined(__FMA__) || defined(__F16C__) || defined(__AES__) || \
+      defined(__PCLMUL__) || defined(__ADX__) || defined(__MOVBE__)
+#   error "src/cheetah_cpu.cpp must be compiled at strict baseline x86-64 SSE2 to prevent SIGILL"
+#  endif
+# endif
 #endif
 
 #include "cheetah.h"
@@ -42,14 +54,106 @@
 
 namespace cheetah_internal {
 
-namespace {
-
 constexpr uint32_t kCapScalar     = 1u << 0u;
 constexpr uint32_t kCapSsse3      = 1u << 1u;
 constexpr uint32_t kCapAvx2       = 1u << 2u;
 constexpr uint32_t kCapAvx2Gfni   = 1u << 3u;
 constexpr uint32_t kCapNeon       = 1u << 4u;
 constexpr uint32_t kCapAvx512Gfni = 1u << 5u;
+constexpr uint32_t kCapAvx512     = 1u << 6u;
+
+struct X86CpuidFeatures {
+    bool has_ssse3 = false;
+    bool has_fma = false;
+    bool has_popcnt = false;
+    bool has_osxsave = false;
+    bool has_avx = false;
+    bool has_f16c = false;
+    uint64_t xcr0 = 0u;
+    bool has_leaf7 = false;
+    bool has_bmi1 = false;
+    bool has_avx2 = false;
+    bool has_bmi2 = false;
+    bool has_gfni = false;
+    bool has_avx512f = false;
+    bool has_avx512dq = false;
+    bool has_avx512cd = false;
+    bool has_avx512bw = false;
+    bool has_avx512vl = false;
+};
+
+// Pure x86-64 CPUID -> capability-bitmask evaluator (BUG-13 + XFER-05).
+// Separated from live CPUID instructions so synthetic capability matrices can be
+// verified deterministically without hardware emulation.
+uint32_t evaluate_x86_isa_caps(const X86CpuidFeatures& f,
+                               bool msvc_abi_gates,
+                               bool compiled_x86_simd,
+                               bool compiled_avx512_portable,
+                               bool compiled_avx512_gfni) noexcept {
+    uint32_t caps = kCapScalar;
+    if (!compiled_x86_simd) {
+        return caps;
+    }
+    if (f.has_ssse3) {
+        caps |= kCapSsse3;
+    }
+    // Confirm OS saves both XMM (bit 1) and YMM (bit 2) register state.
+    if (f.has_leaf7 && f.has_osxsave && f.has_avx && ((f.xcr0 & 0x6u) == 0x6u)) {
+        // BUG-13: Native MSVC /arch:AVX2 permits FMA + BMI1 + BMI2 codegen, whereas
+        // GCC/Clang pure-AVX2 leaves explicitly pass -mno-fma -mno-f16c -mno-bmi -mno-bmi2.
+        const bool valid_avx2 = msvc_abi_gates
+                                    ? (f.has_avx2 && f.has_fma && f.has_bmi1 && f.has_bmi2)
+                                    : f.has_avx2;
+        if (valid_avx2) {
+            caps |= kCapAvx2;
+
+            const bool has_gfni_suite = f.has_gfni && f.has_bmi1 && f.has_bmi2 && f.has_popcnt;
+            if (has_gfni_suite) {
+                caps |= kCapAvx2Gfni;
+            }
+
+            // Confirm OS saves XMM (1), YMM (2), opmask k0-k7 (5), ZMM_Hi256 (6), and Hi16_ZMM (7).
+            // Gate uniformly on AVX512F + AVX512DQ + AVX512BW + AVX512VL across GCC, Clang, and
+            // MSVC (aligned with tests/audit_isa.py; GCC 13.x can emit EVEX.256 vextracti64x2
+            // even under -mno-avx512dq, and every real AVX512F+BW+VL CPU implements AVX512DQ).
+            const bool os_avx512 = (f.xcr0 & 0xE6u) == 0xE6u;
+            const bool base_avx512 = os_avx512 && f.has_avx512f && f.has_avx512dq &&
+                                     f.has_avx512bw && f.has_avx512vl;
+            // Native MSVC /arch:AVX512 additionally enables CD, F16C, and POPCNT.
+            const bool extra_avx512 =
+                msvc_abi_gates ? (f.has_avx512cd && f.has_f16c && f.has_popcnt) : true;
+
+            // XFER-05: Plain AVX-512F/DQ/BW/VL (does NOT require GFNI!).
+            if (compiled_avx512_portable && base_avx512 && extra_avx512) {
+                caps |= kCapAvx512;
+            }
+            if (compiled_avx512_gfni && has_gfni_suite && base_avx512 && extra_avx512) {
+                caps |= kCapAvx512Gfni;
+            }
+        }
+    }
+    return caps;
+}
+
+CheetahCpuIsa resolve_isa_from_caps(CheetahCpuIsa requested, uint32_t caps) noexcept {
+    using IsaInt = std::underlying_type_t<CheetahCpuIsa>;
+    IsaInt raw = 0;
+    std::memcpy(&raw, &requested, sizeof(raw));
+    if (raw != static_cast<IsaInt>(CHEETAH_ISA_AUTO)) {
+        return requested;
+    }
+    // Priority order (XFER-05):
+    //   AVX512_GFNI > AVX2_GFNI > AVX512 > AVX2 > NEON > SSSE3 > SCALAR
+    if (caps & kCapAvx512Gfni) return CHEETAH_ISA_AVX512_GFNI;
+    if (caps & kCapAvx2Gfni)   return CHEETAH_ISA_AVX2_GFNI;
+    if (caps & kCapAvx512)     return CHEETAH_ISA_AVX512;
+    if (caps & kCapAvx2)       return CHEETAH_ISA_AVX2;
+    if (caps & kCapNeon)       return CHEETAH_ISA_NEON;
+    if (caps & kCapSsse3)      return CHEETAH_ISA_SSSE3;
+    return CHEETAH_ISA_SCALAR;
+}
+
+namespace {
 
 uint32_t probe_host_isa_caps() noexcept {
     uint32_t caps = kCapScalar;
@@ -90,59 +194,58 @@ uint32_t probe_host_isa_caps() noexcept {
     if (!do_cpuid(1u, 0u)) {
         return caps;
     }
-    const bool has_ssse3   = ((ecx >> 9u)  & 1u) != 0u;
-    const bool has_popcnt  = ((ecx >> 23u) & 1u) != 0u;
-    const bool has_osxsave = ((ecx >> 27u) & 1u) != 0u;
-    const bool has_avx     = ((ecx >> 28u) & 1u) != 0u;
+    // BUG-13: Capture FMA & F16C from leaf 1 BEFORE leaf 7 overwrites ecx.
+    X86CpuidFeatures feat{};
+    feat.has_ssse3   = ((ecx >> 9u)  & 1u) != 0u;
+    feat.has_fma     = ((ecx >> 12u) & 1u) != 0u;
+    feat.has_popcnt  = ((ecx >> 23u) & 1u) != 0u;
+    feat.has_osxsave = ((ecx >> 27u) & 1u) != 0u;
+    feat.has_avx     = ((ecx >> 28u) & 1u) != 0u;
+    feat.has_f16c    = ((ecx >> 29u) & 1u) != 0u;
 
-    if (has_ssse3) {
-        caps |= kCapSsse3;
-    }
-
-    if (max_leaf >= 7u && has_osxsave && has_avx) {
-        uint64_t xcr0 = 0u;
+    if (max_leaf >= 7u && feat.has_osxsave && feat.has_avx) {
 #  if defined(_MSC_VER)
-        xcr0 = _xgetbv(0u);
+        feat.xcr0 = _xgetbv(0u);
 #  else
         uint32_t xcr0_lo = 0u;
         uint32_t xcr0_hi = 0u;
         __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
-        xcr0 = (static_cast<uint64_t>(xcr0_hi) << 32u) | static_cast<uint64_t>(xcr0_lo);
+        feat.xcr0 = (static_cast<uint64_t>(xcr0_hi) << 32u) | static_cast<uint64_t>(xcr0_lo);
 #  endif
-        // Confirm OS saves both XMM (bit 1) and YMM (bit 2) register state.
-        if ((xcr0 & 0x6u) == 0x6u && do_cpuid(7u, 0u)) {
-            const bool has_bmi1 = ((ebx >> 3u) & 1u) != 0u;
-            const bool has_avx2 = ((ebx >> 5u) & 1u) != 0u;
-            const bool has_bmi2 = ((ebx >> 8u) & 1u) != 0u;
-            const bool has_gfni = ((ecx >> 8u) & 1u) != 0u;
-
-            if (has_avx2) {
-                caps |= kCapAvx2;
-                if (has_gfni && has_bmi1 && has_bmi2 && has_popcnt) {
-                    caps |= kCapAvx2Gfni;
-#  if defined(CHEETAH_HAS_AVX512_GFNI)
-                    // Confirm OS saves XMM (1), YMM (2), opmask k0-k7 (5), ZMM_Hi256 (6), and Hi16_ZMM (7).
-                    // GCC/Clang AVX-512 leaves compile with -mavx512f/bw/vl -mgfni -mno-avx512dq/cd;
-                    // MSVC /arch:AVX512 also enables DQ and CD, so require them on MSVC builds.
-                    const bool os_avx512 = (xcr0 & 0xE6u) == 0xE6u;
-                    const bool has_avx512f  = ((ebx >> 16u) & 1u) != 0u;
-                    const bool has_avx512bw = ((ebx >> 30u) & 1u) != 0u;
-                    const bool has_avx512vl = ((ebx >> 31u) & 1u) != 0u;
-#   if defined(_MSC_VER)
-                    const bool has_avx512dq = ((ebx >> 17u) & 1u) != 0u;
-                    const bool has_avx512cd = ((ebx >> 28u) & 1u) != 0u;
-                    const bool extra_avx512 = has_avx512dq && has_avx512cd;
-#   else
-                    const bool extra_avx512 = true;
-#   endif
-                    if (os_avx512 && has_avx512f && has_avx512bw && has_avx512vl && extra_avx512) {
-                        caps |= kCapAvx512Gfni;
-                    }
-#  endif
-                }
-            }
+        if ((feat.xcr0 & 0x6u) == 0x6u && do_cpuid(7u, 0u)) {
+            feat.has_leaf7    = true;
+            feat.has_bmi1     = ((ebx >> 3u)  & 1u) != 0u;
+            feat.has_avx2     = ((ebx >> 5u)  & 1u) != 0u;
+            feat.has_bmi2     = ((ebx >> 8u)  & 1u) != 0u;
+            feat.has_avx512f  = ((ebx >> 16u) & 1u) != 0u;
+            feat.has_avx512dq = ((ebx >> 17u) & 1u) != 0u;
+            feat.has_avx512cd = ((ebx >> 28u) & 1u) != 0u;
+            feat.has_avx512bw = ((ebx >> 30u) & 1u) != 0u;
+            feat.has_avx512vl = ((ebx >> 31u) & 1u) != 0u;
+            feat.has_gfni     = ((ecx >> 8u)  & 1u) != 0u;
         }
     }
+
+#  if defined(_MSC_VER) && !defined(__clang__)
+    constexpr bool kMsvcAbiGates = true;
+#  else
+    constexpr bool kMsvcAbiGates = false;
+#  endif
+#  if defined(CHEETAH_HAS_AVX512_PORTABLE)
+    constexpr bool kCompiledAvx512Portable = true;
+#  else
+    constexpr bool kCompiledAvx512Portable = false;
+#  endif
+#  if defined(CHEETAH_HAS_AVX512_GFNI)
+    constexpr bool kCompiledAvx512Gfni = true;
+#  else
+    constexpr bool kCompiledAvx512Gfni = false;
+#  endif
+    caps = evaluate_x86_isa_caps(feat,
+                                 kMsvcAbiGates,
+                                 /*compiled_x86_simd=*/true,
+                                 kCompiledAvx512Portable,
+                                 kCompiledAvx512Gfni);
 # endif  // CHEETAH_HAS_X86_SIMD
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -216,24 +319,13 @@ bool isa_is_available(CheetahCpuIsa isa) noexcept {
         case static_cast<IsaInt>(CHEETAH_ISA_AVX2_GFNI):   return (caps & kCapAvx2Gfni) != 0u;
         case static_cast<IsaInt>(CHEETAH_ISA_NEON):        return (caps & kCapNeon) != 0u;
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI): return (caps & kCapAvx512Gfni) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX512):      return (caps & kCapAvx512) != 0u;
         default:                                           return false;
     }
 }
 
 CheetahCpuIsa resolve_isa(CheetahCpuIsa requested) noexcept {
-    using IsaInt = std::underlying_type_t<CheetahCpuIsa>;
-    IsaInt raw = 0;
-    std::memcpy(&raw, &requested, sizeof(raw));
-    if (raw != static_cast<IsaInt>(CHEETAH_ISA_AUTO)) {
-        return requested;
-    }
-    const uint32_t caps = cached_host_caps();
-    if (caps & kCapAvx512Gfni) return CHEETAH_ISA_AVX512_GFNI;
-    if (caps & kCapAvx2Gfni)   return CHEETAH_ISA_AVX2_GFNI;
-    if (caps & kCapAvx2)       return CHEETAH_ISA_AVX2;
-    if (caps & kCapNeon)       return CHEETAH_ISA_NEON;
-    if (caps & kCapSsse3)      return CHEETAH_ISA_SSSE3;
-    return CHEETAH_ISA_SCALAR;
+    return resolve_isa_from_caps(requested, cached_host_caps());
 }
 
 }  // namespace cheetah_internal
@@ -316,6 +408,7 @@ CHEETAH_EXPORT const char* cheetah_isa_name(CheetahCpuIsa isa) {
         case static_cast<IsaInt>(CHEETAH_ISA_AVX2_GFNI):   return "AVX2_GFNI";
         case static_cast<IsaInt>(CHEETAH_ISA_NEON):        return "NEON";
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI): return "AVX512_GFNI";
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX512):      return "AVX512";
         default:                                           return "UNKNOWN_ISA";
     }
 }

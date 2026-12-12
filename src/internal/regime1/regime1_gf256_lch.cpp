@@ -77,7 +77,8 @@ inline uint32_t next_pow2_u32(uint32_t x) noexcept {
 }
 
 inline uint32_t log2_pow2_u32(uint32_t p) noexcept {
-    return (p <= 1u) ? 0u : static_cast<uint32_t>(std::countr_zero(p));
+    // Use countl_zero (bsr 0f bd) rather than countr_zero so -mtune=znver5 never emits tzcnt (f3 0f bc).
+    return (p <= 1u) ? 0u : (31u - static_cast<uint32_t>(std::countl_zero(p)));
 }
 
 inline size_t clamp_tile_bytes(size_t chunk_bytes) noexcept {
@@ -2286,14 +2287,15 @@ struct Regime1GF256LCH::Impl {
 
     // Out-of-place sparse top stage keeping `src` (`z_coeffs`) completely immutable!
     template <typename LeafFn>
-    void fft_sparse_from_src(uint8_t* dst,
-                             const uint8_t* src,
-                             uint32_t q,
-                             uint32_t shift,
-                             size_t stride,
-                             const ErasedItem* targets,
-                             uint32_t count,
-                             LeafFn&& leaf_fn) const noexcept {
+    void fft_sparse_from_src_at(uint8_t* dst,
+                                const uint8_t* src,
+                                uint32_t q,
+                                uint32_t shift,
+                                size_t stride,
+                                uint32_t local_base,
+                                const ErasedItem* targets,
+                                uint32_t count,
+                                LeafFn&& leaf_fn) const noexcept {
         if (count == 0u) return;
         if (q == 0u) {
             copy_mem_avx2(dst, src, stride);
@@ -2303,8 +2305,9 @@ struct Regime1GF256LCH::Impl {
         if (q > 8u) return;
         const uint32_t size = uint32_t{1} << q;
         const uint32_t half = size >> 1;
+        const uint32_t mid = local_base + half;
         uint32_t tm = 0u;
-        while (tm < count && targets[tm].index < half) ++tm;
+        while (tm < count && targets[tm].index < mid) ++tm;
         const bool has_lo = (tm > 0u);
         const bool has_hi = (tm < count);
         const uint32_t st = q - 1u;
@@ -2317,7 +2320,7 @@ struct Regime1GF256LCH::Impl {
                                               src + static_cast<size_t>(i + half) * stride,
                                               tw, stride);
             }
-            fft_sparse_rec(dst, q - 1u, shift, stride, 0u, targets, 0u, tm, leaf_fn);
+            fft_sparse_rec(dst, q - 1u, shift, stride, local_base, targets, 0u, tm, leaf_fn);
             return;
         }
         if (!has_lo && has_hi) {
@@ -2328,7 +2331,7 @@ struct Regime1GF256LCH::Impl {
                                               src + static_cast<size_t>(i + half) * stride,
                                               tw1, stride);
             }
-            fft_sparse_rec(dst, q - 1u, shift + half, stride, half, targets, tm, count, leaf_fn);
+            fft_sparse_rec(dst, q - 1u, shift + half, stride, mid, targets, tm, count, leaf_fn);
             return;
         }
         for (uint32_t i = 0u; i < half; ++i) {
@@ -2338,9 +2341,293 @@ struct Regime1GF256LCH::Impl {
                                   src + static_cast<size_t>(i + half) * stride,
                                   tw, stride);
         }
-        fft_sparse_rec(dst, q - 1u, shift, stride, 0u, targets, 0u, tm, leaf_fn);
+        fft_sparse_rec(dst, q - 1u, shift, stride, local_base, targets, 0u, tm, leaf_fn);
         fft_sparse_rec(dst + static_cast<size_t>(half) * stride, q - 1u, shift + half, stride,
-                       half, targets, tm, count, leaf_fn);
+                       mid, targets, tm, count, leaf_fn);
+    }
+
+    template <typename LeafFn>
+    void fft_sparse_from_src(uint8_t* dst,
+                             const uint8_t* src,
+                             uint32_t q,
+                             uint32_t shift,
+                             size_t stride,
+                             const ErasedItem* targets,
+                             uint32_t count,
+                             LeafFn&& leaf_fn) const noexcept {
+        fft_sparse_from_src_at(dst, src, q, shift, stride, 0u, targets, count,
+                               std::forward<LeafFn>(leaf_fn));
+    }
+
+    // ========================================================================
+    // ALGO-02 + ALGO-03: Reduced Subcoset Selector & Shifted Cropped Bulk IFFT
+    // ========================================================================
+
+    struct ReducedSubcoset {
+        uint32_t q = 1u;
+        uint32_t q_dim = 0u;
+        uint32_t v = 0u;
+        uint32_t ep_out = 0u;
+        bool can_crop_bulk = false;
+    };
+
+    CHEETAH_NOINLINE_NOVEC ReducedSubcoset select_reduced_subcoset(
+        const uint8_t* erased_mask, bool rec_all) const noexcept {
+        const uint32_t T = block;
+        ReducedSubcoset full{T, block_dim, 0u, 0u, false};
+        if (has_gl8_conj || T <= 1u) return full;
+
+        const uint32_t mapped_k = has_spillover ? bulk_k : K;
+        uint32_t b = 0u;
+        for (uint32_t j = 0u; j < mapped_k; ++j) {
+            if (erased_mask[j] != 0u) ++b;
+        }
+        const uint32_t g = has_spillover ? spill_d : 0u;
+        const uint32_t need_avail = b + g;
+
+        uint8_t avail[128] = {};
+        uint32_t total_ep = 0u;
+        for (uint32_t i = 0u; i < T; ++i) {
+            if (i < M) {
+                if (erased_mask[K + i] == 0u) {
+                    avail[i] = 1u;
+                } else {
+                    ++total_ep;
+                }
+            } else if (has_spillover) {
+                const uint32_t sp_i = i - M;
+                if (sp_i >= spill || erased_mask[bulk_k + sp_i] == 0u) {
+                    avail[i] = 1u;
+                }
+            }
+        }
+
+        const uint32_t min_q = next_pow2_u32(std::max<uint32_t>(1u, need_avail));
+        for (uint32_t q = min_q; q < T; q <<= 1u) {
+            bool found = false;
+            uint32_t best_v = 0u;
+            uint32_t best_ep_out = total_ep;
+            uint32_t best_avail = 0u;
+            uint32_t best_bucket = 3u;
+            for (uint32_t v = 0u; v < T; v += q) {
+                uint32_t av = 0u;
+                uint32_t ep_in = 0u;
+                for (uint32_t j = 0u; j < q; ++j) {
+                    const uint32_t idx = v + j;
+                    av += avail[idx];
+                    if (idx < M && erased_mask[K + idx] != 0u) ++ep_in;
+                }
+                if (av < need_avail) continue;
+                const uint32_t ep_out = total_ep - ep_in;
+                uint32_t bucket = 0u;
+                if (rec_all && !has_spillover && gamma == 0u) {
+                    bucket = (ep_out == 0u) ? 0u : ((ep_out <= 4u) ? 1u : 2u);
+                }
+                bool better = !found;
+                if (!better) {
+                    if (bucket != best_bucket) {
+                        better = (bucket < best_bucket);
+                    } else if (rec_all && ep_out != best_ep_out) {
+                        better = (ep_out < best_ep_out);
+                    } else if ((v == 0u) != (best_v == 0u)) {
+                        better = (v == 0u);
+                    } else if (av != best_avail) {
+                        better = (av > best_avail);
+                    }
+                }
+                if (better) {
+                    found = true;
+                    best_v = v;
+                    best_ep_out = ep_out;
+                    best_avail = av;
+                    best_bucket = bucket;
+                }
+            }
+            if (found) {
+                ReducedSubcoset res{};
+                res.q = q;
+                res.q_dim = log2_pow2_u32(q);
+                res.v = best_v;
+                res.ep_out = best_ep_out;
+                res.can_crop_bulk = (!has_gl8_conj && !has_spillover && gamma == 0u &&
+                                     (!rec_all || (best_ep_out <= 4u && !bary_w_logs.empty())));
+                return res;
+            }
+        }
+        return full;
+    }
+
+    // Cropped bulk inverse transform I(T, q) with Carbon #1887 P0 shift fix (gamma == 0):
+    //   - Starts with cur_shift = (blk * T) ^ v, cur_q = block_dim, target q_dim < block_dim.
+    //   - At crop stage st in [q_dim, block_dim - 1]:
+    //       w = stage_tw[st][cur_shift >> (st + 1)] ^ ((cur_shift >> st) & 1).
+    //     Left child uses cur_shift; right child uses cur_shift ^ half (XOR, NEVER +!).
+    //   - Scratch requirement: (cur_q - q_dim) * q <= T / 2 rows ALWAYS (0 workspace growth!).
+    void ifft_cropped_serial_from_ptrs(uint8_t* dst,
+                                       uint8_t* scratch,
+                                       const uint8_t* const* src_ptrs,
+                                       size_t src_off,
+                                       uint32_t cur_q,
+                                       uint32_t q_dim,
+                                       uint32_t cur_shift,
+                                       size_t stride,
+                                       uint32_t in_lim) const noexcept {
+        const uint32_t q_sz = uint32_t{1} << q_dim;
+        if (in_lim == 0u) {
+            std::memset(dst, 0, static_cast<size_t>(q_sz) * stride);
+            return;
+        }
+        if (cur_q == q_dim) {
+            ifft_serial_from_ptrs_rec(dst, src_ptrs, src_off, q_dim, cur_shift, stride, in_lim);
+            return;
+        }
+        const uint32_t st = cur_q - 1u;
+        const uint32_t half = uint32_t{1} << st;
+        const uint8_t w = static_cast<uint8_t>(
+            stage_tw[st][cur_shift >> (st + 1u)] ^ static_cast<uint8_t>((cur_shift >> st) & 1u));
+        if (in_lim <= half) {
+            if (w == 1u) {
+                std::memset(dst, 0, static_cast<size_t>(q_sz) * stride);
+                return;
+            }
+            ifft_cropped_serial_from_ptrs(dst, scratch, src_ptrs, src_off, cur_q - 1u, q_dim,
+                                          cur_shift, stride, in_lim);
+            if (w != 0u) {
+                const uint8_t w1 = static_cast<uint8_t>(w ^ 1u);
+                for (uint32_t i = 0u; i < q_sz; ++i) {
+                    uint8_t* row = dst + static_cast<size_t>(i) * stride;
+                    gf256_scale_mem_gfni(row, row, w1, stride);
+                }
+            }
+            return;
+        }
+        if (w == 0u) {
+            ifft_cropped_serial_from_ptrs(dst, scratch, src_ptrs, src_off, cur_q - 1u, q_dim,
+                                          cur_shift, stride, half);
+            return;
+        }
+        if (w == 1u) {
+            ifft_cropped_serial_from_ptrs(dst, scratch, src_ptrs + half, src_off, cur_q - 1u, q_dim,
+                                          cur_shift ^ half, stride, in_lim - half);
+            return;
+        }
+        uint8_t* r_dst = scratch;
+        uint8_t* next_scratch = scratch + static_cast<size_t>(q_sz) * stride;
+        ifft_cropped_serial_from_ptrs(dst, next_scratch, src_ptrs, src_off, cur_q - 1u, q_dim,
+                                      cur_shift, stride, half);
+        ifft_cropped_serial_from_ptrs(r_dst, next_scratch, src_ptrs + half, src_off, cur_q - 1u,
+                                      q_dim, cur_shift ^ half, stride, in_lim - half);
+        for (uint32_t i = 0u; i < q_sz; ++i) {
+            gf256_r2_inv_lo_only_gfni(dst + static_cast<size_t>(i) * stride,
+                                      r_dst + static_cast<size_t>(i) * stride, w, stride);
+        }
+    }
+
+    // Cooperative & serial wrapper accumulating cropped IFFT(T, q) into `acc[0..q-1]`.
+    void ifft_cropped_slab_from_ptrs(uint8_t* acc,
+                                     uint8_t* tmp,
+                                     const uint8_t* const* src_ptrs,
+                                     size_t src_off,
+                                     uint32_t q_dim,
+                                     uint32_t eff_shift,
+                                     size_t stride,
+                                     uint32_t in_lim,
+                                     bool xor_acc,
+                                     uint32_t lt,
+                                     uint32_t ts,
+                                     SpinBarrier* bar) const noexcept {
+        const uint32_t T = block;
+        const uint32_t q_sz = uint32_t{1} << q_dim;
+        if (in_lim == 0u) {
+            if (!xor_acc) {
+                for (uint32_t i = lt; i < q_sz; i += ts) {
+                    std::memset(acc + static_cast<size_t>(i) * stride, 0, stride);
+                }
+                if (ts > 1u) barrier_sync_r1(bar);
+            }
+            return;
+        }
+        if (ts <= 1u || !bar) {
+            if (!xor_acc) {
+                ifft_cropped_serial_from_ptrs(acc, tmp, src_ptrs, src_off, block_dim, q_dim,
+                                              eff_shift, stride, in_lim);
+            } else {
+                ifft_cropped_serial_from_ptrs(tmp, tmp + static_cast<size_t>(q_sz) * stride,
+                                              src_ptrs, src_off, block_dim, q_dim, eff_shift,
+                                              stride, in_lim);
+                for (uint32_t i = 0u; i < q_sz; ++i) {
+                    xor_mem_avx2(acc + static_cast<size_t>(i) * stride,
+                                 tmp + static_cast<size_t>(i) * stride, stride);
+                }
+            }
+            return;
+        }
+
+        // Parallel team (ts > 1): compute active size-q leaves into `work[0..T-1]`, then
+        // run cooperative crop-reduction tree across stages st = q_dim .. block_dim - 1!
+        uint8_t* work = xor_acc ? tmp : acc;
+        const uint32_t num_sub = T >> q_dim;
+        if (num_sub >= ts) {
+            for (uint32_t sub = lt; sub < num_sub; sub += ts) {
+                const uint32_t base_i = sub << q_dim;
+                if (base_i >= in_lim) break;
+                const uint32_t sub_lim = std::min(q_sz, in_lim - base_i);
+                ifft_serial_from_ptrs_rec(work + static_cast<size_t>(base_i) * stride,
+                                          src_ptrs + base_i, src_off, q_dim, eff_shift ^ base_i,
+                                          stride, sub_lim);
+            }
+            barrier_sync_r1(bar);
+        } else {
+            for (uint32_t sub = 0u; sub < num_sub; ++sub) {
+                const uint32_t base_i = sub << q_dim;
+                if (base_i >= in_lim) break;
+                const uint32_t sub_lim = std::min(q_sz, in_lim - base_i);
+                ifft_slab_from_ptrs(work + static_cast<size_t>(base_i) * stride, src_ptrs + base_i,
+                                    src_off, q_sz, eff_shift ^ base_i, stride, sub_lim, lt, ts,
+                                    bar);
+            }
+        }
+
+        for (uint32_t st = q_dim; st < block_dim; ++st) {
+            const uint32_t half = uint32_t{1} << st;
+            const uint32_t cur_groups = T >> (st + 1u);
+            const uint32_t total_rows = cur_groups * q_sz;
+            for (uint32_t idx = lt; idx < total_rows; idx += ts) {
+                const uint32_t g = idx >> q_dim;
+                const uint32_t r = idx & (q_sz - 1u);
+                const uint32_t lo_base = g << (st + 1u);
+                if (lo_base >= in_lim) continue;
+                const uint32_t hi_base = lo_base + half;
+                const uint32_t pair_shift = eff_shift ^ lo_base;
+                const uint8_t w = static_cast<uint8_t>(
+                    stage_tw[st][pair_shift >> (st + 1u)] ^
+                    static_cast<uint8_t>((pair_shift >> st) & 1u));
+                uint8_t* lo_row = work + static_cast<size_t>(lo_base + r) * stride;
+                if (hi_base >= in_lim) {
+                    if (w == 1u) {
+                        std::memset(lo_row, 0, stride);
+                    } else if (w != 0u) {
+                        gf256_scale_mem_gfni(lo_row, lo_row, static_cast<uint8_t>(w ^ 1u), stride);
+                    }
+                } else if (w != 0u) {
+                    const uint8_t* hi_row = work + static_cast<size_t>(hi_base + r) * stride;
+                    if (w == 1u) {
+                        copy_mem_avx2(lo_row, hi_row, stride);
+                    } else {
+                        gf256_r2_inv_lo_only_gfni(lo_row, hi_row, w, stride);
+                    }
+                }
+            }
+            barrier_sync_r1(bar);
+        }
+
+        if (xor_acc) {
+            for (uint32_t i = lt; i < q_sz; i += ts) {
+                xor_mem_avx2(acc + static_cast<size_t>(i) * stride,
+                             tmp + static_cast<size_t>(i) * stride, stride);
+            }
+            barrier_sync_r1(bar);
+        }
     }
 
     size_t metadata_scratch_bytes() const noexcept {
@@ -4023,6 +4310,493 @@ struct Regime1GF256LCH::Impl {
         return decode_mid_generic(shards, erased_mask, shard_bytes, workspace, pool, mode);
     }
 
+    // Regenerate 1..4 scattered outside erased parities via single-stream barycentric pass
+    // (HighRate, !has_spillover, !has_gl8_conj, after all K data shards are intact!).
+    CodecStatus regen_highrate_outside_parities_bary(uint8_t* const* shards,
+                                                     const uint32_t* out_par_idx,
+                                                     uint32_t ep_out,
+                                                     size_t shard_bytes,
+                                                     PinnedThreadPool* pool) const {
+        if (ep_out == 0u || shard_bytes == 0u) return CodecStatus::Ok;
+        const uint32_t T = block;
+        uint8_t* dsts[4] = {};
+        for (uint32_t m = 0u; m < ep_out; ++m) dsts[m] = shards[K + out_par_idx[m]];
+
+        // Precompute G[r_m, j] = exp(bary_w_logs[r_m] - bary_w_logs[T + j] - subspace_log[r_m ^ (T + j)]).
+        uint8_t coeffs[256u * 4u];
+        for (uint32_t j = 0u; j < K; ++j) {
+            const uint32_t cj = T + j;
+            const uint32_t inv_wd = kModulus8 - bary_w_logs[cj];
+            for (uint32_t m = 0u; m < ep_out; ++m) {
+                const uint32_t rm = out_par_idx[m];
+                const uint32_t lg = static_cast<uint32_t>(bary_w_logs[rm]) + inv_wd +
+                                    (kModulus8 - subspace_log[rm ^ cj]);
+                coeffs[j * 4u + m] = kGF256Tables.exp_table[mod_255_u32(lg)];
+            }
+        }
+
+        const size_t strip_cap = size_t{4096u};
+        const size_t eff_strip = std::max<size_t>(64u, std::min(shard_bytes, strip_cap) & ~size_t(63u));
+        const bool eff_nt = effective_nt_for(shard_bytes, pool);
+        auto run_range = [&](size_t off, size_t len) {
+            const uint8_t* bsrcs[8];
+            for (size_t sub = 0u; sub < len; sub += eff_strip) {
+                const size_t slen = std::min(eff_strip, len - sub);
+                for (uint32_t jb = 0u; jb < K; jb += 8u) {
+                    const uint32_t bcnt = std::min<uint32_t>(8u, K - jb);
+                    for (uint32_t bi = 0u; bi < bcnt; ++bi) bsrcs[bi] = shards[jb + bi];
+                    const bool first = (jb == 0u);
+                    const bool last = (jb + bcnt == K);
+                    dispatch_bary_group_gf8(dsts, ep_out, bsrcs, coeffs + jb * 4u, bcnt, off + sub,
+                                            slen, first, last && eff_nt);
+                }
+            }
+            if (eff_nt) sfence_x86();
+        };
+
+        const size_t num_stripes = shard_bytes / 64u;
+        if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
+            strategy == ParallelStrategy::SingleThread) {
+            run_range(0u, shard_bytes);
+        } else {
+            pool->dispatch_shard_chunk_parallel(
+                num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                    if (sb < se) run_range(sb * 64u, (se - sb) * 64u);
+                });
+        }
+        return CodecStatus::Ok;
+    }
+
+    // Unified ALGO-02 + ALGO-03 HighRate Alg-5 Executor (shared by one-shot & prepared repair!).
+    CodecStatus exec_high_alg5(uint8_t* const* shards,
+                               const uint8_t* erased_parent,
+                               const uint8_t* blk0_lam,
+                               uint32_t q,
+                               uint32_t q_dim,
+                               uint32_t v,
+                               bool can_crop_bulk,
+                               uint32_t q_active_lim,
+                               const HighBlockMeta* blocks,
+                               const ErasedItem* erased_items,
+                               uint32_t last_erased_blk,
+                               const ErasedItem* blk0_inside,
+                               uint32_t blk0_inside_cnt,
+                               uint32_t blk0_inside_out_lim,
+                               const ErasedItem* blk0_outside,
+                               uint32_t blk0_outside_cnt,
+                               uint32_t blk0_outside_out_lim,
+                               const uint32_t* out_par_idx,
+                               uint32_t ep_out_bary,
+                               size_t shard_bytes,
+                               CodecWorkspace& workspace,
+                               PinnedThreadPool* pool) const {
+        const uint32_t T = block;
+        const uint32_t num_blocks = n_par / T;
+        const uint8_t* bulk_in_ptrs[256] = {};
+        if (!has_gl8_conj) {
+            for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                const auto& bm = blocks[blk];
+                for (uint32_t i = 0u; i < bm.surv_in_lim; ++i) {
+                    const uint32_t coord = bm.off + i;
+                    if (erased_parent[coord] == 0u) {
+                        bulk_in_ptrs[coord] = shards[coord - T];
+                    }
+                }
+            }
+        }
+
+        const bool eff_nt = (ep_out_bary > 0u) ? false : effective_nt_for(shard_bytes, pool);
+        const CodecStatus st = dispatch_tiles(
+            shard_bytes, workspace, pool,
+            [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                SpinBarrier* bar) {
+                uint8_t* h_later = slab;
+                uint8_t* tmp = slab + static_cast<size_t>(T) * len;
+
+                // Step 1: Accumulate bulk blocks (cropped I(T, q) with shift (blk*T)^v when ALGO-02!).
+                bool acc_init = false;
+                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                    const auto& bm = blocks[blk];
+                    if (bm.surv_in_lim == 0u) continue;
+                    if (can_crop_bulk) {
+                        ifft_cropped_slab_from_ptrs(h_later, tmp, bulk_in_ptrs + bm.off, off,
+                                                    q_dim, bm.off ^ v, len, bm.surv_in_lim,
+                                                    acc_init, lt, ts, bar);
+                        acc_init = true;
+                    } else if (!has_gl8_conj) {
+                        if (!acc_init) {
+                            ifft_slab_from_ptrs(h_later, bulk_in_ptrs + bm.off, off, T, bm.off, len,
+                                                bm.surv_in_lim, lt, ts, bar);
+                            acc_init = true;
+                        } else {
+                            ifft_slab_from_ptrs_xor_acc(h_later, tmp, bulk_in_ptrs + bm.off, off, T,
+                                                        bm.off, len, bm.surv_in_lim, lt, ts, bar);
+                        }
+                    } else {
+                        uint8_t* dst_blk = acc_init ? tmp : h_later;
+                        for (uint32_t i = lt; i < bm.surv_in_lim; i += ts) {
+                            const uint32_t coord = bm.off + i;
+                            if (erased_parent[coord] == 0u) {
+                                load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
+                                                 shards[coord - T], off, len);
+                            } else {
+                                std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                        ifft_slab(dst_blk, T, bm.off, len, bm.surv_in_lim, lt, ts, bar);
+                        if (acc_init) {
+                            for (uint32_t i = lt; i < T; i += ts) {
+                                xor_mem_avx2(h_later + static_cast<size_t>(i) * len,
+                                             tmp + static_cast<size_t>(i) * len, len);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        } else {
+                            acc_init = true;
+                        }
+                    }
+                }
+
+                // Step 2: Evaluate H_0 on Block-0 subcoset [v, v+q) (or full [0, T)), pre-seed targets,
+                // and form z_eval[0..q-1] = (H_0(omega_{v+j}) ^ f_0(omega_{v+j})) * Lambda(omega_{v+j}).
+                if (acc_init) {
+                    if (can_crop_bulk) {
+                        const uint32_t b0_rel_lim =
+                            (blk0_inside_out_lim > v) ? (blk0_inside_out_lim - v) : 0u;
+                        const uint32_t h_fft_lim_q = std::max(q_active_lim, b0_rel_lim);
+                        // Carbon #1887 P0 fix: cropped IFFT used shift (blk*T)^v -> final FFT_q uses shift 0!
+                        fft_slab(h_later, q, 0u, len, h_fft_lim_q, lt, ts, bar);
+                        if (blk0_inside_cnt > 0u) {
+                            for (uint32_t idx = lt; idx < blk0_inside_cnt; idx += ts) {
+                                const uint32_t rel = blk0_inside[idx].index - v;
+                                const uint32_t slot = blk0_inside[idx].slot;
+                                copy_mem_avx2(shards[slot] + off,
+                                              h_later + static_cast<size_t>(rel) * len, len);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        }
+                        for (uint32_t j = lt; j < q_active_lim; j += ts) {
+                            const uint32_t coord = v + j;
+                            uint8_t* row = h_later + static_cast<size_t>(j) * len;
+                            if (erased_parent[coord] == 0u) {
+                                gf256_xor_scale_inplace_gfni(row, shards[K + coord] + off,
+                                                             blk0_lam[j], len);
+                            } else {
+                                std::memset(row, 0, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    } else {
+                        const uint32_t h_fft_lim = std::max(
+                            v + q_active_lim,
+                            std::max(blk0_inside_out_lim, blk0_outside_out_lim));
+                        fft_slab(h_later, T, 0u, len, h_fft_lim, lt, ts, bar);
+                        if (blk0_inside_cnt > 0u) {
+                            for (uint32_t idx = lt; idx < blk0_inside_cnt; idx += ts) {
+                                const uint32_t coord = blk0_inside[idx].index;
+                                const uint32_t slot = blk0_inside[idx].slot;
+                                const uint8_t* src_row = h_later + static_cast<size_t>(coord) * len;
+                                if (!has_gl8_conj) {
+                                    copy_mem_avx2(shards[slot] + off, src_row, len);
+                                } else {
+                                    gf256_scale_gl8_store_gfni(shards[slot] + off, src_row, 1u,
+                                                               gl8_inv, len, false);
+                                }
+                            }
+                        }
+                        if (blk0_outside_cnt > 0u) {
+                            for (uint32_t idx = lt; idx < blk0_outside_cnt; idx += ts) {
+                                const uint32_t coord = blk0_outside[idx].index;
+                                const uint32_t slot = blk0_outside[idx].slot;
+                                const uint8_t* src_row = h_later + static_cast<size_t>(coord) * len;
+                                copy_mem_avx2(shards[slot] + off, src_row, len);
+                            }
+                        }
+                        if ((blk0_inside_cnt > 0u || blk0_outside_cnt > 0u) && ts > 1u) {
+                            barrier_sync_r1(bar);
+                        }
+                        // Note: v is aligned to q, so [0, q) and [v, v+q) are identical (v==0) or
+                        // strictly disjoint (v>=q) -> zero inter-thread write aliasing!
+                        for (uint32_t j = lt; j < q_active_lim; j += ts) {
+                            const uint32_t coord = v + j;
+                            uint8_t* dst_row = h_later + static_cast<size_t>(j) * len;
+                            const uint8_t* src_row = h_later + static_cast<size_t>(coord) * len;
+                            if (erased_parent[coord] == 0u) {
+                                if (coord < M) {
+                                    if (!has_gl8_conj) {
+                                        if (v > 0u) copy_mem_avx2(dst_row, src_row, len);
+                                        gf256_xor_scale_inplace_gfni(dst_row, shards[K + coord] + off,
+                                                                     blk0_lam[j], len);
+                                    } else {
+                                        uint8_t* p_tmp = tmp + static_cast<size_t>(coord) * len;
+                                        load_shard_slice(p_tmp, shards[K + coord], off, len);
+                                        gf256_xor_scale_inplace_gfni(dst_row, p_tmp, blk0_lam[j],
+                                                                     len);
+                                    }
+                                } else if (has_spillover && (coord - M) < spill) {
+                                    const uint32_t sp_slot = bulk_k + (coord - M);
+                                    if (!has_gl8_conj) {
+                                        if (v > 0u) copy_mem_avx2(dst_row, src_row, len);
+                                        gf256_xor_scale_inplace_gfni(dst_row, shards[sp_slot] + off,
+                                                                     blk0_lam[j], len);
+                                    } else {
+                                        uint8_t* p_tmp = tmp + static_cast<size_t>(coord) * len;
+                                        load_shard_slice(p_tmp, shards[sp_slot], off, len);
+                                        gf256_xor_scale_inplace_gfni(dst_row, p_tmp, blk0_lam[j],
+                                                                     len);
+                                    }
+                                } else {
+                                    gf256_scale_mem_gfni(dst_row, src_row, blk0_lam[j], len);
+                                }
+                            } else {
+                                std::memset(dst_row, 0, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    }
+                } else {
+                    for (uint32_t j = lt; j < q_active_lim; j += ts) {
+                        const uint32_t coord = v + j;
+                        uint8_t* row = h_later + static_cast<size_t>(j) * len;
+                        if (erased_parent[coord] == 0u) {
+                            if (coord < M) {
+                                load_and_scale_shard_slice(row, shards[K + coord], off, len,
+                                                           blk0_lam[j]);
+                            } else if (has_spillover && (coord - M) < spill) {
+                                load_and_scale_shard_slice(row, shards[bulk_k + (coord - M)], off,
+                                                           len, blk0_lam[j]);
+                            } else {
+                                std::memset(row, 0, len);
+                            }
+                        } else {
+                            std::memset(row, 0, len);
+                        }
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                }
+
+                // Step 3: Reduced-degree polynomial recovery z_coeffs[0..q-1] = IFFT(q, shift=v).
+                if (q_active_lim > 0u) {
+                    ifft_slab(h_later, q, v, len, q_active_lim, lt, ts, bar);
+                } else {
+                    for (uint32_t j = lt; j < q; j += ts) {
+                        std::memset(h_later + static_cast<size_t>(j) * len, 0, len);
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                }
+
+                // Step 4a: Evaluate Z_0 (deg < q) ONLY on dirty bulk subcosets (Carbon #1887 Bonus!).
+                const bool have_b0_eval = (blk0_inside_cnt > 0u || blk0_outside_cnt > 0u);
+                for (uint32_t blk = 1u; blk <= last_erased_blk; ++blk) {
+                    const auto& bm = blocks[blk];
+                    if (bm.erased_out_lim == 0u) continue;
+                    const ErasedItem* items = erased_items + bm.item_begin;
+                    if (q == 1u) {
+                        for (uint32_t idx = lt; idx < bm.item_count; idx += ts) {
+                            scale_and_store_shard_slice(shards[items[idx].slot], h_later, off, len,
+                                                        items[idx].scale, eff_nt);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                        continue;
+                    }
+                    if (q == T) {
+                        const bool can_clobber = !have_b0_eval && (blk == last_erased_blk);
+                        if (use_sparse_block_fft(bm.item_count, T, ts, bar)) {
+                            auto bulk_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
+                                scale_and_store_shard_slice(shards[items[tb].slot], row_ptr, off,
+                                                            len, items[tb].scale, eff_nt);
+                            };
+                            if (can_clobber) {
+                                fft_sparse_rec(h_later, block_dim, bm.off, len, 0u, items, 0u,
+                                               bm.item_count, bulk_leaf);
+                            } else {
+                                fft_sparse_from_src(tmp, h_later, block_dim, bm.off, len, items,
+                                                    bm.item_count, bulk_leaf);
+                            }
+                        } else {
+                            uint8_t* eval_buf = can_clobber ? h_later : tmp;
+                            if (can_clobber) {
+                                fft_slab(h_later, T, bm.off, len, bm.erased_out_lim, lt, ts, bar);
+                            } else {
+                                fft_slab_from_src(tmp, h_later, T, bm.off, len, bm.erased_out_lim,
+                                                  lt, ts, bar);
+                            }
+                            for (uint32_t idx = lt; idx < bm.item_count; idx += ts) {
+                                scale_and_store_shard_slice(
+                                    shards[items[idx].slot],
+                                    eval_buf + static_cast<size_t>(items[idx].index) * len, off,
+                                    len, items[idx].scale, eff_nt);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        }
+                    } else {
+                        // Reduced size-q subcoset evaluation (zero wasted work on T - q zero coeffs!).
+                        uint32_t p = 0u;
+                        while (p < bm.item_count) {
+                            const uint32_t sub = static_cast<uint32_t>(items[p].index) >> q_dim;
+                            const uint32_t sub_base = sub << q_dim;
+                            uint32_t pe = p + 1u;
+                            while (pe < bm.item_count &&
+                                   (static_cast<uint32_t>(items[pe].index) >> q_dim) == sub) {
+                                ++pe;
+                            }
+                            const uint32_t sub_cnt = pe - p;
+                            const uint32_t sub_shift = bm.off + sub_base;
+                            const uint32_t sub_out_lim = (items[pe - 1u].index - sub_base) + 1u;
+                            const bool can_clobber =
+                                !have_b0_eval && (blk == last_erased_blk) && (pe == bm.item_count);
+                            if (use_sparse_block_fft(sub_cnt, q, ts, bar)) {
+                                auto bulk_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
+                                    scale_and_store_shard_slice(shards[items[p + tb].slot], row_ptr,
+                                                                off, len, items[p + tb].scale,
+                                                                eff_nt);
+                                };
+                                if (can_clobber) {
+                                    fft_sparse_rec(h_later, q_dim, sub_shift, len, sub_base,
+                                                   items + p, 0u, sub_cnt, bulk_leaf);
+                                } else {
+                                    fft_sparse_from_src_at(tmp, h_later, q_dim, sub_shift, len,
+                                                           sub_base, items + p, sub_cnt, bulk_leaf);
+                                }
+                            } else {
+                                uint8_t* eval_buf = can_clobber ? h_later : tmp;
+                                if (can_clobber) {
+                                    fft_slab(h_later, q, sub_shift, len, sub_out_lim, lt, ts, bar);
+                                } else {
+                                    fft_slab_from_src(tmp, h_later, q, sub_shift, len, sub_out_lim,
+                                                      lt, ts, bar);
+                                }
+                                for (uint32_t idx = p + lt; idx < pe; idx += ts) {
+                                    scale_and_store_shard_slice(
+                                        shards[items[idx].slot],
+                                        eval_buf +
+                                            static_cast<size_t>(items[idx].index - sub_base) * len,
+                                        off, len, items[idx].scale, eff_nt);
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                            }
+                            p = pe;
+                        }
+                    }
+                }
+
+                // Step 4b-1: Outside Block-0 targets (!can_crop_bulk, i not in [v, v+q)):
+                // Evaluate Z_0(omega_i) / Lambda(omega_i) BEFORE formal_deriv clobbers h_later!
+                if (blk0_outside_cnt > 0u) {
+                    auto emit_out_row = [&](const ErasedItem& it, const uint8_t* ev_row) noexcept {
+                        if (!acc_init) {
+                            scale_and_store_shard_slice(shards[it.slot], ev_row, off, len, it.scale,
+                                                        eff_nt);
+                        } else {
+                            gf256_scale_xor_mem_gfni(shards[it.slot] + off, ev_row, it.scale, len);
+                        }
+                    };
+                    if (q == 1u) {
+                        for (uint32_t idx = lt; idx < blk0_outside_cnt; idx += ts) {
+                            emit_out_row(blk0_outside[idx], h_later);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    } else {
+                        uint32_t p = 0u;
+                        while (p < blk0_outside_cnt) {
+                            const uint32_t sub =
+                                static_cast<uint32_t>(blk0_outside[p].index) >> q_dim;
+                            const uint32_t sub_base = sub << q_dim;
+                            uint32_t pe = p + 1u;
+                            while (pe < blk0_outside_cnt &&
+                                   (static_cast<uint32_t>(blk0_outside[pe].index) >> q_dim) ==
+                                       sub) {
+                                ++pe;
+                            }
+                            const uint32_t sub_cnt = pe - p;
+                            const uint32_t sub_out_lim =
+                                (blk0_outside[pe - 1u].index - sub_base) + 1u;
+                            const bool can_clobber =
+                                (blk0_inside_cnt == 0u) && (pe == blk0_outside_cnt);
+                            if (use_sparse_block_fft(sub_cnt, q, ts, bar)) {
+                                auto out_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
+                                    emit_out_row(blk0_outside[p + tb], row_ptr);
+                                };
+                                if (can_clobber) {
+                                    fft_sparse_rec(h_later, q_dim, sub_base, len, sub_base,
+                                                   blk0_outside + p, 0u, sub_cnt, out_leaf);
+                                } else {
+                                    fft_sparse_from_src_at(tmp, h_later, q_dim, sub_base, len,
+                                                           sub_base, blk0_outside + p, sub_cnt,
+                                                           out_leaf);
+                                }
+                            } else {
+                                uint8_t* eval_buf = can_clobber ? h_later : tmp;
+                                if (can_clobber) {
+                                    fft_slab(h_later, q, sub_base, len, sub_out_lim, lt, ts, bar);
+                                } else {
+                                    fft_slab_from_src(tmp, h_later, q, sub_base, len, sub_out_lim,
+                                                      lt, ts, bar);
+                                }
+                                for (uint32_t idx = p + lt; idx < pe; idx += ts) {
+                                    emit_out_row(
+                                        blk0_outside[idx],
+                                        eval_buf +
+                                            static_cast<size_t>(blk0_outside[idx].index - sub_base) *
+                                                len);
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                            }
+                            p = pe;
+                        }
+                    }
+                }
+
+                // Step 4b-2: Inside Block-0 targets (i in [v, v+q)): formal_deriv(q) + FFT(q, v).
+                if (blk0_inside_cnt > 0u) {
+                    formal_deriv_parallel_r1(h_later, q, len, all_unit_deriv, deriv_scale.data(),
+                                             lt, ts, bar);
+                    auto emit_b0_row = [&](uint32_t idx, uint8_t* ev_row) noexcept {
+                        const uint32_t slot = blk0_inside[idx].slot;
+                        const uint8_t scale = blk0_inside[idx].scale;
+                        if (!acc_init) {
+                            scale_and_store_shard_slice(shards[slot], ev_row, off, len, scale,
+                                                        eff_nt);
+                        } else if (!has_gl8_conj) {
+                            gf256_scale_xor_mem_gfni(shards[slot] + off, ev_row, scale, len);
+                        } else {
+                            uint8_t* scratch = tmp + static_cast<size_t>(blk0_inside[idx].index) * len;
+                            load_shard_slice(scratch, shards[slot], off, len);
+                            gf256_scale_xor_mem_gfni(scratch, ev_row, scale, len);
+                            store_shard_slice(shards[slot], scratch, off, len, eff_nt);
+                        }
+                    };
+                    if (q == 1u) {
+                        for (uint32_t idx = lt; idx < blk0_inside_cnt; idx += ts) {
+                            emit_b0_row(idx, h_later);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    } else if (use_sparse_block_fft(blk0_inside_cnt, q, ts, bar)) {
+                        fft_sparse_rec(h_later, q_dim, v, len, v, blk0_inside, 0u, blk0_inside_cnt,
+                                       emit_b0_row);
+                    } else {
+                        const uint32_t rel_out_lim =
+                            (blk0_inside_out_lim > v) ? (blk0_inside_out_lim - v) : 0u;
+                        fft_slab(h_later, q, v, len, rel_out_lim, lt, ts, bar);
+                        for (uint32_t idx = lt; idx < blk0_inside_cnt; idx += ts) {
+                            emit_b0_row(
+                                idx,
+                                h_later + static_cast<size_t>(blk0_inside[idx].index - v) * len);
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+                    }
+                }
+            },
+            eff_nt);
+        if (st != CodecStatus::Ok) return st;
+
+        if (ep_out_bary > 0u) {
+            return regen_highrate_outside_parities_bary(shards, out_par_idx, ep_out_bary,
+                                                        shard_bytes, pool);
+        }
+        return CodecStatus::Ok;
+    }
+
     CodecStatus decode_high_alg5(uint8_t* const* shards,
                                  const uint8_t* erased_mask,
                                  uint32_t /*erased_par_cnt*/,
@@ -4055,24 +4829,30 @@ struct Regime1GF256LCH::Impl {
         cur += align64(static_cast<size_t>(M) * sizeof(ErasedItem));
         ErasedItem* blk0_items = reinterpret_cast<ErasedItem*>(cur);
 
-        // Unified Zero-Virtual-Padding erased_parent (NO virtual padding up to T!).
+        // ALGO-02 + ALGO-03: Select minimal reduced Block-0 subcoset [v, v+q) (!has_gl8_conj).
+        const ReducedSubcoset sub = select_reduced_subcoset(erased_mask, rec_all);
+        const uint32_t q = sub.q;
+        const uint32_t q_dim = sub.q_dim;
+        const uint32_t v = sub.v;
+        const bool can_crop_bulk = sub.can_crop_bulk;
+
+        // Reduced Quotient Locator (ALGO-03): mark ONLY bulk erasures X_B and unavailable
+        // slots J inside [v, v+q); omit unused punctures [M, T) and outside targets!
         std::memset(erased_parent, 0, n_par);
         uint32_t e_tot = 0u;
-        for (uint32_t r = 0u; r < M; ++r) {
-            if (erased_mask[K + r] != 0u) {
-                erased_parent[r] = 1u;
-                ++e_tot;
-            }
-        }
-        if (!has_spillover) {
-            for (uint32_t i = M; i < T; ++i) {
+        for (uint32_t j = 0u; j < q; ++j) {
+            const uint32_t i = v + j;
+            if (i < M) {
+                if (erased_mask[K + i] != 0u) {
+                    erased_parent[i] = 1u;
+                    ++e_tot;
+                }
+            } else if (!has_spillover) {
                 erased_parent[i] = 1u;
                 ++e_tot;
-            }
-        } else {
-            for (uint32_t j = 0u; j < spill; ++j) {
-                if (erased_mask[bulk_k + j] != 0u) {
-                    erased_parent[M + j] = 1u;
+            } else if ((i - M) < spill) {
+                if (erased_mask[bulk_k + (i - M)] != 0u) {
+                    erased_parent[i] = 1u;
                     ++e_tot;
                 }
             }
@@ -4087,28 +4867,65 @@ struct Regime1GF256LCH::Impl {
 
         eval_locator_logs(erased_parent, loc_logs);
 
-        uint32_t blk0_active_lim = 0u;
-        uint32_t blk0_item_count = 0u;
-        uint32_t blk0_out_lim = 0u;
-        for (uint32_t i = 0u; i < T; ++i) {
+        uint32_t q_active_lim = 0u;
+        uint32_t blk0_inside_cnt = 0u;
+        uint32_t blk0_inside_out_lim = 0u;
+        for (uint32_t j = 0u; j < q; ++j) {
+            const uint32_t i = v + j;
             if (erased_parent[i] == 0u) {
-                blk0_lam[i] = kGF256Tables.exp_table[loc_logs[i]];
-                blk0_active_lim = i + 1u;
+                blk0_lam[j] = kGF256Tables.exp_table[loc_logs[i]];
+                q_active_lim = j + 1u;
             } else {
-                blk0_lam[i] = 0u;
+                blk0_lam[j] = 0u;
                 if (i < M) {
                     if (rec_all) {
                         const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
-                        blk0_items[blk0_item_count++] = ErasedItem{
-                            static_cast<uint16_t>(i), static_cast<uint16_t>(K + i), inv_ld, {0, 0, 0}};
-                        blk0_out_lim = i + 1u;
+                        blk0_items[blk0_inside_cnt++] = ErasedItem{
+                            static_cast<uint16_t>(i), static_cast<uint16_t>(K + i), inv_ld,
+                            {0, 0, 0}};
+                        blk0_inside_out_lim = i + 1u;
                     }
                 } else if (has_spillover && (i - M) < spill) {
                     const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
-                    blk0_items[blk0_item_count++] = ErasedItem{
+                    blk0_items[blk0_inside_cnt++] = ErasedItem{
                         static_cast<uint16_t>(i), static_cast<uint16_t>(bulk_k + (i - M)), inv_ld,
                         {0, 0, 0}};
-                    blk0_out_lim = i + 1u;
+                    blk0_inside_out_lim = i + 1u;
+                }
+            }
+        }
+
+        // Collect outside Block-0 targets (coord not in [v, v+q)):
+        //   - Under can_crop_bulk: record up to 4 outside erased parities for barycentric regen.
+        //   - Under !can_crop_bulk: append to blk0_outside (uses Z_0(omega_i) / Lambda(omega_i)).
+        ErasedItem* blk0_outside = blk0_items + blk0_inside_cnt;
+        uint32_t blk0_outside_cnt = 0u;
+        uint32_t blk0_outside_out_lim = 0u;
+        uint32_t out_par_idx[4] = {};
+        uint32_t ep_out_bary = 0u;
+        if (q < T) {
+            for (uint32_t i = 0u; i < T; ++i) {
+                if (i >= v && i < v + q) continue;
+                if (i < M) {
+                    if (rec_all && erased_mask[K + i] != 0u) {
+                        if (can_crop_bulk) {
+                            out_par_idx[ep_out_bary++] = i;
+                        } else {
+                            const uint8_t inv_lam = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
+                            blk0_outside[blk0_outside_cnt++] = ErasedItem{
+                                static_cast<uint16_t>(i), static_cast<uint16_t>(K + i), inv_lam,
+                                {0, 0, 0}};
+                            blk0_outside_out_lim = i + 1u;
+                        }
+                    }
+                } else if (has_spillover && (i - M) < spill) {
+                    if (erased_mask[bulk_k + (i - M)] != 0u) {
+                        const uint8_t inv_lam = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
+                        blk0_outside[blk0_outside_cnt++] = ErasedItem{
+                            static_cast<uint16_t>(i), static_cast<uint16_t>(bulk_k + (i - M)),
+                            inv_lam, {0, 0, 0}};
+                        blk0_outside_out_lim = i + 1u;
+                    }
                 }
             }
         }
@@ -4147,214 +4964,11 @@ struct Regime1GF256LCH::Impl {
             }
         }
 
-        const uint8_t* bulk_in_ptrs[256] = {};
-        if (!has_gl8_conj) {
-            for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
-                const auto& bm = blocks[blk];
-                for (uint32_t i = 0u; i < bm.surv_in_lim; ++i) {
-                    const uint32_t coord = bm.off + i;
-                    if (erased_parent[coord] == 0u) {
-                        bulk_in_ptrs[coord] = shards[coord - T];
-                    }
-                }
-            }
-        }
-
-        const bool eff_nt = effective_nt_for(shard_bytes, pool);
-        return dispatch_tiles(
-            shard_bytes, workspace, pool,
-            [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                SpinBarrier* bar) {
-                uint8_t* h_later = slab;
-                uint8_t* tmp = slab + static_cast<size_t>(T) * len;
-
-                // Step 1: h_later = XOR_{blk>=1} IFFT_blk(ftilde_blk).
-                bool acc_init = false;
-                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
-                    const auto& bm = blocks[blk];
-                    if (bm.surv_in_lim == 0u) continue;
-                    if (!has_gl8_conj) {
-                        if (!acc_init) {
-                            ifft_slab_from_ptrs(h_later, bulk_in_ptrs + bm.off, off, T, bm.off, len,
-                                                bm.surv_in_lim, lt, ts, bar);
-                            acc_init = true;
-                        } else {
-                            ifft_slab_from_ptrs_xor_acc(h_later, tmp, bulk_in_ptrs + bm.off, off, T,
-                                                        bm.off, len, bm.surv_in_lim, lt, ts, bar);
-                        }
-                    } else {
-                        uint8_t* dst_blk = acc_init ? tmp : h_later;
-                        for (uint32_t i = lt; i < bm.surv_in_lim; i += ts) {
-                            const uint32_t coord = bm.off + i;
-                            if (erased_parent[coord] == 0u) {
-                                load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
-                                                 shards[coord - T], off, len);
-                            } else {
-                                std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
-                            }
-                        }
-                        if (ts > 1u) barrier_sync_r1(bar);
-                        ifft_slab(dst_blk, T, bm.off, len, bm.surv_in_lim, lt, ts, bar);
-                        if (acc_init) {
-                            for (uint32_t i = lt; i < T; i += ts) {
-                                xor_mem_avx2(h_later + static_cast<size_t>(i) * len,
-                                             tmp + static_cast<size_t>(i) * len, len);
-                            }
-                            if (ts > 1u) barrier_sync_r1(bar);
-                        } else {
-                            acc_init = true;
-                        }
-                    }
-                }
-
-                // Step 2: h_on_vt = FFT_0(h_later) (SKIPPED completely when !acc_init! [#2C]).
-                if (acc_init) {
-                    const uint32_t h_fft_lim = std::max(blk0_active_lim, blk0_out_lim);
-                    fft_slab(h_later, T, 0u, len, h_fft_lim, lt, ts, bar);
-                    if (blk0_item_count > 0u) {
-                        for (uint32_t idx = lt; idx < blk0_item_count; idx += ts) {
-                            const uint32_t coord = blk0_items[idx].index;
-                            const uint32_t slot = blk0_items[idx].slot;
-                            const uint8_t* src_row = h_later + static_cast<size_t>(coord) * len;
-                            if (!has_gl8_conj) {
-                                copy_mem_avx2(shards[slot] + off, src_row, len);
-                            } else {
-                                gf256_scale_gl8_store_gfni(shards[slot] + off, src_row, 1u,
-                                                           gl8_inv, len, false);
-                            }
-                        }
-                        if (ts > 1u) barrier_sync_r1(bar);
-                    }
-                    for (uint32_t i = lt; i < blk0_active_lim; i += ts) {
-                        uint8_t* row = h_later + static_cast<size_t>(i) * len;
-                        if (erased_parent[i] == 0u) {
-                            if (i < M) {
-                                if (!has_gl8_conj) {
-                                    gf256_xor_scale_inplace_gfni(row, shards[K + i] + off,
-                                                                 blk0_lam[i], len);
-                                } else {
-                                    uint8_t* p_tmp = tmp + static_cast<size_t>(i) * len;
-                                    load_shard_slice(p_tmp, shards[K + i], off, len);
-                                    gf256_xor_scale_inplace_gfni(row, p_tmp, blk0_lam[i], len);
-                                }
-                            } else if (has_spillover && (i - M) < spill) {
-                                const uint32_t sp_slot = bulk_k + (i - M);
-                                if (!has_gl8_conj) {
-                                    gf256_xor_scale_inplace_gfni(row, shards[sp_slot] + off,
-                                                                 blk0_lam[i], len);
-                                } else {
-                                    uint8_t* p_tmp = tmp + static_cast<size_t>(i) * len;
-                                    load_shard_slice(p_tmp, shards[sp_slot], off, len);
-                                    gf256_xor_scale_inplace_gfni(row, p_tmp, blk0_lam[i], len);
-                                }
-                            } else {
-                                gf256_scale_mem_gfni(row, row, blk0_lam[i], len);
-                            }
-                        } else {
-                            std::memset(row, 0, len);
-                        }
-                    }
-                    if (ts > 1u) barrier_sync_r1(bar);
-                } else {
-                    for (uint32_t i = lt; i < blk0_active_lim; i += ts) {
-                        uint8_t* row = h_later + static_cast<size_t>(i) * len;
-                        if (erased_parent[i] == 0u) {
-                            if (i < M) {
-                                load_and_scale_shard_slice(row, shards[K + i], off, len,
-                                                           blk0_lam[i]);
-                            } else if (has_spillover && (i - M) < spill) {
-                                load_and_scale_shard_slice(row, shards[bulk_k + (i - M)], off, len,
-                                                           blk0_lam[i]);
-                            } else {
-                                std::memset(row, 0, len);
-                            }
-                        } else {
-                            std::memset(row, 0, len);
-                        }
-                    }
-                    if (ts > 1u) barrier_sync_r1(bar);
-                }
-
-                // Step 3: z_coeffs = IFFT_0(z_eval0).
-                if (blk0_active_lim > 0u) {
-                    ifft_slab(h_later, T, 0u, len, blk0_active_lim, lt, ts, bar);
-                } else {
-                    for (uint32_t i = lt; i < T; i += ts) {
-                        std::memset(h_later + static_cast<size_t>(i) * len, 0, len);
-                    }
-                    if (ts > 1u) barrier_sync_r1(bar);
-                }
-
-                // Step 4a: Evaluate FFT_blk(z_coeffs) ONLY on bulk data blocks with erased data!
-                // Keep z_coeffs in h_later IMMUTABLE whenever blk0_item_count > 0 or blk < last_erased_blk!
-                for (uint32_t blk = 1u; blk <= last_erased_blk; ++blk) {
-                    const auto& bm = blocks[blk];
-                    if (bm.erased_out_lim == 0u) continue;
-                    const ErasedItem* items = erased_items + bm.item_begin;
-                    const bool can_clobber = (blk0_item_count == 0u) && (blk == last_erased_blk);
-                    if (use_sparse_block_fft(bm.item_count, T, ts, bar)) {
-                        auto bulk_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
-                            scale_and_store_shard_slice(shards[items[tb].slot], row_ptr, off, len,
-                                                        items[tb].scale, eff_nt);
-                        };
-                        if (can_clobber) {
-                            fft_sparse_rec(h_later, block_dim, bm.off, len, 0u, items, 0u,
-                                           bm.item_count, bulk_leaf);
-                        } else {
-                            fft_sparse_from_src(tmp, h_later, block_dim, bm.off, len, items,
-                                                bm.item_count, bulk_leaf);
-                        }
-                    } else {
-                        uint8_t* eval_buf = can_clobber ? h_later : tmp;
-                        if (can_clobber) {
-                            fft_slab(h_later, T, bm.off, len, bm.erased_out_lim, lt, ts, bar);
-                        } else {
-                            fft_slab_from_src(tmp, h_later, T, bm.off, len, bm.erased_out_lim, lt,
-                                              ts, bar);
-                        }
-                        for (uint32_t idx = lt; idx < bm.item_count; idx += ts) {
-                            scale_and_store_shard_slice(
-                                shards[items[idx].slot],
-                                eval_buf + static_cast<size_t>(items[idx].index) * len, off, len,
-                                items[idx].scale, eff_nt);
-                        }
-                        if (ts > 1u) barrier_sync_r1(bar);
-                    }
-                }
-
-                // Step 4b: Block-0 targets (erased spillover data + erased parities, 0 re-encode!).
-                if (blk0_item_count > 0u) {
-                    formal_deriv_parallel_r1(h_later, T, len, all_unit_deriv, deriv_scale.data(),
-                                             lt, ts, bar);
-                    auto emit_b0_row = [&](uint32_t idx, uint8_t* ev_row) noexcept {
-                        const uint32_t slot = blk0_items[idx].slot;
-                        const uint8_t scale = blk0_items[idx].scale;
-                        if (!acc_init) {
-                            scale_and_store_shard_slice(shards[slot], ev_row, off, len, scale,
-                                                        eff_nt);
-                        } else if (!has_gl8_conj) {
-                            gf256_scale_xor_mem_gfni(shards[slot] + off, ev_row, scale, len);
-                        } else {
-                            uint8_t* scratch = tmp + static_cast<size_t>(blk0_items[idx].index) * len;
-                            load_shard_slice(scratch, shards[slot], off, len);
-                            gf256_scale_xor_mem_gfni(scratch, ev_row, scale, len);
-                            store_shard_slice(shards[slot], scratch, off, len, eff_nt);
-                        }
-                    };
-                    if (use_sparse_block_fft(blk0_item_count, T, ts, bar)) {
-                        fft_sparse_rec(h_later, block_dim, 0u, len, 0u, blk0_items, 0u,
-                                       blk0_item_count, emit_b0_row);
-                    } else {
-                        fft_slab(h_later, T, 0u, len, blk0_out_lim, lt, ts, bar);
-                        for (uint32_t idx = lt; idx < blk0_item_count; idx += ts) {
-                            emit_b0_row(idx,
-                                        h_later + static_cast<size_t>(blk0_items[idx].index) * len);
-                        }
-                        if (ts > 1u) barrier_sync_r1(bar);
-                    }
-                }
-            },
-            eff_nt);
+        return exec_high_alg5(shards, erased_parent, blk0_lam, q, q_dim, v, can_crop_bulk,
+                              q_active_lim, blocks, erased_items, last_erased_blk, blk0_items,
+                              blk0_inside_cnt, blk0_inside_out_lim, blk0_outside, blk0_outside_cnt,
+                              blk0_outside_out_lim, out_par_idx, ep_out_bary, shard_bytes,
+                              workspace, pool);
     }
 
     CodecStatus decode_low_alg4(uint8_t* const* shards,
@@ -4724,6 +5338,404 @@ struct Regime1GF256LCH::Impl {
             },
             eff_nt);
     }
+
+    // ========================================================================
+    // Regime1GF256LCH Prepared Repair Plan Vtable (ALGO-01/02/03 / POLISH-05)
+    // ========================================================================
+
+    enum class RepairExecKind : uint8_t {
+        ZeroLoss = 0,
+        SingleXor = 1,
+        PreparedBary = 2,
+        PreparedHighAlg5 = 3,
+        FallbackDecode = 4
+    };
+
+    struct PreparedRepairPayload final : IPreparedRepairPayload {
+        RepairExecKind kind = RepairExecKind::FallbackDecode;
+        uint32_t raid5_target = 0u;
+
+        // PreparedBary: precomputed GF(2^8) barycentric coefficients grouped by 4 outputs:
+        //   group g_idx = g / 4, source s in [0..K), out m in [0..gn):
+        //   bary_group_coeffs[(g_idx * K + s) * 4 + m].
+        std::vector<uint8_t> bary_group_coeffs;
+
+        // PreparedHighAlg5 (ALGO-02 + ALGO-03):
+        uint32_t q = 0u;
+        uint32_t q_dim = 0u;
+        uint32_t v = 0u;
+        bool can_crop_bulk = false;
+        uint32_t q_active_lim = 0u;
+        uint32_t last_erased_blk = 0u;
+        uint32_t blk0_inside_out_lim = 0u;
+        uint32_t blk0_outside_out_lim = 0u;
+        uint32_t out_par_idx[4] = {};
+        uint32_t ep_out_bary = 0u;
+        std::vector<uint8_t> erased_parent;
+        std::vector<uint8_t> blk0_lam;
+        std::vector<HighBlockMeta> high_blocks;
+        std::vector<ErasedItem> erased_items;
+        std::vector<ErasedItem> blk0_inside;
+        std::vector<ErasedItem> blk0_outside;
+    };
+
+    static size_t repair_workspace_bytes(const IErasureCodec* /*codec*/,
+                                         const void* ctx,
+                                         const PreparedRepairPlan& plan,
+                                         size_t shard_bytes) noexcept {
+        const auto* im = static_cast<const Impl*>(ctx);
+        const auto* pay = plan.payload_as<PreparedRepairPayload>();
+        if (!im || !pay || shard_bytes == 0u) return 0u;
+        if (pay->kind == RepairExecKind::ZeroLoss || pay->kind == RepairExecKind::SingleXor) {
+            return 0u;
+        }
+        if (pay->kind == RepairExecKind::PreparedBary &&
+            (plan.desc.decode_mode == DecodeMode::RecoverDataOnly ||
+             plan.desc.erased_parity_count == 0u)) {
+            return 0u;
+        }
+        return im->required_workspace_bytes(shard_bytes);
+    }
+
+    static CodecStatus repair_prepare(const IErasureCodec* codec,
+                                      const void* ctx,
+                                      const uint8_t* erased_mask,
+                                      DecodeMode mode,
+                                      PreparedRepairPlan& out_plan) {
+        const auto* im = static_cast<const Impl*>(ctx);
+        if (!im) return CodecStatus::InternalError;
+        const CodecStatus st = build_repair_descriptor(
+            im->K, im->M, 8u, 64u, false, erased_mask, mode, out_plan.desc);
+        if (st != CodecStatus::Ok) return st;
+
+        out_plan.owner_codec = static_cast<const void*>(codec);
+        out_plan.codec_tag = static_cast<uint64_t>(codec->family());
+
+        auto pay = std::make_shared<PreparedRepairPayload>();
+        const uint32_t ed = out_plan.desc.erased_data_count;
+        const uint32_t ep = out_plan.desc.erased_parity_count;
+        const uint32_t total_e = out_plan.desc.total_erased_count;
+        const bool rec_all = (mode == DecodeMode::RecoverAllErased);
+
+        if (total_e == 0u || (!rec_all && ed == 0u)) {
+            pay->kind = RepairExecKind::ZeroLoss;
+            out_plan.desc.strategy = RepairStrategy::ZeroLoss;
+            out_plan.desc.coeff_bytes = 0u;
+            out_plan.payload = std::move(pay);
+            return CodecStatus::Ok;
+        }
+
+        if ((im->profile == Regime1Profile::HighRate && im->M == 1u) ||
+            (total_e == 1u && im->has_zero_punctured())) {
+            pay->kind = RepairExecKind::SingleXor;
+            pay->raid5_target = (ed == 1u) ? out_plan.desc.erased_data_indices[0]
+                                           : (im->K + out_plan.desc.erased_parity_indices[0]);
+            out_plan.desc.strategy = RepairStrategy::SingleXor;
+            out_plan.desc.coeff_bytes = 0u;
+            out_plan.payload = std::move(pay);
+            return CodecStatus::Ok;
+        }
+
+        if (ed == 0u) {
+            pay->kind = RepairExecKind::FallbackDecode;
+            out_plan.desc.strategy = RepairStrategy::FallbackDecode;
+            out_plan.desc.coeff_bytes = 0u;
+            out_plan.payload = std::move(pay);
+            return CodecStatus::Ok;
+        }
+
+        // Wider Zero-FWHT Barycentric precomputed plan (!has_gl8_conj, 1 <= ed <= kMaxBaryE).
+        if (!im->has_gl8_conj && im->should_use_direct_bary(ed)) {
+            pay->kind = RepairExecKind::PreparedBary;
+            uint32_t c_erased[kMaxBaryE] = {};
+            uint32_t c_psurv[kMaxBaryE] = {};
+            uint8_t log_N[kMaxBaryE] = {};
+            const uint32_t sd = im->K - ed;
+            for (uint32_t m = 0u; m < ed; ++m) {
+                c_erased[m] = im->coord_of_shard(out_plan.desc.erased_data_indices[m]);
+                c_psurv[m] = im->coord_of_shard(out_plan.desc.selected_survivor_indices[sd + m]);
+            }
+            im->compute_bary_numerators(c_erased, c_psurv, ed, log_N);
+            const uint32_t num_groups = (ed + 3u) / 4u;
+            pay->bary_group_coeffs.assign(static_cast<size_t>(num_groups) * im->K * 4u, 0u);
+            for (uint32_t s = 0u; s < im->K; ++s) {
+                const uint32_t slot = out_plan.desc.selected_survivor_indices[s];
+                const uint32_t cs = im->coord_of_shard(slot);
+                const bool is_par = (slot >= im->K);
+                const uint8_t ld =
+                    im->compute_bary_log_D_for_surv(cs, is_par, c_erased, c_psurv, ed);
+                for (uint32_t g = 0u; g < ed; g += 4u) {
+                    const uint32_t g_idx = g >> 2u;
+                    const uint32_t g_end = std::min<uint32_t>(ed, g + 4u);
+                    uint8_t* dst4 = pay->bary_group_coeffs.data() +
+                                    (static_cast<size_t>(g_idx) * im->K + s) * 4u;
+                    im->compute_bary_group_coeffs(cs, ld, c_erased, log_N, g, g_end, dst4);
+                }
+            }
+            out_plan.desc.strategy = RepairStrategy::ScaledCauchy;
+            out_plan.desc.coeff_bytes = pay->bary_group_coeffs.size();
+            out_plan.payload = std::move(pay);
+            return CodecStatus::Ok;
+        }
+
+        // Prepared HighRate Alg-5 (ALGO-02 + ALGO-03): precompute locator & block metadata ONCE!
+        uint32_t single_blk = 0u;
+        uint32_t single_out_lim = 0u;
+        if (im->profile == Regime1Profile::HighRate && !im->has_gl8_conj &&
+            !im->find_single_erased_data_block(out_plan.desc.erased_mask.data(), ep, single_blk,
+                                               single_out_lim)) {
+            const uint32_t T = im->block;
+            const uint32_t num_blocks = im->n_par / T;
+            const uint32_t mapped_k = im->has_spillover ? im->bulk_k : im->K;
+            const uint8_t* mask = out_plan.desc.erased_mask.data();
+
+            const auto sub = im->select_reduced_subcoset(mask, rec_all);
+            pay->kind = RepairExecKind::PreparedHighAlg5;
+            pay->q = sub.q;
+            pay->q_dim = sub.q_dim;
+            pay->v = sub.v;
+            pay->can_crop_bulk = sub.can_crop_bulk;
+
+            pay->erased_parent.assign(im->n_par, 0u);
+            for (uint32_t j = 0u; j < sub.q; ++j) {
+                const uint32_t i = sub.v + j;
+                if (i < im->M) {
+                    if (mask[im->K + i] != 0u) pay->erased_parent[i] = 1u;
+                } else if (!im->has_spillover) {
+                    pay->erased_parent[i] = 1u;
+                } else if ((i - im->M) < im->spill) {
+                    if (mask[im->bulk_k + (i - im->M)] != 0u) pay->erased_parent[i] = 1u;
+                }
+            }
+            for (uint32_t j = 0u; j < mapped_k; ++j) {
+                if (mask[j] != 0u) pay->erased_parent[T + j] = 1u;
+            }
+            uint8_t loc_logs[256] = {};
+            im->eval_locator_logs(pay->erased_parent.data(), loc_logs);
+
+            pay->blk0_lam.assign(sub.q, 0u);
+            pay->q_active_lim = 0u;
+            pay->blk0_inside_out_lim = 0u;
+            for (uint32_t j = 0u; j < sub.q; ++j) {
+                const uint32_t i = sub.v + j;
+                if (pay->erased_parent[i] == 0u) {
+                    pay->blk0_lam[j] = kGF256Tables.exp_table[loc_logs[i]];
+                    pay->q_active_lim = j + 1u;
+                } else if (i < im->M) {
+                    if (rec_all) {
+                        const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
+                        pay->blk0_inside.push_back(ErasedItem{
+                            static_cast<uint16_t>(i), static_cast<uint16_t>(im->K + i), inv_ld,
+                            {0, 0, 0}});
+                        pay->blk0_inside_out_lim = i + 1u;
+                    }
+                } else if (im->has_spillover && (i - im->M) < im->spill) {
+                    const uint8_t inv_ld = kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
+                    pay->blk0_inside.push_back(ErasedItem{
+                        static_cast<uint16_t>(i), static_cast<uint16_t>(im->bulk_k + (i - im->M)),
+                        inv_ld, {0, 0, 0}});
+                    pay->blk0_inside_out_lim = i + 1u;
+                }
+            }
+            pay->blk0_outside_out_lim = 0u;
+            pay->ep_out_bary = 0u;
+            if (sub.q < T) {
+                for (uint32_t i = 0u; i < T; ++i) {
+                    if (i >= sub.v && i < sub.v + sub.q) continue;
+                    if (i < im->M) {
+                        if (rec_all && mask[im->K + i] != 0u) {
+                            if (sub.can_crop_bulk) {
+                                pay->out_par_idx[pay->ep_out_bary++] = i;
+                            } else {
+                                const uint8_t inv_lam =
+                                    kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
+                                pay->blk0_outside.push_back(ErasedItem{
+                                    static_cast<uint16_t>(i), static_cast<uint16_t>(im->K + i),
+                                    inv_lam, {0, 0, 0}});
+                                pay->blk0_outside_out_lim = i + 1u;
+                            }
+                        }
+                    } else if (im->has_spillover && (i - im->M) < im->spill) {
+                        if (mask[im->bulk_k + (i - im->M)] != 0u) {
+                            const uint8_t inv_lam =
+                                kGF256Tables.exp_table[kModulus8 - loc_logs[i]];
+                            pay->blk0_outside.push_back(ErasedItem{
+                                static_cast<uint16_t>(i),
+                                static_cast<uint16_t>(im->bulk_k + (i - im->M)), inv_lam,
+                                {0, 0, 0}});
+                            pay->blk0_outside_out_lim = i + 1u;
+                        }
+                    }
+                }
+            }
+
+            const uint8_t c_t = im->c[im->block_dim];
+            pay->high_blocks.resize(num_blocks);
+            pay->high_blocks[0] = HighBlockMeta{0u, 0u, 0u, 0u, 0u};
+            pay->last_erased_blk = 0u;
+            for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                auto& bm = pay->high_blocks[blk];
+                bm = HighBlockMeta{blk * T, 0u, 0u,
+                                   static_cast<uint32_t>(pay->erased_items.size()), 0u};
+                if (bm.off >= T + mapped_k) continue;
+                const uint32_t take = std::min(T, (T + mapped_k) - bm.off);
+                for (uint32_t i = 0u; i < take; ++i) {
+                    const uint32_t coord = bm.off + i;
+                    if (pay->erased_parent[coord] == 0u) bm.surv_in_lim = i + 1u;
+                    if (mask[coord - T] != 0u) bm.erased_out_lim = i + 1u;
+                }
+                if (bm.erased_out_lim > 0u) {
+                    pay->last_erased_blk = blk;
+                    const uint8_t s_t_shift = im->eval_s(im->block_dim, im->subspace_pt[bm.off]);
+                    const uint8_t blk_factor = gf256_div(c_t, s_t_shift);
+                    for (uint32_t i = 0u; i < take; ++i) {
+                        const uint32_t coord = bm.off + i;
+                        const uint32_t data_j = coord - T;
+                        if (mask[data_j] != 0u) {
+                            const uint8_t inv_ld =
+                                kGF256Tables.exp_table[kModulus8 - loc_logs[coord]];
+                            const uint8_t reveal = gf256_mul(blk_factor, inv_ld);
+                            pay->erased_items.push_back(ErasedItem{
+                                static_cast<uint16_t>(i), static_cast<uint16_t>(data_j), reveal,
+                                {0, 0, 0}});
+                            ++bm.item_count;
+                        }
+                    }
+                }
+            }
+            out_plan.desc.strategy =
+                sub.can_crop_bulk ? RepairStrategy::CroppedLch
+                                  : ((sub.q < T) ? RepairStrategy::ReducedQuotientLch
+                                                 : RepairStrategy::FullLch);
+            out_plan.desc.coeff_bytes =
+                pay->erased_parent.size() + pay->blk0_lam.size() +
+                pay->high_blocks.size() * sizeof(HighBlockMeta) +
+                (pay->erased_items.size() + pay->blk0_inside.size() + pay->blk0_outside.size()) *
+                    sizeof(ErasedItem);
+            out_plan.payload = std::move(pay);
+            return CodecStatus::Ok;
+        }
+
+        pay->kind = RepairExecKind::FallbackDecode;
+        out_plan.desc.strategy = RepairStrategy::FallbackDecode;
+        out_plan.desc.coeff_bytes = 0u;
+        out_plan.payload = std::move(pay);
+        return CodecStatus::Ok;
+    }
+
+    static CodecStatus repair_execute(const IErasureCodec* /*codec*/,
+                                      const void* ctx,
+                                      const PreparedRepairPlan& plan,
+                                      uint8_t* const* shards,
+                                      size_t shard_bytes,
+                                      CodecWorkspace& workspace,
+                                      PinnedThreadPool* pool) {
+        const auto* im = static_cast<const Impl*>(ctx);
+        const auto* pay = plan.payload_as<PreparedRepairPayload>();
+        if (!im || !pay || !shards || (shard_bytes & 63u) != 0u ||
+            plan.desc.erased_mask.size() != im->N) {
+            return CodecStatus::InvalidArguments;
+        }
+        const DecodeMode mode = plan.desc.decode_mode;
+        for (uint32_t i = 0u; i < im->N; ++i) {
+            const bool need = (plan.desc.erased_mask[i] == 0u) ||
+                              (mode == DecodeMode::RecoverAllErased) || (i < im->K);
+            if (need) {
+                if (!shards[i]) return CodecStatus::InvalidArguments;
+                if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                    return CodecStatus::UnalignedBuffer;
+                }
+            }
+        }
+        if (shard_bytes == 0u || pay->kind == RepairExecKind::ZeroLoss) {
+            return CodecStatus::Ok;
+        }
+        if (pay->kind == RepairExecKind::SingleXor) {
+            return im->exec_raid5_decode(shards, pay->raid5_target, shard_bytes, pool);
+        }
+        if (pay->kind == RepairExecKind::PreparedBary) {
+            const uint32_t ed = plan.desc.erased_data_count;
+            const uint32_t ep = plan.desc.erased_parity_count;
+            const bool need_par = (mode == DecodeMode::RecoverAllErased && ep > 0u);
+            if (need_par) {
+                const size_t req_ws = im->metadata_scratch_bytes() + im->slab_bytes_for_tile(64u);
+                if (workspace.capacity_bytes() < req_ws) return CodecStatus::WorkspaceTooSmall;
+                if (!workspace.data() || !is_aligned64_ptr(workspace.data())) {
+                    return CodecStatus::UnalignedBuffer;
+                }
+            }
+            uint8_t* dsts[kMaxBaryE] = {};
+            for (uint32_t m = 0u; m < ed; ++m) dsts[m] = shards[plan.desc.erased_data_indices[m]];
+            const size_t strip_cap = (ed <= 4u) ? size_t{4096u} : size_t{2048u};
+            const size_t eff_strip =
+                std::max<size_t>(64u, std::min(shard_bytes, strip_cap) & ~size_t(63u));
+            const bool eff_nt = need_par ? false : im->effective_nt_for(shard_bytes, pool);
+            const uint32_t K = im->K;
+            const auto& surv_idx = plan.desc.selected_survivor_indices;
+            auto run_range = [&](size_t off, size_t len) {
+                const uint8_t* bsrcs[8];
+                for (size_t sub = 0u; sub < len; sub += eff_strip) {
+                    const size_t slen = std::min(eff_strip, len - sub);
+                    for (uint32_t sb = 0u; sb < K; sb += 8u) {
+                        const uint32_t bcnt = std::min<uint32_t>(8u, K - sb);
+                        for (uint32_t bi = 0u; bi < bcnt; ++bi) {
+                            bsrcs[bi] = shards[surv_idx[sb + bi]];
+                        }
+                        const bool first = (sb == 0u);
+                        const bool last = (sb + bcnt == K);
+                        for (uint32_t g = 0u; g < ed; g += 4u) {
+                            const uint32_t g_idx = g >> 2u;
+                            const uint32_t gn = std::min<uint32_t>(4u, ed - g);
+                            const uint8_t* cptr = pay->bary_group_coeffs.data() +
+                                                  (static_cast<size_t>(g_idx) * K + sb) * 4u;
+                            dispatch_bary_group_gf8(dsts + g, gn, bsrcs, cptr, bcnt, off + sub,
+                                                    slen, first, last && eff_nt);
+                        }
+                    }
+                }
+                if (eff_nt) sfence_x86();
+            };
+            const size_t num_stripes = shard_bytes / 64u;
+            if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
+                im->strategy == ParallelStrategy::SingleThread) {
+                run_range(0u, shard_bytes);
+            } else {
+                pool->dispatch_shard_chunk_parallel(
+                    num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                        if (sb < se) run_range(sb * 64u, (se - sb) * 64u);
+                    });
+            }
+            if (need_par) {
+                return im->encode_internal(shards, shards + K, plan.desc.erased_mask.data() + K,
+                                           shard_bytes, workspace, pool);
+            }
+            return CodecStatus::Ok;
+        }
+        if (pay->kind == RepairExecKind::PreparedHighAlg5) {
+            const size_t req_ws = im->metadata_scratch_bytes() + im->slab_bytes_for_tile(64u);
+            if (workspace.capacity_bytes() < req_ws) return CodecStatus::WorkspaceTooSmall;
+            if (!workspace.data() || !is_aligned64_ptr(workspace.data())) {
+                return CodecStatus::UnalignedBuffer;
+            }
+            return im->exec_high_alg5(
+                shards, pay->erased_parent.data(), pay->blk0_lam.data(), pay->q, pay->q_dim, pay->v,
+                pay->can_crop_bulk, pay->q_active_lim, pay->high_blocks.data(),
+                pay->erased_items.empty() ? nullptr : pay->erased_items.data(),
+                pay->last_erased_blk, pay->blk0_inside.empty() ? nullptr : pay->blk0_inside.data(),
+                static_cast<uint32_t>(pay->blk0_inside.size()), pay->blk0_inside_out_lim,
+                pay->blk0_outside.empty() ? nullptr : pay->blk0_outside.data(),
+                static_cast<uint32_t>(pay->blk0_outside.size()), pay->blk0_outside_out_lim,
+                pay->out_par_idx, pay->ep_out_bary, shard_bytes, workspace, pool);
+        }
+        return im->decode_internal(shards, plan.desc.erased_mask.data(), shard_bytes, workspace,
+                                   pool, mode);
+    }
+
+    static constexpr RepairPlanVtable kRepairVtable = {
+        &Impl::repair_workspace_bytes,
+        &Impl::repair_prepare,
+        &Impl::repair_execute,
+    };
 };
 
 // ============================================================================
@@ -4770,6 +5782,7 @@ Regime1GF256LCH::Regime1GF256LCH(const ScheduleConfig& config,
     }
 
     impl_->init(cfg_, use_nt_stores, force_profile);
+    set_repair_plan_vtable(&Impl::kRepairVtable, impl_.get());
 }
 
 Regime1GF256LCH::~Regime1GF256LCH() = default;

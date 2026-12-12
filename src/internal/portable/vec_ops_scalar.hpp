@@ -33,6 +33,9 @@ struct ScalarOps {
     static constexpr const char* kName = "Scalar";
     static constexpr bool kHasSimdProjectDot = false;
     static constexpr bool kHasSimdBary32 = false;
+    static constexpr bool kHasSimdDeinterleave = false;
+    static constexpr bool kHasSimdGf16Matmul = false;
+    static constexpr bool kHasSimdFwht65535 = false;
 
     static void sfence() noexcept {}
 
@@ -56,6 +59,7 @@ struct ScalarOps {
                           const uint8_t* src,
                           size_t nbytes,
                           uint8_t c) noexcept {
+        if (nbytes == 0u) return;
         if (c == 0u) {
             std::memset(dst, 0, nbytes);
             return;

@@ -2,10 +2,10 @@
 
 This document presents the **pure mathematical and algorithmic theory** behind **Cheetah-RS** from first principles. Every algebraic object, identity, theorem, and decoding algorithm is derived step by step, independent of CPU instruction sets, memory layouts, or implementation heuristics.
 
-> **Companion engineering guide:** For 6-ISA SIMD realization (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARM64 NEON`, `Scalar`), planar wire formats, cache-hierarchy tiling, non-temporal store policies, Shard-EC workspace overlays, pure-(<i>K</i>, <i>R</i>) canonical wire dispatch, and the complete Code-to-Math source map, see **[code_details.md](code_details.md)**.
+> **Companion engineering guide:** For 7-ISA SIMD realization (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARM64 NEON`, `Scalar`), planar wire formats, cache-hierarchy tiling, non-temporal store policies, Shard-EC workspace overlays, pure-(<i>K</i>, <i>R</i>) canonical wire dispatch, and the complete Code-to-Math source map, see **[code_details.md](code_details.md)**.
 
 > **Why is Cheetah fast on every CPU?**  
-> Cheetah's asymptotic and constant-factor speed comes from **finite-field tower algebra**, not from any single hardware instruction. By constructing GF(2<sup>16</sup>) and GF(2<sup>32</sup>) as iterated Artin–Schreier quadratic towers over GF(2<sup>8</sup>) and pairing them with **Subfield-Collapsed Lin–Chung–Han Additive FFTs (`PhiLCH16` & `PhiLCH32`)**, Cheetah collapses the upper stages of large-codeword Reed–Solomon transforms—up to **<i>N</i> ≤ 16,777,216 (2<sup>24</sup>) shards**—into pure-GF(2<sup>8</sup>) and pure-GF(2<sup>16</sup>) arithmetic while confining full-GF(2<sup>32</sup>) butterflies to at most <i>n</i> − 16 ≤ 8 inner stages.
+> Cheetah's asymptotic and constant-factor speed comes from **finite-field tower algebra**, not from any single hardware instruction. By constructing GF(2<sup>16</sup>) and GF(2<sup>32</sup>) as iterated Artin–Schreier quadratic towers over GF(2<sup>8</sup>) and pairing them with **Subfield-Collapsed Lin–Chung–Han Additive FFTs (`PhiLCH16` & `PhiLCH32`)**, Cheetah collapses the upper stages of large-codeword Reed–Solomon transforms—up to **<i>N</i> ≤ 16,777,216 (2<sup>24</sup>) shards**—into pure-GF(2<sup>8</sup>) and pure-GF(2<sup>16</sup>) arithmetic while confining full-GF(2<sup>32</sup>) butterflies to at most <i>n</i> − 16 ≤ 8 inner stages on the canonical unshifted domain (<i>γ</i> = 0).
 
 ---
 
@@ -106,7 +106,79 @@ C'_{r, j} = \frac{x_r \, (x_0 \oplus y_j)}{x_0 \, (x_r \oplus y_j)}, \qquad r \i
 2. **Column 0 is pure XOR:** Since <i>y</i><sub>0</sub> = <i>ι</i>(0) = 0, setting <i>j</i> = 0 gives $`C'_{r, 0} = \frac{x_r \, x_0}{x_0 \, x_r} = 1`$ for every <i>r</i> ∈ [0, <i>R</i>)—data shard <i>D</i><sub>0</sub> accumulates across all <i>R</i> parity shards with **zero multiplications**.
 3. **Exact MDS Recovery from Nonzero Square Minors:** Factor <i>C</i>′ = <i>D</i><sub><i>R</i></sub> · <i>C</i> · <i>D</i><sub><i>C</i></sub> where <i>D</i><sub><i>R</i></sub> = diag(<i>x</i><sub><i>r</i></sub> / <i>x</i><sub>0</sub>) and <i>D</i><sub><i>C</i></sub> = diag(<i>x</i><sub>0</sub> ⊕ <i>y</i><sub><i>j</i></sub>). Every diagonal entry is nonzero (since 0 &lt; <i>K</i> ≤ <i>K</i> + <i>r</i> &lt; 2<sup><i>b</i></sup> ⇒ <i>x</i><sub><i>r</i></sub> ≠ 0 and <i>j</i> &lt; <i>K</i> ⇒ <i>x</i><sub>0</sub> ⊕ <i>y</i><sub><i>j</i></sub> ≠ 0). Because every square submatrix of a Cauchy matrix over disjoint point sets is nonsingular, every square submatrix of <i>C</i>′ satisfies $`\det(C'_{\mathcal{R}, \mathcal{J}}) = \det(D_{R, \mathcal{R}}) \det(C_{\mathcal{R}, \mathcal{J}}) \det(D_{C, \mathcal{J}}) \neq 0`$. Whenever <i>e</i><sub><i>D</i></sub> data shards indexed by $`\mathcal{J}`$ and <i>e</i><sub><i>P</i></sub> parity shards are lost with <i>e</i><sub><i>D</i></sub> + <i>e</i><sub><i>P</i></sub> ≤ <i>R</i>, at least <i>R</i> − <i>e</i><sub><i>P</i></sub> ≥ <i>e</i><sub><i>D</i></sub> parity shards survive; selecting any <i>e</i><sub><i>D</i></sub>-element subset $`\mathcal{R}`$ of surviving parity rows and subtracting the surviving data contributions reduces recovery to solving the invertible <i>e</i><sub><i>D</i></sub> × <i>e</i><sub><i>D</i></sub> linear system $`C'_{\mathcal{R}, \mathcal{J}} \, \mathbf{d}_{\mathcal{J}} = \mathbf{p}'_{\mathcal{R}}`$, which has a unique solution. ■
 
-This normalization removes <i>K</i> + <i>R</i> − 1 multiplications per lane (**−32.5%** on 10 + 4, **−29.7%** on 16 + 4, **−40.0%** on 10 + 3). For its tiled SIMD and hoisted-nibble realization across all 6 ISAs, see [code_details.md §3](code_details.md#3-six-isa-cpu-dispatch-build-isolation--simd-kernels).
+This normalization removes <i>K</i> + <i>R</i> − 1 multiplications per lane (**−32.5%** on 10 + 4, **−29.7%** on 16 + 4, **−40.0%** on 10 + 3). For its tiled SIMD and hoisted-nibble realization across all 7 ISAs, see [code_details.md §3](code_details.md#3-seven-isa-cpu-dispatch-build-isolation--simd-kernels).
+
+<a id="algo-01"></a>
+#### Unit-Row-0 Low-Erasure Fastpaths, <i>O</i>(<i>e</i><sup>2</sup>) Schechter–Cauchy Inversion &amp; <i>O</i>(<i>e</i> · <i>K</i>) Merged Repair
+
+When a systematic generator matrix <i>G</i> satisfies the **unit-row-0 precondition** $`G_{0, j} = 1`$ for every $`j \in [0, K)`$—which holds identically for RAID-5, projective RAID-6, and the Row-0 &amp; Column-0 Normalized Cauchy matrix above, while explicitly excluding non-uniform generator rows where $`G_{0, j} \neq 1`$—small erasure recovery collapses without general matrix inversion:
+
+1. **Single Data Erasure (<i>e</i><sub><i>D</i></sub> = 1, Surviving <i>P</i><sub>0</sub>):** When data shard <i>D</i><sub><i>a</i></sub> is erased and row-0 parity <i>P</i><sub>0</sub> survives, the parity check $`P_0 = \bigoplus_{j=0}^{K-1} D_j`$ yields
+
+```math
+D_a = P_0 \;\oplus\; \bigoplus_{\substack{0 \le j \lt K \\ j \neq a}} D_j
+```
+
+   with **zero field multiplications** and zero auxiliary inversion workspace.
+2. **Double Data Erasure (<i>e</i><sub><i>D</i></sub> = 2, Surviving <i>P</i><sub>0</sub> and <i>P</i><sub><i>r</i></sub>):** When data shards {<i>D</i><sub><i>a</i></sub>, <i>D</i><sub><i>b</i></sub>} are erased and row-0 parity <i>P</i><sub>0</sub> together with any second parity row <i>P</i><sub><i>r</i></sub> ($`r \ge 1`$) survive, subtracting the <i>K</i> − 2 surviving data shards (costing **1 multiply-accumulate + 1 XOR** per surviving shard) yields the two residuals
+
+```math
+S_0 := P_0 \;\oplus\; \bigoplus_{j \notin \{a, b\}} D_j = D_a \oplus D_b, \qquad S_r := P_r \;\oplus\; \bigoplus_{j \notin \{a, b\}} G_{r, j} D_j = G_{r, a} D_a \oplus G_{r, b} D_b.
+```
+
+   Because the 2 × 2 MDS minor has determinant $`G_{r, a} \oplus G_{r, b} \neq 0`$, setting $`d := (G_{r, a} \oplus G_{r, b})^{-1}`$ and eliminating <i>D</i><sub><i>a</i></sub> = <i>S</i><sub>0</sub> ⊕ <i>D</i><sub><i>b</i></sub> yields
+
+```math
+D_b = d \cdot \big(S_r \oplus G_{r, a} S_0\big), \qquad D_a = S_0 \oplus D_b,
+```
+
+   solving the 2 × 2 post-residual system in **2 field multiplications + 2 XORs** per symbol lane (1 multiply-accumulate + 1 scaling multiply + 1 XOR, halving a general 2 × 2 inverse's 4 multiplications).
+
+**Theorem 1.1 (Schechter–Cauchy <i>O</i>(<i>e</i><sup>2</sup>) Inversion &amp; <i>O</i>(<i>e</i> · <i>K</i>) Merged Repair Matrix, [Schechter, 1959](#ref-schechter1959)).** *Let $`C'_{r, j} = \frac{x_r (x_0 \oplus y_j)}{x_0 (x_r \oplus y_j)}`$ be the Row-0 &amp; Column-0 Normalized Cauchy matrix on pairwise-distinct, disjoint sets $`\{x_0, \dots, x_{R-1}\}`$ and $`\{y_0, \dots, y_{K-1}\}`$ with $`0 \notin \{x_0, \dots, x_{R-1}\}`$ (and $`y_0 = 0`$ for canonical column-0 unit normalization). Given $`e \le R`$ erased data indices $`\mathcal{J} = \{j_0, \dots, j_{e-1}\}`$, surviving data indices $`\mathcal{S} = [0, K) \setminus \mathcal{J}`$, and $`e`$ surviving parity indices $`\mathcal{R} = \{r_0, \dots, r_{e-1}\}`$, define the two degree-e monic nodal polynomials*
+
+```math
+A(z) := \prod_{u=0}^{e-1} (z \oplus x_{r_u}), \qquad B(z) := \prod_{v=0}^{e-1} (z \oplus y_{j_v}).
+```
+
+*Set the scalar weights*
+
+```math
+\alpha_v := \frac{A(y_{j_v})}{(x_0 \oplus y_{j_v})\, B'(y_{j_v})}, \qquad \beta_u := \frac{x_0 \, B(x_{r_u})}{x_{r_u} \, A'(x_{r_u})}, \qquad \gamma_s := (x_0 \oplus y_s)\, \frac{B(y_s)}{A(y_s)} \quad (s \in \mathcal{S}).
+```
+
+*Then:*
+1. **<i>O</i>(<i>e</i><sup>2</sup>) Exact Inverse:** *The inverse of the $`e \times e`$ submatrix $`C'_{\mathcal{R}, \mathcal{J}}`$ is given in closed form by*
+
+```math
+\big(C'_{\mathcal{R}, \mathcal{J}}\big)^{-1}_{v, u} = \frac{\alpha_v \, \beta_u}{x_{r_u} \oplus y_{j_v}} \qquad (0 \le v, u \lt e),
+```
+
+   *requiring $`O(e^2)`$ scalar field operations (with [Montgomery, 1987](#ref-montgomery1987) batch inversion for denominators) rather than $`O(e^3)`$ Gaussian elimination.*
+2. **<i>O</i>(<i>e</i> · <i>K</i>) Merged Single-Pass Repair Matrix:** *The merged systematic recovery operator $`M := (C'_{\mathcal{R}, \mathcal{J}})^{-1} C'_{\mathcal{R}, \mathcal{S}} \in \mathbb{F}^{e \times (K - e)}`$ expressing every erased data shard directly as $`D_{j_v} = \bigoplus_{s \in \mathcal{S}} M_{v, s} D_s \oplus \bigoplus_{u=0}^{e-1} (C'_{\mathcal{R}, \mathcal{J}})^{-1}_{v, u} P_{r_u}`$ collapses via partial fractions to*
+
+```math
+M_{v, s} = \frac{\alpha_v \, \gamma_s}{y_{j_v} \oplus y_s} \qquad (0 \le v \lt e,\; s \in \mathcal{S}),
+```
+
+   *eliminating the $`O(e^2 K)`$ matrix-matrix product in favor of $`O(e \cdot K)`$ scalar setup.*
+
+*Proof.*
+1. Write $`C'_{\mathcal{R}, \mathcal{J}} = D_R \, C_{\mathcal{R}, \mathcal{J}} \, D_C`$ with $`D_R = \mathrm{diag}(x_{r_u} / x_0)`$, $`D_C = \mathrm{diag}(x_0 \oplus y_{j_v})`$, and raw Cauchy block $`C_{u, v} = (x_{r_u} \oplus y_{j_v})^{-1}`$. For any fixed $`w \in [0, e)`$, the rational function $`f_w(z) := \frac{B(z)}{A(z)(z \oplus y_{j_w})}`$ has degree $`-1`$ and simple poles strictly at $`\{x_{r_0}, \dots, x_{r_{e-1}}\}`$ (the pole at $`y_{j_w}`$ cancels against the factor $`(z \oplus y_{j_w})`$ in $`B(z)`$). Its partial-fraction expansion is therefore $`f_w(z) = \sum_{u=0}^{e-1} \frac{B(x_{r_u})}{A'(x_{r_u})(x_{r_u} \oplus y_{j_w})(z \oplus x_{r_u})}`$. Evaluating at $`z = y_{j_v}`$ gives $`0`$ for $`v \neq w`$ (since $`B(y_{j_v}) = 0`$) and $`B'(y_{j_w}) / A(y_{j_w})`$ for $`v = w`$. Multiplying by $`A(y_{j_v}) / B'(y_{j_v})`$ establishes $`(C_{\mathcal{R}, \mathcal{J}})^{-1}_{v, u} = \frac{A(y_{j_v}) B(x_{r_u})}{B'(y_{j_v}) A'(x_{r_u}) (x_{r_u} \oplus y_{j_v})}`$, and left-multiplying by $`D_C^{-1}`$ and right-multiplying by $`D_R^{-1}`$ yields $`\alpha_v \beta_u / (x_{r_u} \oplus y_{j_v})`$.
+2. For any surviving data point $`y_s`$ ($`s \in \mathcal{S}`$, disjoint from all $`x_{r_u}`$ and $`y_{j_v}`$), the $`(v, s)`$ entry of $`M`$ is
+
+```math
+M_{v, s} = \sum_{u=0}^{e-1} \frac{\alpha_v \, \beta_u}{x_{r_u} \oplus y_{j_v}} \cdot \frac{x_{r_u} (x_0 \oplus y_s)}{x_0 (x_{r_u} \oplus y_s)} = \alpha_v (x_0 \oplus y_s) \sum_{u=0}^{e-1} \frac{B(x_{r_u})}{A'(x_{r_u})(x_{r_u} \oplus y_{j_v})(x_{r_u} \oplus y_s)}.
+```
+
+   Applying partial-fraction expansion to the strictly proper rational function $`g_{v, s}(z) := \frac{B(z)}{A(z)(z \oplus y_{j_v})(z \oplus y_s)}`$ (which has simple poles at $`\{x_{r_u}\}`$ and at $`y_s`$, while $`y_{j_v}`$ is removable) and noting that the sum of residues of a rational function of degree $`-2`$ vanishes identically in every field gives
+
+```math
+\sum_{u=0}^{e-1} \frac{B(x_{r_u})}{A'(x_{r_u})(x_{r_u} \oplus y_{j_v})(x_{r_u} \oplus y_s)} = \frac{B(y_s)}{A(y_s)(y_s \oplus y_{j_v})}.
+```
+
+   Substituting this identity yields $`M_{v, s} = \alpha_v (x_0 \oplus y_s) \frac{B(y_s)}{A(y_s)(y_{j_v} \oplus y_s)} = \frac{\alpha_v \gamma_s}{y_{j_v} \oplus y_s}`$. ■
+
+*(Note: When $`e`$ small erasures instead satisfy a Vandermonde system $`V_{k, j} = x_j^k`$—as in dual-Lagrange post-solves over polynomial evaluation domains—the rows of $`V^{-1}`$ are the coefficients of the $`e`$ Lagrange basis polynomials $`L_j(X) = \prod_{m \neq j}(X \oplus x_m) / \prod_{m \neq j}(x_j \oplus x_m)`$. Forming the shared monic product $`P(X) = \prod_{m=0}^{e-1}(X \oplus x_m)`$ once in $`O(e^2)`$ and extracting each numerator $`P(X)/(X \oplus x_j)`$ via $`O(e)`$ synthetic division builds $`V^{-1}`$ in $`O(e^2)`$ scalar operations, while tiny fixed-$`e`$ paths may expand each $`L_j`$ directly.)*
 
 Breaking past the <i>O</i>(<i>K R</i>) wall requires evaluating and interpolating polynomials of degree &lt; <i>K</i> in **<i>O</i>(<i>N</i>(1 + log min(<i>K</i>, <i>R</i>)))** payload operations via additive FFTs over binary finite fields.
 
@@ -151,7 +223,7 @@ The smallest nonzero trace-1 element in `0x11B` is <i>α</i> = <i>x</i><sup>5</s
 
 ### 2.2 Quadratic Artin–Schreier Tower $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \alpha)`$
 
-For <i>N</i> &gt; 256 shards, 8-bit symbols no longer provide enough distinct evaluation points (|GF(2<sup>8</sup>)| = 256). Rather than defining GF(2<sup>16</sup>) via an unstructured degree-16 irreducible polynomial over GF(2), Cheetah builds GF(2<sup>16</sup>) as a **degree-2 Artin–Schreier extension** over GF(2<sup>8</sup>):
+For <i>N</i> &gt; 256 shards, 8-bit symbols no longer provide enough distinct evaluation points (|GF(2<sup>8</sup>)| = 256). Rather than defining GF(2<sup>16</sup>) via an unstructured degree-16 irreducible polynomial over GF(2), Cheetah builds GF(2<sup>16</sup>) as a **degree-2 Artin–Schreier extension** ([Artin &amp; Schreier, 1927](#ref-as1927)) over GF(2<sup>8</sup>):
 
 ```math
 \mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u] / (u^2 + u + \alpha), \qquad \mathrm{Tr}_{\mathbb{F}_{2^8}/\mathbb{F}_2}(\alpha) = 1 \quad (\text{canonical } \alpha = \mathtt{0x20}).
@@ -516,7 +588,7 @@ When all bulk data shards are erased, <i>h</i><sub>0</sub> ≡ 0, omitting the f
 
 **Unified Dual LowRate Algorithm 4 & Clean-Block Shortcut:**
 
-**Clean-Block Shortcut:** If **any** full bulk parity block `blk*` ≥ 1 has zero erasures, `coeffs` = IFFT<sub>`blk*`</sub>(<i>P</i>|<sub>`blk*`</sub>) recovers the entire degree-&lt; <i>T</i> polynomial <i>P</i> directly with zero locator evaluation: FFT<sub>0</sub>(`coeffs`) restores all lost data and spillover parities, and FFT<sub>`blk`</sub>(`coeffs`) restores lost bulk parities on dirty blocks.
+**Clean-Block Shortcut:** If **any** full bulk parity block `blk*` ≥ 1 has zero erasures, <i>c</i> = IFFT<sub>`blk*`</sub>(<i>P</i>|<sub>`blk*`</sub>) recovers the entire degree-&lt; <i>T</i> polynomial <i>P</i> directly with zero locator evaluation: FFT<sub>0</sub>(<i>c</i>) restores all lost data and spillover parities, and FFT<sub>`blk`</sub>(<i>c</i>) restores lost bulk parities on dirty blocks.
 
 **General Unified Alg 4:** Let $`\mathcal{E}`$ collect all erased data indices in [0, <i>K</i>), erased bulk parities in [<i>T</i>, <i>T</i> + bulk<sub><i>r</i></sub>), and (under Spillover) erased spillover parities [<i>K</i>, <i>K</i> + spill) plus punctured [<i>K</i> + spill, <i>T</i>) (or under Zero-Spillover, punctured [<i>T</i> + <i>R</i>, <i>N</i><sub>par</sub>)). Define <i>y</i><sub>`blk`</sub>(<i>ω</i><sub><i>i</i></sub>) := <i>P</i>(<i>ω</i><sub><i>i</i></sub>) Λ(<i>ω</i><sub><i>i</i></sub>) on surviving coordinates of block `blk` and 0 on erased/punctured/shortened coordinates. Because deg(<i>P</i> Λ) &lt; <i>N</i><sub>par</sub> in both layouts (Zero-Spillover: deg <i>P</i> &lt; <i>T</i>, $`\lvert\mathcal{E}\rvert \le N_{\text{par}} - T`$; Spillover: deg <i>P</i> &lt; <i>K</i>, $`\lvert\mathcal{E}\rvert \le N_{\text{par}} - K`$) and every summand on the right below has degree (<i>N</i><sub>par</sub> − <i>T</i>) + deg <i>Y</i><sub>`blk`</sub> &lt; <i>N</i><sub>par</sub>, matching both sides at all <i>N</i><sub>par</sub> points of <i>W</i> gives an **exact polynomial equality** in $`\mathbb{F}[x]`$:
 
@@ -530,7 +602,7 @@ where <i>Y</i><sub>`blk`</sub>(<i>x</i>) := IFFT<sub>`blk`</sub>(<i>y</i><sub>`b
 g(x) := Y_0'(x) \;\oplus\; \bigoplus_{\text{blk}=1}^{B-1} \frac{\kappa_t}{s_t(\omega_{\text{blk}\cdot T} \oplus \gamma)} \, Y_{\text{blk}}(x), \qquad P(\omega_e) = \frac{\mathrm{FFT}_0(g)(\omega_e)}{\Lambda'(\omega_e)} \quad (e \in [0, T) \cap \mathcal{E}).
 ```
 
-Evaluating FFT<sub>0</sub>(<i>g</i>) across all of Block 0 restores erased data, erased spillover parities, **and** punctured Block-0 slots simultaneously, so `coeffs` = IFFT<sub>0</sub>(<i>b</i><sub>0</sub>) followed by FFT<sub>`blk`</sub>(`coeffs`) restores any lost bulk parities with zero re-run of Block-0 interpolation.
+Evaluating FFT<sub>0</sub>(<i>g</i>) across all of Block 0 restores erased data, erased spillover parities, **and** punctured Block-0 slots simultaneously, so <i>c</i> = IFFT<sub>0</sub>(<i>b</i><sub>0</sub>) followed by FFT<sub>`blk`</sub>(<i>c</i>) restores any lost bulk parities with zero re-run of Block-0 interpolation.
 
 <a id="sec-3-6"></a>
 ### 3.6 Fast <i>O</i>(<i>N</i><sub>par</sub> log <i>N</i><sub>par</sub>) FWHT Erasure Locator & Coset-Partitioned Bridges
@@ -616,6 +688,61 @@ both halves have **identical** algebraic form: the right half simply replaces th
 ```
 
 on that output path (reducing that block's forward-FFT butterfly count by 12× at <i>T</i> = 4,096 and 14× at <i>T</i> = 16,384; overall decode speedup also depends on the shared inverse-transform and locator phases).
+
+<a id="algo-02-03"></a>
+### 3.8 Unified Reduced Quotient Locator &amp; Cropped Bulk Inverse Transform
+
+Theorem 3.2 eliminated virtual padding, yet in HighRate mode with $`b \ll R \le T`$ bulk erasures (for example, <i>b</i> = 8 erasures on a block with <i>R</i> = 1,000, <i>T</i> = 1,024), forming the full Block-0 locator over $`[0, T)`$ still inflates $`\deg Z_0`$ by the $`T - R`$ unused punctured slots $`[R, T)`$ (e.g., $`\deg Z_0 \lt b + (T - R) = 32`$ instead of $`b = 8`$) while forcing the unreduced Block-0 transform $`\mathrm{IFFT}_T`$ and every bulk block inverse transform $`\mathrm{IFFT}_T`$ to run at full size $`T`$. Two coupled theorems collapse both costs to the actual erasure count.
+
+**Theorem 3.3 (Unified Reduced Quotient Locator — HighRate Alg 5).** *In HighRate mode on $`W = \gamma \oplus V_n`$ ($`N_{\text{par}} = B \cdot T`$, $`T = 2^t`$), let $`b := \lvert\mathcal{E}_{\text{bulk}}\rvert`$ be the bulk erasure count and let $`g`$ denote the Block-0 degree overhead: $`g := 0`$ under Zero-Spillover ($`\deg P \lt N_{\text{par}} - T`$) and $`g := T - R`$ under Spillover ($`\deg P \lt N_{\text{par}} - R`$). Choose any aligned Block-0 subcoset $`\Omega_v := \omega_v \oplus V_\ell \subseteq \gamma \oplus V_t`$ of size $`q = 2^\ell \le T`$ ($`v = c \cdot q \in [0, T)`$), and let $`J := \mathcal{U}_0 \cap [v, v + q)`$ collect strictly the unavailable coordinates **inside** $`[v, v + q)`$ (erased parities in $`[0, R)`$, plus punctured slots in $`[R, T)`$ under Zero-Spillover or erased spillover data in $`[R, R + \text{spill})`$ under Spillover) subject to*
+
+```math
+b + g + \lvert J \rvert \le q.
+```
+
+*(A valid subcoset always exists, since $`q = T, v = 0`$ recovers Theorem 3.2's bound $`b + g + \lvert J \rvert \le T`$.) Define the **reduced quotient locator** omitting all unused punctured parities and outside erasures:*
+
+```math
+\Lambda_{\text{red}}(x) := \Lambda_B(x) \, \Lambda_J(x) = \prod_{e \in \mathcal{E}_{\text{bulk}}} (x - \omega_e) \prod_{j \in J} (x - \omega_j), \qquad \deg \Lambda_{\text{red}} = b + \lvert J \rvert.
+```
+
+*Let $`D_{\text{res}}(x) := P(x) \oplus F(x)`$ be the residual polynomial from Theorem 3.2 (so $`\deg D_{\text{res}} \lt (N_{\text{par}} - T) + g`$). Then:*
+1. **Reduced Degree Bound ($`\deg Z_0 \lt q`$):** *Because $`D_{\text{res}} \Lambda_{\text{red}}`$ vanishes on all of $`W \setminus (\gamma \oplus V_t)`$, $`U(x) = s_n(x \oplus \gamma)/s_t(x \oplus \gamma)`$ divides $`D_{\text{res}} \Lambda_{\text{red}} = U(x) Q_B(x)`$ with*
+
+```math
+\deg Q_B \lt \big((N_{\text{par}} - T) + g\big) + (b + \lvert J \rvert) - (N_{\text{par}} - T) = b + g + \lvert J \rvert \le q.
+```
+
+   *Hence $`Z_0(x) := U_0 \, Q_B(x)`$ satisfies $`\deg Z_0 \lt q`$ (its top $`T - q`$ novel-basis coefficients vanish identically) and is recovered from the $`q`$ points of $`\Omega_v`$ alone via one size-$`q`$ transform $`z = \mathrm{IFFT}_q(z_{\text{eval}}|_{\Omega_v},\; \text{shift} = v)`$.*
+2. **Sparse Degree-$`\lt q`$ Bulk Recovery:** *Every dirty bulk block evaluates $`Z_0`$ strictly on dirty size-$`q`$ subcosets $`\omega_{\text{blk}\cdot T + u} \oplus V_\ell`$ ($`u \in \{0, q, \dots, T - q\}`$) via $`\mathrm{FFT}_q(z,\; \text{shift} = \text{blk} \cdot T + u)`$ (avoiding a full size-$`T`$ transform whenever $`q \lt T`$), recovering $`P(\omega_i) = \frac{\kappa_t}{s_t(\omega_{\text{blk}\cdot T} \oplus \gamma)} \cdot \frac{Z_0(\omega_i)}{\Lambda'_{\text{red}}(\omega_i)}`$.*
+3. **Block-0 Recovery (Inside and Outside $`\Omega_v`$):** *For erased targets inside $`\Omega_v`$ ($`i \in J`$, where $`\Lambda_{\text{red}}(\omega_i) = 0`$), differentiating yields $`P(\omega_i) = h_0(\omega_i) \oplus Z'_0(\omega_i) / \Lambda'_{\text{red}}(\omega_i)`$ via a size-$`q`$ derivative and $`\mathrm{FFT}_q(z',\; \text{shift} = v)`$. For any erased Block-0 target **outside** $`\Omega_v`$ ($`i \in [0, T) \setminus [v, v + q)`$, where $`\Lambda_{\text{red}}(\omega_i) \neq 0`$), direct evaluation requires **no derivative**:*
+
+```math
+P(\omega_i) = h_0(\omega_i) \;\oplus\; \frac{Z_0(\omega_i)}{\Lambda_{\text{red}}(\omega_i)} \qquad \big(i \in [0, T) \setminus [v, v + q)\big). \quad \blacksquare
+```
+
+**Theorem 3.4 (Cropped Bulk Inverse Transform <i>I</i>(<i>T</i>, <i>q</i>) &amp; Displaced Subcoset Shift Theorem).** *Under HighRate Zero-Spillover ($`Q_{B-1} \equiv 0`$, $`\deg P \lt N_{\text{par}} - T`$) and an unshifted domain ($`\gamma = 0`$), restricting $`h_0`$ to the displaced subcoset $`\Omega_v = \omega_v \oplus V_\ell`$ ($`q = 2^\ell \lt T`$, $`v = c \cdot q`$) does not require computing full size-$`T`$ bulk inverse transforms. Specifically, for each bulk block `blk` ≥ 1, define the top-down collapsed leaf weights $`\alpha_m`$ ($`m \in [0, T/q)`$) starting from $`\alpha_{\text{root}} = 1`$ by splitting every top stage $`\text{st} = t - 1, \dots, \ell`$ across node base $`\text{base}`$ with the **displaced-subcoset twiddle** $`w = \bar{s}_{\text{st}}\!\big(\omega_{((\text{blk}\cdot T) + \text{base}) \oplus v}\big)`$:*
+
+```math
+\alpha_{\text{left}} = (1 \oplus w)\,\alpha_{\text{parent}}, \qquad \alpha_{\text{right}} = w\,\alpha_{\text{parent}}.
+```
+
+*Then accumulating the $`T / q`$ size-$`q`$ leaf inverse transforms at displaced shifts $`((\text{blk}\cdot T) + m q) \oplus v`$ across all bulk blocks and applying one unshifted size-$`q`$ forward transform yields $`h_0|_{\Omega_v}`$ identically:*
+
+```math
+h_0\big|_{\Omega_v} = \mathrm{FFT}_q\!\left(\bigoplus_{\text{blk}=1}^{B-1} \bigoplus_{m=0}^{T/q - 1} \alpha_m \, \mathrm{IFFT}_q\!\big(\tilde{f}_{\text{blk}}[m q \dots m q + q - 1],\; \text{shift} = ((\text{blk}\cdot T) + m q) \oplus v\big),\;\; \text{shift} = 0\right).
+```
+
+*Proof.* By Lemma 3.1, $`h_0(x) = \bigoplus_{\text{blk}=1}^{B-1} H_{\text{blk}}(x)`$, where $`H_{\text{blk}}(x)`$ ($`\deg H_{\text{blk}} \lt T`$) interpolates $`\tilde{f}_{\text{blk}}`$ on $`\omega_{\text{blk}\cdot T} \oplus V_t`$. Introduce the shifted variable $`y := x \oplus \omega_v`$ and set $`\tilde{H}_{\text{blk}}(y) := H_{\text{blk}}(y \oplus \omega_v)`$ ($`\deg \tilde{H}_{\text{blk}} \lt T`$). Because $`\gamma = 0`$, the map $`a \mapsto \omega_a`$ is $`\mathbb{F}_2`$-linear, so for every index $`u \in [0, T)`$:
+
+```math
+\tilde{H}_{\text{blk}}\!\big(\omega_{((\text{blk}\cdot T) \oplus v) \oplus u}\big) = H_{\text{blk}}\!\big(\omega_{((\text{blk}\cdot T) \oplus v) \oplus u} \oplus \omega_v\big) = H_{\text{blk}}\!\big(\omega_{(\text{blk}\cdot T) \oplus u}\big) = \tilde{f}_{\text{blk}}[u].
+```
+
+Thus the unshifted novel-basis expansion $`\tilde{H}_{\text{blk}}(y) = \sum_{j=0}^{T-1} \tilde{c}_j \bar{X}_j(y)`$ is obtained directly by running $`\mathrm{IFFT}_T(\tilde{f}_{\text{blk}},\, \text{shift} = (\text{blk}\cdot T) \oplus v)`$ on the **unpermuted** input array $`\tilde{f}_{\text{blk}}`$. Evaluating $`H_{\text{blk}}`$ on $`\Omega_v = \omega_v \oplus V_\ell`$ equals evaluating $`\tilde{H}_{\text{blk}}(y)`$ on $`V_\ell`$. Because every novel-basis element $`\bar{X}_j(y)`$ with $`j \ge q = 2^\ell`$ contains a factor $`s_k(y)`$ ($`k \ge \ell`$) that vanishes identically on $`V_\ell`$, only the low $`q`$ coefficients $`\tilde{c}[0 \dots q - 1]`$ survive, giving $`H_{\text{blk}}|_{\Omega_v} = \mathrm{FFT}_q(\tilde{c}[0 \dots q - 1],\, \text{shift} = 0)`$. In the inverse LCH butterfly at any top stage $`\text{st} \in [\ell, t - 1]`$, the low half satisfies $`L_{\text{out}} = L \oplus w(L \oplus R) = (1 \oplus w) L \oplus w R`$ while $`R_{\text{out}} = L \oplus R`$ feeds strictly into indices $`\ge q`$ and is discarded. Unfolding stages $`t - 1, \dots, \ell`$ top-down collapses all upper butterflies into the scalar leaf weights $`\alpha_m`$, and summing linearly over `blk` = 1 … <i>B</i> − 1 completes the proof. ■
+
+- **Asymptotic Bulk Savings:** Cropped bulk inversion lowers bulk transform complexity from $`O(K \log T)`$ to **<i>O</i>(<i>K</i>(1 + log <i>q</i>))** (collapsing at $`q = 1`$ to pure linear scalar accumulation with zero leaf transforms).
+- **Exact Domain Preconditions & Outside-Parity Recovery:** Cropping is disabled under **Spillover** (where $`\deg Q_{B-1} \lt T - R`$ is permitted—whether $`Q_{B-1}`$ vanishes or not—and the intact-data identity $`P|_{\gamma \oplus V_t} = h_0^{\text{intact}} \oplus Q_{B-1}|_{\gamma \oplus V_t}`$ couples erased spillover data in $`[R, R + \text{spill}) \setminus [v, v + q)`$ to values of $`h_0`$ outside $`\Omega_v`$) and under **affine shifts $`\gamma \neq 0`$** (since Theorem 3.4's shifted-variable proof requires $`\mathbb{F}_2`$-linearity $`\omega_{a \oplus b} = \omega_a \oplus \omega_b`$ and unshifted twiddles, whereas $`\gamma \neq 0`$ gives $`\omega_a \oplus \omega_b = v(a \oplus b) \neq \omega_{a \oplus b}`$). Under Zero-Spillover full data+parity recovery with erased parities outside $`\Omega_v`$, because $`P|_{V_t} = h_0^{\text{intact}}`$ once all $`K`$ data shards are recovered, outside erased parities are restored cleanly via one of five exact options: widening $`(v, q)`$ to a single aligned covering subcoset $`\text{cov}_q \lt T`$ (when $`b + \lvert J(\text{cov})\rvert \le \text{cov}_q`$, keeping one bulk pass), direct barycentric accumulation when few outside parities exist, one small deferred cropped bulk pass $`I(T, q_{\text{out}})`$ over their covering subcoset $`[v_{\text{out}}, v_{\text{out}} + q_{\text{out}})`$ when $`q_{\text{out}} \lt T / 2`$, inline full-$`T`$ $`h_0`$ recovery when $`q_{\text{out}} \ge T / 2`$ or the outside-parity budget is exceeded, or masked parity re-encoding. *(See [code_details.md §4.3](code_details.md#43-algorithmic-fastpath-crossovers--dispatch-predicates) for the GF(2<sup>8</sup>), `PhiLCH16`, and `PhiLCH32` realizations.)*
 
 ---
 
@@ -727,18 +854,42 @@ In the full radix-2 arithmetic cost model (before special-twiddle `0`/`1` shortc
 Over GF(2<sup>32</sup>), a discrete-log table for FWHT would require 16 GiB. Instead, `PhiLCH32` constructs $`\Lambda(x) = \prod_{e \in \mathcal{E}}(x - \omega_e)`$ directly in the novel LCH basis via a **binary subproduct tree** (<i>O</i>(<i>E</i> log<sup>2</sup> <i>E</i>) scalar operations using LCH-FFT polynomial multiplication):
 
 - **Dyadic-Coset Aligned Splits:** Whenever an erasure interval forms an aligned power-of-two coset <i>ω</i><sub>base</sub> ⊕ <i>V</i><sub><i>k</i></sub> of size 2<sup><i>k</i></sup>, its monic vanishing polynomial collapses immediately to the two-term novel-basis polynomial <i>s</i><sub><i>k</i></sub>(<i>x</i>) ⊕ <i>s</i><sub><i>k</i></sub>(<i>ω</i><sub>base</sub>), multiplying an accumulated locator in a single FFT + scalar tier-scale + IFFT.
-- **Montgomery Batch Inversion:** After evaluating Λ on survivors and Λ′ (via zero-multiply formal derivative) on erasures, any nonempty batch of <i>B</i><sub>inv</sub> ≥ 1 nonzero denominator elements <i>d</i><sub>0</sub>, …, <i>d</i><sub><i>B</i><sub>inv</sub>−1</sub> is inverted in one forward prefix-product pass and one backward pass using **1** recursive quadratic-norm inversion ($`\mathbb{F}_{2^{32}} \to \mathbb{F}_{2^{16}} \to \mathbb{F}_{2^8}`$) per batch plus 3(<i>B</i><sub>inv</sub> − 1) multiplications.
+- **Montgomery Batch Inversion ([Montgomery, 1987](#ref-montgomery1987)):** After evaluating Λ on survivors and Λ′ (via zero-multiply formal derivative) on erasures, any nonempty batch of <i>B</i><sub>inv</sub> ≥ 1 nonzero denominator elements <i>d</i><sub>0</sub>, …, <i>d</i><sub><i>B</i><sub>inv</sub>−1</sub> is inverted in one forward prefix-product pass and one backward pass using **1** recursive quadratic-norm inversion ($`\mathbb{F}_{2^{32}} \to \mathbb{F}_{2^{16}} \to \mathbb{F}_{2^8}`$) per batch plus 3(<i>B</i><sub>inv</sub> − 1) multiplications.
 
 ### 4.5 Algebraic Comparison: $`\mathbb{F}_{2^{32}}`$ Quadratic Tower vs. Cubic $`\mathbb{F}_{2^{24}}`$ ($`16 \nmid 24`$)
 
 At first glance, a 24-bit (3-byte) field GF(2<sup>24</sup>) appears more compact than 32-bit GF(2<sup>32</sup>) for covering 2<sup>24</sup> shards. However, the binary finite-field subfield lattice imposes a sharp structural tradeoff:
 
-1. **Subfield Lattice Obstruction (16 ∤ 24):** A binary field GF(2<sup><i>b</i></sup>) contains GF(2<sup><i>k</i></sup>) as a subfield if and only if <i>k</i> ∣ <i>b</i>. Because 16 ∤ 24 (and 8 ∤ 12), **GF(2<sup>24</sup>) has no intermediate GF(2<sup>16</sup>) subfield.** Above GF(2<sup>8</sup>), GF(2<sup>24</sup>)/GF(2<sup>8</sup>) is an indivisible **degree-3 (cubic)** extension, e.g., GF(2<sup>8</sup>)[<i>w</i>]/(<i>w</i><sup>3</sup> + <i>ζ</i>) (since 3 ∣ (2<sup>8</sup> − 1) = 255 and <i>ζ</i> ∉ (GF(2<sup>8</sup>)<sup>×</sup>)<sup>3</sup>).
+1. **Subfield Lattice Obstruction (16 ∤ 24):** A binary field GF(2<sup><i>b</i></sup>) contains GF(2<sup><i>k</i></sup>) as a subfield if and only if <i>k</i> ∣ <i>b</i>. Because 16 ∤ 24 (and 8 ∤ 12), **GF(2<sup>24</sup>) has no intermediate GF(2<sup>16</sup>) subfield.** Above GF(2<sup>8</sup>), GF(2<sup>24</sup>)/GF(2<sup>8</sup>) is an indivisible **degree-3 (cubic)** extension, e.g., GF(2<sup>8</sup>)[<i>w</i>]/(<i>w</i><sup>3</sup> + <i>ζ</i>) (since 3 ∣ (2<sup>8</sup> − 1) = 255 and $`\zeta \in \mathbb{F}_{2^8}^\times \setminus (\mathbb{F}_{2^8}^\times)^3`$).
 2. **Full Radix-2 Byte-Lane Multiply Model at <i>n</i> = 24:** While a trace-aligned basis over GF(2<sup>24</sup>) can collapse the top 8 stages into pure GF(2<sup>8</sup>) via $`\mathrm{Tr}_{\mathbb{F}_{2^{24}}/\mathbb{F}_{2^8}}(x) = x + x^{256} + x^{65536}`$, the absence of GF(2<sup>16</sup>) forces **all 16 remaining stages** (`st = 0..15`) to run full cubic GF(2<sup>24</sup>) arithmetic (3 bytes/symbol, 6 bytes/butterfly pair):
    - **Cubic GF(2<sup>24</sup>), direct 3 × 3:** 9/6 = 1.50 muls/B/stage ⇒ 8(0.50) + 16(1.50) = **28.0** GF(2<sup>8</sup>) byte-lane products/B.
    - **Cubic GF(2<sup>24</sup>), 6-mul Karatsuba + 2 <i>ζ</i>-reductions:** 8/6 = 1.333 muls/B/stage ⇒ 8(0.50) + 16(1.333) = **25.33** GF(2<sup>8</sup>) byte-lane products/B.
    - **Cubic GF(2<sup>24</sup>), 5-point Toom-3 evaluation-interpolation over GF(2<sup>8</sup>):** 5/6 = 0.833 idealized bilinear products/B/stage ⇒ 8(0.50) + 16(0.833) = 17.33 bilinear products/B *before* counting the mandatory non-binary linear evaluation, interpolation, and <i>w</i><sup>3</sup> + <i>ζ</i> reduction maps across all 16 stages (so 16 ∤ 24 rules out an intermediate GF(2<sup>16</sup>) subfield, though cubic-field performance remains a model-and-microarchitecture tradeoff rather than an unconditional impossibility).
    - **`PhiLCH32` (GF(2<sup>8</sup>) ⊂ GF(2<sup>16</sup>) ⊂ GF(2<sup>32</sup>)):** symmetric `8 + 8 + 8` collapse ⇒ 8(0.50) + 8(0.75) + 8(1.125) = **19.0** GF(2<sup>8</sup>) byte-lane products/B in the full radix-2 cost model (before special-twiddle `0`/`1` shortcuts and pruning—including all tower reductions via pre-folded constants, zero evaluation/interpolation overhead, recursive quadratic norm inversion $`\mathbb{F}_{2^{32}} \to \mathbb{F}_{2^{16}} \to \mathbb{F}_{2^8}`$, and power-of-two 4-byte symbol alignment; see [code_details.md §2–§4](code_details.md#2-wire-formats-planar-working-layouts--precomputed-constant-tables) for SIMD packing, L2 strided staging, and NT egress engineering).
+
+<a id="algo-08"></a>
+### 4.6 Subfield-Factored GF(2<sup>32</sup>) Residual Recovery
+
+When a `PhiLCH32` stripe ($`65{,}536 \lt N \le 2^{24}`$) loses only a small number of shards ($`e_D \ll R`$ erased data shards in direct barycentric recovery, or $`e = e_D + e_P \ll R`$ total erased shards in dual-Lagrange power-sum recovery), residual accumulation over $`\mathbb{F}_{2^{32}}`$ appears at first to require full 9-multiply $`\mathbb{F}_{2^{32}}`$ scalar-vector multiplications across all surviving data shards. On near-$`2^{16}`$ high-rate storage stripes, the intermediate subfield $`\mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$ collapses nearly all of this work.
+
+**Proposition 4.1 (Subfield-Factored $`\mathbb{F}_{2^{32}}`$ Residual Recovery).** *Consider `PhiLCH32` in unshifted HighRate Zero-Spillover mode ($`\gamma = 0`$) over the iterated Artin–Schreier tower $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \beta)`$, where $`T = 2^t \le 2^{15} = 32{,}768`$ and the 16-bit coordinate subspace $`V_{16} = \mathbb{F}_{2^{16}}`$ satisfies $`s_t(V_{16}) \subseteq \mathbb{F}_{2^{16}}`$ (which holds identically on the canonical `W_24` Cantor basis). Select $`e_D`$ surviving parity rows $`r \in \mathcal{R} \subset [0, R)`$ and let $`p = T + j`$ be the parent coordinate of any surviving bulk data shard $`j \in \mathcal{S}`$. Whenever $`p \lt 2^{16} = 65{,}536`$:*
+1. *Every coordinate $`y_r = \omega_r \in V_t \subset \mathbb{F}_{2^{16}}`$, data point $`z_j = \omega_{T+j} \in \mathbb{F}_{2^{16}}`$, and block-shift scalar $`s_t(z_j) \in \mathbb{F}_{2^{16}}`$ lies strictly inside the intermediate subfield $`\mathbb{F}_{2^{16}}`$. Therefore the condition $`p \lt 65{,}536`$ is uniformly **sufficient** to guarantee that every systematic generator weight*
+
+```math
+G_{r, j} = \frac{s_t(z_j)}{y_r \oplus z_j} \;\in\; \mathbb{F}_{2^{16}}
+```
+
+   *is a 16-bit subfield scalar whose denominator inverts inside $`\mathbb{F}_{2^{16}}`$ via quadratic norm reduction ($`\mathbb{F}_{2^{16}} \to \mathbb{F}_{2^8}`$, requiring zero $`\mathbb{F}_{2^{32}}`$ inversions on $`p \lt 65{,}536`$; individual entries with $`p \ge 65{,}536`$ can still land in $`\mathbb{F}_{2^{16}}`$ sporadically, though not uniformly across all rows).*
+2. *Over $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}} \oplus \mathbb{F}_{2^{16}} v`$, multiplying any 4-byte $`\mathbb{F}_{2^{32}}`$ payload symbol $`a_0 + a_1 v`$ ($`a_0, a_1 \in \mathbb{F}_{2^{16}}`$) by a subfield scalar $`w \in \mathbb{F}_{2^{16}}`$ decouples completely into two independent $`\mathbb{F}_{2^{16}}`$ products:*
+
+```math
+(a_0 + a_1 v) \cdot w = (w \, a_0) + (w \, a_1)\, v,
+```
+
+   *costing **2 × 3 = 6 GF(2<sup>8</sup>) byte multiplies per 4 bytes** (1.50 muls/B) instead of 9 (2.25 muls/B)—a **−33.3% arithmetic reduction** with zero cross-half mixing.*
+3. *Full 9-multiply $`\mathbb{F}_{2^{32}}`$ accumulation is needed at most for the $`K_{\text{tail}} := \max(0, K + T - 65{,}536)`$ surviving bulk shards with $`p \ge 65{,}536`$. On near-$`2^{16}`$ high-rate stripes this tail is a tiny fraction (for example, $`1.6\%`$ of shards at $`K = 65{,}537, R = 1{,}000`$ and $`0.008\%`$ at $`K = 65{,}537, R = 4`$; by contrast, $`K_{\text{tail}} / K`$ grows with $`K`$ and $`T`$, reaching $`50.0\%`$ at $`K = 65{,}537, T = 32{,}768`$). Finally, an exact $`\mathbb{F}_{2^{32}}`$ post-solve recovers all erased shards from the accumulated residual rows: an $`O(e_D^2)`$ scaled-Cauchy inverse for $`e_D`$ data-only erasures in barycentric recovery, or a Vandermonde inverse for $`e = e_D + e_P`$ total erasures in dual-Lagrange power-sum recovery (where surviving data and parity shards with $`p \lt 65{,}536`$ likewise accumulate inside $`\mathbb{F}_{2^{16}}`$).* ■
+
+*(See [code_details.md §4.3](code_details.md#43-algorithmic-fastpath-crossovers--dispatch-predicates) for the 128 B + 64 B quarter-lane tail layout and portable fallback.)*
 
 ---
 
@@ -856,7 +1007,7 @@ On LCH codes over an unshifted unit-derivative domain (<i>γ</i> = 0, <i>ρ</i><
 
 **Step 1 — Weighted Cantor LCH-IFFT of Length <i>M</i>:** Place <i>w</i><sub><i>r</i></sub> := <i>v</i><sub><i>K</i>+<i>r</i></sub> <i>y</i><sub><i>r</i></sub> at coordinate coord(<i>K</i> + <i>r</i>) (zeros elsewhere) and run an <i>M</i>-point LCH-IFFT to obtain the novel-basis polynomial $`U(X) = \sum_{j=0}^{M-1} \hat{u}_j \bar{X}_j`$ satisfying <i>U</i>(<i>ω</i><sub><i>c</i></sub>) = <i>w</i><sub><i>c</i></sub> on <i>V</i><sub><i>k</i></sub>. Given pre-available parity weights <i>v</i><sub><i>K</i>+<i>r</i></sub>, this costs **<i>O</i>(<i>M</i> log <i>M</i>) field multiplications** (if $`\mathcal{I}_{\text{punc}} \neq \emptyset`$, computing the <i>R</i> dyadic weights <i>v</i><sub><i>K</i>+<i>r</i></sub> on first use adds up to <i>O</i>(<i>R</i> log<sup>2</sup> <i>N</i><sub>par</sub>) scalar field operations).
 
-**Step 2 — Zero-Multiply Pure-XOR `cantor_to_monomial`:** Because every unit-normalized vanishing polynomial <i>s</i><sub><i>j</i></sub>(<i>X</i>) is monic with coefficients strictly in GF(2) (since <i>s</i><sub><i>j</i></sub>(<i>X</i>) = <i>s</i><sub><i>j</i>−1</sub>(<i>X</i>)<sup>2</sup> + <i>s</i><sub><i>j</i>−1</sub>(<i>X</i>) on all unit-normalized stages), the change-of-basis matrix from $`\{\bar{X}_j\}`$ to the monomial basis {<i>X</i><sup><i>j</i></sup>} is **unitriangular over GF(2)**. Converting $`(\hat{u}_j) \leftrightarrow (u_j)`$ therefore requires **zero field multiplications**—only XORs! Splitting <i>k</i> at the largest power of two <i>L</i> = 2<sup>⌊log<sub>2</sub>(<i>k</i> − 1)⌋</sup> &lt; <i>k</i> (with <i>D</i> = 2<sup><i>L</i></sup>) yields the exact per-element XOR recurrence:
+**Step 2 — Zero-Multiply Pure-XOR Cantor-to-Monomial Basis Conversion:** Because every unit-normalized vanishing polynomial <i>s</i><sub><i>j</i></sub>(<i>X</i>) is monic with coefficients strictly in GF(2) (since <i>s</i><sub><i>j</i></sub>(<i>X</i>) = <i>s</i><sub><i>j</i>−1</sub>(<i>X</i>)<sup>2</sup> + <i>s</i><sub><i>j</i>−1</sub>(<i>X</i>) on all unit-normalized stages), the change-of-basis matrix from $`\{\bar{X}_j\}`$ to the monomial basis {<i>X</i><sup><i>j</i></sup>} is **unitriangular over GF(2)**. Converting $`(\hat{u}_j) \leftrightarrow (u_j)`$ therefore requires **zero field multiplications**—only XORs! Splitting <i>k</i> at the largest power of two <i>L</i> = 2<sup>⌊log<sub>2</sub>(<i>k</i> − 1)⌋</sup> &lt; <i>k</i> (with <i>D</i> = 2<sup><i>L</i></sup>) yields the exact per-element XOR recurrence:
 
 ```math
 a(k) = a(L) + a(k - L) + \frac{k - L}{2}, \qquad a(1) = 0,
@@ -868,7 +1019,7 @@ which solves to <i>a</i>(<i>k</i>) = (<i>k</i> log<sub>2</sub> <i>k</i>)/4 whene
 [\text{half}, \; \text{half} + q) \cap [\text{half} + \text{shift}, \; 2\cdot\text{half}) = \emptyset, \qquad [q, \; \text{half}) \cap [\text{half}, \; \text{half} + \text{shift}) = \emptyset,
 ```
 
-enabling in-place execution with zero temporary coefficient buffer (see [code_details.md §5.3](code_details.md#53-projection-deterministic-atomic-min-lane-sync--solver-thresholds) for its vectorized `c2m_blocked_inplace` realization).
+enabling in-place execution with zero temporary coefficient buffer (see [code_details.md §5.3](code_details.md#53-projection-deterministic-atomic-min-lane-sync--solver-thresholds) for its vectorized blocked in-place realization).
 
 **Step 3 — Reverse-Order <i>s</i><sub><i>k</i></sub>(<i>X</i>) Laurent Division (0 Multiplies):** On the unshifted unit-derivative domain <i>V</i><sub><i>k</i></sub> (where <i>s</i><sub><i>k</i></sub>′(<i>ω</i><sub><i>c</i></sub>) ≡ 1), partial-fraction expansion of <i>U</i>(<i>X</i>) / <i>s</i><sub><i>k</i></sub>(<i>X</i>) yields the formal Laurent series:
 
@@ -916,7 +1067,7 @@ By linearity of <i>H</i><sub><i>P</i></sub> and <i>G</i><sub>sys</sub>, each pro
 
 ### 6.2 Unified Shifted Forney Key Equation & Adaptive Multi-Tier Solver Cascade
 
-Given a scalar syndrome polynomial $`S(z) = \sum_{t=0}^{R-1} S_t z^t`$ and known erasure set $`\mathcal{I}_{\text{er}}`$ ($`\lvert\mathcal{I}_{\text{er}}\rvert = s`$) on any affine GRS code, Cheetah handles whichever user slot <i>i</i><sub>0</sub> carries evaluation point <i>ξ</i><sub><i>i</i><sub>0</sub></sub> = 0 uniformly with zero special cases via the **shifted Forney key equation** ([Forney, 1965](#ref-forney1965)).
+Given a scalar syndrome polynomial $`S(z) = \sum_{t=0}^{R-1} S_t z^t`$ and known erasure set $`\mathcal{I}_{\text{er}}`$ ($`\lvert\mathcal{I}_{\text{er}}\rvert = s`$) on any affine GRS code, Cheetah handles whichever user slot <i>i</i><sub>0</sub> carries evaluation point <i>ξ</i><sub><i>i</i><sub>0</sub></sub> = 0 uniformly with zero special cases via the **shifted Forney key equation** ([Forney, 1965](#ref-forney1965); see also the rational-interpolation view of [Welch &amp; Berlekamp, 1986](#ref-wb1986)).
 
 **1. Unit-Constant Product Tree & Strided <i>y</i> = <i>x</i><sup>2</sup> Polynomial Multiplication:** Define the reciprocal erasure locator:
 
@@ -924,7 +1075,7 @@ Given a scalar syndrome polynomial $`S(z) = \sum_{t=0}^{R-1} S_t z^t`$ and known
 \Gamma(z) := \prod_{\substack{j \in \mathcal{I}_{\text{er}} \\ \xi_j \neq 0}} (1 \oplus \xi_j z), \qquad A_{\text{er}}(X) := \prod_{j \in \mathcal{I}_{\text{er}}} (X - \xi_j) = X^s \, \Gamma(1 / X).
 ```
 
-Every intermediate factor in Γ(<i>z</i>) has guaranteed constant term 1, so each product-tree merge strips the leading `1` via (1 + <i>z A</i>(<i>z</i>))(1 + <i>z B</i>(<i>z</i>)) = 1 + <i>z</i>(<i>A</i>(<i>z</i>) ⊕ <i>B</i>(<i>z</i>)) ⊕ <i>z</i><sup>2</sup> <i>A</i>(<i>z</i>) <i>B</i>(<i>z</i>) in <i>O</i>(<i>s</i> log<sup>2</sup> <i>s</i>) operations. When an FFT polynomial product exceeds single-transform capacity `cap` (`cap` &lt; `full_len` ≤ 2 · `cap`), splitting operands into even and odd coefficients <i>a</i>(<i>x</i>) = <i>a</i><sub>0</sub>(<i>x</i><sup>2</sup>) + <i>x a</i><sub>1</sub>(<i>x</i><sup>2</sup>), <i>b</i>(<i>x</i>) = <i>b</i><sub>0</sub>(<i>x</i><sup>2</sup>) + <i>x b</i><sub>1</sub>(<i>x</i><sup>2</sup>) (setting <i>y</i> = <i>x</i><sup>2</sup>, [Chen et al., 2026](#ref-chen2026)) evaluates <i>c</i><sub>even</sub>(<i>y</i>) = <i>a</i><sub>0</sub> <i>b</i><sub>0</sub> ⊕ <i>y</i> · <i>a</i><sub>1</sub> <i>b</i><sub>1</sub> and <i>c</i><sub>odd</sub>(<i>y</i>) = <i>a</i><sub>0</sub> <i>b</i><sub>1</sub> ⊕ <i>a</i><sub>1</sub> <i>b</i><sub>0</sub> (deg<sub><i>y</i></sub> &lt; `cap`) using **4 forward + 2 inverse** size-`cap` LCH transforms rather than 10 in 2 × 2 chunk-pair blocking.
+Every intermediate factor in Γ(<i>z</i>) has guaranteed constant term 1, so each product-tree merge strips the leading `1` via (1 + <i>z A</i>(<i>z</i>))(1 + <i>z B</i>(<i>z</i>)) = 1 + <i>z</i>(<i>A</i>(<i>z</i>) ⊕ <i>B</i>(<i>z</i>)) ⊕ <i>z</i><sup>2</sup> <i>A</i>(<i>z</i>) <i>B</i>(<i>z</i>) in <i>O</i>(<i>s</i> log<sup>2</sup> <i>s</i>) operations. When an FFT polynomial product of total length <i>L</i><sub>prod</sub> exceeds single-transform capacity <i>C</i><sub>fft</sub> (<i>C</i><sub>fft</sub> &lt; <i>L</i><sub>prod</sub> ≤ 2 · <i>C</i><sub>fft</sub>), splitting operands into even and odd coefficients <i>a</i>(<i>x</i>) = <i>a</i><sub>0</sub>(<i>x</i><sup>2</sup>) + <i>x a</i><sub>1</sub>(<i>x</i><sup>2</sup>), <i>b</i>(<i>x</i>) = <i>b</i><sub>0</sub>(<i>x</i><sup>2</sup>) + <i>x b</i><sub>1</sub>(<i>x</i><sup>2</sup>) (setting <i>y</i> = <i>x</i><sup>2</sup>, [Chen et al., 2026](#ref-chen2026)) evaluates <i>c</i><sub>even</sub>(<i>y</i>) = <i>a</i><sub>0</sub> <i>b</i><sub>0</sub> ⊕ <i>y</i> · <i>a</i><sub>1</sub> <i>b</i><sub>1</sub> and <i>c</i><sub>odd</sub>(<i>y</i>) = <i>a</i><sub>0</sub> <i>b</i><sub>1</sub> ⊕ <i>a</i><sub>1</sub> <i>b</i><sub>0</sub> (deg<sub><i>y</i></sub> &lt; <i>C</i><sub>fft</sub>) using **4 forward + 2 inverse** size-<i>C</i><sub>fft</sub> LCH transforms rather than 10 in 2 × 2 chunk-pair blocking.
 
 **2. Shifted Modified Syndrome $`\tilde{S}(z)`$ (Exact Zero-Point Unification):** Write the full scalar syndrome series $`S_t = \sum_{j \in \mathcal{I}_{\text{er}}} v_j E_j \xi_j^t \oplus \sum_{i \in E} v_i \Delta_i \xi_i^t`$ (with <i>E</i> the column's unknown error support and 0<sup>0</sup> = 1). Form $`\Xi(z) := \Gamma(z) S(z) \bmod z^R`$, and extract the shifted modified syndrome by dropping **exactly the lowest <i>s</i> coefficients**:
 
@@ -960,6 +1111,26 @@ Whenever the zero point <i>i</i><sub>0</sub> lies in <i>E</i>, the <i>t</i> = 0 
 
 **Tier 0 (<i>R</i> = 1, 2):** RAID-5 (<i>R</i> = 1) has <i>e</i><sub>max</sub> = 0; RAID-6 (<i>R</i> = 2, <i>s</i> = 0) recovers a single corrupted data shard in <i>O</i>(1) via discrete-log ratio <i>d</i> = log<sub>`0x03`</sub>(Syn[1] / Syn[0]) when **both** Syn[0] and Syn[1] are nonzero (while a lone nonzero component Syn[0] ≠ 0, Syn[1] = 0 or Syn[0] = 0, Syn[1] ≠ 0 immediately identifies the corresponding parity shard); 16-bit Normalized Cauchy (<i>R</i> = 2, <i>s</i> = 0) recovers <i>d</i> in <i>O</i>(1) by Möbius inversion of <i>C</i>′<sub>1, <i>d</i></sub> / <i>C</i>′<sub>0, <i>d</i></sub> (or directly identifies a parity-only error when one row is zero).
 
+<a id="algo-06"></a>
+**Tier 0.5 (Scaled-Cauchy Single-Error Ratio Inversion, <i>e</i> = 1, <i>s</i> = 0, <i>R</i> ≥ 3):**
+
+**Proposition 6.1 (Unified Scaled-Cauchy Single-Error Syndrome Ratio Inversion).** *Every non-RAID-6 systematic Cheetah family with $`R \ge 3`$—Normalized Cauchy and all HighRate/LowRate Zero-Spillover and Spillover LCH families across $`\mathbb{F}_{2^8}, \mathbb{F}_{2^{16}}, \mathbb{F}_{2^{32}}`$—admits the unified scaled-Cauchy generator factorization (Section 5.3):*
+
+```math
+G_{r, j} = \frac{R(r)\, C(j)}{y_r \oplus x_j} \qquad (0 \le r \lt R,\; 0 \le j \lt K),
+```
+
+*where $`y_r = \xi_{K+r}`$ and $`x_j = \xi_j`$ are pairwise-distinct evaluation points, $`C(j) \neq 0`$ depends solely on data column $`j`$, and $`R(r) \neq 0`$ depends solely on parity row $`r`$ ($`R(r) = y_r / y_0`$ for Normalized Cauchy; $`R(r) = 1`$ for Zero-Spillover HighRate LCH; $`R(r) = s_t(\omega_{\text{blk}(r)\cdot T})`$ for Zero-Spillover LowRate LCH; $`R(r) = Q_d(y_r)`$ for HighRate Spillover LCH; $`R(r) = 1 / Q'_d(y_r)`$ for LowRate Spillover Block-0 parities; and $`R(r) = s_t(y_r) / Q_d(y_r)`$ for LowRate Spillover bulk parities). Suppose an intact-erasure stripe ($`s = 0`$, $`R \ge 3`$) suffers a single unknown shard corruption of magnitude $`\Delta \neq 0`$ at slot $`p^* \in [0, K + R)`$:*
+1. **Parity Corruption ($`p^* = K + r^*`$):** *First test whether $`\mathrm{Syn}[0] \equiv 0`$ and $`\mathrm{Syn}[1] \equiv 0`$ across the full tile; if so, the first nonzero parity row $`r^* \ge 2`$ gives the candidate parity slot $`K + r^*`$. Otherwise let $`\ell^*`$ be the first symbol lane where either $`\mathrm{Syn}[0]`$ or $`\mathrm{Syn}[1]`$ is nonzero; if exactly one of $`\mathrm{Syn}[0, \ell^*], \mathrm{Syn}[1, \ell^*]`$ is nonzero, that row ($`r^* \in \{0, 1\}`$) is the unique single-error parity candidate.*
+2. **Data Corruption ($`p^* = j^* \lt K`$):** *At that witness lane $`\ell^*`$, both $`S_0 := \mathrm{Syn}[0, \ell^*] = G_{0, j^*} \Delta`$ and $`S_1 := \mathrm{Syn}[1, \ell^*] = G_{1, j^*} \Delta`$ are nonzero. Dividing $`S_1 / S_0`$ by $`R(1) / R(0)`$ cancels both the unknown error magnitude $`\Delta`$ and column factor $`C(j^*)`$, giving the Möbius ratio*
+
+```math
+\rho := \frac{S_1 \, R(0)}{S_0 \, R(1)} = \frac{y_0 \oplus x_{j^*}}{y_1 \oplus x_{j^*}} \neq 1 \quad \Longrightarrow \quad x_{j^*} = \frac{y_0 \oplus \rho \, y_1}{1 \oplus \rho},
+```
+
+   *which uniquely determines $`x_{j^*}`$ (and hence data slot $`j^*`$) in $`O(1)`$ field operations—completely bypassing linear projection, GRS syndrome extraction, key-equation solving, and root finding.*
+3. **Deterministic Full-$`R`$-Row Certification (Zero False Acceptance Within Radius):** *Before modifying any shard byte, every lane across **all** $`R`$ syndrome rows is checked deterministically against exact rank-1 consistency: $`\mathrm{Syn}[r] \equiv (G_{r, j^*} / G_{0, j^*})\, \mathrm{Syn}[0]`$ for every $`r \in [1, R)`$ (data candidate $`j^*`$, recovering error vector $`\hat{\Delta} = G_{0, j^*}^{-1} \mathrm{Syn}[0]`$) or $`\mathrm{Syn}[r] \equiv 0`$ for every $`r \neq r^*`$ (parity candidate $`K + r^*`$, recovering $`\hat{\Delta} = \mathrm{Syn}[r^*]`$). Because $`d_{\min} = R + 1`$, any single-error candidate differs from any true error pattern of weight $`e_{\text{true}}`$ in at most $`e_{\text{true}} + 1`$ coordinates, so Theorem 5.1 guarantees zero silent miscorrection and clean fallback to the general projection and key-equation cascade for every multi-error pattern with $`2 \le e_{\text{true}} \le R - 1`$ (in particular every in-radius pattern $`2 e_{\text{true}} \le R`$), as well as for any non-Cauchy matrix whose candidate column fails full-$`R`$-row consistency; conversely, as for any bounded-distance decoder, out-of-radius patterns with $`e_{\text{true}} \ge R`$ can collide with a weight-1 syndrome.* ■
+
 **Tier 1 (Closed-Form <i>e</i> ≤ 2, <i>R</i>′ ≥ 2):**
 - *<i>e</i> = 1:* $`\tilde{S}_0 \neq 0, \tilde{S}_{1 \dots R'-1} = 0 \implies \Lambda(X) = X`$; or $`\tilde{S}_0, \tilde{S}_1 \neq 0`$ with $`\tilde{S}_t = (\tilde{S}_1 / \tilde{S}_0) \tilde{S}_{t-1}`$ for all <i>t</i> ∈ [2, <i>R</i>′) ⇒ $`\Lambda(X) = X \oplus (\tilde{S}_1 / \tilde{S}_0)`$.
 - *<i>e</i> = 2 (<i>R</i>′ ≥ 4):* Single unified Hankel determinant $`\Delta_2 := \tilde{S}_0 \tilde{S}_2 \oplus \tilde{S}_1^2 \neq 0`$ yields $`\Lambda(X) = X^2 \oplus \Lambda_1 X \oplus \Lambda_2`$ with:
@@ -971,7 +1142,7 @@ Whenever the zero point <i>i</i><sub>0</sub> lies in <i>E</i>, the <i>t</i> = 0 
 verified in Θ(<i>R</i>′) across all <i>t</i> ∈ [2, <i>R</i>′)—uniformly covering both a zero-point error (where Λ<sub>2</sub> = 0) and identical-value cancellation $`\tilde{S}_0 = 0`$ (where $`\Delta_2 = \tilde{S}_1^2 \neq 0`$).
 
 **Tier 1.5 (Incremental Adaptive Prefix Berlekamp–Massey + Zero-Padded Overlap-Save Tail Verification):** Runs resumable scalar Berlekamp–Massey ([Berlekamp, 1968](#ref-berlekamp1968); [Massey, 1969](#ref-massey1969)) at geometrically growing prefix checkpoints <i>P</i> &lt; <i>R</i>′. Whenever 0 &lt; 2 <i>L</i> &lt; <i>P</i> and <i>L</i> ≤ ⌊<i>R</i>′/2⌋, verifying $`[z^t]\big(\sigma(z)\tilde{S}(z)\big) \equiv 0`$ on the tail [<i>P</i>, <i>R</i>′) certifies exactness by Massey's LFSR uniqueness theorem in <i>O</i>(deg(<i>σ</i>)(<i>R</i>′ − <i>P</i>)) scalar ops or <i>O</i>(<i>R</i>′ log <i>L</i>) field multiplies (+ <i>O</i>(<i>R</i>′ log <i>L</i> log log <i>L</i>) XORs) via **zero-padded overlap-save additive Cantor FFT**.
-- *Why strict zero-padding is required for additive Cantor FFT:* Unlike cyclic multiplicative FFTs (modulo <i>X</i><sup><i>M</i></sup> − 1, where wraparound stays inside [0, lag)), an additive Cantor FFT of length <i>M</i> multiplies modulo $`s_k(X) = X^M \oplus \bigoplus \theta_{k, j} X^{2^j}`$, whose intermediate powers <i>X</i><sup>2<sup><i>j</i></sup></sup> can fold wraparound terms into [lag, `seg_cap`) whenever deg(seg) + deg(<i>σ</i>) ≥ <i>M</i>. Enforcing `seg_cap` = <i>M</i> − deg(<i>σ</i>) guarantees deg(seg) + deg(<i>σ</i>) ≤ <i>M</i> − 1 (zero modular wraparound).
+- *Why strict zero-padding is required for additive Cantor FFT:* Unlike cyclic multiplicative FFTs (modulo <i>X</i><sup><i>M</i></sup> − 1, where wraparound stays inside [0, lag)), an additive Cantor FFT of length <i>M</i> multiplies modulo $`s_k(X) = X^M \oplus \bigoplus \theta_{k, j} X^{2^j}`$, whose intermediate powers <i>X</i><sup>2<sup><i>j</i></sup></sup> can fold wraparound terms into [lag, <i>L</i><sub>seg</sub>) whenever deg(seg) + deg(<i>σ</i>) ≥ <i>M</i>. Enforcing <i>L</i><sub>seg</sub> = <i>M</i> − deg(<i>σ</i>) guarantees deg(seg) + deg(<i>σ</i>) ≤ <i>M</i> − 1 (zero modular wraparound).
 
 **Tier 1.75 (Adaptive Prefix Half-GCD) & Tier 2 (Iterative Half-GCD):** For medium-to-large error counts, Cheetah probes geometrically growing prefixes <i>P</i> ≤ ⌊<i>R</i>′/3⌋ with Half-GCD + tail check (completing in <i>O</i>(<i>e</i> log<sup>2</sup> <i>e</i> + <i>R</i>′ log <i>e</i>) when <i>e</i> ≪ <i>R</i>′/2), escalating to full iterative Half-GCD ([von zur Gathen & Gerhard, 2013](#ref-vzgg2013), Alg. 11.4) in **<i>O</i>(<i>R</i>′ log<sup>2</sup> <i>R</i>′) field multiplies + <i>O</i>(<i>R</i>′ log<sup>2</sup> <i>R</i>′ log log <i>R</i>′) XORs**. Fast polynomial division uses **characteristic-2 Frobenius Newton-reciprocal doubling**:
 
@@ -998,12 +1169,59 @@ t_1^2 + t_1 = \tau_1, \qquad t_0^2 + t_0 = \tau_0 \oplus \alpha_k t_1^2 \quad \b
 
 Here $`\mathrm{Tr}_{\mathbb{F}_{2^{2k}}/\mathbb{F}_2}(\tau) = \mathrm{Tr}_{\mathbb{F}_{2^k}/\mathbb{F}_2}(\tau_1) = 0`$ is the exact solvability condition for the **first** equation (<i>t</i><sub>1</sub><sup>2</sup> + <i>t</i><sub>1</sub> = <i>τ</i><sub>1</sub>); once <i>t</i><sub>1</sub> exists, replacing <i>t</i><sub>1</sub> with <i>t</i><sub>1</sub> ⊕ 1 adds <i>α</i><sub><i>k</i></sub> to <i>τ</i><sub>0</sub> ⊕ <i>α</i><sub><i>k</i></sub> <i>t</i><sub>1</sub><sup>2</sup>, flipping its trace by Tr(<i>α</i><sub><i>k</i></sub>) = 1 from `1` to `0` so the **second** equation is always solvable.
 
-**3. <i>L</i> ≥ 3:**
-- *Small domain:* Direct Horner Chien search across surviving evaluation points.
-- *Small/medium <i>L</i> on large domains — Deterministic Trace-Splitting Cantor–Zassenhaus ([Cantor & Zassenhaus, 1981](#ref-cz1981)):* Because squaring a degree-<i>ℓ</i> polynomial in characteristic 2 takes <i>O</i>(<i>ℓ</i>) operations before modular reduction, testing that Λ splits into distinct linear factors over GF(2<sup><i>b</i></sup>) (i.e., Λ(<i>X</i>) ∣ (<i>X</i><sup>2<sup><i>b</i></sup></sup> + <i>X</i>)) and forming trace polynomials Tr(<i>c X</i>) mod <i>f</i>(<i>X</i>) execute via <i>b</i> modular squarings. After deterministic pseudo-random trials, a **provably terminating basis escape** sweeps <i>c</i> = 2<sup>0</sup>, 2<sup>1</sup>, …, 2<sup><i>b</i>−1</sup>: because the binary trace pairing $`(c, \delta) \mapsto \mathrm{Tr}_{\mathbb{F}_{2^b}/\mathbb{F}_2}(c \delta)`$ is non-degenerate, for any two distinct roots <i>r</i><sub>1</sub> ≠ <i>r</i><sub>2</sub> at least one basis vector <i>c</i> = 2<sup><i>k</i></sup> satisfies Tr(<i>c r</i><sub>1</sub>) ≠ Tr(<i>c r</i><sub>2</sub>), guaranteeing a non-trivial split in ≤ <i>b</i> trials.
-- *Large <i>L</i>:* Parallel input-pruned LCH-FFT evaluating Λ(<i>X</i>) across size-nextpow2(<i>L</i> + 1) cosets of the parent domain in <i>O</i>(<i>N</i><sub>par</sub> log <i>L</i>) field multiplications (+ <i>O</i>(<i>L</i> log <i>L</i> log log <i>L</i>) basis-conversion XORs).
+**3. <i>L</i> = 3 (Closed-Form Characteristic-2 Cubic, Zero *Casus Irreducibilis*):** Solving $`X^3 + a X^2 + b X + c = 0`$ for three distinct roots in $`\mathbb{F}_{2^n}`$ ($`n \in \{8, 16, 32\}`$):
+- *Primitive cube root of unity and exact checked cube root:* Because $`n`$ is even, $`3 \mid (2^n - 1)`$, so $`\mathbb{F}_4 = \{0, 1, \zeta, \zeta^2\} \subseteq \mathbb{F}_{2^8} \subseteq \mathbb{F}_{2^n}`$ with $`\zeta = \mathtt{0xBC}`$ ($`\zeta^2 = \mathtt{0xBD} = \zeta \oplus 1`$, $`\zeta^3 = 1`$), which acts componentwise on base $`\mathbb{F}_{2^8}`$ coordinates regardless of the tower parameters $`(\alpha, \beta)`$. Moreover, the cube-subgroup order $`m_n := (2^n - 1)/3`$ satisfies $`m_n \equiv n / 2 \pmod 3`$, so $`\gcd(3, m_n) = 1`$ for every $`n \in \{8, 16, 32\}`$. Letting $`e_3 := 3^{-1} \bmod m_n`$ ($`e_3 = 57`$ for $`n = 8`$, $`7{,}282`$ for $`n = 16`$, and $`954{,}437{,}177 = \mathtt{0x38E38E39}`$ for $`n = 32`$), every nonzero cube $`U = w^3 \in (\mathbb{F}_{2^n}^*)^3`$ satisfies $`(U^{e_3})^3 = U`$; conversely, checking $`u^3 \stackrel{?}{=} U`$ on $`u := U^{e_3}`$ (evaluated via a 256-byte LUT in $`\mathbb{F}_{2^8}`$, a 4-multiply addition chain in $`\mathbb{F}_{2^{16}}`$, and a 6-multiply addition chain in $`\mathbb{F}_{2^{32}}`$) deterministically accepts if and only if $`U`$ is a cube.
+- *Reduction and 3-point DFT:* If $`c = 0`$, require $`b \neq 0`$ and solve $`X^2 + a X + b = 0`$ for two distinct nonzero roots alongside $`0`$. Otherwise depress via $`X = Y \oplus a`$:
 
-**4. Strict Validation:** Every extracted root must map to a distinct surviving user index in $`[0, N) \setminus \mathcal{I}_{\text{er}}`$; otherwise the stripe is rejected as uncorrectable with zero mutation.
+```math
+Y^3 + p Y + q = 0, \qquad p := a^2 \oplus b, \qquad q := a b \oplus c.
+```
+
+  If $`q = 0`$, then $`Y(Y^2 + p) = Y(Y + \sqrt{p})^2`$ has a repeated root in characteristic 2 and is rejected. If $`p = 0`$, extract a checked cube root $`u^3 = q`$ ($`u \neq 0`$) and return $`\{a \oplus u,\; a \oplus \zeta u,\; a \oplus \zeta^2 u\}`$. When $`p \neq 0`$ and $`q \neq 0`$, substituting $`Y = u \oplus v`$ with $`u v = p`$ gives $`u^3 \oplus v^3 = q`$ and $`u^3 v^3 = p^3`$, so $`U_1 = u^3`$ and $`U_2 = v^3`$ solve the quadratic resolvent
+
+```math
+U^2 + q U + p^3 = 0.
+```
+
+  Extracting a checked cube root $`u^3 = U_1`$ ($`u \neq 0`$) and setting $`v := p / u`$ recovers all three roots via the 3-point DFT $`x_j = a \oplus \zeta^j u \oplus \zeta^{-j} v`$ ($`j \in \{0, 1, 2\}`$, using $`\zeta^2 w = \zeta w \oplus w`$).
+- *Why zero casus irreducibilis occurs:* Whenever $`Y^3 + p Y + q`$ splits into three distinct roots $`y_0, y_1, y_2 \in \mathbb{F}_{2^n}`$ (satisfying $`y_0 \oplus y_1 \oplus y_2 = 0`$), the Lagrange resolvents $`u := y_0 \oplus \zeta^2 y_1 \oplus \zeta y_2`$ and $`v := y_0 \oplus \zeta y_1 \oplus \zeta^2 y_2`$ already lie in $`\mathbb{F}_{2^n}`$ because $`\zeta \in \mathbb{F}_{2^n}`$, and directly satisfy $`u v = p`$, $`u^3 \oplus v^3 = q`$, and $`y_j = \zeta^j u \oplus \zeta^{-j} v`$. Hence both $`U_1 = u^3 \in \mathbb{F}_{2^n}`$ and its cube root $`u \in \mathbb{F}_{2^n}`$ always exist inside the base field without extension.
+
+**4. <i>L</i> = 4 (Closed-Form Characteristic-2 Ferrari Quartic):** Solving $`f(X) = X^4 + a X^3 + b X^2 + c X + d = 0`$ for four distinct roots in $`\mathbb{F}_{2^n}`$:
+- *Recursive 1-multiply tower square root:* In any quadratic Artin–Schreier step $`\mathbb{F}_{2^{2k}} = \mathbb{F}_{2^k}[w] / (w^2 + w + \alpha_k)`$, squaring $`x = x_0 + x_1 w`$ gives $`y_0 + y_1 w = (x_0^2 \oplus \alpha_k x_1^2) + x_1^2 w`$, so inverting Frobenius costs exactly one half-width multiplication plus two half-width square roots for arbitrary valid $`\alpha_k`$:
+
+```math
+x_1 = \sqrt{y_1}, \qquad x_0 = \sqrt{y_0 \oplus \alpha_k y_1}.
+```
+
+- *Derivative-root reciprocal depression and Ferrari resolvent:* If $`d = 0`$, require $`c \neq 0`$ and reduce to $`L = 3`$ on $`X^3 + a X^2 + b X + c = 0`$ (rejecting $`0`$ or repeated roots). Otherwise, when $`a \neq 0`$, because $`4 = 0`$ in characteristic 2, a pure translation cannot cancel the cubic term; instead, find the unique root $`h`$ of $`f'(h) = a h^2 \oplus c = 0`$ via $`h_2 := c / a`$, $`h := \sqrt{h_2}`$, giving $`f(h) = h_2^2 \oplus b h_2 \oplus d`$ (since $`a h^3 = c h`$; reject if $`f(h) = 0`$, where $`h`$ is a repeated root). Substituting $`X = h \oplus Z^{-1}`$ eliminates the cubic term identically, yielding the depressed monic quartic
+
+```math
+Z^4 + p Z^2 + q Z + r = 0, \qquad (p, q, r) := \begin{cases} \left(\dfrac{b \oplus a h}{f(h)},\; \dfrac{a}{f(h)},\; \dfrac{1}{f(h)}\right) & (a \neq 0), \\ (b, c, d) & (a = 0). \end{cases}
+```
+
+  If $`q = 0`$, then $`Z^4 + p Z^2 + r = (Z^2 + \sqrt{p}\, Z + \sqrt{r})^2`$ is a perfect square and is rejected. Otherwise factor $`Z^4 + p Z^2 + q Z + r = (Z^2 + \delta Z + w_0)(Z^2 + \delta Z + w_1)`$: matching coefficients gives the depressed cubic resolvent $`\delta^3 \oplus p \delta \oplus q = 0`$ (which always splits into the three nonzero distinct pairing sums $`z_0 \oplus z_1`$, $`z_0 \oplus z_2`$, $`z_0 \oplus z_3`$ whenever $`Z^4 + p Z^2 + q Z + r`$ splits into four distinct roots in $`\mathbb{F}_{2^n}`$), followed by the three quadratics
+
+```math
+W^2 + \frac{q}{\delta} W + r = 0, \qquad Z^2 + \delta Z + w_0 = 0, \qquad Z^2 + \delta Z + w_1 = 0.
+```
+
+  When $`a \neq 0`$, all four roots $`x_i = h \oplus z_i^{-1}`$ ($`z_i \neq 0`$) are recovered with a single 4-element Montgomery batch inversion ([Montgomery, 1987](#ref-montgomery1987): 1 field inversion and 9 multiplications).
+
+**5. <i>L</i> ≥ 5:**
+- *Small domain ($`N \le 256`$):* Direct Horner Chien search across surviving evaluation points.
+- *Medium <i>L</i> on large domains ($`N > 256`$) — Deterministic Coordinate-Bit Subspace-GCD and $`\mathbb{F}_{2^{32}} / \mathbb{F}_{2^{16}}`$ Subfield-GCD:*
+  - **Coordinate-Bit Subspace-GCD:** Let $`V_m = \mathrm{span}_{\mathbb{F}_2}(\beta_0, \dots, \beta_{m-1})`$ be the $`m`$-dimensional coordinate domain ($`m = \log_2 N_{\mathrm{par}} \le 24`$ on canonical $`\gamma = 0`$ Cantor LCH domains, or $`m = \lceil \log_2 N \rceil \le 16`$ on binary-basis Direct $`\mathbb{F}_{2^{16}}`$ domains) with coordinate map $`\psi(c) := \bigoplus_{r=0}^{m-1} c_r \beta_r`$ ($`\psi(c) = \omega_c`$ on Cantor domains), and let $`s_0(X) = X`$, $`s_{j+1}(X) = s_j(X)^2 \oplus c_j s_j(X)`$ be its monic additive vanishing-polynomial ladder ($`c_j = 1`$ for Cantor bases; $`c_j = s_j(\beta_j)`$ for binary bases). Computing the reduced ladder $`\rho_j(X) := s_j(X) \bmod \tilde{\Lambda}(X)`$ for $`j = 0, \dots, m`$ immediately tests square-free splitting inside $`V_m`$ ($`\rho_m \equiv 0`$). For any monic factor $`P(X)`$ ($`\deg P \ge 5`$) whose roots share high coordinate bits $`\pi`$ above bit $`j`$, $`\mathbb{F}_2`$-linearity of $`s_j`$ with $`\ker s_j = V_j`$ and $`s_j(\beta_j) = c_j \neq 0`$ implies $`s_j(x) \oplus s_j(\psi(\pi)) = b_j c_j \in \{0, c_j\}`$ where $`b_j \in \{0, 1\}`$ is bit $`j`$ of root $`x`$'s coordinate. Forming $`b(X) := (\rho_j(X) \oplus s_j(\psi(\pi))) \bmod P(X)`$ therefore bisects bit $`j`$ deterministically from $`j = m - 1`$ down to $`0`$: $`b \equiv 0`$ ($`b \equiv c_j`$) sends all roots to bit $`0`$ (bit $`1`$) in $`O(1)`$ time, and otherwise $`A_0 = \gcd(P, b)`$ and $`A_1 = P / A_0`$ split the factor exactly. Any sub-interval disjoint from valid wire coordinates is pruned immediately, every child with $`\deg \le 4`$ terminates via the closed-form degree-1..4 solvers above, and pushing the larger child while descending into the smaller bounds iterative stack depth strictly to $`\lfloor \log_2(L / 5) \rfloor`$ (at most 4 frames for $`L \le 128`$).
+  - **$`\mathbb{F}_{2^{32}} / \mathbb{F}_{2^{16}}`$ Subfield-GCD:** Over $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v] / (v^2 + v + \beta)`$, decompose monic $`\tilde{\Lambda}(X) = P_0(X) + v P_1(X)`$ with $`P_0, P_1 \in \mathbb{F}_{2^{16}}[X]`$ (if $`m \le 16`$ and $`P_1 \not\equiv 0`$, reject immediately since every valid coordinate lies in $`\mathbb{F}_{2^{16}}`$). Computing $`G_{16}(X) := \gcd_{\mathbb{F}_{2^{16}}}(P_0, P_1)`$ and exact $`\mathbb{F}_{2^{16}}`$ divisions $`Q_{\mathrm{ext}}(X) := (P_0 / G_{16}) + v (P_1 / G_{16})`$ (using zero $`\mathbb{F}_{2^{32}}`$ multiplications) extracts the maximal $`\mathbb{F}_{2^{16}}[X]`$-rational factor $`G_{16}`$. Under the 24-dimensional coordinate map $`\omega_c = \mathrm{cb}_8(c_0) + \mathrm{cb}_8(c_1) u + \mathrm{cb}_8(c_2) v`$ ($`c = c_0 + 2^8 c_1 + 2^{16} c_2 \in [0, 2^{24})`$), the relative Frobenius automorphism $`\mathrm{Frob}_{16}(x) = x^{2^{16}}`$ fixes $`\mathbb{F}_{2^{16}}`$ and maps $`v \mapsto v \oplus 1`$, so by $`\mathbb{F}_2`$-linearity of $`\mathrm{cb}_8`$ it pairs every coordinate $`c`$ with its exact Frobenius conjugate
+
+```math
+\mathrm{Frob}_{16}(\omega_c) = \omega_{c'}, \qquad c' = c \oplus \big(\lfloor c / 2^{16} \rfloor \bmod 2^8\big) \qquad (0 \le c \lt 2^{24}).
+```
+
+  Consequently, $`G_{16}`$ is the exact product of all interior roots ($`c \lt 2^{16}`$, fixed by $`\mathrm{Frob}_{16}`$) together with any exterior Frobenius-conjugate pairs $`\{\omega_c, \omega_{c'}\}`$ ($`c \ge 2^{16}`$, whose quadratic factors $`(X \oplus \omega_c)(X \oplus \omega_{c'})`$ lie in $`\mathbb{F}_{2^{16}}[X]`$). For $`\deg G_{16} \ge 5`$ and $`m > 16`$, taking $`G_{\mathrm{int}} := \gcd(G_{16}, s_{16}(X) \bmod G_{16})`$ separates all interior roots (solved purely in $`\mathbb{F}_{2^{16}}`$) from the conjugate-pair quotient $`G_{\mathrm{conj}} := G_{16} / G_{\mathrm{int}}`$ (solved over $`\mathbb{F}_{2^{32}}`$ alongside $`Q_{\mathrm{ext}}`$; for $`\deg G_{16} \le 4`$, trying the closed-form $`\mathbb{F}_{2^{16}}`$ solver first handles pure-interior factors directly and lifts to $`\mathbb{F}_{2^{32}}`$ if an exterior conjugate pair is present).
+  - *Fallback — Deterministic Trace-Splitting Cantor–Zassenhaus ([Cantor & Zassenhaus, 1981](#ref-cz1981)):* Retained for non-standard evaluation bases or tight workspace conditions. Because squaring a degree-<i>ℓ</i> polynomial in characteristic 2 takes <i>O</i>(<i>ℓ</i>) operations before modular reduction, testing that Λ splits into distinct linear factors over GF(2<sup><i>b</i></sup>) (i.e., Λ(<i>X</i>) ∣ (<i>X</i><sup>2<sup><i>b</i></sup></sup> + <i>X</i>)) and forming trace polynomials Tr(<i>c X</i>) mod <i>f</i>(<i>X</i>) execute via <i>b</i> modular squarings. After deterministic pseudo-random trials, a **provably terminating basis escape** sweeps <i>c</i> = 2<sup>0</sup>, 2<sup>1</sup>, …, 2<sup><i>b</i>−1</sup>: because the binary trace pairing $`(c, \delta) \mapsto \mathrm{Tr}_{\mathbb{F}_{2^b}/\mathbb{F}_2}(c \delta)`$ is non-degenerate, for any two distinct roots <i>r</i><sub>1</sub> ≠ <i>r</i><sub>2</sub> at least one basis vector <i>c</i> = 2<sup><i>k</i></sup> satisfies Tr(<i>c r</i><sub>1</sub>) ≠ Tr(<i>c r</i><sub>2</sub>), guaranteeing a non-trivial split in ≤ <i>b</i> trials.
+- *Large <i>L</i>:* Parallel input-pruned LCH-FFT evaluating Λ(<i>X</i>) across size-$`2^{\lceil \log_2(L + 1) \rceil}`$ cosets of the parent domain in <i>O</i>(<i>N</i><sub>par</sub> log <i>L</i>) field multiplications (+ <i>O</i>(<i>L</i> log <i>L</i> log log <i>L</i>) basis-conversion XORs), taking over above domain-aware cutoffs ($`L > 64`$ for domains $`\le 65{,}536`$, and $`L > 128`$ for $`\mathbb{F}_{2^{32}}`$ domains $`> 65{,}536`$).
+
+**6. Strict Validation:** Every extracted root must map to a distinct surviving user index in $`[0, N) \setminus \mathcal{I}_{\text{er}}`$; otherwise the stripe is rejected as uncorrectable with zero mutation.
 
 ### 6.4 Three 2-Phase Syndrome-Domain Repair Paths & High-Rate Zero-Tail Degree Theorem
 
@@ -1024,10 +1242,10 @@ z\big[T - (R - u) \dots T - 1\big] \equiv 0 \iff \mathrm{Res}[r] \equiv 0 \quad 
 - *(⇒, consistency implies zero tail):* Suppose $`\mathrm{Syn}|_{\mathcal{V}_P} = G_{\mathcal{V}_P, \mathcal{U}_D} \mathbf{E}_D`$ for some $`\mathbf{E}_D`$ supported on $`\mathcal{U}_D`$, and let <i>P</i><sub>err</sub>(<i>X</i>) be the systematic codeword polynomial encoding ($`\mathbf{E}_D`$, <i>G</i><sub>sys</sub> $`\mathbf{E}_D`$). Because <i>P</i><sub>err</sub>(<i>ω</i><sub><i>c</i></sub>) = 0 on every clean or shortened bulk coordinate while Λ<sub>B</sub>(<i>ω</i><sub><i>c</i></sub>) = 0 on every dirty bulk coordinate, <i>U</i>(<i>X</i>) := <i>s</i><sub><i>n</i></sub>(<i>X</i>) / <i>s</i><sub><i>t</i></sub>(<i>X</i>) (degree <i>N</i><sub>par</sub> − <i>T</i>) divides <i>P</i><sub>err</sub>(<i>X</i>) Λ<sub>B</sub>(<i>X</i>): write <i>P</i><sub>err</sub>(<i>X</i>) Λ<sub>B</sub>(<i>X</i>) = <i>U</i>(<i>X</i>) <i>Q</i>(<i>X</i>). Counting degrees in both layouts—Zero-Spillover (deg <i>P</i><sub>err</sub> &lt; <i>N</i><sub>par</sub> − <i>T</i>, deg Λ<sub>B</sub> = <i>u</i> + <i>T</i> − <i>R</i>) and Spillover (deg <i>P</i><sub>err</sub> &lt; <i>N</i><sub>par</sub> − <i>R</i>, deg Λ<sub>B</sub> = <i>u</i>)—gives deg <i>Q</i> &lt; <i>T</i> − (<i>R</i> − <i>u</i>). On Block 0 (<i>V</i><sub><i>t</i></sub>), <i>U</i>(<i>ω</i><sub><i>i</i></sub>) ≡ 1, so <i>Q</i>(<i>ω</i><sub><i>i</i></sub>) = <i>P</i><sub>err</sub>(<i>ω</i><sub><i>i</i></sub>) Λ<sub>B</sub>(<i>ω</i><sub><i>i</i></sub>) matches Syn[<i>r</i>] · <i>λ</i><sub>par</sub>[<i>r</i>] on $`\mathcal{V}_P`$ and vanishes on $`\mathcal{U}_P \cup [R, T)`$. Hence <i>z</i>(<i>X</i>) ≡ <i>Q</i>(<i>X</i>) and <i>z</i>[<i>T</i> − (<i>R</i> − <i>u</i>) … <i>T</i> − 1] ≡ 0.
 - *(⇐, zero tail implies consistency):* Any polynomial <i>z</i>(<i>X</i>) of degree &lt; <i>T</i> − (<i>R</i> − <i>u</i>) = <i>u</i><sub><i>D</i></sub> + <i>u</i><sub><i>P</i></sub> + (<i>T</i> − <i>R</i>) vanishing at the <i>u</i><sub><i>P</i></sub> + (<i>T</i> − <i>R</i>) distinct points of $`\mathcal{U}_P \cup [R, T)`$ lies in a subspace of exact dimension <i>u</i><sub><i>D</i></sub>. Because <i>λ</i><sub>par</sub>[<i>r</i>] ≠ 0 on every $`r \in \mathcal{V}_P`$, the linear map $`\mathrm{Syn}|_{\mathcal{V}_P} \mapsto z`$ is injective; thus the kernel of the (<i>R</i> − <i>u</i>)-coefficient tail check inside $`\mathbb{F}^{\mathcal{V}_P}`$ has dimension at most <i>u</i><sub><i>D</i></sub>. Because the MDS image $`\mathrm{im}(G_{\mathcal{V}_P, \mathcal{U}_D})`$ lies inside this kernel and has full column rank <i>u</i><sub><i>D</i></sub> ≤ <i>R</i> − <i>u</i><sub><i>P</i></sub>, the two subspaces coincide identically. ■
 
-Verify-Only therefore executes **zero** IFFTs when <i>u</i> = <i>R</i> (empty check tail) and only **one size-<i>T</i> IFFT<sub>0</sub>** per sub-tile when <i>u</i> &lt; <i>R</i> (zero bulk FFT<sub>`blk`</sub> passes), and Commit directly evaluates <i>z</i> on dirty bulk blocks (Theorem 3.2 Step 3) and <i>z</i>′ on dirty Block-0 slots (Theorem 3.2 Step 4)—see [code_details.md §5.4](code_details.md#54-repair-path-selection-sub-tiling--slab-lifecycle) for its `path_b_hr_verify_only_tile` implementation.
+Verify-Only therefore executes **zero** IFFTs when <i>u</i> = <i>R</i> (empty check tail) and only **one size-<i>T</i> IFFT<sub>0</sub>** per sub-tile when <i>u</i> &lt; <i>R</i> (zero bulk FFT<sub>`blk`</sub> passes), and Commit directly evaluates <i>z</i> on dirty bulk blocks (Theorem 3.2 Step 3) and <i>z</i>′ on dirty Block-0 slots (Theorem 3.2 Step 4)—see [code_details.md §5.4](code_details.md#54-repair-path-selection-sub-tiling--slab-lifecycle) for its Path B HighRate implementation.
 
 **Path C — Low-Rate Clean-Block Shortcut & Syndrome-Domain Alg 4 (<i>K</i> &lt; <i>R</i>):**
-- *Clean-Block Shortcut:* If any full bulk parity block `blk*` ≥ 1 contains zero dirty parities, `coeffs` = IFFT<sub>`blk*`</sub>(Syn<sub>`blk*`</sub>) and <i>b</i><sub>0</sub> = FFT<sub>0</sub>(`coeffs`) interpolate the entire error polynomial from that single clean block in <i>O</i>(<i>K</i> log <i>K</i>), before verifying zero error on clean data, degree/shortening bounds, clean Block-0 spillover parities, and the remaining bulk parity blocks (adding <i>O</i>(<i>R</i> log <i>K</i>) forward-transform verification work) prior to Commit.
+- *Clean-Block Shortcut:* If any full bulk parity block `blk*` ≥ 1 contains zero dirty parities, <i>c</i> = IFFT<sub>`blk*`</sub>(Syn<sub>`blk*`</sub>) and <i>b</i><sub>0</sub> = FFT<sub>0</sub>(<i>c</i>) interpolate the entire error polynomial from that single clean block in <i>O</i>(<i>K</i> log <i>K</i>), before verifying zero error on clean data, degree/shortening bounds, clean Block-0 spillover parities, and the remaining bulk parity blocks (adding <i>O</i>(<i>R</i> log <i>K</i>) forward-transform verification work) prior to Commit.
 - *General Alg 4 Fallback:* Accumulates $`g = \mathrm{deriv}\!\big(\mathrm{IFFT}_0(y_0)\big) \;\oplus\; \bigoplus_{\text{blk} \ge 1} s_t(\omega_{\text{blk}\cdot T})^{-1} \, \mathrm{IFFT}_{\text{blk}}(y_{\text{blk}})`$ (formal derivative strictly on Block 0, matching Theorem 3.2), recovers dirty data masks <i>b</i><sub>0</sub>[<i>d</i>] = FFT<sub>0</sub>(<i>g</i>)[<i>d</i>] / Λ′(<i>ω</i><sub><i>d</i></sub>) (and extrapolates Block-0 spillover slots on LowRate Spillover), verifies clean parities against Syn, and emits dirty parity masks Syn ⊕ <i>P</i><sub>err</sub> during Commit.
 
 *(For implementation details—fused zero-buffer verification, Mode 1 vs. Mode 2 bounded-workspace tiling, Region A / Region B 4-overlay memory layout, atomic minimum-lane synchronization, and exact solver/repair thresholds—see [code_details.md §5](code_details.md#5-shard-ec-execution-engine-workspace-overlays--repair-paths) and the [Code-to-Math Map](code_details.md#6-complete-code-to-math--testvector-map).)*
@@ -1064,6 +1282,14 @@ Verify-Only therefore executes **zero** IFFTs when <i>u</i> = <i>R</i> (empty ch
   Shuhong Gao and Todd Mateer, *"Additive Fast Fourier Transforms Over Finite Fields,"* IEEE Transactions on Information Theory, vol. 56, no. 12, pp. 6265–6272, 2010.  
   [DOI: 10.1109/TIT.2010.2079016](https://doi.org/10.1109/TIT.2010.2079016)
 
+- <a id="ref-as1927"></a>**Artin–Schreier Extensions in Characteristic <i>p</i> (1927):**<br>
+  Emil Artin and Otto Schreier, *"Eine Kennzeichnung der reell abgeschlossenen Körper,"* Abhandlungen aus dem Mathematischen Seminar der Universität Hamburg, vol. 5, pp. 225–231, 1927.<br>
+  [DOI: 10.1007/BF02952522](https://doi.org/10.1007/BF02952522)
+
+- <a id="ref-schechter1959"></a>**Closed-Form <i>O</i>(<i>e</i><sup>2</sup>) Cauchy Matrix Inversion (1959):**<br>
+  Samuel Schechter, *"On the Inversion of Certain Matrices,"* Mathematical Tables and Other Aids to Computation (Mathematics of Computation), vol. 13, no. 66, pp. 73–77, 1959.<br>
+  [DOI: 10.1090/S0025-5718-1959-0105798-2](https://doi.org/10.1090/S0025-5718-1959-0105798-2)
+
 - <a id="ref-rs1960"></a>**Original Reed–Solomon Codes:**  
   Irving S. Reed and Gustave Solomon, *"Polynomial Codes over Certain Finite Fields,"* Journal of the Society for Industrial and Applied Mathematics (J. SIAM), vol. 8, no. 2, pp. 300–304, 1960.  
   [DOI: 10.1137/0108018](https://doi.org/10.1137/0108018)
@@ -1085,6 +1311,13 @@ Verify-Only therefore executes **zero** IFFTs when <i>u</i> = <i>R</i> (empty ch
 - <a id="ref-cz1981"></a>**Probabilistic & Trace-Splitting Polynomial Root Finding:**  
   David G. Cantor and Hans Zassenhaus, *"A New Algorithm for Factoring Polynomials over Finite Fields,"* Mathematics of Computation, vol. 36, no. 154, pp. 587–592, 1981.  
   [DOI: 10.1090/S0025-5718-1981-0606517-5](https://doi.org/10.1090/S0025-5718-1981-0606517-5)
+
+- <a id="ref-wb1986"></a>**Welch–Berlekamp Rational Interpolation Decoding (1986):**<br>
+  Lloyd R. Welch and Elwyn R. Berlekamp, *"Error Correction for Algebraic Block Codes,"* U.S. Patent 4,633,470, December 1986.
+
+- <a id="ref-montgomery1987"></a>**Simultaneous Batch Inversion (1987):**<br>
+  Peter L. Montgomery, *"Speeding the Pollard and Elliptic Curve Methods of Factorization,"* Mathematics of Computation, vol. 48, no. 177, pp. 243–264, 1987 (Section 10.3.1).<br>
+  [DOI: 10.1090/S0025-5718-1987-0866113-7](https://doi.org/10.1090/S0025-5718-1987-0866113-7)
 
 - <a id="ref-vzgg2013"></a>**Half-GCD & Fast Polynomial Arithmetic:**  
   Joachim von zur Gathen and Jürgen Gerhard, *Modern Computer Algebra* (3rd ed.), Chapter 11 (Algorithm 11.4, Fast Euclidean Algorithm), Cambridge University Press, 2013.  

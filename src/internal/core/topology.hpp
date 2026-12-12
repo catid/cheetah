@@ -1,10 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -98,12 +100,40 @@ struct HardwareTopology {
     int cpu_to_ccd(int cpu_id) const noexcept;
 };
 
+// Discover UNFILTERED online hardware topology (BUG-04: never intersects with the
+// calling thread's current affinity mask, so immortal caches remain affinity-independent).
+HardwareTopology discover_online_topology();
+// Discover hardware topology filtered by the calling thread's current affinity mask.
 HardwareTopology discover_topology();
 HardwareTopology filter_topology_by_affinity(const HardwareTopology& base);
 std::vector<int> parse_cpu_list(const char* text);
 bool pin_current_thread_to_cpu(int cpu_id) noexcept;
 bool pin_current_thread_to_cpus(const std::vector<int>& cpu_ids) noexcept;
 int current_cpu_id() noexcept;
+
+namespace detail {
+#if defined(__linux__)
+using AffinityQueryFn = int (*)(size_t set_sz, cpu_set_t* set, void* user) noexcept;
+std::optional<std::vector<int>> query_allowed_cpus_with_fn(
+    int max_cpu_hint, AffinityQueryFn fn, void* user);
+#endif
+HardwareTopology make_single_thread_fallback_topology(const CacheSummary* caches = nullptr);
+HardwareTopology filter_topology_with_optional_affinity(
+    const HardwareTopology& base,
+    const std::optional<std::vector<int>>& allowed);
+}  // namespace detail
+
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+struct PoolDiagCounters {
+    uint64_t dispatch_calls = 0u;
+    uint64_t worker_wakeups = 0u;
+    uint64_t futex_wakeups = 0u;
+    uint64_t evictions = 0u;
+    uint64_t ccd0_team_dispatches = 0u;
+};
+PoolDiagCounters get_pool_diag() noexcept;
+void reset_pool_diag() noexcept;
+#endif
 
 // ============================================================================
 // 64-Byte Aligned Buffer Allocator (Linux THP/mmap + Portable POSIX/Win32)
@@ -218,6 +248,7 @@ public:
     uint32_t num_threads() const noexcept { return num_threads_; }
     uint32_t num_active_ccds() const noexcept { return num_active_ccds_; }
     uint32_t ccd0_team_size() const noexcept { return contexts_[0].ccd_team_size; }
+    bool pinning_ok() const noexcept { return pinning_ok_.load(std::memory_order_relaxed); }
     const std::vector<int>& assigned_cpus() const noexcept { return assigned_cpus_; }
     const ThreadContext& thread_context(uint32_t tid) const noexcept { return contexts_[tid]; }
 
@@ -238,19 +269,29 @@ public:
     // CCD-aware true subset dispatch: wakes and joins ONLY `active_t - 1` helper threads
     // ordered by `ccd_local_order_` (slot 0's CCD first, then remaining CCDs contiguously),
     // leaving non-participating workers completely asleep/idle with zero wakeup or join traffic.
+    // Sanitizes barrier pointers on a ThreadContext copy so callers NEVER receive an unusable
+    // barrier: `global_barrier` is nulled whenever `nt < num_threads_`, and `ccd_barrier` is
+    // nulled whenever `nt` does not cover the full CCD team of `ctx.ccd_index`.
     template <typename Fn>
     void dispatch_subset(uint32_t active_t, Fn&& fn) {
         const uint32_t nt = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, num_threads_);
         if (nt <= 1u) {
-            fn(uint32_t{0}, uint32_t{1}, contexts_[0]);
+            ThreadContext local_ctx = sanitize_subset_context(contexts_[0], nt);
+            fn(uint32_t{0}, uint32_t{1}, local_ctx);
             return;
         }
         using FnObj = std::remove_reference_t<Fn>;
-        auto trampoline = [](void* raw_fn, uint32_t rank, uint32_t count, const ThreadContext& ctx) {
-            (*static_cast<FnObj*>(raw_fn))(rank, count, ctx);
+        struct Adapter {
+            const PinnedThreadPool* pool;
+            uint32_t active_nt;
+            FnObj* fn_ptr;
+        } adapter{this, nt, std::addressof(fn)};
+        auto trampoline = [](void* raw, uint32_t rank, uint32_t count, const ThreadContext& ctx) {
+            auto* ad = static_cast<Adapter*>(raw);
+            ThreadContext local_ctx = ad->pool->sanitize_subset_context(ctx, ad->active_nt);
+            (*ad->fn_ptr)(rank, count, local_ctx);
         };
-        dispatch_subset_erased(nt, trampoline,
-                               const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
+        dispatch_subset_erased(nt, trampoline, static_cast<void*>(&adapter));
     }
 
     template <typename Fn>
@@ -278,24 +319,62 @@ public:
         });
     }
 
+    // Wake ONLY slot 0's CCD team (matching contexts_[0].ccd_index, NEVER hardcoded 0u)
+    // so cooperative single-CCD transforms never wake remote CCDs and never deadlock on
+    // ccd_barrier when an unpinned caller starts on hardware CCD c != 0 (POLISH-02).
+    // `ctx.global_barrier` is nulled whenever `team < num_threads_`; `ctx.ccd_barrier` is
+    // nulled when `team <= 1u || num_threads_ <= 1u` and valid for complete multi-thread teams.
+    template <typename Fn>
+    void dispatch_ccd0_team(Fn&& fn) {
+        const uint32_t team = ccd0_team_size();
+        if (team <= 1u || num_threads_ <= 1u) {
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+            record_ccd0_team_dispatch();
+#endif
+            ThreadContext local_ctx = contexts_[0];
+            local_ctx.ccd_barrier = nullptr;
+            local_ctx.global_barrier = nullptr;
+            fn(local_ctx);
+            return;
+        }
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+        record_ccd0_team_dispatch();
+#endif
+        dispatch_subset(team, [&fn](uint32_t, uint32_t, const ThreadContext& ctx) {
+            fn(ctx);
+        });
+    }
+
     template <typename Fn>
     void dispatch_shard_chunk_parallel(size_t total_chunks, Fn&& fn) {
         if (total_chunks == 0) {
             return;
         }
-        if (num_threads_ <= 1u) {
-            fn(contexts_[0], size_t{0}, total_chunks);
+        const uint32_t nt = static_cast<uint32_t>(
+            std::min<size_t>(static_cast<size_t>(num_threads_), total_chunks));
+        if (nt <= 1u) {
+            ThreadContext local_ctx = contexts_[0];
+            local_ctx.global_tid = 0u;
+            local_ctx.num_threads = 1u;
+            local_ctx.ccd_barrier = nullptr;
+            local_ctx.global_barrier = nullptr;
+            fn(local_ctx, size_t{0}, total_chunks);
             return;
         }
-        dispatch_all([total_chunks, &fn](const ThreadContext& ctx) {
-            const size_t t = ctx.num_threads;
-            const size_t id = ctx.global_tid;
+        dispatch_subset(nt, [total_chunks, &fn](uint32_t rank, uint32_t count, const ThreadContext& ctx) {
+            const size_t t = static_cast<size_t>(count);
+            const size_t id = static_cast<size_t>(rank);
             const size_t base = total_chunks / t;
             const size_t rem = total_chunks % t;
             const size_t begin = id * base + (id < rem ? id : rem);
             const size_t end = begin + base + (id < rem ? 1u : 0u);
             if (begin < end) {
-                fn(ctx, begin, end);
+                ThreadContext local_ctx = ctx;
+                local_ctx.global_tid = rank;
+                local_ctx.num_threads = count;
+                local_ctx.ccd_barrier = nullptr;
+                local_ctx.global_barrier = nullptr;
+                fn(local_ctx, begin, end);
             }
         });
     }
@@ -316,6 +395,17 @@ public:
             fn(local_ctx, size_t{0}, total_chunks);
             return;
         }
+        if (total_chunks < static_cast<size_t>(num_active_ccds_)) {
+            const uint32_t active_ccds = static_cast<uint32_t>(total_chunks);
+            const uint32_t active_t = ccd_local_prefix_threads_[active_ccds];
+            dispatch_subset(active_t, [this, &fn](uint32_t, uint32_t, const ThreadContext& ctx) {
+                const size_t ccd_rank = static_cast<size_t>(ccd_local_ccd_rank_[ctx.ccd_index]);
+                ThreadContext local_ctx = ctx;
+                local_ctx.global_barrier = nullptr;
+                fn(local_ctx, ccd_rank, ccd_rank + size_t{1u});
+            });
+            return;
+        }
         dispatch_all([this, total_chunks, &fn](const ThreadContext& ctx) {
             const uint32_t total_t = num_threads_;
             const uint32_t prefix_t = ccd_thread_prefix_[ctx.ccd_index];
@@ -333,6 +423,18 @@ public:
 private:
     using ErasedSubsetTaskFn = void (*)(void*, uint32_t, uint32_t, const ThreadContext&);
 
+    ThreadContext sanitize_subset_context(const ThreadContext& ctx, uint32_t active_nt) const noexcept {
+        ThreadContext out = ctx;
+        if (active_nt < num_threads_) {
+            out.global_barrier = nullptr;
+            const uint32_t rank = ccd_local_ccd_rank_[ctx.ccd_index];
+            if (active_nt < ccd_local_prefix_threads_[rank + 1u]) {
+                out.ccd_barrier = nullptr;
+            }
+        }
+        return out;
+    }
+
     void init_pool(const std::vector<int>& cpus,
                    const HardwareTopology& topo,
                    bool pin_caller_thread);
@@ -340,13 +442,23 @@ private:
     void abort_barriers() noexcept;
     void reset_barriers() noexcept;
     void dispatch_subset_erased(uint32_t active_t, ErasedSubsetTaskFn fn, void* user_data);
-    void worker_loop(uint32_t tid, bool allow_evict, const std::vector<int>& ccd_mask);
+    void worker_loop(uint32_t tid,
+                     bool pin_caller_thread,
+                     int initial_caller_cpu,
+                     std::atomic<uint32_t>& ready,
+                     const std::vector<int>& ccd_mask);
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+    static void record_ccd0_team_dispatch() noexcept;
+#endif
 
     uint32_t num_threads_ = 1;
     uint32_t num_active_ccds_ = 1;
+    std::atomic<bool> pinning_ok_{false};
     std::vector<int> assigned_cpus_;
     std::vector<uint32_t> ccd_thread_prefix_;
     std::vector<uint32_t> ccd_local_order_;
+    std::vector<uint32_t> ccd_local_ccd_rank_;
+    std::vector<uint32_t> ccd_local_prefix_threads_;
     std::vector<std::unique_ptr<SpinBarrier>> ccd_barriers_;
     std::unique_ptr<SpinBarrier> global_barrier_;
     std::vector<ThreadContext> contexts_;
@@ -369,6 +481,7 @@ private:
         std::atomic<uint32_t> caller_waiting{0};
         std::atomic<int> evict_cpu{-1};
         std::atomic<int> last_cpu{-1};
+        std::atomic<uint8_t> pinning_ok{0};
         uint32_t target_epoch = 0;            // Dispatcher-private monotonic per-worker epoch (mod 2^32)
         uint32_t task_rank = 0;               // Synchronized via wake_epoch -> done_epoch
         uint32_t task_count = 1;              // Synchronized via wake_epoch -> done_epoch

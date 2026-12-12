@@ -2505,8 +2505,9 @@ void sub_r4_cantor_inv_from_ptrs_gfni(uint8_t* __restrict dst_base,
                                       uint8_t m01,
                                       uint8_t m23,
                                       size_t bytes) noexcept {
+    if (bytes == 0u) return;
     if (present_mask == 0u) {
-        std::memset(dst_base, 0, 4u * dst_stride);
+        for (uint32_t r = 0u; r < 4u; ++r) std::memset(dst_base + r * dst_stride, 0, bytes);
         return;
     }
     if ((present_mask & 0x0Fu) == 0x0Fu) {
@@ -3415,8 +3416,9 @@ void sub_r8_fwd_to_ptrs_gfni(const uint8_t* src_base, size_t src_stride, uint8_t
 
 void sub_r8_inv_from_ptrs_gfni(uint8_t* dst_base, size_t dst_stride, const uint8_t* const* src8,
                                uint8_t present_mask, const uint8_t* tw7, size_t bytes) noexcept {
+    if (bytes == 0u) return;
     if (present_mask == 0u) {
-        std::memset(dst_base, 0, 8u * dst_stride);
+        for (uint32_t r = 0u; r < 8u; ++r) std::memset(dst_base + r * dst_stride, 0, bytes);
         return;
     }
     if (present_mask == 0xFFu) {
@@ -4321,6 +4323,77 @@ void tower_r2_fwd_lo_only_gfni(uint8_t* x, const uint8_t* y,
         sub_r2_fwd_lo_only_512(x, y, tw.k0, bytes);
     } else {
         tower_scale_xor_mem_gfni(x, y, tw, bytes);
+    }
+}
+
+static CHEETAH_NOINLINE void sub_r2_inv_lo_only_512(uint8_t* __restrict x,
+                                                    const uint8_t* __restrict y,
+                                                    uint8_t w8,
+                                                    size_t bytes) noexcept {
+    const __m512i vw = bcast_u8_512(w8);
+    size_t pos = 0u;
+    for (; pos + 256u <= bytes; pos += 256u) {
+        const __m512i x0 = loadu512(x + pos);
+        const __m512i x1 = loadu512(x + pos + 64u);
+        const __m512i x2 = loadu512(x + pos + 128u);
+        const __m512i x3 = loadu512(x + pos + 192u);
+        const __m512i d0 = _mm512_xor_si512(x0, loadu512(y + pos));
+        const __m512i d1 = _mm512_xor_si512(x1, loadu512(y + pos + 64u));
+        const __m512i d2 = _mm512_xor_si512(x2, loadu512(y + pos + 128u));
+        const __m512i d3 = _mm512_xor_si512(x3, loadu512(y + pos + 192u));
+        storeu512(x + pos, _mm512_xor_si512(x0, _mm512_gf2p8mul_epi8(d0, vw)));
+        storeu512(x + pos + 64u, _mm512_xor_si512(x1, _mm512_gf2p8mul_epi8(d1, vw)));
+        storeu512(x + pos + 128u, _mm512_xor_si512(x2, _mm512_gf2p8mul_epi8(d2, vw)));
+        storeu512(x + pos + 192u, _mm512_xor_si512(x3, _mm512_gf2p8mul_epi8(d3, vw)));
+    }
+    for (; pos + 64u <= bytes; pos += 64u) {
+        const __m512i x0 = loadu512(x + pos);
+        const __m512i d0 = _mm512_xor_si512(x0, loadu512(y + pos));
+        storeu512(x + pos, _mm512_xor_si512(x0, _mm512_gf2p8mul_epi8(d0, vw)));
+    }
+}
+
+static CHEETAH_NOINLINE void tower_r2_inv_lo_only_general_512(uint8_t* __restrict x,
+                                                              const uint8_t* __restrict y,
+                                                              TowerTwiddle tw,
+                                                              size_t bytes) noexcept {
+    const __m512i vk0 = bcast_u8_512(tw.k0);
+    const __m512i vk1 = bcast_u8_512(tw.k1);
+    const __m512i vk2 = bcast_u8_512(tw.k2);
+    size_t pos = 0u;
+    for (; pos + 128u <= bytes; pos += 128u) {
+        const PlanarVec64 vx = load_planar_128B(x + pos);
+        const PlanarVec64 vy = load_planar_128B(y + pos);
+        const PlanarVec64 vd{_mm512_xor_si512(vx.lo, vy.lo), _mm512_xor_si512(vx.hi, vy.hi)};
+        const PlanarVec64 p = tower_mul_twiddle_512<TwiddleKind::General>(vd, vk0, vk1, vk2);
+        store_planar_128B(x + pos,
+                          PlanarVec64{_mm512_xor_si512(vx.lo, p.lo), _mm512_xor_si512(vx.hi, p.hi)});
+    }
+    if (pos + 64u <= bytes) {
+        const PlanarVec32 vx{loadu256(x + pos), loadu256(x + pos + 32u)};
+        const PlanarVec32 vd{_mm256_xor_si256(vx.lo, loadu256(y + pos)),
+                             _mm256_xor_si256(vx.hi, loadu256(y + pos + 32u))};
+        const PlanarVec32 p = tower_mul_twiddle_vec<TwiddleKind::General>(
+            vd, _mm512_castsi512_si256(vk0), _mm512_castsi512_si256(vk1),
+            _mm512_castsi512_si256(vk2));
+        storeu256(x + pos, _mm256_xor_si256(vx.lo, p.lo));
+        storeu256(x + pos + 32u, _mm256_xor_si256(vx.hi, p.hi));
+    }
+}
+
+void tower_r2_inv_lo_only_gfni(uint8_t* __restrict x,
+                               const uint8_t* __restrict y,
+                               const TowerTwiddle& tw,
+                               size_t bytes) noexcept {
+    if (tw.kind == TwiddleKind::Zero || bytes == 0u) return;
+    if (tw.kind == TwiddleKind::One) {
+        copy_mem_avx2(x, y, bytes);
+        return;
+    }
+    if (tw.kind == TwiddleKind::Subfield) {
+        sub_r2_inv_lo_only_512(x, y, tw.k0, bytes);
+    } else {
+        tower_r2_inv_lo_only_general_512(x, y, tw, bytes);
     }
 }
 

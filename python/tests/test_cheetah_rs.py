@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import concurrent.futures
 import gc
+import importlib.util
 import mmap
 import os
 import random
 import tempfile
 import tracemalloc
+from pathlib import Path
 from typing import List, Optional
 
 import pytest
@@ -45,8 +47,24 @@ def test_metadata_and_diagnostics():
     assert cheetah.CpuIsa.SCALAR in isas
     assert det in isas
     assert cheetah.isa_name(cheetah.CpuIsa.AVX512_GFNI) == "AVX512_GFNI"
+    assert cheetah.isa_name(cheetah.CpuIsa.AVX512) == "AVX512"
+    assert int(cheetah.CpuIsa.AVX512) == 7
     assert cheetah.engine_name(cheetah.Engine.DIRECT) == "DIRECT"
     assert cheetah.result_string(cheetah.Result.SUCCESS) == "CHEETAH_SUCCESS"
+
+    # String alias parity: "avx512" maps to CpuIsa.AVX512 (7), distinct from "avx512_gfni" (6)
+    assert cheetah._coerce_isa("avx512") == int(cheetah.CpuIsa.AVX512)
+    assert cheetah._coerce_isa("AVX512") == int(cheetah.CpuIsa.AVX512)
+    assert cheetah._coerce_isa("avx512_nogfni") == int(cheetah.CpuIsa.AVX512)
+    assert cheetah._coerce_isa("avx512_gfni") == int(cheetah.CpuIsa.AVX512_GFNI)
+    assert cheetah._coerce_isa("avx512-gfni") == int(cheetah.CpuIsa.AVX512_GFNI)
+    if cheetah.CpuIsa.AVX512 in isas:
+        c512 = cheetah.Codec(10, 4, 128, cpu_isa="avx512")
+        assert c512.isa == cheetah.CpuIsa.AVX512
+        d512 = _make_shards(10, 128, seed=512)
+        p512 = c512.encode(d512)
+        assert c512.verify(d512, p512) is True
+        assert p512 == cheetah.Codec(10, 4, 128, cpu_isa="scalar").encode(d512)
 
 
 def test_aligned_buffer_protocol_and_helpers():
@@ -381,22 +399,143 @@ def test_security_and_abi_regressions():
 
     # 4. Reentrant __buffer__ mutating caller's list mid-acquisition must not UAF (Python 3.12+)
     if sys.version_info >= (3, 12):
-        shards: List[object] = []
+        for k_mut, r_mut in ((4, 2), (61, 4)):  # test both K+R<=64 stack path and K+R>64 heap path
+            shards: List[object] = []
 
-        class MutatingExporter:
-            def __init__(self, payload: bytes) -> None:
-                self._buf = payload
+            class MutatingExporter:
+                def __init__(self, payload: bytes) -> None:
+                    self._buf = payload
 
-            def __buffer__(self, flags: int) -> memoryview:
-                shards.clear()
-                return memoryview(self._buf)
+                def __buffer__(self, flags: int) -> memoryview:
+                    shards.clear()
+                    return memoryview(self._buf)
 
-        raw = _make_shards(4, 64, seed=55)
-        shards.extend([MutatingExporter(raw[0]), raw[1], raw[2], raw[3]])
-        out = cheetah.alloc_shards(2, 64)
-        codec.encode_into(shards, out)  # type: ignore[arg-type]
-        assert shards == []
-        assert [b.tobytes() for b in out] == codec.encode(raw)
+            c_mut = cheetah.Codec(k_mut, r_mut, 64)
+            raw = _make_shards(k_mut, 64, seed=55 + k_mut)
+            shards.extend([MutatingExporter(raw[0]), *raw[1:]])
+            out = cheetah.alloc_shards(r_mut, 64)
+            c_mut.encode_into(shards, out)  # type: ignore[arg-type]
+            assert shards == []
+            assert [b.tobytes() for b in out] == c_mut.encode(raw)
+
+    # 5. BUG-07: Workspace query upper size bound (SIZE_MAX/4) must raise InvalidArgumentError(INVALID_SIZE)
+    for bad_sb in (0, -64, 63, 1 << 62, 1 << 63, 1 << 100):
+        with pytest.raises(cheetah.InvalidArgumentError) as ei:
+            codec.workspace_bytes(bad_sb)
+        assert ei.value.code == cheetah.Result.INVALID_SIZE
+        with pytest.raises(cheetah.InvalidArgumentError) as ei:
+            codec.verify_workspace_bytes(bad_sb)
+        assert ei.value.code == cheetah.Result.INVALID_SIZE
+        with pytest.raises(cheetah.InvalidArgumentError) as ei:
+            codec.correct_workspace_bytes(bad_sb)
+        assert ei.value.code == cheetah.Result.INVALID_SIZE
+        with pytest.raises(cheetah.InvalidArgumentError) as ei:
+            cheetah.Codec(4, 2, bad_sb)
+        assert ei.value.code == cheetah.Result.INVALID_SIZE
+
+    # 6. BUG-08: Lossy integer coercion (float, bool, __int__-only) rejected; __index__ accepted
+    class IntOnly:
+        def __init__(self, val: int) -> None:
+            self._v = val
+
+        def __int__(self) -> int:
+            return self._v
+
+    class IndexObj:
+        def __init__(self, val: int) -> None:
+            self._v = val
+
+        def __index__(self) -> int:
+            return self._v
+
+    for bad_num in (1.9, True, False, IntOnly(1)):
+        with pytest.raises(TypeError):
+            cheetah.Codec(4, 2, 64, engine=bad_num)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            cheetah.Codec(4, 2, 64, cpu_isa=bad_num)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            cheetah.isa_name(bad_num)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            cheetah.engine_name(bad_num)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            cheetah.result_string(bad_num)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            codec.locate(d, p, max_locations=bad_num)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            codec.correct(d, p, max_locations=bad_num)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            codec.correct_into(d, p, flags=bad_num)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            codec.correct_into(d, p, max_locations=bad_num)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        cheetah.Codec(True, 2, 64)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        cheetah.Codec(4, 2, True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        cheetah.Codec(4, 2, 64, num_threads=True)  # type: ignore[arg-type]
+
+    # Valid __index__ objects MUST be accepted cleanly
+    c_idx = cheetah.Codec(4, 2, IndexObj(64), engine=IndexObj(1), cpu_isa=IndexObj(1))  # type: ignore[arg-type]
+    assert c_idx.engine == cheetah.Engine.DIRECT and c_idx.isa == cheetah.CpuIsa.SCALAR
+    assert cheetah.engine_name(IndexObj(1)) == "DIRECT"  # type: ignore[arg-type]
+    assert cheetah.isa_name(IndexObj(7)) == "AVX512"  # type: ignore[arg-type]
+    assert cheetah.result_string(IndexObj(0)) == "CHEETAH_SUCCESS"  # type: ignore[arg-type]
+    rep_idx = codec.locate(d, p, max_locations=IndexObj(1))  # type: ignore[arg-type]
+    assert rep_idx.num_errors == 0
+
+    # 7. BUG-11: Huge max_locations clamped cleanly to R // 2 (no 64 MiB allocation amplification)
+    d_bad = [cheetah.AlignedBuffer.from_bytes(x.tobytes()) for x in d]
+    mv_bad = memoryview(d_bad[0])
+    mv_bad[0] ^= 0xFF
+    mv_bad.release()
+    for huge_ml in (1 << 24, 1 << 60, 1 << 100):
+        rep_h = codec.locate(d_bad, p, max_locations=huge_ml)
+        assert rep_h.num_errors == 1 and rep_h.error_indices == (0,) and rep_h.truncated is False
+        fd_h, _, rep_c = codec.correct(d_bad, p, max_locations=huge_ml)
+        assert fd_h[0] == d[0].tobytes() and rep_c.error_indices == (0,) and rep_c.truncated is False
+    rep_zero = codec.locate(d_bad, p, max_locations=0)
+    assert rep_zero.num_errors == 1 and rep_zero.error_indices == () and rep_zero.truncated is True
+    with pytest.raises(cheetah.InvalidArgumentError):
+        codec.locate(d_bad, p, max_locations=-2)
+    with pytest.raises(cheetah.InvalidArgumentError):
+        codec.locate(d_bad, p, max_locations=-(1 << 80))
+
+    # 8. BUG-22: AlignedBuffer.__init__ is transactional on allocation failure
+    tb = cheetah.AlignedBuffer(4096, fill=0x5A)
+    with pytest.raises(MemoryError):
+        tb.__init__(1 << 62)  # type: ignore[misc]
+    assert len(tb) == 4096
+    assert tb.tobytes() == bytes([0x5A]) * 4096
+
+    # 9. POLISH-06a: Boundary coverage at K+R=64 (stack fast-path) and K+R=65 (heap fallback)
+    for k_b, r_b in ((60, 4), (61, 4)):
+        cb = cheetah.Codec(k_b, r_b, 128)
+        wsb = cb.alloc_workspace(128, for_correct=True)
+        db = tuple(cheetah.AlignedBuffer.from_bytes(x) for x in _make_shards(k_b, 128, seed=k_b))
+        pb = tuple(cheetah.alloc_shards(r_b, 128))
+        cb.encode_into(db, pb, workspace=wsb)
+        assert cb.verify(db, pb, workspace=wsb) is True
+        dec_d: List[Optional[cheetah.AlignedBuffer]] = list(db)
+        dec_d[0] = None
+        dec_d[k_b - 1] = None
+        out_d = [cheetah.AlignedBuffer(128) if i in (0, k_b - 1) else None for i in range(k_b)]
+        cb.decode_into(dec_d, pb, out_d, workspace=wsb)
+        assert out_d[0].tobytes() == db[0].tobytes()  # type: ignore[union-attr]
+        assert out_d[k_b - 1].tobytes() == db[k_b - 1].tobytes()  # type: ignore[union-attr]
+        # Corrupt 1 shard + erase 1 shard -> locate + correct_into
+        cor_d: List[Optional[cheetah.AlignedBuffer]] = [
+            None if i == 0 else cheetah.AlignedBuffer.from_bytes(db[i].tobytes()) for i in range(k_b)
+        ]
+        mv_c = memoryview(cor_d[1])  # type: ignore[arg-type]
+        mv_c[7] ^= 0xAA
+        mv_c.release()
+        rep_b = cb.locate(cor_d, pb, workspace=wsb)
+        assert rep_b.num_errors == 1 and rep_b.num_erasures == 1 and rep_b.error_indices == (1,)
+        rec0 = [cheetah.AlignedBuffer(128) if i == 0 else None for i in range(k_b)]
+        rep_b2 = cb.correct_into(cor_d, pb, rec0, workspace=wsb)
+        assert rep_b2 == rep_b
+        assert rec0[0].tobytes() == db[0].tobytes()  # type: ignore[union-attr]
+        assert cor_d[1].tobytes() == db[1].tobytes()  # type: ignore[union-attr]
 
 
 def test_r_zero_and_edge_cases():
@@ -644,3 +783,245 @@ def test_frozen_golden_wire_vectors():
             if "parity_hex" in v:
                 assert joined.hex() == v["parity_hex"]
             assert codec.verify(data, par) is True
+
+
+def test_correct_into_zero_page_dedup_unaligned_and_bool_guards():
+    """Verify P1-6 zero-page dedup in correct_into (aligned + unaligned), partial-overlap
+    rejection, deterministic 1B-misaligned staging, and strict bool rejection on helpers."""
+    k, r, s = 8, 4, 256
+    codec = cheetah.Codec(k, r, s)
+    ws = codec.alloc_workspace(s, for_correct=True)
+
+    # 1. Strict bool rejection on AlignedBuffer and helper functions (BUG-08 / P2-2)
+    with pytest.raises(TypeError):
+        cheetah.AlignedBuffer(True)
+    with pytest.raises(TypeError):
+        cheetah.AlignedBuffer(64, fill=True)
+    with pytest.raises(TypeError):
+        cheetah.alloc_aligned(True)
+    with pytest.raises(TypeError):
+        cheetah.alloc_shards(True, 64)
+    with pytest.raises(TypeError):
+        cheetah.alloc_shards(2, True)
+    with pytest.raises(TypeError):
+        cheetah.split_bytes(b"hello", True)
+    with pytest.raises(TypeError):
+        cheetah.join_bytes([b"hello"], True)
+
+    # 2. AlignedBuffer zero-page deduplication in correct_into
+    zero_ab = cheetah.AlignedBuffer(s)
+    data_ab = [zero_ab, zero_ab] + [
+        cheetah.AlignedBuffer.from_bytes(bytes(((i * 37 + j * 13 + 5) & 0xFF) for j in range(s)))
+        for i in range(2, k)
+    ]
+    par_ab = cheetah.alloc_shards(r, s)
+    codec.encode_into(data_ab, par_ab, workspace=ws)
+    assert codec.verify(data_ab, par_ab, workspace=ws) is True
+
+    # (a) Intact dedup stripe succeeds
+    rep = codec.correct_into(data_ab, par_ab, flags=cheetah.CorrectFlags.ALL, workspace=ws)
+    assert rep.num_errors == 0 and rep.num_erasures == 0
+
+    # (b) Disjoint shard error + erasure while slots 0 & 1 share zero_ab
+    ref_d3 = data_ab[3].tobytes()
+    ref_d5 = data_ab[5].tobytes()
+    memoryview(data_ab[3])[17] ^= 0xA5
+    in_d = list(data_ab)
+    in_d[5] = None
+    rec_d5 = cheetah.AlignedBuffer(s)
+    out_d = [None] * k
+    out_d[5] = rec_d5
+    rep = codec.correct_into(in_d, par_ab, out_d, flags=cheetah.CorrectFlags.DATA_ONLY, workspace=ws)
+    assert rep.num_errors == 1 and rep.num_erasures == 1 and rep.error_indices == (3,)
+    assert data_ab[3].tobytes() == ref_d3
+    assert rec_d5.tobytes() == ref_d5
+    assert zero_ab.tobytes() == bytes(s)
+
+    # (c) Corrupted deduplicated shard -> atomically rejected (0 writes!)
+    # Note: flipping a byte in zero_ab corrupts BOTH slots 0 and 1 (2*2 = 4 <= R),
+    # which C must reject because both corrupted shards alias the same writable pointer.
+    memoryview(zero_ab)[0] ^= 0x5A
+    corrupt_snap = zero_ab.tobytes()
+    with pytest.raises(cheetah.InvalidArgumentError):
+        codec.correct_into(data_ab, par_ab, flags=cheetah.CorrectFlags.DATA_ONLY, workspace=ws)
+    assert zero_ab.tobytes() == corrupt_snap
+    memoryview(zero_ab)[0] ^= 0x5A
+
+    # 3. Unaligned (deterministic +1B memoryview) zero-page deduplication & repair
+    def make_misaligned_view(init_bytes: bytes):
+        backing = cheetah.AlignedBuffer(s + 64)
+        mv = memoryview(backing)[1 : 1 + s]
+        mv[:] = init_bytes
+        return backing, mv
+
+    b_zero, mv_zero = make_misaligned_view(bytes(s))
+    b_data = [b_zero, b_zero]
+    mv_data = [mv_zero, mv_zero]
+    for i in range(2, k):
+        bk, mv = make_misaligned_view(bytes(((i * 41 + j * 19 + 11) & 0xFF) for j in range(s)))
+        b_data.append(bk)
+        mv_data.append(mv)
+    b_par, mv_par = [], []
+    for _ in range(r):
+        bk, mv = make_misaligned_view(bytes(s))
+        b_par.append(bk)
+        mv_par.append(mv)
+
+    codec.encode_into(mv_data, mv_par, workspace=ws)
+    assert codec.verify(mv_data, mv_par, workspace=ws) is True
+
+    # (a) Intact unaligned dedup stripe succeeds
+    rep_u = codec.correct_into(mv_data, mv_par, flags=cheetah.CorrectFlags.ALL, workspace=ws)
+    assert rep_u.num_errors == 0 and rep_u.num_erasures == 0
+
+    # (b) Disjoint unaligned error + erasure repair leaves dedup mv_zero untouched
+    ref_u4 = mv_data[4].tobytes()
+    ref_u6 = mv_data[6].tobytes()
+    mv_data[4][33] ^= 0x3C
+    in_u = list(mv_data)
+    in_u[6] = None
+    b_rec6, mv_rec6 = make_misaligned_view(bytes(s))
+    out_u = [None] * k
+    out_u[6] = mv_rec6
+    rep_u2 = codec.correct_into(in_u, mv_par, out_u, flags=cheetah.CorrectFlags.DATA_ONLY, workspace=ws)
+    assert rep_u2.num_errors == 1 and rep_u2.num_erasures == 1 and rep_u2.error_indices == (4,)
+    assert mv_data[4].tobytes() == ref_u4
+    assert mv_rec6.tobytes() == ref_u6
+    assert mv_zero.tobytes() == bytes(s)
+
+    # (c) Corrupted unaligned deduplicated shard -> atomically rejected (0 writes!)
+    mv_zero[12] ^= 0x77
+    u_corrupt_snap = mv_zero.tobytes()
+    with pytest.raises(cheetah.InvalidArgumentError):
+        codec.correct_into(mv_data, mv_par, flags=cheetah.CorrectFlags.DATA_ONLY, workspace=ws)
+    assert mv_zero.tobytes() == u_corrupt_snap
+    mv_zero[12] ^= 0x77
+
+    # 4. Partial non-identical memoryview overlap among surviving shards MUST be rejected
+    slab = cheetah.AlignedBuffer(s + 64)
+    part_a = memoryview(slab)[0:s]
+    part_b = memoryview(slab)[64 : 64 + s]
+    bad_surv = [part_a, part_b] + list(data_ab[2:])
+    with pytest.raises(cheetah.InvalidArgumentError):
+        codec.correct_into(bad_surv, par_ab, flags=cheetah.CorrectFlags.DATA_ONLY, workspace=ws)
+    # Keep backing references alive through the test
+    assert len(b_data) == k and len(b_par) == r and b_rec6.nbytes == s + 64
+
+
+def test_setup_py_build_helpers():
+    """Verify setup.py compiler/linker parsing and baseline x86-64 fencing helpers."""
+    setup_path = Path(__file__).resolve().parents[2] / "setup.py"
+    if not setup_path.is_file():
+        pytest.skip("setup.py not present alongside installed wheel")
+    pytest.importorskip("setuptools")
+
+    spec = importlib.util.spec_from_file_location("_cheetah_setup_under_test", setup_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. _split_compiler_prefix preserves multi-token env/wrapper prefixes cleanly
+    assert mod._split_compiler_prefix([]) == ([], [])
+    assert mod._split_compiler_prefix(["gcc", "-O3", "-fPIC"]) == (["gcc"], ["-O3", "-fPIC"])
+    assert mod._split_compiler_prefix(
+        ["env", "-i", "-u", "FOO", "LC_ALL=C", "ccache", "clang-20", "-shared", "-Wl,-O1"]
+    ) == (["env", "-i", "-u", "FOO", "LC_ALL=C", "ccache", "clang-20"], ["-shared", "-Wl,-O1"])
+    assert mod._split_compiler_prefix(["env", "LC_ALL=C", "--", "gcc", "-shared"]) == (
+        ["env", "LC_ALL=C", "--", "gcc"],
+        ["-shared"],
+    )
+
+    # 2. _extract_compiler_probe_cmd preserves target flags and strips -arch when requested
+    uni_cmd = ["clang", "-fno-common", "-arch", "arm64", "-arch", "x86_64", "-O2", "-march=native"]
+    assert mod._extract_compiler_probe_cmd(uni_cmd) == ["clang", "-arch", "arm64", "-arch", "x86_64"]
+    assert mod._extract_compiler_probe_cmd(uni_cmd, strip_arch=True) == ["clang"]
+    cross_cmd = [
+        "env",
+        "-u",
+        "TMP",
+        "ccache",
+        "clang",
+        "--target",
+        "aarch64-linux-gnu",
+        "-isysroot/sdk",
+        "-B/cross/bin",
+        "-m64",
+        "-O3",
+        "-mavx2",
+        "-B",
+    ]
+    assert mod._extract_compiler_probe_cmd(cross_cmd) == [
+        "env",
+        "-u",
+        "TMP",
+        "ccache",
+        "clang",
+        "--target",
+        "aarch64-linux-gnu",
+        "-isysroot/sdk",
+        "-B/cross/bin",
+        "-m64",
+    ]
+
+    # 3. _reject_assembler_sse2avx catches CC/CXX/CFLAGS/LDSHARED/LDCXXSHARED/extra_cmds
+    mod._reject_assembler_sse2avx(
+        extra_cmds=[["gcc", "-O3", "-msse2", "-mno-avx"]],
+        environ={"CC": "env LC_ALL=C gcc", "CFLAGS": "-O3 -march=native -mavx2 -msse2"},
+    )
+    for bad_env in (
+        {"CC": "gcc -Wa,-msse2avx"},
+        {"CXX": "g++ -Xassembler -msse2avx"},
+        {"CFLAGS": "-O3 --for-assembler=-msse2avx"},
+        {"LDSHARED": "gcc -shared -Wa,--msse2avx"},
+        {"LDCXXSHARED": "g++ -shared -msse2avx"},
+    ):
+        with pytest.raises(RuntimeError):
+            mod._reject_assembler_sse2avx(environ=bad_env)
+    with pytest.raises(RuntimeError):
+        mod._reject_assembler_sse2avx(
+            extra_cmds=[["clang", "-Wa,-msse2avx"]],
+            environ={},
+        )
+
+    # 4. _reject_windows_avx_env catches quoted and unquoted /arch:AVX* options
+    mod._reject_windows_avx_env(environ={"CL": "/O2 /arch:SSE2"})
+    for bad_cl in ('/arch:AVX2', '"/arch:AVX2"', "'-arch:avx512'"):
+        with pytest.raises(RuntimeError):
+            mod._reject_windows_avx_env(environ={"CL": f"/O2 {bad_cl}"})
+
+    # 5. _validate_macosx_deployment_target validates every dotted segment
+    assert mod._validate_macosx_deployment_target("") == "11.0"
+    assert mod._validate_macosx_deployment_target("11") == "11"
+    assert mod._validate_macosx_deployment_target("14.2.1") == "14.2.1"
+    for bad_ver in ("10.15", "11.0.bogus", "11.0.", "-11.0", "11.-1"):
+        with pytest.raises(RuntimeError):
+            mod._validate_macosx_deployment_target(bad_ver)
+
+    # 6. _resolve_cxx_linker_so honors LDCXXSHARED > CXX > default cxx_linker while preserving tail flags
+    orig_ld = ["env", "LC_ALL=C", "clang-20", "-shared", "-Wl,-O1", "--target=x86_64-linux-gnu"]
+    sys_cxx = ["x86_64-linux-gnu-g++", "-shared", "-Wl,-O1"]
+    assert mod._resolve_cxx_linker_so(
+        orig_ld,
+        ["clang++-20", "-shared", "-Wl,-z,now"],
+        environ={"LDCXXSHARED": "clang++-20 -shared -Wl,-z,now", "CXX": "ignored++"},
+    ) == ["clang++-20", "-shared", "-Wl,-z,now"]
+    assert mod._resolve_cxx_linker_so(
+        orig_ld,
+        sys_cxx,
+        environ={"CC": "env LC_ALL=C clang-20", "CXX": "env LC_ALL=C clang++-20"},
+    ) == ["env", "LC_ALL=C", "clang++-20", "-shared", "-Wl,-O1", "--target=x86_64-linux-gnu"]
+    assert mod._resolve_cxx_linker_so(
+        ["x86_64-linux-gnu-gcc", "-shared", "-Wl,-O1"],
+        sys_cxx,
+        environ={},
+    ) == sys_cxx
+    assert mod._resolve_cxx_linker_so(
+        orig_ld,
+        sys_cxx,
+        environ={"CC": "env LC_ALL=C clang-20", "CFLAGS": "--target=x86_64-linux-gnu"},
+    ) == ["x86_64-linux-gnu-g++", "-shared", "-Wl,-O1", "--target=x86_64-linux-gnu"]
+    assert mod._resolve_cxx_linker_so(
+        orig_ld,
+        None,
+        environ={"CXX": "g++"},
+    ) == ["g++", "-shared", "-Wl,-O1", "--target=x86_64-linux-gnu"]

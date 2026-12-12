@@ -2,6 +2,28 @@
 
 All notable changes to Cheetah-RS are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Plain 512-bit AVX-512F/BW/VL portable backend (`CHEETAH_ISA_AVX512 = 7`)** without GFNI/VBMI requirements (expanding Cheetah-RS to **7 CPU ISAs**: `AVX512_GFNI`, `AVX2_GFNI`, `AVX512`, `AVX2`, `SSSE3`, `NEON`, `SCALAR`), using split-nibble ZMM lookup tables (`split_nibble_tables.hpp`, `vec_ops_avx512.hpp`, `kernels_avx512.cpp`) across all engines and Shard-EC.
+- **Unified Reduced Quotient Locator & Cropped Shifted Bulk Inverse Transform** across `GF256_LCH`, `PhiLCH16`, and `PhiLCH32`, reducing HighRate Alg-5 bulk decode transform complexity from `O(K log T)` to `O(K(1 + log q))` with exact displaced-subcoset shift handling and outside-parity recovery.
+- **Subfield-Factored GF(2<sup>32</sup>) Residual Recovery (`PhiLCH32`)** collapsing bulk shard weights on `p < 65,536` into decoupled GF(2<sup>16</sup>) arithmetic (`6` vs. `9` byte multiplies per 4 bytes, zero GF(2<sup>32</sup>) inversions on subfield shards) with 0-shuffle 128 B main-prefix kernels and quarter-lane-unpacked 64 B tail kernels.
+- **Unit-Row-0 Low-Erasure Direct Fastpaths, `O(e^2)` Schechter–Cauchy Inversion, `O(e · K)` Merged Repair & Internal Prepared Multi-Stripe Repair Plans (`repair_contract.hpp`):** Internal `SharedDecodePlan` execution across Direct, `GF256_LCH`, `PhiLCH16`, and `PhiLCH32` (not part of the public C/C++ ABI), paired with in-place 2-erasure post-residual solvers (`2` muls + `2` XORs/lane after `1`-MAC+`1`-XOR per-survivor accumulation) and `12 KiB` L1d-resident aliased matmul panels.
+- **Shard-EC Tier 0.5 Unified Scaled-Cauchy Single-Error Ratio Inversion:** `O(1)` candidate identification and deterministic full-`R`-row verification for intact `s = 0, R >= 3` single-shard corruptions across all non-RAID-6 systematic families, plus fused 2-column `AVX-512+GFNI` and `AVX2+GFNI` projection kernels.
+- **Shard-EC Closed-Form Degree-3/4 Solvers & Deterministic Coordinate-Bit Subspace-GCD / GF(2<sup>32</sup>) Subfield-GCD Root Finders:** Replaced generic Cantor–Zassenhaus root finding across `L = 3, 4` (all `N`, via characteristic-2 cubic depression + zero-*casus-irreducibilis* 3-point DFT and characteristic-2 Ferrari quartic with 4-element Montgomery batch inversion) and `5 <= L <= 64` (`L <= 128` on `PhiLCH32` domains `> 65,536`) via Cantor/Direct vanishing-polynomial coordinate-bit bisection and GF(2<sup>32</sup>)/GF(2<sup>16</sup>) subfield-GCD with Frobenius conjugate-pair separation (`+0 B` workspace, `0` wire/ABI changes).
+- **Portable SIMD upgrades:** Hoisted-nibble `gf16_matmul`, native `SSSE3`/`AVX2` `bary_accum_gf32`, ARM64 `PMULL.8H` `gf16_matmul_tile_pmull` + `bary_accum_gf32_16_block_dk1`, canonical vectorized mod-65535 FWHT, and Montgomery batch inversion in `portable_codecs.cpp`.
+- **Opt-in `libFuzzer` suite (`CHEETAH_BUILD_FUZZERS`, `cmake/fuzz.cmake`, `fuzz/`)** covering C API, codec engines, and Shard-EC, plus Go native fuzz targets (`FuzzCheetahRoundTrip`, `FuzzCheetahCorrect`) and manifest-driven ELF ISA auditing (`tests/audit_isa.py`).
+
+### Fixed & Hardened
+- **Strict All-or-Nothing Shard-EC Commit Atomicity:** Added pre-commit writable overlap validation (`validate_writable_commit_disjoint`) and preflighted non-failing Mode-2 Pass-2 slice replay (`preflight_encode_slice_zero_null` / `encode_slice_zero_null_noexcept` / `replay_syn_slice_noexcept`), preventing any partial modification of caller shard or `recovered_*` destination buffers on failure (under the disjointness contract, while preserving `include/cheetah.h`'s untouched-`out_report` guarantee on preflight rejections).
+- **C99/C11/C++20 ABI & Lifetime Safety:** Fixed-width 32-bit public enums immune to `-fshort-enums` (`sizeof(CheetahOptions) == 20 B`), `start_lifetime_array<T>` workspace materialization, and hardened baseline SSE2 / `clang-cl` / `-mno-sse4a` / `-mno-sse2avx` isolation across CMake and Python wheel builds (`setup.py`).
+- **Affinity-Decoupled Topology & Dispatch Hygiene:** Dynamic live `sched_getaffinity` filtering over cached online host topology (`> 1024` CPU `ReusableCpuSet` support), CCD-local sub-team dispatch, uniform `AVX512DQ` runtime gating, and saturating `clamp_chunk_64` / `analytic_fallback` arithmetic.
+- **Multi-Language Parity (`C++20`, `Python`, `Rust`, `Go`):** Exposed `CHEETAH_ISA_AVX512 = 7` across all language bindings, adding a reusable Rust `cheetah_rs` crate (`examples/rust/src/lib.rs`), Go `examples/go/cheetah` package, and Python `K + R <= 64` thread-safe stack bookkeeping alongside hardened buffer-lifetime, alignment, and overlap checks.
+
+### Compatibility
+- 100% backward wire-format compatible with `v2.0.0` and `v2.1.0` across all `(K, R)` shapes and all 7 CPU ISAs (frozen `tests/wire_vectors.json` verified).
+- C11 ABI remains `CHEETAH_API_VERSION == 2` with all 33 `CHEETAH_EXPORT` symbols preserved (`CHEETAH_ISA_AVX512 = 7` appended to `CheetahCpuIsa`).
+
 ## [2.1.0] - 2026-12-08
 
 ### Added

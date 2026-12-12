@@ -23,6 +23,42 @@ constexpr uint32_t kSourceBatch = 32u;
 inline size_t min_sz(size_t a, size_t b) noexcept { return (a < b) ? a : b; }
 inline uint32_t min_u32(uint32_t a, uint32_t b) noexcept { return (a < b) ? a : b; }
 
+// Detect >= 16 KiB L1d/L2 power-of-two set-aliasing across source pointers (e.g. 64 KiB pitch).
+static CHEETAH_FORCE_INLINE bool matmul_ptrs_l2_aliased(const uint8_t* p0,
+                                                        const uint8_t* p1,
+                                                        const uint8_t* p2,
+                                                        const uint8_t* p3) noexcept {
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(p0);
+    const uintptr_t a1 = reinterpret_cast<uintptr_t>(p1);
+    const uintptr_t a2 = reinterpret_cast<uintptr_t>(p2);
+    const uintptr_t a3 = reinterpret_cast<uintptr_t>(p3);
+    const uint32_t c01 = (((a0 ^ a1) & uintptr_t{0x3FFFu}) == 0u) ? 1u : 0u;
+    const uint32_t c12 = (((a1 ^ a2) & uintptr_t{0x3FFFu}) == 0u) ? 1u : 0u;
+    const uint32_t c23 = (((a2 ^ a3) & uintptr_t{0x3FFFu}) == 0u) ? 1u : 0u;
+    return (c01 + c12 + c23) >= 2u;
+}
+
+static CHEETAH_FORCE_INLINE void pack_panel_bytes_512(uint8_t* __restrict dst,
+                                                      const uint8_t* __restrict src,
+                                                      size_t len) noexcept {
+    size_t pos = 0;
+    for (; pos + 256u <= len; pos += 256u) {
+        const __m512i v0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + pos));
+        const __m512i v1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + pos + 64));
+        const __m512i v2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + pos + 128));
+        const __m512i v3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + pos + 192));
+        _mm512_store_si512(reinterpret_cast<__m512i*>(dst + pos), v0);
+        _mm512_store_si512(reinterpret_cast<__m512i*>(dst + pos + 64), v1);
+        _mm512_store_si512(reinterpret_cast<__m512i*>(dst + pos + 128), v2);
+        _mm512_store_si512(reinterpret_cast<__m512i*>(dst + pos + 192), v3);
+    }
+    for (; pos + 64u <= len; pos += 64u) {
+        _mm512_store_si512(reinterpret_cast<__m512i*>(dst + pos),
+                           _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + pos)));
+    }
+    if (pos < len) std::memcpy(dst + pos, src + pos, len - pos);
+}
+
 static CHEETAH_FORCE_INLINE __m512i zmm_broadcast_u8(uint8_t c) noexcept {
     return _mm512_set1_epi8(static_cast<char>(c));
 }
@@ -450,16 +486,25 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_128B(uint8_t* const* __restrict dsts,
             const PlanarVec64 s0 = PlanarAltmap
                                        ? tower_load_altmap_128B(srcs[0] + cur)
                                        : tower_load_interleaved_128B(srcs[0] + cur, shuf);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
             for (int r = 0; r < Rows; ++r) {
                 acc_lo[r] = s0.lo;
                 acc_hi[r] = s0.hi;
             }
         } else if (first_batch) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
             for (int r = 0; r < Rows; ++r) {
                 acc_lo[r] = _mm512_setzero_si512();
                 acc_hi[r] = _mm512_setzero_si512();
             }
         } else {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
             for (int r = 0; r < Rows; ++r) {
                 const PlanarVec64 d = PlanarAltmap
                                           ? tower_load_altmap_128B(dsts[r] + cur)
@@ -483,6 +528,9 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_128B(uint8_t* const* __restrict dsts,
             }
             if constexpr (!Row0Ones || Rows > 1) {
                 const __m512i s_xor = _mm512_xor_si512(s.lo, s.hi);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
                 for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
                     const __m512i p0 = _mm512_gf2p8mul_epi8(s.lo, zmm_broadcast_u8(cm[r].k0));
                     const __m512i p1 = _mm512_gf2p8mul_epi8(s.hi, zmm_broadcast_u8(cm[r].k1));
@@ -493,6 +541,9 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_128B(uint8_t* const* __restrict dsts,
             }
         }
 
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
         for (int r = 0; r < Rows; ++r) {
             if constexpr (PlanarAltmap) {
                 tower_store_altmap_128B(dsts[r] + cur, PlanarVec64{acc_lo[r], acc_hi[r]});
@@ -545,6 +596,15 @@ CHEETAH_NOINLINE void raid5_xor_stripe(uint8_t* __restrict dst,
                                        bool first_batch) noexcept {
     if (num_src == 0 || len == 0) {
         if (first_batch && len > 0) std::memset(dst + offset, 0, len);
+        return;
+    }
+    if (num_src > 8u && len >= 1024u &&
+        matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) [[unlikely]] {
+        for (uint32_t jb = 0u; jb < num_src; ) {
+            const uint32_t jcnt = min_u32(8u, num_src - jb);
+            raid5_xor_stripe(dst, srcs + jb, jcnt, offset, len, first_batch && (jb == 0u));
+            jb += jcnt;
+        }
         return;
     }
 
@@ -640,6 +700,16 @@ CHEETAH_NOINLINE void raid6_pq_stripe(uint8_t* __restrict dst_p,
         if (first_batch && len > 0) {
             std::memset(dst_p + offset, 0, len);
             std::memset(dst_q + offset, 0, len);
+        }
+        return;
+    }
+    if (num_src > 8u && len >= 1024u &&
+        matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) [[unlikely]] {
+        for (uint32_t jb = 0u; jb < num_src; ) {
+            const uint32_t jcnt = min_u32(8u, num_src - jb);
+            raid6_pq_stripe(dst_p, dst_q, srcs + jb, coefs_q + jb, jcnt, offset, len,
+                            first_batch && (jb == 0u));
+            jb += jcnt;
         }
         return;
     }
@@ -830,6 +900,447 @@ CHEETAH_NOINLINE void raid6_solve_two_data_inplace_gfni(uint8_t* __restrict buf_
     }
 }
 
+namespace {
+
+template <bool PlanarAltmap>
+CHEETAH_NOINLINE void solve_two_data_inplace_gf65536_impl(uint8_t* __restrict buf_a,
+                                                          uint8_t* __restrict buf_b,
+                                                          TowerTwiddle tw_a,
+                                                          TowerTwiddle tw_b,
+                                                          size_t offset,
+                                                          size_t len) noexcept {
+    const __m512i va0 = zmm_broadcast_u8(tw_a.k0);
+    const __m512i va1 = zmm_broadcast_u8(tw_a.k1);
+    const __m512i va2 = zmm_broadcast_u8(tw_a.k2);
+    const __m512i vb0 = zmm_broadcast_u8(tw_b.k0);
+    const __m512i vb1 = zmm_broadcast_u8(tw_b.k1);
+    const __m512i vb2 = zmm_broadcast_u8(tw_b.k2);
+    const __m512i shuf = tower_deinterleave_shuffle_mask_512();
+
+    size_t pos = 0;
+    for (; pos + 128 <= len; pos += 128) {
+        const size_t cur = offset + pos;
+        const PlanarVec64 sp = PlanarAltmap ? tower_load_altmap_128B(buf_a + cur)
+                                            : tower_load_interleaved_128B(buf_a + cur, shuf);
+        const PlanarVec64 sq = PlanarAltmap ? tower_load_altmap_128B(buf_b + cur)
+                                            : tower_load_interleaved_128B(buf_b + cur, shuf);
+
+        const __m512i p0 = _mm512_gf2p8mul_epi8(sp.lo, va0);
+        const __m512i p1 = _mm512_gf2p8mul_epi8(sp.hi, va1);
+        const __m512i p2 = _mm512_gf2p8mul_epi8(_mm512_xor_si512(sp.lo, sp.hi), va2);
+
+        const __m512i q0 = _mm512_gf2p8mul_epi8(sq.lo, vb0);
+        const __m512i q1 = _mm512_gf2p8mul_epi8(sq.hi, vb1);
+        const __m512i q2 = _mm512_gf2p8mul_epi8(_mm512_xor_si512(sq.lo, sq.hi), vb2);
+
+        const __m512i db_lo = _mm512_xor_si512(zmm_xor3(p0, p1, q0), q1);
+        const __m512i db_hi = _mm512_xor_si512(zmm_xor3(p0, p2, q0), q2);
+        const __m512i da_lo = _mm512_xor_si512(sp.lo, db_lo);
+        const __m512i da_hi = _mm512_xor_si512(sp.hi, db_hi);
+
+        if constexpr (PlanarAltmap) {
+            tower_store_altmap_128B(buf_a + cur, PlanarVec64{da_lo, da_hi});
+            tower_store_altmap_128B(buf_b + cur, PlanarVec64{db_lo, db_hi});
+        } else {
+            tower_store_interleaved_128B(buf_a + cur, PlanarVec64{da_lo, da_hi});
+            tower_store_interleaved_128B(buf_b + cur, PlanarVec64{db_lo, db_hi});
+        }
+    }
+
+    if (pos + 64 <= len) {
+        const size_t cur = offset + pos;
+        auto* pa = reinterpret_cast<__m256i*>(buf_a + cur);
+        auto* pb = reinterpret_cast<__m256i*>(buf_b + cur);
+        const __m256i va0_256 = _mm512_castsi512_si256(va0);
+        const __m256i va1_256 = _mm512_castsi512_si256(va1);
+        const __m256i va2_256 = _mm512_castsi512_si256(va2);
+        const __m256i vb0_256 = _mm512_castsi512_si256(vb0);
+        const __m256i vb1_256 = _mm512_castsi512_si256(vb1);
+        const __m256i vb2_256 = _mm512_castsi512_si256(vb2);
+
+        __m256i sp_lo, sp_hi, sq_lo, sq_hi;
+        if constexpr (PlanarAltmap) {
+            sp_lo = _mm256_loadu_si256(pa);
+            sp_hi = _mm256_loadu_si256(pa + 1);
+            sq_lo = _mm256_loadu_si256(pb);
+            sq_hi = _mm256_loadu_si256(pb + 1);
+        } else {
+            const PlanarVec32 p =
+                tower_deinterleave_inlane_64B(_mm256_loadu_si256(pa), _mm256_loadu_si256(pa + 1));
+            const PlanarVec32 q =
+                tower_deinterleave_inlane_64B(_mm256_loadu_si256(pb), _mm256_loadu_si256(pb + 1));
+            sp_lo = p.lo;
+            sp_hi = p.hi;
+            sq_lo = q.lo;
+            sq_hi = q.hi;
+        }
+
+        const __m256i p0 = _mm256_gf2p8mul_epi8(sp_lo, va0_256);
+        const __m256i p1 = _mm256_gf2p8mul_epi8(sp_hi, va1_256);
+        const __m256i p2 = _mm256_gf2p8mul_epi8(_mm256_xor_si256(sp_lo, sp_hi), va2_256);
+
+        const __m256i q0 = _mm256_gf2p8mul_epi8(sq_lo, vb0_256);
+        const __m256i q1 = _mm256_gf2p8mul_epi8(sq_hi, vb1_256);
+        const __m256i q2 = _mm256_gf2p8mul_epi8(_mm256_xor_si256(sq_lo, sq_hi), vb2_256);
+
+        const __m256i db_lo = _mm256_xor_si256(ymm_xor3(p0, p1, q0), q1);
+        const __m256i db_hi = _mm256_xor_si256(ymm_xor3(p0, p2, q0), q2);
+        const __m256i da_lo = _mm256_xor_si256(sp_lo, db_lo);
+        const __m256i da_hi = _mm256_xor_si256(sp_hi, db_hi);
+
+        if constexpr (PlanarAltmap) {
+            _mm256_storeu_si256(pa, da_lo);
+            _mm256_storeu_si256(pa + 1, da_hi);
+            _mm256_storeu_si256(pb, db_lo);
+            _mm256_storeu_si256(pb + 1, db_hi);
+        } else {
+            __m256i out0, out1;
+            tower_interleave_inlane_64B(PlanarVec32{da_lo, da_hi}, out0, out1);
+            _mm256_storeu_si256(pa, out0);
+            _mm256_storeu_si256(pa + 1, out1);
+            tower_interleave_inlane_64B(PlanarVec32{db_lo, db_hi}, out0, out1);
+            _mm256_storeu_si256(pb, out0);
+            _mm256_storeu_si256(pb + 1, out1);
+        }
+    }
+}
+
+}  // namespace
+
+void solve_two_data_inplace_gf65536_gfni(uint8_t* __restrict buf_a,
+                                         uint8_t* __restrict buf_b,
+                                         uint16_t coef_a_sp,
+                                         uint16_t coef_inv_diff,
+                                         uint8_t alpha,
+                                         bool planar_altmap,
+                                         size_t offset,
+                                         size_t len) noexcept {
+    if (len < 64u) return;
+    const uint16_t w_a = tower_mul(coef_a_sp, coef_inv_diff, alpha);
+    const TowerTwiddle tw_a = make_tower_twiddle(w_a, alpha);
+    const TowerTwiddle tw_b = make_tower_twiddle(coef_inv_diff, alpha);
+    if (planar_altmap) {
+        solve_two_data_inplace_gf65536_impl<true>(buf_a, buf_b, tw_a, tw_b, offset, len);
+    } else {
+        solve_two_data_inplace_gf65536_impl<false>(buf_a, buf_b, tw_a, tw_b, offset, len);
+    }
+}
+
+namespace {
+
+// XFER-01: 12-KiB L1d conflict-free source micro-panel for set-aliased GF8 matmul.
+// Packs JB=24 sources x TW=512 B (12 KiB contiguous stack panel, ~3 L1d ways/set, 0 WS growth)
+// once per (jb, sub), hoists col_buf once per jb, and caps aliased dst tiles at 8 rows (<8,2>
+// 128B wide tile = 16 ZMMs, 8 aliased dsts + 3 sp ways = 11 <= 12-way Zen 5 L1d!).
+CHEETAH_NOINLINE void gf256_matmul_aliased_packed_512(uint8_t* const* dsts,
+                                                      uint32_t num_dst,
+                                                      const uint8_t* const* srcs,
+                                                      uint32_t num_src,
+                                                      const uint8_t* row_major_mat,
+                                                      size_t offset,
+                                                      size_t len,
+                                                      bool row0_is_ones,
+                                                      bool col0_is_ones) noexcept {
+    constexpr uint32_t kPackJb = 24u;
+    constexpr size_t kPackTw = 512u;
+    constexpr uint32_t kHoistGroups8 = 8u;  // hoist up to 64 dst rows once per jb
+    alignas(64) uint8_t sp[kPackJb][kPackTw];
+    const uint8_t* sp_ptrs[kPackJb];
+    for (uint32_t j = 0u; j < kPackJb; ++j) sp_ptrs[j] = sp[j];
+
+    uint8_t hoist8[kHoistGroups8][8u * kPackJb];
+    uint8_t tail_col[8u * kPackJb];
+    uint8_t* dp[8];
+
+    auto pack_cb = [&](uint8_t* dst_cb, uint32_t r0, uint32_t rcnt, uint32_t jb, uint32_t jcnt) {
+        for (uint32_t j = 0u; j < jcnt; ++j) {
+            for (uint32_t r = 0u; r < rcnt; ++r) {
+                dst_cb[j * rcnt + r] =
+                    row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+            }
+        }
+    };
+
+    auto dispatch_tile = [&](uint32_t r0, uint32_t rcnt, const uint8_t* cb, uint32_t jcnt,
+                             size_t cur_off, size_t p_len, size_t vec_len, bool first) {
+        const bool blk_row0 = row0_is_ones && (r0 == 0u);
+        const bool eff_col0 = first && col0_is_ones;
+        for (uint32_t r = 0u; r < rcnt; ++r) dp[r] = dsts[r0 + r] + cur_off;
+        if (vec_len > 0u) {
+            if (blk_row0) {
+                switch (rcnt) {
+                    case 8: gf256_matmul_tile_wide<8, 2, true>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 6: gf256_matmul_tile_wide<6, 2, true>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 4: gf256_matmul_tile_wide<4, 4, true>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 3: gf256_matmul_tile_wide<3, 4, true>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 2: gf256_matmul_tile_wide<2, 4, true>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 1: gf256_matmul_tile_wide<1, 4, true>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    default: break;
+                }
+            } else {
+                switch (rcnt) {
+                    case 8: gf256_matmul_tile_wide<8, 2, false>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 6: gf256_matmul_tile_wide<6, 2, false>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 4: gf256_matmul_tile_wide<4, 4, false>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 3: gf256_matmul_tile_wide<3, 4, false>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 2: gf256_matmul_tile_wide<2, 4, false>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    case 1: gf256_matmul_tile_wide<1, 4, false>(dp, sp_ptrs, cb, jcnt, 0u, vec_len, first, eff_col0); break;
+                    default: break;
+                }
+            }
+        }
+        for (size_t pos = vec_len; pos < p_len; ++pos) {
+            for (uint32_t r = 0u; r < rcnt; ++r) {
+                uint8_t acc = first ? 0u : dp[r][pos];
+                for (uint32_t j = 0u; j < jcnt; ++j) {
+                    acc ^= gf256_mul(cb[j * rcnt + r], sp[j][pos]);
+                }
+                dp[r][pos] = acc;
+            }
+        }
+    };
+
+    for (uint32_t jb = 0u; jb < num_src; ) {
+        const uint32_t jcnt = min_u32(kPackJb, num_src - jb);
+        const bool first = (jb == 0u);
+        for (uint32_t g = 0u; g < kHoistGroups8 && (g + 1u) * 8u <= num_dst; ++g) {
+            pack_cb(hoist8[g], g * 8u, 8u, jb, jcnt);
+        }
+        for (size_t sub = 0u; sub < len; ) {
+            const size_t p_len = min_sz(kPackTw, len - sub);
+            const size_t vec_len = p_len & ~size_t(31u);
+            const size_t cur_off = offset + sub;
+            for (uint32_t j = 0u; j < jcnt; ++j) {
+                pack_panel_bytes_512(sp[j], srcs[jb + j] + cur_off, p_len);
+            }
+            uint32_t r0 = 0u;
+            uint32_t g = 0u;
+            while (num_dst - r0 >= 8u) {
+                if (g < kHoistGroups8) {
+                    dispatch_tile(r0, 8u, hoist8[g], jcnt, cur_off, p_len, vec_len, first);
+                } else {
+                    pack_cb(tail_col, r0, 8u, jb, jcnt);
+                    dispatch_tile(r0, 8u, tail_col, jcnt, cur_off, p_len, vec_len, first);
+                }
+                r0 += 8u;
+                ++g;
+            }
+            while (num_dst - r0 >= 6u) { pack_cb(tail_col, r0, 6u, jb, jcnt); dispatch_tile(r0, 6u, tail_col, jcnt, cur_off, p_len, vec_len, first); r0 += 6u; }
+            while (num_dst - r0 >= 4u) { pack_cb(tail_col, r0, 4u, jb, jcnt); dispatch_tile(r0, 4u, tail_col, jcnt, cur_off, p_len, vec_len, first); r0 += 4u; }
+            while (num_dst - r0 >= 3u) { pack_cb(tail_col, r0, 3u, jb, jcnt); dispatch_tile(r0, 3u, tail_col, jcnt, cur_off, p_len, vec_len, first); r0 += 3u; }
+            while (num_dst - r0 >= 2u) { pack_cb(tail_col, r0, 2u, jb, jcnt); dispatch_tile(r0, 2u, tail_col, jcnt, cur_off, p_len, vec_len, first); r0 += 2u; }
+            while (num_dst - r0 >= 1u) { pack_cb(tail_col, r0, 1u, jb, jcnt); dispatch_tile(r0, 1u, tail_col, jcnt, cur_off, p_len, vec_len, first); r0 += 1u; }
+            sub += p_len;
+        }
+        jb += jcnt;
+    }
+}
+
+// Low-row aliased GF8 helper (num_dst <= 16): caps source batch at 8 (zero memcpy, fits 12-way L1d)
+// and caps dst tiles at 8 rows (<8,2> 128B wide tile) to eliminate 16-way L1d thrashing.
+CHEETAH_NOINLINE void gf256_matmul_aliased_small_512(uint8_t* const* dsts,
+                                                     uint32_t num_dst,
+                                                     const uint8_t* const* srcs,
+                                                     uint32_t num_src,
+                                                     const uint8_t* row_major_mat,
+                                                     size_t offset,
+                                                     size_t len,
+                                                     size_t chunk_bytes,
+                                                     bool row0_is_ones,
+                                                     bool col0_is_ones) noexcept {
+    constexpr uint32_t kAliasedJb = 8u;
+    const size_t c_step = (chunk_bytes > 0) ? chunk_bytes : len;
+    uint8_t col_buf[8u * kAliasedJb];
+    auto run_row_block = [&](uint32_t r0, uint32_t rcnt) {
+        const bool blk_row0 = row0_is_ones && (r0 == 0u);
+        for (size_t c_off = 0; c_off < len; ) {
+            const size_t c_len = min_sz(c_step, len - c_off);
+            const size_t vec_len = c_len & ~size_t(31u);
+            for (uint32_t jb = 0; jb < num_src; ) {
+                const uint32_t jcnt = min_u32(kAliasedJb, num_src - jb);
+                for (uint32_t j = 0; j < jcnt; ++j) {
+                    for (uint32_t r = 0; r < rcnt; ++r) {
+                        col_buf[j * rcnt + r] =
+                            row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+                    }
+                }
+                const bool first = (jb == 0u);
+                if (vec_len > 0) {
+                    uint8_t* const* d_ptr = dsts + r0;
+                    const uint8_t* const* s_ptr = srcs + jb;
+                    if (blk_row0) {
+                        switch (rcnt) {
+                            case 8: gf256_matmul_tile_wide<8, 2, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 6: gf256_matmul_tile_wide<6, 2, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 4: gf256_matmul_tile_wide<4, 4, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 3: gf256_matmul_tile_wide<3, 4, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 2: gf256_matmul_tile_wide<2, 4, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 1: gf256_matmul_tile_wide<1, 4, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            default: break;
+                        }
+                    } else {
+                        switch (rcnt) {
+                            case 8: gf256_matmul_tile_wide<8, 2, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 6: gf256_matmul_tile_wide<6, 2, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 4: gf256_matmul_tile_wide<4, 4, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 3: gf256_matmul_tile_wide<3, 4, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 2: gf256_matmul_tile_wide<2, 4, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            case 1: gf256_matmul_tile_wide<1, 4, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, vec_len, first, col0_is_ones); break;
+                            default: break;
+                        }
+                    }
+                }
+                for (size_t pos = vec_len; pos < c_len; ++pos) {
+                    const size_t cur = offset + c_off + pos;
+                    for (uint32_t r = 0; r < rcnt; ++r) {
+                        uint8_t acc = first ? 0u : dsts[r0 + r][cur];
+                        for (uint32_t j = 0; j < jcnt; ++j) {
+                            acc ^= gf256_mul(col_buf[j * rcnt + r], srcs[jb + j][cur]);
+                        }
+                        dsts[r0 + r][cur] = acc;
+                    }
+                }
+                jb += jcnt;
+            }
+            c_off += c_len;
+        }
+    };
+    uint32_t r = 0;
+    while (num_dst - r >= 8u) { run_row_block(r, 8u); r += 8u; }
+    while (num_dst - r >= 6u) { run_row_block(r, 6u); r += 6u; }
+    while (num_dst - r >= 4u) { run_row_block(r, 4u); r += 4u; }
+    while (num_dst - r >= 3u) { run_row_block(r, 3u); r += 3u; }
+    while (num_dst - r >= 2u) { run_row_block(r, 2u); r += 2u; }
+    while (num_dst - r >= 1u) { run_row_block(r, 1u); r += 1u; }
+}
+
+// XFER-01: 12-KiB L1d conflict-free source micro-panel for set-aliased GF16 matmul.
+// Packs JB=12 sources x 1024 B (= 12 x 2 planes x 512 B = 12 KiB contiguous stack panel) once
+// per (c_off, jb, sub), hoists tower twiddles once per (c_off, jb), and runs all dst row tiles!
+CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_512(uint8_t* const* dsts,
+                                                        uint32_t num_dst,
+                                                        const uint8_t* const* srcs,
+                                                        uint32_t num_src,
+                                                        const uint16_t* row_major_mat,
+                                                        uint8_t alpha,
+                                                        size_t offset,
+                                                        size_t len,
+                                                        bool planar_altmap,
+                                                        size_t chunk_bytes,
+                                                        bool row0_is_ones,
+                                                        bool col0_is_ones) noexcept {
+    constexpr uint32_t kPackJb = 24u;
+    constexpr size_t kPackTw = 512u;
+    constexpr uint32_t kHoistGroups8 = 4u;  // hoist up to 32 dst rows once per jb
+    alignas(64) uint8_t sp[kPackJb][kPackTw];
+    const uint8_t* sp_ptrs[kPackJb];
+    for (uint32_t j = 0u; j < kPackJb; ++j) sp_ptrs[j] = sp[j];
+
+    PackedTowerCoef hoist8[kHoistGroups8][8u * kPackJb];
+    PackedTowerCoef col_buf[8u * kPackJb];
+    uint8_t* dp[8];
+    (void)chunk_bytes;
+
+    auto run_tile = [&](uint32_t r0, uint32_t rcnt, const PackedTowerCoef* cm,
+                        uint32_t jcnt, size_t cur_off, size_t p_len, bool first) {
+        const bool blk_row0 = row0_is_ones && (r0 == 0u);
+        const bool eff_col0 = first && col0_is_ones;
+        for (uint32_t r = 0u; r < rcnt; ++r) dp[r] = dsts[r0 + r] + cur_off;
+        if (planar_altmap) {
+            if (blk_row0) {
+                switch (rcnt) {
+                    case 8: gf65536_matmul_tile_128B<8, true, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 6: gf65536_matmul_tile_128B<6, true, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 4: gf65536_matmul_tile_128B<4, true, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 3: gf65536_matmul_tile_128B<3, true, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 2: gf65536_matmul_tile_128B<2, true, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 1: gf65536_matmul_tile_128B<1, true, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    default: break;
+                }
+            } else {
+                switch (rcnt) {
+                    case 8: gf65536_matmul_tile_128B<8, true, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 6: gf65536_matmul_tile_128B<6, true, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 4: gf65536_matmul_tile_128B<4, true, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 3: gf65536_matmul_tile_128B<3, true, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 2: gf65536_matmul_tile_128B<2, true, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 1: gf65536_matmul_tile_128B<1, true, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    default: break;
+                }
+            }
+        } else {
+            if (blk_row0) {
+                switch (rcnt) {
+                    case 8: gf65536_matmul_tile_128B<8, false, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 6: gf65536_matmul_tile_128B<6, false, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 4: gf65536_matmul_tile_128B<4, false, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 3: gf65536_matmul_tile_128B<3, false, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 2: gf65536_matmul_tile_128B<2, false, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 1: gf65536_matmul_tile_128B<1, false, true>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    default: break;
+                }
+            } else {
+                switch (rcnt) {
+                    case 8: gf65536_matmul_tile_128B<8, false, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 6: gf65536_matmul_tile_128B<6, false, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 4: gf65536_matmul_tile_128B<4, false, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 3: gf65536_matmul_tile_128B<3, false, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 2: gf65536_matmul_tile_128B<2, false, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    case 1: gf65536_matmul_tile_128B<1, false, false>(dp, sp_ptrs, cm, jcnt, 0u, p_len, first, eff_col0); break;
+                    default: break;
+                }
+            }
+        }
+    };
+
+    auto pack_tw = [&](PackedTowerCoef* dst_cm, uint32_t r0, uint32_t rcnt, uint32_t jb,
+                       uint32_t jcnt) {
+        for (uint32_t j = 0u; j < jcnt; ++j) {
+            for (uint32_t r = 0u; r < rcnt; ++r) {
+                const uint16_t w = row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+                const TowerTwiddle tw = make_tower_twiddle(w, alpha);
+                dst_cm[j * rcnt + r] = PackedTowerCoef{tw.k0, tw.k1, tw.k2, 0};
+            }
+        }
+    };
+
+    for (uint32_t jb = 0u; jb < num_src; ) {
+        const uint32_t jcnt = min_u32(kPackJb, num_src - jb);
+        const bool first = (jb == 0u);
+        for (uint32_t g = 0u; g < kHoistGroups8 && (g + 1u) * 8u <= num_dst; ++g) {
+            pack_tw(hoist8[g], g * 8u, 8u, jb, jcnt);
+        }
+        for (size_t sub = 0u; sub < len; ) {
+            const size_t p_len = min_sz(kPackTw, len - sub);
+            const size_t cur_off = offset + sub;
+            for (uint32_t j = 0u; j < jcnt; ++j) {
+                pack_panel_bytes_512(sp[j], srcs[jb + j] + cur_off, p_len);
+            }
+            uint32_t r0 = 0u;
+            uint32_t g = 0u;
+            while (num_dst - r0 >= 8u) {
+                if (g < kHoistGroups8) {
+                    run_tile(r0, 8u, hoist8[g], jcnt, cur_off, p_len, first);
+                } else {
+                    pack_tw(col_buf, r0, 8u, jb, jcnt);
+                    run_tile(r0, 8u, col_buf, jcnt, cur_off, p_len, first);
+                }
+                r0 += 8u;
+                ++g;
+            }
+            while (num_dst - r0 >= 6u) { pack_tw(col_buf, r0, 6u, jb, jcnt); run_tile(r0, 6u, col_buf, jcnt, cur_off, p_len, first); r0 += 6u; }
+            while (num_dst - r0 >= 4u) { pack_tw(col_buf, r0, 4u, jb, jcnt); run_tile(r0, 4u, col_buf, jcnt, cur_off, p_len, first); r0 += 4u; }
+            while (num_dst - r0 >= 3u) { pack_tw(col_buf, r0, 3u, jb, jcnt); run_tile(r0, 3u, col_buf, jcnt, cur_off, p_len, first); r0 += 3u; }
+            while (num_dst - r0 >= 2u) { pack_tw(col_buf, r0, 2u, jb, jcnt); run_tile(r0, 2u, col_buf, jcnt, cur_off, p_len, first); r0 += 2u; }
+            while (num_dst - r0 >= 1u) { pack_tw(col_buf, r0, 1u, jb, jcnt); run_tile(r0, 1u, col_buf, jcnt, cur_off, p_len, first); r0 += 1u; }
+            sub += p_len;
+        }
+        jb += jcnt;
+    }
+}
+
+}  // namespace
+
 void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  uint32_t num_dst,
                                  const uint8_t* const* srcs,
@@ -843,6 +1354,18 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     if (num_dst == 0 || len == 0) return;
     if (num_src == 0) {
         for (uint32_t r = 0; r < num_dst; ++r) std::memset(dsts[r] + offset, 0, len);
+        return;
+    }
+    const bool aliased = (num_src >= 12u) && (len >= 1024u) &&
+                         matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
+    if (aliased) [[unlikely]] {
+        if (num_dst >= 9u) {
+            gf256_matmul_aliased_packed_512(dsts, num_dst, srcs, num_src, row_major_mat, offset,
+                                            len, row0_is_ones, col0_is_ones);
+        } else {
+            gf256_matmul_aliased_small_512(dsts, num_dst, srcs, num_src, row_major_mat, offset,
+                                           len, chunk_bytes, row0_is_ones, col0_is_ones);
+        }
         return;
     }
     const size_t c_step = (chunk_bytes > 0) ? chunk_bytes : len;
@@ -932,6 +1455,14 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
     if (num_dst == 0 || len == 0) return;
     if (num_src == 0) {
         for (uint32_t r = 0; r < num_dst; ++r) std::memset(dsts[r] + offset, 0, len);
+        return;
+    }
+    const bool aliased = (num_src >= 12u) && (len >= 1024u) &&
+                         matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
+    if (aliased && num_dst >= 9u) [[unlikely]] {
+        gf65536_matmul_aliased_packed_512(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
+                                          offset, len, planar_altmap, chunk_bytes, row0_is_ones,
+                                          col0_is_ones);
         return;
     }
     const size_t c_step = (chunk_bytes > 0) ? chunk_bytes : len;

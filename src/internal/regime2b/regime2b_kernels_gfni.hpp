@@ -262,6 +262,10 @@ void tower_r2_fwd_lo_only_gfni(uint8_t* x,
                                const uint8_t* y,
                                const TowerTwiddle& tw,
                                size_t bytes) noexcept;
+void tower_r2_inv_lo_only_gfni(uint8_t* __restrict x,
+                               const uint8_t* __restrict y,
+                               const TowerTwiddle& tw,
+                               size_t bytes) noexcept;
 void tower_r2_inv_zero_hi_gfni(uint8_t* x,
                                uint8_t* y,
                                const TowerTwiddle& tw,
@@ -438,6 +442,7 @@ void tower_xor_scale_inplace_gfni(uint8_t* dst, const uint8_t* xor_src, const To
 void tower_r2_fwd_gfni(uint8_t* x, uint8_t* y, const TowerTwiddle& tw, size_t bytes, size_t pf_bytes, uint8_t unroll) noexcept;
 void tower_r2_inv_gfni(uint8_t* x, uint8_t* y, const TowerTwiddle& tw, size_t bytes, size_t pf_bytes, uint8_t unroll) noexcept;
 void tower_r2_fwd_lo_only_gfni(uint8_t* x, const uint8_t* y, const TowerTwiddle& tw, size_t bytes) noexcept;
+void tower_r2_inv_lo_only_gfni(uint8_t* __restrict x, const uint8_t* __restrict y, const TowerTwiddle& tw, size_t bytes) noexcept;
 void tower_r2_inv_zero_hi_gfni(uint8_t* x, uint8_t* y, const TowerTwiddle& tw, uint8_t alpha, size_t bytes) noexcept;
 void tower_r2_fwd_oop_gfni(uint8_t* dx, uint8_t* dy, const uint8_t* sx, const uint8_t* sy, const TowerTwiddle& tw, size_t bytes) noexcept;
 void tower_r2_fwd_lo_only_oop_gfni(uint8_t* dx, const uint8_t* sx, const uint8_t* sy, const TowerTwiddle& tw, size_t bytes) noexcept;

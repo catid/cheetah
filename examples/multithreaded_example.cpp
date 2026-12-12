@@ -2,13 +2,17 @@
 
 #include "cheetah.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <thread>
 #include <vector>
 
 int main() {
+    try {
     const uint32_t K = 3072;           // Original shards
     const uint32_t R = 1024;           // Recovery shards (N = 4096)
     const size_t shard_bytes = 16384;  // 16 KiB per shard (~64 MiB codeword)
@@ -54,16 +58,31 @@ int main() {
         cheetah::Codec codec(K, R, shard_bytes, opts);
         cheetah::Workspace ws = codec.make_workspace(shard_bytes);
 
+        // Warmup iteration before timing to fault pages and wake worker threads.
+        if (const auto rc = codec.encode(shard_bytes, orig_ptrs, rec_ptrs, ws);
+            rc != CHEETAH_SUCCESS) {
+            std::fprintf(stderr, "warmup encode(%uT) failed: %s\n", nt, cheetah::result_string(rc));
+            return 1;
+        }
+        if (const auto rc = codec.decode(shard_bytes, dec_orig, dec_rec, out_ptrs, ws);
+            rc != CHEETAH_SUCCESS) {
+            std::fprintf(stderr, "warmup decode(%uT) failed: %s\n", nt, cheetah::result_string(rc));
+            return 1;
+        }
+
+        // Invalidate recovery outputs after warmup so the timed decode is verified fresh.
+        std::memset(out_slab.data(), 0, out_slab.size());
+
         const auto t0 = std::chrono::steady_clock::now();
         if (const auto rc = codec.encode(shard_bytes, orig_ptrs, rec_ptrs, ws);
             rc != CHEETAH_SUCCESS) {
-            std::fprintf(stderr, "encode(%uT) failed: %s\n", nt, cheetah::result_string(rc));
+            std::fprintf(stderr, "encode(%" PRIu32 "T) failed: %s\n", nt, cheetah::result_string(rc));
             return 1;
         }
         const auto t1 = std::chrono::steady_clock::now();
         if (const auto rc = codec.decode(shard_bytes, dec_orig, dec_rec, out_ptrs, ws);
             rc != CHEETAH_SUCCESS) {
-            std::fprintf(stderr, "decode(%uT) failed: %s\n", nt, cheetah::result_string(rc));
+            std::fprintf(stderr, "decode(%" PRIu32 "T) failed: %s\n", nt, cheetah::result_string(rc));
             return 1;
         }
         const auto t2 = std::chrono::steady_clock::now();
@@ -71,19 +90,24 @@ int main() {
         for (uint32_t i = 0; i < R; ++i) {
             const uint32_t idx = i * 3u;
             if (std::memcmp(orig_ptrs[idx], out_ptrs[idx], shard_bytes) != 0) {
-                std::fprintf(stderr, "Mismatch at shard %u (%uT)!\n", idx, nt);
+                std::fprintf(stderr, "Mismatch at shard %" PRIu32 " (%" PRIu32 "T)!\n", idx, nt);
                 return 1;
             }
         }
 
-        const double enc_s = std::chrono::duration<double>(t1 - t0).count();
-        const double dec_s = std::chrono::duration<double>(t2 - t1).count();
-        std::printf("[%2uT] (%u+%u) x %zu B via %-18s | enc %.2f GB/s goodput (%.2f GB/s wire) | "
+        const double enc_s = std::max(1e-9, std::chrono::duration<double>(t1 - t0).count());
+        const double dec_s = std::max(1e-9, std::chrono::duration<double>(t2 - t1).count());
+        std::printf("[%2" PRIu32 "T] (%" PRIu32 "+%" PRIu32 ") x %zu B via %-18s [%s] | enc %.2f GB/s goodput (%.2f GB/s wire) | "
                     "dec %.2f GB/s goodput (%.2f GB/s wire) | verified\n",
                     codec.num_threads(), K, R, shard_bytes,
                     cheetah::engine_name(codec.engine()),
+                    cheetah::isa_name(codec.isa()),
                     goodput_gb / enc_s, wire_gb / enc_s,
                     goodput_gb / dec_s, wire_gb / dec_s);
     }
     return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "multithreaded_example failed: %s\n", ex.what());
+        return 1;
+    }
 }

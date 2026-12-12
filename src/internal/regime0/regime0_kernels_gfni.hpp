@@ -30,6 +30,16 @@ void raid6_solve_two_data_inplace_gfni(uint8_t* __restrict buf_a,
                                        size_t offset,
                                        size_t len) noexcept;
 
+// Requires `len` to be a multiple of 64 bytes (standard 64B GF(2^16) stripe contract).
+void solve_two_data_inplace_gf65536_gfni(uint8_t* __restrict buf_a,
+                                         uint8_t* __restrict buf_b,
+                                         uint16_t coef_a_sp,
+                                         uint16_t coef_inv_diff,
+                                         uint8_t alpha,
+                                         bool planar_altmap,
+                                         size_t offset,
+                                         size_t len) noexcept;
+
 void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  uint32_t num_dst,
                                  const uint8_t* const* srcs,
@@ -83,6 +93,16 @@ void raid6_solve_two_data_inplace_gfni(uint8_t* __restrict buf_a,
                                        uint8_t coef_inv_diff,
                                        size_t offset,
                                        size_t len) noexcept;
+
+// Requires `len` to be a multiple of 64 bytes (standard 64B GF(2^16) stripe contract).
+void solve_two_data_inplace_gf65536_gfni(uint8_t* __restrict buf_a,
+                                         uint8_t* __restrict buf_b,
+                                         uint16_t coef_a_sp,
+                                         uint16_t coef_inv_diff,
+                                         uint8_t alpha,
+                                         bool planar_altmap,
+                                         size_t offset,
+                                         size_t len) noexcept;
 
 void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  uint32_t num_dst,

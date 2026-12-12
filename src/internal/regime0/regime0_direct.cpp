@@ -27,8 +27,472 @@ using r0_kns::gf65536_matmul_dispatch_range;
 using r0_kns::raid5_xor_stripe;
 using r0_kns::raid6_pq_stripe;
 using r0_kns::raid6_solve_two_data_inplace_gfni;
+using r0_kns::solve_two_data_inplace_gf65536_gfni;
 
 namespace {
+
+// Explicit #1909 normalized-Cauchy row-0 / col-0 all-ones checks.
+CHEETAH_NOINLINE_NOVEC bool direct_row0_all_ones_u8(const std::vector<uint8_t>& mat,
+                                                    uint32_t K,
+                                                    uint32_t M) noexcept {
+    if (K == 0u || M == 0u || mat.size() < static_cast<size_t>(M) * K) return false;
+    for (uint32_t j = 0u; j < K; ++j) {
+        if (mat[j] != uint8_t{1u}) return false;
+    }
+    return true;
+}
+
+CHEETAH_NOINLINE_NOVEC bool direct_col0_all_ones_u8(const std::vector<uint8_t>& mat,
+                                                    uint32_t K,
+                                                    uint32_t M) noexcept {
+    if (K == 0u || M == 0u || mat.size() < static_cast<size_t>(M) * K) return false;
+    for (uint32_t r = 0u; r < M; ++r) {
+        if (mat[static_cast<size_t>(r) * K] != uint8_t{1u}) return false;
+    }
+    return true;
+}
+
+CHEETAH_NOINLINE_NOVEC bool direct_is_normalized_cauchy_u8(const std::vector<uint8_t>& mat,
+                                                           uint32_t K,
+                                                           uint32_t M,
+                                                           bool is_raid5,
+                                                           bool is_raid6) noexcept {
+    if (is_raid5 || is_raid6 || M < 3u || K == 0u || K + M > 256u) return false;
+    if (!direct_row0_all_ones_u8(mat, K, M) || !direct_col0_all_ones_u8(mat, K, M)) return false;
+    if (K >= 2u) {
+        const uint8_t k8 = static_cast<uint8_t>(K);
+        const uint8_t inv_k = gf256_inv(k8);
+        const uint8_t x1 = static_cast<uint8_t>(K + 1u);
+        const uint8_t rs1 = gf256_mul(x1, inv_k);
+        for (uint32_t j = 1u; j < K; ++j) {
+            const uint8_t j8 = static_cast<uint8_t>(j);
+            const uint8_t expected =
+                gf256_mul(gf256_mul(rs1, static_cast<uint8_t>(k8 ^ j8)),
+                          gf256_inv(static_cast<uint8_t>(x1 ^ j8)));
+            if (mat[static_cast<size_t>(K) + j] != expected) return false;
+        }
+        const uint8_t k_xor_1 = static_cast<uint8_t>(k8 ^ uint8_t{1u});
+        for (uint32_t r = 2u; r < M; ++r) {
+            const uint8_t xr = static_cast<uint8_t>(K + r);
+            const uint8_t expected =
+                gf256_mul(gf256_mul(gf256_mul(xr, inv_k), k_xor_1),
+                          gf256_inv(static_cast<uint8_t>(xr ^ uint8_t{1u})));
+            if (mat[static_cast<size_t>(r) * K + 1u] != expected) return false;
+        }
+    }
+    return true;
+}
+
+CHEETAH_NOINLINE_NOVEC bool direct_row0_all_ones_u16(const std::vector<uint16_t>& mat,
+                                                     uint32_t K,
+                                                     uint32_t M) noexcept {
+    if (K == 0u || M == 0u || mat.size() < static_cast<size_t>(M) * K) return false;
+    for (uint32_t j = 0u; j < K; ++j) {
+        if (mat[j] != uint16_t{1u}) return false;
+    }
+    return true;
+}
+
+CHEETAH_NOINLINE_NOVEC bool direct_col0_all_ones_u16(const std::vector<uint16_t>& mat,
+                                                     uint32_t K,
+                                                     uint32_t M) noexcept {
+    if (K == 0u || M == 0u || mat.size() < static_cast<size_t>(M) * K) return false;
+    for (uint32_t r = 0u; r < M; ++r) {
+        if (mat[static_cast<size_t>(r) * K] != uint16_t{1u}) return false;
+    }
+    return true;
+}
+
+CHEETAH_NOINLINE_NOVEC bool direct_is_normalized_cauchy_u16(const std::vector<uint16_t>& mat,
+                                                            uint32_t K,
+                                                            uint32_t M,
+                                                            uint8_t alpha,
+                                                            bool is_raid5) noexcept {
+    if (is_raid5 || M < 2u || K == 0u || K + M > 65536u) return false;
+    if (!direct_row0_all_ones_u16(mat, K, M) || !direct_col0_all_ones_u16(mat, K, M)) return false;
+    if (K >= 2u) {
+        const uint16_t k16 = static_cast<uint16_t>(K);
+        const uint16_t inv_k = tower_inv(k16, alpha);
+        const uint16_t x1 = static_cast<uint16_t>(K + 1u);
+        const uint16_t rs1 = tower_mul(x1, inv_k, alpha);
+        for (uint32_t j = 1u; j < K; ++j) {
+            const uint16_t j16 = static_cast<uint16_t>(j);
+            const uint16_t num = tower_mul(rs1, static_cast<uint16_t>(k16 ^ j16), alpha);
+            const uint16_t expected =
+                tower_mul(num, tower_inv(static_cast<uint16_t>(x1 ^ j16), alpha), alpha);
+            if (mat[static_cast<size_t>(K) + j] != expected) return false;
+        }
+        const uint16_t k_xor_1 = static_cast<uint16_t>(k16 ^ uint16_t{1u});
+        for (uint32_t r = 2u; r < M; ++r) {
+            const uint16_t xr = static_cast<uint16_t>(K + r);
+            const uint16_t num = tower_mul(tower_mul(xr, inv_k, alpha), k_xor_1, alpha);
+            const uint16_t expected =
+                tower_mul(num, tower_inv(static_cast<uint16_t>(xr ^ uint16_t{1u}), alpha), alpha);
+            if (mat[static_cast<size_t>(r) * K + 1u] != expected) return false;
+        }
+    }
+    return true;
+}
+
+// O(e^2) partial-fraction inverse of normalized Cauchy submatrix over GF(2^8):
+//   B[a, b] = ((Y_a / K) * (K ^ X_b)) / (Y_a ^ X_b),  Y_a = K + surv_parity[a], X_b = erased_data[b].
+//   Verifies every used submatrix entry B[a, b] against `parity_mat` in O(e^2) (zero false positives).
+//   (B^{-1})[b, a] = alpha[b] * beta[a] / (Y_a ^ X_b).
+CHEETAH_NOINLINE_NOVEC bool gf256_invert_cauchy_normalized_ws(
+    uint8_t* inv,
+    const uint8_t* parity_mat,
+    const uint32_t* erased_data,
+    const uint32_t* surv_parity,
+    uint32_t ed,
+    uint32_t K) noexcept {
+    if (ed == 0u) return true;
+    if (!parity_mat || ed > 256u || K == 0u || K >= 256u) return false;
+    const uint8_t k8 = static_cast<uint8_t>(K);
+    const uint8_t inv_k8 = gf256_inv(k8);
+    for (uint32_t a = 0u; a < ed; ++a) {
+        const uint8_t ya = static_cast<uint8_t>(K + surv_parity[a]);
+        const uint8_t row_scale = gf256_mul(ya, inv_k8);
+        const uint8_t* prow = parity_mat + static_cast<size_t>(surv_parity[a]) * K;
+        for (uint32_t b = 0u; b < ed; ++b) {
+            const uint8_t xb = static_cast<uint8_t>(erased_data[b]);
+            const uint8_t diff = static_cast<uint8_t>(ya ^ xb);
+            if (diff == 0u) return false;
+            const uint8_t expected =
+                gf256_mul(gf256_mul(row_scale, static_cast<uint8_t>(k8 ^ xb)), gf256_inv(diff));
+            if (prow[erased_data[b]] != expected) return false;
+        }
+    }
+    uint8_t alpha[256];
+    uint8_t beta[256];
+    for (uint32_t b = 0u; b < ed; ++b) {
+        const uint8_t xb = static_cast<uint8_t>(erased_data[b]);
+        uint8_t num = 1u;
+        for (uint32_t a = 0u; a < ed; ++a) {
+            const uint8_t ya = static_cast<uint8_t>(K + surv_parity[a]);
+            num = gf256_mul(num, static_cast<uint8_t>(xb ^ ya));
+        }
+        uint8_t den = static_cast<uint8_t>(k8 ^ xb);
+        for (uint32_t u = 0u; u < ed; ++u) {
+            if (u == b) continue;
+            den = gf256_mul(den, static_cast<uint8_t>(xb ^ static_cast<uint8_t>(erased_data[u])));
+        }
+        if (den == 0u) return false;
+        alpha[b] = gf256_mul(num, gf256_inv(den));
+    }
+    for (uint32_t a = 0u; a < ed; ++a) {
+        const uint8_t ya = static_cast<uint8_t>(K + surv_parity[a]);
+        uint8_t num = k8;
+        for (uint32_t b = 0u; b < ed; ++b) {
+            num = gf256_mul(num, static_cast<uint8_t>(ya ^ static_cast<uint8_t>(erased_data[b])));
+        }
+        uint8_t den = ya;
+        for (uint32_t v = 0u; v < ed; ++v) {
+            if (v == a) continue;
+            den = gf256_mul(
+                den, static_cast<uint8_t>(ya ^ static_cast<uint8_t>(K + surv_parity[v])));
+        }
+        if (den == 0u) return false;
+        beta[a] = gf256_mul(num, gf256_inv(den));
+    }
+    for (uint32_t b = 0u; b < ed; ++b) {
+        const uint8_t xb = static_cast<uint8_t>(erased_data[b]);
+        const uint8_t ab = alpha[b];
+        uint8_t* row = inv + static_cast<size_t>(b) * ed;
+        for (uint32_t a = 0u; a < ed; ++a) {
+            const uint8_t ya = static_cast<uint8_t>(K + surv_parity[a]);
+            const uint8_t diff = static_cast<uint8_t>(ya ^ xb);
+            if (diff == 0u) return false;
+            row[a] = gf256_mul(gf256_mul(ab, beta[a]), gf256_inv(diff));
+        }
+    }
+    return true;
+}
+
+// O(e*K) merged single-pass normalized-Cauchy repair matrix over GF(2^8):
+//   maps [surv_data[0..sd-1], surv_parity[0..ed-1]] (K columns) -> erased_data[0..ed-1] (ed rows).
+//   Verifies all `ed` selected parity rows against `parity_mat` in O(e*K) (zero false positives).
+CHEETAH_NOINLINE_NOVEC bool gf256_build_cauchy_merged_repair(
+    uint8_t* merged_mat,
+    const uint8_t* parity_mat,
+    const uint32_t* erased_data,
+    uint32_t ed,
+    const uint32_t* surv_data,
+    uint32_t sd,
+    const uint32_t* surv_parity,
+    uint32_t K) noexcept {
+    if (ed == 0u) return true;
+    if (!parity_mat || sd + ed != K || ed > 256u || K == 0u || K >= 256u) return false;
+    const uint8_t k8 = static_cast<uint8_t>(K);
+    const uint8_t inv_k8 = gf256_inv(k8);
+    for (uint32_t a = 0u; a < ed; ++a) {
+        const uint8_t ya = static_cast<uint8_t>(K + surv_parity[a]);
+        const uint8_t row_scale = gf256_mul(ya, inv_k8);
+        const uint8_t* prow = parity_mat + static_cast<size_t>(surv_parity[a]) * K;
+        for (uint32_t j = 0u; j < K; ++j) {
+            const uint8_t j8 = static_cast<uint8_t>(j);
+            const uint8_t diff = static_cast<uint8_t>(ya ^ j8);
+            if (diff == 0u) return false;
+            const uint8_t expected =
+                gf256_mul(gf256_mul(row_scale, static_cast<uint8_t>(k8 ^ j8)), gf256_inv(diff));
+            if (prow[j] != expected) return false;
+        }
+    }
+    uint8_t alpha[256];
+    uint8_t beta[256];
+    for (uint32_t b = 0u; b < ed; ++b) {
+        const uint8_t xb = static_cast<uint8_t>(erased_data[b]);
+        uint8_t num = 1u;
+        for (uint32_t a = 0u; a < ed; ++a) {
+            num = gf256_mul(num, static_cast<uint8_t>(xb ^ static_cast<uint8_t>(K + surv_parity[a])));
+        }
+        uint8_t den = static_cast<uint8_t>(k8 ^ xb);
+        for (uint32_t u = 0u; u < ed; ++u) {
+            if (u == b) continue;
+            den = gf256_mul(den, static_cast<uint8_t>(xb ^ static_cast<uint8_t>(erased_data[u])));
+        }
+        if (den == 0u) return false;
+        alpha[b] = gf256_mul(num, gf256_inv(den));
+    }
+    for (uint32_t a = 0u; a < ed; ++a) {
+        const uint8_t ya = static_cast<uint8_t>(K + surv_parity[a]);
+        uint8_t num = k8;
+        for (uint32_t b = 0u; b < ed; ++b) {
+            num = gf256_mul(num, static_cast<uint8_t>(ya ^ static_cast<uint8_t>(erased_data[b])));
+        }
+        uint8_t den = ya;
+        for (uint32_t v = 0u; v < ed; ++v) {
+            if (v == a) continue;
+            den = gf256_mul(
+                den, static_cast<uint8_t>(ya ^ static_cast<uint8_t>(K + surv_parity[v])));
+        }
+        if (den == 0u) return false;
+        beta[a] = gf256_mul(num, gf256_inv(den));
+    }
+    uint8_t gamma[256];
+    for (uint32_t c = 0u; c < sd; ++c) {
+        const uint8_t z = static_cast<uint8_t>(surv_data[c]);
+        uint8_t num = static_cast<uint8_t>(k8 ^ z);
+        uint8_t den = 1u;
+        for (uint32_t u = 0u; u < ed; ++u) {
+            num = gf256_mul(num, static_cast<uint8_t>(z ^ static_cast<uint8_t>(erased_data[u])));
+            den = gf256_mul(den, static_cast<uint8_t>(z ^ static_cast<uint8_t>(K + surv_parity[u])));
+        }
+        if (den == 0u) return false;
+        gamma[c] = gf256_mul(num, gf256_inv(den));
+    }
+    for (uint32_t b = 0u; b < ed; ++b) {
+        const uint8_t xb = static_cast<uint8_t>(erased_data[b]);
+        const uint8_t ab = alpha[b];
+        uint8_t* row = merged_mat + static_cast<size_t>(b) * K;
+        for (uint32_t c = 0u; c < sd; ++c) {
+            const uint8_t z = static_cast<uint8_t>(surv_data[c]);
+            const uint8_t diff = static_cast<uint8_t>(xb ^ z);
+            if (diff == 0u) return false;
+            row[c] = gf256_mul(gf256_mul(ab, gamma[c]), gf256_inv(diff));
+        }
+        for (uint32_t a = 0u; a < ed; ++a) {
+            const uint8_t ya = static_cast<uint8_t>(K + surv_parity[a]);
+            const uint8_t diff = static_cast<uint8_t>(ya ^ xb);
+            if (diff == 0u) return false;
+            row[sd + a] = gf256_mul(gf256_mul(ab, beta[a]), gf256_inv(diff));
+        }
+    }
+    return true;
+}
+
+// O(e^2) partial-fraction inverse of normalized Cauchy submatrix over GF(2^16) tower.
+// For ed >= 2, `scratch_2ed` must provide at least `2 * ed` uint16_t entries (fits inside `b_mat`).
+// Verifies every used submatrix entry B[a, b] against `parity_mat` in O(e^2) (zero false positives).
+CHEETAH_NOINLINE_NOVEC bool gf65536_invert_cauchy_normalized_ws(
+    uint16_t* inv,
+    uint16_t* scratch_2ed,
+    const uint16_t* parity_mat,
+    const uint32_t* erased_data,
+    const uint32_t* surv_parity,
+    uint32_t ed,
+    uint32_t K,
+    uint8_t tower_alpha) noexcept {
+    if (ed == 0u) return true;
+    if (!parity_mat || K == 0u || K >= 65536u) return false;
+    const uint16_t k16 = static_cast<uint16_t>(K);
+    const uint16_t inv_k16 = tower_inv(k16, tower_alpha);
+    for (uint32_t a = 0u; a < ed; ++a) {
+        const uint16_t ya = static_cast<uint16_t>(K + surv_parity[a]);
+        const uint16_t row_scale = tower_mul(ya, inv_k16, tower_alpha);
+        const uint16_t* prow = parity_mat + static_cast<size_t>(surv_parity[a]) * K;
+        for (uint32_t b = 0u; b < ed; ++b) {
+            const uint16_t xb = static_cast<uint16_t>(erased_data[b]);
+            const uint16_t diff = static_cast<uint16_t>(ya ^ xb);
+            if (diff == 0u) return false;
+            const uint16_t expected = tower_mul(
+                tower_mul(row_scale, static_cast<uint16_t>(k16 ^ xb), tower_alpha),
+                tower_inv(diff, tower_alpha), tower_alpha);
+            if (prow[erased_data[b]] != expected) return false;
+        }
+    }
+    if (ed == 1u) {
+        const uint16_t xb = static_cast<uint16_t>(erased_data[0]);
+        const uint16_t ya = static_cast<uint16_t>(K + surv_parity[0]);
+        const uint16_t num = tower_mul(k16, static_cast<uint16_t>(ya ^ xb), tower_alpha);
+        const uint16_t den = tower_mul(ya, static_cast<uint16_t>(k16 ^ xb), tower_alpha);
+        if (den == 0u) return false;
+        inv[0] = tower_mul(num, tower_inv(den, tower_alpha), tower_alpha);
+        return true;
+    }
+    uint16_t* alpha_w = scratch_2ed;
+    uint16_t* beta_w = scratch_2ed + ed;
+    for (uint32_t b = 0u; b < ed; ++b) {
+        const uint16_t xb = static_cast<uint16_t>(erased_data[b]);
+        uint16_t num = 1u;
+        for (uint32_t a = 0u; a < ed; ++a) {
+            const uint16_t ya = static_cast<uint16_t>(K + surv_parity[a]);
+            num = tower_mul(num, static_cast<uint16_t>(xb ^ ya), tower_alpha);
+        }
+        uint16_t den = static_cast<uint16_t>(k16 ^ xb);
+        for (uint32_t u = 0u; u < ed; ++u) {
+            if (u == b) continue;
+            den = tower_mul(den, static_cast<uint16_t>(xb ^ static_cast<uint16_t>(erased_data[u])),
+                            tower_alpha);
+        }
+        if (den == 0u) return false;
+        alpha_w[b] = tower_mul(num, tower_inv(den, tower_alpha), tower_alpha);
+    }
+    for (uint32_t a = 0u; a < ed; ++a) {
+        const uint16_t ya = static_cast<uint16_t>(K + surv_parity[a]);
+        uint16_t num = k16;
+        for (uint32_t b = 0u; b < ed; ++b) {
+            num = tower_mul(num, static_cast<uint16_t>(ya ^ static_cast<uint16_t>(erased_data[b])),
+                            tower_alpha);
+        }
+        uint16_t den = ya;
+        for (uint32_t v = 0u; v < ed; ++v) {
+            if (v == a) continue;
+            den = tower_mul(
+                den, static_cast<uint16_t>(ya ^ static_cast<uint16_t>(K + surv_parity[v])),
+                tower_alpha);
+        }
+        if (den == 0u) return false;
+        beta_w[a] = tower_mul(num, tower_inv(den, tower_alpha), tower_alpha);
+    }
+    for (uint32_t b = 0u; b < ed; ++b) {
+        const uint16_t xb = static_cast<uint16_t>(erased_data[b]);
+        const uint16_t ab = alpha_w[b];
+        uint16_t* row = inv + static_cast<size_t>(b) * ed;
+        for (uint32_t a = 0u; a < ed; ++a) {
+            const uint16_t ya = static_cast<uint16_t>(K + surv_parity[a]);
+            const uint16_t diff = static_cast<uint16_t>(ya ^ xb);
+            if (diff == 0u) return false;
+            row[a] = tower_mul(tower_mul(ab, beta_w[a], tower_alpha),
+                               tower_inv(diff, tower_alpha), tower_alpha);
+        }
+    }
+    return true;
+}
+
+// O(e*K) merged single-pass normalized-Cauchy repair matrix over GF(2^16) tower.
+// Verifies all `ed` selected parity rows against `parity_mat` in O(e*K) (zero false positives).
+CHEETAH_NOINLINE_NOVEC bool gf65536_build_cauchy_merged_repair(
+    uint16_t* merged_mat,
+    const uint16_t* parity_mat,
+    const uint32_t* erased_data,
+    uint32_t ed,
+    const uint32_t* surv_data,
+    uint32_t sd,
+    const uint32_t* surv_parity,
+    uint32_t K,
+    uint8_t tower_alpha) {
+    if (ed == 0u) return true;
+    if (!parity_mat || sd + ed != K || K == 0u || K >= 65536u) return false;
+    const uint16_t k16 = static_cast<uint16_t>(K);
+    const uint16_t inv_k16 = tower_inv(k16, tower_alpha);
+    for (uint32_t a = 0u; a < ed; ++a) {
+        const uint16_t ya = static_cast<uint16_t>(K + surv_parity[a]);
+        const uint16_t row_scale = tower_mul(ya, inv_k16, tower_alpha);
+        const uint16_t* prow = parity_mat + static_cast<size_t>(surv_parity[a]) * K;
+        for (uint32_t j = 0u; j < K; ++j) {
+            const uint16_t j16 = static_cast<uint16_t>(j);
+            const uint16_t diff = static_cast<uint16_t>(ya ^ j16);
+            if (diff == 0u) return false;
+            const uint16_t expected = tower_mul(
+                tower_mul(row_scale, static_cast<uint16_t>(k16 ^ j16), tower_alpha),
+                tower_inv(diff, tower_alpha), tower_alpha);
+            if (prow[j] != expected) return false;
+        }
+    }
+    std::vector<uint16_t> alpha_w(ed);
+    std::vector<uint16_t> beta_w(ed);
+    std::vector<uint16_t> gamma_w(sd);
+    for (uint32_t b = 0u; b < ed; ++b) {
+        const uint16_t xb = static_cast<uint16_t>(erased_data[b]);
+        uint16_t num = 1u;
+        for (uint32_t a = 0u; a < ed; ++a) {
+            num = tower_mul(
+                num, static_cast<uint16_t>(xb ^ static_cast<uint16_t>(K + surv_parity[a])),
+                tower_alpha);
+        }
+        uint16_t den = static_cast<uint16_t>(k16 ^ xb);
+        for (uint32_t u = 0u; u < ed; ++u) {
+            if (u == b) continue;
+            den = tower_mul(den, static_cast<uint16_t>(xb ^ static_cast<uint16_t>(erased_data[u])),
+                            tower_alpha);
+        }
+        if (den == 0u) return false;
+        alpha_w[b] = tower_mul(num, tower_inv(den, tower_alpha), tower_alpha);
+    }
+    for (uint32_t a = 0u; a < ed; ++a) {
+        const uint16_t ya = static_cast<uint16_t>(K + surv_parity[a]);
+        uint16_t num = k16;
+        for (uint32_t b = 0u; b < ed; ++b) {
+            num = tower_mul(num, static_cast<uint16_t>(ya ^ static_cast<uint16_t>(erased_data[b])),
+                            tower_alpha);
+        }
+        uint16_t den = ya;
+        for (uint32_t v = 0u; v < ed; ++v) {
+            if (v == a) continue;
+            den = tower_mul(
+                den, static_cast<uint16_t>(ya ^ static_cast<uint16_t>(K + surv_parity[v])),
+                tower_alpha);
+        }
+        if (den == 0u) return false;
+        beta_w[a] = tower_mul(num, tower_inv(den, tower_alpha), tower_alpha);
+    }
+    for (uint32_t c = 0u; c < sd; ++c) {
+        const uint16_t z = static_cast<uint16_t>(surv_data[c]);
+        uint16_t num = static_cast<uint16_t>(k16 ^ z);
+        uint16_t den = 1u;
+        for (uint32_t u = 0u; u < ed; ++u) {
+            num = tower_mul(num, static_cast<uint16_t>(z ^ static_cast<uint16_t>(erased_data[u])),
+                            tower_alpha);
+            den = tower_mul(
+                den, static_cast<uint16_t>(z ^ static_cast<uint16_t>(K + surv_parity[u])),
+                tower_alpha);
+        }
+        if (den == 0u) return false;
+        gamma_w[c] = tower_mul(num, tower_inv(den, tower_alpha), tower_alpha);
+    }
+    for (uint32_t b = 0u; b < ed; ++b) {
+        const uint16_t xb = static_cast<uint16_t>(erased_data[b]);
+        const uint16_t ab = alpha_w[b];
+        uint16_t* row = merged_mat + static_cast<size_t>(b) * K;
+        for (uint32_t c = 0u; c < sd; ++c) {
+            const uint16_t z = static_cast<uint16_t>(surv_data[c]);
+            const uint16_t diff = static_cast<uint16_t>(xb ^ z);
+            if (diff == 0u) return false;
+            row[c] = tower_mul(tower_mul(ab, gamma_w[c], tower_alpha),
+                               tower_inv(diff, tower_alpha), tower_alpha);
+        }
+        for (uint32_t a = 0u; a < ed; ++a) {
+            const uint16_t ya = static_cast<uint16_t>(K + surv_parity[a]);
+            const uint16_t diff = static_cast<uint16_t>(ya ^ xb);
+            if (diff == 0u) return false;
+            row[sd + a] = tower_mul(tower_mul(ab, beta_w[a], tower_alpha),
+                                    tower_inv(diff, tower_alpha), tower_alpha);
+        }
+    }
+    return true;
+}
+
+constexpr size_t kPreparedDirectMaxCoeffBytes = size_t{4u} * 1024u * 1024u;
 
 // Zero-allocation Gauss-Jordan inversion over GF(2^8).
 // Overwrites `mat` in place; writes inverse into `inv`.
@@ -138,10 +602,12 @@ inline bool is_aligned64_ptr(const void* p) noexcept {
     return (reinterpret_cast<uintptr_t>(p) & size_t{63u}) == 0u;
 }
 
-inline size_t clamp_chunk_bytes(size_t req) noexcept {
-    size_t c = (req == 0) ? kDefaultChunkBytes : req;
+inline uint32_t clamp_chunk_bytes(size_t req) noexcept {
+    constexpr size_t kMaxChunkBytes = size_t{0xFFFFFFC0u};
+    size_t c = (req == 0u) ? kDefaultChunkBytes : req;
+    if (c >= kMaxChunkBytes) return static_cast<uint32_t>(kMaxChunkBytes);
     c = (c + 63u) & ~size_t(63u);
-    return std::max<size_t>(64u, c);
+    return static_cast<uint32_t>(std::max<size_t>(64u, c));
 }
 
 constexpr uint32_t kDirectGF16VerifyStackMaxK = 1024u;
@@ -462,6 +928,45 @@ void regime0_matmul_gf65536_gfni(uint8_t* const* dsts,
 namespace avx512_backend {
 #endif
 
+struct Regime0RepairAccess {
+    static const RepairPlanVtable vtable_gf256;
+    static const RepairPlanVtable vtable_gf65536;
+
+    static size_t workspace_bytes_gf256(const IErasureCodec* codec,
+                                        const void* ctx,
+                                        const PreparedRepairPlan& plan,
+                                        size_t shard_bytes) noexcept;
+    static CodecStatus prepare_gf256(const IErasureCodec* codec,
+                                     const void* ctx,
+                                     const uint8_t* erased_mask,
+                                     DecodeMode mode,
+                                     PreparedRepairPlan& out_plan);
+    static CodecStatus execute_gf256(const IErasureCodec* codec,
+                                     const void* ctx,
+                                     const PreparedRepairPlan& plan,
+                                     uint8_t* const* shards,
+                                     size_t shard_bytes,
+                                     CodecWorkspace& workspace,
+                                     PinnedThreadPool* pool);
+
+    static size_t workspace_bytes_gf65536(const IErasureCodec* codec,
+                                          const void* ctx,
+                                          const PreparedRepairPlan& plan,
+                                          size_t shard_bytes) noexcept;
+    static CodecStatus prepare_gf65536(const IErasureCodec* codec,
+                                       const void* ctx,
+                                       const uint8_t* erased_mask,
+                                       DecodeMode mode,
+                                       PreparedRepairPlan& out_plan);
+    static CodecStatus execute_gf65536(const IErasureCodec* codec,
+                                       const void* ctx,
+                                       const PreparedRepairPlan& plan,
+                                       uint8_t* const* shards,
+                                       size_t shard_bytes,
+                                       CodecWorkspace& workspace,
+                                       PinnedThreadPool* pool);
+};
+
 // ============================================================================
 // Regime0DirectGF256 Implementation
 // ============================================================================
@@ -484,6 +989,8 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
     cfg_.chunk_bytes = static_cast<uint32_t>(clamp_chunk_bytes(chunk_bytes));
     cfg_.use_planar_layout = false;
     cfg_.basis.field_bits = 8;
+
+    set_repair_plan_vtable(&Regime0RepairAccess::vtable_gf256, nullptr);
 
     if (!custom_eval_points.empty() && custom_eval_points.size() != N) {
         throw std::invalid_argument("Regime0DirectGF256: custom_eval_points.size() != N");
@@ -838,7 +1345,11 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
         return CodecStatus::Ok;
     }
 
-    // General decode via O(E_D^3) Systematic Schur Complement (100% zero heap allocations!).
+    // General decode (M >= 3):
+    //   - Explicitly verify row-0 / col-0 all-ones normalized Cauchy (#1909).
+    //   - ed == 1 surviving row-0 -> pure XOR (0 muls); lost row-0 -> 1-pass 1-row matmul.
+    //   - ed == 2 surviving row-0 -> 1-MAC + 1-XOR (raid6_pq_stripe + inplace 2x2 solve).
+    //   - ed >= 3 (or ed == 2 lost row-0) -> O(e^2) scaled-Cauchy inverse + Schur complement.
     uint8_t* b_mat = ws_s.b_mat;
     uint8_t* b_inv = ws_s.b_inv;
     uint8_t* syn_mat = ws_s.syn_mat;
@@ -851,130 +1362,246 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
     uint8_t* syn_buf = ws_s.syn_buf;
     const size_t syn_tile = ws_s.syn_tile;
 
+    const bool row0_ones = direct_row0_all_ones_u8(parity_mat_, cfg_.K, cfg_.M);
+    const bool col0_ones = direct_col0_all_ones_u8(parity_mat_, cfg_.K, cfg_.M);
+    const bool is_norm_cauchy = direct_is_normalized_cauchy_u8(
+        parity_mat_, cfg_.K, cfg_.M, is_raid5_fastpath_, is_raid6_fastpath_);
+
     if (ed > 0) {
         if (sp < ed) {
             return CodecStatus::TooManyErasures;
         }
-        for (uint32_t a = 0; a < ed; ++a) {
-            const uint8_t* prow = parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
-            for (uint32_t b = 0; b < ed; ++b) {
-                b_mat[static_cast<size_t>(a) * ed + b] = prow[erased_data[b]];
-            }
-        }
-        if (!gf256_invert_matrix_ws(b_mat, b_inv, ed)) {
-            return CodecStatus::InternalError;
-        }
-        for (uint32_t a = 0; a < ed; ++a) {
-            dst_ptrs[a] = shards[erased_data[a]];
-        }
+        bool handled_fast = false;
 
-        if (sd == 0) {
-            for (uint32_t a = 0; a < ed; ++a) {
-                syn_rptrs[a] = shards[cfg_.K + surv_parity[a]];
-            }
-            run_matmul_2d_parallel(cfg_.K, ed, shard_bytes, pool,
-                                   [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                                       gf256_matmul_dispatch_range(
-                                           dst_ptrs + r0, rcnt, syn_rptrs, ed,
-                                           b_inv + static_cast<size_t>(r0) * ed, off, len, cb);
-                                   });
-        } else {
-            for (uint32_t c = 0; c < sd; ++c) {
-                srcs_buf[c] = shards[surv_data[c]];
-            }
-            for (uint32_t a = 0; a < ed; ++a) {
-                const uint8_t* prow =
-                    parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
-                uint8_t* srow = syn_mat + static_cast<size_t>(a) * sd;
-                for (uint32_t c = 0; c < sd; ++c) {
-                    srow[c] = prow[surv_data[c]];
-                }
-            }
-
-            const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool, ed);
-            const bool use_two_phase =
-                has_syn_buf &&
-                (ed > 32u ||
-                 (active_t > 1u && (shard_bytes / 64u) < active_t && ed > 1u));
-            if (!use_two_phase) {
-                // 1D fused L1d-local syndrome + B^{-1} solve (ed <= 32, stack-only, zero allocs!).
-                run_stripe_parallel_active(active_t, shard_bytes, pool, [&](size_t off, size_t len) {
-                    constexpr size_t kSub = 256;
-                    alignas(64) uint8_t stack_syn[32u * kSub];
-                    uint8_t* dst_sub_ptrs[32];
-                    const uint8_t* syn_ptrs[32];
-
-                    for (size_t outer = 0; outer < len; outer += cb) {
-                        const size_t olen = std::min(cb, len - outer);
-                        gf256_matmul_dispatch_range(dst_ptrs, ed, srcs_buf, sd,
-                                                    syn_mat, off + outer, olen, olen);
-                        for (uint32_t a = 0; a < ed; ++a) {
-                            const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[a]]};
-                            raid5_xor_stripe(dst_ptrs[a], p_one, 1, off + outer, olen, false);
-                        }
-                        for (size_t sub = 0; sub < olen; sub += kSub) {
-                            const size_t slen = std::min(kSub, olen - sub);
-                            const size_t cur = off + outer + sub;
-                            for (uint32_t a = 0; a < ed; ++a) {
-                                uint8_t* buf = stack_syn + static_cast<size_t>(a) * slen;
-                                copy_shard_avx2(buf, dst_ptrs[a] + cur, slen);
-                                syn_ptrs[a] = buf;
-                                dst_sub_ptrs[a] = dst_ptrs[a] + cur;
+        if (ed == 1u) {
+            const uint32_t ea = erased_data[0];
+            if (row0_ones && surv_parity[0] == 0u) {
+                if (sd == 0u) {
+                    run_stripe_parallel(1u, shard_bytes, pool, [&](size_t off, size_t len) {
+                        copy_shard_avx2(shards[ea] + off, shards[cfg_.K] + off, len);
+                    });
+                } else {
+                    for (uint32_t c = 0u; c < sd; ++c) srcs_buf[c] = shards[surv_data[c]];
+                    srcs_buf[sd] = shards[cfg_.K];
+                    const uint32_t scnt = sd + 1u;
+                    run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                        for (size_t sub = 0u; sub < len; sub += cb) {
+                            const size_t slen = std::min(cb, len - sub);
+                            for (uint32_t jb = 0u; jb < scnt; jb += kSourceBatch) {
+                                const uint32_t jcnt = std::min(kSourceBatch, scnt - jb);
+                                raid5_xor_stripe(shards[ea], srcs_buf + jb, jcnt, off + sub, slen,
+                                                 jb == 0u);
                             }
-                            gf256_matmul_dispatch_range(dst_sub_ptrs, ed, syn_ptrs, ed,
-                                                        b_inv, 0, slen, slen);
                         }
+                    });
+                }
+                handled_fast = true;
+            } else {
+                const uint32_t r_sel = surv_parity[0];
+                const uint8_t* prow = parity_mat_.data() + static_cast<size_t>(r_sel) * cfg_.K;
+                const uint8_t g_ea = prow[ea];
+                if (g_ea == 0u) return CodecStatus::InternalError;
+                const uint8_t inv_ga = gf256_inv(g_ea);
+                for (uint32_t c = 0u; c < sd; ++c) {
+                    srcs_buf[c] = shards[surv_data[c]];
+                    coefs_buf[c] = gf256_mul(prow[surv_data[c]], inv_ga);
+                }
+                srcs_buf[sd] = shards[cfg_.K + r_sel];
+                coefs_buf[sd] = inv_ga;
+                const uint32_t scnt = sd + 1u;
+                uint8_t* dst1[1] = {shards[ea]};
+                run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    gf256_matmul_dispatch_range(dst1, 1u, srcs_buf, scnt, coefs_buf, off, len, cb);
+                });
+                handled_fast = true;
+            }
+        } else if (ed == 2u && row0_ones && surv_parity[0] == 0u) {
+            const uint32_t ea = erased_data[0];
+            const uint32_t eb = erased_data[1];
+            const uint32_t r1 = surv_parity[1];
+            const uint8_t* prow1 = parity_mat_.data() + static_cast<size_t>(r1) * cfg_.K;
+            const uint8_t ga = prow1[ea];
+            const uint8_t gb = prow1[eb];
+            if (ga != gb) {
+                const uint8_t inv_diff = gf256_inv(static_cast<uint8_t>(ga ^ gb));
+                for (uint32_t c = 0u; c < sd; ++c) {
+                    srcs_buf[c] = shards[surv_data[c]];
+                    coefs_buf[c] = prow1[surv_data[c]];
+                }
+                run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0u; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        if (sd == 0u) {
+                            copy_shard_avx2(shards[ea] + off + sub, shards[cfg_.K] + off + sub, slen);
+                            copy_shard_avx2(shards[eb] + off + sub,
+                                            shards[cfg_.K + r1] + off + sub, slen);
+                        } else {
+                            for (uint32_t jb = 0u; jb < sd; jb += kSourceBatch) {
+                                const uint32_t jcnt = std::min(kSourceBatch, sd - jb);
+                                raid6_pq_stripe(shards[ea], shards[eb], srcs_buf + jb,
+                                                coefs_buf + jb, jcnt, off + sub, slen, jb == 0u);
+                            }
+                            const uint8_t* p0_only[1] = {shards[cfg_.K]};
+                            const uint8_t* p1_only[1] = {shards[cfg_.K + r1]};
+                            raid5_xor_stripe(shards[ea], p0_only, 1u, off + sub, slen, false);
+                            raid5_xor_stripe(shards[eb], p1_only, 1u, off + sub, slen, false);
+                        }
+                        raid6_solve_two_data_inplace_gfni(shards[ea], shards[eb], ga, inv_diff,
+                                                          off + sub, slen);
                     }
                 });
-            } else {
+                handled_fast = true;
+            }
+        }
+
+        if (!handled_fast) {
+            bool inv_ok = false;
+            if (is_norm_cauchy) {
+                inv_ok = gf256_invert_cauchy_normalized_ws(b_inv, parity_mat_.data(), erased_data,
+                                                           surv_parity, ed, cfg_.K);
+            }
+            if (!inv_ok) {
                 for (uint32_t a = 0; a < ed; ++a) {
-                    syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
-                    syn_rptrs[a] = syn_wptrs[a];
+                    const uint8_t* prow =
+                        parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
+                    for (uint32_t b = 0; b < ed; ++b) {
+                        b_mat[static_cast<size_t>(a) * ed + b] = prow[erased_data[b]];
+                    }
                 }
-                for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
-                    const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
+                if (!gf256_invert_matrix_ws(b_mat, b_inv, ed)) {
+                    return CodecStatus::InternalError;
+                }
+            }
+            for (uint32_t a = 0; a < ed; ++a) {
+                dst_ptrs[a] = shards[erased_data[a]];
+            }
+
+            if (sd == 0) {
+                for (uint32_t a = 0; a < ed; ++a) {
+                    syn_rptrs[a] = shards[cfg_.K + surv_parity[a]];
+                }
+                run_matmul_2d_parallel(cfg_.K, ed, shard_bytes, pool,
+                                       [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                           gf256_matmul_dispatch_range(
+                                               dst_ptrs + r0, rcnt, syn_rptrs, ed,
+                                               b_inv + static_cast<size_t>(r0) * ed, off, len, cb);
+                                       });
+            } else {
+                for (uint32_t c = 0; c < sd; ++c) {
+                    srcs_buf[c] = shards[surv_data[c]];
+                }
+                for (uint32_t a = 0; a < ed; ++a) {
+                    const uint8_t* prow =
+                        parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
+                    uint8_t* srow = syn_mat + static_cast<size_t>(a) * sd;
                     for (uint32_t c = 0; c < sd; ++c) {
-                        shifted_srcs[c] = srcs_buf[c] + s_off;
+                        srow[c] = prow[surv_data[c]];
                     }
-                    for (uint32_t a = 0; a < ed; ++a) {
-                        shifted_dsts[a] = dst_ptrs[a] + s_off;
-                    }
-                    run_matmul_2d_parallel_active(
-                        active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                            gf256_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
-                                                        syn_mat + static_cast<size_t>(r0) * sd,
-                                                        off, len, cb);
-                            for (uint32_t r = 0; r < rcnt; ++r) {
-                                const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
-                                raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
+                }
+                const bool syn_row0_ones = (row0_ones && surv_parity[0] == 0u);
+                const bool syn_col0_ones = (col0_ones && surv_data[0] == 0u);
+
+                const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool, ed);
+                const bool use_two_phase =
+                    has_syn_buf &&
+                    (ed > 32u ||
+                     (active_t > 1u && (shard_bytes / 64u) < active_t && ed > 1u));
+                if (!use_two_phase) {
+                    // 1D fused L1d-local syndrome + B^{-1} solve (ed <= 32, stack-only, zero allocs!).
+                    run_stripe_parallel_active(active_t, shard_bytes, pool, [&](size_t off, size_t len) {
+                        constexpr size_t kSub = 256;
+                        alignas(64) uint8_t stack_syn[32u * kSub];
+                        uint8_t* dst_sub_ptrs[32];
+                        const uint8_t* syn_ptrs[32];
+
+                        for (size_t outer = 0; outer < len; outer += cb) {
+                            const size_t olen = std::min(cb, len - outer);
+                            gf256_matmul_dispatch_range(dst_ptrs, ed, srcs_buf, sd,
+                                                        syn_mat, off + outer, olen, olen,
+                                                        syn_row0_ones, syn_col0_ones);
+                            for (uint32_t a = 0; a < ed; ++a) {
+                                const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[a]]};
+                                raid5_xor_stripe(dst_ptrs[a], p_one, 1, off + outer, olen, false);
                             }
-                        });
-                    run_matmul_2d_parallel_active(
-                        active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                            gf256_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
-                                                        b_inv + static_cast<size_t>(r0) * ed, off,
-                                                        len, cb);
-                        });
+                            for (size_t sub = 0; sub < olen; sub += kSub) {
+                                const size_t slen = std::min(kSub, olen - sub);
+                                const size_t cur = off + outer + sub;
+                                for (uint32_t a = 0; a < ed; ++a) {
+                                    uint8_t* buf = stack_syn + static_cast<size_t>(a) * slen;
+                                    copy_shard_avx2(buf, dst_ptrs[a] + cur, slen);
+                                    syn_ptrs[a] = buf;
+                                    dst_sub_ptrs[a] = dst_ptrs[a] + cur;
+                                }
+                                gf256_matmul_dispatch_range(dst_sub_ptrs, ed, syn_ptrs, ed,
+                                                            b_inv, 0, slen, slen);
+                            }
+                        }
+                    });
+                } else {
+                    for (uint32_t a = 0; a < ed; ++a) {
+                        syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
+                        syn_rptrs[a] = syn_wptrs[a];
+                    }
+                    for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
+                        const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
+                        for (uint32_t c = 0; c < sd; ++c) {
+                            shifted_srcs[c] = srcs_buf[c] + s_off;
+                        }
+                        for (uint32_t a = 0; a < ed; ++a) {
+                            shifted_dsts[a] = dst_ptrs[a] + s_off;
+                        }
+                        run_matmul_2d_parallel_active(
+                            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                gf256_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
+                                                            syn_mat + static_cast<size_t>(r0) * sd,
+                                                            off, len, cb,
+                                                            /*row0_is_ones=*/(syn_row0_ones && r0 == 0u),
+                                                            /*col0_is_ones=*/syn_col0_ones);
+                                for (uint32_t r = 0; r < rcnt; ++r) {
+                                    const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
+                                    raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
+                                }
+                            });
+                        run_matmul_2d_parallel_active(
+                            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                gf256_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
+                                                            b_inv + static_cast<size_t>(r0) * ed, off,
+                                                            len, cb);
+                            });
+                    }
                 }
             }
         }
     }
 
     if (mode == DecodeMode::RecoverAllErased && ep > 0) {
-        for (uint32_t r = 0; r < ep; ++r) {
-            const uint32_t pidx = erased_parity[r];
-            dst_ptrs[r] = shards[cfg_.K + pidx];
-            std::memcpy(syn_mat + static_cast<size_t>(r) * cfg_.K,
-                        parity_mat_.data() + static_cast<size_t>(pidx) * cfg_.K, cfg_.K);
-        }
-        run_matmul_2d_parallel(
-            cfg_.K, ep, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                gf256_matmul_dispatch_range(dst_ptrs + r0, rcnt, shards, cfg_.K,
-                                            syn_mat + static_cast<size_t>(r0) * cfg_.K, off,
-                                            len, cb,
-                                            /*row0_is_ones=*/(erased_parity[r0] == 0u),
-                                            /*col0_is_ones=*/true);
+        if (ep == 1u && row0_ones && erased_parity[0] == 0u) {
+            run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    const size_t slen = std::min(cb, len - sub);
+                    for (uint32_t jb = 0u; jb < cfg_.K; jb += kSourceBatch) {
+                        const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
+                        raid5_xor_stripe(shards[cfg_.K], shards + jb, jcnt, off + sub, slen,
+                                         jb == 0u);
+                    }
+                }
             });
+        } else {
+            for (uint32_t r = 0; r < ep; ++r) {
+                const uint32_t pidx = erased_parity[r];
+                dst_ptrs[r] = shards[cfg_.K + pidx];
+                std::memcpy(syn_mat + static_cast<size_t>(r) * cfg_.K,
+                            parity_mat_.data() + static_cast<size_t>(pidx) * cfg_.K, cfg_.K);
+            }
+            run_matmul_2d_parallel(
+                cfg_.K, ep, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                    gf256_matmul_dispatch_range(dst_ptrs + r0, rcnt, shards, cfg_.K,
+                                                syn_mat + static_cast<size_t>(r0) * cfg_.K, off,
+                                                len, cb,
+                                                /*row0_is_ones=*/(row0_ones && erased_parity[r0] == 0u),
+                                                /*col0_is_ones=*/col0_ones);
+                });
+        }
     }
 
     return CodecStatus::Ok;
@@ -1278,6 +1905,8 @@ Regime0DirectGF65536::Regime0DirectGF65536(uint32_t N,
     cfg_.basis.field_bits = 16;
     cfg_.basis.tower_alpha = alpha;
 
+    set_repair_plan_vtable(&Regime0RepairAccess::vtable_gf65536, nullptr);
+
     if (!custom_eval_points.empty() && custom_eval_points.size() != N) {
         throw std::invalid_argument("Regime0DirectGF65536: custom_eval_points.size() != N");
     }
@@ -1485,134 +2114,258 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
     uint8_t* syn_buf = ws_s.syn_buf;
     const size_t syn_tile = ws_s.syn_tile;
 
-    // Systematic Schur Complement decode in O(E_D^3) (100% zero heap allocations!).
+    // General decode (M >= 2):
+    //   - Explicitly verify row-0 / col-0 all-ones normalized Cauchy (#1909).
+    //   - ed == 1 surviving row-0 -> pure XOR (0 tower muls); lost row-0 -> 1-pass 1-row matmul.
+    //   - ed == 2 surviving row-0 -> 1-MAC + 1-XOR (row0_is_ones 2-row matmul + inplace 2x2 solve).
+    //   - ed >= 3 (or ed == 2 lost row-0) -> O(e^2) scaled-Cauchy inverse + Schur complement.
+    const bool row0_ones = direct_row0_all_ones_u16(parity_mat_, cfg_.K, cfg_.M);
+    const bool col0_ones = direct_col0_all_ones_u16(parity_mat_, cfg_.K, cfg_.M);
+    const bool is_norm_cauchy = direct_is_normalized_cauchy_u16(
+        parity_mat_, cfg_.K, cfg_.M, alpha_, is_raid5_fastpath_);
+
     if (ed > 0) {
         if (sp < ed) {
             return CodecStatus::TooManyErasures;
         }
-        for (uint32_t a = 0; a < ed; ++a) {
-            const uint16_t* prow = parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
-            for (uint32_t b = 0; b < ed; ++b) {
-                b_mat[static_cast<size_t>(a) * ed + b] = prow[erased_data[b]];
-            }
-        }
-        if (!gf65536_invert_matrix_ws(b_mat, b_inv, ed, alpha_)) {
-            return CodecStatus::InternalError;
-        }
-        for (uint32_t a = 0; a < ed; ++a) {
-            dst_ptrs[a] = shards[erased_data[a]];
-        }
+        bool handled_fast = false;
 
-        if (sd == 0) {
-            for (uint32_t a = 0; a < ed; ++a) {
-                syn_rptrs[a] = shards[cfg_.K + surv_parity[a]];
-            }
-            run_matmul_2d_parallel(cfg_.K, ed, shard_bytes, pool,
-                                   [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                                       gf65536_matmul_dispatch_range(
-                                           dst_ptrs + r0, rcnt, syn_rptrs, ed,
-                                           b_inv + static_cast<size_t>(r0) * ed, alpha_, off,
-                                           len, planar_altmap_, cb);
-                                   });
-        } else {
-            for (uint32_t c = 0; c < sd; ++c) {
-                srcs_buf[c] = shards[surv_data[c]];
-            }
-            for (uint32_t a = 0; a < ed; ++a) {
-                const uint16_t* prow =
-                    parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
-                uint16_t* srow = syn_mat + static_cast<size_t>(a) * sd;
-                for (uint32_t c = 0; c < sd; ++c) {
-                    srow[c] = prow[surv_data[c]];
-                }
-            }
-
-            const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool, ed);
-            const bool use_two_phase =
-                has_syn_buf &&
-                (ed > 32u ||
-                 (active_t > 1u && (shard_bytes / 64u) < active_t && ed > 1u));
-            if (!use_two_phase) {
-                run_stripe_parallel_active(active_t, shard_bytes, pool, [&](size_t off, size_t len) {
-                    constexpr size_t kSub = 256;
-                    alignas(64) uint8_t stack_syn[32u * kSub];
-                    uint8_t* dst_sub_ptrs[32];
-                    const uint8_t* syn_ptrs[32];
-
-                    for (size_t outer = 0; outer < len; outer += cb) {
-                        const size_t olen = std::min(cb, len - outer);
-                        gf65536_matmul_dispatch_range(dst_ptrs, ed, srcs_buf, sd,
-                                                      syn_mat, alpha_, off + outer, olen,
-                                                      planar_altmap_, olen);
-                        for (uint32_t a = 0; a < ed; ++a) {
-                            const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[a]]};
-                            raid5_xor_stripe(dst_ptrs[a], p_one, 1, off + outer, olen, false);
-                        }
-                        for (size_t sub = 0; sub < olen; sub += kSub) {
-                            const size_t slen = std::min(kSub, olen - sub);
-                            const size_t cur = off + outer + sub;
-                            for (uint32_t a = 0; a < ed; ++a) {
-                                uint8_t* buf = stack_syn + static_cast<size_t>(a) * slen;
-                                copy_shard_avx2(buf, dst_ptrs[a] + cur, slen);
-                                syn_ptrs[a] = buf;
-                                dst_sub_ptrs[a] = dst_ptrs[a] + cur;
+        if (ed == 1u) {
+            const uint32_t ea = erased_data[0];
+            if (row0_ones && surv_parity[0] == 0u) {
+                if (sd == 0u) {
+                    run_stripe_parallel(1u, shard_bytes, pool, [&](size_t off, size_t len) {
+                        copy_shard_avx2(shards[ea] + off, shards[cfg_.K] + off, len);
+                    });
+                } else {
+                    for (uint32_t c = 0u; c < sd; ++c) srcs_buf[c] = shards[surv_data[c]];
+                    srcs_buf[sd] = shards[cfg_.K];
+                    const uint32_t scnt = sd + 1u;
+                    run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                        for (size_t sub = 0u; sub < len; sub += cb) {
+                            const size_t slen = std::min(cb, len - sub);
+                            for (uint32_t jb = 0u; jb < scnt; jb += kSourceBatch) {
+                                const uint32_t jcnt = std::min(kSourceBatch, scnt - jb);
+                                raid5_xor_stripe(shards[ea], srcs_buf + jb, jcnt, off + sub, slen,
+                                                 jb == 0u);
                             }
-                            gf65536_matmul_dispatch_range(dst_sub_ptrs, ed, syn_ptrs,
-                                                          ed, b_inv, alpha_, 0, slen,
-                                                          planar_altmap_, slen);
                         }
+                    });
+                }
+                handled_fast = true;
+            } else {
+                const uint32_t r_sel = surv_parity[0];
+                const uint16_t* prow = parity_mat_.data() + static_cast<size_t>(r_sel) * cfg_.K;
+                const uint16_t g_ea = prow[ea];
+                if (g_ea == 0u) return CodecStatus::InternalError;
+                const uint16_t inv_ga = tower_inv(g_ea, alpha_);
+                for (uint32_t c = 0u; c < sd; ++c) {
+                    srcs_buf[c] = shards[surv_data[c]];
+                    syn_mat[c] = tower_mul(prow[surv_data[c]], inv_ga, alpha_);
+                }
+                srcs_buf[sd] = shards[cfg_.K + r_sel];
+                syn_mat[sd] = inv_ga;
+                const uint32_t scnt = sd + 1u;
+                uint8_t* dst1[1] = {shards[ea]};
+                run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    gf65536_matmul_dispatch_range(dst1, 1u, srcs_buf, scnt, syn_mat, alpha_, off,
+                                                  len, planar_altmap_, cb);
+                });
+                handled_fast = true;
+            }
+        } else if (ed == 2u && row0_ones && surv_parity[0] == 0u) {
+            const uint32_t ea = erased_data[0];
+            const uint32_t eb = erased_data[1];
+            const uint32_t r1 = surv_parity[1];
+            const uint16_t* prow1 = parity_mat_.data() + static_cast<size_t>(r1) * cfg_.K;
+            const uint16_t ga = prow1[ea];
+            const uint16_t gb = prow1[eb];
+            if (ga != gb) {
+                const uint16_t inv_diff = tower_inv(static_cast<uint16_t>(ga ^ gb), alpha_);
+                for (uint32_t c = 0u; c < sd; ++c) {
+                    srcs_buf[c] = shards[surv_data[c]];
+                    syn_mat[c] = uint16_t{1u};
+                    syn_mat[sd + c] = prow1[surv_data[c]];
+                }
+                const bool syn_col0 = (col0_ones && sd > 0u && surv_data[0] == 0u);
+                uint8_t* dst2[2] = {shards[ea], shards[eb]};
+                run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0u; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        if (sd == 0u) {
+                            copy_shard_avx2(shards[ea] + off + sub, shards[cfg_.K] + off + sub, slen);
+                            copy_shard_avx2(shards[eb] + off + sub,
+                                            shards[cfg_.K + r1] + off + sub, slen);
+                        } else {
+                            gf65536_matmul_dispatch_range(dst2, 2u, srcs_buf, sd, syn_mat, alpha_,
+                                                          off + sub, slen, planar_altmap_, slen,
+                                                          /*row0_is_ones=*/true,
+                                                          /*col0_is_ones=*/syn_col0);
+                            const uint8_t* p0_only[1] = {shards[cfg_.K]};
+                            const uint8_t* p1_only[1] = {shards[cfg_.K + r1]};
+                            raid5_xor_stripe(shards[ea], p0_only, 1u, off + sub, slen, false);
+                            raid5_xor_stripe(shards[eb], p1_only, 1u, off + sub, slen, false);
+                        }
+                        solve_two_data_inplace_gf65536_gfni(shards[ea], shards[eb], ga, inv_diff,
+                                                            alpha_, planar_altmap_, off + sub, slen);
                     }
                 });
-            } else {
+                handled_fast = true;
+            }
+        }
+
+        if (!handled_fast) {
+            bool inv_ok = false;
+            if (is_norm_cauchy) {
+                inv_ok = gf65536_invert_cauchy_normalized_ws(b_inv, b_mat, parity_mat_.data(),
+                                                             erased_data, surv_parity, ed, cfg_.K,
+                                                             alpha_);
+            }
+            if (!inv_ok) {
                 for (uint32_t a = 0; a < ed; ++a) {
-                    syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
-                    syn_rptrs[a] = syn_wptrs[a];
+                    const uint16_t* prow =
+                        parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
+                    for (uint32_t b = 0; b < ed; ++b) {
+                        b_mat[static_cast<size_t>(a) * ed + b] = prow[erased_data[b]];
+                    }
                 }
-                for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
-                    const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
+                if (!gf65536_invert_matrix_ws(b_mat, b_inv, ed, alpha_)) {
+                    return CodecStatus::InternalError;
+                }
+            }
+            for (uint32_t a = 0; a < ed; ++a) {
+                dst_ptrs[a] = shards[erased_data[a]];
+            }
+
+            if (sd == 0) {
+                for (uint32_t a = 0; a < ed; ++a) {
+                    syn_rptrs[a] = shards[cfg_.K + surv_parity[a]];
+                }
+                run_matmul_2d_parallel(cfg_.K, ed, shard_bytes, pool,
+                                       [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                           gf65536_matmul_dispatch_range(
+                                               dst_ptrs + r0, rcnt, syn_rptrs, ed,
+                                               b_inv + static_cast<size_t>(r0) * ed, alpha_, off,
+                                               len, planar_altmap_, cb);
+                                       });
+            } else {
+                for (uint32_t c = 0; c < sd; ++c) {
+                    srcs_buf[c] = shards[surv_data[c]];
+                }
+                for (uint32_t a = 0; a < ed; ++a) {
+                    const uint16_t* prow =
+                        parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
+                    uint16_t* srow = syn_mat + static_cast<size_t>(a) * sd;
                     for (uint32_t c = 0; c < sd; ++c) {
-                        shifted_srcs[c] = srcs_buf[c] + s_off;
+                        srow[c] = prow[surv_data[c]];
                     }
-                    for (uint32_t a = 0; a < ed; ++a) {
-                        shifted_dsts[a] = dst_ptrs[a] + s_off;
-                    }
-                    run_matmul_2d_parallel_active(
-                        active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                            gf65536_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
-                                                          syn_mat + static_cast<size_t>(r0) * sd,
-                                                          alpha_, off, len, planar_altmap_, cb);
-                            for (uint32_t r = 0; r < rcnt; ++r) {
-                                const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
-                                raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
+                }
+                const bool syn_row0_ones = (row0_ones && surv_parity[0] == 0u);
+                const bool syn_col0_ones = (col0_ones && surv_data[0] == 0u);
+
+                const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool, ed);
+                const bool use_two_phase =
+                    has_syn_buf &&
+                    (ed > 32u ||
+                     (active_t > 1u && (shard_bytes / 64u) < active_t && ed > 1u));
+                if (!use_two_phase) {
+                    run_stripe_parallel_active(active_t, shard_bytes, pool, [&](size_t off, size_t len) {
+                        constexpr size_t kSub = 256;
+                        alignas(64) uint8_t stack_syn[32u * kSub];
+                        uint8_t* dst_sub_ptrs[32];
+                        const uint8_t* syn_ptrs[32];
+
+                        for (size_t outer = 0; outer < len; outer += cb) {
+                            const size_t olen = std::min(cb, len - outer);
+                            gf65536_matmul_dispatch_range(dst_ptrs, ed, srcs_buf, sd,
+                                                          syn_mat, alpha_, off + outer, olen,
+                                                          planar_altmap_, olen,
+                                                          syn_row0_ones, syn_col0_ones);
+                            for (uint32_t a = 0; a < ed; ++a) {
+                                const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[a]]};
+                                raid5_xor_stripe(dst_ptrs[a], p_one, 1, off + outer, olen, false);
                             }
-                        });
-                    run_matmul_2d_parallel_active(
-                        active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                            gf65536_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
-                                                          b_inv + static_cast<size_t>(r0) * ed,
-                                                          alpha_, off, len, planar_altmap_, cb);
-                        });
+                            for (size_t sub = 0; sub < olen; sub += kSub) {
+                                const size_t slen = std::min(kSub, olen - sub);
+                                const size_t cur = off + outer + sub;
+                                for (uint32_t a = 0; a < ed; ++a) {
+                                    uint8_t* buf = stack_syn + static_cast<size_t>(a) * slen;
+                                    copy_shard_avx2(buf, dst_ptrs[a] + cur, slen);
+                                    syn_ptrs[a] = buf;
+                                    dst_sub_ptrs[a] = dst_ptrs[a] + cur;
+                                }
+                                gf65536_matmul_dispatch_range(dst_sub_ptrs, ed, syn_ptrs,
+                                                              ed, b_inv, alpha_, 0, slen,
+                                                              planar_altmap_, slen);
+                            }
+                        }
+                    });
+                } else {
+                    for (uint32_t a = 0; a < ed; ++a) {
+                        syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
+                        syn_rptrs[a] = syn_wptrs[a];
+                    }
+                    for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
+                        const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
+                        for (uint32_t c = 0; c < sd; ++c) {
+                            shifted_srcs[c] = srcs_buf[c] + s_off;
+                        }
+                        for (uint32_t a = 0; a < ed; ++a) {
+                            shifted_dsts[a] = dst_ptrs[a] + s_off;
+                        }
+                        run_matmul_2d_parallel_active(
+                            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                gf65536_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
+                                                              syn_mat + static_cast<size_t>(r0) * sd,
+                                                              alpha_, off, len, planar_altmap_, cb,
+                                                              /*row0_is_ones=*/(syn_row0_ones && r0 == 0u),
+                                                              /*col0_is_ones=*/syn_col0_ones);
+                                for (uint32_t r = 0; r < rcnt; ++r) {
+                                    const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
+                                    raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
+                                }
+                            });
+                        run_matmul_2d_parallel_active(
+                            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                gf65536_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
+                                                              b_inv + static_cast<size_t>(r0) * ed,
+                                                              alpha_, off, len, planar_altmap_, cb);
+                            });
+                    }
                 }
             }
         }
     }
 
     if (mode == DecodeMode::RecoverAllErased && ep > 0) {
-        for (uint32_t r = 0; r < ep; ++r) {
-            const uint32_t pidx = erased_parity[r];
-            dst_ptrs[r] = shards[cfg_.K + pidx];
-            std::memcpy(syn_mat + static_cast<size_t>(r) * cfg_.K,
-                        parity_mat_.data() + static_cast<size_t>(pidx) * cfg_.K,
-                        cfg_.K * sizeof(uint16_t));
-        }
-        run_matmul_2d_parallel(
-            cfg_.K, ep, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                gf65536_matmul_dispatch_range(dst_ptrs + r0, rcnt, shards, cfg_.K,
-                                              syn_mat + static_cast<size_t>(r0) * cfg_.K,
-                                              alpha_, off, len, planar_altmap_, cb,
-                                              /*row0_is_ones=*/(erased_parity[r0] == 0u),
-                                              /*col0_is_ones=*/true);
+        if (ep == 1u && row0_ones && erased_parity[0] == 0u) {
+            run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    const size_t slen = std::min(cb, len - sub);
+                    for (uint32_t jb = 0u; jb < cfg_.K; jb += kSourceBatch) {
+                        const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
+                        raid5_xor_stripe(shards[cfg_.K], shards + jb, jcnt, off + sub, slen,
+                                         jb == 0u);
+                    }
+                }
             });
+        } else {
+            for (uint32_t r = 0; r < ep; ++r) {
+                const uint32_t pidx = erased_parity[r];
+                dst_ptrs[r] = shards[cfg_.K + pidx];
+                std::memcpy(syn_mat + static_cast<size_t>(r) * cfg_.K,
+                            parity_mat_.data() + static_cast<size_t>(pidx) * cfg_.K,
+                            cfg_.K * sizeof(uint16_t));
+            }
+            run_matmul_2d_parallel(
+                cfg_.K, ep, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                    gf65536_matmul_dispatch_range(dst_ptrs + r0, rcnt, shards, cfg_.K,
+                                                  syn_mat + static_cast<size_t>(r0) * cfg_.K,
+                                                  alpha_, off, len, planar_altmap_, cb,
+                                                  /*row0_is_ones=*/(row0_ones && erased_parity[r0] == 0u),
+                                                  /*col0_is_ones=*/col0_ones);
+                });
+        }
     }
 
     return CodecStatus::Ok;
@@ -1884,6 +2637,939 @@ CodecStatus Regime0DirectGF65536::encode_slice_zero_null(const void* const* data
                                    planar_altmap_, cb, /*row0_is_ones=*/(r0 == 0u),
                                    /*col0_is_ones=*/col0_ones);
                            });
+    return CodecStatus::Ok;
+}
+
+// ============================================================================
+// Regime0RepairAccess: Prepared Repair Plan Vtable (ALGO-01 / POLISH-05 / 7.5a)
+// ============================================================================
+
+namespace {
+
+enum class DirectDataExecKind : uint8_t {
+    None = 0,
+    Raid5Xor = 1,
+    Row0SingleXor = 2,
+    Row0TwoFast = 3,
+    MergedMatrix = 4,
+    FallbackDecode = 5
+};
+
+enum class DirectParExecKind : uint8_t {
+    None = 0,
+    Raid5Xor = 1,
+    Raid6PQ = 2,
+    Raid6QOnly = 3,
+    Row0OnlyXor = 4,
+    Matrix = 5,
+    MatrixStreamed = 6
+};
+
+struct DirectGF256RepairPayload final : IPreparedRepairPayload {
+    DirectDataExecKind data_kind = DirectDataExecKind::None;
+    DirectParExecKind par_kind = DirectParExecKind::None;
+    uint32_t r1 = 0u;
+    uint8_t ga = 0u;
+    uint8_t inv_diff = 0u;
+    bool regen_row0_ones = false;
+    bool regen_col0_ones = false;
+    std::vector<uint8_t> merged_mat;      // ed x K (or 1 x K)
+    std::vector<uint8_t> two_coefs_q;     // sd entries for Row0TwoFast
+    std::vector<uint8_t> erased_par_mat;  // ep x K for Matrix
+};
+
+struct DirectGF65536RepairPayload final : IPreparedRepairPayload {
+    DirectDataExecKind data_kind = DirectDataExecKind::None;
+    DirectParExecKind par_kind = DirectParExecKind::None;
+    uint32_t r1 = 0u;
+    uint16_t ga = 0u;
+    uint16_t inv_diff = 0u;
+    bool two_col0_ones = false;
+    bool regen_row0_ones = false;
+    bool regen_col0_ones = false;
+    std::vector<uint16_t> merged_mat;      // ed x K (or 1 x K)
+    std::vector<uint16_t> two_syn_mat;     // 2 x sd for Row0TwoFast
+    std::vector<uint16_t> erased_par_mat;  // ep x K for Matrix
+};
+
+}  // namespace
+
+const RepairPlanVtable Regime0RepairAccess::vtable_gf256 = {
+    &Regime0RepairAccess::workspace_bytes_gf256,
+    &Regime0RepairAccess::prepare_gf256,
+    &Regime0RepairAccess::execute_gf256,
+};
+
+const RepairPlanVtable Regime0RepairAccess::vtable_gf65536 = {
+    &Regime0RepairAccess::workspace_bytes_gf65536,
+    &Regime0RepairAccess::prepare_gf65536,
+    &Regime0RepairAccess::execute_gf65536,
+};
+
+size_t Regime0RepairAccess::workspace_bytes_gf256(const IErasureCodec* /*codec*/,
+                                                  const void* /*ctx*/,
+                                                  const PreparedRepairPlan& /*plan*/,
+                                                  size_t /*shard_bytes*/) noexcept {
+    // K <= 256, M <= 255: all pointer tables fit cleanly on the stack -> 0B workspace!
+    return 0u;
+}
+
+CodecStatus Regime0RepairAccess::prepare_gf256(const IErasureCodec* codec,
+                                               const void* /*ctx*/,
+                                               const uint8_t* erased_mask,
+                                               DecodeMode mode,
+                                               PreparedRepairPlan& out_plan) {
+    const auto* self = static_cast<const Regime0DirectGF256*>(codec);
+    const uint32_t K = self->cfg_.K;
+    const uint32_t M = self->cfg_.M;
+    const CodecStatus st =
+        build_repair_descriptor(K, M, 8u, 64u, false, erased_mask, mode, out_plan.desc);
+    if (st != CodecStatus::Ok) return st;
+
+    out_plan.owner_codec = static_cast<const void*>(codec);
+    out_plan.codec_tag = static_cast<uint64_t>(codec->family());
+
+    auto pay = std::make_shared<DirectGF256RepairPayload>();
+    const uint32_t ed = out_plan.desc.erased_data_count;
+    const uint32_t ep = out_plan.desc.erased_parity_count;
+    const uint32_t sd = K - ed;
+
+    if (out_plan.desc.total_erased_count == 0u ||
+        (mode == DecodeMode::RecoverDataOnly && ed == 0u)) {
+        out_plan.desc.strategy = RepairStrategy::ZeroLoss;
+        out_plan.desc.coeff_bytes = 0u;
+        out_plan.payload = std::move(pay);
+        return CodecStatus::Ok;
+    }
+
+    if (self->is_raid5_fastpath_) {
+        if (ed > 0u) {
+            pay->data_kind = DirectDataExecKind::Raid5Xor;
+        } else {
+            pay->par_kind = DirectParExecKind::Raid5Xor;
+        }
+        out_plan.desc.strategy = RepairStrategy::SingleXor;
+        out_plan.desc.coeff_bytes = 0u;
+        out_plan.payload = std::move(pay);
+        return CodecStatus::Ok;
+    }
+
+    if (self->is_raid6_fastpath_) {
+        const bool p_erased = (out_plan.desc.erased_mask[K] != 0u);
+        const bool q_erased = (out_plan.desc.erased_mask[K + 1u] != 0u);
+        if (ed == 0u) {
+            if (p_erased && q_erased) {
+                pay->par_kind = DirectParExecKind::Raid6PQ;
+                out_plan.desc.strategy = RepairStrategy::DirectRow0Fast;
+            } else if (p_erased) {
+                pay->par_kind = DirectParExecKind::Row0OnlyXor;
+                out_plan.desc.strategy = RepairStrategy::SingleXor;
+            } else {
+                pay->par_kind = DirectParExecKind::Raid6QOnly;
+                out_plan.desc.strategy = RepairStrategy::ScaledCauchy;
+            }
+        } else if (ed == 1u) {
+            const uint32_t ea = out_plan.desc.erased_data_indices[0];
+            if (!p_erased) {
+                pay->data_kind = DirectDataExecKind::Row0SingleXor;
+                if (q_erased && mode == DecodeMode::RecoverAllErased) {
+                    pay->par_kind = DirectParExecKind::Raid6QOnly;
+                    out_plan.desc.strategy = RepairStrategy::DirectRow0Fast;
+                } else {
+                    out_plan.desc.strategy = RepairStrategy::SingleXor;
+                }
+            } else {
+                const uint8_t inv_ga = gf256_inv(self->raid6_q_coefs_[ea]);
+                pay->data_kind = DirectDataExecKind::MergedMatrix;
+                pay->merged_mat.resize(K);
+                for (uint32_t c = 0u; c < sd; ++c) {
+                    const uint32_t z = out_plan.desc.selected_survivor_indices[c];
+                    pay->merged_mat[c] = gf256_mul(self->raid6_q_coefs_[z], inv_ga);
+                }
+                pay->merged_mat[sd] = inv_ga;
+                if (mode == DecodeMode::RecoverAllErased) {
+                    pay->par_kind = DirectParExecKind::Row0OnlyXor;
+                }
+                out_plan.desc.strategy = RepairStrategy::ScaledCauchy;
+            }
+        } else {
+            // ed == 2; both P and Q survive!
+            const uint32_t ea = out_plan.desc.erased_data_indices[0];
+            const uint32_t eb = out_plan.desc.erased_data_indices[1];
+            const uint8_t ga = self->raid6_q_coefs_[ea];
+            const uint8_t gb = self->raid6_q_coefs_[eb];
+            pay->data_kind = DirectDataExecKind::Row0TwoFast;
+            pay->r1 = 1u;
+            pay->ga = ga;
+            pay->inv_diff = gf256_inv(static_cast<uint8_t>(ga ^ gb));
+            pay->two_coefs_q.resize(sd);
+            for (uint32_t c = 0u; c < sd; ++c) {
+                pay->two_coefs_q[c] =
+                    self->raid6_q_coefs_[out_plan.desc.selected_survivor_indices[c]];
+            }
+            out_plan.desc.strategy = RepairStrategy::DirectRow0Fast;
+        }
+        out_plan.desc.coeff_bytes =
+            pay->merged_mat.size() + pay->two_coefs_q.size() + pay->erased_par_mat.size();
+        out_plan.payload = std::move(pay);
+        return CodecStatus::Ok;
+    }
+
+    // General M >= 3 Direct GF(2^8): explicit #1909 normalized-Cauchy checks.
+    const bool row0_ones = direct_row0_all_ones_u8(self->parity_mat_, K, M);
+    const bool col0_ones = direct_col0_all_ones_u8(self->parity_mat_, K, M);
+    const bool is_norm_cauchy = direct_is_normalized_cauchy_u8(
+        self->parity_mat_, K, M, self->is_raid5_fastpath_, self->is_raid6_fastpath_);
+
+    std::vector<uint32_t> surv_parity;
+    surv_parity.reserve(ed);
+    for (uint32_t a = 0u; a < ed; ++a) {
+        surv_parity.push_back(out_plan.desc.selected_survivor_indices[sd + a] - K);
+    }
+
+    if (ed == 1u) {
+        const uint32_t ea = out_plan.desc.erased_data_indices[0];
+        if (row0_ones && surv_parity[0] == 0u) {
+            pay->data_kind = DirectDataExecKind::Row0SingleXor;
+        } else {
+            const uint32_t r_sel = surv_parity[0];
+            const uint8_t* prow = self->parity_mat_.data() + static_cast<size_t>(r_sel) * K;
+            const uint8_t g_ea = prow[ea];
+            if (g_ea == 0u) return CodecStatus::InternalError;
+            const uint8_t inv_ga = gf256_inv(g_ea);
+            pay->data_kind = DirectDataExecKind::MergedMatrix;
+            pay->merged_mat.resize(K);
+            for (uint32_t c = 0u; c < sd; ++c) {
+                pay->merged_mat[c] =
+                    gf256_mul(prow[out_plan.desc.selected_survivor_indices[c]], inv_ga);
+            }
+            pay->merged_mat[sd] = inv_ga;
+        }
+    } else if (ed == 2u && row0_ones && surv_parity[0] == 0u) {
+        const uint32_t ea = out_plan.desc.erased_data_indices[0];
+        const uint32_t eb = out_plan.desc.erased_data_indices[1];
+        const uint32_t r1 = surv_parity[1];
+        const uint8_t* prow1 = self->parity_mat_.data() + static_cast<size_t>(r1) * K;
+        const uint8_t ga = prow1[ea];
+        const uint8_t gb = prow1[eb];
+        if (ga != gb) {
+            pay->data_kind = DirectDataExecKind::Row0TwoFast;
+            pay->r1 = r1;
+            pay->ga = ga;
+            pay->inv_diff = gf256_inv(static_cast<uint8_t>(ga ^ gb));
+            pay->two_coefs_q.resize(sd);
+            for (uint32_t c = 0u; c < sd; ++c) {
+                pay->two_coefs_q[c] = prow1[out_plan.desc.selected_survivor_indices[c]];
+            }
+        }
+    }
+
+    if (ed > 0u && pay->data_kind == DirectDataExecKind::None) {
+        pay->data_kind = DirectDataExecKind::MergedMatrix;
+        pay->merged_mat.assign(static_cast<size_t>(ed) * K, 0u);
+        bool ok = false;
+        if (is_norm_cauchy) {
+            ok = gf256_build_cauchy_merged_repair(
+                pay->merged_mat.data(), self->parity_mat_.data(),
+                out_plan.desc.erased_data_indices.data(), ed,
+                out_plan.desc.selected_survivor_indices.data(), sd, surv_parity.data(), K);
+        }
+        if (!ok) {
+            std::vector<uint8_t> b_mat(static_cast<size_t>(ed) * ed, 0u);
+            std::vector<uint8_t> b_inv(static_cast<size_t>(ed) * ed, 0u);
+            for (uint32_t a = 0u; a < ed; ++a) {
+                const uint8_t* prow =
+                    self->parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * K;
+                for (uint32_t b = 0u; b < ed; ++b) {
+                    b_mat[static_cast<size_t>(a) * ed + b] =
+                        prow[out_plan.desc.erased_data_indices[b]];
+                }
+            }
+            if (!gf256_invert_matrix_ws(b_mat.data(), b_inv.data(), ed)) {
+                return CodecStatus::InternalError;
+            }
+            for (uint32_t b = 0u; b < ed; ++b) {
+                uint8_t* drow = pay->merged_mat.data() + static_cast<size_t>(b) * K;
+                for (uint32_t c = 0u; c < sd; ++c) {
+                    const uint32_t z = out_plan.desc.selected_survivor_indices[c];
+                    uint8_t acc = 0u;
+                    for (uint32_t a = 0u; a < ed; ++a) {
+                        const uint8_t p_az =
+                            self->parity_mat_[static_cast<size_t>(surv_parity[a]) * K + z];
+                        acc ^= gf256_mul(b_inv[static_cast<size_t>(b) * ed + a], p_az);
+                    }
+                    drow[c] = acc;
+                }
+                for (uint32_t a = 0u; a < ed; ++a) {
+                    drow[sd + a] = b_inv[static_cast<size_t>(b) * ed + a];
+                }
+            }
+        }
+    }
+
+    if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
+        if (ep == 1u && row0_ones && out_plan.desc.erased_parity_indices[0] == 0u) {
+            pay->par_kind = DirectParExecKind::Row0OnlyXor;
+        } else {
+            pay->par_kind = DirectParExecKind::Matrix;
+            pay->regen_row0_ones = (row0_ones && out_plan.desc.erased_parity_indices[0] == 0u);
+            pay->regen_col0_ones = col0_ones;
+            pay->erased_par_mat.resize(static_cast<size_t>(ep) * K);
+            for (uint32_t r = 0u; r < ep; ++r) {
+                const uint32_t pidx = out_plan.desc.erased_parity_indices[r];
+                std::memcpy(pay->erased_par_mat.data() + static_cast<size_t>(r) * K,
+                            self->parity_mat_.data() + static_cast<size_t>(pidx) * K, K);
+            }
+        }
+    }
+
+    if (ed == 0u) {
+        out_plan.desc.strategy = (pay->par_kind == DirectParExecKind::Row0OnlyXor)
+                                     ? RepairStrategy::SingleXor
+                                     : RepairStrategy::ScaledCauchy;
+    } else if (pay->data_kind == DirectDataExecKind::Row0SingleXor &&
+               pay->par_kind == DirectParExecKind::None) {
+        out_plan.desc.strategy = RepairStrategy::SingleXor;
+    } else if (pay->data_kind == DirectDataExecKind::Row0SingleXor ||
+               pay->data_kind == DirectDataExecKind::Row0TwoFast) {
+        out_plan.desc.strategy = RepairStrategy::DirectRow0Fast;
+    } else {
+        out_plan.desc.strategy = RepairStrategy::ScaledCauchy;
+    }
+
+    out_plan.desc.coeff_bytes =
+        pay->merged_mat.size() + pay->two_coefs_q.size() + pay->erased_par_mat.size();
+    out_plan.payload = std::move(pay);
+    return CodecStatus::Ok;
+}
+
+CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
+                                               const void* /*ctx*/,
+                                               const PreparedRepairPlan& plan,
+                                               uint8_t* const* shards,
+                                               size_t shard_bytes,
+                                               CodecWorkspace& /*workspace*/,
+                                               PinnedThreadPool* pool) {
+    const auto* self = static_cast<const Regime0DirectGF256*>(codec);
+    const auto* pay = plan.payload_as<DirectGF256RepairPayload>();
+    if (!pay || !shards || (shard_bytes & 63u) != 0u ||
+        plan.desc.erased_mask.size() != self->cfg_.N) {
+        return CodecStatus::InvalidArguments;
+    }
+    const uint32_t K = self->cfg_.K;
+    const uint32_t N = self->cfg_.N;
+    const DecodeMode mode = plan.desc.decode_mode;
+    for (uint32_t i = 0u; i < N; ++i) {
+        const bool need = (plan.desc.erased_mask[i] == 0u) ||
+                          (mode == DecodeMode::RecoverAllErased) || (i < K);
+        if (need) {
+            if (!shards[i]) return CodecStatus::InvalidArguments;
+            if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
+    }
+    if (shard_bytes == 0u ||
+        (pay->data_kind == DirectDataExecKind::None && pay->par_kind == DirectParExecKind::None)) {
+        return CodecStatus::Ok;
+    }
+
+    const size_t cb = self->cfg_.chunk_bytes;
+    const uint32_t ed = plan.desc.erased_data_count;
+    const uint32_t ep = plan.desc.erased_parity_count;
+    const uint32_t sd = K - ed;
+
+    const uint8_t* srcs[256];
+    uint8_t* dsts[256];
+
+    switch (pay->data_kind) {
+        case DirectDataExecKind::None:
+            break;
+        case DirectDataExecKind::Raid5Xor:
+        case DirectDataExecKind::Row0SingleXor: {
+            const uint32_t ea = plan.desc.erased_data_indices[0];
+            if (sd == 0u) {
+                const uint32_t src_idx = plan.desc.selected_survivor_indices[0];
+                run_stripe_parallel(1u, shard_bytes, pool, [&](size_t off, size_t len) {
+                    copy_shard_avx2(shards[ea] + off, shards[src_idx] + off, len);
+                });
+            } else {
+                for (uint32_t c = 0u; c < K; ++c) {
+                    srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+                }
+                run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0u; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        for (uint32_t jb = 0u; jb < K; jb += kSourceBatch) {
+                            const uint32_t jcnt = std::min(kSourceBatch, K - jb);
+                            raid5_xor_stripe(shards[ea], srcs + jb, jcnt, off + sub, slen, jb == 0u);
+                        }
+                    }
+                });
+            }
+            break;
+        }
+        case DirectDataExecKind::Row0TwoFast: {
+            const uint32_t ea = plan.desc.erased_data_indices[0];
+            const uint32_t eb = plan.desc.erased_data_indices[1];
+            for (uint32_t c = 0u; c < sd; ++c) {
+                srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+            }
+            run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    const size_t slen = std::min(cb, len - sub);
+                    if (sd == 0u) {
+                        copy_shard_avx2(shards[ea] + off + sub, shards[K] + off + sub, slen);
+                        copy_shard_avx2(shards[eb] + off + sub, shards[K + pay->r1] + off + sub,
+                                        slen);
+                    } else {
+                        for (uint32_t jb = 0u; jb < sd; jb += kSourceBatch) {
+                            const uint32_t jcnt = std::min(kSourceBatch, sd - jb);
+                            raid6_pq_stripe(shards[ea], shards[eb], srcs + jb,
+                                            pay->two_coefs_q.data() + jb, jcnt, off + sub, slen,
+                                            jb == 0u);
+                        }
+                        const uint8_t* p0_only[1] = {shards[K]};
+                        const uint8_t* p1_only[1] = {shards[K + pay->r1]};
+                        raid5_xor_stripe(shards[ea], p0_only, 1u, off + sub, slen, false);
+                        raid5_xor_stripe(shards[eb], p1_only, 1u, off + sub, slen, false);
+                    }
+                    raid6_solve_two_data_inplace_gfni(shards[ea], shards[eb], pay->ga,
+                                                      pay->inv_diff, off + sub, slen);
+                }
+            });
+            break;
+        }
+        case DirectDataExecKind::MergedMatrix: {
+            for (uint32_t c = 0u; c < K; ++c) {
+                srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+            }
+            for (uint32_t b = 0u; b < ed; ++b) {
+                dsts[b] = shards[plan.desc.erased_data_indices[b]];
+            }
+            run_matmul_2d_parallel(K, ed, shard_bytes, pool,
+                                   [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                       gf256_matmul_dispatch_range(
+                                           dsts + r0, rcnt, srcs, K,
+                                           pay->merged_mat.data() + static_cast<size_t>(r0) * K,
+                                           off, len, cb);
+                                   });
+            break;
+        }
+        case DirectDataExecKind::FallbackDecode:
+            return CodecStatus::InternalError;
+    }
+
+    switch (pay->par_kind) {
+        case DirectParExecKind::None:
+            break;
+        case DirectParExecKind::Raid5Xor:
+        case DirectParExecKind::Row0OnlyXor: {
+            run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    const size_t slen = std::min(cb, len - sub);
+                    for (uint32_t jb = 0u; jb < K; jb += kSourceBatch) {
+                        const uint32_t jcnt = std::min(kSourceBatch, K - jb);
+                        raid5_xor_stripe(shards[K], shards + jb, jcnt, off + sub, slen, jb == 0u);
+                    }
+                }
+            });
+            break;
+        }
+        case DirectParExecKind::Raid6PQ: {
+            run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    const size_t slen = std::min(cb, len - sub);
+                    for (uint32_t jb = 0u; jb < K; jb += kSourceBatch) {
+                        const uint32_t jcnt = std::min(kSourceBatch, K - jb);
+                        raid6_pq_stripe(shards[K], shards[K + 1u], shards + jb,
+                                        self->raid6_q_coefs_.data() + jb, jcnt, off + sub, slen,
+                                        jb == 0u);
+                    }
+                }
+            });
+            break;
+        }
+        case DirectParExecKind::Raid6QOnly: {
+            uint8_t* dst_q[1] = {shards[K + 1u]};
+            run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                gf256_matmul_dispatch_range(dst_q, 1u, shards, K, self->raid6_q_coefs_.data(), off,
+                                            len, cb);
+            });
+            break;
+        }
+        case DirectParExecKind::Matrix: {
+            for (uint32_t r = 0u; r < ep; ++r) {
+                dsts[r] = shards[K + plan.desc.erased_parity_indices[r]];
+            }
+            run_matmul_2d_parallel(
+                K, ep, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                    gf256_matmul_dispatch_range(
+                        dsts + r0, rcnt, shards, K,
+                        pay->erased_par_mat.data() + static_cast<size_t>(r0) * K, off, len, cb,
+                        /*row0_is_ones=*/(pay->regen_row0_ones && r0 == 0u),
+                        /*col0_is_ones=*/pay->regen_col0_ones);
+                });
+            break;
+        }
+        case DirectParExecKind::MatrixStreamed:
+            return CodecStatus::InternalError;
+    }
+
+    return CodecStatus::Ok;
+}
+
+size_t Regime0RepairAccess::workspace_bytes_gf65536(const IErasureCodec* codec,
+                                                    const void* /*ctx*/,
+                                                    const PreparedRepairPlan& plan,
+                                                    size_t shard_bytes) noexcept {
+    const auto* self = static_cast<const Regime0DirectGF65536*>(codec);
+    const auto* pay = plan.payload_as<DirectGF65536RepairPayload>();
+    if (shard_bytes == 0u || !pay ||
+        (pay->data_kind == DirectDataExecKind::None && pay->par_kind == DirectParExecKind::None)) {
+        return 0u;
+    }
+    if (pay->data_kind == DirectDataExecKind::FallbackDecode) {
+        return self->workspace_bytes(shard_bytes);
+    }
+    const bool need_srcs = (pay->data_kind != DirectDataExecKind::None &&
+                            pay->data_kind != DirectDataExecKind::Raid5Xor);
+    const uint32_t need_dsts = std::max(
+        (pay->data_kind == DirectDataExecKind::MergedMatrix) ? plan.desc.erased_data_count : 0u,
+        (pay->par_kind == DirectParExecKind::Matrix) ? plan.desc.erased_parity_count : 0u);
+    if ((!need_srcs || self->cfg_.K <= kDirectGF16VerifyStackMaxK) &&
+        need_dsts <= kDirectGF16VerifyStackMaxK) {
+        return 0u;
+    }
+    CheckedWorkspaceLayout lay;
+    if (need_srcs) {
+        (void)lay.alloc_array<const uint8_t*>(self->cfg_.K);
+    }
+    if (need_dsts > 0u) {
+        (void)lay.alloc_array<uint8_t*>(need_dsts);
+    }
+    return lay.total_bytes();
+}
+
+CodecStatus Regime0RepairAccess::prepare_gf65536(const IErasureCodec* codec,
+                                                 const void* /*ctx*/,
+                                                 const uint8_t* erased_mask,
+                                                 DecodeMode mode,
+                                                 PreparedRepairPlan& out_plan) {
+    const auto* self = static_cast<const Regime0DirectGF65536*>(codec);
+    const uint32_t K = self->cfg_.K;
+    const uint32_t M = self->cfg_.M;
+    const CodecStatus st = build_repair_descriptor(
+        K, M, 16u, 64u, self->planar_altmap_, erased_mask, mode, out_plan.desc);
+    if (st != CodecStatus::Ok) return st;
+
+    out_plan.owner_codec = static_cast<const void*>(codec);
+    out_plan.codec_tag = static_cast<uint64_t>(codec->family());
+
+    auto pay = std::make_shared<DirectGF65536RepairPayload>();
+    const uint32_t ed = out_plan.desc.erased_data_count;
+    const uint32_t ep = out_plan.desc.erased_parity_count;
+    const uint32_t sd = K - ed;
+
+    if (out_plan.desc.total_erased_count == 0u ||
+        (mode == DecodeMode::RecoverDataOnly && ed == 0u)) {
+        out_plan.desc.strategy = RepairStrategy::ZeroLoss;
+        out_plan.desc.coeff_bytes = 0u;
+        out_plan.payload = std::move(pay);
+        return CodecStatus::Ok;
+    }
+
+    if (self->is_raid5_fastpath_) {
+        if (ed > 0u) {
+            pay->data_kind = DirectDataExecKind::Raid5Xor;
+        } else {
+            pay->par_kind = DirectParExecKind::Raid5Xor;
+        }
+        out_plan.desc.strategy = RepairStrategy::SingleXor;
+        out_plan.desc.coeff_bytes = 0u;
+        out_plan.payload = std::move(pay);
+        return CodecStatus::Ok;
+    }
+
+    const bool row0_ones = direct_row0_all_ones_u16(self->parity_mat_, K, M);
+    const bool col0_ones = direct_col0_all_ones_u16(self->parity_mat_, K, M);
+    const bool is_norm_cauchy = direct_is_normalized_cauchy_u16(
+        self->parity_mat_, K, M, self->alpha_, self->is_raid5_fastpath_);
+
+    std::vector<uint32_t> surv_parity;
+    surv_parity.reserve(ed);
+    for (uint32_t a = 0u; a < ed; ++a) {
+        surv_parity.push_back(out_plan.desc.selected_survivor_indices[sd + a] - K);
+    }
+
+    if (ed == 1u) {
+        const uint32_t ea = out_plan.desc.erased_data_indices[0];
+        if (row0_ones && surv_parity[0] == 0u) {
+            pay->data_kind = DirectDataExecKind::Row0SingleXor;
+        } else {
+            const uint32_t r_sel = surv_parity[0];
+            const uint16_t* prow = self->parity_mat_.data() + static_cast<size_t>(r_sel) * K;
+            const uint16_t g_ea = prow[ea];
+            if (g_ea == 0u) return CodecStatus::InternalError;
+            const uint16_t inv_ga = tower_inv(g_ea, self->alpha_);
+            pay->data_kind = DirectDataExecKind::MergedMatrix;
+            pay->merged_mat.resize(K);
+            for (uint32_t c = 0u; c < sd; ++c) {
+                pay->merged_mat[c] =
+                    tower_mul(prow[out_plan.desc.selected_survivor_indices[c]], inv_ga, self->alpha_);
+            }
+            pay->merged_mat[sd] = inv_ga;
+        }
+    } else if (ed == 2u && row0_ones && surv_parity[0] == 0u) {
+        const uint32_t ea = out_plan.desc.erased_data_indices[0];
+        const uint32_t eb = out_plan.desc.erased_data_indices[1];
+        const uint32_t r1 = surv_parity[1];
+        const uint16_t* prow1 = self->parity_mat_.data() + static_cast<size_t>(r1) * K;
+        const uint16_t ga = prow1[ea];
+        const uint16_t gb = prow1[eb];
+        if (ga != gb) {
+            pay->data_kind = DirectDataExecKind::Row0TwoFast;
+            pay->r1 = r1;
+            pay->ga = ga;
+            pay->inv_diff = tower_inv(static_cast<uint16_t>(ga ^ gb), self->alpha_);
+            pay->two_col0_ones =
+                (col0_ones && sd > 0u && out_plan.desc.selected_survivor_indices[0] == 0u);
+            pay->two_syn_mat.resize(static_cast<size_t>(2u) * sd);
+            for (uint32_t c = 0u; c < sd; ++c) {
+                pay->two_syn_mat[c] = uint16_t{1u};
+                pay->two_syn_mat[sd + c] = prow1[out_plan.desc.selected_survivor_indices[c]];
+            }
+        }
+    }
+
+    if (ed > 0u && pay->data_kind == DirectDataExecKind::None) {
+        const size_t mat_bytes = static_cast<size_t>(ed) * K * sizeof(uint16_t);
+        if (mat_bytes <= kPreparedDirectMaxCoeffBytes) {
+            pay->data_kind = DirectDataExecKind::MergedMatrix;
+            pay->merged_mat.assign(static_cast<size_t>(ed) * K, uint16_t{0u});
+            bool ok = false;
+            if (is_norm_cauchy) {
+                ok = gf65536_build_cauchy_merged_repair(
+                    pay->merged_mat.data(), self->parity_mat_.data(),
+                    out_plan.desc.erased_data_indices.data(), ed,
+                    out_plan.desc.selected_survivor_indices.data(), sd, surv_parity.data(), K,
+                    self->alpha_);
+            }
+            if (!ok) {
+                std::vector<uint16_t> b_mat(static_cast<size_t>(ed) * ed, uint16_t{0u});
+                std::vector<uint16_t> b_inv(static_cast<size_t>(ed) * ed, uint16_t{0u});
+                for (uint32_t a = 0u; a < ed; ++a) {
+                    const uint16_t* prow =
+                        self->parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * K;
+                    for (uint32_t b = 0u; b < ed; ++b) {
+                        b_mat[static_cast<size_t>(a) * ed + b] =
+                            prow[out_plan.desc.erased_data_indices[b]];
+                    }
+                }
+                if (!gf65536_invert_matrix_ws(b_mat.data(), b_inv.data(), ed, self->alpha_)) {
+                    return CodecStatus::InternalError;
+                }
+                for (uint32_t b = 0u; b < ed; ++b) {
+                    uint16_t* drow = pay->merged_mat.data() + static_cast<size_t>(b) * K;
+                    for (uint32_t c = 0u; c < sd; ++c) {
+                        const uint32_t z = out_plan.desc.selected_survivor_indices[c];
+                        uint16_t acc = 0u;
+                        for (uint32_t a = 0u; a < ed; ++a) {
+                            const uint16_t p_az =
+                                self->parity_mat_[static_cast<size_t>(surv_parity[a]) * K + z];
+                            acc ^= tower_mul(b_inv[static_cast<size_t>(b) * ed + a], p_az,
+                                             self->alpha_);
+                        }
+                        drow[c] = acc;
+                    }
+                    for (uint32_t a = 0u; a < ed; ++a) {
+                        drow[sd + a] = b_inv[static_cast<size_t>(b) * ed + a];
+                    }
+                }
+            }
+        } else {
+            pay->data_kind = DirectDataExecKind::FallbackDecode;
+        }
+    }
+
+    if (pay->data_kind != DirectDataExecKind::FallbackDecode &&
+        mode == DecodeMode::RecoverAllErased && ep > 0u) {
+        if (ep == 1u && row0_ones && out_plan.desc.erased_parity_indices[0] == 0u) {
+            pay->par_kind = DirectParExecKind::Row0OnlyXor;
+        } else {
+            pay->regen_row0_ones = (row0_ones && out_plan.desc.erased_parity_indices[0] == 0u);
+            pay->regen_col0_ones = col0_ones;
+            const size_t par_bytes = static_cast<size_t>(ep) * K * sizeof(uint16_t);
+            if (par_bytes <= kPreparedDirectMaxCoeffBytes) {
+                pay->par_kind = DirectParExecKind::Matrix;
+                pay->erased_par_mat.resize(static_cast<size_t>(ep) * K);
+                for (uint32_t r = 0u; r < ep; ++r) {
+                    const uint32_t pidx = out_plan.desc.erased_parity_indices[r];
+                    std::memcpy(pay->erased_par_mat.data() + static_cast<size_t>(r) * K,
+                                self->parity_mat_.data() + static_cast<size_t>(pidx) * K,
+                                static_cast<size_t>(K) * sizeof(uint16_t));
+                }
+            } else {
+                pay->par_kind = DirectParExecKind::MatrixStreamed;
+            }
+        }
+    }
+
+    if (pay->data_kind == DirectDataExecKind::FallbackDecode) {
+        out_plan.desc.strategy = RepairStrategy::FallbackDecode;
+    } else if (ed == 0u) {
+        out_plan.desc.strategy = (pay->par_kind == DirectParExecKind::Row0OnlyXor)
+                                     ? RepairStrategy::SingleXor
+                                     : RepairStrategy::ScaledCauchy;
+    } else if (pay->data_kind == DirectDataExecKind::Row0SingleXor &&
+               pay->par_kind == DirectParExecKind::None) {
+        out_plan.desc.strategy = RepairStrategy::SingleXor;
+    } else if (pay->data_kind == DirectDataExecKind::Row0SingleXor ||
+               pay->data_kind == DirectDataExecKind::Row0TwoFast) {
+        out_plan.desc.strategy = RepairStrategy::DirectRow0Fast;
+    } else {
+        out_plan.desc.strategy = RepairStrategy::ScaledCauchy;
+    }
+
+    out_plan.desc.coeff_bytes =
+        (pay->merged_mat.size() + pay->two_syn_mat.size() + pay->erased_par_mat.size()) *
+        sizeof(uint16_t);
+    out_plan.payload = std::move(pay);
+    return CodecStatus::Ok;
+}
+
+CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
+                                                 const void* /*ctx*/,
+                                                 const PreparedRepairPlan& plan,
+                                                 uint8_t* const* shards,
+                                                 size_t shard_bytes,
+                                                 CodecWorkspace& workspace,
+                                                 PinnedThreadPool* pool) {
+    const auto* self = static_cast<const Regime0DirectGF65536*>(codec);
+    const auto* pay = plan.payload_as<DirectGF65536RepairPayload>();
+    if (!pay || !shards || (shard_bytes & 63u) != 0u ||
+        plan.desc.erased_mask.size() != self->cfg_.N) {
+        return CodecStatus::InvalidArguments;
+    }
+    if (pay->data_kind == DirectDataExecKind::FallbackDecode) {
+        return self->decode(shards, plan.desc.erased_mask.data(), shard_bytes, workspace, pool,
+                            plan.desc.decode_mode);
+    }
+
+    const uint32_t K = self->cfg_.K;
+    const uint32_t N = self->cfg_.N;
+    const DecodeMode mode = plan.desc.decode_mode;
+    for (uint32_t i = 0u; i < N; ++i) {
+        const bool need = (plan.desc.erased_mask[i] == 0u) ||
+                          (mode == DecodeMode::RecoverAllErased) || (i < K);
+        if (need) {
+            if (!shards[i]) return CodecStatus::InvalidArguments;
+            if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
+                return CodecStatus::UnalignedBuffer;
+            }
+        }
+    }
+    if (shard_bytes == 0u ||
+        (pay->data_kind == DirectDataExecKind::None && pay->par_kind == DirectParExecKind::None)) {
+        return CodecStatus::Ok;
+    }
+
+    const uint32_t ed = plan.desc.erased_data_count;
+    const uint32_t ep = plan.desc.erased_parity_count;
+    const uint32_t sd = K - ed;
+    const bool need_srcs = (pay->data_kind != DirectDataExecKind::None &&
+                            pay->data_kind != DirectDataExecKind::Raid5Xor);
+    const uint32_t need_dsts = std::max(
+        (pay->data_kind == DirectDataExecKind::MergedMatrix) ? ed : 0u,
+        (pay->par_kind == DirectParExecKind::Matrix) ? ep : 0u);
+
+    const uint8_t* stack_srcs[kDirectGF16VerifyStackMaxK];
+    uint8_t* stack_dsts[kDirectGF16VerifyStackMaxK];
+    const uint8_t** srcs = stack_srcs;
+    uint8_t** dsts = stack_dsts;
+
+    if ((need_srcs && K > kDirectGF16VerifyStackMaxK) || need_dsts > kDirectGF16VerifyStackMaxK) {
+        const size_t req_ws = workspace_bytes_gf65536(codec, nullptr, plan, shard_bytes);
+        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (req_ws > 0u && (!workspace.data() || !is_aligned64_ptr(workspace.data()))) {
+            return CodecStatus::UnalignedBuffer;
+        }
+        CheckedWorkspaceLayout lay(workspace.data(), workspace.capacity_bytes());
+        if (need_srcs) {
+            srcs = lay.alloc_array<const uint8_t*>(K);
+        }
+        if (need_dsts > 0u) {
+            dsts = lay.alloc_array<uint8_t*>(need_dsts);
+        }
+        if (lay.overflow || (need_srcs && !srcs) || (need_dsts > 0u && !dsts)) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+    }
+
+    const size_t cb = self->cfg_.chunk_bytes;
+
+    switch (pay->data_kind) {
+        case DirectDataExecKind::None:
+            break;
+        case DirectDataExecKind::Raid5Xor: {
+            const uint32_t ea = plan.desc.erased_data_indices[0];
+            if (sd == 0u) {
+                run_stripe_parallel(1u, shard_bytes, pool, [&](size_t off, size_t len) {
+                    copy_shard_avx2(shards[ea] + off, shards[K] + off, len);
+                });
+            } else {
+                // Zero-workspace RAID-5 XOR directly over the two contiguous survivor spans
+                // [0, ea) and [ea+1, K] (works for arbitrary K <= 65535 with 0 B workspace).
+                run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0u; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        bool first = true;
+                        for (uint32_t jb = 0u; jb < ea; ) {
+                            const uint32_t jcnt = std::min<uint32_t>(kSourceBatch, ea - jb);
+                            raid5_xor_stripe(shards[ea], shards + jb, jcnt, off + sub, slen, first);
+                            first = false;
+                            jb += jcnt;
+                        }
+                        const uint32_t tail_cnt = K - ea;  // [ea+1 .. K] inclusive of P_0
+                        for (uint32_t jb = 0u; jb < tail_cnt; ) {
+                            const uint32_t jcnt = std::min<uint32_t>(kSourceBatch, tail_cnt - jb);
+                            raid5_xor_stripe(shards[ea], shards + (ea + 1u + jb), jcnt, off + sub,
+                                             slen, first);
+                            first = false;
+                            jb += jcnt;
+                        }
+                    }
+                });
+            }
+            break;
+        }
+        case DirectDataExecKind::Row0SingleXor: {
+            const uint32_t ea = plan.desc.erased_data_indices[0];
+            if (sd == 0u) {
+                const uint32_t src_idx = plan.desc.selected_survivor_indices[0];
+                run_stripe_parallel(1u, shard_bytes, pool, [&](size_t off, size_t len) {
+                    copy_shard_avx2(shards[ea] + off, shards[src_idx] + off, len);
+                });
+            } else {
+                for (uint32_t c = 0u; c < K; ++c) {
+                    srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+                }
+                run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0u; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        for (uint32_t jb = 0u; jb < K; jb += kSourceBatch) {
+                            const uint32_t jcnt = std::min(kSourceBatch, K - jb);
+                            raid5_xor_stripe(shards[ea], srcs + jb, jcnt, off + sub, slen, jb == 0u);
+                        }
+                    }
+                });
+            }
+            break;
+        }
+        case DirectDataExecKind::Row0TwoFast: {
+            const uint32_t ea = plan.desc.erased_data_indices[0];
+            const uint32_t eb = plan.desc.erased_data_indices[1];
+            for (uint32_t c = 0u; c < sd; ++c) {
+                srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+            }
+            uint8_t* dst2[2] = {shards[ea], shards[eb]};
+            run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    const size_t slen = std::min(cb, len - sub);
+                    if (sd == 0u) {
+                        copy_shard_avx2(shards[ea] + off + sub, shards[K] + off + sub, slen);
+                        copy_shard_avx2(shards[eb] + off + sub, shards[K + pay->r1] + off + sub,
+                                        slen);
+                    } else {
+                        gf65536_matmul_dispatch_range(dst2, 2u, srcs, sd, pay->two_syn_mat.data(),
+                                                      self->alpha_, off + sub, slen,
+                                                      self->planar_altmap_, slen,
+                                                      /*row0_is_ones=*/true,
+                                                      /*col0_is_ones=*/pay->two_col0_ones);
+                        const uint8_t* p0_only[1] = {shards[K]};
+                        const uint8_t* p1_only[1] = {shards[K + pay->r1]};
+                        raid5_xor_stripe(shards[ea], p0_only, 1u, off + sub, slen, false);
+                        raid5_xor_stripe(shards[eb], p1_only, 1u, off + sub, slen, false);
+                    }
+                    solve_two_data_inplace_gf65536_gfni(shards[ea], shards[eb], pay->ga,
+                                                        pay->inv_diff, self->alpha_,
+                                                        self->planar_altmap_, off + sub, slen);
+                }
+            });
+            break;
+        }
+        case DirectDataExecKind::MergedMatrix: {
+            for (uint32_t c = 0u; c < K; ++c) {
+                srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+            }
+            for (uint32_t b = 0u; b < ed; ++b) {
+                dsts[b] = shards[plan.desc.erased_data_indices[b]];
+            }
+            run_matmul_2d_parallel(K, ed, shard_bytes, pool,
+                                   [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                       gf65536_matmul_dispatch_range(
+                                           dsts + r0, rcnt, srcs, K,
+                                           pay->merged_mat.data() + static_cast<size_t>(r0) * K,
+                                           self->alpha_, off, len, self->planar_altmap_, cb);
+                                   });
+            break;
+        }
+        case DirectDataExecKind::FallbackDecode:
+            return CodecStatus::InternalError;
+    }
+
+    switch (pay->par_kind) {
+        case DirectParExecKind::None:
+            break;
+        case DirectParExecKind::Raid5Xor:
+        case DirectParExecKind::Row0OnlyXor: {
+            run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    const size_t slen = std::min(cb, len - sub);
+                    for (uint32_t jb = 0u; jb < K; jb += kSourceBatch) {
+                        const uint32_t jcnt = std::min(kSourceBatch, K - jb);
+                        raid5_xor_stripe(shards[K], shards + jb, jcnt, off + sub, slen, jb == 0u);
+                    }
+                }
+            });
+            break;
+        }
+        case DirectParExecKind::Matrix: {
+            for (uint32_t r = 0u; r < ep; ++r) {
+                dsts[r] = shards[K + plan.desc.erased_parity_indices[r]];
+            }
+            run_matmul_2d_parallel(
+                K, ep, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                    gf65536_matmul_dispatch_range(
+                        dsts + r0, rcnt, shards, K,
+                        pay->erased_par_mat.data() + static_cast<size_t>(r0) * K, self->alpha_, off,
+                        len, self->planar_altmap_, cb,
+                        /*row0_is_ones=*/(pay->regen_row0_ones && r0 == 0u),
+                        /*col0_is_ones=*/pay->regen_col0_ones);
+                });
+            break;
+        }
+        case DirectParExecKind::MatrixStreamed: {
+            for (uint32_t r = 0u; r < ep; ++r) {
+                const uint32_t pidx = plan.desc.erased_parity_indices[r];
+                uint8_t* dst1[1] = {shards[K + pidx]};
+                const uint16_t* prow = self->parity_mat_.data() + static_cast<size_t>(pidx) * K;
+                const bool r0_ones = (pay->regen_row0_ones && r == 0u);
+                run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    gf65536_matmul_dispatch_range(dst1, 1u, shards, K, prow, self->alpha_, off, len,
+                                                  self->planar_altmap_, cb, r0_ones,
+                                                  pay->regen_col0_ones);
+                });
+            }
+            break;
+        }
+        case DirectParExecKind::Raid6PQ:
+        case DirectParExecKind::Raid6QOnly:
+            return CodecStatus::InternalError;
+    }
+
     return CodecStatus::Ok;
 }
 

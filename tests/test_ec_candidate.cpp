@@ -1,0 +1,2911 @@
+// Cheetah Phase 3 Track 5 Regression & Verification Suite (test_ec_candidate.cpp)
+//
+// Covers all Track-5 deliverables:
+//   - T5.7: CHEETAH_ISA_AVX512 (= 7) kernel dispatch & fallback + cross-ISA parity
+//   - T5.4 (XFER-06): Fused num_cols == 2 project_dot_gf16 (planar & interleaved) &
+//                     project_dot_gf32 differential tests vs Scalar (incl. 64B tail & 4096B wrap)
+//   - T5.3 (ALGO-06): Deterministic e=1, s=0, R>=3 Cauchy syndrome ratio fast-path & lazy
+//                     projection deferral across GF8 / GF16 / GF32 and ALL generator families
+//                     (Direct, RAID-5/6, HighRate/LowRate No-Spillover, Cauchy & MiniLCH Spillover)
+//   - T5.1 (BUG-17): Strict all-or-nothing Mode-2 multi-tile atomicity (split-tile errors,
+//                    uncorrectable 2e+s>R zero-mutation guarantee, whitebox FaultInjectCodec
+//                    preflight refusal, Pass-2 error return & exception infallible fallback)
+//   - T5.2 (XFER-11): Footprint-aware thread cap determinism (1T == 4T == 8T) & TSan stress
+//   - --bench mode: Pinned #987 A/B microbenchmarks for XFER-11, ALGO-06, and XFER-06
+
+#include "cheetah.h"
+#include "cheetah.hpp"
+#include "core/codec_api.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
+#include "core/regime0_direct.hpp"
+#include "core/regime1_gf256_lch.hpp"
+#include "core/regime2b_tower_lch.hpp"
+#include "core/topology.hpp"
+#include "portable/portable_factory.hpp"
+#include "portable/portable_kernels.hpp"
+#include "regime2b/r2b32_kernel_table.hpp"
+#include "regime2b/regime2b_tower_lch32.hpp"
+#include "shard_ec/shard_ec.hpp"
+#include "shard_ec/shard_ec_kernels.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace cheetah_core;
+using namespace cheetah_core::shard_ec;
+
+std::atomic<uint64_t> g_checks{0};
+
+#define CHECK(cond)                                                                          \
+    do {                                                                                     \
+        if (!(cond)) {                                                                       \
+            std::fprintf(stderr, "EC CANDIDATE CHECK FAILED at %s:%d: %s\n",                 \
+                         __FILE__, __LINE__, #cond);                                         \
+            std::abort();                                                                    \
+        }                                                                                    \
+        g_checks.fetch_add(1u, std::memory_order_relaxed);                                   \
+    } while (0)
+
+bool under_sanitizer() noexcept {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return true;
+#elif defined(__has_feature)
+# if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+    return true;
+# else
+    return false;
+# endif
+#else
+    return false;
+#endif
+}
+
+inline uint64_t splitmix64_next(uint64_t& x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = x;
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31u);
+}
+
+void fill_random_bytes(uint8_t* dst, size_t len, uint64_t seed) noexcept {
+    uint64_t st = seed;
+    size_t i = 0u;
+    while (i + 8u <= len) {
+        const uint64_t v = splitmix64_next(st);
+        std::memcpy(dst + i, &v, 8u);
+        i += 8u;
+    }
+    if (i < len) {
+        const uint64_t v = splitmix64_next(st);
+        std::memcpy(dst + i, &v, len - i);
+    }
+}
+
+bool all_bytes_eq(const uint8_t* ptr, size_t len, uint8_t val) noexcept {
+    for (size_t i = 0u; i < len; ++i) {
+        if (ptr[i] != val) return false;
+    }
+    return true;
+}
+
+void xor_pattern_bytes(uint8_t* dst, size_t off, size_t len, uint64_t seed) noexcept {
+    uint64_t st = seed;
+    for (size_t i = 0u; i < len; ++i) {
+        uint8_t b = static_cast<uint8_t>(splitmix64_next(st) & 0xFFu);
+        if (b == 0u) b = 0x5Au;
+        dst[off + i] ^= b;
+    }
+}
+
+bool host_supports_isa(CheetahCpuIsa isa) noexcept {
+    const CheetahCpuIsa best = cheetah_detected_isa();
+    switch (isa) {
+        case CHEETAH_ISA_SCALAR:
+            return true;
+        case CHEETAH_ISA_SSSE3:
+            return best == CHEETAH_ISA_SSSE3 || best == CHEETAH_ISA_AVX2 ||
+                   best == CHEETAH_ISA_AVX2_GFNI || best == CHEETAH_ISA_AVX512 ||
+                   best == CHEETAH_ISA_AVX512_GFNI;
+        case CHEETAH_ISA_AVX2:
+            return best == CHEETAH_ISA_AVX2 || best == CHEETAH_ISA_AVX2_GFNI ||
+                   best == CHEETAH_ISA_AVX512 || best == CHEETAH_ISA_AVX512_GFNI;
+        case CHEETAH_ISA_AVX2_GFNI:
+            return best == CHEETAH_ISA_AVX2_GFNI || best == CHEETAH_ISA_AVX512_GFNI;
+        case CHEETAH_ISA_AVX512:
+            return best == CHEETAH_ISA_AVX512 || best == CHEETAH_ISA_AVX512_GFNI;
+        case CHEETAH_ISA_AVX512_GFNI:
+            return best == CHEETAH_ISA_AVX512_GFNI;
+        case CHEETAH_ISA_NEON:
+            return best == CHEETAH_ISA_NEON;
+        default:
+            return false;
+    }
+}
+
+CheetahCpuIsa detect_best_host_isa() noexcept {
+    return cheetah_detected_isa();
+}
+
+const r2b32::R2B32KernelTable* best_r2b32_kernels(CheetahCpuIsa isa) noexcept {
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (isa == CHEETAH_ISA_AVX512_GFNI) return &r2b32::r2b32_kernels_avx512_gfni();
+# endif
+    if (isa == CHEETAH_ISA_AVX2_GFNI) return &r2b32::r2b32_kernels_avx2_gfni();
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+    if (isa == CHEETAH_ISA_AVX512) return portable::get_portable_kernels_avx512().r2b32;
+# endif
+    if (isa == CHEETAH_ISA_AVX2) return portable::get_portable_kernels_avx2().r2b32;
+    if (isa == CHEETAH_ISA_SSSE3) return portable::get_portable_kernels_ssse3().r2b32;
+#endif
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+    if (isa == CHEETAH_ISA_NEON) return portable::get_portable_kernels_neon().r2b32;
+#endif
+    (void)isa;
+    return portable::get_portable_kernels_scalar().r2b32;
+}
+
+std::unique_ptr<IErasureCodec> make_codec_for_family(ShardECFamily fam,
+                                                     uint32_t K,
+                                                     uint32_t R,
+                                                     bool planar_altmap,
+                                                     CheetahCpuIsa isa) {
+    const uint32_t N = K + R;
+    [[maybe_unused]] const bool use_gfni =
+        (isa == CHEETAH_ISA_AVX2_GFNI || isa == CHEETAH_ISA_AVX512_GFNI);
+    const CheetahCpuIsa port_isa =
+        (isa == CHEETAH_ISA_AVX2_GFNI || isa == CHEETAH_ISA_AVX512_GFNI)
+            ? (host_supports_isa(CHEETAH_ISA_AVX2) ? CHEETAH_ISA_AVX2 : CHEETAH_ISA_SCALAR)
+            : isa;
+
+    switch (fam) {
+        case ShardECFamily::DirectGF8: {
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+            if (isa == CHEETAH_ISA_AVX512_GFNI) {
+                return make_regime0_direct_gf256_avx512(N, K);
+            }
+# endif
+            if (use_gfni) {
+                return std::make_unique<Regime0DirectGF256>(N, K);
+            }
+#endif
+            ScheduleConfig sc{};
+            sc.family = CodecFamily::Regime0_AffineGFNI;
+            sc.N = N;
+            sc.K = K;
+            sc.M = R;
+            sc.symbol_bits = 8u;
+            sc.use_planar_layout = false;
+            return portable::make_portable_codec(sc, port_isa);
+        }
+        case ShardECFamily::DirectGF16: {
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+            if (isa == CHEETAH_ISA_AVX512_GFNI) {
+                return make_regime0_direct_gf65536_avx512(N, K, kDefaultTowerAlpha, planar_altmap);
+            }
+# endif
+            if (use_gfni) {
+                return std::make_unique<Regime0DirectGF65536>(N, K, kDefaultTowerAlpha, planar_altmap);
+            }
+#endif
+            ScheduleConfig sc{};
+            sc.family = CodecFamily::Regime0_AffineGFNI;
+            sc.N = N;
+            sc.K = K;
+            sc.M = R;
+            sc.symbol_bits = 16u;
+            sc.basis.tower_alpha = kDefaultTowerAlpha;
+            sc.use_planar_layout = planar_altmap;
+            return portable::make_portable_codec(sc, port_isa);
+        }
+        case ShardECFamily::Regime1GF8LCH: {
+            ScheduleConfig sc = make_default_regime1_config(N, K);
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+            if (isa == CHEETAH_ISA_AVX512_GFNI) {
+                return make_regime1_codec_avx512(sc);
+            }
+# endif
+            if (use_gfni) {
+                return std::make_unique<Regime1GF256LCH>(sc);
+            }
+#endif
+            return portable::make_portable_codec(sc, port_isa);
+        }
+        case ShardECFamily::PhiLCH16: {
+            ScheduleConfig sc = make_default_regime2b_config(N, K, kDefaultTowerAlpha, planar_altmap);
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+            if (isa == CHEETAH_ISA_AVX512_GFNI) {
+                return make_regime2b_codec_avx512(sc);
+            }
+# endif
+            if (use_gfni) {
+                return std::make_unique<Regime2BTowerLCH>(sc);
+            }
+#endif
+            return portable::make_portable_codec(sc, port_isa);
+        }
+        case ShardECFamily::PhiLCH32: {
+            ScheduleConfig sc = make_regime2b32_config(N, K);
+            return std::make_unique<Regime2BTowerLCH32>(sc, best_r2b32_kernels(isa));
+        }
+        case ShardECFamily::Unsupported:
+        default:
+            std::abort();
+    }
+}
+
+struct CorruptionSpec {
+    uint32_t slot = 0u;      // 0..K-1 data, K..K+R-1 parity
+    size_t   off = 0u;
+    size_t   len = 0u;       // 0 => entire shard
+    uint64_t seed = 1u;
+};
+
+struct CorrectCaseResult {
+    CheetahResult rc = CHEETAH_INTERNAL_ERROR;
+    CheetahErrorReport report{};
+    std::vector<uint32_t> reported_indices;
+};
+
+// End-to-end deterministic harness exercising `execute_plan_correct` and asserting strict
+// correctness (when expect_ok) or byte-for-byte zero-mutation atomicity (when !expect_ok).
+CorrectCaseResult run_correct_case(const IErasureCodec* codec,
+                                   CheetahCpuIsa isa,
+                                   size_t S,
+                                   const std::vector<uint32_t>& erased_slots,
+                                   const std::vector<CorruptionSpec>& corruptions,
+                                   uint32_t flags,
+                                   bool expect_ok,
+                                   CheetahResult expected_fail_rc,
+                                   uint32_t max_report_locs,
+                                   PinnedThreadPool* pool,
+                                   uint64_t data_seed) {
+    const ScheduleConfig& sc = codec->config();
+    const uint32_t K = sc.K;
+    const uint32_t R = sc.M;
+    const uint32_t N = sc.N;
+
+    cheetah::AlignedBuffer orig_truth(static_cast<size_t>(K) * S);
+    cheetah::AlignedBuffer par_truth(static_cast<size_t>(R) * S);
+    fill_random_bytes(orig_truth.data(), static_cast<size_t>(K) * S, data_seed);
+
+    std::vector<const uint8_t*> enc_d(K);
+    std::vector<uint8_t*> enc_p(R);
+    for (uint32_t j = 0u; j < K; ++j) enc_d[j] = orig_truth.data() + static_cast<size_t>(j) * S;
+    for (uint32_t r = 0u; r < R; ++r) enc_p[r] = par_truth.data() + static_cast<size_t>(r) * S;
+
+    CodecWorkspace enc_ws = make_workspace(*codec, S, /*use_hugepage=*/false, /*populate=*/false);
+    CHECK(codec->encode(enc_d.data(), enc_p.data(), S, enc_ws, pool) == CodecStatus::Ok);
+
+    // Working copies of data + parity shards.
+    cheetah::AlignedBuffer orig_work(static_cast<size_t>(K) * S);
+    cheetah::AlignedBuffer par_work(static_cast<size_t>(R) * S);
+    std::memcpy(orig_work.data(), orig_truth.data(), static_cast<size_t>(K) * S);
+    std::memcpy(par_work.data(), par_truth.data(), static_cast<size_t>(R) * S);
+
+    std::vector<uint8_t> is_erased(N, 0u);
+    for (uint32_t slot : erased_slots) {
+        CHECK(slot < N);
+        is_erased[slot] = 1u;
+    }
+
+    // Apply corruptions to surviving shards.
+    std::vector<uint32_t> expected_errs;
+    for (const auto& c : corruptions) {
+        CHECK(c.slot < N);
+        CHECK(!is_erased[c.slot]);
+        const size_t clen = (c.len == 0u) ? S : c.len;
+        CHECK(c.off + clen <= S);
+        uint8_t* target = (c.slot < K)
+                              ? (orig_work.data() + static_cast<size_t>(c.slot) * S)
+                              : (par_work.data() + static_cast<size_t>(c.slot - K) * S);
+        xor_pattern_bytes(target, c.off, clen, c.seed);
+        expected_errs.push_back(c.slot);
+    }
+    std::sort(expected_errs.begin(), expected_errs.end());
+    expected_errs.erase(std::unique(expected_errs.begin(), expected_errs.end()), expected_errs.end());
+
+    // Snapshot pre-call state for byte-for-byte zero-mutation checks!
+    std::vector<uint8_t> orig_before(orig_work.data(), orig_work.data() + static_cast<size_t>(K) * S);
+    std::vector<uint8_t> par_before(par_work.data(), par_work.data() + static_cast<size_t>(R) * S);
+
+    // Destination buffers for erased shards filled with 0xA5 sentinel.
+    const uint8_t kSentinel = 0xA5u;
+    std::vector<cheetah::AlignedBuffer> rec_orig_bufs;
+    std::vector<cheetah::AlignedBuffer> rec_par_bufs;
+    std::vector<void*> orig_ptrs(K, nullptr);
+    std::vector<void*> par_ptrs(R, nullptr);
+    std::vector<void*> rec_orig_ptrs(K, nullptr);
+    std::vector<void*> rec_par_ptrs(R, nullptr);
+
+    for (uint32_t j = 0u; j < K; ++j) {
+        if (is_erased[j]) {
+            rec_orig_bufs.emplace_back(S);
+            std::memset(rec_orig_bufs.back().data(), kSentinel, S);
+            rec_orig_ptrs[j] = rec_orig_bufs.back().data();
+        } else {
+            orig_ptrs[j] = orig_work.data() + static_cast<size_t>(j) * S;
+        }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (is_erased[K + r]) {
+            rec_par_bufs.emplace_back(S);
+            std::memset(rec_par_bufs.back().data(), kSentinel, S);
+            rec_par_ptrs[r] = rec_par_bufs.back().data();
+        } else {
+            par_ptrs[r] = par_work.data() + static_cast<size_t>(r) * S;
+        }
+    }
+
+    size_t ws_req = 0u;
+    CHECK(layout_correct_workspace(codec, K, R, S, ws_req));
+    CHECK(ws_req > 0u);
+    cheetah::AlignedBuffer ws_buf(ws_req);
+
+    CorrectCaseResult out{};
+    out.reported_indices.assign(std::max<uint32_t>(1u, max_report_locs), 0xDEADBEEFu);
+    out.report.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+    out.report.num_errors = 999u;
+    out.report.num_erasures = 999u;
+    out.report.flags_out = 999u;
+    out.report.max_locations = max_report_locs;
+    out.report.error_indices = (max_report_locs > 0u) ? out.reported_indices.data() : nullptr;
+
+    const uint32_t* orig_err_idx_ptr = out.report.error_indices;
+
+    out.rc = execute_plan_correct(
+        codec, K, R, CHEETAH_ENGINE_AUTO, isa, S,
+        orig_ptrs.data(), par_ptrs.data(),
+        rec_orig_ptrs.data(), rec_par_ptrs.data(),
+        flags, &out.report, ws_buf.data(), ws_req, pool);
+
+    const bool locate_only = (flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
+    const bool correct_all = (flags & CHEETAH_CORRECT_ALL) != 0u;
+
+    if (expect_ok) {
+        if (out.rc != CHEETAH_SUCCESS) {
+            std::fprintf(stderr, "FAIL K=%u R=%u S=%zu flags=%u s=%zu e=%zu rc=%d (%s) first_err=%u\n",
+                         K, R, S, flags, erased_slots.size(), expected_errs.size(),
+                         static_cast<int>(out.rc), cheetah_result_string(out.rc),
+                         expected_errs.empty() ? 999999u : expected_errs[0]);
+        }
+        CHECK(out.rc == CHEETAH_SUCCESS);
+        CHECK(out.report.struct_size == static_cast<uint32_t>(sizeof(CheetahErrorReport)));
+        CHECK(out.report.max_locations == max_report_locs);
+        CHECK(out.report.error_indices == orig_err_idx_ptr);
+        CHECK(out.report.num_erasures == static_cast<uint32_t>(erased_slots.size()));
+        CHECK(out.report.num_errors == static_cast<uint32_t>(expected_errs.size()));
+        const uint32_t exp_trunc =
+            (expected_errs.size() > max_report_locs) ? CHEETAH_REPORT_TRUNCATED : 0u;
+        CHECK(out.report.flags_out == exp_trunc);
+        const uint32_t chk_n = std::min<uint32_t>(static_cast<uint32_t>(expected_errs.size()), max_report_locs);
+        for (uint32_t i = 0u; i < chk_n; ++i) {
+            CHECK(out.reported_indices[i] == expected_errs[i]);
+        }
+        for (uint32_t i = chk_n; i < static_cast<uint32_t>(out.reported_indices.size()); ++i) {
+            CHECK(out.reported_indices[i] == 0xDEADBEEFu);
+        }
+
+        if (locate_only) {
+            CHECK(std::memcmp(orig_work.data(), orig_before.data(), static_cast<size_t>(K) * S) == 0);
+            CHECK(std::memcmp(par_work.data(), par_before.data(), static_cast<size_t>(R) * S) == 0);
+            for (const auto& b : rec_orig_bufs) {
+                CHECK(all_bytes_eq(b.data(), S, kSentinel));
+            }
+            for (const auto& b : rec_par_bufs) {
+                CHECK(all_bytes_eq(b.data(), S, kSentinel));
+            }
+        } else {
+            // Every data shard (in-place or recovered) MUST match ground truth bit-for-bit!
+            for (uint32_t j = 0u; j < K; ++j) {
+                const uint8_t* truth = orig_truth.data() + static_cast<size_t>(j) * S;
+                const uint8_t* got = is_erased[j]
+                                         ? static_cast<const uint8_t*>(rec_orig_ptrs[j])
+                                         : (orig_work.data() + static_cast<size_t>(j) * S);
+                CHECK(std::memcmp(got, truth, S) == 0);
+            }
+            // Parity shards: repaired iff correct_all; untouched otherwise!
+            for (uint32_t r = 0u; r < R; ++r) {
+                if (correct_all) {
+                    const uint8_t* truth = par_truth.data() + static_cast<size_t>(r) * S;
+                    const uint8_t* got = is_erased[K + r]
+                                             ? static_cast<const uint8_t*>(rec_par_ptrs[r])
+                                             : (par_work.data() + static_cast<size_t>(r) * S);
+                    CHECK(std::memcmp(got, truth, S) == 0);
+                } else {
+                    if (is_erased[K + r]) {
+                        const uint8_t* got = static_cast<const uint8_t*>(rec_par_ptrs[r]);
+                        CHECK(all_bytes_eq(got, S, kSentinel));
+                    } else {
+                        CHECK(std::memcmp(par_work.data() + static_cast<size_t>(r) * S,
+                                          par_before.data() + static_cast<size_t>(r) * S, S) == 0);
+                    }
+                }
+            }
+        }
+    } else {
+        CHECK(out.rc == expected_fail_rc);
+        CHECK(out.report.struct_size == static_cast<uint32_t>(sizeof(CheetahErrorReport)));
+        CHECK(out.report.max_locations == max_report_locs);
+        CHECK(out.report.error_indices == orig_err_idx_ptr);
+        if (expected_fail_rc == CHEETAH_UNCORRECTABLE || expected_fail_rc == CHEETAH_NEED_MORE_DATA) {
+            CHECK(out.report.num_errors == 0u);
+            CHECK(out.report.num_erasures == static_cast<uint32_t>(erased_slots.size()));
+            CHECK(out.report.flags_out == 0u);
+        } else {
+            // Contract (cheetah.h): preflight / internal / argument errors never touch out_report!
+            CHECK(out.report.num_errors == 999u);
+            CHECK(out.report.num_erasures == 999u);
+            CHECK(out.report.flags_out == 999u);
+        }
+        // error_indices[] MUST remain byte-for-byte untouched on every error status!
+        for (uint32_t v : out.reported_indices) {
+            CHECK(v == 0xDEADBEEFu);
+        }
+        // BUG-17 STRICT ATOMICITY: ZERO bytes mutated across ANY caller or recovery buffer!
+        CHECK(std::memcmp(orig_work.data(), orig_before.data(), static_cast<size_t>(K) * S) == 0);
+        CHECK(std::memcmp(par_work.data(), par_before.data(), static_cast<size_t>(R) * S) == 0);
+        for (const auto& b : rec_orig_bufs) {
+            CHECK(all_bytes_eq(b.data(), S, kSentinel));
+        }
+        for (const auto& b : rec_par_bufs) {
+            CHECK(all_bytes_eq(b.data(), S, kSentinel));
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// Group 1 (T5.7): CHEETAH_ISA_AVX512 = 7 Dispatch & Fallback
+// ============================================================================
+void test_t57_avx512_dispatch() {
+    std::printf("[T5.7] Testing CHEETAH_ISA_AVX512 dispatch & fallback...\n");
+    static_assert(static_cast<uint32_t>(CHEETAH_ISA_AVX512) == 7u,
+                  "CHEETAH_ISA_AVX512 ABI constant must remain 7");
+    const ShardECKernelTable& tbl = get_shard_ec_kernels(static_cast<uint32_t>(CHEETAH_ISA_AVX512));
+    CHECK(tbl.isa_name != nullptr);
+    CHECK(tbl.xor_and_or_reduce != nullptr);
+    CHECK(tbl.xor_cmp_or_reduce != nullptr);
+    CHECK(tbl.or_reduce != nullptr);
+    CHECK(tbl.mem_xor != nullptr);
+    CHECK(tbl.mem_xor3 != nullptr);
+    CHECK(tbl.first_nonzero_lane_gf8 != nullptr);
+    CHECK(tbl.first_nonzero_lane_gf16 != nullptr);
+    CHECK(tbl.first_nonzero_lane_gf32 != nullptr);
+    CHECK(tbl.first_diff_lane_gf8 != nullptr);
+    CHECK(tbl.first_diff_lane_gf16 != nullptr);
+    CHECK(tbl.first_diff_lane_gf32 != nullptr);
+    CHECK(tbl.project_dot_gf8 != nullptr);
+    CHECK(tbl.project_dot_gf16 != nullptr);
+    CHECK(tbl.project_dot_gf32 != nullptr);
+    CHECK(tbl.scale_gf8 != nullptr);
+    CHECK(tbl.scale_gf16 != nullptr);
+    CHECK(tbl.scale_gf32 != nullptr);
+    CHECK(tbl.scale_gf32_interleaved != nullptr);
+    CHECK(tbl.pointwise_mul_gf8 != nullptr);
+    CHECK(tbl.pointwise_mul_gf16 != nullptr);
+    CHECK(tbl.pointwise_mul_gf32 != nullptr);
+
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+    CHECK(&tbl == &get_shard_ec_kernels_avx512());
+# else
+    CHECK(&tbl == &get_shard_ec_kernels_avx2());
+# endif
+#else
+    CHECK(&tbl == &get_shard_ec_kernels_scalar());
+#endif
+
+    // Unknown ISA tier must fall back safely to Scalar.
+    CHECK(&get_shard_ec_kernels(99u) == &get_shard_ec_kernels_scalar());
+    CHECK(&get_shard_ec_kernels(0u) == &get_shard_ec_kernels_scalar());
+
+    // If host supports AVX-512F/BW/VL (and portable AVX-512 compiled in), verify live execution.
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (host_supports_isa(CHEETAH_ISA_AVX512)) {
+        const ShardECKernelTable& sc = get_shard_ec_kernels_scalar();
+        const size_t len = 4160u;
+        cheetah::AlignedBuffer a(len), b(len), d_sc(len), d_512(len);
+        fill_random_bytes(a.data(), len, 0x512001ULL);
+        fill_random_bytes(b.data(), len, 0x512002ULL);
+        std::memcpy(d_sc.data(), a.data(), len);
+        std::memcpy(d_512.data(), a.data(), len);
+        const uint8_t r_sc = sc.xor_and_or_reduce(d_sc.data(), b.data(), len);
+        const uint8_t r_512 = tbl.xor_and_or_reduce(d_512.data(), b.data(), len);
+        CHECK((r_sc != 0u) == (r_512 != 0u));
+        CHECK(std::memcmp(d_sc.data(), d_512.data(), len) == 0);
+
+        // Equal inputs: a ^ a == 0 must return 0 and zero the buffer!
+        std::memcpy(d_sc.data(), a.data(), len);
+        std::memcpy(d_512.data(), a.data(), len);
+        CHECK(sc.xor_and_or_reduce(d_sc.data(), a.data(), len) == 0u);
+        CHECK(tbl.xor_and_or_reduce(d_512.data(), a.data(), len) == 0u);
+        CHECK(all_bytes_eq(d_512.data(), len, 0u));
+
+        sc.scale_gf16(d_sc.data(), a.data(), len, 0x3A7Cu, kDefaultTowerAlpha, true, false);
+        tbl.scale_gf16(d_512.data(), a.data(), len, 0x3A7Cu, kDefaultTowerAlpha, true, false);
+        CHECK(std::memcmp(d_sc.data(), d_512.data(), len) == 0);
+
+        sc.scale_gf32(d_sc.data(), a.data(), len, 0x91234567u, kDefaultTowerAlpha, 0x2000u, false);
+        tbl.scale_gf32(d_512.data(), a.data(), len, 0x91234567u, kDefaultTowerAlpha, 0x2000u, false);
+        CHECK(std::memcmp(d_sc.data(), d_512.data(), len) == 0);
+    }
+#endif
+}
+
+// ============================================================================
+// Group 2 (T5.4 / XFER-06): Fused num_cols == 2 project_dot_gf16 & project_dot_gf32
+// ============================================================================
+void test_t54_xfer06_project_dot_differential() {
+    std::printf("[T5.4] Testing XFER-06 fused project_dot_gf16 / project_dot_gf32 vs Scalar...\n");
+    const ShardECKernelTable& sc = get_shard_ec_kernels_scalar();
+
+    std::vector<const ShardECKernelTable*> isas;
+    isas.push_back(&sc);
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (host_supports_isa(CHEETAH_ISA_SSSE3)) isas.push_back(&get_shard_ec_kernels_ssse3());
+    if (host_supports_isa(CHEETAH_ISA_AVX2)) isas.push_back(&get_shard_ec_kernels_avx2());
+    if (host_supports_isa(CHEETAH_ISA_AVX2_GFNI)) isas.push_back(&get_shard_ec_kernels_gfni());
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+    if (host_supports_isa(CHEETAH_ISA_AVX512)) {
+        isas.push_back(&get_shard_ec_kernels_avx512());
+    }
+# endif
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (host_supports_isa(CHEETAH_ISA_AVX512_GFNI)) {
+        isas.push_back(&get_shard_ec_kernels_avx512_gfni());
+    }
+# endif
+#endif
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+    if (host_supports_isa(CHEETAH_ISA_NEON)) isas.push_back(&get_shard_ec_kernels_neon());
+#endif
+
+    const size_t kMaxLen = 12352u;  // Crosses 4096B L1d chunks x3 + 64B quarter-lane tail!
+    const size_t kBufPad = 16u;
+    cheetah::AlignedBuffer syn(kMaxLen + kBufPad);
+    cheetah::AlignedBuffer w0(kMaxLen + kBufPad), w1(kMaxLen + kBufPad);
+    cheetah::AlignedBuffer w2(kMaxLen + kBufPad), w3(kMaxLen + kBufPad);
+    fill_random_bytes(syn.data(), kMaxLen + kBufPad, 0xD071001ULL);
+    fill_random_bytes(w0.data(), kMaxLen + kBufPad, 0xD071002ULL);
+    fill_random_bytes(w1.data(), kMaxLen + kBufPad, 0xD071003ULL);
+    fill_random_bytes(w2.data(), kMaxLen + kBufPad, 0xD071004ULL);
+    fill_random_bytes(w3.data(), kMaxLen + kBufPad, 0xD071005ULL);
+    const uint8_t* wptrs[4] = {w0.data(), w1.data(), w2.data(), w3.data()};
+
+    const size_t lens[] = {64u, 128u, 192u, 256u, 320u, 512u, 4096u, 4160u, 4224u, 8192u, 8256u, 12352u};
+    const uint8_t alphas[] = {0x20u, 0x80u, 0x10u};
+    const uint16_t betas[] = {0x2000u, 0x8000u};
+
+    for (const ShardECKernelTable* kt : isas) {
+        if (kt == &sc) continue;
+
+        // GF8 (1..4 cols)
+        for (size_t len : lens) {
+            for (uint32_t nc = 1u; nc <= 4u; ++nc) {
+                uint8_t a_sc[4] = {0x11u, 0x22u, 0x33u, 0x44u};
+                uint8_t a_kt[4] = {0x11u, 0x22u, 0x33u, 0x44u};
+                sc.project_dot_gf8(syn.data(), wptrs, nc, len, a_sc);
+                kt->project_dot_gf8(syn.data(), wptrs, nc, len, a_kt);
+                for (uint32_t c = 0u; c < nc; ++c) CHECK(a_sc[c] == a_kt[c]);
+            }
+        }
+
+        // GF16 (num_cols = 1 & 2, planar & interleaved, zero & non-zero initial acc)
+        for (bool planar : {true, false}) {
+            for (uint8_t alpha : alphas) {
+                for (size_t len : lens) {
+                    for (uint32_t nc : {1u, 2u}) {
+                        for (int init_mode = 0; init_mode < 2; ++init_mode) {
+                            uint16_t a_sc[2] = {
+                                static_cast<uint16_t>(init_mode ? 0xBEEFu : 0u),
+                                static_cast<uint16_t>(init_mode ? 0xCAFEu : 0u)};
+                            uint16_t a_kt[2] = {a_sc[0], a_sc[1]};
+                            sc.project_dot_gf16(syn.data(), wptrs, nc, len, alpha, planar, a_sc);
+                            kt->project_dot_gf16(syn.data(), wptrs, nc, len, alpha, planar, a_kt);
+                            for (uint32_t c = 0u; c < nc; ++c) CHECK(a_sc[c] == a_kt[c]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // GF32 (num_cols = 1 & 2, full 128B blocks + 64B quarter-lane tail, zero & non-zero acc)
+        for (uint8_t alpha : {uint8_t{0x20u}, uint8_t{0x80u}}) {
+            for (uint16_t beta : betas) {
+                for (size_t len : lens) {
+                    for (uint32_t nc : {1u, 2u}) {
+                        for (int init_mode = 0; init_mode < 2; ++init_mode) {
+                            uint32_t a_sc[2] = {
+                                init_mode ? 0x13579BDFu : 0u,
+                                init_mode ? 0x2468ACE0u : 0u};
+                            uint32_t a_kt[2] = {a_sc[0], a_sc[1]};
+                            sc.project_dot_gf32(syn.data(), wptrs, nc, len, alpha, beta, a_sc);
+                            kt->project_dot_gf32(syn.data(), wptrs, nc, len, alpha, beta, a_kt);
+                            for (uint32_t c = 0u; c < nc; ++c) CHECK(a_sc[c] == a_kt[c]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unaligned pointer offsets (+1, +3, +7): verifies safe unaligned SIMD loads (loadu)!
+        for (size_t mis : {size_t{1u}, size_t{3u}, size_t{7u}}) {
+            const uint8_t* s_mis = syn.data() + mis;
+            const uint8_t* w_mis[4] = {
+                w0.data() + mis, w1.data() + ((mis + 2u) & 7u),
+                w2.data() + ((mis + 4u) & 7u), w3.data() + ((mis + 6u) & 7u)};
+            for (size_t len : {size_t{64u}, size_t{192u}, size_t{4160u}}) {
+                uint8_t a8_sc[4] = {1u, 2u, 3u, 4u}, a8_kt[4] = {1u, 2u, 3u, 4u};
+                sc.project_dot_gf8(s_mis, w_mis, 4u, len, a8_sc);
+                kt->project_dot_gf8(s_mis, w_mis, 4u, len, a8_kt);
+                for (uint32_t c = 0u; c < 4u; ++c) CHECK(a8_sc[c] == a8_kt[c]);
+
+                for (bool planar : {true, false}) {
+                    uint16_t a16_sc[2] = {0x1234u, 0x5678u}, a16_kt[2] = {0x1234u, 0x5678u};
+                    sc.project_dot_gf16(s_mis, w_mis, 2u, len, kDefaultTowerAlpha, planar, a16_sc);
+                    kt->project_dot_gf16(s_mis, w_mis, 2u, len, kDefaultTowerAlpha, planar, a16_kt);
+                    CHECK(a16_sc[0] == a16_kt[0] && a16_sc[1] == a16_kt[1]);
+                }
+
+                uint32_t a32_sc[2] = {0x11223344u, 0x55667788u};
+                uint32_t a32_kt[2] = {0x11223344u, 0x55667788u};
+                sc.project_dot_gf32(s_mis, w_mis, 2u, len, kDefaultTowerAlpha, 0x2000u, a32_sc);
+                kt->project_dot_gf32(s_mis, w_mis, 2u, len, kDefaultTowerAlpha, 0x2000u, a32_kt);
+                CHECK(a32_sc[0] == a32_kt[0] && a32_sc[1] == a32_kt[1]);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Group 3 (T5.3 / ALGO-06): Exhaustive Single-Error & Multi-Error across ALL Families
+// ============================================================================
+void test_t53_algo06_direct_gf8_exhaustive(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    std::printf("[T5.3] Testing ALGO-06 DirectGF8 exhaustive (10+4, 16+3, RAID-6, RAID-5)...\n");
+
+    // 1. DirectGF8 10+4 (R=4, e_max=2): exhaustive EVERY single slot 0..13!
+    {
+        auto codec = make_codec_for_family(ShardECFamily::DirectGF8, 10u, 4u, false, isa);
+        for (size_t S : {size_t{64u}, size_t{4096u}, size_t{65536u}}) {
+            for (uint32_t slot = 0u; slot < 14u; ++slot) {
+                const uint32_t fl = (slot & 1u) ? CHEETAH_CORRECT_ALL : CHEETAH_CORRECT_DATA_ONLY;
+                run_correct_case(codec.get(), isa, S, {}, {{slot, 0u, 0u, 100u + slot}},
+                                 fl, true, CHEETAH_SUCCESS, 8u, (S >= 4096u) ? pool : nullptr, 0x1040u + slot);
+            }
+            // Single-byte corruptions at lane 0, middle, and final byte (S-1)
+            run_correct_case(codec.get(), isa, S, {}, {{0u, 0u, 1u, 11u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x1041u);
+            run_correct_case(codec.get(), isa, S, {}, {{9u, S - 1u, 1u, 12u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x1042u);
+            run_correct_case(codec.get(), isa, S, {}, {{12u, S / 2u, 1u, 13u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x1043u);
+            run_correct_case(codec.get(), isa, S, {}, {{13u, S - 1u, 1u, 14u}},
+                             CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 4u, pool, 0x1044u);
+            // LOCATE_ONLY on data and parity slots
+            run_correct_case(codec.get(), isa, S, {}, {{5u, 0u, 0u, 15u}},
+                             CHEETAH_CORRECT_LOCATE_ONLY, true, CHEETAH_SUCCESS, 4u, pool, 0x1045u);
+            run_correct_case(codec.get(), isa, S, {}, {{11u, 0u, 0u, 16u}},
+                             CHEETAH_CORRECT_LOCATE_ONLY, true, CHEETAH_SUCCESS, 4u, pool, 0x1046u);
+            // e=2, s=0 (data+data, data+parity incl. byte-0 + last-byte trap, parity+parity)
+            run_correct_case(codec.get(), isa, S, {}, {{1u, 0u, 0u, 21u}, {7u, 0u, 0u, 22u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x1047u);
+            run_correct_case(codec.get(), isa, S, {}, {{2u, 0u, 1u, 23u}, {10u, S - 1u, 1u, 24u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x1048u);
+            run_correct_case(codec.get(), isa, S, {}, {{10u, 0u, 0u, 25u}, {13u, 0u, 0u, 26u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x1049u);
+            // Truncation check: e=2 with max_locations=1
+            run_correct_case(codec.get(), isa, S, {}, {{3u, 0u, 0u, 27u}, {8u, 0u, 0u, 28u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 1u, pool, 0x104Au);
+            // Mixed e=1 + s=1 and e=1 + s=2
+            run_correct_case(codec.get(), isa, S, {0u}, {{4u, 0u, 0u, 31u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x104Bu);
+            run_correct_case(codec.get(), isa, S, {1u, 11u}, {{6u, 0u, 0u, 32u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x104Cu);
+            // Uncorrectable patterns (2e + s > 4): e=3, e=2+s=1, e=1+s=3 -> ZERO mutation!
+            run_correct_case(codec.get(), isa, S, {}, {{0u, 0u, 0u, 41u}, {3u, 0u, 0u, 42u}, {9u, 0u, 0u, 43u}},
+                             CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0x104Du);
+            run_correct_case(codec.get(), isa, S, {2u}, {{4u, 0u, 0u, 44u}, {8u, 0u, 0u, 45u}},
+                             CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0x104Eu);
+            run_correct_case(codec.get(), isa, S, {0u, 5u, 12u}, {{7u, 0u, 0u, 46u}},
+                             CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0x104Fu);
+        }
+
+        // Crafted NOGO-25 adversarial case: at lane 0, corrupt shard 1 AND shard 2 so
+        // Syn[0][0] and Syn[1][0] happen to mimic shard 0's ratio (e=2 masked at lane 0!),
+        // verifying ALGO-06 checks ALL R rows & lanes and falls back cleanly to general solver!
+        {
+            const size_t S = 4096u;
+            // Construct exact magnitudes d1, d2 at byte 0 such that:
+            //   d1 + d2 = g0(0)*delta = delta, G[1,1]*d1 + G[1,2]*d2 = G[1,0]*delta
+            const ShardECWireDescriptor d = codec->describe_shard_ec();
+            const uint8_t g10 = d.direct_parity_mat_8[10u + 0u];
+            const uint8_t g11 = d.direct_parity_mat_8[10u + 1u];
+            const uint8_t g12 = d.direct_parity_mat_8[10u + 2u];
+            const uint8_t d1 = gf256_mul(static_cast<uint8_t>(g10 ^ g12),
+                                         gf256_inv(static_cast<uint8_t>(g11 ^ g12)));
+            const uint8_t d2 = static_cast<uint8_t>(1u ^ d1);
+            CHECK(d1 != 0u && d2 != 0u);
+            cheetah::AlignedBuffer orig(10u * S), par(4u * S);
+            fill_random_bytes(orig.data(), 10u * S, 0x906025ULL);
+            std::vector<const uint8_t*> ed(10u);
+            std::vector<uint8_t*> ep(4u);
+            for (uint32_t j = 0u; j < 10u; ++j) ed[j] = orig.data() + j * S;
+            for (uint32_t r = 0u; r < 4u; ++r) ep[r] = par.data() + r * S;
+            CodecWorkspace ews = make_workspace(*codec, S, false, false);
+            CHECK(codec->encode(ed.data(), ep.data(), S, ews, nullptr) == CodecStatus::Ok);
+
+            std::vector<uint8_t> truth_orig(orig.data(), orig.data() + 10u * S);
+            std::vector<uint8_t> truth_par(par.data(), par.data() + 4u * S);
+            orig.data()[1u * S + 0u] ^= d1;
+            orig.data()[2u * S + 0u] ^= d2;
+
+            std::vector<void*> op(10u), pp(4u);
+            for (uint32_t j = 0u; j < 10u; ++j) op[j] = orig.data() + j * S;
+            for (uint32_t r = 0u; r < 4u; ++r) pp[r] = par.data() + r * S;
+            size_t ws_req = 0u;
+            CHECK(layout_correct_workspace(codec.get(), 10u, 4u, S, ws_req));
+            cheetah::AlignedBuffer ws_buf(ws_req);
+            uint32_t locs[4] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
+            CheetahErrorReport rep{};
+            rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+            rep.max_locations = 4u;
+            rep.error_indices = locs;
+            const CheetahResult rc = execute_plan_correct(
+                codec.get(), 10u, 4u, CHEETAH_ENGINE_AUTO, isa, S,
+                op.data(), pp.data(), nullptr, nullptr,
+                CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool);
+            CHECK(rc == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 2u);
+            CHECK(locs[0] == 1u && locs[1] == 2u);
+            CHECK(std::memcmp(orig.data(), truth_orig.data(), 10u * S) == 0);
+            CHECK(std::memcmp(par.data(), truth_par.data(), 4u * S) == 0);
+
+            // Deliberate Syn[0] == 0 equal-magnitude two-data-error cancellation attack:
+            // Since G[0, j] == 1 for DirectGF8, identical XOR delta on shard 1 and shard 2
+            // makes Syn[0] identically all-zero while Syn[1..3] are nonzero! Exercises
+            // identify_algo06_candidate()'s lockstep O(1) parity spot-check rejection + fallback.
+            orig.data()[1u * S + 0u] ^= 0x5Au;
+            orig.data()[2u * S + 0u] ^= 0x5Au;
+            orig.data()[1u * S + (S - 1u)] ^= 0xC3u;
+            orig.data()[2u * S + (S - 1u)] ^= 0xC3u;
+            locs[0] = locs[1] = locs[2] = locs[3] = 0xDEADBEEFu;
+            const CheetahResult rc_cancel = execute_plan_correct(
+                codec.get(), 10u, 4u, CHEETAH_ENGINE_AUTO, isa, S,
+                op.data(), pp.data(), nullptr, nullptr,
+                CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool);
+            CHECK(rc_cancel == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 2u);
+            CHECK(locs[0] == 1u && locs[1] == 2u);
+            CHECK(std::memcmp(orig.data(), truth_orig.data(), 10u * S) == 0);
+            CHECK(std::memcmp(par.data(), truth_par.data(), 4u * S) == 0);
+        }
+    }
+
+    // 2. DirectGF8 16+3 (R=3 exact lower boundary of ALGO-06)
+    {
+        auto codec = make_codec_for_family(ShardECFamily::DirectGF8, 16u, 3u, false, isa);
+        const size_t S = 4096u;
+        for (uint32_t slot = 0u; slot < 19u; ++slot) {
+            run_correct_case(codec.get(), isa, S, {}, {{slot, 0u, 0u, 200u + slot}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x1630u + slot);
+        }
+        // e=1, s=1 valid (2*1 + 1 = 3 <= 3)
+        run_correct_case(codec.get(), isa, S, {3u}, {{14u, 0u, 0u, 250u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x163Fu);
+        // e=2, s=0 uncorrectable (2*2 = 4 > 3)
+        run_correct_case(codec.get(), isa, S, {}, {{2u, 0u, 0u, 251u}, {11u, 0u, 0u, 252u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0x163Eu);
+    }
+
+    // 3. DirectGF8 RAID-6 (8+2) and RAID-5 (8+1)
+    {
+        auto r6 = make_codec_for_family(ShardECFamily::DirectGF8, 8u, 2u, false, isa);
+        for (uint32_t slot = 0u; slot < 10u; ++slot) {
+            run_correct_case(r6.get(), isa, 4096u, {}, {{slot, 0u, 0u, 300u + slot}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x820u + slot);
+        }
+        run_correct_case(r6.get(), isa, 4096u, {}, {{1u, 0u, 0u, 320u}, {5u, 0u, 0u, 321u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0x82Fu);
+
+        auto r5 = make_codec_for_family(ShardECFamily::DirectGF8, 8u, 1u, false, isa);
+        run_correct_case(r5.get(), isa, 4096u, {4u}, {},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x810u);
+        run_correct_case(r5.get(), isa, 4096u, {}, {{4u, 0u, 0u, 330u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0x811u);
+    }
+}
+
+void test_t53_algo06_all_families(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    std::printf("[T5.3] Testing ALGO-06 across DirectGF16, GF8-LCH, PhiLCH16, PhiLCH32 (HR/LR/Spillover)...\n");
+
+    // 1. DirectGF16 (planar AND interleaved): 260+4 and 300+3
+    for (bool planar : {true, false}) {
+        auto c4 = make_codec_for_family(ShardECFamily::DirectGF16, 260u, 4u, planar, isa);
+        for (uint32_t slot : {0u, 1u, 129u, 259u, 260u, 261u, 262u, 263u}) {
+            run_correct_case(c4.get(), isa, 4096u, {}, {{slot, 0u, 0u, 400u + slot}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x2600u + slot);
+        }
+        run_correct_case(c4.get(), isa, 4096u, {}, {{5u, 0u, 64u, 420u}, {261u, 4032u, 64u, 421u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x260Au);
+        run_correct_case(c4.get(), isa, 4096u, {}, {{0u, 0u, 0u, 422u}, {100u, 0u, 0u, 423u}, {250u, 0u, 0u, 424u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0x260Bu);
+
+        auto c3 = make_codec_for_family(ShardECFamily::DirectGF16, 300u, 3u, planar, isa);
+        for (uint32_t slot : {0u, 150u, 299u, 300u, 301u, 302u}) {
+            run_correct_case(c3.get(), isa, 2048u, {}, {{slot, 0u, 0u, 450u + slot}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x3000u + slot);
+        }
+    }
+
+    // 2. Regime1GF8LCH: HighRate No-Spill (192+64), HighRate Spillover (200+56, 250+6),
+    //                   LowRate No-Spill (64+192), LowRate Spillover (50+200, 10+100)
+    struct ShapeCfg { uint32_t K; uint32_t R; size_t S; bool expect_hr; bool expect_spill; };
+    const ShapeCfg gf8_shapes[] = {
+        {192u, 64u,  4096u, true,  false},
+        {200u, 56u,  4096u, true,  true},
+        {250u, 6u,   4096u, true,  true},
+        {64u,  192u, 4096u, false, false},
+        {50u,  200u, 4096u, false, true},
+        {12u,  244u, 4096u, false, true},
+        {10u,  100u, 4096u, false, false},
+    };
+    for (const auto& sh : gf8_shapes) {
+        auto codec = make_codec_for_family(ShardECFamily::Regime1GF8LCH, sh.K, sh.R, false, isa);
+        const ShardECWireDescriptor desc = codec->describe_shard_ec();
+        CHECK(desc.is_highrate == sh.expect_hr);
+        CHECK(desc.has_spillover == sh.expect_spill);
+
+        // Single-error ALGO-06 hits across boundary data & parity slots (incl. Block-0 spillover!)
+        const uint32_t test_slots[] = {
+            0u, sh.K / 2u, sh.K - 1u,
+            sh.K, sh.K + 1u, sh.K + 2u, sh.K + sh.R - 1u
+        };
+        for (uint32_t slot : test_slots) {
+            run_correct_case(codec.get(), isa, sh.S, {}, {{slot, 0u, 0u, 500u + slot}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x8000u + sh.K + slot);
+        }
+        // Single-byte error at final lane
+        run_correct_case(codec.get(), isa, sh.S, {}, {{sh.K - 1u, sh.S - 1u, 1u, 580u}},
+                         CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 4u, pool, 0x8050u + sh.K);
+        // e=2 fallback (1 data + 1 parity)
+        run_correct_case(codec.get(), isa, sh.S, {},
+                         {{0u, 0u, 64u, 581u}, {sh.K + sh.R - 1u, sh.S - 64u, 64u, 582u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x8051u + sh.K);
+        // Mixed e + s
+        run_correct_case(codec.get(), isa, sh.S, {1u, sh.K + 1u}, {{sh.K - 1u, 0u, 0u, 583u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x8052u + sh.K);
+        // Uncorrectable: s = R - 2 -> e_max = 1, inject e = 2 -> ZERO mutation!
+        std::vector<uint32_t> many_er;
+        for (uint32_t i = 0u; i < sh.R - 2u; ++i) many_er.push_back(sh.K + i);
+        run_correct_case(codec.get(), isa, sh.S, many_er,
+                         {{0u, 0u, 0u, 590u}, {sh.K - 1u, 0u, 0u, 591u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0x8053u + sh.K);
+    }
+
+    // 3. PhiLCH16 (GF16 LCH): HighRate No-Spill (300+40, planar & interleaved),
+    //                         HighRate Spillover (500+12, 1000+100), LowRate Spillover (64+300)
+    struct Shape16 { uint32_t K; uint32_t R; size_t S; bool planar; };
+    const Shape16 gf16_shapes[] = {
+        {300u,  40u,  4096u, true},
+        {300u,  40u,  4096u, false},
+        {500u,  12u,  4096u, true},
+        {1000u, 100u, 1024u, true},
+        {64u,   300u, 2048u, true},
+    };
+    for (const auto& sh : gf16_shapes) {
+        auto codec = make_codec_for_family(ShardECFamily::PhiLCH16, sh.K, sh.R, sh.planar, isa);
+        const uint32_t test_slots[] = {
+            0u, 1u, sh.K / 2u, sh.K - 1u,
+            sh.K, sh.K + 1u, sh.K + 2u, sh.K + sh.R - 1u
+        };
+        for (uint32_t slot : test_slots) {
+            run_correct_case(codec.get(), isa, sh.S, {}, {{slot, 0u, 0u, 600u + slot}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x16000u + sh.K + slot);
+        }
+        // e=2 fallback
+        run_correct_case(codec.get(), isa, sh.S, {},
+                         {{0u, 0u, 0u, 650u}, {sh.K - 1u, 0u, 0u, 651u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x16050u + sh.K);
+        // e=4 + s=2 (Path A -> exercises multi-error & projection)
+        run_correct_case(codec.get(), isa, sh.S, {2u, sh.K + 2u},
+                         {{0u, 0u, 0u, 660u}, {10u, 0u, 0u, 661u}, {sh.K - 1u, 0u, 0u, 662u}, {sh.K + sh.R - 1u, 0u, 0u, 663u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x16060u + sh.K);
+    }
+
+    // 4. PhiLCH32 (GF32 LCH): HighRate No-Spill (300+40), HighRate Spillover (500+12),
+    //                         LowRate Spillover (50+200) across 64B quarter-lane tails!
+    struct Shape32 { uint32_t K; uint32_t R; };
+    const Shape32 gf32_shapes[] = {
+        {300u, 40u},
+        {500u, 12u},
+        {50u,  200u},
+    };
+    for (const auto& sh : gf32_shapes) {
+        auto codec = make_codec_for_family(ShardECFamily::PhiLCH32, sh.K, sh.R, true, isa);
+        for (size_t S : {size_t{64u}, size_t{192u}, size_t{320u}, size_t{4096u}}) {
+            // Data slot (lane 0 & terminal 64B tail byte S-1!) + parity slots 0, 1, last
+            run_correct_case(codec.get(), isa, S, {}, {{0u, 0u, 1u, 700u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x32000u + sh.K + S);
+            run_correct_case(codec.get(), isa, S, {}, {{sh.K - 1u, S - 1u, 1u, 701u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x32001u + sh.K + S);
+            run_correct_case(codec.get(), isa, S, {}, {{sh.K, 0u, 0u, 702u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x32002u + sh.K + S);
+            run_correct_case(codec.get(), isa, S, {}, {{sh.K + sh.R - 1u, S - 64u, 64u, 703u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x32003u + sh.K + S);
+            // e=2 fallback with tail corruption
+            run_correct_case(codec.get(), isa, S, {},
+                             {{1u, 0u, 1u, 710u}, {sh.K - 1u, S - 1u, 1u, 711u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0x32010u + sh.K + S);
+        }
+    }
+}
+
+// ============================================================================
+// Whitebox FaultInjectCodec for BUG-17 Mode-2 Atomicity Verification
+// ============================================================================
+class FaultInjectCodec final : public IErasureCodec {
+public:
+    enum class FaultMode : uint8_t {
+        None = 0,
+        FailPreflight = 1,          // preflight_encode_slice_zero_null returns false
+        FailPass1Call = 2,          // encode_slice_zero_null returns InternalError on target_call
+        FailPass2ReturnError = 3,   // encode_slice_zero_null returns InternalError on Pass-2 replay
+        FailPass2Throw = 4,         // encode_slice_zero_null throws std::runtime_error on Pass-2 replay
+    };
+
+    explicit FaultInjectCodec(std::unique_ptr<IErasureCodec> inner)
+        : inner_(std::move(inner)) {}
+
+    void arm(FaultMode m, uint32_t trigger_call = 0u) noexcept {
+        mode_ = m;
+        trigger_call_ = trigger_call;
+        encode_slice_calls_.store(0u, std::memory_order_relaxed);
+        preflight_calls_.store(0u, std::memory_order_relaxed);
+        pass2_faults_injected_.store(0u, std::memory_order_relaxed);
+    }
+
+    uint32_t encode_slice_calls() const noexcept {
+        return encode_slice_calls_.load(std::memory_order_relaxed);
+    }
+    uint32_t preflight_calls() const noexcept {
+        return preflight_calls_.load(std::memory_order_relaxed);
+    }
+    uint32_t pass2_faults_injected() const noexcept {
+        return pass2_faults_injected_.load(std::memory_order_relaxed);
+    }
+
+    const char* name() const noexcept override { return "FaultInjectCodec"; }
+    CodecFamily family() const noexcept override { return inner_->family(); }
+    const ScheduleConfig& config() const noexcept override { return inner_->config(); }
+    size_t min_shard_alignment() const noexcept override { return inner_->min_shard_alignment(); }
+    size_t shard_size_granularity() const noexcept override { return inner_->shard_size_granularity(); }
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
+        return inner_->workspace_bytes(shard_bytes);
+    }
+    size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
+        return inner_->verify_workspace_bytes(shard_bytes);
+    }
+    CodecStatus encode(const uint8_t* const* data_shards,
+                       uint8_t* const* parity_shards,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr) const override {
+        return inner_->encode(data_shards, parity_shards, shard_bytes, workspace, pool);
+    }
+    CodecStatus decode(uint8_t* const* shards,
+                       const uint8_t* erased_mask,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool = nullptr,
+                       DecodeMode mode = DecodeMode::RecoverAllErased) const override {
+        return inner_->decode(shards, erased_mask, shard_bytes, workspace, pool, mode);
+    }
+    ShardECWireDescriptor describe_shard_ec() const noexcept override {
+        return inner_->describe_shard_ec();
+    }
+    CodecStatus verify_fused(const void* const* original_data,
+                             const void* const* recovery_data,
+                             size_t shard_bytes,
+                             CodecWorkspace& workspace,
+                             bool& out_match,
+                             PinnedThreadPool* pool = nullptr,
+                             bool prevalidated = false) const override {
+        return inner_->verify_fused(original_data, recovery_data, shard_bytes, workspace,
+                                    out_match, pool, prevalidated);
+    }
+    bool preflight_encode_slice_zero_null(const void* const* data_shards,
+                                          size_t byte_offset,
+                                          uint8_t* const* parity_out,
+                                          size_t slice_bytes,
+                                          const CodecWorkspace& workspace,
+                                          PinnedThreadPool* pool = nullptr,
+                                          size_t total_shard_bytes = 0u) const noexcept override {
+        const uint32_t c = preflight_calls_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (mode_ == FaultMode::FailPreflight && c >= trigger_call_) {
+            return false;
+        }
+        return inner_->preflight_encode_slice_zero_null(data_shards, byte_offset, parity_out,
+                                                        slice_bytes, workspace, pool, total_shard_bytes);
+    }
+    CodecStatus encode_slice_zero_null(const void* const* data_shards,
+                                       size_t byte_offset,
+                                       uint8_t* const* parity_out,
+                                       size_t slice_bytes,
+                                       CodecWorkspace& workspace,
+                                       PinnedThreadPool* pool = nullptr) const override {
+        const uint32_t c = encode_slice_calls_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (mode_ == FaultMode::FailPass1Call && c == trigger_call_) {
+            return CodecStatus::InternalError;
+        }
+        if (mode_ == FaultMode::FailPass2ReturnError && c >= trigger_call_) {
+            pass2_faults_injected_.fetch_add(1u, std::memory_order_relaxed);
+            return CodecStatus::InternalError;
+        }
+        if (mode_ == FaultMode::FailPass2Throw && c >= trigger_call_) {
+            pass2_faults_injected_.fetch_add(1u, std::memory_order_relaxed);
+            throw std::runtime_error("BUG-17 injected Pass-2 replay exception");
+        }
+        return inner_->encode_slice_zero_null(data_shards, byte_offset, parity_out,
+                                              slice_bytes, workspace, pool);
+    }
+    bool lch_block_fft(uint8_t* slab, uint32_t block_idx, size_t stride,
+                       bool inverse, PinnedThreadPool* pool = nullptr) const noexcept override {
+        return inner_->lch_block_fft(slab, block_idx, stride, inverse, pool);
+    }
+    bool lch_formal_deriv(uint8_t* slab, size_t stride,
+                          PinnedThreadPool* pool = nullptr) const noexcept override {
+        return inner_->lch_formal_deriv(slab, stride, pool);
+    }
+
+private:
+    std::unique_ptr<IErasureCodec> inner_;
+    FaultMode mode_ = FaultMode::None;
+    uint32_t trigger_call_ = 0u;
+    mutable std::atomic<uint32_t> encode_slice_calls_{0u};
+    mutable std::atomic<uint32_t> preflight_calls_{0u};
+    mutable std::atomic<uint32_t> pass2_faults_injected_{0u};
+};
+
+// ============================================================================
+// Group 4 (T5.1 / BUG-17): Adversarial Mode-2 Multi-Tile Atomicity & Fault Injection
+// ============================================================================
+void test_t51_bug17_mode2_atomicity(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    std::printf("[T5.1] Testing BUG-17 Mode-2 multi-tile split-error & fault-injected atomicity...\n");
+
+    // 0. Mode-1 Multi-Slice ALGO-06 coverage on 192+64 (Regime1GF8LCH) at S = 196,608 (192 KiB):
+    //    b_tile_cap(64) = 1 MiB (Mode-1), b_slice_min = 64 KiB => EXACTLY 3 Mode-1 slices!
+    //    Exercises sparse dirty-slice ALGO-06 commit, split-slice ALGO-06 rejection + lazy
+    //    projection backfill across slices 0..2, and two-parity candidate rejections (r >= 2).
+    {
+        const uint32_t K = 192u, R = 64u;
+        const size_t slice = 65536u;
+        const size_t S = 3u * slice;
+        auto m1_codec = make_codec_for_family(ShardECFamily::Regime1GF8LCH, K, R, false, isa);
+
+        // (a) Sparse e=1 in middle slice 1 only (dirty_tile_count == 1 < num_exec_tiles == 3):
+        //     both data and parity slots across DATA_ONLY and CORRECT_ALL.
+        run_correct_case(m1_codec.get(), isa, S, {}, {{17u, slice, 128u, 1101u}},
+                         CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 4u, pool, 0xA601u);
+        run_correct_case(m1_codec.get(), isa, S, {}, {{17u, slice, 128u, 1102u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xA602u);
+        run_correct_case(m1_codec.get(), isa, S, {}, {{K + 3u, slice + 64u, 128u, 1103u}},
+                         CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 4u, pool, 0xA603u);
+        run_correct_case(m1_codec.get(), isa, S, {}, {{K + 3u, slice + 64u, 128u, 1104u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xA604u);
+
+        // (b) Mode-1 split-slice e=2: slot 11 in slice 0, clean slice 1, slot 42 in slice 2 ->
+        //     ALGO-06 accepts slice 0, rejects slice 2, backfills lazy projection over slices 0..2!
+        run_correct_case(m1_codec.get(), isa, S, {},
+                         {{11u, 0u, 128u, 1105u}, {42u, 2u * slice, 128u, 1106u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xA605u);
+
+        // (c) Mode-1 two-parity e=2 candidate rejections across slices and rows r >= 2:
+        run_correct_case(m1_codec.get(), isa, S, {},
+                         {{K, 0u, 64u, 1107u}, {K + 1u, slice, 64u, 1108u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xA606u);
+        run_correct_case(m1_codec.get(), isa, S, {},
+                         {{K + 2u, 0u, 64u, 1109u}, {K + 3u, 0u, 64u, 1110u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xA607u);
+    }
+
+    // 1. 192+64 Regime1GF8LCH at S = 3 MiB: b_tile_cap(64) = 1 MiB => EXACTLY 3 Mode-2 tiles!
+    //    Fast enough to run ALWAYS (including under ASan + UBSan and Clang TSan!).
+    if constexpr (sizeof(size_t) >= 8u) {
+        const uint32_t K = 192u, R = 64u;
+        const size_t tile = 1024u * 1024u;
+        const size_t S = 3u * tile;
+        FaultInjectCodec fcodec(make_codec_for_family(ShardECFamily::Regime1GF8LCH, K, R, false, isa));
+
+        // (a) Valid ALGO-06 e=1 across all 3 Mode-2 tiles (data & parity)
+        fcodec.arm(FaultInjectCodec::FaultMode::None);
+        run_correct_case(&fcodec, isa, S, {},
+                         {{17u, 0u, 128u, 1u}, {17u, tile + 64u, 128u, 2u}, {17u, 2u * tile + 128u, 128u, 3u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB1701u);
+        run_correct_case(&fcodec, isa, S, {},
+                         {{K + 5u, 0u, 64u, 4u}, {K + 5u, tile, 64u, 5u}, {K + 5u, 2u * tile, 64u, 6u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB1702u);
+
+        // (b) Valid Mode-2 split-tile error (ALGO-06 tile 0 accepts {11}, tile 1 disagrees ->
+        //     seamless handoff seeding cand_err={11} and unioning {11, 42} -> atomic repair!)
+        run_correct_case(&fcodec, isa, S, {},
+                         {{11u, 0u, 256u, 7u}, {42u, tile + 64u, 256u, 8u}, {11u, 2u * tile, 256u, 9u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB1703u);
+
+        // (c) Uncorrectable Mode-2 3-tile split error: s = 60 erasures => e_max = 2;
+        //     tile 0 corrupts shard 1, tile 1 corrupts shard 2, tile 2 corrupts shard 3 (e = 3 > 2)!
+        //     Asserts CHEETAH_UNCORRECTABLE + byte-for-byte ZERO mutation on all 256 shards & 60 dsts!
+        std::vector<uint32_t> er60;
+        for (uint32_t i = 0u; i < 60u; ++i) er60.push_back(K + i);
+        run_correct_case(&fcodec, isa, S, er60,
+                         {{1u, 0u, 128u, 10u}, {2u, tile, 128u, 11u}, {3u, 2u * tile, 128u, 12u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 8u, pool, 0xB1704u);
+
+        // (d) Whitebox BUG-17 Fault Injection: Preflight refusal on tile 2 BEFORE Pass-2 commit!
+        //     Tested on ALGO-06 (e=1), Path A (e=2), AND mixed erasures + errors (s=4, e=2)!
+        //     MUST return CHEETAH_INTERNAL_ERROR with ZERO bytes mutated & untouched report/sentinels!
+        fcodec.arm(FaultInjectCodec::FaultMode::FailPreflight, 2u);
+        run_correct_case(&fcodec, isa, S, {},
+                         {{19u, 0u, 128u, 20u}, {19u, tile, 128u, 21u}, {19u, 2u * tile, 128u, 22u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_INTERNAL_ERROR, 4u, pool, 0xB1705u);
+        CHECK(fcodec.preflight_calls() >= 2u);
+
+        fcodec.arm(FaultInjectCodec::FaultMode::FailPreflight, 2u);
+        run_correct_case(&fcodec, isa, S, {},
+                         {{19u, 0u, 128u, 23u}, {25u, tile, 128u, 24u}, {19u, 2u * tile, 128u, 25u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_INTERNAL_ERROR, 4u, pool, 0xB1706u);
+        CHECK(fcodec.preflight_calls() >= 2u);
+
+        // Preflight refusal with non-empty erased_slots (s=4: 2 data + 2 parity) -> recovered_* untouched!
+        fcodec.arm(FaultInjectCodec::FaultMode::FailPreflight, 2u);
+        run_correct_case(&fcodec, isa, S, {0u, 10u, K + 2u, K + 15u},
+                         {{19u, 0u, 128u, 28u}, {25u, tile, 128u, 29u}, {19u, 2u * tile, 128u, 30u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_INTERNAL_ERROR, 4u, pool, 0xB1715u);
+        CHECK(fcodec.preflight_calls() >= 2u);
+
+        // (e) Whitebox BUG-17 Fault Injection: Pass-1 error on tile 2 -> ZERO bytes mutated!
+        fcodec.arm(FaultInjectCodec::FaultMode::FailPass1Call, 2u);
+        run_correct_case(&fcodec, isa, S, {},
+                         {{19u, 0u, 128u, 26u}, {25u, tile, 128u, 27u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_INTERNAL_ERROR, 4u, pool, 0xB1707u);
+
+        // (f) Whitebox BUG-17 Fault Injection: Pass-2 replay returns CodecStatus::InternalError
+        //     BOTH on first replay tile (trigger=4) AND mid-commit AFTER tile 0 committed via
+        //     normal replay (trigger=5!) -> recovers 100% bit-exact via infallible noexcept fallback!
+        for (uint32_t trig : {4u, 5u}) {
+            fcodec.arm(FaultInjectCodec::FaultMode::FailPass2ReturnError, trig);
+            run_correct_case(&fcodec, isa, S, {},
+                             {{33u, 0u, 128u, 30u + trig}, {33u, tile, 128u, 31u + trig},
+                              {33u, 2u * tile, 128u, 32u + trig}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB1708u + trig);
+            CHECK(fcodec.encode_slice_calls() >= trig && fcodec.pass2_faults_injected() >= 1u);
+
+            fcodec.arm(FaultInjectCodec::FaultMode::FailPass2ReturnError, trig);
+            run_correct_case(&fcodec, isa, S, {},
+                             {{33u, 0u, 128u, 33u + trig}, {44u, tile, 128u, 34u + trig},
+                              {33u, 2u * tile, 128u, 35u + trig}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB1709u + trig);
+            CHECK(fcodec.encode_slice_calls() >= trig && fcodec.pass2_faults_injected() >= 1u);
+        }
+
+        // Path B (e = 20 > 16) with Pass-2 replay throwing std::runtime_error mid-commit (trigger=5)!
+        {
+            std::vector<CorruptionSpec> e20;
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                e20.push_back({i * 3u, (i % 3u) * tile, 64u, 70u + i});
+            }
+            for (uint32_t trig : {4u, 5u}) {
+                fcodec.arm(FaultInjectCodec::FaultMode::FailPass2Throw, trig);
+                run_correct_case(&fcodec, isa, S, {}, e20,
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 24u, pool, 0xB170Au + trig);
+                CHECK(fcodec.encode_slice_calls() >= trig && fcodec.pass2_faults_injected() >= 1u);
+            }
+        }
+
+        // (g) Whitebox BUG-17 Fault Injection: Pass-2 replay THROWS std::runtime_error on ALGO-06,
+        //     Path A (trigger=4 & mid-commit trigger=5), AND mixed erasures + errors (s=4, e=2, trigger=5)
+        //     -> caught by encode_slice_zero_null_noexcept, heals all shards + recovered_* bit-exact!
+        for (uint32_t trig : {4u, 5u}) {
+            fcodec.arm(FaultInjectCodec::FaultMode::FailPass2Throw, trig);
+            run_correct_case(&fcodec, isa, S, {},
+                             {{55u, 0u, 128u, 40u + trig}, {55u, tile, 128u, 41u + trig},
+                              {55u, 2u * tile, 128u, 42u + trig}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB170Bu + trig);
+            CHECK(fcodec.encode_slice_calls() >= trig && fcodec.pass2_faults_injected() >= 1u);
+
+            fcodec.arm(FaultInjectCodec::FaultMode::FailPass2Throw, trig);
+            run_correct_case(&fcodec, isa, S, {},
+                             {{55u, 0u, 128u, 43u + trig}, {66u, tile, 128u, 44u + trig},
+                              {55u, 2u * tile, 128u, 45u + trig}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB170Cu + trig);
+            CHECK(fcodec.encode_slice_calls() >= trig && fcodec.pass2_faults_injected() >= 1u);
+        }
+
+        fcodec.arm(FaultInjectCodec::FaultMode::FailPass2Throw, 5u);
+        run_correct_case(&fcodec, isa, S, {0u, 10u, K + 2u, K + 15u},
+                         {{55u, 0u, 128u, 51u}, {66u, tile, 128u, 52u}, {55u, 2u * tile, 128u, 53u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB1716u);
+        CHECK(fcodec.encode_slice_calls() >= 5u && fcodec.pass2_faults_injected() >= 1u);
+
+        // (h) BUG-17 Mode-2 aliased writable shard check: when an in-place corrupted shard
+        //     aliases a surviving read-only shard, Mode-2 Pass-2 rejects BEFORE mutating 1 byte
+        //     and leaves out_report & error_indices[] 100% untouched!
+        {
+            fcodec.arm(FaultInjectCodec::FaultMode::None);
+            cheetah::AlignedBuffer orig_m(static_cast<size_t>(K) * S);
+            cheetah::AlignedBuffer par_m(static_cast<size_t>(R) * S);
+            fill_random_bytes(orig_m.data(), static_cast<size_t>(K) * S, 0xB170Du);
+            std::memcpy(orig_m.data() + S, orig_m.data(), S);
+            std::vector<const uint8_t*> ed(K);
+            std::vector<uint8_t*> ep(R);
+            for (uint32_t j = 0u; j < K; ++j) ed[j] = orig_m.data() + static_cast<size_t>(j) * S;
+            for (uint32_t r = 0u; r < R; ++r) ep[r] = par_m.data() + static_cast<size_t>(r) * S;
+            CodecWorkspace ews = make_workspace(fcodec, S, false, false);
+            orig_m.data()[0] ^= 0x77u;  // Make shard 0's true content differ from shard 1's buffer
+            CHECK(fcodec.encode(ed.data(), ep.data(), S, ews, pool) == CodecStatus::Ok);
+            std::vector<uint8_t> orig_snap(orig_m.data(), orig_m.data() + static_cast<size_t>(K) * S);
+            std::vector<uint8_t> par_snap(par_m.data(), par_m.data() + static_cast<size_t>(R) * S);
+            std::vector<void*> op(K), pp(R);
+            for (uint32_t j = 0u; j < K; ++j) op[j] = orig_m.data() + static_cast<size_t>(j) * S;
+            for (uint32_t r = 0u; r < R; ++r) pp[r] = par_m.data() + static_cast<size_t>(r) * S;
+            op[0] = op[1];  // Shard 0 appears as e=1 silent error, aliasing intact shard 1!
+            size_t ws_req = 0u;
+            CHECK(layout_correct_workspace(&fcodec, K, R, S, ws_req));
+            cheetah::AlignedBuffer ws_buf(ws_req);
+            uint32_t locs[4] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
+            CheetahErrorReport rep{};
+            rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+            rep.num_errors = 999u;
+            rep.num_erasures = 999u;
+            rep.flags_out = 999u;
+            rep.max_locations = 4u;
+            rep.error_indices = locs;
+            const CheetahResult rc = execute_plan_correct(
+                &fcodec, K, R, CHEETAH_ENGINE_AUTO, isa, S,
+                op.data(), pp.data(), nullptr, nullptr,
+                CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool);
+            CHECK(rc == CHEETAH_INVALID_ARGUMENT);
+            CHECK(rep.struct_size == static_cast<uint32_t>(sizeof(CheetahErrorReport)));
+            CHECK(rep.num_errors == 999u);
+            CHECK(rep.num_erasures == 999u);
+            CHECK(rep.flags_out == 999u);
+            CHECK(rep.max_locations == 4u);
+            CHECK(rep.error_indices == locs);
+            for (uint32_t v : locs) CHECK(v == 0xDEADBEEFu);
+            CHECK(std::memcmp(orig_m.data(), orig_snap.data(), static_cast<size_t>(K) * S) == 0);
+            CHECK(std::memcmp(par_m.data(), par_snap.data(), static_cast<size_t>(R) * S) == 0);
+        }
+    }
+
+    // 2. DirectGF8 Mode-2 multi-tile (b_tile_cap(4) = 16 MiB => 32 MiB = 2 tiles, 48 MiB = 3 tiles).
+    //    Skip 48 MiB x 14 = 672 MiB allocation on 32-bit or under ASan/TSan shadow overhead; run full size in Release!
+    if constexpr (sizeof(size_t) >= 8u) {
+        if (!under_sanitizer()) {
+            const size_t tile = 16u * 1024u * 1024u;
+            {
+                auto c10_4 = make_codec_for_family(ShardECFamily::DirectGF8, 10u, 4u, false, isa);
+                // 2-tile ALGO-06 e=1 (both tiles dirty, and tile-1-only dirty!)
+                run_correct_case(c10_4.get(), isa, 2u * tile, {},
+                                 {{3u, 0u, 64u, 1u}, {3u, tile + 128u, 64u, 2u}},
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xD201u);
+                run_correct_case(c10_4.get(), isa, 2u * tile, {},
+                                 {{7u, tile + 4096u, 64u, 3u}},
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xD202u);
+                // 2-tile valid split error (tile 0 shard 1, tile 1 shard 2 -> e=2 <= 2!)
+                run_correct_case(c10_4.get(), isa, 2u * tile, {},
+                                 {{1u, 0u, 128u, 4u}, {2u, tile + 64u, 128u, 5u}},
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xD203u);
+                // 3-tile uncorrectable split error (tile 0 shard 1, tile 1 shard 2, tile 2 shard 3 -> e=3 > 2!)
+                run_correct_case(c10_4.get(), isa, 3u * tile, {},
+                                 {{1u, 0u, 64u, 6u}, {2u, tile, 64u, 7u}, {3u, 2u * tile, 64u, 8u}},
+                                 CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0xD204u);
+            }
+            {
+                // 16+3 (R=3, e_max=1): 2-tile split error (tile 0 shard 1, tile 1 shard 2 -> e=2 > 1!)
+                auto c16_3 = make_codec_for_family(ShardECFamily::DirectGF8, 16u, 3u, false, isa);
+                run_correct_case(c16_3.get(), isa, 2u * tile, {},
+                                 {{1u, 0u, 64u, 9u}, {2u, tile, 64u, 10u}},
+                                 CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 4u, pool, 0xD205u);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// R2-3B.3 + 3B.5: Exhaustive Root-Finder Correctness Suite & #987 A/B Harness
+// ============================================================================
+
+// Zero-encode proxy codec for isolating ShardEC locator stage (syndromes + BM + locate_roots)
+// on exact production descriptors (10000+1000, 65537+1000) without masking latency behind
+// 65K-shard encode bandwidth.
+class ZeroEncodeProxyCodec final : public IErasureCodec {
+public:
+    ZeroEncodeProxyCodec(const IErasureCodec* inner,
+                         const uint8_t* const* cached_enc_par,
+                         uint32_t R,
+                         size_t S)
+        : inner_(inner), cached_enc_par_(cached_enc_par), R_(R), S_(S) {}
+
+    const char* name() const noexcept override { return "ZeroEncodeProxyCodec"; }
+    CodecFamily family() const noexcept override { return inner_->family(); }
+    const ScheduleConfig& config() const noexcept override { return inner_->config(); }
+    size_t min_shard_alignment() const noexcept override { return inner_->min_shard_alignment(); }
+    size_t shard_size_granularity() const noexcept override { return inner_->shard_size_granularity(); }
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
+        return inner_->workspace_bytes(shard_bytes);
+    }
+    size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
+        return inner_->verify_workspace_bytes(shard_bytes);
+    }
+    ShardECWireDescriptor describe_shard_ec() const noexcept override {
+        return inner_->describe_shard_ec();
+    }
+    CodecStatus encode(const uint8_t* const* data_shards,
+                       uint8_t* const* parity_shards,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool) const override {
+        return inner_->encode(data_shards, parity_shards, shard_bytes, workspace, pool);
+    }
+    CodecStatus decode(uint8_t* const* shards,
+                       const uint8_t* erased_mask,
+                       size_t shard_bytes,
+                       CodecWorkspace& workspace,
+                       PinnedThreadPool* pool,
+                       DecodeMode mode) const override {
+        return inner_->decode(shards, erased_mask, shard_bytes, workspace, pool, mode);
+    }
+    CodecStatus verify_fused(const void* const*,
+                             const void* const*,
+                             size_t,
+                             CodecWorkspace&,
+                             bool& out_match,
+                             PinnedThreadPool*,
+                             bool) const override {
+        out_match = false;
+        return CodecStatus::Ok;
+    }
+    CodecStatus encode_slice_zero_null(const void* const*,
+                                       size_t byte_offset,
+                                       uint8_t* const* dst_par_ptrs,
+                                       size_t slice_bytes,
+                                       CodecWorkspace&,
+                                       PinnedThreadPool*) const override {
+        if (byte_offset + slice_bytes > S_) return CodecStatus::InvalidArguments;
+        for (uint32_t r = 0u; r < R_; ++r) {
+            std::memcpy(dst_par_ptrs[r], cached_enc_par_[r] + byte_offset, slice_bytes);
+        }
+        return CodecStatus::Ok;
+    }
+
+private:
+    const IErasureCodec*  inner_ = nullptr;
+    const uint8_t* const* cached_enc_par_ = nullptr;
+    uint32_t              R_ = 0u;
+    size_t                S_ = 0u;
+};
+
+// Reusable fast in-place locator/corrector harness (encodes ground truth once, XORs error slots
+// in/out in O(e * S) so 32,640 + 10,800 + 500 cases run in seconds even under ASan/TSan!).
+struct FastSlotTester {
+    const IErasureCodec* codec = nullptr;
+    CheetahCpuIsa isa = CHEETAH_ISA_SCALAR;
+    PinnedThreadPool* pool = nullptr;
+    uint32_t K = 0u, R = 0u, N = 0u;
+    size_t S = 64u;
+    cheetah::AlignedBuffer orig_truth{};
+    cheetah::AlignedBuffer par_truth{};
+    cheetah::AlignedBuffer orig_work{};
+    cheetah::AlignedBuffer par_work{};
+    cheetah::AlignedBuffer rec_orig{};
+    cheetah::AlignedBuffer rec_par{};
+    cheetah::AlignedBuffer ws_buf{};
+    size_t ws_req = 0u;
+    std::vector<void*> op{};
+    std::vector<void*> pp{};
+    std::vector<void*> ro{};
+    std::vector<void*> rp{};
+    std::vector<uint32_t> locs{};
+
+    FastSlotTester() = default;
+    FastSlotTester(const FastSlotTester&) = delete;
+    FastSlotTester& operator=(const FastSlotTester&) = delete;
+
+    void verify_all_buffers_match_truth() const {
+        if (codec == nullptr) return;
+        CHECK(std::memcmp(orig_work.data(), orig_truth.data(), static_cast<size_t>(K) * S) == 0);
+        CHECK(std::memcmp(par_work.data(), par_truth.data(), static_cast<size_t>(R) * S) == 0);
+    }
+
+    ~FastSlotTester() {
+        verify_all_buffers_match_truth();
+    }
+
+    void init(const IErasureCodec* c, CheetahCpuIsa isa_in, size_t S_in,
+              PinnedThreadPool* pool_in, uint64_t seed) {
+        codec = c;
+        isa = isa_in;
+        pool = pool_in;
+        const ShardECWireDescriptor d = c->describe_shard_ec();
+        K = d.K;
+        R = d.R;
+        N = d.N;
+        S = S_in;
+        orig_truth = cheetah::AlignedBuffer(static_cast<size_t>(K) * S);
+        par_truth = cheetah::AlignedBuffer(static_cast<size_t>(R) * S);
+        orig_work = cheetah::AlignedBuffer(static_cast<size_t>(K) * S);
+        par_work = cheetah::AlignedBuffer(static_cast<size_t>(R) * S);
+        rec_orig = cheetah::AlignedBuffer(static_cast<size_t>(K) * S);
+        rec_par = cheetah::AlignedBuffer(static_cast<size_t>(R) * S);
+
+        fill_random_bytes(orig_truth.data(), static_cast<size_t>(K) * S, seed);
+        std::vector<const uint8_t*> ed(K);
+        std::vector<uint8_t*> ep(R);
+        for (uint32_t j = 0u; j < K; ++j) ed[j] = orig_truth.data() + static_cast<size_t>(j) * S;
+        for (uint32_t r = 0u; r < R; ++r) ep[r] = par_truth.data() + static_cast<size_t>(r) * S;
+        CodecWorkspace ews = make_workspace(*c, S, false, false);
+        CHECK(c->encode(ed.data(), ep.data(), S, ews, pool) == CodecStatus::Ok);
+
+        std::memcpy(orig_work.data(), orig_truth.data(), static_cast<size_t>(K) * S);
+        std::memcpy(par_work.data(), par_truth.data(), static_cast<size_t>(R) * S);
+
+        CHECK(layout_correct_workspace(c, K, R, S, ws_req));
+        ws_buf = cheetah::AlignedBuffer(ws_req);
+
+        op.resize(K);
+        pp.resize(R);
+        ro.assign(K, nullptr);
+        rp.assign(R, nullptr);
+        for (uint32_t j = 0u; j < K; ++j) op[j] = orig_work.data() + static_cast<size_t>(j) * S;
+        for (uint32_t r = 0u; r < R; ++r) pp[r] = par_work.data() + static_cast<size_t>(r) * S;
+        locs.resize(std::max<size_t>(16u, static_cast<size_t>(R) + 4u));
+    }
+
+    // Injects `err_slots` (with optional uniform-pattern flag for T_0 == 0 cancellation) and
+    // `erased_slots`, executes `LOCATE_ONLY` or full `CHEETAH_CORRECT_ALL`, asserts exact slots
+    // (and byte-exact repair on full mode), and restores working buffers in O((e + s) * S).
+    void check_case(const std::vector<uint32_t>& err_slots,
+                    const std::vector<uint32_t>& erased_slots,
+                    uint64_t seed,
+                    bool full_repair,
+                    bool equal_first_two = false) {
+        const uint32_t e = static_cast<uint32_t>(err_slots.size());
+        const uint32_t s = static_cast<uint32_t>(erased_slots.size());
+        std::vector<uint32_t> exp_errs = err_slots;
+        std::sort(exp_errs.begin(), exp_errs.end());
+
+        // Apply erasures
+        for (uint32_t sl : erased_slots) {
+            if (sl < K) {
+                op[sl] = nullptr;
+                ro[sl] = rec_orig.data() + static_cast<size_t>(sl) * S;
+                std::memset(ro[sl], 0xA5, S);
+            } else {
+                const uint32_t r = sl - K;
+                pp[r] = nullptr;
+                rp[r] = rec_par.data() + static_cast<size_t>(r) * S;
+                std::memset(rp[r], 0x5A, S);
+            }
+        }
+        // Apply corruptions
+        for (uint32_t idx = 0u; idx < e; ++idx) {
+            const uint32_t sl = err_slots[idx];
+            uint8_t* ptr = (sl < K) ? (orig_work.data() + static_cast<size_t>(sl) * S)
+                                    : (par_work.data() + static_cast<size_t>(sl - K) * S);
+            const uint64_t pseed = (equal_first_two && idx < 2u) ? (seed ^ 0x55AAULL) : (seed + idx * 131u + 1u);
+            xor_pattern_bytes(ptr, 0u, S, pseed);
+        }
+
+        const uint32_t cap = static_cast<uint32_t>(locs.size());
+        std::fill(locs.begin(), locs.begin() + std::min<uint32_t>(cap, e + 4u), 0xDEADBEEFu);
+        CheetahErrorReport rep{};
+        rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+        rep.max_locations = cap;
+        rep.error_indices = locs.data();
+
+        const uint32_t flags = full_repair ? CHEETAH_CORRECT_ALL : CHEETAH_CORRECT_LOCATE_ONLY;
+        const CheetahResult rc = execute_plan_correct(
+            codec, K, R, CHEETAH_ENGINE_AUTO, isa, S,
+            op.data(), pp.data(),
+            (s > 0u && full_repair) ? ro.data() : nullptr,
+            (s > 0u && full_repair) ? rp.data() : nullptr,
+            flags, &rep, ws_buf.data(), ws_req, pool);
+        CHECK(rc == CHEETAH_SUCCESS);
+        CHECK(rep.num_errors == e);
+        CHECK(rep.num_erasures == s);
+        CHECK(rep.flags_out == 0u);
+        for (uint32_t i = 0u; i < e; ++i) {
+            CHECK(locs[i] == exp_errs[i]);
+        }
+        if (e < cap) CHECK(locs[e] == 0xDEADBEEFu);
+
+        if (full_repair) {
+            // Verify BOTH repaired error slots AND every untouched healthy data/parity shard!
+            verify_all_buffers_match_truth();
+            for (uint32_t sl : erased_slots) {
+                if (sl < K) {
+                    CHECK(std::memcmp(rec_orig.data() + static_cast<size_t>(sl) * S,
+                                      orig_truth.data() + static_cast<size_t>(sl) * S, S) == 0);
+                } else {
+                    const uint32_t r = sl - K;
+                    CHECK(std::memcmp(rec_par.data() + static_cast<size_t>(r) * S,
+                                      par_truth.data() + static_cast<size_t>(r) * S, S) == 0);
+                }
+            }
+        } else {
+            // LOCATE_ONLY: undo corruptions back to truth and verify zero mutations!
+            for (uint32_t idx = 0u; idx < e; ++idx) {
+                const uint32_t sl = err_slots[idx];
+                uint8_t* ptr = (sl < K) ? (orig_work.data() + static_cast<size_t>(sl) * S)
+                                        : (par_work.data() + static_cast<size_t>(sl - K) * S);
+                const uint64_t pseed = (equal_first_two && idx < 2u) ? (seed ^ 0x55AAULL) : (seed + idx * 131u + 1u);
+                xor_pattern_bytes(ptr, 0u, S, pseed);
+            }
+            if (static_cast<size_t>(N) * S <= 65536u) {
+                verify_all_buffers_match_truth();
+            } else {
+                // Large-N LOCATE_ONLY: verify corrupted slots untouched immediately; full-buffer
+                // check runs on every full_repair/uncorrectable call and in ~FastSlotTester().
+                for (uint32_t sl : err_slots) {
+                    if (sl < K) {
+                        CHECK(std::memcmp(orig_work.data() + static_cast<size_t>(sl) * S,
+                                          orig_truth.data() + static_cast<size_t>(sl) * S, S) == 0);
+                    } else {
+                        const uint32_t r = sl - K;
+                        CHECK(std::memcmp(par_work.data() + static_cast<size_t>(r) * S,
+                                          par_truth.data() + static_cast<size_t>(r) * S, S) == 0);
+                    }
+                }
+            }
+        }
+        // Restore erasure pointers
+        for (uint32_t sl : erased_slots) {
+            if (sl < K) {
+                op[sl] = orig_work.data() + static_cast<size_t>(sl) * S;
+                ro[sl] = nullptr;
+            } else {
+                const uint32_t r = sl - K;
+                pp[r] = par_work.data() + static_cast<size_t>(r) * S;
+                rp[r] = nullptr;
+            }
+        }
+    }
+
+    void check_uncorrectable(const std::vector<uint32_t>& err_slots,
+                             const std::vector<uint32_t>& erased_slots,
+                             uint64_t seed) {
+        for (uint32_t sl : erased_slots) {
+            if (sl < K) {
+                op[sl] = nullptr;
+                ro[sl] = rec_orig.data() + static_cast<size_t>(sl) * S;
+                std::memset(ro[sl], 0xA5, S);
+            } else {
+                const uint32_t r = sl - K;
+                pp[r] = nullptr;
+                rp[r] = rec_par.data() + static_cast<size_t>(r) * S;
+                std::memset(rp[r], 0x5A, S);
+            }
+        }
+        std::vector<uint8_t> err_snaps(err_slots.size() * S);
+        for (size_t idx = 0u; idx < err_slots.size(); ++idx) {
+            const uint32_t sl = err_slots[idx];
+            uint8_t* ptr = (sl < K) ? (orig_work.data() + static_cast<size_t>(sl) * S)
+                                    : (par_work.data() + static_cast<size_t>(sl - K) * S);
+            xor_pattern_bytes(ptr, 0u, S, seed + idx * 131u + 1u);
+            std::memcpy(err_snaps.data() + idx * S, ptr, S);
+        }
+        CheetahErrorReport rep{};
+        rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+        rep.max_locations = static_cast<uint32_t>(locs.size());
+        rep.error_indices = locs.data();
+        const CheetahResult rc = execute_plan_correct(
+            codec, K, R, CHEETAH_ENGINE_AUTO, isa, S,
+            op.data(), pp.data(),
+            erased_slots.empty() ? nullptr : ro.data(),
+            erased_slots.empty() ? nullptr : rp.data(),
+            CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool);
+        CHECK(rc == CHEETAH_UNCORRECTABLE || rc == CHEETAH_DATA_CORRUPTED);
+        // Zero partial writes on corrupted surviving shards, untouched healthy shards, and erasure targets!
+        for (size_t idx = 0u; idx < err_slots.size(); ++idx) {
+            const uint32_t sl = err_slots[idx];
+            uint8_t* ptr = (sl < K) ? (orig_work.data() + static_cast<size_t>(sl) * S)
+                                    : (par_work.data() + static_cast<size_t>(sl - K) * S);
+            CHECK(std::memcmp(ptr, err_snaps.data() + idx * S, S) == 0);
+            xor_pattern_bytes(ptr, 0u, S, seed + idx * 131u + 1u);
+        }
+        verify_all_buffers_match_truth();
+        for (uint32_t sl : erased_slots) {
+            if (sl < K) {
+                CHECK(all_bytes_eq(rec_orig.data() + static_cast<size_t>(sl) * S, S, 0xA5u));
+                op[sl] = orig_work.data() + static_cast<size_t>(sl) * S;
+                ro[sl] = nullptr;
+            } else {
+                const uint32_t r = sl - K;
+                CHECK(all_bytes_eq(rec_par.data() + static_cast<size_t>(r) * S, S, 0x5Au));
+                pp[r] = par_work.data() + static_cast<size_t>(r) * S;
+                rp[r] = nullptr;
+            }
+        }
+    }
+};
+
+std::vector<uint32_t> pick_distinct_slots(uint32_t N,
+                                          uint32_t count,
+                                          uint64_t& rng,
+                                          const std::vector<uint32_t>& forbid = {}) {
+    std::vector<uint32_t> out;
+    out.reserve(count);
+    while (out.size() < count) {
+        const uint32_t cand = static_cast<uint32_t>(splitmix64_next(rng) % N);
+        if (std::find(out.begin(), out.end(), cand) != out.end()) continue;
+        if (std::find(forbid.begin(), forbid.end(), cand) != forbid.end()) continue;
+        out.push_back(cand);
+    }
+    return out;
+}
+
+void test_r2_3b_root_finders(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    std::printf("[R2-3B] Testing closed-form L=2/3/4, GF32 Subfield-GCD & Coord-Bit Subspace-GCD...\n");
+    uint64_t rng = 0x3B033B05987ULL;
+
+    // 1. Exhaustive ALL 32,640 unordered distinct GF(2^8) pairs (0 <= i < j < 256) on DirectGF8 (248+8)
+    {
+        auto c248_8 = make_codec_for_family(ShardECFamily::DirectGF8, 248u, 8u, false, isa);
+        FastSlotTester ft{};
+        ft.init(c248_8.get(), isa, 64u, nullptr, 0x3B8001u);
+        uint32_t pair_cnt = 0u;
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            for (uint32_t j = i + 1u; j < 256u; ++j) {
+                ft.check_case({i, j}, {}, 0x900000ULL + pair_cnt, /*full_repair=*/false);
+                ++pair_cnt;
+            }
+        }
+        CHECK(pair_cnt == 32640u);
+        // 20-seed beyond-radius e = 5 on R = 8 (e_max = 4): drives bogus deg-3/4 locators
+        // through solve_monic_cubic / solve_monic_quartic and verifies 0 partial writes!
+        for (uint32_t s = 0u; s < 20u; ++s) {
+            ft.check_uncorrectable(pick_distinct_slots(256u, 5u, rng), {}, 0x3B8E80ULL + s);
+        }
+    }
+
+    // 2. 3,600 GF8 cases (1,200 each for e = 2, 3, 4) incl. adversarial corners + mixed erasures
+    {
+        auto c240_16 = make_codec_for_family(ShardECFamily::DirectGF8, 240u, 16u, false, isa);
+        FastSlotTester ft{};
+        ft.init(c240_16.get(), isa, 64u, nullptr, 0x3B8002u);
+
+        // e = 2 (1,200): x=0, max=255, cancelling T_0, mixed s in {0..3}, randomized
+        uint32_t n2 = 0u;
+        ft.check_case({0u, 255u}, {}, 1001u, true); ++n2;
+        ft.check_case({0u, 1u}, {}, 1002u, true, /*equal_first_two=*/true); ++n2;
+        ft.check_case({5u, 250u}, {0u, 128u, 255u}, 1003u, true); ++n2;
+        for (; n2 < 1200u; ++n2) {
+            const uint32_t s = n2 % 4u;
+            auto er = pick_distinct_slots(256u, s, rng);
+            auto err = pick_distinct_slots(256u, 2u, rng, er);
+            ft.check_case(err, er, 0x10000ULL + n2, (n2 % 16u) == 0u, (n2 % 7u) == 0u);
+        }
+
+        // e = 3 (1,200): x=0 (c==0), p==0 cube-root orbits {a^u, a^0xBC*u, a^0xBD*u}, max=255, mixed s
+        uint32_t n3 = 0u;
+        // Cube-root orbits (p == a^2 ^ b == 0 in depressed cubic Y^3 = q!)
+        for (uint32_t a : {0u, 1u, 0x37u, 0xA5u, 0xFFu}) {
+            for (uint32_t u : {1u, 2u, 0x19u, 0x7Eu}) {
+                const uint32_t x0 = a ^ u;
+                const uint32_t x1 = a ^ gf256_mul(0xBCu, static_cast<uint8_t>(u));
+                const uint32_t x2 = a ^ gf256_mul(0xBDu, static_cast<uint8_t>(u));
+                ft.check_case({x0, x1, x2}, {}, 2000u + n3, (n3 % 4u) == 0u);
+                ++n3;
+            }
+        }
+        // x == 0 (c == 0) + max coord 255 + parity slots
+        ft.check_case({0u, 1u, 255u}, {}, 2500u, true); ++n3;
+        ft.check_case({0u, 241u, 254u}, {10u, 245u}, 2501u, true); ++n3;
+        for (; n3 < 1200u; ++n3) {
+            const uint32_t s = n3 % 4u;
+            auto er = pick_distinct_slots(256u, s, rng);
+            auto err = pick_distinct_slots(256u, 3u, rng, er);
+            ft.check_case(err, er, 0x20000ULL + n3, (n3 % 16u) == 0u, (n3 % 9u) == 0u);
+        }
+
+        // e = 4 (1,200): x=0 (d==0), affine 4-sets (a==0 depressed quartic), a!=0 & c==0 (h==0), mixed s
+        uint32_t n4 = 0u;
+        // Affine 4-sets {x0, x0^u, x0^v, x0^u^v} -> a = x0^x1^x2^x3 == 0!
+        for (uint32_t x0 : {0u, 7u, 0x55u, 0xC0u}) {
+            for (uint32_t u : {1u, 0x13u, 0x80u}) {
+                const uint32_t v = (u == 1u) ? 2u : 1u;
+                ft.check_case({x0, x0 ^ u, x0 ^ v, x0 ^ u ^ v}, {}, 3000u + n4, (n4 % 3u) == 0u);
+                ++n4;
+            }
+        }
+        // Deliberate a != 0, c == 0 (h = sqrt(c/a) == 0 reciprocal Ferrari path!)
+        for (uint32_t k = 0u; k < 20u; ++k) {
+            const uint8_t x0 = static_cast<uint8_t>(1u + k * 7u);
+            const uint8_t x1 = static_cast<uint8_t>(2u + k * 11u);
+            const uint8_t x2 = static_cast<uint8_t>(5u + k * 5u);
+            const uint8_t denom = static_cast<uint8_t>(
+                gf256_mul(x0, x1) ^ gf256_mul(x0, x2) ^ gf256_mul(x1, x2));
+            if (denom == 0u) continue;
+            const uint8_t num = gf256_mul(gf256_mul(x0, x1), x2);
+            const uint8_t x3 = gf256_mul(num, gf256_inv(denom));
+            if (x3 == 0u || x3 == x0 || x3 == x1 || x3 == x2) continue;
+            if ((x0 ^ x1 ^ x2 ^ x3) == 0u) continue;
+            ft.check_case({x0, x1, x2, x3}, {}, 3500u + n4, (n4 % 4u) == 0u);
+            ++n4;
+        }
+        // d == 0 (x == 0) + max coord 255
+        ft.check_case({0u, 17u, 240u, 255u}, {1u, 241u, 254u}, 3900u, true); ++n4;
+        for (; n4 < 1200u; ++n4) {
+            const uint32_t s = n4 % 4u;
+            auto er = pick_distinct_slots(256u, s, rng);
+            auto err = pick_distinct_slots(256u, 4u, rng, er);
+            ft.check_case(err, er, 0x30000ULL + n4, (n4 % 16u) == 0u, (n4 % 11u) == 0u);
+        }
+
+        // Beyond-radius / uncorrectable rejections on GF8 (R=16 => 20 seeds of e=9 / mixed e=8+s=1)
+        for (uint32_t s = 0u; s < 20u; ++s) {
+            if ((s % 4u) == 0u) {
+                auto er = pick_distinct_slots(256u, 1u, rng);
+                ft.check_uncorrectable(pick_distinct_slots(256u, 8u, rng, er), er, 0x3B8E01ULL + s);
+            } else {
+                ft.check_uncorrectable(pick_distinct_slots(256u, 9u, rng), {}, 0x3B8E01ULL + s);
+            }
+        }
+
+        // Regime1GF8LCH e=3, 4 full repair spot-checks
+        auto lch8 = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 192u, 64u, false, isa);
+        run_correct_case(lch8.get(), isa, 256u, {0u, 193u},
+                         {{1u, 0u, 64u, 11u}, {77u, 64u, 64u, 12u}, {220u, 128u, 64u, 13u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x3B8101u);
+        run_correct_case(lch8.get(), isa, 256u, {5u, 195u, 250u},
+                         {{2u, 0u, 64u, 21u}, {44u, 64u, 64u, 22u}, {150u, 128u, 64u, 23u}, {240u, 192u, 64u, 24u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x3B8102u);
+    }
+
+    // 3. 3,600 GF16 cases (1,200 each for e = 2, 3, 4) across DirectGF16 (300+16) & PhiLCH16 (500+16)
+    {
+        auto d16 = make_codec_for_family(ShardECFamily::DirectGF16, 300u, 16u, true, isa);
+        FastSlotTester ft_d{};
+        ft_d.init(d16.get(), isa, 64u, nullptr, 0x3B1601u);
+        auto l16 = make_codec_for_family(ShardECFamily::PhiLCH16, 500u, 16u, true, isa);
+        FastSlotTester ft_l{};
+        ft_l.init(l16.get(), isa, 64u, nullptr, 0x3B1602u);
+
+        // DirectGF16: 600 each for e = 2, 3, 4 (incl. x=0, p=0 cube orbits, affine 4-sets, a!=0 c==0)
+        for (uint32_t deg = 2u; deg <= 4u; ++deg) {
+            uint32_t done = 0u;
+            if (deg == 3u) {
+                for (uint16_t a : {uint16_t{0u}, uint16_t{0x0102u}, uint16_t{0x0055u}}) {
+                    for (uint16_t u : {uint16_t{1u}, uint16_t{0x0101u}, uint16_t{0x0013u}}) {
+                        const uint16_t x0 = static_cast<uint16_t>(a ^ u);
+                        const uint16_t x1 = static_cast<uint16_t>(a ^ tower_mul(0x00BCu, u, kDefaultTowerAlpha));
+                        const uint16_t x2 = static_cast<uint16_t>(a ^ tower_mul(0x00BDu, u, kDefaultTowerAlpha));
+                        if (x0 < 316u && x1 < 316u && x2 < 316u) {
+                            ft_d.check_case({x0, x1, x2}, {}, 0x41000ULL + done, true);
+                            ++done;
+                        }
+                    }
+                }
+                ft_d.check_case({0u, 150u, 315u}, {1u, 305u}, 0x41100ULL, true);
+                ++done;
+            } else if (deg == 4u) {
+                // Affine 4-sets (a == 0)
+                ft_d.check_case({0u, 1u, 256u, 257u}, {}, 0x42000ULL, true); ++done;
+                ft_d.check_case({16u, 17u, 272u, 273u}, {0u, 310u}, 0x42001ULL, true); ++done;
+                // Deliberate a != 0, c == 0 in GF16!
+                for (uint16_t k = 1u; k <= 40u && done < 15u; ++k) {
+                    const uint16_t x0 = static_cast<uint16_t>(k);
+                    const uint16_t x1 = static_cast<uint16_t>(k + 17u);
+                    const uint16_t x2 = static_cast<uint16_t>(k + 73u);
+                    const uint16_t denom = static_cast<uint16_t>(
+                        tower_mul(x0, x1, kDefaultTowerAlpha) ^
+                        tower_mul(x0, x2, kDefaultTowerAlpha) ^
+                        tower_mul(x1, x2, kDefaultTowerAlpha));
+                    if (denom == 0u) continue;
+                    const uint16_t x3 = tower_mul(tower_mul(tower_mul(x0, x1, kDefaultTowerAlpha), x2, kDefaultTowerAlpha),
+                                                  tower_inv(denom, kDefaultTowerAlpha), kDefaultTowerAlpha);
+                    if (x3 == 0u || x3 >= 316u || x3 == x0 || x3 == x1 || x3 == x2) continue;
+                    if ((x0 ^ x1 ^ x2 ^ x3) == 0u) continue;
+                    ft_d.check_case({x0, x1, x2, x3}, {}, 0x42100ULL + done, true);
+                    ++done;
+                }
+            }
+            for (; done < 600u; ++done) {
+                const uint32_t s = done % 4u;
+                auto er = pick_distinct_slots(316u, s, rng);
+                auto err = pick_distinct_slots(316u, deg, rng, er);
+                ft_d.check_case(err, er, 0x43000ULL + deg * 10000u + done, (done % 25u) == 0u);
+            }
+        }
+        for (uint32_t s = 0u; s < 20u; ++s) {
+            ft_d.check_uncorrectable(pick_distinct_slots(316u, 9u, rng), {}, 0x3B16E1ULL + s);
+        }
+        // R = 8 (e_max = 4) 20-seed e = 5 bogus cubic/quartic rejection sweep on DirectGF16
+        {
+            auto d16_r8 = make_codec_for_family(ShardECFamily::DirectGF16, 300u, 8u, true, isa);
+            FastSlotTester ft_r8{};
+            ft_r8.init(d16_r8.get(), isa, 64u, nullptr, 0x3B1608u);
+            for (uint32_t s = 0u; s < 20u; ++s) {
+                ft_r8.check_uncorrectable(pick_distinct_slots(308u, 5u, rng), {}, 0x3B16E8ULL + s);
+            }
+        }
+
+        // PhiLCH16: 600 each for e = 2, 3, 4 (total GF16 = 3,600!)
+        for (uint32_t deg = 2u; deg <= 4u; ++deg) {
+            for (uint32_t done = 0u; done < 600u; ++done) {
+                const uint32_t s = done % 4u;
+                auto er = pick_distinct_slots(516u, s, rng);
+                auto err = pick_distinct_slots(516u, deg, rng, er);
+                ft_l.check_case(err, er, 0x48000ULL + deg * 10000u + done, (done % 25u) == 0u);
+            }
+        }
+        for (uint32_t s = 0u; s < 20u; ++s) {
+            ft_l.check_uncorrectable(pick_distinct_slots(516u, 9u, rng), {}, 0x3B16E2ULL + s);
+        }
+
+        // Non-default tower_alpha = 0x21 (Tr(0x21) == 1) on DirectGF16 + PhiLCH16 for e = 2, 3, 4, 8, 16!
+        {
+            const uint8_t alt_alpha = 0x21u;
+            ScheduleConfig sc_d16{};
+            sc_d16.family = CodecFamily::Regime0_AffineGFNI;
+            sc_d16.N = 340u;
+            sc_d16.K = 300u;
+            sc_d16.M = 40u;
+            sc_d16.symbol_bits = 16u;
+            sc_d16.basis.tower_alpha = alt_alpha;
+            sc_d16.use_planar_layout = true;
+            auto alt_d16 = portable::make_portable_codec(sc_d16, CHEETAH_ISA_SCALAR);
+            CHECK(alt_d16->describe_shard_ec().tower_alpha == alt_alpha);
+            FastSlotTester ft_ad{};
+            ft_ad.init(alt_d16.get(), CHEETAH_ISA_SCALAR, 64u, nullptr, 0x3BA171u);
+            ft_ad.check_case({0u, 17u}, {}, 0xA171u, true);
+            ft_ad.check_case({1u, 120u, 330u}, {5u}, 0xA172u, true);
+            ft_ad.check_case({0u, 33u, 200u, 339u}, {2u, 310u}, 0xA173u, true);
+            ft_ad.check_case({1u, 19u, 45u, 88u, 130u, 210u, 301u, 335u}, {}, 0xA174u, true);
+            ft_ad.check_case(pick_distinct_slots(340u, 16u, rng), {}, 0xA175u, true);
+
+            ScheduleConfig sc_l16 = make_default_regime2b_config(540u, 500u, alt_alpha, true);
+            auto alt_l16 = portable::make_portable_codec(sc_l16, CHEETAH_ISA_SCALAR);
+            CHECK(alt_l16->describe_shard_ec().tower_alpha == alt_alpha);
+            FastSlotTester ft_al{};
+            ft_al.init(alt_l16.get(), CHEETAH_ISA_SCALAR, 64u, nullptr, 0x3BA172u);
+            ft_al.check_case({0u, 520u}, {}, 0xA180u, true);
+            ft_al.check_case({3u, 250u, 510u}, {}, 0xA181u, true);
+            ft_al.check_case({0u, 77u, 310u, 535u}, {10u}, 0xA182u, true);
+            ft_al.check_case({2u, 44u, 99u, 180u, 260u, 370u, 490u, 538u}, {}, 0xA184u, true);
+            ft_al.check_case(pick_distinct_slots(540u, 16u, rng, {505u}), {505u}, 0xA183u, true);
+        }
+    }
+
+    // 4. 3,600 GF32 cases (1,200 each for e = 2, 3, 4): 3,540 on PhiLCH32 (300+16) + 60 exterior/conjugate on (65537+20)
+    {
+        auto l32 = make_codec_for_family(ShardECFamily::PhiLCH32, 300u, 16u, true, isa);
+        FastSlotTester ft{};
+        ft.init(l32.get(), isa, 64u, nullptr, 0x3B3201u);
+        for (uint32_t deg = 2u; deg <= 4u; ++deg) {
+            for (uint32_t done = 0u; done < 1180u; ++done) {
+                const uint32_t s = done % 4u;
+                auto er = pick_distinct_slots(316u, s, rng);
+                auto err = pick_distinct_slots(316u, deg, rng, er);
+                ft.check_case(err, er, 0x50000ULL + deg * 10000u + done, (done % 40u) == 0u);
+            }
+        }
+        for (uint32_t s = 0u; s < 20u; ++s) {
+            ft.check_uncorrectable(pick_distinct_slots(316u, 9u, rng), {}, 0x3B32E1ULL + s);
+        }
+        // R = 8 (e_max = 4) 20-seed e = 5 bogus cubic/quartic rejection sweep on PhiLCH32
+        {
+            auto l32_r8 = make_codec_for_family(ShardECFamily::PhiLCH32, 300u, 8u, true, isa);
+            FastSlotTester ft_r8{};
+            ft_r8.init(l32_r8.get(), isa, 64u, nullptr, 0x3B3208u);
+            for (uint32_t s = 0u; s < 20u; ++s) {
+                ft_r8.check_uncorrectable(pick_distinct_slots(308u, 5u, rng), {}, 0x3B32E8ULL + s);
+            }
+        }
+
+        // Exterior & conjugate-pair e = 2, 3, 4 on PhiLCH32 (65537+20, T=32 => slots 65504..65536 map to c = 65536..65568!)
+        if constexpr (sizeof(size_t) >= 8u) {
+            auto l32_big = make_codec_for_family(ShardECFamily::PhiLCH32, 65537u, 20u, true, isa);
+            FastSlotTester ft_b{};
+            ft_b.init(l32_big.get(), isa, 64u, pool, 0x3B3202u);
+            const uint32_t ext0 = 65536u - 32u;  // data slot 65504 -> c = 65536 (v), 65505 -> c = 65537 (v+1)
+            // 20 cases each for e = 2, 3, 4 (total GF32 = 3 * 1,200 = 3,600!)
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                if (i == 0u) {
+                    ft_b.check_case({ext0, ext0 + 1u}, {}, 0x59200u, true);  // exact conjugate pair {v, v+1}!
+                } else if (i < 10u) {
+                    ft_b.check_case({ext0 + i, ext0 + i + 1u}, {}, 0x59200u + i, false);
+                } else {
+                    ft_b.check_case({i * 100u, ext0 + (i % 30u)}, {65537u + (i % 20u)}, 0x59200u + i, false);
+                }
+            }
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                if (i == 0u) {
+                    // 1 interior (c = T+0) + 1 conjugate pair {v, v+1}
+                    ft_b.check_case({0u, ext0, ext0 + 1u}, {}, 0x59300u, true);
+                } else if (i == 1u) {
+                    // 3 exterior coords
+                    ft_b.check_case({ext0, ext0 + 2u, ext0 + 5u}, {}, 0x59301u, true);
+                } else {
+                    auto err = pick_distinct_slots(65557u, 2u, rng, {ext0 + (i % 30u)});
+                    err.push_back(ext0 + (i % 30u));
+                    ft_b.check_case(err, {}, 0x59300u + i, false);
+                }
+            }
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                if (i == 0u) {
+                    // 2 exact conjugate pairs {v, v+1} and {v^c2, v^c2^1} -> affine 4-set in exterior GF32!
+                    ft_b.check_case({ext0, ext0 + 1u, ext0 + 2u, ext0 + 3u}, {}, 0x59400u, true);
+                } else if (i == 1u) {
+                    // 2 interior + 1 conjugate pair
+                    ft_b.check_case({10u, 65537u, ext0, ext0 + 1u}, {}, 0x59401u, true);
+                } else if (i == 2u) {
+                    // 4 distinct non-conjugate exterior coords
+                    ft_b.check_case({ext0, ext0 + 2u, ext0 + 4u, ext0 + 6u}, {65538u}, 0x59402u, true);
+                } else {
+                    auto err = pick_distinct_slots(65557u, 3u, rng, {ext0 + (i % 30u)});
+                    err.push_back(ext0 + (i % 30u));
+                    ft_b.check_case(err, {}, 0x59400u + i, false);
+                }
+            }
+        }
+    }
+
+    // 5. 515+ cases across L = 5..128 Coordinate-GCD & GF32 Subfield-GCD + L = 129 LCH-FFT handoff
+    //    (DirectGF16, PhiLCH16 HR / LR / Spillover, Regime1GF8LCH Spillover, PhiLCH32 n_dim=10, 17 & 18)
+    {
+        const uint32_t deg_sweep[] = {5u, 6u, 7u, 8u, 12u, 16u, 24u, 32u, 48u, 64u, 96u, 128u};
+
+        // 5a. DirectGF16 (300+260, N=560 > 256, m=10): 150 cases + e=129 FFT handoff + 8x uncorrectable e=131
+        {
+            auto d16 = make_codec_for_family(ShardECFamily::DirectGF16, 300u, 260u, true, isa);
+            FastSlotTester ft{};
+            ft.init(d16.get(), isa, 64u, pool, 0x3B5A01u);
+            uint32_t cnt = 0u;
+            // Clustered contiguous errors (hits O(1) b_poly == 0 and b_poly == c_j single-side shortcuts!)
+            for (uint32_t deg : {5u, 16u, 32u, 64u}) {
+                std::vector<uint32_t> lo_err(deg), hi_err(deg);
+                for (uint32_t k = 0u; k < deg; ++k) {
+                    lo_err[k] = k;
+                    hi_err[k] = 560u - deg + k;
+                }
+                ft.check_case(lo_err, {}, 0x60000u + cnt++, true);
+                ft.check_case(hi_err, {}, 0x60000u + cnt++, false);
+            }
+            for (uint32_t rep = 0u; cnt < 150u; ++rep) {
+                const uint32_t deg = deg_sweep[rep % 12u];
+                const uint32_t s = (2u * deg + 2u <= 260u) ? (rep % 3u) : 0u;
+                auto er = pick_distinct_slots(560u, s, rng);
+                auto err = pick_distinct_slots(560u, deg, rng, er);
+                // Coprime stride 11 hits every degree in deg_sweep (incl. deg == 128 at rep == 11!)
+                ft.check_case(err, er, 0x60100u + cnt, (rep % 11u) == 0u);
+                ++cnt;
+            }
+            // Boundary handoff e = 129 -> Tier 3b LCH-FFT (L > 128)
+            ft.check_case(pick_distinct_slots(560u, 129u, rng), {}, 0x60999u, true);
+            // Beyond-radius rejection e = 131 on R = 260 (8 deterministic seeds)
+            for (uint32_t s = 0u; s < 8u; ++s) {
+                ft.check_uncorrectable(pick_distinct_slots(560u, 131u, rng), {}, 0x6099AULL + s);
+            }
+        }
+
+        // 5b. PhiLCH16 HighRate (500+260), LowRate (100+260), true Spillover (65324+200) & GF8LCH Spillover (150+90)
+        {
+            auto hr16 = make_codec_for_family(ShardECFamily::PhiLCH16, 500u, 260u, true, isa);
+            FastSlotTester ft{};
+            ft.init(hr16.get(), isa, 64u, pool, 0x3B5B01u);
+            for (uint32_t i = 0u; i < 140u; ++i) {
+                const uint32_t deg = deg_sweep[i % 12u];
+                const uint32_t s = (2u * deg + 3u <= 260u) ? (i % 4u) : 0u;
+                auto er = pick_distinct_slots(760u, s, rng);
+                auto err = pick_distinct_slots(760u, deg, rng, er);
+                // Coprime stride 11 ensures full_repair exercises every degree incl. deg == 128 (i == 11)
+                ft.check_case(err, er, 0x61000u + i, (i % 11u) == 0u);
+            }
+            ft.check_case(pick_distinct_slots(760u, 129u, rng), {}, 0x61999u, true);
+        }
+        {
+            auto lr16 = make_codec_for_family(ShardECFamily::PhiLCH16, 100u, 260u, true, isa);
+            CHECK(!lr16->describe_shard_ec().is_highrate);
+            FastSlotTester ft{};
+            ft.init(lr16.get(), isa, 64u, pool, 0x3B5B02u);
+            for (uint32_t i = 0u; i < 60u; ++i) {
+                const uint32_t deg = deg_sweep[i % 12u];
+                const uint32_t s = (2u * deg + 2u <= 260u) ? (i % 3u) : 0u;
+                auto er = pick_distinct_slots(360u, s, rng);
+                auto err = pick_distinct_slots(360u, deg, rng, er);
+                ft.check_case(err, er, 0x62000u + i, (i % 11u) == 0u);
+            }
+        }
+        {
+            // True PhiLCH16 HighRate spillover (eff_cap=65536, T=256, bulk_k=65280, spill_count=44, MiniLCH!)
+            if constexpr (sizeof(size_t) >= 8u) {
+                auto sp16 = make_codec_for_family(ShardECFamily::PhiLCH16, 65324u, 200u, true, isa);
+                const ShardECWireDescriptor sp_desc = sp16->describe_shard_ec();
+                CHECK(sp_desc.has_spillover && sp_desc.spill_count == 44u && sp_desc.bulk_k == 65280u);
+                FastSlotTester ft{};
+                ft.init(sp16.get(), isa, 64u, pool, 0x3B5B03u);
+                const uint32_t sp_degs[] = {5u, 8u, 16u, 32u, 64u, 96u};
+                for (uint32_t i = 0u; i < 12u; ++i) {
+                    const uint32_t deg = sp_degs[i % 6u];
+                    std::vector<uint32_t> err = {sp_desc.bulk_k, sp_desc.bulk_k + sp_desc.spill_count - 1u};
+                    auto extra = pick_distinct_slots(65524u, deg - 2u, rng, err);
+                    err.insert(err.end(), extra.begin(), extra.end());
+                    // Coprime stride 5 covers deg = 5, 96, 64 with full_repair
+                    ft.check_case(err, {}, 0x63000u + i, (i % 5u) == 0u);
+                }
+            }
+            // True Regime1GF8LCH spillover (eff_cap=256, T=128, bulk_k=128, spill_count=22)
+            auto sp8 = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 150u, 90u, false, isa);
+            const ShardECWireDescriptor sp8_desc = sp8->describe_shard_ec();
+            CHECK(sp8_desc.has_spillover && sp8_desc.spill_count > 0u);
+            FastSlotTester ft8{};
+            ft8.init(sp8.get(), isa, 64u, nullptr, 0x3B5B04u);
+            for (uint32_t deg : {3u, 4u, 5u, 16u, 32u, 44u}) {
+                std::vector<uint32_t> err = {sp8_desc.bulk_k, sp8_desc.bulk_k + sp8_desc.spill_count - 1u};
+                auto extra = pick_distinct_slots(240u, deg - 2u, rng, err);
+                err.insert(err.end(), extra.begin(), extra.end());
+                ft8.check_case(err, {}, 0x63500u + deg, true);
+            }
+        }
+
+        // 5c. PhiLCH32 n_dim=10 (600+260): 100 cases across e = 5..128 (coprime full_repair) + e = 129 FFT handoff
+        {
+            auto l32_s = make_codec_for_family(ShardECFamily::PhiLCH32, 600u, 260u, true, isa);
+            FastSlotTester ft{};
+            ft.init(l32_s.get(), isa, 64u, pool, 0x3B5C01u);
+            for (uint32_t i = 0u; i < 100u; ++i) {
+                const uint32_t deg = deg_sweep[i % 12u];
+                const uint32_t s = (2u * deg + 2u <= 260u) ? (i % 3u) : 0u;
+                auto er = pick_distinct_slots(860u, s, rng);
+                auto err = pick_distinct_slots(860u, deg, rng, er);
+                ft.check_case(err, er, 0x64000u + i, (i % 11u) == 0u);
+            }
+            ft.check_case(pick_distinct_slots(860u, 129u, rng), {}, 0x64999u, true);
+        }
+
+        // 5d. PhiLCH32 n_dim=17 (65537+280, T=512 => slots 65024..65536 map to exterior c = 65536..66048!):
+        //     46+ cases covering pure interior, pure exterior, pure conjugate pairs, FULL {<=4, >=5}^3 matrix!
+        if constexpr (sizeof(size_t) >= 8u) {
+            auto l32_b = make_codec_for_family(ShardECFamily::PhiLCH32, 65537u, 280u, true, isa);
+            FastSlotTester ft{};
+            ft.init(l32_b.get(), isa, 64u, pool, 0x3B5D01u);
+            const uint32_t ext0 = 65536u - 512u;  // slot 65024 -> c = 65536 (v), 65025 -> c = 65537 (v+1)
+
+            // (i) Pure interior (P1 == 0): e in {5, 16, 32, 64, 128} (explicit full_repair at deg == 128!)
+            for (uint32_t deg : {5u, 16u, 32u, 64u, 128u}) {
+                ft.check_case(pick_distinct_slots(ext0, deg, rng), {}, 0x65000u + deg,
+                              deg == 16u || deg == 128u);
+            }
+            // (ii) Pure non-conjugate exterior (G_16 == 1, all roots in Q_ext): e in {5, 8, 16, 32, 64}
+            for (uint32_t deg : {5u, 8u, 16u, 32u, 64u}) {
+                std::vector<uint32_t> err(deg);
+                for (uint32_t k = 0u; k < deg; ++k) err[k] = ext0 + 2u * k;  // even coords -> 0 conjugate pairs!
+                ft.check_case(err, {}, 0x65100u + deg, deg == 8u);
+            }
+            // (iii) Pure conjugate pairs (P1 == 0, G_int == 1, G_conj == G_16!): e in {6, 8, 12, 16, 32}
+            for (uint32_t deg : {6u, 8u, 12u, 16u, 32u}) {
+                std::vector<uint32_t> err(deg);
+                for (uint32_t k = 0u; k < deg; ++k) err[k] = ext0 + k;  // adjacent (2m, 2m+1) conjugate pairs!
+                ft.check_case(err, {}, 0x65200u + deg, deg == 6u || deg == 12u);
+            }
+            // (iv) Mixed interior + conjugate pairs + non-conjugate exterior exercising ALL 8 {<=4, >=5}^3 cells!
+            const std::array<std::array<uint32_t, 3>, 16> mix_specs = {{
+                {2u, 2u, 1u},   // SSS deg=5:  G_16(deg 4 -> fails GF16 -> GF32 quartic!), Q_ext(deg 1)
+                {1u, 2u, 2u},   // SSS deg=5:  G_16(deg 3 -> fails GF16 -> GF32 cubic!), Q_ext(deg 2)
+                {4u, 2u, 2u},   // SSS deg=8:  G_16(deg 6 -> G_int=4, G_conj=2), Q_ext=2
+                {6u, 2u, 2u},   // LSS deg=10: G_int=6 (coord-GCD16), G_conj=2 (GF32 quad), Q_ext=2
+                {3u, 6u, 3u},   // SLS deg=12: G_int=3 (GF16 cubic), G_conj=6 (coord-GCD32), Q_ext=3
+                {8u, 6u, 6u},   // LLL deg=20: ALL THREE >= 5 (coord-GCD16 + coord-GCD32 + coord-GCD32!)
+                {14u, 4u, 2u},  // LSS deg=20: realistic mixed + full CORRECT_ALL
+                {24u, 4u, 4u},  // LSS deg=32
+                {50u, 8u, 6u},  // LLL deg=64
+                {110u, 10u, 8u},// LLL deg=128 (explicit full_repair!)
+                {10u, 0u, 6u},  // L0L deg=16: interior + non-conj exterior (0 conj pairs)
+                {60u, 0u, 4u},  // L0S deg=64: typical 65537+1000 distribution (94% int, 6% ext)
+                {2u, 2u, 6u},   // SSL deg=10: G_16(deg 4 -> GF32 quartic), Q_ext(deg 6 -> coord-GCD32)
+                {2u, 6u, 6u},   // SLL deg=14: G_int=2, G_conj=6 (coord-GCD32), Q_ext=6 (coord-GCD32)
+                {6u, 6u, 2u},   // LLS deg=14: G_int=6 (coord-GCD16), G_conj=6 (coord-GCD32), Q_ext=2
+                {6u, 2u, 6u},   // LSL deg=14: G_int=6 (coord-GCD16), G_conj=2 (GF32 quad), Q_ext=6 (coord-GCD32)
+            }};
+            for (size_t mi = 0u; mi < mix_specs.size(); ++mi) {
+                const uint32_t n_int = mix_specs[mi][0];
+                const uint32_t n_conj = mix_specs[mi][1];  // even
+                const uint32_t n_ext = mix_specs[mi][2];
+                std::vector<uint32_t> err = pick_distinct_slots(ext0, n_int, rng);
+                for (uint32_t k = 0u; k < n_conj; ++k) err.push_back(ext0 + k);
+                for (uint32_t k = 0u; k < n_ext; ++k) err.push_back(ext0 + n_conj + 2u * k);
+                const bool full = (mi == 0u || mi == 5u || mi == 6u || mi == 9u || mi == 12u || mi == 14u);
+                ft.check_case(err, {}, 0x65300u + static_cast<uint64_t>(mi), full);
+            }
+            // (v) Mixed erasures (incl. exterior erasure) + random mixed errors + e=129 handoff + 8x uncorrectable e=141
+            for (uint32_t i = 0u; i < 15u; ++i) {
+                const uint32_t deg = deg_sweep[(i + 2u) % 12u];
+                const std::vector<uint32_t> er = (2u * deg + 4u <= 280u)
+                                                     ? std::vector<uint32_t>{0u, ext0 + 400u, 65537u, 65540u}
+                                                     : std::vector<uint32_t>{};
+                auto err = pick_distinct_slots(65817u, deg, rng, er);
+                ft.check_case(err, er, 0x65400u + i, i == 0u || deg == 128u);
+            }
+            ft.check_case(pick_distinct_slots(65817u, 129u, rng), {}, 0x65999u, false);
+            for (uint32_t s = 0u; s < 8u; ++s) {
+                ft.check_uncorrectable(pick_distinct_slots(65817u, 141u, rng), {}, 0x6599AULL + s);
+            }
+        }
+
+        // 5e. PhiLCH32 n_dim=18 (131073+32, T=32 => slot ext2=131040 maps to c=0x020000):
+        //     Verifies general Frobenius conjugate pairing c' = c ^ ((c >> 16) & 0xFF) for c_hi == 2 (c' = c ^ 2)!
+        if constexpr (sizeof(size_t) >= 8u) {
+            auto l32_c2 = make_codec_for_family(ShardECFamily::PhiLCH32, 131073u, 32u, true, isa);
+            FastSlotTester ft{};
+            ft.init(l32_c2.get(), isa, 64u, pool, 0x3B5E01u);
+            const uint32_t ext2 = 131072u - 32u;  // c = 0x020000; conjugate ext2+2 -> c' = 0x020002 = c ^ 2
+            ft.check_case({ext2, ext2 + 2u}, {}, 0x66001u, true);
+            ft.check_case({0u, ext2, ext2 + 2u}, {}, 0x66002u, true);
+            ft.check_case({0u, 17u, ext2, ext2 + 2u}, {}, 0x66003u, true);
+            ft.check_case({ext2, ext2 + 2u, ext2 + 4u, ext2 + 6u}, {}, 0x66004u, true);
+            // 3 pure c_hi == 2 conjugate pairs: (0x20000,0x20002), (0x20001,0x20003), (0x20004,0x20006)
+            ft.check_case({ext2, ext2 + 2u, ext2 + 1u, ext2 + 3u, ext2 + 4u, ext2 + 6u}, {}, 0x66005u, true);
+            // Mixed: 4 interior + 6 c_hi==2 conjugate pairs + 2 non-conjugate exterior {0x20008, 0x20009}
+            ft.check_case({0u, 100u, 5000u, 50000u,
+                           ext2, ext2 + 2u, ext2 + 1u, ext2 + 3u, ext2 + 4u, ext2 + 6u,
+                           ext2 + 8u, ext2 + 9u},
+                          {}, 0x66006u, true);
+        }
+    }
+}
+
+void run_r2_3b_benchmarks(uint64_t seed, uint32_t reps, const char* filter) {
+    const CheetahCpuIsa isa = detect_best_host_isa();
+    auto want = [&](const char* tag) -> bool {
+        return !filter || filter[0] == '\0' || std::strstr(tag, filter) != nullptr;
+    };
+    std::printf("# R2_3B_BENCH isa=%u seed=%llu reps=%u\n",
+                static_cast<unsigned>(isa),
+                static_cast<unsigned long long>(seed),
+                reps);
+
+    struct ShapeSpec {
+        const char* label;
+        ShardECFamily fam;
+        uint32_t K, R;
+    };
+    const ShapeSpec shapes[] = {
+        {"10000+1000", ShardECFamily::PhiLCH16, 10000u, 1000u},
+        {"65537+1000", ShardECFamily::PhiLCH32, 65537u, 1000u},
+    };
+
+    auto measure_us = [&](const char* tag, auto&& prep, auto&& fn, auto&& verify) {
+        for (int w = 0; w < 3; ++w) {
+            prep();
+            fn();
+            verify();
+        }
+        std::vector<double> us;
+        us.reserve(reps);
+        for (uint32_t r = 0u; r < reps; ++r) {
+            prep();
+            const auto t0 = std::chrono::steady_clock::now();
+            fn();
+            const auto t1 = std::chrono::steady_clock::now();
+            verify();
+            us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::sort(us.begin(), us.end());
+        const double med = us[reps / 2u];
+        const double p10 = us[reps / 10u];
+        const double p90 = us[(reps * 9u) / 10u];
+        std::printf("R2_3B %-34s median=%10.2f us  (p10=%9.2f, p90=%9.2f)\n", tag, med, p10, p90);
+        std::fflush(stdout);
+    };
+
+    for (const auto& sh : shapes) {
+        auto codec = make_codec_for_family(sh.fam, sh.K, sh.R, true, isa);
+        const uint32_t K = sh.K;
+        const uint32_t R = sh.R;
+        const uint32_t N = K + R;
+
+        // 1. Isolated locator stage (ZeroEncodeProxyCodec, S=64B) & Real LOCATE_ONLY (S=64B)
+        {
+            const size_t S = 64u;
+            cheetah::AlignedBuffer orig_buf(static_cast<size_t>(K) * S);
+            cheetah::AlignedBuffer par_buf(static_cast<size_t>(R) * S);
+            cheetah::AlignedBuffer cached_enc(static_cast<size_t>(R) * S);
+            std::memset(orig_buf.data(), 0, static_cast<size_t>(K) * S);
+            std::memset(par_buf.data(), 0, static_cast<size_t>(R) * S);
+            std::vector<void*> op(K), pp(R);
+            std::vector<const void*> op_c(K);
+            std::vector<uint8_t*> cp_w(R);
+            std::vector<const uint8_t*> cp_r(R);
+            for (uint32_t j = 0u; j < K; ++j) {
+                op[j] = orig_buf.data() + static_cast<size_t>(j) * S;
+                op_c[j] = op[j];
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                pp[r] = par_buf.data() + static_cast<size_t>(r) * S;
+                cp_w[r] = cached_enc.data() + static_cast<size_t>(r) * S;
+                cp_r[r] = cached_enc.data() + static_cast<size_t>(r) * S;
+            }
+            size_t ws_req = 0u;
+            CHECK(layout_correct_workspace(codec.get(), K, R, S, ws_req));
+            cheetah::AlignedBuffer ws_buf(ws_req);
+            CodecWorkspace ews = make_workspace(*codec, S, false, false);
+            std::vector<uint32_t> locs(256u);
+
+            for (uint32_t e : {3u, 4u, 16u, 32u, 64u, 128u}) {
+                uint64_t rng = seed ^ (static_cast<uint64_t>(K) << 16u) ^ e;
+                auto err = pick_distinct_slots(N, e, rng);
+                std::vector<uint32_t> exp_err = err;
+                std::sort(exp_err.begin(), exp_err.end());
+                for (uint32_t idx = 0u; idx < e; ++idx) {
+                    const uint32_t sl = err[idx];
+                    uint8_t* p = (sl < K) ? (orig_buf.data() + static_cast<size_t>(sl) * S)
+                                          : (par_buf.data() + static_cast<size_t>(sl - K) * S);
+                    xor_pattern_bytes(p, 0u, S, seed + idx * 97u + 1u);
+                }
+                CHECK(codec->encode_slice_zero_null(op_c.data(), 0u, cp_w.data(), S, ews, nullptr) == CodecStatus::Ok);
+                ZeroEncodeProxyCodec proxy(codec.get(), cp_r.data(), R, S);
+
+                char tag_iso[64], tag_loc[64];
+                std::snprintf(tag_iso, sizeof(tag_iso), "iso_loc_%s_S64_e%u", sh.label, e);
+                std::snprintf(tag_loc, sizeof(tag_loc), "locate_%s_S64_e%u", sh.label, e);
+
+                if (want(tag_iso)) {
+                    CheetahResult last_rc = CHEETAH_UNCORRECTABLE;
+                    CheetahErrorReport last_rep{};
+                    measure_us(
+                        tag_iso,
+                        [&]() {
+                            std::fill(locs.begin(), locs.begin() + std::min<size_t>(locs.size(), e + 2u), 0xDEADBEEFu);
+                            last_rep = CheetahErrorReport{};
+                            last_rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+                            last_rep.max_locations = static_cast<uint32_t>(locs.size());
+                            last_rep.error_indices = locs.data();
+                        },
+                        [&]() {
+                            last_rc = execute_plan_correct(
+                                &proxy, K, R, CHEETAH_ENGINE_AUTO, isa, S,
+                                op.data(), pp.data(), nullptr, nullptr,
+                                CHEETAH_CORRECT_LOCATE_ONLY, &last_rep, ws_buf.data(), ws_req, nullptr);
+                        },
+                        [&]() {
+                            CHECK(last_rc == CHEETAH_SUCCESS && last_rep.num_errors == e);
+                            for (uint32_t i = 0u; i < e; ++i) CHECK(locs[i] == exp_err[i]);
+                        });
+                }
+                if (want(tag_loc)) {
+                    CheetahResult last_rc = CHEETAH_UNCORRECTABLE;
+                    CheetahErrorReport last_rep{};
+                    measure_us(
+                        tag_loc,
+                        [&]() {
+                            std::fill(locs.begin(), locs.begin() + std::min<size_t>(locs.size(), e + 2u), 0xDEADBEEFu);
+                            last_rep = CheetahErrorReport{};
+                            last_rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+                            last_rep.max_locations = static_cast<uint32_t>(locs.size());
+                            last_rep.error_indices = locs.data();
+                        },
+                        [&]() {
+                            last_rc = execute_plan_correct(
+                                codec.get(), K, R, CHEETAH_ENGINE_AUTO, isa, S,
+                                op.data(), pp.data(), nullptr, nullptr,
+                                CHEETAH_CORRECT_LOCATE_ONLY, &last_rep, ws_buf.data(), ws_req, nullptr);
+                        },
+                        [&]() {
+                            CHECK(last_rc == CHEETAH_SUCCESS && last_rep.num_errors == e);
+                            for (uint32_t i = 0u; i < e; ++i) CHECK(locs[i] == exp_err[i]);
+                        });
+                }
+
+                // Undo errors cleanly
+                for (uint32_t idx = 0u; idx < e; ++idx) {
+                    const uint32_t sl = err[idx];
+                    uint8_t* p = (sl < K) ? (orig_buf.data() + static_cast<size_t>(sl) * S)
+                                          : (par_buf.data() + static_cast<size_t>(sl - K) * S);
+                    xor_pattern_bytes(p, 0u, S, seed + idx * 97u + 1u);
+                }
+            }
+        }
+
+        // 2. Real End-to-End `cheetah_plan_correct` (S = 256B, 4096B, 65536B) on 1T!
+        const size_t e2e_sizes[] = {256u, 4096u, 65536u};
+        for (size_t S : e2e_sizes) {
+            // For S = 65536B on 65537+1000 (~4.3 GB), run control e in {1, 2, 16}; on 10000+1000 run full sweep.
+            std::vector<uint32_t> es;
+            if (S == 65536u && K > 20000u) {
+                continue;  // Control S=65536B measured on 10000+1000 (~720 MB) to stay comfortably in RAM/L3
+            } else if (S == 65536u) {
+                es = {1u, 2u, 16u, 64u};
+            } else {
+                es = {1u, 2u, 16u, 32u, 64u};
+            }
+
+            // Skip allocating large buffers if none of this shape's tags match --filter
+            bool any_wanted = false;
+            for (uint32_t e : es) {
+                char tag[64];
+                std::snprintf(tag, sizeof(tag), "e2e_%s_S%zu_e%u", sh.label, S, e);
+                if (want(tag)) any_wanted = true;
+            }
+            if (!any_wanted) continue;
+
+            cheetah::AlignedBuffer orig_buf(static_cast<size_t>(K) * S);
+            cheetah::AlignedBuffer par_buf(static_cast<size_t>(R) * S);
+            std::memset(orig_buf.data(), 0, static_cast<size_t>(K) * S);
+            std::memset(par_buf.data(), 0, static_cast<size_t>(R) * S);
+            std::vector<void*> op(K), pp(R);
+            for (uint32_t j = 0u; j < K; ++j) op[j] = orig_buf.data() + static_cast<size_t>(j) * S;
+            for (uint32_t r = 0u; r < R; ++r) pp[r] = par_buf.data() + static_cast<size_t>(r) * S;
+            size_t ws_req = 0u;
+            CHECK(layout_correct_workspace(codec.get(), K, R, S, ws_req));
+            cheetah::AlignedBuffer ws_buf(ws_req);
+            std::vector<uint32_t> locs(256u);
+
+            for (uint32_t e : es) {
+                char tag[64];
+                std::snprintf(tag, sizeof(tag), "e2e_%s_S%zu_e%u", sh.label, S, e);
+                if (!want(tag)) continue;
+
+                uint64_t rng = seed ^ (static_cast<uint64_t>(K) << 16u) ^ (static_cast<uint64_t>(S) << 8u) ^ e;
+                auto err = pick_distinct_slots(N, e, rng);
+                std::vector<uint32_t> exp_err = err;
+                std::sort(exp_err.begin(), exp_err.end());
+                auto corrupt_once = [&]() {
+                    for (uint32_t idx = 0u; idx < e; ++idx) {
+                        const uint32_t sl = err[idx];
+                        uint8_t* p = (sl < K) ? (orig_buf.data() + static_cast<size_t>(sl) * S)
+                                              : (par_buf.data() + static_cast<size_t>(sl - K) * S);
+                        xor_pattern_bytes(p, 0u, S, seed + idx * 97u + 1u);
+                    }
+                };
+                // Warmup + timed reps (corrupt & re-poison outside timer so only `execute_plan_correct` is timed!)
+                for (int w = 0; w < 3; ++w) {
+                    corrupt_once();
+                    std::fill(locs.begin(), locs.begin() + std::min<size_t>(locs.size(), e + 2u), 0xDEADBEEFu);
+                    CheetahErrorReport rep{};
+                    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+                    rep.max_locations = static_cast<uint32_t>(locs.size());
+                    rep.error_indices = locs.data();
+                    CHECK(execute_plan_correct(codec.get(), K, R, CHEETAH_ENGINE_AUTO, isa, S,
+                                               op.data(), pp.data(), nullptr, nullptr,
+                                               CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, nullptr) == CHEETAH_SUCCESS);
+                    CHECK(rep.num_errors == e);
+                    for (uint32_t i = 0u; i < e; ++i) CHECK(locs[i] == exp_err[i]);
+                }
+                // Verify E2E warmup restored all-zero ground truth byte-for-byte
+                CHECK(all_bytes_eq(orig_buf.data(), static_cast<size_t>(K) * S, 0u));
+                CHECK(all_bytes_eq(par_buf.data(), static_cast<size_t>(R) * S, 0u));
+                const uint32_t eff_reps = (S == 65536u) ? std::min<uint32_t>(reps, 11u) : reps;
+                std::vector<double> us;
+                us.reserve(eff_reps);
+                for (uint32_t r = 0u; r < eff_reps; ++r) {
+                    corrupt_once();
+                    std::fill(locs.begin(), locs.begin() + std::min<size_t>(locs.size(), e + 2u), 0xDEADBEEFu);
+                    CheetahErrorReport rep{};
+                    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+                    rep.max_locations = static_cast<uint32_t>(locs.size());
+                    rep.error_indices = locs.data();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const CheetahResult rc = execute_plan_correct(
+                        codec.get(), K, R, CHEETAH_ENGINE_AUTO, isa, S,
+                        op.data(), pp.data(), nullptr, nullptr,
+                        CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, nullptr);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    CHECK(rc == CHEETAH_SUCCESS && rep.num_errors == e);
+                    for (uint32_t i = 0u; i < e; ++i) CHECK(locs[i] == exp_err[i]);
+                    us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+                }
+                std::sort(us.begin(), us.end());
+                std::printf("R2_3B %-34s median=%10.2f us  (p10=%9.2f, p90=%9.2f)\n",
+                            tag, us[eff_reps / 2u], us[eff_reps / 10u], us[(eff_reps * 9u) / 10u]);
+                std::fflush(stdout);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Group 5 (T5.2 / XFER-11 & TSan): Multi-Thread Parity & Concurrent Stress
+// ============================================================================
+void test_t52_xfer11_and_tsan_concurrency(CheetahCpuIsa isa) {
+    std::printf("[T5.2] Testing XFER-11 multi-thread parity & concurrent TSan stress...\n");
+    const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+    const uint32_t n4 = std::min<uint32_t>(4u, hw);
+    const uint32_t n8 = std::min<uint32_t>(8u, hw);
+    PinnedThreadPool pool4(n4);
+    PinnedThreadPool pool8(n8);
+
+    // 1T == 4T == 8T bit-exact across small (serial-capped) and large (multi-CCD) stripes
+    {
+        auto c10_4 = make_codec_for_family(ShardECFamily::DirectGF8, 10u, 4u, false, isa);
+        for (size_t S : {size_t{65536u}, size_t{1048576u}}) {
+            for (PinnedThreadPool* p : {static_cast<PinnedThreadPool*>(nullptr), &pool4, &pool8}) {
+                run_correct_case(c10_4.get(), isa, S, {}, {{4u, 0u, 0u, 801u}},
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, p, 0x7101u + S);
+                run_correct_case(c10_4.get(), isa, S, {}, {{1u, 0u, 0u, 802u}, {8u, 0u, 0u, 803u}},
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, p, 0x7102u + S);
+            }
+        }
+    }
+    {
+        auto c192 = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 192u, 64u, false, isa);
+        for (PinnedThreadPool* p : {static_cast<PinnedThreadPool*>(nullptr), &pool4, &pool8}) {
+            run_correct_case(c192.get(), isa, 65536u, {}, {{50u, 0u, 0u, 810u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, p, 0x7103u);
+            std::vector<CorruptionSpec> e20;
+            for (uint32_t i = 0u; i < 20u; ++i) e20.push_back({i * 4u, 0u, 0u, 820u + i});
+            run_correct_case(c192.get(), isa, 65536u, {}, e20,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 24u, p, 0x7104u);
+        }
+    }
+
+    // Concurrent independent callers sharing immutable codecs (TSan race check, incl. R2-3B L=3,4,16!)
+    {
+        auto shared_direct = make_codec_for_family(ShardECFamily::DirectGF8, 10u, 4u, false, isa);
+        auto shared_lch = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 192u, 64u, false, isa);
+        auto shared_lch16 = make_codec_for_family(ShardECFamily::PhiLCH16, 300u, 40u, true, isa);
+        auto shared_lch32 = make_codec_for_family(ShardECFamily::PhiLCH32, 300u, 40u, true, isa);
+        std::vector<std::thread> threads;
+        const uint32_t num_callers = 4u;
+        threads.reserve(num_callers);
+        for (uint32_t t = 0u; t < num_callers; ++t) {
+            threads.emplace_back([&, t]() {
+                PinnedThreadPool local_pool(std::min<uint32_t>(2u, hw));
+                PinnedThreadPool* p = (t & 1u) ? &local_pool : nullptr;
+                for (uint32_t iter = 0u; iter < 3u; ++iter) {
+                    run_correct_case(shared_direct.get(), isa, 65536u, {},
+                                     {{(t + iter) % 14u, 0u, 0u, 900u + t * 10u + iter}},
+                                     CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, p, 0x9000u + t);
+                    run_correct_case(shared_lch.get(), isa, 4096u, {},
+                                     {{t * 5u, 0u, 0u, 950u + iter}, {t * 5u + 1u, 0u, 0u, 960u + iter}},
+                                     CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, p, 0x9100u + t);
+                }
+                // Concurrent R2-3B Tier 2b (L=3), Tier 2c (L=4), and Tier 3c (L=16) on PhiLCH16 & PhiLCH32!
+                const uint32_t base = t * 17u + 1u;
+                run_correct_case(shared_lch16.get(), isa, 256u, {},
+                                 {{base, 0u, 64u, 1101u + t},
+                                  {base + 60u, 0u, 64u, 1102u + t},
+                                  {300u + t, 0u, 64u, 1103u + t}},
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, p, 0x9200u + t);
+                run_correct_case(shared_lch32.get(), isa, 256u, {},
+                                 {{base, 0u, 64u, 1201u + t},
+                                  {base + 40u, 0u, 64u, 1202u + t},
+                                  {base + 110u, 0u, 64u, 1203u + t},
+                                  {310u + t, 0u, 64u, 1204u + t}},
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, p, 0x9300u + t);
+                std::vector<CorruptionSpec> c16;
+                c16.reserve(16u);
+                for (uint32_t k = 0u; k < 16u; ++k) {
+                    c16.push_back({(t * 7u + k * 21u) % 340u, 0u, 64u, 1300u + t * 32u + k});
+                }
+                const IErasureCodec* c_big = (t & 1u) ? shared_lch32.get() : shared_lch16.get();
+                run_correct_case(c_big, isa, 256u, {}, c16,
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 20u, p, 0x9400u + t);
+            });
+        }
+        for (auto& th : threads) th.join();
+    }
+}
+
+// ============================================================================
+// #987 A/B Benchmark Mode (`--bench`)
+// ============================================================================
+double bench_correct_gbs(const IErasureCodec* codec,
+                         CheetahCpuIsa isa,
+                         size_t S,
+                         const std::vector<uint32_t>& erased_slots,
+                         const std::vector<uint32_t>& err_slots,
+                         PinnedThreadPool* pool,
+                         int trials = 7) {
+    const ScheduleConfig& sc = codec->config();
+    const uint32_t K = sc.K, R = sc.M, N = sc.N;
+    cheetah::AlignedBuffer orig_ref(static_cast<size_t>(K) * S);
+    cheetah::AlignedBuffer par_ref(static_cast<size_t>(R) * S);
+    fill_random_bytes(orig_ref.data(), static_cast<size_t>(K) * S, 0xBE4C11u + K + R + S);
+
+    std::vector<const uint8_t*> ed(K);
+    std::vector<uint8_t*> ep(R);
+    for (uint32_t j = 0u; j < K; ++j) ed[j] = orig_ref.data() + static_cast<size_t>(j) * S;
+    for (uint32_t r = 0u; r < R; ++r) ep[r] = par_ref.data() + static_cast<size_t>(r) * S;
+    CodecWorkspace ews = make_workspace(*codec, S, false, false);
+    CHECK(codec->encode(ed.data(), ep.data(), S, ews, pool) == CodecStatus::Ok);
+
+    cheetah::AlignedBuffer orig_work(static_cast<size_t>(K) * S);
+    cheetah::AlignedBuffer par_work(static_cast<size_t>(R) * S);
+    std::vector<uint8_t> is_er(N, 0u);
+    for (uint32_t s : erased_slots) is_er[s] = 1u;
+
+    std::vector<cheetah::AlignedBuffer> ro_bufs, rp_bufs;
+    std::vector<void*> op(K, nullptr), pp(R, nullptr), ro(K, nullptr), rp(R, nullptr);
+    for (uint32_t j = 0u; j < K; ++j) {
+        if (is_er[j]) {
+            ro_bufs.emplace_back(S);
+            ro[j] = ro_bufs.back().data();
+        } else {
+            op[j] = orig_work.data() + static_cast<size_t>(j) * S;
+        }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (is_er[K + r]) {
+            rp_bufs.emplace_back(S);
+            rp[r] = rp_bufs.back().data();
+        } else {
+            pp[r] = par_work.data() + static_cast<size_t>(r) * S;
+        }
+    }
+
+    size_t ws_req = 0u;
+    CHECK(layout_correct_workspace(codec, K, R, S, ws_req));
+    cheetah::AlignedBuffer ws_buf(ws_req);
+
+    auto re_corrupt = [&]() {
+        for (uint32_t slot : err_slots) {
+            uint8_t* p = (slot < K) ? (orig_work.data() + static_cast<size_t>(slot) * S)
+                                    : (par_work.data() + static_cast<size_t>(slot - K) * S);
+            p[0] ^= 0x5Au;
+            p[S / 2u] ^= 0xA5u;
+            p[S - 1u] ^= 0x3Cu;
+        }
+    };
+    std::memcpy(orig_work.data(), orig_ref.data(), static_cast<size_t>(K) * S);
+    std::memcpy(par_work.data(), par_ref.data(), static_cast<size_t>(R) * S);
+
+    std::vector<uint32_t> locs(std::max<size_t>(4u, err_slots.size()));
+    CheetahErrorReport rep{};
+    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+    rep.max_locations = static_cast<uint32_t>(locs.size());
+    rep.error_indices = locs.data();
+
+    const double total_bytes = static_cast<double>(K) * static_cast<double>(S);
+    const int iters = (total_bytes >= 8e6) ? 5 : ((total_bytes >= 1e6) ? 20 : 80);
+
+    // Warmup
+    for (int w = 0; w < 3; ++w) {
+        re_corrupt();
+        CHECK(execute_plan_correct(codec, K, R, CHEETAH_ENGINE_AUTO, isa, S,
+                                   op.data(), pp.data(), ro.data(), rp.data(),
+                                   CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool) == CHEETAH_SUCCESS);
+    }
+
+    std::vector<double> gbs;
+    gbs.reserve(static_cast<size_t>(trials));
+    for (int t = 0; t < trials; ++t) {
+        double acc_sec = 0.0;
+        for (int it = 0; it < iters; ++it) {
+            re_corrupt();
+            const auto t0 = std::chrono::steady_clock::now();
+            const CheetahResult rc = execute_plan_correct(
+                codec, K, R, CHEETAH_ENGINE_AUTO, isa, S,
+                op.data(), pp.data(), ro.data(), rp.data(),
+                CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool);
+            const auto t1 = std::chrono::steady_clock::now();
+            CHECK(rc == CHEETAH_SUCCESS);
+            acc_sec += std::chrono::duration<double>(t1 - t0).count();
+        }
+        gbs.push_back((total_bytes * iters) / (acc_sec * 1e9));
+    }
+    std::sort(gbs.begin(), gbs.end());
+    return gbs[static_cast<size_t>(trials / 2)];
+}
+
+void run_benchmarks(uint32_t req_threads, const char* filter) {
+    const CheetahCpuIsa isa = detect_best_host_isa();
+    std::unique_ptr<PinnedThreadPool> pool;
+    if (req_threads > 1u) {
+        pool = std::make_unique<PinnedThreadPool>(req_threads);
+    }
+    PinnedThreadPool* p = pool.get();
+    auto want = [&](const char* tag) -> bool {
+        return !filter || filter[0] == '\0' || std::strstr(tag, filter) != nullptr;
+    };
+
+    std::printf("# BENCH isa=%u threads=%u\n", static_cast<unsigned>(isa), req_threads);
+
+    // 1. XFER-11 & ALGO-06 ShardEC benchmarks
+    {
+        struct BenchSpec {
+            const char* name;
+            ShardECFamily fam;
+            uint32_t K, R;
+            size_t S;
+            std::vector<uint32_t> er;
+            std::vector<uint32_t> err;
+        };
+        const BenchSpec specs[] = {
+            {"10+4_64K_1e",     ShardECFamily::DirectGF8,     10u,  4u,   65536u,  {},      {3u}},
+            {"10+4_64K_2e",     ShardECFamily::DirectGF8,     10u,  4u,   65536u,  {},      {2u, 7u}},
+            {"10+4_64K_1e1s",   ShardECFamily::DirectGF8,     10u,  4u,   65536u,  {0u},    {4u}},
+            {"10+4_1M_1e",      ShardECFamily::DirectGF8,     10u,  4u,   1048576u,{},      {3u}},
+            {"10+4_1M_2e",      ShardECFamily::DirectGF8,     10u,  4u,   1048576u,{},      {2u, 7u}},
+            {"60+4_64K_1e",     ShardECFamily::DirectGF8,     60u,  4u,   65536u,  {},      {19u}},
+            {"60+4_64K_2e",     ShardECFamily::DirectGF8,     60u,  4u,   65536u,  {},      {10u, 45u}},
+            {"200+50_4K_1e",    ShardECFamily::Regime1GF8LCH, 200u, 50u,  4096u,   {},      {77u}},
+            {"200+50_4K_4e",    ShardECFamily::Regime1GF8LCH, 200u, 50u,  4096u,   {},      {5u, 40u, 110u, 180u}},
+            {"192+64_64K_1e",   ShardECFamily::Regime1GF8LCH, 192u, 64u,  65536u,  {},      {50u}},
+            {"192+64_64K_2e",   ShardECFamily::Regime1GF8LCH, 192u, 64u,  65536u,  {},      {10u, 100u}},
+            {"300+40_64K_1e16", ShardECFamily::PhiLCH16,      300u, 40u,  65536u,  {},      {120u}},
+            {"300+40_64K_2e16", ShardECFamily::PhiLCH16,      300u, 40u,  65536u,  {},      {30u, 220u}},
+            {"500+12_64K_1e16", ShardECFamily::PhiLCH16,      500u, 12u,  65536u,  {},      {250u}},
+            {"300+40_64K_1e32", ShardECFamily::PhiLCH32,      300u, 40u,  65536u,  {},      {120u}},
+            {"300+40_64K_2e32", ShardECFamily::PhiLCH32,      300u, 40u,  65536u,  {},      {30u, 220u}},
+        };
+        const bool all_ec = want("ec");
+        for (const auto& sp : specs) {
+            if (!all_ec && !want(sp.name)) continue;
+            auto codec = make_codec_for_family(sp.fam, sp.K, sp.R, true, isa);
+            const double val = bench_correct_gbs(codec.get(), isa, sp.S, sp.er, sp.err, p);
+            std::printf("BENCH_EC %-18s %8.3f GB/s\n", sp.name, val);
+        }
+    }
+
+    // 2. XFER-06 project_dot_gf16 / project_dot_gf32 kernel microbenchmarks (1T)
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (want("dot") && req_threads == 1u) {
+        const size_t len = 65536u;
+        cheetah::AlignedBuffer syn(len), w0(len), w1(len);
+        fill_random_bytes(syn.data(), len, 0xD07501u);
+        fill_random_bytes(w0.data(), len, 0xD07502u);
+        fill_random_bytes(w1.data(), len, 0xD07503u);
+        const uint8_t* wptrs[2] = {w0.data(), w1.data()};
+
+        auto bench_kt = [&](const char* isa_label, const ShardECKernelTable& kt) {
+            auto run_16 = [&](const char* mode_label, bool planar) {
+                uint16_t acc[2] = {0u, 0u};
+                const int iters = 4000;
+                for (int w = 0; w < 200; ++w) {
+                    kt.project_dot_gf16(syn.data(), wptrs, 2u, len, kDefaultTowerAlpha, planar, acc);
+                }
+                std::vector<double> gbs;
+                for (int t = 0; t < 7; ++t) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < iters; ++it) {
+                        kt.project_dot_gf16(syn.data(), wptrs, 2u, len, kDefaultTowerAlpha, planar, acc);
+                    }
+                    const auto t1 = std::chrono::steady_clock::now();
+                    const double sec = std::chrono::duration<double>(t1 - t0).count();
+                    gbs.push_back((static_cast<double>(len) * iters) / (sec * 1e9));
+                }
+                std::sort(gbs.begin(), gbs.end());
+                std::printf("BENCH_DOT %-12s gf16_2col_%-11s %8.3f GB/s (chk=%04x,%04x)\n",
+                            isa_label, mode_label, gbs[3], acc[0], acc[1]);
+            };
+            run_16("planar", true);
+            run_16("interleaved", false);
+
+            uint32_t acc32[2] = {0u, 0u};
+            const int iters32 = 2000;
+            for (int w = 0; w < 100; ++w) {
+                kt.project_dot_gf32(syn.data(), wptrs, 2u, len, kDefaultTowerAlpha, 0x2000u, acc32);
+            }
+            std::vector<double> gbs32;
+            for (int t = 0; t < 7; ++t) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < iters32; ++it) {
+                    kt.project_dot_gf32(syn.data(), wptrs, 2u, len, kDefaultTowerAlpha, 0x2000u, acc32);
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                const double sec = std::chrono::duration<double>(t1 - t0).count();
+                gbs32.push_back((static_cast<double>(len) * iters32) / (sec * 1e9));
+            }
+            std::sort(gbs32.begin(), gbs32.end());
+            std::printf("BENCH_DOT %-12s gf32_2col_planar      %8.3f GB/s (chk=%08x,%08x)\n",
+                        isa_label, gbs32[3], acc32[0], acc32[1]);
+        };
+
+        if (host_supports_isa(CHEETAH_ISA_AVX2_GFNI)) {
+            bench_kt("AVX2_GFNI", get_shard_ec_kernels_gfni());
+        }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (host_supports_isa(CHEETAH_ISA_AVX512_GFNI)) {
+            bench_kt("AVX512_GFNI", get_shard_ec_kernels_avx512_gfni());
+        }
+# endif
+    }
+#endif
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool do_bench = false;
+    bool do_bench_r2_3b = false;
+    uint32_t bench_threads = 1u;
+    uint64_t bench_seed = 987ULL;
+    uint32_t bench_reps = 31u;
+    const char* bench_filter = "";
+    auto parse_u64_pos = [](const char* s, uint64_t lo, uint64_t hi, uint64_t fallback) noexcept -> uint64_t {
+        if (!s || !std::isdigit(static_cast<unsigned char>(s[0]))) return fallback;
+        errno = 0;
+        char* endp = nullptr;
+        const unsigned long long parsed = std::strtoull(s, &endp, 10);
+        return (errno == 0 && endp != nullptr && *endp == '\0' && parsed >= lo && parsed <= hi)
+                   ? static_cast<uint64_t>(parsed)
+                   : fallback;
+    };
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            do_bench = true;
+        } else if (std::strcmp(argv[i], "--bench-r2-3b") == 0) {
+            do_bench_r2_3b = true;
+        } else if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            bench_threads = static_cast<uint32_t>(parse_u64_pos(argv[++i], 1u, 256u, 1u));
+        } else if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            bench_seed = parse_u64_pos(argv[++i], 1u, 0xFFFFFFFFFFFFFFFFULL, 987ULL);
+        } else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) {
+            bench_reps = static_cast<uint32_t>(parse_u64_pos(argv[++i], 1u, 1001u, 31u));
+        } else if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            bench_filter = argv[++i];
+        }
+    }
+    if (do_bench_r2_3b) {
+        run_r2_3b_benchmarks(bench_seed, bench_reps, bench_filter);
+        return 0;
+    }
+    if (do_bench) {
+        run_benchmarks(bench_threads, bench_filter);
+        return 0;
+    }
+
+    const CheetahCpuIsa isa = detect_best_host_isa();
+    const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+    PinnedThreadPool pool(std::min<uint32_t>(8u, hw));
+
+    test_t57_avx512_dispatch();
+    test_t54_xfer06_project_dot_differential();
+    test_t53_algo06_direct_gf8_exhaustive(isa, &pool);
+    test_t53_algo06_all_families(isa, &pool);
+    test_t51_bug17_mode2_atomicity(isa, &pool);
+    test_t52_xfer11_and_tsan_concurrency(isa);
+    test_r2_3b_root_finders(isa, &pool);
+
+    // Cross-ISA differential parity: run IDENTICAL inputs/seeds across SCALAR, host best ISA,
+    // and CHEETAH_ISA_AVX512 (when available) across Mode-1 (single & multi-slice) and Mode-2,
+    // asserting identical CheetahErrorReport and byte-for-byte identical repaired shards!
+    {
+        std::vector<CheetahCpuIsa> cmp_isas;
+        cmp_isas.push_back(CHEETAH_ISA_SCALAR);
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+        if (host_supports_isa(CHEETAH_ISA_AVX512) && isa != CHEETAH_ISA_AVX512) {
+            cmp_isas.push_back(CHEETAH_ISA_AVX512);
+        }
+# endif
+#endif
+        if (isa != CHEETAH_ISA_SCALAR) {
+            cmp_isas.push_back(isa);
+        }
+        if (cmp_isas.size() >= 2u) {
+            std::printf("[CrossISA] Verifying Scalar == AVX512 == host ISA parity (Mode-1 & Mode-2)...\n");
+            auto check_cross_isa = [&](ShardECFamily fam,
+                                       uint32_t K,
+                                       uint32_t R,
+                                       size_t S,
+                                       const std::vector<CorruptionSpec>& corrs,
+                                       uint64_t seed) {
+                // Encode once on Scalar ground truth, then run identical corrupted stripe on every ISA!
+                auto ref_codec = make_codec_for_family(fam, K, R, true, CHEETAH_ISA_SCALAR);
+                cheetah::AlignedBuffer orig_truth(static_cast<size_t>(K) * S);
+                cheetah::AlignedBuffer par_truth(static_cast<size_t>(R) * S);
+                fill_random_bytes(orig_truth.data(), static_cast<size_t>(K) * S, seed);
+                std::vector<const uint8_t*> ed(K);
+                std::vector<uint8_t*> ep(R);
+                for (uint32_t j = 0u; j < K; ++j) ed[j] = orig_truth.data() + static_cast<size_t>(j) * S;
+                for (uint32_t r = 0u; r < R; ++r) ep[r] = par_truth.data() + static_cast<size_t>(r) * S;
+                CodecWorkspace ews = make_workspace(*ref_codec, S, false, false);
+                CHECK(ref_codec->encode(ed.data(), ep.data(), S, ews, nullptr) == CodecStatus::Ok);
+
+                std::vector<uint8_t> ref_orig_out;
+                std::vector<uint8_t> ref_par_out;
+                CheetahErrorReport ref_rep{};
+                std::vector<uint32_t> ref_locs;
+
+                for (size_t idx = 0u; idx < cmp_isas.size(); ++idx) {
+                    const CheetahCpuIsa cur_isa = cmp_isas[idx];
+                    auto cur_codec = make_codec_for_family(fam, K, R, true, cur_isa);
+                    cheetah::AlignedBuffer orig_w(static_cast<size_t>(K) * S);
+                    cheetah::AlignedBuffer par_w(static_cast<size_t>(R) * S);
+                    std::memcpy(orig_w.data(), orig_truth.data(), static_cast<size_t>(K) * S);
+                    std::memcpy(par_w.data(), par_truth.data(), static_cast<size_t>(R) * S);
+                    for (const auto& c : corrs) {
+                        const size_t clen = (c.len == 0u) ? S : c.len;
+                        uint8_t* target = (c.slot < K)
+                                              ? (orig_w.data() + static_cast<size_t>(c.slot) * S)
+                                              : (par_w.data() + static_cast<size_t>(c.slot - K) * S);
+                        xor_pattern_bytes(target, c.off, clen, c.seed);
+                    }
+                    std::vector<void*> op(K), pp(R);
+                    for (uint32_t j = 0u; j < K; ++j) op[j] = orig_w.data() + static_cast<size_t>(j) * S;
+                    for (uint32_t r = 0u; r < R; ++r) pp[r] = par_w.data() + static_cast<size_t>(r) * S;
+                    size_t ws_req = 0u;
+                    CHECK(layout_correct_workspace(cur_codec.get(), K, R, S, ws_req));
+                    cheetah::AlignedBuffer ws_buf(ws_req);
+                    std::vector<uint32_t> locs(32u, 0xDEADBEEFu);
+                    CheetahErrorReport rep{};
+                    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+                    rep.max_locations = 32u;
+                    rep.error_indices = locs.data();
+                    const CheetahResult rc = execute_plan_correct(
+                        cur_codec.get(), K, R, CHEETAH_ENGINE_AUTO, cur_isa, S,
+                        op.data(), pp.data(), nullptr, nullptr,
+                        CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req,
+                        (cur_isa == CHEETAH_ISA_SCALAR) ? nullptr : &pool);
+                    CHECK(rc == CHEETAH_SUCCESS);
+                    CHECK(rep.struct_size == sizeof(CheetahErrorReport));
+                    CHECK(rep.max_locations == 32u);
+                    CHECK(rep.error_indices == locs.data());
+                    CHECK(std::memcmp(orig_w.data(), orig_truth.data(), static_cast<size_t>(K) * S) == 0);
+                    CHECK(std::memcmp(par_w.data(), par_truth.data(), static_cast<size_t>(R) * S) == 0);
+                    if (idx == 0u) {
+                        ref_rep = rep;
+                        ref_locs = locs;
+                        ref_orig_out.assign(orig_w.data(), orig_w.data() + static_cast<size_t>(K) * S);
+                        ref_par_out.assign(par_w.data(), par_w.data() + static_cast<size_t>(R) * S);
+                    } else {
+                        CHECK(rep.num_errors == ref_rep.num_errors);
+                        CHECK(rep.num_erasures == ref_rep.num_erasures);
+                        CHECK(rep.flags_out == ref_rep.flags_out);
+                        CHECK(locs == ref_locs);
+                        CHECK(std::memcmp(orig_w.data(), ref_orig_out.data(), static_cast<size_t>(K) * S) == 0);
+                        CHECK(std::memcmp(par_w.data(), ref_par_out.data(), static_cast<size_t>(R) * S) == 0);
+                    }
+                }
+            };
+
+            // Mode-1 DirectGF8 (e=1 ALGO-06 data & parity, e=2 fallback)
+            check_cross_isa(ShardECFamily::DirectGF8, 10u, 4u, 4096u, {{5u, 0u, 0u, 991u}}, 0xC15Au);
+            check_cross_isa(ShardECFamily::DirectGF8, 10u, 4u, 4096u, {{12u, 64u, 128u, 994u}}, 0xC15Cu);
+            check_cross_isa(ShardECFamily::DirectGF8, 10u, 4u, 4096u,
+                            {{2u, 0u, 0u, 992u}, {11u, 0u, 0u, 993u}}, 0xC15Bu);
+            // R2-3B Cross-ISA parity (L=3 cubic, L=4 Ferrari quartic, L=16 Coordinate-GCD on DirectGF16 & PhiLCH16)
+            check_cross_isa(ShardECFamily::DirectGF16, 300u, 40u, 256u,
+                            {{0u, 0u, 64u, 1101u}, {120u, 0u, 64u, 1102u}, {325u, 0u, 64u, 1103u}}, 0xC161u);
+            check_cross_isa(ShardECFamily::PhiLCH16, 300u, 40u, 256u,
+                            {{3u, 0u, 64u, 1104u}, {77u, 0u, 64u, 1105u}, {211u, 0u, 64u, 1106u}, {330u, 0u, 64u, 1107u}}, 0xC162u);
+            {
+                std::vector<CorruptionSpec> c16;
+                for (uint32_t k = 0u; k < 16u; ++k) c16.push_back({k * 20u + 1u, 0u, 64u, 1200u + k});
+                check_cross_isa(ShardECFamily::PhiLCH16, 300u, 40u, 256u, c16, 0xC163u);
+            }
+            // Mode-1 Multi-Slice LCH (192+64 @ 192 KiB = 3 slices: ALGO-06 sparse + split-slice e=2)
+            check_cross_isa(ShardECFamily::Regime1GF8LCH, 192u, 64u, 196608u,
+                            {{37u, 65536u, 128u, 995u}}, 0xC15Du);
+            check_cross_isa(ShardECFamily::Regime1GF8LCH, 192u, 64u, 196608u,
+                            {{11u, 0u, 128u, 996u}, {42u, 131072u, 128u, 997u}}, 0xC15Eu);
+            // Mode-2 Multi-Tile LCH (192+64 @ 2 MiB = 2 Mode-2 tiles: ALGO-06 e=1 + split-tile e=2)
+            if constexpr (sizeof(size_t) >= 8u) {
+                const size_t tile2 = 1024u * 1024u;
+                check_cross_isa(ShardECFamily::Regime1GF8LCH, 192u, 64u, 2u * tile2,
+                                {{29u, 0u, 128u, 998u}, {29u, tile2 + 64u, 128u, 999u}}, 0xC15Fu);
+                check_cross_isa(ShardECFamily::Regime1GF8LCH, 192u, 64u, 2u * tile2,
+                                {{14u, 0u, 128u, 1001u}, {88u, tile2 + 64u, 128u, 1002u}}, 0xC160u);
+            }
+        }
+    }
+
+    std::printf("ALL TRACK-5 EC CANDIDATE TESTS PASSED (%llu checks, isa=%u)\n",
+                static_cast<unsigned long long>(g_checks.load()),
+                static_cast<unsigned>(isa));
+    return 0;
+}

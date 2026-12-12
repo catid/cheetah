@@ -586,6 +586,7 @@ CHEETAH_NOINLINE void project_dot_gf16_gfni(const uint8_t* __restrict syn_row,
                                             uint8_t alpha,
                                             bool planar_altmap,
                                             uint16_t* __restrict acc_out) noexcept {
+    const size_t full64 = len & ~size_t{63u};
     if (planar_altmap) {
         if (num_cols == 2u) {
             const uint8_t* __restrict w0 = weight_cols[0];
@@ -596,7 +597,10 @@ CHEETAH_NOINLINE void project_dot_gf16_gfni(const uint8_t* __restrict syn_row,
             __m256i c1_p0 = _mm256_setzero_si256();
             __m256i c1_p1 = _mm256_setzero_si256();
             __m256i c1_p2 = _mm256_setzero_si256();
-            for (size_t i = 0u; i + 64u <= len; i += 64u) {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (size_t i = 0u; i < full64; i += 64u) {
                 const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn_row + i));
                 const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn_row + i + 32u));
                 const __m256i as = _mm256_xor_si256(a0, a1);
@@ -630,7 +634,7 @@ CHEETAH_NOINLINE void project_dot_gf16_gfni(const uint8_t* __restrict syn_row,
             __m256i p0 = _mm256_setzero_si256();
             __m256i p1 = _mm256_setzero_si256();
             __m256i p2 = _mm256_setzero_si256();
-            for (size_t i = 0u; i + 64u <= len; i += 64u) {
+            for (size_t i = 0u; i < full64; i += 64u) {
                 const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn_row + i));
                 const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn_row + i + 32u));
                 const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + i));
@@ -652,12 +656,68 @@ CHEETAH_NOINLINE void project_dot_gf16_gfni(const uint8_t* __restrict syn_row,
     const __m256i shuf = _mm256_setr_epi8(
         0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
         0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    if (num_cols == 2u) {
+        // XFER-06: Single-pass 2-column fused interleaved GF(2^16) projection.
+        // Pin `shuf` so Clang keeps 1-reg vpshufb + vpunpcklqdq/hqdq (4 uops) instead of
+        // expanding to 4 broadcast masks + vpblendd. Peak: 6 acc + 1 shuf + 3 syn + 3 tmp = 13 <= 16 YMMs.
+        __m256i shuf_reg = shuf;
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+x"(shuf_reg));
+#endif
+        const uint8_t* __restrict w0 = weight_cols[0];
+        const uint8_t* __restrict w1 = weight_cols[1];
+        __m256i c0_p0 = _mm256_setzero_si256();
+        __m256i c0_p1 = _mm256_setzero_si256();
+        __m256i c0_p2 = _mm256_setzero_si256();
+        __m256i c1_p0 = _mm256_setzero_si256();
+        __m256i c1_p1 = _mm256_setzero_si256();
+        __m256i c1_p2 = _mm256_setzero_si256();
+        for (size_t i = 0u; i < full64; i += 64u) {
+            const uint8_t* sp = pin_ptr(syn_row + i);
+            const __m256i ta0 = _mm256_shuffle_epi8(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)), shuf_reg);
+            const __m256i ta1 = _mm256_shuffle_epi8(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)), shuf_reg);
+            const __m256i a0 = _mm256_unpacklo_epi64(ta0, ta1);
+            const __m256i a1 = _mm256_unpackhi_epi64(ta0, ta1);
+            const __m256i as = _mm256_xor_si256(a0, a1);
+            {
+                const uint8_t* wp = pin_ptr(w0 + i);
+                const __m256i tb0 = _mm256_shuffle_epi8(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp)), shuf_reg);
+                const __m256i tb1 = _mm256_shuffle_epi8(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + 32u)), shuf_reg);
+                __m256i b0 = _mm256_unpacklo_epi64(tb0, tb1);
+                const __m256i b1 = _mm256_unpackhi_epi64(tb0, tb1);
+                c0_p0 = _mm256_xor_si256(c0_p0, _mm256_gf2p8mul_epi8(a0, b0));
+                c0_p1 = _mm256_xor_si256(c0_p1, _mm256_gf2p8mul_epi8(a1, b1));
+                b0 = _mm256_xor_si256(b0, b1);
+                c0_p2 = _mm256_xor_si256(c0_p2, _mm256_gf2p8mul_epi8(as, b0));
+            }
+            {
+                const uint8_t* wp = pin_ptr(w1 + i);
+                const __m256i tb0 = _mm256_shuffle_epi8(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp)), shuf_reg);
+                const __m256i tb1 = _mm256_shuffle_epi8(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + 32u)), shuf_reg);
+                __m256i b0 = _mm256_unpacklo_epi64(tb0, tb1);
+                const __m256i b1 = _mm256_unpackhi_epi64(tb0, tb1);
+                c1_p0 = _mm256_xor_si256(c1_p0, _mm256_gf2p8mul_epi8(a0, b0));
+                c1_p1 = _mm256_xor_si256(c1_p1, _mm256_gf2p8mul_epi8(a1, b1));
+                b0 = _mm256_xor_si256(b0, b1);
+                c1_p2 = _mm256_xor_si256(c1_p2, _mm256_gf2p8mul_epi8(as, b0));
+            }
+        }
+        acc_out[0] ^= fold_gf16_epilogue(h_xor_u8(c0_p0), h_xor_u8(c0_p1), h_xor_u8(c0_p2), alpha);
+        acc_out[1] ^= fold_gf16_epilogue(h_xor_u8(c1_p0), h_xor_u8(c1_p1), h_xor_u8(c1_p2), alpha);
+        return;
+    }
     for (uint32_t c = 0u; c < num_cols; ++c) {
         const uint8_t* __restrict wc = weight_cols[c];
         __m256i p0 = _mm256_setzero_si256();
         __m256i p1 = _mm256_setzero_si256();
         __m256i p2 = _mm256_setzero_si256();
-        for (size_t i = 0u; i + 64u <= len; i += 64u) {
+        for (size_t i = 0u; i < full64; i += 64u) {
             const __m256i ta0 = _mm256_shuffle_epi8(
                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn_row + i)), shuf);
             const __m256i ta1 = _mm256_shuffle_epi8(
@@ -759,6 +819,64 @@ CHEETAH_NOINLINE uint32_t project_dot_gf32_col_128_gfni(const uint8_t* __restric
            (static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ q_sm)) << 16u);
 }
 
+// XFER-06: Fused 2-column 64B quarter-lane tail for GF(2^32) (reuses syn_row XMMs across
+// both columns; for the 128B full-packet loop, 18 Karatsuba accumulators exceed 16 YMMs so
+// #987 A/B retains the 0-spill 9-acc single-column loop on AVX2+GFNI while AVX-512+GFNI
+// fuses all 18 accumulators in 32 ZMMs for +15.2% gain!).
+static CHEETAH_FORCE_INLINE uint32_t gf32_dot_tail64_eval_gfni(
+    __m128i a0,
+    __m128i a1,
+    __m128i a2,
+    __m128i a3,
+    __m128i s0,
+    __m128i s1,
+    const uint8_t* __restrict wp,
+    uint8_t alpha,
+    uint16_t beta) noexcept {
+    const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp));
+    const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp + 16u));
+    const __m128i b2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp + 32u));
+    const __m128i b3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp + 48u));
+    const uint16_t q_lo = fold_gf16_epilogue(
+        h_xor_u8_128(_mm_gf2p8mul_epi8(a0, b0)),
+        h_xor_u8_128(_mm_gf2p8mul_epi8(a1, b1)),
+        h_xor_u8_128(_mm_gf2p8mul_epi8(_mm_xor_si128(a0, a1), _mm_xor_si128(b0, b1))),
+        alpha);
+    const uint16_t q_hi = fold_gf16_epilogue(
+        h_xor_u8_128(_mm_gf2p8mul_epi8(a2, b2)),
+        h_xor_u8_128(_mm_gf2p8mul_epi8(a3, b3)),
+        h_xor_u8_128(_mm_gf2p8mul_epi8(_mm_xor_si128(a2, a3), _mm_xor_si128(b2, b3))),
+        alpha);
+    const __m128i t0 = _mm_xor_si128(b0, b2);
+    const __m128i t1 = _mm_xor_si128(b1, b3);
+    const uint16_t q_sm = fold_gf16_epilogue(
+        h_xor_u8_128(_mm_gf2p8mul_epi8(s0, t0)),
+        h_xor_u8_128(_mm_gf2p8mul_epi8(s1, t1)),
+        h_xor_u8_128(_mm_gf2p8mul_epi8(_mm_xor_si128(s0, s1), _mm_xor_si128(t0, t1))),
+        alpha);
+    return static_cast<uint32_t>(
+               static_cast<uint16_t>(q_lo ^ s_gf16_mul(beta, q_hi, alpha))) |
+           (static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ q_sm)) << 16u);
+}
+
+CHEETAH_NOINLINE void gf32_dot_tail64_2col_gfni(
+    const uint8_t* __restrict sp,
+    const uint8_t* __restrict w0,
+    const uint8_t* __restrict w1,
+    uint8_t alpha,
+    uint16_t beta,
+    uint32_t& out0,
+    uint32_t& out1) noexcept {
+    const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
+    const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16u));
+    const __m128i a2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32u));
+    const __m128i a3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48u));
+    const __m128i s0 = _mm_xor_si128(a0, a2);
+    const __m128i s1 = _mm_xor_si128(a1, a3);
+    out0 ^= gf32_dot_tail64_eval_gfni(a0, a1, a2, a3, s0, s1, w0, alpha, beta);
+    out1 ^= gf32_dot_tail64_eval_gfni(a0, a1, a2, a3, s0, s1, w1, alpha, beta);
+}
+
 CHEETAH_NOINLINE void project_dot_gf32_gfni(const uint8_t* __restrict syn_row,
                                             const uint8_t* const* __restrict weight_cols,
                                             uint32_t num_cols,
@@ -767,6 +885,23 @@ CHEETAH_NOINLINE void project_dot_gf32_gfni(const uint8_t* __restrict syn_row,
                                             uint16_t beta,
                                             uint32_t* __restrict acc_out) noexcept {
     const size_t full_len = len & ~size_t{127u};
+    if (num_cols == 2u) {
+        const uint8_t* __restrict w0 = weight_cols[0];
+        const uint8_t* __restrict w1 = weight_cols[1];
+        uint32_t r0 = 0u;
+        uint32_t r1 = 0u;
+        if (full_len > 0u) {
+            r0 ^= project_dot_gf32_col_128_gfni(syn_row, w0, full_len, alpha, beta);
+            r1 ^= project_dot_gf32_col_128_gfni(syn_row, w1, full_len, alpha, beta);
+        }
+        if (full_len + 64u <= len) {
+            gf32_dot_tail64_2col_gfni(syn_row + full_len, w0 + full_len, w1 + full_len,
+                                      alpha, beta, r0, r1);
+        }
+        acc_out[0] ^= r0;
+        acc_out[1] ^= r1;
+        return;
+    }
     for (uint32_t c = 0u; c < num_cols; ++c) {
         const uint8_t* __restrict wc = weight_cols[c];
         uint32_t res = 0u;

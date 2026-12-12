@@ -79,9 +79,12 @@ inline uint32_t next_pow2_u32(uint32_t v) noexcept {
     return p;
 }
 
-const HardwareTopology& cached_topology() {
-    // Immortal singleton: avoids static-teardown UAF if a global destructor invokes Cheetah.
-    static const HardwareTopology* const topo = new HardwareTopology(discover_topology());
+const HardwareTopology& cached_online_topology() {
+    // Immortal singleton of UNFILTERED online hardware topology (BUG-04):
+    // avoids static-teardown UAF AND ensures an initially affinity-restricted caller
+    // never permanently locks later wider-affinity callers to fewer threads.
+    static const HardwareTopology* const topo =
+        new HardwareTopology(discover_online_topology());
     return *topo;
 }
 
@@ -288,7 +291,7 @@ inline CheetahResult validate_options(const CheetahOptions* opts, CheetahOptions
         return CHEETAH_INVALID_ARGUMENT;
     }
     if (raw_isa < static_cast<IsaInt>(CHEETAH_ISA_AUTO) ||
-        raw_isa > static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI)) {
+        raw_isa > static_cast<IsaInt>(CHEETAH_ISA_AVX512)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
     out.struct_size = opts->struct_size;
@@ -454,6 +457,11 @@ CheetahResult build_plan_internal(uint32_t K,
 
     // Resolve and validate requested CPU ISA before constructing anything.
     const CheetahCpuIsa eff_isa = cheetah_internal::resolve_isa(opts.cpu_isa);
+#if !defined(CHEETAH_HAS_AVX512_PORTABLE)
+    if (eff_isa == CHEETAH_ISA_AVX512) {
+        return CHEETAH_PLATFORM_UNSUPPORTED;
+    }
+#endif
     if (!cheetah_internal::isa_is_available(eff_isa)) {
         return CHEETAH_PLATFORM_UNSUPPORTED;
     }
@@ -484,7 +492,7 @@ CheetahResult build_plan_internal(uint32_t K,
         return CHEETAH_SUCCESS;
     }
 
-    const HardwareTopology topo = filter_topology_by_affinity(cached_topology());
+    const HardwareTopology topo = filter_topology_by_affinity(cached_online_topology());
     const uint32_t hw_cpus = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_logical_cpus));
     const uint32_t cores_per_ccd =
         topo.ccds.empty()
@@ -716,6 +724,9 @@ CheetahResult build_plan_internal(uint32_t K,
 #endif
         {
             plan->codec = cheetah_core::portable::make_portable_codec(sc, eff_isa);
+        }
+        if (!plan->codec) {
+            return CHEETAH_PLATFORM_UNSUPPORTED;
         }
 
         plan->resolved_engine = family_to_engine(sc.family);
@@ -967,7 +978,7 @@ CheetahResult validate_encode_disjoint(const CheetahPlan* plan,
         if (workspace_bytes < static_cast<size_t>(R) * sizeof(uintptr_t)) {
             return CHEETAH_INTERNAL_ERROR;
         }
-        w = reinterpret_cast<uintptr_t*>(workspace);
+        w = cheetah_core::start_lifetime_array<uintptr_t>(workspace, static_cast<size_t>(R));
     }
     for (uint32_t r = 0u; r < R; ++r) {
         w[r] = reinterpret_cast<uintptr_t>(recovery_data[r]);
@@ -1185,7 +1196,7 @@ CheetahResult validate_decode_disjoint(const CheetahPlan* plan,
         if (workspace_bytes < static_cast<size_t>(W) * sizeof(uintptr_t)) {
             return CHEETAH_INTERNAL_ERROR;
         }
-        w = reinterpret_cast<uintptr_t*>(workspace);
+        w = cheetah_core::start_lifetime_array<uintptr_t>(workspace, static_cast<size_t>(W));
     }
 
     // Pass 2: all destinations are proven disjoint from `workspace`; safe to collect & sort.

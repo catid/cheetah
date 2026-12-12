@@ -2,11 +2,14 @@
 
 #include "cheetah.hpp"
 
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <vector>
 
 int main() {
+    try {
     const uint32_t K = 1024;          // Original data shards
     const uint32_t R = 256;           // Recovery parity shards (N = 1280)
     const size_t shard_bytes = 4096;  // Multiple of 64 bytes
@@ -66,12 +69,17 @@ int main() {
     for (uint32_t i = 0; i < 200; ++i) {
         const uint32_t idx = i * 5u;
         if (std::memcmp(orig_ptrs[idx], out_ptrs[idx], shard_bytes) != 0) {
-            std::fprintf(stderr, "Verification mismatch at shard %u!\n", idx);
+            std::fprintf(stderr, "Verification mismatch at shard %" PRIu32 "!\n", idx);
             return 1;
         }
     }
 
-    std::printf("cpp_example: (%u+%u) x %zu B via %s (%s) — 200 lost data + 56 lost parity verified!\n",
+    std::printf("cpp_example: (%" PRIu32 "+%" PRIu32 ") x %zu B via %s (%s) — 200 lost data shards recovered & verified "
+                "(with 56 additional parity shards erased)!\n",
                 K, R, shard_bytes, cheetah::engine_name(codec.engine()), codec.engine_detail());
     return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "cpp_example failed: %s\n", ex.what());
+        return 1;
+    }
 }

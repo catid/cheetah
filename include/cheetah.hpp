@@ -48,18 +48,19 @@ namespace detail {
 template <typename P>
 concept ByteOrVoidPointer =
     std::is_pointer_v<P> &&
-    (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<P>>, void> ||
-     std::is_same_v<std::remove_cv_t<std::remove_pointer_t<P>>, uint8_t> ||
-     std::is_same_v<std::remove_cv_t<std::remove_pointer_t<P>>, char> ||
-     std::is_same_v<std::remove_cv_t<std::remove_pointer_t<P>>, unsigned char> ||
-     std::is_same_v<std::remove_cv_t<std::remove_pointer_t<P>>, std::byte>);
+    !std::is_volatile_v<std::remove_pointer_t<P>> &&
+    (std::is_same_v<std::remove_const_t<std::remove_pointer_t<P>>, void> ||
+     std::is_same_v<std::remove_const_t<std::remove_pointer_t<P>>, uint8_t> ||
+     std::is_same_v<std::remove_const_t<std::remove_pointer_t<P>>, char> ||
+     std::is_same_v<std::remove_const_t<std::remove_pointer_t<P>>, unsigned char> ||
+     std::is_same_v<std::remove_const_t<std::remove_pointer_t<P>>, std::byte>);
 
 template <typename R>
 using RangeElemPtr = std::remove_cvref_t<decltype(*std::data(std::declval<const R&>()))>;
 
 template <typename R>
 concept ContiguousPointerRange = requires(const R& r) {
-    { std::data(r) };
+    { std::data(r) } -> std::convertible_to<const RangeElemPtr<R>*>;
     { std::size(r) } -> std::convertible_to<size_t>;
 } && ByteOrVoidPointer<RangeElemPtr<R>>;
 
@@ -137,11 +138,34 @@ inline bool extract_range_view(const R& r,
     return true;
 }
 
+inline bool cpp_aligned64(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & uintptr_t{63u}) == 0u;
+}
+
 inline bool cpp_spans_overlap(const void* a, size_t an, const void* b, size_t bn) noexcept {
     if (an == 0u || bn == 0u) return false;
     const uintptr_t ab = reinterpret_cast<uintptr_t>(a);
     const uintptr_t bb = reinterpret_cast<uintptr_t>(b);
-    return ab < bb + bn && bb < ab + an;
+    return (ab < bb) ? ((bb - ab) < an) : ((ab - bb) < bn);
+}
+
+struct RawSpan {
+    const void* ptr = nullptr;
+    size_t bytes = 0u;
+};
+
+inline bool span_overlaps_any(const void* p,
+                              size_t n,
+                              const RawSpan* spans,
+                              size_t span_count) noexcept {
+    if (p == nullptr || n == 0u || !cpp_span_valid(p, n)) return false;
+    for (size_t i = 0u; i < span_count; ++i) {
+        if (spans[i].ptr != nullptr && spans[i].bytes > 0u &&
+            cpp_spans_overlap(p, n, spans[i].ptr, spans[i].bytes)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Check whether a valid `out_report` or `out_report->error_indices` overlaps a caller
@@ -182,6 +206,23 @@ using Result = CheetahResult;
 using Engine = CheetahEngine;
 using CpuIsa = CheetahCpuIsa;
 using ErrorReport = CheetahErrorReport;
+
+static_assert(sizeof(Result) == 4u && sizeof(Engine) == 4u && sizeof(CpuIsa) == 4u,
+              "cheetah C++ ABI enum aliases must match 32-bit cheetah.h ABI");
+static_assert(static_cast<uint32_t>(CHEETAH_ISA_AUTO) == 0u &&
+              static_cast<uint32_t>(CHEETAH_ISA_SCALAR) == 1u &&
+              static_cast<uint32_t>(CHEETAH_ISA_SSSE3) == 2u &&
+              static_cast<uint32_t>(CHEETAH_ISA_AVX2) == 3u &&
+              static_cast<uint32_t>(CHEETAH_ISA_AVX2_GFNI) == 4u &&
+              static_cast<uint32_t>(CHEETAH_ISA_NEON) == 5u &&
+              static_cast<uint32_t>(CHEETAH_ISA_AVX512_GFNI) == 6u &&
+              static_cast<uint32_t>(CHEETAH_ISA_AVX512) == 7u,
+              "cheetah::CpuIsa values must match cheetah.h including CHEETAH_ISA_AVX512 = 7");
+static_assert(static_cast<uint32_t>(CHEETAH_ENGINE_AUTO) == 0u &&
+              static_cast<uint32_t>(CHEETAH_ENGINE_DIRECT) == 1u &&
+              static_cast<uint32_t>(CHEETAH_ENGINE_GF256_LCH) == 2u &&
+              static_cast<uint32_t>(CHEETAH_ENGINE_TOWER_LCH) == 3u,
+              "cheetah::Engine values must match cheetah.h");
 
 // Helper creating a properly sized CheetahErrorReport for locate() / correct().
 [[nodiscard]] inline ErrorReport make_error_report(uint32_t* error_indices = nullptr,
@@ -359,6 +400,12 @@ using Workspace = AlignedBuffer;
 
 // ============================================================================
 // RAII Reusable Reed-Solomon Codec (Zero Hot-Path Heap Allocations)
+//
+// Thread-safety & workspace ownership:
+//   - A const Codec instance may be shared concurrently across threads.
+//   - Every concurrent call MUST supply its own exclusive Workspace, ErrorReport,
+//     and disjoint writable shard buffers; all readable inputs must remain
+//     byte-stable for the full duration of the call.
 // ============================================================================
 
 class Codec {
@@ -628,6 +675,31 @@ public:
             orig_sz != K || rec_sz != R) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+        detail::RawSpan staged_spans[2]{};
+        size_t n_staged = 0u;
+        if constexpr (!detail::kIsDirectConstVoidRange<OrigRange>) {
+            staged_spans[n_staged++] = {orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>)};
+        }
+        if constexpr (!detail::kIsDirectMutVoidRange<RecRange>) {
+            if (R > 0u) {
+                staged_spans[n_staged++] = {rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>)};
+            }
+        }
+        if (n_staged > 0u && R > 0u && is_valid_buffer_size_cpp(buffer_bytes)) {
+            bool arr_overlap = detail::span_overlaps_any(
+                workspace.data(), workspace.size(), staged_spans, n_staged);
+            if (!arr_overlap) {
+                for (size_t r = 0u; r < R; ++r) {
+                    if (detail::span_overlaps_any(rec_raw[r], buffer_bytes, staged_spans, n_staged)) {
+                        arr_overlap = true;
+                        break;
+                    }
+                }
+            }
+            if (arr_overlap) {
+                return resolve_encode_staged_overlap(buffer_bytes, orig_raw, K, rec_raw, R, workspace);
+            }
+        }
         const size_t need_const = detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K;
         const size_t need_mut = detail::kIsDirectMutVoidRange<RecRange> ? 0u : R;
         if ((need_const > 0u || need_mut > 0u) &&
@@ -693,6 +765,38 @@ public:
         }
         const bool need_out_orig = (s_D > 0u) && (s_D <= R) && (s_D + s_P <= R);
         const bool stage_out_orig = need_out_orig && !detail::kIsDirectMutVoidRange<OutRange>;
+        detail::RawSpan staged_spans[3]{};
+        size_t n_staged = 0u;
+        if constexpr (!detail::kIsDirectConstVoidRange<OrigRange>) {
+            staged_spans[n_staged++] = {orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>)};
+        }
+        if constexpr (!detail::kIsDirectConstVoidRange<RecRange>) {
+            if (R > 0u) {
+                staged_spans[n_staged++] = {rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>)};
+            }
+        }
+        if (stage_out_orig) {
+            staged_spans[n_staged++] = {out_raw, K * sizeof(detail::RangeElemPtr<OutRange>)};
+        }
+        if (n_staged > 0u && R > 0u && (s_D <= R && s_D + s_P <= R) &&
+            is_valid_buffer_size_cpp(buffer_bytes)) {
+            bool arr_overlap = detail::span_overlaps_any(
+                workspace.data(), workspace.size(), staged_spans, n_staged);
+            if (!arr_overlap && need_out_orig) {
+                for (size_t i = 0u; i < K; ++i) {
+                    if (orig_raw[i] == nullptr &&
+                        detail::span_overlaps_any(out_raw[i], buffer_bytes, staged_spans, n_staged)) {
+                        arr_overlap = true;
+                        break;
+                    }
+                }
+            }
+            if (arr_overlap) {
+                return resolve_decode_staged_overlap(
+                    buffer_bytes, orig_raw, K, rec_raw, R,
+                    out_raw, need_out_orig, static_cast<void* const*>(nullptr), false, workspace);
+            }
+        }
         const size_t need_const =
             (detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K) +
             (detail::kIsDirectConstVoidRange<RecRange> ? 0u : R);
@@ -782,6 +886,50 @@ public:
         const bool stage_out_orig = need_out_orig && !detail::kIsDirectMutVoidRange<OutOrigRange>;
         const bool stage_out_rec = need_out_rec && !detail::kIsDirectMutVoidRange<OutRecRange>;
 
+        detail::RawSpan staged_spans[4]{};
+        size_t n_staged = 0u;
+        if constexpr (!detail::kIsDirectConstVoidRange<OrigRange>) {
+            staged_spans[n_staged++] = {orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>)};
+        }
+        if constexpr (!detail::kIsDirectConstVoidRange<RecRange>) {
+            if (R > 0u) {
+                staged_spans[n_staged++] = {rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>)};
+            }
+        }
+        if (stage_out_orig) {
+            staged_spans[n_staged++] = {out_orig_raw, K * sizeof(detail::RangeElemPtr<OutOrigRange>)};
+        }
+        if (stage_out_rec) {
+            staged_spans[n_staged++] = {out_rec_raw, R * sizeof(detail::RangeElemPtr<OutRecRange>)};
+        }
+        if (n_staged > 0u && R > 0u && eras_ok && is_valid_buffer_size_cpp(buffer_bytes)) {
+            bool arr_overlap = detail::span_overlaps_any(
+                workspace.data(), workspace.size(), staged_spans, n_staged);
+            if (!arr_overlap && need_out_orig) {
+                for (size_t i = 0u; i < K; ++i) {
+                    if (orig_raw[i] == nullptr &&
+                        detail::span_overlaps_any(out_orig_raw[i], buffer_bytes, staged_spans, n_staged)) {
+                        arr_overlap = true;
+                        break;
+                    }
+                }
+            }
+            if (!arr_overlap && need_out_rec) {
+                for (size_t r = 0u; r < R; ++r) {
+                    if (rec_raw[r] == nullptr &&
+                        detail::span_overlaps_any(out_rec_raw[r], buffer_bytes, staged_spans, n_staged)) {
+                        arr_overlap = true;
+                        break;
+                    }
+                }
+            }
+            if (arr_overlap) {
+                return resolve_decode_staged_overlap(
+                    buffer_bytes, orig_raw, K, rec_raw, R,
+                    out_orig_raw, need_out_orig, out_rec_raw, need_out_rec, workspace);
+            }
+        }
+
         const size_t need_const =
             (detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K) +
             (detail::kIsDirectConstVoidRange<RecRange> ? 0u : R);
@@ -864,6 +1012,20 @@ public:
             orig_sz != K || rec_sz != R) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+        detail::RawSpan staged_spans[2]{};
+        size_t n_staged = 0u;
+        if constexpr (!detail::kIsDirectConstVoidRange<OrigRange>) {
+            staged_spans[n_staged++] = {orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>)};
+        }
+        if constexpr (!detail::kIsDirectConstVoidRange<RecRange>) {
+            if (R > 0u) {
+                staged_spans[n_staged++] = {rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>)};
+            }
+        }
+        if (n_staged > 0u && R > 0u && is_valid_buffer_size_cpp(buffer_bytes) &&
+            detail::span_overlaps_any(workspace.data(), workspace.size(), staged_spans, n_staged)) {
+            return resolve_verify_staged_overlap(buffer_bytes, orig_raw, K, rec_raw, R, workspace);
+        }
         const size_t need_const =
             (detail::kIsDirectConstVoidRange<OrigRange> ? 0u : K) +
             (detail::kIsDirectConstVoidRange<RecRange> ? 0u : R);
@@ -925,9 +1087,34 @@ public:
                      out_report, rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>)));
             if (staged_overlap) {
                 size_t dummy_sd = 0u, dummy_sp = 0u;
+                bool dummy_complete = false;
                 return resolve_report_array_overlap(
                     out_report, buffer_bytes, orig_raw, K, rec_raw, R,
-                    /*is_dest_only=*/false, dummy_sd, dummy_sp);
+                    /*is_dest_only=*/false, dummy_sd, dummy_sp, dummy_complete);
+            }
+        }
+        {
+            detail::RawSpan staged_spans[2]{};
+            size_t n_staged = 0u;
+            if constexpr (!detail::kIsDirectConstVoidRange<OrigRange>) {
+                staged_spans[n_staged++] = {orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>)};
+            }
+            if constexpr (!detail::kIsDirectConstVoidRange<RecRange>) {
+                if (R > 0u) {
+                    staged_spans[n_staged++] = {rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>)};
+                }
+            }
+            if (n_staged > 0u && is_valid_buffer_size_cpp(buffer_bytes) &&
+                detail::span_overlaps_any(workspace.data(), workspace.size(), staged_spans, n_staged)) {
+                Result st = CHEETAH_SUCCESS;
+                if (resolve_correct_staged_overlap(
+                        buffer_bytes, orig_raw, K, rec_raw, R,
+                        static_cast<void* const*>(nullptr), 0u,
+                        static_cast<void* const*>(nullptr), 0u,
+                        /*locate_only=*/true, /*correct_all=*/false,
+                        out_report, workspace, st)) {
+                    return st;
+                }
             }
         }
         const size_t need_const =
@@ -1023,28 +1210,77 @@ public:
             }
             if (in_overlap || dest_overlap) {
                 size_t dummy_sd = 0u, dummy_sp = 0u;
+                bool dummy_complete = false;
                 return resolve_report_array_overlap(
                     out_report, buffer_bytes, orig_raw, K, rec_raw, R,
-                    /*is_dest_only=*/!in_overlap, dummy_sd, dummy_sp);
+                    /*is_dest_only=*/!in_overlap, dummy_sd, dummy_sp, dummy_complete);
             }
         }
 
         size_t s_D = 0u;
         size_t s_P = 0u;
-        if (out_orig_sz == K) {
-            for (size_t i = 0u; i < K; ++i) {
-                if (orig_raw[i] == nullptr) ++s_D;
-            }
-            if (s_D > 0u && s_D <= R) {
-                for (size_t r = 0u; r < R; ++r) {
-                    if (rec_raw[r] == nullptr) ++s_P;
-                }
+        for (size_t i = 0u; i < K; ++i) {
+            if (orig_raw[i] == nullptr) ++s_D;
+        }
+        if (s_D <= R) {
+            for (size_t r = 0u; r < R; ++r) {
+                if (rec_raw[r] == nullptr) ++s_P;
             }
         }
-        const bool has_erased_d = (out_orig_sz == K) && (s_D > 0u) && (s_D <= R) && (s_D + s_P <= R);
+        const bool eras_within_cap = (s_D <= R) && (s_D + s_P <= R);
+        const bool has_erased_d = (out_orig_sz == K) && (s_D > 0u) && eras_within_cap;
         bool stage_out_orig = false;
         if constexpr (!kOutOrigIsNull) {
             stage_out_orig = has_erased_d && !detail::kIsDirectMutVoidRange<OutOrigRange>;
+        }
+        {
+            detail::RawSpan staged_spans[3]{};
+            size_t n_staged = 0u;
+            if constexpr (!detail::kIsDirectMutVoidRange<OrigRange>) {
+                staged_spans[n_staged++] = {orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>)};
+            }
+            if constexpr (!detail::kIsDirectConstVoidRange<RecRange>) {
+                if (R > 0u) {
+                    staged_spans[n_staged++] = {rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>)};
+                }
+            }
+            if constexpr (!kOutOrigIsNull) {
+                if (stage_out_orig) {
+                    staged_spans[n_staged++] = {out_orig_raw, K * sizeof(OutOrigPtrT)};
+                }
+            }
+            if (n_staged > 0u) {
+                bool arr_overlap = detail::span_overlaps_any(
+                    workspace.data(), workspace.size(), staged_spans, n_staged);
+                if (!arr_overlap && R > 0u && eras_within_cap) {
+                    for (size_t i = 0u; i < K; ++i) {
+                        if (orig_raw[i] != nullptr) {
+                            if (detail::span_overlaps_any(orig_raw[i], buffer_bytes, staged_spans, n_staged)) {
+                                arr_overlap = true;
+                                break;
+                            }
+                        } else if (has_erased_d) {
+                            if constexpr (!kOutOrigIsNull) {
+                                if (detail::span_overlaps_any(out_orig_raw[i], buffer_bytes, staged_spans, n_staged)) {
+                                    arr_overlap = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (arr_overlap) {
+                    Result st = CHEETAH_SUCCESS;
+                    if (resolve_correct_staged_overlap(
+                            buffer_bytes, orig_raw, K, rec_raw, R,
+                            out_orig_raw, out_orig_sz,
+                            static_cast<void* const*>(nullptr), 0u,
+                            /*locate_only=*/false, /*correct_all=*/false,
+                            out_report, workspace, st)) {
+                        return st;
+                    }
+                }
+            }
         }
         const size_t need_const = detail::kIsDirectConstVoidRange<RecRange> ? 0u : R;
         const size_t need_mut =
@@ -1189,16 +1425,19 @@ public:
             }
             if (in_overlap || orig_dest_overlap || rec_dest_overlap) {
                 size_t ov_sd = 0u, ov_sp = 0u;
+                bool counts_complete = false;
                 const Result st = resolve_report_array_overlap(
                     out_report, buffer_bytes, orig_raw, K, rec_raw, R,
-                    /*is_dest_only=*/!in_overlap, ov_sd, ov_sp);
+                    /*is_dest_only=*/!in_overlap, ov_sd, ov_sp, counts_complete);
                 if (st != CHEETAH_INVALID_ARGUMENT) {
                     return st;
                 }
-                // Match C Step-6 order (shard_ec.cpp): when s <= R and s_D > 0, erased original
-                // destination alignment runs before checking the parity destination table overlap.
+                // Match C Step-6 order (shard_ec.cpp): ONLY when both survivor loops completed
+                // cleanly (so `ov_sd + ov_sp` is exact, preserving cheetah.h:511-521 unread
+                // destination guarantee) and s <= R with s_D > 0, erased original destination
+                // alignment runs before checking the parity destination table overlap.
                 if constexpr (!kOutOrigIsNull) {
-                    if (!in_overlap && !orig_dest_overlap && rec_dest_overlap &&
+                    if (counts_complete && !in_overlap && !orig_dest_overlap && rec_dest_overlap &&
                         ov_sd > 0u && ov_sd + ov_sp <= R && out_orig_sz == K) {
                         for (size_t i = 0u; i < K; ++i) {
                             if (orig_raw[i] == nullptr) {
@@ -1223,14 +1462,12 @@ public:
         size_t s_P = 0u;
         const bool may_need_out_orig = !locate_only && (out_orig_sz == K);
         const bool may_need_out_rec = !locate_only && correct_all && (out_rec_sz == R);
-        if (may_need_out_orig || may_need_out_rec) {
-            for (size_t i = 0u; i < K; ++i) {
-                if (orig_raw[i] == nullptr) ++s_D;
-            }
-            if (s_D <= R) {
-                for (size_t r = 0u; r < R; ++r) {
-                    if (rec_raw[r] == nullptr) ++s_P;
-                }
+        for (size_t i = 0u; i < K; ++i) {
+            if (orig_raw[i] == nullptr) ++s_D;
+        }
+        if (s_D <= R) {
+            for (size_t r = 0u; r < R; ++r) {
+                if (rec_raw[r] == nullptr) ++s_P;
             }
         }
         const bool eras_within_cap = (s_D <= R) && (s_D + s_P <= R);
@@ -1244,6 +1481,77 @@ public:
         }
         if constexpr (!kOutRecIsNull) {
             stage_out_rec = has_erased_p && !detail::kIsDirectMutVoidRange<OutRecRange>;
+        }
+        {
+            detail::RawSpan staged_spans[4]{};
+            size_t n_staged = 0u;
+            if constexpr (!detail::kIsDirectMutVoidRange<OrigRange>) {
+                staged_spans[n_staged++] = {orig_raw, K * sizeof(detail::RangeElemPtr<OrigRange>)};
+            }
+            if constexpr (!detail::kIsDirectMutVoidRange<RecRange>) {
+                if (R > 0u) {
+                    staged_spans[n_staged++] = {rec_raw, R * sizeof(detail::RangeElemPtr<RecRange>)};
+                }
+            }
+            if constexpr (!kOutOrigIsNull) {
+                if (stage_out_orig) {
+                    staged_spans[n_staged++] = {out_orig_raw, K * sizeof(OutOrigPtrT)};
+                }
+            }
+            if constexpr (!kOutRecIsNull) {
+                if (stage_out_rec) {
+                    staged_spans[n_staged++] = {out_rec_raw, R * sizeof(OutRecPtrT)};
+                }
+            }
+            if (n_staged > 0u) {
+                bool arr_overlap = detail::span_overlaps_any(
+                    workspace.data(), workspace.size(), staged_spans, n_staged);
+                if (!arr_overlap && !locate_only && R > 0u && eras_within_cap) {
+                    for (size_t i = 0u; i < K; ++i) {
+                        if (orig_raw[i] != nullptr) {
+                            if (detail::span_overlaps_any(orig_raw[i], buffer_bytes, staged_spans, n_staged)) {
+                                arr_overlap = true;
+                                break;
+                            }
+                        } else if (has_erased_d) {
+                            if constexpr (!kOutOrigIsNull) {
+                                if (detail::span_overlaps_any(out_orig_raw[i], buffer_bytes, staged_spans, n_staged)) {
+                                    arr_overlap = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!arr_overlap && correct_all) {
+                        for (size_t r = 0u; r < R; ++r) {
+                            if (rec_raw[r] != nullptr) {
+                                if (detail::span_overlaps_any(rec_raw[r], buffer_bytes, staged_spans, n_staged)) {
+                                    arr_overlap = true;
+                                    break;
+                                }
+                            } else if (has_erased_p) {
+                                if constexpr (!kOutRecIsNull) {
+                                    if (detail::span_overlaps_any(out_rec_raw[r], buffer_bytes, staged_spans, n_staged)) {
+                                        arr_overlap = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (arr_overlap) {
+                    Result st = CHEETAH_SUCCESS;
+                    if (resolve_correct_staged_overlap(
+                            buffer_bytes, orig_raw, K, rec_raw, R,
+                            out_orig_raw, out_orig_sz,
+                            out_rec_raw, out_rec_sz,
+                            locate_only, correct_all,
+                            out_report, workspace, st)) {
+                        return st;
+                    }
+                }
+            }
         }
         const size_t need_mut =
             (detail::kIsDirectMutVoidRange<OrigRange> ? 0u : K) +
@@ -1315,6 +1623,273 @@ public:
     }
 
 private:
+    // Cold-path exact status resolvers when a staged typed caller pointer array overlaps
+    // `workspace` or writable shard storage (matches C API validation precedence with 0 allocs).
+    template <typename OrigPtrT, typename RecPtrT>
+    Result resolve_encode_staged_overlap(size_t buffer_bytes,
+                                         const OrigPtrT* orig_raw,
+                                         size_t K,
+                                         const RecPtrT* rec_raw,
+                                         size_t R,
+                                         const Workspace& workspace) const noexcept {
+        const size_t req_ws = workspace_bytes(buffer_bytes);
+        if (req_ws == 0u) return CHEETAH_INVALID_SIZE;
+        for (size_t i = 0u; i < K; ++i) {
+            if (orig_raw[i] == nullptr) return CHEETAH_INVALID_ARGUMENT;
+            if (!detail::cpp_aligned64(orig_raw[i])) return CHEETAH_BAD_ALIGNMENT;
+            if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        }
+        for (size_t r = 0u; r < R; ++r) {
+            if (rec_raw[r] == nullptr) return CHEETAH_INVALID_ARGUMENT;
+            if (!detail::cpp_aligned64(rec_raw[r])) return CHEETAH_BAD_ALIGNMENT;
+            if (!detail::cpp_span_valid(rec_raw[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (workspace.data() == nullptr) return CHEETAH_INVALID_ARGUMENT;
+        if (!detail::cpp_aligned64(workspace.data())) return CHEETAH_BAD_ALIGNMENT;
+        if (!detail::cpp_span_valid(workspace.data(), workspace.size())) return CHEETAH_INVALID_ARGUMENT;
+        if (workspace.size() < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    template <typename OrigPtrT, typename RecPtrT, typename OutOrigPtrT, typename OutRecPtrT>
+    Result resolve_decode_staged_overlap(size_t buffer_bytes,
+                                         const OrigPtrT* orig_raw,
+                                         size_t K,
+                                         const RecPtrT* rec_raw,
+                                         size_t R,
+                                         const OutOrigPtrT* out_orig_raw,
+                                         bool need_out_orig,
+                                         const OutRecPtrT* out_rec_raw,
+                                         bool need_out_rec,
+                                         const Workspace& workspace) const noexcept {
+        for (size_t i = 0u; i < K; ++i) {
+            if (orig_raw[i] != nullptr) {
+                if (!detail::cpp_aligned64(orig_raw[i])) return CHEETAH_BAD_ALIGNMENT;
+                if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+        for (size_t r = 0u; r < R; ++r) {
+            if (rec_raw[r] != nullptr) {
+                if (!detail::cpp_aligned64(rec_raw[r])) return CHEETAH_BAD_ALIGNMENT;
+                if (!detail::cpp_span_valid(rec_raw[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+        if (need_out_orig) {
+            if (out_orig_raw == nullptr) return CHEETAH_INVALID_ARGUMENT;
+            for (size_t i = 0u; i < K; ++i) {
+                if (orig_raw[i] == nullptr) {
+                    if (out_orig_raw[i] == nullptr) return CHEETAH_INVALID_ARGUMENT;
+                    if (!detail::cpp_aligned64(out_orig_raw[i])) return CHEETAH_BAD_ALIGNMENT;
+                    if (!detail::cpp_span_valid(out_orig_raw[i], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+        }
+        if (need_out_rec) {
+            if (out_rec_raw == nullptr) return CHEETAH_INVALID_ARGUMENT;
+            for (size_t r = 0u; r < R; ++r) {
+                if (rec_raw[r] == nullptr) {
+                    if (out_rec_raw[r] == nullptr) return CHEETAH_INVALID_ARGUMENT;
+                    if (!detail::cpp_aligned64(out_rec_raw[r])) return CHEETAH_BAD_ALIGNMENT;
+                    if (!detail::cpp_span_valid(out_rec_raw[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+        }
+        const size_t req_ws = workspace_bytes(buffer_bytes);
+        if (req_ws == 0u) return CHEETAH_INVALID_SIZE;
+        if (workspace.data() == nullptr) return CHEETAH_INVALID_ARGUMENT;
+        if (!detail::cpp_aligned64(workspace.data())) return CHEETAH_BAD_ALIGNMENT;
+        if (!detail::cpp_span_valid(workspace.data(), workspace.size())) return CHEETAH_INVALID_ARGUMENT;
+        if (workspace.size() < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    template <typename OrigPtrT, typename RecPtrT>
+    Result resolve_verify_staged_overlap(size_t buffer_bytes,
+                                         const OrigPtrT* orig_raw,
+                                         size_t K,
+                                         const RecPtrT* rec_raw,
+                                         size_t R,
+                                         const Workspace& workspace) const noexcept {
+        for (size_t i = 0u; i < K; ++i) {
+            if (orig_raw[i] == nullptr) return CHEETAH_INVALID_ARGUMENT;
+            if (!detail::cpp_aligned64(orig_raw[i])) return CHEETAH_BAD_ALIGNMENT;
+            if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        }
+        for (size_t r = 0u; r < R; ++r) {
+            if (rec_raw[r] == nullptr) return CHEETAH_INVALID_ARGUMENT;
+            if (!detail::cpp_aligned64(rec_raw[r])) return CHEETAH_BAD_ALIGNMENT;
+            if (!detail::cpp_span_valid(rec_raw[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        }
+        const size_t req_ws = verify_workspace_bytes(buffer_bytes);
+        if (!detail::cpp_aligned64(workspace.data())) return CHEETAH_BAD_ALIGNMENT;
+        if (!detail::cpp_span_valid(workspace.data(), workspace.size())) return CHEETAH_INVALID_ARGUMENT;
+        if (workspace.size() < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    template <typename OrigPtrT, typename RecPtrT, typename OutOrigPtrT, typename OutRecPtrT>
+    bool resolve_correct_staged_overlap(size_t buffer_bytes,
+                                        const OrigPtrT* orig_raw,
+                                        size_t K,
+                                        const RecPtrT* rec_raw,
+                                        size_t R,
+                                        const OutOrigPtrT* out_orig_raw,
+                                        size_t out_orig_sz,
+                                        const OutRecPtrT* out_rec_raw,
+                                        size_t out_rec_sz,
+                                        bool locate_only,
+                                        bool correct_all,
+                                        const ErrorReport* out_report,
+                                        const Workspace& workspace,
+                                        Result& out_status) const noexcept {
+        // Step 4: report validation
+        if (out_report != nullptr) {
+            if (!detail::cpp_span_valid(out_report, sizeof(ErrorReport)) ||
+                out_report->struct_size != static_cast<uint32_t>(sizeof(ErrorReport))) {
+                out_status = CHEETAH_INVALID_ARGUMENT;
+                return true;
+            }
+            if (out_report->max_locations > 0u) {
+                if (out_report->error_indices == nullptr) {
+                    out_status = CHEETAH_INVALID_ARGUMENT;
+                    return true;
+                }
+                const size_t max_loc = static_cast<size_t>(out_report->max_locations);
+                if (max_loc > std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
+                    out_status = CHEETAH_INVALID_ARGUMENT;
+                    return true;
+                }
+                const size_t idx_bytes = max_loc * sizeof(uint32_t);
+                if (!detail::cpp_span_valid(out_report->error_indices, idx_bytes) ||
+                    detail::cpp_spans_overlap(out_report, sizeof(ErrorReport),
+                                              out_report->error_indices, idx_bytes)) {
+                    out_status = CHEETAH_INVALID_ARGUMENT;
+                    return true;
+                }
+            }
+        }
+        // Step 5: R == 0 path (shard_ec.cpp:7769-7803)
+        if (R == 0u) {
+            for (size_t i = 0u; i < K; ++i) {
+                if (orig_raw[i] != nullptr) {
+                    if (!detail::cpp_aligned64(orig_raw[i])) {
+                        out_status = CHEETAH_BAD_ALIGNMENT;
+                        return true;
+                    }
+                    if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) {
+                        out_status = CHEETAH_INVALID_ARGUMENT;
+                        return true;
+                    }
+                }
+            }
+            if (workspace.data() != nullptr && !detail::cpp_aligned64(workspace.data())) {
+                out_status = CHEETAH_BAD_ALIGNMENT;
+                return true;
+            }
+            out_status = CHEETAH_INVALID_ARGUMENT;
+            return true;
+        }
+        // Step 5/7 guard: if correct_workspace_bytes == 0, defer to C for UNSUPPORTED / INVALID_SIZE.
+        const size_t req_ws = correct_workspace_bytes(buffer_bytes);
+        if (req_ws == 0u) {
+            return false;
+        }
+        // Step 6: surviving shards & erasure count
+        size_t s_D = 0u;
+        size_t s_P = 0u;
+        for (size_t i = 0u; i < K; ++i) {
+            if (orig_raw[i] == nullptr) {
+                ++s_D;
+            } else if (!detail::cpp_aligned64(orig_raw[i])) {
+                out_status = CHEETAH_BAD_ALIGNMENT;
+                return true;
+            } else if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) {
+                out_status = CHEETAH_INVALID_ARGUMENT;
+                return true;
+            }
+        }
+        for (size_t r = 0u; r < R; ++r) {
+            if (rec_raw[r] == nullptr) {
+                ++s_P;
+            } else if (!detail::cpp_aligned64(rec_raw[r])) {
+                out_status = CHEETAH_BAD_ALIGNMENT;
+                return true;
+            } else if (!detail::cpp_span_valid(rec_raw[r], buffer_bytes)) {
+                out_status = CHEETAH_INVALID_ARGUMENT;
+                return true;
+            }
+        }
+        if (s_D + s_P > R) {
+            // Defer to C so s > R writes failure report and returns CHEETAH_NEED_MORE_DATA.
+            return false;
+        }
+        if (!locate_only) {
+            if (s_D > 0u) {
+                if (out_orig_raw == nullptr || out_orig_sz != K) {
+                    out_status = CHEETAH_INVALID_ARGUMENT;
+                    return true;
+                }
+                for (size_t i = 0u; i < K; ++i) {
+                    if (orig_raw[i] == nullptr) {
+                        if (out_orig_raw[i] == nullptr) {
+                            out_status = CHEETAH_INVALID_ARGUMENT;
+                            return true;
+                        }
+                        if (!detail::cpp_aligned64(out_orig_raw[i])) {
+                            out_status = CHEETAH_BAD_ALIGNMENT;
+                            return true;
+                        }
+                        if (!detail::cpp_span_valid(out_orig_raw[i], buffer_bytes)) {
+                            out_status = CHEETAH_INVALID_ARGUMENT;
+                            return true;
+                        }
+                    }
+                }
+            }
+            if (correct_all && s_P > 0u) {
+                if (out_rec_raw == nullptr || out_rec_sz != R) {
+                    out_status = CHEETAH_INVALID_ARGUMENT;
+                    return true;
+                }
+                for (size_t r = 0u; r < R; ++r) {
+                    if (rec_raw[r] == nullptr) {
+                        if (out_rec_raw[r] == nullptr) {
+                            out_status = CHEETAH_INVALID_ARGUMENT;
+                            return true;
+                        }
+                        if (!detail::cpp_aligned64(out_rec_raw[r])) {
+                            out_status = CHEETAH_BAD_ALIGNMENT;
+                            return true;
+                        }
+                        if (!detail::cpp_span_valid(out_rec_raw[r], buffer_bytes)) {
+                            out_status = CHEETAH_INVALID_ARGUMENT;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Step 7: workspace checks
+        if (workspace.data() == nullptr) {
+            out_status = CHEETAH_INVALID_ARGUMENT;
+            return true;
+        }
+        if (!detail::cpp_aligned64(workspace.data())) {
+            out_status = CHEETAH_BAD_ALIGNMENT;
+            return true;
+        }
+        if (!detail::cpp_span_valid(workspace.data(), workspace.size())) {
+            out_status = CHEETAH_INVALID_ARGUMENT;
+            return true;
+        }
+        if (workspace.size() < req_ws) {
+            out_status = CHEETAH_WORKSPACE_TOO_SMALL;
+            return true;
+        }
+        out_status = CHEETAH_INVALID_ARGUMENT;
+        return true;
+    }
+
     // Cold-path exact status resolver when `out_report` / `error_indices` overlaps a caller
     // backing pointer array: returns Step 4/5/6 precedence directly with ZERO staging allocs.
     template <typename OrigPtrT, typename RecPtrT>
@@ -1326,9 +1901,11 @@ private:
                                         size_t R,
                                         bool is_dest_only,
                                         size_t& out_sd,
-                                        size_t& out_sp) const noexcept {
+                                        size_t& out_sp,
+                                        bool& out_counts_complete) const noexcept {
         out_sd = 0u;
         out_sp = 0u;
+        out_counts_complete = false;
         if (out_report != nullptr && out_report->max_locations > 0u) {
             if (out_report->error_indices == nullptr) {
                 return CHEETAH_INVALID_ARGUMENT;
@@ -1365,6 +1942,7 @@ private:
                 return CHEETAH_INVALID_ARGUMENT;
             }
         }
+        out_counts_complete = true;
         return CHEETAH_INVALID_ARGUMENT;
     }
 

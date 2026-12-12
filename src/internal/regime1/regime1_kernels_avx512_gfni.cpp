@@ -3254,6 +3254,50 @@ void gf256_r2_fwd_lo_only_gfni(uint8_t* px, const uint8_t* py, uint8_t tw, size_
     gf256_scale_xor_mem_gfni(px, py, tw, bytes);
 }
 
+CHEETAH_NOINLINE void gf256_r2_inv_lo_only_gfni(uint8_t* __restrict px,
+                                                const uint8_t* __restrict py,
+                                                uint8_t tw,
+                                                size_t bytes) noexcept {
+    if (tw == 0u || bytes == 0u) return;
+    if (tw == 1u) {
+        copy_mem_avx2(px, py, bytes);
+        return;
+    }
+    const __m512i vw = zmm_broadcast_u8(tw);
+    size_t pos = 0;
+    for (; pos + 256 <= bytes; pos += 256) {
+        const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
+        const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos + 64));
+        const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos + 128));
+        const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos + 192));
+        const __m512i d0 = _mm512_xor_si512(x0, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos)));
+        const __m512i d1 = _mm512_xor_si512(x1, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos + 64)));
+        const __m512i d2 = _mm512_xor_si512(x2, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos + 128)));
+        const __m512i d3 = _mm512_xor_si512(x3, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos + 192)));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(px + pos),
+                            _mm512_xor_si512(x0, _mm512_gf2p8mul_epi8(d0, vw)));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(px + pos + 64),
+                            _mm512_xor_si512(x1, _mm512_gf2p8mul_epi8(d1, vw)));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(px + pos + 128),
+                            _mm512_xor_si512(x2, _mm512_gf2p8mul_epi8(d2, vw)));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(px + pos + 192),
+                            _mm512_xor_si512(x3, _mm512_gf2p8mul_epi8(d3, vw)));
+    }
+    for (; pos + 64 <= bytes; pos += 64) {
+        const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
+        const __m512i d0 = _mm512_xor_si512(x0, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos)));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(px + pos),
+                            _mm512_xor_si512(x0, _mm512_gf2p8mul_epi8(d0, vw)));
+    }
+    if (pos + 32 <= bytes) {
+        const __m256i vw256 = _mm512_castsi512_si256(vw);
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
+        const __m256i d0 = _mm256_xor_si256(x0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(px + pos),
+                            _mm256_xor_si256(x0, _mm256_gf2p8mul_epi8(d0, vw256)));
+    }
+}
+
 CHEETAH_NOINLINE void gf256_r2_fwd_lo_only_oop_gfni(uint8_t* __restrict dst, const uint8_t* __restrict px, const uint8_t* __restrict py, uint8_t tw, size_t bytes) noexcept {
     if (tw == 0) { copy_mem_avx2(dst, px, bytes); return; }
     if (tw == 1) {

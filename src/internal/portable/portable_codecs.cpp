@@ -50,10 +50,61 @@ inline bool is_aligned64_ptr(const void* p) noexcept {
 
 inline uint32_t isa_tier_from_portable_table(const PortableKernelTable* kt) noexcept {
     if (!kt || !kt->isa_name) return static_cast<uint32_t>(CHEETAH_ISA_SCALAR);
+    if (std::strcmp(kt->isa_name, "AVX512") == 0) return static_cast<uint32_t>(CHEETAH_ISA_AVX512);
     if (std::strcmp(kt->isa_name, "AVX2") == 0) return static_cast<uint32_t>(CHEETAH_ISA_AVX2);
     if (std::strcmp(kt->isa_name, "SSSE3") == 0) return static_cast<uint32_t>(CHEETAH_ISA_SSSE3);
     if (std::strcmp(kt->isa_name, "NEON") == 0) return static_cast<uint32_t>(CHEETAH_ISA_NEON);
     return static_cast<uint32_t>(CHEETAH_ISA_SCALAR);
+}
+
+inline const shard_ec::ShardECKernelTable& get_shard_ec_for_portable(
+    const PortableKernelTable* kt) noexcept {
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64)) && \
+    defined(CHEETAH_HAS_AVX512_PORTABLE)
+    if (kt && kt->isa_name && std::strcmp(kt->isa_name, "AVX512") == 0) {
+        return shard_ec::get_shard_ec_kernels_avx512();
+    }
+#endif
+    return shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt));
+}
+
+// Montgomery batch inversion over GF(2^8) and GF(2^16) (XFER-14):
+// Computes out[i] = inv(in[i]) (with 0 -> 0) using 1 field inversion + 3*(n-1) muls.
+inline void gf8_montgomery_batch_inv(const uint8_t* in, uint8_t* out, size_t n) noexcept {
+    if (n == 0u) return;
+    uint8_t acc = 1u;
+    for (size_t i = 0u; i < n; ++i) {
+        out[i] = acc;
+        if (in[i] != 0u) acc = gf256_mul(acc, in[i]);
+    }
+    uint8_t inv_acc = gf256_inv(acc);
+    for (size_t i = n; i-- > 0u; ) {
+        if (in[i] == 0u) {
+            out[i] = 0u;
+        } else {
+            out[i] = gf256_mul(out[i], inv_acc);
+            inv_acc = gf256_mul(inv_acc, in[i]);
+        }
+    }
+}
+
+inline void gf16_montgomery_batch_inv(const uint16_t* in, uint16_t* out,
+                                      size_t n, uint8_t alpha) noexcept {
+    if (n == 0u) return;
+    uint16_t acc = 1u;
+    for (size_t i = 0u; i < n; ++i) {
+        out[i] = acc;
+        if (in[i] != 0u) acc = tower_mul(acc, in[i], alpha);
+    }
+    uint16_t inv_acc = tower_inv(acc, alpha);
+    for (size_t i = n; i-- > 0u; ) {
+        if (in[i] == 0u) {
+            out[i] = 0u;
+        } else {
+            out[i] = tower_mul(out[i], inv_acc, alpha);
+            inv_acc = tower_mul(inv_acc, in[i], alpha);
+        }
+    }
 }
 
 struct PortPtrSlice {
@@ -79,7 +130,13 @@ inline uint32_t next_pow2_u32(uint32_t x) noexcept {
 }
 
 inline uint32_t log2_pow2_u32(uint32_t x) noexcept {
-    return (x <= 1u) ? 0u : static_cast<uint32_t>(std::countr_zero(x));
+    if (x <= 1u) return 0u;
+    // Pure De Bruijn CTZ (zero tzcnt / f3 0f bc emission on baseline x86-64).
+    static constexpr uint8_t kDeBruijn32[32] = {
+        0u, 1u, 28u, 2u, 29u, 14u, 24u, 3u, 30u, 22u, 20u, 15u, 25u, 17u, 4u, 8u,
+        31u, 27u, 13u, 23u, 21u, 19u, 16u, 7u, 26u, 12u, 18u, 6u, 11u, 5u, 10u, 9u};
+    const uint32_t lsb = x & (0u - x);
+    return kDeBruijn32[(lsb * 0x077CB531u) >> 27u];
 }
 
 inline uint32_t add_mod_65535(uint32_t a, uint32_t b) noexcept {
@@ -143,13 +200,13 @@ struct PortableTowerLogExp {
     }
 };
 
-const PortableTowerLogExp* get_portable_tower_log_exp(uint8_t alpha) {
+std::shared_ptr<const PortableTowerLogExp> get_portable_tower_log_exp(uint8_t alpha) {
     static std::mutex mu;
     static std::array<std::shared_ptr<const PortableTowerLogExp>, 256> cache{};
     std::lock_guard<std::mutex> lk(mu);
     auto& slot = cache[alpha];
     if (!slot) slot = std::make_shared<PortableTowerLogExp>(alpha);
-    return slot.get();
+    return slot;
 }
 
 enum class PortableProfile : uint8_t {
@@ -342,16 +399,27 @@ public:
         } else if (cfg_.M >= 3u) {
             // Row-0 & Col-0 All-Ones Normalized Cauchy matrix (exact match to Regime0DirectGF256):
             //   C'[r, j] = ((K + r) / K) * (K ^ j) / ((K + r) ^ j)
+            // Montgomery batch inversion reduces M*K inversions to 1 inversion (XFER-14).
             const uint8_t k8 = static_cast<uint8_t>(cfg_.K);
             const uint8_t inv_k8 = gf256_inv(k8);
+            const size_t total = static_cast<size_t>(cfg_.M) * cfg_.K;
+            std::vector<uint8_t> dens(total), inv_dens(total);
+            for (uint32_t r = 0; r < cfg_.M; ++r) {
+                const uint8_t xr = static_cast<uint8_t>(cfg_.K + r);
+                for (uint32_t j = 0; j < cfg_.K; ++j) {
+                    dens[static_cast<size_t>(r) * cfg_.K + j] =
+                        static_cast<uint8_t>(xr ^ static_cast<uint8_t>(j));
+                }
+            }
+            gf8_montgomery_batch_inv(dens.data(), inv_dens.data(), total);
             for (uint32_t r = 0; r < cfg_.M; ++r) {
                 const uint8_t xr = static_cast<uint8_t>(cfg_.K + r);
                 const uint8_t row_scale = gf256_mul(xr, inv_k8);
                 for (uint32_t j = 0; j < cfg_.K; ++j) {
                     const uint8_t yj = static_cast<uint8_t>(j);
                     const uint8_t num = gf256_mul(row_scale, static_cast<uint8_t>(k8 ^ yj));
-                    const uint8_t inv_den = gf256_inv(static_cast<uint8_t>(xr ^ yj));
-                    parity_mat_[static_cast<size_t>(r) * cfg_.K + j] = gf256_mul(num, inv_den);
+                    parity_mat_[static_cast<size_t>(r) * cfg_.K + j] =
+                        gf256_mul(num, inv_dens[static_cast<size_t>(r) * cfg_.K + j]);
                 }
             }
         }
@@ -512,7 +580,50 @@ public:
         }
 
         const size_t cb = s.tile_cap;
-        if (ed > 0u) {
+        if (ed == 1u) {
+            // XFER-12: Direct e=1 fastpath (normalized Cauchy / RAID-5 / RAID-6 row 0 is all 1s).
+            // - P_0 survives: pure XOR (0 muls, 0 matrix inv, 0 syn_buf).
+            // - P_0 erased:   1-pass folded row multiply directly into shards[ea] (0 syn_buf).
+            const uint32_t ea = erased_data[0];
+            const uint32_t p = surv_par[0];
+            uint8_t* dst_ea = shards[ea];
+            if (p == 0u) {
+                for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
+                sd_srcs[sd] = shards[cfg_.K];
+                const uint32_t nsrc = sd + 1u;
+                static constexpr uint8_t kOne = 1u;
+                run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    uint8_t* dst1[1] = {dst_ea};
+                    for (size_t sub = 0; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        kt_->gf8_matmul_4out(dst1, 1u, sd_srcs, nsrc, &kOne,
+                                             /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                             off + sub, slen);
+                    }
+                });
+            } else {
+                const uint8_t inv_b = gf256_inv(parity_mat_[static_cast<size_t>(p) * cfg_.K + ea]);
+                const uint8_t* fold_srcs[256];
+                uint8_t fold_row[256];
+                for (uint32_t j = 0; j < sd; ++j) {
+                    fold_srcs[j] = shards[surv_data[j]];
+                    fold_row[j] = gf256_mul(
+                        inv_b, parity_mat_[static_cast<size_t>(p) * cfg_.K + surv_data[j]]);
+                }
+                fold_srcs[sd] = shards[cfg_.K + p];
+                fold_row[sd] = inv_b;
+                const uint32_t nsrc = sd + 1u;
+                run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    uint8_t* dst1[1] = {dst_ea};
+                    for (size_t sub = 0; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        kt_->gf8_matmul_4out(dst1, 1u, fold_srcs, nsrc, fold_row,
+                                             /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                             off + sub, slen);
+                    }
+                });
+            }
+        } else if (ed > 1u) {
             for (uint32_t a = 0; a < ed; ++a) {
                 const uint32_t p = surv_par[a];
                 for (uint32_t b = 0; b < ed; ++b) {
@@ -642,7 +753,7 @@ public:
             }
         }
 
-        const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
+        const auto& sec = get_shard_ec_for_portable(kt_);
         std::atomic<uint32_t> mismatch{0u};
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
 
@@ -829,16 +940,35 @@ public:
         } else if (cfg_.M >= 2u) {
             // Row-0 & Col-0 All-Ones Normalized Cauchy matrix over GF(2^16) (exact match to Regime0DirectGF65536):
             //   C'[r, j] = ((K + r) / K) * (K ^ j) / ((K + r) ^ j)
+            // Montgomery batch inversion reduces M*K tower_inv calls to 1 inversion (XFER-14)
+            // using a single prefix buffer alongside parity_mat_ (halving constructor scratch RAM).
             const uint16_t k16 = static_cast<uint16_t>(cfg_.K);
             const uint16_t inv_k16 = tower_inv(k16, alpha_);
+            const size_t total = static_cast<size_t>(cfg_.M) * cfg_.K;
+            std::vector<uint16_t> prefix(total);
+            uint16_t acc = 1u;
             for (uint32_t r = 0; r < cfg_.M; ++r) {
                 const uint16_t xr = static_cast<uint16_t>(cfg_.K + r);
-                const uint16_t row_scale = tower_mul(xr, inv_k16, alpha_);
                 for (uint32_t j = 0; j < cfg_.K; ++j) {
-                    const uint16_t yj = static_cast<uint16_t>(j);
-                    const uint16_t num = tower_mul(row_scale, static_cast<uint16_t>(k16 ^ yj), alpha_);
-                    const uint16_t inv_den = tower_inv(static_cast<uint16_t>(xr ^ yj), alpha_);
-                    parity_mat_[static_cast<size_t>(r) * cfg_.K + j] = tower_mul(num, inv_den, alpha_);
+                    const size_t idx = static_cast<size_t>(r) * cfg_.K + j;
+                    const uint16_t den = static_cast<uint16_t>(xr ^ static_cast<uint16_t>(j));
+                    parity_mat_[idx] = den;
+                    prefix[idx] = acc;
+                    acc = tower_mul(acc, den, alpha_);
+                }
+            }
+            uint16_t inv_acc = tower_inv(acc, alpha_);
+            for (uint32_t r = cfg_.M; r-- > 0u; ) {
+                const uint16_t xr = static_cast<uint16_t>(cfg_.K + r);
+                const uint16_t row_scale = tower_mul(xr, inv_k16, alpha_);
+                for (uint32_t j = cfg_.K; j-- > 0u; ) {
+                    const size_t idx = static_cast<size_t>(r) * cfg_.K + j;
+                    const uint16_t den = parity_mat_[idx];
+                    const uint16_t inv_den = tower_mul(prefix[idx], inv_acc, alpha_);
+                    inv_acc = tower_mul(inv_acc, den, alpha_);
+                    const uint16_t num =
+                        tower_mul(row_scale, static_cast<uint16_t>(k16 ^ static_cast<uint16_t>(j)), alpha_);
+                    parity_mat_[idx] = tower_mul(num, inv_den, alpha_);
                 }
             }
         }
@@ -859,8 +989,8 @@ public:
         const uint8_t** sd_srcs = nullptr;
         uint16_t* b_mat = nullptr;
         uint16_t* b_inv = nullptr;
-        TowerTwiddle* b_inv_tw = nullptr;
-        TowerTwiddle* syn_tw = nullptr;
+        uint8_t* raw_b_inv_tw = nullptr;
+        uint8_t* raw_syn_tw = nullptr;
         uint8_t** dst_ptrs = nullptr;
         uint8_t* syn_buf = nullptr;
         size_t tile_cap = 0u;
@@ -881,8 +1011,19 @@ public:
         s.sd_srcs = lay.alloc_array<const uint8_t*>(K);
         s.b_mat = lay.alloc_matrix<uint16_t>(max_ed, max_ed);
         s.b_inv = lay.alloc_matrix<uint16_t>(max_ed, max_ed);
-        s.b_inv_tw = lay.alloc_matrix<TowerTwiddle>(max_ed, max_ed);
-        s.syn_tw = lay.alloc_matrix<TowerTwiddle>(max_ed, K);
+        // Reserve raw bytes for TowerTwiddle matrices and activate lifetimes lazily per actual ed
+        // so XFER-12 e=1 does not zero-fill 4*min(K,M)*K unused TowerTwiddle entries!
+        size_t b_inv_tw_elems = 0u, b_inv_tw_bytes = 0u;
+        size_t syn_tw_elems = 0u, syn_tw_bytes = 0u;
+        if (!checked_mul_sz(max_ed, max_ed, b_inv_tw_elems) ||
+            !checked_mul_sz(b_inv_tw_elems, sizeof(TowerTwiddle), b_inv_tw_bytes) ||
+            !checked_mul_sz(max_ed, K, syn_tw_elems) ||
+            !checked_mul_sz(syn_tw_elems, sizeof(TowerTwiddle), syn_tw_bytes)) {
+            lay.overflow = true;
+            return s;
+        }
+        s.raw_b_inv_tw = lay.alloc_bytes(b_inv_tw_bytes);
+        s.raw_syn_tw = lay.alloc_bytes(syn_tw_bytes);
         s.dst_ptrs = lay.alloc_array<uint8_t*>(max_ed);
 
         const size_t cb = std::min<size_t>(static_cast<size_t>(cfg_.chunk_bytes), size_t{4096u});
@@ -929,26 +1070,33 @@ public:
         }
 
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, 4096u);
+        static constexpr uint8_t kOne = 1u;
+        if (cfg_.M == 1u) {
+            run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                uint8_t* dst0[1] = {parity_shards[0]};
+                for (size_t sub = 0u; sub < len; sub += cb) {
+                    const size_t slen = std::min(cb, len - sub);
+                    kt_->gf8_matmul_4out(dst0, 1u, data_shards, cfg_.K, &kOne,
+                                         /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                         off + sub, slen);
+                }
+            });
+            return CodecStatus::Ok;
+        }
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
-            alignas(64) uint8_t src_tmp[4096];
-            alignas(64) uint8_t dst_tmp[4096];
+            uint8_t* dst0[1] = {parity_shards[0]};
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 const size_t pos = off + sub;
-                for (uint32_t r = 0; r < cfg_.M; ++r) {
-                    const TowerTwiddle* row = parity_tw_.data() + static_cast<size_t>(r) * cfg_.K;
-                    uint8_t* dst = planar_ ? (parity_shards[r] + pos) : dst_tmp;
-                    for (uint32_t j = 0; j < cfg_.K; ++j) {
-                        const uint8_t* s = data_shards[j] + pos;
-                        if (!planar_) {
-                            kt_->deinterleave_64B(src_tmp, s, slen);
-                            s = src_tmp;
-                        }
-                        if (j == 0u) kt_->tower_scale_planar(dst, s, row[0], slen);
-                        else kt_->tower_scale_xor_planar(dst, s, row[j], slen);
-                    }
-                    if (!planar_) kt_->interleave_64B(parity_shards[r] + pos, dst_tmp, slen);
-                }
+                // Row 0 of Normalized Cauchy over GF(2^16) is identically all-1s -> single-pass register XOR!
+                kt_->gf8_matmul_4out(dst0, 1u, data_shards, cfg_.K, &kOne,
+                                     /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                     pos, slen);
+                // XFER-02: Multi-row gf16_matmul hoists deinterleave_64B outside r (M*K -> K).
+                run_gf16_matmul(parity_shards + 1u, cfg_.M - 1u, pos,
+                                data_shards, cfg_.K, pos,
+                                parity_tw_.data() + cfg_.K, slen,
+                                planar_, planar_, /*xor_acc=*/false);
             }
         });
         return CodecStatus::Ok;
@@ -1000,8 +1148,6 @@ public:
         const uint8_t** sd_srcs = s.sd_srcs;
         uint16_t* b_mat = s.b_mat;
         uint16_t* b_inv = s.b_inv;
-        TowerTwiddle* b_inv_tw = s.b_inv_tw;
-        TowerTwiddle* syn_tw = s.syn_tw;
         uint8_t** dst_ptrs = s.dst_ptrs;
         uint8_t* syn_buf = s.syn_buf;
 
@@ -1017,7 +1163,57 @@ public:
         }
 
         const size_t cb = s.tile_cap;
-        if (ed > 0u) {
+        if (ed == 1u) {
+            // XFER-12: Direct GF(2^16) e=1 fastpath (normalized Cauchy row 0 is all 1s).
+            // - P_0 survives: pure XOR (0 muls, 0 deinterleave/interleave, 0 inv, 0 syn_buf).
+            // - P_0 erased:   1-pass folded gf16_matmul directly into shards[ea] (0 syn_buf).
+            const uint32_t ea = erased_data[0];
+            const uint32_t p = surv_par[0];
+            uint8_t* dst_ea = shards[ea];
+            if (p == 0u) {
+                for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
+                sd_srcs[sd] = shards[cfg_.K];
+                const uint32_t nsrc = sd + 1u;
+                static constexpr uint8_t kOne = 1u;
+                run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    uint8_t* dst1[1] = {dst_ea};
+                    for (size_t sub = 0; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        kt_->gf8_matmul_4out(dst1, 1u, sd_srcs, nsrc, &kOne,
+                                             /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                             off + sub, slen);
+                    }
+                });
+            } else {
+                const uint32_t nsrc = sd + 1u;
+                TowerTwiddle* syn_tw = start_lifetime_array<TowerTwiddle>(s.raw_syn_tw, nsrc);
+                const uint16_t inv_b =
+                    tower_inv(parity_mat_[static_cast<size_t>(p) * cfg_.K + ea], alpha_);
+                for (uint32_t j = 0; j < sd; ++j) {
+                    sd_srcs[j] = shards[surv_data[j]];
+                    syn_tw[j] = make_tower_twiddle(
+                        tower_mul(inv_b,
+                                  parity_mat_[static_cast<size_t>(p) * cfg_.K + surv_data[j]],
+                                  alpha_),
+                        alpha_);
+                }
+                sd_srcs[sd] = shards[cfg_.K + p];
+                syn_tw[sd] = make_tower_twiddle(inv_b, alpha_);
+                run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    uint8_t* dst1[1] = {dst_ea};
+                    for (size_t sub = 0; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        run_gf16_matmul(dst1, 1u, off + sub, sd_srcs, nsrc, off + sub,
+                                        syn_tw, slen, planar_, planar_, /*xor_acc=*/false);
+                    }
+                });
+            }
+        } else if (ed > 1u) {
+            TowerTwiddle* b_inv_tw = start_lifetime_array<TowerTwiddle>(
+                s.raw_b_inv_tw, static_cast<size_t>(ed) * ed);
+            TowerTwiddle* syn_tw = (sd > 0u)
+                ? start_lifetime_array<TowerTwiddle>(s.raw_syn_tw, static_cast<size_t>(ed) * sd)
+                : nullptr;
             for (uint32_t a = 0; a < ed; ++a) {
                 const uint32_t p = surv_par[a];
                 for (uint32_t b = 0; b < ed; ++b) {
@@ -1036,61 +1232,130 @@ public:
 
             run_direct_stripe_parallel_tid(cfg_.K, ed, shard_bytes, s.num_slots, pool,
                                            [&](size_t tid, size_t off, size_t len) {
-                alignas(64) uint8_t src_tmp[4096];
-                alignas(64) uint8_t dst_tmp[4096];
                 uint8_t* slot_syn = syn_buf + tid * s.slot_stride;
                 for (size_t sub = 0; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
-                    for (uint32_t a = 0; a < ed; ++a) {
-                        uint8_t* syn = slot_syn + static_cast<size_t>(a) * cb;
-                        if (planar_) std::memcpy(syn, shards[cfg_.K + surv_par[a]] + pos, slen);
-                        else kt_->deinterleave_64B(syn, shards[cfg_.K + surv_par[a]] + pos, slen);
-                        const TowerTwiddle* srow = syn_tw + static_cast<size_t>(a) * sd;
-                        for (uint32_t j = 0; j < sd; ++j) {
-                            const uint8_t* src_p = sd_srcs[j] + pos;
-                            if (!planar_) {
-                                kt_->deinterleave_64B(src_tmp, src_p, slen);
-                                src_p = src_tmp;
+                    // Step A: Compute planar syndromes in slot_syn using hoisted-deinterleave gf16_matmul.
+                    for (uint32_t a0 = 0u; a0 < ed; a0 += 64u) {
+                        const uint32_t acnt = std::min<uint32_t>(64u, ed - a0);
+                        uint8_t* syn_wptrs[64];
+                        for (uint32_t a = 0u; a < acnt; ++a) {
+                            syn_wptrs[a] = slot_syn + static_cast<size_t>(a0 + a) * cb;
+                            if (planar_) {
+                                std::memcpy(syn_wptrs[a], shards[cfg_.K + surv_par[a0 + a]] + pos, slen);
+                            } else {
+                                kt_->deinterleave_64B(syn_wptrs[a], shards[cfg_.K + surv_par[a0 + a]] + pos, slen);
                             }
-                            kt_->tower_scale_xor_planar(syn, src_p, srow[j], slen);
+                        }
+                        if (sd > 0u) {
+                            run_gf16_matmul(syn_wptrs, acnt, size_t{0u},
+                                            sd_srcs, sd, pos,
+                                            syn_tw + static_cast<size_t>(a0) * sd, slen,
+                                            planar_, /*dst_planar=*/true, /*xor_acc=*/true);
                         }
                     }
-                    for (uint32_t a = 0; a < ed; ++a) {
-                        uint8_t* dst = planar_ ? (dst_ptrs[a] + pos) : dst_tmp;
-                        const TowerTwiddle* irow = b_inv_tw + static_cast<size_t>(a) * ed;
-                        kt_->tower_scale_planar(dst, slot_syn, irow[0], slen);
-                        for (uint32_t b = 1; b < ed; ++b) {
-                            kt_->tower_scale_xor_planar(
-                                dst, slot_syn + static_cast<size_t>(b) * cb, irow[b], slen);
+                    // Step B: Solve dst_ptrs = b_inv * slot_syn via multi-row gf16_matmul.
+                    if (ed <= 64u) {
+                        const uint8_t* syn_rptrs[64];
+                        for (uint32_t b = 0u; b < ed; ++b) {
+                            syn_rptrs[b] = slot_syn + static_cast<size_t>(b) * cb;
                         }
-                        if (!planar_) kt_->interleave_64B(dst_ptrs[a] + pos, dst_tmp, slen);
+                        run_gf16_matmul(dst_ptrs, ed, pos, syn_rptrs, ed, size_t{0u},
+                                        b_inv_tw, slen, /*src_planar=*/true, planar_, /*xor_acc=*/false);
+                    } else {
+                        alignas(64) uint8_t il_tmp[4096];
+                        for (uint32_t a0 = 0u; a0 < ed; a0 += 32u) {
+                            const uint32_t acnt = std::min<uint32_t>(32u, ed - a0);
+                            for (uint32_t b0 = 0u; b0 < ed; b0 += 32u) {
+                                const uint32_t bcnt = std::min<uint32_t>(32u, ed - b0);
+                                const uint8_t* syn_b[32];
+                                TowerTwiddle b_sub[32u * 32u];
+                                for (uint32_t b = 0u; b < bcnt; ++b) {
+                                    syn_b[b] = slot_syn + static_cast<size_t>(b0 + b) * cb;
+                                }
+                                for (uint32_t a = 0u; a < acnt; ++a) {
+                                    std::memcpy(
+                                        b_sub + static_cast<size_t>(a) * bcnt,
+                                        b_inv_tw + static_cast<size_t>(a0 + a) * ed + b0,
+                                        static_cast<size_t>(bcnt) * sizeof(TowerTwiddle));
+                                }
+                                run_gf16_matmul(dst_ptrs + a0, acnt, pos, syn_b, bcnt, size_t{0u},
+                                                b_sub, slen, /*src_planar=*/true, /*dst_planar=*/true,
+                                                /*xor_acc=*/(b0 > 0u));
+                            }
+                            if (!planar_) {
+                                for (uint32_t a = 0u; a < acnt; ++a) {
+                                    std::memcpy(il_tmp, dst_ptrs[a0 + a] + pos, slen);
+                                    kt_->interleave_64B(dst_ptrs[a0 + a] + pos, il_tmp, slen);
+                                }
+                            }
+                        }
                     }
                 }
             });
         }
 
         if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
+            const uint32_t r_start = (erased_par[0] == 0u) ? 1u : 0u;
+            bool ep_contiguous = true;
+            for (uint32_t r = r_start; r < ep; ++r) {
+                if (erased_par[r] != erased_par[r_start] + (r - r_start)) {
+                    ep_contiguous = false;
+                    break;
+                }
+            }
             run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
-                alignas(64) uint8_t src_tmp[4096];
-                alignas(64) uint8_t dst_tmp[4096];
+                alignas(64) uint8_t il_tmp[4096];
                 for (size_t sub = 0; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
-                    for (uint32_t r = 0; r < ep; ++r) {
-                        const uint32_t pidx = erased_par[r];
-                        const TowerTwiddle* row = parity_tw_.data() + static_cast<size_t>(pidx) * cfg_.K;
-                        uint8_t* dst = planar_ ? (shards[cfg_.K + pidx] + pos) : dst_tmp;
-                        for (uint32_t j = 0; j < cfg_.K; ++j) {
-                            const uint8_t* src_p = shards[j] + pos;
-                            if (!planar_) {
-                                kt_->deinterleave_64B(src_tmp, src_p, slen);
-                                src_p = src_tmp;
+                    if (r_start == 1u) {
+                        static constexpr uint8_t kOne = 1u;
+                        uint8_t* p0_dst[1] = {shards[cfg_.K]};
+                        kt_->gf8_matmul_4out(p0_dst, 1u, shards, cfg_.K, &kOne,
+                                             /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                             pos, slen);
+                    }
+                    if (r_start >= ep) continue;
+                    if (ep_contiguous) {
+                        for (uint32_t r0 = r_start; r0 < ep; r0 += 64u) {
+                            const uint32_t rcnt = std::min<uint32_t>(64u, ep - r0);
+                            uint8_t* par_dst[64];
+                            for (uint32_t r = 0u; r < rcnt; ++r) {
+                                par_dst[r] = shards[cfg_.K + erased_par[r0 + r]];
                             }
-                            if (j == 0u) kt_->tower_scale_planar(dst, src_p, row[0], slen);
-                            else kt_->tower_scale_xor_planar(dst, src_p, row[j], slen);
+                            run_gf16_matmul(par_dst, rcnt, pos, shards, cfg_.K, pos,
+                                            parity_tw_.data() + static_cast<size_t>(erased_par[r0]) * cfg_.K,
+                                            slen, planar_, planar_, /*xor_acc=*/false);
                         }
-                        if (!planar_) kt_->interleave_64B(shards[cfg_.K + pidx] + pos, dst_tmp, slen);
+                    } else {
+                        for (uint32_t r0 = r_start; r0 < ep; r0 += 16u) {
+                            const uint32_t rcnt = std::min<uint32_t>(16u, ep - r0);
+                            uint8_t* par_dst[16];
+                            for (uint32_t r = 0u; r < rcnt; ++r) {
+                                par_dst[r] = shards[cfg_.K + erased_par[r0 + r]];
+                            }
+                            for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 64u) {
+                                const uint32_t jcnt = std::min<uint32_t>(64u, cfg_.K - j0);
+                                TowerTwiddle tw_blk[16u * 64u];
+                                for (uint32_t r = 0u; r < rcnt; ++r) {
+                                    std::memcpy(
+                                        tw_blk + static_cast<size_t>(r) * jcnt,
+                                        parity_tw_.data() + static_cast<size_t>(erased_par[r0 + r]) * cfg_.K + j0,
+                                        static_cast<size_t>(jcnt) * sizeof(TowerTwiddle));
+                                }
+                                run_gf16_matmul(par_dst, rcnt, pos, shards + j0, jcnt, pos,
+                                                tw_blk, slen, planar_, /*dst_planar=*/true,
+                                                /*xor_acc=*/(j0 > 0u));
+                            }
+                            if (!planar_) {
+                                for (uint32_t r = 0u; r < rcnt; ++r) {
+                                    std::memcpy(il_tmp, par_dst[r] + pos, slen);
+                                    kt_->interleave_64B(par_dst[r] + pos, il_tmp, slen);
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -1147,7 +1412,7 @@ public:
             }
         }
 
-        const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
+        const auto& sec = get_shard_ec_for_portable(kt_);
         std::atomic<uint32_t> mismatch{0u};
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
 
@@ -1188,36 +1453,75 @@ public:
             return CodecStatus::Ok;
         }
 
+        const size_t vcb = std::min<size_t>(cfg_.chunk_bytes, size_t{2048u});
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
-            alignas(64) uint8_t src_tmp[4096];
-            alignas(64) uint8_t dst_tmp[4096];
-            alignas(64) uint8_t wire_tmp[4096];
+            alignas(64) uint8_t tmp[8][2048];
+            alignas(64) uint8_t wire_tmp[2048];
+            uint8_t* dst8[8] = {tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5], tmp[6], tmp[7]};
             for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                const size_t slen = std::min(cb, len - sub);
+                const size_t slen = std::min(vcb, len - sub);
                 const size_t pos = off + sub;
-                for (uint32_t r = 0u; r < cfg_.M; ++r) {
-                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const TowerTwiddle* row =
-                        parity_tw_.data() + static_cast<size_t>(r) * cfg_.K;
-                    for (uint32_t j = 0u; j < cfg_.K; ++j) {
-                        const uint8_t* s = static_cast<const uint8_t*>(original_data[j]) + pos;
-                        if (!planar_) {
-                            kt_->deinterleave_64B(src_tmp, s, slen);
-                            s = src_tmp;
+                // Row 0: pure XOR verify (0 muls, 0 deinterleave/interleave).
+                {
+                    if (cfg_.K == 1u) {
+                        const auto* d0 = static_cast<const uint8_t*>(original_data[0]) + pos;
+                        const auto* rec0 = static_cast<const uint8_t*>(recovery_data[0]) + pos;
+                        if (sec.xor_cmp_or_reduce(d0, rec0, slen) != 0u) {
+                            mismatch.store(1u, std::memory_order_relaxed);
+                            return;
                         }
-                        if (j == 0u) kt_->tower_scale_planar(dst_tmp, s, row[0], slen);
-                        else kt_->tower_scale_xor_planar(dst_tmp, s, row[j], slen);
+                    } else {
+                        sec.mem_xor3(tmp[0], static_cast<const uint8_t*>(original_data[0]) + pos,
+                                     static_cast<const uint8_t*>(original_data[1]) + pos, slen);
+                        for (uint32_t j = 2u; j < cfg_.K; ++j) {
+                            kt_->xor_buf(tmp[0], static_cast<const uint8_t*>(original_data[j]) + pos, slen);
+                        }
+                        if (sec.xor_cmp_or_reduce(
+                                tmp[0], static_cast<const uint8_t*>(recovery_data[0]) + pos, slen) != 0u) {
+                            mismatch.store(1u, std::memory_order_relaxed);
+                            return;
+                        }
                     }
-                    const uint8_t* cmp_buf = dst_tmp;
-                    if (!planar_) {
-                        kt_->interleave_64B(wire_tmp, dst_tmp, slen);
-                        cmp_buf = wire_tmp;
+                }
+                // Rows 1..M-1: batched 8-row gf16_matmul with hoisted deinterleave_64B.
+                for (uint32_t r0 = 1u; r0 < cfg_.M; r0 += 8u) {
+                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                    const uint32_t rcnt = std::min<uint32_t>(8u, cfg_.M - r0);
+                    for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 64u) {
+                        const uint32_t jcnt = std::min<uint32_t>(64u, cfg_.K - j0);
+                        const uint8_t* src_blk[64];
+                        for (uint32_t j = 0u; j < jcnt; ++j) {
+                            src_blk[j] = static_cast<const uint8_t*>(original_data[j0 + j]);
+                        }
+                        if (j0 == 0u && jcnt == cfg_.K) {
+                            run_gf16_matmul(dst8, rcnt, size_t{0u}, src_blk, jcnt, pos,
+                                            parity_tw_.data() + static_cast<size_t>(r0) * cfg_.K,
+                                            slen, planar_, /*dst_planar=*/true, /*xor_acc=*/false);
+                        } else {
+                            TowerTwiddle tw_blk[8u * 64u];
+                            for (uint32_t r = 0u; r < rcnt; ++r) {
+                                std::memcpy(
+                                    tw_blk + static_cast<size_t>(r) * jcnt,
+                                    parity_tw_.data() + static_cast<size_t>(r0 + r) * cfg_.K + j0,
+                                    static_cast<size_t>(jcnt) * sizeof(TowerTwiddle));
+                            }
+                            run_gf16_matmul(dst8, rcnt, size_t{0u}, src_blk, jcnt, pos,
+                                            tw_blk, slen, planar_, /*dst_planar=*/true,
+                                            /*xor_acc=*/(j0 > 0u));
+                        }
                     }
-                    const auto* rec = static_cast<const uint8_t*>(recovery_data[r]) + pos;
-                    if (sec.xor_cmp_or_reduce(cmp_buf, rec, slen) != 0u) {
-                        mismatch.store(1u, std::memory_order_relaxed);
-                        return;
+                    for (uint32_t r = 0u; r < rcnt; ++r) {
+                        const uint8_t* cmp_buf = tmp[r];
+                        if (!planar_) {
+                            kt_->interleave_64B(wire_tmp, tmp[r], slen);
+                            cmp_buf = wire_tmp;
+                        }
+                        const auto* rec = static_cast<const uint8_t*>(recovery_data[r0 + r]) + pos;
+                        if (sec.xor_cmp_or_reduce(cmp_buf, rec, slen) != 0u) {
+                            mismatch.store(1u, std::memory_order_relaxed);
+                            return;
+                        }
                     }
                 }
                 sub += slen;
@@ -1275,34 +1579,65 @@ public:
         }
 
         run_direct_matmul_parallel(cfg_.K, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
-            alignas(64) uint8_t src_tmp[4096];
-            alignas(64) uint8_t dst_tmp[4096];
+            alignas(64) uint8_t il_tmp[4096];
             for (size_t sub = 0u; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 const size_t out_pos = off + sub;
                 const size_t in_pos = byte_offset + out_pos;
-                for (uint32_t r = 0u; r < cfg_.M; ++r) {
-                    const TowerTwiddle* row = parity_tw_.data() + static_cast<size_t>(r) * cfg_.K;
-                    uint8_t* dst = planar_ ? (parity_out[r] + out_pos) : dst_tmp;
-                    bool dst_init = false;
+                // Row 0: pure XOR (0 muls, 0 deinterleave/interleave).
+                {
+                    bool first = true;
                     for (uint32_t j = 0u; j < cfg_.K; ++j) {
                         if (!data_shards[j]) continue;
-                        const uint8_t* s = static_cast<const uint8_t*>(data_shards[j]) + in_pos;
-                        if (!planar_) {
-                            kt_->deinterleave_64B(src_tmp, s, slen);
-                            s = src_tmp;
-                        }
-                        if (!dst_init) {
-                            kt_->tower_scale_planar(dst, s, row[j], slen);
-                            dst_init = true;
+                        const auto* s = static_cast<const uint8_t*>(data_shards[j]) + in_pos;
+                        if (first) {
+                            std::memcpy(parity_out[0] + out_pos, s, slen);
+                            first = false;
                         } else {
-                            kt_->tower_scale_xor_planar(dst, s, row[j], slen);
+                            kt_->xor_buf(parity_out[0] + out_pos, s, slen);
                         }
                     }
-                    if (!dst_init) {
-                        std::memset(parity_out[r] + out_pos, 0, slen);
-                    } else if (!planar_) {
-                        kt_->interleave_64B(parity_out[r] + out_pos, dst_tmp, slen);
+                    if (first) {
+                        for (uint32_t r = 0u; r < cfg_.M; ++r) {
+                            std::memset(parity_out[r] + out_pos, 0, slen);
+                        }
+                        continue;
+                    }
+                }
+                // Rows 1..M-1: batched gf16_matmul over non-null data shards.
+                for (uint32_t r0 = 1u; r0 < cfg_.M; r0 += 8u) {
+                    const uint32_t rcnt = std::min<uint32_t>(8u, cfg_.M - r0);
+                    bool any_acc = false;
+                    uint32_t j = 0u;
+                    while (j < cfg_.K) {
+                        const uint8_t* live_blk[64];
+                        uint32_t live_idx[64];
+                        uint32_t lcnt = 0u;
+                        for (; j < cfg_.K && lcnt < 64u; ++j) {
+                            if (data_shards[j] != nullptr) {
+                                live_blk[lcnt] = static_cast<const uint8_t*>(data_shards[j]);
+                                live_idx[lcnt] = j;
+                                ++lcnt;
+                            }
+                        }
+                        if (lcnt == 0u) break;
+                        TowerTwiddle tw_blk[8u * 64u];
+                        for (uint32_t r = 0u; r < rcnt; ++r) {
+                            const TowerTwiddle* full_row =
+                                parity_tw_.data() + static_cast<size_t>(r0 + r) * cfg_.K;
+                            TowerTwiddle* dst_row = tw_blk + static_cast<size_t>(r) * lcnt;
+                            for (uint32_t a = 0u; a < lcnt; ++a) dst_row[a] = full_row[live_idx[a]];
+                        }
+                        run_gf16_matmul(parity_out + r0, rcnt, out_pos, live_blk, lcnt, in_pos,
+                                        tw_blk, slen, planar_, /*dst_planar=*/true,
+                                        /*xor_acc=*/any_acc);
+                        any_acc = true;
+                    }
+                    if (!planar_) {
+                        for (uint32_t r = 0u; r < rcnt; ++r) {
+                            std::memcpy(il_tmp, parity_out[r0 + r] + out_pos, slen);
+                            kt_->interleave_64B(parity_out[r0 + r] + out_pos, il_tmp, slen);
+                        }
                     }
                 }
             }
@@ -1311,6 +1646,52 @@ public:
     }
 
 private:
+    void run_gf16_matmul(uint8_t* const* dsts,
+                         uint32_t num_dst,
+                         size_t dst_offset,
+                         const uint8_t* const* srcs,
+                         uint32_t num_src,
+                         size_t src_offset,
+                         const TowerTwiddle* row_major_tw,
+                         size_t len,
+                         bool src_planar,
+                         bool dst_planar,
+                         bool xor_acc) const noexcept {
+        if (kt_->gf16_matmul) {
+            kt_->gf16_matmul(dsts, num_dst, dst_offset, srcs, num_src, src_offset,
+                             row_major_tw, len, src_planar, dst_planar, xor_acc);
+            return;
+        }
+        // Safe fallback if a custom PortableKernelTable leaves gf16_matmul null.
+        alignas(64) uint8_t src_tmp[512];
+        alignas(64) uint8_t dst_tmp[512];
+        for (size_t pos = 0u; pos < len; pos += 512u) {
+            const size_t tlen = std::min<size_t>(512u, len - pos);
+            for (uint32_t r = 0u; r < num_dst; ++r) {
+                uint8_t* dp = dsts[r] + dst_offset + pos;
+                uint8_t* acc = dst_planar ? dp : dst_tmp;
+                const TowerTwiddle* row = row_major_tw + static_cast<size_t>(r) * num_src;
+                if (xor_acc && !dst_planar) kt_->deinterleave_64B(dst_tmp, dp, tlen);
+                bool init = xor_acc;
+                for (uint32_t j = 0u; j < num_src; ++j) {
+                    const uint8_t* sp = srcs[j] + src_offset + pos;
+                    if (!src_planar) {
+                        kt_->deinterleave_64B(src_tmp, sp, tlen);
+                        sp = src_tmp;
+                    }
+                    if (!init) {
+                        kt_->tower_scale_planar(acc, sp, row[j], tlen);
+                        init = true;
+                    } else {
+                        kt_->tower_scale_xor_planar(acc, sp, row[j], tlen);
+                    }
+                }
+                if (!init) std::memset(acc, 0, tlen);
+                if (!dst_planar) kt_->interleave_64B(dp, dst_tmp, tlen);
+            }
+        }
+    }
+
     ScheduleConfig cfg_{};
     const PortableKernelTable* kt_ = nullptr;
     uint8_t alpha_ = kDefaultTowerAlpha;
@@ -1542,6 +1923,23 @@ public:
                 }
             }
         }
+        // Precompute per-block scaling factors c[block_dim_] / s_{block_dim_}(omega_{blk*block_})
+        // once via Montgomery batch inversion instead of per-tile inside decode (XFER-14).
+        {
+            const uint32_t num_blocks = n_par_ / block_;
+            block_factor_.assign(num_blocks, 0u);
+            if (num_blocks > 1u) {
+                std::vector<uint8_t> dens(num_blocks - 1u), inv_dens(num_blocks - 1u);
+                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                    dens[blk - 1u] = eval_s(block_dim_, subspace_pt_[blk * block_]);
+                }
+                gf8_montgomery_batch_inv(dens.data(), inv_dens.data(), num_blocks - 1u);
+                const uint8_t cb_val = c_[block_dim_];
+                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                    block_factor_[blk] = gf256_mul(cb_val, inv_dens[blk - 1u]);
+                }
+            }
+        }
     }
 
     const char* name() const noexcept override { return "Portable_LCH_GF256"; }
@@ -1738,7 +2136,7 @@ public:
             }
         }
 
-        const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
+        const auto& sec = get_shard_ec_for_portable(kt_);
         std::atomic<uint32_t> mismatch{0u};
 
         if (profile_ == PortableProfile::HighRate && M_ == 1u) {
@@ -2547,7 +2945,6 @@ private:
             }
         }
         const bool need_blk0_rec = (blk0_rec_lim > 0u);
-        const uint8_t c_t = c_[block_dim_];
 
         return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
             uint8_t* h_later = slab;
@@ -2633,7 +3030,7 @@ private:
                 if (out_lim == 0u) continue;
                 std::memcpy(tmp, h_later, static_cast<size_t>(T) * len);
                 fft_rec(tmp, block_dim_, boff, len, out_lim);
-                const uint8_t bf = gf256_div(c_t, eval_s(block_dim_, subspace_pt_[boff]));
+                const uint8_t bf = block_factor_[blk];
                 for (uint32_t i = 0; i < out_lim; ++i) {
                     const uint32_t coord = boff + i;
                     if (erased_mask[coord - T]) {
@@ -2774,7 +3171,6 @@ private:
         for (uint32_t r = 0; r < bulk_r_; ++r) {
             if (!erased_parent[P + r]) surv_lam[P + r] = kGF256Tables.exp_table[loc_logs[P + r]];
         }
-        const uint8_t c_p = c_[block_dim_];
 
         return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
             uint8_t* g = slab;
@@ -2806,7 +3202,7 @@ private:
                     } else std::memset(tmp + static_cast<size_t>(i) * len, 0, len);
                 }
                 ifft_rec(tmp, block_dim_, boff, len, in_lim);
-                const uint8_t factor = gf256_div(c_p, eval_s(block_dim_, subspace_pt_[boff]));
+                const uint8_t factor = block_factor_[blk];
                 for (uint32_t i = 0; i < P; ++i) {
                     kt_->scale_xor_buf(g + static_cast<size_t>(i) * len, tmp + static_cast<size_t>(i) * len, len, factor);
                 }
@@ -2910,7 +3306,7 @@ private:
     std::array<std::array<uint8_t, 128>, 8> stage_tw_{};
     std::array<uint8_t, 256> subspace_pt_{};
     std::array<int64_t, 256> fwht_log_g_{};
-    std::vector<uint8_t> spill_cauchy_, mini_lam_surv_, mini_inv_lam_d_;
+    std::vector<uint8_t> spill_cauchy_, mini_lam_surv_, mini_inv_lam_d_, block_factor_;
 };
 
 // ============================================================================
@@ -3051,7 +3447,7 @@ public:
                 subspace_log_[i] = lg;
                 active_walsh_kernel_[i] = lg;
             }
-            fwht_mod_65535_u16(active_walsh_kernel_.data(), n_par_);
+            run_fwht_65535(active_walsh_kernel_.data(), n_par_);
             const uint16_t inv_n = static_cast<uint16_t>((kOrder16 / n_par_) % kModulus16);
             for (uint32_t i = 0; i < n_par_; ++i) {
                 active_walsh_kernel_[i] = mul_mod_65535(active_walsh_kernel_[i], inv_n);
@@ -3065,38 +3461,46 @@ public:
             if (profile_ == PortableProfile::HighRate) {
                 if (spill_use_cauchy_) {
                     spill_cauchy_tw_.resize(static_cast<size_t>(M_) * spill_d_);
-                    std::array<uint16_t, 32> inv_den_j{};
+                    std::array<uint16_t, 32> den_j{}, inv_den_j{};
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         uint16_t prod = 1u;
                         for (uint32_t l = 0; l < spill_d_; ++l) {
                             if (l != j) prod = tower_mul(prod, subspace_pt_[(M_ + j) ^ (M_ + l)], alpha_);
                         }
-                        inv_den_j[j] = tower_inv(prod, alpha_);
+                        den_j[j] = prod;
                     }
+                    gf16_montgomery_batch_inv(den_j.data(), inv_den_j.data(), spill_d_, alpha_);
+                    const size_t total = static_cast<size_t>(M_) * spill_d_;
+                    std::vector<uint16_t> diffs(total), inv_diffs(total);
+                    for (uint32_t i = 0; i < M_; ++i) {
+                        for (uint32_t j = 0; j < spill_d_; ++j) {
+                            diffs[static_cast<size_t>(i) * spill_d_ + j] = subspace_pt_[i ^ (M_ + j)];
+                        }
+                    }
+                    gf16_montgomery_batch_inv(diffs.data(), inv_diffs.data(), total, alpha_);
                     for (uint32_t i = 0; i < M_; ++i) {
                         uint16_t num_i = 1u;
                         for (uint32_t l = 0; l < spill_d_; ++l) {
                             num_i = tower_mul(num_i, subspace_pt_[i ^ (M_ + l)], alpha_);
                         }
                         for (uint32_t j = 0; j < spill_d_; ++j) {
-                            const uint16_t inv_diff = tower_inv(subspace_pt_[i ^ (M_ + j)], alpha_);
+                            const size_t idx = static_cast<size_t>(i) * spill_d_ + j;
                             const uint16_t c_ij =
-                                tower_mul(num_i, tower_mul(inv_diff, inv_den_j[j], alpha_), alpha_);
-                            spill_cauchy_tw_[static_cast<size_t>(i) * spill_d_ + j] =
-                                make_tower_twiddle(c_ij, alpha_);
+                                tower_mul(num_i, tower_mul(inv_diffs[idx], inv_den_j[j], alpha_), alpha_);
+                            spill_cauchy_tw_[idx] = make_tower_twiddle(c_ij, alpha_);
                         }
                     }
                 } else {
                     std::vector<uint16_t> blk_kernel(block_, 0u);
                     for (uint32_t i = 1u; i < block_; ++i) blk_kernel[i] = subspace_log_[i];
-                    fwht_mod_65535_u16(blk_kernel.data(), block_);
+                    run_fwht_65535(blk_kernel.data(), block_);
                     const uint16_t inv_b = static_cast<uint16_t>((kOrder16 / block_) % kModulus16);
                     for (uint32_t i = 0; i < block_; ++i) blk_kernel[i] = mul_mod_65535(blk_kernel[i], inv_b);
                     std::vector<uint16_t> logs(block_, 0u);
                     for (uint32_t i = 0; i < M_; ++i) logs[i] = 1u;
-                    fwht_mod_65535_u16(logs.data(), block_);
-                    for (uint32_t i = 0; i < block_; ++i) logs[i] = mul_mod_65535(logs[i], blk_kernel[i]);
-                    fwht_mod_65535_u16(logs.data(), block_);
+                    run_fwht_65535(logs.data(), block_);
+                    run_fwht_mul_65535(logs.data(), blk_kernel.data(), block_);
+                    run_fwht_65535(logs.data(), block_);
                     mini_lam_surv_tw_.resize(spill_d_);
                     mini_inv_lam_d_tw_.resize(M_);
                     for (uint32_t j = 0; j < spill_d_; ++j) {
@@ -3110,14 +3514,15 @@ public:
             } else {
                 if (spill_use_cauchy_) {
                     spill_cauchy_tw_.resize(static_cast<size_t>(spill_d_) * K_);
-                    std::array<uint16_t, 32> inv_den_j{};
+                    std::array<uint16_t, 32> den_j{}, inv_den_j{};
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         uint16_t prod = 1u;
                         for (uint32_t l = 0; l < spill_d_; ++l) {
                             if (l != j) prod = tower_mul(prod, subspace_pt_[(K_ + j) ^ (K_ + l)], alpha_);
                         }
-                        inv_den_j[j] = tower_inv(prod, alpha_);
+                        den_j[j] = prod;
                     }
+                    gf16_montgomery_batch_inv(den_j.data(), inv_den_j.data(), spill_d_, alpha_);
                     std::vector<uint16_t> num_i(K_, 1u);
                     for (uint32_t i = 0; i < K_; ++i) {
                         uint16_t p = 1u;
@@ -3126,26 +3531,33 @@ public:
                         }
                         num_i[i] = p;
                     }
+                    const size_t total = static_cast<size_t>(spill_d_) * K_;
+                    std::vector<uint16_t> diffs(total), inv_diffs(total);
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         for (uint32_t i = 0; i < K_; ++i) {
-                            const uint16_t inv_diff = tower_inv(subspace_pt_[(K_ + j) ^ i], alpha_);
+                            diffs[static_cast<size_t>(j) * K_ + i] = subspace_pt_[(K_ + j) ^ i];
+                        }
+                    }
+                    gf16_montgomery_batch_inv(diffs.data(), inv_diffs.data(), total, alpha_);
+                    for (uint32_t j = 0; j < spill_d_; ++j) {
+                        for (uint32_t i = 0; i < K_; ++i) {
+                            const size_t idx = static_cast<size_t>(j) * K_ + i;
                             const uint16_t c_ji =
-                                tower_mul(num_i[i], tower_mul(inv_diff, inv_den_j[j], alpha_), alpha_);
-                            spill_cauchy_tw_[static_cast<size_t>(j) * K_ + i] =
-                                make_tower_twiddle(c_ji, alpha_);
+                                tower_mul(num_i[i], tower_mul(inv_diffs[idx], inv_den_j[j], alpha_), alpha_);
+                            spill_cauchy_tw_[idx] = make_tower_twiddle(c_ji, alpha_);
                         }
                     }
                 } else {
                     std::vector<uint16_t> blk_kernel(block_, 0u);
                     for (uint32_t i = 1u; i < block_; ++i) blk_kernel[i] = subspace_log_[i];
-                    fwht_mod_65535_u16(blk_kernel.data(), block_);
+                    run_fwht_65535(blk_kernel.data(), block_);
                     const uint16_t inv_b = static_cast<uint16_t>((kOrder16 / block_) % kModulus16);
                     for (uint32_t i = 0; i < block_; ++i) blk_kernel[i] = mul_mod_65535(blk_kernel[i], inv_b);
                     std::vector<uint16_t> logs(block_, 0u);
                     for (uint32_t i = K_; i < block_; ++i) logs[i] = 1u;
-                    fwht_mod_65535_u16(logs.data(), block_);
-                    for (uint32_t i = 0; i < block_; ++i) logs[i] = mul_mod_65535(logs[i], blk_kernel[i]);
-                    fwht_mod_65535_u16(logs.data(), block_);
+                    run_fwht_65535(logs.data(), block_);
+                    run_fwht_mul_65535(logs.data(), blk_kernel.data(), block_);
+                    run_fwht_65535(logs.data(), block_);
                     mini_lam_surv_tw_.resize(K_);
                     mini_inv_lam_d_tw_.resize(spill_d_);
                     for (uint32_t i = 0; i < K_; ++i) {
@@ -3155,6 +3567,26 @@ public:
                         mini_inv_lam_d_tw_[j] =
                             make_tower_twiddle(log_exp_->exp_tbl[kModulus16 - logs[K_ + j]], alpha_);
                     }
+                }
+            }
+        }
+        // Precompute per-block scaling factors c[block_dim_] / s_{block_dim_}(omega_{blk*block_})
+        // once via Montgomery batch inversion instead of per-tile inside decode (XFER-14).
+        if (M_ > 0u) {
+            const uint32_t num_blocks = n_par_ / block_;
+            block_factor_.assign(num_blocks, 0u);
+            block_factor_tw_.resize(num_blocks);
+            if (num_blocks > 1u) {
+                std::vector<uint16_t> dens(num_blocks - 1u), inv_dens(num_blocks - 1u);
+                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                    dens[blk - 1u] = eval_s(block_dim_, subspace_pt_[blk * block_]);
+                }
+                gf16_montgomery_batch_inv(dens.data(), inv_dens.data(), num_blocks - 1u, alpha_);
+                const uint16_t cb_val = c_[block_dim_];
+                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                    const uint16_t f = tower_mul(cb_val, inv_dens[blk - 1u], alpha_);
+                    block_factor_[blk] = f;
+                    block_factor_tw_[blk] = make_tower_twiddle(f, alpha_);
                 }
             }
         }
@@ -3367,7 +3799,7 @@ public:
             }
         }
 
-        const auto& sec = shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt_));
+        const auto& sec = get_shard_ec_for_portable(kt_);
         std::atomic<uint32_t> mismatch{0u};
 
         if (profile_ == PortableProfile::HighRate && M_ == 1u) {
@@ -3674,6 +4106,19 @@ private:
         return tower_mul(eval_s(j, x), b_inv_[j], alpha_);
     }
 
+    void run_fwht_65535(uint16_t* data, uint32_t n) const noexcept {
+        if (kt_->fwht_mod65535_u16) kt_->fwht_mod65535_u16(data, n);
+        else fwht_mod_65535_u16(data, n);
+    }
+
+    void run_fwht_mul_65535(uint16_t* dst, const uint16_t* ker, uint32_t n) const noexcept {
+        if (kt_->fwht_mul_mod65535_u16) {
+            kt_->fwht_mul_mod65535_u16(dst, ker, n);
+        } else {
+            for (uint32_t i = 0u; i < n; ++i) dst[i] = mul_mod_65535(dst[i], ker[i]);
+        }
+    }
+
     void eval_locator_logs(const uint8_t* erased_parent, uint16_t* out_logs) const noexcept {
         uint32_t cnt = 0;
         for (uint32_t i = 0; i < n_par_; ++i) cnt += (erased_parent[i] != 0);
@@ -3688,9 +4133,9 @@ private:
             return;
         }
         for (uint32_t i = 0; i < n_par_; ++i) out_logs[i] = erased_parent[i] ? uint16_t{1} : uint16_t{0};
-        fwht_mod_65535_u16(out_logs, n_par_);
-        for (uint32_t i = 0; i < n_par_; ++i) out_logs[i] = mul_mod_65535(out_logs[i], active_walsh_kernel_[i]);
-        fwht_mod_65535_u16(out_logs, n_par_);
+        run_fwht_65535(out_logs, n_par_);
+        run_fwht_mul_65535(out_logs, active_walsh_kernel_.data(), n_par_);
+        run_fwht_65535(out_logs, n_par_);
     }
 
     void load_slice(uint8_t* dst, const uint8_t* src, size_t off, size_t len) const noexcept {
@@ -4169,9 +4614,9 @@ private:
         uint8_t* cur = ws.data();
         uint8_t* erased_parent = cur;
         cur += align64(static_cast<size_t>(n_par_) * sizeof(uint8_t));
-        uint16_t* loc_logs = reinterpret_cast<uint16_t*>(cur);
+        uint16_t* loc_logs = start_lifetime_array<uint16_t>(cur, n_par_);
         cur += align64(static_cast<size_t>(n_par_) * sizeof(uint16_t));
-        TowerTwiddle* blk0_lam = reinterpret_cast<TowerTwiddle*>(cur);
+        TowerTwiddle* blk0_lam = start_lifetime_array<TowerTwiddle>(cur, block_);
 
         const uint32_t T = block_;
         const uint32_t num_blocks = n_par_ / T;
@@ -4206,7 +4651,6 @@ private:
             }
         }
         const bool need_blk0_rec = (blk0_rec_lim > 0u);
-        const uint16_t c_t = c_[block_dim_];
 
         return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
             uint8_t* h_later = slab;
@@ -4290,7 +4734,7 @@ private:
                 if (out_lim == 0u) continue;
                 std::memcpy(tmp, h_later, static_cast<size_t>(T) * len);
                 fft_rec(tmp, block_dim_, boff, len, out_lim);
-                const uint16_t bf = tower_div(c_t, eval_s(block_dim_, subspace_pt_[boff]), alpha_);
+                const uint16_t bf = block_factor_[blk];
                 for (uint32_t i = 0; i < out_lim; ++i) {
                     const uint32_t coord = boff + i;
                     if (erased_mask[coord - T]) {
@@ -4404,9 +4848,9 @@ private:
         uint8_t* cur = ws.data();
         uint8_t* erased_parent = cur;
         cur += align64(static_cast<size_t>(n_par_) * sizeof(uint8_t));
-        uint16_t* loc_logs = reinterpret_cast<uint16_t*>(cur);
+        uint16_t* loc_logs = start_lifetime_array<uint16_t>(cur, n_par_);
         cur += align64(static_cast<size_t>(n_par_) * sizeof(uint16_t));
-        TowerTwiddle* surv_lam = reinterpret_cast<TowerTwiddle*>(cur);
+        TowerTwiddle* surv_lam = start_lifetime_array<TowerTwiddle>(cur, n_par_);
 
         std::memset(erased_parent, 0, n_par_);
         for (uint32_t j = 0; j < K_; ++j) if (erased_mask[j]) erased_parent[j] = 1u;
@@ -4446,7 +4890,6 @@ private:
                 surv_lam[P + r] = make_tower_twiddle(log_exp_->exp_tbl[loc_logs[P + r]], alpha_);
             }
         }
-        const uint16_t c_p = c_[block_dim_];
 
         return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
             uint8_t* g = slab;
@@ -4478,8 +4921,7 @@ private:
                     } else std::memset(tmp + static_cast<size_t>(i) * len, 0, len);
                 }
                 ifft_rec(tmp, block_dim_, boff, len, in_lim);
-                const TowerTwiddle ftw = make_tower_twiddle(
-                    tower_div(c_p, eval_s(block_dim_, subspace_pt_[boff]), alpha_), alpha_);
+                const TowerTwiddle& ftw = block_factor_tw_[blk];
                 for (uint32_t i = 0; i < P; ++i) {
                     kt_->tower_scale_xor_planar(g + static_cast<size_t>(i) * len,
                                                 tmp + static_cast<size_t>(i) * len, ftw, len);
@@ -4588,9 +5030,9 @@ private:
     std::array<TowerTwiddle, 16> deriv_tw_{};
     std::array<std::array<uint16_t, 16>, 16> sbar_basis_{};
     std::array<std::vector<TowerTwiddle>, 16> stage_tw_{};
-    std::vector<uint16_t> subspace_pt_, subspace_log_, active_walsh_kernel_;
-    const PortableTowerLogExp* log_exp_ = nullptr;
-    std::vector<TowerTwiddle> spill_cauchy_tw_, mini_lam_surv_tw_, mini_inv_lam_d_tw_;
+    std::vector<uint16_t> subspace_pt_, subspace_log_, active_walsh_kernel_, block_factor_;
+    std::shared_ptr<const PortableTowerLogExp> log_exp_;
+    std::vector<TowerTwiddle> spill_cauchy_tw_, mini_lam_surv_tw_, mini_inv_lam_d_tw_, block_factor_tw_;
 };
 
 }  // namespace
@@ -4604,6 +5046,10 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
             return &get_portable_kernels_ssse3();
         case CHEETAH_ISA_AVX2:
             return &get_portable_kernels_avx2();
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+        case CHEETAH_ISA_AVX512:
+            return &get_portable_kernels_avx512();
+# endif
 #endif
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
@@ -4622,7 +5068,7 @@ std::unique_ptr<IErasureCodec> make_portable_codec(const ScheduleConfig& sc,
     }
     switch (sc.family) {
         case CodecFamily::Regime0_AffineGFNI:
-            if (sc.N <= 256u) {
+            if (sc.N <= 256u && sc.symbol_bits != 16u) {
                 return std::make_unique<PortableDirectGF256>(sc, kt);
             }
             return std::make_unique<PortableDirectGF65536>(sc, kt);

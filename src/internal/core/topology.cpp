@@ -9,8 +9,10 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -29,7 +31,114 @@ namespace cheetah_core {
 
 namespace {
 
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+struct PoolDiagAtomics {
+    std::atomic<uint64_t> dispatch_calls{0u};
+    std::atomic<uint64_t> worker_wakeups{0u};
+    std::atomic<uint64_t> futex_wakeups{0u};
+    std::atomic<uint64_t> evictions{0u};
+    std::atomic<uint64_t> ccd0_team_dispatches{0u};
+};
+PoolDiagAtomics g_pool_diag{};
+#endif
+
 #if defined(__linux__)
+
+struct ReusableCpuSet {
+    cpu_set_t stack_set{};
+    cpu_set_t* dyn_set = nullptr;
+    size_t set_bytes = sizeof(cpu_set_t);
+    size_t ncpus = static_cast<size_t>(CPU_SETSIZE);
+
+    explicit ReusableCpuSet(int max_cpu) noexcept {
+        if (max_cpu >= CPU_SETSIZE) {
+            const size_t need = static_cast<size_t>(max_cpu) + 1u;
+            dyn_set = CPU_ALLOC(need);
+            if (dyn_set) {
+                ncpus = need;
+                set_bytes = CPU_ALLOC_SIZE(need);
+            } else {
+                ncpus = 0u;
+                set_bytes = 0u;
+            }
+        }
+    }
+
+    ~ReusableCpuSet() noexcept {
+        if (dyn_set) {
+            CPU_FREE(dyn_set);
+        }
+    }
+
+    ReusableCpuSet(const ReusableCpuSet&) = delete;
+    ReusableCpuSet& operator=(const ReusableCpuSet&) = delete;
+
+    bool valid() const noexcept { return set_bytes > 0u; }
+
+    bool pin_single(int cpu_id, int* err_out = nullptr) noexcept {
+        if (err_out) *err_out = 0;
+        if (cpu_id < 0 || !valid() || static_cast<size_t>(cpu_id) >= ncpus) {
+            if (err_out) *err_out = EINVAL;
+            return false;
+        }
+        cpu_set_t* s = dyn_set ? dyn_set : &stack_set;
+        if (dyn_set) {
+            CPU_ZERO_S(set_bytes, s);
+            CPU_SET_S(static_cast<size_t>(cpu_id), set_bytes, s);
+        } else {
+            CPU_ZERO(s);
+            CPU_SET(cpu_id, s);
+        }
+        const int rc = pthread_setaffinity_np(pthread_self(), set_bytes, s);
+        if (err_out) *err_out = rc;
+        return rc == 0;
+    }
+
+    bool pin_many(const std::vector<int>& cpu_ids, int* err_out = nullptr) noexcept {
+        if (err_out) *err_out = 0;
+        if (!valid() || cpu_ids.empty()) {
+            if (err_out) *err_out = EINVAL;
+            return false;
+        }
+        cpu_set_t* s = dyn_set ? dyn_set : &stack_set;
+        if (dyn_set) {
+            CPU_ZERO_S(set_bytes, s);
+        } else {
+            CPU_ZERO(s);
+        }
+        bool any = false;
+        for (int c : cpu_ids) {
+            if (c < 0 || static_cast<size_t>(c) >= ncpus) {
+                if (err_out) *err_out = EINVAL;
+                return false;
+            }
+            if (dyn_set) {
+                CPU_SET_S(static_cast<size_t>(c), set_bytes, s);
+            } else {
+                CPU_SET(c, s);
+            }
+            any = true;
+        }
+        if (!any) {
+            if (err_out) *err_out = EINVAL;
+            return false;
+        }
+        const int rc = pthread_setaffinity_np(pthread_self(), set_bytes, s);
+        if (err_out) *err_out = rc;
+        return rc == 0;
+    }
+};
+
+int linux_sched_getaffinity_cb(size_t set_sz, cpu_set_t* set, void*) noexcept {
+    if (sched_getaffinity(0, set_sz, set) == 0) {
+        return 0;
+    }
+    return (errno != 0) ? errno : EIO;
+}
+
+std::optional<std::vector<int>> query_allowed_cpus(int max_cpu_hint) {
+    return detail::query_allowed_cpus_with_fn(max_cpu_hint, linux_sched_getaffinity_cb, nullptr);
+}
 
 bool read_sysfs_string(const std::string& path, std::string& out) {
     std::ifstream f(path);
@@ -172,41 +281,6 @@ std::vector<int> list_online_cpus() {
     return cpus;
 }
 
-std::vector<int> query_allowed_cpus(int max_cpu_hint) {
-    std::vector<int> allowed;
-    const size_t ncpus = static_cast<size_t>(std::max<int>(CPU_SETSIZE, max_cpu_hint + 1));
-    ScopedCpuSet set(CPU_ALLOC(ncpus));
-    if (!set.set) {
-        return allowed;
-    }
-    const size_t set_sz = CPU_ALLOC_SIZE(ncpus);
-    CPU_ZERO_S(set_sz, set.set);
-    if (sched_getaffinity(0, set_sz, set.set) == 0) {
-        for (size_t c = 0; c < ncpus; ++c) {
-            if (CPU_ISSET_S(c, set_sz, set.set)) {
-                allowed.push_back(static_cast<int>(c));
-            }
-        }
-    }
-    return allowed;
-}
-
-std::vector<int> intersect_with_affinity(const std::vector<int>& online) {
-    if (online.empty()) {
-        return online;
-    }
-    const std::vector<int> allowed = query_allowed_cpus(online.back());
-    if (allowed.empty()) {
-        return online;
-    }
-    std::vector<int> out;
-    out.reserve(std::min(online.size(), allowed.size()));
-    std::set_intersection(online.begin(), online.end(),
-                          allowed.begin(), allowed.end(),
-                          std::back_inserter(out));
-    return out.empty() ? online : out;
-}
-
 std::map<int, int> discover_cpu_to_numa(int& num_numa_nodes_out) {
     std::map<int, int> cpu_numa;
     int count = 0;
@@ -275,83 +349,12 @@ HardwareTopology make_fallback_topology() {
     return topo;
 }
 
-// Portable frequency-exact ~1.5 ms spin-hold deadline helper for worker_loop.
-// Uses steady_clock (Linux vDSO CLOCK_MONOTONIC / macOS mach_absolute_time / Win32 QPC —
-// zero kernel syscalls) so idle spinning stays strictly below Linux EEVDF's 3 ms base slice
-// on every CPU regardless of TSC frequency, while keeping back-to-back dispatches hot.
-inline uint64_t read_spin_clock_ns() noexcept {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-}
-inline uint64_t spin_hold_window_ns() noexcept {
-    return 1500000ULL;  // Exact 1.5 ms in nanoseconds
-}
-
-}  // namespace
-
-std::vector<int> parse_cpu_list(const char* text) {
-    std::vector<int> out;
-    if (!text) {
-        return out;
-    }
-    auto parse_nonneg_int = [](const char*& cur, int& val_out) noexcept -> bool {
-        if (*cur < '0' || *cur > '9') {
-            return false;
-        }
-        uint64_t acc = 0u;
-        while (*cur >= '0' && *cur <= '9') {
-            const uint64_t d = static_cast<uint64_t>(*cur - '0');
-            if (acc > (static_cast<uint64_t>(std::numeric_limits<int>::max()) - d) / UINT64_C(10)) {
-                return false;
-            }
-            acc = acc * UINT64_C(10) + d;
-            ++cur;
-        }
-        val_out = static_cast<int>(acc);
-        return true;
-    };
-    const char* p = text;
-    while (*p != '\0') {
-        while (*p != '\0' && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
-            ++p;
-        }
-        if (*p == '\0') {
-            break;
-        }
-        int lo = 0;
-        if (!parse_nonneg_int(p, lo)) {
-            break;
-        }
-        if (*p == '-') {
-            ++p;
-            int hi = 0;
-            if (!parse_nonneg_int(p, hi) || hi < lo || (hi - lo) > 65536) {
-                break;
-            }
-            for (int64_t c = static_cast<int64_t>(lo); c <= static_cast<int64_t>(hi); ++c) {
-                out.push_back(static_cast<int>(c));
-            }
-        } else {
-            out.push_back(lo);
-        }
-    }
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
-    return out;
-}
-
-HardwareTopology discover_topology() {
-#if !defined(__linux__)
-    return make_fallback_topology();
-#else
-    HardwareTopology topo{};
-    std::vector<int> cpus = intersect_with_affinity(list_online_cpus());
+#if defined(__linux__)
+HardwareTopology discover_topology_for_cpus(const std::vector<int>& cpus) {
     if (cpus.empty()) {
-        return make_fallback_topology();
+        return detail::make_single_thread_fallback_topology();
     }
-
+    HardwareTopology topo{};
     topo.num_logical_cpus = static_cast<int>(cpus.size());
     const auto cpu_numa = discover_cpu_to_numa(topo.num_numa_nodes);
 
@@ -492,24 +495,166 @@ HardwareTopology discover_topology() {
         ccd.all_cpus.insert(ccd.all_cpus.end(), ccd.smt_cpus.begin(), ccd.smt_cpus.end());
     }
     return topo;
-#endif
+}
+#endif  // defined(__linux__)
+
+// Portable frequency-exact ~1.5 ms spin-hold deadline helper for worker_loop.
+// Uses steady_clock (Linux vDSO CLOCK_MONOTONIC / macOS mach_absolute_time / Win32 QPC —
+// zero kernel syscalls) so idle spinning stays strictly below Linux EEVDF's 3 ms base slice
+// on every CPU regardless of TSC frequency, while keeping back-to-back dispatches hot.
+inline uint64_t read_spin_clock_ns() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+inline uint64_t spin_hold_window_ns() noexcept {
+    return 1500000ULL;  // Exact 1.5 ms in nanoseconds
 }
 
-HardwareTopology filter_topology_by_affinity(const HardwareTopology& base) {
-#if !defined(__linux__)
-    return base;
-#else
-    int max_cpu = 0;
-    for (const auto& core : base.cores) {
-        max_cpu = std::max(max_cpu, core.primary_cpu);
-        for (int sib : core.smt_sibling_cpus) {
-            max_cpu = std::max(max_cpu, sib);
+}  // namespace
+
+std::vector<int> parse_cpu_list(const char* text) {
+    std::vector<int> out;
+    if (!text) {
+        return out;
+    }
+    auto parse_nonneg_int = [](const char*& cur, int& val_out) noexcept -> bool {
+        if (*cur < '0' || *cur > '9') {
+            return false;
+        }
+        uint64_t acc = 0u;
+        while (*cur >= '0' && *cur <= '9') {
+            const uint64_t d = static_cast<uint64_t>(*cur - '0');
+            if (acc > (static_cast<uint64_t>(std::numeric_limits<int>::max()) - d) / UINT64_C(10)) {
+                return false;
+            }
+            acc = acc * UINT64_C(10) + d;
+            ++cur;
+        }
+        val_out = static_cast<int>(acc);
+        return true;
+    };
+    const char* p = text;
+    while (*p != '\0') {
+        while (*p != '\0' && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        int lo = 0;
+        if (!parse_nonneg_int(p, lo)) {
+            break;
+        }
+        if (*p == '-') {
+            ++p;
+            int hi = 0;
+            if (!parse_nonneg_int(p, hi) || hi < lo || (hi - lo) > 65536) {
+                break;
+            }
+            for (int64_t c = static_cast<int64_t>(lo); c <= static_cast<int64_t>(hi); ++c) {
+                out.push_back(static_cast<int>(c));
+            }
+        } else {
+            out.push_back(lo);
         }
     }
-    const std::vector<int> allowed = query_allowed_cpus(max_cpu);
-    if (allowed.empty()) {
-        return base;
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+namespace detail {
+
+#if defined(__linux__)
+std::optional<std::vector<int>> query_allowed_cpus_with_fn(
+    int max_cpu_hint, AffinityQueryFn fn, void* user) {
+    if (!fn) {
+        return std::nullopt;
     }
+    constexpr size_t kMaxCpus = size_t{1u} << 20u;  // Up to 1,048,576 CPUs (128 KiB mask)
+    size_t ncpus = static_cast<size_t>(CPU_SETSIZE);
+    if (max_cpu_hint >= 0) {
+        const size_t hint_cpus = static_cast<size_t>(max_cpu_hint) + 1u;
+        while (ncpus < hint_cpus && ncpus <= (kMaxCpus / 2u)) {
+            ncpus *= 2u;
+        }
+        if (ncpus < hint_cpus) {
+            ncpus = std::min<size_t>(hint_cpus, kMaxCpus);
+        }
+    }
+    while (ncpus <= kMaxCpus) {
+        ScopedCpuSet set(CPU_ALLOC(ncpus));
+        if (!set.set) {
+            return std::nullopt;
+        }
+        const size_t set_sz = CPU_ALLOC_SIZE(ncpus);
+        CPU_ZERO_S(set_sz, set.set);
+        const int err = fn(set_sz, set.set, user);
+        if (err == 0) {
+            std::vector<int> allowed;
+            for (size_t c = 0u; c < ncpus; ++c) {
+                if (CPU_ISSET_S(c, set_sz, set.set)) {
+                    allowed.push_back(static_cast<int>(c));
+                }
+            }
+            if (allowed.empty()) {
+                return std::nullopt;
+            }
+            return allowed;
+        }
+        if (err != EINVAL || ncpus > (kMaxCpus / 2u)) {
+            return std::nullopt;
+        }
+        ncpus *= 2u;
+    }
+    return std::nullopt;
+}
+#endif
+
+HardwareTopology make_single_thread_fallback_topology(const CacheSummary* caches) {
+    HardwareTopology topo{};
+    topo.num_logical_cpus = 1;
+    topo.num_physical_cores = 1;
+    topo.num_ccds = 1;
+    topo.num_numa_nodes = 1;
+    topo.smt_enabled = false;
+    if (caches) {
+        topo.caches = *caches;
+    } else {
+        topo.caches.cache_line_bytes = 64;
+    }
+    const int cur = current_cpu_id();
+    const int cpu = (cur >= 0) ? cur : 0;
+    PhysicalCoreInfo core{};
+    core.physical_core_id = cpu;
+    core.ccd_id = 0;
+    core.numa_node = 0;
+    core.primary_cpu = cpu;
+    core.smt_sibling_cpu = -1;
+    topo.cores.push_back(core);
+
+    CcdDomain ccd{};
+    ccd.ccd_id = 0;
+    ccd.numa_node = 0;
+    ccd.l3_bytes = topo.caches.l3_bytes_per_ccd;
+    ccd.physical_core_indices.push_back(0);
+    ccd.primary_cpus.push_back(cpu);
+    ccd.all_cpus.push_back(cpu);
+    topo.ccds.push_back(std::move(ccd));
+    return topo;
+}
+
+HardwareTopology filter_topology_with_optional_affinity(
+    const HardwareTopology& base,
+    const std::optional<std::vector<int>>& allowed_opt) {
+    // BUG-05: Never silently broaden to all CPUs on affinity query failure!
+    // Fall back safely to 1-thread unpinned execution, honoring kernel cpuset limits.
+    if (!allowed_opt.has_value() || allowed_opt->empty()) {
+        return make_single_thread_fallback_topology(&base.caches);
+    }
+    const std::vector<int>& allowed = *allowed_opt;
     auto is_allowed = [&](int cpu) -> bool {
         return std::binary_search(allowed.begin(), allowed.end(), cpu);
     };
@@ -564,8 +709,7 @@ HardwareTopology filter_topology_by_affinity(const HardwareTopology& base) {
     }
 
     if (out.cores.empty()) {
-        // Fallback if current affinity contains CPUs absent from cached base topology.
-        return discover_topology();
+        return make_single_thread_fallback_topology(&base.caches);
     }
 
     for (auto& ccd : out.ccds) {
@@ -576,6 +720,132 @@ HardwareTopology filter_topology_by_affinity(const HardwareTopology& base) {
     out.num_physical_cores = static_cast<int>(out.cores.size());
     out.num_ccds = static_cast<int>(out.ccds.size());
     return out;
+}
+
+}  // namespace detail
+
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+PoolDiagCounters get_pool_diag() noexcept {
+    PoolDiagCounters out{};
+    out.dispatch_calls = g_pool_diag.dispatch_calls.load(std::memory_order_relaxed);
+    out.worker_wakeups = g_pool_diag.worker_wakeups.load(std::memory_order_relaxed);
+    out.futex_wakeups = g_pool_diag.futex_wakeups.load(std::memory_order_relaxed);
+    out.evictions = g_pool_diag.evictions.load(std::memory_order_relaxed);
+    out.ccd0_team_dispatches = g_pool_diag.ccd0_team_dispatches.load(std::memory_order_relaxed);
+    return out;
+}
+
+void reset_pool_diag() noexcept {
+    g_pool_diag.dispatch_calls.store(0u, std::memory_order_relaxed);
+    g_pool_diag.worker_wakeups.store(0u, std::memory_order_relaxed);
+    g_pool_diag.futex_wakeups.store(0u, std::memory_order_relaxed);
+    g_pool_diag.evictions.store(0u, std::memory_order_relaxed);
+    g_pool_diag.ccd0_team_dispatches.store(0u, std::memory_order_relaxed);
+}
+
+void PinnedThreadPool::record_ccd0_team_dispatch() noexcept {
+    g_pool_diag.ccd0_team_dispatches.fetch_add(1u, std::memory_order_relaxed);
+}
+#endif
+
+HardwareTopology discover_online_topology() {
+#if !defined(__linux__)
+    return make_fallback_topology();
+#else
+    const std::vector<int> online = list_online_cpus();
+    if (online.empty()) {
+        return make_fallback_topology();
+    }
+    return discover_topology_for_cpus(online);
+#endif
+}
+
+HardwareTopology discover_topology() {
+#if !defined(__linux__)
+    return make_fallback_topology();
+#else
+    const std::vector<int> online = list_online_cpus();
+    if (online.empty()) {
+        // BUG-05: Even if sysfs online CPU enumeration fails, NEVER broaden to unrestricted
+        // hardware_concurrency(); derive strictly from live sched_getaffinity or 1T fallback.
+        const auto allowed_only = query_allowed_cpus(CPU_SETSIZE - 1);
+        if (!allowed_only.has_value() || allowed_only->empty()) {
+            return detail::make_single_thread_fallback_topology();
+        }
+        return discover_topology_for_cpus(*allowed_only);
+    }
+    const auto allowed_opt = query_allowed_cpus(online.back());
+    // BUG-05: Never silently broaden to all online CPUs on affinity query failure!
+    if (!allowed_opt.has_value() || allowed_opt->empty()) {
+        return detail::make_single_thread_fallback_topology();
+    }
+    std::vector<int> eligible;
+    eligible.reserve(std::min(online.size(), allowed_opt->size()));
+    std::set_intersection(online.begin(), online.end(),
+                          allowed_opt->begin(), allowed_opt->end(),
+                          std::back_inserter(eligible));
+    if (eligible.empty()) {
+        return detail::make_single_thread_fallback_topology();
+    }
+    return discover_topology_for_cpus(eligible);
+#endif
+}
+
+HardwareTopology filter_topology_by_affinity(const HardwareTopology& base) {
+#if !defined(__linux__)
+    return base;
+#else
+    int max_cpu = 0;
+    for (const auto& core : base.cores) {
+        max_cpu = std::max(max_cpu, core.primary_cpu);
+        for (int sib : core.smt_sibling_cpus) {
+            max_cpu = std::max(max_cpu, sib);
+        }
+    }
+    const auto allowed_opt = query_allowed_cpus(max_cpu);
+    if (!allowed_opt.has_value() || allowed_opt->empty()) {
+        return detail::make_single_thread_fallback_topology(&base.caches);
+    }
+
+    // Check if any allowed CPU is missing from `base` (e.g., CPU hot-plugged online after
+    // cached snapshot or caller passed an already-narrowed topology): if so, fall back to
+    // fresh discovery intersected strictly with `allowed_opt` (never broadening!).
+    bool all_allowed_in_base = true;
+    for (int c : *allowed_opt) {
+        bool found = false;
+        for (const auto& core : base.cores) {
+            if (core.primary_cpu == c) {
+                found = true;
+                break;
+            }
+            for (int sib : core.smt_sibling_cpus) {
+                if (sib == c) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        if (!found) {
+            all_allowed_in_base = false;
+            break;
+        }
+    }
+    if (!all_allowed_in_base) {
+        const std::vector<int> online = list_online_cpus();
+        if (!online.empty()) {
+            std::vector<int> eligible;
+            eligible.reserve(std::min(online.size(), allowed_opt->size()));
+            std::set_intersection(online.begin(), online.end(),
+                                  allowed_opt->begin(), allowed_opt->end(),
+                                  std::back_inserter(eligible));
+            if (!eligible.empty()) {
+                return discover_topology_for_cpus(eligible);
+            }
+        }
+    }
+
+    return detail::filter_topology_with_optional_affinity(base, allowed_opt);
 #endif
 }
 
@@ -1106,21 +1376,40 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
 
     // Build CCD-local subset order: slot 0 first, then all remaining pool members sharing
     // slot 0's hardware CCD (even after caller-CPU swap!), then remaining CCDs contiguously.
+    // Also precompute ccd_local_ccd_rank_ and ccd_local_prefix_threads_ so subset 2D-CCD
+    // hybrid dispatch wakes ONLY the exact participating CCD teams (POLISH-02).
     ccd_local_order_.clear();
     ccd_local_order_.reserve(num_threads_);
-    ccd_local_order_.push_back(0u);
+    ccd_local_ccd_rank_.assign(num_active_ccds_, 0u);
+    ccd_local_prefix_threads_.clear();
+    ccd_local_prefix_threads_.reserve(num_active_ccds_ + 1u);
+    ccd_local_prefix_threads_.push_back(0u);
+
+    uint32_t local_ccd_rank = 0u;
     const int slot0_ccd = contexts_[0].hardware_ccd_id;
+    const uint32_t slot0_ccd_idx = contexts_[0].ccd_index;
+    ccd_local_ccd_rank_[slot0_ccd_idx] = local_ccd_rank++;
+    ccd_local_order_.push_back(0u);
     auto it0 = hw_ccd_to_tids.find(slot0_ccd);
     if (it0 != hw_ccd_to_tids.end()) {
         for (uint32_t tid : it0->second) {
             if (tid != 0u) ccd_local_order_.push_back(tid);
         }
     }
+    ccd_local_prefix_threads_.push_back(static_cast<uint32_t>(ccd_local_order_.size()));
+
+    uint32_t scan_ccd_idx = 0u;
     for (const auto& [hw_ccd, tids] : hw_ccd_to_tids) {
-        if (hw_ccd == slot0_ccd) continue;
+        if (hw_ccd == slot0_ccd) {
+            ++scan_ccd_idx;
+            continue;
+        }
+        ccd_local_ccd_rank_[scan_ccd_idx] = local_ccd_rank++;
         for (uint32_t tid : tids) {
             if (tid != 0u) ccd_local_order_.push_back(tid);
         }
+        ccd_local_prefix_threads_.push_back(static_cast<uint32_t>(ccd_local_order_.size()));
+        ++scan_ccd_idx;
     }
 
     // Exception-safe startup guard created BEFORE narrowing caller affinity or allocating
@@ -1156,11 +1445,12 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         }
     } guard{this, ready};
 
+    bool caller_pin_ok = !pin_caller_thread;
 #if defined(__linux__)
     if (pin_caller_thread) {
         owner_pthread_ = pthread_self();
         size_t ncpus = static_cast<size_t>(CPU_SETSIZE);
-        constexpr size_t kMaxCpus = 65536u;
+        constexpr size_t kMaxCpus = size_t{1u} << 20u;
         while (ncpus <= kMaxCpus) {
             cpu_set_t* set = CPU_ALLOC(ncpus);
             if (!set) {
@@ -1183,13 +1473,14 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         }
         // Only narrow caller affinity if we successfully saved the original mask to restore.
         if (caller_affinity_saved_) {
-            (void)pin_current_thread_to_cpu(assigned_cpus_[0]);
+            caller_pin_ok = pin_current_thread_to_cpu(assigned_cpus_[0]);
         }
     }
 #else
     (void)pin_caller_thread;
 #endif
 
+    pinning_ok_.store(caller_pin_ok, std::memory_order_relaxed);
     if (num_threads_ > 1u) {
         workers_.reserve(num_threads_ - 1u);
 
@@ -1274,22 +1565,21 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
             }
             workers_.emplace_back([this, tid, &ready, pin_caller_thread, initial_caller_cpu,
                                    ccd_mask = std::move(ccd_mask)]() {
-                if (pin_caller_thread || ccd_mask.size() <= 1u) {
-                    (void)pin_current_thread_to_cpu(assigned_cpus_[tid]);
-                } else {
-                    if (assigned_cpus_[tid] != initial_caller_cpu) {
-                        (void)pin_current_thread_to_cpu(assigned_cpus_[tid]);
-                    }
-                    (void)pin_current_thread_to_cpus(ccd_mask);
-                }
-                worker_slots_[tid].last_cpu.store(current_cpu_id(), std::memory_order_relaxed);
-                ready.fetch_add(1u, std::memory_order_release);
-                worker_loop(tid, !pin_caller_thread, ccd_mask);
+                worker_loop(tid, pin_caller_thread, initial_caller_cpu, ready, ccd_mask);
             });
         }
         while (ready.load(std::memory_order_acquire) < num_threads_ - 1u) {
             cpu_relax();
         }
+        // Synchronizes-with every worker's ready.fetch_add(release) after initial pinning.
+        bool all_workers_pinned = true;
+        for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
+            if (worker_slots_[tid].pinning_ok.load(std::memory_order_relaxed) == 0u) {
+                all_workers_pinned = false;
+                break;
+            }
+        }
+        pinning_ok_.store(caller_pin_ok && all_workers_pinned, std::memory_order_relaxed);
     }
     guard.committed = true;
 }
@@ -1349,12 +1639,48 @@ PinnedThreadPool::~PinnedThreadPool() {
 }
 
 void PinnedThreadPool::worker_loop(uint32_t tid,
-                                   bool allow_evict,
+                                   bool pin_caller_thread,
+                                   int initial_caller_cpu,
+                                   std::atomic<uint32_t>& ready,
                                    const std::vector<int>& ccd_mask) {
     const uint64_t spin_window = spin_hold_window_ns();
     constexpr int kSpinCheckChunk = 128;
     const ThreadContext& ctx = contexts_[tid];
     WorkerSlot& slot = worker_slots_[tid];
+    const bool allow_evict = !pin_caller_thread;
+
+    // BUG-06: Pre-allocate reusable cpu_set_t ONCE at worker startup (zero hot-path
+    // CPU_ALLOC/CPU_FREE even when assigned or alternate CPU IDs >= CPU_SETSIZE) and
+    // track pinning_ok cleanly so EPERM/EACCES never spams futile repin syscalls.
+    bool worker_pinning_ok = false;
+#if defined(__linux__)
+    int max_pin_cpu = assigned_cpus_[tid];
+    for (int c : ccd_mask) {
+        if (c > max_pin_cpu) {
+            max_pin_cpu = c;
+        }
+    }
+    ReusableCpuSet pin_set(max_pin_cpu);
+    int pin_err = 0;
+    if (pin_caller_thread || ccd_mask.size() <= 1u) {
+        worker_pinning_ok = pin_set.pin_single(assigned_cpus_[tid], &pin_err);
+    } else {
+        if (assigned_cpus_[tid] != initial_caller_cpu) {
+            (void)pin_set.pin_single(assigned_cpus_[tid], &pin_err);
+        }
+        worker_pinning_ok = pin_set.pin_many(ccd_mask, &pin_err);
+    }
+    (void)pin_err;
+#else
+    (void)pin_caller_thread;
+    (void)initial_caller_cpu;
+    (void)ccd_mask;
+#endif
+    slot.pinning_ok.store(worker_pinning_ok ? uint8_t{1u} : uint8_t{0u},
+                          std::memory_order_relaxed);
+    slot.last_cpu.store(current_cpu_id(), std::memory_order_relaxed);
+    ready.fetch_add(1u, std::memory_order_release);
+
     uint32_t seen_epoch = 0;
     bool skip_next_spin = false;
 
@@ -1406,21 +1732,33 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
             const int avoid_cpu = slot.evict_cpu.load(std::memory_order_relaxed);
             if (avoid_cpu >= 0 && current_cpu_id() == avoid_cpu) {
                 bool migrated = false;
-                if (allow_evict && ccd_mask.size() > 1u) {
-                    // Pin directly to an alternate CPU in ccd_mask without re-enabling
-                    // avoid_cpu so the scheduler cannot drift this worker back onto the
-                    // caller's CPU; if the caller later moves to alt_cpu, this same loop
-                    // selects another CPU from ccd_mask.
+#if defined(__linux__)
+                if (allow_evict && worker_pinning_ok && ccd_mask.size() > 1u) {
+                    // Pin directly to an alternate CPU in ccd_mask using the pre-allocated
+                    // cpu_set_t (zero hot-path allocations!) without re-enabling avoid_cpu.
                     for (int alt_cpu : ccd_mask) {
                         if (alt_cpu >= 0 && alt_cpu != avoid_cpu) {
-                            if (pin_current_thread_to_cpu(alt_cpu)) {
+                            int ev_err = 0;
+                            if (pin_set.pin_single(alt_cpu, &ev_err)) {
                                 slot.last_cpu.store(alt_cpu, std::memory_order_relaxed);
                                 migrated = true;
+# if defined(CHEETAH_ENABLE_POOL_DIAG)
+                                g_pool_diag.evictions.fetch_add(1u, std::memory_order_relaxed);
+# endif
+                                break;
+                            }
+                            if (ev_err == EPERM || ev_err == EACCES) {
+                                worker_pinning_ok = false;
+                                slot.pinning_ok.store(0u, std::memory_order_relaxed);
+                                pinning_ok_.store(false, std::memory_order_relaxed);
                                 break;
                             }
                         }
                     }
                 }
+#else
+                (void)allow_evict;
+#endif
                 if (!migrated) {
                     skip_next_spin = true;
                 }
@@ -1433,6 +1771,13 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
                                               ErasedSubsetTaskFn fn,
                                               void* user_data) {
     const uint32_t nt = std::max<uint32_t>(1u, std::min<uint32_t>(active_t, num_threads_));
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+    g_pool_diag.dispatch_calls.fetch_add(1u, std::memory_order_relaxed);
+    if (nt > 1u) {
+        g_pool_diag.worker_wakeups.fetch_add(static_cast<uint64_t>(nt - 1u),
+                                             std::memory_order_relaxed);
+    }
+#endif
     current_fn_ = fn;
     current_data_ = user_data;
 
@@ -1445,6 +1790,9 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         slot.target_epoch = target;
         slot.wake_epoch.store(target, std::memory_order_seq_cst);
         if (slot.sleeping.load(std::memory_order_seq_cst) != 0u) {
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+            g_pool_diag.futex_wakeups.fetch_add(1u, std::memory_order_relaxed);
+#endif
             slot.wake_epoch.notify_one();
         }
     }

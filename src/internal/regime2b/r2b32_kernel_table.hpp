@@ -217,6 +217,65 @@ struct R2B32LocatorOps {
                                 uint32_t num_runs,
                                 size_t run_bytes,
                                 size_t run_stride) noexcept;
+
+    // Optional multi-output LinTw32 / delayed 3-product Karatsuba accumulators (XFER-03/04).
+    // All default to nullptr so Track 3 & Track 4 remain 100% decoupled; orchestrator falls
+    // back to bary32_accum_{1,2}_lin / Tower32Twiddle when nullptr.
+    // Preserves full 128B [32B x 4] planar packets + optional 64B [16B x 4] quarter-lane tail.
+    void (*bary32_accum_3_lin)(uint8_t* const* __restrict dsts,
+                               const uint8_t* const* __restrict srcs,
+                               const LinTw32* __restrict tw0,
+                               const LinTw32* __restrict tw1,
+                               const LinTw32* __restrict tw2,
+                               uint32_t count, size_t len,
+                               bool first_batch, bool nt_store) noexcept = nullptr;
+    void (*bary32_accum_4_lin)(uint8_t* const* __restrict dsts,
+                               const uint8_t* const* __restrict srcs,
+                               const LinTw32* __restrict tw0,
+                               const LinTw32* __restrict tw1,
+                               const LinTw32* __restrict tw2,
+                               const LinTw32* __restrict tw3,
+                               uint32_t count, size_t len,
+                               bool first_batch, bool nt_store) noexcept = nullptr;
+    void (*bary32_accum_1_dk_lin)(uint8_t* __restrict dst0,
+                                  const uint8_t* const* __restrict srcs,
+                                  const LinTw32* __restrict tw0,
+                                  uint32_t count, size_t len,
+                                  bool first_batch, bool nt_store) noexcept = nullptr;
+    void (*bary32_accum_2_dk_lin)(uint8_t* __restrict dst0,
+                                  uint8_t* __restrict dst1,
+                                  const uint8_t* const* __restrict srcs,
+                                  const LinTw32* __restrict tw0,
+                                  const LinTw32* __restrict tw1,
+                                  uint32_t count, size_t len,
+                                  bool first_batch, bool nt_store) noexcept = nullptr;
+    void (*bary32_accum_3_dk_lin)(uint8_t* const* __restrict dsts,
+                                  const uint8_t* const* __restrict srcs,
+                                  const LinTw32* __restrict tw0,
+                                  const LinTw32* __restrict tw1,
+                                  const LinTw32* __restrict tw2,
+                                  uint32_t count, size_t len,
+                                  bool first_batch, bool nt_store) noexcept = nullptr;
+    void (*bary32_accum_4_dk_lin)(uint8_t* const* __restrict dsts,
+                                  const uint8_t* const* __restrict srcs,
+                                  const LinTw32* __restrict tw0,
+                                  const LinTw32* __restrict tw1,
+                                  const LinTw32* __restrict tw2,
+                                  const LinTw32* __restrict tw3,
+                                  uint32_t count, size_t len,
+                                  bool first_batch, bool nt_store) noexcept = nullptr;
+
+    // Optional genuine-GF(2^32) fused 2-stage Radix-4 row butterfly (XFER-19; nullptr => R2 fallback).
+    void (*tower32_r4_rows_lin)(uint8_t* p0_base,
+                                uint8_t* p1_base,
+                                uint8_t* p2_base,
+                                uint8_t* p3_base,
+                                uint32_t nrows,
+                                size_t stride,
+                                const LinTw32& tw02,
+                                const LinTw32& tw01,
+                                const LinTw32& tw23,
+                                bool forward) noexcept = nullptr;
 };
 
 struct R2B32KernelTable {
@@ -330,6 +389,43 @@ struct R2B32KernelTable {
 
     // Explicit streaming non-temporal store capability (requires distinct store_mem_nt + sfence).
     bool has_nt_stores = false;
+
+    // Optional GF(2^16)-subfield-factored GF(2^32) residual accumulators (ALGO-08 / XFER-09).
+    // All weights in `tw*` lie in GF(2^16) < GF(2^32) (6 byte muls / 4B symbol vs 9).
+    // Mandatory P0 wire-layout split:
+    //   - `len & ~127`: full 128B GF(2^32) packets [32B b0 | 32B b1 | 32B b2 | 32B b3]
+    //     processed as two independent 64B GF(2^16) pairs (b0,b1) and (b2,b3).
+    //   - `len & 64`: terminal 64B quarter-lane tail [16B b0 | 16B b1 | 16B b2 | 16B b3]
+    //     MUST be processed as two 16B-plane GF(2^16) pairs (b0,b1) and (b2,b3), NEVER
+    //     as a 32B-plane GF(2^16) ALTMAP packet!
+    // Default to nullptr; orchestrator falls back cleanly to LinTw32 / Tower32Twiddle.
+    void (*bary32_accum_1_gf16sub)(uint8_t* __restrict dst0,
+                                   const uint8_t* const* __restrict srcs,
+                                   const TowerTwiddle* __restrict tw0,
+                                   uint32_t count, size_t len,
+                                   bool first_batch, bool nt_store) noexcept = nullptr;
+    void (*bary32_accum_2_gf16sub)(uint8_t* __restrict dst0,
+                                   uint8_t* __restrict dst1,
+                                   const uint8_t* const* __restrict srcs,
+                                   const TowerTwiddle* __restrict tw0,
+                                   const TowerTwiddle* __restrict tw1,
+                                   uint32_t count, size_t len,
+                                   bool first_batch, bool nt_store) noexcept = nullptr;
+    void (*bary32_accum_3_gf16sub)(uint8_t* const* __restrict dsts,
+                                   const uint8_t* const* __restrict srcs,
+                                   const TowerTwiddle* __restrict tw0,
+                                   const TowerTwiddle* __restrict tw1,
+                                   const TowerTwiddle* __restrict tw2,
+                                   uint32_t count, size_t len,
+                                   bool first_batch, bool nt_store) noexcept = nullptr;
+    void (*bary32_accum_4_gf16sub)(uint8_t* const* __restrict dsts,
+                                   const uint8_t* const* __restrict srcs,
+                                   const TowerTwiddle* __restrict tw0,
+                                   const TowerTwiddle* __restrict tw1,
+                                   const TowerTwiddle* __restrict tw2,
+                                   const TowerTwiddle* __restrict tw3,
+                                   uint32_t count, size_t len,
+                                   bool first_batch, bool nt_store) noexcept = nullptr;
 };
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

@@ -1,15 +1,17 @@
 """Cheetah-RS: High-throughput MDS Reed-Solomon erasure coding and error correction.
 
 Supports exact MDS erasure coding and shard-level errors-and-erasures correction
-(``2*e + s <= R``) up to ``16,777,216`` shards with a 100% pure-``(k, r)``
-bit-identical wire format across x86 AVX-512+GFNI, AVX2+GFNI, AVX2, SSSE3,
-ARM NEON, and portable Scalar backends.
+(``2*e + s <= R``) up to ``16,777,216`` shards with a 100% deterministic
+``(k, r, resolved_engine)`` bit-identical wire format (``Engine.AUTO`` resolves
+deterministically from ``(k, r)`` alone) across x86 AVX-512+GFNI, AVX2+GFNI,
+AVX-512, AVX2, SSSE3, ARM NEON, and portable Scalar backends.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
+from operator import index as _operator_index
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 from . import _cheetah_rs as _c
@@ -77,6 +79,7 @@ class CpuIsa(IntEnum):
     AVX2_GFNI = 4
     NEON = 5
     AVX512_GFNI = 6
+    AVX512 = 7
 
 
 class DecodeFlags(IntFlag):
@@ -127,8 +130,16 @@ _ISA_STR_MAP = {
     "neon": CpuIsa.NEON,
     "avx512_gfni": CpuIsa.AVX512_GFNI,
     "avx512-gfni": CpuIsa.AVX512_GFNI,
-    "avx512": CpuIsa.AVX512_GFNI,
+    "avx512": CpuIsa.AVX512,
+    "avx512_nogfni": CpuIsa.AVX512,
+    "avx512-nogfni": CpuIsa.AVX512,
 }
+
+
+def _strict_int(value: object, name: str) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer, not bool")
+    return _operator_index(value)
 
 
 def _coerce_engine(engine: Union[Engine, int, str]) -> int:
@@ -137,7 +148,7 @@ def _coerce_engine(engine: Union[Engine, int, str]) -> int:
         if key not in _ENGINE_STR_MAP:
             raise InvalidArgumentError(f"unknown engine name: {engine!r}")
         return int(_ENGINE_STR_MAP[key])
-    return int(engine)
+    return _strict_int(engine, "engine")
 
 
 def _coerce_isa(cpu_isa: Union[CpuIsa, int, str]) -> int:
@@ -146,7 +157,7 @@ def _coerce_isa(cpu_isa: Union[CpuIsa, int, str]) -> int:
         if key not in _ISA_STR_MAP:
             raise InvalidArgumentError(f"unknown cpu_isa name: {cpu_isa!r}")
         return int(_ISA_STR_MAP[key])
-    return int(cpu_isa)
+    return _strict_int(cpu_isa, "cpu_isa")
 
 
 def is_supported() -> bool:
@@ -166,59 +177,66 @@ def supported_isas() -> Tuple[CpuIsa, ...]:
 
 def isa_name(isa: Union[CpuIsa, int]) -> str:
     """Return the canonical name string for a ``CpuIsa`` enum value."""
-    return str(_c.isa_name(int(isa)))
+    return str(_c.isa_name(_strict_int(isa, "isa")))
 
 
 def engine_name(engine: Union[Engine, int]) -> str:
     """Return the canonical name string for an ``Engine`` enum value."""
-    return str(_c.engine_name(int(engine)))
+    return str(_c.engine_name(_strict_int(engine, "engine")))
 
 
 def result_string(code: Union[Result, int]) -> str:
     """Return the canonical name string for a ``Result`` status code."""
-    return str(_c.result_string(int(code)))
+    return str(_c.result_string(_strict_int(code, "code")))
 
 
 def alloc_aligned(size: int, *, fill: int = 0) -> AlignedBuffer:
     """Allocate a 64-byte aligned writable buffer of ``size`` bytes."""
-    return AlignedBuffer(size, fill=fill)
+    return AlignedBuffer(_strict_int(size, "size"), fill=_strict_int(fill, "fill"))
 
 
 def alloc_shards(count: int, shard_bytes: int, *, fill: int = 0) -> List[AlignedBuffer]:
     """Allocate ``count`` independent 64-byte aligned shard buffers of ``shard_bytes`` each."""
-    if count < 0:
+    cnt = _strict_int(count, "count")
+    sb = _strict_int(shard_bytes, "shard_bytes")
+    fv = _strict_int(fill, "fill")
+    if cnt < 0:
         raise ValueError("count must be >= 0")
-    return [AlignedBuffer(shard_bytes, fill=fill) for _ in range(count)]
+    return [AlignedBuffer(sb, fill=fv) for _ in range(cnt)]
 
 
 def split_bytes(data: Union[bytes, bytearray, memoryview], k: int) -> Tuple[List[bytes], int]:
-    """Split an arbitrary-length byte payload into ``k`` equal 64B-aligned shards.
+    """Split an arbitrary-length byte payload into ``k`` equal shards with 64-byte-multiple lengths.
 
-    Returns ``(shards, original_length)``. Reassemble with :func:`join_bytes`.
+    Returns ``(shards, original_length)`` as standard ``bytes`` objects (use
+    :func:`alloc_shards` / :class:`AlignedBuffer` for 64-byte address alignment).
+    Reassemble with :func:`join_bytes`.
     """
-    if k <= 0:
+    k_int = _strict_int(k, "k")
+    if k_int <= 0:
         raise ValueError("k must be >= 1")
     mv = memoryview(data).cast("B")
     orig_len = len(mv)
-    raw_shard = max(1, (orig_len + k - 1) // k)
+    raw_shard = max(1, (orig_len + k_int - 1) // k_int)
     shard_bytes = ((raw_shard + GRANULARITY - 1) // GRANULARITY) * GRANULARITY
-    total_padded = shard_bytes * k
+    total_padded = shard_bytes * k_int
     buf = bytearray(total_padded)
     buf[:orig_len] = mv
-    shards = [bytes(buf[i * shard_bytes : (i + 1) * shard_bytes]) for i in range(k)]
+    shards = [bytes(buf[i * shard_bytes : (i + 1) * shard_bytes]) for i in range(k_int)]
     return shards, orig_len
 
 
 def join_bytes(shards: Sequence[ReadableBuffer], original_length: int) -> bytes:
     """Join ``k`` equal-sized shards back into the original byte payload of length ``original_length``."""
-    if original_length < 0:
+    orig_len = _strict_int(original_length, "original_length")
+    if orig_len < 0:
         raise ValueError("original_length must be >= 0")
     joined = b"".join(bytes(s) for s in shards)
-    if original_length > len(joined):
+    if orig_len > len(joined):
         raise ValueError(
-            f"original_length ({original_length}) exceeds total shard bytes ({len(joined)})"
+            f"original_length ({orig_len}) exceeds total shard bytes ({len(joined)})"
         )
-    return joined[:original_length]
+    return joined[:orig_len]
 
 
 class Codec:
@@ -227,8 +245,15 @@ class Codec:
     A single ``Codec`` instance can safely be shared across concurrent Python
     threads (all C operations release the GIL; pass per-call ``workspace``
     ``AlignedBuffer`` objects to avoid native Cheetah scratch allocations on
-    hot loops — small CPython wrapper pointer/view arrays are still staged
-    per call).
+    hot loops, and stripes with ``k + r <= 64`` additionally avoid C wrapper
+    heap allocations via a thread-safe stack fast-path).
+
+    Buffer stability & concurrency contract:
+      - PEP 3118 buffer exports pin storage lifetime and prevent resizing, but
+        do NOT freeze mutable buffer contents while the GIL is released.
+      - All readable input buffers MUST remain byte-stable until the call returns.
+      - Writable shard buffers and caller ``workspace`` REQUIRE exclusive access
+        (concurrent calls MUST use disjoint writable storage and workspaces).
     """
 
     __slots__ = ("_plan",)
@@ -360,7 +385,7 @@ class Codec:
         workspace: Optional[WritableBuffer] = None,
     ) -> ErrorReport:
         """Read-only shard-level error location for up to ``2*e + s <= r``."""
-        ml = -1 if max_locations is None else int(max_locations)
+        ml = -1 if max_locations is None else _strict_int(max_locations, "max_locations")
         indices, num_err, num_era, trunc = self._plan.locate(
             data_shards, parity_shards, max_locations=ml, workspace=workspace
         )
@@ -386,7 +411,7 @@ class Codec:
         corrupted parity shards are also repaired; otherwise surviving parity
         shards are returned unchanged and erased parity slots remain ``None``.
         """
-        ml = -1 if max_locations is None else int(max_locations)
+        ml = -1 if max_locations is None else _strict_int(max_locations, "max_locations")
         d_out, p_out, rep_t = self._plan.correct_bytes(
             data_shards,
             parity_shards,
@@ -454,14 +479,24 @@ class Codec:
         Surviving mutable shards are repaired in-place only after full syndrome
         verification succeeds. Under ``CorrectFlags.DATA_ONLY`` (default),
         ``parity_shards`` are treated as strictly read-only.
+
+        Concurrency & commit-boundary contract:
+          - Readable inputs must remain byte-stable and writable shards /
+            ``workspace`` require exclusive access while the GIL is released.
+          - Native correction commits repaired bytes atomically upon
+            ``CHEETAH_SUCCESS`` before the Python ``ErrorReport`` object is
+            constructed. If a Python ``MemoryError`` occurs while constructing
+            ``ErrorReport`` after native success, caller buffers have already
+            been validly repaired.
         """
-        ml = -1 if max_locations is None else int(max_locations)
+        ml = -1 if max_locations is None else _strict_int(max_locations, "max_locations")
+        flags_val = _strict_int(flags, "flags")
         indices, num_err, num_era, trunc = self._plan.correct_into(
             data_shards,
             parity_shards,
             recovered_data=recovered_data,
             recovered_parity=recovered_parity,
-            flags=int(flags),
+            flags=flags_val,
             max_locations=ml,
             workspace=workspace,
         )

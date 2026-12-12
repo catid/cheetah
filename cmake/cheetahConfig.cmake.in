@@ -3,6 +3,24 @@
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
 
-include("${CMAKE_CURRENT_LIST_DIR}/cheetahTargets.cmake")
+if(NOT TARGET cheetah::cheetah)
+    include("${CMAKE_CURRENT_LIST_DIR}/cheetahTargets.cmake")
+endif()
+
+# Export relocatable consumer metadata (pure-C static/shared & C++20 consumers, BUG-14 / BUG-27).
+# Static C++ runtime link libraries for pure-C consumers (`$<$<LINK_LANGUAGE:C>:...>`)
+# and C++-only compile features (`$<$<BOOL:$<CXX_COMPILER_ID>>:cxx_std_20>`) are carried
+# directly on `cheetah::cheetah` in cheetahTargets.cmake.
+if(TARGET cheetah::cheetah)
+    get_target_property(_cheetah_lib_type cheetah::cheetah TYPE)
+    if(_cheetah_lib_type STREQUAL "SHARED_LIBRARY")
+        set(CHEETAH_SHARED ON)
+    else()
+        set(CHEETAH_SHARED OFF)
+    endif()
+    unset(_cheetah_lib_type)
+    set(CHEETAH_LIBRARIES cheetah::cheetah)
+    get_target_property(CHEETAH_INCLUDE_DIRS cheetah::cheetah INTERFACE_INCLUDE_DIRECTORIES)
+endif()
 
 check_required_components(cheetah)

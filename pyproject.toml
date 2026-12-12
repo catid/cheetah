@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cheetah-rs"
 version = "2.1.0"
-description = "High-throughput MDS Reed-Solomon erasure coding and shard-level error correction (AVX-512+GFNI, AVX2+GFNI, AVX2, SSSE3, NEON, Scalar)"
+description = "High-throughput MDS Reed-Solomon erasure coding and shard-level error correction (AVX-512+GFNI, AVX2+GFNI, AVX-512, AVX2, SSSE3, NEON, Scalar)"
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["License.md"]

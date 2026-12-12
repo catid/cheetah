@@ -26,6 +26,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -596,6 +597,173 @@ void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable*
                 staged_nt);
 }
 
+void test_track3_quotient32_and_prepared(const cheetah_core::r2b32::R2B32KernelTable* kt,
+                                         const cheetah_core::HardwareTopology& eff_topo,
+                                         uint32_t avail_cpus) {
+    using namespace cheetah_core;
+    const uint32_t max_t = std::min<uint32_t>(8u, std::max<uint32_t>(1u, avail_cpus));
+    std::unique_ptr<PinnedThreadPool> pool;
+    if (max_t > 1u) {
+        auto cpus = eff_topo.select_cpus(static_cast<int>(max_t), PinningPolicy::PhysicalPackedByCcd);
+        if (cpus.size() > 1u) {
+            pool = std::make_unique<PinnedThreadPool>(cpus, &eff_topo, false);
+        }
+    }
+
+    // 1. (65537, 1000) displaced v != 0 Alg-5 (q = 8) + ALGO-08 e=4 + ALGO-01 prepared e=8 on S = 192 (64B tail!)
+    {
+        const uint32_t K = 65537u, M = 1000u, N = K + M;
+        const size_t S = 192u;
+        Regime2BTowerLCH32 codec(make_regime2b32_config(N, K, max_t, 4096u), kt);
+        CodecWorkspace ws = make_workspace(codec, S, false, false);
+        cheetah::AlignedBuffer slab(static_cast<size_t>(N) * S);
+        std::vector<const uint8_t*> dp(K);
+        std::vector<uint8_t*> pp(M), all(N);
+        for (uint32_t i = 0u; i < K; ++i) {
+            uint8_t* p = slab.data() + static_cast<size_t>(i) * S;
+            for (size_t b = 0u; b < S; ++b) {
+                p[b] = static_cast<uint8_t>((i * 29u + b * 17u + 3u) & 0xFFu);
+            }
+            dp[i] = p;
+            all[i] = p;
+        }
+        for (uint32_t r = 0u; r < M; ++r) {
+            pp[r] = slab.data() + static_cast<size_t>(K + r) * S;
+            all[K + r] = pp[r];
+        }
+        CHECK(codec.encode(dp.data(), pp.data(), S, ws, pool.get()) == CodecStatus::Ok);
+
+        // (1a) One-shot ALGO-08 e = 4 (mixed pidx < 65,536 + slot 65536 >= 65536-T) on S = 192 (64B tail!)
+        const std::vector<uint32_t> bulk_er = {10u, 1024u + 5u, 2048u + 7u, 3072u + 9u,
+                                               4096u + 11u, 5120u + 13u, 6144u + 15u, 65536u};
+        auto run_and_verify_erasure = [&](const std::vector<uint32_t>& data_er,
+                                          const std::vector<uint32_t>& par_er,
+                                          DecodeMode mode) {
+            std::vector<uint8_t> m(N, 0u);
+            std::vector<uint32_t> slots;
+            std::vector<cheetah::AlignedBuffer> saved_refs;
+            for (uint32_t idx : data_er) { m[idx] = 1u; slots.push_back(idx); }
+            for (uint32_t p : par_er) { m[K + p] = 1u; slots.push_back(K + p); }
+            for (uint32_t idx : slots) {
+                cheetah::AlignedBuffer ref(S);
+                std::memcpy(ref.data(), all[idx], S);
+                saved_refs.push_back(std::move(ref));
+                std::memset(all[idx], 0xCC, S);
+            }
+            CHECK(codec.decode(all.data(), m.data(), S, ws, pool.get(), mode) == CodecStatus::Ok);
+            for (size_t k = 0u; k < slots.size(); ++k) {
+                if (mode == DecodeMode::RecoverDataOnly && slots[k] >= K) {
+                    std::memcpy(all[slots[k]], saved_refs[k].data(), S);
+                } else {
+                    CHECK(std::memcmp(all[slots[k]], saved_refs[k].data(), S) == 0);
+                }
+            }
+        };
+
+        // Advertised one-shot ALGO-08 e = 4 (S = 192)
+        run_and_verify_erasure({10u, 2048u + 7u, 4096u + 11u, 65536u}, {}, DecodeMode::RecoverDataOnly);
+        // (1b) Displaced v = 8, q = 8 (RecoverDataOnly) & covering widening v = 0, q = 16 (RecoverAllErased)
+        const std::vector<uint32_t> par_0_7 = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+        run_and_verify_erasure(bulk_er, par_0_7, DecodeMode::RecoverDataOnly);
+        run_and_verify_erasure(bulk_er, par_0_7, DecodeMode::RecoverAllErased);
+        // (1c) Step-6 deferred cropped outside-parity pass (7 bulk + {0, 512, 515} -> v=0, q=8, out_par_q=4)
+        const std::vector<uint32_t> bulk_er7(bulk_er.begin(), bulk_er.begin() + 7);
+        run_and_verify_erasure(bulk_er7, {0u, 512u, 515u}, DecodeMode::RecoverAllErased);
+        // (1d) Inline full-h_0 scattered outside-parity pass (7 bulk + {0, 16, 999} -> out_par_q=1024 >= T/2)
+        run_and_verify_erasure(bulk_er7, {0u, 16u, 999u}, DecodeMode::RecoverAllErased);
+
+        // (1e) ALGO-01 Prepared SubfieldBarycentric e = 8 (DataOnly)
+        std::vector<uint8_t> mask(N, 0u);
+        std::vector<cheetah::AlignedBuffer> refs;
+        for (uint32_t idx : bulk_er) {
+            mask[idx] = 1u;
+            cheetah::AlignedBuffer ref(S);
+            std::memcpy(ref.data(), all[idx], S);
+            refs.push_back(std::move(ref));
+        }
+        PreparedRepairPlan plan{};
+        CHECK(codec.prepare_repair_plan(mask.data(), DecodeMode::RecoverDataOnly, plan) == CodecStatus::Ok);
+        CHECK(plan.desc.strategy == RepairStrategy::SubfieldBarycentric);
+        const size_t pws_sz = codec.prepared_repair_workspace_bytes(plan, S);
+        CHECK(pws_sz <= codec.workspace_bytes(S));
+        CodecWorkspace pws;
+        if (pws_sz > 0u) pws.ensure(pws_sz, false, false);
+        for (uint32_t idx : bulk_er) std::memset(all[idx], 0x5A, S);
+        CHECK(codec.execute_repair_plan(plan, all.data(), S, pws, pool.get()) == CodecStatus::Ok);
+        for (size_t k = 0u; k < bulk_er.size(); ++k) {
+            CHECK(std::memcmp(all[bulk_er[k]], refs[k].data(), S) == 0);
+        }
+    }
+
+    // 2. Synchronized Concurrent 4T SharedDecodePlan (7.5a) on DualVandermonde (64B tail S = 320)
+    {
+        const uint32_t K = 200u, M = 16u, N = K + M;
+        const size_t S = 320u;
+        Regime2BTowerLCH32 codec(make_regime2b32_config(N, K, 1u, 4096u), kt);
+        std::vector<uint8_t> mask(N, 0u);
+        mask[0u] = mask[51u] = mask[199u] = mask[K + 2u] = mask[K + 15u] = 1u;
+        SharedDecodePlan shared;
+        CHECK(codec.prepare_shared_decode_plan(mask.data(), DecodeMode::RecoverAllErased, shared) ==
+              CodecStatus::Ok);
+        CHECK(shared != nullptr && shared->valid());
+        CHECK(codec.prepared_repair_workspace_bytes(*shared, S) == 0u);
+
+        constexpr int kWorkers = 4;
+        struct WorkerBuf {
+            cheetah::AlignedBuffer orig;
+            cheetah::AlignedBuffer work;
+            std::vector<uint8_t*> all;
+            explicit WorkerBuf(size_t bytes, uint32_t n_sh) : orig(bytes), work(bytes), all(n_sh) {}
+        };
+        std::vector<std::unique_ptr<WorkerBuf>> bufs;
+        bufs.reserve(kWorkers);
+        CodecWorkspace ews = make_workspace(codec, S, false, false);
+        for (int t = 0; t < kWorkers; ++t) {
+            auto wb = std::make_unique<WorkerBuf>(static_cast<size_t>(N) * S, N);
+            std::vector<const uint8_t*> dp(K);
+            std::vector<uint8_t*> pp(M);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = wb->orig.data() + static_cast<size_t>(i) * S;
+                for (size_t b = 0u; b < S; ++b) {
+                    p[b] = static_cast<uint8_t>((i * 41u + b * 7u + static_cast<uint32_t>(t) * 19u) & 0xFFu);
+                }
+                dp[i] = p;
+            }
+            for (uint32_t r = 0u; r < M; ++r) pp[r] = wb->orig.data() + static_cast<size_t>(K + r) * S;
+            CHECK(codec.encode(dp.data(), pp.data(), S, ews, nullptr) == CodecStatus::Ok);
+            std::memcpy(wb->work.data(), wb->orig.data(), static_cast<size_t>(N) * S);
+            for (uint32_t i = 0u; i < N; ++i) {
+                wb->all[i] = wb->work.data() + static_cast<size_t>(i) * S;
+                if (mask[i] != 0u) std::memset(wb->all[i], 0xA5, S);
+            }
+            bufs.push_back(std::move(wb));
+        }
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> threads;
+        threads.reserve(kWorkers);
+        for (int t = 0; t < kWorkers; ++t) {
+            threads.emplace_back([&, t]() {
+                WorkerBuf& wb = *bufs[static_cast<size_t>(t)];
+                CodecWorkspace pws;
+                if (ready.fetch_add(1, std::memory_order_acq_rel) + 1 == kWorkers) {
+                    go.store(true, std::memory_order_release);
+                } else {
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                }
+                CHECK(codec.execute_repair_plan(*shared, wb.all.data(), S, pws, nullptr) == CodecStatus::Ok);
+                CHECK(std::memcmp(wb.work.data(), wb.orig.data(), static_cast<size_t>(N) * S) == 0);
+            });
+        }
+        for (auto& th : threads) th.join();
+    }
+
+    std::printf("[PASS] Track 3 PhiLCH32 quotient32, 64B-tail ALGO-08 & SharedDecodePlan\n");
+}
+
 }  // namespace
 
 int main() {
@@ -608,6 +776,7 @@ int main() {
 
     test_minilch_spillover_capped_all_widths(kt, eff_topo, avail_cpus);
     test_direct_nt_and_diagnostics(kt, eff_topo, avail_cpus);
+    test_track3_quotient32_and_prepared(kt, eff_topo, avail_cpus);
 
     std::printf("ALL CHEETAH INTERNAL TESTS PASSED (%d checks)!\n", g_checks.load());
     return 0;

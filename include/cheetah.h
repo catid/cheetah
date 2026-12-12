@@ -41,7 +41,8 @@
           * Subfield-Collapsed Quadratic Tower LCH over GF(2^16) (N <= 65,536)
             and Double-Subfield-Collapsed PhiLCH32 over GF(2^32) (N <= 16,777,216)
       - Runtime CPU feature detection with bit-exact cross-ISA wire format:
-          * x86-64 AVX2 + GFNI, x86-64 AVX2 (no GFNI), x86-64 SSSE3,
+          * x86-64 AVX-512F/BW/VL + GFNI, x86-64 AVX2 + GFNI,
+            x86-64 AVX-512F/BW/VL (no GFNI), x86-64 AVX2 (no GFNI), x86-64 SSSE3,
             ARM64/ARM32 NEON (Raspberry Pi, Apple Silicon, Graviton),
             and portable scalar C++20 fallback on all architectures.
       - Zero dynamic heap allocations on hot encode/decode paths via reusable
@@ -86,15 +87,6 @@
 
 #ifdef __cplusplus
 extern "C" {
-# if defined(_MSC_VER)
-#  define CHEETAH_ENUM_BASE_U32 : int
-# else
-#  define CHEETAH_ENUM_BASE_U32 : unsigned int
-# endif
-# define CHEETAH_ENUM_BASE_I32 : int
-#else
-# define CHEETAH_ENUM_BASE_U32
-# define CHEETAH_ENUM_BASE_I32
 #endif
 
 #define CHEETAH_VERSION_MAJOR 2u
@@ -107,8 +99,20 @@ extern "C" {
 #define CHEETAH_ALIGNMENT     64u
 #define CHEETAH_GRANULARITY   64u
 
+/* Fixed-width 32-bit ABI enum contract (immune to C -fshort-enums and cross-compiler
+   signedness/width divergence):
+     - C++: enum with explicit int32_t / uint32_t underlying type (fixed 4 bytes even under
+       -fshort-enums, preserving strong enum typing and -Wswitch ergonomics).
+     - C99/C11: explicit int32_t / uint32_t typedefs paired with anonymous enum constants
+       (fixed 4 bytes in structs, parameters, and return values even under -fshort-enums). */
+
 /* Result codes returned by all Cheetah API functions. */
-typedef enum CheetahResult CHEETAH_ENUM_BASE_I32 {
+#ifdef __cplusplus
+typedef enum CheetahResult : int32_t {
+#else
+typedef int32_t CheetahResult;
+enum {
+#endif
     CHEETAH_SUCCESS              =  0,
     CHEETAH_NEED_MORE_DATA       = -1, /* More than recovery_count shards are missing. */
     CHEETAH_INVALID_ARGUMENT     = -2, /* NULL pointer or invalid option value. */
@@ -123,34 +127,61 @@ typedef enum CheetahResult CHEETAH_ENUM_BASE_I32 {
     CHEETAH_INTERNAL_ERROR       = -11,
     CHEETAH_DATA_CORRUPTED       = -12, /* Intact-stripe verify detected parity mismatch. */
     CHEETAH_UNCORRECTABLE        = -13  /* Errors + erasures exceed RS correction radius or cannot be uniquely corrected. */
+#ifdef __cplusplus
 } CheetahResult;
+#else
+};
+#endif
 
 /* Reed-Solomon engine selection.
-   Every engine — including CHEETAH_ENGINE_AUTO and all explicit engines (DIRECT .. TOWER_LCH) —
-   produces a 100% wire-invariant encoding that is a pure deterministic function of
-   (original_count, recovery_count) alone, guaranteed bit-identical across all CPUs, ISAs
-   (AVX2+GFNI, AVX2, SSSE3, NEON, Scalar), thread counts, and buffer sizes, and supports
-   full encode, decode, verify, locate, correct, and recovery_count == 0. */
-typedef enum CheetahEngine CHEETAH_ENUM_BASE_U32 {
+   Wire parity is a 100% deterministic function of (original_count, recovery_count,
+   resolved_engine) and the frozen packet layout, guaranteed bit-identical across all CPUs,
+   ISAs (AVX-512+GFNI, AVX2+GFNI, AVX-512, AVX2, SSSE3, NEON, Scalar), thread counts, and
+   buffer sizes, and supports full encode, decode, verify, locate, correct, and
+   recovery_count == 0.
+   Distinct explicit engines (DIRECT, GF256_LCH, TOWER_LCH) use distinct generator matrices
+   and are not wire-interchangeable with one another. CHEETAH_ENGINE_AUTO resolves
+   deterministically from (original_count, recovery_count) alone, so AUTO parity is a pure
+   deterministic function of (original_count, recovery_count).
+   Note: cheetah_engine_name(CHEETAH_ENGINE_TOWER_LCH) retains its legacy string
+   "TOWER_LCH_GF65536" for backward compatibility even when serving N > 65,536 via PhiLCH32
+   over GF(2^32); use cheetah_plan_engine_detail() to inspect the resolved field and profile. */
+#ifdef __cplusplus
+typedef enum CheetahEngine : uint32_t {
+#else
+typedef uint32_t CheetahEngine;
+enum {
+#endif
     CHEETAH_ENGINE_AUTO      = 0, /* Canonical wire-invariant auto engine strictly from (K, R) (N <= 16777216). */
     CHEETAH_ENGINE_DIRECT    = 1, /* Direct Cauchy matrix / RAID-5 / RAID-6 fastpaths (N <= 65536). */
     CHEETAH_ENGINE_GF256_LCH = 2, /* Native GF(2^8) pruned LCH-AFFT (N <= 256). */
     CHEETAH_ENGINE_TOWER_LCH = 3  /* Tower LCH: GF(2^16) (N <= 65536) / PhiLCH32 GF(2^32) (N <= 16777216). */
+#ifdef __cplusplus
 } CheetahEngine;
+#else
+};
+#endif
 
 /* Hardware SIMD backend selection (all ISAs share a 100% bit-exact wire format). */
-typedef enum CheetahCpuIsa CHEETAH_ENUM_BASE_U32 {
-    CHEETAH_ISA_AUTO      = 0, /* Runtime-detected fastest ISA on host CPU (recommended). */
-    CHEETAH_ISA_SCALAR    = 1, /* Portable scalar C++20 backend (available on all CPUs). */
-    CHEETAH_ISA_SSSE3     = 2, /* x86-64 SSSE3 128-bit split-nibble LUT backend. */
-    CHEETAH_ISA_AVX2      = 3, /* x86-64 AVX2 256-bit split-nibble LUT backend (no GFNI required). */
+#ifdef __cplusplus
+typedef enum CheetahCpuIsa : uint32_t {
+#else
+typedef uint32_t CheetahCpuIsa;
+enum {
+#endif
+    CHEETAH_ISA_AUTO        = 0, /* Runtime-detected fastest ISA on host CPU (recommended). */
+    CHEETAH_ISA_SCALAR      = 1, /* Portable scalar C++20 backend (available on all CPUs). */
+    CHEETAH_ISA_SSSE3       = 2, /* x86-64 SSSE3 128-bit split-nibble LUT backend. */
+    CHEETAH_ISA_AVX2        = 3, /* x86-64 AVX2 256-bit split-nibble LUT backend (no GFNI required). */
     CHEETAH_ISA_AVX2_GFNI   = 4, /* x86-64 VEX AVX2 + VEX GFNI backend (256-bit, zero AVX-512). */
     CHEETAH_ISA_NEON        = 5, /* ARM64 / ARM32 NEON 128-bit split-nibble LUT backend. */
-    CHEETAH_ISA_AVX512_GFNI = 6  /* x86-64 AVX-512F/BW/VL + GFNI backend (512-bit ZMM, 32 regs). */
+    CHEETAH_ISA_AVX512_GFNI = 6, /* x86-64 AVX-512F/BW/VL + GFNI backend (512-bit ZMM, 32 regs). */
+    CHEETAH_ISA_AVX512      = 7  /* x86-64 AVX-512F/BW/VL split-nibble LUT backend (512-bit ZMM, no GFNI). */
+#ifdef __cplusplus
 } CheetahCpuIsa;
-
-#undef CHEETAH_ENUM_BASE_U32
-#undef CHEETAH_ENUM_BASE_I32
+#else
+};
+#endif
 
 /* Flags for cheetah_plan_decode_ex(). */
 #define CHEETAH_DECODE_DATA_ONLY    0u /* Recover lost original shards only (erased parity may be NULL). */
@@ -179,12 +210,43 @@ typedef struct CheetahErrorReport {
 
 /* Configuration options for plan creation and workspace queries. */
 typedef struct CheetahOptions {
-    uint32_t      struct_size; /* Must be sizeof(CheetahOptions). */
-    CheetahEngine engine;      /* Engine policy (default: CHEETAH_ENGINE_AUTO; all engines are pure-(K,R) wire-invariant). */
+    uint32_t      struct_size; /* Must be sizeof(CheetahOptions) (20 bytes). */
+    CheetahEngine engine;      /* Engine policy (default: CHEETAH_ENGINE_AUTO; wire parity is deterministic in (K, R, resolved_engine)). */
     uint32_t      num_threads; /* 0 = auto-tuned, 1 = 1T, >1 = N worker threads (wire-neutral execution hint). */
     uint32_t      flags;       /* Reserved; must be 0. */
     CheetahCpuIsa cpu_isa;     /* Backend ISA override (default: CHEETAH_ISA_AUTO). */
 } CheetahOptions;
+
+#if defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
+# ifdef __cplusplus
+#  define CHEETAH_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+# else
+#  define CHEETAH_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+# endif
+
+CHEETAH_STATIC_ASSERT(sizeof(CheetahResult) == 4u,
+                      "CheetahResult ABI width must be exactly 4 bytes");
+CHEETAH_STATIC_ASSERT(sizeof(CheetahEngine) == 4u,
+                      "CheetahEngine ABI width must be exactly 4 bytes");
+CHEETAH_STATIC_ASSERT(sizeof(CheetahCpuIsa) == 4u,
+                      "CheetahCpuIsa ABI width must be exactly 4 bytes");
+CHEETAH_STATIC_ASSERT(sizeof(CheetahOptions) == 20u,
+                      "CheetahOptions ABI size must be exactly 20 bytes");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahOptions, struct_size) == 0u,
+                      "CheetahOptions.struct_size ABI offset must be 0");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahOptions, engine) == 4u,
+                      "CheetahOptions.engine ABI offset must be 4");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahOptions, num_threads) == 8u,
+                      "CheetahOptions.num_threads ABI offset must be 8");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahOptions, flags) == 12u,
+                      "CheetahOptions.flags ABI offset must be 12");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahOptions, cpu_isa) == 16u,
+                      "CheetahOptions.cpu_isa ABI offset must be 16");
+CHEETAH_STATIC_ASSERT(sizeof(CheetahErrorReport) == (sizeof(void*) == 4u ? 24u : 32u),
+                      "CheetahErrorReport ABI size must be 24B on ILP32 or 32B on LP64/LLP64");
+
+# undef CHEETAH_STATIC_ASSERT
+#endif
 
 /* Opaque reusable codec plan (thread-safe across concurrent calls with disjoint workspaces). */
 typedef struct CheetahPlan CheetahPlan;
@@ -196,8 +258,8 @@ typedef struct CheetahPlan CheetahPlan;
 /*
     Initialize Cheetah and perform runtime CPU feature detection.
     Thread-safe and idempotent. Must succeed before calling encode/decode/plan APIs.
-    Succeeds on all supported CPUs (automatically selecting AVX2+GFNI, AVX2, SSSE3,
-    ARM NEON, or portable scalar).
+    Succeeds on all supported CPUs (automatically selecting AVX-512+GFNI,
+    AVX2+GFNI, AVX-512, AVX2, SSSE3, ARM NEON, or portable scalar).
 */
 CHEETAH_EXPORT CheetahResult cheetah_init(void);
 

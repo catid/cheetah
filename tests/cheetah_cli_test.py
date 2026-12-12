@@ -70,10 +70,24 @@ def main():
     names = {c["name"] for c in st["checks"]}
     assert "DIRECT_GF16_260+20" in names and "TOWER_LCH16_300+64" in names
 
-    # Unknown engine names must be rejected cleanly by CLI argument parsing
+    # Unknown engine / ISA names must be rejected cleanly by CLI argument parsing;
+    # "avx512" must be recognized as CHEETAH_ISA_AVX512 (distinct from "avx512_gfni").
     for bad_eng in ("invalid_engine", "unknown", "bogus"):
         rb = run([exe, "info", "-k", "10", "-r", "4", "-s", "64", "--engine", bad_eng])
         assert rb.returncode != 0, f"expected CLI rejection for --engine {bad_eng}"
+    rb = run([exe, "info", "-k", "10", "-r", "4", "-s", "64", "--isa", "bogus_isa"])
+    assert rb.returncode != 0 and "unknown --isa" in rb.stderr, rb.stderr
+    r_help = run([exe, "info", "--help"])
+    assert r_help.returncode == 0 and "avx512," in r_help.stdout and "avx512_gfni" in r_help.stdout, r_help.stdout
+    for cli_isa, canon_isa in (("avx512", "AVX512"), ("avx512_gfni", "AVX512_GFNI")):
+        r_isa = run([exe, "info", "-k", "10", "-r", "4", "-s", "64", "--isa", cli_isa, "--json"])
+        if canon_isa in info["supported_isas"]:
+            assert r_isa.returncode == 0, r_isa.stderr
+            assert json.loads(r_isa.stdout)["plan"]["resolved_isa"] == canon_isa, r_isa.stdout
+        else:
+            assert r_isa.returncode == 1, f"expected rc=1 for unsupported --isa {cli_isa}, got {r_isa.returncode}"
+            assert "unknown --isa" not in r_isa.stderr, r_isa.stderr
+            assert "CHEETAH_PLATFORM_UNSUPPORTED" in r_isa.stderr, r_isa.stderr
 
     # 3. bench (human, --json, --csv, strict error bounds, --max-mem-mb cap)
     r = run([exe, "bench", "-k", "10", "-r", "4", "-s", "4096", "--iters", "3", "--warmup", "1", "--json"])

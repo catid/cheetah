@@ -1,7 +1,8 @@
 #pragma once
 
 // Strictly pure-POD, zero-STL kernel table declarations for Cheetah's portable
-// multi-ISA backends: Scalar, x86 SSSE3, x86 AVX2 (no-GFNI), and ARM NEON.
+// multi-ISA backends: Scalar, x86 SSSE3, x86 AVX2 (no-GFNI), x86 plain AVX-512
+// (F/BW/VL, no-GFNI), and ARM NEON.
 //
 // Each ISA leaf .cpp file compiles with its own isolated ISA flags and zero STL
 // headers, exporting ONLY one getter function and ZERO COMDAT groups.
@@ -97,6 +98,32 @@ struct PortableKernelTable {
 
     // Full PhiLCH32 (Regime 2B GF(2^32) up to 16.7M shards) kernel table for this ISA
     const cheetah_core::r2b32::R2B32KernelTable* r2b32;
+
+    // Optional multi-row GF(2^16) Direct/Cauchy matrix-vector multiply (XFER-02; nullptr => loop fallback).
+    // Computes for r in [0, num_dst):
+    //   dsts[r][dst_offset .. dst_offset + len) (^)= XOR_{j=0..num_src-1}
+    //       tw[r * num_src + j] * srcs[j][src_offset .. src_offset + len)
+    // Requires len > 0, (len & 63) == 0, all pointers 64B-aligned.
+    // When src_planar == false, each source is deinterleaved ONCE across all rows (M*K -> K).
+    // When dst_planar == false, each output row is interleaved on store.
+    void (*gf16_matmul)(uint8_t* const* __restrict dsts,
+                        uint32_t num_dst,
+                        size_t dst_offset,
+                        const uint8_t* const* __restrict srcs,
+                        uint32_t num_src,
+                        size_t src_offset,
+                        const TowerTwiddle* __restrict row_major_tw,
+                        size_t len,
+                        bool src_planar,
+                        bool dst_planar,
+                        bool xor_acc) noexcept = nullptr;
+
+    // Optional SIMD FWHT mod 65535 primitives for portable GF(2^16) LCH locators (XFER-14;
+    // nullptr => baseline scalar fallback in portable_codecs.cpp).
+    void (*fwht_mod65535_u16)(uint16_t* arr, uint32_t n) noexcept = nullptr;
+    void (*fwht_mul_mod65535_u16)(uint16_t* __restrict dst,
+                                  const uint16_t* __restrict ker,
+                                  uint32_t n) noexcept = nullptr;
 };
 
 const PortableKernelTable& get_portable_kernels_scalar() noexcept;
@@ -104,6 +131,9 @@ const PortableKernelTable& get_portable_kernels_scalar() noexcept;
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 const PortableKernelTable& get_portable_kernels_ssse3() noexcept;
 const PortableKernelTable& get_portable_kernels_avx2() noexcept;
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+const PortableKernelTable& get_portable_kernels_avx512() noexcept;
+# endif
 #endif
 
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))

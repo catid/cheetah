@@ -1,0 +1,1081 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+# BSD-3-Clause License — see License.md.
+
+"""Zero-dependency x86-64 ELF ISA purity, COMDAT/init_array, Diag-OFF & 33-symbol ABI auditor.
+
+Reads the build-configured ``cheetah_isa_manifest.json`` emitted by ``CMakeLists.txt``
+(BUG-30) and verifies every object and linked ELF artifact against Cheetah's strict
+per-TU ISA isolation and public C ABI contracts (BUG-28, BUG-29, BUG-30):
+
+1. Manifest-driven classification of 100% of ``CMakeFiles/cheetah.dir/**/*.o``
+   (supports single-config and Ninja Multi-Config via ``--config``):
+   - Zero unclassified object files, zero duplicate tier assignments, zero missing
+     manifested objects, zero NEON objects in an x86-64 build.
+2. Strict per-tier x86-64 instruction + raw-byte purity (BUG-29):
+   - Rejects slim LTO bitcode (``.gnu.lto_*`` / ``.llvm.lto``) and 0-instruction objects.
+   - Rejects ``.init_array`` / ``.ctors`` static constructors in all library objects.
+   - Rejects executable ``.text`` COMDAT groups and defined ``WEAK``/``UNIQUE`` ``FUNC``
+     symbols in every SIMD leaf object.
+   - Enforces expanded baseline denylist: zero VEX (0xC4/0xC5), EVEX (0x62), 0F 38/0F 3A,
+     SSE3/SSSE3/SSE4/SSE4a/AVX/AVX2/FMA/F16C/GFNI/AVX-512/BMI1/BMI2/LZCNT/POPCNT/
+     CMPXCHG16B/AES/VAES/PCLMUL/VPCLMULQDQ/ADX/MOVBE/SHA/RDRND/RDSEED/LAHF/SAHF/
+     FSGSBASE/MONITOR/MWAIT (retaining the narrowly verified REP-BSF ``f3 [66] [REX] 0f bc``
+     encoding emitted by GCC/Clang ``-mno-bmi`` for nonzero-guarded ``std::countr_zero``).
+   - Enforces strict tier ceilings on ``ssse3``, ``avx2``, ``avx2_gfni``, ``avx512``
+     (zero GFNI/BMI/POPCNT/FMA/F16C/AVX512CD/VBMI*/VNNI/IFMA/BF16/FP16/VAES/VPCLMULQDQ),
+     and ``avx512_gfni`` (zero FMA/F16C/AVX512CD/VBMI*/VNNI/IFMA/BF16/FP16/VAES/VPCLMULQDQ;
+     runtime CPUID uniformly gates AVX-512 tiers on ``AVX512F+DQ+BW+VL`` across compilers).
+3. Exact 33/33 public C ABI symbol audit:
+   - Cross-checks ``include/cheetah.h`` ``CHEETAH_EXPORT`` declarations against
+     ``CMakeLists.txt`` ``_cheetah_exported_symbols`` (exact 33 symbols).
+   - When ``libcheetah.so`` is present (or ``--require-shared``), verifies dynamic exports
+     match 1-to-1 with zero extra/non-``cheetah_*`` exports and zero GNU IFUNC leaks.
+4. Hooks-OFF / Pool-Diag-OFF symbol hygiene (auto-detected from ``CMakeCache.txt`` or
+   ``--hooks-off``): ensures zero ``pool_diag`` instrumentation symbols when
+   ``CHEETAH_ENABLE_POOL_DIAG=OFF``.
+5. Linked-ELF verification (``--check-linked-elfs`` / ``--linked-elf``): verifies zero
+   SIMD/EVEX leakage outside manifested SIMD leaf functions in linked binaries and ``.so``
+   artifacts.
+
+Usage:
+    python3 -B tests/audit_isa.py <build_dir> [options]
+    python3 -B tests/audit_isa.py --build-dir <build_dir> [options]
+    python3 -B tests/audit_isa.py --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+# ---------------------------------------------------------------------------
+# x86-64 Instruction & Raw-Byte Decoding Helpers
+# ---------------------------------------------------------------------------
+
+INSN_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\t([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$"
+)
+SYM_HDR_RE = re.compile(r"^[0-9a-fA-F]+ <(.+)>:$")
+
+ASM_PREFIXES = frozenset({
+    "lock", "rep", "repe", "repz", "repne", "repnz",
+    "data16", "data32", "addr32", "addr16",
+    "rex", "rex.w", "rex.r", "rex.x", "rex.b",
+    "rex.wr", "rex.wx", "rex.wb", "rex.rx", "rex.rb", "rex.xb",
+    "rex.wrx", "rex.wrb", "rex.wxb", "rex.rxb", "rex.wrxb",
+    "bnd", "notrack", "{vex}", "{vex2}", "{vex3}", "{evex}",
+    "{disp8}", "{disp32}", "cs", "ds", "es", "fs", "gs", "ss",
+})
+
+SEG_ADDR_PREFIXES = frozenset({0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x67})
+LEGACY_PREFIXES = frozenset({0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3})
+
+EVEX_OPERAND_RE = re.compile(
+    r"%zmm\d+|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b"
+)
+YMM_OPERAND_RE = re.compile(r"%ymm\d+")
+KMASK_MNEM_RE = re.compile(r"^k(?:mov|and|andn|or|xor|xnor|not|add|shift[lr]|test|unpck)[bwdq]*$")
+
+# BMI1/BMI2 (excluding REP-BSF-encoded tzcnt, handled separately) + LZCNT / POPCNT
+BMI_NO_TZCNT_RE = re.compile(
+    r"^(?:andn|bextr|blsi|blsmsk|blsr|bzhi|"
+    r"mulx|pdep|pext|rorx|sarx|shlx|shrx)[bwlq]?$"
+)
+LZCNT_RE = re.compile(r"^lzcnt[wlq]?$")
+TZCNT_RE = re.compile(r"^tzcnt[wlq]?$")
+POPCNT_RE = re.compile(r"^popcnt[wlq]?$")
+
+# Optional legacy/misc extensions forbidden across EVERY x86-64 Cheetah tier (BUG-29)
+MISC_FORBIDDEN_ALL_RE = re.compile(
+    r"^(?:cmpxchg16b|movbe[wlq]?|adcx[lq]?|adox[lq]?|"
+    r"rdrand[wlq]?|rdseed[wlq]?|sha[0-9a-z]+|"
+    r"v?aes[a-z0-9]+|v?pclmul[a-z0-9]*|"
+    r"extrq|insertq|movntss|movntsd|"
+    r"rdfsbase[lq]?|rdgsbase[lq]?|wrfsbase[lq]?|wrgsbase[lq]?|"
+    r"clflushopt|clwb|clzero|cldemote|rdpid|rdpru|invpcid|"
+    r"xbegin|xend|xtest|xabort|movdiri|movdir64b|"
+    r"prefetchwt1|prefetchw|pconfig|enclu|encls|enclv|"
+    r"wbnoinvd|tpause|umwait|umonitor|serialize|enqcmd|enqcmds|"
+    r"rdssp[dq]|incssp[dq]|monitorx|mwaitx)$"
+)
+
+# Extra instructions forbidden specifically on strict x86-64 baseline
+BASELINE_EXTRA_FORBIDDEN_RE = re.compile(r"^(?:lahf|sahf|monitor|mwait)$")
+
+SSE3_RE = re.compile(
+    r"^(?:movddup|movshdup|movsldup|addsubp[sd]|haddp[sd]|hsubp[sd]|"
+    r"lddqu|fisttp(?:s|l|ll|q)?|monitor|mwait)$"
+)
+SSSE3_RE = re.compile(
+    r"^(?:pshufb|palignr|phadd(?:w|d|sw)|phsub(?:w|d|sw)|"
+    r"pmaddubsw|pmulhrsw|psign[bwd]|pabs[bwd])$"
+)
+SSE4_RE = re.compile(
+    r"^(?:movntdqa|pblendvb|pblendw|blendp[sd]|blendvp[sd]|ptest|pcmpeqq|pcmpgtq|packusdw|"
+    r"pmov[sz]x(?:bw|bd|bq|wd|wq|dq)|pextr[bdq]|pinsr[bdq]|"
+    r"pmax(?:sb|sd|uw|ud)|pmin(?:sb|sd|uw|ud)|pmuldq|pmulld|phminposuw|mpsadbw|"
+    r"dpp[sd]|round[ps][sd]|insertps|extractps|crc32[bwlq]?|pcmp[ei]str[im])$"
+)
+GFNI_RE = re.compile(r"^v?gf2p8(?:mulb|affineqb|affineinvqb)$")
+FMA_F16C_RE = re.compile(
+    r"^(?:v?fmadd[0-9a-z]*|v?fmsub[0-9a-z]*|v?fnmadd[0-9a-z]*|v?fnmsub[0-9a-z]*|"
+    r"v?fmaddsub[0-9a-z]*|v?fmsubadd[0-9a-z]*|vcvtph2ps|vcvtps2ph)$"
+)
+
+# Unauthorized AVX/AVX-512 subsets outside AVX512F + AVX512BW + AVX512VL + AVX512DQ
+# (+ GFNI on avx512_gfni): note GCC 13.3 emits EVEX.256 vextracti64x2 (AVX512DQ+VL) even
+# under -mno-avx512dq, so cheetah_cpu.cpp gates AVX-512 tiers on AVX512DQ as well.
+# Strictly forbids: AVX512CD, VBMI, VBMI2, BITALG, VPOPCNTDQ, VNNI / AVX-VNNI, IFMA,
+# BF16, AVX-NE-CONVERT, VP2INTERSECT, VAES, VPCLMULQDQ, AVX512-FP16.
+FORBIDDEN_EXTENDED_SIMD_RE = re.compile(
+    r"^(?:"
+    # VBMI / VBMI2 / BITALG / VPOPCNTDQ
+    r"vperm[ti]2b|vpermb|vpmultishiftqb|vpshufbitqmb|vpcompress[bw]|vpexpand[bw]|"
+    r"vpshld[wdq]?|vpshrd[wdq]?|vpshldv[wdq]|vpshrdv[wdq]|vpopcnt[bwdq]|"
+    # VNNI / BF16 / IFMA / NE-CONVERT / VP2INTERSECT
+    r"vpdp(?:busd|wssd|bsud|buud|bssd|wusd|wsud|wuud)s?|"
+    r"vdpbf16ps|vcvtne[a-z0-9]*|vbcstne[a-z0-9]*|vpmadd52[hl]uq|vp2intersect[dq]|"
+    # AVX512CD (explicitly disabled via -mno-avx512cd on GCC/Clang)
+    r"vpconflict[dq]|vplzcnt[dq]|vpbroadcastm(?:b2q|w2d)|"
+    # AVX512-FP16 (all FP16 arithmetic, predicate-aliased compares, FMA, complex FMA/mul,
+    # moves, and conversions incl. truncating vcvttsh2si/vcvttsh2usi)
+    r"vmov(?:w|sh)|"
+    r"v(?:add|sub|mul|div|sqrt|min|max|cmp[a-z]*|comi|ucomi|"
+    r"rcp|rsqrt|reduce|rndscale|scalef|getexp|getmant|fpclass)[ps]h|"
+    r"v(?:fmadd|fmsub|fnmadd|fnmsub|fmaddsub|fmsubadd)(?:132|213|231)[ps]h|"
+    r"vf(?:c|nc)?(?:madd|mul)c[ps]h|"
+    r"vcvt(?:t?ph2[a-z0-9]+|[a-z0-9]+2phx|"
+    r"w2ph|uw2ph|dq2ph|udq2ph|qq2ph|uqq2ph|pd2ph|"
+    r"sd2sh|ss2sh|si2sh|usi2sh|t?sh2[a-z0-9]+)"
+    r")$"
+)
+
+# Opt-in diagnostic / test-only instrumentation symbols forbidden when Hooks/Diag is OFF
+POOL_DIAG_SYMBOL_RE = re.compile(
+    r"(?:pool_diag|PoolDiag|reset_pool_diag|get_pool_diag|g_pool_diag|record_ccd0_team_dispatch)"
+)
+
+# Narrow linked-ELF-only allowlists for static-linked GCC runtime helpers (-static-libgcc
+# -static-libstdc++ in release.yml):
+#   1) libstdc++.a CPUID-gated std::random_device helpers using rdrand/rdseed.
+#   2) libgcc_eh.a DWARF unwinder helpers using CET rdsspd/rdsspq/incsspd/incsspq (NOP space
+#      on pre-CET / CR4.CET==0 CPUs).
+# Both remain 100% FORBIDDEN in audit_object() and in all Cheetah functions!
+LIBSTDCPP_RNG_SYM_RE = re.compile(
+    r"^std::\(anonymous namespace\)::__x86_(?:rdrand|rdseed|rdseed_rdrand)\(void\*\)$"
+)
+LIBGCC_UNWIND_SYM_RE = re.compile(
+    r"^_Unwind_(?:RaiseException(?:_Phase2)?|ForcedUnwind(?:_Phase2)?|Resume(?:_or_Rethrow)?|Backtrace)$"
+)
+
+def is_allowed_static_runtime_insn(base_sym: str, mnem: str) -> bool:
+    if mnem in ("rdrand", "rdseed") and LIBSTDCPP_RNG_SYM_RE.match(base_sym):
+        return True
+    if mnem in ("rdsspd", "rdsspq", "incsspd", "incsspq") and LIBGCC_UNWIND_SYM_RE.match(base_sym):
+        return True
+    return False
+
+
+IGNORED_LINKER_DYNSYMS = frozenset({"_init", "_fini", "_edata", "_end", "__bss_start"})
+
+VALID_TIERS = frozenset({
+    "baseline", "ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni", "neon",
+})
+
+EXPECTED_PUBLIC_EXPORT_COUNT = 33
+
+
+def run_cmd(cmd: Sequence[str]) -> str:
+    return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
+
+
+def parse_mnemonic(code_str: str) -> str:
+    toks = code_str.split()
+    i = 0
+    while i < len(toks) and toks[i].lower() in ASM_PREFIXES:
+        i += 1
+    return toks[i].lower() if i < len(toks) else ""
+
+
+def strip_seg_addr(raw: List[int]) -> int:
+    i = 0
+    while i < len(raw) and raw[i] in SEG_ADDR_PREFIXES:
+        i += 1
+    return i
+
+
+def has_vex_prefix(raw: List[int]) -> bool:
+    i = strip_seg_addr(raw)
+    return i < len(raw) and raw[i] in (0xC4, 0xC5)
+
+
+def has_evex_prefix(raw: List[int]) -> bool:
+    i = strip_seg_addr(raw)
+    return i < len(raw) and raw[i] == 0x62
+
+
+def is_rep_bsf(raw: List[int]) -> bool:
+    """Strictly match F3 [66] [REX] 0F BC (REP BSF == TZCNT, safe on pre-BMI for nonzero args)."""
+    i = 0
+    if i >= len(raw) or raw[i] != 0xF3:
+        return False
+    i += 1
+    if i < len(raw) and raw[i] == 0x66:
+        i += 1
+    if i < len(raw) and 0x40 <= raw[i] <= 0x4F:
+        i += 1
+    return (i + 1) < len(raw) and raw[i] == 0x0F and raw[i + 1] == 0xBC
+
+
+def has_raw_f3_0f_opcode(raw: List[int], opcode: int) -> bool:
+    """Match F3 [66] [REX] 0F <opcode> (e.g. 0xBD=lzcnt, 0xB8=popcnt)."""
+    has_f3 = False
+    i = 0
+    while i < len(raw) and raw[i] in LEGACY_PREFIXES:
+        if raw[i] == 0xF3:
+            has_f3 = True
+        i += 1
+    if not has_f3:
+        return False
+    if i < len(raw) and 0x40 <= raw[i] <= 0x4F:
+        i += 1
+    return (i + 1) < len(raw) and raw[i] == 0x0F and raw[i + 1] == opcode
+
+
+def has_three_byte_escape(raw: List[int]) -> bool:
+    """Detect legacy 0F 38 / 0F 3A opcodes (all SSSE3 or newer, never baseline SSE2)."""
+    if has_vex_prefix(raw) or has_evex_prefix(raw):
+        return False
+    i = 0
+    while i < len(raw) and raw[i] in LEGACY_PREFIXES:
+        i += 1
+    if i < len(raw) and 0x40 <= raw[i] <= 0x4F:
+        i += 1
+    return (i + 1) < len(raw) and raw[i] == 0x0F and raw[i + 1] in (0x38, 0x3A)
+
+
+def is_sse4_pextrw(raw: List[int]) -> bool:
+    """SSE4.1 memory-destination pextrw is 66 [REX] 0F 3A 15; SSE2 reg-dest is 66 [REX] 0F C5."""
+    if has_vex_prefix(raw) or has_evex_prefix(raw):
+        return False
+    i = 0
+    while i < len(raw) and raw[i] in LEGACY_PREFIXES:
+        i += 1
+    if i < len(raw) and 0x40 <= raw[i] <= 0x4F:
+        i += 1
+    return (i + 2) < len(raw) and raw[i] == 0x0F and raw[i + 1] == 0x3A and raw[i + 2] == 0x15
+
+
+# ---------------------------------------------------------------------------
+# Per-Instruction Tier Validator (BUG-29)
+# ---------------------------------------------------------------------------
+
+def check_instruction(
+    tier: str, raw: List[int], mnem: str, code: str, allow_xgetbv: bool = False
+) -> Optional[str]:
+    is_vex = has_vex_prefix(raw)
+    is_evex = has_evex_prefix(raw) or bool(EVEX_OPERAND_RE.search(code))
+    has_ymm = bool(YMM_OPERAND_RE.search(code))
+    has_lzcnt_raw = has_raw_f3_0f_opcode(raw, 0xBD)
+    has_popcnt_raw = has_raw_f3_0f_opcode(raw, 0xB8)
+
+    # Forbidden across ALL Cheetah x86-64 tiers (never probed or enabled)
+    if LZCNT_RE.match(mnem) or has_lzcnt_raw:
+        return f"forbidden lzcnt instruction '{mnem}'"
+    if MISC_FORBIDDEN_ALL_RE.match(mnem):
+        return f"forbidden non-baseline extension '{mnem}'"
+    if FORBIDDEN_EXTENDED_SIMD_RE.match(mnem):
+        return f"forbidden unauthorized SIMD extension '{mnem}' in {tier} TU"
+
+    if tier == "baseline":
+        if mnem == "xgetbv" and not allow_xgetbv:
+            return "forbidden xgetbv outside src/cheetah_cpu.cpp in baseline TU"
+        if is_evex or KMASK_MNEM_RE.match(mnem):
+            return f"forbidden EVEX/AVX-512 instruction '{mnem}' in baseline TU"
+        if is_vex or has_ymm or mnem.startswith("v"):
+            return f"forbidden VEX/AVX instruction '{mnem}' in baseline TU"
+        if TZCNT_RE.match(mnem):
+            if is_rep_bsf(raw):
+                return None
+            return f"forbidden non-REP-BSF tzcnt encoding in baseline TU ('{mnem}')"
+        if BMI_NO_TZCNT_RE.match(mnem):
+            return f"forbidden BMI instruction '{mnem}' in baseline TU"
+        if POPCNT_RE.match(mnem) or has_popcnt_raw:
+            return f"forbidden popcnt instruction '{mnem}' in baseline TU"
+        if BASELINE_EXTRA_FORBIDDEN_RE.match(mnem):
+            return f"forbidden non-baseline instruction '{mnem}' in baseline TU"
+        if has_three_byte_escape(raw):
+            return f"forbidden 0F 38/0F 3A (SSSE3+) opcode '{mnem}' in baseline TU"
+        if (
+            SSE3_RE.match(mnem)
+            or SSSE3_RE.match(mnem)
+            or SSE4_RE.match(mnem)
+            or GFNI_RE.match(mnem)
+            or FMA_F16C_RE.match(mnem)
+            or (mnem == "pextrw" and is_sse4_pextrw(raw))
+        ):
+            return f"forbidden SSE3+/SIMD instruction '{mnem}' in baseline TU"
+        return None
+
+    if tier == "ssse3":
+        if is_evex or KMASK_MNEM_RE.match(mnem):
+            return f"forbidden EVEX instruction '{mnem}' in ssse3 TU"
+        if is_vex or has_ymm or mnem.startswith("v"):
+            return f"forbidden VEX/AVX instruction '{mnem}' in ssse3 TU"
+        if TZCNT_RE.match(mnem):
+            if is_rep_bsf(raw):
+                return None
+            return f"forbidden non-REP-BSF tzcnt in ssse3 TU ('{mnem}')"
+        if BMI_NO_TZCNT_RE.match(mnem) or POPCNT_RE.match(mnem) or has_popcnt_raw:
+            return f"forbidden BMI/POPCNT instruction '{mnem}' in ssse3 TU"
+        if GFNI_RE.match(mnem) or SSE4_RE.match(mnem) or FMA_F16C_RE.match(mnem):
+            return f"forbidden SSE4+/GFNI/FMA instruction '{mnem}' in ssse3 TU"
+        if mnem == "pextrw" and is_sse4_pextrw(raw):
+            return "forbidden SSE4.1 pextrw in ssse3 TU"
+        return None
+
+    if tier == "avx2":
+        if is_evex or KMASK_MNEM_RE.match(mnem):
+            return f"forbidden EVEX instruction '{mnem}' in avx2 TU"
+        if TZCNT_RE.match(mnem):
+            if is_rep_bsf(raw):
+                return None
+            return f"forbidden non-REP-BSF tzcnt in avx2 TU ('{mnem}')"
+        if BMI_NO_TZCNT_RE.match(mnem) or POPCNT_RE.match(mnem) or has_popcnt_raw:
+            return f"forbidden BMI/POPCNT instruction '{mnem}' in avx2 TU"
+        if GFNI_RE.match(mnem) or FMA_F16C_RE.match(mnem):
+            return f"forbidden GFNI/FMA/F16C instruction '{mnem}' in avx2 TU"
+        return None
+
+    if tier == "avx2_gfni":
+        if is_evex or KMASK_MNEM_RE.match(mnem):
+            return f"forbidden EVEX instruction '{mnem}' in avx2_gfni TU"
+        if FMA_F16C_RE.match(mnem):
+            return f"forbidden FMA/F16C instruction '{mnem}' in avx2_gfni TU"
+        return None
+
+    if tier == "avx512":
+        if GFNI_RE.match(mnem):
+            return f"forbidden GFNI instruction '{mnem}' in plain avx512 TU"
+        if TZCNT_RE.match(mnem):
+            if is_rep_bsf(raw):
+                return None
+            return f"forbidden non-REP-BSF tzcnt in plain avx512 TU ('{mnem}')"
+        if BMI_NO_TZCNT_RE.match(mnem) or POPCNT_RE.match(mnem) or has_popcnt_raw:
+            return f"forbidden BMI/POPCNT instruction '{mnem}' in plain avx512 TU"
+        if FMA_F16C_RE.match(mnem):
+            return f"forbidden FMA/F16C instruction '{mnem}' in plain avx512 TU"
+        return None
+
+    if tier == "avx512_gfni":
+        if FMA_F16C_RE.match(mnem):
+            return f"forbidden FMA/F16C instruction '{mnem}' in avx512_gfni TU"
+        return None
+
+    return f"unsupported audit tier '{tier}'"
+
+
+# ---------------------------------------------------------------------------
+# Manifest & Export Extraction (BUG-28, BUG-30)
+# ---------------------------------------------------------------------------
+
+def load_isa_manifest(manifest_path: Path) -> Tuple[str, Dict[str, str]]:
+    """Load build-generated cheetah_isa_manifest.json -> (arch, {rel_src_path: tier})."""
+    if not manifest_path.is_file():
+        raise RuntimeError(f"ISA manifest not found: {manifest_path}")
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    arch = str(data.get("arch", ""))
+    tiers_obj = data.get("tiers")
+    if not isinstance(tiers_obj, dict):
+        raise RuntimeError(f"Malformed ISA manifest (missing 'tiers' dict): {manifest_path}")
+    src_to_tier: Dict[str, str] = {}
+    for tier, srcs in tiers_obj.items():
+        if tier not in VALID_TIERS:
+            raise RuntimeError(f"Unknown tier '{tier}' in {manifest_path}")
+        if not isinstance(srcs, list):
+            raise RuntimeError(f"Malformed tier '{tier}' list in {manifest_path}")
+        for raw_src in srcs:
+            norm = Path(str(raw_src)).as_posix().lstrip("./")
+            if norm in src_to_tier:
+                raise RuntimeError(
+                    f"Duplicate source '{norm}' in manifest tiers '{src_to_tier[norm]}' and '{tier}'"
+                )
+            src_to_tier[norm] = tier
+    return arch, src_to_tier
+
+
+def parse_header_exports(header_path: Path) -> List[str]:
+    text = header_path.read_text(encoding="utf-8")
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\r\n]*", "", text)
+    text = re.sub(r"(?m)^[ \t]*#[^\n]*", "", text)
+    syms: List[str] = []
+    for m in re.finditer(
+        r"\bCHEETAH_EXPORT\b[^;{}]*?[\s*](cheetah_[A-Za-z0-9_]+)\s*\([^()]*\)\s*;",
+        text,
+        flags=re.S,
+    ):
+        syms.append(m.group(1))
+    if len(syms) != len(set(syms)):
+        dups = sorted(s for s in set(syms) if syms.count(s) > 1)
+        raise RuntimeError(f"Duplicate CHEETAH_EXPORT declarations in {header_path}: {dups}")
+    return sorted(syms)
+
+
+def parse_cmake_exports(cmake_path: Path) -> List[str]:
+    text = cmake_path.read_text(encoding="utf-8")
+    text = re.sub(r"#.*$", "", text, flags=re.M)
+    syms: List[str] = []
+    for pat in (
+        r"set\s*\(\s*_cheetah_exported_symbols\b(.*?)\)",
+        r"list\s*\(\s*APPEND\s+_cheetah_exported_symbols\b(.*?)\)",
+    ):
+        for m in re.finditer(pat, text, flags=re.S):
+            syms.extend(re.findall(r"\b(cheetah_[A-Za-z0-9_]+)\b", m.group(1)))
+    if not syms:
+        raise RuntimeError(f"Could not find _cheetah_exported_symbols in {cmake_path}")
+    return sorted(set(syms))
+
+
+def detect_pool_diag_off(build_dir: Path) -> Optional[bool]:
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return None
+    text = cache.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"^CHEETAH_ENABLE_POOL_DIAG:BOOL=(\w+)\s*$", text, re.M)
+    if not m:
+        return True
+    return m.group(1).upper() in {"OFF", "FALSE", "0", "NO"}
+
+
+def find_artifact(build_dir: Path, name: str, config: Optional[str]) -> Optional[Path]:
+    if config:
+        cand = build_dir / config / name
+        return cand if cand.is_file() else None
+    cand = build_dir / name
+    if cand.is_file():
+        return cand
+    matches = sorted(p for p in build_dir.glob(f"*/{name}") if p.is_file())
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"Multiple multi-config copies of {name} found under {build_dir}: "
+            f"{[str(m.relative_to(build_dir)) for m in matches]}; pass --config <CFG>"
+        )
+    return None
+
+
+def discover_cheetah_objects(build_dir: Path, config: Optional[str]) -> Tuple[Path, List[Path]]:
+    """Locate CMakeFiles/cheetah.dir (or /<config>) and return (root, sorted .o paths)."""
+    base_dir = build_dir / "CMakeFiles" / "cheetah.dir"
+    if not base_dir.is_dir():
+        raise RuntimeError(f"CMake object directory not found: {base_dir}")
+    search_root = base_dir
+    if config:
+        cfg_dir = base_dir / config
+        if not cfg_dir.is_dir():
+            raise RuntimeError(
+                f"Requested --config '{config}' object directory not found: {cfg_dir}"
+            )
+        search_root = cfg_dir
+    objs = sorted(search_root.rglob("*.o"))
+    return search_root, objs
+
+
+def object_rel_source(search_root: Path, obj_path: Path) -> str:
+    rel = obj_path.relative_to(search_root).as_posix()
+    if rel.endswith(".o"):
+        rel = rel[:-2]
+    return rel
+
+
+def verify_x86_64_elf(path: Path) -> bool:
+    hdr = run_cmd(["readelf", "-h", str(path)])
+    return "Advanced Micro Devices X86-64" in hdr or "X86-64" in hdr
+
+
+# ---------------------------------------------------------------------------
+# Audit Routines
+# ---------------------------------------------------------------------------
+
+def audit_object(obj_path: Path, rel_src: str, tier: str, errors: List[str], verbose: bool) -> Tuple[int, int]:
+    if not verify_x86_64_elf(obj_path):
+        errors.append(f"{rel_src}: expected x86-64 ELF object")
+        return 0, 0
+
+    sec = run_cmd(["readelf", "-SW", str(obj_path)])
+    if re.search(r"\.(?:gnu\.lto_|llvm\.lto)\S*", sec):
+        errors.append(f"{rel_src} ({tier}): contains LTO bitcode section (.gnu.lto_/.llvm.lto)")
+    if re.search(r"\.(?:init_array|ctors)\b", sec):
+        errors.append(f"{rel_src} ({tier}): contains static constructor (.init_array/.ctors)")
+
+    if tier != "baseline":
+        grp = run_cmd(["readelf", "-gW", str(obj_path)])
+        for line in grp.splitlines():
+            if ".text" in line:
+                errors.append(f"{rel_src} ({tier}): executable .text COMDAT group: {line.strip()}")
+                break
+        syms = run_cmd(["readelf", "-Ws", str(obj_path)])
+        for line in syms.splitlines():
+            parts = line.split()
+            if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
+                errors.append(f"{rel_src} ({tier}): weak/unique FUNC symbol: {line.strip()}")
+                break
+
+    dis = run_cmd(["objdump", "-d", "--show-raw-insn", "--insn-width=16", str(obj_path)])
+    insn_count = 0
+    bad_count = 0
+    for line in dis.splitlines():
+        m = INSN_RE.match(line)
+        if not m:
+            continue
+        raw = [int(b, 16) for b in m.group(1).split()]
+        code = m.group(2).split("#")[0].split("<")[0].strip()
+        mnem = parse_mnemonic(code)
+        if not mnem:
+            continue
+        if mnem in ("(bad)", ".byte"):
+            bad_count += 1
+            if bad_count <= 5:
+                errors.append(f"{rel_src} ({tier}): undecodable instruction '{mnem}': {line.strip()}")
+            continue
+        insn_count += 1
+        reason = check_instruction(
+            tier, raw, mnem, code, allow_xgetbv=(rel_src == "src/cheetah_cpu.cpp")
+        )
+        if reason is not None:
+            bad_count += 1
+            if bad_count <= 5:
+                errors.append(f"{rel_src} ({tier}): {reason}: {line.strip()}")
+
+    if insn_count == 0:
+        errors.append(f"{rel_src} ({tier}): decoded 0 machine instructions (empty/corrupt/slim-LTO object?)")
+
+    if verbose:
+        print(f"  [{tier:11s}] {rel_src:54s} insns={insn_count:7d} violations={bad_count}")
+    return insn_count, bad_count
+
+
+def audit_diag_off_symbols(artifacts: Iterable[Path], errors: List[str]) -> int:
+    checked = 0
+    for art in artifacts:
+        if not art.is_file():
+            continue
+        checked += 1
+        out = run_cmd(["nm", "-C", str(art)])
+        if art.suffix == ".so" or ".so." in art.name:
+            out += "\n" + run_cmd(["nm", "-D", "-C", str(art)])
+        hits = [ln.strip() for ln in out.splitlines() if POOL_DIAG_SYMBOL_RE.search(ln)]
+        for h in hits[:5]:
+            errors.append(f"Pool-Diag-OFF violation in {art.name}: {h}")
+    return checked
+
+
+def audit_shared_library(
+    so_path: Path,
+    header_exports: List[str],
+    cmake_exports: List[str],
+    errors: List[str],
+    verbose: bool,
+) -> int:
+    if header_exports != cmake_exports:
+        only_hdr = sorted(set(header_exports) - set(cmake_exports))
+        only_cm = sorted(set(cmake_exports) - set(header_exports))
+        errors.append(
+            f"include/cheetah.h ({len(header_exports)}) vs CMakeLists.txt ({len(cmake_exports)}) "
+            f"export drift! only_hdr={only_hdr[:5]} only_cmake={only_cm[:5]}"
+        )
+    if len(header_exports) != EXPECTED_PUBLIC_EXPORT_COUNT:
+        errors.append(
+            f"Expected exactly {EXPECTED_PUBLIC_EXPORT_COUNT} CHEETAH_EXPORT symbols in "
+            f"include/cheetah.h, found {len(header_exports)}"
+        )
+
+    nm_dyn = run_cmd(["nm", "-D", "--defined-only", str(so_path)])
+    defined_cheetah: List[str] = []
+    non_cheetah: List[str] = []
+    for line in nm_dyn.splitlines():
+        cols = line.split()
+        if len(cols) >= 3 and cols[1] in ("T", "W", "D", "R", "B", "V", "u", "i", "I"):
+            sym = cols[2].split("@")[0]
+            if cols[1] in ("i", "I"):
+                non_cheetah.append(f"{cols[1]} {sym}")
+                continue
+            if sym in IGNORED_LINKER_DYNSYMS:
+                continue
+            if cols[1] == "T" and sym.startswith("cheetah_"):
+                defined_cheetah.append(sym)
+            else:
+                non_cheetah.append(f"{cols[1]} {sym}")
+
+    defined_cheetah.sort()
+    if defined_cheetah != header_exports:
+        missing = sorted(set(header_exports) - set(defined_cheetah))
+        extra = sorted(set(defined_cheetah) - set(header_exports))
+        errors.append(
+            f"{so_path.name}: export mismatch (got {len(defined_cheetah)}, expected {len(header_exports)}); "
+            f"missing={missing[:5]} extra={extra[:5]}"
+        )
+    if non_cheetah:
+        errors.append(f"{so_path.name}: unexpected non-cheetah/IFUNC dynamic exports: {non_cheetah[:10]}")
+
+    if verbose:
+        print(
+            f"  [SHARED ABI ] {so_path.name:54s} exports={len(defined_cheetah)}/{len(header_exports)} "
+            f"non_cheetah={len(non_cheetah)}"
+        )
+    return len(defined_cheetah)
+
+
+def audit_linked_elf(
+    elf_path: Path,
+    simd_objs_by_tier: Dict[str, List[Path]],
+    xgetbv_objs: Sequence[Path],
+    errors: List[str],
+    verbose: bool,
+) -> int:
+    if not verify_x86_64_elf(elf_path):
+        errors.append(f"{elf_path.name}: expected x86-64 ELF binary")
+        return 0
+
+    allowed_simd_syms: Set[str] = set()
+    allowed_evex_syms: Set[str] = set()
+    allowed_xgetbv_syms: Set[str] = set()
+    for tier, objs in simd_objs_by_tier.items():
+        for obj in objs:
+            nm_out = run_cmd(["nm", "-C", "--defined-only", str(obj)])
+            for line in nm_out.splitlines():
+                parts = line.split(None, 2)
+                if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+                    allowed_simd_syms.add(parts[2])
+                    if tier in ("avx512", "avx512_gfni"):
+                        allowed_evex_syms.add(parts[2])
+    for obj in xgetbv_objs:
+        nm_out = run_cmd(["nm", "-C", "--defined-only", str(obj)])
+        for line in nm_out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+                allowed_xgetbv_syms.add(parts[2])
+
+    dis = run_cmd(["objdump", "-d", "-C", "--show-raw-insn", "--insn-width=16", str(elf_path)])
+    cur_sym = ""
+    insn_count = 0
+    leaks = 0
+    for line in dis.splitlines():
+        mh = SYM_HDR_RE.match(line)
+        if mh:
+            cur_sym = mh.group(1)
+            continue
+        if cur_sym.endswith("@plt") or cur_sym in (
+            "_init", "_fini", "_start",
+            "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy",
+        ):
+            continue
+        m = INSN_RE.match(line)
+        if not m:
+            continue
+        raw = [int(b, 16) for b in m.group(1).split()]
+        code = m.group(2).split("#")[0].split("<")[0].strip()
+        mnem = parse_mnemonic(code)
+        if not mnem:
+            continue
+        if mnem in ("(bad)", ".byte"):
+            leaks += 1
+            if leaks <= 5:
+                errors.append(f"{elf_path.name}: undecodable instruction '{mnem}' in <{cur_sym}>: {line.strip()}")
+            continue
+        insn_count += 1
+        base_sym = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
+        if has_evex_prefix(raw) or EVEX_OPERAND_RE.search(code):
+            if cur_sym not in allowed_evex_syms and base_sym not in allowed_evex_syms:
+                leaks += 1
+                if leaks <= 5:
+                    errors.append(
+                        f"{elf_path.name}: EVEX leaked outside AVX-512 leaf in <{cur_sym}>: {line.strip()}"
+                    )
+            continue
+        if cur_sym in allowed_simd_syms or base_sym in allowed_simd_syms:
+            continue
+        if is_allowed_static_runtime_insn(base_sym, mnem):
+            continue
+        reason = check_instruction(
+            "baseline", raw, mnem, code,
+            allow_xgetbv=(cur_sym in allowed_xgetbv_syms or base_sym in allowed_xgetbv_syms),
+        )
+        if reason is not None:
+            leaks += 1
+            if leaks <= 5:
+                errors.append(f"{elf_path.name}: {reason} in <{cur_sym}>: {line.strip()}")
+
+    if insn_count == 0:
+        errors.append(f"{elf_path.name}: decoded 0 machine instructions in linked ELF")
+    if verbose:
+        print(f"  [LINKED ELF ] {elf_path.name:54s} insns={insn_count:7d} leaks={leaks}")
+    return insn_count
+
+
+# ---------------------------------------------------------------------------
+# Built-in Classifier Self-Test Fixtures (BUG-29)
+# ---------------------------------------------------------------------------
+
+def run_self_test() -> int:
+    # Positive (must PASS: reason is None)
+    must_pass = [
+        ("baseline", [0x66, 0x0F, 0xEF, 0xC0], "pxor", "pxor   %xmm0,%xmm0"),
+        ("baseline", [0x66, 0x0F, 0xC5, 0xC0, 0x01], "pextrw", "pextrw $0x1,%xmm0,%eax"),
+        ("baseline", [0xF3, 0x0F, 0xBC, 0xC2], "tzcnt", "tzcnt  %edx,%eax"),
+        ("baseline", [0xF3, 0x48, 0x0F, 0xBC, 0xC0], "tzcnt", "tzcnt  %rax,%rax"),
+        ("ssse3", [0x66, 0x0F, 0x38, 0x00, 0xC1], "pshufb", "pshufb %xmm1,%xmm0"),
+        ("avx2", [0xC4, 0xE2, 0x7D, 0x00, 0xC1], "vpshufb", "vpshufb %ymm1,%ymm0,%ymm0"),
+        ("avx2_gfni", [0xC4, 0xE2, 0x7D, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %ymm1,%ymm0,%ymm0"),
+        ("avx2_gfni", [0xC4, 0xE2, 0x78, 0xF2, 0xC1], "andn", "andn   %ecx,%eax,%eax"),
+        ("avx512", [0x62, 0xF2, 0x7D, 0x48, 0x00, 0xC1], "vpshufb", "vpshufb %zmm1,%zmm0,%zmm0"),
+        ("avx512", [0x62, 0xF3, 0x75, 0x48, 0x25, 0xC2, 0x96], "vpternlogd", "vpternlogd $0x96,%zmm2,%zmm1,%zmm0"),
+        ("avx512_gfni", [0x62, 0xF2, 0x7D, 0x48, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %zmm1,%zmm0,%zmm0"),
+    ]
+    # Negative (must FAIL: reason is not None)
+    must_fail = [
+        ("baseline", [0xC5, 0xF9, 0xEF, 0xC0], "vpxor", "vpxor  %xmm0,%xmm0,%xmm0"),
+        ("baseline", [0x62, 0xF1, 0xFD, 0x48, 0xEF, 0xC0], "vpxorq", "vpxorq %zmm0,%zmm0,%zmm0"),
+        ("baseline", [0x66, 0x0F, 0x38, 0x00, 0xC1], "pshufb", "pshufb %xmm1,%xmm0"),
+        ("baseline", [0x66, 0x0F, 0x3A, 0x15, 0x00, 0x01], "pextrw", "pextrw $0x1,%xmm0,(%rax)"),
+        ("baseline", [0x48, 0x0F, 0xC7, 0x08], "cmpxchg16b", "cmpxchg16b (%rax)"),
+        ("baseline", [0x66, 0x0F, 0x38, 0xDC, 0xC1], "aesenc", "aesenc %xmm1,%xmm0"),
+        ("baseline", [0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00], "pclmulqdq", "pclmulqdq $0x0,%xmm1,%xmm0"),
+        ("baseline", [0x66, 0x0F, 0x38, 0xF6, 0xC1], "adcx", "adcx   %ecx,%eax"),
+        ("baseline", [0xF3, 0x0F, 0x38, 0xF6, 0xC1], "adox", "adox   %ecx,%eax"),
+        ("baseline", [0x0F, 0x38, 0xF0, 0x00], "movbe", "movbe  (%rax),%eax"),
+        ("baseline", [0x0F, 0xC7, 0xF0], "rdrand", "rdrand %eax"),
+        ("baseline", [0xF3, 0x0F, 0xB8, 0xC0], "popcnt", "popcnt %eax,%eax"),
+        ("baseline", [0xF3, 0x0F, 0xBD, 0xC0], "lzcnt", "lzcnt  %eax,%eax"),
+        ("baseline", [0x9F], "lahf", "lahf"),
+        ("baseline", [0x9E], "sahf", "sahf"),
+        ("baseline", [0xF3, 0x0F, 0xAE, 0xC0], "rdfsbase", "rdfsbase %eax"),
+        ("baseline", [0x0F, 0x01, 0xC8], "monitor", "monitor"),
+        ("baseline", [0xC4, 0xE2, 0x79, 0x98, 0xC1], "vfmadd132pd", "vfmadd132pd %xmm1,%xmm0,%xmm0"),
+        ("ssse3", [0xC5, 0xF9, 0xEF, 0xC0], "vpxor", "vpxor  %xmm0,%xmm0,%xmm0"),
+        ("ssse3", [0x66, 0x0F, 0x3A, 0x15, 0x00, 0x01], "pextrw", "pextrw $0x1,%xmm0,(%rax)"),
+        ("avx2", [0xC4, 0xE2, 0x7D, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %ymm1,%ymm0,%ymm0"),
+        ("avx2", [0xC4, 0xE2, 0x78, 0xF2, 0xC1], "andn", "andn   %ecx,%eax,%eax"),
+        ("avx2", [0x62, 0xF2, 0x7D, 0x48, 0x00, 0xC1], "vpshufb", "vpshufb %zmm1,%zmm0,%zmm0"),
+        ("avx2_gfni", [0x62, 0xF2, 0x7D, 0x48, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %zmm1,%zmm0,%zmm0"),
+        ("avx2_gfni", [0xC5, 0xF8, 0x92, 0xC8], "kmovw", "kmovw  %eax,%k1"),
+        ("avx512", [0x62, 0xF2, 0x7D, 0x48, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %zmm1,%zmm0,%zmm0"),
+        ("avx512", [0xC4, 0xE2, 0x78, 0xF2, 0xC1], "andn", "andn   %ecx,%eax,%eax"),
+        ("avx512", [0xF3, 0x0F, 0xB8, 0xC0], "popcnt", "popcnt %eax,%eax"),
+        ("avx512", [0x62, 0xF2, 0x7D, 0x48, 0x8D, 0xC1], "vpermb", "vpermb %zmm1,%zmm0,%zmm0"),
+        ("avx512", [0x62, 0xF2, 0xFD, 0x48, 0xC4, 0xC1], "vpconflictq", "vpconflictq %zmm1,%zmm0"),
+        ("avx512_gfni", [0x62, 0xF2, 0x7D, 0x48, 0x8D, 0xC1], "vpermb", "vpermb %zmm1,%zmm0,%zmm0"),
+        ("avx512_gfni", [0x62, 0xF2, 0x7D, 0x48, 0x50, 0xC1], "vpdpbusd", "vpdpbusd %zmm1,%zmm0,%zmm0"),
+        ("avx512_gfni", [0x62, 0xF2, 0xFD, 0x48, 0xC4, 0xC1], "vpconflictq", "vpconflictq %zmm1,%zmm0"),
+        ("avx512_gfni", [0x62, 0xF5, 0x7C, 0x48, 0x58, 0xC1], "vaddph", "vaddph %zmm1,%zmm0,%zmm0"),
+        ("avx512_gfni", [0x62, 0xF6, 0x75, 0x48, 0x98, 0xC1], "vfmadd132ph", "vfmadd132ph %zmm1,%zmm1,%zmm0"),
+        ("avx512_gfni", [0x62, 0xF6, 0x77, 0x48, 0x56, 0xC1], "vfcmaddcph", "vfcmaddcph %zmm1,%zmm1,%zmm0"),
+        ("avx512_gfni", [0x62, 0xF5, 0x7C, 0x48, 0x5B, 0xC1], "vcvtph2dq", "vcvtph2dq %ymm1,%zmm0"),
+        ("avx512_gfni", [0x62, 0xF5, 0x7D, 0x48, 0x1D, 0xC1], "vcvtps2phx", "vcvtps2phx %zmm1,%ymm0"),
+        ("avx512_gfni", [0x62, 0xF3, 0x7C, 0x48, 0xC2, 0xC9, 0x00], "vcmpeqph", "vcmpeqph %zmm1,%zmm0,%k1"),
+        ("avx512_gfni", [0x62, 0xF5, 0x7E, 0x08, 0x2C, 0xC0], "vcvttsh2si", "vcvttsh2si %xmm0,%eax"),
+        ("avx512_gfni", [0x62, 0xF5, 0x7E, 0x08, 0x78, 0xC0], "vcvttsh2usi", "vcvttsh2usi %xmm0,%eax"),
+        ("avx512_gfni", [0xC4, 0xE3, 0x79, 0x1D, 0xC1, 0x00], "vcvtps2ph", "vcvtps2ph $0x0,%xmm0,%xmm1"),
+        ("avx512", [0xC4, 0xE2, 0x79, 0x13, 0xC1], "vcvtph2ps", "vcvtph2ps %xmm1,%xmm0"),
+        ("baseline", [0x0F, 0x01, 0xD0], "xgetbv", "xgetbv"),
+    ]
+    failures: List[str] = []
+    if check_instruction("baseline", [0x0F, 0x01, 0xD0], "xgetbv", "xgetbv", allow_xgetbv=True) is not None:
+        failures.append("FALSE POSITIVE (baseline allow_xgetbv=True, xgetbv)")
+    if not is_allowed_static_runtime_insn("std::(anonymous namespace)::__x86_rdrand(void*)", "rdrand"):
+        failures.append("FALSE POSITIVE (libstdc++ __x86_rdrand allowlist)")
+    if not is_allowed_static_runtime_insn("_Unwind_RaiseException", "rdsspq"):
+        failures.append("FALSE POSITIVE (libgcc_eh _Unwind_RaiseException rdsspq allowlist)")
+    if is_allowed_static_runtime_insn("cheetah_plan_encode", "rdrand"):
+        failures.append("FALSE NEGATIVE (cheetah_plan_encode must never allow rdrand)")
+    if is_allowed_static_runtime_insn("cheetah_plan_encode", "rdsspq"):
+        failures.append("FALSE NEGATIVE (cheetah_plan_encode must never allow rdsspq)")
+    if is_allowed_static_runtime_insn("_Unwind_RaiseException", "vpxor"):
+        failures.append("FALSE NEGATIVE (_Unwind_RaiseException must never allow vpxor)")
+    for tier, raw, mnem, code in must_pass:
+        r = check_instruction(tier, raw, mnem, code)
+        if r is not None:
+            failures.append(f"FALSE POSITIVE ({tier}, {mnem}): {r}")
+    for tier, raw, mnem, code in must_fail:
+        r = check_instruction(tier, raw, mnem, code)
+        if r is None:
+            failures.append(f"FALSE NEGATIVE ({tier}, {mnem}): escaped audit!")
+    if failures:
+        print("FAIL: audit_isa.py self-test failed:", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print(f"PASS: audit_isa.py self-test ({len(must_pass)} positive + {len(must_fail)} negative fixtures)")
+    return 0
+
+
+def run_audit(args: argparse.Namespace) -> int:
+    for tool in ("objdump", "readelf", "nm"):
+        if shutil.which(tool) is None:
+            print(f"ERROR: required binutils tool '{tool}' not found on PATH", file=sys.stderr)
+            return 2
+
+    build_dir = args.build_dir.resolve()
+    source_dir = args.source_dir.resolve()
+    if not build_dir.is_dir():
+        print(f"ERROR: build directory does not exist: {build_dir}", file=sys.stderr)
+        return 2
+
+    manifest_path = (
+        args.manifest.resolve() if args.manifest else (build_dir / "cheetah_isa_manifest.json")
+    )
+    arch, src_to_tier = load_isa_manifest(manifest_path)
+    if arch != "x86_64":
+        print(
+            f"ERROR: manifest arch is '{arch}' (this ELF ISA auditor targets x86_64 builds)",
+            file=sys.stderr,
+        )
+        return 2
+
+    expected_by_tier: Dict[str, Set[str]] = {}
+    for rel_src, tier in src_to_tier.items():
+        expected_by_tier.setdefault(tier, set()).add(rel_src)
+
+    if len(expected_by_tier.get("baseline", set())) < 10:
+        print(
+            f"ERROR: expected >=10 baseline TUs in {manifest_path}, got "
+            f"{len(expected_by_tier.get('baseline', set()))}",
+            file=sys.stderr,
+        )
+        return 2
+    if expected_by_tier.get("neon"):
+        print(
+            f"ERROR: unexpected NEON TUs in x86_64 manifest: {sorted(expected_by_tier['neon'])}",
+            file=sys.stderr,
+        )
+        return 2
+
+    search_root, objs = discover_cheetah_objects(build_dir, args.config)
+    if not objs:
+        print(f"ERROR: no library .o files found under {search_root}", file=sys.stderr)
+        return 2
+
+    errors: List[str] = []
+    seen_sources: Set[str] = set()
+    simd_objs_by_tier: Dict[str, List[Path]] = {}
+    xgetbv_objs: List[Path] = []
+    counts_by_tier: Dict[str, int] = {}
+    total_insns = 0
+
+    for obj in objs:
+        rel_src = object_rel_source(search_root, obj)
+        tier = src_to_tier.get(rel_src)
+        if tier is None:
+            errors.append(f"Unclassified library object file (not in cheetah_isa_manifest.json): {rel_src}")
+            continue
+        if tier == "neon":
+            errors.append(f"Unexpected NEON object in x86_64 build: {rel_src}")
+            continue
+        insns, _ = audit_object(obj, rel_src, tier, errors, args.verbose)
+        total_insns += insns
+        seen_sources.add(rel_src)
+        counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
+        if rel_src == "src/cheetah_cpu.cpp":
+            xgetbv_objs.append(obj)
+        if tier != "baseline":
+            simd_objs_by_tier.setdefault(tier, []).append(obj)
+
+    expected_all = set(src_to_tier.keys()) - expected_by_tier.get("neon", set())
+    missing_objs = sorted(expected_all - seen_sources)
+    if missing_objs:
+        errors.append(f"Missing expected manifested objects in {search_root}: {missing_objs}")
+
+    # Pool-Diag-OFF symbol hygiene check
+    diag_off = args.hooks_off or (detect_pool_diag_off(build_dir) is True)
+    diag_checked = 0
+    so_path = find_artifact(build_dir, "libcheetah.so", args.config)
+    a_path = find_artifact(build_dir, "libcheetah.a", args.config)
+    if diag_off:
+        arts: List[Path] = list(objs)
+        for p in (a_path, so_path):
+            if p is not None:
+                arts.append(p)
+        diag_checked = audit_diag_off_symbols(arts, errors)
+
+    # Exact 33/33 public C ABI header/CMake + libcheetah.so audit
+    header_exports = parse_header_exports(source_dir / "include" / "cheetah.h")
+    cmake_exports = parse_cmake_exports(source_dir / "CMakeLists.txt")
+    if header_exports != cmake_exports:
+        only_hdr = sorted(set(header_exports) - set(cmake_exports))
+        only_cm = sorted(set(cmake_exports) - set(header_exports))
+        errors.append(
+            f"include/cheetah.h ({len(header_exports)}) vs CMakeLists.txt ({len(cmake_exports)}) "
+            f"export drift! only_hdr={only_hdr[:5]} only_cmake={only_cm[:5]}"
+        )
+    if len(header_exports) != EXPECTED_PUBLIC_EXPORT_COUNT:
+        errors.append(
+            f"Expected {EXPECTED_PUBLIC_EXPORT_COUNT} public exports in include/cheetah.h, "
+            f"found {len(header_exports)}"
+        )
+
+    shared_export_count = 0
+    if so_path is not None:
+        shared_export_count = audit_shared_library(
+            so_path, header_exports, cmake_exports, errors, args.verbose
+        )
+    elif args.require_shared:
+        errors.append(f"Required shared library libcheetah.so not found under {build_dir}")
+
+    # Linked-ELF audit
+    linked_targets: List[Path] = []
+    if args.linked_elf:
+        for raw_p in args.linked_elf:
+            p = Path(raw_p)
+            if not p.is_absolute() and not p.is_file():
+                cand = find_artifact(build_dir, raw_p, args.config)
+                if cand is not None:
+                    p = cand
+            if not p.is_file():
+                errors.append(f"Requested --linked-elf target not found: {raw_p}")
+            else:
+                linked_targets.append(p)
+    elif args.check_linked_elfs:
+        for cand_name in (
+            "libcheetah.so",
+            "cheetah_tests",
+            "cheetah_internal_tests",
+            "cheetah_c11_api_test",
+            "cheetah_c11_short_enums_test",
+            "test_runtime",
+            "cheetah",
+        ):
+            p = find_artifact(build_dir, cand_name, args.config)
+            if p is not None:
+                linked_targets.append(p)
+        if not linked_targets:
+            errors.append(f"--check-linked-elfs requested, but no linked ELF targets found in {build_dir}")
+
+    linked_audited = 0
+    for elf in linked_targets:
+        audit_linked_elf(elf, simd_objs_by_tier, xgetbv_objs, errors, args.verbose)
+        linked_audited += 1
+
+    if errors:
+        print(f"FAIL: Cheetah x86-64 ELF ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    tier_summary = ", ".join(
+        f"{t}={counts_by_tier.get(t, 0)}"
+        for t in ("baseline", "ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni")
+        if counts_by_tier.get(t, 0) > 0
+    )
+    abi_msg = (
+        f"libcheetah.so={shared_export_count}/{len(header_exports)} exports"
+        if so_path is not None
+        else f"header/cmake={len(header_exports)}/{EXPECTED_PUBLIC_EXPORT_COUNT} exports"
+    )
+    diag_msg = f"diag_off=verified({diag_checked} arts)" if diag_off else "diag_off=skipped(diag_on)"
+    print(
+        f"PASS: Cheetah x86-64 ELF ISA audit clean ({build_dir}) — "
+        f"tiers[{tier_summary}], 0 .text COMDAT, 0 weak FUNC, 0 .init_array, "
+        f"{diag_msg}, {abi_msg}, linked_elfs={linked_audited}, {total_insns:,} insns scanned."
+    )
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Manifest-driven x86-64 ELF ISA purity & 33/33 C ABI symbol auditor for Cheetah."
+    )
+    parser.add_argument(
+        "build_dir_pos",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="CMake build directory containing cheetah_isa_manifest.json.",
+    )
+    parser.add_argument(
+        "--build-dir",
+        dest="build_dir_opt",
+        type=Path,
+        default=None,
+        help="CMake build directory (alternative to positional build_dir).",
+    )
+    parser.add_argument(
+        "--source-dir",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Cheetah repository root (default: parent of tests/).",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Path to cheetah_isa_manifest.json (default: <build_dir>/cheetah_isa_manifest.json).",
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Optional configuration name (e.g. Release, Debug) for Ninja Multi-Config builds.",
+    )
+    parser.add_argument(
+        "--hooks-off",
+        action="store_true",
+        help="Require zero pool-diag instrumentation symbols across .o/.a/.so artifacts.",
+    )
+    parser.add_argument(
+        "--require-shared",
+        action="store_true",
+        help="Fail if libcheetah.so is absent from build directory.",
+    )
+    parser.add_argument(
+        "--check-linked-elfs",
+        action="store_true",
+        help="Disassemble built executables/libcheetah.so and verify zero SIMD/EVEX leaks outside leaf functions.",
+    )
+    parser.add_argument(
+        "--linked-elf",
+        action="append",
+        default=[],
+        help="Explicit linked ELF binary/.so path(s) to check for SIMD/EVEX leaks (repeatable).",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in positive/negative instruction classifier fixture tests and exit.",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Print per-object details.")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.build_dir_pos is not None and args.build_dir_opt is not None:
+        parser.error("Specify either positional build_dir or --build-dir, not both.")
+    build_dir = args.build_dir_opt or args.build_dir_pos
+    if build_dir is None:
+        parser.error("build_dir is required (or pass --self-test).")
+    args.build_dir = build_dir
+
+    try:
+        return run_audit(args)
+    except subprocess.CalledProcessError as exc:
+        print(f"ERROR: command failed ({exc.returncode}): {' '.join(exc.cmd)}", file=sys.stderr)
+        if exc.output:
+            print(exc.output.strip(), file=sys.stderr)
+        return 2
+    except (RuntimeError, OSError, ValueError, UnicodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

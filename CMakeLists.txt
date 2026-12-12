@@ -6,7 +6,9 @@ project(cheetah
     LANGUAGES C CXX
 )
 
+include(CheckCCompilerFlag)
 include(CheckCXXCompilerFlag)
+include(CheckCXXSourceCompiles)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -15,6 +17,7 @@ option(CHEETAH_BUILD_EXAMPLES "Build Cheetah C and C++20 example programs" ON)
 option(CHEETAH_BUILD_CLI "Build Cheetah command-line utility (cheetah)" ON)
 option(CHEETAH_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
+option(CHEETAH_ENABLE_POOL_DIAG "Enable opt-in thread-pool wakeup diagnostics (Hooks-OFF by default)" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -23,68 +26,242 @@ endif()
 find_package(Threads REQUIRED)
 
 # ----------------------------------------------------------------------------
-# Target Architecture Detection (incl. macOS Universal arm64;x86_64 builds)
+# Target Architecture Detection (incl. macOS Universal & Visual Studio -A Cross)
+# Precedence: Apple CMAKE_OSX_ARCHITECTURES -> Visual Studio platform
+# (CMAKE_VS_PLATFORM_NAME / CMAKE_GENERATOR_PLATFORM / MSVC_CXX_ARCHITECTURE_ID)
+# -> CMAKE_SYSTEM_PROCESSOR (which can name the HOST on VS cross-builds).
 # ----------------------------------------------------------------------------
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _cheetah_proc)
+set(_cheetah_proc_raw "${CMAKE_SYSTEM_PROCESSOR}")
+if(CMAKE_VS_PLATFORM_NAME)
+    set(_cheetah_proc_raw "${CMAKE_VS_PLATFORM_NAME}")
+elseif(CMAKE_GENERATOR_PLATFORM)
+    set(_cheetah_proc_raw "${CMAKE_GENERATOR_PLATFORM}")
+elseif(MSVC AND MSVC_CXX_ARCHITECTURE_ID)
+    set(_cheetah_proc_raw "${MSVC_CXX_ARCHITECTURE_ID}")
+endif()
+string(TOLOWER "${_cheetah_proc_raw}" _cheetah_proc)
+
 set(CHEETAH_ARCH_X86_64 OFF)
 set(CHEETAH_ARCH_ARM64 OFF)
 set(CHEETAH_ARCH_ARM32 OFF)
 set(CHEETAH_MACOS_UNIVERSAL OFF)
+set(_cheetah_x86_other OFF)
+set(_cheetah_osx_x86_arches "")
 
 if(APPLE AND CMAKE_OSX_ARCHITECTURES)
-    list(FIND CMAKE_OSX_ARCHITECTURES "x86_64" _cheetah_osx_x86_64)
-    list(FIND CMAKE_OSX_ARCHITECTURES "arm64" _cheetah_osx_arm64)
-    if(_cheetah_osx_x86_64 GREATER_EQUAL 0)
-        set(CHEETAH_ARCH_X86_64 ON)
-    endif()
-    if(_cheetah_osx_arm64 GREATER_EQUAL 0)
-        set(CHEETAH_ARCH_ARM64 ON)
-    endif()
+    foreach(_osx_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+        string(TOLOWER "${_osx_arch}" _osx_arch_lc)
+        if(_osx_arch_lc MATCHES "^(x86_64|x86_64h)$")
+            set(CHEETAH_ARCH_X86_64 ON)
+            list(APPEND _cheetah_osx_x86_arches "${_osx_arch}")
+        elseif(_osx_arch_lc MATCHES "^(arm64|arm64e)$")
+            set(CHEETAH_ARCH_ARM64 ON)
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _cheetah_osx_x86_arches)
     if(CHEETAH_ARCH_X86_64 AND CHEETAH_ARCH_ARM64)
         set(CHEETAH_MACOS_UNIVERSAL ON)
     endif()
 else()
-    if(_cheetah_proc MATCHES "^(x86_64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    if(_cheetah_proc MATCHES "^(x86_64|x86_64h|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(CHEETAH_ARCH_X86_64 ON)
-    elseif(_cheetah_proc MATCHES "^(aarch64|arm64)$")
+    elseif(_cheetah_proc MATCHES "^(aarch64|arm64|arm64e)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(CHEETAH_ARCH_ARM64 ON)
     elseif(_cheetah_proc MATCHES "^arm")
         set(CHEETAH_ARCH_ARM32 ON)
+    elseif(_cheetah_proc MATCHES "^(i[3-6]86|x86|win32|x86_64|x86_64h|amd64|x64)$")
+        set(_cheetah_x86_other ON)
     endif()
 endif()
 
 # For set_source_files_properties(... COMPILE_OPTIONS ...): do NOT use SHELL:,
 # because Ninja/Makefile generators pass source-file COMPILE_OPTIONS verbatim.
-function(_cheetah_wrap_x86_flags out_var)
+# Handles Apple universal slices (x86_64 and/or x86_64h) and Windows clang-cl (/clang:).
+function(_cheetah_wrap_x86_flags_for compiler_id out_var)
     set(_wrapped "")
+    set(_is_clang_cl FALSE)
+    if(MSVC AND compiler_id MATCHES "Clang")
+        set(_is_clang_cl TRUE)
+    endif()
     foreach(_flag IN LISTS ARGN)
-        if(CHEETAH_MACOS_UNIVERSAL)
-            list(APPEND _wrapped "-Xarch_x86_64" "${_flag}")
+        if(_is_clang_cl)
+            if(_flag MATCHES "^-mtune=")
+                continue()
+            endif()
+            list(APPEND _wrapped "/clang:${_flag}")
+        elseif(CHEETAH_MACOS_UNIVERSAL)
+            foreach(_x86_arch IN LISTS _cheetah_osx_x86_arches)
+                list(APPEND _wrapped "-Xarch_${_x86_arch}" "${_flag}")
+            endforeach()
         else()
             list(APPEND _wrapped "${_flag}")
         endif()
     endforeach()
+    if(_is_clang_cl)
+        list(APPEND _wrapped -Wno-error=unused-command-line-argument)
+    endif()
     set(${out_var} "${_wrapped}" PARENT_SCOPE)
 endfunction()
 
 # For target_compile_options(...): wrap with SHELL: so CMake does not deduplicate
-# repeated -Xarch_x86_64 prefixes on universal macOS builds.
-function(_cheetah_wrap_x86_target_flags out_var)
+# repeated -Xarch_<arch> prefixes on universal macOS builds.
+function(_cheetah_wrap_x86_target_flags_for compiler_id out_var)
     set(_wrapped "")
+    set(_is_clang_cl FALSE)
+    if(MSVC AND compiler_id MATCHES "Clang")
+        set(_is_clang_cl TRUE)
+    endif()
     foreach(_flag IN LISTS ARGN)
-        if(CHEETAH_MACOS_UNIVERSAL)
-            list(APPEND _wrapped "SHELL:-Xarch_x86_64 ${_flag}")
+        if(_is_clang_cl)
+            if(_flag MATCHES "^-mtune=")
+                continue()
+            endif()
+            list(APPEND _wrapped "/clang:${_flag}")
+        elseif(CHEETAH_MACOS_UNIVERSAL)
+            foreach(_x86_arch IN LISTS _cheetah_osx_x86_arches)
+                list(APPEND _wrapped "SHELL:-Xarch_${_x86_arch} ${_flag}")
+            endforeach()
         else()
             list(APPEND _wrapped "${_flag}")
         endif()
     endforeach()
+    if(_is_clang_cl)
+        list(APPEND _wrapped -Wno-error=unused-command-line-argument)
+    endif()
     set(${out_var} "${_wrapped}" PARENT_SCOPE)
 endfunction()
+
+function(_cheetah_wrap_x86_flags out_var)
+    _cheetah_wrap_x86_flags_for("${CMAKE_CXX_COMPILER_ID}" _res ${ARGN})
+    set(${out_var} "${_res}" PARENT_SCOPE)
+endfunction()
+
+function(_cheetah_wrap_x86_target_flags out_var)
+    _cheetah_wrap_x86_target_flags_for("${CMAKE_CXX_COMPILER_ID}" _res ${ARGN})
+    set(${out_var} "${_res}" PARENT_SCOPE)
+endfunction()
+
+# Collect active C/C++ flag variables across standard and custom build configs.
+function(_cheetah_collect_flag_vars out_var)
+    set(_cfgs DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+        if(NOT "${_cfg}" STREQUAL "")
+            string(TOUPPER "${_cfg}" _cfg_uc)
+            list(APPEND _cfgs "${_cfg_uc}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _cfgs)
+    set(_vars CMAKE_CXX_FLAGS CMAKE_C_FLAGS)
+    foreach(_cfg_uc IN LISTS _cfgs)
+        list(APPEND _vars "CMAKE_CXX_FLAGS_${_cfg_uc}" "CMAKE_C_FLAGS_${_cfg_uc}")
+    endforeach()
+    set(${out_var} "${_vars}" PARENT_SCOPE)
+endfunction()
+
+function(_cheetah_tokenize_windows_flags raw_flags out_toks)
+    string(REPLACE "[" "_CH_LBR_" _s "${raw_flags}")
+    string(REPLACE "]" "_CH_RBR_" _s "${_s}")
+    string(REPLACE ";" "_CH_SEMI_" _s "${_s}")
+    separate_arguments(_toks WINDOWS_COMMAND "${_s}")
+    string(REPLACE "\\" "_CH_BSL_" _toks "${_toks}")
+    set(${out_toks} "${_toks}" PARENT_SCOPE)
+endfunction()
+
+# BUG-02: GNU as's -msse2avx (forwarded via -Wa, / -Xassembler / --for-assembler)
+# VEX-encodes legacy SSE regardless of compiler flags (-mno-sse2avx cannot cancel it):
+# reject it on every x86 configuration while keeping benign flags like
+# `-Wa,--defsym,sse2avx=1` legal.
+function(_cheetah_check_assembler_option _var _opt)
+    if(_opt MATCHES "^--?msse2")
+        message(FATAL_ERROR
+            "${_var} forwards '${_opt}' to the assembler, which VEX-encodes "
+            "strict-baseline (SSE2-only) Cheetah TUs; remove it")
+    endif()
+endfunction()
+
+function(_cheetah_check_assembler_flags _var _flags)
+    if("${_flags}" STREQUAL "")
+        return()
+    endif()
+    # Unwrap CMake SHELL: prefixes and generator-expression wrappers (e.g.
+    # $<$<CONFIG:Release>:-Wa,-msse2avx>, SHELL:-Xassembler -msse2avx, /clang:-Wa,-msse2avx)
+    # so directory COMPILE_OPTIONS and config-conditional flags cannot bypass validation.
+    set(_s "${_flags}")
+    string(REPLACE "SHELL:" " " _s "${_s}")
+    if(_s MATCHES "\\$<")
+        string(REPLACE "$<" " " _s "${_s}")
+        string(REPLACE ">" " " _s "${_s}")
+        string(REGEX REPLACE ":([ \t]*(\"|-|/clang:))" " \\1" _s "${_s}")
+        string(REGEX REPLACE ",([ \t]*(\"|-Wa,|-Xassembler|--for-a|/clang:))" " \\1" _s "${_s}")
+    endif()
+    string(REPLACE "[" "_CH_LBR_" _s "${_s}")
+    string(REPLACE "]" "_CH_RBR_" _s "${_s}")
+    string(REPLACE ";" "_CH_SEMI_" _s "${_s}")
+    if(CMAKE_HOST_WIN32)
+        separate_arguments(_toks WINDOWS_COMMAND "${_s}")
+    else()
+        separate_arguments(_toks UNIX_COMMAND "${_s}")
+    endif()
+    string(REPLACE "\\" "_CH_BSL_" _toks "${_toks}")
+    set(_sep_operand FALSE)
+    foreach(_tok IN LISTS _toks)
+        string(REGEX REPLACE "^/clang:" "" _tok "${_tok}")
+        if(_sep_operand)
+            _cheetah_check_assembler_option("${_var}" "${_tok}")
+        endif()
+        if(_tok MATCHES "^-Wa,(.*)$")
+            string(REPLACE "," ";" _parts "${CMAKE_MATCH_1}")
+            foreach(_part IN LISTS _parts)
+                _cheetah_check_assembler_option("${_var}" "${_part}")
+            endforeach()
+        elseif(_tok MATCHES "^--for-a[a-z]*=(.*)$")
+            _cheetah_check_assembler_option("${_var}" "${CMAKE_MATCH_1}")
+        endif()
+        if(_tok STREQUAL "-Xassembler" OR _tok MATCHES "^--for-a(s(s(e(m(b(l(er?)?)?)?)?)?)?)?$")
+            set(_sep_operand TRUE)
+        else()
+            set(_sep_operand FALSE)
+        endif()
+    endforeach()
+endfunction()
+
+if((NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_C_COMPILER_ID MATCHES "Clang") AND
+   (CHEETAH_ARCH_X86_64 OR _cheetah_x86_other OR CHEETAH_MACOS_UNIVERSAL))
+    set(_cheetah_asm_cfgs DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+        if(NOT "${_cfg}" STREQUAL "")
+            string(TOUPPER "${_cfg}" _cfg_uc)
+            list(APPEND _cheetah_asm_cfgs "${_cfg_uc}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _cheetah_asm_cfgs)
+    _cheetah_check_assembler_flags(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    _cheetah_check_assembler_flags(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
+    foreach(_cfg_uc IN LISTS _cheetah_asm_cfgs)
+        _cheetah_check_assembler_flags(
+            "CMAKE_CXX_FLAGS + CMAKE_CXX_FLAGS_${_cfg_uc}"
+            "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_cfg_uc}}")
+        _cheetah_check_assembler_flags(
+            "CMAKE_C_FLAGS + CMAKE_C_FLAGS_${_cfg_uc}"
+            "${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_${_cfg_uc}}")
+    endforeach()
+    get_directory_property(_cheetah_dir_copts COMPILE_OPTIONS)
+    if(_cheetah_dir_copts)
+        foreach(_copt IN LISTS _cheetah_dir_copts)
+            _cheetah_check_assembler_flags("Directory COMPILE_OPTIONS" "${_copt}")
+        endforeach()
+        string(JOIN " " _cheetah_dir_copts_str ${_cheetah_dir_copts})
+        _cheetah_check_assembler_flags("Directory COMPILE_OPTIONS" "${_cheetah_dir_copts_str}")
+    endif()
+endif()
 
 if(MSVC)
     set(CHEETAH_WARN_FLAGS /W4 /wd4324)
     if(CHEETAH_WARNINGS_AS_ERRORS)
         list(APPEND CHEETAH_WARN_FLAGS /WX)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        list(APPEND CHEETAH_WARN_FLAGS -Wno-error=unused-command-line-argument)
     endif()
 else()
     set(CHEETAH_WARN_FLAGS -Wall -Wextra)
@@ -96,7 +273,7 @@ endif()
 # ----------------------------------------------------------------------------
 # Zero-SIGILL / Zero-COMDAT-Poisoning Compilation Discipline:
 #   - ALL high-level C++ orchestration & STL translation units compile strictly
-#     at the platform's baseline ISA (NO AVX/AVX2/GFNI/SSSE3/BMI/POPCNT).
+#     at the platform's baseline ISA (NO AVX/AVX2/GFNI/SSSE3/BMI/POPCNT/AES/PCLMUL/ADX/MOVBE).
 #   - ONLY pure-POD, zero-STL-instantiation, zero-COMDAT leaf kernel .cpp files
 #     receive per-file SIMD compiler flags.
 # ----------------------------------------------------------------------------
@@ -111,9 +288,21 @@ set(CHEETAH_BASELINE_SOURCES
 )
 
 set(CHEETAH_SIMD_LEAF_SOURCES "")
+set(CHEETAH_GFNI_LEAF_SOURCES "")
+set(CHEETAH_AVX512_GFNI_LEAF_SOURCES "")
+set(CHEETAH_AVX512_PORTABLE_LEAF_SOURCES "")
+set(CHEETAH_AVX2_LEAF_SOURCES "")
+set(CHEETAH_SSSE3_LEAF_SOURCES "")
+set(CHEETAH_NEON_LEAF_SOURCES "")
 set(CHEETAH_ISA_DEFINES "")
 set(CHEETAH_X86_BASELINE_FLAGS "")
 set(CHEETAH_X86_BASELINE_TARGET_FLAGS "")
+set(CHEETAH_X86_BASELINE_C_TARGET_FLAGS "")
+
+set(_cheetah_has_avx512_portable_src FALSE)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_avx512.cpp")
+    set(_cheetah_has_avx512_portable_src TRUE)
+endif()
 
 if(CHEETAH_ARCH_X86_64)
     list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_X86_SIMD=1)
@@ -132,7 +321,7 @@ if(CHEETAH_ARCH_X86_64)
         src/internal/regime2b/regime2b32_kernels_gfni.cpp
         src/internal/shard_ec/shard_ec_kernels_gfni.cpp
     )
-    set(CHEETAH_AVX512_GFNI_LEAF_SOURCES
+    set(_cheetah_avx512_gfni_candidates
         src/internal/regime0/regime0_kernels_avx512_gfni.cpp
         src/internal/regime1/regime1_kernels_avx512_gfni.cpp
         src/internal/regime2b/regime2b_kernels_avx512_gfni.cpp
@@ -151,42 +340,123 @@ if(CHEETAH_ARCH_X86_64)
         ${CHEETAH_SSSE3_LEAF_SOURCES}
     )
 
-    if(MSVC)
-        list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
-        list(APPEND CHEETAH_BASELINE_SOURCES
-            src/internal/regime0/regime0_direct_avx512.cpp
-            src/internal/regime1/regime1_gf256_lch_avx512.cpp
-            src/internal/regime2b/regime2b_tower_lch_avx512.cpp
-        )
-        list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Native MSVC x64 (cl.exe) has no /arch:SSE2 override; reject inherited elevated /arch:* switches.
+        _cheetah_collect_flag_vars(_cheetah_msvc_flag_vars)
+        get_directory_property(_cheetah_msvc_dir_copts COMPILE_OPTIONS)
+        foreach(_fvar IN LISTS _cheetah_msvc_flag_vars)
+            if(NOT "${${_fvar}}" STREQUAL "")
+                _cheetah_tokenize_windows_flags("${${_fvar}}" _wtoks)
+                foreach(_tok IN LISTS _wtoks)
+                    string(TOLOWER "${_tok}" _tok_lc)
+                    if(_tok_lc MATCHES "^[-/]arch:(.+)$" AND NOT CMAKE_MATCH_1 STREQUAL "sse2")
+                        message(FATAL_ERROR
+                            "${_fvar} contains '${_tok}', which conflicts with the strict "
+                            "SSE2 baseline of Cheetah baseline/SSSE3 TUs under native MSVC x64; "
+                            "remove the global /arch: switch (per-TU ISA flags are managed automatically)")
+                    endif()
+                endforeach()
+            endif()
+        endforeach()
+        foreach(_copt IN LISTS _cheetah_msvc_dir_copts)
+            _cheetah_tokenize_windows_flags("${_copt}" _wtoks)
+            foreach(_tok IN LISTS _wtoks)
+                string(TOLOWER "${_tok}" _tok_lc)
+                if(_tok_lc MATCHES "^[-/]arch:(.+)$" AND NOT CMAKE_MATCH_1 STREQUAL "sse2")
+                    message(FATAL_ERROR
+                        "Directory COMPILE_OPTIONS contains '${_tok}', which conflicts with the strict "
+                        "SSE2 baseline of Cheetah baseline/SSSE3 TUs under native MSVC x64")
+                endif()
+            endforeach()
+        endforeach()
+
+        # BUG-13: Intrinsic-level capability probes for native MSVC /arch:AVX512 (strictly F/BW/VL,
+        # NOT AVX512VBMI!) and AVX-512+GFNI.
+        set(_cheetah_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+        set(CMAKE_REQUIRED_FLAGS "/arch:AVX512")
+        check_cxx_source_compiles("
+            #include <immintrin.h>
+            int main() {
+                __m512i a = _mm512_setzero_si512();
+                __m512i b = _mm512_shuffle_epi8(a, a);
+                __m512i c = _mm512_ternarylogic_epi64(a, b, a, 0x96);
+                __m256i d = _mm256_maskz_shuffle_epi8(0xFFFFFFFFu,
+                                                      _mm512_castsi512_si256(c),
+                                                      _mm512_castsi512_si256(a));
+                return _mm_cvtsi128_si32(_mm256_castsi256_si128(d));
+            }
+        " _cheetah_msvc_has_avx512)
+        check_cxx_source_compiles("
+            #include <immintrin.h>
+            int main() {
+                __m512i a = _mm512_setzero_si512();
+                __m512i b = _mm512_gf2p8mul_epi8(a, a);
+                __m512i c = _mm512_gf2p8affine_epi64_epi8(b, a, 0);
+                return _mm_cvtsi128_si32(_mm512_castsi512_si128(c));
+            }
+        " _cheetah_msvc_has_avx512_gfni)
+        set(CMAKE_REQUIRED_FLAGS "${_cheetah_saved_req_flags}")
+
+        if(_cheetah_msvc_has_avx512_gfni)
+            list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
+            set(CHEETAH_AVX512_GFNI_LEAF_SOURCES ${_cheetah_avx512_gfni_candidates})
+            list(APPEND CHEETAH_BASELINE_SOURCES
+                src/internal/regime0/regime0_direct_avx512.cpp
+                src/internal/regime1/regime1_gf256_lch_avx512.cpp
+                src/internal/regime2b/regime2b_tower_lch_avx512.cpp
+            )
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+            set_source_files_properties(${CHEETAH_AVX512_GFNI_LEAF_SOURCES} PROPERTIES
+                COMPILE_OPTIONS "/arch:AVX512"
+                COMPILE_DEFINITIONS "CHEETAH_ENABLE_GFNI=1;CHEETAH_ENABLE_AVX512_GFNI=1;CHEETAH_ALLOW_AVX512_LEAF=1"
+            )
+        endif()
+
+        if(_cheetah_has_avx512_portable_src AND _cheetah_msvc_has_avx512)
+            list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_PORTABLE=1)
+            set(CHEETAH_AVX512_PORTABLE_LEAF_SOURCES src/internal/portable/kernels_avx512.cpp)
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_PORTABLE_LEAF_SOURCES})
+            set_source_files_properties(${CHEETAH_AVX512_PORTABLE_LEAF_SOURCES} PROPERTIES
+                COMPILE_OPTIONS "/arch:AVX512"
+                COMPILE_DEFINITIONS "CHEETAH_ALLOW_AVX512_LEAF=1"
+            )
+        endif()
+
         check_cxx_compiler_flag("/arch:SSE2" _cheetah_msvc_has_arch_sse2)
         if(_cheetah_msvc_has_arch_sse2)
-            set_source_files_properties(${CHEETAH_BASELINE_SOURCES} ${CHEETAH_SSSE3_LEAF_SOURCES} PROPERTIES
+            set_source_files_properties(${CHEETAH_BASELINE_SOURCES} PROPERTIES
                 COMPILE_OPTIONS "/arch:SSE2"
             )
             set(CHEETAH_X86_BASELINE_TARGET_FLAGS "/arch:SSE2")
+            set(CHEETAH_X86_BASELINE_C_TARGET_FLAGS "/arch:SSE2")
         endif()
         set_source_files_properties(${CHEETAH_GFNI_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2"
             COMPILE_DEFINITIONS "CHEETAH_ENABLE_GFNI=1"
         )
-        set_source_files_properties(${CHEETAH_AVX512_GFNI_LEAF_SOURCES} PROPERTIES
-            COMPILE_OPTIONS "/arch:AVX512"
-            COMPILE_DEFINITIONS "CHEETAH_ENABLE_GFNI=1;CHEETAH_ENABLE_AVX512_GFNI=1;CHEETAH_ALLOW_AVX512_LEAF=1"
-        )
         set_source_files_properties(${CHEETAH_AVX2_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2"
         )
     else()
+        # GCC, Clang, AppleClang, and Windows clang-cl (wrapped via /clang: in _cheetah_wrap_x86_flags_for):
         # Explicitly pin ALL orchestration TUs to strict baseline x86-64 (SSE2 only),
-        # overriding any inherited -march=haswell / -march=native in CMAKE_CXX_FLAGS.
-        set(_cheetah_x86_baseline_raw
+        # overriding any inherited -march=haswell / -march=native / -msse2avx / -msse4a.
+        set(_cheetah_x86_baseline_common
             -march=x86-64
             -mtune=generic
             -mno-sse3
             -mno-ssse3
             -mno-sse4.1
             -mno-sse4.2
+            -mno-sse4a
+            -mno-pclmul
+            -mno-vpclmulqdq
+            -mno-aes
+            -mno-vaes
+            -mno-sha
+            -mno-adx
+            -mno-rdrnd
+            -mno-rdseed
             -mno-avx
             -mno-avx2
             -mno-avx512f
@@ -200,15 +470,55 @@ if(CHEETAH_ARCH_X86_64)
             -mno-lzcnt
             -mno-bmi
             -mno-bmi2
+            -mno-movbe
             -mno-popcnt
             -mno-fma
             -mno-f16c
+            -mno-cx16
         )
-        _cheetah_wrap_x86_flags(CHEETAH_X86_BASELINE_FLAGS ${_cheetah_x86_baseline_raw})
-        _cheetah_wrap_x86_target_flags(CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_x86_baseline_raw})
+        set(_cheetah_x86_baseline_cxx_raw ${_cheetah_x86_baseline_common})
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            list(APPEND _cheetah_x86_baseline_cxx_raw -mno-sse2avx)
+        endif()
+        set(_cheetah_x86_baseline_c_raw ${_cheetah_x86_baseline_common})
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            list(APPEND _cheetah_x86_baseline_c_raw -mno-sse2avx)
+        endif()
+        _cheetah_wrap_x86_flags_for("${CMAKE_CXX_COMPILER_ID}" CHEETAH_X86_BASELINE_FLAGS ${_cheetah_x86_baseline_cxx_raw})
+        _cheetah_wrap_x86_target_flags_for("${CMAKE_CXX_COMPILER_ID}" CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_x86_baseline_cxx_raw})
+        _cheetah_wrap_x86_target_flags_for("${CMAKE_C_COMPILER_ID}" CHEETAH_X86_BASELINE_C_TARGET_FLAGS ${_cheetah_x86_baseline_c_raw})
         set_source_files_properties(${CHEETAH_BASELINE_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_X86_BASELINE_FLAGS}"
         )
+
+        # Optional ISA extensions never required by x86-64 SIMD leaf kernels.
+        # Note: -mno-fma and -mno-f16c are deliberately OMITTED from AVX-512 leaf TUs
+        # because Clang 20 disables __AVX512F__ when -mno-fma/-mno-f16c is passed.
+        set(_cheetah_x86_simd_extra_neg
+            -mno-sse4a
+            -mno-pclmul
+            -mno-vpclmulqdq
+            -mno-aes
+            -mno-vaes
+            -mno-sha
+            -mno-adx
+            -mno-rdrnd
+            -mno-rdseed
+            -mno-movbe
+            -mno-cx16
+            -mno-lzcnt
+        )
+
+        set(CHEETAH_TUNE_FLAG "")
+        if(NOT CHEETAH_MACOS_UNIVERSAL AND NOT MSVC)
+            foreach(_tune znver5 znver4 znver3 generic)
+                check_cxx_compiler_flag("-mtune=${_tune}" _has_tune_${_tune})
+                if(_has_tune_${_tune})
+                    set(CHEETAH_TUNE_FLAG "-mtune=${_tune}")
+                    break()
+                endif()
+            endforeach()
+        endif()
 
         # Strict VEX AVX2 + VEX GFNI (16 YMMs, zero EVEX / AVX-512).
         set(_cheetah_gfni_raw
@@ -225,37 +535,35 @@ if(CHEETAH_ARCH_X86_64)
             -mno-avx512cd
             -mno-avx512vbmi
             -mno-avx512vbmi2
+            -mno-fma
+            -mno-f16c
+            ${_cheetah_x86_simd_extra_neg}
         )
-        set(CHEETAH_TUNE_FLAG "")
-        if(NOT CHEETAH_MACOS_UNIVERSAL)
-            foreach(_tune znver5 znver4 znver3 generic)
-                check_cxx_compiler_flag("-mtune=${_tune}" _has_tune_${_tune})
-                if(_has_tune_${_tune})
-                    set(CHEETAH_TUNE_FLAG "-mtune=${_tune}")
-                    break()
-                endif()
-            endforeach()
-        endif()
         if(CHEETAH_TUNE_FLAG)
             list(APPEND _cheetah_gfni_raw "${CHEETAH_TUNE_FLAG}")
         endif()
         _cheetah_wrap_x86_flags(CHEETAH_GFNI_FLAGS ${_cheetah_gfni_raw})
-        list(APPEND CHEETAH_GFNI_FLAGS -fno-exceptions)
+        if(NOT MSVC)
+            list(APPEND CHEETAH_GFNI_FLAGS -fno-exceptions)
+        endif()
         set_source_files_properties(${CHEETAH_GFNI_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_GFNI_FLAGS}"
         )
 
+        # Helper formatting compiler-probe flag strings for single-arch, Apple universal, or clang-cl.
+        function(_cheetah_format_x86_probe_flags out_var)
+            _cheetah_wrap_x86_flags(_probe_list ${ARGN})
+            string(JOIN " " _probe_str ${_probe_list})
+            set(${out_var} "${_probe_str}" PARENT_SCOPE)
+        endfunction()
+
         # Isolated 512-bit AVX-512F/BW/VL + GFNI leaf TUs (32 ZMMs, VPTERNLOGD, 64B NT stores).
-        if(CHEETAH_MACOS_UNIVERSAL)
-            check_cxx_compiler_flag(
-                "-Xarch_x86_64 -mavx512f -Xarch_x86_64 -mavx512bw -Xarch_x86_64 -mavx512vl -Xarch_x86_64 -mgfni"
-                _cheetah_has_avx512_gfni_flags
-            )
-        else()
-            check_cxx_compiler_flag("-mavx512f -mavx512bw -mavx512vl -mgfni" _cheetah_has_avx512_gfni_flags)
-        endif()
+        # Keep -mno-fma and -mno-f16c OFF AVX-512 TUs so Clang 20 retains __AVX512F__.
+        _cheetah_format_x86_probe_flags(_cheetah_avx512_gfni_probe -mavx512f -mavx512bw -mavx512vl -mgfni)
+        check_cxx_compiler_flag("${_cheetah_avx512_gfni_probe}" _cheetah_has_avx512_gfni_flags)
         if(_cheetah_has_avx512_gfni_flags)
             list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
+            set(CHEETAH_AVX512_GFNI_LEAF_SOURCES ${_cheetah_avx512_gfni_candidates})
             set(CHEETAH_AVX512_BASELINE_WRAPPERS
                 src/internal/regime0/regime0_direct_avx512.cpp
                 src/internal/regime1/regime1_gf256_lch_avx512.cpp
@@ -280,19 +588,68 @@ if(CHEETAH_ARCH_X86_64)
                 -mno-avx512cd
                 -mno-avx512vbmi
                 -mno-avx512vbmi2
+                ${_cheetah_x86_simd_extra_neg}
             )
             if(CHEETAH_TUNE_FLAG)
                 list(APPEND _cheetah_avx512_gfni_raw "${CHEETAH_TUNE_FLAG}")
             endif()
             _cheetah_wrap_x86_flags(CHEETAH_AVX512_GFNI_FLAGS ${_cheetah_avx512_gfni_raw})
-            list(APPEND CHEETAH_AVX512_GFNI_FLAGS -fno-exceptions)
+            if(NOT MSVC)
+                list(APPEND CHEETAH_AVX512_GFNI_FLAGS -fno-exceptions)
+            endif()
             set_source_files_properties(${CHEETAH_AVX512_GFNI_LEAF_SOURCES} PROPERTIES
                 COMPILE_OPTIONS "${CHEETAH_AVX512_GFNI_FLAGS}"
                 COMPILE_DEFINITIONS "CHEETAH_ALLOW_AVX512_LEAF=1"
             )
         endif()
 
-        # Pure AVX2 (NO GFNI, NO BMI/BMI2/POPCNT/LZCNT, NO AVX-512) for Haswell/Skylake/Zen 1-3.
+        # Plain non-GFNI 512-bit AVX-512F/BW/VL portable leaf TU (XFER-05, guarded by EXISTS).
+        # Keep -mno-fma and -mno-f16c OFF this TU so Clang 20 retains __AVX512F__.
+        if(_cheetah_has_avx512_portable_src)
+            _cheetah_format_x86_probe_flags(_cheetah_avx512_port_probe -mavx512f -mavx512bw -mavx512vl)
+            check_cxx_compiler_flag("${_cheetah_avx512_port_probe}" _cheetah_has_avx512_portable_flags)
+            if(_cheetah_has_avx512_portable_flags)
+                list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_PORTABLE=1)
+                set(CHEETAH_AVX512_PORTABLE_LEAF_SOURCES src/internal/portable/kernels_avx512.cpp)
+                list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_PORTABLE_LEAF_SOURCES})
+                set(_cheetah_avx512_portable_raw
+                    -march=x86-64
+                    -mavx2
+                    -mavx512f
+                    -mavx512bw
+                    -mavx512vl
+                    -mno-gfni
+                    -mno-bmi
+                    -mno-bmi2
+                    -mno-popcnt
+                    -mno-avx512dq
+                    -mno-avx512cd
+                    -mno-avx512vbmi
+                    -mno-avx512vbmi2
+                    ${_cheetah_x86_simd_extra_neg}
+                )
+                if(NOT CHEETAH_MACOS_UNIVERSAL)
+                    _cheetah_format_x86_probe_flags(_cheetah_prefer_512_probe -mprefer-vector-width=512)
+                    check_cxx_compiler_flag("${_cheetah_prefer_512_probe}" _cheetah_has_prefer_vw512)
+                    if(_cheetah_has_prefer_vw512)
+                        list(APPEND _cheetah_avx512_portable_raw -mprefer-vector-width=512)
+                    endif()
+                endif()
+                if(CHEETAH_TUNE_FLAG)
+                    list(APPEND _cheetah_avx512_portable_raw "${CHEETAH_TUNE_FLAG}")
+                endif()
+                _cheetah_wrap_x86_flags(CHEETAH_AVX512_PORTABLE_FLAGS ${_cheetah_avx512_portable_raw})
+                if(NOT MSVC)
+                    list(APPEND CHEETAH_AVX512_PORTABLE_FLAGS -fno-exceptions)
+                endif()
+                set_source_files_properties(${CHEETAH_AVX512_PORTABLE_LEAF_SOURCES} PROPERTIES
+                    COMPILE_OPTIONS "${CHEETAH_AVX512_PORTABLE_FLAGS}"
+                    COMPILE_DEFINITIONS "CHEETAH_ALLOW_AVX512_LEAF=1"
+                )
+            endif()
+        endif()
+
+        # Pure AVX2 (NO GFNI, NO BMI/BMI2/POPCNT/LZCNT, NO FMA/F16C, NO AVX-512) for Haswell/Skylake/Zen 1-3.
         _cheetah_wrap_x86_flags(CHEETAH_AVX2_ONLY_FLAGS
             -march=x86-64
             -mavx2
@@ -300,7 +657,6 @@ if(CHEETAH_ARCH_X86_64)
             -mno-bmi
             -mno-bmi2
             -mno-popcnt
-            -mno-lzcnt
             -mno-avx512f
             -mno-avx512vl
             -mno-avx512bw
@@ -308,14 +664,19 @@ if(CHEETAH_ARCH_X86_64)
             -mno-avx512cd
             -mno-avx512vbmi
             -mno-avx512vbmi2
+            -mno-fma
+            -mno-f16c
+            ${_cheetah_x86_simd_extra_neg}
         )
-        list(APPEND CHEETAH_AVX2_ONLY_FLAGS -fno-exceptions)
+        if(NOT MSVC)
+            list(APPEND CHEETAH_AVX2_ONLY_FLAGS -fno-exceptions)
+        endif()
         set_source_files_properties(${CHEETAH_AVX2_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_AVX2_ONLY_FLAGS}"
         )
 
-        # Pure SSSE3 (NO SSE4/AVX/AVX2/AVX-512/GFNI/LZCNT/BMI/POPCNT) for Core 2 / Nehalem / Sandy Bridge.
-        _cheetah_wrap_x86_flags(CHEETAH_SSSE3_ONLY_FLAGS
+        # Pure SSSE3 (NO SSE4/AVX/AVX2/AVX-512/GFNI/LZCNT/BMI/POPCNT/FMA/F16C) for Core 2 / Nehalem / Sandy Bridge.
+        set(_cheetah_ssse3_raw
             -march=x86-64
             -mssse3
             -mno-sse4.1
@@ -330,12 +691,20 @@ if(CHEETAH_ARCH_X86_64)
             -mno-avx512vbmi
             -mno-avx512vbmi2
             -mno-gfni
-            -mno-lzcnt
             -mno-bmi
             -mno-bmi2
             -mno-popcnt
+            -mno-fma
+            -mno-f16c
+            ${_cheetah_x86_simd_extra_neg}
         )
-        list(APPEND CHEETAH_SSSE3_ONLY_FLAGS -fno-exceptions)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            list(APPEND _cheetah_ssse3_raw -mno-sse2avx)
+        endif()
+        _cheetah_wrap_x86_flags(CHEETAH_SSSE3_ONLY_FLAGS ${_cheetah_ssse3_raw})
+        if(NOT MSVC)
+            list(APPEND CHEETAH_SSSE3_ONLY_FLAGS -fno-exceptions)
+        endif()
         set_source_files_properties(${CHEETAH_SSSE3_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_SSSE3_ONLY_FLAGS}"
         )
@@ -344,7 +713,8 @@ endif()
 
 if(CHEETAH_ARCH_ARM64)
     list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_NEON=1)
-    list(APPEND CHEETAH_SIMD_LEAF_SOURCES src/internal/portable/kernels_neon.cpp)
+    set(CHEETAH_NEON_LEAF_SOURCES src/internal/portable/kernels_neon.cpp)
+    list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_LEAF_SOURCES})
 elseif(CHEETAH_ARCH_ARM32)
     check_cxx_compiler_flag("-mfpu=neon" _cheetah_has_arm32_neon)
     if(_cheetah_has_arm32_neon)
@@ -357,6 +727,107 @@ elseif(CHEETAH_ARCH_ARM32)
     endif()
 endif()
 
+# Emit build-configured ISA tier manifest for automated ELF auditing (BUG-30 / tests/audit_isa.py).
+function(_cheetah_json_string_array out_var)
+    set(_items "")
+    foreach(_p IN LISTS ARGN)
+        list(APPEND _items "\"${_p}\"")
+    endforeach()
+    string(JOIN ", " _joined ${_items})
+    set(${out_var} "[${_joined}]" PARENT_SCOPE)
+endfunction()
+_cheetah_json_string_array(_ch_man_base ${CHEETAH_BASELINE_SOURCES})
+_cheetah_json_string_array(_ch_man_ssse3 ${CHEETAH_SSSE3_LEAF_SOURCES})
+_cheetah_json_string_array(_ch_man_avx2 ${CHEETAH_AVX2_LEAF_SOURCES})
+_cheetah_json_string_array(_ch_man_gfni ${CHEETAH_GFNI_LEAF_SOURCES})
+_cheetah_json_string_array(_ch_man_avx512 ${CHEETAH_AVX512_PORTABLE_LEAF_SOURCES})
+_cheetah_json_string_array(_ch_man_avx512_gfni ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+_cheetah_json_string_array(_ch_man_neon ${CHEETAH_NEON_LEAF_SOURCES})
+set(_ch_man_arch "scalar")
+if(CHEETAH_MACOS_UNIVERSAL)
+    set(_ch_man_arch "macos_universal")
+elseif(CHEETAH_ARCH_X86_64)
+    set(_ch_man_arch "x86_64")
+elseif(CHEETAH_ARCH_ARM64)
+    set(_ch_man_arch "arm64")
+elseif(CHEETAH_ARCH_ARM32)
+    set(_ch_man_arch "arm32")
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cheetah_isa_manifest.json" "{\n  \"arch\": \"${_ch_man_arch}\",\n  \"tiers\": {\n    \"baseline\": ${_ch_man_base},\n    \"ssse3\": ${_ch_man_ssse3},\n    \"avx2\": ${_ch_man_avx2},\n    \"avx2_gfni\": ${_ch_man_gfni},\n    \"avx512\": ${_ch_man_avx512},\n    \"avx512_gfni\": ${_ch_man_avx512_gfni},\n    \"neon\": ${_ch_man_neon}\n  }\n}\n")
+
+# ----------------------------------------------------------------------------
+# Exact Public C ABI Symbol Allowlist (33 CHEETAH_EXPORT functions in cheetah.h)
+# ----------------------------------------------------------------------------
+set(_cheetah_exported_symbols
+    cheetah_init
+    cheetah_is_supported
+    cheetah_detected_isa
+    cheetah_options_default
+    cheetah_result_string
+    cheetah_engine_name
+    cheetah_isa_name
+    cheetah_alignment
+    cheetah_granularity
+    cheetah_alloc_aligned
+    cheetah_free_aligned
+    cheetah_encode_work_count
+    cheetah_decode_work_count
+    cheetah_workspace_bytes
+    cheetah_encode
+    cheetah_decode
+    cheetah_plan_create
+    cheetah_plan_destroy
+    cheetah_plan_engine
+    cheetah_plan_isa
+    cheetah_plan_engine_detail
+    cheetah_plan_original_count
+    cheetah_plan_recovery_count
+    cheetah_plan_num_threads
+    cheetah_plan_workspace_bytes
+    cheetah_plan_encode
+    cheetah_plan_decode
+    cheetah_plan_decode_ex
+    cheetah_plan_verify_workspace_bytes
+    cheetah_plan_verify
+    cheetah_plan_correct_workspace_bytes
+    cheetah_plan_locate
+    cheetah_plan_correct
+)
+
+# Configure-time parity check against include/cheetah.h (BUG-28).
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/cheetah.h"
+)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/cheetah.h" _cheetah_hdr_text)
+string(ASCII 30 _ch_rs)
+string(ASCII 31 _ch_us)
+string(REPLACE "*/" "${_ch_us}" _cheetah_hdr_clean "${_cheetah_hdr_text}")
+string(REGEX REPLACE "/\\*[^${_ch_us}]*${_ch_us}" " " _cheetah_hdr_clean "${_cheetah_hdr_clean}")
+string(REGEX REPLACE "//[^\r\n]*" "" _cheetah_hdr_clean "${_cheetah_hdr_clean}")
+string(REGEX REPLACE "(^|\n)[ \t]*#[^\n]*" "\n" _cheetah_hdr_clean "${_cheetah_hdr_clean}")
+string(REPLACE ";" "${_ch_rs}" _cheetah_hdr_nosemi "${_cheetah_hdr_clean}")
+string(REGEX MATCHALL "CHEETAH_EXPORT[^${_ch_rs}]*${_ch_rs}" _cheetah_hdr_decls "${_cheetah_hdr_nosemi}")
+set(_cheetah_hdr_symbols "")
+foreach(_decl IN LISTS _cheetah_hdr_decls)
+    if(_decl MATCHES "^CHEETAH_EXPORT[ \t\r\n]+[A-Za-z0-9_* \t\r\n]+[ \t\r\n*](cheetah_[A-Za-z0-9_]+)[ \t\r\n]*\\([^()]*\\)[ \t\r\n]*${_ch_rs}$")
+        list(APPEND _cheetah_hdr_symbols "${CMAKE_MATCH_1}")
+    else()
+        string(REPLACE "${_ch_rs}" ";" _decl_pretty "${_decl}")
+        message(FATAL_ERROR "Unrecognized CHEETAH_EXPORT declaration in include/cheetah.h:\n${_decl_pretty}")
+    endif()
+endforeach()
+set(_cheetah_hdr_sorted ${_cheetah_hdr_symbols})
+set(_cheetah_man_sorted ${_cheetah_exported_symbols})
+list(SORT _cheetah_hdr_sorted)
+list(SORT _cheetah_man_sorted)
+if(NOT "${_cheetah_hdr_sorted}" STREQUAL "${_cheetah_man_sorted}")
+    list(LENGTH _cheetah_hdr_sorted _hdr_cnt)
+    list(LENGTH _cheetah_man_sorted _man_cnt)
+    message(FATAL_ERROR
+        "include/cheetah.h CHEETAH_EXPORT declarations (${_hdr_cnt}) do not match "
+        "_cheetah_exported_symbols manifest (${_man_cnt})")
+endif()
+
 add_library(cheetah
     ${CHEETAH_BASELINE_SOURCES}
     ${CHEETAH_SIMD_LEAF_SOURCES}
@@ -364,19 +835,95 @@ add_library(cheetah
 add_library(cheetah::cheetah ALIAS cheetah)
 
 target_compile_definitions(cheetah PRIVATE ${CHEETAH_ISA_DEFINES})
+if(CHEETAH_ENABLE_POOL_DIAG)
+    target_compile_definitions(cheetah PRIVATE CHEETAH_ENABLE_POOL_DIAG=1)
+endif()
 if(BUILD_SHARED_LIBS AND (WIN32 OR CYGWIN))
     target_compile_definitions(cheetah
         PRIVATE CHEETAH_BUILDING_DLL
         INTERFACE CHEETAH_USING_DLL
     )
 endif()
-target_compile_features(cheetah PUBLIC cxx_std_20)
+# BUG-14: Never export unconditional cxx_std_20 onto pure-C consumers (`project(client LANGUAGES C)`).
+# Guard with $<BOOL:$<CXX_COMPILER_ID>> (valid in INTERFACE_COMPILE_FEATURES; evaluates to 0 when
+# CXX is not enabled and to cxx_std_20 for CXX consumers without downgrading C++23+).
+target_compile_features(cheetah
+    PRIVATE cxx_std_20
+    INTERFACE "$<$<BOOL:$<CXX_COMPILER_ID>>:cxx_std_20>"
+)
+# BUG-28: Disable IPO across both generic and per-config properties so parent
+# `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_<CONFIG>=ON` cannot defeat per-TU ISA isolation.
+function(_cheetah_disable_ipo_all_configs target_name)
+    set(_ipo_cfgs DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+        if(NOT "${_cfg}" STREQUAL "")
+            string(TOUPPER "${_cfg}" _cfg_uc)
+            list(APPEND _ipo_cfgs "${_cfg_uc}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _ipo_cfgs)
+    set_target_properties(${target_name} PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+    foreach(_cfg_uc IN LISTS _ipo_cfgs)
+        set_target_properties(${target_name} PROPERTIES "INTERPROCEDURAL_OPTIMIZATION_${_cfg_uc}" FALSE)
+    endforeach()
+endfunction()
+
+# BUG-28: Hidden visibility, shared library SONAME/versioning, and strict per-TU isolation
+# (disable inherited CMAKE_UNITY_BUILD and CMAKE_INTERPROCEDURAL_OPTIMIZATION[_<CONFIG>]).
 set_target_properties(cheetah PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    UNITY_BUILD OFF
+    VERSION "${PROJECT_VERSION}"
+    SOVERSION "${PROJECT_VERSION_MAJOR}"
+    WINDOWS_EXPORT_ALL_SYMBOLS OFF
 )
+_cheetah_disable_ipo_all_configs(cheetah)
+
+if(BUILD_SHARED_LIBS)
+    if(APPLE)
+        set(_cheetah_exp_content "")
+        foreach(_sym IN LISTS _cheetah_exported_symbols)
+            string(APPEND _cheetah_exp_content "_${_sym}\n")
+        endforeach()
+        set(_cheetah_exp_file "${CMAKE_CURRENT_BINARY_DIR}/cheetah_exports.exp")
+        file(CONFIGURE
+            OUTPUT "${_cheetah_exp_file}"
+            CONTENT "@_cheetah_exp_content@"
+            @ONLY
+            NEWLINE_STYLE LF
+        )
+        target_link_options(cheetah PRIVATE
+            "SHELL:-Xlinker -exported_symbols_list -Xlinker \"${_cheetah_exp_file}\""
+        )
+        set_property(TARGET cheetah APPEND PROPERTY LINK_DEPENDS "${_cheetah_exp_file}")
+    elseif(UNIX)
+        set(_cheetah_ver_content "{\n  global:\n")
+        foreach(_sym IN LISTS _cheetah_exported_symbols)
+            string(APPEND _cheetah_ver_content "    ${_sym};\n")
+        endforeach()
+        string(APPEND _cheetah_ver_content "  local:\n    *;\n};\n")
+        set(_cheetah_ver_file "${CMAKE_CURRENT_BINARY_DIR}/cheetah_exports.ver")
+        file(CONFIGURE
+            OUTPUT "${_cheetah_ver_file}"
+            CONTENT "@_cheetah_ver_content@"
+            @ONLY
+            NEWLINE_STYLE LF
+        )
+        target_link_options(cheetah PRIVATE
+            "SHELL:-Xlinker --version-script=\"${_cheetah_ver_file}\""
+            "-Wl,--exclude-libs,ALL"
+        )
+        set_property(TARGET cheetah APPEND PROPERTY LINK_DEPENDS "${_cheetah_ver_file}")
+    elseif(MINGW)
+        target_link_options(cheetah PRIVATE "-Wl,--exclude-libs,ALL")
+    endif()
+endif()
 
 target_include_directories(cheetah
     PUBLIC
@@ -403,6 +950,35 @@ else()
 endif()
 
 target_link_libraries(cheetah PUBLIC Threads::Threads)
+
+# BUG-14: Supply per-item C++ runtime link dependencies to pure-C CMake consumers linking
+# the static archive (`NOT BUILD_SHARED_LIBS`) without polluting C++ link lines.
+if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
+    set(_cheetah_c_runtime_libs "")
+    set(_cheetah_c_has_cxx_rt FALSE)
+    foreach(_imp_lib IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+        if(_imp_lib MATCHES "^(stdc\\+\\+|c\\+\\+|c\\+\\+abi|supc\\+\\+|m|atomic)$")
+            list(APPEND _cheetah_c_runtime_libs "${_imp_lib}")
+            if(_imp_lib MATCHES "^(stdc\\+\\+|c\\+\\+)$")
+                set(_cheetah_c_has_cxx_rt TRUE)
+            endif()
+        endif()
+    endforeach()
+    if(NOT _cheetah_c_has_cxx_rt)
+        if(APPLE)
+            list(APPEND _cheetah_c_runtime_libs "c++")
+        elseif(UNIX OR MINGW)
+            list(APPEND _cheetah_c_runtime_libs "stdc++")
+        endif()
+    endif()
+    if((UNIX AND NOT APPLE) OR MINGW)
+        list(APPEND _cheetah_c_runtime_libs "m")
+    endif()
+    list(REMOVE_DUPLICATES _cheetah_c_runtime_libs)
+    foreach(_rt_lib IN LISTS _cheetah_c_runtime_libs)
+        target_link_libraries(cheetah INTERFACE "$<$<LINK_LANGUAGE:C>:${_rt_lib}>")
+    endforeach()
+endif()
 
 if(CHEETAH_BUILD_EXAMPLES)
     add_executable(cheetah_basic_c_api examples/basic_c_api.cpp)
@@ -447,21 +1023,46 @@ endif()
 if(CHEETAH_BUILD_TESTS)
     enable_testing()
 
-    # Pure C11 header verification (ensures include/cheetah.h compiles cleanly in C11).
+    # Pure C11 header & linkage verification (ensures include/cheetah.h compiles and links
+    # cleanly in strict C11 with a pure C linker on Unix/MinGW).
     add_executable(cheetah_c11_api_test tests/cheetah_c11_test.c)
     set_target_properties(cheetah_c11_api_test PROPERTIES
         C_STANDARD 11
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
-        LINKER_LANGUAGE CXX
     )
+    if(MSVC)
+        set_target_properties(cheetah_c11_api_test PROPERTIES LINKER_LANGUAGE CXX)
+    endif()
     target_link_libraries(cheetah_c11_api_test PRIVATE cheetah::cheetah)
     if(MSVC)
-        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS})
+        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_C_TARGET_FLAGS})
     else()
-        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} -Wpedantic)
+        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_C_TARGET_FLAGS} -Wpedantic)
     endif()
     add_test(NAME cheetah_c11_api_test COMMAND cheetah_c11_api_test)
+
+    # BUG-03 / BUG-31: Pure C11 -fshort-enums ABI test (verifies fixed 4B enum widths and
+    # zero padding contamination in CheetahOptions under -fshort-enums).
+    if(NOT MSVC)
+        check_c_compiler_flag("-fshort-enums" _cheetah_c_has_short_enums)
+        if(_cheetah_c_has_short_enums)
+            add_executable(cheetah_c11_short_enums_test tests/cheetah_c11_test.c)
+            set_target_properties(cheetah_c11_short_enums_test PROPERTIES
+                C_STANDARD 11
+                C_STANDARD_REQUIRED ON
+                C_EXTENSIONS OFF
+            )
+            target_link_libraries(cheetah_c11_short_enums_test PRIVATE cheetah::cheetah)
+            target_compile_options(cheetah_c11_short_enums_test PRIVATE
+                ${CHEETAH_WARN_FLAGS}
+                ${CHEETAH_X86_BASELINE_C_TARGET_FLAGS}
+                -Wpedantic
+                -fshort-enums
+            )
+            add_test(NAME cheetah_c11_short_enums_test COMMAND cheetah_c11_short_enums_test)
+        endif()
+    endif()
 
     add_executable(cheetah_tests tests/cheetah_tests.cpp)
     target_link_libraries(cheetah_tests PRIVATE cheetah::cheetah)
@@ -481,13 +1082,21 @@ if(CHEETAH_BUILD_TESTS)
             ${CHEETAH_SIMD_LEAF_SOURCES}
         )
         target_compile_definitions(cheetah_internal_static PRIVATE ${CHEETAH_ISA_DEFINES})
-        target_compile_features(cheetah_internal_static PUBLIC cxx_std_20)
+        if(CHEETAH_ENABLE_POOL_DIAG)
+            target_compile_definitions(cheetah_internal_static PRIVATE CHEETAH_ENABLE_POOL_DIAG=1)
+        endif()
+        target_compile_features(cheetah_internal_static
+            PRIVATE cxx_std_20
+            INTERFACE "$<$<BOOL:$<CXX_COMPILER_ID>>:cxx_std_20>"
+        )
         set_target_properties(cheetah_internal_static PROPERTIES
             CXX_STANDARD 20
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
             POSITION_INDEPENDENT_CODE ON
+            UNITY_BUILD OFF
         )
+        _cheetah_disable_ipo_all_configs(cheetah_internal_static)
         target_include_directories(cheetah_internal_static
             PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal
@@ -502,16 +1111,62 @@ if(CHEETAH_BUILD_TESTS)
     else()
         set(_cheetah_internal_test_lib cheetah)
     endif()
-    add_executable(cheetah_internal_tests tests/cheetah_internal_tests.cpp)
-    target_link_libraries(cheetah_internal_tests PRIVATE ${_cheetah_internal_test_lib})
-    target_include_directories(cheetah_internal_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal)
-    target_compile_definitions(cheetah_internal_tests PRIVATE ${CHEETAH_ISA_DEFINES})
-    if(MSVC)
-        target_compile_options(cheetah_internal_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:/O2>)
-    else()
-        target_compile_options(cheetah_internal_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:-O3>)
+
+    function(_cheetah_add_internal_cpp_target target_name src_file register_ctest)
+        add_executable(${target_name} "${src_file}")
+        set_target_properties(${target_name} PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_link_libraries(${target_name} PRIVATE ${_cheetah_internal_test_lib})
+        target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal)
+        target_compile_definitions(${target_name} PRIVATE ${CHEETAH_ISA_DEFINES})
+        if(CHEETAH_ENABLE_POOL_DIAG)
+            target_compile_definitions(${target_name} PRIVATE CHEETAH_ENABLE_POOL_DIAG=1)
+        endif()
+        if(MSVC)
+            target_compile_options(${target_name} PRIVATE
+                ${CHEETAH_WARN_FLAGS}
+                ${CHEETAH_X86_BASELINE_TARGET_FLAGS}
+                $<$<CONFIG:Release>:/O2>
+                $<$<CONFIG:RelWithDebInfo>:/O2>
+            )
+        else()
+            target_compile_options(${target_name} PRIVATE
+                ${CHEETAH_WARN_FLAGS}
+                ${CHEETAH_X86_BASELINE_TARGET_FLAGS}
+                $<$<CONFIG:Release>:-O3>
+                $<$<CONFIG:RelWithDebInfo>:-O3>
+            )
+        endif()
+        if(register_ctest)
+            add_test(NAME ${target_name} COMMAND ${target_name})
+        endif()
+    endfunction()
+
+    _cheetah_add_internal_cpp_target(cheetah_internal_tests tests/cheetah_internal_tests.cpp TRUE)
+
+    # Conditional Track 1-5 regression tests & #987 A/B benchmark harness (guarded with EXISTS
+    # so Track 0 builds standalone cleanly before parallel tracks create their files).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_runtime.cpp")
+        _cheetah_add_internal_cpp_target(test_runtime tests/test_runtime.cpp TRUE)
     endif()
-    add_test(NAME cheetah_internal_tests COMMAND cheetah_internal_tests)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_small_repair.cpp")
+        _cheetah_add_internal_cpp_target(test_small_repair tests/test_small_repair.cpp TRUE)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_quotient32.cpp")
+        _cheetah_add_internal_cpp_target(test_quotient32 tests/test_quotient32.cpp TRUE)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_portable.cpp")
+        _cheetah_add_internal_cpp_target(test_portable tests/test_portable.cpp TRUE)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ec_candidate.cpp")
+        _cheetah_add_internal_cpp_target(test_ec_candidate tests/test_ec_candidate.cpp TRUE)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_ab.cpp")
+        _cheetah_add_internal_cpp_target(bench_ab tests/bench_ab.cpp FALSE)
+    endif()
 
     if(CHEETAH_BUILD_CLI)
         find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -543,15 +1198,43 @@ if(CHEETAH_INSTALL)
         include/cheetah.hpp
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
+
+    # BUG-14: Keep package-config export destination normalized and prefix-relative whenever
+    # LIBDIR escapes the prefix via `..` (e.g. ../lib) or mixes absolute LIBDIR with relative
+    # INCLUDEDIR so exported targets always resolve _IMPORT_PREFIX cleanly on relocation.
+    set(_cheetah_libdir_norm "${CMAKE_INSTALL_LIBDIR}")
+    if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        cmake_path(NORMAL_PATH _cheetah_libdir_norm)
+    endif()
+    if(_cheetah_libdir_norm STREQUAL "." OR _cheetah_libdir_norm STREQUAL "")
+        set(_cheetah_cmake_pkg_base "cmake")
+    else()
+        set(_cheetah_cmake_pkg_base "${_cheetah_libdir_norm}/cmake")
+    endif()
+    if((IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}") OR
+       _cheetah_libdir_norm MATCHES "^\\.\\.(/|$)")
+        set(_cheetah_datadir_norm "${CMAKE_INSTALL_DATADIR}")
+        if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_DATADIR}")
+            cmake_path(NORMAL_PATH _cheetah_datadir_norm)
+        endif()
+        if(IS_ABSOLUTE "${CMAKE_INSTALL_DATADIR}" OR _cheetah_datadir_norm MATCHES "^\\.\\.(/|$)")
+            set(_cheetah_cmake_pkg_base "share/cmake")
+        elseif(_cheetah_datadir_norm STREQUAL "." OR _cheetah_datadir_norm STREQUAL "")
+            set(_cheetah_cmake_pkg_base "cmake")
+        else()
+            set(_cheetah_cmake_pkg_base "${_cheetah_datadir_norm}/cmake")
+        endif()
+    endif()
+
     install(EXPORT cheetahTargets
         FILE cheetahTargets.cmake
         NAMESPACE cheetah::
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah
+        DESTINATION ${_cheetah_cmake_pkg_base}/cheetah
     )
     configure_package_config_file(
         cmake/cheetahConfig.cmake.in
         ${CMAKE_CURRENT_BINARY_DIR}/cheetahConfig.cmake
-        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah
+        INSTALL_DESTINATION ${_cheetah_cmake_pkg_base}/cheetah
     )
     write_basic_package_version_file(
         ${CMAKE_CURRENT_BINARY_DIR}/cheetahConfigVersion.cmake
@@ -561,15 +1244,18 @@ if(CHEETAH_INSTALL)
     install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/cheetahConfig.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/cheetahConfigVersion.cmake
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cheetah
+        DESTINATION ${_cheetah_cmake_pkg_base}/cheetah
     )
 
     if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
         set(CHEETAH_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
         set(CHEETAH_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+    elseif(_cheetah_libdir_norm MATCHES "^\\.\\.(/|$)")
+        set(CHEETAH_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+        set(CHEETAH_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
     else()
         file(RELATIVE_PATH _cheetah_pc_rel_prefix
-            "/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+            "/${_cheetah_libdir_norm}/pkgconfig"
             "/")
         string(REGEX REPLACE "/$" "" _cheetah_pc_rel_prefix "${_cheetah_pc_rel_prefix}")
         set(CHEETAH_PC_PREFIX "\${pcfiledir}/${_cheetah_pc_rel_prefix}")
@@ -620,4 +1306,10 @@ if(CHEETAH_INSTALL)
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah.pc
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
     )
+endif()
+
+# Forward hook for optional libFuzzer suite (S3: cmake/fuzz.cmake + fuzz/) so CMakeLists.txt
+# stays frozen across parallel tracks.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/fuzz.cmake")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/fuzz.cmake")
 endif()

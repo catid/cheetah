@@ -2,6 +2,7 @@
 
 #include "cheetah.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,17 @@ _Static_assert(CHEETAH_CORRECT_DATA_ONLY == 0u, "CHEETAH_CORRECT_DATA_ONLY must 
 _Static_assert(CHEETAH_CORRECT_ALL == 1u, "CHEETAH_CORRECT_ALL must be 1");
 _Static_assert(CHEETAH_CORRECT_LOCATE_ONLY == 2u, "CHEETAH_CORRECT_LOCATE_ONLY must be 2");
 _Static_assert(CHEETAH_REPORT_TRUNCATED == 1u, "CHEETAH_REPORT_TRUNCATED must be 1");
+_Static_assert(CHEETAH_ISA_AVX512 == 7, "CHEETAH_ISA_AVX512 must be 7");
+/* BUG-03: Fixed 4-byte ABI width & exact offsets even when compiled with -fshort-enums. */
+_Static_assert(sizeof(CheetahResult) == 4u, "CheetahResult must be exactly 4 bytes");
+_Static_assert(sizeof(CheetahEngine) == 4u, "CheetahEngine must be exactly 4 bytes");
+_Static_assert(sizeof(CheetahCpuIsa) == 4u, "CheetahCpuIsa must be exactly 4 bytes");
+_Static_assert(sizeof(CheetahOptions) == 20u, "CheetahOptions must be exactly 20 bytes");
+_Static_assert(offsetof(CheetahOptions, struct_size) == 0u, "struct_size offset must be 0");
+_Static_assert(offsetof(CheetahOptions, engine) == 4u, "engine offset must be 4");
+_Static_assert(offsetof(CheetahOptions, num_threads) == 8u, "num_threads offset must be 8");
+_Static_assert(offsetof(CheetahOptions, flags) == 12u, "flags offset must be 12");
+_Static_assert(offsetof(CheetahOptions, cpu_isa) == 16u, "cpu_isa offset must be 16");
 _Static_assert(sizeof(CheetahErrorReport) == (sizeof(void*) == 4u ? 24u : 32u),
                "CheetahErrorReport ABI size must be 24B on ILP32 or 32B on LP64/LLP64");
 
@@ -420,10 +432,66 @@ static int test_c11_shard_ec(void) {
             C11_CHECK(plan == NULL);
             C11_CHECK(strcmp(cheetah_engine_name(opts.engine), "UNKNOWN_ENGINE") == 0);
         }
+        C11_CHECK(strcmp(cheetah_engine_name(CHEETAH_ENGINE_TOWER_LCH), "TOWER_LCH_GF65536") == 0);
         C11_CHECK(strcmp(cheetah_engine_name((CheetahEngine)-1), "UNKNOWN_ENGINE") == 0);
         C11_CHECK(strcmp(cheetah_isa_name(CHEETAH_ISA_AVX512_GFNI), "AVX512_GFNI") == 0);
-        C11_CHECK(strcmp(cheetah_isa_name((CheetahCpuIsa)7), "UNKNOWN_ISA") == 0);
+        C11_CHECK(strcmp(cheetah_isa_name(CHEETAH_ISA_AVX512), "AVX512") == 0);
+        C11_CHECK(strcmp(cheetah_isa_name((CheetahCpuIsa)8), "UNKNOWN_ISA") == 0);
+        C11_CHECK(strcmp(cheetah_isa_name((CheetahCpuIsa)-1), "UNKNOWN_ISA") == 0);
         C11_CHECK(strcmp(cheetah_result_string((CheetahResult)-99), "CHEETAH_UNKNOWN_RESULT") == 0);
+    }
+
+    /* 6. BUG-03 (-fshort-enums poisoned-padding ABI test) + XFER-05 (CHEETAH_ISA_AVX512 = 7) */
+    {
+        CheetahOptions poisoned;
+        memset(&poisoned, 0xA5, sizeof(poisoned));
+        poisoned.struct_size = (uint32_t)sizeof(CheetahOptions);
+        poisoned.engine = CHEETAH_ENGINE_DIRECT;
+        poisoned.num_threads = 1u;
+        poisoned.flags = 0u;
+        poisoned.cpu_isa = CHEETAH_ISA_SCALAR;
+
+        CheetahPlan* plan = NULL;
+        C11_CHECK(cheetah_plan_create(8u, 4u, 64u, &poisoned, &plan) == CHEETAH_SUCCESS);
+        C11_CHECK(plan != NULL);
+        C11_CHECK(cheetah_plan_engine(plan) == CHEETAH_ENGINE_DIRECT);
+        C11_CHECK(cheetah_plan_isa(plan) == CHEETAH_ISA_SCALAR);
+        cheetah_plan_destroy(plan);
+        plan = NULL;
+
+        memset(&poisoned, 0xFF, sizeof(poisoned));
+        poisoned.struct_size = (uint32_t)sizeof(CheetahOptions);
+        poisoned.engine = CHEETAH_ENGINE_TOWER_LCH;
+        poisoned.num_threads = 1u;
+        poisoned.flags = 0u;
+        poisoned.cpu_isa = CHEETAH_ISA_AUTO;
+        C11_CHECK(cheetah_plan_create(16u, 4u, 64u, &poisoned, &plan) == CHEETAH_SUCCESS);
+        C11_CHECK(plan != NULL && cheetah_plan_engine(plan) == CHEETAH_ENGINE_TOWER_LCH);
+        cheetah_plan_destroy(plan);
+        plan = NULL;
+
+        /* XFER-05: CHEETAH_ISA_AVX512 = 7 must be accepted by option validation (returns
+           CHEETAH_SUCCESS when compiled & host-supported, or CHEETAH_PLATFORM_UNSUPPORTED,
+           NEVER CHEETAH_INVALID_ARGUMENT). Out-of-range ISA 8 must return INVALID_ARGUMENT. */
+        memset(&poisoned, 0x5A, sizeof(poisoned));
+        poisoned.struct_size = (uint32_t)sizeof(CheetahOptions);
+        poisoned.engine = CHEETAH_ENGINE_AUTO;
+        poisoned.num_threads = 1u;
+        poisoned.flags = 0u;
+        poisoned.cpu_isa = CHEETAH_ISA_AVX512;
+        const CheetahResult avx512_rc = cheetah_plan_create(8u, 4u, 64u, &poisoned, &plan);
+        C11_CHECK(avx512_rc == CHEETAH_SUCCESS || avx512_rc == CHEETAH_PLATFORM_UNSUPPORTED);
+        if (avx512_rc == CHEETAH_SUCCESS) {
+            C11_CHECK(plan != NULL && cheetah_plan_isa(plan) == CHEETAH_ISA_AVX512);
+            cheetah_plan_destroy(plan);
+            plan = NULL;
+        } else {
+            C11_CHECK(plan == NULL);
+        }
+
+        poisoned.cpu_isa = (CheetahCpuIsa)8;
+        C11_CHECK(cheetah_plan_create(8u, 4u, 64u, &poisoned, &plan) == CHEETAH_INVALID_ARGUMENT);
+        C11_CHECK(plan == NULL);
     }
 
     return 0;
