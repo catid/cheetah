@@ -35,7 +35,7 @@ C'_{r, j} = \frac{x_r \, (x_0 \oplus y_j)}{x_0 \, (x_r \oplus y_j)} \qquad (0 \l
 ```
 
   avoiding `O(e^3)` Gaussian elimination and `O(e^2 K)` matrix-matrix setup (and when unit parity row `0` survives, `0` multiplies for `e = 1` and `2` post-residual multiplies/lane for `e = 2`).
-- *Full derivations & proofs:* **[math_details.md §1](math_details.md#1-reedsolomon-erasure-coding-from-scratch)**.
+- *Full derivations & proofs:* **[math_details.md §1](docs/math/01-reed-solomon-and-towers.md#1-reedsolomon-erasure-coding-from-scratch)**.
 
 ---
 
@@ -56,7 +56,7 @@ Because `Tr_{GF(2^8)/GF(2)}(0x20) = 1`, repeated squaring telescopes `u^{2^8} = 
 1. **1-XOR Frobenius Conjugation & Recursive Norm Inversion:** The `2^8`-Frobenius map acts as `phi_8(a_0 + a_1 u) = (a_0 xor a_1) + a_1 u` (**1 XOR**), reducing `GF(2^32) -> GF(2^16) -> GF(2^8)` field inversion to a single 1-byte norm inverse.
 2. **Pre-Folded 3-Multiply Karatsuba in `GF(2^16)`:** Multiplying `a_0 + a_1 u` by a pre-folded constant `(K_0, K_1, K_2) = (w_0, alpha * w_1, w_0 xor w_1)` uses **3 byte multiplies** (`0.75` byte-muls/B per butterfly pair), and drops to **2 decoupled byte multiplies** (`0.50` byte-muls/B, `0` cross-byte XORs) whenever the multiplier lies in the 1-byte subfield `GF(2^8)`.
 3. **Tower-Native 7-Point Toom-2.5 in `GF(2^32)`:** Substituting `u = 0x3A * (v^2 + v)` embeds `GF(2^32)` as degree-`<= 3` polynomials over `GF(2^8)`, cutting multi-output inner products from `9` to **`7` byte multiplies** per 4-byte symbol (`5` constant multiplies per input).
-- *Full derivations & proofs:* **[math_details.md §2](math_details.md#2-binary-finite-fields--artinschreier-towers)**.
+- *Full derivations & proofs:* **[math_details.md §2](docs/math/01-reed-solomon-and-towers.md#2-binary-finite-fields--artinschreier-towers)**.
 
 ---
 
@@ -81,7 +81,7 @@ Because `s_j` is `GF(2)`-linear (`s_j(x xor y) = s_j(x) xor s_j(y)`) and constan
   reducing systematic Reed–Solomon coding from `O(K * R)` to **`O(N (1 + log min(K, R)))`** operations per lane.
 - **Zero-Multiply Formal Derivative:** In characteristic `2`, `(s_j^2)' = 0`, so on unit-normalized Cantor chains (`rho_j = 1`) every normalized **subspace vanishing polynomial** `s_j(x)` has constant formal derivative `s'_j(x) = 1`, enabling multiplication-free (pure-XOR) differentiation of arbitrary novel-basis polynomials in Lagrange and Forney weights.
 - **Cropped & Deferred-Shear Few-Loss Repair:** When only `e << R` shards are lost on a high-rate stripe, Cheetah prunes untouched inverse-FFT subtrees (`O(K (1 + log q))`) and commutes upper-field twiddle shears outside `256`-shard groups (all leaf stages pure 1-byte `GF(2^8)`) or `512`-shard groups (shifted stage `0` followed by pure 1-byte `GF(2^8)` stages `1..l-1`).
-- *Full derivations & proofs:* **[math_details.md §3](math_details.md#3-additive-ffts--the-linchunghan-lch-novel-basis)**.
+- *Full derivations & proofs:* **[math_details.md §3.1–§3.4 (Ch. 2)](docs/math/02-additive-fft-lch-basis.md#3-additive-ffts--the-linchunghan-lch-novel-basis)** & **[§3.5–§3.8 (Ch. 3)](docs/math/03-lch-layouts-and-quotient.md#35-two-profile-zero-midratefull-layout-spillover-block-0-interpolation--unified-alg-4--alg-5)**.
 
 ---
 
@@ -106,7 +106,7 @@ flowchart LR
 - **`PhiLCH16` (`257 <= N <= 65,536`):** Collapses **all `8` upper stages** into plane-decoupled 1-byte `GF(2^8)` arithmetic, leaving only `n - 8 <= 8` inner `GF(2^16)` stages (saving a flat `2.0` byte-multiplies per payload byte in the full-parent radix-2 cost model).
 - **`PhiLCH32` (`65,537 <= N <= 16,777,216 = 2^24`):** Achieves symmetric **`8 + 8 + (n - 16)` double subfield collapse** — `8` pure `GF(2^8)` stages + `8` pure `GF(2^16)` stages + at most `8` cache-local `GF(2^32)` stages (`19.0` vs `27.0` byte-muls/B at `2^24` in the full-parent radix-2 cost model, saving `8.0` byte-muls/B). Unlike a 3-byte cubic field `GF(2^24)` — which lacks an intermediate `GF(2^16)` subfield because `16` does not divide `24` — `PhiLCH32` preserves 4-byte alignment while collapsing `16` full stages.
 - **Subfield-Factored Residuals & Transposed `U^T` Cauchy:** On high-rate `PhiLCH32` stripes, surviving coordinates `p < 65,536` carry `GF(2^16)` generator weights (`6` vs `9` byte-muls per `4 B`, `-33%`). For scattered multi-block losses, transposing evaluation into a binary product-tree inverse-Cauchy operator `U^T` (`O(q log q + b log^2 b)`) recovers all targets with a 1-column squaring normalization (`0` bulk derivative FFTs).
-- *Full derivations & proofs:* **[math_details.md §4](math_details.md#4-subfield-collapsed-tower-lch-philch16--philch32)**.
+- *Full derivations & proofs:* **[math_details.md §4.1–§4.2 (Ch. 4, `PhiLCH16`)](docs/math/04-tower-lch-philch16.md#4-subfield-collapsed-tower-lch-philch16--philch32)** & **[§4.3–§4.7 (Ch. 5, `PhiLCH32`)](docs/math/05-tower-lch-philch32.md#43-philch32-scaling-to-n--16777216--224-via-symmetric-8--8--8-double-subfield-collapse)**.
 
 ---
 
@@ -147,7 +147,7 @@ H_P \cdot \mathrm{Syn} = H_P \big(G_{\text{sys}} E_D \oplus E_P\big) = H_D E_D \
 3. **100% Deterministic Root Finding (`0` Probabilistic Hang Risk):** Extracts the roots of `Lambda(X)` via closed-form quadratic, Cardano-cubic (`0` *casus irreducibilis*), and Ferrari-quartic solvers for `L <= 4`, **Coordinate-Bit Subspace-GCD** & **`GF(2^32)/GF(2^16)` Subfield-GCD** for medium `L`, and pruned coset LCH-FFTs for large `L`.
 
 4. **Adversarial Immunity & Verify-Then-Commit Atomicity:** Projecting `Syn` into a small number of scalar columns avoids solving millions of per-byte key equations; checking the **full-stripe residual across all `R` parity rows and all `S` bytes** (iteratively unioning the minimum failing lane if an adversary aligned errors in a projection nullspace) guarantees **zero silent miscorrection** inside `2e + s <= R`. Whenever an input is detected as uncorrectable, **zero shard bytes are modified**.
-- *Full derivations & proofs:* **[math_details.md §5](math_details.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction)** & **[math_details.md §6](math_details.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair)**.
+- *Full derivations & proofs:* **[math_details.md §5](docs/math/06-shard-ec-syndromes.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction)** & **[math_details.md §6](docs/math/07-shard-ec-solvers-and-repair.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair)**.
 
 ---
 
@@ -155,12 +155,12 @@ H_P \cdot \mathrm{Syn} = H_P \big(G_{\text{sys}} E_D \oplus E_P\big) = H_D E_D \
 
 | Topic | Complete Proofs (`math_details.md`) | Implementation & SIMD (`code_details.md`) |
 | :--- | :--- | :--- |
-| Normalized Cauchy & `O(e^2)` Schechter Inversion | [math_details.md §1](math_details.md#1-reedsolomon-erasure-coding-from-scratch) | [code_details.md §3–§4](code_details.md#3-seven-isa-cpu-dispatch-build-isolation--simd-kernels) |
-| Artin–Schreier Towers & 7-Point Toom-2.5 | [math_details.md §2](math_details.md#2-binary-finite-fields--artinschreier-towers) | [code_details.md §2–§3](code_details.md#2-wire-formats-planar-working-layouts--precomputed-constant-tables) |
-| Cantor Chains, LCH Butterflies & Deferred Shear | [math_details.md §3](math_details.md#3-additive-ffts--the-linchunghan-lch-novel-basis) | [code_details.md §3–§4](code_details.md#4-cache-hierarchy-blocking-nt-egress--algorithmic-fastpath-crossovers) |
-| `PhiLCH16`, `PhiLCH32` (`8+8+8`) & Transposed `U^T` | [math_details.md §4](math_details.md#4-subfield-collapsed-tower-lch-philch16--philch32) | [code_details.md §4](code_details.md#4-cache-hierarchy-blocking-nt-egress--algorithmic-fastpath-crossovers) |
-| GRS Duals, `H_P * Syn = H * E` & Shard-EC Solvers | [math_details.md §5](math_details.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction) · [§6](math_details.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair) | [code_details.md §5–§6](code_details.md#5-shard-ec-execution-engine-workspace-overlays--repair-paths) |
+| Normalized Cauchy & `O(e^2)` Schechter Inversion | [math_details.md §1](docs/math/01-reed-solomon-and-towers.md#1-reedsolomon-erasure-coding-from-scratch) | [code_details.md §3–§4](code_details.md#3-seven-isa-cpu-dispatch-build-isolation--simd-kernels) |
+| Artin–Schreier Towers & 7-Point Toom-2.5 | [math_details.md §2](docs/math/01-reed-solomon-and-towers.md#2-binary-finite-fields--artinschreier-towers) | [code_details.md §2–§3](code_details.md#2-wire-formats-planar-working-layouts--precomputed-constant-tables) |
+| Cantor Chains, LCH Butterflies & Deferred Shear | [Ch. 2 (§3.1–3.4)](docs/math/02-additive-fft-lch-basis.md#3-additive-ffts--the-linchunghan-lch-novel-basis) · [Ch. 3 (§3.5–3.8)](docs/math/03-lch-layouts-and-quotient.md#35-two-profile-zero-midratefull-layout-spillover-block-0-interpolation--unified-alg-4--alg-5) | [code_details.md §3–§4](code_details.md#4-cache-hierarchy-blocking-nt-egress--algorithmic-fastpath-crossovers) |
+| `PhiLCH16`, `PhiLCH32` (`8+8+8`) & Transposed `U^T` | [Ch. 4 (`PhiLCH16`)](docs/math/04-tower-lch-philch16.md#4-subfield-collapsed-tower-lch-philch16--philch32) · [Ch. 5 (`PhiLCH32`)](docs/math/05-tower-lch-philch32.md#43-philch32-scaling-to-n--16777216--224-via-symmetric-8--8--8-double-subfield-collapse) | [code_details.md §4](code_details.md#4-cache-hierarchy-blocking-nt-egress--algorithmic-fastpath-crossovers) |
+| GRS Duals, `H_P * Syn = H * E` & Shard-EC Solvers | [math_details.md §5](docs/math/06-shard-ec-syndromes.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction) · [§6](docs/math/07-shard-ec-solvers-and-repair.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair) | [code_details.md §5–§6](code_details.md#5-shard-ec-execution-engine-workspace-overlays--repair-paths) |
 
-**Foundational Literature** (complete bibliography & DOIs in **[math_details.md §7](math_details.md#7-primary-literature--references)**):
+**Foundational Literature** (complete bibliography & DOIs in **[math_details.md §7](docs/math/08-references.md#7-primary-literature--references)**):
 - **Reed & Solomon** (`1960`); **Schechter** (`1959`); **Forney** (`1965`); **Berlekamp** (`1968`) & **Massey** (`1969`); **Cantor & Zassenhaus** (`1981`); **von zur Gathen & Gerhard** (`2013`).
 - **Artin & Schreier** (`1927`); **Cantor** (`1989`); **Gao & Mateer** (`2010`); **Lin, Chung & Han** (`FOCS 2014`, `IEEE TIT 2016`); **Chen, Lin, Tang, Han, et al.** (`IEEE TIT 2026`).

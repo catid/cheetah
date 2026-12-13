@@ -107,7 +107,7 @@ Cheetah builds on foundational work in binary-field additive FFTs and algebraic 
 - **Reed & Solomon** (`1960`), **Forney** (`1965`), **Berlekamp & Massey** (`1968–1969`), **Cantor & Zassenhaus** (`1981`), and **von zur Gathen & Gerhard** (`2013`) — Bounded-distance errors-and-erasures decoding and fast Half-GCD solvers.
 - **Christopher A. Taylor (`catid`)** — [Leopard-RS](https://github.com/catid/leopard) API heritage and reference benchmarks.
 
-Full bibliographic citations and DOIs live in **[math_details.md](math_details.md)** and **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+Full bibliographic citations and DOIs live in **[docs/math/08-references.md](docs/math/08-references.md)** (chapter index in **[math_details.md](math_details.md)**) and **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
 ## License
 
