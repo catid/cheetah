@@ -1,0 +1,30 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Solution",
+  "theorem_names": [
+    "TowerLchShardEc.subspacePoly_monic_additive_and_deriv",
+    "TowerLchShardEc.subspacePoly_ker_and_prod",
+    "TowerLchShardEc.cantorChain_unit_normalized_and_independent",
+    "TowerLchShardEc.novelBasisPoly_degree_and_monic",
+    "TowerLchShardEc.subspace_stage_collapse_finrank_bound",
+    "TowerLchShardEc.artinSchreier_irreducible_and_frobenius",
+    "TowerLchShardEc.phiLCH16_seam_and_subfield_collapse",
+    "TowerLchShardEc.phiLCH32_quartic_frobenius_and_W24_maps",
+    "TowerLchShardEc.phiLCH32_seam_and_double_subfield_collapse",
+    "TowerLchShardEc.mdsParityCheck_minWeight_iff",
+    "TowerLchShardEc.bounded_distance_mds_unique",
+    "TowerLchShardEc.multiLane_zero_silent_miscorrection",
+    "TowerLchShardEc.syndrome_only_equivalence",
+    "TowerLchShardEc.grs_dual_orthogonality_and_mds",
+    "TowerLchShardEc.scaled_cauchy_single_error_moebius_inversion",
+    "TowerLchShardEc.shifted_forney_modified_syndrome_identity",
+    "TowerLchShardEc.shifted_forney_key_equation_and_forward_locator",
+    "TowerLchShardEc.degreeGradedBasis_top_coeffs_zero_iff",
+    "TowerLchShardEc.highRate_zero_tail_degree_iff",
+    "TowerLchShardEc.nonvacuous_tower_phiLCH16_and_phiLCH32",
+    "TowerLchShardEc.nonvacuous_shard_ec_moebius_and_zero_tail_gf256"
+  ],
+  "definition_names": [],
+  "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"],
+  "enable_nanoda": true
+}

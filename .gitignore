@@ -35,3 +35,6 @@ dist/
 wheelhouse/
 examples/rust/target/
 examples/rust/Cargo.lock
+
+# Lean 4 / Palomar proof build artifacts
+proofs/**/.lake/
