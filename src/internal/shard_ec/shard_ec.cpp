@@ -6069,6 +6069,513 @@ void slab_lch_formal_deriv(const IErasureCodec* codec,
     std::memset(slab + static_cast<size_t>(T - 1u) * stride, 0, stride);
 }
 
+// Arbitrary-dimension (`2^dim` rows), arbitrary-coset-shift (`shift_pt`) vector-slab LCH FFT / IFFT
+// over `ShardECKernelTable` (natively supports GF8/GF16/GF32 incl. GF32 64B quarter-lane tails!).
+// Coalesces contiguous `half * stride` butterfly spans when `(stride % pkt) == 0` AND blocks the
+// bottom 4 stages (`16` rows) together per sub-block to keep them 100% L1d-resident!
+void slab_lch_sub_fft(const ShardECModel& model,
+                      const ShardECKernelTable& kt,
+                      uint8_t* slab,
+                      uint32_t dim,
+                      uint32_t shift_pt,
+                      size_t stride,
+                      bool inverse) noexcept {
+    if (dim == 0u) return;
+    FastCantorCtx ctx{};
+    ctx.init(model.f, dim, shift_pt);
+    const uint32_t len = uint32_t{1u} << dim;
+    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const bool can_coalesce = ((stride % pkt) == 0u);
+
+    auto run_butterfly_grp = [&](uint8_t* base_lo, uint32_t half, uint32_t tw) noexcept {
+        const size_t span = static_cast<size_t>(half) * stride;
+        uint8_t* base_hi = base_lo + span;
+        if (tw == 0u) {
+            kt.mem_xor(base_hi, base_lo, span);
+        } else if (tw == 1u) {
+            if (!inverse) {
+                kt.mem_xor(base_lo, base_hi, span);
+                kt.mem_xor(base_hi, base_lo, span);
+            } else {
+                kt.mem_xor(base_hi, base_lo, span);
+                kt.mem_xor(base_lo, base_hi, span);
+            }
+        } else if (can_coalesce) {
+            if (!inverse) {
+                dispatch_scale_row(model, kt, base_lo, base_hi, span, tw, true);
+                kt.mem_xor(base_hi, base_lo, span);
+            } else {
+                kt.mem_xor(base_hi, base_lo, span);
+                dispatch_scale_row(model, kt, base_lo, base_hi, span, tw, true);
+            }
+        } else {
+            for (uint32_t i = 0u; i < half; ++i) {
+                uint8_t* lo = base_lo + static_cast<size_t>(i) * stride;
+                uint8_t* hi = base_hi + static_cast<size_t>(i) * stride;
+                if (!inverse) {
+                    dispatch_scale_row(model, kt, lo, hi, stride, tw, true);
+                    kt.mem_xor(hi, lo, stride);
+                } else {
+                    kt.mem_xor(hi, lo, stride);
+                    dispatch_scale_row(model, kt, lo, hi, stride, tw, true);
+                }
+            }
+        }
+    };
+
+    auto run_stage_range = [&](uint32_t st, uint32_t grp_lo, uint32_t grp_hi, uint32_t tw_init) noexcept {
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        uint32_t tw = tw_init;
+        for (uint32_t blk_i = grp_lo; blk_i < grp_hi; ++blk_i) {
+            run_butterfly_grp(slab + static_cast<size_t>(blk_i * step) * stride, half, tw);
+            if (blk_i + 1u < grp_hi) {
+                tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + 1u))];
+            }
+        }
+    };
+
+    constexpr uint32_t kL1Dim = 4u;  // 16-row L1d cache block
+    if (!inverse) {
+        const uint32_t top_lo = (dim > kL1Dim) ? kL1Dim : 0u;
+        for (uint32_t s = dim; s > top_lo; --s) {
+            const uint32_t st = s - 1u;
+            run_stage_range(st, 0u, len >> (st + 1u), ctx.s_gamma[st]);
+        }
+        if (top_lo > 0u) {
+            const uint32_t n_sub = len >> kL1Dim;
+            uint32_t tw_sub[kL1Dim]{};
+            for (uint32_t st = 0u; st < kL1Dim; ++st) tw_sub[st] = ctx.s_gamma[st];
+            for (uint32_t sb_i = 0u; sb_i < n_sub; ++sb_i) {
+                for (uint32_t s = kL1Dim; s > 0u; --s) {
+                    const uint32_t st = s - 1u;
+                    const uint32_t grps_per_sub = uint32_t{1u} << (kL1Dim - 1u - st);
+                    const uint32_t g_lo = sb_i * grps_per_sub;
+                    run_stage_range(st, g_lo, g_lo + grps_per_sub, tw_sub[st]);
+                }
+                if (sb_i + 1u < n_sub) {
+                    const uint32_t tz = static_cast<uint32_t>(std::countr_zero(sb_i + 1u));
+                    for (uint32_t st = 0u; st < kL1Dim; ++st) {
+                        const uint32_t shift = kL1Dim - 1u - st;
+                        const uint32_t mask = ctx.tw_diff[st][shift + tz] ^
+                                              ((shift > 0u) ? ctx.tw_diff[st][shift - 1u] : 0u);
+                        tw_sub[st] ^= mask;
+                    }
+                }
+            }
+        }
+    } else {
+        const uint32_t bot_hi = (dim > kL1Dim) ? kL1Dim : dim;
+        if (dim > kL1Dim) {
+            const uint32_t n_sub = len >> kL1Dim;
+            uint32_t tw_sub[kL1Dim]{};
+            for (uint32_t st = 0u; st < kL1Dim; ++st) tw_sub[st] = ctx.s_gamma[st];
+            for (uint32_t sb_i = 0u; sb_i < n_sub; ++sb_i) {
+                for (uint32_t st = 0u; st < kL1Dim; ++st) {
+                    const uint32_t grps_per_sub = uint32_t{1u} << (kL1Dim - 1u - st);
+                    const uint32_t g_lo = sb_i * grps_per_sub;
+                    run_stage_range(st, g_lo, g_lo + grps_per_sub, tw_sub[st]);
+                }
+                if (sb_i + 1u < n_sub) {
+                    const uint32_t tz = static_cast<uint32_t>(std::countr_zero(sb_i + 1u));
+                    for (uint32_t st = 0u; st < kL1Dim; ++st) {
+                        const uint32_t shift = kL1Dim - 1u - st;
+                        const uint32_t mask = ctx.tw_diff[st][shift + tz] ^
+                                              ((shift > 0u) ? ctx.tw_diff[st][shift - 1u] : 0u);
+                        tw_sub[st] ^= mask;
+                    }
+                }
+            }
+            for (uint32_t st = kL1Dim; st < dim; ++st) {
+                run_stage_range(st, 0u, len >> (st + 1u), ctx.s_gamma[st]);
+            }
+        } else {
+            for (uint32_t st = 0u; st < bot_hi; ++st) {
+                run_stage_range(st, 0u, len >> (st + 1u), ctx.s_gamma[st]);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// NW-6 (R2-3B.6 / 3C.3-4): Transposed Spectral Error-Value Recovery (`U^T`) +
+// One-Column Char-2 Derivative Normalization in High-Rate LCH Path B
+// ============================================================================
+
+constexpr uint32_t kNw6LeafMax = 8u;
+
+struct Nw6Node {
+    uint32_t lo;        // start index in `sup.u_data[0..m_D)`
+    uint32_t cnt;       // number of targets in subtree
+    uint32_t grid_sz;   // power-of-2 input grid size (root: q_obs; child: next_pow2(cnt))
+    int32_t  left;      // child index (-1 iff leaf)
+    int32_t  right;     // child index (-1 iff leaf)
+    uint32_t tbl_off;   // symbol offset into `tree_syms`:
+                        //   internal: [PL[0..grid_sz) | PR[0..grid_sz)] (2 * grid_sz syms)
+                        //   leaf:     W[0..cnt-1][0..grid_sz-1]         (cnt * grid_sz syms)
+};
+
+struct Nw6TreeView {
+    uint32_t m_D = 0u;
+    uint32_t q_obs = 0u;
+    uint32_t num_nodes = 0u;
+    uint32_t max_live_rows = 0u;
+    bool     all_w_obs_one = false;
+    Nw6Node*  nodes = nullptr;
+    uint32_t* b0_rows = nullptr;      // [0..m_D) ascending clean parity rows in V_{log2(q_obs)}
+    uint8_t*  w_obs = nullptr;        // [0..q_obs) * sb: C(w_r) / row_factor(r) on B0, 0 elsewhere
+    uint8_t*  post_scale = nullptr;   // [0..m_D) * sb: 1 / (target_factor(d) * (Z0[d])^2)
+    uint8_t*  tree_syms = nullptr;    // flat node tables
+};
+
+// Exact recursive dry-run counter for NW-6 tree sizing, stack-row bound, and MAC cost model.
+void nw6_count_layout_rec(uint32_t cnt,
+                          uint32_t grid_sz,
+                          uint32_t& io_nodes,
+                          size_t& io_syms,
+                          uint64_t& io_macs,
+                          uint32_t& out_subtree_rows) noexcept {
+    ++io_nodes;
+    if (cnt <= kNw6LeafMax) {
+        io_syms += static_cast<size_t>(cnt) * static_cast<size_t>(grid_sz);
+        io_macs += static_cast<uint64_t>(cnt) * static_cast<uint64_t>(grid_sz);
+        out_subtree_rows = grid_sz + 1u;  // +1 for leaf `row_out` scratch
+        return;
+    }
+    const uint32_t mid = cnt >> 1u;
+    const uint32_t cnt_l = mid;
+    const uint32_t cnt_r = cnt - mid;
+    const uint32_t f_l = next_pow2_u32(cnt_l);
+    const uint32_t f_r = next_pow2_u32(cnt_r);
+
+    io_syms += static_cast<size_t>(2u) * static_cast<size_t>(grid_sz);
+    // Pointwise multiply by PL and PR on grid_sz
+    io_macs += static_cast<uint64_t>(2u) * static_cast<uint64_t>(grid_sz);
+    // Transposed restriction FFTs: for c = grid_sz / f > 1: (c-1) IFFTs + 1 FFT = c * (f/2) * log2(f)
+    auto add_restrict_cost = [&](uint32_t f_ch) noexcept {
+        if (f_ch < grid_sz && f_ch > 1u) {
+            const uint32_t c = grid_sz / f_ch;
+            const uint32_t d = log2_pow2_u32(f_ch);
+            io_macs += static_cast<uint64_t>(c) * static_cast<uint64_t>(f_ch >> 1u) * static_cast<uint64_t>(d);
+        }
+    };
+    add_restrict_cost(f_l);
+    add_restrict_cost(f_r);
+
+    uint32_t sub_l = 0u, sub_r = 0u;
+    nw6_count_layout_rec(cnt_l, f_l, io_nodes, io_syms, io_macs, sub_l);
+    nw6_count_layout_rec(cnt_r, f_r, io_nodes, io_syms, io_macs, sub_r);
+
+    // During restriction to child f: need `f` (dst) + (`c == 2 ? f : 2*f`) scratch; before recursing,
+    // scratch is freed leaving `dst` (`f`) + child's recursion stack (`sub_child - f`).
+    auto child_peak = [&](uint32_t f_ch, uint32_t sub_ch) noexcept -> uint32_t {
+        const uint32_t c = (f_ch > 0u) ? (grid_sz / f_ch) : 1u;
+        const uint32_t restr_peak = (c == 1u) ? f_ch : ((c == 2u) ? (2u * f_ch) : (3u * f_ch));
+        return std::max<uint32_t>(restr_peak, sub_ch);
+    };
+    out_subtree_rows = grid_sz + std::max<uint32_t>(child_peak(f_l, sub_l), child_peak(f_r, sub_r));
+}
+
+// Compute exact aligned byte size of the persistent NW-6 tree buffer at tail of `ws.ov3b_slabs`
+// and exact temporary scalar build scratch needed at front of `slab2`.
+bool nw6_compute_sizing(uint32_t m_D,
+                        uint32_t q_obs,
+                        size_t sb,
+                        uint32_t& out_nodes,
+                        size_t& out_syms,
+                        uint64_t& out_macs,
+                        uint32_t& out_max_live_rows,
+                        size_t& out_tree_bytes,
+                        size_t& out_build_bytes) noexcept {
+    out_nodes = 0u;
+    out_syms = 0u;
+    out_macs = 0u;
+    out_max_live_rows = 0u;
+    out_tree_bytes = 0u;
+    out_build_bytes = 0u;
+    if (m_D == 0u || q_obs == 0u) return false;
+    nw6_count_layout_rec(m_D, q_obs, out_nodes, out_syms, out_macs, out_max_live_rows);
+    out_macs += static_cast<uint64_t>(2u) * static_cast<uint64_t>(m_D);  // input + post scales
+
+    CheckedWorkspaceLayout tl(nullptr, 0u);
+    (void)tl.alloc_array<Nw6Node>(out_nodes);
+    (void)tl.alloc_array<uint32_t>(m_D);
+    (void)tl.alloc_bytes(static_cast<size_t>(q_obs) * sb);
+    (void)tl.alloc_bytes(static_cast<size_t>(m_D) * sb);
+    (void)tl.alloc_bytes(out_syms * sb);
+    if (tl.overflow || tl.offset > SIZE_MAX - size_t{63u}) return false;
+    out_tree_bytes = (tl.offset + size_t{63u}) & ~size_t{63u};
+
+    // Temporary build scratch:
+    //   comp_roots (q_obs*sb) + comp_poly ((q_obs+1)*sb) + loc_scr ((5*q_obs+128)*sb)
+    //   + p_stack ((2*q_obs + 4*next_pow2(m_D) + 16)*sb) + scalar_work (max_live_rows*sb)
+    //   + u32 arrays (6 * max(q_obs, m_D) * 4)
+    const size_t max_qm = std::max<size_t>(q_obs, m_D);
+    const size_t p_stack_syms = static_cast<size_t>(2u) * q_obs +
+                                static_cast<size_t>(4u) * next_pow2_u32(m_D) + size_t{64u};
+    CheckedWorkspaceLayout bl(nullptr, 0u);
+    (void)bl.alloc_bytes(static_cast<size_t>(q_obs) * sb);
+    (void)bl.alloc_bytes((static_cast<size_t>(q_obs) + 1u) * sb);
+    (void)bl.alloc_bytes((static_cast<size_t>(5u) * q_obs + size_t{128u}) * sb);
+    (void)bl.alloc_bytes(p_stack_syms * sb);
+    (void)bl.alloc_bytes(static_cast<size_t>(out_max_live_rows) * sb);
+    (void)bl.alloc_array<uint32_t>(max_qm);
+    (void)bl.alloc_array<uint32_t>(max_qm);
+    (void)bl.alloc_array<uint32_t>(max_qm);
+    (void)bl.alloc_array<uint32_t>(max_qm);
+    (void)bl.alloc_array<uint32_t>(max_qm);
+    (void)bl.alloc_array<uint32_t>(max_qm);
+    if (bl.overflow || bl.offset > SIZE_MAX - size_t{63u}) return false;
+    out_build_bytes = (bl.offset + size_t{63u}) & ~size_t{63u};
+    return true;
+}
+
+bool nw6_carve_tree_view(uint8_t* tree_base,
+                         size_t tree_bytes,
+                         uint32_t m_D,
+                         uint32_t q_obs,
+                         uint32_t num_nodes,
+                         size_t tree_syms,
+                         uint32_t max_live_rows,
+                         size_t sb,
+                         Nw6TreeView& out) noexcept {
+    out = Nw6TreeView{};
+    CheckedWorkspaceLayout tl(tree_base, tree_bytes);
+    out.nodes = tl.alloc_array<Nw6Node>(num_nodes);
+    out.b0_rows = tl.alloc_array<uint32_t>(m_D);
+    out.w_obs = tl.alloc_bytes(static_cast<size_t>(q_obs) * sb);
+    out.post_scale = tl.alloc_bytes(static_cast<size_t>(m_D) * sb);
+    out.tree_syms = tl.alloc_bytes(tree_syms * sb);
+    if (tl.overflow) return false;
+    out.m_D = m_D;
+    out.q_obs = q_obs;
+    out.num_nodes = num_nodes;
+    out.max_live_rows = max_live_rows;
+    return true;
+}
+
+// Non-inlined scalar sub-FFT leaf so recursive `nw6_build_node_rec` / `nw6_apply_ut_scalar_rec`
+// never accumulate `FastCantorCtx` (~4.8 KiB) stack frames across recursion depth!
+CHEETAH_NOINLINE void nw6_scalar_sub_fft(const FieldOps& f,
+                                         const ShardECKernelTable& kt,
+                                         uint8_t* buf,
+                                         uint32_t dim,
+                                         uint32_t shift_pt,
+                                         bool inverse) noexcept {
+    FastCantorCtx ctx{};
+    ctx.init(f, dim, shift_pt);
+    if (inverse) {
+        lch_ifft_inplace_typed(ctx, buf, &kt, nullptr);
+    } else {
+        lch_fft_inplace_typed(ctx, buf, &kt, nullptr);
+    }
+}
+
+// Scalar spectral extension of monic degree-`deg` polynomial `P_small[0..f_small)` from V_{log2(f_small)}
+// onto V_{log2(f_big)} (`f_big >= f_small`), writing `out_big[0..f_big)`.
+void nw6_extend_poly_scalar(const FieldOps& f,
+                            const ShardECKernelTable& kt,
+                            const uint8_t* p_small,
+                            uint32_t deg,
+                            uint32_t f_small,
+                            uint32_t f_big,
+                            uint8_t* tmp_c,
+                            uint8_t* out_big) noexcept {
+    const size_t sb = f.sym_bytes;
+    std::memcpy(out_big, p_small, static_cast<size_t>(f_small) * sb);
+    if (f_big <= f_small) return;
+
+    const uint32_t d_s = log2_pow2_u32(f_small);
+    std::memcpy(tmp_c, p_small, static_cast<size_t>(f_small) * sb);
+    if (d_s > 0u) {
+        nw6_scalar_sub_fft(f, kt, tmp_c, d_s, 0u, /*inverse=*/true);
+    }
+    const uint32_t num_c = f_big / f_small;
+    for (uint32_t k = 1u; k < num_c; ++k) {
+        uint8_t* dst = out_big + static_cast<size_t>(k) * f_small * sb;
+        std::memcpy(dst, tmp_c, static_cast<size_t>(f_small) * sb);
+        const uint32_t delta = cantor_point(f.bits, k * f_small);
+        if (d_s > 0u) {
+            nw6_scalar_sub_fft(f, kt, dst, d_s, delta, /*inverse=*/false);
+        }
+        if (deg == f_small) {
+            const uint32_t sk = eval_cantor_s_k(f, d_s, delta);
+            for (uint32_t i = 0u; i < f_small; ++i) {
+                f.xor_sym(dst, i, sk);
+            }
+        }
+    }
+}
+
+// Bottom-up scalar construction of binary spectral tree nodes and tables; writes node's `P_vals`
+// on `grid_sz` into `out_p_vals[0..grid_sz)`.
+int32_t nw6_build_node_rec(const FieldOps& f,
+                           const ShardECKernelTable& kt,
+                           const uint32_t* u_x,
+                           uint32_t lo,
+                           uint32_t cnt,
+                           uint32_t grid_sz,
+                           Nw6TreeView& tv,
+                           uint32_t& io_node_idx,
+                           uint32_t& io_sym_off,
+                           uint8_t* p_stack,
+                           uint8_t* out_p_vals) noexcept {
+    const size_t sb = f.sym_bytes;
+    const int32_t my_idx = static_cast<int32_t>(io_node_idx++);
+    Nw6Node& nd = tv.nodes[my_idx];
+    nd.lo = lo;
+    nd.cnt = cnt;
+    nd.grid_sz = grid_sz;
+
+    if (cnt <= kNw6LeafMax) {
+        nd.left = -1;
+        nd.right = -1;
+        nd.tbl_off = io_sym_off;
+        io_sym_off += cnt * grid_sz;
+        uint8_t* w_tbl = tv.tree_syms + static_cast<size_t>(nd.tbl_off) * sb;
+        for (uint32_t b = 0u; b < grid_sz; ++b) {
+            const uint32_t wb = cantor_point(f.bits, b);
+            uint32_t pref[kNw6LeafMax]{};
+            uint32_t p_all = 1u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                pref[i] = p_all;
+                p_all = f.mul(p_all, wb ^ u_x[lo + i]);
+            }
+            f.store_sym(out_p_vals, b, p_all);
+            uint32_t suf = 1u;
+            for (uint32_t i = cnt; i > 0u; --i) {
+                const uint32_t idx = i - 1u;
+                f.store_sym(w_tbl, static_cast<size_t>(idx) * grid_sz + b, f.mul(pref[idx], suf));
+                suf = f.mul(suf, wb ^ u_x[lo + idx]);
+            }
+        }
+        return my_idx;
+    }
+
+    const uint32_t mid = cnt >> 1u;
+    const uint32_t cnt_l = mid;
+    const uint32_t cnt_r = cnt - mid;
+    const uint32_t f_l = next_pow2_u32(cnt_l);
+    const uint32_t f_r = next_pow2_u32(cnt_r);
+
+    nd.tbl_off = io_sym_off;
+    io_sym_off += 2u * grid_sz;
+    uint8_t* pl_big = tv.tree_syms + static_cast<size_t>(nd.tbl_off) * sb;
+    uint8_t* pr_big = pl_big + static_cast<size_t>(grid_sz) * sb;
+
+    uint8_t* p_l_small = p_stack;
+    uint8_t* next_stack = p_stack + static_cast<size_t>(f_l) * sb;
+    nd.left = nw6_build_node_rec(f, kt, u_x, lo, cnt_l, f_l, tv, io_node_idx, io_sym_off,
+                                 next_stack, p_l_small);
+    nw6_extend_poly_scalar(f, kt, p_l_small, cnt_l, f_l, grid_sz, next_stack, pl_big);
+
+    uint8_t* p_r_small = p_stack;
+    next_stack = p_stack + static_cast<size_t>(f_r) * sb;
+    nd.right = nw6_build_node_rec(f, kt, u_x, lo + cnt_l, cnt_r, f_r, tv, io_node_idx, io_sym_off,
+                                  next_stack, p_r_small);
+    nw6_extend_poly_scalar(f, kt, p_r_small, cnt_r, f_r, grid_sz, next_stack, pr_big);
+
+    for (uint32_t b = 0u; b < grid_sz; ++b) {
+        f.store_sym(out_p_vals, b, f.mul(f.load_sym(pl_big, b), f.load_sym(pr_big, b)));
+    }
+    return my_idx;
+}
+
+// Scalar `U^T` traversal (used ONCE during build for §3C.4 1-column derivative normalization!).
+void nw6_apply_ut_scalar_rec(const FieldOps& f,
+                             const ShardECKernelTable& kt,
+                             const Nw6TreeView& tv,
+                             int32_t node_idx,
+                             const uint8_t* eta_in,
+                             uint8_t* work_top,
+                             uint32_t* out_z) noexcept {
+    const size_t sb = f.sym_bytes;
+    const Nw6Node& nd = tv.nodes[node_idx];
+    const uint32_t g = nd.grid_sz;
+    if (nd.left < 0) {
+        const uint8_t* w_tbl = tv.tree_syms + static_cast<size_t>(nd.tbl_off) * sb;
+        for (uint32_t i = 0u; i < nd.cnt; ++i) {
+            uint32_t acc = 0u;
+            for (uint32_t b = 0u; b < g; ++b) {
+                const uint32_t ev = f.load_sym(eta_in, b);
+                if (ev != 0u) {
+                    const uint32_t wv = f.load_sym(w_tbl, static_cast<size_t>(i) * g + b);
+                    if (wv != 0u) acc ^= f.mul(wv, ev);
+                }
+            }
+            out_z[nd.lo + i] = acc;
+        }
+        return;
+    }
+
+    const uint8_t* pl_big = tv.tree_syms + static_cast<size_t>(nd.tbl_off) * sb;
+    const uint8_t* pr_big = pl_big + static_cast<size_t>(g) * sb;
+
+    auto run_child = [&](int32_t ch_idx, const uint8_t* p_sib) noexcept {
+        const uint32_t f_ch = tv.nodes[ch_idx].grid_sz;
+        uint8_t* eta_ch = work_top;
+        for (uint32_t i = 0u; i < f_ch; ++i) {
+            f.store_sym(eta_ch, i, f.mul(f.load_sym(p_sib, i), f.load_sym(eta_in, i)));
+        }
+        const uint32_t c = g / f_ch;
+        if (c > 1u) {
+            const uint32_t d_ch = log2_pow2_u32(f_ch);
+            uint8_t* tmp = eta_ch + static_cast<size_t>(f_ch) * sb;
+            if (c == 2u) {
+                bool any_nz = false;
+                for (uint32_t i = 0u; i < f_ch; ++i) {
+                    const uint32_t v = f.mul(f.load_sym(p_sib, f_ch + i), f.load_sym(eta_in, f_ch + i));
+                    f.store_sym(tmp, i, v);
+                    if (v != 0u) any_nz = true;
+                }
+                if (any_nz) {
+                    if (d_ch > 0u) {
+                        nw6_scalar_sub_fft(f, kt, tmp, d_ch, cantor_point(f.bits, f_ch), /*inverse=*/true);
+                        nw6_scalar_sub_fft(f, kt, tmp, d_ch, 0u, /*inverse=*/false);
+                    }
+                    for (uint32_t i = 0u; i < f_ch; ++i) {
+                        f.xor_sym(eta_ch, i, f.load_sym(tmp, i));
+                    }
+                }
+            } else {
+                uint8_t* acc = tmp + static_cast<size_t>(f_ch) * sb;
+                std::memset(acc, 0, static_cast<size_t>(f_ch) * sb);
+                bool acc_nz = false;
+                for (uint32_t k = 1u; k < c; ++k) {
+                    const uint32_t base = k * f_ch;
+                    bool seg_nz = false;
+                    for (uint32_t i = 0u; i < f_ch; ++i) {
+                        const uint32_t v = f.mul(f.load_sym(p_sib, base + i), f.load_sym(eta_in, base + i));
+                        f.store_sym(tmp, i, v);
+                        if (v != 0u) seg_nz = true;
+                    }
+                    if (seg_nz) {
+                        if (d_ch > 0u) {
+                            nw6_scalar_sub_fft(f, kt, tmp, d_ch, cantor_point(f.bits, base), /*inverse=*/true);
+                        }
+                        for (uint32_t i = 0u; i < f_ch; ++i) {
+                            f.xor_sym(acc, i, f.load_sym(tmp, i));
+                        }
+                        acc_nz = true;
+                    }
+                }
+                if (acc_nz) {
+                    if (d_ch > 0u) {
+                        nw6_scalar_sub_fft(f, kt, acc, d_ch, 0u, /*inverse=*/false);
+                    }
+                    for (uint32_t i = 0u; i < f_ch; ++i) {
+                        f.xor_sym(eta_ch, i, f.load_sym(acc, i));
+                    }
+                }
+            }
+        }
+        nw6_apply_ut_scalar_rec(f, kt, tv, ch_idx, eta_ch, eta_ch + static_cast<size_t>(f_ch) * sb, out_z);
+    };
+
+    run_child(nd.left, pr_big);
+    run_child(nd.right, pl_big);
+}
+
 // Exact 4-step atomic min-key CAS helper (docs/shard_ec_design.md §3.3, & [P1-6]):
 //   key = (uint64_t(local_lane) << 32) | uint32_t(r)
 inline void atomic_min_key_update(std::atomic<uint64_t>& tile_min_key,
@@ -6115,9 +6622,18 @@ struct SupportState {
     bool     valid = false;
     bool     use_path_bc = false;
     bool     lr_has_clean_blk = false;
+    bool     hr_nw6_active = false;
+    bool     hr_nw6_tree_built = false;
+    bool     hr_nw6_all_w_one = false;
     uint32_t lr_clean_blk = 0u;
     uint32_t m_D = 0u;
     uint32_t m_P = 0u;
+    uint32_t hr_nw6_q_obs = 0u;
+    uint32_t hr_nw6_num_nodes = 0u;
+    uint32_t hr_nw6_max_live_rows = 0u;
+    size_t   hr_nw6_tree_syms = 0u;
+    size_t   hr_nw6_tree_bytes = 0u;
+    size_t   hr_nw6_build_bytes = 0u;
     uint32_t* u_data = nullptr;   // sorted ascending in [0..K), inside support_slot2
     uint32_t* u_par = nullptr;    // sorted ascending in [0..R), inside support_slot2 + m_D
     uint32_t* r_solve = nullptr;  // first m_D clean parity rows (Path A), inside support_slot3
@@ -6276,6 +6792,271 @@ void build_monic_locator_cantor(const FieldOps& f,
         m2c_sz = std::min<uint32_t>(dom_sz, next_pow2_u32(E + 1u));
     }
     monomial_to_cantor_inplace_typed(f, out_cantor, m2c_sz, kt, pool);
+}
+
+// Build persistent NW-6 tree at `tree_base[0..tree_bytes)` using temporary `build_base[0..build_bytes)`.
+CHEETAH_NOINLINE bool nw6_build_tree(const ShardECModel& model,
+                                     const ShardECKernelTable& kt,
+                                     const SupportState& sup,
+                                     uint8_t* tree_base,
+                                     size_t tree_bytes,
+                                     uint8_t* build_base,
+                                     size_t build_bytes,
+                                     Nw6TreeView& out_tv) noexcept {
+    const FieldOps& f = model.f;
+    const size_t sb = f.sym_bytes;
+    const uint32_t m_D = sup.m_D;
+    const uint32_t m_P = sup.m_P;
+    const uint32_t R = model.R;
+
+    if (!nw6_carve_tree_view(tree_base, tree_bytes, m_D, sup.hr_nw6_q_obs,
+                             sup.hr_nw6_num_nodes, sup.hr_nw6_tree_syms,
+                             sup.hr_nw6_max_live_rows, sb, out_tv)) {
+        return false;
+    }
+    const uint32_t q_obs = out_tv.q_obs;
+
+    // Carve temporary build scratch
+    const size_t max_qm = std::max<size_t>(q_obs, m_D);
+    const size_t p_stack_syms = static_cast<size_t>(2u) * q_obs +
+                                static_cast<size_t>(4u) * next_pow2_u32(m_D) + size_t{64u};
+    CheckedWorkspaceLayout bl(build_base, build_bytes);
+    uint8_t*  comp_roots = bl.alloc_bytes(static_cast<size_t>(q_obs) * sb);
+    uint8_t*  comp_poly  = bl.alloc_bytes((static_cast<size_t>(q_obs) + 1u) * sb);
+    uint8_t*  loc_scr    = bl.alloc_bytes((static_cast<size_t>(5u) * q_obs + size_t{128u}) * sb);
+    uint8_t*  p_stack    = bl.alloc_bytes(p_stack_syms * sb);
+    uint8_t*  scal_work  = bl.alloc_bytes(static_cast<size_t>(out_tv.max_live_rows) * sb);
+    uint32_t* u_x        = bl.alloc_array<uint32_t>(max_qm);
+    uint32_t* u_tf       = bl.alloc_array<uint32_t>(max_qm);
+    uint32_t* b_vals     = bl.alloc_array<uint32_t>(max_qm);
+    uint32_t* b_invs     = bl.alloc_array<uint32_t>(max_qm);
+    uint32_t* b_scr      = bl.alloc_array<uint32_t>(max_qm);
+    uint32_t* z0_out     = bl.alloc_array<uint32_t>(max_qm);
+    if (bl.overflow) return false;
+
+    // 1. Collect B0 = first m_D clean parity rows in [0, R) \ u_par.
+    uint32_t b_cnt = 0u;
+    uint32_t up_i = 0u;
+    for (uint32_t r = 0u; r < R && b_cnt < m_D; ++r) {
+        if (up_i < m_P && sup.u_par[up_i] == r) {
+            ++up_i;
+            continue;
+        }
+        out_tv.b0_rows[b_cnt++] = r;
+    }
+    if (b_cnt != m_D) return false;
+
+    // 2. Precompute target coordinates `u_x` and target factors `u_tf` for ALL m_D targets.
+    model.prepare_lch_target_factors(sup.u_data, m_D, u_x, u_tf);
+
+    // 3. Build binary spectral tree bottom-up, obtaining `root_P[0..q_obs)` in `p_stack`.
+    uint8_t* root_p = p_stack;
+    uint8_t* child_stack = p_stack + static_cast<size_t>(q_obs) * sb;
+    uint32_t node_cursor = 0u;
+    uint32_t sym_cursor = 0u;
+    (void)nw6_build_node_rec(f, kt, u_x, 0u, m_D, q_obs, out_tv,
+                             node_cursor, sym_cursor, child_stack, root_p);
+
+    // 4. Compute C(w_r) = 1 / D'(w_r) for all r in B0 (and w_obs[r] = C(w_r) / row_factor(r)).
+    const uint32_t comp_cnt = q_obs - m_D;
+    if (comp_cnt > 0u) {
+        uint32_t cc = 0u;
+        uint32_t bi = 0u;
+        for (uint32_t u = 0u; u < q_obs; ++u) {
+            if (bi < m_D && out_tv.b0_rows[bi] == u) {
+                ++bi;
+                continue;
+            }
+            f.store_sym(comp_roots, cc++, cantor_point(f.bits, u));
+        }
+        uint8_t lead_unused = 0u;
+        build_monic_locator_cantor(f, comp_roots, comp_cnt, q_obs,
+                                   loc_scr, comp_poly, lead_unused, &kt, nullptr);
+        const uint32_t q_dim = log2_pow2_u32(q_obs);
+        if (q_dim > 0u) {
+            FastCantorCtx ctx_q{};
+            ctx_q.init(f, q_dim, 0u);
+            lch_fft_inplace_typed(ctx_q, comp_poly, &kt, nullptr);
+        }
+    }
+
+    std::memset(out_tv.w_obs, 0, static_cast<size_t>(q_obs) * sb);
+    bool all_one = true;
+    if (!model.desc.has_spillover) {
+        for (uint32_t i = 0u; i < m_D; ++i) {
+            const uint32_t r = out_tv.b0_rows[i];
+            const uint32_t cr = (comp_cnt == 0u) ? 1u : f.load_sym(comp_poly, r);
+            if (cr == 0u) return false;
+            f.store_sym(out_tv.w_obs, r, cr);
+            if (cr != 1u) all_one = false;
+        }
+    } else {
+        for (uint32_t i = 0u; i < m_D; ++i) {
+            b_vals[i] = model.lch_row_factor(out_tv.b0_rows[i]);
+            if (b_vals[i] == 0u) return false;
+        }
+        f.batch_inv(b_vals, b_invs, b_scr, m_D);
+        for (uint32_t i = 0u; i < m_D; ++i) {
+            const uint32_t r = out_tv.b0_rows[i];
+            const uint32_t cr = (comp_cnt == 0u) ? 1u : f.load_sym(comp_poly, r);
+            const uint32_t wr = f.mul(cr, b_invs[i]);
+            if (wr == 0u) return false;
+            f.store_sym(out_tv.w_obs, r, wr);
+            if (wr != 1u) all_one = false;
+        }
+    }
+    out_tv.all_w_obs_one = all_one;
+
+    // 5. One-column char-2 derivative normalization (§3C.4):
+    //      eta0[r] = sqrt(C(w_r) / P(w_r)) for r in B0, 0 elsewhere
+    //      => (U^T eta0)[i]^2 == P'(x_i) / D(x_i)
+    //      => post_scale[i] = 1 / (target_factor[i] * Z0[i]^2)!
+    for (uint32_t i = 0u; i < m_D; ++i) {
+        b_vals[i] = f.load_sym(root_p, out_tv.b0_rows[i]);
+        if (b_vals[i] == 0u) return false;
+    }
+    f.batch_inv(b_vals, b_invs, b_scr, m_D);
+
+    uint8_t* eta0 = scal_work;
+    std::memset(eta0, 0, static_cast<size_t>(q_obs) * sb);
+    for (uint32_t i = 0u; i < m_D; ++i) {
+        const uint32_t r = out_tv.b0_rows[i];
+        const uint32_t cr = (comp_cnt == 0u) ? 1u : f.load_sym(comp_poly, r);
+        f.store_sym(eta0, r, f.sqrt(f.mul(cr, b_invs[i])));
+    }
+    nw6_apply_ut_scalar_rec(f, kt, out_tv, 0, eta0, eta0 + static_cast<size_t>(q_obs) * sb, z0_out);
+
+    for (uint32_t i = 0u; i < m_D; ++i) {
+        const uint32_t den = f.mul(u_tf[i], f.sq(z0_out[i]));
+        if (den == 0u) return false;
+        b_vals[i] = den;
+    }
+    f.batch_inv(b_vals, b_invs, b_scr, m_D);
+    for (uint32_t i = 0u; i < m_D; ++i) {
+        f.store_sym(out_tv.post_scale, i, b_invs[i]);
+    }
+    // Fold `post_scale[nd.lo + i]` directly into leaf matrices `W[i][b]` ONCE (0 leaf muls per chunk!).
+    for (uint32_t ni = 0u; ni < out_tv.num_nodes; ++ni) {
+        const Nw6Node& nd = out_tv.nodes[ni];
+        if (nd.left >= 0) continue;
+        uint8_t* w_tbl = out_tv.tree_syms + static_cast<size_t>(nd.tbl_off) * sb;
+        for (uint32_t i = 0u; i < nd.cnt; ++i) {
+            const uint32_t ps = b_invs[nd.lo + i];
+            for (uint32_t b = 0u; b < nd.grid_sz; ++b) {
+                const size_t idx = static_cast<size_t>(i) * nd.grid_sz + b;
+                const uint32_t wv = f.load_sym(w_tbl, idx);
+                f.store_sym(w_tbl, idx, (wv == 0u) ? 0u : f.mul(wv, ps));
+            }
+        }
+    }
+    return true;
+}
+
+// Vector-slab recursive `U^T` evaluation on `chunk_len` bytes, emitting directly into `orig`/`rec_orig`!
+void nw6_apply_ut_vec_rec(const ShardECModel& model,
+                          const ShardECKernelTable& kt,
+                          const Nw6TreeView& tv,
+                          const SupportState& sup,
+                          int32_t node_idx,
+                          const uint8_t* eta_in,
+                          uint8_t* work_top,
+                          size_t chunk_len,
+                          size_t chunk_abs,
+                          void* const* orig_shards,
+                          void* const* rec_orig) noexcept {
+    const FieldOps& f = model.f;
+    const size_t sb = f.sym_bytes;
+    const Nw6Node& nd = tv.nodes[node_idx];
+    const uint32_t g = nd.grid_sz;
+
+    if (nd.left < 0) {
+        const uint8_t* w_tbl = tv.tree_syms + static_cast<size_t>(nd.tbl_off) * sb;
+        uint8_t* row_out = work_top;
+        for (uint32_t i = 0u; i < nd.cnt; ++i) {
+            const uint32_t u_pos = nd.lo + i;
+            bool first = true;
+            for (uint32_t b = 0u; b < g; ++b) {
+                const uint32_t coef = f.load_sym(w_tbl, static_cast<size_t>(i) * g + b);
+                if (coef == 0u) continue;
+                const uint8_t* src = eta_in + static_cast<size_t>(b) * chunk_len;
+                dispatch_scale_row(model, kt, row_out, src, chunk_len, coef, !first);
+                first = false;
+            }
+            if (first) std::memset(row_out, 0, chunk_len);
+            const uint32_t d = sup.u_data[u_pos];
+            if (orig_shards[d] == nullptr) {
+                std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + chunk_abs, row_out, chunk_len);
+            } else {
+                kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + chunk_abs, row_out, chunk_len);
+            }
+        }
+        return;
+    }
+
+    const uint8_t* pl_big = tv.tree_syms + static_cast<size_t>(nd.tbl_off) * sb;
+    const uint8_t* pr_big = pl_big + static_cast<size_t>(g) * sb;
+
+    auto scale_copy = [&](uint8_t* dst, const uint8_t* src, uint32_t coef) noexcept {
+        if (coef == 0u) {
+            std::memset(dst, 0, chunk_len);
+        } else if (coef == 1u) {
+            std::memcpy(dst, src, chunk_len);
+        } else {
+            dispatch_scale_row(model, kt, dst, src, chunk_len, coef, false);
+        }
+    };
+
+    auto run_child = [&](int32_t ch_idx, const uint8_t* p_sib) noexcept {
+        const uint32_t f_ch = tv.nodes[ch_idx].grid_sz;
+        const size_t f_bytes = static_cast<size_t>(f_ch) * chunk_len;
+        uint8_t* eta_ch = work_top;
+        for (uint32_t i = 0u; i < f_ch; ++i) {
+            scale_copy(eta_ch + static_cast<size_t>(i) * chunk_len,
+                       eta_in + static_cast<size_t>(i) * chunk_len,
+                       f.load_sym(p_sib, i));
+        }
+        const uint32_t c = g / f_ch;
+        if (c > 1u) {
+            const uint32_t d_ch = log2_pow2_u32(f_ch);
+            uint8_t* tmp = eta_ch + f_bytes;
+            if (c == 2u) {
+                for (uint32_t i = 0u; i < f_ch; ++i) {
+                    scale_copy(tmp + static_cast<size_t>(i) * chunk_len,
+                               eta_in + static_cast<size_t>(f_ch + i) * chunk_len,
+                               f.load_sym(p_sib, f_ch + i));
+                }
+                if (d_ch > 0u) {
+                    slab_lch_sub_fft(model, kt, tmp, d_ch, cantor_point(f.bits, f_ch), chunk_len, true);
+                    slab_lch_sub_fft(model, kt, tmp, d_ch, 0u, chunk_len, false);
+                }
+                kt.mem_xor(eta_ch, tmp, f_bytes);
+            } else {
+                uint8_t* acc = tmp + f_bytes;
+                std::memset(acc, 0, f_bytes);
+                for (uint32_t k = 1u; k < c; ++k) {
+                    const uint32_t base = k * f_ch;
+                    for (uint32_t i = 0u; i < f_ch; ++i) {
+                        scale_copy(tmp + static_cast<size_t>(i) * chunk_len,
+                                   eta_in + static_cast<size_t>(base + i) * chunk_len,
+                                   f.load_sym(p_sib, base + i));
+                    }
+                    if (d_ch > 0u) {
+                        slab_lch_sub_fft(model, kt, tmp, d_ch, cantor_point(f.bits, base), chunk_len, true);
+                    }
+                    kt.mem_xor(acc, tmp, f_bytes);
+                }
+                if (d_ch > 0u) {
+                    slab_lch_sub_fft(model, kt, acc, d_ch, 0u, chunk_len, false);
+                }
+                kt.mem_xor(eta_ch, acc, f_bytes);
+            }
+        }
+        nw6_apply_ut_vec_rec(model, kt, tv, sup, ch_idx, eta_ch, eta_ch + f_bytes,
+                             chunk_len, chunk_abs, orig_shards, rec_orig);
+    };
+
+    run_child(nd.left, pr_big);
+    run_child(nd.right, pl_big);
 }
 
 // Exact O(n^2) Normalized Cauchy Matrix Inverse for DirectGF8/DirectGF16:
@@ -6655,6 +7436,118 @@ bool prepare_support_tables(const ShardECModel& model,
             } else {
                 f.store_sym(lam_par, r, f.load_sym(aux, r));
             }
+        }
+
+        sup.hr_nw6_active = false;
+        sup.hr_nw6_tree_built = false;
+        sup.hr_nw6_all_w_one = false;
+        sup.hr_nw6_q_obs = 0u;
+        sup.hr_nw6_num_nodes = 0u;
+        sup.hr_nw6_max_live_rows = 0u;
+        sup.hr_nw6_tree_syms = 0u;
+        sup.hr_nw6_tree_bytes = 0u;
+        sup.hr_nw6_build_bytes = 0u;
+
+        // Evaluate NW-6 (Transposed Spectral Error-Value Recovery `U^T`) cost model & headroom.
+        // Uses ONLY `slab2` (`ws.ov3b_slab_stride_bc` bytes) so it never collides with `slab1`
+        // AND eliminates all `num_blocks - 1` bulk derivative FFTs in `prepare_support_tables`!
+        if (m_D > kPathAMaxTargets && m_D <= T) {
+            uint32_t dirty_bulk_blks = 0u;
+            for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                if (ws.hr_blk_offsets[blk] < ws.hr_blk_offsets[blk + 1u]) {
+                    ++dirty_bulk_blks;
+                }
+            }
+            if (dirty_bulk_blks >= 2u) {
+                uint32_t r_last = 0u;
+                uint32_t b_cnt = 0u;
+                uint32_t up_i2 = 0u;
+                for (uint32_t r = 0u; r < R && b_cnt < m_D; ++r) {
+                    if (up_i2 < m_P && u_par[up_i2] == r) {
+                        ++up_i2;
+                        continue;
+                    }
+                    r_last = r;
+                    ++b_cnt;
+                }
+                if (b_cnt == m_D) {
+                    const uint32_t q_obs = next_pow2_u32(r_last + 1u);
+                    uint32_t n_nodes = 0u;
+                    size_t   n_syms = 0u;
+                    uint64_t ut_macs = 0u;
+                    uint32_t max_live = 0u;
+                    size_t   t_bytes = 0u;
+                    size_t   b_bytes = 0u;
+                    if (q_obs <= T &&
+                        nw6_compute_sizing(m_D, q_obs, sb, n_nodes, n_syms, ut_macs,
+                                           max_live, t_bytes, b_bytes)) {
+                        const size_t min_vec_bytes =
+                            static_cast<size_t>(max_live) * ws.part.pkt_bytes;
+                        const size_t req_slab2 = t_bytes + std::max<size_t>(b_bytes, min_vec_bytes);
+                        const uint64_t base_bulk_macs =
+                            static_cast<uint64_t>(dirty_bulk_blks) *
+                            static_cast<uint64_t>(T >> 1u) *
+                            static_cast<uint64_t>(model.t_dim);
+                        // Dispatch NW-6 iff headroom fits cleanly in slab2 AND `ut_macs < 0.75 * base_bulk_macs`
+                        if (req_slab2 <= ws.ov3b_slab_stride_bc &&
+                            ut_macs * uint64_t{4u} < base_bulk_macs * uint64_t{3u}) {
+                            sup.hr_nw6_active = true;
+                            sup.hr_nw6_q_obs = q_obs;
+                            sup.hr_nw6_num_nodes = n_nodes;
+                            sup.hr_nw6_max_live_rows = max_live;
+                            sup.hr_nw6_tree_syms = n_syms;
+                            sup.hr_nw6_tree_bytes = t_bytes;
+                            sup.hr_nw6_build_bytes = b_bytes;
+                        }
+                    }
+                }
+            }
+        }
+
+        // If NW-6 handles all data recovery (bulk + Block-0 spillover), we ONLY need `inv_lam_u`
+        // for Block-0 dirty parities (`m_P > 0`) — skipping ALL `num_blocks - 1` bulk derivative FFTs!
+        if (sup.hr_nw6_active) {
+            if (m_P > 0u) {
+                uint8_t* d_lam0 = ws.ov3a_loc_scratch;
+                parallel_for_u32(T, 512u, size_t{32u}, pool, [&](uint32_t r_lo, uint32_t r_hi) noexcept {
+                    for (uint32_t r = r_lo; r < r_hi; ++r) {
+                        uint32_t acc = 0u;
+                        for (uint32_t j = 0u; j < model.t_dim; ++j) {
+                            const uint32_t bit = uint32_t{1u} << j;
+                            if ((r & bit) == 0u) acc ^= f.load_sym(ws.ov3a_loc_lam_poly, r | bit);
+                        }
+                        f.store_sym(d_lam0, r, acc);
+                    }
+                });
+                if (lead_st != 0u) f.xor_sym(d_lam0, 0u, 1u);
+                parallel_memcpy_slab(aux, d_lam0, static_cast<size_t>(T) * sb, pool);
+                lch_fft_inplace_typed(ctx0, aux, &kt, pool);
+
+                uint8_t* der_vals = ws.ov3a_loc_roots;
+                for (uint32_t i = 0u; i < m_P; ++i) {
+                    f.store_sym(der_vals, i, f.load_sym(aux, u_par[i]));
+                }
+                uint8_t* inv_lam_u = ws.support_tables + static_cast<size_t>(R) * sb;
+                uint8_t* prefix_buf = aux;
+                uint32_t acc = 1u;
+                for (uint32_t i = 0u; i < m_P; ++i) {
+                    f.store_sym(prefix_buf, i, acc);
+                    const uint32_t v = f.load_sym(der_vals, i);
+                    if (v != 0u) acc = f.mul(acc, v);
+                }
+                uint32_t inv_acc = f.inv(acc);
+                for (uint32_t i = m_P; i > 0u; --i) {
+                    const uint32_t idx = i - 1u;
+                    const uint32_t v = f.load_sym(der_vals, idx);
+                    if (v == 0u) {
+                        f.store_sym(inv_lam_u, m_D + idx, 0u);
+                    } else {
+                        f.store_sym(inv_lam_u, m_D + idx, f.mul(inv_acc, f.load_sym(prefix_buf, idx)));
+                        inv_acc = f.mul(inv_acc, v);
+                    }
+                }
+            }
+            return true;
         }
 
         // Compute Cantor formal derivative d_lam0[0..T-1] in `ov3a_loc_scratch[0..T-1]` (parallel!)
@@ -7520,7 +8413,7 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                            const ShardECModel& model,
                            const ShardECKernelTable& kt,
                            const ShardECWorkView& ws,
-                           const SupportState& sup,
+                           SupportState& sup,
                            const uint8_t* syn_buf,
                            size_t row_stride,
                            size_t row_rel_off,
@@ -7541,6 +8434,182 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
     const uint8_t* inv_lam_u = ws.support_tables + static_cast<size_t>(R) * sb;
     uint8_t* slab1 = ws.ov3b_slabs;
     uint8_t* slab2 = ws.ov3b_slabs + ws.ov3b_slab_stride_bc;
+
+    // --- NW-6 Fastpath: Transposed Spectral Error-Value Recovery (`U^T`) ---
+    // Recovers ALL `sup.m_D` dirty data shards (bulk + Block-0 spillover) directly from `B_0`
+    // in O(e log^2 e) L1d/L2-hot chunked passes without touching `num_blocks` full T-row FFTs!
+    if (sup.hr_nw6_active) {
+        const size_t total_ov3b = size_t{2u} * ws.ov3b_slab_stride_bc;
+        uint8_t* tree_base = ws.ov3b_slabs + (total_ov3b - sup.hr_nw6_tree_bytes);
+        Nw6TreeView tv{};
+        bool tree_ok = false;
+        if (sup.hr_nw6_tree_built) {
+            tree_ok = nw6_carve_tree_view(tree_base, sup.hr_nw6_tree_bytes, sup.m_D,
+                                          sup.hr_nw6_q_obs, sup.hr_nw6_num_nodes,
+                                          sup.hr_nw6_tree_syms, sup.hr_nw6_max_live_rows, sb, tv);
+            tv.all_w_obs_one = sup.hr_nw6_all_w_one;
+        } else {
+            tree_ok = nw6_build_tree(model, kt, sup, tree_base, sup.hr_nw6_tree_bytes,
+                                     slab2, ws.ov3b_slab_stride_bc - sup.hr_nw6_tree_bytes, tv);
+            if (tree_ok) {
+                sup.hr_nw6_tree_built = true;
+                sup.hr_nw6_all_w_one = tv.all_w_obs_one;
+            }
+        }
+        // Invariant: `prepare_support_tables` pre-verified `b_cnt == m_D` and 64B-aligned
+        // `t_bytes + max(b_bytes, min_vec_bytes) <= ws.ov3b_slab_stride_bc`, and distinct valid
+        // data coordinates disjoint from `B_0` guarantee nonzero `C(w_r)`, `P(w_r)`, `u_tf[i]`,
+        // and `Z0[i]`. Never fall through to legacy Path B where `inv_lam_u[0..m_D)` was skipped.
+        if (!tree_ok) {
+            return;
+        }
+        {
+            const bool preserve_slab1 = (reuse_slab1 && correct_all && sup.m_P > 0u);
+            uint8_t* work_base = preserve_slab1 ? slab2 : ws.ov3b_slabs;
+            const size_t avail_work =
+                (preserve_slab1 ? ws.ov3b_slab_stride_bc : total_ov3b) - sup.hr_nw6_tree_bytes;
+            const size_t max_rows = static_cast<size_t>(tv.max_live_rows);
+            // Target L2-resident chunk width (`max_live_rows * target_chunk <= 1 MiB` on Zen 4 L2):
+            //   q_obs >= 512 (<=1024 live rows): 1024 B (<= 1 MiB)
+            //   q_obs == 256 (<= 512 live rows): 2048 B (<= 1 MiB)
+            //   q_obs <= 128 (<= 256 live rows): 4096 B (<= 1 MiB; 1 pass on S=4096B!)
+            const size_t target_chunk =
+                (tv.q_obs >= 512u) ? size_t{1024u} : ((tv.q_obs >= 256u) ? size_t{2048u} : size_t{4096u});
+            const uint32_t nt_cap = shard_ec_thread_cap(
+                sat_mul_u64(static_cast<uint64_t>(tv.m_D) * uint64_t{16u}, slen), pool);
+            size_t mt_target = target_chunk;
+            if (nt_cap > 1u && slen >= size_t{2u} * pkt) {
+                const size_t min_mt_chunk = std::max<size_t>(pkt, size_t{512u});
+                const size_t ideal_per_thr = ((slen / nt_cap) / pkt) * pkt;
+                if (ideal_per_thr >= min_mt_chunk && ideal_per_thr < mt_target) {
+                    mt_target = ideal_per_thr;
+                } else if (slen >= size_t{2u} * min_mt_chunk && min_mt_chunk < mt_target) {
+                    mt_target = min_mt_chunk;
+                }
+            }
+            const size_t cap_chunk = std::min<size_t>(mt_target, avail_work / max_rows);
+            const size_t max_chunk = std::max<size_t>(pkt, (cap_chunk / pkt) * pkt);
+            const size_t per_worker_bytes = max_rows * max_chunk;
+
+            auto run_chunk = [&](size_t rel_off, size_t chunk_len, uint8_t* w_buf) noexcept {
+                const uint32_t q_obs = tv.q_obs;
+                const uint32_t m_D = tv.m_D;
+                uint8_t* eta_root = w_buf;
+                if (m_D < q_obs) {
+                    std::memset(eta_root, 0, static_cast<size_t>(q_obs) * chunk_len);
+                }
+                if (tv.all_w_obs_one) {
+                    for (uint32_t i = 0u; i < m_D; ++i) {
+                        const uint32_t r = tv.b0_rows[i];
+                        const uint8_t* src =
+                            syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel_off;
+                        std::memcpy(eta_root + static_cast<size_t>(r) * chunk_len, src, chunk_len);
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < m_D; ++i) {
+                        const uint32_t r = tv.b0_rows[i];
+                        const uint8_t* src =
+                            syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel_off;
+                        const uint32_t wr = model.f.load_sym(tv.w_obs, r);
+                        if (wr == 1u) {
+                            std::memcpy(eta_root + static_cast<size_t>(r) * chunk_len, src, chunk_len);
+                        } else {
+                            dispatch_scale_row(model, kt, eta_root + static_cast<size_t>(r) * chunk_len,
+                                               src, chunk_len, wr, false);
+                        }
+                    }
+                }
+                nw6_apply_ut_vec_rec(model, kt, tv, sup, 0, eta_root,
+                                     eta_root + static_cast<size_t>(q_obs) * chunk_len,
+                                     chunk_len, abs_off + rel_off, orig_shards, rec_orig);
+            };
+
+            const size_t full_chunks = slen / max_chunk;
+            const size_t max_workers_mem = (per_worker_bytes > 0u) ? (avail_work / per_worker_bytes) : 1u;
+            const uint32_t nt = (full_chunks >= 2u && max_workers_mem >= 2u && nt_cap >= 2u)
+                                    ? static_cast<uint32_t>(std::min<size_t>(
+                                          std::min<size_t>(nt_cap, max_workers_mem), full_chunks))
+                                    : 1u;
+            if (nt > 1u) {
+                const size_t n_total_chunks = ceil_div_sz(slen, max_chunk);
+                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    const size_t c_lo = (n_total_chunks * tid) / nthr;
+                    const size_t c_hi = (n_total_chunks * (tid + 1u)) / nthr;
+                    uint8_t* w_buf = work_base + static_cast<size_t>(tid) * per_worker_bytes;
+                    for (size_t c_idx = c_lo; c_idx < c_hi; ++c_idx) {
+                        const size_t rel_c = c_idx * max_chunk;
+                        const size_t rem_c = slen - rel_c;
+                        size_t cur = 0u;
+                        const size_t limit = std::min<size_t>(max_chunk, rem_c);
+                        while (cur < limit) {
+                            const size_t clen = next_sub_tile_len(pkt, limit - cur, max_chunk, true);
+                            run_chunk(rel_c + cur, clen, w_buf);
+                            cur += clen;
+                        }
+                    }
+                });
+            } else {
+                size_t rel_c = 0u;
+                while (rel_c < slen) {
+                    const size_t clen = next_sub_tile_len(pkt, slen - rel_c, max_chunk, true);
+                    run_chunk(rel_c, clen, work_base);
+                    rel_c += clen;
+                }
+            }
+
+            // If `!correct_all || sup.m_P == 0u`, we are 100% done (ZERO Block-0 FFTs needed!).
+            if (!correct_all || sup.m_P == 0u) return;
+
+            // Otherwise emit dirty parities via Block-0 `deriv(z) + FFT_0` (only 1 Block-0 FFT!).
+            // Note: because `slab2` may overwrite `tree_base` on large `sub_len == r_tile_bc`,
+            // invalidate `hr_nw6_tree_built` if `T * sub_len > ws.ov3b_slab_stride_bc - tree_bytes`.
+            size_t rel_p = 0u;
+            while (rel_p < slen) {
+                const size_t sub_len = next_sub_tile_len(pkt, slen - rel_p, ws.r_tile_bc, true);
+                const size_t sub_abs = abs_off + rel_p;
+                const size_t slab_bytes = static_cast<size_t>(T) * sub_len;
+                if (slab_bytes > ws.ov3b_slab_stride_bc - sup.hr_nw6_tree_bytes) {
+                    sup.hr_nw6_tree_built = false;
+                }
+                if (!(reuse_slab1 && rel_p == 0u && sub_len == slen)) {
+                    parallel_memset_slab(slab1, slab_bytes, pool);
+                    parallel_for_u32(R, 32u, sub_len, pool, [&](uint32_t r_lo, uint32_t r_hi) noexcept {
+                        for (uint32_t r = r_lo; r < r_hi; ++r) {
+                            const uint32_t lp = model.f.load_sym(lam_par, r);
+                            if (lp != 0u) {
+                                const uint8_t* src =
+                                    syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel_p;
+                                dispatch_scale_row(model, kt, slab1 + static_cast<size_t>(r) * sub_len,
+                                                   src, sub_len, lp, false);
+                            }
+                        }
+                    });
+                    slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
+                }
+                parallel_memcpy_slab(slab2, slab1, slab_bytes, pool);
+                slab_lch_formal_deriv(codec, model, kt, slab2, sub_len, pool);
+                slab_lch_block_fft(codec, model, kt, slab2, 0u, sub_len, /*inverse=*/false, pool);
+                parallel_for_u32(sup.m_P, 16u, sub_len, pool, [&](uint32_t i_lo, uint32_t i_hi) noexcept {
+                    for (uint32_t i = i_lo; i < i_hi; ++i) {
+                        const uint32_t p = sup.u_par[i];
+                        const uint32_t sc = model.f.load_sym(inv_lam_u, sup.m_D + i);
+                        uint8_t* row = slab2 + static_cast<size_t>(p) * sub_len;
+                        dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                        const uint8_t* syn_p =
+                            syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off + rel_p;
+                        kt.mem_xor(row, syn_p, sub_len);
+                        if (par_shards[p] == nullptr) {
+                            std::memcpy(static_cast<uint8_t*>(rec_par[p]) + sub_abs, row, sub_len);
+                        } else {
+                            kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + sub_abs, row, sub_len);
+                        }
+                    }
+                });
+                rel_p += sub_len;
+            }
+            return;
+        }
+    }
 
     size_t rel = 0u;
     while (rel < slen) {
@@ -8547,7 +9616,7 @@ void commit_tile_dispatch(const IErasureCodec* codec,
                           const ShardECModel& model,
                           const ShardECKernelTable& kt,
                           const ShardECWorkView& ws,
-                          const SupportState& sup,
+                          SupportState& sup,
                           const uint8_t* syn_buf,
                           size_t row_stride,
                           size_t row_rel_off,
@@ -9073,6 +10142,811 @@ void commit_algo06_slice(const ShardECModel& model,
         }
     }
     dispatch_scale_row(model, kt, dst, syn_row_ptr, slen, coef, true);
+}
+
+// ============================================================================
+// NW-3 (R2-3B.4): Deterministic Narrow-Prefix e <= 4 Multi-Row Discovery +
+// Stacked Hankel Recurrence + Full-R Residual & Outside-Prefix Verification
+// ============================================================================
+
+constexpr uint32_t kNw3MaxH = 4u;
+constexpr uint32_t kNw3MaxErasuresD = 8u;
+constexpr uint32_t kNw3MaxM = 2u * kNw3MaxH + kNw3MaxErasuresD;  // 16
+constexpr uint32_t kNw3MaxData = kNw3MaxH + kNw3MaxErasuresD;    // 12
+constexpr uint32_t kNw3MaxExtraPar = 8u;
+
+struct Nw3Candidate {
+    bool     valid = false;
+    uint32_t h_max = 0u;
+    uint32_t m = 0u;
+    uint32_t e_pref = 0u;
+    uint32_t m_D = 0u;
+    uint32_t e_P_pref = 0u;
+    uint32_t extra_par_cnt = 0u;
+    uint32_t B_rows[kNw3MaxM]{};
+    uint32_t pref_slots[kNw3MaxH]{};
+    uint32_t pref_par[kNw3MaxH]{};
+    uint32_t u_data[kNw3MaxData]{};
+    uint32_t r_solve[kNw3MaxData]{};
+    uint32_t cached_ad[kNw3MaxData]{};
+    uint32_t cached_tf[kNw3MaxData]{};
+    uint32_t extra_par[kNw3MaxExtraPar]{};
+    alignas(64) uint8_t m_inv[kNw3MaxData * kNw3MaxData * 4u]{};
+};
+
+inline bool nw3_eligible(const ShardECModel& model,
+                         uint32_t s_D,
+                         uint32_t s_P,
+                         uint32_t e_max) noexcept {
+    if (e_max == 0u || s_D > kNw3MaxErasuresD) return false;
+    if (model.is_direct &&
+        (model.desc.is_raid5 || model.desc.is_raid6 ||
+         model.desc.direct_parity_mat_8 != nullptr ||
+         model.desc.direct_parity_mat_16 != nullptr)) {
+        return false;
+    }
+    const uint32_t h_max = std::min<uint32_t>(kNw3MaxH, e_max);
+    const uint32_t m = 2u * h_max + s_D;
+    // Require R > m (strictly narrower than full-R projection) and enough surviving parity rows.
+    return (model.R > m) && (model.R - s_P >= m);
+}
+
+// Solve overdetermined `n_eq x u` system `A * x = rhs` (`1 <= u <= 4`) over `model.f`.
+// Returns true iff column rank == u AND every equation holds with zero residual.
+bool nw3_gauss_solve_overdet(const FieldOps& f,
+                             uint32_t (*mat)[kNw3MaxH + 1u],
+                             uint32_t n_eq,
+                             uint32_t u,
+                             uint32_t* out_sol) noexcept {
+    if (u == 0u || u > kNw3MaxH || n_eq < u) return false;
+    uint32_t row = 0u;
+    for (uint32_t col = 0u; col < u; ++col) {
+        uint32_t piv = row;
+        while (piv < n_eq && mat[piv][col] == 0u) ++piv;
+        if (piv == n_eq) return false;  // rank < u
+        if (piv != row) {
+            for (uint32_t c = col; c <= u; ++c) {
+                std::swap(mat[row][c], mat[piv][c]);
+            }
+        }
+        const uint32_t inv_p = f.inv(mat[row][col]);
+        if (inv_p != 1u) {
+            for (uint32_t c = col; c <= u; ++c) {
+                mat[row][c] = f.mul(mat[row][c], inv_p);
+            }
+        }
+        for (uint32_t r = 0u; r < n_eq; ++r) {
+            if (r == row) continue;
+            const uint32_t fac = mat[r][col];
+            if (fac == 0u) continue;
+            for (uint32_t c = col; c <= u; ++c) {
+                const uint32_t v = mat[row][c];
+                if (v != 0u) mat[r][c] ^= f.mul(fac, v);
+            }
+        }
+        ++row;
+    }
+    for (uint32_t r = u; r < n_eq; ++r) {
+        if (mat[r][u] != 0u) return false;  // inconsistent equation
+    }
+    for (uint32_t i = 0u; i < u; ++i) {
+        out_sol[i] = mat[i][u];
+    }
+    return true;
+}
+
+// Identify deterministic narrow-prefix `e <= 4` candidate from `m = 2*h_max + s_D` surviving
+// parity rows via streaming RCEF column-basis extraction + stacked Hankel recurrence + closed-form
+// `L = 1..4` root solvers. Rejects full-rank `e >= 5` on the very first 64/128B packet (< 1 us).
+CHEETAH_NOINLINE bool identify_nw3_candidate(const ShardECModel& model,
+                                             const ShardECKernelTable& kt,
+                                             const uint8_t* syn_buf,
+                                             size_t row_stride,
+                                             size_t row_rel_off,
+                                             size_t slen,
+                                             const uint32_t* erased_d,
+                                             uint32_t s_D,
+                                             const uint32_t* erased_p,
+                                             uint32_t s_P,
+                                             uint32_t e_max,
+                                             Nw3Candidate& out) noexcept {
+    out = Nw3Candidate{};
+    if (!nw3_eligible(model, s_D, s_P, e_max)) return false;
+
+    const FieldOps& f = model.f;
+    const uint32_t K = model.K;
+    const uint32_t R = model.R;
+    const uint32_t h_max = std::min<uint32_t>(kNw3MaxH, e_max);
+    const uint32_t m = 2u * h_max + s_D;
+    const uint32_t r_cap = h_max + s_D;  // <= 12
+
+    // 1. Collect first `m` surviving parity rows `B_rows[0..m-1]` (skipping `erased_p`).
+    uint32_t b_cnt = 0u;
+    uint32_t ep_i = 0u;
+    for (uint32_t r = 0u; r < R && b_cnt < m; ++r) {
+        if (ep_i < s_P && erased_p[ep_i] == r) {
+            ++ep_i;
+            continue;
+        }
+        out.B_rows[b_cnt++] = r;
+    }
+    if (b_cnt < m) return false;
+    out.h_max = h_max;
+    out.m = m;
+
+    // 2. Streaming RCEF column-basis extraction across `[0, slen)` (uses 4 KiB L1d stack scratch).
+    //    Scans packet 0 first so full-rank `e >= 5` rejects before touching bytes [pkt..slen).
+    const size_t pkt = (f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t sb = f.sym_bytes;
+    const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
+    alignas(64) uint8_t res_buf[4096];
+
+    uint32_t raw_cols[kNw3MaxData][kNw3MaxM]{};
+    uint32_t U[kNw3MaxData][kNw3MaxM]{};
+    uint32_t piv_rows[kNw3MaxData]{};
+    uint8_t  is_piv[kNw3MaxM]{};
+    uint32_t k = 0u;
+
+    size_t pos = 0u;
+    bool first_pkt = true;
+    while (pos < slen) {
+        const size_t take = first_pkt ? std::min<size_t>(pkt, slen - pos)
+                                      : std::min<size_t>(chunk_cap, slen - pos);
+        first_pkt = false;
+        const size_t base_lane = pos / sb;
+
+        bool chunk_done = false;
+        while (!chunk_done) {
+            chunk_done = true;
+            for (uint32_t ri = 0u; ri < m; ++ri) {
+                if (is_piv[ri] != 0u) continue;
+                const uint8_t* syn_ri =
+                    syn_buf + static_cast<size_t>(out.B_rows[ri]) * row_stride + row_rel_off + pos;
+                size_t bad_local = kNoBadLane;
+                if (k == 0u) {
+                    if (kt.or_reduce(syn_ri, take) != 0u) {
+                        bad_local = dispatch_first_nonzero_lane(model, kt, syn_ri, take);
+                    }
+                } else {
+                    bool first_term = true;
+                    for (uint32_t a = 0u; a < k; ++a) {
+                        const uint32_t c = U[a][ri];
+                        if (c == 0u) continue;
+                        const uint8_t* syn_pa =
+                            syn_buf + static_cast<size_t>(out.B_rows[piv_rows[a]]) * row_stride +
+                            row_rel_off + pos;
+                        dispatch_scale_row(model, kt, res_buf, syn_pa, take, c, !first_term);
+                        first_term = false;
+                    }
+                    if (first_term) {
+                        if (kt.or_reduce(syn_ri, take) != 0u) {
+                            bad_local = dispatch_first_nonzero_lane(model, kt, syn_ri, take);
+                        }
+                    } else if (kt.xor_cmp_or_reduce(res_buf, syn_ri, take) != 0u) {
+                        bad_local = dispatch_first_diff_lane(model, kt, res_buf, syn_ri, take);
+                    }
+                }
+                if (bad_local != kNoBadLane) {
+                    if (k >= r_cap) return false;  // rank > h_max + s_D => e >= 5!
+                    const size_t lane = base_lane + bad_local;
+                    uint32_t col[kNw3MaxM]{};
+                    for (uint32_t i = 0u; i < m; ++i) {
+                        const uint8_t* row_i =
+                            syn_buf + static_cast<size_t>(out.B_rows[i]) * row_stride + row_rel_off;
+                        const uint32_t v = extract_wire_lane(model.desc, row_i, slen, lane);
+                        raw_cols[k][i] = v;
+                        col[i] = v;
+                    }
+                    for (uint32_t a = 0u; a < k; ++a) {
+                        const uint32_t fac = col[piv_rows[a]];
+                        if (fac == 0u) continue;
+                        for (uint32_t i = 0u; i < m; ++i) {
+                            const uint32_t uai = U[a][i];
+                            if (uai != 0u) col[i] ^= f.mul(fac, uai);
+                        }
+                    }
+                    const uint32_t piv_v = col[ri];
+                    if (piv_v == 0u) return false;
+                    const uint32_t inv_p = f.inv(piv_v);
+                    for (uint32_t i = 0u; i < m; ++i) {
+                        U[k][i] = (inv_p == 1u) ? col[i] : f.mul(col[i], inv_p);
+                    }
+                    for (uint32_t a = 0u; a < k; ++a) {
+                        const uint32_t fac = U[a][ri];
+                        if (fac == 0u) continue;
+                        for (uint32_t i = 0u; i < m; ++i) {
+                            const uint32_t uki = U[k][i];
+                            if (uki != 0u) U[a][i] ^= f.mul(fac, uki);
+                        }
+                    }
+                    piv_rows[k] = ri;
+                    is_piv[ri] = 1u;
+                    ++k;
+                    chunk_done = false;
+                    break;
+                }
+            }
+        }
+        pos += take;
+    }
+
+    // 3. Partial-fraction row weights `w[i] = 1 / (beta[B_rows[i]] * Q'(b_i))` in 1 batch_inv.
+    uint32_t b_pts[kNw3MaxM]{};
+    uint32_t denoms[kNw3MaxM]{};
+    uint32_t w_rows[kNw3MaxM]{};
+    uint32_t inv_scr[kNw3MaxM]{};
+    for (uint32_t i = 0u; i < m; ++i) {
+        b_pts[i] = model.alpha_of(K + out.B_rows[i]);
+    }
+    for (uint32_t i = 0u; i < m; ++i) {
+        const uint32_t bi = b_pts[i];
+        const uint32_t beta_i = model.cauchy_row_factor(out.B_rows[i]);
+        if (beta_i == 0u) return false;
+        uint32_t qp = 1u;
+        for (uint32_t j = 0u; j < m; ++j) {
+            if (j != i) qp = f.mul(qp, bi ^ b_pts[j]);
+        }
+        denoms[i] = f.mul(beta_i, qp);
+        if (denoms[i] == 0u) return false;
+    }
+    f.batch_inv(denoms, w_rows, inv_scr, m);
+
+    // 4. Known-data-erasure annihilator `A(X) = prod_{d in erased_d} (X ^ alpha(d))`.
+    uint32_t A_poly[kNw3MaxErasuresD + 1u]{};
+    A_poly[0] = 1u;
+    for (uint32_t i = 0u; i < s_D; ++i) {
+        const uint32_t xd = model.alpha_of(erased_d[i]);
+        for (uint32_t j = i + 1u; j > 0u; --j) {
+            A_poly[j] = A_poly[j - 1u] ^ f.mul(A_poly[j], xd);
+        }
+        A_poly[0] = f.mul(A_poly[0], xd);
+    }
+
+    // 5. Compute annihilated narrow moments `T[c][0..m'-1]` (`m' = 2 * h_max`).
+    const uint32_t m_p = 2u * h_max;
+    uint32_t T_seqs[kNw3MaxData][2u * kNw3MaxH]{};
+    uint32_t rho = 0u;
+    for (uint32_t c = 0u; c < k; ++c) {
+        uint32_t M_vec[kNw3MaxM]{};
+        for (uint32_t i = 0u; i < m; ++i) {
+            const uint32_t yv = raw_cols[c][i];
+            if (yv == 0u) continue;
+            uint32_t term = f.mul(w_rows[i], yv);
+            const uint32_t bi = b_pts[i];
+            M_vec[0] ^= term;
+            if (bi != 0u) {
+                for (uint32_t j = 1u; j < m; ++j) {
+                    term = f.mul(term, bi);
+                    M_vec[j] ^= term;
+                }
+            }
+        }
+        bool nz_t = false;
+        for (uint32_t j = 0u; j < m_p; ++j) {
+            uint32_t acc = 0u;
+            for (uint32_t a = 0u; a <= s_D; ++a) {
+                const uint32_t ca = A_poly[a];
+                if (ca != 0u) acc ^= f.mul(ca, M_vec[j + a]);
+            }
+            T_seqs[rho][j] = acc;
+            if (acc != 0u) nz_t = true;
+        }
+        if (nz_t) ++rho;
+    }
+
+    auto is_erased_d = [&](uint32_t d) noexcept -> bool {
+        return std::binary_search(erased_d, erased_d + s_D, d);
+    };
+    auto in_prefix_B = [&](uint32_t r) noexcept -> bool {
+        return std::binary_search(out.B_rows, out.B_rows + m, r);
+    };
+
+    // 6. Solve stacked Hankel recurrence for `u = 1 .. h_max` and extract closed-form roots!
+    if (rho == 0u) {
+        out.e_pref = 0u;
+    } else {
+        bool solved = false;
+        for (uint32_t u = 1u; u <= h_max; ++u) {
+            const uint32_t per_seq = m_p - u;
+            const uint32_t n_eq = rho * per_seq;
+            if (n_eq < u || n_eq > kNw3MaxData * (2u * kNw3MaxH)) continue;
+
+            uint32_t mat[kNw3MaxData * (2u * kNw3MaxH)][kNw3MaxH + 1u]{};
+            uint32_t eq = 0u;
+            for (uint32_t c = 0u; c < rho; ++c) {
+                for (uint32_t t = 0u; t < per_seq; ++t) {
+                    for (uint32_t j = 0u; j < u; ++j) {
+                        mat[eq][j] = T_seqs[c][t + j];
+                    }
+                    mat[eq][u] = T_seqs[c][t + u];
+                    ++eq;
+                }
+            }
+
+            uint32_t lam[kNw3MaxH]{};
+            if (!nw3_gauss_solve_overdet(f, mat, n_eq, u, lam)) continue;
+
+            uint32_t roots[kNw3MaxH]{};
+            bool roots_ok = false;
+            if (u == 1u) {
+                roots[0] = lam[0];
+                roots_ok = true;
+            } else if (u == 2u) {
+                roots_ok = f.solve_monic_quadratic(lam[1], lam[0], roots[0], roots[1]);
+            } else if (u == 3u) {
+                roots_ok = f.solve_monic_cubic(lam[2], lam[1], lam[0], roots[0], roots[1], roots[2]);
+            } else {
+                roots_ok = f.solve_monic_quartic(lam[3], lam[2], lam[1], lam[0],
+                                                 roots[0], roots[1], roots[2], roots[3]);
+            }
+            if (!roots_ok) continue;
+
+            uint32_t slots[kNw3MaxH]{};
+            bool valid_slots = true;
+            for (uint32_t i = 0u; i < u; ++i) {
+                uint32_t sl = 0u;
+                if (!model.slot_of_alpha(roots[i], sl)) {
+                    valid_slots = false;
+                    break;
+                }
+                if (sl < K) {
+                    if (is_erased_d(sl)) {
+                        valid_slots = false;
+                        break;
+                    }
+                } else {
+                    if (!in_prefix_B(sl - K)) {
+                        valid_slots = false;
+                        break;
+                    }
+                }
+                slots[i] = sl;
+            }
+            if (!valid_slots) continue;
+            std::sort(slots, slots + u);
+            for (uint32_t i = 1u; i < u; ++i) {
+                if (slots[i] == slots[i - 1u]) {
+                    valid_slots = false;
+                    break;
+                }
+            }
+            if (!valid_slots) continue;
+
+            for (uint32_t i = 0u; i < u; ++i) out.pref_slots[i] = slots[i];
+            out.e_pref = u;
+            solved = true;
+            break;
+        }
+        if (!solved) return false;
+    }
+
+    // 7. Build sorted `u_data` (`erased_d U pref_data`), `pref_par`, `r_solve` inside `B_rows`,
+    //    and invert `m_D x m_D` submatrix into `out.m_inv`.
+    uint32_t m_D = 0u;
+    for (uint32_t i = 0u; i < s_D; ++i) out.u_data[m_D++] = erased_d[i];
+    uint32_t e_P_pref = 0u;
+    for (uint32_t i = 0u; i < out.e_pref; ++i) {
+        if (out.pref_slots[i] < K) {
+            out.u_data[m_D++] = out.pref_slots[i];
+        } else {
+            out.pref_par[e_P_pref++] = out.pref_slots[i] - K;
+        }
+    }
+    if (m_D > kNw3MaxData || m_D > model.R - s_P - e_P_pref) return false;
+    std::sort(out.u_data, out.u_data + m_D);
+    std::sort(out.pref_par, out.pref_par + e_P_pref);
+    out.m_D = m_D;
+    out.e_P_pref = e_P_pref;
+
+    if (m_D > 0u) {
+        uint32_t rs_cnt = 0u;
+        uint32_t pp_i = 0u;
+        for (uint32_t i = 0u; i < m && rs_cnt < m_D; ++i) {
+            const uint32_t r = out.B_rows[i];
+            while (pp_i < e_P_pref && out.pref_par[pp_i] < r) ++pp_i;
+            if (pp_i < e_P_pref && out.pref_par[pp_i] == r) continue;
+            out.r_solve[rs_cnt++] = r;
+        }
+        if (rs_cnt < m_D) return false;
+
+        if (m_D == 1u) {
+            const uint32_t g00 = model.g_entry(out.r_solve[0], out.u_data[0]);
+            if (g00 == 0u) return false;
+            f.store_sym(out.m_inv, 0u, f.inv(g00));
+        } else {
+            alignas(64) uint8_t mat_m[kNw3MaxData * kNw3MaxData * 4u];
+            for (uint32_t a = 0u; a < m_D; ++a) {
+                for (uint32_t b = 0u; b < m_D; ++b) {
+                    f.store_sym(mat_m, static_cast<size_t>(a) * m_D + b,
+                                model.g_entry(out.r_solve[a], out.u_data[b]));
+                }
+            }
+            if (!gauss_jordan_invert(f, mat_m, out.m_inv, m_D)) return false;
+        }
+        if (!model.is_direct) {
+            model.prepare_lch_target_factors(out.u_data, m_D, out.cached_ad, out.cached_tf);
+        }
+    }
+
+    out.valid = true;
+    return true;
+}
+
+// Deterministic full-row, full-lane verification of an `Nw3Candidate` on one dirty tile:
+//   - Every surviving non-`pref_par` row INSIDE prefix `B_rows` MUST match identically 0.
+//   - Any surviving row OUTSIDE `B_rows` that mismatches is captured into `cand.extra_par`
+//     (deduplicated across tiles) up to `min(e_max, cand.e_pref + kNw3MaxExtraPar)`; exceeding
+//     the budget immediately aborts and rejects `NW-3` with zero buffer mutations.
+CHEETAH_NOINLINE bool verify_nw3_tile(const ShardECModel& model,
+                                      const ShardECKernelTable& kt,
+                                      const ShardECWorkView& ws,
+                                      Nw3Candidate& cand,
+                                      const uint8_t* syn_buf,
+                                      size_t row_stride,
+                                      size_t row_rel_off,
+                                      size_t slen,
+                                      const uint32_t* erased_p,
+                                      uint32_t s_P,
+                                      uint32_t e_max,
+                                      PinnedThreadPool* pool) noexcept {
+    if (!cand.valid) return false;
+    const uint32_t R = model.R;
+    const uint32_t m_D = cand.m_D;
+    const uint32_t m = cand.m;
+    const uint32_t b_last = cand.B_rows[m - 1u];
+    const uint32_t max_total_e = std::min<uint32_t>(e_max, cand.e_pref + kNw3MaxExtraPar);
+    if (cand.e_pref + cand.extra_par_cnt > max_total_e) return false;
+    const uint32_t rem_budget = max_total_e - cand.e_pref - cand.extra_par_cnt;
+    const size_t pkt = ws.part.pkt_bytes;
+    const bool have_mini = model.has_plan_mini_tables();
+    const bool lch_need_rf_inv = !model.is_direct && model.desc.has_spillover && !model.desc.is_highrate;
+
+    auto is_erased_p = [&](uint32_t r) noexcept -> bool {
+        return std::binary_search(erased_p, erased_p + s_P, r);
+    };
+    auto is_pref_par = [&](uint32_t r) noexcept -> bool {
+        return std::binary_search(cand.pref_par, cand.pref_par + cand.e_P_pref, r);
+    };
+    auto is_r_solve = [&](uint32_t r) noexcept -> bool {
+        return std::binary_search(cand.r_solve, cand.r_solve + m_D, r);
+    };
+    auto is_known_extra = [&](uint32_t r) noexcept -> bool {
+        for (uint32_t i = 0u; i < cand.extra_par_cnt; ++i) {
+            if (cand.extra_par[i] == r) return true;
+        }
+        return false;
+    };
+
+    // Helper: collect newly mismatching outside-prefix rows across `[r_lo, r_hi)` into `out_new`.
+    // Returns false if any prefix row mismatches or `out_cnt > budget`.
+    auto scan_row_range = [&](uint32_t r_lo, uint32_t r_hi,
+                              const uint8_t* ed_ptr,
+                              size_t rel, size_t sub_len,
+                              uint8_t* worker_row,
+                              uint32_t* out_new,
+                              uint32_t& out_cnt,
+                              uint32_t budget,
+                              std::atomic<uint32_t>* abort_flag) noexcept -> bool {
+        if (m_D == 0u) {
+            for (uint32_t r = r_lo; r < r_hi; ++r) {
+                if (abort_flag && abort_flag->load(std::memory_order_relaxed) != 0u) return false;
+                if (is_erased_p(r) || is_pref_par(r) || is_known_extra(r)) continue;
+                const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+                if (kt.or_reduce(syn_r, sub_len) != 0u) {
+                    if (r <= b_last) {
+                        if (abort_flag) abort_flag->store(1u, std::memory_order_relaxed);
+                        return false;
+                    }
+                    bool dup = false;
+                    for (uint32_t j = 0u; j < out_cnt; ++j) {
+                        if (out_new[j] == r) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        if (out_cnt >= budget) {
+                            if (abort_flag) abort_flag->store(1u, std::memory_order_relaxed);
+                            return false;
+                        }
+                        out_new[out_cnt++] = r;
+                    }
+                }
+            }
+            return true;
+        }
+
+        if (!model.is_direct) {
+            constexpr uint32_t kRowBatch = 64u;
+            std::array<uint32_t, kRowBatch> b_rows{};
+            std::array<uint32_t, kRowBatch> b_rf_num{};
+            std::array<uint32_t, kRowBatch * (kNw3MaxData + 1u)> b_vals{};
+            std::array<uint32_t, kRowBatch * (kNw3MaxData + 1u)> b_invs{};
+            std::array<uint32_t, kRowBatch * (kNw3MaxData + 1u)> b_scr{};
+
+            uint32_t r = r_lo;
+            while (r < r_hi) {
+                if (abort_flag && abort_flag->load(std::memory_order_relaxed) != 0u) return false;
+                uint32_t cnt = 0u;
+                while (r < r_hi && cnt < kRowBatch) {
+                    if (is_erased_p(r) || is_pref_par(r) || is_r_solve(r) || is_known_extra(r)) {
+                        ++r;
+                        continue;
+                    }
+                    b_rows[cnt] = r;
+                    const uint32_t ar = model.alpha_of(model.K + r);
+                    for (uint32_t b = 0u; b < m_D; ++b) {
+                        b_vals[cnt * m_D + b] = ar ^ cand.cached_ad[b];
+                    }
+                    if (!model.desc.has_spillover) {
+                        if (model.desc.is_highrate) {
+                            b_rf_num[cnt] = 1u;
+                        } else {
+                            const uint32_t blk = model.parity_coord(r) / model.T;
+                            b_rf_num[cnt] = eval_cantor_s_k(
+                                model.f, model.t_dim, cantor_point(model.f.bits, blk * model.T));
+                        }
+                    } else if (model.desc.is_highrate) {
+                        b_rf_num[cnt] = have_mini ? model.mini_inv_lam_d_at(r)
+                                                  : model.qd_di.eval_cantor(model.f, r, false);
+                    }
+                    ++cnt;
+                    ++r;
+                }
+                if (cnt == 0u) break;
+
+                size_t tot_inv = static_cast<size_t>(cnt) * m_D;
+                if (lch_need_rf_inv) {
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        const uint32_t ri = b_rows[i];
+                        const uint32_t cr = model.parity_coord(ri);
+                        if (cr < model.T) {
+                            if (have_mini) {
+                                b_rf_num[i] = model.mini_inv_lam_d_at(cr - model.K);
+                                b_vals[tot_inv + i] = 1u;
+                            } else {
+                                b_rf_num[i] = 1u;
+                                b_vals[tot_inv + i] = model.qd_di.eval_cantor(model.f, cr, true);
+                            }
+                        } else {
+                            const uint32_t ar = model.alpha_of(model.K + ri);
+                            b_rf_num[i] = eval_cantor_s_k(model.f, model.t_dim, ar);
+                            b_vals[tot_inv + i] = model.qd_di.eval_cantor(model.f, cr, false);
+                        }
+                    }
+                    tot_inv += cnt;
+                }
+                model.f.batch_inv(b_vals.data(), b_invs.data(), b_scr.data(), tot_inv);
+                const size_t rf_off = static_cast<size_t>(cnt) * m_D;
+
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    if (abort_flag && abort_flag->load(std::memory_order_relaxed) != 0u) return false;
+                    const uint32_t ri = b_rows[i];
+                    const uint32_t rf = lch_need_rf_inv
+                                            ? model.f.mul(b_rf_num[i], b_invs[rf_off + i])
+                                            : b_rf_num[i];
+                    const uint8_t* syn_r = syn_buf + static_cast<size_t>(ri) * row_stride + row_rel_off + rel;
+                    const uint32_t* inv_row = b_invs.data() + static_cast<size_t>(i) * m_D;
+
+                    bool mismatch = false;
+                    if (m_D == 1u) {
+                        const uint32_t g0 = model.f.mul(model.f.mul(cand.cached_tf[0], rf), inv_row[0]);
+                        const uint8_t* cmp_ptr = worker_row;
+                        if (g0 == 1u) {
+                            cmp_ptr = ed_ptr;
+                        } else {
+                            dispatch_scale_row(model, kt, worker_row, ed_ptr, sub_len, g0, false);
+                        }
+                        mismatch = (kt.xor_cmp_or_reduce(cmp_ptr, syn_r, sub_len) != 0u);
+                    } else {
+                        bool first = true;
+                        for (uint32_t b = 0u; b < m_D; ++b) {
+                            const uint32_t g_rb =
+                                model.f.mul(model.f.mul(cand.cached_tf[b], rf), inv_row[b]);
+                            if (g_rb == 0u) continue;
+                            dispatch_scale_row(model, kt, worker_row,
+                                               ed_ptr + static_cast<size_t>(b) * sub_len,
+                                               sub_len, g_rb, !first);
+                            first = false;
+                        }
+                        if (first) std::memset(worker_row, 0, sub_len);
+                        mismatch = (kt.xor_cmp_or_reduce(worker_row, syn_r, sub_len) != 0u);
+                    }
+                    if (mismatch) {
+                        if (ri <= b_last) {
+                            if (abort_flag) abort_flag->store(1u, std::memory_order_relaxed);
+                            return false;
+                        }
+                        bool dup = false;
+                        for (uint32_t j = 0u; j < out_cnt; ++j) {
+                            if (out_new[j] == ri) { dup = true; break; }
+                        }
+                        if (!dup) {
+                            if (out_cnt >= budget) {
+                                if (abort_flag) abort_flag->store(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            out_new[out_cnt++] = ri;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        // DirectGF8 / DirectGF16 check rows
+        for (uint32_t r = r_lo; r < r_hi; ++r) {
+            if (abort_flag && abort_flag->load(std::memory_order_relaxed) != 0u) return false;
+            if (is_erased_p(r) || is_pref_par(r) || is_r_solve(r) || is_known_extra(r)) continue;
+            const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+            bool first = true;
+            for (uint32_t b = 0u; b < m_D; ++b) {
+                const uint32_t g_rb = model.g_entry(r, cand.u_data[b]);
+                if (g_rb == 0u) continue;
+                dispatch_scale_row(model, kt, worker_row,
+                                   ed_ptr + static_cast<size_t>(b) * sub_len,
+                                   sub_len, g_rb, !first);
+                first = false;
+            }
+            if (first) std::memset(worker_row, 0, sub_len);
+            if (kt.xor_cmp_or_reduce(worker_row, syn_r, sub_len) != 0u) {
+                if (r <= b_last) {
+                    if (abort_flag) abort_flag->store(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                bool dup = false;
+                for (uint32_t j = 0u; j < out_cnt; ++j) {
+                    if (out_new[j] == r) { dup = true; break; }
+                }
+                if (!dup) {
+                    if (out_cnt >= budget) {
+                        if (abort_flag) abort_flag->store(1u, std::memory_order_relaxed);
+                        return false;
+                    }
+                    out_new[out_cnt++] = r;
+                }
+            }
+        }
+        return true;
+    };
+
+    uint32_t tile_new[kNw3MaxExtraPar]{};
+    uint32_t tile_new_cnt = 0u;
+    uint8_t* ed_sub = ws.ov3b_slabs;
+    size_t rel = 0u;
+    while (rel < slen) {
+        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_a, false);
+        if (m_D == 1u) {
+            const uint32_t c00 = model.f.load_sym(cand.m_inv, 0u);
+            const uint8_t* src =
+                syn_buf + static_cast<size_t>(cand.r_solve[0]) * row_stride + row_rel_off + rel;
+            dispatch_scale_row(model, kt, ed_sub, src, sub_len, c00, false);
+        } else if (m_D > 1u) {
+            parallel_for_u32(m_D, 1u, sub_len * m_D, pool, [&](uint32_t b_lo, uint32_t b_hi) noexcept {
+                for (uint32_t b = b_lo; b < b_hi; ++b) {
+                    uint8_t* dst = ed_sub + static_cast<size_t>(b) * sub_len;
+                    bool first = true;
+                    for (uint32_t a = 0u; a < m_D; ++a) {
+                        const uint32_t coef =
+                            model.f.load_sym(cand.m_inv, static_cast<size_t>(b) * m_D + a);
+                        if (coef == 0u) continue;
+                        const uint8_t* src = syn_buf +
+                                             static_cast<size_t>(cand.r_solve[a]) * row_stride +
+                                             row_rel_off + rel;
+                        dispatch_scale_row(model, kt, dst, src, sub_len, coef, !first);
+                        first = false;
+                    }
+                    if (first) std::memset(dst, 0, sub_len);
+                }
+            });
+        }
+
+        // First verify ALL remaining surviving prefix rows `r <= b_last` (instant rejection on wrong support!).
+        {
+            alignas(64) uint8_t worker_row[4096];
+            uint32_t dummy_new[1]{};
+            uint32_t dummy_cnt = 0u;
+            if (!scan_row_range(0u, b_last + 1u, ed_sub, rel, sub_len, worker_row,
+                                dummy_new, dummy_cnt, 0u, nullptr)) {
+                return false;
+            }
+        }
+
+        // Next verify all outside-prefix rows `[b_last + 1, R)`, capturing up to `rem_budget` parity errors.
+        const uint32_t out_start = b_last + 1u;
+        if (out_start < R) {
+            const uint32_t out_span = R - out_start;
+            const uint32_t sub_cap = shard_ec_thread_cap(
+                sat_mul_u64(static_cast<uint64_t>(out_span), sub_len), pool,
+                uint64_t{262144u}, uint64_t{65536u});
+            const uint32_t nt = (out_span >= 32u)
+                                    ? std::min<uint32_t>(std::min<uint32_t>(sub_cap, 64u), out_span / 16u)
+                                    : 1u;
+            if (nt > 1u) {
+                std::atomic<uint32_t> aborted{0u};
+                uint32_t w_new[64][kNw3MaxExtraPar]{};
+                uint32_t w_cnt[64]{};
+                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    alignas(64) uint8_t worker_row[4096];
+                    const uint32_t r_lo = out_start +
+                        static_cast<uint32_t>((static_cast<uint64_t>(out_span) * tid) / nthr);
+                    const uint32_t r_hi = out_start +
+                        static_cast<uint32_t>((static_cast<uint64_t>(out_span) * (tid + 1u)) / nthr);
+                    (void)scan_row_range(r_lo, r_hi, ed_sub, rel, sub_len, worker_row,
+                                         w_new[tid], w_cnt[tid], rem_budget, &aborted);
+                });
+                if (aborted.load(std::memory_order_acquire) != 0u) return false;
+                for (uint32_t tid = 0u; tid < nt; ++tid) {
+                    for (uint32_t j = 0u; j < w_cnt[tid]; ++j) {
+                        const uint32_t r = w_new[tid][j];
+                        bool dup = false;
+                        for (uint32_t q = 0u; q < tile_new_cnt; ++q) {
+                            if (tile_new[q] == r) { dup = true; break; }
+                        }
+                        if (!dup) {
+                            if (tile_new_cnt >= rem_budget) return false;
+                            tile_new[tile_new_cnt++] = r;
+                        }
+                    }
+                }
+            } else {
+                alignas(64) uint8_t worker_row[4096];
+                if (!scan_row_range(out_start, R, ed_sub, rel, sub_len, worker_row,
+                                    tile_new, tile_new_cnt, rem_budget, nullptr)) {
+                    return false;
+                }
+            }
+        }
+        rel += sub_len;
+    }
+
+    for (uint32_t i = 0u; i < tile_new_cnt; ++i) {
+        cand.extra_par[cand.extra_par_cnt++] = tile_new[i];
+    }
+    return true;
+}
+
+// Finalize a fully verified `Nw3Candidate` into sorted `cand_err` and a Path-A `SupportState`
+// ready for infallible commit (0 extra matrix inversion!).
+void finalize_nw3_support(const ShardECModel& model,
+                          ShardECWorkView& ws,
+                          const Nw3Candidate& cand,
+                          const uint32_t* erased_p,
+                          uint32_t s_P,
+                          uint32_t* cand_err,
+                          uint32_t& out_e_cnt,
+                          SupportState& sup) noexcept {
+    out_e_cnt = 0u;
+    for (uint32_t i = 0u; i < cand.e_pref; ++i) {
+        cand_err[out_e_cnt++] = cand.pref_slots[i];
+    }
+    for (uint32_t i = 0u; i < cand.extra_par_cnt; ++i) {
+        cand_err[out_e_cnt++] = model.K + cand.extra_par[i];
+    }
+    std::sort(cand_err, cand_err + out_e_cnt);
+
+    uint32_t* u_data = ws.support_slot2;
+    for (uint32_t i = 0u; i < cand.m_D; ++i) u_data[i] = cand.u_data[i];
+    uint32_t* u_par = ws.support_slot2 + cand.m_D;
+    uint32_t m_P = 0u;
+    for (uint32_t i = 0u; i < s_P; ++i) u_par[m_P++] = erased_p[i];
+    for (uint32_t i = 0u; i < cand.e_P_pref; ++i) u_par[m_P++] = cand.pref_par[i];
+    for (uint32_t i = 0u; i < cand.extra_par_cnt; ++i) u_par[m_P++] = cand.extra_par[i];
+    std::sort(u_par, u_par + m_P);
+
+    uint32_t* r_solve = ws.support_slot3;
+    for (uint32_t i = 0u; i < cand.m_D; ++i) r_solve[i] = cand.r_solve[i];
+
+    if (cand.m_D > 0u) {
+        std::memcpy(ws.support_tables, cand.m_inv,
+                    static_cast<size_t>(cand.m_D) * cand.m_D * model.f.sym_bytes);
+    }
+
+    sup = SupportState{};
+    sup.valid = true;
+    sup.use_path_bc = false;
+    sup.m_D = cand.m_D;
+    sup.m_P = m_P;
+    sup.u_data = u_data;
+    sup.u_par = u_par;
+    sup.r_solve = r_solve;
 }
 
 inline void write_report_success(CheetahErrorReport* rep,
@@ -9985,11 +11859,12 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
 
         // ALGO-06 state for Mode-2 `s == 0, R >= 3` deterministic single-error fast-path:
         // stays active across tiles iff every dirty tile verifies exact rank-1 consistency
-        // under the same single slot; cleanly hands off to the general Mode-2 solver on
-        // tile 0 (e >= 2 / non-Cauchy) or tile k > 0 (Mode-2 multi-tile split error) with
-        // ZERO wasted tile encodes and ZERO premature caller writes!
+        // under the same single slot; cleanly hands off to NW-3 (e = 2..4) or general Mode-2
+        // solver on tile 0 / tile k > 0 with ZERO wasted tile encodes and ZERO premature writes!
         bool algo06_active = (s == 0u && R >= 3u && !(model.is_direct && desc.is_raid6));
         Algo06Candidate algo06_cand{};
+        bool nw3_active = nw3_eligible(model, s_D, s_P, e_max);
+        Nw3Candidate nw3_cand{};
 
         auto ensure_tables = [&]() noexcept -> bool {
             if (!tables_dirty && sup.valid) return true;
@@ -10031,7 +11906,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                         continue;
                     }
                     // Tile 0 rejected e=1 (e.g. e >= 2 or non-Cauchy): fall straight through
-                    // to the general Mode-2 projection + solver on this SAME live syndrome tile!
+                    // to NW-3 (e = 2..4) or general Mode-2 solver on this SAME live syndrome tile!
                     algo06_cand = Algo06Candidate{};
                     algo06_active = false;
                 } else {
@@ -10051,6 +11926,36 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                     tables_dirty = true;
                     algo06_cand = Algo06Candidate{};
                     algo06_active = false;
+                    nw3_active = false;
+                }
+            }
+
+            if (nw3_active) {
+                if (!nw3_cand.valid) {
+                    if (identify_nw3_candidate(model, kt, ws.syn_buf, syn_stride, 0u, slen,
+                                               erased_d, s_D, erased_p, s_P, e_max, nw3_cand) &&
+                        verify_nw3_tile(model, kt, ws, nw3_cand, ws.syn_buf, syn_stride, 0u, slen,
+                                        erased_p, s_P, e_max, pool)) {
+                        off += slen;
+                        ++t_idx;
+                        continue;
+                    }
+                    nw3_cand = Nw3Candidate{};
+                    nw3_active = false;
+                } else {
+                    if (verify_nw3_tile(model, kt, ws, nw3_cand, ws.syn_buf, syn_stride, 0u, slen,
+                                        erased_p, s_P, e_max, pool)) {
+                        off += slen;
+                        ++t_idx;
+                        continue;
+                    }
+                    // Earlier dirty tiles ALREADY verified identically zero under `nw3_cand`;
+                    // seed `cand_err` with that certified support and hand off to general Mode-2!
+                    finalize_nw3_support(model, ws, nw3_cand, erased_p, s_P, cand_err, e_cnt, sup);
+                    support_initialized = true;
+                    tables_dirty = true;
+                    nw3_cand = Nw3Candidate{};
+                    nw3_active = false;
                 }
             }
 
@@ -10293,6 +12198,11 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             return CHEETAH_SUCCESS;
         }
 
+        if (nw3_active && nw3_cand.valid) {
+            finalize_nw3_support(model, ws, nw3_cand, erased_p, s_P, cand_err, e_cnt, sup);
+            tables_dirty = false;
+        }
+
         if (locate_only) {
             write_report_success(out_report, cand_err, e_cnt, s);
             return CHEETAH_SUCCESS;
@@ -10367,6 +12277,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             } else if (!(reuse_last_live && t_idx == last_live_tile)) {
                 replay_syn_slice_noexcept(codec, model, kt, ws, sup, orig_c, par_c,
                                           syn_stride, off, slen, correct_all, pool);
+                sup.hr_nw6_tree_built = false;  // Overlay 1 replay clobbers Overlay 3b tail!
                 commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, off, slen,
                                      original_data, recovery_data, recovered_original, recovered_recovery,
                                      correct_all, pool);
@@ -10383,14 +12294,16 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     // ========================================================================
     const size_t syn_stride = buffer_bytes;  // Full S bytes per row in Region A.syn_buf!
     const bool need_proj = (e_max > 0u && !(model.is_direct && desc.is_raid6));
-    // ALGO-06: On `s == 0 && R >= 3`, defer eager projection and run O(1) candidate
-    // identification + full-row L2-hot verification live on each dirty tile right inside the
-    // `compute_syn_slice` loop! On e >= 2 / non-Cauchy, tile 0 rejects in ~30 ns and projects
-    // immediately while L1d/L2-hot (near-zero overhead on multi-error fallback!).
+    // ALGO-06 (`e = 1, s = 0, R >= 3`) + NW-3 (`e <= 4` narrow-prefix) live deferral in Mode 1:
+    // Defer eager full-R projection until both ALGO-06 (30 ns) and NW-3 (< 1 us reject on e >= 5)
+    // reject on the first dirty tile, backfilling projections cleanly on split-tile disagreement.
     const bool try_algo06_m1 = (s == 0u && R >= 3u && !(model.is_direct && desc.is_raid6));
+    const bool try_nw3_m1 = nw3_eligible(model, s_D, s_P, e_max);
     bool algo06_m1_alive = try_algo06_m1;
+    bool nw3_m1_alive = try_nw3_m1;
     Algo06Candidate algo06_m1_cand{};
-    bool proj_active = need_proj && !try_algo06_m1;
+    Nw3Candidate nw3_m1_cand{};
+    bool proj_active = need_proj && !try_algo06_m1 && !try_nw3_m1;
     if (proj_active) {
         std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
     }
@@ -10398,6 +12311,22 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     size_t dirty_tile_count = 0u;
 
     {
+        auto backfill_projections = [&](size_t up_to_tidx) noexcept {
+            if (!need_proj) return;
+            std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
+            proj_active = true;
+            size_t bt_idx = 0u;
+            for (size_t boff = 0u; bt_idx <= up_to_tidx;) {
+                const size_t bslen = next_partition_slice(part, buffer_bytes, boff);
+                if (is_dirty_bit(ws.dirty_tile_bits, bt_idx)) {
+                    project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride,
+                                                 boff, boff, bslen, ws.p0, ws.proj_cols, pool);
+                }
+                boff += bslen;
+                ++bt_idx;
+            }
+        };
+
         size_t t_idx = 0u;
         for (size_t off = 0u; off < buffer_bytes;) {
             const size_t slen = next_partition_slice(part, buffer_bytes, off);
@@ -10409,45 +12338,63 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                 any_nz = true;
                 ++dirty_tile_count;
                 set_dirty_bit(ws.dirty_tile_bits, t_idx);
+                bool handled_fast = false;
                 if (algo06_m1_alive) {
                     if (!algo06_m1_cand.valid) {
-                        if (!identify_algo06_candidate(model, kt, ws.syn_buf, syn_stride,
-                                                       off, slen, algo06_m1_cand) ||
-                            !verify_algo06_tile(model, kt, algo06_m1_cand, ws.syn_buf, syn_stride,
-                                                off, slen, pool)) {
+                        if (identify_algo06_candidate(model, kt, ws.syn_buf, syn_stride,
+                                                      off, slen, algo06_m1_cand) &&
+                            verify_algo06_tile(model, kt, algo06_m1_cand, ws.syn_buf, syn_stride,
+                                               off, slen, pool)) {
+                            handled_fast = true;
+                        } else {
                             algo06_m1_alive = false;
                             algo06_m1_cand = Algo06Candidate{};
+                        }
+                    } else if (verify_algo06_tile(model, kt, algo06_m1_cand, ws.syn_buf, syn_stride,
+                                                  off, slen, pool)) {
+                        handled_fast = true;
+                    } else {
+                        // Split-tile disagreement after prior ALGO-06 tile(s): backfill general path.
+                        algo06_m1_alive = false;
+                        algo06_m1_cand = Algo06Candidate{};
+                        nw3_m1_alive = false;
+                        backfill_projections(t_idx);
+                        handled_fast = true;
+                    }
+                }
+                if (!handled_fast && nw3_m1_alive) {
+                    if (!nw3_m1_cand.valid) {
+                        if (identify_nw3_candidate(model, kt, ws.syn_buf, syn_stride, off, slen,
+                                                   erased_d, s_D, erased_p, s_P, e_max, nw3_m1_cand) &&
+                            verify_nw3_tile(model, kt, ws, nw3_m1_cand, ws.syn_buf, syn_stride,
+                                            off, slen, erased_p, s_P, e_max, pool)) {
+                            handled_fast = true;
+                        } else {
+                            nw3_m1_alive = false;
+                            nw3_m1_cand = Nw3Candidate{};
                             if (need_proj) {
                                 std::memset(ws.proj_cols, 0,
                                             static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
                                 proj_active = true;
                                 project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride,
                                                              off, off, slen, ws.p0, ws.proj_cols, pool);
+                                handled_fast = true;
                             }
                         }
-                    } else if (!verify_algo06_tile(model, kt, algo06_m1_cand, ws.syn_buf, syn_stride,
-                                                   off, slen, pool)) {
-                        // Later dirty tile disagreed (Mode-1 split-tile error): backfill lazy
-                        // projections across all dirty tiles 0..t_idx before general solver!
-                        algo06_m1_alive = false;
-                        algo06_m1_cand = Algo06Candidate{};
-                        if (need_proj) {
-                            std::memset(ws.proj_cols, 0,
-                                        static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
-                            proj_active = true;
-                            size_t bt_idx = 0u;
-                            for (size_t boff = 0u; bt_idx <= t_idx;) {
-                                const size_t bslen = next_partition_slice(part, buffer_bytes, boff);
-                                if (is_dirty_bit(ws.dirty_tile_bits, bt_idx)) {
-                                    project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride,
-                                                                 boff, boff, bslen, ws.p0, ws.proj_cols, pool);
-                                }
-                                boff += bslen;
-                                ++bt_idx;
-                            }
-                        }
+                    } else if (verify_nw3_tile(model, kt, ws, nw3_m1_cand, ws.syn_buf, syn_stride,
+                                               off, slen, erased_p, s_P, e_max, pool)) {
+                        handled_fast = true;
+                    } else {
+                        // Later dirty tile disagreed with prior NW-3 support: backfill general path!
+                        nw3_m1_alive = false;
+                        nw3_m1_cand = Nw3Candidate{};
+                        backfill_projections(t_idx);
+                        handled_fast = true;
                     }
-                } else if (proj_active) {
+                }
+                if (!handled_fast && !proj_active && need_proj) {
+                    backfill_projections(t_idx);
+                } else if (!handled_fast && proj_active) {
                     project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, off, off, slen,
                                                  ws.p0, ws.proj_cols, pool);
                 }
@@ -10615,6 +12562,48 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         return CHEETAH_SUCCESS;
     }
 
+    // --- Mode 1 Fastpath 4: NW-3 Deterministic Narrow-Prefix `e <= 4` Commit ---
+    if (nw3_m1_alive && nw3_m1_cand.valid) {
+        uint32_t* cand_err = ws.support_slot1;
+        uint32_t  e_cnt = 0u;
+        SupportState sup{};
+        finalize_nw3_support(model, ws, nw3_m1_cand, erased_p, s_P, cand_err, e_cnt, sup);
+        if (locate_only) {
+            write_report_success(out_report, cand_err, e_cnt, s);
+            return CHEETAH_SUCCESS;
+        }
+        bool borrowed_unused = false;
+        if (!validate_writable_commit_disjoint(
+                K, R, buffer_bytes, original_data, recovery_data,
+                recovered_original, recovered_recovery, correct_all,
+                sup.u_data, sup.m_D, sup.u_par, sup.m_P,
+                meta, ws.ov2_arena, ws.ov2_arena_bytes, borrowed_unused)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (dirty_tile_count == part.num_exec_tiles) {
+            path_a_commit_tile(model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, 0u, buffer_bytes,
+                               original_data, recovery_data, recovered_original, recovered_recovery,
+                               correct_all, pool);
+        } else {
+            size_t t_idx = 0u;
+            for (size_t off = 0u; off < buffer_bytes;) {
+                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+                if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
+                    zero_erased_slice(recovered_original, recovered_recovery,
+                                      erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
+                } else {
+                    path_a_commit_tile(model, kt, ws, sup, ws.syn_buf, syn_stride, off, off, slen,
+                                       original_data, recovery_data, recovered_original, recovered_recovery,
+                                       correct_all, pool);
+                }
+                off += slen;
+                ++t_idx;
+            }
+        }
+        write_report_success(out_report, cand_err, e_cnt, s);
+        return CHEETAH_SUCCESS;
+    }
+
     // --- Mode 1 General Unified GRS Solver + 2-Phase Tiled Verify-Then-Commit ---
     uint32_t* cand_err = ws.support_slot1;
     uint32_t  e_cnt = 0u;
@@ -10704,20 +12693,29 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                 single_slab1_ready = false;
             }
             // Phase 2b: Infallible Direct-Emit Commit scan across ALL tiles
-            // (reusing Verify-Only slab1 directly in Path B / Path C when single-sub-tile!).
-            t_idx = 0u;
-            for (size_t off = 0u; off < buffer_bytes;) {
-                const size_t slen = next_partition_slice(part, buffer_bytes, off);
-                if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
-                    zero_erased_slice(recovered_original, recovered_recovery,
-                                      erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
-                } else {
-                    commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, off, off, slen,
-                                         original_data, recovery_data, recovered_original, recovered_recovery,
-                                         correct_all, pool, single_slab1_ready);
+            // (reusing Verify-Only slab1 directly in Path B / Path C when single-sub-tile,
+            // and coalescing full-dirty Mode-1 NW-6 commit into one L2-hot streaming pass!).
+            if (sup.use_path_bc && model.desc.is_highrate && sup.hr_nw6_active &&
+                dirty_tile_count == part.num_exec_tiles) {
+                commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, 0u,
+                                     buffer_bytes, original_data, recovery_data,
+                                     recovered_original, recovered_recovery,
+                                     correct_all, pool, single_slab1_ready);
+            } else {
+                t_idx = 0u;
+                for (size_t off = 0u; off < buffer_bytes;) {
+                    const size_t slen = next_partition_slice(part, buffer_bytes, off);
+                    if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
+                        zero_erased_slice(recovered_original, recovered_recovery,
+                                          erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
+                    } else {
+                        commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, off, off, slen,
+                                             original_data, recovery_data, recovered_original, recovered_recovery,
+                                             correct_all, pool, single_slab1_ready);
+                    }
+                    off += slen;
+                    ++t_idx;
                 }
-                off += slen;
-                ++t_idx;
             }
             write_report_success(out_report, cand_err, e_cnt, s);
             return CHEETAH_SUCCESS;

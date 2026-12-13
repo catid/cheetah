@@ -73,6 +73,161 @@ static inline constexpr LinTw32 make_lin_tw32(uint32_t w,
                     0u, 0u, 0u, 0u, 0u, 0u, 0u}};
 }
 
+// ============================================================================
+// NW-5 (EXP-3 / S2): Tower-Native 5-Const-Mul 7-Pt Toom-2.5 Helpers
+// Standard tower: alpha = 0x20 (gamma = sqrt(alpha) = 0xC5), beta = 0x2000.
+// ============================================================================
+// Evaluates the bivariate tower polynomial
+//   P_a(t) = a0 + a1*U(t) + t*(a2 + a3*U(t)),  where U(t) = 0x3A*(t^2 + t),
+// at the 7 tower-aligned points t in {0, 1, inf, 0xBC, 0xBD, 0xC5, 0xC4}
+// (equivalently U(t) in {0, 0, inf, 0x3A, 0x3A, 1, 1}) using ONLY 5 constant
+// GF(2^8) multiplications over 3 constants {0x3A, 0xBC, 0xC5}; inverse +
+// tower-reduction uses the exact 4x7 linear map (16 non-trivial const muls
+// plus identity p4 in c0).
+// Strictly internal-linkage static inline constexpr (ZERO COMDATs, ZERO .init_array).
+
+static inline constexpr uint8_t toom7_gf8_mul_c(uint8_t a, uint8_t b) noexcept {
+    uint8_t r = 0u;
+    for (int i = 0; i < 8; ++i) {
+        if ((b & 1u) != 0u) r ^= a;
+        const bool hi = (a & 0x80u) != 0u;
+        a = static_cast<uint8_t>(a << 1u);
+        if (hi) a ^= 0x1Bu;
+        b >>= 1u;
+    }
+    return r;
+}
+
+// Compile-time 1,280 B constant-multiply LUTs for the 5 fixed Toom-2.5 & tower-guard
+// multipliers {0x20, 0x6C, 0x3A, 0xBC, 0xC5} (pure .rodata, ZERO .init_array / COMDAT!).
+struct Toom7ConstLuts {
+    uint8_t m20[256];
+    uint8_t m6c[256];
+    uint8_t m3a[256];
+    uint8_t mbc[256];
+    uint8_t mc5[256];
+};
+
+static consteval Toom7ConstLuts make_toom7_const_luts() noexcept {
+    Toom7ConstLuts t{};
+    for (uint32_t x = 0u; x < 256u; ++x) {
+        const uint8_t b = static_cast<uint8_t>(x);
+        t.m20[x] = toom7_gf8_mul_c(0x20u, b);
+        t.m6c[x] = toom7_gf8_mul_c(0x6Cu, b);
+        t.m3a[x] = toom7_gf8_mul_c(0x3Au, b);
+        t.mbc[x] = toom7_gf8_mul_c(0xBCu, b);
+        t.mc5[x] = toom7_gf8_mul_c(0xC5u, b);
+    }
+    return t;
+}
+
+static constexpr Toom7ConstLuts kToom7Luts = make_toom7_const_luts();
+
+static inline constexpr void toom7_eval_u32_bytes(
+    uint8_t a0, uint8_t a1, uint8_t a2, uint8_t a3, uint8_t out7[7]) noexcept {
+    const uint8_t m1  = kToom7Luts.m3a[a1];
+    const uint8_t m3  = kToom7Luts.m3a[a3];
+    const uint8_t bz  = static_cast<uint8_t>(a2 ^ m3);
+    const uint8_t mz  = kToom7Luts.mbc[bz];
+    const uint8_t s123 = static_cast<uint8_t>(m1 ^ a2 ^ a3);
+    const uint8_t mg1 = kToom7Luts.mc5[s123];
+    const uint8_t mg2 = kToom7Luts.mc5[m3];
+    const uint8_t e3  = static_cast<uint8_t>(a0 ^ m1 ^ mz);
+    const uint8_t e5  = static_cast<uint8_t>(a0 ^ a1 ^ a3 ^ mg1);
+    out7[0] = a0;
+    out7[1] = static_cast<uint8_t>(a0 ^ a2);
+    out7[2] = a3;
+    out7[3] = e3;
+    out7[4] = static_cast<uint8_t>(e3 ^ bz);
+    out7[5] = e5;
+    out7[6] = static_cast<uint8_t>(e5 ^ a2 ^ a3 ^ mg2);
+}
+
+// Recover exact raw bytes (w0,w1,w2,w3) from a Tower32Twiddle AND verify that its
+// active 9-byte GF(2^8)-linear operator matches Cheetah's default GF(2^32) tower
+// (alpha = 0x20, beta = 0x2000) multiplication map for that weight.
+// Returns false whenever the operator differs from the default-tower map, enabling
+// bit-exact per-(r_block, c_chunk) fallback to the general Tower32Twiddle path.
+static inline constexpr bool toom7_decode_default_tw32(
+    const Tower32Twiddle& tw,
+    uint8_t& w0, uint8_t& w1, uint8_t& w2, uint8_t& w3) noexcept {
+    switch (tw.kind) {
+        case Twiddle32Kind::Zero:
+            w0 = 0u; w1 = 0u; w2 = 0u; w3 = 0u;
+            return true;
+        case Twiddle32Kind::One:
+            w0 = 1u; w1 = 0u; w2 = 0u; w3 = 0u;
+            return true;
+        case Twiddle32Kind::GF256:
+            w0 = tw.m0.k0; w1 = 0u; w2 = 0u; w3 = 0u;
+            return true;
+        case Twiddle32Kind::GF65536:
+            w0 = tw.m0.k0;
+            w1 = static_cast<uint8_t>(tw.m0.k0 ^ tw.m0.k2);
+            w2 = 0u; w3 = 0u;
+            return tw.m0.k1 == kToom7Luts.m20[w1];
+        case Twiddle32Kind::ImaginaryV: {
+            w0 = 0u; w1 = 0u;
+            w2 = tw.m2.k0;
+            w3 = static_cast<uint8_t>(tw.m2.k0 ^ tw.m2.k2);
+            const uint8_t w23 = static_cast<uint8_t>(w2 ^ w3);
+            const uint8_t a_w23 = kToom7Luts.m20[w23];
+            const uint8_t a2_w3 = kToom7Luts.m6c[w3];
+            return tw.m2.k1 == kToom7Luts.m20[w3] &&
+                   tw.m1.k0 == a2_w3 &&
+                   tw.m1.k1 == kToom7Luts.m6c[w23] &&
+                   tw.m1.k2 == static_cast<uint8_t>(a2_w3 ^ a_w23);
+        }
+        case Twiddle32Kind::DiagonalV: {
+            w0 = tw.m0.k0;
+            w1 = static_cast<uint8_t>(tw.m0.k0 ^ tw.m0.k2);
+            w2 = w0; w3 = w1;
+            const uint8_t w23 = static_cast<uint8_t>(w2 ^ w3);
+            const uint8_t a_w23 = kToom7Luts.m20[w23];
+            const uint8_t a2_w3 = kToom7Luts.m6c[w3];
+            return tw.m0.k1 == kToom7Luts.m20[w1] &&
+                   tw.m1.k0 == a2_w3 &&
+                   tw.m1.k1 == kToom7Luts.m6c[w23] &&
+                   tw.m1.k2 == static_cast<uint8_t>(a2_w3 ^ a_w23);
+        }
+        case Twiddle32Kind::General32: {
+            w0 = tw.m0.k0;
+            w1 = static_cast<uint8_t>(tw.m0.k0 ^ tw.m0.k2);
+            w2 = static_cast<uint8_t>(tw.m0.k0 ^ tw.m2.k0);
+            const uint8_t w13 = static_cast<uint8_t>(tw.m2.k0 ^ tw.m2.k2);
+            w3 = static_cast<uint8_t>(w1 ^ w13);
+            const uint8_t w23 = static_cast<uint8_t>(w2 ^ w3);
+            const uint8_t a_w23 = kToom7Luts.m20[w23];
+            const uint8_t a2_w3 = kToom7Luts.m6c[w3];
+            return tw.m0.k1 == kToom7Luts.m20[w1] &&
+                   tw.m2.k1 == kToom7Luts.m20[w13] &&
+                   tw.m1.k0 == a2_w3 &&
+                   tw.m1.k1 == kToom7Luts.m6c[w23] &&
+                   tw.m1.k2 == static_cast<uint8_t>(a2_w3 ^ a_w23);
+        }
+        default:
+            return false;
+    }
+}
+
+static inline constexpr bool toom7_decode_default_lin_tw32(
+    const LinTw32& tw,
+    uint8_t& w0, uint8_t& w1, uint8_t& w2, uint8_t& w3) noexcept {
+    w0 = tw.k[0];
+    w1 = static_cast<uint8_t>(tw.k[0] ^ tw.k[2]);
+    w2 = static_cast<uint8_t>(tw.k[0] ^ tw.k[6]);
+    const uint8_t w13 = static_cast<uint8_t>(tw.k[6] ^ tw.k[8]);
+    w3 = static_cast<uint8_t>(w1 ^ w13);
+    const uint8_t w23 = static_cast<uint8_t>(w2 ^ w3);
+    const uint8_t a_w23 = kToom7Luts.m20[w23];
+    const uint8_t a2_w3 = kToom7Luts.m6c[w3];
+    return tw.k[1] == kToom7Luts.m20[w1] &&
+           tw.k[7] == kToom7Luts.m20[w13] &&
+           tw.k[3] == a2_w3 &&
+           tw.k[4] == kToom7Luts.m6c[w23] &&
+           tw.k[5] == static_cast<uint8_t>(a2_w3 ^ a_w23);
+}
+
 // Optional SIMD locator & utility ops (nullptr on portable backends -> 100% bit-exact scalar fallback).
 struct R2B32LocatorOps {
     // Pack/unpack n uint32_t words (n % 32 == 0) <-> n/32 128B planar packets (aliasing dst==src SAFE).
@@ -276,6 +431,19 @@ struct R2B32LocatorOps {
                                 const LinTw32& tw01,
                                 const LinTw32& tw23,
                                 bool forward) noexcept = nullptr;
+
+    // Optional multi-output LinTw32 7-point Toom-2.5 (sqrt(alpha)=0xC5, 5-const-mul) MAC
+    // (NW-5 / EXP-3 / S2). Computes dsts[r][0..len) ^= sum_{j<count} tws[r][j] * srcs[j][0..len)
+    // for arbitrary k_out >= 1 (optimal at k_out >= 8, len >= 4096 on AVX512_GFNI).
+    // Preconditions: len % 64 == 0; dsts[0..k_out) mutually disjoint and disjoint from srcs[0..count).
+    // Handles 128B [32B x 4] planar packets + optional 64B [16B x 4] quarter-lane tail,
+    // and falls back cleanly if any twiddle's linear operator differs from the default tower.
+    void (*bary32_accum_many_lin)(uint32_t k_out,
+                                  uint8_t* const* __restrict dsts,
+                                  const uint8_t* const* __restrict srcs,
+                                  const LinTw32* const* __restrict tws,
+                                  uint32_t count, size_t len,
+                                  bool first_batch, bool nt_store) noexcept = nullptr;
 };
 
 struct R2B32KernelTable {
@@ -426,6 +594,20 @@ struct R2B32KernelTable {
                                    const TowerTwiddle* __restrict tw3,
                                    uint32_t count, size_t len,
                                    bool first_batch, bool nt_store) noexcept = nullptr;
+
+    // Optional multi-output Tower32Twiddle 7-point Toom-2.5 (sqrt(alpha)=0xC5, 5-const-mul) MAC
+    // (NW-5 / EXP-3 / S2). Computes dsts[r][off..off+len) ^= sum_{j<count} tws[r][j] * srcs[j][off..off+len)
+    // for arbitrary k_out >= 1 (optimal at k_out >= 8 on AVX512_GFNI, k_out >= 4 on AVX512, k_out >= 3 on AVX2).
+    // Preconditions: len % 64 == 0, off <= SIZE_MAX - len; dsts[0..k_out) mutually disjoint and
+    // disjoint from srcs[0..count) over [off, off + len).
+    // Handles full 128B [32B x 4] planar packets + optional 64B [16B x 4] quarter-lane tail,
+    // and automatically falls back cleanly if any twiddle uses a non-default (alpha, beta) tower.
+    void (*bary32_accum_many)(uint32_t k_out,
+                              uint8_t* const* __restrict dsts,
+                              const uint8_t* const* __restrict srcs,
+                              const Tower32Twiddle* const* __restrict tws,
+                              uint32_t count, size_t off, size_t len,
+                              bool first_batch, bool nt_store) noexcept = nullptr;
 };
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

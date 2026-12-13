@@ -2506,6 +2506,560 @@ void test_t52_xfer11_and_tsan_concurrency(CheetahCpuIsa isa) {
             });
         }
         for (auto& th : threads) th.join();
+
+        // Concurrent NW-6 (Transposed Spectral `U^T`) shared-codec stress across GF16 & GF32!
+        auto shared_nw6_16 = make_codec_for_family(ShardECFamily::PhiLCH16, 1000u, 100u, true, isa);
+        auto shared_nw6_32 = std::make_unique<Regime2BTowerLCH32>(
+            make_regime2b32_config(512u, 460u), best_r2b32_kernels(isa), false, 512u);
+        CHECK(shared_nw6_32->describe_shard_ec().is_highrate &&
+              shared_nw6_32->describe_shard_ec().has_spillover);
+        threads.clear();
+        for (uint32_t t = 0u; t < num_callers; ++t) {
+            threads.emplace_back([&, t]() {
+                PinnedThreadPool local_pool(std::min<uint32_t>(4u, hw));
+                PinnedThreadPool* p = (t & 1u) ? &local_pool : nullptr;
+                // PhiLCH16 1000+100: e=34 data + 6 parities (incl. prefix holes -> c > 2)
+                std::vector<CorruptionSpec> c16_nw6;
+                for (uint32_t k = 0u; k < 34u; ++k) {
+                    c16_nw6.push_back({(t * 13u + k * 29u) % 1000u, 0u, 0u, 1400u + t * 64u + k});
+                }
+                for (uint32_t k = 0u; k < 6u; ++k) {
+                    c16_nw6.push_back({1000u + k * 3u + (t % 2u), 0u, 0u, 1500u + t * 16u + k});
+                }
+                run_correct_case(shared_nw6_16.get(), isa, 4096u, {}, c16_nw6,
+                                 (t & 1u) ? CHEETAH_CORRECT_ALL : CHEETAH_CORRECT_DATA_ONLY,
+                                 true, CHEETAH_SUCCESS, 50u, p, 0x9500u + t);
+
+                // PhiLCH32 460+52 (Spillover + 64B quarter-lane tail S=320): e=22 incl. spillover
+                std::vector<CorruptionSpec> c32_nw6;
+                for (uint32_t k = 0u; k < 18u; ++k) {
+                    c32_nw6.push_back({(t * 7u + k * 23u) % 448u, 0u, 0u, 1600u + t * 64u + k});
+                }
+                c32_nw6.push_back({450u + t, 0u, 0u, 1700u + t});
+                c32_nw6.push_back({460u + t, 0u, 0u, 1710u + t});
+                run_correct_case(shared_nw6_32.get(), isa, 320u, {}, c32_nw6,
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 26u, p, 0x9600u + t);
+            });
+        }
+        for (auto& th : threads) th.join();
+    }
+}
+
+// ============================================================================
+// Group 6 (NW-3 / R2-3B-MultiRow): Narrow-Prefix e = 2..4 Adversarial Suite
+// ============================================================================
+void test_nw3_multirow_adversarial(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    std::printf("[NW-3] Testing narrow-prefix MultiRow e=2..4 adversarial suite...\n");
+
+    struct ShapeCfg {
+        ShardECFamily fam;
+        uint32_t K;
+        uint32_t R;
+        size_t S;
+        bool planar;
+    };
+    const ShapeCfg shapes[] = {
+        {ShardECFamily::DirectGF8,     16u,  12u, 1024u, false},
+        {ShardECFamily::DirectGF16,    300u, 40u, 1024u, true},
+        {ShardECFamily::DirectGF16,    300u, 40u, 1024u, false},
+        {ShardECFamily::Regime1GF8LCH, 192u, 64u, 4096u, false},  // HR No-Spill
+        {ShardECFamily::Regime1GF8LCH, 200u, 56u, 4096u, false},  // HR Spillover
+        {ShardECFamily::PhiLCH16,      300u, 40u, 4096u, true},   // HR No-Spill
+        {ShardECFamily::PhiLCH16,      970u, 54u, 1024u, true},   // HR Spillover
+        {ShardECFamily::PhiLCH16,      64u, 200u, 1024u, true},   // LR Spillover
+        {ShardECFamily::PhiLCH32,      300u, 40u, 4096u, true},   // HR No-Spill
+        {ShardECFamily::PhiLCH32,      460u, 52u,  320u, true},   // HR Spillover + 64B tail!
+        {ShardECFamily::PhiLCH32,      40u, 100u,  192u, true},   // LR + 64B tail!
+    };
+
+    for (size_t si = 0u; si < sizeof(shapes) / sizeof(shapes[0]); ++si) {
+        const auto& sh = shapes[si];
+        auto codec = make_codec_for_family(sh.fam, sh.K, sh.R, sh.planar, isa);
+        const uint32_t K = sh.K, R = sh.R;
+        const size_t S = sh.S;
+        const uint64_t base_seed = 0x3B0000u + si * 0x1000u;
+
+        // 1. Rank-1 proportional errors (all e=2,3,4 slots XORed with IDENTICAL bytes -> rank 1!)
+        for (uint32_t e = 2u; e <= 4u; ++e) {
+            std::vector<CorruptionSpec> corrs;
+            const uint32_t cand_slots[4] = {0u, K / 3u, K - 1u, K + R - 1u};
+            for (uint32_t i = 0u; i < e; ++i) {
+                corrs.push_back({cand_slots[i], 0u, 0u, 0x7777u + si * 10u + e});  // identical seed!
+            }
+            run_correct_case(codec.get(), isa, S, {}, corrs,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, base_seed + e);
+        }
+
+        // 2. Rank-2 deficient e=3,4 (slot 2 == slot 0 ^ slot 1 across every lane!)
+        {
+            const uint32_t s0 = 1u, s1 = K / 2u, s2 = K - 1u, s3 = K + R - 1u;
+            // Construct rank-2 by XORing slot s2 with BOTH s0's pattern and s1's pattern.
+            auto run_rank2 = [&](bool include_fourth) {
+                cheetah::AlignedBuffer orig_truth(static_cast<size_t>(K) * S);
+                cheetah::AlignedBuffer par_truth(static_cast<size_t>(R) * S);
+                fill_random_bytes(orig_truth.data(), static_cast<size_t>(K) * S, base_seed + 100u + include_fourth);
+                std::vector<const uint8_t*> ed(K);
+                std::vector<uint8_t*> ep(R);
+                for (uint32_t j = 0u; j < K; ++j) ed[j] = orig_truth.data() + static_cast<size_t>(j) * S;
+                for (uint32_t r = 0u; r < R; ++r) ep[r] = par_truth.data() + static_cast<size_t>(r) * S;
+                CodecWorkspace ews = make_workspace(*codec, S, false, false);
+                CHECK(codec->encode(ed.data(), ep.data(), S, ews, pool) == CodecStatus::Ok);
+
+                cheetah::AlignedBuffer orig_w(static_cast<size_t>(K) * S);
+                cheetah::AlignedBuffer par_w(static_cast<size_t>(R) * S);
+                std::memcpy(orig_w.data(), orig_truth.data(), static_cast<size_t>(K) * S);
+                std::memcpy(par_w.data(), par_truth.data(), static_cast<size_t>(R) * S);
+                xor_pattern_bytes(orig_w.data() + static_cast<size_t>(s0) * S, 0u, S, 0xA101u + si);
+                xor_pattern_bytes(orig_w.data() + static_cast<size_t>(s1) * S, 0u, S, 0xA202u + si);
+                xor_pattern_bytes(orig_w.data() + static_cast<size_t>(s2) * S, 0u, S, 0xA101u + si);
+                xor_pattern_bytes(orig_w.data() + static_cast<size_t>(s2) * S, 0u, S, 0xA202u + si);
+                if (include_fourth) {
+                    xor_pattern_bytes(par_w.data() + static_cast<size_t>(s3 - K) * S, 0u, S, 0xA101u + si);
+                }
+                std::vector<void*> op(K), pp(R);
+                for (uint32_t j = 0u; j < K; ++j) op[j] = orig_w.data() + static_cast<size_t>(j) * S;
+                for (uint32_t r = 0u; r < R; ++r) pp[r] = par_w.data() + static_cast<size_t>(r) * S;
+                size_t ws_req = 0u;
+                CHECK(layout_correct_workspace(codec.get(), K, R, S, ws_req));
+                cheetah::AlignedBuffer ws_buf(ws_req);
+                std::vector<uint32_t> locs(8u, 0xDEADBEEFu);
+                CheetahErrorReport rep{};
+                rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+                rep.max_locations = 8u;
+                rep.error_indices = locs.data();
+                CHECK(execute_plan_correct(codec.get(), K, R, CHEETAH_ENGINE_AUTO, isa, S,
+                                           op.data(), pp.data(), nullptr, nullptr,
+                                           CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool) == CHEETAH_SUCCESS);
+                CHECK(rep.num_errors == (include_fourth ? 4u : 3u));
+                CHECK(std::memcmp(orig_w.data(), orig_truth.data(), static_cast<size_t>(K) * S) == 0);
+                CHECK(std::memcmp(par_w.data(), par_truth.data(), static_cast<size_t>(R) * S) == 0);
+            };
+            run_rank2(false);
+            run_rank2(true);
+        }
+
+        // 3. Disjoint-lane errors (e = 2, 3, 4 on completely non-overlapping byte slices incl. final 64B tail!)
+        if (S >= 192u) {
+            const size_t seg = (S >= 320u) ? size_t{64u} : size_t{32u};
+            run_correct_case(codec.get(), isa, S, {},
+                             {{0u, 0u, seg, 0xD101u + si},
+                              {K - 1u, S - 64u, 64u, 0xD102u + si}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, base_seed + 200u);
+            run_correct_case(codec.get(), isa, S, {},
+                             {{0u, 0u, seg, 0xD201u + si},
+                              {K / 2u, 64u, seg, 0xD202u + si},
+                              {K + R - 1u, S - 64u, 64u, 0xD203u + si}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, base_seed + 201u);
+            if (S >= 320u) {
+                run_correct_case(codec.get(), isa, S, {},
+                                 {{0u, 0u, 64u, 0xD301u + si},
+                                  {1u, 64u, 64u, 0xD302u + si},
+                                  {K - 1u, 128u, 64u, 0xD303u + si},
+                                  {K + R - 1u, S - 64u, 64u, 0xD304u + si}},
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, base_seed + 202u);
+            }
+        }
+
+        // 4. Corrupted parities OUTSIDE narrow prefix `B` (`r >= 8`):
+        //    (a) pure outside-prefix parity errors (u = 0 data errors)
+        //    (b) mixed data + prefix parity (r = 0) + outside-prefix parities
+        if (R >= 12u) {
+            run_correct_case(codec.get(), isa, S, {},
+                             {{K + 9u, 0u, 0u, 0xE101u + si},
+                              {K + R - 1u, 0u, 0u, 0xE102u + si}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, base_seed + 300u);
+            run_correct_case(codec.get(), isa, S, {},
+                             {{0u, 0u, 0u, 0xE201u + si},
+                              {K, 0u, 0u, 0xE202u + si},
+                              {K + 9u, 0u, 0u, 0xE203u + si},
+                              {K + R - 1u, 0u, 0u, 0xE204u + si}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, base_seed + 301u);
+            // DATA_ONLY mode with mixed data + outside-prefix parity
+            run_correct_case(codec.get(), isa, S, {},
+                             {{0u, 0u, 0u, 0xE301u + si},
+                              {K / 2u, 0u, 0u, 0xE302u + si},
+                              {K + R - 1u, 0u, 0u, 0xE303u + si}},
+                             CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 8u, pool, base_seed + 302u);
+        }
+
+        // 5. Mixed data + parity erasures (incl. erased prefix parities r=0,1!) + e=2..4 errors
+        if (R >= 12u) {
+            run_correct_case(codec.get(), isa, S,
+                             {2u, K, K + 1u},
+                             {{0u, 0u, 0u, 0xF101u + si},
+                              {K - 1u, 0u, 0u, 0xF102u + si},
+                              {K + R - 1u, 0u, 0u, 0xF103u + si}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, base_seed + 400u);
+        }
+    }
+
+    // 6. Outside-prefix parity burst > 8 (exceeds NW-3 outside-prefix cap -> clean Tier-3 fallback!)
+    {
+        auto c192 = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 192u, 64u, false, isa);
+        std::vector<CorruptionSpec> c_par12;
+        c_par12.push_back({5u, 0u, 0u, 0x8801u});
+        c_par12.push_back({100u, 0u, 0u, 0x8802u});
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            c_par12.push_back({192u + 16u + k * 3u, 0u, 0u, 0x8810u + k});
+        }
+        run_correct_case(c192.get(), isa, 4096u, {}, c_par12,
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 20u, pool, 0x3B9001u);
+    }
+
+    // 7. GF32 S = 64B (pure 64B quarter-lane tail, 0 full 128B packets!) + capped-parent PhiLCH32 Spillover
+    {
+        auto c32 = make_codec_for_family(ShardECFamily::PhiLCH32, 300u, 40u, true, isa);
+        run_correct_case(c32.get(), isa, 64u, {1u, 300u},
+                         {{0u, 0u, 64u, 0x6401u}, {150u, 0u, 64u, 0x6401u}, {339u, 0u, 64u, 0x6403u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x3B6400u);
+
+        auto c32_sp = std::make_unique<Regime2BTowerLCH32>(
+            make_regime2b32_config(512u, 460u), best_r2b32_kernels(isa), false, 512u);
+        CHECK(c32_sp->describe_shard_ec().is_highrate && c32_sp->describe_shard_ec().has_spillover);
+        run_correct_case(c32_sp.get(), isa, 320u, {460u},
+                         {{0u, 0u, 64u, 0x6411u}, {448u, 64u, 64u, 0x6411u},
+                          {459u, 128u, 64u, 0x6413u}, {511u, 256u, 64u, 0x6414u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x3B6410u);
+    }
+
+    // 8. Split-tile Mode-1 (S = 192 KiB = 3 tiles) & Mode-2 (S = 2 MiB = 2 tiles):
+    //    - Tile 0 passes NW-3 (e=2), Tile 1 adds 3rd data error -> backfill/handoff!
+    //    - Tile 0 passes NW-3 (e=2 data), Tile 1 adds outside-prefix parity r=50!
+    //    - Tile 0 clean, Tile 1 has e=3 rank-1!
+    {
+        auto c192 = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 192u, 64u, false, isa);
+        const size_t s_m1 = 196608u;
+        run_correct_case(c192.get(), isa, s_m1, {},
+                         {{3u, 0u, 65536u, 0x5101u},
+                          {90u, 0u, 131072u, 0x5102u},
+                          {180u, 65536u, 65536u, 0x5103u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x3B5100u);
+        run_correct_case(c192.get(), isa, s_m1, {},
+                         {{10u, 0u, 65536u, 0x5201u},
+                          {120u, 0u, 65536u, 0x5202u},
+                          {192u + 50u, 65536u, 65536u, 0x5203u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x3B5200u);
+        run_correct_case(c192.get(), isa, s_m1, {},
+                         {{0u, 65536u, 65536u, 0x5301u},
+                          {77u, 65536u, 65536u, 0x5301u},
+                          {192u + 40u, 65536u, 65536u, 0x5301u}},
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x3B5300u);
+
+        if constexpr (sizeof(size_t) >= 8u) {
+            const size_t tile2 = 1024u * 1024u;
+            run_correct_case(c192.get(), isa, 2u * tile2, {5u, 192u},
+                             {{2u, 0u, 128u, 0x5401u},
+                              {88u, 0u, 128u, 0x5402u},
+                              {170u, tile2 + 64u, 128u, 0x5403u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x3B5400u);
+            run_correct_case(c192.get(), isa, 2u * tile2, {},
+                             {{4u, 0u, 128u, 0x5501u},
+                              {64u, 0u, 128u, 0x5502u},
+                              {192u + 55u, tile2, 128u, 0x5503u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0x3B5500u);
+        }
+    }
+
+    // 9. Beyond-radius uncorrectable rejection + zero-mutation atomicity + ambiguity witness
+    {
+        // R = 8 (e_max = 4): inject e = 5 (2e > R) AND e = 3, s = 3 (2e + s = 9 > 8) -> ZERO mutation!
+        auto c16_8 = make_codec_for_family(ShardECFamily::DirectGF8, 16u, 8u, false, isa);
+        run_correct_case(c16_8.get(), isa, 1024u, {},
+                         {{0u, 0u, 0u, 0xB01u}, {3u, 0u, 0u, 0xB02u}, {7u, 0u, 0u, 0xB03u},
+                          {11u, 0u, 0u, 0xB04u}, {15u, 0u, 0u, 0xB05u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 8u, pool, 0x3BB001u);
+        run_correct_case(c16_8.get(), isa, 1024u, {1u, 16u, 17u},
+                         {{0u, 0u, 0u, 0xB11u}, {5u, 0u, 0u, 0xB12u}, {10u, 0u, 0u, 0xB13u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 8u, pool, 0x3BB002u);
+
+        // R = 9 (odd, e_max = 4): inject e = 5 -> ZERO mutation!
+        auto c16_9 = make_codec_for_family(ShardECFamily::DirectGF8, 16u, 9u, false, isa);
+        run_correct_case(c16_9.get(), isa, 1024u, {},
+                         {{0u, 0u, 0u, 0xB21u}, {2u, 0u, 0u, 0xB22u}, {6u, 0u, 0u, 0xB23u},
+                          {12u, 0u, 0u, 0xB24u}, {24u, 0u, 0u, 0xB25u}},
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 8u, pool, 0x3BB003u);
+
+        // R = 16 (e_max = 8): inject e = 9 -> ZERO mutation on PhiLCH16!
+        auto c16_lch = make_codec_for_family(ShardECFamily::PhiLCH16, 200u, 16u, true, isa);
+        std::vector<CorruptionSpec> c9;
+        for (uint32_t k = 0u; k < 9u; ++k) c9.push_back({k * 20u, 0u, 0u, 0xB30u + k});
+        run_correct_case(c16_lch.get(), isa, 1024u, {}, c9,
+                         CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 12u, pool, 0x3BB004u);
+
+        // Documented beyond-radius ambiguity witness (R = 8 = 2h, h = 4):
+        // A weight-(R+1)=9 codeword delta differs on {data 0, par 0..7}. Flipping h+1=5 of those
+        // 9 slots yields distance 5 from truth and distance 4 <= h from the alternate codeword!
+        // Bounded-distance decoding MUST deterministically converge to that exact distance-4 codeword.
+        const size_t S = 256u;
+        cheetah::AlignedBuffer d_alt(16u * S), p_alt(8u * S);
+        std::memset(d_alt.data(), 0, 16u * S);
+        xor_pattern_bytes(d_alt.data(), 0u, S, 0xA4B1u);  // nonzero only on data slot 0
+        std::vector<const uint8_t*> ed(16u);
+        std::vector<uint8_t*> ep(8u);
+        for (uint32_t j = 0u; j < 16u; ++j) ed[j] = d_alt.data() + static_cast<size_t>(j) * S;
+        for (uint32_t r = 0u; r < 8u; ++r) ep[r] = p_alt.data() + static_cast<size_t>(r) * S;
+        CodecWorkspace ews = make_workspace(*c16_8, S, false, false);
+        CHECK(c16_8->encode(ed.data(), ep.data(), S, ews, nullptr) == CodecStatus::Ok);
+
+        // Start from all-zero codeword and inject 5 positions of the weight-9 codeword: {data 0, par 0..3}.
+        // Distance to all-zero is 5 (>4); distance to (d_alt, p_alt) is 4 ({par 4..7})!
+        cheetah::AlignedBuffer dw(16u * S), pw(8u * S);
+        std::memset(dw.data(), 0, 16u * S);
+        std::memset(pw.data(), 0, 8u * S);
+        std::memcpy(dw.data(), d_alt.data(), S);
+        std::memcpy(pw.data(), p_alt.data(), 4u * S);
+        std::vector<void*> op(16u), pp(8u);
+        for (uint32_t j = 0u; j < 16u; ++j) op[j] = dw.data() + static_cast<size_t>(j) * S;
+        for (uint32_t r = 0u; r < 8u; ++r) pp[r] = pw.data() + static_cast<size_t>(r) * S;
+        size_t ws_req = 0u;
+        CHECK(layout_correct_workspace(c16_8.get(), 16u, 8u, S, ws_req));
+        cheetah::AlignedBuffer ws_buf(ws_req);
+        std::vector<uint32_t> locs(8u, 0xDEADBEEFu);
+        CheetahErrorReport rep{};
+        rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+        rep.max_locations = 8u;
+        rep.error_indices = locs.data();
+        CHECK(execute_plan_correct(c16_8.get(), 16u, 8u, CHEETAH_ENGINE_AUTO, isa, S,
+                                   op.data(), pp.data(), nullptr, nullptr,
+                                   CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool) == CHEETAH_SUCCESS);
+        CHECK(rep.num_errors == 4u);
+        CHECK(locs[0] == 20u && locs[1] == 21u && locs[2] == 22u && locs[3] == 23u);
+        CHECK(std::memcmp(dw.data(), d_alt.data(), 16u * S) == 0);
+        CHECK(std::memcmp(pw.data(), p_alt.data(), 8u * S) == 0);
+    }
+
+    // 10. 1T == 4T == 8T bit-exact determinism for NW-3 (mixed data + outside-prefix parities + erasures)
+    {
+        const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+        PinnedThreadPool p4(std::min<uint32_t>(4u, hw));
+        PinnedThreadPool p8(std::min<uint32_t>(8u, hw));
+        auto c32 = make_codec_for_family(ShardECFamily::PhiLCH32, 300u, 40u, true, isa);
+        for (PinnedThreadPool* p : {static_cast<PinnedThreadPool*>(nullptr), &p4, &p8}) {
+            run_correct_case(c32.get(), isa, 65536u, {2u, 300u},
+                             {{0u, 0u, 0u, 0x7701u},
+                              {123u, 0u, 0u, 0x7701u},  // rank-1 pair!
+                              {299u, 65472u, 64u, 0x7702u},
+                              {339u, 0u, 0u, 0x7703u}},
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, p, 0x3B7700u);
+        }
+    }
+}
+
+// ============================================================================
+// Group 7 (NW-6 / R2-3B.6 / 3C.3-4): Transposed Spectral `U^T` Adversarial Suite
+// ============================================================================
+void test_nw6_transposed_forney_adversarial(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    std::printf("[NW-6] Testing transposed spectral U^T Forney adversarial suite...\n");
+
+    auto pick_spread_data = [](uint32_t K, uint32_t count, uint32_t salt) -> std::vector<uint32_t> {
+        std::vector<uint32_t> out;
+        out.reserve(count);
+        std::vector<uint8_t> used(K, 0u);
+        const uint32_t step = std::max<uint32_t>(1u, K / std::max<uint32_t>(1u, count));
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint32_t idx = (salt + i * step + (i % 7u)) % K;
+            while (used[idx]) idx = (idx + 1u) % K;
+            used[idx] = 1u;
+            out.push_back(idx);
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+
+    // 1. Regime1GF8LCH: HighRate No-Spill (192+64) & HighRate Spillover (200+56, 8 spillover data in [56..63]!)
+    {
+        auto c_nospill = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 192u, 64u, false, isa);
+        CHECK(c_nospill->describe_shard_ec().is_highrate && !c_nospill->describe_shard_ec().has_spillover);
+        for (uint32_t m_D : {17u, 24u, 31u, 32u}) {
+            auto ds = pick_spread_data(192u, m_D, 11u + m_D);
+            std::vector<CorruptionSpec> corrs;
+            for (uint32_t idx : ds) corrs.push_back({idx, 0u, 0u, 0x6001u + idx});
+            run_correct_case(c_nospill.get(), isa, 4096u, {}, corrs,
+                             CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 40u, pool, 0x6100u + m_D);
+            run_correct_case(c_nospill.get(), isa, 4096u, {}, corrs,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 40u, pool, 0x6150u + m_D);
+        }
+
+        // Spillover GF8 LCH (200+56): corrupt BOTH bulk data [0..191] AND spillover data [192..199] + prefix parities!
+        auto c_spill = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 200u, 56u, false, isa);
+        CHECK(c_spill->describe_shard_ec().is_highrate && c_spill->describe_shard_ec().has_spillover);
+        {
+            std::vector<CorruptionSpec> corrs;
+            auto ds = pick_spread_data(192u, 17u, 5u);
+            for (uint32_t idx : ds) corrs.push_back({idx, 0u, 0u, 0x6201u + idx});
+            // Spillover data shards living in Block 0 [56..63]!
+            corrs.push_back({192u, 0u, 0u, 0x6280u});
+            corrs.push_back({195u, 0u, 0u, 0x6281u});
+            corrs.push_back({199u, 0u, 0u, 0x6282u});
+            // Prefix parities punched out (m_P = 6 -> irregular B0, q_obs = 32, c > 2!)
+            for (uint32_t p = 0u; p < 6u; ++p) corrs.push_back({200u + p * 2u, 0u, 0u, 0x6290u + p});
+            run_correct_case(c_spill.get(), isa, 4096u, {}, corrs,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 32u, pool, 0x6200u);
+            run_correct_case(c_spill.get(), isa, 4096u, {}, corrs,
+                             CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 32u, pool, 0x6201u);
+        }
+    }
+
+    // 2. PhiLCH16:
+    //    (a) 1000+100 HR No-Spill: powers of 2, off-by-1 (`17, 31, 32, 33, 50`), irregular `c > 2` (m_D=20, m_P=28!),
+    //        erased prefix parities (`s_P = 18`, `m_D = 18` -> `B0` shifted past 18 -> `q_obs = 64, c = 4`!),
+    //        single-block burst fallback (`e = 32` all inside blk 1 -> legacy Path B!).
+    //    (b) 970+54 HR Spillover (10 spillover data shards [960..969] in Block 0 [54..63]!).
+    //    (c) 4000+1000 HR No-Spill (`e = 64, 127, 128, 129, 256, 500` -> deep NW-6 tree up to `q_obs = 512`!).
+    {
+        auto c1000 = make_codec_for_family(ShardECFamily::PhiLCH16, 1000u, 100u, true, isa);
+        for (uint32_t m_D : {17u, 31u, 32u, 33u, 50u}) {
+            auto ds = pick_spread_data(1000u, m_D, 17u + m_D);
+            std::vector<CorruptionSpec> corrs;
+            for (uint32_t idx : ds) corrs.push_back({idx, 0u, 0u, 0x6300u + idx});
+            run_correct_case(c1000.get(), isa, 4096u, {}, corrs,
+                             CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 64u, pool, 0x6300u + m_D);
+        }
+
+        // Irregular B0 forcing c > 2: m_D = 17, m_P = 32 prefix parities corrupted -> r_last = 48, q_obs = 64, f_l=8, f_r=16 (c=8, c=4)!
+        {
+            auto ds = pick_spread_data(1000u, 17u, 3u);
+            std::vector<CorruptionSpec> corrs;
+            for (uint32_t idx : ds) corrs.push_back({idx, 0u, 0u, 0x6350u + idx});
+            for (uint32_t p = 0u; p < 32u; ++p) corrs.push_back({1000u + p, 0u, 0u, 0x63A0u + p});
+            run_correct_case(c1000.get(), isa, 4096u, {}, corrs,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 60u, pool, 0x6350u);
+            run_correct_case(c1000.get(), isa, 4096u, {}, corrs,
+                             CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 60u, pool, 0x6351u);
+        }
+
+        // Mixed data + prefix parity erasures + data errors (s_D = 6, s_P = 20 in prefix, e_D = 18 -> m_D = 24, q_obs = 64!)
+        {
+            std::vector<uint32_t> erased;
+            for (uint32_t i = 0u; i < 6u; ++i) erased.push_back(i * 150u + 10u);
+            for (uint32_t p = 0u; p < 20u; ++p) erased.push_back(1000u + p);
+            std::vector<CorruptionSpec> corrs;
+            for (uint32_t i = 0u; i < 18u; ++i) corrs.push_back({i * 53u + 3u, 0u, 0u, 0x63D0u + i});
+            corrs.push_back({1000u + 50u, 0u, 0u, 0x63F0u});
+            run_correct_case(c1000.get(), isa, 4096u, erased, corrs,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 32u, pool, 0x63D0u);
+        }
+
+        // Single-block burst (`e = 32` all inside blk 1 [0..127]): verifies clean legacy Path B fallback!
+        {
+            std::vector<CorruptionSpec> burst;
+            for (uint32_t i = 0u; i < 32u; ++i) burst.push_back({i * 3u, 0u, 0u, 0x6400u + i});
+            run_correct_case(c1000.get(), isa, 4096u, {}, burst,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 40u, pool, 0x6400u);
+        }
+
+        // PhiLCH16 HR Spillover (65480+56, T=64, bulk_k=65472, 8 spillover data in Block 0 [56..63]!):
+        // Uses S=64B (4.2 MB) so it runs in <15ms even under ASan/TSan!
+        auto c_spill16 = make_codec_for_family(ShardECFamily::PhiLCH16, 65480u, 56u, true, isa);
+        CHECK(c_spill16->describe_shard_ec().is_highrate && c_spill16->describe_shard_ec().has_spillover);
+        {
+            auto ds = pick_spread_data(65472u, 18u, 7u);
+            std::vector<CorruptionSpec> corrs;
+            for (uint32_t idx : ds) corrs.push_back({idx, 0u, 0u, 0x6450u + idx});
+            corrs.push_back({65472u, 0u, 0u, 0x6490u});  // spillover data in Block 0 [56..63]
+            corrs.push_back({65475u, 0u, 0u, 0x6491u});
+            corrs.push_back({65479u, 0u, 0u, 0x6492u});
+            for (uint32_t p = 0u; p < 5u; ++p) corrs.push_back({65480u + p * 3u, 0u, 0u, 0x64A0u + p});
+            run_correct_case(c_spill16.get(), isa, 64u, {}, corrs,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 32u, pool, 0x6450u);
+            run_correct_case(c_spill16.get(), isa, 64u, {}, corrs,
+                             CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 32u, pool, 0x6451u);
+        }
+
+        // Large-e NW-6 (`e = 64, 127, 128, 129, 256, 500`, q_obs up to 512!) on PhiLCH16 4000+1000 @ S=1024B
+        auto c4000 = make_codec_for_family(ShardECFamily::PhiLCH16, 4000u, 1000u, true, isa);
+        FastSlotTester t4000;
+        t4000.init(c4000.get(), isa, 1024u, pool, 0x6500u);
+        for (uint32_t m_D : {64u, 127u, 128u, 129u, 256u, 500u}) {
+            auto ds = pick_spread_data(4000u, m_D, 19u + m_D);
+            t4000.check_case(ds, {}, 0x6510u + m_D, /*full_repair=*/true);
+        }
+        // Large-e irregular B0: e_D = 200 + e_P = 80 prefix parities -> q_obs = 512!
+        {
+            auto ds = pick_spread_data(4000u, 200u, 37u);
+            for (uint32_t p = 0u; p < 80u; ++p) ds.push_back(4000u + p * 2u);
+            t4000.check_case(ds, {}, 0x6599u, /*full_repair=*/true);
+        }
+    }
+
+    // 3. PhiLCH32: HR No-Spill (1000+100) & HR Spillover (460+52, capped n_par=512, 12 spillover!)
+    //    Tests `S in {64, 192, 320, 1088, 4160}` (non-coalesced per-row path of `slab_lch_sub_fft`!)
+    {
+        auto c32_spill = std::make_unique<Regime2BTowerLCH32>(
+            make_regime2b32_config(512u, 460u), best_r2b32_kernels(isa), false, 512u);
+        CHECK(c32_spill->describe_shard_ec().is_highrate && c32_spill->describe_shard_ec().has_spillover);
+        auto ds = pick_spread_data(448u, 18u, 13u);
+        std::vector<CorruptionSpec> corrs;
+        for (uint32_t idx : ds) corrs.push_back({idx, 0u, 0u, 0x6600u + idx});
+        corrs.push_back({448u, 0u, 0u, 0x6680u});  // spillover data in Block 0 [52..63]!
+        corrs.push_back({459u, 0u, 0u, 0x6681u});  // spillover data last slot!
+        corrs.push_back({460u, 0u, 0u, 0x6682u});  // parity 0 (irregular B0!)
+        corrs.push_back({462u, 0u, 0u, 0x6683u});  // parity 2
+        for (size_t S : {size_t{64u}, size_t{192u}, size_t{320u}, size_t{1088u}, size_t{4160u}}) {
+            run_correct_case(c32_spill.get(), isa, S, {}, corrs,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 28u, pool, 0x6600u + S);
+            run_correct_case(c32_spill.get(), isa, S, {}, corrs,
+                             CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 28u, pool, 0x6650u + S);
+        }
+
+        // PhiLCH32 1000+100: e = 32, 33, 48 @ S = 4160B (full 128B packets + terminal 64B tail!)
+        auto c32_hr = make_codec_for_family(ShardECFamily::PhiLCH32, 1000u, 100u, true, isa);
+        for (uint32_t m_D : {32u, 33u, 48u}) {
+            auto ds32 = pick_spread_data(1000u, m_D, 23u + m_D);
+            std::vector<CorruptionSpec> c32;
+            for (uint32_t idx : ds32) c32.push_back({idx, 0u, 0u, 0x6700u + idx});
+            run_correct_case(c32_hr.get(), isa, 4160u, {}, c32,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 56u, pool, 0x6700u + m_D);
+        }
+    }
+
+    // 4. Multi-tile Mode-1 (`S = 192 KiB`, tree cached across tiles + `preserve_slab1`) AND
+    //    Mode-2 (`S = 2 MiB`, tree invalidated on Overlay-1 replay + rebuilt cleanly!) with NW-6!
+    {
+        auto c192 = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 192u, 64u, false, isa);
+        auto ds = pick_spread_data(192u, 24u, 29u);
+        std::vector<CorruptionSpec> c_m1;
+        for (uint32_t idx : ds) c_m1.push_back({idx, 0u, 0u, 0x6800u + idx});
+        c_m1.push_back({192u, 0u, 0u, 0x6880u});
+        c_m1.push_back({192u + 5u, 0u, 0u, 0x6881u});
+        run_correct_case(c192.get(), isa, 196608u, {}, c_m1,
+                         CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 32u, pool, 0x6800u);
+        run_correct_case(c192.get(), isa, 196608u, {}, c_m1,
+                         CHEETAH_CORRECT_DATA_ONLY, true, CHEETAH_SUCCESS, 32u, pool, 0x6801u);
+
+        if constexpr (sizeof(size_t) >= 8u) {
+            const size_t tile2 = 1024u * 1024u;
+            std::vector<CorruptionSpec> c_m2;
+            // Tile 0 has 18 errors, Tile 1 adds 6 more (forces Mode-2 Overlay-1 replay & tree rebuild!)
+            for (uint32_t i = 0u; i < 18u; ++i) {
+                c_m2.push_back({ds[i], 0u, 256u, 0x6900u + i});
+            }
+            for (uint32_t i = 18u; i < 24u; ++i) {
+                c_m2.push_back({ds[i], tile2 + 128u, 256u, 0x6920u + i});
+            }
+            c_m2.push_back({192u + 1u, tile2, 256u, 0x6950u});
+            run_correct_case(c192.get(), isa, 2u * tile2, {}, c_m2,
+                             CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 32u, pool, 0x6900u);
+        }
+    }
+
+    // 5. 1T == 4T == 8T bit-exact determinism for MT chunk-parallel NW-6 (`S = 4096B` & `S = 65536B`)!
+    {
+        const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+        PinnedThreadPool p4(std::min<uint32_t>(4u, hw));
+        PinnedThreadPool p8(std::min<uint32_t>(8u, hw));
+        auto c1000 = make_codec_for_family(ShardECFamily::PhiLCH16, 1000u, 100u, true, isa);
+        auto ds = pick_spread_data(1000u, 40u, 41u);
+        std::vector<CorruptionSpec> c_mt;
+        for (uint32_t idx : ds) c_mt.push_back({idx, 0u, 0u, 0x6A00u + idx});
+        c_mt.push_back({1000u, 0u, 0u, 0x6A90u});
+        c_mt.push_back({1003u, 0u, 0u, 0x6A91u});
+        for (size_t S : {size_t{4096u}, size_t{65536u}}) {
+            for (PinnedThreadPool* p : {static_cast<PinnedThreadPool*>(nullptr), &p4, &p8}) {
+                run_correct_case(c1000.get(), isa, S, {}, c_mt,
+                                 CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 50u, p, 0x6A00u + S);
+            }
+        }
     }
 }
 
@@ -2779,6 +3333,8 @@ int main(int argc, char** argv) {
     test_t51_bug17_mode2_atomicity(isa, &pool);
     test_t52_xfer11_and_tsan_concurrency(isa);
     test_r2_3b_root_finders(isa, &pool);
+    test_nw3_multirow_adversarial(isa, &pool);
+    test_nw6_transposed_forney_adversarial(isa, &pool);
 
     // Cross-ISA differential parity: run IDENTICAL inputs/seeds across SCALAR, host best ISA,
     // and CHEETAH_ISA_AVX512 (when available) across Mode-1 (single & multi-slice) and Mode-2,
@@ -2841,10 +3397,11 @@ int main(int argc, char** argv) {
                     size_t ws_req = 0u;
                     CHECK(layout_correct_workspace(cur_codec.get(), K, R, S, ws_req));
                     cheetah::AlignedBuffer ws_buf(ws_req);
-                    std::vector<uint32_t> locs(32u, 0xDEADBEEFu);
+                    const uint32_t loc_cap = static_cast<uint32_t>(std::max<size_t>(32u, corrs.size() + 8u));
+                    std::vector<uint32_t> locs(loc_cap, 0xDEADBEEFu);
                     CheetahErrorReport rep{};
                     rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
-                    rep.max_locations = 32u;
+                    rep.max_locations = loc_cap;
                     rep.error_indices = locs.data();
                     const CheetahResult rc = execute_plan_correct(
                         cur_codec.get(), K, R, CHEETAH_ENGINE_AUTO, cur_isa, S,
@@ -2853,7 +3410,7 @@ int main(int argc, char** argv) {
                         (cur_isa == CHEETAH_ISA_SCALAR) ? nullptr : &pool);
                     CHECK(rc == CHEETAH_SUCCESS);
                     CHECK(rep.struct_size == sizeof(CheetahErrorReport));
-                    CHECK(rep.max_locations == 32u);
+                    CHECK(rep.max_locations == loc_cap);
                     CHECK(rep.error_indices == locs.data());
                     CHECK(std::memcmp(orig_w.data(), orig_truth.data(), static_cast<size_t>(K) * S) == 0);
                     CHECK(std::memcmp(par_w.data(), par_truth.data(), static_cast<size_t>(R) * S) == 0);
@@ -2887,6 +3444,25 @@ int main(int argc, char** argv) {
                 std::vector<CorruptionSpec> c16;
                 for (uint32_t k = 0u; k < 16u; ++k) c16.push_back({k * 20u + 1u, 0u, 64u, 1200u + k});
                 check_cross_isa(ShardECFamily::PhiLCH16, 300u, 40u, 256u, c16, 0xC163u);
+            }
+            // NW-3 Cross-ISA parity (rank-1 proportional, disjoint-lane, outside-prefix parity, GF32 64B tail)
+            check_cross_isa(ShardECFamily::PhiLCH16, 300u, 40u, 1024u,
+                            {{0u, 0u, 0u, 1401u}, {150u, 0u, 0u, 1401u}, {339u, 0u, 0u, 1401u}}, 0xC170u);
+            check_cross_isa(ShardECFamily::PhiLCH32, 300u, 40u, 320u,
+                            {{0u, 0u, 64u, 1411u}, {100u, 64u, 64u, 1412u},
+                             {299u, 128u, 64u, 1413u}, {339u, 256u, 64u, 1414u}}, 0xC171u);
+            // NW-6 Cross-ISA parity (PhiLCH16 1000+100 irregular B0 c>2 & PhiLCH32 460+52 spillover + 64B tail)
+            {
+                std::vector<CorruptionSpec> nw6_16;
+                for (uint32_t k = 0u; k < 34u; ++k) nw6_16.push_back({k * 29u + 3u, 0u, 0u, 1500u + k});
+                for (uint32_t p = 0u; p < 6u; ++p) nw6_16.push_back({1000u + p * 2u, 0u, 0u, 1550u + p});
+                check_cross_isa(ShardECFamily::PhiLCH16, 1000u, 100u, 1024u, nw6_16, 0xC172u);
+
+                std::vector<CorruptionSpec> nw6_32;
+                for (uint32_t k = 0u; k < 18u; ++k) nw6_32.push_back({k * 24u + 1u, 0u, 0u, 1600u + k});
+                nw6_32.push_back({450u, 0u, 0u, 1650u});  // spillover data
+                nw6_32.push_back({460u, 0u, 0u, 1651u});  // parity 0
+                check_cross_isa(ShardECFamily::PhiLCH32, 460u, 52u, 320u, nw6_32, 0xC173u);
             }
             // Mode-1 Multi-Slice LCH (192+64 @ 192 KiB = 3 slices: ALGO-06 sparse + split-slice e=2)
             check_cross_isa(ShardECFamily::Regime1GF8LCH, 192u, 64u, 196608u,

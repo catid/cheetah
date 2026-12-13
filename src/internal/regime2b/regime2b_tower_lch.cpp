@@ -350,6 +350,7 @@ struct Regime2BTowerLCH::Impl {
     std::array<std::vector<uint16_t>, 16> stage_tw_raw;
     uint32_t full_subfield_stages = 0;
     uint16_t subfield_stage_mask = 0;
+    bool pure_gf8_lo256 = false;
 
     // Evaluation points & active-parent / coset FWHT locator kernels (100% immutable after init!).
     std::vector<uint16_t> omega_pt;
@@ -420,13 +421,27 @@ struct Regime2BTowerLCH::Impl {
                static_cast<uint64_t>(nb) * static_cast<uint64_t>(T_eff) * static_cast<uint64_t>(t_bits);
     }
 
-    // One-shot decode crossover: when bytes-per-thread < 256 (small shards or high thread count on
-    // small/medium shards), single-threaded O(e_d * K) barycentric twiddle setup loses to Alg 5 +
-    // Coset-Partitioned FWHT for larger e_d; at large bpt (>= 256 B/thread), keep full e_d <= 16.
+    // One-shot decode crossover:
+    //  1. HighRate zero-spillover CroppedLch scales as O(K * log2(q)) in 1 pass vs ceil(e_d / 4) passes
+    //     of O(e_d * K) direct barycentric (eliminating the e = 8..16 cliff on one-shot decode while
+    //     keeping PreparedRepairPlan's 0 B workspace contract intact in should_use_direct_bary!).
+    //  2. When bytes-per-thread < 256 (small shards or high thread count on small/medium shards),
+    //     single-threaded O(e_d * K) barycentric twiddle setup loses to Alg 5 + Coset-Partitioned FWHT.
     inline bool should_use_direct_bary_oneshot(uint32_t e_d,
+                                               uint32_t e_p,
                                                size_t shard_bytes,
                                                PinnedThreadPool* pool) const noexcept {
         if (!should_use_direct_bary(e_d)) return false;
+        const uint32_t T_eff = block;
+        const uint32_t nb = std::max<uint32_t>(1u, n_par / T_eff);
+        if (profile == LCHProfile::HighRate && !has_spillover && gamma == 0u &&
+            e_d > 4u && T_eff >= 16u && next_pow2_u32(e_d + e_p) < T_eff) {
+            const uint32_t q_bits = std::max<uint32_t>(1u, log2_pow2_u32(next_pow2_u32(e_d)));
+            if (static_cast<uint64_t>(e_d) * static_cast<uint64_t>(K) >
+                static_cast<uint64_t>(nb) * static_cast<uint64_t>(T_eff) * static_cast<uint64_t>(q_bits)) {
+                return false;
+            }
+        }
         const uint32_t nt = (pool && pool->num_threads() > 1u &&
                              strategy != ParallelStrategy::SingleThread)
             ? static_cast<uint32_t>(pool->num_threads()) : 1u;
@@ -434,8 +449,6 @@ struct Regime2BTowerLCH::Impl {
         const size_t eff_t = std::min<size_t>(static_cast<size_t>(nt), max_tiles);
         const size_t bpt = shard_bytes / eff_t;
         if (bpt >= 256u) return true;
-        const uint32_t T_eff = block;
-        const uint32_t nb = std::max<uint32_t>(1u, n_par / T_eff);
         const uint32_t t_bits = std::max<uint32_t>(1u, log2_pow2_u32(T_eff));
         return static_cast<uint64_t>(e_d) * static_cast<uint64_t>(K) * 4ull <=
                static_cast<uint64_t>(nb) * static_cast<uint64_t>(T_eff) *
@@ -690,6 +703,21 @@ struct Regime2BTowerLCH::Impl {
                 ++full_subfield_stages;
                 subfield_stage_mask |= static_cast<uint16_t>(uint16_t{1u} << st);
             }
+        }
+        {
+            bool ok_gf8 = (gamma == 0u && all_unit_deriv);
+            const uint32_t lim_st = std::min<uint32_t>(n_dim, 8u);
+            const uint32_t lim_pts = std::min<uint32_t>(n_par, 256u);
+            for (uint32_t st = 0u; st < lim_st && ok_gf8; ++st) {
+                const uint32_t lim_c = lim_pts >> (st + 1u);
+                for (uint32_t i = 0u; i < lim_c; ++i) {
+                    if (tower_hi(stage_tw_raw[st][i]) != 0u) {
+                        ok_gf8 = false;
+                        break;
+                    }
+                }
+            }
+            pure_gf8_lo256 = ok_gf8;
         }
 
         // Cache lock-free pointer to per-alpha log/exp tables & build active-parent + coset FWHT kernels.
@@ -3418,6 +3446,320 @@ struct Regime2BTowerLCH::Impl {
         }
     }
 
+    // ========================================================================
+    // NW-2 / NW-7a: 256-Shard Pure-GF(2^8) Deferred-Shear Leaf Engine (GF16!)
+    //   Zero-copy sub_r4_cantor_inv_from_ptrs_gfni / sub_r8_inv_from_ptrs_gfni
+    //   for Stages 0..q_dim-1 (q = 4..64) at local shift lo < 256, amortizing
+    //   GF(2^16) coset shears U_0..U_{q_dim-1}(hi) ONCE per 256 shards!
+    // ========================================================================
+
+    static inline size_t choose_conflict_free_sub64(size_t len, uint32_t rows, size_t budget_bytes) noexcept {
+        size_t max_sub = (budget_bytes / static_cast<size_t>(rows)) & ~size_t(63u);
+        if (max_sub < 64u) max_sub = 64u;
+        if (max_sub >= len) return len;
+        const size_t n_strips = size_t{1u} + (len - size_t{1u}) / max_sub;
+        size_t sub_step = ((len / n_strips) + 63u) & ~size_t(63u);
+        if (sub_step < 64u) sub_step = 64u;
+        if (sub_step > max_sub) sub_step = max_sub;
+        if (n_strips > 1u && (sub_step & size_t(4095u)) == 0u) {
+            if (sub_step + 64u <= max_sub) {
+                sub_step += 64u;
+            } else if (sub_step >= 128u && (size_t{1u} + (len - size_t{1u}) / (sub_step - 64u)) == n_strips) {
+                sub_step -= 64u;
+            }
+        }
+        return sub_step;
+    }
+
+    void apply_leaf_gf8_from_ptrs(uint8_t* leaf_buf,
+                                  uint32_t l,
+                                  uint32_t lo,
+                                  R2bPtrSlice base_ptrs,
+                                  const uint8_t* skip_mask,
+                                  uint32_t valid_count,
+                                  uint32_t local_off,
+                                  size_t byte_off,
+                                  size_t slen) const noexcept {
+        if (l == 2u) {
+            const uint8_t* s4[4];
+            const uint8_t pmask =
+                resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 4u, s4);
+            if (pmask == 0u) {
+                std::memset(leaf_buf, 0, size_t{4u} * slen);
+                return;
+            }
+            sub_r4_cantor_inv_from_ptrs_gfni(leaf_buf, slen, s4, pmask,
+                                             stage_tw[1][lo >> 2u].k0,
+                                             stage_tw[0][lo >> 1u].k0,
+                                             stage_tw[0][(lo + 2u) >> 1u].k0, slen);
+            return;
+        }
+        if (l == 3u) {
+            const uint8_t* s8[8];
+            const uint8_t pmask =
+                resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 8u, s8);
+            if (pmask == 0u) {
+                std::memset(leaf_buf, 0, size_t{8u} * slen);
+                return;
+            }
+            const uint8_t tw7[7] = {
+                stage_tw[2][lo >> 3u].k0,
+                stage_tw[1][lo >> 2u].k0,
+                stage_tw[1][(lo + 4u) >> 2u].k0,
+                stage_tw[0][lo >> 1u].k0,
+                stage_tw[0][(lo + 2u) >> 1u].k0,
+                stage_tw[0][(lo + 4u) >> 1u].k0,
+                stage_tw[0][(lo + 6u) >> 1u].k0,
+            };
+            sub_r8_inv_from_ptrs_gfni(leaf_buf, slen, s8, pmask, tw7, slen);
+            return;
+        }
+        if (l == 4u) {
+            for (uint32_t g = 0u; g < 16u; g += 4u) {
+                const uint8_t* s4[4];
+                const uint8_t pmask = resolve_src_ptrs(
+                    base_ptrs, skip_mask, valid_count, local_off + g, byte_off, 4u, s4);
+                uint8_t* dst = leaf_buf + static_cast<size_t>(g) * slen;
+                if (pmask == 0u) {
+                    std::memset(dst, 0, size_t{4u} * slen);
+                } else {
+                    const uint32_t gs = lo + g;
+                    sub_r4_cantor_inv_from_ptrs_gfni(dst, slen, s4, pmask,
+                                                     stage_tw[1][gs >> 2u].k0,
+                                                     stage_tw[0][gs >> 1u].k0,
+                                                     stage_tw[0][(gs + 2u) >> 1u].k0, slen);
+                }
+            }
+            const uint8_t m02 = stage_tw[3][lo >> 4u].k0;
+            const uint8_t m01 = stage_tw[2][lo >> 3u].k0;
+            const uint8_t m23 = stage_tw[2][(lo + 8u) >> 3u].k0;
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const size_t ioff = static_cast<size_t>(i) * slen;
+                sub_r4_cantor_inv_gfni(leaf_buf + ioff,
+                                       leaf_buf + ioff + size_t{4u} * slen,
+                                       leaf_buf + ioff + size_t{8u} * slen,
+                                       leaf_buf + ioff + size_t{12u} * slen,
+                                       m02, m01, m23, slen);
+            }
+            return;
+        }
+        if (l == 5u) {
+            for (uint32_t g = 0u; g < 32u; g += 4u) {
+                const uint8_t* s4[4];
+                const uint8_t pmask = resolve_src_ptrs(
+                    base_ptrs, skip_mask, valid_count, local_off + g, byte_off, 4u, s4);
+                uint8_t* dst = leaf_buf + static_cast<size_t>(g) * slen;
+                if (pmask == 0u) {
+                    std::memset(dst, 0, size_t{4u} * slen);
+                } else {
+                    const uint32_t gs = lo + g;
+                    sub_r4_cantor_inv_from_ptrs_gfni(dst, slen, s4, pmask,
+                                                     stage_tw[1][gs >> 2u].k0,
+                                                     stage_tw[0][gs >> 1u].k0,
+                                                     stage_tw[0][(gs + 2u) >> 1u].k0, slen);
+                }
+            }
+            const uint8_t tw7[7] = {
+                stage_tw[4][lo >> 5u].k0,
+                stage_tw[3][lo >> 4u].k0,
+                stage_tw[3][(lo + 16u) >> 4u].k0,
+                stage_tw[2][lo >> 3u].k0,
+                stage_tw[2][(lo + 8u) >> 3u].k0,
+                stage_tw[2][(lo + 16u) >> 3u].k0,
+                stage_tw[2][(lo + 24u) >> 3u].k0,
+            };
+            const size_t step4 = size_t{4u} * slen;
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                sub_r8_inv_gfni(leaf_buf + static_cast<size_t>(i) * slen, step4, tw7, slen);
+            }
+            return;
+        }
+        // l == 6 (q = 64)
+        for (uint32_t g = 0u; g < 64u; g += 8u) {
+            const uint8_t* s8[8];
+            const uint8_t pmask = resolve_src_ptrs(
+                base_ptrs, skip_mask, valid_count, local_off + g, byte_off, 8u, s8);
+            uint8_t* dst = leaf_buf + static_cast<size_t>(g) * slen;
+            if (pmask == 0u) {
+                std::memset(dst, 0, size_t{8u} * slen);
+            } else {
+                const uint32_t gs = lo + g;
+                const uint8_t tw7_lo[7] = {
+                    stage_tw[2][gs >> 3u].k0,
+                    stage_tw[1][gs >> 2u].k0,
+                    stage_tw[1][(gs + 4u) >> 2u].k0,
+                    stage_tw[0][gs >> 1u].k0,
+                    stage_tw[0][(gs + 2u) >> 1u].k0,
+                    stage_tw[0][(gs + 4u) >> 1u].k0,
+                    stage_tw[0][(gs + 6u) >> 1u].k0,
+                };
+                sub_r8_inv_from_ptrs_gfni(dst, slen, s8, pmask, tw7_lo, slen);
+            }
+        }
+        const uint8_t tw7_hi[7] = {
+            stage_tw[5][lo >> 6u].k0,
+            stage_tw[4][lo >> 5u].k0,
+            stage_tw[4][(lo + 32u) >> 5u].k0,
+            stage_tw[3][lo >> 4u].k0,
+            stage_tw[3][(lo + 16u) >> 4u].k0,
+            stage_tw[3][(lo + 32u) >> 4u].k0,
+            stage_tw[3][(lo + 48u) >> 4u].k0,
+        };
+        const size_t step8 = size_t{8u} * slen;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            sub_r8_inv_gfni(leaf_buf + static_cast<size_t>(i) * slen, step8, tw7_hi, slen);
+        }
+    }
+
+    void apply_deferred_shear_gf16(uint8_t* hi_buf,
+                                   uint32_t l,
+                                   uint32_t hi_shift,
+                                   size_t slen) const noexcept {
+        if (hi_shift == 0u) return;
+        const uint32_t q = uint32_t{1} << l;
+        for (uint32_t st = 0u; st < l; ++st) {
+            const TowerTwiddle& tw = stage_tw[st][hi_shift >> (st + 1u)];
+            if (tw.kind == TwiddleKind::Zero) continue;
+            const uint32_t half = uint32_t{1} << st;
+            const uint32_t step = half << 1u;
+            const size_t half_bytes = static_cast<size_t>(half) * slen;
+            if (tw.kind == TwiddleKind::One) {
+                for (uint32_t g = 0u; g < q; g += step) {
+                    xor_mem_avx2(hi_buf + static_cast<size_t>(g) * slen,
+                                 hi_buf + static_cast<size_t>(g + half) * slen, half_bytes);
+                }
+            } else {
+                for (uint32_t g = 0u; g < q; g += step) {
+                    tower_r2_fwd_lo_only_gfni(hi_buf + static_cast<size_t>(g) * slen,
+                                              hi_buf + static_cast<size_t>(g + half) * slen,
+                                              tw, half_bytes);
+                }
+            }
+        }
+    }
+
+    // Collapsed scalar-weight 256-shard deferred-shear cropped bulk IFFT I(T, q) for GF(2^16)
+    // (valid when pure_gf8_lo256 && 2 <= q_dim <= 6 && block_dim > q_dim && scratch_bytes >= 2 * q * 64).
+    void ifft_cropped_deferred_st(uint8_t* acc_q,
+                                  uint8_t* scratch,
+                                  size_t scratch_bytes,
+                                  R2bPtrSlice base_ptrs,
+                                  const uint8_t* skip_mask,
+                                  uint32_t valid_count,
+                                  size_t byte_off,
+                                  uint32_t q_dim,
+                                  uint32_t eff_shift,
+                                  size_t stride,
+                                  uint32_t in_lim,
+                                  bool& acc_init) const noexcept {
+        const uint32_t q = uint32_t{1} << q_dim;
+        const uint32_t n_leaves = block >> q_dim;  // <= 16384; typically <= 256
+        if (in_lim == 0u || n_leaves > 1024u) return;
+
+        uint16_t alphas[1024];
+        alphas[0] = 1u;
+        const uint32_t depth = block_dim - q_dim;
+        for (uint32_t d = 0u; d < depth; ++d) {
+            const uint32_t st = block_dim - 1u - d;
+            const uint32_t stride_l = n_leaves >> (d + 1u);
+            const uint32_t step_l = stride_l << 1u;
+            const uint32_t nodes = uint32_t{1} << d;
+            for (uint32_t ni = 0u; ni < nodes; ++ni) {
+                const uint32_t li = ni * step_l;
+                const uint16_t a_par = alphas[li];
+                if (a_par == 0u) {
+                    alphas[li + stride_l] = 0u;
+                    continue;
+                }
+                const uint32_t nshift = eff_shift ^ (li << q_dim);
+                const uint16_t w = static_cast<uint16_t>(
+                    stage_tw_raw[st][nshift >> (st + 1u)] ^
+                    static_cast<uint16_t>((nshift >> st) & 1u));
+                if (w == 0u) {
+                    alphas[li + stride_l] = 0u;
+                } else if (w == 1u) {
+                    alphas[li] = 0u;
+                    alphas[li + stride_l] = a_par;
+                } else {
+                    const uint16_t aw = tower_mul(a_par, w, alpha);
+                    alphas[li] = static_cast<uint16_t>(a_par ^ aw);
+                    alphas[li + stride_l] = aw;
+                }
+            }
+        }
+
+        const size_t half_scratch = std::min<size_t>(scratch_bytes >> 1u, size_t{368640u});
+        const size_t sub_step = choose_conflict_free_sub64(stride, q, half_scratch);
+
+        uint32_t g_beg = 0u;
+        while (g_beg < n_leaves) {
+            const uint32_t lb0 = g_beg << q_dim;
+            if (lb0 >= in_lim) break;
+            const uint32_t cur_hi = (eff_shift ^ lb0) >> 8u;
+            uint32_t g_end = g_beg + 1u;
+            while (g_end < n_leaves) {
+                const uint32_t lb = g_end << q_dim;
+                if (lb >= in_lim) break;
+                if (((eff_shift ^ lb) >> 8u) != cur_hi) break;
+                ++g_end;
+            }
+            bool any_active = false;
+            for (uint32_t m = g_beg; m < g_end; ++m) {
+                if (alphas[m] != 0u) {
+                    any_active = true;
+                    break;
+                }
+            }
+            if (any_active) {
+                for (size_t sub = 0u; sub < stride; sub += sub_step) {
+                    const size_t slen = std::min<size_t>(sub_step, stride - sub);
+                    const size_t q_slen = static_cast<size_t>(q) * slen;
+                    uint8_t* leaf_buf = scratch;
+                    uint8_t* hi_buf = scratch + q_slen;
+                    bool hi_init = false;
+                    for (uint32_t m = g_beg; m < g_end; ++m) {
+                        const uint16_t am = alphas[m];
+                        if (am == 0u) continue;
+                        const uint32_t lbase = m << q_dim;
+                        const uint32_t lo = (eff_shift ^ lbase) & 255u;
+                        apply_leaf_gf8_from_ptrs(leaf_buf, q_dim, lo, base_ptrs, skip_mask,
+                                                 valid_count, lbase, byte_off + sub, slen);
+                        if (!hi_init) {
+                            if (am == 1u) {
+                                copy_mem_avx2(hi_buf, leaf_buf, q_slen);
+                            } else {
+                                tower_scale_mem_gfni(hi_buf, leaf_buf, make_tower_twiddle_fast(am), q_slen);
+                            }
+                            hi_init = true;
+                        } else {
+                            if (am == 1u) {
+                                xor_mem_avx2(hi_buf, leaf_buf, q_slen);
+                            } else {
+                                tower_scale_xor_mem_gfni(hi_buf, leaf_buf, make_tower_twiddle_fast(am), q_slen);
+                            }
+                        }
+                    }
+                    if (hi_init) {
+                        apply_deferred_shear_gf16(hi_buf, q_dim, cur_hi << 8u, slen);
+                        if (slen == stride) {
+                            if (!acc_init) copy_mem_avx2(acc_q, hi_buf, q_slen);
+                            else xor_mem_avx2(acc_q, hi_buf, q_slen);
+                        } else {
+                            for (uint32_t r = 0u; r < q; ++r) {
+                                uint8_t* dst_r = acc_q + static_cast<size_t>(r) * stride + sub;
+                                const uint8_t* src_r = hi_buf + static_cast<size_t>(r) * slen;
+                                if (!acc_init) copy_mem_avx2(dst_r, src_r, slen);
+                                else xor_mem_avx2(dst_r, src_r, slen);
+                            }
+                        }
+                    }
+                }
+                acc_init = true;
+            }
+            g_beg = g_end;
+        }
+    }
+
     // Cooperative & serial wrapper accumulating cropped IFFT(T, q) into `acc[0..q-1]`.
     void ifft_cropped_slab_from_ptrs(uint8_t* acc,
                                      uint8_t* tmp,
@@ -3972,6 +4314,110 @@ struct Regime2BTowerLCH::Impl {
             const uint32_t T = block;
             const bool zero_copy_planar = (use_planar && !has_gl8_conj);
             const uint32_t mapped_k = has_spillover ? bulk_k : K;
+
+            // NW-7a (R2-3A): 1-STLB-pass 256-shard pure-GF(2^8) deferred-shear HighRate GF16 encoder!
+            // Zero-copy sub_r4_cantor_inv_from_ptrs_gfni / sub_r8_inv_from_ptrs_gfni for T in {4,8,16,32,64}
+            // with +0 B workspace growth (reusing validated encode workspace + distinct parity_shards[0..T-1]!).
+            if (!has_spillover && zero_copy_planar && pure_gf8_lo256 &&
+                block_dim >= 2u && block_dim <= 6u && M == T && parity_write_mask == nullptr &&
+                shard_bytes >= 64u && (shard_bytes & size_t{63u}) == 0u &&
+                (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread)) {
+                const size_t meta = metadata_scratch_bytes();
+                const size_t min_sb = slab_bytes_for_tile(64u);
+                if (workspace.capacity_bytes() < meta + min_sb) {
+                    return CodecStatus::WorkspaceTooSmall;
+                }
+                if (workspace.data() == nullptr ||
+                    (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+                    return CodecStatus::UnalignedBuffer;
+                }
+                // Verify pairwise non-overlapping parity buffers (public API contract in include/cheetah.h
+                // forbids writable-writable & writable-readable overlap; full range check defends C++ callers).
+                bool par_distinct = true;
+                for (uint32_t i = 0u; i < T && par_distinct; ++i) {
+                    const uintptr_t ai = reinterpret_cast<uintptr_t>(parity_shards[i]);
+                    for (uint32_t j = i + 1u; j < T; ++j) {
+                        const uintptr_t aj = reinterpret_cast<uintptr_t>(parity_shards[j]);
+                        const uintptr_t diff = (ai >= aj) ? (ai - aj) : (aj - ai);
+                        if (diff < shard_bytes) {
+                            par_distinct = false;
+                            break;
+                        }
+                    }
+                }
+                const size_t req = required_workspace_bytes(shard_bytes);
+                const size_t eff_cap =
+                    (req >= meta + min_sb && req < workspace.capacity_bytes())
+                        ? req
+                        : workspace.capacity_bytes();
+                if (par_distinct && eff_cap >= static_cast<size_t>(2u) * static_cast<size_t>(T) * size_t{64u}) {
+                    const size_t half_ws = (eff_cap >> 1u) & ~size_t(63u);
+                    uint8_t* leaf_buf = workspace.data();
+                    uint8_t* hi_buf = workspace.data() + half_ws;
+                    const size_t buf_cap = std::min<size_t>(half_ws, size_t{368640u});
+                    const size_t sub_step = choose_conflict_free_sub64(shard_bytes, T, buf_cap);
+                    const uint32_t blks_per_grp = uint32_t{256u} >> block_dim;
+                    const uint32_t num_blks = n_par >> block_dim;
+                    bool acc_init = false;
+                    uint32_t blk = 1u;
+                    while (blk < num_blks) {
+                        const uint32_t pos0 = (blk - 1u) * T;
+                        if (pos0 >= mapped_k) break;
+                        const uint32_t cur_hi = (blk * T) >> 8u;
+                        uint32_t blk_end = blk + 1u;
+                        while (blk_end < num_blks && (blk_end - blk) < blks_per_grp) {
+                            const uint32_t pb = (blk_end - 1u) * T;
+                            if (pb >= mapped_k) break;
+                            if (((blk_end * T) >> 8u) != cur_hi) break;
+                            ++blk_end;
+                        }
+                        for (size_t sub = 0u; sub < shard_bytes; sub += sub_step) {
+                            const size_t slen = std::min<size_t>(sub_step, shard_bytes - sub);
+                            const size_t t_slen = static_cast<size_t>(T) * slen;
+                            bool hi_init = false;
+                            for (uint32_t b_idx = blk; b_idx < blk_end; ++b_idx) {
+                                const uint32_t pos = (b_idx - 1u) * T;
+                                const uint32_t take = std::min<uint32_t>(T, mapped_k - pos);
+                                const uint32_t lo = (b_idx * T) & 255u;
+                                apply_leaf_gf8_from_ptrs(leaf_buf, block_dim, lo, data_shards.sub(pos),
+                                                         nullptr, take, 0u, data_base_off + sub, slen);
+                                if (!hi_init) {
+                                    copy_mem_avx2(hi_buf, leaf_buf, t_slen);
+                                    hi_init = true;
+                                } else {
+                                    xor_mem_avx2(hi_buf, leaf_buf, t_slen);
+                                }
+                            }
+                            if (hi_init) {
+                                apply_deferred_shear_gf16(hi_buf, block_dim, cur_hi << 8u, slen);
+                                for (uint32_t r = 0u; r < T; ++r) {
+                                    uint8_t* dst_r = parity_shards[r] + sub;
+                                    const uint8_t* src_r = hi_buf + static_cast<size_t>(r) * slen;
+                                    if (!acc_init) copy_mem_avx2(dst_r, src_r, slen);
+                                    else xor_mem_avx2(dst_r, src_r, slen);
+                                }
+                            }
+                        }
+                        acc_init = true;
+                        blk = blk_end;
+                    }
+                    if (!acc_init) {
+                        for (uint32_t r = 0u; r < M; ++r) std::memset(parity_shards[r], 0, shard_bytes);
+                    } else {
+                        for (size_t sub = 0u; sub < shard_bytes; sub += sub_step) {
+                            const size_t slen = std::min<size_t>(sub_step, shard_bytes - sub);
+                            for (uint32_t r = 0u; r < T; ++r) {
+                                copy_mem_avx2(leaf_buf + static_cast<size_t>(r) * slen,
+                                              parity_shards[r] + sub, slen);
+                            }
+                            fft_slab_to_ptrs(leaf_buf, parity_shards, nullptr, M, sub, T, 0u,
+                                             slen, M, eff_nt, 0u, 1u, nullptr);
+                        }
+                    }
+                    if (eff_nt) sfence_x86();
+                    return CodecStatus::Ok;
+                }
+            }
             return dispatch_tiles(
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -5296,14 +5742,26 @@ struct Regime2BTowerLCH::Impl {
         const bool eff_nt =
             (defer_par_reencode || eff_ep_out_bary > 0u) ? false : effective_nt_for(shard_bytes, pool);
 
-        const CodecStatus st = dispatch_tiles(
-            shard_bytes, workspace, pool,
-            [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                SpinBarrier* bar) {
+        const bool use_defer_crop_st =
+            can_crop_bulk && pure_gf8_lo256 && q_dim >= 2u && q_dim <= 6u &&
+            block_dim > q_dim && (block >> q_dim) <= 1024u;
+
+        auto run_alg5_tile = [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                                 SpinBarrier* bar, size_t custom_sub_bytes) {
                 uint8_t* h_later = slab;
-                uint8_t* tmp = half_slab ? nullptr : (slab + static_cast<size_t>(T) * len);
+                uint8_t* tmp =
+                    (custom_sub_bytes > 0u)
+                        ? (slab + static_cast<size_t>(q) * len)
+                        : (half_slab ? nullptr : (slab + static_cast<size_t>(T) * len));
                 uint8_t* sub_tmp =
-                    (half_slab && q < T) ? (h_later + static_cast<size_t>(q) * len) : tmp;
+                    (custom_sub_bytes > 0u)
+                        ? tmp
+                        : ((half_slab && q < T) ? (h_later + static_cast<size_t>(q) * len) : tmp);
+                const size_t crop_scratch_bytes =
+                    (custom_sub_bytes > 0u)
+                        ? custom_sub_bytes
+                        : (half_slab ? (static_cast<size_t>(T - q) * len)
+                                     : (static_cast<size_t>(T) * len));
 
                 // Step 1: Accumulate bulk blocks (cropped I(T, q) with shift (blk*T)^v when ALGO-02!).
                 bool acc_init = false;
@@ -5313,11 +5771,19 @@ struct Regime2BTowerLCH::Impl {
                     if (can_crop_bulk) {
                         const uint8_t* const* blk_ptrs = shards + (bm.off - T);
                         const uint8_t* skip_m = erased_parent + bm.off;
-                        ifft_cropped_slab_from_ptrs(h_later, tmp,
-                                                    R2bPtrSlice{blk_ptrs, nullptr, 0u}, skip_m,
-                                                    bm.surv_in_lim, off, q_dim, bm.off ^ v, len,
-                                                    bm.surv_in_lim, acc_init, lt, ts, bar);
-                        acc_init = true;
+                        if (use_defer_crop_st && (ts <= 1u || !bar) &&
+                            crop_scratch_bytes >= static_cast<size_t>(2u) * static_cast<size_t>(q) * size_t{64u}) {
+                            ifft_cropped_deferred_st(h_later, sub_tmp, crop_scratch_bytes,
+                                                     R2bPtrSlice{blk_ptrs, nullptr, 0u}, skip_m,
+                                                     bm.surv_in_lim, off, q_dim, bm.off ^ v, len,
+                                                     bm.surv_in_lim, acc_init);
+                        } else {
+                            ifft_cropped_slab_from_ptrs(h_later, tmp,
+                                                        R2bPtrSlice{blk_ptrs, nullptr, 0u}, skip_m,
+                                                        bm.surv_in_lim, off, q_dim, bm.off ^ v, len,
+                                                        bm.surv_in_lim, acc_init, lt, ts, bar);
+                            acc_init = true;
+                        }
                     } else if (zero_copy_planar) {
                         const uint8_t* const* blk_ptrs = shards + (bm.off - T);
                         const uint8_t* skip_m = erased_parent + bm.off;
@@ -5676,8 +6142,53 @@ struct Regime2BTowerLCH::Impl {
                         if (ts > 1u) barrier_sync_r2b(bar);
                     }
                 }
-            },
-            eff_nt);
+            };
+
+        CodecStatus st = CodecStatus::Ok;
+        if (use_defer_crop_st && !half_slab &&
+            (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread)) {
+            const size_t meta = metadata_scratch_bytes();
+            const size_t min_sb = slab_bytes_for_tile(64u);
+            if (workspace.capacity_bytes() < meta + min_sb) {
+                return CodecStatus::WorkspaceTooSmall;
+            }
+            if (workspace.data() == nullptr ||
+                (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+                return CodecStatus::UnalignedBuffer;
+            }
+            const size_t req = required_workspace_bytes(shard_bytes);
+            const size_t effective_cap =
+                (req >= meta + min_sb && req < workspace.capacity_bytes())
+                    ? req
+                    : workspace.capacity_bytes();
+            uint8_t* slab_base = workspace.data() + meta;
+            const size_t avail = effective_cap - meta;
+            const size_t max_tile = (avail / (static_cast<size_t>(2u) * static_cast<size_t>(q))) & ~size_t(63u);
+            const size_t tile = std::min<size_t>(shard_bytes, std::max<size_t>(size_t{64u}, max_tile));
+            if (tile >= size_t{64u} &&
+                static_cast<size_t>(2u) * static_cast<size_t>(q) * tile <= avail) {
+                const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
+                for (size_t t = 0u; t < num_tiles; ++t) {
+                    const size_t off = t * tile;
+                    const size_t len = std::min(tile, shard_bytes - off);
+                    const size_t sub_bytes = avail - static_cast<size_t>(q) * len;
+                    run_alg5_tile(slab_base, off, len, 0u, 1u, nullptr, sub_bytes);
+                }
+                if (eff_nt) sfence_x86();
+            } else {
+                st = dispatch_tiles(
+                    shard_bytes, workspace, pool,
+                    [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                        SpinBarrier* bar) { run_alg5_tile(slab, off, len, lt, ts, bar, 0u); },
+                    eff_nt);
+            }
+        } else {
+            st = dispatch_tiles(
+                shard_bytes, workspace, pool,
+                [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                    SpinBarrier* bar) { run_alg5_tile(slab, off, len, lt, ts, bar, 0u); },
+                eff_nt);
+        }
         if (st != CodecStatus::Ok) return st;
 
         if (defer_par_reencode) {
@@ -5972,7 +6483,7 @@ struct Regime2BTowerLCH::Impl {
         }
 
         // Stage-3 #6A: Wider Zero-FWHT Barycentric Streaming (1 <= E_d <= 16, amortized for S/nt!).
-        if (should_use_direct_bary_oneshot(erased_data_cnt, shard_bytes, pool)) {
+        if (should_use_direct_bary_oneshot(erased_data_cnt, erased_par_cnt, shard_bytes, pool)) {
             return exec_direct_bary_oneshot(shards, erased_mask, erased_data_cnt, erased_par_cnt,
                                             shard_bytes, workspace, pool, mode);
         }

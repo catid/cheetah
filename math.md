@@ -355,6 +355,50 @@ Restricting evaluation points to the **24-dimensional evaluation subspace** <i>W
 \phi_8(a_0 + a_1 u + a_2 v) = (a_0 \oplus a_1) + (a_1 \oplus a_2) u + a_2 v, \qquad \phi_{16}(x) \oplus x = a_2 \in \mathbb{F}_{2^8}.
 ```
 
+<a id="prop-toom25"></a>
+#### Tower-Native 5-Const-Mul 7-Point Toom-2.5 Multiplication in GF(2<sup>32</sup>)
+
+A single isolated product in the iterated quadratic tower $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \alpha)[v]/(v^2 + v + \beta)`$ costs 9 base-field $`\mathbb{F}_{2^8}`$ multiplications via nested 3 × 3 Karatsuba (versus 16 for full 4 × 4 schoolbook, or 12 for hybrid Karatsuba-over-schoolbook). When computing multi-output linear combinations $`Y_r = \bigoplus_{j} w_{r, j} \, X_j`$ across $`k_{\text{out}}`$ outputs simultaneously, the canonical tower $`(\alpha, \beta) = (\mathtt{0x20}, \mathtt{0x2000})`$ admits an evaluation–interpolation factorization over $`\mathbb{F}_{2^8}`$ that reduces the per-output bilinear inner-product cost from **9 to 7** $`\mathbb{F}_{2^8}`$ multiplications while keeping forward evaluation to just **5 constant $`\mathbb{F}_{2^8}`$ multiplies** per input vector.
+
+**Proposition 2.1 (Tower-Native 7-Point Toom-2.5 Isomorphism in $`\mathbb{F}_{2^{32}}`$):** *Over the canonical tower with $`\alpha = \mathtt{0x20}`$, $`\alpha^{-1} = \mathtt{0x3A}`$, $`\gamma := \sqrt{\alpha} = \mathtt{0xC5}`$ ($`\gamma^2 = \mathtt{0x20}`$), $`\zeta := \mathtt{0xBC} \in \mathbb{F}_4 \setminus \{0, 1\}`$ ($`\zeta^2 = \mathtt{0xBD} = \zeta \oplus 1`$), and $`\beta = \alpha u`$, define the quadratic substitution polynomial $`U(t) := \alpha^{-1}(t^2 + t) = \mathtt{0x3A}(t^2 + t) \in \mathbb{F}_{2^8}[t]`$. Then:*
+
+1. **Univariate Polynomial Embedding:** *Because $`v^2 + v = \alpha u`$ implies $`u = \alpha^{-1}(v^2 + v) = U(v)`$, substituting $`t = v`$ induces the ring isomorphism*
+
+```math
+\mathbb{F}_{2^{32}} \;\cong\; \mathbb{F}_{2^8}[t] / \big(U(t)^2 + U(t) + \mathtt{0x20}\big), \qquad a = a_0 + a_1 u + a_2 v + a_3 u v \;\longmapsto\; P_a(t) := a_0 + a_1 U(t) + t\big(a_2 + a_3 U(t)\big),
+```
+
+   *where $`\deg P_a \le 3`$ and $`\deg(P_a P_b) \le 6`$ is uniquely determined by seven evaluations over $`\mathbb{F}_{2^8} \cup \{\infty\}`$.*
+
+2. **5-Const-Mul 7-Point Forward Evaluation:** *Evaluating $`P_a(t)`$ at the seven points $`t \in \{0,\; 1,\; \infty,\; \mathtt{0xBC},\; \mathtt{0xBD},\; \mathtt{0xC5},\; \mathtt{0xC4}\}`$ uses exact values $`U(t) \in \{0,\; 0,\; \infty,\; \mathtt{0x3A},\; \mathtt{0x3A},\; \mathtt{0xD5},\; \mathtt{0xD5}\}`$—specifically:*
+   - *At $`t \in \{0, 1\}`$: $`t^2 + t = 0 \implies U(t) = 0`$, giving $`e_0 = a_0`$ and $`e_1 = a_0 \oplus a_2`$ (`0` multiplies).*
+   - *At $`t = \infty`$: the leading $`t^3`$ coefficient is $`\mathtt{0x3A}\, a_3`$; rescaling by $`\alpha = \mathtt{0x3A}^{-1}`$ gives $`e_2 = a_3`$ (`0` multiplies, absorbing $`\mathtt{0x3A}^2 = \mathtt{0x33}`$ into the reconstruction column of $`p_2`$).*
+   - *At $`t \in \{\zeta, \zeta \oplus 1\} = \{\mathtt{0xBC}, \mathtt{0xBD}\}`$: $`t^2 + t = 1 \implies U(t) = \mathtt{0x3A}`$. Setting $`m_1 := \mathtt{0x3A}\, a_1`$, $`m_3 := \mathtt{0x3A}\, a_3`$, and $`b_z := a_2 \oplus m_3`$ gives $`e_3 = a_0 \oplus m_1 \oplus \mathtt{0xBC}\, b_z`$ and $`e_4 = e_3 \oplus b_z`$ (`3` multiplies).*
+   - *At $`t \in \{\gamma, \gamma \oplus 1\} = \{\mathtt{0xC5}, \mathtt{0xC4}\}`$: $`t^2 + t = \mathtt{0x20} \oplus \mathtt{0xC5} = \mathtt{0xE5}`$, so $`U(\mathtt{0xC5}) = U(\mathtt{0xC4}) = \mathtt{0x3A} \cdot \mathtt{0xE5} = 1 \oplus \mathtt{0xC5}\cdot\mathtt{0x3A} = \mathtt{0xD5}`$ and $`\mathtt{0xC5} \cdot U(\mathtt{0xC5}) = \mathtt{0xC5}\cdot\mathtt{0xD5} = 1 \oplus \mathtt{0xC5} = \mathtt{0xC4}`$. Reusing $`m_1`$ and $`m_3`$ yields $`e_5 = a_0 \oplus a_1 \oplus a_3 \oplus \mathtt{0xC5}(m_1 \oplus a_2 \oplus a_3)`$ and $`e_6 = e_5 \oplus a_2 \oplus a_3 \oplus \mathtt{0xC5}\, m_3`$ (`2` additional multiplies).*
+
+   *Thus the entire 7-point transform uses **5 constant $`\mathbb{F}_{2^8}`$ multiplications** over just three constants $`\{\mathtt{0x3A}, \mathtt{0xBC}, \mathtt{0xC5}\}`$.*
+
+3. **7 Pointwise Inner Products & Linear Tower Reconstruction:** *Forming the seven pointwise accumulated planes $`p_k := \bigoplus_{j} e_k(w_{r, j})\, e_k(X_j)`$ ($`0 \le k \le 6`$) costs **7 $`\mathbb{F}_{2^8}`$ multiplies per source–output pair** (vs. 9 for Karatsuba). Inverting the $`7 \times 7`$ Lagrange map and reducing modulo $`U(t)^2 + U(t) + \mathtt{0x20}`$ back to the tower basis $`(c_0, c_1, c_2, c_3)`$ collapses into one fixed $`4 \times 7`$ linear map $`M_{\text{rec}}`$ applied once per output strip; writing $`p_{01} := p_0 \oplus p_1`$, $`p_{34} := p_3 \oplus p_4`$, and $`p_{56} := p_5 \oplus p_6`$:*
+
+```math
+\begin{aligned}
+c_0 &= \mathtt{0x80}\, p_0 \oplus \mathtt{0xF3}\, p_2 \oplus \mathtt{0xBC}\, p_3 \oplus p_4 \oplus \mathtt{0x40}\, p_5 \oplus \mathtt{0x7C}\, p_6, \\
+c_1 &= \mathtt{0xC5}\, p_0 \oplus \mathtt{0x7D}\, p_2 \oplus \mathtt{0x61}\, p_3 \oplus \mathtt{0x63}\, p_4 \oplus \mathtt{0x76}\, p_5 \oplus \mathtt{0xB1}\, p_6, \\
+c_2 &= \mathtt{0x80}\, p_{01} \oplus \mathtt{0xBD}\, p_{34} \oplus \mathtt{0x3C}\, p_{56}, \\
+c_3 &= \mathtt{0xC5}\, p_{01} \oplus \mathtt{0x02}\, p_{34} \oplus \mathtt{0xC7}\, p_{56}.
+\end{aligned}
+```
+
+*Proof.* Because the seven evaluation nodes in $`\mathbb{F}_{2^8} \cup \{\infty\}`$ are pairwise distinct, Lagrange interpolation recovers $`P_a(t) P_b(t)`$ uniquely from $`(p_0, \dots, p_6)`$. Verification of $`U(\mathtt{0xC5}) = \mathtt{0xD5}`$ and $`\mathtt{0xC5} \cdot \mathtt{0xD5} = 1 \oplus \mathtt{0xC5}`$ follows directly from $`\mathtt{0xC5}^2 = \mathtt{0x20} = \alpha`$ and $`\alpha^{-1}\alpha = 1`$:
+
+```math
+U(\mathtt{0xC5}) = \alpha^{-1}(\gamma^2 \oplus \gamma) = 1 \oplus \alpha^{-1}\gamma = \mathtt{0xD5}, \qquad \gamma\, U(\mathtt{0xC5}) = \gamma \oplus \alpha^{-1}\gamma^2 = \gamma \oplus 1 = \mathtt{0xC4},
+```
+
+so $`P_a(\gamma) = a_0 \oplus a_1(1 \oplus \alpha^{-1}\gamma) \oplus \gamma a_2 \oplus (\gamma \oplus 1) a_3 = e_5`$ and $`P_a(\gamma \oplus 1) \oplus P_a(\gamma) = a_2 \oplus U(\gamma)\, a_3 = a_2 \oplus a_3 \oplus \gamma(\alpha^{-1} a_3)`$, confirming $`e_6`$. Finally, since $`t \mapsto t \oplus 1`$ leaves $`U(t)`$ invariant while shifting $`P(t)`$ by $`a_2 + a_3 U(t)`$, the odd-part sums $`(p_{01}, p_{34}, p_{56})`$ isolate $`(c_2, c_3)`$ directly via the bottom two rows of $`M_{\text{rec}}`$ (3 + 3 constant multiplies), while $`p_0, p_2, p_3, p_4, p_5, p_6`$ recover $`(c_0, c_1)`$ modulo $`U(t)^2 + U(t) + \mathtt{0x20}`$ (5 + 6 constant multiplies plus identity $`p_4`$)—giving **17 constant-multiply terms total** across all four rows $`(c_0, c_1, c_2, c_3)`$, amortized once across all accumulated sources. ■
+
+*(Because Proposition 2.1 specializes to canonical $`(\alpha, \beta) = (\mathtt{0x20}, \mathtt{0x2000})`$, implementations guard entry against custom tower parameters before routing multi-output barycentric sums into Toom-2.5; see [code_details.md §3.2 & §3.4](code_details.md#32-512-bit-avx-512gfni-native-leaves).)*
+
 ---
 
 ## 3. Additive FFTs & the Lin–Chung–Han (LCH) Novel Basis
@@ -744,6 +788,30 @@ Thus the unshifted novel-basis expansion $`\tilde{H}_{\text{blk}}(y) = \sum_{j=0
 - **Asymptotic Bulk Savings:** Cropped bulk inversion lowers bulk transform complexity from $`O(K \log T)`$ to **<i>O</i>(<i>K</i>(1 + log <i>q</i>))** (collapsing at $`q = 1`$ to pure linear scalar accumulation with zero leaf transforms).
 - **Exact Domain Preconditions & Outside-Parity Recovery:** Cropping is disabled under **Spillover** (where $`\deg Q_{B-1} \lt T - R`$ is permitted—whether $`Q_{B-1}`$ vanishes or not—and the intact-data identity $`P|_{\gamma \oplus V_t} = h_0^{\text{intact}} \oplus Q_{B-1}|_{\gamma \oplus V_t}`$ couples erased spillover data in $`[R, R + \text{spill}) \setminus [v, v + q)`$ to values of $`h_0`$ outside $`\Omega_v`$) and under **affine shifts $`\gamma \neq 0`$** (since Theorem 3.4's shifted-variable proof requires $`\mathbb{F}_2`$-linearity $`\omega_{a \oplus b} = \omega_a \oplus \omega_b`$ and unshifted twiddles, whereas $`\gamma \neq 0`$ gives $`\omega_a \oplus \omega_b = v(a \oplus b) \neq \omega_{a \oplus b}`$). Under Zero-Spillover full data+parity recovery with erased parities outside $`\Omega_v`$, because $`P|_{V_t} = h_0^{\text{intact}}`$ once all $`K`$ data shards are recovered, outside erased parities are restored cleanly via one of five exact options: widening $`(v, q)`$ to a single aligned covering subcoset $`\text{cov}_q \lt T`$ (when $`b + \lvert J(\text{cov})\rvert \le \text{cov}_q`$, keeping one bulk pass), direct barycentric accumulation when few outside parities exist, one small deferred cropped bulk pass $`I(T, q_{\text{out}})`$ over their covering subcoset $`[v_{\text{out}}, v_{\text{out}} + q_{\text{out}})`$ when $`q_{\text{out}} \lt T / 2`$, inline full-$`T`$ $`h_0`$ recovery when $`q_{\text{out}} \ge T / 2`$ or the outside-parity budget is exceeded, or masked parity re-encoding. *(See [code_details.md §4.3](code_details.md#43-algorithmic-fastpath-crossovers--dispatch-predicates) for the GF(2<sup>8</sup>), `PhiLCH16`, and `PhiLCH32` realizations.)*
 
+<a id="prop-deferred-shear"></a>
+**Proposition 3.1 (Pure-GF(2<sup>8</sup>) Deferred-Shear Factorization for Cropped Bulk IFFT &amp; High-Rate Encode).** *Consider an unshifted Cantor domain ($`\gamma = 0`$, unit derivatives $`\rho_j = \kappa_j = 1`$), choose integers $`0 \le \text{st}_0 \le \ell \le g`$, and split any displaced leaf or block shift index as $`\text{shift} = \text{hi} \oplus \text{lo}`$ with $`\text{lo} \in [0, 2^g)`$ and $`2^g \mid \text{hi}`$. For each stage $`\text{st} \in [\text{st}_0, \ell - 1]`$, define the uniform upper-triangular shear operator $`\mathbf{U}_{\text{st}}(h) := I_{2^{\ell - 1 - \text{st}}} \otimes \begin{pmatrix} 1 & h \\ 0 & 1 \end{pmatrix} \otimes I_{2^{\text{st}}}`$ acting strictly on index bit $`\text{st}`$ by $`(x, y) \mapsto (x \oplus h y,\; y)`$. Then the size-$`q = 2^\ell`$ inverse LCH transform factors identically as:*
+
+```math
+I_\ell(\text{hi} \oplus \text{lo}) \;=\; \left(\prod_{\text{st}=\text{st}_0}^{\ell - 1} \mathbf{U}_{\text{st}}\!\big(\bar{s}_{\text{st}}(\omega_{\text{hi}})\big)\right) \circ I_\ell^{(\text{st}_0 \dots \ell - 1)}(\text{lo}) \circ I_\ell^{(0 \dots \text{st}_0 - 1)}(\text{hi} \oplus \text{lo}).
+```
+
+*Moreover, because every $`\mathbf{U}_{\text{st}}(\bar{s}_{\text{st}}(\omega_{\text{hi}}))`$ is linear and depends solely on $`\text{hi}`$, it commutes past scalar leaf weights $`\alpha_m`$ and factors outside the sum over every group of leaves (or blocks) sharing the same upper index $`\text{hi}`$:*
+
+```math
+\bigoplus_{\text{lo}} \alpha_{\text{lo}}\, I_\ell(\text{hi} \oplus \text{lo})\, \mathbf{y}_{\text{lo}} \;=\; \left(\prod_{\text{st}=\text{st}_0}^{\ell - 1} \mathbf{U}_{\text{st}}\!\big(\bar{s}_{\text{st}}(\omega_{\text{hi}})\big)\right)\!\left(\bigoplus_{\text{lo}} \alpha_{\text{lo}}\, I_\ell^{(\text{st}_0 \dots \ell - 1)}(\text{lo})\, I_\ell^{(0 \dots \text{st}_0 - 1)}(\text{hi} \oplus \text{lo})\, \mathbf{y}_{\text{lo}}\right).
+```
+
+*Proof.* By §3.3, the inverse Radix-2 butterfly with twiddle $`w`$ acts on a pair $`(x', y')^\top`$ via $`B_{\text{inv}}(w) = \begin{pmatrix} 1 \oplus w & w \\ 1 & 1 \end{pmatrix}`$. Direct matrix multiplication in characteristic 2 gives:
+
+```math
+\begin{pmatrix} 1 & h \\ 0 & 1 \end{pmatrix} \begin{pmatrix} 1 \oplus w & w \\ 1 & 1 \end{pmatrix} = \begin{pmatrix} 1 \oplus w \oplus h & w \oplus h \\ 1 & 1 \end{pmatrix} = B_{\text{inv}}(w \oplus h).
+```
+
+Because $`\gamma = 0`$ makes $`a \mapsto \omega_a`$ and $`\bar{s}_{\text{st}}`$ both $`\mathbb{F}_2`$-linear, every stage-$`\text{st}`$ butterfly twiddle splits as $`\bar{s}_{\text{st}}(\omega_{\text{hi} \oplus \text{lo} \oplus i}) = \bar{s}_{\text{st}}(\omega_{\text{hi}}) \oplus \bar{s}_{\text{st}}(\omega_{\text{lo} \oplus i})`$, where $`h_{\text{st}} := \bar{s}_{\text{st}}(\omega_{\text{hi}})`$ is independent of $`i \in [0, q)`$. Hence the full stage-$`\text{st}`$ inverse operator factors as $`L_{\text{st}}(\text{hi} \oplus \text{lo}) = \mathbf{U}_{\text{st}}(h_{\text{st}})\, L_{\text{st}}(\text{lo})`$. For any higher stage $`\text{st}' \gt \text{st}`$, flipping bit $`\text{st}`$ of $`i`$ adds $`v_{\text{st}} \in V_{\text{st}'} = \ker \bar{s}_{\text{st}'}`$, leaving every stage-$`\text{st}'`$ twiddle $`\bar{s}_{\text{st}'}(\omega_{\text{lo} \oplus i})`$ invariant; thus $`L_{\text{st}'}(\text{lo})`$ acts identically across the two halves of bit $`\text{st}`$ and commutes with $`\mathbf{U}_{\text{st}}(h_{\text{st}})`$. Distinct shears $`\mathbf{U}_{\text{st}}`$ and $`\mathbf{U}_{\text{st}'}`$ act on disjoint tensor factors and commute pairwise. Sliding all $`\mathbf{U}_{\text{st}}(h_{\text{st}})`$ ($`\text{st} = \text{st}_0, \dots, \ell - 1`$) left past all higher local stages and pulling the common linear operator outside the $`\alpha_{\text{lo}}`$-weighted group sum completes the proof. ■
+
+- **Exact Pure-GF(2<sup>8</sup>) Group Regimes:** On canonical `PhiLCH16` and `PhiLCH32` bases, every $`\bar{s}_{\text{st}}(V_8) \subseteq \mathbb{F}_{2^8}`$ for $`\text{st} \in [0, 7]`$ (`256`-shard groups, $`g = 8`$, $`\text{st}_0 = 0`$, $`0 \le \ell \le 8`$), so **all** local leaf stages $`0 \dots \ell - 1`$ execute purely in $`\mathbb{F}_{2^8}`$. Moreover, because $`V_9 = V_8 \oplus \mathbb{F}_2 u`$ satisfies $`s_1(u) = u^2 + u = \alpha \in \mathbb{F}_{2^8}`$ and every $`s_{\text{st}} \in \mathbb{F}_{2^8}[x]`$ ($`\text{st} \ge 1`$) factors through $`s_1`$, we have $`\bar{s}_{\text{st}}(V_9) \subseteq \mathbb{F}_{2^8}`$ for every $`\text{st} \in [1, 8]`$ (`512`-shard groups, $`g = 9`$, $`\text{st}_0 = 1`$, requiring $`1 \le \ell \le 9`$; note $`q = 1`$ / $`\ell = 0`$ is excluded since stage `0` does not exist). In the 512-shard regime, stage `0` remains a full shifted stage (as $`s_0(u) = u \notin \mathbb{F}_{2^8}`$ at local shift `256`), while stages $`1 \dots \ell - 1`$ execute purely in $`\mathbb{F}_{2^8}`$ and the higher-field $`\mathbb{F}_{2^{16}}`$ / $`\mathbb{F}_{2^{32}}`$ shears amortize once per $`256/q`$ or $`512/q`$ leaves!
+- **Unified High-Rate Systematic Encode Specialization:** Setting $`q = T`$ ($`\ell = t`$) and $`\alpha_{\text{lo}} \equiv 1`$ applies Proposition 3.1 directly to HighRate Zero-Spillover systematic encoding ($`h_0 = \mathrm{FFT}_T(\bigoplus_{\text{blk}=1}^{B-1} I_t(\text{blk}\cdot T)\, \mathbf{d}_{\text{blk}}, 0)`$): for $`t \in [2, 6]`$, `256`-shard groups ($`g = 8, \text{st}_0 = 0`$) run all local stages $`0 \dots t - 1`$ in pure GF(2<sup>8</sup>), while `512`-shard groups ($`g = 9, \text{st}_0 = 1`$) run a full shifted stage `0` followed by pure-GF(2<sup>8</sup>) stages $`1 \dots t - 1`$, with one deferred upper shear applied per group. *(See [code_details.md §4.3](code_details.md#43-algorithmic-fastpath-crossovers--dispatch-predicates).)*
+
 ---
 
 ## 4. Subfield-Collapsed Tower-LCH (`PhiLCH16` & `PhiLCH32`)
@@ -890,6 +958,66 @@ G_{r, j} = \frac{s_t(z_j)}{y_r \oplus z_j} \;\in\; \mathbb{F}_{2^{16}}
 3. *Full 9-multiply $`\mathbb{F}_{2^{32}}`$ accumulation is needed at most for the $`K_{\text{tail}} := \max(0, K + T - 65{,}536)`$ surviving bulk shards with $`p \ge 65{,}536`$. On near-$`2^{16}`$ high-rate stripes this tail is a tiny fraction (for example, $`1.6\%`$ of shards at $`K = 65{,}537, R = 1{,}000`$ and $`0.008\%`$ at $`K = 65{,}537, R = 4`$; by contrast, $`K_{\text{tail}} / K`$ grows with $`K`$ and $`T`$, reaching $`50.0\%`$ at $`K = 65{,}537, T = 32{,}768`$). Finally, an exact $`\mathbb{F}_{2^{32}}`$ post-solve recovers all erased shards from the accumulated residual rows: an $`O(e_D^2)`$ scaled-Cauchy inverse for $`e_D`$ data-only erasures in barycentric recovery, or a Vandermonde inverse for $`e = e_D + e_P`$ total erasures in dual-Lagrange power-sum recovery (where surviving data and parity shards with $`p \lt 65{,}536`$ likewise accumulate inside $`\mathbb{F}_{2^{16}}`$).* ■
 
 *(See [code_details.md §4.3](code_details.md#43-algorithmic-fastpath-crossovers--dispatch-predicates) for the 128 B + 64 B quarter-lane tail layout and portable fallback.)*
+
+<a id="thm-transposed-cauchy"></a>
+### 4.7 High-Rate Transposed Product-Tree Inverse Cauchy &amp; 1-Column Char-2 Derivative Normalization
+
+In HighRate erasure decoding (Theorem 3.3) and HighRate Shard-EC Path B recovery (Section 6.4), recovering $`b`$ erased or dirty data shards scattered across many distinct bulk blocks via standard Alg 5 evaluates $`Z_0`$ and $`\Lambda'_{\text{red}}`$ on every dirty bulk block or size-$`q`$ subcoset—costing $`O(n_{\text{dirty}} \cdot q \log q)`$ transform work even when each dirty subcoset holds only one target shard. When $`n_{\text{dirty}} \gg \log b`$, transposing the evaluation operator into a **binary product-tree inverse Cauchy transform** $`U^\top`$ evaluates all $`b`$ target shards simultaneously in $`O(q \log q + b \log^2 b)`$ operations and eliminates all bulk derivative FFTs via a single characteristic-2 scalar pass.
+
+**Theorem 4.3 (Transposed Spectral $`U^\top`$ Recovery &amp; 1-Column Characteristic-2 Derivative Normalization).** *On an unshifted unit-derivative Cantor domain ($`\gamma = 0`$, $`\rho_j = \kappa_j = 1`$), let $`E = \{x_0, \dots, x_{b-1}\}`$ be the $`b \ge 1`$ erased or dirty data coordinates, let $`\Omega_v = \omega_v \oplus V_\ell`$ ($`q = 2^\ell`$, $`b \le q \le T`$) be an aligned Block-0 subcoset, and let $`O \subseteq \Omega_v`$ ($`\lvert O \rvert \ge b`$) be the observed clean parity points inside $`\Omega_v`$ (disjoint from $`E`$). Define the monic polynomials:*
+
+```math
+P(x) := \prod_{i=0}^{b-1} (x \oplus x_i), \qquad D(x) := \prod_{u \in O} (x \oplus u), \qquad C(x) := \prod_{w \in \Omega_v \setminus O} (x \oplus w),
+```
+
+*so that $`D(x) C(x) = s_\ell(x \oplus \omega_v)`$ identically in $`\mathbb{F}[x]`$. For any vector $`\eta \in \mathbb{F}^q`$ supported on $`O`$, define the **transposed spectral operator** $`U^\top : \mathbb{F}^q \to \mathbb{F}^b`$ by:*
+
+```math
+(U^\top \eta)_i \;:=\; \sum_{u \in O} \eta_u \, \frac{P(u)}{u \oplus x_i} \qquad (0 \le i \lt b).
+```
+
+*Then:*
+
+1. **Exact Target Magnitude Recovery (Uniform Bulk &amp; Spillover):** *Let $`R_u`$ be the observed clean parity residual on $`u \in O`$ ($`R_u = h_0(u) \oplus P_{\text{code}}(u)`$ in HighRate Zero-Spillover Alg 5, or $`R_u = \mathrm{Syn}[r] / R(r)`$ in Shard-EC HighRate Path B using Section 5.3's parity row factor $`R(r)`$), and set $`\eta_u^{\text{pay}} := R_u \, C(u)`$ for $`u \in O`$ ($`0`$ outside $`O`$). Then every target data symbol $`E_i`$ satisfies:*
+
+```math
+E_i \;=\; \frac{1}{\mathrm{tf}(x_i) \cdot \big(P'(x_i) / D(x_i)\big)} \cdot \big(U^\top \eta^{\text{pay}}\big)_i \qquad (0 \le i \lt b),
+```
+
+   *where $`\mathrm{tf}(x_i) = s_t(x_i)`$ in HighRate Zero-Spillover, and in HighRate Spillover $`\mathrm{tf}(x_i) = s_t(x_i) / Q_d(x_i)`$ on bulk data shards and $`\mathrm{tf}(x_i) = 1 / Q'_d(x_i)`$ on Block-0 spillover data shards (matching Section 5.3's column factor $`C(d)`$).*
+
+2. **1-Column Characteristic-2 Derivative Normalization (Zero Bulk Derivative FFTs):** *Form the single scalar vector $`\eta_u^{(0)} := \sqrt{C(u) / P(u)}`$ on $`u \in O`$ ($`0`$ outside $`O`$, computed via recursive 1-multiply tower square root). Applying $`U^\top`$ once to the scalar column $`\eta^{(0)}`$ yields every normalization ratio simultaneously:*
+
+```math
+\Big(\big(U^\top \eta^{(0)}\big)_i\Big)^2 \;=\; \frac{P'(x_i)}{D(x_i)} \qquad (0 \le i \lt b).
+```
+
+3. **Recursive $`O(q \log q + b \log^2 b)`$ Binary Product-Tree Evaluation via Shift-Interpolation Symmetry:** *Partition $`E = E_L \sqcup E_R`$ into balanced halves at an internal tree node with parent grid $`\Omega = \omega_v \oplus V_{k_g}`$ ($`g = 2^{k_g}`$), sibling polynomials $`P = P_L P_R`$, and child grid sizes $`f_L = 2^{k_L} := 2^{\lceil \log_2 \lvert E_L \rvert \rceil}`$ and $`f_R = 2^{k_R} := 2^{\lceil \log_2 \lvert E_R \rvert \rceil}`$ (so $`f_L, f_R \mid g`$, $`\lvert E_L \rvert \le f_L`$, and $`\lvert E_R \rvert \le f_R`$). Write $`F_f(a)`$ and $`I_f(a)`$ for size-$`f`$ forward and inverse LCH transforms at shift $`a`$. Then restricting $`\eta`$ to child $`L`$ (and symmetrically to $`R`$ with $`P_L, f_R, k_R`$) satisfies:*
+
+```math
+\eta_L \;=\; (\eta \cdot P_R)\big|_{\omega_v \oplus V_{k_L}} \;\oplus\; F_{f_L}(v)\!\left(\bigoplus_{\substack{\delta = f_L \\ f_L \mid \delta}}^{g - f_L} I_{f_L}(v \oplus \delta)\, (\eta \cdot P_R)\big|_{\omega_{v \oplus \delta} \oplus V_{k_L}}\right).
+```
+
+   *Given precomputed $`C(u), P(u)`$ on $`O`$, both sibling polynomial extension and the recursive $`U^\top`$ evaluation execute in $`O(q \log q + b \log^2 b)`$ field operations.*
+
+*Proof.*
+- **Part 1:** For every clean observed parity $`u \in O`$, the unified scaled-Cauchy relation (§5.3) gives $`R_u = \sum_{j=0}^{b-1} \frac{\mathrm{tf}(x_j)\, E_j}{u \oplus x_j}`$. Define the polynomial $`H(t) := P(t) \sum_{j=0}^{b-1} \frac{\mathrm{tf}(x_j)\, E_j}{t \oplus x_j}`$, which satisfies $`\deg H \le b - 1 \lt \lvert O \rvert = \deg D`$, $`H(u) = P(u)\, R_u`$ on every $`u \in O`$ ($`O \cap E = \emptyset`$), and $`H(x_i) = P'(x_i)\, \mathrm{tf}(x_i)\, E_i`$ on every $`x_i \in E`$. Differentiating $`D(t) C(t) = s_\ell(t \oplus \omega_v)`$ with $`s'_\ell \equiv 1`$ at any root $`u \in O`$ of $`D`$ gives $`D'(u) C(u) = 1 \implies 1 / D'(u) = C(u)`$. Lagrange-interpolating $`H(t)`$ on the $`\lvert O \rvert`$ roots of $`D(t)`$ and evaluating at $`x_i \in E`$ therefore yields $`P'(x_i)\, \mathrm{tf}(x_i)\, E_i = H(x_i) = D(x_i) \sum_{u \in O} \frac{R_u C(u) P(u)}{u \oplus x_i} = D(x_i)\,(U^\top \eta^{\text{pay}})_i`$—never dividing by $`C(x_i)`$, so the identity holds uniformly for every target $`x_i \in E`$ disjoint from $`O`$, including both bulk targets and Block-0 spillover data targets (whether they lie inside or outside $`\Omega_v`$).
+- **Part 2:** Using the same identity $`C(u) = 1 / D'(u)`$ ($`u \in O`$) and applying Freshman's Dream in characteristic 2 to $`(U^\top \eta^{(0)})_i`$ yields:
+
+```math
+\Big(\big(U^\top \eta^{(0)}\big)_i\Big)^2 \;=\; \sum_{u \in O} \frac{C(u)}{P(u)} \cdot \frac{P(u)^2}{(u \oplus x_i)^2} \;=\; \sum_{u \in O} \frac{P(u)}{D'(u)\,(u \oplus x_i)^2}.
+```
+
+  Now consider the rational function $`r(t) := \frac{P(t)}{D(t)(t \oplus x_i)^2}`$. Because $`P(x_i) = 0`$, write $`P(t) = (t \oplus x_i) Q(t)`$ with $`Q(x_i) = P'(x_i)`$, so $`r(t) = \frac{Q(t)}{D(t)(t \oplus x_i)}`$ has degree $`\deg Q = b - 1 \lt \lvert O \rvert + 1 - 1 = \deg(D(t)(t \oplus x_i)) - 1`$ (as $`\lvert O \rvert \ge b`$). Therefore the sum of all residues of $`r(t)`$ over $`\mathbb{F}`$ vanishes. Its poles are simple at $`t = u \in O`$ (residue $`\frac{P(u)}{D'(u)(u \oplus x_i)^2}`$) and simple at $`t = x_i`$ (residue $`\frac{Q(x_i)}{D(x_i)} = \frac{P'(x_i)}{D(x_i)}`$); in characteristic 2, equating the sum of residues to zero gives $`\sum_{u \in O} \frac{P(u)}{D'(u)(u \oplus x_i)^2} = \frac{P'(x_i)}{D(x_i)}`$.
+- **Part 3:** For any $`x_i \in E_L`$, the quotient $`h(u) := P_L(u) / (u \oplus x_i)`$ is a polynomial of degree $`\lvert E_L \rvert - 1 \lt f_L`$. Hence its evaluations on every subcoset $`\omega_{v \oplus \delta} \oplus V_{k_L}`$ ($`f_L \mid \delta`$) are determined from $`h|_{\omega_v \oplus V_{k_L}}`$ by $`h|_{\delta} = M_\delta \, h|_0`$, where $`M_0 = I_{f_L}`$ for $`\delta = 0`$ and $`M_\delta := F_{f_L}(v \oplus \delta) I_{f_L}(v)`$ for $`\delta \in \{f_L, 2 f_L, \dots, g - f_L\}`$. By unit-derivative Lagrange interpolation on $`\omega_v \oplus V_{k_L}`$ ($`k_L := \log_2 f_L`$, $`\gamma = 0`$), entry $`(r, s)`$ of $`M_\delta`$ for $`\delta \neq 0`$ is:
+
+```math
+(M_\delta)_{r, s} \;=\; \frac{s_{k_L}(\omega_{v \oplus \delta \oplus r} \oplus \omega_v)}{\omega_{v \oplus \delta \oplus r} \oplus \omega_{v \oplus s}} \;=\; \frac{s_{k_L}(\omega_\delta)}{\omega_\delta \oplus \omega_{r \oplus s}} \;=\; (M_\delta)_{s, r} \;=\; \big(F_{f_L}(v)\, I_{f_L}(v \oplus \delta)\big)_{s, r}.
+```
+
+  Thus $`M_\delta^\top = F_{f_L}(v)\, I_{f_L}(v \oplus \delta)`$ identically for $`\delta \neq 0`$ (in fact $`M_\delta = M_\delta^\top = M_\delta^{-1}`$ is a symmetric involution, alongside $`M_0^\top = I_{f_L}`$). Taking the adjoint in $`(U^\top \eta)_i = \sum_{\delta} \langle (\eta P_R)|_{\delta},\; M_\delta h|_0 \rangle = \langle \sum_{\delta} M_\delta^\top (\eta P_R)|_{\delta},\; h|_0 \rangle`$ and factoring $`F_{f_L}(v)`$ outside the $`\delta \ge f_L`$ sum yields the exact restriction formula. Because $`\deg P_L = \lvert E_L \rvert \le f_L`$ is monic, sibling evaluations $`P_L`$ on $`\Omega`$ extend from $`f_L`$ to $`g`$ via $`F_{f_L}(v \oplus \delta) I_{f_L}(v)`$ (XORing the constant $`s_{k_L}(\omega_\delta)`$ when $`\lvert E_L \rvert = f_L`$). With balanced splits $`f_J = 2^{\lceil \log_2 \lvert E_J \rvert \rceil}`$, the root level shrinks $`q \to O(b)`$ in $`O(q \log b) \le O(q \log q)`$ operations and the remaining $`O(\log b)`$ levels sum to $`O(b \log^2 b)`$ operations for both sibling extension and $`U^\top`$ evaluation. ■
+
+*(See [code_details.md §4.3](code_details.md#43-algorithmic-fastpath-crossovers--dispatch-predicates) for the bounded-stack `PhiLCH32` product-tree realization with on-the-fly small-subtree recomputation, and [code_details.md §5.4](code_details.md#54-repair-path-selection-sub-tiling--slab-lifecycle) for its `Shard-EC` High-Rate Path B realization across all three LCH families.)*
 
 ---
 
@@ -1131,6 +1259,46 @@ G_{r, j} = \frac{R(r)\, C(j)}{y_r \oplus x_j} \qquad (0 \le r \lt R,\; 0 \le j \
    *which uniquely determines $`x_{j^*}`$ (and hence data slot $`j^*`$) in $`O(1)`$ field operations—completely bypassing linear projection, GRS syndrome extraction, key-equation solving, and root finding.*
 3. **Deterministic Full-$`R`$-Row Certification (Zero False Acceptance Within Radius):** *Before modifying any shard byte, every lane across **all** $`R`$ syndrome rows is checked deterministically against exact rank-1 consistency: $`\mathrm{Syn}[r] \equiv (G_{r, j^*} / G_{0, j^*})\, \mathrm{Syn}[0]`$ for every $`r \in [1, R)`$ (data candidate $`j^*`$, recovering error vector $`\hat{\Delta} = G_{0, j^*}^{-1} \mathrm{Syn}[0]`$) or $`\mathrm{Syn}[r] \equiv 0`$ for every $`r \neq r^*`$ (parity candidate $`K + r^*`$, recovering $`\hat{\Delta} = \mathrm{Syn}[r^*]`$). Because $`d_{\min} = R + 1`$, any single-error candidate differs from any true error pattern of weight $`e_{\text{true}}`$ in at most $`e_{\text{true}} + 1`$ coordinates, so Theorem 5.1 guarantees zero silent miscorrection and clean fallback to the general projection and key-equation cascade for every multi-error pattern with $`2 \le e_{\text{true}} \le R - 1`$ (in particular every in-radius pattern $`2 e_{\text{true}} \le R`$), as well as for any non-Cauchy matrix whose candidate column fails full-$`R`$-row consistency; conversely, as for any bounded-distance decoder, out-of-radius patterns with $`e_{\text{true}} \ge R`$ can collide with a weight-1 syndrome.* ■
 
+<a id="prop-narrow-prefix"></a>
+**Tier 0.75 (Narrow-Prefix Multi-Row Discovery via Annihilated Moments &amp; Stacked Hankel Recurrence, <i>e</i> ≤ 4):**
+
+When $`R`$ is large (hundreds or thousands of parity rows) and an in-radius stripe ($`2 e_{\text{true}} + s_D + s_P \le R`$) suffers at most $`h := \min(4, e_{\max})`$ prefix-active unknown shard corruptions alongside $`s_D \le 8`$ known data erasures, full-$`R`$ linear projection and length-$`R`$ GRS syndrome extraction touch all $`R`$ rows of $`\mathrm{Syn}`$ before discovering the error locations. On any unified scaled-Cauchy code (Proposition 6.1), a narrow prefix of $`m := 2 h + s_D \lt R`$ surviving parity rows suffices to discover all $`u \le h`$ prefix-active errors deterministically.
+
+**Proposition 6.2 (Narrow-Prefix Annihilated Moments &amp; Stacked Hankel Recurrence).** *Consider any non-RAID-6 systematic scaled-Cauchy family $`G_{r, j} = R(r)\, C(j) / (y_r \oplus x_j)`$ with $`e_{\max} = \lfloor (R - s_D - s_P) / 2 \rfloor \ge 1`$ ($`2 e_{\max} + s_D + s_P \le R`$), $`s_D \le 8`$, $`h := \min(4, e_{\max})`$, $`m := 2 h + s_D \lt R`$, and at least $`m`$ surviving parity rows. Let $`B = \{B_0, \dots, B_{m-1}\}`$ be the first $`m`$ surviving parity rows with evaluation points $`b_i := y_{B_i}`$, let $`Q(X) := \prod_{i=0}^{m-1} (X \oplus b_i)`$, and define the partial-fraction row weights:*
+
+```math
+w_i \;:=\; \frac{1}{R(B_i)\, Q'(b_i)} \qquad (0 \le i \lt m).
+```
+
+*For any column vector $`\mathbf{z} = (z_0, \dots, z_{m-1})^\top`$ drawn from a column basis of the $`m`$-row prefix $`\mathrm{Syn}[B_0 \dots B_{m-1}]`$, form the $`m`$ power moments and convolve them with the monic known-data-erasure annihilator $`A(X) := \prod_{d \in \mathcal{I}_{\text{er}, D}} (X \oplus x_d) = \sum_{a=0}^{s_D} A_a X^a`$:*
+
+```math
+M_j \;:=\; \bigoplus_{i=0}^{m-1} w_i \, z_i \, b_i^j \quad (0 \le j \lt m), \qquad T_j \;:=\; \bigoplus_{a=0}^{s_D} A_a \, M_{j + a} \quad (0 \le j \lt 2 h).
+```
+
+*Then:*
+1. **Pure Geometric Power-Sum Form &amp; Erasure Annihilation:** *Every known data erasure $`d \in \mathcal{I}_{\text{er}, D}`$ is annihilated identically in $`T_j`$, leaving strictly the unknown prefix-active error slot set $`\mathcal{E}_{\text{pref}} := \mathcal{E}_D \cup \{K + B_{i^*} : i^* \in \mathcal{E}_{P, B}\}`$ of size $`u := \lvert \mathcal{E}_{\text{pref}} \rvert`$, with pairwise-distinct GRS evaluation points $`\xi_s \in \mathbb{F}`$ ($`\xi_d := x_d`$ for $`d \in \mathcal{E}_D`$ and $`\xi_{K + B_{i^*}} := b_{i^*}`$ for $`i^* \in \mathcal{E}_{P, B}`$), such that $`T_j = \bigoplus_{s \in \mathcal{E}_{\text{pref}}} c_s \, \xi_s^j`$ ($`0 \le j \lt 2 h`$; $`0^0 = 1`$).*
+2. **Stacked Hankel Recurrence &amp; Uniqueness ($`u \le h \le 4`$):** *Let $`T^{(0)}, \dots, T^{(\rho - 1)}`$ be all nonzero annihilated moment sequences extracted from a full column basis of the $`m`$-row prefix across the tile. Assume the true prefix-active error count satisfies $`u \le h`$ (with every $`s \in \mathcal{E}_{\text{pref}}`$ nonzero on at least one tile lane):*
+   - *When $`\rho = 0`$, we have $`u = 0`$ identically (empty locator $`\Lambda(X) = 1`$: only known data erasures or outside-prefix parity errors are active).*
+   - *When $`\rho \ge 1`$ ($`1 \le u \le h`$), the monic forward locator $`\Lambda(X) = X^u \oplus \bigoplus_{j=0}^{u-1} \Lambda_j X^j = \prod_{s \in \mathcal{E}_{\text{pref}}} (X \oplus \xi_s)`$ is the **unique** minimal-degree solution (no degree $`L \lt u`$ solves the system) to the square or overdetermined $`\big(\rho (2 h - u)\big) \times u`$ linear system:*
+
+```math
+\bigoplus_{j=0}^{u-1} \Lambda_j \, T_{t + j}^{(c)} \;=\; T_{t + u}^{(c)} \qquad (0 \le c \lt \rho,\;\; 0 \le t \lt 2 h - u),
+```
+
+   *whose $`u`$ roots are extracted directly in closed form by the degree-$`1 \dots 4`$ solvers of Section 6.3 and filtered to map to $`u`$ distinct surviving shard slots disjoint from $`\mathcal{I}_{\text{er}}`$ (with $`\Lambda = 1`$ when $`\rho = 0`$; note that an out-of-radius pattern with $`u \gt h`$ can lie in the kernel of the $`m`$-row prefix and yield $`\rho = 0`$ or a spurious low-degree locator, which is caught by Step 3 whenever the total error weight stays within $`e_{\text{true}} \le e_{\max}`$).*
+3. **Deterministic Full-$`R`$ Verification &amp; Outside-Prefix Parity Capture:** *Solving the $`m_D \times m_D`$ submatrix on clean prefix rows ($`m_D := s_D + \lvert \mathcal{E}_D \rvert \le 12`$; with $`\hat{E}_D \equiv 0`$ when $`m_D = 0`$) recovers candidate data masks $`\hat{E}_D`$. Requiring exact zero residual on every remaining clean prefix row $`r \le B_{m-1}`$ and recording any mismatching surviving outside-prefix parity rows ($`r \gt B_{m-1}`$) up to the remaining error budget deterministically certifies every surviving row across all $`R`$ parity rows; if the prefix rank exceeds $`h + s_D`$, no valid distinct-root locator in $`u \in [0, h]`$ passes filtering, or total discovered errors exceed $`e_{\max}`$, decoding falls back cleanly to general projection and key-equation solving—preserving Theorem 5.1 zero silent miscorrection under $`2 e_{\max} + s_D + s_P \le R`$.*
+
+*Proof.* For any data shard $`d \in [0, K)`$, its evaluation point $`x_d`$ is distinct from $`\{b_0, \dots, b_{m-1}\}`$. Consider the rational function $`Z^j / \big(Q(Z)(Z \oplus x_d)\big)`$ for $`0 \le j \lt m`$: because $`j \le m - 1 \lt \deg\big(Q(Z)(Z \oplus x_d)\big) - 1 = m`$, the sum of its residues over $`\mathbb{F}`$ vanishes, yielding the characteristic-2 partial-fraction identity:
+
+```math
+\sum_{i=0}^{m-1} \frac{b_i^j}{Q'(b_i)(b_i \oplus x_d)} \;=\; \frac{x_d^j}{Q(x_d)} \qquad (0 \le j \lt m).
+```
+
+Multiplying row $`i`$ of $`z_i = \big(\bigoplus_{d} \frac{R(B_i) C(d)}{b_i \oplus x_d} E_D[d]\big) \oplus E_P[B_i]`$ by $`w_i b_i^j`$ cancels $`R(B_i)`$ and gives $`M_j = \bigoplus_{d} \frac{C(d) E_D[d]}{Q(x_d)} x_d^j \oplus \bigoplus_{i^*} w_{i^*} E_P[B_{i^*}] b_{i^*}^j`$. Convolving with $`A(X)`$ multiplies each term at point $`\xi_s`$ by $`A(\xi_s)`$, which vanishes identically for every $`d \in \mathcal{I}_{\text{er}, D}`$ and is nonzero on every unknown slot $`s \in \mathcal{E}_{\text{pref}}`$, proving Part 1. For Part 2, every $`s \in \mathcal{E}_{\text{pref}}`$ satisfies $`\Lambda(\xi_s) = 0 \implies \xi_s^{t+u} = \bigoplus_{j=0}^{u-1} \Lambda_j \xi_s^{t+j}`$, so linearly combining with amplitudes $`c_s^{(c)}`$ confirms existence of the degree-$`u`$ recurrence. For uniqueness and minimal degree when $`u \le h`$, note that for any candidate degree $`L \in [1, u]`$ and basis column $`c`$, the $`(2 h - L) \times L`$ Hankel block factors as $`H_L^{(c)} = V_{2h - L}\, \mathrm{diag}\!\big(c_s^{(c)}\big)\, V_L^\top`$ where $`V_k := [\xi_s^j]_{0 \le j \lt k,\, s \in \mathcal{E}_{\text{pref}}}`$. Because $`u \le h`$ implies $`2 h - L \ge u`$, $`V_{2h - L}`$ has full column rank $`u`$, and because the column basis spans all tile lanes (so every active slot $`s \in \mathcal{E}_{\text{pref}}`$ has $`c_s^{(c)} \neq 0`$ in at least one column $`c`$, while $`s_D + u \le s_D + h \lt m`$ guarantees distinct active columns on the $`m`$-row prefix are linearly independent), the stacked Hankel system has full column rank $`u`$ at $`L = u`$ (giving unique $`\Lambda(X)`$), is inconsistent for every $`L \lt u`$ (since a nonzero degree-$`L`$ polynomial vanishes on at most $`L \lt u`$ points), and yields $`\rho = 0`$ if and only if $`u = 0`$. Finally, Part 3 checks every surviving parity row across all $`R`$ rows against $`\hat{E}_D`$, so any accepted solution is a valid codeword within distance $`\le e_{\max}`$ of the received stripe, inheriting Theorem 5.1 uniqueness identically. ■
+
+*(See [code_details.md §5.3](code_details.md#53-projection-deterministic-atomic-min-lane-sync--solver-thresholds) for the packet-0-first streaming RCEF column-basis builder and narrow-prefix budgets.)*
+
 **Tier 1 (Closed-Form <i>e</i> ≤ 2, <i>R</i>′ ≥ 2):**
 - *<i>e</i> = 1:* $`\tilde{S}_0 \neq 0, \tilde{S}_{1 \dots R'-1} = 0 \implies \Lambda(X) = X`$; or $`\tilde{S}_0, \tilde{S}_1 \neq 0`$ with $`\tilde{S}_t = (\tilde{S}_1 / \tilde{S}_0) \tilde{S}_{t-1}`$ for all <i>t</i> ∈ [2, <i>R</i>′) ⇒ $`\Lambda(X) = X \oplus (\tilde{S}_1 / \tilde{S}_0)`$.
 - *<i>e</i> = 2 (<i>R</i>′ ≥ 4):* Single unified Hankel determinant $`\Delta_2 := \tilde{S}_0 \tilde{S}_2 \oplus \tilde{S}_1^2 \neq 0`$ yields $`\Lambda(X) = X^2 \oplus \Lambda_1 X \oplus \Lambda_2`$ with:
@@ -1242,7 +1410,7 @@ z\big[T - (R - u) \dots T - 1\big] \equiv 0 \iff \mathrm{Res}[r] \equiv 0 \quad 
 - *(⇒, consistency implies zero tail):* Suppose $`\mathrm{Syn}|_{\mathcal{V}_P} = G_{\mathcal{V}_P, \mathcal{U}_D} \mathbf{E}_D`$ for some $`\mathbf{E}_D`$ supported on $`\mathcal{U}_D`$, and let <i>P</i><sub>err</sub>(<i>X</i>) be the systematic codeword polynomial encoding ($`\mathbf{E}_D`$, <i>G</i><sub>sys</sub> $`\mathbf{E}_D`$). Because <i>P</i><sub>err</sub>(<i>ω</i><sub><i>c</i></sub>) = 0 on every clean or shortened bulk coordinate while Λ<sub>B</sub>(<i>ω</i><sub><i>c</i></sub>) = 0 on every dirty bulk coordinate, <i>U</i>(<i>X</i>) := <i>s</i><sub><i>n</i></sub>(<i>X</i>) / <i>s</i><sub><i>t</i></sub>(<i>X</i>) (degree <i>N</i><sub>par</sub> − <i>T</i>) divides <i>P</i><sub>err</sub>(<i>X</i>) Λ<sub>B</sub>(<i>X</i>): write <i>P</i><sub>err</sub>(<i>X</i>) Λ<sub>B</sub>(<i>X</i>) = <i>U</i>(<i>X</i>) <i>Q</i>(<i>X</i>). Counting degrees in both layouts—Zero-Spillover (deg <i>P</i><sub>err</sub> &lt; <i>N</i><sub>par</sub> − <i>T</i>, deg Λ<sub>B</sub> = <i>u</i> + <i>T</i> − <i>R</i>) and Spillover (deg <i>P</i><sub>err</sub> &lt; <i>N</i><sub>par</sub> − <i>R</i>, deg Λ<sub>B</sub> = <i>u</i>)—gives deg <i>Q</i> &lt; <i>T</i> − (<i>R</i> − <i>u</i>). On Block 0 (<i>V</i><sub><i>t</i></sub>), <i>U</i>(<i>ω</i><sub><i>i</i></sub>) ≡ 1, so <i>Q</i>(<i>ω</i><sub><i>i</i></sub>) = <i>P</i><sub>err</sub>(<i>ω</i><sub><i>i</i></sub>) Λ<sub>B</sub>(<i>ω</i><sub><i>i</i></sub>) matches Syn[<i>r</i>] · <i>λ</i><sub>par</sub>[<i>r</i>] on $`\mathcal{V}_P`$ and vanishes on $`\mathcal{U}_P \cup [R, T)`$. Hence <i>z</i>(<i>X</i>) ≡ <i>Q</i>(<i>X</i>) and <i>z</i>[<i>T</i> − (<i>R</i> − <i>u</i>) … <i>T</i> − 1] ≡ 0.
 - *(⇐, zero tail implies consistency):* Any polynomial <i>z</i>(<i>X</i>) of degree &lt; <i>T</i> − (<i>R</i> − <i>u</i>) = <i>u</i><sub><i>D</i></sub> + <i>u</i><sub><i>P</i></sub> + (<i>T</i> − <i>R</i>) vanishing at the <i>u</i><sub><i>P</i></sub> + (<i>T</i> − <i>R</i>) distinct points of $`\mathcal{U}_P \cup [R, T)`$ lies in a subspace of exact dimension <i>u</i><sub><i>D</i></sub>. Because <i>λ</i><sub>par</sub>[<i>r</i>] ≠ 0 on every $`r \in \mathcal{V}_P`$, the linear map $`\mathrm{Syn}|_{\mathcal{V}_P} \mapsto z`$ is injective; thus the kernel of the (<i>R</i> − <i>u</i>)-coefficient tail check inside $`\mathbb{F}^{\mathcal{V}_P}`$ has dimension at most <i>u</i><sub><i>D</i></sub>. Because the MDS image $`\mathrm{im}(G_{\mathcal{V}_P, \mathcal{U}_D})`$ lies inside this kernel and has full column rank <i>u</i><sub><i>D</i></sub> ≤ <i>R</i> − <i>u</i><sub><i>P</i></sub>, the two subspaces coincide identically. ■
 
-Verify-Only therefore executes **zero** IFFTs when <i>u</i> = <i>R</i> (empty check tail) and only **one size-<i>T</i> IFFT<sub>0</sub>** per sub-tile when <i>u</i> &lt; <i>R</i> (zero bulk FFT<sub>`blk`</sub> passes), and Commit directly evaluates <i>z</i> on dirty bulk blocks (Theorem 3.2 Step 3) and <i>z</i>′ on dirty Block-0 slots (Theorem 3.2 Step 4)—see [code_details.md §5.4](code_details.md#54-repair-path-selection-sub-tiling--slab-lifecycle) for its Path B HighRate implementation.
+Verify-Only therefore executes **zero** IFFTs when <i>u</i> = <i>R</i> (empty check tail) and only **one size-<i>T</i> IFFT<sub>0</sub>** per sub-tile when <i>u</i> &lt; <i>R</i> (zero bulk FFT<sub>`blk`</sub> passes), and Commit directly evaluates <i>z</i> on dirty bulk blocks (Theorem 3.2 Step 3) and <i>z</i>′ on dirty Block-0 slots (Theorem 3.2 Step 4). When dirty data shards span multiple bulk blocks and $`1 \le u_D \le \min(T, R - u_P)`$, Commit can alternatively evaluate all dirty data magnitudes (uniformly covering both bulk and Block-0 spillover data shards) via the **transposed spectral $`U^\top`$ Forney product tree** of [Theorem 4.3](#thm-transposed-cauchy) on the evaluation points $`O := \{\omega_r : r \in J\} \subseteq V_{\log_2 q_{\text{obs}}}`$ of the first $`u_D`$ clean parity rows $`J \subseteq [0, R) \setminus \mathcal{U}_P`$ ($`q_{\text{obs}} = 2^{\lceil \log_2(r_{\text{last}} + 1) \rceil} \le T`$, with normalized residuals $`R_{\omega_r} = \mathrm{Syn}[r] / R(r)`$), using 1-column characteristic-2 derivative normalization to eliminate all bulk derivative FFTs—see [code_details.md §5.4](code_details.md#54-repair-path-selection-sub-tiling--slab-lifecycle) for its Path B HighRate implementation.
 
 **Path C — Low-Rate Clean-Block Shortcut & Syndrome-Domain Alg 4 (<i>K</i> &lt; <i>R</i>):**
 - *Clean-Block Shortcut:* If any full bulk parity block `blk*` ≥ 1 contains zero dirty parities, <i>c</i> = IFFT<sub>`blk*`</sub>(Syn<sub>`blk*`</sub>) and <i>b</i><sub>0</sub> = FFT<sub>0</sub>(<i>c</i>) interpolate the entire error polynomial from that single clean block in <i>O</i>(<i>K</i> log <i>K</i>), before verifying zero error on clean data, degree/shortening bounds, clean Block-0 spillover parities, and the remaining bulk parity blocks (adding <i>O</i>(<i>R</i> log <i>K</i>) forward-transform verification work) prior to Commit.

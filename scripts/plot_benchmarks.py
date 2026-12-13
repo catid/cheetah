@@ -571,8 +571,8 @@ def plot_cheetah_architecture(
     # Background title banner
     ax.text(
         50, 60.6,
-        "Cheetah v2.1.0 Architecture: Pure-(K, R) Wire-Invariant Dispatch (N ≤ 16.7M / 2²⁴) & Subfield-Collapsed Pipelines",
-        ha="center", va="center", fontsize=13.2, fontweight="bold", color="#0F172A",
+        "Cheetah v2.1+ (Unreleased) Architecture: Pure-(K, R) Wire-Invariant Dispatch (N ≤ 16.7M / 2²⁴) & Subfield-Collapsed Pipelines",
+        ha="center", va="center", fontsize=12.6, fontweight="bold", color="#0F172A",
     )
     ax.text(
         50, 57.9,
@@ -820,10 +820,10 @@ def plot_full_range_16m(full_rows: List[Dict[str, Any]], out_path: Path) -> None
         ax.set_ylabel("Goodput (GB/s, log scale)")
 
         if req_t == 64:
-            ax.set_ylim(1.8, 900.0)
-            ax.set_yticks([2, 5, 10, 20, 50, 100, 200, 500])
-            # Regime header pills along top band
-            pill_y = 660.0
+            ax.set_ylim(1.8, 2600.0)
+            ax.set_yticks([2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000])
+            # Regime header pills along top band (well clear of 804.84 GB/s peak & 2K diamond)
+            pill_y = 1650.0
             pill_kw = dict(ha="center", va="center", fontsize=8.3, fontweight="bold", zorder=11)
             ax.text(16.0, pill_y, "Direct", color="#1D4ED8",
                     bbox=dict(facecolor="#DBEAFE", edgecolor="#93C5FD", pad=2.2, lw=0.8), **pill_kw)
@@ -852,7 +852,7 @@ def plot_full_range_16m(full_rows: List[Dict[str, Any]], out_path: Path) -> None
                 ax.annotate(
                     f"131K (2¹⁷)\nEnc {r['enc_gbs']:.2f} • Burst {r['dec_burst_gbs']:.2f}\n4-Loss {r['dec_4loss_gbs']:.2f} GB/s",
                     xy=(131072, r["dec_4loss_gbs"]),
-                    xytext=(155000, 285.0),
+                    xytext=(155000, 650.0),
                     ha="center", va="center", fontsize=7.8, fontweight="bold", color="#1E293B",
                     bbox=c_box, arrowprops=dict(color="#009E73", **arr_kw), zorder=12,
                 )
@@ -861,7 +861,7 @@ def plot_full_range_16m(full_rows: List[Dict[str, Any]], out_path: Path) -> None
                 ax.annotate(
                     f"1M (2²⁰, 4 GiB)\nEnc {r['enc_gbs']:.2f} • Burst {r['dec_burst_gbs']:.2f}\n4-Loss {r['dec_4loss_gbs']:.2f} GB/s",
                     xy=(1048576, r["dec_4loss_gbs"]),
-                    xytext=(1120000, 285.0),
+                    xytext=(1075000, 650.0),
                     ha="center", va="center", fontsize=7.8, fontweight="bold", color="#1E293B",
                     bbox=c_box, arrowprops=dict(color="#009E73", **arr_kw), zorder=12,
                 )
@@ -869,17 +869,17 @@ def plot_full_range_16m(full_rows: List[Dict[str, Any]], out_path: Path) -> None
                 r = by_n[4194304]
                 ax.annotate(
                     f"4M (2²², 4 GiB)\nEnc {r['enc_gbs']:.2f} • Burst {r['dec_burst_gbs']:.2f}\n4-Loss {r['dec_4loss_gbs']:.2f} GB/s",
-                    xy=(4194304, r["enc_gbs"]),
-                    xytext=(5000000, 36.0),
+                    xy=(4194304, r["dec_4loss_gbs"]),
+                    xytext=(3400000, 185.0),
                     ha="center", va="center", fontsize=7.8, fontweight="bold", color="#1E293B",
-                    bbox=c_box, arrowprops=dict(color="#D55E00", connectionstyle="arc3,rad=-0.08", **arr_kw), zorder=12,
+                    bbox=c_box, arrowprops=dict(color="#009E73", connectionstyle="arc3,rad=-0.06", **arr_kw), zorder=12,
                 )
             if 16777216 in by_n:
                 r = by_n[16777216]
                 ax.annotate(
                     f"16.7M (2²⁴, 4 GiB)\nEnc {r['enc_gbs']:.2f} • Burst {r['dec_burst_gbs']:.2f}\nRand {r['dec_random_gbs']:.2f} • 4-Loss {r['dec_4loss_gbs']:.2f} GB/s",
                     xy=(16777216, r["dec_4loss_gbs"]),
-                    xytext=(9400000, 255.0),
+                    xytext=(9400000, 620.0),
                     ha="center", va="center", fontsize=7.9, fontweight="bold", color="#9A3412",
                     bbox=hero_box, arrowprops=dict(color="#D55E00", connectionstyle="arc3,rad=-0.12", **arr_kw), zorder=13,
                 )
@@ -916,9 +916,9 @@ def plot_full_range_16m(full_rows: List[Dict[str, Any]], out_path: Path) -> None
                 ax.annotate(
                     f"4M (2²²)\nEnc {r['enc_gbs']:.2f} • Rand {r['dec_random_gbs']:.2f} • 4-Loss {r['dec_4loss_gbs']:.2f} GB/s",
                     xy=(4194304, r["dec_random_gbs"]),
-                    xytext=(1500000, 0.66),
+                    xytext=(3400000, 1.82),
                     ha="center", va="center", fontsize=7.7, fontweight="bold", color="#1E293B",
-                    bbox=c_box, arrowprops=dict(color="#CC79A7", connectionstyle="arc3,rad=0.06", **arr_kw), zorder=12,
+                    bbox=c_box, arrowprops=dict(color="#CC79A7", connectionstyle="arc3,rad=-0.06", **arr_kw), zorder=12,
                 )
             if 16777216 in by_n:
                 r = by_n[16777216]
@@ -1159,7 +1159,7 @@ def plot_headline_large_mt_a_enc_dec(rows: List[Dict[str, Any]], out_path: Path)
             dr_lo, dr_hi = _ratio_band(16384, 65536, "leopard2_gfni")
             l3_txt = f"L3 Cache Resident\nUp to {ch_l3_peak:.2f} GB/s" if ch_l3_peak > 0 else "L3 Cache Resident"
             if l3_hi > 0:
-                l3_txt += f" ({l3_lo:.1f}×–{l3_hi:.1f}× vs Leo2)"
+                l3_txt += f" ({l3_lo:.1f}×–{l3_hi:.1f}× vs Leo2-GFNI)"
             dr_txt = (
                 f"1–4 GiB True DRAM\n{dr_lo:.1f}×–{dr_hi:.1f}× vs Leo2-GFNI"
                 if dr_hi > 0 else "1–4 GiB True DRAM"
@@ -1927,7 +1927,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
         if v0_c0 and v0_v:
             ax1.annotate(
                 f"Verify {v0_v:.0f} • 0e {v0_c0:.0f} GB/s",
-                xy=(0 + offsets[2], v0_c0), xytext=(0.45, 1180.0),
+                xy=(0 + offsets[2], v0_c0), xytext=(1.02, 1220.0),
                 ha="center", va="center", fontsize=7.6, fontweight="bold", color="#0F172A",
                 bbox=c_box, arrowprops=dict(color="#009E73", **akw), zorder=12,
             )
@@ -2058,6 +2058,7 @@ def generate_markdown_tables(
     shard_ec_rows: Optional[List[Dict[str, Any]]] = None,
     isa_sweep_rows: Optional[List[Dict[str, Any]]] = None,
     highlights_rows: Optional[List[Dict[str, Any]]] = None,
+    next_wave_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     lines: List[str] = []
     lines.append("## Benchmarks — Full-Range `N = 16 .. 16,777,216 (2^24)` & Comparisons vs Upstream Leopard (v1 & v2) and Intel ISA-L v2.31.0")
@@ -2698,6 +2699,7 @@ def generate_markdown_tables(
             lines.append("")
             lines.append("| Shape (`K+R`, `S`, Threads) | `E_d = 1` (GB/s) | `E_d = 4` (GB/s) | `E_d = 8` (GB/s) | `E_d = 16` (GB/s) | `E_d = 32` (GB/s) |")
             lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
+            from decimal import Decimal, ROUND_HALF_UP
             for shp in hr_order:
                 d = hr_by[shp]
                 ref = next(iter(d.values()))
@@ -2705,8 +2707,8 @@ def generate_markdown_tables(
                 cells = []
                 for ec in (1, 4, 8, 16, 32):
                     if ec in d:
-                        v = float(d[ec]["throughput_gbs"])
-                        cells.append(f"**{v:.2f}**" if ec in (1, 4) else f"{v:.2f}")
+                        vs = str(Decimal(str(d[ec]["throughput_gbs"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+                        cells.append(f"**{vs}**" if ec in (1, 4) else vs)
                     else:
                         cells.append("—")
                 lines.append(f"| {s_lbl} | " + " | ".join(cells) + " |")
@@ -2746,6 +2748,198 @@ def generate_markdown_tables(
                         cells.append("—")
                 lines.append(f"| {s_lbl} | " + " | ".join(cells) + " |")
             lines.append("")
+
+    if next_wave_rows:
+        nw_verified = [r for r in next_wave_rows if int(r.get("verified", 0)) == 1]
+        nw_lut: Dict[Tuple[Any, ...], Dict[str, Any]] = {
+            (r["feature"], r["subpath"], r["shape"], r["isa"], int(r["threads"]), r["op"], int(r["e_cnt"]), int(r["s_cnt"])): r
+            for r in nw_verified
+        }
+
+        def nw_gbs(key: Tuple[Any, ...], bold: bool = False) -> str:
+            rec = nw_lut.get(key)
+            if not rec:
+                return "—"
+            val = f"{float(rec['throughput_gbs']):.2f}"
+            return f"**{val}**" if bold else val
+
+        def nw_gbs_ms(key: Tuple[Any, ...], bold: bool = False) -> str:
+            rec = nw_lut.get(key)
+            if not rec:
+                return "—"
+            val = f"{float(rec['throughput_gbs']):.2f}"
+            ms = float(rec["median_ms"])
+            ms_s = f"{ms:.3f} ms" if ms < 1.0 else f"{ms:.2f} ms"
+            return f"**{val}** ({ms_s})" if bold else f"{val} ({ms_s})"
+
+        def nw_ws(key: Tuple[Any, ...]) -> str:
+            rec = nw_lut.get(key)
+            if not rec:
+                return "—"
+            wsb = int(rec["workspace_bytes"])
+            if wsb == 0:
+                return "0 B"
+            if wsb < 1024 * 1024:
+                return f"{wsb / 1024.0:.1f} KiB"
+            return f"{wsb / (1024.0 * 1024.0):.2f} MiB"
+
+        lines.append("---")
+        lines.append("")
+        lines.append("### Next-Wave `v1` Highlights (`NW-7a`, `NW-2`, `NW-3`, `NW-5` + Track 3B, `NW-6`)")
+        lines.append("")
+        lines.append(
+            f"> Measured on the idle Threadripper 9980X (`GCC 13.3 -O3 -DNDEBUG`, Hooks-OFF, `1T = CPU 8`, `8T = CCD1 CPUs 8..15`; "
+            f"`{len(nw_verified)}/{len(next_wave_rows)}` rows `verified == 1`). "
+            "Full datasets archived in `results/cheetah_next_wave_highlights.csv` and `results/cheetah_next_wave_highlights.json`."
+        )
+        lines.append("")
+
+        # NW-7a: Deferred-Shear High-Rate Encode (+ HighRate control rows)
+        lines.append("#### `NW-7a` — Pure-`GF(2^8)` Deferred-Shear High-Rate Encode (`PhiLCH16` & `PhiLCH32`, Goodput GB/s)")
+        lines.append("")
+        lines.append(
+            "> Note: `NW-7a` deferred-shear encode runs on **`1T` `AVX-512+GFNI`** (`SingleThread`, `M == T`, `T in {4..64}`: `10,000+4` and `65,537+16`); "
+            "`8T` columns use multi-threaded HighRate encode, `1T` `AVX-512` / `AVX2` columns are non-deferred portable/fallback comparison baselines, "
+            "and `10,000+1,000` / `65,537+1,000` (`T = 1,024`, `M != T`) are standard HighRate control rows."
+        )
+        lines.append("")
+        lines.append("| Subpath / Role | Shape (`K+R`, `S`) | `1T` `AVX-512+GFNI` | `8T` `AVX-512+GFNI` (MT HighRate) | `1T` `AVX-512` (non-deferred) | `1T` `AVX2` (non-deferred) | `1T / 8T` WS |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | ---: |")
+        nw7a_specs = [
+            ("GF16_DeferredShear", "`GF16_DeferredShear` (`1T` GFNI deferred-shear)", "10000+4_4KB", "`10,000+4` (4 KiB)"),
+            ("GF16_DeferredShear", "`GF16_DeferredShear` (`1T` GFNI deferred-shear)", "10000+4_64KB", "`10,000+4` (64 KiB)"),
+            ("GF16_DeferredShear", "Standard HighRate control (`T=1,024`)", "10000+1000_4KB", "`10,000+1,000` (4 KiB)"),
+            ("GF32_DeferredShear", "`GF32_DeferredShear` (`1T` GFNI deferred-shear)", "65537+16_4KB", "`65,537+16` (4 KiB)"),
+            ("GF32_DeferredShear", "`GF32_DeferredShear` (`1T` GFNI deferred-shear)", "65537+16_64KB", "`65,537+16` (64 KiB)"),
+            ("GF32_DeferredShear", "Standard HighRate control (`T=1,024`)", "65537+1000_4KB", "`65,537+1,000` (4 KiB)"),
+        ]
+        for sp, sp_lbl, shp, lbl in nw7a_specs:
+            k1 = ("NW-7a", sp, shp, "AVX512_GFNI", 1, "encode", 0, 0)
+            k8 = ("NW-7a", sp, shp, "AVX512_GFNI", 8, "encode", 0, 0)
+            k5 = ("NW-7a", sp, shp, "AVX512", 1, "encode", 0, 0)
+            k2 = ("NW-7a", sp, shp, "AVX2", 1, "encode", 0, 0)
+            lines.append(
+                f"| {sp_lbl} | {lbl} | {nw_gbs_ms(k1, True)} | {nw_gbs_ms(k8, True)} | {nw_gbs(k5)} | {nw_gbs(k2)} | {nw_ws(k1)} / {nw_ws(k8)} |"
+            )
+        lines.append("")
+
+        # NW-2: Deferred-Shear Cropped IFFT
+        lines.append("#### `NW-2` — Deferred-Shear Cropped Bulk IFFT (`oneshot` & `PreparedRepairPlan`, Goodput GB/s)")
+        lines.append("")
+        lines.append(
+            "> Note: `NW-2` deferred-shear cropped IFFT runs on **GFNI** (`1T`/`8T` `AVX-512+GFNI`) for `q_dim in [2..6]` (`q in {4..64}`, i.e., `e in {16, 64}` below); "
+            "`e = 256` (`q = 256`) and non-GFNI `1T` `AVX-512` / `AVX2` columns run non-deferred cropped IFFT baselines "
+            "(and `GF16_PreparedRepair` is the `0 B` WS `PreparedRepairPlan` path)."
+        )
+        lines.append("")
+        lines.append("| Subpath / Role | Shape (`K+R`, `S`) | `e` | `1T` `AVX-512+GFNI` | `8T` `AVX-512+GFNI` | `1T` `AVX-512` (non-deferred) | `1T` `AVX2` (non-deferred) | `1T / 8T` WS |")
+        lines.append("| :--- | :--- | ---: | :---: | :---: | :---: | :---: | ---: |")
+        nw2_specs = [
+            ("GF16_CroppedIFFT", "`GF16_CroppedIFFT` (GFNI deferred-shear)", "10000+1000_4KB", "`10,000+1,000` (4 KiB)", "decode_oneshot", 16),
+            ("GF16_CroppedIFFT", "`GF16_CroppedIFFT` (GFNI deferred-shear)", "10000+1000_4KB", "`10,000+1,000` (4 KiB)", "decode_oneshot", 64),
+            ("GF16_CroppedIFFT", "`GF16_CroppedIFFT` (non-deferred, `q=256`)", "10000+1000_4KB", "`10,000+1,000` (4 KiB)", "decode_oneshot", 256),
+            ("GF16_CroppedIFFT", "`GF16_CroppedIFFT` (GFNI deferred-shear)", "10000+1000_64KB", "`10,000+1,000` (64 KiB)", "decode_oneshot", 16),
+            ("GF16_PreparedRepair", "`GF16_PreparedRepair` (`0 B` WS plan)", "10000+1000_4KB", "`10,000+1,000` (4 KiB)", "decode_prepared", 16),
+            ("GF32_CroppedIFFT", "`GF32_CroppedIFFT` (GFNI deferred-shear)", "65537+1000_4KB", "`65,537+1,000` (4 KiB)", "decode_oneshot", 16),
+            ("GF32_CroppedIFFT", "`GF32_CroppedIFFT` (GFNI deferred-shear)", "65537+1000_4KB", "`65,537+1,000` (4 KiB)", "decode_oneshot", 64),
+        ]
+        for sp, sp_lbl, shp, lbl, op, ec in nw2_specs:
+            k1 = ("NW-2", sp, shp, "AVX512_GFNI", 1, op, ec, 0)
+            k8 = ("NW-2", sp, shp, "AVX512_GFNI", 8, op, ec, 0)
+            k5 = ("NW-2", sp, shp, "AVX512", 1, op, ec, 0)
+            k2 = ("NW-2", sp, shp, "AVX2", 1, op, ec, 0)
+            lines.append(
+                f"| {sp_lbl} | {lbl} | {ec} | {nw_gbs_ms(k1, True)} | {nw_gbs_ms(k8, True)} | {nw_gbs(k5)} | {nw_gbs(k2)} | {nw_ws(k1)} / {nw_ws(k8)} |"
+            )
+        lines.append("")
+
+        # NW-3: Shard-EC Tier 0.75 Narrow-Prefix (192+64)
+        lines.append("#### `NW-3` — Shard-EC Tier 0.75 Narrow-Prefix Multi-Row `e <= 4` (`192+64`, `Locate / Correct` GB/s)")
+        lines.append("")
+        lines.append("| Shape (`S`) | Faults (`e, s`) | `1T` `AVX-512+GFNI` (`Loc / Cor`) | `8T` `AVX-512+GFNI` (`Loc / Cor`) | `1T` `AVX-512` (`Loc / Cor`) | `1T` `AVX2` (`Loc / Cor`) |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: |")
+
+        def nw3_pair(shp: str, isa: str, thr: int, ec: int, sc: int, bold: bool = False) -> str:
+            kl = ("NW-3", "Tier075_NarrowPrefix", shp, isa, thr, "locate", ec, sc)
+            kc = ("NW-3", "Tier075_NarrowPrefix", shp, isa, thr, "correct", ec, sc)
+            rl, rc = nw_lut.get(kl), nw_lut.get(kc)
+            if not rl or not rc:
+                return "—"
+            s = f"{float(rl['throughput_gbs']):.2f} / {float(rc['throughput_gbs']):.2f}"
+            return f"**{s}**" if bold else s
+
+        nw3_specs = [
+            ("192+64_4KB", "`192+64` (4 KiB)", 1, 0, "`e=1, s=0` (Tier 0.5 control)"),
+            ("192+64_4KB", "`192+64` (4 KiB)", 2, 0, "`e=2, s=0`"),
+            ("192+64_4KB", "`192+64` (4 KiB)", 3, 0, "`e=3, s=0`"),
+            ("192+64_4KB", "`192+64` (4 KiB)", 4, 0, "`e=4, s=0`"),
+            ("192+64_4KB", "`192+64` (4 KiB)", 2, 2, "`e=2, s=2` (mix)"),
+            ("192+64_4KB", "`192+64` (4 KiB)", 3, 2, "`e=3, s=2` (mix)"),
+            ("192+64_64KB", "`192+64` (64 KiB)", 2, 0, "`e=2, s=0`"),
+            ("192+64_64KB", "`192+64` (64 KiB)", 3, 0, "`e=3, s=0`"),
+            ("192+64_64KB", "`192+64` (64 KiB)", 4, 0, "`e=4, s=0`"),
+        ]
+        for shp, lbl, ec, sc, flbl in nw3_specs:
+            lines.append(
+                f"| {lbl} | {flbl} | {nw3_pair(shp, 'AVX512_GFNI', 1, ec, sc, True)} | "
+                f"{nw3_pair(shp, 'AVX512_GFNI', 8, ec, sc, True)} | "
+                f"{nw3_pair(shp, 'AVX512', 1, ec, sc)} | {nw3_pair(shp, 'AVX2', 1, ec, sc)} |"
+            )
+        lines.append("")
+
+        # NW-5 + Track 3B: Toom-2.5 PreparedRepairPlan (GF(2^32))
+        lines.append("#### `NW-5` + Track 3B — Tower-Native Toom-2.5 `GF(2^32)` `PreparedRepairPlan` (`0 B` `1T` WS, Goodput GB/s)")
+        lines.append("")
+        lines.append("| Subpath | Shape (`K+R`, `S`) | `e` | `1T` `AVX-512+GFNI` | `8T` `AVX-512+GFNI` | `1T` `AVX-512` | `1T` `AVX2` | `1T / 8T` WS |")
+        lines.append("| :--- | :--- | ---: | :---: | :---: | :---: | :---: | ---: |")
+        nw5_specs = [
+            ("SubfieldBarycentric", "65537+1000_4KB", "`65,537+1,000` (4 KiB)", 8),
+            ("SubfieldBarycentric", "65537+1000_4KB", "`65,537+1,000` (4 KiB)", 16),
+            ("SubfieldBarycentric_hi", "70000+1000_4KB", "`70,000+1,000` (4 KiB)", 8),
+            ("SubfieldBarycentric_hi", "70000+1000_4KB", "`70,000+1,000` (4 KiB)", 16),
+            ("DenseLinear_hi32", "4096+48_4KB", "`4,096+48` (4 KiB)", 8),
+            ("DenseLinear_hi32", "4096+48_4KB", "`4,096+48` (4 KiB)", 16),
+            ("DenseLinear_hi32_16K", "4096+48_16KB", "`4,096+48` (16 KiB)", 8),
+            ("DenseLinear_hi32_16K", "4096+48_16KB", "`4,096+48` (16 KiB)", 16),
+            ("DualVandermonde_hi32", "4096+64_4KB", "`4,096+64` (4 KiB)", 8),
+            ("DualVandermonde_hi32", "4096+64_4KB", "`4,096+64` (4 KiB)", 16),
+            ("DualVandermonde_sub", "4096+64_4KB", "`4,096+64` (4 KiB)", 8),
+            ("DualVandermonde_sub", "4096+64_4KB", "`4,096+64` (4 KiB)", 16),
+        ]
+        for sp, shp, lbl, ec in nw5_specs:
+            k1 = ("NW-5/Track3B", sp, shp, "AVX512_GFNI", 1, "decode_prepared", ec, 0)
+            k8 = ("NW-5/Track3B", sp, shp, "AVX512_GFNI", 8, "decode_prepared", ec, 0)
+            k5 = ("NW-5/Track3B", sp, shp, "AVX512", 1, "decode_prepared", ec, 0)
+            k2 = ("NW-5/Track3B", sp, shp, "AVX2", 1, "decode_prepared", ec, 0)
+            lines.append(
+                f"| `{sp}` | {lbl} | {ec} | {nw_gbs_ms(k1, True)} | {nw_gbs_ms(k8, True)} | {nw_gbs(k5)} | {nw_gbs(k2)} | {nw_ws(k1)} / {nw_ws(k8)} |"
+            )
+        lines.append("")
+
+        # NW-6: Transposed Product-Tree U^T (PhiLCH32 & Shard-EC, 65,537+1,000, 4 KiB)
+        lines.append("#### `NW-6` — Transposed Product-Tree `U^T` (`65,537+1,000`, `4 KiB`, Goodput GB/s)")
+        lines.append("")
+        lines.append("| Subpath | Op / Faults | `1T` `AVX-512+GFNI` | `8T` `AVX-512+GFNI` | `1T` `AVX-512` | `1T` `AVX2` | `1T / 8T` WS |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | ---: |")
+        for ec in (512, 1000):
+            k1 = ("NW-6", "lch32_UT_Tree", "65537+1000_4KB", "AVX512_GFNI", 1, "decode_oneshot", ec, 0)
+            k8 = ("NW-6", "lch32_UT_Tree", "65537+1000_4KB", "AVX512_GFNI", 8, "decode_oneshot", ec, 0)
+            k5 = ("NW-6", "lch32_UT_Tree", "65537+1000_4KB", "AVX512", 1, "decode_oneshot", ec, 0)
+            k2 = ("NW-6", "lch32_UT_Tree", "65537+1000_4KB", "AVX2", 1, "decode_oneshot", ec, 0)
+            lines.append(
+                f"| `lch32_UT_Tree` | `decode_oneshot` (`e={ec}`) | {nw_gbs_ms(k1, True)} | {nw_gbs_ms(k8, True)} | {nw_gbs(k5)} | {nw_gbs(k2)} | {nw_ws(k1)} / {nw_ws(k8)} |"
+            )
+        for ec, tag in ((64, "`e=64`"), (256, "`e=256`"), (500, "`e=500` (`R/2`)")):
+            kl1 = ("NW-6", "shard_ec_UT_Tree", "65537+1000_4KB", "AVX512_GFNI", 1, "locate", ec, 0)
+            kc1 = ("NW-6", "shard_ec_UT_Tree", "65537+1000_4KB", "AVX512_GFNI", 1, "correct", ec, 0)
+            kl8 = ("NW-6", "shard_ec_UT_Tree", "65537+1000_4KB", "AVX512_GFNI", 8, "locate", ec, 0)
+            kc8 = ("NW-6", "shard_ec_UT_Tree", "65537+1000_4KB", "AVX512_GFNI", 8, "correct", ec, 0)
+            p1 = f"**{float(nw_lut[kl1]['throughput_gbs']):.2f} / {float(nw_lut[kc1]['throughput_gbs']):.2f}**" if kl1 in nw_lut and kc1 in nw_lut else "—"
+            p8 = f"**{float(nw_lut[kl8]['throughput_gbs']):.2f} / {float(nw_lut[kc8]['throughput_gbs']):.2f}**" if kl8 in nw_lut and kc8 in nw_lut else "—"
+            lines.append(
+                f"| `shard_ec_UT_Tree` | `locate / correct` ({tag}) | {p1} | {p8} | — | — | {nw_ws(kc1)} / {nw_ws(kc8)} |"
+            )
+        lines.append("")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
@@ -3002,6 +3196,7 @@ def main() -> int:
     ap.add_argument("--shard-ec-csv", type=Path, default=None, help="Path to shard_ec_benchmarks.csv")
     ap.add_argument("--isa-sweep-csv", type=Path, default=None, help="Path to cheetah_isa_sweep.csv")
     ap.add_argument("--highlights-json", type=Path, default=None, help="Path to cheetah_phase3_r2_highlights.json")
+    ap.add_argument("--next-wave-json", type=Path, default=None, help="Path to cheetah_next_wave_highlights.json")
     ap.add_argument("--out-charts", type=Path, default=repo_root / "docs" / "charts")
     ap.add_argument("--out-tables", type=Path, default=repo_root / "docs" / "benchmark_tables.md")
     ap.add_argument("--arch-only", action="store_true", help="Only render cheetah_architecture.png")
@@ -3029,6 +3224,9 @@ def main() -> int:
         return 1
     if args.highlights_json is not None and not args.highlights_json.exists():
         print(f"ERROR: --highlights-json not found: {args.highlights_json}", file=sys.stderr)
+        return 1
+    if args.next_wave_json is not None and not args.next_wave_json.exists():
+        print(f"ERROR: --next-wave-json not found: {args.next_wave_json}", file=sys.stderr)
         return 1
     if args.csv is not None and not args.csv.exists():
         print(f"ERROR: --csv not found: {args.csv}", file=sys.stderr)
@@ -3059,6 +3257,11 @@ def main() -> int:
         default_hi = repo_root / "results" / "cheetah_phase3_r2_highlights.json"
         if default_hi.exists():
             highlights_json = default_hi
+    next_wave_json = args.next_wave_json
+    if next_wave_json is None:
+        default_nw = repo_root / "results" / "cheetah_next_wave_highlights.json"
+        if default_nw.exists():
+            next_wave_json = default_nw
 
     full_rows = load_full_range_csv(full_csv) if full_csv else None
     nogfni_rows = load_full_range_csv(nogfni_csv) if nogfni_csv else None
@@ -3068,6 +3271,7 @@ def main() -> int:
         with isa_sweep_csv.open("r", newline="", encoding="utf-8") as f:
             isa_sweep_rows = list(csv.DictReader(f))
     highlights_rows = json.loads(highlights_json.read_text(encoding="utf-8")).get("results") if highlights_json else None
+    next_wave_rows = json.loads(next_wave_json.read_text(encoding="utf-8")).get("records") if next_wave_json else None
 
     if args.shard_ec_only:
         if not shard_ec_rows:
@@ -3133,6 +3337,7 @@ def main() -> int:
         shard_ec_rows=shard_ec_rows,
         isa_sweep_rows=isa_sweep_rows,
         highlights_rows=highlights_rows,
+        next_wave_rows=next_wave_rows,
     )
     print(f"Generated {chart_cnt} charts in {args.out_charts} and tables in {args.out_tables} from {len(rows)} rows.")
     return 0

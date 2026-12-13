@@ -624,6 +624,326 @@ static void test_r2b32_barycentric(const std::vector<IsaEntry>& isas) {
 }
 
 // ============================================================================
+// 3B. NW-5 (EXP-3 / S2) Tower-Native 5-Const-Mul 7-Pt Toom-2.5 GF(2^32) Tests
+// ============================================================================
+
+static void test_r2b32_toom7_many(const std::vector<IsaEntry>& isas) {
+    Rng64 rng(0xE3B0C44298FC1C14ull);
+    const cheetah_core::r2b32::R2B32KernelTable* ref32 = isas[0].kt->r2b32;
+
+    // Collect all live R2B32 tables including AVX512_GFNI (if CPU supports it)
+    struct R2B32Entry {
+        const char* name;
+        const cheetah_core::r2b32::R2B32KernelTable* rt;
+    };
+    std::vector<R2B32Entry> tables;
+    for (const auto& e : isas) {
+        tables.push_back(R2B32Entry{e.kt->isa_name, e.kt->r2b32});
+    }
+#if defined(CHEETAH_HAS_AVX512_GFNI) && (defined(__x86_64__) || defined(_M_X64))
+    if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+        tables.push_back(R2B32Entry{"AVX512_GFNI", &cheetah_core::r2b32::r2b32_kernels_avx512_gfni()});
+    }
+#endif
+
+    // Verify all tables populate bary32_accum_many
+    for (const auto& te : tables) {
+        CHECK_TRUE(te.rt->bary32_accum_many != nullptr, "bary32_accum_many populated");
+    }
+
+    // Helper: pick all 7 Twiddle32Kind kinds deterministically
+    auto make_diverse_w = [&](uint32_t idx) -> uint32_t {
+        switch (idx % 11u) {
+            case 0u: return 0u;  // Zero
+            case 1u: return 1u;  // One
+            case 2u: return static_cast<uint32_t>((rng.next() & 0xFEu) | 2u);  // GF256
+            case 3u: return static_cast<uint32_t>(((rng.next() & 0xFFu) | 1u) << 8u) |
+                            static_cast<uint32_t>(rng.next() & 0xFFu);  // GF65536
+            case 4u: return static_cast<uint32_t>(((rng.next() & 0xFFFFu) | 1u) << 16u);  // ImaginaryV
+            case 5u: {
+                const uint32_t lo = static_cast<uint32_t>((rng.next() & 0xFFFFu) | 1u);
+                return lo | (lo << 16u);  // DiagonalV
+            }
+            default: {
+                uint32_t w = static_cast<uint32_t>(rng.next());
+                if ((w >> 16u) == 0u) w |= 0x01010000u;
+                if ((w & 0xFFFFu) == 0u || (w & 0xFFFFu) == (w >> 16u)) w ^= 0x000000A5u;
+                return w;  // General32
+            }
+        }
+    };
+
+    // 1. Exhaustive sizes (every 512/256/128/64 tail combo), offsets, counts, k_out (incl. NR=6
+    //    and len=64 with count>=16), first_batch={false,true}, nt_store={false,true}
+    struct Toom7Case {
+        size_t len;
+        size_t off;
+        uint32_t cnt;
+        uint32_t k_out;
+    };
+    const Toom7Case cases[] = {
+        {  64u,   0u,  0u,  1u},
+        {  64u,  64u, 32u,  6u},  // 64B-only with count>=16 and NR=6 across all SIMD backends
+        { 128u, 128u,  1u,  2u},
+        { 192u,   0u,  2u,  3u},
+        { 256u,  64u,  3u,  4u},
+        { 320u, 128u, 15u,  5u},
+        { 448u,   0u, 16u,  6u},  // NR=6 on 256+128+64 tail
+        { 512u,  64u, 17u,  7u},
+        { 576u, 128u, 24u,  8u},
+        { 640u,   0u, 25u,  9u},
+        {1408u,  64u, 32u, 16u},
+        {1472u, 128u, 33u, 24u},
+        {4160u,   0u, 33u,  6u},  // NR=6 above 3 KiB LinTw32 Toom-2.5 threshold (512*8+64)
+        {4224u,  64u, 65u, 32u},  // 512*8+128 tail
+        {4352u, 128u, 25u,  7u},  // 512*8+256 tail
+        {4544u,   0u, 17u,  5u},  // 512*8+256+128+64 tail
+    };
+
+    for (size_t si = 0u; si < sizeof(cases) / sizeof(cases[0]); ++si) {
+        const size_t len = cases[si].len;
+        const size_t off = cases[si].off;
+        const size_t buf_sz = off + len + 64u;  // extra guard bytes before off and after off+len
+        const uint32_t cnt = cases[si].cnt;
+        const uint32_t k_out = cases[si].k_out;
+
+        std::vector<AlignedBuf> srcs(cnt);
+        std::vector<const uint8_t*> sptrs(cnt);
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            srcs[j] = AlignedBuf(buf_sz);
+            rng.fill(srcs[j].ptr, buf_sz);
+            sptrs[j] = srcs[j].ptr;
+        }
+        std::vector<std::vector<Tower32Twiddle>> tw_storage(k_out);
+        std::vector<const Tower32Twiddle*> tw_ptrs(k_out);
+        std::vector<std::vector<cheetah_core::r2b32::LinTw32>> ltw_storage(k_out);
+        std::vector<const cheetah_core::r2b32::LinTw32*> ltw_ptrs(k_out);
+        for (uint32_t r = 0u; r < k_out; ++r) {
+            tw_storage[r].resize(cnt);
+            ltw_storage[r].resize(cnt);
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                const uint32_t w = make_diverse_w(r * 131u + j * 17u + static_cast<uint32_t>(si));
+                tw_storage[r][j] = cheetah_core::make_tower32_twiddle(w);
+                ltw_storage[r][j] = cheetah_core::r2b32::make_lin_tw32(w);
+            }
+            tw_ptrs[r] = tw_storage[r].data();
+            ltw_ptrs[r] = ltw_storage[r].data();
+        }
+
+        for (int fb_i = 0; fb_i < 2; ++fb_i) {
+            const bool fb = (fb_i != 0);
+            std::vector<AlignedBuf> init_d(k_out);
+            for (uint32_t r = 0u; r < k_out; ++r) {
+                init_d[r] = AlignedBuf(buf_sz);
+                rng.fill(init_d[r].ptr, buf_sz);
+            }
+            // Scalar reference via ref32->bary32_accum_1
+            std::vector<AlignedBuf> ref_d(k_out);
+            for (uint32_t r = 0u; r < k_out; ++r) {
+                ref_d[r] = AlignedBuf(buf_sz);
+                std::memcpy(ref_d[r].ptr, init_d[r].ptr, buf_sz);
+                ref32->bary32_accum_1(ref_d[r].ptr, sptrs.data(), tw_ptrs[r], cnt, off, len, fb, false);
+            }
+
+            for (const auto& te : tables) {
+                for (int nt_i = 0; nt_i < (te.rt->has_nt_stores ? 2 : 1); ++nt_i) {
+                    const bool nt = (nt_i != 0);
+                    std::vector<AlignedBuf> got_d(k_out);
+                    std::vector<uint8_t*> dptrs(k_out);
+                    for (uint32_t r = 0u; r < k_out; ++r) {
+                        got_d[r] = AlignedBuf(buf_sz);
+                        std::memcpy(got_d[r].ptr, init_d[r].ptr, buf_sz);
+                        dptrs[r] = got_d[r].ptr;
+                    }
+                    te.rt->bary32_accum_many(k_out, dptrs.data(), sptrs.data(), tw_ptrs.data(),
+                                             cnt, off, len, fb, nt);
+                    if (nt) te.rt->sfence();
+                    for (uint32_t r = 0u; r < k_out; ++r) {
+                        CHECK_TRUE(std::memcmp(ref_d[r].ptr, got_d[r].ptr, buf_sz) == 0,
+                                   "bary32_accum_many cross-ISA mismatch (incl. guard bytes)");
+                    }
+                }
+                // Also test LinTw32 bary32_accum_many_lin when available (off == 0 slice)
+                if (te.rt->loc_ops != nullptr && te.rt->loc_ops->bary32_accum_many_lin != nullptr) {
+                    std::vector<const uint8_t*> sptrs_off(cnt);
+                    for (uint32_t j = 0u; j < cnt; ++j) sptrs_off[j] = sptrs[j] + off;
+                    for (int nt_i = 0; nt_i < 2; ++nt_i) {
+                        const bool nt = (nt_i != 0);
+                        std::vector<AlignedBuf> got_d(k_out);
+                        std::vector<uint8_t*> dptrs_off(k_out);
+                        for (uint32_t r = 0u; r < k_out; ++r) {
+                            got_d[r] = AlignedBuf(buf_sz);
+                            std::memcpy(got_d[r].ptr, init_d[r].ptr, buf_sz);
+                            dptrs_off[r] = got_d[r].ptr + off;
+                        }
+                        te.rt->loc_ops->bary32_accum_many_lin(
+                            k_out, dptrs_off.data(), sptrs_off.data(), ltw_ptrs.data(), cnt, len, fb, nt);
+                        if (nt) te.rt->sfence();
+                        for (uint32_t r = 0u; r < k_out; ++r) {
+                            CHECK_TRUE(std::memcmp(ref_d[r].ptr, got_d[r].ptr, buf_sz) == 0,
+                                       "bary32_accum_many_lin mismatch");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Chunk-boundary stress (count = 257 > kChunk=240/256) + unaligned nt_store dst (+32B)
+    //    + prefix/suffix guard verification (32B before + 32B after)
+    //    + non-vacuous overwrite poisoning (~ref_d) before EVERY call
+    //    + BOTH first_batch = true and first_batch = false
+    //    + direct bary32_accum_{3,4} at count=257 (hitting AVX512/AVX2 Toom-2.5 fast path)
+    //    + adversarial valid irreducible non-default towers:
+    //        adv=0: pure default (0x20, 0x2000)
+    //        adv=1: alternate alpha (0x22, 0x2000) at chunk-0 boundaries j=239 & j=255
+    //        adv=2: alternate beta  (0x20, 0x2001) at chunk-1 boundaries j=240 & j=256
+    //        adv=3: mixed (0x22, 0x2001) for j >= 250
+    //        adv=4: full custom-tower chunk (0x22, 0x2001) for all j in [0, 257)
+    {
+        constexpr uint32_t cnt = 257u;
+        constexpr uint32_t k_out = 9u;   // 8 + 1 remainder
+        constexpr size_t len = 4160u;    // 8 * 512 + 64 tail (above 3 KiB LinTw32 Toom-2.5 threshold!)
+        constexpr size_t kGuard = 32u;
+        constexpr size_t buf_sz = len + 2u * kGuard;  // 32B prefix + len payload + 32B suffix
+        std::vector<AlignedBuf> srcs(cnt);
+        std::vector<const uint8_t*> sptrs(cnt);
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            srcs[j] = AlignedBuf(len);
+            rng.fill(srcs[j].ptr, len);
+            sptrs[j] = srcs[j].ptr;
+        }
+        auto prepare_dst = [&](uint8_t* dst, const uint8_t* init_buf, const uint8_t* ref_buf,
+                               bool fb) noexcept {
+            std::memcpy(dst, init_buf, buf_sz);
+            if (fb) {
+                // Actively poison payload with bitwise complement of expected output so any
+                // no-op or partial-write bug cannot vacuously pass!
+                for (size_t i = kGuard; i < kGuard + len; ++i) {
+                    dst[i] = static_cast<uint8_t>(~ref_buf[i]);
+                }
+            }
+        };
+
+        for (int adv = 0; adv < 5; ++adv) {
+            std::vector<std::vector<Tower32Twiddle>> tw_s(k_out);
+            std::vector<const Tower32Twiddle*> tw_p(k_out);
+            std::vector<std::vector<cheetah_core::r2b32::LinTw32>> ltw_s(k_out);
+            std::vector<const cheetah_core::r2b32::LinTw32*> ltw_p(k_out);
+            for (uint32_t r = 0u; r < k_out; ++r) {
+                tw_s[r].resize(cnt);
+                ltw_s[r].resize(cnt);
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    uint32_t w = make_diverse_w(r * 97u + j * 13u + 5u + static_cast<uint32_t>(adv));
+                    uint8_t a = cheetah_core::kDefaultTowerAlpha;
+                    uint16_t b = cheetah_core::kDefaultTower32Beta;
+                    bool is_custom = false;
+                    if (adv == 1 && (j == 239u || j == 255u)) {
+                        a = uint8_t{0x22u};
+                        is_custom = true;
+                    } else if (adv == 2 && (j == 240u || j == 256u)) {
+                        b = uint16_t{0x2001u};
+                        is_custom = true;
+                    } else if (adv == 3 && j >= 250u) {
+                        a = uint8_t{0x22u};
+                        b = uint16_t{0x2001u};
+                        is_custom = true;
+                    } else if (adv == 4) {
+                        a = uint8_t{0x22u};
+                        b = uint16_t{0x2001u};
+                        is_custom = true;
+                    }
+                    if (is_custom) {
+                        // Force non-subfield GF(2^32) weight so custom tower operator genuinely differs
+                        w |= 0x03050701u;
+                    }
+                    tw_s[r][j] = cheetah_core::make_tower32_twiddle(w, a, b);
+                    ltw_s[r][j] = cheetah_core::r2b32::make_lin_tw32(w, a, b);
+                }
+                tw_p[r] = tw_s[r].data();
+                ltw_p[r] = ltw_s[r].data();
+            }
+
+            for (int fb_i = 0; fb_i < 2; ++fb_i) {
+                const bool fb = (fb_i != 0);
+                // Keep runtime crisp: test both fb on adv=0,1,2,4 (all boundary/full cases)
+                if (adv == 3 && !fb) continue;
+
+                std::vector<AlignedBuf> init_d(k_out);
+                std::vector<AlignedBuf> ref_d(k_out);
+                for (uint32_t r = 0u; r < k_out; ++r) {
+                    init_d[r] = AlignedBuf(buf_sz);
+                    rng.fill(init_d[r].ptr, buf_sz);
+                    ref_d[r] = AlignedBuf(buf_sz);
+                    std::memcpy(ref_d[r].ptr, init_d[r].ptr, buf_sz);
+                    ref32->bary32_accum_1(ref_d[r].ptr + kGuard, sptrs.data(), tw_p[r],
+                                          cnt, 0u, len, fb, false);
+                }
+                for (const auto& te : tables) {
+                    std::vector<AlignedBuf> got_d(k_out);
+                    std::vector<uint8_t*> dptrs(k_out);
+                    for (uint32_t r = 0u; r < k_out; ++r) {
+                        got_d[r] = AlignedBuf(buf_sz);
+                        prepare_dst(got_d[r].ptr, init_d[r].ptr, ref_d[r].ptr, fb);
+                        dptrs[r] = got_d[r].ptr + kGuard;  // +32B (non-64B-aligned) to stress nt_store!
+                    }
+                    te.rt->bary32_accum_many(k_out, dptrs.data(), sptrs.data(), tw_p.data(),
+                                             cnt, 0u, len, fb, te.rt->has_nt_stores);
+                    if (te.rt->has_nt_stores) te.rt->sfence();
+                    for (uint32_t r = 0u; r < k_out; ++r) {
+                        CHECK_TRUE(std::memcmp(ref_d[r].ptr, got_d[r].ptr, buf_sz) == 0,
+                                   adv ? "bary32_accum_many non-default tower/guard mismatch"
+                                       : "bary32_accum_many count=257 unaligned nt_store/guard mismatch");
+                    }
+
+                    // Direct bary32_accum_3 and bary32_accum_4 at count=257 (re-poisoned + guarded!)
+                    uint8_t* dp4[4]{};
+                    std::vector<AlignedBuf> g4(4);
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        g4[r] = AlignedBuf(buf_sz);
+                        prepare_dst(g4[r].ptr, init_d[r].ptr, ref_d[r].ptr, fb);
+                        dp4[r] = g4[r].ptr + kGuard;
+                    }
+                    te.rt->bary32_accum_3(dp4, sptrs.data(), tw_p[0], tw_p[1], tw_p[2],
+                                          cnt, 0u, len, fb, false);
+                    for (uint32_t r = 0u; r < 3u; ++r) {
+                        CHECK_TRUE(std::memcmp(ref_d[r].ptr, g4[r].ptr, buf_sz) == 0,
+                                   "bary32_accum_3 count=257/guard mismatch");
+                    }
+                    // Explicitly re-poison g4[0..3] before bary32_accum_4 (non-vacuous overwrite!)
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        prepare_dst(g4[r].ptr, init_d[r].ptr, ref_d[r].ptr, fb);
+                        dp4[r] = g4[r].ptr + kGuard;
+                    }
+                    te.rt->bary32_accum_4(dp4, sptrs.data(), tw_p[0], tw_p[1], tw_p[2], tw_p[3],
+                                          cnt, 0u, len, fb, false);
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        CHECK_TRUE(std::memcmp(ref_d[r].ptr, g4[r].ptr, buf_sz) == 0,
+                                   "bary32_accum_4 count=257/guard mismatch");
+                    }
+
+                    // Explicitly re-poison got_d before bary32_accum_many_lin (non-vacuous!)
+                    if (te.rt->loc_ops != nullptr && te.rt->loc_ops->bary32_accum_many_lin != nullptr) {
+                        for (uint32_t r = 0u; r < k_out; ++r) {
+                            prepare_dst(got_d[r].ptr, init_d[r].ptr, ref_d[r].ptr, fb);
+                            dptrs[r] = got_d[r].ptr + kGuard;
+                        }
+                        te.rt->loc_ops->bary32_accum_many_lin(
+                            k_out, dptrs.data(), sptrs.data(), ltw_p.data(), cnt, len, fb, true);
+                        te.rt->sfence();
+                        for (uint32_t r = 0u; r < k_out; ++r) {
+                            CHECK_TRUE(std::memcmp(ref_d[r].ptr, got_d[r].ptr, buf_sz) == 0,
+                                       "bary32_accum_many_lin count=257/fallback/guard mismatch");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("  [PASS] NW-5 Toom-2.5 bary32_accum_many/_lin & non-default tower guard (%zu ISAs)\n", tables.size());
+}
+
+// ============================================================================
 // 4. ShardECKernelTable ALL-21-Function Cross-ISA Differential Tests
 // ============================================================================
 
@@ -1571,6 +1891,62 @@ static void run_bench_ab(const std::vector<IsaEntry>& isas) {
             std::printf("  -> Plain AVX-512 vs AVX2 speedup: %.2fx\n", avx2_us / avx512_us);
         }
     }
+
+    // [6] NW-5 (EXP-3) Tower-Native 5-Const-Mul 7-Pt Toom-2.5 GF(2^32) Multi-Output MAC
+    {
+        struct R2BEntry { const char* name; const cheetah_core::r2b32::R2B32KernelTable* rt; };
+        std::vector<R2BEntry> btables;
+        for (const auto& entry : isas) {
+            if (entry.isa == CHEETAH_ISA_AVX2 || entry.isa == CHEETAH_ISA_AVX512) {
+                btables.push_back(R2BEntry{entry.kt->isa_name, entry.kt->r2b32});
+            }
+        }
+#if defined(CHEETAH_HAS_AVX512_GFNI) && (defined(__x86_64__) || defined(_M_X64))
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+            btables.push_back(R2BEntry{"AVX512_GFNI", &cheetah_core::r2b32::r2b32_kernels_avx512_gfni()});
+        }
+#endif
+        constexpr uint32_t K = 1024u;
+        constexpr uint32_t kMaxE = 32u;
+        const size_t bench_sizes[] = {1408u, 65536u};
+        const uint32_t bench_es[] = {4u, 8u, 16u, 32u};
+        std::vector<std::vector<Tower32Twiddle>> tw_s(kMaxE);
+        std::vector<const Tower32Twiddle*> tw_p(kMaxE);
+        for (uint32_t r = 0u; r < kMaxE; ++r) {
+            tw_s[r].resize(K);
+            for (uint32_t j = 0u; j < K; ++j) {
+                uint32_t w = static_cast<uint32_t>(rng.next()) | 0x01010101u;
+                tw_s[r][j] = cheetah_core::make_tower32_twiddle(w);
+            }
+            tw_p[r] = tw_s[r].data();
+        }
+        std::printf("\n[6] NW-5 Toom-2.5 GF(2^32) Barycentric MAC (K=1024, 4-out loop vs bary32_accum_many):\n");
+        for (size_t S : bench_sizes) {
+            std::vector<AlignedBuf> srcs(K), dsts(kMaxE);
+            std::vector<const uint8_t*> sptrs(K);
+            std::vector<uint8_t*> dptrs(kMaxE);
+            for (uint32_t j = 0u; j < K; ++j) { srcs[j] = AlignedBuf(S); rng.fill(srcs[j].ptr, S); sptrs[j] = srcs[j].ptr; }
+            for (uint32_t r = 0u; r < kMaxE; ++r) { dsts[r] = AlignedBuf(S); dptrs[r] = dsts[r].ptr; }
+            for (const auto& bt : btables) {
+                for (uint32_t E : bench_es) {
+                    const int reps = (S >= 65536u) ? 5 : 15;
+                    const double us_4 = bench_us(reps, [&]() {
+                        for (uint32_t r = 0u; r < E; r += 4u) {
+                            bt.rt->bary32_accum_4(dptrs.data() + r, sptrs.data(),
+                                                  tw_p[r], tw_p[r+1], tw_p[r+2], tw_p[r+3],
+                                                  K, 0u, S, true, false);
+                        }
+                    });
+                    const double us_many = bench_us(reps, [&]() {
+                        bt.rt->bary32_accum_many(E, dptrs.data(), sptrs.data(), tw_p.data(),
+                                                 K, 0u, S, true, false);
+                    });
+                    std::printf("  %-11s S=%5zu E=%2u | 4-out=%8.2f ms | many=%8.2f ms | ratio=%.3fx\n",
+                                bt.name, S, E, us_4 / 1000.0, us_many / 1000.0, us_4 / us_many);
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -1598,6 +1974,7 @@ int main(int argc, char** argv) {
     test_deinterleave_and_gf16_matmul(isas);
     test_fwht_mod65535(isas);
     test_r2b32_barycentric(isas);
+    test_r2b32_toom7_many(isas);
     test_shard_ec_tables(isas);
     test_all_portable_codecs(isas);
     test_public_c_api_cross_isa(isas);
