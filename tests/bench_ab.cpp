@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "core/codec_api.hpp"
+#include "core/regime1_gf256_lch.hpp"
 #include "core/repair_contract.hpp"
 #include "core/topology.hpp"
 #include "portable/portable_factory.hpp"
@@ -54,6 +55,8 @@ struct Config {
     uint32_t chunks = 2u;
     bool verify = false;
     bool csv = false;
+    bool pool_trace = false;
+    std::string spill_mode = "default";
 };
 
 bool parse_u64(const char* s, uint64_t& out) {
@@ -142,7 +145,9 @@ void print_usage() {
         "  --sleep-us <US>       Sleep before each rep (e.g. 2500 for sleeping workers)\n"
         "  --chunks <N>          Chunk count for pool_subset/pool_all/pool_hybrid (default 2)\n"
         "  --verify              Verify byte-exact output before timing\n"
-        "  --csv                 Emit single-line CSV summary\n");
+        "  --csv                 Emit single-line CSV summary\n"
+        "  --pool-trace          Print per-rank wake/start/done/join timestamps (requires POOL_DIAG)\n"
+        "  --spill-mode <M>      default|aligned|cauchy8x1 (Regime1 C-2b spillover A/B selector)\n");
 }
 
 int run_pool_bench(const Config& cfg) {
@@ -201,6 +206,7 @@ int run_pool_bench(const Config& cfg) {
 
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     reset_pool_diag();
+    set_pool_trace_enabled(cfg.pool_trace);
 #endif
 
     std::vector<double> us_samples;
@@ -226,6 +232,9 @@ int run_pool_bench(const Config& cfg) {
 
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     const PoolDiagCounters diag = get_pool_diag();
+    const PoolDispatchTrace last_trace =
+        cfg.pool_trace ? get_last_pool_dispatch_trace() : PoolDispatchTrace{};
+    set_pool_trace_enabled(false);
 #endif
 
     if (cfg.csv) {
@@ -256,6 +265,27 @@ int run_pool_bench(const Config& cfg) {
             static_cast<unsigned long long>(diag.futex_wakeups),
             static_cast<unsigned long long>(diag.evictions),
             static_cast<unsigned long long>(diag.ccd0_team_dispatches));
+        if (cfg.pool_trace && last_trace.active_threads > 0u) {
+            const uint64_t t0 = last_trace.dispatch_start_ns;
+            const uint64_t total_ns =
+                (last_trace.join_complete_ns >= t0) ? (last_trace.join_complete_ns - t0) : 0u;
+            std::printf("  pool_trace: active_t=%u caller_cpu=%d total_dispatch_ns=%llu\n",
+                        last_trace.active_threads, last_trace.caller_cpu,
+                        static_cast<unsigned long long>(total_ns));
+            for (const auto& rk : last_trace.ranks) {
+                const uint64_t wake_off = (rk.wake_send_ns >= t0) ? (rk.wake_send_ns - t0) : 0u;
+                const uint64_t start_off = (rk.start_ns >= t0) ? (rk.start_ns - t0) : 0u;
+                const uint64_t done_off = (rk.done_ns >= t0) ? (rk.done_ns - t0) : 0u;
+                const uint64_t join_off = (rk.join_seen_ns >= t0) ? (rk.join_seen_ns - t0) : 0u;
+                std::printf("    rank=%u tid=%u cpu=%d futex=%u wake_ns=%llu start_ns=%llu "
+                            "done_ns=%llu join_ns=%llu\n",
+                            rk.rank, rk.tid, rk.cpu_id, static_cast<unsigned>(rk.futex_woke),
+                            static_cast<unsigned long long>(wake_off),
+                            static_cast<unsigned long long>(start_off),
+                            static_cast<unsigned long long>(done_off),
+                            static_cast<unsigned long long>(join_off));
+            }
+        }
 #endif
     }
     return 0;
@@ -421,6 +451,170 @@ int run_prepared_decode_bench(const Config& cfg) {
     return 0;
 }
 
+int run_r1_spill_ab_bench(const Config& cfg) {
+    using namespace cheetah_core;
+#if !(defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
+    (void)cfg;
+    std::fprintf(stderr, "ERROR: --spill-mode requires x86-64 GFNI Regime1 backend\n");
+    return 1;
+#else
+    const uint32_t K = cfg.K;
+    const uint32_t R = cfg.R;
+    const uint32_t N = K + R;
+    const size_t S = cfg.shard_bytes;
+    if (N > 256u || R == 0u || (S & 63u) != 0u) {
+        std::fprintf(stderr, "ERROR: --spill-mode requires N<=256, R>0, S%%64==0\n");
+        return 1;
+    }
+    CheetahCpuIsa isa = cfg.isa;
+    if (isa == CHEETAH_ISA_AUTO) isa = cheetah_detected_isa();
+    const bool use_512 =
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        (isa == CHEETAH_ISA_AVX512_GFNI) && cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI);
+# else
+        false;
+# endif
+    const bool use_avx2 =
+        !use_512 && cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI);
+    if (!use_512 && !use_avx2) {
+        std::fprintf(stderr, "ERROR: --spill-mode requires AVX2_GFNI or AVX512_GFNI\n");
+        return 1;
+    }
+    const bool force_cauchy = (cfg.spill_mode == "cauchy8x1");
+    const uint32_t nt = std::max<uint32_t>(1u, cfg.threads);
+    const uint32_t cb = static_cast<uint32_t>(std::min<size_t>(4096u, S));
+    ScheduleConfig sc = make_default_regime1_config(
+        N, K, StageRadix::Radix8,
+        (nt <= 1u) ? ParallelStrategy::SingleThread : ParallelStrategy::ShardChunkParallel,
+        nt, cb);
+
+    auto build_r1 = [&](bool fc) -> std::unique_ptr<IErasureCodec> {
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (use_512) return make_regime1_codec_avx512_with_spill(sc, fc, 0u);
+# endif
+        return make_regime1_codec_with_spill(sc, fc, 0u);
+    };
+
+    std::unique_ptr<IErasureCodec> codec = build_r1(force_cauchy);
+    if (!codec) {
+        std::fprintf(stderr, "ERROR: failed to construct Regime1 spillover codec\n");
+        return 1;
+    }
+    std::unique_ptr<PinnedThreadPool> pool;
+    if (nt > 1u) {
+        const HardwareTopology topo = discover_topology();
+        const PinningPolicy pol =
+            (static_cast<size_t>(N) * S <= (size_t{2u} * 1024u * 1024u))
+                ? PinningPolicy::PhysicalPackedByCcd
+                : PinningPolicy::PhysicalSpreadAcrossCcds;
+        pool = std::make_unique<PinnedThreadPool>(static_cast<int>(nt), pol, &topo, false);
+    }
+
+    const size_t enc_wsb = codec->workspace_bytes(S);
+    const size_t ver_wsb = codec->verify_workspace_bytes(S);
+    CodecWorkspace ws = make_workspace(*codec, S, false, true);
+    if (ver_wsb > ws.capacity_bytes()) {
+        ws.storage = allocate_aligned_buffer(ver_wsb, false, true);
+    }
+
+    std::vector<AlignedBuffer> orig_bufs(K), par_bufs(R);
+    std::vector<const uint8_t*> d_ptrs(K);
+    std::vector<uint8_t*> p_ptrs(R);
+    std::vector<const void*> v_orig(K), v_par(R);
+    for (uint32_t i = 0u; i < K; ++i) {
+        orig_bufs[i] = allocate_aligned_buffer(S, false, true);
+        fill_deterministic(orig_bufs[i].ptr, S, cfg.seed + i * 17u);
+        d_ptrs[i] = orig_bufs[i].ptr;
+        v_orig[i] = orig_bufs[i].ptr;
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        par_bufs[r] = allocate_aligned_buffer(S, false, true);
+        p_ptrs[r] = par_bufs[r].ptr;
+        v_par[r] = par_bufs[r].ptr;
+    }
+
+    if (codec->encode(d_ptrs.data(), p_ptrs.data(), S, ws, pool.get()) != CodecStatus::Ok) {
+        std::fprintf(stderr, "ERROR: r1 spill setup encode failed\n");
+        return 1;
+    }
+    if (cfg.verify) {
+        auto alt = build_r1(!force_cauchy);
+        CodecWorkspace alt_ws = make_workspace(*alt, S, false, true);
+        std::vector<AlignedBuffer> alt_par(R);
+        std::vector<uint8_t*> alt_ptrs(R);
+        for (uint32_t r = 0u; r < R; ++r) {
+            alt_par[r] = allocate_aligned_buffer(S, false, true);
+            alt_ptrs[r] = alt_par[r].ptr;
+        }
+        if (alt->encode(d_ptrs.data(), alt_ptrs.data(), S, alt_ws, pool.get()) != CodecStatus::Ok) {
+            std::fprintf(stderr, "ERROR: r1 spill verify alt encode failed\n");
+            return 1;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (std::memcmp(par_bufs[r].ptr, alt_par[r].ptr, S) != 0) {
+                std::fprintf(stderr, "ERROR: r1 spill mode mismatch on parity %u\n", r);
+                return 1;
+            }
+        }
+    }
+
+    auto run_once = [&]() -> bool {
+        if (cfg.op == "verify") {
+            bool match = false;
+            return codec->verify_fused(v_orig.data(), v_par.data(), S, ws, match, pool.get()) ==
+                       CodecStatus::Ok &&
+                   match;
+        }
+        return codec->encode(d_ptrs.data(), p_ptrs.data(), S, ws, pool.get()) == CodecStatus::Ok;
+    };
+
+    for (uint32_t w = 0u; w < cfg.warmup; ++w) {
+        if (!run_once()) {
+            std::fprintf(stderr, "ERROR: r1 spill warmup failed\n");
+            return 1;
+        }
+    }
+
+    std::vector<double> us_samples;
+    us_samples.reserve(cfg.repetitions);
+    for (uint32_t rep = 0u; rep < cfg.repetitions; ++rep) {
+        if (cfg.sleep_us > 0u) {
+            std::this_thread::sleep_for(std::chrono::microseconds(cfg.sleep_us));
+        }
+        const auto t0 = Clock::now();
+        for (uint32_t it = 0u; it < cfg.iters_per_rep; ++it) {
+            if (!run_once()) {
+                std::fprintf(stderr, "ERROR: r1 spill timed op failed\n");
+                return 1;
+            }
+        }
+        const auto t1 = Clock::now();
+        const double total_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        us_samples.push_back(total_us / static_cast<double>(cfg.iters_per_rep));
+    }
+
+    std::sort(us_samples.begin(), us_samples.end());
+    const double p50 = percentile_sorted(us_samples, 0.50);
+    const double p95 = percentile_sorted(us_samples, 0.95);
+    const double p99 = percentile_sorted(us_samples, 0.99);
+    const double goodput_gbs = (static_cast<double>(K) * static_cast<double>(S)) / (p50 * 1e3);
+    const size_t op_ws = (cfg.op == "verify") ? ver_wsb : enc_wsb;
+    const char* isa_str = use_512 ? "AVX512_GFNI" : "AVX2_GFNI";
+    if (cfg.csv) {
+        std::printf("%s,GF256_LCH_%s,%s,%u,%u,0,%zu,%u,%zu,%.4f,%.3f,%.3f,%.3f\n",
+                    cfg.op.c_str(), cfg.spill_mode.c_str(), isa_str, K, R, S, nt, op_ws,
+                    goodput_gbs, p50, p95, p99);
+    } else {
+        std::printf(
+            "bench_ab op=%s engine=GF256_LCH (spill=%s) isa=%s K=%u R=%u S=%zu T=%u ws=%zu B "
+            "| median=%.4f GB/s  p50=%.3f us  p95=%.3f us  p99=%.3f us\n",
+            cfg.op.c_str(), cfg.spill_mode.c_str(), isa_str, K, R, S, nt, op_ws,
+            goodput_gbs, p50, p95, p99);
+    }
+    return 0;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -486,6 +680,15 @@ int main(int argc, char** argv) {
             cfg.verify = true;
         } else if (arg == "--csv") {
             cfg.csv = true;
+        } else if (arg == "--pool-trace") {
+            cfg.pool_trace = true;
+        } else if (arg == "--spill-mode") {
+            cfg.spill_mode = to_lower(need_val("--spill-mode"));
+            if (cfg.spill_mode != "default" && cfg.spill_mode != "aligned" &&
+                cfg.spill_mode != "cauchy8x1") {
+                std::fprintf(stderr, "ERROR: unknown --spill-mode '%s'\n", cfg.spill_mode.c_str());
+                return 2;
+            }
         } else {
             std::fprintf(stderr, "ERROR: unknown argument '%s'\n", arg.c_str());
             return 2;
@@ -503,6 +706,9 @@ int main(int argc, char** argv) {
     }
     if (cfg.op == "prepared_decode") {
         return run_prepared_decode_bench(cfg);
+    }
+    if (cfg.spill_mode != "default") {
+        return run_r1_spill_ab_bench(cfg);
     }
 
     CheetahOptions opts = cheetah_options_default();
@@ -661,6 +867,7 @@ int main(int argc, char** argv) {
 
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     cheetah_core::reset_pool_diag();
+    cheetah_core::set_pool_trace_enabled(cfg.pool_trace);
 #endif
 
     std::vector<double> us_samples;
@@ -690,6 +897,10 @@ int main(int argc, char** argv) {
 
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     const cheetah_core::PoolDiagCounters diag = cheetah_core::get_pool_diag();
+    const cheetah_core::PoolDispatchTrace last_trace =
+        cfg.pool_trace ? cheetah_core::get_last_pool_dispatch_trace()
+                       : cheetah_core::PoolDispatchTrace{};
+    cheetah_core::set_pool_trace_enabled(false);
 #endif
 
     const size_t op_ws = (cfg.op == "verify") ? ver_wsb : (cfg.op == "correct" ? cor_wsb : enc_wsb);
@@ -727,6 +938,27 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(diag.futex_wakeups),
             static_cast<unsigned long long>(diag.evictions),
             static_cast<unsigned long long>(diag.ccd0_team_dispatches));
+        if (cfg.pool_trace && last_trace.active_threads > 0u) {
+            const uint64_t t0 = last_trace.dispatch_start_ns;
+            const uint64_t total_ns =
+                (last_trace.join_complete_ns >= t0) ? (last_trace.join_complete_ns - t0) : 0u;
+            std::printf("  pool_trace: active_t=%u caller_cpu=%d total_dispatch_ns=%llu\n",
+                        last_trace.active_threads, last_trace.caller_cpu,
+                        static_cast<unsigned long long>(total_ns));
+            for (const auto& rk : last_trace.ranks) {
+                const uint64_t wake_off = (rk.wake_send_ns >= t0) ? (rk.wake_send_ns - t0) : 0u;
+                const uint64_t start_off = (rk.start_ns >= t0) ? (rk.start_ns - t0) : 0u;
+                const uint64_t done_off = (rk.done_ns >= t0) ? (rk.done_ns - t0) : 0u;
+                const uint64_t join_off = (rk.join_seen_ns >= t0) ? (rk.join_seen_ns - t0) : 0u;
+                std::printf("    rank=%u tid=%u cpu=%d futex=%u wake_ns=%llu start_ns=%llu "
+                            "done_ns=%llu join_ns=%llu\n",
+                            rk.rank, rk.tid, rk.cpu_id, static_cast<unsigned>(rk.futex_woke),
+                            static_cast<unsigned long long>(wake_off),
+                            static_cast<unsigned long long>(start_off),
+                            static_cast<unsigned long long>(done_off),
+                            static_cast<unsigned long long>(join_off));
+            }
+        }
 #endif
     }
 

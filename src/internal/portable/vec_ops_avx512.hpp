@@ -2864,6 +2864,41 @@ struct Avx512LutOps {
         return out;
     }
 
+    CHEETAH_NOINLINE static uint32_t scale_xor_cmp_gf8(const uint8_t* src,
+                                                       const uint8_t* cmp,
+                                                       size_t nbytes,
+                                                       uint8_t c) noexcept {
+        if (nbytes == 0u) return 0u;
+        if (c == 0u) return or_reduce(cmp, nbytes);
+        if (c == 1u) return xor_cmp_or_reduce(src, cmp, nbytes);
+        const Avx512LutPair lut = avx512_load_lut(kNibblePairTbl.entry, c);
+        const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+        __m512i a0 = _mm512_setzero_si512();
+        __m512i a1 = _mm512_setzero_si512();
+        size_t i = 0u;
+        for (; i + 128u <= nbytes; i += 128u) {
+            const __m512i x0 = avx512_gf_mac_vec(
+                _mm512_loadu_si512(cmp + i), _mm512_loadu_si512(src + i), lut.lo, lut.hi, mask_0f);
+            const __m512i x1 = avx512_gf_mac_vec(
+                _mm512_loadu_si512(cmp + i + 64u), _mm512_loadu_si512(src + i + 64u),
+                lut.lo, lut.hi, mask_0f);
+            a0 = _mm512_or_si512(a0, x0);
+            a1 = _mm512_or_si512(a1, x1);
+        }
+        for (; i + 64u <= nbytes; i += 64u) {
+            a0 = _mm512_or_si512(a0, avx512_gf_mac_vec(
+                _mm512_loadu_si512(cmp + i), _mm512_loadu_si512(src + i), lut.lo, lut.hi, mask_0f));
+        }
+        uint8_t out = avx512_h_or_u8(_mm512_or_si512(a0, a1));
+        const uint8_t* lo_p = kSplitNibbleTbl.lo[c];
+        const uint8_t* hi_p = kSplitNibbleTbl.hi[c];
+        for (; i < nbytes; ++i) {
+            const uint8_t prod = static_cast<uint8_t>(lo_p[src[i] & 0x0Fu] ^ hi_p[src[i] >> 4u]);
+            out = static_cast<uint8_t>(out | static_cast<uint8_t>(prod ^ cmp[i]));
+        }
+        return out;
+    }
+
     CHEETAH_NOINLINE static void xor3_buf(uint8_t* __restrict dst,
                                           const uint8_t* __restrict a,
                                           const uint8_t* __restrict b,

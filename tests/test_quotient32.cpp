@@ -27,6 +27,7 @@
 #else
 #define CHEETAH_Q32_HAS_X86_GF16 0
 #endif
+#include "portable/portable_factory.hpp"
 #include "portable/portable_kernels.hpp"
 #include "regime2b/r2b32_kernel_table.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
@@ -2278,6 +2279,503 @@ void test_track3b_toom25_hookup(const std::vector<IsaEntry>& isas,
     }
 }
 
+// ============================================================================
+// Suite 9: Wave-1 Permanent Witnesses (C-3a, C-3b, C-3c)
+// ============================================================================
+
+void test_wave1_c3a_c3b_c3c(const std::vector<IsaEntry>& isas,
+                            const r2b32::R2B32KernelTable* best_kt,
+                            const HardwareTopology& eff_topo,
+                            uint32_t max_t) {
+    std::printf("[9/9] Wave-1 Witnesses: C-3a AVX512 SecISA, C-3b Private Reduce, C-3c DS/MT NW-7a/q<=128...\n");
+    const bool san = under_sanitizer();
+    std::vector<int> base_cpus = eff_topo.select_cpus(
+        std::max<int>(1, static_cast<int>(max_t)), PinningPolicy::PhysicalPackedByCcd);
+    if (base_cpus.empty()) base_cpus.push_back(0);
+    std::unique_ptr<PinnedThreadPool> pool;
+    if (base_cpus.size() > 1u) {
+        pool = std::make_unique<PinnedThreadPool>(base_cpus, &eff_topo, false);
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. C-3a: Plain AVX-512 selected_sec_isa_name() == "AVX512" + live verify_fused
+    // ------------------------------------------------------------------------
+    {
+        const uint32_t K = 256u, M = 16u, N = K + M;
+        for (const auto& isa : isas) {
+            Regime2BTowerLCH32 c(make_regime2b32_config(N, K, 1u, 4096u), isa.kt);
+            const char* sec_name = c.selected_sec_isa_name();
+            CHECK(sec_name != nullptr && sec_name[0] != '\0');
+            if (std::strcmp(isa.name, "SCALAR") == 0) CHECK(std::strcmp(sec_name, "Scalar") == 0);
+            if (std::strcmp(isa.name, "SSSE3") == 0) CHECK(std::strcmp(sec_name, "SSSE3") == 0);
+            if (std::strcmp(isa.name, "AVX2") == 0) CHECK(std::strcmp(sec_name, "AVX2") == 0);
+            if (std::strcmp(isa.name, "AVX512") == 0) CHECK(std::strcmp(sec_name, "AVX512") == 0);
+        }
+#if defined(CHEETAH_HAS_AVX512_PORTABLE) && defined(CHEETAH_HAS_X86_SIMD) && \
+    (defined(__x86_64__) || defined(_M_X64))
+        const CheetahCpuIsa det = cheetah_detected_isa();
+        if (det == CHEETAH_ISA_AVX512 || det == CHEETAH_ISA_AVX512_GFNI) {
+            Regime2BTowerLCH32 avx512_codec(
+                make_regime2b32_config(N, K, 1u, 4096u), portable::get_portable_kernels_avx512().r2b32);
+            CHECK(std::strcmp(avx512_codec.selected_sec_isa_name(), "AVX512") == 0);
+
+            Regime2BTowerLCH32 ref_codec(
+                make_regime2b32_config(N, K, 1u, 4096u), portable::get_portable_kernels_scalar().r2b32);
+            for (size_t S : {size_t{192u}, size_t{4096u}}) {
+                AlignedShards orig(N, S), ref(N, S);
+                orig.fill_deterministic(K, 0xC3A05120u ^ static_cast<uint32_t>(S));
+                ref.copy_from(orig);
+                CodecWorkspace ws = make_workspace(avx512_codec, S, false, false);
+                CodecWorkspace rws = make_workspace(ref_codec, S, false, false);
+                encode_shards(avx512_codec, orig, ws, nullptr);
+                encode_shards(ref_codec, ref, rws, nullptr);
+                for (uint32_t r = 0u; r < M; ++r) {
+                    CHECK(std::memcmp(orig.ptrs[K + r], ref.ptrs[K + r], S) == 0);
+                }
+
+                std::vector<const void*> dptrs(K), rptrs(M);
+                for (uint32_t j = 0u; j < K; ++j) dptrs[j] = orig.ptrs[j];
+                for (uint32_t r = 0u; r < M; ++r) rptrs[r] = orig.ptrs[K + r];
+
+                CodecWorkspace vws;
+                vws.ensure(avx512_codec.verify_workspace_bytes(S), false, false);
+                bool match = false;
+                CHECK(avx512_codec.verify_fused(dptrs.data(), rptrs.data(), S, vws, match, nullptr) ==
+                      CodecStatus::Ok);
+                CHECK(match);
+
+                // Single-bit parity corruption in last byte (incl. 64B quarter-lane tail at S=192)
+                orig.ptrs[K + M - 1u][S - 1u] ^= 0x01u;
+                match = true;
+                CHECK(avx512_codec.verify_fused(dptrs.data(), rptrs.data(), S, vws, match, nullptr) ==
+                      CodecStatus::Ok);
+                CHECK(!match);
+                orig.ptrs[K + M - 1u][S - 1u] ^= 0x01u;
+
+                // Single-bit data corruption
+                orig.ptrs[0][0] ^= 0x80u;
+                match = true;
+                CHECK(avx512_codec.verify_fused(dptrs.data(), rptrs.data(), S, vws, match, nullptr) ==
+                      CodecStatus::Ok);
+                CHECK(!match);
+                orig.ptrs[0][0] ^= 0x80u;
+
+                match = false;
+                CHECK(avx512_codec.verify_fused(dptrs.data(), rptrs.data(), S, vws, match, nullptr) ==
+                      CodecStatus::Ok);
+                CHECK(match);
+            }
+        }
+#endif
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. C-3b: Private transform-buffer reductions (K=4096, M=64, S in {64, 128})
+    //    across W in {2, 3, 5, 8, 16}, partial-block K=4095 fallback, and negative guards
+    // ------------------------------------------------------------------------
+    {
+        const uint32_t K = 4096u, M = 64u, N = K + M;
+        const size_t kDriverBScratch = 262144u;  // 16384B prefix + 15 * 16384B pairs (16 workers)
+        AlignedBuffer scratch = allocate_aligned_buffer(kDriverBScratch, false, false);
+
+        Regime2BTowerLCH32 ref_codec(make_regime2b32_config(N, K, 1u, 4096u), isas[0].kt);
+        Regime2BTowerLCH32 best_codec(make_regime2b32_config(N, K, 16u, 4096u), best_kt);
+
+        for (size_t S : {size_t{64u}, size_t{128u}}) {
+            AlignedShards orig(N, S), got(N, S);
+            orig.fill_deterministic(K, 0xC3B04096u ^ static_cast<uint32_t>(S));
+            got.copy_from(orig);
+
+            CodecWorkspace rws = make_workspace(ref_codec, S, false, false);
+            encode_shards(ref_codec, orig, rws, nullptr);
+
+            std::vector<const uint8_t*> dptrs(K);
+            std::vector<uint8_t*> pptrs(M);
+            for (uint32_t j = 0u; j < K; ++j) dptrs[j] = got.ptrs[j];
+            for (uint32_t r = 0u; r < M; ++r) pptrs[r] = got.ptrs[K + r];
+
+            CodecWorkspace ws = make_workspace(best_codec, S, false, false);
+
+            // Test both power-of-2 AND non-power-of-2 worker counts up to W=16!
+            const std::vector<uint32_t> worker_counts =
+                san ? std::vector<uint32_t>{2u, 3u, 5u, 8u} : std::vector<uint32_t>{2u, 3u, 5u, 8u, 16u};
+            for (uint32_t W : worker_counts) {
+                std::vector<int> w_cpus(W);
+                for (uint32_t i = 0u; i < W; ++i) {
+                    w_cpus[i] = base_cpus[i % base_cpus.size()];
+                }
+                PinnedThreadPool w_pool(w_cpus, &eff_topo, false);
+                for (uint32_t r = 0u; r < M; ++r) std::memset(pptrs[r], 0xA5, S);
+                CHECK(best_codec.encode_private_reduce_with_scratch(
+                          dptrs.data(), pptrs.data(), S, ws,
+                          scratch.ptr, kDriverBScratch, &w_pool) == CodecStatus::Ok);
+                for (uint32_t r = 0u; r < M; ++r) {
+                    CHECK(std::memcmp(pptrs[r], orig.ptrs[K + r], S) == 0);
+                }
+            }
+
+            // Also verify normal encode() + decode() (exercising from_decode=true!) at S=64 & S=128
+            if (pool) {
+                for (uint32_t r = 0u; r < M; ++r) std::memset(pptrs[r], 0x5A, S);
+                CHECK(best_codec.encode(dptrs.data(), pptrs.data(), S, ws, pool.get()) == CodecStatus::Ok);
+                for (uint32_t r = 0u; r < M; ++r) {
+                    CHECK(std::memcmp(pptrs[r], orig.ptrs[K + r], S) == 0);
+                }
+                std::vector<uint8_t> mask(N, 0u);
+                for (uint32_t i = 0u; i < 18u; ++i) mask[i * 211u] = 1u;
+                mask[K + 0u] = mask[K + 17u] = mask[K + 63u] = 1u;
+                verify_decode_and_prepared(best_codec, orig, got, mask,
+                                           DecodeMode::RecoverAllErased, ws, pool.get(), false);
+            }
+
+            // Negative contract validation on encode_private_reduce_with_scratch
+            if (pool) {
+                CHECK(best_codec.encode_private_reduce_with_scratch(
+                          dptrs.data(), pptrs.data(), S, ws,
+                          nullptr, kDriverBScratch, pool.get()) == CodecStatus::InvalidArguments);
+                CHECK(best_codec.encode_private_reduce_with_scratch(
+                          dptrs.data(), pptrs.data(), S, ws,
+                          scratch.ptr + 1u, kDriverBScratch - 1u, pool.get()) == CodecStatus::UnalignedBuffer);
+                CHECK(best_codec.encode_private_reduce_with_scratch(
+                          dptrs.data(), pptrs.data(), S, ws,
+                          scratch.ptr, 16384u, pool.get()) == CodecStatus::WorkspaceTooSmall);
+                CHECK(best_codec.encode_private_reduce_with_scratch(
+                          dptrs.data(), pptrs.data(), S, ws,
+                          ws.data(), std::min(kDriverBScratch, ws.capacity_bytes()), pool.get()) ==
+                      CodecStatus::InvalidArguments);
+                CHECK(best_codec.encode_private_reduce_with_scratch(
+                          dptrs.data(), pptrs.data(), S, ws,
+                          pptrs[0], kDriverBScratch, pool.get()) == CodecStatus::InvalidArguments);
+                CHECK(best_codec.encode_private_reduce_with_scratch(
+                          dptrs.data(), pptrs.data(), S, ws,
+                          got.ptrs[0], kDriverBScratch, pool.get()) == CodecStatus::InvalidArguments);
+
+                // Pointer-array overlap with private_scratch (data_shards & parity_shards arrays)
+                {
+                    const size_t d_arr_sz = std::max<size_t>(kDriverBScratch, static_cast<size_t>(K) * sizeof(void*));
+                    AlignedBuffer d_arr_buf = allocate_aligned_buffer(d_arr_sz, false, false);
+                    auto** d_arr_ptrs = reinterpret_cast<const uint8_t**>(d_arr_buf.ptr);
+                    for (uint32_t j = 0u; j < K; ++j) d_arr_ptrs[j] = got.ptrs[j];
+                    CHECK(best_codec.encode_private_reduce_with_scratch(
+                              d_arr_ptrs, pptrs.data(), S, ws,
+                              d_arr_buf.ptr, kDriverBScratch, pool.get()) == CodecStatus::InvalidArguments);
+
+                    AlignedBuffer p_arr_buf = allocate_aligned_buffer(kDriverBScratch, false, false);
+                    auto** p_arr_ptrs = reinterpret_cast<uint8_t**>(p_arr_buf.ptr);
+                    for (uint32_t r = 0u; r < M; ++r) p_arr_ptrs[r] = pptrs[r];
+                    CHECK(best_codec.encode_private_reduce_with_scratch(
+                              dptrs.data(), p_arr_ptrs, S, ws,
+                              p_arr_buf.ptr, kDriverBScratch, pool.get()) == CodecStatus::InvalidArguments);
+                }
+
+                // Pairwise parity overlap (exact duplicate AND 64B partial overlap at S=128)
+                // -> InvalidArguments with 0 bytes mutated across ALL M parity buffers!
+                {
+                    std::vector<uint8_t*> dup_pptrs = pptrs;
+                    dup_pptrs[1] = dup_pptrs[0];
+                    std::vector<uint8_t> snap(S, uint8_t{0x7Eu});
+                    for (uint32_t r = 0u; r < M; ++r) std::memcpy(pptrs[r], snap.data(), S);
+                    CHECK(best_codec.encode_private_reduce_with_scratch(
+                              dptrs.data(), dup_pptrs.data(), S, ws,
+                              scratch.ptr, kDriverBScratch, pool.get()) == CodecStatus::InvalidArguments);
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        CHECK(std::memcmp(pptrs[r], snap.data(), S) == 0);
+                    }
+                    if (S == size_t{128u}) {
+                        dup_pptrs[1] = dup_pptrs[0] + size_t{64u};
+                        CHECK(best_codec.encode_private_reduce_with_scratch(
+                                  dptrs.data(), dup_pptrs.data(), S, ws,
+                                  scratch.ptr, kDriverBScratch, pool.get()) == CodecStatus::InvalidArguments);
+                        for (uint32_t r = 0u; r < M; ++r) {
+                            CHECK(std::memcmp(pptrs[r], snap.data(), S) == 0);
+                        }
+                    }
+                }
+            }
+        }
+        // S=256 (stride != 128) rejected with UnsupportedConfig
+        if (pool) {
+            AlignedShards s256(N, 256u);
+            s256.fill_deterministic(K, 0xC3B00256u);
+            std::vector<const uint8_t*> dptrs(K);
+            std::vector<uint8_t*> pptrs(M);
+            for (uint32_t j = 0u; j < K; ++j) dptrs[j] = s256.ptrs[j];
+            for (uint32_t r = 0u; r < M; ++r) pptrs[r] = s256.ptrs[K + r];
+            CodecWorkspace ws256 = make_workspace(best_codec, 256u, false, false);
+            CHECK(best_codec.encode_private_reduce_with_scratch(
+                      dptrs.data(), pptrs.data(), 256u, ws256,
+                      scratch.ptr, kDriverBScratch, pool.get()) == CodecStatus::UnsupportedConfig);
+        }
+
+        // Partial final block (K = 4095, M = 64 -> bulk_k % T != 0): must reject C-3b and
+        // cleanly fall back to baseline MT encode + decode!
+        {
+            const uint32_t Kp = 4095u, Mp = 64u, Np = Kp + Mp;
+            Regime2BTowerLCH32 ref_p(make_regime2b32_config(Np, Kp, 1u, 4096u), isas[0].kt);
+            Regime2BTowerLCH32 mt_p(make_regime2b32_config(Np, Kp, max_t, 4096u), best_kt);
+            for (size_t S : {size_t{64u}, size_t{128u}}) {
+                AlignedShards orig(Np, S), got(Np, S);
+                orig.fill_deterministic(Kp, 0xC3B04095u ^ static_cast<uint32_t>(S));
+                got.copy_from(orig);
+                CodecWorkspace rws = make_workspace(ref_p, S, false, false);
+                CodecWorkspace mws = make_workspace(mt_p, S, false, false);
+                encode_shards(ref_p, orig, rws, nullptr);
+
+                std::vector<const uint8_t*> dptrs(Kp);
+                std::vector<uint8_t*> pptrs(Mp);
+                for (uint32_t j = 0u; j < Kp; ++j) dptrs[j] = got.ptrs[j];
+                for (uint32_t r = 0u; r < Mp; ++r) pptrs[r] = got.ptrs[Kp + r];
+                if (pool) {
+                    CHECK(mt_p.encode_private_reduce_with_scratch(
+                              dptrs.data(), pptrs.data(), S, mws,
+                              scratch.ptr, kDriverBScratch, pool.get()) == CodecStatus::UnsupportedConfig);
+                }
+                CHECK(mt_p.encode(dptrs.data(), pptrs.data(), S, mws, pool.get()) == CodecStatus::Ok);
+                for (uint32_t r = 0u; r < Mp; ++r) {
+                    CHECK(std::memcmp(pptrs[r], orig.ptrs[Kp + r], S) == 0);
+                }
+                std::vector<uint8_t> mask(Np, 0u);
+                mask[0u] = mask[1024u] = mask[Kp - 1u] = mask[Kp + 5u] = 1u;
+                verify_decode_and_prepared(mt_p, orig, got, mask,
+                                           DecodeMode::RecoverAllErased, mws, pool.get(), false);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. C-3c: active_ds_ops() 5-callback contract, guarded MT NW-7a (incl. S=1,472 B tail),
+    //    and bounded q <= 128 deferred shear across ALL live ISAs (GF32 + GF16)
+    // ------------------------------------------------------------------------
+    {
+        for (const auto& isa : isas) {
+            if (std::strcmp(isa.name, "SCALAR") == 0) {
+                CHECK(isa.kt->loc_ops == nullptr);
+                CHECK(isa.kt->deferred_shear_ops == nullptr);
+            } else if (std::strcmp(isa.name, "SSSE3") == 0 ||
+                       std::strcmp(isa.name, "AVX2") == 0 ||
+                       std::strcmp(isa.name, "AVX512") == 0) {
+                CHECK(isa.kt->loc_ops == nullptr);
+                CHECK(isa.kt->deferred_shear_ops != nullptr);
+                CHECK(isa.kt->deferred_shear_ops->tower32_r2_rows_lin != nullptr);
+                CHECK(isa.kt->deferred_shear_ops->tower32_leaf_lin != nullptr);
+                CHECK(isa.kt->deferred_shear_ops->tower32_st0_fwd_to_ptrs != nullptr);
+                CHECK(isa.kt->deferred_shear_ops->sub_r8_rows != nullptr);
+                CHECK(isa.kt->deferred_shear_ops->tower32_st0_inv_from_ptrs != nullptr);
+            } else {
+                CHECK(isa.kt->loc_ops != nullptr);
+                CHECK(isa.kt->loc_ops->tower32_r2_rows_lin != nullptr);
+                CHECK(isa.kt->loc_ops->tower32_leaf_lin != nullptr);
+                CHECK(isa.kt->loc_ops->tower32_st0_fwd_to_ptrs != nullptr);
+                CHECK(isa.kt->loc_ops->sub_r8_rows != nullptr);
+                CHECK(isa.kt->loc_ops->tower32_st0_inv_from_ptrs != nullptr);
+            }
+        }
+
+        // Cross-ISA GF32 MT NW-7a + S = 1,472 B (1,408 B MT NW-7a + 64 B tail) + q = 128 deferred shear!
+        // Includes T = 256 (MT ShardChunk, >= 8 chunks) & T = 1024 (1T SingleThread & MT Butterfly/Hybrid,
+        // q = 128 < T >> 2 = 256) cropped deferred-shear decode for BOTH v = 128 and v = 0!
+        struct C3cCase { uint32_t K; uint32_t M; size_t S; uint32_t e_crop; bool test_cropped_q128; };
+        const C3cCase cases[] = {
+            {512u, 16u, 1472u, 16u, false},     // T=16, st_begin=0, S=1472B (1408B MT NW-7a + 64B tail!)
+            {1024u, 64u, 1472u, 40u, false},    // T=64, st_begin=1, S=1472B tail
+            {2048u, 128u, 1472u, 70u, false},   // T=128, st_begin=2 (MT NW-7a q=128!), S=1472B tail
+            {1536u, 128u, 256u, 96u, false},    // T=128, st_begin=2, pure 128B-multiple MT NW-7a
+            {2048u, 256u, 1472u, 70u, true},    // T=256, q=128 (l=7 < t_dim=8) MT ShardChunk cropped DS (v=128 & v=0)!
+            {2053u, 256u, 1024u, 96u, true},    // T=256 partial-final-block, 8x128B chunks -> MT ShardChunk l==7 DS!
+            {2053u, 1024u, 512u, 96u, true},    // T=1024, q=128 < T>>2 -> 1T SingleThread & MT Butterfly/Hybrid l==7 DS!
+        };
+        for (const auto& tc : cases) {
+            const uint32_t N = tc.K + tc.M;
+            Regime2BTowerLCH32 ref_c(make_regime2b32_config(N, tc.K, 1u, 4096u), isas[0].kt);
+            AlignedShards ref(N, tc.S);
+            ref.fill_deterministic(tc.K, 0xC3C00001u ^ tc.M ^ static_cast<uint32_t>(tc.S) ^ tc.K);
+            CodecWorkspace rws = make_workspace(ref_c, tc.S, false, false);
+            encode_shards(ref_c, ref, rws, nullptr);
+
+            for (const auto& isa : isas) {
+                Regime2BTowerLCH32 c1(make_regime2b32_config(N, tc.K, 1u, 4096u), isa.kt);
+                Regime2BTowerLCH32 cmt(make_regime2b32_config(N, tc.K, max_t, 4096u), isa.kt);
+                AlignedShards got(N, tc.S);
+                got.copy_from(ref);
+                for (uint32_t r = 0u; r < tc.M; ++r) std::memset(got.ptrs[tc.K + r], 0xEE, tc.S);
+                CodecWorkspace ws1 = make_workspace(c1, tc.S, false, false);
+                encode_shards(c1, got, ws1, nullptr);
+                for (uint32_t r = 0u; r < tc.M; ++r) {
+                    CHECK(std::memcmp(got.ptrs[tc.K + r], ref.ptrs[tc.K + r], tc.S) == 0);
+                }
+                const bool run_dec = (isa.kt == best_kt || std::strcmp(isa.name, "AVX512") == 0 ||
+                                      std::strcmp(isa.name, "AVX2") == 0 || std::strcmp(isa.name, "SSSE3") == 0);
+                if (tc.test_cropped_q128 && run_dec) {
+                    // Pattern A: 3 parity erasures in [128..255] -> reduced subcoset relocates to v = 128 (outside_par_cnt == 0)
+                    std::vector<uint8_t> mask_hi_par(N, 0u);
+                    for (uint32_t i = 0u; i < tc.e_crop; ++i) {
+                        mask_hi_par[(i * 19u + 3u) % tc.K] = 1u;
+                    }
+                    mask_hi_par[tc.K + 128u] = mask_hi_par[tc.K + 200u] = mask_hi_par[tc.K + 255u] = 1u;
+                    verify_decode_and_prepared(c1, ref, got, mask_hi_par,
+                                               DecodeMode::RecoverAllErased, ws1, nullptr, false);
+
+                    // Pattern B: 4 parity erasures in [0..127] -> reduced subcoset keeps v = 0 (outside_par_cnt == 0)
+                    std::vector<uint8_t> mask_lo_par(N, 0u);
+                    for (uint32_t i = 0u; i < tc.e_crop - 4u; ++i) {
+                        mask_lo_par[(i * 23u + 5u) % tc.K] = 1u;
+                    }
+                    mask_lo_par[tc.K + 0u] = mask_lo_par[tc.K + 17u] =
+                        mask_lo_par[tc.K + 63u] = mask_lo_par[tc.K + 127u] = 1u;
+                    verify_decode_and_prepared(c1, ref, got, mask_lo_par,
+                                               DecodeMode::RecoverAllErased, ws1, nullptr, false);
+
+                    if (pool) {
+                        CodecWorkspace wsmt = make_workspace(cmt, tc.S, false, false);
+                        verify_decode_and_prepared(cmt, ref, got, mask_hi_par,
+                                                   DecodeMode::RecoverAllErased, wsmt, pool.get(), false);
+                        verify_decode_and_prepared(cmt, ref, got, mask_lo_par,
+                                                   DecodeMode::RecoverAllErased, wsmt, pool.get(), false);
+                    }
+                }
+                if (pool) {
+                    for (uint32_t r = 0u; r < tc.M; ++r) std::memset(got.ptrs[tc.K + r], 0xDD, tc.S);
+                    CodecWorkspace wsmt = make_workspace(cmt, tc.S, false, false);
+                    encode_shards(cmt, got, wsmt, pool.get());
+                    for (uint32_t r = 0u; r < tc.M; ++r) {
+                        CHECK(std::memcmp(got.ptrs[tc.K + r], ref.ptrs[tc.K + r], tc.S) == 0);
+                    }
+                    if (!tc.test_cropped_q128 &&
+                        (isa.kt == best_kt || std::strcmp(isa.name, "AVX512") == 0 ||
+                         std::strcmp(isa.name, "AVX2") == 0)) {
+                        std::vector<uint8_t> mask(N, 0u);
+                        for (uint32_t i = 0u; i < tc.e_crop; ++i) {
+                            mask[(i * 19u + 3u) % tc.K] = 1u;
+                        }
+                        verify_decode_and_prepared(cmt, ref, got, mask,
+                                                   DecodeMode::RecoverAllErased, wsmt, pool.get(), false);
+                    }
+                }
+            }
+        }
+
+#if CHEETAH_Q32_HAS_X86_GF16
+        // GF16 Regime2BTowerLCH:
+        //   (i)  1T T=128 encode (full & partial final block) -> exercises enc_defer_gf16_1024 + apply_leaf_gf8_from_ptrs_st2_128!
+        //   (ii) T=256, q=128 (q_dim=7 < block_dim=8) cropped deferred-shear decode (v=0 & v=128, 1T & MT)!
+        //   (iii) T=512, q=256 (e_crop=140 < T) non-deferred cropped decode control (1T & MT)!
+        const CheetahCpuIsa det = cheetah_detected_isa();
+        if (det == CHEETAH_ISA_AVX2_GFNI || det == CHEETAH_ISA_AVX512_GFNI) {
+            struct Gf16Case { uint32_t K; uint32_t M; size_t S; uint32_t e_crop; bool test_v128; };
+            const Gf16Case gf16_cases[] = {
+                {1024u, 128u, 1472u, 70u, false},   // 1T & MT T=128 (enc_defer_gf16_1024 -> apply_leaf_gf8_from_ptrs_st2_128!)
+                {1025u, 128u, 192u, 70u, false},    // 1T & MT T=128 partial final block!
+                {2048u, 256u, 1472u, 70u, true},    // T=256, q=128 (q_dim=7 < block_dim=8) cropped DS decode (v=0 & v=128)!
+                {2048u, 512u, 256u, 140u, false},   // T=512, q=256 (e_crop=140 < T) non-deferred cropped decode control!
+            };
+            for (const auto& gc : gf16_cases) {
+                const uint32_t N = gc.K + gc.M;
+                ScheduleConfig sc1{};
+                sc1.N = N;
+                sc1.K = gc.K;
+                sc1.M = gc.M;
+                sc1.family = CodecFamily::Regime2B_TowerLCH;
+                sc1.symbol_bits = 16u;
+                sc1.num_threads = 1u;
+                sc1.parallel_strategy = ParallelStrategy::SingleThread;
+                sc1.chunk_bytes = 4096u;
+                sc1.use_planar_layout = true;
+                Regime2BTowerLCH gf16_1t(sc1);
+
+                ScheduleConfig sc_mt = sc1;
+                sc_mt.num_threads = max_t;
+                sc_mt.parallel_strategy = ParallelStrategy::ShardChunkParallel;
+                Regime2BTowerLCH gf16_mt(sc_mt);
+
+                // Independent portable Scalar GF16 reference
+                auto ref_gf16 = portable::make_portable_codec(sc1, CHEETAH_ISA_SCALAR);
+                AlignedShards orig(N, gc.S), ref(N, gc.S), work(N, gc.S);
+                orig.fill_deterministic(gc.K, 0x1600C3C0u ^ gc.M ^ static_cast<uint32_t>(gc.S) ^ gc.K);
+                ref.copy_from(orig);
+
+                std::vector<const uint8_t*> d_orig(gc.K), d_ref(gc.K);
+                std::vector<uint8_t*> p_orig(gc.M), p_ref(gc.M);
+                for (uint32_t j = 0u; j < gc.K; ++j) {
+                    d_orig[j] = orig.ptrs[j];
+                    d_ref[j] = ref.ptrs[j];
+                }
+                for (uint32_t r = 0u; r < gc.M; ++r) {
+                    p_orig[r] = orig.ptrs[gc.K + r];
+                    p_ref[r] = ref.ptrs[gc.K + r];
+                }
+                CodecWorkspace rws;
+                rws.ensure(ref_gf16->workspace_bytes(gc.S), false, false);
+                CHECK(ref_gf16->encode(d_ref.data(), p_ref.data(), gc.S, rws, nullptr) == CodecStatus::Ok);
+
+                // Explicit 1T encode (exercises enc_defer_gf16_1024 -> apply_leaf_gf8_from_ptrs_st2_128 at M=128!)
+                CodecWorkspace gws1;
+                gws1.ensure(gf16_1t.workspace_bytes(gc.S), false, false);
+                for (uint32_t r = 0u; r < gc.M; ++r) std::memset(orig.ptrs[gc.K + r], 0xEE, gc.S);
+                CHECK(gf16_1t.encode(d_orig.data(), p_orig.data(), gc.S, gws1, nullptr) == CodecStatus::Ok);
+                for (uint32_t r = 0u; r < gc.M; ++r) {
+                    CHECK(std::memcmp(orig.ptrs[gc.K + r], ref.ptrs[gc.K + r], gc.S) == 0);
+                }
+
+                // MT encode
+                CodecWorkspace gws_mt;
+                gws_mt.ensure(gf16_mt.workspace_bytes(gc.S), false, false);
+                if (pool) {
+                    for (uint32_t r = 0u; r < gc.M; ++r) std::memset(orig.ptrs[gc.K + r], 0xDD, gc.S);
+                    CHECK(gf16_mt.encode(d_orig.data(), p_orig.data(), gc.S, gws_mt, pool.get()) == CodecStatus::Ok);
+                    for (uint32_t r = 0u; r < gc.M; ++r) {
+                        CHECK(std::memcmp(orig.ptrs[gc.K + r], ref.ptrs[gc.K + r], gc.S) == 0);
+                    }
+                }
+
+                auto run_gf16_dec = [&](const std::vector<uint8_t>& mask) {
+                    work.copy_from(orig);
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        if (mask[i]) std::memset(work.ptrs[i], 0xCC, gc.S);
+                    }
+                    CHECK(gf16_1t.decode(work.ptrs.data(), mask.data(), gc.S, gws1, nullptr,
+                                         DecodeMode::RecoverAllErased) == CodecStatus::Ok);
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        CHECK(std::memcmp(work.ptrs[i], orig.ptrs[i], gc.S) == 0);
+                    }
+                    if (pool) {
+                        work.copy_from(orig);
+                        for (uint32_t i = 0u; i < N; ++i) {
+                            if (mask[i]) std::memset(work.ptrs[i], 0xBB, gc.S);
+                        }
+                        CHECK(gf16_mt.decode(work.ptrs.data(), mask.data(), gc.S, gws_mt, pool.get(),
+                                             DecodeMode::RecoverAllErased) == CodecStatus::Ok);
+                        for (uint32_t i = 0u; i < N; ++i) {
+                            CHECK(std::memcmp(work.ptrs[i], orig.ptrs[i], gc.S) == 0);
+                        }
+                    }
+                };
+
+                // Pattern A: when test_v128 is true, 3 parity erasures in [128..255] -> selects v = 128 (ep_out == 0)
+                std::vector<uint8_t> mask_hi_par(N, 0u);
+                for (uint32_t i = 0u; i < gc.e_crop; ++i) {
+                    mask_hi_par[(i * 13u + 5u) % gc.K] = 1u;
+                }
+                if (gc.test_v128) {
+                    mask_hi_par[gc.K + 128u] = mask_hi_par[gc.K + 200u] = mask_hi_par[gc.K + 255u] = 1u;
+                }
+                run_gf16_dec(mask_hi_par);
+
+                // Pattern B: 4 parity erasures in [0..127] -> selects v = 0 (ep_out == 0, q_dim == 7)
+                if (gc.test_v128) {
+                    std::vector<uint8_t> mask_lo_par(N, 0u);
+                    for (uint32_t i = 0u; i < gc.e_crop - 4u; ++i) {
+                        mask_lo_par[(i * 17u + 3u) % gc.K] = 1u;
+                    }
+                    mask_lo_par[gc.K + 0u] = mask_lo_par[gc.K + 19u] =
+                        mask_lo_par[gc.K + 63u] = mask_lo_par[gc.K + 127u] = 1u;
+                    run_gf16_dec(mask_lo_par);
+                }
+            }
+        }
+#endif
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2300,6 +2798,7 @@ int main() {
     test_wire_vectors(isas);
     test_next_wave_nw2_nw6_nw7a(isas, best_kt, eff_topo, max_t);
     test_track3b_toom25_hookup(isas, eff_topo, max_t);
+    test_wave1_c3a_c3b_c3c(isas, best_kt, eff_topo, max_t);
 
     std::printf("ALL QUOTIENT32 TESTS PASSED (%llu checks)!\n",
                 static_cast<unsigned long long>(g_checks.load()));

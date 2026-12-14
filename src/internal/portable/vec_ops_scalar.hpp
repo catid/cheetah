@@ -511,6 +511,21 @@ struct ScalarOps {
         return out;
     }
 
+    static uint32_t scale_xor_cmp_gf8(const uint8_t* src,
+                                      const uint8_t* cmp,
+                                      size_t nbytes,
+                                      uint8_t c) noexcept {
+        if (nbytes == 0u) return 0u;
+        if (c == 0u) return or_reduce(cmp, nbytes);
+        if (c == 1u) return xor_cmp_or_reduce(src, cmp, nbytes);
+        const uint8_t* tbl = kScalarMul.tab[c];
+        uint8_t out = 0u;
+        for (size_t i = 0u; i < nbytes; ++i) {
+            out = static_cast<uint8_t>(out | static_cast<uint8_t>(tbl[src[i]] ^ cmp[i]));
+        }
+        return out;
+    }
+
     static void xor3_buf(uint8_t* __restrict dst,
                          const uint8_t* __restrict a,
                          const uint8_t* __restrict b,

@@ -49,7 +49,8 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  size_t len,
                                  size_t chunk_bytes,
                                  bool row0_is_ones = false,
-                                 bool col0_is_ones = false) noexcept;
+                                 bool col0_is_ones = false,
+                                 bool nt_store = false) noexcept;
 
 void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    uint32_t num_dst,
@@ -113,7 +114,8 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  size_t len,
                                  size_t chunk_bytes,
                                  bool row0_is_ones = false,
-                                 bool col0_is_ones = false) noexcept;
+                                 bool col0_is_ones = false,
+                                 bool nt_store = false) noexcept;
 
 void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    uint32_t num_dst,

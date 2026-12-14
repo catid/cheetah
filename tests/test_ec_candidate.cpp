@@ -3280,6 +3280,385 @@ void run_benchmarks(uint32_t req_threads, const char* filter) {
 #endif
 }
 
+// ============================================================================
+// Wave-1 C-4a/b/c Permanent Witness Suites
+//   - C-4a: Differential scale_xor_cmp_gf{8,16,32} across all host ISAs + nullptr
+//           fallback + 106,590 1e checks across 10+4 / 16+4 / 192+64 / 200+50
+//           + 192+64 1T==16T + small-R verify_algo06_tile.
+//   - C-4b: 8 NW-6 transposed mixed cases at 128 B chunks (1T == MT, !preserve_slab1
+//           & preserve_slab1, S=4096 & S=4160 64B tail).
+//   - C-4c: 12,288+4,096 @ 4 KiB Mode-1 Verify-Only widened 16 MiB 1-pass
+//           (out_slab1_ready == false) clean commit + 0-mutation uncorrectable rejection
+//           + S=2048 slab1-reuse preservation.
+// ============================================================================
+
+uint8_t w1_gf8_mul(uint8_t a, uint8_t b) noexcept {
+    uint8_t r = 0u;
+    for (int i = 0; i < 8; ++i) {
+        if (b & 1u) r ^= a;
+        const bool hi = (a & 0x80u) != 0u;
+        a = static_cast<uint8_t>(a << 1u);
+        if (hi) a ^= 0x1Bu;
+        b >>= 1u;
+    }
+    return r;
+}
+
+uint16_t w1_gf16_mul(uint16_t a, uint16_t b, uint8_t alpha) noexcept {
+    const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
+    const uint8_t a1 = static_cast<uint8_t>(a >> 8u);
+    const uint8_t b0 = static_cast<uint8_t>(b & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>(b >> 8u);
+    const uint8_t p0 = w1_gf8_mul(a0, b0);
+    const uint8_t p1 = w1_gf8_mul(a1, b1);
+    const uint8_t p2 = w1_gf8_mul(static_cast<uint8_t>(a0 ^ a1), static_cast<uint8_t>(b0 ^ b1));
+    return static_cast<uint16_t>(static_cast<uint8_t>(p0 ^ w1_gf8_mul(alpha, p1))) |
+           (static_cast<uint16_t>(static_cast<uint8_t>(p0 ^ p2)) << 8u);
+}
+
+uint32_t w1_gf32_mul(uint32_t a, uint32_t b, uint8_t alpha, uint16_t beta) noexcept {
+    const uint16_t a0 = static_cast<uint16_t>(a & 0xFFFFu);
+    const uint16_t a1 = static_cast<uint16_t>(a >> 16u);
+    const uint16_t b0 = static_cast<uint16_t>(b & 0xFFFFu);
+    const uint16_t b1 = static_cast<uint16_t>(b >> 16u);
+    const uint16_t p0 = w1_gf16_mul(a0, b0, alpha);
+    const uint16_t p1 = w1_gf16_mul(a1, b1, alpha);
+    const uint16_t p2 = w1_gf16_mul(static_cast<uint16_t>(a0 ^ a1), static_cast<uint16_t>(b0 ^ b1), alpha);
+    return static_cast<uint32_t>(static_cast<uint16_t>(p0 ^ w1_gf16_mul(beta, p1, alpha))) |
+           (static_cast<uint32_t>(static_cast<uint16_t>(p0 ^ p2)) << 16u);
+}
+
+void test_wave1_c4a_scale_xor_cmp_and_106590_1e(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    // 1. Differential unit tests of scale_xor_cmp_gf{8,16,32} across ALL host ISAs!
+    std::vector<const ShardECKernelTable*> kts;
+    kts.push_back(&get_shard_ec_kernels(CHEETAH_ISA_SCALAR));
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (host_supports_isa(CHEETAH_ISA_SSSE3)) kts.push_back(&get_shard_ec_kernels(CHEETAH_ISA_SSSE3));
+    if (host_supports_isa(CHEETAH_ISA_AVX2)) kts.push_back(&get_shard_ec_kernels(CHEETAH_ISA_AVX2));
+    if (host_supports_isa(CHEETAH_ISA_AVX2_GFNI)) kts.push_back(&get_shard_ec_kernels_gfni());
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+    if (host_supports_isa(CHEETAH_ISA_AVX512)) kts.push_back(&get_shard_ec_kernels(CHEETAH_ISA_AVX512));
+# endif
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (host_supports_isa(CHEETAH_ISA_AVX512_GFNI)) kts.push_back(&get_shard_ec_kernels_avx512_gfni());
+# endif
+#endif
+
+    const size_t test_lens[] = {64u, 128u, 192u, 320u, 4096u};
+    const uint8_t alpha = kDefaultTowerAlpha;
+    const uint16_t beta = 0x2000u;
+
+    for (size_t len : test_lens) {
+        cheetah::AlignedBuffer src(len), cmp(len);
+        fill_random_bytes(src.data(), len, 0xC4A0u + len);
+
+        // GF(2^8)
+        for (uint8_t c : {uint8_t{0u}, uint8_t{1u}, uint8_t{0x02u}, uint8_t{0xB7u}, uint8_t{0xFFu}}) {
+            for (size_t i = 0u; i < len; ++i) cmp.data()[i] = w1_gf8_mul(src.data()[i], c);
+            for (const ShardECKernelTable* kt : kts) {
+                CHECK(kt->scale_xor_cmp_gf8 != nullptr);
+                CHECK(kt->scale_xor_cmp_gf8(src.data(), cmp.data(), len, c) == 0u);
+                for (size_t bad : {size_t{0u}, len / 2u, len - 1u}) {
+                    cmp.data()[bad] ^= 0x01u;
+                    CHECK(kt->scale_xor_cmp_gf8(src.data(), cmp.data(), len, c) != 0u);
+                    cmp.data()[bad] ^= 0x01u;
+                }
+            }
+        }
+
+        // GF(2^16) planar_altmap = true & false
+        for (bool planar : {true, false}) {
+            for (uint16_t c : {uint16_t{0u}, uint16_t{1u}, uint16_t{0x0053u}, uint16_t{0x3D00u}, uint16_t{0xA7C9u}}) {
+                if (planar) {
+                    for (size_t pkt_off = 0u; pkt_off < len; pkt_off += 64u) {
+                        for (size_t lane = 0u; lane < 32u; ++lane) {
+                            const uint16_t v = static_cast<uint16_t>(src.data()[pkt_off + lane]) |
+                                               (static_cast<uint16_t>(src.data()[pkt_off + 32u + lane]) << 8u);
+                            const uint16_t r = w1_gf16_mul(v, c, alpha);
+                            cmp.data()[pkt_off + lane] = static_cast<uint8_t>(r & 0xFFu);
+                            cmp.data()[pkt_off + 32u + lane] = static_cast<uint8_t>(r >> 8u);
+                        }
+                    }
+                } else {
+                    for (size_t i = 0u; i < len; i += 2u) {
+                        const uint16_t v = static_cast<uint16_t>(src.data()[i]) |
+                                           (static_cast<uint16_t>(src.data()[i + 1u]) << 8u);
+                        const uint16_t r = w1_gf16_mul(v, c, alpha);
+                        cmp.data()[i] = static_cast<uint8_t>(r & 0xFFu);
+                        cmp.data()[i + 1u] = static_cast<uint8_t>(r >> 8u);
+                    }
+                }
+                for (const ShardECKernelTable* kt : kts) {
+                    CHECK(kt->scale_xor_cmp_gf16 != nullptr);
+                    CHECK(kt->scale_xor_cmp_gf16(src.data(), cmp.data(), len, c, alpha, planar) == 0u);
+                    for (size_t bad : {size_t{0u}, size_t{31u}, size_t{32u}, len / 2u, len - 1u}) {
+                        cmp.data()[bad] ^= 0x80u;
+                        CHECK(kt->scale_xor_cmp_gf16(src.data(), cmp.data(), len, c, alpha, planar) != 0u);
+                        cmp.data()[bad] ^= 0x80u;
+                    }
+                }
+            }
+        }
+
+        // GF(2^32) full 128B packets + terminal 64B quarter-lane tail (len in {64, 192, 320}!)
+        for (uint32_t c : {uint32_t{0u}, uint32_t{1u}, uint32_t{0x0000004Du}, uint32_t{0x0000B371u}, uint32_t{0x5A19D4E3u}}) {
+            const size_t full = len & ~size_t{127u};
+            for (size_t p = 0u; p < full; p += 128u) {
+                for (size_t lane = 0u; lane < 32u; ++lane) {
+                    const uint32_t v = static_cast<uint32_t>(src.data()[p + lane]) |
+                                       (static_cast<uint32_t>(src.data()[p + 32u + lane]) << 8u) |
+                                       (static_cast<uint32_t>(src.data()[p + 64u + lane]) << 16u) |
+                                       (static_cast<uint32_t>(src.data()[p + 96u + lane]) << 24u);
+                    const uint32_t r = w1_gf32_mul(v, c, alpha, beta);
+                    cmp.data()[p + lane] = static_cast<uint8_t>(r & 0xFFu);
+                    cmp.data()[p + 32u + lane] = static_cast<uint8_t>((r >> 8u) & 0xFFu);
+                    cmp.data()[p + 64u + lane] = static_cast<uint8_t>((r >> 16u) & 0xFFu);
+                    cmp.data()[p + 96u + lane] = static_cast<uint8_t>((r >> 24u) & 0xFFu);
+                }
+            }
+            if (full + 64u <= len) {
+                for (size_t lane = 0u; lane < 16u; ++lane) {
+                    const uint32_t v = static_cast<uint32_t>(src.data()[full + lane]) |
+                                       (static_cast<uint32_t>(src.data()[full + 16u + lane]) << 8u) |
+                                       (static_cast<uint32_t>(src.data()[full + 32u + lane]) << 16u) |
+                                       (static_cast<uint32_t>(src.data()[full + 48u + lane]) << 24u);
+                    const uint32_t r = w1_gf32_mul(v, c, alpha, beta);
+                    cmp.data()[full + lane] = static_cast<uint8_t>(r & 0xFFu);
+                    cmp.data()[full + 16u + lane] = static_cast<uint8_t>((r >> 8u) & 0xFFu);
+                    cmp.data()[full + 32u + lane] = static_cast<uint8_t>((r >> 16u) & 0xFFu);
+                    cmp.data()[full + 48u + lane] = static_cast<uint8_t>((r >> 24u) & 0xFFu);
+                }
+            }
+            for (const ShardECKernelTable* kt : kts) {
+                CHECK(kt->scale_xor_cmp_gf32 != nullptr);
+                CHECK(kt->scale_xor_cmp_gf32(src.data(), cmp.data(), len, c, alpha, beta) == 0u);
+                std::vector<size_t> bad_offs = {0u, 15u, 48u, 63u, len - 1u};
+                if (full > 0u) { bad_offs.push_back(full - 1u); bad_offs.push_back(full / 2u); }
+                if (full + 64u <= len) { bad_offs.push_back(full); bad_offs.push_back(full + 33u); }
+                for (size_t bad : bad_offs) {
+                    if (bad >= len) continue;
+                    cmp.data()[bad] ^= 0x04u;
+                    CHECK(kt->scale_xor_cmp_gf32(src.data(), cmp.data(), len, c, alpha, beta) != 0u);
+                    cmp.data()[bad] ^= 0x04u;
+                }
+            }
+        }
+    }
+
+    // 2. 106,590 deterministic single-error (1e) checks across 10+4 (2,550), 16+4 (4,080),
+    //    192+64 (48,960), and 200+50 (51,000), plus 192+64 1T==MT and small-R 10+4/16+3 checks!
+    const struct { ShardECFamily fam; uint32_t K; uint32_t R; } shapes_1e[4] = {
+        {ShardECFamily::DirectGF8,     10u,  4u},
+        {ShardECFamily::DirectGF8,     16u,  4u},
+        {ShardECFamily::Regime1GF8LCH, 192u, 64u},
+        {ShardECFamily::Regime1GF8LCH, 200u, 50u},
+    };
+    uint64_t verified_1e_cases = 0u;
+    for (const auto& sh : shapes_1e) {
+        const size_t S = 256u;  // Lanes 0..254 hold ALL 255 nonzero byte error magnitudes {1..255}!
+        auto codec = make_codec_for_family(sh.fam, sh.K, sh.R, true, isa);
+        cheetah::AlignedBuffer orig_truth(static_cast<size_t>(sh.K) * S);
+        cheetah::AlignedBuffer par_truth(static_cast<size_t>(sh.R) * S);
+        fill_random_bytes(orig_truth.data(), static_cast<size_t>(sh.K) * S, 0x1E00u + sh.K);
+        std::vector<const uint8_t*> d_ptrs(sh.K);
+        std::vector<uint8_t*> p_ptrs(sh.R);
+        for (uint32_t j = 0u; j < sh.K; ++j) d_ptrs[j] = orig_truth.data() + static_cast<size_t>(j) * S;
+        for (uint32_t r = 0u; r < sh.R; ++r) p_ptrs[r] = par_truth.data() + static_cast<size_t>(r) * S;
+        CodecWorkspace enc_ws = make_workspace(*codec, S, false, false);
+        CHECK(codec->encode(d_ptrs.data(), p_ptrs.data(), S, enc_ws, nullptr) == CodecStatus::Ok);
+
+        size_t ws_req = 0u;
+        CHECK(layout_correct_workspace(codec.get(), sh.K, sh.R, S, ws_req));
+        cheetah::AlignedBuffer ws_buf(ws_req);
+        cheetah::AlignedBuffer orig_w(static_cast<size_t>(sh.K) * S);
+        cheetah::AlignedBuffer par_w(static_cast<size_t>(sh.R) * S);
+        std::vector<void*> op(sh.K), pp(sh.R);
+        for (uint32_t j = 0u; j < sh.K; ++j) op[j] = orig_w.data() + static_cast<size_t>(j) * S;
+        for (uint32_t r = 0u; r < sh.R; ++r) pp[r] = par_w.data() + static_cast<size_t>(r) * S;
+
+        for (uint32_t j = 0u; j < sh.K; ++j) {
+            std::memcpy(orig_w.data(), orig_truth.data(), static_cast<size_t>(sh.K) * S);
+            std::memcpy(par_w.data(), par_truth.data(), static_cast<size_t>(sh.R) * S);
+            uint8_t* target = orig_w.data() + static_cast<size_t>(j) * S;
+            for (uint32_t v = 1u; v <= 255u; ++v) target[v - 1u] ^= static_cast<uint8_t>(v);
+            uint32_t locs[8] = {};
+            CheetahErrorReport rep{};
+            rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+            rep.max_locations = 8u;
+            rep.error_indices = locs;
+            CHECK(execute_plan_correct(
+                      codec.get(), sh.K, sh.R, CHEETAH_ENGINE_AUTO, isa, S,
+                      op.data(), pp.data(), nullptr, nullptr,
+                      CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, nullptr) == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 1u && locs[0] == j);
+            CHECK(std::memcmp(orig_w.data(), orig_truth.data(), static_cast<size_t>(sh.K) * S) == 0);
+            CHECK(std::memcmp(par_w.data(), par_truth.data(), static_cast<size_t>(sh.R) * S) == 0);
+            verified_1e_cases += 255u;
+        }
+    }
+    CHECK(verified_1e_cases == 106590u);
+
+    // 192+64 @ 4 KiB 1T == MT (15-worker check_rows/4u scaling path!) + e=2 rejection of 1e + small-R 16+3.
+    {
+        auto c192 = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 192u, 64u, true, isa);
+        for (PinnedThreadPool* p : {static_cast<PinnedThreadPool*>(nullptr), pool}) {
+            auto r1 = run_correct_case(c192.get(), isa, 4096u, {}, {{77u, 0u, 0u, 0xA601u}},
+                                       CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 16u, p, 0xA610u);
+            CHECK(r1.report.num_errors == 1u && r1.reported_indices[0] == 77u);
+            auto r2 = run_correct_case(c192.get(), isa, 4096u, {}, {{200u, 128u, 256u, 0xA602u}},
+                                       CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 16u, p, 0xA611u);
+            CHECK(r2.report.num_errors == 1u && r2.reported_indices[0] == 200u);
+            auto r3 = run_correct_case(c192.get(), isa, 4096u, {},
+                                       {{13u, 0u, 64u, 0xA603u}, {144u, 2048u, 64u, 0xA604u}},
+                                       CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 16u, p, 0xA612u);
+            CHECK(r3.report.num_errors == 2u);
+        }
+        auto c16 = make_codec_for_family(ShardECFamily::DirectGF8, 16u, 3u, true, isa);
+        auto r16 = run_correct_case(c16.get(), isa, 4096u, {}, {{9u, 0u, 0u, 0xA605u}},
+                                    CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 8u, pool, 0xA613u);
+        CHECK(r16.report.num_errors == 1u && r16.reported_indices[0] == 9u);
+    }
+}
+
+void test_wave1_c4b_nw6_128b_8_cases(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    // 8 NW-6 transposed mixed cases exercising 128 B min_mt_chunk across:
+    //   - PhiLCH16 & PhiLCH32
+    //   - !preserve_slab1 (DATA_ONLY / m_P == 0) & preserve_slab1 (CORRECT_ALL && m_P > 0)
+    //   - S = 4096 (32 x 128 B slabs) & S = 4160 (32 x 128 B + 64 B quarter-lane tail!)
+    //   - 1T == MT determinism!
+    auto make_err_list = [](uint32_t K, uint32_t R, uint32_t n_data, uint32_t n_par,
+                            bool include_spill, uint64_t seed) {
+        std::vector<CorruptionSpec> cs;
+        const uint32_t step = std::max<uint32_t>(1u, K / (n_data + 1u));
+        for (uint32_t i = 0u; i < n_data; ++i) {
+            const uint32_t slot = (include_spill && i + 1u == n_data) ? (K - 1u) : ((i * step + 1u) % K);
+            cs.push_back({slot, 0u, 0u, seed + i});
+        }
+        for (uint32_t p = 0u; p < n_par; ++p) {
+            cs.push_back({K + (p * 3u) % R, 0u, 0u, seed + 100u + p});
+        }
+        return cs;
+    };
+
+    const struct {
+        ShardECFamily fam;
+        uint32_t K, R;
+        size_t S;
+        uint32_t nd, np;
+        bool spill;
+        uint32_t flags;
+    } cases[8] = {
+        {ShardECFamily::PhiLCH32, 1024u, 128u, 4096u, 40u, 0u, false, CHEETAH_CORRECT_DATA_ONLY},
+        {ShardECFamily::PhiLCH32, 1024u, 128u, 4096u, 36u, 4u, false, CHEETAH_CORRECT_ALL},
+        {ShardECFamily::PhiLCH32, 1024u, 128u, 4160u, 40u, 0u, false, CHEETAH_CORRECT_DATA_ONLY},
+        {ShardECFamily::PhiLCH32, 1024u, 128u, 4160u, 34u, 6u, false, CHEETAH_CORRECT_ALL},
+        {ShardECFamily::PhiLCH32,  460u,  52u, 4096u, 18u, 2u, true,  CHEETAH_CORRECT_ALL},
+        {ShardECFamily::PhiLCH32,  460u,  52u, 4160u, 18u, 2u, true,  CHEETAH_CORRECT_DATA_ONLY},
+        {ShardECFamily::PhiLCH16, 1000u, 100u, 4096u, 34u, 0u, false, CHEETAH_CORRECT_DATA_ONLY},
+        {ShardECFamily::PhiLCH16, 1000u, 100u, 4096u, 32u, 6u, false, CHEETAH_CORRECT_ALL},
+    };
+    for (uint32_t ci = 0u; ci < 8u; ++ci) {
+        const auto& c = cases[ci];
+        auto codec = make_codec_for_family(c.fam, c.K, c.R, true, isa);
+        auto corrs = make_err_list(c.K, c.R, c.nd, c.np, c.spill, 0xC4B0u + ci * 1000u);
+        auto r1t = run_correct_case(codec.get(), isa, c.S, {}, corrs, c.flags, true,
+                                    CHEETAH_SUCCESS, 128u, nullptr, 0xC4B1u + ci);
+        auto rmt = run_correct_case(codec.get(), isa, c.S, {}, corrs, c.flags, true,
+                                    CHEETAH_SUCCESS, 128u, pool, 0xC4B1u + ci);
+        CHECK(r1t.report.num_errors == corrs.size());
+        CHECK(rmt.report.num_errors == r1t.report.num_errors);
+        CHECK(rmt.reported_indices == r1t.reported_indices);
+    }
+}
+
+void test_wave1_c4c_mode1_verify_widened_16mib(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    // 12,288+4,096 @ 4 KiB (PhiLCH16, T = 4096, r_tile_bc = 2048, ov3b_slab_stride_bc = 8 MiB):
+    //   - Uses m_D = 20 > kPathAMaxTargets (16) so Path B (`path_b_hr_verify_only_tile`) executes!
+    //   - Exercises C-4c widened 16 MiB 1-pass Verify-Only (`verify_max_sub = 4096`, `out_slab1_ready == false`):
+    //     (1) Clean 20 data + 4 parity recovery across all 3 bulk blocks (`correct_all = true` ->
+    //         verifies `out_slab1_ready == false` prevents any slab2 clobber during commit!)
+    //     (2) Late-offset hidden 21st data error at byte 3968 (inside [2048..4096) of the widened 1-pass!)
+    //         caught by widened Verify-Only -> support expands to 21 + 4 and recovers bit-exact!
+    //     (3) S = 2048 (`slen <= r_tile_bc` preserving `out_slab1_ready == true` slab1 reuse!)
+    //     (4) Uncorrectable case (2*e + s > R) -> zero-mutation atomicity across all 16,384 shards!
+    const uint32_t K = 12288u, R = 4096u;
+    auto codec = make_codec_for_family(ShardECFamily::PhiLCH16, K, R, true, isa);
+
+    std::vector<CorruptionSpec> corrs_20_4;
+    for (uint32_t i = 0u; i < 20u; ++i) {
+        corrs_20_4.push_back({i * 600u + 3u, 0u, 0u, 0xC4C1u + i});
+    }
+    corrs_20_4.push_back({K + 0u, 0u, 0u, 0xC4E0u});
+    corrs_20_4.push_back({K + 17u, 0u, 0u, 0xC4E1u});
+    corrs_20_4.push_back({K + 2047u, 0u, 0u, 0xC4E2u});
+    corrs_20_4.push_back({K + 4095u, 0u, 0u, 0xC4E3u});
+
+    auto r4k = run_correct_case(codec.get(), isa, 4096u, {}, corrs_20_4, CHEETAH_CORRECT_ALL,
+                                true, CHEETAH_SUCCESS, 64u, pool, 0xC4C0u);
+    CHECK(r4k.report.num_errors == corrs_20_4.size());
+
+    // Hidden 21st error exclusively at offset [3968, 4096) -> caught inside the single 16 MiB
+    // widened Verify-Only pass, expands support, and recovers cleanly!
+    std::vector<CorruptionSpec> corrs_late = corrs_20_4;
+    corrs_late.push_back({12287u, 3968u, 128u, 0xC4F0u});
+    auto rlate = run_correct_case(codec.get(), isa, 4096u, {}, corrs_late, CHEETAH_CORRECT_ALL,
+                                  true, CHEETAH_SUCCESS, 64u, pool, 0xC4C2u);
+    CHECK(rlate.report.num_errors == corrs_late.size());
+
+    // S = 2048 (`slen <= ws.r_tile_bc`) preserves slab1 reuse (`out_slab1_ready == true`).
+    auto r2k = run_correct_case(codec.get(), isa, 2048u, {}, corrs_20_4, CHEETAH_CORRECT_ALL,
+                                true, CHEETAH_SUCCESS, 64u, pool, 0xC4C9u);
+    CHECK(r2k.report.num_errors == corrs_20_4.size());
+
+    // Uncorrectable case at S = 4096 (s = 4094 erasures + 2 errors -> 2*2 + 4094 = 4098 > 4096):
+    // must fail closed with 0-byte mutation across all 16,384 shards!
+    std::vector<uint32_t> erasures;
+    erasures.reserve(4094u);
+    for (uint32_t i = 0u; i < 4094u; ++i) erasures.push_back(K + i);
+    (void)run_correct_case(codec.get(), isa, 4096u, erasures,
+                           {{5u, 0u, 0u, 0xC4CAu}, {100u, 0u, 0u, 0xC4CBu}},
+                           CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 16u, pool, 0xC4CCu);
+
+    // [A-R1-P0-1] Low-Rate Mode-1 Path-C regression (`K = 4096, R = 12288, S = 4096 B, m_D = 20`):
+    // `T = 4096, r_tile_bc = 2048 < slen = 4096`, `ov3b_slab_stride_bc = 8 MiB`.
+    // Path C uses `slab1` and `slab2` simultaneously and MUST keep `sub_len <= r_tile_bc` (zero
+    // OOB write past `ov3b_slabs` and zero `slab1`/`slab2` overlap UB under ASan!).
+    {
+        const uint32_t lr_K = 4096u, lr_R = 12288u;
+        auto lr_codec = make_codec_for_family(ShardECFamily::PhiLCH16, lr_K, lr_R, true, isa);
+        CHECK(!lr_codec->describe_shard_ec().is_highrate);
+        std::vector<CorruptionSpec> lr_corrs;
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            lr_corrs.push_back({i * 199u + 7u, 0u, 0u, 0xC4D0u + i});
+        }
+        lr_corrs.push_back({lr_K + 0u, 0u, 0u, 0xC4E8u});
+        lr_corrs.push_back({lr_K + 4097u, 0u, 0u, 0xC4E9u});
+        lr_corrs.push_back({lr_K + 12287u, 0u, 0u, 0xC4EAu});
+
+        auto r_lr_ok = run_correct_case(lr_codec.get(), isa, 4096u, {}, lr_corrs,
+                                        CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 64u, pool,
+                                        0xC4D1u);
+        CHECK(r_lr_ok.report.num_errors == lr_corrs.size());
+
+        // Hidden 21st error exclusively at offset [3968, 4096) in sub-tile 2 of Path C!
+        std::vector<CorruptionSpec> lr_late = lr_corrs;
+        lr_late.push_back({4095u, 3968u, 128u, 0xC4F1u});
+        auto r_lr_late = run_correct_case(lr_codec.get(), isa, 4096u, {}, lr_late,
+                                          CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 64u, pool,
+                                          0xC4D2u);
+        CHECK(r_lr_late.report.num_errors == lr_late.size());
+
+        // Low-Rate uncorrectable (s = 12286 parity erasures + 2 errors -> 2*2 + 12286 > 12288)
+        std::vector<uint32_t> lr_er;
+        lr_er.reserve(12286u);
+        for (uint32_t i = 0u; i < 12286u; ++i) lr_er.push_back(lr_K + i);
+        (void)run_correct_case(lr_codec.get(), isa, 4096u, lr_er,
+                               {{3u, 0u, 0u, 0xC4F8u}, {500u, 0u, 0u, 0xC4F9u}},
+                               CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 16u, pool,
+                               0xC4D3u);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3335,6 +3714,9 @@ int main(int argc, char** argv) {
     test_r2_3b_root_finders(isa, &pool);
     test_nw3_multirow_adversarial(isa, &pool);
     test_nw6_transposed_forney_adversarial(isa, &pool);
+    test_wave1_c4a_scale_xor_cmp_and_106590_1e(isa, &pool);
+    test_wave1_c4b_nw6_128b_8_cases(isa, &pool);
+    test_wave1_c4c_mode1_verify_widened_16mib(isa, &pool);
 
     // Cross-ISA differential parity: run IDENTICAL inputs/seeds across SCALAR, host best ISA,
     // and CHEETAH_ISA_AVX512 (when available) across Mode-1 (single & multi-slice) and Mode-2,

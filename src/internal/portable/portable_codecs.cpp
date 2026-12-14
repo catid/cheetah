@@ -1950,9 +1950,9 @@ public:
         return 2u * static_cast<size_t>(block_);
     }
 
-    size_t cache_tile_cap(uint32_t nt) const noexcept {
+    size_t cache_tile_cap_for(uint32_t nt, uint32_t chunk_bytes) const noexcept {
         const size_t rows = slab_rows();
-        const size_t base = static_cast<size_t>(cfg_.chunk_bytes);
+        const size_t base = static_cast<size_t>(chunk_bytes);
         if (rows == 0u) return base;
         const size_t active_rows = std::max<size_t>(size_t{1u}, rows >> 1u);
         const size_t l2_cap = ((512u * 1024u) / active_rows) & ~size_t{63u};
@@ -1971,10 +1971,13 @@ public:
         return std::min<size_t>(base, std::max<size_t>(size_t{64u}, cache_tile));
     }
 
-    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
-        if (M_ == 0u || shard_bytes == 0u) return 0u;
-        const uint32_t plan_nt = std::max<uint32_t>(1u, cfg_.num_threads);
-        const size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap(plan_nt));
+    size_t cache_tile_cap(uint32_t nt) const noexcept {
+        return cache_tile_cap_for(nt, cfg_.chunk_bytes);
+    }
+
+    size_t workspace_bytes_for(size_t shard_bytes, uint32_t nt, uint32_t chunk_bytes) const noexcept {
+        const uint32_t plan_nt = std::max<uint32_t>(1u, nt);
+        const size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap_for(plan_nt, chunk_bytes));
         const size_t slabs = static_cast<size_t>(plan_nt);
         size_t raw_slab = 0u, aligned_slab = 0u, slabs_bytes = 0u, total = 0u;
         if (!checked_mul_sz(slab_rows(), tile, raw_slab) ||
@@ -1984,6 +1987,19 @@ public:
             return kWorkspaceOverflow;
         }
         return total;
+    }
+
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
+        if (M_ == 0u || shard_bytes == 0u) return 0u;
+        const size_t raw_ws = workspace_bytes_for(shard_bytes, cfg_.num_threads, cfg_.chunk_bytes);
+        if (cfg_.has_legacy_schedule) {
+            const uint32_t leg_chunk = static_cast<uint32_t>(clamp_tile_bytes(cfg_.legacy_chunk_bytes));
+            const size_t leg_ws = workspace_bytes_for(shard_bytes, cfg_.legacy_num_threads, leg_chunk);
+            if (leg_ws != kWorkspaceOverflow) {
+                return std::min<size_t>(raw_ws, leg_ws);
+            }
+        }
+        return raw_ws;
     }
 
     size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
@@ -2633,6 +2649,9 @@ private:
         uint8_t* slab_base = ws.data() + meta;
         const size_t avail = ws.capacity_bytes() - meta;
         uint32_t nt = (pool && pool->num_threads() > 1u) ? pool->num_threads() : 1u;
+        if (cfg_.has_legacy_schedule) {
+            nt = std::min<uint32_t>(nt, std::max<uint32_t>(1u, cfg_.num_threads));
+        }
         const size_t max_nt_fit = (min_sb > 0u) ? (avail / min_sb) : size_t{1u};
         if (max_nt_fit < static_cast<size_t>(nt)) {
             nt = static_cast<uint32_t>(std::max<size_t>(size_t{1u}, max_nt_fit));
@@ -3438,6 +3457,27 @@ public:
             for (uint32_t i = 0; i < num_cosets; ++i) stage_tw_[st][i] = make_tower_twiddle(raw[i], alpha_);
         }
 
+        // Precompute bounded q <= 128 pure-GF(2^8) deferred-shear eligibility flags (C-3c;
+        // strictly bounded to block_dim_ <= 7, i.e., q <= 128 — NEVER q >= 256!).
+        auto check_pure_gf8 = [&](uint32_t st_b, uint32_t gbits) noexcept -> bool {
+            if (block_dim_ < 2u || block_dim_ <= st_b || block_dim_ > 7u) return false;
+            const uint32_t span = uint32_t{1} << gbits;
+            for (uint32_t st = st_b; st < block_dim_; ++st) {
+                const uint32_t max_g = std::min<uint32_t>(
+                    static_cast<uint32_t>(stage_tw_[st].size()), span >> (st + 1u));
+                for (uint32_t g = 0u; g < max_g; ++g) {
+                    const TwiddleKind k = stage_tw_[st][g].kind;
+                    if (k != TwiddleKind::Zero && k != TwiddleKind::One && k != TwiddleKind::Subfield) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        pure_gf8_st0_lo256_ = check_pure_gf8(0u, 8u);
+        pure_gf8_st1_lo512_ = check_pure_gf8(1u, 9u);
+        pure_gf8_st2_lo1024_ = check_pure_gf8(2u, 10u);
+
         log_exp_ = get_portable_tower_log_exp(alpha_);
         if (M_ > 0u && !(profile_ == PortableProfile::HighRate && M_ == 1u)) {
             subspace_log_.assign(n_par_, 0u);
@@ -3606,9 +3646,9 @@ public:
         return 2u * static_cast<size_t>(block_);
     }
 
-    size_t cache_tile_cap(uint32_t nt) const noexcept {
+    size_t cache_tile_cap_for(uint32_t nt, uint32_t chunk_bytes) const noexcept {
         const size_t rows = slab_rows();
-        const size_t base = static_cast<size_t>(cfg_.chunk_bytes);
+        const size_t base = static_cast<size_t>(chunk_bytes);
         if (rows == 0u) return base;
         const size_t active_rows = std::max<size_t>(size_t{1u}, rows >> 1u);
         const size_t l2_cap = ((512u * 1024u) / active_rows) & ~size_t{63u};
@@ -3627,10 +3667,13 @@ public:
         return std::min<size_t>(base, std::max<size_t>(size_t{64u}, cache_tile));
     }
 
-    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
-        if (M_ == 0u || shard_bytes == 0u) return 0u;
-        const uint32_t plan_nt = std::max<uint32_t>(1u, cfg_.num_threads);
-        const size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap(plan_nt));
+    size_t cache_tile_cap(uint32_t nt) const noexcept {
+        return cache_tile_cap_for(nt, cfg_.chunk_bytes);
+    }
+
+    size_t workspace_bytes_for(size_t shard_bytes, uint32_t nt, uint32_t chunk_bytes) const noexcept {
+        const uint32_t plan_nt = std::max<uint32_t>(1u, nt);
+        const size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap_for(plan_nt, chunk_bytes));
         const size_t slabs = static_cast<size_t>(plan_nt);
         size_t raw_slab = 0u, aligned_slab = 0u, slabs_bytes = 0u, total = 0u;
         if (!checked_mul_sz(slab_rows(), tile, raw_slab) ||
@@ -3640,6 +3683,19 @@ public:
             return kWorkspaceOverflow;
         }
         return total;
+    }
+
+    size_t workspace_bytes(size_t shard_bytes) const noexcept override {
+        if (M_ == 0u || shard_bytes == 0u) return 0u;
+        const size_t raw_ws = workspace_bytes_for(shard_bytes, cfg_.num_threads, cfg_.chunk_bytes);
+        if (cfg_.has_legacy_schedule) {
+            const uint32_t leg_chunk = static_cast<uint32_t>(clamp_tile_bytes(cfg_.legacy_chunk_bytes));
+            const size_t leg_ws = workspace_bytes_for(shard_bytes, cfg_.legacy_num_threads, leg_chunk);
+            if (leg_ws != kWorkspaceOverflow) {
+                return std::min<size_t>(raw_ws, leg_ws);
+            }
+        }
+        return raw_ws;
     }
 
     size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
@@ -4321,6 +4377,9 @@ private:
         uint8_t* slab_base = ws.data() + meta;
         const size_t avail = ws.capacity_bytes() - meta;
         uint32_t nt = (pool && pool->num_threads() > 1u) ? pool->num_threads() : 1u;
+        if (cfg_.has_legacy_schedule) {
+            nt = std::min<uint32_t>(nt, std::max<uint32_t>(1u, cfg_.num_threads));
+        }
         const size_t max_nt_fit = (min_sb > 0u) ? (avail / min_sb) : size_t{1u};
         if (max_nt_fit < static_cast<size_t>(nt)) {
             nt = static_cast<uint32_t>(std::max<size_t>(size_t{1u}, max_nt_fit));
@@ -4404,10 +4463,153 @@ private:
                 if (max_out == 0u) return CodecStatus::Ok;
             }
             const uint32_t T = block_;
+            // Bounded q <= 128 deferred-shear eligibility (C-3c; strictly block_dim_ in [2..7]).
+            uint32_t ds_st_begin = 0u;
+            uint32_t ds_grp_bits = 8u;
+            bool ds_eligible = !has_spillover_ && use_planar_ && !has_gl8_ &&
+                               (block_dim_ >= 2u && block_dim_ <= 7u) && (bulk_k_ >= 2u * T);
+            if (ds_eligible) {
+                if (block_dim_ <= 5u) {
+                    ds_st_begin = 0u;
+                    ds_grp_bits = 8u;
+                    ds_eligible = pure_gf8_st0_lo256_;
+                } else if (block_dim_ == 6u) {
+                    ds_st_begin = 1u;
+                    ds_grp_bits = 9u;
+                    ds_eligible = pure_gf8_st1_lo512_;
+                } else {
+                    ds_st_begin = 2u;
+                    ds_grp_bits = 10u;
+                    ds_eligible = pure_gf8_st2_lo1024_;
+                }
+            }
             return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
                 const size_t src_off = data_base_off + off;
                 uint8_t* acc = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(T) * len;
+                if (ds_eligible && len >= 128u) {
+                    // Zero-extra-workspace bounded q <= 128 deferred-shear path:
+                    // split `tmp` (T * len bytes) into `leaf_buf` and `hi_buf` of T * sub_len bytes.
+                    const size_t sub_cap = (len >> 1u) & ~size_t{63u};
+                    const uint32_t grp_span = uint32_t{1} << ds_grp_bits;
+                    const uint32_t num_data_blks = (bulk_k_ + T - 1u) / T;
+                    const uint32_t end_shift = T + num_data_blks * T;
+                    for (size_t sub_off = 0u; sub_off < len; sub_off += sub_cap) {
+                        const size_t cur_sub = std::min(sub_cap, len - sub_off);
+                        uint8_t* leaf_buf = tmp;
+                        uint8_t* hi_buf = tmp + static_cast<size_t>(T) * cur_sub;
+                        bool init_sub = false;
+                        for (uint32_t hi_shift = 0u; hi_shift < end_shift; hi_shift += grp_span) {
+                            const uint32_t blk_beg = std::max<uint32_t>(T, hi_shift);
+                            const uint32_t blk_end = std::min<uint32_t>(end_shift, hi_shift + grp_span);
+                            bool hi_has_data = false;
+                            for (uint32_t bshift = blk_beg; bshift < blk_end; bshift += T) {
+                                const uint32_t pos = bshift - T;
+                                const uint32_t take = std::min(T, bulk_k_ - pos);
+                                uint32_t in_lim = 0u;
+                                for (uint32_t i = 0u; i < take; ++i) {
+                                    if (data_shards[pos + i] != nullptr) in_lim = i + 1u;
+                                }
+                                if (in_lim == 0u) continue;
+                                for (uint32_t i = 0u; i < T; ++i) {
+                                    const uint8_t* src = (i < in_lim) ? data_shards[pos + i] : nullptr;
+                                    uint8_t* dst_r = leaf_buf + static_cast<size_t>(i) * cur_sub;
+                                    if (src) std::memcpy(dst_r, src + src_off + sub_off, cur_sub);
+                                    else std::memset(dst_r, 0, cur_sub);
+                                }
+                                // Exact GF(2^16) lower stages [0 .. ds_st_begin - 1] at full bshift.
+                                if (ds_st_begin > 0u) {
+                                    const uint32_t sub_sz = uint32_t{1} << ds_st_begin;
+                                    const uint32_t sub_cnt = T >> ds_st_begin;
+                                    for (uint32_t g = 0u; g < sub_cnt; ++g) {
+                                        const uint32_t row0 = g << ds_st_begin;
+                                        if (row0 >= in_lim) break;
+                                        const uint32_t sub_lim = std::min(sub_sz, in_lim - row0);
+                                        ifft_rec_sub(leaf_buf + static_cast<size_t>(row0) * cur_sub,
+                                                     ds_st_begin, bshift + row0, cur_sub, cur_sub, sub_lim);
+                                    }
+                                }
+                                // Pure-GF(2^8) stages [ds_st_begin .. block_dim_ - 1] at lo_shift.
+                                const uint32_t lo_shift = bshift & (grp_span - 1u);
+                                uint32_t st = ds_st_begin;
+                                while (st + 1u < block_dim_) {
+                                    const uint32_t quarter = uint32_t{1} << st;
+                                    const uint32_t gstep = quarter << 2u;
+                                    const uint32_t num_g = T >> (st + 2u);
+                                    for (uint32_t g = 0u; g < num_g; ++g) {
+                                        const uint32_t glo = lo_shift + (g * gstep);
+                                        const uint8_t tw02 = stage_tw_[st + 1u][glo >> (st + 2u)].k0;
+                                        const uint8_t tw01 = stage_tw_[st][glo >> (st + 1u)].k0;
+                                        const uint8_t tw23 = stage_tw_[st][(glo + (quarter << 1u)) >> (st + 1u)].k0;
+                                        kt_->gf8_r4_inv_batch(
+                                            leaf_buf + static_cast<size_t>(g * gstep) * cur_sub,
+                                            quarter, cur_sub, cur_sub, tw02, tw01, tw23);
+                                    }
+                                    st += 2u;
+                                }
+                                if (st < block_dim_) {
+                                    const uint32_t half = uint32_t{1} << st;
+                                    const uint32_t gstep = half << 1u;
+                                    const uint32_t num_g = T >> (st + 1u);
+                                    const size_t half_bytes = static_cast<size_t>(half) * cur_sub;
+                                    for (uint32_t g = 0u; g < num_g; ++g) {
+                                        const uint32_t glo = lo_shift + (g * gstep);
+                                        const uint8_t tw8 = stage_tw_[st][glo >> (st + 1u)].k0;
+                                        uint8_t* gx = leaf_buf + static_cast<size_t>(g * gstep) * cur_sub;
+                                        kt_->gf8_r2_inv(gx, gx + half_bytes, half_bytes, tw8);
+                                    }
+                                }
+                                if (!hi_has_data) {
+                                    std::memcpy(hi_buf, leaf_buf, static_cast<size_t>(T) * cur_sub);
+                                    hi_has_data = true;
+                                } else {
+                                    kt_->xor_buf(hi_buf, leaf_buf, static_cast<size_t>(T) * cur_sub);
+                                }
+                            }
+                            if (!hi_has_data) continue;
+                            if (hi_shift != 0u) {
+                                const uint16_t hi_pt = subspace_pt_[hi_shift];
+                                for (uint32_t st = ds_st_begin; st < block_dim_; ++st) {
+                                    const uint16_t raw_hi = eval_s_bar(st, hi_pt);
+                                    if (raw_hi == 0u) continue;
+                                    const TowerTwiddle tw_hi = make_tower_twiddle(raw_hi, alpha_);
+                                    const uint32_t half = uint32_t{1} << st;
+                                    const uint32_t gstep = half << 1u;
+                                    const uint32_t num_g = T >> (st + 1u);
+                                    const size_t half_bytes = static_cast<size_t>(half) * cur_sub;
+                                    for (uint32_t g = 0u; g < num_g; ++g) {
+                                        uint8_t* gx = hi_buf + static_cast<size_t>(g * gstep) * cur_sub;
+                                        kt_->tower_scale_xor_planar(gx, gx + half_bytes, tw_hi, half_bytes);
+                                    }
+                                }
+                            }
+                            if (!init_sub) {
+                                for (uint32_t r = 0u; r < T; ++r) {
+                                    std::memcpy(acc + static_cast<size_t>(r) * len + sub_off,
+                                                hi_buf + static_cast<size_t>(r) * cur_sub, cur_sub);
+                                }
+                                init_sub = true;
+                            } else {
+                                for (uint32_t r = 0u; r < T; ++r) {
+                                    kt_->xor_buf(acc + static_cast<size_t>(r) * len + sub_off,
+                                                 hi_buf + static_cast<size_t>(r) * cur_sub, cur_sub);
+                                }
+                            }
+                        }
+                        if (!init_sub) {
+                            for (uint32_t r = 0u; r < T; ++r) {
+                                std::memset(acc + static_cast<size_t>(r) * len + sub_off, 0, cur_sub);
+                            }
+                        }
+                    }
+                    fft_rec(acc, block_dim_, 0u, len, max_out);
+                    for (uint32_t r = 0u; r < max_out; ++r) {
+                        if (!write_mask || write_mask[r]) {
+                            store_slice(parity_shards[r], acc + static_cast<size_t>(r) * len, off, len);
+                        }
+                    }
+                    return;
+                }
                 bool init = false;
                 uint32_t pos = 0, shift = T;
                 while (pos < bulk_k_) {
@@ -5025,6 +5227,9 @@ private:
     bool has_spillover_ = false;
     bool has_zero_punctured_ = false;
     bool spill_use_cauchy_ = false;
+    bool pure_gf8_st0_lo256_ = false;
+    bool pure_gf8_st1_lo512_ = false;
+    bool pure_gf8_st2_lo1024_ = false;
     std::array<uint16_t, 16> basis_v_{}, b_{}, b_inv_{}, sbar_gamma_{};
     std::array<uint16_t, 17> c_{};
     std::array<TowerTwiddle, 16> deriv_tw_{};

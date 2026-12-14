@@ -5684,6 +5684,47 @@ inline void dispatch_scale_row(const ShardECModel& model,
     }
 }
 
+// Fused read-only check (`C-4a`): returns true iff `(coef * src) == cmp` across `[0, len)`.
+// Dispatches nullable `kt.scale_xor_cmp_gf{8,16,32}` with 4 KiB stack fallback when nullptr.
+inline bool dispatch_scale_xor_cmp(const ShardECModel& model,
+                                   const ShardECKernelTable& kt,
+                                   const uint8_t* src,
+                                   const uint8_t* cmp,
+                                   size_t len,
+                                   uint32_t coef) noexcept {
+    if (coef == 0u) {
+        return kt.or_reduce(cmp, len) == 0u;
+    }
+    if (coef == 1u) {
+        return kt.xor_cmp_or_reduce(src, cmp, len) == 0u;
+    }
+    if (model.f.bits == 8u) {
+        if (kt.scale_xor_cmp_gf8 != nullptr) {
+            return kt.scale_xor_cmp_gf8(src, cmp, len, static_cast<uint8_t>(coef)) == 0u;
+        }
+    } else if (model.f.bits == 16u) {
+        if (kt.scale_xor_cmp_gf16 != nullptr) {
+            return kt.scale_xor_cmp_gf16(src, cmp, len, static_cast<uint16_t>(coef),
+                                         model.f.alpha, model.desc.planar_altmap) == 0u;
+        }
+    } else {
+        if (kt.scale_xor_cmp_gf32 != nullptr) {
+            return kt.scale_xor_cmp_gf32(src, cmp, len, coef, model.f.alpha, model.f.beta) == 0u;
+        }
+    }
+    alignas(64) uint8_t tmp[4096];
+    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
+    size_t pos = 0u;
+    while (pos < len) {
+        const size_t take = std::min<size_t>(chunk_cap, len - pos);
+        dispatch_scale_row(model, kt, tmp, src + pos, take, coef, false);
+        if (kt.xor_cmp_or_reduce(tmp, cmp + pos, take) != 0u) return false;
+        pos += take;
+    }
+    return true;
+}
+
 // Pre-pack the constant SplitMix64 wire-packet base vector `lam_pkt[p]` (64B GF8/16, 128B GF32)
 // and optional GF32 64B quarter-lane tail `lam_tail[p]` ONCE per projection call!
 void init_projection_lam_packets(const ShardECModel& model,
@@ -8352,10 +8393,29 @@ size_t path_b_hr_verify_only_tile(const IErasureCodec* codec,
     const size_t sb = model.f.sym_bytes;
     const size_t pkt = ws.part.pkt_bytes;
 
+    // C-4c: Strictly inside High-Rate Mode-1 Verify-Only (`path_b_hr_verify_only_tile`) when
+    // no cached NW-6 tree occupies `slab2`, widen `verify_max_sub` to `2 * r_tile_bc` if
+    // `T * slen <= 2 * ov3b_slab_stride_bc` (16 MiB 1-pass on 12,288+4,096 @ 4 KiB).
+    // `out_slab1_ready` requires `slen <= r_tile_bc` so `path_b_hr_commit_tile` never assumes
+    // `slab2` remained free when borrowed. (Never applied in Low-Rate `path_c_lr_verify_only_tile`
+    // where `slab1` and `slab2` are used simultaneously!)
+    size_t verify_max_sub = ws.r_tile_bc;
+    if (ws.part.is_mode1 && !sup.hr_nw6_tree_built && ws.ov3b_slab_stride_bc > 0u) {
+        size_t need_bytes = 0u;
+        size_t cap_bytes = 0u;
+        size_t dbl_tile = 0u;
+        if (checked_mul_sz(static_cast<size_t>(T), slen, need_bytes) &&
+            checked_mul_sz(size_t{2u}, ws.ov3b_slab_stride_bc, cap_bytes) &&
+            need_bytes <= cap_bytes &&
+            checked_mul_sz(size_t{2u}, ws.r_tile_bc, dbl_tile)) {
+            verify_max_sub = dbl_tile;
+        }
+    }
+
     size_t rel = 0u;
     size_t num_subs = 0u;
     while (rel < slen) {
-        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_bc, true);
+        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, verify_max_sub, true);
         const size_t sub_base_lane = rel / sb;
 
         parallel_memset_slab(slab1, static_cast<size_t>(T) * sub_len, pool);
@@ -8405,7 +8465,7 @@ size_t path_b_hr_verify_only_tile(const IErasureCodec* codec,
         rel += sub_len;
         ++num_subs;
     }
-    out_slab1_ready = (num_subs == 1u);
+    out_slab1_ready = (num_subs == 1u && slen <= ws.r_tile_bc);
     return kNoBadLane;
 }
 
@@ -8479,7 +8539,7 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                 sat_mul_u64(static_cast<uint64_t>(tv.m_D) * uint64_t{16u}, slen), pool);
             size_t mt_target = target_chunk;
             if (nt_cap > 1u && slen >= size_t{2u} * pkt) {
-                const size_t min_mt_chunk = std::max<size_t>(pkt, size_t{512u});
+                const size_t min_mt_chunk = pkt;
                 const size_t ideal_per_thr = ((slen / nt_cap) / pkt) * pkt;
                 if (ideal_per_thr >= min_mt_chunk && ideal_per_thr < mt_target) {
                     mt_target = ideal_per_thr;
@@ -9656,27 +9716,14 @@ void extract_syn_column_lane(const ShardECModel& model,
     }
 }
 
-// Helper: verify exact scaling relation `syn1 == coef * syn0` across `[0..slen)` using SIMD kernel!
+// Helper: verify exact scaling relation `syn1 == coef * syn0` across `[0..slen)` using fused SIMD!
 bool verify_scaled_pair(const ShardECModel& model,
                         const ShardECKernelTable& kt,
                         const uint8_t* syn0,
                         const uint8_t* syn1,
                         size_t slen,
                         uint32_t coef) noexcept {
-    if (coef == 1u) {
-        return kt.xor_cmp_or_reduce(syn0, syn1, slen) == 0u;
-    }
-    alignas(64) uint8_t tmp[4096];
-    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
-    const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
-    size_t pos = 0u;
-    while (pos < slen) {
-        const size_t take = std::min<size_t>(chunk_cap, slen - pos);
-        dispatch_scale_row(model, kt, tmp, syn0 + pos, take, coef, false);
-        if (kt.xor_cmp_or_reduce(tmp, syn1 + pos, take) != 0u) return false;
-        pos += take;
-    }
-    return true;
+    return dispatch_scale_xor_cmp(model, kt, syn0, syn1, slen, coef);
 }
 
 // ============================================================================
@@ -9971,7 +10018,6 @@ bool verify_algo06_tile(const ShardECModel& model,
 
         auto check_chunk_range = [&](size_t rel_lo, size_t rel_hi,
                                      std::atomic<uint32_t>* failed_flag) noexcept -> bool {
-            alignas(64) uint8_t tmp[4096];
             const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
             size_t pos = rel_lo;
             while (pos < rel_hi) {
@@ -9980,13 +10026,7 @@ bool verify_algo06_tile(const ShardECModel& model,
                 const uint8_t* s0 = syn0 + pos;
                 for (uint32_t r = 1u; r < R; ++r) {
                     const uint8_t* sr = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + pos;
-                    const uint32_t cr = c_arr[r];
-                    const uint8_t* cmp_ptr = s0;
-                    if (cr != 1u) {
-                        dispatch_scale_row(model, kt, tmp, s0, take, cr, false);
-                        cmp_ptr = tmp;
-                    }
-                    if (kt.xor_cmp_or_reduce(cmp_ptr, sr, take) != 0u) {
+                    if (!dispatch_scale_xor_cmp(model, kt, s0, sr, take, c_arr[r])) {
                         if (failed_flag) failed_flag->store(1u, std::memory_order_relaxed);
                         return false;
                     }
@@ -10089,7 +10129,7 @@ bool verify_algo06_tile(const ShardECModel& model,
 
     const uint32_t check_rows = R - 1u;
     const uint32_t nt = (ver_cap > 1u && check_rows >= 32u)
-                            ? std::min<uint32_t>(ver_cap, check_rows / 16u)
+                            ? std::min<uint32_t>(ver_cap, check_rows / 4u)
                             : 1u;
     if (nt > 1u) {
         std::atomic<uint32_t> failed{0u};

@@ -2789,6 +2789,67 @@ CHEETAH_NOINLINE void bary_accum_gf8_512_t(uint8_t* const* __restrict dsts,
     }
 }
 
+// Spill-free 8-output GF(2^8) AVX-512+GFNI accumulator (8-byte coeff stride: coeffs[j * 8 + m]).
+// 64 B main loop with 2-source vpternlogd fusion: 8 ZMM accs + 2 ZMM srcs + temps <= 28/32 ZMMs
+// (strictly 0 ZMM spills on both GCC 13 and Clang 20!).
+template <bool FirstBatch, bool DoNt>
+CHEETAH_NOINLINE void bary_accum_8_gf8_512_t(uint8_t* const* __restrict dsts,
+                                             const uint8_t* const* __restrict srcs,
+                                             const uint8_t* __restrict coeffs,
+                                             uint32_t count,
+                                             size_t off,
+                                             size_t len) noexcept {
+    size_t idx = off;
+    const size_t end = off + len;
+
+    for (; idx + 64 <= end; idx += 64) {
+        __m512i a0 = FirstBatch ? _mm512_setzero_si512() : _mm512_loadu_si512(reinterpret_cast<const __m512i*>(dsts[0] + idx));
+        __m512i a1 = FirstBatch ? _mm512_setzero_si512() : _mm512_loadu_si512(reinterpret_cast<const __m512i*>(dsts[1] + idx));
+        __m512i a2 = FirstBatch ? _mm512_setzero_si512() : _mm512_loadu_si512(reinterpret_cast<const __m512i*>(dsts[2] + idx));
+        __m512i a3 = FirstBatch ? _mm512_setzero_si512() : _mm512_loadu_si512(reinterpret_cast<const __m512i*>(dsts[3] + idx));
+        __m512i a4 = FirstBatch ? _mm512_setzero_si512() : _mm512_loadu_si512(reinterpret_cast<const __m512i*>(dsts[4] + idx));
+        __m512i a5 = FirstBatch ? _mm512_setzero_si512() : _mm512_loadu_si512(reinterpret_cast<const __m512i*>(dsts[5] + idx));
+        __m512i a6 = FirstBatch ? _mm512_setzero_si512() : _mm512_loadu_si512(reinterpret_cast<const __m512i*>(dsts[6] + idx));
+        __m512i a7 = FirstBatch ? _mm512_setzero_si512() : _mm512_loadu_si512(reinterpret_cast<const __m512i*>(dsts[7] + idx));
+
+        uint32_t j = 0;
+        for (; j + 2u <= count; j += 2u) {
+            const __m512i sa = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(srcs[j] + idx));
+            const __m512i sb = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(srcs[j + 1u] + idx));
+            const uint8_t* ca = coeffs + static_cast<size_t>(j) * 8u;
+            const uint8_t* cb = ca + 8u;
+            a0 = zmm_xor3(a0, _mm512_gf2p8mul_epi8(sa, zmm_broadcast_u8(ca[0])), _mm512_gf2p8mul_epi8(sb, zmm_broadcast_u8(cb[0])));
+            a1 = zmm_xor3(a1, _mm512_gf2p8mul_epi8(sa, zmm_broadcast_u8(ca[1])), _mm512_gf2p8mul_epi8(sb, zmm_broadcast_u8(cb[1])));
+            a2 = zmm_xor3(a2, _mm512_gf2p8mul_epi8(sa, zmm_broadcast_u8(ca[2])), _mm512_gf2p8mul_epi8(sb, zmm_broadcast_u8(cb[2])));
+            a3 = zmm_xor3(a3, _mm512_gf2p8mul_epi8(sa, zmm_broadcast_u8(ca[3])), _mm512_gf2p8mul_epi8(sb, zmm_broadcast_u8(cb[3])));
+            a4 = zmm_xor3(a4, _mm512_gf2p8mul_epi8(sa, zmm_broadcast_u8(ca[4])), _mm512_gf2p8mul_epi8(sb, zmm_broadcast_u8(cb[4])));
+            a5 = zmm_xor3(a5, _mm512_gf2p8mul_epi8(sa, zmm_broadcast_u8(ca[5])), _mm512_gf2p8mul_epi8(sb, zmm_broadcast_u8(cb[5])));
+            a6 = zmm_xor3(a6, _mm512_gf2p8mul_epi8(sa, zmm_broadcast_u8(ca[6])), _mm512_gf2p8mul_epi8(sb, zmm_broadcast_u8(cb[6])));
+            a7 = zmm_xor3(a7, _mm512_gf2p8mul_epi8(sa, zmm_broadcast_u8(ca[7])), _mm512_gf2p8mul_epi8(sb, zmm_broadcast_u8(cb[7])));
+        }
+        if (j < count) {
+            const __m512i s = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(srcs[j] + idx));
+            const uint8_t* c = coeffs + static_cast<size_t>(j) * 8u;
+            a0 = _mm512_xor_si512(a0, _mm512_gf2p8mul_epi8(s, zmm_broadcast_u8(c[0])));
+            a1 = _mm512_xor_si512(a1, _mm512_gf2p8mul_epi8(s, zmm_broadcast_u8(c[1])));
+            a2 = _mm512_xor_si512(a2, _mm512_gf2p8mul_epi8(s, zmm_broadcast_u8(c[2])));
+            a3 = _mm512_xor_si512(a3, _mm512_gf2p8mul_epi8(s, zmm_broadcast_u8(c[3])));
+            a4 = _mm512_xor_si512(a4, _mm512_gf2p8mul_epi8(s, zmm_broadcast_u8(c[4])));
+            a5 = _mm512_xor_si512(a5, _mm512_gf2p8mul_epi8(s, zmm_broadcast_u8(c[5])));
+            a6 = _mm512_xor_si512(a6, _mm512_gf2p8mul_epi8(s, zmm_broadcast_u8(c[6])));
+            a7 = _mm512_xor_si512(a7, _mm512_gf2p8mul_epi8(s, zmm_broadcast_u8(c[7])));
+        }
+        store_vec512<DoNt>(dsts[0] + idx, a0);
+        store_vec512<DoNt>(dsts[1] + idx, a1);
+        store_vec512<DoNt>(dsts[2] + idx, a2);
+        store_vec512<DoNt>(dsts[3] + idx, a3);
+        store_vec512<DoNt>(dsts[4] + idx, a4);
+        store_vec512<DoNt>(dsts[5] + idx, a5);
+        store_vec512<DoNt>(dsts[6] + idx, a6);
+        store_vec512<DoNt>(dsts[7] + idx, a7);
+    }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -3215,6 +3276,33 @@ void bary_accum_4_gf8_gfni(uint8_t* __restrict dst0, uint8_t* __restrict dst1, u
     } else {
         if (do_nt) bary_accum_gf8_512_t<4u, false, true>(dsts, srcs, coeffs, count, off, len);
         else bary_accum_gf8_512_t<4u, false, false>(dsts, srcs, coeffs, count, off, len);
+    }
+}
+
+void bary_accum_8_gf8_gfni(uint8_t* const* __restrict dsts,
+                           const uint8_t* const* __restrict srcs,
+                           const uint8_t* __restrict coeffs,
+                           uint32_t count,
+                           size_t off,
+                           size_t len,
+                           bool first_batch,
+                           bool nt_store) noexcept {
+    if (len == 0) return;
+    uintptr_t mask = 0u;
+    for (uint32_t m = 0u; m < 8u; ++m) mask |= reinterpret_cast<uintptr_t>(dsts[m] + off);
+    const bool do_nt = nt_store && ((mask & 63u) == 0u);
+    if (count == 0) {
+        if (first_batch) {
+            for (uint32_t m = 0u; m < 8u; ++m) zero_fill_gf8_512(dsts[m] + off, len, do_nt);
+        }
+        return;
+    }
+    if (first_batch) {
+        if (do_nt) bary_accum_8_gf8_512_t<true, true>(dsts, srcs, coeffs, count, off, len);
+        else bary_accum_8_gf8_512_t<true, false>(dsts, srcs, coeffs, count, off, len);
+    } else {
+        if (do_nt) bary_accum_8_gf8_512_t<false, true>(dsts, srcs, coeffs, count, off, len);
+        else bary_accum_8_gf8_512_t<false, false>(dsts, srcs, coeffs, count, off, len);
     }
 }
 

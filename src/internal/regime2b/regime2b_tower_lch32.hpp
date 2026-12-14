@@ -113,6 +113,18 @@ public:
     bool will_use_direct_nt(size_t shard_bytes,
                             const CodecWorkspace& workspace,
                             PinnedThreadPool* pool = nullptr) const noexcept;
+    const char* selected_sec_isa_name() const noexcept;
+
+    // Internal C-3b private-transform-buffer HighRate encode helper (callable by unit tests
+    // and PGO Driver B with a caller-supplied 64B-aligned private scratch buffer of
+    // >= 16,384 + 2*T*stride bytes without requiring a 16.7M-shard fixture).
+    CodecStatus encode_private_reduce_with_scratch(const uint8_t* const* data_shards,
+                                                   uint8_t* const* parity_shards,
+                                                   size_t shard_bytes,
+                                                   CodecWorkspace& workspace,
+                                                   uint8_t* private_scratch,
+                                                   size_t private_scratch_bytes,
+                                                   PinnedThreadPool* pool) const noexcept;
 
 private:
     struct Impl;

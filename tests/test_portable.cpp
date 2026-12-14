@@ -952,7 +952,7 @@ static void test_shard_ec_tables(const std::vector<IsaEntry>& isas) {
     const ShardECKernelTable* ref = isas[0].sec;
     const size_t sizes[] = {64u, 128u, 192u, 320u, 1024u};
 
-    // Verify all 21 function slots are populated on every live ISA
+    // Verify all 24 function slots are populated on every live ISA
     for (const auto& entry : isas) {
         const ShardECKernelTable* g = entry.sec;
         CHECK_TRUE(g->or_reduce && g->xor_and_or_reduce && g->xor_cmp_or_reduce, "sec reduce slots");
@@ -962,6 +962,8 @@ static void test_shard_ec_tables(const std::vector<IsaEntry>& isas) {
         CHECK_TRUE(g->project_dot_gf8 && g->project_dot_gf16 && g->project_dot_gf32, "sec dot slots");
         CHECK_TRUE(g->scale_gf8 && g->scale_gf16 && g->scale_gf32 && g->scale_gf32_interleaved, "sec scale slots");
         CHECK_TRUE(g->pointwise_mul_gf8 && g->pointwise_mul_gf16 && g->pointwise_mul_gf32, "sec pw slots");
+        CHECK_TRUE(g->scale_xor_cmp_gf8 && g->scale_xor_cmp_gf16 && g->scale_xor_cmp_gf32,
+                   "sec scale_xor_cmp slots");
     }
 
     for (size_t sz : sizes) {
@@ -1202,7 +1204,99 @@ static void test_shard_ec_tables(const std::vector<IsaEntry>& isas) {
             CHECK_TRUE(gpw32 == ref_pw32, "sec.pointwise_mul_gf32 mismatch");
         }
     }
-    std::printf("  [PASS] ShardECKernelTable ALL 21/21 primitives (%zu ISAs)\n", isas.size());
+
+    // 22-24: scale_xor_cmp_gf{8,16,32} (len=0, match, 1-bit flip incl. GF32 64B tail, aliasing)
+    for (const auto& entry : isas) {
+        const ShardECKernelTable* g = entry.sec;
+        AlignedBuf dummy(64u);
+        CHECK_TRUE(g->scale_xor_cmp_gf8(dummy.ptr, dummy.ptr, 0u, 0xA7u) == 0u, "sxc8 len0");
+        CHECK_TRUE(g->scale_xor_cmp_gf16(dummy.ptr, dummy.ptr, 0u, 0x3B91u, kDefaultTowerAlpha, true) == 0u, "sxc16 len0");
+        CHECK_TRUE(g->scale_xor_cmp_gf32(dummy.ptr, dummy.ptr, 0u, 0x8F21C409u, kDefaultTowerAlpha, kDefaultTowerBeta) == 0u, "sxc32 len0");
+    }
+    for (size_t sz : sizes) {
+        AlignedBuf src(sz), exp(sz), flip(sz);
+        rng.fill(src.ptr, sz);
+        std::vector<size_t> probes = {0u, 1u, 31u, 32u, 63u, sz - 1u};
+        if (sz >= 192u) {
+            const size_t tail = sz & ~size_t{127u};
+            probes.push_back(tail + 0u);
+            probes.push_back(tail + 15u);
+            probes.push_back(tail + 16u);
+            probes.push_back(tail + 32u);
+            probes.push_back(tail + 48u);
+            probes.push_back(tail + 63u);
+        }
+        for (uint8_t c8 : {uint8_t{0u}, uint8_t{1u}, uint8_t{0x02u}, uint8_t{0xA7u}, uint8_t{0xFFu}}) {
+            ref->scale_gf8(exp.ptr, src.ptr, sz, c8, false);
+            for (const auto& entry : isas) {
+                CHECK_TRUE(entry.sec->scale_xor_cmp_gf8(src.ptr, exp.ptr, sz, c8) == 0u,
+                           "sxc8 clean match failed");
+            }
+            for (size_t p : probes) {
+                if (p >= sz) continue;
+                std::memcpy(flip.ptr, exp.ptr, sz);
+                flip.ptr[p] ^= 0x04u;
+                for (const auto& entry : isas) {
+                    CHECK_TRUE(entry.sec->scale_xor_cmp_gf8(src.ptr, flip.ptr, sz, c8) != 0u,
+                               "sxc8 1-bit flip missed");
+                }
+            }
+        }
+        for (uint16_t c16 : {uint16_t{0u}, uint16_t{1u}, uint16_t{0x00A7u}, uint16_t{0x3B91u}}) {
+            for (int pl = 0; pl < 2; ++pl) {
+                const bool planar = (pl != 0);
+                ref->scale_gf16(exp.ptr, src.ptr, sz, c16, kDefaultTowerAlpha, planar, false);
+                for (const auto& entry : isas) {
+                    CHECK_TRUE(entry.sec->scale_xor_cmp_gf16(
+                                   src.ptr, exp.ptr, sz, c16, kDefaultTowerAlpha, planar) == 0u,
+                               "sxc16 clean match failed");
+                }
+                for (size_t p : probes) {
+                    if (p >= sz) continue;
+                    std::memcpy(flip.ptr, exp.ptr, sz);
+                    flip.ptr[p] ^= 0x10u;
+                    for (const auto& entry : isas) {
+                        CHECK_TRUE(entry.sec->scale_xor_cmp_gf16(
+                                       src.ptr, flip.ptr, sz, c16, kDefaultTowerAlpha, planar) != 0u,
+                                   "sxc16 1-bit flip missed");
+                    }
+                }
+            }
+        }
+        for (uint32_t c32 : {uint32_t{0u}, uint32_t{1u}, uint32_t{0x000000A7u},
+                             uint32_t{0x00003B91u}, uint32_t{0x8F21C409u}}) {
+            ref->scale_gf32(exp.ptr, src.ptr, sz, c32, kDefaultTowerAlpha, kDefaultTowerBeta, false);
+            for (const auto& entry : isas) {
+                CHECK_TRUE(entry.sec->scale_xor_cmp_gf32(
+                               src.ptr, exp.ptr, sz, c32, kDefaultTowerAlpha, kDefaultTowerBeta) == 0u,
+                           "sxc32 clean match failed");
+            }
+            for (size_t p : probes) {
+                if (p >= sz) continue;
+                std::memcpy(flip.ptr, exp.ptr, sz);
+                flip.ptr[p] ^= 0x20u;
+                for (const auto& entry : isas) {
+                    CHECK_TRUE(entry.sec->scale_xor_cmp_gf32(
+                                   src.ptr, flip.ptr, sz, c32, kDefaultTowerAlpha, kDefaultTowerBeta) != 0u,
+                               "sxc32 1-bit flip missed");
+                }
+            }
+        }
+        // Read-only self-aliasing (src == cmp): c == 1 -> 0, non-identity c on nonzero src -> nonzero
+        src.ptr[0] |= 0x01u;
+        for (const auto& entry : isas) {
+            const ShardECKernelTable* g = entry.sec;
+            CHECK_TRUE(g->scale_xor_cmp_gf8(src.ptr, src.ptr, sz, 1u) == 0u, "sxc8 self-alias c=1");
+            CHECK_TRUE(g->scale_xor_cmp_gf8(src.ptr, src.ptr, sz, 0xA7u) != 0u, "sxc8 self-alias c=0xA7");
+            CHECK_TRUE(g->scale_xor_cmp_gf16(src.ptr, src.ptr, sz, 1u, kDefaultTowerAlpha, true) == 0u, "sxc16 pl self-alias c=1");
+            CHECK_TRUE(g->scale_xor_cmp_gf16(src.ptr, src.ptr, sz, 0x3B91u, kDefaultTowerAlpha, true) != 0u, "sxc16 pl self-alias c=gen");
+            CHECK_TRUE(g->scale_xor_cmp_gf16(src.ptr, src.ptr, sz, 1u, kDefaultTowerAlpha, false) == 0u, "sxc16 il self-alias c=1");
+            CHECK_TRUE(g->scale_xor_cmp_gf16(src.ptr, src.ptr, sz, 0x3B91u, kDefaultTowerAlpha, false) != 0u, "sxc16 il self-alias c=gen");
+            CHECK_TRUE(g->scale_xor_cmp_gf32(src.ptr, src.ptr, sz, 1u, kDefaultTowerAlpha, kDefaultTowerBeta) == 0u, "sxc32 self-alias c=1");
+            CHECK_TRUE(g->scale_xor_cmp_gf32(src.ptr, src.ptr, sz, 0x8F21C409u, kDefaultTowerAlpha, kDefaultTowerBeta) != 0u, "sxc32 self-alias c=gen");
+        }
+    }
+    std::printf("  [PASS] ShardECKernelTable ALL 24/24 primitives (%zu ISAs)\n", isas.size());
 }
 
 // ============================================================================
@@ -1651,6 +1745,197 @@ static void test_public_c_api_cross_isa(const std::vector<IsaEntry>& isas) {
 }
 
 // ============================================================================
+// 6b. Wave-1 Portable Hooks: has_legacy_schedule +0 B Clamp & q<=128 Deferred Shear
+// ============================================================================
+
+static void test_wave1_legacy_clamp_and_portable_ds(const std::vector<IsaEntry>& isas) {
+    Rng64 rng(0x57A1E100C3C00001ULL);
+    const auto eff_topo = cheetah_core::filter_topology_by_affinity(cheetah_core::discover_topology());
+    auto cpus = eff_topo.select_cpus(4, PinningPolicy::PhysicalPackedByCcd);
+    std::unique_ptr<PinnedThreadPool> pool;
+    if (cpus.size() > 1u) {
+        pool = std::make_unique<PinnedThreadPool>(cpus, &eff_topo, false);
+    }
+
+    // 1. has_legacy_schedule +0 B all-S' clamp (incl. S' = 4,608 B counterexample!)
+    struct ClampCase {
+        CodecFamily family;
+        uint32_t sym_bits;
+        uint32_t K;
+        uint32_t M;
+        uint32_t leg_nt;
+        uint32_t leg_chunk;
+        uint32_t new_nt;
+        uint32_t new_chunk;
+    };
+    const ClampCase clamp_cases[] = {
+        {CodecFamily::Regime1_LCH_GF256, 8u, 64u, 16u, 2u, 2048u, 1u, 8192u},
+        {CodecFamily::Regime1_LCH_GF256, 8u, 64u, 16u, 2u, 4096u, 8u, 4096u},
+        {CodecFamily::Regime1_LCH_GF256, 8u, 200u, 50u, 2u, 2048u, 1u, 8192u},
+        {CodecFamily::Regime2B_TowerLCH, 16u, 256u, 32u, 2u, 2048u, 1u, 8192u},
+    };
+    const size_t clamp_sizes[] = {64u, 1408u, 4096u, 4608u, 65536u};
+
+    for (const auto& cc : clamp_cases) {
+        ScheduleConfig leg_sc{};
+        leg_sc.N = cc.K + cc.M;
+        leg_sc.K = cc.K;
+        leg_sc.M = cc.M;
+        leg_sc.family = cc.family;
+        leg_sc.symbol_bits = cc.sym_bits;
+        leg_sc.num_threads = cc.leg_nt;
+        leg_sc.chunk_bytes = cc.leg_chunk;
+        leg_sc.use_planar_layout = true;
+
+        ScheduleConfig new_sc = leg_sc;
+        new_sc.num_threads = cc.new_nt;
+        new_sc.chunk_bytes = cc.new_chunk;
+        new_sc.has_legacy_schedule = true;
+        new_sc.legacy_num_threads = cc.leg_nt;
+        new_sc.legacy_chunk_bytes = cc.leg_chunk;
+
+        auto leg_c = make_portable_codec(leg_sc, isas.back().isa);
+        auto new_c = make_portable_codec(new_sc, isas.back().isa);
+
+        for (size_t S : clamp_sizes) {
+            const size_t leg_ws = leg_c->workspace_bytes(S);
+            const size_t new_ws = new_c->workspace_bytes(S);
+            CHECK_TRUE(new_ws <= leg_ws, "legacy clamp workspace_bytes grew above legacy_ws");
+            CHECK_TRUE(new_c->verify_workspace_bytes(S) <= leg_c->verify_workspace_bytes(S),
+                       "legacy clamp verify_workspace_bytes grew above legacy_ws");
+
+            if (S <= 4608u) {
+                const uint32_t N = cc.K + cc.M;
+                std::vector<AlignedBuf> shards(N), orig(N);
+                std::vector<const uint8_t*> dptrs(cc.K);
+                std::vector<uint8_t*> pptrs(cc.M), all_ptrs(N);
+                std::vector<const void*> vd(cc.K), vr(cc.M);
+                for (uint32_t i = 0u; i < N; ++i) {
+                    shards[i] = AlignedBuf(S);
+                    orig[i] = AlignedBuf(S);
+                    if (i < cc.K) {
+                        rng.fill(shards[i].ptr, S);
+                        std::memcpy(orig[i].ptr, shards[i].ptr, S);
+                        dptrs[i] = shards[i].ptr;
+                        vd[i] = shards[i].ptr;
+                    } else {
+                        pptrs[i - cc.K] = shards[i].ptr;
+                        vr[i - cc.K] = shards[i].ptr;
+                    }
+                    all_ptrs[i] = shards[i].ptr;
+                }
+                CodecWorkspace ws;
+                ws.ensure(new_ws, false, false);
+                CHECK_TRUE(new_c->encode(dptrs.data(), pptrs.data(), S, ws, pool.get()) == CodecStatus::Ok,
+                           "legacy clamped encode failed");
+                for (uint32_t r = 0u; r < cc.M; ++r) {
+                    std::memcpy(orig[cc.K + r].ptr, shards[cc.K + r].ptr, S);
+                }
+                CodecWorkspace vws;
+                vws.ensure(new_c->verify_workspace_bytes(S), false, false);
+                bool match = false;
+                CHECK_TRUE(new_c->verify_fused(vd.data(), vr.data(), S, vws, match, pool.get()) ==
+                               CodecStatus::Ok && match,
+                           "legacy clamped verify_fused clean failed");
+                shards[cc.K].ptr[S - 1u] ^= 0x01u;
+                match = true;
+                CHECK_TRUE(new_c->verify_fused(vd.data(), vr.data(), S, vws, match, pool.get()) ==
+                               CodecStatus::Ok && !match,
+                           "legacy clamped verify_fused corrupt missed");
+                shards[cc.K].ptr[S - 1u] ^= 0x01u;
+
+                std::vector<uint8_t> mask(N, 0u);
+                for (uint32_t i = 0u; i < std::min<uint32_t>(cc.M, 8u); ++i) {
+                    const uint32_t idx = (i * 7u) % cc.K;
+                    mask[idx] = 1u;
+                    std::memset(shards[idx].ptr, 0xAB, S);
+                }
+                CHECK_TRUE(new_c->decode(all_ptrs.data(), mask.data(), S, ws, pool.get(),
+                                         DecodeMode::RecoverAllErased) == CodecStatus::Ok,
+                           "legacy clamped decode failed");
+                for (uint32_t i = 0u; i < N; ++i) {
+                    CHECK_TRUE(std::memcmp(shards[i].ptr, orig[i].ptr, S) == 0,
+                               "legacy clamped decode mismatch");
+                }
+            }
+        }
+    }
+
+    // 2. PortableTowerLCH bounded q <= 128 deferred-shear cross-ISA differential parity
+    struct DsCase { uint32_t K; uint32_t M; size_t S; uint16_t gamma; };
+    const DsCase ds_cases[] = {
+        {512u, 16u, 192u, 0u},       // q = 16, st_begin = 0
+        {512u, 64u, 1472u, 0u},      // q = 64, st_begin = 1
+        {1024u, 128u, 1472u, 0u},    // q = 128, st_begin = 2 (max bounded q!)
+        {512u, 128u, 256u, 0x0013u}, // q = 128, nonzero GF8 gamma
+        {512u, 256u, 256u, 0u},      // q = 256 (must stay non-deferred!)
+    };
+    for (const auto& dc : ds_cases) {
+        const uint32_t N = dc.K + dc.M;
+        ScheduleConfig sc_pl{};
+        sc_pl.N = N;
+        sc_pl.K = dc.K;
+        sc_pl.M = dc.M;
+        sc_pl.family = CodecFamily::Regime2B_TowerLCH;
+        sc_pl.symbol_bits = 16u;
+        sc_pl.num_threads = 4u;
+        sc_pl.chunk_bytes = 4096u;
+        sc_pl.use_planar_layout = true;
+        sc_pl.basis.affine_shift = dc.gamma;
+
+        ScheduleConfig sc_il = sc_pl;
+        sc_il.use_planar_layout = false;
+
+        auto ref_il = make_portable_codec(sc_il, CHEETAH_ISA_SCALAR);
+        const PortableKernelTable* scalar_kt = isas[0].kt;
+        std::vector<AlignedBuf> data_pl(dc.K), data_il(dc.K), par_il(dc.M), par_ref_pl(dc.M);
+        std::vector<const uint8_t*> d_pl(dc.K), d_il(dc.K);
+        std::vector<uint8_t*> p_il(dc.M);
+        for (uint32_t j = 0u; j < dc.K; ++j) {
+            data_pl[j] = AlignedBuf(dc.S);
+            data_il[j] = AlignedBuf(dc.S);
+            rng.fill(data_pl[j].ptr, dc.S);
+            scalar_kt->interleave_64B(data_il[j].ptr, data_pl[j].ptr, dc.S);
+            d_pl[j] = data_pl[j].ptr;
+            d_il[j] = data_il[j].ptr;
+        }
+        for (uint32_t r = 0u; r < dc.M; ++r) {
+            par_il[r] = AlignedBuf(dc.S);
+            par_ref_pl[r] = AlignedBuf(dc.S);
+            p_il[r] = par_il[r].ptr;
+        }
+        CodecWorkspace rws;
+        rws.ensure(ref_il->workspace_bytes(dc.S), false, false);
+        CHECK_TRUE(ref_il->encode(d_il.data(), p_il.data(), dc.S, rws, nullptr) == CodecStatus::Ok,
+                   "PortableTowerLCH ref interleaved encode failed");
+        for (uint32_t r = 0u; r < dc.M; ++r) {
+            scalar_kt->deinterleave_64B(par_ref_pl[r].ptr, par_il[r].ptr, dc.S);
+        }
+
+        for (const auto& entry : isas) {
+            auto c_pl = make_portable_codec(sc_pl, entry.isa);
+            std::vector<AlignedBuf> par_got(dc.M);
+            std::vector<uint8_t*> p_got(dc.M);
+            for (uint32_t r = 0u; r < dc.M; ++r) {
+                par_got[r] = AlignedBuf(dc.S);
+                std::memset(par_got[r].ptr, 0xCC, dc.S);
+                p_got[r] = par_got[r].ptr;
+            }
+            CodecWorkspace ws;
+            ws.ensure(c_pl->workspace_bytes(dc.S), false, false);
+            CHECK_TRUE(c_pl->encode(d_pl.data(), p_got.data(), dc.S, ws, pool.get()) == CodecStatus::Ok,
+                       "PortableTowerLCH planar deferred encode failed");
+            for (uint32_t r = 0u; r < dc.M; ++r) {
+                CHECK_TRUE(std::memcmp(par_got[r].ptr, par_ref_pl[r].ptr, dc.S) == 0,
+                           "PortableTowerLCH planar deferred-shear mismatch vs non-deferred ref");
+            }
+        }
+    }
+    std::printf("  [PASS] Wave-1 has_legacy_schedule (+0 B all-S') & PortableTowerLCH q<=128 DS (%zu ISAs)\n",
+                isas.size());
+}
+
+// ============================================================================
 // 7. #987 Pinned A/B Benchmark Mode (`--bench`, run under `taskset -c 48-55`)
 // ============================================================================
 
@@ -1978,6 +2263,7 @@ int main(int argc, char** argv) {
     test_shard_ec_tables(isas);
     test_all_portable_codecs(isas);
     test_public_c_api_cross_isa(isas);
+    test_wave1_legacy_clamp_and_portable_ds(isas);
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_portable: %d failure(s)\n", g_failures);

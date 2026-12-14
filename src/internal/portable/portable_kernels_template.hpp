@@ -21,8 +21,10 @@ using cheetah_core::Tower32Twiddle;
 using cheetah_core::TwiddleKind;
 using cheetah_core::Twiddle32Kind;
 using cheetah_core::portable::PortableKernelTable;
+using cheetah_core::r2b32::LinTw32;
 using cheetah_core::r2b32::R2B32DecoupledF4;
 using cheetah_core::r2b32::R2B32KernelTable;
+using cheetah_core::r2b32::R2B32LocatorOps;
 
 // Strictly private GF(2^8) & GF(2^16) scalar arithmetic (zero external COMDAT calls!).
 inline uint8_t pk_gf256_mul(uint8_t a, uint8_t b) noexcept {
@@ -2023,6 +2025,237 @@ struct PortableKernelImpl {
         }
     }
 
+#if !defined(CHEETAH_PK_IMPL_SCALAR)
+    // Pure portable ctz32 (zero __builtin_ctz / tzcnt / rep bsf across all x86 & ARM tiers).
+    static CHEETAH_FORCE_INLINE uint32_t pk_ctz32(uint32_t v) noexcept {
+        uint32_t n = 0u;
+        if ((v & 0x0000FFFFu) == 0u) { n += 16u; v >>= 16u; }
+        if ((v & 0x000000FFu) == 0u) { n += 8u;  v >>= 8u;  }
+        if ((v & 0x0000000Fu) == 0u) { n += 4u;  v >>= 4u;  }
+        if ((v & 0x00000003u) == 0u) { n += 2u;  v >>= 2u;  }
+        if ((v & 0x00000001u) == 0u) { n += 1u; }
+        return n;
+    }
+
+    static CHEETAH_FORCE_INLINE void pk_xor_lin_tw32(LinTw32& dst, const LinTw32& src) noexcept {
+        for (uint32_t i = 0u; i < 9u; ++i) {
+            dst.k[i] = static_cast<uint8_t>(dst.k[i] ^ src.k[i]);
+        }
+    }
+
+    static CHEETAH_FORCE_INLINE TowerTwiddle pk_classify_tw16(
+        uint8_t k0, uint8_t k1, uint8_t k2) noexcept {
+        if ((k0 | k1 | k2) == 0u) {
+            return TowerTwiddle{0u, 0u, 0u, TwiddleKind::Zero};
+        }
+        if (k1 == 0u && k0 == k2) {
+            if (k0 == 1u) return TowerTwiddle{1u, 0u, 1u, TwiddleKind::One};
+            return TowerTwiddle{k0, 0u, k0, TwiddleKind::Subfield};
+        }
+        return TowerTwiddle{k0, k1, k2, TwiddleKind::General};
+    }
+
+    static CHEETAH_FORCE_INLINE Tower32Twiddle pk_lin_to_tw32(const LinTw32& lt) noexcept {
+        const TowerTwiddle m0 = pk_classify_tw16(lt.k[0], lt.k[1], lt.k[2]);
+        const TowerTwiddle m1 = pk_classify_tw16(lt.k[3], lt.k[4], lt.k[5]);
+        const TowerTwiddle m2 = pk_classify_tw16(lt.k[6], lt.k[7], lt.k[8]);
+        Twiddle32Kind kind = Twiddle32Kind::General32;
+        if (m1.kind == TwiddleKind::Zero &&
+            m0.k0 == m2.k0 && m0.k1 == m2.k1 && m0.k2 == m2.k2) {
+            switch (m0.kind) {
+                case TwiddleKind::Zero:     kind = Twiddle32Kind::Zero; break;
+                case TwiddleKind::One:      kind = Twiddle32Kind::One; break;
+                case TwiddleKind::Subfield: kind = Twiddle32Kind::GF256; break;
+                case TwiddleKind::General:
+                default:                    kind = Twiddle32Kind::GF65536; break;
+            }
+        } else if (m0.kind == TwiddleKind::Zero) {
+            kind = Twiddle32Kind::ImaginaryV;
+        } else if (m2.kind == TwiddleKind::Zero) {
+            kind = Twiddle32Kind::DiagonalV;
+        }
+        return Tower32Twiddle{m0, m1, m2, kind, {0u, 0u, 0u}};
+    }
+
+    static void r2b32_ds_tower32_r2_rows_lin(uint8_t* x_base,
+                                             uint8_t* y_base,
+                                             uint32_t nrows,
+                                             size_t stride,
+                                             const LinTw32& lt,
+                                             bool forward) noexcept {
+        if (nrows == 0u || stride == 0u) return;
+        const Tower32Twiddle tw = pk_lin_to_tw32(lt);
+        const size_t total = static_cast<size_t>(nrows) * stride;
+        if (forward) r2b32_tower32_r2_fwd(x_base, y_base, tw, total);
+        else r2b32_tower32_r2_inv(x_base, y_base, tw, total);
+    }
+
+    static void r2b32_ds_tower32_leaf_lin(uint8_t* slab,
+                                          uint32_t size,
+                                          size_t stride,
+                                          uint32_t st_lo,
+                                          uint32_t st_hi,
+                                          const LinTw32* base_tw,
+                                          const LinTw32 (*tw_diff_lin)[26],
+                                          bool forward) noexcept {
+        if (size < 2u || stride == 0u || st_lo > st_hi) return;
+        if (forward) {
+            for (int s = static_cast<int>(st_hi); s >= static_cast<int>(st_lo); --s) {
+                const uint32_t st = static_cast<uint32_t>(s);
+                const uint32_t half = uint32_t{1} << st;
+                const uint32_t step = half << 1u;
+                const uint32_t num_g = size >> (st + 1u);
+                const size_t half_bytes = static_cast<size_t>(half) * stride;
+                LinTw32 lt = base_tw[st];
+                const LinTw32* diff_st = tw_diff_lin[st];
+                for (uint32_t g = 0u; g < num_g; ++g) {
+                    if (g > 0u) pk_xor_lin_tw32(lt, diff_st[pk_ctz32(g)]);
+                    const Tower32Twiddle tw = pk_lin_to_tw32(lt);
+                    uint8_t* gx = slab + static_cast<size_t>(g * step) * stride;
+                    r2b32_tower32_r2_fwd(gx, gx + half_bytes, tw, half_bytes);
+                }
+            }
+        } else {
+            for (uint32_t st = st_lo; st <= st_hi; ++st) {
+                const uint32_t half = uint32_t{1} << st;
+                const uint32_t step = half << 1u;
+                const uint32_t num_g = size >> (st + 1u);
+                const size_t half_bytes = static_cast<size_t>(half) * stride;
+                LinTw32 lt = base_tw[st];
+                const LinTw32* diff_st = tw_diff_lin[st];
+                for (uint32_t g = 0u; g < num_g; ++g) {
+                    if (g > 0u) pk_xor_lin_tw32(lt, diff_st[pk_ctz32(g)]);
+                    const Tower32Twiddle tw = pk_lin_to_tw32(lt);
+                    uint8_t* gx = slab + static_cast<size_t>(g * step) * stride;
+                    r2b32_tower32_r2_inv(gx, gx + half_bytes, tw, half_bytes);
+                }
+            }
+        }
+    }
+
+    static void r2b32_ds_tower32_st0_inv_from_ptrs(uint8_t* slab,
+                                                   uint32_t size,
+                                                   size_t stride,
+                                                   const uint8_t* const* src_shards,
+                                                   size_t src_off,
+                                                   const LinTw32& base_tw0,
+                                                   const LinTw32* tw_diff_lin0) noexcept {
+        if (size < 2u || stride == 0u) return;
+        LinTw32 lt = base_tw0;
+        const uint32_t num_g = size >> 1u;
+        for (uint32_t g = 0u; g < num_g; ++g) {
+            if (g > 0u) pk_xor_lin_tw32(lt, tw_diff_lin0[pk_ctz32(g)]);
+            const uint8_t* sx = src_shards[2u * g] + src_off;
+            const uint8_t* sy = src_shards[2u * g + 1u] + src_off;
+            uint8_t* dx = slab + static_cast<size_t>(2u * g) * stride;
+            uint8_t* dy = dx + stride;
+            const Tower32Twiddle tw = pk_lin_to_tw32(lt);
+            Ops::xor3_buf(dy, sx, sy, stride);
+            if (tw.kind == Twiddle32Kind::Zero) {
+                std::memcpy(dx, sx, stride);
+            } else if (tw.kind == Twiddle32Kind::One) {
+                std::memcpy(dx, sy, stride);
+            } else {
+                std::memcpy(dx, sx, stride);
+                r2b32_tower32_scale_xor(dx, dy, tw, stride);
+            }
+        }
+    }
+
+    static void r2b32_ds_tower32_st0_fwd_to_ptrs(const uint8_t* slab,
+                                                 uint32_t size,
+                                                 size_t stride,
+                                                 uint8_t* const* dst_shards,
+                                                 size_t dst_off,
+                                                 uint32_t out_lim,
+                                                 const LinTw32& base_tw0,
+                                                 const LinTw32* tw_diff_lin0,
+                                                 bool /*nt_store*/) noexcept {
+        if (size < 2u || stride == 0u || out_lim == 0u) return;
+        LinTw32 lt = base_tw0;
+        const uint32_t num_g = size >> 1u;
+        for (uint32_t g = 0u; g < num_g; ++g) {
+            if (g > 0u) pk_xor_lin_tw32(lt, tw_diff_lin0[pk_ctz32(g)]);
+            const uint32_t r0 = 2u * g;
+            if (r0 >= out_lim) break;
+            const bool write_r1 = (r0 + 1u < out_lim);
+            const uint8_t* sx = slab + static_cast<size_t>(r0) * stride;
+            const uint8_t* sy = sx + stride;
+            uint8_t* dx = dst_shards[r0] + dst_off;
+            const Tower32Twiddle tw = pk_lin_to_tw32(lt);
+            if (tw.kind == Twiddle32Kind::Zero) {
+                std::memcpy(dx, sx, stride);
+                if (write_r1) {
+                    Ops::xor3_buf(dst_shards[r0 + 1u] + dst_off, sx, sy, stride);
+                }
+            } else if (tw.kind == Twiddle32Kind::One) {
+                Ops::xor3_buf(dx, sx, sy, stride);
+                if (write_r1) {
+                    std::memcpy(dst_shards[r0 + 1u] + dst_off, sx, stride);
+                }
+            } else {
+                std::memcpy(dx, sx, stride);
+                r2b32_tower32_scale_xor(dx, sy, tw, stride);
+                if (write_r1) {
+                    Ops::xor3_buf(dst_shards[r0 + 1u] + dst_off, dx, sy, stride);
+                }
+            }
+        }
+    }
+
+    static void r2b32_ds_sub_r8_rows(uint8_t* base,
+                                     size_t row_step,
+                                     uint32_t nrows,
+                                     size_t stride,
+                                     const uint8_t* tw7,
+                                     bool forward) noexcept {
+        if (nrows == 0u || stride == 0u) return;
+        if (row_step / static_cast<size_t>(nrows) >= stride) {
+            const size_t total = static_cast<size_t>(nrows) * stride;
+            if (forward) r2b32_sub_r8_fwd(base, row_step, tw7, total);
+            else r2b32_sub_r8_inv(base, row_step, tw7, total);
+            return;
+        }
+        for (uint32_t i = 0u; i < nrows; ++i) {
+            uint8_t* r0p = base + static_cast<size_t>(i) * stride;
+            if (forward) r2b32_sub_r8_fwd(r0p, row_step, tw7, stride);
+            else r2b32_sub_r8_inv(r0p, row_step, tw7, stride);
+        }
+    }
+
+    static constexpr R2B32LocatorOps kR2B32DeferredShearOps = {
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        &r2b32_ds_tower32_leaf_lin,
+        &r2b32_ds_tower32_st0_inv_from_ptrs,
+        &r2b32_ds_tower32_st0_fwd_to_ptrs,
+        &r2b32_ds_tower32_r2_rows_lin,
+        nullptr,
+        &r2b32_ds_sub_r8_rows,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+    };
+#endif
+
     static constexpr R2B32KernelTable kR2B32 = {
         Ops::kName,
         &r2b32_copy_mem,
@@ -2069,6 +2302,11 @@ struct PortableKernelImpl {
         &r2b32_bary_accum_3_gf16sub,
         &r2b32_bary_accum_4_gf16sub,
         &r2b32_bary_accum_many,
+#if !defined(CHEETAH_PK_IMPL_SCALAR)
+        &kR2B32DeferredShearOps,
+#else
+        nullptr,
+#endif
     };
 
     static constexpr PortableKernelTable kTable = {
@@ -3378,6 +3616,90 @@ struct PortableKernelImpl {
     }
 #endif
 
+    static uint32_t sec_scale_xor_cmp_gf8(const uint8_t* src,
+                                          const uint8_t* cmp,
+                                          size_t len,
+                                          uint8_t c) noexcept {
+        return Ops::scale_xor_cmp_gf8(src, cmp, len, c);
+    }
+
+    static uint32_t sec_scale_xor_cmp_gf16(const uint8_t* src,
+                                           const uint8_t* cmp,
+                                           size_t len,
+                                           uint16_t c,
+                                           uint8_t alpha,
+                                           bool planar_altmap) noexcept {
+        if (len == 0u) return 0u;
+        if (c == 0u) return Ops::or_reduce(cmp, len);
+        if (c == 1u) return Ops::xor_cmp_or_reduce(src, cmp, len);
+        const TowerTwiddle tw = pk_make_twiddle(c, alpha);
+        if (tw.kind == TwiddleKind::Subfield) {
+            return Ops::scale_xor_cmp_gf8(src, cmp, len, tw.k0);
+        }
+        if (planar_altmap) {
+            alignas(64) uint8_t tmp[256];
+            for (size_t i = 0u; i + 64u <= len; ) {
+                const size_t chunk = pk_min_sz(size_t{256u}, len - i) & ~size_t{63u};
+                tower_scale_planar(tmp, src + i, tw, chunk);
+                if (Ops::xor_cmp_or_reduce(tmp, cmp + i, chunk) != 0u) return 1u;
+                i += chunk;
+            }
+            return 0u;
+        }
+        alignas(64) uint8_t tmp_pl[256];
+        alignas(64) uint8_t tmp_il[256];
+        for (size_t i = 0u; i + 64u <= len; ) {
+            const size_t chunk = pk_min_sz(size_t{256u}, len - i) & ~size_t{63u};
+            deinterleave_64B(tmp_pl, src + i, chunk);
+            tower_scale_planar(tmp_pl, tmp_pl, tw, chunk);
+            interleave_64B(tmp_il, tmp_pl, chunk);
+            if (Ops::xor_cmp_or_reduce(tmp_il, cmp + i, chunk) != 0u) return 1u;
+            i += chunk;
+        }
+        return 0u;
+    }
+
+    static uint32_t sec_scale_xor_cmp_gf32(const uint8_t* src,
+                                           const uint8_t* cmp,
+                                           size_t len,
+                                           uint32_t c,
+                                           uint8_t alpha,
+                                           uint16_t beta) noexcept {
+        if (len == 0u) return 0u;
+        if (c == 0u) return Ops::or_reduce(cmp, len);
+        if (c == 1u) return Ops::xor_cmp_or_reduce(src, cmp, len);
+        const Tower32Twiddle tw = pk_make_twiddle32(c, alpha, beta);
+        if (tw.kind == Twiddle32Kind::GF256) {
+            return Ops::scale_xor_cmp_gf8(src, cmp, len, tw.m0.k0);
+        }
+        const size_t full_len = len & ~size_t{127u};
+        if (full_len > 0u) {
+            alignas(64) uint8_t tmp[256];
+            for (size_t i = 0u; i < full_len; ) {
+                const size_t chunk = pk_min_sz(size_t{256u}, full_len - i);
+                r2b32_tower32_scale(tmp, src + i, tw, chunk);
+                if (Ops::xor_cmp_or_reduce(tmp, cmp + i, chunk) != 0u) return 1u;
+                i += chunk;
+            }
+        }
+        if (full_len + 64u <= len) {
+            const uint8_t* sp = src + full_len;
+            const uint8_t* cp = cmp + full_len;
+            for (size_t k = 0u; k < 16u; ++k) {
+                const uint32_t a = static_cast<uint32_t>(sp[k]) |
+                                   (static_cast<uint32_t>(sp[16u + k]) << 8u) |
+                                   (static_cast<uint32_t>(sp[32u + k]) << 16u) |
+                                   (static_cast<uint32_t>(sp[48u + k]) << 24u);
+                const uint32_t b = static_cast<uint32_t>(cp[k]) |
+                                   (static_cast<uint32_t>(cp[16u + k]) << 8u) |
+                                   (static_cast<uint32_t>(cp[32u + k]) << 16u) |
+                                   (static_cast<uint32_t>(cp[48u + k]) << 24u);
+                if ((pk_tower32_mul(a, c, alpha, beta) ^ b) != 0u) return 1u;
+            }
+        }
+        return 0u;
+    }
+
     static constexpr cheetah_core::shard_ec::ShardECKernelTable kShardECTable = {
         Ops::kName,
         &Ops::xor_and_or_reduce,
@@ -3401,6 +3723,9 @@ struct PortableKernelImpl {
         &sec_pointwise_mul_gf8,
         &sec_pointwise_mul_gf16,
         &sec_pointwise_mul_gf32,
+        &sec_scale_xor_cmp_gf8,
+        &sec_scale_xor_cmp_gf16,
+        &sec_scale_xor_cmp_gf32,
     };
 
     static const cheetah_core::shard_ec::ShardECKernelTable& shard_ec_table() noexcept {

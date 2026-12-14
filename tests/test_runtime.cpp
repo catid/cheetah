@@ -23,9 +23,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -38,10 +43,13 @@
 #include "core/topology.hpp"
 #include "optimal_rs_dispatch.hpp"
 #include "portable/portable_factory.hpp"
+#include "shard_ec/shard_ec.hpp"
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+#include "core/regime0_direct.hpp"
 #include "core/regime1_gf256_lch.hpp"
 #include "core/regime2b_tower_lch.hpp"
+#include "regime0/regime0_kernels_gfni.hpp"
 #endif
 
 // Internal non-exported CPUID evaluator helpers from src/cheetah_cpu.cpp (BUG-13 / XFER-05).
@@ -1208,6 +1216,1373 @@ void test_t0_shared_decode_plan_fallback() {
     }
 }
 
+// ============================================================================
+// Wave-1 Permanent Witness Suites (P1-20, C-1, C-2a, C-2b)
+// ============================================================================
+
+struct RtSha256 {
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint8_t buf[64] = {};
+    size_t len = 0u;
+    uint64_t total_bits = 0u;
+
+    static inline uint32_t rotr32(uint32_t x, uint32_t n) noexcept {
+        return (x >> n) | (x << (32u - n));
+    }
+
+    void compress(const uint8_t block[64]) noexcept {
+        static constexpr uint32_t kK[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = hh + S1 + ch + kK[i] + w[i];
+            const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+
+    void update(const uint8_t* data, size_t n) noexcept {
+        total_bits += static_cast<uint64_t>(n) * 8u;
+        size_t pos = 0u;
+        if (len > 0u) {
+            const size_t take = std::min<size_t>(64u - len, n);
+            std::memcpy(buf + len, data, take);
+            len += take;
+            pos += take;
+            if (len == 64u) { compress(buf); len = 0u; }
+        }
+        while (pos + 64u <= n) { compress(data + pos); pos += 64u; }
+        if (pos < n) { std::memcpy(buf, data + pos, n - pos); len = n - pos; }
+    }
+
+    std::string hex_digest() noexcept {
+        buf[len++] = 0x80u;
+        if (len > 56u) {
+            std::memset(buf + len, 0, 64u - len);
+            compress(buf);
+            len = 0u;
+        }
+        std::memset(buf + len, 0, 56u - len);
+        for (int i = 0; i < 8; ++i) {
+            buf[56 + i] = static_cast<uint8_t>((total_bits >> (56 - i * 8)) & 0xFFu);
+        }
+        compress(buf);
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out(64u, '0');
+        for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < 8; ++j) {
+                out[static_cast<size_t>(i * 8 + j)] = kHex[(h[i] >> (28 - j * 4)) & 0xFu];
+            }
+        }
+        return out;
+    }
+};
+
+std::string rt_bytes_to_hex(const uint8_t* p, size_t n) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(n * 2u, '0');
+    for (size_t i = 0u; i < n; ++i) {
+        out[i * 2u] = kHex[p[i] >> 4];
+        out[i * 2u + 1u] = kHex[p[i] & 0xFu];
+    }
+    return out;
+}
+
+struct RtWireVector {
+    std::string name;
+    std::string engine;
+    uint32_t k = 0u;
+    uint32_t r = 0u;
+    size_t shard_bytes = 0u;
+    uint32_t seed = 0u;
+    std::string parity_sha256;
+    std::string parity_head32_hex;
+    std::string parity_tail32_hex;
+};
+
+std::string rt_extract_json_str(const std::string& obj, const std::string& key) {
+    const std::string pat = "\"" + key + "\"";
+    const size_t p = obj.find(pat);
+    if (p == std::string::npos) return {};
+    const size_t q1 = obj.find('"', obj.find(':', p) + 1u);
+    if (q1 == std::string::npos) return {};
+    const size_t q2 = obj.find('"', q1 + 1u);
+    if (q2 == std::string::npos) return {};
+    return obj.substr(q1 + 1u, q2 - q1 - 1u);
+}
+
+uint64_t rt_extract_json_u64(const std::string& obj, const std::string& key) {
+    const std::string pat = "\"" + key + "\"";
+    const size_t p = obj.find(pat);
+    if (p == std::string::npos) return 0u;
+    size_t s = obj.find(':', p) + 1u;
+    while (s < obj.size() && (obj[s] == ' ' || obj[s] == '\t')) ++s;
+    size_t e = s;
+    while (e < obj.size() && obj[e] >= '0' && obj[e] <= '9') ++e;
+    if (e <= s) return 0u;
+    return std::stoull(obj.substr(s, e - s));
+}
+
+CheetahEngine rt_parse_engine(const std::string& s) {
+    if (s == "DIRECT") return CHEETAH_ENGINE_DIRECT;
+    if (s == "GF256_LCH") return CHEETAH_ENGINE_GF256_LCH;
+    if (s == "TOWER_LCH_GF65536") return CHEETAH_ENGINE_TOWER_LCH;
+    return CHEETAH_ENGINE_AUTO;
+}
+
+// 9. P1-20 Mandatory Implementation Gate: 11/11 wire_vectors.json across AUTO,
+// every host-runnable forced ISA, and {1, 2, 4, 8, 16, 32, 64, 128} threads.
+void test_wave1_wire_vectors_full_grid() {
+    using namespace cheetah_core;
+    const std::filesystem::path src_dir = std::filesystem::path(__FILE__).parent_path();
+    const std::filesystem::path candidates[] = {
+        src_dir / "wire_vectors.json",
+        std::filesystem::path("tests/wire_vectors.json"),
+        std::filesystem::path("../tests/wire_vectors.json"),
+    };
+    std::string text;
+    for (const auto& path : candidates) {
+        std::ifstream f(path);
+        if (f.good()) {
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            text = ss.str();
+            break;
+        }
+    }
+    CHECK(!text.empty());
+
+    const size_t arr_start = text.find("\"vectors\"");
+    CHECK(arr_start != std::string::npos);
+    size_t pos = text.find('[', arr_start);
+    CHECK(pos != std::string::npos);
+    std::vector<RtWireVector> vecs;
+    std::set<std::string> seen_names;
+    while (true) {
+        const size_t ob = text.find('{', pos);
+        if (ob == std::string::npos) break;
+        const size_t oe = text.find('}', ob);
+        CHECK(oe != std::string::npos);
+        const std::string obj = text.substr(ob, oe - ob + 1u);
+        RtWireVector v;
+        v.name = rt_extract_json_str(obj, "name");
+        CHECK(!v.name.empty() && seen_names.insert(v.name).second);
+        v.engine = rt_extract_json_str(obj, "engine");
+        v.k = static_cast<uint32_t>(rt_extract_json_u64(obj, "k"));
+        v.r = static_cast<uint32_t>(rt_extract_json_u64(obj, "r"));
+        v.shard_bytes = static_cast<size_t>(rt_extract_json_u64(obj, "shard_bytes"));
+        v.seed = static_cast<uint32_t>(rt_extract_json_u64(obj, "seed"));
+        v.parity_sha256 = rt_extract_json_str(obj, "parity_sha256");
+        v.parity_head32_hex = rt_extract_json_str(obj, "parity_head32_hex");
+        v.parity_tail32_hex = rt_extract_json_str(obj, "parity_tail32_hex");
+        vecs.push_back(std::move(v));
+        pos = oe + 1u;
+    }
+    CHECK(vecs.size() == 11u);
+
+    const CheetahCpuIsa all_isas[] = {
+        CHEETAH_ISA_AUTO,      CHEETAH_ISA_SCALAR,    CHEETAH_ISA_SSSE3,
+        CHEETAH_ISA_AVX2,      CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX512,
+        CHEETAH_ISA_AVX512_GFNI, CHEETAH_ISA_NEON};
+    std::vector<CheetahCpuIsa> runnable_isas;
+    for (CheetahCpuIsa isa : all_isas) {
+        if (isa == CHEETAH_ISA_AUTO) {
+            runnable_isas.push_back(isa);
+        } else if (cheetah_internal::isa_is_available(isa)) {
+#if !defined(CHEETAH_HAS_AVX512_PORTABLE)
+            if (isa == CHEETAH_ISA_AVX512) continue;
+#endif
+            runnable_isas.push_back(isa);
+        }
+    }
+    CHECK(!runnable_isas.empty());
+
+    const uint32_t thread_grid[] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
+    for (const auto& v : vecs) {
+        const uint32_t N = v.k + v.r;
+        const size_t pitch = std::max<size_t>(64u, (v.shard_bytes + 63u) & ~size_t(63u));
+        AlignedBuffer storage =
+            allocate_aligned_buffer(static_cast<size_t>(N) * pitch, false, false);
+        CHECK(static_cast<bool>(storage));
+        std::vector<uint8_t*> ptrs(N);
+        for (uint32_t i = 0u; i < N; ++i) ptrs[i] = storage.ptr + static_cast<size_t>(i) * pitch;
+        for (uint32_t i = 0u; i < v.k; ++i) {
+            for (size_t b = 0u; b < v.shard_bytes; ++b) {
+                ptrs[i][b] = static_cast<uint8_t>((i * 37u + b * 13u + v.seed) & 0xFFu);
+            }
+        }
+        std::vector<const void*> data_ptrs(v.k);
+        std::vector<void*> par_ptrs(v.r);
+        std::vector<const void*> par_const_ptrs(v.r);
+        for (uint32_t i = 0u; i < v.k; ++i) data_ptrs[i] = ptrs[i];
+        for (uint32_t r = 0u; r < v.r; ++r) {
+            par_ptrs[r] = ptrs[v.k + r];
+            par_const_ptrs[r] = ptrs[v.k + r];
+        }
+
+        const uint32_t e = std::min<uint32_t>(std::min(v.k, v.r), (v.r >= 16u) ? 8u : v.r);
+        AlignedBuffer out_storage =
+            allocate_aligned_buffer(static_cast<size_t>(e) * pitch, false, false);
+        CHECK(static_cast<bool>(out_storage));
+        std::vector<uint8_t*> out_ptrs(e);
+        for (uint32_t i = 0u; i < e; ++i) out_ptrs[i] = out_storage.ptr + static_cast<size_t>(i) * pitch;
+
+        std::vector<uint32_t> erased_ids;
+        std::vector<uint8_t> seen(v.k, 0u);
+        for (uint32_t i = 0u; i < e; ++i) {
+            uint32_t pick = (i * std::max<uint32_t>(1u, v.k / e)) % v.k;
+            while (seen[pick]) pick = (pick + 1u) % v.k;
+            seen[pick] = 1u;
+            erased_ids.push_back(pick);
+        }
+
+        for (CheetahCpuIsa isa : runnable_isas) {
+            for (uint32_t req_t : thread_grid) {
+                CheetahOptions opts = cheetah_options_default();
+                opts.engine = rt_parse_engine(v.engine);
+                opts.cpu_isa = isa;
+                opts.num_threads = req_t;
+                CheetahPlan* plan = nullptr;
+                CHECK(cheetah_plan_create(v.k, v.r, v.shard_bytes, &opts, &plan) == CHEETAH_SUCCESS);
+                CHECK(plan != nullptr);
+
+                for (uint32_t r = 0u; r < v.r; ++r) std::memset(ptrs[v.k + r], 0xA5, v.shard_bytes);
+                const size_t ws_bytes = cheetah_plan_workspace_bytes(plan, v.shard_bytes);
+                const size_t ver_bytes = cheetah_plan_verify_workspace_bytes(plan, v.shard_bytes);
+                const size_t buf_bytes = std::max(ws_bytes, ver_bytes);
+                AlignedBuffer ws =
+                    (buf_bytes > 0u) ? allocate_aligned_buffer(buf_bytes, false, false) : AlignedBuffer{};
+                CHECK(cheetah_plan_encode(plan, v.shard_bytes, data_ptrs.data(), par_ptrs.data(),
+                                          ws.ptr, ws_bytes) == CHEETAH_SUCCESS);
+
+                RtSha256 sha;
+                for (uint32_t r = 0u; r < v.r; ++r) sha.update(ptrs[v.k + r], v.shard_bytes);
+                CHECK_KEEP_GOING(sha.hex_digest() == v.parity_sha256);
+                CHECK_KEEP_GOING(rt_bytes_to_hex(ptrs[v.k], 32u) == v.parity_head32_hex);
+                CHECK_KEEP_GOING(rt_bytes_to_hex(ptrs[v.k + v.r - 1u] + (v.shard_bytes - 32u), 32u) ==
+                                 v.parity_tail32_hex);
+
+                CHECK_KEEP_GOING(cheetah_plan_verify(plan, v.shard_bytes, data_ptrs.data(),
+                                                     par_const_ptrs.data(),
+                                                     ver_bytes > 0u ? ws.ptr : nullptr,
+                                                     ver_bytes) == CHEETAH_SUCCESS);
+
+                // Round-trip decode on 1T, 4T, 16T, 64T, 128T (and all threads for N <= 1024).
+                if (v.k <= 1024u || req_t == 1u || req_t == 8u || req_t == 64u || req_t == 128u) {
+                    std::vector<const void*> orig_in = data_ptrs;
+                    std::vector<void*> rec_out(v.k, nullptr);
+                    for (uint32_t i = 0u; i < e; ++i) {
+                        std::memset(out_ptrs[i], 0xDD, v.shard_bytes);
+                        orig_in[erased_ids[i]] = nullptr;
+                        rec_out[erased_ids[i]] = out_ptrs[i];
+                    }
+                    CHECK_KEEP_GOING(cheetah_plan_decode(plan, v.shard_bytes, orig_in.data(),
+                                                         par_const_ptrs.data(), rec_out.data(),
+                                                         ws.ptr, ws_bytes) == CHEETAH_SUCCESS);
+                    for (uint32_t i = 0u; i < e; ++i) {
+                        CHECK_KEEP_GOING(std::memcmp(out_ptrs[i], ptrs[erased_ids[i]], v.shard_bytes) == 0);
+                    }
+                }
+                cheetah_plan_destroy(plan);
+            }
+        }
+    }
+}
+
+// 10. C-2a: Zero Workspace Growth (`new_ws(S') <= legacy_ws(S')`) across ALL S'
+// in {64, 1408, 4096, 4608, 65536, 262144, 1048576} on BOTH SIMD & Portable Regime1
+// codecs across encode, decode, verify, and PreparedRepairPlan + live clamped execution.
+void test_wave1_c2a_zero_ws_growth_and_reusable_plan() {
+    using namespace cheetah_core;
+    const HardwareTopology topo = discover_topology();
+    const uint32_t hw_cpus = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_logical_cpus));
+    const uint32_t phys_cap = std::min<uint32_t>(
+        hw_cpus, static_cast<uint32_t>(std::max(1, topo.num_physical_cores)));
+    const uint32_t cores_per_ccd =
+        topo.ccds.empty()
+            ? static_cast<uint32_t>(std::max(1, topo.num_physical_cores))
+            : static_cast<uint32_t>(std::max<size_t>(1u, topo.ccds[0].physical_core_indices.size()));
+
+    const std::pair<uint32_t, uint32_t> shapes[] = {
+        {48u, 16u}, {64u, 16u}, {96u, 32u}, {128u, 32u}, {192u, 64u}, {200u, 50u}};
+    const size_t hint_sizes[] = {64u, 1408u, 4096u, 4608u, 65536u};
+    const size_t query_sizes[] = {64u, 1408u, 4096u, 4608u, 65536u, 262144u, 1048576u};
+
+    std::vector<CheetahCpuIsa> port_isas = {CHEETAH_ISA_SCALAR};
+    if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2)) port_isas.push_back(CHEETAH_ISA_AVX2);
+#if defined(CHEETAH_HAS_AVX512_PORTABLE)
+    if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512)) port_isas.push_back(CHEETAH_ISA_AVX512);
+#endif
+
+    // Also include synthetic high-thread legacy configurations (e.g. 64T legacy -> 8T new on 96+32 @ 4608B)
+    // so the off-hint floor-rounding hazard is exercised even under a 6-CPU affinity mask!
+    struct CaseCfg {
+        uint32_t K, R;
+        size_t hint_S;
+        uint32_t leg_t, new_t;
+        uint32_t leg_cb, new_cb;
+        ParallelStrategy leg_strat, new_strat;
+    };
+    std::vector<CaseCfg> cases;
+    for (const auto& [K, R] : shapes) {
+        const uint32_t N = K + R;
+        for (size_t hs : hint_sizes) {
+            const auto sel = dispatch::select_optimal_dispatch(N, K, hs, hw_cpus);
+            uint32_t lt = std::max<uint32_t>(1u, std::min<uint32_t>(sel.schedule.num_threads, hw_cpus));
+            ParallelStrategy ls = (lt <= 1u) ? ParallelStrategy::SingleThread : sel.schedule.parallel_strategy;
+            if (lt > 1u && ls == ParallelStrategy::SingleThread) ls = ParallelStrategy::ShardChunkParallel;
+            const auto lcpus = (lt > 1u) ? topo.select_cpus(static_cast<int>(lt), sel.pinning_policy) : std::vector<int>{};
+            if (lt > 1u) lt = std::max<uint32_t>(1u, static_cast<uint32_t>(lcpus.size()));
+            if (lt <= 1u) ls = ParallelStrategy::SingleThread;
+            const uint32_t lcb = dispatch::detail::clamp_chunk_64(sel.schedule.chunk_bytes, hs);
+
+            const size_t min_slice = (hs < 4096u) ? 192u : ((hs == 4096u) ? 512u : 4096u);
+            const size_t tot = static_cast<size_t>(N) * hs;
+            const uint32_t dom = (tot <= 2u * 1024u * 1024u) ? cores_per_ccd : phys_cap;
+            const uint32_t nt = static_cast<uint32_t>(std::max<size_t>(
+                1u, std::min<size_t>({hw_cpus, dom, std::max<size_t>(1u, hs / min_slice),
+                                      std::max<size_t>(1u, tot / 16384u)})));
+            const ParallelStrategy ns =
+                (nt <= 1u) ? ParallelStrategy::SingleThread : ParallelStrategy::ShardChunkParallel;
+            const uint32_t ncb = dispatch::detail::clamp_chunk_64(4096u, hs);
+            cases.push_back({K, R, hs, lt, nt, lcb, ncb, ls, ns});
+        }
+    }
+    // Explicit P0-01 adversarial off-hint hazards (64T legacy -> 8T new on 96+32; 1T 1024B -> 8T 4096B on 48+16).
+    cases.push_back({96u, 32u, 4096u, 64u, 8u, 1024u, 4096u,
+                     ParallelStrategy::ShardChunkParallel, ParallelStrategy::ShardChunkParallel});
+    cases.push_back({48u, 16u, 4096u, 1u, 8u, 1024u, 4096u,
+                     ParallelStrategy::SingleThread, ParallelStrategy::ShardChunkParallel});
+    cases.push_back({64u, 16u, 65536u, 64u, 16u, 4096u, 4096u,
+                     ParallelStrategy::Hybrid2DCCD, ParallelStrategy::ShardChunkParallel});
+
+    auto make_r1_sc = [](uint32_t N, uint32_t K, uint32_t nt, uint32_t cb, ParallelStrategy st) {
+        constexpr uint8_t kCantor8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+        ScheduleConfig sc{};
+        sc.family = CodecFamily::Regime1_LCH_GF256;
+        sc.N = N;
+        sc.K = K;
+        sc.M = N - K;
+        sc.symbol_bits = 8u;
+        sc.chunk_bytes = cb;
+        sc.num_threads = nt;
+        sc.parallel_strategy = st;
+        sc.use_planar_layout = true;
+        uint32_t dim = 1u;
+        while ((uint32_t{1} << dim) < N && dim < 8u) ++dim;
+        sc.num_stages = static_cast<uint8_t>(dim);
+        for (uint32_t s = 0u; s < dim; ++s) sc.stage_radices[s] = StageRadix::Radix8;
+        sc.basis.field_bits = 8u;
+        sc.basis.frobenius_degree = 1u;
+        sc.basis.dim = 8u;
+        sc.basis.gl8_conjugation = kGF256AffineIdentity;
+        sc.basis.is_standard_cantor = true;
+        sc.basis.f4_stage_pair_mask = 0x0Fu;
+        for (uint32_t j = 0u; j < 8u; ++j) sc.basis.basis_vectors[j] = kCantor8[j];
+        return sc;
+    };
+
+    auto check_pair = [&](IErasureCodec& leg_codec, IErasureCodec& new_codec, uint32_t K, uint32_t R) {
+        const uint32_t N = K + R;
+        std::vector<uint8_t> m1(N, 0u), m4(N, 0u), m16(N, 0u);
+        m1[0] = 1u;
+        for (uint32_t i = 0u; i < 4u; ++i) m4[i * 3u] = 1u;
+        for (uint32_t i = 0u; i < std::min<uint32_t>(16u, R); ++i) m16[i * 2u] = 1u;
+        PreparedRepairPlan leg_p1{}, new_p1{}, leg_p4{}, new_p4{}, leg_p16{}, new_p16{};
+        CHECK(leg_codec.prepare_repair_plan(m1.data(), DecodeMode::RecoverDataOnly, leg_p1) == CodecStatus::Ok);
+        CHECK(new_codec.prepare_repair_plan(m1.data(), DecodeMode::RecoverDataOnly, new_p1) == CodecStatus::Ok);
+        CHECK(leg_codec.prepare_repair_plan(m4.data(), DecodeMode::RecoverAllErased, leg_p4) == CodecStatus::Ok);
+        CHECK(new_codec.prepare_repair_plan(m4.data(), DecodeMode::RecoverAllErased, new_p4) == CodecStatus::Ok);
+        CHECK(leg_codec.prepare_repair_plan(m16.data(), DecodeMode::RecoverAllErased, leg_p16) == CodecStatus::Ok);
+        CHECK(new_codec.prepare_repair_plan(m16.data(), DecodeMode::RecoverAllErased, new_p16) == CodecStatus::Ok);
+        for (size_t S : query_sizes) {
+            CHECK_KEEP_GOING(new_codec.workspace_bytes(S) <= leg_codec.workspace_bytes(S));
+            CHECK_KEEP_GOING(new_codec.verify_workspace_bytes(S) <= leg_codec.verify_workspace_bytes(S));
+            CHECK_KEEP_GOING(new_codec.prepared_repair_workspace_bytes(new_p1, S) <=
+                             leg_codec.prepared_repair_workspace_bytes(leg_p1, S));
+            CHECK_KEEP_GOING(new_codec.prepared_repair_workspace_bytes(new_p4, S) <=
+                             leg_codec.prepared_repair_workspace_bytes(leg_p4, S));
+            CHECK_KEEP_GOING(new_codec.prepared_repair_workspace_bytes(new_p16, S) <=
+                             leg_codec.prepared_repair_workspace_bytes(leg_p16, S));
+        }
+    };
+
+    for (const auto& c : cases) {
+        const uint32_t N = c.K + c.R;
+        ScheduleConfig sc_leg = make_r1_sc(N, c.K, c.leg_t, c.leg_cb, c.leg_strat);
+        ScheduleConfig sc_new = make_r1_sc(N, c.K, c.new_t, c.new_cb, c.new_strat);
+        sc_new.has_legacy_schedule = true;
+        sc_new.legacy_num_threads = c.leg_t;
+        sc_new.legacy_chunk_bytes = c.leg_cb;
+        sc_new.legacy_strategy = c.leg_strat;
+
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+            auto leg_c = make_regime1_codec(sc_leg);
+            auto new_c = make_regime1_codec(sc_new);
+            check_pair(*leg_c, *new_c, c.K, c.R);
+        }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+            auto leg_c = make_regime1_codec_avx512(sc_leg);
+            auto new_c = make_regime1_codec_avx512(sc_new);
+            check_pair(*leg_c, *new_c, c.K, c.R);
+        }
+# endif
+#endif
+        for (CheetahCpuIsa pisa : port_isas) {
+            auto leg_c = portable::make_portable_codec(sc_leg, pisa);
+            auto new_c = portable::make_portable_codec(sc_new, pisa);
+            CHECK(leg_c != nullptr && new_c != nullptr);
+            check_pair(*leg_c, *new_c, c.K, c.R);
+        }
+    }
+
+    // Live clamped execution under exact `new_ws(S')` on `96+32` (S'=4608) and `48+16` (S'=4096, 4608)
+    // across both SIMD and Portable codecs with multi-threaded pool!
+    PinnedThreadPool pool(static_cast<int>(std::min<uint32_t>(hw_cpus, 8u)),
+                          PinningPolicy::PhysicalPackedByCcd, nullptr, false);
+    const std::tuple<uint32_t, uint32_t, size_t, uint32_t, uint32_t, ParallelStrategy> live_cases[] = {
+        {96u, 32u, 4608u, 64u, 1024u, ParallelStrategy::ShardChunkParallel},
+        {48u, 16u, 4096u, 1u, 1024u, ParallelStrategy::SingleThread},
+        {48u, 16u, 4608u, 1u, 1024u, ParallelStrategy::SingleThread},
+    };
+    for (const auto& [K, R, S, leg_t, leg_cb, leg_st] : live_cases) {
+        const uint32_t N = K + R;
+        ScheduleConfig sc_new = make_r1_sc(N, K, pool.num_threads(), 4096u, ParallelStrategy::ShardChunkParallel);
+        sc_new.has_legacy_schedule = true;
+        sc_new.legacy_num_threads = leg_t;
+        sc_new.legacy_chunk_bytes = leg_cb;
+        sc_new.legacy_strategy = leg_st;
+
+        std::vector<std::unique_ptr<IErasureCodec>> codecs;
+        codecs.push_back(portable::make_portable_codec(sc_new, CHEETAH_ISA_SCALAR));
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+            codecs.push_back(make_regime1_codec(sc_new));
+        }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+            codecs.push_back(make_regime1_codec_avx512(sc_new));
+        }
+# endif
+#endif
+        AlignedBuffer ref = allocate_aligned_buffer(static_cast<size_t>(N) * S, false, false);
+        AlignedBuffer work = allocate_aligned_buffer(static_cast<size_t>(N) * S, false, false);
+        CHECK(static_cast<bool>(ref) && static_cast<bool>(work));
+        std::vector<const uint8_t*> d_ptrs(K);
+        std::vector<uint8_t*> p_ptrs(R);
+        std::vector<const uint8_t*> pc_ptrs(R);
+        for (uint32_t i = 0u; i < K; ++i) {
+            uint8_t* p = ref.ptr + static_cast<size_t>(i) * S;
+            for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(i, b, 2026u);
+            d_ptrs[i] = p;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            p_ptrs[r] = ref.ptr + static_cast<size_t>(K + r) * S;
+            pc_ptrs[r] = p_ptrs[r];
+        }
+        for (size_t ci = 0u; ci < codecs.size(); ++ci) {
+            auto& codec = *codecs[ci];
+            const size_t req_ws = codec.workspace_bytes(S);
+            const size_t ver_ws = codec.verify_workspace_bytes(S);
+            CodecWorkspace ws;
+            ws.ensure(req_ws, false, false);
+            CHECK(ws.capacity_bytes() >= req_ws);
+            if (ci == 0u) {
+                CHECK(codec.encode(d_ptrs.data(), p_ptrs.data(), S, ws, &pool) == CodecStatus::Ok);
+            } else {
+                std::vector<uint8_t*> wp(R);
+                for (uint32_t r = 0u; r < R; ++r) wp[r] = work.ptr + static_cast<size_t>(K + r) * S;
+                CHECK(codec.encode(d_ptrs.data(), wp.data(), S, ws, &pool) == CodecStatus::Ok);
+                for (uint32_t r = 0u; r < R; ++r) {
+                    CHECK_KEEP_GOING(std::memcmp(wp[r], p_ptrs[r], S) == 0);
+                }
+            }
+            CodecWorkspace vws;
+            vws.ensure(ver_ws, false, false);
+            bool match = false;
+            CHECK(codec.verify_fused(reinterpret_cast<const void* const*>(d_ptrs.data()),
+                                     reinterpret_cast<const void* const*>(pc_ptrs.data()),
+                                     S, vws, match, &pool) == CodecStatus::Ok && match);
+            std::vector<uint8_t> mask(N, 0u);
+            for (uint32_t i = 0u; i < 6u; ++i) mask[i * 5u] = 1u;
+            mask[K + 1u] = 1u;
+            mask[K + R - 1u] = 1u;
+            std::memcpy(work.ptr, ref.ptr, static_cast<size_t>(N) * S);
+            std::vector<uint8_t*> sh(N);
+            for (uint32_t i = 0u; i < N; ++i) {
+                sh[i] = work.ptr + static_cast<size_t>(i) * S;
+                if (mask[i]) std::memset(sh[i], 0xEE, S);
+            }
+            CHECK(codec.decode(sh.data(), mask.data(), S, ws, &pool, DecodeMode::RecoverAllErased) ==
+                  CodecStatus::Ok);
+            CHECK_KEEP_GOING(std::memcmp(work.ptr, ref.ptr, static_cast<size_t>(N) * S) == 0);
+
+            // Live clamped PreparedRepairPlan execution under exact clamped prepared_repair_workspace_bytes!
+            PreparedRepairPlan rplan{};
+            CHECK(codec.prepare_repair_plan(mask.data(), DecodeMode::RecoverAllErased, rplan) ==
+                  CodecStatus::Ok);
+            const size_t prep_ws_req = codec.prepared_repair_workspace_bytes(rplan, S);
+            CodecWorkspace pws;
+            pws.ensure(prep_ws_req, false, false);
+            std::memcpy(work.ptr, ref.ptr, static_cast<size_t>(N) * S);
+            for (uint32_t i = 0u; i < N; ++i) {
+                if (mask[i]) std::memset(sh[i], 0xDD, S);
+            }
+            CHECK(codec.execute_repair_plan(rplan, sh.data(), S, pws, &pool) == CodecStatus::Ok);
+            CHECK_KEEP_GOING(std::memcmp(work.ptr, ref.ptr, static_cast<size_t>(N) * S) == 0);
+        }
+    }
+
+    // [A-R1-P1-1] Public `cheetah_plan_create` AUTO-plan +0 B workspace regression covering
+    // BOTH Direct (GF256 10+4, 16+4 & GF65536 300+4 across Scalar/SSSE3/AVX2/AVX512/GFNI)
+    // AND Regime1 (48+16, 64+16, 96+32, 192+64, 200+50 across Portable & GFNI).
+    {
+        std::vector<CheetahCpuIsa> all_isas = port_isas;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+            all_isas.push_back(CHEETAH_ISA_AVX2_GFNI);
+        }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+            all_isas.push_back(CHEETAH_ISA_AVX512_GFNI);
+        }
+# endif
+#endif
+        auto expected_plan_ws = [](uint32_t K, uint32_t R, size_t raw_codec_ws) -> size_t {
+            const size_t N = static_cast<size_t>(K) + static_cast<size_t>(R);
+            CheckedWorkspaceLayout dec_lay;
+            (void)dec_lay.alloc_array<uint8_t*>(N);
+            (void)dec_lay.alloc_array<uint8_t>(N);
+            CheckedWorkspaceLayout enc_lay;
+            (void)enc_lay.alloc_array<const uint8_t*>(K);
+            (void)enc_lay.alloc_array<uint8_t*>(R);
+            const size_t prefix = std::max(dec_lay.offset, enc_lay.offset);
+            return prefix + ((raw_codec_ws + 63u) & ~size_t{63u});
+        };
+        const std::pair<uint32_t, uint32_t> direct_shapes[] = {{10u, 4u}, {16u, 4u}, {300u, 4u}};
+        const size_t direct_hints[] = {4096u, 65536u, 262144u};
+        for (const auto& [K, R] : direct_shapes) {
+            const uint32_t N = K + R;
+            for (size_t hs : direct_hints) {
+                // Exact legacy HEAD Direct thread count formula (K * hs / 131072, < 2 MiB -> cores_per_ccd).
+                const size_t leg_data = static_cast<size_t>(K) * hs;
+                size_t leg_u = std::max<size_t>(size_t{1u}, leg_data / (size_t{128u} * 1024u));
+                if (leg_data < (size_t{2u} * 1024u * 1024u) && cores_per_ccd > 0u && leg_u > cores_per_ccd) {
+                    leg_u = cores_per_ccd;
+                }
+                uint32_t lt = static_cast<uint32_t>(std::min<size_t>(phys_cap, leg_u));
+                const PinningPolicy lpin =
+                    (lt <= 1u || leg_data < (size_t{2u} * 1024u * 1024u))
+                        ? PinningPolicy::PhysicalPackedByCcd
+                        : PinningPolicy::PhysicalSpreadAcrossCcds;
+                if (lt > 1u) {
+                    const auto lcpus = topo.select_cpus(static_cast<int>(lt), lpin);
+                    lt = std::max<uint32_t>(1u, static_cast<uint32_t>(lcpus.size()));
+                }
+                ScheduleConfig sc_leg{};
+                sc_leg.family = CodecFamily::Regime0_AffineGFNI;
+                sc_leg.N = N;
+                sc_leg.K = K;
+                sc_leg.M = R;
+                sc_leg.symbol_bits = (N <= 256u) ? uint8_t{8} : uint8_t{16};
+                sc_leg.basis.tower_alpha = kDefaultTowerAlpha;
+                sc_leg.chunk_bytes = dispatch::detail::clamp_chunk_64(4096u, hs);
+                sc_leg.num_threads = lt;
+                sc_leg.parallel_strategy =
+                    (lt <= 1u) ? ParallelStrategy::SingleThread : ParallelStrategy::ShardChunkParallel;
+                sc_leg.use_planar_layout = true;
+
+                for (CheetahCpuIsa isa : all_isas) {
+                    const bool is_port = (isa != CHEETAH_ISA_AVX2_GFNI && isa != CHEETAH_ISA_AVX512_GFNI);
+                    CheetahOptions opts = cheetah_options_default();
+                    opts.engine = CHEETAH_ENGINE_DIRECT;
+                    opts.cpu_isa = isa;
+                    opts.num_threads = 0u;
+                    CheetahPlan* plan = nullptr;
+                    CHECK(cheetah_plan_create(K, R, hs, &opts, &plan) == CHEETAH_SUCCESS && plan != nullptr);
+                    if (is_port) {
+                        auto leg_c = portable::make_portable_codec(sc_leg, isa);
+                        CHECK(leg_c != nullptr);
+                        for (size_t S : query_sizes) {
+                            CHECK_KEEP_GOING(cheetah_plan_workspace_bytes(plan, S) <=
+                                             expected_plan_ws(K, R, leg_c->workspace_bytes(S)));
+                            size_t leg_ver = 0u;
+                            CHECK(shard_ec::layout_verify_workspace(leg_c.get(), K, R, S, leg_ver));
+                            CHECK_KEEP_GOING(cheetah_plan_verify_workspace_bytes(plan, S) <= leg_ver);
+                        }
+                    }
+                    // Live public encode + 4-erasure decode under exact plan workspace at hint size hs!
+                    if (hs == 65536u && (K == 10u || K == 300u)) {
+                        const size_t ws_req = cheetah_plan_workspace_bytes(plan, hs);
+                        AlignedBuffer ws_buf = allocate_aligned_buffer(std::max<size_t>(64u, ws_req), false, false);
+                        AlignedBuffer orig = allocate_aligned_buffer(static_cast<size_t>(N) * hs, false, false);
+                        AlignedBuffer rec = allocate_aligned_buffer(static_cast<size_t>(R) * hs, false, false);
+                        std::vector<const void*> d_in(K);
+                        std::vector<void*> p_out(R);
+                        for (uint32_t i = 0u; i < K; ++i) {
+                            uint8_t* p = orig.ptr + static_cast<size_t>(i) * hs;
+                            for (size_t b = 0u; b < hs; ++b) p[b] = pattern_byte(i, b, 5150u);
+                            d_in[i] = p;
+                        }
+                        for (uint32_t r = 0u; r < R; ++r) p_out[r] = orig.ptr + static_cast<size_t>(K + r) * hs;
+                        CHECK(cheetah_plan_encode(plan, hs, d_in.data(), p_out.data(), ws_buf.ptr, ws_req) ==
+                              CHEETAH_SUCCESS);
+                        std::vector<const void*> dec_d(K), dec_p(R);
+                        std::vector<void*> out_d(K, nullptr);
+                        for (uint32_t i = 0u; i < K; ++i) dec_d[i] = d_in[i];
+                        for (uint32_t r = 0u; r < R; ++r) dec_p[r] = p_out[r];
+                        for (uint32_t e = 0u; e < R; ++e) {
+                            dec_d[e * 2u] = nullptr;
+                            out_d[e * 2u] = rec.ptr + static_cast<size_t>(e) * hs;
+                            std::memset(out_d[e * 2u], 0xEE, hs);
+                        }
+                        CHECK(cheetah_plan_decode(plan, hs, dec_d.data(), dec_p.data(), out_d.data(),
+                                                  ws_buf.ptr, ws_req) == CHEETAH_SUCCESS);
+                        for (uint32_t e = 0u; e < R; ++e) {
+                            CHECK_KEEP_GOING(std::memcmp(out_d[e * 2u], d_in[e * 2u], hs) == 0);
+                        }
+                    }
+                    cheetah_plan_destroy(plan);
+                }
+            }
+        }
+
+        // Public `cheetah_plan_create` AUTO-plan +0 B workspace regression for Regime1
+        // (matching `src/cheetah.cpp::select_native_dispatch` over native families only).
+        auto select_native_for_test = [](uint32_t N, uint32_t K, size_t shard_bytes,
+                                         uint32_t max_threads) -> dispatch::DispatchSelection {
+            const uint32_t tcap = (max_threads == 0u) ? 1u : max_threads;
+            auto is_native = [](CodecFamily fam) noexcept {
+                return fam == CodecFamily::Regime0_AffineGFNI ||
+                       fam == CodecFamily::Regime1_LCH_GF256 ||
+                       fam == CodecFamily::Regime2B_TowerLCH;
+            };
+            auto fin = [&](dispatch::DispatchSelection& sel) noexcept {
+                if (sel.schedule.num_threads > tcap) {
+                    sel.schedule.num_threads = tcap;
+                    sel.schedule.use_smt = (tcap > 64u);
+                    if (tcap <= 64u &&
+                        (sel.pinning_policy == PinningPolicy::SmtPackedByCcd ||
+                         sel.pinning_policy == PinningPolicy::SmtSpreadAcrossCcds)) {
+                        sel.pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds;
+                    }
+                }
+                if (sel.schedule.num_threads <= 1u) {
+                    sel.schedule.num_threads = 1u;
+                    sel.schedule.parallel_strategy = ParallelStrategy::SingleThread;
+                    sel.schedule.use_smt = false;
+                    sel.pinning_policy = PinningPolicy::PhysicalPackedByCcd;
+                }
+            };
+            const dispatch::OptimalDispatchEntry* exact = nullptr;
+            for (const auto& e : dispatch::kOptimalDispatchTable) {
+                if (!is_native(e.family)) continue;
+                if (e.N != N || e.K != K || static_cast<size_t>(e.shard_bytes) != shard_bytes) continue;
+                if (tcap <= 1u) {
+                    if (e.schedule.num_threads > 1u) continue;
+                } else if (!e.is_overall_best) {
+                    continue;
+                }
+                if (!exact || e.combined_score > exact->combined_score) exact = &e;
+            }
+            if (exact) {
+                dispatch::DispatchSelection sel{
+                    exact->schedule, exact->pinning_policy, exact->variant_tag, exact->basis_rank, true};
+                fin(sel);
+                return sel;
+            }
+            const uint32_t M = N - K;
+            const double log_n = dispatch::detail::approx_log2(static_cast<double>(N));
+            const double log_m = dispatch::detail::approx_log2(static_cast<double>(M) + 1.0);
+            const double rate = static_cast<double>(K) / static_cast<double>(N);
+            const double log_s = dispatch::detail::approx_log2(
+                static_cast<double>(shard_bytes > 0u ? shard_bytes : 64u));
+            const dispatch::OptimalDispatchEntry* best = nullptr;
+            double best_dist = 1e30;
+            for (int pass = 0; pass < 2 && !best; ++pass) {
+                for (const auto& e : dispatch::kOptimalDispatchTable) {
+                    if (!is_native(e.family)) continue;
+                    if (tcap <= 1u) {
+                        if (e.schedule.num_threads > 1u) continue;
+                    } else if (pass == 0 && !e.is_overall_best) {
+                        continue;
+                    }
+                    if (!dispatch::detail::is_entry_domain_valid(e, N, K)) continue;
+                    const double dist =
+                        2.0 * dispatch::detail::abs_d(log_n - dispatch::detail::approx_log2(static_cast<double>(e.N))) +
+                        1.5 * dispatch::detail::abs_d(log_m - dispatch::detail::approx_log2(static_cast<double>(e.M) + 1.0)) +
+                        4.0 * dispatch::detail::abs_d(rate - static_cast<double>(e.K) / static_cast<double>(e.N)) +
+                        0.5 * dispatch::detail::abs_d(log_s - dispatch::detail::approx_log2(static_cast<double>(e.shard_bytes)));
+                    if (!best || dist < best_dist - 1e-9 ||
+                        (dispatch::detail::abs_d(dist - best_dist) <= 1e-9 &&
+                         e.combined_score > best->combined_score)) {
+                        best = &e;
+                        best_dist = dist;
+                    }
+                }
+            }
+            if (!best) return dispatch::detail::analytic_fallback(N, K, shard_bytes, tcap);
+            dispatch::DispatchSelection sel{
+                best->schedule, best->pinning_policy, best->variant_tag, best->basis_rank, false};
+            sel.schedule.N = N;
+            sel.schedule.K = K;
+            sel.schedule.M = M;
+            sel.schedule.chunk_bytes = dispatch::detail::clamp_chunk_64(sel.schedule.chunk_bytes, shard_bytes);
+            fin(sel);
+            return sel;
+        };
+
+        for (const auto& [K, R] : shapes) {
+            const uint32_t N = K + R;
+            for (size_t hs : hint_sizes) {
+                const auto sel = select_native_for_test(N, K, hs, hw_cpus);
+                uint32_t lt = std::max<uint32_t>(1u, std::min<uint32_t>(sel.schedule.num_threads, hw_cpus));
+                ParallelStrategy ls = (lt <= 1u) ? ParallelStrategy::SingleThread : sel.schedule.parallel_strategy;
+                if (lt > 1u && ls == ParallelStrategy::SingleThread) ls = ParallelStrategy::ShardChunkParallel;
+                if (lt > 1u) {
+                    const auto lcpus = topo.select_cpus(static_cast<int>(lt), sel.pinning_policy);
+                    lt = std::max<uint32_t>(1u, static_cast<uint32_t>(lcpus.size()));
+                }
+                if (lt <= 1u) ls = ParallelStrategy::SingleThread;
+                const uint32_t lcb = dispatch::detail::clamp_chunk_64(sel.schedule.chunk_bytes, hs);
+                ScheduleConfig sc_leg = make_r1_sc(N, K, lt, lcb, ls);
+                sc_leg.use_smt = (lt > static_cast<uint32_t>(topo.num_physical_cores));
+
+                for (CheetahCpuIsa isa : all_isas) {
+                    CheetahOptions opts = cheetah_options_default();
+                    opts.engine = CHEETAH_ENGINE_GF256_LCH;
+                    opts.cpu_isa = isa;
+                    opts.num_threads = 0u;
+                    CheetahPlan* plan = nullptr;
+                    CHECK(cheetah_plan_create(K, R, hs, &opts, &plan) == CHEETAH_SUCCESS && plan != nullptr);
+                    std::unique_ptr<IErasureCodec> leg_c;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+                    if (isa == CHEETAH_ISA_AVX2_GFNI) {
+                        leg_c = make_regime1_codec(sc_leg);
+                    }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                    else if (isa == CHEETAH_ISA_AVX512_GFNI) {
+                        leg_c = make_regime1_codec_avx512(sc_leg);
+                    }
+# endif
+#endif
+                    if (!leg_c) {
+                        leg_c = portable::make_portable_codec(sc_leg, isa);
+                    }
+                    CHECK(leg_c != nullptr);
+                    for (size_t S : query_sizes) {
+                        CHECK_KEEP_GOING(cheetah_plan_workspace_bytes(plan, S) <=
+                                         expected_plan_ws(K, R, leg_c->workspace_bytes(S)));
+                        size_t leg_ver = 0u;
+                        CHECK(shard_ec::layout_verify_workspace(leg_c.get(), K, R, S, leg_ver));
+                        CHECK_KEEP_GOING(cheetah_plan_verify_workspace_bytes(plan, S) <= leg_ver);
+                    }
+                    cheetah_plan_destroy(plan);
+                }
+            }
+        }
+    }
+}
+
+// 11. C-1: Direct Cold Partial < 4 KiB Tails (65600, 69568) & 11th-Arg nt_store Alignment/Tail Checks.
+void test_wave1_c1_direct_tails_and_nt_store() {
+    using namespace cheetah_core;
+    const size_t sizes[] = {64u, 1408u, 4096u, 65600u, 69568u, 262144u, 262208u};
+    const std::pair<uint32_t, uint32_t> shapes[] = {{10u, 4u}, {16u, 4u}};
+    const uint32_t threads[] = {1u, 4u, 16u, 64u};
+
+    for (const auto& [K, R] : shapes) {
+        const uint32_t N = K + R;
+        for (size_t S : sizes) {
+            AlignedBuffer ref = allocate_aligned_buffer(static_cast<size_t>(N) * S, false, false);
+            CHECK(static_cast<bool>(ref));
+            std::vector<const void*> d_ptrs(K);
+            std::vector<void*> p_ptrs(R);
+            std::vector<const void*> pc_ptrs(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = ref.ptr + static_cast<size_t>(i) * S;
+                for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(i, b, 3031u + static_cast<uint32_t>(S));
+                d_ptrs[i] = p;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                p_ptrs[r] = ref.ptr + static_cast<size_t>(K + r) * S;
+                pc_ptrs[r] = p_ptrs[r];
+            }
+            // Scalar truth
+            {
+                CheetahOptions sopts = cheetah_options_default();
+                sopts.engine = CHEETAH_ENGINE_DIRECT;
+                sopts.cpu_isa = CHEETAH_ISA_SCALAR;
+                sopts.num_threads = 1u;
+                CheetahPlan* splan = nullptr;
+                CHECK(cheetah_plan_create(K, R, S, &sopts, &splan) == CHEETAH_SUCCESS);
+                const size_t sws = cheetah_plan_workspace_bytes(splan, S);
+                AlignedBuffer ws = (sws > 0u) ? allocate_aligned_buffer(sws, false, false) : AlignedBuffer{};
+                CHECK(cheetah_plan_encode(splan, S, d_ptrs.data(), p_ptrs.data(), ws.ptr, sws) ==
+                      CHEETAH_SUCCESS);
+                cheetah_plan_destroy(splan);
+            }
+
+            AlignedBuffer par_out = allocate_aligned_buffer(static_cast<size_t>(R) * S, false, false);
+            AlignedBuffer dec_out = allocate_aligned_buffer(static_cast<size_t>(N) * S, false, false);
+            CHECK(static_cast<bool>(par_out) && static_cast<bool>(dec_out));
+
+            for (uint32_t t : threads) {
+                if (S >= 262144u && t == 4u) continue;  // Keep test brisk; still tests 1T, 16T, 64T.
+                CheetahOptions opts = cheetah_options_default();
+                opts.engine = CHEETAH_ENGINE_DIRECT;
+                opts.cpu_isa = CHEETAH_ISA_AUTO;
+                opts.num_threads = t;
+                CheetahPlan* plan = nullptr;
+                CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+                const size_t wsb = cheetah_plan_workspace_bytes(plan, S);
+                AlignedBuffer ws = (wsb > 0u) ? allocate_aligned_buffer(wsb, false, false) : AlignedBuffer{};
+
+                std::vector<void*> po(R);
+                for (uint32_t r = 0u; r < R; ++r) {
+                    po[r] = par_out.ptr + static_cast<size_t>(r) * S;
+                    std::memset(po[r], 0xAA, S);
+                }
+                CHECK(cheetah_plan_encode(plan, S, d_ptrs.data(), po.data(), ws.ptr, wsb) ==
+                      CHEETAH_SUCCESS);
+                CHECK_KEEP_GOING(std::memcmp(par_out.ptr, ref.ptr + static_cast<size_t>(K) * S,
+                                             static_cast<size_t>(R) * S) == 0);
+
+                // Decode ed=3 + ep=1 (RecoverAllErased — tests 1-pass merged M_dec + parity row)
+                std::vector<const void*> oi = d_ptrs;
+                std::vector<const void*> ri = pc_ptrs;
+                std::vector<void*> od(K, nullptr);
+                std::vector<void*> op(R, nullptr);
+                const uint32_t ed_ids[3] = {0u, K / 2u, K - 1u};
+                for (uint32_t j : ed_ids) {
+                    oi[j] = nullptr;
+                    od[j] = dec_out.ptr + static_cast<size_t>(j) * S;
+                    std::memset(od[j], 0x55, S);
+                }
+                ri[1u] = nullptr;
+                op[1u] = dec_out.ptr + static_cast<size_t>(K + 1u) * S;
+                std::memset(op[1u], 0x55, S);
+                CHECK(cheetah_plan_decode_ex(plan, S, oi.data(), ri.data(), od.data(), op.data(),
+                                             CHEETAH_DECODE_ALL, ws.ptr, wsb) == CHEETAH_SUCCESS);
+                for (uint32_t j : ed_ids) {
+                    CHECK_KEEP_GOING(std::memcmp(od[j], ref.ptr + static_cast<size_t>(j) * S, S) == 0);
+                }
+                CHECK_KEEP_GOING(std::memcmp(op[1u], ref.ptr + static_cast<size_t>(K + 1u) * S, S) == 0);
+
+                // Decode ed=4 data-only (RecoverDataOnly — tests 1-pass merged M_dec 38S->14S)
+                oi = d_ptrs;
+                ri = pc_ptrs;
+                std::fill(od.begin(), od.end(), nullptr);
+                const uint32_t ed4[4] = {0u, 2u, K - 3u, K - 1u};
+                for (uint32_t j : ed4) {
+                    oi[j] = nullptr;
+                    od[j] = dec_out.ptr + static_cast<size_t>(j) * S;
+                    std::memset(od[j], 0x77, S);
+                }
+                CHECK(cheetah_plan_decode(plan, S, oi.data(), ri.data(), od.data(), ws.ptr, wsb) ==
+                      CHEETAH_SUCCESS);
+                for (uint32_t j : ed4) {
+                    CHECK_KEEP_GOING(std::memcmp(od[j], ref.ptr + static_cast<size_t>(j) * S, S) == 0);
+                }
+                cheetah_plan_destroy(plan);
+            }
+        }
+    }
+
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    // Direct 11th-arg nt_store kernel contract test: aligned/unaligned dst, <64B tail, 32-src vs 40-src.
+    auto check_nt_kernel = [&](auto dispatch_fn) {
+        for (uint32_t nsrc : {12u, 32u, 40u}) {
+            const uint32_t ndst = 4u;
+            const size_t alloc_len = 4096u;
+            AlignedBuffer src_buf = allocate_aligned_buffer(static_cast<size_t>(nsrc) * alloc_len, false, false);
+            AlignedBuffer dst_ref = allocate_aligned_buffer(static_cast<size_t>(ndst) * alloc_len, false, false);
+            AlignedBuffer dst_nt  = allocate_aligned_buffer(static_cast<size_t>(ndst) * alloc_len, false, false);
+            std::vector<const uint8_t*> sp(nsrc);
+            for (uint32_t j = 0u; j < nsrc; ++j) {
+                uint8_t* p = src_buf.ptr + static_cast<size_t>(j) * alloc_len;
+                for (size_t b = 0u; b < alloc_len; ++b) p[b] = pattern_byte(j, b, 777u);
+                sp[j] = p;
+            }
+            std::vector<uint8_t> mat(static_cast<size_t>(ndst) * nsrc);
+            for (uint32_t r = 0u; r < ndst; ++r) {
+                for (uint32_t j = 0u; j < nsrc; ++j) {
+                    mat[static_cast<size_t>(r) * nsrc + j] =
+                        (r == 0u) ? uint8_t{1u} : static_cast<uint8_t>(((r * 37u + j * 13u + 5u) & 0xFEu) | 1u);
+                }
+            }
+            // Test aligned offset=0 len=256+32 (<64B tail!), unaligned offset=16 len=192+32, aligned len=4096.
+            const std::pair<size_t, size_t> ranges[] = {{0u, 288u}, {16u, 224u}, {0u, 4096u}};
+            for (const auto& [off, len] : ranges) {
+                std::memset(dst_ref.ptr, 0xCC, static_cast<size_t>(ndst) * alloc_len);
+                std::memset(dst_nt.ptr, 0xCC, static_cast<size_t>(ndst) * alloc_len);
+                std::vector<uint8_t*> dp_ref(ndst), dp_nt(ndst);
+                for (uint32_t r = 0u; r < ndst; ++r) {
+                    dp_ref[r] = dst_ref.ptr + static_cast<size_t>(r) * alloc_len;
+                    dp_nt[r]  = dst_nt.ptr + static_cast<size_t>(r) * alloc_len;
+                }
+                dispatch_fn(dp_ref.data(), ndst, sp.data(), nsrc, mat.data(), off, len, 4096u, true, false, false);
+                dispatch_fn(dp_nt.data(), ndst, sp.data(), nsrc, mat.data(), off, len, 4096u, true, false, true);
+                CHECK_KEEP_GOING(std::memcmp(dst_ref.ptr, dst_nt.ptr,
+                                             static_cast<size_t>(ndst) * alloc_len) == 0);
+            }
+        }
+    };
+    if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+        check_nt_kernel(r0_gfni::gf256_matmul_dispatch_range);
+    }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+        check_nt_kernel(r0_avx512_gfni::gf256_matmul_dispatch_range);
+    }
+# endif
+#endif
+}
+
+// 12. C-2b: Wire-Exact 16-Point Aligned-Block Spillover Witness Suite
+// (193/200/206+50 unit basis + 100 msgs + all admissible transform shapes + masked/null + gl8/gamma).
+void test_wave1_c2b_aligned_spillover_witnesses() {
+    using namespace cheetah_core;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    const bool has_avx2_gfni = cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI);
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    const bool has_avx512_gfni = cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI);
+# else
+    const bool has_avx512_gfni = false;
+# endif
+    if (!has_avx2_gfni && !has_avx512_gfni) return;
+
+    const HardwareTopology topo = discover_topology();
+    const uint32_t hw = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_logical_cpus));
+    PinnedThreadPool pool4(static_cast<int>(std::min<uint32_t>(hw, 4u)),
+                           PinningPolicy::PhysicalPackedByCcd, nullptr, false);
+    PinnedThreadPool pool8(static_cast<int>(std::min<uint32_t>(hw, 8u)),
+                           PinningPolicy::PhysicalPackedByCcd, nullptr, false);
+
+    auto build_r1_codecs = [&](const ScheduleConfig& sc) {
+        std::vector<std::unique_ptr<IErasureCodec>> out;
+        if (has_avx2_gfni) out.push_back(make_regime1_codec(sc));
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (has_avx512_gfni) out.push_back(make_regime1_codec_avx512(sc));
+# endif
+        return out;
+    };
+
+    // (A) 193+50, 200+50, 206+50: Full unit-basis across ALL K data shards vs SCALAR!
+    for (uint32_t K : {193u, 200u, 206u}) {
+        const uint32_t M = 50u;
+        const uint32_t N = K + M;
+        const size_t S = 64u;
+        ScheduleConfig sc = make_default_regime1_config(N, K);
+        auto ref_codec = portable::make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+        auto simd_codecs = build_r1_codecs(sc);
+        AlignedBuffer data = allocate_aligned_buffer(static_cast<size_t>(K) * S, false, false);
+        AlignedBuffer par_ref = allocate_aligned_buffer(static_cast<size_t>(M) * S, false, false);
+        AlignedBuffer par_got = allocate_aligned_buffer(static_cast<size_t>(M) * S, false, false);
+        std::memset(data.ptr, 0, static_cast<size_t>(K) * S);
+        std::vector<const uint8_t*> dp(K);
+        std::vector<uint8_t*> pr(M), pg(M);
+        for (uint32_t j = 0u; j < K; ++j) dp[j] = data.ptr + static_cast<size_t>(j) * S;
+        for (uint32_t r = 0u; r < M; ++r) {
+            pr[r] = par_ref.ptr + static_cast<size_t>(r) * S;
+            pg[r] = par_got.ptr + static_cast<size_t>(r) * S;
+        }
+        CodecWorkspace ws_ref = make_workspace(*ref_codec, S, false, false);
+        for (uint32_t j = 0u; j < K; ++j) {
+            uint8_t* slot = data.ptr + static_cast<size_t>(j) * S;
+            for (size_t b = 0u; b < S; ++b) slot[b] = static_cast<uint8_t>(((j + b) & 0xFFu) | 1u);
+            CHECK(ref_codec->encode(dp.data(), pr.data(), S, ws_ref, nullptr) == CodecStatus::Ok);
+            for (auto& c : simd_codecs) {
+                CodecWorkspace ws = make_workspace(*c, S, false, false);
+                CHECK(c->encode(dp.data(), pg.data(), S, ws, nullptr) == CodecStatus::Ok);
+                CHECK_KEEP_GOING(std::memcmp(par_got.ptr, par_ref.ptr, static_cast<size_t>(M) * S) == 0);
+            }
+            std::memset(slot, 0, S);
+        }
+    }
+
+    // (B) 100 random messages across 193+50, 200+50, 206+50 (1T == 4T == 8T, verify, decode,
+    //     encode_slice_zero_null with null bulk & spillover shards, and masked parity regen!).
+    {
+        const uint32_t ks[3] = {193u, 200u, 206u};
+        const size_t ss[5] = {64u, 128u, 1408u, 4096u, 4608u};
+        for (uint32_t msg = 0u; msg < 100u; ++msg) {
+            const uint32_t K = ks[msg % 3u];
+            const uint32_t M = 50u;
+            const uint32_t N = K + M;
+            const size_t S = ss[msg % 5u];
+            ScheduleConfig sc = make_default_regime1_config(
+                N, K, StageRadix::Radix8,
+                (msg % 3u == 0u) ? ParallelStrategy::ButterflyParallel : ParallelStrategy::ShardChunkParallel,
+                pool8.num_threads(), 4096u);
+            auto ref_codec = portable::make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+            auto simd_codecs = build_r1_codecs(sc);
+
+            AlignedBuffer orig = allocate_aligned_buffer(static_cast<size_t>(N) * S, false, false);
+            AlignedBuffer par_g = allocate_aligned_buffer(static_cast<size_t>(M) * S, false, false);
+            std::vector<const uint8_t*> dp(K);
+            std::vector<uint8_t*> pr(M), pg(M);
+            std::vector<const uint8_t*> prc(M);
+            for (uint32_t j = 0u; j < K; ++j) {
+                uint8_t* p = orig.ptr + static_cast<size_t>(j) * S;
+                for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(j, b, 8000u + msg);
+                dp[j] = p;
+            }
+            for (uint32_t r = 0u; r < M; ++r) {
+                pr[r] = orig.ptr + static_cast<size_t>(K + r) * S;
+                prc[r] = pr[r];
+                pg[r] = par_g.ptr + static_cast<size_t>(r) * S;
+            }
+            CodecWorkspace ws_ref = make_workspace(*ref_codec, S, false, false);
+            CHECK(ref_codec->encode(dp.data(), pr.data(), S, ws_ref, nullptr) == CodecStatus::Ok);
+
+            for (auto& c : simd_codecs) {
+                CodecWorkspace ws = make_workspace(*c, S, false, false);
+                PinnedThreadPool* cur_pool = (msg % 3u == 0u) ? &pool8 : ((msg % 3u == 1u) ? &pool4 : nullptr);
+                std::memset(par_g.ptr, 0xCC, static_cast<size_t>(M) * S);
+                CHECK(c->encode(dp.data(), pg.data(), S, ws, cur_pool) == CodecStatus::Ok);
+                CHECK_KEEP_GOING(std::memcmp(par_g.ptr, orig.ptr + static_cast<size_t>(K) * S,
+                                             static_cast<size_t>(M) * S) == 0);
+                // Verify clean + 1-bit corrupted parity rejection (both [0..h) and [h..M)!)
+                bool match = false;
+                CHECK(c->verify_fused(reinterpret_cast<const void* const*>(dp.data()),
+                                      reinterpret_cast<const void* const*>(prc.data()),
+                                      S, ws, match, cur_pool) == CodecStatus::Ok && match);
+                if (msg < 12u) {
+                    const uint32_t bad_r = (msg % 2u == 0u) ? 49u : 17u;
+                    par_g.ptr[static_cast<size_t>(bad_r) * S + (msg * 7u) % S] ^= 0x01u;
+                    std::vector<const void*> bad_pc(M);
+                    for (uint32_t r = 0u; r < M; ++r) bad_pc[r] = pg[r];
+                    CHECK(c->verify_fused(reinterpret_cast<const void* const*>(dp.data()),
+                                          bad_pc.data(), S, ws, match, cur_pool) == CodecStatus::Ok && !match);
+
+                    // Masked parity regen via decode (parity-only erasures in [0..h), [h..M), and mixed!)
+                    AlignedBuffer dec_buf = allocate_aligned_buffer(static_cast<size_t>(N) * S, false, false);
+                    std::memcpy(dec_buf.ptr, orig.ptr, static_cast<size_t>(N) * S);
+                    std::vector<uint8_t*> sh(N);
+                    std::vector<uint8_t> mask(N, 0u);
+                    const bool parity_only_regen = (msg % 3u != 2u);
+                    if (msg % 3u == 0u) { mask[K + 0u] = 1u; mask[K + 17u] = 1u; mask[K + 47u] = 1u; }
+                    else if (msg % 3u == 1u) { mask[K + 48u] = 1u; mask[K + 49u] = 1u; }
+                    else { mask[0u] = 1u; mask[K - 1u] = 1u; mask[K + 3u] = 1u; mask[K + 48u] = 1u; mask[K + 49u] = 1u; }
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        sh[i] = dec_buf.ptr + static_cast<size_t>(i) * S;
+                        if (mask[i]) {
+                            std::memset(sh[i], 0xEE, S);
+                        } else if (parity_only_regen && i >= K) {
+                            // Sentinel-fill unrequested surviving parity rows to prove masked regen never touches them!
+                            std::memset(sh[i], 0xA5, S);
+                        }
+                    }
+                    CHECK(c->decode(sh.data(), mask.data(), S, ws, cur_pool, DecodeMode::RecoverAllErased) ==
+                          CodecStatus::Ok);
+                    if (parity_only_regen) {
+                        std::vector<uint8_t> sentinel_row(S, 0xA5u);
+                        for (uint32_t i = 0u; i < K; ++i) {
+                            CHECK_KEEP_GOING(std::memcmp(sh[i], orig.ptr + static_cast<size_t>(i) * S, S) == 0);
+                        }
+                        for (uint32_t r = 0u; r < M; ++r) {
+                            if (mask[K + r]) {
+                                CHECK_KEEP_GOING(std::memcmp(sh[K + r], orig.ptr + static_cast<size_t>(K + r) * S, S) == 0);
+                            } else {
+                                CHECK_KEEP_GOING(std::memcmp(sh[K + r], sentinel_row.data(), S) == 0);
+                            }
+                        }
+                    } else {
+                        CHECK_KEEP_GOING(std::memcmp(dec_buf.ptr, orig.ptr, static_cast<size_t>(N) * S) == 0);
+                    }
+                }
+            }
+
+            // Test encode_slice_zero_null with null data shards (including null spillover shards & nonzero byte_offset!)
+            if (msg < 9u && S >= 128u) {
+                std::vector<const void*> null_dp(K);
+                AlignedBuffer zero_s = allocate_aligned_buffer(S, false, false);
+                std::memset(zero_s.ptr, 0, S);
+                std::vector<const uint8_t*> zero_filled(K);
+                for (uint32_t j = 0u; j < K; ++j) {
+                    const bool is_null = (j == 0u || j == 192u || j == K - 1u || (j % 17u == 0u));
+                    null_dp[j] = is_null ? nullptr : static_cast<const void*>(dp[j]);
+                    zero_filled[j] = is_null ? zero_s.ptr : dp[j];
+                }
+                const size_t sub_off = 64u;
+                const size_t sub_len = S - 64u;
+                std::vector<const uint8_t*> zf_off(K);
+                for (uint32_t j = 0u; j < K; ++j) zf_off[j] = zero_filled[j] + sub_off;
+                CHECK(ref_codec->encode(zf_off.data(), pr.data(), sub_len, ws_ref, nullptr) == CodecStatus::Ok);
+                for (auto& c : simd_codecs) {
+                    CodecWorkspace ws = make_workspace(*c, sub_len, false, false);
+                    std::memset(par_g.ptr, 0xBB, static_cast<size_t>(M) * sub_len);
+                    CHECK(c->encode_slice_zero_null(null_dp.data(), sub_off, pg.data(), sub_len, ws, &pool4) ==
+                          CodecStatus::Ok);
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        CHECK_KEEP_GOING(std::memcmp(pg[r], pr[r], sub_len) == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // (C) ALL 71 distinct admissible (T <= 128, u, k) HighRate spillover transform tuples
+    //     (56 minimal-u shapes incl. all M = T - 1 + 15 non-minimal-u transforms), verifying
+    //     BOTH encode AND verify_fused (clean + 1-bit flip) against PortableLCHGF256 SCALAR!
+    auto build_r1_spill_codecs = [&](const ScheduleConfig& sc, bool force_cauchy, uint32_t u_ov) {
+        std::vector<std::unique_ptr<IErasureCodec>> out;
+        if (has_avx2_gfni) {
+            auto c = make_regime1_codec_with_spill(sc, force_cauchy, u_ov);
+            if (c) out.push_back(std::move(c));
+        }
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (has_avx512_gfni) {
+            auto c = make_regime1_codec_avx512_with_spill(sc, force_cauchy, u_ov);
+            if (c) out.push_back(std::move(c));
+        }
+#endif
+        return out;
+    };
+    const size_t expected_spill_codecs =
+        (has_avx2_gfni ? size_t{1u} : size_t{0u}) + (has_avx512_gfni ? size_t{1u} : size_t{0u});
+
+    size_t distinct_admissible_tuples = 0u;
+    size_t distinct_minimal_shapes = 0u;
+    for (uint32_t T : {4u, 8u, 16u, 32u, 64u, 128u}) {
+        for (uint32_t M = (T >> 1) + 1u; M < T; ++M) {
+            std::vector<uint32_t> adm_us;
+            for (uint32_t u = 2u; u <= (T >> 1); u <<= 1u) {
+                const uint32_t h = T - u;
+                if (M >= h) {
+                    const uint32_t k = M - h;
+                    if (k == 0u || (k < u && (k & (k - 1u)) == 0u)) {
+                        adm_us.push_back(u);
+                    }
+                }
+            }
+            if (adm_us.empty()) continue;
+            ++distinct_minimal_shapes;
+            distinct_admissible_tuples += adm_us.size();
+
+            const uint32_t d = T - M;
+            const uint32_t bulk_k = 256u - T;
+            for (int si = 0; si < 2; ++si) {
+                if (si == 1 && d == 1u) continue;  // Deduplicate locally without skipping M = T - 1!
+                const uint32_t sp = (si == 0) ? 1u : d;
+                const uint32_t K = bulk_k + sp;
+                if (K < M || K + M > 256u) continue;
+                const uint32_t N = K + M;
+                const size_t S = 128u;
+                ScheduleConfig sc = make_default_regime1_config(
+                    N, K, StageRadix::Radix8, ParallelStrategy::ButterflyParallel, pool4.num_threads(), 128u);
+                auto ref_c = portable::make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+                AlignedBuffer data = allocate_aligned_buffer(static_cast<size_t>(K) * S, false, false);
+                AlignedBuffer pr_buf = allocate_aligned_buffer(static_cast<size_t>(M) * S, false, false);
+                AlignedBuffer pg_buf = allocate_aligned_buffer(static_cast<size_t>(M) * S, false, false);
+                std::vector<const uint8_t*> dp(K);
+                std::vector<uint8_t*> pr(M), pg(M);
+                std::vector<const void*> vdp(K), vpr(M), vpg(M);
+                for (uint32_t j = 0u; j < K; ++j) {
+                    uint8_t* p = data.ptr + static_cast<size_t>(j) * S;
+                    for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(j, b, 9100u + T * 7u + M + sp);
+                    dp[j] = p;
+                    vdp[j] = p;
+                }
+                for (uint32_t r = 0u; r < M; ++r) {
+                    pr[r] = pr_buf.ptr + static_cast<size_t>(r) * S;
+                    pg[r] = pg_buf.ptr + static_cast<size_t>(r) * S;
+                    vpr[r] = pr[r];
+                    vpg[r] = pg[r];
+                }
+                CodecWorkspace ws_ref = make_workspace(*ref_c, S, false, false);
+                CHECK(ref_c->encode(dp.data(), pr.data(), S, ws_ref, nullptr) == CodecStatus::Ok);
+
+                for (size_t ui = 0u; ui < adm_us.size(); ++ui) {
+                    // For si == 1, test minimal-u (default); for si == 0, test EVERY admissible u (all 71 tuples!).
+                    if (si == 1 && ui > 0u) break;
+                    const uint32_t u_ov = (ui == 0u) ? 0u : adm_us[ui];
+                    auto simd_cs = build_r1_spill_codecs(sc, /*force_cauchy=*/false, u_ov);
+                    CHECK(simd_cs.size() == expected_spill_codecs);
+                    for (auto& c : simd_cs) {
+                        CodecWorkspace ws = make_workspace(*c, S, false, false);
+                        std::memset(pg_buf.ptr, 0xCC, static_cast<size_t>(M) * S);
+                        CHECK(c->encode(dp.data(), pg.data(), S, ws, &pool4) == CodecStatus::Ok);
+                        CHECK_KEEP_GOING(std::memcmp(pg_buf.ptr, pr_buf.ptr, static_cast<size_t>(M) * S) == 0);
+                        bool match = false;
+                        CHECK(c->verify_fused(vdp.data(), vpr.data(), S, ws, match, &pool4) ==
+                                  CodecStatus::Ok &&
+                              match);
+                        // 1-bit flip in last parity row (exercises [h..M) spillover check!)
+                        pg_buf.ptr[static_cast<size_t>(M - 1u) * S + 7u] ^= 0x04u;
+                        CHECK(c->verify_fused(vdp.data(), vpg.data(), S, ws, match, &pool4) ==
+                                  CodecStatus::Ok &&
+                              !match);
+                        pg_buf.ptr[static_cast<size_t>(M - 1u) * S + 7u] ^= 0x04u;
+                    }
+                }
+            }
+        }
+    }
+    CHECK(distinct_minimal_shapes == 56u);
+    CHECK(distinct_admissible_tuples == 71u);
+
+    // (D) [A-R1-P1-2] Explicit spill-free 8x1 Cauchy delta-MAC verification on general M and
+    //     A/B forced-Cauchy override on 200+50 / 200+48 (full 8-row batches + 0..7 remainders).
+    const std::pair<uint32_t, uint32_t> cauchy8x1_shapes[] = {
+        {200u, 50u}, {200u, 51u}, {200u, 48u}, {200u, 45u}, {192u, 37u}
+    };
+    const size_t cauchy8x1_sizes[] = {64u, 128u, 1408u, 4096u};
+    for (const auto& [K, M] : cauchy8x1_shapes) {
+        const uint32_t N = K + M;
+        for (size_t S : cauchy8x1_sizes) {
+            ScheduleConfig sc = make_default_regime1_config(
+                N, K, StageRadix::Radix8, ParallelStrategy::ShardChunkParallel, pool4.num_threads(),
+                static_cast<uint32_t>(std::min<size_t>(4096u, S)));
+            auto ref_c = portable::make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+            auto c8_codecs = build_r1_spill_codecs(sc, /*force_cauchy=*/true, 0u);
+            CHECK(c8_codecs.size() == expected_spill_codecs);
+            AlignedBuffer data = allocate_aligned_buffer(static_cast<size_t>(K) * S, false, false);
+            AlignedBuffer pr_buf = allocate_aligned_buffer(static_cast<size_t>(M) * S, false, false);
+            AlignedBuffer pg_buf = allocate_aligned_buffer(static_cast<size_t>(M) * S, false, false);
+            std::vector<const uint8_t*> dp(K);
+            std::vector<uint8_t*> pr(M), pg(M);
+            std::vector<const void*> vdp(K), vpr(M), vpg(M);
+            for (uint32_t j = 0u; j < K; ++j) {
+                uint8_t* p = data.ptr + static_cast<size_t>(j) * S;
+                for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(j, b, 9400u + M * 13u + S);
+                dp[j] = p;
+                vdp[j] = p;
+            }
+            for (uint32_t r = 0u; r < M; ++r) {
+                pr[r] = pr_buf.ptr + static_cast<size_t>(r) * S;
+                pg[r] = pg_buf.ptr + static_cast<size_t>(r) * S;
+                vpr[r] = pr[r];
+                vpg[r] = pg[r];
+            }
+            CodecWorkspace ws_ref = make_workspace(*ref_c, S, false, false);
+            CHECK(ref_c->encode(dp.data(), pr.data(), S, ws_ref, nullptr) == CodecStatus::Ok);
+            for (auto& c : c8_codecs) {
+                CodecWorkspace ws = make_workspace(*c, S, false, false);
+                for (PinnedThreadPool* cur_p : {static_cast<PinnedThreadPool*>(nullptr), &pool4}) {
+                    std::memset(pg_buf.ptr, 0xCC, static_cast<size_t>(M) * S);
+                    CHECK(c->encode(dp.data(), pg.data(), S, ws, cur_p) == CodecStatus::Ok);
+                    CHECK_KEEP_GOING(std::memcmp(pg_buf.ptr, pr_buf.ptr, static_cast<size_t>(M) * S) == 0);
+                    bool match = false;
+                    CHECK(c->verify_fused(vdp.data(), vpr.data(), S, ws, match, cur_p) ==
+                              CodecStatus::Ok &&
+                          match);
+                    const uint32_t bad_r = (cur_p == nullptr) ? 3u : (M - 1u);
+                    pg_buf.ptr[static_cast<size_t>(bad_r) * S + (S - 1u)] ^= 0x80u;
+                    CHECK(c->verify_fused(vdp.data(), vpg.data(), S, ws, match, cur_p) ==
+                              CodecStatus::Ok &&
+                          !match);
+                    pg_buf.ptr[static_cast<size_t>(bad_r) * S + (S - 1u)] ^= 0x80u;
+                }
+            }
+        }
+    }
+
+    // Non-Cantor basis + gamma != 0 + gl8_conjugation fallback check on 200+50:
+    //   - Compare variants 0/1 bit-exact against PortableLCHGF256 (SCALAR HighRate Cauchy spillover)
+    //   - Verify AVX2+GFNI == AVX-512+GFNI, 1T == 4T, verify_fused, and full M=50 MDS decode
+    //     across ALL 3 variants (including gl8_conjugation fallback)!
+    for (int variant = 0; variant < 3; ++variant) {
+        const uint32_t K = 200u, M = 50u, N = 250u;
+        const size_t S = 128u;
+        ScheduleConfig sc = make_default_regime1_config(N, K);
+        if (variant == 0) {
+            sc.basis.affine_shift = 0x5Au;
+        } else if (variant == 1) {
+            sc.basis.affine_shift = 0xA3u;
+            sc.basis.is_standard_cantor = false;
+            sc.basis.f4_stage_pair_mask = 0u;
+            for (uint32_t j = 0u; j < 8u; ++j) sc.basis.basis_vectors[j] = uint32_t{1u} << j;
+        } else {
+            // Invertible GL_8(F_2) bit-rotation conjugation (forces has_gl8_conj fallback!).
+            sc.basis.gl8_conjugation = 0x0180402010080402ULL;
+        }
+        auto fast_cs = build_r1_codecs(sc);
+        AlignedBuffer orig = allocate_aligned_buffer(static_cast<size_t>(N) * S, false, false);
+        AlignedBuffer pg_buf = allocate_aligned_buffer(static_cast<size_t>(M) * S, false, false);
+        AlignedBuffer work = allocate_aligned_buffer(static_cast<size_t>(N) * S, false, false);
+        std::vector<const uint8_t*> dp(K);
+        std::vector<uint8_t*> pr(M), pg(M);
+        std::vector<const uint8_t*> prc(M);
+        for (uint32_t j = 0u; j < K; ++j) {
+            uint8_t* p = orig.ptr + static_cast<size_t>(j) * S;
+            for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(j, b, 9900u + static_cast<uint32_t>(variant));
+            dp[j] = p;
+        }
+        for (uint32_t r = 0u; r < M; ++r) {
+            pr[r] = orig.ptr + static_cast<size_t>(K + r) * S;
+            prc[r] = pr[r];
+            pg[r] = pg_buf.ptr + static_cast<size_t>(r) * S;
+        }
+        if (variant < 2) {
+            auto ref_c = portable::make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+            CHECK(ref_c != nullptr);
+            CodecWorkspace ws_ref = make_workspace(*ref_c, S, false, false);
+            CHECK(ref_c->encode(dp.data(), pr.data(), S, ws_ref, nullptr) == CodecStatus::Ok);
+        } else {
+            CodecWorkspace ws0 = make_workspace(*fast_cs[0], S, false, false);
+            CHECK(fast_cs[0]->encode(dp.data(), pr.data(), S, ws0, nullptr) == CodecStatus::Ok);
+        }
+        for (auto& c : fast_cs) {
+            CodecWorkspace ws = make_workspace(*c, S, false, false);
+            std::memset(pg_buf.ptr, 0xCC, static_cast<size_t>(M) * S);
+            CHECK(c->encode(dp.data(), pg.data(), S, ws, &pool4) == CodecStatus::Ok);
+            CHECK_KEEP_GOING(std::memcmp(pg_buf.ptr, orig.ptr + static_cast<size_t>(K) * S,
+                                         static_cast<size_t>(M) * S) == 0);
+            bool match = false;
+            CHECK(c->verify_fused(reinterpret_cast<const void* const*>(dp.data()),
+                                  reinterpret_cast<const void* const*>(prc.data()),
+                                  S, ws, match, &pool4) == CodecStatus::Ok && match);
+            // Full M=50 mixed bulk + spillover + parity MDS decode round-trip!
+            std::memcpy(work.ptr, orig.ptr, static_cast<size_t>(N) * S);
+            std::vector<uint8_t> mask(N, 0u);
+            for (uint32_t j = 0u; j < 25u; ++j) mask[j * 7u] = 1u;     // 25 bulk data
+            for (uint32_t j = 0u; j < 8u; ++j) mask[192u + j] = 1u;    // all 8 spillover data
+            for (uint32_t r = 0u; r < 17u; ++r) mask[K + r * 2u] = 1u; // 17 parities (incl. [0..h))
+            std::vector<uint8_t*> sh(N);
+            for (uint32_t i = 0u; i < N; ++i) {
+                sh[i] = work.ptr + static_cast<size_t>(i) * S;
+                if (mask[i]) std::memset(sh[i], 0xEE, S);
+            }
+            CHECK(c->decode(sh.data(), mask.data(), S, ws, &pool4, DecodeMode::RecoverAllErased) ==
+                  CodecStatus::Ok);
+            CHECK_KEEP_GOING(std::memcmp(work.ptr, orig.ptr, static_cast<size_t>(N) * S) == 0);
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1225,12 +2600,16 @@ int main() {
     test_bug18_19_dispatch_saturation();
     test_polish02_ccd0_team_and_subset_wakeups();
     test_t0_shared_decode_plan_fallback();
+    test_wave1_wire_vectors_full_grid();
+    test_wave1_c2a_zero_ws_growth_and_reusable_plan();
+    test_wave1_c1_direct_tails_and_nt_store();
+    test_wave1_c2b_aligned_spillover_witnesses();
 
     const int total_failures = g_failures.load(std::memory_order_relaxed);
     if (total_failures != 0) {
         std::fprintf(stderr, "FAILED: %d runtime test failure(s)\n", total_failures);
         return 1;
     }
-    std::printf("PASS: All 8 Track 1 runtime test suites succeeded (0 failures)!\n");
+    std::printf("PASS: All 12 runtime + Wave-1 witness test suites succeeded (0 failures)!\n");
     return 0;
 }

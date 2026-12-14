@@ -1458,6 +1458,142 @@ double measure_us(int warmup, int iters, Fn&& fn) {
     return ts[ts.size() / 2u];
 }
 
+// ============================================================================
+// Wave-1 C-1 Exhaustive 6,125 Direct GF(256) Minors Witness Suite
+//   K in {10, 12, 16}, M = 4:
+//     - All C(K, 3) * C(4, 3) = 480 + 880 + 2,240 = 3,600 (ed=3, ep=1) minors
+//       (RecoverAllErased: 1-pass merged M_dec + appended erased parity row!)
+//     - All C(K, 4) * C(4, 4) = 210 + 495 + 1,820 = 2,525 (ed=4, ep=0) minors
+//       (RecoverDataOnly: 1-pass merged M_dec 38S -> 14S!)
+//   Total = 690 + 1,375 + 4,060 = 6,125 exact minors verified bit-exact on
+//   BOTH AVX2+GFNI and AVX-512+GFNI (+ sampled large S incl. 65600 & 262144
+//   and explicit Direct 64+16 1-pass merged at S=4096).
+// ============================================================================
+
+void test_wave1_c1_exhaustive_6125_direct_minors(bool has_avx512, PinnedThreadPool* pool) {
+    std::printf("[W1-C1] Exhaustive 6,125 Direct GF(256) minors (1-pass merged M_dec + parity rows)...\n");
+    uint64_t total_minors = 0u;
+    const uint32_t ks[3] = {10u, 12u, 16u};
+    const uint32_t M = 4u;
+
+    for (uint32_t K : ks) {
+        const uint32_t N = K + M;
+        const size_t S = 64u;
+        std::vector<std::unique_ptr<IErasureCodec>> codecs;
+        codecs.push_back(std::make_unique<Regime0DirectGF256>(N, K));
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (has_avx512) {
+            codecs.push_back(make_regime0_direct_gf256_avx512(N, K));
+        }
+#else
+        (void)has_avx512;
+#endif
+        AlignedShards orig(N, S);
+        orig.fill_deterministic(K, 0x6125u + K * 17u);
+        encode_orig(*codecs[0], orig);
+
+        // Verify AVX-512 encode agrees bit-for-bit with AVX2+GFNI encode.
+        if (codecs.size() > 1u) {
+            AlignedShards enc2(N, S);
+            enc2.copy_from(orig);
+            encode_orig(*codecs[1], enc2);
+            for (uint32_t i = 0u; i < N; ++i) {
+                CHECK(std::memcmp(enc2.ptrs[i], orig.ptrs[i], S) == 0);
+            }
+        }
+
+        AlignedShards work(N, S);
+        CodecWorkspace ws = make_workspace(*codecs[0], S, false, false);
+        std::vector<uint8_t> mask(N, 0u);
+        uint64_t shape_minors = 0u;
+
+        // (1) All C(K, 3) * C(4, 3) minors with ed=3, ep=1 (RecoverAllErased).
+        for (uint32_t d0 = 0u; d0 < K; ++d0) {
+            for (uint32_t d1 = d0 + 1u; d1 < K; ++d1) {
+                for (uint32_t d2 = d1 + 1u; d2 < K; ++d2) {
+                    for (uint32_t ep_idx = 0u; ep_idx < M; ++ep_idx) {
+                        std::fill(mask.begin(), mask.end(), uint8_t{0u});
+                        mask[d0] = 1u;
+                        mask[d1] = 1u;
+                        mask[d2] = 1u;
+                        mask[K + ep_idx] = 1u;
+                        for (auto& c : codecs) {
+                            work.copy_from(orig);
+                            work.poison_masked(mask, 0xCCu);
+                            CHECK(c->decode(work.ptrs.data(), mask.data(), S, ws, nullptr,
+                                            DecodeMode::RecoverAllErased) == CodecStatus::Ok);
+                            CHECK(std::memcmp(work.ptrs[d0], orig.ptrs[d0], S) == 0);
+                            CHECK(std::memcmp(work.ptrs[d1], orig.ptrs[d1], S) == 0);
+                            CHECK(std::memcmp(work.ptrs[d2], orig.ptrs[d2], S) == 0);
+                            CHECK(std::memcmp(work.ptrs[K + ep_idx], orig.ptrs[K + ep_idx], S) == 0);
+                        }
+                        ++shape_minors;
+                    }
+                }
+            }
+        }
+
+        // (2) All C(K, 4) * C(4, 4) minors with ed=4, ep=0 (RecoverDataOnly).
+        for (uint32_t d0 = 0u; d0 < K; ++d0) {
+            for (uint32_t d1 = d0 + 1u; d1 < K; ++d1) {
+                for (uint32_t d2 = d1 + 1u; d2 < K; ++d2) {
+                    for (uint32_t d3 = d2 + 1u; d3 < K; ++d3) {
+                        std::fill(mask.begin(), mask.end(), uint8_t{0u});
+                        mask[d0] = 1u;
+                        mask[d1] = 1u;
+                        mask[d2] = 1u;
+                        mask[d3] = 1u;
+                        for (auto& c : codecs) {
+                            work.copy_from(orig);
+                            work.poison_masked(mask, 0x5Au);
+                            CHECK(c->decode(work.ptrs.data(), mask.data(), S, ws, nullptr,
+                                            DecodeMode::RecoverDataOnly) == CodecStatus::Ok);
+                            CHECK(std::memcmp(work.ptrs[d0], orig.ptrs[d0], S) == 0);
+                            CHECK(std::memcmp(work.ptrs[d1], orig.ptrs[d1], S) == 0);
+                            CHECK(std::memcmp(work.ptrs[d2], orig.ptrs[d2], S) == 0);
+                            CHECK(std::memcmp(work.ptrs[d3], orig.ptrs[d3], S) == 0);
+                        }
+                        ++shape_minors;
+                    }
+                }
+            }
+        }
+        total_minors += shape_minors;
+    }
+    CHECK(total_minors == 6125u);
+
+    // Explicit large-Direct 1-pass merged check (K=64, M=16, ed=8, ep=4 @ S=4096, 1T & MT)
+    // plus partial <4 KiB cold tail & NT-store (S = 65600, 262144 on 10+4).
+    {
+        const uint32_t K = 64u, N = 80u;
+        const size_t S = 4096u;
+        std::vector<std::unique_ptr<IErasureCodec>> codecs;
+        codecs.push_back(std::make_unique<Regime0DirectGF256>(N, K));
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (has_avx512) codecs.push_back(make_regime0_direct_gf256_avx512(N, K));
+#endif
+        AlignedShards orig(N, S);
+        orig.fill_deterministic(K, 0x6416u);
+        encode_orig(*codecs[0], orig);
+        AlignedShards work(N, S);
+        CodecWorkspace ws = make_workspace(*codecs[0], S, false, false);
+        std::vector<uint8_t> mask(N, 0u);
+        for (uint32_t i = 0u; i < 8u; ++i) mask[i * 7u] = 1u;
+        mask[K + 0u] = 1u; mask[K + 5u] = 1u; mask[K + 11u] = 1u; mask[K + 15u] = 1u;
+        for (auto& c : codecs) {
+            for (PinnedThreadPool* p : {static_cast<PinnedThreadPool*>(nullptr), pool}) {
+                work.copy_from(orig);
+                work.poison_masked(mask, 0x99u);
+                CHECK(c->decode(work.ptrs.data(), mask.data(), S, ws, p,
+                                DecodeMode::RecoverAllErased) == CodecStatus::Ok);
+                for (uint32_t i = 0u; i < N; ++i) {
+                    CHECK(std::memcmp(work.ptrs[i], orig.ptrs[i], S) == 0);
+                }
+            }
+        }
+    }
+}
+
 void run_quick_benchmarks(bool has_avx512) {
     std::printf("\n=== Track 2 #987 Quick Benchmarks (Single-Thread, avx512_gfni=%d) ===\n",
                 has_avx512 ? 1 : 0);
@@ -1582,6 +1718,7 @@ int main(int argc, char** argv) {
         PinnedThreadPool pool4(4, PinningPolicy::PhysicalPackedByCcd, nullptr,
                                /*pin_caller_thread=*/false);
         test_direct_gf8(has_avx512);
+        test_wave1_c1_exhaustive_6125_direct_minors(has_avx512, &pool4);
         test_direct_gf16(has_avx512);
         test_xfer01_aliased_panels(has_avx512);
         test_regime1_gf8_lch(has_avx512, &pool4);

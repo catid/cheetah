@@ -608,6 +608,13 @@ struct R2B32KernelTable {
                               const Tower32Twiddle* const* __restrict tws,
                               uint32_t count, size_t off, size_t len,
                               bool first_batch, bool nt_store) noexcept = nullptr;
+
+    // Optional deferred-shear / zero-copy egress subset ops for non-GFNI SIMD backends
+    // (C-3c; defaults to nullptr -> falls back to `loc_ops` on GFNI tiers). When non-null,
+    // MUST populate all 5 callbacks used by deferred-shear & shared egress paths:
+    //   tower32_r2_rows_lin, tower32_leaf_lin, tower32_st0_fwd_to_ptrs,
+    //   sub_r8_rows, tower32_st0_inv_from_ptrs.
+    const R2B32LocatorOps* deferred_shear_ops = nullptr;
 };
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

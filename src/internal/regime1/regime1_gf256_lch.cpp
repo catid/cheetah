@@ -173,6 +173,21 @@ inline Regime1Profile choose_profile_auto(uint32_t K, uint32_t R) noexcept {
     return (R <= K) ? Regime1Profile::HighRate : Regime1Profile::LowRate;
 }
 
+// Find smallest power-of-two u in [2, T/2] with h = T - u <= M such that
+// k = M - h is either 0 or a power of two < u (C-2b aligned-block spillover).
+inline uint32_t find_aligned_spillover_u(uint32_t T, uint32_t M) noexcept {
+    if (T < 4u || M >= T) return 0u;
+    for (uint32_t u = 2u; u <= (T >> 1); u <<= 1u) {
+        const uint32_t h = T - u;
+        if (M < h) continue;  // Mandatory M >= h check before unsigned k = M - h.
+        const uint32_t k = M - h;
+        if (k == 0u || (k < u && (k & (k - 1u)) == 0u)) {
+            return u;
+        }
+    }
+    return 0u;
+}
+
 }  // namespace
 
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
@@ -250,6 +265,11 @@ struct Regime1GF256LCH::Impl {
     uint32_t spill_d = 0;
     bool has_spillover = false;
     SpilloverMode spill_mode = SpilloverMode::None;
+    uint32_t aligned_spill_u = 0;
+    uint32_t aligned_spill_a = 0;
+    uint32_t aligned_spill_h = 0;
+    uint32_t aligned_spill_k = 0;
+    uint32_t aligned_spill_b = 0;
     Regime1Profile profile = Regime1Profile::HighRate;
 
     uint32_t chunk_bytes = 4096;
@@ -258,6 +278,10 @@ struct Regime1GF256LCH::Impl {
     size_t hw_l2_bytes = size_t{1024u} * 1024u;
     size_t hw_l3_bytes_per_ccd = size_t{32u} * 1024u * 1024u;
     ParallelStrategy strategy = ParallelStrategy::ShardChunkParallel;
+    bool has_legacy_schedule = false;
+    uint32_t legacy_num_threads = 1;
+    uint32_t legacy_chunk_bytes = 4096;
+    ParallelStrategy legacy_strategy = ParallelStrategy::SingleThread;
     uint8_t unroll = 2;
     size_t pf_bytes = 0;
     std::array<StageRadix, 8> stage_radices{};
@@ -536,6 +560,11 @@ struct Regime1GF256LCH::Impl {
         chunk_bytes = static_cast<uint32_t>(clamp_tile_bytes(cfg.chunk_bytes));
         num_threads_hint = std::max<uint32_t>(1u, cfg.num_threads);
         strategy = cfg.parallel_strategy;
+        has_legacy_schedule = cfg.has_legacy_schedule;
+        legacy_num_threads = std::max<uint32_t>(1u, cfg.legacy_num_threads);
+        legacy_chunk_bytes = static_cast<uint32_t>(clamp_tile_bytes(cfg.legacy_chunk_bytes));
+        legacy_strategy = (legacy_num_threads <= 1u) ? ParallelStrategy::SingleThread
+                                                     : cfg.legacy_strategy;
         // Capture hardware topology once at plan creation (ZERO lazy allocs in hot/noexcept paths!).
         {
             const auto topo = discover_topology();
@@ -685,6 +714,20 @@ struct Regime1GF256LCH::Impl {
         }
         n_dim = log2_pow2_u32(n_par);
         block_dim = log2_pow2_u32(block);
+        aligned_spill_u = 0u;
+        aligned_spill_a = 0u;
+        aligned_spill_h = 0u;
+        aligned_spill_k = 0u;
+        aligned_spill_b = 0u;
+        if (profile == Regime1Profile::HighRate && has_spillover && !has_gl8_conj) {
+            aligned_spill_u = find_aligned_spillover_u(block, M);
+            if (aligned_spill_u >= 2u) {
+                aligned_spill_a = log2_pow2_u32(aligned_spill_u);
+                aligned_spill_h = block - aligned_spill_u;
+                aligned_spill_k = M - aligned_spill_h;
+                aligned_spill_b = (aligned_spill_k > 0u) ? log2_pow2_u32(aligned_spill_k) : 0u;
+            }
+        }
         all_unit_deriv = true;
         for (uint32_t j = 0; j < n_dim; ++j) {
             if (deriv_scale[j] != 1u) {
@@ -1842,6 +1885,170 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
+    // Run top forward FFT stages q-1 down to stop_q in-place on `slab[0..size)` at `shift`.
+    void fft_top_stages(uint8_t* slab,
+                        uint32_t size,
+                        uint32_t shift,
+                        uint32_t stop_q,
+                        size_t stride,
+                        uint32_t lt,
+                        uint32_t ts,
+                        SpinBarrier* bar) const noexcept {
+        const uint32_t q = log2_pow2_u32(size);
+        uint32_t cur_q = q;
+        SpinBarrier* eff_bar = (ts > 1u) ? bar : nullptr;
+        const uint32_t eff_lt = (ts > 1u) ? lt : 0u;
+        const uint32_t eff_ts = (ts > 1u) ? ts : 1u;
+        while (cur_q > stop_q) {
+            const uint32_t rem = cur_q - stop_q;
+            const StageRadix sr = stage_radices[cur_q - 1u];
+            if (rem >= 3u && sr == StageRadix::Radix8) {
+                par_stage_r8(slab, size, shift, cur_q - 3u, stride, true, eff_lt, eff_ts, eff_bar);
+                cur_q -= 3u;
+            } else if (rem >= 2u && sr == StageRadix::Radix4_DecoupledF4) {
+                if (f4_omega[cur_q - 2u] != 0u) {
+                    par_stage_r4(slab, size, shift, cur_q - 2u, stride, true, true, eff_lt, eff_ts,
+                                 eff_bar);
+                    cur_q -= 2u;
+                } else if (rem >= 3u && f4_omega[cur_q - 3u] != 0u) {
+                    par_stage_r2_fft(slab, size, shift, cur_q - 1u, stride, size, eff_lt, eff_ts,
+                                     eff_bar);
+                    cur_q -= 1u;
+                } else {
+                    par_stage_r4(slab, size, shift, cur_q - 2u, stride, true, false, eff_lt, eff_ts,
+                                 eff_bar);
+                    cur_q -= 2u;
+                }
+            } else if (rem >= 2u &&
+                       (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8)) {
+                par_stage_r4(slab, size, shift, cur_q - 2u, stride, true, false, eff_lt, eff_ts,
+                             eff_bar);
+                cur_q -= 2u;
+            } else {
+                par_stage_r2_fft(slab, size, shift, cur_q - 1u, stride, size, eff_lt, eff_ts,
+                                 eff_bar);
+                cur_q -= 1u;
+            }
+        }
+    }
+
+    // Run upper inverse FFT stages start_st .. q-1 in-place on `slab[0..size)` at `shift`.
+    void ifft_upper_stages(uint8_t* slab,
+                           uint32_t size,
+                           uint32_t shift,
+                           uint32_t start_st,
+                           size_t stride,
+                           uint32_t lt,
+                           uint32_t ts,
+                           SpinBarrier* bar) const noexcept {
+        const uint32_t q = log2_pow2_u32(size);
+        uint32_t st = start_st;
+        SpinBarrier* eff_bar = (ts > 1u) ? bar : nullptr;
+        const uint32_t eff_lt = (ts > 1u) ? lt : 0u;
+        const uint32_t eff_ts = (ts > 1u) ? ts : 1u;
+        while (st < q) {
+            const uint32_t rem = q - st;
+            const StageRadix sr = stage_radices[st];
+            if (rem >= 3u && sr == StageRadix::Radix8) {
+                par_stage_r8(slab, size, shift, st, stride, false, eff_lt, eff_ts, eff_bar);
+                st += 3u;
+            } else if (rem >= 2u && sr == StageRadix::Radix4_DecoupledF4) {
+                if (f4_omega[st] != 0u) {
+                    par_stage_r4(slab, size, shift, st, stride, false, true, eff_lt, eff_ts,
+                                 eff_bar);
+                    st += 2u;
+                } else if (rem >= 3u && f4_omega[st + 1u] != 0u) {
+                    par_stage_r2_ifft(slab, size, shift, st, stride, size, eff_lt, eff_ts, eff_bar);
+                    st += 1u;
+                } else {
+                    par_stage_r4(slab, size, shift, st, stride, false, false, eff_lt, eff_ts,
+                                 eff_bar);
+                    st += 2u;
+                }
+            } else if (rem >= 2u &&
+                       (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8)) {
+                par_stage_r4(slab, size, shift, st, stride, false, false, eff_lt, eff_ts, eff_bar);
+                st += 2u;
+            } else {
+                par_stage_r2_ifft(slab, size, shift, st, stride, size, eff_lt, eff_ts, eff_bar);
+                st += 1u;
+            }
+        }
+    }
+
+    template <typename RowFinishFn>
+    void cauchy_spill_accum_rows(uint8_t* acc,
+                                 uint32_t max_out,
+                                 const uint8_t* parity_write_mask,
+                                 size_t len,
+                                 uint32_t lt,
+                                 uint32_t ts,
+                                 RowFinishFn&& row_finish_fn) const noexcept {
+        const uint32_t d = spill_d;
+        const uint8_t* delta_ptrs[kSpilloverCauchyMaxD];
+        for (uint32_t j = 0u; j < d; ++j) {
+            delta_ptrs[j] = acc + static_cast<size_t>(M + j) * len;
+        }
+        uint8_t coeffs[kSpilloverCauchyMaxD * 8u] = {};
+        uint32_t batch_ids[8] = {};
+        uint32_t nb = 0u;
+        auto flush_batch = [&]() {
+            if (nb == 0u) return;
+            if (nb == 8u) {
+                for (uint32_t j = 0u; j < d; ++j) {
+                    for (uint32_t m = 0u; m < 8u; ++m) {
+                        coeffs[static_cast<size_t>(j) * 8u + m] =
+                            spill_cauchy[static_cast<size_t>(batch_ids[m]) * d + j];
+                    }
+                }
+                uint8_t* dsts[8];
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    dsts[m] = acc + static_cast<size_t>(batch_ids[m]) * len;
+                }
+                bary_accum_8_gf8_gfni(dsts, delta_ptrs, coeffs, d, 0u, len, false, false);
+            } else {
+                uint32_t pos = 0u;
+                while (pos < nb) {
+                    const uint32_t cur = std::min<uint32_t>(4u, nb - pos);
+                    for (uint32_t j = 0u; j < d; ++j) {
+                        for (uint32_t m = 0u; m < cur; ++m) {
+                            coeffs[static_cast<size_t>(j) * 4u + m] =
+                                spill_cauchy[static_cast<size_t>(batch_ids[pos + m]) * d + j];
+                        }
+                    }
+                    uint8_t* r0 = acc + static_cast<size_t>(batch_ids[pos + 0u]) * len;
+                    if (cur == 1u) {
+                        bary_accum_1_gf8_gfni(r0, delta_ptrs, coeffs, d, 0u, len, false, false);
+                    } else if (cur == 2u) {
+                        uint8_t* r1 = acc + static_cast<size_t>(batch_ids[pos + 1u]) * len;
+                        bary_accum_2_gf8_gfni(r0, r1, delta_ptrs, coeffs, d, 0u, len, false, false);
+                    } else if (cur == 3u) {
+                        uint8_t* r1 = acc + static_cast<size_t>(batch_ids[pos + 1u]) * len;
+                        uint8_t* r2 = acc + static_cast<size_t>(batch_ids[pos + 2u]) * len;
+                        bary_accum_3_gf8_gfni(r0, r1, r2, delta_ptrs, coeffs, d, 0u, len, false, false);
+                    } else {
+                        uint8_t* r1 = acc + static_cast<size_t>(batch_ids[pos + 1u]) * len;
+                        uint8_t* r2 = acc + static_cast<size_t>(batch_ids[pos + 2u]) * len;
+                        uint8_t* r3 = acc + static_cast<size_t>(batch_ids[pos + 3u]) * len;
+                        bary_accum_4_gf8_gfni(r0, r1, r2, r3, delta_ptrs, coeffs, d, 0u, len, false, false);
+                    }
+                    pos += cur;
+                }
+            }
+            for (uint32_t m = 0u; m < nb; ++m) {
+                const uint32_t ri = batch_ids[m];
+                row_finish_fn(ri, acc + static_cast<size_t>(ri) * len);
+            }
+            nb = 0u;
+        };
+        for (uint32_t i = lt; i < max_out; i += ts) {
+            if (parity_write_mask && parity_write_mask[i] == 0u) continue;
+            batch_ids[nb++] = i;
+            if (nb == 8u) flush_batch();
+        }
+        flush_batch();
+    }
+
     // Out-of-place FFT reading immutable `src` into `dst` (fuses top stage on 1T pass).
     void fft_slab_from_src(uint8_t* dst,
                            const uint8_t* src,
@@ -2679,9 +2886,12 @@ struct Regime1GF256LCH::Impl {
                                     ParallelStrategy strat,
                                     uint32_t nt,
                                     uint32_t ccds,
-                                    uint32_t max_t_per_ccd_override = 0u) const noexcept {
+                                    uint32_t max_t_per_ccd_override = 0u,
+                                    uint32_t cb_override = 0u) const noexcept {
         if (shard_bytes == 0) return 0;
-        size_t cap = std::min(shard_bytes, static_cast<size_t>(chunk_bytes));
+        const size_t eff_cb =
+            (cb_override > 0u) ? static_cast<size_t>(cb_override) : static_cast<size_t>(chunk_bytes);
+        size_t cap = std::min(shard_bytes, eff_cb);
         if (strat == ParallelStrategy::ShardChunkParallel && nt > 1u) {
             const size_t per_t = (shard_bytes / nt) & ~size_t(63u);
             cap = std::min(cap, std::max<size_t>(64u, per_t));
@@ -2713,20 +2923,23 @@ struct Regime1GF256LCH::Impl {
         return std::min(shard_bytes, clamp_tile_bytes(cap));
     }
 
-    size_t required_workspace_bytes(size_t shard_bytes) const noexcept {
+    size_t required_workspace_bytes_for(size_t shard_bytes,
+                                        ParallelStrategy st,
+                                        uint32_t nt,
+                                        uint32_t cb_in) const noexcept {
         if (M == 0 || shard_bytes == 0) return 0;
         if (profile == Regime1Profile::HighRate && M == 1u) return 0;
         const uint32_t hw_ccds = hw_num_ccds;
         const size_t meta = metadata_scratch_bytes();
-        const size_t tile = effective_tile_bytes_for(shard_bytes, strategy, num_threads_hint, hw_ccds);
+        const size_t tile = effective_tile_bytes_for(shard_bytes, st, nt, hw_ccds, 0u, cb_in);
         size_t sb = 0u;
         if (!checked_mul_sz(slab_rows(), tile, sb)) return kWorkspaceOverflow;
         const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
         size_t slabs = 1;
-        if (strategy == ParallelStrategy::ShardChunkParallel) {
-            slabs = std::min<size_t>(num_tiles, num_threads_hint);
-        } else if (strategy == ParallelStrategy::Hybrid2DCCD) {
-            const uint32_t ccds = std::max<uint32_t>(1u, std::min<uint32_t>(num_threads_hint, hw_ccds));
+        if (st == ParallelStrategy::ShardChunkParallel) {
+            slabs = std::min<size_t>(num_tiles, nt);
+        } else if (st == ParallelStrategy::Hybrid2DCCD) {
+            const uint32_t ccds = std::max<uint32_t>(1u, std::min<uint32_t>(nt, hw_ccds));
             slabs = (num_tiles <= 1u) ? 1u : std::min<size_t>(num_tiles, ccds);
         }
         size_t slabs_bytes = 0u;
@@ -2736,6 +2949,15 @@ struct Regime1GF256LCH::Impl {
             return kWorkspaceOverflow;
         }
         return total;
+    }
+
+    size_t required_workspace_bytes(size_t shard_bytes) const noexcept {
+        const size_t raw_ws =
+            required_workspace_bytes_for(shard_bytes, strategy, num_threads_hint, chunk_bytes);
+        if (!has_legacy_schedule) return raw_ws;
+        const size_t leg_ws = required_workspace_bytes_for(
+            shard_bytes, legacy_strategy, legacy_num_threads, legacy_chunk_bytes);
+        return std::min(raw_ws, leg_ws);
     }
 
     size_t fit_tile_to_budget(size_t shard_bytes,
@@ -2981,7 +3203,7 @@ struct Regime1GF256LCH::Impl {
             const uint32_t mapped_k = has_spillover ? bulk_k : K;
             uint8_t* masked_out_ptrs[128] = {};
             uint8_t* const* direct_out_ptrs = parity_shards;
-            if (!has_gl8_conj && !has_spillover && parity_write_mask != nullptr) {
+            if (!has_gl8_conj && parity_write_mask != nullptr) {
                 for (uint32_t r = 0u; r < max_out; ++r) {
                     masked_out_ptrs[r] = (parity_write_mask[r] != 0u) ? parity_shards[r] : nullptr;
                 }
@@ -3056,7 +3278,123 @@ struct Regime1GF256LCH::Impl {
                         if (ts > 1u) barrier_sync_r1(bar);
                         return;
                     }
-                    // Spillover HighRate Block-0 Interpolation:
+                    if (aligned_spill_u >= 2u) {
+                        // C-2b Wire-Exact Aligned-Block Spillover Solver (+0 B WS in [acc, tmp]):
+                        //   u = 2^a in [2, T/2], h = T - u <= M, k = M - h in {0} U {2^b < u}.
+                        const uint32_t u = aligned_spill_u;
+                        const uint32_t a = aligned_spill_a;
+                        const uint32_t h = aligned_spill_h;
+                        const uint32_t k = aligned_spill_k;
+                        const uint32_t b = aligned_spill_b;
+
+                        // Phase A: Top log2(T/u) forward FFT stages on acc[0..T).
+                        fft_top_stages(acc, T, 0u, a, len, lt, ts, bar);
+
+                        // Phase B: Populate tail slots tmp[k..u) (zeroing null & shortened slots)
+                        // and run partial IFFTs.
+                        const uint32_t tail_slots = u - k;
+                        for (uint32_t idx = lt; idx < tail_slots; idx += ts) {
+                            uint8_t* dst_row = tmp + static_cast<size_t>(k + idx) * len;
+                            if (idx < spill && data_shards[bulk_k + idx] != nullptr) {
+                                copy_mem_avx2(dst_row, data_shards[bulk_k + idx] + src_off, len);
+                            } else {
+                                std::memset(dst_row, 0, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+
+                        if (k == 0u) {
+                            ifft_slab(tmp, u, h, len, u, lt, ts, bar);
+                        } else {
+                            const uint32_t num_m = u / k;
+                            if (k > 1u) {
+                                if (ts <= 1u || !bar || (num_m - 1u) >= ts || k <= 4u) {
+                                    for (uint32_t m = 1u + lt; m < num_m; m += ts) {
+                                        ifft_serial_rec(tmp + static_cast<size_t>(m * k) * len, b,
+                                                        h + m * k, len, k);
+                                    }
+                                    if (ts > 1u) barrier_sync_r1(bar);
+                                } else {
+                                    for (uint32_t m = 1u; m < num_m; ++m) {
+                                        ifft_slab(tmp + static_cast<size_t>(m * k) * len, k,
+                                                  h + m * k, len, k, lt, ts, bar);
+                                    }
+                                }
+                            }
+
+                            // Phase C (k >= 1): Solve tmp[0..k), copy to disjoint tmp[u..u+k)
+                            // (u + k < 2u <= T), emit [h, M) via direct_out_ptrs + h, and finish
+                            // stages b..a-1 of the size-u IFFT on tmp[0..u) at shift h.
+                            for (uint32_t r = lt; r < k; r += ts) {
+                                uint8_t* dst_r = tmp + static_cast<size_t>(r) * len;
+                                copy_mem_avx2(dst_r, acc + static_cast<size_t>(T - k + r) * len,
+                                              len);
+                                for (uint32_t m = 1u; m < num_m; ++m) {
+                                    xor_mem_avx2(dst_r, tmp + static_cast<size_t>(m * k + r) * len,
+                                                 len);
+                                }
+                                copy_mem_avx2(tmp + static_cast<size_t>(u + r) * len, dst_r, len);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+
+                            if (max_out > h) {
+                                const uint32_t tail_out = std::min<uint32_t>(k, max_out - h);
+                                if (k == 1u) {
+                                    if (lt == 0u && direct_out_ptrs[h] != nullptr) {
+                                        if (eff_nt) {
+                                            store_mem_nt_avx2(direct_out_ptrs[h] + off,
+                                                              tmp + static_cast<size_t>(u) * len,
+                                                              len);
+                                        } else {
+                                            copy_mem_avx2(direct_out_ptrs[h] + off,
+                                                          tmp + static_cast<size_t>(u) * len, len);
+                                        }
+                                    }
+                                    if (ts > 1u) barrier_sync_r1(bar);
+                                } else {
+                                    fft_slab_to_ptrs(direct_out_ptrs + h, off,
+                                                     tmp + static_cast<size_t>(u) * len, k, h, len,
+                                                     tail_out, eff_nt, lt, ts, bar);
+                                }
+                            }
+
+                            ifft_upper_stages(tmp, u, h, b, len, lt, ts, bar);
+                        }
+
+                        // Phase D: Patch all cosets o in {0, u, ..., h - u} and emit [0, h)
+                        // exclusively through direct_out_ptrs clamped by max_out.
+                        for (uint32_t r = lt; r < tail_slots; r += ts) {
+                            uint8_t* patch_r = tmp + static_cast<size_t>(r) * len;
+                            xor_mem_avx2(patch_r, acc + static_cast<size_t>(h + r) * len, len);
+                            for (uint32_t o = 0u; o < h; o += u) {
+                                xor_mem_avx2(acc + static_cast<size_t>(o + r) * len, patch_r, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r1(bar);
+
+                        const uint32_t head_out = std::min<uint32_t>(h, max_out);
+                        const uint32_t num_out_cosets = (head_out + u - 1u) / u;
+                        if (ts <= 1u || !bar || num_out_cosets >= ts) {
+                            for (uint32_t c_idx = lt; c_idx < num_out_cosets; c_idx += ts) {
+                                const uint32_t o = c_idx * u;
+                                const uint32_t lim = std::min<uint32_t>(u, head_out - o);
+                                fft_serial_to_ptrs_rec(direct_out_ptrs + o, off,
+                                                       acc + static_cast<size_t>(o) * len, a, o,
+                                                       len, lim, eff_nt);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                        } else {
+                            for (uint32_t c_idx = 0u; c_idx < num_out_cosets; ++c_idx) {
+                                const uint32_t o = c_idx * u;
+                                const uint32_t lim = std::min<uint32_t>(u, head_out - o);
+                                fft_slab_to_ptrs(direct_out_ptrs + o, off,
+                                                 acc + static_cast<size_t>(o) * len, u, o, len, lim,
+                                                 eff_nt, lt, ts, bar);
+                            }
+                        }
+                        return;
+                    }
+                    // General Spillover HighRate Block-0 Interpolation:
                     //   h0 = FFT_0(acc, T), delta[j] = h0[M+j] ^ (data[bulk_k+j] if j < spill else 0)
                     fft_slab(acc, T, 0u, len, T, lt, ts, bar);
                     for (uint32_t j = lt; j < spill; j += ts) {
@@ -3073,17 +3411,11 @@ struct Regime1GF256LCH::Impl {
                     }
                     if (ts > 1u) barrier_sync_r1(bar);
                     if (spill_mode == SpilloverMode::Cauchy) {
-                        const uint32_t d = spill_d;
-                        for (uint32_t i = lt; i < max_out; i += ts) {
-                            if (parity_write_mask && parity_write_mask[i] == 0) continue;
-                            uint8_t* row = acc + static_cast<size_t>(i) * len;
-                            const uint8_t* crow = spill_cauchy.data() + static_cast<size_t>(i) * d;
-                            for (uint32_t j = 0u; j < d; ++j) {
-                                gf256_scale_xor_mem_gfni(
-                                    row, acc + static_cast<size_t>(M + j) * len, crow[j], len);
-                            }
-                            store_shard_slice(parity_shards[i], row, off, len, eff_nt);
-                        }
+                        cauchy_spill_accum_rows(
+                            acc, max_out, parity_write_mask, len, lt, ts,
+                            [&](uint32_t ri, uint8_t* row) {
+                                store_shard_slice(parity_shards[ri], row, off, len, eff_nt);
+                            });
                         if (ts > 1u) barrier_sync_r1(bar);
                     } else {
                         for (uint32_t i = lt; i < M; i += ts) {
@@ -3476,6 +3808,105 @@ struct Regime1GF256LCH::Impl {
                             if (ts > 1u) barrier_sync_r1(bar);
                             return;
                         }
+                        if (aligned_spill_u >= 2u) {
+                            const uint32_t u = aligned_spill_u;
+                            const uint32_t a = aligned_spill_a;
+                            const uint32_t h = aligned_spill_h;
+                            const uint32_t k = aligned_spill_k;
+                            const uint32_t b = aligned_spill_b;
+
+                            fft_top_stages(acc, T, 0u, a, len, lt, ts, bar);
+
+                            const uint32_t tail_slots = u - k;
+                            for (uint32_t idx = lt; idx < tail_slots; idx += ts) {
+                                uint8_t* dst_row = tmp + static_cast<size_t>(k + idx) * len;
+                                if (idx < spill) {
+                                    copy_mem_avx2(dst_row, data_shards[bulk_k + idx] + abs_off, len);
+                                } else {
+                                    std::memset(dst_row, 0, len);
+                                }
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+
+                            if (k == 0u) {
+                                ifft_slab(tmp, u, h, len, u, lt, ts, bar);
+                            } else {
+                                const uint32_t num_m = u / k;
+                                if (k > 1u) {
+                                    if (ts <= 1u || !bar || (num_m - 1u) >= ts || k <= 4u) {
+                                        for (uint32_t m = 1u + lt; m < num_m; m += ts) {
+                                            ifft_serial_rec(tmp + static_cast<size_t>(m * k) * len,
+                                                            b, h + m * k, len, k);
+                                        }
+                                        if (ts > 1u) barrier_sync_r1(bar);
+                                    } else {
+                                        for (uint32_t m = 1u; m < num_m; ++m) {
+                                            ifft_slab(tmp + static_cast<size_t>(m * k) * len, k,
+                                                      h + m * k, len, k, lt, ts, bar);
+                                        }
+                                    }
+                                }
+                                for (uint32_t r = lt; r < k; r += ts) {
+                                    uint8_t* dst_r = tmp + static_cast<size_t>(r) * len;
+                                    copy_mem_avx2(dst_r,
+                                                  acc + static_cast<size_t>(T - k + r) * len, len);
+                                    for (uint32_t m = 1u; m < num_m; ++m) {
+                                        xor_mem_avx2(dst_r,
+                                                     tmp + static_cast<size_t>(m * k + r) * len,
+                                                     len);
+                                    }
+                                    copy_mem_avx2(tmp + static_cast<size_t>(u + r) * len, dst_r,
+                                                  len);
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+
+                                if (k > 1u) {
+                                    fft_slab(tmp + static_cast<size_t>(u) * len, k, h, len, k, lt,
+                                             ts, bar);
+                                }
+                                for (uint32_t r = lt; r < k; r += ts) {
+                                    cmp_row(tmp + static_cast<size_t>(u + r) * len,
+                                            parity_shards[h + r], abs_off, len, 1u);
+                                }
+                                ifft_upper_stages(tmp, u, h, b, len, lt, ts, bar);
+                            }
+
+                            for (uint32_t r = lt; r < tail_slots; r += ts) {
+                                uint8_t* patch_r = tmp + static_cast<size_t>(r) * len;
+                                xor_mem_avx2(patch_r, acc + static_cast<size_t>(h + r) * len, len);
+                                for (uint32_t o = 0u; o < h; o += u) {
+                                    xor_mem_avx2(acc + static_cast<size_t>(o + r) * len, patch_r,
+                                                 len);
+                                }
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+
+                            const uint32_t num_cosets = h / u;
+                            if (ts <= 1u || !bar || num_cosets >= ts) {
+                                for (uint32_t c_idx = lt; c_idx < num_cosets; c_idx += ts) {
+                                    const uint32_t o = c_idx * u;
+                                    fft_serial_rec(acc + static_cast<size_t>(o) * len, a, o, len,
+                                                   u);
+                                    for (uint32_t r = 0u; r < u; ++r) {
+                                        cmp_row(acc + static_cast<size_t>(o + r) * len,
+                                                parity_shards[o + r], abs_off, len, 1u);
+                                    }
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                            } else {
+                                for (uint32_t c_idx = 0u; c_idx < num_cosets; ++c_idx) {
+                                    const uint32_t o = c_idx * u;
+                                    fft_slab(acc + static_cast<size_t>(o) * len, u, o, len, u, lt,
+                                             ts, bar);
+                                }
+                                for (uint32_t r = lt; r < h; r += ts) {
+                                    cmp_row(acc + static_cast<size_t>(r) * len, parity_shards[r],
+                                            abs_off, len, 1u);
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                            }
+                            return;
+                        }
                         fft_slab(acc, T, 0u, len, T, lt, ts, bar);
                         for (uint32_t j = lt; j < spill; j += ts) {
                             uint8_t* dst_d = acc + static_cast<size_t>(M + j) * len;
@@ -3489,17 +3920,11 @@ struct Regime1GF256LCH::Impl {
                         }
                         if (ts > 1u) barrier_sync_r1(bar);
                         if (spill_mode == SpilloverMode::Cauchy) {
-                            const uint32_t d = spill_d;
-                            for (uint32_t i = lt; i < M; i += ts) {
-                                uint8_t* row = acc + static_cast<size_t>(i) * len;
-                                const uint8_t* crow =
-                                    spill_cauchy.data() + static_cast<size_t>(i) * d;
-                                for (uint32_t j = 0u; j < d; ++j) {
-                                    gf256_scale_xor_mem_gfni(
-                                        row, acc + static_cast<size_t>(M + j) * len, crow[j], len);
-                                }
-                                cmp_row(row, parity_shards[i], abs_off, len, 1u);
-                            }
+                            cauchy_spill_accum_rows(
+                                acc, M, nullptr, len, lt, ts,
+                                [&](uint32_t ri, uint8_t* row) {
+                                    cmp_row(row, parity_shards[ri], abs_off, len, 1u);
+                                });
                             if (ts > 1u) barrier_sync_r1(bar);
                         } else {
                             for (uint32_t i = lt; i < M; i += ts) {
@@ -6043,6 +6468,53 @@ uint32_t Regime1GF256LCH::parent_size() const noexcept { return impl_->n_par; }
 uint32_t Regime1GF256LCH::block_size() const noexcept { return impl_->block; }
 uint32_t Regime1GF256LCH::f4_pair_mask() const noexcept { return impl_->f4_mask; }
 bool Regime1GF256LCH::use_nt_stores() const noexcept { return impl_->use_nt_stores; }
+uint32_t Regime1GF256LCH::aligned_spillover_u() const noexcept { return impl_->aligned_spill_u; }
+
+bool Regime1GF256LCH::set_aligned_spillover_u(uint32_t u) noexcept {
+    if (impl_->profile != Regime1Profile::HighRate || !impl_->has_spillover || impl_->has_gl8_conj) {
+        return false;
+    }
+    const uint32_t T = impl_->block;
+    const uint32_t M = impl_->M;
+    uint32_t chosen = u;
+    if (chosen == 0u) {
+        chosen = find_aligned_spillover_u(T, M);
+        if (chosen < 2u) {
+            impl_->aligned_spill_u = 0u;
+            impl_->aligned_spill_a = 0u;
+            impl_->aligned_spill_h = 0u;
+            impl_->aligned_spill_k = 0u;
+            impl_->aligned_spill_b = 0u;
+            return false;
+        }
+    } else {
+        if (T < 4u || M >= T || chosen < 2u || chosen > (T >> 1) || (chosen & (chosen - 1u)) != 0u) {
+            return false;
+        }
+        const uint32_t h = T - chosen;
+        if (M < h) return false;
+        const uint32_t k = M - h;
+        if (k != 0u && (k >= chosen || (k & (k - 1u)) != 0u)) return false;
+    }
+    impl_->aligned_spill_u = chosen;
+    impl_->aligned_spill_a = log2_pow2_u32(chosen);
+    impl_->aligned_spill_h = T - chosen;
+    impl_->aligned_spill_k = M - impl_->aligned_spill_h;
+    impl_->aligned_spill_b = (impl_->aligned_spill_k > 0u) ? log2_pow2_u32(impl_->aligned_spill_k) : 0u;
+    return true;
+}
+
+void Regime1GF256LCH::set_force_cauchy_spillover(bool force_cauchy) noexcept {
+    if (force_cauchy) {
+        impl_->aligned_spill_u = 0u;
+        impl_->aligned_spill_a = 0u;
+        impl_->aligned_spill_h = 0u;
+        impl_->aligned_spill_k = 0u;
+        impl_->aligned_spill_b = 0u;
+    } else {
+        (void)set_aligned_spillover_u(0u);
+    }
+}
 
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
 }  // namespace avx512_backend
@@ -6050,9 +6522,35 @@ bool Regime1GF256LCH::use_nt_stores() const noexcept { return impl_->use_nt_stor
 std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config) {
     return std::make_unique<avx512_backend::Regime1GF256LCH>(config);
 }
+
+std::unique_ptr<IErasureCodec> make_regime1_codec_avx512_with_spill(
+    const ScheduleConfig& config,
+    bool force_cauchy_spillover,
+    uint32_t aligned_u_override) {
+    auto codec = std::make_unique<avx512_backend::Regime1GF256LCH>(config);
+    if (force_cauchy_spillover) {
+        codec->set_force_cauchy_spillover(true);
+    } else if (aligned_u_override != 0u) {
+        if (!codec->set_aligned_spillover_u(aligned_u_override)) return nullptr;
+    }
+    return codec;
+}
 #else
 std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config) {
     return std::make_unique<Regime1GF256LCH>(config);
+}
+
+std::unique_ptr<IErasureCodec> make_regime1_codec_with_spill(
+    const ScheduleConfig& config,
+    bool force_cauchy_spillover,
+    uint32_t aligned_u_override) {
+    auto codec = std::make_unique<Regime1GF256LCH>(config);
+    if (force_cauchy_spillover) {
+        codec->set_force_cauchy_spillover(true);
+    } else if (aligned_u_override != 0u) {
+        if (!codec->set_aligned_spillover_u(aligned_u_override)) return nullptr;
+    }
+    return codec;
 }
 #endif
 

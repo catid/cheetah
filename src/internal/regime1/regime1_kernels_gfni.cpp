@@ -683,6 +683,56 @@ inline void store_vec256(uint8_t* dst, __m256i v) noexcept {
     }
 }
 
+// Spill-free 8-output x 1-source 32B GF(2^8) accumulator (11/16 live YMMs, 8-byte coeff stride).
+template <bool FirstBatch, bool DoNt>
+CHEETAH_NOINLINE void bary_accum_8_gf8_t(uint8_t* const* __restrict dsts,
+                                         const uint8_t* const* __restrict srcs,
+                                         const uint8_t* __restrict coeffs,
+                                         uint32_t count,
+                                         size_t off,
+                                         size_t len) noexcept {
+    size_t idx = off;
+    const size_t end = off + len;
+    for (; idx + 32 <= end; idx += 32) {
+        __m256i a0 = FirstBatch ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[0] + idx));
+        __m256i a1 = FirstBatch ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[1] + idx));
+        __m256i a2 = FirstBatch ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[2] + idx));
+        __m256i a3 = FirstBatch ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[3] + idx));
+        __m256i a4 = FirstBatch ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[4] + idx));
+        __m256i a5 = FirstBatch ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[5] + idx));
+        __m256i a6 = FirstBatch ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[6] + idx));
+        __m256i a7 = FirstBatch ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[7] + idx));
+        for (uint32_t j = 0; j < count; ++j) {
+            const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[j] + idx));
+            const uint8_t* c = coeffs + static_cast<size_t>(j) * 8u;
+            a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(c[0])));
+            a1 = _mm256_xor_si256(a1, _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(c[1])));
+            a2 = _mm256_xor_si256(a2, _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(c[2])));
+            a3 = _mm256_xor_si256(a3, _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(c[3])));
+            a4 = _mm256_xor_si256(a4, _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(c[4])));
+            a5 = _mm256_xor_si256(a5, _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(c[5])));
+            a6 = _mm256_xor_si256(a6, _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(c[6])));
+            a7 = _mm256_xor_si256(a7, _mm256_gf2p8mul_epi8(s, gf256_broadcast_u8(c[7])));
+        }
+        store_vec256<DoNt>(dsts[0] + idx, a0);
+        store_vec256<DoNt>(dsts[1] + idx, a1);
+        store_vec256<DoNt>(dsts[2] + idx, a2);
+        store_vec256<DoNt>(dsts[3] + idx, a3);
+        store_vec256<DoNt>(dsts[4] + idx, a4);
+        store_vec256<DoNt>(dsts[5] + idx, a5);
+        store_vec256<DoNt>(dsts[6] + idx, a6);
+        store_vec256<DoNt>(dsts[7] + idx, a7);
+    }
+}
+
 CHEETAH_NOINLINE void gf256_r2_inv_one_valid_gfni(uint8_t* __restrict dst_x,
                                                   uint8_t* __restrict dst_y,
                                                   const uint8_t* __restrict src,
@@ -1952,6 +2002,33 @@ void bary_accum_4_gf8_gfni(uint8_t* __restrict dst0, uint8_t* __restrict dst1, u
     } else {
         if (do_nt) bary_accum_gf8_t<4u, false, true>(dsts, srcs, coeffs, count, off, len);
         else bary_accum_gf8_t<4u, false, false>(dsts, srcs, coeffs, count, off, len);
+    }
+}
+
+void bary_accum_8_gf8_gfni(uint8_t* const* __restrict dsts,
+                           const uint8_t* const* __restrict srcs,
+                           const uint8_t* __restrict coeffs,
+                           uint32_t count,
+                           size_t off,
+                           size_t len,
+                           bool first_batch,
+                           bool nt_store) noexcept {
+    if (len == 0) return;
+    uintptr_t mask = 0u;
+    for (uint32_t m = 0u; m < 8u; ++m) mask |= reinterpret_cast<uintptr_t>(dsts[m] + off);
+    const bool do_nt = nt_store && ((mask & 31u) == 0u);
+    if (count == 0) {
+        if (first_batch) {
+            for (uint32_t m = 0u; m < 8u; ++m) zero_fill_gf8(dsts[m] + off, len, do_nt);
+        }
+        return;
+    }
+    if (first_batch) {
+        if (do_nt) bary_accum_8_gf8_t<true, true>(dsts, srcs, coeffs, count, off, len);
+        else bary_accum_8_gf8_t<true, false>(dsts, srcs, coeffs, count, off, len);
+    } else {
+        if (do_nt) bary_accum_8_gf8_t<false, true>(dsts, srcs, coeffs, count, off, len);
+        else bary_accum_8_gf8_t<false, false>(dsts, srcs, coeffs, count, off, len);
     }
 }
 

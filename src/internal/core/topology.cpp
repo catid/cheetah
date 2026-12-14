@@ -11,6 +11,9 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+# include <mutex>
+#endif
 #include <new>
 #include <optional>
 #include <sstream>
@@ -38,8 +41,11 @@ struct PoolDiagAtomics {
     std::atomic<uint64_t> futex_wakeups{0u};
     std::atomic<uint64_t> evictions{0u};
     std::atomic<uint64_t> ccd0_team_dispatches{0u};
+    std::atomic<bool> trace_enabled{false};
 };
 PoolDiagAtomics g_pool_diag{};
+std::mutex g_pool_trace_mu{};
+PoolDispatchTrace g_pool_last_trace{};
 #endif
 
 #if defined(__linux__)
@@ -745,6 +751,15 @@ void reset_pool_diag() noexcept {
 
 void PinnedThreadPool::record_ccd0_team_dispatch() noexcept {
     g_pool_diag.ccd0_team_dispatches.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void set_pool_trace_enabled(bool enabled) noexcept {
+    g_pool_diag.trace_enabled.store(enabled, std::memory_order_release);
+}
+
+PoolDispatchTrace get_last_pool_dispatch_trace() {
+    std::lock_guard<std::mutex> lock(g_pool_trace_mu);
+    return g_pool_last_trace;
 }
 #endif
 
@@ -1716,7 +1731,15 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
         if (stop_.load(std::memory_order_acquire)) {
             return;
         }
-        slot.last_cpu.store(current_cpu_id(), std::memory_order_relaxed);
+        const int exec_cpu = current_cpu_id();
+        slot.last_cpu.store(exec_cpu, std::memory_order_relaxed);
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+        const bool diag_trace = slot.diag_trace_active;
+        if (diag_trace) {
+            slot.diag_exec_cpu = exec_cpu;
+            slot.diag_start_ns = read_spin_clock_ns();
+        }
+#endif
         try {
             current_fn_(current_data_, slot.task_rank, slot.task_count, ctx);
         } catch (const SpinBarrierAborted&) {
@@ -1726,6 +1749,11 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
             slot.worker_exception = std::current_exception();
             abort_barriers();
         }
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+        if (diag_trace) {
+            slot.diag_done_ns = read_spin_clock_ns();
+        }
+#endif
         slot.done_epoch.store(seen_epoch, std::memory_order_seq_cst);
         if (slot.caller_waiting.load(std::memory_order_seq_cst) != 0u) {
             slot.done_epoch.notify_one();
@@ -1777,6 +1805,18 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         g_pool_diag.worker_wakeups.fetch_add(static_cast<uint64_t>(nt - 1u),
                                              std::memory_order_relaxed);
     }
+    const bool diag_trace = g_pool_diag.trace_enabled.load(std::memory_order_acquire);
+    PoolDispatchTrace local_trace{};
+    if (diag_trace) {
+        local_trace.active_threads = nt;
+        local_trace.caller_cpu = current_cpu_id();
+        local_trace.dispatch_start_ns = read_spin_clock_ns();
+        local_trace.ranks.resize(nt);
+        local_trace.ranks[0].rank = 0u;
+        local_trace.ranks[0].tid = 0u;
+        local_trace.ranks[0].cpu_id = local_trace.caller_cpu;
+        local_trace.ranks[0].wake_send_ns = local_trace.dispatch_start_ns;
+    }
 #endif
     current_fn_ = fn;
     current_data_ = user_data;
@@ -1788,10 +1828,21 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         slot.task_count = nt;
         const uint32_t target = slot.target_epoch + 1u;
         slot.target_epoch = target;
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+        slot.diag_trace_active = diag_trace;
+        if (diag_trace) {
+            local_trace.ranks[k].rank = k;
+            local_trace.ranks[k].tid = tid;
+            local_trace.ranks[k].wake_send_ns = read_spin_clock_ns();
+        }
+#endif
         slot.wake_epoch.store(target, std::memory_order_seq_cst);
         if (slot.sleeping.load(std::memory_order_seq_cst) != 0u) {
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
             g_pool_diag.futex_wakeups.fetch_add(1u, std::memory_order_relaxed);
+            if (diag_trace) {
+                local_trace.ranks[k].futex_woke = 1u;
+            }
 #endif
             slot.wake_epoch.notify_one();
         }
@@ -1799,6 +1850,11 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
 
     std::exception_ptr ep;
     bool barrier_aborted = false;
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+    if (diag_trace) {
+        local_trace.ranks[0].start_ns = read_spin_clock_ns();
+    }
+#endif
     try {
         fn(user_data, 0u, nt, contexts_[0]);
     } catch (const SpinBarrierAborted&) {
@@ -1808,6 +1864,13 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         ep = std::current_exception();
         abort_barriers();
     }
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+    if (diag_trace) {
+        const uint64_t t_caller_done = read_spin_clock_ns();
+        local_trace.ranks[0].done_ns = t_caller_done;
+        local_trace.ranks[0].join_seen_ns = t_caller_done;
+    }
+#endif
 
 #if defined(__SANITIZE_THREAD__)
     constexpr uint32_t kDoneSpinThreshold = 64u;
@@ -1867,7 +1930,22 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
             barrier_aborted = true;
             slot.worker_aborted = false;
         }
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+        if (diag_trace) {
+            local_trace.ranks[k].cpu_id = slot.diag_exec_cpu;
+            local_trace.ranks[k].start_ns = slot.diag_start_ns;
+            local_trace.ranks[k].done_ns = slot.diag_done_ns;
+            local_trace.ranks[k].join_seen_ns = read_spin_clock_ns();
+        }
+#endif
     }
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+    if (diag_trace) {
+        local_trace.join_complete_ns = read_spin_clock_ns();
+        std::lock_guard<std::mutex> lock(g_pool_trace_mu);
+        g_pool_last_trace = std::move(local_trace);
+    }
+#endif
     if (ep) {
         reset_barriers();
         std::rethrow_exception(ep);

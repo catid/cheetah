@@ -178,6 +178,31 @@ struct ShardECKernelTable {
                                size_t count,
                                uint8_t alpha,
                                uint16_t beta) noexcept;
+
+    // ------------------------------------------------------------------------
+    // Fused read-only scale-XOR-compare-OR reduction (`len % 64 == 0`, C-4a)
+    //   - Returns nonzero iff any byte of `(c * src) ^ cmp` is nonzero across `[0, len)`.
+    //   - Nullable (`nullptr` falls back to scratch `scale_gf* + xor_cmp_or_reduce`).
+    // ------------------------------------------------------------------------
+
+    uint32_t (*scale_xor_cmp_gf8)(const uint8_t* src,
+                                  const uint8_t* cmp,
+                                  size_t len,
+                                  uint8_t c) noexcept = nullptr;
+
+    uint32_t (*scale_xor_cmp_gf16)(const uint8_t* src,
+                                   const uint8_t* cmp,
+                                   size_t len,
+                                   uint16_t c,
+                                   uint8_t alpha,
+                                   bool planar_altmap) noexcept = nullptr;
+
+    uint32_t (*scale_xor_cmp_gf32)(const uint8_t* src,
+                                   const uint8_t* cmp,
+                                   size_t len,
+                                   uint32_t c,
+                                   uint8_t alpha,
+                                   uint16_t beta) noexcept = nullptr;
 };
 
 // Per-ISA kernel table getters (implemented in isolated leaf TUs).

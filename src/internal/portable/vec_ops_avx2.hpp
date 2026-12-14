@@ -1310,6 +1310,45 @@ struct Avx2LutOps {
         return out;
     }
 
+    CHEETAH_NOINLINE static uint32_t scale_xor_cmp_gf8(const uint8_t* src,
+                                                       const uint8_t* cmp,
+                                                       size_t nbytes,
+                                                       uint8_t c) noexcept {
+        if (nbytes == 0u) return 0u;
+        if (c == 0u) return or_reduce(cmp, nbytes);
+        if (c == 1u) return xor_cmp_or_reduce(src, cmp, nbytes);
+        const __m256i lo_tbl = avx2_broadcast_16B(kSplitNibbleTbl.lo[c]);
+        const __m256i hi_tbl = avx2_broadcast_16B(kSplitNibbleTbl.hi[c]);
+        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+        __m256i a0 = _mm256_setzero_si256();
+        __m256i a1 = _mm256_setzero_si256();
+        size_t i = 0u;
+        for (; i + 64u <= nbytes; i += 64u) {
+            const __m256i m0 = avx2_gf_mul_vec(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)), lo_tbl, hi_tbl, mask_0f);
+            const __m256i m1 = avx2_gf_mul_vec(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32u)), lo_tbl, hi_tbl, mask_0f);
+            a0 = _mm256_or_si256(a0, _mm256_xor_si256(
+                m0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cmp + i))));
+            a1 = _mm256_or_si256(a1, _mm256_xor_si256(
+                m1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cmp + i + 32u))));
+        }
+        for (; i + 32u <= nbytes; i += 32u) {
+            const __m256i m0 = avx2_gf_mul_vec(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)), lo_tbl, hi_tbl, mask_0f);
+            a0 = _mm256_or_si256(a0, _mm256_xor_si256(
+                m0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cmp + i))));
+        }
+        uint8_t out = avx2_h_or_u8(_mm256_or_si256(a0, a1));
+        const uint8_t* lo_p = kSplitNibbleTbl.lo[c];
+        const uint8_t* hi_p = kSplitNibbleTbl.hi[c];
+        for (; i < nbytes; ++i) {
+            const uint8_t prod = static_cast<uint8_t>(lo_p[src[i] & 0x0Fu] ^ hi_p[src[i] >> 4u]);
+            out = static_cast<uint8_t>(out | static_cast<uint8_t>(prod ^ cmp[i]));
+        }
+        return out;
+    }
+
     CHEETAH_NOINLINE static void xor3_buf(uint8_t* __restrict dst,
                                           const uint8_t* __restrict a,
                                           const uint8_t* __restrict b,

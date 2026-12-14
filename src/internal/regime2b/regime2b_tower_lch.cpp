@@ -351,6 +351,7 @@ struct Regime2BTowerLCH::Impl {
     uint32_t full_subfield_stages = 0;
     uint16_t subfield_stage_mask = 0;
     bool pure_gf8_lo256 = false;
+    bool pure_gf8_st2_lo1024 = false;
 
     // Evaluation points & active-parent / coset FWHT locator kernels (100% immutable after init!).
     std::vector<uint16_t> omega_pt;
@@ -718,6 +719,19 @@ struct Regime2BTowerLCH::Impl {
                 }
             }
             pure_gf8_lo256 = ok_gf8;
+            bool ok_gf8_1024 = (gamma == 0u && all_unit_deriv && n_dim >= 7u);
+            const uint32_t lim_st2 = std::min<uint32_t>(n_dim, 10u);
+            const uint32_t lim_pts2 = std::min<uint32_t>(n_par, 1024u);
+            for (uint32_t st = 2u; st < lim_st2 && ok_gf8_1024; ++st) {
+                const uint32_t lim_c = lim_pts2 >> (st + 1u);
+                for (uint32_t i = 0u; i < lim_c; ++i) {
+                    if (tower_hi(stage_tw_raw[st][i]) != 0u) {
+                        ok_gf8_1024 = false;
+                        break;
+                    }
+                }
+            }
+            pure_gf8_st2_lo1024 = ok_gf8_1024;
         }
 
         // Cache lock-free pointer to per-alpha log/exp tables & build active-parent + coset FWHT kernels.
@@ -3611,13 +3625,87 @@ struct Regime2BTowerLCH::Impl {
         }
     }
 
+    // Bounded generalized deferred-shear leaf for l == 7 (q = 128, st_begin = 2, grp_bits = 10):
+    // runs exact GF(2^16) stages 0..1 at full leaf_shift, then pure-GF(2^8) stages 2..6 at lo < 1024!
+    void apply_leaf_gf8_from_ptrs_st2_128(uint8_t* leaf_buf,
+                                          uint32_t lo,
+                                          uint32_t leaf_shift,
+                                          R2bPtrSlice base_ptrs,
+                                          const uint8_t* skip_mask,
+                                          uint32_t valid_count,
+                                          uint32_t local_off,
+                                          size_t byte_off,
+                                          size_t slen) const noexcept {
+        for (uint32_t g = 0u; g < 128u; g += 4u) {
+            const uint8_t* s4[4];
+            const uint8_t pmask = resolve_src_ptrs(
+                base_ptrs, skip_mask, valid_count, local_off + g, byte_off, 4u, s4);
+            uint8_t* dst = leaf_buf + static_cast<size_t>(g) * slen;
+            if (pmask == 0u) {
+                std::memset(dst, 0, size_t{4u} * slen);
+                continue;
+            }
+            const uint32_t gs = leaf_shift + g;
+            const TowerTwiddle& tw02 = stage_tw[1][gs >> 2u];
+            const TowerTwiddle& tw01 = stage_tw[0][gs >> 1u];
+            const TowerTwiddle& tw23 = stage_tw[0][(gs + 2u) >> 1u];
+            if (tw02.kind != TwiddleKind::General &&
+                tw01.kind != TwiddleKind::General &&
+                tw23.kind != TwiddleKind::General) {
+                sub_r4_cantor_inv_from_ptrs_gfni(dst, slen, s4, pmask,
+                                                 tw02.k0, tw01.k0, tw23.k0, slen);
+            } else {
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    uint8_t* rk = dst + static_cast<size_t>(k) * slen;
+                    if (((pmask >> k) & 1u) != 0u) {
+                        copy_mem_avx2(rk, s4[k], slen);
+                    } else {
+                        std::memset(rk, 0, slen);
+                    }
+                }
+                tower_r4_cantor_inv_gfni(dst, dst + slen, dst + size_t{2u} * slen,
+                                         dst + size_t{3u} * slen, tw02, tw01, tw23, slen);
+            }
+        }
+        // Pure-GF(2^8) stages 2..4 (radix-8) at local shift lo < 1024
+        const size_t step4 = size_t{4u} * slen;
+        for (uint32_t g = 0u; g < 128u; g += 32u) {
+            const uint32_t gs = lo + g;
+            const uint8_t tw7_mid[7] = {
+                stage_tw[4][gs >> 5u].k0,
+                stage_tw[3][gs >> 4u].k0,
+                stage_tw[3][(gs + 16u) >> 4u].k0,
+                stage_tw[2][gs >> 3u].k0,
+                stage_tw[2][(gs + 8u) >> 3u].k0,
+                stage_tw[2][(gs + 16u) >> 3u].k0,
+                stage_tw[2][(gs + 24u) >> 3u].k0,
+            };
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                sub_r8_inv_gfni(leaf_buf + static_cast<size_t>(g + i) * slen, step4, tw7_mid, slen);
+            }
+        }
+        // Pure-GF(2^8) stages 5..6 (radix-4) at local shift lo < 1024
+        const uint8_t m02 = stage_tw[6][lo >> 7u].k0;
+        const uint8_t m01 = stage_tw[5][lo >> 6u].k0;
+        const uint8_t m23 = stage_tw[5][(lo + 64u) >> 6u].k0;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const size_t ioff = static_cast<size_t>(i) * slen;
+            sub_r4_cantor_inv_gfni(leaf_buf + ioff,
+                                   leaf_buf + ioff + size_t{32u} * slen,
+                                   leaf_buf + ioff + size_t{64u} * slen,
+                                   leaf_buf + ioff + size_t{96u} * slen,
+                                   m02, m01, m23, slen);
+        }
+    }
+
     void apply_deferred_shear_gf16(uint8_t* hi_buf,
+                                   uint32_t st_begin,
                                    uint32_t l,
                                    uint32_t hi_shift,
                                    size_t slen) const noexcept {
         if (hi_shift == 0u) return;
         const uint32_t q = uint32_t{1} << l;
-        for (uint32_t st = 0u; st < l; ++st) {
+        for (uint32_t st = st_begin; st < l; ++st) {
             const TowerTwiddle& tw = stage_tw[st][hi_shift >> (st + 1u)];
             if (tw.kind == TwiddleKind::Zero) continue;
             const uint32_t half = uint32_t{1} << st;
@@ -3638,8 +3726,8 @@ struct Regime2BTowerLCH::Impl {
         }
     }
 
-    // Collapsed scalar-weight 256-shard deferred-shear cropped bulk IFFT I(T, q) for GF(2^16)
-    // (valid when pure_gf8_lo256 && 2 <= q_dim <= 6 && block_dim > q_dim && scratch_bytes >= 2 * q * 64).
+    // Collapsed scalar-weight 256/1024-shard deferred-shear cropped bulk IFFT I(T, q) for GF(2^16)
+    // (bounded strictly to q <= 128: q_dim in [2..6] uses st_begin=0/grp_bits=8; q_dim == 7 uses st_begin=2/grp_bits=10).
     void ifft_cropped_deferred_st(uint8_t* acc_q,
                                   uint8_t* scratch,
                                   size_t scratch_bytes,
@@ -3688,6 +3776,9 @@ struct Regime2BTowerLCH::Impl {
             }
         }
 
+        const uint32_t st_begin = (q_dim == 7u) ? 2u : 0u;
+        const uint32_t grp_bits = (q_dim == 7u) ? 10u : 8u;
+        const uint32_t lo_mask = (uint32_t{1} << grp_bits) - 1u;
         const size_t half_scratch = std::min<size_t>(scratch_bytes >> 1u, size_t{368640u});
         const size_t sub_step = choose_conflict_free_sub64(stride, q, half_scratch);
 
@@ -3695,12 +3786,12 @@ struct Regime2BTowerLCH::Impl {
         while (g_beg < n_leaves) {
             const uint32_t lb0 = g_beg << q_dim;
             if (lb0 >= in_lim) break;
-            const uint32_t cur_hi = (eff_shift ^ lb0) >> 8u;
+            const uint32_t cur_hi = (eff_shift ^ lb0) >> grp_bits;
             uint32_t g_end = g_beg + 1u;
             while (g_end < n_leaves) {
                 const uint32_t lb = g_end << q_dim;
                 if (lb >= in_lim) break;
-                if (((eff_shift ^ lb) >> 8u) != cur_hi) break;
+                if (((eff_shift ^ lb) >> grp_bits) != cur_hi) break;
                 ++g_end;
             }
             bool any_active = false;
@@ -3721,9 +3812,15 @@ struct Regime2BTowerLCH::Impl {
                         const uint16_t am = alphas[m];
                         if (am == 0u) continue;
                         const uint32_t lbase = m << q_dim;
-                        const uint32_t lo = (eff_shift ^ lbase) & 255u;
-                        apply_leaf_gf8_from_ptrs(leaf_buf, q_dim, lo, base_ptrs, skip_mask,
-                                                 valid_count, lbase, byte_off + sub, slen);
+                        const uint32_t leaf_shift = eff_shift ^ lbase;
+                        const uint32_t lo = leaf_shift & lo_mask;
+                        if (q_dim == 7u) {
+                            apply_leaf_gf8_from_ptrs_st2_128(leaf_buf, lo, leaf_shift, base_ptrs, skip_mask,
+                                                             valid_count, lbase, byte_off + sub, slen);
+                        } else {
+                            apply_leaf_gf8_from_ptrs(leaf_buf, q_dim, lo, base_ptrs, skip_mask,
+                                                     valid_count, lbase, byte_off + sub, slen);
+                        }
                         if (!hi_init) {
                             if (am == 1u) {
                                 copy_mem_avx2(hi_buf, leaf_buf, q_slen);
@@ -3740,7 +3837,7 @@ struct Regime2BTowerLCH::Impl {
                         }
                     }
                     if (hi_init) {
-                        apply_deferred_shear_gf16(hi_buf, q_dim, cur_hi << 8u, slen);
+                        apply_deferred_shear_gf16(hi_buf, st_begin, q_dim, cur_hi << grp_bits, slen);
                         if (slen == stride) {
                             if (!acc_init) copy_mem_avx2(acc_q, hi_buf, q_slen);
                             else xor_mem_avx2(acc_q, hi_buf, q_slen);
@@ -4315,11 +4412,12 @@ struct Regime2BTowerLCH::Impl {
             const bool zero_copy_planar = (use_planar && !has_gl8_conj);
             const uint32_t mapped_k = has_spillover ? bulk_k : K;
 
-            // NW-7a (R2-3A): 1-STLB-pass 256-shard pure-GF(2^8) deferred-shear HighRate GF16 encoder!
-            // Zero-copy sub_r4_cantor_inv_from_ptrs_gfni / sub_r8_inv_from_ptrs_gfni for T in {4,8,16,32,64}
-            // with +0 B workspace growth (reusing validated encode workspace + distinct parity_shards[0..T-1]!).
-            if (!has_spillover && zero_copy_planar && pure_gf8_lo256 &&
-                block_dim >= 2u && block_dim <= 6u && M == T && parity_write_mask == nullptr &&
+            // NW-7a (R2-3A / C-3c): 1-STLB-pass 256/1024-shard pure-GF(2^8) deferred-shear HighRate GF16 encoder!
+            // Bounded strictly to T <= 128 (block_dim in [2..6]: st_begin=0/256-shard; block_dim==7: st_begin=2/1024-shard).
+            const bool enc_defer_gf16_256 = (pure_gf8_lo256 && block_dim >= 2u && block_dim <= 6u);
+            const bool enc_defer_gf16_1024 = (pure_gf8_st2_lo1024 && block_dim == 7u);
+            if (!has_spillover && zero_copy_planar && (enc_defer_gf16_256 || enc_defer_gf16_1024) &&
+                M == T && parity_write_mask == nullptr &&
                 shard_bytes >= 64u && (shard_bytes & size_t{63u}) == 0u &&
                 (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread)) {
                 const size_t meta = metadata_scratch_bytes();
@@ -4351,24 +4449,27 @@ struct Regime2BTowerLCH::Impl {
                         ? req
                         : workspace.capacity_bytes();
                 if (par_distinct && eff_cap >= static_cast<size_t>(2u) * static_cast<size_t>(T) * size_t{64u}) {
+                    const uint32_t st_begin = enc_defer_gf16_1024 ? 2u : 0u;
+                    const uint32_t grp_bits = enc_defer_gf16_1024 ? 10u : 8u;
+                    const uint32_t lo_mask = (uint32_t{1} << grp_bits) - 1u;
                     const size_t half_ws = (eff_cap >> 1u) & ~size_t(63u);
                     uint8_t* leaf_buf = workspace.data();
                     uint8_t* hi_buf = workspace.data() + half_ws;
                     const size_t buf_cap = std::min<size_t>(half_ws, size_t{368640u});
                     const size_t sub_step = choose_conflict_free_sub64(shard_bytes, T, buf_cap);
-                    const uint32_t blks_per_grp = uint32_t{256u} >> block_dim;
+                    const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - block_dim);
                     const uint32_t num_blks = n_par >> block_dim;
                     bool acc_init = false;
                     uint32_t blk = 1u;
                     while (blk < num_blks) {
                         const uint32_t pos0 = (blk - 1u) * T;
                         if (pos0 >= mapped_k) break;
-                        const uint32_t cur_hi = (blk * T) >> 8u;
+                        const uint32_t cur_hi = (blk * T) >> grp_bits;
                         uint32_t blk_end = blk + 1u;
                         while (blk_end < num_blks && (blk_end - blk) < blks_per_grp) {
                             const uint32_t pb = (blk_end - 1u) * T;
                             if (pb >= mapped_k) break;
-                            if (((blk_end * T) >> 8u) != cur_hi) break;
+                            if (((blk_end * T) >> grp_bits) != cur_hi) break;
                             ++blk_end;
                         }
                         for (size_t sub = 0u; sub < shard_bytes; sub += sub_step) {
@@ -4378,9 +4479,16 @@ struct Regime2BTowerLCH::Impl {
                             for (uint32_t b_idx = blk; b_idx < blk_end; ++b_idx) {
                                 const uint32_t pos = (b_idx - 1u) * T;
                                 const uint32_t take = std::min<uint32_t>(T, mapped_k - pos);
-                                const uint32_t lo = (b_idx * T) & 255u;
-                                apply_leaf_gf8_from_ptrs(leaf_buf, block_dim, lo, data_shards.sub(pos),
-                                                         nullptr, take, 0u, data_base_off + sub, slen);
+                                const uint32_t blk_shift = b_idx * T;
+                                const uint32_t lo = blk_shift & lo_mask;
+                                if (enc_defer_gf16_1024) {
+                                    apply_leaf_gf8_from_ptrs_st2_128(leaf_buf, lo, blk_shift,
+                                                                     data_shards.sub(pos), nullptr, take,
+                                                                     0u, data_base_off + sub, slen);
+                                } else {
+                                    apply_leaf_gf8_from_ptrs(leaf_buf, block_dim, lo, data_shards.sub(pos),
+                                                             nullptr, take, 0u, data_base_off + sub, slen);
+                                }
                                 if (!hi_init) {
                                     copy_mem_avx2(hi_buf, leaf_buf, t_slen);
                                     hi_init = true;
@@ -4389,7 +4497,8 @@ struct Regime2BTowerLCH::Impl {
                                 }
                             }
                             if (hi_init) {
-                                apply_deferred_shear_gf16(hi_buf, block_dim, cur_hi << 8u, slen);
+                                apply_deferred_shear_gf16(hi_buf, st_begin, block_dim,
+                                                          cur_hi << grp_bits, slen);
                                 for (uint32_t r = 0u; r < T; ++r) {
                                     uint8_t* dst_r = parity_shards[r] + sub;
                                     const uint8_t* src_r = hi_buf + static_cast<size_t>(r) * slen;
@@ -5743,8 +5852,9 @@ struct Regime2BTowerLCH::Impl {
             (defer_par_reencode || eff_ep_out_bary > 0u) ? false : effective_nt_for(shard_bytes, pool);
 
         const bool use_defer_crop_st =
-            can_crop_bulk && pure_gf8_lo256 && q_dim >= 2u && q_dim <= 6u &&
-            block_dim > q_dim && (block >> q_dim) <= 1024u;
+            can_crop_bulk && block_dim > q_dim && (block >> q_dim) <= 1024u &&
+            ((pure_gf8_lo256 && q_dim >= 2u && q_dim <= 6u) ||
+             (pure_gf8_st2_lo1024 && q_dim == 7u));
 
         auto run_alg5_tile = [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
                                  SpinBarrier* bar, size_t custom_sub_bytes) {

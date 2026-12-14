@@ -437,6 +437,14 @@ struct ScheduleConfig {
     uint32_t num_threads = 1;
     ParallelStrategy parallel_strategy = ParallelStrategy::ShardChunkParallel;
     AlgebraicBasis basis{};
+    // Normalized legacy schedule snapshot for +0 B all-S' workspace clamping (C-2a).
+    bool             has_legacy_schedule   = false;
+    uint32_t         legacy_num_threads    = 1;
+    uint32_t         legacy_chunk_bytes    = 4096;
+    uint32_t         legacy_l2_tile_shards = 0;
+    uint32_t         legacy_l3_tile_shards = 0;
+    bool             legacy_use_smt        = false;
+    ParallelStrategy legacy_strategy       = ParallelStrategy::SingleThread;
 };
 
 // Reusable 64-byte aligned scratch workspace owned by the caller so hot encode/decode

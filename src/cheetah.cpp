@@ -385,12 +385,13 @@ inline CheetahEngine resolve_canonical_auto_engine(uint32_t K, uint32_t R) noexc
     return CHEETAH_ENGINE_TOWER_LCH;
 }
 
-// Compute active Direct worker count strictly in size_t (>= 128 KiB/thread,
-// single-CCD capped only when total_data_bytes < 2 MiB; never wraps on 64-bit).
-inline uint32_t compute_direct_active_threads(uint32_t K,
-                                              size_t shard_bytes,
-                                              uint32_t max_threads,
-                                              uint32_t cores_per_ccd) noexcept {
+// Legacy Direct active worker formula (HEAD baseline: >= 128 KiB/thread of data
+// bytes K * S, single-CCD capped when K * S < 2 MiB) used to preserve +0 B workspace
+// on PortableDirectGF256 / PortableDirectGF65536 under AUTO scheduling.
+inline uint32_t compute_legacy_direct_active_threads(uint32_t K,
+                                                     size_t shard_bytes,
+                                                     uint32_t max_threads,
+                                                     uint32_t cores_per_ccd) noexcept {
     if (max_threads <= 1u) return 1u;
     const size_t k_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(K));
     const size_t total_data_bytes =
@@ -404,6 +405,57 @@ inline uint32_t compute_direct_active_threads(uint32_t K,
     }
     return static_cast<uint32_t>(
         std::min<size_t>(static_cast<size_t>(max_threads), max_useful));
+}
+
+// Compute active Direct worker count strictly in size_t (>= 64 KiB/thread of total
+// stripe bytes (K + M) * S, single-CCD capped only when total_stripe_bytes < 768 KiB).
+inline uint32_t compute_direct_active_threads(uint32_t K,
+                                              uint32_t M,
+                                              size_t shard_bytes,
+                                              uint32_t max_threads,
+                                              uint32_t cores_per_ccd) noexcept {
+    if (max_threads <= 1u) return 1u;
+    const size_t n_sz =
+        std::max<size_t>(size_t{1u}, static_cast<size_t>(K) + static_cast<size_t>(M));
+    const size_t total_stripe_bytes =
+        (shard_bytes > std::numeric_limits<size_t>::max() / n_sz)
+            ? std::numeric_limits<size_t>::max()
+            : n_sz * shard_bytes;
+    size_t max_useful = std::max<size_t>(size_t{1u}, total_stripe_bytes / (size_t{64u} * 1024u));
+    if (total_stripe_bytes < (size_t{768u} * 1024u) && cores_per_ccd > 0u &&
+        max_useful > static_cast<size_t>(cores_per_ccd)) {
+        max_useful = static_cast<size_t>(cores_per_ccd);
+    }
+    return static_cast<uint32_t>(
+        std::min<size_t>(static_cast<size_t>(max_threads), max_useful));
+}
+
+// Compute occupancy-aware Regime1 active worker count strictly in size_t.
+inline uint32_t compute_regime1_active_threads(uint32_t N,
+                                               size_t shard_bytes,
+                                               uint32_t max_threads,
+                                               uint32_t phys_cores,
+                                               uint32_t cores_per_ccd) noexcept {
+    if (max_threads <= 1u) return 1u;
+    const size_t n_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(N));
+    const size_t total_bytes =
+        (shard_bytes > std::numeric_limits<size_t>::max() / n_sz)
+            ? std::numeric_limits<size_t>::max()
+            : n_sz * shard_bytes;
+    const size_t min_slice =
+        (shard_bytes < size_t{4096u})
+            ? size_t{192u}
+            : ((shard_bytes == size_t{4096u}) ? size_t{512u} : size_t{4096u});
+    const size_t occ_by_slice = std::max<size_t>(size_t{1u}, shard_bytes / min_slice);
+    const size_t occ_by_total = std::max<size_t>(size_t{1u}, total_bytes / (size_t{16u} * 1024u));
+    const uint32_t domain_cap =
+        (total_bytes <= (size_t{2u} * 1024u * 1024u))
+            ? std::max<uint32_t>(1u, cores_per_ccd)
+            : std::max<uint32_t>(1u, phys_cores);
+    const size_t cap = std::min<size_t>(
+        {static_cast<size_t>(max_threads), static_cast<size_t>(domain_cap),
+         occ_by_slice, occ_by_total});
+    return static_cast<uint32_t>(std::max<size_t>(size_t{1u}, cap));
 }
 
 inline CheetahResult validate_counts(uint32_t K, uint32_t R) noexcept {
@@ -507,6 +559,8 @@ CheetahResult build_plan_internal(uint32_t K,
 
     ScheduleConfig sc{};
     PinningPolicy pinning = PinningPolicy::PhysicalPackedByCcd;
+    bool has_legacy_direct_cap = false;
+    uint32_t leg_direct_threads = 1u;
 
     if (N > 65536u) {
         // Large-N (65,537 .. 16,777,216) short-circuit:
@@ -556,24 +610,58 @@ CheetahResult build_plan_internal(uint32_t K,
                           : PinningPolicy::PhysicalSpreadAcrossCcds;
         }
 
-        // Small-N Direct thread sizing (>= 128 KiB/thread):
-        // - For total_data_bytes < 2 MiB (L3-resident), pack into 1 CCD (eliminating cross-CCD
-        //   thrashing while preserving 8T on 16+4 @ 64 KiB and 5T on 10+4 @ 64 KiB).
-        // - For total_data_bytes >= 2 MiB (DRAM-bandwidth bound, e.g. 16+4 @ 256 KiB / 1 MiB),
-        //   spread across CCDs up to min(phys_cores, total_data_bytes / 128 KiB) for full DRAM BW!
+        // Snapshot of the topology-normalized legacy Regime1 schedule (C-2a +0 B WS clamp).
+        bool has_legacy_r1 = false;
+        uint32_t leg_r1_threads = 1u;
+        uint32_t leg_r1_cb = 4096u;
+        uint32_t leg_r1_l2 = 0u;
+        uint32_t leg_r1_l3 = 0u;
+        bool leg_r1_use_smt = false;
+        ParallelStrategy leg_r1_strat = ParallelStrategy::SingleThread;
+
+        // Small-N Direct thread sizing (>= 64 KiB/thread of total stripe bytes (K + R) * S):
+        // - For total_hint_bytes < 768 KiB (L3-resident), pack onto 1 CCD.
+        // - For total_hint_bytes >= 768 KiB, spread physical cores across CCDs.
         // - For explicit opts.num_threads > 0, keep the requested pool size (preserving O(1)-in-S
         //   workspace_bytes and plan reuse across larger S).
         if (canonical_engine == CHEETAH_ENGINE_DIRECT) {
-            const size_t k_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(K));
+            const size_t n_sz =
+                std::max<size_t>(size_t{1u}, static_cast<size_t>(K) + static_cast<size_t>(R));
             const size_t total_hint_bytes =
-                (safe_hint > std::numeric_limits<size_t>::max() / k_sz)
+                (safe_hint > std::numeric_limits<size_t>::max() / n_sz)
                     ? std::numeric_limits<size_t>::max()
-                    : k_sz * safe_hint;
+                    : n_sz * safe_hint;
             if (opts.num_threads == 0u) {
                 const uint32_t phys_cap = std::min<uint32_t>(
                     hw_cpus, static_cast<uint32_t>(std::max(1, topo.num_physical_cores)));
+                // Capture topology-normalized legacy Direct thread count (+0 B WS on Portable Direct).
+                const size_t k_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(K));
+                const size_t leg_data_bytes =
+                    (safe_hint > std::numeric_limits<size_t>::max() / k_sz)
+                        ? std::numeric_limits<size_t>::max()
+                        : k_sz * safe_hint;
+                uint32_t lt = compute_legacy_direct_active_threads(
+                    K, safe_hint, phys_cap, cores_per_ccd);
+                PinningPolicy lpin = PinningPolicy::PhysicalPackedByCcd;
+                if (lt <= 1u) {
+                    lpin = PinningPolicy::PhysicalPackedByCcd;
+                } else if (lt > static_cast<uint32_t>(topo.num_physical_cores)) {
+                    lpin = PinningPolicy::SmtPackedByCcd;
+                } else if (leg_data_bytes < (size_t{2u} * 1024u * 1024u)) {
+                    lpin = PinningPolicy::PhysicalPackedByCcd;
+                } else {
+                    lpin = PinningPolicy::PhysicalSpreadAcrossCcds;
+                }
+                lt = std::max<uint32_t>(1u, std::min<uint32_t>(lt, hw_cpus));
+                if (lt > 1u) {
+                    const std::vector<int> lcpus = topo.select_cpus(static_cast<int>(lt), lpin);
+                    lt = std::max<uint32_t>(1u, static_cast<uint32_t>(lcpus.size()));
+                }
+                has_legacy_direct_cap = true;
+                leg_direct_threads = lt;
+
                 eff_threads =
-                    compute_direct_active_threads(K, safe_hint, phys_cap, cores_per_ccd);
+                    compute_direct_active_threads(K, R, safe_hint, phys_cap, cores_per_ccd);
                 strat = (eff_threads <= 1u) ? ParallelStrategy::SingleThread
                                             : ParallelStrategy::ShardChunkParallel;
                 cb = dispatch::detail::clamp_chunk_64(4096u, safe_hint);
@@ -583,10 +671,55 @@ CheetahResult build_plan_internal(uint32_t K,
                 pinning = PinningPolicy::PhysicalPackedByCcd;
             } else if (eff_threads > static_cast<uint32_t>(topo.num_physical_cores)) {
                 pinning = PinningPolicy::SmtPackedByCcd;
-            } else if (total_hint_bytes < (size_t{2u} * 1024u * 1024u)) {
+            } else if (total_hint_bytes < (size_t{768u} * 1024u)) {
                 pinning = PinningPolicy::PhysicalPackedByCcd;
             } else {
                 pinning = PinningPolicy::PhysicalSpreadAcrossCcds;
+            }
+        } else if (canonical_engine == CHEETAH_ENGINE_GF256_LCH && opts.num_threads == 0u) {
+            // Capture the exact topology-normalized legacy schedule BEFORE applying
+            // occupancy-aware Regime1 overrides so Regime1GF256LCH & PortableLCHGF256
+            // enforce `new_ws(S') <= legacy_ws(S')` (+0 B WS) across every shard size S'.
+            uint32_t lt = std::max<uint32_t>(1u, std::min<uint32_t>(eff_threads, hw_cpus));
+            ParallelStrategy ls = strat;
+            bool lsmt = (lt > static_cast<uint32_t>(topo.num_physical_cores));
+            const std::vector<int> lcpus =
+                (lt > 1u) ? topo.select_cpus(static_cast<int>(lt), pinning)
+                          : std::vector<int>{};
+            if (lt > 1u) {
+                lt = std::max<uint32_t>(1u, static_cast<uint32_t>(lcpus.size()));
+            }
+            if (lt <= 1u) {
+                ls = ParallelStrategy::SingleThread;
+                lsmt = false;
+            }
+            const uint32_t lcb = dispatch::detail::clamp_chunk_64(cb, safe_hint);
+            has_legacy_r1 = true;
+            leg_r1_threads = lt;
+            leg_r1_cb = lcb;
+            leg_r1_l2 = 0u;
+            leg_r1_l3 = 0u;
+            leg_r1_use_smt = lsmt;
+            leg_r1_strat = ls;
+
+            const uint32_t phys_cap = std::min<uint32_t>(
+                hw_cpus, static_cast<uint32_t>(std::max(1, topo.num_physical_cores)));
+            const size_t n_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(N));
+            const size_t total_hint_bytes =
+                (safe_hint > std::numeric_limits<size_t>::max() / n_sz)
+                    ? std::numeric_limits<size_t>::max()
+                    : n_sz * safe_hint;
+            eff_threads = compute_regime1_active_threads(
+                N, safe_hint, hw_cpus, phys_cap, cores_per_ccd);
+            cb = dispatch::detail::clamp_chunk_64(4096u, safe_hint);
+            if (eff_threads <= 1u) {
+                strat = ParallelStrategy::SingleThread;
+                pinning = PinningPolicy::PhysicalPackedByCcd;
+            } else {
+                strat = ParallelStrategy::ShardChunkParallel;
+                pinning = (total_hint_bytes <= (size_t{2u} * 1024u * 1024u))
+                              ? PinningPolicy::PhysicalPackedByCcd
+                              : PinningPolicy::PhysicalSpreadAcrossCcds;
             }
         }
 
@@ -609,6 +742,15 @@ CheetahResult build_plan_internal(uint32_t K,
             case CHEETAH_ENGINE_GF256_LCH:
                 sc = make_portable_r1_config(N, K, StageRadix::Radix8, strat, eff_threads, cb);
                 sc.use_smt = (eff_threads > static_cast<uint32_t>(topo.num_physical_cores));
+                if (has_legacy_r1) {
+                    sc.has_legacy_schedule = true;
+                    sc.legacy_num_threads = leg_r1_threads;
+                    sc.legacy_chunk_bytes = leg_r1_cb;
+                    sc.legacy_l2_tile_shards = leg_r1_l2;
+                    sc.legacy_l3_tile_shards = leg_r1_l3;
+                    sc.legacy_use_smt = leg_r1_use_smt;
+                    sc.legacy_strategy = leg_r1_strat;
+                }
                 break;
 
             case CHEETAH_ENGINE_TOWER_LCH:
@@ -723,7 +865,15 @@ CheetahResult build_plan_internal(uint32_t K,
         } else
 #endif
         {
-            plan->codec = cheetah_core::portable::make_portable_codec(sc, eff_isa);
+            ScheduleConfig sc_port = sc;
+            if (has_legacy_direct_cap && sc_port.family == CodecFamily::Regime0_AffineGFNI) {
+                sc_port.num_threads = std::min<uint32_t>(sc_port.num_threads, leg_direct_threads);
+                if (sc_port.num_threads <= 1u) {
+                    sc_port.parallel_strategy = ParallelStrategy::SingleThread;
+                    sc_port.use_smt = false;
+                }
+            }
+            plan->codec = cheetah_core::portable::make_portable_codec(sc_port, eff_isa);
         }
         if (!plan->codec) {
             return CHEETAH_PLATFORM_UNSUPPORTED;

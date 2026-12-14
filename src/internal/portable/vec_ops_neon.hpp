@@ -2463,6 +2463,38 @@ struct NeonOps {
         return out;
     }
 
+    static uint32_t scale_xor_cmp_gf8(const uint8_t* src,
+                                      const uint8_t* cmp,
+                                      size_t nbytes,
+                                      uint8_t c) noexcept {
+        if (nbytes == 0u) return 0u;
+        if (c == 0u) return or_reduce(cmp, nbytes);
+        if (c == 1u) return xor_cmp_or_reduce(src, cmp, nbytes);
+        const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[c], kSplitNibbleTbl.hi[c]);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        uint8x16_t a0 = vdupq_n_u8(0u);
+        uint8x16_t a1 = vdupq_n_u8(0u);
+        size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            const uint8x16_t m0 = neon_gf_mul_vec(vld1q_u8(src + i), tbl, mask_0f);
+            const uint8x16_t m1 = neon_gf_mul_vec(vld1q_u8(src + i + 16u), tbl, mask_0f);
+            a0 = vorrq_u8(a0, veorq_u8(m0, vld1q_u8(cmp + i)));
+            a1 = vorrq_u8(a1, veorq_u8(m1, vld1q_u8(cmp + i + 16u)));
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            const uint8x16_t m0 = neon_gf_mul_vec(vld1q_u8(src + i), tbl, mask_0f);
+            a0 = vorrq_u8(a0, veorq_u8(m0, vld1q_u8(cmp + i)));
+        }
+        uint8_t out = neon_h_or_u8(vorrq_u8(a0, a1));
+        const uint8_t* lo_p = kSplitNibbleTbl.lo[c];
+        const uint8_t* hi_p = kSplitNibbleTbl.hi[c];
+        for (; i < nbytes; ++i) {
+            const uint8_t prod = static_cast<uint8_t>(lo_p[src[i] & 0x0Fu] ^ hi_p[src[i] >> 4u]);
+            out = static_cast<uint8_t>(out | static_cast<uint8_t>(prod ^ cmp[i]));
+        }
+        return out;
+    }
+
     static void xor3_buf(uint8_t* __restrict dst,
                          const uint8_t* __restrict a,
                          const uint8_t* __restrict b,

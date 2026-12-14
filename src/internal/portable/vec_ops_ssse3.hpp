@@ -1251,6 +1251,45 @@ struct Ssse3Ops {
         return out;
     }
 
+    CHEETAH_NOINLINE static uint32_t scale_xor_cmp_gf8(const uint8_t* src,
+                                                       const uint8_t* cmp,
+                                                       size_t nbytes,
+                                                       uint8_t c) noexcept {
+        if (nbytes == 0u) return 0u;
+        if (c == 0u) return or_reduce(cmp, nbytes);
+        if (c == 1u) return xor_cmp_or_reduce(src, cmp, nbytes);
+        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[c]));
+        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[c]));
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        __m128i a0 = _mm_setzero_si128();
+        __m128i a1 = _mm_setzero_si128();
+        size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            const __m128i m0 = ssse3_gf_mul_vec(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i)), lo_tbl, hi_tbl, mask_0f);
+            const __m128i m1 = ssse3_gf_mul_vec(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16u)), lo_tbl, hi_tbl, mask_0f);
+            a0 = _mm_or_si128(a0, _mm_xor_si128(
+                m0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(cmp + i))));
+            a1 = _mm_or_si128(a1, _mm_xor_si128(
+                m1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(cmp + i + 16u))));
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            const __m128i m0 = ssse3_gf_mul_vec(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i)), lo_tbl, hi_tbl, mask_0f);
+            a0 = _mm_or_si128(a0, _mm_xor_si128(
+                m0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(cmp + i))));
+        }
+        uint8_t out = ssse3_h_or_u8(_mm_or_si128(a0, a1));
+        const uint8_t* lo_p = kSplitNibbleTbl.lo[c];
+        const uint8_t* hi_p = kSplitNibbleTbl.hi[c];
+        for (; i < nbytes; ++i) {
+            const uint8_t prod = static_cast<uint8_t>(lo_p[src[i] & 0x0Fu] ^ hi_p[src[i] >> 4u]);
+            out = static_cast<uint8_t>(out | static_cast<uint8_t>(prod ^ cmp[i]));
+        }
+        return out;
+    }
+
     CHEETAH_NOINLINE static void xor3_buf(uint8_t* __restrict dst,
                                           const uint8_t* __restrict a,
                                           const uint8_t* __restrict b,

@@ -119,6 +119,9 @@ public:
     uint32_t block_size() const noexcept;
     uint32_t f4_pair_mask() const noexcept;
     bool use_nt_stores() const noexcept;
+    uint32_t aligned_spillover_u() const noexcept;
+    bool set_aligned_spillover_u(uint32_t u) noexcept;
+    void set_force_cauchy_spillover(bool force_cauchy) noexcept;
 
 private:
     struct Impl;
@@ -132,9 +135,17 @@ private:
 
 // Factory hook matching src/optimizer/level2_systems_hc.cpp (`make_regime1_codec(sc)`).
 std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config);
+std::unique_ptr<IErasureCodec> make_regime1_codec_with_spill(
+    const ScheduleConfig& config,
+    bool force_cauchy_spillover,
+    uint32_t aligned_u_override = 0u);
 
 #if defined(CHEETAH_HAS_AVX512_GFNI)
 std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config);
+std::unique_ptr<IErasureCodec> make_regime1_codec_avx512_with_spill(
+    const ScheduleConfig& config,
+    bool force_cauchy_spillover,
+    uint32_t aligned_u_override = 0u);
 #endif
 
 }  // namespace cheetah_core

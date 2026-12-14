@@ -131,8 +131,27 @@ struct PoolDiagCounters {
     uint64_t evictions = 0u;
     uint64_t ccd0_team_dispatches = 0u;
 };
+struct PoolRankTimestamp {
+    uint32_t rank = 0u;
+    uint32_t tid = 0u;
+    int cpu_id = -1;
+    uint8_t futex_woke = 0u;
+    uint64_t wake_send_ns = 0u;
+    uint64_t start_ns = 0u;
+    uint64_t done_ns = 0u;
+    uint64_t join_seen_ns = 0u;
+};
+struct PoolDispatchTrace {
+    uint32_t active_threads = 0u;
+    int caller_cpu = -1;
+    uint64_t dispatch_start_ns = 0u;
+    uint64_t join_complete_ns = 0u;
+    std::vector<PoolRankTimestamp> ranks;
+};
 PoolDiagCounters get_pool_diag() noexcept;
 void reset_pool_diag() noexcept;
+void set_pool_trace_enabled(bool enabled) noexcept;
+PoolDispatchTrace get_last_pool_dispatch_trace();
 #endif
 
 // ============================================================================
@@ -487,6 +506,12 @@ private:
         uint32_t task_count = 1;              // Synchronized via wake_epoch -> done_epoch
         std::exception_ptr worker_exception;  // Synchronized via done_epoch release/acquire
         bool worker_aborted = false;          // Synchronized via done_epoch release/acquire
+#if defined(CHEETAH_ENABLE_POOL_DIAG)
+        uint64_t diag_start_ns = 0u;          // Synchronized via done_epoch release/acquire
+        uint64_t diag_done_ns = 0u;           // Synchronized via done_epoch release/acquire
+        int diag_exec_cpu = -1;               // Synchronized via done_epoch release/acquire
+        bool diag_trace_active = false;       // Snapshotted before wake_epoch publish
+#endif
     };
     std::unique_ptr<WorkerSlot[]> worker_slots_;
 
