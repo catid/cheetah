@@ -25,7 +25,9 @@
 #include "core/regime1_gf256_lch.hpp"
 #include "core/regime2b_tower_lch.hpp"
 #include "core/topology.hpp"
+#include "portable/portable_factory.hpp"
 #include "regime0/regime0_kernels_gfni.hpp"
+#include "regime2b/regime2b_kernels_gfni.hpp"
 #else
 #define CHEETAH_TEST_HAS_X86_NATIVE 0
 #endif
@@ -1137,6 +1139,394 @@ void test_regime2b_gf16_lch(bool has_avx512, PinnedThreadPool* pool4) {
     (void)has_avx512;
 }
 
+// ============================================================================
+// [5b/6] Mode A Cycle-1 C-3d W1: AVX512_GFNI tower_r8_* & PhiLCH16 (1536,512)
+// ============================================================================
+
+void test_cycle1_c3d_w1_tower_r8(bool has_avx512, PinnedThreadPool* pool4) {
+    std::printf("[5b/6] Cycle-1 C-3d W1 AVX512_GFNI tower_r8_* & PhiLCH16 (1536,512) / (256,32)...\n");
+    const bool san = under_sanitizer();
+
+    // 1. Direct unit tests for all 6 new r2b_avx512_gfni::tower_r8_*_gfni kernels vs r2b_gfni r2 reference!
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (has_avx512) {
+        const uint16_t tw_cases[3][7] = {
+            {0x0000u, 0x0000u, 0x005Au, 0x0000u, 0x0001u, 0x00C3u, 0x4A19u},  // tw7[0] == Zero
+            {0x007Du, 0x1B23u, 0x0001u, 0x9F11u, 0x0000u, 0x2C74u, 0x8E35u},  // tw7[0] == Subfield
+            {0x5A3Cu, 0xD129u, 0x00E4u, 0x7712u, 0x3B91u, 0x0001u, 0xF0A6u},  // tw7[0] == General
+        };
+        auto ref_r8_fwd = [](uint8_t* base, size_t step, const TowerTwiddle* tw7, size_t bytes) {
+            for (size_t i = 0u; i < 4u; ++i) {
+                r2b_gfni::tower_r2_fwd_gfni(base + i * step, base + (i + 4u) * step, tw7[0], bytes, 0u, 1u);
+            }
+            for (size_t i = 0u; i < 2u; ++i) {
+                r2b_gfni::tower_r2_fwd_gfni(base + i * step, base + (i + 2u) * step, tw7[1], bytes, 0u, 1u);
+                r2b_gfni::tower_r2_fwd_gfni(base + (i + 4u) * step, base + (i + 6u) * step, tw7[2], bytes, 0u, 1u);
+            }
+            for (size_t i = 0u; i < 4u; ++i) {
+                r2b_gfni::tower_r2_fwd_gfni(base + (2u * i) * step, base + (2u * i + 1u) * step,
+                                            tw7[3u + i], bytes, 0u, 1u);
+            }
+        };
+        auto ref_r8_inv = [](uint8_t* base, size_t step, const TowerTwiddle* tw7, size_t bytes) {
+            for (size_t i = 0u; i < 4u; ++i) {
+                r2b_gfni::tower_r2_inv_gfni(base + (2u * i) * step, base + (2u * i + 1u) * step,
+                                            tw7[3u + i], bytes, 0u, 1u);
+            }
+            for (size_t i = 0u; i < 2u; ++i) {
+                r2b_gfni::tower_r2_inv_gfni(base + i * step, base + (i + 2u) * step, tw7[1], bytes, 0u, 1u);
+                r2b_gfni::tower_r2_inv_gfni(base + (i + 4u) * step, base + (i + 6u) * step, tw7[2], bytes, 0u, 1u);
+            }
+            for (size_t i = 0u; i < 4u; ++i) {
+                r2b_gfni::tower_r2_inv_gfni(base + i * step, base + (i + 4u) * step, tw7[0], bytes, 0u, 1u);
+            }
+        };
+
+        for (size_t bytes : {size_t{64u}, size_t{128u}, size_t{192u}, size_t{512u}, size_t{4096u}}) {
+            const size_t step = bytes + 64u;
+            AlignedBuffer src_buf = allocate_aligned_buffer(8u * step, false, false);
+            AlignedBuffer acc_init = allocate_aligned_buffer(8u * step, false, false);
+            AlignedBuffer poison_src = allocate_aligned_buffer(step, false, false);
+            std::memset(poison_src.ptr, 0xA5, step);
+            auto splitmix64 = [](uint64_t& x) noexcept -> uint64_t {
+                uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+                z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31u);
+            };
+            for (size_t r = 0u; r < 8u; ++r) {
+                uint64_t s_src = (uint64_t{0xC1D4A501ULL} << 32u) ^
+                                 (static_cast<uint64_t>(r) * 0x9E3779B97F4A7C15ULL) ^
+                                 (static_cast<uint64_t>(bytes) * 0xD1B54A32D192ED03ULL);
+                uint64_t s_acc = (uint64_t{0x5A17E902ULL} << 32u) ^
+                                 (static_cast<uint64_t>(r) * 0xBF58476D1CE4E5B9ULL) ^
+                                 (static_cast<uint64_t>(bytes) * 0x94D049BB133111EBULL);
+                for (size_t b = 0u; b < step; ++b) {
+                    src_buf.ptr[r * step + b] = static_cast<uint8_t>(splitmix64(s_src) >> 24u);
+                    acc_init.ptr[r * step + b] = static_cast<uint8_t>(splitmix64(s_acc) >> 24u);
+                }
+            }
+            for (int tc = 0; tc < 3; ++tc) {
+                TowerTwiddle tw7[7];
+                for (int k = 0; k < 7; ++k) tw7[k] = make_tower_twiddle(tw_cases[tc][k], kDefaultTowerAlpha);
+
+                // fwd / inv / fwd_oop / inv_xor_acc
+                AlignedBuffer ref_f = allocate_aligned_buffer(8u * step, false, false);
+                AlignedBuffer got_f = allocate_aligned_buffer(8u * step, false, false);
+                AlignedBuffer got_oop = allocate_aligned_buffer(8u * step, false, false);
+                AlignedBuffer ref_i = allocate_aligned_buffer(8u * step, false, false);
+                AlignedBuffer got_i = allocate_aligned_buffer(8u * step, false, false);
+                AlignedBuffer ref_x = allocate_aligned_buffer(8u * step, false, false);
+                AlignedBuffer got_x = allocate_aligned_buffer(8u * step, false, false);
+                std::memcpy(ref_f.ptr, src_buf.ptr, 8u * step);
+                std::memcpy(got_f.ptr, src_buf.ptr, 8u * step);
+                std::memset(got_oop.ptr, 0xCC, 8u * step);
+                std::memcpy(ref_i.ptr, src_buf.ptr, 8u * step);
+                std::memcpy(got_i.ptr, src_buf.ptr, 8u * step);
+                std::memcpy(ref_x.ptr, acc_init.ptr, 8u * step);
+                std::memcpy(got_x.ptr, acc_init.ptr, 8u * step);
+
+                ref_r8_fwd(ref_f.ptr, step, tw7, bytes);
+                r2b_avx512_gfni::tower_r8_fwd_gfni(got_f.ptr, step, tw7, bytes);
+                r2b_avx512_gfni::tower_r8_fwd_oop_gfni(got_oop.ptr, src_buf.ptr, step, tw7, bytes);
+                CHECK(std::memcmp(got_f.ptr, ref_f.ptr, 8u * step) == 0);
+                for (size_t r = 0u; r < 8u; ++r) {
+                    CHECK(std::memcmp(got_oop.ptr + r * step, ref_f.ptr + r * step, bytes) == 0);
+                }
+
+                ref_r8_inv(ref_i.ptr, step, tw7, bytes);
+                r2b_avx512_gfni::tower_r8_inv_gfni(got_i.ptr, step, tw7, bytes);
+                CHECK(std::memcmp(got_i.ptr, ref_i.ptr, 8u * step) == 0);
+                // Guard against degenerate/periodic inputs collapsing butterfly rows to zero.
+                for (size_t r = 0u; r < 8u; ++r) {
+                    uint8_t row_or = 0u;
+                    for (size_t b = 0u; b < bytes; ++b) row_or |= ref_i.ptr[r * step + b];
+                    CHECK(row_or != 0u);
+                }
+
+                for (size_t r = 0u; r < 8u; ++r) {
+                    for (size_t b = 0u; b < bytes; ++b) {
+                        ref_x.ptr[r * step + b] ^= ref_i.ptr[r * step + b];
+                    }
+                }
+                r2b_avx512_gfni::tower_r8_inv_xor_acc_gfni(got_x.ptr, src_buf.ptr, step, tw7, bytes);
+                CHECK(std::memcmp(got_x.ptr, ref_x.ptr, 8u * step) == 0);
+
+                // fwd_to_ptrs & inv_from_ptrs with full, sparse, and all 8 single-bit masks,
+                // BOTH nullptr and populated sentinel unmasked slots, plus nt_store + sfence_x86()!
+                for (uint8_t mask : {uint8_t{0xFFu}, uint8_t{0xA5u}, uint8_t{0x01u}, uint8_t{0x02u},
+                                     uint8_t{0x04u}, uint8_t{0x08u}, uint8_t{0x10u}, uint8_t{0x20u},
+                                     uint8_t{0x40u}, uint8_t{0x80u}, uint8_t{0x00u}}) {
+                    AlignedShards dst8(8u, bytes), ref_dst8(8u, bytes);
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        std::memset(ref_dst8.ptrs[r], static_cast<uint8_t>(0x40u + r), bytes);
+                        if ((mask >> r) & 1u) {
+                            std::memcpy(ref_dst8.ptrs[r], ref_f.ptr + static_cast<size_t>(r) * step, bytes);
+                        }
+                    }
+                    for (int null_unmasked = 0; null_unmasked < 2; ++null_unmasked) {
+                        uint8_t* dp[8];
+                        for (uint32_t r = 0u; r < 8u; ++r) {
+                            dp[r] = (((mask >> r) & 1u) || !null_unmasked) ? dst8.ptrs[r] : nullptr;
+                        }
+                        for (int nt_i = 0; nt_i < 2; ++nt_i) {
+                            for (uint32_t r = 0u; r < 8u; ++r) {
+                                std::memset(dst8.ptrs[r], static_cast<uint8_t>(0x40u + r), bytes);
+                            }
+                            r2b_avx512_gfni::tower_r8_fwd_to_ptrs_gfni(
+                                src_buf.ptr, step, dp, mask, tw7, bytes, nt_i != 0);
+                            if (nt_i != 0) r2b_avx512_gfni::sfence_x86();
+                            for (uint32_t r = 0u; r < 8u; ++r) {
+                                CHECK(std::memcmp(dst8.ptrs[r], ref_dst8.ptrs[r], bytes) == 0);
+                            }
+                        }
+                    }
+
+                    // inv_from_ptrs (both nullptr and non-zero poisoned pointers for absent slots!)
+                    AlignedBuffer ref_in(allocate_aligned_buffer(8u * step, false, false));
+                    AlignedBuffer got_in(allocate_aligned_buffer(8u * step, false, false));
+                    std::memset(ref_in.ptr, 0, 8u * step);
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        if ((mask >> r) & 1u) {
+                            std::memcpy(ref_in.ptr + static_cast<size_t>(r) * step,
+                                        src_buf.ptr + static_cast<size_t>(r) * step, bytes);
+                        }
+                    }
+                    ref_r8_inv(ref_in.ptr, step, tw7, bytes);
+                    for (int null_unmasked = 0; null_unmasked < 2; ++null_unmasked) {
+                        const uint8_t* sp[8];
+                        for (uint32_t r = 0u; r < 8u; ++r) {
+                            if ((mask >> r) & 1u) {
+                                sp[r] = src_buf.ptr + static_cast<size_t>(r) * step;
+                            } else {
+                                sp[r] = null_unmasked ? nullptr : poison_src.ptr;
+                            }
+                        }
+                        std::memset(got_in.ptr, 0xEE, 8u * step);
+                        r2b_avx512_gfni::tower_r8_inv_from_ptrs_gfni(got_in.ptr, step, sp, mask, tw7, bytes);
+                        for (uint32_t r = 0u; r < 8u; ++r) {
+                            CHECK(std::memcmp(got_in.ptr + static_cast<size_t>(r) * step,
+                                              ref_in.ptr + static_cast<size_t>(r) * step, bytes) == 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    // 2. Full PhiLCH16 (1536, 512) & (256, 32) encode parity vs independent Portable Scalar + decode
+    //    across 1T & 4T (ShardChunkParallel & ButterflyParallel), AVX2_GFNI & AVX512_GFNI, +0 B WS!
+    {
+        struct Case16 { uint32_t K; uint32_t M; std::vector<size_t> sizes; std::vector<uint32_t> es; };
+        const Case16 cases[] = {
+            {256u, 32u,
+             san ? std::vector<size_t>{64u, 192u, 4096u} : std::vector<size_t>{64u, 192u, 4096u},
+             {1u, 16u, 32u}},
+            {1536u, 512u,
+             san ? std::vector<size_t>{64u, 192u, 4096u} : std::vector<size_t>{64u, 192u, 4096u, 65536u},
+             {1u, 16u, 128u, 512u}},
+        };
+
+        for (const auto& cs : cases) {
+            const uint32_t N = cs.K + cs.M;
+            for (size_t S : cs.sizes) {
+                AlignedShards orig(N, S), ref(N, S);
+                orig.fill_deterministic(cs.K, 0xC1010000u ^ cs.K ^ static_cast<uint32_t>(S));
+                ref.copy_from(orig);
+
+                // Independent Portable Scalar reference encode
+                {
+                    auto sc_ref = make_default_regime2b_config(N, cs.K);
+                    auto c_scalar = portable::make_portable_codec(sc_ref, CHEETAH_ISA_SCALAR);
+                    CodecWorkspace rws;
+                    rws.ensure(c_scalar->workspace_bytes(S), false, false);
+                    std::vector<const uint8_t*> dp(cs.K);
+                    std::vector<uint8_t*> pp(cs.M);
+                    for (uint32_t j = 0u; j < cs.K; ++j) dp[j] = ref.ptrs[j];
+                    for (uint32_t r = 0u; r < cs.M; ++r) pp[r] = ref.ptrs[cs.K + r];
+                    CHECK(c_scalar->encode(dp.data(), pp.data(), S, rws, nullptr) == CodecStatus::Ok);
+                }
+
+                // Test AVX2_GFNI and AVX512_GFNI across 1T, 4T ShardChunkParallel, and 4T ButterflyParallel!
+                struct ExecCfg { bool avx512; uint32_t nt; ParallelStrategy ps; };
+                std::vector<ExecCfg> cfgs = {
+                    {false, 1u, ParallelStrategy::SingleThread},
+                    {false, 4u, ParallelStrategy::ShardChunkParallel},
+                };
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+                if (has_avx512) {
+                    cfgs.push_back({true, 1u, ParallelStrategy::SingleThread});
+                    cfgs.push_back({true, 4u, ParallelStrategy::ShardChunkParallel});
+                    if (S <= 4096u) {
+                        cfgs.push_back({true, 4u, ParallelStrategy::ButterflyParallel});
+                    }
+                }
+#endif
+                for (const auto& ec : cfgs) {
+                    auto sc = make_default_regime2b_config(
+                        N, cs.K, kDefaultTowerAlpha, true, StageRadix::Radix8, ec.ps, ec.nt, 4096u);
+                    std::unique_ptr<IErasureCodec> codec;
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+                    if (ec.avx512) codec = make_regime2b_codec_avx512(sc);
+                    else
+#endif
+                    codec = make_regime2b_codec(sc);
+                    PinnedThreadPool* pl = (ec.nt > 1u) ? pool4 : nullptr;
+
+                    // Bit-exact encode parity vs Portable Scalar!
+                    AlignedShards work(N, S);
+                    work.copy_from(orig);
+                    for (uint32_t r = 0u; r < cs.M; ++r) std::memset(work.ptrs[cs.K + r], 0xEE, S);
+                    encode_orig(*codec, work, pl);
+                    for (uint32_t r = 0u; r < cs.M; ++r) {
+                        CHECK(std::memcmp(work.ptrs[cs.K + r], ref.ptrs[cs.K + r], S) == 0);
+                    }
+
+                    // Decode checks (E in {1, 16, 128, 512})
+                    for (uint32_t e : cs.es) {
+                        if (S >= 65536u && !ec.avx512 && e > 16u) continue;
+                        std::vector<uint8_t> mask(N, 0u);
+                        const uint32_t stride = std::max<uint32_t>(1u, cs.K / (e + 1u));
+                        for (uint32_t i = 0u; i < e; ++i) {
+                            uint32_t idx = (i * stride + 5u) % cs.K;
+                            while (mask[idx]) idx = (idx + 1u) % cs.K;
+                            mask[idx] = 1u;
+                        }
+                        verify_codec_mask(*codec, ref, mask, DecodeMode::RecoverDataOnly, pl);
+                        if (e == 16u || e == cs.M) {
+                            verify_codec_mask(*codec, ref, mask, DecodeMode::RecoverAllErased, pl);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact frozen Cycle-0 +0 B workspace contract verification for (1536, 512) via public C API!
+        // Derive exact expected tile size from live discover_topology() (matching Regime2BTowerLCH::Impl
+        // + checked_staging_prefix_bytes) so non-1 MiB L2 AVX-512-GFNI CPUs (e.g. 2 MiB L2 Sapphire/
+        // Granite Rapids or Zen 5) pass while still asserting literal Zen 4 1 MiB L2 values when matched.
+        if (has_avx512) {
+            const HardwareTopology full_topo = discover_topology();
+            const int avail_cpus = filter_topology_by_affinity(full_topo).num_logical_cpus;
+            const auto align64_sz = [](size_t n) noexcept -> size_t {
+                return (n + size_t{63u}) & ~size_t{63u};
+            };
+            constexpr size_t kN16 = 2048u;
+            constexpr size_t kRows16 = 1024u;
+            constexpr size_t kMeta16 = 20608u;
+            const size_t staging_prefix = std::max(
+                align64_sz(kN16 * sizeof(uint8_t*)) + align64_sz(kN16),
+                align64_sz(size_t{1536u} * sizeof(const uint8_t*)) +
+                    align64_sz(size_t{512u} * sizeof(uint8_t*)));
+            const size_t l2_core = (full_topo.caches.l2_bytes >= (size_t{256u} << 10u))
+                                       ? full_topo.caches.l2_bytes
+                                       : (size_t{1024u} << 10u);
+            const size_t l3_ccd = (full_topo.caches.l3_bytes_per_ccd >= (size_t{1u} << 20u))
+                                      ? full_topo.caches.l3_bytes_per_ccd
+                                      : (size_t{32u} << 20u);
+            const uint32_t hw_ccds = std::max<uint32_t>(1u, static_cast<uint32_t>(full_topo.num_ccds));
+            const size_t l2_cap = (((l2_core * 5u) / 8u) / kRows16) & ~size_t{63u};
+            const uint32_t eff_ccds8 = std::max<uint32_t>(1u, std::min<uint32_t>(8u, hw_ccds));
+            const size_t t_per_ccd8 = (size_t{8u} + eff_ccds8 - 1u) / eff_ccds8;
+            const size_t l3_cap8 = (((l3_ccd * 5u) / 8u) / (t_per_ccd8 * kRows16)) & ~size_t{63u};
+            for (size_t S : {size_t{4096u}, size_t{65536u}}) {
+                size_t base1 = std::min<size_t>(S, 4096u);
+                if (l2_cap >= 512u) {
+                    base1 = std::min(base1, l2_cap);
+                } else {
+                    const size_t l3_cap1 = ((l3_ccd / 2u) / kRows16) & ~size_t{63u};
+                    base1 = std::min(base1, std::max<size_t>(512u, l3_cap1));
+                }
+                const size_t tile1 = std::min(S, std::max<size_t>(64u, base1));
+                const size_t exp1 = staging_prefix + kMeta16 + kRows16 * tile1;
+
+                const size_t per_t8 = (S / 8u) & ~size_t{63u};
+                size_t base8 = std::min<size_t>(S, 4096u);
+                base8 = std::min(base8, std::max<size_t>(64u, per_t8));
+                base8 = std::min(base8, std::max<size_t>(256u, l2_cap));
+                base8 = std::min(base8, std::max<size_t>(64u, l3_cap8));
+                const size_t tile8 = std::min(S, std::max<size_t>(64u, base8));
+                const size_t slabs8 = std::min<size_t>((S + tile8 - 1u) / tile8, size_t{8u});
+                const size_t exp8 = staging_prefix + kMeta16 + slabs8 * kRows16 * tile8;
+
+                if (l2_core == (size_t{1024u} << 10u) && l3_cap8 >= 640u && sizeof(uint8_t*) == 8u) {
+                    CHECK(exp1 == 694400u);
+                    CHECK(exp8 == (S == 4096u ? size_t{4233344u} : size_t{5281920u}));
+                }
+
+                CheetahOptions opts = cheetah_options_default();
+                opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+                opts.cpu_isa = CHEETAH_ISA_AVX512_GFNI;
+                opts.num_threads = 1u;
+                CheetahPlan* p1 = nullptr;
+                CHECK(cheetah_plan_create(1536u, 512u, S, &opts, &p1) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_workspace_bytes(p1, S) == exp1);
+                cheetah_plan_destroy(p1);
+                if (avail_cpus >= 8) {
+                    opts.num_threads = 8u;
+                    CheetahPlan* p8 = nullptr;
+                    CHECK(cheetah_plan_create(1536u, 512u, S, &opts, &p8) == CHEETAH_SUCCESS);
+                    CHECK(cheetah_plan_workspace_bytes(p8, S) == exp8);
+                    cheetah_plan_destroy(p8);
+                }
+            }
+
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+            // 8T cooperative ButterflyParallel + ShardChunkParallel (1536, 512) S=4096 check
+            // across both affine_shift=0 (GF256-collapsed sub) and affine_shift=0x8400 (full tower stages 6-8)!
+            if (avail_cpus >= 8) {
+                constexpr uint32_t K8 = 1536u, M8 = 512u, N8 = K8 + M8;
+                constexpr size_t S8 = 4096u;
+                PinnedThreadPool pool8(8, PinningPolicy::PhysicalPackedByCcd, nullptr,
+                                       /*pin_caller_thread=*/false);
+                AlignedShards orig8(N8, S8), ref8(N8, S8);
+                orig8.fill_deterministic(K8, 0xC1081536u);
+                for (uint32_t shift8 : {uint32_t{0u}, uint32_t{0x8400u}}) {
+                    ref8.copy_from(orig8);
+                    {
+                        auto sc_ref = make_default_regime2b_config(N8, K8);
+                        sc_ref.basis.affine_shift = shift8;
+                        auto c_scalar = portable::make_portable_codec(sc_ref, CHEETAH_ISA_SCALAR);
+                        CodecWorkspace rws;
+                        rws.ensure(c_scalar->workspace_bytes(S8), false, false);
+                        std::vector<const uint8_t*> dp(K8);
+                        std::vector<uint8_t*> pp(M8);
+                        for (uint32_t j = 0u; j < K8; ++j) dp[j] = ref8.ptrs[j];
+                        for (uint32_t r = 0u; r < M8; ++r) pp[r] = ref8.ptrs[K8 + r];
+                        CHECK(c_scalar->encode(dp.data(), pp.data(), S8, rws, nullptr) == CodecStatus::Ok);
+                    }
+                    for (ParallelStrategy ps : {ParallelStrategy::ShardChunkParallel,
+                                                ParallelStrategy::ButterflyParallel}) {
+                        auto sc8 = make_default_regime2b_config(
+                            N8, K8, kDefaultTowerAlpha, true, StageRadix::Radix8, ps, 8u, 4096u);
+                        sc8.basis.affine_shift = shift8;
+                        auto c8 = make_regime2b_codec_avx512(sc8);
+                        AlignedShards work8(N8, S8);
+                        work8.copy_from(orig8);
+                        for (uint32_t r = 0u; r < M8; ++r) std::memset(work8.ptrs[K8 + r], 0xEE, S8);
+                        encode_orig(*c8, work8, &pool8);
+                        for (uint32_t r = 0u; r < M8; ++r) {
+                            CHECK(std::memcmp(work8.ptrs[K8 + r], ref8.ptrs[K8 + r], S8) == 0);
+                        }
+                        for (uint32_t e : {16u, 512u}) {
+                            std::vector<uint8_t> mask(N8, 0u);
+                            const uint32_t stride = std::max<uint32_t>(1u, K8 / (e + 1u));
+                            for (uint32_t i = 0u; i < e; ++i) {
+                                uint32_t idx = (i * stride + 7u) % K8;
+                                while (mask[idx]) idx = (idx + 1u) % K8;
+                                mask[idx] = 1u;
+                            }
+                            verify_codec_mask(*c8, ref8, mask, DecodeMode::RecoverAllErased, &pool8);
+                        }
+                    }
+                }
+            }
+#endif
+        }
+    }
+}
+
 #endif  // CHEETAH_TEST_HAS_X86_NATIVE
 
 // ============================================================================
@@ -1723,6 +2113,7 @@ int main(int argc, char** argv) {
         test_xfer01_aliased_panels(has_avx512);
         test_regime1_gf8_lch(has_avx512, &pool4);
         test_regime2b_gf16_lch(has_avx512, &pool4);
+        test_cycle1_c3d_w1_tower_r8(has_avx512, &pool4);
     } else {
         std::printf("[SKIP] Host lacks GFNI; running wire vectors only.\n");
     }

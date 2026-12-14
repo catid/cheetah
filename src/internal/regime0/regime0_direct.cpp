@@ -660,9 +660,12 @@ void run_stripe_parallel_active(uint32_t active_t, size_t shard_bytes, PinnedThr
     if (shard_bytes == 0) {
         return;
     }
-    // Group S >= 64 KiB cold stripes into 4 KiB (64-stripe) page-aligned chunks with exact
-    // partial < 4 KiB tail support to eliminate cross-core 4K page sharing & DRAM row thrash.
-    const size_t unit_bytes = (shard_bytes >= size_t{65536u}) ? size_t{4096u} : size_t{64u};
+    // Group S >= 1 MiB into 4 KiB page-aligned chunks and S in [64 KiB, 1 MiB) into 512 B
+    // (8-cache-line) chunks so 63T/20T/14T partitions stay balanced (<= 1.17x vs 2.00x) and
+    // avoid 2D row-split double source reads, with exact partial-tail support.
+    const size_t unit_bytes = (shard_bytes >= size_t{1048576u})
+                                  ? size_t{4096u}
+                                  : ((shard_bytes >= size_t{65536u}) ? size_t{512u} : size_t{64u});
     const size_t num_units = (shard_bytes + unit_bytes - size_t{1u}) / unit_bytes;
     if (!pool || active_t <= 1u || num_units <= 1u) {
         fn(size_t{0}, shard_bytes);
@@ -693,7 +696,9 @@ void run_matmul_2d_parallel_active(uint32_t active_t,
     if (num_dst == 0 || tile_bytes == 0) {
         return;
     }
-    const size_t unit_bytes = (tile_bytes >= size_t{65536u}) ? size_t{4096u} : size_t{64u};
+    const size_t unit_bytes = (tile_bytes >= size_t{1048576u})
+                                  ? size_t{4096u}
+                                  : ((tile_bytes >= size_t{65536u}) ? size_t{512u} : size_t{64u});
     const size_t num_units = (tile_bytes + unit_bytes - size_t{1u}) / unit_bytes;
     if (!pool || active_t <= 1u || (num_units <= 1u && num_dst <= 1u)) {
         fn(uint32_t{0}, num_dst, size_t{0}, tile_bytes);
@@ -1117,7 +1122,8 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
         return CodecStatus::Ok;
     }
 
-    const bool use_nt = (shard_bytes >= size_t{262144u});
+    const bool use_nt =
+        (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && cfg_.N >= 12u);
     run_matmul_2d_parallel(cfg_.K, cfg_.M, shard_bytes, pool,
                            [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                                gf256_matmul_dispatch_range(
@@ -1378,7 +1384,8 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
         parity_mat_, cfg_.K, cfg_.M, is_raid5_fastpath_, is_raid6_fastpath_);
 
     bool parity_regenerated = false;
-    const bool use_nt = (shard_bytes >= size_t{262144u});
+    const bool use_nt =
+        (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && cfg_.N >= 12u);
 
     if (ed > 0) {
         if (sp < ed) {
@@ -3187,7 +3194,8 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
             for (uint32_t b = 0u; b < ed; ++b) {
                 dsts[b] = shards[plan.desc.erased_data_indices[b]];
             }
-            const bool use_nt = (shard_bytes >= size_t{262144u});
+            const bool use_nt =
+                (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && N >= 12u);
             run_matmul_2d_parallel(K, ed, shard_bytes, pool,
                                    [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                                        gf256_matmul_dispatch_range(

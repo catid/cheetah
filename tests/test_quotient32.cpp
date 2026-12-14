@@ -118,6 +118,11 @@ std::vector<IsaEntry> detect_host_r2b32_isas() {
     }
 # endif
 #endif
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+    if (cheetah_detected_isa() == CHEETAH_ISA_NEON) {
+        out.push_back({"NEON", CHEETAH_ISA_NEON, portable::get_portable_kernels_neon().r2b32});
+    }
+#endif
     return out;
 }
 
@@ -1990,7 +1995,8 @@ void test_next_wave_nw2_nw6_nw7a(const std::vector<IsaEntry>& isas,
             verify_gf16_capi(10000u, 1000u, gf16_s, max_t, {8u, 16u, 32u, 64u}, false);
         }
         // P2-3: Forced-ISA cross-ISA GF16 decode differential (with Scalar encode oracle + cheetah_plan_isa check)!
-        for (CheetahCpuIsa isa : {CHEETAH_ISA_SCALAR, CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX512_GFNI}) {
+        for (CheetahCpuIsa isa : {CHEETAH_ISA_SCALAR, CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX512_GFNI,
+                                  CHEETAH_ISA_NEON}) {
             verify_gf16_capi(10000u, 1000u, 192u, 1u, {8u, 16u, 32u}, !san && (isa != CHEETAH_ISA_SCALAR), isa);
         }
         // P2-5: GF16 RecoverAllErased straddling next_pow2(e_d + e_p) == T_eff (e_p = 504 vs 505, e_d = 8)!
@@ -2310,6 +2316,7 @@ void test_wave1_c3a_c3b_c3c(const std::vector<IsaEntry>& isas,
             if (std::strcmp(isa.name, "SSSE3") == 0) CHECK(std::strcmp(sec_name, "SSSE3") == 0);
             if (std::strcmp(isa.name, "AVX2") == 0) CHECK(std::strcmp(sec_name, "AVX2") == 0);
             if (std::strcmp(isa.name, "AVX512") == 0) CHECK(std::strcmp(sec_name, "AVX512") == 0);
+            if (std::strcmp(isa.name, "NEON") == 0) CHECK(std::strcmp(sec_name, "NEON") == 0);
         }
 #if defined(CHEETAH_HAS_AVX512_PORTABLE) && defined(CHEETAH_HAS_X86_SIMD) && \
     (defined(__x86_64__) || defined(_M_X64))
@@ -2553,7 +2560,8 @@ void test_wave1_c3a_c3b_c3c(const std::vector<IsaEntry>& isas,
                 CHECK(isa.kt->deferred_shear_ops == nullptr);
             } else if (std::strcmp(isa.name, "SSSE3") == 0 ||
                        std::strcmp(isa.name, "AVX2") == 0 ||
-                       std::strcmp(isa.name, "AVX512") == 0) {
+                       std::strcmp(isa.name, "AVX512") == 0 ||
+                       std::strcmp(isa.name, "NEON") == 0) {
                 CHECK(isa.kt->loc_ops == nullptr);
                 CHECK(isa.kt->deferred_shear_ops != nullptr);
                 CHECK(isa.kt->deferred_shear_ops->tower32_r2_rows_lin != nullptr);
@@ -2776,6 +2784,291 @@ void test_wave1_c3a_c3b_c3c(const std::vector<IsaEntry>& isas,
     }
 }
 
+// ============================================================================
+// Suite 10: Mode A Cycle-1 C-3d W2 (PreparedRepairPlan Precomp Toom-2.5/Sub16)
+//           & Priority-2 Non-GFNI 65537+16 Pure-GF8 Deferred-Shear Parity
+// ============================================================================
+
+void test_cycle1_c3d_w2_and_non_gfni_shear(const std::vector<IsaEntry>& isas,
+                                           const r2b32::R2B32KernelTable* best_kt,
+                                           const HardwareTopology& eff_topo,
+                                           uint32_t max_t) {
+    std::printf("[10/10] Cycle-1 C-3d W2 PreparedRepairPlan Precomp & P2 65537+16 Non-GFNI Shear...\n");
+    const bool san = under_sanitizer();
+    std::unique_ptr<PinnedThreadPool> pool;
+    if (max_t > 1u) {
+        auto cpus = eff_topo.select_cpus(static_cast<int>(max_t), PinningPolicy::PhysicalPackedByCcd);
+        if (cpus.size() >= 2u) pool = std::make_unique<PinnedThreadPool>(cpus, &eff_topo, false);
+    }
+    const uint32_t eff_mt = pool ? pool->num_threads() : 1u;
+
+    // 1. W2 PreparedRepairPlan (128, 16) across ALL live ISAs, default & custom (alpha, beta),
+    //    e in {1, 2, 4, 8, 16}, S in {64, 128, 192, 1472, 4096}, 1T & MT!
+    {
+        constexpr uint32_t K = 128u, M = 16u, N = K + M;
+        const std::vector<size_t> sizes = san
+            ? std::vector<size_t>{64u, 192u, 1472u}
+            : std::vector<size_t>{64u, 128u, 192u, 1472u, 4096u};
+        for (size_t S : sizes) {
+            AlignedShards ref(N, S);
+            ref.fill_deterministic(K, 0xC1020001u ^ static_cast<uint32_t>(S));
+            Regime2BTowerLCH32 ref_c(make_regime2b32_config(N, K, 1u, 4096u), best_kt);
+            CodecWorkspace rws = make_workspace(ref_c, S, false, false);
+            encode_shards(ref_c, ref, rws, nullptr);
+
+            for (const auto& isa : isas) {
+                for (uint32_t nt : {1u, eff_mt}) {
+                    if (nt > 1u && (eff_mt == 1u || isa.c_isa == CHEETAH_ISA_SCALAR)) continue;
+                    PinnedThreadPool* pl = (nt > 1u) ? pool.get() : nullptr;
+                    Regime2BTowerLCH32 codec(make_regime2b32_config(N, K, nt, 4096u), isa.kt);
+                    CodecWorkspace ws = make_workspace(codec, S, false, false);
+                    AlignedShards work(N, S);
+                    work.copy_from(ref);
+                    for (uint32_t e : {1u, 2u, 4u, 8u, 16u}) {
+                        std::vector<uint8_t> mask(N, 0u);
+                        for (uint32_t i = 0u; i < e; ++i) mask[(i * 7u + 3u) % K] = 1u;
+                        verify_decode_and_prepared(codec, ref, work, mask,
+                                                   DecodeMode::RecoverDataOnly, ws, pl, true);
+                        if (e == 4u || e == 16u) {
+                            verify_decode_and_prepared(codec, ref, work, mask,
+                                                       DecodeMode::RecoverAllErased, ws, pl, true);
+                        }
+                    }
+                    // Mixed data (12) + parity (4)
+                    {
+                        std::vector<uint8_t> mask(N, 0u);
+                        for (uint32_t i = 0u; i < 12u; ++i) mask[(i * 9u + 1u) % K] = 1u;
+                        mask[K + 0u] = mask[K + 5u] = mask[K + 10u] = mask[K + 15u] = 1u;
+                        verify_decode_and_prepared(codec, ref, work, mask,
+                                                   DecodeMode::RecoverAllErased, ws, pl, true);
+                    }
+                }
+            }
+        }
+
+        // Custom non-default (alpha=0x21, beta=0x2100) PreparedRepairPlan check across ALL live ISAs:
+        //  (a) (512, 16) with affine_shift=0 (N=528 > 256 -> GF(2^16) points, exercises custom alpha
+        //      in sub16_packed / bary32_accum_sub16_precomp) AND affine_shift=0x00010100
+        //      (pts_gf16_ok == false -> exercises custom alpha/beta in !default_tower hi32 fallback);
+        //  (b) (65537, 16) with N=65553 > 65536 (genuine GF(2^32)\GF(2^16) point differences so BOTH
+        //      alpha=0x21 and beta=0x2100 affect parity AND PreparedRepairPlan exercises sub16_packed
+        //      + !default_tower hi32 fallback simultaneously!).
+        {
+            const size_t S = 192u;
+            constexpr uint32_t Kc = 512u, Mc = 16u, Nc = Kc + Mc;
+            for (uint32_t shift : {uint32_t{0u}, uint32_t{0x00010100u}}) {
+                ScheduleConfig sc_cust = make_regime2b32_config(Nc, Kc, 1u, 4096u);
+                sc_cust.basis.tower_alpha = 0x21u;
+                sc_cust.basis.deg4_extension_poly = 0x2100u;
+                sc_cust.basis.affine_shift = shift;
+                Regime2BTowerLCH32 ref_cust(sc_cust, best_kt);
+                AlignedShards ref(Nc, S);
+                ref.fill_deterministic(Kc, 0xC102BD00u ^ shift);
+                CodecWorkspace rws = make_workspace(ref_cust, S, false, false);
+                encode_shards(ref_cust, ref, rws, nullptr);
+
+                // Prove non-degeneracy: encoding the same data with default (alpha=0x20, beta=0x2000)
+                // at the same affine_shift MUST produce distinct parity!
+                {
+                    ScheduleConfig sc_def = make_regime2b32_config(Nc, Kc, 1u, 4096u);
+                    sc_def.basis.affine_shift = shift;
+                    Regime2BTowerLCH32 ref_def_codec(sc_def, best_kt);
+                    AlignedShards ref_def(Nc, S);
+                    ref_def.fill_deterministic(Kc, 0xC102BD00u ^ shift);
+                    CodecWorkspace dws = make_workspace(ref_def_codec, S, false, false);
+                    encode_shards(ref_def_codec, ref_def, dws, nullptr);
+                    bool parity_differs = false;
+                    for (uint32_t r = 0u; r < Mc; ++r) {
+                        if (std::memcmp(ref.ptrs[Kc + r], ref_def.ptrs[Kc + r], S) != 0) {
+                            parity_differs = true;
+                            break;
+                        }
+                    }
+                    CHECK(parity_differs);
+                }
+
+                for (const auto& isa : isas) {
+                    Regime2BTowerLCH32 codec(sc_cust, isa.kt);
+                    CodecWorkspace ws = make_workspace(codec, S, false, false);
+                    AlignedShards work(Nc, S);
+                    work.copy_from(ref);
+                    for (uint32_t e : {4u, 8u, 16u}) {
+                        std::vector<uint8_t> mask(Nc, 0u);
+                        for (uint32_t i = 0u; i < e; ++i) mask[(i * 19u + 2u) % Kc] = 1u;
+                        verify_decode_and_prepared(codec, ref, work, mask,
+                                                   DecodeMode::RecoverDataOnly, ws, nullptr, true);
+                    }
+                }
+            }
+
+            // (65537, 16) custom (alpha=0x21, beta=0x2100) spanning GF(2^32)\GF(2^16)
+            {
+                constexpr uint32_t Kh = 65537u, Mh = 16u, Nh = Kh + Mh;
+                ScheduleConfig sc_cust = make_regime2b32_config(Nh, Kh, eff_mt, 4096u);
+                sc_cust.basis.tower_alpha = 0x21u;
+                sc_cust.basis.deg4_extension_poly = 0x2100u;
+                Regime2BTowerLCH32 ref_cust(sc_cust, best_kt);
+                AlignedShards ref(Nh, S);
+                for (uint32_t j = 0u; j < Kh; ++j) {
+                    uint8_t* p = ref.ptrs[j];
+                    const uint32_t tag = j * 0x9E3779B1u + 0xC1022100u;
+                    std::memset(p, static_cast<uint8_t>(tag & 0xFFu), S);
+                    std::memcpy(p, &tag, 4u);
+                    std::memcpy(p + S - 4u, &tag, 4u);
+                }
+                CodecWorkspace rws = make_workspace(ref_cust, S, false, false);
+                encode_shards(ref_cust, ref, rws, pool.get());
+
+                // Non-degeneracy check vs default (alpha=0x20, beta=0x2000)
+                {
+                    ScheduleConfig sc_def = make_regime2b32_config(Nh, Kh, eff_mt, 4096u);
+                    Regime2BTowerLCH32 ref_def_c(sc_def, best_kt);
+                    AlignedShards ref_def(Nh, S);
+                    ref_def.copy_from(ref);
+                    for (uint32_t r = 0u; r < Mh; ++r) std::memset(ref_def.ptrs[Kh + r], 0xEE, S);
+                    CodecWorkspace dws = make_workspace(ref_def_c, S, false, false);
+                    encode_shards(ref_def_c, ref_def, dws, pool.get());
+                    bool parity_differs = false;
+                    for (uint32_t r = 0u; r < Mh; ++r) {
+                        if (std::memcmp(ref.ptrs[Kh + r], ref_def.ptrs[Kh + r], S) != 0) {
+                            parity_differs = true;
+                            break;
+                        }
+                    }
+                    CHECK(parity_differs);
+                }
+
+                AlignedShards work(Nh, S);
+                for (const auto& isa : isas) {
+                    if (san && isa.kt != best_kt && isa.c_isa != CHEETAH_ISA_SCALAR) continue;
+                    const uint32_t nt = (isa.c_isa == CHEETAH_ISA_SCALAR) ? 1u : eff_mt;
+                    PinnedThreadPool* pl = (nt > 1u) ? pool.get() : nullptr;
+                    ScheduleConfig sc_isa = sc_cust;
+                    sc_isa.num_threads = nt;
+                    Regime2BTowerLCH32 codec(sc_isa, isa.kt);
+                    CodecWorkspace ws = make_workspace(codec, S, false, false);
+                    work.copy_from(ref);
+                    for (uint32_t e : {4u, 8u, 16u}) {
+                        std::vector<uint8_t> mask(Nh, 0u);
+                        mask[Kh - 1u] = 1u;  // erase the GF(2^32)\GF(2^16) shard!
+                        for (uint32_t i = 1u; i < e; ++i) mask[(i * 4099u + 7u) % (Kh - 1u)] = 1u;
+                        verify_decode_and_prepared(codec, ref, work, mask,
+                                                   DecodeMode::RecoverDataOnly, ws, pl, true);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. W2 PreparedRepairPlan + Priority-2 Pure-GF8 256-Shard Deferred Shear on (65537, 16)
+    //    across ALL live SIMD ISAs (SSSE3, AVX2, AVX512, AVX2_GFNI, AVX512_GFNI), 1T & MT!
+    {
+        constexpr uint32_t K = 65537u, M = 16u, N = K + M;
+        const std::vector<size_t> sizes = san
+            ? std::vector<size_t>{128u, 192u}
+            : std::vector<size_t>{64u, 128u, 192u, 4096u};
+        for (size_t S : sizes) {
+            AlignedShards ref(N, S);
+            for (uint32_t j = 0u; j < K; ++j) {
+                uint8_t* p = ref.ptrs[j];
+                const uint32_t tag = j * 0x9E3779B1u + static_cast<uint32_t>(S) + 0xC1026553u;
+                std::memset(p, static_cast<uint8_t>(tag & 0xFFu), S);
+                std::memcpy(p, &tag, 4u);
+                std::memcpy(p + S - 4u, &tag, 4u);
+                p[S / 2u] = static_cast<uint8_t>((tag >> 8u) ^ (tag >> 24u));
+            }
+            Regime2BTowerLCH32 ref_c(make_regime2b32_config(N, K, eff_mt, 4096u), best_kt);
+            CodecWorkspace rws = make_workspace(ref_c, S, false, false);
+            encode_shards(ref_c, ref, rws, pool.get());
+
+            // Masks: e in {1, 4, 8, 15, 16} spread + mixed data/parity
+            std::vector<std::vector<uint8_t>> masks;
+            for (uint32_t e : {1u, 4u, 8u, 15u, 16u}) {
+                std::vector<uint8_t> m(N, 0u);
+                for (uint32_t i = 0u; i < e; ++i) m[(i * 4093u + 17u) % K] = 1u;
+                masks.push_back(std::move(m));
+            }
+            {   // Mixed data (12, incl. K-1 spillover boundary!) + parity (4)
+                std::vector<uint8_t> m(N, 0u);
+                m[0u] = m[255u] = m[256u] = m[65535u] = m[65536u] = 1u;
+                for (uint32_t i = 0u; i < 7u; ++i) m[1000u + i * 7777u] = 1u;
+                m[K + 0u] = m[K + 5u] = m[K + 11u] = m[K + 15u] = 1u;
+                masks.push_back(std::move(m));
+            }
+
+            AlignedShards work(N, S);
+            for (const auto& isa : isas) {
+                if (isa.c_isa == CHEETAH_ISA_SCALAR) continue;
+                const std::vector<uint32_t> t_list = (S >= 4096u && eff_mt > 1u)
+                    ? std::vector<uint32_t>{1u, eff_mt}
+                    : (eff_mt > 1u ? std::vector<uint32_t>{1u, eff_mt} : std::vector<uint32_t>{1u});
+                for (uint32_t nt : t_list) {
+                    // Keep S=4096 1T fast on SSSE3/AVX2 while still testing 1T+MT on AVX512/AVX2/SSSE3
+                    if (S >= 4096u && nt == 1u && isa.c_isa == CHEETAH_ISA_AVX2_GFNI) continue;
+                    PinnedThreadPool* pl = (nt > 1u) ? pool.get() : nullptr;
+                    Regime2BTowerLCH32 codec(make_regime2b32_config(N, K, nt, 4096u), isa.kt);
+                    CodecWorkspace ws = make_workspace(codec, S, false, false);
+
+                    // Encode bit-exact parity vs best_kt (AVX512_GFNI)!
+                    work.copy_from(ref);
+                    for (uint32_t r = 0u; r < M; ++r) std::memset(work.ptrs[K + r], 0xEE, S);
+                    encode_shards(codec, work, ws, pl);
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        CHECK(std::memcmp(work.ptrs[K + r], ref.ptrs[K + r], S) == 0);
+                    }
+
+                    // Decode + PreparedRepairPlan parity!
+                    for (size_t mi = 0u; mi < masks.size(); ++mi) {
+                        if (S >= 4096u && (mi == 1u || mi == 3u)) continue;
+                        verify_decode_and_prepared(codec, ref, work, masks[mi],
+                                                   DecodeMode::RecoverDataOnly, ws, pl, true);
+                        if (mi == 2u || mi == 4u || mi == 5u) {
+                            verify_decode_and_prepared(codec, ref, work, masks[mi],
+                                                       DecodeMode::RecoverAllErased, ws, pl, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact frozen Cycle-0 +0 B workspace contract verification via public C API (65537+16 S=4096)
+        // Parameterized by sizeof(uint8_t*) so both 64-bit (763,264 / 1,680,768 B) and 32-bit ARMv7 NEON
+        // (501,056 / 1,418,560 B) assert exact +0 B parity against checked_staging_prefix_bytes(K, M)!
+        const auto align64_sz = [](size_t n) noexcept -> size_t {
+            return (n + size_t{63u}) & ~size_t{63u};
+        };
+        const size_t staging_prefix = std::max(
+            align64_sz(static_cast<size_t>(N) * sizeof(uint8_t*)) + align64_sz(static_cast<size_t>(N)),
+            align64_sz(static_cast<size_t>(K) * sizeof(const uint8_t*)) +
+                align64_sz(static_cast<size_t>(M) * sizeof(uint8_t*)));
+        const size_t exp_ws1 = staging_prefix + size_t{173184u};
+        const size_t exp_ws8 = staging_prefix + size_t{1090688u};
+        if constexpr (sizeof(uint8_t*) == 8u) {
+            CHECK(exp_ws1 == 763264u);
+            CHECK(exp_ws8 == 1680768u);
+        }
+        const int avail_cpus = eff_topo.num_logical_cpus;
+        for (const auto& isa : isas) {
+            if (isa.c_isa == CHEETAH_ISA_SCALAR) continue;
+            CheetahOptions opts = cheetah_options_default();
+            opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+            opts.cpu_isa = isa.c_isa;
+            opts.num_threads = 1u;
+            CheetahPlan* p1 = nullptr;
+            CHECK(cheetah_plan_create(K, M, 4096u, &opts, &p1) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_workspace_bytes(p1, 4096u) == exp_ws1);
+            cheetah_plan_destroy(p1);
+            if (avail_cpus >= 8) {
+                opts.num_threads = 8u;
+                CheetahPlan* p8 = nullptr;
+                CHECK(cheetah_plan_create(K, M, 4096u, &opts, &p8) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_workspace_bytes(p8, 4096u) == exp_ws8);
+                cheetah_plan_destroy(p8);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2799,6 +3092,7 @@ int main() {
     test_next_wave_nw2_nw6_nw7a(isas, best_kt, eff_topo, max_t);
     test_track3b_toom25_hookup(isas, eff_topo, max_t);
     test_wave1_c3a_c3b_c3c(isas, best_kt, eff_topo, max_t);
+    test_cycle1_c3d_w2_and_non_gfni_shear(isas, best_kt, eff_topo, max_t);
 
     std::printf("ALL QUOTIENT32 TESTS PASSED (%llu checks)!\n",
                 static_cast<unsigned long long>(g_checks.load()));

@@ -1124,6 +1124,16 @@ CHEETAH_NOINLINE void gf256_r4_cantor_inv_from_ptrs_t(uint8_t* __restrict dst_ba
     for (; pos + 128 <= bytes; pos += 128) {
         __m512i a0, a1, a2, a3, b0, b1, b2, b3;
         if constexpr (AllValid) {
+            if (bytes >= 4096u && bytes - pos > 576u) {
+                _mm_prefetch(reinterpret_cast<const char*>(s0 + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s0 + pos + 576u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s1 + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s1 + pos + 576u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s2 + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s2 + pos + 576u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s3 + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s3 + pos + 576u), _MM_HINT_NTA);
+            }
             a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0 + pos));
             b0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0 + pos + 64));
             a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s1 + pos));
@@ -2019,15 +2029,16 @@ CHEETAH_NOINLINE void gf256_r8_inv_from_ptrs_t(uint8_t* __restrict dst_base,
         __m512i b0, b1, b2, b3, b4, b5, b6, b7;
         if constexpr (AllValid) {
             const size_t spos = src_off + pos;
+            const bool do_pf = (bytes >= 4096u && bytes - pos > 576u);
             const uint8_t* s;
-            s = src_ptrs[0] + spos; a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
-            s = src_ptrs[1] + spos; a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
-            s = src_ptrs[2] + spos; a2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
-            s = src_ptrs[3] + spos; a3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
-            s = src_ptrs[4] + spos; a4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
-            s = src_ptrs[5] + spos; a5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
-            s = src_ptrs[6] + spos; a6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
-            s = src_ptrs[7] + spos; a7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
+            s = src_ptrs[0] + spos; if (do_pf) { _mm_prefetch(reinterpret_cast<const char*>(s + 512u), _MM_HINT_NTA); _mm_prefetch(reinterpret_cast<const char*>(s + 576u), _MM_HINT_NTA); } a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
+            s = src_ptrs[1] + spos; if (do_pf) { _mm_prefetch(reinterpret_cast<const char*>(s + 512u), _MM_HINT_NTA); _mm_prefetch(reinterpret_cast<const char*>(s + 576u), _MM_HINT_NTA); } a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
+            s = src_ptrs[2] + spos; if (do_pf) { _mm_prefetch(reinterpret_cast<const char*>(s + 512u), _MM_HINT_NTA); _mm_prefetch(reinterpret_cast<const char*>(s + 576u), _MM_HINT_NTA); } a2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
+            s = src_ptrs[3] + spos; if (do_pf) { _mm_prefetch(reinterpret_cast<const char*>(s + 512u), _MM_HINT_NTA); _mm_prefetch(reinterpret_cast<const char*>(s + 576u), _MM_HINT_NTA); } a3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
+            s = src_ptrs[4] + spos; if (do_pf) { _mm_prefetch(reinterpret_cast<const char*>(s + 512u), _MM_HINT_NTA); _mm_prefetch(reinterpret_cast<const char*>(s + 576u), _MM_HINT_NTA); } a4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
+            s = src_ptrs[5] + spos; if (do_pf) { _mm_prefetch(reinterpret_cast<const char*>(s + 512u), _MM_HINT_NTA); _mm_prefetch(reinterpret_cast<const char*>(s + 576u), _MM_HINT_NTA); } a5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
+            s = src_ptrs[6] + spos; if (do_pf) { _mm_prefetch(reinterpret_cast<const char*>(s + 512u), _MM_HINT_NTA); _mm_prefetch(reinterpret_cast<const char*>(s + 576u), _MM_HINT_NTA); } a6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
+            s = src_ptrs[7] + spos; if (do_pf) { _mm_prefetch(reinterpret_cast<const char*>(s + 512u), _MM_HINT_NTA); _mm_prefetch(reinterpret_cast<const char*>(s + 576u), _MM_HINT_NTA); } a7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
         } else {
             const uint8_t* s;
             s = lanes[0].base + (pos & lanes[0].idx_mask); a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s)); b0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s + 64));
@@ -3501,6 +3512,12 @@ CHEETAH_NOINLINE void gf256_r2_inv_from_ptrs_gfni(uint8_t* __restrict dst_x,
     if (tw == 0u) {
         size_t pos = 0;
         for (; pos + 128 <= bytes; pos += 128) {
+            if (bytes >= 4096u && bytes - pos > 576u) {
+                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 576u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 576u), _MM_HINT_NTA);
+            }
             const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
             const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos + 64));
             const __m512i y0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos));
@@ -3527,6 +3544,12 @@ CHEETAH_NOINLINE void gf256_r2_inv_from_ptrs_gfni(uint8_t* __restrict dst_x,
     if (tw == 1u) {
         size_t pos = 0;
         for (; pos + 128 <= bytes; pos += 128) {
+            if (bytes >= 4096u && bytes - pos > 576u) {
+                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 576u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 576u), _MM_HINT_NTA);
+            }
             const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
             const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos + 64));
             const __m512i y0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos));
@@ -3553,6 +3576,12 @@ CHEETAH_NOINLINE void gf256_r2_inv_from_ptrs_gfni(uint8_t* __restrict dst_x,
     const __m512i vw = zmm_broadcast_u8(tw);
     size_t pos = 0;
     for (; pos + 128 <= bytes; pos += 128) {
+        if (bytes >= 4096u && bytes - pos > 576u) {
+            _mm_prefetch(reinterpret_cast<const char*>(px + pos + 512u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char*>(px + pos + 576u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char*>(py + pos + 512u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char*>(py + pos + 576u), _MM_HINT_NTA);
+        }
         const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos));
         const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(px + pos + 64));
         const __m512i y0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(py + pos));

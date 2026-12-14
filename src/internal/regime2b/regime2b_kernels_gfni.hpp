@@ -455,6 +455,17 @@ void tower_r4_cantor_inv_xor_acc_gfni(uint8_t* acc_base, const uint8_t* tmp_base
 void tower_r4_decoupled_f4_fwd_prepared(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3, const DecoupledF4Prepared& prep, size_t bytes) noexcept;
 void tower_r4_decoupled_f4_inv_prepared(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3, const DecoupledF4Prepared& prep, size_t bytes) noexcept;
 
+// Fused 3-stage GF(2^16) Tower Radix-8 butterflies (C-3d W1; 64B-planar ALTMAP, bytes % 64 == 0).
+// Preconditions: row_step / stride >= bytes; out-of-place / pointer-fused outputs disjoint from inputs
+// and mutually disjoint; tw7[0..6] = {st2, st1_lo, st1_hi, st0_0, st0_1, st0_2, st0_3};
+// `present_mask` bit i == 0 treats src8[i] as zero (never dereferenced); `write_mask` bit i == 0 skips dst8[i].
+void tower_r8_fwd_gfni(uint8_t* base, size_t row_step, const TowerTwiddle* tw7, size_t bytes) noexcept;
+void tower_r8_inv_gfni(uint8_t* base, size_t row_step, const TowerTwiddle* tw7, size_t bytes) noexcept;
+void tower_r8_fwd_oop_gfni(uint8_t* dst_base, const uint8_t* src_base, size_t row_step, const TowerTwiddle* tw7, size_t bytes) noexcept;
+void tower_r8_fwd_to_ptrs_gfni(const uint8_t* src_base, size_t src_stride, uint8_t* const* dst8, uint8_t write_mask, const TowerTwiddle* tw7, size_t bytes, bool nt_store) noexcept;
+void tower_r8_inv_from_ptrs_gfni(uint8_t* dst_base, size_t dst_stride, const uint8_t* const* src8, uint8_t present_mask, const TowerTwiddle* tw7, size_t bytes) noexcept;
+void tower_r8_inv_xor_acc_gfni(uint8_t* acc_base, const uint8_t* tmp_base, size_t row_step, const TowerTwiddle* tw7, size_t bytes) noexcept;
+
 void bary_accum_1_gfni(uint8_t* __restrict dst0, const uint8_t* const* __restrict srcs, const TowerTwiddle* __restrict tw0, uint32_t count, size_t off, size_t len, bool first_batch, bool nt_store) noexcept;
 void bary_accum_2_gfni(uint8_t* __restrict dst0, uint8_t* __restrict dst1, const uint8_t* const* __restrict srcs, const TowerTwiddle* __restrict tw0, const TowerTwiddle* __restrict tw1, uint32_t count, size_t off, size_t len, bool first_batch, bool nt_store) noexcept;
 void bary_accum_3_gfni(uint8_t* const* __restrict dsts, const uint8_t* const* __restrict srcs, const TowerTwiddle* __restrict tw0, const TowerTwiddle* __restrict tw1, const TowerTwiddle* __restrict tw2, uint32_t count, size_t off, size_t len, bool first_batch, bool nt_store) noexcept;

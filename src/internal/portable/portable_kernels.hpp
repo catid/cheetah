@@ -103,7 +103,8 @@ struct PortableKernelTable {
     // Computes for r in [0, num_dst):
     //   dsts[r][dst_offset .. dst_offset + len) (^)= XOR_{j=0..num_src-1}
     //       tw[r * num_src + j] * srcs[j][src_offset .. src_offset + len)
-    // Requires len > 0, (len & 63) == 0, all pointers 64B-aligned.
+    // Requires len > 0, (len & 63) == 0, all payload shard buffers (dsts[r] + dst_offset,
+    // srcs[j] + src_offset) 64B-aligned.
     // When src_planar == false, each source is deinterleaved ONCE across all rows (M*K -> K).
     // When dst_planar == false, each output row is interleaved on store.
     void (*gf16_matmul)(uint8_t* const* __restrict dsts,
@@ -124,6 +125,20 @@ struct PortableKernelTable {
     void (*fwht_mul_mod65535_u16)(uint16_t* __restrict dst,
                                   const uint16_t* __restrict ker,
                                   uint32_t n) noexcept = nullptr;
+
+    // Optional zero-copy pointer-fused GF(2^8) Radix-4 ingress/egress for bounded q <= 128
+    // deferred-shear codecs (nullptr => memcpy + gf8_r4 fallback; nullptr entries in s[4]
+    // are treated as zero vectors and nullptr entries in d[4] skip storing).
+    // Preconditions: dst_base[0..3] (stride dst_row_step >= bytes) mutually disjoint and
+    // disjoint from non-null s[0..3] over [src_off, src_off + bytes); non-null d[0..3] (at
+    // dst_off) mutually disjoint and disjoint from src_base[0..3] (stride src_row_step >= bytes).
+    void (*gf8_r4_inv_from_ptrs)(uint8_t* __restrict dst_base, size_t dst_row_step,
+                                 const uint8_t* const s[4], size_t src_off, size_t bytes,
+                                 uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept = nullptr;
+    void (*gf8_r4_fwd_to_ptrs)(uint8_t* const d[4], size_t dst_off,
+                               const uint8_t* __restrict src_base, size_t src_row_step,
+                               size_t bytes,
+                               uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept = nullptr;
 };
 
 const PortableKernelTable& get_portable_kernels_scalar() noexcept;

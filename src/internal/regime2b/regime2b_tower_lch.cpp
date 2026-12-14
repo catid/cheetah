@@ -1557,19 +1557,36 @@ struct Regime2BTowerLCH::Impl {
             const uint32_t st_hi = q - 1u;
             const uint32_t st_mid = q - 2u;
             const uint32_t st_lo = q - 3u;
-            const uint8_t tw7[7] = {
-                stage_tw[st_hi][shift >> (st_hi + 1u)].k0,
-                stage_tw[st_mid][shift >> (st_mid + 1u)].k0,
-                stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)].k0,
-                stage_tw[st_lo][shift >> (st_lo + 1u)].k0,
-                stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)].k0,
-                stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)].k0,
-                stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)].k0,
-            };
             const size_t row_step = static_cast<size_t>(eighth) * stride;
-            for (uint32_t i = 0; i < eighth; ++i) {
-                sub_r8_fwd_gfni(slab + static_cast<size_t>(i) * stride, row_step, tw7, stride);
+            if (all_sub) {
+                const uint8_t tw7[7] = {
+                    stage_tw[st_hi][shift >> (st_hi + 1u)].k0,
+                    stage_tw[st_mid][shift >> (st_mid + 1u)].k0,
+                    stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)].k0,
+                    stage_tw[st_lo][shift >> (st_lo + 1u)].k0,
+                    stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)].k0,
+                    stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)].k0,
+                    stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)].k0,
+                };
+                for (uint32_t i = 0; i < eighth; ++i) {
+                    sub_r8_fwd_gfni(slab + static_cast<size_t>(i) * stride, row_step, tw7, stride);
+                }
+                return;
             }
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+            const TowerTwiddle tw7[7] = {
+                stage_tw[st_hi][shift >> (st_hi + 1u)],
+                stage_tw[st_mid][shift >> (st_mid + 1u)],
+                stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)],
+                stage_tw[st_lo][shift >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)],
+            };
+            for (uint32_t i = 0; i < eighth; ++i) {
+                tower_r8_fwd_gfni(slab + static_cast<size_t>(i) * stride, row_step, tw7, stride);
+            }
+#endif
             return;
         }
         if (step == 2u) {
@@ -1642,19 +1659,36 @@ struct Regime2BTowerLCH::Impl {
             const uint32_t st_hi = q - 1u;
             const uint32_t st_mid = q - 2u;
             const uint32_t st_lo = q - 3u;
-            const uint8_t tw7[7] = {
-                stage_tw[st_hi][shift >> (st_hi + 1u)].k0,
-                stage_tw[st_mid][shift >> (st_mid + 1u)].k0,
-                stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)].k0,
-                stage_tw[st_lo][shift >> (st_lo + 1u)].k0,
-                stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)].k0,
-                stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)].k0,
-                stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)].k0,
-            };
             const size_t row_step = static_cast<size_t>(eighth) * stride;
-            for (uint32_t i = 0; i < eighth; ++i) {
-                sub_r8_inv_gfni(slab + static_cast<size_t>(i) * stride, row_step, tw7, stride);
+            if (all_sub) {
+                const uint8_t tw7[7] = {
+                    stage_tw[st_hi][shift >> (st_hi + 1u)].k0,
+                    stage_tw[st_mid][shift >> (st_mid + 1u)].k0,
+                    stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)].k0,
+                    stage_tw[st_lo][shift >> (st_lo + 1u)].k0,
+                    stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)].k0,
+                    stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)].k0,
+                    stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)].k0,
+                };
+                for (uint32_t i = 0; i < eighth; ++i) {
+                    sub_r8_inv_gfni(slab + static_cast<size_t>(i) * stride, row_step, tw7, stride);
+                }
+                return;
             }
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+            const TowerTwiddle tw7[7] = {
+                stage_tw[st_hi][shift >> (st_hi + 1u)],
+                stage_tw[st_mid][shift >> (st_mid + 1u)],
+                stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)],
+                stage_tw[st_lo][shift >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)],
+            };
+            for (uint32_t i = 0; i < eighth; ++i) {
+                tower_r8_inv_gfni(slab + static_cast<size_t>(i) * stride, row_step, tw7, stride);
+            }
+#endif
             return;
         }
         if (step == 2u) {
@@ -1720,6 +1754,19 @@ struct Regime2BTowerLCH::Impl {
         out_f4 = false;
         out_sub = false;
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+        if (q >= 3u && sr == StageRadix::Radix8) {
+            const bool is_all_sub =
+                is_subfield_stage_in_block(q - 1u, shift, q) &&
+                is_subfield_stage_in_block(q - 2u, shift, q) &&
+                is_subfield_stage_in_block(q - 3u, shift, q);
+            if (is_all_sub || (q % 3u) == 0u) {
+                out_step = 3u;
+                out_sub = is_all_sub;
+                return;
+            }
+        }
+#else
         if (q >= 3u && sr == StageRadix::Radix8 &&
             is_subfield_stage_in_block(q - 1u, shift, q) &&
             is_subfield_stage_in_block(q - 2u, shift, q) &&
@@ -1728,13 +1775,14 @@ struct Regime2BTowerLCH::Impl {
             out_sub = true;
             return;
         }
+#endif
         if (q >= 2u && (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix4_DecoupledF4 ||
                         sr == StageRadix::Radix8)) {
             out_step = 2u;
             out_sub = is_subfield_stage_in_block(q - 1u, shift, q) &&
                       is_subfield_stage_in_block(q - 2u, shift, q);
-            // Stage-3 #2D: Only allow DecoupledF4 when mu0 == 0 or subfield (else Cantor 12 muls beats F4 17 muls!).
-            if (f4_omega[q - 2u] != 0u) {
+            // Stage-3 #2D: Only allow DecoupledF4 when non-subfield and mu0 == 0 or subfield.
+            if (!out_sub && f4_omega[q - 2u] != 0u) {
                 const uint16_t mu0 = stage_tw_raw[q - 2u][shift >> (q - 1u)];
                 out_f4 = (mu0 == 0u || tower_hi(mu0) == 0u);
             }
@@ -1943,6 +1991,44 @@ struct Regime2BTowerLCH::Impl {
         barrier_sync_r2b(bar);
     }
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+    void par_stage_tower_r8(uint8_t* slab,
+                            uint32_t size,
+                            uint32_t shift,
+                            uint32_t st_lo,
+                            size_t stride,
+                            bool forward,
+                            uint32_t lt,
+                            uint32_t ts,
+                            SpinBarrier* bar) const noexcept {
+        if (st_lo >= 14u) return;
+        const uint32_t eighth = uint32_t{1} << st_lo;
+        const uint32_t total_g = size >> 3;
+        const uint32_t gb = (total_g * lt) / ts;
+        const uint32_t ge = (total_g * (lt + 1u)) / ts;
+        const size_t row_step = static_cast<size_t>(eighth) * stride;
+        for (uint32_t g = gb; g < ge; ++g) {
+            const uint32_t grp = g >> st_lo;
+            const uint32_t off = g & (eighth - 1u);
+            const uint32_t r = grp << (st_lo + 3u);
+            const uint32_t base_s = shift + r;
+            const TowerTwiddle tw7[7] = {
+                stage_tw[st_lo + 2u][base_s >> (st_lo + 3u)],
+                stage_tw[st_lo + 1u][base_s >> (st_lo + 2u)],
+                stage_tw[st_lo + 1u][(base_s + 4u * eighth) >> (st_lo + 2u)],
+                stage_tw[st_lo][base_s >> (st_lo + 1u)],
+                stage_tw[st_lo][(base_s + 2u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(base_s + 4u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(base_s + 6u * eighth) >> (st_lo + 1u)],
+            };
+            uint8_t* base = slab + static_cast<size_t>(r + off) * stride;
+            if (forward) tower_r8_fwd_gfni(base, row_step, tw7, stride);
+            else tower_r8_inv_gfni(base, row_step, tw7, stride);
+        }
+        barrier_sync_r2b(bar);
+    }
+#endif
+
     // Cooperative Radix-4 stage pair (st_lo, st_lo+1) on full unpruned `size`.
     void par_stage_r4(uint8_t* slab,
                       uint32_t size,
@@ -2029,13 +2115,25 @@ struct Regime2BTowerLCH::Impl {
                 while (cur_q > sub_q) {
                     const uint32_t rem = cur_q - sub_q;
                     const StageRadix sr = stage_radices[cur_q - 1u];
-                    if (rem >= 3u && sr == StageRadix::Radix8 &&
-                        is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
-                        is_subfield_stage_in_block(cur_q - 2u, shift, q) &&
-                        is_subfield_stage_in_block(cur_q - 3u, shift, q)) {
+                    const bool sub3 = (rem >= 3u && sr == StageRadix::Radix8) &&
+                                      is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
+                                      is_subfield_stage_in_block(cur_q - 2u, shift, q) &&
+                                      is_subfield_stage_in_block(cur_q - 3u, shift, q);
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+                    if (sub3 || (rem >= 3u && sr == StageRadix::Radix8 && (rem % 3u) == 0u)) {
+                        if (sub3) {
+                            par_stage_sub_r8(slab, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
+                        } else {
+                            par_stage_tower_r8(slab, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
+                        }
+                        cur_q -= 3u;
+                    } else if (rem >= 2u &&
+#else
+                    if (sub3) {
                         par_stage_sub_r8(slab, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
                         cur_q -= 3u;
                     } else if (rem >= 2u &&
+#endif
                                (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8 ||
                                 sr == StageRadix::Radix4_DecoupledF4)) {
                         const bool sub = is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
@@ -2102,13 +2200,25 @@ struct Regime2BTowerLCH::Impl {
                 while (st < q) {
                     const uint32_t rem = q - st;
                     const StageRadix sr = stage_radices[st];
-                    if (rem >= 3u && sr == StageRadix::Radix8 &&
-                        is_subfield_stage_in_block(st, shift, q) &&
-                        is_subfield_stage_in_block(st + 1u, shift, q) &&
-                        is_subfield_stage_in_block(st + 2u, shift, q)) {
+                    const bool sub3 = (rem >= 3u && sr == StageRadix::Radix8) &&
+                                      is_subfield_stage_in_block(st, shift, q) &&
+                                      is_subfield_stage_in_block(st + 1u, shift, q) &&
+                                      is_subfield_stage_in_block(st + 2u, shift, q);
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+                    if (sub3 || (rem >= 3u && sr == StageRadix::Radix8 && (rem % 3u) == 0u)) {
+                        if (sub3) {
+                            par_stage_sub_r8(slab, size, shift, st, stride, false, lt, ts, bar);
+                        } else {
+                            par_stage_tower_r8(slab, size, shift, st, stride, false, lt, ts, bar);
+                        }
+                        st += 3u;
+                    } else if (rem >= 2u &&
+#else
+                    if (sub3) {
                         par_stage_sub_r8(slab, size, shift, st, stride, false, lt, ts, bar);
                         st += 3u;
                     } else if (rem >= 2u &&
+#endif
                                (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8 ||
                                 sr == StageRadix::Radix4_DecoupledF4)) {
                         const bool sub = is_subfield_stage_in_block(st, shift, q) &&
@@ -2197,22 +2307,43 @@ struct Regime2BTowerLCH::Impl {
             const uint32_t st_hi = q - 1u;
             const uint32_t st_mid = q - 2u;
             const uint32_t st_lo = q - 3u;
-            const uint8_t tw7[7] = {
-                stage_tw[st_hi][shift >> (st_hi + 1u)].k0,
-                stage_tw[st_mid][shift >> (st_mid + 1u)].k0,
-                stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)].k0,
-                stage_tw[st_lo][shift >> (st_lo + 1u)].k0,
-                stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)].k0,
-                stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)].k0,
-                stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)].k0,
-            };
             const size_t row_step = static_cast<size_t>(eighth) * stride;
+            if (all_sub) {
+                const uint8_t tw7[7] = {
+                    stage_tw[st_hi][shift >> (st_hi + 1u)].k0,
+                    stage_tw[st_mid][shift >> (st_mid + 1u)].k0,
+                    stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)].k0,
+                    stage_tw[st_lo][shift >> (st_lo + 1u)].k0,
+                    stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)].k0,
+                    stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)].k0,
+                    stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)].k0,
+                };
+                for (uint32_t i = 0; i < eighth; ++i) {
+                    sub_r8_inv_xor_acc_gfni(acc + static_cast<size_t>(i) * stride,
+                                            tmp + static_cast<size_t>(i) * stride,
+                                            row_step, tw7, stride);
+                }
+                return true;
+            }
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+            const TowerTwiddle tw7[7] = {
+                stage_tw[st_hi][shift >> (st_hi + 1u)],
+                stage_tw[st_mid][shift >> (st_mid + 1u)],
+                stage_tw[st_mid][(shift + 4u * eighth) >> (st_mid + 1u)],
+                stage_tw[st_lo][shift >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 2u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 4u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(shift + 6u * eighth) >> (st_lo + 1u)],
+            };
             for (uint32_t i = 0; i < eighth; ++i) {
-                sub_r8_inv_xor_acc_gfni(acc + static_cast<size_t>(i) * stride,
-                                        tmp + static_cast<size_t>(i) * stride,
-                                        row_step, tw7, stride);
+                tower_r8_inv_xor_acc_gfni(acc + static_cast<size_t>(i) * stride,
+                                          tmp + static_cast<size_t>(i) * stride,
+                                          row_step, tw7, stride);
             }
             return true;
+#else
+            return false;
+#endif
         }
         if (step == 2u) {
             if (q < 2u || use_f4) return false;
@@ -2323,6 +2454,24 @@ struct Regime2BTowerLCH::Impl {
                 sub_r8_inv_from_ptrs_gfni(dst, stride, s8, pmask, tw7, stride);
                 return;
             }
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+            if (q == 3u) {
+                const uint8_t* s8[8];
+                const uint8_t pmask =
+                    resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 8u, s8);
+                const TowerTwiddle tw7[7] = {
+                    stage_tw[2][shift >> 3],
+                    stage_tw[1][shift >> 2],
+                    stage_tw[1][(shift + 4u) >> 2],
+                    stage_tw[0][shift >> 1],
+                    stage_tw[0][(shift + 2u) >> 1],
+                    stage_tw[0][(shift + 4u) >> 1],
+                    stage_tw[0][(shift + 6u) >> 1],
+                };
+                tower_r8_inv_from_ptrs_gfni(dst, stride, s8, pmask, tw7, stride);
+                return;
+            }
+#endif
             if (q == 2u && all_sub && !use_f4) {
                 const uint8_t* s4[4];
                 const uint8_t pmask =
@@ -2433,6 +2582,44 @@ struct Regime2BTowerLCH::Impl {
         barrier_sync_r2b(bar);
     }
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+    void par_stage_tower_r8_inv_xor_acc(uint8_t* acc,
+                                        const uint8_t* tmp,
+                                        uint32_t size,
+                                        uint32_t shift,
+                                        uint32_t st_lo,
+                                        size_t stride,
+                                        uint32_t lt,
+                                        uint32_t ts,
+                                        SpinBarrier* bar) const noexcept {
+        if (st_lo >= 14u) return;
+        const uint32_t eighth = uint32_t{1} << st_lo;
+        const uint32_t total_g = size >> 3;
+        const uint32_t gb = (total_g * lt) / ts;
+        const uint32_t ge = (total_g * (lt + 1u)) / ts;
+        const size_t row_step = static_cast<size_t>(eighth) * stride;
+        for (uint32_t g = gb; g < ge; ++g) {
+            const uint32_t grp = g >> st_lo;
+            const uint32_t off = g & (eighth - 1u);
+            const uint32_t r = grp << (st_lo + 3u);
+            const uint32_t base_s = shift + r;
+            const TowerTwiddle tw7[7] = {
+                stage_tw[st_lo + 2u][base_s >> (st_lo + 3u)],
+                stage_tw[st_lo + 1u][base_s >> (st_lo + 2u)],
+                stage_tw[st_lo + 1u][(base_s + 4u * eighth) >> (st_lo + 2u)],
+                stage_tw[st_lo][base_s >> (st_lo + 1u)],
+                stage_tw[st_lo][(base_s + 2u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(base_s + 4u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(base_s + 6u * eighth) >> (st_lo + 1u)],
+            };
+            tower_r8_inv_xor_acc_gfni(acc + static_cast<size_t>(r + off) * stride,
+                                      tmp + static_cast<size_t>(r + off) * stride,
+                                      row_step, tw7, stride);
+        }
+        barrier_sync_r2b(bar);
+    }
+#endif
+
     void par_stage_r4_inv_xor_acc(uint8_t* acc,
                                   const uint8_t* tmp,
                                   uint32_t size,
@@ -2510,13 +2697,25 @@ struct Regime2BTowerLCH::Impl {
                 while (st < q) {
                     const uint32_t rem = q - st;
                     const StageRadix sr = stage_radices[st];
-                    if (rem >= 3u && sr == StageRadix::Radix8 &&
-                        is_subfield_stage_in_block(st, shift, q) &&
-                        is_subfield_stage_in_block(st + 1u, shift, q) &&
-                        is_subfield_stage_in_block(st + 2u, shift, q)) {
+                    const bool sub3 = (rem >= 3u && sr == StageRadix::Radix8) &&
+                                      is_subfield_stage_in_block(st, shift, q) &&
+                                      is_subfield_stage_in_block(st + 1u, shift, q) &&
+                                      is_subfield_stage_in_block(st + 2u, shift, q);
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+                    if (sub3 || (rem >= 3u && sr == StageRadix::Radix8 && (rem % 3u) == 0u)) {
+                        if (sub3) {
+                            par_stage_sub_r8(dst, size, shift, st, stride, false, lt, ts, bar);
+                        } else {
+                            par_stage_tower_r8(dst, size, shift, st, stride, false, lt, ts, bar);
+                        }
+                        st += 3u;
+                    } else if (rem >= 2u &&
+#else
+                    if (sub3) {
                         par_stage_sub_r8(dst, size, shift, st, stride, false, lt, ts, bar);
                         st += 3u;
                     } else if (rem >= 2u &&
+#endif
                                (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8 ||
                                 sr == StageRadix::Radix4_DecoupledF4)) {
                         const bool sub = is_subfield_stage_in_block(st, shift, q) &&
@@ -2675,10 +2874,29 @@ struct Regime2BTowerLCH::Impl {
             while (st < q) {
                 const uint32_t rem = q - st;
                 const StageRadix sr = stage_radices[st];
-                if (rem >= 3u && sr == StageRadix::Radix8 &&
-                    is_subfield_stage_in_block(st, shift, q) &&
-                    is_subfield_stage_in_block(st + 1u, shift, q) &&
-                    is_subfield_stage_in_block(st + 2u, shift, q)) {
+                const bool sub3 = (rem >= 3u && sr == StageRadix::Radix8) &&
+                                  is_subfield_stage_in_block(st, shift, q) &&
+                                  is_subfield_stage_in_block(st + 1u, shift, q) &&
+                                  is_subfield_stage_in_block(st + 2u, shift, q);
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+                if (sub3 || (rem >= 3u && sr == StageRadix::Radix8 && (rem % 3u) == 0u)) {
+                    if (rem == 3u) {
+                        if (sub3) {
+                            par_stage_sub_r8_inv_xor_acc(acc, tmp, size, shift, st, stride, lt, ts, bar);
+                        } else {
+                            par_stage_tower_r8_inv_xor_acc(acc, tmp, size, shift, st, stride, lt, ts, bar);
+                        }
+                    } else {
+                        if (sub3) {
+                            par_stage_sub_r8(tmp, size, shift, st, stride, false, lt, ts, bar);
+                        } else {
+                            par_stage_tower_r8(tmp, size, shift, st, stride, false, lt, ts, bar);
+                        }
+                    }
+                    st += 3u;
+                } else if (rem >= 2u &&
+#else
+                if (sub3) {
                     if (rem == 3u) {
                         par_stage_sub_r8_inv_xor_acc(acc, tmp, size, shift, st, stride, lt, ts, bar);
                     } else {
@@ -2686,6 +2904,7 @@ struct Regime2BTowerLCH::Impl {
                     }
                     st += 3u;
                 } else if (rem >= 2u &&
+#endif
                            (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8 ||
                             sr == StageRadix::Radix4_DecoupledF4)) {
                     const bool sub = is_subfield_stage_in_block(st, shift, q) &&
@@ -2808,6 +3027,44 @@ struct Regime2BTowerLCH::Impl {
         barrier_sync_r2b(bar);
     }
 
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+    void par_stage_tower_r8_fwd_oop(uint8_t* dst,
+                                    const uint8_t* src,
+                                    uint32_t size,
+                                    uint32_t shift,
+                                    uint32_t st_lo,
+                                    size_t stride,
+                                    uint32_t lt,
+                                    uint32_t ts,
+                                    SpinBarrier* bar) const noexcept {
+        if (st_lo >= 14u) return;
+        const uint32_t eighth = uint32_t{1} << st_lo;
+        const uint32_t total_g = size >> 3;
+        const uint32_t gb = (total_g * lt) / ts;
+        const uint32_t ge = (total_g * (lt + 1u)) / ts;
+        const size_t row_step = static_cast<size_t>(eighth) * stride;
+        for (uint32_t g = gb; g < ge; ++g) {
+            const uint32_t grp = g >> st_lo;
+            const uint32_t off = g & (eighth - 1u);
+            const uint32_t r = grp << (st_lo + 3u);
+            const uint32_t base_s = shift + r;
+            const TowerTwiddle tw7[7] = {
+                stage_tw[st_lo + 2u][base_s >> (st_lo + 3u)],
+                stage_tw[st_lo + 1u][base_s >> (st_lo + 2u)],
+                stage_tw[st_lo + 1u][(base_s + 4u * eighth) >> (st_lo + 2u)],
+                stage_tw[st_lo][base_s >> (st_lo + 1u)],
+                stage_tw[st_lo][(base_s + 2u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(base_s + 4u * eighth) >> (st_lo + 1u)],
+                stage_tw[st_lo][(base_s + 6u * eighth) >> (st_lo + 1u)],
+            };
+            tower_r8_fwd_oop_gfni(dst + static_cast<size_t>(r + off) * stride,
+                                  src + static_cast<size_t>(r + off) * stride,
+                                  row_step, tw7, stride);
+        }
+        barrier_sync_r2b(bar);
+    }
+#endif
+
     void fft_slab_from_src(uint8_t* dst,
                            const uint8_t* src,
                            uint32_t size,
@@ -2825,25 +3082,53 @@ struct Regime2BTowerLCH::Impl {
         }
         const uint32_t q = log2_pow2_u32(size);
         if (ts <= 1u || !bar) {
-            if (out_lim == size && q >= 3u && stage_radices[q - 1u] == StageRadix::Radix8 &&
-                is_subfield_stage_in_block(q - 1u, shift, q) &&
-                is_subfield_stage_in_block(q - 2u, shift, q) &&
-                is_subfield_stage_in_block(q - 3u, shift, q)) {
+            if (out_lim == size && q >= 3u && stage_radices[q - 1u] == StageRadix::Radix8) {
+                const bool sub3 = is_subfield_stage_in_block(q - 1u, shift, q) &&
+                                  is_subfield_stage_in_block(q - 2u, shift, q) &&
+                                  is_subfield_stage_in_block(q - 3u, shift, q);
+                if (sub3) {
+                    const uint32_t eighth = size >> 3;
+                    const uint8_t tw7[7] = {
+                        stage_tw[q - 1u][shift >> q].k0,
+                        stage_tw[q - 2u][shift >> (q - 1u)].k0,
+                        stage_tw[q - 2u][(shift + 4u * eighth) >> (q - 1u)].k0,
+                        stage_tw[q - 3u][shift >> (q - 2u)].k0,
+                        stage_tw[q - 3u][(shift + 2u * eighth) >> (q - 2u)].k0,
+                        stage_tw[q - 3u][(shift + 4u * eighth) >> (q - 2u)].k0,
+                        stage_tw[q - 3u][(shift + 6u * eighth) >> (q - 2u)].k0,
+                    };
+                    const size_t row_step = static_cast<size_t>(eighth) * stride;
+                    for (uint32_t i = 0; i < eighth; ++i) {
+                        sub_r8_fwd_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                            src + static_cast<size_t>(i) * stride,
+                                            row_step, tw7, stride);
+                    }
+                    if (q > 3u) {
+                        const uint32_t sub_q = q - 3u;
+                        const uint32_t sub_sz = uint32_t{1} << sub_q;
+                        for (uint32_t s = 0; s < 8u; ++s) {
+                            fft_serial_rec(dst + static_cast<size_t>(s * sub_sz) * stride,
+                                           sub_q, shift + s * sub_sz, stride, sub_sz);
+                        }
+                    }
+                    return;
+                }
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
                 const uint32_t eighth = size >> 3;
-                const uint8_t tw7[7] = {
-                    stage_tw[q - 1u][shift >> q].k0,
-                    stage_tw[q - 2u][shift >> (q - 1u)].k0,
-                    stage_tw[q - 2u][(shift + 4u * eighth) >> (q - 1u)].k0,
-                    stage_tw[q - 3u][shift >> (q - 2u)].k0,
-                    stage_tw[q - 3u][(shift + 2u * eighth) >> (q - 2u)].k0,
-                    stage_tw[q - 3u][(shift + 4u * eighth) >> (q - 2u)].k0,
-                    stage_tw[q - 3u][(shift + 6u * eighth) >> (q - 2u)].k0,
+                const TowerTwiddle tw7[7] = {
+                    stage_tw[q - 1u][shift >> q],
+                    stage_tw[q - 2u][shift >> (q - 1u)],
+                    stage_tw[q - 2u][(shift + 4u * eighth) >> (q - 1u)],
+                    stage_tw[q - 3u][shift >> (q - 2u)],
+                    stage_tw[q - 3u][(shift + 2u * eighth) >> (q - 2u)],
+                    stage_tw[q - 3u][(shift + 4u * eighth) >> (q - 2u)],
+                    stage_tw[q - 3u][(shift + 6u * eighth) >> (q - 2u)],
                 };
                 const size_t row_step = static_cast<size_t>(eighth) * stride;
                 for (uint32_t i = 0; i < eighth; ++i) {
-                    sub_r8_fwd_oop_gfni(dst + static_cast<size_t>(i) * stride,
-                                        src + static_cast<size_t>(i) * stride,
-                                        row_step, tw7, stride);
+                    tower_r8_fwd_oop_gfni(dst + static_cast<size_t>(i) * stride,
+                                          src + static_cast<size_t>(i) * stride,
+                                          row_step, tw7, stride);
                 }
                 if (q > 3u) {
                     const uint32_t sub_q = q - 3u;
@@ -2854,6 +3139,7 @@ struct Regime2BTowerLCH::Impl {
                     }
                 }
                 return;
+#endif
             }
             const uint32_t half = size >> 1;
             const uint32_t st = q - 1u;
@@ -2893,26 +3179,53 @@ struct Regime2BTowerLCH::Impl {
                 }
             } else {
                 uint32_t cur_q = q;
-                if (p >= 3u && stage_radices[cur_q - 1u] == StageRadix::Radix8 &&
-                    is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
-                    is_subfield_stage_in_block(cur_q - 2u, shift, q) &&
-                    is_subfield_stage_in_block(cur_q - 3u, shift, q)) {
+                const bool top_sub3 = (p >= 3u && stage_radices[cur_q - 1u] == StageRadix::Radix8) &&
+                                      is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
+                                      is_subfield_stage_in_block(cur_q - 2u, shift, q) &&
+                                      is_subfield_stage_in_block(cur_q - 3u, shift, q);
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+                if (p >= 3u && stage_radices[cur_q - 1u] == StageRadix::Radix8) {
+                    if (top_sub3) {
+                        par_stage_sub_r8_fwd_oop(dst, src, size, shift, cur_q - 3u, stride, lt, ts, bar);
+                    } else {
+                        par_stage_tower_r8_fwd_oop(dst, src, size, shift, cur_q - 3u, stride, lt, ts, bar);
+                    }
+                    cur_q -= 3u;
+                } else {
+                    par_stage_r2_fft_oop(dst, src, size, shift, cur_q - 1u, stride, size, lt, ts, bar);
+                    cur_q -= 1u;
+                }
+#else
+                if (top_sub3) {
                     par_stage_sub_r8_fwd_oop(dst, src, size, shift, cur_q - 3u, stride, lt, ts, bar);
                     cur_q -= 3u;
                 } else {
                     par_stage_r2_fft_oop(dst, src, size, shift, cur_q - 1u, stride, size, lt, ts, bar);
                     cur_q -= 1u;
                 }
+#endif
                 while (cur_q > sub_q) {
                     const uint32_t rem = cur_q - sub_q;
                     const StageRadix sr = stage_radices[cur_q - 1u];
-                    if (rem >= 3u && sr == StageRadix::Radix8 &&
-                        is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
-                        is_subfield_stage_in_block(cur_q - 2u, shift, q) &&
-                        is_subfield_stage_in_block(cur_q - 3u, shift, q)) {
+                    const bool sub3 = (rem >= 3u && sr == StageRadix::Radix8) &&
+                                      is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
+                                      is_subfield_stage_in_block(cur_q - 2u, shift, q) &&
+                                      is_subfield_stage_in_block(cur_q - 3u, shift, q);
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+                    if (sub3 || (rem >= 3u && sr == StageRadix::Radix8 && (rem % 3u) == 0u)) {
+                        if (sub3) {
+                            par_stage_sub_r8(dst, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
+                        } else {
+                            par_stage_tower_r8(dst, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
+                        }
+                        cur_q -= 3u;
+                    } else if (rem >= 2u &&
+#else
+                    if (sub3) {
                         par_stage_sub_r8(dst, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
                         cur_q -= 3u;
                     } else if (rem >= 2u &&
+#endif
                                (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8 ||
                                 sr == StageRadix::Radix4_DecoupledF4)) {
                         const bool sub = is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
@@ -3010,6 +3323,24 @@ struct Regime2BTowerLCH::Impl {
                 sub_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, nt_store);
                 return;
             }
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+            if (q == 3u) {
+                uint8_t* d8[8];
+                const uint8_t wmask =
+                    resolve_dst_ptrs(dst_ptrs, write_mask, valid_count, local_off, byte_off, 8u, d8);
+                const TowerTwiddle tw7[7] = {
+                    stage_tw[2][shift >> 3],
+                    stage_tw[1][shift >> 2],
+                    stage_tw[1][(shift + 4u) >> 2],
+                    stage_tw[0][shift >> 1],
+                    stage_tw[0][(shift + 2u) >> 1],
+                    stage_tw[0][(shift + 4u) >> 1],
+                    stage_tw[0][(shift + 6u) >> 1],
+                };
+                tower_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, nt_store);
+                return;
+            }
+#endif
             if (q == 2u && all_sub && !use_f4) {
                 uint8_t* d4[4];
                 const uint8_t wmask =
@@ -3077,13 +3408,25 @@ struct Regime2BTowerLCH::Impl {
                 while (cur_q > sub_q) {
                     const uint32_t rem = cur_q - sub_q;
                     const StageRadix sr = stage_radices[cur_q - 1u];
-                    if (rem >= 3u && sr == StageRadix::Radix8 &&
-                        is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
-                        is_subfield_stage_in_block(cur_q - 2u, shift, q) &&
-                        is_subfield_stage_in_block(cur_q - 3u, shift, q)) {
+                    const bool sub3 = (rem >= 3u && sr == StageRadix::Radix8) &&
+                                      is_subfield_stage_in_block(cur_q - 1u, shift, q) &&
+                                      is_subfield_stage_in_block(cur_q - 2u, shift, q) &&
+                                      is_subfield_stage_in_block(cur_q - 3u, shift, q);
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+                    if (sub3 || (rem >= 3u && sr == StageRadix::Radix8 && (rem % 3u) == 0u)) {
+                        if (sub3) {
+                            par_stage_sub_r8(slab, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
+                        } else {
+                            par_stage_tower_r8(slab, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
+                        }
+                        cur_q -= 3u;
+                    } else if (rem >= 2u &&
+#else
+                    if (sub3) {
                         par_stage_sub_r8(slab, size, shift, cur_q - 3u, stride, true, lt, ts, bar);
                         cur_q -= 3u;
                     } else if (rem >= 2u &&
+#endif
                                (sr == StageRadix::Radix4_Cantor || sr == StageRadix::Radix8 ||
                                 sr == StageRadix::Radix4_DecoupledF4)) {
                         const bool sub = is_subfield_stage_in_block(cur_q - 1u, shift, q) &&

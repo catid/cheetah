@@ -5986,10 +5986,11 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane512(
     // strictly in ZMM0..15 with 0 %rsp spills!
     const __m512i z = _mm512_setzero_si512();
     __m512i a0_0 = zero_init ? z : dst_p[0][0], a0_1 = zero_init ? z : dst_p[0][1];
-    __m512i a1_0 = zero_init ? z : dst_p[1][0], a1_1 = zero_init ? z : dst_p[1][1];
-    __m512i a2_0 = zero_init ? z : dst_p[2][0], a2_1 = zero_init ? z : dst_p[2][1];
-    __m512i a3_0 = zero_init ? z : dst_p[3][0], a3_1 = zero_init ? z : dst_p[3][1];
+    __m512i a1_0 = z, a1_1 = z, a2_0 = z, a2_1 = z, a3_0 = z, a3_1 = z;
     __m512i a4_0 = z, a4_1 = z, a5_0 = z, a5_1 = z, a6_0 = z, a6_1 = z, a7_0 = z, a7_1 = z;
+    if constexpr (NR >= 2u) { if (!zero_init) { a1_0 = dst_p[1][0]; a1_1 = dst_p[1][1]; } }
+    if constexpr (NR >= 3u) { if (!zero_init) { a2_0 = dst_p[2][0]; a2_1 = dst_p[2][1]; } }
+    if constexpr (NR >= 4u) { if (!zero_init) { a3_0 = dst_p[3][0]; a3_1 = dst_p[3][1]; } }
     if constexpr (NR >= 5u) { if (!zero_init) { a4_0 = dst_p[4][0]; a4_1 = dst_p[4][1]; } }
     if constexpr (NR >= 6u) { if (!zero_init) { a5_0 = dst_p[5][0]; a5_1 = dst_p[5][1]; } }
     if constexpr (NR >= 7u) { if (!zero_init) { a6_0 = dst_p[6][0]; a6_1 = dst_p[6][1]; } }
@@ -6012,9 +6013,9 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane512(
         const uint8_t* w0 = pin_ptr512(wp[j]);
         const uint8_t* w1 = pin_ptr512(wp[j + 1u]);
         mac2(a0_0, a0_1, s00, s01, s10, s11, w0[0], w1[0]);
-        mac2(a1_0, a1_1, s00, s01, s10, s11, w0[1], w1[1]);
-        mac2(a2_0, a2_1, s00, s01, s10, s11, w0[2], w1[2]);
-        mac2(a3_0, a3_1, s00, s01, s10, s11, w0[3], w1[3]);
+        if constexpr (NR >= 2u) mac2(a1_0, a1_1, s00, s01, s10, s11, w0[1], w1[1]);
+        if constexpr (NR >= 3u) mac2(a2_0, a2_1, s00, s01, s10, s11, w0[2], w1[2]);
+        if constexpr (NR >= 4u) mac2(a3_0, a3_1, s00, s01, s10, s11, w0[3], w1[3]);
         if constexpr (NR >= 5u) mac2(a4_0, a4_1, s00, s01, s10, s11, w0[4], w1[4]);
         if constexpr (NR >= 6u) mac2(a5_0, a5_1, s00, s01, s10, s11, w0[5], w1[5]);
         if constexpr (NR >= 7u) mac2(a6_0, a6_1, s00, s01, s10, s11, w0[6], w1[6]);
@@ -6024,18 +6025,18 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane512(
         const __m512i s0 = ev_p[j][0], s1 = ev_p[j][1];
         const uint8_t* w0 = pin_ptr512(wp[j]);
         mac1(a0_0, a0_1, s0, s1, w0[0]);
-        mac1(a1_0, a1_1, s0, s1, w0[1]);
-        mac1(a2_0, a2_1, s0, s1, w0[2]);
-        mac1(a3_0, a3_1, s0, s1, w0[3]);
+        if constexpr (NR >= 2u) mac1(a1_0, a1_1, s0, s1, w0[1]);
+        if constexpr (NR >= 3u) mac1(a2_0, a2_1, s0, s1, w0[2]);
+        if constexpr (NR >= 4u) mac1(a3_0, a3_1, s0, s1, w0[3]);
         if constexpr (NR >= 5u) mac1(a4_0, a4_1, s0, s1, w0[4]);
         if constexpr (NR >= 6u) mac1(a5_0, a5_1, s0, s1, w0[5]);
         if constexpr (NR >= 7u) mac1(a6_0, a6_1, s0, s1, w0[6]);
         if constexpr (NR >= 8u) mac1(a7_0, a7_1, s0, s1, w0[7]);
     }
     dst_p[0][0] = a0_0; dst_p[0][1] = a0_1;
-    dst_p[1][0] = a1_0; dst_p[1][1] = a1_1;
-    dst_p[2][0] = a2_0; dst_p[2][1] = a2_1;
-    dst_p[3][0] = a3_0; dst_p[3][1] = a3_1;
+    if constexpr (NR >= 2u) { dst_p[1][0] = a1_0; dst_p[1][1] = a1_1; }
+    if constexpr (NR >= 3u) { dst_p[2][0] = a2_0; dst_p[2][1] = a2_1; }
+    if constexpr (NR >= 4u) { dst_p[3][0] = a3_0; dst_p[3][1] = a3_1; }
     if constexpr (NR >= 5u) { dst_p[4][0] = a4_0; dst_p[4][1] = a4_1; }
     if constexpr (NR >= 6u) { dst_p[5][0] = a5_0; dst_p[5][1] = a5_1; }
     if constexpr (NR >= 7u) { dst_p[6][0] = a6_0; dst_p[6][1] = a6_1; }
@@ -6115,9 +6116,11 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane256(
     const uint8_t (*__restrict wp)[8],
     uint32_t jb, bool zero_init) noexcept {
     const __m512i z = _mm512_setzero_si512();
-    __m512i a0 = zero_init ? z : dst_p[0], a1 = zero_init ? z : dst_p[1];
-    __m512i a2 = zero_init ? z : dst_p[2], a3 = zero_init ? z : dst_p[3];
+    __m512i a0 = zero_init ? z : dst_p[0], a1 = z, a2 = z, a3 = z;
     __m512i a4 = z, a5 = z, a6 = z, a7 = z;
+    if constexpr (NR >= 2u) { if (!zero_init) a1 = dst_p[1]; }
+    if constexpr (NR >= 3u) { if (!zero_init) a2 = dst_p[2]; }
+    if constexpr (NR >= 4u) { if (!zero_init) a3 = dst_p[3]; }
     if constexpr (NR >= 5u) { if (!zero_init) a4 = dst_p[4]; }
     if constexpr (NR >= 6u) { if (!zero_init) a5 = dst_p[5]; }
     if constexpr (NR >= 7u) { if (!zero_init) a6 = dst_p[6]; }
@@ -6134,8 +6137,10 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane256(
         const __m512i s0 = ev_p[j], s1 = ev_p[j + 1u];
         const uint8_t* w0 = pin_ptr512(wp[j]);
         const uint8_t* w1 = pin_ptr512(wp[j + 1u]);
-        m2(a0, s0, s1, w0[0], w1[0]); m2(a1, s0, s1, w0[1], w1[1]);
-        m2(a2, s0, s1, w0[2], w1[2]); m2(a3, s0, s1, w0[3], w1[3]);
+        m2(a0, s0, s1, w0[0], w1[0]);
+        if constexpr (NR >= 2u) m2(a1, s0, s1, w0[1], w1[1]);
+        if constexpr (NR >= 3u) m2(a2, s0, s1, w0[2], w1[2]);
+        if constexpr (NR >= 4u) m2(a3, s0, s1, w0[3], w1[3]);
         if constexpr (NR >= 5u) m2(a4, s0, s1, w0[4], w1[4]);
         if constexpr (NR >= 6u) m2(a5, s0, s1, w0[5], w1[5]);
         if constexpr (NR >= 7u) m2(a6, s0, s1, w0[6], w1[6]);
@@ -6144,13 +6149,19 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane256(
     if (j < jb) {
         const __m512i s0 = ev_p[j];
         const uint8_t* w0 = pin_ptr512(wp[j]);
-        m1(a0, s0, w0[0]); m1(a1, s0, w0[1]); m1(a2, s0, w0[2]); m1(a3, s0, w0[3]);
+        m1(a0, s0, w0[0]);
+        if constexpr (NR >= 2u) m1(a1, s0, w0[1]);
+        if constexpr (NR >= 3u) m1(a2, s0, w0[2]);
+        if constexpr (NR >= 4u) m1(a3, s0, w0[3]);
         if constexpr (NR >= 5u) m1(a4, s0, w0[4]);
         if constexpr (NR >= 6u) m1(a5, s0, w0[5]);
         if constexpr (NR >= 7u) m1(a6, s0, w0[6]);
         if constexpr (NR >= 8u) m1(a7, s0, w0[7]);
     }
-    dst_p[0] = a0; dst_p[1] = a1; dst_p[2] = a2; dst_p[3] = a3;
+    dst_p[0] = a0;
+    if constexpr (NR >= 2u) dst_p[1] = a1;
+    if constexpr (NR >= 3u) dst_p[2] = a2;
+    if constexpr (NR >= 4u) dst_p[3] = a3;
     if constexpr (NR >= 5u) dst_p[4] = a4;
     if constexpr (NR >= 6u) dst_p[5] = a5;
     if constexpr (NR >= 7u) dst_p[6] = a6;
@@ -6229,9 +6240,11 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane128(
     const uint8_t (*__restrict wp)[8],
     uint32_t jb, bool zero_init) noexcept {
     const __m256i z = _mm256_setzero_si256();
-    __m256i a0 = zero_init ? z : dst_p[0], a1 = zero_init ? z : dst_p[1];
-    __m256i a2 = zero_init ? z : dst_p[2], a3 = zero_init ? z : dst_p[3];
+    __m256i a0 = zero_init ? z : dst_p[0], a1 = z, a2 = z, a3 = z;
     __m256i a4 = z, a5 = z, a6 = z, a7 = z;
+    if constexpr (NR >= 2u) { if (!zero_init) a1 = dst_p[1]; }
+    if constexpr (NR >= 3u) { if (!zero_init) a2 = dst_p[2]; }
+    if constexpr (NR >= 4u) { if (!zero_init) a3 = dst_p[3]; }
     if constexpr (NR >= 5u) { if (!zero_init) a4 = dst_p[4]; }
     if constexpr (NR >= 6u) { if (!zero_init) a5 = dst_p[5]; }
     if constexpr (NR >= 7u) { if (!zero_init) a6 = dst_p[6]; }
@@ -6240,15 +6253,18 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane128(
         const __m256i s = ev_p[j];
         const uint8_t* w = wp[j];
         a0 = _mm256_xor_si256(a0, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[0])));
-        a1 = _mm256_xor_si256(a1, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[1])));
-        a2 = _mm256_xor_si256(a2, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[2])));
-        a3 = _mm256_xor_si256(a3, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[3])));
+        if constexpr (NR >= 2u) a1 = _mm256_xor_si256(a1, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[1])));
+        if constexpr (NR >= 3u) a2 = _mm256_xor_si256(a2, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[2])));
+        if constexpr (NR >= 4u) a3 = _mm256_xor_si256(a3, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[3])));
         if constexpr (NR >= 5u) a4 = _mm256_xor_si256(a4, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[4])));
         if constexpr (NR >= 6u) a5 = _mm256_xor_si256(a5, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[5])));
         if constexpr (NR >= 7u) a6 = _mm256_xor_si256(a6, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[6])));
         if constexpr (NR >= 8u) a7 = _mm256_xor_si256(a7, _mm256_gf2p8mul_epi8(s, bc_u8_256(w[7])));
     }
-    dst_p[0] = a0; dst_p[1] = a1; dst_p[2] = a2; dst_p[3] = a3;
+    dst_p[0] = a0;
+    if constexpr (NR >= 2u) dst_p[1] = a1;
+    if constexpr (NR >= 3u) dst_p[2] = a2;
+    if constexpr (NR >= 4u) dst_p[3] = a3;
     if constexpr (NR >= 5u) dst_p[4] = a4;
     if constexpr (NR >= 6u) dst_p[5] = a5;
     if constexpr (NR >= 7u) dst_p[6] = a6;
@@ -6352,9 +6368,11 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane64(
     const uint8_t (*__restrict wp)[8],
     uint32_t jb, bool zero_init) noexcept {
     const __m128i z = _mm_setzero_si128();
-    __m128i a0 = zero_init ? z : dst_p[0], a1 = zero_init ? z : dst_p[1];
-    __m128i a2 = zero_init ? z : dst_p[2], a3 = zero_init ? z : dst_p[3];
+    __m128i a0 = zero_init ? z : dst_p[0], a1 = z, a2 = z, a3 = z;
     __m128i a4 = z, a5 = z, a6 = z, a7 = z;
+    if constexpr (NR >= 2u) { if (!zero_init) a1 = dst_p[1]; }
+    if constexpr (NR >= 3u) { if (!zero_init) a2 = dst_p[2]; }
+    if constexpr (NR >= 4u) { if (!zero_init) a3 = dst_p[3]; }
     if constexpr (NR >= 5u) { if (!zero_init) a4 = dst_p[4]; }
     if constexpr (NR >= 6u) { if (!zero_init) a5 = dst_p[5]; }
     if constexpr (NR >= 7u) { if (!zero_init) a6 = dst_p[6]; }
@@ -6365,13 +6383,19 @@ static CHEETAH_NOINLINE void toom7_gfni_accum_plane64(
     for (uint32_t j = 0u; j < jb; ++j) {
         const __m128i s = ev_p[j];
         const uint8_t* w = wp[j];
-        m1(a0, s, w[0]); m1(a1, s, w[1]); m1(a2, s, w[2]); m1(a3, s, w[3]);
+        m1(a0, s, w[0]);
+        if constexpr (NR >= 2u) m1(a1, s, w[1]);
+        if constexpr (NR >= 3u) m1(a2, s, w[2]);
+        if constexpr (NR >= 4u) m1(a3, s, w[3]);
         if constexpr (NR >= 5u) m1(a4, s, w[4]);
         if constexpr (NR >= 6u) m1(a5, s, w[5]);
         if constexpr (NR >= 7u) m1(a6, s, w[6]);
         if constexpr (NR >= 8u) m1(a7, s, w[7]);
     }
-    dst_p[0] = a0; dst_p[1] = a1; dst_p[2] = a2; dst_p[3] = a3;
+    dst_p[0] = a0;
+    if constexpr (NR >= 2u) dst_p[1] = a1;
+    if constexpr (NR >= 3u) dst_p[2] = a2;
+    if constexpr (NR >= 4u) dst_p[3] = a3;
     if constexpr (NR >= 5u) dst_p[4] = a4;
     if constexpr (NR >= 6u) dst_p[5] = a5;
     if constexpr (NR >= 7u) dst_p[6] = a6;
@@ -6650,6 +6674,376 @@ void avx512_bary32_accum_many_lin(uint32_t k_out,
 }
 
 // ============================================================================
+// C-3d Workstream 2: Hoisted Pre-Evaluated Toom-2.5 & 3-Plane Sub16 Kernels
+// (ZERO per-call twiddle decode, ZERO stack lift, ZERO ZMM spills!)
+// ============================================================================
+
+template <uint32_t NR>
+static CHEETAH_NOINLINE void avx512_toom7_precomp_exec_512s(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w7_planes[7],
+    uint32_t count, size_t off, size_t n512_bytes,
+    bool first_batch, bool nt_store) noexcept {
+    alignas(64) __m512i ev512[7][kToom7GfniJB][2];
+    alignas(64) __m512i acc512[7][8][2];
+    for (size_t pos = 0u; n512_bytes - pos >= 512u; pos += 512u) {
+        for (uint32_t j0 = 0u; j0 < count; ) {
+            const uint32_t rem_j = count - j0;
+            const uint32_t jb = (rem_j < kToom7GfniJB) ? rem_j : kToom7GfniJB;
+            toom7_gfni_eval_strip512(ev512, srcs + j0, jb, off + pos);
+            const bool zi = (j0 == 0u);
+            for (uint32_t p = 0u; p < 7u; ++p) {
+                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                toom7_gfni_accum_plane512<NR>(acc512[p], ev512[p], wp, jb, zi);
+            }
+            j0 += jb;
+        }
+        toom7_gfni_reconstruct_strip512<NR>(dsts, acc512, off + pos, first_batch, nt_store);
+    }
+}
+
+template <uint32_t NR>
+static CHEETAH_NOINLINE void avx512_toom7_precomp_strip256(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w7_planes[7],
+    uint32_t count, size_t off_pos,
+    bool first_batch, bool nt_store) noexcept {
+    alignas(64) __m512i ev256[7][kToom7GfniJB];
+    alignas(64) __m512i acc256[7][8];
+    for (uint32_t j0 = 0u; j0 < count; ) {
+        const uint32_t rem_j = count - j0;
+        const uint32_t jb = (rem_j < kToom7GfniJB) ? rem_j : kToom7GfniJB;
+        toom7_gfni_eval_strip256(ev256, srcs + j0, jb, off_pos);
+        const bool zi = (j0 == 0u);
+        for (uint32_t p = 0u; p < 7u; ++p) {
+            const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+            toom7_gfni_accum_plane256<NR>(acc256[p], ev256[p], wp, jb, zi);
+        }
+        j0 += jb;
+    }
+    toom7_gfni_reconstruct_strip256<NR>(dsts, acc256, off_pos, first_batch, nt_store);
+}
+
+template <uint32_t NR>
+static CHEETAH_NOINLINE void avx512_toom7_precomp_strip128(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w7_planes[7],
+    uint32_t count, size_t off_pos,
+    bool first_batch, bool nt_store) noexcept {
+    alignas(64) __m256i ev[7][kToom7GfniJB];
+    alignas(64) __m256i acc[7][8];
+    for (uint32_t j0 = 0u; j0 < count; ) {
+        const uint32_t rem_j = count - j0;
+        const uint32_t jb = (rem_j < kToom7GfniJB) ? rem_j : kToom7GfniJB;
+        toom7_gfni_eval_strip128(ev, srcs + j0, jb, off_pos);
+        const bool zi = (j0 == 0u);
+        for (uint32_t p = 0u; p < 7u; ++p) {
+            const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+            toom7_gfni_accum_plane128<NR>(acc[p], ev[p], wp, jb, zi);
+        }
+        j0 += jb;
+    }
+    for (uint32_t r = 0u; r < NR; ++r) {
+        toom7_gfni_reconstruct_row128(dsts[r] + off_pos, acc, r, first_batch, nt_store);
+    }
+}
+
+template <uint32_t NR>
+static CHEETAH_NOINLINE void avx512_toom7_precomp_tail64(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w7_planes[7],
+    uint32_t count, size_t off_pos, bool first_batch) noexcept {
+    alignas(64) __m128i ev[7][kToom7GfniJB];
+    alignas(64) __m128i acc[7][8];
+    for (uint32_t j0 = 0u; j0 < count; ) {
+        const uint32_t rem_j = count - j0;
+        const uint32_t jb = (rem_j < kToom7GfniJB) ? rem_j : kToom7GfniJB;
+        toom7_gfni_eval_tail64(ev, srcs + j0, jb, off_pos);
+        const bool zi = (j0 == 0u);
+        for (uint32_t p = 0u; p < 7u; ++p) {
+            const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+            toom7_gfni_accum_plane64<NR>(acc[p], ev[p], wp, jb, zi);
+        }
+        j0 += jb;
+    }
+    for (uint32_t r = 0u; r < NR; ++r) {
+        toom7_gfni_reconstruct_row64(dsts[r] + off_pos, acc, r, first_batch);
+    }
+}
+
+template <uint32_t NR>
+static CHEETAH_NOINLINE void avx512_toom7_precomp_exec(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w7_planes[7],
+    uint32_t count, size_t off, size_t len,
+    bool first_batch, bool nt_store) noexcept {
+    size_t pos = 0u;
+    const size_t full512 = len & ~size_t(511u);
+    if (full512 > 0u) {
+        avx512_toom7_precomp_exec_512s<NR>(dsts, srcs, w7_planes, count, off, full512, first_batch, nt_store);
+        pos = full512;
+    }
+    if (len - pos >= 256u) {
+        avx512_toom7_precomp_strip256<NR>(dsts, srcs, w7_planes, count, off + pos, first_batch, nt_store);
+        pos += 256u;
+    }
+    if (len - pos >= 128u) {
+        avx512_toom7_precomp_strip128<NR>(dsts, srcs, w7_planes, count, off + pos, first_batch, nt_store);
+        pos += 128u;
+    }
+    if (len - pos >= 64u) {
+        avx512_toom7_precomp_tail64<NR>(dsts, srcs, w7_planes, count, off + pos, first_batch);
+    }
+}
+
+void avx512_bary32_accum_toom7_precomp(uint32_t nr,
+                                       uint8_t* const* __restrict dsts,
+                                       const uint8_t* const* __restrict srcs,
+                                       const uint8_t* const w7_planes[7],
+                                       uint32_t count, size_t off, size_t len,
+                                       bool first_batch, bool nt_store) noexcept {
+    if (nr == 0u || nr > 8u || len == 0u) return;
+    if (count == 0u) {
+        if (first_batch) {
+            for (uint32_t r = 0u; r < nr; ++r) std::memset(dsts[r] + off, 0, len);
+        }
+        return;
+    }
+    switch (nr) {
+        case 8u: avx512_toom7_precomp_exec<8u>(dsts, srcs, w7_planes, count, off, len, first_batch, nt_store); break;
+        case 7u: avx512_toom7_precomp_exec<7u>(dsts, srcs, w7_planes, count, off, len, first_batch, nt_store); break;
+        case 6u: avx512_toom7_precomp_exec<6u>(dsts, srcs, w7_planes, count, off, len, first_batch, nt_store); break;
+        case 5u: avx512_toom7_precomp_exec<5u>(dsts, srcs, w7_planes, count, off, len, first_batch, nt_store); break;
+        case 4u: avx512_toom7_precomp_exec<4u>(dsts, srcs, w7_planes, count, off, len, first_batch, nt_store); break;
+        case 3u: avx512_toom7_precomp_exec<3u>(dsts, srcs, w7_planes, count, off, len, first_batch, nt_store); break;
+        case 2u: avx512_toom7_precomp_exec<2u>(dsts, srcs, w7_planes, count, off, len, first_batch, nt_store); break;
+        default: avx512_toom7_precomp_exec<1u>(dsts, srcs, w7_planes, count, off, len, first_batch, nt_store); break;
+    }
+}
+
+// Zero-spill 3-plane GF(2^16)-subfield GF(2^32) multi-output accumulator (NR in [1..8]):
+// Processes 256B strips (2 ZMMs/plane) via 1-plane-at-a-time toom7_gfni_accum_plane512<NR>
+// (16 ZMM accumulators, mac2 vpternlogd $0x96, 2x fewer broadcasts, ZERO ZMM spills!).
+static CHEETAH_NOINLINE void avx512_sub16_eval_strip256(
+    __m512i (*__restrict ev)[kToom7GfniJB][2],
+    const uint8_t* const* __restrict srcs,
+    uint32_t jb, size_t off_pos) noexcept {
+    for (uint32_t j = 0u; j < jb; ++j) {
+        const uint8_t* sp = srcs[j] + off_pos;
+        const __m512i v0 = _mm512_loadu_si512(sp);
+        const __m512i v1 = _mm512_loadu_si512(sp + 64u);
+        const __m512i v2 = _mm512_loadu_si512(sp + 128u);
+        const __m512i v3 = _mm512_loadu_si512(sp + 192u);
+        const __m512i e00 = _mm512_shuffle_i64x2(v0, v1, 0x44);
+        const __m512i e10 = _mm512_shuffle_i64x2(v0, v1, 0xEE);
+        const __m512i e01 = _mm512_shuffle_i64x2(v2, v3, 0x44);
+        const __m512i e11 = _mm512_shuffle_i64x2(v2, v3, 0xEE);
+        ev[0][j][0] = e00;
+        ev[0][j][1] = e01;
+        ev[1][j][0] = e10;
+        ev[1][j][1] = e11;
+        ev[2][j][0] = _mm512_xor_si512(e00, e10);
+        ev[2][j][1] = _mm512_xor_si512(e01, e11);
+    }
+}
+
+template <uint32_t NR>
+static CHEETAH_NOINLINE void avx512_sub16_precomp_256s(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w3_planes[3],
+    uint32_t count, size_t off, size_t full256,
+    bool first_batch, bool nt_store) noexcept {
+    alignas(64) __m512i ev[3][kToom7GfniJB][2];
+    alignas(64) __m512i acc[3][8][2];
+    for (size_t pos = 0u; full256 - pos >= 256u; pos += 256u) {
+        const size_t p_off = off + pos;
+        for (uint32_t j0 = 0u; j0 < count; ) {
+            const uint32_t rem_j = count - j0;
+            const uint32_t jb = (rem_j < kToom7GfniJB) ? rem_j : kToom7GfniJB;
+            avx512_sub16_eval_strip256(ev, srcs + j0, jb, p_off);
+            const bool zi = (j0 == 0u);
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
+                toom7_gfni_accum_plane512<NR>(acc[p], ev[p], wp, jb, zi);
+            }
+            j0 += jb;
+        }
+        for (uint32_t r = 0u; r < NR; ++r) {
+            uint8_t* dp = dsts[r] + p_off;
+            const bool use_nt = first_batch && nt_store && ((reinterpret_cast<uintptr_t>(dp) & 63u) == 0u);
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                uint8_t* dph = dp + static_cast<size_t>(h) * 128u;
+                const __m512i p0 = acc[0][r][h];
+                const __m512i lo = _mm512_xor_si512(p0, acc[1][r][h]);
+                const __m512i hi = _mm512_xor_si512(acc[2][r][h], p0);
+                __m512i o0 = _mm512_shuffle_i64x2(lo, hi, 0x44);
+                __m512i o1 = _mm512_shuffle_i64x2(lo, hi, 0xEE);
+                if (!first_batch) {
+                    o0 = _mm512_xor_si512(o0, _mm512_loadu_si512(dph));
+                    o1 = _mm512_xor_si512(o1, _mm512_loadu_si512(dph + 64u));
+                    _mm512_storeu_si512(dph, o0);
+                    _mm512_storeu_si512(dph + 64u, o1);
+                } else if (use_nt) {
+                    _mm512_stream_si512(reinterpret_cast<__m512i*>(dph), o0);
+                    _mm512_stream_si512(reinterpret_cast<__m512i*>(dph + 64u), o1);
+                } else {
+                    _mm512_storeu_si512(dph, o0);
+                    _mm512_storeu_si512(dph + 64u, o1);
+                }
+            }
+        }
+    }
+}
+
+template <uint32_t NR>
+static CHEETAH_NOINLINE void avx512_sub16_precomp_strip128(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w3_planes[3],
+    uint32_t count, size_t off_pos,
+    bool first_batch, bool nt_store) noexcept {
+    alignas(64) __m512i ev[3][kToom7GfniJB];
+    alignas(64) __m512i acc[3][8];
+    for (uint32_t j0 = 0u; j0 < count; ) {
+        const uint32_t rem_j = count - j0;
+        const uint32_t jb = (rem_j < kToom7GfniJB) ? rem_j : kToom7GfniJB;
+        for (uint32_t j = 0u; j < jb; ++j) {
+            const uint8_t* sp = srcs[j0 + j] + off_pos;
+            const __m512i v0 = _mm512_loadu_si512(sp);
+            const __m512i v1 = _mm512_loadu_si512(sp + 64u);
+            const __m512i e0 = _mm512_shuffle_i64x2(v0, v1, 0x44);
+            const __m512i e1 = _mm512_shuffle_i64x2(v0, v1, 0xEE);
+            ev[0][j] = e0;
+            ev[1][j] = e1;
+            ev[2][j] = _mm512_xor_si512(e0, e1);
+        }
+        const bool zi = (j0 == 0u);
+        for (uint32_t p = 0u; p < 3u; ++p) {
+            const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
+            toom7_gfni_accum_plane256<NR>(acc[p], ev[p], wp, jb, zi);
+        }
+        j0 += jb;
+    }
+    for (uint32_t r = 0u; r < NR; ++r) {
+        uint8_t* dp = dsts[r] + off_pos;
+        const __m512i p0 = acc[0][r];
+        const __m512i lo = _mm512_xor_si512(p0, acc[1][r]);
+        const __m512i hi = _mm512_xor_si512(acc[2][r], p0);
+        __m512i o0 = _mm512_shuffle_i64x2(lo, hi, 0x44);
+        __m512i o1 = _mm512_shuffle_i64x2(lo, hi, 0xEE);
+        if (!first_batch) {
+            o0 = _mm512_xor_si512(o0, _mm512_loadu_si512(dp));
+            o1 = _mm512_xor_si512(o1, _mm512_loadu_si512(dp + 64u));
+            _mm512_storeu_si512(dp, o0);
+            _mm512_storeu_si512(dp + 64u, o1);
+        } else if (nt_store && ((reinterpret_cast<uintptr_t>(dp) & 63u) == 0u)) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp), o0);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 64u), o1);
+        } else {
+            _mm512_storeu_si512(dp, o0);
+            _mm512_storeu_si512(dp + 64u, o1);
+        }
+    }
+}
+
+template <uint32_t NR>
+static CHEETAH_NOINLINE void avx512_sub16_precomp_tail64(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w3_planes[3],
+    uint32_t count, size_t off_pos, bool first_batch) noexcept {
+    alignas(64) __m256i ev[3][kToom7GfniJB];
+    alignas(64) __m256i acc[3][8];
+    for (uint32_t j0 = 0u; j0 < count; ) {
+        const uint32_t rem_j = count - j0;
+        const uint32_t jb = (rem_j < kToom7GfniJB) ? rem_j : kToom7GfniJB;
+        for (uint32_t j = 0u; j < jb; ++j) {
+            const auto* sp = reinterpret_cast<const __m256i*>(srcs[j0 + j] + off_pos);
+            const __m256i v0 = _mm256_loadu_si256(sp);
+            const __m256i v1 = _mm256_loadu_si256(sp + 1);
+            const __m256i e0 = _mm256_permute2x128_si256(v0, v1, 0x20);
+            const __m256i e1 = _mm256_permute2x128_si256(v0, v1, 0x31);
+            ev[0][j] = e0;
+            ev[1][j] = e1;
+            ev[2][j] = _mm256_xor_si256(e0, e1);
+        }
+        const bool zi = (j0 == 0u);
+        for (uint32_t p = 0u; p < 3u; ++p) {
+            const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
+            toom7_gfni_accum_plane128<NR>(acc[p], ev[p], wp, jb, zi);
+        }
+        j0 += jb;
+    }
+    for (uint32_t r = 0u; r < NR; ++r) {
+        auto* dp = reinterpret_cast<__m256i*>(dsts[r] + off_pos);
+        const __m256i p0 = acc[0][r];
+        const __m256i lo = _mm256_xor_si256(p0, acc[1][r]);
+        const __m256i hi = _mm256_xor_si256(acc[2][r], p0);
+        __m256i o0 = _mm256_permute2x128_si256(lo, hi, 0x20);
+        __m256i o1 = _mm256_permute2x128_si256(lo, hi, 0x31);
+        if (!first_batch) {
+            o0 = _mm256_xor_si256(o0, _mm256_loadu_si256(dp));
+            o1 = _mm256_xor_si256(o1, _mm256_loadu_si256(dp + 1));
+        }
+        _mm256_storeu_si256(dp, o0);
+        _mm256_storeu_si256(dp + 1, o1);
+    }
+}
+
+template <uint32_t NR>
+static inline void avx512_sub16_precomp_exec(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w3_planes[3],
+    uint32_t count, size_t off, size_t len,
+    bool first_batch, bool nt_store) noexcept {
+    size_t pos = 0u;
+    const size_t full256 = len & ~size_t(255u);
+    if (full256 > 0u) {
+        avx512_sub16_precomp_256s<NR>(dsts, srcs, w3_planes, count, off, full256, first_batch, nt_store);
+        pos = full256;
+    }
+    if (len - pos >= 128u) {
+        avx512_sub16_precomp_strip128<NR>(dsts, srcs, w3_planes, count, off + pos, first_batch, nt_store);
+        pos += 128u;
+    }
+    if (len - pos >= 64u) {
+        avx512_sub16_precomp_tail64<NR>(dsts, srcs, w3_planes, count, off + pos, first_batch);
+    }
+}
+
+void avx512_bary32_accum_sub16_precomp(uint32_t nr,
+                                       uint8_t* const* __restrict dsts,
+                                       const uint8_t* const* __restrict srcs,
+                                       const uint8_t* const w3_planes[3],
+                                       uint32_t count, size_t off, size_t len,
+                                       bool first_batch, bool nt_store) noexcept {
+    if (nr == 0u || nr > 8u || len == 0u) return;
+    if (count == 0u) {
+        if (first_batch) {
+            for (uint32_t r = 0u; r < nr; ++r) std::memset(dsts[r] + off, 0, len);
+        }
+        return;
+    }
+    switch (nr) {
+        case 8u: avx512_sub16_precomp_exec<8u>(dsts, srcs, w3_planes, count, off, len, first_batch, nt_store); break;
+        case 7u: avx512_sub16_precomp_exec<7u>(dsts, srcs, w3_planes, count, off, len, first_batch, nt_store); break;
+        case 6u: avx512_sub16_precomp_exec<6u>(dsts, srcs, w3_planes, count, off, len, first_batch, nt_store); break;
+        case 5u: avx512_sub16_precomp_exec<5u>(dsts, srcs, w3_planes, count, off, len, first_batch, nt_store); break;
+        case 4u: avx512_sub16_precomp_exec<4u>(dsts, srcs, w3_planes, count, off, len, first_batch, nt_store); break;
+        case 3u: avx512_sub16_precomp_exec<3u>(dsts, srcs, w3_planes, count, off, len, first_batch, nt_store); break;
+        case 2u: avx512_sub16_precomp_exec<2u>(dsts, srcs, w3_planes, count, off, len, first_batch, nt_store); break;
+        default: avx512_sub16_precomp_exec<1u>(dsts, srcs, w3_planes, count, off, len, first_batch, nt_store); break;
+    }
+}
+
+// ============================================================================
 // Pure-POD Constexpr Dispatch Tables (ZERO .init_array static constructors)
 // ============================================================================
 
@@ -6731,6 +7125,9 @@ static constexpr R2B32KernelTable kR2B32Avx512GfniTable = {
     &avx512_bary32_accum_3_gf16sub,
     &avx512_bary32_accum_4_gf16sub,
     &avx512_bary32_accum_many,
+    nullptr,
+    &avx512_bary32_accum_toom7_precomp,
+    &avx512_bary32_accum_sub16_precomp,
 };
 
 }  // namespace

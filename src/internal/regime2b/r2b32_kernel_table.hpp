@@ -80,9 +80,9 @@ static inline constexpr LinTw32 make_lin_tw32(uint32_t w,
 // Evaluates the bivariate tower polynomial
 //   P_a(t) = a0 + a1*U(t) + t*(a2 + a3*U(t)),  where U(t) = 0x3A*(t^2 + t),
 // at the 7 tower-aligned points t in {0, 1, inf, 0xBC, 0xBD, 0xC5, 0xC4}
-// (equivalently U(t) in {0, 0, inf, 0x3A, 0x3A, 1, 1}) using ONLY 5 constant
+// (equivalently U(t) in {0, 0, inf, 0x3A, 0x3A, 0xD5, 0xD5}) using ONLY 5 constant
 // GF(2^8) multiplications over 3 constants {0x3A, 0xBC, 0xC5}; inverse +
-// tower-reduction uses the exact 4x7 linear map (16 non-trivial const muls
+// tower-reduction uses the exact 4x7 linear map (17 non-trivial const muls
 // plus identity p4 in c0).
 // Strictly internal-linkage static inline constexpr (ZERO COMDATs, ZERO .init_array).
 
@@ -615,6 +615,43 @@ struct R2B32KernelTable {
     //   tower32_r2_rows_lin, tower32_leaf_lin, tower32_st0_fwd_to_ptrs,
     //   sub_r8_rows, tower32_st0_inv_from_ptrs.
     const R2B32LocatorOps* deferred_shear_ops = nullptr;
+
+    // Optional pre-evaluated 7-point Toom-2.5 GF(2^32) multi-output MAC (default tower only, C-3d W2).
+    // `w7_planes[0..6]` point to 7 contiguous [count][8] row-block arrays for `nr in [1..8]` outputs:
+    //   w7_planes[p][j * 8 + r] = Toom-2.5 evaluation point p of row r, source j.
+    // Preconditions: 1 <= nr <= 8, len % 64 == 0; dsts[0..nr) mutually disjoint and disjoint from srcs.
+    void (*bary32_accum_toom7_precomp)(uint32_t nr,
+                                       uint8_t* const* __restrict dsts,
+                                       const uint8_t* const* __restrict srcs,
+                                       const uint8_t* const w7_planes[7],
+                                       uint32_t count, size_t off, size_t len,
+                                       bool first_batch, bool nt_store) noexcept = nullptr;
+
+    // Optional pre-packed 3-plane GF(2^16)-subfield GF(2^32) multi-output MAC (ALL valid alpha, C-3d W2).
+    // `w3_planes[0..2]` point to 3 contiguous [count][8] row-block arrays for `nr in [1..8]` outputs:
+    //   w3_planes[0][j * 8 + r] = k0 (w0),
+    //   w3_planes[1][j * 8 + r] = k1 (alpha * w1),
+    //   w3_planes[2][j * 8 + r] = k2 (w0 ^ w1).
+    // Handles full 128B [32B x 4] planar packets + optional 64B [16B x 4] quarter-lane tail.
+    // Preconditions: 1 <= nr <= 8, len % 64 == 0; dsts[0..nr) mutually disjoint and disjoint from srcs.
+    void (*bary32_accum_sub16_precomp)(uint32_t nr,
+                                       uint8_t* const* __restrict dsts,
+                                       const uint8_t* const* __restrict srcs,
+                                       const uint8_t* const w3_planes[3],
+                                       uint32_t count, size_t off, size_t len,
+                                       bool first_batch, bool nt_store) noexcept = nullptr;
+
+    // Optional null-safe pointer-fused GF(2^8) radix-4 ingress/egress (C-3c non-GFNI 256-shard DS).
+    // Reads s[0..3] (treating nullptr as zero) at src_off, writes 4 dst rows at dst_row_step.
+    // Preconditions: dst_base[0..3] (stride dst_row_step >= bytes) mutually disjoint and disjoint
+    // from non-null s[0..3] at src_off; non-null d[0..3] (at dst_off) mutually disjoint and
+    // disjoint from src_base[0..3] (stride src_row_step >= bytes).
+    void (*sub_r4_inv_from_ptrs)(uint8_t* __restrict dst_base, size_t dst_row_step,
+                                 const uint8_t* const s[4], size_t src_off, size_t bytes,
+                                 uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept = nullptr;
+    void (*sub_r4_fwd_to_ptrs)(uint8_t* const d[4], size_t dst_off,
+                               const uint8_t* __restrict src_base, size_t src_row_step, size_t bytes,
+                               uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept = nullptr;
 };
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

@@ -11,7 +11,12 @@
 
 #include "cheetah.h"
 #include "cheetah.hpp"
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+#include "core/regime0_direct.hpp"
+#include "core/regime1_gf256_lch.hpp"
+#endif
 #include "core/topology.hpp"
+#include "portable/portable_factory.hpp"
 #include "portable/portable_kernels.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 
@@ -27,11 +32,16 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
 #endif
+
+namespace cheetah_internal {
+bool isa_is_available(CheetahCpuIsa isa) noexcept;
+}  // namespace cheetah_internal
 
 namespace {
 
@@ -764,6 +774,305 @@ void test_track3_quotient32_and_prepared(const cheetah_core::r2b32::R2B32KernelT
     std::printf("[PASS] Track 3 PhiLCH32 quotient32, 64B-tail ALGO-08 & SharedDecodePlan\n");
 }
 
+void test_cycle1_regime1_mt_bary8_and_direct_nt(const cheetah_core::HardwareTopology& eff_topo,
+                                                uint32_t avail_cpus) {
+    using namespace cheetah_core;
+
+    // 1. Topology PhysicalPackedByCcd prefers full CCDs first on asymmetric masked topologies.
+    {
+        HardwareTopology asym{};
+        asym.num_logical_cpus = 15;
+        asym.num_physical_cores = 15;
+        asym.num_ccds = 2;
+        CcdDomain ccd0{};
+        ccd0.ccd_id = 0;
+        ccd0.physical_core_indices = {0, 1, 2, 3, 4, 5, 6};
+        ccd0.primary_cpus = {1, 2, 3, 4, 5, 6, 7};
+        ccd0.all_cpus = ccd0.primary_cpus;
+        CcdDomain ccd1{};
+        ccd1.ccd_id = 1;
+        ccd1.physical_core_indices = {7, 8, 9, 10, 11, 12, 13, 14};
+        ccd1.primary_cpus = {8, 9, 10, 11, 12, 13, 14, 15};
+        ccd1.all_cpus = ccd1.primary_cpus;
+        asym.ccds = {ccd0, ccd1};
+        const std::vector<int> sel8 = asym.select_cpus(8, PinningPolicy::PhysicalPackedByCcd);
+        CHECK(sel8.size() == 8u);
+        for (int cpu : sel8) CHECK(cpu >= 8 && cpu <= 15);
+    }
+
+    // 2. Regime 1 stripe-balanced clamped lock-free ShardChunkParallel (max_slabs_64 < nt & odd nt=7).
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    {
+        const uint32_t pool_t = std::min<uint32_t>(avail_cpus, 8u);
+        PinnedThreadPool pool(static_cast<int>(pool_t), PinningPolicy::PhysicalPackedByCcd,
+                              &eff_topo, false);
+        const std::tuple<uint32_t, uint32_t, size_t, uint32_t> mt_cases[] = {
+            {48u, 16u, 4096u, 3u},
+            {128u, 32u, 1408u, 5u},
+            {192u, 64u, 4096u, 7u},
+            {64u, 16u, 1408u, 7u},
+        };
+        for (const auto& [K, R, S, leg_t] : mt_cases) {
+            const uint32_t N = K + R;
+            ScheduleConfig sc_ref =
+                make_default_regime1_config(N, K, StageRadix::Radix8,
+                                            ParallelStrategy::SingleThread, 1u, 4096u);
+            auto ref_c = portable::make_portable_codec(sc_ref, CHEETAH_ISA_SCALAR);
+            CHECK(ref_c != nullptr);
+
+            ScheduleConfig sc_mt =
+                make_default_regime1_config(N, K, StageRadix::Radix8,
+                                            ParallelStrategy::ShardChunkParallel, pool_t, 4096u);
+            sc_mt.has_legacy_schedule = true;
+            sc_mt.legacy_num_threads = leg_t;
+            sc_mt.legacy_chunk_bytes = 64u;
+            sc_mt.legacy_strategy = ParallelStrategy::ShardChunkParallel;
+
+            std::vector<std::unique_ptr<IErasureCodec>> codecs;
+            if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+                codecs.push_back(make_regime1_codec(sc_mt));
+            }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+            if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+                codecs.push_back(make_regime1_codec_avx512(sc_mt));
+            }
+# endif
+            if (codecs.empty()) continue;
+
+            cheetah::AlignedBuffer ref_buf(static_cast<size_t>(N) * S);
+            cheetah::AlignedBuffer work_buf(static_cast<size_t>(N) * S);
+            std::vector<const uint8_t*> dp(K);
+            std::vector<uint8_t*> pp(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = ref_buf.data() + static_cast<size_t>(i) * S;
+                for (size_t b = 0u; b < S; ++b) {
+                    p[b] = static_cast<uint8_t>((i * 29u + b * 13u + 7u) & 0xFFu);
+                }
+                dp[i] = p;
+            }
+            for (uint32_t r = 0u; r < R; ++r) pp[r] = ref_buf.data() + static_cast<size_t>(K + r) * S;
+            CodecWorkspace rws = make_workspace(*ref_c, S, false, false);
+            CHECK(ref_c->encode(dp.data(), pp.data(), S, rws, nullptr) == CodecStatus::Ok);
+
+            std::vector<uint8_t> mask(N, 0u);
+            for (uint32_t e = 0u; e < R; ++e) mask[(e * 3u) % N] = 1u;
+
+            for (auto& c : codecs) {
+                const size_t req_ws = c->workspace_bytes(S);
+                CodecWorkspace ws;
+                ws.ensure(req_ws, false, false);
+                std::vector<uint8_t*> wp(R);
+                for (uint32_t r = 0u; r < R; ++r) {
+                    wp[r] = work_buf.data() + static_cast<size_t>(K + r) * S;
+                    std::memset(wp[r], 0xCC, S);
+                }
+                CHECK(c->encode(dp.data(), wp.data(), S, ws, &pool) == CodecStatus::Ok);
+                for (uint32_t r = 0u; r < R; ++r) {
+                    CHECK(std::memcmp(wp[r], pp[r], S) == 0);
+                }
+                std::memcpy(work_buf.data(), ref_buf.data(), static_cast<size_t>(N) * S);
+                std::vector<uint8_t*> sh(N);
+                for (uint32_t i = 0u; i < N; ++i) {
+                    sh[i] = work_buf.data() + static_cast<size_t>(i) * S;
+                    if (mask[i]) std::memset(sh[i], 0xA5, S);
+                }
+                CHECK(c->decode(sh.data(), mask.data(), S, ws, &pool,
+                                DecodeMode::RecoverAllErased) == CodecStatus::Ok);
+                CHECK(std::memcmp(work_buf.data(), ref_buf.data(), static_cast<size_t>(N) * S) == 0);
+            }
+        }
+    }
+
+    // 3. Regime 1 hoisted bary_accum_8 one-shot & PreparedRepairPlan (`16+16`, ed in {8, 9, 10, 12}).
+    {
+        const uint32_t K = 16u, R = 16u, N = 32u;
+        const size_t sizes[] = {64u, 1408u, 4096u};
+        const uint32_t eds[] = {8u, 9u, 10u, 12u};
+        ScheduleConfig sc =
+            make_default_regime1_config(N, K, StageRadix::Radix8,
+                                        ParallelStrategy::SingleThread, 1u, 4096u);
+        std::vector<std::unique_ptr<IErasureCodec>> codecs;
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+            codecs.push_back(make_regime1_codec(sc));
+        }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+            codecs.push_back(make_regime1_codec_avx512(sc));
+        }
+# endif
+        for (size_t S : sizes) {
+            cheetah::AlignedBuffer ref_buf(static_cast<size_t>(N) * S);
+            cheetah::AlignedBuffer work_buf(static_cast<size_t>(N) * S);
+            std::vector<const uint8_t*> dp(K);
+            std::vector<uint8_t*> pp(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = ref_buf.data() + static_cast<size_t>(i) * S;
+                for (size_t b = 0u; b < S; ++b) {
+                    p[b] = static_cast<uint8_t>((i * 53u + b * 11u + 3u) & 0xFFu);
+                }
+                dp[i] = p;
+            }
+            for (uint32_t r = 0u; r < R; ++r) pp[r] = ref_buf.data() + static_cast<size_t>(K + r) * S;
+            auto ref_c = portable::make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+            CHECK(ref_c != nullptr);
+            CodecWorkspace rws = make_workspace(*ref_c, S, false, false);
+            CHECK(ref_c->encode(dp.data(), pp.data(), S, rws, nullptr) == CodecStatus::Ok);
+
+            for (auto& c : codecs) {
+                CodecWorkspace ws = make_workspace(*c, S, false, false);
+                for (uint32_t ed : eds) {
+                    std::vector<uint8_t> mask(N, 0u);
+                    for (uint32_t i = 0u; i < ed; ++i) mask[(i * 3u + 1u) % K] = 1u;
+                    const uint32_t ep = R - ed;
+                    for (uint32_t r = 0u; r < ep; ++r) mask[K + ((r * 2u + 1u) % R)] = 1u;
+                    for (DecodeMode mode : {DecodeMode::RecoverDataOnly, DecodeMode::RecoverAllErased}) {
+                        std::memcpy(work_buf.data(), ref_buf.data(), static_cast<size_t>(N) * S);
+                        std::vector<uint8_t*> sh(N);
+                        for (uint32_t i = 0u; i < N; ++i) {
+                            sh[i] = work_buf.data() + static_cast<size_t>(i) * S;
+                            if (mask[i]) std::memset(sh[i], 0x5E, S);
+                        }
+                        CHECK(c->decode(sh.data(), mask.data(), S, ws, nullptr, mode) ==
+                              CodecStatus::Ok);
+                        for (uint32_t i = 0u; i < N; ++i) {
+                            if (i < K || mode == DecodeMode::RecoverAllErased) {
+                                CHECK(std::memcmp(sh[i], ref_buf.data() + static_cast<size_t>(i) * S,
+                                                  S) == 0);
+                            }
+                        }
+
+                        PreparedRepairPlan plan{};
+                        CHECK(c->prepare_repair_plan(mask.data(), mode, plan) == CodecStatus::Ok);
+                        CHECK(plan.desc.strategy == RepairStrategy::ScaledCauchy);
+                        const size_t pws_sz = c->prepared_repair_workspace_bytes(plan, S);
+                        CodecWorkspace pws;
+                        if (pws_sz > 0u) pws.ensure(pws_sz, false, false);
+                        std::memcpy(work_buf.data(), ref_buf.data(), static_cast<size_t>(N) * S);
+                        for (uint32_t i = 0u; i < N; ++i) {
+                            if (mask[i]) std::memset(sh[i], 0x7B, S);
+                        }
+                        CHECK(c->execute_repair_plan(plan, sh.data(), S, pws, nullptr) ==
+                              CodecStatus::Ok);
+                        for (uint32_t i = 0u; i < N; ++i) {
+                            if (i < K || mode == DecodeMode::RecoverAllErased) {
+                                CHECK(std::memcmp(sh[i], ref_buf.data() + static_cast<size_t>(i) * S,
+                                                  S) == 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Regime 0 DirectGF256 single-pass NT + aliased packed NT (64 KiB pitch so S=65600
+    //    hits matmul_ptrs_l2_aliased + <512B tail, and R=73 hits g>=kHoistGroups8 + rem_col
+    //    + single/multi-jb across AVX2+GFNI and AVX-512+GFNI).
+    {
+        const uint32_t pool_t = std::min<uint32_t>(avail_cpus, 8u);
+        PinnedThreadPool pool(static_cast<int>(pool_t), PinningPolicy::PhysicalPackedByCcd,
+                              &eff_topo, false);
+        const std::tuple<uint32_t, uint32_t, size_t> direct_cases[] = {
+            {10u, 4u, 65536u},
+            {16u, 4u, 65536u},
+            {16u, 4u, 65600u},
+            {16u, 4u, 262208u},
+            {16u, 12u, 65536u},  // aliased_packed_{512,avx2} with nt_store=true & rem_dst=4
+            {16u, 12u, 65600u},  // aliased_packed_{512,avx2} (pitch=128KiB) nt_store=true & <512B tail
+            {16u, 73u, 65536u},  // aliased_packed_{512,avx2} g>=kHoistGroups8 + rem_col (rem_dst=1) + NT
+            {25u, 73u, 65536u},  // aliased_packed_{512,avx2} g>=kHoistGroups8 + rem_col + multi-jb (K>24)
+            {16u, 73u, 65600u},  // aliased_packed_{512,avx2} g>=kHoistGroups8 + rem_col + <512B tail + NT
+        };
+        for (const auto& [K, R, S] : direct_cases) {
+            const uint32_t N = K + R;
+            const size_t pitch = (S + size_t{65535u}) & ~size_t{65535u};
+            ScheduleConfig sc_ref{};
+            sc_ref.family = CodecFamily::Regime0_AffineGFNI;
+            sc_ref.N = N;
+            sc_ref.K = K;
+            sc_ref.M = R;
+            sc_ref.symbol_bits = 8u;
+            sc_ref.chunk_bytes = 4096u;
+            sc_ref.num_threads = 1u;
+            sc_ref.parallel_strategy = ParallelStrategy::SingleThread;
+            auto ref_c = portable::make_portable_codec(sc_ref, CHEETAH_ISA_SCALAR);
+            CHECK(ref_c != nullptr);
+
+            std::vector<std::unique_ptr<IErasureCodec>> codecs;
+            if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+                codecs.push_back(std::make_unique<Regime0DirectGF256>(N, K, 4096u));
+            }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+            if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+                codecs.push_back(make_regime0_direct_gf256_avx512(N, K, 4096u));
+            }
+# endif
+            if (codecs.empty()) continue;
+
+            cheetah::AlignedBuffer ref_buf(static_cast<size_t>(N) * pitch);
+            cheetah::AlignedBuffer work_buf(static_cast<size_t>(N) * pitch);
+            std::memset(ref_buf.data(), 0xDD, static_cast<size_t>(N) * pitch);
+            std::vector<const uint8_t*> dp(K);
+            std::vector<uint8_t*> pp(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = ref_buf.data() + static_cast<size_t>(i) * pitch;
+                for (size_t b = 0u; b < S; ++b) {
+                    p[b] = static_cast<uint8_t>((i * 37u + b * 17u + 19u) & 0xFFu);
+                }
+                dp[i] = p;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                pp[r] = ref_buf.data() + static_cast<size_t>(K + r) * pitch;
+            }
+            CodecWorkspace rws = make_workspace(*ref_c, S, false, false);
+            CHECK(ref_c->encode(dp.data(), pp.data(), S, rws, nullptr) == CodecStatus::Ok);
+
+            std::vector<uint8_t> mask(N, 0u);
+            for (uint32_t e = 0u; e < std::min<uint32_t>(4u, R); ++e) mask[e * 3u] = 1u;
+            if (R >= 73u) {
+                mask[K] = 1u;
+                mask[K + R - 1u] = 1u;
+            }
+
+            for (auto& c : codecs) {
+                CodecWorkspace ws = make_workspace(*c, S, false, false);
+                for (PinnedThreadPool* tp : {static_cast<PinnedThreadPool*>(nullptr), &pool}) {
+                    std::memset(work_buf.data(), 0xDD, static_cast<size_t>(N) * pitch);
+                    std::vector<uint8_t*> wp(R);
+                    for (uint32_t r = 0u; r < R; ++r) {
+                        wp[r] = work_buf.data() + static_cast<size_t>(K + r) * pitch;
+                        std::memset(wp[r], 0xEE, S);
+                    }
+                    CHECK(c->encode(dp.data(), wp.data(), S, ws, tp) == CodecStatus::Ok);
+                    for (uint32_t r = 0u; r < R; ++r) {
+                        CHECK(std::memcmp(wp[r], pp[r], S) == 0);
+                        for (size_t pad = S; pad < pitch; ++pad) CHECK(wp[r][pad] == 0xDDu);
+                    }
+                    std::memcpy(work_buf.data(), ref_buf.data(), static_cast<size_t>(N) * pitch);
+                    std::vector<uint8_t*> sh(N);
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        sh[i] = work_buf.data() + static_cast<size_t>(i) * pitch;
+                        if (mask[i]) std::memset(sh[i], 0x6B, S);
+                    }
+                    CHECK(c->decode(sh.data(), mask.data(), S, ws, tp,
+                                    DecodeMode::RecoverAllErased) == CodecStatus::Ok);
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        CHECK(std::memcmp(sh[i], ref_buf.data() + static_cast<size_t>(i) * pitch,
+                                          S) == 0);
+                        for (size_t pad = S; pad < pitch; ++pad) CHECK(sh[i][pad] == 0xDDu);
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)eff_topo;
+    (void)avail_cpus;
+#endif
+
+    std::printf("[PASS] Cycle-1 Regime1 MT clamp/bary_accum_8 & Regime0 direct/packed NT\n");
+}
+
 }  // namespace
 
 int main() {
@@ -777,6 +1086,7 @@ int main() {
     test_minilch_spillover_capped_all_widths(kt, eff_topo, avail_cpus);
     test_direct_nt_and_diagnostics(kt, eff_topo, avail_cpus);
     test_track3_quotient32_and_prepared(kt, eff_topo, avail_cpus);
+    test_cycle1_regime1_mt_bary8_and_direct_nt(eff_topo, avail_cpus);
 
     std::printf("ALL CHEETAH INTERNAL TESTS PASSED (%d checks)!\n", g_checks.load());
     return 0;

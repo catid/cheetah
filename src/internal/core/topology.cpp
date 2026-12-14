@@ -898,11 +898,23 @@ std::vector<int> HardwareTopology::select_cpus(int num_threads, PinningPolicy po
 
     switch (policy) {
         case PinningPolicy::PhysicalPackedByCcd: {
-            for (const auto& ccd : ccds) {
-                for (int c : ccd.primary_cpus) push_if_room(c);
+            std::vector<size_t> ccd_order(ccds.size());
+            for (size_t i = 0; i < ccds.size(); ++i) {
+                ccd_order[i] = i;
             }
-            for (const auto& ccd : ccds) {
-                for (int c : ccd.smt_cpus) push_if_room(c);
+            // Prefer fuller CCDs first when a lower CCD is partially masked (e.g. CPU 0
+            // excluded under taskset -c 1-63), preserving exact CCD order on ties without
+            // temporary heap allocation (avoiding libstdc++ stable_sort get_temporary_buffer).
+            std::sort(ccd_order.begin(), ccd_order.end(), [&](size_t a, size_t b) {
+                const size_t sa = ccds[a].primary_cpus.size();
+                const size_t sb = ccds[b].primary_cpus.size();
+                return (sa != sb) ? (sa > sb) : (a < b);
+            });
+            for (size_t idx : ccd_order) {
+                for (int c : ccds[idx].primary_cpus) push_if_room(c);
+            }
+            for (size_t idx : ccd_order) {
+                for (int c : ccds[idx].smt_cpus) push_if_room(c);
             }
             break;
         }

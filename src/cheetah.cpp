@@ -442,14 +442,14 @@ inline uint32_t compute_regime1_active_threads(uint32_t N,
         (shard_bytes > std::numeric_limits<size_t>::max() / n_sz)
             ? std::numeric_limits<size_t>::max()
             : n_sz * shard_bytes;
-    const size_t min_slice =
-        (shard_bytes < size_t{4096u})
-            ? size_t{192u}
-            : ((shard_bytes == size_t{4096u}) ? size_t{512u} : size_t{4096u});
+    // Allow 64 B/thread for S <= 4 KiB and 1024 B/thread for S > 4 KiB with >= 8 KiB
+    // of total stripe work per thread; stay CCD-local only on tiny < 192 KiB stripes so
+    // warm 4 KiB (256 KiB - 1 MiB) and cold 64 KiB stripes scale cleanly across CCDs.
+    const size_t min_slice = (shard_bytes <= size_t{4096u}) ? size_t{64u} : size_t{1024u};
     const size_t occ_by_slice = std::max<size_t>(size_t{1u}, shard_bytes / min_slice);
-    const size_t occ_by_total = std::max<size_t>(size_t{1u}, total_bytes / (size_t{16u} * 1024u));
+    const size_t occ_by_total = std::max<size_t>(size_t{1u}, total_bytes / (size_t{8u} * 1024u));
     const uint32_t domain_cap =
-        (total_bytes <= (size_t{2u} * 1024u * 1024u))
+        (total_bytes < (size_t{192u} * 1024u))
             ? std::max<uint32_t>(1u, cores_per_ccd)
             : std::max<uint32_t>(1u, phys_cores);
     const size_t cap = std::min<size_t>(
@@ -546,10 +546,18 @@ CheetahResult build_plan_internal(uint32_t K,
 
     const HardwareTopology topo = filter_topology_by_affinity(cached_online_topology());
     const uint32_t hw_cpus = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_logical_cpus));
-    const uint32_t cores_per_ccd =
+    const uint32_t legacy_cores_per_ccd =
         topo.ccds.empty()
             ? static_cast<uint32_t>(std::max(1, topo.num_physical_cores))
             : static_cast<uint32_t>(std::max<size_t>(1u, topo.ccds[0].physical_core_indices.size()));
+    uint32_t cores_per_ccd = static_cast<uint32_t>(std::max(1, topo.num_physical_cores));
+    if (!topo.ccds.empty()) {
+        size_t best_ccd_cores = 1u;
+        for (const auto& ccd : topo.ccds) {
+            best_ccd_cores = std::max(best_ccd_cores, ccd.physical_core_indices.size());
+        }
+        cores_per_ccd = static_cast<uint32_t>(best_ccd_cores);
+    }
 
     // Resolve canonical wire engine strictly as a pure function of (K, R, opts.engine).
     // Wire format NEVER depends on hint_buffer_bytes, num_threads, hw_cpus, or cpu_isa.
@@ -641,7 +649,7 @@ CheetahResult build_plan_internal(uint32_t K,
                         ? std::numeric_limits<size_t>::max()
                         : k_sz * safe_hint;
                 uint32_t lt = compute_legacy_direct_active_threads(
-                    K, safe_hint, phys_cap, cores_per_ccd);
+                    K, safe_hint, phys_cap, legacy_cores_per_ccd);
                 PinningPolicy lpin = PinningPolicy::PhysicalPackedByCcd;
                 if (lt <= 1u) {
                     lpin = PinningPolicy::PhysicalPackedByCcd;
@@ -704,20 +712,19 @@ CheetahResult build_plan_internal(uint32_t K,
 
             const uint32_t phys_cap = std::min<uint32_t>(
                 hw_cpus, static_cast<uint32_t>(std::max(1, topo.num_physical_cores)));
-            const size_t n_sz = std::max<size_t>(size_t{1u}, static_cast<size_t>(N));
-            const size_t total_hint_bytes =
-                (safe_hint > std::numeric_limits<size_t>::max() / n_sz)
-                    ? std::numeric_limits<size_t>::max()
-                    : n_sz * safe_hint;
             eff_threads = compute_regime1_active_threads(
                 N, safe_hint, hw_cpus, phys_cap, cores_per_ccd);
             cb = dispatch::detail::clamp_chunk_64(4096u, safe_hint);
+            const size_t r1_total_hint =
+                (safe_hint > std::numeric_limits<size_t>::max() / std::max<size_t>(size_t{1u}, N))
+                    ? std::numeric_limits<size_t>::max()
+                    : static_cast<size_t>(N) * safe_hint;
             if (eff_threads <= 1u) {
                 strat = ParallelStrategy::SingleThread;
                 pinning = PinningPolicy::PhysicalPackedByCcd;
             } else {
                 strat = ParallelStrategy::ShardChunkParallel;
-                pinning = (total_hint_bytes <= (size_t{2u} * 1024u * 1024u))
+                pinning = (eff_threads <= cores_per_ccd || r1_total_hint < (size_t{768u} * 1024u))
                               ? PinningPolicy::PhysicalPackedByCcd
                               : PinningPolicy::PhysicalSpreadAcrossCcds;
             }

@@ -7411,22 +7411,164 @@ struct Regime2BTowerLCH32::Impl {
             } else {
                 const uint32_t quarter = uint32_t{1} << st;
                 const uint32_t grp_sz = quarter << 2u;
+                const size_t q_bytes = static_cast<size_t>(quarter) * slen;
                 for (uint32_t g = 0u; g < q; g += grp_sz) {
                     const uint32_t gshift = lo + g;
                     const uint8_t w02 = static_cast<uint8_t>(twiddle_raw(st + 1u, gshift));
                     const uint8_t w01 = static_cast<uint8_t>(twiddle_raw(st, gshift));
                     const uint8_t w23 = static_cast<uint8_t>(twiddle_raw(st, gshift + 2u * quarter));
                     uint8_t* p0 = leaf_buf + static_cast<size_t>(g) * slen;
-                    uint8_t* p1 = p0 + static_cast<size_t>(quarter) * slen;
-                    uint8_t* p2 = p1 + static_cast<size_t>(quarter) * slen;
-                    uint8_t* p3 = p2 + static_cast<size_t>(quarter) * slen;
-                    for (uint32_t i = 0u; i < quarter; ++i) {
-                        const size_t ioff = static_cast<size_t>(i) * slen;
-                        kt->sub_r4_inv(p0 + ioff, p1 + ioff, p2 + ioff, p3 + ioff, w02, w01, w23, slen);
-                    }
+                    kt->sub_r4_inv(p0, p0 + q_bytes, p0 + 2u * q_bytes, p0 + 3u * q_bytes,
+                                   w02, w01, w23, q_bytes);
                 }
                 st += 2u;
             }
+        }
+    }
+
+    // Pure-GF(2^8) stages `st_begin .. l - 1` fusing the final stage block into `hi_buf ^= I(leaf_buf)`
+    // (eliminates 1 full slab write + 1 full `xor_mem` pass per deferred-shear block!).
+    void apply_gf8_stages_xor_acc(uint8_t* hi_buf,
+                                  uint8_t* leaf_buf,
+                                  uint32_t st_begin,
+                                  uint32_t l,
+                                  uint32_t lo,
+                                  size_t slen) const noexcept {
+        const uint32_t q = uint32_t{1} << l;
+        if (st_begin >= l) {
+            kt->xor_mem(hi_buf, leaf_buf, static_cast<size_t>(q) * slen);
+            return;
+        }
+        uint32_t st = st_begin;
+        while (st < l) {
+            const uint32_t rem = l - st;
+            if (rem == 1u) {
+                const uint32_t half = uint32_t{1} << st;
+                const size_t half_bytes = static_cast<size_t>(half) * slen;
+                const uint32_t w = twiddle_raw(st, lo);
+                kt->tower16_r2_inv_xor_acc(hi_buf, hi_buf + half_bytes,
+                                           leaf_buf, leaf_buf + half_bytes,
+                                           make_tw16_fast(static_cast<uint16_t>(w)), half_bytes);
+                return;
+            }
+            if (rem == 2u) {
+                const uint32_t quarter = uint32_t{1} << st;
+                const size_t row_step = static_cast<size_t>(quarter) * slen;
+                const uint8_t w02 = static_cast<uint8_t>(twiddle_raw(st + 1u, lo));
+                const uint8_t w01 = static_cast<uint8_t>(twiddle_raw(st, lo));
+                const uint8_t w23 = static_cast<uint8_t>(twiddle_raw(st, lo + 2u * quarter));
+                kt->sub_r4_inv_xor_acc(hi_buf, leaf_buf, row_step, w02, w01, w23, row_step);
+                return;
+            }
+            if (rem == 3u) {
+                const uint32_t eighth = uint32_t{1} << st;
+                const size_t row_step = static_cast<size_t>(eighth) * slen;
+                const uint8_t tw7[7] = {
+                    static_cast<uint8_t>(twiddle_raw(st + 2u, lo)),
+                    static_cast<uint8_t>(twiddle_raw(st + 1u, lo)),
+                    static_cast<uint8_t>(twiddle_raw(st + 1u, lo + 4u * eighth)),
+                    static_cast<uint8_t>(twiddle_raw(st, lo)),
+                    static_cast<uint8_t>(twiddle_raw(st, lo + 2u * eighth)),
+                    static_cast<uint8_t>(twiddle_raw(st, lo + 4u * eighth)),
+                    static_cast<uint8_t>(twiddle_raw(st, lo + 6u * eighth)),
+                };
+                kt->sub_r8_inv_xor_acc(hi_buf, leaf_buf, row_step, tw7, row_step);
+                return;
+            }
+            if (rem >= 6u) {
+                const uint32_t eighth = uint32_t{1} << st;
+                const uint32_t grp_sz = eighth << 3u;
+                const size_t row_step = static_cast<size_t>(eighth) * slen;
+                for (uint32_t g = 0u; g < q; g += grp_sz) {
+                    const uint32_t gshift = lo + g;
+                    const uint8_t tw7[7] = {
+                        static_cast<uint8_t>(twiddle_raw(st + 2u, gshift)),
+                        static_cast<uint8_t>(twiddle_raw(st + 1u, gshift)),
+                        static_cast<uint8_t>(twiddle_raw(st + 1u, gshift + 4u * eighth)),
+                        static_cast<uint8_t>(twiddle_raw(st, gshift)),
+                        static_cast<uint8_t>(twiddle_raw(st, gshift + 2u * eighth)),
+                        static_cast<uint8_t>(twiddle_raw(st, gshift + 4u * eighth)),
+                        static_cast<uint8_t>(twiddle_raw(st, gshift + 6u * eighth)),
+                    };
+                    uint8_t* base = leaf_buf + static_cast<size_t>(g) * slen;
+                    if (const r2b32::R2B32LocatorOps* ds_ops = active_ds_ops()) {
+                        ds_ops->sub_r8_rows(base, row_step, eighth, slen, tw7, false);
+                    } else {
+                        kt->sub_r8_inv(base, row_step, tw7, row_step);
+                    }
+                }
+                st += 3u;
+            } else {
+                const uint32_t quarter = uint32_t{1} << st;
+                const uint32_t grp_sz = quarter << 2u;
+                const size_t q_bytes = static_cast<size_t>(quarter) * slen;
+                for (uint32_t g = 0u; g < q; g += grp_sz) {
+                    const uint32_t gshift = lo + g;
+                    const uint8_t w02 = static_cast<uint8_t>(twiddle_raw(st + 1u, gshift));
+                    const uint8_t w01 = static_cast<uint8_t>(twiddle_raw(st, gshift));
+                    const uint8_t w23 = static_cast<uint8_t>(twiddle_raw(st, gshift + 2u * quarter));
+                    uint8_t* p0 = leaf_buf + static_cast<size_t>(g) * slen;
+                    kt->sub_r4_inv(p0, p0 + q_bytes, p0 + 2u * q_bytes, p0 + 3u * q_bytes,
+                                   w02, w01, w23, q_bytes);
+                }
+                st += 2u;
+            }
+        }
+    }
+
+    // Pure-GF(2^8) 256-shard-group block IFFT (st=0..l-1) directly from source pointers (null-safe
+    // for partial/erased rows), writing directly to `hi_buf` if `!hi_init` or fusing XOR-acc into
+    // `hi_buf` via `leaf_buf` if `hi_init` (non-GFNI 256-shard DS: 100% GF(2^8), 2 passes, 0 spills!).
+    void apply_gf8_block_from_ptrs(uint8_t* hi_buf,
+                                   uint8_t* leaf_buf,
+                                   bool hi_init,
+                                   uint32_t l,
+                                   uint32_t lo,
+                                   const uint8_t* const* block_ptrs,
+                                   const uint8_t* block_erased,
+                                   uint32_t take,
+                                   size_t cur_off,
+                                   size_t slen) const noexcept {
+        const uint32_t q = uint32_t{1} << l;
+        uint8_t* work = hi_init ? leaf_buf : hi_buf;
+        if (block_erased == nullptr && take == q) {
+            for (uint32_t g = 0u; g < q; g += 4u) {
+                const uint32_t gshift = lo + g;
+                const uint8_t w02 = static_cast<uint8_t>(twiddle_raw(1u, gshift));
+                const uint8_t w01 = static_cast<uint8_t>(twiddle_raw(0u, gshift));
+                const uint8_t w23 = static_cast<uint8_t>(twiddle_raw(0u, gshift + 2u));
+                kt->sub_r4_inv_from_ptrs(work + static_cast<size_t>(g) * slen, slen,
+                                         block_ptrs + g, cur_off, slen, w02, w01, w23);
+            }
+        } else {
+            for (uint32_t g = 0u; g < q; g += 4u) {
+                const uint8_t* s4[4] = {nullptr, nullptr, nullptr, nullptr};
+                bool any = false;
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint32_t idx = g + j;
+                    if (idx < take && (block_erased == nullptr || block_erased[idx] == 0u)) {
+                        s4[j] = block_ptrs[idx];
+                        any = true;
+                    }
+                }
+                uint8_t* dst = work + static_cast<size_t>(g) * slen;
+                if (!any) {
+                    std::memset(dst, 0, size_t{4u} * slen);
+                } else {
+                    const uint32_t gshift = lo + g;
+                    const uint8_t w02 = static_cast<uint8_t>(twiddle_raw(1u, gshift));
+                    const uint8_t w01 = static_cast<uint8_t>(twiddle_raw(0u, gshift));
+                    const uint8_t w23 = static_cast<uint8_t>(twiddle_raw(0u, gshift + 2u));
+                    kt->sub_r4_inv_from_ptrs(dst, slen, s4, cur_off, slen, w02, w01, w23);
+                }
+            }
+        }
+        if (l == 2u) {
+            if (hi_init) kt->xor_mem(hi_buf, leaf_buf, static_cast<size_t>(q) * slen);
+        } else if (!hi_init) {
+            apply_gf8_stages(hi_buf, 2u, l, lo, slen);
+        } else {
+            apply_gf8_stages_xor_acc(hi_buf, leaf_buf, 2u, l, lo, slen);
         }
     }
 
@@ -7576,11 +7718,14 @@ struct Regime2BTowerLCH32::Impl {
         //   - l == 7     (q=128):    1024-shard groups (8x shear amortization!), St0..1 + GF8 St 2..l-1
         //   - l >= 8     (q>=256):   bounded strictly to q <= 128 per RECONCILED_SPEC C-3c (Tier 3 deferred).
         const r2b32::R2B32LocatorOps* ds_ops = active_ds_ops();
+        const bool use_pure_gf8_256 =
+            (kt->loc_ops == nullptr && ds_ops != nullptr &&
+             l >= 2u && l <= 7u && pure_gf8_st0_lo256 && kt->sub_r4_inv_from_ptrs != nullptr);
         uint32_t st_begin = UINT32_MAX;
         uint32_t grp_bits = 0u;
         if (len >= 128u && ds_ops != nullptr &&
             scratch_bytes >= static_cast<size_t>(2u) * static_cast<size_t>(q) * size_t{128u}) {
-            if (l == 2u && pure_gf8_st0_lo256) {
+            if (use_pure_gf8_256 || (l == 2u && pure_gf8_st0_lo256)) {
                 st_begin = 0u;
                 grp_bits = 8u;
             } else if (l >= 3u && l <= 6u && pure_gf8_st1_lo512) {
@@ -7594,7 +7739,7 @@ struct Regime2BTowerLCH32::Impl {
 
         if (st_begin != UINT32_MAX) {
             const uint32_t lo_mask = (uint32_t{1} << grp_bits) - 1u;
-            // Budget per buffer (leaf_buf & hi_buf each <= 360 KiB -> 720 KiB combined in 1 MiB L2!).
+            // Budget per buffer: keep full slice in 1 DRAM pass (up to 360 KiB L2 per buffer).
             const size_t half_scratch = std::min<size_t>(scratch_bytes >> 1u, size_t{368640u});
             const size_t sub_step = choose_conflict_free_sub(len, q, half_scratch);
 
@@ -7653,9 +7798,41 @@ struct Regime2BTowerLCH32::Impl {
                             const uint32_t lbase = base + (m << l);
                             const uint32_t leaf_shift = (blk_shift + lbase) ^ v;
                             const uint32_t lo = leaf_shift & lo_mask;
-                            if (leaf_cleans[gi]) {
+                            if (use_pure_gf8_256) {
+                                const uint32_t leaf_take = std::min<uint32_t>(q, take - lbase);
+                                const uint8_t* const* lptrs =
+                                    reinterpret_cast<const uint8_t* const*>(block_shards + lbase);
+                                const uint8_t* ler =
+                                    leaf_cleans[gi] ? nullptr
+                                                    : (block_erased ? (block_erased + lbase) : nullptr);
+                                if (am == 1u) {
+                                    apply_gf8_block_from_ptrs(hi_buf, leaf_buf, hi_init, l, lo,
+                                                              lptrs, ler, leaf_take, off + sub, slen);
+                                    hi_init = true;
+                                    continue;
+                                }
+                                apply_gf8_block_from_ptrs(leaf_buf, leaf_buf, false, l, lo,
+                                                          lptrs, ler, leaf_take, off + sub, slen);
+                            } else if (leaf_cleans[gi]) {
                                 const uint32_t st0_shift = (st_begin == 0u) ? lo : leaf_shift;
                                 const r2b32::LinTw32 tw0 = make_lin_tw32_fast(twiddle_raw(0u, st0_shift));
+                                if (am == 1u) {
+                                    uint8_t* st0_dst = hi_init ? leaf_buf : hi_buf;
+                                    ds_ops->tower32_st0_inv_from_ptrs(
+                                        st0_dst, q, slen,
+                                        reinterpret_cast<const uint8_t* const*>(block_shards + lbase),
+                                        off + sub, tw0, tw32_diff_lin[0]);
+                                    for (uint32_t st = 1u; st < st_begin; ++st) {
+                                        apply_inv_stage_exact(st0_dst, st, q, leaf_shift, slen);
+                                    }
+                                    if (!hi_init) {
+                                        apply_gf8_stages(hi_buf, std::max<uint32_t>(1u, st_begin), l, lo, slen);
+                                        hi_init = true;
+                                    } else {
+                                        apply_gf8_stages_xor_acc(hi_buf, leaf_buf, std::max<uint32_t>(1u, st_begin), l, lo, slen);
+                                    }
+                                    continue;
+                                }
                                 ds_ops->tower32_st0_inv_from_ptrs(
                                     leaf_buf, q, slen,
                                     reinterpret_cast<const uint8_t* const*>(block_shards + lbase),
@@ -9011,6 +9188,257 @@ struct Regime2BTowerLCH32::Impl {
         return true;
     }
 
+    // Isolated CHEETAH_NOINLINE full-T deferred-shear bulk IFFT accumulator (keeps run_chunk stack tiny).
+    // Returns true if handled (writing `acc_init` and `slab_a[0..T*stride)`), false to fall back.
+    CHEETAH_NOINLINE bool compute_full_h0_deferred_shear(uint8_t* const* shards,
+                                                         const uint8_t* erased_mask,
+                                                         const uint8_t* blk_erased_flag,
+                                                         size_t off,
+                                                         size_t len,
+                                                         size_t stride,
+                                                         uint8_t* slab_a,
+                                                         uint8_t* slab_b,
+                                                         size_t slab_bytes,
+                                                         bool& acc_init) const noexcept {
+        const r2b32::R2B32LocatorOps* ds_ops = active_ds_ops();
+        if (len < 128u || ds_ops == nullptr || slab_bytes < static_cast<size_t>(T) * len) {
+            return false;
+        }
+        const bool use_pure_gf8_256 =
+            (kt->loc_ops == nullptr && t_dim >= 2u && t_dim <= 7u &&
+             pure_gf8_st0_lo256 && kt->sub_r4_inv_from_ptrs != nullptr);
+        const bool dec_defer_256 = use_pure_gf8_256 || (t_dim == 2u && pure_gf8_st0_lo256);
+        const bool dec_defer_512 = !use_pure_gf8_256 && (t_dim >= 3u && t_dim <= 6u && pure_gf8_st1_lo512);
+        const bool dec_defer_1024 = !use_pure_gf8_256 && (t_dim == 7u && pure_gf8_st2_lo1024);
+        if (!dec_defer_256 && !dec_defer_512 && !dec_defer_1024) {
+            return false;
+        }
+
+        const uint32_t st_begin = dec_defer_1024 ? 2u : (dec_defer_512 ? 1u : 0u);
+        const uint32_t grp_bits = dec_defer_1024 ? 10u : (dec_defer_512 ? 9u : 8u);
+        const uint32_t lo_mask = (uint32_t{1} << grp_bits) - 1u;
+        const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - t_dim);
+
+        constexpr size_t kStackLeafBytes = 8192u;
+        const bool use_stack_hi = (static_cast<size_t>(T) * len <= kStackLeafBytes);
+        const bool can_stack_leaf = use_pure_gf8_256
+            ? (static_cast<size_t>(T) * size_t{128u} <= kStackLeafBytes)
+            : use_stack_hi;
+        if (!can_stack_leaf && slab_bytes < static_cast<size_t>(2u) * static_cast<size_t>(T) * size_t{128u}) {
+            return false;
+        }
+
+        alignas(64) uint8_t stack_buf[kStackLeafBytes * 2u + 1280u];
+        uint8_t* const stack_leaf = stack_buf;
+        uint8_t* const hi_base = use_stack_hi ? (stack_buf + kStackLeafBytes + 1280u) : slab_b;
+        const size_t blk_sub = can_stack_leaf
+            ? std::min<size_t>(len, (kStackLeafBytes / static_cast<size_t>(T)) & ~size_t{127u})
+            : size_t{0u};
+        const size_t half_scratch = std::min<size_t>(slab_bytes >> 1u, size_t{368640u});
+        const size_t sub_step = can_stack_leaf ? len : choose_conflict_free_sub(len, T, half_scratch);
+
+        acc_init = false;
+        uint32_t blk = 1u;
+        while (blk < num_blocks) {
+            const uint32_t pos0 = (blk - 1u) * T;
+            if (pos0 >= bulk_k) break;
+            const uint32_t cur_hi = (blk * T) >> grp_bits;
+            uint32_t blk_end = blk + 1u;
+            while (blk_end < num_blocks && (blk_end - blk) < blks_per_grp) {
+                const uint32_t pb = (blk_end - 1u) * T;
+                if (pb >= bulk_k) break;
+                if (((blk_end * T) >> grp_bits) != cur_hi) break;
+                ++blk_end;
+            }
+            const uint32_t g_cnt = blk_end - blk;
+            uint32_t blk_last_pres[64];
+            bool blk_clean_arr[64];
+            bool grp_active = false;
+            for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                const uint32_t b_idx = blk + gi;
+                const uint32_t pos = (b_idx - 1u) * T;
+                const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                const bool clean = (take == T && blk_erased_flag[b_idx] == 0u);
+                uint32_t lp = take;
+                if (!clean && blk_erased_flag[b_idx] != 0u) {
+                    lp = 0u;
+                    for (uint32_t i = take; i > 0u; --i) {
+                        if (erased_mask[pos + i - 1u] == 0u) { lp = i; break; }
+                    }
+                }
+                blk_last_pres[gi] = lp;
+                blk_clean_arr[gi] = clean;
+                if (lp > 0u) grp_active = true;
+            }
+            if (grp_active) {
+                if (can_stack_leaf) {
+                    bool hi_init = false;
+                    for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                        const uint32_t lp = blk_last_pres[gi];
+                        if (lp == 0u) continue;
+                        const uint32_t b_idx = blk + gi;
+                        const uint32_t pos = (b_idx - 1u) * T;
+                        const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                        const uint32_t blk_shift = b_idx * T;
+                        const uint32_t lo = blk_shift & lo_mask;
+                        for (size_t bsub = 0u; bsub < len; bsub += blk_sub) {
+                            const size_t slen = std::min<size_t>(blk_sub, len - bsub);
+                            const size_t t_slen = static_cast<size_t>(T) * slen;
+                            uint8_t* hi_buf = hi_base + static_cast<size_t>(T) * bsub;
+                            uint8_t* leaf_buf = stack_leaf;
+                            if (use_pure_gf8_256) {
+                                apply_gf8_block_from_ptrs(
+                                    hi_buf, leaf_buf, hi_init, t_dim, lo,
+                                    reinterpret_cast<const uint8_t* const*>(shards + pos),
+                                    blk_clean_arr[gi] ? nullptr : (erased_mask + pos),
+                                    take, off + bsub, slen);
+                            } else if (blk_clean_arr[gi]) {
+                                const uint32_t st0_shift = (st_begin == 0u) ? lo : blk_shift;
+                                const r2b32::LinTw32 tw0 = make_lin_tw32_fast(twiddle_raw(0u, st0_shift));
+                                uint8_t* st0_dst = hi_init ? leaf_buf : hi_buf;
+                                ds_ops->tower32_st0_inv_from_ptrs(
+                                    st0_dst, T, slen,
+                                    reinterpret_cast<const uint8_t* const*>(shards + pos),
+                                    off + bsub, tw0, tw32_diff_lin[0]);
+                                for (uint32_t st = 1u; st < st_begin; ++st) {
+                                    apply_inv_stage_exact(st0_dst, st, T, blk_shift, slen);
+                                }
+                                if (!hi_init) {
+                                    apply_gf8_stages(hi_buf, std::max<uint32_t>(1u, st_begin), t_dim, lo, slen);
+                                } else {
+                                    apply_gf8_stages_xor_acc(hi_buf, leaf_buf, std::max<uint32_t>(1u, st_begin), t_dim, lo, slen);
+                                }
+                            } else {
+                                for (uint32_t i = 0u; i < lp; ++i) {
+                                    uint8_t* dst = leaf_buf + static_cast<size_t>(i) * slen;
+                                    if (erased_mask[pos + i] != 0u) std::memset(dst, 0, slen);
+                                    else kt->copy_mem(dst, shards[pos + i] + off + bsub, slen);
+                                }
+                                if (st_begin == 0u) {
+                                    ifft_rec_st(leaf_buf, t_dim, lo, slen, lp);
+                                } else {
+                                    if (lp < T) {
+                                        std::memset(leaf_buf + static_cast<size_t>(lp) * slen, 0,
+                                                    static_cast<size_t>(T - lp) * slen);
+                                    }
+                                    for (uint32_t st = 0u; st < st_begin; ++st) {
+                                        apply_inv_stage_exact(leaf_buf, st, T, blk_shift, slen);
+                                    }
+                                    apply_gf8_stages(leaf_buf, st_begin, t_dim, lo, slen);
+                                }
+                                if (!hi_init) kt->copy_mem(hi_buf, leaf_buf, t_slen);
+                                else kt->xor_mem(hi_buf, leaf_buf, t_slen);
+                            }
+                        }
+                        hi_init = true;
+                    }
+                    if (hi_init) {
+                        for (size_t bsub = 0u; bsub < len; bsub += blk_sub) {
+                            const size_t slen = std::min<size_t>(blk_sub, len - bsub);
+                            const size_t t_slen = static_cast<size_t>(T) * slen;
+                            uint8_t* hi_buf = hi_base + static_cast<size_t>(T) * bsub;
+                            apply_deferred_shear(hi_buf, st_begin, t_dim, cur_hi << grp_bits, slen);
+                            if (slen == stride) {
+                                if (!acc_init) kt->copy_mem(slab_a, hi_buf, t_slen);
+                                else kt->xor_mem(slab_a, hi_buf, t_slen);
+                            } else {
+                                for (uint32_t r = 0u; r < T; ++r) {
+                                    uint8_t* dst_r = slab_a + static_cast<size_t>(r) * stride + bsub;
+                                    const uint8_t* src_r = hi_buf + static_cast<size_t>(r) * slen;
+                                    if (!acc_init) kt->copy_mem(dst_r, src_r, slen);
+                                    else kt->xor_mem(dst_r, src_r, slen);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (size_t sub = 0u; sub < len; sub += sub_step) {
+                        const size_t slen = std::min<size_t>(sub_step, len - sub);
+                        const size_t t_slen = static_cast<size_t>(T) * slen;
+                        uint8_t* leaf_buf = slab_b;
+                        uint8_t* hi_buf = slab_b + t_slen;
+                        bool hi_init = false;
+                        for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                            const uint32_t lp = blk_last_pres[gi];
+                            if (lp == 0u) continue;
+                            const uint32_t b_idx = blk + gi;
+                            const uint32_t pos = (b_idx - 1u) * T;
+                            const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                            const uint32_t blk_shift = b_idx * T;
+                            const uint32_t lo = blk_shift & lo_mask;
+                            if (use_pure_gf8_256) {
+                                apply_gf8_block_from_ptrs(
+                                    hi_buf, leaf_buf, hi_init, t_dim, lo,
+                                    reinterpret_cast<const uint8_t* const*>(shards + pos),
+                                    blk_clean_arr[gi] ? nullptr : (erased_mask + pos),
+                                    take, off + sub, slen);
+                                hi_init = true;
+                            } else if (blk_clean_arr[gi]) {
+                                const uint32_t st0_shift = (st_begin == 0u) ? lo : blk_shift;
+                                const r2b32::LinTw32 tw0 = make_lin_tw32_fast(twiddle_raw(0u, st0_shift));
+                                uint8_t* st0_dst = hi_init ? leaf_buf : hi_buf;
+                                ds_ops->tower32_st0_inv_from_ptrs(
+                                    st0_dst, T, slen,
+                                    reinterpret_cast<const uint8_t* const*>(shards + pos),
+                                    off + sub, tw0, tw32_diff_lin[0]);
+                                for (uint32_t st = 1u; st < st_begin; ++st) {
+                                    apply_inv_stage_exact(st0_dst, st, T, blk_shift, slen);
+                                }
+                                if (!hi_init) {
+                                    apply_gf8_stages(hi_buf, std::max<uint32_t>(1u, st_begin), t_dim, lo, slen);
+                                    hi_init = true;
+                                } else {
+                                    apply_gf8_stages_xor_acc(hi_buf, leaf_buf, std::max<uint32_t>(1u, st_begin), t_dim, lo, slen);
+                                }
+                            } else {
+                                for (uint32_t i = 0u; i < lp; ++i) {
+                                    uint8_t* dst = leaf_buf + static_cast<size_t>(i) * slen;
+                                    if (erased_mask[pos + i] != 0u) std::memset(dst, 0, slen);
+                                    else kt->copy_mem(dst, shards[pos + i] + off + sub, slen);
+                                }
+                                if (st_begin == 0u) {
+                                    ifft_rec_st(leaf_buf, t_dim, lo, slen, lp);
+                                } else {
+                                    if (lp < T) {
+                                        std::memset(leaf_buf + static_cast<size_t>(lp) * slen, 0,
+                                                    static_cast<size_t>(T - lp) * slen);
+                                    }
+                                    for (uint32_t st = 0u; st < st_begin; ++st) {
+                                        apply_inv_stage_exact(leaf_buf, st, T, blk_shift, slen);
+                                    }
+                                    apply_gf8_stages(leaf_buf, st_begin, t_dim, lo, slen);
+                                }
+                                if (!hi_init) {
+                                    kt->copy_mem(hi_buf, leaf_buf, t_slen);
+                                    hi_init = true;
+                                } else {
+                                    kt->xor_mem(hi_buf, leaf_buf, t_slen);
+                                }
+                            }
+                        }
+                        if (hi_init) {
+                            apply_deferred_shear(hi_buf, st_begin, t_dim, cur_hi << grp_bits, slen);
+                            if (slen == stride) {
+                                if (!acc_init) kt->copy_mem(slab_a, hi_buf, t_slen);
+                                else kt->xor_mem(slab_a, hi_buf, t_slen);
+                            } else {
+                                for (uint32_t r = 0u; r < T; ++r) {
+                                    uint8_t* dst_r = slab_a + static_cast<size_t>(r) * stride + sub;
+                                    const uint8_t* src_r = hi_buf + static_cast<size_t>(r) * slen;
+                                    if (!acc_init) kt->copy_mem(dst_r, src_r, slen);
+                                    else kt->xor_mem(dst_r, src_r, slen);
+                                }
+                            }
+                        }
+                    }
+                }
+                acc_init = true;
+            }
+            blk = blk_end;
+        }
+        return true;
+    }
+
     CHEETAH_NOINLINE void decode_high_alg5_dataplane(uint8_t* const* shards,
                                                      const uint8_t* erased_mask,
                                                      DecodeMode mode,
@@ -9124,49 +9552,54 @@ struct Regime2BTowerLCH32::Impl {
                     shards, erased_mask, true, ws.blk_erased_flag,
                     q, l, v, off, len, stride, slab_a, slab_b, ws.slab_bytes, lt, ts, bar, stg);
             } else {
-                auto can_zc_blk = [&](uint32_t shift) noexcept {
-                    return T >= 2u && len >= 128u && kt->loc_ops != nullptr &&
-                           stage_tier_in_block(0u, shift, t_dim) == StageTier::GF2p32;
-                };
                 bool acc_init = false;
-                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
-                    const uint32_t pos = (blk - 1u) * T;
-                    if (pos >= bulk_k) break;
-                    const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
-                    if (can_zc_blk(blk * T) && ws.blk_erased_flag[blk] == 0u && take == T) {
+                if (ts > 1u ||
+                    !compute_full_h0_deferred_shear(shards, erased_mask, ws.blk_erased_flag,
+                                                    off, len, stride, slab_a, slab_b,
+                                                    ws.slab_bytes, acc_init)) {
+                    auto can_zc_blk = [&](uint32_t shift) noexcept {
+                        return T >= 2u && len >= 128u && kt->loc_ops != nullptr &&
+                               stage_tier_in_block(0u, shift, t_dim) == StageTier::GF2p32;
+                    };
+                    for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                        const uint32_t pos = (blk - 1u) * T;
+                        if (pos >= bulk_k) break;
+                        const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                        if (can_zc_blk(blk * T) && ws.blk_erased_flag[blk] == 0u && take == T) {
+                            if (!acc_init) {
+                                ifft_slab_from_ptrs(slab_a, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg);
+                                acc_init = true;
+                            } else {
+                                ifft_slab_xor_acc_from_ptrs(
+                                    slab_a, slab_b, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg);
+                            }
+                            continue;
+                        }
+                        uint32_t last_present = take;
+                        if (ws.blk_erased_flag[blk] != 0u) {
+                            last_present = 0u;
+                            for (uint32_t i = take; i > 0u; --i) {
+                                if (erased_mask[pos + i - 1u] == 0u) { last_present = i; break; }
+                            }
+                        }
+                        if (last_present == 0u) continue;
+                        uint8_t* target = acc_init ? slab_b : slab_a;
+                        row_range(last_present, rb, re);
+                        for (uint32_t i = rb; i < re; ++i) {
+                            uint8_t* dst = target + static_cast<size_t>(i) * stride;
+                            if (erased_mask[pos + i] != 0u) {
+                                std::memset(dst, 0, stride);
+                            } else {
+                                load_row_slice(dst, shards[pos + i], off, len);
+                            }
+                        }
+                        if (ts > 1u) barrier_sync_r2b32(bar);
                         if (!acc_init) {
-                            ifft_slab_from_ptrs(slab_a, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg);
+                            ifft_slab(slab_a, T, blk * T, stride, last_present, lt, ts, bar, stg);
                             acc_init = true;
                         } else {
-                            ifft_slab_xor_acc_from_ptrs(
-                                slab_a, slab_b, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg);
+                            ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, last_present, lt, ts, bar, stg);
                         }
-                        continue;
-                    }
-                    uint32_t last_present = take;
-                    if (ws.blk_erased_flag[blk] != 0u) {
-                        last_present = 0u;
-                        for (uint32_t i = take; i > 0u; --i) {
-                            if (erased_mask[pos + i - 1u] == 0u) { last_present = i; break; }
-                        }
-                    }
-                    if (last_present == 0u) continue;
-                    uint8_t* target = acc_init ? slab_b : slab_a;
-                    row_range(last_present, rb, re);
-                    for (uint32_t i = rb; i < re; ++i) {
-                        uint8_t* dst = target + static_cast<size_t>(i) * stride;
-                        if (erased_mask[pos + i] != 0u) {
-                            std::memset(dst, 0, stride);
-                        } else {
-                            load_row_slice(dst, shards[pos + i], off, len);
-                        }
-                    }
-                    if (ts > 1u) barrier_sync_r2b32(bar);
-                    if (!acc_init) {
-                        ifft_slab(slab_a, T, blk * T, stride, last_present, lt, ts, bar, stg);
-                        acc_init = true;
-                    } else {
-                        ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, last_present, lt, ts, bar, stg);
                     }
                 }
                 if (!acc_init) {
@@ -10003,9 +10436,13 @@ struct Regime2BTowerLCH32::Impl {
         // Amortizes GF(2^16)/GF(2^32) coset shears across all blocks per group with +0 B workspace growth
         // across both 1T and 128B-aligned MT slices (routing any trailing 64B tail cleanly via encode_chunk).
         const r2b32::R2B32LocatorOps* ds_ops = active_ds_ops();
-        const bool enc_defer_256 = (t_dim == 2u && pure_gf8_st0_lo256);
-        const bool enc_defer_512 = (t_dim >= 3u && t_dim <= 6u && pure_gf8_st1_lo512);
-        const bool enc_defer_1024 = (t_dim == 7u && pure_gf8_st2_lo1024);
+        const bool use_pure_gf8_256 =
+            (kt->loc_ops == nullptr && ds_ops != nullptr &&
+             t_dim >= 2u && t_dim <= 7u && pure_gf8_st0_lo256 &&
+             kt->sub_r4_inv_from_ptrs != nullptr);
+        const bool enc_defer_256 = use_pure_gf8_256 || (t_dim == 2u && pure_gf8_st0_lo256);
+        const bool enc_defer_512 = !use_pure_gf8_256 && (t_dim >= 3u && t_dim <= 6u && pure_gf8_st1_lo512);
+        const bool enc_defer_1024 = !use_pure_gf8_256 && (t_dim == 7u && pure_gf8_st2_lo1024);
         const size_t full_128 = shard_bytes & ~size_t{127u};
         const size_t tail_64 = shard_bytes & size_t{64u};
         size_t min_worker_ws = 0u;
@@ -10078,16 +10515,28 @@ struct Regime2BTowerLCH32::Impl {
                                     const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
                                     const uint32_t blk_shift = b_idx * T;
                                     const uint32_t lo = blk_shift & lo_mask;
-                                    if (take == T) {
+                                    if (use_pure_gf8_256) {
+                                        apply_gf8_block_from_ptrs(
+                                            hi_buf, leaf_buf, hi_init, t_dim, lo,
+                                            data_shards.u8 + pos, nullptr, take,
+                                            data_base_off + cur_off, slen);
+                                        hi_init = true;
+                                    } else if (take == T) {
                                         const uint32_t st0_shift = (st_begin == 0u) ? lo : blk_shift;
                                         const r2b32::LinTw32 tw0 = make_lin_tw32_fast(twiddle_raw(0u, st0_shift));
+                                        uint8_t* st0_dst = hi_init ? leaf_buf : hi_buf;
                                         ds_ops->tower32_st0_inv_from_ptrs(
-                                            leaf_buf, T, slen, data_shards.u8 + pos,
+                                            st0_dst, T, slen, data_shards.u8 + pos,
                                             data_base_off + cur_off, tw0, tw32_diff_lin[0]);
                                         for (uint32_t st = 1u; st < st_begin; ++st) {
-                                            apply_inv_stage_exact(leaf_buf, st, T, blk_shift, slen);
+                                            apply_inv_stage_exact(st0_dst, st, T, blk_shift, slen);
                                         }
-                                        apply_gf8_stages(leaf_buf, std::max<uint32_t>(1u, st_begin), t_dim, lo, slen);
+                                        if (!hi_init) {
+                                            apply_gf8_stages(hi_buf, std::max<uint32_t>(1u, st_begin), t_dim, lo, slen);
+                                            hi_init = true;
+                                        } else {
+                                            apply_gf8_stages_xor_acc(hi_buf, leaf_buf, std::max<uint32_t>(1u, st_begin), t_dim, lo, slen);
+                                        }
                                     } else {
                                         for (uint32_t r = 0u; r < take; ++r) {
                                             kt->copy_mem(leaf_buf + static_cast<size_t>(r) * slen,
@@ -10105,12 +10554,12 @@ struct Regime2BTowerLCH32::Impl {
                                             }
                                             apply_gf8_stages(leaf_buf, st_begin, t_dim, lo, slen);
                                         }
-                                    }
-                                    if (!hi_init) {
-                                        kt->copy_mem(hi_buf, leaf_buf, t_slen);
-                                        hi_init = true;
-                                    } else {
-                                        kt->xor_mem(hi_buf, leaf_buf, t_slen);
+                                        if (!hi_init) {
+                                            kt->copy_mem(hi_buf, leaf_buf, t_slen);
+                                            hi_init = true;
+                                        } else {
+                                            kt->xor_mem(hi_buf, leaf_buf, t_slen);
+                                        }
                                     }
                                 }
                                 if (hi_init) {
@@ -10236,10 +10685,12 @@ struct Regime2BTowerLCH32::Impl {
         std::vector<uint32_t> xor_slots;
 
         std::vector<uint32_t> sub16_slots;
-        std::vector<TowerTwiddle> sub16_tw;     // row-major [e][sub16_slots.size()]
+        std::vector<TowerTwiddle> sub16_tw;     // row-major [e][sub16_slots.size()] (when sub16_packed empty)
+        std::vector<uint8_t> sub16_packed;      // [num_rblk16][3][n16][8] (C-3d W2 hoisted 3-plane GF16)
         std::vector<uint32_t> hi32_slots;
         std::vector<r2b32::LinTw32> hi32_ltw;   // row-major [hi32_rows][hi32_slots.size()] when loc_ops != nullptr
         std::vector<Tower32Twiddle> hi32_tw;    // row-major [hi32_rows][hi32_slots.size()] when loc_ops == nullptr
+        std::vector<uint8_t> hi32_toom7_packed; // [num_rblk32][7][n32][8] (C-3d W2 hoisted 7-pt Toom-2.5)
 
         uint32_t q_slots[16]{};
         uint32_t c_t = 1u;
@@ -10265,6 +10716,24 @@ struct Regime2BTowerLCH32::Impl {
         if (cnt == 0u) {
             if (first_batch && len > 0u) {
                 for (uint32_t r = 0u; r < nr; ++r) std::memset(dsts[r], 0, len);
+            }
+            return;
+        }
+        if (!p->hi32_toom7_packed.empty() && row_base == 0u &&
+            impl->kt->bary32_accum_toom7_precomp != nullptr) {
+            const size_t sub_strip = (nr > 8u && len > size_t{8192u}) ? size_t{8192u} : len;
+            for (size_t so = 0u; so < len; so += sub_strip) {
+                const size_t sl = std::min<size_t>(sub_strip, len - so);
+                for (uint32_t r0 = 0u, rb = 0u; r0 < nr; r0 += 8u, ++rb) {
+                    const uint32_t sub_nr = std::min<uint32_t>(8u, nr - r0);
+                    const uint8_t* w7[7]{};
+                    for (uint32_t pl = 0u; pl < 7u; ++pl) {
+                        w7[pl] = p->hi32_toom7_packed.data() +
+                                 ((static_cast<size_t>(rb) * 7u + pl) * n32 + b0) * size_t{8u};
+                    }
+                    impl->kt->bary32_accum_toom7_precomp(
+                        sub_nr, dsts + r0, srcs, w7, cnt, so, sl, first_batch, false);
+                }
             }
             return;
         }
@@ -10341,51 +10810,33 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    // NW-5 Toom-2.5 multi-output prepared GF(2^16)-subfield accumulator (AVX512_GFNI default tower, e >= 5):
-    // fast zero-mul TowerTwiddle -> Tower32Twiddle lift in 8x48 (6 KiB stack!) chunks (exact 2*kToom7GfniJB).
-    // For e >= 9 && len > 16384, tiles sub_off in 16 KiB strips so 48*16K=768 KiB stays 100% L2-resident!
-    static CHEETAH_NOINLINE void accum_prepared_sub16_many(const Impl* impl,
-                                                           const PreparedPayload* p,
-                                                           uint32_t e,
-                                                           size_t n16,
-                                                           size_t pos,
-                                                           uint32_t cnt,
-                                                           uint8_t* const* dsts,
-                                                           const uint8_t* const* srcs,
-                                                           size_t len,
-                                                           bool first_batch) noexcept {
-        constexpr uint32_t kLiftChunk = 48u;
-        Tower32Twiddle tw32[16][kLiftChunk];
-        const Tower32Twiddle* tw_ptrs[16]{};
-        for (uint32_t c0 = 0u; c0 < cnt; c0 += kLiftChunk) {
-            const uint32_t cur = std::min<uint32_t>(kLiftChunk, cnt - c0);
-            const bool fb = first_batch && (c0 == 0u);
-            for (uint32_t d = 0u; d < e; ++d) {
-                const TowerTwiddle* src_tw = p->sub16_tw.data() + static_cast<size_t>(d) * n16 + pos + c0;
-                for (uint32_t i = 0u; i < cur; ++i) {
-                    const TowerTwiddle& t = src_tw[i];
-                    Tower32Twiddle tw{};
-                    tw.m0 = t;
-                    tw.m2 = t;
-                    tw.kind = (t.kind == TwiddleKind::Zero)
-                                  ? Twiddle32Kind::Zero
-                                  : ((t.kind == TwiddleKind::One)
-                                         ? Twiddle32Kind::One
-                                         : ((t.kind == TwiddleKind::Subfield)
-                                                ? Twiddle32Kind::GF256
-                                                : Twiddle32Kind::GF65536));
-                    tw32[d][i] = tw;
-                }
-                tw_ptrs[d] = tw32[d];
-            }
-            if (e > 8u && len > size_t{16384u}) {
-                constexpr size_t kSubStrip = 16384u;
-                for (size_t so = 0u; so < len; so += kSubStrip) {
-                    const size_t sl = std::min<size_t>(kSubStrip, len - so);
-                    impl->kt->bary32_accum_many(e, dsts, srcs + c0, tw_ptrs, cur, so, sl, fb, false);
-                }
-            } else {
-                impl->kt->bary32_accum_many(e, dsts, srcs + c0, tw_ptrs, cur, 0u, len, fb, false);
+    // C-3d W2: Hoisted 3-plane GF(2^16)-subfield multi-output prepared accumulator (ALL valid alpha,
+    // ZERO stack twiddle lift, ZERO per-call decode, up to 8 outputs/pass!).
+    static inline void accum_prepared_sub16_precomp(const Impl* impl,
+                                                    const PreparedPayload* p,
+                                                    uint32_t e,
+                                                    size_t n16,
+                                                    size_t pos,
+                                                    uint32_t cnt,
+                                                    uint8_t* const* dsts,
+                                                    const uint8_t* const* srcs,
+                                                    size_t len,
+                                                    bool first_batch) noexcept {
+        const size_t sub_strip = (e > 8u && len > size_t{8192u}) ? size_t{8192u} : len;
+        for (size_t so = 0u; so < len; so += sub_strip) {
+            const size_t sl = std::min<size_t>(sub_strip, len - so);
+            for (uint32_t r0 = 0u, rb = 0u; r0 < e; r0 += 8u, ++rb) {
+                const uint32_t nr = std::min<uint32_t>(8u, e - r0);
+                const uint8_t* w3[3] = {
+                    p->sub16_packed.data() +
+                        ((static_cast<size_t>(rb) * 3u + 0u) * n16 + pos) * size_t{8u},
+                    p->sub16_packed.data() +
+                        ((static_cast<size_t>(rb) * 3u + 1u) * n16 + pos) * size_t{8u},
+                    p->sub16_packed.data() +
+                        ((static_cast<size_t>(rb) * 3u + 2u) * n16 + pos) * size_t{8u},
+                };
+                impl->kt->bary32_accum_sub16_precomp(
+                    nr, dsts + r0, srcs, w3, cnt, so, sl, first_batch, false);
             }
         }
     }
@@ -10452,14 +10903,16 @@ struct Regime2BTowerLCH32::Impl {
         const bool default_tower =
             (impl->alpha == kDefaultTowerAlpha && impl->beta == kDefaultTower32Beta);
         const uint32_t e_hi = is_vander ? (e - 1u) : e;
-        const bool toom_sub16 =
-            default_tower && (impl->kt->loc_ops != nullptr) &&
-            (impl->kt->bary32_accum_many != nullptr) && (e >= 5u);
+        const bool use_sub16_precomp =
+            !p->sub16_packed.empty() && (impl->kt->bary32_accum_sub16_precomp != nullptr);
+        const bool use_hi32_precomp =
+            !p->hi32_toom7_packed.empty() && (impl->kt->bary32_accum_toom7_precomp != nullptr);
         const bool toom_hi32 =
-            default_tower && (e_hi >= 5u) &&
-            ((impl->kt->loc_ops != nullptr && impl->kt->loc_ops->bary32_accum_many_lin != nullptr &&
-              len >= size_t{16384u}) ||
-             (impl->kt->loc_ops == nullptr && impl->kt->bary32_accum_many != nullptr));
+            use_hi32_precomp ||
+            (default_tower && (e_hi >= 5u) &&
+             ((impl->kt->loc_ops != nullptr && impl->kt->loc_ops->bary32_accum_many_lin != nullptr &&
+               len >= size_t{16384u}) ||
+              (impl->kt->loc_ops == nullptr && impl->kt->bary32_accum_many != nullptr)));
         const size_t fallback_batch_cap =
             (e <= 4u)
                 ? size_t{256u}
@@ -10468,12 +10921,14 @@ struct Regime2BTowerLCH32::Impl {
                        : std::max<size_t>(size_t{4u},
                              std::min<size_t>(size_t{32u},
                                  size_t{65536u} / std::max<size_t>(len, size_t{1024u}))));
-        const size_t batch_cap_16 = toom_sub16 ? size_t{48u} : fallback_batch_cap;
+        const size_t batch_cap_16 = use_sub16_precomp ? size_t{48u} : fallback_batch_cap;
         const size_t batch_cap_32 =
-            toom_hi32 ? ((impl->kt->loc_ops != nullptr)
-                             ? size_t{48u}
-                             : ((n_threads > 1u) ? size_t{32u} : size_t{64u}))
-                      : fallback_batch_cap;
+            use_hi32_precomp
+                ? size_t{48u}
+                : (toom_hi32 ? ((impl->kt->loc_ops != nullptr)
+                                    ? size_t{48u}
+                                    : ((n_threads > 1u) ? size_t{32u} : size_t{64u}))
+                             : fallback_batch_cap);
         const uint8_t* srcs[256]{};
         bool have_data = false;
 
@@ -10484,8 +10939,8 @@ struct Regime2BTowerLCH32::Impl {
                     srcs[i] = shards[p->sub16_slots[pos + i]] + off;
                 }
                 const bool fb = !have_data;
-                if (toom_sub16) {
-                    accum_prepared_sub16_many(impl, p, e, n16, pos, cnt, s_dsts, srcs, len, fb);
+                if (use_sub16_precomp) {
+                    accum_prepared_sub16_precomp(impl, p, e, n16, pos, cnt, s_dsts, srcs, len, fb);
                 } else {
                     for (uint32_t r0 = 0u; r0 < e; r0 += 4u) {
                         const uint32_t nr = std::min<uint32_t>(4u, e - r0);
@@ -10625,6 +11080,33 @@ struct Regime2BTowerLCH32::Impl {
         const uint8_t* em = out_plan.desc.erased_mask.data();
         const bool use_lin32 = (impl->kt->loc_ops != nullptr);
         const size_t hi32_item = use_lin32 ? sizeof(r2b32::LinTw32) : sizeof(Tower32Twiddle);
+        const bool default_tower =
+            (impl->alpha == kDefaultTowerAlpha && impl->beta == kDefaultTower32Beta);
+        const bool can_sub16_pack = (impl->kt->bary32_accum_sub16_precomp != nullptr);
+        const bool can_hi32_pack =
+            default_tower && (impl->kt->bary32_accum_toom7_precomp != nullptr);
+        auto pack_sub16_entry = [](uint8_t* base, size_t n16, uint32_t row, size_t col,
+                                   const TowerTwiddle& tw) noexcept {
+            const size_t rb = static_cast<size_t>(row >> 3);
+            const size_t rl = static_cast<size_t>(row & 7u);
+            base[((rb * 3u + 0u) * n16 + col) * size_t{8u} + rl] = tw.k0;
+            base[((rb * 3u + 1u) * n16 + col) * size_t{8u} + rl] = tw.k1;
+            base[((rb * 3u + 2u) * n16 + col) * size_t{8u} + rl] = tw.k2;
+        };
+        auto pack_toom7_entry = [](uint8_t* base, size_t n32, uint32_t row, size_t col,
+                                   uint32_t w) noexcept {
+            uint8_t e7[7];
+            r2b32::toom7_eval_u32_bytes(
+                static_cast<uint8_t>(w & 0xFFu),
+                static_cast<uint8_t>((w >> 8) & 0xFFu),
+                static_cast<uint8_t>((w >> 16) & 0xFFu),
+                static_cast<uint8_t>((w >> 24) & 0xFFu), e7);
+            const size_t rb = static_cast<size_t>(row >> 3);
+            const size_t rl = static_cast<size_t>(row & 7u);
+            for (size_t pl = 0u; pl < 7u; ++pl) {
+                base[((rb * 7u + pl) * n32 + col) * size_t{8u} + rl] = e7[pl];
+            }
+        };
 
         if (te == 0u || (mode == DecodeMode::RecoverDataOnly && ed == 0u)) {
             payload->mode = PreparedPayload::Mode::ZeroLoss;
@@ -10667,10 +11149,25 @@ struct Regime2BTowerLCH32::Impl {
                 if (impl->pts_gf16_ok && pidx < 65536u) ++n16;
                 else ++n32;
             }
-            const size_t est_bytes =
-                n16 * (sizeof(uint32_t) + static_cast<size_t>(te) * sizeof(TowerTwiddle)) +
-                n32 * (sizeof(uint32_t) + static_cast<size_t>(te - 1u) * hi32_item) +
-                sizeof(payload->inv_mat);
+            const uint32_t hi32_rows = te - 1u;
+            bool pack_sub16 = (n16 > 0u) && (te >= 5u) && can_sub16_pack;
+            const bool pack_hi32 = (n32 > 0u) && (hi32_rows >= 5u) && can_hi32_pack;
+            auto calc_est = [&](bool p16) noexcept -> size_t {
+                const size_t s16_tbl = p16
+                                           ? (static_cast<size_t>((te + 7u) >> 3) * size_t{24u} * n16)
+                                           : (n16 * static_cast<size_t>(te) * sizeof(TowerTwiddle));
+                const size_t h32_tbl = pack_hi32
+                                           ? (static_cast<size_t>((hi32_rows + 7u) >> 3) * size_t{56u} * n32)
+                                           : (n32 * static_cast<size_t>(hi32_rows) * hi32_item);
+                return n16 * sizeof(uint32_t) + s16_tbl +
+                       n32 * sizeof(uint32_t) + h32_tbl +
+                       sizeof(payload->inv_mat);
+            };
+            size_t est_bytes = calc_est(pack_sub16);
+            if (est_bytes > kMaxPreparedCoeffBytes && pack_sub16) {
+                pack_sub16 = false;
+                est_bytes = calc_est(false);
+            }
             if (est_bytes <= kMaxPreparedCoeffBytes) {
                 payload->mode = PreparedPayload::Mode::DualVandermonde;
                 payload->e = te;
@@ -10705,36 +11202,71 @@ struct Regime2BTowerLCH32::Impl {
                     static_cast<uint32_t>(out_plan.desc.selected_survivor_indices.size());
 
                 if (n16 > 0u) {
-                    payload->sub16_tw.resize(static_cast<size_t>(te) * n16);
                     const TowerTwiddle tw_one = impl->make_tw16_fast(1u);
-                    for (size_t i = 0u; i < n16; ++i) {
-                        const uint32_t s = payload->sub16_slots[i];
-                        const uint32_t pidx = (s < impl->K) ? impl->data_parent_idx(s)
-                                                            : impl->parity_parent_idx(s - impl->K);
-                        const uint16_t x1 = static_cast<uint16_t>(impl->point(pidx));
-                        payload->sub16_tw[i] = tw_one;
-                        uint16_t cur = x1;
-                        for (uint32_t k = 1u; k < te; ++k) {
-                            payload->sub16_tw[static_cast<size_t>(k) * n16 + i] = impl->make_tw16_fast(cur);
-                            if (k + 1u < te) cur = impl->tower_mul_fast(cur, x1);
+                    if (pack_sub16) {
+                        payload->sub16_packed.assign(
+                            static_cast<size_t>((te + 7u) >> 3) * size_t{24u} * n16, 0u);
+                        uint8_t* p16 = payload->sub16_packed.data();
+                        for (size_t i = 0u; i < n16; ++i) {
+                            const uint32_t s = payload->sub16_slots[i];
+                            const uint32_t pidx = (s < impl->K) ? impl->data_parent_idx(s)
+                                                                : impl->parity_parent_idx(s - impl->K);
+                            const uint16_t x1 = static_cast<uint16_t>(impl->point(pidx));
+                            pack_sub16_entry(p16, n16, 0u, i, tw_one);
+                            uint16_t cur = x1;
+                            for (uint32_t k = 1u; k < te; ++k) {
+                                pack_sub16_entry(p16, n16, k, i, impl->make_tw16_fast(cur));
+                                if (k + 1u < te) cur = impl->tower_mul_fast(cur, x1);
+                            }
+                        }
+                    } else {
+                        payload->sub16_tw.resize(static_cast<size_t>(te) * n16);
+                        for (size_t i = 0u; i < n16; ++i) {
+                            const uint32_t s = payload->sub16_slots[i];
+                            const uint32_t pidx = (s < impl->K) ? impl->data_parent_idx(s)
+                                                                : impl->parity_parent_idx(s - impl->K);
+                            const uint16_t x1 = static_cast<uint16_t>(impl->point(pidx));
+                            payload->sub16_tw[i] = tw_one;
+                            uint16_t cur = x1;
+                            for (uint32_t k = 1u; k < te; ++k) {
+                                payload->sub16_tw[static_cast<size_t>(k) * n16 + i] = impl->make_tw16_fast(cur);
+                                if (k + 1u < te) cur = impl->tower_mul_fast(cur, x1);
+                            }
                         }
                     }
                 }
                 if (n32 > 0u) {
-                    const size_t rows = static_cast<size_t>(te - 1u);
-                    if (use_lin32) payload->hi32_ltw.resize(rows * n32);
-                    else payload->hi32_tw.resize(rows * n32);
-                    for (size_t i = 0u; i < n32; ++i) {
-                        const uint32_t s = payload->hi32_slots[i];
-                        const uint32_t pidx = (s < impl->K) ? impl->data_parent_idx(s)
-                                                            : impl->parity_parent_idx(s - impl->K);
-                        const uint32_t x1 = impl->point(pidx);
-                        uint32_t cur = x1;
-                        for (uint32_t k = 0u; k + 1u < te; ++k) {
-                            const size_t pos = static_cast<size_t>(k) * n32 + i;
-                            if (use_lin32) payload->hi32_ltw[pos] = impl->make_lin_tw32_fast(cur);
-                            else payload->hi32_tw[pos] = make_tower32_twiddle(cur, impl->alpha, impl->beta);
-                            if (k + 2u < te) cur = impl->gf_mul(cur, x1);
+                    const size_t rows = static_cast<size_t>(hi32_rows);
+                    if (pack_hi32) {
+                        payload->hi32_toom7_packed.assign(
+                            static_cast<size_t>((hi32_rows + 7u) >> 3) * size_t{56u} * n32, 0u);
+                        uint8_t* p32 = payload->hi32_toom7_packed.data();
+                        for (size_t i = 0u; i < n32; ++i) {
+                            const uint32_t s = payload->hi32_slots[i];
+                            const uint32_t pidx = (s < impl->K) ? impl->data_parent_idx(s)
+                                                                : impl->parity_parent_idx(s - impl->K);
+                            const uint32_t x1 = impl->point(pidx);
+                            uint32_t cur = x1;
+                            for (uint32_t k = 0u; k < hi32_rows; ++k) {
+                                pack_toom7_entry(p32, n32, k, i, cur);
+                                if (k + 1u < hi32_rows) cur = impl->gf_mul(cur, x1);
+                            }
+                        }
+                    } else {
+                        if (use_lin32) payload->hi32_ltw.resize(rows * n32);
+                        else payload->hi32_tw.resize(rows * n32);
+                        for (size_t i = 0u; i < n32; ++i) {
+                            const uint32_t s = payload->hi32_slots[i];
+                            const uint32_t pidx = (s < impl->K) ? impl->data_parent_idx(s)
+                                                                : impl->parity_parent_idx(s - impl->K);
+                            const uint32_t x1 = impl->point(pidx);
+                            uint32_t cur = x1;
+                            for (uint32_t k = 0u; k + 1u < te; ++k) {
+                                const size_t pos = static_cast<size_t>(k) * n32 + i;
+                                if (use_lin32) payload->hi32_ltw[pos] = impl->make_lin_tw32_fast(cur);
+                                else payload->hi32_tw[pos] = make_tower32_twiddle(cur, impl->alpha, impl->beta);
+                                if (k + 2u < te) cur = impl->gf_mul(cur, x1);
+                            }
                         }
                     }
                 }
@@ -10757,10 +11289,24 @@ struct Regime2BTowerLCH32::Impl {
                 if (j < k_sub) ++n16;
                 else ++n32;
             }
-            const size_t est_bytes =
-                n16 * (sizeof(uint32_t) + static_cast<size_t>(ed) * sizeof(TowerTwiddle)) +
-                n32 * (sizeof(uint32_t) + static_cast<size_t>(ed) * hi32_item) +
-                sizeof(payload->inv_mat);
+            bool pack_sub16 = (n16 > 0u) && (ed >= 5u) && can_sub16_pack;
+            const bool pack_hi32 = (n32 > 0u) && (ed >= 5u) && can_hi32_pack;
+            auto calc_est_sub = [&](bool p16) noexcept -> size_t {
+                const size_t s16_tbl = p16
+                                           ? (static_cast<size_t>((ed + 7u) >> 3) * size_t{24u} * n16)
+                                           : (n16 * static_cast<size_t>(ed) * sizeof(TowerTwiddle));
+                const size_t h32_tbl = pack_hi32
+                                           ? (static_cast<size_t>((ed + 7u) >> 3) * size_t{56u} * n32)
+                                           : (n32 * static_cast<size_t>(ed) * hi32_item);
+                return n16 * sizeof(uint32_t) + s16_tbl +
+                       n32 * sizeof(uint32_t) + h32_tbl +
+                       sizeof(payload->inv_mat);
+            };
+            size_t est_bytes = calc_est_sub(pack_sub16);
+            if (est_bytes > kMaxPreparedCoeffBytes && pack_sub16) {
+                pack_sub16 = false;
+                est_bytes = calc_est_sub(false);
+            }
             if (est_bytes <= kMaxPreparedCoeffBytes &&
                 n32 * static_cast<size_t>(ed) <= size_t{262144u}) {
                 payload->mode = PreparedPayload::Mode::SubfieldBarycentric;
@@ -10797,22 +11343,43 @@ struct Regime2BTowerLCH32::Impl {
                     else payload->hi32_slots.push_back(j);
                 }
                 if (n16 > 0u) {
-                    payload->sub16_tw.resize(static_cast<size_t>(ed) * n16);
                     uint32_t cached_blk = UINT32_MAX;
                     uint16_t cached_st16 = 0u;
-                    for (size_t i = 0u; i < n16; ++i) {
-                        const uint32_t j = payload->sub16_slots[i];
-                        const uint32_t pidx = impl->T + j;
-                        const uint32_t blk = pidx >> impl->t_dim;
-                        if (blk != cached_blk) {
-                            cached_blk = blk;
-                            cached_st16 = static_cast<uint16_t>(impl->eval_s_subspace(impl->t_dim, pidx));
+                    if (pack_sub16) {
+                        payload->sub16_packed.assign(
+                            static_cast<size_t>((ed + 7u) >> 3) * size_t{24u} * n16, 0u);
+                        uint8_t* p16 = payload->sub16_packed.data();
+                        for (size_t i = 0u; i < n16; ++i) {
+                            const uint32_t j = payload->sub16_slots[i];
+                            const uint32_t pidx = impl->T + j;
+                            const uint32_t blk = pidx >> impl->t_dim;
+                            if (blk != cached_blk) {
+                                cached_blk = blk;
+                                cached_st16 = static_cast<uint16_t>(impl->eval_s_subspace(impl->t_dim, pidx));
+                            }
+                            const uint16_t z = static_cast<uint16_t>(impl->point(pidx));
+                            for (uint32_t r = 0u; r < ed; ++r) {
+                                const uint16_t inv_d = impl->tower_inv_fast(static_cast<uint16_t>(y16[r] ^ z));
+                                pack_sub16_entry(p16, n16, r, i,
+                                                 impl->make_tw16_fast(impl->tower_mul_fast(cached_st16, inv_d)));
+                            }
                         }
-                        const uint16_t z = static_cast<uint16_t>(impl->point(pidx));
-                        for (uint32_t r = 0u; r < ed; ++r) {
-                            const uint16_t inv_d = impl->tower_inv_fast(static_cast<uint16_t>(y16[r] ^ z));
-                            payload->sub16_tw[static_cast<size_t>(r) * n16 + i] =
-                                impl->make_tw16_fast(impl->tower_mul_fast(cached_st16, inv_d));
+                    } else {
+                        payload->sub16_tw.resize(static_cast<size_t>(ed) * n16);
+                        for (size_t i = 0u; i < n16; ++i) {
+                            const uint32_t j = payload->sub16_slots[i];
+                            const uint32_t pidx = impl->T + j;
+                            const uint32_t blk = pidx >> impl->t_dim;
+                            if (blk != cached_blk) {
+                                cached_blk = blk;
+                                cached_st16 = static_cast<uint16_t>(impl->eval_s_subspace(impl->t_dim, pidx));
+                            }
+                            const uint16_t z = static_cast<uint16_t>(impl->point(pidx));
+                            for (uint32_t r = 0u; r < ed; ++r) {
+                                const uint16_t inv_d = impl->tower_inv_fast(static_cast<uint16_t>(y16[r] ^ z));
+                                payload->sub16_tw[static_cast<size_t>(r) * n16 + i] =
+                                    impl->make_tw16_fast(impl->tower_mul_fast(cached_st16, inv_d));
+                            }
                         }
                     }
                 }
@@ -10837,14 +11404,27 @@ struct Regime2BTowerLCH32::Impl {
                         }
                     }
                     impl->montgomery_batch_inv(den32.data(), inv32.data(), static_cast<uint32_t>(total32));
-                    if (use_lin32) payload->hi32_ltw.resize(total32);
-                    else payload->hi32_tw.resize(total32);
-                    for (uint32_t r = 0u; r < ed; ++r) {
-                        for (size_t i = 0u; i < n32; ++i) {
-                            const size_t pos = static_cast<size_t>(r) * n32 + i;
-                            const uint32_t w = impl->gf_mul(st32[i], inv32[pos]);
-                            if (use_lin32) payload->hi32_ltw[pos] = impl->make_lin_tw32_fast(w);
-                            else payload->hi32_tw[pos] = make_tower32_twiddle(w, impl->alpha, impl->beta);
+                    if (pack_hi32) {
+                        payload->hi32_toom7_packed.assign(
+                            static_cast<size_t>((ed + 7u) >> 3) * size_t{56u} * n32, 0u);
+                        uint8_t* p32 = payload->hi32_toom7_packed.data();
+                        for (uint32_t r = 0u; r < ed; ++r) {
+                            for (size_t i = 0u; i < n32; ++i) {
+                                const size_t pos = static_cast<size_t>(r) * n32 + i;
+                                const uint32_t w = impl->gf_mul(st32[i], inv32[pos]);
+                                pack_toom7_entry(p32, n32, r, i, w);
+                            }
+                        }
+                    } else {
+                        if (use_lin32) payload->hi32_ltw.resize(total32);
+                        else payload->hi32_tw.resize(total32);
+                        for (uint32_t r = 0u; r < ed; ++r) {
+                            for (size_t i = 0u; i < n32; ++i) {
+                                const size_t pos = static_cast<size_t>(r) * n32 + i;
+                                const uint32_t w = impl->gf_mul(st32[i], inv32[pos]);
+                                if (use_lin32) payload->hi32_ltw[pos] = impl->make_lin_tw32_fast(w);
+                                else payload->hi32_tw[pos] = make_tower32_twiddle(w, impl->alpha, impl->beta);
+                            }
                         }
                     }
                 }
@@ -10859,7 +11439,11 @@ struct Regime2BTowerLCH32::Impl {
             (mode == DecodeMode::RecoverDataOnly || ep == 0u)) {
             const size_t n_surv = out_plan.desc.selected_survivor_indices.size();
             const size_t total32 = static_cast<size_t>(ed) * n_surv;
-            const size_t est_bytes = n_surv * sizeof(uint32_t) + total32 * hi32_item;
+            const bool pack_hi32 = (n_surv > 0u) && (ed >= 5u) && can_hi32_pack;
+            const size_t h32_tbl = pack_hi32
+                                       ? (static_cast<size_t>((ed + 7u) >> 3) * size_t{56u} * n_surv)
+                                       : (total32 * hi32_item);
+            const size_t est_bytes = n_surv * sizeof(uint32_t) + h32_tbl;
             if (n_surv > 0u && total32 <= size_t{262144u} &&
                 est_bytes <= kMaxPreparedCoeffBytes) {
                 payload->mode = PreparedPayload::Mode::DenseLinear;
@@ -10919,18 +11503,34 @@ struct Regime2BTowerLCH32::Impl {
                     }
                 }
                 impl->montgomery_batch_inv(dens.data(), inv_d.data(), static_cast<uint32_t>(n_surv));
-                if (use_lin32) payload->hi32_ltw.resize(total32);
-                else payload->hi32_tw.resize(total32);
-                for (uint32_t mi = 0u; mi < ed; ++mi) {
-                    for (size_t i = 0u; i < n_surv; ++i) {
-                        uint32_t w = impl->gf_mul(inv_d[i], wi_at_m[mi]);
-                        const uint32_t xs = s_pts[i];
-                        for (uint32_t mj = 0u; mj < ed; ++mj) {
-                            if (mj != mi) w = impl->gf_mul(w, xs ^ m_pts[mj]);
+                if (pack_hi32) {
+                    payload->hi32_toom7_packed.assign(
+                        static_cast<size_t>((ed + 7u) >> 3) * size_t{56u} * n_surv, 0u);
+                    uint8_t* p32 = payload->hi32_toom7_packed.data();
+                    for (uint32_t mi = 0u; mi < ed; ++mi) {
+                        for (size_t i = 0u; i < n_surv; ++i) {
+                            uint32_t w = impl->gf_mul(inv_d[i], wi_at_m[mi]);
+                            const uint32_t xs = s_pts[i];
+                            for (uint32_t mj = 0u; mj < ed; ++mj) {
+                                if (mj != mi) w = impl->gf_mul(w, xs ^ m_pts[mj]);
+                            }
+                            pack_toom7_entry(p32, n_surv, mi, i, w);
                         }
-                        const size_t pos = static_cast<size_t>(mi) * n_surv + i;
-                        if (use_lin32) payload->hi32_ltw[pos] = impl->make_lin_tw32_fast(w);
-                        else payload->hi32_tw[pos] = make_tower32_twiddle(w, impl->alpha, impl->beta);
+                    }
+                } else {
+                    if (use_lin32) payload->hi32_ltw.resize(total32);
+                    else payload->hi32_tw.resize(total32);
+                    for (uint32_t mi = 0u; mi < ed; ++mi) {
+                        for (size_t i = 0u; i < n_surv; ++i) {
+                            uint32_t w = impl->gf_mul(inv_d[i], wi_at_m[mi]);
+                            const uint32_t xs = s_pts[i];
+                            for (uint32_t mj = 0u; mj < ed; ++mj) {
+                                if (mj != mi) w = impl->gf_mul(w, xs ^ m_pts[mj]);
+                            }
+                            const size_t pos = static_cast<size_t>(mi) * n_surv + i;
+                            if (use_lin32) payload->hi32_ltw[pos] = impl->make_lin_tw32_fast(w);
+                            else payload->hi32_tw[pos] = make_tower32_twiddle(w, impl->alpha, impl->beta);
+                        }
                     }
                 }
                 out_plan.desc.coeff_bytes = est_bytes;

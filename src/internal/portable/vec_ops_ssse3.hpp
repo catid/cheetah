@@ -15,6 +15,14 @@
 
 namespace {
 
+template <typename T>
+CHEETAH_FORCE_INLINE const T* ssse3_pin_ptr(const T* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(p));
+#endif
+    return p;
+}
+
 CHEETAH_FORCE_INLINE __m128i ssse3_gf_mul_vec(
     __m128i x, __m128i lo_tbl, __m128i hi_tbl, __m128i mask_0f) noexcept {
     const __m128i lo_nib = _mm_and_si128(x, mask_0f);
@@ -116,6 +124,8 @@ struct Ssse3Ops {
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdGf16Matmul = true;
     static constexpr bool kHasSimdFwht65535 = true;
+    static constexpr bool kHasSimdGf8R8 = true;
+    static constexpr bool kHasSimdTower32Fused = true;
 
     CHEETAH_NOINLINE static void deinterleave_64B(uint8_t* __restrict dst_planar,
                                                   const uint8_t* __restrict src_interleaved,
@@ -206,8 +216,8 @@ struct Ssse3Ops {
             if (dst != src) std::memcpy(dst, src, nbytes);
             return;
         }
-        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[c]));
-        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[c]));
+        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[c].lo));
+        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[c].hi));
         [[maybe_unused]] const __m128i mask_0f = _mm_set1_epi8(0x0F);
         size_t i = 0;
         for (; i + 32u <= nbytes; i += 32u) {
@@ -225,7 +235,7 @@ struct Ssse3Ops {
         }
         for (; i < nbytes; ++i) {
             const uint8_t x = src[i];
-            dst[i] = static_cast<uint8_t>(kSplitNibbleTbl.lo[c][x & 0x0F] ^ kSplitNibbleTbl.hi[c][x >> 4]);
+            dst[i] = static_cast<uint8_t>(kNibblePairTbl.entry[c].lo[x & 0x0F] ^ kNibblePairTbl.entry[c].hi[x >> 4]);
         }
     }
 
@@ -238,8 +248,8 @@ struct Ssse3Ops {
             xor_buf(dst, src, nbytes);
             return;
         }
-        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[c]));
-        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[c]));
+        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[c].lo));
+        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[c].hi));
         [[maybe_unused]] const __m128i mask_0f = _mm_set1_epi8(0x0F);
         size_t i = 0;
         for (; i + 32u <= nbytes; i += 32u) {
@@ -261,7 +271,7 @@ struct Ssse3Ops {
         for (; i < nbytes; ++i) {
             const uint8_t x = src[i];
             dst[i] = static_cast<uint8_t>(
-                dst[i] ^ kSplitNibbleTbl.lo[c][x & 0x0F] ^ kSplitNibbleTbl.hi[c][x >> 4]);
+                dst[i] ^ kNibblePairTbl.entry[c].lo[x & 0x0F] ^ kNibblePairTbl.entry[c].hi[x >> 4]);
         }
     }
 
@@ -327,8 +337,8 @@ struct Ssse3Ops {
             }
             return;
         }
-        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[w]));
-        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[w]));
+        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[w].lo));
+        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[w].hi));
         [[maybe_unused]] const __m128i mask_0f = _mm_set1_epi8(0x0F);
         size_t i = 0;
         for (; i + 32u <= nbytes; i += 32u) {
@@ -354,7 +364,7 @@ struct Ssse3Ops {
             const uint8_t a = x[i];
             const uint8_t b = y[i];
             const uint8_t nx = static_cast<uint8_t>(
-                a ^ kSplitNibbleTbl.lo[w][b & 0x0F] ^ kSplitNibbleTbl.hi[w][b >> 4]);
+                a ^ kNibblePairTbl.entry[w].lo[b & 0x0F] ^ kNibblePairTbl.entry[w].hi[b >> 4]);
             x[i] = nx;
             y[i] = static_cast<uint8_t>(nx ^ b);
         }
@@ -394,8 +404,8 @@ struct Ssse3Ops {
             }
             return;
         }
-        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[w]));
-        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[w]));
+        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[w].lo));
+        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[w].hi));
         [[maybe_unused]] const __m128i mask_0f = _mm_set1_epi8(0x0F);
         size_t i = 0;
         for (; i + 32u <= nbytes; i += 32u) {
@@ -425,7 +435,7 @@ struct Ssse3Ops {
             const uint8_t ny = static_cast<uint8_t>(a ^ y[i]);
             y[i] = ny;
             x[i] = static_cast<uint8_t>(
-                a ^ kSplitNibbleTbl.lo[w][ny & 0x0F] ^ kSplitNibbleTbl.hi[w][ny >> 4]);
+                a ^ kNibblePairTbl.entry[w].lo[ny & 0x0F] ^ kNibblePairTbl.entry[w].hi[ny >> 4]);
         }
     }
 
@@ -434,12 +444,12 @@ struct Ssse3Ops {
         uint8_t* __restrict p2, uint8_t* __restrict p3,
         size_t i, size_t nbytes,
         uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
-        const uint8_t* lo02 = kSplitNibbleTbl.lo[tw02];
-        const uint8_t* hi02 = kSplitNibbleTbl.hi[tw02];
-        const uint8_t* lo01 = kSplitNibbleTbl.lo[tw01];
-        const uint8_t* hi01 = kSplitNibbleTbl.hi[tw01];
-        const uint8_t* lo23 = kSplitNibbleTbl.lo[tw23];
-        const uint8_t* hi23 = kSplitNibbleTbl.hi[tw23];
+        const uint8_t* lo02 = kNibblePairTbl.entry[tw02].lo;
+        const uint8_t* hi02 = kNibblePairTbl.entry[tw02].hi;
+        const uint8_t* lo01 = kNibblePairTbl.entry[tw01].lo;
+        const uint8_t* hi01 = kNibblePairTbl.entry[tw01].hi;
+        const uint8_t* lo23 = kNibblePairTbl.entry[tw23].lo;
+        const uint8_t* hi23 = kNibblePairTbl.entry[tw23].hi;
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) unroll(disable)
 #endif
@@ -464,12 +474,12 @@ struct Ssse3Ops {
         uint8_t* __restrict p2, uint8_t* __restrict p3,
         size_t i, size_t nbytes,
         uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
-        const uint8_t* lo02 = kSplitNibbleTbl.lo[tw02];
-        const uint8_t* hi02 = kSplitNibbleTbl.hi[tw02];
-        const uint8_t* lo01 = kSplitNibbleTbl.lo[tw01];
-        const uint8_t* hi01 = kSplitNibbleTbl.hi[tw01];
-        const uint8_t* lo23 = kSplitNibbleTbl.lo[tw23];
-        const uint8_t* hi23 = kSplitNibbleTbl.hi[tw23];
+        const uint8_t* lo02 = kNibblePairTbl.entry[tw02].lo;
+        const uint8_t* hi02 = kNibblePairTbl.entry[tw02].hi;
+        const uint8_t* lo01 = kNibblePairTbl.entry[tw01].lo;
+        const uint8_t* hi01 = kNibblePairTbl.entry[tw01].hi;
+        const uint8_t* lo23 = kNibblePairTbl.entry[tw23].lo;
+        const uint8_t* hi23 = kNibblePairTbl.entry[tw23].hi;
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) unroll(disable)
 #endif
@@ -498,12 +508,12 @@ struct Ssse3Ops {
                                               uint8_t tw02,
                                               uint8_t tw01,
                                               uint8_t tw23) noexcept {
-        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw02]));
-        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw02]));
-        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw01]));
-        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw01]));
-        const __m128i lo23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw23]));
-        const __m128i hi23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw23]));
+        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].lo));
+        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].hi));
+        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].lo));
+        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].hi));
+        const __m128i lo23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].lo));
+        const __m128i hi23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         size_t i = 0u;
         for (; i + 16u <= nbytes; i += 16u) {
@@ -540,12 +550,12 @@ struct Ssse3Ops {
                                               uint8_t tw02,
                                               uint8_t tw01,
                                               uint8_t tw23) noexcept {
-        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw02]));
-        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw02]));
-        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw01]));
-        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw01]));
-        const __m128i lo23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw23]));
-        const __m128i hi23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw23]));
+        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].lo));
+        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].hi));
+        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].lo));
+        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].hi));
+        const __m128i lo23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].lo));
+        const __m128i hi23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         size_t i = 0u;
         for (; i + 16u <= nbytes; i += 16u) {
@@ -611,12 +621,12 @@ struct Ssse3Ops {
     CHEETAH_NOINLINE static void gf8_r4_fwd_batch_t(uint8_t* base, uint32_t quarter,
                                                     size_t row_stride, size_t nbytes,
                                                     uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
-        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw02]));
-        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw02]));
-        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw01]));
-        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw01]));
-        const __m128i lo23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw23]));
-        const __m128i hi23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw23]));
+        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].lo));
+        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].hi));
+        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].lo));
+        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].hi));
+        const __m128i lo23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].lo));
+        const __m128i hi23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         const size_t q_step = static_cast<size_t>(quarter) * row_stride;
         const size_t vec_end = nbytes & ~size_t{15u};
@@ -665,12 +675,12 @@ struct Ssse3Ops {
     CHEETAH_NOINLINE static void gf8_r4_inv_batch_t(uint8_t* base, uint32_t quarter,
                                                     size_t row_stride, size_t nbytes,
                                                     uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
-        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw02]));
-        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw02]));
-        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw01]));
-        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw01]));
-        const __m128i lo23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[tw23]));
-        const __m128i hi23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[tw23]));
+        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].lo));
+        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].hi));
+        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].lo));
+        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].hi));
+        const __m128i lo23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].lo));
+        const __m128i hi23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         const size_t q_step = static_cast<size_t>(quarter) * row_stride;
         const size_t vec_end = nbytes & ~size_t{15u};
@@ -769,8 +779,8 @@ struct Ssse3Ops {
                     const __m128i hi_nib = _mm_and_si128(_mm_srli_epi16(x, 4), mask_0f);
                     for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
                         const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + j];
-                        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[c]));
-                        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[c]));
+                        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[c].lo));
+                        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[c].hi));
                         const __m128i prod = _mm_xor_si128(
                             _mm_shuffle_epi8(lo_tbl, lo_nib),
                             _mm_shuffle_epi8(hi_tbl, hi_nib));
@@ -796,7 +806,7 @@ struct Ssse3Ops {
                     for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
                         const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + j];
                         acc[r] = static_cast<uint8_t>(
-                            acc[r] ^ kSplitNibbleTbl.lo[c][lo_n] ^ kSplitNibbleTbl.hi[c][hi_n]);
+                            acc[r] ^ kNibblePairTbl.entry[c].lo[lo_n] ^ kNibblePairTbl.entry[c].hi[hi_n]);
                     }
                 }
             }
@@ -847,12 +857,12 @@ struct Ssse3Ops {
     CHEETAH_NOINLINE static void tower_scale_planar_general(uint8_t* dst, const uint8_t* src,
                                                              uint8_t k0, uint8_t k1, uint8_t k2,
                                                              size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         [[maybe_unused]] const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (size_t off = 0; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0; lane < 32u; lane += 16u) {
@@ -880,12 +890,12 @@ struct Ssse3Ops {
                                                                  const uint8_t* __restrict src,
                                                                  uint8_t k0, uint8_t k1, uint8_t k2,
                                                                  size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         [[maybe_unused]] const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (size_t off = 0; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0; lane < 32u; lane += 16u) {
@@ -975,12 +985,12 @@ struct Ssse3Ops {
                                                              uint8_t* __restrict y,
                                                              uint8_t k0, uint8_t k1, uint8_t k2,
                                                              size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0u; lane < 32u; lane += 16u) {
@@ -993,12 +1003,12 @@ struct Ssse3Ops {
                                                              uint8_t* __restrict y,
                                                              uint8_t k0, uint8_t k1, uint8_t k2,
                                                              size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0u; lane < 32u; lane += 16u) {
@@ -1011,12 +1021,12 @@ struct Ssse3Ops {
         uint8_t* __restrict x0, uint8_t* __restrict y0,
         uint8_t* __restrict x1, uint8_t* __restrict y1,
         uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0u; lane < 32u; lane += 16u) {
@@ -1034,12 +1044,12 @@ struct Ssse3Ops {
         uint8_t* __restrict x0, uint8_t* __restrict y0,
         uint8_t* __restrict x1, uint8_t* __restrict y1,
         uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0u; lane < 32u; lane += 16u) {
@@ -1056,12 +1066,12 @@ struct Ssse3Ops {
     CHEETAH_NOINLINE static void tower_r2_fwd_planar_general_batch(
         uint8_t* base, uint32_t count, size_t row_stride, size_t pair_step,
         uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (uint32_t r = 0u; r < count; ++r) {
             uint8_t* row_base = base + static_cast<size_t>(r) * row_stride;
@@ -1078,12 +1088,12 @@ struct Ssse3Ops {
     CHEETAH_NOINLINE static void tower_r2_inv_planar_general_batch(
         uint8_t* base, uint32_t count, size_t row_stride, size_t pair_step,
         uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (uint32_t r = 0u; r < count; ++r) {
             uint8_t* row_base = base + static_cast<size_t>(r) * row_stride;
@@ -1100,12 +1110,12 @@ struct Ssse3Ops {
     CHEETAH_NOINLINE static void tower_r2_fwd_2batch_planar_general(
         uint8_t* base0, uint8_t* base1, uint32_t count, size_t row_stride, size_t pair_step,
         uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (uint32_t r = 0u; r < count; ++r) {
             uint8_t* row_base = base0 + static_cast<size_t>(r) * row_stride;
@@ -1132,12 +1142,12 @@ struct Ssse3Ops {
     CHEETAH_NOINLINE static void tower_r2_inv_2batch_planar_general(
         uint8_t* base0, uint8_t* base1, uint32_t count, size_t row_stride, size_t pair_step,
         uint8_t k0, uint8_t k1, uint8_t k2, size_t bytes) noexcept {
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[k2]));
+        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].lo));
+        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k0].hi));
+        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].lo));
+        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k1].hi));
+        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].lo));
+        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[k2].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         for (uint32_t r = 0u; r < count; ++r) {
             uint8_t* row_base = base0 + static_cast<size_t>(r) * row_stride;
@@ -1258,8 +1268,8 @@ struct Ssse3Ops {
         if (nbytes == 0u) return 0u;
         if (c == 0u) return or_reduce(cmp, nbytes);
         if (c == 1u) return xor_cmp_or_reduce(src, cmp, nbytes);
-        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.lo[c]));
-        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSplitNibbleTbl.hi[c]));
+        const __m128i lo_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[c].lo));
+        const __m128i hi_tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[c].hi));
         const __m128i mask_0f = _mm_set1_epi8(0x0F);
         __m128i a0 = _mm_setzero_si128();
         __m128i a1 = _mm_setzero_si128();
@@ -1281,8 +1291,8 @@ struct Ssse3Ops {
                 m0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(cmp + i))));
         }
         uint8_t out = ssse3_h_or_u8(_mm_or_si128(a0, a1));
-        const uint8_t* lo_p = kSplitNibbleTbl.lo[c];
-        const uint8_t* hi_p = kSplitNibbleTbl.hi[c];
+        const uint8_t* lo_p = kNibblePairTbl.entry[c].lo;
+        const uint8_t* hi_p = kNibblePairTbl.entry[c].hi;
         for (; i < nbytes; ++i) {
             const uint8_t prod = static_cast<uint8_t>(lo_p[src[i] & 0x0Fu] ^ hi_p[src[i] >> 4u]);
             out = static_cast<uint8_t>(out | static_cast<uint8_t>(prod ^ cmp[i]));
@@ -1766,6 +1776,838 @@ struct Ssse3Ops {
             r = (r & 65535u) + (r >> 16u);
             if (r >= 65535u) r -= 65535u;
             dst[i] = static_cast<uint16_t>(r);
+        }
+    }
+
+    // ========================================================================
+    // 1-Pass Register-Resident GF(2^8) Radix-8 & Pointer-Fused Radix-4 (0 spills)
+    // ========================================================================
+
+    CHEETAH_NOINLINE static void ssse3_gf8_r2_inv_oop(
+        uint8_t* __restrict dx, uint8_t* __restrict dy,
+        const uint8_t* __restrict sx, const uint8_t* __restrict sy,
+        size_t nbytes, uint8_t w) noexcept {
+        if (w == 0u) {
+            size_t i = 0u;
+            for (; i + 16u <= nbytes; i += 16u) {
+                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + i));
+                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + i));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + i), a);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + i), _mm_xor_si128(a, b));
+            }
+            for (; i < nbytes; ++i) { dx[i] = sx[i]; dy[i] = static_cast<uint8_t>(sx[i] ^ sy[i]); }
+            return;
+        }
+        const __m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[w].lo));
+        const __m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[w].hi));
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        size_t i = 0u;
+        for (; i + 16u <= nbytes; i += 16u) {
+            const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + i));
+            const __m128i ny = _mm_xor_si128(a, _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + i)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + i), ny);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + i),
+                             _mm_xor_si128(a, ssse3_gf_mul_vec(ny, lo, hi, mask_0f)));
+        }
+        for (; i < nbytes; ++i) {
+            const uint8_t ny = static_cast<uint8_t>(sx[i] ^ sy[i]);
+            dy[i] = ny;
+            dx[i] = static_cast<uint8_t>(sx[i] ^ kNibblePairTbl.entry[w].lo[ny & 0x0Fu] ^
+                                         kNibblePairTbl.entry[w].hi[ny >> 4u]);
+        }
+    }
+
+    CHEETAH_NOINLINE static void ssse3_gf8_r2_fwd_oop(
+        uint8_t* __restrict dx, uint8_t* __restrict dy,
+        const uint8_t* __restrict sx, const uint8_t* __restrict sy,
+        size_t nbytes, uint8_t w) noexcept {
+        if (w == 0u) {
+            size_t i = 0u;
+            for (; i + 16u <= nbytes; i += 16u) {
+                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + i));
+                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + i));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + i), a);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + i), _mm_xor_si128(a, b));
+            }
+            for (; i < nbytes; ++i) { dx[i] = sx[i]; dy[i] = static_cast<uint8_t>(sx[i] ^ sy[i]); }
+            return;
+        }
+        const __m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[w].lo));
+        const __m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[w].hi));
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        size_t i = 0u;
+        for (; i + 16u <= nbytes; i += 16u) {
+            const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + i));
+            const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + i));
+            const __m128i nx = _mm_xor_si128(a, ssse3_gf_mul_vec(b, lo, hi, mask_0f));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + i), nx);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + i), _mm_xor_si128(nx, b));
+        }
+        for (; i < nbytes; ++i) {
+            const uint8_t b = sy[i];
+            const uint8_t nx = static_cast<uint8_t>(sx[i] ^ kNibblePairTbl.entry[w].lo[b & 0x0Fu] ^
+                                                    kNibblePairTbl.entry[w].hi[b >> 4u]);
+            dx[i] = nx;
+            dy[i] = static_cast<uint8_t>(nx ^ b);
+        }
+    }
+
+    static void gf8_r8_fwd(uint8_t* base, size_t row_step, const uint8_t* tw7, size_t bytes) noexcept {
+        uint8_t* p[8];
+        for (size_t i = 0u; i < 8u; ++i) p[i] = base + i * row_step;
+        constexpr size_t kStrip = 512u;
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+            gf8_r4_fwd(p[0] + off, p[2] + off, p[4] + off, p[6] + off, chunk, tw7[0], tw7[1], tw7[2]);
+            gf8_r4_fwd(p[1] + off, p[3] + off, p[5] + off, p[7] + off, chunk, tw7[0], tw7[1], tw7[2]);
+            gf8_r2_fwd(p[0] + off, p[1] + off, chunk, tw7[3]);
+            gf8_r2_fwd(p[2] + off, p[3] + off, chunk, tw7[4]);
+            gf8_r2_fwd(p[4] + off, p[5] + off, chunk, tw7[5]);
+            gf8_r2_fwd(p[6] + off, p[7] + off, chunk, tw7[6]);
+        }
+    }
+
+    static void gf8_r8_inv(uint8_t* base, size_t row_step, const uint8_t* tw7, size_t bytes) noexcept {
+        uint8_t* p[8];
+        for (size_t i = 0u; i < 8u; ++i) p[i] = base + i * row_step;
+        constexpr size_t kStrip = 512u;
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+            gf8_r2_inv(p[0] + off, p[1] + off, chunk, tw7[3]);
+            gf8_r2_inv(p[2] + off, p[3] + off, chunk, tw7[4]);
+            gf8_r2_inv(p[4] + off, p[5] + off, chunk, tw7[5]);
+            gf8_r2_inv(p[6] + off, p[7] + off, chunk, tw7[6]);
+            gf8_r4_inv(p[0] + off, p[2] + off, p[4] + off, p[6] + off, chunk, tw7[0], tw7[1], tw7[2]);
+            gf8_r4_inv(p[1] + off, p[3] + off, p[5] + off, p[7] + off, chunk, tw7[0], tw7[1], tw7[2]);
+        }
+    }
+
+    static void gf8_r8_fwd_oop(uint8_t* dst_base, const uint8_t* src_base, size_t row_step,
+                               const uint8_t* tw7, size_t bytes) noexcept {
+        constexpr size_t kStrip = 512u;
+        alignas(64) uint8_t buf[8u * kStrip];
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+            for (size_t r = 0u; r < 8u; ++r) {
+                std::memcpy(buf + r * kStrip, src_base + r * row_step + off, chunk);
+            }
+            gf8_r4_fwd(buf + 0u * kStrip, buf + 2u * kStrip, buf + 4u * kStrip, buf + 6u * kStrip, chunk, tw7[0], tw7[1], tw7[2]);
+            gf8_r4_fwd(buf + 1u * kStrip, buf + 3u * kStrip, buf + 5u * kStrip, buf + 7u * kStrip, chunk, tw7[0], tw7[1], tw7[2]);
+            ssse3_gf8_r2_fwd_oop(dst_base + 0u * row_step + off, dst_base + 1u * row_step + off, buf + 0u * kStrip, buf + 1u * kStrip, chunk, tw7[3]);
+            ssse3_gf8_r2_fwd_oop(dst_base + 2u * row_step + off, dst_base + 3u * row_step + off, buf + 2u * kStrip, buf + 3u * kStrip, chunk, tw7[4]);
+            ssse3_gf8_r2_fwd_oop(dst_base + 4u * row_step + off, dst_base + 5u * row_step + off, buf + 4u * kStrip, buf + 5u * kStrip, chunk, tw7[5]);
+            ssse3_gf8_r2_fwd_oop(dst_base + 6u * row_step + off, dst_base + 7u * row_step + off, buf + 6u * kStrip, buf + 7u * kStrip, chunk, tw7[6]);
+        }
+    }
+
+    static void gf8_r8_inv_xor_acc(uint8_t* acc_base, const uint8_t* tmp_base, size_t row_step,
+                                   const uint8_t* tw7, size_t bytes) noexcept {
+        constexpr size_t kStrip = 512u;
+        alignas(64) uint8_t buf[8u * kStrip];
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+            ssse3_gf8_r2_inv_oop(buf + 0u * kStrip, buf + 1u * kStrip, tmp_base + 0u * row_step + off, tmp_base + 1u * row_step + off, chunk, tw7[3]);
+            ssse3_gf8_r2_inv_oop(buf + 2u * kStrip, buf + 3u * kStrip, tmp_base + 2u * row_step + off, tmp_base + 3u * row_step + off, chunk, tw7[4]);
+            ssse3_gf8_r2_inv_oop(buf + 4u * kStrip, buf + 5u * kStrip, tmp_base + 4u * row_step + off, tmp_base + 5u * row_step + off, chunk, tw7[5]);
+            ssse3_gf8_r2_inv_oop(buf + 6u * kStrip, buf + 7u * kStrip, tmp_base + 6u * row_step + off, tmp_base + 7u * row_step + off, chunk, tw7[6]);
+            gf8_r4_inv_xor_acc_strided(acc_base + 0u * row_step + off, 2u * row_step,
+                                       buf + 0u * kStrip, 2u * kStrip, tw7[0], tw7[1], tw7[2], chunk);
+            gf8_r4_inv_xor_acc_strided(acc_base + 1u * row_step + off, 2u * row_step,
+                                       buf + 1u * kStrip, 2u * kStrip, tw7[0], tw7[1], tw7[2], chunk);
+        }
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void ssse3_gf8_r4_inv_xor_acc_strided_t(
+        uint8_t* __restrict acc_base, size_t acc_step,
+        const uint8_t* __restrict tmp_base, size_t tmp_step,
+        size_t bytes, uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].lo));
+        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].hi));
+        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].lo));
+        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].hi));
+        const __m128i lo23 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].lo));
+        const __m128i hi23 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].hi));
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        const uint8_t* s0 = tmp_base;
+        const uint8_t* s1 = tmp_base + tmp_step;
+        const uint8_t* s2 = tmp_base + 2u * tmp_step;
+        const uint8_t* s3 = tmp_base + 3u * tmp_step;
+        uint8_t* d0 = acc_base;
+        uint8_t* d1 = acc_base + acc_step;
+        uint8_t* d2 = acc_base + 2u * acc_step;
+        uint8_t* d3 = acc_base + 3u * acc_step;
+        size_t i = 0u;
+        for (; i + 16u <= bytes; i += 16u) {
+            __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0 + i));
+            __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1 + i));
+            __m128i a2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s2 + i));
+            __m128i a3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s3 + i));
+            a1 = _mm_xor_si128(a1, a0);
+            if constexpr (!Z01) a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a1, lo01, hi01, mask_0f));
+            a3 = _mm_xor_si128(a3, a2);
+            a2 = _mm_xor_si128(a2, ssse3_gf_mul_vec(a3, lo23, hi23, mask_0f));
+            a2 = _mm_xor_si128(a2, a0);
+            a3 = _mm_xor_si128(a3, a1);
+            if constexpr (!Z02) {
+                a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a2, lo02, hi02, mask_0f));
+                a1 = _mm_xor_si128(a1, ssse3_gf_mul_vec(a3, lo02, hi02, mask_0f));
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + i), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + i)), a0));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d1 + i), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d1 + i)), a1));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d2 + i), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d2 + i)), a2));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d3 + i), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d3 + i)), a3));
+        }
+        if (i < bytes) {
+            const NibblePair& e02 = kNibblePairTbl.entry[tw02];
+            const NibblePair& e01 = kNibblePairTbl.entry[tw01];
+            const NibblePair& e23 = kNibblePairTbl.entry[tw23];
+            for (; i < bytes; ++i) {
+                uint8_t a0 = s0[i], a1 = s1[i], a2 = s2[i], a3 = s3[i];
+                a1 ^= a0;
+                if constexpr (!Z01) a0 = static_cast<uint8_t>(a0 ^ e01.lo[a1 & 0x0Fu] ^ e01.hi[a1 >> 4u]);
+                a3 ^= a2;
+                a2 = static_cast<uint8_t>(a2 ^ e23.lo[a3 & 0x0Fu] ^ e23.hi[a3 >> 4u]);
+                a2 ^= a0; a3 ^= a1;
+                if constexpr (!Z02) {
+                    a0 = static_cast<uint8_t>(a0 ^ e02.lo[a2 & 0x0Fu] ^ e02.hi[a2 >> 4u]);
+                    a1 = static_cast<uint8_t>(a1 ^ e02.lo[a3 & 0x0Fu] ^ e02.hi[a3 >> 4u]);
+                }
+                d0[i] ^= a0; d1[i] ^= a1; d2[i] ^= a2; d3[i] ^= a3;
+            }
+        }
+    }
+
+    static void gf8_r4_inv_xor_acc_strided(uint8_t* __restrict acc_base, size_t acc_step,
+                                           const uint8_t* __restrict tmp_base, size_t tmp_step,
+                                           uint8_t tw02, uint8_t tw01, uint8_t tw23,
+                                           size_t bytes) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) ssse3_gf8_r4_inv_xor_acc_strided_t<true, true>(acc_base, acc_step, tmp_base, tmp_step, bytes, 0u, 0u, tw23);
+            else ssse3_gf8_r4_inv_xor_acc_strided_t<true, false>(acc_base, acc_step, tmp_base, tmp_step, bytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) ssse3_gf8_r4_inv_xor_acc_strided_t<false, true>(acc_base, acc_step, tmp_base, tmp_step, bytes, tw02, 0u, tw23);
+            else ssse3_gf8_r4_inv_xor_acc_strided_t<false, false>(acc_base, acc_step, tmp_base, tmp_step, bytes, tw02, tw01, tw23);
+        }
+    }
+
+    static void gf8_r4_inv_xor_acc(uint8_t* __restrict acc_base, const uint8_t* __restrict tmp_base,
+                                   size_t row_step, uint8_t tw02, uint8_t tw01, uint8_t tw23,
+                                   size_t bytes) noexcept {
+        gf8_r4_inv_xor_acc_strided(acc_base, row_step, tmp_base, row_step, tw02, tw01, tw23, bytes);
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void ssse3_gf8_r4_inv_from_ptrs_t(
+        uint8_t* __restrict dst_base, size_t dst_row_step,
+        const uint8_t* const s[4], size_t src_off, size_t bytes,
+        uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].lo));
+        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].hi));
+        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].lo));
+        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].hi));
+        const __m128i lo23 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].lo));
+        const __m128i hi23 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].hi));
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        const uint8_t* s0 = s[0] ? (s[0] + src_off) : nullptr;
+        const uint8_t* s1 = s[1] ? (s[1] + src_off) : nullptr;
+        const uint8_t* s2 = s[2] ? (s[2] + src_off) : nullptr;
+        const uint8_t* s3 = s[3] ? (s[3] + src_off) : nullptr;
+        uint8_t* p0 = dst_base;
+        uint8_t* p1 = dst_base + dst_row_step;
+        uint8_t* p2 = dst_base + 2u * dst_row_step;
+        uint8_t* p3 = dst_base + 3u * dst_row_step;
+        size_t i = 0u;
+        if (s0 && s1 && s2 && s3) {
+            for (; i + 16u <= bytes; i += 16u) {
+                __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0 + i));
+                __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1 + i));
+                __m128i a2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s2 + i));
+                __m128i a3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s3 + i));
+                a1 = _mm_xor_si128(a1, a0);
+                if constexpr (!Z01) a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a1, lo01, hi01, mask_0f));
+                a3 = _mm_xor_si128(a3, a2);
+                a2 = _mm_xor_si128(a2, ssse3_gf_mul_vec(a3, lo23, hi23, mask_0f));
+                a2 = _mm_xor_si128(a2, a0);
+                a3 = _mm_xor_si128(a3, a1);
+                if constexpr (!Z02) {
+                    a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a2, lo02, hi02, mask_0f));
+                    a1 = _mm_xor_si128(a1, ssse3_gf_mul_vec(a3, lo02, hi02, mask_0f));
+                }
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + i), a0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p1 + i), a1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p2 + i), a2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p3 + i), a3);
+            }
+        } else {
+            const __m128i z = _mm_setzero_si128();
+            for (; i + 16u <= bytes; i += 16u) {
+                __m128i a0 = s0 ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0 + i)) : z;
+                __m128i a1 = s1 ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1 + i)) : z;
+                __m128i a2 = s2 ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(s2 + i)) : z;
+                __m128i a3 = s3 ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(s3 + i)) : z;
+                a1 = _mm_xor_si128(a1, a0);
+                if constexpr (!Z01) a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a1, lo01, hi01, mask_0f));
+                a3 = _mm_xor_si128(a3, a2);
+                a2 = _mm_xor_si128(a2, ssse3_gf_mul_vec(a3, lo23, hi23, mask_0f));
+                a2 = _mm_xor_si128(a2, a0);
+                a3 = _mm_xor_si128(a3, a1);
+                if constexpr (!Z02) {
+                    a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a2, lo02, hi02, mask_0f));
+                    a1 = _mm_xor_si128(a1, ssse3_gf_mul_vec(a3, lo02, hi02, mask_0f));
+                }
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + i), a0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p1 + i), a1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p2 + i), a2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p3 + i), a3);
+            }
+        }
+        if (i < bytes) {
+            const NibblePair& e02 = kNibblePairTbl.entry[tw02];
+            const NibblePair& e01 = kNibblePairTbl.entry[tw01];
+            const NibblePair& e23 = kNibblePairTbl.entry[tw23];
+            for (; i < bytes; ++i) {
+                uint8_t a0 = s0 ? s0[i] : 0u;
+                uint8_t a1 = s1 ? s1[i] : 0u;
+                uint8_t a2 = s2 ? s2[i] : 0u;
+                uint8_t a3 = s3 ? s3[i] : 0u;
+                a1 ^= a0;
+                if constexpr (!Z01) a0 = static_cast<uint8_t>(a0 ^ e01.lo[a1 & 0x0Fu] ^ e01.hi[a1 >> 4u]);
+                a3 ^= a2;
+                a2 = static_cast<uint8_t>(a2 ^ e23.lo[a3 & 0x0Fu] ^ e23.hi[a3 >> 4u]);
+                a2 ^= a0; a3 ^= a1;
+                if constexpr (!Z02) {
+                    a0 = static_cast<uint8_t>(a0 ^ e02.lo[a2 & 0x0Fu] ^ e02.hi[a2 >> 4u]);
+                    a1 = static_cast<uint8_t>(a1 ^ e02.lo[a3 & 0x0Fu] ^ e02.hi[a3 >> 4u]);
+                }
+                p0[i] = a0; p1[i] = a1; p2[i] = a2; p3[i] = a3;
+            }
+        }
+    }
+
+    static void gf8_r4_inv_from_ptrs(uint8_t* __restrict dst_base, size_t dst_row_step,
+                                     const uint8_t* const s[4], size_t src_off, size_t bytes,
+                                     uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) ssse3_gf8_r4_inv_from_ptrs_t<true, true>(dst_base, dst_row_step, s, src_off, bytes, 0u, 0u, tw23);
+            else ssse3_gf8_r4_inv_from_ptrs_t<true, false>(dst_base, dst_row_step, s, src_off, bytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) ssse3_gf8_r4_inv_from_ptrs_t<false, true>(dst_base, dst_row_step, s, src_off, bytes, tw02, 0u, tw23);
+            else ssse3_gf8_r4_inv_from_ptrs_t<false, false>(dst_base, dst_row_step, s, src_off, bytes, tw02, tw01, tw23);
+        }
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void ssse3_gf8_r4_fwd_to_ptrs_t(
+        uint8_t* const d[4], size_t dst_off,
+        const uint8_t* __restrict src_base, size_t src_row_step, size_t bytes,
+        uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        [[maybe_unused]] const __m128i lo02 = Z02 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].lo));
+        [[maybe_unused]] const __m128i hi02 = Z02 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw02].hi));
+        [[maybe_unused]] const __m128i lo01 = Z01 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].lo));
+        [[maybe_unused]] const __m128i hi01 = Z01 ? _mm_setzero_si128() : _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw01].hi));
+        const __m128i lo23 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].lo));
+        const __m128i hi23 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw23].hi));
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        const uint8_t* p0 = src_base;
+        const uint8_t* p1 = src_base + src_row_step;
+        const uint8_t* p2 = src_base + 2u * src_row_step;
+        const uint8_t* p3 = src_base + 3u * src_row_step;
+        uint8_t* d0 = d[0] ? (d[0] + dst_off) : nullptr;
+        uint8_t* d1 = d[1] ? (d[1] + dst_off) : nullptr;
+        uint8_t* d2 = d[2] ? (d[2] + dst_off) : nullptr;
+        uint8_t* d3 = d[3] ? (d[3] + dst_off) : nullptr;
+        size_t i = 0u;
+        if (d0 && d1 && d2 && d3) {
+            for (; i + 16u <= bytes; i += 16u) {
+                __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i));
+                __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i));
+                __m128i a2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i));
+                __m128i a3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + i));
+                if constexpr (!Z02) {
+                    a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a2, lo02, hi02, mask_0f));
+                    a1 = _mm_xor_si128(a1, ssse3_gf_mul_vec(a3, lo02, hi02, mask_0f));
+                }
+                a2 = _mm_xor_si128(a2, a0);
+                a3 = _mm_xor_si128(a3, a1);
+                if constexpr (!Z01) a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a1, lo01, hi01, mask_0f));
+                a1 = _mm_xor_si128(a1, a0);
+                a2 = _mm_xor_si128(a2, ssse3_gf_mul_vec(a3, lo23, hi23, mask_0f));
+                a3 = _mm_xor_si128(a3, a2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + i), a0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d1 + i), a1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d2 + i), a2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d3 + i), a3);
+            }
+        } else {
+            for (; i + 16u <= bytes; i += 16u) {
+                __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i));
+                __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i));
+                __m128i a2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i));
+                __m128i a3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + i));
+                if constexpr (!Z02) {
+                    a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a2, lo02, hi02, mask_0f));
+                    a1 = _mm_xor_si128(a1, ssse3_gf_mul_vec(a3, lo02, hi02, mask_0f));
+                }
+                a2 = _mm_xor_si128(a2, a0);
+                a3 = _mm_xor_si128(a3, a1);
+                if constexpr (!Z01) a0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(a1, lo01, hi01, mask_0f));
+                a1 = _mm_xor_si128(a1, a0);
+                a2 = _mm_xor_si128(a2, ssse3_gf_mul_vec(a3, lo23, hi23, mask_0f));
+                a3 = _mm_xor_si128(a3, a2);
+                if (d0) _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + i), a0);
+                if (d1) _mm_storeu_si128(reinterpret_cast<__m128i*>(d1 + i), a1);
+                if (d2) _mm_storeu_si128(reinterpret_cast<__m128i*>(d2 + i), a2);
+                if (d3) _mm_storeu_si128(reinterpret_cast<__m128i*>(d3 + i), a3);
+            }
+        }
+        if (i < bytes) {
+            const NibblePair& e02 = kNibblePairTbl.entry[tw02];
+            const NibblePair& e01 = kNibblePairTbl.entry[tw01];
+            const NibblePair& e23 = kNibblePairTbl.entry[tw23];
+            for (; i < bytes; ++i) {
+                uint8_t a0 = p0[i], a1 = p1[i], a2 = p2[i], a3 = p3[i];
+                if constexpr (!Z02) {
+                    a0 = static_cast<uint8_t>(a0 ^ e02.lo[a2 & 0x0Fu] ^ e02.hi[a2 >> 4u]);
+                    a1 = static_cast<uint8_t>(a1 ^ e02.lo[a3 & 0x0Fu] ^ e02.hi[a3 >> 4u]);
+                }
+                a2 ^= a0; a3 ^= a1;
+                if constexpr (!Z01) a0 = static_cast<uint8_t>(a0 ^ e01.lo[a1 & 0x0Fu] ^ e01.hi[a1 >> 4u]);
+                a1 ^= a0;
+                a2 = static_cast<uint8_t>(a2 ^ e23.lo[a3 & 0x0Fu] ^ e23.hi[a3 >> 4u]);
+                a3 ^= a2;
+                if (d0) d0[i] = a0;
+                if (d1) d1[i] = a1;
+                if (d2) d2[i] = a2;
+                if (d3) d3[i] = a3;
+            }
+        }
+    }
+
+    static void gf8_r4_fwd_to_ptrs(uint8_t* const d[4], size_t dst_off,
+                                   const uint8_t* __restrict src_base, size_t src_row_step,
+                                   size_t bytes, uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) ssse3_gf8_r4_fwd_to_ptrs_t<true, true>(d, dst_off, src_base, src_row_step, bytes, 0u, 0u, tw23);
+            else ssse3_gf8_r4_fwd_to_ptrs_t<true, false>(d, dst_off, src_base, src_row_step, bytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) ssse3_gf8_r4_fwd_to_ptrs_t<false, true>(d, dst_off, src_base, src_row_step, bytes, tw02, 0u, tw23);
+            else ssse3_gf8_r4_fwd_to_ptrs_t<false, false>(d, dst_off, src_base, src_row_step, bytes, tw02, tw01, tw23);
+        }
+    }
+
+    // ========================================================================
+    // 1-Pass Zero-Spill GF(2^32) / GF(2^16) Tower Butterflies & Scale Kernels
+    // ========================================================================
+
+    static CHEETAH_FORCE_INLINE void ssse3_gf16_mul_128_onthefly(
+        __m128i a0, __m128i a1, const NibblePair* tbl,
+        const cheetah_core::TowerTwiddle& m, __m128i mask_0f,
+        __m128i& out0, __m128i& out1) noexcept {
+        const __m128i lo_a = _mm_and_si128(a0, mask_0f);
+        const __m128i hi_a = _mm_and_si128(_mm_srli_epi16(a0, 4), mask_0f);
+        const __m128i p0 = _mm_xor_si128(
+            _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl[m.k0].lo)), lo_a),
+            _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl[m.k0].hi)), hi_a));
+        const __m128i lo_b = _mm_and_si128(a1, mask_0f);
+        const __m128i hi_b = _mm_and_si128(_mm_srli_epi16(a1, 4), mask_0f);
+        const __m128i p1 = _mm_xor_si128(
+            _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl[m.k1].lo)), lo_b),
+            _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl[m.k1].hi)), hi_b));
+        out0 = _mm_xor_si128(p0, p1);
+        const __m128i lo_s = _mm_xor_si128(lo_a, lo_b);
+        const __m128i hi_s = _mm_xor_si128(hi_a, hi_b);
+        const __m128i p2 = _mm_xor_si128(
+            _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl[m.k2].lo)), lo_s),
+            _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl[m.k2].hi)), hi_s));
+        out1 = _mm_xor_si128(p0, p2);
+    }
+
+    static CHEETAH_FORCE_INLINE void ssse3_tw32_mul_128(
+        __m128i a0, __m128i a1, __m128i a2, __m128i a3,
+        const NibblePair* tbl, const cheetah_core::Tower32Twiddle& tw, __m128i mask_0f,
+        __m128i& c0, __m128i& c1, __m128i& c2, __m128i& c3) noexcept {
+        tbl = ssse3_pin_ptr(tbl);
+        if (tw.kind == cheetah_core::Twiddle32Kind::ImaginaryV) {
+            const __m128i s0 = _mm_xor_si128(a0, a2);
+            const __m128i s1 = _mm_xor_si128(a1, a3);
+            ssse3_gf16_mul_128_onthefly(a2, a3, tbl, tw.m1, mask_0f, c0, c1);
+            ssse3_gf16_mul_128_onthefly(s0, s1, tbl, tw.m2, mask_0f, c2, c3);
+            return;
+        }
+        __m128i p0_lo, p0_hi;
+        ssse3_gf16_mul_128_onthefly(a0, a1, tbl, tw.m0, mask_0f, p0_lo, p0_hi);
+        a0 = _mm_xor_si128(a0, a2);
+        a1 = _mm_xor_si128(a1, a3);
+        __m128i p1_lo, p1_hi;
+        ssse3_gf16_mul_128_onthefly(a2, a3, tbl, tw.m1, mask_0f, p1_lo, p1_hi);
+        c0 = _mm_xor_si128(p0_lo, p1_lo);
+        c1 = _mm_xor_si128(p0_hi, p1_hi);
+        if (tw.kind == cheetah_core::Twiddle32Kind::DiagonalV) {
+            c2 = p0_lo;
+            c3 = p0_hi;
+            return;
+        }
+        __m128i p2_lo, p2_hi;
+        ssse3_gf16_mul_128_onthefly(a0, a1, tbl, tw.m2, mask_0f, p2_lo, p2_hi);
+        c2 = _mm_xor_si128(p0_lo, p2_lo);
+        c3 = _mm_xor_si128(p0_hi, p2_hi);
+    }
+
+    CHEETAH_NOINLINE static void tower32_scale(uint8_t* dst, const uint8_t* src,
+                                               const cheetah_core::Tower32Twiddle& tw,
+                                               size_t bytes) noexcept {
+        using cheetah_core::Twiddle32Kind;
+        if (tw.kind == Twiddle32Kind::Zero) { std::memset(dst, 0, bytes); return; }
+        if (tw.kind == Twiddle32Kind::One) { if (dst != src) std::memcpy(dst, src, bytes); return; }
+        if (tw.kind == Twiddle32Kind::GF256) { scale_buf(dst, src, bytes, tw.m0.k0); return; }
+        if (tw.kind == Twiddle32Kind::GF65536) {
+            tower_scale_planar_general(dst, src, tw.m0.k0, tw.m0.k1, tw.m0.k2, bytes);
+            return;
+        }
+        const NibblePair* tbl = kNibblePairTbl.entry;
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                const uint8_t* sp = src + off + lane;
+                uint8_t* dp = dst + off + lane;
+                __m128i c0, c1, c2, c3;
+                ssse3_tw32_mul_128(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 64u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 96u)),
+                    tbl, tw, mask_0f, c0, c1, c2, c3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp), c0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32u), c1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 64u), c2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 96u), c3);
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower32_scale_xor(uint8_t* __restrict dst,
+                                                   const uint8_t* __restrict src,
+                                                   const cheetah_core::Tower32Twiddle& tw,
+                                                   size_t bytes) noexcept {
+        using cheetah_core::Twiddle32Kind;
+        if (tw.kind == Twiddle32Kind::Zero) return;
+        if (tw.kind == Twiddle32Kind::One) { xor_buf(dst, src, bytes); return; }
+        if (tw.kind == Twiddle32Kind::GF256) { scale_xor_buf(dst, src, bytes, tw.m0.k0); return; }
+        if (tw.kind == Twiddle32Kind::GF65536) {
+            tower_scale_xor_planar_general(dst, src, tw.m0.k0, tw.m0.k1, tw.m0.k2, bytes);
+            return;
+        }
+        const NibblePair* tbl = kNibblePairTbl.entry;
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                const uint8_t* sp = src + off + lane;
+                uint8_t* dp = dst + off + lane;
+                __m128i c0, c1, c2, c3;
+                ssse3_tw32_mul_128(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 64u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 96u)),
+                    tbl, tw, mask_0f, c0, c1, c2, c3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dp)), c0));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + 32u)), c1));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 64u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + 64u)), c2));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 96u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + 96u)), c3));
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower32_r2_fwd(uint8_t* __restrict x, uint8_t* __restrict y,
+                                                const cheetah_core::Tower32Twiddle& tw,
+                                                size_t bytes) noexcept {
+        using cheetah_core::Twiddle32Kind;
+        if (tw.kind == Twiddle32Kind::Zero) { xor_buf(y, x, bytes); return; }
+        if (tw.kind == Twiddle32Kind::One) { gf8_r2_fwd(x, y, bytes, 1u); return; }
+        if (tw.kind == Twiddle32Kind::GF256) { gf8_r2_fwd(x, y, bytes, tw.m0.k0); return; }
+        if (tw.kind == Twiddle32Kind::GF65536) {
+            tower_r2_fwd_planar_general(x, y, tw.m0.k0, tw.m0.k1, tw.m0.k2, bytes);
+            return;
+        }
+        const NibblePair* tbl = kNibblePairTbl.entry;
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                uint8_t* xp = x + off + lane;
+                uint8_t* yp = y + off + lane;
+                __m128i c0, c1, c2, c3;
+                ssse3_tw32_mul_128(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp + 32u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp + 64u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp + 96u)),
+                    tbl, tw, mask_0f, c0, c1, c2, c3);
+                const __m128i nx0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp)), c0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(xp), nx0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(yp), _mm_xor_si128(nx0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp))));
+                const __m128i nx1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 32u)), c1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(xp + 32u), nx1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(yp + 32u), _mm_xor_si128(nx1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp + 32u))));
+                const __m128i nx2 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 64u)), c2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(xp + 64u), nx2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(yp + 64u), _mm_xor_si128(nx2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp + 64u))));
+                const __m128i nx3 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 96u)), c3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(xp + 96u), nx3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(yp + 96u), _mm_xor_si128(nx3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp + 96u))));
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower32_r2_inv(uint8_t* __restrict x, uint8_t* __restrict y,
+                                                const cheetah_core::Tower32Twiddle& tw,
+                                                size_t bytes) noexcept {
+        using cheetah_core::Twiddle32Kind;
+        if (tw.kind == Twiddle32Kind::Zero) { xor_buf(y, x, bytes); return; }
+        if (tw.kind == Twiddle32Kind::One) { gf8_r2_inv(x, y, bytes, 1u); return; }
+        if (tw.kind == Twiddle32Kind::GF256) { gf8_r2_inv(x, y, bytes, tw.m0.k0); return; }
+        if (tw.kind == Twiddle32Kind::GF65536) {
+            tower_r2_inv_planar_general(x, y, tw.m0.k0, tw.m0.k1, tw.m0.k2, bytes);
+            return;
+        }
+        const NibblePair* tbl = kNibblePairTbl.entry;
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                uint8_t* xp = x + off + lane;
+                uint8_t* yp = y + off + lane;
+                const __m128i ny0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp)));
+                const __m128i ny1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 32u)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp + 32u)));
+                const __m128i ny2 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 64u)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp + 64u)));
+                const __m128i ny3 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 96u)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(yp + 96u)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(yp), ny0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(yp + 32u), ny1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(yp + 64u), ny2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(yp + 96u), ny3);
+                __m128i c0, c1, c2, c3;
+                ssse3_tw32_mul_128(ny0, ny1, ny2, ny3, tbl, tw, mask_0f, c0, c1, c2, c3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(xp), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp)), c0));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(xp + 32u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 32u)), c1));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(xp + 64u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 64u)), c2));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(xp + 96u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 96u)), c3));
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower32_st0_inv_pair(uint8_t* __restrict dx, uint8_t* __restrict dy,
+                                                      const uint8_t* __restrict sx, const uint8_t* __restrict sy,
+                                                      const cheetah_core::Tower32Twiddle& tw,
+                                                      size_t bytes) noexcept {
+        using cheetah_core::Twiddle32Kind;
+        if (tw.kind == Twiddle32Kind::Zero) {
+            for (size_t off = 0u; off + 32u <= bytes; off += 32u) {
+                const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off));
+                const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + 16u));
+                const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off));
+                const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + 16u));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off), a0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off), _mm_xor_si128(a0, b0));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + 16u), a1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 16u), _mm_xor_si128(a1, b1));
+            }
+            return;
+        }
+        if (tw.kind == Twiddle32Kind::One) {
+            for (size_t off = 0u; off + 32u <= bytes; off += 32u) {
+                const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off));
+                const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + 16u));
+                const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off));
+                const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + 16u));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off), b0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off), _mm_xor_si128(a0, b0));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + 16u), b1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 16u), _mm_xor_si128(a1, b1));
+            }
+            return;
+        }
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        if (tw.kind == Twiddle32Kind::GF256) {
+            const __m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k0].lo));
+            const __m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k0].hi));
+            for (size_t off = 0u; off + 32u <= bytes; off += 32u) {
+                const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off));
+                const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + 16u));
+                const __m128i ny0 = _mm_xor_si128(a0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off)));
+                const __m128i ny1 = _mm_xor_si128(a1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + 16u)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off), ny0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off), _mm_xor_si128(a0, ssse3_gf_mul_vec(ny0, lo, hi, mask_0f)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 16u), ny1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + 16u), _mm_xor_si128(a1, ssse3_gf_mul_vec(ny1, lo, hi, mask_0f)));
+            }
+            return;
+        }
+        if (tw.kind == Twiddle32Kind::GF65536) {
+            const __m128i lo0 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k0].lo));
+            const __m128i hi0 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k0].hi));
+            const __m128i lo1 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k1].lo));
+            const __m128i hi1 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k1].hi));
+            const __m128i lo2 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k2].lo));
+            const __m128i hi2 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k2].hi));
+            for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+                for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                    const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + lane));
+                    const __m128i ny0 = _mm_xor_si128(x0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + lane)));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + lane), ny0);
+                    const __m128i lo_a = _mm_and_si128(ny0, mask_0f);
+                    const __m128i hi_a = _mm_and_si128(_mm_srli_epi16(ny0, 4), mask_0f);
+                    const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo0, lo_a), _mm_shuffle_epi8(hi0, hi_a));
+                    const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + 32u + lane));
+                    const __m128i ny1 = _mm_xor_si128(x1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + 32u + lane)));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 32u + lane), ny1);
+                    const __m128i lo_b = _mm_and_si128(ny1, mask_0f);
+                    const __m128i p1_lo = _mm_shuffle_epi8(lo1, lo_b);
+                    const __m128i lo_s = _mm_xor_si128(lo_a, lo_b);
+                    const __m128i hi_b = _mm_and_si128(_mm_srli_epi16(ny1, 4), mask_0f);
+                    const __m128i p1 = _mm_xor_si128(p1_lo, _mm_shuffle_epi8(hi1, hi_b));
+                    const __m128i hi_s = _mm_xor_si128(hi_a, hi_b);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + lane), _mm_xor_si128(x0, _mm_xor_si128(p0, p1)));
+                    const __m128i p2 = _mm_xor_si128(_mm_shuffle_epi8(lo2, lo_s), _mm_shuffle_epi8(hi2, hi_s));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + 32u + lane), _mm_xor_si128(x1, _mm_xor_si128(p0, p2)));
+                }
+            }
+            return;
+        }
+        const NibblePair* tbl = kNibblePairTbl.entry;
+        for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                const uint8_t* sxp = sx + off + lane;
+                const uint8_t* syp = sy + off + lane;
+                uint8_t* dxp = dx + off + lane;
+                uint8_t* dyp = dy + off + lane;
+                const __m128i ny0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp)));
+                const __m128i ny1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp + 32u)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp + 32u)));
+                const __m128i ny2 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp + 64u)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp + 64u)));
+                const __m128i ny3 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp + 96u)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp + 96u)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dyp), ny0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dyp + 32u), ny1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dyp + 64u), ny2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dyp + 96u), ny3);
+                __m128i c0, c1, c2, c3;
+                ssse3_tw32_mul_128(ny0, ny1, ny2, ny3, tbl, tw, mask_0f, c0, c1, c2, c3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dxp), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp)), c0));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dxp + 32u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp + 32u)), c1));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dxp + 64u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp + 64u)), c2));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dxp + 96u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp + 96u)), c3));
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower32_st0_fwd_pair(uint8_t* __restrict dx, uint8_t* __restrict dy,
+                                                      const uint8_t* __restrict sx, const uint8_t* __restrict sy,
+                                                      const cheetah_core::Tower32Twiddle& tw,
+                                                      size_t bytes) noexcept {
+        using cheetah_core::Twiddle32Kind;
+        if (tw.kind == Twiddle32Kind::Zero) {
+            if (!dy) { std::memcpy(dx, sx, bytes); return; }
+            for (size_t off = 0u; off + 32u <= bytes; off += 32u) {
+                const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off));
+                const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + 16u));
+                const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off));
+                const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + 16u));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off), a0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off), _mm_xor_si128(a0, b0));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + 16u), a1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 16u), _mm_xor_si128(a1, b1));
+            }
+            return;
+        }
+        if (tw.kind == Twiddle32Kind::One) {
+            for (size_t off = 0u; off + 32u <= bytes; off += 32u) {
+                const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off));
+                const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + 16u));
+                const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off));
+                const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + 16u));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off), _mm_xor_si128(a0, b0));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + 16u), _mm_xor_si128(a1, b1));
+                if (dy) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off), a0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 16u), a1);
+                }
+            }
+            return;
+        }
+        const __m128i mask_0f = _mm_set1_epi8(0x0F);
+        if (tw.kind == Twiddle32Kind::GF256) {
+            const __m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k0].lo));
+            const __m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k0].hi));
+            for (size_t off = 0u; off + 32u <= bytes; off += 32u) {
+                const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off));
+                const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + 16u));
+                const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off));
+                const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + 16u));
+                const __m128i nx0 = _mm_xor_si128(a0, ssse3_gf_mul_vec(b0, lo, hi, mask_0f));
+                const __m128i nx1 = _mm_xor_si128(a1, ssse3_gf_mul_vec(b1, lo, hi, mask_0f));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off), nx0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + 16u), nx1);
+                if (dy) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off), _mm_xor_si128(nx0, b0));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 16u), _mm_xor_si128(nx1, b1));
+                }
+            }
+            return;
+        }
+        if (tw.kind == Twiddle32Kind::GF65536) {
+            const __m128i lo0 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k0].lo));
+            const __m128i hi0 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k0].hi));
+            const __m128i lo1 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k1].lo));
+            const __m128i hi1 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k1].hi));
+            const __m128i lo2 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k2].lo));
+            const __m128i hi2 = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[tw.m0.k2].hi));
+            for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+                for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                    const __m128i y0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + lane));
+                    const __m128i lo_a = _mm_and_si128(y0, mask_0f);
+                    const __m128i hi_a = _mm_and_si128(_mm_srli_epi16(y0, 4), mask_0f);
+                    const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo0, lo_a), _mm_shuffle_epi8(hi0, hi_a));
+                    const __m128i y1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + off + 32u + lane));
+                    const __m128i lo_b = _mm_and_si128(y1, mask_0f);
+                    const __m128i p1_lo = _mm_shuffle_epi8(lo1, lo_b);
+                    const __m128i lo_s = _mm_xor_si128(lo_a, lo_b);
+                    const __m128i hi_b = _mm_and_si128(_mm_srli_epi16(y1, 4), mask_0f);
+                    const __m128i p1 = _mm_xor_si128(p1_lo, _mm_shuffle_epi8(hi1, hi_b));
+                    const __m128i hi_s = _mm_xor_si128(hi_a, hi_b);
+                    const __m128i nx0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + lane)), _mm_xor_si128(p0, p1));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + lane), nx0);
+                    if (dy) _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + lane), _mm_xor_si128(nx0, y0));
+                    const __m128i p2 = _mm_xor_si128(_mm_shuffle_epi8(lo2, lo_s), _mm_shuffle_epi8(hi2, hi_s));
+                    const __m128i nx1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sx + off + 32u + lane)), _mm_xor_si128(p0, p2));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dx + off + 32u + lane), nx1);
+                    if (dy) _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 32u + lane), _mm_xor_si128(nx1, y1));
+                }
+            }
+            return;
+        }
+        const NibblePair* tbl = kNibblePairTbl.entry;
+        for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                const uint8_t* sxp = sx + off + lane;
+                const uint8_t* syp = sy + off + lane;
+                uint8_t* dxp = dx + off + lane;
+                __m128i c0, c1, c2, c3;
+                ssse3_tw32_mul_128(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp + 32u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp + 64u)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp + 96u)),
+                    tbl, tw, mask_0f, c0, c1, c2, c3);
+                const __m128i nx0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp)), c0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dxp), nx0);
+                if (dy) _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + lane), _mm_xor_si128(nx0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp))));
+                const __m128i nx1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp + 32u)), c1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dxp + 32u), nx1);
+                if (dy) _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 32u + lane), _mm_xor_si128(nx1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp + 32u))));
+                const __m128i nx2 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp + 64u)), c2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dxp + 64u), nx2);
+                if (dy) _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 64u + lane), _mm_xor_si128(nx2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp + 64u))));
+                const __m128i nx3 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sxp + 96u)), c3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dxp + 96u), nx3);
+                if (dy) _mm_storeu_si128(reinterpret_cast<__m128i*>(dy + off + 96u + lane), _mm_xor_si128(nx3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(syp + 96u))));
+            }
         }
     }
 };

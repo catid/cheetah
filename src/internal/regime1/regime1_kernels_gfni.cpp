@@ -933,6 +933,12 @@ CHEETAH_NOINLINE void gf256_r4_cantor_inv_from_ptrs_t(uint8_t* __restrict dst_ba
         __m256i a2;
         __m256i a3;
         if constexpr (AllValid) {
+            if (bytes >= 4096u && (pos & 63u) == 0u && bytes - pos > 512u) {
+                _mm_prefetch(reinterpret_cast<const char*>(s0 + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s1 + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s2 + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(s3 + pos + 512u), _MM_HINT_NTA);
+            }
             a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos));
             a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos));
             a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + pos));
@@ -1225,6 +1231,16 @@ CHEETAH_NOINLINE void gf256_r8_inv_from_ptrs_t(uint8_t* __restrict dst_base,
         __m256i d7;
         if constexpr (AllValid) {
             const size_t spos = src_off + pos;
+            if (bytes >= 4096u && (pos & 63u) == 0u && bytes - pos > 512u) {
+                _mm_prefetch(reinterpret_cast<const char*>(src_ptrs[0] + spos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(src_ptrs[1] + spos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(src_ptrs[2] + spos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(src_ptrs[3] + spos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(src_ptrs[4] + spos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(src_ptrs[5] + spos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(src_ptrs[6] + spos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(src_ptrs[7] + spos + 512u), _MM_HINT_NTA);
+            }
             d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_ptrs[0] + spos));
             d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_ptrs[1] + spos));
             d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_ptrs[2] + spos));
@@ -2266,6 +2282,10 @@ CHEETAH_NOINLINE void gf256_r2_inv_from_ptrs_gfni(uint8_t* __restrict dst_x,
     if (tw == 0u) {
         size_t pos = 0;
         for (; pos + 64 <= bytes; pos += 64) {
+            if (bytes >= 4096u && bytes - pos > 512u) {
+                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 512u), _MM_HINT_NTA);
+            }
             const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
             const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
             const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
@@ -2286,6 +2306,10 @@ CHEETAH_NOINLINE void gf256_r2_inv_from_ptrs_gfni(uint8_t* __restrict dst_x,
     if (tw == 1u) {
         size_t pos = 0;
         for (; pos + 64 <= bytes; pos += 64) {
+            if (bytes >= 4096u && bytes - pos > 512u) {
+                _mm_prefetch(reinterpret_cast<const char*>(px + pos + 512u), _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(py + pos + 512u), _MM_HINT_NTA);
+            }
             const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
             const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
             const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));
@@ -2306,6 +2330,10 @@ CHEETAH_NOINLINE void gf256_r2_inv_from_ptrs_gfni(uint8_t* __restrict dst_x,
     const __m256i vw = gf256_broadcast_u8(tw);
     size_t pos = 0;
     for (; pos + 64 <= bytes; pos += 64) {
+        if (bytes >= 4096u && bytes - pos > 512u) {
+            _mm_prefetch(reinterpret_cast<const char*>(px + pos + 512u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char*>(py + pos + 512u), _MM_HINT_NTA);
+        }
         const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos));
         const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(px + pos + 32));
         const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(py + pos));

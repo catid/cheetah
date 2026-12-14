@@ -311,6 +311,8 @@ struct NeonOps {
     static constexpr const char* kName = "NEON";
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdFwht65535 = true;
+    static constexpr bool kHasSimdGf8R8 = false;
+    static constexpr bool kHasSimdTower32Fused = false;
 #if defined(__aarch64__) || defined(_M_ARM64)
     static constexpr bool kHasSimdProjectDot = true;
     static constexpr bool kHasSimdBary32 = true;
@@ -2364,6 +2366,359 @@ struct NeonOps {
         }
     }
 #endif
+
+    // ========================================================================
+    // C-3d W3: AArch64 Baseline PMULL.P8 7-Pt Toom-2.5 & 3-Plane Sub16 MACs
+    // (1-plane-at-a-time deferred 0x11B reduction: <= 20/32 Q-regs, 0 spills,
+    //  ZERO +crypto / pmull.p64 instructions, auto-EOR3 when +sha3!)
+    // ========================================================================
+
+    static constexpr uint32_t kNeonToom7JB = 24u;
+
+    static CHEETAH_NOINLINE void neon_toom7_eval_16(
+        uint8x16_t (*__restrict ev)[kNeonToom7JB],
+        const uint8_t* const* __restrict srcs,
+        uint32_t jb,
+        size_t byte_off,
+        size_t plane_step) noexcept {
+        const uint8x16_t red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
+        const uint8x16_t red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+        const uint8x16_t v_invA  = vdupq_n_u8(0x3Au);
+        const uint8x16_t v_zeta  = vdupq_n_u8(0xBCu);
+        const uint8x16_t v_gamma = vdupq_n_u8(0xC5u);
+        for (uint32_t j = 0u; j < jb; ++j) {
+            const uint8_t* sp = srcs[j] + byte_off;
+            const uint8x16_t a0 = vld1q_u8(sp);
+            const uint8x16_t a1 = vld1q_u8(sp + plane_step);
+            const uint8x16_t a2 = vld1q_u8(sp + 2u * plane_step);
+            const uint8x16_t a3 = vld1q_u8(sp + 3u * plane_step);
+            const uint8x16_t m1 = neon_pmull_gf8_mul_vec(a1, v_invA, red_lo, red_hi, mask0f);
+            const uint8x16_t m3 = neon_pmull_gf8_mul_vec(a3, v_invA, red_lo, red_hi, mask0f);
+            const uint8x16_t bz = veorq_u8(a2, m3);
+            const uint8x16_t mz = neon_pmull_gf8_mul_vec(bz, v_zeta, red_lo, red_hi, mask0f);
+            const uint8x16_t s23 = veorq_u8(a2, a3);
+            const uint8x16_t mg1 = neon_pmull_gf8_mul_vec(veorq_u8(m1, s23), v_gamma, red_lo, red_hi, mask0f);
+            const uint8x16_t mg2 = neon_pmull_gf8_mul_vec(m3, v_gamma, red_lo, red_hi, mask0f);
+            const uint8x16_t e3 = neon_xor3(a0, m1, mz);
+            const uint8x16_t e5 = veorq_u8(neon_xor3(a0, a1, a3), mg1);
+            ev[0][j] = a0;
+            ev[1][j] = veorq_u8(a0, a2);
+            ev[2][j] = a3;
+            ev[3][j] = e3;
+            ev[4][j] = veorq_u8(e3, bz);
+            ev[5][j] = e5;
+            ev[6][j] = neon_xor3(e5, s23, mg2);
+        }
+    }
+
+    template <uint32_t NR>
+    static CHEETAH_NOINLINE void neon_pmull_accum_plane(
+        uint8x16_t* __restrict dst_lo,
+        uint8x16_t* __restrict dst_hi,
+        const uint8x16_t* __restrict ev_p,
+        const uint8_t (*__restrict wp)[8],
+        uint32_t jb,
+        bool zero_init) noexcept {
+        // Explicit scalar Q-regs (NO local arrays): 2*NR <= 16 acc + 4 tmp = 20/32 Q-regs -> 0 spills!
+        const uint8x16_t z = vdupq_n_u8(0u);
+        uint8x16_t l0 = zero_init ? z : dst_lo[0], h0 = zero_init ? z : dst_hi[0];
+        uint8x16_t l1 = z, h1 = z, l2 = z, h2 = z, l3 = z, h3 = z;
+        uint8x16_t l4 = z, h4 = z, l5 = z, h5 = z, l6 = z, h6 = z, l7 = z, h7 = z;
+        if constexpr (NR >= 2u) { if (!zero_init) { l1 = dst_lo[1]; h1 = dst_hi[1]; } }
+        if constexpr (NR >= 3u) { if (!zero_init) { l2 = dst_lo[2]; h2 = dst_hi[2]; } }
+        if constexpr (NR >= 4u) { if (!zero_init) { l3 = dst_lo[3]; h3 = dst_hi[3]; } }
+        if constexpr (NR >= 5u) { if (!zero_init) { l4 = dst_lo[4]; h4 = dst_hi[4]; } }
+        if constexpr (NR >= 6u) { if (!zero_init) { l5 = dst_lo[5]; h5 = dst_hi[5]; } }
+        if constexpr (NR >= 7u) { if (!zero_init) { l6 = dst_lo[6]; h6 = dst_hi[6]; } }
+        if constexpr (NR >= 8u) { if (!zero_init) { l7 = dst_lo[7]; h7 = dst_hi[7]; } }
+        auto acc2_row = [](uint8x16_t& lo, uint8x16_t& hi,
+                           poly8x16_t s0, poly8x16_t s1,
+                           const uint8_t* w0, const uint8_t* w1, uint32_t idx) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(w0), "+r"(w1));
+#endif
+            neon_pmull_p8_acc2(lo, hi, s0, neon_dup_p8(w0[idx]), s1, neon_dup_p8(w1[idx]));
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+w"(lo), "+w"(hi));
+#endif
+        };
+        uint32_t j = 0u;
+        for (; j + 2u <= jb; j += 2u) {
+            const poly8x16_t s0 = vreinterpretq_p8_u8(ev_p[j]);
+            const poly8x16_t s1 = vreinterpretq_p8_u8(ev_p[j + 1u]);
+            const uint8_t* w0 = wp[j];
+            const uint8_t* w1 = wp[j + 1u];
+            acc2_row(l0, h0, s0, s1, w0, w1, 0u);
+            if constexpr (NR >= 2u) acc2_row(l1, h1, s0, s1, w0, w1, 1u);
+            if constexpr (NR >= 3u) acc2_row(l2, h2, s0, s1, w0, w1, 2u);
+            if constexpr (NR >= 4u) acc2_row(l3, h3, s0, s1, w0, w1, 3u);
+            if constexpr (NR >= 5u) acc2_row(l4, h4, s0, s1, w0, w1, 4u);
+            if constexpr (NR >= 6u) acc2_row(l5, h5, s0, s1, w0, w1, 5u);
+            if constexpr (NR >= 7u) acc2_row(l6, h6, s0, s1, w0, w1, 6u);
+            if constexpr (NR >= 8u) acc2_row(l7, h7, s0, s1, w0, w1, 7u);
+        }
+        if (j < jb) {
+            const poly8x16_t s0 = vreinterpretq_p8_u8(ev_p[j]);
+            const uint8_t* w0 = wp[j];
+            neon_pmull_p8_acc(l0, h0, s0, neon_dup_p8(w0[0]));
+            if constexpr (NR >= 2u) neon_pmull_p8_acc(l1, h1, s0, neon_dup_p8(w0[1]));
+            if constexpr (NR >= 3u) neon_pmull_p8_acc(l2, h2, s0, neon_dup_p8(w0[2]));
+            if constexpr (NR >= 4u) neon_pmull_p8_acc(l3, h3, s0, neon_dup_p8(w0[3]));
+            if constexpr (NR >= 5u) neon_pmull_p8_acc(l4, h4, s0, neon_dup_p8(w0[4]));
+            if constexpr (NR >= 6u) neon_pmull_p8_acc(l5, h5, s0, neon_dup_p8(w0[5]));
+            if constexpr (NR >= 7u) neon_pmull_p8_acc(l6, h6, s0, neon_dup_p8(w0[6]));
+            if constexpr (NR >= 8u) neon_pmull_p8_acc(l7, h7, s0, neon_dup_p8(w0[7]));
+        }
+        dst_lo[0] = l0; dst_hi[0] = h0;
+        if constexpr (NR >= 2u) { dst_lo[1] = l1; dst_hi[1] = h1; }
+        if constexpr (NR >= 3u) { dst_lo[2] = l2; dst_hi[2] = h2; }
+        if constexpr (NR >= 4u) { dst_lo[3] = l3; dst_hi[3] = h3; }
+        if constexpr (NR >= 5u) { dst_lo[4] = l4; dst_hi[4] = h4; }
+        if constexpr (NR >= 6u) { dst_lo[5] = l5; dst_hi[5] = h5; }
+        if constexpr (NR >= 7u) { dst_lo[6] = l6; dst_hi[6] = h6; }
+        if constexpr (NR >= 8u) { dst_lo[7] = l7; dst_hi[7] = h7; }
+    }
+
+    static CHEETAH_NOINLINE void neon_toom7_reconstruct_16(
+        uint8_t* __restrict dp,
+        const uint8x16_t (*__restrict acc_lo)[8],
+        const uint8x16_t (*__restrict acc_hi)[8],
+        uint32_t r,
+        size_t plane_step,
+        bool first_batch) noexcept {
+        const uint8x16_t red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
+        const uint8x16_t red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+        const uint8x16_t p0 = neon_reduce_pmull_p8(acc_lo[0][r], acc_hi[0][r], red_lo, red_hi, mask0f);
+        const uint8x16_t p1 = neon_reduce_pmull_p8(acc_lo[1][r], acc_hi[1][r], red_lo, red_hi, mask0f);
+        const uint8x16_t p2 = neon_reduce_pmull_p8(acc_lo[2][r], acc_hi[2][r], red_lo, red_hi, mask0f);
+        const uint8x16_t p3 = neon_reduce_pmull_p8(acc_lo[3][r], acc_hi[3][r], red_lo, red_hi, mask0f);
+        const uint8x16_t p4 = neon_reduce_pmull_p8(acc_lo[4][r], acc_hi[4][r], red_lo, red_hi, mask0f);
+        const uint8x16_t p5 = neon_reduce_pmull_p8(acc_lo[5][r], acc_hi[5][r], red_lo, red_hi, mask0f);
+        const uint8x16_t p6 = neon_reduce_pmull_p8(acc_lo[6][r], acc_hi[6][r], red_lo, red_hi, mask0f);
+        const poly8x16_t pp0 = vreinterpretq_p8_u8(p0);
+        const poly8x16_t pp2 = vreinterpretq_p8_u8(p2);
+        const poly8x16_t pp3 = vreinterpretq_p8_u8(p3);
+        const poly8x16_t pp4 = vreinterpretq_p8_u8(p4);
+        const poly8x16_t pp5 = vreinterpretq_p8_u8(p5);
+        const poly8x16_t pp6 = vreinterpretq_p8_u8(p6);
+        const poly8x16_t pp01 = vreinterpretq_p8_u8(veorq_u8(p0, p1));
+        const poly8x16_t pp34 = vreinterpretq_p8_u8(veorq_u8(p3, p4));
+        const poly8x16_t pp56 = vreinterpretq_p8_u8(veorq_u8(p5, p6));
+        const uint8x16_t z = vdupq_n_u8(0u);
+        uint8x16_t c0, c1, c2, c3;
+        {
+            uint8x16_t lo = z, hi = z;
+            neon_pmull_p8_acc2(lo, hi, pp0, neon_dup_p8(0x80u), pp2, neon_dup_p8(0xF3u));
+            neon_pmull_p8_acc2(lo, hi, pp3, neon_dup_p8(0xBCu), pp5, neon_dup_p8(0x40u));
+            neon_pmull_p8_acc(lo, hi, pp6, neon_dup_p8(0x7Cu));
+            c0 = veorq_u8(p4, neon_reduce_pmull_p8(lo, hi, red_lo, red_hi, mask0f));
+        }
+        {
+            uint8x16_t lo = z, hi = z;
+            neon_pmull_p8_acc2(lo, hi, pp0, neon_dup_p8(0xC5u), pp2, neon_dup_p8(0x7Du));
+            neon_pmull_p8_acc2(lo, hi, pp3, neon_dup_p8(0x61u), pp4, neon_dup_p8(0x63u));
+            neon_pmull_p8_acc2(lo, hi, pp5, neon_dup_p8(0x76u), pp6, neon_dup_p8(0xB1u));
+            c1 = neon_reduce_pmull_p8(lo, hi, red_lo, red_hi, mask0f);
+        }
+        {
+            uint8x16_t lo = z, hi = z;
+            neon_pmull_p8_acc2(lo, hi, pp01, neon_dup_p8(0x80u), pp34, neon_dup_p8(0xBDu));
+            neon_pmull_p8_acc(lo, hi, pp56, neon_dup_p8(0x3Cu));
+            c2 = neon_reduce_pmull_p8(lo, hi, red_lo, red_hi, mask0f);
+        }
+        {
+            uint8x16_t lo = z, hi = z;
+            neon_pmull_p8_acc2(lo, hi, pp01, neon_dup_p8(0xC5u), pp34, neon_dup_p8(0x02u));
+            neon_pmull_p8_acc(lo, hi, pp56, neon_dup_p8(0xC7u));
+            c3 = neon_reduce_pmull_p8(lo, hi, red_lo, red_hi, mask0f);
+        }
+        if (!first_batch) {
+            c0 = veorq_u8(c0, vld1q_u8(dp));
+            c1 = veorq_u8(c1, vld1q_u8(dp + plane_step));
+            c2 = veorq_u8(c2, vld1q_u8(dp + 2u * plane_step));
+            c3 = veorq_u8(c3, vld1q_u8(dp + 3u * plane_step));
+        }
+        vst1q_u8(dp, c0);
+        vst1q_u8(dp + plane_step, c1);
+        vst1q_u8(dp + 2u * plane_step, c2);
+        vst1q_u8(dp + 3u * plane_step, c3);
+    }
+
+    template <uint32_t NR>
+    static CHEETAH_NOINLINE void neon_toom7_block16(
+        uint8_t* const* __restrict dsts,
+        const uint8_t* const* __restrict srcs,
+        const uint8_t* const w7_planes[7],
+        uint32_t count,
+        size_t byte_off,
+        size_t plane_step,
+        bool first_batch) noexcept {
+        alignas(16) uint8x16_t ev[7][kNeonToom7JB];
+        alignas(16) uint8x16_t acc_lo[7][8];
+        alignas(16) uint8x16_t acc_hi[7][8];
+        for (uint32_t j0 = 0u; j0 < count; ) {
+            const uint32_t rem_j = count - j0;
+            const uint32_t jb = (rem_j < kNeonToom7JB) ? rem_j : kNeonToom7JB;
+            neon_toom7_eval_16(ev, srcs + j0, jb, byte_off, plane_step);
+            const bool zi = (j0 == 0u);
+            for (uint32_t p = 0u; p < 7u; ++p) {
+                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                neon_pmull_accum_plane<NR>(acc_lo[p], acc_hi[p], ev[p], wp, jb, zi);
+            }
+            j0 += jb;
+        }
+        for (uint32_t r = 0u; r < NR; ++r) {
+            neon_toom7_reconstruct_16(dsts[r] + byte_off, acc_lo, acc_hi, r, plane_step, first_batch);
+        }
+    }
+
+    template <uint32_t NR>
+    static inline void neon_toom7_precomp_exec(
+        uint8_t* const* __restrict dsts,
+        const uint8_t* const* __restrict srcs,
+        const uint8_t* const w7_planes[7],
+        uint32_t count,
+        size_t off,
+        size_t len,
+        bool first_batch) noexcept {
+        const size_t full128 = len & ~size_t{127u};
+        for (size_t pos = 0u; pos < full128; pos += 128u) {
+            neon_toom7_block16<NR>(dsts, srcs, w7_planes, count, off + pos, 32u, first_batch);
+            neon_toom7_block16<NR>(dsts, srcs, w7_planes, count, off + pos + 16u, 32u, first_batch);
+        }
+        if ((len & size_t{64u}) != 0u) {
+            neon_toom7_block16<NR>(dsts, srcs, w7_planes, count, off + full128, 16u, first_batch);
+        }
+    }
+
+    static void bary_accum_gf32_toom7_precomp(
+        uint32_t nr,
+        uint8_t* const* __restrict dsts,
+        const uint8_t* const* __restrict srcs,
+        const uint8_t* const w7_planes[7],
+        uint32_t count,
+        size_t off,
+        size_t len,
+        bool first_batch) noexcept {
+        if (nr == 0u || nr > 8u || len == 0u) return;
+        if (count == 0u) {
+            if (first_batch) {
+                for (uint32_t r = 0u; r < nr; ++r) std::memset(dsts[r] + off, 0, len);
+            }
+            return;
+        }
+        switch (nr) {
+            case 8u: neon_toom7_precomp_exec<8u>(dsts, srcs, w7_planes, count, off, len, first_batch); break;
+            case 7u: neon_toom7_precomp_exec<7u>(dsts, srcs, w7_planes, count, off, len, first_batch); break;
+            case 6u: neon_toom7_precomp_exec<6u>(dsts, srcs, w7_planes, count, off, len, first_batch); break;
+            case 5u: neon_toom7_precomp_exec<5u>(dsts, srcs, w7_planes, count, off, len, first_batch); break;
+            case 4u: neon_toom7_precomp_exec<4u>(dsts, srcs, w7_planes, count, off, len, first_batch); break;
+            case 3u: neon_toom7_precomp_exec<3u>(dsts, srcs, w7_planes, count, off, len, first_batch); break;
+            case 2u: neon_toom7_precomp_exec<2u>(dsts, srcs, w7_planes, count, off, len, first_batch); break;
+            default: neon_toom7_precomp_exec<1u>(dsts, srcs, w7_planes, count, off, len, first_batch); break;
+        }
+    }
+
+    template <uint32_t NR>
+    static CHEETAH_NOINLINE void neon_sub16_block16(
+        uint8_t* const* __restrict dsts,
+        const uint8_t* const* __restrict srcs,
+        const uint8_t* const w3_planes[3],
+        uint32_t count,
+        size_t byte_off,
+        size_t plane_step,
+        bool first_batch) noexcept {
+        alignas(16) uint8x16_t ev[3][kNeonToom7JB];
+        alignas(16) uint8x16_t acc_lo[3][8];
+        alignas(16) uint8x16_t acc_hi[3][8];
+        for (uint32_t j0 = 0u; j0 < count; ) {
+            const uint32_t rem_j = count - j0;
+            const uint32_t jb = (rem_j < kNeonToom7JB) ? rem_j : kNeonToom7JB;
+            for (uint32_t j = 0u; j < jb; ++j) {
+                const uint8_t* sp = srcs[j0 + j] + byte_off;
+                const uint8x16_t e0 = vld1q_u8(sp);
+                const uint8x16_t e1 = vld1q_u8(sp + plane_step);
+                ev[0][j] = e0;
+                ev[1][j] = e1;
+                ev[2][j] = veorq_u8(e0, e1);
+            }
+            const bool zi = (j0 == 0u);
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
+                neon_pmull_accum_plane<NR>(acc_lo[p], acc_hi[p], ev[p], wp, jb, zi);
+            }
+            j0 += jb;
+        }
+        const uint8x16_t red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
+        const uint8x16_t red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+        for (uint32_t r = 0u; r < NR; ++r) {
+            uint8_t* dp = dsts[r] + byte_off;
+            const uint8x16_t p0 = neon_reduce_pmull_p8(acc_lo[0][r], acc_hi[0][r], red_lo, red_hi, mask0f);
+            const uint8x16_t p1 = neon_reduce_pmull_p8(acc_lo[1][r], acc_hi[1][r], red_lo, red_hi, mask0f);
+            const uint8x16_t p2 = neon_reduce_pmull_p8(acc_lo[2][r], acc_hi[2][r], red_lo, red_hi, mask0f);
+            uint8x16_t lo = veorq_u8(p0, p1);
+            uint8x16_t hi = veorq_u8(p2, p0);
+            if (!first_batch) {
+                lo = veorq_u8(lo, vld1q_u8(dp));
+                hi = veorq_u8(hi, vld1q_u8(dp + plane_step));
+            }
+            vst1q_u8(dp, lo);
+            vst1q_u8(dp + plane_step, hi);
+        }
+    }
+
+    template <uint32_t NR>
+    static inline void neon_sub16_precomp_exec(
+        uint8_t* const* __restrict dsts,
+        const uint8_t* const* __restrict srcs,
+        const uint8_t* const w3_planes[3],
+        uint32_t count,
+        size_t off,
+        size_t len,
+        bool first_batch) noexcept {
+        const size_t full128 = len & ~size_t{127u};
+        for (size_t pos = 0u; pos < full128; pos += 128u) {
+            neon_sub16_block16<NR>(dsts, srcs, w3_planes, count, off + pos, 32u, first_batch);
+            neon_sub16_block16<NR>(dsts, srcs, w3_planes, count, off + pos + 16u, 32u, first_batch);
+            neon_sub16_block16<NR>(dsts, srcs, w3_planes, count, off + pos + 64u, 32u, first_batch);
+            neon_sub16_block16<NR>(dsts, srcs, w3_planes, count, off + pos + 80u, 32u, first_batch);
+        }
+        if ((len & size_t{64u}) != 0u) {
+            neon_sub16_block16<NR>(dsts, srcs, w3_planes, count, off + full128, 16u, first_batch);
+            neon_sub16_block16<NR>(dsts, srcs, w3_planes, count, off + full128 + 32u, 16u, first_batch);
+        }
+    }
+
+    static void bary_accum_gf32_sub16_precomp(
+        uint32_t nr,
+        uint8_t* const* __restrict dsts,
+        const uint8_t* const* __restrict srcs,
+        const uint8_t* const w3_planes[3],
+        uint32_t count,
+        size_t off,
+        size_t len,
+        bool first_batch) noexcept {
+        if (nr == 0u || nr > 8u || len == 0u) return;
+        if (count == 0u) {
+            if (first_batch) {
+                for (uint32_t r = 0u; r < nr; ++r) std::memset(dsts[r] + off, 0, len);
+            }
+            return;
+        }
+        switch (nr) {
+            case 8u: neon_sub16_precomp_exec<8u>(dsts, srcs, w3_planes, count, off, len, first_batch); break;
+            case 7u: neon_sub16_precomp_exec<7u>(dsts, srcs, w3_planes, count, off, len, first_batch); break;
+            case 6u: neon_sub16_precomp_exec<6u>(dsts, srcs, w3_planes, count, off, len, first_batch); break;
+            case 5u: neon_sub16_precomp_exec<5u>(dsts, srcs, w3_planes, count, off, len, first_batch); break;
+            case 4u: neon_sub16_precomp_exec<4u>(dsts, srcs, w3_planes, count, off, len, first_batch); break;
+            case 3u: neon_sub16_precomp_exec<3u>(dsts, srcs, w3_planes, count, off, len, first_batch); break;
+            case 2u: neon_sub16_precomp_exec<2u>(dsts, srcs, w3_planes, count, off, len, first_batch); break;
+            default: neon_sub16_precomp_exec<1u>(dsts, srcs, w3_planes, count, off, len, first_batch); break;
+        }
+    }
 
     static void pointwise_mul_gf32(uint32_t* dst,
                                    const uint32_t* a,
