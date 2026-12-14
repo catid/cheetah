@@ -15,9 +15,15 @@ include(CMakePackageConfigHelpers)
 option(CHEETAH_BUILD_TESTS "Build Cheetah unit and stress tests" ON)
 option(CHEETAH_BUILD_EXAMPLES "Build Cheetah C and C++20 example programs" ON)
 option(CHEETAH_BUILD_CLI "Build Cheetah command-line utility (cheetah)" ON)
+option(CHEETAH_BUILD_PGO_TRAIN "Build Cheetah multi-ISA PGO training driver (pgo_train_cheetah)" OFF)
 option(CHEETAH_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 option(CHEETAH_ENABLE_POOL_DIAG "Enable opt-in thread-pool wakeup diagnostics (Hooks-OFF by default)" OFF)
+set(CHEETAH_PGO_MODE "OFF" CACHE STRING "Deterministic -fno-lto PGO mode: OFF, GENERATE, or USE")
+set_property(CACHE CHEETAH_PGO_MODE PROPERTY STRINGS OFF GENERATE USE)
+set(CHEETAH_PGO_DIR "" CACHE PATH "Directory for PGO profile data (.gcda for GCC, .profraw/merged.profdata for Clang)")
+set(CHEETAH_PGO_PROFILE "" CACHE FILEPATH "Optional explicit Clang merged .profdata path for CHEETAH_PGO_MODE=USE (defaults to <CHEETAH_PGO_DIR>/merged.profdata)")
+option(CHEETAH_PGO_EXCLUDE_ZMM_LEAVES "Omit PGO flags on AVX-512 ZMM leaf kernel TUs to prevent ZMM register spills" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -756,6 +762,181 @@ endif()
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cheetah_isa_manifest.json" "{\n  \"arch\": \"${_ch_man_arch}\",\n  \"tiers\": {\n    \"baseline\": ${_ch_man_base},\n    \"ssse3\": ${_ch_man_ssse3},\n    \"avx2\": ${_ch_man_avx2},\n    \"avx2_gfni\": ${_ch_man_gfni},\n    \"avx512\": ${_ch_man_avx512},\n    \"avx512_gfni\": ${_ch_man_avx512_gfni},\n    \"neon\": ${_ch_man_neon}\n  }\n}\n")
 
 # ----------------------------------------------------------------------------
+# Deterministic Multi-ISA -fno-lto PGO Configuration (RECONCILED_SPEC.md §5.2)
+#   - Zero extra flags when CHEETAH_PGO_MODE=OFF (strict zero-impact default).
+#   - Compiler-specific flags (GCC 13 .gcda vs Clang 20 .profraw/.profdata,
+#     zero GCC-only flags on Clang), strict -fno-lto per-TU ISA isolation,
+#     and optional per-TU exclusion of AVX-512 ZMM leaf TUs.
+# ----------------------------------------------------------------------------
+string(TOUPPER "${CHEETAH_PGO_MODE}" _cheetah_pgo_mode)
+if(NOT _cheetah_pgo_mode MATCHES "^(OFF|GENERATE|USE)$")
+    message(FATAL_ERROR
+        "Invalid CHEETAH_PGO_MODE='${CHEETAH_PGO_MODE}'; expected OFF, GENERATE, or USE")
+endif()
+
+set(_cheetah_pgo_active FALSE)
+set(_cheetah_pgo_is_gcc FALSE)
+set(_cheetah_pgo_is_clang FALSE)
+set(_cheetah_pgo_dir "")
+set(_cheetah_pgo_profile "")
+set(_cheetah_pgo_link_private_flags "")
+set(_cheetah_pgo_runtime_link_flags "")
+set(_cheetah_pgo_gcda_files "")
+if(NOT _cheetah_pgo_mode STREQUAL "OFF")
+    get_property(_cheetah_is_multiconfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(_cheetah_is_multiconfig)
+        message(FATAL_ERROR
+            "CHEETAH_PGO_MODE=${_cheetah_pgo_mode} requires a single-config generator (e.g. Ninja or Unix Makefiles); "
+            "multi-config generators share one CHEETAH_PGO_DIR across configs and collide profile data")
+    endif()
+
+    if(MSVC)
+        message(FATAL_ERROR
+            "CHEETAH_PGO_MODE=${_cheetah_pgo_mode} is supported only with GCC or Clang (not MSVC/clang-cl)")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(_cheetah_pgo_is_gcc TRUE)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
+        set(_cheetah_pgo_is_clang TRUE)
+    else()
+        message(FATAL_ERROR
+            "CHEETAH_PGO_MODE=${_cheetah_pgo_mode} requires GCC or Clang (got CMAKE_CXX_COMPILER_ID='${CMAKE_CXX_COMPILER_ID}')")
+    endif()
+
+    if(NOT "${CHEETAH_PGO_DIR}" STREQUAL "")
+        set(_cheetah_pgo_dir "${CHEETAH_PGO_DIR}")
+        cmake_path(ABSOLUTE_PATH _cheetah_pgo_dir BASE_DIRECTORY "${CMAKE_BINARY_DIR}" NORMALIZE)
+    endif()
+
+    if(_cheetah_pgo_mode STREQUAL "GENERATE")
+        if("${_cheetah_pgo_dir}" STREQUAL "")
+            message(FATAL_ERROR
+                "CHEETAH_PGO_MODE=GENERATE requires -DCHEETAH_PGO_DIR=<path>")
+        endif()
+        file(MAKE_DIRECTORY "${_cheetah_pgo_dir}")
+    elseif(_cheetah_pgo_mode STREQUAL "USE")
+        if(_cheetah_pgo_is_gcc)
+            if("${_cheetah_pgo_dir}" STREQUAL "" OR NOT IS_DIRECTORY "${_cheetah_pgo_dir}")
+                message(FATAL_ERROR
+                    "CHEETAH_PGO_MODE=USE (GCC) requires an existing -DCHEETAH_PGO_DIR=<dir> containing .gcda files (got '${_cheetah_pgo_dir}')")
+            endif()
+            file(GLOB_RECURSE _cheetah_pgo_gcda_files CONFIGURE_DEPENDS "${_cheetah_pgo_dir}/*.gcda")
+            if(NOT _cheetah_pgo_gcda_files)
+                message(FATAL_ERROR
+                    "CHEETAH_PGO_MODE=USE (GCC): no .gcda profile files found in '${_cheetah_pgo_dir}'. "
+                    "Run pgo_train_cheetah from a CHEETAH_PGO_MODE=GENERATE build first.")
+            endif()
+        elseif(_cheetah_pgo_is_clang)
+            if(NOT "${CHEETAH_PGO_PROFILE}" STREQUAL "")
+                set(_cheetah_pgo_profile "${CHEETAH_PGO_PROFILE}")
+                cmake_path(ABSOLUTE_PATH _cheetah_pgo_profile BASE_DIRECTORY "${CMAKE_BINARY_DIR}" NORMALIZE)
+            elseif(NOT "${_cheetah_pgo_dir}" STREQUAL "")
+                set(_cheetah_pgo_profile "${_cheetah_pgo_dir}/merged.profdata")
+            else()
+                message(FATAL_ERROR
+                    "CHEETAH_PGO_MODE=USE (Clang) requires -DCHEETAH_PGO_DIR=<dir> (with merged.profdata) or -DCHEETAH_PGO_PROFILE=<file.profdata>")
+            endif()
+            if(NOT EXISTS "${_cheetah_pgo_profile}" OR IS_DIRECTORY "${_cheetah_pgo_profile}")
+                message(FATAL_ERROR
+                    "CHEETAH_PGO_MODE=USE (Clang): profile file not found: '${_cheetah_pgo_profile}'. "
+                    "Merge raw profiles first with: llvm-profdata-20 merge -output=\"${_cheetah_pgo_profile}\" \"${_cheetah_pgo_dir}\"/*.profraw")
+            endif()
+        endif()
+    endif()
+
+    set(_cheetah_pgo_sources
+        ${CHEETAH_BASELINE_SOURCES}
+        ${CHEETAH_SIMD_LEAF_SOURCES}
+    )
+    if(CHEETAH_PGO_EXCLUDE_ZMM_LEAVES)
+        if(CHEETAH_AVX512_GFNI_LEAF_SOURCES)
+            list(REMOVE_ITEM _cheetah_pgo_sources ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+        endif()
+        if(CHEETAH_AVX512_PORTABLE_LEAF_SOURCES)
+            list(REMOVE_ITEM _cheetah_pgo_sources ${CHEETAH_AVX512_PORTABLE_LEAF_SOURCES})
+        endif()
+    endif()
+
+    set(_cheetah_pgo_src_flags "")
+    if(_cheetah_pgo_is_gcc)
+        if(_cheetah_pgo_mode STREQUAL "GENERATE")
+            set(_cheetah_pgo_src_flags
+                "-fprofile-generate=${_cheetah_pgo_dir}"
+                "-fprofile-update=atomic"
+                "-fprofile-prefix-path=${CMAKE_BINARY_DIR}"
+            )
+            set(_cheetah_pgo_runtime_link_flags "-fprofile-generate=${_cheetah_pgo_dir}")
+            set(_cheetah_pgo_link_private_flags "-fno-lto" "${_cheetah_pgo_runtime_link_flags}")
+        else()
+            set(_cheetah_pgo_src_flags
+                "-fprofile-use=${_cheetah_pgo_dir}"
+                "-fprofile-correction"
+                "-fprofile-prefix-path=${CMAKE_BINARY_DIR}"
+                "-Werror=missing-profile"
+                "-Werror=coverage-mismatch"
+            )
+            set(_cheetah_pgo_link_private_flags "-fno-lto")
+        endif()
+    elseif(_cheetah_pgo_is_clang)
+        if(_cheetah_pgo_mode STREQUAL "GENERATE")
+            set(_cheetah_pgo_src_flags
+                "-fprofile-instr-generate=${_cheetah_pgo_dir}/%p_%m.profraw"
+                "-fprofile-update=atomic"
+            )
+            set(_cheetah_pgo_runtime_link_flags "-fprofile-instr-generate")
+            set(_cheetah_pgo_link_private_flags "-fno-lto" "${_cheetah_pgo_runtime_link_flags}")
+        else()
+            set(_cheetah_pgo_src_flags
+                "-fprofile-instr-use=${_cheetah_pgo_profile}"
+                "-Werror=profile-instr-out-of-date"
+            )
+            set(_cheetah_pgo_link_private_flags "-fno-lto")
+        endif()
+    endif()
+
+    if(_cheetah_pgo_is_gcc)
+        # Canonicalize GCC's aux_base_name via -dumpbase <rel_src> so internal-linkage
+        # (static / anonymous-namespace) gcov function IDs match 1:1 across cheetah,
+        # cheetah_internal_static, static/shared builds, and distinct GEN/USE build dirs.
+        foreach(_pgo_src IN LISTS _cheetah_pgo_sources)
+            set_property(SOURCE "${_pgo_src}" APPEND PROPERTY
+                COMPILE_OPTIONS ${_cheetah_pgo_src_flags} "-dumpbase" "${_pgo_src}"
+            )
+            if(_cheetah_pgo_mode STREQUAL "USE")
+                string(REPLACE "/" "#" _cheetah_gcda_rel "${_pgo_src}")
+                set(_cheetah_gcda_file "${_cheetah_pgo_dir}/${_cheetah_gcda_rel}.gcda")
+                if(NOT EXISTS "${_cheetah_gcda_file}")
+                    message(FATAL_ERROR
+                        "CHEETAH_PGO_MODE=USE (GCC): missing required profile '${_cheetah_gcda_file}' for '${_pgo_src}'. "
+                        "Run pgo_train_cheetah from a CHEETAH_PGO_MODE=GENERATE build first.")
+                endif()
+                set_property(SOURCE "${_pgo_src}" APPEND PROPERTY
+                    OBJECT_DEPENDS "${_cheetah_gcda_file}"
+                )
+            endif()
+        endforeach()
+    else()
+        set_property(SOURCE ${_cheetah_pgo_sources} APPEND PROPERTY
+            COMPILE_OPTIONS ${_cheetah_pgo_src_flags}
+        )
+        if(_cheetah_pgo_mode STREQUAL "USE")
+            set_property(SOURCE ${_cheetah_pgo_sources} APPEND PROPERTY
+                OBJECT_DEPENDS "${_cheetah_pgo_profile}"
+            )
+        endif()
+    endif()
+    set(_cheetah_pgo_active TRUE)
+    if(_cheetah_pgo_is_gcc)
+        message(STATUS "Cheetah PGO: mode=${_cheetah_pgo_mode} compiler=GNU dir=${_cheetah_pgo_dir} exclude_zmm=${CHEETAH_PGO_EXCLUDE_ZMM_LEAVES}")
+    else()
+        if(_cheetah_pgo_mode STREQUAL "GENERATE")
+            message(STATUS "Cheetah PGO: mode=GENERATE compiler=Clang dir=${_cheetah_pgo_dir} exclude_zmm=${CHEETAH_PGO_EXCLUDE_ZMM_LEAVES}")
+        else()
+            message(STATUS "Cheetah PGO: mode=USE compiler=Clang profile=${_cheetah_pgo_profile} exclude_zmm=${CHEETAH_PGO_EXCLUDE_ZMM_LEAVES}")
+        endif()
+    endif()
+endif()
+
+# ----------------------------------------------------------------------------
 # Exact Public C ABI Symbol Allowlist (33 CHEETAH_EXPORT functions in cheetah.h)
 # ----------------------------------------------------------------------------
 set(_cheetah_exported_symbols
@@ -949,6 +1130,16 @@ else()
     )
 endif()
 
+if(_cheetah_pgo_active)
+    target_compile_options(cheetah PRIVATE -fno-lto)
+    target_link_options(cheetah PRIVATE ${_cheetah_pgo_link_private_flags})
+    if(NOT BUILD_SHARED_LIBS AND _cheetah_pgo_mode STREQUAL "GENERATE")
+        # Export only the profile runtime link flag (never -fno-lto) scoped to BUILD_INTERFACE
+        # so downstream LTO executables link cleanly and install exports never capture build paths.
+        target_link_options(cheetah INTERFACE "$<BUILD_INTERFACE:${_cheetah_pgo_runtime_link_flags}>")
+    endif()
+endif()
+
 target_link_libraries(cheetah PUBLIC Threads::Threads)
 
 # BUG-14: Supply per-item C++ runtime link dependencies to pure-C CMake consumers linking
@@ -1020,62 +1211,16 @@ if(CHEETAH_BUILD_CLI)
     endif()
 endif()
 
-if(CHEETAH_BUILD_TESTS)
-    enable_testing()
+set(_cheetah_want_pgo_train FALSE)
+if((CHEETAH_BUILD_PGO_TRAIN OR _cheetah_pgo_mode STREQUAL "GENERATE") AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pgo_train_cheetah.cpp")
+    set(_cheetah_want_pgo_train TRUE)
+endif()
 
-    # Pure C11 header & linkage verification (ensures include/cheetah.h compiles and links
-    # cleanly in strict C11 with a pure C linker on Unix/MinGW).
-    add_executable(cheetah_c11_api_test tests/cheetah_c11_test.c)
-    set_target_properties(cheetah_c11_api_test PROPERTIES
-        C_STANDARD 11
-        C_STANDARD_REQUIRED ON
-        C_EXTENSIONS OFF
-    )
-    if(MSVC)
-        set_target_properties(cheetah_c11_api_test PROPERTIES LINKER_LANGUAGE CXX)
-    endif()
-    target_link_libraries(cheetah_c11_api_test PRIVATE cheetah::cheetah)
-    if(MSVC)
-        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_C_TARGET_FLAGS})
-    else()
-        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_C_TARGET_FLAGS} -Wpedantic)
-    endif()
-    add_test(NAME cheetah_c11_api_test COMMAND cheetah_c11_api_test)
-
-    # BUG-03 / BUG-31: Pure C11 -fshort-enums ABI test (verifies fixed 4B enum widths and
-    # zero padding contamination in CheetahOptions under -fshort-enums).
-    if(NOT MSVC)
-        check_c_compiler_flag("-fshort-enums" _cheetah_c_has_short_enums)
-        if(_cheetah_c_has_short_enums)
-            add_executable(cheetah_c11_short_enums_test tests/cheetah_c11_test.c)
-            set_target_properties(cheetah_c11_short_enums_test PROPERTIES
-                C_STANDARD 11
-                C_STANDARD_REQUIRED ON
-                C_EXTENSIONS OFF
-            )
-            target_link_libraries(cheetah_c11_short_enums_test PRIVATE cheetah::cheetah)
-            target_compile_options(cheetah_c11_short_enums_test PRIVATE
-                ${CHEETAH_WARN_FLAGS}
-                ${CHEETAH_X86_BASELINE_C_TARGET_FLAGS}
-                -Wpedantic
-                -fshort-enums
-            )
-            add_test(NAME cheetah_c11_short_enums_test COMMAND cheetah_c11_short_enums_test)
-        endif()
-    endif()
-
-    add_executable(cheetah_tests tests/cheetah_tests.cpp)
-    target_link_libraries(cheetah_tests PRIVATE cheetah::cheetah)
-    if(MSVC)
-        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:/O2>)
-    else()
-        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:-O3>)
-    endif()
-    add_test(NAME cheetah_tests COMMAND cheetah_tests)
-
-    # Whitebox internal tests (capped Mini-LCH spillover, L2 staging & direct-NT selectors).
-    # Keeps cheetah_tests strictly public-API while linking internal symbols cleanly even on
-    # hidden-visibility shared libraries and Windows DLL builds.
+# Whitebox internal static library (shared across internal unit tests, bench_ab, and
+# opt-in/GENERATE pgo_train_cheetah). When PGO is OFF and CHEETAH_BUILD_PGO_TRAIN=OFF,
+# this target is created strictly under CHEETAH_BUILD_TESTS with zero property changes.
+if(CHEETAH_BUILD_TESTS OR _cheetah_want_pgo_train)
     if(BUILD_SHARED_LIBS)
         add_library(cheetah_internal_static STATIC
             ${CHEETAH_BASELINE_SOURCES}
@@ -1096,6 +1241,14 @@ if(CHEETAH_BUILD_TESTS)
             POSITION_INDEPENDENT_CODE ON
             UNITY_BUILD OFF
         )
+        if(_cheetah_pgo_active)
+            # Match libcheetah.so hidden visibility strictly during PGO so GCC/Clang CFGs match 1:1.
+            set_target_properties(cheetah_internal_static PROPERTIES
+                C_VISIBILITY_PRESET hidden
+                CXX_VISIBILITY_PRESET hidden
+                VISIBILITY_INLINES_HIDDEN ON
+            )
+        endif()
         _cheetah_disable_ipo_all_configs(cheetah_internal_static)
         target_include_directories(cheetah_internal_static
             PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1105,6 +1258,12 @@ if(CHEETAH_BUILD_TESTS)
             target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:/O2> $<$<CONFIG:RelWithDebInfo>:/O2>)
         else()
             target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:-O3> $<$<CONFIG:RelWithDebInfo>:-O3>)
+        endif()
+        if(_cheetah_pgo_active)
+            target_compile_options(cheetah_internal_static PRIVATE -fno-lto)
+            if(_cheetah_pgo_mode STREQUAL "GENERATE")
+                target_link_options(cheetah_internal_static INTERFACE ${_cheetah_pgo_runtime_link_flags})
+            endif()
         endif()
         target_link_libraries(cheetah_internal_static PUBLIC Threads::Threads)
         set(_cheetah_internal_test_lib cheetah_internal_static)
@@ -1140,10 +1299,84 @@ if(CHEETAH_BUILD_TESTS)
                 $<$<CONFIG:RelWithDebInfo>:-O3>
             )
         endif()
+        if(_cheetah_pgo_active)
+            _cheetah_disable_ipo_all_configs(${target_name})
+            target_compile_options(${target_name} PRIVATE -fno-lto)
+            target_link_options(${target_name} PRIVATE -fno-lto)
+        endif()
         if(register_ctest)
             add_test(NAME ${target_name} COMMAND ${target_name})
         endif()
     endfunction()
+endif()
+
+if(_cheetah_want_pgo_train)
+    _cheetah_add_internal_cpp_target(pgo_train_cheetah tools/pgo_train_cheetah.cpp FALSE)
+endif()
+
+if(CHEETAH_BUILD_TESTS)
+    enable_testing()
+
+    # Pure C11 header & linkage verification (ensures include/cheetah.h compiles and links
+    # cleanly in strict C11 with a pure C linker on Unix/MinGW).
+    add_executable(cheetah_c11_api_test tests/cheetah_c11_test.c)
+    set_target_properties(cheetah_c11_api_test PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    if(MSVC)
+        set_target_properties(cheetah_c11_api_test PROPERTIES LINKER_LANGUAGE CXX)
+    elseif(NOT BUILD_SHARED_LIBS AND _cheetah_pgo_active AND _cheetah_pgo_mode STREQUAL "GENERATE" AND NOT CMAKE_C_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
+        set_target_properties(cheetah_c11_api_test PROPERTIES LINKER_LANGUAGE CXX)
+        _cheetah_disable_ipo_all_configs(cheetah_c11_api_test)
+        target_compile_options(cheetah_c11_api_test PRIVATE -fno-lto)
+        target_link_options(cheetah_c11_api_test PRIVATE -fno-lto)
+    endif()
+    target_link_libraries(cheetah_c11_api_test PRIVATE cheetah::cheetah)
+    if(MSVC)
+        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_C_TARGET_FLAGS})
+    else()
+        target_compile_options(cheetah_c11_api_test PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_C_TARGET_FLAGS} -Wpedantic)
+    endif()
+    add_test(NAME cheetah_c11_api_test COMMAND cheetah_c11_api_test)
+
+    # BUG-03 / BUG-31: Pure C11 -fshort-enums ABI test (verifies fixed 4B enum widths and
+    # zero padding contamination in CheetahOptions under -fshort-enums).
+    if(NOT MSVC)
+        check_c_compiler_flag("-fshort-enums" _cheetah_c_has_short_enums)
+        if(_cheetah_c_has_short_enums)
+            add_executable(cheetah_c11_short_enums_test tests/cheetah_c11_test.c)
+            set_target_properties(cheetah_c11_short_enums_test PROPERTIES
+                C_STANDARD 11
+                C_STANDARD_REQUIRED ON
+                C_EXTENSIONS OFF
+            )
+            if(NOT BUILD_SHARED_LIBS AND _cheetah_pgo_active AND _cheetah_pgo_mode STREQUAL "GENERATE" AND NOT CMAKE_C_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
+                set_target_properties(cheetah_c11_short_enums_test PROPERTIES LINKER_LANGUAGE CXX)
+                _cheetah_disable_ipo_all_configs(cheetah_c11_short_enums_test)
+                target_compile_options(cheetah_c11_short_enums_test PRIVATE -fno-lto)
+                target_link_options(cheetah_c11_short_enums_test PRIVATE -fno-lto)
+            endif()
+            target_link_libraries(cheetah_c11_short_enums_test PRIVATE cheetah::cheetah)
+            target_compile_options(cheetah_c11_short_enums_test PRIVATE
+                ${CHEETAH_WARN_FLAGS}
+                ${CHEETAH_X86_BASELINE_C_TARGET_FLAGS}
+                -Wpedantic
+                -fshort-enums
+            )
+            add_test(NAME cheetah_c11_short_enums_test COMMAND cheetah_c11_short_enums_test)
+        endif()
+    endif()
+
+    add_executable(cheetah_tests tests/cheetah_tests.cpp)
+    target_link_libraries(cheetah_tests PRIVATE cheetah::cheetah)
+    if(MSVC)
+        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:/O2>)
+    else()
+        target_compile_options(cheetah_tests PRIVATE ${CHEETAH_WARN_FLAGS} ${CHEETAH_X86_BASELINE_TARGET_FLAGS} $<$<CONFIG:Release>:-O3>)
+    endif()
+    add_test(NAME cheetah_tests COMMAND cheetah_tests)
 
     _cheetah_add_internal_cpp_target(cheetah_internal_tests tests/cheetah_internal_tests.cpp TRUE)
 
@@ -1181,7 +1414,10 @@ if(CHEETAH_BUILD_TESTS)
     endif()
 endif()
 
-if(CHEETAH_INSTALL)
+if(CHEETAH_INSTALL AND _cheetah_pgo_mode STREQUAL "GENERATE")
+    message(STATUS "Cheetah PGO: skipping install targets during CHEETAH_PGO_MODE=GENERATE")
+endif()
+if(CHEETAH_INSTALL AND NOT _cheetah_pgo_mode STREQUAL "GENERATE")
     install(TARGETS cheetah
         EXPORT cheetahTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}

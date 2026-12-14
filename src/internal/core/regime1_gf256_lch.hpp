@@ -139,6 +139,7 @@ std::unique_ptr<IErasureCodec> make_regime1_codec_with_spill(
     const ScheduleConfig& config,
     bool force_cauchy_spillover,
     uint32_t aligned_u_override = 0u);
+bool query_regime1_aligned_spillover_u(const IErasureCodec* codec, uint32_t& out_u) noexcept;
 
 #if defined(CHEETAH_HAS_AVX512_GFNI)
 std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config);
@@ -146,6 +147,7 @@ std::unique_ptr<IErasureCodec> make_regime1_codec_avx512_with_spill(
     const ScheduleConfig& config,
     bool force_cauchy_spillover,
     uint32_t aligned_u_override = 0u);
+bool query_regime1_avx512_aligned_spillover_u(const IErasureCodec* codec, uint32_t& out_u) noexcept;
 #endif
 
 }  // namespace cheetah_core

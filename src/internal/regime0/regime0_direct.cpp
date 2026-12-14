@@ -1351,7 +1351,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                 raid6_solve_two_data_inplace_gfni(shards[ea], shards[eb], ga, inv_diff, off + sub,
                                                   slen);
             }
-        });
+        }, /*num_dst=*/2u);
         return CodecStatus::Ok;
     }
 
@@ -1462,7 +1462,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                         raid6_solve_two_data_inplace_gfni(shards[ea], shards[eb], ga, inv_diff,
                                                           off + sub, slen);
                     }
-                });
+                }, /*num_dst=*/2u);
                 handled_fast = true;
             }
         }
@@ -1870,7 +1870,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                 }
                 sub += slen;
             }
-        });
+        }, /*num_dst=*/2u);
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
     }
@@ -1991,7 +1991,7 @@ CodecStatus Regime0DirectGF256::encode_slice_zero_null(const void* const* data_s
                                     ws_s.coefs_buf + jb, jcnt, off + sub, slen, jb == 0u);
                 }
             }
-        });
+        }, /*num_dst=*/2u);
         return CodecStatus::Ok;
     }
 
@@ -2349,7 +2349,7 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                         solve_two_data_inplace_gf65536_gfni(shards[ea], shards[eb], ga, inv_diff,
                                                             alpha_, planar_altmap_, off + sub, slen);
                     }
-                });
+                }, /*num_dst=*/2u);
                 handled_fast = true;
             }
         }
@@ -3177,7 +3177,7 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
                     raid6_solve_two_data_inplace_gfni(shards[ea], shards[eb], pay->ga,
                                                       pay->inv_diff, off + sub, slen);
                 }
-            });
+            }, /*num_dst=*/2u);
             break;
         }
         case DirectDataExecKind::MergedMatrix: {
@@ -3228,7 +3228,7 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
                                         jb == 0u);
                     }
                 }
-            });
+            }, /*num_dst=*/2u);
             break;
         }
         case DirectParExecKind::Raid6QOnly: {
@@ -3638,7 +3638,7 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
                                                         pay->inv_diff, self->alpha_,
                                                         self->planar_altmap_, off + sub, slen);
                 }
-            });
+            }, /*num_dst=*/2u);
             break;
         }
         case DirectDataExecKind::MergedMatrix: {

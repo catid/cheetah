@@ -3597,10 +3597,52 @@ void test_wave1_c4c_mode1_verify_widened_16mib(CheetahCpuIsa isa, PinnedThreadPo
                                 true, CHEETAH_SUCCESS, 64u, pool, 0xC4C0u);
     CHECK(r4k.report.num_errors == corrs_20_4.size());
 
-    // Hidden 21st error exclusively at offset [3968, 4096) -> caught inside the single 16 MiB
+    // Directly verify seed 0x1CF1 over [3968, 4096) produces zero 1st GF(2^16) projection
+    // and nonzero 2nd projection (pure hidden sub-tile-2 discovery witness).
+    {
+        constexpr uint64_t kProjSalt = 0x5EED1234ULL;
+        auto sm64 = [](uint64_t x) noexcept -> uint64_t {
+            x += 0x9E3779B97F4A7C15ULL;
+            x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+            x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+            return x ^ (x >> 31u);
+        };
+        const auto& kt_sc = get_shard_ec_kernels(CHEETAH_ISA_SCALAR);
+        alignas(64) uint8_t err_blk[128]{};
+        xor_pattern_bytes(err_blk, 0u, 128u, 0x1CF1u);
+        alignas(64) uint8_t w_cols[2][128]{};
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            uint64_t st_lam = sm64(kProjSalt ^ (static_cast<uint64_t>(p) * 0xD1B54A32D192ED03ULL));
+            alignas(64) uint8_t lam_pkt[64]{};
+            for (size_t l = 0u; l < 32u; ++l) {
+                st_lam = sm64(st_lam);
+                const uint16_t v = static_cast<uint16_t>(st_lam & 0xFFFFu);
+                const uint16_t nz = (v != 0u) ? v : uint16_t{1u};
+                lam_pkt[l] = static_cast<uint8_t>(nz & 0xFFu);
+                lam_pkt[32u + l] = static_cast<uint8_t>((nz >> 8u) & 0xFFu);
+            }
+            const uint64_t p_salt = kProjSalt ^ (static_cast<uint64_t>(p) * 0x9E3779B97F4A7C15ULL);
+            for (size_t pi = 0u; pi < 2u; ++pi) {
+                const size_t abs_p = (3968u / 64u) + pi;
+                const uint64_t h = sm64(p_salt ^ (static_cast<uint64_t>(abs_p) * 0xBF58476D1CE4E5B9ULL));
+                const uint16_t raw_mu = static_cast<uint16_t>(h & 0xFFFFu);
+                const uint16_t mu = (raw_mu != 0u) ? raw_mu : uint16_t{1u};
+                kt_sc.scale_gf16(w_cols[p] + pi * 64u, lam_pkt, 64u, mu, kDefaultTowerAlpha, true,
+                                 false);
+            }
+        }
+        const uint8_t* w_ptrs[2] = {w_cols[0], w_cols[1]};
+        uint16_t acc[2] = {0u, 0u};
+        kt_sc.project_dot_gf16(err_blk, w_ptrs, 2u, 128u, kDefaultTowerAlpha, true, acc);
+        CHECK(acc[0] == 0u);
+        CHECK(acc[1] != 0u);
+    }
+
+    // Hidden 21st error exclusively at offset [3968, 4096) with seed 0x1CF1 (zero 1st projection,
+    // nonzero 2nd) -> invisible to initial Pass-1 locator, caught inside the single 16 MiB
     // widened Verify-Only pass, expands support, and recovers cleanly!
     std::vector<CorruptionSpec> corrs_late = corrs_20_4;
-    corrs_late.push_back({12287u, 3968u, 128u, 0xC4F0u});
+    corrs_late.push_back({12287u, 3968u, 128u, 0x1CF1u});
     auto rlate = run_correct_case(codec.get(), isa, 4096u, {}, corrs_late, CHEETAH_CORRECT_ALL,
                                   true, CHEETAH_SUCCESS, 64u, pool, 0xC4C2u);
     CHECK(rlate.report.num_errors == corrs_late.size());
@@ -3610,13 +3652,15 @@ void test_wave1_c4c_mode1_verify_widened_16mib(CheetahCpuIsa isa, PinnedThreadPo
                                 true, CHEETAH_SUCCESS, 64u, pool, 0xC4C9u);
     CHECK(r2k.report.num_errors == corrs_20_4.size());
 
-    // Uncorrectable case at S = 4096 (s = 4094 erasures + 2 errors -> 2*2 + 4094 = 4098 > 4096):
+    // Uncorrectable Path-B case at S = 4096 (17 data erasures + R-19 parity erasures -> s = R-2,
+    // m_D >= 17 entering Path B + 1 visible error + 1 hidden 0x1CF1 sub-tile-2 error -> 2*2 + s > R):
     // must fail closed with 0-byte mutation across all 16,384 shards!
     std::vector<uint32_t> erasures;
-    erasures.reserve(4094u);
-    for (uint32_t i = 0u; i < 4094u; ++i) erasures.push_back(K + i);
+    erasures.reserve(R - 2u);
+    for (uint32_t i = 0u; i < 17u; ++i) erasures.push_back(i);
+    for (uint32_t i = 0u; i < R - 19u; ++i) erasures.push_back(K + i);
     (void)run_correct_case(codec.get(), isa, 4096u, erasures,
-                           {{5u, 0u, 0u, 0xC4CAu}, {100u, 0u, 0u, 0xC4CBu}},
+                           {{100u, 0u, 0u, 0xC4CAu}, {500u, 3968u, 128u, 0x1CF1u}},
                            CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 16u, pool, 0xC4CCu);
 
     // [A-R1-P0-1] Low-Rate Mode-1 Path-C regression (`K = 4096, R = 12288, S = 4096 B, m_D = 20`):
@@ -3640,20 +3684,23 @@ void test_wave1_c4c_mode1_verify_widened_16mib(CheetahCpuIsa isa, PinnedThreadPo
                                         0xC4D1u);
         CHECK(r_lr_ok.report.num_errors == lr_corrs.size());
 
-        // Hidden 21st error exclusively at offset [3968, 4096) in sub-tile 2 of Path C!
+        // Pure hidden 21st error at [3968, 4096) with seed 0x1CF1 (zero 1st projection, nonzero 2nd)
+        // in sub-tile 2 of Path C!
         std::vector<CorruptionSpec> lr_late = lr_corrs;
-        lr_late.push_back({4095u, 3968u, 128u, 0xC4F1u});
+        lr_late.push_back({4095u, 3968u, 128u, 0x1CF1u});
         auto r_lr_late = run_correct_case(lr_codec.get(), isa, 4096u, {}, lr_late,
                                           CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 64u, pool,
                                           0xC4D2u);
         CHECK(r_lr_late.report.num_errors == lr_late.size());
 
-        // Low-Rate uncorrectable (s = 12286 parity erasures + 2 errors -> 2*2 + 12286 > 12288)
+        // Low-Rate Path-C uncorrectable atomicity (17 data erasures + lr_R-19 parity erasures ->
+        // s = lr_R-2, m_D >= 17 entering Path C + 1 visible + 1 hidden 0x1CF1 error -> 2*2 + s > lr_R)
         std::vector<uint32_t> lr_er;
-        lr_er.reserve(12286u);
-        for (uint32_t i = 0u; i < 12286u; ++i) lr_er.push_back(lr_K + i);
+        lr_er.reserve(lr_R - 2u);
+        for (uint32_t i = 0u; i < 17u; ++i) lr_er.push_back(i);
+        for (uint32_t i = 0u; i < lr_R - 19u; ++i) lr_er.push_back(lr_K + i);
         (void)run_correct_case(lr_codec.get(), isa, 4096u, lr_er,
-                               {{3u, 0u, 0u, 0xC4F8u}, {500u, 0u, 0u, 0xC4F9u}},
+                               {{100u, 0u, 0u, 0xC4F8u}, {500u, 3968u, 128u, 0x1CF1u}},
                                CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 16u, pool,
                                0xC4D3u);
     }

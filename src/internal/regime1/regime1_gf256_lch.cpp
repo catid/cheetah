@@ -6535,6 +6535,15 @@ std::unique_ptr<IErasureCodec> make_regime1_codec_avx512_with_spill(
     }
     return codec;
 }
+
+bool query_regime1_avx512_aligned_spillover_u(const IErasureCodec* codec,
+                                              uint32_t& out_u) noexcept {
+    if (const auto* r1 = dynamic_cast<const avx512_backend::Regime1GF256LCH*>(codec)) {
+        out_u = r1->aligned_spillover_u();
+        return true;
+    }
+    return false;
+}
 #else
 std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config) {
     return std::make_unique<Regime1GF256LCH>(config);
@@ -6551,6 +6560,14 @@ std::unique_ptr<IErasureCodec> make_regime1_codec_with_spill(
         if (!codec->set_aligned_spillover_u(aligned_u_override)) return nullptr;
     }
     return codec;
+}
+
+bool query_regime1_aligned_spillover_u(const IErasureCodec* codec, uint32_t& out_u) noexcept {
+    if (const auto* r1 = dynamic_cast<const Regime1GF256LCH*>(codec)) {
+        out_u = r1->aligned_spillover_u();
+        return true;
+    }
+    return false;
 }
 #endif
 

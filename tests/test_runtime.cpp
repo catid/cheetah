@@ -32,6 +32,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #if defined(__linux__)
@@ -2372,9 +2373,16 @@ void test_wave1_c2b_aligned_spillover_witnesses() {
     };
     const size_t expected_spill_codecs =
         (has_avx2_gfni ? size_t{1u} : size_t{0u}) + (has_avx512_gfni ? size_t{1u} : size_t{0u});
+    auto query_aligned_u = [](const IErasureCodec* codec, uint32_t& out_u) noexcept -> bool {
+        if (query_regime1_aligned_spillover_u(codec, out_u)) return true;
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (query_regime1_avx512_aligned_spillover_u(codec, out_u)) return true;
+#endif
+        return false;
+    };
 
-    size_t distinct_admissible_tuples = 0u;
-    size_t distinct_minimal_shapes = 0u;
+    std::set<std::pair<uint32_t, uint32_t>> verified_minimal_shapes;
+    std::set<std::tuple<uint32_t, uint32_t, uint32_t>> verified_admissible_tuples;
     for (uint32_t T : {4u, 8u, 16u, 32u, 64u, 128u}) {
         for (uint32_t M = (T >> 1) + 1u; M < T; ++M) {
             std::vector<uint32_t> adm_us;
@@ -2388,8 +2396,6 @@ void test_wave1_c2b_aligned_spillover_witnesses() {
                 }
             }
             if (adm_us.empty()) continue;
-            ++distinct_minimal_shapes;
-            distinct_admissible_tuples += adm_us.size();
 
             const uint32_t d = T - M;
             const uint32_t bulk_k = 256u - T;
@@ -2427,31 +2433,54 @@ void test_wave1_c2b_aligned_spillover_witnesses() {
                 for (size_t ui = 0u; ui < adm_us.size(); ++ui) {
                     // For si == 1, test minimal-u (default); for si == 0, test EVERY admissible u (all 71 tuples!).
                     if (si == 1 && ui > 0u) break;
-                    const uint32_t u_ov = (ui == 0u) ? 0u : adm_us[ui];
+                    const uint32_t u_exp = adm_us[ui];
+                    const uint32_t k_exp = M - (T - u_exp);
+                    const uint32_t u_ov = (ui == 0u) ? 0u : u_exp;
                     auto simd_cs = build_r1_spill_codecs(sc, /*force_cauchy=*/false, u_ov);
                     CHECK(simd_cs.size() == expected_spill_codecs);
+                    bool tuple_verified = (simd_cs.size() == expected_spill_codecs && expected_spill_codecs > 0u);
                     for (auto& c : simd_cs) {
+                        uint32_t got_u = 0xFFFFFFFFu;
+                        const bool identified = query_aligned_u(c.get(), got_u);
+                        CHECK(identified);
+                        CHECK(got_u == u_exp);
+                        if (!identified || got_u != u_exp) tuple_verified = false;
                         CodecWorkspace ws = make_workspace(*c, S, false, false);
                         std::memset(pg_buf.ptr, 0xCC, static_cast<size_t>(M) * S);
-                        CHECK(c->encode(dp.data(), pg.data(), S, ws, &pool4) == CodecStatus::Ok);
-                        CHECK_KEEP_GOING(std::memcmp(pg_buf.ptr, pr_buf.ptr, static_cast<size_t>(M) * S) == 0);
+                        const bool enc_ok =
+                            (c->encode(dp.data(), pg.data(), S, ws, &pool4) == CodecStatus::Ok);
+                        CHECK(enc_ok);
+                        const bool eq_ok =
+                            (std::memcmp(pg_buf.ptr, pr_buf.ptr, static_cast<size_t>(M) * S) == 0);
+                        CHECK_KEEP_GOING(eq_ok);
                         bool match = false;
-                        CHECK(c->verify_fused(vdp.data(), vpr.data(), S, ws, match, &pool4) ==
-                                  CodecStatus::Ok &&
-                              match);
+                        const bool ver_clean_ok =
+                            (c->verify_fused(vdp.data(), vpr.data(), S, ws, match, &pool4) ==
+                                 CodecStatus::Ok &&
+                             match);
+                        CHECK(ver_clean_ok);
                         // 1-bit flip in last parity row (exercises [h..M) spillover check!)
                         pg_buf.ptr[static_cast<size_t>(M - 1u) * S + 7u] ^= 0x04u;
-                        CHECK(c->verify_fused(vdp.data(), vpg.data(), S, ws, match, &pool4) ==
-                                  CodecStatus::Ok &&
-                              !match);
+                        const bool ver_flip_ok =
+                            (c->verify_fused(vdp.data(), vpg.data(), S, ws, match, &pool4) ==
+                                 CodecStatus::Ok &&
+                             !match);
+                        CHECK(ver_flip_ok);
                         pg_buf.ptr[static_cast<size_t>(M - 1u) * S + 7u] ^= 0x04u;
+                        if (!enc_ok || !eq_ok || !ver_clean_ok || !ver_flip_ok) {
+                            tuple_verified = false;
+                        }
+                    }
+                    if (tuple_verified) {
+                        if (ui == 0u) verified_minimal_shapes.insert({T, M});
+                        verified_admissible_tuples.insert({T, u_exp, k_exp});
                     }
                 }
             }
         }
     }
-    CHECK(distinct_minimal_shapes == 56u);
-    CHECK(distinct_admissible_tuples == 71u);
+    CHECK(verified_minimal_shapes.size() == 56u);
+    CHECK(verified_admissible_tuples.size() == 71u);
 
     // (D) [A-R1-P1-2] Explicit spill-free 8x1 Cauchy delta-MAC verification on general M and
     //     A/B forced-Cauchy override on 200+50 / 200+48 (full 8-row batches + 0..7 remainders).
@@ -2489,6 +2518,10 @@ void test_wave1_c2b_aligned_spillover_witnesses() {
             CodecWorkspace ws_ref = make_workspace(*ref_c, S, false, false);
             CHECK(ref_c->encode(dp.data(), pr.data(), S, ws_ref, nullptr) == CodecStatus::Ok);
             for (auto& c : c8_codecs) {
+                uint32_t got_u = 0xFFFFFFFFu;
+                const bool identified = query_aligned_u(c.get(), got_u);
+                CHECK(identified);
+                CHECK(got_u == 0u);
                 CodecWorkspace ws = make_workspace(*c, S, false, false);
                 for (PinnedThreadPool* cur_p : {static_cast<PinnedThreadPool*>(nullptr), &pool4}) {
                     std::memset(pg_buf.ptr, 0xCC, static_cast<size_t>(M) * S);

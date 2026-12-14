@@ -13,12 +13,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -53,18 +56,39 @@ struct Config {
     uint32_t iters_per_rep = 8u;
     uint32_t sleep_us = 0u;
     uint32_t chunks = 2u;
+    uint32_t rotations = 1u;
     bool verify = false;
     bool csv = false;
     bool pool_trace = false;
+    std::string pattern = "spread";
     std::string spill_mode = "default";
 };
 
 bool parse_u64(const char* s, uint64_t& out) {
-    if (!s || *s == '\0') return false;
+    if (!s || !std::isdigit(static_cast<unsigned char>(s[0]))) return false;
+    errno = 0;
     char* end = nullptr;
-    unsigned long long v = std::strtoull(s, &end, 10);
-    if (!end || *end != '\0') return false;
+    const unsigned long long v = std::strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return false;
     out = static_cast<uint64_t>(v);
+    return true;
+}
+
+bool parse_u32(const char* s, uint32_t& out) {
+    uint64_t v = 0u;
+    if (!parse_u64(s, v) || v > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool parse_size(const char* s, size_t& out) {
+    uint64_t v = 0u;
+    if (!parse_u64(s, v) || v > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return false;
+    }
+    out = static_cast<size_t>(v);
     return true;
 }
 
@@ -144,10 +168,12 @@ void print_usage() {
         "  --iters-per-rep <N>   Calls per timed sample (default 8)\n"
         "  --sleep-us <US>       Sleep before each rep (e.g. 2500 for sleeping workers)\n"
         "  --chunks <N>          Chunk count for pool_subset/pool_all/pool_hybrid (default 2)\n"
+        "  --rotations <N>       Rotating stripe ring slots (default 1=warm; >1=cold DRAM)\n"
+        "  --pattern <P>         Erasure mask pattern: spread|shuffled|random (default spread)\n"
         "  --verify              Verify byte-exact output before timing\n"
         "  --csv                 Emit single-line CSV summary\n"
         "  --pool-trace          Print per-rank wake/start/done/join timestamps (requires POOL_DIAG)\n"
-        "  --spill-mode <M>      default|aligned|cauchy8x1 (Regime1 C-2b spillover A/B selector)\n");
+        "  --spill-mode <M>      default|aligned|cauchy8x1 (Regime1 C-2b encode|verify GFNI A/B)\n");
 }
 
 int run_pool_bench(const Config& cfg) {
@@ -293,11 +319,39 @@ int run_pool_bench(const Config& cfg) {
 
 int run_prepared_decode_bench(const Config& cfg) {
     using namespace cheetah_core;
+    if (cfg.pool_trace) {
+        std::fprintf(stderr, "ERROR: --pool-trace is not supported with --operation prepared_decode\n");
+        return 2;
+    }
     const uint32_t K = cfg.K;
     const uint32_t R = cfg.R;
-    const uint32_t N = K + R;
     const size_t S = cfg.shard_bytes;
+    if (K == 0u || R == 0u || S == 0u || (S & 63u) != 0u ||
+        K > (std::numeric_limits<uint32_t>::max() - R) ||
+        cfg.threads > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        std::fprintf(
+            stderr,
+            "ERROR: prepared_decode requires K>0, R>0, K+R<=UINT32_MAX, S>0, S%%64==0, "
+            "threads<=INT_MAX (got K=%u R=%u S=%zu T=%u)\n",
+            K, R, S, cfg.threads);
+        return 2;
+    }
+    const uint32_t N = K + R;
     const uint32_t E = std::min<uint32_t>(cfg.erasures, std::min<uint32_t>(K, R));
+    if (E == 0u) {
+        std::fprintf(stderr, "ERROR: prepared_decode requires --erasures >= 1\n");
+        return 2;
+    }
+    size_t total_stripe_bytes = 0u;
+    size_t rec_slab_bytes = 0u;
+    if (!cheetah_core::checked_mul_sz(static_cast<size_t>(N), S, total_stripe_bytes) ||
+        !cheetah_core::checked_mul_sz(static_cast<size_t>(E), S, rec_slab_bytes)) {
+        std::fprintf(stderr, "ERROR: prepared_decode slab size overflow (N=%u, E=%u, S=%zu)\n",
+                     N, E, S);
+        return 2;
+    }
+    (void)total_stripe_bytes;
+    (void)rec_slab_bytes;
 
     CheetahCpuIsa isa = cfg.isa;
     if (isa == CHEETAH_ISA_AUTO) {
@@ -312,8 +366,16 @@ int run_prepared_decode_bench(const Config& cfg) {
     // compile-time kernel presence and runtime host CPU support before executing any SIMD kernel.
     CheetahCpuIsa port_isa = isa;
     if (port_isa == CHEETAH_ISA_AVX512_GFNI || port_isa == CHEETAH_ISA_AVX2_GFNI) {
-        port_isa = cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2) ? CHEETAH_ISA_AVX2
-                                                                        : CHEETAH_ISA_SCALAR;
+#if defined(CHEETAH_HAS_AVX512_PORTABLE)
+        if (port_isa == CHEETAH_ISA_AVX512_GFNI &&
+            cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512)) {
+            port_isa = CHEETAH_ISA_AVX512;
+        } else
+#endif
+        {
+            port_isa = cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2) ? CHEETAH_ISA_AVX2
+                                                                            : CHEETAH_ISA_SCALAR;
+        }
     }
     if (!cheetah_internal::isa_is_available(port_isa) ||
         !portable::get_portable_kernels_for_isa(port_isa)) {
@@ -338,11 +400,18 @@ int run_prepared_decode_bench(const Config& cfg) {
     sc.use_planar_layout = true;
 
     std::unique_ptr<IErasureCodec> codec = portable::make_portable_codec(sc, port_isa);
+    if (!codec) {
+        std::fprintf(stderr, "ERROR: portable codec unavailable for K=%u R=%u isa=%s\n",
+                     K, R, cheetah_isa_name(port_isa));
+        return 1;
+    }
     std::unique_ptr<PinnedThreadPool> pool;
     if (cfg.threads > 1u) {
         const HardwareTopology topo = discover_topology();
+        const int pool_threads = static_cast<int>(
+            std::min<uint32_t>(cfg.threads, static_cast<uint32_t>(std::numeric_limits<int>::max())));
         pool = std::make_unique<PinnedThreadPool>(
-            static_cast<int>(cfg.threads), PinningPolicy::PhysicalPackedByCcd, &topo, false);
+            pool_threads, PinningPolicy::PhysicalPackedByCcd, &topo, false);
     }
 
     const size_t ws_bytes = codec->workspace_bytes(S);
@@ -382,12 +451,15 @@ int run_prepared_decode_bench(const Config& cfg) {
     }
 
     SharedDecodePlan shared_plan;
+    const auto tp0 = Clock::now();
     if (codec->prepare_shared_decode_plan(mask.data(), DecodeMode::RecoverDataOnly, shared_plan) !=
             CodecStatus::Ok ||
         !shared_plan) {
         std::fprintf(stderr, "ERROR: prepare_shared_decode_plan failed\n");
         return 1;
     }
+    const auto tp1 = Clock::now();
+    const double prepare_us = std::chrono::duration<double, std::micro>(tp1 - tp0).count();
     const size_t req_ws = codec->prepared_repair_workspace_bytes(*shared_plan, S);
     if (req_ws > ws.capacity_bytes()) {
         ws.storage = allocate_aligned_buffer(req_ws, /*use_hugepage=*/false, /*populate=*/true);
@@ -432,7 +504,9 @@ int run_prepared_decode_bench(const Config& cfg) {
     }
 
     std::sort(us_samples.begin(), us_samples.end());
+    const double p10 = percentile_sorted(us_samples, 0.10);
     const double p50 = percentile_sorted(us_samples, 0.50);
+    const double p90 = percentile_sorted(us_samples, 0.90);
     const double p95 = percentile_sorted(us_samples, 0.95);
     const double p99 = percentile_sorted(us_samples, 0.99);
     const double goodput_gbs = (static_cast<double>(K) * static_cast<double>(S)) / (p50 * 1e3);
@@ -444,41 +518,133 @@ int run_prepared_decode_bench(const Config& cfg) {
     } else {
         std::printf(
             "bench_ab op=prepared_decode codec=%s isa=%s K=%u R=%u E=%u S=%zu T=%u ws=%zu B "
-            "| median=%.4f GB/s  p50=%.3f us  p95=%.3f us  p99=%.3f us\n",
+            "prepare_us=%.3f | median=%.4f GB/s  p10=%.3f us  p50=%.3f us  p90=%.3f us  "
+            "p95=%.3f us  p99=%.3f us\n",
             codec->name(), cheetah_isa_name(port_isa), K, R, E, S, cfg.threads, req_ws,
-            goodput_gbs, p50, p95, p99);
+            prepare_us, goodput_gbs, p10, p50, p90, p95, p99);
     }
     return 0;
 }
 
 int run_r1_spill_ab_bench(const Config& cfg) {
     using namespace cheetah_core;
+    if (cfg.pool_trace) {
+        std::fprintf(stderr, "ERROR: --pool-trace is not supported with --spill-mode '%s'\n",
+                     cfg.spill_mode.c_str());
+        return 2;
+    }
 #if !(defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
     (void)cfg;
     std::fprintf(stderr, "ERROR: --spill-mode requires x86-64 GFNI Regime1 backend\n");
     return 1;
 #else
+    if (cfg.op != "encode" && cfg.op != "verify") {
+        std::fprintf(stderr,
+                     "ERROR: --spill-mode '%s' only supports --operation encode|verify (got '%s')\n",
+                     cfg.spill_mode.c_str(), cfg.op.c_str());
+        return 2;
+    }
+    if (cfg.engine != CHEETAH_ENGINE_AUTO && cfg.engine != CHEETAH_ENGINE_GF256_LCH) {
+        std::fprintf(stderr, "ERROR: --spill-mode requires --engine auto|gf256_lch\n");
+        return 2;
+    }
     const uint32_t K = cfg.K;
     const uint32_t R = cfg.R;
-    const uint32_t N = K + R;
     const size_t S = cfg.shard_bytes;
-    if (N > 256u || R == 0u || (S & 63u) != 0u) {
-        std::fprintf(stderr, "ERROR: --spill-mode requires N<=256, R>0, S%%64==0\n");
-        return 1;
+    if (K == 0u || R == 0u || K > 256u || R > 256u || (K + R) > 256u || S == 0u ||
+        (S & 63u) != 0u ||
+        cfg.threads > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        std::fprintf(
+            stderr,
+            "ERROR: --spill-mode requires K>0, R>0, K+R<=256, S>0, S%%64==0, threads<=INT_MAX\n");
+        return 2;
     }
-    CheetahCpuIsa isa = cfg.isa;
-    if (isa == CHEETAH_ISA_AUTO) isa = cheetah_detected_isa();
-    const bool use_512 =
+    const uint32_t N = K + R;
+    size_t total_stripe_bytes = 0u;
+    if (!cheetah_core::checked_mul_sz(static_cast<size_t>(N), S, total_stripe_bytes)) {
+        std::fprintf(stderr, "ERROR: --spill-mode slab size overflow (N=%u, S=%zu)\n", N, S);
+        return 2;
+    }
+
+    // Validate Regime1 HighRate spillover eligibility before constructing the codec.
+    auto next_pow2_u32 = [](uint32_t v) noexcept -> uint32_t {
+        uint32_t p = 1u;
+        while (p < v) p <<= 1u;
+        return p;
+    };
+    auto find_aligned_u = [](uint32_t T, uint32_t M) noexcept -> uint32_t {
+        if (T < 4u || M >= T) return 0u;
+        for (uint32_t u = 2u; u <= (T >> 1); u <<= 1u) {
+            const uint32_t h = T - u;
+            if (M < h) continue;
+            const uint32_t k = M - h;
+            if (k == 0u || (k < u && (k & (k - 1u)) == 0u)) return u;
+        }
+        return 0u;
+    };
+    if (R > K || R > 128u) {
+        std::fprintf(stderr,
+                     "ERROR: --spill-mode requires HighRate Regime1 (R <= K, R <= 128), got %u+%u\n",
+                     K, R);
+        return 2;
+    }
+    const uint32_t T = next_pow2_u32(R);
+    const uint32_t n_par = std::min<uint32_t>(256u, next_pow2_u32(T + K));
+    const uint32_t bulk_k = std::min<uint32_t>(K, n_par - T);
+    const uint32_t spill = K - bulk_k;
+    const uint32_t spill_d = T - R;
+    if (spill == 0u || spill_d == 0u) {
+        std::fprintf(stderr, "ERROR: shape %u+%u has no HighRate Regime1 spillover (T=%u)\n",
+                     K, R, T);
+        return 2;
+    }
+    const uint32_t aligned_u = find_aligned_u(T, R);
+    if (cfg.spill_mode == "aligned" && aligned_u < 2u) {
+        std::fprintf(stderr,
+                     "ERROR: shape %u+%u is ineligible for --spill-mode aligned "
+                     "(T=%u, M=%u has no admissible aligned block u)\n",
+                     K, R, T, R);
+        return 2;
+    }
+    if (cfg.spill_mode == "cauchy8x1" &&
+        (spill_d > 32u || static_cast<uint64_t>(R) * static_cast<uint64_t>(spill_d) > 131072ull)) {
+        std::fprintf(stderr,
+                     "ERROR: shape %u+%u is ineligible for --spill-mode cauchy8x1 "
+                     "(d=%u exceeds Cauchy threshold 32; uses MiniLCH)\n",
+                     K, R, spill_d);
+        return 2;
+    }
+
+    bool use_512 = false;
+    bool use_avx2 = false;
+    if (cfg.isa == CHEETAH_ISA_AUTO) {
 # if defined(CHEETAH_HAS_AVX512_GFNI)
-        (isa == CHEETAH_ISA_AVX512_GFNI) && cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI);
-# else
-        false;
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) use_512 = true;
 # endif
-    const bool use_avx2 =
-        !use_512 && cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI);
-    if (!use_512 && !use_avx2) {
-        std::fprintf(stderr, "ERROR: --spill-mode requires AVX2_GFNI or AVX512_GFNI\n");
-        return 1;
+        if (!use_512 && cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) use_avx2 = true;
+        if (!use_512 && !use_avx2) {
+            std::fprintf(stderr, "ERROR: --spill-mode requires AVX2_GFNI or AVX512_GFNI\n");
+            return 1;
+        }
+    } else if (cfg.isa == CHEETAH_ISA_AVX512_GFNI) {
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) use_512 = true;
+# endif
+        if (!use_512) {
+            std::fprintf(stderr, "ERROR: --isa avx512_gfni is unavailable on this host/build\n");
+            return 1;
+        }
+    } else if (cfg.isa == CHEETAH_ISA_AVX2_GFNI) {
+        if (!cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+            std::fprintf(stderr, "ERROR: --isa avx2_gfni is unavailable on this host/build\n");
+            return 1;
+        }
+        use_avx2 = true;
+    } else {
+        std::fprintf(stderr,
+                     "ERROR: --spill-mode requires GFNI --isa (auto|avx2_gfni|avx512_gfni), got %s\n",
+                     cheetah_isa_name(cfg.isa));
+        return 2;
     }
     const bool force_cauchy = (cfg.spill_mode == "cauchy8x1");
     const uint32_t nt = std::max<uint32_t>(1u, cfg.threads);
@@ -504,10 +670,12 @@ int run_r1_spill_ab_bench(const Config& cfg) {
     if (nt > 1u) {
         const HardwareTopology topo = discover_topology();
         const PinningPolicy pol =
-            (static_cast<size_t>(N) * S <= (size_t{2u} * 1024u * 1024u))
+            (total_stripe_bytes <= (size_t{2u} * 1024u * 1024u))
                 ? PinningPolicy::PhysicalPackedByCcd
                 : PinningPolicy::PhysicalSpreadAcrossCcds;
-        pool = std::make_unique<PinnedThreadPool>(static_cast<int>(nt), pol, &topo, false);
+        const int pool_threads = static_cast<int>(
+            std::min<uint32_t>(nt, static_cast<uint32_t>(std::numeric_limits<int>::max())));
+        pool = std::make_unique<PinnedThreadPool>(pool_threads, pol, &topo, false);
     }
 
     const size_t enc_wsb = codec->workspace_bytes(S);
@@ -538,21 +706,22 @@ int run_r1_spill_ab_bench(const Config& cfg) {
         return 1;
     }
     if (cfg.verify) {
-        auto alt = build_r1(!force_cauchy);
-        CodecWorkspace alt_ws = make_workspace(*alt, S, false, true);
-        std::vector<AlignedBuffer> alt_par(R);
-        std::vector<uint8_t*> alt_ptrs(R);
+        auto ref_scalar = portable::make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+        CodecWorkspace ref_ws = make_workspace(*ref_scalar, S, false, true);
+        std::vector<AlignedBuffer> ref_par(R);
+        std::vector<uint8_t*> ref_ptrs(R);
         for (uint32_t r = 0u; r < R; ++r) {
-            alt_par[r] = allocate_aligned_buffer(S, false, true);
-            alt_ptrs[r] = alt_par[r].ptr;
+            ref_par[r] = allocate_aligned_buffer(S, false, true);
+            ref_ptrs[r] = ref_par[r].ptr;
         }
-        if (alt->encode(d_ptrs.data(), alt_ptrs.data(), S, alt_ws, pool.get()) != CodecStatus::Ok) {
-            std::fprintf(stderr, "ERROR: r1 spill verify alt encode failed\n");
+        if (ref_scalar->encode(d_ptrs.data(), ref_ptrs.data(), S, ref_ws, nullptr) !=
+            CodecStatus::Ok) {
+            std::fprintf(stderr, "ERROR: r1 spill scalar reference encode failed\n");
             return 1;
         }
         for (uint32_t r = 0u; r < R; ++r) {
-            if (std::memcmp(par_bufs[r].ptr, alt_par[r].ptr, S) != 0) {
-                std::fprintf(stderr, "ERROR: r1 spill mode mismatch on parity %u\n", r);
+            if (std::memcmp(par_bufs[r].ptr, ref_par[r].ptr, S) != 0) {
+                std::fprintf(stderr, "ERROR: r1 spill mode mismatch vs scalar on parity %u\n", r);
                 return 1;
             }
         }
@@ -594,12 +763,14 @@ int run_r1_spill_ab_bench(const Config& cfg) {
     }
 
     std::sort(us_samples.begin(), us_samples.end());
+    const double p10 = percentile_sorted(us_samples, 0.10);
     const double p50 = percentile_sorted(us_samples, 0.50);
+    const double p90 = percentile_sorted(us_samples, 0.90);
     const double p95 = percentile_sorted(us_samples, 0.95);
     const double p99 = percentile_sorted(us_samples, 0.99);
     const double goodput_gbs = (static_cast<double>(K) * static_cast<double>(S)) / (p50 * 1e3);
     const size_t op_ws = (cfg.op == "verify") ? ver_wsb : enc_wsb;
-    const char* isa_str = use_512 ? "AVX512_GFNI" : "AVX2_GFNI";
+    const char* isa_str = use_512 ? "AVX512_GFNI" : (use_avx2 ? "AVX2_GFNI" : "UNKNOWN");
     if (cfg.csv) {
         std::printf("%s,GF256_LCH_%s,%s,%u,%u,0,%zu,%u,%zu,%.4f,%.3f,%.3f,%.3f\n",
                     cfg.op.c_str(), cfg.spill_mode.c_str(), isa_str, K, R, S, nt, op_ws,
@@ -607,9 +778,9 @@ int run_r1_spill_ab_bench(const Config& cfg) {
     } else {
         std::printf(
             "bench_ab op=%s engine=GF256_LCH (spill=%s) isa=%s K=%u R=%u S=%zu T=%u ws=%zu B "
-            "| median=%.4f GB/s  p50=%.3f us  p95=%.3f us  p99=%.3f us\n",
+            "| median=%.4f GB/s  p10=%.3f us  p50=%.3f us  p90=%.3f us  p95=%.3f us  p99=%.3f us\n",
             cfg.op.c_str(), cfg.spill_mode.c_str(), isa_str, K, R, S, nt, op_ws,
-            goodput_gbs, p50, p95, p99);
+            goodput_gbs, p10, p50, p90, p95, p99);
     }
     return 0;
 #endif
@@ -628,25 +799,23 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        uint64_t tmp = 0u;
+        uint32_t tmp32 = 0u;
         if (arg == "-h" || arg == "--help") {
             print_usage();
             return 0;
         } else if (arg == "--k") {
-            if (!parse_u64(need_val("--k"), tmp)) return 2;
-            cfg.K = static_cast<uint32_t>(tmp);
+            if (!parse_u32(need_val("--k"), cfg.K)) return 2;
         } else if (arg == "--r") {
-            if (!parse_u64(need_val("--r"), tmp)) return 2;
-            cfg.R = static_cast<uint32_t>(tmp);
+            if (!parse_u32(need_val("--r"), cfg.R)) return 2;
         } else if (arg == "--erasures") {
-            if (!parse_u64(need_val("--erasures"), tmp)) return 2;
-            cfg.erasures = static_cast<uint32_t>(tmp);
+            if (!parse_u32(need_val("--erasures"), cfg.erasures)) return 2;
         } else if (arg == "--bytes") {
-            if (!parse_u64(need_val("--bytes"), tmp)) return 2;
-            cfg.shard_bytes = static_cast<size_t>(tmp);
+            if (!parse_size(need_val("--bytes"), cfg.shard_bytes)) return 2;
         } else if (arg == "--threads") {
-            if (!parse_u64(need_val("--threads"), tmp)) return 2;
-            cfg.threads = static_cast<uint32_t>(tmp);
+            if (!parse_u32(need_val("--threads"), cfg.threads) ||
+                cfg.threads > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+                return 2;
+            }
         } else if (arg == "--isa") {
             if (!parse_isa(need_val("--isa"), cfg.isa)) {
                 std::fprintf(stderr, "ERROR: unknown --isa\n");
@@ -662,20 +831,27 @@ int main(int argc, char** argv) {
         } else if (arg == "--seed") {
             if (!parse_u64(need_val("--seed"), cfg.seed)) return 2;
         } else if (arg == "--repetitions" || arg == "--reps") {
-            if (!parse_u64(need_val("--repetitions"), tmp) || tmp == 0u) return 2;
-            cfg.repetitions = static_cast<uint32_t>(tmp);
+            if (!parse_u32(need_val("--repetitions"), tmp32) || tmp32 == 0u) return 2;
+            cfg.repetitions = tmp32;
         } else if (arg == "--warmup") {
-            if (!parse_u64(need_val("--warmup"), tmp)) return 2;
-            cfg.warmup = static_cast<uint32_t>(tmp);
+            if (!parse_u32(need_val("--warmup"), cfg.warmup)) return 2;
         } else if (arg == "--iters-per-rep") {
-            if (!parse_u64(need_val("--iters-per-rep"), tmp) || tmp == 0u) return 2;
-            cfg.iters_per_rep = static_cast<uint32_t>(tmp);
+            if (!parse_u32(need_val("--iters-per-rep"), tmp32) || tmp32 == 0u) return 2;
+            cfg.iters_per_rep = tmp32;
         } else if (arg == "--sleep-us") {
-            if (!parse_u64(need_val("--sleep-us"), tmp)) return 2;
-            cfg.sleep_us = static_cast<uint32_t>(tmp);
+            if (!parse_u32(need_val("--sleep-us"), cfg.sleep_us)) return 2;
         } else if (arg == "--chunks") {
-            if (!parse_u64(need_val("--chunks"), tmp) || tmp == 0u) return 2;
-            cfg.chunks = static_cast<uint32_t>(tmp);
+            if (!parse_u32(need_val("--chunks"), tmp32) || tmp32 == 0u) return 2;
+            cfg.chunks = tmp32;
+        } else if (arg == "--rotations") {
+            if (!parse_u32(need_val("--rotations"), tmp32) || tmp32 == 0u) return 2;
+            cfg.rotations = tmp32;
+        } else if (arg == "--pattern") {
+            cfg.pattern = to_lower(need_val("--pattern"));
+            if (cfg.pattern != "spread" && cfg.pattern != "shuffled" && cfg.pattern != "random") {
+                std::fprintf(stderr, "ERROR: unknown --pattern '%s'\n", cfg.pattern.c_str());
+                return 2;
+            }
         } else if (arg == "--verify") {
             cfg.verify = true;
         } else if (arg == "--csv") {
@@ -700,6 +876,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+#if !defined(CHEETAH_ENABLE_POOL_DIAG)
+    if (cfg.pool_trace) {
+        std::fprintf(stderr,
+                     "ERROR: --pool-trace requires a build with -DCHEETAH_ENABLE_POOL_DIAG=ON\n");
+        return 2;
+    }
+#endif
+
+    if (cfg.spill_mode != "default") {
+        return run_r1_spill_ab_bench(cfg);
+    }
     if (cfg.op == "pool_subset" || cfg.op == "pool_all" ||
         cfg.op == "pool_ccd0" || cfg.op == "pool_hybrid") {
         return run_pool_bench(cfg);
@@ -707,8 +894,10 @@ int main(int argc, char** argv) {
     if (cfg.op == "prepared_decode") {
         return run_prepared_decode_bench(cfg);
     }
-    if (cfg.spill_mode != "default") {
-        return run_r1_spill_ab_bench(cfg);
+    if (cfg.op != "encode" && cfg.op != "decode" && cfg.op != "decode_all" &&
+        cfg.op != "verify" && cfg.op != "correct") {
+        std::fprintf(stderr, "ERROR: unknown --operation '%s'\n", cfg.op.c_str());
+        return 2;
     }
 
     CheetahOptions opts = cheetah_options_default();
@@ -717,7 +906,10 @@ int main(int argc, char** argv) {
     opts.num_threads = cfg.threads;
 
     CheetahPlan* plan = nullptr;
+    const auto tpc0 = Clock::now();
     const CheetahResult crc = cheetah_plan_create(cfg.K, cfg.R, cfg.shard_bytes, &opts, &plan);
+    const auto tpc1 = Clock::now();
+    const double plan_create_us = std::chrono::duration<double, std::micro>(tpc1 - tpc0).count();
     if (crc != CHEETAH_SUCCESS) {
         std::fprintf(stderr, "ERROR: cheetah_plan_create failed: %s\n", cheetah_result_string(crc));
         return 1;
@@ -726,6 +918,8 @@ int main(int argc, char** argv) {
     const uint32_t K = cfg.K;
     const uint32_t R = cfg.R;
     const size_t S = cfg.shard_bytes;
+    const size_t rot = static_cast<size_t>(cfg.rotations);
+    const bool need_decode_out = (cfg.op == "decode" || cfg.op == "decode_all" || cfg.op == "correct");
     const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
     const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
     const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
@@ -733,21 +927,27 @@ int main(int argc, char** argv) {
 
     size_t data_slab_bytes = 0u;
     size_t par_slab_bytes = 0u;
+    size_t total_data_bytes = 0u;
+    size_t total_par_bytes = 0u;
     if (!cheetah_core::checked_mul_sz(static_cast<size_t>(K), S, data_slab_bytes) ||
-        !cheetah_core::checked_mul_sz(static_cast<size_t>(R), S, par_slab_bytes)) {
-        std::fprintf(stderr, "ERROR: slab size overflow (K=%u, R=%u, S=%zu)\n", K, R, S);
+        !cheetah_core::checked_mul_sz(static_cast<size_t>(R), S, par_slab_bytes) ||
+        !cheetah_core::checked_mul_sz(rot, data_slab_bytes, total_data_bytes) ||
+        !cheetah_core::checked_mul_sz(rot, par_slab_bytes, total_par_bytes)) {
+        std::fprintf(stderr, "ERROR: slab size overflow (K=%u, R=%u, S=%zu, rot=%zu)\n", K, R, S, rot);
         cheetah_plan_destroy(plan);
         return 1;
     }
 
     void* ws = cheetah_alloc_aligned(ws_high_water);
-    auto* orig_slab = static_cast<uint8_t*>(cheetah_alloc_aligned(data_slab_bytes));
+    auto* orig_slab = static_cast<uint8_t*>(cheetah_alloc_aligned(total_data_bytes));
     auto* par_slab = static_cast<uint8_t*>(
-        R > 0u ? cheetah_alloc_aligned(par_slab_bytes) : nullptr);
-    auto* out_d_slab = static_cast<uint8_t*>(cheetah_alloc_aligned(data_slab_bytes));
+        R > 0u ? cheetah_alloc_aligned(total_par_bytes) : nullptr);
+    auto* out_d_slab = static_cast<uint8_t*>(
+        need_decode_out ? cheetah_alloc_aligned(total_data_bytes) : nullptr);
     auto* out_p_slab = static_cast<uint8_t*>(
-        R > 0u ? cheetah_alloc_aligned(par_slab_bytes) : nullptr);
-    if (!ws || !orig_slab || !out_d_slab || (R > 0u && (!par_slab || !out_p_slab))) {
+        (need_decode_out && R > 0u) ? cheetah_alloc_aligned(total_par_bytes) : nullptr);
+    if (!ws || !orig_slab || (need_decode_out && !out_d_slab) ||
+        (R > 0u && (!par_slab || (need_decode_out && !out_p_slab)))) {
         std::fprintf(stderr, "ERROR: aligned allocation failed\n");
         cheetah_free_aligned(out_p_slab);
         cheetah_free_aligned(out_d_slab);
@@ -758,32 +958,123 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::vector<const void*> c_orig(K), c_par(R);
-    std::vector<void*> m_orig(K), m_par(R), o_orig(K), o_par(R);
+    std::vector<std::vector<const void*>> c_orig(rot, std::vector<const void*>(K));
+    std::vector<std::vector<const void*>> c_par(rot, std::vector<const void*>(R));
+    std::vector<std::vector<void*>> m_par(rot, std::vector<void*>(R));
+    std::vector<std::vector<void*>> m_orig;
+    std::vector<std::vector<void*>> o_orig;
+    std::vector<std::vector<void*>> o_par;
+    if (need_decode_out) {
+        m_orig.assign(rot, std::vector<void*>(K));
+        o_orig.assign(rot, std::vector<void*>(K));
+        o_par.assign(rot, std::vector<void*>(R));
+    }
+
+    // Fill slot 0 deterministically and stamp each subsequent cold slot with a cheap XOR salt
+    // so cold-DRAM setup stays fast even at rot=586 while every slot holds distinct valid data.
     for (uint32_t i = 0u; i < K; ++i) {
         fill_deterministic(orig_slab + static_cast<size_t>(i) * S, S, cfg.seed + i * 17u);
-        c_orig[i] = orig_slab + static_cast<size_t>(i) * S;
-        m_orig[i] = orig_slab + static_cast<size_t>(i) * S;
-        o_orig[i] = out_d_slab + static_cast<size_t>(i) * S;
     }
-    for (uint32_t r = 0u; r < R; ++r) {
-        c_par[r] = par_slab + static_cast<size_t>(r) * S;
-        m_par[r] = par_slab + static_cast<size_t>(r) * S;
-        o_par[r] = out_p_slab + static_cast<size_t>(r) * S;
+    for (size_t sl = 0u; sl < rot; ++sl) {
+        uint8_t* d_base = orig_slab + sl * data_slab_bytes;
+        uint8_t* p_base = par_slab ? (par_slab + sl * par_slab_bytes) : nullptr;
+        if (sl > 0u) {
+            std::memcpy(d_base, orig_slab, data_slab_bytes);
+            if (data_slab_bytes > 0u) {
+                uint64_t salt = static_cast<uint64_t>(sl) + 0x9E3779B97F4A7C15ULL;
+                salt = (salt ^ (salt >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+                salt = (salt ^ (salt >> 27u)) * 0x94D049BB133111EBULL;
+                salt ^= (salt >> 31u);
+                const size_t nbytes = std::min<size_t>(size_t{8u}, data_slab_bytes);
+                for (size_t bi = 0u; bi < nbytes; ++bi) {
+                    d_base[bi] ^= static_cast<uint8_t>((salt >> (bi * 8u)) & 0xFFu);
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < K; ++i) {
+            c_orig[sl][i] = d_base + static_cast<size_t>(i) * S;
+            if (need_decode_out) {
+                m_orig[sl][i] = d_base + static_cast<size_t>(i) * S;
+                o_orig[sl][i] = out_d_slab + sl * data_slab_bytes + static_cast<size_t>(i) * S;
+            }
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            c_par[sl][r] = p_base + static_cast<size_t>(r) * S;
+            m_par[sl][r] = p_base + static_cast<size_t>(r) * S;
+            if (need_decode_out) {
+                o_par[sl][r] = out_p_slab + sl * par_slab_bytes + static_cast<size_t>(r) * S;
+            }
+        }
+        if (cheetah_plan_encode(plan, S, c_orig[sl].data(), m_par[sl].data(), ws, enc_wsb) !=
+            CHEETAH_SUCCESS) {
+            std::fprintf(stderr, "ERROR: baseline encode failed on slot %zu\n", sl);
+            return 1;
+        }
     }
 
-    if (cheetah_plan_encode(plan, S, c_orig.data(), m_par.data(), ws, enc_wsb) != CHEETAH_SUCCESS) {
-        std::fprintf(stderr, "ERROR: baseline encode failed\n");
-        return 1;
-    }
-
-    // Prepare deterministic erasure mask
-    const uint32_t E = std::min<uint32_t>(cfg.erasures, std::min<uint32_t>(K, R));
-    std::vector<const void*> dec_orig = c_orig;
-    std::vector<const void*> dec_par = c_par;
-    for (uint32_t e = 0u; e < E; ++e) {
-        const uint32_t idx = static_cast<uint32_t>((static_cast<uint64_t>(e) * K) / std::max<uint32_t>(1u, E));
-        dec_orig[idx] = nullptr;
+    // Prepare deterministic erasure mask (spread | shuffled | random) only when decoding.
+    const uint32_t N = K + R;
+    const uint32_t cor_e = std::min<uint32_t>(std::max<uint32_t>(1u, cfg.erasures), R / 2u);
+    const uint32_t cor_count = std::min<uint32_t>(cor_e, K);
+    const uint32_t E = (cfg.op == "correct")
+                           ? cor_count
+                           : ((cfg.op == "decode" || cfg.op == "decode_all")
+                                  ? ((cfg.pattern == "random")
+                                         ? std::min<uint32_t>(cfg.erasures, R)
+                                         : std::min<uint32_t>(cfg.erasures, std::min<uint32_t>(K, R)))
+                                  : 0u);
+    std::vector<uint8_t> erased_data;
+    std::vector<uint8_t> erased_par;
+    std::vector<std::vector<const void*>> dec_orig;
+    std::vector<std::vector<const void*>> dec_par;
+    if (cfg.op == "decode" || cfg.op == "decode_all") {
+        erased_data.assign(K, 0u);
+        erased_par.assign(R, 0u);
+        auto next_rng = [](uint64_t& st) noexcept -> uint64_t {
+            st ^= st >> 12u;
+            st ^= st << 25u;
+            st ^= st >> 27u;
+            return st * 2685821657736338717ULL;
+        };
+        if (cfg.pattern == "spread") {
+            for (uint32_t e = 0u; e < E; ++e) {
+                const uint32_t idx =
+                    static_cast<uint32_t>((static_cast<uint64_t>(e) * K) / std::max<uint32_t>(1u, E));
+                erased_data[idx] = 1u;
+            }
+        } else if (cfg.pattern == "shuffled") {
+            std::vector<uint32_t> perm(K);
+            for (uint32_t i = 0u; i < K; ++i) perm[i] = i;
+            uint64_t st = cfg.seed ^ 0x517CC1B727220A95ULL;
+            for (uint32_t i = 0u; i < E && i < K; ++i) {
+                const uint32_t j = i + static_cast<uint32_t>(next_rng(st) % (K - i));
+                std::swap(perm[i], perm[j]);
+                erased_data[perm[i]] = 1u;
+            }
+        } else {  // random across [0, K+R)
+            std::vector<uint32_t> perm(N);
+            for (uint32_t i = 0u; i < N; ++i) perm[i] = i;
+            uint64_t st = cfg.seed ^ 0xA0761D6478BD642FULL;
+            for (uint32_t i = 0u; i < E && i < N; ++i) {
+                const uint32_t j = i + static_cast<uint32_t>(next_rng(st) % (N - i));
+                std::swap(perm[i], perm[j]);
+                if (perm[i] < K) {
+                    erased_data[perm[i]] = 1u;
+                } else {
+                    erased_par[perm[i] - K] = 1u;
+                }
+            }
+        }
+        dec_orig = c_orig;
+        dec_par = c_par;
+        for (size_t sl = 0u; sl < rot; ++sl) {
+            for (uint32_t i = 0u; i < K; ++i) {
+                if (erased_data[i]) dec_orig[sl][i] = nullptr;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                if (erased_par[r]) dec_par[sl][r] = nullptr;
+            }
+        }
     }
 
     std::vector<uint32_t> err_idx(std::max<uint32_t>(1u, R), 0u);
@@ -792,70 +1083,103 @@ int main(int argc, char** argv) {
     rep.max_locations = R;
     rep.error_indices = err_idx.data();
 
-    const uint32_t cor_e = std::min<uint32_t>(std::max<uint32_t>(1u, cfg.erasures), R / 2u);
     std::vector<uint32_t> cor_targets;
-    const uint32_t cor_count = std::min<uint32_t>(cor_e, K);
-    cor_targets.reserve(cor_count);
-    for (uint32_t e = 0u; e < cor_count; ++e) {
-        // Spread strictly distinct indices across [0, K) regardless of K % 7.
-        const uint32_t idx =
-            static_cast<uint32_t>((static_cast<uint64_t>(e) * K) / std::max<uint32_t>(1u, cor_count));
-        cor_targets.push_back(idx);
+    if (cfg.op == "correct") {
+        cor_targets.reserve(cor_count);
+        for (uint32_t e = 0u; e < cor_count; ++e) {
+            // Spread strictly distinct indices across [0, K) regardless of K % 7.
+            const uint32_t idx = static_cast<uint32_t>(
+                (static_cast<uint64_t>(e) * K) / std::max<uint32_t>(1u, cor_count));
+            cor_targets.push_back(idx);
+        }
     }
 
+    size_t slot_cursor = 0u;
     auto invoke_op = [&]() -> CheetahResult {
+        const size_t sl = slot_cursor;
+        slot_cursor = (slot_cursor + 1u == rot) ? 0u : (slot_cursor + 1u);
         if (cfg.op == "encode") {
-            return cheetah_plan_encode(plan, S, c_orig.data(), m_par.data(), ws, enc_wsb);
+            return cheetah_plan_encode(plan, S, c_orig[sl].data(), m_par[sl].data(), ws, enc_wsb);
         }
         if (cfg.op == "decode") {
-            return cheetah_plan_decode(plan, S, dec_orig.data(), dec_par.data(),
-                                       o_orig.data(), ws, enc_wsb);
+            return cheetah_plan_decode(plan, S, dec_orig[sl].data(), dec_par[sl].data(),
+                                       o_orig[sl].data(), ws, enc_wsb);
         }
         if (cfg.op == "decode_all") {
-            return cheetah_plan_decode_ex(plan, S, dec_orig.data(), dec_par.data(),
-                                          o_orig.data(), o_par.data(),
+            return cheetah_plan_decode_ex(plan, S, dec_orig[sl].data(), dec_par[sl].data(),
+                                          o_orig[sl].data(), o_par[sl].data(),
                                           CHEETAH_DECODE_ALL, ws, enc_wsb);
         }
         if (cfg.op == "verify") {
-            return cheetah_plan_verify(plan, S, c_orig.data(), c_par.data(),
+            return cheetah_plan_verify(plan, S, c_orig[sl].data(), c_par[sl].data(),
                                        ver_wsb > 0u ? ws : nullptr, ver_wsb);
         }
         if (cfg.op == "correct") {
+            uint8_t* d_base = orig_slab + sl * data_slab_bytes;
             for (uint32_t idx : cor_targets) {
-                orig_slab[static_cast<size_t>(idx) * S + 13u] ^= 0x5Au;
+                d_base[static_cast<size_t>(idx) * S + 13u] ^= 0x5Au;
             }
-            return cheetah_plan_correct(plan, S, m_orig.data(), m_par.data(),
-                                        o_orig.data(), o_par.data(),
+            return cheetah_plan_correct(plan, S, m_orig[sl].data(), m_par[sl].data(),
+                                        o_orig[sl].data(), o_par[sl].data(),
                                         CHEETAH_CORRECT_DATA_ONLY, &rep, ws, cor_wsb);
         }
         return CHEETAH_INVALID_ARGUMENT;
     };
 
     if (cfg.verify) {
-        if (cfg.op == "decode" || cfg.op == "decode_all") {
-            std::memset(out_d_slab, 0xCC, data_slab_bytes);
-        }
-        const CheetahResult vrc = invoke_op();
-        if (vrc != CHEETAH_SUCCESS) {
-            std::fprintf(stderr, "ERROR: verify run failed: %s\n", cheetah_result_string(vrc));
-            return 1;
-        }
-        if (cfg.op == "decode" || cfg.op == "decode_all") {
-            for (uint32_t i = 0u; i < K; ++i) {
-                if (dec_orig[i] == nullptr &&
-                    std::memcmp(orig_slab + static_cast<size_t>(i) * S,
-                                out_d_slab + static_cast<size_t>(i) * S, S) != 0) {
-                    std::fprintf(stderr, "ERROR: decoded shard %u mismatch\n", i);
+        for (size_t sl = 0u; sl < rot; ++sl) {
+            if (cfg.op == "decode" || cfg.op == "decode_all") {
+                std::memset(out_d_slab + sl * data_slab_bytes, 0xCC, data_slab_bytes);
+                if (cfg.op == "decode_all" && out_p_slab) {
+                    std::memset(out_p_slab + sl * par_slab_bytes, 0xCC, par_slab_bytes);
+                }
+            }
+            slot_cursor = sl;
+            const CheetahResult vrc = invoke_op();
+            if (vrc != CHEETAH_SUCCESS) {
+                std::fprintf(stderr, "ERROR: verify run failed on slot %zu: %s\n", sl,
+                             cheetah_result_string(vrc));
+                return 1;
+            }
+            if (cfg.op == "decode" || cfg.op == "decode_all") {
+                const uint8_t* exp_d = orig_slab + sl * data_slab_bytes;
+                const uint8_t* got_d = out_d_slab + sl * data_slab_bytes;
+                for (uint32_t i = 0u; i < K; ++i) {
+                    if (erased_data[i] &&
+                        std::memcmp(exp_d + static_cast<size_t>(i) * S,
+                                    got_d + static_cast<size_t>(i) * S, S) != 0) {
+                        std::fprintf(stderr, "ERROR: decoded shard %u mismatch on slot %zu\n", i, sl);
+                        return 1;
+                    }
+                }
+                if (cfg.op == "decode_all") {
+                    const uint8_t* exp_p = par_slab + sl * par_slab_bytes;
+                    const uint8_t* got_p = out_p_slab + sl * par_slab_bytes;
+                    for (uint32_t r = 0u; r < R; ++r) {
+                        if (erased_par[r] &&
+                            std::memcmp(exp_p + static_cast<size_t>(r) * S,
+                                        got_p + static_cast<size_t>(r) * S, S) != 0) {
+                            std::fprintf(stderr, "ERROR: decoded parity %u mismatch on slot %zu\n", r,
+                                         sl);
+                            return 1;
+                        }
+                    }
+                }
+            } else if (cfg.op == "encode" && R > 0u) {
+                if (cheetah_plan_verify(plan, S, c_orig[sl].data(), c_par[sl].data(),
+                                        ver_wsb > 0u ? ws : nullptr, ver_wsb) != CHEETAH_SUCCESS) {
+                    std::fprintf(stderr, "ERROR: post-encode verify failed on slot %zu\n", sl);
+                    return 1;
+                }
+            } else if (cfg.op == "correct") {
+                if (cheetah_plan_verify(plan, S, c_orig[sl].data(), c_par[sl].data(),
+                                        ver_wsb > 0u ? ws : nullptr, ver_wsb) != CHEETAH_SUCCESS) {
+                    std::fprintf(stderr, "ERROR: post-correct verify failed on slot %zu\n", sl);
                     return 1;
                 }
             }
-        } else if (cfg.op == "correct") {
-            if (cheetah_plan_verify(plan, S, c_orig.data(), c_par.data(),
-                                    ver_wsb > 0u ? ws : nullptr, ver_wsb) != CHEETAH_SUCCESS) {
-                std::fprintf(stderr, "ERROR: post-correct verify failed\n");
-                return 1;
-            }
         }
+        slot_cursor = 0u;
     }
 
     for (uint32_t w = 0u; w < cfg.warmup; ++w) {
@@ -890,7 +1214,9 @@ int main(int argc, char** argv) {
     }
 
     std::sort(us_samples.begin(), us_samples.end());
+    const double p10 = percentile_sorted(us_samples, 0.10);
     const double p50 = percentile_sorted(us_samples, 0.50);
+    const double p90 = percentile_sorted(us_samples, 0.90);
     const double p95 = percentile_sorted(us_samples, 0.95);
     const double p99 = percentile_sorted(us_samples, 0.99);
     const double goodput_gbs = (static_cast<double>(K) * static_cast<double>(S)) / (p50 * 1e3);
@@ -922,14 +1248,15 @@ int main(int argc, char** argv) {
         std::printf("\n");
     } else {
         std::printf(
-            "bench_ab op=%s engine=%s (%s) isa=%s K=%u R=%u E=%u S=%zu T=%u ws=%zu B "
-            "| median=%.4f GB/s  p50=%.3f us  p95=%.3f us  p99=%.3f us\n",
+            "bench_ab op=%s engine=%s (%s) isa=%s K=%u R=%u E=%u S=%zu T=%u rot=%zu pat=%s "
+            "ws=%zu B plan_create_us=%.3f | median=%.4f GB/s  p10=%.3f us  p50=%.3f us  "
+            "p90=%.3f us  p95=%.3f us  p99=%.3f us\n",
             cfg.op.c_str(),
             cheetah_engine_name(cheetah_plan_engine(plan)),
             cheetah_plan_engine_detail(plan),
             cheetah_isa_name(cheetah_plan_isa(plan)),
-            K, R, E, S, cheetah_plan_num_threads(plan), op_ws,
-            goodput_gbs, p50, p95, p99);
+            K, R, E, S, cheetah_plan_num_threads(plan), rot, cfg.pattern.c_str(), op_ws,
+            plan_create_us, goodput_gbs, p10, p50, p90, p95, p99);
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
         std::printf(
             "  pool_diag: dispatches=%llu wakeups=%llu futex=%llu evictions=%llu ccd0_team=%llu\n",
