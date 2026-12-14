@@ -98,6 +98,7 @@ Zero-malloc **C11 ABI** (`include/cheetah.h`, `33` exports), `pkg-config` / `fin
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** & **[docs/benchmark_tables.md](docs/benchmark_tables.md)** — Full 11-chart suite, methodology, portability sweeps, and competitor comparisons.
 - **[math.md](math.md)** & **[math_details.md](math_details.md)** — 5-minute mathematical overview plus full Subfield-Collapsed Tower-LCH and `2e + s <= R` proofs.
 - **[code_details.md](code_details.md)** — 7-ISA SIMD kernels, cache/NT blocking, workspace layouts, and Code-to-Math map.
+- **[proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/)** — Machine-checked 21-theorem Lean 4 + Mathlib formalization of Tower-LCH and Shard-EC (`Lean` + `nanoda` + `con-ron`), also published at root on orphan branch [`palomar/tower-lch-shard-ec`](https://github.com/catid/cheetah/tree/palomar/tower-lch-shard-ec) for Palomar Registry submission.
 
 ## Credits
 
