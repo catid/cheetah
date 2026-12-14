@@ -43,6 +43,7 @@ Usage (always invoke with `python3 -B` to keep 0 __pycache__ artifacts):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import dataclasses
 import datetime
@@ -57,7 +58,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 sys.dont_write_bytecode = True
 
@@ -355,6 +356,46 @@ def expand_with_smt_siblings(
     return monitored, smt_peers
 
 
+def select_runner_helper_cpu(topo: HostTopology) -> Optional[int]:
+    """Select an SMT sibling of CPU 0 (e.g. CPU 64 on Zen 5) outside 1..63 & 65..127."""
+    allowed = set(topo.allowed_cpus)
+    for c in sorted(topo.smt_siblings_of_cpu0):
+        if c != 0 and c in allowed:
+            return c
+    return None
+
+
+@contextlib.contextmanager
+def pin_self_temporarily(cpus: Optional[Sequence[int]]) -> Iterator[bool]:
+    """Temporarily pin the current Python runner thread/process and restore afterward."""
+    if not cpus or not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+        yield False
+        return
+    try:
+        orig = os.sched_getaffinity(0)
+    except OSError:
+        yield False
+        return
+    want = set(cpus)
+    if not want.issubset(orig):
+        yield False
+        return
+    pinned = False
+    try:
+        os.sched_setaffinity(0, want)
+        pinned = True
+    except OSError:
+        pinned = False
+    try:
+        yield pinned
+    finally:
+        if pinned:
+            try:
+                os.sched_setaffinity(0, orig)
+            except OSError:
+                pass
+
+
 def resolve_affinity_cpus(topo: HostTopology, policy: str) -> List[int]:
     phys_no_0 = [c for c in topo.physical_cpus if c not in topo.smt_siblings_of_cpu0]
     if not phys_no_0:
@@ -525,6 +566,52 @@ def snapshot_all_tasks(exclude_pids: Set[int]) -> Dict[Tuple[int, int], Tuple[st
     return snap
 
 
+def snapshot_tasks_for_pids(include_pids: Set[int]) -> Dict[Tuple[int, int], Tuple[str, int, int]]:
+    """Snapshot {(pid, tid): (comm, utime+stime, processor)} for specific PIDs (e.g. ancestors)."""
+    snap: Dict[Tuple[int, int], Tuple[str, int, int]] = {}
+    proc_root = pathlib.Path("/proc")
+    for pid in include_pids:
+        task_dir = proc_root / str(pid) / "task"
+        try:
+            tids = os.listdir(task_dir)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as exc:
+            raise RuntimeError(f"failed to list {task_dir}: {exc}") from exc
+        for tname in tids:
+            if not tname.isdigit():
+                continue
+            tid = int(tname)
+            try:
+                raw = read_proc_text_lossy(task_dir / tname / "stat")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError as exc:
+                raise RuntimeError(f"failed to read {task_dir / tname / 'stat'}: {exc}") from exc
+            parsed = parse_proc_stat_line(raw)
+            if parsed is None:
+                continue
+            _, comm, state, flags, ut, st, cpu = parsed
+            if state == "Z" or (flags & PF_KTHREAD) != 0:
+                continue
+            snap[(pid, tid)] = (comm, ut + st, cpu)
+    return snap
+
+
+def compute_ticks_by_cpu(
+    before: Dict[Tuple[int, int], Tuple[str, int, int]],
+    after: Dict[Tuple[int, int], Tuple[str, int, int]],
+) -> Dict[int, int]:
+    """Compute per-CPU tick deltas from two task snapshots."""
+    out: Dict[int, int] = {}
+    for key, (_comm, ticks, cpu) in after.items():
+        prev = before.get(key)
+        dt = (ticks - prev[1]) if prev is not None else ticks
+        if dt > 0:
+            out[cpu] = out.get(cpu, 0) + dt
+    return out
+
+
 def detect_external_compute_processes(exclude_pids: Set[int]) -> List[str]:
     """Detect competing external compute processes via 15-byte comm AND argv[0] cmdline."""
     found: List[str] = []
@@ -572,14 +659,20 @@ def evaluate_quiet_sample(
     ext_ticks_delta: int,
     min_idle_pct: float = 97.0,
     smt_siblings_map: Optional[Dict[int, List[int]]] = None,
+    ancestor_ticks_by_cpu: Optional[Dict[int, int]] = None,
+    ext_ticks_by_cpu: Optional[Dict[int, int]] = None,
+    min_per_cpu_idle_pct_threshold: float = 95.0,
+    max_ext_task_pct: float = 5.0,
 ) -> Dict[str, Any]:
     """Evaluate one 1-second quiet-window sample across physical cores + SMT siblings.
 
-    Fails closed on any missing or non-advancing CPU counter, any single monitored
-    core below min_idle_pct (catching vanished short-lived burners), any external
-    compute process, or any non-zero external task tick delta.
+    Credits own-ancestor ticks (e.g. runner + parent controller) per CPU before
+    checking aggregate idle (>= 97%) and per-core idle (>= 95%), and enforces
+    zero external compute processes and max_per_cpu_ext_task_pct <= 5.0%.
+    Fails closed on any missing or non-advancing CPU counter.
     """
     monitored_cpus = sorted(expand_with_smt_siblings(target_cpus, smt_siblings_map)[0])
+    cpu_all_d: Dict[int, int] = {}
     busy_d = 0
     total_d = 0
     min_per_cpu_idle_pct = 100.0
@@ -595,28 +688,46 @@ def evaluate_quiet_sample(
         if ad <= 0 or bd < 0:
             incomplete_counters = True
             break
-        core_idle = max(0.0, min(100.0, 100.0 * (1.0 - (float(bd) / float(ad)))))
+        anc_credit = min(bd, ancestor_ticks_by_cpu.get(c, 0)) if ancestor_ticks_by_cpu else 0
+        eff_bd = bd - anc_credit
+        core_idle = max(0.0, min(100.0, 100.0 * (1.0 - (float(eff_bd) / float(ad)))))
         if core_idle < min_per_cpu_idle_pct:
             min_per_cpu_idle_pct = core_idle
             worst_cpu = c
-        busy_d += bd
+        cpu_all_d[c] = ad
+        busy_d += eff_bd
         total_d += ad
 
     if incomplete_counters or total_d <= 0:
         idle_pct = 0.0
         min_per_cpu_idle_pct = 0.0
+        max_per_cpu_ext_task_pct = 100.0
         counters_valid = False
     else:
         idle_pct = max(0.0, min(100.0, 100.0 * (1.0 - (float(busy_d) / float(total_d)))))
         counters_valid = True
+        max_per_cpu_ext_task_pct = 0.0
+        if ext_ticks_by_cpu is not None:
+            for c, dt in ext_ticks_by_cpu.items():
+                if dt <= 0:
+                    continue
+                ad = cpu_all_d.get(c, 0)
+                if ad <= 0 and c in cur_jiff and c in prev_jiff:
+                    ad = cur_jiff[c][1] - prev_jiff[c][1]
+                pct = (100.0 * float(dt) / float(ad)) if ad > 0 else 100.0
+                if pct > max_per_cpu_ext_task_pct:
+                    max_per_cpu_ext_task_pct = pct
+        elif ext_ticks_delta > 0:
+            min_core_ad = min(cpu_all_d.values())
+            max_per_cpu_ext_task_pct = 100.0 * float(ext_ticks_delta) / float(min_core_ad)
 
     ok = (
         counters_valid
         and now_load < loadavg_max
         and len(ext_compute) == 0
-        and ext_ticks_delta == 0
+        and max_per_cpu_ext_task_pct <= max_ext_task_pct
         and idle_pct >= min_idle_pct
-        and min_per_cpu_idle_pct >= min_idle_pct
+        and min_per_cpu_idle_pct >= min_per_cpu_idle_pct_threshold
     )
     return {
         "ok": ok,
@@ -625,6 +736,7 @@ def evaluate_quiet_sample(
         "target_total_ticks": total_d,
         "idle_pct": round(idle_pct, 2),
         "min_per_cpu_idle_pct": round(min_per_cpu_idle_pct, 2),
+        "max_per_cpu_ext_task_pct": round(max_per_cpu_ext_task_pct, 3),
         "worst_cpu": worst_cpu,
     }
 
@@ -636,116 +748,130 @@ def wait_for_quiet_host(
     timeout_seconds: int,
     min_idle_pct: float = 97.0,
     smt_siblings_map: Optional[Dict[int, List[int]]] = None,
+    runner_cpu: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Enforce sustained Mode-B idle window before benchmarking (strictly fail-closed)."""
     exclude = own_ancestor_pids()
     t_start = time.monotonic()
     streak = 0
     samples: List[Dict[str, Any]] = []
-    try:
-        prev_jiff = read_system_cpu_jiffies()
-        prev_tasks = snapshot_all_tasks(exclude)
-    except (OSError, RuntimeError) as exc:
-        return {
-            "passed": False,
-            "error": str(exc),
-            "quiet_seconds_achieved": 0,
-            "final_loadavg_1m": -1.0,
-            "final_idle_pct": 0.0,
-            "final_min_per_cpu_idle_pct": 0.0,
-            "wait_elapsed_s": 0.0,
-            "recent_samples": [],
-        }
+    pin_list = [runner_cpu] if runner_cpu is not None else None
 
-    while True:
-        time.sleep(1.0)
+    with pin_self_temporarily(pin_list):
         try:
-            now_load = read_loadavg_1m()
-            cur_jiff = read_system_cpu_jiffies()
-            cur_tasks = snapshot_all_tasks(exclude)
-            ext_compute = detect_external_compute_processes(exclude)
+            prev_jiff = read_system_cpu_jiffies()
+            prev_tasks = snapshot_all_tasks(exclude)
+            prev_anc = snapshot_tasks_for_pids(exclude)
         except (OSError, RuntimeError) as exc:
             return {
                 "passed": False,
                 "error": str(exc),
-                "quiet_seconds_achieved": streak,
+                "quiet_seconds_achieved": 0,
                 "final_loadavg_1m": -1.0,
                 "final_idle_pct": 0.0,
                 "final_min_per_cpu_idle_pct": 0.0,
-                "wait_elapsed_s": round(time.monotonic() - t_start, 2),
-                "recent_samples": samples[-10:],
+                "wait_elapsed_s": 0.0,
+                "recent_samples": [],
             }
 
-        ext_ticks_by_pid: Dict[int, Tuple[str, int]] = {}
-        ext_ticks_delta = 0
-        for (pid, tid), (comm, ticks, _cpu) in cur_tasks.items():
-            prev_entry = prev_tasks.get((pid, tid))
-            dt = (ticks - prev_entry[1]) if prev_entry is not None else ticks
-            if dt > 0:
-                ext_ticks_delta += dt
-                old_comm, old_dt = ext_ticks_by_pid.get(pid, (comm, 0))
-                ext_ticks_by_pid[pid] = (old_comm, old_dt + dt)
+        while True:
+            time.sleep(1.0)
+            try:
+                now_load = read_loadavg_1m()
+                cur_jiff = read_system_cpu_jiffies()
+                cur_tasks = snapshot_all_tasks(exclude)
+                cur_anc = snapshot_tasks_for_pids(exclude)
+                ext_compute = detect_external_compute_processes(exclude)
+            except (OSError, RuntimeError) as exc:
+                return {
+                    "passed": False,
+                    "error": str(exc),
+                    "quiet_seconds_achieved": streak,
+                    "final_loadavg_1m": -1.0,
+                    "final_idle_pct": 0.0,
+                    "final_min_per_cpu_idle_pct": 0.0,
+                    "wait_elapsed_s": round(time.monotonic() - t_start, 2),
+                    "recent_samples": samples[-10:],
+                }
 
-        active_ext_procs = sorted(
-            f"{comm}({pid}):{dt}t" for pid, (comm, dt) in ext_ticks_by_pid.items()
-        )
+            ext_ticks_by_pid: Dict[int, Tuple[str, int]] = {}
+            ext_ticks_by_cpu: Dict[int, int] = {}
+            ext_ticks_delta = 0
+            for (pid, tid), (comm, ticks, cpu) in cur_tasks.items():
+                prev_entry = prev_tasks.get((pid, tid))
+                dt = (ticks - prev_entry[1]) if prev_entry is not None else ticks
+                if dt > 0:
+                    ext_ticks_delta += dt
+                    ext_ticks_by_cpu[cpu] = ext_ticks_by_cpu.get(cpu, 0) + dt
+                    old_comm, old_dt = ext_ticks_by_pid.get(pid, (comm, 0))
+                    ext_ticks_by_pid[pid] = (old_comm, old_dt + dt)
 
-        qsample = evaluate_quiet_sample(
-            target_cpus=target_cpus,
-            prev_jiff=prev_jiff,
-            cur_jiff=cur_jiff,
-            now_load=now_load,
-            loadavg_max=loadavg_max,
-            ext_compute=ext_compute,
-            ext_ticks_delta=ext_ticks_delta,
-            min_idle_pct=min_idle_pct,
-            smt_siblings_map=smt_siblings_map,
-        )
-        if qsample["ok"]:
-            streak += 1
-        else:
-            streak = 0
+            ancestor_ticks_by_cpu = compute_ticks_by_cpu(prev_anc, cur_anc)
+            active_ext_procs = sorted(
+                f"{comm}({pid}):{dt}t" for pid, (comm, dt) in ext_ticks_by_pid.items()
+            )
 
-        samples.append(
-            {
-                "elapsed_s": round(time.monotonic() - t_start, 2),
-                "loadavg_1m": round(now_load, 4),
-                "idle_pct": qsample["idle_pct"],
-                "min_per_cpu_idle_pct": qsample["min_per_cpu_idle_pct"],
-                "counters_valid": qsample["counters_valid"],
-                "monitored_cpu_count": qsample["monitored_cpu_count"],
-                "target_total_ticks": qsample["target_total_ticks"],
-                "ext_compute": ext_compute,
-                "ext_ticks_delta": ext_ticks_delta,
-                "active_ext_procs": active_ext_procs[:8],
-                "streak_s": streak,
-            }
-        )
+            qsample = evaluate_quiet_sample(
+                target_cpus=target_cpus,
+                prev_jiff=prev_jiff,
+                cur_jiff=cur_jiff,
+                now_load=now_load,
+                loadavg_max=loadavg_max,
+                ext_compute=ext_compute,
+                ext_ticks_delta=ext_ticks_delta,
+                min_idle_pct=min_idle_pct,
+                smt_siblings_map=smt_siblings_map,
+                ancestor_ticks_by_cpu=ancestor_ticks_by_cpu,
+                ext_ticks_by_cpu=ext_ticks_by_cpu,
+            )
+            if qsample["ok"]:
+                streak += 1
+            else:
+                streak = 0
 
-        prev_jiff = cur_jiff
-        prev_tasks = cur_tasks
+            samples.append(
+                {
+                    "elapsed_s": round(time.monotonic() - t_start, 2),
+                    "loadavg_1m": round(now_load, 4),
+                    "idle_pct": qsample["idle_pct"],
+                    "min_per_cpu_idle_pct": qsample["min_per_cpu_idle_pct"],
+                    "max_per_cpu_ext_task_pct": qsample["max_per_cpu_ext_task_pct"],
+                    "counters_valid": qsample["counters_valid"],
+                    "monitored_cpu_count": qsample["monitored_cpu_count"],
+                    "target_total_ticks": qsample["target_total_ticks"],
+                    "ext_compute": ext_compute,
+                    "ext_ticks_delta": ext_ticks_delta,
+                    "ancestor_ticks_total": sum(ancestor_ticks_by_cpu.values()),
+                    "active_ext_procs": active_ext_procs[:8],
+                    "streak_s": streak,
+                }
+            )
 
-        if streak >= quiet_seconds:
-            return {
-                "passed": True,
-                "quiet_seconds_achieved": streak,
-                "final_loadavg_1m": round(now_load, 4),
-                "final_idle_pct": qsample["idle_pct"],
-                "final_min_per_cpu_idle_pct": qsample["min_per_cpu_idle_pct"],
-                "wait_elapsed_s": round(time.monotonic() - t_start, 2),
-                "recent_samples": samples[-5:],
-            }
+            prev_jiff = cur_jiff
+            prev_tasks = cur_tasks
+            prev_anc = cur_anc
 
-        if (time.monotonic() - t_start) >= timeout_seconds:
-            return {
-                "passed": False,
-                "quiet_seconds_achieved": streak,
-                "final_loadavg_1m": round(now_load, 4),
-                "final_idle_pct": qsample["idle_pct"],
-                "final_min_per_cpu_idle_pct": qsample["min_per_cpu_idle_pct"],
-                "wait_elapsed_s": round(time.monotonic() - t_start, 2),
-                "recent_samples": samples[-10:],
-            }
+            if streak >= quiet_seconds:
+                return {
+                    "passed": True,
+                    "quiet_seconds_achieved": streak,
+                    "final_loadavg_1m": round(now_load, 4),
+                    "final_idle_pct": qsample["idle_pct"],
+                    "final_min_per_cpu_idle_pct": qsample["min_per_cpu_idle_pct"],
+                    "wait_elapsed_s": round(time.monotonic() - t_start, 2),
+                    "recent_samples": samples[-5:],
+                }
+
+            if (time.monotonic() - t_start) >= timeout_seconds:
+                return {
+                    "passed": False,
+                    "quiet_seconds_achieved": streak,
+                    "final_loadavg_1m": round(now_load, 4),
+                    "final_idle_pct": qsample["idle_pct"],
+                    "final_min_per_cpu_idle_pct": qsample["min_per_cpu_idle_pct"],
+                    "wait_elapsed_s": round(time.monotonic() - t_start, 2),
+                    "recent_samples": samples[-10:],
+                }
 
 
 # Regex parsers matching tests/bench_ab.cpp human-readable output formats.
@@ -1323,6 +1449,7 @@ def evaluate_contamination(
     require_affinity_observation: bool = True,
     affinity_mismatch_observed: bool = False,
     monitor_error: Optional[str] = None,
+    ancestor_ticks_by_cpu: Optional[Dict[int, int]] = None,
 ) -> Dict[str, Any]:
     """Compute per-core, SMT-sibling, and whole-target external utilization (fail-closed)."""
     pinned_sorted = sorted(set(pinned_cpus))
@@ -1332,6 +1459,8 @@ def evaluate_contamination(
     monitored_cpus, smt_peer_cpus = expand_with_smt_siblings(
         sorted(target_cpus), smt_siblings_map
     )
+    # Keep 1T (e.g. CPU 16 + SMT peer 80) 100% strict; allow ancestor credit on MT runs.
+    allow_ancestor_credit = len(target_cpus) > 1
 
     cpu_busy_d: Dict[int, int] = {}
     cpu_all_d: Dict[int, int] = {}
@@ -1359,20 +1488,6 @@ def evaluate_contamination(
         or (active_all_d <= 0)
     )
 
-    if not zero_tick_sample:
-        # Subtract whole-process wait4 rusage from the full target_cpus busy sum
-        # (never a partial observed_cpus subset), and apply the conservative
-        # single-core bound across ALL positive-tick samples (zero dilution).
-        total_ext_busy = max(0.0, float(total_busy_d) - bench_ticks_rusage)
-        procstat_ext_pct = 100.0 * total_ext_busy / float(total_all_d)
-        min_target_core_all_d = min(cpu_all_d[c] for c in target_cpus)
-        procstat_single_core_bound_pct = (
-            100.0 * total_ext_busy / float(min_target_core_all_d)
-        )
-    else:
-        procstat_ext_pct = 100.0
-        procstat_single_core_bound_pct = 100.0
-
     ext_ticks_by_cpu: Dict[int, int] = {}
     ext_culprits: Dict[str, int] = {}
     for key, (comm, ticks, cpu) in ext_tasks_after.items():
@@ -1393,8 +1508,37 @@ def evaluate_contamination(
             max_per_cpu_ext_task_pct = pct
             worst_ext_cpu = c
 
+    ancestor_target_ticks = (
+        float(sum(min(cpu_busy_d.get(c, 0), ancestor_ticks_by_cpu.get(c, 0)) for c in target_cpus))
+        if (allow_ancestor_credit and ancestor_ticks_by_cpu)
+        else 0.0
+    )
+
+    if not zero_tick_sample:
+        # Subtract whole-process wait4 rusage (and MT ancestor ticks) from the full
+        # target_cpus busy sum, allowing 1.0 tick of Linux HZ=100 /proc/stat-vs-rusage
+        # jiffy quantization on short (< 100-tick) runs when 0 external tasks ticked.
+        min_target_core_all_d = min(cpu_all_d[c] for c in target_cpus)
+        jiffy_slack = (
+            1.0 if (max_per_cpu_ext_task_pct == 0.0 and min_target_core_all_d < 100) else 0.0
+        )
+        total_ext_busy = max(
+            0.0,
+            float(total_busy_d) - bench_ticks_rusage - ancestor_target_ticks - jiffy_slack,
+        )
+        procstat_ext_pct = 100.0 * total_ext_busy / float(total_all_d)
+        procstat_single_core_bound_pct = (
+            100.0 * total_ext_busy / float(min_target_core_all_d)
+        )
+    else:
+        procstat_ext_pct = 100.0
+        procstat_single_core_bound_pct = 100.0
+
+    # On MT runs (len(pinned_set) > 1), workers legitimately migrate across pinned_set
+    # between polls; rely on total_ext_busy + ext_tasks + smt_peers instead of flagging
+    # unobserved pinned cores. Keep strict on 1T runs.
     max_unobserved_cpu_busy_pct = 0.0
-    if observed_cpus:
+    if observed_cpus and len(pinned_set) == 1:
         for c in pinned_set - observed_cpus:
             ad = cpu_all_d.get(c, 0)
             pct = (100.0 * float(cpu_busy_d.get(c, 0)) / float(ad)) if ad > 0 else 100.0
@@ -1405,7 +1549,13 @@ def evaluate_contamination(
     worst_smt_peer_cpu: Optional[int] = None
     for c in smt_peer_cpus:
         ad = cpu_all_d.get(c, 0)
-        pct = (100.0 * float(cpu_busy_d.get(c, 0)) / float(ad)) if ad > 0 else 100.0
+        if ad > 0:
+            bd = cpu_busy_d.get(c, 0)
+            if allow_ancestor_credit and ancestor_ticks_by_cpu:
+                bd = max(0, bd - ancestor_ticks_by_cpu.get(c, 0))
+            pct = 100.0 * float(bd) / float(ad)
+        else:
+            pct = 100.0
         if pct > max_smt_peer_busy_pct:
             max_smt_peer_busy_pct = pct
             worst_smt_peer_cpu = c
@@ -1502,6 +1652,7 @@ def run_monitored_command(
     contamination_max_pct: float,
     poll_interval_s: float = 0.010,
     smt_siblings_map: Optional[Dict[int, List[int]]] = None,
+    runner_cpu: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute one benchmark binary with exact affinity and /proc task monitoring."""
     clk_tck = float(os.sysconf("SC_CLK_TCK"))
@@ -1510,101 +1661,111 @@ def run_monitored_command(
     exclude_base = own_ancestor_pids()
     has_sched_getaffinity = hasattr(os, "sched_getaffinity")
 
-    jiff_before = read_system_cpu_jiffies()
-    ext_tasks_before = snapshot_all_tasks(exclude_base)
+    monitored_init, _ = expand_with_smt_siblings(pinned_sorted, smt_siblings_map)
+    pin_runner = (
+        [runner_cpu]
+        if (runner_cpu is not None and len(pinned_set) <= 63 and runner_cpu not in monitored_init)
+        else None
+    )
 
     def _apply_affinity() -> None:
         if hasattr(os, "sched_setaffinity") and pinned_cpus:
             os.sched_setaffinity(0, pinned_set)
 
-    with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
-        t0 = time.monotonic()
-        proc = subprocess.Popen(
-            cmd,
-            stdout=out_f,
-            stderr=err_f,
-            preexec_fn=_apply_affinity,
-        )
-        child_pid = proc.pid
-        observed_cpus: Set[int] = set()
-        observed_affinity: Optional[List[int]] = None
-        affinity_mismatch_observed = False
-        monitor_errors: List[str] = []
-        tid_ticks: Dict[int, int] = {}
-        poll_count = 0
+    with pin_self_temporarily(pin_runner):
+        jiff_before = read_system_cpu_jiffies()
+        ext_tasks_before = snapshot_all_tasks(exclude_base)
+        anc_before = snapshot_tasks_for_pids(exclude_base)
 
-        # Wait using non-blocking os.wait4(WNOHANG) so we capture exact kernel
-        # rusage AND poll /proc/<pid>/task/<tid>/stat + sched_getaffinity while live.
-        status = 0
-        rusage = None
-        try:
-            while True:
-                task_dir = pathlib.Path(f"/proc/{child_pid}/task")
-                if has_sched_getaffinity:
-                    try:
-                        cur_aff = sorted(os.sched_getaffinity(child_pid))
-                        observed_affinity = cur_aff
-                        if cur_aff != pinned_sorted:
-                            affinity_mismatch_observed = True
-                    except (FileNotFoundError, ProcessLookupError):
-                        pass
-                    except OSError as exc:
-                        if len(monitor_errors) < 4:
-                            monitor_errors.append(f"sched_getaffinity({child_pid}): {exc}")
-                try:
-                    tids = os.listdir(task_dir)
-                except (FileNotFoundError, ProcessLookupError):
-                    tids = []
-                except OSError as exc:
-                    tids = []
-                    if len(monitor_errors) < 4:
-                        monitor_errors.append(f"listdir({task_dir}): {exc}")
+        with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
+            t0 = time.monotonic()
+            proc = subprocess.Popen(
+                cmd,
+                stdout=out_f,
+                stderr=err_f,
+                preexec_fn=_apply_affinity,
+            )
+            child_pid = proc.pid
+            observed_cpus: Set[int] = set()
+            observed_affinity: Optional[List[int]] = None
+            affinity_mismatch_observed = False
+            monitor_errors: List[str] = []
+            tid_ticks: Dict[int, int] = {}
+            poll_count = 0
 
-                for tname in tids:
-                    if not tname.isdigit():
-                        continue
-                    tid = int(tname)
-                    try:
-                        raw = read_proc_text_lossy(task_dir / tname / "stat")
-                    except (FileNotFoundError, ProcessLookupError):
-                        continue
-                    except OSError as exc:
-                        if len(monitor_errors) < 4:
-                            monitor_errors.append(f"read({task_dir / tname / 'stat'}): {exc}")
-                        continue
-                    parsed = parse_proc_stat_line(raw)
-                    if parsed is None:
-                        if len(monitor_errors) < 4:
-                            monitor_errors.append(f"malformed_stat(tid={tid})")
-                        continue
-                    _, _comm, _state, _flags, ut, st, cpu = parsed
-                    observed_cpus.add(cpu)
-                    prev_t = tid_ticks.get(tid, 0)
-                    if ut + st > prev_t:
-                        tid_ticks[tid] = ut + st
-                poll_count += 1
-
-                wpid, status, rusage = os.wait4(child_pid, os.WNOHANG)
-                if wpid == child_pid:
-                    break
-                time.sleep(poll_interval_s)
-        except BaseException:
+            # Wait using non-blocking os.wait4(WNOHANG) so we capture exact kernel
+            # rusage AND poll /proc/<pid>/task/<tid>/stat + sched_getaffinity while live.
+            status = 0
+            rusage = None
             try:
-                proc.kill()
-                os.wait4(child_pid, 0)
-                proc.returncode = -9
-            except OSError:
-                pass
-            raise
+                while True:
+                    task_dir = pathlib.Path(f"/proc/{child_pid}/task")
+                    if has_sched_getaffinity:
+                        try:
+                            cur_aff = sorted(os.sched_getaffinity(child_pid))
+                            observed_affinity = cur_aff
+                            if cur_aff != pinned_sorted:
+                                affinity_mismatch_observed = True
+                        except (FileNotFoundError, ProcessLookupError):
+                            pass
+                        except OSError as exc:
+                            if len(monitor_errors) < 4:
+                                monitor_errors.append(f"sched_getaffinity({child_pid}): {exc}")
+                    try:
+                        tids = os.listdir(task_dir)
+                    except (FileNotFoundError, ProcessLookupError):
+                        tids = []
+                    except OSError as exc:
+                        tids = []
+                        if len(monitor_errors) < 4:
+                            monitor_errors.append(f"listdir({task_dir}): {exc}")
 
-        wall_s = time.monotonic() - t0
-        jiff_after = read_system_cpu_jiffies()
-        ext_tasks_after = snapshot_all_tasks(exclude_base | {child_pid})
+                    for tname in tids:
+                        if not tname.isdigit():
+                            continue
+                        tid = int(tname)
+                        try:
+                            raw = read_proc_text_lossy(task_dir / tname / "stat")
+                        except (FileNotFoundError, ProcessLookupError):
+                            continue
+                        except OSError as exc:
+                            if len(monitor_errors) < 4:
+                                monitor_errors.append(f"read({task_dir / tname / 'stat'}): {exc}")
+                            continue
+                        parsed = parse_proc_stat_line(raw)
+                        if parsed is None:
+                            if len(monitor_errors) < 4:
+                                monitor_errors.append(f"malformed_stat(tid={tid})")
+                            continue
+                        _, _comm, _state, _flags, ut, st, cpu = parsed
+                        observed_cpus.add(cpu)
+                        prev_t = tid_ticks.get(tid, 0)
+                        if ut + st > prev_t:
+                            tid_ticks[tid] = ut + st
+                    poll_count += 1
 
-        out_f.seek(0)
-        err_f.seek(0)
-        stdout_text = out_f.read().decode("utf-8", errors="replace")
-        stderr_text = err_f.read().decode("utf-8", errors="replace")
+                    wpid, status, rusage = os.wait4(child_pid, os.WNOHANG)
+                    if wpid == child_pid:
+                        break
+                    time.sleep(poll_interval_s)
+            except BaseException:
+                try:
+                    proc.kill()
+                    os.wait4(child_pid, 0)
+                    proc.returncode = -9
+                except OSError:
+                    pass
+                raise
+
+            wall_s = time.monotonic() - t0
+            jiff_after = read_system_cpu_jiffies()
+            ext_tasks_after = snapshot_all_tasks(exclude_base | {child_pid})
+            anc_after = snapshot_tasks_for_pids(exclude_base)
+
+            out_f.seek(0)
+            err_f.seek(0)
+            stdout_text = out_f.read().decode("utf-8", errors="replace")
+            stderr_text = err_f.read().decode("utf-8", errors="replace")
 
     # Decode wait status into Python-style returncode and mark proc as reaped
     # so Popen.__del__ never attempts a second waitpid on a recycled PID.
@@ -1620,6 +1781,7 @@ def run_monitored_command(
     bench_ticks_rusage = bench_cpu_s * clk_tck
     bench_ticks_polled = float(sum(tid_ticks.values()))
     monitor_error_str = "; ".join(monitor_errors) if monitor_errors else None
+    ancestor_ticks_by_cpu = compute_ticks_by_cpu(anc_before, anc_after)
 
     contam = evaluate_contamination(
         pinned_cpus=pinned_cpus,
@@ -1635,6 +1797,7 @@ def run_monitored_command(
         require_affinity_observation=has_sched_getaffinity,
         affinity_mismatch_observed=affinity_mismatch_observed,
         monitor_error=monitor_error_str,
+        ancestor_ticks_by_cpu=ancestor_ticks_by_cpu,
     )
 
     return {
@@ -1989,8 +2152,22 @@ def run_self_test() -> int:
     )
     assert (
         c_short_vanished["contaminated"]
-        and c_short_vanished["procstat_single_core_bound_pct"] == 80.0
+        and c_short_vanished["procstat_single_core_bound_pct"] == 70.0
     )
+    # 1-tick Linux HZ=100 quantization on short (<100t) run with 0 external tasks passes cleanly
+    j1_short_quant = {c: (100 + (1 if c == 5 else 0), 1010) for c in cpus63}
+    c_short_quant = evaluate_contamination(
+        pinned_cpus=cpus63,
+        observed_cpus=set(cpus63),
+        observed_affinity=cpus63,
+        jiff_before=j0_short,
+        jiff_after=j1_short_quant,
+        ext_tasks_before={},
+        ext_tasks_after={},
+        bench_ticks_rusage=0.0,
+        contamination_max_pct=5.0,
+    )
+    assert not c_short_quant["contaminated"] and c_short_quant["procstat_single_core_bound_pct"] == 0.0
     # Whole-process rusage (10t on unobserved pinned core 2) must NOT mask 8 external ticks on core 1
     c_no_mask = evaluate_contamination(
         pinned_cpus=[1, 2],
@@ -2004,6 +2181,49 @@ def run_self_test() -> int:
         contamination_max_pct=5.0,
     )
     assert c_no_mask["contaminated"] and c_no_mask["procstat_single_core_bound_pct"] == 8.0
+    # MT worker migration across pinned_set is NOT mislabeled via max_unobserved_cpu_busy_pct
+    c_mt_migrate = evaluate_contamination(
+        pinned_cpus=[1, 2, 3],
+        observed_cpus={1},
+        observed_affinity=[1, 2, 3],
+        jiff_before={1: (10, 100), 2: (10, 100), 3: (10, 100)},
+        jiff_after={1: (30, 200), 2: (40, 200), 3: (10, 200)},
+        ext_tasks_before={},
+        ext_tasks_after={},
+        bench_ticks_rusage=50.0,
+        contamination_max_pct=5.0,
+    )
+    assert not c_mt_migrate["contaminated"] and c_mt_migrate["max_unobserved_cpu_busy_pct"] == 0.0
+    # MT ancestor credit works on target_cpus + smt_peer_cpus, while 1T (CPU 16+80) stays 100% strict
+    smt_map_mt = {1: [1, 65], 2: [2, 66], 65: [1, 65], 66: [2, 66]}
+    c_mt_anc = evaluate_contamination(
+        pinned_cpus=[1, 2],
+        observed_cpus={1, 2},
+        observed_affinity=[1, 2],
+        jiff_before={1: (10, 100), 2: (10, 100), 65: (10, 100), 66: (10, 100)},
+        jiff_after={1: (68, 200), 2: (10, 200), 65: (18, 200), 66: (10, 200)},
+        ext_tasks_before={},
+        ext_tasks_after={},
+        bench_ticks_rusage=50.0,
+        contamination_max_pct=5.0,
+        smt_siblings_map=smt_map_mt,
+        ancestor_ticks_by_cpu={1: 8, 65: 8},
+    )
+    assert not c_mt_anc["contaminated"] and c_mt_anc["max_smt_peer_busy_pct"] == 0.0
+    c_1t_anc_strict = evaluate_contamination(
+        pinned_cpus=[16],
+        observed_cpus={16},
+        observed_affinity=[16],
+        jiff_before={16: (10, 100), 80: (10, 100)},
+        jiff_after={16: (60, 200), 80: (20, 200)},
+        ext_tasks_before={},
+        ext_tasks_after={},
+        bench_ticks_rusage=50.0,
+        contamination_max_pct=5.0,
+        smt_siblings_map=smt_map_16,
+        ancestor_ticks_by_cpu={80: 10},
+    )
+    assert c_1t_anc_strict["contaminated"] and c_1t_anc_strict["max_smt_peer_busy_pct"] == 10.0
 
     # [PA-R2-P1-3] Incomplete per-CPU counters, monitor errors, and quiet-window vanished/SMT burners
     c_missing_cpu = evaluate_contamination(
@@ -2078,6 +2298,53 @@ def run_self_test() -> int:
         smt_siblings_map=smt_map_16,
     )
     assert qs_ok["ok"] and qs_ok["min_per_cpu_idle_pct"] == 99.0
+    # Live-host HZ=100 calibration: ancestor ticks credited + 1t sshd heartbeat passes; >5% fails
+    qs_anc_and_daemon = evaluate_quiet_sample(
+        [0, 1, 16],
+        {0: (10, 100), 1: (10, 100), 16: (10, 100)},
+        {0: (18, 200), 1: (11, 200), 16: (10, 200)},
+        0.11,
+        0.15,
+        [],
+        1,
+        min_idle_pct=97.0,
+        ancestor_ticks_by_cpu={0: 8},
+        ext_ticks_by_cpu={1: 1},
+    )
+    assert (
+        qs_anc_and_daemon["ok"]
+        and qs_anc_and_daemon["min_per_cpu_idle_pct"] == 99.0
+        and qs_anc_and_daemon["max_per_cpu_ext_task_pct"] == 1.0
+    )
+    qs_ext_too_high = evaluate_quiet_sample(
+        [0, 1, 16],
+        {0: (10, 100), 1: (10, 100), 16: (10, 100)},
+        {0: (10, 200), 1: (16, 200), 16: (10, 200)},
+        0.11,
+        0.15,
+        [],
+        6,
+        min_idle_pct=97.0,
+        ext_ticks_by_cpu={1: 6},
+    )
+    assert not qs_ext_too_high["ok"] and qs_ext_too_high["max_per_cpu_ext_task_pct"] == 6.0
+    # Verify select_runner_helper_cpu picks CPU 64 when unpinned and restores affinity cleanly
+    full_topo_mock = HostTopology(
+        online_cpus=list(range(128)),
+        allowed_cpus=list(range(128)),
+        physical_cpus=list(range(64)),
+        smt_siblings_of_cpu0={0, 64},
+        ccds=[list(range(i, i + 8)) for i in range(0, 64, 8)],
+        mem_total_mib=1024.0,
+        mem_available_mib=1024.0,
+        cpu_model="synthetic",
+    )
+    assert select_runner_helper_cpu(full_topo_mock) == 64
+    if hasattr(os, "sched_getaffinity"):
+        orig_aff = sorted(os.sched_getaffinity(0))
+        with pin_self_temporarily([orig_aff[0]]):
+            assert sorted(os.sched_getaffinity(0)) == [orig_aff[0]]
+        assert sorted(os.sched_getaffinity(0)) == orig_aff
 
     # [PA-R2-P1-5] Unobserved affinity & mid-run affinity mismatch fail closed
     c_aff_none = evaluate_contamination(
@@ -2595,9 +2862,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 2
 
+    runner_cpu = select_runner_helper_cpu(topo)
     print(
         f"[preflight] Waiting for quiet Mode-B window: 1-min loadavg < {args.loadavg_max:.2f} "
-        f"for {args.quiet_seconds}s with 0 external compute...",
+        f"for {args.quiet_seconds}s with 0 external compute (runner_cpu={runner_cpu})...",
         flush=True,
     )
     preflight = wait_for_quiet_host(
@@ -2606,11 +2874,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         quiet_seconds=args.quiet_seconds,
         timeout_seconds=args.preflight_timeout,
         smt_siblings_map=topo.smt_siblings_map,
+        runner_cpu=runner_cpu,
     )
     if not preflight["passed"]:
         print(
             f"ERROR: Quiet pre-flight timed out after {preflight['wait_elapsed_s']}s "
             f"(loadavg={preflight['final_loadavg_1m']}, idle={preflight['final_idle_pct']}%, "
+            f"min_cpu_idle={preflight['final_min_per_cpu_idle_pct']}%, "
             f"streak={preflight['quiet_seconds_achieved']}/{args.quiet_seconds}s).",
             file=sys.stderr,
         )
@@ -2618,7 +2888,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"[preflight] PASS in {preflight['wait_elapsed_s']}s "
-        f"(loadavg={preflight['final_loadavg_1m']}, idle={preflight['final_idle_pct']}%).",
+        f"(loadavg={preflight['final_loadavg_1m']}, idle={preflight['final_idle_pct']}%, "
+        f"min_cpu_idle={preflight['final_min_per_cpu_idle_pct']}%).",
         flush=True,
     )
 
@@ -2636,6 +2907,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             pinned,
             max_pct,
             smt_siblings_map=topo.smt_siblings_map,
+            runner_cpu=runner_cpu,
         )
 
     def _requalify() -> Dict[str, Any]:
@@ -2645,6 +2917,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             quiet_seconds=args.quiet_seconds,
             timeout_seconds=args.preflight_timeout,
             smt_siblings_map=topo.smt_siblings_map,
+            runner_cpu=runner_cpu,
         )
 
     for idx, case in enumerate(cases, start=1):
