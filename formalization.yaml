@@ -1,0 +1,381 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mathlib-initiative/formalization.yaml/main/schema/formalization.schema.json
+version: "v0.4"
+
+project:
+  name: "TowerLchShardEc"
+  description: >-
+    Lean 4 and Mathlib formalization of nested F_2-subspace vanishing
+    polynomials, Artin-Schreier Cantor chains, and the Lin-Chung-Han (LCH) novel
+    polynomial basis; quadratic and quartic Artin-Schreier tower extensions
+    (GF(2^8) -> GF(2^16) -> GF(2^32)) with single-subfield-collapsed PhiLCH16
+    on the 16-dimensional tower basis in F_{16} and double-subfield-collapsed
+    PhiLCH32 on W_24 subset F_{32}; generalized Reed-Solomon dual parity checks,
+    syndrome-only equivalence, and multi-lane zero-silent-miscorrection
+    guarantees; scaled-Cauchy single-error Moebius ratio inversion, unified
+    shifted Forney modified-syndrome and padded-reversal forward-locator key
+    equations admitting zero evaluation points, and the high-rate zero-tail
+    degree theorem; together with purely symbolic non-vacuity witnesses over
+    GF(256).
+  authors:
+    - "Christopher A. Taylor"
+  license: "Apache-2.0"
+  responsible_maintainers:
+    - "Christopher A. Taylor"
+
+classification:
+  arxiv: ["cs.IT", "math.NT"]
+  msc2020: ["94B05", "94B35", "11T71", "12E20"]
+
+sources:
+  - title: "Mathematical & Algorithmic Foundations of Cheetah-RS"
+    type: "other"
+    relationship: "adapts"
+    authors:
+      - "Christopher A. Taylor"
+    id: "https://github.com/catid/cheetah"
+    location: "math_details.md and docs/math/01-08 (Sections 1-7)"
+    license: "BSD-3-Clause"
+    author_endorsement: "participated"
+    note: >-
+      Adapts and formalizes the algebraic constructions and theorems of the
+      Cheetah-RS erasure-coding library in Lean 4 + Mathlib (with
+      commutative-ring and arbitrary-field generalizations where valid and
+      purely symbolic GF(256) existence witnesses): rank-nullity optimality and
+      conditional affine-shift collapse criterion for subfield-collapsed LCH
+      stages, PhiLCH16 on the 16-element basis of F_{16} and PhiLCH32 on W_24
+      subset F_{32} preserving unit constants (rho_j = kappa_j = 1) and adjacent
+      GF(4) radix-4 pairing across tower seams with exact single/double
+      subfield-collapse classifications, multi-lane zero-silent-miscorrection,
+      syndrome-only equivalence, scaled-Cauchy O(1) single-error Moebius ratio
+      inversion, unified shifted Forney modified-syndrome and |E|-padded
+      reversal forward-locator identities admitting zero evaluation points, and
+      the high-rate zero-tail degree equivalence.
+  - title: "Novel Polynomial Basis and Its Application to Reed-Solomon Erasure Codes"
+    type: "paper"
+    authors:
+      - "Sian-Jheng Lin"
+      - "Wei-Ho Chung"
+      - "Yunghsiang S. Han"
+    id: "https://arxiv.org/abs/1404.3458"
+    location: "IEEE 55th Annual Symposium on Foundations of Computer Science (FOCS 2014), pp. 316-325"
+    relationship: "background"
+    note: >-
+      Primary reference for nested F_2-subspace vanishing polynomials s_j(X) and
+      the normalized Lin-Chung-Han (LCH) novel polynomial basis X_bar_k(X)
+      formalized in Part I.
+  - title: "Novel Polynomial Basis With Fast Fourier Transform and Its Application to Reed-Solomon Erasure Codes"
+    type: "paper"
+    authors:
+      - "Sian-Jheng Lin"
+      - "Tareq Y. Al-Naffouri"
+      - "Yunghsiang S. Han"
+      - "Wei-Ho Chung"
+    id: "https://doi.org/10.1109/TIT.2016.2608892"
+    location: "IEEE Transactions on Information Theory, vol. 62, no. 11, pp. 6284-6299, 2016"
+    relationship: "background"
+    note: >-
+      Journal treatment of additive LCH fast Fourier transforms and systematic
+      Reed-Solomon erasure coding over binary extension fields.
+  - title: "On Arithmetical Algorithms over Finite Fields"
+    type: "paper"
+    authors:
+      - "David G. Cantor"
+    id: "https://doi.org/10.1016/0097-3165(89)90020-4"
+    location: "Journal of Combinatorial Theory, Series A, vol. 50, no. 2, pp. 285-300, 1989"
+    relationship: "background"
+    note: >-
+      Primary reference for the Artin-Schreier Cantor basis chain e_0 = 1,
+      e_k^2 + e_k = e_{k-1} with unit evaluation and derivative constants
+      formalized in cantorChain_unit_normalized_and_independent.
+  - title: "Eine Kennzeichnung der reell abgeschlossenen Körper"
+    type: "paper"
+    authors:
+      - "Emil Artin"
+      - "Otto Schreier"
+    id: "https://doi.org/10.1007/BF02952522"
+    location: "Abhandlungen aus dem Mathematischen Seminar der Universität Hamburg, vol. 5, pp. 225-231, 1927"
+    relationship: "background"
+    note: >-
+      Foundational Artin-Schreier irreducibility criterion for X^2 + X + alpha
+      in characteristic 2 under trace 1 formalized in Part II.
+  - title: "Polynomial Codes over Certain Finite Fields"
+    type: "paper"
+    authors:
+      - "Irving S. Reed"
+      - "Gustave Solomon"
+    id: "https://doi.org/10.1137/0108018"
+    location: "Journal of the Society for Industrial and Applied Mathematics, vol. 8, no. 2, pp. 300-304, 1960"
+    relationship: "background"
+    note: >-
+      Foundational Reed-Solomon polynomial evaluation code construction
+      underlying the generalized Reed-Solomon dual parity-check theorem in
+      Part III.
+  - title: "On Decoding BCH Codes"
+    type: "paper"
+    authors:
+      - "G. David Forney, Jr."
+    id: "https://doi.org/10.1109/TIT.1965.1053825"
+    location: "IEEE Transactions on Information Theory, vol. 11, no. 4, pp. 549-557, 1965"
+    relationship: "background"
+    note: >-
+      Classical erasures-and-errors modified-syndrome key equation generalized
+      to zero-inclusive evaluation domains in Part IV.
+
+related_formalizations: []
+
+status:
+  scope: >-
+    All 12 core definitions in Challenge.lean and TowerLchShardEc/Defs.lean
+    carry complete bodies (zero definition sorrys), and all 21 advertised
+    theorems in Challenge.lean and comparator.json are proved completely and
+    symbolically in Solution.lean (TowerLchShardEc/*) in Lean v4.35.0-rc2 +
+    Mathlib without custom axioms, sorry (confined strictly to Challenge.lean's
+    21 statement stubs), or native_decide. Formalized results cover: (1) Part I
+    — monicity, degree 2^j, F_2-additivity, formal derivative kappa_j, exact
+    kernel V_j, and monic linear-factor product of subspacePoly; F_2-linear
+    independence and unit normalization (rho_j = kappa_j = 1, s_j' = 1) of
+    Artin-Schreier Cantor chains; exact binary degree k of LCH novelBasisPoly
+    under nonzero active stage constants (rho_j != 0 whenever k.testBit j =
+    true) together with monicity when active stages satisfy rho_j = 1; and,
+    under unshifted stage collapse s_j(V_n) subseteq K_sub, both the
+    rank-nullity upper bound n - j <= dim_{F_2} K_sub and the conditional
+    affine-shift collapse equivalence s_j(gamma + V_n) subseteq K_sub <->
+    s_j(gamma) in K_sub; (2) Part II — quadratic Artin-Schreier
+    irreducibility and 1-XOR 256-power Frobenius; PhiLCH16 seam composition
+    s_{8+r} = s_r o s_8 on the 16-element basis of F_{16}, adjacent GF(4)
+    radix-4 pairing across all stages including the j = 7 seam, and exact iff
+    classification s_j(V_n) subseteq F_8 <-> n - j <= 8; quartic Artin-Schreier
+    Frobenius maps on W_24 subset F_{32} (s_8(W_24) subseteq F_{16},
+    s_{16}(W_24) subseteq F_8, W_24 = s_{16}^-1(F_8), and s_{16}(u v) = u
+    notin F_8); and PhiLCH32 double seam compositions, adjacent GF(4) pairing
+    across both seams j = 7, 15, and exact double subfield collapse on W_24
+    into F_8 (n - j <= 8) and F_{16} (n - j <= 16); (3) Part III — equivalence
+    of MDS R x R minor invertibility with R <= N and minimum nonzero codeword
+    weight >= R + 1, plus conditional exact attainment of weight R + 1 whenever
+    R < N; bounded-distance MDS uniqueness (2e + s <= R); multi-lane
+    zero-silent-miscorrection under per-candidate bounded-distance budgets;
+    syndrome-only equivalence (Syn = E_P - G E_D and H_P Syn = H E_comb under
+    P = G D and H_D + H_P G = 0); and affine GRS dual orthogonality and MDS
+    invertibility; (4) Part IV — characteristic-2 scaled-Cauchy O(1)
+    single-error Moebius ratio inversion (with data-index uniqueness when x is
+    injective); unified shifted Forney modified-syndrome erasure annihilation
+    and key equation / |E|-padded reversal forward locator admitting 0 in
+    xi(I_er union E); top-coefficient vanishing (m <= k < T) in any
+    degree-graded polynomial basis deg (B k) = k (applicable to LCH
+    novelBasisPoly via novelBasisPoly_degree_and_monic); and the high-rate
+    zero-tail degree equivalence deg z < u + (|B_0| - R) (u = |U_D| + |U_P|,
+    R = |I_par|); and (5) Part V — purely symbolic existence witnesses over
+    GaloisField 2 8 for the full F_8 -> F_{16} -> F_{32} PhiLCH16/PhiLCH32
+    tower and for a coupled systematic 12+4 affine GRS / LCH code
+    simultaneously exercising shifted Forney at 2e + s = 4 with y_0 = 0,
+    single-error Moebius inversion, and high-rate zero-tail polynomial
+    recovery. Hardware SIMD instruction-count models, cache-tiling throughput
+    bounds, and probabilistic Cantor-Zassenhaus root-finding runtime bounds are
+    outside the scope of this algebraic formalization.
+  sorry_count: 0
+  sorry_in_definitions: 0
+  axioms: ["propext", "Quot.sound", "Classical.choice"]
+
+automation:
+  methods:
+    - method: "agent"
+      models: ["gemini-4-carbon-high", "gpt-6.3-astra"]
+      framework: "Antigravity + Codex CLI"
+      tool_setup: >-
+        Lean v4.35.0-rc2 + Mathlib v4.35.0-rc2 with iterative lake build
+        elaboration, independent Phase-A/Phase-B cross-model statement-fidelity
+        and proof audits, and three-kernel verification via lake comparator
+        (Lean default kernel, nanoda, and con-ron).
+      cost:
+        wall_time: "~1.5 hours"
+        spend_usd: "subscription-based"
+        hardware: "local Linux x86_64 workstation"
+      prompting_notes: >-
+        Two-phase formalization workflow: two-round Phase-A statement-fidelity,
+        strengthened iff/converse, and symbolic non-vacuity lock on
+        Challenge.lean prior to completing Phase-B symbolic proofs and
+        three-kernel comparator verification.
+  spend_usd: "subscription-based"
+  notes: >-
+    AI-assisted formalization and cross-model adversarial review under human
+    direction, verified independently by Lean's default kernel, nanoda, and
+    con-ron.
+
+fidelity:
+  divergences: >-
+    Generalizes ring and field hypotheses according to exact algebraic
+    requirements: syndrome_only_equivalence,
+    shifted_forney_modified_syndrome_identity, and
+    shifted_forney_key_equation_and_forward_locator are proved over arbitrary
+    CommRing (with DecidableEq on indices and ring elements where nonzero
+    filtering is used); mdsParityCheck_minWeight_iff,
+    bounded_distance_mds_unique, multiLane_zero_silent_miscorrection,
+    grs_dual_orthogonality_and_mds, and degreeGradedBasis_top_coeffs_zero_iff
+    are proved over an arbitrary Field of any characteristic (with DecidableEq
+    for Hamming-weight filtering); subspacePoly_monic_additive_and_deriv,
+    novelBasisPoly_degree_and_monic, and
+    scaled_cauchy_single_error_moebius_inversion are proved over any
+    characteristic-2 field ([Field] [CharP 2]); and subspacePoly_ker_and_prod,
+    cantorChain_unit_normalized_and_independent,
+    subspace_stage_collapse_finrank_bound, highRate_zero_tail_degree_iff, and
+    the Part-II Artin-Schreier tower theorems are proved over characteristic-2
+    fields carrying [Algebra (ZMod 2) _] (plus [DecidableEq] for finite-set
+    partitions in highRate_zero_tail_degree_iff). In
+    shifted_forney_key_equation_and_forward_locator, the formal statement over
+    CommRing proves sigma(0) = 1, deg sigma <= |E|, the bounded key-equation
+    congruence X^(R - |I_er|) | sigma * S_tilde - Omega with deg Omega < |E|
+    under 2 |E| + |I_er| <= R, and the unconditional |E|-padded reversal
+    identity sum_{k=0}^{|E|} sigma_{|E| - k} X^k = prod_{i in E} (X - xi_i);
+    the strict degree drop deg sigma = |E| - 1 (with sigma_{|E|} = 0) when
+    0 in xi(E) is the specialization to pairwise-distinct points over a field
+    or domain. In highRate_zero_tail_degree_iff (Theorem 6.2, §6.4), for z
+    (deg z < |B_0|) interpolating Syn(y) Lambda_B(y) on y in I_par (R =
+    |I_par|) and 0 on B_0 \ I_par with u = |U_D| + |U_P| <= R, the theorem
+    characterizes deg z < u + (|B_0| - R) as necessary and sufficient for the
+    existence of an error codeword polynomial P_err of degree < |W| - |I_par| -
+    |I_punc| vanishing on (I_data \ U_D) union I_short and agreeing with Syn on
+    clean parities I_par \ U_P. In Part V, nonvacuous_tower_phiLCH16_and_phiLCH32
+    constructs the trace-1 element alpha, 8-step Cantor chain e, and
+    quadratic/quartic AdjoinRoot extensions F_{16} and F_{32} symbolically over
+    GaloisField 2 8, while nonvacuous_shard_ec_moebius_and_zero_tail_gf256
+    separately constructs a coupled systematic 12+4 affine GRS / LCH code on
+    V_4 subset GaloisField 2 8 without hardcoding hexadecimal AES byte tables.
+
+review:
+  status: "self-assessed"
+  reviewers:
+    - "gpt-6.3-astra (independent Phase-A statement-fidelity and Phase-B proof audit)"
+  notes: >-
+    Two-round Phase-A statement-fidelity review added
+    shifted_forney_key_equation_and_forward_locator and
+    novelBasisPoly_degree_and_monic, generalized
+    degreeGradedBasis_top_coeffs_zero_iff to arbitrary degree-graded polynomial
+    families deg (B k) = k, upgraded phiLCH16_seam_and_subfield_collapse and
+    phiLCH32_seam_and_double_subfield_collapse to exact iff stage-collapse
+    classifications with universal adjacent GF(4) radix-4 pairing, added the
+    affine-shift collapse iff to subspace_stage_collapse_finrank_bound, added
+    W_24 = s_{16}^-1(F_8) and s_{16}(u v) = u notin F_8 to
+    phiLCH32_quartic_frobenius_and_W24_maps, added conditional R < N
+    minimum-weight R + 1 attainment to mdsParityCheck_minWeight_iff, added
+    injective-x data-index uniqueness to
+    scaled_cauchy_single_error_moebius_inversion, and coupled the Part-V 12+4
+    witness across Parts I, III, and IV. Phase B verified complete symbolic
+    proofs of all 21 theorems across Lean's default kernel, nanoda, and
+    con-ron, while the two Part-V symbolic witnesses directly instantiate the
+    full F_8 -> F_{16} -> F_{32} PhiLCH16/PhiLCH32 tower hypotheses and a
+    Zero-Spillover (I_par = B_0, U_P = empty) 12+4 affine GRS / LCH instance
+    exercising shifted Forney at 2e + s = 4 with y_0 = 0, single-error Moebius
+    inversion, and zero-tail recovery.
+
+alignment:
+  namespace: "TowerLchShardEc"
+  statements:
+    - source: "Part I (§3.2): Subspace Vanishing Polynomial Monicity, F_2-Additivity, and Formal Derivative"
+      lean: "TowerLchShardEc.subspacePoly_monic_additive_and_deriv"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any characteristic-2 field, proves monicity, natDegree = 2^j, s_j(0) = 0, F_2-additivity, and s_j' = kappa_j (with s_j' = 1 when rho_k = 1 for k < j)."
+    - source: "Part I (§3.2): Subspace Vanishing Polynomial Kernel and Linear-Factor Product"
+      lean: "TowerLchShardEc.subspacePoly_ker_and_prod"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves rho_k != 0 (k < j), finrank_{F_2} V_j = j, ker s_j = V_j, and s_j(X) = prod_{z in V_j} (X - z)."
+    - source: "Part I (§3.2): Artin-Schreier Cantor Chain Unit Normalization and Independence"
+      lean: "TowerLchShardEc.cantorChain_unit_normalized_and_independent"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves F_2-linear independence and rho_j = kappa_j = 1, s_j' = 1 across an m-step Cantor chain."
+    - source: "Part I (§3.2): LCH Novel Polynomial Basis Degree Grading and Unit-Normalized Monicity"
+      lean: "TowerLchShardEc.novelBasisPoly_degree_and_monic"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves degree = k and natDegree = k when rho_j != 0 on active bits of k, and monicity when active bits satisfy rho_j = 1."
+    - source: "Part I (Theorem 4.1(1), Theorem 4.2 & §4.1): Subfield Stage-Collapse Rank-Nullity Bound and Affine-Shift Criterion"
+      lean: "TowerLchShardEc.subspace_stage_collapse_finrank_bound"
+      module: "Challenge"
+      status: "proved"
+      note: "Under s_j(V_n) subseteq K_sub, proves both n - j <= finrank_{F_2} K_sub and (forall gamma, s_j(gamma + V_n) subseteq K_sub <-> s_j(gamma) in K_sub)."
+    - source: "Part II (§2.2): Quadratic Artin-Schreier Irreducibility and 1-XOR Frobenius"
+      lean: "TowerLchShardEc.artinSchreier_irreducible_and_frobenius"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves X^2 + X + alpha irreducible over |F_8| = 256 when Tr(alpha) = 1, with u^256 = u + 1 and (a_0 + a_1 u)^256 + (a_0 + a_1 u) = a_1."
+    - source: "Part II (Theorem 4.1, §4.1): PhiLCH16 Seam Composition and Exact Subfield-Collapse Classification"
+      lean: "TowerLchShardEc.phiLCH16_seam_and_subfield_collapse"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves 16-element F_2-independence in F_{16}, s_8 = X^256 + X, s_{8+r} = s_r o s_8, rho_j = kappa_j = 1, adjacent GF(4) pairing, and s_j(V_n) subseteq F_8 <-> n - j <= 8."
+    - source: "Part II (§2.3, §4.3): Quartic Artin-Schreier Tower Frobenius and W_24 Characterization"
+      lean: "TowerLchShardEc.phiLCH32_quartic_frobenius_and_W24_maps"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves v^256 = v + u, v^65536 = v + 1, 24-element independence, s_8(W_24) subseteq F_{16}, W_24 = s_{16}^-1(F_8), and s_{16}(u v) = u notin F_8."
+    - source: "Part II (Theorem 4.2, §4.3): PhiLCH32 Seam Compositions and Exact Double Subfield Collapse"
+      lean: "TowerLchShardEc.phiLCH32_seam_and_double_subfield_collapse"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves double seam compositions on W_24, adjacent GF(4) pairing across all stages including j = 7, 15, and exact iff collapse into F_8 (n - j <= 8) and F_{16} (n - j <= 16)."
+    - source: "Part III (§5.1): Singleton / MDS Parity-Check Minimum-Distance Equivalence and Attainment"
+      lean: "TowerLchShardEc.mdsParityCheck_minWeight_iff"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves IsMDSParityCheck H <-> (R <= N and minimum nonzero codeword weight >= R + 1), plus exact weight-(R + 1) attainment whenever R < N."
+    - source: "Part III (Theorem 5.1(1), §5.1): Bounded-Distance MDS Uniqueness"
+      lean: "TowerLchShardEc.bounded_distance_mds_unique"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves c_1 = c_2 for any codewords agreeing with rx outside I_er union E_1 and I_er union E_2 under 2 |E_1| + |I_er| <= R and 2 |E_2| + |I_er| <= R."
+    - source: "Part III (Theorem 6.1(1), §6.1): Multi-Lane Zero-Silent-Miscorrection"
+      lean: "TowerLchShardEc.multiLane_zero_silent_miscorrection"
+      module: "Challenge"
+      status: "proved"
+      note: "Under H_D + H_P G = 0, MDS [H_D | H_P], 2 |E_true| + |I_er| <= R, 2 |E_hat| + |I_er| <= R, support bounds, and equal residuals E_P - G E_D on all lanes, proves E_comb_hat = E_comb_true."
+    - source: "Part III (Theorem 5.2, §5.2): Syndrome-Only Equivalence"
+      lean: "TowerLchShardEc.syndrome_only_equivalence"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any CommRing, proves Syn = E_P - G E_D and H_P Syn = H E_comb from P = G D and H_D + H_P G = 0."
+    - source: "Part III (§5.2, Proof of GRS Duality): Affine GRS Dual Parity-Check Orthogonality and MDS"
+      lean: "TowerLchShardEc.grs_dual_orthogonality_and_mds"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves W'(xi_i) != 0, v_i = (g_i W'(xi_i))^-1 != 0, MDS minor invertibility, and H (g * f(xi)) = 0 for deg f < K."
+    - source: "Part IV (Proposition 6.1(2), §6.2): Scaled-Cauchy Single-Error Moebius Ratio Inversion"
+      lean: "TowerLchShardEc.scaled_cauchy_single_error_moebius_inversion"
+      module: "Challenge"
+      status: "proved"
+      note: "In characteristic 2, proves Syn_0, Syn_1 != 0, 1 + rho != 0, (y_0 + rho y_1) / (1 + rho) = x_{j*}, and uniqueness across all data indices j when x is injective."
+    - source: "Part IV (§6.2): Unified Shifted Forney Modified Syndrome Identity"
+      lean: "TowerLchShardEc.shifted_forney_modified_syndrome_identity"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any CommRing, proves (Gamma * S_poly).coeff (|I_er| + t) = sum_{i in E} v_i Delta_i A_er(xi_i) xi_i^t whenever |I_er| + t < R, including 0 in xi(I_er)."
+    - source: "Part IV (§6.2-§6.3): Shifted Forney Key Equation and Padded-Reversal Forward Locator"
+      lean: "TowerLchShardEc.shifted_forney_key_equation_and_forward_locator"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any CommRing under 2 |E| + |I_er| <= R, proves sigma(0) = 1, deg sigma <= |E|, deg Omega < |E| key-equation congruence mod X^(R - |I_er|), and exact |E|-padded reversal prod_{i in E} (X - xi_i)."
+    - source: "Part IV (§§3.2, 6.4): Degree-Graded Basis Zero-Tail Equivalence"
+      lean: "TowerLchShardEc.degreeGradedBasis_top_coeffs_zero_iff"
+      module: "Challenge"
+      status: "proved"
+      note: "For any basis deg (B k) = k (k < T) and threshold m <= T, proves deg (sum_{k < T} c_k B_k) < m <-> (forall m <= k < T, c_k = 0); applies to LCH novelBasisPoly via novelBasisPoly_degree_and_monic."
+    - source: "Part IV (Theorem 6.2, §6.4): Unified High-Rate Zero-Tail Degree Equivalence"
+      lean: "TowerLchShardEc.highRate_zero_tail_degree_iff"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves deg z < u + (|B_0| - R) (u = |U_D| + |U_P|, R = |I_par|) iff existence of P_err with deg P_err < |W| - |I_par| - |I_punc|, P_err = 0 on (I_data \\ U_D) union I_short, and P_err = Syn on I_par \\ U_P."
+    - source: "Part V: Symbolic Existence Witness for the Artin-Schreier Tower, PhiLCH16, and PhiLCH32"
+      lean: "TowerLchShardEc.nonvacuous_tower_phiLCH16_and_phiLCH32"
+      module: "Challenge"
+      status: "proved"
+      note: "Symbolic existence witness over GaloisField 2 8 (|F_8| = 256, |F_{16}| = 65536, |F_{32}| = 2^32) for PhiLCH16 and PhiLCH32."
+    - source: "Part V: Symbolic Existence Witness for Coupled 12+4 Shard-EC, Moebius, Shifted Forney, and Zero-Tail Code"
+      lean: "TowerLchShardEc.nonvacuous_shard_ec_moebius_and_zero_tail_gf256"
+      module: "Challenge"
+      status: "proved"
+      note: "Symbolic existence witness over GaloisField 2 8 for a systematic 12+4 affine GRS / LCH code simultaneously exercising shifted Forney (with y_0 = 0), Moebius inversion, and zero-tail recovery."
+
+acknowledgements: >-
+  Built on Lean 4, Mathlib4, Cheetah-RS, and the Palomar Registry template and
+  multi-kernel comparator infrastructure (Lean kernel, nanoda, and con-ron).
