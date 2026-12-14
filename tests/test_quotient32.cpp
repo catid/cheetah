@@ -159,7 +159,9 @@ struct AlignedShards {
                     p[b] = static_cast<uint8_t>(s & 0xFFu);
                 }
             } else {
-                // Fast deterministic fill with non-uniform head/middle/tail words
+                // Fast deterministic fill with non-uniform head/middle/tail words.
+                // Mix i >> 8 and i >> 16 into the interior byte so mod-256 shard groups never cancel!
+                s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
                 std::memset(p, static_cast<int>(s & 0xFFu), shard_bytes);
                 for (size_t b = 0u; b < size_t{128u} && b < shard_bytes; ++b) {
                     s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
@@ -3064,6 +3066,220 @@ void test_cycle1_c3d_w2_and_non_gfni_shear(const std::vector<IsaEntry>& isas,
                 CHECK(cheetah_plan_create(K, M, 4096u, &opts, &p8) == CHEETAH_SUCCESS);
                 CHECK(cheetah_plan_workspace_bytes(p8, 4096u) == exp_ws8);
                 cheetah_plan_destroy(p8);
+            }
+        }
+    }
+    // ========================================================================
+    // 11. Cycle-2 Author B: S=64 256-Shard Pure-GF8 Deferred-Shear Encoder &
+    //     DualVandermonde / SubfieldBarycentric PreparedRepairPlan (e=1..16, All ISAs)
+    // ========================================================================
+    std::printf("  [Cycle-2] S=64 pure-GF8 deferred-shear encode (T=4..128, 1T/MT/DriverB) & "
+                "DualVandermonde/SubfieldBarycentric e=1..16...\n");
+    {
+        // (a) S=64 256-shard pure-GF8 deferred-shear encode across T in {4, 8, 16, 32, 64, 128}
+        //     covering exact-block K, partial-tail K, affine_shift in {0, 0x13, 0x10005}, 1T, MT,
+        //     multi-256-group K > 4096 (both gamma=0 deferred-shear AND gamma=0x10005), and Driver B!
+        //     Reference oracle uses encode_slice_zero_null (u8==nullptr -> bypasses encode_s64_defer256_range!).
+        auto encode_s64_ref_independent = [&](const Regime2BTowerLCH32& ref_c,
+                                              AlignedShards& ref_sh,
+                                              CodecWorkspace& rws,
+                                              uint32_t K, uint32_t M, size_t S) {
+            std::vector<const void*> vdp(K);
+            std::vector<uint8_t*> rpp(M);
+            for (uint32_t j = 0u; j < K; ++j) vdp[j] = ref_sh.ptrs[j];
+            for (uint32_t r = 0u; r < M; ++r) {
+                rpp[r] = ref_sh.ptrs[K + r];
+                std::memset(rpp[r], 0xCC, S);
+            }
+            CHECK(ref_c.encode_slice_zero_null(vdp.data(), 0u, rpp.data(), S, rws, nullptr) ==
+                  CodecStatus::Ok);
+            std::vector<const void*> vpp(M);
+            for (uint32_t r = 0u; r < M; ++r) vpp[r] = ref_sh.ptrs[K + r];
+            CodecWorkspace vws;
+            vws.ensure(ref_c.verify_workspace_bytes(S), false, false);
+            bool v_match = false;
+            CHECK(ref_c.verify_fused(vdp.data(), vpp.data(), S, vws, v_match, nullptr) ==
+                  CodecStatus::Ok);
+            CHECK(v_match);
+        };
+        const uint32_t t_list[] = {4u, 8u, 16u, 32u, 64u, 128u};
+        const uint32_t s64_shifts[] = {0u, 0x13u, 0x10005u};
+        for (uint32_t T : t_list) {
+            const uint32_t k_cases[2] = {T * 10u, T * 9u + 3u};  // exact & partial tail!
+            for (int kc = 0; kc < 2; ++kc) {
+                const uint32_t K = k_cases[kc];
+                const uint32_t M = T;
+                const uint32_t N = K + M;
+                constexpr size_t S = 64u;
+                const uint32_t ashift = s64_shifts[(T + static_cast<uint32_t>(kc)) % 3u];
+                for (uint32_t cur_shift : (T == 16u || T == 64u)
+                                              ? std::vector<uint32_t>{0u, 0x13u, 0x10005u}
+                                              : std::vector<uint32_t>{ashift}) {
+                    AlignedShards ref(N, S);
+                    ref.fill_deterministic(K, 0xC2640000u ^ (T << 8u) ^ K ^ cur_shift);
+                    ScheduleConfig ref_sc = make_regime2b32_config(N, K, 1u, 4096u);
+                    ref_sc.basis.affine_shift = cur_shift;
+                    Regime2BTowerLCH32 ref_c(ref_sc, isas[0].kt);
+                    CodecWorkspace rws = make_workspace(ref_c, S, false, false);
+                    encode_s64_ref_independent(ref_c, ref, rws, K, M, S);
+
+                    AlignedShards work(N, S);
+                    for (const auto& isa : isas) {
+                        const std::vector<uint32_t> nts = (eff_mt > 1u)
+                            ? std::vector<uint32_t>{1u, eff_mt}
+                            : std::vector<uint32_t>{1u};
+                        for (uint32_t nt : nts) {
+                            PinnedThreadPool* pl = (nt > 1u) ? pool.get() : nullptr;
+                            ScheduleConfig sc = make_regime2b32_config(N, K, nt, 4096u);
+                            sc.basis.affine_shift = cur_shift;
+                            Regime2BTowerLCH32 codec(sc, isa.kt);
+                            CodecWorkspace ws = make_workspace(codec, S, false, false);
+                            work.copy_from(ref);
+                            for (uint32_t r = 0u; r < M; ++r) std::memset(work.ptrs[K + r], 0xEE, S);
+                            encode_shards(codec, work, ws, pl);
+                            for (uint32_t r = 0u; r < M; ++r) {
+                                CHECK(std::memcmp(work.ptrs[K + r], ref.ptrs[K + r], S) == 0);
+                            }
+                            // Exercise Driver B encode_private_reduce_with_scratch on exact-block MT
+                            // (including affine_shift != 0!), and assert UnsupportedConfig on partial tail!
+                            if (pl != nullptr && T <= 64u && isa.kt == best_kt) {
+                                const size_t sc_sz = size_t{16384u} + static_cast<size_t>(nt) * T * size_t{256u};
+                                AlignedBuffer sc_buf = allocate_aligned_buffer(sc_sz, false, false);
+                                std::vector<const uint8_t*> dp(K);
+                                std::vector<uint8_t*> pp(M);
+                                for (uint32_t j = 0u; j < K; ++j) dp[j] = work.ptrs[j];
+                                for (uint32_t r = 0u; r < M; ++r) {
+                                    pp[r] = work.ptrs[K + r];
+                                    std::memset(pp[r], 0xA5, S);
+                                }
+                                const CodecStatus drv_st = codec.encode_private_reduce_with_scratch(
+                                    dp.data(), pp.data(), S, ws, sc_buf.ptr, sc_sz, pl);
+                                if (kc == 0) {
+                                    CHECK(drv_st == CodecStatus::Ok);
+                                    for (uint32_t r = 0u; r < M; ++r) {
+                                        CHECK(std::memcmp(work.ptrs[K + r], ref.ptrs[K + r], S) == 0);
+                                    }
+                                } else {
+                                    CHECK(drv_st == CodecStatus::UnsupportedConfig);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Multi-256-group S=64 cases (K = 4096 + 64 exact [1T/MT/DriverB] & K = 4096 + 3 partial [1T/MT]):
+        //   - cur_shift = 0u genuinely hits encode_s64_defer256_range + align_grp_cuts across 16+ 256-shard groups!
+        //   - cur_shift = 0x10005u verifies shifted multi-256-group fallback parity!
+        if (!san) {
+            constexpr uint32_t Mm = 64u;
+            constexpr size_t Sm = 64u;
+            for (uint32_t cur_shift : {uint32_t{0u}, uint32_t{0x10005u}}) {
+                for (uint32_t Km : {uint32_t{4096u + 64u}, uint32_t{4096u + 3u}}) {
+                    const uint32_t Nm = Km + Mm;
+                    AlignedShards ref_m(Nm, Sm);
+                    ref_m.fill_deterministic(Km, 0xC2409600u ^ Km ^ cur_shift);
+                    ScheduleConfig rsc = make_regime2b32_config(Nm, Km, 1u, 4096u);
+                    rsc.basis.affine_shift = cur_shift;
+                    Regime2BTowerLCH32 ref_mc(rsc, isas[0].kt);
+                    CodecWorkspace rmws = make_workspace(ref_mc, Sm, false, false);
+                    encode_s64_ref_independent(ref_mc, ref_m, rmws, Km, Mm, Sm);
+
+                    AlignedShards work_m(Nm, Sm);
+                    for (const auto& isa : isas) {
+                        for (uint32_t nt : (eff_mt > 1u) ? std::vector<uint32_t>{1u, eff_mt}
+                                                         : std::vector<uint32_t>{1u}) {
+                            PinnedThreadPool* pl = (nt > 1u) ? pool.get() : nullptr;
+                            ScheduleConfig sc = make_regime2b32_config(Nm, Km, nt, 4096u);
+                            sc.basis.affine_shift = cur_shift;
+                            Regime2BTowerLCH32 codec(sc, isa.kt);
+                            CodecWorkspace ws = make_workspace(codec, Sm, false, false);
+                            work_m.copy_from(ref_m);
+                            for (uint32_t r = 0u; r < Mm; ++r) std::memset(work_m.ptrs[Km + r], 0xEE, Sm);
+                            encode_shards(codec, work_m, ws, pl);
+                            for (uint32_t r = 0u; r < Mm; ++r) {
+                                CHECK(std::memcmp(work_m.ptrs[Km + r], ref_m.ptrs[Km + r], Sm) == 0);
+                            }
+                            if (pl != nullptr && (Km % Mm) == 0u && isa.kt == best_kt) {
+                                const size_t sc_sz = size_t{16384u} + static_cast<size_t>(nt) * Mm * size_t{256u};
+                                AlignedBuffer sc_buf = allocate_aligned_buffer(sc_sz, false, false);
+                                std::vector<const uint8_t*> dp(Km);
+                                std::vector<uint8_t*> pp(Mm);
+                                for (uint32_t j = 0u; j < Km; ++j) dp[j] = work_m.ptrs[j];
+                                for (uint32_t r = 0u; r < Mm; ++r) {
+                                    pp[r] = work_m.ptrs[Km + r];
+                                    std::memset(pp[r], 0x5A, Sm);
+                                }
+                                CHECK(codec.encode_private_reduce_with_scratch(
+                                          dp.data(), pp.data(), Sm, ws, sc_buf.ptr, sc_sz, pl) ==
+                                      CodecStatus::Ok);
+                                for (uint32_t r = 0u; r < Mm; ++r) {
+                                    CHECK(std::memcmp(work_m.ptrs[Km + r], ref_m.ptrs[Km + r], Sm) == 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // (b) Pillar 3: DualVandermonde (row-0 XOR + te-1 packed sub16 for e=1,2,3,4,5,8,16)
+        //     & SubfieldBarycentric (min_sub16_e=3 + L2 demand-warm at S=4096) across ALL host ISAs!
+        const struct { uint32_t K; uint32_t M; size_t S; } p3_cases[] = {
+            {300u, 16u, 4096u},   // DualVandermonde (M == T == 16, S = 4096 -> demand-warm & row-0 XOR)
+            {300u, 16u, 192u},    // DualVandermonde with 64B tail
+            {300u, 20u, 4096u},   // SubfieldBarycentric (M != T, S = 4096 -> 4-way L2 demand-warm!)
+            {300u, 20u, 192u},    // SubfieldBarycentric with 64B tail
+        };
+        for (const auto& pc : p3_cases) {
+            if (san && pc.S >= 4096u) continue;
+            const uint32_t N = pc.K + pc.M;
+            AlignedShards ref(N, pc.S);
+            // Full per-byte xorshift32 fill (non-periodic interior: zero mod-256 XOR cancellation!)
+            for (uint32_t i = 0u; i < pc.K; ++i) {
+                uint32_t s = (0xC2030000u ^ pc.M ^ static_cast<uint32_t>(pc.S)) ^
+                             (i * 0x9E3779B9u + 0x13579BDFu);
+                if (s == 0u) s = 0xA5A55A5Au;
+                uint8_t* p = ref.ptrs[i];
+                for (size_t b = 0u; b < pc.S; ++b) {
+                    s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
+                    p[b] = static_cast<uint8_t>(s & 0xFFu);
+                }
+            }
+            if (pc.K > 256u && pc.S >= 4096u) {
+                CHECK(std::memcmp(ref.ptrs[0] + 128u, ref.ptrs[256] + 128u, pc.S - 256u) != 0);
+                uint8_t xor_or = 0u;
+                for (size_t b = 128u; b < pc.S - 128u; ++b) {
+                    uint8_t acc_b = 0u;
+                    for (uint32_t i = 0u; i < 256u; ++i) acc_b ^= ref.ptrs[i][b];
+                    xor_or |= acc_b;
+                }
+                CHECK(xor_or != 0u);
+            }
+            Regime2BTowerLCH32 ref_c(make_regime2b32_config(N, pc.K, 1u, 4096u), isas[0].kt);
+            CodecWorkspace rws = make_workspace(ref_c, pc.S, false, false);
+            encode_shards(ref_c, ref, rws, nullptr);
+
+            AlignedShards work(N, pc.S);
+            work.copy_from(ref);
+            for (const auto& isa : isas) {
+                for (uint32_t nt : (eff_mt > 1u && pc.S >= 4096u)
+                                       ? std::vector<uint32_t>{1u, eff_mt}
+                                       : std::vector<uint32_t>{1u}) {
+                    PinnedThreadPool* pl = (nt > 1u) ? pool.get() : nullptr;
+                    Regime2BTowerLCH32 codec(make_regime2b32_config(N, pc.K, nt, 4096u), isa.kt);
+                    CodecWorkspace ws = make_workspace(codec, pc.S, false, false);
+                    for (uint32_t e : {1u, 2u, 3u, 4u, 5u, 8u, 16u}) {
+                        std::vector<uint8_t> m(N, 0u);
+                        for (uint32_t i = 0u; i < e; ++i) m[(i * 17u + 3u) % pc.K] = 1u;
+                        verify_decode_and_prepared(codec, ref, work, m,
+                                                   DecodeMode::RecoverDataOnly, ws, pl, true);
+                        if (pc.M == 16u && (e == 2u || e == 4u || e == 16u)) {
+                            verify_decode_and_prepared(codec, ref, work, m,
+                                                       DecodeMode::RecoverAllErased, ws, pl, true);
+                        }
+                    }
+                }
             }
         }
     }

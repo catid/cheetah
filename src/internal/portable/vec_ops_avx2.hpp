@@ -1387,6 +1387,101 @@ struct Avx2LutOps {
         for (; i < nbytes; ++i) dst[i] = static_cast<uint8_t>(a[i] ^ b[i]);
     }
 
+    CHEETAH_NOINLINE static void xor_accum_multi(uint8_t* __restrict dst,
+                                                 const uint8_t* const* __restrict srcs,
+                                                 uint32_t count,
+                                                 size_t nbytes,
+                                                 bool first_batch) noexcept {
+        if (nbytes == 0u) return;
+        if (count == 0u) {
+            if (first_batch) std::memset(dst, 0, nbytes);
+            return;
+        }
+        if (nbytes == 64u) {
+            __m256i a0 = first_batch ? _mm256_setzero_si256()
+                                     : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst));
+            __m256i a1 = first_batch ? _mm256_setzero_si256()
+                                     : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 32u));
+            for (uint32_t j = 0u; j < count; ++j) {
+                const uint8_t* sp = srcs[j];
+                a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)));
+                a1 = _mm256_xor_si256(a1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)));
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), a0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 32u), a1);
+            return;
+        }
+        uint32_t jb = 0u;
+        for (; count - jb >= 4u; jb += 4u) {
+            const bool fb = first_batch && (jb == 0u);
+            const uint8_t* s0 = srcs[jb];
+            const uint8_t* s1 = srcs[jb + 1u];
+            const uint8_t* s2 = srcs[jb + 2u];
+            const uint8_t* s3 = srcs[jb + 3u];
+            size_t pos = 0u;
+            for (; nbytes - pos >= 128u; pos += 128u) {
+                __m256i a0 = fb ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos))
+                                : _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos)),
+                                                   _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos)));
+                __m256i a1 = fb ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos + 32u))
+                                : _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos + 32u)),
+                                                   _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos + 32u)));
+                __m256i a2 = fb ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos + 64u))
+                                : _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos + 64u)),
+                                                   _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos + 64u)));
+                __m256i a3 = fb ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos + 96u))
+                                : _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos + 96u)),
+                                                   _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos + 96u)));
+                a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos)));
+                a1 = _mm256_xor_si256(a1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos + 32u)));
+                a2 = _mm256_xor_si256(a2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos + 64u)));
+                a3 = _mm256_xor_si256(a3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos + 96u)));
+                a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + pos)));
+                a1 = _mm256_xor_si256(a1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + pos + 32u)));
+                a2 = _mm256_xor_si256(a2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + pos + 64u)));
+                a3 = _mm256_xor_si256(a3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + pos + 96u)));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos),
+                                    _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + pos))));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 32u),
+                                    _mm256_xor_si256(a1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + pos + 32u))));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 64u),
+                                    _mm256_xor_si256(a2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + pos + 64u))));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos + 96u),
+                                    _mm256_xor_si256(a3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + pos + 96u))));
+            }
+            for (; nbytes - pos >= 32u; pos += 32u) {
+                __m256i a0 = fb ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos));
+                a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos)));
+                a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos)));
+                a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + pos)));
+                a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + pos)));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), a0);
+            }
+            for (; pos < nbytes; ++pos) {
+                const uint8_t b = fb ? uint8_t{0u} : dst[pos];
+                dst[pos] = static_cast<uint8_t>(b ^ s0[pos] ^ s1[pos] ^ s2[pos] ^ s3[pos]);
+            }
+        }
+        if (jb < count) {
+            const bool fb = first_batch && (jb == 0u);
+            size_t pos = 0u;
+            for (; nbytes - pos >= 32u; pos += 32u) {
+                __m256i a0 = fb ? _mm256_setzero_si256()
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + pos));
+                for (uint32_t j = jb; j < count; ++j) {
+                    a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[j] + pos)));
+                }
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), a0);
+            }
+            for (; pos < nbytes; ++pos) {
+                uint8_t acc = fb ? uint8_t{0u} : dst[pos];
+                for (uint32_t j = jb; j < count; ++j) acc ^= srcs[j][pos];
+                dst[pos] = acc;
+            }
+        }
+    }
+
     // ========================================================================
     // Multi-Row GF(2^16) Matmul (XFER-02: M*K -> K hoisted deinterleave, <=11 YMMs)
     // ========================================================================

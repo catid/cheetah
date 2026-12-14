@@ -19,11 +19,11 @@ option(CHEETAH_BUILD_PGO_TRAIN "Build Cheetah multi-ISA PGO training driver (pgo
 option(CHEETAH_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 option(CHEETAH_ENABLE_POOL_DIAG "Enable opt-in thread-pool wakeup diagnostics (Hooks-OFF by default)" OFF)
-set(CHEETAH_PGO_MODE "OFF" CACHE STRING "Deterministic -fno-lto PGO mode: OFF, GENERATE, or USE")
-set_property(CACHE CHEETAH_PGO_MODE PROPERTY STRINGS OFF GENERATE USE)
+set(CHEETAH_PGO_MODE "OFF" CACHE STRING "Deterministic -fno-lto PGO mode: OFF, GENERATE (or GEN), or USE")
+set_property(CACHE CHEETAH_PGO_MODE PROPERTY STRINGS OFF GENERATE GEN USE)
 set(CHEETAH_PGO_DIR "" CACHE PATH "Directory for PGO profile data (.gcda for GCC, .profraw/merged.profdata for Clang)")
 set(CHEETAH_PGO_PROFILE "" CACHE FILEPATH "Optional explicit Clang merged .profdata path for CHEETAH_PGO_MODE=USE (defaults to <CHEETAH_PGO_DIR>/merged.profdata)")
-option(CHEETAH_PGO_EXCLUDE_ZMM_LEAVES "Omit PGO flags on AVX-512 ZMM leaf kernel TUs to prevent ZMM register spills" OFF)
+option(CHEETAH_PGO_EXCLUDE_ZMM_LEAVES "Omit PGO flags on AVX-512 ZMM leaf kernel TUs to prevent ZMM register spills" ON)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -769,9 +769,12 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cheetah_isa_manifest.json" "{\n  \"arch\
 #     and optional per-TU exclusion of AVX-512 ZMM leaf TUs.
 # ----------------------------------------------------------------------------
 string(TOUPPER "${CHEETAH_PGO_MODE}" _cheetah_pgo_mode)
+if(_cheetah_pgo_mode STREQUAL "GEN")
+    set(_cheetah_pgo_mode "GENERATE")
+endif()
 if(NOT _cheetah_pgo_mode MATCHES "^(OFF|GENERATE|USE)$")
     message(FATAL_ERROR
-        "Invalid CHEETAH_PGO_MODE='${CHEETAH_PGO_MODE}'; expected OFF, GENERATE, or USE")
+        "Invalid CHEETAH_PGO_MODE='${CHEETAH_PGO_MODE}'; expected OFF, GENERATE (or GEN), or USE")
 endif()
 
 set(_cheetah_pgo_active FALSE)

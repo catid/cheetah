@@ -156,7 +156,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_tail64_accum_plane(
     __m128i* __restrict dst_p,
     const __m128i* __restrict ev_p,
-    const uint8_t (*__restrict wp)[8],
+    const uint8_t* __restrict wp,
     uint32_t jb, bool zero_init) noexcept {
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     const __m128i z = _mm_setzero_si128();
@@ -179,7 +179,7 @@ CHEETAH_NOINLINE void pk_toom7_tail64_accum_plane(
         const __m128i s = ev_p[j];
         const __m128i lo = _mm_and_si128(s, mask0f);
         const __m128i hi = _mm_and_si128(_mm_srli_epi16(s, 4), mask0f);
-        const uint8_t* w = wp[j];
+        const uint8_t* w = wp + static_cast<size_t>(j) * 8u;
         mac128(a0, w[0], lo, hi);
         if constexpr (NR >= 2u) mac128(a1, w[1], lo, hi);
         if constexpr (NR >= 3u) mac128(a2, w[2], lo, hi);
@@ -258,7 +258,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_tail64_vpshufb(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
-    const uint8_t (*__restrict w7)[kPkToom7Chunk][8],
+    const uint8_t (*__restrict w7)[kPkToom7Chunk * 8u],
     uint32_t cur_n, size_t off_pos, bool first_batch) noexcept {
     alignas(64) __m128i ev[7][kPkToom7JB];
     alignas(64) __m128i acc[7][8];
@@ -267,7 +267,7 @@ CHEETAH_NOINLINE void pk_toom7_tail64_vpshufb(
         pk_toom7_tail64_eval(ev, srcs + j0, jb, off_pos);
         const bool zi = (j0 == 0u);
         for (uint32_t p = 0u; p < 7u; ++p) {
-            pk_toom7_tail64_accum_plane<NR>(acc[p], ev[p], w7[p] + j0, jb, zi);
+            pk_toom7_tail64_accum_plane<NR>(acc[p], ev[p], w7[p] + static_cast<size_t>(j0) * 8u, jb, zi);
         }
     }
     for (uint32_t r = 0u; r < NR; ++r) {
@@ -332,7 +332,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_avx2_accum_plane128(
     __m256i* __restrict dst_p,
     const __m256i* __restrict ev_p,
-    const uint8_t (*__restrict wp)[8],
+    const uint8_t* __restrict wp,
     uint32_t jb, bool zero_init) noexcept {
     const __m256i mask0f = _mm256_set1_epi8(0x0F);
     const __m256i z = _mm256_setzero_si256();
@@ -355,7 +355,7 @@ CHEETAH_NOINLINE void pk_toom7_avx2_accum_plane128(
         const __m256i s = ev_p[j];
         const __m256i lo = _mm256_and_si256(s, mask0f);
         const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(s, 4), mask0f);
-        const uint8_t* w = wp[j];
+        const uint8_t* w = wp + static_cast<size_t>(j) * 8u;
         mac256(a0, w[0], lo, hi);
         if constexpr (NR >= 2u) mac256(a1, w[1], lo, hi);
         if constexpr (NR >= 3u) mac256(a2, w[2], lo, hi);
@@ -434,7 +434,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_tail128_vpshufb(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
-    const uint8_t (*__restrict w7)[kPkToom7Chunk][8],
+    const uint8_t (*__restrict w7)[kPkToom7Chunk * 8u],
     uint32_t cur_n, size_t off_pos, bool first_batch) noexcept {
     alignas(64) __m256i ev128[7][kPkToom7JB];
     alignas(64) __m256i acc128[7][8];
@@ -443,7 +443,7 @@ CHEETAH_NOINLINE void pk_toom7_tail128_vpshufb(
         pk_toom7_avx2_eval_strip128(ev128, srcs + j0, jb, off_pos);
         const bool zi = (j0 == 0u);
         for (uint32_t p = 0u; p < 7u; ++p) {
-            pk_toom7_avx2_accum_plane128<NR>(acc128[p], ev128[p], w7[p] + j0, jb, zi);
+            pk_toom7_avx2_accum_plane128<NR>(acc128[p], ev128[p], w7[p] + static_cast<size_t>(j0) * 8u, jb, zi);
         }
     }
     for (uint32_t r = 0u; r < NR; ++r) {
@@ -517,7 +517,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_avx512_accum_plane256(
     __m512i* __restrict dst_p,
     const __m512i* __restrict ev_p,
-    const uint8_t (*__restrict wp)[8],
+    const uint8_t* __restrict wp,
     uint32_t jb, bool zero_init) noexcept {
     const __m512i mask0f = _mm512_set1_epi8(0x0F);
     const __m512i z = _mm512_setzero_si512();
@@ -539,7 +539,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_accum_plane256(
         const __m512i s = ev_p[j];
         const __m512i lo = _mm512_and_si512(s, mask0f);
         const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(s, 4), mask0f);
-        const uint8_t* w = wp[j];
+        const uint8_t* w = wp + static_cast<size_t>(j) * 8u;
         mac512(a0, w[0], lo, hi);
         if constexpr (NR >= 2u) mac512(a1, w[1], lo, hi);
         if constexpr (NR >= 3u) mac512(a2, w[2], lo, hi);
@@ -612,7 +612,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_avx512_exec_256s(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
-    const uint8_t (*__restrict w7)[kPkToom7Chunk][8],
+    const uint8_t (*__restrict w7)[kPkToom7Chunk * 8u],
     uint32_t cur_n, size_t off, size_t n256_bytes, bool first_batch) noexcept {
     alignas(64) __m512i ev[7][kPkToom7JB];
     alignas(64) __m512i acc[7][8];
@@ -623,7 +623,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_exec_256s(
             pk_toom7_avx512_eval_strip256(ev, srcs + j0, jb, off + pos);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 7u; ++p) {
-                pk_toom7_avx512_accum_plane256<NR>(acc[p], ev[p], w7[p] + j0, jb, zi);
+                pk_toom7_avx512_accum_plane256<NR>(acc[p], ev[p], w7[p] + static_cast<size_t>(j0) * 8u, jb, zi);
             }
             j0 += jb;
         }
@@ -637,7 +637,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_avx512_exec_chunk(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
-    const uint8_t (*__restrict w7)[kPkToom7Chunk][8],
+    const uint8_t (*__restrict w7)[kPkToom7Chunk * 8u],
     uint32_t cur_n, size_t off, size_t len, bool first_batch) noexcept {
     size_t pos = 0u;
     const size_t full256 = len & ~size_t(255u);
@@ -657,7 +657,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_exec_chunk(
 inline void pk_toom7_avx512_dispatch_nr(
     uint32_t nr, uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
-    const uint8_t (*__restrict w7)[kPkToom7Chunk][8],
+    const uint8_t (*__restrict w7)[kPkToom7Chunk * 8u],
     uint32_t cur_n, size_t off, size_t len, bool first_batch) noexcept {
     switch (nr) {
         case 8u: pk_toom7_avx512_exec_chunk<8u>(dsts, srcs, w7, cur_n, off, len, first_batch); break;
@@ -672,7 +672,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_avx512_accum_plane512(
     __m512i (*__restrict dst_p)[2],
     const __m512i (*__restrict ev_p)[2],
-    const uint8_t (*__restrict wp)[8],
+    const uint8_t* __restrict wp,
     uint32_t jb, bool zero_init) noexcept {
     // 2-ZMM-wide (128B/plane) split-nibble MAC: each kNibblePairTbl load multiplies BOTH halves
     // (2x fewer vbroadcasti32x4 loads, 16 acc + 1 mask + 4 nib + 2 lut + 2 tmp = 25/32 ZMMs, 0 spills!).
@@ -690,26 +690,30 @@ CHEETAH_NOINLINE void pk_avx512_accum_plane512(
     if constexpr (NR >= 8u) { if (!zero_init) { a7_0 = dst_p[7][0]; a7_1 = dst_p[7][1]; } }
     auto mac2 = [](__m512i& x0, __m512i& x1, const uint8_t* wp_j, uint32_t r,
                    __m512i l0, __m512i h0, __m512i l1, __m512i h1) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-        __asm__ volatile("" : "+r"(wp_j));
-#endif
         const uint8_t c = wp_j[r];
         const __m512i tl = pk_toom7_lut512_lo(c);
         const __m512i th = pk_toom7_lut512_hi(c);
         x0 = pk_toom7_xor3_512(x0, _mm512_shuffle_epi8(tl, l0), _mm512_shuffle_epi8(th, h0));
         x1 = pk_toom7_xor3_512(x1, _mm512_shuffle_epi8(tl, l1), _mm512_shuffle_epi8(th, h1));
-#if defined(__GNUC__) || defined(__clang__)
-        __asm__ volatile("" : "+v"(x0), "+v"(x1));
+#if defined(__GNUC__) && !defined(__clang__)
+        if constexpr (NR >= 7u) {
+            __asm__("" : "+v"(x0), "+v"(x1));
+        }
 #endif
     };
     for (uint32_t j = 0u; j < jb; ++j) {
         const __m512i s0 = ev_p[j][0];
         const __m512i s1 = ev_p[j][1];
-        const __m512i l0 = _mm512_and_si512(s0, mask0f);
-        const __m512i h0 = _mm512_and_si512(_mm512_srli_epi16(s0, 4), mask0f);
-        const __m512i l1 = _mm512_and_si512(s1, mask0f);
-        const __m512i h1 = _mm512_and_si512(_mm512_srli_epi16(s1, 4), mask0f);
-        const uint8_t* w = wp[j];
+        __m512i l0 = _mm512_and_si512(s0, mask0f);
+        __m512i h0 = _mm512_and_si512(_mm512_srli_epi16(s0, 4), mask0f);
+        __m512i l1 = _mm512_and_si512(s1, mask0f);
+        __m512i h1 = _mm512_and_si512(_mm512_srli_epi16(s1, 4), mask0f);
+#if defined(__clang__)
+        if constexpr (NR >= 7u) {
+            __asm__("" : "+v"(l0), "+v"(h0), "+v"(l1), "+v"(h1));
+        }
+#endif
+        const uint8_t* w = wp + static_cast<size_t>(j) * 8u;
         mac2(a0_0, a0_1, w, 0u, l0, h0, l1, h1);
         if constexpr (NR >= 2u) mac2(a1_0, a1_1, w, 1u, l0, h0, l1, h1);
         if constexpr (NR >= 3u) mac2(a2_0, a2_1, w, 2u, l0, h0, l1, h1);
@@ -753,7 +757,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
                 }
                 const bool zi = (j0 == 0u);
                 for (uint32_t p = 0u; p < 7u; ++p) {
-                    const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                    const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
                     pk_avx512_accum_plane512<NR>(acc[p], ev[p], wp, jb, zi);
                 }
                 j0 += jb;
@@ -779,7 +783,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
             pk_toom7_avx512_eval_strip256(ev, srcs + j0, jb, off + pos);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 7u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
                 pk_toom7_avx512_accum_plane256<NR>(acc[p], ev[p], wp, jb, zi);
             }
             j0 += jb;
@@ -798,7 +802,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
             pk_toom7_avx2_eval_strip128(ev128, srcs + j0, jb, off + pos);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 7u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
                 pk_toom7_avx2_accum_plane128<NR>(acc128[p], ev128[p], wp, jb, zi);
             }
             j0 += jb;
@@ -817,7 +821,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
             pk_toom7_tail64_eval(ev64, srcs + j0, jb, off + pos);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 7u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
                 pk_toom7_tail64_accum_plane<NR>(acc64[p], ev64[p], wp, jb, zi);
             }
             j0 += jb;
@@ -863,7 +867,7 @@ CHEETAH_NOINLINE void pk_sub16_avx512_precomp_exec(
                 }
                 const bool zi = (j0 == 0u);
                 for (uint32_t p = 0u; p < 3u; ++p) {
-                    const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
+                    const uint8_t* wp = w3_planes[p] + static_cast<size_t>(j0) * 8u;
                     pk_avx512_accum_plane512<NR>(acc[p], ev[p], wp, jb, zi);
                 }
                 j0 += jb;
@@ -906,7 +910,7 @@ CHEETAH_NOINLINE void pk_sub16_avx512_precomp_exec(
             }
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 3u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
+                const uint8_t* wp = w3_planes[p] + static_cast<size_t>(j0) * 8u;
                 pk_toom7_avx512_accum_plane256<NR>(acc[p], ev[p], wp, jb, zi);
             }
             j0 += jb;
@@ -934,9 +938,9 @@ CHEETAH_NOINLINE void pk_sub16_avx512_precomp_exec(
             const uint32_t rem_j = count - j0;
             const uint32_t jb = (rem_j < kPkToom7JB) ? rem_j : kPkToom7JB;
             for (uint32_t j = 0u; j < jb; ++j) {
-                const auto* sp = reinterpret_cast<const __m256i*>(srcs[j0 + j] + p_off);
-                const __m256i v0 = _mm256_loadu_si256(sp);
-                const __m256i v1 = _mm256_loadu_si256(sp + 1);
+                const uint8_t* sp = srcs[j0 + j] + p_off;
+                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+                const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u));
                 const __m256i e0 = _mm256_permute2x128_si256(v0, v1, 0x20);
                 const __m256i e1 = _mm256_permute2x128_si256(v0, v1, 0x31);
                 ev256[0][j] = e0;
@@ -945,23 +949,23 @@ CHEETAH_NOINLINE void pk_sub16_avx512_precomp_exec(
             }
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 3u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
+                const uint8_t* wp = w3_planes[p] + static_cast<size_t>(j0) * 8u;
                 pk_toom7_avx2_accum_plane128<NR>(acc256[p], ev256[p], wp, jb, zi);
             }
             j0 += jb;
         }
         for (uint32_t r = 0u; r < NR; ++r) {
-            auto* dp = reinterpret_cast<__m256i*>(dsts[r] + p_off);
+            uint8_t* dp = dsts[r] + p_off;
             const __m256i lo = _mm256_xor_si256(acc256[0][r], acc256[1][r]);
             const __m256i hi = _mm256_xor_si256(acc256[2][r], acc256[0][r]);
             __m256i o0 = _mm256_permute2x128_si256(lo, hi, 0x20);
             __m256i o1 = _mm256_permute2x128_si256(lo, hi, 0x31);
             if (!first_batch) {
-                o0 = _mm256_xor_si256(o0, _mm256_loadu_si256(dp));
-                o1 = _mm256_xor_si256(o1, _mm256_loadu_si256(dp + 1));
+                o0 = _mm256_xor_si256(o0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp)));
+                o1 = _mm256_xor_si256(o1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 32u)));
             }
-            _mm256_storeu_si256(dp, o0);
-            _mm256_storeu_si256(dp + 1, o1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp), o0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32u), o1);
         }
     }
 }
@@ -972,7 +976,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_avx2_exec_128s(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
-    const uint8_t (*__restrict w7)[kPkToom7Chunk][8],
+    const uint8_t (*__restrict w7)[kPkToom7Chunk * 8u],
     uint32_t cur_n, size_t off, size_t n128_bytes, bool first_batch) noexcept {
     alignas(64) __m256i ev[7][kPkToom7JB];
     alignas(64) __m256i acc[7][8];
@@ -983,7 +987,7 @@ CHEETAH_NOINLINE void pk_toom7_avx2_exec_128s(
             pk_toom7_avx2_eval_strip128(ev, srcs + j0, jb, off + pos);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 7u; ++p) {
-                pk_toom7_avx2_accum_plane128<NR>(acc[p], ev[p], w7[p] + j0, jb, zi);
+                pk_toom7_avx2_accum_plane128<NR>(acc[p], ev[p], w7[p] + static_cast<size_t>(j0) * 8u, jb, zi);
             }
             j0 += jb;
         }
@@ -997,7 +1001,7 @@ template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_avx2_exec_chunk(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
-    const uint8_t (*__restrict w7)[kPkToom7Chunk][8],
+    const uint8_t (*__restrict w7)[kPkToom7Chunk * 8u],
     uint32_t cur_n, size_t off, size_t len, bool first_batch) noexcept {
     size_t pos = 0u;
     const size_t full128 = len & ~size_t(127u);
@@ -1013,7 +1017,7 @@ CHEETAH_NOINLINE void pk_toom7_avx2_exec_chunk(
 inline void pk_toom7_avx2_dispatch_nr(
     uint32_t nr, uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
-    const uint8_t (*__restrict w7)[kPkToom7Chunk][8],
+    const uint8_t (*__restrict w7)[kPkToom7Chunk * 8u],
     uint32_t cur_n, size_t off, size_t len, bool first_batch) noexcept {
     switch (nr) {
         case 8u: pk_toom7_avx2_exec_chunk<8u>(dsts, srcs, w7, cur_n, off, len, first_batch); break;
@@ -1042,7 +1046,7 @@ CHEETAH_NOINLINE void pk_toom7_avx2_precomp_exec(
                 pk_toom7_avx2_eval_strip128(ev, srcs + j0, jb, off + pos);
                 const bool zi = (j0 == 0u);
                 for (uint32_t p = 0u; p < 7u; ++p) {
-                    const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                    const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
                     pk_toom7_avx2_accum_plane128<NR>(acc[p], ev[p], wp, jb, zi);
                 }
                 j0 += jb;
@@ -1062,7 +1066,7 @@ CHEETAH_NOINLINE void pk_toom7_avx2_precomp_exec(
             pk_toom7_tail64_eval(ev64, srcs + j0, jb, p_off);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 7u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
                 pk_toom7_tail64_accum_plane<NR>(acc64[p], ev64[p], wp, jb, zi);
             }
             j0 += jb;
@@ -1074,55 +1078,151 @@ CHEETAH_NOINLINE void pk_toom7_avx2_precomp_exec(
 }
 
 template <uint32_t NR>
+CHEETAH_NOINLINE void pk_avx2_accum_plane256(
+    __m256i (*__restrict dst_p)[2],
+    const __m256i (*__restrict ev_p)[2],
+    const uint8_t* __restrict wp,
+    uint32_t r_off, uint32_t jb, bool zero_init) noexcept {
+    // 2-YMM-wide (64B/plane = 128B GF(2^16) strip) split-nibble MAC for NR <= 4:
+    //   - NR <= 3: single pass (<=6 acc + 1 mask + 4 nib + 2 lut + 1 tmp = 14/16 YMMs -> 0 spills)
+    //   - NR == 4: two separate j-loops (lo nibbles then hi nibbles: 8 acc + 1 mask + 2 nib + 1 lut + 1 tmp = 13/16 YMMs -> 0 spills on both GCC & Clang!)
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i z = _mm256_setzero_si256();
+    __m256i a0_0 = zero_init ? z : dst_p[0][0], a0_1 = zero_init ? z : dst_p[0][1];
+    __m256i a1_0 = z, a1_1 = z, a2_0 = z, a2_1 = z, a3_0 = z, a3_1 = z;
+    if constexpr (NR >= 2u) { if (!zero_init) { a1_0 = dst_p[1][0]; a1_1 = dst_p[1][1]; } }
+    if constexpr (NR >= 3u) { if (!zero_init) { a2_0 = dst_p[2][0]; a2_1 = dst_p[2][1]; } }
+    if constexpr (NR >= 4u) { if (!zero_init) { a3_0 = dst_p[3][0]; a3_1 = dst_p[3][1]; } }
+    if constexpr (NR <= 3u) {
+        auto mac2 = [](__m256i& x0, __m256i& x1, uint8_t c,
+                       __m256i l0, __m256i h0, __m256i l1, __m256i h1) noexcept {
+            const __m256i tl = pk_toom7_lut256_lo(c);
+            const __m256i th = pk_toom7_lut256_hi(c);
+            x0 = _mm256_xor_si256(x0, _mm256_xor_si256(_mm256_shuffle_epi8(tl, l0),
+                                                       _mm256_shuffle_epi8(th, h0)));
+            x1 = _mm256_xor_si256(x1, _mm256_xor_si256(_mm256_shuffle_epi8(tl, l1),
+                                                       _mm256_shuffle_epi8(th, h1)));
+        };
+        for (uint32_t j = 0u; j < jb; ++j) {
+            const __m256i s0 = ev_p[j][0];
+            const __m256i s1 = ev_p[j][1];
+            const __m256i l0 = _mm256_and_si256(s0, mask0f);
+            const __m256i h0 = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask0f);
+            const __m256i l1 = _mm256_and_si256(s1, mask0f);
+            const __m256i h1 = _mm256_and_si256(_mm256_srli_epi16(s1, 4), mask0f);
+            const uint8_t* w = wp + static_cast<size_t>(j) * 8u + r_off;
+            mac2(a0_0, a0_1, w[0], l0, h0, l1, h1);
+            if constexpr (NR >= 2u) mac2(a1_0, a1_1, w[1], l0, h0, l1, h1);
+            if constexpr (NR >= 3u) mac2(a2_0, a2_1, w[2], l0, h0, l1, h1);
+        }
+    } else {
+        auto mac_lo = [](__m256i& x0, __m256i& x1, uint8_t c, __m256i l0, __m256i l1) noexcept {
+            const __m256i tl = pk_toom7_lut256_lo(c);
+            x0 = _mm256_xor_si256(x0, _mm256_shuffle_epi8(tl, l0));
+            x1 = _mm256_xor_si256(x1, _mm256_shuffle_epi8(tl, l1));
+        };
+        auto mac_hi = [](__m256i& x0, __m256i& x1, uint8_t c, __m256i h0, __m256i h1) noexcept {
+            const __m256i th = pk_toom7_lut256_hi(c);
+            x0 = _mm256_xor_si256(x0, _mm256_shuffle_epi8(th, h0));
+            x1 = _mm256_xor_si256(x1, _mm256_shuffle_epi8(th, h1));
+        };
+        for (uint32_t j = 0u; j < jb; ++j) {
+            const uint8_t* w = wp + static_cast<size_t>(j) * 8u + r_off;
+            const __m256i l0 = _mm256_and_si256(ev_p[j][0], mask0f);
+            const __m256i l1 = _mm256_and_si256(ev_p[j][1], mask0f);
+            mac_lo(a0_0, a0_1, w[0], l0, l1);
+            mac_lo(a1_0, a1_1, w[1], l0, l1);
+            mac_lo(a2_0, a2_1, w[2], l0, l1);
+            mac_lo(a3_0, a3_1, w[3], l0, l1);
+        }
+        for (uint32_t j = 0u; j < jb; ++j) {
+            const uint8_t* w = wp + static_cast<size_t>(j) * 8u + r_off;
+            const __m256i h0 = _mm256_and_si256(_mm256_srli_epi16(ev_p[j][0], 4), mask0f);
+            const __m256i h1 = _mm256_and_si256(_mm256_srli_epi16(ev_p[j][1], 4), mask0f);
+            mac_hi(a0_0, a0_1, w[0], h0, h1);
+            mac_hi(a1_0, a1_1, w[1], h0, h1);
+            mac_hi(a2_0, a2_1, w[2], h0, h1);
+            mac_hi(a3_0, a3_1, w[3], h0, h1);
+        }
+    }
+    dst_p[0][0] = a0_0; dst_p[0][1] = a0_1;
+    if constexpr (NR >= 2u) { dst_p[1][0] = a1_0; dst_p[1][1] = a1_1; }
+    if constexpr (NR >= 3u) { dst_p[2][0] = a2_0; dst_p[2][1] = a2_1; }
+    if constexpr (NR >= 4u) { dst_p[3][0] = a3_0; dst_p[3][1] = a3_1; }
+}
+
+template <uint32_t NR>
 CHEETAH_NOINLINE void pk_sub16_avx2_precomp_exec(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
     const uint8_t* const w3_planes[3],
     uint32_t count, size_t off, size_t len, bool first_batch) noexcept {
-    alignas(64) __m256i ev[3][kPkToom7JB];
-    alignas(64) __m256i acc[3][8];
     const size_t full128 = len & ~size_t(127u);
-    for (size_t pos = 0u; full128 - pos >= 64u; pos += 64u) {
-        const size_t p_off = off + pos;
-        for (uint32_t j0 = 0u; j0 < count; ) {
-            const uint32_t rem_j = count - j0;
-            const uint32_t jb = (rem_j < kPkToom7JB) ? rem_j : kPkToom7JB;
-            for (uint32_t j = 0u; j < jb; ++j) {
-                const auto* sp = reinterpret_cast<const __m256i*>(srcs[j0 + j] + p_off);
-                const __m256i e0 = _mm256_loadu_si256(sp);
-                const __m256i e1 = _mm256_loadu_si256(sp + 1);
-                ev[0][j] = e0;
-                ev[1][j] = e1;
-                ev[2][j] = _mm256_xor_si256(e0, e1);
+    if (full128 > 0u) {
+        alignas(64) __m256i ev[3][kPkToom7JB][2];
+        alignas(64) __m256i acc[3][8][2];
+        for (size_t pos = 0u; full128 - pos >= 128u; pos += 128u) {
+            const size_t p_off = off + pos;
+            for (uint32_t j0 = 0u; j0 < count; ) {
+                const uint32_t rem_j = count - j0;
+                const uint32_t jb = (rem_j < kPkToom7JB) ? rem_j : kPkToom7JB;
+                for (uint32_t j = 0u; j < jb; ++j) {
+                    const uint8_t* sp = srcs[j0 + j] + p_off;
+                    // 128B GF(2^32) packet = [32B b0 | 32B b1 | 32B b2 | 32B b3]:
+                    //   pair 0 = (b0, b1), pair 1 = (b2, b3) — ZERO shuffles needed!
+                    const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+                    const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u));
+                    const __m256i b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u));
+                    const __m256i b3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u));
+                    ev[0][j][0] = b0;
+                    ev[0][j][1] = b2;
+                    ev[1][j][0] = b1;
+                    ev[1][j][1] = b3;
+                    ev[2][j][0] = _mm256_xor_si256(b0, b1);
+                    ev[2][j][1] = _mm256_xor_si256(b2, b3);
+                }
+                const bool zi = (j0 == 0u);
+                for (uint32_t p = 0u; p < 3u; ++p) {
+                    const uint8_t* wp = w3_planes[p] + static_cast<size_t>(j0) * 8u;
+                    if constexpr (NR <= 4u) {
+                        pk_avx2_accum_plane256<NR>(acc[p], ev[p], wp, 0u, jb, zi);
+                    } else {
+                        pk_avx2_accum_plane256<4u>(acc[p], ev[p], wp, 0u, jb, zi);
+                        pk_avx2_accum_plane256<NR - 4u>(acc[p] + 4u, ev[p], wp, 4u, jb, zi);
+                    }
+                }
+                j0 += jb;
             }
-            const bool zi = (j0 == 0u);
-            for (uint32_t p = 0u; p < 3u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
-                pk_toom7_avx2_accum_plane128<NR>(acc[p], ev[p], wp, jb, zi);
+            for (uint32_t r = 0u; r < NR; ++r) {
+                uint8_t* dp = dsts[r] + p_off;
+                __m256i lo0 = _mm256_xor_si256(acc[0][r][0], acc[1][r][0]);
+                __m256i hi0 = _mm256_xor_si256(acc[2][r][0], acc[0][r][0]);
+                __m256i lo1 = _mm256_xor_si256(acc[0][r][1], acc[1][r][1]);
+                __m256i hi1 = _mm256_xor_si256(acc[2][r][1], acc[0][r][1]);
+                if (!first_batch) {
+                    lo0 = _mm256_xor_si256(lo0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp)));
+                    hi0 = _mm256_xor_si256(hi0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 32u)));
+                    lo1 = _mm256_xor_si256(lo1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 64u)));
+                    hi1 = _mm256_xor_si256(hi1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 96u)));
+                }
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp), lo0);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32u), hi0);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 64u), lo1);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 96u), hi1);
             }
-            j0 += jb;
-        }
-        for (uint32_t r = 0u; r < NR; ++r) {
-            auto* dp = reinterpret_cast<__m256i*>(dsts[r] + p_off);
-            __m256i lo = _mm256_xor_si256(acc[0][r], acc[1][r]);
-            __m256i hi = _mm256_xor_si256(acc[2][r], acc[0][r]);
-            if (!first_batch) {
-                lo = _mm256_xor_si256(lo, _mm256_loadu_si256(dp));
-                hi = _mm256_xor_si256(hi, _mm256_loadu_si256(dp + 1));
-            }
-            _mm256_storeu_si256(dp, lo);
-            _mm256_storeu_si256(dp + 1, hi);
         }
     }
     if ((len & size_t(64u)) != 0u) {
+        alignas(64) __m256i ev[3][kPkToom7JB];
+        alignas(64) __m256i acc[3][8];
         const size_t p_off = off + full128;
         for (uint32_t j0 = 0u; j0 < count; ) {
             const uint32_t rem_j = count - j0;
             const uint32_t jb = (rem_j < kPkToom7JB) ? rem_j : kPkToom7JB;
             for (uint32_t j = 0u; j < jb; ++j) {
-                const auto* sp = reinterpret_cast<const __m256i*>(srcs[j0 + j] + p_off);
-                const __m256i v0 = _mm256_loadu_si256(sp);
-                const __m256i v1 = _mm256_loadu_si256(sp + 1);
+                const uint8_t* sp = srcs[j0 + j] + p_off;
+                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+                const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u));
                 const __m256i e0 = _mm256_permute2x128_si256(v0, v1, 0x20);
                 const __m256i e1 = _mm256_permute2x128_si256(v0, v1, 0x31);
                 ev[0][j] = e0;
@@ -1131,23 +1231,23 @@ CHEETAH_NOINLINE void pk_sub16_avx2_precomp_exec(
             }
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 3u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
+                const uint8_t* wp = w3_planes[p] + static_cast<size_t>(j0) * 8u;
                 pk_toom7_avx2_accum_plane128<NR>(acc[p], ev[p], wp, jb, zi);
             }
             j0 += jb;
         }
         for (uint32_t r = 0u; r < NR; ++r) {
-            auto* dp = reinterpret_cast<__m256i*>(dsts[r] + p_off);
+            uint8_t* dp = dsts[r] + p_off;
             const __m256i lo = _mm256_xor_si256(acc[0][r], acc[1][r]);
             const __m256i hi = _mm256_xor_si256(acc[2][r], acc[0][r]);
             __m256i o0 = _mm256_permute2x128_si256(lo, hi, 0x20);
             __m256i o1 = _mm256_permute2x128_si256(lo, hi, 0x31);
             if (!first_batch) {
-                o0 = _mm256_xor_si256(o0, _mm256_loadu_si256(dp));
-                o1 = _mm256_xor_si256(o1, _mm256_loadu_si256(dp + 1));
+                o0 = _mm256_xor_si256(o0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp)));
+                o1 = _mm256_xor_si256(o1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 32u)));
             }
-            _mm256_storeu_si256(dp, o0);
-            _mm256_storeu_si256(dp + 1, o1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp), o0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32u), o1);
         }
     }
 }
@@ -2317,7 +2417,7 @@ struct PortableKernelImpl {
 #else
         constexpr uint32_t kMinToom7Nr = 3u;
 #endif
-        alignas(64) uint8_t w7[7][kPkToom7Chunk][8];
+        alignas(64) uint8_t w7[7][kPkToom7Chunk * 8u];
         for (uint32_t r0 = 0u; r0 < k_out; ) {
             const uint32_t rem = k_out - r0;
             if (rem < kMinToom7Nr) {
@@ -2338,7 +2438,9 @@ struct PortableKernelImpl {
                             all_def = false;
                             break;
                         }
-                        for (uint32_t p = 0u; p < 7u; ++p) w7[p][j][r] = e[p];
+                        for (uint32_t p = 0u; p < 7u; ++p) {
+                            w7[p][static_cast<size_t>(j) * 8u + r] = e[p];
+                        }
                     }
                 }
                 if (!all_def) {
@@ -2383,10 +2485,9 @@ struct PortableKernelImpl {
             }
         };
         constexpr uint32_t kNeonToom7Chunk = 240u;
-        alignas(16) uint8_t w7[7][kNeonToom7Chunk][8];
+        alignas(16) uint8_t w7[7][kNeonToom7Chunk * 8u];
         const uint8_t* w7_ptrs[7] = {
-            &w7[0][0][0], &w7[1][0][0], &w7[2][0][0], &w7[3][0][0],
-            &w7[4][0][0], &w7[5][0][0], &w7[6][0][0],
+            w7[0], w7[1], w7[2], w7[3], w7[4], w7[5], w7[6],
         };
         for (uint32_t r0 = 0u; r0 < k_out; ) {
             const uint32_t rem = k_out - r0;
@@ -2411,7 +2512,9 @@ struct PortableKernelImpl {
                         }
                         uint8_t e7[7];
                         cheetah_core::r2b32::toom7_eval_u32_bytes(w0, w1, w2, w3, e7);
-                        for (uint32_t p = 0u; p < 7u; ++p) w7[p][j][r] = e7[p];
+                        for (uint32_t p = 0u; p < 7u; ++p) {
+                            w7[p][static_cast<size_t>(j) * 8u + r] = e7[p];
+                        }
                     }
                 }
                 if (!all_def) {
@@ -2879,6 +2982,13 @@ struct PortableKernelImpl {
         }
     }
 
+    static void r2b32_ds_bary_xor_accum(uint8_t* __restrict dst0,
+                                        const uint8_t* const* __restrict srcs,
+                                        uint32_t count, size_t len,
+                                        bool first_batch, bool /*nt_store*/) noexcept {
+        Ops::xor_accum_multi(dst0, srcs, count, len, first_batch);
+    }
+
     static constexpr R2B32LocatorOps kR2B32DeferredShearOps = {
         nullptr,
         nullptr,
@@ -2888,7 +2998,7 @@ struct PortableKernelImpl {
         nullptr,
         nullptr,
         nullptr,
-        nullptr,
+        &r2b32_ds_bary_xor_accum,
         nullptr,
         nullptr,
         nullptr,

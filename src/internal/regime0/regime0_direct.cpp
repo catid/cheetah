@@ -2012,13 +2012,30 @@ CodecStatus Regime0DirectGF256::encode_slice_zero_null(const void* const* data_s
         }
         mat_ptr = ws_s.syn_mat;
     }
-    run_matmul_2d_parallel(sd, cfg_.M, slice_bytes, pool,
-                           [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                               gf256_matmul_dispatch_range(
-                                   parity_out + r0, rcnt, ws_s.srcs_buf, sd,
-                                   mat_ptr + static_cast<size_t>(r0) * sd, off, len, cb,
-                                   /*row0_is_ones=*/(r0 == 0u), /*col0_is_ones=*/col0_ones);
-                           });
+    // Keep Shard-EC syndrome generation on slot 0's CCD when total work < 2 MiB
+    // (matching shard_ec_thread_cap's two_ccd_bytes so syn_buf stays 100% hot in one
+    // CCD L3 across encode_slice_zero_null -> xor_or_reduce -> verify -> commit).
+    uint32_t syn_active_t = compute_direct_active_threads(sd, slice_bytes, pool, cfg_.M);
+    if (pool != nullptr && syn_active_t > 1u) {
+        const uint64_t n_syn = static_cast<uint64_t>(sd) + static_cast<uint64_t>(cfg_.M);
+        const uint64_t s64 = static_cast<uint64_t>(slice_bytes);
+        const uint64_t total_work =
+            (n_syn != 0ull && s64 > std::numeric_limits<uint64_t>::max() / n_syn)
+                ? std::numeric_limits<uint64_t>::max()
+                : (n_syn * s64);
+        const uint32_t ccd0_team = pool->thread_context(0u).ccd_team_size;
+        if (total_work < (uint64_t{2u} * 1024u * 1024u) && ccd0_team > 0u &&
+            syn_active_t > ccd0_team) {
+            syn_active_t = ccd0_team;
+        }
+    }
+    run_matmul_2d_parallel_active(syn_active_t, cfg_.M, slice_bytes, pool,
+                                  [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                      gf256_matmul_dispatch_range(
+                                          parity_out + r0, rcnt, ws_s.srcs_buf, sd,
+                                          mat_ptr + static_cast<size_t>(r0) * sd, off, len, cb,
+                                          /*row0_is_ones=*/(r0 == 0u), /*col0_is_ones=*/col0_ones);
+                                  });
     return CodecStatus::Ok;
 }
 

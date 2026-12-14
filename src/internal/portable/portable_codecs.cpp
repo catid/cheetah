@@ -2685,7 +2685,11 @@ private:
         if (nt <= 1u || num_tiles <= 1u) {
             for (size_t t = 0; t < num_tiles; ++t) {
                 const size_t off = t * tile;
-                fn(slab_base, off, std::min(tile, shard_bytes - off));
+                if constexpr (std::is_invocable_v<TileFn&, uint8_t*, size_t, size_t, bool>) {
+                    fn(slab_base, off, std::min(tile, shard_bytes - off), false);
+                } else {
+                    fn(slab_base, off, std::min(tile, shard_bytes - off));
+                }
             }
             return CodecStatus::Ok;
         }
@@ -2694,7 +2698,11 @@ private:
             uint8_t* slab = slab_base + static_cast<size_t>(rank) * sb;
             for (size_t t = tb; t < te; ++t) {
                 const size_t off = t * tile;
-                fn(slab, off, std::min(tile, shard_bytes - off));
+                if constexpr (std::is_invocable_v<TileFn&, uint8_t*, size_t, size_t, bool>) {
+                    fn(slab, off, std::min(tile, shard_bytes - off), true);
+                } else {
+                    fn(slab, off, std::min(tile, shard_bytes - off));
+                }
             }
         });
         return CodecStatus::Ok;
@@ -4415,7 +4423,11 @@ private:
         if (nt <= 1u || num_tiles <= 1u) {
             for (size_t t = 0; t < num_tiles; ++t) {
                 const size_t off = t * tile;
-                fn(slab_base, off, std::min(tile, shard_bytes - off));
+                if constexpr (std::is_invocable_v<TileFn&, uint8_t*, size_t, size_t, bool>) {
+                    fn(slab_base, off, std::min(tile, shard_bytes - off), false);
+                } else {
+                    fn(slab_base, off, std::min(tile, shard_bytes - off));
+                }
             }
             return CodecStatus::Ok;
         }
@@ -4424,7 +4436,11 @@ private:
             uint8_t* slab = slab_base + static_cast<size_t>(rank) * sb;
             for (size_t t = tb; t < te; ++t) {
                 const size_t off = t * tile;
-                fn(slab, off, std::min(tile, shard_bytes - off));
+                if constexpr (std::is_invocable_v<TileFn&, uint8_t*, size_t, size_t, bool>) {
+                    fn(slab, off, std::min(tile, shard_bytes - off), true);
+                } else {
+                    fn(slab, off, std::min(tile, shard_bytes - off));
+                }
             }
         });
         return CodecStatus::Ok;
@@ -4741,7 +4757,7 @@ private:
 
     bool fft_zero_shift_to_ptrs(uint8_t* acc, uint8_t* const* parity_shards,
                                 const uint8_t* write_mask, uint32_t max_out,
-                                size_t off, size_t len) const noexcept {
+                                size_t off, size_t len, bool seq_store) const noexcept {
         if (!use_planar_ || has_gl8_ || !pure_gf8_st0_lo256_ ||
             block_dim_ < 2u || block_dim_ > 7u ||
             kt_->gf8_r4_fwd_to_ptrs == nullptr) {
@@ -4804,7 +4820,9 @@ private:
                 st_top -= 1u;
             }
         }
-        // Final stages 1 and 0 fused directly into parity_shards (0 store_slice memcpys!).
+        // Final stages 1 and 0: under MT egress (`seq_store`), run in-place inside L1d and
+        // stream 1 contiguous parity shard at a time via memcpy to eliminate partial-cacheline
+        // cross-CCD write contention and 4K-aliased interleaved stores across d[0..3].
         for (uint32_t g = 0u; g < T; g += 4u) {
             if (g >= max_out) break;
             uint8_t* d4[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -4820,8 +4838,16 @@ private:
             const uint8_t tw02 = stage_tw_[1u][g >> 2u].k0;
             const uint8_t tw01 = stage_tw_[0u][g >> 1u].k0;
             const uint8_t tw23 = stage_tw_[0u][(g + 2u) >> 1u].k0;
-            kt_->gf8_r4_fwd_to_ptrs(d4, off, acc + static_cast<size_t>(g) * len, len, len,
-                                    tw02, tw01, tw23);
+            uint8_t* base = acc + static_cast<size_t>(g) * len;
+            if (seq_store) {
+                kt_->gf8_r4_fwd(base, base + len, base + 2u * len, base + 3u * len,
+                                len, tw02, tw01, tw23);
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    if (d4[j]) std::memcpy(d4[j] + off, base + static_cast<size_t>(j) * len, len);
+                }
+            } else {
+                kt_->gf8_r4_fwd_to_ptrs(d4, off, base, len, len, tw02, tw01, tw23);
+            }
         }
         return true;
     }
@@ -4881,7 +4907,7 @@ private:
                     ds_eligible = pure_gf8_st2_lo1024_;
                 }
             }
-            return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
+            return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len, bool is_parallel) {
                 const size_t src_off = data_base_off + off;
                 uint8_t* acc = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(T) * len;
@@ -4894,7 +4920,8 @@ private:
                         }
                         return;
                     }
-                    if (!fft_zero_shift_to_ptrs(acc, parity_shards, write_mask, max_out, off, len)) {
+                    if (!fft_zero_shift_to_ptrs(acc, parity_shards, write_mask, max_out, off, len,
+                                                is_parallel)) {
                         fft_rec(acc, block_dim_, 0u, len, max_out);
                         for (uint32_t r = 0u; r < max_out; ++r) {
                             if (!write_mask || write_mask[r]) {
@@ -5200,10 +5227,11 @@ private:
         // Direct gf16_matmul Step 4a: evaluates ALL e_bulk erased shards in 1 single pass!
         // M[r, d] = (block_factor[blk] / Lambda(omega_coord)) * X_bar_d(omega_coord).
         // Requires !has_spillover_ so deg(Z_0) < e_total (under Spillover deg(Z_0) < e_total + spill).
+        const uint64_t matmul_mul_cost = (pure_gf8_st0_lo256_ && bulk_k_ <= 256u) ? 4u : 2u;
         const bool use_matmul_4a =
             !has_spillover_ && use_planar_ && !has_gl8_ && kt_->gf16_matmul != nullptr &&
             e_bulk > 0u && e_bulk <= 32u && e_total > 0u && e_total <= 32u &&
-            static_cast<uint64_t>(e_bulk) * static_cast<uint64_t>(e_total) <=
+            matmul_mul_cost * static_cast<uint64_t>(e_bulk) * static_cast<uint64_t>(e_total) <=
                 static_cast<uint64_t>(num_dirty_blks) * static_cast<uint64_t>(T) *
                 static_cast<uint64_t>(std::max<uint32_t>(1u, block_dim_));
         alignas(64) TowerTwiddle tw_mat_4a[32u * 32u];

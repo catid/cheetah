@@ -659,12 +659,14 @@ void run_driver_a(const std::vector<CheetahCpuIsa>& tiers) {
         exercise_public_shape(CHEETAH_ENGINE_DIRECT, isa, 1u, 256u, 4u, 2048u, is_scalar ? 1u : 2u,
                               {1u, 3u, 4u}, {1u, 2u}, true, false, UINT64_C(0xA107) ^ isa_salt);
 
-        // A2: Regime1 GF(2^8) Pruned LCH (standard + aligned 16-pt spillover 196+50@2048,
-        // disjoint from 200+50@4096 & 64+16@4608!).
+        // A2: Regime1 GF(2^8) Pruned LCH (standard + cold T=16 dual-acc + aligned 16-pt
+        // spillover 196+50@2048; strictly disjoint from all Microscope holdout shapes!).
         exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, 1u, 12u, 4u, 1024u, reps,
                               {1u, 3u, 4u}, {1u, 2u}, true, false, UINT64_C(0xA201) ^ isa_salt);
         exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, 1u, 48u, 16u, 2048u, reps,
                               {1u, 4u, 12u, 16u}, {1u, 4u}, true, true, UINT64_C(0xA202) ^ isa_salt);
+        exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, 1u, 80u, 16u, 65536u, 1u,
+                              {1u, 4u}, {}, false, false, UINT64_C(0xA205) ^ isa_salt);
         exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, 1u, 196u, 50u, 2048u, is_scalar ? 1u : 2u,
                               {2u, 16u, 40u}, {1u, 10u}, true, false, UINT64_C(0xA203) ^ isa_salt);
         exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, 1u, 190u, 50u, 2048u, 1u,
@@ -745,11 +747,11 @@ void run_driver_a(const std::vector<CheetahCpuIsa>& tiers) {
         }
     }
 
-    // A4: PhiLCH32 65,537+16 @ 4,096 B + S=1,472 B tail (single scoped ~256 MiB slab
-    // reused across all live host tiers, munmap'd before A4b/A5/A6!).
+    // A4: PhiLCH32 65,537+16 @ 3,072 B + S=1,472 B tail (strictly disjoint from holdout
+    // 65,537+16 @ 4,096 B; single scoped ~192 MiB slab reused across all live host tiers!).
     {
         const uint32_t K = 65537u, R = 16u, N = K + R;
-        const size_t S_full = 4096u;
+        const size_t S_full = 3072u;
         const size_t S_tail = 1472u;
 
         ContiguousShardSlab slab(N, S_full);
@@ -836,7 +838,7 @@ void run_driver_a(const std::vector<CheetahCpuIsa>& tiers) {
                 PGO_REQUIRE(std::memcmp(out_orig[tail_lost[t]], slab.ptrs[tail_lost[t]], S_tail) == 0);
             }
         }
-        std::printf("[Driver A] A4 65,537+16 @ 4 KiB + 1,472 B done (VmRSS=%.1f MiB, VmHWM=%.1f MiB)\n",
+        std::printf("[Driver A] A4 65,537+16 @ 3 KiB + 1,472 B done (VmRSS=%.1f MiB, VmHWM=%.1f MiB)\n",
                     static_cast<double>(read_proc_status_kib("VmRSS:")) / 1024.0,
                     static_cast<double>(read_proc_status_kib("VmHWM:")) / 1024.0);
     }
@@ -1320,23 +1322,29 @@ void run_driver_b(const std::vector<CheetahCpuIsa>& tiers, uint32_t requested_th
                     static_cast<double>(read_proc_status_kib("VmHWM:")) / 1024.0);
     }
 
-    // B3: 16+4 / 64+16 / 256+32 @ 64 KiB MT + 128+32 @ 4 KiB Shard-EC 16T across live tiers.
+    // B3: 14+4 / 80+16 / 256+32 @ 64 KiB MT + AUTO stack-slab Regime1 + 128+32 @ 4 KiB Shard-EC
+    // (100% strictly disjoint from all Microscope holdout shapes!).
     for (CheetahCpuIsa isa : tiers) {
         const bool is_scalar = (isa == CHEETAH_ISA_SCALAR);
         const uint32_t reps = is_scalar ? 1u : 2u;
         const uint64_t isa_salt = static_cast<uint64_t>(isa) * UINT64_C(0x20003);
 
-        exercise_public_shape(CHEETAH_ENGINE_DIRECT, isa, mt_8, 16u, 4u, 65536u, reps,
+        exercise_public_shape(CHEETAH_ENGINE_DIRECT, isa, mt_8, 14u, 4u, 65536u, reps,
                               {1u, 4u}, {1u, 2u}, true, false, UINT64_C(0xB301) ^ isa_salt);
-        exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, mt_8, 64u, 16u, 65536u, reps,
+        exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, mt_8, 80u, 16u, 65536u, reps,
                               {4u, 16u}, {1u, 4u}, true, false, UINT64_C(0xB302) ^ isa_salt);
         exercise_public_shape(CHEETAH_ENGINE_TOWER_LCH, isa, mt_8, 256u, 32u, 65536u, 1u,
                               {4u, 16u, 32u}, {1u, 8u}, false, false, UINT64_C(0xB303) ^ isa_salt);
+        // AUTO thread-selection & L1D stack-slab MT paths (strictly disjoint from holdouts).
+        exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, 0u, 48u, 16u, 2048u, reps,
+                              {4u, 16u}, {}, false, false, UINT64_C(0xB304) ^ isa_salt);
+        exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, 0u, 80u, 32u, 2048u, 1u,
+                              {8u, 32u}, {}, false, false, UINT64_C(0xB305) ^ isa_salt);
 
         if (!is_scalar && mt_16 != mt_8) {
-            exercise_public_shape(CHEETAH_ENGINE_DIRECT, isa, mt_16, 16u, 4u, 65536u, 1u,
+            exercise_public_shape(CHEETAH_ENGINE_DIRECT, isa, mt_16, 14u, 4u, 65536u, 1u,
                                   {2u, 4u}, {1u}, false, false, UINT64_C(0xB311) ^ isa_salt);
-            exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, mt_16, 64u, 16u, 65536u, 1u,
+            exercise_public_shape(CHEETAH_ENGINE_GF256_LCH, isa, mt_16, 80u, 16u, 65536u, 1u,
                                   {4u, 16u}, {1u}, false, false, UINT64_C(0xB312) ^ isa_salt);
             exercise_public_shape(CHEETAH_ENGINE_TOWER_LCH, isa, mt_16, 256u, 32u, 65536u, 1u,
                                   {4u, 16u}, {1u}, false, false, UINT64_C(0xB313) ^ isa_salt);

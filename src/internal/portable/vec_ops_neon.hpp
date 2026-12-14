@@ -2417,7 +2417,7 @@ struct NeonOps {
         uint8x16_t* __restrict dst_lo,
         uint8x16_t* __restrict dst_hi,
         const uint8x16_t* __restrict ev_p,
-        const uint8_t (*__restrict wp)[8],
+        const uint8_t* __restrict wp,
         uint32_t jb,
         bool zero_init) noexcept {
         // Explicit scalar Q-regs (NO local arrays): 2*NR <= 16 acc + 4 tmp = 20/32 Q-regs -> 0 spills!
@@ -2444,11 +2444,11 @@ struct NeonOps {
 #endif
         };
         uint32_t j = 0u;
-        for (; j + 2u <= jb; j += 2u) {
+        for (; jb - j >= 2u; j += 2u) {
             const poly8x16_t s0 = vreinterpretq_p8_u8(ev_p[j]);
             const poly8x16_t s1 = vreinterpretq_p8_u8(ev_p[j + 1u]);
-            const uint8_t* w0 = wp[j];
-            const uint8_t* w1 = wp[j + 1u];
+            const uint8_t* w0 = wp + static_cast<size_t>(j) * 8u;
+            const uint8_t* w1 = wp + static_cast<size_t>(j + 1u) * 8u;
             acc2_row(l0, h0, s0, s1, w0, w1, 0u);
             if constexpr (NR >= 2u) acc2_row(l1, h1, s0, s1, w0, w1, 1u);
             if constexpr (NR >= 3u) acc2_row(l2, h2, s0, s1, w0, w1, 2u);
@@ -2460,7 +2460,7 @@ struct NeonOps {
         }
         if (j < jb) {
             const poly8x16_t s0 = vreinterpretq_p8_u8(ev_p[j]);
-            const uint8_t* w0 = wp[j];
+            const uint8_t* w0 = wp + static_cast<size_t>(j) * 8u;
             neon_pmull_p8_acc(l0, h0, s0, neon_dup_p8(w0[0]));
             if constexpr (NR >= 2u) neon_pmull_p8_acc(l1, h1, s0, neon_dup_p8(w0[1]));
             if constexpr (NR >= 3u) neon_pmull_p8_acc(l2, h2, s0, neon_dup_p8(w0[2]));
@@ -2564,7 +2564,7 @@ struct NeonOps {
             neon_toom7_eval_16(ev, srcs + j0, jb, byte_off, plane_step);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 7u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
                 neon_pmull_accum_plane<NR>(acc_lo[p], acc_hi[p], ev[p], wp, jb, zi);
             }
             j0 += jb;
@@ -2646,7 +2646,7 @@ struct NeonOps {
             }
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 3u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
+                const uint8_t* wp = w3_planes[p] + static_cast<size_t>(j0) * 8u;
                 neon_pmull_accum_plane<NR>(acc_lo[p], acc_hi[p], ev[p], wp, jb, zi);
             }
             j0 += jb;
@@ -2865,6 +2865,95 @@ struct NeonOps {
             vst1q_u8(dst + i, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
         }
         for (; i < nbytes; ++i) dst[i] = static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+
+    static void xor_accum_multi(uint8_t* __restrict dst,
+                                const uint8_t* const* __restrict srcs,
+                                uint32_t count,
+                                size_t nbytes,
+                                bool first_batch) noexcept {
+        if (nbytes == 0u) return;
+        if (count == 0u) {
+            if (first_batch) std::memset(dst, 0, nbytes);
+            return;
+        }
+        const uint8x16_t z = vdupq_n_u8(0u);
+        if (nbytes == 64u) {
+            uint8x16_t a0 = first_batch ? z : vld1q_u8(dst);
+            uint8x16_t a1 = first_batch ? z : vld1q_u8(dst + 16u);
+            uint8x16_t a2 = first_batch ? z : vld1q_u8(dst + 32u);
+            uint8x16_t a3 = first_batch ? z : vld1q_u8(dst + 48u);
+            uint32_t j = 0u;
+            for (; count - j >= 2u; j += 2u) {
+                const uint8_t* p0 = srcs[j];
+                const uint8_t* p1 = srcs[j + 1u];
+                a0 = neon_xor3(a0, vld1q_u8(p0), vld1q_u8(p1));
+                a1 = neon_xor3(a1, vld1q_u8(p0 + 16u), vld1q_u8(p1 + 16u));
+                a2 = neon_xor3(a2, vld1q_u8(p0 + 32u), vld1q_u8(p1 + 32u));
+                a3 = neon_xor3(a3, vld1q_u8(p0 + 48u), vld1q_u8(p1 + 48u));
+            }
+            if (j < count) {
+                const uint8_t* p0 = srcs[j];
+                a0 = veorq_u8(a0, vld1q_u8(p0));
+                a1 = veorq_u8(a1, vld1q_u8(p0 + 16u));
+                a2 = veorq_u8(a2, vld1q_u8(p0 + 32u));
+                a3 = veorq_u8(a3, vld1q_u8(p0 + 48u));
+            }
+            vst1q_u8(dst, a0);
+            vst1q_u8(dst + 16u, a1);
+            vst1q_u8(dst + 32u, a2);
+            vst1q_u8(dst + 48u, a3);
+            return;
+        }
+        uint32_t jb = 0u;
+        for (; count - jb >= 4u; jb += 4u) {
+            const bool fb = first_batch && (jb == 0u);
+            const uint8_t* s0 = srcs[jb];
+            const uint8_t* s1 = srcs[jb + 1u];
+            const uint8_t* s2 = srcs[jb + 2u];
+            const uint8_t* s3 = srcs[jb + 3u];
+            size_t pos = 0u;
+            for (; nbytes - pos >= 64u; pos += 64u) {
+                uint8x16_t a0 = fb ? vld1q_u8(s0 + pos) : veorq_u8(vld1q_u8(dst + pos), vld1q_u8(s0 + pos));
+                uint8x16_t a1 = fb ? vld1q_u8(s0 + pos + 16u) : veorq_u8(vld1q_u8(dst + pos + 16u), vld1q_u8(s0 + pos + 16u));
+                uint8x16_t a2 = fb ? vld1q_u8(s0 + pos + 32u) : veorq_u8(vld1q_u8(dst + pos + 32u), vld1q_u8(s0 + pos + 32u));
+                uint8x16_t a3 = fb ? vld1q_u8(s0 + pos + 48u) : veorq_u8(vld1q_u8(dst + pos + 48u), vld1q_u8(s0 + pos + 48u));
+                a0 = neon_xor3(a0, vld1q_u8(s1 + pos), vld1q_u8(s2 + pos));
+                a1 = neon_xor3(a1, vld1q_u8(s1 + pos + 16u), vld1q_u8(s2 + pos + 16u));
+                a2 = neon_xor3(a2, vld1q_u8(s1 + pos + 32u), vld1q_u8(s2 + pos + 32u));
+                a3 = neon_xor3(a3, vld1q_u8(s1 + pos + 48u), vld1q_u8(s2 + pos + 48u));
+                vst1q_u8(dst + pos, veorq_u8(a0, vld1q_u8(s3 + pos)));
+                vst1q_u8(dst + pos + 16u, veorq_u8(a1, vld1q_u8(s3 + pos + 16u)));
+                vst1q_u8(dst + pos + 32u, veorq_u8(a2, vld1q_u8(s3 + pos + 32u)));
+                vst1q_u8(dst + pos + 48u, veorq_u8(a3, vld1q_u8(s3 + pos + 48u)));
+            }
+            for (; nbytes - pos >= 16u; pos += 16u) {
+                uint8x16_t a0 = fb ? z : vld1q_u8(dst + pos);
+                a0 = neon_xor3(a0, vld1q_u8(s0 + pos), vld1q_u8(s1 + pos));
+                a0 = neon_xor3(a0, vld1q_u8(s2 + pos), vld1q_u8(s3 + pos));
+                vst1q_u8(dst + pos, a0);
+            }
+            for (; pos < nbytes; ++pos) {
+                const uint8_t b = fb ? uint8_t{0u} : dst[pos];
+                dst[pos] = static_cast<uint8_t>(b ^ s0[pos] ^ s1[pos] ^ s2[pos] ^ s3[pos]);
+            }
+        }
+        if (jb < count) {
+            const bool fb = first_batch && (jb == 0u);
+            size_t pos = 0u;
+            for (; nbytes - pos >= 16u; pos += 16u) {
+                uint8x16_t a0 = fb ? z : vld1q_u8(dst + pos);
+                for (uint32_t j = jb; j < count; ++j) {
+                    a0 = veorq_u8(a0, vld1q_u8(srcs[j] + pos));
+                }
+                vst1q_u8(dst + pos, a0);
+            }
+            for (; pos < nbytes; ++pos) {
+                uint8_t acc = fb ? uint8_t{0u} : dst[pos];
+                for (uint32_t j = jb; j < count; ++j) acc ^= srcs[j][pos];
+                dst[pos] = acc;
+            }
+        }
     }
 
     // ========================================================================

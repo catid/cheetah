@@ -2927,6 +2927,84 @@ struct Avx512LutOps {
         for (; i < nbytes; ++i) dst[i] = static_cast<uint8_t>(a[i] ^ b[i]);
     }
 
+    CHEETAH_NOINLINE static void xor_accum_multi(uint8_t* __restrict dst,
+                                                 const uint8_t* const* __restrict srcs,
+                                                 uint32_t count,
+                                                 size_t nbytes,
+                                                 bool first_batch) noexcept {
+        if (nbytes == 0u) return;
+        if (count == 0u) {
+            if (first_batch) std::memset(dst, 0, nbytes);
+            return;
+        }
+        auto xor3 = [](__m512i a, __m512i b, __m512i c) noexcept -> __m512i {
+            return _mm512_ternarylogic_epi32(a, b, c, 0x96);
+        };
+        if (nbytes == 64u) {
+            __m512i acc = first_batch ? _mm512_setzero_si512() : _mm512_loadu_si512(dst);
+            uint32_t j = 0u;
+            for (; count - j >= 2u; j += 2u) {
+                acc = xor3(acc, _mm512_loadu_si512(srcs[j]), _mm512_loadu_si512(srcs[j + 1u]));
+            }
+            if (j < count) acc = _mm512_xor_si512(acc, _mm512_loadu_si512(srcs[j]));
+            _mm512_storeu_si512(dst, acc);
+            return;
+        }
+        uint32_t jb = 0u;
+        for (; count - jb >= 4u; jb += 4u) {
+            const bool fb = first_batch && (jb == 0u);
+            const uint8_t* s0 = srcs[jb];
+            const uint8_t* s1 = srcs[jb + 1u];
+            const uint8_t* s2 = srcs[jb + 2u];
+            const uint8_t* s3 = srcs[jb + 3u];
+            size_t pos = 0u;
+            for (; nbytes - pos >= 256u; pos += 256u) {
+                __m512i a0 = fb ? _mm512_loadu_si512(s0 + pos)
+                                : _mm512_xor_si512(_mm512_loadu_si512(dst + pos), _mm512_loadu_si512(s0 + pos));
+                __m512i a1 = fb ? _mm512_loadu_si512(s0 + pos + 64u)
+                                : _mm512_xor_si512(_mm512_loadu_si512(dst + pos + 64u), _mm512_loadu_si512(s0 + pos + 64u));
+                __m512i a2 = fb ? _mm512_loadu_si512(s0 + pos + 128u)
+                                : _mm512_xor_si512(_mm512_loadu_si512(dst + pos + 128u), _mm512_loadu_si512(s0 + pos + 128u));
+                __m512i a3 = fb ? _mm512_loadu_si512(s0 + pos + 192u)
+                                : _mm512_xor_si512(_mm512_loadu_si512(dst + pos + 192u), _mm512_loadu_si512(s0 + pos + 192u));
+                a0 = xor3(a0, _mm512_loadu_si512(s1 + pos), _mm512_loadu_si512(s2 + pos));
+                a1 = xor3(a1, _mm512_loadu_si512(s1 + pos + 64u), _mm512_loadu_si512(s2 + pos + 64u));
+                a2 = xor3(a2, _mm512_loadu_si512(s1 + pos + 128u), _mm512_loadu_si512(s2 + pos + 128u));
+                a3 = xor3(a3, _mm512_loadu_si512(s1 + pos + 192u), _mm512_loadu_si512(s2 + pos + 192u));
+                _mm512_storeu_si512(dst + pos, _mm512_xor_si512(a0, _mm512_loadu_si512(s3 + pos)));
+                _mm512_storeu_si512(dst + pos + 64u, _mm512_xor_si512(a1, _mm512_loadu_si512(s3 + pos + 64u)));
+                _mm512_storeu_si512(dst + pos + 128u, _mm512_xor_si512(a2, _mm512_loadu_si512(s3 + pos + 128u)));
+                _mm512_storeu_si512(dst + pos + 192u, _mm512_xor_si512(a3, _mm512_loadu_si512(s3 + pos + 192u)));
+            }
+            for (; nbytes - pos >= 64u; pos += 64u) {
+                __m512i a0 = fb ? _mm512_setzero_si512() : _mm512_loadu_si512(dst + pos);
+                a0 = xor3(a0, _mm512_loadu_si512(s0 + pos), _mm512_loadu_si512(s1 + pos));
+                a0 = xor3(a0, _mm512_loadu_si512(s2 + pos), _mm512_loadu_si512(s3 + pos));
+                _mm512_storeu_si512(dst + pos, a0);
+            }
+            for (; pos < nbytes; ++pos) {
+                const uint8_t b = fb ? uint8_t{0u} : dst[pos];
+                dst[pos] = static_cast<uint8_t>(b ^ s0[pos] ^ s1[pos] ^ s2[pos] ^ s3[pos]);
+            }
+        }
+        if (jb < count) {
+            const bool fb = first_batch && (jb == 0u);
+            size_t pos = 0u;
+            for (; nbytes - pos >= 64u; pos += 64u) {
+                __m512i a0 = fb ? _mm512_setzero_si512() : _mm512_loadu_si512(dst + pos);
+                for (uint32_t j = jb; j < count; ++j) {
+                    a0 = _mm512_xor_si512(a0, _mm512_loadu_si512(srcs[j] + pos));
+                }
+                _mm512_storeu_si512(dst + pos, a0);
+            }
+            for (; pos < nbytes; ++pos) {
+                uint8_t acc = fb ? uint8_t{0u} : dst[pos];
+                for (uint32_t j = jb; j < count; ++j) acc ^= srcs[j][pos];
+                dst[pos] = acc;
+            }
+        }
+    }
+
     // ========================================================================
     // 1-Pass Register-Resident GF(2^8) Radix-8 & Pointer-Fused Radix-4 Kernels
     // ========================================================================

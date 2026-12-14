@@ -443,13 +443,14 @@ inline uint32_t compute_regime1_active_threads(uint32_t N,
             ? std::numeric_limits<size_t>::max()
             : n_sz * shard_bytes;
     // Allow 64 B/thread for S <= 4 KiB and 1024 B/thread for S > 4 KiB with >= 8 KiB
-    // of total stripe work per thread; stay CCD-local only on tiny < 192 KiB stripes so
-    // warm 4 KiB (256 KiB - 1 MiB) and cold 64 KiB stripes scale cleanly across CCDs.
+    // of total stripe work per thread; stay CCD-local on L3-warm stripes (<= 2 MiB,
+    // covering all S <= 4 KiB Regime1 geometries where cross-CCD wakeup/coherence exceeds
+    // 1-CCD compute time) while unlocking all physical cores on > 2 MiB cold-DRAM stripes.
     const size_t min_slice = (shard_bytes <= size_t{4096u}) ? size_t{64u} : size_t{1024u};
     const size_t occ_by_slice = std::max<size_t>(size_t{1u}, shard_bytes / min_slice);
     const size_t occ_by_total = std::max<size_t>(size_t{1u}, total_bytes / (size_t{8u} * 1024u));
     const uint32_t domain_cap =
-        (total_bytes < (size_t{192u} * 1024u))
+        (total_bytes <= (size_t{2u} * 1024u * 1024u))
             ? std::max<uint32_t>(1u, cores_per_ccd)
             : std::max<uint32_t>(1u, phys_cores);
     const size_t cap = std::min<size_t>(
@@ -724,7 +725,7 @@ CheetahResult build_plan_internal(uint32_t K,
                 pinning = PinningPolicy::PhysicalPackedByCcd;
             } else {
                 strat = ParallelStrategy::ShardChunkParallel;
-                pinning = (eff_threads <= cores_per_ccd || r1_total_hint < (size_t{768u} * 1024u))
+                pinning = (eff_threads <= cores_per_ccd || r1_total_hint <= (size_t{2u} * 1024u * 1024u))
                               ? PinningPolicy::PhysicalPackedByCcd
                               : PinningPolicy::PhysicalSpreadAcrossCcds;
             }

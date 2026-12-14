@@ -116,9 +116,11 @@ inline uint32_t shard_ec_thread_cap(
     if (work_bytes < two_ccd_bytes) {
         ccd_cap = static_cast<uint64_t>(per_ccd);
     } else if (work_bytes < four_ccd_bytes) {
-        ccd_cap = sat_mul_u64(uint64_t{2u}, static_cast<uint64_t>(per_ccd));
+        ccd_cap = std::max<uint64_t>(sat_mul_u64(uint64_t{2u}, static_cast<uint64_t>(per_ccd)),
+                                     uint64_t{16u});
     } else if (work_bytes < eight_ccd_bytes) {
-        ccd_cap = sat_mul_u64(uint64_t{4u}, static_cast<uint64_t>(per_ccd));
+        ccd_cap = std::max<uint64_t>(sat_mul_u64(uint64_t{4u}, static_cast<uint64_t>(per_ccd)),
+                                     uint64_t{32u});
     }
     const uint64_t work_cap =
         (bytes_per_thread > 0ull) ? std::max<uint64_t>(uint64_t{1u}, work_bytes / bytes_per_thread)

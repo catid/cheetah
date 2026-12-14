@@ -1522,6 +1522,39 @@ void test_cycle1_c3d_w1_tower_r8(bool has_avx512, PinnedThreadPool* pool4) {
                     }
                 }
             }
+
+            // Cycle-2 Pillar 1: Cold-MT PhiLCH16 ptr_load_mode (12288+4096 S=2048 1T vs 4T!)
+            // Stripe = 32 MiB + workspace ~17 MiB (~49 MiB > 32 MiB per-CCD L3 on EPYC/Zen4),
+            // exercising cold-ingress ptr_load_mode==1 (4T sequential ingress) vs ptr_load_mode==2
+            // (1T prefetch ingress) and contiguous xor_mem_avx2 fallback (note: automatic NT egress
+            // activates for strictly > per-CCD L3 stripes such as S>=4096).
+            if (!san) {
+                constexpr uint32_t Kc = 12288u, Mc = 4096u, Nc = Kc + Mc;
+                constexpr size_t Sc = 2048u;  // 32 MiB stripe + 17 MiB WS > 32 MiB per-CCD L3 (cold-ingress)
+                AlignedShards orig_c(Nc, Sc);
+                orig_c.fill_deterministic(Kc, 0xC2122880u);
+                auto sc1 = make_default_regime2b_config(
+                    Nc, Kc, kDefaultTowerAlpha, true, StageRadix::Radix8,
+                    ParallelStrategy::SingleThread, 1u, 4096u);
+                auto sc4 = make_default_regime2b_config(
+                    Nc, Kc, kDefaultTowerAlpha, true, StageRadix::Radix8,
+                    ParallelStrategy::ShardChunkParallel, 4u, 4096u);
+                auto c1 = make_regime2b_codec_avx512(sc1);
+                auto c4 = make_regime2b_codec_avx512(sc4);
+                encode_orig(*c1, orig_c, nullptr);
+
+                AlignedShards work_c(Nc, Sc);
+                work_c.copy_from(orig_c);
+                for (uint32_t r = 0u; r < Mc; ++r) std::memset(work_c.ptrs[Kc + r], 0xEE, Sc);
+                encode_orig(*c4, work_c, pool4);
+                for (uint32_t r = 0u; r < Mc; ++r) {
+                    CHECK(std::memcmp(work_c.ptrs[Kc + r], orig_c.ptrs[Kc + r], Sc) == 0);
+                }
+                std::vector<uint8_t> mc(Nc, 0u);
+                for (uint32_t i = 0u; i < 20u; ++i) mc[(i * 599u + 7u) % Kc] = 1u;
+                verify_codec_mask(*c4, orig_c, mc, DecodeMode::RecoverDataOnly, pool4);
+                verify_codec_mask(*c4, orig_c, mc, DecodeMode::RecoverAllErased, pool4);
+            }
 #endif
         }
     }

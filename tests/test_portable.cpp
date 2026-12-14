@@ -2790,6 +2790,224 @@ static void test_cycle1_c3d_and_shear(const std::vector<IsaEntry>& isas) {
                 isas.size());
 }
 
+static void test_cycle2_xor_sub16_and_mt_egress(const std::vector<IsaEntry>& isas) {
+    Rng64 rng(0xC2002026B17E5501ULL);
+
+    // 1. Cross-ISA 4-way bundled xor_accum_multi (deferred_shear_ops->bary32_xor_accum) parity
+    //    across ALL live SIMD portable ISAs, len in {64, 128, 192, 256, 320, 4096},
+    //    count in {0, 1, 2, 3, 4, 5, 7, 8, 17, 65}, first_batch in {true, false}, + guard bytes!
+    {
+        constexpr size_t kGuard = 64u;
+        const size_t lens[] = {64u, 128u, 192u, 256u, 320u, 4096u};
+        const uint32_t counts[] = {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 17u, 65u};
+        for (size_t len : lens) {
+            constexpr uint32_t kMaxC = 65u;
+            std::vector<AlignedBuf> srcs(kMaxC);
+            std::vector<const uint8_t*> sptrs(kMaxC);
+            for (uint32_t j = 0u; j < kMaxC; ++j) {
+                srcs[j] = AlignedBuf(len);
+                rng.fill(srcs[j].ptr, len);
+                sptrs[j] = srcs[j].ptr;
+            }
+            AlignedBuf init_d(len + 2u * kGuard);
+            rng.fill(init_d.ptr, len + 2u * kGuard);
+            for (uint32_t cnt : counts) {
+                for (int fb_i = 0; fb_i < 2; ++fb_i) {
+                    const bool fb = (fb_i != 0);
+                    AlignedBuf ref_d(len + 2u * kGuard);
+                    std::memcpy(ref_d.ptr, init_d.ptr, len + 2u * kGuard);
+                    if (fb) std::memset(ref_d.ptr + kGuard, 0, len);
+                    for (uint32_t j = 0u; j < cnt; ++j) {
+                        for (size_t i = 0u; i < len; ++i) ref_d.ptr[kGuard + i] ^= sptrs[j][i];
+                    }
+                    for (const auto& entry : isas) {
+                        if (entry.isa != CHEETAH_ISA_SCALAR) {
+                            CHECK_TRUE(entry.kt->r2b32 != nullptr &&
+                                       entry.kt->r2b32->deferred_shear_ops != nullptr &&
+                                       entry.kt->r2b32->deferred_shear_ops->bary32_xor_accum != nullptr,
+                                       "Cycle-2 bary32_xor_accum must be wired on every live SIMD portable ISA");
+                        }
+                        if (!entry.kt->r2b32 || !entry.kt->r2b32->deferred_shear_ops ||
+                            !entry.kt->r2b32->deferred_shear_ops->bary32_xor_accum) {
+                            continue;
+                        }
+                        AlignedBuf got_d(len + 2u * kGuard);
+                        std::memcpy(got_d.ptr, init_d.ptr, len + 2u * kGuard);
+                        if (fb) {
+                            for (size_t i = 0u; i < len; ++i) {
+                                got_d.ptr[kGuard + i] = static_cast<uint8_t>(~ref_d.ptr[kGuard + i]);
+                            }
+                        }
+                        entry.kt->r2b32->deferred_shear_ops->bary32_xor_accum(
+                            got_d.ptr + kGuard, sptrs.data(), cnt, len, fb, false);
+                        CHECK_TRUE(std::memcmp(got_d.ptr, ref_d.ptr, len + 2u * kGuard) == 0,
+                                   "Cycle-2 bary32_xor_accum cross-ISA / guard mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Cross-ISA bary32_accum_sub16_precomp (exercises 2-YMM-wide 0-spill pk_avx2_accum_plane256
+    //    for NR=1..8 and pk_avx512_accum_plane512 across len in {64, 128, 192, 256, 320, 4096},
+    //    count in {1, 7, 25, 48}, off in {0, 64}, first_batch in {true, false}, non-vacuous poison!).
+    {
+        const auto* ref32 = isas[0].kt->r2b32;
+        const size_t lens[] = {64u, 128u, 192u, 256u, 320u, 4096u};
+        const uint32_t counts[] = {1u, 7u, 25u, 48u};
+        constexpr size_t kGuard = 64u;
+        for (size_t len : lens) {
+            const size_t off = (len <= 320u) ? size_t{64u} : size_t{0u};
+            const size_t total_s = off + len + kGuard;
+            constexpr uint32_t kMaxC = 48u;
+            std::vector<AlignedBuf> srcs(kMaxC);
+            std::vector<const uint8_t*> sptrs(kMaxC);
+            std::vector<const uint8_t*> sptrs_off(kMaxC);
+            for (uint32_t j = 0u; j < kMaxC; ++j) {
+                srcs[j] = AlignedBuf(total_s);
+                rng.fill(srcs[j].ptr, total_s);
+                sptrs[j] = srcs[j].ptr;
+                sptrs_off[j] = srcs[j].ptr + off;
+            }
+            std::vector<std::vector<TowerTwiddle>> tw_rows(8u, std::vector<TowerTwiddle>(kMaxC));
+            std::vector<uint8_t> packed(3u * kMaxC * 8u, 0u);
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                for (uint32_t j = 0u; j < kMaxC; ++j) {
+                    const uint16_t w = (j == 0u && r == 0u) ? 0x4A19u
+                                       : ((j == 2u && r == 0u) ? 0u
+                                       : ((j == 1u && r == 1u) ? 1u
+                                                               : static_cast<uint16_t>((rng.next() & 0xFFFFu) | 0x0101u)));
+                    const TowerTwiddle tw = make_tower_twiddle(w, kDefaultTowerAlpha);
+                    tw_rows[r][j] = tw;
+                    packed[(0u * kMaxC + j) * 8u + r] = tw.k0;
+                    packed[(1u * kMaxC + j) * 8u + r] = tw.k1;
+                    packed[(2u * kMaxC + j) * 8u + r] = tw.k2;
+                }
+            }
+            const uint8_t* w3[3] = {
+                packed.data() + 0u * kMaxC * 8u,
+                packed.data() + 1u * kMaxC * 8u,
+                packed.data() + 2u * kMaxC * 8u,
+            };
+            std::vector<AlignedBuf> init_d(8u);
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                init_d[r] = AlignedBuf(total_s);
+                rng.fill(init_d[r].ptr, total_s);
+            }
+            for (uint32_t cnt : counts) {
+                if (len == 4096u && cnt != 48u) continue;
+                for (uint32_t nr : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
+                    if (len == 4096u && nr != 3u && nr != 4u && nr != 6u && nr != 8u) continue;
+                    for (int fb_i = 0; fb_i < 2; ++fb_i) {
+                        const bool fb = (fb_i != 0);
+                        std::vector<AlignedBuf> ref_d(nr);
+                        for (uint32_t r = 0u; r < nr; ++r) {
+                            ref_d[r] = AlignedBuf(total_s);
+                            std::memcpy(ref_d[r].ptr, init_d[r].ptr, total_s);
+                            ref32->bary32_accum_1_gf16sub(
+                                ref_d[r].ptr + off, sptrs_off.data(), tw_rows[r].data(), cnt, len, fb, false);
+                        }
+                        for (const auto& entry : isas) {
+                            if (entry.isa == CHEETAH_ISA_AVX2 || entry.isa == CHEETAH_ISA_AVX512) {
+                                CHECK_TRUE(entry.kt->r2b32 != nullptr &&
+                                           entry.kt->r2b32->bary32_accum_sub16_precomp != nullptr,
+                                           "Cycle-2 bary32_accum_sub16_precomp must be non-null on AVX2/AVX512");
+                            }
+                            if (!entry.kt->r2b32 || !entry.kt->r2b32->bary32_accum_sub16_precomp) continue;
+                            std::vector<AlignedBuf> got_d(nr);
+                            std::vector<uint8_t*> dptrs(nr);
+                            for (uint32_t r = 0u; r < nr; ++r) {
+                                got_d[r] = AlignedBuf(total_s);
+                                std::memcpy(got_d[r].ptr, init_d[r].ptr, total_s);
+                                if (fb) {
+                                    for (size_t i = 0u; i < len; ++i) {
+                                        got_d[r].ptr[off + i] = static_cast<uint8_t>(~ref_d[r].ptr[off + i]);
+                                    }
+                                }
+                                dptrs[r] = got_d[r].ptr;
+                            }
+                            entry.kt->r2b32->bary32_accum_sub16_precomp(
+                                nr, dptrs.data(), sptrs.data(), w3, cnt, off, len, fb, false);
+                            for (uint32_t r = 0u; r < nr; ++r) {
+                                CHECK_TRUE(std::memcmp(got_d[r].ptr, ref_d[r].ptr, total_s) == 0,
+                                           "Cycle-2 bary32_accum_sub16_precomp mismatch");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Pillar 2: PortableTowerLCH (256+32 S=4096) sequential MT egress & pure-GF8 Alg-5 cost model
+    //    (e=16 shuffled + e=32 spread, 1T & 4T MT across ALL live portable ISAs vs Scalar oracle!).
+    {
+        constexpr uint32_t K = 256u, M = 32u, N = K + M;
+        constexpr size_t S = 4096u;
+        std::vector<AlignedBuf> data(K), ref_par(M);
+        std::vector<const uint8_t*> dptrs(K);
+        std::vector<uint8_t*> ref_pptrs(M);
+        for (uint32_t j = 0u; j < K; ++j) { data[j] = AlignedBuf(S); rng.fill(data[j].ptr, S); dptrs[j] = data[j].ptr; }
+        for (uint32_t r = 0u; r < M; ++r) { ref_par[r] = AlignedBuf(S); ref_pptrs[r] = ref_par[r].ptr; }
+
+        ScheduleConfig sc{};
+        sc.family = CodecFamily::Regime2B_TowerLCH;
+        sc.N = N; sc.K = K; sc.M = M;
+        sc.symbol_bits = 16u; sc.use_planar_layout = true; sc.num_threads = 1u; sc.chunk_bytes = 4096u;
+        auto ref_c = make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+        CodecWorkspace rws;
+        rws.ensure(ref_c->workspace_bytes(S), false, false);
+        CHECK_TRUE(ref_c->encode(dptrs.data(), ref_pptrs.data(), S, rws, nullptr) == CodecStatus::Ok,
+                   "Cycle-2 256+32 scalar ref encode failed");
+
+        PinnedThreadPool pool4(4, PinningPolicy::PhysicalPackedByCcd, nullptr, false);
+        for (const auto& entry : isas) {
+            if (entry.isa == CHEETAH_ISA_SCALAR) continue;
+            for (uint32_t nt : {1u, 4u}) {
+                ScheduleConfig sc_t = sc;
+                sc_t.num_threads = nt;
+                PinnedThreadPool* pl = (nt > 1u) ? &pool4 : nullptr;
+                auto codec = make_portable_codec(sc_t, entry.isa);
+                CodecWorkspace ws;
+                ws.ensure(codec->workspace_bytes(S), false, false);
+                std::vector<AlignedBuf> par(M);
+                std::vector<uint8_t*> pptrs(M);
+                for (uint32_t r = 0u; r < M; ++r) { par[r] = AlignedBuf(S); pptrs[r] = par[r].ptr; }
+                CHECK_TRUE(codec->encode(dptrs.data(), pptrs.data(), S, ws, pl) == CodecStatus::Ok,
+                           "Cycle-2 256+32 encode failed");
+                for (uint32_t r = 0u; r < M; ++r) {
+                    CHECK_TRUE(std::memcmp(par[r].ptr, ref_par[r].ptr, S) == 0,
+                               "Cycle-2 256+32 seq_store MT encode parity mismatch");
+                }
+                // e=16 shuffled (matmul_4a active) & e=32 spread (pure-GF8 FFT active)
+                for (uint32_t e : {16u, 32u}) {
+                    std::vector<uint8_t> mask(N, 0u);
+                    for (uint32_t i = 0u; i < e; ++i) {
+                        const uint32_t idx = (e == 16u) ? ((i * 17u + 3u) % K) : ((i * 8u) % K);
+                        mask[idx] = 1u;
+                    }
+                    std::vector<AlignedBuf> sh(N);
+                    std::vector<uint8_t*> sp(N);
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        sh[i] = AlignedBuf(S);
+                        if (mask[i]) std::memset(sh[i].ptr, 0xCC, S);
+                        else std::memcpy(sh[i].ptr, (i < K) ? data[i].ptr : ref_par[i - K].ptr, S);
+                        sp[i] = sh[i].ptr;
+                    }
+                    CHECK_TRUE(codec->decode(sp.data(), mask.data(), S, ws, pl, DecodeMode::RecoverDataOnly) ==
+                               CodecStatus::Ok, "Cycle-2 256+32 decode failed");
+                    for (uint32_t i = 0u; i < K; ++i) {
+                        CHECK_TRUE(std::memcmp(sh[i].ptr, data[i].ptr, S) == 0,
+                                   "Cycle-2 256+32 decode mismatch");
+                    }
+                }
+            }
+        }
+    }
+    std::printf("  [PASS] Cycle-2 xor_accum_multi, 0-spill AVX2/AVX512 sub16_precomp, & 256+32 MT egress (%zu ISAs)\n",
+                isas.size());
+}
+
 // ============================================================================
 // 7. #987 Pinned A/B Benchmark Mode (`--bench`, run under `taskset -c 48-55`)
 // ============================================================================
@@ -3120,6 +3338,7 @@ int main(int argc, char** argv) {
     test_public_c_api_cross_isa(isas);
     test_wave1_legacy_clamp_and_portable_ds(isas);
     test_cycle1_c3d_and_shear(isas);
+    test_cycle2_xor_sub16_and_mt_egress(isas);
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_portable: %d failure(s)\n", g_failures);

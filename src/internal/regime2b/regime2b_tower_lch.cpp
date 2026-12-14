@@ -7,6 +7,9 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#if defined(_MSC_VER) && !defined(__clang__)
+# include <xmmintrin.h>
+#endif
 #include "regime2b_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 #include <mutex>
@@ -1449,6 +1452,32 @@ struct Regime2BTowerLCH::Impl {
         return static_cast<uint64_t>(shard_bytes) > (l3_total / static_cast<uint64_t>(N));
     }
 
+    // Select leaf pointer-ingress mode for Radix-8 IFFT leaves:
+    //   0 = zero-copy 8-way *_inv_from_ptrs (optimal when stripe + per-CCD workspace fits in local CCD L3)
+    //   1 = sequential 1-shard copy into L1d + in-place R8 (avoids 64..512 concurrent 8-way
+    //       cold-DRAM/STLB page-walk streams on MT stripes exceeding per-CCD L3)
+    //   2 = zero-copy 8-way *_inv_from_ptrs + next-8-shard prefetch (hides cold DRAM latency on 1T)
+    inline uint8_t ptr_load_mode_for(size_t shard_bytes, PinnedThreadPool* pool) const noexcept {
+        if (N == 0u || shard_bytes == 0u || hw_l3_bytes_per_ccd == 0u) return 0u;
+        const uint64_t l3_ccd = static_cast<uint64_t>(hw_l3_bytes_per_ccd);
+        const uint64_t n64 = static_cast<uint64_t>(N);
+        const uint64_t s64 = static_cast<uint64_t>(shard_bytes);
+        const bool is_mt = (pool != nullptr && pool->num_threads() > 1u &&
+                            strategy != ParallelStrategy::SingleThread);
+        bool cold_ccd = (s64 > l3_ccd / n64);
+        if (!cold_ccd) {
+            const uint64_t stripe_bytes = n64 * s64;
+            const size_t req_ws = required_workspace_bytes(shard_bytes);
+            const uint32_t eff_ccds = is_mt ? std::max<uint32_t>(1u, pool->num_active_ccds()) : 1u;
+            const uint64_t ws_per_ccd =
+                (req_ws != kWorkspaceOverflow) ? (static_cast<uint64_t>(req_ws) / eff_ccds)
+                                               : l3_ccd;
+            cold_ccd = (ws_per_ccd > l3_ccd - stripe_bytes);
+        }
+        if (!cold_ccd) return 0u;
+        return is_mt ? uint8_t{1u} : uint8_t{2u};
+    }
+
     // Egress a single 64B ALTMAP planar workspace slice out to user shard buffer [off .. off + len).
     inline void store_shard_slice(uint8_t* dst_shard,
                                   uint8_t* src_planar,
@@ -2392,7 +2421,8 @@ struct Regime2BTowerLCH::Impl {
                                    uint32_t q,
                                    uint32_t shift,
                                    size_t stride,
-                                   uint32_t in_lim) const noexcept {
+                                   uint32_t in_lim,
+                                   uint8_t ptr_load_mode = 0u) const noexcept {
         if (in_lim == 0) return;
         if (q == 0) {
             const uint8_t* p = (local_off < valid_count && (!skip_mask || skip_mask[local_off] == 0u))
@@ -2412,7 +2442,7 @@ struct Regime2BTowerLCH::Impl {
             const TowerTwiddle& tw = stage_tw[st][shift >> (st + 1u)];
             if (in_lim <= half) {
                 ifft_serial_rec_from_ptrs(dst, base_ptrs, skip_mask, valid_count, local_off,
-                                          byte_off, q - 1u, shift, stride, in_lim);
+                                          byte_off, q - 1u, shift, stride, in_lim, ptr_load_mode);
                 for (uint32_t i = 0; i < half; ++i) {
                     tower_r2_inv_zero_hi_gfni(dst + static_cast<size_t>(i) * stride,
                                               dst + static_cast<size_t>(i + half) * stride,
@@ -2420,10 +2450,11 @@ struct Regime2BTowerLCH::Impl {
                 }
             } else {
                 ifft_serial_rec_from_ptrs(dst, base_ptrs, skip_mask, valid_count, local_off,
-                                          byte_off, q - 1u, shift, stride, half);
+                                          byte_off, q - 1u, shift, stride, half, ptr_load_mode);
                 ifft_serial_rec_from_ptrs(dst + static_cast<size_t>(half) * stride, base_ptrs,
                                           skip_mask, valid_count, local_off + half, byte_off,
-                                          q - 1u, shift + half, stride, in_lim - half);
+                                          q - 1u, shift + half, stride, in_lim - half,
+                                          ptr_load_mode);
                 for (uint32_t i = 0; i < half; ++i) {
                     tower_r2_inv_gfni(dst + static_cast<size_t>(i) * stride,
                                       dst + static_cast<size_t>(i + half) * stride,
@@ -2438,7 +2469,28 @@ struct Regime2BTowerLCH::Impl {
         bool all_sub = false;
         choose_step(q, shift, step, use_f4, all_sub);
         if (q == step) {
-            if (q == 3u && all_sub) {
+            if (q == 3u && ptr_load_mode == 2u) {
+                const uint32_t next_off = local_off + 8u;
+                if (next_off < valid_count) {
+                    const uint32_t pf_n = std::min<uint32_t>(8u, valid_count - next_off);
+                    const size_t pf_lim = std::min<size_t>(stride, 256u);
+                    for (uint32_t k = 0u; k < pf_n; ++k) {
+                        const uint32_t idx = next_off + k;
+                        if (skip_mask && skip_mask[idx] != 0u) continue;
+                        const uint8_t* p = base_ptrs.get(idx);
+                        if (!p) continue;
+                        const uint8_t* pb = p + byte_off;
+                        for (size_t o = 0u; o < pf_lim; o += 64u) {
+#if defined(__GNUC__) || defined(__clang__)
+                            __builtin_prefetch(pb + o, 0, 1);
+#elif defined(_MSC_VER)
+                            _mm_prefetch(reinterpret_cast<const char*>(pb + o), _MM_HINT_T2);
+#endif
+                        }
+                    }
+                }
+            }
+            if (q == 3u && all_sub && ptr_load_mode != 1u) {
                 const uint8_t* s8[8];
                 const uint8_t pmask =
                     resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 8u, s8);
@@ -2455,7 +2507,7 @@ struct Regime2BTowerLCH::Impl {
                 return;
             }
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
-            if (q == 3u) {
+            if (q == 3u && ptr_load_mode != 1u) {
                 const uint8_t* s8[8];
                 const uint8_t pmask =
                     resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 8u, s8);
@@ -2482,7 +2534,7 @@ struct Regime2BTowerLCH::Impl {
                 sub_r4_cantor_inv_from_ptrs_gfni(dst, stride, s4, pmask, m02, m01, m23, stride);
                 return;
             }
-            // Small non-subfield / F4 leaf (size <= 4): copy leaf rows then run top step.
+            // Small / cold-MT leaf: copy leaf rows sequentially into L1d then run top step in-place.
             for (uint32_t k = 0; k < size; ++k) {
                 const uint32_t idx = local_off + k;
                 const uint8_t* p = (idx < valid_count && (!skip_mask || skip_mask[idx] == 0u))
@@ -2505,7 +2557,7 @@ struct Regime2BTowerLCH::Impl {
         for (uint32_t s = 0; s < num_sub; ++s) {
             ifft_serial_rec_from_ptrs(dst + static_cast<size_t>(s * sub_sz) * stride, base_ptrs,
                                       skip_mask, valid_count, local_off + s * sub_sz, byte_off,
-                                      sub_q, shift + s * sub_sz, stride, sub_sz);
+                                      sub_q, shift + s * sub_sz, stride, sub_sz, ptr_load_mode);
         }
         exec_top_ifft_step(dst, q, shift, stride, step, use_f4, all_sub);
     }
@@ -2666,12 +2718,13 @@ struct Regime2BTowerLCH::Impl {
                              uint32_t in_lim,
                              uint32_t lt,
                              uint32_t ts,
-                             SpinBarrier* bar) const noexcept {
+                             SpinBarrier* bar,
+                             uint8_t ptr_load_mode = 0u) const noexcept {
         if (in_lim == 0) return;
         const uint32_t q = log2_pow2_u32(size);
         if (ts <= 1u || !bar) {
             ifft_serial_rec_from_ptrs(dst, base_ptrs, skip_mask, valid_count, 0u, byte_off, q,
-                                      shift, stride, in_lim);
+                                      shift, stride, in_lim, ptr_load_mode);
             return;
         }
         const bool pow2_ts = (ts & (ts - 1u)) == 0;
@@ -2684,7 +2737,7 @@ struct Regime2BTowerLCH::Impl {
                 const uint32_t my_lim = std::min(sub_sz, in_lim - my_off);
                 ifft_serial_rec_from_ptrs(dst + static_cast<size_t>(my_off) * stride, base_ptrs,
                                           skip_mask, valid_count, my_off, byte_off, sub_q,
-                                          shift + my_off, stride, my_lim);
+                                          shift + my_off, stride, my_lim, ptr_load_mode);
             }
             barrier_sync_r2b(bar);
 
@@ -2758,9 +2811,10 @@ struct Regime2BTowerLCH::Impl {
                                     uint32_t in_lim,
                                     uint32_t lt,
                                     uint32_t ts,
-                                    SpinBarrier* bar) const noexcept {
+                                    SpinBarrier* bar,
+                                    uint8_t ptr_load_mode = 0u) const noexcept {
         ifft_slab_from_ptrs(dst, R2bPtrSlice{base_ptrs, nullptr, 0u}, skip_mask, valid_count,
-                            byte_off, size, shift, stride, in_lim, lt, ts, bar);
+                            byte_off, size, shift, stride, in_lim, lt, ts, bar, ptr_load_mode);
     }
 
     // Zero-copy IFFT from caller pointers WITH top stage fused directly into `acc ^= IFFT(...)`!
@@ -2776,7 +2830,8 @@ struct Regime2BTowerLCH::Impl {
                                      uint32_t in_lim,
                                      uint32_t lt,
                                      uint32_t ts,
-                                     SpinBarrier* bar) const noexcept {
+                                     SpinBarrier* bar,
+                                     uint8_t ptr_load_mode = 0u) const noexcept {
         if (in_lim == 0) return;
         const uint32_t q = log2_pow2_u32(size);
         if (ts <= 1u || !bar) {
@@ -2795,7 +2850,7 @@ struct Regime2BTowerLCH::Impl {
                 const TowerTwiddle& tw = stage_tw[st][shift >> (st + 1u)];
                 if (in_lim <= half) {
                     ifft_serial_rec_from_ptrs(tmp, base_ptrs, skip_mask, valid_count, 0u, byte_off,
-                                              q - 1u, shift, stride, in_lim);
+                                              q - 1u, shift, stride, in_lim, ptr_load_mode);
                     for (uint32_t i = 0; i < half; ++i) {
                         tower_r2_inv_zero_hi_xor_acc_gfni(
                             acc + static_cast<size_t>(i) * stride,
@@ -2804,10 +2859,10 @@ struct Regime2BTowerLCH::Impl {
                     }
                 } else {
                     ifft_serial_rec_from_ptrs(tmp, base_ptrs, skip_mask, valid_count, 0u, byte_off,
-                                              q - 1u, shift, stride, half);
+                                              q - 1u, shift, stride, half, ptr_load_mode);
                     ifft_serial_rec_from_ptrs(tmp + static_cast<size_t>(half) * stride, base_ptrs,
                                               skip_mask, valid_count, half, byte_off, q - 1u,
-                                              shift + half, stride, in_lim - half);
+                                              shift + half, stride, in_lim - half, ptr_load_mode);
                     for (uint32_t i = 0; i < half; ++i) {
                         tower_r2_inv_xor_acc_gfni(
                             acc + static_cast<size_t>(i) * stride,
@@ -2824,11 +2879,8 @@ struct Regime2BTowerLCH::Impl {
             choose_step(q, shift, step, use_f4, all_sub);
             if (q == step) {
                 ifft_serial_rec_from_ptrs(tmp, base_ptrs, skip_mask, valid_count, 0u, byte_off, q,
-                                          shift, stride, size);
-                for (uint32_t i = 0; i < size; ++i) {
-                    xor_mem_avx2(acc + static_cast<size_t>(i) * stride,
-                                 tmp + static_cast<size_t>(i) * stride, stride);
-                }
+                                          shift, stride, size, ptr_load_mode);
+                xor_mem_avx2(acc, tmp, static_cast<size_t>(size) * stride);
                 return;
             }
             const uint32_t sub_q = q - step;
@@ -2837,14 +2889,11 @@ struct Regime2BTowerLCH::Impl {
             for (uint32_t s = 0; s < num_sub; ++s) {
                 ifft_serial_rec_from_ptrs(tmp + static_cast<size_t>(s * sub_sz) * stride, base_ptrs,
                                           skip_mask, valid_count, s * sub_sz, byte_off, sub_q,
-                                          shift + s * sub_sz, stride, sub_sz);
+                                          shift + s * sub_sz, stride, sub_sz, ptr_load_mode);
             }
             if (!exec_top_ifft_step_xor_acc(acc, tmp, q, shift, stride, step, use_f4, all_sub)) {
                 exec_top_ifft_step(tmp, q, shift, stride, step, use_f4, all_sub);
-                for (uint32_t i = 0; i < size; ++i) {
-                    xor_mem_avx2(acc + static_cast<size_t>(i) * stride,
-                                 tmp + static_cast<size_t>(i) * stride, stride);
-                }
+                xor_mem_avx2(acc, tmp, static_cast<size_t>(size) * stride);
             }
             return;
         }
@@ -2859,7 +2908,7 @@ struct Regime2BTowerLCH::Impl {
                 const uint32_t my_lim = std::min(sub_sz, in_lim - my_off);
                 ifft_serial_rec_from_ptrs(tmp + static_cast<size_t>(my_off) * stride, base_ptrs,
                                           skip_mask, valid_count, my_off, byte_off, sub_q,
-                                          shift + my_off, stride, my_lim);
+                                          shift + my_off, stride, my_lim, ptr_load_mode);
             }
             barrier_sync_r2b(bar);
 
@@ -2930,7 +2979,7 @@ struct Regime2BTowerLCH::Impl {
         }
 
         ifft_slab_from_ptrs(tmp, base_ptrs, skip_mask, valid_count, byte_off, size, shift, stride,
-                            in_lim, lt, ts, bar);
+                            in_lim, lt, ts, bar, ptr_load_mode);
         for (uint32_t i = lt; i < size; i += ts) {
             xor_mem_avx2(acc + static_cast<size_t>(i) * stride,
                          tmp + static_cast<size_t>(i) * stride, stride);
@@ -2950,9 +2999,11 @@ struct Regime2BTowerLCH::Impl {
                                             uint32_t in_lim,
                                             uint32_t lt,
                                             uint32_t ts,
-                                            SpinBarrier* bar) const noexcept {
+                                            SpinBarrier* bar,
+                                            uint8_t ptr_load_mode = 0u) const noexcept {
         ifft_slab_from_ptrs_xor_acc(acc, tmp, R2bPtrSlice{base_ptrs, nullptr, 0u}, skip_mask,
-                                    valid_count, byte_off, size, shift, stride, in_lim, lt, ts, bar);
+                                    valid_count, byte_off, size, shift, stride, in_lim, lt, ts,
+                                    bar, ptr_load_mode);
     }
 
     // Out-of-place forward FFT leaving `src` (h_later / coeffs) immutable with ZERO copy_mem_avx2!
@@ -3266,7 +3317,8 @@ struct Regime2BTowerLCH::Impl {
                                 uint32_t shift,
                                 size_t stride,
                                 uint32_t out_lim,
-                                bool nt_store) const noexcept {
+                                bool nt_store,
+                                bool seq_nt = false) const noexcept {
         if (out_lim == 0) return;
         if (q == 0) {
             if (local_off < valid_count && (!write_mask || write_mask[local_off] != 0u)) {
@@ -3286,7 +3338,7 @@ struct Regime2BTowerLCH::Impl {
                                               tw, stride);
                 }
                 fft_serial_rec_to_ptrs(slab, dst_ptrs, write_mask, valid_count, local_off, byte_off,
-                                       q - 1u, shift, stride, out_lim, nt_store);
+                                       q - 1u, shift, stride, out_lim, nt_store, seq_nt);
             } else {
                 for (uint32_t i = 0; i < half; ++i) {
                     tower_r2_fwd_gfni(slab + static_cast<size_t>(i) * stride,
@@ -3294,10 +3346,11 @@ struct Regime2BTowerLCH::Impl {
                                       tw, stride, pf_bytes, unroll);
                 }
                 fft_serial_rec_to_ptrs(slab, dst_ptrs, write_mask, valid_count, local_off, byte_off,
-                                       q - 1u, shift, stride, half, nt_store);
+                                       q - 1u, shift, stride, half, nt_store, seq_nt);
                 fft_serial_rec_to_ptrs(slab + static_cast<size_t>(half) * stride, dst_ptrs,
                                        write_mask, valid_count, local_off + half, byte_off,
-                                       q - 1u, shift + half, stride, out_lim - half, nt_store);
+                                       q - 1u, shift + half, stride, out_lim - half, nt_store,
+                                       seq_nt);
             }
             return;
         }
@@ -3307,50 +3360,52 @@ struct Regime2BTowerLCH::Impl {
         bool all_sub = false;
         choose_step(q, shift, step, use_f4, all_sub);
         if (q == step) {
-            if (q == 3u && all_sub) {
-                uint8_t* d8[8];
-                const uint8_t wmask =
-                    resolve_dst_ptrs(dst_ptrs, write_mask, valid_count, local_off, byte_off, 8u, d8);
-                const uint8_t tw7[7] = {
-                    stage_tw[2][shift >> 3].k0,
-                    stage_tw[1][shift >> 2].k0,
-                    stage_tw[1][(shift + 4u) >> 2].k0,
-                    stage_tw[0][shift >> 1].k0,
-                    stage_tw[0][(shift + 2u) >> 1].k0,
-                    stage_tw[0][(shift + 4u) >> 1].k0,
-                    stage_tw[0][(shift + 6u) >> 1].k0,
-                };
-                sub_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, nt_store);
-                return;
-            }
+            if (!nt_store || !seq_nt) {
+                if (q == 3u && all_sub) {
+                    uint8_t* d8[8];
+                    const uint8_t wmask =
+                        resolve_dst_ptrs(dst_ptrs, write_mask, valid_count, local_off, byte_off, 8u, d8);
+                    const uint8_t tw7[7] = {
+                        stage_tw[2][shift >> 3].k0,
+                        stage_tw[1][shift >> 2].k0,
+                        stage_tw[1][(shift + 4u) >> 2].k0,
+                        stage_tw[0][shift >> 1].k0,
+                        stage_tw[0][(shift + 2u) >> 1].k0,
+                        stage_tw[0][(shift + 4u) >> 1].k0,
+                        stage_tw[0][(shift + 6u) >> 1].k0,
+                    };
+                    sub_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, nt_store);
+                    return;
+                }
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
-            if (q == 3u) {
-                uint8_t* d8[8];
-                const uint8_t wmask =
-                    resolve_dst_ptrs(dst_ptrs, write_mask, valid_count, local_off, byte_off, 8u, d8);
-                const TowerTwiddle tw7[7] = {
-                    stage_tw[2][shift >> 3],
-                    stage_tw[1][shift >> 2],
-                    stage_tw[1][(shift + 4u) >> 2],
-                    stage_tw[0][shift >> 1],
-                    stage_tw[0][(shift + 2u) >> 1],
-                    stage_tw[0][(shift + 4u) >> 1],
-                    stage_tw[0][(shift + 6u) >> 1],
-                };
-                tower_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, nt_store);
-                return;
-            }
+                if (q == 3u) {
+                    uint8_t* d8[8];
+                    const uint8_t wmask =
+                        resolve_dst_ptrs(dst_ptrs, write_mask, valid_count, local_off, byte_off, 8u, d8);
+                    const TowerTwiddle tw7[7] = {
+                        stage_tw[2][shift >> 3],
+                        stage_tw[1][shift >> 2],
+                        stage_tw[1][(shift + 4u) >> 2],
+                        stage_tw[0][shift >> 1],
+                        stage_tw[0][(shift + 2u) >> 1],
+                        stage_tw[0][(shift + 4u) >> 1],
+                        stage_tw[0][(shift + 6u) >> 1],
+                    };
+                    tower_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, nt_store);
+                    return;
+                }
 #endif
-            if (q == 2u && all_sub && !use_f4) {
-                uint8_t* d4[4];
-                const uint8_t wmask =
-                    resolve_dst_ptrs(dst_ptrs, write_mask, valid_count, local_off, byte_off, 4u, d4);
-                const uint8_t m02 = stage_tw[1][shift >> 2].k0;
-                const uint8_t m01 = stage_tw[0][shift >> 1].k0;
-                const uint8_t m23 = stage_tw[0][(shift + 2u) >> 1].k0;
-                sub_r4_cantor_fwd_to_ptrs_gfni(slab, stride, d4, wmask, m02, m01, m23, stride,
-                                               nt_store);
-                return;
+                if (q == 2u && all_sub && !use_f4) {
+                    uint8_t* d4[4];
+                    const uint8_t wmask =
+                        resolve_dst_ptrs(dst_ptrs, write_mask, valid_count, local_off, byte_off, 4u, d4);
+                    const uint8_t m02 = stage_tw[1][shift >> 2].k0;
+                    const uint8_t m01 = stage_tw[0][shift >> 1].k0;
+                    const uint8_t m23 = stage_tw[0][(shift + 2u) >> 1].k0;
+                    sub_r4_cantor_fwd_to_ptrs_gfni(slab, stride, d4, wmask, m02, m01, m23, stride,
+                                                   nt_store);
+                    return;
+                }
             }
             exec_top_fft_step(slab, q, shift, stride, step, use_f4, all_sub);
             for (uint32_t k = 0; k < size; ++k) {
@@ -3370,7 +3425,7 @@ struct Regime2BTowerLCH::Impl {
         for (uint32_t s = 0; s < num_sub; ++s) {
             fft_serial_rec_to_ptrs(slab + static_cast<size_t>(s * sub_sz) * stride, dst_ptrs,
                                    write_mask, valid_count, local_off + s * sub_sz, byte_off,
-                                   sub_q, shift + s * sub_sz, stride, sub_sz, nt_store);
+                                   sub_q, shift + s * sub_sz, stride, sub_sz, nt_store, seq_nt);
         }
     }
 
@@ -3386,12 +3441,13 @@ struct Regime2BTowerLCH::Impl {
                           bool nt_store,
                           uint32_t lt,
                           uint32_t ts,
-                          SpinBarrier* bar) const noexcept {
+                          SpinBarrier* bar,
+                          bool seq_nt = false) const noexcept {
         if (out_lim == 0) return;
         const uint32_t q = log2_pow2_u32(size);
         if (ts <= 1u || !bar) {
             fft_serial_rec_to_ptrs(slab, dst_ptrs, write_mask, valid_count, 0u, byte_off, q,
-                                   shift, stride, out_lim, nt_store);
+                                   shift, stride, out_lim, nt_store, seq_nt);
             return;
         }
         const bool pow2_ts = (ts & (ts - 1u)) == 0;
@@ -3445,7 +3501,7 @@ struct Regime2BTowerLCH::Impl {
                 const uint32_t my_lim = std::min(sub_sz, out_lim - my_off);
                 fft_serial_rec_to_ptrs(slab + static_cast<size_t>(my_off) * stride, dst_ptrs,
                                        write_mask, valid_count, my_off, byte_off, sub_q,
-                                       shift + my_off, stride, my_lim, nt_store);
+                                       shift + my_off, stride, my_lim, nt_store, seq_nt);
             }
             barrier_sync_r2b(bar);
             return;
@@ -4870,6 +4926,7 @@ struct Regime2BTowerLCH::Impl {
                     return CodecStatus::Ok;
                 }
             }
+            const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
             return dispatch_tiles(
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -4885,12 +4942,12 @@ struct Regime2BTowerLCH::Impl {
                         if (zero_copy_planar) {
                             if (!acc_init) {
                                 ifft_slab_from_ptrs(acc, data_shards.sub(pos), nullptr, take, d_off,
-                                                    T, shift, len, take, lt, ts, bar);
+                                                    T, shift, len, take, lt, ts, bar, ptr_mode);
                                 acc_init = true;
                             } else {
                                 ifft_slab_from_ptrs_xor_acc(acc, tmp, data_shards.sub(pos), nullptr,
                                                             take, d_off, T, shift, len, take, lt,
-                                                            ts, bar);
+                                                            ts, bar, ptr_mode);
                             }
                         } else {
                             uint8_t* dst_blk = acc_init ? tmp : acc;
@@ -4927,7 +4984,7 @@ struct Regime2BTowerLCH::Impl {
                     if (!has_spillover) {
                         if (zero_copy_planar) {
                             fft_slab_to_ptrs(acc, parity_shards, parity_write_mask, M, off, T, 0u,
-                                             len, max_out, eff_nt, lt, ts, bar);
+                                             len, max_out, eff_nt, lt, ts, bar, ptr_mode == 1u);
                         } else {
                             fft_slab(acc, T, 0u, len, max_out, lt, ts, bar);
                             for (uint32_t r = lt; r < max_out; r += ts) {
@@ -5026,6 +5083,7 @@ struct Regime2BTowerLCH::Impl {
             }
             if (last_active_p_done == UINT32_MAX && !any_spill_write) return CodecStatus::Ok;
 
+            const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
             return dispatch_tiles(
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -5036,7 +5094,7 @@ struct Regime2BTowerLCH::Impl {
                     if (!has_spillover) {
                         if (zero_copy_planar) {
                             ifft_slab_from_ptrs(coeffs, data_shards, nullptr, K, d_off, P, 0u, len,
-                                                K, lt, ts, bar);
+                                                K, lt, ts, bar, ptr_mode);
                         } else {
                             for (uint32_t i = lt; i < K; i += ts) {
                                 const uint8_t* p = data_shards.get(i);
@@ -5135,7 +5193,7 @@ struct Regime2BTowerLCH::Impl {
                                 if (zero_copy_planar) {
                                     fft_slab_to_ptrs(coeffs, parity_shards + p_done, wmask, take,
                                                      off, P, shift, len, blk_out, eff_nt, lt, ts,
-                                                     bar);
+                                                     bar, eff_nt && (ptr_mode == 1u));
                                 } else {
                                     fft_slab(coeffs, P, shift, len, blk_out, lt, ts, bar);
                                     for (uint32_t i = lt; i < blk_out; i += ts) {
@@ -5938,6 +5996,7 @@ struct Regime2BTowerLCH::Impl {
         const uint32_t erased_shift = erased_blk * T;
         const bool eff_nt = effective_nt_for(shard_bytes, pool);
 
+        const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -5948,7 +6007,7 @@ struct Regime2BTowerLCH::Impl {
                 // Block 0 (all T parity shards P_0) -> acc via IFFT_0.
                 if (zero_copy_planar) {
                     ifft_slab_from_ptrs(acc, shards + K, nullptr, T, off, T, 0u, len, T, lt, ts,
-                                        bar);
+                                        bar, ptr_mode);
                 } else {
                     for (uint32_t i = lt; i < T; i += ts) {
                         load_shard_slice(acc + static_cast<size_t>(i) * len, shards[K + i], off,
@@ -5967,7 +6026,7 @@ struct Regime2BTowerLCH::Impl {
                     const uint32_t shift = blk * T;
                     if (zero_copy_planar) {
                         ifft_slab_from_ptrs_xor_acc(acc, tmp, shards + pos, nullptr, take, off, T,
-                                                    shift, len, take, lt, ts, bar);
+                                                    shift, len, take, lt, ts, bar, ptr_mode);
                     } else {
                         for (uint32_t i = lt; i < take; i += ts) {
                             load_shard_slice(tmp + static_cast<size_t>(i) * len, shards[pos + i],
@@ -5987,7 +6046,8 @@ struct Regime2BTowerLCH::Impl {
                 const uint8_t* wmask = erased_mask + erased_pos;
                 if (zero_copy_planar) {
                     fft_slab_to_ptrs(acc, shards + erased_pos, wmask, erased_take, off, T,
-                                     erased_shift, len, erased_out_lim, eff_nt, lt, ts, bar);
+                                     erased_shift, len, erased_out_lim, eff_nt, lt, ts, bar,
+                                     ptr_mode == 1u);
                 } else {
                     fft_slab(acc, T, erased_shift, len, erased_out_lim, lt, ts, bar);
                     for (uint32_t i = lt; i < erased_out_lim; i += ts) {
@@ -6060,6 +6120,7 @@ struct Regime2BTowerLCH::Impl {
 
         const uint32_t clean_pb = (clean_blk - 1u) * P;
         const bool eff_nt = effective_nt_for(shard_bytes, pool);
+        const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
@@ -6070,7 +6131,7 @@ struct Regime2BTowerLCH::Impl {
                 // 1. Recover polynomial coefficients from the clean parity block.
                 if (zero_copy_planar) {
                     ifft_slab_from_ptrs(coeffs, shards + K + clean_pb, nullptr, P, off, P,
-                                        clean_blk * P, len, P, lt, ts, bar);
+                                        clean_blk * P, len, P, lt, ts, bar, ptr_mode);
                 } else {
                     for (uint32_t i = lt; i < P; i += ts) {
                         load_shard_slice(coeffs + static_cast<size_t>(i) * len,
@@ -6123,7 +6184,8 @@ struct Regime2BTowerLCH::Impl {
                     if (blk == last_dirty_blk) {
                         if (zero_copy_planar) {
                             fft_slab_to_ptrs(coeffs, shards + K + pb, wmask, take, off, P, blk * P,
-                                             len, out_lim, eff_nt, lt, ts, bar);
+                                             len, out_lim, eff_nt, lt, ts, bar,
+                                             eff_nt && (ptr_mode == 1u));
                         } else {
                             fft_slab(coeffs, P, blk * P, len, out_lim, lt, ts, bar);
                             for (uint32_t i = lt; i < out_lim; i += ts) {
@@ -6198,6 +6260,7 @@ struct Regime2BTowerLCH::Impl {
             can_crop_bulk && block_dim > q_dim && (block >> q_dim) <= 1024u &&
             ((pure_gf8_lo256 && q_dim >= 2u && q_dim <= 6u) ||
              (pure_gf8_st2_lo1024 && q_dim == 7u));
+        const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
 
         auto run_alg5_tile = [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
                                  SpinBarrier* bar, size_t custom_sub_bytes) {
@@ -6242,12 +6305,13 @@ struct Regime2BTowerLCH::Impl {
                         const uint8_t* skip_m = erased_parent + bm.off;
                         if (!acc_init) {
                             ifft_slab_from_ptrs(h_later, blk_ptrs, skip_m, bm.surv_in_lim, off,
-                                                T, bm.off, len, bm.surv_in_lim, lt, ts, bar);
+                                                T, bm.off, len, bm.surv_in_lim, lt, ts, bar,
+                                                ptr_mode);
                             acc_init = true;
                         } else {
                             ifft_slab_from_ptrs_xor_acc(h_later, tmp, blk_ptrs, skip_m,
                                                         bm.surv_in_lim, off, T, bm.off, len,
-                                                        bm.surv_in_lim, lt, ts, bar);
+                                                        bm.surv_in_lim, lt, ts, bar, ptr_mode);
                         }
                     } else {
                         uint8_t* dst_blk = acc_init ? tmp : h_later;

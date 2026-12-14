@@ -542,6 +542,22 @@ struct ScalarOps {
         }
         for (; i < nbytes; ++i) dst[i] = static_cast<uint8_t>(a[i] ^ b[i]);
     }
+
+    static void xor_accum_multi(uint8_t* __restrict dst,
+                                const uint8_t* const* __restrict srcs,
+                                uint32_t count,
+                                size_t nbytes,
+                                bool first_batch) noexcept {
+        if (nbytes == 0u) return;
+        if (count == 0u) {
+            if (first_batch) std::memset(dst, 0, nbytes);
+            return;
+        }
+        for (uint32_t j = 0u; j < count; ++j) {
+            if (first_batch && j == 0u) std::memcpy(dst, srcs[0], nbytes);
+            else xor_buf(dst, srcs[j], nbytes);
+        }
+    }
 };
 
 }  // namespace

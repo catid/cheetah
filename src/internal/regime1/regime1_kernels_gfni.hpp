@@ -138,7 +138,8 @@ void gf256_r8_inv_from_ptrs_gfni(uint8_t* __restrict dst_base,
                                  const uint8_t* const* __restrict src_ptrs,
                                  size_t src_off,
                                  const uint8_t* __restrict tw7,
-                                 size_t bytes) noexcept;
+                                 size_t bytes,
+                                 bool cold_pf = false) noexcept;
 void gf256_r8_inv_xor_acc_gfni(uint8_t* __restrict acc_base,
                                const uint8_t* __restrict src_base,
                                size_t row_step,
@@ -149,7 +150,18 @@ void gf256_r8_inv_from_ptrs_xor_acc_gfni(uint8_t* __restrict acc_base,
                                          const uint8_t* const* __restrict src_ptrs,
                                          size_t src_off,
                                          const uint8_t* __restrict tw7,
-                                         size_t bytes) noexcept;
+                                         size_t bytes,
+                                         bool cold_pf = false) noexcept;
+void gf256_r8_inv_from_ptrs_dual_acc_gfni(uint8_t* __restrict dst_lo,
+                                          uint8_t* __restrict dst_hi,
+                                          size_t dst_row_step,
+                                          const uint8_t* const* __restrict src_ptrs,
+                                          size_t src_off,
+                                          const uint8_t* __restrict tw7,
+                                          uint8_t w_lo,
+                                          size_t bytes,
+                                          bool init_dst,
+                                          bool cold_pf = false) noexcept;
 void gf256_r8_fwd_oop_gfni(uint8_t* __restrict dst_base,
                            const uint8_t* __restrict src_base,
                            size_t row_step,
@@ -225,9 +237,10 @@ void gf256_r4_cantor_inv_from_ptrs_xor_acc_gfni(uint8_t* __restrict acc_base, si
 void gf256_r4_cantor_fwd_oop_gfni(uint8_t* __restrict dst_base, const uint8_t* __restrict src_base, size_t row_step, uint8_t tw02, uint8_t tw01, uint8_t tw23, size_t bytes) noexcept;
 void gf256_r4_cantor_fwd_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs, size_t dst_off, const uint8_t* __restrict src_base, size_t src_row_step, uint8_t tw02, uint8_t tw01, uint8_t tw23, size_t bytes, bool nt_store) noexcept;
 
-void gf256_r8_inv_from_ptrs_gfni(uint8_t* __restrict dst_base, size_t dst_row_step, const uint8_t* const* __restrict src_ptrs, size_t src_off, const uint8_t* __restrict tw7, size_t bytes) noexcept;
+void gf256_r8_inv_from_ptrs_gfni(uint8_t* __restrict dst_base, size_t dst_row_step, const uint8_t* const* __restrict src_ptrs, size_t src_off, const uint8_t* __restrict tw7, size_t bytes, bool cold_pf = false) noexcept;
 void gf256_r8_inv_xor_acc_gfni(uint8_t* __restrict acc_base, const uint8_t* __restrict src_base, size_t row_step, const uint8_t* __restrict tw7, size_t bytes) noexcept;
-void gf256_r8_inv_from_ptrs_xor_acc_gfni(uint8_t* __restrict acc_base, size_t acc_row_step, const uint8_t* const* __restrict src_ptrs, size_t src_off, const uint8_t* __restrict tw7, size_t bytes) noexcept;
+void gf256_r8_inv_from_ptrs_xor_acc_gfni(uint8_t* __restrict acc_base, size_t acc_row_step, const uint8_t* const* __restrict src_ptrs, size_t src_off, const uint8_t* __restrict tw7, size_t bytes, bool cold_pf = false) noexcept;
+void gf256_r8_inv_from_ptrs_dual_acc_gfni(uint8_t* __restrict dst_lo, uint8_t* __restrict dst_hi, size_t dst_row_step, const uint8_t* const* __restrict src_ptrs, size_t src_off, const uint8_t* __restrict tw7, uint8_t w_lo, size_t bytes, bool init_dst, bool cold_pf = false) noexcept;
 void gf256_r8_fwd_oop_gfni(uint8_t* __restrict dst_base, const uint8_t* __restrict src_base, size_t row_step, const uint8_t* __restrict tw7, size_t bytes) noexcept;
 void gf256_r8_fwd_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs, size_t dst_off, const uint8_t* __restrict src_base, size_t src_row_step, const uint8_t* __restrict tw7, size_t bytes, bool nt_store) noexcept;
 
