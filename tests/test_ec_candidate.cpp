@@ -3706,6 +3706,542 @@ void test_wave1_c4c_mode1_verify_widened_16mib(CheetahCpuIsa isa, PinnedThreadPo
     }
 }
 
+void test_wave4_ch_t1_residual_hazards(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    std::printf("[CH-T1] Testing H01..H54 residual discovery, skip_v, TWOHIDE & atomicity...\n");
+
+    auto sm64 = [](uint64_t x) noexcept -> uint64_t {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31u);
+    };
+    auto gf8_mul_11d = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
+        uint8_t p = 0u;
+        for (int i = 0; i < 8; ++i) {
+            if (b & 1u) p ^= a;
+            const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
+            a = static_cast<uint8_t>(a << 1u);
+            if (hi) a ^= 0x1Du;
+            b >>= 1u;
+        }
+        return p;
+    };
+    auto gf16_mul_11d = [&](uint16_t a, uint16_t b) noexcept -> uint16_t {
+        const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
+        const uint8_t a1 = static_cast<uint8_t>(a >> 8u);
+        const uint8_t b0 = static_cast<uint8_t>(b & 0xFFu);
+        const uint8_t b1 = static_cast<uint8_t>(b >> 8u);
+        const uint8_t p0 = gf8_mul_11d(a0, b0);
+        const uint8_t p1 = gf8_mul_11d(a1, b1);
+        const uint8_t pm = gf8_mul_11d(static_cast<uint8_t>(a0 ^ a1), static_cast<uint8_t>(b0 ^ b1));
+        return static_cast<uint16_t>(p0 ^ gf8_mul_11d(p1, kDefaultTowerAlpha)) |
+               static_cast<uint16_t>(static_cast<uint16_t>(pm ^ p0) << 8u);
+    };
+    auto gf32_mul_11d = [&](uint32_t a, uint32_t b) noexcept -> uint32_t {
+        const uint16_t a0 = static_cast<uint16_t>(a & 0xFFFFu);
+        const uint16_t a1 = static_cast<uint16_t>(a >> 16u);
+        const uint16_t b0 = static_cast<uint16_t>(b & 0xFFFFu);
+        const uint16_t b1 = static_cast<uint16_t>(b >> 16u);
+        const uint16_t p0 = gf16_mul_11d(a0, b0);
+        const uint16_t p1 = gf16_mul_11d(a1, b1);
+        const uint16_t pm = gf16_mul_11d(static_cast<uint16_t>(a0 ^ a1), static_cast<uint16_t>(b0 ^ b1));
+        return static_cast<uint32_t>(p0 ^ gf16_mul_11d(p1, 0x2000u)) |
+               (static_cast<uint32_t>(pm ^ p0) << 16u);
+    };
+
+    // Projection weights matching shard_ec.cpp kConstProjLam for exact p=0 / p=1 cancellation!
+    constexpr uint64_t kProjSalt = 0x5EED1234ULL;
+    uint8_t lam8_p0[2]{};
+    {
+        uint64_t st = sm64(kProjSalt);
+        for (int l = 0; l < 2; ++l) {
+            st = sm64(st);
+            const uint8_t v = static_cast<uint8_t>(st & 0xFFu);
+            lam8_p0[l] = (v != 0u) ? v : uint8_t{1u};
+        }
+    }
+    uint16_t lam16[2][3]{};
+    for (int p = 0; p < 2; ++p) {
+        uint64_t st = sm64(kProjSalt ^ (static_cast<uint64_t>(p) * 0xD1B54A32D192ED03ULL));
+        for (int l = 0; l < 3; ++l) {
+            st = sm64(st);
+            const uint16_t v = static_cast<uint16_t>(st & 0xFFFFu);
+            lam16[p][l] = (v != 0u) ? v : uint16_t{1u};
+        }
+    }
+    const uint16_t w16_0 = static_cast<uint16_t>(gf16_mul_11d(lam16[0][1], lam16[1][2]) ^
+                                                 gf16_mul_11d(lam16[0][2], lam16[1][1]));
+    const uint16_t w16_1 = static_cast<uint16_t>(gf16_mul_11d(lam16[0][0], lam16[1][2]) ^
+                                                 gf16_mul_11d(lam16[0][2], lam16[1][0]));
+    const uint16_t w16_2 = static_cast<uint16_t>(gf16_mul_11d(lam16[0][0], lam16[1][1]) ^
+                                                 gf16_mul_11d(lam16[0][1], lam16[1][0]));
+    CHECK(w16_0 != 0u && w16_1 != 0u && w16_2 != 0u);
+    CHECK((gf16_mul_11d(lam16[0][0], w16_0) ^ gf16_mul_11d(lam16[0][1], w16_1) ^
+           gf16_mul_11d(lam16[0][2], w16_2)) == 0u);
+    CHECK((gf16_mul_11d(lam16[1][0], w16_0) ^ gf16_mul_11d(lam16[1][1], w16_1) ^
+           gf16_mul_11d(lam16[1][2], w16_2)) == 0u);
+
+    uint32_t lam32_p0[2]{};
+    {
+        uint64_t st = sm64(kProjSalt);
+        for (int l = 0; l < 2; ++l) {
+            st = sm64(st);
+            const uint32_t v = static_cast<uint32_t>(st & 0xFFFFFFFFu);
+            lam32_p0[l] = (v != 0u) ? v : uint32_t{1u};
+        }
+    }
+
+    auto xor_sym16_pl = [](uint8_t* sh, size_t pkt_off, size_t lane, uint16_t val) noexcept {
+        sh[pkt_off + lane] ^= static_cast<uint8_t>(val & 0xFFu);
+        sh[pkt_off + 32u + lane] ^= static_cast<uint8_t>(val >> 8u);
+    };
+    auto xor_sym32_pl = [](uint8_t* sh, size_t pkt_off, size_t stride, size_t lane, uint32_t val) noexcept {
+        sh[pkt_off + lane] ^= static_cast<uint8_t>(val & 0xFFu);
+        sh[pkt_off + stride + lane] ^= static_cast<uint8_t>((val >> 8u) & 0xFFu);
+        sh[pkt_off + 2u * stride + lane] ^= static_cast<uint8_t>((val >> 16u) & 0xFFu);
+        sh[pkt_off + 3u * stride + lane] ^= static_cast<uint8_t>((val >> 24u) & 0xFFu);
+    };
+
+    // Generic raw-injection harness: encodes ground truth, calls `inject_fn(orig, par)`, runs
+    // `execute_plan_correct`, and checks exact status, sorted report, & byte-exact repair/0-mutation!
+    auto run_raw = [&](IErasureCodec* codec,
+                       uint32_t K,
+                       uint32_t R,
+                       size_t S,
+                       const std::vector<uint32_t>& erasures,
+                       auto inject_fn,
+                       uint32_t flags,
+                       CheetahResult exp_rc,
+                       const std::vector<uint32_t>& exp_errors,
+                       PinnedThreadPool* use_pool,
+                       uint64_t seed) {
+        cheetah::AlignedBuffer orig_truth(static_cast<size_t>(K) * S);
+        cheetah::AlignedBuffer par_truth(static_cast<size_t>(R) * S);
+        fill_random_bytes(orig_truth.data(), orig_truth.size(), seed);
+        std::vector<const uint8_t*> ed(K);
+        std::vector<uint8_t*> ep(R);
+        for (uint32_t j = 0u; j < K; ++j) ed[j] = orig_truth.data() + static_cast<size_t>(j) * S;
+        for (uint32_t r = 0u; r < R; ++r) ep[r] = par_truth.data() + static_cast<size_t>(r) * S;
+        CodecWorkspace ews = make_workspace(*codec, S, false, false);
+        CHECK(codec->encode(ed.data(), ep.data(), S, ews, use_pool) == CodecStatus::Ok);
+
+        cheetah::AlignedBuffer orig_bad(orig_truth.size()), par_bad(par_truth.size());
+        std::memcpy(orig_bad.data(), orig_truth.data(), orig_truth.size());
+        std::memcpy(par_bad.data(), par_truth.data(), par_truth.size());
+        inject_fn(orig_bad.data(), par_bad.data());
+
+        cheetah::AlignedBuffer orig_w(orig_bad.size()), par_w(par_bad.size());
+        std::memcpy(orig_w.data(), orig_bad.data(), orig_bad.size());
+        std::memcpy(par_w.data(), par_bad.data(), par_bad.size());
+
+        std::vector<uint8_t> is_er(K + R, 0u);
+        for (uint32_t idx : erasures) is_er[idx] = 1u;
+
+        std::vector<void*> op(K, nullptr), pp(R, nullptr), rec_o(K, nullptr), rec_p(R, nullptr);
+        cheetah::AlignedBuffer rec_o_buf(static_cast<size_t>(std::max<size_t>(1u, erasures.size())) * S);
+        std::memset(rec_o_buf.data(), 0xCC, rec_o_buf.size());
+        size_t rslot = 0u;
+        for (uint32_t j = 0u; j < K; ++j) {
+            if (is_er[j]) {
+                rec_o[j] = rec_o_buf.data() + (rslot++) * S;
+            } else {
+                op[j] = orig_w.data() + static_cast<size_t>(j) * S;
+            }
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (is_er[K + r]) {
+                rec_p[r] = rec_o_buf.data() + (rslot++) * S;
+            } else {
+                pp[r] = par_w.data() + static_cast<size_t>(r) * S;
+            }
+        }
+
+        size_t ws_req = 0u;
+        CHECK(layout_correct_workspace(codec, K, R, S, ws_req));
+        cheetah::AlignedBuffer ws_buf(ws_req);
+        std::vector<uint32_t> locs(R + 4u, 0xDEADBEEFu);
+        CheetahErrorReport rep{};
+        rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
+        rep.error_indices = locs.data();
+        rep.max_locations = R + 4u;
+
+        const CheetahResult rc = execute_plan_correct(
+            codec, K, R, CHEETAH_ENGINE_AUTO, isa, S,
+            op.data(), pp.data(),
+            erasures.empty() ? nullptr : rec_o.data(),
+            (erasures.empty() || flags != CHEETAH_CORRECT_ALL) ? nullptr : rec_p.data(),
+            flags, &rep, ws_buf.data(), ws_req, use_pool);
+        CHECK(rc == exp_rc);
+        if (exp_rc == CHEETAH_SUCCESS) {
+            CHECK(rep.num_errors == exp_errors.size());
+            CHECK(rep.num_erasures == erasures.size());
+            std::vector<uint32_t> got(locs.begin(), locs.begin() + rep.num_errors);
+            CHECK(got == exp_errors);
+            if (flags == CHEETAH_CORRECT_LOCATE_ONLY) {
+                CHECK(std::memcmp(orig_w.data(), orig_bad.data(), orig_bad.size()) == 0);
+                CHECK(std::memcmp(par_w.data(), par_bad.data(), par_bad.size()) == 0);
+            } else {
+                for (uint32_t j = 0u; j < K; ++j) {
+                    const uint8_t* ptr = is_er[j] ? static_cast<const uint8_t*>(rec_o[j])
+                                                  : (orig_w.data() + static_cast<size_t>(j) * S);
+                    CHECK(std::memcmp(ptr, orig_truth.data() + static_cast<size_t>(j) * S, S) == 0);
+                }
+                if (flags == CHEETAH_CORRECT_ALL) {
+                    for (uint32_t r = 0u; r < R; ++r) {
+                        const uint8_t* ptr = is_er[K + r] ? static_cast<const uint8_t*>(rec_p[r])
+                                                          : (par_w.data() + static_cast<size_t>(r) * S);
+                        CHECK(std::memcmp(ptr, par_truth.data() + static_cast<size_t>(r) * S, S) == 0);
+                    }
+                } else {
+                    // DATA_ONLY MUST leave parity buffers untouched!
+                    CHECK(std::memcmp(par_w.data(), par_bad.data(), par_bad.size()) == 0);
+                }
+            }
+        } else {
+            // Atomic 0-mutation guarantee across every surviving buffer and recovery buffer!
+            CHECK(std::memcmp(orig_w.data(), orig_bad.data(), orig_bad.size()) == 0);
+            CHECK(std::memcmp(par_w.data(), par_bad.data(), par_bad.size()) == 0);
+            for (size_t b = 0u; b < rec_o_buf.size(); ++b) CHECK(rec_o_buf.data()[b] == 0xCCu);
+        }
+    };
+
+    // 1. [H01] 255 leading zero moments on 1024+512 GF16:
+    //    Setting epsilon_r = 1 on parity r = 0..255 (exact V_8 subgroup!) produces
+    //    M_j = sum_{y in V_8} y^j = 0 for all 0 <= j <= 254 and M_255 = 1!
+    {
+        auto c1024 = make_codec_for_family(ShardECFamily::PhiLCH16, 1024u, 512u, true, isa);
+        std::vector<uint32_t> exp256;
+        for (uint32_t r = 0u; r < 256u; ++r) exp256.push_back(1024u + r);
+        run_raw(c1024.get(), 1024u, 512u, 64u, {},
+                [&](uint8_t*, uint8_t* p) {
+                    for (uint32_t r = 0u; r < 256u; ++r) {
+                        xor_sym16_pl(p + static_cast<size_t>(r) * 64u, 0u, 0u, 0x0001u);
+                    }
+                },
+                CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp256, pool, 0x401u);
+
+        // 2. [H26/H27/H30/H32/H38/H43/H44/H45/H51] TWOHIDE 2-projection cancellation (1T == MT!),
+        //    including parity-0 (H03: alpha == 0), Path A -> Path B crossing, and 1 KiB window boundaries!
+        {
+            const size_t S = 16384u;  // 16 KiB: crosses 1 KiB, 4 KiB, and 8 KiB exec-tile boundaries!
+            std::vector<uint32_t> exp_twohide;
+            for (uint32_t i = 0u; i < 64u; ++i) exp_twohide.push_back(i * 3u);
+            for (uint32_t b = 0u; b < 60u; ++b) exp_twohide.push_back(500u + b * 3u);
+            exp_twohide.push_back(1024u + 0u);    // H03: parity 0 (alpha == 0) hidden!
+            exp_twohide.push_back(1024u + 17u);   // hidden parity
+            exp_twohide.push_back(1024u + 255u);  // hidden parity
+            exp_twohide.push_back(1024u + 511u);  // hidden parity at R-1
+            std::sort(exp_twohide.begin(), exp_twohide.end());
+
+            auto inject_twohide = [&](uint8_t* o, uint8_t* p) {
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    xor_pattern_bytes(o + static_cast<size_t>(i * 3u) * S, 0u, S, 0x7100u + i);
+                }
+                for (uint32_t b = 0u; b < 60u; ++b) {
+                    uint8_t* sh = o + static_cast<size_t>(500u + b * 3u) * S;
+                    const size_t po = static_cast<size_t>(b) * 256u;
+                    const uint16_t z = static_cast<uint16_t>(0x101u + b * 19u);
+                    xor_sym16_pl(sh, po, 0u, gf16_mul_11d(z, w16_0));
+                    xor_sym16_pl(sh, po, 1u, gf16_mul_11d(z, w16_1));
+                    xor_sym16_pl(sh, po, 2u, gf16_mul_11d(z, w16_2));
+                }
+                const uint32_t hp[4] = {0u, 17u, 255u, 511u};
+                const size_t hpo[4] = {960u, 1024u, 8128u, S - 64u};  // Straddles 1 KiB & 8 KiB boundaries!
+                for (int k = 0; k < 4; ++k) {
+                    uint8_t* sh = p + static_cast<size_t>(hp[k]) * S;
+                    const uint16_t z = static_cast<uint16_t>(0x305u + k * 41u);
+                    xor_sym16_pl(sh, hpo[k], 0u, gf16_mul_11d(z, w16_0));
+                    xor_sym16_pl(sh, hpo[k], 1u, gf16_mul_11d(z, w16_1));
+                    xor_sym16_pl(sh, hpo[k], 2u, gf16_mul_11d(z, w16_2));
+                }
+            };
+            // Verify 1T, MT, LOCATE_ONLY, DATA_ONLY, and ALL!
+            run_raw(c1024.get(), 1024u, 512u, S, {}, inject_twohide, CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp_twohide, nullptr, 0x427u);
+            run_raw(c1024.get(), 1024u, 512u, S, {}, inject_twohide, CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp_twohide, pool, 0x427u);
+            run_raw(c1024.get(), 1024u, 512u, S, {}, inject_twohide, CHEETAH_CORRECT_DATA_ONLY, CHEETAH_SUCCESS, exp_twohide, pool, 0x427u);
+            run_raw(c1024.get(), 1024u, 512u, S, {}, inject_twohide, CHEETAH_CORRECT_LOCATE_ONLY, CHEETAH_SUCCESS, exp_twohide, pool, 0x427u);
+        }
+
+        // 3. [H38] Path A -> Path B transition during retries (14 visible -> 20 total data targets)!
+        {
+            const size_t S = 4096u;
+            std::vector<uint32_t> exp20;
+            for (uint32_t i = 0u; i < 14u; ++i) exp20.push_back(i * 10u);
+            for (uint32_t i = 0u; i < 6u; ++i) exp20.push_back(400u + i * 11u);
+            std::sort(exp20.begin(), exp20.end());
+            run_raw(c1024.get(), 1024u, 512u, S, {},
+                    [&](uint8_t* o, uint8_t*) {
+                        for (uint32_t i = 0u; i < 14u; ++i)
+                            xor_pattern_bytes(o + static_cast<size_t>(i * 10u) * S, 0u, S, 0x3800u + i);
+                        for (uint32_t i = 0u; i < 6u; ++i) {
+                            uint8_t* sh = o + static_cast<size_t>(400u + i * 11u) * S;
+                            const size_t po = static_cast<size_t>(i + 1u) * 512u;
+                            xor_sym16_pl(sh, po, 0u, w16_0);
+                            xor_sym16_pl(sh, po, 1u, w16_1);
+                            xor_sym16_pl(sh, po, 2u, w16_2);
+                        }
+                    },
+                    CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp20, pool, 0x438u);
+        }
+
+        // 4. [H14/H15/H22/H23/H24] Dense mixed erasures: s=448+e=32 (m=480), s=512+e=0 (m=R),
+        //    and s=448 + 33 disjoint parity errors (atomic 0-write rejection)!
+        {
+            const size_t S = 2048u;
+            std::vector<uint32_t> er448;
+            for (uint32_t i = 0u; i < 224u; ++i) er448.push_back(i * 2u);
+            for (uint32_t r = 0u; r < 224u; ++r) er448.push_back(1024u + r);
+            std::vector<uint32_t> exp32;
+            for (uint32_t i = 0u; i < 24u; ++i) exp32.push_back(600u + i * 3u);
+            for (uint32_t i = 0u; i < 8u; ++i) exp32.push_back(1024u + 300u + i * 4u);
+            std::sort(exp32.begin(), exp32.end());
+            run_raw(c1024.get(), 1024u, 512u, S, er448,
+                    [&](uint8_t* o, uint8_t* p) {
+                        for (uint32_t i = 0u; i < 20u; ++i)
+                            xor_pattern_bytes(o + static_cast<size_t>(600u + i * 3u) * S, 0u, S, 0x4480u + i);
+                        for (uint32_t i = 20u; i < 24u; ++i) {
+                            uint8_t* sh = o + static_cast<size_t>(600u + i * 3u) * S;
+                            xor_sym16_pl(sh, static_cast<size_t>(i - 19u) * 256u, 0u, w16_0);
+                            xor_sym16_pl(sh, static_cast<size_t>(i - 19u) * 256u, 1u, w16_1);
+                            xor_sym16_pl(sh, static_cast<size_t>(i - 19u) * 256u, 2u, w16_2);
+                        }
+                        for (uint32_t i = 0u; i < 8u; ++i) {
+                            uint8_t* sh = p + static_cast<size_t>(300u + i * 4u) * S;
+                            xor_sym16_pl(sh, static_cast<size_t>(i + 1u) * 192u, 0u, w16_0);
+                            xor_sym16_pl(sh, static_cast<size_t>(i + 1u) * 192u, 1u, w16_1);
+                            xor_sym16_pl(sh, static_cast<size_t>(i + 1u) * 192u, 2u, w16_2);
+                        }
+                    },
+                    CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp32, pool, 0x448u);
+
+            // H23: s=448 + 33 disjoint parity errors -> UNCORRECTABLE, 0-write!
+            run_raw(c1024.get(), 1024u, 512u, S, er448,
+                    [&](uint8_t*, uint8_t* p) {
+                        for (uint32_t i = 0u; i < 33u; ++i) {
+                            p[static_cast<size_t>(250u + i) * S + (i % 32u) * 64u] ^= 0x5Au;
+                        }
+                    },
+                    CHEETAH_CORRECT_ALL, CHEETAH_UNCORRECTABLE, {}, pool, 0x423u);
+
+            // H24: m == R (512 erasures, 0 errors -> vacuous zero-tail!)
+            std::vector<uint32_t> er512;
+            for (uint32_t i = 0u; i < 256u; ++i) er512.push_back(i * 3u);
+            for (uint32_t r = 0u; r < 256u; ++r) er512.push_back(1024u + r * 2u);
+            run_raw(c1024.get(), 1024u, 512u, 256u, er512,
+                    [](uint8_t*, uint8_t*) {},
+                    CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, {}, pool, 0x424u);
+        }
+
+        // 5. [H17/H19] c4=257 disjoint bad shards & late 257th hidden overflow -> atomic 0-write!
+        {
+            const size_t S = 32768u;
+            run_raw(c1024.get(), 1024u, 512u, S, {},
+                    [&](uint8_t* o, uint8_t*) {
+                        for (uint32_t i = 0u; i < 257u; ++i) {
+                            o[static_cast<size_t>(i * 3u) * S + static_cast<size_t>(i) * 64u] ^= 0x7Eu;
+                        }
+                    },
+                    CHEETAH_CORRECT_ALL, CHEETAH_UNCORRECTABLE, {}, pool, 0x417u);
+
+            // H19: 256 valid errors + 257th hidden error at final packet S-64!
+            run_raw(c1024.get(), 1024u, 512u, S, {},
+                    [&](uint8_t* o, uint8_t*) {
+                        for (uint32_t i = 0u; i < 256u; ++i) {
+                            xor_pattern_bytes(o + static_cast<size_t>(i * 3u) * S, 0u, 1024u, 0x4190u + i);
+                        }
+                        uint8_t* sh = o + static_cast<size_t>(999u) * S;
+                        xor_sym16_pl(sh, S - 64u, 0u, w16_0);
+                        xor_sym16_pl(sh, S - 64u, 1u, w16_1);
+                        xor_sym16_pl(sh, S - 64u, 2u, w16_2);
+                    },
+                    CHEETAH_CORRECT_ALL, CHEETAH_UNCORRECTABLE, {}, pool, 0x419u);
+        }
+
+        // 6. [H34] Mode 1 -> Mode 2 transition boundary (1024+512 @ S=131136 = 128 KiB + 64 B = 2 Mode-2 tiles!)
+        //    with split-tile TWOHIDE cancellation across both tiles + 257-shard Mode-2 atomic rejection!
+        if (!under_sanitizer()) {
+            const size_t S = 131136u;
+            std::vector<uint32_t> exp_m2;
+            for (uint32_t i = 0u; i < 20u; ++i) exp_m2.push_back(i * 5u);
+            for (uint32_t i = 0u; i < 6u; ++i) exp_m2.push_back(400u + i * 7u);
+            for (uint32_t i = 0u; i < 6u; ++i) exp_m2.push_back(700u + i * 7u);
+            std::sort(exp_m2.begin(), exp_m2.end());
+            run_raw(c1024.get(), 1024u, 512u, S, {},
+                    [&](uint8_t* o, uint8_t*) {
+                        for (uint32_t i = 0u; i < 20u; ++i)
+                            xor_pattern_bytes(o + static_cast<size_t>(i * 5u) * S, 0u, 4096u, 0x3400u + i);
+                        // 6 hidden TWOHIDE errors in Tile 0 [0..131072)
+                        for (uint32_t i = 0u; i < 6u; ++i) {
+                            uint8_t* sh = o + static_cast<size_t>(400u + i * 7u) * S;
+                            const size_t po = 8192u + static_cast<size_t>(i) * 4096u;
+                            xor_sym16_pl(sh, po, 0u, w16_0);
+                            xor_sym16_pl(sh, po, 1u, w16_1);
+                            xor_sym16_pl(sh, po, 2u, w16_2);
+                        }
+                        // 6 MORE hidden TWOHIDE errors in Tile 1 [131072..131136)
+                        for (uint32_t i = 0u; i < 6u; ++i) {
+                            uint8_t* sh = o + static_cast<size_t>(700u + i * 7u) * S;
+                            xor_sym16_pl(sh, 131072u, 0u, w16_0);
+                            xor_sym16_pl(sh, 131072u, 1u, w16_1);
+                            xor_sym16_pl(sh, 131072u, 2u, w16_2);
+                        }
+                    },
+                    CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp_m2, pool, 0x434u);
+        }
+    }
+
+    // 7. [H06] CRITICAL skip_v trap: Punctured GF8 HR 83+33 (non-unit v(y) != 1!)
+    //    s_D = 11 data erasures + 11 errors (m_D = 22 > 16 -> Path B live lam_par!) with hidden
+    //    GF8 p=0-cancelling pairs! Without skip_v=true, v(y)^2 would corrupt residual moments!
+    {
+        auto c83 = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 83u, 33u, true, isa);
+        const size_t S = 1024u;
+        std::vector<uint32_t> er11;
+        for (uint32_t i = 0u; i < 11u; ++i) er11.push_back(i);
+        std::vector<uint32_t> exp11;
+        for (uint32_t i = 0u; i < 7u; ++i) exp11.push_back(20u + i * 2u);
+        for (uint32_t i = 0u; i < 4u; ++i) exp11.push_back(50u + i * 3u);
+        std::sort(exp11.begin(), exp11.end());
+        run_raw(c83.get(), 83u, 33u, S, er11,
+                [&](uint8_t* o, uint8_t*) {
+                    for (uint32_t i = 0u; i < 7u; ++i)
+                        xor_pattern_bytes(o + static_cast<size_t>(20u + i * 2u) * S, 0u, S, 0x8300u + i);
+                    // 4 hidden errors cancelling p=0 in GF8: lam8_p0[0]*w0 ^ lam8_p0[1]*w1 == 0!
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        uint8_t* sh = o + static_cast<size_t>(50u + i * 3u) * S;
+                        const size_t po = static_cast<size_t>(i + 1u) * 192u;
+                        const uint8_t scale = static_cast<uint8_t>(0x13u + i * 7u);
+                        sh[po + 0u] ^= gf8_mul_11d(scale, lam8_p0[1]);
+                        sh[po + 1u] ^= gf8_mul_11d(scale, lam8_p0[0]);
+                    }
+                },
+                CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp11, pool, 0x406u);
+    }
+
+    // 8. [H05] GF8 HR Spillover 200+50 (unit v(y) despite non-constant rho_r, m_D = 22 > 16 -> Path B!)
+    {
+        auto c200 = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 200u, 50u, true, isa);
+        const size_t S = 1024u;
+        std::vector<uint32_t> exp22;
+        for (uint32_t i = 0u; i < 18u; ++i) exp22.push_back(i * 4u);
+        // Include spillover data shards [192..199] + parity 0 (alpha == 0)!
+        exp22.push_back(192u);
+        exp22.push_back(197u);
+        exp22.push_back(199u);
+        exp22.push_back(200u);  // parity 0!
+        std::sort(exp22.begin(), exp22.end());
+        run_raw(c200.get(), 200u, 50u, S, {},
+                [&](uint8_t* o, uint8_t* p) {
+                    for (uint32_t i = 0u; i < 18u; ++i)
+                        xor_pattern_bytes(o + static_cast<size_t>(i * 4u) * S, 0u, S, 0x2000u + i);
+                    const uint32_t hslots[4] = {192u, 197u, 199u, 200u};
+                    for (int k = 0; k < 4; ++k) {
+                        uint8_t* sh = (hslots[k] < 200u) ? (o + static_cast<size_t>(hslots[k]) * S)
+                                                         : (p + static_cast<size_t>(hslots[k] - 200u) * S);
+                        const size_t po = static_cast<size_t>(k + 1u) * 192u;
+                        const uint8_t sc = static_cast<uint8_t>(0x21u + k * 9u);
+                        sh[po + 0u] ^= gf8_mul_11d(sc, lam8_p0[1]);
+                        sh[po + 1u] ^= gf8_mul_11d(sc, lam8_p0[0]);
+                    }
+                },
+                CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp22, pool, 0x405u);
+    }
+
+    // 9. [H07/H08] GF8 Low-Rate 53+178 (variable v(y)) & 53+203 (LR spillover, Path C + known_alphas deflation!)
+    for (uint32_t R_lr : {178u, 203u}) {
+        auto clr = make_codec_for_family(ShardECFamily::Regime1GF8LCH, 53u, R_lr, true, isa);
+        const size_t S = 1024u;
+        std::vector<uint32_t> exp_lr;
+        for (uint32_t i = 0u; i < 18u; ++i) exp_lr.push_back(i * 2u);  // includes data 0 (alpha == 0, H02!)
+        for (uint32_t i = 0u; i < 4u; ++i) exp_lr.push_back(40u + i * 3u);
+        exp_lr.push_back(53u + 0u);
+        exp_lr.push_back(53u + R_lr - 1u);
+        std::sort(exp_lr.begin(), exp_lr.end());
+        run_raw(clr.get(), 53u, R_lr, S, {},
+                [&](uint8_t* o, uint8_t* p) {
+                    for (uint32_t i = 0u; i < 18u; ++i)
+                        xor_pattern_bytes(o + static_cast<size_t>(i * 2u) * S, 0u, S, 0x5300u + i);
+                    const uint32_t hs[6] = {40u, 43u, 46u, 49u, 53u, 53u + R_lr - 1u};
+                    for (int k = 0; k < 6; ++k) {
+                        uint8_t* sh = (hs[k] < 53u) ? (o + static_cast<size_t>(hs[k]) * S)
+                                                    : (p + static_cast<size_t>(hs[k] - 53u) * S);
+                        const size_t po = static_cast<size_t>(k + 1u) * 128u;
+                        const uint8_t sc = static_cast<uint8_t>(0x35u + k * 5u);
+                        sh[po + 0u] ^= gf8_mul_11d(sc, lam8_p0[1]);
+                        sh[po + 1u] ^= gf8_mul_11d(sc, lam8_p0[0]);
+                    }
+                },
+                CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp_lr, pool, 0x407u + R_lr);
+    }
+
+    // 10. [H09/H33] CRITICAL skip_v trap on GF32 punctured 65537+55 (non-unit v(y) != 1, S=192 = 128B + 64B tail!)
+    //     m_D = 20 > 16 (Path B live lam_par!) with hidden GF32 p=0-cancelling errors in BOTH 128B pkt & 64B tail!
+    {
+        auto c32 = make_codec_for_family(ShardECFamily::PhiLCH32, 65537u, 55u, true, isa);
+        const size_t S = 192u;
+        std::vector<uint32_t> exp21;
+        for (uint32_t i = 0u; i < 18u; ++i) exp21.push_back(i * 3000u + 1u);
+        exp21.push_back(65536u);         // last data shard (> 2^16!)
+        exp21.push_back(32768u);         // hidden in 64B final tail!
+        exp21.push_back(65537u + 54u);   // hidden parity at R-1!
+        std::sort(exp21.begin(), exp21.end());
+        run_raw(c32.get(), 65537u, 55u, S, {},
+                [&](uint8_t* o, uint8_t* p) {
+                    for (uint32_t i = 0u; i < 18u; ++i)
+                        xor_pattern_bytes(o + static_cast<size_t>(i * 3000u + 1u) * S, 0u, S, 0x3200u + i);
+                    // Hidden GF32 p=0 cancellation in full 128B packet [0..128) (stride = 32)
+                    xor_sym32_pl(o + static_cast<size_t>(65536u) * S, 0u, 32u, 0u,
+                                 gf32_mul_11d(0x11223344u, lam32_p0[1]));
+                    xor_sym32_pl(o + static_cast<size_t>(65536u) * S, 0u, 32u, 1u,
+                                 gf32_mul_11d(0x11223344u, lam32_p0[0]));
+                    // Hidden GF32 p=0 cancellation in 64B tail packet [128..192) (stride = 16!)
+                    xor_sym32_pl(o + static_cast<size_t>(32768u) * S, 128u, 16u, 0u,
+                                 gf32_mul_11d(0x55667788u, lam32_p0[1]));
+                    xor_sym32_pl(o + static_cast<size_t>(32768u) * S, 128u, 16u, 1u,
+                                 gf32_mul_11d(0x55667788u, lam32_p0[0]));
+                    // Hidden parity in 64B tail
+                    xor_sym32_pl(p + static_cast<size_t>(54u) * S, 128u, 16u, 0u,
+                                 gf32_mul_11d(0x99AABBCCu, lam32_p0[1]));
+                    xor_sym32_pl(p + static_cast<size_t>(54u) * S, 128u, 16u, 1u,
+                                 gf32_mul_11d(0x99AABBCCu, lam32_p0[0]));
+                },
+                CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp21, pool, 0x409u);
+    }
+
+    // 11. [H10] DirectGF8 (10+4) & DirectGF16 (300+40) hidden multi-retry with known_alphas deflation!
+    {
+        auto cd8 = make_codec_for_family(ShardECFamily::DirectGF8, 10u, 4u, true, isa);
+        const size_t S = 512u;
+        run_raw(cd8.get(), 10u, 4u, S, {},
+                [&](uint8_t* o, uint8_t*) {
+                    xor_pattern_bytes(o + static_cast<size_t>(0u) * S, 0u, S, 0x1040u);  // alpha == 0 (H02!)
+                    uint8_t* sh = o + static_cast<size_t>(7u) * S;
+                    sh[256u + 0u] ^= gf8_mul_11d(0x73u, lam8_p0[1]);
+                    sh[256u + 1u] ^= gf8_mul_11d(0x73u, lam8_p0[0]);
+                },
+                CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, {0u, 7u}, pool, 0x410u);
+
+        auto cd16 = make_codec_for_family(ShardECFamily::DirectGF16, 300u, 40u, true, isa);
+        std::vector<uint32_t> exp12;
+        for (uint32_t i = 0u; i < 8u; ++i) exp12.push_back(i * 25u);
+        for (uint32_t i = 0u; i < 4u; ++i) exp12.push_back(210u + i * 17u);
+        std::sort(exp12.begin(), exp12.end());
+        run_raw(cd16.get(), 300u, 40u, 1024u, {},
+                [&](uint8_t* o, uint8_t*) {
+                    for (uint32_t i = 0u; i < 8u; ++i)
+                        xor_pattern_bytes(o + static_cast<size_t>(i * 25u) * 1024u, 0u, 1024u, 0x3040u + i);
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        uint8_t* sh = o + static_cast<size_t>(210u + i * 17u) * 1024u;
+                        const size_t po = static_cast<size_t>(i + 1u) * 192u;
+                        xor_sym16_pl(sh, po, 0u, w16_0);
+                        xor_sym16_pl(sh, po, 1u, w16_1);
+                        xor_sym16_pl(sh, po, 2u, w16_2);
+                    }
+                },
+                CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp12, pool, 0x411u);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3764,6 +4300,7 @@ int main(int argc, char** argv) {
     test_wave1_c4a_scale_xor_cmp_and_106590_1e(isa, &pool);
     test_wave1_c4b_nw6_128b_8_cases(isa, &pool);
     test_wave1_c4c_mode1_verify_widened_16mib(isa, &pool);
+    test_wave4_ch_t1_residual_hazards(isa, &pool);
 
     // Cross-ISA differential parity: run IDENTICAL inputs/seeds across SCALAR, host best ISA,
     // and CHEETAH_ISA_AVX512 (when available) across Mode-1 (single & multi-slice) and Mode-2,
