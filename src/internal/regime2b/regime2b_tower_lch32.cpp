@@ -10977,13 +10977,14 @@ struct Regime2BTowerLCH32::Impl {
             SubfieldBarycentric = 2,
             DualVandermonde = 3,
             DenseLinear = 4,
-            FallbackDecode = 5
+            FallbackDecode = 5,
+            StackLchDeferred = 6
         };
 
         Mode mode = Mode::FallbackDecode;
-        uint32_t e = 0u;        // Syndrome / unknown dimension (1..16)
+        uint32_t e = 0u;        // Syndrome / unknown dimension (1..16, or up to T for single_blk)
         uint32_t out_cnt = 0u;  // Targets written (1..e)
-        uint32_t out_slots[16]{};
+        uint32_t out_slots[32]{};
 
         std::vector<uint32_t> xor_slots;
 
@@ -10998,6 +10999,18 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t q_slots[16]{};
         uint32_t c_t = 1u;
         uint32_t inv_mat[16][16]{};
+
+        // M-CH-1 StackLchDeferred compact descriptor (< 6 KiB total, 0 B caller workspace).
+        bool stack_lch_single_blk = false;
+        uint32_t stack_lch_erased_blk = 0u;
+        uint32_t stack_lch_out_lim = 0u;
+        uint32_t stack_lch_ed = 0u;
+        uint32_t stack_lch_ep = 0u;
+        uint32_t stack_lch_erased_data[32]{};
+        uint32_t stack_lch_erased_par[16]{};
+        uint32_t stack_lch_surv_par[16]{};
+        uint32_t stack_lch_g_ep_u[16][16]{};
+        std::vector<uint8_t> stack_lch_blk_dirty;
     };
 
     // NW-5 Toom-2.5 multi-output prepared GF(2^32) accumulator (nr <= 16, 0 stack twiddle copies!):
@@ -11418,7 +11431,8 @@ struct Regime2BTowerLCH32::Impl {
         if (!p || p->mode == PreparedPayload::Mode::FallbackDecode) {
             return codec->workspace_bytes(shard_bytes);
         }
-        if (p->mode == PreparedPayload::Mode::ZeroLoss) {
+        if (p->mode == PreparedPayload::Mode::ZeroLoss ||
+            p->mode == PreparedPayload::Mode::StackLchDeferred) {
             return 0u;
         }
         const auto* impl = static_cast<const Impl*>(ctx);
@@ -11521,6 +11535,110 @@ struct Regime2BTowerLCH32::Impl {
             out_plan.desc.strategy = RepairStrategy::SingleXor;
             out_plan.payload = std::move(payload);
             return CodecStatus::Ok;
+        }
+
+        // M-CH-1: Zero-workspace strip-mined 256/512-shard deferred-shear LCH for R2B prepdec!
+        // Replaces 3.15 MiB DualVandermonde (~45 GF8 muls/B) with ~2.7 GF8 muls/B and < 6 KiB plan RAM.
+        if (impl->profile == PhiLCH32Profile::HighRate && !impl->has_spillover &&
+            impl->M == impl->T && impl->t_dim >= 2u && impl->t_dim <= 5u &&
+            impl->K >= 8u * impl->T && impl->pure_gf8_st0_lo256) {
+            uint32_t sblk = 0u;
+            uint32_t slim = 0u;
+            const bool is_single_blk = impl->find_single_erased_data_block(em, sblk, slim);
+            const bool is_512b_tier = (impl->kt->bary32_accum_sub16_precomp_dual != nullptr) ||
+                                      (impl->kt->loc_ops != nullptr);
+            const uint32_t min_stack_lch_e = is_512b_tier ? 5u : 4u;
+            const bool can_dims = is_single_blk ? (te <= impl->T)
+                                                : (te <= std::min<uint32_t>(16u, impl->M));
+            if (te >= min_stack_lch_e && can_dims) {
+                payload->mode = PreparedPayload::Mode::StackLchDeferred;
+                payload->e = te;
+                payload->out_cnt = (mode == DecodeMode::RecoverDataOnly) ? ed : te;
+                payload->c_t = impl->c[impl->t_dim];
+                payload->stack_lch_single_blk = is_single_blk;
+                payload->stack_lch_erased_blk = sblk;
+                payload->stack_lch_out_lim = slim;
+                payload->stack_lch_ed = ed;
+                payload->stack_lch_ep = ep;
+
+                uint32_t oc = 0u;
+                for (uint32_t di = 0u; di < ed; ++di) {
+                    const uint32_t idx = out_plan.desc.erased_data_indices[di];
+                    payload->stack_lch_erased_data[di] = idx;
+                    payload->out_slots[oc++] = idx;
+                }
+                for (uint32_t pi = 0u; pi < ep; ++pi) {
+                    const uint32_t pj = out_plan.desc.erased_parity_indices[pi];
+                    payload->stack_lch_erased_par[pi] = pj;
+                    if (mode == DecodeMode::RecoverAllErased) {
+                        payload->out_slots[oc++] = impl->K + pj;
+                    }
+                }
+                const size_t active_blks =
+                    size_t{1u} + ceil_div_sz(static_cast<size_t>(impl->bulk_k),
+                                             static_cast<size_t>(impl->T));
+                payload->stack_lch_blk_dirty.assign(active_blks, 0u);
+                for (uint32_t di = 0u; di < ed; ++di) {
+                    const uint32_t idx = payload->stack_lch_erased_data[di];
+                    payload->stack_lch_blk_dirty[1u + (idx >> impl->t_dim)] = 1u;
+                }
+                if ((impl->bulk_k & (impl->T - 1u)) != 0u && impl->bulk_k > 0u) {
+                    payload->stack_lch_blk_dirty[1u + ((impl->bulk_k - 1u) >> impl->t_dim)] = 1u;
+                }
+
+                if (!is_single_blk && ed > 0u) {
+                    uint32_t q_pts[16]{};
+                    uint32_t qf = 0u;
+                    for (uint32_t pj = 0u; pj < impl->M && qf < ed; ++pj) {
+                        if (em[impl->K + pj] == 0u) {
+                            payload->stack_lch_surv_par[qf] = pj;
+                            q_pts[qf] = impl->point(impl->parity_parent_idx(pj));
+                            ++qf;
+                        }
+                    }
+                    uint32_t m_pts[16]{};
+                    uint32_t st_m[16]{};
+                    for (uint32_t mi = 0u; mi < ed; ++mi) {
+                        const uint32_t pidx = impl->data_parent_idx(payload->stack_lch_erased_data[mi]);
+                        m_pts[mi] = impl->point(pidx);
+                        st_m[mi] = impl->eval_s_subspace(impl->t_dim, pidx);
+                    }
+                    impl->invert_scaled_cauchy_gf32(ed, q_pts, m_pts, st_m, payload->inv_mat);
+                    if (payload->c_t != 1u) {
+                        for (uint32_t r = 0u; r < ed; ++r) {
+                            for (uint32_t c = 0u; c < ed; ++c) {
+                                payload->inv_mat[r][c] = impl->gf_mul(payload->inv_mat[r][c], payload->c_t);
+                            }
+                        }
+                    }
+                    if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
+                        for (uint32_t pi = 0u; pi < ep; ++pi) {
+                            const uint32_t xp = impl->point(impl->parity_parent_idx(payload->stack_lch_erased_par[pi]));
+                            for (uint32_t mi = 0u; mi < ed; ++mi) {
+                                const uint32_t den = impl->gf_mul(payload->c_t, xp ^ m_pts[mi]);
+                                payload->stack_lch_g_ep_u[pi][mi] = impl->gf_div(st_m[mi], den);
+                            }
+                        }
+                    }
+                }
+
+                // Reuse build_repair_descriptor's selected_survivor_indices (already holds all
+                // surviving data + ed parities) instead of re-scanning all K shards (~120 us saved!).
+                if (is_single_blk && ed < impl->M) {
+                    out_plan.desc.selected_survivor_indices.reserve(impl->N - te);
+                    for (uint32_t pj = ed; pj < impl->M; ++pj) {
+                        out_plan.desc.selected_survivor_indices.push_back(impl->K + pj);
+                    }
+                    out_plan.desc.survivor_count =
+                        static_cast<uint32_t>(out_plan.desc.selected_survivor_indices.size());
+                }
+                out_plan.desc.coeff_bytes =
+                    payload->stack_lch_blk_dirty.size() + sizeof(payload->inv_mat) +
+                    sizeof(payload->stack_lch_g_ep_u);
+                out_plan.desc.strategy = RepairStrategy::SubfieldBarycentric;
+                out_plan.payload = std::move(payload);
+                return CodecStatus::Ok;
+            }
         }
 
         if (dual_domain && te >= 2u && te <= std::min<uint32_t>(16u, impl->M)) {
@@ -11945,6 +12063,710 @@ struct Regime2BTowerLCH32::Impl {
         return CodecStatus::Ok;
     }
 
+    // M-CH-1 StackLchDeferred helpers (0 B caller workspace, <= 16 KiB L1D-resident stack).
+    static void finish_stack_lch_strip(const Impl* impl,
+                                       const PreparedPayload* p,
+                                       const uint8_t* em,
+                                       DecodeMode mode,
+                                       uint8_t* const* shards,
+                                       uint8_t* acc_buf,
+                                       uint8_t* tmp_buf,
+                                       size_t off,
+                                       size_t len,
+                                       size_t stride) noexcept {
+        const uint32_t T = impl->T;
+        const uint32_t K = impl->K;
+        const StageCtx stg{};
+        if (p->stack_lch_single_blk) {
+            const bool can_zc_in = (len >= 128u && impl->kt->loc_ops != nullptr &&
+                                    impl->stage_tier_in_block(0u, 0u, impl->t_dim) == StageTier::GF2p32);
+            if (can_zc_in) {
+                impl->ifft_slab_xor_acc_from_ptrs(acc_buf, tmp_buf, T, 0u, stride,
+                                                  shards + K, off, 0u, 1u, nullptr, stg);
+            } else {
+                for (uint32_t i = 0u; i < T; ++i) {
+                    impl->load_row_slice(tmp_buf + static_cast<size_t>(i) * stride,
+                                         shards[K + i], off, len);
+                }
+                impl->ifft_slab_xor_acc(acc_buf, tmp_buf, T, 0u, stride, T, 0u, 1u, nullptr, stg);
+            }
+            const uint32_t blk_shift = p->stack_lch_erased_blk * T;
+            const uint32_t erased_pos = (p->stack_lch_erased_blk - 1u) * T;
+            bool all_erased = (len >= 128u && impl->active_ds_ops() != nullptr &&
+                               impl->stage_tier_in_block(0u, blk_shift, impl->t_dim) == StageTier::GF2p32);
+            if (all_erased) {
+                for (uint32_t i = 0u; i < p->stack_lch_out_lim; ++i) {
+                    if (em[erased_pos + i] == 0u) { all_erased = false; break; }
+                }
+            }
+            if (all_erased) {
+                impl->fft_slab_to_ptrs(acc_buf, T, blk_shift, stride, shards + erased_pos,
+                                       off, p->stack_lch_out_lim, false, false, 0u, 1u, nullptr, stg);
+                return;
+            }
+            impl->fft_slab(acc_buf, T, blk_shift, stride, p->stack_lch_out_lim, 0u, 1u, nullptr, stg);
+            for (uint32_t d = 0u; d < p->stack_lch_ed; ++d) {
+                const uint32_t u = p->stack_lch_erased_data[d];
+                const uint32_t rel = u - erased_pos;
+                impl->store_row_slice(shards[u], acc_buf + static_cast<size_t>(rel) * stride,
+                                      off, len, false);
+            }
+            return;
+        }
+
+        // General scattered / mixed data+parity solve: FFT_0(acc_buf) -> (G * D_V)[0..T-1]
+        impl->fft_slab(acc_buf, T, 0u, stride, T, 0u, 1u, nullptr, stg);
+        const uint32_t ed = p->stack_lch_ed;
+        const uint32_t ep = p->stack_lch_ep;
+        if (ed > 0u) {
+            const uint8_t* syn_ptrs[16]{};
+            for (uint32_t r = 0u; r < ed; ++r) {
+                const uint32_t pj = p->stack_lch_surv_par[r];
+                uint8_t* row = acc_buf + static_cast<size_t>(pj) * stride;
+                if (len == 64u) {
+                    pad_64_to_128(tmp_buf, shards[K + pj] + off);
+                    impl->kt->xor_mem(row, tmp_buf, size_t{128u});
+                } else {
+                    impl->kt->xor_mem(row, shards[K + pj] + off, stride);
+                }
+                syn_ptrs[r] = row;
+            }
+            if (len == 64u) {
+                uint8_t* tmp_dsts[16]{};
+                for (uint32_t c = 0u; c < ed; ++c) {
+                    tmp_dsts[c] = tmp_buf + static_cast<size_t>(c) * size_t{128u};
+                }
+                impl->apply_gf32_matrix_tile(ed, ed, tmp_dsts, syn_ptrs, p->inv_mat, size_t{128u});
+                for (uint32_t c = 0u; c < ed; ++c) {
+                    unpad_128_to_64(shards[p->stack_lch_erased_data[c]] + off, tmp_dsts[c]);
+                }
+            } else {
+                uint8_t* data_dsts[16]{};
+                for (uint32_t c = 0u; c < ed; ++c) {
+                    data_dsts[c] = shards[p->stack_lch_erased_data[c]] + off;
+                }
+                impl->apply_gf32_matrix_tile(ed, ed, data_dsts, syn_ptrs, p->inv_mat, len);
+            }
+        }
+        if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
+            if (ed == 0u) {
+                for (uint32_t k = 0u; k < ep; ++k) {
+                    const uint32_t pj = p->stack_lch_erased_par[k];
+                    impl->store_row_slice(shards[K + pj],
+                                          acc_buf + static_cast<size_t>(pj) * stride,
+                                          off, len, false);
+                }
+            } else if (len == 64u) {
+                const uint8_t* u128_ptrs[16]{};
+                for (uint32_t c = 0u; c < ed; ++c) {
+                    u128_ptrs[c] = tmp_buf + static_cast<size_t>(c) * size_t{128u};
+                }
+                alignas(64) uint8_t row_delta[128];
+                uint8_t* rd_ptr[1] = {row_delta};
+                for (uint32_t k = 0u; k < ep; ++k) {
+                    const uint32_t pj = p->stack_lch_erased_par[k];
+                    uint32_t row_mat[16][16]{};
+                    for (uint32_t c = 0u; c < ed; ++c) row_mat[0][c] = p->stack_lch_g_ep_u[k][c];
+                    impl->apply_gf32_matrix_tile(1u, ed, rd_ptr, u128_ptrs, row_mat, size_t{128u});
+                    impl->kt->xor_mem(row_delta, acc_buf + static_cast<size_t>(pj) * size_t{128u},
+                                      size_t{128u});
+                    unpad_128_to_64(shards[K + pj] + off, row_delta);
+                }
+            } else {
+                const uint8_t* u_ptrs[16]{};
+                for (uint32_t c = 0u; c < ed; ++c) {
+                    u_ptrs[c] = shards[p->stack_lch_erased_data[c]] + off;
+                }
+                uint8_t* ep_tmp[16]{};
+                for (uint32_t k = 0u; k < ep; ++k) {
+                    ep_tmp[k] = tmp_buf + static_cast<size_t>(k) * len;
+                }
+                impl->apply_gf32_matrix_tile(ep, ed, ep_tmp, u_ptrs, p->stack_lch_g_ep_u, len);
+                for (uint32_t k = 0u; k < ep; ++k) {
+                    const uint32_t pj = p->stack_lch_erased_par[k];
+                    impl->kt->xor_mem(ep_tmp[k], acc_buf + static_cast<size_t>(pj) * len, len);
+                    impl->kt->copy_mem(shards[K + pj] + off, ep_tmp[k], len);
+                }
+            }
+        }
+    }
+
+    static bool accum_stack_lch_group_128(const Impl* impl,
+                                          const uint8_t* em,
+                                          uint8_t* const* shards,
+                                          uint32_t blk,
+                                          uint32_t g_cnt,
+                                          const uint32_t* blk_last_pres,
+                                          const bool* blk_clean_arr,
+                                          bool use_pure_gf8_256,
+                                          bool use_gfni_ds,
+                                          uint32_t st_begin,
+                                          uint32_t grp_bits,
+                                          uint32_t cur_hi,
+                                          uint8_t* hi_buf,
+                                          uint8_t* leaf_buf,
+                                          size_t cur_off,
+                                          size_t slen) noexcept {
+        const uint32_t T = impl->T;
+        const uint32_t t_dim = impl->t_dim;
+        const uint32_t bulk_k = impl->bulk_k;
+        const uint32_t lo_mask = (uint32_t{1} << grp_bits) - 1u;
+        const r2b32::R2B32LocatorOps* ds_ops = impl->active_ds_ops();
+        bool hi_init = false;
+        for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+            const uint32_t lp = blk_last_pres[gi];
+            if (lp == 0u) continue;
+            const uint32_t b_idx = blk + gi;
+            const uint32_t pos = (b_idx - 1u) * T;
+            const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+            const uint32_t blk_shift = b_idx * T;
+            const uint32_t lo = blk_shift & lo_mask;
+            if (use_pure_gf8_256) {
+                impl->apply_gf8_block_from_ptrs(
+                    hi_buf, leaf_buf, hi_init, t_dim, lo,
+                    reinterpret_cast<const uint8_t* const*>(shards + pos),
+                    blk_clean_arr[gi] ? nullptr : (em + pos),
+                    take, cur_off, slen);
+                hi_init = true;
+            } else if (use_gfni_ds && blk_clean_arr[gi]) {
+                const uint32_t st0_shift = (st_begin == 0u) ? lo : blk_shift;
+                const r2b32::LinTw32 tw0 = impl->make_lin_tw32_fast(impl->twiddle_raw(0u, st0_shift));
+                uint8_t* st0_dst = hi_init ? leaf_buf : hi_buf;
+                ds_ops->tower32_st0_inv_from_ptrs(
+                    st0_dst, T, slen,
+                    reinterpret_cast<const uint8_t* const*>(shards + pos),
+                    cur_off, tw0, impl->tw32_diff_lin[0]);
+                if (!hi_init) {
+                    impl->apply_gf8_stages(hi_buf, 1u, t_dim, lo, slen);
+                    hi_init = true;
+                } else {
+                    impl->apply_gf8_stages_xor_acc(hi_buf, leaf_buf, 1u, t_dim, lo, slen);
+                }
+            } else {
+                uint8_t* dst_blk = hi_init ? leaf_buf : hi_buf;
+                for (uint32_t i = 0u; i < lp; ++i) {
+                    uint8_t* dst = dst_blk + static_cast<size_t>(i) * slen;
+                    if (em[pos + i] != 0u) std::memset(dst, 0, slen);
+                    else impl->kt->copy_mem(dst, shards[pos + i] + cur_off, slen);
+                }
+                if (lp < T) {
+                    std::memset(dst_blk + static_cast<size_t>(lp) * slen, 0,
+                                static_cast<size_t>(T - lp) * slen);
+                }
+                if (st_begin == 0u) {
+                    if (!hi_init) {
+                        impl->apply_gf8_stages(hi_buf, 0u, t_dim, lo, slen);
+                        hi_init = true;
+                    } else {
+                        impl->apply_gf8_stages_xor_acc(hi_buf, leaf_buf, 0u, t_dim, lo, slen);
+                    }
+                } else {
+                    impl->apply_inv_stage_exact(dst_blk, 0u, T, blk_shift, slen);
+                    if (!hi_init) {
+                        impl->apply_gf8_stages(hi_buf, 1u, t_dim, lo, slen);
+                        hi_init = true;
+                    } else {
+                        impl->apply_gf8_stages_xor_acc(hi_buf, leaf_buf, 1u, t_dim, lo, slen);
+                    }
+                }
+            }
+        }
+        if (hi_init) {
+            impl->apply_deferred_shear(hi_buf, st_begin, t_dim, cur_hi << grp_bits, slen);
+        }
+        return hi_init;
+    }
+
+    // Opportunistic workspace-backed 1-STLB-pass mode (0 B required workspace; engages only when
+    // caller already supplies >= 2 * T * 512 B reusable workspace). Uses `b_leaf = 512 B` sub-slab
+    // blocking (`8 KiB` stack `grp_t` + zero-4KiB-aliased `hi_sub`/`acc_sub` sub-slabs in `ws_slice`)
+    // with `gi`-outer contiguous `4096 B` streaming per shard and 1 contiguous `xor_mem` per sub-slab!
+    static CHEETAH_NOINLINE void run_stack_lch_ws_1pass(const Impl* impl,
+                                                        const PreparedPayload* p,
+                                                        const uint8_t* em,
+                                                        DecodeMode mode,
+                                                        uint8_t* const* shards,
+                                                        size_t off_b,
+                                                        size_t slice_len,
+                                                        uint8_t* ws_slice,
+                                                        size_t ws_slice_bytes) noexcept {
+        const uint32_t T = impl->T;
+        const uint32_t t_dim = impl->t_dim;
+        const uint32_t bulk_k = impl->bulk_k;
+        const uint32_t num_blocks = static_cast<uint32_t>(p->stack_lch_blk_dirty.size());
+        const uint8_t* dirty = p->stack_lch_blk_dirty.data();
+        const r2b32::R2B32LocatorOps* ds_ops = impl->active_ds_ops();
+        const bool use_pure_gf8_256 =
+            (impl->kt->loc_ops == nullptr && impl->pure_gf8_st0_lo256 &&
+             impl->kt->sub_r4_inv_from_ptrs != nullptr);
+        const bool use_gfni_ds =
+            (!use_pure_gf8_256 && ds_ops != nullptr &&
+             ((t_dim == 2u && impl->pure_gf8_st0_lo256) ||
+              (t_dim >= 3u && t_dim <= 5u && impl->pure_gf8_st1_lo512)));
+        const uint32_t st_begin = (use_gfni_ds && t_dim >= 3u) ? 1u : 0u;
+        const uint32_t grp_bits = (st_begin == 1u) ? 9u : 8u;
+        const uint32_t lo_mask = (uint32_t{1} << grp_bits) - 1u;
+        const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - t_dim);
+
+        const size_t half_ws = (ws_slice_bytes >> 1u) & ~size_t{63u};
+        const size_t max_chunk = std::min<size_t>(
+            slice_len, std::min<size_t>(size_t{4096u}, (half_ws / static_cast<size_t>(T)) & ~size_t{127u}));
+        const size_t chunk_step = (max_chunk >= size_t{128u}) ? max_chunk : size_t{128u};
+        const size_t slab_stride = (static_cast<size_t>(T) * chunk_step + size_t{63u}) & ~size_t{63u};
+        uint8_t* const acc_base = ws_slice;
+        uint8_t* const hi_base = ws_slice + slab_stride;
+
+        alignas(64) uint8_t grp_t[8192];
+        const size_t b_leaf = std::min<size_t>(
+            chunk_step, (size_t{8192u} / static_cast<size_t>(T)) & ~size_t{127u});
+
+        for (size_t s_off = 0u; s_off < slice_len; s_off += chunk_step) {
+            const size_t clen = std::min<size_t>(chunk_step, slice_len - s_off);
+            const size_t c_off = off_b + s_off;
+            bool acc_init = false;
+            uint32_t blk = 1u;
+            while (blk < num_blocks) {
+                const uint32_t pos0 = (blk - 1u) * T;
+                if (pos0 >= bulk_k) break;
+                const uint32_t cur_hi = (blk * T) >> grp_bits;
+                uint32_t blk_end = blk + 1u;
+                while (blk_end < num_blocks && (blk_end - blk) < blks_per_grp) {
+                    const uint32_t pb = (blk_end - 1u) * T;
+                    if (pb >= bulk_k) break;
+                    if (((blk_end * T) >> grp_bits) != cur_hi) break;
+                    ++blk_end;
+                }
+                const uint32_t g_cnt = blk_end - blk;
+                uint32_t blk_last_pres[64];
+                bool blk_clean_arr[64];
+                bool grp_active = false;
+                for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                    const uint32_t b_idx = blk + gi;
+                    const uint32_t pos = (b_idx - 1u) * T;
+                    const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                    const bool clean = (take == T && dirty[b_idx] == 0u);
+                    uint32_t lp = take;
+                    if (!clean) {
+                        lp = 0u;
+                        for (uint32_t i = take; i > 0u; --i) {
+                            if (em[pos + i - 1u] == 0u) { lp = i; break; }
+                        }
+                    }
+                    blk_last_pres[gi] = lp;
+                    blk_clean_arr[gi] = clean;
+                    if (lp > 0u) grp_active = true;
+                }
+                if (grp_active) {
+                    bool hi_init = false;
+                    for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                        const uint32_t lp = blk_last_pres[gi];
+                        if (lp == 0u) continue;
+                        const uint32_t b_idx = blk + gi;
+                        const uint32_t pos = (b_idx - 1u) * T;
+                        const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                        const uint32_t blk_shift = b_idx * T;
+                        const uint32_t lo = blk_shift & lo_mask;
+                        for (size_t bsub = 0u; bsub < clen; bsub += b_leaf) {
+                            const size_t slen = std::min<size_t>(b_leaf, clen - bsub);
+                            uint8_t* hi_sub = hi_base + static_cast<size_t>(T) * bsub;
+                            if (use_pure_gf8_256) {
+                                impl->apply_gf8_block_from_ptrs(
+                                    hi_sub, grp_t, hi_init, t_dim, lo,
+                                    reinterpret_cast<const uint8_t* const*>(shards + pos),
+                                    blk_clean_arr[gi] ? nullptr : (em + pos),
+                                    take, c_off + bsub, slen);
+                            } else if (use_gfni_ds && blk_clean_arr[gi]) {
+                                const uint32_t st0_shift = (st_begin == 0u) ? lo : blk_shift;
+                                const r2b32::LinTw32 tw0 =
+                                    impl->make_lin_tw32_fast(impl->twiddle_raw(0u, st0_shift));
+                                uint8_t* st0_dst = hi_init ? grp_t : hi_sub;
+                                ds_ops->tower32_st0_inv_from_ptrs(
+                                    st0_dst, T, slen,
+                                    reinterpret_cast<const uint8_t* const*>(shards + pos),
+                                    c_off + bsub, tw0, impl->tw32_diff_lin[0]);
+                                if (!hi_init) impl->apply_gf8_stages(hi_sub, 1u, t_dim, lo, slen);
+                                else impl->apply_gf8_stages_xor_acc(hi_sub, grp_t, 1u, t_dim, lo, slen);
+                            } else {
+                                uint8_t* dst_blk = hi_init ? grp_t : hi_sub;
+                                for (uint32_t i = 0u; i < lp; ++i) {
+                                    uint8_t* dst = dst_blk + static_cast<size_t>(i) * slen;
+                                    if (em[pos + i] != 0u) std::memset(dst, 0, slen);
+                                    else impl->kt->copy_mem(dst, shards[pos + i] + c_off + bsub, slen);
+                                }
+                                if (lp < T) {
+                                    std::memset(dst_blk + static_cast<size_t>(lp) * slen, 0,
+                                                static_cast<size_t>(T - lp) * slen);
+                                }
+                                if (st_begin == 0u) {
+                                    if (!hi_init) impl->apply_gf8_stages(hi_sub, 0u, t_dim, lo, slen);
+                                    else impl->apply_gf8_stages_xor_acc(hi_sub, grp_t, 0u, t_dim, lo, slen);
+                                } else {
+                                    impl->apply_inv_stage_exact(dst_blk, 0u, T, blk_shift, slen);
+                                    if (!hi_init) impl->apply_gf8_stages(hi_sub, 1u, t_dim, lo, slen);
+                                    else impl->apply_gf8_stages_xor_acc(hi_sub, grp_t, 1u, t_dim, lo, slen);
+                                }
+                            }
+                        }
+                        hi_init = true;
+                    }
+                    if (hi_init) {
+                        for (size_t bsub = 0u; bsub < clen; bsub += b_leaf) {
+                            const size_t slen = std::min<size_t>(b_leaf, clen - bsub);
+                            const size_t t_slen = static_cast<size_t>(T) * slen;
+                            uint8_t* hi_sub = hi_base + static_cast<size_t>(T) * bsub;
+                            uint8_t* acc_sub = acc_base + static_cast<size_t>(T) * bsub;
+                            impl->apply_deferred_shear(hi_sub, st_begin, t_dim,
+                                                       cur_hi << grp_bits, slen);
+                            if (!acc_init) impl->kt->copy_mem(acc_sub, hi_sub, t_slen);
+                            else impl->kt->xor_mem(acc_sub, hi_sub, t_slen);
+                        }
+                        acc_init = true;
+                    }
+                }
+                blk = blk_end;
+            }
+            for (size_t bsub = 0u; bsub < clen; bsub += b_leaf) {
+                const size_t slen = std::min<size_t>(b_leaf, clen - bsub);
+                const size_t t_slen = static_cast<size_t>(T) * slen;
+                uint8_t* acc_sub = acc_base + static_cast<size_t>(T) * bsub;
+                if (!acc_init) std::memset(acc_sub, 0, t_slen);
+                finish_stack_lch_strip(impl, p, em, mode, shards, acc_sub, grp_t,
+                                       c_off + bsub, slen, slen);
+            }
+        }
+    }
+
+    // Strict 0 B-workspace 1-STLB-pass mode when out_cnt == T and outputs are pairwise disjoint
+    // (20 KiB L1D stack: 16 KiB blk_t + 4 KiB grp_t with gi-outer contiguous 1024 B shard streaming!).
+    static CHEETAH_NOINLINE void run_stack_lch_1pass(const Impl* impl,
+                                                     const PreparedPayload* p,
+                                                     const uint8_t* em,
+                                                     DecodeMode mode,
+                                                     uint8_t* const* shards,
+                                                     size_t off_b,
+                                                     size_t slice_len) noexcept {
+        const uint32_t T = impl->T;
+        const uint32_t bulk_k = impl->bulk_k;
+        const uint32_t num_blocks = static_cast<uint32_t>(p->stack_lch_blk_dirty.size());
+        const uint8_t* dirty = p->stack_lch_blk_dirty.data();
+        const bool use_pure_gf8_256 =
+            (impl->kt->loc_ops == nullptr && impl->pure_gf8_st0_lo256 &&
+             impl->kt->sub_r4_inv_from_ptrs != nullptr);
+        const bool use_gfni_ds =
+            (!use_pure_gf8_256 && impl->active_ds_ops() != nullptr &&
+             ((impl->t_dim == 2u && impl->pure_gf8_st0_lo256) ||
+              (impl->t_dim >= 3u && impl->t_dim <= 5u && impl->pure_gf8_st1_lo512)));
+        const uint32_t st_begin = (use_gfni_ds && impl->t_dim >= 3u) ? 1u : 0u;
+        const uint32_t grp_bits = (st_begin == 1u) ? 9u : 8u;
+        const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - impl->t_dim);
+
+        alignas(64) uint8_t blk_t[16384];
+        alignas(64) uint8_t grp_t[4096];
+        const size_t b_hi = std::min<size_t>(slice_len, (size_t{16384u} / T) & ~size_t{127u});
+        const size_t b_leaf = std::min<size_t>(b_hi, (size_t{4096u} / T) & ~size_t{127u});
+        uint8_t* out_dsts[32]{};
+        for (uint32_t r = 0u; r < T; ++r) out_dsts[r] = shards[p->out_slots[r]];
+
+        for (size_t chunk = 0u; chunk < slice_len; chunk += size_t{4096u}) {
+            const size_t clen = std::min<size_t>(size_t{4096u}, slice_len - chunk);
+            const size_t c_off = off_b + chunk;
+            bool acc_init = false;
+            uint32_t blk = 1u;
+            while (blk < num_blocks) {
+                const uint32_t pos0 = (blk - 1u) * T;
+                if (pos0 >= bulk_k) break;
+                const uint32_t cur_hi = (blk * T) >> grp_bits;
+                uint32_t blk_end = blk + 1u;
+                while (blk_end < num_blocks && (blk_end - blk) < blks_per_grp) {
+                    const uint32_t pb = (blk_end - 1u) * T;
+                    if (pb >= bulk_k) break;
+                    if (((blk_end * T) >> grp_bits) != cur_hi) break;
+                    ++blk_end;
+                }
+                const uint32_t g_cnt = blk_end - blk;
+                uint32_t blk_last_pres[64];
+                bool blk_clean_arr[64];
+                bool grp_active = false;
+                for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                    const uint32_t b_idx = blk + gi;
+                    const uint32_t pos = (b_idx - 1u) * T;
+                    const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                    const bool clean = (take == T && dirty[b_idx] == 0u);
+                    uint32_t lp = take;
+                    if (!clean) {
+                        lp = 0u;
+                        for (uint32_t i = take; i > 0u; --i) {
+                            if (em[pos + i - 1u] == 0u) { lp = i; break; }
+                        }
+                    }
+                    blk_last_pres[gi] = lp;
+                    blk_clean_arr[gi] = clean;
+                    if (lp > 0u) grp_active = true;
+                }
+                if (grp_active) {
+                    for (size_t sub = 0u; sub < clen; sub += b_hi) {
+                        const size_t slen = std::min<size_t>(b_hi, clen - sub);
+                        const size_t cur_off = c_off + sub;
+                        bool hi_init = false;
+                        for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                            const uint32_t lp = blk_last_pres[gi];
+                            if (lp == 0u) continue;
+                            const uint32_t b_idx = blk + gi;
+                            const uint32_t pos = (b_idx - 1u) * T;
+                            const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                            const uint32_t blk_shift = b_idx * T;
+                            const uint32_t lo = blk_shift & ((uint32_t{1} << grp_bits) - 1u);
+                            const r2b32::R2B32LocatorOps* ds_ops = impl->active_ds_ops();
+                            for (size_t bsub = 0u; bsub < slen; bsub += b_leaf) {
+                                const size_t lslen = std::min<size_t>(b_leaf, slen - bsub);
+                                uint8_t* hi_sub = blk_t + static_cast<size_t>(T) * bsub;
+                                if (use_pure_gf8_256) {
+                                    impl->apply_gf8_block_from_ptrs(
+                                        hi_sub, grp_t, hi_init, impl->t_dim, lo,
+                                        reinterpret_cast<const uint8_t* const*>(shards + pos),
+                                        blk_clean_arr[gi] ? nullptr : (em + pos),
+                                        take, cur_off + bsub, lslen);
+                                } else if (use_gfni_ds && blk_clean_arr[gi]) {
+                                    const uint32_t st0_shift = (st_begin == 0u) ? lo : blk_shift;
+                                    const r2b32::LinTw32 tw0 =
+                                        impl->make_lin_tw32_fast(impl->twiddle_raw(0u, st0_shift));
+                                    uint8_t* st0_dst = hi_init ? grp_t : hi_sub;
+                                    ds_ops->tower32_st0_inv_from_ptrs(
+                                        st0_dst, T, lslen,
+                                        reinterpret_cast<const uint8_t* const*>(shards + pos),
+                                        cur_off + bsub, tw0, impl->tw32_diff_lin[0]);
+                                    if (!hi_init) impl->apply_gf8_stages(hi_sub, 1u, impl->t_dim, lo, lslen);
+                                    else impl->apply_gf8_stages_xor_acc(hi_sub, grp_t, 1u, impl->t_dim, lo, lslen);
+                                } else {
+                                    uint8_t* dst_blk = hi_init ? grp_t : hi_sub;
+                                    for (uint32_t i = 0u; i < lp; ++i) {
+                                        uint8_t* dst = dst_blk + static_cast<size_t>(i) * lslen;
+                                        if (em[pos + i] != 0u) std::memset(dst, 0, lslen);
+                                        else impl->kt->copy_mem(dst, shards[pos + i] + cur_off + bsub, lslen);
+                                    }
+                                    if (lp < T) {
+                                        std::memset(dst_blk + static_cast<size_t>(lp) * lslen, 0,
+                                                    static_cast<size_t>(T - lp) * lslen);
+                                    }
+                                    if (st_begin == 0u) {
+                                        if (!hi_init) impl->apply_gf8_stages(hi_sub, 0u, impl->t_dim, lo, lslen);
+                                        else impl->apply_gf8_stages_xor_acc(hi_sub, grp_t, 0u, impl->t_dim, lo, lslen);
+                                    } else {
+                                        impl->apply_inv_stage_exact(dst_blk, 0u, T, blk_shift, lslen);
+                                        if (!hi_init) impl->apply_gf8_stages(hi_sub, 1u, impl->t_dim, lo, lslen);
+                                        else impl->apply_gf8_stages_xor_acc(hi_sub, grp_t, 1u, impl->t_dim, lo, lslen);
+                                    }
+                                }
+                            }
+                            hi_init = true;
+                        }
+                        if (hi_init) {
+                            for (size_t bsub = 0u; bsub < slen; bsub += b_leaf) {
+                                const size_t lslen = std::min<size_t>(b_leaf, slen - bsub);
+                                uint8_t* hi_sub = blk_t + static_cast<size_t>(T) * bsub;
+                                impl->apply_deferred_shear(hi_sub, st_begin, impl->t_dim,
+                                                           cur_hi << grp_bits, lslen);
+                                for (uint32_t r = 0u; r < T; ++r) {
+                                    uint8_t* dst_r = out_dsts[r] + cur_off + bsub;
+                                    const uint8_t* src_r = hi_sub + static_cast<size_t>(r) * lslen;
+                                    if (!acc_init) impl->kt->copy_mem(dst_r, src_r, lslen);
+                                    else impl->kt->xor_mem(dst_r, src_r, lslen);
+                                }
+                            }
+                        }
+                    }
+                    acc_init = true;
+                }
+                blk = blk_end;
+            }
+            for (size_t sub = 0u; sub < clen; sub += b_leaf) {
+                const size_t slen = std::min<size_t>(b_leaf, clen - sub);
+                const size_t cur_off = c_off + sub;
+                if (!acc_init) {
+                    std::memset(blk_t, 0, static_cast<size_t>(T) * slen);
+                } else {
+                    for (uint32_t r = 0u; r < T; ++r) {
+                        impl->kt->copy_mem(blk_t + static_cast<size_t>(r) * slen,
+                                           out_dsts[r] + cur_off, slen);
+                    }
+                }
+                finish_stack_lch_strip(impl, p, em, mode, shards, blk_t, grp_t, cur_off, slen, slen);
+            }
+        }
+    }
+
+    // General 12 KiB L1D-resident strip-mined mode (works for any e = 2..16, out_cnt <= T).
+    static CHEETAH_NOINLINE void run_stack_lch_strip(const Impl* impl,
+                                                     const PreparedPayload* p,
+                                                     const uint8_t* em,
+                                                     DecodeMode mode,
+                                                     uint8_t* const* shards,
+                                                     size_t off_b,
+                                                     size_t slice_len) noexcept {
+        const uint32_t T = impl->T;
+        const uint32_t bulk_k = impl->bulk_k;
+        const uint32_t num_blocks = static_cast<uint32_t>(p->stack_lch_blk_dirty.size());
+        const uint8_t* dirty = p->stack_lch_blk_dirty.data();
+        const bool use_pure_gf8_256 =
+            (impl->kt->loc_ops == nullptr && impl->pure_gf8_st0_lo256 &&
+             impl->kt->sub_r4_inv_from_ptrs != nullptr);
+        const bool use_gfni_ds =
+            (!use_pure_gf8_256 && impl->active_ds_ops() != nullptr &&
+             ((impl->t_dim == 2u && impl->pure_gf8_st0_lo256) ||
+              (impl->t_dim >= 3u && impl->t_dim <= 5u && impl->pure_gf8_st1_lo512)));
+        const uint32_t st_begin = (use_gfni_ds && impl->t_dim >= 3u) ? 1u : 0u;
+        const uint32_t grp_bits = (st_begin == 1u) ? 9u : 8u;
+        const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - impl->t_dim);
+
+        alignas(64) uint8_t acc_syn[4096];
+        alignas(64) uint8_t blk_t[4096];
+        alignas(64) uint8_t grp_t[4096];
+        const size_t b_strip = std::min<size_t>(slice_len, (size_t{4096u} / T) & ~size_t{127u});
+
+        for (size_t s_off = 0u; s_off < slice_len; s_off += b_strip) {
+            const size_t slen = std::min<size_t>(b_strip, slice_len - s_off);
+            const size_t t_slen = static_cast<size_t>(T) * slen;
+            const size_t cur_off = off_b + s_off;
+            bool acc_init = false;
+            uint32_t blk = 1u;
+            while (blk < num_blocks) {
+                const uint32_t pos0 = (blk - 1u) * T;
+                if (pos0 >= bulk_k) break;
+                const uint32_t cur_hi = (blk * T) >> grp_bits;
+                uint32_t blk_end = blk + 1u;
+                while (blk_end < num_blocks && (blk_end - blk) < blks_per_grp) {
+                    const uint32_t pb = (blk_end - 1u) * T;
+                    if (pb >= bulk_k) break;
+                    if (((blk_end * T) >> grp_bits) != cur_hi) break;
+                    ++blk_end;
+                }
+                const uint32_t g_cnt = blk_end - blk;
+                uint32_t blk_last_pres[64];
+                bool blk_clean_arr[64];
+                bool grp_active = false;
+                for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                    const uint32_t b_idx = blk + gi;
+                    const uint32_t pos = (b_idx - 1u) * T;
+                    const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                    const bool clean = (take == T && dirty[b_idx] == 0u);
+                    uint32_t lp = take;
+                    if (!clean) {
+                        lp = 0u;
+                        for (uint32_t i = take; i > 0u; --i) {
+                            if (em[pos + i - 1u] == 0u) { lp = i; break; }
+                        }
+                    }
+                    blk_last_pres[gi] = lp;
+                    blk_clean_arr[gi] = clean;
+                    if (lp > 0u) grp_active = true;
+                }
+                if (grp_active &&
+                    accum_stack_lch_group_128(impl, em, shards, blk, g_cnt, blk_last_pres,
+                                              blk_clean_arr, use_pure_gf8_256, use_gfni_ds,
+                                              st_begin, grp_bits, cur_hi, blk_t, grp_t,
+                                              cur_off, slen)) {
+                    if (!acc_init) {
+                        impl->kt->copy_mem(acc_syn, blk_t, t_slen);
+                        acc_init = true;
+                    } else {
+                        impl->kt->xor_mem(acc_syn, blk_t, t_slen);
+                    }
+                }
+                blk = blk_end;
+            }
+            if (!acc_init) std::memset(acc_syn, 0, t_slen);
+            finish_stack_lch_strip(impl, p, em, mode, shards, acc_syn, blk_t, cur_off, slen, slen);
+        }
+    }
+
+    // Trailing 64 B quarter-lane tail handler for StackLchDeferred (12 KiB L1D stack!).
+    static CHEETAH_NOINLINE void run_stack_lch_tail64(const Impl* impl,
+                                                      const PreparedPayload* p,
+                                                      const uint8_t* em,
+                                                      DecodeMode mode,
+                                                      uint8_t* const* shards,
+                                                      size_t tail_off) noexcept {
+        const uint32_t T = impl->T;
+        const uint32_t t_dim = impl->t_dim;
+        const uint32_t bulk_k = impl->bulk_k;
+        const uint32_t num_blocks = static_cast<uint32_t>(p->stack_lch_blk_dirty.size());
+        const uint32_t blks_per_grp = uint32_t{256u} >> t_dim;
+        const size_t slab128 = static_cast<size_t>(T) * size_t{128u};
+        const uint8_t* dirty = p->stack_lch_blk_dirty.data();
+
+        alignas(64) uint8_t acc_syn[4096];
+        alignas(64) uint8_t blk_t[4096];
+        alignas(64) uint8_t grp_t[4096];
+        bool acc_init = false;
+
+        uint32_t blk = 1u;
+        while (blk < num_blocks) {
+            const uint32_t pos0 = (blk - 1u) * T;
+            if (pos0 >= bulk_k) break;
+            const uint32_t cur_hi = (blk * T) >> 8u;
+            uint32_t blk_end = blk + 1u;
+            while (blk_end < num_blocks && (blk_end - blk) < blks_per_grp) {
+                const uint32_t pb = (blk_end - 1u) * T;
+                if (pb >= bulk_k) break;
+                if (((blk_end * T) >> 8u) != cur_hi) break;
+                ++blk_end;
+            }
+            bool hi_init = false;
+            for (uint32_t b_idx = blk; b_idx < blk_end; ++b_idx) {
+                const uint32_t pos = (b_idx - 1u) * T;
+                const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                const bool clean = (take == T && dirty[b_idx] == 0u);
+                uint32_t lp = take;
+                if (!clean) {
+                    lp = 0u;
+                    for (uint32_t i = take; i > 0u; --i) {
+                        if (em[pos + i - 1u] == 0u) { lp = i; break; }
+                    }
+                }
+                if (lp == 0u) continue;
+                const uint32_t lo = (b_idx * T) & 255u;
+                uint8_t* dst64 = hi_init ? grp_t : blk_t;
+                for (uint32_t i = 0u; i < lp; ++i) {
+                    uint8_t* dst = dst64 + static_cast<size_t>(i) * size_t{64u};
+                    if (!clean && em[pos + i] != 0u) std::memset(dst, 0, size_t{64u});
+                    else std::memcpy(dst, shards[pos + i] + tail_off, size_t{64u});
+                }
+                if (lp < T) {
+                    std::memset(dst64 + static_cast<size_t>(lp) * size_t{64u}, 0,
+                                static_cast<size_t>(T - lp) * size_t{64u});
+                }
+                if (!hi_init) {
+                    impl->apply_gf8_stages(blk_t, 0u, t_dim, lo, size_t{64u});
+                    hi_init = true;
+                } else {
+                    impl->apply_gf8_stages_xor_acc(blk_t, grp_t, 0u, t_dim, lo, size_t{64u});
+                }
+            }
+            if (hi_init) {
+                for (uint32_t r = T - 1u; r > 0u; --r) {
+                    pad_64_to_128(blk_t + static_cast<size_t>(r) * size_t{128u},
+                                  blk_t + static_cast<size_t>(r) * size_t{64u});
+                }
+                alignas(64) uint8_t row0_64[64];
+                std::memcpy(row0_64, blk_t, size_t{64u});
+                pad_64_to_128(blk_t, row0_64);
+                if (cur_hi != 0u) {
+                    impl->apply_deferred_shear(blk_t, 0u, t_dim, cur_hi << 8u, size_t{128u});
+                }
+                if (!acc_init) {
+                    impl->kt->copy_mem(acc_syn, blk_t, slab128);
+                    acc_init = true;
+                } else {
+                    impl->kt->xor_mem(acc_syn, blk_t, slab128);
+                }
+            }
+            blk = blk_end;
+        }
+        if (!acc_init) std::memset(acc_syn, 0, slab128);
+        finish_stack_lch_strip(impl, p, em, mode, shards, acc_syn, blk_t, tail_off, size_t{64u},
+                               size_t{128u});
+    }
+
     static CodecStatus execute_repair_plan_hook(const IErasureCodec* codec,
                                                 const void* ctx,
                                                 const PreparedRepairPlan& plan,
@@ -11992,6 +12814,60 @@ struct Regime2BTowerLCH32::Impl {
                                   ? workspace.capacity_bytes()
                                   : 0u;
         uint8_t* ws_base = (ws_cap > 0u) ? workspace.data() : nullptr;
+
+        if (p->mode == PreparedPayload::Mode::StackLchDeferred) {
+            const size_t full_128 = shard_bytes & ~size_t{127u};
+            const size_t tail_64 = shard_bytes & size_t{64u};
+            if (full_128 > 0u) {
+                bool out_distinct = (p->out_cnt == impl->T);
+                if (out_distinct) {
+                    for (uint32_t i = 0u; i < impl->T && out_distinct; ++i) {
+                        const uintptr_t ai = reinterpret_cast<uintptr_t>(shards[p->out_slots[i]]);
+                        for (uint32_t j = i + 1u; j < impl->T; ++j) {
+                            const uintptr_t aj = reinterpret_cast<uintptr_t>(shards[p->out_slots[j]]);
+                            const uintptr_t diff = (ai >= aj) ? (ai - aj) : (aj - ai);
+                            if (diff < shard_bytes) { out_distinct = false; break; }
+                        }
+                    }
+                }
+                const size_t b_sub_1p = (size_t{4096u} / impl->T) & ~size_t{127u};
+                const size_t total_128_pkts = full_128 >> 7u;
+                const size_t nw = (n_threads > 1u && total_128_pkts > 1u)
+                                      ? std::min<size_t>(static_cast<size_t>(n_threads), total_128_pkts)
+                                      : size_t{1u};
+                const size_t per_w_ws = (ws_base != nullptr) ? ((ws_cap / nw) & ~size_t{63u}) : size_t{0u};
+                const size_t min_ws_1p = static_cast<size_t>(2u) * static_cast<size_t>(impl->T) * size_t{512u};
+                auto exec_slice = [&](size_t off_b, size_t slice_len, uint8_t* w_ws, size_t w_ws_bytes) noexcept {
+                    if (w_ws != nullptr && w_ws_bytes >= min_ws_1p && slice_len >= size_t{512u}) {
+                        run_stack_lch_ws_1pass(impl, p, em, mode, shards, off_b, slice_len, w_ws, w_ws_bytes);
+                    } else if (out_distinct && slice_len >= b_sub_1p) {
+                        run_stack_lch_1pass(impl, p, em, mode, shards, off_b, slice_len);
+                    } else {
+                        run_stack_lch_strip(impl, p, em, mode, shards, off_b, slice_len);
+                    }
+                };
+                if (nw <= 1u) {
+                    exec_slice(0u, full_128, ws_base, ws_cap);
+                } else {
+                    pool->dispatch_subset(
+                        static_cast<uint32_t>(nw),
+                        [&](uint32_t rank, uint32_t, const ThreadContext&) noexcept {
+                            const size_t w = static_cast<size_t>(rank);
+                            const size_t pb = mul_div_size_safe(total_128_pkts, w, nw);
+                            const size_t pe = mul_div_size_safe(total_128_pkts, w + 1u, nw);
+                            if (pb >= pe) return;
+                            uint8_t* w_ws = (ws_base != nullptr && per_w_ws >= min_ws_1p)
+                                                ? (ws_base + w * per_w_ws)
+                                                : nullptr;
+                            exec_slice(pb << 7u, (pe - pb) << 7u, w_ws, per_w_ws);
+                        });
+                }
+            }
+            if (tail_64 != 0u) {
+                run_stack_lch_tail64(impl, p, em, mode, shards, full_128);
+            }
+            return CodecStatus::Ok;
+        }
 
         if (p->mode == PreparedPayload::Mode::SingleXor) {
             const uint32_t dst_slot = p->out_slots[0];
