@@ -1379,6 +1379,44 @@ inline void pk_fwht_mul_mod65535_u16(uint16_t* __restrict dst,
     }
 }
 
+inline void pk_eval_locator_logs_gf8(const uint8_t* __restrict erased_parent,
+                                     const int32_t* __restrict fwht_log_g32,
+                                     uint32_t n_par,
+                                     uint32_t n_dim,
+                                     uint8_t* __restrict out_logs) noexcept {
+    if (n_par == 0u || n_par > 256u || (n_par & (n_par - 1u)) != 0u) return;
+    int32_t f[256];
+    for (uint32_t i = 0u; i < n_par; ++i) f[i] = (erased_parent[i] != 0u) ? 1 : 0;
+    for (uint32_t len = 1u; len < n_par; len <<= 1u) {
+        const uint32_t step = len << 1u;
+        for (uint32_t i = 0u; i < n_par; i += step) {
+            for (uint32_t j = 0u; j < len; ++j) {
+                const int32_t u = f[i + j], v = f[i + j + len];
+                f[i + j] = u + v;
+                f[i + j + len] = u - v;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < n_par; ++i) f[i] *= fwht_log_g32[i];
+    for (uint32_t len = 1u; len < n_par; len <<= 1u) {
+        const uint32_t step = len << 1u;
+        for (uint32_t i = 0u; i < n_par; i += step) {
+            for (uint32_t j = 0u; j < len; ++j) {
+                const int32_t u = f[i + j], v = f[i + j + len];
+                f[i + j] = u + v;
+                f[i + j + len] = u - v;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < n_par; ++i) {
+        uint32_t x = static_cast<uint32_t>(f[i] >> n_dim);
+        x = (x & 255u) + (x >> 8u);
+        x = (x & 255u) + (x >> 8u);
+        if (x == 255u) x = 0u;
+        out_logs[i] = static_cast<uint8_t>(x);
+    }
+}
+
 template <typename Ops>
 struct PortableKernelImpl {
     // ========================================================================
@@ -1524,6 +1562,18 @@ struct PortableKernelImpl {
             return;
         }
         pk_fwht_mul_mod65535_u16(dst, ker, n);
+    }
+
+    static void eval_locator_logs_gf8(const uint8_t* __restrict erased_parent,
+                                      const int32_t* __restrict fwht_log_g32,
+                                      uint32_t n_par,
+                                      uint32_t n_dim,
+                                      uint8_t* __restrict out_logs) noexcept {
+        if constexpr (Ops::kHasSimdEvalLocatorGf8) {
+            Ops::eval_locator_logs_gf8(erased_parent, fwht_log_g32, n_par, n_dim, out_logs);
+            return;
+        }
+        pk_eval_locator_logs_gf8(erased_parent, fwht_log_g32, n_par, n_dim, out_logs);
     }
 
     // 64B ALTMAP [32B lo | 32B hi] GF(2^16) Tower ops
@@ -3231,6 +3281,7 @@ struct PortableKernelImpl {
         &fwht_mul_mod65535_u16,
         &gf8_r4_inv_from_ptrs_impl,
         &gf8_r4_fwd_to_ptrs_impl,
+        &eval_locator_logs_gf8,
     };
 
     static const PortableKernelTable& portable_table() noexcept {

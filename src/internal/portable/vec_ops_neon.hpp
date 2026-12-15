@@ -311,6 +311,7 @@ struct NeonOps {
     static constexpr const char* kName = "NEON";
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdFwht65535 = true;
+    static constexpr bool kHasSimdEvalLocatorGf8 = true;
     static constexpr bool kHasSimdGf8R8 = false;
     static constexpr bool kHasSimdTower32Fused = false;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -3147,6 +3148,108 @@ struct NeonOps {
             r = (r & 65535u) + (r >> 16u);
             if (r >= 65535u) r -= 65535u;
             dst[i] = static_cast<uint16_t>(r);
+        }
+    }
+
+    static CHEETAH_FORCE_INLINE int32x4_t neon_fwht4_i32(int32x4_t v,
+                                                         uint32x4_t mask_odd,
+                                                         uint32x4_t mask_hi2) noexcept {
+        int32x4_t sw = vrev64q_s32(v);
+        v = vbslq_s32(mask_odd, vsubq_s32(sw, v), vaddq_s32(v, sw));
+        sw = vextq_s32(v, v, 2);
+        v = vbslq_s32(mask_hi2, vsubq_s32(sw, v), vaddq_s32(v, sw));
+        return v;
+    }
+
+    CHEETAH_NOINLINE static void eval_locator_logs_gf8(const uint8_t* __restrict erased_parent,
+                                                       const int32_t* __restrict fwht_log_g32,
+                                                       uint32_t n_par,
+                                                       uint32_t n_dim,
+                                                       uint8_t* __restrict out_logs) noexcept {
+        if (n_par == 0u || n_par > 256u || (n_par & (n_par - 1u)) != 0u) return;
+        if (n_par < 4u) {
+            int32_t f[4];
+            for (uint32_t i = 0u; i < n_par; ++i) f[i] = (erased_parent[i] != 0u) ? 1 : 0;
+            for (uint32_t len = 1u; len < n_par; len <<= 1u) {
+                for (uint32_t i = 0u; i < n_par; i += (len << 1u)) {
+                    for (uint32_t j = 0u; j < len; ++j) {
+                        const int32_t u = f[i + j], v = f[i + j + len];
+                        f[i + j] = u + v;
+                        f[i + j + len] = u - v;
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < n_par; ++i) f[i] *= fwht_log_g32[i];
+            for (uint32_t len = 1u; len < n_par; len <<= 1u) {
+                for (uint32_t i = 0u; i < n_par; i += (len << 1u)) {
+                    for (uint32_t j = 0u; j < len; ++j) {
+                        const int32_t u = f[i + j], v = f[i + j + len];
+                        f[i + j] = u + v;
+                        f[i + j + len] = u - v;
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < n_par; ++i) {
+                uint32_t x = static_cast<uint32_t>(f[i] >> n_dim);
+                x = (x & 255u) + (x >> 8u);
+                x = (x & 255u) + (x >> 8u);
+                if (x == 255u) x = 0u;
+                out_logs[i] = static_cast<uint8_t>(x);
+            }
+            return;
+        }
+        alignas(16) int32_t f[256];
+        static constexpr uint32_t kMaskOdd[4] = {0u, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu};
+        static constexpr uint32_t kMaskHi2[4] = {0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        const uint32x4_t mask_odd = vld1q_u32(kMaskOdd);
+        const uint32x4_t mask_hi2 = vld1q_u32(kMaskHi2);
+        for (uint32_t i = 0u; i < n_par; i += 4u) {
+            const int32_t tmp[4] = {
+                (erased_parent[i + 0u] != 0u) ? 1 : 0,
+                (erased_parent[i + 1u] != 0u) ? 1 : 0,
+                (erased_parent[i + 2u] != 0u) ? 1 : 0,
+                (erased_parent[i + 3u] != 0u) ? 1 : 0
+            };
+            vst1q_s32(f + i, neon_fwht4_i32(vld1q_s32(tmp), mask_odd, mask_hi2));
+        }
+        for (uint32_t len = 4u; len < n_par; len <<= 1u) {
+            const uint32_t step = len << 1u;
+            for (uint32_t i = 0u; i < n_par; i += step) {
+                for (uint32_t j = 0u; j < len; j += 4u) {
+                    const int32x4_t u = vld1q_s32(f + i + j);
+                    const int32x4_t w = vld1q_s32(f + i + j + len);
+                    vst1q_s32(f + i + j, vaddq_s32(u, w));
+                    vst1q_s32(f + i + j + len, vsubq_s32(u, w));
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < n_par; i += 4u) {
+            const int32x4_t u = vld1q_s32(f + i);
+            const int32x4_t g = vld1q_s32(fwht_log_g32 + i);
+            vst1q_s32(f + i, neon_fwht4_i32(vmulq_s32(u, g), mask_odd, mask_hi2));
+        }
+        for (uint32_t len = 4u; len < n_par; len <<= 1u) {
+            const uint32_t step = len << 1u;
+            for (uint32_t i = 0u; i < n_par; i += step) {
+                for (uint32_t j = 0u; j < len; j += 4u) {
+                    const int32x4_t u = vld1q_s32(f + i + j);
+                    const int32x4_t w = vld1q_s32(f + i + j + len);
+                    vst1q_s32(f + i + j, vaddq_s32(u, w));
+                    vst1q_s32(f + i + j + len, vsubq_s32(u, w));
+                }
+            }
+        }
+        const int32x4_t neg_shift = vdupq_n_s32(-static_cast<int32_t>(n_dim));
+        const uint32x4_t v255 = vdupq_n_u32(255u);
+        for (uint32_t i = 0u; i < n_par; i += 4u) {
+            uint32x4_t v = vreinterpretq_u32_s32(vshlq_s32(vld1q_s32(f + i), neg_shift));
+            v = vaddq_u32(vandq_u32(v, v255), vshrq_n_u32(v, 8));
+            v = vaddq_u32(vandq_u32(v, v255), vshrq_n_u32(v, 8));
+            v = vbicq_u32(v, vceqq_u32(v, v255));
+            const uint16x4_t p16 = vmovn_u32(v);
+            const uint8x8_t p8 = vmovn_u16(vcombine_u16(p16, p16));
+            const uint32_t packed = vget_lane_u32(vreinterpret_u32_u8(p8), 0);
+            std::memcpy(out_logs + i, &packed, 4u);
         }
     }
 };

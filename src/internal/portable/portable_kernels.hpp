@@ -139,6 +139,14 @@ struct PortableKernelTable {
                                const uint8_t* __restrict src_base, size_t src_row_step,
                                size_t bytes,
                                uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept = nullptr;
+
+    // Optional SIMD int32_t FWHT + branchless mod-255 locator for portable GF(2^8) LCH
+    // (n_par <= 256 power of 2, n_dim = log2(n_par); nullptr => scalar fallback).
+    void (*eval_locator_logs_gf8)(const uint8_t* __restrict erased_parent,
+                                  const int32_t* __restrict fwht_log_g32,
+                                  uint32_t n_par,
+                                  uint32_t n_dim,
+                                  uint8_t* __restrict out_logs) noexcept = nullptr;
 };
 
 const PortableKernelTable& get_portable_kernels_scalar() noexcept;

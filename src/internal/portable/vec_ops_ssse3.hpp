@@ -124,6 +124,7 @@ struct Ssse3Ops {
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdGf16Matmul = true;
     static constexpr bool kHasSimdFwht65535 = true;
+    static constexpr bool kHasSimdEvalLocatorGf8 = false;
     static constexpr bool kHasSimdGf8R8 = true;
     static constexpr bool kHasSimdTower32Fused = true;
 

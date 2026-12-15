@@ -189,6 +189,22 @@ void gf256_r8_fwd_scale_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs,
                                      const uint8_t* __restrict tw7,
                                      size_t bytes,
                                      bool nt_store) noexcept;
+void gf256_r8_fwd_scale_to_ptrs_from_t16_gfni(uint8_t* const* __restrict dst_ptrs,
+                                              size_t dst_off,
+                                              const uint8_t* __restrict scales,
+                                              const uint8_t* __restrict src_lo,
+                                              const uint8_t* __restrict src_hi,
+                                              size_t src_row_step,
+                                              uint8_t tw_top,
+                                              const uint8_t* __restrict tw7,
+                                              size_t bytes,
+                                              bool nt_store,
+                                              bool unmerged_t16 = false) noexcept;
+void gf256_eval_locator_logs_gfni(const uint8_t* __restrict erased_parent,
+                                  const uint8_t* __restrict subspace_pt,
+                                  const uint8_t* __restrict log_table,
+                                  uint32_t n_par,
+                                  uint8_t* __restrict out_logs) noexcept;
 
 void formal_deriv_cantor_range_avx2(uint8_t* slab, uint32_t n, size_t stride, size_t col_begin, size_t col_end) noexcept;
 void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;
@@ -260,6 +276,77 @@ void gf256_r8_fwd_oop_gfni(uint8_t* __restrict dst_base, const uint8_t* __restri
 void gf256_r8_fwd_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs, size_t dst_off, const uint8_t* __restrict src_base, size_t src_row_step, const uint8_t* __restrict tw7, size_t bytes, bool nt_store) noexcept;
 void gf256_r8_fwd_xor_scale_inv_gfni(uint8_t* __restrict base, size_t row_step, const uint8_t* const* __restrict parity_ptrs, size_t src_off, const uint8_t* __restrict lam8, const uint8_t* __restrict tw7, size_t bytes) noexcept;
 void gf256_r8_fwd_scale_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs, size_t dst_off, const uint8_t* __restrict scales, const uint8_t* __restrict src_base, size_t src_row_step, const uint8_t* __restrict tw7, size_t bytes, bool nt_store) noexcept;
+void gf256_r8_fwd_scale_to_ptrs_from_t16_gfni(uint8_t* const* __restrict dst_ptrs, size_t dst_off, const uint8_t* __restrict scales, const uint8_t* __restrict src_lo, const uint8_t* __restrict src_hi, size_t src_row_step, uint8_t tw_top, const uint8_t* __restrict tw7, size_t bytes, bool nt_store, bool unmerged_t16 = false) noexcept;
+void gf256_eval_locator_logs_gfni(const uint8_t* __restrict erased_parent, const uint8_t* __restrict subspace_pt, const uint8_t* __restrict log_table, uint32_t n_par, uint8_t* __restrict out_logs) noexcept;
+
+alignas(64) inline constexpr uint8_t kR1ZeroVec128[128] = {};
+
+struct R1SrcLane {
+    const uint8_t* base;
+    size_t idx_mask;
+};
+
+struct R1T16Step1Half {
+    R1SrcLane lanes[8];
+    uint8_t tw7[7];
+    uint8_t w_lo;
+};
+
+struct R1T16Step4Half {
+    uint8_t* dsts[8];
+    uint8_t scales[8];
+    uint8_t tw7[7];
+    uint8_t tw_top;
+    uint8_t dst_mask;
+};
+
+struct R1T16Alg5Plan {
+    R1T16Step1Half s1[30];
+    uint32_t num_s1;
+    R1SrcLane par_lanes[16];
+    uint8_t blk0_lam[16];
+    uint8_t b0_tw7[2][7];
+    R1T16Step4Half s4[30];
+    uint32_t num_s4;
+};
+
+void gf256_t16_alg5_decode_gfni(const R1T16Alg5Plan* __restrict plan,
+                                size_t off,
+                                size_t bytes,
+                                bool nt_store) noexcept;
+
+struct R1T64Step1Blk {
+    R1SrcLane lanes[64];
+    uint8_t leaf_tw7[8u * 7u];
+    uint8_t top_tw7[7];
+    uint8_t g_any_mask;
+};
+
+struct R1T64Step4Blk {
+    uint8_t* dsts[64];
+    uint8_t scales[64];
+    uint8_t leaf_tw7[8u * 7u];
+    uint8_t top_tw7[7];
+    uint8_t leaf_active_mask;
+    uint8_t gmask[8];
+};
+
+struct R1T64Alg5Plan {
+    R1T64Step1Blk s1[3];
+    uint32_t num_s1;
+    R1SrcLane par_lanes[64];
+    uint8_t blk0_lam[64];
+    uint8_t b0_top_tw7[7];
+    uint8_t b0_leaf_tw7[8u * 7u];
+    R1T64Step4Blk s4[3];
+    uint32_t num_s4;
+};
+
+void gf256_t64_alg5_decode_gfni(const R1T64Alg5Plan* __restrict plan,
+                                uint8_t* __restrict ws_buf,
+                                size_t tile_bytes,
+                                size_t off,
+                                size_t bytes) noexcept;
 
 void formal_deriv_cantor_range_avx2(uint8_t* slab, uint32_t n, size_t stride, size_t col_begin, size_t col_end) noexcept;
 void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;

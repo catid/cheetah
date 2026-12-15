@@ -1841,6 +1841,10 @@ public:
                 }
             }
         }
+        fwht_log_g32_.fill(0);
+        for (uint32_t i = 0u; i < n_par_; ++i) {
+            fwht_log_g32_[i] = static_cast<int32_t>(fwht_log_g_[i]);
+        }
 
         if (M_ > 0u && has_spillover_) {
             const uint32_t primary_dim = (profile_ == PortableProfile::HighRate) ? M_ : K_;
@@ -2462,6 +2466,10 @@ private:
     uint8_t eval_s_bar(uint32_t j, uint8_t x) const noexcept { return gf256_mul(eval_s(j, x), b_inv_[j]); }
 
     void eval_locator_logs(const uint8_t* erased_parent, uint8_t* out_logs) const noexcept {
+        if (kt_->eval_locator_logs_gf8 != nullptr) {
+            kt_->eval_locator_logs_gf8(erased_parent, fwht_log_g32_.data(), n_par_, n_dim_, out_logs);
+            return;
+        }
         int64_t f[256];
         for (uint32_t i = 0; i < n_par_; ++i) f[i] = (erased_parent[i] != 0) ? 1 : 0;
         for (uint32_t len = 1u; len < n_par_; len <<= 1) {
@@ -3342,6 +3350,7 @@ private:
     std::array<std::array<uint8_t, 128>, 8> stage_tw_{};
     std::array<uint8_t, 256> subspace_pt_{};
     std::array<int64_t, 256> fwht_log_g_{};
+    std::array<int32_t, 256> fwht_log_g32_{};
     std::vector<uint8_t> spill_cauchy_, mini_lam_surv_, mini_inv_lam_d_, block_factor_;
 };
 

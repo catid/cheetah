@@ -36,6 +36,7 @@ struct ScalarOps {
     static constexpr bool kHasSimdDeinterleave = false;
     static constexpr bool kHasSimdGf16Matmul = false;
     static constexpr bool kHasSimdFwht65535 = false;
+    static constexpr bool kHasSimdEvalLocatorGf8 = false;
     static constexpr bool kHasSimdGf8R8 = false;
     static constexpr bool kHasSimdTower32Fused = false;
 

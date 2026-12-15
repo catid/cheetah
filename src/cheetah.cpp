@@ -1920,7 +1920,7 @@ CheetahResult validate_decode_disjoint(const CheetahPlan* plan,
         }
         return CHEETAH_SUCCESS;
     }
-    if (W > 16u) {
+    if (W > 64u) {
         return validate_decode_disjoint_large(
             K, R, buffer_bytes, original_data, recovery_data, recovered_original,
             recovered_recovery, recover_all,
@@ -1937,9 +1937,9 @@ CheetahResult validate_decode_disjoint(const CheetahPlan* plan,
                  spans_overlap(s, out_rec_arr));
     };
 
-    // Fast small-W path (W <= 16): tiny 128B stack array, single pass collect+meta check,
-    // insertion sort if unsorted, and single-pass ws+dst overlap check over survivors.
-    uintptr_t w[16];
+    // Fast small-W path (W <= 64): tiny 512B stack array, single pass collect+meta check,
+    // insertion sort if unsorted, and single-pass ws+dst bounding-box check over survivors.
+    uintptr_t w[64];
     uint32_t wi = 0u;
     bool mono_asc = true;
     for (uint32_t i = 0u; i < K; ++i) {
