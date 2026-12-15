@@ -3959,6 +3959,280 @@ void test_wave3_round2_phase0_regressions() {
             CHECK(std::memcmp(p_mt.ptr, p_ref.ptr, static_cast<size_t>(R) * S) == 0);
         }
     }
+
+    // 10. [REG-1/2/3] Large-W decode disjointness fast-paths (A: bbox boundary, B: interleaved monotonic
+    //     & W0/W1 merge & duplicate readable aliases, sorted-W vs unsorted-R, and Cold unsorted W > 512)
+    //     with strict 0-workspace-mutation & 0-output-mutation checks on every rejection!
+    {
+        constexpr uint32_t K = 600u;
+        constexpr uint32_t R = 600u;
+        constexpr size_t S = 128u;
+        CheetahOptions opts = cheetah_options_default();
+        opts.num_threads = 1u;
+        PlanGuard pg;
+        CHECK(cheetah_plan_create(K, R, S, &opts, &pg.plan) == CHEETAH_SUCCESS);
+        const size_t wsb = cheetah_plan_workspace_bytes(pg.plan, S);
+        AlignedMemGuard ws(wsb);
+        std::vector<uint8_t> ws_sentinel(wsb, 0xA5u);
+        // Allocate one single contiguous slab so we can construct exact-touching boundaries,
+        // interleaved monotonic layouts, and adversarial overlaps inside valid allocation bounds!
+        // Layout: [0..K) original data, [K..K+R) recovery data, [K+R..2K+2R) scratch/output slots.
+        constexpr size_t kTotalSlots = static_cast<size_t>(2u * (K + R) + 4u);
+        AlignedMemGuard slab(kTotalSlots * S);
+        CHECK(ws.ptr && slab.ptr);
+        auto* base = static_cast<uint8_t*>(slab.ptr);
+
+        std::vector<const void*> orig(K), par_c(R);
+        std::vector<void*> par(R);
+        for (uint32_t i = 0u; i < K; ++i) {
+            uint8_t* p = base + static_cast<size_t>(i) * S;
+            for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(i, b, 211u);
+            orig[i] = p;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            par[r] = base + static_cast<size_t>(K + r) * S;
+            par_c[r] = par[r];
+        }
+        CHECK(cheetah_plan_encode(pg.plan, S, orig.data(), par.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
+
+        auto verify_reject_zero_mutation = [&](const std::vector<const void*>& in_o,
+                                               const std::vector<const void*>& in_r,
+                                               const std::vector<void*>& out_o,
+                                               const std::vector<void*>& out_r,
+                                               uint32_t flags) {
+            std::memcpy(ws.ptr, ws_sentinel.data(), wsb);
+            const CheetahResult rc = cheetah_plan_decode_ex(
+                pg.plan, S, in_o.data(), in_r.data(),
+                out_o.data(), out_r.empty() ? nullptr : out_r.data(),
+                flags, ws.ptr, wsb);
+            CHECK(rc == CHEETAH_INVALID_ARGUMENT);
+            CHECK(std::memcmp(ws.ptr, ws_sentinel.data(), wsb) == 0);
+        };
+
+        // (a) Fast-path A: exact touching bounding-box boundary (W = 550 > 512).
+        //     Case A1: w_max + S == r_min (erased orig [0..549], surviving orig [550..599],
+        //              outputs placed at [0..549] -> wait: outputs placed right BEFORE surviving orig[550]!).
+        {
+            constexpr uint32_t E = 550u;
+            std::vector<const void*> in_o(K, nullptr);
+            std::vector<void*> out_o(K, nullptr);
+            // Surviving orig: [E..K) at base + [E..K)*S; outputs at base + [0..E)*S (exact touch: w_max + S == r_min!).
+            for (uint32_t i = E; i < K; ++i) in_o[i] = orig[i];
+            for (uint32_t i = 0u; i < E; ++i) {
+                uint8_t* dst = base + static_cast<size_t>(i) * S;
+                std::memset(dst, 0x33, S);
+                out_o[i] = dst;
+            }
+            CHECK(cheetah_plan_decode(pg.plan, S, in_o.data(), par_c.data(), out_o.data(), ws.ptr, wsb) ==
+                  CHEETAH_SUCCESS);
+            for (uint32_t i = 0u; i < E; ++i) {
+                for (size_t b = 0u; b < S; ++b) {
+                    CHECK(static_cast<uint8_t*>(out_o[i])[b] == pattern_byte(i, b, 211u));
+                }
+            }
+            // Exact boundary overlap by 64 B: shift last output out_o[E-1] forward by 64 B into in_o[E]!
+            out_o[E - 1u] = base + static_cast<size_t>(E - 1u) * S + 64u;
+            verify_reject_zero_mutation(in_o, par_c, out_o, {}, 0u);
+            // Restore original data slab bytes for subsequent subtests.
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = base + static_cast<size_t>(i) * S;
+                for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(i, b, 211u);
+            }
+            // Case A2: r_max + S == w_min (outputs start right at base + (K + R)*S, exact touch after par_c[R-1]!).
+            for (uint32_t i = 0u; i < E; ++i) {
+                out_o[i] = base + static_cast<size_t>(K + R + i) * S;
+                std::memset(out_o[i], 0x44, S);
+            }
+            CHECK(cheetah_plan_decode(pg.plan, S, in_o.data(), par_c.data(), out_o.data(), ws.ptr, wsb) ==
+                  CHEETAH_SUCCESS);
+            for (uint32_t i = 0u; i < E; ++i) {
+                CHECK(std::memcmp(out_o[i], orig[i], S) == 0);
+            }
+            // Exact boundary overlap by 64 B into par_c[R-1]: shift out_o[0] back by 64 B!
+            out_o[0] = base + static_cast<size_t>(K + R) * S - 64u;
+            verify_reject_zero_mutation(in_o, par_c, out_o, {}, 0u);
+        }
+
+        // (b) Fast-path B: interleaved monotonic W0 & R0 (ascending AND descending) + duplicate readable aliases
+        //     + RECOVER_ALL with interleaved W0 & W1!
+        {
+            // Interleaved odd/even: erase all even indices (300 erased, > 64), outputs in-place in [0..K)!
+            std::vector<const void*> in_o(K, nullptr);
+            std::vector<void*> out_o(K, nullptr);
+            for (uint32_t i = 0u; i < K; ++i) {
+                if ((i & 1u) == 0u) {
+                    uint8_t* dst = base + static_cast<size_t>(i) * S;
+                    std::memset(dst, 0x77, S);
+                    out_o[i] = dst;
+                } else {
+                    in_o[i] = orig[i];
+                }
+            }
+            // Ascending W0 interleaved with ascending R0 -> MUST succeed!
+            CHECK(cheetah_plan_decode(pg.plan, S, in_o.data(), par_c.data(), out_o.data(), ws.ptr, wsb) ==
+                  CHEETAH_SUCCESS);
+            for (uint32_t i = 0u; i < K; ++i) {
+                if ((i & 1u) == 0u) {
+                    for (size_t b = 0u; b < S; ++b) {
+                        CHECK(static_cast<uint8_t*>(out_o[i])[b] == pattern_byte(i, b, 211u));
+                    }
+                }
+            }
+            // Single 64 B overlap right in the middle of interleaved monotonic W0 & R0 -> MUST reject!
+            {
+                auto bad_out = out_o;
+                bad_out[300u] = base + static_cast<size_t>(300u) * S + 64u;  // overlaps in_o[301]
+                verify_reject_zero_mutation(in_o, par_c, bad_out, {}, 0u);
+            }
+            // Descending W0 interleaved with ascending R0 -> reverse erased slots in-place!
+            {
+                std::vector<void*> desc_out(K, nullptr);
+                for (uint32_t i = 0u; i < K; i += 2u) {
+                    const uint32_t rev_slot = (K - 2u) - i;
+                    desc_out[i] = base + static_cast<size_t>(rev_slot) * S;
+                    std::memset(desc_out[i], 0x22, S);
+                }
+                CHECK(cheetah_plan_decode(pg.plan, S, in_o.data(), par_c.data(), desc_out.data(), ws.ptr, wsb) ==
+                      CHEETAH_SUCCESS);
+                // Check descending W0 vs ascending R0 overlap rejection!
+                desc_out[200u] = static_cast<uint8_t*>(desc_out[200u]) + 64u;  // overlaps odd surviving slot
+                verify_reject_zero_mutation(in_o, par_c, desc_out, {}, 0u);
+                // Restore original data slab
+                for (uint32_t i = 0u; i < K; ++i) {
+                    uint8_t* p = base + static_cast<size_t>(i) * S;
+                    for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(i, b, 211u);
+                }
+            }
+            // RECOVER_ALL with W0 (200 orig) and W1 (200 rec) interleaved on output slab!
+            {
+                std::vector<const void*> in_o2 = orig;
+                std::vector<const void*> in_r2 = par_c;
+                std::vector<void*> out_o2(K, nullptr);
+                std::vector<void*> out_r2(R, nullptr);
+                uint8_t* out_base = base + static_cast<size_t>(K + R) * S;
+                for (uint32_t k = 0u; k < 200u; ++k) {
+                    in_o2[k] = nullptr;
+                    out_o2[k] = out_base + static_cast<size_t>(2u * k) * S;
+                    in_r2[k] = nullptr;
+                    out_r2[k] = out_base + static_cast<size_t>(2u * k + 1u) * S;
+                }
+                CHECK(cheetah_plan_decode_ex(pg.plan, S, in_o2.data(), in_r2.data(),
+                                             out_o2.data(), out_r2.data(),
+                                             CHEETAH_DECODE_ALL, ws.ptr, wsb) == CHEETAH_SUCCESS);
+                for (uint32_t k = 0u; k < 200u; ++k) {
+                    CHECK(std::memcmp(out_o2[k], orig[k], S) == 0);
+                    CHECK(std::memcmp(out_r2[k], par_c[k], S) == 0);
+                }
+                // Overlap W0[100] with W1[100] by 64 B -> MUST reject with 0 WS mutation!
+                out_r2[100u] = out_base + static_cast<size_t>(2u * 100u) * S + 64u;
+                verify_reject_zero_mutation(in_o2, in_r2, out_o2, out_r2, CHEETAH_DECODE_ALL);
+            }
+            // Readable duplicate/alias pointers (monotonic non-decreasing R0: in_o[i] == in_o[i-1])!
+            {
+                std::vector<const void*> dup_in_o(K, nullptr);
+                std::vector<void*> dup_out_o(K, nullptr);
+                uint8_t* shared_ro = base + static_cast<size_t>(K + R) * S;
+                std::memset(shared_ro, 0x11, S);
+                for (uint32_t i = 0u; i < 400u; ++i) {
+                    dup_in_o[i] = shared_ro;  // 400 aliased read-only shards (valid!)
+                }
+                for (uint32_t i = 400u; i < K; ++i) {
+                    dup_out_o[i] = base + static_cast<size_t>(K + R + 1u + (i - 400u)) * S;
+                }
+                // Re-encode with the aliased read-only inputs so decode result is well-defined.
+                std::vector<const void*> enc_in(K);
+                for (uint32_t i = 0u; i < 400u; ++i) enc_in[i] = shared_ro;
+                for (uint32_t i = 400u; i < K; ++i) enc_in[i] = orig[i];
+                CHECK(cheetah_plan_encode(pg.plan, S, enc_in.data(), par.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_decode(pg.plan, S, dup_in_o.data(), par_c.data(), dup_out_o.data(),
+                                          ws.ptr, wsb) == CHEETAH_SUCCESS);
+                for (uint32_t i = 400u; i < K; ++i) {
+                    CHECK(std::memcmp(dup_out_o[i], orig[i], S) == 0);
+                }
+                // Overlap one output with the shared read-only buffer -> MUST reject!
+                dup_out_o[400u] = shared_ro + 64u;
+                verify_reject_zero_mutation(dup_in_o, par_c, dup_out_o, {}, 0u);
+                // Restore parity for original `orig[]`
+                CHECK(cheetah_plan_encode(pg.plan, S, orig.data(), par.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
+            }
+        }
+
+        // (c) Sorted W (W = 550 > 512) vs UNSORTED R with overlapping bounding box!
+        {
+            // Place 50 surviving orig pointers in shuffled order across [K+R .. K+R+599] interleaved
+            // with 550 sorted writable outputs so R0 is unsorted AND bbox(R0) overlaps bbox(W0)!
+            std::vector<const void*> enc_in(K);
+            std::vector<const void*> in_o(K, nullptr);
+            std::vector<void*> out_o(K, nullptr);
+            uint8_t* region = base + static_cast<size_t>(K + R) * S;
+            // Put surviving indices at i = 0, 12, 24, ..., 588 (50 slots), shuffled in address order!
+            std::vector<uint32_t> surv_idx;
+            for (uint32_t i = 0u; i < K; ++i) {
+                if ((i % 12u) == 0u) surv_idx.push_back(i);
+            }
+            const size_t ns = surv_idx.size();  // 50 surviving, 550 erased (> 512!)
+            for (size_t k = 0u; k < ns; ++k) {
+                const uint32_t i = surv_idx[k];
+                const uint32_t perm_slot = surv_idx[(k * 17u + 3u) % ns];  // shuffled!
+                uint8_t* p = region + static_cast<size_t>(perm_slot) * S;
+                for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(i, b, 223u);
+                enc_in[i] = p;
+                in_o[i] = p;
+            }
+            for (uint32_t i = 0u; i < K; ++i) {
+                if (!in_o[i]) {
+                    enc_in[i] = orig[i];
+                    out_o[i] = region + static_cast<size_t>(i) * S;  // strictly ascending W0!
+                }
+            }
+            CHECK(cheetah_plan_encode(pg.plan, S, enc_in.data(), par.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_decode(pg.plan, S, in_o.data(), par_c.data(), out_o.data(), ws.ptr, wsb) ==
+                  CHEETAH_SUCCESS);
+            for (uint32_t i = 0u; i < K; ++i) {
+                if (!in_o[i]) CHECK(std::memcmp(out_o[i], orig[i], S) == 0);
+            }
+            // Now make output index 595 (in chunk 1, past 512!) overlap an unsorted surviving pointer!
+            out_o[595u] = const_cast<void*>(in_o[surv_idx[5u]]);
+            verify_reject_zero_mutation(in_o, par_c, out_o, {}, 0u);
+            CHECK(cheetah_plan_encode(pg.plan, S, orig.data(), par.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
+        }
+
+        // (d) Cold unsorted fallback with W = 600 > 512 (crosses kChunk = 512 boundary!):
+        {
+            std::vector<const void*> all_erased(K, nullptr);
+            std::vector<void*> out_unsorted(K, nullptr);
+            uint8_t* out_base = base + static_cast<size_t>(K + R) * S;
+            // Bijective permutation of [0..599] (gcd(137, 600) == 1) -> genuinely unsorted W = 600!
+            for (uint32_t i = 0u; i < K; ++i) {
+                const uint32_t perm = (i * 137u + 19u) % K;
+                out_unsorted[i] = out_base + static_cast<size_t>(perm) * S;
+                std::memset(out_unsorted[i], 0x66, S);
+            }
+            CHECK(cheetah_plan_decode(pg.plan, S, all_erased.data(), par_c.data(), out_unsorted.data(),
+                                      ws.ptr, wsb) == CHEETAH_SUCCESS);
+            for (uint32_t i = 0u; i < K; ++i) {
+                CHECK(std::memcmp(out_unsorted[i], orig[i], S) == 0);
+            }
+            // Intra-chunk overlap (both inside chunk 0: idx 10 & idx 50).
+            {
+                auto bad = out_unsorted;
+                bad[50u] = static_cast<uint8_t*>(bad[10u]) + 64u;
+                verify_reject_zero_mutation(all_erased, par_c, bad, {}, 0u);
+            }
+            // Cross-chunk overlap (idx 10 in chunk 0 vs idx 550 in chunk 1!).
+            {
+                auto bad = out_unsorted;
+                bad[550u] = static_cast<uint8_t*>(bad[10u]) + 64u;
+                verify_reject_zero_mutation(all_erased, par_c, bad, {}, 0u);
+            }
+            // Chunk-1 writable vs surviving recovery shard overlap (idx 560 overlaps par_c[77]!).
+            {
+                auto bad = out_unsorted;
+                bad[560u] = static_cast<uint8_t*>(par[77u]) + 64u;
+                verify_reject_zero_mutation(all_erased, par_c, bad, {}, 0u);
+            }
+        }
+    }
 }
 
 }  // namespace

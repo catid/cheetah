@@ -3104,11 +3104,11 @@ struct Regime1GF256LCH::Impl {
                 (stack_tile >= 64u) ? static_cast<size_t>(eff_nt)
                                     : std::min<size_t>(static_cast<size_t>(eff_nt), max_slabs_64);
             const size_t raw_active_64 = std::min<size_t>(ws_active_cap, num_tiles_64);
-            // For shard_bytes < 4096 (e.g. S=1408 MTU packets: 22 x 64B vs 11 x 128B), use 64B
-            // partition units so 7-8 CCD-local workers balance to max 192B instead of 6 workers
-            // at 256B, while leaving S >= 4096 100% untouched.
+            // For non-spillover MTU packets (S < 4096, e.g. L74 64+16 & 128+32 S=1408: 22 x 64B),
+            // use 64B partition units so 7-8 CCD-local workers balance to max 192B; for spillover
+            // codes (e.g. 200+50 S=1408) or S >= 4096, keep 128B units to avoid odd-64B spillover tails.
             const bool use_unit128 =
-                (shard_bytes >= size_t{4096u}) && ((shard_bytes & size_t{127u}) == 0u) &&
+                ((shard_bytes >= size_t{4096u}) || has_spillover) && ((shard_bytes & size_t{127u}) == 0u) &&
                 (stack_tile >= 128u ||
                  (max_slabs_64 >> 1u) >=
                      std::min<size_t>(static_cast<size_t>(eff_nt), shard_bytes >> 7u));
@@ -3128,8 +3128,9 @@ struct Regime1GF256LCH::Impl {
                 stage_tw[3][0] == 0u && desired > size_t{2048u}) {
                 // Keep per-thread 16-row dual-acc slab (16 * 2112 B = 33 KiB) 100% L1D-resident!
                 desired = size_t{2048u};
-            } else if (!is_cold && !has_spillover && rows >= 128u && shard_bytes >= size_t{2048u} &&
-                       desired > size_t{256u}) {
+            } else if (!is_cold && !has_spillover && rows >= 128u &&
+                       !(profile == Regime1Profile::HighRate && K <= block) &&
+                       shard_bytes >= size_t{2048u} && desired > size_t{256u}) {
                 // Keep per-thread 128-row slab+tmp (128 * 256 B = 32 KiB) inside 48 KiB L1D!
                 desired = size_t{256u};
             }

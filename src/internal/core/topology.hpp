@@ -479,9 +479,12 @@ private:
     uint32_t num_threads_ = 1;
     uint32_t num_active_ccds_ = 1;
     int slot0_hw_ccd_ = -1;
+    bool pin_caller_thread_ = false;
     std::atomic<bool> pinning_ok_{false};
+    alignas(64) std::atomic<int> vacant_cpu_{-1};
     std::vector<int> assigned_cpus_;
     std::vector<int> cpu_to_ccd_lut_;
+    std::vector<int> cpu_to_core_lut_;
     std::vector<uint32_t> ccd_thread_prefix_;
     std::vector<uint32_t> ccd_local_order_;
     std::vector<uint32_t> ccd_local_ccd_rank_;

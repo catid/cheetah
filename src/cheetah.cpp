@@ -1072,6 +1072,15 @@ CheetahResult stage_encode_ptrs(uint32_t K,
     return CHEETAH_SUCCESS;
 }
 
+static inline bool bboxes_disjoint(uintptr_t a_min,
+                                   uintptr_t a_max,
+                                   uintptr_t b_min,
+                                   uintptr_t b_max,
+                                   size_t buffer_bytes) noexcept {
+    return (a_max < b_min && (b_min - a_max) >= buffer_bytes) ||
+           (b_max < a_min && (a_min - b_max) >= buffer_bytes);
+}
+
 CHEETAH_NOINLINE_NOVEC
 CheetahResult validate_encode_disjoint_unsorted(uint32_t K,
                                                 uint32_t R,
@@ -1081,10 +1090,15 @@ CheetahResult validate_encode_disjoint_unsorted(uint32_t K,
                                                 cheetah_core::overlap::ByteSpan ws_span) noexcept {
     using namespace cheetah_core::overlap;
     // Stack-chunked disjointness validation: 0 heap allocations, 0 workspace mutation on error or success!
+    uintptr_t orig_min = std::numeric_limits<uintptr_t>::max();
+    uintptr_t orig_max = 0u;
     for (uint32_t i = 0u; i < K; ++i) {
-        if (spans_overlap(make_span(original_data[i], buffer_bytes), ws_span)) {
+        const uintptr_t x = reinterpret_cast<uintptr_t>(original_data[i]);
+        if (spans_overlap(ByteSpan{x, buffer_bytes}, ws_span)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+        if (x < orig_min) orig_min = x;
+        if (x > orig_max) orig_max = x;
     }
     constexpr uint32_t kChunk = 512u;
     uintptr_t w_chunk[kChunk];
@@ -1099,16 +1113,22 @@ CheetahResult validate_encode_disjoint_unsorted(uint32_t K,
                 return CHEETAH_INVALID_ARGUMENT;
             }
         }
+        const uintptr_t c_min = w_chunk[0];
+        const uintptr_t c_max = w_chunk[cnt - 1u];
         for (uint32_t j = base + cnt; j < R; ++j) {
-            if (sorted_overlaps_point(w_chunk, cnt, buffer_bytes,
-                                      reinterpret_cast<uintptr_t>(recovery_data[j]))) {
+            const uintptr_t x = reinterpret_cast<uintptr_t>(recovery_data[j]);
+            if (!bboxes_disjoint(c_min, c_max, x, x, buffer_bytes) &&
+                sorted_overlaps_point(w_chunk, cnt, buffer_bytes, x)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
         }
-        for (uint32_t i = 0u; i < K; ++i) {
-            if (sorted_overlaps_point(w_chunk, cnt, buffer_bytes,
-                                      reinterpret_cast<uintptr_t>(original_data[i]))) {
-                return CHEETAH_INVALID_ARGUMENT;
+        if (K > 0u && !bboxes_disjoint(c_min, c_max, orig_min, orig_max, buffer_bytes)) {
+            for (uint32_t i = 0u; i < K; ++i) {
+                const uintptr_t x = reinterpret_cast<uintptr_t>(original_data[i]);
+                if (!bboxes_disjoint(c_min, c_max, x, x, buffer_bytes) &&
+                    sorted_overlaps_point(w_chunk, cnt, buffer_bytes, x)) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
             }
         }
     }
@@ -1727,8 +1747,142 @@ CheetahResult validate_encode_large_fused(const CheetahPlan* plan,
     return CHEETAH_SUCCESS;
 }
 
-// Cold fallback for validate_decode_disjoint when W > 16 (isolated 4 KiB stack frame,
-// 0 heap allocations, 0 workspace writes on error or success).
+struct DecodeRunStats {
+    uint32_t count = 0u;
+    uintptr_t min_addr = std::numeric_limits<uintptr_t>::max();
+    uintptr_t max_addr = 0u;
+    uintptr_t prev = 0u;
+    bool mono_asc = true;
+    bool mono_desc = true;
+
+    void push_writable(uintptr_t u, size_t buffer_bytes) noexcept {
+        if (count == 0u) {
+            min_addr = u;
+            max_addr = u;
+        } else {
+            if (u < min_addr) min_addr = u;
+            if (u > max_addr) max_addr = u;
+            if (!(u > prev && (u - prev) >= buffer_bytes)) mono_asc = false;
+            if (!(prev > u && (prev - u) >= buffer_bytes)) mono_desc = false;
+        }
+        prev = u;
+        ++count;
+    }
+
+    void push_readable(uintptr_t u) noexcept {
+        if (count == 0u) {
+            min_addr = u;
+            max_addr = u;
+        } else {
+            if (u < min_addr) min_addr = u;
+            if (u > max_addr) max_addr = u;
+            if (u < prev) mono_asc = false;
+            if (u > prev) mono_desc = false;
+        }
+        prev = u;
+        ++count;
+    }
+
+    bool is_sorted() const noexcept { return count <= 1u || mono_asc || mono_desc; }
+    bool is_desc_only() const noexcept { return count > 1u && mono_desc && !mono_asc; }
+};
+
+struct MaskedRunCursor {
+    const void* const* mask_arr;
+    const void* const* val_arr;
+    uint32_t len;
+    bool want_null;
+    bool reverse;
+    uint32_t pos;
+
+    MaskedRunCursor(const void* const* mask,
+                    const void* const* val,
+                    uint32_t n,
+                    bool nulls,
+                    bool rev) noexcept
+        : mask_arr(mask), val_arr(val), len(n), want_null(nulls), reverse(rev), pos(rev ? n : 0u) {}
+
+    bool next(uintptr_t& out) noexcept {
+        if (!reverse) {
+            while (pos < len) {
+                const uint32_t idx = pos++;
+                if ((mask_arr[idx] == nullptr) == want_null) {
+                    out = reinterpret_cast<uintptr_t>(val_arr[idx]);
+                    return true;
+                }
+            }
+            return false;
+        }
+        while (pos > 0u) {
+            const uint32_t idx = --pos;
+            if ((mask_arr[idx] == nullptr) == want_null) {
+                out = reinterpret_cast<uintptr_t>(val_arr[idx]);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+static inline bool sorted_runs_disjoint(MaskedRunCursor a,
+                                        MaskedRunCursor b,
+                                        size_t buffer_bytes) noexcept {
+    uintptr_t va = 0u;
+    uintptr_t vb = 0u;
+    bool has_a = a.next(va);
+    bool has_b = b.next(vb);
+    while (has_a && has_b) {
+        if (va <= vb) {
+            if ((vb - va) < buffer_bytes) return false;
+            has_a = a.next(va);
+        } else {
+            if ((va - vb) < buffer_bytes) return false;
+            has_b = b.next(vb);
+        }
+    }
+    return true;
+}
+
+// Cold helper: check a sorted writable run (ascending via `w_cur`) against an unsorted
+// readable run `r_arr[0..r_len)` (non-null entries) using 4 KiB stack chunks + bbox pruning.
+CHEETAH_NOINLINE_NOVEC
+bool sorted_writable_vs_unsorted_readable_disjoint(MaskedRunCursor w_cur,
+                                                   const void* const* r_arr,
+                                                   uint32_t r_len,
+                                                   const DecodeRunStats& r_stats,
+                                                   size_t buffer_bytes) noexcept {
+    using namespace cheetah_core::overlap;
+    constexpr uint32_t kChunk = 512u;
+    uintptr_t w_chunk[kChunk];
+    for (;;) {
+        uint32_t cnt = 0u;
+        uintptr_t addr = 0u;
+        while (cnt < kChunk && w_cur.next(addr)) {
+            w_chunk[cnt++] = addr;
+        }
+        if (cnt == 0u) break;
+        const uintptr_t c_min = w_chunk[0];
+        const uintptr_t c_max = w_chunk[cnt - 1u];
+        if (bboxes_disjoint(c_min, c_max, r_stats.min_addr, r_stats.max_addr, buffer_bytes)) {
+            continue;
+        }
+        for (uint32_t i = 0u; i < r_len; ++i) {
+            if (const void* p = r_arr[i]) {
+                const uintptr_t x = reinterpret_cast<uintptr_t>(p);
+                if (!bboxes_disjoint(c_min, c_max, x, x, buffer_bytes) &&
+                    sorted_overlaps_point(w_chunk, cnt, buffer_bytes, x)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Large-W runtime overlap check (W > 64): 0 heap allocations, 0 workspace writes on error or success!
+//  - Fast-path A (O(K+R)): monotonic writable runs with disjoint bounding box vs surviving inputs.
+//  - Fast-path B (O(K+R)): linear two-pointer merges across up to 2 sorted writable x 2 sorted readable runs.
+//  - Cold fallback: bounding-box-pruned 512-entry (4 KiB) stack-chunked check for genuinely unsorted inputs.
 CHEETAH_NOINLINE_NOVEC
 CheetahResult validate_decode_disjoint_large(uint32_t K,
                                              uint32_t R,
@@ -1745,8 +1899,8 @@ CheetahResult validate_decode_disjoint_large(uint32_t K,
                                              cheetah_core::overlap::ByteSpan out_orig_arr,
                                              cheetah_core::overlap::ByteSpan out_rec_arr) noexcept {
     using namespace cheetah_core::overlap;
-    auto check_writable_meta = [&](const void* p) noexcept -> bool {
-        const ByteSpan s = make_span(p, buffer_bytes);
+    auto check_writable_meta = [&](uintptr_t u) noexcept -> bool {
+        const ByteSpan s{u, buffer_bytes};
         return !(spans_overlap(s, ws_span) ||
                  spans_overlap(s, plan_span) ||
                  spans_overlap(s, orig_arr) ||
@@ -1755,36 +1909,97 @@ CheetahResult validate_decode_disjoint_large(uint32_t K,
                  spans_overlap(s, out_rec_arr));
     };
 
-    // Pass 1: validate ALL writable destinations against metadata/workspace AND ALL surviving
-    // readable inputs against workspace (never mutates `workspace`!).
-    uint32_t total_w = 0u;
+    // Pass 1 (O(K + R)): validate ALL writable destinations against metadata/workspace AND
+    // ALL surviving readable inputs against workspace, while capturing run monotonicity & bboxes.
+    DecodeRunStats w0{}, w1{}, r0{}, r1{};
     for (uint32_t i = 0u; i < K; ++i) {
-        if (!original_data[i]) {
-            if (!check_writable_meta(recovered_original[i])) {
+        if (const void* p = original_data[i]) {
+            const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+            if (spans_overlap(ByteSpan{u, buffer_bytes}, ws_span)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
-            ++total_w;
-        } else if (spans_overlap(make_span(original_data[i], buffer_bytes), ws_span)) {
-            return CHEETAH_INVALID_ARGUMENT;
+            r0.push_readable(u);
+        } else {
+            const uintptr_t u = reinterpret_cast<uintptr_t>(recovered_original[i]);
+            if (!check_writable_meta(u)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            w0.push_writable(u, buffer_bytes);
         }
     }
     for (uint32_t r = 0u; r < R; ++r) {
-        if (!recovery_data[r]) {
-            if (recover_all) {
-                if (!check_writable_meta(recovered_recovery[r])) {
-                    return CHEETAH_INVALID_ARGUMENT;
-                }
-                ++total_w;
+        if (const void* p = recovery_data[r]) {
+            const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+            if (spans_overlap(ByteSpan{u, buffer_bytes}, ws_span)) {
+                return CHEETAH_INVALID_ARGUMENT;
             }
-        } else if (spans_overlap(make_span(recovery_data[r], buffer_bytes), ws_span)) {
-            return CHEETAH_INVALID_ARGUMENT;
+            r1.push_readable(u);
+        } else if (recover_all) {
+            const uintptr_t u = reinterpret_cast<uintptr_t>(recovered_recovery[r]);
+            if (!check_writable_meta(u)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            w1.push_writable(u, buffer_bytes);
         }
     }
+    const uint32_t total_w = w0.count + w1.count;
     if (total_w == 0u) {
         return CHEETAH_SUCCESS;
     }
 
-    // Pass 2: stack-chunked (512-entry / 4 KiB) pairwise writable & survivor-vs-writable checks.
+    // Fast-paths A & B: when both writable runs are monotonic (individually pairwise disjoint!).
+    if (w0.is_sorted() && w1.is_sorted()) {
+        const void* const* out_orig_c = static_cast<const void* const*>(recovered_original);
+        const void* const* out_rec_c = static_cast<const void* const*>(recovered_recovery);
+
+        // Step 1: prove W0 and W1 pairwise disjoint (only when both non-empty and bboxes overlap).
+        if (w0.count > 0u && w1.count > 0u &&
+            !bboxes_disjoint(w0.min_addr, w0.max_addr, w1.min_addr, w1.max_addr, buffer_bytes)) {
+            if (!sorted_runs_disjoint(
+                    MaskedRunCursor(original_data, out_orig_c, K, true, w0.is_desc_only()),
+                    MaskedRunCursor(recovery_data, out_rec_c, R, true, w1.is_desc_only()),
+                    buffer_bytes)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+
+        // Step 2: prove each non-empty W_run disjoint from each non-empty R_run.
+        auto check_w_vs_r = [&](const DecodeRunStats& ws_st,
+                                const void* const* w_mask,
+                                const void* const* w_val,
+                                uint32_t w_len,
+                                const DecodeRunStats& rs_st,
+                                const void* const* r_arr,
+                                uint32_t r_len) noexcept -> bool {
+            if (ws_st.count == 0u || rs_st.count == 0u) return true;
+            // Fast-path A: O(1) overflow-free bounding-box disjointness.
+            if (bboxes_disjoint(ws_st.min_addr, ws_st.max_addr,
+                                rs_st.min_addr, rs_st.max_addr, buffer_bytes)) {
+                return true;
+            }
+            const MaskedRunCursor w_cur(w_mask, w_val, w_len, true, ws_st.is_desc_only());
+            // Fast-path B: O(K + R) linear two-pointer merge for sorted (interleaved) runs.
+            if (rs_st.is_sorted()) {
+                return sorted_runs_disjoint(
+                    w_cur,
+                    MaskedRunCursor(r_arr, r_arr, r_len, false, rs_st.is_desc_only()),
+                    buffer_bytes);
+            }
+            // Sorted W vs unsorted R with overlapping bounding box: pruned chunk check.
+            return sorted_writable_vs_unsorted_readable_disjoint(
+                w_cur, r_arr, r_len, rs_st, buffer_bytes);
+        };
+
+        if (!check_w_vs_r(w0, original_data, out_orig_c, K, r0, original_data, K) ||
+            !check_w_vs_r(w0, original_data, out_orig_c, K, r1, recovery_data, R) ||
+            !check_w_vs_r(w1, recovery_data, out_rec_c, R, r0, original_data, K) ||
+            !check_w_vs_r(w1, recovery_data, out_rec_c, R, r1, recovery_data, R)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        return CHEETAH_SUCCESS;
+    }
+
+    // Cold fallback: genuinely unsorted writable destinations — bounding-box-pruned 4 KiB stack chunks.
     constexpr uint32_t kChunk = 512u;
     uintptr_t w_chunk[kChunk];
     uint32_t cur_phase = 0u;  // 0 = recovered_original[0..K), 1 = recovered_recovery[0..R)
@@ -1837,6 +2052,8 @@ CheetahResult validate_decode_disjoint_large(uint32_t K,
                 }
             }
         }
+        const uintptr_t c_min = w_chunk[0];
+        const uintptr_t c_max = w_chunk[cnt - 1u];
 
         // Check all remaining writable destinations after this chunk against w_chunk[0..cnt).
         if (processed < total_w) {
@@ -1844,24 +2061,33 @@ CheetahResult validate_decode_disjoint_large(uint32_t K,
             uint32_t scan_idx = cur_idx;
             uintptr_t rem_addr = 0u;
             while (next_writable(scan_phase, scan_idx, rem_addr)) {
-                if (sorted_overlaps_point(w_chunk, cnt, buffer_bytes, rem_addr)) {
+                if (!bboxes_disjoint(c_min, c_max, rem_addr, rem_addr, buffer_bytes) &&
+                    sorted_overlaps_point(w_chunk, cnt, buffer_bytes, rem_addr)) {
                     return CHEETAH_INVALID_ARGUMENT;
                 }
             }
         }
 
-        // Check all surviving readable inputs against w_chunk[0..cnt).
-        for (uint32_t i = 0u; i < K; ++i) {
-            if (const void* p = original_data[i]) {
-                if (sorted_overlaps_point(w_chunk, cnt, buffer_bytes, reinterpret_cast<uintptr_t>(p))) {
-                    return CHEETAH_INVALID_ARGUMENT;
+        // Check surviving readable inputs against w_chunk[0..cnt), skipping whole runs via bbox.
+        if (r0.count > 0u && !bboxes_disjoint(c_min, c_max, r0.min_addr, r0.max_addr, buffer_bytes)) {
+            for (uint32_t i = 0u; i < K; ++i) {
+                if (const void* p = original_data[i]) {
+                    const uintptr_t x = reinterpret_cast<uintptr_t>(p);
+                    if (!bboxes_disjoint(c_min, c_max, x, x, buffer_bytes) &&
+                        sorted_overlaps_point(w_chunk, cnt, buffer_bytes, x)) {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
                 }
             }
         }
-        for (uint32_t r = 0u; r < R; ++r) {
-            if (const void* p = recovery_data[r]) {
-                if (sorted_overlaps_point(w_chunk, cnt, buffer_bytes, reinterpret_cast<uintptr_t>(p))) {
-                    return CHEETAH_INVALID_ARGUMENT;
+        if (r1.count > 0u && !bboxes_disjoint(c_min, c_max, r1.min_addr, r1.max_addr, buffer_bytes)) {
+            for (uint32_t r = 0u; r < R; ++r) {
+                if (const void* p = recovery_data[r]) {
+                    const uintptr_t x = reinterpret_cast<uintptr_t>(p);
+                    if (!bboxes_disjoint(c_min, c_max, x, x, buffer_bytes) &&
+                        sorted_overlaps_point(w_chunk, cnt, buffer_bytes, x)) {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
                 }
             }
         }
