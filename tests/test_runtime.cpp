@@ -3861,6 +3861,104 @@ void test_wave3_round2_phase0_regressions() {
             CHECK(rank_xor.load(std::memory_order_acquire) == exp_xor);
         }
     }
+
+    // 9. [P1-UB-1] C-3b native S=64 private-reduce tmp_for() exact-size scratch & public-API pointer-overflow regression.
+    {
+        const HardwareTopology topo = discover_topology();
+        const uint32_t avail_t = static_cast<uint32_t>(std::max(1, topo.num_logical_cpus));
+        // (a) Direct encode_private_reduce_with_scratch with exact 32,768 B scratch on 5T & 8T
+        //     across both AVX512_GFNI and AVX2_GFNI (where worker_bytes == 4096 < pair_bytes == 16384).
+        std::vector<const r2b32::R2B32KernelTable*> kts;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        const CheetahCpuIsa host_isa = cheetah_detected_isa();
+        if (host_isa == CHEETAH_ISA_AVX2_GFNI || host_isa == CHEETAH_ISA_AVX512_GFNI) {
+            kts.push_back(&r2b32::r2b32_kernels_avx2_gfni());
+        }
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (host_isa == CHEETAH_ISA_AVX512_GFNI) {
+            kts.push_back(&r2b32::r2b32_kernels_avx512_gfni());
+        }
+#endif
+#endif
+        if (kts.empty()) {
+            kts.push_back(portable::get_portable_kernels_scalar().r2b32);
+        }
+        constexpr size_t S = 64u;
+        constexpr uint32_t R = 64u;
+        constexpr size_t kExactScratch = 32768u;
+        for (const uint32_t K : {uint32_t{4096u}, uint32_t{65472u}}) {
+            AlignedMemGuard d_slab(static_cast<size_t>(K) * S);
+            AlignedMemGuard p_ref(static_cast<size_t>(R) * S);
+            AlignedMemGuard p_mt(static_cast<size_t>(R) * S);
+            AlignedMemGuard priv_exact(kExactScratch);
+            CHECK(d_slab.ptr && p_ref.ptr && p_mt.ptr && priv_exact.ptr);
+            std::vector<const uint8_t*> data_ptrs(K);
+            std::vector<uint8_t*> par_ref_ptrs(R), par_mt_ptrs(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                auto* dst = static_cast<uint8_t*>(d_slab.ptr) + static_cast<size_t>(i) * S;
+                for (size_t b = 0u; b < S; ++b) dst[b] = pattern_byte(i, b, 173u);
+                data_ptrs[i] = dst;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                par_ref_ptrs[r] = static_cast<uint8_t*>(p_ref.ptr) + static_cast<size_t>(r) * S;
+                par_mt_ptrs[r] = static_cast<uint8_t*>(p_mt.ptr) + static_cast<size_t>(r) * S;
+            }
+            for (const r2b32::R2B32KernelTable* kt : kts) {
+                const ScheduleConfig sc1 = make_regime2b32_config(K + R, K, 1u, 4096u);
+                Regime2BTowerLCH32 codec_1t(sc1, kt);
+                CodecWorkspace ws1;
+                ws1.ensure(codec_1t.workspace_bytes(S), /*use_hugepage=*/false, /*populate=*/false);
+                std::memset(p_ref.ptr, 0xCC, static_cast<size_t>(R) * S);
+                CHECK(codec_1t.encode(data_ptrs.data(), par_ref_ptrs.data(), S, ws1, nullptr) == CodecStatus::Ok);
+                for (const uint32_t want_t : {uint32_t{5u}, uint32_t{8u}}) {
+                    const uint32_t nt = std::min<uint32_t>(want_t, avail_t);
+                    if (nt < 2u) continue;
+                    const ScheduleConfig sc_mt = make_regime2b32_config(K + R, K, nt, 4096u);
+                    Regime2BTowerLCH32 codec_mt(sc_mt, kt);
+                    CodecWorkspace ws_mt;
+                    ws_mt.ensure(codec_mt.workspace_bytes(S), /*use_hugepage=*/false, /*populate=*/false);
+                    PinnedThreadPool pool(static_cast<int>(nt), PinningPolicy::PhysicalCallerCcdFirst, &topo, false);
+                    std::memset(p_mt.ptr, 0x55, static_cast<size_t>(R) * S);
+                    CHECK(codec_mt.encode_private_reduce_with_scratch(
+                              data_ptrs.data(), par_mt_ptrs.data(), S, ws_mt,
+                              static_cast<uint8_t*>(priv_exact.ptr), kExactScratch, &pool) == CodecStatus::Ok);
+                    CHECK(std::memcmp(p_mt.ptr, p_ref.ptr, static_cast<size_t>(R) * S) == 0);
+                }
+            }
+        }
+        // (b) Public C API cheetah_plan_encode on K in {262144, 393216}, R=64, S=64 (1T vs 8T).
+        for (const uint32_t K : {uint32_t{262144u}, uint32_t{393216u}}) {
+            CheetahOptions opts_1t = cheetah_options_default();
+            opts_1t.num_threads = 1u;
+            CheetahOptions opts_mt = cheetah_options_default();
+            opts_mt.num_threads = std::min<uint32_t>(8u, avail_t);
+            PlanGuard pg1, pg_mt;
+            CHECK(cheetah_plan_create(K, R, S, &opts_1t, &pg1.plan) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_create(K, R, S, &opts_mt, &pg_mt.plan) == CHEETAH_SUCCESS);
+            const size_t ws1_b = cheetah_plan_workspace_bytes(pg1.plan, S);
+            const size_t wsm_b = cheetah_plan_workspace_bytes(pg_mt.plan, S);
+            AlignedMemGuard ws1(ws1_b), wsm(wsm_b);
+            AlignedMemGuard d_slab(static_cast<size_t>(K) * S);
+            AlignedMemGuard p_ref(static_cast<size_t>(R) * S), p_mt(static_cast<size_t>(R) * S);
+            CHECK(ws1.ptr && wsm.ptr && d_slab.ptr && p_ref.ptr && p_mt.ptr);
+            std::vector<const void*> orig(K);
+            std::vector<void*> par_ref(R), par_mt(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                auto* dst = static_cast<uint8_t*>(d_slab.ptr) + static_cast<size_t>(i) * S;
+                for (size_t b = 0u; b < S; ++b) dst[b] = pattern_byte(i, b, 199u);
+                orig[i] = dst;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                par_ref[r] = static_cast<uint8_t*>(p_ref.ptr) + static_cast<size_t>(r) * S;
+                par_mt[r] = static_cast<uint8_t*>(p_mt.ptr) + static_cast<size_t>(r) * S;
+            }
+            std::memset(p_ref.ptr, 0xCC, static_cast<size_t>(R) * S);
+            std::memset(p_mt.ptr, 0x55, static_cast<size_t>(R) * S);
+            CHECK(cheetah_plan_encode(pg1.plan, S, orig.data(), par_ref.data(), ws1.ptr, ws1_b) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_encode(pg_mt.plan, S, orig.data(), par_mt.data(), wsm.ptr, wsm_b) == CHEETAH_SUCCESS);
+            CHECK(std::memcmp(p_mt.ptr, p_ref.ptr, static_cast<size_t>(R) * S) == 0);
+        }
+    }
 }
 
 }  // namespace

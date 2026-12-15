@@ -10549,7 +10549,9 @@ struct Regime2BTowerLCH32::Impl {
         };
         auto tmp_for = [&](size_t wid) noexcept -> uint8_t* {
             if (wid == 0u) return ws.slabs_base + ws.slab_bytes;
-            return priv_buf + kPrivPrefixBytes + (wid - 1u) * worker_bytes + slab_b;
+            return (worker_bytes >= pair_bytes)
+                       ? (priv_buf + kPrivPrefixBytes + (wid - 1u) * worker_bytes + slab_b)
+                       : nullptr;
         };
 
         const bool can_s128_defer =
