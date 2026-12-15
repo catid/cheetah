@@ -3285,6 +3285,150 @@ void test_cycle1_c3d_w2_and_non_gfni_shear(const std::vector<IsaEntry>& isas,
     }
 }
 
+static void test_wave4_ch_t2_wide_nw6_2048(const std::vector<IsaEntry>& isas,
+                                           const r2b32::R2B32KernelTable* best_kt,
+                                           const HardwareTopology& eff_topo,
+                                           uint32_t max_t) {
+    std::printf("[11/11] Wave-4 CH-T2-WIDE NW-6 q=2048, Compact 8B Nw6Node & ShardChunk Cropped SB...\n");
+    const uint32_t eff_mt = under_sanitizer() ? std::min<uint32_t>(max_t, 4u) : max_t;
+    std::unique_ptr<PinnedThreadPool> pool;
+    if (eff_mt > 1u) {
+        pool = std::make_unique<PinnedThreadPool>(
+            static_cast<int>(eff_mt), PinningPolicy::PhysicalPackedByCcd, &eff_topo, false);
+    }
+
+    // Select representative ISAs: SCALAR (portable exec_nw6_leaf) + 1 non-GFNI SIMD (if any) + best_kt.
+    std::vector<const r2b32::R2B32KernelTable*> test_kts;
+    test_kts.push_back(isas.front().kt);
+    for (const auto& e : isas) {
+        if (e.kt != isas.front().kt && e.kt != best_kt && e.kt->loc_ops == nullptr) {
+            test_kts.push_back(e.kt);
+            break;
+        }
+    }
+    if (best_kt != isas.front().kt) test_kts.push_back(best_kt);
+
+    // 1. T = 4096 (K = 36,864 = 9*T, M = 4,096 = T):
+    //    - b_cnt = 1024 (stack_nodes, cache_min_g=8)
+    //    - b_cnt = 1025 (ws.loc_lam_poly+2048 Nw6Node[1024], odd split 512+513)
+    //    - b_cnt = 1040 (q=2048 NW-6 + RecoverAllErased with inside+outside parity losses)
+    //    - b_cnt = 1280 (exact 1023-node worst-case 5*256 split)
+    //    - b_cnt = 2048 (exact kNw6MaxQ=2048, 1023-node boundary)
+    //    - pack528 (contiguous blk=1 -> prefer_cropped_over_sb under ShardChunk!)
+    //    Tested at S=192 (128B + 64B tail!) AND S=1024 (ShardChunk MT!).
+    {
+        const uint32_t K = 36864u, M = 4096u, N = K + M;
+        Regime2BTowerLCH32 enc_c(make_regime2b32_config(N, K, eff_mt, 4096u), best_kt);
+
+        for (size_t S : {size_t{192u}, size_t{1024u}}) {
+            AlignedShards ref(N, S);
+            ref.fill_deterministic(K, 0xC4720001u ^ static_cast<uint32_t>(S));
+            CodecWorkspace ews = make_workspace(enc_c, S, false, false);
+            encode_shards(enc_c, ref, ews, pool.get());
+            AlignedShards work(N, S);
+            work.copy_from(ref);
+
+            auto make_scattered_mask = [&](uint32_t b_cnt, uint32_t ep_cnt, uint32_t stride_step) {
+                std::vector<uint8_t> m(N, 0u);
+                uint32_t placed = 0u;
+                for (uint32_t i = 0u; placed < b_cnt && i < K * 2u; ++i) {
+                    const uint32_t idx = (i * stride_step + 7u) % K;
+                    if (m[idx] == 0u) {
+                        m[idx] = 1u;
+                        ++placed;
+                    }
+                }
+                CHECK(placed == b_cnt);
+                for (uint32_t p = 0u; p < ep_cnt; ++p) {
+                    // Spread across all 4 parity quarters to hit both in-v and outside-v targets.
+                    const uint32_t pidx = (p * 317u + 13u) % M;
+                    m[K + pidx] = 1u;
+                }
+                return m;
+            };
+
+            const std::vector<uint8_t> m_1024 = make_scattered_mask(1024u, 0u, 37u);
+            const std::vector<uint8_t> m_1025 = make_scattered_mask(1025u, 0u, 37u);
+            const std::vector<uint8_t> m_1040_all = make_scattered_mask(1040u, 17u, 37u);
+            const std::vector<uint8_t> m_1280 = make_scattered_mask(1280u, 0u, 29u);
+            const std::vector<uint8_t> m_2048 = make_scattered_mask(2048u, 0u, 19u);
+            std::vector<uint8_t> m_pack528(N, 0u);
+            for (uint32_t i = 0u; i < 528u; ++i) m_pack528[i] = 1u;
+
+            // Cross-ISA 1T parity on S=192 (tail64) + MT on best_kt at both S=192 & S=1024.
+            for (const auto* kt : test_kts) {
+                if (S == 1024u && kt != best_kt) continue;
+                Regime2BTowerLCH32 c1(make_regime2b32_config(N, K, 1u, 4096u), kt);
+                CodecWorkspace ws1 = make_workspace(c1, S, false, false);
+                verify_decode_and_prepared(c1, ref, work, m_1040_all,
+                                           DecodeMode::RecoverAllErased, ws1, nullptr, false);
+                if (kt == best_kt) {
+                    verify_decode_and_prepared(c1, ref, work, m_1024,
+                                               DecodeMode::RecoverDataOnly, ws1, nullptr, false);
+                    verify_decode_and_prepared(c1, ref, work, m_1025,
+                                               DecodeMode::RecoverDataOnly, ws1, nullptr, false);
+                    verify_decode_and_prepared(c1, ref, work, m_1280,
+                                               DecodeMode::RecoverDataOnly, ws1, nullptr, false);
+                    verify_decode_and_prepared(c1, ref, work, m_2048,
+                                               DecodeMode::RecoverDataOnly, ws1, nullptr, false);
+                }
+            }
+            if (eff_mt > 1u) {
+                Regime2BTowerLCH32 cmt(make_regime2b32_config(N, K, eff_mt, 4096u), best_kt);
+                CodecWorkspace wsm = make_workspace(cmt, S, false, false);
+                verify_decode_and_prepared(cmt, ref, work, m_1040_all,
+                                           DecodeMode::RecoverAllErased, wsm, pool.get(), false);
+                verify_decode_and_prepared(cmt, ref, work, m_1280,
+                                           DecodeMode::RecoverDataOnly, wsm, pool.get(), false);
+                verify_decode_and_prepared(cmt, ref, work, m_2048,
+                                           DecodeMode::RecoverDataOnly, wsm, pool.get(), false);
+                verify_decode_and_prepared(cmt, ref, work, m_pack528,
+                                           DecodeMode::RecoverDataOnly, wsm, pool.get(), false);
+            }
+        }
+
+        // Custom gamma != 0 safety check on T=4096 pack528 (must not trip cropped SB gate).
+        {
+            auto cfg_g = make_regime2b32_config(N, K, eff_mt, 4096u);
+            cfg_g.basis.affine_shift = 0x12345678u;
+            Regime2BTowerLCH32 cg(cfg_g, best_kt);
+            AlignedShards ref_g(N, 1024u), work_g(N, 1024u);
+            ref_g.fill_deterministic(K, 0xC4729999u);
+            CodecWorkspace wsg = make_workspace(cg, 1024u, false, false);
+            encode_shards(cg, ref_g, wsg, pool.get());
+            work_g.copy_from(ref_g);
+            std::vector<uint8_t> m_pack528(N, 0u);
+            for (uint32_t i = 0u; i < 528u; ++i) m_pack528[i] = 1u;
+            verify_decode_and_prepared(cg, ref_g, work_g, m_pack528,
+                                       DecodeMode::RecoverDataOnly, wsg, pool.get(), false);
+        }
+    }
+
+    // 2. T = 2048 (K = 18,432, M = 2,048) with b_cnt = 1040 (q = 2048):
+    //    nw6_max_q must cap at 1024 for T < 4096 and cleanly fall back to Standard Alg-5!
+    {
+        const uint32_t K = 18432u, M = 2048u, N = K + M;
+        const size_t S = 256u;
+        Regime2BTowerLCH32 cmt(make_regime2b32_config(N, K, eff_mt, 4096u), best_kt);
+        AlignedShards ref(N, S), work(N, S);
+        ref.fill_deterministic(K, 0xC4722048u);
+        CodecWorkspace ws = make_workspace(cmt, S, false, false);
+        encode_shards(cmt, ref, ws, pool.get());
+        work.copy_from(ref);
+        std::vector<uint8_t> mask(N, 0u);
+        uint32_t placed = 0u;
+        for (uint32_t i = 0u; placed < 1040u; ++i) {
+            const uint32_t idx = (i * 19u + 5u) % K;
+            if (mask[idx] == 0u) {
+                mask[idx] = 1u;
+                ++placed;
+            }
+        }
+        verify_decode_and_prepared(cmt, ref, work, mask,
+                                   DecodeMode::RecoverDataOnly, ws, pool.get(), false);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3309,6 +3453,7 @@ int main() {
     test_track3b_toom25_hookup(isas, eff_topo, max_t);
     test_wave1_c3a_c3b_c3c(isas, best_kt, eff_topo, max_t);
     test_cycle1_c3d_w2_and_non_gfni_shear(isas, best_kt, eff_topo, max_t);
+    test_wave4_ch_t2_wide_nw6_2048(isas, best_kt, eff_topo, max_t);
 
     std::printf("ALL QUOTIENT32 TESTS PASSED (%llu checks)!\n",
                 static_cast<unsigned long long>(g_checks.load()));
