@@ -3995,18 +3995,21 @@ void test_wave3_round2_phase0_regressions() {
         }
         CHECK(cheetah_plan_encode(pg.plan, S, orig.data(), par.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
 
+        std::vector<uint8_t> slab_snap(kTotalSlots * S);
         auto verify_reject_zero_mutation = [&](const std::vector<const void*>& in_o,
                                                const std::vector<const void*>& in_r,
                                                const std::vector<void*>& out_o,
                                                const std::vector<void*>& out_r,
                                                uint32_t flags) {
             std::memcpy(ws.ptr, ws_sentinel.data(), wsb);
+            std::memcpy(slab_snap.data(), slab.ptr, kTotalSlots * S);
             const CheetahResult rc = cheetah_plan_decode_ex(
                 pg.plan, S, in_o.data(), in_r.data(),
                 out_o.data(), out_r.empty() ? nullptr : out_r.data(),
                 flags, ws.ptr, wsb);
             CHECK(rc == CHEETAH_INVALID_ARGUMENT);
             CHECK(std::memcmp(ws.ptr, ws_sentinel.data(), wsb) == 0);
+            CHECK(std::memcmp(slab.ptr, slab_snap.data(), kTotalSlots * S) == 0);
         };
 
         // (a) Fast-path A: exact touching bounding-box boundary (W = 550 > 512).
@@ -4191,8 +4194,10 @@ void test_wave3_round2_phase0_regressions() {
             for (uint32_t i = 0u; i < K; ++i) {
                 if (!in_o[i]) CHECK(std::memcmp(out_o[i], orig[i], S) == 0);
             }
-            // Now make output index 595 (in chunk 1, past 512!) overlap an unsorted surviving pointer!
-            out_o[595u] = const_cast<void*>(in_o[surv_idx[5u]]);
+            // Shift output index 587 (erased slot #538 -> strictly in chunk 1 past 512!) by +64 B
+            // into surviving slot 588 while KEEPING W0 strictly ascending so this genuinely exercises
+            // chunk 1 of `sorted_writable_vs_unsorted_readable_disjoint` (not the unsorted fallback)!
+            out_o[587u] = region + static_cast<size_t>(587u) * S + 64u;
             verify_reject_zero_mutation(in_o, par_c, out_o, {}, 0u);
             CHECK(cheetah_plan_encode(pg.plan, S, orig.data(), par.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
         }
@@ -4230,6 +4235,39 @@ void test_wave3_round2_phase0_regressions() {
                 auto bad = out_unsorted;
                 bad[560u] = static_cast<uint8_t*>(par[77u]) + 64u;
                 verify_reject_zero_mutation(all_erased, par_c, bad, {}, 0u);
+            }
+        }
+
+        // (e) P1-2 SmtPackedByCcd exact logical slot-0 preservation: when caller's exact CPU is
+        //     already at assigned_cpus_[0] AND its SMT sibling is at assigned_cpus_[1], init_pool
+        //     must NOT swap slot 0 with slot 1 (which would pin Worker 1 onto the caller's CPU!).
+        {
+            const HardwareTopology live_topo = discover_topology();
+            const int cur_cpu = current_cpu_id();
+            int sibling_cpu = -1;
+            int other_cpu = -1;
+            for (const auto& core : live_topo.cores) {
+                if (core.primary_cpu == cur_cpu && core.smt_sibling_cpu >= 0) {
+                    sibling_cpu = core.smt_sibling_cpu;
+                } else if (core.smt_sibling_cpu == cur_cpu && core.primary_cpu >= 0) {
+                    sibling_cpu = core.primary_cpu;
+                } else if (other_cpu < 0 && core.primary_cpu >= 0 && core.primary_cpu != cur_cpu) {
+                    other_cpu = core.primary_cpu;
+                }
+            }
+            if (cur_cpu >= 0 && sibling_cpu >= 0) {
+                std::vector<int> smt_cpus = {cur_cpu, sibling_cpu};
+                if (other_cpu >= 0) smt_cpus.push_back(other_cpu);
+                PinnedThreadPool smt_pool(smt_cpus, &live_topo, /*pin_caller_thread=*/false);
+                if (current_cpu_id() == cur_cpu) {
+                    CHECK(smt_pool.assigned_cpus()[0] == cur_cpu);
+                    CHECK(smt_pool.assigned_cpus()[1] == sibling_cpu);
+                }
+                std::atomic<uint32_t> ran{0u};
+                smt_pool.dispatch_all([&](const ThreadContext&) noexcept {
+                    ran.fetch_add(1u, std::memory_order_relaxed);
+                });
+                CHECK(ran.load(std::memory_order_acquire) == static_cast<uint32_t>(smt_cpus.size()));
             }
         }
     }

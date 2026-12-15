@@ -1449,18 +1449,34 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
     };
 
     // When the caller thread is not pinned (library mode), avoid pinning a
-    // worker onto the caller's current physical core (matching both primary CPU
-    // and any SMT sibling!) by swapping that slot into slot 0 (`vacant_cpu_`).
+    // worker onto the caller's current CPU/core by swapping that slot into slot 0 (`vacant_cpu_`).
+    // Always prefer an exact logical CPU match first (critical under SmtPackedByCcd where both
+    // logical siblings of a core appear in `assigned_cpus_`, e.g. [0, 64, 1, 65]!), and only
+    // fall back to a physical-core match when no exact logical match exists and slot 0 is not
+    // already on the caller's physical core.
     int initial_caller_cpu = -1;
     if (!pin_caller_thread && num_threads_ > 1u) {
         initial_caller_cpu = current_cpu_id();
         if (initial_caller_cpu >= 0) {
-            const int caller_core = phys_core_of(initial_caller_cpu);
-            for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
-                if (assigned_cpus_[tid] == initial_caller_cpu ||
-                    (caller_core >= 0 && phys_core_of(assigned_cpus_[tid]) == caller_core)) {
-                    std::swap(assigned_cpus_[0], assigned_cpus_[tid]);
+            bool matched = false;
+            for (uint32_t tid = 0u; tid < num_threads_; ++tid) {
+                if (assigned_cpus_[tid] == initial_caller_cpu) {
+                    if (tid != 0u) {
+                        std::swap(assigned_cpus_[0], assigned_cpus_[tid]);
+                    }
+                    matched = true;
                     break;
+                }
+            }
+            if (!matched) {
+                const int caller_core = phys_core_of(initial_caller_cpu);
+                if (caller_core >= 0 && phys_core_of(assigned_cpus_[0]) != caller_core) {
+                    for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
+                        if (phys_core_of(assigned_cpus_[tid]) == caller_core) {
+                            std::swap(assigned_cpus_[0], assigned_cpus_[tid]);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1920,9 +1936,11 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
                 bool migrated = false;
 #if defined(__linux__)
                 if (allow_evict && worker_pinning_ok) {
+                    constexpr int kVacantBusy = -2;
                     int free_cpu = vacant_cpu_.load(std::memory_order_acquire);
                     // Preserve CCD L3 & ccd_barrier locality: only swap into vacant_cpu_ when
-                    // it resides on the same hardware CCD as this worker!
+                    // it resides on the same hardware CCD as this worker! Allow moving off an
+                    // exact logical collision onto a vacant sibling under SmtPackedByCcd.
                     auto on_my_ccd = [&](int c) noexcept -> bool {
                         if (c < 0) return false;
                         if (num_active_ccds_ <= 1u) return true;
@@ -1931,9 +1949,15 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
                         }
                         return false;
                     };
-                    while (free_cpu >= 0 && !same_phys_core(free_cpu, avoid_cpu) && on_my_ccd(free_cpu)) {
+                    auto is_better_target = [&](int c) noexcept -> bool {
+                        return !same_phys_core(c, avoid_cpu) ||
+                               (my_cpu == avoid_cpu && c != avoid_cpu);
+                    };
+                    while (free_cpu >= 0 && is_better_target(free_cpu) && on_my_ccd(free_cpu)) {
+                        // Transactionally claim vacant_cpu_ via kVacantBusy so a failed pin_single
+                        // never loses the vacant slot or double-pins two workers on one core!
                         if (vacant_cpu_.compare_exchange_weak(
-                                free_cpu, my_cpu,
+                                free_cpu, kVacantBusy,
                                 std::memory_order_acq_rel, std::memory_order_acquire)) {
                             int ev_err = 0;
                             if (pin_set.pin_single(free_cpu, &ev_err)) {
@@ -1942,17 +1966,13 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
 # if defined(CHEETAH_ENABLE_POOL_DIAG)
                                 g_pool_diag.evictions.fetch_add(1u, std::memory_order_relaxed);
 # endif
-                            } else {
-                                int expected = my_cpu;
-                                (void)vacant_cpu_.compare_exchange_strong(
-                                    expected, free_cpu,
-                                    std::memory_order_acq_rel, std::memory_order_relaxed);
-                                if (ev_err == EPERM || ev_err == EACCES) {
-                                    worker_pinning_ok = false;
-                                    slot.pinning_ok.store(0u, std::memory_order_relaxed);
-                                    pinning_ok_.store(false, std::memory_order_relaxed);
-                                }
+                            } else if (ev_err == EPERM || ev_err == EACCES) {
+                                worker_pinning_ok = false;
+                                slot.pinning_ok.store(0u, std::memory_order_relaxed);
+                                pinning_ok_.store(false, std::memory_order_relaxed);
                             }
+                            vacant_cpu_.store(migrated ? my_cpu : free_cpu,
+                                              std::memory_order_release);
                             break;
                         }
                     }
