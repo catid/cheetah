@@ -98,6 +98,8 @@ S_t = u_{M - 1 - t} \;\oplus\; \bigoplus_{\substack{0 \le j < k \\ \theta_{k, j}
 
 costing **zero multiplies** — and **zero XORs** for all $`t < M - 1`$ whenever $`k \in \{1, 2, 4, 8, 16\}`$ (since $`s_k(X) = X^{2^k} + X`$).
 
+*Linearity for Delta Parity Updates:* By characteristic-$`2`$ linearity, updating a subset of data shards by $`\Delta D = D_{\mathrm{new}} \oplus D_{\mathrm{old}}`$ updates all $`R`$ parity shards directly via $`P_{\mathrm{new}} = P_{\mathrm{old}} \oplus G_{\mathrm{sys}} \Delta D`$ without reading untouched data shards; on non-GFNI SIMD backends, both syndrome projection and $`\mathbb{F}_{2^8}`$ polynomial evaluation execute via bit-sliced / split-nibble lookup tables over `0x11B`.
+
 ---
 
 > **Navigation:** [← Prev: Ch. 5b — PhiLCH32 Transposed Cauchy Proof](05b-philch32-transposed-cauchy-proof.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 7 — Solvers, Root Finders & Repair →](07-shard-ec-solvers-and-repair.md)

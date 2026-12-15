@@ -3,7 +3,7 @@
 # Chapter 5: Double-Subfield-Collapsed 32-Bit Tower-LCH (`PhiLCH32`) & Transposed Cauchy
 
 > [!NOTE]
-> **What you'll learn in this chapter (§4.3–§4.7):** How `PhiLCH32` scales to $`N = 16{,}777{,}216 = 2^{24}`$ via symmetric `8 + 8 + (n - 16)` double subfield collapse (Theorem 4.2, $`W_{24} = s_{16}^{-1}(\mathbb{F}_{2^8})`$), quartic $`\mathbb{F}_{2^{32}}`$ vs. cubic $`\mathbb{F}_{2^{24}}`$ ($`16 \nmid 24`$), zero-log-table subproduct trees, prepared Sub16 & 7-point Toom-2.5 residuals, $`S = 64`$ B pad commutation, and transposed product-tree inverse Cauchy $`U^\top`$ (Theorem 4.3).
+> **What you'll learn in this chapter (§4.3–§4.7):** How `PhiLCH32` scales to $`N = 16{,}777{,}216 = 2^{24}`$ via symmetric `8 + 8 + (n - 16)` double subfield collapse (Theorem 4.2, $`W_{24} = s_{16}^{-1}(\mathbb{F}_{2^8})`$), quartic $`\mathbb{F}_{2^{32}}`$ vs. cubic $`\mathbb{F}_{2^{24}}`$ ($`16 \nmid 24`$), zero-log-table subproduct trees, native packed-64B two-level `256 -> 65,536` deferred shear, prepared Sub16, Toom-2.5 & `StackLchDeferred` L1d-stack strip-mining, and transposed product-tree inverse Cauchy $`U^\top`$ (Theorem 4.3).
 
 ---
 
@@ -50,7 +50,15 @@ In the generic radix-2 cost model, `PhiLCH32` costs $`8(0.50) + 8(0.75) + (n - 1
 J A_{64} = A_{128} J, \qquad J\!\left(\bigoplus_b A_b D_b\right) = \bigoplus_b A_b J(D_b).
 ```
 
-Under $`S = 64`$, HighRate, $`R = T`$, $`2 \le t \le 7`$, zero spillover, verified pure-$`\mathbb{F}_{2^8}`$ local stages, and unmasked encode, every aligned 256-shard group therefore accumulates natively at 64-byte stride before a single in-place pad and deferred upper-field shear (reusing existing workspace).
+Under $`S = 64`$, HighRate, $`R = T`$, $`2 \le t \le 7`$, zero spillover, verified pure-$`\mathbb{F}_{2^8}`$ local stages, and unmasked encode, every aligned 256-shard subgroup therefore accumulates natively at 64-byte stride (packing all four 16-byte quarter-lanes inside a single 512-bit ZMM or paired 256-bit YMMs) without intermediate padding.
+- **Two-Level `256 -> 65,536` Deferred $`\mathbb{F}_{2^{32}}`$ Shear:** Splitting any 24-bit parent block index into three 8-bit digits $`H_2 \oplus H_1 \oplus L`$ ($`2^{16} \mid H_2`$, $`2^8 \mid H_1 < 2^{16}`$, $`L < 2^8`$) composes Proposition 3.1 across **both** tower seams:
+
+```math
+\bigoplus_{H_2, H_1, L} I_\ell(H_2 \oplus H_1 \oplus L)\, \mathbf{y}
+= \bigoplus_{H_2} \mathcal{U}^{(32)}_{H_2}\!\left(\bigoplus_{H_1} \mathcal{U}^{(16)}_{H_1}\!\left(\bigoplus_{L} I_\ell^{(\mathbb{F}_{2^8})}(L)\, \mathbf{y}\right)\right).
+```
+
+  Every 256-shard subgroup runs pure-$`\mathbb{F}_{2^8}`$ local butterflies (`0.50` byte-muls/B), applies a decoupled $`\mathbb{F}_{2^{16}}`$ shear $`\mathcal{U}^{(16)}_{H_1}`$ once per 256 shards (`256x` amortized) into a 65,536-shard supergroup accumulator, and applies the full $`\mathbb{F}_{2^{32}}`$ shear $`\mathcal{U}^{(32)}_{H_2}`$ once per 65,536 shards (`65,536x` amortized, cutting full-field shears by **`256x`** over single-level grouping at `+0 B` workspace).
 
 <a id="sec-4-5"></a>
 ### 4.5 Algebraic Comparison: $`\mathbb{F}_{2^{32}}`$ Quadratic Tower vs. Cubic $`\mathbb{F}_{2^{24}}`$ ($`16 \nmid 24`$)
@@ -73,7 +81,8 @@ When a `PhiLCH32` stripe suffers small loss ($`e_D \le 16`$ barycentric, or $`2 
 ```
 
 - **Sub16 (Interior $`p < 65{,}536`$, 3-plane packed):** Prepacks $`(K_0, K_1, K_2) = (w_0, \alpha w_1, w_0 \oplus w_1)`$ across 8 destinations per group (**6 byte-muls/4B**, valid on custom towers too; gated on HighRate zero spillover, $`T \le 32{,}768`$, verified subfield membership, $`1 \le e_D \le 16`$, and data-only or $`e_P = 0`$).
-- **Toom-2.5 (Exterior tail $`p \ge 65{,}536`$, 7-plane packed):** Instead of 9-mul Karatsuba, multi-output exterior sums on the canonical tower $`(\mathtt{0x20}, \mathtt{0x2000})`$ pre-evaluate 7 Toom-2.5 coefficient planes across 8 destinations per group (**7 byte-muls/4B**, Proposition 2.1; dual-Vandermonde on HighRate zero-punctured layouts also eliminates the zeroth-moment multiply via pure XOR). Prepared packing generally starts at 5 outputs on GFNI (3 on eligible portable backends; dual high-field counts $`e - 1`$ nonconstant rows; coefficient budget 32 MiB). $`\blacksquare`$
+- **Toom-2.5 (Exterior tail $`p \ge 65{,}536`$, 7-plane packed):** Instead of 9-mul Karatsuba, multi-output exterior sums on the canonical tower $`(\mathtt{0x20}, \mathtt{0x2000})`$ pre-evaluate 7 Toom-2.5 coefficient planes across 8 destinations per group (**7 byte-muls/4B**, Proposition 2.1; dual-Vandermonde on HighRate zero-punctured layouts also eliminates the zeroth-moment multiply via pure XOR). Prepared packing generally starts at 5 outputs on GFNI (3 on eligible portable backends; dual high-field counts $`e - 1`$ nonconstant rows; coefficient budget 32 MiB).
+- **`StackLchDeferred` (L1d-Stack 256/512-Shard Deferred-Shear Prepared Decode, `+0 B` WS):** When a HighRate Zero-Spillover `PreparedRepairPlan` faces wider small-loss patterns where $`O(K \log q)`$ deferred-shear LCH beats direct $`O(e_D K)`$ dense/Toom-2.5 summation, strip-mining Proposition 3.1's 256/512-shard deferred-shear LCH inside a `<= 12 KiB` L1d-resident stack slab runs pure-$`\mathbb{F}_{2^8}`$ local transforms and a once-per-group shear before emitting all erased targets directly — preserving the strict **`0 B` caller workspace** contract of `PreparedRepairPlan`. $`\blacksquare`$
 
 <a id="thm-transposed-cauchy"></a>
 ### 4.7 High-Rate Transposed Product-Tree Inverse Cauchy ($`U^\top`$) & 1-Column Normalization

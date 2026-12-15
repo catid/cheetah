@@ -1,6 +1,6 @@
 # Cheetah-RS
 
-**Reed–Solomon erasure coding & silent bit-rot self-healing from 2 to 16.7M shards — up to 1.59 TB/s repair, 1.31 TB/s scrub, and 516 GB/s encode.**
+**Reed–Solomon erasure coding & silent bit-rot self-healing from 2 to 16.7M shards — up to 1.80 TB/s repair, 1.41 TB/s scrub, and 539 GB/s encode.**
 
 Cheetah reconstructs any `K` of `K + R` shards bit-for-bit and atomically locates + heals unknown corrupted shards (`2e + s <= R`) over the **exact same wire format (`0` extra parity bytes)**. Powered by Subfield-Collapsed Tower-LCH FFTs (`PhiLCH16` & `PhiLCH32`), it auto-dispatches across **7 CPU ISAs** (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARM NEON`, `Scalar`) with **zero external dependencies**, **zero hot-path allocations**, and **bit-exact cross-platform parity** for C11, C++20, Python, Rust, and Go.
 
@@ -16,11 +16,11 @@ Measured on an idle **64-core AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, ve
 
 | Workload | Cheetah (`64T`) | Headline |
 | :--- | :--- | :--- |
-| **Object Storage & Scrub (`10+4` .. `256+64`)** | **`516 GB/s` enc · `1,589 GB/s` repair** | **`1.59 TB/s`** 1-loss repair & **`1.31 TB/s`** (`1,311 GB/s`) `0`-WS scrub (`10+4 1 MiB`); **`11/11` cold-DRAM storage sweep** (`130 GB/s` peak `1T` on `12+4`) |
-| **Wide Storage (`384+128` .. `1,536+512`, `64 KiB`)** | **`361 GB/s` enc · `368 GB/s` dec** | **`4.2x–10.4x` faster encode** & **`1.6x–14.6x` faster max-loss decode** across `512–65,536` vs Leopard 2 GFNI (`799 GB/s` peak 4-loss on `192+64`) |
-| **Archival & AI Checkpoints (`1–4 GiB`)** | **`58–101 GB/s` enc · `42–76 GB/s` dec** | **`6.1x–13.7x` faster encode** & **`6.2x–13.4x` faster decode** vs Leopard 2 GFNI (up to **`39.6x`** vs Leopard v1) |
-| **Ultra-Wide MDS (`131K → 16.7M` shards)** | **`149 → 50 GB/s` 4-loss repair** | **`256x` past the `65,536` 16-bit RS ceiling** (`99 → 27 GB/s` encode across `131K → 16.7M`) |
-| **Silent Bit-Rot Heal (`16.7M`, `64 GiB`)** | **`106 GB/s` enc · `74 GB/s` scrub · `72 GB/s` heal** | Locates & repairs silent shard corruption in-place (`144 GB/s` 1-loss repair) with **`0` extra parity bytes** |
+| **Object Storage & Scrub (`10+4` .. `256+64`)** | **`539 GB/s` enc · `1,802 GB/s` repair** | **`1.80 TB/s`** 1-loss repair & **`1.41 TB/s`** (`1,410 GB/s`) `0`-WS scrub (`10+4 1 MiB`); **`11/11` cold-DRAM storage sweep** (`167 GB/s` peak `1T` on `16+4 1.4 KiB`, `137 GB/s` on `12+4 4 KiB`) |
+| **Wide Storage (`384+128` .. `1,536+512`, `64 KiB`)** | **`340 GB/s` enc · `339 GB/s` dec** | **`3.8x–10.4x` faster encode** & **`1.7x–15.1x` faster max-loss decode** across `512–65,536` vs Leopard 2 GFNI (`693 GB/s` peak 4-loss on `192+64`) |
+| **Archival & AI Checkpoints (`1–4 GiB`)** | **`55–101 GB/s` enc · `41–77 GB/s` dec** | **`6.1x–11.0x` faster encode** & **`6.0x–14.7x` faster decode** vs Leopard 2 GFNI (up to **`38.0x`** vs Leopard v1) |
+| **Ultra-Wide MDS (`131K → 16.7M` shards)** | **`178 → 53 GB/s` 4-loss repair** | **`256x` past the `65,536` 16-bit RS ceiling** (`115 → 22 GB/s` `r=0.96` encode; **`156 GB/s`** on `16.7M+64`, `64 B`) |
+| **Silent Bit-Rot Heal (`16.7M`, `64 GiB`)** | **`110 GB/s` enc · `78 GB/s` scrub · `74 GB/s` heal** | Locates & repairs silent shard corruption in-place (**`149 GB/s`** 1-loss repair) with **`0` extra parity bytes** |
 
 | 64-Core Large-Stripe Scaling vs Leopard 2 | Full-Range Scaling (`16` to `16.7M` Shards) |
 | :---: | :---: |

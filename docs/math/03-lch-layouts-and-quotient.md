@@ -44,6 +44,7 @@ A_{\mathrm{lo}} = \bigoplus_{b \ge 1} \big((1 \oplus w_b) L_b \oplus w_b H_b\big
 ```
 
 *Exact preconditions:* HighRate, $`T = 16`$, zero spillover, no `GL8` conjugation, `stage_tw[3][0] == 0`, one worker per transform slab (independent slabs run concurrently; partial blocks zero-filled; used by both encode and fused verification).
+5. **Single-Pass $`T = 16`$ / $`T = 64`$ GFNI Algorithm 5 Decode:** For small-to-medium $`\mathbb{F}_{2^8}`$ HighRate stripes ($`T \in \{16, 64\}`$), fusing bulk block accumulation, Block-0 interpolation $`z = \mathrm{IFFT}_0(z_{\mathrm{eval}, 0})`$, and dirty-block forward recovery over L1d-resident tiles eliminates intermediate full-slab round-trips while keeping the exact algebraic result of Theorem 3.2.
 
 <a id="thm-alg5"></a>
 #### Theorem 3.2 — Unified Zero-Virtual-Padding Algorithm 5 (HighRate) & Dual Algorithm 4 (LowRate)
@@ -68,7 +69,7 @@ In $`\mathbb{F}_{2^b}^\times`$ ($`b \in \{8, 16\}`$), define the discrete-log ke
 C[i] \equiv \sum_{e \in \mathcal{E}} L[i \mathbin{\mathrm{xor}} e] \pmod{2^b - 1}
 ```
 
-computed by a Fast Walsh–Hadamard Transform (with exact inverse shift $`(2^n)^{-1} \equiv 2^{b-n} \pmod{2^b - 1}`$) simultaneously yields $`\log \Lambda(\omega_i)`$ on survivors ($`i \notin \mathcal{E}`$) and $`\log \Lambda'(\omega_i)`$ on erasures ($`i \in \mathcal{E}`$, since $`L[0] = 0`$ skips $`e = i`$). For $`E \ll N_{\mathrm{par}}`$, Cheetah combines dense-coset closed forms ($`s_k(\omega_i \oplus \omega_c)`$) with the **Tang–Han–Chen Coset-Partitioned Polynomial Bridge** ([Tang, Han & Chen, 2026](08-references.md#ref-thc2026)): evaluating $`\Lambda`$ on Coset 0 of size $`B_{\mathrm{loc}} = 2^\tau \ge E`$, interpolating $`\hat{\Lambda} = \Lambda \oplus \mathbf{1}_{E = B_{\mathrm{loc}}} s_\tau(X \oplus \gamma)`$ via one size-$`B_{\mathrm{loc}}`$ LCH-IFFT, differentiating via pure XORs, and evaluating only on needed cosets in $`O(B_{\mathrm{loc}} E + N_{\mathrm{par}} \log B_{\mathrm{loc}})`$.
+computed by a Fast Walsh–Hadamard Transform (with exact inverse shift $`(2^n)^{-1} \equiv 2^{b-n} \pmod{2^b - 1}`$) simultaneously yields $`\log \Lambda(\omega_i)`$ on survivors ($`i \notin \mathcal{E}`$) and $`\log \Lambda'(\omega_i)`$ on erasures ($`i \in \mathcal{E}`$, since $`L[0] = 0`$ skips $`e = i`$). In $`\mathbb{F}_{2^8}`$ ($`N_{\mathrm{par}} \le 256`$), every exact integer sum stays below $`2^{16}`$, enabling vectorized `int32_t` FWHT + mod-$`255`$ reduction (and direct GFNI XOR-log accumulation for small $`E`$) across SIMD backends with zero scalar inner loops. For $`E \ll N_{\mathrm{par}}`$ in $`\mathbb{F}_{2^{16}}`$, Cheetah combines dense-coset closed forms ($`s_k(\omega_i \oplus \omega_c)`$) with the **Tang–Han–Chen Coset-Partitioned Polynomial Bridge** ([Tang, Han & Chen, 2026](08-references.md#ref-thc2026)): evaluating $`\Lambda`$ on Coset 0 of size $`B_{\mathrm{loc}} = 2^\tau \ge E`$, interpolating $`\hat{\Lambda} = \Lambda \oplus \mathbf{1}_{E = B_{\mathrm{loc}}} s_\tau(X \oplus \gamma)`$ via one size-$`B_{\mathrm{loc}}`$ LCH-IFFT, differentiating via pure XORs, and evaluating only on needed cosets in $`O(B_{\mathrm{loc}} E + N_{\mathrm{par}} \log B_{\mathrm{loc}})`$.
 
 ### 3.7 Algebraic Fastpaths: 8-Way Barycentric, Single-Block & Sparse `w xor 1` FFT
 
