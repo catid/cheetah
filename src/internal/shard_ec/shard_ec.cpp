@@ -68,9 +68,7 @@ constexpr uint32_t kPrefixBmLen = 1024u;
 constexpr uint32_t kHgcdLeafDeg = 64u;
 constexpr uint32_t kMaxHgcdFrames = 24u;  // ceil(log2(2^24 / 64)) + 1 = 19; 24 gives margin.
 
-constexpr std::array<uint8_t, 8> kCantor8 = {
-    0x01u, 0xBCu, 0x5Cu, 0x0Cu, 0xAEu, 0x5Au, 0x0Eu, 0x84u
-};
+using cheetah_core::kCantor8;
 
 inline bool is_aligned64(const void* p) noexcept {
     return (reinterpret_cast<uintptr_t>(p) & uintptr_t{63u}) == 0u;
@@ -214,8 +212,8 @@ struct CompileTimeGF8Tables {
     std::array<uint8_t, 256> cb8_fwd{};
     std::array<uint8_t, 256> cb8_inv{};
     std::array<uint8_t, 256> as_solve8{};  // For Tr(tau)==0, t^2 ^ t == tau.
-    std::array<uint8_t, 256> exp_g3{};     // 0x03^j (matches Regime0DirectGF256 RAID-6).
-    std::array<uint8_t, 256> log_g3{};     // log_{0x03}(x) for x != 0.
+    std::array<uint8_t, 256> exp_g3{};     // kGF256Generator^j (matches Regime0DirectGF256 RAID-6).
+    std::array<uint8_t, 256> log_g3{};     // log_{kGF256Generator}(x) for x != 0.
     std::array<uint8_t, 256> sqrt8{};      // sqrt8[x^2] == x in GF(2^8).
     std::array<uint8_t, 256> cbrt8{};      // For nonzero cubes u, cbrt8[u]^3 == u; 0 otherwise.
 
@@ -247,7 +245,7 @@ struct CompileTimeGF8Tables {
         for (uint32_t j = 0u; j < 255u; ++j) {
             exp_g3[j] = cur;
             log_g3[cur] = static_cast<uint8_t>(j);
-            cur = gf256_mul(cur, 0x03u);
+            cur = gf256_mul(cur, kGF256Generator);
         }
         exp_g3[255] = 1u;
         log_g3[0] = 0u;
@@ -255,7 +253,7 @@ struct CompileTimeGF8Tables {
 };
 
 constexpr CompileTimeGF8Tables kGF8Tbl{};
-static_assert(gf256_square(0xBCu) == 0xBDu && gf256_mul(0xBCu, 0xBDu) == 1u);
+static_assert(gf256_square(kF4_W) == kF4_W2 && gf256_mul(kF4_W, kF4_W2) == 1u);
 static_assert(kGF8Tbl.sqrt8[gf256_square(0xA5u)] == 0xA5u);
 static_assert(gf256_mul(gf256_square(kGF8Tbl.cbrt8[1u]), kGF8Tbl.cbrt8[1u]) == 1u);
 
@@ -460,10 +458,10 @@ struct FieldOps {
         return true;
     }
 
-    // Multiply by embedded GF(2^8) primitive cube root of unity zeta = 0xBC (zeta^2 = 0xBD = zeta ^ 1).
+    // Multiply by embedded GF(2^8) primitive cube root of unity zeta = kF4_W (zeta^2 = kF4_W2 = zeta ^ 1).
     // Acts componentwise across base GF(2^8) coordinates for every valid tower (alpha, beta).
     inline uint32_t mul_zeta(uint32_t x) const noexcept {
-        constexpr uint8_t kZeta = 0xBCu;
+        constexpr uint8_t kZeta = kF4_W;
         if (bits == 8u) {
             return gf256_mul(kZeta, static_cast<uint8_t>(x));
         }

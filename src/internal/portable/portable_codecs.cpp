@@ -36,9 +36,7 @@ constexpr uint32_t kOrder8 = 256u;
 constexpr uint32_t kModulus8 = 255u;
 constexpr uint32_t kOrder16 = 65536u;
 constexpr uint32_t kModulus16 = 65535u;
-constexpr std::array<uint8_t, 8> kCantor8 = {
-    0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84
-};
+using cheetah_core::kCantor8;
 
 inline constexpr size_t align64(size_t n) noexcept {
     return (n + 63u) & ~size_t(63u);

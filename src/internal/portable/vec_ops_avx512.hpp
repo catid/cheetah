@@ -255,10 +255,10 @@ CHEETAH_FORCE_INLINE __m512i avx512_interleave_pkt(__m512i v, __m512i perm, __m5
     return _mm512_shuffle_epi8(_mm512_permutexvar_epi64(perm, v), shuf);
 }
 
-// Dynamic variable x variable GF(2^8) multiply over 0x11B (64B ZMM, strictly AVX512F+BW, 0 GFNI).
+// Dynamic variable x variable GF(2^8) multiply over 0x11D (64B ZMM, strictly AVX512F+BW, 0 GFNI).
 CHEETAH_FORCE_INLINE __m512i avx512_gf8_mul_dyn(__m512i a, __m512i b) noexcept {
     const __m512i zero = _mm512_setzero_si512();
-    const __m512i poly = _mm512_set1_epi8(0x1B);
+    const __m512i poly = _mm512_set1_epi8(0x1D);
     __m512i p = _mm512_maskz_mov_epi8(_mm512_cmpgt_epi8_mask(zero, b), a);
     for (int bit = 6; bit >= 0; --bit) {
         b = _mm512_add_epi8(b, b);
@@ -273,7 +273,7 @@ CHEETAH_FORCE_INLINE __m512i avx512_gf8_mul_dyn(__m512i a, __m512i b) noexcept {
 
 CHEETAH_FORCE_INLINE __m256i avx512_gf8_mul_dyn_256(__m256i a, __m256i b) noexcept {
     const __m256i zero = _mm256_setzero_si256();
-    const __m256i poly = _mm256_set1_epi8(0x1B);
+    const __m256i poly = _mm256_set1_epi8(0x1D);
     __m256i p = _mm256_maskz_mov_epi8(_mm256_cmpgt_epi8_mask(zero, b), a);
     for (int bit = 6; bit >= 0; --bit) {
         b = _mm256_add_epi8(b, b);
@@ -288,7 +288,7 @@ CHEETAH_FORCE_INLINE __m256i avx512_gf8_mul_dyn_256(__m256i a, __m256i b) noexce
 
 CHEETAH_FORCE_INLINE __m128i avx512_gf8_mul_dyn_128(__m128i a, __m128i b) noexcept {
     const __m128i zero = _mm_setzero_si128();
-    const __m128i poly = _mm_set1_epi8(0x1B);
+    const __m128i poly = _mm_set1_epi8(0x1D);
     __m128i p = _mm_maskz_mov_epi8(_mm_cmpgt_epi8_mask(zero, b), a);
     for (int bit = 6; bit >= 0; --bit) {
         b = _mm_add_epi8(b, b);
@@ -2758,7 +2758,7 @@ struct Avx512LutOps {
     static CHEETAH_FORCE_INLINE uint8_t avx512_bs_reduce8(__m512i a7, __m512i a6, __m512i a5, __m512i a4,
                                                           __m512i a3, __m512i a2, __m512i a1, __m512i a0) noexcept {
         auto xt = [](uint8_t x) noexcept -> uint8_t {
-            return static_cast<uint8_t>((x << 1u) ^ ((x & 0x80u) ? 0x1Bu : 0u));
+            return static_cast<uint8_t>((x << 1u) ^ ((x & 0x80u) ? 0x1Du : 0u));
         };
         uint8_t r = avx512_h_xor_u8(a7);
         r = static_cast<uint8_t>(xt(r) ^ avx512_h_xor_u8(a6));

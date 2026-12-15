@@ -13,14 +13,14 @@ namespace cheetah_core {
 
 // ============================================================================
 // Quadratic Tower GF(2^16) = GF(2^8)[u] / (u^2 + u + alpha)
-// where GF(2^8) = F_2[x]/(x^8 + x^4 + x^3 + x + 1) (0x11B) and
+// where GF(2^8) = F_2[x]/(x^8 + x^4 + x^3 + x^2 + 1) (0x11D) and
 // Tr_{GF(2^8)/F_2}(alpha) = 1 (128 valid choices of alpha).
 //
 // Packed uint16_t layout: a = a0 + a1*u  <->  uint16_t(a0) | (uint16_t(a1) << 8).
 // Base subfield GF(2^8) embeds as a1 == 0 (values 0x0000 .. 0x00FF).
 // ============================================================================
 
-inline constexpr uint8_t kDefaultTowerAlpha = 0x20;  // x^5: smallest alpha with Tr(alpha) == 1 in 0x11B
+inline constexpr uint8_t kDefaultTowerAlpha = 0x20;  // x^5: unique power-of-2 alpha with Tr(alpha) == 1 in 0x11D
 
 static inline constexpr bool gf65536_is_valid_alpha(uint8_t alpha) noexcept {
     return gf256_trace(alpha) == 1u;
@@ -570,9 +570,9 @@ struct TowerTwiddleVec {
 static CHEETAH_FORCE_INLINE TowerTwiddleVec tower_broadcast_twiddle(
     const TowerTwiddle& tw) noexcept {
     return TowerTwiddleVec{
-        gf256_broadcast_u8(tw.k0),
-        gf256_broadcast_u8(tw.k1),
-        gf256_broadcast_u8(tw.k2),
+        gf256_mulmat_256(tw.k0),
+        gf256_mulmat_256(tw.k1),
+        gf256_mulmat_256(tw.k2),
         tw.kind,
     };
 }
@@ -587,29 +587,34 @@ static CHEETAH_FORCE_INLINE PlanarVec32 tower_frobenius_vec(PlanarVec32 a) noexc
     return PlanarVec32{_mm256_xor_si256(a.lo, a.hi), a.hi};
 }
 
-// General 3-vgf2p8mulb constant twiddle multiply (3 muls, 3 XORs).
+// General 3-vgf2p8affineqb constant twiddle multiply over 0x11D (3 muls, 3 XORs).
 static CHEETAH_FORCE_INLINE PlanarVec32 tower_mul_general_vec(
     PlanarVec32 a, __m256i vk0, __m256i vk1, __m256i vk2) noexcept {
     const __m256i s = _mm256_xor_si256(a.lo, a.hi);
-    const __m256i p0 = _mm256_gf2p8mul_epi8(a.lo, vk0);
-    const __m256i p1 = _mm256_gf2p8mul_epi8(a.hi, vk1);
-    const __m256i p2 = _mm256_gf2p8mul_epi8(s, vk2);
+    const __m256i p0 = gf256_mul_m256(a.lo, vk0);
+    const __m256i p1 = gf256_mul_m256(a.hi, vk1);
+    const __m256i p2 = gf256_mul_m256(s, vk2);
     return PlanarVec32{_mm256_xor_si256(p0, p1), _mm256_xor_si256(p0, p2)};
 }
 
-// Dynamic planar multiplication of two arbitrary GF(2^16) vectors (4 vgf2p8mulb).
+// Dynamic planar multiplication of two arbitrary GF(2^16) vectors over 0x11D.
+// valpha_mat MUST be gf256_mulmat_256(alpha).
 static CHEETAH_FORCE_INLINE PlanarVec32 tower_mul_dynamic_vec(
-    PlanarVec32 a, PlanarVec32 b, __m256i valpha) noexcept {
-    const __m256i sa = _mm256_xor_si256(a.lo, a.hi);
-    const __m256i sb = _mm256_xor_si256(b.lo, b.hi);
-    const __m256i p0 = _mm256_gf2p8mul_epi8(a.lo, b.lo);
-    const __m256i a1b1 = _mm256_gf2p8mul_epi8(a.hi, b.hi);
-    const __m256i p1 = _mm256_gf2p8mul_epi8(a1b1, valpha);
-    const __m256i p2 = _mm256_gf2p8mul_epi8(sa, sb);
+    PlanarVec32 a, PlanarVec32 b, __m256i valpha_mat) noexcept {
+    const __m256i iso = _mm256_set1_epi64x(static_cast<long long>(kPascalIso11B11D));
+    const __m256i ta0 = _mm256_gf2p8affine_epi64_epi8(a.lo, iso, 0);
+    const __m256i ta1 = _mm256_gf2p8affine_epi64_epi8(a.hi, iso, 0);
+    const __m256i tb0 = _mm256_gf2p8affine_epi64_epi8(b.lo, iso, 0);
+    const __m256i tb1 = _mm256_gf2p8affine_epi64_epi8(b.hi, iso, 0);
+    const __m256i p0 = _mm256_gf2p8affine_epi64_epi8(_mm256_gf2p8mul_epi8(ta0, tb0), iso, 0);
+    const __m256i a1b1 = _mm256_gf2p8affine_epi64_epi8(_mm256_gf2p8mul_epi8(ta1, tb1), iso, 0);
+    const __m256i p1 = gf256_mul_m256(a1b1, valpha_mat);
+    const __m256i p2 = _mm256_gf2p8affine_epi64_epi8(
+        _mm256_gf2p8mul_epi8(_mm256_xor_si256(ta0, ta1), _mm256_xor_si256(tb0, tb1)), iso, 0);
     return PlanarVec32{_mm256_xor_si256(p0, p1), _mm256_xor_si256(p0, p2)};
 }
 
-// Compile-time specialized planar twiddle multiply for every TwiddleKind.
+// Compile-time specialized planar twiddle multiply for every TwiddleKind (0x11D).
 template <TwiddleKind Kind>
 static CHEETAH_FORCE_INLINE PlanarVec32 tower_mul_twiddle_vec(
     PlanarVec32 a, __m256i vk0, __m256i vk1, __m256i vk2) noexcept {
@@ -619,47 +624,47 @@ static CHEETAH_FORCE_INLINE PlanarVec32 tower_mul_twiddle_vec(
     } else if constexpr (Kind == TwiddleKind::One) {
         return a;
     } else if constexpr (Kind == TwiddleKind::Subfield) {
-        return PlanarVec32{_mm256_gf2p8mul_epi8(a.lo, vk0), _mm256_gf2p8mul_epi8(a.hi, vk0)};
+        return PlanarVec32{gf256_mul_m256(a.lo, vk0), gf256_mul_m256(a.hi, vk0)};
     } else if constexpr (Kind == TwiddleKind::ImaginaryUnitW1) {
-        return PlanarVec32{_mm256_gf2p8mul_epi8(a.hi, vk1), _mm256_xor_si256(a.lo, a.hi)};
+        return PlanarVec32{gf256_mul_m256(a.hi, vk1), _mm256_xor_si256(a.lo, a.hi)};
     } else if constexpr (Kind == TwiddleKind::ImaginaryUnitK1) {
         const __m256i s = _mm256_xor_si256(a.lo, a.hi);
-        return PlanarVec32{a.hi, _mm256_gf2p8mul_epi8(s, vk2)};
+        return PlanarVec32{a.hi, gf256_mul_m256(s, vk2)};
     } else if constexpr (Kind == TwiddleKind::Imaginary) {
         const __m256i s = _mm256_xor_si256(a.lo, a.hi);
-        return PlanarVec32{_mm256_gf2p8mul_epi8(a.hi, vk1), _mm256_gf2p8mul_epi8(s, vk2)};
+        return PlanarVec32{gf256_mul_m256(a.hi, vk1), gf256_mul_m256(s, vk2)};
     } else if constexpr (Kind == TwiddleKind::DiagonalUnit) {
-        const __m256i p1 = _mm256_gf2p8mul_epi8(a.hi, vk1);
+        const __m256i p1 = gf256_mul_m256(a.hi, vk1);
         return PlanarVec32{_mm256_xor_si256(a.lo, p1), a.lo};
     } else if constexpr (Kind == TwiddleKind::DiagonalUnitK1) {
-        const __m256i p0 = _mm256_gf2p8mul_epi8(a.lo, vk0);
+        const __m256i p0 = gf256_mul_m256(a.lo, vk0);
         return PlanarVec32{_mm256_xor_si256(p0, a.hi), p0};
     } else if constexpr (Kind == TwiddleKind::Diagonal) {
-        const __m256i p0 = _mm256_gf2p8mul_epi8(a.lo, vk0);
-        const __m256i p1 = _mm256_gf2p8mul_epi8(a.hi, vk1);
+        const __m256i p0 = gf256_mul_m256(a.lo, vk0);
+        const __m256i p1 = gf256_mul_m256(a.hi, vk1);
         return PlanarVec32{_mm256_xor_si256(p0, p1), p0};
     } else if constexpr (Kind == TwiddleKind::UnitK0K1) {
         const __m256i s = _mm256_xor_si256(a.lo, a.hi);
-        const __m256i p2 = _mm256_gf2p8mul_epi8(s, vk2);
+        const __m256i p2 = gf256_mul_m256(s, vk2);
         return PlanarVec32{s, _mm256_xor_si256(a.lo, p2)};
     } else if constexpr (Kind == TwiddleKind::UnitK1K2) {
-        const __m256i p0 = _mm256_gf2p8mul_epi8(a.lo, vk0);
+        const __m256i p0 = gf256_mul_m256(a.lo, vk0);
         const __m256i c0 = _mm256_xor_si256(p0, a.hi);
         return PlanarVec32{c0, _mm256_xor_si256(c0, a.lo)};
     } else if constexpr (Kind == TwiddleKind::UnitK0) {
         const __m256i s = _mm256_xor_si256(a.lo, a.hi);
-        const __m256i p1 = _mm256_gf2p8mul_epi8(a.hi, vk1);
-        const __m256i p2 = _mm256_gf2p8mul_epi8(s, vk2);
+        const __m256i p1 = gf256_mul_m256(a.hi, vk1);
+        const __m256i p2 = gf256_mul_m256(s, vk2);
         return PlanarVec32{_mm256_xor_si256(a.lo, p1), _mm256_xor_si256(a.lo, p2)};
     } else if constexpr (Kind == TwiddleKind::UnitK1) {
         const __m256i s = _mm256_xor_si256(a.lo, a.hi);
-        const __m256i p0 = _mm256_gf2p8mul_epi8(a.lo, vk0);
-        const __m256i p2 = _mm256_gf2p8mul_epi8(s, vk2);
+        const __m256i p0 = gf256_mul_m256(a.lo, vk0);
+        const __m256i p2 = gf256_mul_m256(s, vk2);
         return PlanarVec32{_mm256_xor_si256(p0, a.hi), _mm256_xor_si256(p0, p2)};
     } else if constexpr (Kind == TwiddleKind::UnitK2) {
         const __m256i s = _mm256_xor_si256(a.lo, a.hi);
-        const __m256i p0 = _mm256_gf2p8mul_epi8(a.lo, vk0);
-        const __m256i p1 = _mm256_gf2p8mul_epi8(a.hi, vk1);
+        const __m256i p0 = gf256_mul_m256(a.lo, vk0);
+        const __m256i p1 = gf256_mul_m256(a.hi, vk1);
         return PlanarVec32{_mm256_xor_si256(p0, p1), _mm256_xor_si256(p0, s)};
     } else {
         return tower_mul_general_vec(a, vk0, vk1, vk2);

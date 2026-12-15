@@ -1587,7 +1587,7 @@ void test_wave1_c2a_zero_ws_growth_and_reusable_plan() {
                      ParallelStrategy::Hybrid2DCCD, ParallelStrategy::ShardChunkParallel});
 
     auto make_r1_sc = [](uint32_t N, uint32_t K, uint32_t nt, uint32_t cb, ParallelStrategy st) {
-        constexpr uint8_t kCantor8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+        constexpr uint8_t kCantor8[8] = {0x01, 0xD7, 0x4E, 0x0A, 0xC5, 0x48, 0x09, 0xFA};
         ScheduleConfig sc{};
         sc.family = CodecFamily::Regime1_LCH_GF256;
         sc.N = N;

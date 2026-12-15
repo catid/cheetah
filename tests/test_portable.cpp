@@ -1948,7 +1948,7 @@ static void test_cycle1_c3d_and_shear(const std::vector<IsaEntry>& isas) {
 
     // ------------------------------------------------------------------------
     // A. Exhaustive 1,024 Binary Basis Pair (32 x 32) Mathematical Proof of
-    //    C-3d W3 AArch64 PMULL.P8 Deferred-0x11B-Reduction Toom-2.5 & Sub16!
+    //    C-3d W3 AArch64 PMULL.P8 Deferred-0x11D-Reduction Toom-2.5 & Sub16!
     // ------------------------------------------------------------------------
     {
         auto clmul8 = [](uint8_t a, uint8_t b, uint8_t& lo, uint8_t& hi) noexcept {
@@ -1962,8 +1962,8 @@ static void test_cycle1_c3d_and_shear(const std::vector<IsaEntry>& isas) {
             hi = static_cast<uint8_t>(acc >> 8u);
         };
         auto neon_reduce_p16 = [](uint8_t lo, uint8_t hi) noexcept -> uint8_t {
-            // Exact model of neon_reduce_pmull_p8: lo ^ gf8_mul(0x1B, hi)
-            return static_cast<uint8_t>(lo ^ cheetah_core::gf256_mul(0x1Bu, hi));
+            // Exact model of neon_reduce_pmull_p8: lo ^ gf8_mul(0x1D, hi)
+            return static_cast<uint8_t>(lo ^ cheetah_core::gf256_mul(0x1Du, hi));
         };
         auto pmull_acc = [&](uint8_t& lo, uint8_t& hi, uint8_t a, uint8_t b) noexcept {
             uint8_t plo = 0u, phi = 0u;
@@ -1981,13 +1981,14 @@ static void test_cycle1_c3d_and_shear(const std::vector<IsaEntry>& isas) {
                 clmul8(v, c, lo, hi);
                 return neon_reduce_p16(lo, hi);
             };
-            const uint8_t m1 = pm8(a1, 0x3Au);
-            const uint8_t m3 = pm8(a3, 0x3Au);
+            // Exact 0x11D Toom-2.5 evaluation constants (invA=0x6C, zeta=0xD7, gamma=0x2E)
+            const uint8_t m1 = pm8(a1, 0x6Cu);
+            const uint8_t m3 = pm8(a3, 0x6Cu);
             const uint8_t bz = static_cast<uint8_t>(a2 ^ m3);
-            const uint8_t mz = pm8(bz, 0xBCu);
+            const uint8_t mz = pm8(bz, 0xD7u);
             const uint8_t s23 = static_cast<uint8_t>(a2 ^ a3);
-            const uint8_t mg1 = pm8(static_cast<uint8_t>(m1 ^ s23), 0xC5u);
-            const uint8_t mg2 = pm8(m3, 0xC5u);
+            const uint8_t mg1 = pm8(static_cast<uint8_t>(m1 ^ s23), 0x2Eu);
+            const uint8_t mg2 = pm8(m3, 0x2Eu);
             const uint8_t e3 = static_cast<uint8_t>(a0 ^ m1 ^ mz);
             const uint8_t e5 = static_cast<uint8_t>(a0 ^ a1 ^ a3 ^ mg1);
             ev[0] = a0;
@@ -2006,32 +2007,33 @@ static void test_cycle1_c3d_and_shear(const std::vector<IsaEntry>& isas) {
             const uint8_t p34 = static_cast<uint8_t>(p[3] ^ p[4]);
             const uint8_t p56 = static_cast<uint8_t>(p[5] ^ p[6]);
             uint8_t lo = 0u, hi = 0u;
-            pmull_acc(lo, hi, p[0], 0x80u);
-            pmull_acc(lo, hi, p[2], 0xF3u);
-            pmull_acc(lo, hi, p[3], 0xBCu);
-            pmull_acc(lo, hi, p[5], 0x40u);
-            pmull_acc(lo, hi, p[6], 0x7Cu);
-            const uint8_t c0 = static_cast<uint8_t>(p[4] ^ neon_reduce_p16(lo, hi));
+            pmull_acc(lo, hi, p[0], 0xBDu);
+            pmull_acc(lo, hi, p[2], 0x89u);
+            pmull_acc(lo, hi, p[3], 0x03u);
+            pmull_acc(lo, hi, p[4], 0x67u);
+            pmull_acc(lo, hi, p[5], 0xBEu);
+            pmull_acc(lo, hi, p[6], 0x66u);
+            const uint8_t c0 = neon_reduce_p16(lo, hi);
 
             lo = 0u; hi = 0u;
-            pmull_acc(lo, hi, p[0], 0xC5u);
-            pmull_acc(lo, hi, p[2], 0x7Du);
-            pmull_acc(lo, hi, p[3], 0x61u);
-            pmull_acc(lo, hi, p[4], 0x63u);
-            pmull_acc(lo, hi, p[5], 0x76u);
-            pmull_acc(lo, hi, p[6], 0xB1u);
+            pmull_acc(lo, hi, p[0], 0x2Eu);
+            pmull_acc(lo, hi, p[2], 0x69u);
+            pmull_acc(lo, hi, p[3], 0x4Du);
+            pmull_acc(lo, hi, p[4], 0xF4u);
+            pmull_acc(lo, hi, p[5], 0x19u);
+            pmull_acc(lo, hi, p[6], 0x8Eu);
             const uint8_t c1 = neon_reduce_p16(lo, hi);
 
             lo = 0u; hi = 0u;
-            pmull_acc(lo, hi, p01, 0x80u);
-            pmull_acc(lo, hi, p34, 0xBDu);
-            pmull_acc(lo, hi, p56, 0x3Cu);
+            pmull_acc(lo, hi, p01, 0xBDu);
+            pmull_acc(lo, hi, p34, 0x64u);
+            pmull_acc(lo, hi, p56, 0xD8u);
             const uint8_t c2 = neon_reduce_p16(lo, hi);
 
             lo = 0u; hi = 0u;
-            pmull_acc(lo, hi, p01, 0xC5u);
-            pmull_acc(lo, hi, p34, 0x02u);
-            pmull_acc(lo, hi, p56, 0xC7u);
+            pmull_acc(lo, hi, p01, 0x2Eu);
+            pmull_acc(lo, hi, p34, 0xB9u);
+            pmull_acc(lo, hi, p56, 0x97u);
             const uint8_t c3 = neon_reduce_p16(lo, hi);
 
             return static_cast<uint32_t>(c0) |
@@ -3307,6 +3309,185 @@ static void run_bench_ab(const std::vector<IsaEntry>& isas) {
     }
 }
 
+void test_gf256_0x11d_exhaustive_65536_cross_isa(const std::vector<IsaEntry>& isas) {
+    using namespace cheetah_core;
+
+    // 1. Canonical 0x11D field & Artin-Schreier Cantor tower axioms
+    CHECK_TRUE(kGF256Poly == 0x11Du, "0x11D poly mismatch");
+    CHECK_TRUE(kGF256Generator == 0x02u, "0x11D generator must be 0x02");
+    CHECK_TRUE(kF4_W == 0xD7u && kF4_W2 == 0xD6u, "0x11D F4 roots mismatch");
+    constexpr uint8_t kExpCantor8[8] = {0x01u, 0xD7u, 0x4Eu, 0x0Au, 0xC5u, 0x48u, 0x09u, 0xFAu};
+    for (size_t j = 0u; j < 8u; ++j) {
+        CHECK_TRUE(kCantor8[j] == kExpCantor8[j], "0x11D Cantor8 basis mismatch");
+    }
+
+    auto ref_mul_11d = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
+        uint8_t p = 0u;
+        for (int k = 0; k < 8; ++k) {
+            if ((b & 1u) != 0u) p ^= a;
+            const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
+            a = static_cast<uint8_t>(a << 1u);
+            if (hi != 0u) a ^= 0x1Du;
+            b >>= 1u;
+        }
+        return p;
+    };
+    auto ref_mul_11b = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
+        uint8_t p = 0u;
+        for (int k = 0; k < 8; ++k) {
+            if ((b & 1u) != 0u) p ^= a;
+            const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
+            a = static_cast<uint8_t>(a << 1u);
+            if (hi != 0u) a ^= 0x1Bu;
+            b >>= 1u;
+        }
+        return p;
+    };
+
+    // ord(0x02) == 255 in GF(2^8)/0x11D
+    uint8_t cur = 1u;
+    for (uint32_t e = 1u; e <= 255u; ++e) {
+        cur = ref_mul_11d(cur, 0x02u);
+        if (e < 255u) {
+            CHECK_TRUE(cur != 1u, "ord(0x02) < 255 in 0x11D");
+        } else {
+            CHECK_TRUE(cur == 1u, "0x02^255 != 1 in 0x11D");
+        }
+    }
+
+    // Tr_{GF(2^8)/0x11D}(0x20) == 1
+    {
+        uint8_t tr = 0u, sq = kDefaultTowerAlpha;
+        for (int i = 0; i < 8; ++i) {
+            tr ^= sq;
+            sq = ref_mul_11d(sq, sq);
+        }
+        CHECK_TRUE(tr == 1u, "Tr_0x11D(0x20) != 1");
+    }
+    // Tr_{GF(2^16)}(0x2000) == 1
+    {
+        uint16_t tr16 = 0u, sq16 = kDefaultTowerBeta;
+        for (int i = 0; i < 16; ++i) {
+            tr16 ^= sq16;
+            sq16 = tower_mul(sq16, sq16, kDefaultTowerAlpha);
+        }
+        CHECK_TRUE(tr16 == 1u, "Tr_GF16(0x2000) != 1");
+    }
+
+    // 2. Exhaustive 65,536-pair verification: gf256_mul, gf256_inv, kGF256MulMat11D,
+    //    kPascalIso11B11D ring isomorphism + involution, and NEON 2-step vmull_p8(0x1D) model.
+    auto clmul8 = [](uint8_t a, uint8_t b) noexcept -> uint16_t {
+        uint16_t acc = 0u;
+        for (unsigned bit = 0u; bit < 8u; ++bit) {
+            if (((b >> bit) & 1u) != 0u) acc ^= static_cast<uint16_t>(static_cast<uint16_t>(a) << bit);
+        }
+        return acc;
+    };
+    std::array<uint8_t, 16> red_lo{}, red_hi{};
+    for (uint32_t n = 0u; n < 16u; ++n) {
+        red_lo[n] = ref_mul_11d(0x1Du, static_cast<uint8_t>(n));
+        red_hi[n] = ref_mul_11d(0x1Du, static_cast<uint8_t>(n << 4u));
+    }
+    auto neon_2step_mul = [&](uint8_t a, uint8_t b) noexcept -> uint8_t {
+        const uint16_t p = clmul8(a, b);
+        const uint8_t lo = static_cast<uint8_t>(p & 0xFFu);
+        const uint8_t hi = static_cast<uint8_t>(p >> 8u);
+        return static_cast<uint8_t>(lo ^ red_lo[hi & 0x0Fu] ^ red_hi[hi >> 4u]);
+    };
+
+    for (uint32_t a = 0u; a < 256u; ++a) {
+        const uint8_t ua = static_cast<uint8_t>(a);
+        const uint8_t ta = gf256_affine_eval_scalar(ua, kPascalIso11B11D, 0u);
+        CHECK_TRUE(gf256_affine_eval_scalar(ta, kPascalIso11B11D, 0u) == ua, "T^2 != I");
+        if (a == 0u) {
+            CHECK_TRUE(gf256_inv(0u) == 0u, "inv(0) != 0");
+        } else {
+            const uint8_t inv = gf256_inv(ua);
+            CHECK_TRUE(ref_mul_11d(ua, inv) == 1u, "a * inv(a) != 1 in 0x11D");
+        }
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            const uint8_t ub = static_cast<uint8_t>(b);
+            const uint8_t want = ref_mul_11d(ua, ub);
+            CHECK_TRUE(gf256_mul(ua, ub) == want, "gf256_mul mismatch");
+            CHECK_TRUE(gf256_affine_eval_scalar(ua, kGF256MulMat11D[ub], 0u) == want,
+                       "kGF256MulMat11D mismatch");
+            const uint8_t tb = gf256_affine_eval_scalar(ub, kPascalIso11B11D, 0u);
+            const uint8_t prod_11b = ref_mul_11b(ta, tb);
+            CHECK_TRUE(gf256_affine_eval_scalar(prod_11b, kPascalIso11B11D, 0u) == want,
+                       "Pascal T isomorphism mismatch");
+            CHECK_TRUE(neon_2step_mul(ua, ub) == want, "NEON 2-step vmull_p8(0x1D) mismatch");
+        }
+    }
+
+    // 3. Exhaustive 65,536-pair LIVE HARDWARE kernel parity across ALL host ISAs
+    //    (portable SCALAR/SSSE3/AVX2/AVX512/NEON + native AVX2_GFNI & AVX512_GFNI)!
+    struct SecEntry {
+        const char* name;
+        const shard_ec::ShardECKernelTable* tbl;
+    };
+    std::vector<SecEntry> sec_list;
+    for (const auto& e : isas) {
+        if (e.sec) sec_list.push_back({e.kt->isa_name, e.sec});
+    }
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+        sec_list.push_back({"AVX2_GFNI", &shard_ec::get_shard_ec_kernels_gfni()});
+    }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+        sec_list.push_back({"AVX512_GFNI", &shard_ec::get_shard_ec_kernels_avx512_gfni()});
+    }
+# endif
+#endif
+
+    alignas(64) uint8_t all256[256];
+    for (uint32_t i = 0u; i < 256u; ++i) all256[i] = static_cast<uint8_t>(i);
+    std::vector<uint8_t> a_all(65536u), b_all(65536u), exp_all(65536u);
+    for (uint32_t a = 0u; a < 256u; ++a) {
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            const size_t idx = static_cast<size_t>(a) * 256u + b;
+            a_all[idx] = static_cast<uint8_t>(a);
+            b_all[idx] = static_cast<uint8_t>(b);
+            exp_all[idx] = ref_mul_11d(static_cast<uint8_t>(a), static_cast<uint8_t>(b));
+        }
+    }
+
+    for (const auto& se : sec_list) {
+        // Constant-scalar scale_gf8 (covers VGF2P8AFFINEQB + split-nibble LUTs across all 65,536 pairs)
+        alignas(64) uint8_t out[256], out_xor[256];
+        for (uint32_t c = 0u; c < 256u; ++c) {
+            se.tbl->scale_gf8(out, all256, 256u, static_cast<uint8_t>(c), false);
+            for (uint32_t x = 0u; x < 256u; ++x) out_xor[x] = static_cast<uint8_t>(x ^ 0xA5u);
+            se.tbl->scale_gf8(out_xor, all256, 256u, static_cast<uint8_t>(c), true);
+            for (uint32_t x = 0u; x < 256u; ++x) {
+                const uint8_t want = exp_all[static_cast<size_t>(x) * 256u + c];
+                CHECK_TRUE(out[x] == want, "scale_gf8(overwrite) 0x11D mismatch");
+                CHECK_TRUE(out_xor[x] == static_cast<uint8_t>((x ^ 0xA5u) ^ want),
+                           "scale_gf8(xor) 0x11D mismatch");
+            }
+        }
+        // Dynamic-vector pointwise_mul_gf8 (covers T-conjugated VGF2P8MULB across all 65,536 pairs)
+        std::vector<uint8_t> dst = a_all;
+        se.tbl->pointwise_mul_gf8(dst.data(), b_all.data(), 65536u);
+        CHECK_TRUE(std::memcmp(dst.data(), exp_all.data(), 65536u) == 0,
+                   "pointwise_mul_gf8 65536-pair 0x11D mismatch");
+
+        // Chien root search over all 256 GF(2^8) elements: (x ^ 0x37)(x ^ 0xC9) = x^2 ^ 0xFE*x ^ mul(0x37,0xC9)
+        const uint8_t r0 = 0x37u, r1 = 0xC9u;
+        const uint8_t poly[3] = {ref_mul_11d(r0, r1), static_cast<uint8_t>(r0 ^ r1), 1u};
+        uint64_t rbits[4] = {};
+        se.tbl->eval_poly_gf8_256(poly, 3u, rbits);
+        uint64_t exp_bits[4] = {};
+        exp_bits[r0 >> 6u] |= (uint64_t{1u} << (r0 & 63u));
+        exp_bits[r1 >> 6u] |= (uint64_t{1u} << (r1 & 63u));
+        for (int q = 0; q < 4; ++q) {
+            CHECK_TRUE(rbits[q] == exp_bits[q], "eval_poly_gf8_256 0x11D mismatch");
+        }
+    }
+    std::printf("[PASS] test_gf256_0x11d_exhaustive_65536_cross_isa (%zu live hardware ISAs, 65,536 pairs)\n",
+                sec_list.size());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3329,6 +3510,7 @@ int main(int argc, char** argv) {
     for (const auto& e : isas) std::printf(" %s", e.kt->isa_name);
     std::printf("\n");
 
+    test_gf256_0x11d_exhaustive_65536_cross_isa(isas);
     test_deinterleave_and_gf16_matmul(isas);
     test_fwht_mod65535(isas);
     test_r2b32_barycentric(isas);

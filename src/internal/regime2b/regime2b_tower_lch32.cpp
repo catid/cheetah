@@ -56,7 +56,7 @@ inline uint32_t sec_isa_tier_from_r2b32_name(const char* name) noexcept {
     return 1u;
 }
 
-constexpr uint8_t kCantor8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+using cheetah_core::kCantor8;
 constexpr uint32_t kMaxPhiLCH32Dim = 24u;
 constexpr uint32_t kMaxPhiLCH32Cap = uint32_t{1} << kMaxPhiLCH32Dim;  // 16,777,216
 constexpr uint32_t kDimBuf = kMaxPhiLCH32Dim + 2u;                    // 26 (safe j+1 <= 24)

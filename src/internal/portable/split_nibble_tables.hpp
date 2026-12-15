@@ -1,6 +1,6 @@
 #pragma once
 
-// Zero-STL, zero-COMDAT compile-time split-nibble GF(2^8) tables over AES 0x11B.
+// Zero-STL, zero-COMDAT compile-time split-nibble GF(2^8) tables over RS 0x11D.
 // Placed inside an anonymous namespace so every leaf ISA TU gets private .rodata
 // with ZERO weak/COMDAT symbols.
 
@@ -10,7 +10,7 @@ namespace {
 
 constexpr uint8_t sn_gf256_xtime(uint8_t x) noexcept {
     const uint8_t s = static_cast<uint8_t>(x << 1u);
-    return (x & 0x80u) ? static_cast<uint8_t>(s ^ 0x1Bu) : s;
+    return (x & 0x80u) ? static_cast<uint8_t>(s ^ 0x1Du) : s;
 }
 
 struct SplitNibbleTables {
@@ -97,9 +97,9 @@ constexpr NibblePairTable build_nibble_pair_table(const SplitNibbleTables& src) 
 
 static constexpr NibblePairTable kNibblePairTbl = build_nibble_pair_table(kSplitNibbleTbl);
 
-static_assert((kSplitNibbleTbl.lo[0x57][0x3] ^ kSplitNibbleTbl.hi[0x57][0x8]) == 0xC1u);
-static_assert((kNibblePairTbl.entry[0x57].lo[0x3] ^ kNibblePairTbl.entry[0x57].hi[0x8]) == 0xC1u);
-static_assert((kSplitNibbleTbl.lo[0xCA][0x3] ^ kSplitNibbleTbl.hi[0xCA][0x5]) == 0x01u);
+static_assert((kSplitNibbleTbl.lo[0x57][0x3] ^ kSplitNibbleTbl.hi[0x57][0x8]) == 0x31u);
+static_assert((kNibblePairTbl.entry[0x57].lo[0x3] ^ kNibblePairTbl.entry[0x57].hi[0x8]) == 0x31u);
+static_assert((kSplitNibbleTbl.lo[0x53][0xCu] ^ kSplitNibbleTbl.hi[0x53][0x8u]) == 0x01u);
 
 // Exact scalar evaluation of VGF2P8AFFINEQB(x, mat, 0) for split-nibble LUT setup.
 inline uint8_t sn_affine_eval_byte(uint8_t x, uint64_t mat) noexcept {

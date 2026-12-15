@@ -308,7 +308,7 @@ inline ScheduleConfig make_portable_r1_config(uint32_t N,
                                               ParallelStrategy strategy,
                                               uint32_t num_threads,
                                               uint32_t chunk_bytes) noexcept {
-    constexpr uint8_t kCantor8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+    using cheetah_core::kCantor8;
     ScheduleConfig sc{};
     sc.family = CodecFamily::Regime1_LCH_GF256;
     sc.N = N;
@@ -343,7 +343,7 @@ inline ScheduleConfig make_portable_r2b_config(uint32_t N,
                                                ParallelStrategy strategy,
                                                uint32_t num_threads,
                                                uint32_t chunk_bytes) noexcept {
-    constexpr uint8_t kCantor8[8] = {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+    using cheetah_core::kCantor8;
     ScheduleConfig sc{};
     sc.family = CodecFamily::Regime2B_TowerLCH;
     sc.N = N;

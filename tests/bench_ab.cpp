@@ -28,10 +28,19 @@
 #include <vector>
 
 #include "core/codec_api.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 #include "core/regime1_gf256_lch.hpp"
 #include "core/repair_contract.hpp"
 #include "core/topology.hpp"
 #include "portable/portable_factory.hpp"
+#include "regime2b/regime2b_tower_lch32.hpp"
+
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+#include "core/regime0_direct.hpp"
+#include "core/regime2b_tower_lch.hpp"
+#include "regime2b/regime2b32_kernels_gfni.hpp"
+#endif
 
 namespace cheetah_internal {
 bool isa_is_available(CheetahCpuIsa isa) noexcept;
@@ -361,48 +370,146 @@ int run_prepared_decode_bench(const Config& cfg) {
                      cheetah_isa_name(isa));
         return 1;
     }
-    // Use portable codec directly for internal PreparedRepairPlan / SharedDecodePlan (7.5a) bench
-    // when requested ISA is non-GFNI; fall back to scalar/AVX2 portable otherwise, verifying BOTH
-    // compile-time kernel presence and runtime host CPU support before executing any SIMD kernel.
-    CheetahCpuIsa port_isa = isa;
-    if (port_isa == CHEETAH_ISA_AVX512_GFNI || port_isa == CHEETAH_ISA_AVX2_GFNI) {
-#if defined(CHEETAH_HAS_AVX512_PORTABLE)
-        if (port_isa == CHEETAH_ISA_AVX512_GFNI &&
-            cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512)) {
-            port_isa = CHEETAH_ISA_AVX512;
-        } else
-#endif
-        {
-            port_isa = cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2) ? CHEETAH_ISA_AVX2
-                                                                            : CHEETAH_ISA_SCALAR;
-        }
-    }
-    if (!cheetah_internal::isa_is_available(port_isa) ||
-        !portable::get_portable_kernels_for_isa(port_isa)) {
-        if (cfg.isa != CHEETAH_ISA_AUTO) {
-            std::fprintf(stderr, "ERROR: portable backend for ISA %s is unavailable on this host\n",
-                         cheetah_isa_name(port_isa));
-            return 1;
-        }
-        port_isa = CHEETAH_ISA_SCALAR;
-    }
 
     ScheduleConfig sc{};
-    sc.family = (N <= 256u && (R <= 4u || K <= 4u)) ? CodecFamily::Regime0_AffineGFNI
-                : (N <= 256u)                       ? CodecFamily::Regime1_LCH_GF256
-                                                    : CodecFamily::Regime2B_TowerLCH;
+    if (cfg.engine == CHEETAH_ENGINE_DIRECT) {
+        sc.family = CodecFamily::Regime0_AffineGFNI;
+    } else if (cfg.engine == CHEETAH_ENGINE_GF256_LCH) {
+        sc.family = CodecFamily::Regime1_LCH_GF256;
+    } else if (cfg.engine == CHEETAH_ENGINE_TOWER_LCH) {
+        sc.family = CodecFamily::Regime2B_TowerLCH;
+    } else {
+        sc.family = (N <= 256u && (R <= 4u || K <= 4u)) ? CodecFamily::Regime0_AffineGFNI
+                    : (N <= 256u)                       ? CodecFamily::Regime1_LCH_GF256
+                                                        : CodecFamily::Regime2B_TowerLCH;
+    }
     sc.N = N;
     sc.K = K;
     sc.M = R;
-    sc.symbol_bits = (N <= 256u) ? 8u : (N <= 65536u ? 16u : 32u);
+    sc.symbol_bits = (sc.family == CodecFamily::Regime0_AffineGFNI)
+                         ? ((N <= 256u) ? uint8_t{8} : uint8_t{16})
+                         : ((sc.family == CodecFamily::Regime1_LCH_GF256)
+                                ? uint8_t{8}
+                                : ((N <= 65536u) ? uint8_t{16} : uint8_t{32}));
     sc.chunk_bytes = static_cast<uint32_t>(std::min<size_t>(4096u, S));
     sc.num_threads = std::max<uint32_t>(1u, cfg.threads);
+    sc.parallel_strategy =
+        (sc.num_threads > 1u) ? ParallelStrategy::ShardChunkParallel : ParallelStrategy::SingleThread;
     sc.use_planar_layout = true;
+    sc.basis.tower_alpha = kDefaultTowerAlpha;
+    if (sc.family == CodecFamily::Regime1_LCH_GF256) {
+        uint32_t dim = 1u;
+        while ((uint32_t{1} << dim) < N && dim < 8u) ++dim;
+        sc.num_stages = static_cast<uint8_t>(dim);
+        for (uint32_t st = 0u; st < dim; ++st) sc.stage_radices[st] = StageRadix::Radix8;
+        sc.basis.field_bits = 8u;
+        sc.basis.frobenius_degree = 1u;
+        sc.basis.dim = 8u;
+        sc.basis.gl8_conjugation = kGF256AffineIdentity;
+        sc.basis.is_standard_cantor = true;
+        sc.basis.f4_stage_pair_mask = 0x0Fu;
+        for (uint32_t j = 0u; j < 8u; ++j) sc.basis.basis_vectors[j] = kCantor8[j];
+    } else if (sc.family == CodecFamily::Regime2B_TowerLCH) {
+        uint32_t dim = 1u;
+        const uint32_t max_dim = (sc.symbol_bits == 32u) ? 24u : 16u;
+        while ((uint32_t{1} << dim) < N && dim < max_dim) ++dim;
+        sc.num_stages = static_cast<uint8_t>(dim);
+        for (uint32_t st = 0u; st < dim; ++st) sc.stage_radices[st] = StageRadix::Radix8;
+        sc.basis.field_bits = sc.symbol_bits;
+        sc.basis.frobenius_degree = (sc.symbol_bits == 32u) ? uint8_t{4} : uint8_t{2};
+        sc.basis.dim = sc.symbol_bits;
+        sc.basis.gl8_conjugation = kGF256AffineIdentity;
+        sc.basis.is_standard_cantor = true;
+    }
 
-    std::unique_ptr<IErasureCodec> codec = portable::make_portable_codec(sc, port_isa);
+    CheetahCpuIsa actual_isa = isa;
+    std::unique_ptr<IErasureCodec> codec;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    const bool is_avx2_gfni = (actual_isa == CHEETAH_ISA_AVX2_GFNI);
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    const bool is_avx512_gfni = (actual_isa == CHEETAH_ISA_AVX512_GFNI);
+# else
+    const bool is_avx512_gfni = false;
+# endif
+    if (is_avx2_gfni || is_avx512_gfni) {
+        const r2b32::R2B32KernelTable* r2b32_kt = &r2b32::r2b32_kernels_avx2_gfni();
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        if (is_avx512_gfni) {
+            r2b32_kt = &r2b32::r2b32_kernels_avx512_gfni();
+        }
+# endif
+        switch (sc.family) {
+            case CodecFamily::Regime0_AffineGFNI:
+                if (N <= 256u) {
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                    if (is_avx512_gfni) {
+                        codec = make_regime0_direct_gf256_avx512(N, K, sc.chunk_bytes);
+                    } else
+# endif
+                    {
+                        codec = std::make_unique<Regime0DirectGF256>(N, K, sc.chunk_bytes);
+                    }
+                } else {
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                    if (is_avx512_gfni) {
+                        codec = make_regime0_direct_gf65536_avx512(
+                            N, K, kDefaultTowerAlpha, sc.use_planar_layout, sc.chunk_bytes);
+                    } else
+# endif
+                    {
+                        codec = std::make_unique<Regime0DirectGF65536>(
+                            N, K, kDefaultTowerAlpha, sc.use_planar_layout, sc.chunk_bytes);
+                    }
+                }
+                break;
+
+            case CodecFamily::Regime1_LCH_GF256:
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                if (is_avx512_gfni) {
+                    codec = make_regime1_codec_avx512(sc);
+                } else
+# endif
+                {
+                    codec = make_regime1_codec(sc);
+                }
+                break;
+
+            case CodecFamily::Regime2B_TowerLCH:
+                if (N > 65536u || sc.symbol_bits == 32u) {
+                    codec = std::make_unique<Regime2BTowerLCH32>(
+                        sc, r2b32_kt, /*allow_parent_bump=*/true, /*max_capacity=*/16777216u);
+                } else {
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                    if (is_avx512_gfni) {
+                        codec = make_regime2b_codec_avx512(sc);
+                    } else
+# endif
+                    {
+                        codec = make_regime2b_codec(sc);
+                    }
+                }
+                break;
+
+            default:
+                break;
+        }
+    }
+#endif
     if (!codec) {
-        std::fprintf(stderr, "ERROR: portable codec unavailable for K=%u R=%u isa=%s\n",
-                     K, R, cheetah_isa_name(port_isa));
+        if (!cheetah_internal::isa_is_available(actual_isa) ||
+            !portable::get_portable_kernels_for_isa(actual_isa)) {
+            if (cfg.isa != CHEETAH_ISA_AUTO) {
+                std::fprintf(stderr, "ERROR: backend for ISA %s is unavailable on this host\n",
+                             cheetah_isa_name(actual_isa));
+                return 1;
+            }
+            actual_isa = CHEETAH_ISA_SCALAR;
+        }
+        codec = portable::make_portable_codec(sc, actual_isa);
+    }
+    if (!codec) {
+        std::fprintf(stderr, "ERROR: codec unavailable for K=%u R=%u isa=%s\n",
+                     K, R, cheetah_isa_name(actual_isa));
         return 1;
     }
     std::unique_ptr<PinnedThreadPool> pool;
@@ -414,9 +521,7 @@ int run_prepared_decode_bench(const Config& cfg) {
             pool_threads, PinningPolicy::PhysicalPackedByCcd, &topo, false);
     }
 
-    const size_t ws_bytes = codec->workspace_bytes(S);
-    CodecWorkspace ws = make_workspace(*codec, S, /*use_hugepage=*/false, /*populate=*/true);
-    (void)ws_bytes;
+    CodecWorkspace encode_ws = make_workspace(*codec, S, /*use_hugepage=*/false, /*populate=*/true);
 
     std::vector<AlignedBuffer> orig_bufs(K);
     std::vector<AlignedBuffer> par_bufs(R);
@@ -436,7 +541,7 @@ int run_prepared_decode_bench(const Config& cfg) {
         rec_bufs[e] = allocate_aligned_buffer(S, false, true);
     }
 
-    if (codec->encode(orig_ptrs.data(), par_ptrs.data(), S, ws, pool.get()) != CodecStatus::Ok) {
+    if (codec->encode(orig_ptrs.data(), par_ptrs.data(), S, encode_ws, pool.get()) != CodecStatus::Ok) {
         std::fprintf(stderr, "ERROR: prepared_decode setup encode failed\n");
         return 1;
     }
@@ -461,13 +566,15 @@ int run_prepared_decode_bench(const Config& cfg) {
     const auto tp1 = Clock::now();
     const double prepare_us = std::chrono::duration<double, std::micro>(tp1 - tp0).count();
     const size_t req_ws = codec->prepared_repair_workspace_bytes(*shared_plan, S);
-    if (req_ws > ws.capacity_bytes()) {
-        ws.storage = allocate_aligned_buffer(req_ws, /*use_hugepage=*/false, /*populate=*/true);
+    // CH-BENCH-FIX: Size repair workspace strictly to req_ws (0 B empty workspace when req_ws == 0).
+    CodecWorkspace repair_ws;
+    if (req_ws > 0u) {
+        repair_ws.storage = allocate_aligned_buffer(req_ws, /*use_hugepage=*/false, /*populate=*/true);
     }
 
     if (cfg.verify) {
         for (uint32_t e = 0u; e < E; ++e) std::memset(rec_bufs[e].ptr, 0xCC, S);
-        if (codec->execute_repair_plan(*shared_plan, shards.data(), S, ws, pool.get()) !=
+        if (codec->execute_repair_plan(*shared_plan, shards.data(), S, repair_ws, pool.get()) !=
             CodecStatus::Ok) {
             std::fprintf(stderr, "ERROR: execute_repair_plan failed\n");
             return 1;
@@ -481,7 +588,7 @@ int run_prepared_decode_bench(const Config& cfg) {
     }
 
     for (uint32_t w = 0u; w < cfg.warmup; ++w) {
-        (void)codec->execute_repair_plan(*shared_plan, shards.data(), S, ws, pool.get());
+        (void)codec->execute_repair_plan(*shared_plan, shards.data(), S, repair_ws, pool.get());
     }
 
     std::vector<double> us_samples;
@@ -492,7 +599,7 @@ int run_prepared_decode_bench(const Config& cfg) {
         }
         const auto t0 = Clock::now();
         for (uint32_t it = 0u; it < cfg.iters_per_rep; ++it) {
-            if (codec->execute_repair_plan(*shared_plan, shards.data(), S, ws, pool.get()) !=
+            if (codec->execute_repair_plan(*shared_plan, shards.data(), S, repair_ws, pool.get()) !=
                 CodecStatus::Ok) {
                 std::fprintf(stderr, "ERROR: execute_repair_plan failed during timing\n");
                 return 1;
@@ -513,14 +620,14 @@ int run_prepared_decode_bench(const Config& cfg) {
 
     if (cfg.csv) {
         std::printf("prepared_decode,%s,%u,%u,%u,%zu,%u,%zu,%.4f,%.3f,%.3f,%.3f\n",
-                    cheetah_isa_name(port_isa), K, R, E, S, cfg.threads, req_ws,
+                    cheetah_isa_name(actual_isa), K, R, E, S, cfg.threads, req_ws,
                     goodput_gbs, p50, p95, p99);
     } else {
         std::printf(
             "bench_ab op=prepared_decode codec=%s isa=%s K=%u R=%u E=%u S=%zu T=%u ws=%zu B "
             "prepare_us=%.3f | median=%.4f GB/s  p10=%.3f us  p50=%.3f us  p90=%.3f us  "
             "p95=%.3f us  p99=%.3f us\n",
-            codec->name(), cheetah_isa_name(port_isa), K, R, E, S, cfg.threads, req_ws,
+            codec->name(), cheetah_isa_name(actual_isa), K, R, E, S, cfg.threads, req_ws,
             prepare_us, goodput_gbs, p10, p50, p90, p95, p99);
     }
     return 0;

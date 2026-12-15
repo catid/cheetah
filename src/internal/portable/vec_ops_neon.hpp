@@ -1,7 +1,7 @@
 #pragma once
 
 // Pure ARM NEON VecOps (AArch64 vqtbl1q_u8 + baseline ARMv8-A PMULL.P8 deferred
-// 0x11B reduction + compile-guarded ARMv8.2-SHA3 EOR3; ARMv7 32-bit vtbl2_u8).
+// 0x11D reduction + compile-guarded ARMv8.2-SHA3 EOR3; ARMv7 32-bit vtbl2_u8).
 // Targets Raspberry Pi 3/4/5, Apple Silicon (M1-M4), AWS Graviton, Snapdragon ARM64.
 // Zero STL, zero COMDAT, zero +crypto/+sha3 flags required.
 
@@ -133,7 +133,7 @@ CHEETAH_FORCE_INLINE uint8_t neon_h_xor_reduce_pmull_p8(
     const uint8_t lo = static_cast<uint8_t>(u & 0xFFu);
     const uint8_t hi = static_cast<uint8_t>(u >> 8u);
     return static_cast<uint8_t>(
-        lo ^ kSplitNibbleTbl.lo[0x1Bu][hi & 0x0Fu] ^ kSplitNibbleTbl.hi[0x1Bu][hi >> 4u]);
+        lo ^ kSplitNibbleTbl.lo[0x1Du][hi & 0x0Fu] ^ kSplitNibbleTbl.hi[0x1Du][hi >> 4u]);
 }
 
 CHEETAH_FORCE_INLINE uint8x16_t neon_pmull_gf8_mul_vec(
@@ -1048,8 +1048,8 @@ struct NeonOps {
                             neon_pmull_p8_acc(acc1_lo[r], acc1_hi[r], px1, vc);
                         }
                     }
-                    const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-                    const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+                    const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+                    const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
                     const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
                     const uint8x16_t s0_0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : zero;
                     const uint8x16_t s0_1 = col0_is_ones ? vld1q_u8(srcs[0] + cur + 16u) : zero;
@@ -1086,8 +1086,8 @@ struct NeonOps {
                         neon_pmull_p8_acc(acc0_lo[r], acc0_hi[r], px0, vc);
                     }
                 }
-                const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-                const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+                const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+                const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
                 const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
                 const uint8x16_t s0_0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : zero;
                 if constexpr (Row0Ones) vst1q_u8(dsts[0] + cur, xor0);
@@ -1919,8 +1919,8 @@ struct NeonOps {
                                        a0, a1, a2, a3, tws[1][j]);
             }
         }
-        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         {
             uint8_t* dp = dsts[0] + pos;
@@ -2032,8 +2032,8 @@ struct NeonOps {
             }
         }
 
-        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         uint8_t* dp = dst + pos;
         uint8x16_t o0 = veorq_u8(one0, neon_reduce_pmull_p8(
@@ -2120,8 +2120,8 @@ struct NeonOps {
         bool load_interleaved,
         bool store_interleaved) noexcept {
         const uint8x16_t zero = vdupq_n_u8(0u);
-        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         for (size_t off = 0u; off + 64u <= tlen; off += 64u) {
             for (size_t lane = 0u; lane < 32u; lane += 16u) {
@@ -2274,8 +2274,8 @@ struct NeonOps {
                                   const uint8_t* a,
                                   const uint8_t* b,
                                   size_t count) noexcept {
-        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         size_t i = 0u;
         for (; i + 16u <= count; i += 16u) {
@@ -2290,8 +2290,8 @@ struct NeonOps {
                                    const uint16_t* b,
                                    size_t count,
                                    uint8_t alpha) noexcept {
-        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         const NeonTbl tbl_alpha = neon_load_tbl(kSplitNibbleTbl.lo[alpha], kSplitNibbleTbl.hi[alpha]);
         size_t i = 0u;
@@ -2335,8 +2335,8 @@ struct NeonOps {
                                                             size_t count,
                                                             uint8_t alpha,
                                                             uint16_t beta) noexcept {
-        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         const NeonTbl tbl_alpha = neon_load_tbl(kSplitNibbleTbl.lo[alpha], kSplitNibbleTbl.hi[alpha]);
         const uint8x16_t vb0 = vdupq_n_u8(static_cast<uint8_t>(beta & 0xFFu));
@@ -2388,8 +2388,8 @@ struct NeonOps {
         // With +sha3, EOR3 frees enough registers to keep precomputed tbl_alpha2 spill-free
         // (129 insns, 18 pmull/pmull2, 0 Q-spills). On baseline ARMv8-A, reusing tbl_alpha
         // via alpha * (alpha * y) keeps 5 loop-invariant Q-regs (148 insns, 18 pmull, 0 Q-spills).
-        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         const NeonTbl tbl_alpha = neon_load_tbl(kSplitNibbleTbl.lo[alpha], kSplitNibbleTbl.hi[alpha]);
 #if defined(__ARM_FEATURE_SHA3)
@@ -2455,12 +2455,12 @@ struct NeonOps {
         uint32_t jb,
         size_t byte_off,
         size_t plane_step) noexcept {
-        const uint8x16_t red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
-        const uint8x16_t v_invA  = vdupq_n_u8(0x3Au);
-        const uint8x16_t v_zeta  = vdupq_n_u8(0xBCu);
-        const uint8x16_t v_gamma = vdupq_n_u8(0xC5u);
+        const uint8x16_t v_invA  = vdupq_n_u8(0x6Cu);
+        const uint8x16_t v_zeta  = vdupq_n_u8(0xD7u);
+        const uint8x16_t v_gamma = vdupq_n_u8(0x2Eu);
         for (uint32_t j = 0u; j < jb; ++j) {
             const uint8_t* sp = srcs[j] + byte_off;
             const uint8x16_t a0 = vld1q_u8(sp);
@@ -2561,8 +2561,8 @@ struct NeonOps {
         uint32_t r,
         size_t plane_step,
         bool first_batch) noexcept {
-        const uint8x16_t red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
         const uint8x16_t p0 = neon_reduce_pmull_p8(acc_lo[0][r], acc_hi[0][r], red_lo, red_hi, mask0f);
         const uint8x16_t p1 = neon_reduce_pmull_p8(acc_lo[1][r], acc_hi[1][r], red_lo, red_hi, mask0f);
@@ -2584,28 +2584,28 @@ struct NeonOps {
         uint8x16_t c0, c1, c2, c3;
         {
             uint8x16_t lo = z, hi = z;
-            neon_pmull_p8_acc2(lo, hi, pp0, neon_dup_p8(0x80u), pp2, neon_dup_p8(0xF3u));
-            neon_pmull_p8_acc2(lo, hi, pp3, neon_dup_p8(0xBCu), pp5, neon_dup_p8(0x40u));
-            neon_pmull_p8_acc(lo, hi, pp6, neon_dup_p8(0x7Cu));
-            c0 = veorq_u8(p4, neon_reduce_pmull_p8(lo, hi, red_lo, red_hi, mask0f));
+            neon_pmull_p8_acc2(lo, hi, pp0, neon_dup_p8(0xBDu), pp2, neon_dup_p8(0x89u));
+            neon_pmull_p8_acc2(lo, hi, pp3, neon_dup_p8(0x03u), pp4, neon_dup_p8(0x67u));
+            neon_pmull_p8_acc2(lo, hi, pp5, neon_dup_p8(0xBEu), pp6, neon_dup_p8(0x66u));
+            c0 = neon_reduce_pmull_p8(lo, hi, red_lo, red_hi, mask0f);
         }
         {
             uint8x16_t lo = z, hi = z;
-            neon_pmull_p8_acc2(lo, hi, pp0, neon_dup_p8(0xC5u), pp2, neon_dup_p8(0x7Du));
-            neon_pmull_p8_acc2(lo, hi, pp3, neon_dup_p8(0x61u), pp4, neon_dup_p8(0x63u));
-            neon_pmull_p8_acc2(lo, hi, pp5, neon_dup_p8(0x76u), pp6, neon_dup_p8(0xB1u));
+            neon_pmull_p8_acc2(lo, hi, pp0, neon_dup_p8(0x2Eu), pp2, neon_dup_p8(0x69u));
+            neon_pmull_p8_acc2(lo, hi, pp3, neon_dup_p8(0x4Du), pp4, neon_dup_p8(0xF4u));
+            neon_pmull_p8_acc2(lo, hi, pp5, neon_dup_p8(0x19u), pp6, neon_dup_p8(0x8Eu));
             c1 = neon_reduce_pmull_p8(lo, hi, red_lo, red_hi, mask0f);
         }
         {
             uint8x16_t lo = z, hi = z;
-            neon_pmull_p8_acc2(lo, hi, pp01, neon_dup_p8(0x80u), pp34, neon_dup_p8(0xBDu));
-            neon_pmull_p8_acc(lo, hi, pp56, neon_dup_p8(0x3Cu));
+            neon_pmull_p8_acc2(lo, hi, pp01, neon_dup_p8(0xBDu), pp34, neon_dup_p8(0x64u));
+            neon_pmull_p8_acc(lo, hi, pp56, neon_dup_p8(0xD8u));
             c2 = neon_reduce_pmull_p8(lo, hi, red_lo, red_hi, mask0f);
         }
         {
             uint8x16_t lo = z, hi = z;
-            neon_pmull_p8_acc2(lo, hi, pp01, neon_dup_p8(0xC5u), pp34, neon_dup_p8(0x02u));
-            neon_pmull_p8_acc(lo, hi, pp56, neon_dup_p8(0xC7u));
+            neon_pmull_p8_acc2(lo, hi, pp01, neon_dup_p8(0x2Eu), pp34, neon_dup_p8(0xB9u));
+            neon_pmull_p8_acc(lo, hi, pp56, neon_dup_p8(0x97u));
             c3 = neon_reduce_pmull_p8(lo, hi, red_lo, red_hi, mask0f);
         }
         if (!first_batch) {
@@ -2725,8 +2725,8 @@ struct NeonOps {
             }
             j0 += jb;
         }
-        const uint8x16_t red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Bu]);
-        const uint8x16_t red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Bu]);
+        const uint8x16_t red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const uint8x16_t red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
         for (uint32_t r = 0u; r < NR; ++r) {
             uint8_t* dp = dsts[r] + byte_off;

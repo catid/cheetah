@@ -87,17 +87,36 @@ static inline constexpr LinTw32 make_lin_tw32(uint32_t w,
 }
 
 // ============================================================================
-// NW-5 (EXP-3 / S2): Tower-Native 5-Const-Mul 7-Pt Toom-2.5 Helpers
-// Standard tower: alpha = 0x20 (gamma = sqrt(alpha) = 0xC5), beta = 0x2000.
+// NW-5 (EXP-3 / S2): Tower-Native 5-Const-Mul 7-Pt Toom-2.5 Helpers (0x11D)
+// Standard tower: alpha = 0x20 (alpha^2 = 0x74, invA = 0x6C, gamma = sqrt(alpha) = 0x2E),
+// beta = 0x2000, zeta = kF4_W = 0xD7 (zeta^2 = 0xD6).
 // ============================================================================
 // Evaluates the bivariate tower polynomial
-//   P_a(t) = a0 + a1*U(t) + t*(a2 + a3*U(t)),  where U(t) = 0x3A*(t^2 + t),
-// at the 7 tower-aligned points t in {0, 1, inf, 0xBC, 0xBD, 0xC5, 0xC4}
-// (equivalently U(t) in {0, 0, inf, 0x3A, 0x3A, 0xD5, 0xD5}) using ONLY 5 constant
-// GF(2^8) multiplications over 3 constants {0x3A, 0xBC, 0xC5}; inverse +
-// tower-reduction uses the exact 4x7 linear map (17 non-trivial const muls
-// plus identity p4 in c0).
+//   P_a(t) = a0 + a1*U(t) + t*(a2 + a3*U(t)),  where U(t) = 0x6C*(t^2 + t),
+// at the 7 tower-aligned points t in {0, 1, inf, 0xD7, 0xD6, 0x2E, 0x2F}
+// (equivalently U(t) in {0, 0, inf, 0x6C, 0x6C, 0x32, 0x32}) using ONLY 5 constant
+// GF(2^8) multiplications over 3 constants {0x6C, 0xD7, 0x2E}; inverse +
+// tower-reduction uses the exact 4x7 linear map kToom7Mrec (18 non-trivial const muls).
 // Strictly internal-linkage static inline constexpr (ZERO COMDATs, ZERO .init_array).
+
+static constexpr uint8_t kToom7Alpha    = 0x20u;
+static constexpr uint8_t kToom7AlphaSq  = 0x74u;
+static constexpr uint8_t kToom7InvAlpha = 0x6Cu;
+static constexpr uint8_t kToom7Zeta     = 0xD7u;
+static constexpr uint8_t kToom7ZetaSq   = 0xD6u;
+static constexpr uint8_t kToom7Gamma    = 0x2Eu;
+
+// Exact 4x7 Toom-2.5 reconstruction matrix over GF(2^8) mod 0x11D:
+//   c0 = 0xBD*p0 ^ 0x89*p2 ^ 0x03*p3 ^ 0x67*p4 ^ 0xBE*p5 ^ 0x66*p6
+//   c1 = 0x2E*p0 ^ 0x69*p2 ^ 0x4D*p3 ^ 0xF4*p4 ^ 0x19*p5 ^ 0x8E*p6
+//   c2 = 0xBD*(p0^p1) ^ 0x64*(p3^p4) ^ 0xD8*(p5^p6)
+//   c3 = 0x2E*(p0^p1) ^ 0xB9*(p3^p4) ^ 0x97*(p5^p6)
+static constexpr uint8_t kToom7Mrec[4][7] = {
+    {0xBDu, 0x00u, 0x89u, 0x03u, 0x67u, 0xBEu, 0x66u},
+    {0x2Eu, 0x00u, 0x69u, 0x4Du, 0xF4u, 0x19u, 0x8Eu},
+    {0xBDu, 0xBDu, 0x00u, 0x64u, 0x64u, 0xD8u, 0xD8u},
+    {0x2Eu, 0x2Eu, 0x00u, 0xB9u, 0xB9u, 0x97u, 0x97u},
+};
 
 static inline constexpr uint8_t toom7_gf8_mul_c(uint8_t a, uint8_t b) noexcept {
     uint8_t r = 0u;
@@ -105,31 +124,31 @@ static inline constexpr uint8_t toom7_gf8_mul_c(uint8_t a, uint8_t b) noexcept {
         if ((b & 1u) != 0u) r ^= a;
         const bool hi = (a & 0x80u) != 0u;
         a = static_cast<uint8_t>(a << 1u);
-        if (hi) a ^= 0x1Bu;
+        if (hi) a ^= 0x1Du;
         b >>= 1u;
     }
     return r;
 }
 
 // Compile-time 1,280 B constant-multiply LUTs for the 5 fixed Toom-2.5 & tower-guard
-// multipliers {0x20, 0x6C, 0x3A, 0xBC, 0xC5} (pure .rodata, ZERO .init_array / COMDAT!).
+// multipliers {alpha=0x20, alpha^2=0x74, invA=0x6C, zeta=0xD7, gamma=0x2E} (pure .rodata).
 struct Toom7ConstLuts {
-    uint8_t m20[256];
-    uint8_t m6c[256];
-    uint8_t m3a[256];
-    uint8_t mbc[256];
-    uint8_t mc5[256];
+    uint8_t m_alpha[256];
+    uint8_t m_alpha_sq[256];
+    uint8_t m_inv_alpha[256];
+    uint8_t m_zeta[256];
+    uint8_t m_gamma[256];
 };
 
 static consteval Toom7ConstLuts make_toom7_const_luts() noexcept {
     Toom7ConstLuts t{};
     for (uint32_t x = 0u; x < 256u; ++x) {
         const uint8_t b = static_cast<uint8_t>(x);
-        t.m20[x] = toom7_gf8_mul_c(0x20u, b);
-        t.m6c[x] = toom7_gf8_mul_c(0x6Cu, b);
-        t.m3a[x] = toom7_gf8_mul_c(0x3Au, b);
-        t.mbc[x] = toom7_gf8_mul_c(0xBCu, b);
-        t.mc5[x] = toom7_gf8_mul_c(0xC5u, b);
+        t.m_alpha[x]     = toom7_gf8_mul_c(kToom7Alpha, b);
+        t.m_alpha_sq[x]  = toom7_gf8_mul_c(kToom7AlphaSq, b);
+        t.m_inv_alpha[x] = toom7_gf8_mul_c(kToom7InvAlpha, b);
+        t.m_zeta[x]      = toom7_gf8_mul_c(kToom7Zeta, b);
+        t.m_gamma[x]     = toom7_gf8_mul_c(kToom7Gamma, b);
     }
     return t;
 }
@@ -138,13 +157,13 @@ static constexpr Toom7ConstLuts kToom7Luts = make_toom7_const_luts();
 
 static inline constexpr void toom7_eval_u32_bytes(
     uint8_t a0, uint8_t a1, uint8_t a2, uint8_t a3, uint8_t out7[7]) noexcept {
-    const uint8_t m1  = kToom7Luts.m3a[a1];
-    const uint8_t m3  = kToom7Luts.m3a[a3];
+    const uint8_t m1  = kToom7Luts.m_inv_alpha[a1];
+    const uint8_t m3  = kToom7Luts.m_inv_alpha[a3];
     const uint8_t bz  = static_cast<uint8_t>(a2 ^ m3);
-    const uint8_t mz  = kToom7Luts.mbc[bz];
+    const uint8_t mz  = kToom7Luts.m_zeta[bz];
     const uint8_t s123 = static_cast<uint8_t>(m1 ^ a2 ^ a3);
-    const uint8_t mg1 = kToom7Luts.mc5[s123];
-    const uint8_t mg2 = kToom7Luts.mc5[m3];
+    const uint8_t mg1 = kToom7Luts.m_gamma[s123];
+    const uint8_t mg2 = kToom7Luts.m_gamma[m3];
     const uint8_t e3  = static_cast<uint8_t>(a0 ^ m1 ^ mz);
     const uint8_t e5  = static_cast<uint8_t>(a0 ^ a1 ^ a3 ^ mg1);
     out7[0] = a0;
@@ -155,6 +174,26 @@ static inline constexpr void toom7_eval_u32_bytes(
     out7[5] = e5;
     out7[6] = static_cast<uint8_t>(e5 ^ a2 ^ a3 ^ mg2);
 }
+
+static inline constexpr bool toom7_verify_self_test() noexcept {
+    constexpr uint32_t a = 0x5A3C91E7u;
+    constexpr uint32_t b = 0xB471D20Fu;
+    uint8_t ea[7]{}, eb[7]{}, p[7]{}, c[4]{};
+    toom7_eval_u32_bytes(static_cast<uint8_t>(a), static_cast<uint8_t>(a >> 8u),
+                         static_cast<uint8_t>(a >> 16u), static_cast<uint8_t>(a >> 24u), ea);
+    toom7_eval_u32_bytes(static_cast<uint8_t>(b), static_cast<uint8_t>(b >> 8u),
+                         static_cast<uint8_t>(b >> 16u), static_cast<uint8_t>(b >> 24u), eb);
+    for (int k = 0; k < 7; ++k) p[k] = toom7_gf8_mul_c(ea[k], eb[k]);
+    for (int oi = 0; oi < 4; ++oi) {
+        uint8_t acc = 0u;
+        for (int k = 0; k < 7; ++k) acc ^= toom7_gf8_mul_c(kToom7Mrec[oi][k], p[k]);
+        c[oi] = acc;
+    }
+    const uint32_t got = static_cast<uint32_t>(c[0]) | (static_cast<uint32_t>(c[1]) << 8u) |
+                         (static_cast<uint32_t>(c[2]) << 16u) | (static_cast<uint32_t>(c[3]) << 24u);
+    return got == tower32_mul(a, b, kDefaultTowerAlpha, kDefaultTower32Beta);
+}
+static_assert(toom7_verify_self_test(), "Toom-2.5 0x11D evaluation/reconstruction mismatch");
 
 // Recover exact raw bytes (w0,w1,w2,w3) from a Tower32Twiddle AND verify that its
 // active 9-byte GF(2^8)-linear operator matches Cheetah's default GF(2^32) tower
@@ -178,17 +217,17 @@ static inline constexpr bool toom7_decode_default_tw32(
             w0 = tw.m0.k0;
             w1 = static_cast<uint8_t>(tw.m0.k0 ^ tw.m0.k2);
             w2 = 0u; w3 = 0u;
-            return tw.m0.k1 == kToom7Luts.m20[w1];
+            return tw.m0.k1 == kToom7Luts.m_alpha[w1];
         case Twiddle32Kind::ImaginaryV: {
             w0 = 0u; w1 = 0u;
             w2 = tw.m2.k0;
             w3 = static_cast<uint8_t>(tw.m2.k0 ^ tw.m2.k2);
             const uint8_t w23 = static_cast<uint8_t>(w2 ^ w3);
-            const uint8_t a_w23 = kToom7Luts.m20[w23];
-            const uint8_t a2_w3 = kToom7Luts.m6c[w3];
-            return tw.m2.k1 == kToom7Luts.m20[w3] &&
+            const uint8_t a_w23 = kToom7Luts.m_alpha[w23];
+            const uint8_t a2_w3 = kToom7Luts.m_alpha_sq[w3];
+            return tw.m2.k1 == kToom7Luts.m_alpha[w3] &&
                    tw.m1.k0 == a2_w3 &&
-                   tw.m1.k1 == kToom7Luts.m6c[w23] &&
+                   tw.m1.k1 == kToom7Luts.m_alpha_sq[w23] &&
                    tw.m1.k2 == static_cast<uint8_t>(a2_w3 ^ a_w23);
         }
         case Twiddle32Kind::DiagonalV: {
@@ -196,11 +235,11 @@ static inline constexpr bool toom7_decode_default_tw32(
             w1 = static_cast<uint8_t>(tw.m0.k0 ^ tw.m0.k2);
             w2 = w0; w3 = w1;
             const uint8_t w23 = static_cast<uint8_t>(w2 ^ w3);
-            const uint8_t a_w23 = kToom7Luts.m20[w23];
-            const uint8_t a2_w3 = kToom7Luts.m6c[w3];
-            return tw.m0.k1 == kToom7Luts.m20[w1] &&
+            const uint8_t a_w23 = kToom7Luts.m_alpha[w23];
+            const uint8_t a2_w3 = kToom7Luts.m_alpha_sq[w3];
+            return tw.m0.k1 == kToom7Luts.m_alpha[w1] &&
                    tw.m1.k0 == a2_w3 &&
-                   tw.m1.k1 == kToom7Luts.m6c[w23] &&
+                   tw.m1.k1 == kToom7Luts.m_alpha_sq[w23] &&
                    tw.m1.k2 == static_cast<uint8_t>(a2_w3 ^ a_w23);
         }
         case Twiddle32Kind::General32: {
@@ -210,12 +249,12 @@ static inline constexpr bool toom7_decode_default_tw32(
             const uint8_t w13 = static_cast<uint8_t>(tw.m2.k0 ^ tw.m2.k2);
             w3 = static_cast<uint8_t>(w1 ^ w13);
             const uint8_t w23 = static_cast<uint8_t>(w2 ^ w3);
-            const uint8_t a_w23 = kToom7Luts.m20[w23];
-            const uint8_t a2_w3 = kToom7Luts.m6c[w3];
-            return tw.m0.k1 == kToom7Luts.m20[w1] &&
-                   tw.m2.k1 == kToom7Luts.m20[w13] &&
+            const uint8_t a_w23 = kToom7Luts.m_alpha[w23];
+            const uint8_t a2_w3 = kToom7Luts.m_alpha_sq[w3];
+            return tw.m0.k1 == kToom7Luts.m_alpha[w1] &&
+                   tw.m2.k1 == kToom7Luts.m_alpha[w13] &&
                    tw.m1.k0 == a2_w3 &&
-                   tw.m1.k1 == kToom7Luts.m6c[w23] &&
+                   tw.m1.k1 == kToom7Luts.m_alpha_sq[w23] &&
                    tw.m1.k2 == static_cast<uint8_t>(a2_w3 ^ a_w23);
         }
         default:
@@ -232,12 +271,12 @@ static inline constexpr bool toom7_decode_default_lin_tw32(
     const uint8_t w13 = static_cast<uint8_t>(tw.k[6] ^ tw.k[8]);
     w3 = static_cast<uint8_t>(w1 ^ w13);
     const uint8_t w23 = static_cast<uint8_t>(w2 ^ w3);
-    const uint8_t a_w23 = kToom7Luts.m20[w23];
-    const uint8_t a2_w3 = kToom7Luts.m6c[w3];
-    return tw.k[1] == kToom7Luts.m20[w1] &&
-           tw.k[7] == kToom7Luts.m20[w13] &&
+    const uint8_t a_w23 = kToom7Luts.m_alpha[w23];
+    const uint8_t a2_w3 = kToom7Luts.m_alpha_sq[w3];
+    return tw.k[1] == kToom7Luts.m_alpha[w1] &&
+           tw.k[7] == kToom7Luts.m_alpha[w13] &&
            tw.k[3] == a2_w3 &&
-           tw.k[4] == kToom7Luts.m6c[w23] &&
+           tw.k[4] == kToom7Luts.m_alpha_sq[w23] &&
            tw.k[5] == static_cast<uint8_t>(a2_w3 ^ a_w23);
 }
 

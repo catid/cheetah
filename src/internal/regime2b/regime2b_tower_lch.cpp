@@ -48,9 +48,7 @@ constexpr uint32_t kModulus16 = 65535;
 constexpr uint32_t kMaxBaryE = 16u;
 constexpr uint32_t kSpilloverCauchyMaxD = 32u;
 constexpr uint64_t kSpilloverCauchyMaxEntries = 131072ull;
-constexpr std::array<uint8_t, 8> kCantor8 = {
-    0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84
-};
+using cheetah_core::kCantor8;
 
 enum class SpilloverMode : uint8_t {
     None = 0,

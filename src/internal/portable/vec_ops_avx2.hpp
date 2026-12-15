@@ -1,6 +1,6 @@
 #pragma once
 
-// Pure x86 AVX2 (WITHOUT GFNI!) VecOps (32B vpshufb split-nibble LUT over 0x11B).
+// Pure x86 AVX2 (WITHOUT GFNI!) VecOps (32B vpshufb split-nibble LUT over 0x11D).
 // Compiled with -mavx2 -mno-gfni -mno-avx512* -mno-bmi -mno-bmi2 -mno-popcnt.
 // Targets Haswell, Broadwell, Skylake, Coffee Lake, AMD Zen 1/2/3 (no GFNI).
 // Strictly <= 10 YMMs live per inner loop -> 0 YMM spills, 0 GFNI/BMI/POPCNT/EVEX,
@@ -3127,7 +3127,7 @@ struct Avx2LutOps {
             if (b & 1u) r ^= a;
             const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
             a = static_cast<uint8_t>(a << 1u);
-            if (hi) a ^= 0x1Bu;
+            if (hi) a ^= 0x1Du;
             b >>= 1u;
         }
         return r;
@@ -3169,7 +3169,7 @@ struct Avx2LutOps {
     static CHEETAH_FORCE_INLINE uint8_t avx2_bs_reduce8(__m256i a7, __m256i a6, __m256i a5, __m256i a4,
                                                         __m256i a3, __m256i a2, __m256i a1, __m256i a0) noexcept {
         auto xt = [](uint8_t x) noexcept -> uint8_t {
-            return static_cast<uint8_t>((x << 1u) ^ ((x & 0x80u) ? 0x1Bu : 0u));
+            return static_cast<uint8_t>((x << 1u) ^ ((x & 0x80u) ? 0x1Du : 0u));
         };
         uint8_t r = avx2_h_xor_u8(a7);
         r = static_cast<uint8_t>(xt(r) ^ avx2_h_xor_u8(a6));
@@ -3382,7 +3382,7 @@ struct Avx2LutOps {
             240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255
         };
         const __m256i zero = _mm256_setzero_si256();
-        const __m256i poly = _mm256_set1_epi8(0x1B);
+        const __m256i poly = _mm256_set1_epi8(0x1D);
         for (uint32_t q = 0u; q < 4u; ++q) {
             const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kElems + q * 64u));
             const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kElems + q * 64u + 32u));

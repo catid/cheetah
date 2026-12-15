@@ -133,10 +133,10 @@ CHEETAH_NOINLINE void pk_toom7_tail64_eval(
         const __m128i a1 = _mm_loadu_si128(sp + 1);
         const __m128i a2 = _mm_loadu_si128(sp + 2);
         const __m128i a3 = _mm_loadu_si128(sp + 3);
-        const __m128i m1  = pk_toom7_mul128(a1, 0x3Au, mask0f);
-        const __m128i m3  = pk_toom7_mul128(a3, 0x3Au, mask0f);
+        const __m128i m1  = pk_toom7_mul128(a1, 0x6Cu, mask0f);
+        const __m128i m3  = pk_toom7_mul128(a3, 0x6Cu, mask0f);
         const __m128i bz  = _mm_xor_si128(a2, m3);
-        const __m128i mz  = pk_toom7_mul128(bz, 0xBCu, mask0f);
+        const __m128i mz  = pk_toom7_mul128(bz, 0xD7u, mask0f);
         const __m128i e3  = _mm_xor_si128(_mm_xor_si128(a0, m1), mz);
         ev[0][j] = a0;
         ev[1][j] = _mm_xor_si128(a0, a2);
@@ -144,8 +144,8 @@ CHEETAH_NOINLINE void pk_toom7_tail64_eval(
         ev[3][j] = e3;
         ev[4][j] = _mm_xor_si128(e3, bz);
         const __m128i s23 = _mm_xor_si128(a2, a3);
-        const __m128i mg1 = pk_toom7_mul128(_mm_xor_si128(m1, s23), 0xC5u, mask0f);
-        const __m128i mg2 = pk_toom7_mul128(m3, 0xC5u, mask0f);
+        const __m128i mg1 = pk_toom7_mul128(_mm_xor_si128(m1, s23), 0x2Eu, mask0f);
+        const __m128i mg2 = pk_toom7_mul128(m3, 0x2Eu, mask0f);
         const __m128i e5  = _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(a0, a1), a3), mg1);
         ev[5][j] = e5;
         ev[6][j] = _mm_xor_si128(_mm_xor_si128(e5, s23), mg2);
@@ -227,16 +227,12 @@ CHEETAH_NOINLINE void pk_toom7_tail64_reconstruct_row(
     {
         __m128i c0 = first_batch ? _mm_setzero_si128() : _mm_loadu_si128(d128);
         __m128i c1 = first_batch ? _mm_setzero_si128() : _mm_loadu_si128(d128 + 1);
-        add_pair128(c0, c1, acc[0][r], 0x80u, 0xC5u);
-        add_pair128(c0, c1, acc[2][r], 0xF3u, 0x7Du);
-        add_pair128(c0, c1, acc[3][r], 0xBCu, 0x61u);
-        {
-            const __m128i p4 = acc[4][r];
-            c0 = _mm_xor_si128(c0, p4);
-            c1 = _mm_xor_si128(c1, pk_toom7_mul128(p4, 0x63u, mask0f));
-        }
-        add_pair128(c0, c1, acc[5][r], 0x40u, 0x76u);
-        add_pair128(c0, c1, acc[6][r], 0x7Cu, 0xB1u);
+        add_pair128(c0, c1, acc[0][r], 0xBDu, 0x2Eu);
+        add_pair128(c0, c1, acc[2][r], 0x89u, 0x69u);
+        add_pair128(c0, c1, acc[3][r], 0x03u, 0x4Du);
+        add_pair128(c0, c1, acc[4][r], 0x67u, 0xF4u);
+        add_pair128(c0, c1, acc[5][r], 0xBEu, 0x19u);
+        add_pair128(c0, c1, acc[6][r], 0x66u, 0x8Eu);
         _mm_storeu_si128(d128, c0);
         _mm_storeu_si128(d128 + 1, c1);
     }
@@ -246,9 +242,9 @@ CHEETAH_NOINLINE void pk_toom7_tail64_reconstruct_row(
     {
         __m128i c2 = first_batch ? _mm_setzero_si128() : _mm_loadu_si128(d128 + 2);
         __m128i c3 = first_batch ? _mm_setzero_si128() : _mm_loadu_si128(d128 + 3);
-        add_pair128(c2, c3, _mm_xor_si128(acc[0][r], acc[1][r]), 0x80u, 0xC5u);
-        add_pair128(c2, c3, _mm_xor_si128(acc[3][r], acc[4][r]), 0xBDu, 0x02u);
-        add_pair128(c2, c3, _mm_xor_si128(acc[5][r], acc[6][r]), 0x3Cu, 0xC7u);
+        add_pair128(c2, c3, _mm_xor_si128(acc[0][r], acc[1][r]), 0xBDu, 0x2Eu);
+        add_pair128(c2, c3, _mm_xor_si128(acc[3][r], acc[4][r]), 0x64u, 0xB9u);
+        add_pair128(c2, c3, _mm_xor_si128(acc[5][r], acc[6][r]), 0xD8u, 0x97u);
         _mm_storeu_si128(d128 + 2, c2);
         _mm_storeu_si128(d128 + 3, c3);
     }
@@ -298,9 +294,9 @@ CHEETAH_NOINLINE void pk_toom7_avx2_eval_strip128(
     const uint8_t* const* __restrict srcs,
     uint32_t jb, size_t off_pos) noexcept {
     const __m256i mask0f = _mm256_set1_epi8(0x0F);
-    // Keep only 0x3A LUTs hoisted; load 0xBC & 0xC5 LUTs on demand -> 0 YMM spills on 16-YMM AVX2!
-    const __m256i invA_lo = pk_toom7_lut256_lo(0x3Au);
-    const __m256i invA_hi = pk_toom7_lut256_hi(0x3Au);
+    // Keep only invA (0x6C) LUTs hoisted; load zeta (0xD7) & gamma (0x2E) on demand -> 0 YMM spills on 16-YMM AVX2!
+    const __m256i invA_lo = pk_toom7_lut256_lo(0x6Cu);
+    const __m256i invA_hi = pk_toom7_lut256_hi(0x6Cu);
     for (uint32_t j = 0u; j < jb; ++j) {
         const auto* sp = reinterpret_cast<const __m256i*>(srcs[j] + off_pos);
         const __m256i a0 = _mm256_loadu_si256(sp);
@@ -310,7 +306,7 @@ CHEETAH_NOINLINE void pk_toom7_avx2_eval_strip128(
         const __m256i m1 = pk_toom7_mul256_lut(a1, invA_lo, invA_hi, mask0f);
         const __m256i m3 = pk_toom7_mul256_lut(a3, invA_lo, invA_hi, mask0f);
         const __m256i bz = _mm256_xor_si256(a2, m3);
-        const __m256i mz = pk_toom7_mul256(bz, 0xBCu, mask0f);
+        const __m256i mz = pk_toom7_mul256(bz, 0xD7u, mask0f);
         const __m256i e3 = _mm256_xor_si256(_mm256_xor_si256(a0, m1), mz);
         ev[0][j] = a0;
         ev[1][j] = _mm256_xor_si256(a0, a2);
@@ -318,8 +314,8 @@ CHEETAH_NOINLINE void pk_toom7_avx2_eval_strip128(
         ev[3][j] = e3;
         ev[4][j] = _mm256_xor_si256(e3, bz);
         const __m256i s23 = _mm256_xor_si256(a2, a3);
-        const __m256i g_lo = pk_toom7_lut256_lo(0xC5u);
-        const __m256i g_hi = pk_toom7_lut256_hi(0xC5u);
+        const __m256i g_lo = pk_toom7_lut256_lo(0x2Eu);
+        const __m256i g_hi = pk_toom7_lut256_hi(0x2Eu);
         const __m256i mg1 = pk_toom7_mul256_lut(_mm256_xor_si256(m1, s23), g_lo, g_hi, mask0f);
         const __m256i mg2 = pk_toom7_mul256_lut(m3, g_lo, g_hi, mask0f);
         const __m256i e5 = _mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256(a0, a1), a3), mg1);
@@ -402,16 +398,12 @@ CHEETAH_NOINLINE void pk_toom7_avx2_reconstruct_row128(
     {
         __m256i c0 = first_batch ? _mm256_setzero_si256() : _mm256_loadu_si256(dp);
         __m256i c1 = first_batch ? _mm256_setzero_si256() : _mm256_loadu_si256(dp + 1);
-        add_pair256(c0, c1, acc[0][r], 0x80u, 0xC5u);
-        add_pair256(c0, c1, acc[2][r], 0xF3u, 0x7Du);
-        add_pair256(c0, c1, acc[3][r], 0xBCu, 0x61u);
-        {
-            const __m256i p4 = acc[4][r];
-            c0 = _mm256_xor_si256(c0, p4);
-            c1 = _mm256_xor_si256(c1, pk_toom7_mul256(p4, 0x63u, mask0f));
-        }
-        add_pair256(c0, c1, acc[5][r], 0x40u, 0x76u);
-        add_pair256(c0, c1, acc[6][r], 0x7Cu, 0xB1u);
+        add_pair256(c0, c1, acc[0][r], 0xBDu, 0x2Eu);
+        add_pair256(c0, c1, acc[2][r], 0x89u, 0x69u);
+        add_pair256(c0, c1, acc[3][r], 0x03u, 0x4Du);
+        add_pair256(c0, c1, acc[4][r], 0x67u, 0xF4u);
+        add_pair256(c0, c1, acc[5][r], 0xBEu, 0x19u);
+        add_pair256(c0, c1, acc[6][r], 0x66u, 0x8Eu);
         _mm256_storeu_si256(dp, c0);
         _mm256_storeu_si256(dp + 1, c1);
     }
@@ -421,9 +413,9 @@ CHEETAH_NOINLINE void pk_toom7_avx2_reconstruct_row128(
     {
         __m256i c2 = first_batch ? _mm256_setzero_si256() : _mm256_loadu_si256(dp + 2);
         __m256i c3 = first_batch ? _mm256_setzero_si256() : _mm256_loadu_si256(dp + 3);
-        add_pair256(c2, c3, _mm256_xor_si256(acc[0][r], acc[1][r]), 0x80u, 0xC5u);
-        add_pair256(c2, c3, _mm256_xor_si256(acc[3][r], acc[4][r]), 0xBDu, 0x02u);
-        add_pair256(c2, c3, _mm256_xor_si256(acc[5][r], acc[6][r]), 0x3Cu, 0xC7u);
+        add_pair256(c2, c3, _mm256_xor_si256(acc[0][r], acc[1][r]), 0xBDu, 0x2Eu);
+        add_pair256(c2, c3, _mm256_xor_si256(acc[3][r], acc[4][r]), 0x64u, 0xB9u);
+        add_pair256(c2, c3, _mm256_xor_si256(acc[5][r], acc[6][r]), 0xD8u, 0x97u);
         _mm256_storeu_si256(dp + 2, c2);
         _mm256_storeu_si256(dp + 3, c3);
     }
@@ -478,12 +470,12 @@ CHEETAH_NOINLINE void pk_toom7_avx512_eval_strip256(
     const uint8_t* const* __restrict srcs,
     uint32_t jb, size_t off_pos) noexcept {
     const __m512i mask0f   = _mm512_set1_epi8(0x0F);
-    const __m512i invA_lo  = pk_toom7_lut512_lo(0x3Au);
-    const __m512i invA_hi  = pk_toom7_lut512_hi(0x3Au);
-    const __m512i zeta_lo  = pk_toom7_lut512_lo(0xBCu);
-    const __m512i zeta_hi  = pk_toom7_lut512_hi(0xBCu);
-    const __m512i gamma_lo = pk_toom7_lut512_lo(0xC5u);
-    const __m512i gamma_hi = pk_toom7_lut512_hi(0xC5u);
+    const __m512i invA_lo  = pk_toom7_lut512_lo(0x6Cu);
+    const __m512i invA_hi  = pk_toom7_lut512_hi(0x6Cu);
+    const __m512i zeta_lo  = pk_toom7_lut512_lo(0xD7u);
+    const __m512i zeta_hi  = pk_toom7_lut512_hi(0xD7u);
+    const __m512i gamma_lo = pk_toom7_lut512_lo(0x2Eu);
+    const __m512i gamma_hi = pk_toom7_lut512_hi(0x2Eu);
     for (uint32_t j = 0u; j < jb; ++j) {
         const uint8_t* sp = srcs[j] + off_pos;
         const __m512i w0 = _mm512_loadu_si512(sp);
@@ -575,13 +567,14 @@ CHEETAH_NOINLINE void pk_toom7_avx512_reconstruct_row256(
     const __m512i p0 = acc[0][r], p1 = acc[1][r], p2 = acc[2][r];
     const __m512i p3 = acc[3][r], p4 = acc[4][r], p5 = acc[5][r], p6 = acc[6][r];
     {
-        __m512i c0 = p4;
-        __m512i c1 = pk_toom7_mul512(p4, 0x63u, mask0f);
-        add_pair512(c0, c1, p0, 0x80u, 0xC5u);
-        add_pair512(c0, c1, p2, 0xF3u, 0x7Du);
-        add_pair512(c0, c1, p3, 0xBCu, 0x61u);
-        add_pair512(c0, c1, p5, 0x40u, 0x76u);
-        add_pair512(c0, c1, p6, 0x7Cu, 0xB1u);
+        __m512i c0 = _mm512_setzero_si512();
+        __m512i c1 = _mm512_setzero_si512();
+        add_pair512(c0, c1, p0, 0xBDu, 0x2Eu);
+        add_pair512(c0, c1, p2, 0x89u, 0x69u);
+        add_pair512(c0, c1, p3, 0x03u, 0x4Du);
+        add_pair512(c0, c1, p4, 0x67u, 0xF4u);
+        add_pair512(c0, c1, p5, 0xBEu, 0x19u);
+        add_pair512(c0, c1, p6, 0x66u, 0x8Eu);
         __m512i o0 = _mm512_shuffle_i64x2(c0, c1, 0x44);
         __m512i o2 = _mm512_shuffle_i64x2(c0, c1, 0xEE);
         if (!first_batch) {
@@ -594,9 +587,9 @@ CHEETAH_NOINLINE void pk_toom7_avx512_reconstruct_row256(
     {
         __m512i c2 = _mm512_setzero_si512();
         __m512i c3 = _mm512_setzero_si512();
-        add_pair512(c2, c3, _mm512_xor_si512(p0, p1), 0x80u, 0xC5u);
-        add_pair512(c2, c3, _mm512_xor_si512(p3, p4), 0xBDu, 0x02u);
-        add_pair512(c2, c3, _mm512_xor_si512(p5, p6), 0x3Cu, 0xC7u);
+        add_pair512(c2, c3, _mm512_xor_si512(p0, p1), 0xBDu, 0x2Eu);
+        add_pair512(c2, c3, _mm512_xor_si512(p3, p4), 0x64u, 0xB9u);
+        add_pair512(c2, c3, _mm512_xor_si512(p5, p6), 0xD8u, 0x97u);
         __m512i o1 = _mm512_shuffle_i64x2(c2, c3, 0x44);
         __m512i o3 = _mm512_shuffle_i64x2(c2, c3, 0xEE);
         if (!first_batch) {
@@ -3927,9 +3920,9 @@ struct PortableKernelImpl {
     }
 
     static CHEETAH_FORCE_INLINE __m256i pk_avx2_gf8_mul_dyn(__m256i a, __m256i b) noexcept {
-        static constexpr uint8_t kPoly1B = 0x1Bu;
+        static constexpr uint8_t kPoly1D = 0x1Du;
         const __m256i zero = _mm256_setzero_si256();
-        const __m256i poly = _mm256_set1_epi8(static_cast<char>(*pk_pin_ptr(&kPoly1B)));
+        const __m256i poly = _mm256_set1_epi8(static_cast<char>(*pk_pin_ptr(&kPoly1D)));
         __m256i p = _mm256_and_si256(_mm256_cmpgt_epi8(zero, b), a);
         for (int bit = 6; bit >= 0; --bit) {
             b = _mm256_add_epi8(b, b);
@@ -4225,7 +4218,7 @@ struct PortableKernelImpl {
 #elif defined(CHEETAH_PK_IMPL_SSSE3)
     static CHEETAH_FORCE_INLINE __m128i pk_ssse3_gf8_mul_dyn(__m128i a, __m128i b) noexcept {
         const __m128i zero = _mm_setzero_si128();
-        const __m128i poly = _mm_set1_epi8(0x1B);
+        const __m128i poly = _mm_set1_epi8(0x1D);
         __m128i p = _mm_and_si128(_mm_cmpgt_epi8(zero, b), a);
         for (int bit = 6; bit >= 0; --bit) {
             b = _mm_add_epi8(b, b);
@@ -4426,7 +4419,7 @@ struct PortableKernelImpl {
     }
 #else
     static CHEETAH_FORCE_INLINE uint8x16_t pk_neon_gf8_mul_dyn(uint8x16_t a, uint8x16_t b) noexcept {
-        const uint8x16_t poly = vdupq_n_u8(0x1Bu);
+        const uint8x16_t poly = vdupq_n_u8(0x1Du);
         uint8x16_t p = vandq_u8(
             vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(b), 7)), a);
         for (int bit = 6; bit >= 0; --bit) {

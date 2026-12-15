@@ -46,10 +46,9 @@ enum class SpilloverMode : uint8_t {
     MiniLCH = 2
 };
 
-// Canonical GF(2^8) (0x11B) Cantor basis (s_j(v_j) == 1 for j = 0..7;
-// all 4 even stage pairs (0,1),(2,3),(4,5),(6,7) are exact F_4-decoupled with omega = kF4_W = 0xBC).
-inline constexpr std::array<uint8_t, 8> kCantor8 = {
-    0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84};
+// Canonical GF(2^8) (0x11D) Cantor basis imported from cheetah_core::kCantor8
+// (s_j(v_j) == 1 for j = 0..7; all 4 even stage pairs F_4-decoupled with omega = kF4_W = 0xD7).
+using cheetah_core::kCantor8;
 
 constexpr bool verify_cantor8_basis() noexcept {
     std::array<uint8_t, 8> b{};

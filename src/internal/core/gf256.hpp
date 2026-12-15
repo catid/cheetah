@@ -20,12 +20,13 @@
 namespace cheetah_core {
 
 // ============================================================================
-// GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x + 1)  (AES polynomial 0x11B)
-// Matches x86 VEX GFNI vgf2p8mulb (_mm256_gf2p8mul_epi8) bit-for-bit.
+// GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x^2 + 1)  (standard RS poly 0x11D)
+// Primitive monomial generator 0x02 (ord(0x02) = 255), deg(r) = 4 minimal
+// 2-step ARM64 PMULL.P8 reduction, Tr_{0x11D}(0x20) == 1.
 // ============================================================================
 
-inline constexpr uint16_t kGF256Poly = 0x11B;
-inline constexpr uint8_t kGF256Generator = 0x03;  // Primitive element (order 255)
+inline constexpr uint16_t kGF256Poly = 0x11D;
+inline constexpr uint8_t kGF256Generator = 0x02;  // Primitive element (order 255)
 
 static inline constexpr uint8_t gf256_add(uint8_t a, uint8_t b) noexcept {
     return static_cast<uint8_t>(a ^ b);
@@ -35,7 +36,7 @@ static inline constexpr uint8_t gf256_sub(uint8_t a, uint8_t b) noexcept {
     return static_cast<uint8_t>(a ^ b);
 }
 
-// Reference bit-by-bit multiplication modulo x^8 + x^4 + x^3 + x + 1 (0x11B).
+// Reference bit-by-bit multiplication modulo x^8 + x^4 + x^3 + x^2 + 1 (0x11D).
 static inline constexpr uint8_t gf256_mul_slow(uint8_t a, uint8_t b) noexcept {
     uint8_t acc = 0;
     uint8_t cur = a;
@@ -46,7 +47,7 @@ static inline constexpr uint8_t gf256_mul_slow(uint8_t a, uint8_t b) noexcept {
         const bool hi = (cur & 0x80u) != 0;
         cur = static_cast<uint8_t>(cur << 1);
         if (hi) {
-            cur = static_cast<uint8_t>(cur ^ 0x1Bu);
+            cur = static_cast<uint8_t>(cur ^ 0x1Du);
         }
     }
     return acc;
@@ -187,15 +188,29 @@ static inline constexpr uint8_t gf256_trace(uint8_t a) noexcept {
 
 inline constexpr uint8_t kF4_0 = 0x00;
 inline constexpr uint8_t kF4_1 = 0x01;
-inline constexpr uint8_t kF4_W = gf256_pow(kGF256Generator, 170u);  // 0xBC (aligned with oracle)
-inline constexpr uint8_t kF4_W2 = gf256_pow(kGF256Generator, 85u);  // 0xBD
+inline constexpr uint8_t kF4_W = gf256_pow(kGF256Generator, 170u);   // 0xD7 (Pascal shift image of 0xBC)
+inline constexpr uint8_t kF4_W2 = gf256_pow(kGF256Generator, 85u);   // 0xD6
 
-static_assert(kF4_W == 0xBCu);
-static_assert(kF4_W2 == 0xBDu);
+static_assert(kF4_W == 0xD7u);
+static_assert(kF4_W2 == 0xD6u);
 static_assert((kF4_W ^ kF4_W2) == 1);
 static_assert(gf256_mul(kF4_W, kF4_W) == kF4_W2);
 static_assert(gf256_mul(kF4_W2, kF4_W2) == kF4_W);
 static_assert(gf256_mul(kF4_W, kF4_W2) == 1);
+
+// Canonical Cantor-8 basis in GF(2^8)/0x11D:
+//   v_0 = 1, v_i^2 ^ v_i = v_{i-1}, s_j(v_j) == 1, s_j(v_{j+1}) == kF4_W, Tr(v_7) == 1.
+inline constexpr std::array<uint8_t, 8> kCantor8 = {
+    0x01u, 0xD7u, 0x4Eu, 0x0Au, 0xC5u, 0x48u, 0x09u, 0xFAu};
+
+static_assert(kCantor8[0] == 1u && gf256_trace(kCantor8[7]) == 1u);
+static_assert((gf256_square(kCantor8[1]) ^ kCantor8[1]) == kCantor8[0]);
+static_assert((gf256_square(kCantor8[2]) ^ kCantor8[2]) == kCantor8[1]);
+static_assert((gf256_square(kCantor8[3]) ^ kCantor8[3]) == kCantor8[2]);
+static_assert((gf256_square(kCantor8[4]) ^ kCantor8[4]) == kCantor8[3]);
+static_assert((gf256_square(kCantor8[5]) ^ kCantor8[5]) == kCantor8[4]);
+static_assert((gf256_square(kCantor8[6]) ^ kCantor8[6]) == kCantor8[5]);
+static_assert((gf256_square(kCantor8[7]) ^ kCantor8[7]) == kCantor8[6]);
 
 static inline constexpr bool gf256_is_f4(uint8_t a) noexcept {
     return a == kF4_0 || a == kF4_1 || a == kF4_W || a == kF4_W2;
@@ -379,8 +394,30 @@ static_assert(gf256_cols_to_affine_mat({0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40
               kGF256AffineIdentity);
 static_assert(gf256_affine_rank(kGF256AffineIdentity) == 8);
 
+// Self-inverse Pascal shift ring isomorphism T == T^{-1}: GF(2^8)/0x11D <-> GF(2^8)/0x11B
+// (Y -> X + 1 satisfies P_11D(X + 1) == P_11B(X), so T^2 = I).
+inline constexpr uint64_t kPascalIso11B11D = 0xFFAACC88F0A0C080ULL;
+
+constexpr std::array<uint64_t, 256> make_gf256_mul_mat_11d() noexcept {
+    std::array<uint64_t, 256> mats{};
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        mats[c] = gf256_mul_const_to_affine_mat(static_cast<uint8_t>(c));
+    }
+    return mats;
+}
+
+// 2 KiB compile-time .rodata table of VGF2P8AFFINEQB 64-bit multiplication matrices
+// for GF(2^8) mod 0x11D (zero .init_array).
+inline constexpr std::array<uint64_t, 256> kGF256MulMat11D = make_gf256_mul_mat_11d();
+
+static_assert(kGF256MulMat11D[0x00u] == 0ULL);
+static_assert(kGF256MulMat11D[0x01u] == kGF256AffineIdentity);
+static_assert(gf256_affine_compose(kPascalIso11B11D, kPascalIso11B11D) == kGF256AffineIdentity);
+static_assert(gf256_mul(0x53u, 0x8Cu) == 1u);
+static_assert(gf256_affine_eval_scalar(0x53u, kGF256MulMat11D[0x8Cu], 0u) == 1u);
+
 // ============================================================================
-// Strict AVX2 + VEX GFNI SIMD primitives (256-bit YMM only)
+// Strict AVX2 + VEX GFNI SIMD primitives (128/256-bit) over GF(2^8) mod 0x11D
 // ============================================================================
 #if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
 
@@ -392,13 +429,80 @@ static CHEETAH_FORCE_INLINE __m256i gf256_affine_broadcast(uint64_t mat) noexcep
     return _mm256_set1_epi64x(static_cast<long long>(mat));
 }
 
+static CHEETAH_FORCE_INLINE __m128i gf256_mulmat_128(uint8_t c) noexcept {
+    return _mm_set1_epi64x(static_cast<long long>(kGF256MulMat11D[c]));
+}
+
+static CHEETAH_FORCE_INLINE __m256i gf256_mulmat_256(uint8_t c) noexcept {
+    return _mm256_set1_epi64x(static_cast<long long>(kGF256MulMat11D[c]));
+}
+
+static CHEETAH_FORCE_INLINE __m128i gf256_mul_m128(__m128i v, __m128i mat) noexcept {
+    return _mm_gf2p8affine_epi64_epi8(v, mat, 0);
+}
+
+static CHEETAH_FORCE_INLINE __m256i gf256_mul_m256(__m256i v, __m256i mat) noexcept {
+    return _mm256_gf2p8affine_epi64_epi8(v, mat, 0);
+}
+
+static CHEETAH_FORCE_INLINE __m128i gf256_mul_c128(__m128i v, uint8_t c) noexcept {
+    return _mm_gf2p8affine_epi64_epi8(v, gf256_mulmat_128(c), 0);
+}
+
+static CHEETAH_FORCE_INLINE __m256i gf256_mul_c256(__m256i v, uint8_t c) noexcept {
+    return _mm256_gf2p8affine_epi64_epi8(v, gf256_mulmat_256(c), 0);
+}
+
+static CHEETAH_FORCE_INLINE __m128i gf256_mul_dyn_128(__m128i a, __m128i b) noexcept {
+    const __m128i iso = _mm_set1_epi64x(static_cast<long long>(kPascalIso11B11D));
+    return _mm_gf2p8affine_epi64_epi8(
+        _mm_gf2p8mul_epi8(_mm_gf2p8affine_epi64_epi8(a, iso, 0),
+                          _mm_gf2p8affine_epi64_epi8(b, iso, 0)),
+        iso, 0);
+}
+
+static CHEETAH_FORCE_INLINE __m256i gf256_mul_dyn_256(__m256i a, __m256i b) noexcept {
+    const __m256i iso = _mm256_set1_epi64x(static_cast<long long>(kPascalIso11B11D));
+    return _mm256_gf2p8affine_epi64_epi8(
+        _mm256_gf2p8mul_epi8(_mm256_gf2p8affine_epi64_epi8(a, iso, 0),
+                             _mm256_gf2p8affine_epi64_epi8(b, iso, 0)),
+        iso, 0);
+}
+
+static CHEETAH_FORCE_INLINE __m128i gf256_inv_dyn_128(__m128i a) noexcept {
+    const __m128i iso = _mm_set1_epi64x(static_cast<long long>(kPascalIso11B11D));
+    return _mm_gf2p8affineinv_epi64_epi8(_mm_gf2p8affine_epi64_epi8(a, iso, 0), iso, 0);
+}
+
 static CHEETAH_FORCE_INLINE __m256i gf256_mul_vec(__m256i a, __m256i b) noexcept {
-    return _mm256_gf2p8mul_epi8(a, b);
+    return gf256_mul_dyn_256(a, b);
 }
 
 static CHEETAH_FORCE_INLINE __m256i gf256_mul_const_vec(__m256i a, uint8_t c) noexcept {
-    return _mm256_gf2p8mul_epi8(a, gf256_broadcast_u8(c));
+    return gf256_mul_c256(a, c);
 }
+
+#if defined(CHEETAH_ALLOW_AVX512_LEAF) && defined(CHEETAH_HAS_AVX512_GFNI_INTRINSICS)
+static CHEETAH_FORCE_INLINE __m512i gf256_mulmat_512(uint8_t c) noexcept {
+    return _mm512_set1_epi64(static_cast<long long>(kGF256MulMat11D[c]));
+}
+
+static CHEETAH_FORCE_INLINE __m512i gf256_mul_m512(__m512i v, __m512i mat) noexcept {
+    return _mm512_gf2p8affine_epi64_epi8(v, mat, 0);
+}
+
+static CHEETAH_FORCE_INLINE __m512i gf256_mul_c512(__m512i v, uint8_t c) noexcept {
+    return _mm512_gf2p8affine_epi64_epi8(v, gf256_mulmat_512(c), 0);
+}
+
+static CHEETAH_FORCE_INLINE __m512i gf256_mul_dyn_512(__m512i a, __m512i b) noexcept {
+    const __m512i iso = _mm512_set1_epi64(static_cast<long long>(kPascalIso11B11D));
+    return _mm512_gf2p8affine_epi64_epi8(
+        _mm512_gf2p8mul_epi8(_mm512_gf2p8affine_epi64_epi8(a, iso, 0),
+                             _mm512_gf2p8affine_epi64_epi8(b, iso, 0)),
+        iso, 0);
+}
+#endif  // defined(CHEETAH_ALLOW_AVX512_LEAF) && defined(CHEETAH_HAS_AVX512_GFNI_INTRINSICS)
 
 template <int Imm8 = 0>
 static CHEETAH_FORCE_INLINE __m256i gf256_affine_vec(__m256i x,

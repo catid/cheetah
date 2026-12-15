@@ -494,8 +494,8 @@ void test_direct_gf16(bool has_avx512) {
         {12u, 2u, 0x20u, true},
         {12u, 2u, 0x20u, false},
         {4u,  4u, 0x20u, true},
-        {24u, 4u, 0x80u, true},
-        {24u, 4u, 0x80u, false},
+        {24u, 4u, 0xA0u, true},
+        {24u, 4u, 0xA0u, false},
         {40u, 16u, 0x20u, true},
         {40u, 16u, 0x20u, false},
         {260u, 17u, 0x20u, true},   // Large-domain N > 256 planar (e=1..16 unit step, P0 present/lost)
