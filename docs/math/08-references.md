@@ -23,14 +23,14 @@
   David G. Cantor, *"On Arithmetical Algorithms over Finite Fields,"* Journal of Combinatorial Theory, Series A, vol. 50, no. 2, pp. 285–300, 1989. [DOI: 10.1016/0097-3165(89)90020-4](https://doi.org/10.1016/0097-3165(89)90020-4)
 - <a id="ref-gm2010"></a>**Additive Fast Fourier Transforms over Binary Fields:**
   Shuhong Gao and Todd Mateer, *"Additive Fast Fourier Transforms Over Finite Fields,"* IEEE Transactions on Information Theory, vol. 56, no. 12, pp. 6265–6272, 2010. [DOI: 10.1109/TIT.2010.2079016](https://doi.org/10.1109/TIT.2010.2079016)
-- <a id="ref-as1927"></a>**Artin–Schreier Extensions in Characteristic $p$ (1927):**
+- <a id="ref-as1927"></a>**Artin–Schreier Extensions in Characteristic $`p`$ (1927):**
   Emil Artin and Otto Schreier, *"Eine Kennzeichnung der reell abgeschlossenen Körper,"* Abhandlungen aus dem Mathematischen Seminar der Universität Hamburg, vol. 5, pp. 225–231, 1927. [DOI: 10.1007/BF02952522](https://doi.org/10.1007/BF02952522)
-- <a id="ref-schechter1959"></a>**Closed-Form $O(e^2)$ Cauchy Matrix Inversion (1959):**
+- <a id="ref-schechter1959"></a>**Closed-Form $`O(e^2)`$ Cauchy Matrix Inversion (1959):**
   Samuel Schechter, *"On the Inversion of Certain Matrices,"* Mathematical Tables and Other Aids to Computation (*Mathematics of Computation*), vol. 13, no. 66, pp. 73–77, 1959. [DOI: 10.1090/S0025-5718-1959-0105798-2](https://doi.org/10.1090/S0025-5718-1959-0105798-2)
 - <a id="ref-rs1960"></a>**Original Reed–Solomon Codes:**
   Irving S. Reed and Gustave Solomon, *"Polynomial Codes over Certain Finite Fields,"* Journal of the Society for Industrial and Applied Mathematics (J. SIAM), vol. 8, no. 2, pp. 300–304, 1960. [DOI: 10.1137/0108018](https://doi.org/10.1137/0108018)
 - <a id="ref-leopard"></a>**Leopard-RS (API Heritage & Reference Benchmarks):**
-  Christopher A. Taylor (`catid`), *Leopard-RS: Fast $O(N \log N)$ Reed–Solomon Erasure Correction*, [github.com/catid/leopard](https://github.com/catid/leopard).
+  Christopher A. Taylor (`catid`), *Leopard-RS: Fast $`O(N \log N)`$ Reed–Solomon Erasure Correction*, [github.com/catid/leopard](https://github.com/catid/leopard).
 - <a id="ref-forney1965"></a>**Erasures-and-Errors Key Equation & BCH Decoding:**
   G. David Forney, Jr., *"On Decoding BCH Codes,"* IEEE Transactions on Information Theory, vol. 11, no. 4, pp. 549–557, 1965. [DOI: 10.1109/TIT.1965.1053825](https://doi.org/10.1109/TIT.1965.1053825)
 - <a id="ref-berlekamp1968"></a>**Berlekamp Key-Equation Algorithm:**
@@ -55,12 +55,12 @@ The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proo
 | Part | Count | Lean Declarations (`TowerLchShardEc.*`) & Mathematical Scope |
 | :---: | :---: | :--- |
 | **I** | 5 | `subspacePoly_monic_additive_and_deriv`, `subspacePoly_ker_and_prod`, `cantorChain_unit_normalized_and_independent`, `novelBasisPoly_degree_and_monic`, `subspace_stage_collapse_finrank_bound` (subspace vanishing, Cantor normalization, rank–nullity & affine-shift criterion). |
-| **II** | 4 | `artinSchreier_irreducible_and_frobenius`, `phiLCH16_seam_and_subfield_collapse`, `phiLCH32_quartic_frobenius_and_W24_maps`, `phiLCH32_seam_and_double_subfield_collapse` (quadratic/quartic Artin–Schreier towers, $s_j(V_n) \subseteq \mathbb{F}_{2^k} \iff n - j \le k$, $W_{24} = s_{16}^{-1}(\mathbb{F}_{2^8})$, universal adjacent $\mathbb{F}_4$ pairing including seams $j = 7, 15$). |
-| **III** | 5 | `mdsParityCheck_minWeight_iff`, `bounded_distance_mds_unique`, `multiLane_zero_silent_miscorrection`, `syndrome_only_equivalence`, `grs_dual_orthogonality_and_mds` (Singleton/MDS equivalence, bounded-distance uniqueness, multi-lane zero silent miscorrection, $H_P \mathrm{Syn} = H E$, affine GRS duality). |
-| **IV** | 5 | `scaled_cauchy_single_error_moebius_inversion`, `shifted_forney_modified_syndrome_identity`, `shifted_forney_key_equation_and_forward_locator`, `degreeGradedBasis_top_coeffs_zero_iff`, `highRate_zero_tail_degree_iff` ($O(1)$ Möbius inversion, shifted Forney & padded reversal admitting zero points, High-Rate Zero-Tail equivalence). |
-| **V** | 2 | `nonvacuous_tower_phiLCH16_and_phiLCH32`, `nonvacuous_shard_ec_moebius_and_zero_tail_gf256` (purely symbolic $\mathbb{F}_{2^8}$ non-vacuity witnesses). |
+| **II** | 4 | `artinSchreier_irreducible_and_frobenius`, `phiLCH16_seam_and_subfield_collapse`, `phiLCH32_quartic_frobenius_and_W24_maps`, `phiLCH32_seam_and_double_subfield_collapse` (quadratic/quartic Artin–Schreier towers, $`s_j(V_n) \subseteq \mathbb{F}_{2^k} \iff n - j \le k`$, $`W_{24} = s_{16}^{-1}(\mathbb{F}_{2^8})`$, universal adjacent $`\mathbb{F}_4`$ pairing including seams $`j = 7, 15`$). |
+| **III** | 5 | `mdsParityCheck_minWeight_iff`, `bounded_distance_mds_unique`, `multiLane_zero_silent_miscorrection`, `syndrome_only_equivalence`, `grs_dual_orthogonality_and_mds` (Singleton/MDS equivalence, bounded-distance uniqueness, multi-lane zero silent miscorrection, $`H_P \mathrm{Syn} = H E`$, affine GRS duality). |
+| **IV** | 5 | `scaled_cauchy_single_error_moebius_inversion`, `shifted_forney_modified_syndrome_identity`, `shifted_forney_key_equation_and_forward_locator`, `degreeGradedBasis_top_coeffs_zero_iff`, `highRate_zero_tail_degree_iff` ($`O(1)`$ Möbius inversion, shifted Forney & padded reversal admitting zero points, High-Rate Zero-Tail equivalence). |
+| **V** | 2 | `nonvacuous_tower_phiLCH16_and_phiLCH32`, `nonvacuous_shard_ec_moebius_and_zero_tail_gf256` (purely symbolic $`\mathbb{F}_{2^8}`$ non-vacuity witnesses). |
 
-> **Formalization scope note:** The Lean suite certifies the algebraic theorems above and symbolic $\mathbb{F}_{2^8}$ existence witnesses. It does not verify C++ SIMD kernels, Toom-2.5 constants, deferred shear, Stage-3 dual accumulation, full root-finder loops, or hardcoded AES byte tables.
+> **Formalization scope note:** The Lean suite certifies the algebraic theorems above and symbolic $`\mathbb{F}_{2^8}`$ existence witnesses. It does not verify C++ SIMD kernels, Toom-2.5 constants, deferred shear, Stage-3 dual accumulation, full root-finder loops, or hardcoded AES byte tables.
 
 ---
 

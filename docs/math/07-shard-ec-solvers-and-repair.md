@@ -3,7 +3,7 @@
 # Chapter 7: Native-Packet Projection, Adaptive Key-Equation Solvers & 2-Phase Repair
 
 > [!NOTE]
-> **What you'll learn in this chapter (§6.1–§6.4):** Why linear syndrome projection with full-stripe residual verification guarantees zero silent miscorrection inside $2 e_{\mathrm{true}} + s \le R$ (Theorem 6.1), the unified shifted Forney key equation with padded-reversal forward locator, Tiers 0–2 (`O(1)` Möbius ratio, Narrow-Prefix Stacked Hankel, Prefix-BM `64/256/1024`, Prefix-HGCD `4096+`, Half-GCD), deterministic root-finder dispatch, and the High-Rate Zero-Tail Degree Theorem (Theorem 6.2).
+> **What you'll learn in this chapter (§6.1–§6.4):** Why linear syndrome projection with full-stripe residual verification guarantees zero silent miscorrection inside $`2 e_{\mathrm{true}} + s \le R`$ (Theorem 6.1), the unified shifted Forney key equation with padded-reversal forward locator, Tiers 0–2 (`O(1)` Möbius ratio, Narrow-Prefix Stacked Hankel, Prefix-BM `64/256/1024`, Prefix-HGCD `4096+`, Half-GCD), deterministic root-finder dispatch, and the High-Rate Zero-Tail Degree Theorem (Theorem 6.2).
 
 ---
 
@@ -11,94 +11,94 @@
 
 ### 6.1 Linear Projection Heuristic & Theorem 6.1 (Zero-Silent-Miscorrection & Adversarial Immunity)
 
-Every symbol lane $\ell$ across an $S$-byte stripe has its unknown corrupted shard indices contained in the same stripe-wide union $\mathcal{E}_{\mathrm{true}} \subseteq [0, N) \setminus \mathcal{I}_{\mathrm{er}}$. Rather than solving $S / (b/8)$ scalar key equations, Cheetah linearly projects the $R$-row syndrome buffer into $P_0$ scalar columns:
+Every symbol lane $`\ell`$ across an $`S`$-byte stripe has its unknown corrupted shard indices contained in the same stripe-wide union $`\mathcal{E}_{\mathrm{true}} \subseteq [0, N) \setminus \mathcal{I}_{\mathrm{er}}`$. Rather than solving $`S / (b/8)`$ scalar key equations, Cheetah linearly projects the $`R`$-row syndrome buffer into $`P_0`$ scalar columns:
 
-$$
+```math
 y^{(p)}_r = \bigoplus_{c} \mu(c, p) \bigoplus_{\ell=0}^{L_c - 1} \lambda(\ell, p)\, \mathrm{Syn}[r, c, \ell] \qquad (0 \le p < P_0,\; 0 \le r < R).
-$$
+```
 
-By linearity of $H_P$ and $G_{\mathrm{sys}}$, each projected column $y^{(p)}$ has unknown error support inside $\mathcal{E}_{\mathrm{true}}$. Projection is strictly an acceleration heuristic; **100% deterministic correctness** rests solely on Theorem 6.1.
+By linearity of $`H_P`$ and $`G_{\mathrm{sys}}`$, each projected column $`y^{(p)}`$ has unknown error support inside $`\mathcal{E}_{\mathrm{true}}`$. Projection is strictly an acceleration heuristic; **100% deterministic correctness** rests solely on Theorem 6.1.
 
-**Theorem 6.1 (Zero-Silent-Miscorrection & Seed-Aware Adversarial Immunity).** *(Multi-lane zero silent miscorrection is formalized in `TowerLchShardEc.multiLane_zero_silent_miscorrection`; the fallback loop's projection heuristic is outside the Lean theorem.) Assume an exact scalar bounded-distance decoder (Theorem 5.1) solves any column with $\le e_{\max} := \lfloor (R - s)/2 \rfloor$ unknown errors, and repair verifies the full-stripe residual $\mathrm{Res} := G_{\mathrm{sys}} \hat{\mathbf{E}}_D \oplus \hat{\mathbf{E}}_P \oplus \mathrm{Syn}$ across all $R$ rows and $S$ bytes for any candidate $\hat{\mathcal{E}}$ ($\lvert\hat{\mathcal{E}}\rvert \le e_{\max}$). Then, for **every** choice of projection weights, whenever $2 e_{\mathrm{true}} + s \le R$:*
+**Theorem 6.1 (Zero-Silent-Miscorrection & Seed-Aware Adversarial Immunity).** *(Multi-lane zero silent miscorrection is formalized in `TowerLchShardEc.multiLane_zero_silent_miscorrection`; the fallback loop's projection heuristic is outside the Lean theorem.) Assume an exact scalar bounded-distance decoder (Theorem 5.1) solves any column with $`\le e_{\max} := \lfloor (R - s)/2 \rfloor`$ unknown errors, and repair verifies the full-stripe residual $`\mathrm{Res} := G_{\mathrm{sys}} \hat{\mathbf{E}}_D \oplus \hat{\mathbf{E}}_P \oplus \mathrm{Syn}`$ across all $`R`$ rows and $`S`$ bytes for any candidate $`\hat{\mathcal{E}}`$ ($`\lvert\hat{\mathcal{E}}\rvert \le e_{\max}`$). Then, for **every** choice of projection weights, whenever $`2 e_{\mathrm{true}} + s \le R`$:*
 
-1. **Zero Silent Miscorrection:** *If $\mathrm{Res} \equiv 0$ across all $R$ rows and $S$ bytes, then $\hat{\mathbf{E}} \equiv \mathbf{E}_{\mathrm{comb}}$ bit-for-bit.*
-2. **Guaranteed Deterministic Convergence:** *If $\mathrm{Res} \not\equiv 0$ (even if a seed-aware adversary placed corruptions in the exact nullspace of all $P_0$ projections), solving the single-lane column $\mathrm{Syn}[:, \ell^*]$ at $\ell^* = \min\{\ell : \exists r,\; \mathrm{Res}[r, \ell] \ne 0\}$ recovers $\mathcal{E}_{\mathrm{unk}}(\ell^*) \subseteq \mathcal{E}_{\mathrm{true}}$ containing at least one new index $i^* \in \mathcal{E}_{\mathrm{true}} \setminus \hat{\mathcal{E}}$, converging to $\mathrm{Res} \equiv 0$ in at most $e_{\mathrm{true}} - \lvert\hat{\mathcal{E}}_0\rvert$ fallback iterations.*
+1. **Zero Silent Miscorrection:** *If $`\mathrm{Res} \equiv 0`$ across all $`R`$ rows and $`S`$ bytes, then $`\hat{\mathbf{E}} \equiv \mathbf{E}_{\mathrm{comb}}`$ bit-for-bit.*
+2. **Guaranteed Deterministic Convergence:** *If $`\mathrm{Res} \not\equiv 0`$ (even if a seed-aware adversary placed corruptions in the exact nullspace of all $`P_0`$ projections), solving the single-lane column $`\mathrm{Syn}[:, \ell^*]`$ at $`\ell^* = \min\{\ell : \exists r,\; \mathrm{Res}[r, \ell] \ne 0\}`$ recovers $`\mathcal{E}_{\mathrm{unk}}(\ell^*) \subseteq \mathcal{E}_{\mathrm{true}}`$ containing at least one new index $`i^* \in \mathcal{E}_{\mathrm{true}} \setminus \hat{\mathcal{E}}`$, converging to $`\mathrm{Res} \equiv 0`$ in at most $`e_{\mathrm{true}} - \lvert\hat{\mathcal{E}}_0\rvert`$ fallback iterations.*
 
-*Proof:* (1) On every lane $\ell$, $\mathrm{Res}[:, \ell] = 0$ means $\mathbf{E}_{\mathrm{comb}}[:, \ell] \oplus \hat{\mathbf{E}}[:, \ell] \in \ker H$ has weight at most $e_{\mathrm{true}} + e_{\max} + s \le R < d_{\min}$, hence is zero. (2) Every column has support inside $\mathcal{E}_{\mathrm{true}}$ (size $\le e_{\max}$), so $\hat{\mathcal{E}} \subseteq \mathcal{E}_{\mathrm{true}}$ holds inductively; if $\mathrm{Res}[:, \ell^*] \ne 0$, then $\mathcal{E}_{\mathrm{unk}}(\ell^*) \not\subseteq \hat{\mathcal{E}}$, strictly enlarging $\lvert\hat{\mathcal{E}}\rvert$ up to $e_{\mathrm{true}}$. $\blacksquare$
+*Proof:* (1) On every lane $`\ell`$, $`\mathrm{Res}[:, \ell] = 0`$ means $`\mathbf{E}_{\mathrm{comb}}[:, \ell] \oplus \hat{\mathbf{E}}[:, \ell] \in \ker H`$ has weight at most $`e_{\mathrm{true}} + e_{\max} + s \le R < d_{\min}`$, hence is zero. (2) Every column has support inside $`\mathcal{E}_{\mathrm{true}}`$ (size $`\le e_{\max}`$), so $`\hat{\mathcal{E}} \subseteq \mathcal{E}_{\mathrm{true}}`$ holds inductively; if $`\mathrm{Res}[:, \ell^*] \ne 0`$, then $`\mathcal{E}_{\mathrm{unk}}(\ell^*) \not\subseteq \hat{\mathcal{E}}`$, strictly enlarging $`\lvert\hat{\mathcal{E}}\rvert`$ up to $`e_{\mathrm{true}}`$. $`\blacksquare`$
 
 ### 6.2 Unified Shifted Forney Key Equation & Adaptive Multi-Tier Solver Cascade
 
-Given a scalar syndrome polynomial $S(z) = \sum_{t=0}^{R-1} S_t z^t$ and known erasure set $\mathcal{I}_{\mathrm{er}}$ ($\lvert\mathcal{I}_{\mathrm{er}}\rvert = s$) on an affine GRS code, define the reciprocal erasure locator $\Gamma(z) := \prod_{j \in \mathcal{I}_{\mathrm{er}},\, \xi_j \ne 0}(1 \oplus \xi_j z)$ (built by a unit-constant $(1 + z A)(1 + z B)$ product tree in $O(s \log^2 s)$, with strided $y = x^2$ FFT multiplication [Chen et al., 2026](08-references.md#ref-chen2026) when $C_{\mathrm{fft}} < L_{\mathrm{prod}} \le 2 C_{\mathrm{fft}}$) and $A_{\mathrm{er}}(X) := \prod_{j \in \mathcal{I}_{\mathrm{er}}}(X \oplus \xi_j) = X^s \Gamma(1/X)$.
+Given a scalar syndrome polynomial $`S(z) = \sum_{t=0}^{R-1} S_t z^t`$ and known erasure set $`\mathcal{I}_{\mathrm{er}}`$ ($`\lvert\mathcal{I}_{\mathrm{er}}\rvert = s`$) on an affine GRS code, define the reciprocal erasure locator $`\Gamma(z) := \prod_{j \in \mathcal{I}_{\mathrm{er}},\, \xi_j \ne 0}(1 \oplus \xi_j z)`$ (built by a unit-constant $`(1 + z A)(1 + z B)`$ product tree in $`O(s \log^2 s)`$, with strided $`y = x^2`$ FFT multiplication [Chen et al., 2026](08-references.md#ref-chen2026) when $`C_{\mathrm{fft}} < L_{\mathrm{prod}} \le 2 C_{\mathrm{fft}}`$) and $`A_{\mathrm{er}}(X) := \prod_{j \in \mathcal{I}_{\mathrm{er}}}(X \oplus \xi_j) = X^s \Gamma(1/X)`$.
 
-Form $\Xi(z) := \Gamma(z) S(z) \bmod z^R$ and drop **exactly the lowest $s$ coefficients** — even when a known erasure lies at $\xi_{i_0} = 0$ (`deg Gamma = s - 1`):
+Form $`\Xi(z) := \Gamma(z) S(z) \bmod z^R`$ and drop **exactly the lowest $`s`$ coefficients** — even when a known erasure lies at $`\xi_{i_0} = 0`$ (`deg Gamma = s - 1`):
 
-$$
+```math
 \tilde{S}_t := [z^{s+t}]\big(\Gamma(z) S(z)\big) = \sum_{i \in E_{\mathrm{col}}} v_i \Delta_i A_{\mathrm{er}}(\xi_i)\, \xi_i^t \qquad (0 \le t < R' := R - s,\;\; 0^0 = 1).
-$$
+```
 
-*(Formalized in `TowerLchShardEc.shifted_forney_modified_syndrome_identity` and `shifted_forney_key_equation_and_forward_locator`.)* Letting $\sigma(z) := \prod_{i \in E_{\mathrm{col}},\, \xi_i \ne 0}(1 \oplus \xi_i z)$ ($\sigma(0) = 1$), any in-radius scalar error pattern ($\lvert E_{\mathrm{col}} \rvert \le e_{\max} = \lfloor R'/2 \rfloor$) yields a minimal LFSR $(L, \sigma)$ solving
+*(Formalized in `TowerLchShardEc.shifted_forney_modified_syndrome_identity` and `shifted_forney_key_equation_and_forward_locator`.)* Letting $`\sigma(z) := \prod_{i \in E_{\mathrm{col}},\, \xi_i \ne 0}(1 \oplus \xi_i z)`$ ($`\sigma(0) = 1`$), any in-radius scalar error pattern ($`\lvert E_{\mathrm{col}} \rvert \le e_{\max} = \lfloor R'/2 \rfloor`$) yields a minimal LFSR $`(L, \sigma)`$ solving
 
-$$
+```math
 \sigma(z)\, \tilde{S}(z) \equiv \Omega(z) \pmod{z^{R'}}, \qquad L := \max(\deg \sigma,\; \deg \Omega + 1) \le e_{\max},
-$$
+```
 
-which maps directly to the **monic padded-reversal forward locator** $\Lambda(X) := X^{\lvert E_{\mathrm{col}} \rvert} \sigma(1/X) = \prod_{i \in E_{\mathrm{col}}}(X \oplus \xi_i)$. Whenever $\xi_{i_0} = 0 \in E_{\mathrm{col}}$, $\deg \sigma = \lvert E_{\mathrm{col}} \rvert - 1$ and the $t = 0$ impulse sets $L = \deg \sigma + 1$, giving $X = 0$ as a simple root automatically.
+which maps directly to the **monic padded-reversal forward locator** $`\Lambda(X) := X^{\lvert E_{\mathrm{col}} \rvert} \sigma(1/X) = \prod_{i \in E_{\mathrm{col}}}(X \oplus \xi_i)`$. Whenever $`\xi_{i_0} = 0 \in E_{\mathrm{col}}`$, $`\deg \sigma = \lvert E_{\mathrm{col}} \rvert - 1`$ and the $`t = 0`$ impulse sets $`L = \deg \sigma + 1`$, giving $`X = 0`$ as a simple root automatically.
 
-#### Multi-Tier Key-Equation Solver Cascade ($e_{\max} > 0$)
+#### Multi-Tier Key-Equation Solver Cascade ($`e_{\max} > 0`$)
 
-- **Tier 0 ($R = 1, 2$):** RAID-5 ($R=1$) has $e_{\max} = 0$. Projective RAID-6 ($R=2, s=0$) recovers a single data corruption via $d = \log_{\mathtt{0x03}}(\mathrm{Syn}[1] / \mathrm{Syn}[0])$ when both rows are nonzero (or identifies a lone nonzero parity row). Normalized Cauchy over $\mathbb{F}_{2^{16}}$ ($R=2, s=0$) uses Möbius inversion below.
+- **Tier 0 ($`R = 1, 2`$):** RAID-5 ($`R=1`$) has $`e_{\max} = 0`$. Projective RAID-6 ($`R=2, s=0`$) recovers a single data corruption via $`d = \log_{\mathtt{0x03}}(\mathrm{Syn}[1] / \mathrm{Syn}[0])`$ when both rows are nonzero (or identifies a lone nonzero parity row). Normalized Cauchy over $`\mathbb{F}_{2^{16}}`$ ($`R=2, s=0`$) uses Möbius inversion below.
 
 <a id="algo-06"></a>
-- **Tier 0.5 — Scaled-Cauchy Single-Error Ratio Inversion ($e = 1, s = 0, R \ge 3$):**
-  **Proposition 6.1 (Unified Möbius Ratio Inversion; formalized in `TowerLchShardEc.scaled_cauchy_single_error_moebius_inversion`).** *Every non-RAID-6 Cheetah family admits $G_{r, j} = R(r) C(j) / (y_r \oplus x_j)$ (§5.3). On an unerased stripe ($s = 0, R \ge 3$) with one corrupted data shard $j^*$ at witness lane $\ell^*$ where $S_0 = \mathrm{Syn}[0, \ell^*]$ and $S_1 = \mathrm{Syn}[1, \ell^*]$ are both nonzero:*
+- **Tier 0.5 — Scaled-Cauchy Single-Error Ratio Inversion ($`e = 1, s = 0, R \ge 3`$):**
+  **Proposition 6.1 (Unified Möbius Ratio Inversion; formalized in `TowerLchShardEc.scaled_cauchy_single_error_moebius_inversion`).** *Every non-RAID-6 Cheetah family admits $`G_{r, j} = R(r) C(j) / (y_r \oplus x_j)`$ (§5.3). On an unerased stripe ($`s = 0, R \ge 3`$) with one corrupted data shard $`j^*`$ at witness lane $`\ell^*`$ where $`S_0 = \mathrm{Syn}[0, \ell^*]`$ and $`S_1 = \mathrm{Syn}[1, \ell^*]`$ are both nonzero:*
 
-$$
+```math
 \rho := \frac{S_1 \, R(0)}{S_0 \, R(1)} = \frac{y_0 \oplus x_{j^*}}{y_1 \oplus x_{j^*}} \neq 1 \quad \Longrightarrow \quad x_{j^*} = \frac{y_0 \oplus \rho \, y_1}{1 \oplus \rho}.
-$$
+```
 
-  *A lone nonzero row identifies a parity-only error; full-$R$-row consistency ($\mathrm{Syn}[r] \equiv (G_{r, j^*}/G_{0, j^*})\mathrm{Syn}[0]$ across all $R$ rows) certifies the candidate deterministically before mutation.*
+  *A lone nonzero row identifies a parity-only error; full-$`R`$-row consistency ($`\mathrm{Syn}[r] \equiv (G_{r, j^*}/G_{0, j^*})\mathrm{Syn}[0]`$ across all $`R`$ rows) certifies the candidate deterministically before mutation.*
 
 <a id="prop-narrow-prefix"></a>
-- **Tier 0.75 — Narrow-Prefix Stacked Hankel ($e \le 4, s_D \le 8$):**
-  **Proposition 6.2 (Narrow-Prefix Annihilated Moments & Stacked Hankel Recurrence).** *With $h := \min(4, e_{\max})$, $s_D \le 8$, $m := 2h + s_D < R$, and $R - s_P \ge m$, take the first $m$ surviving parity rows $B = \{B_0, \dots, B_{m-1}\}$ with points $b_i = y_{B_i}$, $Q(X) = \prod_{i=0}^{m-1}(X \oplus b_i)$, weights $w_i = (R(B_i) Q'(b_i))^{-1}$, and known-data annihilator $A(X) = \prod_{d \in \mathcal{I}_{\mathrm{er}, D}}(X \oplus x_d)$. For each column basis vector $\mathbf{z}^{(c)}$ of the $m$-row prefix, forming $M_j^{(c)} = \bigoplus_{i=0}^{m-1} w_i z_i^{(c)} b_i^j$ and $T_j^{(c)} = \bigoplus_{a=0}^{s_D} A_a M_{j+a}^{(c)}$ ($0 \le j < 2h$) annihilates all known data erasures and isolates $\Lambda(X) = X^u \oplus \bigoplus_{j=0}^{u-1} \Lambda_j X^j$ as the unique minimal-degree solution to the stacked Hankel system $\bigoplus_{j=0}^{u-1} \Lambda_j T_{t+j}^{(c)} = T_{t+u}^{(c)}$ ($0 \le t < 2h - u$), solved via closed-form degree-1..4 root finders and certified across all $R$ parity rows.* (*Full proof in [Ch. 7b §1](07b-shard-ec-solvers-and-roots-proofs.md#1-proof-of-proposition-62-narrow-prefix-stacked-hankel).*)
-- **Tier 1 (Closed-Form $e \le 2, R' \ge 2$):** Direct ratio for $e = 1$; unified Hankel determinant $\Delta_2 = \tilde{S}_0 \tilde{S}_2 \oplus \tilde{S}_1^2 \ne 0$ for $e = 2$ ($\Lambda_1 = (\tilde{S}_0 \tilde{S}_3 \oplus \tilde{S}_1 \tilde{S}_2)/\Delta_2$, $\Lambda_2 = (\tilde{S}_1 \tilde{S}_3 \oplus \tilde{S}_2^2)/\Delta_2$), verified across $[2, R')$.
-- **Tier 1.5 (Prefix Berlekamp–Massey):** Resumable BM at checkpoints **$p \in \{64, 256, 1024\}$** ($p < R'$). Early acceptance requires $0 < 2 L < p$ ($L \le e_{\max}$) plus zero-padded overlap-save additive-FFT tail verification on $[p, R')$ (requiring strict segment length $L_{\mathrm{seg}} = M - \deg \sigma$ so Cantor modulo-$s_k(X)$ wraparound never corrupts $[0, L_{\mathrm{seg}})$).
-- **Tier 1.75 (Prefix Half-GCD) & Tier 2 (Full Iterative Half-GCD):** Probes prefixes starting at **$p = 4096$** with **$4\times$ growth while $p \le R'/3$** (same $2 L < p$ and tail verification), escalating to full iterative Half-GCD ([von zur Gathen & Gerhard, 2013](08-references.md#ref-vzgg2013), Alg. 11.4) in $O(R' \log^2 R')$ field multiplies using 1-multiply characteristic-2 Frobenius Newton-reciprocal doubling $g_{2k} = (\mathrm{rev}(b) \bmod x^{2k})\, g_k^2 \bmod x^{2k}$.
+- **Tier 0.75 — Narrow-Prefix Stacked Hankel ($`e \le 4, s_D \le 8`$):**
+  **Proposition 6.2 (Narrow-Prefix Annihilated Moments & Stacked Hankel Recurrence).** *With $`h := \min(4, e_{\max})`$, $`s_D \le 8`$, $`m := 2h + s_D < R`$, and $`R - s_P \ge m`$, take the first $`m`$ surviving parity rows $`B = \{B_0, \dots, B_{m-1}\}`$ with points $`b_i = y_{B_i}`$, $`Q(X) = \prod_{i=0}^{m-1}(X \oplus b_i)`$, weights $`w_i = (R(B_i) Q'(b_i))^{-1}`$, and known-data annihilator $`A(X) = \prod_{d \in \mathcal{I}_{\mathrm{er}, D}}(X \oplus x_d)`$. For each column basis vector $`\mathbf{z}^{(c)}`$ of the $`m`$-row prefix, forming $`M_j^{(c)} = \bigoplus_{i=0}^{m-1} w_i z_i^{(c)} b_i^j`$ and $`T_j^{(c)} = \bigoplus_{a=0}^{s_D} A_a M_{j+a}^{(c)}`$ ($`0 \le j < 2h`$) annihilates all known data erasures and isolates $`\Lambda(X) = X^u \oplus \bigoplus_{j=0}^{u-1} \Lambda_j X^j`$ as the unique minimal-degree solution to the stacked Hankel system $`\bigoplus_{j=0}^{u-1} \Lambda_j T_{t+j}^{(c)} = T_{t+u}^{(c)}`$ ($`0 \le t < 2h - u`$), solved via closed-form degree-1..4 root finders and certified across all $`R`$ parity rows.* (*Full proof in [Ch. 7b §1](07b-shard-ec-solvers-and-roots-proofs.md#1-proof-of-proposition-62-narrow-prefix-stacked-hankel).*)
+- **Tier 1 (Closed-Form $`e \le 2, R' \ge 2`$):** Direct ratio for $`e = 1`$; unified Hankel determinant $`\Delta_2 = \tilde{S}_0 \tilde{S}_2 \oplus \tilde{S}_1^2 \ne 0`$ for $`e = 2`$ ($`\Lambda_1 = (\tilde{S}_0 \tilde{S}_3 \oplus \tilde{S}_1 \tilde{S}_2)/\Delta_2`$, $`\Lambda_2 = (\tilde{S}_1 \tilde{S}_3 \oplus \tilde{S}_2^2)/\Delta_2`$), verified across $`[2, R')`$.
+- **Tier 1.5 (Prefix Berlekamp–Massey):** Resumable BM at checkpoints **$`p \in \{64, 256, 1024\}`$** ($`p < R'`$). Early acceptance requires $`0 < 2 L < p`$ ($`L \le e_{\max}`$) plus zero-padded overlap-save additive-FFT tail verification on $`[p, R')`$ (requiring strict segment length $`L_{\mathrm{seg}} = M - \deg \sigma`$ so Cantor modulo-$`s_k(X)`$ wraparound never corrupts $`[0, L_{\mathrm{seg}})`$).
+- **Tier 1.75 (Prefix Half-GCD) & Tier 2 (Full Iterative Half-GCD):** Probes prefixes starting at **$`p = 4096`$** with **$`4\times`$ growth while $`p \le R'/3`$** (same $`2 L < p`$ and tail verification), escalating to full iterative Half-GCD ([von zur Gathen & Gerhard, 2013](08-references.md#ref-vzgg2013), Alg. 11.4) in $`O(R' \log^2 R')`$ field multiplies using 1-multiply characteristic-2 Frobenius Newton-reciprocal doubling $`g_{2k} = (\mathrm{rev}(b) \bmod x^{2k})\, g_k^2 \bmod x^{2k}`$.
 
 ### 6.3 Deterministic Root Finders
 
-Given monic $\Lambda(X)$ of degree $L \le e_{\max}$, all $L$ roots are extracted deterministically (with strict validation that every root maps to a distinct surviving slot in $[0, N) \setminus \mathcal{I}_{\mathrm{er}}$):
+Given monic $`\Lambda(X)`$ of degree $`L \le e_{\max}`$, all $`L`$ roots are extracted deterministically (with strict validation that every root maps to a distinct surviving slot in $`[0, N) \setminus \mathcal{I}_{\mathrm{er}}`$):
 
-| Degree $L$ / Domain | Exact Root-Finding Method |
+| Degree $`L`$ / Domain | Exact Root-Finding Method |
 | :--- | :--- |
-| **$L = 1$** | $O(1)$ inverse coordinate map ($\mathrm{cb}_8^{-1}$). |
-| **$L = 2$** | Reject $b_1 = 0$ (repeated root); if $b_0 = 0$ return $\{0, b_1\}$; else recursive Artin–Schreier half-width solve of $t^2 + t = b_0 / b_1^2$. |
-| **$L = 3$** | Closed-form char-2 Cardano cubic using $\mathbb{F}_4 = \{0, 1, \zeta, \zeta^2\}$ ($\zeta = \mathtt{0xBC}$) and checked cube root $e_3 = 3^{-1} \bmod (2^n - 1)/3$ (**zero *casus irreducibilis***). |
-| **$L = 4$** | Closed-form char-2 Ferrari quartic via derivative-root reciprocal depression $X = h \oplus Z^{-1}$ ($h = \sqrt{c/a}$ via 1-mul tower square root), depressed cubic resolvent, and 4-element Montgomery batch inversion. |
-| **$L \ge 5$, $N \le 256$** | Direct Horner Chien search across surviving points. |
-| **$L \ge 5$, $N > 256$ (medium $L$)** | **Coordinate-Bit Subspace-GCD** ($s_j(X) \bmod \tilde{\Lambda}(X)$ bit bisection, stack depth $\le \lfloor \log_2(L/5) \rfloor$) and **$\mathbb{F}_{2^{32}}/\mathbb{F}_{2^{16}}$ Subfield-GCD** ($G_{16} = \gcd_{\mathbb{F}_{2^{16}}}(P_0, P_1)$ separating interior roots and $\mathrm{Frob}_{16}$-conjugate pairs), up to $L \le 64$ ($N \le 65{,}536$) or $L \le 128$ ($\mathbb{F}_{2^{32}}$ domains $> 65{,}536$). |
-| **$L > 64$ or $L > 128$** | Parallel input-pruned coset LCH-FFT in $O(N_{\mathrm{par}} \log L)$ multiplies. |
-| **Non-standard basis fallback** | Deterministic trace-splitting Cantor–Zassenhaus with provably terminating basis escape $c = 2^0 \dots 2^{b-1}$ ($\le b$ trials). |
+| **$`L = 1`$** | $`O(1)`$ inverse coordinate map ($`\mathrm{cb}_8^{-1}`$). |
+| **$`L = 2`$** | Reject $`b_1 = 0`$ (repeated root); if $`b_0 = 0`$ return $`\{0, b_1\}`$; else recursive Artin–Schreier half-width solve of $`t^2 + t = b_0 / b_1^2`$. |
+| **$`L = 3`$** | Closed-form char-2 Cardano cubic using $`\mathbb{F}_4 = \{0, 1, \zeta, \zeta^2\}`$ ($`\zeta = \mathtt{0xBC}`$) and checked cube root $`e_3 = 3^{-1} \bmod (2^n - 1)/3`$ (**zero *casus irreducibilis***). |
+| **$`L = 4`$** | Closed-form char-2 Ferrari quartic via derivative-root reciprocal depression $`X = h \oplus Z^{-1}`$ ($`h = \sqrt{c/a}`$ via 1-mul tower square root), depressed cubic resolvent, and 4-element Montgomery batch inversion. |
+| **$`L \ge 5`$, $`N \le 256`$** | Direct Horner Chien search across surviving points. |
+| **$`L \ge 5`$, $`N > 256`$ (medium $`L`$)** | **Coordinate-Bit Subspace-GCD** ($`s_j(X) \bmod \tilde{\Lambda}(X)`$ bit bisection, stack depth $`\le \lfloor \log_2(L/5) \rfloor`$) and **$`\mathbb{F}_{2^{32}}/\mathbb{F}_{2^{16}}`$ Subfield-GCD** ($`G_{16} = \gcd_{\mathbb{F}_{2^{16}}}(P_0, P_1)`$ separating interior roots and $`\mathrm{Frob}_{16}`$-conjugate pairs), up to $`L \le 64`$ ($`N \le 65{,}536`$) or $`L \le 128`$ ($`\mathbb{F}_{2^{32}}`$ domains $`> 65{,}536`$). |
+| **$`L > 64`$ or $`L > 128`$** | Parallel input-pruned coset LCH-FFT in $`O(N_{\mathrm{par}} \log L)`$ multiplies. |
+| **Non-standard basis fallback** | Deterministic trace-splitting Cantor–Zassenhaus with provably terminating basis escape $`c = 2^0 \dots 2^{b-1}`$ ($`\le b`$ trials). |
 
-*(Complete derivations for $L = 2, 3, 4$, Subspace-GCD, Subfield-GCD, and basis-escape Cantor–Zassenhaus live in [Ch. 7b §2](07b-shard-ec-solvers-and-roots-proofs.md#2-closed-form-l234--deterministic-gcd-root-finders).)*
+*(Complete derivations for $`L = 2, 3, 4`$, Subspace-GCD, Subfield-GCD, and basis-escape Cantor–Zassenhaus live in [Ch. 7b §2](07b-shard-ec-solvers-and-roots-proofs.md#2-closed-form-l234--deterministic-gcd-root-finders).)*
 
 ### 6.4 Three 2-Phase Syndrome-Domain Repair Paths & High-Rate Zero-Tail Degree Theorem
 
-With dirty support $\mathcal{U} = \mathcal{U}_D \cup \{K + r : r \in \mathcal{U}_P\}$ ($u = u_D + u_P \le R$) and clean parity rows $\mathcal{V}_P = [0, R) \setminus \mathcal{U}_P$, every path executes a mutation-free **Verify-Only** check across all $S$ bytes before Commit:
+With dirty support $`\mathcal{U} = \mathcal{U}_D \cup \{K + r : r \in \mathcal{U}_P\}`$ ($`u = u_D + u_P \le R`$) and clean parity rows $`\mathcal{V}_P = [0, R) \setminus \mathcal{U}_P`$, every path executes a mutation-free **Verify-Only** check across all $`S`$ bytes before Commit:
 
-- **Path A (Direct Submatrix Inverse on $\mathrm{Syn}$):** Small $u_D$ and Direct codes; inverts $u_D \times u_D$ $G_{\mathrm{sub}}$ ($O(u_D^2)$ Cauchy on Normalized Cauchy) and checks the remaining $R - u$ clean rows.
+- **Path A (Direct Submatrix Inverse on $`\mathrm{Syn}`$):** Small $`u_D`$ and Direct codes; inverts $`u_D \times u_D`$ $`G_{\mathrm{sub}}`$ ($`O(u_D^2)`$ Cauchy on Normalized Cauchy) and checks the remaining $`R - u`$ clean rows.
 
 <a id="thm-zero-tail"></a>
-- **Path B (High-Rate Syndrome-Domain Alg 5 & Zero-Tail Degree Theorem, $R \le K$):** Let $\Lambda_B(X) := \Lambda_{\mathcal{U}}(X) Q_d(X)$ on Zero-Spillover ($\deg = u + T - R$) and $\Lambda_B(X) := \Lambda_{\mathcal{U}}(X)$ on Spillover ($\deg = u$), with $\lambda_{\mathrm{par}}[r] = \Lambda_B(\omega_r)$ (zero on $\mathcal{U}_P$).
+- **Path B (High-Rate Syndrome-Domain Alg 5 & Zero-Tail Degree Theorem, $`R \le K`$):** Let $`\Lambda_B(X) := \Lambda_{\mathcal{U}}(X) Q_d(X)`$ on Zero-Spillover ($`\deg = u + T - R`$) and $`\Lambda_B(X) := \Lambda_{\mathcal{U}}(X)`$ on Spillover ($`\deg = u`$), with $`\lambda_{\mathrm{par}}[r] = \Lambda_B(\omega_r)`$ (zero on $`\mathcal{U}_P`$).
 
-**Theorem 6.2 (High-Rate Zero-Tail Degree Theorem).** *(Formalized in `TowerLchShardEc.degreeGradedBasis_top_coeffs_zero_iff` and `highRate_zero_tail_degree_iff`.) Form $z := \mathrm{IFFT}_0(\mathrm{Syn}_{\mathrm{sub}} \cdot \lambda_{\mathrm{par}}) \in \mathbb{F}^T$ (zero on $[R, T)$). Then $\mathrm{Syn}_{\mathrm{sub}}$ is consistent with an error vector supported on $\mathcal{U}$ if and only if the top $R - u$ novel-basis coefficients vanish:*
+**Theorem 6.2 (High-Rate Zero-Tail Degree Theorem).** *(Formalized in `TowerLchShardEc.degreeGradedBasis_top_coeffs_zero_iff` and `highRate_zero_tail_degree_iff`.) Form $`z := \mathrm{IFFT}_0(\mathrm{Syn}_{\mathrm{sub}} \cdot \lambda_{\mathrm{par}}) \in \mathbb{F}^T`$ (zero on $`[R, T)`$). Then $`\mathrm{Syn}_{\mathrm{sub}}`$ is consistent with an error vector supported on $`\mathcal{U}`$ if and only if the top $`R - u`$ novel-basis coefficients vanish:*
 
-$$
+```math
 \deg z < u + T - R \iff z\big[T - (R - u) \dots T - 1\big] \equiv 0 \iff \mathrm{Res}[r] \equiv 0 \quad \forall r \in \mathcal{V}_P.
-$$
+```
 
-Verify-Only thus executes **0 IFFTs** when $u = R$ and **1 size-$T$ $\mathrm{IFFT}_0$** per sub-tile when $u < R$; Commit evaluates $z$ on dirty bulk blocks (or via Theorem 4.3's transposed $U^\top$ product tree) and $z'$ on dirty Block-0 slots.
-- **Path C (Low-Rate Clean-Block Shortcut & Syndrome-Domain Alg 4, $K < R$):** Interpolates $c = \mathrm{IFFT}_{\mathrm{blk}^*}(\mathrm{Syn}_{\mathrm{blk}^*})$ directly if any bulk parity block $\mathrm{blk}^* \ge 1$ is clean, else uses general Alg 4 ($g = \mathrm{deriv}(\mathrm{IFFT}_0(y_0)) \oplus \bigoplus_{\mathrm{blk} \ge 1} s_t(\omega_{\mathrm{blk}\cdot T})^{-1} \mathrm{IFFT}_{\mathrm{blk}}(y_{\mathrm{blk}})$). (*Full proof of Theorem 6.2 in [Ch. 7b §3](07b-shard-ec-solvers-and-roots-proofs.md#3-proof-of-theorem-62-high-rate-zero-tail-degree-theorem).*)
+Verify-Only thus executes **0 IFFTs** when $`u = R`$ and **1 size-$`T`$ $`\mathrm{IFFT}_0`$** per sub-tile when $`u < R`$; Commit evaluates $`z`$ on dirty bulk blocks (or via Theorem 4.3's transposed $`U^\top`$ product tree) and $`z'`$ on dirty Block-0 slots.
+- **Path C (Low-Rate Clean-Block Shortcut & Syndrome-Domain Alg 4, $`K < R`$):** Interpolates $`c = \mathrm{IFFT}_{\mathrm{blk}^*}(\mathrm{Syn}_{\mathrm{blk}^*})`$ directly if any bulk parity block $`\mathrm{blk}^* \ge 1`$ is clean, else uses general Alg 4 ($`g = \mathrm{deriv}(\mathrm{IFFT}_0(y_0)) \oplus \bigoplus_{\mathrm{blk} \ge 1} s_t(\omega_{\mathrm{blk}\cdot T})^{-1} \mathrm{IFFT}_{\mathrm{blk}}(y_{\mathrm{blk}})`$). (*Full proof of Theorem 6.2 in [Ch. 7b §3](07b-shard-ec-solvers-and-roots-proofs.md#3-proof-of-theorem-62-high-rate-zero-tail-degree-theorem).*)
 
 ---
 
