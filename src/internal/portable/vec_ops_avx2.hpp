@@ -834,42 +834,122 @@ struct Avx2LutOps {
                                                    bool col0_is_ones,
                                                    size_t offset,
                                                    size_t len) noexcept {
-        [[maybe_unused]] const __m256i mask_0f = _mm256_set1_epi8(0x0F);
         const uint32_t j_start = col0_is_ones ? 1u : 0u;
         size_t pos = 0;
-        for (; pos + 32u <= len; pos += 32u) {
-            const size_t cur = offset + pos;
-            __m256i acc[Rows];
-            if (col0_is_ones) {
-                const __m256i s0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[0] + cur));
-                for (int r = 0; r < Rows; ++r) acc[r] = s0;
-            } else {
-                for (int r = 0; r < Rows; ++r) acc[r] = _mm256_setzero_si256();
-            }
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
-            for (uint32_t j = j_start; j < num_src; ++j) {
-                const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[j] + cur));
-                if constexpr (Row0Ones) {
-                    acc[0] = _mm256_xor_si256(acc[0], x);
+
+        if constexpr (Row0Ones && Rows == 1) {
+            // Pure XOR fastpath (never dereferences row_major_mat; 128B unrolled in registers).
+            for (; pos + 128u <= len; pos += 128u) {
+                const size_t cur = offset + pos;
+                __m256i a0, a1, a2, a3;
+                if (col0_is_ones) {
+                    const uint8_t* s0 = srcs[0] + cur;
+                    a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0));
+                    a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + 32u));
+                    a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + 64u));
+                    a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + 96u));
+                } else {
+                    const __m256i z = _mm256_setzero_si256();
+                    a0 = z; a1 = z; a2 = z; a3 = z;
                 }
-                if constexpr (!Row0Ones || Rows > 1) {
-                    const __m256i lo_nib = _mm256_and_si256(x, mask_0f);
-                    const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
-                    for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
-                        const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + j];
-                        const __m256i lo_tbl = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
-                        const __m256i hi_tbl = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
-                        const __m256i prod = _mm256_xor_si256(
-                            _mm256_shuffle_epi8(lo_tbl, lo_nib),
-                            _mm256_shuffle_epi8(hi_tbl, hi_nib));
-                        acc[r] = _mm256_xor_si256(acc[r], prod);
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    const uint8_t* sj = srcs[j] + cur;
+                    a0 = _mm256_xor_si256(a0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj)));
+                    a1 = _mm256_xor_si256(a1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + 32u)));
+                    a2 = _mm256_xor_si256(a2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + 64u)));
+                    a3 = _mm256_xor_si256(a3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + 96u)));
+                }
+                uint8_t* d0 = dsts[0] + cur;
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0), a0);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + 32u), a1);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + 64u), a2);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + 96u), a3);
+            }
+            for (; pos + 32u <= len; pos += 32u) {
+                const size_t cur = offset + pos;
+                __m256i a = col0_is_ones
+                                ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[0] + cur))
+                                : _mm256_setzero_si256();
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    a = _mm256_xor_si256(
+                        a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[j] + cur)));
+                }
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[0] + cur), a);
+            }
+        } else {
+            // 512B L1D strip-mined tile with j-outer: hoists all Rows lo/hi LUT broadcasts across
+            // 16 YMM vectors (16x fewer vbroadcasti128; <= 14/16 YMMs peak => 0 spills!).
+            constexpr size_t kTileBytes = 512u;
+            constexpr int kMulStart = Row0Ones ? 1 : 0;
+            constexpr int kMulRows = Rows - kMulStart;
+            alignas(32) uint8_t acc_tile[Rows][kTileBytes];
+            const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+
+            for (; pos + 32u <= len; ) {
+                const size_t rem_vec = (len - pos) & ~size_t{31u};
+                const size_t tlen = (rem_vec < kTileBytes) ? rem_vec : kTileBytes;
+                const size_t cur = offset + pos;
+
+                if (col0_is_ones) {
+                    const uint8_t* s0 = srcs[0] + cur;
+                    for (size_t k = 0u; k < tlen; k += 32u) {
+                        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
+                        for (int r = 0; r < Rows; ++r) {
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k), v0);
+                        }
+                    }
+                } else {
+                    const __m256i z = _mm256_setzero_si256();
+                    for (int r = 0; r < Rows; ++r) {
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k), z);
+                        }
                     }
                 }
-            }
-            for (int r = 0; r < Rows; ++r) {
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[r] + cur), acc[r]);
+
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    const uint8_t* sj = srcs[j] + cur;
+                    __m256i lo_tbl[kMulRows];
+                    __m256i hi_tbl[kMulRows];
+                    for (int m = 0; m < kMulRows; ++m) {
+                        const uint8_t c =
+                            row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                        lo_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                        hi_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
+                    }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                    for (size_t k = 0u; k < tlen; k += 32u) {
+                        const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + k));
+                        if constexpr (Row0Ones) {
+                            auto* a0p = reinterpret_cast<__m256i*>(acc_tile[0] + k);
+                            _mm256_store_si256(a0p, _mm256_xor_si256(_mm256_load_si256(a0p), x));
+                        }
+                        const __m256i lo_nib = _mm256_and_si256(x, mask_0f);
+                        const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
+                        for (int m = 0; m < kMulRows; ++m) {
+                            auto* ap = reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k);
+                            const __m256i a = _mm256_load_si256(ap);
+                            const __m256i p = _mm256_xor_si256(
+                                _mm256_shuffle_epi8(lo_tbl[m], lo_nib),
+                                _mm256_shuffle_epi8(hi_tbl[m], hi_nib));
+                            _mm256_store_si256(ap, _mm256_xor_si256(a, p));
+                        }
+                    }
+                }
+
+                for (int r = 0; r < Rows; ++r) {
+                    uint8_t* dr = dsts[r] + cur;
+                    for (size_t k = 0u; k < tlen; k += 32u) {
+                        _mm256_storeu_si256(
+                            reinterpret_cast<__m256i*>(dr + k),
+                            _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_tile[r] + k)));
+                    }
+                }
+                pos += tlen;
             }
         }
 #if defined(__clang__)

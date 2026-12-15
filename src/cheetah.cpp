@@ -491,6 +491,7 @@ struct CheetahPlan {
     uint32_t recovery_count = 0u;
     uint32_t total_count = 0u;
     uint32_t num_threads = 1u;
+    size_t staging_prefix_bytes = 0u;
     CheetahEngine resolved_engine = CHEETAH_ENGINE_DIRECT;
     CheetahCpuIsa resolved_isa = CHEETAH_ISA_SCALAR;
     std::unique_ptr<IErasureCodec> codec;          // nullptr only when recovery_count == 0
@@ -532,6 +533,9 @@ CheetahResult build_plan_internal(uint32_t K,
     plan->recovery_count = R;
     plan->total_count = N;
     plan->resolved_isa = eff_isa;
+    if (!checked_staging_prefix_bytes(K, R, plan->staging_prefix_bytes)) {
+        return CHEETAH_INVALID_SIZE;
+    }
 
     // Fastpath: recovery_count == 0 requires no parity engine or thread pool.
     if (R == 0u) {
@@ -1200,6 +1204,224 @@ CheetahResult validate_encode_disjoint(const CheetahPlan* plan,
 
     return validate_encode_disjoint_unsorted(
         K, R, buffer_bytes, original_data, recovery_data, ws_span);
+}
+
+// Cold fallback for unsorted R <= 16 recovery pointers (kept out-of-line so the hot
+// small-encode validator has zero stack arrays and zero stack-protector overhead).
+CHEETAH_NOINLINE_NOVEC
+CheetahResult validate_encode_small_unsorted(uint32_t K,
+                                             uint32_t R,
+                                             size_t buffer_bytes,
+                                             const uint8_t* const* out_orig,
+                                             uint8_t* const* out_rec,
+                                             uintptr_t orig_min,
+                                             uintptr_t orig_end,
+                                             uintptr_t rec_min,
+                                             uintptr_t rec_end) noexcept {
+    using namespace cheetah_core::overlap;
+    uintptr_t w_sorted[16];
+    for (uint32_t r = 0u; r < R; ++r) {
+        const uintptr_t v = reinterpret_cast<uintptr_t>(out_rec[r]);
+        uint32_t pos = r;
+        while (pos > 0u && w_sorted[pos - 1u] > v) {
+            w_sorted[pos] = w_sorted[pos - 1u];
+            --pos;
+        }
+        w_sorted[pos] = v;
+    }
+    for (uint32_t r = 1u; r < R; ++r) {
+        if ((w_sorted[r] - w_sorted[r - 1u]) < buffer_bytes) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+    }
+    if (orig_end <= rec_min || rec_end <= orig_min) {
+        return CHEETAH_SUCCESS;
+    }
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (sorted_overlaps_point(w_sorted, R, buffer_bytes,
+                                  reinterpret_cast<uintptr_t>(out_orig[i]))) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+    }
+    return CHEETAH_SUCCESS;
+}
+
+// Fused small-geometry encode path (K <= 64, 1 <= R <= 16): 6 register arguments, single pass
+// over original_data[0..K) and recovery_data[0..R), overflow-safe bounding-box overlap proof,
+// and exact error-code precedence (shard null/alignment/wraparound -> workspace -> overlap).
+CHEETAH_NOINLINE_NOVEC
+CheetahResult encode_plan_small(const CheetahPlan* plan,
+                                size_t buffer_bytes,
+                                const void* const* original_data,
+                                void* const* recovery_data,
+                                void* workspace,
+                                size_t workspace_bytes) noexcept {
+    using namespace cheetah_core::overlap;
+    const uint32_t K = plan->original_count;
+    const uint32_t R = plan->recovery_count;
+    const size_t prefix = plan->staging_prefix_bytes;
+    const size_t raw_codec_ws = plan->codec->workspace_bytes(buffer_bytes);
+    size_t codec_ws = 0u;
+    size_t req_ws = 0u;
+    if (!checked_align64_sz(raw_codec_ws, codec_ws) ||
+        !checked_add_sz(prefix, codec_ws, req_ws) || req_ws == 0u) [[unlikely]] {
+        return CHEETAH_INVALID_SIZE;
+    }
+
+    if (!original_data || !recovery_data) [[unlikely]] {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    ByteSpan orig_arr{};
+    ByteSpan rec_arr{};
+    if (!ptr_array_span(original_data, K, orig_arr) ||
+        !ptr_array_span(recovery_data, R, rec_arr)) [[unlikely]] {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    const uint8_t* stack_orig[64];
+    uint8_t* stack_rec[16];
+    const uintptr_t max_valid_addr = std::numeric_limits<uintptr_t>::max() - buffer_bytes;
+    uintptr_t orig_min = std::numeric_limits<uintptr_t>::max();
+    uintptr_t orig_max = 0u;
+    for (uint32_t i = 0u; i < K; ++i) {
+        const void* p = original_data[i];
+        const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+        if (((u - uintptr_t{1u}) >= max_valid_addr) |
+            ((u & uintptr_t{63u}) != 0u)) [[unlikely]] {
+            if (u == 0u) return CHEETAH_INVALID_ARGUMENT;
+            if ((u & uintptr_t{63u}) != 0u) return CHEETAH_BAD_ALIGNMENT;
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        stack_orig[i] = static_cast<const uint8_t*>(p);
+        if (u < orig_min) orig_min = u;
+        if (u > orig_max) orig_max = u;
+    }
+
+    uintptr_t rec_min = std::numeric_limits<uintptr_t>::max();
+    uintptr_t rec_max = 0u;
+    uintptr_t prev_w = 0u;
+    bool mono_asc = true;
+    bool mono_desc = true;
+    for (uint32_t r = 0u; r < R; ++r) {
+        void* p = recovery_data[r];
+        const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+        if (((u - uintptr_t{1u}) >= max_valid_addr) |
+            ((u & uintptr_t{63u}) != 0u)) [[unlikely]] {
+            if (u == 0u) return CHEETAH_INVALID_ARGUMENT;
+            if ((u & uintptr_t{63u}) != 0u) return CHEETAH_BAD_ALIGNMENT;
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        stack_rec[r] = static_cast<uint8_t*>(p);
+        if (u < rec_min) rec_min = u;
+        if (u > rec_max) rec_max = u;
+        if (r > 0u) {
+            if (!(u > prev_w && (u - prev_w) >= buffer_bytes)) mono_asc = false;
+            if (!(prev_w > u && (prev_w - u) >= buffer_bytes)) mono_desc = false;
+        }
+        prev_w = u;
+    }
+
+    if (!workspace) [[unlikely]] {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    if (!is_aligned64(workspace)) [[unlikely]] {
+        return CHEETAH_BAD_ALIGNMENT;
+    }
+    if (!span_valid(workspace, workspace_bytes)) [[unlikely]] {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    if (workspace_bytes < req_ws) [[unlikely]] {
+        return CHEETAH_WORKSPACE_TOO_SMALL;
+    }
+
+    const ByteSpan plan_span = make_span(plan, sizeof(CheetahPlan));
+    const ByteSpan ws_span = make_span(workspace, workspace_bytes);
+    if (spans_overlap(ws_span, plan_span) ||
+        spans_overlap(ws_span, orig_arr) ||
+        spans_overlap(ws_span, rec_arr)) [[unlikely]] {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    const uintptr_t orig_end = orig_max + buffer_bytes;
+    const uintptr_t rec_end = rec_max + buffer_bytes;
+    auto bbox_overlaps = [](uintptr_t lo, uintptr_t hi, ByteSpan b) noexcept -> bool {
+        return b.len > 0u && lo < (b.lo + b.len) && b.lo < hi;
+    };
+
+    if (bbox_overlaps(orig_min, orig_end, ws_span)) [[unlikely]] {
+        for (uint32_t i = 0u; i < K; ++i) {
+            if (spans_overlap(make_span(stack_orig[i], buffer_bytes), ws_span)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+    }
+    if (bbox_overlaps(rec_min, rec_end, ws_span) ||
+        bbox_overlaps(rec_min, rec_end, plan_span) ||
+        bbox_overlaps(rec_min, rec_end, orig_arr) ||
+        bbox_overlaps(rec_min, rec_end, rec_arr)) [[unlikely]] {
+        for (uint32_t r = 0u; r < R; ++r) {
+            const ByteSpan rs = make_span(stack_rec[r], buffer_bytes);
+            if (spans_overlap(rs, ws_span) ||
+                spans_overlap(rs, plan_span) ||
+                spans_overlap(rs, orig_arr) ||
+                spans_overlap(rs, rec_arr)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+    }
+
+    if (mono_asc || mono_desc) [[likely]] {
+        if (orig_end > rec_min && rec_end > orig_min) [[unlikely]] {
+            for (uint32_t i = 0u; i < K; ++i) {
+                const uintptr_t x = reinterpret_cast<uintptr_t>(stack_orig[i]);
+                if (x < rec_min) {
+                    if ((rec_min - x) < buffer_bytes) return CHEETAH_INVALID_ARGUMENT;
+                } else if (x >= rec_max) {
+                    if ((x - rec_max) < buffer_bytes) return CHEETAH_INVALID_ARGUMENT;
+                } else {
+                    for (uint32_t r = 0u; r < R; ++r) {
+                        const uintptr_t w = reinterpret_cast<uintptr_t>(stack_rec[r]);
+                        const uintptr_t d = (x >= w) ? (x - w) : (w - x);
+                        if (d < buffer_bytes) return CHEETAH_INVALID_ARGUMENT;
+                    }
+                }
+            }
+        }
+    } else {
+        const CheetahResult urc = validate_encode_small_unsorted(
+            K, R, buffer_bytes, stack_orig, stack_rec, orig_min, orig_end, rec_min, rec_end);
+        if (urc != CHEETAH_SUCCESS) return urc;
+    }
+
+    uint8_t* ws_base = static_cast<uint8_t*>(workspace);
+    uint8_t* codec_ws_ptr = (workspace_bytes > prefix) ? (ws_base + prefix) : nullptr;
+    const size_t codec_ws_len = workspace_bytes - prefix;
+    NonOwningWorkspaceView view(codec_ws_ptr, codec_ws_len);
+
+    try {
+        CodecStatus st = CodecStatus::Ok;
+        if (plan->pool) {
+            std::lock_guard<std::mutex> lk(plan->pool_mutex);
+            st = plan->codec->encode_prevalidated(stack_orig, original_data, stack_rec,
+                                                  recovery_data, buffer_bytes, view.ws,
+                                                  plan->pool.get());
+            if (st == CodecStatus::UnsupportedConfig) {
+                st = plan->codec->encode(stack_orig, stack_rec, buffer_bytes, view.ws,
+                                         plan->pool.get());
+            }
+        } else {
+            st = plan->codec->encode_prevalidated(stack_orig, original_data, stack_rec,
+                                                  recovery_data, buffer_bytes, view.ws, nullptr);
+            if (st == CodecStatus::UnsupportedConfig) {
+                st = plan->codec->encode(stack_orig, stack_rec, buffer_bytes, view.ws, nullptr);
+            }
+        }
+        return map_codec_status(st);
+    } catch (const std::bad_alloc&) {
+        return CHEETAH_OUT_OF_MEMORY;
+    } catch (...) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
 }
 
 CHEETAH_NOINLINE_NOVEC
@@ -2192,10 +2414,7 @@ CHEETAH_EXPORT size_t cheetah_plan_workspace_bytes(const CheetahPlan* plan,
         if (plan->recovery_count == 0u || !plan->codec) {
             return 0u;
         }
-        size_t prefix = 0u;
-        if (!checked_staging_prefix_bytes(plan->original_count, plan->recovery_count, prefix)) {
-            return 0u;
-        }
+        const size_t prefix = plan->staging_prefix_bytes;
         const size_t raw_codec_ws = plan->codec->workspace_bytes(buffer_bytes);
         size_t codec_ws = 0u;
         size_t total = 0u;
@@ -2215,16 +2434,23 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
                                                  void* const* recovery_data,
                                                  void* workspace,
                                                  size_t workspace_bytes) {
-    try {
-        if (!cheetah_internal::is_initialized_ok()) {
-            return CHEETAH_NOT_INITIALIZED;
-        }
-        if (!plan) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
-        CheetahResult rc = validate_buffer_size(buffer_bytes);
-        if (rc != CHEETAH_SUCCESS) return rc;
+    if (!cheetah_internal::is_initialized_ok()) [[unlikely]] {
+        return CHEETAH_NOT_INITIALIZED;
+    }
+    if (!plan) [[unlikely]] {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    CheetahResult rc = validate_buffer_size(buffer_bytes);
+    if (rc != CHEETAH_SUCCESS) [[unlikely]] return rc;
 
+    // Small-geometry fused fastpath (K <= 64, 1 <= R <= 16): tail-call with 6 register args!
+    if (plan->recovery_count > 0u && plan->codec &&
+        plan->original_count <= 64u && plan->recovery_count <= 16u) [[likely]] {
+        return encode_plan_small(plan, buffer_bytes, original_data, recovery_data,
+                                 workspace, workspace_bytes);
+    }
+
+    try {
         if (plan->recovery_count == 0u || !plan->codec) {
             rc = stage_encode_ptrs(plan->original_count, 0u, buffer_bytes, original_data, nullptr,
                                    nullptr, nullptr);
@@ -2237,17 +2463,15 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
             return CHEETAH_SUCCESS;
         }
 
-        size_t prefix = 0u;
-        if (!checked_staging_prefix_bytes(plan->original_count, plan->recovery_count, prefix)) {
-            return CHEETAH_INVALID_SIZE;
-        }
+        const size_t prefix = plan->staging_prefix_bytes;
         const size_t raw_codec_ws = plan->codec->workspace_bytes(buffer_bytes);
         size_t codec_ws = 0u;
         size_t req_ws = 0u;
         if (!checked_align64_sz(raw_codec_ws, codec_ws) ||
-            !checked_add_sz(prefix, codec_ws, req_ws) || req_ws == 0u) {
+            !checked_add_sz(prefix, codec_ws, req_ws) || req_ws == 0u) [[unlikely]] {
             return CHEETAH_INVALID_SIZE;
         }
+
         // Large-K (K >= 4096): fuse pointer validation + disjointness into ONE parallel scan
         // and bypass the O(K) staging copy whenever the codec supports `encode_prevalidated`!
         if (plan->original_count >= 4096u) {

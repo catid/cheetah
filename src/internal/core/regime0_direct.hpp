@@ -146,8 +146,13 @@ private:
     bool row0_ones_ = false;
     bool col0_ones_ = false;
     bool is_norm_cauchy_ = false;
+    bool has_col_parity_mat_ = false;
+    size_t ws_prefix_bytes_ = 0u;
+    size_t ws_max_ed_ = 0u;
+    size_t ws_base_tile_ = 4096u;
     std::vector<uint8_t> raid6_q_coefs_;  // Length K: g^j = exp[j]
     std::vector<uint8_t> parity_mat_;     // M x K row-major systematic parity matrix
+    alignas(64) uint8_t col_parity_mat_[8u * 32u]{};  // Prepacked column-major parity matrix (M <= 8, K <= 32)
 };
 
 class Regime0DirectGF65536 final : public IErasureCodec {

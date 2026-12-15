@@ -1156,6 +1156,72 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     }
 }
 
+void gf256_encode_1pass_pretransposed(uint8_t* const* __restrict dsts,
+                                      uint32_t num_dst,
+                                      const uint8_t* const* __restrict srcs,
+                                      uint32_t num_src,
+                                      const uint8_t* __restrict col_mat,
+                                      size_t offset,
+                                      size_t len,
+                                      bool row0_is_ones,
+                                      bool col0_is_ones) noexcept {
+    if (num_dst == 0u || len == 0u) return;
+    if (num_src == 0u) {
+        for (uint32_t r = 0u; r < num_dst; ++r) std::memset(dsts[r] + offset, 0, len);
+        return;
+    }
+    const size_t vec_len = len & ~size_t{31u};
+    if (vec_len > 0u) {
+        if (row0_is_ones) {
+            switch (num_dst) {
+                case 4u:
+                    gf256_matmul_tile_wide<4, 2, true>(
+                        dsts, srcs, col_mat, num_src, offset, vec_len, true, col0_is_ones);
+                    break;
+                case 3u:
+                    gf256_matmul_tile_wide<3, 2, true>(
+                        dsts, srcs, col_mat, num_src, offset, vec_len, true, col0_is_ones);
+                    break;
+                case 8u:
+                    gf256_matmul_tile_32B<8, true>(
+                        dsts, srcs, col_mat, num_src, offset, vec_len, true, col0_is_ones);
+                    break;
+                default:
+                    break;
+            }
+        } else {
+            switch (num_dst) {
+                case 4u:
+                    gf256_matmul_tile_wide<4, 2, false>(
+                        dsts, srcs, col_mat, num_src, offset, vec_len, true, col0_is_ones);
+                    break;
+                case 3u:
+                    gf256_matmul_tile_wide<3, 2, false>(
+                        dsts, srcs, col_mat, num_src, offset, vec_len, true, col0_is_ones);
+                    break;
+                case 8u:
+                    gf256_matmul_tile_32B<8, false>(
+                        dsts, srcs, col_mat, num_src, offset, vec_len, true, col0_is_ones);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    if (vec_len < len) {
+        for (size_t pos = vec_len; pos < len; ++pos) {
+            const size_t cur = offset + pos;
+            for (uint32_t r = 0u; r < num_dst; ++r) {
+                uint8_t acc = 0u;
+                for (uint32_t j = 0u; j < num_src; ++j) {
+                    acc ^= gf256_mul(col_mat[static_cast<size_t>(j) * num_dst + r], srcs[j][cur]);
+                }
+                dsts[r][cur] = acc;
+            }
+        }
+    }
+}
+
 void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    uint32_t num_dst,
                                    const uint8_t* const* srcs,

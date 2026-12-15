@@ -1117,43 +1117,104 @@ struct NeonOps {
     }
 #else
     template <int Rows, bool Row0Ones>
-    static void gf8_matmul_4out_t(uint8_t* const* __restrict dsts,
-                                  const uint8_t* const* __restrict srcs,
-                                  uint32_t num_src,
-                                  const uint8_t* __restrict row_major_mat,
-                                  bool col0_is_ones,
-                                  size_t offset,
-                                  size_t len) noexcept {
-        [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+    CHEETAH_NOINLINE static void gf8_matmul_4out_t(uint8_t* const* __restrict dsts,
+                                                   const uint8_t* const* __restrict srcs,
+                                                   uint32_t num_src,
+                                                   const uint8_t* __restrict row_major_mat,
+                                                   bool col0_is_ones,
+                                                   size_t offset,
+                                                   size_t len) noexcept {
         const uint32_t j_start = col0_is_ones ? 1u : 0u;
         size_t pos = 0;
-        for (; pos + 16u <= len; pos += 16u) {
-            const size_t cur = offset + pos;
-            uint8x16_t acc[Rows];
-            if (col0_is_ones) {
-                const uint8x16_t s0 = vld1q_u8(srcs[0] + cur);
-                for (int r = 0; r < Rows; ++r) acc[r] = s0;
-            } else {
-                const uint8x16_t z = vdupq_n_u8(0);
-                for (int r = 0; r < Rows; ++r) acc[r] = z;
-            }
-            for (uint32_t j = j_start; j < num_src; ++j) {
-                const uint8x16_t x = vld1q_u8(srcs[j] + cur);
-                if constexpr (Row0Ones) {
-                    acc[0] = veorq_u8(acc[0], x);
+        if constexpr (Row0Ones && Rows == 1) {
+            for (; pos + 64u <= len; pos += 64u) {
+                const size_t cur = offset + pos;
+                uint8x16_t a0, a1, a2, a3;
+                if (col0_is_ones) {
+                    a0 = vld1q_u8(srcs[0] + cur);
+                    a1 = vld1q_u8(srcs[0] + cur + 16u);
+                    a2 = vld1q_u8(srcs[0] + cur + 32u);
+                    a3 = vld1q_u8(srcs[0] + cur + 48u);
+                } else {
+                    const uint8x16_t z = vdupq_n_u8(0u);
+                    a0 = z; a1 = z; a2 = z; a3 = z;
                 }
-                if constexpr (!Row0Ones || Rows > 1) {
-                    const uint8x16_t lo_nib = vandq_u8(x, mask_0f);
-                    const uint8x16_t hi_nib = vshrq_n_u8(x, 4);
-                    for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
-                        const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + j];
-                        const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[c], kSplitNibbleTbl.hi[c]);
-                        acc[r] = veorq_u8(acc[r], neon_gf_mul_nibbles(lo_nib, hi_nib, tbl));
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    a0 = veorq_u8(a0, vld1q_u8(srcs[j] + cur));
+                    a1 = veorq_u8(a1, vld1q_u8(srcs[j] + cur + 16u));
+                    a2 = veorq_u8(a2, vld1q_u8(srcs[j] + cur + 32u));
+                    a3 = veorq_u8(a3, vld1q_u8(srcs[j] + cur + 48u));
+                }
+                vst1q_u8(dsts[0] + cur, a0);
+                vst1q_u8(dsts[0] + cur + 16u, a1);
+                vst1q_u8(dsts[0] + cur + 32u, a2);
+                vst1q_u8(dsts[0] + cur + 48u, a3);
+            }
+            for (; pos + 16u <= len; pos += 16u) {
+                const size_t cur = offset + pos;
+                uint8x16_t a0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : vdupq_n_u8(0u);
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    a0 = veorq_u8(a0, vld1q_u8(srcs[j] + cur));
+                }
+                vst1q_u8(dsts[0] + cur, a0);
+            }
+        } else {
+            // 256B L1D strip-mined tile with j-outer: hoists all Rows NeonTbl loads across
+            // 16 NEON vectors (16x fewer LUT loads; <= 23/32 NEON regs even at Rows=8 => 0 spills!).
+            constexpr size_t kTileBytes = 256u;
+            constexpr int kMulStart = Row0Ones ? 1 : 0;
+            constexpr int kMulRows = Rows - kMulStart;
+            alignas(16) uint8_t acc_tile[Rows][kTileBytes];
+            const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+
+            for (; pos + 16u <= len; ) {
+                const size_t rem_vec = (len - pos) & ~size_t{15u};
+                const size_t tlen = (rem_vec < kTileBytes) ? rem_vec : kTileBytes;
+                const size_t cur = offset + pos;
+
+                if (col0_is_ones) {
+                    const uint8_t* s0 = srcs[0] + cur;
+                    for (size_t k = 0u; k < tlen; k += 16u) {
+                        const uint8x16_t v0 = vld1q_u8(s0 + k);
+                        for (int r = 0; r < Rows; ++r) vst1q_u8(acc_tile[r] + k, v0);
+                    }
+                } else {
+                    const uint8x16_t z = vdupq_n_u8(0);
+                    for (int r = 0; r < Rows; ++r) {
+                        for (size_t k = 0u; k < tlen; k += 16u) vst1q_u8(acc_tile[r] + k, z);
                     }
                 }
-            }
-            for (int r = 0; r < Rows; ++r) {
-                vst1q_u8(dsts[r] + cur, acc[r]);
+
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    const uint8_t* sj = srcs[j] + cur;
+                    NeonTbl tbls[kMulRows];
+                    for (int m = 0; m < kMulRows; ++m) {
+                        const uint8_t c =
+                            row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                        tbls[m] = neon_load_tbl(kSplitNibbleTbl.lo[c], kSplitNibbleTbl.hi[c]);
+                    }
+                    for (size_t k = 0u; k < tlen; k += 16u) {
+                        const uint8x16_t x = vld1q_u8(sj + k);
+                        if constexpr (Row0Ones) {
+                            vst1q_u8(acc_tile[0] + k, veorq_u8(vld1q_u8(acc_tile[0] + k), x));
+                        }
+                        const uint8x16_t lo_nib = vandq_u8(x, mask_0f);
+                        const uint8x16_t hi_nib = vshrq_n_u8(x, 4);
+                        for (int m = 0; m < kMulRows; ++m) {
+                            const uint8x16_t a = vld1q_u8(acc_tile[kMulStart + m] + k);
+                            vst1q_u8(acc_tile[kMulStart + m] + k,
+                                     veorq_u8(a, neon_gf_mul_nibbles(lo_nib, hi_nib, tbls[m])));
+                        }
+                    }
+                }
+
+                for (int r = 0; r < Rows; ++r) {
+                    uint8_t* dr = dsts[r] + cur;
+                    for (size_t k = 0u; k < tlen; k += 16u) {
+                        vst1q_u8(dr + k, vld1q_u8(acc_tile[r] + k));
+                    }
+                }
+                pos += tlen;
             }
         }
         for (; pos < len; ++pos) {
@@ -1194,11 +1255,21 @@ struct NeonOps {
             for (uint32_t r = 0; r < num_dst; ++r) std::memset(dsts[r] + offset, 0, len);
             return;
         }
-        for (uint32_t r0 = 0; r0 < num_dst; r0 += 4u) {
-            const uint32_t rcnt = (num_dst - r0 >= 4u) ? 4u : (num_dst - r0);
+        uint32_t r0 = 0u;
+        while (r0 < num_dst) {
+            const uint32_t rem = num_dst - r0;
             const bool blk_row0 = row0_is_ones && (r0 == 0u);
             uint8_t* const* d = dsts + r0;
             const uint8_t* m = row_major_mat + static_cast<size_t>(r0) * num_src;
+#if !defined(__ARM_FEATURE_CRYPTO)
+            if (rem >= 8u) {
+                if (blk_row0) gf8_matmul_4out_t<8, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                else gf8_matmul_4out_t<8, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                r0 += 8u;
+                continue;
+            }
+#endif
+            const uint32_t rcnt = (rem >= 4u) ? 4u : rem;
             if (blk_row0) {
                 switch (rcnt) {
                     case 4: gf8_matmul_4out_t<4, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
@@ -1216,6 +1287,7 @@ struct NeonOps {
                     default: break;
                 }
             }
+            r0 += rcnt;
         }
     }
 

@@ -23,6 +23,7 @@ namespace r0_kns = cheetah_core::r0_gfni;
 
 using r0_kns::copy_shard_avx2;
 using r0_kns::gf256_build_cauchy_merged_repair_gfni;
+using r0_kns::gf256_encode_1pass_pretransposed;
 using r0_kns::gf256_matmul_dispatch_range;
 using r0_kns::gf65536_matmul_dispatch_range;
 using r0_kns::raid5_xor_stripe;
@@ -661,20 +662,25 @@ void run_stripe_parallel_active(uint32_t active_t, size_t shard_bytes, PinnedThr
     if (shard_bytes == 0) {
         return;
     }
+    if (!pool || active_t <= 1u) [[likely]] {
+        fn(size_t{0}, shard_bytes);
+        return;
+    }
     // Group S >= 1 MiB into 4 KiB page-aligned chunks and S in [64 KiB, 1 MiB) into 512 B
     // (8-cache-line) chunks so 63T/20T/14T partitions stay balanced (<= 1.17x vs 2.00x) and
     // avoid 2D row-split double source reads, with exact partial-tail support.
-    const size_t unit_bytes = (shard_bytes >= size_t{1048576u})
-                                  ? size_t{4096u}
-                                  : ((shard_bytes >= size_t{65536u}) ? size_t{512u} : size_t{64u});
-    const size_t num_units = (shard_bytes + unit_bytes - size_t{1u}) / unit_bytes;
-    if (!pool || active_t <= 1u || num_units <= 1u) {
+    const unsigned unit_shift = (shard_bytes >= size_t{1048576u})
+                                    ? 12u
+                                    : ((shard_bytes >= size_t{65536u}) ? 9u : 6u);
+    const size_t unit_bytes = size_t{1u} << unit_shift;
+    const size_t num_units = (shard_bytes + unit_bytes - size_t{1u}) >> unit_shift;
+    if (num_units <= 1u) {
         fn(size_t{0}, shard_bytes);
         return;
     }
     dispatch_subset_chunks(pool, active_t, num_units, [&](size_t sb, size_t se) {
-        const size_t off = sb * unit_bytes;
-        const size_t end = std::min(shard_bytes, se * unit_bytes);
+        const size_t off = sb << unit_shift;
+        const size_t end = std::min(shard_bytes, se << unit_shift);
         if (off < end) fn(off, end - off);
     });
 }
@@ -697,11 +703,7 @@ void run_matmul_2d_parallel_active(uint32_t active_t,
     if (num_dst == 0 || tile_bytes == 0) {
         return;
     }
-    const size_t unit_bytes = (tile_bytes >= size_t{1048576u})
-                                  ? size_t{4096u}
-                                  : ((tile_bytes >= size_t{65536u}) ? size_t{512u} : size_t{64u});
-    const size_t num_units = (tile_bytes + unit_bytes - size_t{1u}) / unit_bytes;
-    if (!pool || active_t <= 1u || (num_units <= 1u && num_dst <= 1u)) {
+    if (!pool || active_t <= 1u) [[likely]] {
         fn(uint32_t{0}, num_dst, size_t{0}, tile_bytes);
         return;
     }
@@ -710,11 +712,20 @@ void run_matmul_2d_parallel_active(uint32_t active_t,
         fn(uint32_t{0}, num_dst, size_t{0}, tile_bytes);
         return;
     }
+    const unsigned unit_shift = (tile_bytes >= size_t{1048576u})
+                                    ? 12u
+                                    : ((tile_bytes >= size_t{65536u}) ? 9u : 6u);
+    const size_t unit_bytes = size_t{1u} << unit_shift;
+    const size_t num_units = (tile_bytes + unit_bytes - size_t{1u}) >> unit_shift;
+    if (num_units <= 1u && num_dst <= 1u) {
+        fn(uint32_t{0}, num_dst, size_t{0}, tile_bytes);
+        return;
+    }
     if (num_units >= nt || num_dst == 1u) {
         dispatch_subset_chunks(pool, static_cast<uint32_t>(nt), num_units,
                                [&](size_t sb, size_t se) {
-            const size_t off = sb * unit_bytes;
-            const size_t end = std::min(tile_bytes, se * unit_bytes);
+            const size_t off = sb << unit_shift;
+            const size_t end = std::min(tile_bytes, se << unit_shift);
             if (off < end) fn(uint32_t{0}, num_dst, off, end - off);
         });
         return;
@@ -732,8 +743,8 @@ void run_matmul_2d_parallel_active(uint32_t active_t,
             const size_t s1 = s0 + (row_end_task - cur);
             const uint32_t r0 = (num_dst * rt) / want_row_tiles;
             const uint32_t r1 = (num_dst * (rt + 1u)) / want_row_tiles;
-            const size_t off = s0 * unit_bytes;
-            const size_t end = std::min(tile_bytes, s1 * unit_bytes);
+            const size_t off = s0 << unit_shift;
+            const size_t end = std::min(tile_bytes, s1 << unit_shift);
             if (r0 < r1 && off < end) {
                 fn(r0, r1 - r0, off, end - off);
             }
@@ -1015,6 +1026,16 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
         return;
     }
 
+    // Cache geometry-invariant workspace prefix so workspace_bytes(shard_bytes) runs inline
+    // with exact overflow and byte-count parity with layout_direct_gf256_ws.
+    {
+        CheckedWorkspaceLayout ws_lay;
+        (void)layout_direct_gf256_ws(ws_lay, cfg_.K, cfg_.M, cfg_.chunk_bytes, size_t{0u});
+        ws_prefix_bytes_ = ws_lay.total_bytes();
+        ws_max_ed_ = std::min<size_t>(cfg_.K, cfg_.M);
+        ws_base_tile_ = std::max<size_t>(cfg_.chunk_bytes, size_t{4096u});
+    }
+
     if (!custom_eval_points.empty()) {
         throw std::invalid_argument("Regime0DirectGF256: custom_eval_points not supported in standalone build");
     }
@@ -1065,13 +1086,37 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
     col0_ones_ = direct_col0_all_ones_u8(parity_mat_, cfg_.K, cfg_.M);
     is_norm_cauchy_ = direct_is_normalized_cauchy_u8(
         parity_mat_, cfg_.K, cfg_.M, is_raid5_fastpath_, is_raid6_fastpath_);
+
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+    const bool single_tile_m = (M == 3u || M == 4u || M == 6u || M == 8u);
+#else
+    const bool single_tile_m = (M == 3u || M == 4u || M == 8u);
+#endif
+    if (single_tile_m && K <= 32u) {
+        for (uint32_t j = 0u; j < K; ++j) {
+            for (uint32_t r = 0u; r < M; ++r) {
+                col_parity_mat_[static_cast<size_t>(j) * M + r] =
+                    parity_mat_[static_cast<size_t>(r) * K + j];
+            }
+        }
+        has_col_parity_mat_ = true;
+    }
 }
 
 size_t Regime0DirectGF256::workspace_bytes(size_t shard_bytes) const noexcept {
     if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
-    CheckedWorkspaceLayout lay;
-    (void)layout_direct_gf256_ws(lay, cfg_.K, cfg_.M, cfg_.chunk_bytes, shard_bytes);
-    return lay.total_bytes();
+    if (cfg_.M < 3u) return ws_prefix_bytes_;
+    if (ws_prefix_bytes_ == kWorkspaceOverflow) [[unlikely]] return kWorkspaceOverflow;
+    const size_t syn_tile = std::min<size_t>(shard_bytes, ws_base_tile_);
+    size_t syn_bytes = 0u;
+    size_t syn_aligned = 0u;
+    size_t total = 0u;
+    if (!checked_mul_sz(ws_max_ed_, syn_tile, syn_bytes) ||
+        !checked_align64_sz(syn_bytes, syn_aligned) ||
+        !checked_add_sz(ws_prefix_bytes_, syn_aligned, total)) {
+        return kWorkspaceOverflow;
+    }
+    return total;
 }
 
 size_t Regime0DirectGF256::verify_workspace_bytes(size_t /*shard_bytes*/) const noexcept {
@@ -1133,6 +1178,18 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
 
     const bool use_nt =
         (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && cfg_.N >= 12u);
+    if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
+        if (has_col_parity_mat_ && !use_nt && shard_bytes <= size_t{4096u}) [[likely]] {
+            gf256_encode_1pass_pretransposed(
+                parity_shards, cfg_.M, data_shards, cfg_.K, col_parity_mat_,
+                size_t{0}, shard_bytes, row0_ones_, col0_ones_);
+            return CodecStatus::Ok;
+        }
+        gf256_matmul_dispatch_range(
+            parity_shards, cfg_.M, data_shards, cfg_.K, parity_mat_.data(),
+            size_t{0}, shard_bytes, cb, row0_ones_, col0_ones_, use_nt);
+        return CodecStatus::Ok;
+    }
     run_matmul_2d_parallel(cfg_.K, cfg_.M, shard_bytes, pool,
                            [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                                gf256_matmul_dispatch_range(
@@ -1186,6 +1243,18 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
     }
     const bool use_nt =
         (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && cfg_.N >= 12u);
+    if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
+        if (has_col_parity_mat_ && !use_nt && shard_bytes <= size_t{4096u}) [[likely]] {
+            gf256_encode_1pass_pretransposed(
+                par_u8, cfg_.M, data_u8, cfg_.K, col_parity_mat_,
+                size_t{0}, shard_bytes, row0_ones_, col0_ones_);
+            return CodecStatus::Ok;
+        }
+        gf256_matmul_dispatch_range(
+            par_u8, cfg_.M, data_u8, cfg_.K, parity_mat_.data(),
+            size_t{0}, shard_bytes, cb, row0_ones_, col0_ones_, use_nt);
+        return CodecStatus::Ok;
+    }
     run_matmul_2d_parallel(cfg_.K, cfg_.M, shard_bytes, pool,
                            [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                                gf256_matmul_dispatch_range(
@@ -2270,6 +2339,12 @@ CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data
         });
         return CodecStatus::Ok;
     }
+    if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
+        gf65536_matmul_dispatch_range(
+            par_u8, cfg_.M, data_u8, cfg_.K, parity_mat_.data(), alpha_,
+            size_t{0}, shard_bytes, planar_altmap_, cb, row0_ones_, col0_ones_);
+        return CodecStatus::Ok;
+    }
     run_matmul_2d_parallel(cfg_.K, cfg_.M, shard_bytes, pool,
                            [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                                gf65536_matmul_dispatch_range(
@@ -3328,6 +3403,12 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
             }
             const bool use_nt =
                 (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && N >= 12u);
+            if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
+                gf256_matmul_dispatch_range(
+                    dsts, ed, srcs, K, pay->merged_mat.data(),
+                    size_t{0}, shard_bytes, cb, false, false, use_nt);
+                break;
+            }
             run_matmul_2d_parallel(K, ed, shard_bytes, pool,
                                    [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                                        gf256_matmul_dispatch_range(

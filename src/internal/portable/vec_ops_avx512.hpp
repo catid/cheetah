@@ -1435,8 +1435,9 @@ struct Avx512LutOps {
         }
     }
 
-    // 8-row GF(2^8) ZMM matmul (16 / 32 ZMMs peak -> 0 spills on GCC & Clang).
-    template <uint32_t Rows, bool Row0Ones>
+    // Register-tiled GF(2^8) ZMM matmul: hoists LUT broadcasts across Vecs vectors
+    // (Vecs=4 => 256B for Rows<=4, Vecs=2 => 128B for Rows==8; <= 28/32 ZMMs => 0 spills!).
+    template <uint32_t Rows, uint32_t Vecs, bool Row0Ones>
     CHEETAH_NOINLINE static void gf8_matmul_tile_zmm(uint8_t* const* __restrict dsts,
                                                      const uint8_t* const* __restrict srcs,
                                                      uint32_t num_src,
@@ -1444,10 +1445,79 @@ struct Avx512LutOps {
                                                      bool col0_is_ones,
                                                      size_t offset,
                                                      size_t len) noexcept {
+        static_assert(Rows * Vecs <= 16u, "Keep <= 16 ZMM accumulators for zero spills");
         const NibblePair* tbl = kNibblePairTbl.entry;
         [[maybe_unused]] const __m512i mask_0f = _mm512_set1_epi8(0x0F);
         const uint32_t j_start = col0_is_ones ? 1u : 0u;
+        constexpr size_t kStep = static_cast<size_t>(Vecs) * 64u;
         size_t pos = 0u;
+
+        for (; pos + kStep <= len; pos += kStep) {
+            const size_t cur = offset + pos;
+            __m512i acc[Rows][Vecs];
+            if (col0_is_ones) {
+                const uint8_t* s0p = srcs[0] + cur;
+                avx512_unroll<0u, Vecs>([&](auto vidx) CHEETAH_AVX512_LAMBDA_INLINE {
+                    constexpr uint32_t v = decltype(vidx)::value;
+                    const __m512i s0 = _mm512_loadu_si512(s0p + static_cast<size_t>(v) * 64u);
+                    avx512_unroll<0u, Rows>([&](auto ridx) CHEETAH_AVX512_LAMBDA_INLINE {
+                        acc[decltype(ridx)::value][v] = s0;
+                    });
+                });
+            } else {
+                const __m512i z = _mm512_setzero_si512();
+                avx512_unroll<0u, Rows>([&](auto ridx) CHEETAH_AVX512_LAMBDA_INLINE {
+                    avx512_unroll<0u, Vecs>([&](auto vidx) CHEETAH_AVX512_LAMBDA_INLINE {
+                        acc[decltype(ridx)::value][decltype(vidx)::value] = z;
+                    });
+                });
+            }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+            for (uint32_t j = j_start; j < num_src; ++j) {
+                const uint8_t* sj = srcs[j] + cur;
+                if constexpr (Row0Ones && Rows == 1u) {
+                    avx512_unroll<0u, Vecs>([&](auto vidx) CHEETAH_AVX512_LAMBDA_INLINE {
+                        constexpr uint32_t v = decltype(vidx)::value;
+                        const __m512i x = _mm512_loadu_si512(sj + static_cast<size_t>(v) * 64u);
+                        acc[0][v] = _mm512_xor_si512(acc[0][v], x);
+                    });
+                } else {
+                    __m512i lo_nib[Vecs];
+                    __m512i hi_nib[Vecs];
+                    avx512_unroll<0u, Vecs>([&](auto vidx) CHEETAH_AVX512_LAMBDA_INLINE {
+                        constexpr uint32_t v = decltype(vidx)::value;
+                        const __m512i x = _mm512_loadu_si512(sj + static_cast<size_t>(v) * 64u);
+                        if constexpr (Row0Ones) {
+                            acc[0][v] = _mm512_xor_si512(acc[0][v], x);
+                        }
+                        lo_nib[v] = _mm512_and_si512(x, mask_0f);
+                        hi_nib[v] = _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f);
+                    });
+                    constexpr uint32_t kStart = Row0Ones ? 1u : 0u;
+                    avx512_unroll<kStart, Rows>([&](auto ridx) CHEETAH_AVX512_LAMBDA_INLINE {
+                        constexpr uint32_t r = decltype(ridx)::value;
+                        const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + j];
+                        const auto lut = avx512_load_lut(tbl, c);
+                        avx512_unroll<0u, Vecs>([&](auto vidx) CHEETAH_AVX512_LAMBDA_INLINE {
+                            constexpr uint32_t v = decltype(vidx)::value;
+                            acc[r][v] = avx512_gf_mac_nib(acc[r][v], lo_nib[v], hi_nib[v], lut);
+                        });
+                    });
+                }
+            }
+            avx512_unroll<0u, Rows>([&](auto ridx) CHEETAH_AVX512_LAMBDA_INLINE {
+                constexpr uint32_t r = decltype(ridx)::value;
+                uint8_t* dr = dsts[r] + cur;
+                avx512_unroll<0u, Vecs>([&](auto vidx) CHEETAH_AVX512_LAMBDA_INLINE {
+                    constexpr uint32_t v = decltype(vidx)::value;
+                    _mm512_storeu_si512(dr + static_cast<size_t>(v) * 64u, acc[r][v]);
+                });
+            });
+        }
         for (; pos + 64u <= len; pos += 64u) {
             const size_t cur = offset + pos;
             __m512i acc[Rows];
@@ -1531,24 +1601,24 @@ struct Avx512LutOps {
             uint8_t* const* d = dsts + r0;
             const uint8_t* m = row_major_mat + static_cast<size_t>(r0) * num_src;
             if (rem >= 8u) {
-                if (blk_row0) gf8_matmul_tile_zmm<8u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
-                else gf8_matmul_tile_zmm<8u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                if (blk_row0) gf8_matmul_tile_zmm<8u, 2u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                else gf8_matmul_tile_zmm<8u, 2u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 r0 += 8u;
             } else if (rem >= 4u) {
-                if (blk_row0) gf8_matmul_tile_zmm<4u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
-                else gf8_matmul_tile_zmm<4u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                if (blk_row0) gf8_matmul_tile_zmm<4u, 4u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                else gf8_matmul_tile_zmm<4u, 4u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 r0 += 4u;
             } else if (rem == 3u) {
-                if (blk_row0) gf8_matmul_tile_zmm<3u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
-                else gf8_matmul_tile_zmm<3u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                if (blk_row0) gf8_matmul_tile_zmm<3u, 4u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                else gf8_matmul_tile_zmm<3u, 4u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 r0 += 3u;
             } else if (rem == 2u) {
-                if (blk_row0) gf8_matmul_tile_zmm<2u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
-                else gf8_matmul_tile_zmm<2u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                if (blk_row0) gf8_matmul_tile_zmm<2u, 4u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                else gf8_matmul_tile_zmm<2u, 4u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 r0 += 2u;
             } else {
-                if (blk_row0) gf8_matmul_tile_zmm<1u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
-                else gf8_matmul_tile_zmm<1u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                if (blk_row0) gf8_matmul_tile_zmm<1u, 4u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                else gf8_matmul_tile_zmm<1u, 4u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 r0 += 1u;
             }
         }
