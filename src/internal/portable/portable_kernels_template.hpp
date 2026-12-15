@@ -98,7 +98,7 @@ inline bool pk_twiddle_is_subfield(const TowerTwiddle& tw) noexcept {
 
 #if defined(CHEETAH_PK_IMPL_AVX512) || defined(CHEETAH_PK_IMPL_AVX2)
 // ============================================================================
-// NW-5 (EXP-3 / S2): Tower-Native sqrt(alpha)=0xC5 5-Const-Mul 7-Pt Toom-2.5
+// NW-5 (EXP-3 / S2): Tower-Native sqrt(alpha)=0x2E 5-Const-Mul 7-Pt Toom-2.5
 // Pure Non-GFNI Split-Nibble VPSHUFB Engines (AVX-512F+BW+VL & AVX2, 0 spills)
 // ============================================================================
 

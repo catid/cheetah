@@ -91,7 +91,7 @@ struct ShardECKernelTable {
     //   - `len % 64 == 0`; all pointers 64B-aligned.
     // ------------------------------------------------------------------------
 
-    // GF(2^8) (0x11B): `1 <= num_cols <= 4`, `acc_out[c] ^= XOR_i gf256_mul(syn[i], w[c][i])`.
+    // GF(2^8) (0x11D): `1 <= num_cols <= 4`, `acc_out[c] ^= XOR_i gf256_mul(syn[i], w[c][i])`.
     void (*project_dot_gf8)(const uint8_t* __restrict syn_row,
                             const uint8_t* const* __restrict weight_cols,
                             uint32_t num_cols,
@@ -208,7 +208,7 @@ struct ShardECKernelTable {
     // Optional SIMD accelerators (nullable; clean fallback in shard_ec.cpp)
     // ------------------------------------------------------------------------
 
-    // Evaluates P(x) = sum_{j=0}^{len-1} coeffs[j] * x^j over GF(2^8) (0x11B)
+    // Evaluates P(x) = sum_{j=0}^{len-1} coeffs[j] * x^j over GF(2^8) (0x11D)
     // at all 256 field elements x in [0..255]; sets bit (x & 63) of root_bits[x >> 6]
     // iff P(x) == 0.
     void (*eval_poly_gf8_256)(const uint8_t* coeffs,

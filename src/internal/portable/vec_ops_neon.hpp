@@ -68,7 +68,7 @@ CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_xor_vec(
 }
 
 // ----------------------------------------------------------------------------
-// Baseline ARMv8-A PMULL.P8 (mandatory ASIMD, NO +crypto!) + Deferred 0x11B
+// Baseline ARMv8-A PMULL.P8 (mandatory ASIMD, NO +crypto!) + Deferred 0x11D
 // Reduction Helpers (AArch64-only: uses vmull_high_p8, vuzp1q_u8, vuzp2q_u8)
 // ----------------------------------------------------------------------------
 
@@ -99,11 +99,11 @@ CHEETAH_FORCE_INLINE void neon_pmull_p8_acc2(
     acc_hi = neon_xor3(acc_hi, p0_hi, p1_hi);
 }
 
-// Exact deferred 0x11B reduction of 16 unreduced 15-bit products (acc_lo, acc_hi):
-//   P(x) = P_lo(x) ^ (P_hi(x) * x^8 mod 0x11B)
+// Exact deferred 0x11D reduction of 16 unreduced 15-bit products (acc_lo, acc_hi):
+//   P(x) = P_lo(x) ^ (P_hi(x) * x^8 mod 0x11D)
 //        = P_lo ^ RED_LO[P_hi & 0x0F] ^ RED_HI[P_hi >> 4]
-// where RED_LO = kSplitNibbleTbl.lo[0x1B] and RED_HI = kSplitNibbleTbl.hi[0x1B]
-// (pre-reducing bits 8..10 of (hi_nib << 4) * 0x1B inside RED_HI!).
+// where RED_LO = kSplitNibbleTbl.lo[0x1D] and RED_HI = kSplitNibbleTbl.hi[0x1D]
+// (pre-reducing bits 8..10 of (hi_nib << 4) * 0x1D inside RED_HI!).
 CHEETAH_FORCE_INLINE uint8x16_t neon_reduce_pmull_p8(
     uint8x16_t acc_lo, uint8x16_t acc_hi,
     uint8x16_t red_lo_tbl, uint8x16_t red_hi_tbl,
@@ -122,7 +122,7 @@ CHEETAH_FORCE_INLINE uint8x16_t neon_reduce_pmull_p8(
     return neon_xor3(lo_bytes, r_lo, r_hi);
 }
 
-// Endian-independent horizontal XOR of 16 unreduced 15-bit products + single 0x11B reduction.
+// Endian-independent horizontal XOR of 16 unreduced 15-bit products + single 0x11D reduction.
 CHEETAH_FORCE_INLINE uint8_t neon_h_xor_reduce_pmull_p8(
     uint8x16_t acc_lo, uint8x16_t acc_hi) noexcept {
     const uint16x8_t sum8 = vreinterpretq_u16_u8(veorq_u8(acc_lo, acc_hi));
@@ -957,8 +957,8 @@ struct NeonOps {
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
-    // AArch64 baseline PMULL.P8 + deferred 0x11B reduction GF(2^8) matmul:
-    // Zero 8 KiB LUT loads inside the k-loop; reduces mod 0x11B ONCE per output row!
+    // AArch64 baseline PMULL.P8 + deferred 0x11D reduction GF(2^8) matmul:
+    // Zero 8 KiB LUT loads inside the k-loop; reduces mod 0x11D ONCE per output row!
     template <int Rows, bool Row0Ones>
     CHEETAH_NOINLINE static void gf8_matmul_4out_t(uint8_t* const* __restrict dsts,
                                                    const uint8_t* const* __restrict srcs,
@@ -1560,7 +1560,7 @@ struct NeonOps {
 
 #if defined(__aarch64__) || defined(_M_ARM64)
     // ========================================================================
-    // AArch64 Baseline PMULL.P8 + Deferred 0x11B Reduction Shard-EC Dot Products
+    // AArch64 Baseline PMULL.P8 + Deferred 0x11D Reduction Shard-EC Dot Products
     // ========================================================================
 
     CHEETAH_NOINLINE static void project_dot_gf8(
@@ -2443,7 +2443,7 @@ struct NeonOps {
 
     // ========================================================================
     // C-3d W3: AArch64 Baseline PMULL.P8 7-Pt Toom-2.5 & 3-Plane Sub16 MACs
-    // (1-plane-at-a-time deferred 0x11B reduction: <= 20/32 Q-regs, 0 spills,
+    // (1-plane-at-a-time deferred 0x11D reduction: <= 20/32 Q-regs, 0 spills,
     //  ZERO +crypto / pmull.p64 instructions, auto-EOR3 when +sha3!)
     // ========================================================================
 

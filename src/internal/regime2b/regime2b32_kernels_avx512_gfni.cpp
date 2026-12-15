@@ -6004,11 +6004,11 @@ void avx512_tower32_r2_rows_lin(uint8_t* x_base, uint8_t* y_base,
 }
 
 // ============================================================================
-// NW-5 (EXP-3 / S2): Tower-Native sqrt(alpha)=0xC5 5-Const-Mul 7-Pt Toom-2.5
+// NW-5 (EXP-3 / S2): Tower-Native sqrt(alpha)=0x2E 5-Const-Mul 7-Pt Toom-2.5
 // Multi-Output GF(2^32) Barycentric MAC (AVX-512F/BW/VL + GFNI, 0 spills!)
 // ============================================================================
 // Plane-separated NR=4..8 accumulation:
-//   - Forward eval (per source, 5 vgf2p8mulb / 256B over 3 constants {0x3A,0xBC,0xC5})
+//   - Forward eval (per source, 5 vgf2p8affineqb / 256B over 3 constants {0x6C,0xD7,0x2E})
 //   - Independent 7-plane GF(2^8) MAC (NR<=8 outputs x 2 ZMM halves = 26/32 ZMMs, 0 spills)
 //   - Combined 4x7 inverse + tower-reduction M_rec reconstruction once per strip
 

@@ -1049,7 +1049,7 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
     }
 
     if (M == 2) {
-        // RAID-6: P = XOR_j D_j, Q = XOR_j g^j * D_j (g = 0x03 has order 255 >= K <= 254).
+        // RAID-6: P = XOR_j D_j, Q = XOR_j g^j * D_j (g = 0x02 has order 255 >= K <= 254).
         is_raid6_fastpath_ = true;
         row0_ones_ = true;
         col0_ones_ = true;

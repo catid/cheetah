@@ -32,7 +32,7 @@ void regime0_raid5_xor_avx2(uint8_t* dst,
                             uint32_t num_src,
                             size_t bytes) noexcept;
 
-// Fused single-stream RAID-6 (P, Q) reduction over GF(2^8) (0x11B):
+// Fused single-stream RAID-6 (P, Q) reduction over GF(2^8) (0x11D):
 //   dst_p = XOR_j srcs[j],  dst_q = XOR_j gf256_mul(coefs_q[j], srcs[j]).
 void regime0_raid6_pq_gfni(uint8_t* dst_p,
                            uint8_t* dst_q,

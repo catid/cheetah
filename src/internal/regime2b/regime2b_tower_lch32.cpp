@@ -8355,11 +8355,29 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t* c_vals = nullptr;        // ws.loc_aux + T [0..q)
         uint32_t* p_root = nullptr;        // ws.loc_scratch [0..q)
         uint32_t* ws_poly_pool = nullptr;  // ws.loc_scratch + q [0..5*T+128-q)
-        Nw6Node* nodes = nullptr;          // stack_nodes (<=512) or ws.loc_lam_poly+2048 (<=1024 when T>=4096)
+        uint32_t* nodes_u32 = nullptr;     // stack_nodes_u32 (<=512) or ws.loc_lam_poly+2048 (<=1024 when T>=4096)
         uint64_t is_obs_bits[kNw6MaxQ / 64u]{};
-        Nw6Node stack_nodes[kNw6MaxStackNodes]{};
+        uint32_t stack_nodes_u32[kNw6MaxStackNodes * 2u]{};
         uint32_t stack_poly_pool[kNw6StackPolyWords]{};
 
+        inline Nw6Node load_node(int16_t idx) const noexcept {
+            const size_t base = static_cast<size_t>(idx) * 2u;
+            const uint32_t w0 = nodes_u32[base];
+            const uint32_t w1 = nodes_u32[base + 1u];
+            Nw6Node nd;
+            nd.e_off = static_cast<uint16_t>(w0 & 0xFFFFu);
+            nd.e_cnt = static_cast<uint16_t>(w0 >> 16u);
+            nd.poly_off = static_cast<uint16_t>(w1 & 0xFFFFu);
+            nd.right_and_g = static_cast<uint16_t>(w1 >> 16u);
+            return nd;
+        }
+        inline void store_node(int16_t idx, const Nw6Node& nd) noexcept {
+            const size_t base = static_cast<size_t>(idx) * 2u;
+            nodes_u32[base] =
+                static_cast<uint32_t>(nd.e_off) | (static_cast<uint32_t>(nd.e_cnt) << 16u);
+            nodes_u32[base + 1u] =
+                static_cast<uint32_t>(nd.poly_off) | (static_cast<uint32_t>(nd.right_and_g) << 16u);
+        }
         inline bool is_obs(uint32_t r) const noexcept {
             return ((is_obs_bits[r >> 6u] >> (r & 63u)) & uint64_t{1u}) != 0u;
         }
@@ -8455,11 +8473,12 @@ struct Regime2BTowerLCH32::Impl {
             return -1;
         }
         const int16_t my_id = static_cast<int16_t>(tr.node_cnt++);
-        Nw6Node& nd = tr.nodes[my_id];
+        Nw6Node nd;
         nd.e_off = static_cast<uint16_t>(e_off);
         nd.e_cnt = static_cast<uint16_t>(e_cnt);
         nd.poly_off = kNw6RecomputePoly;
         nd.set_g_and_right(g, -1);
+        tr.store_node(my_id, nd);
 
         if (e_cnt <= 4u) {
             uint32_t xpts[4];
@@ -8512,9 +8531,9 @@ struct Regime2BTowerLCH32::Impl {
         nw6_extend_monic(pr_g, r_cnt, fR, g, tr.v, tmp_c);
         for (uint32_t r = 0u; r < g; ++r) p_eval_out[r] = gf_mul(pl_g[r], pr_g[r]);
 
-        Nw6Node& nd_ref = tr.nodes[my_id];
-        nd_ref.poly_off = p_off;
-        nd_ref.set_g_and_right(g, r_id);
+        nd.poly_off = p_off;
+        nd.set_g_and_right(g, r_id);
+        tr.store_node(my_id, nd);
         return my_id;
     }
 
@@ -8526,7 +8545,7 @@ struct Regime2BTowerLCH32::Impl {
                             uint32_t* recomp_buf,
                             uint32_t recomp_off,
                             uint32_t* z_out) const noexcept {
-        const Nw6Node& nd = tr.nodes[node_idx];
+        const Nw6Node nd = tr.load_node(node_idx);
         const uint32_t g = nd.g();
         if (nd.is_leaf()) {
             uint32_t xpts[4];
@@ -8687,11 +8706,12 @@ struct Regime2BTowerLCH32::Impl {
         tr.ws_poly_pool = ws.loc_scratch + q;  // [q .. 5*T + 128)
         if (b_cnt > 1024u) {
             if (T < 4096u) return false;
-            // ws.loc_lam_poly holds T + 1 >= 4097 u32s; [2048..4096) holds 1024 x 8B Nw6Nodes (+0 B WS, 0 stack!).
-            tr.nodes = start_lifetime_array<Nw6Node>(ws.loc_lam_poly + 2048u, kNw6MaxWsNodes);
+            // ws.loc_lam_poly is uint32_t[T + 1] (>= 4097 u32s); erased_slot uses [0..b_cnt <= 2048),
+            // and packed 2-u32 Nw6Nodes use [2048..4096) with zero type-punning or lifetime transitions!
+            tr.nodes_u32 = ws.loc_lam_poly + 2048u;
             tr.node_cap = kNw6MaxWsNodes;
         } else {
-            tr.nodes = tr.stack_nodes;
+            tr.nodes_u32 = tr.stack_nodes_u32;
             tr.node_cap = kNw6MaxStackNodes;
         }
 
@@ -8727,12 +8747,7 @@ struct Regime2BTowerLCH32::Impl {
         // 1. Build binary subproduct tree on erased data coordinates E.
         bool ok = true;
         tr.root = nw6_build_node(tr, 0u, b_cnt, q, tr.p_root, tmp_c, build_scratch, 0u, ok);
-        if (!ok || tr.root < 0) {
-            if (tr.nodes != tr.stack_nodes) {
-                (void)start_lifetime_array<uint32_t>(ws.loc_lam_poly + 2048u, 2048u);
-            }
-            return false;
-        }
+        if (!ok || tr.root < 0) return false;
 
         // 2. 1-Column Char-2 Derivative Normalization: eta_norm[r] = sqrt(C(r) / P(r)) on observed r!
         uint32_t obs_cnt = 0u;
@@ -8864,7 +8879,7 @@ struct Regime2BTowerLCH32::Impl {
                               uint32_t ts,
                               SpinBarrier* bar,
                               StageCtx stg) const noexcept {
-        const Nw6Node& nd = tr.nodes[node_idx];
+        const Nw6Node nd = tr.load_node(node_idx);
         const uint32_t g = nd.g();
 
         // Leaf: direct 1..4-root fused barycentric evaluation + inv_scale write to caller shards!

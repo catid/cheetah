@@ -484,7 +484,7 @@ struct R2B32LocatorOps {
                                 const LinTw32& tw23,
                                 bool forward) noexcept = nullptr;
 
-    // Optional multi-output LinTw32 7-point Toom-2.5 (sqrt(alpha)=0xC5, 5-const-mul) MAC
+    // Optional multi-output LinTw32 7-point Toom-2.5 (sqrt(alpha)=0x2E, 5-const-mul) MAC
     // (NW-5 / EXP-3 / S2). Computes dsts[r][0..len) ^= sum_{j<count} tws[r][j] * srcs[j][0..len)
     // for arbitrary k_out >= 1 (optimal at k_out >= 8, len >= 4096 on AVX512_GFNI).
     // Preconditions: len % 64 == 0; dsts[0..k_out) mutually disjoint and disjoint from srcs[0..count).
@@ -647,7 +647,7 @@ struct R2B32KernelTable {
                                    uint32_t count, size_t len,
                                    bool first_batch, bool nt_store) noexcept = nullptr;
 
-    // Optional multi-output Tower32Twiddle 7-point Toom-2.5 (sqrt(alpha)=0xC5, 5-const-mul) MAC
+    // Optional multi-output Tower32Twiddle 7-point Toom-2.5 (sqrt(alpha)=0x2E, 5-const-mul) MAC
     // (NW-5 / EXP-3 / S2). Computes dsts[r][off..off+len) ^= sum_{j<count} tws[r][j] * srcs[j][off..off+len)
     // for arbitrary k_out >= 1 (optimal at k_out >= 8 on AVX512_GFNI, k_out >= 4 on AVX512, k_out >= 3 on AVX2).
     // Preconditions: len % 64 == 0, off <= SIZE_MAX - len; dsts[0..k_out) mutually disjoint and

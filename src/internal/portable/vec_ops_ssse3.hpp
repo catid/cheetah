@@ -1,6 +1,6 @@
 #pragma once
 
-// Pure x86 SSSE3 VecOps (16B pshufb split-nibble LUT over 0x11B).
+// Pure x86 SSSE3 VecOps (16B pshufb split-nibble LUT over 0x11D).
 // Compiled with -mssse3 -mno-avx -mno-avx2 -mno-gfni -mno-bmi -mno-bmi2 -mno-popcnt.
 // Zero AVX/AVX2/GFNI/BMI/POPCNT instructions, zero STL, zero COMDAT.
 

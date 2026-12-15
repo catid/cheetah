@@ -390,7 +390,7 @@ void test_direct_gf8(bool has_avx512) {
     }
 
     // #1909 standalone guard: non-empty custom_eval_points cleanly throws std::invalid_argument,
-    // and M=1 RAID-5 / M=2 Vandermonde RAID-6 (0x03^j) / M>=3 Cauchy are all verified above!
+    // and M=1 RAID-5 / M=2 Vandermonde RAID-6 (0x02^j) / M>=3 Cauchy are all verified above!
     {
         bool threw = false;
         try {
@@ -434,7 +434,7 @@ void test_direct_gf8(bool has_avx512) {
 // ============================================================================
 
 void test_direct_gf16(bool has_avx512) {
-    std::printf("[2/6] Direct GF16 (M=1,2,4,16, planar/interleaved, alpha=0x20/0x80, K>1024, "
+    std::printf("[2/6] Direct GF16 (M=1,2,4,16, planar/interleaved, alpha=0x20/0xA0, K>1024, "
                 "e=1..16, #1909 custom)...\n");
 
     auto run_codec = [&](const IErasureCodec& codec, bool is_norm, size_t S) {

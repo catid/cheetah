@@ -1800,8 +1800,17 @@ void test_r2_3b_root_finders(CheetahCpuIsa isa, PinnedThreadPool* pool) {
                 for (uint16_t a : {uint16_t{0u}, uint16_t{0x0102u}, uint16_t{0x0055u}}) {
                     for (uint16_t u : {uint16_t{1u}, uint16_t{0x0101u}, uint16_t{0x0013u}}) {
                         const uint16_t x0 = static_cast<uint16_t>(a ^ u);
-                        const uint16_t x1 = static_cast<uint16_t>(a ^ tower_mul(0x00BCu, u, kDefaultTowerAlpha));
-                        const uint16_t x2 = static_cast<uint16_t>(a ^ tower_mul(0x00BDu, u, kDefaultTowerAlpha));
+                        const uint16_t x1 = static_cast<uint16_t>(
+                            a ^ tower_mul(static_cast<uint16_t>(kF4_W), u, kDefaultTowerAlpha));
+                        const uint16_t x2 = static_cast<uint16_t>(
+                            a ^ tower_mul(static_cast<uint16_t>(kF4_W2), u, kDefaultTowerAlpha));
+                        // Verify depressed-cubic p = s2 ^ s1^2 == 0 under GF(2^8) 0x11D F4 roots!
+                        const uint16_t s1 = static_cast<uint16_t>(x0 ^ x1 ^ x2);
+                        const uint16_t s2 = static_cast<uint16_t>(
+                            tower_mul(x0, x1, kDefaultTowerAlpha) ^
+                            tower_mul(x0, x2, kDefaultTowerAlpha) ^
+                            tower_mul(x1, x2, kDefaultTowerAlpha));
+                        CHECK((s2 ^ tower_mul(s1, s1, kDefaultTowerAlpha)) == 0u);
                         if (x0 < 316u && x1 < 316u && x2 < 316u) {
                             ft_d.check_case({x0, x1, x2}, {}, 0x41000ULL + done, true);
                             ++done;
@@ -4087,6 +4096,19 @@ void test_wave4_ch_t1_residual_hazards(CheetahCpuIsa isa, PinnedThreadPool* pool
                         }
                     },
                     CHEETAH_CORRECT_ALL, CHEETAH_SUCCESS, exp_m2, pool, 0x434u);
+            // Mode-2 257-shard atomic rejection: 256 errors in Tile 0 + projection-cancelling 257th
+            // error in final 64 B Tile 1 [131072..131136) -> CHEETAH_UNCORRECTABLE with 0-byte mutation!
+            run_raw(c1024.get(), 1024u, 512u, S, {},
+                    [&](uint8_t* o, uint8_t*) {
+                        for (uint32_t i = 0u; i < 256u; ++i) {
+                            xor_pattern_bytes(o + static_cast<size_t>(i * 3u) * S, 0u, 1024u, 0x34A0u + i);
+                        }
+                        uint8_t* sh = o + static_cast<size_t>(999u) * S;
+                        xor_sym16_pl(sh, 131072u, 0u, w16_0);
+                        xor_sym16_pl(sh, 131072u, 1u, w16_1);
+                        xor_sym16_pl(sh, 131072u, 2u, w16_2);
+                    },
+                    CHEETAH_CORRECT_ALL, CHEETAH_UNCORRECTABLE, {}, pool, 0x435u);
         }
     }
 

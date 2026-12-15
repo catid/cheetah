@@ -11,11 +11,11 @@
 namespace cheetah_core {
 
 // ============================================================================
-// Regime 1 (N = 1..256): Native GF(2^8) (0x11B) Pruned/Truncated LCH-AFFT
+// Regime 1 (N = 1..256): Native GF(2^8) (0x11D) Pruned/Truncated LCH-AFFT
 //
 // Features:
-//   - Base field GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x + 1) (0x11B),
-//     matching x86 VEX GFNI vgf2p8mulb / vgf2p8affineqb bit-for-bit.
+//   - Base field GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x^2 + 1) (0x11D),
+//     accelerated via x86 VEX/EVEX GFNI vgf2p8affineqb (and Pascal-conjugated vgf2p8mulb).
 //   - Arbitrary non-power-of-two N <= 256 and K (1 <= K <= N <= 256) with
 //     full 3-profile systematic RS (`HighRate` / `M == 1` RAID-5 fastpath /
 //     `LowRate` / `MidRateFull`, including `(256, 150, 106)`).

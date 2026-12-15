@@ -2062,7 +2062,7 @@ static void test_cycle1_c3d_and_shear(const std::vector<IsaEntry>& isas) {
                 CHECK_TRUE(got == exp, "W3 NEON PMULL.P8 Toom-2.5 basis-pair mismatch");
             }
         }
-        // 2. Multi-source deferred-0x11B linearity check (count = 1..17 random GF(2^32) sums)
+        // 2. Multi-source deferred-0x11D linearity check (count = 1..17 random GF(2^32) sums)
         for (uint32_t cnt = 1u; cnt <= 17u; ++cnt) {
             uint8_t acc_lo[7]{}, acc_hi[7]{};
             uint32_t exp = 0u;

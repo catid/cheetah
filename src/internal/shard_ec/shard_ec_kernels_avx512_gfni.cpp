@@ -1134,65 +1134,67 @@ CHEETAH_NOINLINE void project_dot_gf32_2col_core_avx512(
 
     for (size_t i = 0u; i < len256; i += 256u) {
         const __m512i sa01 = _mm512_loadu_si512(syn_row + i);
-        const __m512i sa23 = _mm512_loadu_si512(syn_row + i + 64u);
         const __m512i sb01 = _mm512_loadu_si512(syn_row + i + 128u);
-        const __m512i sb23 = _mm512_loadu_si512(syn_row + i + 192u);
         const __m512i a0 = iso512(_mm512_shuffle_i64x2(sa01, sb01, 0x44));
         const __m512i a1 = iso512(_mm512_shuffle_i64x2(sa01, sb01, 0xEE));
+        const __m512i sa23 = _mm512_loadu_si512(syn_row + i + 64u);
+        const __m512i sb23 = _mm512_loadu_si512(syn_row + i + 192u);
         const __m512i a2 = iso512(_mm512_shuffle_i64x2(sa23, sb23, 0x44));
         const __m512i a3 = iso512(_mm512_shuffle_i64x2(sa23, sb23, 0xEE));
 
         {
             const __m512i wa01 = _mm512_loadu_si512(w0 + i);
-            const __m512i wa23 = _mm512_loadu_si512(w0 + i + 64u);
             const __m512i wb01 = _mm512_loadu_si512(w0 + i + 128u);
-            const __m512i wb23 = _mm512_loadu_si512(w0 + i + 192u);
-            const __m512i b0 = iso512(_mm512_shuffle_i64x2(wa01, wb01, 0x44));
-            const __m512i b1 = iso512(_mm512_shuffle_i64x2(wa01, wb01, 0xEE));
-            const __m512i b2 = iso512(_mm512_shuffle_i64x2(wa23, wb23, 0x44));
-            const __m512i b3 = iso512(_mm512_shuffle_i64x2(wa23, wb23, 0xEE));
+            __m512i b0 = iso512(_mm512_shuffle_i64x2(wa01, wb01, 0x44));
+            __m512i b1 = iso512(_mm512_shuffle_i64x2(wa01, wb01, 0xEE));
 
             c0_00 = _mm512_xor_si512(c0_00, _mm512_gf2p8mul_epi8(a0, b0));
             c0_01 = _mm512_xor_si512(c0_01, _mm512_gf2p8mul_epi8(a1, b1));
             c0_02 = _mm512_xor_si512(c0_02, _mm512_gf2p8mul_epi8(_mm512_xor_si512(a0, a1), _mm512_xor_si512(b0, b1)));
 
+            const __m512i wa23 = _mm512_loadu_si512(w0 + i + 64u);
+            const __m512i wb23 = _mm512_loadu_si512(w0 + i + 192u);
+            const __m512i b2 = iso512(_mm512_shuffle_i64x2(wa23, wb23, 0x44));
+            const __m512i b3 = iso512(_mm512_shuffle_i64x2(wa23, wb23, 0xEE));
+
             c0_10 = _mm512_xor_si512(c0_10, _mm512_gf2p8mul_epi8(a2, b2));
             c0_11 = _mm512_xor_si512(c0_11, _mm512_gf2p8mul_epi8(a3, b3));
             c0_12 = _mm512_xor_si512(c0_12, _mm512_gf2p8mul_epi8(_mm512_xor_si512(a2, a3), _mm512_xor_si512(b2, b3)));
 
+            b0 = _mm512_xor_si512(b0, b2);
+            b1 = _mm512_xor_si512(b1, b3);
             const __m512i s0 = _mm512_xor_si512(a0, a2);
             const __m512i s1 = _mm512_xor_si512(a1, a3);
-            const __m512i t0 = _mm512_xor_si512(b0, b2);
-            const __m512i t1 = _mm512_xor_si512(b1, b3);
-            c0_20 = _mm512_xor_si512(c0_20, _mm512_gf2p8mul_epi8(s0, t0));
-            c0_21 = _mm512_xor_si512(c0_21, _mm512_gf2p8mul_epi8(s1, t1));
-            c0_22 = _mm512_xor_si512(c0_22, _mm512_gf2p8mul_epi8(_mm512_xor_si512(s0, s1), _mm512_xor_si512(t0, t1)));
+            c0_20 = _mm512_xor_si512(c0_20, _mm512_gf2p8mul_epi8(s0, b0));
+            c0_21 = _mm512_xor_si512(c0_21, _mm512_gf2p8mul_epi8(s1, b1));
+            c0_22 = _mm512_xor_si512(c0_22, _mm512_gf2p8mul_epi8(_mm512_xor_si512(s0, s1), _mm512_xor_si512(b0, b1)));
         }
         {
             const __m512i wa01 = _mm512_loadu_si512(w1 + i);
-            const __m512i wa23 = _mm512_loadu_si512(w1 + i + 64u);
             const __m512i wb01 = _mm512_loadu_si512(w1 + i + 128u);
-            const __m512i wb23 = _mm512_loadu_si512(w1 + i + 192u);
-            const __m512i b0 = iso512(_mm512_shuffle_i64x2(wa01, wb01, 0x44));
-            const __m512i b1 = iso512(_mm512_shuffle_i64x2(wa01, wb01, 0xEE));
-            const __m512i b2 = iso512(_mm512_shuffle_i64x2(wa23, wb23, 0x44));
-            const __m512i b3 = iso512(_mm512_shuffle_i64x2(wa23, wb23, 0xEE));
+            __m512i b0 = iso512(_mm512_shuffle_i64x2(wa01, wb01, 0x44));
+            __m512i b1 = iso512(_mm512_shuffle_i64x2(wa01, wb01, 0xEE));
 
             c1_00 = _mm512_xor_si512(c1_00, _mm512_gf2p8mul_epi8(a0, b0));
             c1_01 = _mm512_xor_si512(c1_01, _mm512_gf2p8mul_epi8(a1, b1));
             c1_02 = _mm512_xor_si512(c1_02, _mm512_gf2p8mul_epi8(_mm512_xor_si512(a0, a1), _mm512_xor_si512(b0, b1)));
 
+            const __m512i wa23 = _mm512_loadu_si512(w1 + i + 64u);
+            const __m512i wb23 = _mm512_loadu_si512(w1 + i + 192u);
+            const __m512i b2 = iso512(_mm512_shuffle_i64x2(wa23, wb23, 0x44));
+            const __m512i b3 = iso512(_mm512_shuffle_i64x2(wa23, wb23, 0xEE));
+
             c1_10 = _mm512_xor_si512(c1_10, _mm512_gf2p8mul_epi8(a2, b2));
             c1_11 = _mm512_xor_si512(c1_11, _mm512_gf2p8mul_epi8(a3, b3));
             c1_12 = _mm512_xor_si512(c1_12, _mm512_gf2p8mul_epi8(_mm512_xor_si512(a2, a3), _mm512_xor_si512(b2, b3)));
 
+            b0 = _mm512_xor_si512(b0, b2);
+            b1 = _mm512_xor_si512(b1, b3);
             const __m512i s0 = _mm512_xor_si512(a0, a2);
             const __m512i s1 = _mm512_xor_si512(a1, a3);
-            const __m512i t0 = _mm512_xor_si512(b0, b2);
-            const __m512i t1 = _mm512_xor_si512(b1, b3);
-            c1_20 = _mm512_xor_si512(c1_20, _mm512_gf2p8mul_epi8(s0, t0));
-            c1_21 = _mm512_xor_si512(c1_21, _mm512_gf2p8mul_epi8(s1, t1));
-            c1_22 = _mm512_xor_si512(c1_22, _mm512_gf2p8mul_epi8(_mm512_xor_si512(s0, s1), _mm512_xor_si512(t0, t1)));
+            c1_20 = _mm512_xor_si512(c1_20, _mm512_gf2p8mul_epi8(s0, b0));
+            c1_21 = _mm512_xor_si512(c1_21, _mm512_gf2p8mul_epi8(s1, b1));
+            c1_22 = _mm512_xor_si512(c1_22, _mm512_gf2p8mul_epi8(_mm512_xor_si512(s0, s1), _mm512_xor_si512(b0, b1)));
         }
     }
 
