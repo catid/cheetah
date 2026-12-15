@@ -59,6 +59,19 @@ struct LinTw32 {
     uint8_t k[16];  // [0..2]=m0, [3..5]=m1, [6..8]=m2, [9..15]=0
 };
 
+// Compact pure-POD tables for native packed-64B quarter-lane S=64 deferred-shear range encoding
+// (M-CH-3: direct ZMM/YMM pointer ingress + two-level 256 -> 65,536 deferred GF(2^16)/GF(2^32) shear).
+struct R2B32S64DeferredTables {
+    uint32_t t_dim = 0u;          // 2..6 (T = 4..64)
+    uint32_t T = 0u;
+    uint8_t alpha = 0u;
+    uint8_t pad0 = 0u;
+    uint16_t beta = 0u;
+    uint8_t lo_tw8[6][128]{};     // lo_tw8[st][(lo + g) >> (st + 1)] for (lo + g) < 256
+    uint16_t sbar_hi16[6][8]{};   // sbar_basis[st][8 + bit] (< 65536)
+    uint32_t sbar_hi32[6][16]{};  // sbar_basis[st][16 + bit] (full GF(2^32))
+};
+
 static inline constexpr LinTw32 make_lin_tw32(uint32_t w,
                                               uint8_t alpha = kDefaultTowerAlpha,
                                               uint16_t beta = kDefaultTower32Beta) noexcept {
@@ -663,6 +676,20 @@ struct R2B32KernelTable {
                                             const uint8_t* const w3_blk1[3],
                                             uint32_t count, size_t off, size_t len,
                                             bool first_batch, bool nt_store) noexcept = nullptr;
+
+    // Optional native packed-64B quarter-lane S=64 deferred-shear range encoder (M-CH-3).
+    // Reads `u8_ptrs` (if non-null) or `vp_ptrs` at `data_base_off` for blocks `[bi_begin, bi_end)`,
+    // executes local GF(2^8) stages 0..t_dim-1 + two-level 256 -> 65,536 deferred shears natively
+    // in packed-64B [16B b0 | 16B b1 | 16B b2 | 16B b3] layout, and writes T * 64 B into `acc64_out`.
+    void (*encode_s64_range)(const uint8_t* const* u8_ptrs,
+                             const void* const* vp_ptrs,
+                             size_t data_base_off,
+                             uint32_t bulk_k,
+                             size_t bi_begin,
+                             size_t bi_end,
+                             uint8_t* __restrict acc64_out,
+                             const R2B32S64DeferredTables* __restrict tbl,
+                             uint32_t pf_dist) noexcept = nullptr;
 };
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

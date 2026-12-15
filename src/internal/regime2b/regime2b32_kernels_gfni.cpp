@@ -3321,6 +3321,383 @@ constexpr R2B32LocatorOps kR2B32LocatorOpsGfni = {
     nullptr,
 };
 
+// ============================================================================
+// M-CH-3: Native Packed-64B Quarter-Lane S=64 Deferred-Shear Range Encoder (AVX2+GFNI)
+//   - Strictly 256-bit VEX AVX2 + VEX GFNI (0 EVEX, <= 12/16 YMMs => 0 spills!)
+//   - Two-level 256 -> 65,536 deferred GF(2^16) / GF(2^32) shear
+// ============================================================================
+
+static CHEETAH_FORCE_INLINE uint32_t s64_ctz32(uint32_t x) noexcept {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, x);
+    return static_cast<uint32_t>(idx);
+#else
+    return static_cast<uint32_t>(_tzcnt_u32(x));
+#endif
+}
+
+static CHEETAH_FORCE_INLINE void b8_inv_ymm(__m256i& x, __m256i& y, __m256i w) noexcept {
+    y = _mm256_xor_si256(y, x);
+    x = _mm256_xor_si256(x, _mm256_gf2p8mul_epi8(y, w));
+}
+
+// Multiply packed [16B lo | 16B hi] in YMM by w16 (TowerTwiddle) using pure AVX2+GFNI.
+static CHEETAH_FORCE_INLINE __m256i mul16_packed32_avx2(
+    __m256i y, __m256i vk0, __m256i vk12, __m256i mask_hi) noexcept {
+    const __m256i ye = _mm256_permute2x128_si256(y, y, 0x00);
+    const __m256i yo = _mm256_permute2x128_si256(y, y, 0x11);
+    const __m256i ym = _mm256_xor_si256(yo, _mm256_and_si256(ye, mask_hi));
+    return _mm256_xor_si256(_mm256_gf2p8mul_epi8(ye, vk0),
+                            _mm256_gf2p8mul_epi8(ym, vk12));
+}
+
+static CHEETAH_FORCE_INLINE __m256i pack_k12_256(uint8_t k1, uint8_t k2) noexcept {
+    const __m128i lo = _mm_set1_epi8(static_cast<char>(k1));
+    const __m128i hi = _mm_set1_epi8(static_cast<char>(k2));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
+static CHEETAH_NOINLINE void apply_shear16_packed64_avx2(
+    uint8_t* __restrict slab64,
+    uint32_t t_dim,
+    uint32_t hi16,
+    const R2B32S64DeferredTables* __restrict tbl) noexcept {
+    const uint32_t q = uint32_t{1u} << t_dim;
+    const __m256i mask_hi = _mm256_setr_epi64x(0, 0, -1, -1);
+    for (uint32_t st = 0u; st < t_dim; ++st) {
+        uint16_t w16 = 0u;
+        uint32_t bits = hi16;
+        while (bits != 0u) {
+            const uint32_t b = s64_ctz32(bits);
+            w16 ^= tbl->sbar_hi16[st][b];
+            bits &= bits - 1u;
+        }
+        if (w16 == 0u) continue;
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        if (w16 == 1u) {
+            for (uint32_t g = 0u; g < q; g += step) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    auto* xp = reinterpret_cast<__m256i*>(slab64 + static_cast<size_t>(g + i) * 64u);
+                    const auto* yp = reinterpret_cast<const __m256i*>(slab64 + static_cast<size_t>(g + half + i) * 64u);
+                    _mm256_store_si256(xp, _mm256_xor_si256(_mm256_load_si256(xp), _mm256_load_si256(yp)));
+                    _mm256_store_si256(xp + 1, _mm256_xor_si256(_mm256_load_si256(xp + 1), _mm256_load_si256(yp + 1)));
+                }
+            }
+        } else if ((w16 >> 8u) == 0u) {
+            const __m256i vk = _mm256_set1_epi8(static_cast<char>(static_cast<uint8_t>(w16)));
+            for (uint32_t g = 0u; g < q; g += step) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    auto* xp = reinterpret_cast<__m256i*>(slab64 + static_cast<size_t>(g + i) * 64u);
+                    const auto* yp = reinterpret_cast<const __m256i*>(slab64 + static_cast<size_t>(g + half + i) * 64u);
+                    _mm256_store_si256(xp, _mm256_xor_si256(_mm256_load_si256(xp), _mm256_gf2p8mul_epi8(_mm256_load_si256(yp), vk)));
+                    _mm256_store_si256(xp + 1, _mm256_xor_si256(_mm256_load_si256(xp + 1), _mm256_gf2p8mul_epi8(_mm256_load_si256(yp + 1), vk)));
+                }
+            }
+        } else {
+            const TowerTwiddle tw = make_tower_twiddle(w16, tbl->alpha);
+            const __m256i vk0 = _mm256_set1_epi8(static_cast<char>(tw.k0));
+            const __m256i vk12 = pack_k12_256(tw.k1, tw.k2);
+            for (uint32_t g = 0u; g < q; g += step) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    auto* xp = reinterpret_cast<__m256i*>(slab64 + static_cast<size_t>(g + i) * 64u);
+                    const auto* yp = reinterpret_cast<const __m256i*>(slab64 + static_cast<size_t>(g + half + i) * 64u);
+                    const __m256i p0 = mul16_packed32_avx2(_mm256_load_si256(yp), vk0, vk12, mask_hi);
+                    const __m256i p1 = mul16_packed32_avx2(_mm256_load_si256(yp + 1), vk0, vk12, mask_hi);
+                    _mm256_store_si256(xp, _mm256_xor_si256(_mm256_load_si256(xp), p0));
+                    _mm256_store_si256(xp + 1, _mm256_xor_si256(_mm256_load_si256(xp + 1), p1));
+                }
+            }
+        }
+    }
+}
+
+static CHEETAH_NOINLINE void apply_shear32_packed64_avx2(
+    uint8_t* __restrict slab64,
+    uint32_t t_dim,
+    uint32_t hi32,
+    const R2B32S64DeferredTables* __restrict tbl) noexcept {
+    const uint32_t q = uint32_t{1u} << t_dim;
+    const __m256i mask_hi = _mm256_setr_epi64x(0, 0, -1, -1);
+    for (uint32_t st = 0u; st < t_dim; ++st) {
+        uint32_t w32 = 0u;
+        uint32_t bits = hi32;
+        while (bits != 0u) {
+            const uint32_t b = s64_ctz32(bits);
+            w32 ^= tbl->sbar_hi32[st][b];
+            bits &= bits - 1u;
+        }
+        if (w32 == 0u) continue;
+        const uint32_t half = uint32_t{1u} << st;
+        const uint32_t step = half << 1u;
+        if (w32 == 1u) {
+            for (uint32_t g = 0u; g < q; g += step) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    auto* xp = reinterpret_cast<__m256i*>(slab64 + static_cast<size_t>(g + i) * 64u);
+                    const auto* yp = reinterpret_cast<const __m256i*>(slab64 + static_cast<size_t>(g + half + i) * 64u);
+                    _mm256_store_si256(xp, _mm256_xor_si256(_mm256_load_si256(xp), _mm256_load_si256(yp)));
+                    _mm256_store_si256(xp + 1, _mm256_xor_si256(_mm256_load_si256(xp + 1), _mm256_load_si256(yp + 1)));
+                }
+            }
+        } else if ((w32 >> 16u) == 0u) {
+            const TowerTwiddle tw = make_tower_twiddle(static_cast<uint16_t>(w32), tbl->alpha);
+            const __m256i vk0 = _mm256_set1_epi8(static_cast<char>(tw.k0));
+            const __m256i vk12 = pack_k12_256(tw.k1, tw.k2);
+            for (uint32_t g = 0u; g < q; g += step) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    auto* xp = reinterpret_cast<__m256i*>(slab64 + static_cast<size_t>(g + i) * 64u);
+                    const auto* yp = reinterpret_cast<const __m256i*>(slab64 + static_cast<size_t>(g + half + i) * 64u);
+                    const __m256i p0 = mul16_packed32_avx2(_mm256_load_si256(yp), vk0, vk12, mask_hi);
+                    const __m256i p1 = mul16_packed32_avx2(_mm256_load_si256(yp + 1), vk0, vk12, mask_hi);
+                    _mm256_store_si256(xp, _mm256_xor_si256(_mm256_load_si256(xp), p0));
+                    _mm256_store_si256(xp + 1, _mm256_xor_si256(_mm256_load_si256(xp + 1), p1));
+                }
+            }
+        } else {
+            const LinTw32 ltw = make_lin_tw32(w32, tbl->alpha, tbl->beta);
+            const __m256i m0_k0 = _mm256_set1_epi8(static_cast<char>(ltw.k[0]));
+            const __m256i m0_k12 = pack_k12_256(ltw.k[1], ltw.k[2]);
+            const __m256i m1_k0 = _mm256_set1_epi8(static_cast<char>(ltw.k[3]));
+            const __m256i m1_k12 = pack_k12_256(ltw.k[4], ltw.k[5]);
+            const __m256i m2_k0 = _mm256_set1_epi8(static_cast<char>(ltw.k[6]));
+            const __m256i m2_k12 = pack_k12_256(ltw.k[7], ltw.k[8]);
+            for (uint32_t g = 0u; g < q; g += step) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    auto* xp = reinterpret_cast<__m256i*>(slab64 + static_cast<size_t>(g + i) * 64u);
+                    const auto* yp = reinterpret_cast<const __m256i*>(slab64 + static_cast<size_t>(g + half + i) * 64u);
+                    const __m256i y_lo = _mm256_load_si256(yp);
+                    const __m256i y_hi = _mm256_load_si256(yp + 1);
+                    const __m256i p0 = mul16_packed32_avx2(y_lo, m0_k0, m0_k12, mask_hi);
+                    const __m256i p1 = mul16_packed32_avx2(y_hi, m1_k0, m1_k12, mask_hi);
+                    const __m256i p2 = mul16_packed32_avx2(_mm256_xor_si256(y_lo, y_hi), m2_k0, m2_k12, mask_hi);
+                    const __m256i x_lo = _mm256_load_si256(xp);
+                    const __m256i x_hi = _mm256_load_si256(xp + 1);
+                    _mm256_store_si256(xp, _mm256_xor_si256(x_lo, _mm256_xor_si256(p0, p1)));
+                    _mm256_store_si256(xp + 1, _mm256_xor_si256(x_hi, _mm256_xor_si256(p0, p2)));
+                }
+            }
+        }
+    }
+}
+
+static CHEETAH_NOINLINE void apply_gf8_s64_avx2(
+    uint8_t* __restrict leaf64,
+    uint32_t t_dim,
+    uint32_t lo,
+    const R2B32S64DeferredTables* __restrict tbl) noexcept {
+    const uint32_t q = uint32_t{1u} << t_dim;
+    uint32_t st = 0u;
+    while (st < t_dim) {
+        const uint32_t rem = t_dim - st;
+        if (rem == 1u) {
+            const uint32_t half = uint32_t{1u} << st;
+            const uint32_t step = half << 1u;
+            for (uint32_t g = 0u; g < q; g += step) {
+                const __m256i w = _mm256_set1_epi8(static_cast<char>(tbl->lo_tw8[st][(lo + g) >> (st + 1u)]));
+                for (uint32_t i = 0u; i < half; ++i) {
+                    auto* xp = reinterpret_cast<__m256i*>(leaf64 + static_cast<size_t>(g + i) * 64u);
+                    auto* yp = reinterpret_cast<__m256i*>(leaf64 + static_cast<size_t>(g + half + i) * 64u);
+                    __m256i x0 = _mm256_load_si256(xp), y0 = _mm256_load_si256(yp);
+                    __m256i x1 = _mm256_load_si256(xp + 1), y1 = _mm256_load_si256(yp + 1);
+                    b8_inv_ymm(x0, y0, w);
+                    b8_inv_ymm(x1, y1, w);
+                    _mm256_store_si256(xp, x0); _mm256_store_si256(yp, y0);
+                    _mm256_store_si256(xp + 1, x1); _mm256_store_si256(yp + 1, y1);
+                }
+            }
+            st += 1u;
+        } else {
+            const uint32_t quarter = uint32_t{1u} << st;
+            const uint32_t grp_sz = quarter << 2u;
+            const size_t rstep = static_cast<size_t>(quarter) * size_t{64u};
+            for (uint32_t g = 0u; g < q; g += grp_sz) {
+                const uint32_t gs = lo + g;
+                const __m256i w02 = _mm256_set1_epi8(static_cast<char>(tbl->lo_tw8[st + 1u][gs >> (st + 2u)]));
+                const __m256i w01 = _mm256_set1_epi8(static_cast<char>(tbl->lo_tw8[st][gs >> (st + 1u)]));
+                const __m256i w23 = _mm256_set1_epi8(static_cast<char>(tbl->lo_tw8[st][(gs + 2u * quarter) >> (st + 1u)]));
+                for (uint32_t i = 0u; i < quarter; ++i) {
+                    uint8_t* p = leaf64 + static_cast<size_t>(g + i) * 64u;
+                    for (size_t half_off = 0u; half_off < 64u; half_off += 32u) {
+                        __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(p + 0u * rstep + half_off));
+                        __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(p + 1u * rstep + half_off));
+                        __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(p + 2u * rstep + half_off));
+                        __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(p + 3u * rstep + half_off));
+                        b8_inv_ymm(a0, a1, w01);
+                        b8_inv_ymm(a2, a3, w23);
+                        b8_inv_ymm(a0, a2, w02);
+                        b8_inv_ymm(a1, a3, w02);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(p + 0u * rstep + half_off), a0);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(p + 1u * rstep + half_off), a1);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(p + 2u * rstep + half_off), a2);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(p + 3u * rstep + half_off), a3);
+                    }
+                }
+            }
+            st += 2u;
+        }
+    }
+}
+
+template <bool UseVp>
+CHEETAH_NOINLINE void gfni_encode_s64_range_impl(
+    const uint8_t* const* u8_ptrs,
+    const void* const* vp_ptrs,
+    size_t data_base_off,
+    uint32_t bulk_k,
+    size_t bi_begin,
+    size_t bi_end,
+    uint8_t* __restrict acc64_out,
+    const R2B32S64DeferredTables* __restrict tbl,
+    uint32_t pf_dist) noexcept {
+    const uint32_t t_dim = tbl->t_dim;
+    const uint32_t T = tbl->T;
+    const size_t slab64 = static_cast<size_t>(T) * size_t{64u};
+    alignas(32) uint8_t leaf64[64u * 64u];
+    alignas(32) uint8_t hi64[64u * 64u];
+    alignas(32) uint8_t acc_coset16[64u * 64u];
+
+    auto load_ptr = [&](size_t idx) noexcept -> const uint8_t* {
+        if constexpr (UseVp) {
+            return static_cast<const uint8_t*>(vp_ptrs[idx]) + data_base_off;
+        } else {
+            return u8_ptrs[idx] + data_base_off;
+        }
+    };
+
+    const size_t end_shards = bi_end * static_cast<size_t>(T);
+    const size_t k_limit = (end_shards < static_cast<size_t>(bulk_k))
+                               ? end_shards
+                               : static_cast<size_t>(bulk_k);
+    bool acc_init = false;
+
+    for (size_t bi32 = bi_begin; bi32 < bi_end; ) {
+        const uint32_t cur_hi32 = static_cast<uint32_t>(((bi32 + size_t{1u}) * T) >> 16u);
+        size_t bi32_end = bi32 + size_t{1u};
+        while (bi32_end < bi_end &&
+               static_cast<uint32_t>(((bi32_end + size_t{1u}) * T) >> 16u) == cur_hi32) {
+            ++bi32_end;
+        }
+
+        bool coset16_init = false;
+        for (size_t bi16 = bi32; bi16 < bi32_end; ) {
+            const uint32_t cur_hi = static_cast<uint32_t>(((bi16 + size_t{1u}) * T) >> 8u);
+            const uint32_t cur_hi16 = cur_hi & 0xFFu;
+            size_t bi16_end = bi16 + size_t{1u};
+            while (bi16_end < bi32_end &&
+                   static_cast<uint32_t>(((bi16_end + size_t{1u}) * T) >> 8u) == cur_hi) {
+                ++bi16_end;
+            }
+
+            bool hi_init = false;
+            for (size_t b = bi16; b < bi16_end; ++b) {
+                const size_t pos = b * static_cast<size_t>(T);
+                const uint32_t rem_k = (pos < static_cast<size_t>(bulk_k))
+                                           ? static_cast<uint32_t>(static_cast<size_t>(bulk_k) - pos)
+                                           : 0u;
+                const uint32_t take = (rem_k < T) ? rem_k : T;
+                const uint32_t lo = static_cast<uint32_t>((b + size_t{1u}) * T) & 0xFFu;
+
+                for (uint32_t i = 0u; i < take; ++i) {
+                    if (pf_dist > 0u && pos + static_cast<size_t>(i) + static_cast<size_t>(pf_dist) < k_limit) {
+                        _mm_prefetch(reinterpret_cast<const char*>(
+                                         load_ptr(pos + static_cast<size_t>(i) + static_cast<size_t>(pf_dist))),
+                                     _MM_HINT_T0);
+                    }
+                    const auto* sp = reinterpret_cast<const __m256i*>(load_ptr(pos + static_cast<size_t>(i)));
+                    auto* dp = reinterpret_cast<__m256i*>(leaf64 + static_cast<size_t>(i) * 64u);
+                    _mm256_store_si256(dp, _mm256_loadu_si256(sp));
+                    _mm256_store_si256(dp + 1, _mm256_loadu_si256(sp + 1));
+                }
+                if (take < T) {
+                    const __m256i z = _mm256_setzero_si256();
+                    for (uint32_t i = take; i < T; ++i) {
+                        auto* dp = reinterpret_cast<__m256i*>(leaf64 + static_cast<size_t>(i) * 64u);
+                        _mm256_store_si256(dp, z);
+                        _mm256_store_si256(dp + 1, z);
+                    }
+                }
+                apply_gf8_s64_avx2(leaf64, t_dim, lo, tbl);
+                if (!hi_init) {
+                    for (size_t off = 0u; off < slab64; off += 32u) {
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(hi64 + off),
+                                           _mm256_load_si256(reinterpret_cast<const __m256i*>(leaf64 + off)));
+                    }
+                    hi_init = true;
+                } else {
+                    for (size_t off = 0u; off < slab64; off += 32u) {
+                        auto* hp = reinterpret_cast<__m256i*>(hi64 + off);
+                        const auto* lp = reinterpret_cast<const __m256i*>(leaf64 + off);
+                        _mm256_store_si256(hp, _mm256_xor_si256(_mm256_load_si256(hp), _mm256_load_si256(lp)));
+                    }
+                }
+            }
+
+            if (hi_init) {
+                if (cur_hi16 != 0u) {
+                    apply_shear16_packed64_avx2(hi64, t_dim, cur_hi16, tbl);
+                }
+                if (!coset16_init) {
+                    for (size_t off = 0u; off < slab64; off += 32u) {
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(acc_coset16 + off),
+                                           _mm256_load_si256(reinterpret_cast<const __m256i*>(hi64 + off)));
+                    }
+                    coset16_init = true;
+                } else {
+                    for (size_t off = 0u; off < slab64; off += 32u) {
+                        auto* ap = reinterpret_cast<__m256i*>(acc_coset16 + off);
+                        const auto* hp = reinterpret_cast<const __m256i*>(hi64 + off);
+                        _mm256_store_si256(ap, _mm256_xor_si256(_mm256_load_si256(ap), _mm256_load_si256(hp)));
+                    }
+                }
+            }
+            bi16 = bi16_end;
+        }
+
+        if (coset16_init) {
+            if (cur_hi32 != 0u) {
+                apply_shear32_packed64_avx2(acc_coset16, t_dim, cur_hi32, tbl);
+            }
+            if (!acc_init) {
+                for (size_t off = 0u; off < slab64; off += 32u) {
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc64_out + off),
+                                        _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_coset16 + off)));
+                }
+                acc_init = true;
+            } else {
+                for (size_t off = 0u; off < slab64; off += 32u) {
+                    auto* ap = reinterpret_cast<__m256i*>(acc64_out + off);
+                    const auto* cp = reinterpret_cast<const __m256i*>(acc_coset16 + off);
+                    _mm256_storeu_si256(ap, _mm256_xor_si256(_mm256_loadu_si256(ap), _mm256_load_si256(cp)));
+                }
+            }
+        }
+        bi32 = bi32_end;
+    }
+
+    if (!acc_init) {
+        std::memset(acc64_out, 0, slab64);
+    }
+}
+
+void gfni_encode_s64_range(const uint8_t* const* u8_ptrs,
+                           const void* const* vp_ptrs,
+                           size_t data_base_off,
+                           uint32_t bulk_k,
+                           size_t bi_begin,
+                           size_t bi_end,
+                           uint8_t* __restrict acc64_out,
+                           const R2B32S64DeferredTables* __restrict tbl,
+                           uint32_t pf_dist) noexcept {
+    if (u8_ptrs != nullptr) {
+        gfni_encode_s64_range_impl<false>(
+            u8_ptrs, nullptr, data_base_off, bulk_k, bi_begin, bi_end, acc64_out, tbl, pf_dist);
+    } else {
+        gfni_encode_s64_range_impl<true>(
+            nullptr, vp_ptrs, data_base_off, bulk_k, bi_begin, bi_end, acc64_out, tbl, pf_dist);
+    }
+}
+
 constexpr R2B32KernelTable kR2B32GfniTable = {
     "AVX2_GFNI",
     &r2b_gfni::copy_mem_avx2,
@@ -3370,6 +3747,10 @@ constexpr R2B32KernelTable kR2B32GfniTable = {
     nullptr,
     &gfni_bary32_accum_toom7_precomp,
     &gfni_bary32_accum_sub16_precomp,
+    nullptr,
+    nullptr,
+    nullptr,
+    &gfni_encode_s64_range,
 };
 
 }  // namespace
