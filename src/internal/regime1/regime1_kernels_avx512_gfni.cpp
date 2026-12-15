@@ -4504,6 +4504,361 @@ void gf256_r8_fwd_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs,
     }
 }
 
+namespace {
+
+template <bool ZHi, bool AllValid>
+CHEETAH_NOINLINE void gf256_r8_fwd_xor_scale_inv_t(uint8_t* __restrict base,
+                                                   size_t row_step,
+                                                   const uint8_t* const* __restrict parity_ptrs,
+                                                   size_t src_off,
+                                                   const uint8_t* __restrict lam8,
+                                                   const uint8_t* __restrict tw7,
+                                                   size_t bytes) noexcept {
+    uint8_t* p0 = base;
+    uint8_t* p1 = p0 + row_step;
+    uint8_t* p2 = p1 + row_step;
+    uint8_t* p3 = p2 + row_step;
+    uint8_t* p4 = p3 + row_step;
+    uint8_t* p5 = p4 + row_step;
+    uint8_t* p6 = p5 + row_step;
+    uint8_t* p7 = p6 + row_step;
+
+    const __m512i vhi = ZHi ? _mm512_setzero_si512() : zmm_broadcast_u8(tw7[0]);
+    const __m512i vm0 = zmm_broadcast_u8(tw7[1]);
+    const __m512i vm1 = zmm_broadcast_u8(tw7[2]);
+    const __m512i vl0 = zmm_broadcast_u8(tw7[3]);
+    const __m512i vl1 = zmm_broadcast_u8(tw7[4]);
+    const __m512i vl2 = zmm_broadcast_u8(tw7[5]);
+    const __m512i vl3 = zmm_broadcast_u8(tw7[6]);
+
+    size_t pos = 0;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    for (; pos + 64 <= bytes; pos += 64) {
+        __m512i d0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p0 + pos));
+        __m512i d1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p1 + pos));
+        __m512i d2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p2 + pos));
+        __m512i d3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p3 + pos));
+        __m512i d4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p4 + pos));
+        __m512i d5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p5 + pos));
+        __m512i d6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p6 + pos));
+        __m512i d7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p7 + pos));
+
+        r8_fwd_stage12_512<ZHi>(d0, d1, d2, d3, d4, d5, d6, d7, vhi, vm0, vm1);
+        r8_fwd_stage3_half_512(d0, d1, d2, d3, vl0, vl1);
+        r8_fwd_stage3_half_512(d4, d5, d6, d7, vl2, vl3);
+
+        const size_t spos = src_off + pos;
+        auto apply_lane = [&](__m512i& v, uint32_t k) {
+            if constexpr (AllValid) {
+                const __m512i pv = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(parity_ptrs[k] + spos));
+                v = _mm512_gf2p8mul_epi8(_mm512_xor_si512(v, pv), zmm_broadcast_u8(lam8[k]));
+            } else if (parity_ptrs[k] != nullptr) {
+                const __m512i pv = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(parity_ptrs[k] + spos));
+                v = _mm512_gf2p8mul_epi8(_mm512_xor_si512(v, pv), zmm_broadcast_u8(lam8[k]));
+            } else {
+                v = _mm512_setzero_si512();
+            }
+        };
+        apply_lane(d0, 0u);
+        apply_lane(d1, 1u);
+        apply_lane(d2, 2u);
+        apply_lane(d3, 3u);
+        apply_lane(d4, 4u);
+        apply_lane(d5, 5u);
+        apply_lane(d6, 6u);
+        apply_lane(d7, 7u);
+
+        r8_inv_body_512<ZHi>(d0, d1, d2, d3, d4, d5, d6, d7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
+
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(p0 + pos), d0);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(p1 + pos), d1);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(p2 + pos), d2);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(p3 + pos), d3);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(p4 + pos), d4);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(p5 + pos), d5);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(p6 + pos), d6);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(p7 + pos), d7);
+    }
+
+    if (pos + 32 <= bytes) {
+        __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + pos));
+        __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + pos));
+        __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + pos));
+        __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + pos));
+        __m256i d4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p4 + pos));
+        __m256i d5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p5 + pos));
+        __m256i d6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p6 + pos));
+        __m256i d7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p7 + pos));
+        r8_fwd_stage12_256<ZHi>(d0, d1, d2, d3, d4, d5, d6, d7,
+                                _mm512_castsi512_si256(vhi),
+                                _mm512_castsi512_si256(vm0),
+                                _mm512_castsi512_si256(vm1));
+        r8_fwd_stage3_half_256(d0, d1, d2, d3, _mm512_castsi512_si256(vl0), _mm512_castsi512_si256(vl1));
+        r8_fwd_stage3_half_256(d4, d5, d6, d7, _mm512_castsi512_si256(vl2), _mm512_castsi512_si256(vl3));
+        const size_t spos = src_off + pos;
+        auto apply_lane256 = [&](__m256i& v, uint32_t k) {
+            if constexpr (AllValid) {
+                const __m256i pv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(parity_ptrs[k] + spos));
+                v = _mm256_gf2p8mul_epi8(_mm256_xor_si256(v, pv), _mm256_set1_epi8(static_cast<char>(lam8[k])));
+            } else if (parity_ptrs[k] != nullptr) {
+                const __m256i pv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(parity_ptrs[k] + spos));
+                v = _mm256_gf2p8mul_epi8(_mm256_xor_si256(v, pv), _mm256_set1_epi8(static_cast<char>(lam8[k])));
+            } else {
+                v = _mm256_setzero_si256();
+            }
+        };
+        apply_lane256(d0, 0u);
+        apply_lane256(d1, 1u);
+        apply_lane256(d2, 2u);
+        apply_lane256(d3, 3u);
+        apply_lane256(d4, 4u);
+        apply_lane256(d5, 5u);
+        apply_lane256(d6, 6u);
+        apply_lane256(d7, 7u);
+        r8_inv_body_256<ZHi>(d0, d1, d2, d3, d4, d5, d6, d7,
+                             _mm512_castsi512_si256(vhi),
+                             _mm512_castsi512_si256(vm0),
+                             _mm512_castsi512_si256(vm1),
+                             _mm512_castsi512_si256(vl0),
+                             _mm512_castsi512_si256(vl1),
+                             _mm512_castsi512_si256(vl2),
+                             _mm512_castsi512_si256(vl3));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + pos), d0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + pos), d1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + pos), d2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + pos), d3);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p4 + pos), d4);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p5 + pos), d5);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p6 + pos), d6);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p7 + pos), d7);
+    }
+}
+
+template <bool ZHi, bool DoNt>
+CHEETAH_NOINLINE void gf256_r8_fwd_scale_to_ptrs_t(uint8_t* const* __restrict dst_ptrs,
+                                                   size_t dst_off,
+                                                   const uint8_t* __restrict scales,
+                                                   const uint8_t* __restrict src_base,
+                                                   size_t src_row_step,
+                                                   const uint8_t* __restrict tw7,
+                                                   uint8_t dst_mask,
+                                                   size_t bytes) noexcept {
+    const __m512i vhi = ZHi ? _mm512_setzero_si512() : zmm_broadcast_u8(tw7[0]);
+    const __m512i vm0 = zmm_broadcast_u8(tw7[1]);
+    const __m512i vm1 = zmm_broadcast_u8(tw7[2]);
+    const __m512i vl0 = zmm_broadcast_u8(tw7[3]);
+    const __m512i vl1 = zmm_broadcast_u8(tw7[4]);
+    const __m512i vl2 = zmm_broadcast_u8(tw7[5]);
+    const __m512i vl3 = zmm_broadcast_u8(tw7[6]);
+
+    if constexpr (DoNt) {
+        if ((bytes & size_t{63u}) == 0u && bytes >= size_t{256u}) {
+            constexpr size_t kStageB = size_t{512u};
+            alignas(64) uint8_t stg[8u * kStageB];
+            for (size_t base = 0u; base < bytes; base += kStageB) {
+                const size_t cur = (bytes - base < kStageB) ? (bytes - base) : kStageB;
+                for (size_t i = 0u; i < cur; i += 64u) {
+                    const uint8_t* sp = src_base + base + i;
+                    __m512i d0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+                    __m512i d1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+                    __m512i d2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+                    __m512i d3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+                    __m512i d4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+                    __m512i d5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+                    __m512i d6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+                    __m512i d7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp));
+                    r8_fwd_stage12_512<ZHi>(d0, d1, d2, d3, d4, d5, d6, d7, vhi, vm0, vm1);
+                    if (dst_mask & 0x0Fu) {
+                        r8_fwd_stage3_half_512(d0, d1, d2, d3, vl0, vl1);
+                        if (dst_mask & 0x01u) _mm512_store_si512(reinterpret_cast<__m512i*>(stg + 0u * kStageB + i), _mm512_gf2p8mul_epi8(d0, zmm_broadcast_u8(scales[0])));
+                        if (dst_mask & 0x02u) _mm512_store_si512(reinterpret_cast<__m512i*>(stg + 1u * kStageB + i), _mm512_gf2p8mul_epi8(d1, zmm_broadcast_u8(scales[1])));
+                        if (dst_mask & 0x04u) _mm512_store_si512(reinterpret_cast<__m512i*>(stg + 2u * kStageB + i), _mm512_gf2p8mul_epi8(d2, zmm_broadcast_u8(scales[2])));
+                        if (dst_mask & 0x08u) _mm512_store_si512(reinterpret_cast<__m512i*>(stg + 3u * kStageB + i), _mm512_gf2p8mul_epi8(d3, zmm_broadcast_u8(scales[3])));
+                    }
+                    if (dst_mask & 0xF0u) {
+                        r8_fwd_stage3_half_512(d4, d5, d6, d7, vl2, vl3);
+                        if (dst_mask & 0x10u) _mm512_store_si512(reinterpret_cast<__m512i*>(stg + 4u * kStageB + i), _mm512_gf2p8mul_epi8(d4, zmm_broadcast_u8(scales[4])));
+                        if (dst_mask & 0x20u) _mm512_store_si512(reinterpret_cast<__m512i*>(stg + 5u * kStageB + i), _mm512_gf2p8mul_epi8(d5, zmm_broadcast_u8(scales[5])));
+                        if (dst_mask & 0x40u) _mm512_store_si512(reinterpret_cast<__m512i*>(stg + 6u * kStageB + i), _mm512_gf2p8mul_epi8(d6, zmm_broadcast_u8(scales[6])));
+                        if (dst_mask & 0x80u) _mm512_store_si512(reinterpret_cast<__m512i*>(stg + 7u * kStageB + i), _mm512_gf2p8mul_epi8(d7, zmm_broadcast_u8(scales[7])));
+                    }
+                }
+                const size_t dbase = dst_off + base;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    if (((dst_mask >> k) & 1u) == 0u) continue;
+                    uint8_t* dp = dst_ptrs[k] + dbase;
+                    const uint8_t* sp = stg + static_cast<size_t>(k) * kStageB;
+                    if ((reinterpret_cast<uintptr_t>(dp) & size_t{63u}) == 0u) {
+                        for (size_t j = 0u; j < cur; j += 64u) {
+                            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + j),
+                                                _mm512_load_si512(reinterpret_cast<const __m512i*>(sp + j)));
+                        }
+                    } else {
+                        for (size_t j = 0u; j < cur; j += 64u) {
+                            _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + j),
+                                                _mm512_load_si512(reinterpret_cast<const __m512i*>(sp + j)));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    size_t pos = 0;
+    for (; pos + 128 <= bytes; pos += 128) {
+        const uint8_t* sp = src_base + pos;
+        __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64)); sp += src_row_step;
+        __m512i a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64)); sp += src_row_step;
+        __m512i a2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64)); sp += src_row_step;
+        __m512i a3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64)); sp += src_row_step;
+        __m512i a4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64)); sp += src_row_step;
+        __m512i a5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64)); sp += src_row_step;
+        __m512i a6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64)); sp += src_row_step;
+        __m512i a7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64));
+
+        r8_fwd_stage12_512<ZHi>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1);
+        r8_fwd_stage12_512<ZHi>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1);
+
+        const size_t dpos = dst_off + pos;
+        auto store_pair = [&](uint32_t k, __m512i va, __m512i vb) {
+            const __m512i vsc = zmm_broadcast_u8(scales[k]);
+            store_vec512<DoNt>(dst_ptrs[k] + dpos, _mm512_gf2p8mul_epi8(va, vsc));
+            store_vec512<DoNt>(dst_ptrs[k] + dpos + 64, _mm512_gf2p8mul_epi8(vb, vsc));
+        };
+        if (dst_mask & 0x0Fu) {
+            r8_fwd_stage3_half_512(a0, a1, a2, a3, vl0, vl1);
+            r8_fwd_stage3_half_512(b0, b1, b2, b3, vl0, vl1);
+            if (dst_mask & 0x01u) store_pair(0u, a0, b0);
+            if (dst_mask & 0x02u) store_pair(1u, a1, b1);
+            if (dst_mask & 0x04u) store_pair(2u, a2, b2);
+            if (dst_mask & 0x08u) store_pair(3u, a3, b3);
+        }
+        if (dst_mask & 0xF0u) {
+            r8_fwd_stage3_half_512(a4, a5, a6, a7, vl2, vl3);
+            r8_fwd_stage3_half_512(b4, b5, b6, b7, vl2, vl3);
+            if (dst_mask & 0x10u) store_pair(4u, a4, b4);
+            if (dst_mask & 0x20u) store_pair(5u, a5, b5);
+            if (dst_mask & 0x40u) store_pair(6u, a6, b6);
+            if (dst_mask & 0x80u) store_pair(7u, a7, b7);
+        }
+    }
+
+    if (pos + 64 <= bytes) {
+        const uint8_t* sp = src_base + pos;
+        __m512i d0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+        __m512i d1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+        __m512i d2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+        __m512i d3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+        __m512i d4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+        __m512i d5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+        __m512i d6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += src_row_step;
+        __m512i d7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp));
+        r8_fwd_stage12_512<ZHi>(d0, d1, d2, d3, d4, d5, d6, d7, vhi, vm0, vm1);
+        const size_t dpos = dst_off + pos;
+        if (dst_mask & 0x0Fu) {
+            r8_fwd_stage3_half_512(d0, d1, d2, d3, vl0, vl1);
+            if (dst_mask & 0x01u) store_vec512<DoNt>(dst_ptrs[0] + dpos, _mm512_gf2p8mul_epi8(d0, zmm_broadcast_u8(scales[0])));
+            if (dst_mask & 0x02u) store_vec512<DoNt>(dst_ptrs[1] + dpos, _mm512_gf2p8mul_epi8(d1, zmm_broadcast_u8(scales[1])));
+            if (dst_mask & 0x04u) store_vec512<DoNt>(dst_ptrs[2] + dpos, _mm512_gf2p8mul_epi8(d2, zmm_broadcast_u8(scales[2])));
+            if (dst_mask & 0x08u) store_vec512<DoNt>(dst_ptrs[3] + dpos, _mm512_gf2p8mul_epi8(d3, zmm_broadcast_u8(scales[3])));
+        }
+        if (dst_mask & 0xF0u) {
+            r8_fwd_stage3_half_512(d4, d5, d6, d7, vl2, vl3);
+            if (dst_mask & 0x10u) store_vec512<DoNt>(dst_ptrs[4] + dpos, _mm512_gf2p8mul_epi8(d4, zmm_broadcast_u8(scales[4])));
+            if (dst_mask & 0x20u) store_vec512<DoNt>(dst_ptrs[5] + dpos, _mm512_gf2p8mul_epi8(d5, zmm_broadcast_u8(scales[5])));
+            if (dst_mask & 0x40u) store_vec512<DoNt>(dst_ptrs[6] + dpos, _mm512_gf2p8mul_epi8(d6, zmm_broadcast_u8(scales[6])));
+            if (dst_mask & 0x80u) store_vec512<DoNt>(dst_ptrs[7] + dpos, _mm512_gf2p8mul_epi8(d7, zmm_broadcast_u8(scales[7])));
+        }
+        pos += 64;
+    }
+
+    if (pos + 32 <= bytes) {
+        const uint8_t* sp = src_base + pos;
+        __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+        __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+        __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+        __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+        __m256i d4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+        __m256i d5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+        __m256i d6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)); sp += src_row_step;
+        __m256i d7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+        r8_fwd_stage12_256<ZHi>(d0, d1, d2, d3, d4, d5, d6, d7,
+                                _mm512_castsi512_si256(vhi),
+                                _mm512_castsi512_si256(vm0),
+                                _mm512_castsi512_si256(vm1));
+        const size_t dpos = dst_off + pos;
+        if (dst_mask & 0x0Fu) {
+            r8_fwd_stage3_half_256(d0, d1, d2, d3, _mm512_castsi512_si256(vl0), _mm512_castsi512_si256(vl1));
+            if (dst_mask & 0x01u) store_vec256<DoNt>(dst_ptrs[0] + dpos, _mm256_gf2p8mul_epi8(d0, _mm256_set1_epi8(static_cast<char>(scales[0]))));
+            if (dst_mask & 0x02u) store_vec256<DoNt>(dst_ptrs[1] + dpos, _mm256_gf2p8mul_epi8(d1, _mm256_set1_epi8(static_cast<char>(scales[1]))));
+            if (dst_mask & 0x04u) store_vec256<DoNt>(dst_ptrs[2] + dpos, _mm256_gf2p8mul_epi8(d2, _mm256_set1_epi8(static_cast<char>(scales[2]))));
+            if (dst_mask & 0x08u) store_vec256<DoNt>(dst_ptrs[3] + dpos, _mm256_gf2p8mul_epi8(d3, _mm256_set1_epi8(static_cast<char>(scales[3]))));
+        }
+        if (dst_mask & 0xF0u) {
+            r8_fwd_stage3_half_256(d4, d5, d6, d7, _mm512_castsi512_si256(vl2), _mm512_castsi512_si256(vl3));
+            if (dst_mask & 0x10u) store_vec256<DoNt>(dst_ptrs[4] + dpos, _mm256_gf2p8mul_epi8(d4, _mm256_set1_epi8(static_cast<char>(scales[4]))));
+            if (dst_mask & 0x20u) store_vec256<DoNt>(dst_ptrs[5] + dpos, _mm256_gf2p8mul_epi8(d5, _mm256_set1_epi8(static_cast<char>(scales[5]))));
+            if (dst_mask & 0x40u) store_vec256<DoNt>(dst_ptrs[6] + dpos, _mm256_gf2p8mul_epi8(d6, _mm256_set1_epi8(static_cast<char>(scales[6]))));
+            if (dst_mask & 0x80u) store_vec256<DoNt>(dst_ptrs[7] + dpos, _mm256_gf2p8mul_epi8(d7, _mm256_set1_epi8(static_cast<char>(scales[7]))));
+        }
+    }
+}
+
+}  // namespace
+
+void gf256_r8_fwd_xor_scale_inv_gfni(uint8_t* __restrict base,
+                                     size_t row_step,
+                                     const uint8_t* const* __restrict parity_ptrs,
+                                     size_t src_off,
+                                     const uint8_t* __restrict lam8,
+                                     const uint8_t* __restrict tw7,
+                                     size_t bytes) noexcept {
+    if (bytes == 0u) return;
+    uint8_t valid_mask = 0u;
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        if (parity_ptrs[k] != nullptr) valid_mask |= static_cast<uint8_t>(1u << k);
+    }
+    const bool zhi = (tw7[0] == 0u);
+    if (valid_mask == 0xFFu) {
+        if (zhi) gf256_r8_fwd_xor_scale_inv_t<true, true>(base, row_step, parity_ptrs, src_off, lam8, tw7, bytes);
+        else gf256_r8_fwd_xor_scale_inv_t<false, true>(base, row_step, parity_ptrs, src_off, lam8, tw7, bytes);
+    } else {
+        if (zhi) gf256_r8_fwd_xor_scale_inv_t<true, false>(base, row_step, parity_ptrs, src_off, lam8, tw7, bytes);
+        else gf256_r8_fwd_xor_scale_inv_t<false, false>(base, row_step, parity_ptrs, src_off, lam8, tw7, bytes);
+    }
+}
+
+void gf256_r8_fwd_scale_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs,
+                                     size_t dst_off,
+                                     const uint8_t* __restrict scales,
+                                     const uint8_t* __restrict src_base,
+                                     size_t src_row_step,
+                                     const uint8_t* __restrict tw7,
+                                     size_t bytes,
+                                     bool nt_store) noexcept {
+    if (bytes == 0u) return;
+    uint8_t dst_mask = 0u;
+    uintptr_t align_or = 0u;
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        if (dst_ptrs[k] != nullptr) {
+            dst_mask |= static_cast<uint8_t>(1u << k);
+            align_or |= reinterpret_cast<uintptr_t>(dst_ptrs[k] + dst_off);
+        }
+    }
+    if (dst_mask == 0u) return;
+    const bool do_nt = nt_store && ((align_or & 63u) == 0u);
+    if (tw7[0] == 0u) {
+        if (do_nt) gf256_r8_fwd_scale_to_ptrs_t<true, true>(dst_ptrs, dst_off, scales, src_base, src_row_step, tw7, dst_mask, bytes);
+        else gf256_r8_fwd_scale_to_ptrs_t<true, false>(dst_ptrs, dst_off, scales, src_base, src_row_step, tw7, dst_mask, bytes);
+    } else {
+        if (do_nt) gf256_r8_fwd_scale_to_ptrs_t<false, true>(dst_ptrs, dst_off, scales, src_base, src_row_step, tw7, dst_mask, bytes);
+        else gf256_r8_fwd_scale_to_ptrs_t<false, false>(dst_ptrs, dst_off, scales, src_base, src_row_step, tw7, dst_mask, bytes);
+    }
+}
+
 // ============================================================================
 // Public Group F: Formal Derivatives (all 3 variants)
 // ============================================================================

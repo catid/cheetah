@@ -2500,10 +2500,14 @@ template <uint8_t Bits>
 void bm_advance_specialized(PolyArena& arena,
                             BmArenaState& st,
                             const uint8_t* S_raw,
-                            uint32_t n_target) noexcept {
+                            uint32_t n_target,
+                            const ShardECKernelTable* kt = nullptr,
+                            const uint8_t* S_rev_raw = nullptr,
+                            uint32_t s_rev_len = 0u) noexcept {
     using Elem = typename FastField<Bits>::Elem;
     const FastField<Bits> ff = FastField<Bits>::from(arena.f);
     const Elem* S = reinterpret_cast<const Elem*>(S_raw);
+    const Elem* S_rev = reinterpret_cast<const Elem*>(S_rev_raw);
     Elem* C = reinterpret_cast<Elem*>(arena.ptr_of(st.C.off));
     Elem* B = reinterpret_cast<Elem*>(arena.ptr_of(st.B.off));
     Elem* T_tmp = reinterpret_cast<Elem*>(arena.ptr_of(st.T_tmp.off));
@@ -2516,32 +2520,82 @@ void bm_advance_specialized(PolyArena& arena,
 
     for (uint32_t i = st.i_cur; i < n_target; ++i) {
         uint32_t d = S[i];
-        for (uint32_t j = 1u; j < c_len; ++j) {
-            const uint32_t cj = C[j];
-            if (cj != 0u) {
-                const uint32_t sij = S[i - j];
-                if (sij != 0u) d ^= ff.mul(cj, sij);
+        if constexpr (Bits == 8u) {
+            if (c_len >= 33u && kt != nullptr && kt->bm_dot_gf8 != nullptr && S_rev != nullptr) {
+                d ^= kt->bm_dot_gf8(C + 1u, S_rev + (s_rev_len - i), c_len - 1u);
+            } else {
+                for (uint32_t j = 1u; j < c_len; ++j) {
+                    const uint32_t cj = C[j];
+                    if (cj != 0u) {
+                        const uint32_t sij = S[i - j];
+                        if (sij != 0u) d ^= ff.mul(cj, sij);
+                    }
+                }
+            }
+        } else if constexpr (Bits == 16u) {
+            if (c_len >= 17u && kt != nullptr && kt->bm_dot_gf16 != nullptr && S_rev != nullptr) {
+                d ^= kt->bm_dot_gf16(C + 1u, S_rev + (s_rev_len - i), c_len - 1u, ff.alpha);
+            } else {
+                for (uint32_t j = 1u; j < c_len; ++j) {
+                    const uint32_t cj = C[j];
+                    if (cj != 0u) {
+                        const uint32_t sij = S[i - j];
+                        if (sij != 0u) d ^= ff.mul(cj, sij);
+                    }
+                }
+            }
+        } else {
+            for (uint32_t j = 1u; j < c_len; ++j) {
+                const uint32_t cj = C[j];
+                if (cj != 0u) {
+                    const uint32_t sij = S[i - j];
+                    if (sij != 0u) d ^= ff.mul(cj, sij);
+                }
             }
         }
         if (d == 0u) {
             ++m;
         } else {
             const uint32_t old_c_len = c_len;
-            for (uint32_t j = 0u; j < old_c_len; ++j) T_tmp[j] = C[j];
+            const bool grow_L = (2u * L <= i);
+            if (grow_L && old_c_len > 0u) {
+                std::memcpy(T_tmp, C, static_cast<size_t>(old_c_len) * sizeof(Elem));
+            }
             const uint32_t coef = ff.div(d, b_val);
             const uint32_t need = b_len + m;
             if (c_len < need) {
-                for (uint32_t j = c_len; j < need; ++j) C[j] = static_cast<Elem>(0u);
+                std::memset(C + c_len, 0, static_cast<size_t>(need - c_len) * sizeof(Elem));
                 c_len = need;
             }
-            for (uint32_t j = 0u; j < b_len; ++j) {
-                const uint32_t bj = B[j];
-                if (bj != 0u) C[j + m] = static_cast<Elem>(C[j + m] ^ ff.mul(coef, bj));
+            if constexpr (Bits == 8u) {
+                if (b_len >= 32u && kt != nullptr && kt->bm_axpy_gf8 != nullptr) {
+                    kt->bm_axpy_gf8(C + m, B, b_len, static_cast<uint8_t>(coef));
+                } else {
+                    for (uint32_t j = 0u; j < b_len; ++j) {
+                        const uint32_t bj = B[j];
+                        if (bj != 0u) C[j + m] = static_cast<Elem>(C[j + m] ^ ff.mul(coef, bj));
+                    }
+                }
+            } else if constexpr (Bits == 16u) {
+                if (b_len >= 16u && kt != nullptr && kt->bm_axpy_gf16 != nullptr) {
+                    kt->bm_axpy_gf16(C + m, B, b_len, static_cast<uint16_t>(coef), ff.alpha);
+                } else {
+                    for (uint32_t j = 0u; j < b_len; ++j) {
+                        const uint32_t bj = B[j];
+                        if (bj != 0u) C[j + m] = static_cast<Elem>(C[j + m] ^ ff.mul(coef, bj));
+                    }
+                }
+            } else {
+                for (uint32_t j = 0u; j < b_len; ++j) {
+                    const uint32_t bj = B[j];
+                    if (bj != 0u) C[j + m] = static_cast<Elem>(C[j + m] ^ ff.mul(coef, bj));
+                }
             }
             while (c_len > 0u && C[c_len - 1u] == 0u) --c_len;
-            if (2u * L <= i) {
+            if (grow_L) {
                 L = i + 1u - L;
-                for (uint32_t j = 0u; j < old_c_len; ++j) B[j] = T_tmp[j];
+                std::swap(B, T_tmp);
+                std::swap(st.B.off, st.T_tmp.off);
                 b_len = old_c_len;
                 b_val = d;
                 m = 1u;
@@ -2562,10 +2616,17 @@ void bm_advance_specialized(PolyArena& arena,
 inline void bm_advance(PolyArena& arena,
                        BmArenaState& st,
                        const uint8_t* S_raw,
-                       uint32_t n_target) noexcept {
-    if (arena.f.bits == 8u) bm_advance_specialized<8u>(arena, st, S_raw, n_target);
-    else if (arena.f.bits == 16u) bm_advance_specialized<16u>(arena, st, S_raw, n_target);
-    else bm_advance_specialized<32u>(arena, st, S_raw, n_target);
+                       uint32_t n_target,
+                       const ShardECKernelTable* kt = nullptr,
+                       const uint8_t* S_rev_raw = nullptr,
+                       uint32_t s_rev_len = 0u) noexcept {
+    if (arena.f.bits == 8u) {
+        bm_advance_specialized<8u>(arena, st, S_raw, n_target, kt, S_rev_raw, s_rev_len);
+    } else if (arena.f.bits == 16u) {
+        bm_advance_specialized<16u>(arena, st, S_raw, n_target, kt, S_rev_raw, s_rev_len);
+    } else {
+        bm_advance_specialized<32u>(arena, st, S_raw, n_target, kt, S_rev_raw, s_rev_len);
+    }
 }
 
 template <uint8_t Bits>
@@ -2711,12 +2772,28 @@ bool adaptive_prefix_berlekamp_massey(PolyArena& arena,
         return false;
     }
 
+    // Build contiguous reversed prefix `S_rev[k] = T_raw[p_max - 1 - k]` once in L1D stack
+    // (<= 2 KiB) so SIMD `bm_dot_gf{8,16}` runs contiguously across `C[1..c_len-1]`!
+    alignas(64) uint16_t s_rev_buf[kPrefixBmLen];
+    const uint8_t* s_rev_raw = nullptr;
+    if (fft.kt != nullptr) {
+        if (arena.f.bits == 8u && fft.kt->bm_dot_gf8 != nullptr && p_max >= 33u) {
+            uint8_t* rev8 = reinterpret_cast<uint8_t*>(s_rev_buf);
+            for (uint32_t k = 0u; k < p_max; ++k) rev8[k] = T_raw[p_max - 1u - k];
+            s_rev_raw = rev8;
+        } else if (arena.f.bits == 16u && fft.kt->bm_dot_gf16 != nullptr && p_max >= 17u) {
+            const uint16_t* t16 = reinterpret_cast<const uint16_t*>(T_raw);
+            for (uint32_t k = 0u; k < p_max; ++k) s_rev_buf[k] = t16[p_max - 1u - k];
+            s_rev_raw = reinterpret_cast<const uint8_t*>(s_rev_buf);
+        }
+    }
+
     const uint32_t cps[3] = {64u, 256u, kPrefixBmLen};
 
     for (int ci = 0; ci < 3; ++ci) {
         const uint32_t p = std::min<uint32_t>(R_prime, cps[ci]);
         if (p <= st.i_cur) continue;
-        bm_advance(arena, st, T_raw, p);
+        bm_advance(arena, st, T_raw, p, fft.kt, s_rev_raw, p_max);
         if (p == R_prime) {
             if (st.L == 0u || st.L > (R_prime >> 1u)) {
                 arena.restore(m0);
@@ -5075,8 +5152,23 @@ struct ShardECModel {
             return true;
         }
 
-        // Tier 3a: Small N (N <= 256, L >= 5) -> Direct Horner Chien search
+        // Tier 3a: Small N (N <= 256, L >= 5) -> SIMD 256-point GF8 Chien or scalar Horner search
         if (N <= 256u) {
+            if (f.bits == 8u && fft.kt != nullptr && fft.kt->eval_poly_gf8_256 != nullptr &&
+                tilde_lam.len >= 1u) {
+                uint64_t rbits[4]{};
+                fft.kt->eval_poly_gf8_256(arena.ptr_of(tilde_lam.off), tilde_lam.len, rbits);
+                if ((rbits[0] | rbits[1] | rbits[2] | rbits[3]) == 0u) return false;
+                for (uint32_t slot = 0u; slot < N; ++slot) {
+                    if (is_erased(slot)) continue;
+                    const uint32_t a = alpha_of(slot);
+                    if (((rbits[a >> 6u] >> (a & 63u)) & 1u) != 0u) {
+                        if (out_count >= L) return false;
+                        out_slots[out_count++] = slot;
+                    }
+                }
+                return out_count == L;
+            }
             for (uint32_t slot = 0u; slot < N; ++slot) {
                 if (is_erased(slot)) continue;
                 if (arena.eval_horner(tilde_lam, alpha_of(slot)) == 0u) {
@@ -5727,56 +5819,107 @@ inline bool dispatch_scale_xor_cmp(const ShardECModel& model,
     return true;
 }
 
-// Pre-pack the constant SplitMix64 wire-packet base vector `lam_pkt[p]` (64B GF8/16, 128B GF32)
-// and optional GF32 64B quarter-lane tail `lam_tail[p]` ONCE per projection call!
-void init_projection_lam_packets(const ShardECModel& model,
-                                 uint32_t p0,
-                                 uint8_t (*lam_pkt)[128],
-                                 uint8_t (*lam_tail)[64]) noexcept {
-    const FieldOps& f = model.f;
-    const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
-    const size_t pkt_syms = pkt_bytes / f.sym_bytes;
-    const uint32_t mask = f.mask();
-
-    for (uint32_t p = 0u; p < p0; ++p) {
-        uint64_t st_lam = splitmix64(kProjSalt ^ (static_cast<uint64_t>(p) * 0xD1B54A32D192ED03ULL));
-        std::array<uint32_t, 64> lam{};
-        for (size_t l = 0u; l < pkt_syms; ++l) {
-            st_lam = splitmix64(st_lam);
-            const uint32_t v = static_cast<uint32_t>(st_lam & mask);
-            lam[l] = (v != 0u) ? v : 1u;
+// Fused read-only 2-source check: returns true iff `(c0 * src0) ^ (c1 * src1) == cmp` across `[0, len)`.
+inline bool dispatch_scale2_xor_cmp(const ShardECModel& model,
+                                    const ShardECKernelTable& kt,
+                                    const uint8_t* src0,
+                                    const uint8_t* src1,
+                                    const uint8_t* cmp,
+                                    size_t len,
+                                    uint32_t c0,
+                                    uint32_t c1) noexcept {
+    if (c0 == 0u) return dispatch_scale_xor_cmp(model, kt, src1, cmp, len, c1);
+    if (c1 == 0u) return dispatch_scale_xor_cmp(model, kt, src0, cmp, len, c0);
+    if (model.f.bits == 8u) {
+        if (kt.scale2_xor_cmp_gf8 != nullptr) {
+            return kt.scale2_xor_cmp_gf8(src0, src1, cmp, len,
+                                         static_cast<uint8_t>(c0), static_cast<uint8_t>(c1)) == 0u;
         }
-        uint8_t* dst = lam_pkt[p];
-        if (f.bits == 8u) {
-            for (size_t l = 0u; l < 64u; ++l) dst[l] = static_cast<uint8_t>(lam[l]);
-        } else if (f.bits == 16u) {
-            if (model.desc.planar_altmap) {
-                for (size_t l = 0u; l < 32u; ++l) {
-                    dst[l] = static_cast<uint8_t>(lam[l] & 0xFFu);
-                    dst[32u + l] = static_cast<uint8_t>((lam[l] >> 8u) & 0xFFu);
-                }
-            } else {
-                for (size_t l = 0u; l < 32u; ++l) {
-                    dst[2u * l] = static_cast<uint8_t>(lam[l] & 0xFFu);
-                    dst[2u * l + 1u] = static_cast<uint8_t>((lam[l] >> 8u) & 0xFFu);
+    } else if (model.f.bits == 16u) {
+        if (kt.scale2_xor_cmp_gf16 != nullptr) {
+            return kt.scale2_xor_cmp_gf16(src0, src1, cmp, len,
+                                          static_cast<uint16_t>(c0), static_cast<uint16_t>(c1),
+                                          model.f.alpha, model.desc.planar_altmap) == 0u;
+        }
+    }
+    alignas(64) uint8_t tmp[4096];
+    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
+    size_t pos = 0u;
+    while (pos < len) {
+        const size_t take = std::min<size_t>(chunk_cap, len - pos);
+        dispatch_scale_row(model, kt, tmp, src0 + pos, take, c0, false);
+        dispatch_scale_row(model, kt, tmp, src1 + pos, take, c1, true);
+        if (kt.xor_cmp_or_reduce(tmp, cmp + pos, take) != 0u) return false;
+        pos += take;
+    }
+    return true;
+}
+
+// Compile-time immutable wire-packet base vectors `lam_pkt[p]` (64B GF8/16, 128B GF32)
+// and GF32 64B quarter-lane tail `lam_tail[p]` (0 runtime SplitMix64 work per call!).
+struct CompileTimeProjLamPackets {
+    alignas(64) uint8_t gf8[4][128]{};
+    alignas(64) uint8_t gf16_planar[4][128]{};
+    alignas(64) uint8_t gf16_inter[4][128]{};
+    alignas(64) uint8_t gf32[4][128]{};
+    alignas(64) uint8_t gf32_tail[4][64]{};
+
+    constexpr CompileTimeProjLamPackets() noexcept {
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            // GF8 (64 symbols per 64B packet)
+            {
+                uint64_t st = splitmix64(kProjSalt ^ (static_cast<uint64_t>(p) * 0xD1B54A32D192ED03ULL));
+                for (size_t l = 0u; l < 64u; ++l) {
+                    st = splitmix64(st);
+                    const uint32_t v = static_cast<uint32_t>(st & 0xFFu);
+                    gf8[p][l] = static_cast<uint8_t>((v != 0u) ? v : 1u);
                 }
             }
-        } else {
-            for (size_t l = 0u; l < 32u; ++l) {
-                dst[l] = static_cast<uint8_t>(lam[l] & 0xFFu);
-                dst[32u + l] = static_cast<uint8_t>((lam[l] >> 8u) & 0xFFu);
-                dst[64u + l] = static_cast<uint8_t>((lam[l] >> 16u) & 0xFFu);
-                dst[96u + l] = static_cast<uint8_t>((lam[l] >> 24u) & 0xFFu);
+            // GF16 (32 symbols per 64B packet, both planar and interleaved layouts)
+            {
+                uint64_t st = splitmix64(kProjSalt ^ (static_cast<uint64_t>(p) * 0xD1B54A32D192ED03ULL));
+                for (size_t l = 0u; l < 32u; ++l) {
+                    st = splitmix64(st);
+                    const uint32_t v = static_cast<uint32_t>(st & 0xFFFFu);
+                    const uint32_t sym = (v != 0u) ? v : 1u;
+                    gf16_planar[p][l] = static_cast<uint8_t>(sym & 0xFFu);
+                    gf16_planar[p][32u + l] = static_cast<uint8_t>((sym >> 8u) & 0xFFu);
+                    gf16_inter[p][2u * l] = static_cast<uint8_t>(sym & 0xFFu);
+                    gf16_inter[p][2u * l + 1u] = static_cast<uint8_t>((sym >> 8u) & 0xFFu);
+                }
             }
-            uint8_t* tdst = lam_tail[p];
-            for (size_t l = 0u; l < 16u; ++l) {
-                tdst[l] = static_cast<uint8_t>(lam[l] & 0xFFu);
-                tdst[16u + l] = static_cast<uint8_t>((lam[l] >> 8u) & 0xFFu);
-                tdst[32u + l] = static_cast<uint8_t>((lam[l] >> 16u) & 0xFFu);
-                tdst[48u + l] = static_cast<uint8_t>((lam[l] >> 24u) & 0xFFu);
+            // GF32 (32 symbols per 128B packet + 16 symbols in 64B quarter-lane tail)
+            {
+                uint64_t st = splitmix64(kProjSalt ^ (static_cast<uint64_t>(p) * 0xD1B54A32D192ED03ULL));
+                for (size_t l = 0u; l < 32u; ++l) {
+                    st = splitmix64(st);
+                    const uint32_t v = static_cast<uint32_t>(st & 0xFFFFFFFFu);
+                    const uint32_t sym = (v != 0u) ? v : 1u;
+                    gf32[p][l] = static_cast<uint8_t>(sym & 0xFFu);
+                    gf32[p][32u + l] = static_cast<uint8_t>((sym >> 8u) & 0xFFu);
+                    gf32[p][64u + l] = static_cast<uint8_t>((sym >> 16u) & 0xFFu);
+                    gf32[p][96u + l] = static_cast<uint8_t>((sym >> 24u) & 0xFFu);
+                    if (l < 16u) {
+                        gf32_tail[p][l] = static_cast<uint8_t>(sym & 0xFFu);
+                        gf32_tail[p][16u + l] = static_cast<uint8_t>((sym >> 8u) & 0xFFu);
+                        gf32_tail[p][32u + l] = static_cast<uint8_t>((sym >> 16u) & 0xFFu);
+                        gf32_tail[p][48u + l] = static_cast<uint8_t>((sym >> 24u) & 0xFFu);
+                    }
+                }
             }
         }
     }
+};
+
+constexpr CompileTimeProjLamPackets kConstProjLam{};
+
+inline const uint8_t (*select_proj_lam_packets(const ShardECModel& model) noexcept)[128] {
+    if (model.f.bits == 8u) return kConstProjLam.gf8;
+    if (model.f.bits == 16u) {
+        return model.desc.planar_altmap ? kConstProjLam.gf16_planar : kConstProjLam.gf16_inter;
+    }
+    return kConstProjLam.gf32;
 }
 
 // Fill wire-packet projection weight buffers `w_cols[0..P_0-1]` using SIMD `scale_gf*` (32x fewer ops!),
@@ -5797,6 +5940,29 @@ void fill_projection_weights_chunk(const ShardECModel& model,
     for (uint32_t p = 0u; p < p0; ++p) {
         const uint64_t p_salt = kProjSalt ^ (static_cast<uint64_t>(p) * 0x9E3779B97F4A7C15ULL);
         uint8_t* dst = w_cols[p];
+        const size_t n_pkts = sub_len / pkt_bytes;
+        if (f.bits == 8u && kt.fill_proj_weights_gf8 != nullptr && n_pkts > 0u && n_pkts <= 64u) {
+            uint8_t mus[64];
+            for (size_t k = 0u; k < n_pkts; ++k) {
+                const uint64_t h = splitmix64(
+                    p_salt ^ (static_cast<uint64_t>(first_pkt + k) * 0xBF58476D1CE4E5B9ULL));
+                const uint32_t raw_mu = static_cast<uint32_t>(h & 0xFFu);
+                mus[k] = static_cast<uint8_t>((raw_mu != 0u) ? raw_mu : 1u);
+            }
+            kt.fill_proj_weights_gf8(dst, lam_pkt[p], mus, n_pkts);
+            continue;
+        }
+        if (f.bits == 16u && kt.fill_proj_weights_gf16 != nullptr && n_pkts > 0u && n_pkts <= 64u) {
+            uint16_t mus[64];
+            for (size_t k = 0u; k < n_pkts; ++k) {
+                const uint64_t h = splitmix64(
+                    p_salt ^ (static_cast<uint64_t>(first_pkt + k) * 0xBF58476D1CE4E5B9ULL));
+                const uint32_t raw_mu = static_cast<uint32_t>(h & 0xFFFFu);
+                mus[k] = static_cast<uint16_t>((raw_mu != 0u) ? raw_mu : 1u);
+            }
+            kt.fill_proj_weights_gf16(dst, lam_pkt[p], mus, n_pkts, f.alpha, model.desc.planar_altmap);
+            continue;
+        }
         size_t off = 0u;
         size_t abs_p = first_pkt;
         while (off + pkt_bytes <= sub_len) {
@@ -5836,9 +6002,8 @@ void project_syn_slice_accumulate(const ShardECModel& model,
     const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
     const size_t chunk_cap = (size_t{4096u} / pkt_bytes) * pkt_bytes;
 
-    alignas(64) uint8_t lam_pkt[4][128];
-    alignas(64) uint8_t lam_tail[4][64];
-    init_projection_lam_packets(model, p0, lam_pkt, lam_tail);
+    const uint8_t (*const lam_pkt)[128] = select_proj_lam_packets(model);
+    const uint8_t (*const lam_tail)[64] = kConstProjLam.gf32_tail;
 
     auto dot_row_into = [&](const uint8_t* row,
                             const uint8_t* const* w_ptrs,
@@ -8648,21 +8813,23 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                     });
                     slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
                 }
-                parallel_memcpy_slab(slab2, slab1, slab_bytes, pool);
-                slab_lch_formal_deriv(codec, model, kt, slab2, sub_len, pool);
-                slab_lch_block_fft(codec, model, kt, slab2, 0u, sub_len, /*inverse=*/false, pool);
+                // slab1 is dead after this sub-tile: run deriv + FFT_0 in-place (skip slab2 memcpy!).
+                slab_lch_formal_deriv(codec, model, kt, slab1, sub_len, pool);
+                slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/false, pool);
                 parallel_for_u32(sup.m_P, 16u, sub_len, pool, [&](uint32_t i_lo, uint32_t i_hi) noexcept {
                     for (uint32_t i = i_lo; i < i_hi; ++i) {
                         const uint32_t p = sup.u_par[i];
                         const uint32_t sc = model.f.load_sym(inv_lam_u, sup.m_D + i);
-                        uint8_t* row = slab2 + static_cast<size_t>(p) * sub_len;
-                        dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                        uint8_t* row = slab1 + static_cast<size_t>(p) * sub_len;
                         const uint8_t* syn_p =
                             syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off + rel_p;
-                        kt.mem_xor(row, syn_p, sub_len);
                         if (par_shards[p] == nullptr) {
-                            std::memcpy(static_cast<uint8_t*>(rec_par[p]) + sub_abs, row, sub_len);
+                            uint8_t* dst_p = static_cast<uint8_t*>(rec_par[p]) + sub_abs;
+                            dispatch_scale_row(model, kt, dst_p, row, sub_len, sc, false);
+                            kt.mem_xor(dst_p, syn_p, sub_len);
                         } else {
+                            dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                            kt.mem_xor(row, syn_p, sub_len);
                             kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + sub_abs, row, sub_len);
                         }
                     }
@@ -8670,6 +8837,19 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                 rel_p += sub_len;
             }
             return;
+        }
+    }
+
+    const uint32_t blk0_lo = ws.hr_blk_offsets[0];
+    const uint32_t blk0_hi = ws.hr_blk_offsets[1];
+    const bool need_blk0_spill = (blk0_lo < blk0_hi);
+    const bool need_step3 = need_blk0_spill || (correct_all && sup.m_P > 0u);
+    uint32_t last_dirty_blk = 0u;
+    if (!need_step3) {
+        for (uint32_t blk = 1u; blk < model.num_blocks; ++blk) {
+            if (ws.hr_blk_offsets[blk] < ws.hr_blk_offsets[blk + 1u]) {
+                last_dirty_blk = blk;
+            }
         }
     }
 
@@ -8695,13 +8875,17 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
             slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
         }
 
-        // 2. Emit dirty bulk data blocks via CSR hr_blk_meta using slab2!
+        // 2. Emit dirty bulk data blocks via CSR hr_blk_meta (clobber dead slab1 on last block,
+        //    and fuse scale+memcpy/mem_xor directly into destination shard!).
         for (uint32_t blk = 1u; blk < model.num_blocks; ++blk) {
             const uint32_t b_lo = ws.hr_blk_offsets[blk];
             const uint32_t b_hi = ws.hr_blk_offsets[blk + 1u];
             if (b_lo == b_hi) continue;
-            parallel_memcpy_slab(slab2, slab1, slab_bytes, pool);
-            slab_lch_block_fft(codec, model, kt, slab2, blk, sub_len, /*inverse=*/false, pool);
+            uint8_t* work_slab = (!need_step3 && blk == last_dirty_blk) ? slab1 : slab2;
+            if (work_slab != slab1) {
+                parallel_memcpy_slab(work_slab, slab1, slab_bytes, pool);
+            }
+            slab_lch_block_fft(codec, model, kt, work_slab, blk, sub_len, /*inverse=*/false, pool);
             const uint32_t bf = model.f.inv(
                 eval_cantor_s_k(model.f, model.t_dim, cantor_point(model.f.bits, blk * T)));
             const uint32_t b_cnt = b_hi - b_lo;
@@ -8710,25 +8894,22 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                     const HrDirtyItem it = ws.hr_blk_items[k];
                     const uint32_t local_i = model.data_coord(it.data_idx) - blk * T;
                     const uint32_t sc = model.f.mul(bf, model.f.load_sym(inv_lam_u, it.u_data_pos));
-                    uint8_t* row = slab2 + static_cast<size_t>(local_i) * sub_len;
-                    dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                    const uint8_t* row = work_slab + static_cast<size_t>(local_i) * sub_len;
                     if (orig_shards[it.data_idx] == nullptr) {
-                        std::memcpy(static_cast<uint8_t*>(rec_orig[it.data_idx]) + sub_abs, row, sub_len);
+                        dispatch_scale_row(model, kt, static_cast<uint8_t*>(rec_orig[it.data_idx]) + sub_abs,
+                                           row, sub_len, sc, false);
                     } else {
-                        kt.mem_xor(static_cast<uint8_t*>(orig_shards[it.data_idx]) + sub_abs, row, sub_len);
+                        dispatch_scale_row(model, kt, static_cast<uint8_t*>(orig_shards[it.data_idx]) + sub_abs,
+                                           row, sub_len, sc, true);
                     }
                 }
             });
         }
 
-        // 3. Emit Block-0 spillover data & dirty parities via pure-XOR deriv(z) + FFT_0 in slab2!
-        const uint32_t blk0_lo = ws.hr_blk_offsets[0];
-        const uint32_t blk0_hi = ws.hr_blk_offsets[1];
-        const bool need_blk0_spill = (blk0_lo < blk0_hi);
-        if (need_blk0_spill || (correct_all && sup.m_P > 0u)) {
-            parallel_memcpy_slab(slab2, slab1, slab_bytes, pool);
-            slab_lch_formal_deriv(codec, model, kt, slab2, sub_len, pool);
-            slab_lch_block_fft(codec, model, kt, slab2, 0u, sub_len, /*inverse=*/false, pool);
+        // 3. Emit Block-0 spillover data & dirty parities via in-place deriv(z) + FFT_0 on dead slab1!
+        if (need_step3) {
+            slab_lch_formal_deriv(codec, model, kt, slab1, sub_len, pool);
+            slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/false, pool);
 
             if (need_blk0_spill) {
                 parallel_for_u32(blk0_hi - blk0_lo, 16u, sub_len, pool,
@@ -8737,12 +8918,13 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                         const HrDirtyItem it = ws.hr_blk_items[k];
                         const uint32_t cd = model.data_coord(it.data_idx);
                         const uint32_t sc = model.f.load_sym(inv_lam_u, it.u_data_pos);
-                        uint8_t* row = slab2 + static_cast<size_t>(cd) * sub_len;
-                        dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                        const uint8_t* row = slab1 + static_cast<size_t>(cd) * sub_len;
                         if (orig_shards[it.data_idx] == nullptr) {
-                            std::memcpy(static_cast<uint8_t*>(rec_orig[it.data_idx]) + sub_abs, row, sub_len);
+                            dispatch_scale_row(model, kt, static_cast<uint8_t*>(rec_orig[it.data_idx]) + sub_abs,
+                                               row, sub_len, sc, false);
                         } else {
-                            kt.mem_xor(static_cast<uint8_t*>(orig_shards[it.data_idx]) + sub_abs, row, sub_len);
+                            dispatch_scale_row(model, kt, static_cast<uint8_t*>(orig_shards[it.data_idx]) + sub_abs,
+                                               row, sub_len, sc, true);
                         }
                     }
                 });
@@ -8752,13 +8934,15 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                     for (uint32_t i = i_lo; i < i_hi; ++i) {
                         const uint32_t p = sup.u_par[i];
                         const uint32_t sc = model.f.load_sym(inv_lam_u, sup.m_D + i);
-                        uint8_t* row = slab2 + static_cast<size_t>(p) * sub_len;
-                        dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                        uint8_t* row = slab1 + static_cast<size_t>(p) * sub_len;
                         const uint8_t* syn_p = syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off + rel;
-                        kt.mem_xor(row, syn_p, sub_len);
                         if (par_shards[p] == nullptr) {
-                            std::memcpy(static_cast<uint8_t*>(rec_par[p]) + sub_abs, row, sub_len);
+                            uint8_t* dst_p = static_cast<uint8_t*>(rec_par[p]) + sub_abs;
+                            dispatch_scale_row(model, kt, dst_p, row, sub_len, sc, false);
+                            kt.mem_xor(dst_p, syn_p, sub_len);
                         } else {
+                            dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
+                            kt.mem_xor(row, syn_p, sub_len);
                             kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + sub_abs, row, sub_len);
                         }
                     }
@@ -10349,6 +10533,43 @@ CHEETAH_NOINLINE bool identify_nw3_candidate(const ShardECModel& model,
                     if (kt.or_reduce(syn_ri, take) != 0u) {
                         bad_local = dispatch_first_nonzero_lane(model, kt, syn_ri, take);
                     }
+                } else if (k == 1u) {
+                    const uint32_t c0 = U[0][ri];
+                    const uint8_t* syn_p0 =
+                        syn_buf + static_cast<size_t>(out.B_rows[piv_rows[0]]) * row_stride +
+                        row_rel_off + pos;
+                    if (!dispatch_scale_xor_cmp(model, kt, syn_p0, syn_ri, take, c0)) {
+                        if (c0 == 0u) {
+                            bad_local = dispatch_first_nonzero_lane(model, kt, syn_ri, take);
+                        } else {
+                            dispatch_scale_row(model, kt, res_buf, syn_p0, take, c0, false);
+                            bad_local = dispatch_first_diff_lane(model, kt, res_buf, syn_ri, take);
+                        }
+                    }
+                } else if (k == 2u) {
+                    const uint32_t c0 = U[0][ri];
+                    const uint32_t c1 = U[1][ri];
+                    const uint8_t* syn_p0 =
+                        syn_buf + static_cast<size_t>(out.B_rows[piv_rows[0]]) * row_stride +
+                        row_rel_off + pos;
+                    const uint8_t* syn_p1 =
+                        syn_buf + static_cast<size_t>(out.B_rows[piv_rows[1]]) * row_stride +
+                        row_rel_off + pos;
+                    if (!dispatch_scale2_xor_cmp(model, kt, syn_p0, syn_p1, syn_ri, take, c0, c1)) {
+                        if (c0 == 0u && c1 == 0u) {
+                            bad_local = dispatch_first_nonzero_lane(model, kt, syn_ri, take);
+                        } else if (c0 == 0u) {
+                            dispatch_scale_row(model, kt, res_buf, syn_p1, take, c1, false);
+                            bad_local = dispatch_first_diff_lane(model, kt, res_buf, syn_ri, take);
+                        } else if (c1 == 0u) {
+                            dispatch_scale_row(model, kt, res_buf, syn_p0, take, c0, false);
+                            bad_local = dispatch_first_diff_lane(model, kt, res_buf, syn_ri, take);
+                        } else {
+                            dispatch_scale_row(model, kt, res_buf, syn_p0, take, c0, false);
+                            dispatch_scale_row(model, kt, res_buf, syn_p1, take, c1, true);
+                            bad_local = dispatch_first_diff_lane(model, kt, res_buf, syn_ri, take);
+                        }
+                    }
                 } else {
                     bool first_term = true;
                     for (uint32_t a = 0u; a < k; ++a) {
@@ -10770,13 +10991,12 @@ CHEETAH_NOINLINE bool verify_nw3_tile(const ShardECModel& model,
                     bool mismatch = false;
                     if (m_D == 1u) {
                         const uint32_t g0 = model.f.mul(model.f.mul(cand.cached_tf[0], rf), inv_row[0]);
-                        const uint8_t* cmp_ptr = worker_row;
-                        if (g0 == 1u) {
-                            cmp_ptr = ed_ptr;
-                        } else {
-                            dispatch_scale_row(model, kt, worker_row, ed_ptr, sub_len, g0, false);
-                        }
-                        mismatch = (kt.xor_cmp_or_reduce(cmp_ptr, syn_r, sub_len) != 0u);
+                        mismatch = !dispatch_scale_xor_cmp(model, kt, ed_ptr, syn_r, sub_len, g0);
+                    } else if (m_D == 2u) {
+                        const uint32_t g0 = model.f.mul(model.f.mul(cand.cached_tf[0], rf), inv_row[0]);
+                        const uint32_t g1 = model.f.mul(model.f.mul(cand.cached_tf[1], rf), inv_row[1]);
+                        mismatch = !dispatch_scale2_xor_cmp(
+                            model, kt, ed_ptr, ed_ptr + sub_len, syn_r, sub_len, g0, g1);
                     } else {
                         bool first = true;
                         for (uint32_t b = 0u; b < m_D; ++b) {
@@ -10818,17 +11038,29 @@ CHEETAH_NOINLINE bool verify_nw3_tile(const ShardECModel& model,
             if (abort_flag && abort_flag->load(std::memory_order_relaxed) != 0u) return false;
             if (is_erased_p(r) || is_pref_par(r) || is_r_solve(r) || is_known_extra(r)) continue;
             const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
-            bool first = true;
-            for (uint32_t b = 0u; b < m_D; ++b) {
-                const uint32_t g_rb = model.g_entry(r, cand.u_data[b]);
-                if (g_rb == 0u) continue;
-                dispatch_scale_row(model, kt, worker_row,
-                                   ed_ptr + static_cast<size_t>(b) * sub_len,
-                                   sub_len, g_rb, !first);
-                first = false;
+            bool mismatch = false;
+            if (m_D == 1u) {
+                const uint32_t g0 = model.g_entry(r, cand.u_data[0]);
+                mismatch = !dispatch_scale_xor_cmp(model, kt, ed_ptr, syn_r, sub_len, g0);
+            } else if (m_D == 2u) {
+                const uint32_t g0 = model.g_entry(r, cand.u_data[0]);
+                const uint32_t g1 = model.g_entry(r, cand.u_data[1]);
+                mismatch = !dispatch_scale2_xor_cmp(
+                    model, kt, ed_ptr, ed_ptr + sub_len, syn_r, sub_len, g0, g1);
+            } else {
+                bool first = true;
+                for (uint32_t b = 0u; b < m_D; ++b) {
+                    const uint32_t g_rb = model.g_entry(r, cand.u_data[b]);
+                    if (g_rb == 0u) continue;
+                    dispatch_scale_row(model, kt, worker_row,
+                                       ed_ptr + static_cast<size_t>(b) * sub_len,
+                                       sub_len, g_rb, !first);
+                    first = false;
+                }
+                if (first) std::memset(worker_row, 0, sub_len);
+                mismatch = (kt.xor_cmp_or_reduce(worker_row, syn_r, sub_len) != 0u);
             }
-            if (first) std::memset(worker_row, 0, sub_len);
-            if (kt.xor_cmp_or_reduce(worker_row, syn_r, sub_len) != 0u) {
+            if (mismatch) {
                 if (r <= b_last) {
                     if (abort_flag) abort_flag->store(1u, std::memory_order_relaxed);
                     return false;
@@ -12012,8 +12244,8 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                     std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
                     project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, 0u, off, slen,
                                                  ws.p0, ws.proj_cols, pool);
-                    // solve p=0 first on GF16/GF32; solve p=1 lazily on residual or (s==0 && e==0)!
-                    const uint32_t init_solve = (model.f.bits >= 16u) ? 1u : ws.p0;
+                    // Solve p=0 first for ALL fields (GF8/GF16/GF32); lazily solve p=1..p0-1 on residual!
+                    const uint32_t init_solve = 1u;
                     bool v_par_ready = false;
                     for (uint32_t p = 0u; p < init_solve; ++p) {
                         const uint8_t* yp = ws.proj_cols + static_cast<size_t>(p) * R * model.f.sym_bytes;
@@ -12100,7 +12332,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                         if (grew) {
                             batch_grew = true;
                             tables_dirty = true;
-                            if (model.f.bits >= 16u) break;
+                            break;
                         }
                     }
                     if (batch_grew) continue;
@@ -12652,8 +12884,8 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     uint32_t  next_proj_col = ws.p0;
 
     if (need_proj) {
-        // solve p=0 first on GF16/GF32; lazily solve p=1 only on residual or (s==0 && e==0)!
-        const uint32_t init_solve = (model.f.bits >= 16u) ? 1u : ws.p0;
+        // Solve p=0 first for ALL fields (GF8/GF16/GF32); lazily solve p=1..p0-1 on residual!
+        const uint32_t init_solve = 1u;
         bool v_par_ready = false;
         for (uint32_t p = 0u; p < init_solve; ++p) {
             const uint8_t* yp = ws.proj_cols + static_cast<size_t>(p) * R * model.f.sym_bytes;
@@ -12799,6 +13031,154 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
 
     write_report_failure(out_report, s);
     return CHEETAH_UNCORRECTABLE;
+}
+
+// ============================================================================
+// Strictly Internal Incremental Parity-Delta Updater (CH-5B, 0 ABI exports)
+// ============================================================================
+
+CheetahResult update_parity_delta(const IErasureCodec* codec,
+                                  uint32_t K,
+                                  uint32_t R,
+                                  CheetahCpuIsa resolved_isa,
+                                  uint32_t shard_index,
+                                  size_t buffer_bytes,
+                                  const void* old_data,
+                                  const void* new_data,
+                                  void* const* recovery_data,
+                                  PinnedThreadPool* pool) noexcept {
+    if (codec == nullptr || K == 0u || R == 0u || shard_index >= K ||
+        buffer_bytes == 0u || (buffer_bytes & 63u) != 0u ||
+        old_data == nullptr || new_data == nullptr || recovery_data == nullptr) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    auto span_ok = [buffer_bytes](const void* p) noexcept -> bool {
+        if (p == nullptr) return false;
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        return ((a & uintptr_t{63u}) == 0u) &&
+               (a <= std::numeric_limits<uintptr_t>::max() - buffer_bytes);
+    };
+    auto spans_overlap = [buffer_bytes](uintptr_t a, uintptr_t b) noexcept -> bool {
+        return (a < b) ? ((b - a) < buffer_bytes) : ((a - b) < buffer_bytes);
+    };
+
+    if (!span_ok(old_data) || !span_ok(new_data)) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    const uintptr_t old_addr = reinterpret_cast<uintptr_t>(old_data);
+    const uintptr_t new_addr = reinterpret_cast<uintptr_t>(new_data);
+
+    // Validate all parity pointers (alignment, wraparound, disjointness from old/new & pairwise).
+    bool mono_asc = true;
+    bool mono_desc = true;
+    uintptr_t prev_addr = 0u;
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (!span_ok(recovery_data[r])) return CHEETAH_INVALID_ARGUMENT;
+        const uintptr_t ra = reinterpret_cast<uintptr_t>(recovery_data[r]);
+        if (spans_overlap(ra, old_addr) || spans_overlap(ra, new_addr)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (r > 0u) {
+            if (ra <= prev_addr || (ra - prev_addr) < buffer_bytes) mono_asc = false;
+            if (prev_addr <= ra || (prev_addr - ra) < buffer_bytes) mono_desc = false;
+        }
+        prev_addr = ra;
+    }
+    if (!mono_asc && !mono_desc && R > 1u) {
+        if (R <= 1024u) {
+            std::array<uintptr_t, 1024> addrs{};
+            for (uint32_t r = 0u; r < R; ++r) {
+                addrs[r] = reinterpret_cast<uintptr_t>(recovery_data[r]);
+            }
+            std::sort(addrs.begin(), addrs.begin() + R);
+            for (uint32_t r = 1u; r < R; ++r) {
+                if ((addrs[r] - addrs[r - 1u]) < buffer_bytes) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+        } else {
+            for (uint32_t r = 0u; r < R; ++r) {
+                const uintptr_t ra = reinterpret_cast<uintptr_t>(recovery_data[r]);
+                for (uint32_t r2 = r + 1u; r2 < R; ++r2) {
+                    if (spans_overlap(ra, reinterpret_cast<uintptr_t>(recovery_data[r2]))) {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
+                }
+            }
+        }
+    }
+
+    const ShardECWireDescriptor desc = codec->describe_shard_ec();
+    if (!desc.supports_correct || desc.is_midrate_full || desc.has_gl8_conj ||
+        !desc.use_standard_cantor || desc.K != K || desc.R != R) {
+        return CHEETAH_UNSUPPORTED;
+    }
+    ShardECModel model{};
+    model.init(desc);
+
+    // Identical source pointers -> guaranteed zero delta after full validation.
+    if (old_data == new_data) {
+        return CHEETAH_SUCCESS;
+    }
+
+    const ShardECKernelTable& kt = get_shard_ec_kernels(static_cast<uint32_t>(resolved_isa));
+    const uint8_t* old_u8 = static_cast<const uint8_t*>(old_data);
+    const uint8_t* new_u8 = static_cast<const uint8_t*>(new_data);
+    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
+
+    // Pre-cache generator column `G[r, shard_index]` on stack for `R <= 1024` (0 heap allocs!).
+    std::array<uint32_t, 1024> g_col_stack{};
+    const bool use_g_cache = (R <= 1024u);
+    if (use_g_cache) {
+        if (model.is_direct) {
+            for (uint32_t r = 0u; r < R; ++r) {
+                g_col_stack[r] = model.g_entry(r, shard_index);
+            }
+        } else {
+            // Batch-inverted LCH column evaluation: 1 inversion per 64 parity rows!
+            uint32_t ad = 0u;
+            uint32_t tf = 0u;
+            model.prepare_lch_target_factors(&shard_index, 1u, &ad, &tf);
+            constexpr uint32_t kBatch = 64u;
+            std::array<uint32_t, kBatch> diffs{};
+            std::array<uint32_t, kBatch> invs{};
+            std::array<uint32_t, kBatch> scr{};
+            for (uint32_t r0 = 0u; r0 < R; r0 += kBatch) {
+                const uint32_t cnt = std::min<uint32_t>(kBatch, R - r0);
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    diffs[i] = model.alpha_of(K + r0 + i) ^ ad;
+                }
+                model.f.batch_inv(diffs.data(), invs.data(), scr.data(), cnt);
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const uint32_t rf = model.lch_row_factor(r0 + i);
+                    g_col_stack[r0 + i] = model.f.mul(model.f.mul(tf, rf), invs[i]);
+                }
+            }
+        }
+    }
+
+    alignas(64) uint8_t delta_buf[4096];
+    for (size_t off = 0u; off < buffer_bytes;) {
+        const size_t take = std::min<size_t>(chunk_cap, buffer_bytes - off);
+        kt.mem_xor3(delta_buf, old_u8 + off, new_u8 + off, take);
+        if (kt.or_reduce(delta_buf, take) != 0u) {
+            parallel_for_u32(R, 8u, take, pool, [&](uint32_t r_lo, uint32_t r_hi) noexcept {
+                for (uint32_t r = r_lo; r < r_hi; ++r) {
+                    const uint32_t g_rj =
+                        use_g_cache ? g_col_stack[r] : model.g_entry(r, shard_index);
+                    if (g_rj != 0u) {
+                        dispatch_scale_row(model, kt,
+                                           static_cast<uint8_t*>(recovery_data[r]) + off,
+                                           delta_buf, take, g_rj, /*xor_acc=*/true);
+                    }
+                }
+            });
+        }
+        off += take;
+    }
+    return CHEETAH_SUCCESS;
 }
 
 }  // namespace cheetah_core::shard_ec

@@ -879,6 +879,14 @@ int HardwareTopology::cpu_to_ccd(int cpu_id) const noexcept {
 }
 
 std::vector<int> HardwareTopology::select_cpus(int num_threads, PinningPolicy policy) const {
+    const int caller_cpu =
+        (policy == PinningPolicy::PhysicalCallerCcdFirst) ? current_cpu_id() : -1;
+    return select_cpus_for_caller(num_threads, policy, caller_cpu);
+}
+
+std::vector<int> HardwareTopology::select_cpus_for_caller(int num_threads,
+                                                          PinningPolicy policy,
+                                                          int caller_cpu) const {
     const int target = std::clamp(num_threads, 1, std::max(1, num_logical_cpus));
     std::vector<int> out;
     out.reserve(static_cast<size_t>(target));
@@ -897,15 +905,50 @@ std::vector<int> HardwareTopology::select_cpus(int num_threads, PinningPolicy po
     };
 
     switch (policy) {
-        case PinningPolicy::PhysicalPackedByCcd: {
+        case PinningPolicy::PhysicalPackedByCcd:
+        case PinningPolicy::PhysicalCallerCcdFirst: {
             std::vector<size_t> ccd_order(ccds.size());
             for (size_t i = 0; i < ccds.size(); ++i) {
                 ccd_order[i] = i;
             }
-            // Prefer fuller CCDs first when a lower CCD is partially masked (e.g. CPU 0
-            // excluded under taskset -c 1-63), preserving exact CCD order on ties without
-            // temporary heap allocation (avoiding libstdc++ stable_sort get_temporary_buffer).
+            size_t preferred_ccd = ccds.size();
+            if (policy == PinningPolicy::PhysicalCallerCcdFirst && caller_cpu >= 0) {
+                size_t max_prim = 0u;
+                for (size_t i = 0; i < ccds.size(); ++i) {
+                    max_prim = std::max(max_prim, ccds[i].primary_cpus.size());
+                    if (preferred_ccd == ccds.size()) {
+                        const auto& prim = ccds[i].primary_cpus;
+                        const auto& smt = ccds[i].smt_cpus;
+                        if (std::find(prim.begin(), prim.end(), caller_cpu) != prim.end() ||
+                            std::find(smt.begin(), smt.end(), caller_cpu) != smt.end()) {
+                            preferred_ccd = i;
+                        }
+                    }
+                }
+                if (preferred_ccd < ccds.size()) {
+                    const size_t caller_prim = ccds[preferred_ccd].primary_cpus.size();
+                    const size_t desired_local =
+                        std::min<size_t>(static_cast<size_t>(target), max_prim);
+                    // Prefer the caller's own CCD whenever it has physical cores covering
+                    // the requested count or at least half of the fullest CCD (e.g. CCD 0
+                    // with 7/8 cores under taskset -c 1-63), falling back to fullest CCD
+                    // only when the caller sits on a tiny sliver or SMT-only domain.
+                    if (caller_prim == 0u ||
+                        (caller_prim < static_cast<size_t>(target) &&
+                         caller_prim * size_t{2u} < desired_local)) {
+                        preferred_ccd = ccds.size();
+                    }
+                }
+            }
+            // Prefer caller's CCD first (when opted in and viable), then fuller CCDs first
+            // when a lower CCD is partially masked (e.g. CPU 0 excluded under taskset -c 1-63),
+            // preserving exact CCD order on ties without temporary heap allocation.
             std::sort(ccd_order.begin(), ccd_order.end(), [&](size_t a, size_t b) {
+                if (preferred_ccd < ccds.size()) {
+                    const bool pa = (a == preferred_ccd);
+                    const bool pb = (b == preferred_ccd);
+                    if (pa != pb) return pa;
+                }
                 const size_t sa = ccds[a].primary_cpus.size();
                 const size_t sb = ccds[b].primary_cpus.size();
                 return (sa != sb) ? (sa > sb) : (a < b);
@@ -1709,7 +1752,10 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
     ready.fetch_add(1u, std::memory_order_release);
 
     uint32_t seen_epoch = 0;
-    bool skip_next_spin = false;
+    // Sleep immediately at pool creation until the first dispatch arrives so newly created
+    // workers do not generate 100% fake spin load on the caller's CCD during plan setup
+    // (which can prompt Linux EEVDF to migrate an unpinned caller off its CCD).
+    bool skip_next_spin = true;
 
     for (;;) {
         bool woke = (slot.wake_epoch.load(std::memory_order_acquire) != seen_epoch);
@@ -1733,9 +1779,10 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
         }
         skip_next_spin = false;
         if (!woke) {
-            slot.sleeping.store(1u, std::memory_order_seq_cst);
-            while (slot.wake_epoch.load(std::memory_order_seq_cst) == seen_epoch) {
-                slot.wake_epoch.wait(seen_epoch, std::memory_order_seq_cst);
+            slot.sleeping.store(1u, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            while (slot.wake_epoch.load(std::memory_order_acquire) == seen_epoch) {
+                slot.wake_epoch.wait(seen_epoch, std::memory_order_acquire);
             }
             slot.sleeping.store(0u, std::memory_order_relaxed);
         }
@@ -1833,6 +1880,9 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
     current_fn_ = fn;
     current_data_ = user_data;
 
+    // Publish wake_epoch across all active workers with release stores first, then execute
+    // ONE shared seq_cst Dekker fence before checking sleeping flags (cutting (nt-1) serial
+    // MFENCE/XCHG stalls down to 1 fence while keeping 100% race-free wake-vs-sleep order).
     for (uint32_t k = 1u; k < nt; ++k) {
         const uint32_t tid = ccd_local_order_[k];
         WorkerSlot& slot = worker_slots_[tid];
@@ -1848,15 +1898,22 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
             local_trace.ranks[k].wake_send_ns = read_spin_clock_ns();
         }
 #endif
-        slot.wake_epoch.store(target, std::memory_order_seq_cst);
-        if (slot.sleeping.load(std::memory_order_seq_cst) != 0u) {
+        slot.wake_epoch.store(target, std::memory_order_release);
+    }
+    if (nt > 1u) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (uint32_t k = 1u; k < nt; ++k) {
+            const uint32_t tid = ccd_local_order_[k];
+            WorkerSlot& slot = worker_slots_[tid];
+            if (slot.sleeping.load(std::memory_order_relaxed) != 0u) {
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
-            g_pool_diag.futex_wakeups.fetch_add(1u, std::memory_order_relaxed);
-            if (diag_trace) {
-                local_trace.ranks[k].futex_woke = 1u;
-            }
+                g_pool_diag.futex_wakeups.fetch_add(1u, std::memory_order_relaxed);
+                if (diag_trace) {
+                    local_trace.ranks[k].futex_woke = 1u;
+                }
 #endif
-            slot.wake_epoch.notify_one();
+                slot.wake_epoch.notify_one();
+            }
         }
     }
 

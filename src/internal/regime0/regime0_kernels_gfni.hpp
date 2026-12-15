@@ -65,6 +65,16 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    bool row0_is_ones = false,
                                    bool col0_is_ones = false) noexcept;
 
+// XMM GFNI normalized-Cauchy merged repair matrix builder for GF(2^8) (ed <= 16, K <= 64).
+// Returns false on unsupported dimensions or degenerate denominators so caller falls back cleanly.
+bool gf256_build_cauchy_merged_repair_gfni(uint8_t* merged_mat,
+                                           const uint32_t* erased_data,
+                                           uint32_t ed,
+                                           const uint32_t* surv_data,
+                                           uint32_t sd,
+                                           const uint32_t* surv_parity,
+                                           uint32_t K) noexcept;
+
 }  // namespace cheetah_core::r0_gfni
 
 #if defined(CHEETAH_HAS_AVX512_GFNI)
@@ -129,6 +139,14 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    size_t chunk_bytes,
                                    bool row0_is_ones = false,
                                    bool col0_is_ones = false) noexcept;
+
+bool gf256_build_cauchy_merged_repair_gfni(uint8_t* merged_mat,
+                                           const uint32_t* erased_data,
+                                           uint32_t ed,
+                                           const uint32_t* surv_data,
+                                           uint32_t sd,
+                                           const uint32_t* surv_parity,
+                                           uint32_t K) noexcept;
 
 }  // namespace cheetah_core::r0_avx512_gfni
 #endif

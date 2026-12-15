@@ -652,6 +652,17 @@ struct R2B32KernelTable {
     void (*sub_r4_fwd_to_ptrs)(uint8_t* const d[4], size_t dst_off,
                                const uint8_t* __restrict src_base, size_t src_row_step, size_t bytes,
                                uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept = nullptr;
+
+    // Optional fused 2-row-block (9..16 outputs) pre-packed 3-plane GF(2^16)-subfield MAC:
+    // computes `ev[3][jb][2]` ONCE per strip and reuses it across block 0 (8 outputs) and
+    // block 1 (`nr1 in [1..8]` outputs) with zero extra stack and zero acc reload!
+    void (*bary32_accum_sub16_precomp_dual)(uint32_t nr1,
+                                            uint8_t* const* __restrict dsts,
+                                            const uint8_t* const* __restrict srcs,
+                                            const uint8_t* const w3_blk0[3],
+                                            const uint8_t* const w3_blk1[3],
+                                            uint32_t count, size_t off, size_t len,
+                                            bool first_batch, bool nt_store) noexcept = nullptr;
 };
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

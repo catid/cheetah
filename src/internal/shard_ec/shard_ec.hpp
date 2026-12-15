@@ -67,4 +67,18 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                                    size_t workspace_bytes,
                                    PinnedThreadPool* pool);
 
+// Strictly internal incremental parity-delta updater (O(R * buffer_bytes) instead of O(K * R * buffer_bytes)).
+// Updates `recovery_data[r] ^= G[r, shard_index] * (old_data ^ new_data)` for all `r in [0..R)`
+// bit-exactly across all 5 wire engines and all 6 ISAs, with 0 heap allocations and 0 public ABI changes.
+CheetahResult update_parity_delta(const IErasureCodec* codec,
+                                  uint32_t K,
+                                  uint32_t R,
+                                  CheetahCpuIsa resolved_isa,
+                                  uint32_t shard_index,
+                                  size_t buffer_bytes,
+                                  const void* old_data,
+                                  const void* new_data,
+                                  void* const* recovery_data,
+                                  PinnedThreadPool* pool = nullptr) noexcept;
+
 }  // namespace cheetah_core::shard_ec

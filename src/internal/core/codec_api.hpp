@@ -577,6 +577,30 @@ public:
                                CodecWorkspace& workspace,
                                PinnedThreadPool* pool = nullptr) const = 0;
 
+    // Internal-only prevalidated systematic encode fastpath for `cheetah_plan_encode`:
+    // Caller guarantees `shard_bytes > 0` (64B-aligned), all shard pointers are non-NULL,
+    // 64B-aligned, span-valid, and disjoint from workspace/outputs, and `workspace` satisfies
+    // `workspace_bytes(shard_bytes)`.
+    // When `data_u8 != nullptr && par_u8 != nullptr`, codec may use them directly; otherwise
+    // codec may read `data_vp` / `par_vp` directly (zero O(K) staging copy into workspace!).
+    // Default returns `UnsupportedConfig` so callers fall back cleanly to `encode()`.
+    virtual CodecStatus encode_prevalidated(const uint8_t* const* data_u8,
+                                            const void* const* data_vp,
+                                            uint8_t* const* par_u8,
+                                            void* const* par_vp,
+                                            size_t shard_bytes,
+                                            CodecWorkspace& workspace,
+                                            PinnedThreadPool* pool = nullptr) const {
+        (void)data_u8;
+        (void)data_vp;
+        (void)par_u8;
+        (void)par_vp;
+        (void)shard_bytes;
+        (void)workspace;
+        (void)pool;
+        return CodecStatus::UnsupportedConfig;
+    }
+
     // Systematic erasure decode (in-place reconstruction):
     //   shards:      array of N pointers ([0..K-1] data, [K..N-1] parity)
     //   erased_mask: array of N bytes (0 = present/valid, non-zero = erased)

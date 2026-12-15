@@ -203,6 +203,70 @@ struct ShardECKernelTable {
                                    uint32_t c,
                                    uint8_t alpha,
                                    uint16_t beta) noexcept = nullptr;
+
+    // ------------------------------------------------------------------------
+    // Optional SIMD accelerators (nullable; clean fallback in shard_ec.cpp)
+    // ------------------------------------------------------------------------
+
+    // Evaluates P(x) = sum_{j=0}^{len-1} coeffs[j] * x^j over GF(2^8) (0x11B)
+    // at all 256 field elements x in [0..255]; sets bit (x & 63) of root_bits[x >> 6]
+    // iff P(x) == 0.
+    void (*eval_poly_gf8_256)(const uint8_t* coeffs,
+                              size_t len,
+                              uint64_t root_bits[4]) noexcept = nullptr;
+
+    // Batched projection weight packet fill: for k in [0..n_pkts), writes 64B packet
+    // `dst + 64*k = mus[k] * lam_pkt64` (eliminates per-64B indirect call overhead).
+    void (*fill_proj_weights_gf8)(uint8_t* __restrict dst,
+                                  const uint8_t* __restrict lam_pkt64,
+                                  const uint8_t* __restrict mus,
+                                  size_t n_pkts) noexcept = nullptr;
+
+    void (*fill_proj_weights_gf16)(uint8_t* __restrict dst,
+                                   const uint8_t* __restrict lam_pkt64,
+                                   const uint16_t* __restrict mus,
+                                   size_t n_pkts,
+                                   uint8_t alpha,
+                                   bool planar_altmap) noexcept = nullptr;
+
+    // Interleaved unaligned Berlekamp-Massey dot product & AXPY (`dst[i] ^= coef * src[i]`).
+    uint8_t (*bm_dot_gf8)(const uint8_t* a,
+                          const uint8_t* b,
+                          size_t n) noexcept = nullptr;
+
+    void (*bm_axpy_gf8)(uint8_t* __restrict dst,
+                        const uint8_t* __restrict src,
+                        size_t n,
+                        uint8_t coef) noexcept = nullptr;
+
+    uint16_t (*bm_dot_gf16)(const uint16_t* a,
+                            const uint16_t* b,
+                            size_t n,
+                            uint8_t alpha) noexcept = nullptr;
+
+    void (*bm_axpy_gf16)(uint16_t* __restrict dst,
+                         const uint16_t* __restrict src,
+                         size_t n,
+                         uint16_t coef,
+                         uint8_t alpha) noexcept = nullptr;
+
+    // Fused read-only 2-source scale-XOR-compare-OR reduction (`len % 64 == 0`):
+    // returns nonzero iff any byte of `(c0 * src0) ^ (c1 * src1) ^ cmp` is nonzero.
+    uint32_t (*scale2_xor_cmp_gf8)(const uint8_t* src0,
+                                   const uint8_t* src1,
+                                   const uint8_t* cmp,
+                                   size_t len,
+                                   uint8_t c0,
+                                   uint8_t c1) noexcept = nullptr;
+
+    uint32_t (*scale2_xor_cmp_gf16)(const uint8_t* src0,
+                                    const uint8_t* src1,
+                                    const uint8_t* cmp,
+                                    size_t len,
+                                    uint16_t c0,
+                                    uint16_t c1,
+                                    uint8_t alpha,
+                                    bool planar_altmap) noexcept = nullptr;
 };
 
 // Per-ISA kernel table getters (implemented in isolated leaf TUs).

@@ -35,12 +35,13 @@ struct R2b32PtrSlice {
     const uint8_t* const* u8 = nullptr;
     const void* const* vp = nullptr;
     uint32_t offset = 0u;
+    bool allow_null = false;
 
     inline const uint8_t* get(uint32_t idx) const noexcept {
         return u8 ? u8[offset + idx] : static_cast<const uint8_t*>(vp[offset + idx]);
     }
     inline R2b32PtrSlice sub(uint32_t delta) const noexcept {
-        return R2b32PtrSlice{u8, vp, offset + delta};
+        return R2b32PtrSlice{u8, vp, offset + delta, allow_null};
     }
 };
 
@@ -10297,7 +10298,7 @@ struct Regime2BTowerLCH32::Impl {
     // all <= (256/T) blocks in each aligned 256-shard coset execute natively at stride=64 B inside
     // tmp_w (hi64 = tmp_w[0..T*64), leaf64 = tmp_w[T*64..T*128)), followed by ONE in-place pad and
     // ONE deferred GF(2^32) shear per 256-shard coset group!
-    void encode_s64_defer256_range(const uint8_t* const* data_shards,
+    void encode_s64_defer256_range(R2b32PtrSlice data_shards,
                                    size_t data_base_off,
                                    size_t bi_begin,
                                    size_t bi_end,
@@ -10324,10 +10325,18 @@ struct Regime2BTowerLCH32::Impl {
                 const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
                 const uint32_t lo = (static_cast<uint32_t>(b + 1u) * T) & 255u;
                 uint8_t* dst64 = hi_init ? leaf64 : hi64;
-                const uint8_t* const* sp = data_shards + pos;
-                for (uint32_t i = 0u; i < take; ++i) {
-                    std::memcpy(dst64 + static_cast<size_t>(i) * size_t{64u},
-                                sp[i] + data_base_off, size_t{64u});
+                if (data_shards.u8 != nullptr) {
+                    const uint8_t* const* sp = data_shards.u8 + data_shards.offset + pos;
+                    for (uint32_t i = 0u; i < take; ++i) {
+                        std::memcpy(dst64 + static_cast<size_t>(i) * size_t{64u},
+                                    sp[i] + data_base_off, size_t{64u});
+                    }
+                } else {
+                    const void* const* sp = data_shards.vp + data_shards.offset + pos;
+                    for (uint32_t i = 0u; i < take; ++i) {
+                        std::memcpy(dst64 + static_cast<size_t>(i) * size_t{64u},
+                                    static_cast<const uint8_t*>(sp[i]) + data_base_off, size_t{64u});
+                    }
                 }
                 if (take < T) {
                     std::memset(dst64 + static_cast<size_t>(take) * size_t{64u}, 0,
@@ -10378,7 +10387,7 @@ struct Regime2BTowerLCH32::Impl {
     // (e.g. 16,777,152+64 @ 64B 64T) with +0 B workspace growth by reusing the tail of
     // `dirty_blk_list` (or an explicit caller-supplied private scratch buffer for Driver B).
     // Uses a local W-rank SpinBarrier for the ceil(log2(W))-level binary XOR tree reduction.
-    bool encode_high_private_reduce(const uint8_t* const* data_shards,
+    bool encode_high_private_reduce(R2b32PtrSlice data_shards,
                                     size_t data_base_off,
                                     uint8_t* const* parity_shards,
                                     size_t shard_bytes,
@@ -10389,7 +10398,9 @@ struct Regime2BTowerLCH32::Impl {
                                     bool allow_nt,
                                     bool eff_nt) const noexcept {
         if (profile != PhiLCH32Profile::HighRate || has_spillover ||
-            !data_shards || !parity_shards || !pool || pool->num_threads() <= 1u) {
+            data_shards.allow_null ||
+            (data_shards.u8 == nullptr && data_shards.vp == nullptr) ||
+            !parity_shards || !pool || pool->num_threads() <= 1u) {
             return false;
         }
         if ((bulk_k % T) != 0u || bulk_k < 2u * T || ws.num_chunks != 1u ||
@@ -10457,7 +10468,7 @@ struct Regime2BTowerLCH32::Impl {
                     const uint32_t pos = static_cast<uint32_t>(bi * static_cast<size_t>(T));
                     const uint32_t shift = blk * T;
                     if (can_zc_in && stage_tier_in_block(0u, shift, t_dim) == StageTier::GF2p32) {
-                        const R2b32PtrSlice slice{data_shards, nullptr, pos};
+                        const R2b32PtrSlice slice = data_shards.sub(pos);
                         if (!acc_init) {
                             ifft_slab_from_ptrs(acc_w, T, shift, stride, slice, data_base_off,
                                                 0u, 1u, nullptr, StageCtx{});
@@ -10470,7 +10481,7 @@ struct Regime2BTowerLCH32::Impl {
                         uint8_t* target = acc_init ? tmp_w : acc_w;
                         for (uint32_t i = 0u; i < T; ++i) {
                             load_row_slice(target + static_cast<size_t>(i) * stride,
-                                           data_shards[pos + i], data_base_off, shard_bytes);
+                                           data_shards.get(pos + i), data_base_off, shard_bytes);
                         }
                         if (!acc_init) {
                             ifft_slab(acc_w, T, shift, stride, T, 0u, 1u, nullptr, StageCtx{});
@@ -10527,9 +10538,11 @@ struct Regime2BTowerLCH32::Impl {
         size_t c3b_dirty_bytes = 0u;
         size_t c3b_pair_bytes = 0u;
         const size_t c3b_stride = (shard_bytes == 64u) ? size_t{128u} : shard_bytes;
+        const bool has_data_ptrs =
+            !data_shards.allow_null && (data_shards.u8 != nullptr || data_shards.vp != nullptr);
         const bool c3b_eligible =
             profile == PhiLCH32Profile::HighRate && !from_decode &&
-            data_shards.u8 != nullptr && !has_spillover &&
+            has_data_ptrs && !has_spillover &&
             (bulk_k % T) == 0u && bulk_k >= 2u * T &&
             write_parity_mask == nullptr &&
             pool != nullptr && pool->num_threads() > 1u &&
@@ -10556,7 +10569,7 @@ struct Regime2BTowerLCH32::Impl {
         size_t min_worker_ws = 0u;
         if (profile == PhiLCH32Profile::HighRate && !from_decode && !has_spillover &&
             (enc_defer_1024 || enc_defer_512 || enc_defer_256) && M == T &&
-            write_parity_mask == nullptr && data_shards.u8 != nullptr && ds_ops != nullptr &&
+            write_parity_mask == nullptr && has_data_ptrs && ds_ops != nullptr &&
             full_128 >= size_t{128u} &&
             !(c3b_eligible && full_128 == size_t{128u}) &&
             checked_mul_sz(static_cast<size_t>(2u) * static_cast<size_t>(T), size_t{128u}, min_worker_ws) &&
@@ -10623,10 +10636,20 @@ struct Regime2BTowerLCH32::Impl {
                                     const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
                                     const uint32_t blk_shift = b_idx * T;
                                     const uint32_t lo = blk_shift & lo_mask;
+                                    const uint8_t* stk_ptrs[128];
+                                    const uint8_t* const* blk_u8 = nullptr;
+                                    if (data_shards.u8 != nullptr) {
+                                        blk_u8 = data_shards.u8 + data_shards.offset + pos;
+                                    } else {
+                                        for (uint32_t r = 0u; r < take; ++r) {
+                                            stk_ptrs[r] = data_shards.get(pos + r);
+                                        }
+                                        blk_u8 = stk_ptrs;
+                                    }
                                     if (use_pure_gf8_256) {
                                         apply_gf8_block_from_ptrs(
                                             hi_buf, leaf_buf, hi_init, t_dim, lo,
-                                            data_shards.u8 + pos, nullptr, take,
+                                            blk_u8, nullptr, take,
                                             data_base_off + cur_off, slen);
                                         hi_init = true;
                                     } else if (take == T) {
@@ -10634,7 +10657,7 @@ struct Regime2BTowerLCH32::Impl {
                                         const r2b32::LinTw32 tw0 = make_lin_tw32_fast(twiddle_raw(0u, st0_shift));
                                         uint8_t* st0_dst = hi_init ? leaf_buf : hi_buf;
                                         ds_ops->tower32_st0_inv_from_ptrs(
-                                            st0_dst, T, slen, data_shards.u8 + pos,
+                                            st0_dst, T, slen, blk_u8,
                                             data_base_off + cur_off, tw0, tw32_diff_lin[0]);
                                         for (uint32_t st = 1u; st < st_begin; ++st) {
                                             apply_inv_stage_exact(st0_dst, st, T, blk_shift, slen);
@@ -10648,7 +10671,7 @@ struct Regime2BTowerLCH32::Impl {
                                     } else {
                                         for (uint32_t r = 0u; r < take; ++r) {
                                             kt->copy_mem(leaf_buf + static_cast<size_t>(r) * slen,
-                                                         data_shards.u8[pos + r] + data_base_off + cur_off, slen);
+                                                         blk_u8[r] + data_base_off + cur_off, slen);
                                         }
                                         if (st_begin == 0u) {
                                             ifft_rec_st(leaf_buf, t_dim, lo, slen, take);
@@ -10729,7 +10752,7 @@ struct Regime2BTowerLCH32::Impl {
 
         // C-3b: Private transform-buffer HighRate reductions strictly after NW-7a (mutually exclusive).
         if (c3b_eligible &&
-            encode_high_private_reduce(data_shards.u8, data_base_off, parity_shards, shard_bytes,
+            encode_high_private_reduce(data_shards, data_base_off, parity_shards, shard_bytes,
                                        ws, reinterpret_cast<uint8_t*>(ws.dirty_blk_list),
                                        c3b_dirty_bytes, pool, allow_nt, eff_nt)) {
             return;
@@ -10737,12 +10760,12 @@ struct Regime2BTowerLCH32::Impl {
 
         // Single-threaded (or fallback) S=64 B 256-shard pure-GF(2^8) deferred-shear HighRate encoder (+0 B WS!).
         if (profile == PhiLCH32Profile::HighRate && !from_decode && !has_spillover &&
-            M == T && write_parity_mask == nullptr && data_shards.u8 != nullptr &&
+            M == T && write_parity_mask == nullptr && has_data_ptrs &&
             shard_bytes == size_t{64u} && t_dim >= 2u && t_dim <= 7u && pure_gf8_st0_lo256 &&
             ws.num_chunks == 1u && ws.slabs_base != nullptr &&
             ws.slab_bytes >= static_cast<size_t>(T) * size_t{128u}) {
             const size_t total_data_blks = ceil_div_sz(static_cast<size_t>(bulk_k), static_cast<size_t>(T));
-            encode_s64_defer256_range(data_shards.u8, data_base_off, 0u, total_data_blks,
+            encode_s64_defer256_range(data_shards, data_base_off, 0u, total_data_blks,
                                       ws.slabs_base, ws.slabs_base + ws.slab_bytes);
             fft_slab(ws.slabs_base, T, 0u, size_t{128u}, M, 0u, 1u, nullptr, StageCtx{});
             for (uint32_t i = 0u; i < M; ++i) {
@@ -11001,6 +11024,22 @@ struct Regime2BTowerLCH32::Impl {
         const size_t sub_strip = (e_sub > 8u && len > size_t{8192u}) ? size_t{8192u} : len;
         for (size_t so = 0u; so < len; so += sub_strip) {
             const size_t sl = std::min<size_t>(sub_strip, len - so);
+            if (e_sub > 8u && e_sub <= 16u &&
+                impl->kt->bary32_accum_sub16_precomp_dual != nullptr) {
+                const uint8_t* w3_0[3] = {
+                    p->sub16_packed.data() + ((size_t{0u} * 3u + 0u) * n16 + pos) * size_t{8u},
+                    p->sub16_packed.data() + ((size_t{0u} * 3u + 1u) * n16 + pos) * size_t{8u},
+                    p->sub16_packed.data() + ((size_t{0u} * 3u + 2u) * n16 + pos) * size_t{8u},
+                };
+                const uint8_t* w3_1[3] = {
+                    p->sub16_packed.data() + ((size_t{1u} * 3u + 0u) * n16 + pos) * size_t{8u},
+                    p->sub16_packed.data() + ((size_t{1u} * 3u + 1u) * n16 + pos) * size_t{8u},
+                    p->sub16_packed.data() + ((size_t{1u} * 3u + 2u) * n16 + pos) * size_t{8u},
+                };
+                impl->kt->bary32_accum_sub16_precomp_dual(
+                    e_sub - 8u, sub_dsts, srcs, w3_0, w3_1, cnt, so, sl, first_batch, false);
+                continue;
+            }
             for (uint32_t r0 = 0u, rb = 0u; r0 < e_sub; r0 += 8u, ++rb) {
                 const uint32_t nr = std::min<uint32_t>(8u, e_sub - r0);
                 const uint8_t* w3[3] = {
@@ -11101,7 +11140,7 @@ struct Regime2BTowerLCH32::Impl {
             !use_sub16_precomp && is_vander && (e == 2u || impl->kt->loc_ops != nullptr);
         const size_t batch_cap_16 =
             use_sub16_precomp
-                ? size_t{48u}
+                ? ((impl->kt->loc_ops == nullptr && e_hi > 8u) ? size_t{32u} : size_t{48u})
                 : (split_vander_fallback ? std::min<size_t>(fallback_batch_cap, size_t{64u})
                                          : fallback_batch_cap);
         const size_t batch_cap_32 =
@@ -12046,6 +12085,43 @@ CodecStatus Regime2BTowerLCH32::encode(const uint8_t* const* data_shards,
     return CodecStatus::Ok;
 }
 
+CodecStatus Regime2BTowerLCH32::encode_prevalidated(const uint8_t* const* data_u8,
+                                                    const void* const* data_vp,
+                                                    uint8_t* const* par_u8,
+                                                    void* const* par_vp,
+                                                    size_t shard_bytes,
+                                                    CodecWorkspace& workspace,
+                                                    PinnedThreadPool* pool) const {
+    if (impl_->M == 0u || shard_bytes == 0u) {
+        return CodecStatus::Ok;
+    }
+    if ((data_u8 == nullptr && data_vp == nullptr) || (par_u8 == nullptr && par_vp == nullptr)) {
+        return CodecStatus::UnsupportedConfig;
+    }
+    uint8_t* stack_par[256];
+    uint8_t* const* rec_ptrs = par_u8;
+    if (rec_ptrs == nullptr) {
+        if (impl_->M > 256u) {
+            return CodecStatus::UnsupportedConfig;
+        }
+        for (uint32_t i = 0u; i < impl_->M; ++i) {
+            stack_par[i] = static_cast<uint8_t*>(par_vp[i]);
+        }
+        rec_ptrs = stack_par;
+    }
+    if (!workspace.data() || !is_aligned64(workspace.data())) {
+        return CodecStatus::UnalignedBuffer;
+    }
+    Impl::WsLayout ws{};
+    const size_t req = impl_->layout_ws(shard_bytes, workspace.data(), workspace.capacity_bytes(), ws);
+    if (req == kWorkspaceOverflow || req > workspace.capacity_bytes()) {
+        return CodecStatus::WorkspaceTooSmall;
+    }
+    const R2b32PtrSlice slice{data_u8, data_u8 ? nullptr : data_vp, 0u};
+    impl_->encode_dispatch(slice, 0u, rec_ptrs, nullptr, shard_bytes, ws, pool);
+    return CodecStatus::Ok;
+}
+
 CodecStatus Regime2BTowerLCH32::decode(uint8_t* const* shards,
                                        const uint8_t* erased_mask,
                                        size_t shard_bytes,
@@ -12387,8 +12463,8 @@ CodecStatus Regime2BTowerLCH32::encode_slice_zero_null(const void* const* data_s
     if (req == kWorkspaceOverflow || req > workspace.capacity_bytes()) {
         return CodecStatus::WorkspaceTooSmall;
     }
-    impl_->encode_dispatch(R2b32PtrSlice{nullptr, data_shards, 0u}, byte_offset, parity_out,
-                           nullptr, slice_bytes, ws, pool, /*allow_nt=*/false);
+    impl_->encode_dispatch(R2b32PtrSlice{nullptr, data_shards, 0u, /*allow_null=*/true}, byte_offset,
+                           parity_out, nullptr, slice_bytes, ws, pool, /*allow_nt=*/false);
     return CodecStatus::Ok;
 }
 
@@ -12652,7 +12728,7 @@ CodecStatus Regime2BTowerLCH32::encode_private_reduce_with_scratch(
         return CodecStatus::WorkspaceTooSmall;
     }
     const bool eff_nt = impl_->effective_nt_for(shard_bytes, ws, pool);
-    if (!impl_->encode_high_private_reduce(data_shards, 0u, parity_shards, shard_bytes,
+    if (!impl_->encode_high_private_reduce(R2b32PtrSlice{data_shards, nullptr, 0u}, 0u, parity_shards, shard_bytes,
                                            ws, private_scratch, private_scratch_bytes,
                                            pool, /*allow_nt=*/true, eff_nt)) {
         return CodecStatus::UnsupportedConfig;

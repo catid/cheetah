@@ -103,6 +103,14 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool = nullptr) const override;
 
+    CodecStatus encode_prevalidated(const uint8_t* const* data_u8,
+                                    const void* const* data_vp,
+                                    uint8_t* const* par_u8,
+                                    void* const* par_vp,
+                                    size_t shard_bytes,
+                                    CodecWorkspace& workspace,
+                                    PinnedThreadPool* pool = nullptr) const override;
+
     CodecStatus decode(uint8_t* const* shards,
                        const uint8_t* erased_mask,
                        size_t shard_bytes,
@@ -132,6 +140,9 @@ private:
     ScheduleConfig cfg_{};
     bool is_raid5_fastpath_ = false;
     bool is_raid6_fastpath_ = false;
+    bool row0_ones_ = false;
+    bool col0_ones_ = false;
+    bool is_norm_cauchy_ = false;
     std::vector<uint8_t> raid6_q_coefs_;  // Length K: g^j = exp[j]
     std::vector<uint8_t> parity_mat_;     // M x K row-major systematic parity matrix
 };
@@ -165,6 +176,14 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool = nullptr) const override;
 
+    CodecStatus encode_prevalidated(const uint8_t* const* data_u8,
+                                    const void* const* data_vp,
+                                    uint8_t* const* par_u8,
+                                    void* const* par_vp,
+                                    size_t shard_bytes,
+                                    CodecWorkspace& workspace,
+                                    PinnedThreadPool* pool = nullptr) const override;
+
     CodecStatus decode(uint8_t* const* shards,
                        const uint8_t* erased_mask,
                        size_t shard_bytes,
@@ -197,6 +216,9 @@ private:
     uint8_t alpha_ = kDefaultTowerAlpha;
     bool planar_altmap_ = true;
     bool is_raid5_fastpath_ = false;
+    bool row0_ones_ = false;
+    bool col0_ones_ = false;
+    bool is_norm_cauchy_ = false;
     std::vector<uint16_t> parity_mat_;  // M x K row-major systematic parity matrix
 };
 

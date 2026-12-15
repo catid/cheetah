@@ -347,6 +347,8 @@ struct Regime1GF256LCH::Impl {
     // Precomputed MidRateFull systematic encode multipliers (zero FWHT at encode time!).
     std::array<uint8_t, 256> mid_enc_surv_lam{};
     std::array<uint8_t, 256> mid_enc_inv_ld{};
+    // Precomputed HighRate Alg-5 block reveal factors c_T / S_T(subspace_pt[blk * T]).
+    std::array<uint8_t, 256> high_blk_factor{};
 
     inline uint32_t coord_of_shard(uint32_t s) const noexcept {
         if (M == 0u || profile == Regime1Profile::MidRateFull) return s;
@@ -845,6 +847,14 @@ struct Regime1GF256LCH::Impl {
                 mid_enc_inv_ld[r] = kGF256Tables.exp_table[kModulus8 - enc_logs[K + r]];
             }
         }
+        high_blk_factor.fill(0u);
+        if (profile == Regime1Profile::HighRate && block > 0u) {
+            const uint8_t c_t = c[block_dim];
+            const uint32_t nb = n_par / block;
+            for (uint32_t blk = 1u; blk < nb; ++blk) {
+                high_blk_factor[blk] = gf256_div(c_t, eval_s(block_dim, subspace_pt[blk * block]));
+            }
+        }
     }
 
     // ========================================================================
@@ -1115,9 +1125,9 @@ struct Regime1GF256LCH::Impl {
         const uint32_t size = uint32_t{1} << q;
         if (out_lim < size) {
             const uint32_t half = size >> 1;
-            const uint32_t st = q - 1u;
-            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
             if (out_lim <= half) {
+                const uint32_t st = q - 1u;
+                const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
                 for (uint32_t i = 0; i < half; ++i) {
                     gf256_r2_fwd_lo_only_gfni(slab + static_cast<size_t>(i) * stride,
                                               slab + static_cast<size_t>(i + half) * stride,
@@ -1126,6 +1136,25 @@ struct Regime1GF256LCH::Impl {
                 fft_serial_rec(slab, q - 1u, shift, stride, out_lim);
                 return;
             }
+            uint32_t step = 1u;
+            bool use_f4 = false;
+            choose_step(q, step, use_f4);
+            if (q > step && step >= 2u && !use_f4) {
+                exec_top_fft_step(slab, q, shift, stride, step, false);
+                const uint32_t sub_q = q - step;
+                const uint32_t sub_sz = uint32_t{1} << sub_q;
+                const uint32_t branches = uint32_t{1} << step;
+                for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                    const uint32_t b_off = b_idx * sub_sz;
+                    if (b_off >= out_lim) break;
+                    const uint32_t b_lim = std::min(sub_sz, out_lim - b_off);
+                    fft_serial_rec(slab + static_cast<size_t>(b_off) * stride, sub_q,
+                                   shift + b_off, stride, b_lim);
+                }
+                return;
+            }
+            const uint32_t st = q - 1u;
+            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
             for (uint32_t i = 0; i < half; ++i) {
                 gf256_r2_fwd_gfni(slab + static_cast<size_t>(i) * stride,
                                   slab + static_cast<size_t>(i + half) * stride,
@@ -1454,9 +1483,9 @@ struct Regime1GF256LCH::Impl {
         }
         if (in_lim < size) {
             const uint32_t half = size >> 1;
-            const uint32_t st = q - 1u;
-            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
             if (in_lim <= half) {
+                const uint32_t st = q - 1u;
+                const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
                 ifft_serial_from_ptrs_rec(dst, src_ptrs, src_off, q - 1u, shift, stride, in_lim, cold_pf);
                 for (uint32_t i = 0u; i < half; ++i) {
                     gf256_r2_inv_zero_hi_gfni(dst + static_cast<size_t>(i) * stride,
@@ -1465,6 +1494,22 @@ struct Regime1GF256LCH::Impl {
                 }
                 return;
             }
+            if (q > step && step >= 2u && !use_f4) {
+                const uint32_t sub_q = q - step;
+                const uint32_t sub_sz = uint32_t{1} << sub_q;
+                const uint32_t branches = uint32_t{1} << step;
+                for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                    const uint32_t b_off = b_idx * sub_sz;
+                    const uint32_t b_lim = (in_lim > b_off) ? std::min(sub_sz, in_lim - b_off) : 0u;
+                    ifft_serial_from_ptrs_rec(dst + static_cast<size_t>(b_off) * stride,
+                                              src_ptrs + b_off, src_off, sub_q,
+                                              shift + b_off, stride, b_lim, cold_pf);
+                }
+                exec_top_ifft_step(dst, q, shift, stride, step, false);
+                return;
+            }
+            const uint32_t st = q - 1u;
+            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
             ifft_serial_from_ptrs_rec(dst, src_ptrs, src_off, q - 1u, shift, stride, half, cold_pf);
             ifft_serial_from_ptrs_rec(dst + static_cast<size_t>(half) * stride, src_ptrs + half,
                                       src_off, q - 1u, shift + half, stride, in_lim - half, cold_pf);
@@ -1524,9 +1569,9 @@ struct Regime1GF256LCH::Impl {
         }
         if (in_lim < size) {
             const uint32_t half = size >> 1;
-            const uint32_t st = q - 1u;
-            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
             if (in_lim <= half) {
+                const uint32_t st = q - 1u;
+                const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
                 ifft_serial_from_ptrs_rec(tmp, src_ptrs, src_off, q - 1u, shift, stride, in_lim, cold_pf);
                 for (uint32_t i = 0u; i < half; ++i) {
                     gf256_r2_inv_zero_hi_xor_acc_gfni(acc + static_cast<size_t>(i) * stride,
@@ -1536,6 +1581,22 @@ struct Regime1GF256LCH::Impl {
                 }
                 return;
             }
+            if (q > step && step >= 2u && !use_f4) {
+                const uint32_t sub_q = q - step;
+                const uint32_t sub_sz = uint32_t{1} << sub_q;
+                const uint32_t branches = uint32_t{1} << step;
+                for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                    const uint32_t b_off = b_idx * sub_sz;
+                    const uint32_t b_lim = (in_lim > b_off) ? std::min(sub_sz, in_lim - b_off) : 0u;
+                    ifft_serial_from_ptrs_rec(tmp + static_cast<size_t>(b_off) * stride,
+                                              src_ptrs + b_off, src_off, sub_q,
+                                              shift + b_off, stride, b_lim, cold_pf);
+                }
+                exec_top_ifft_step_xor_acc(acc, tmp, q, shift, stride, step);
+                return;
+            }
+            const uint32_t st = q - 1u;
+            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
             ifft_serial_from_ptrs_rec(tmp, src_ptrs, src_off, q - 1u, shift, stride, half, cold_pf);
             ifft_serial_from_ptrs_rec(tmp + static_cast<size_t>(half) * stride, src_ptrs + half,
                                       src_off, q - 1u, shift + half, stride, in_lim - half, cold_pf);
@@ -1594,9 +1655,9 @@ struct Regime1GF256LCH::Impl {
         }
         if (out_lim < size) {
             const uint32_t half = size >> 1;
-            const uint32_t st = q - 1u;
-            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
             if (out_lim <= half) {
+                const uint32_t st = q - 1u;
+                const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
                 for (uint32_t i = 0u; i < half; ++i) {
                     gf256_r2_fwd_lo_only_gfni(slab + static_cast<size_t>(i) * stride,
                                               slab + static_cast<size_t>(i + half) * stride,
@@ -1606,6 +1667,23 @@ struct Regime1GF256LCH::Impl {
                                        nt_store);
                 return;
             }
+            if (q > step && step >= 2u && !use_f4) {
+                exec_top_fft_step(slab, q, shift, stride, step, false);
+                const uint32_t sub_q = q - step;
+                const uint32_t sub_sz = uint32_t{1} << sub_q;
+                const uint32_t branches = uint32_t{1} << step;
+                for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                    const uint32_t b_off = b_idx * sub_sz;
+                    if (b_off >= out_lim) break;
+                    const uint32_t b_lim = std::min(sub_sz, out_lim - b_off);
+                    fft_serial_to_ptrs_rec(dst_ptrs + b_off, dst_off,
+                                           slab + static_cast<size_t>(b_off) * stride, sub_q,
+                                           shift + b_off, stride, b_lim, nt_store);
+                }
+                return;
+            }
+            const uint32_t st = q - 1u;
+            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
             for (uint32_t i = 0u; i < half; ++i) {
                 gf256_r2_fwd_gfni(slab + static_cast<size_t>(i) * stride,
                                   slab + static_cast<size_t>(i + half) * stride,
@@ -2111,9 +2189,9 @@ struct Regime1GF256LCH::Impl {
             const uint32_t q = log2_pow2_u32(size);
             if (out_lim < size) {
                 const uint32_t half = size >> 1;
-                const uint32_t st = q - 1u;
-                const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
                 if (out_lim <= half) {
+                    const uint32_t st = q - 1u;
+                    const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
                     for (uint32_t i = 0u; i < half; ++i) {
                         gf256_r2_fwd_lo_only_oop_gfni(dst + static_cast<size_t>(i) * stride,
                                                       src + static_cast<size_t>(i) * stride,
@@ -2123,6 +2201,25 @@ struct Regime1GF256LCH::Impl {
                     fft_serial_rec(dst, q - 1u, shift, stride, out_lim);
                     return;
                 }
+                uint32_t step = 1u;
+                bool use_f4 = false;
+                choose_step(q, step, use_f4);
+                if (q > step && step >= 2u && !use_f4) {
+                    exec_top_fft_step_oop(dst, src, q, shift, stride, step);
+                    const uint32_t sub_q = q - step;
+                    const uint32_t sub_sz = uint32_t{1} << sub_q;
+                    const uint32_t branches = uint32_t{1} << step;
+                    for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
+                        const uint32_t b_off = b_idx * sub_sz;
+                        if (b_off >= out_lim) break;
+                        const uint32_t b_lim = std::min(sub_sz, out_lim - b_off);
+                        fft_serial_rec(dst + static_cast<size_t>(b_off) * stride, sub_q,
+                                       shift + b_off, stride, b_lim);
+                    }
+                    return;
+                }
+                const uint32_t st = q - 1u;
+                const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
                 for (uint32_t i = 0u; i < half; ++i) {
                     gf256_r2_fwd_oop_gfni(dst + static_cast<size_t>(i) * stride,
                                           dst + static_cast<size_t>(i + half) * stride,
@@ -3102,14 +3199,34 @@ struct Regime1GF256LCH::Impl {
         }
 
         if (eff_strat == ParallelStrategy::ShardChunkParallel) {
+            uint32_t max_ccd_team = 1u;
+            for (uint32_t tid = 0u; tid < nt; ++tid) {
+                max_ccd_team =
+                    std::max<uint32_t>(max_ccd_team, pool->thread_context(tid).ccd_team_size);
+            }
+            const uint32_t slot0_team = pool->thread_context(0u).ccd_team_size;
+            const size_t stripe_bytes_est = static_cast<size_t>(N) * shard_bytes;
+            // On L3-warm Regime1 stripes (<= 2 MiB), stay strictly inside slot 0's local CCD
+            // whenever the pool spans multiple CCDs (whether a 1-CCD-sized pool that spilled
+            // 1 core under taskset -c 1-63 OR a 63-thread multi-CCD pool) so wakeups and
+            // L3 coherence never cross the Infinity Fabric!
+            const uint32_t eff_nt =
+                (pool_ccds > 1u && !is_cold && stripe_bytes_est <= (size_t{2u} * 1024u * 1024u) &&
+                 slot0_team >= 2u)
+                    ? slot0_team
+                    : nt;
             const size_t ws_active_cap =
-                (stack_tile >= 64u) ? static_cast<size_t>(nt) : std::min<size_t>(static_cast<size_t>(nt), max_slabs_64);
+                (stack_tile >= 64u) ? static_cast<size_t>(eff_nt)
+                                    : std::min<size_t>(static_cast<size_t>(eff_nt), max_slabs_64);
             const size_t raw_active_64 = std::min<size_t>(ws_active_cap, num_tiles_64);
+            // For shard_bytes < 4096 (e.g. S=1408 MTU packets: 22 x 64B vs 11 x 128B), use 64B
+            // partition units so 7-8 CCD-local workers balance to max 192B instead of 6 workers
+            // at 256B, while leaving S >= 4096 100% untouched.
             const bool use_unit128 =
-                ((shard_bytes & size_t{127u}) == 0u) && (shard_bytes >= size_t{256u}) &&
+                (shard_bytes >= size_t{4096u}) && ((shard_bytes & size_t{127u}) == 0u) &&
                 (stack_tile >= 128u ||
                  (max_slabs_64 >> 1u) >=
-                     std::min<size_t>(static_cast<size_t>(nt), shard_bytes >> 7u));
+                     std::min<size_t>(static_cast<size_t>(eff_nt), shard_bytes >> 7u));
             const size_t unit = use_unit128 ? size_t{128u} : size_t{64u};
             const size_t num_units = ceil_div_sz(shard_bytes, unit);
             const size_t raw_active = std::min<size_t>(raw_active_64, num_units);
@@ -3118,11 +3235,6 @@ struct Regime1GF256LCH::Impl {
                 static_cast<uint32_t>(ceil_div_sz(num_units, max_units_per_t));
             const size_t max_my_bytes = std::min(shard_bytes, max_units_per_t * unit);
 
-            uint32_t max_ccd_team = 1u;
-            for (uint32_t tid = 0u; tid < nt; ++tid) {
-                max_ccd_team =
-                    std::max<uint32_t>(max_ccd_team, pool->thread_context(tid).ccd_team_size);
-            }
             size_t desired = effective_tile_bytes_for(
                 shard_bytes, eff_strat, bal_nt, pool_ccds, max_ccd_team, 0u,
                 /*allow_ceil_per_t=*/true);
@@ -5127,16 +5239,55 @@ struct Regime1GF256LCH::Impl {
                                PinnedThreadPool* pool) const {
         const uint32_t T = block;
         const uint32_t num_blocks = n_par / T;
+        const uint32_t mapped_k = has_spillover ? bulk_k : K;
         const uint8_t* bulk_in_ptrs[256] = {};
+        bool any_bulk_surv = false;
         if (!has_gl8_conj) {
             for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                 const auto& bm = blocks[blk];
+                if (bm.surv_in_lim > 0u) any_bulk_surv = true;
                 for (uint32_t i = 0u; i < bm.surv_in_lim; ++i) {
                     const uint32_t coord = bm.off + i;
                     if (erased_parent[coord] == 0u) {
                         bulk_in_ptrs[coord] = shards[coord - T];
                     }
                 }
+            }
+        }
+
+        const bool can_r8_leaf_fuse =
+            !has_gl8_conj && (q == T) && (T >= 8u) &&
+            (stage_radices[2] == StageRadix::Radix8);
+        const bool can_fuse_s23 =
+            can_r8_leaf_fuse && !has_spillover && !can_crop_bulk &&
+            (blk0_inside_cnt == 0u) && (blk0_outside_cnt == 0u) &&
+            (v == 0u) && any_bulk_surv;
+
+        const uint8_t* blk0_par_ptrs[256] = {};
+        if (can_fuse_s23) {
+            for (uint32_t j = 0u; j < T; ++j) {
+                if (erased_parent[j] == 0u && j < M) {
+                    blk0_par_ptrs[j] = shards[K + j];
+                }
+            }
+        }
+
+        uint8_t* step4_dsts[256] = {};
+        uint8_t step4_scales[256] = {};
+        uint32_t step4_leaf_mask[32] = {};
+        if (can_r8_leaf_fuse && last_erased_blk > 0u) {
+            for (uint32_t blk = 1u; blk <= last_erased_blk; ++blk) {
+                const auto& bm = blocks[blk];
+                if (bm.erased_out_lim == 0u) continue;
+                const ErasedItem* items = erased_items + bm.item_begin;
+                uint32_t lmask = 0u;
+                for (uint32_t idx = 0u; idx < bm.item_count; ++idx) {
+                    const uint32_t local = items[idx].index;
+                    step4_dsts[bm.off + local] = shards[items[idx].slot];
+                    step4_scales[bm.off + local] = items[idx].scale;
+                    lmask |= (uint32_t{1u} << (local >> 3));
+                }
+                step4_leaf_mask[blk] = lmask;
             }
         }
 
@@ -5148,8 +5299,57 @@ struct Regime1GF256LCH::Impl {
                 uint8_t* h_later = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(T) * len;
 
-                // Step 1: Accumulate bulk blocks (cropped I(T, q) with shift (blk*T)^v when ALGO-02!).
+                // Fused Step 1 + Step 2 + Step 3 fastpath (0 extra WS, zero R8 slab spill!):
+                //   - For T == 16 Cantor (stage_tw[3][0] == 0, ts == 1): dual-acc R8 Step 1 skips
+                //     tmp AND Stage-3 IFFT/FFT completely, then fuses FFT_8 + XOR*Lambda + IFFT_8!
+                //   - For general T >= 8 (e.g. 192+64): fuses leaf FFT_8 + XOR*Lambda + IFFT_8!
                 bool acc_init = false;
+                if (can_fuse_s23) {
+                    acc_init = true;
+                    if (T == 16u && stage_tw[3][0] == 0u && ts == 1u) {
+                        accum_t16_dual_acc_slab(h_later, h_later + size_t{8u} * len, len,
+                                                bulk_in_ptrs + 16u, mapped_k, off, len, 16u, false);
+                    } else {
+                        bool s1_init = false;
+                        for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                            const auto& bm = blocks[blk];
+                            if (bm.surv_in_lim == 0u) continue;
+                            if (!s1_init) {
+                                ifft_slab_from_ptrs(h_later, bulk_in_ptrs + bm.off, off, T, bm.off,
+                                                    len, bm.surv_in_lim, lt, ts, bar);
+                                s1_init = true;
+                            } else {
+                                ifft_slab_from_ptrs_xor_acc(h_later, tmp, bulk_in_ptrs + bm.off,
+                                                            off, T, bm.off, len, bm.surv_in_lim,
+                                                            lt, ts, bar);
+                            }
+                        }
+                        if (T > 8u) {
+                            fft_top_stages(h_later, T, 0u, 3u, len, lt, ts, bar);
+                        }
+                    }
+                    const uint32_t ng = T >> 3;
+                    for (uint32_t g = lt; g < ng; g += ts) {
+                        const uint32_t g_off = g << 3;
+                        const uint8_t tw7[7] = {
+                            stage_tw[2][g_off >> 3],
+                            stage_tw[1][g_off >> 2],
+                            stage_tw[1][(g_off + 4u) >> 2],
+                            stage_tw[0][g_off >> 1],
+                            stage_tw[0][(g_off + 2u) >> 1],
+                            stage_tw[0][(g_off + 4u) >> 1],
+                            stage_tw[0][(g_off + 6u) >> 1],
+                        };
+                        gf256_r8_fwd_xor_scale_inv_gfni(
+                            h_later + static_cast<size_t>(g_off) * len, len,
+                            blk0_par_ptrs + g_off, off, blk0_lam + g_off, tw7, len);
+                    }
+                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (T > 8u) {
+                        ifft_upper_stages(h_later, T, 0u, 3u, len, lt, ts, bar);
+                    }
+                } else {
+                // Step 1: Accumulate bulk blocks (cropped I(T, q) with shift (blk*T)^v when ALGO-02!).
                 for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                     const auto& bm = blocks[blk];
                     if (bm.surv_in_lim == 0u) continue;
@@ -5319,6 +5519,7 @@ struct Regime1GF256LCH::Impl {
                     }
                     if (ts > 1u) barrier_sync_r1(bar);
                 }
+                }  // end !can_fuse_s23
 
                 // Step 4a: Evaluate Z_0 (deg < q) ONLY on dirty bulk subcosets (Carbon #1887 Bonus!).
                 const bool have_b0_eval = (blk0_inside_cnt > 0u || blk0_outside_cnt > 0u);
@@ -5336,6 +5537,102 @@ struct Regime1GF256LCH::Impl {
                     }
                     if (q == T) {
                         const bool can_clobber = !have_b0_eval && (blk == last_erased_blk);
+                        const bool prefer_r8_scale_egress =
+                            can_r8_leaf_fuse &&
+                            ((T <= 16u && bm.item_count >= 2u) ||
+                             (T >= 32u && !use_sparse_block_fft(bm.item_count, T, ts, bar)));
+                        if (prefer_r8_scale_egress) {
+                            uint8_t* const* dptrs = step4_dsts + bm.off;
+                            const uint8_t* dscales = step4_scales + bm.off;
+                            const uint32_t lmask = step4_leaf_mask[blk];
+                            if (T == 8u) {
+                                if (lt == 0u) {
+                                    const uint8_t tw7[7] = {
+                                        stage_tw[2][bm.off >> 3],
+                                        stage_tw[1][bm.off >> 2],
+                                        stage_tw[1][(bm.off + 4u) >> 2],
+                                        stage_tw[0][bm.off >> 1],
+                                        stage_tw[0][(bm.off + 2u) >> 1],
+                                        stage_tw[0][(bm.off + 4u) >> 1],
+                                        stage_tw[0][(bm.off + 6u) >> 1],
+                                    };
+                                    gf256_r8_fwd_scale_to_ptrs_gfni(
+                                        dptrs, off, dscales, h_later, len, tw7, len, eff_nt);
+                                }
+                                if (ts > 1u) barrier_sync_r1(bar);
+                                continue;
+                            }
+                            if (T == 16u && (ts <= 1u || !bar) && (lmask == 1u || lmask == 2u)) {
+                                const uint8_t tw0 = stage_tw[3][bm.off >> 4];
+                                const uint8_t tw_use = (lmask == 1u) ? tw0 : static_cast<uint8_t>(tw0 ^ 1u);
+                                for (uint32_t i = 0u; i < 8u; ++i) {
+                                    gf256_r2_fwd_lo_only_oop_gfni(
+                                        tmp + static_cast<size_t>(i) * len,
+                                        h_later + static_cast<size_t>(i) * len,
+                                        h_later + static_cast<size_t>(i + 8u) * len,
+                                        tw_use, len);
+                                }
+                                const uint32_t g_off = (lmask == 1u) ? 0u : 8u;
+                                const uint32_t g_shift = bm.off + g_off;
+                                const uint8_t tw7[7] = {
+                                    stage_tw[2][g_shift >> 3],
+                                    stage_tw[1][g_shift >> 2],
+                                    stage_tw[1][(g_shift + 4u) >> 2],
+                                    stage_tw[0][g_shift >> 1],
+                                    stage_tw[0][(g_shift + 2u) >> 1],
+                                    stage_tw[0][(g_shift + 4u) >> 1],
+                                    stage_tw[0][(g_shift + 6u) >> 1],
+                                };
+                                gf256_r8_fwd_scale_to_ptrs_gfni(
+                                    dptrs + g_off, off, dscales + g_off, tmp, len, tw7, len, eff_nt);
+                                continue;
+                            }
+                            uint8_t* eval_buf = can_clobber ? h_later : tmp;
+                            if (can_clobber) {
+                                fft_top_stages(h_later, T, bm.off, 3u, len, lt, ts, bar);
+                            } else if (ts <= 1u || !bar) {
+                                if (block_dim == 4u) {
+                                    exec_top_fft_step_oop(tmp, h_later, 4u, bm.off, len, 1u);
+                                } else if (block_dim == 5u) {
+                                    exec_top_fft_step_oop(tmp, h_later, 5u, bm.off, len, 2u);
+                                } else if (block_dim == 6u) {
+                                    exec_top_fft_step_oop(tmp, h_later, 6u, bm.off, len, 3u);
+                                } else {
+                                    exec_top_fft_step_oop(tmp, h_later, 7u, bm.off, len, 1u);
+                                    fft_top_stages(tmp, 64u, bm.off, 3u, len, 0u, 1u, nullptr);
+                                    fft_top_stages(tmp + size_t{64u} * len, 64u, bm.off + 64u, 3u,
+                                                   len, 0u, 1u, nullptr);
+                                }
+                            } else {
+                                for (uint32_t i = lt; i < T; i += ts) {
+                                    copy_mem_avx2(tmp + static_cast<size_t>(i) * len,
+                                                  h_later + static_cast<size_t>(i) * len, len);
+                                }
+                                barrier_sync_r1(bar);
+                                fft_top_stages(tmp, T, bm.off, 3u, len, lt, ts, bar);
+                            }
+                            const uint32_t ng = T >> 3;
+                            for (uint32_t g = lt; g < ng; g += ts) {
+                                if (((lmask >> g) & 1u) == 0u) continue;
+                                const uint32_t g_off = g << 3;
+                                const uint32_t g_shift = bm.off + g_off;
+                                const uint8_t tw7[7] = {
+                                    stage_tw[2][g_shift >> 3],
+                                    stage_tw[1][g_shift >> 2],
+                                    stage_tw[1][(g_shift + 4u) >> 2],
+                                    stage_tw[0][g_shift >> 1],
+                                    stage_tw[0][(g_shift + 2u) >> 1],
+                                    stage_tw[0][(g_shift + 4u) >> 1],
+                                    stage_tw[0][(g_shift + 6u) >> 1],
+                                };
+                                gf256_r8_fwd_scale_to_ptrs_gfni(
+                                    dptrs + g_off, off, dscales + g_off,
+                                    eval_buf + static_cast<size_t>(g_off) * len, len, tw7, len,
+                                    eff_nt);
+                            }
+                            if (ts > 1u) barrier_sync_r1(bar);
+                            continue;
+                        }
                         if (use_sparse_block_fft(bm.item_count, T, ts, bar)) {
                             auto bulk_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
                                 scale_and_store_shard_slice(shards[items[tb].slot], row_ptr, off,
@@ -5665,8 +5962,7 @@ struct Regime1GF256LCH::Impl {
             }
         }
 
-        // Exact block factor: c_T / S_T(subspace_pt[bm.off]) (exact for gamma != 0!).
-        const uint8_t c_t = c[block_dim];
+        // Precomputed exact block factor: c_T / S_T(subspace_pt[bm.off]) (exact for gamma != 0!).
         uint32_t total_erased_items = 0u;
         uint32_t last_erased_blk = 0u;
         blocks[0] = HighBlockMeta{0u, 0u, 0u, 0u, 0u};
@@ -5682,8 +5978,7 @@ struct Regime1GF256LCH::Impl {
             }
             if (bm.erased_out_lim > 0u) {
                 last_erased_blk = blk;
-                const uint8_t s_t_shift = eval_s(block_dim, subspace_pt[bm.off]);
-                const uint8_t blk_factor = gf256_div(c_t, s_t_shift);
+                const uint8_t blk_factor = high_blk_factor[blk];
                 for (uint32_t i = 0u; i < take; ++i) {
                     const uint32_t coord = bm.off + i;
                     const uint32_t data_j = coord - T;

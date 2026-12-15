@@ -84,6 +84,7 @@ enum class PinningPolicy : uint8_t {
     PhysicalSpreadAcrossCcds,  // Round-robin physical cores across CCDs, then SMT siblings
     SmtPackedByCcd,            // Fill both SMT threads per core in CCD 0, then CCD 1, ...
     SmtSpreadAcrossCcds,       // Round-robin across CCDs using both SMT threads per core
+    PhysicalCallerCcdFirst,    // Opt-in: prefer caller's own CCD first, then fullest remaining CCDs
 };
 
 struct HardwareTopology {
@@ -97,6 +98,9 @@ struct HardwareTopology {
     std::vector<CcdDomain> ccds;
 
     std::vector<int> select_cpus(int num_threads, PinningPolicy policy) const;
+    std::vector<int> select_cpus_for_caller(int num_threads,
+                                            PinningPolicy policy,
+                                            int caller_cpu) const;
     int cpu_to_ccd(int cpu_id) const noexcept;
 };
 

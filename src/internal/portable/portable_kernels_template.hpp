@@ -702,8 +702,11 @@ CHEETAH_NOINLINE void pk_avx512_accum_plane512(
 #endif
     };
     for (uint32_t j = 0u; j < jb; ++j) {
-        const __m512i s0 = ev_p[j][0];
-        const __m512i s1 = ev_p[j][1];
+        __m512i s0 = ev_p[j][0];
+        __m512i s1 = ev_p[j][1];
+#if defined(__GNUC__) && !defined(__clang__)
+        __asm__("" : "+v"(s0), "+v"(s1));
+#endif
         __m512i l0 = _mm512_and_si512(s0, mask0f);
         __m512i h0 = _mm512_and_si512(_mm512_srli_epi16(s0, 4), mask0f);
         __m512i l1 = _mm512_and_si512(s1, mask0f);
@@ -838,16 +841,17 @@ CHEETAH_NOINLINE void pk_sub16_avx512_precomp_exec(
     const uint8_t* const* __restrict srcs,
     const uint8_t* const w3_planes[3],
     uint32_t count, size_t off, size_t len, bool first_batch) noexcept {
+    constexpr uint32_t kSub16JB = kPkToom7JB;
     size_t pos = 0u;
     const size_t full256 = len & ~size_t(255u);
     if (full256 > 0u) {
-        alignas(64) __m512i ev[3][kPkToom7JB][2];
+        alignas(64) __m512i ev[3][kSub16JB][2];
         alignas(64) __m512i acc[3][8][2];
         for (; full256 - pos >= 256u; pos += 256u) {
             const size_t p_off = off + pos;
             for (uint32_t j0 = 0u; j0 < count; ) {
                 const uint32_t rem_j = count - j0;
-                const uint32_t jb = (rem_j < kPkToom7JB) ? rem_j : kPkToom7JB;
+                const uint32_t jb = (rem_j < kSub16JB) ? rem_j : kSub16JB;
                 for (uint32_t j = 0u; j < jb; ++j) {
                     const uint8_t* sp = srcs[j0 + j] + p_off;
                     const __m512i v0 = _mm512_loadu_si512(sp);
@@ -967,6 +971,84 @@ CHEETAH_NOINLINE void pk_sub16_avx512_precomp_exec(
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp), o0);
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32u), o1);
         }
+    }
+}
+
+template <uint32_t NR1>
+CHEETAH_NOINLINE void pk_sub16_avx512_precomp_exec_dual(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w3_blk0[3],
+    const uint8_t* const w3_blk1[3],
+    uint32_t count, size_t off, size_t len, bool first_batch) noexcept {
+    // 32-shard single-pass chunk matches batch_cap_16=32 (12 KiB ev + 3 KiB shared acc = 15 KiB):
+    // keeps kNibblePairTbl (8 KiB) + ev (12 KiB) + srcs (8 KiB) 100% L1D-resident with 0 acc reloads!
+    constexpr uint32_t kSub16JB = kPkToom7JB;
+    size_t pos = 0u;
+    const size_t full256 = len & ~size_t(255u);
+    if (full256 > 0u) {
+        alignas(64) __m512i ev[3][kSub16JB][2];
+        alignas(64) __m512i acc[3][8][2];
+        auto recon_block = [&](uint8_t* const* blk_dsts, uint32_t nr, size_t p_off,
+                               bool overwrite) noexcept {
+            for (uint32_t r = 0u; r < nr; ++r) {
+                uint8_t* dp = blk_dsts[r] + p_off;
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    uint8_t* dph = dp + static_cast<size_t>(h) * 128u;
+                    const __m512i p0 = acc[0][r][h];
+                    const __m512i lo = _mm512_xor_si512(p0, acc[1][r][h]);
+                    const __m512i hi = _mm512_xor_si512(acc[2][r][h], p0);
+                    __m512i o0 = _mm512_shuffle_i64x2(lo, hi, 0x44);
+                    __m512i o1 = _mm512_shuffle_i64x2(lo, hi, 0xEE);
+                    if (!overwrite) {
+                        o0 = _mm512_xor_si512(o0, _mm512_loadu_si512(dph));
+                        o1 = _mm512_xor_si512(o1, _mm512_loadu_si512(dph + 64u));
+                    }
+                    _mm512_storeu_si512(dph, o0);
+                    _mm512_storeu_si512(dph + 64u, o1);
+                }
+            }
+        };
+        for (; full256 - pos >= 256u; pos += 256u) {
+            const size_t p_off = off + pos;
+            for (uint32_t j0 = 0u; j0 < count; ) {
+                const uint32_t rem_j = count - j0;
+                const uint32_t jb = (rem_j < kSub16JB) ? rem_j : kSub16JB;
+                for (uint32_t j = 0u; j < jb; ++j) {
+                    const uint8_t* sp = srcs[j0 + j] + p_off;
+                    const __m512i v0 = _mm512_loadu_si512(sp);
+                    const __m512i v1 = _mm512_loadu_si512(sp + 64u);
+                    const __m512i v2 = _mm512_loadu_si512(sp + 128u);
+                    const __m512i v3 = _mm512_loadu_si512(sp + 192u);
+                    const __m512i e00 = _mm512_shuffle_i64x2(v0, v1, 0x44);
+                    const __m512i e10 = _mm512_shuffle_i64x2(v0, v1, 0xEE);
+                    const __m512i e01 = _mm512_shuffle_i64x2(v2, v3, 0x44);
+                    const __m512i e11 = _mm512_shuffle_i64x2(v2, v3, 0xEE);
+                    ev[0][j][0] = e00;
+                    ev[0][j][1] = e01;
+                    ev[1][j][0] = e10;
+                    ev[1][j][1] = e11;
+                    ev[2][j][0] = _mm512_xor_si512(e00, e10);
+                    ev[2][j][1] = _mm512_xor_si512(e01, e11);
+                }
+                const bool overwrite = first_batch && (j0 == 0u);
+                for (uint32_t p = 0u; p < 3u; ++p) {
+                    const uint8_t* wp0 = w3_blk0[p] + static_cast<size_t>(j0) * 8u;
+                    pk_avx512_accum_plane512<8u>(acc[p], ev[p], wp0, jb, true);
+                }
+                recon_block(dsts, 8u, p_off, overwrite);
+                for (uint32_t p = 0u; p < 3u; ++p) {
+                    const uint8_t* wp1 = w3_blk1[p] + static_cast<size_t>(j0) * 8u;
+                    pk_avx512_accum_plane512<NR1>(acc[p], ev[p], wp1, jb, true);
+                }
+                recon_block(dsts + 8u, NR1, p_off, overwrite);
+                j0 += jb;
+            }
+        }
+    }
+    if (pos < len) {
+        pk_sub16_avx512_precomp_exec<8u>(dsts, srcs, w3_blk0, count, off + pos, len - pos, first_batch);
+        pk_sub16_avx512_precomp_exec<NR1>(dsts + 8u, srcs, w3_blk1, count, off + pos, len - pos, first_batch);
     }
 }
 #endif  // CHEETAH_PK_IMPL_AVX512
@@ -2632,6 +2714,34 @@ struct PortableKernelImpl {
         }
 #endif
     }
+
+#if defined(CHEETAH_PK_IMPL_AVX512)
+    static void r2b32_bary_accum_sub16_precomp_dual(uint32_t nr1,
+                                                    uint8_t* const* __restrict dsts,
+                                                    const uint8_t* const* __restrict srcs,
+                                                    const uint8_t* const w3_blk0[3],
+                                                    const uint8_t* const w3_blk1[3],
+                                                    uint32_t count, size_t off, size_t len,
+                                                    bool first_batch, bool /*nt_store*/) noexcept {
+        if (nr1 == 0u || nr1 > 8u || len == 0u) return;
+        if (count == 0u) {
+            if (first_batch) {
+                for (uint32_t d = 0u; d < 8u + nr1; ++d) std::memset(dsts[d] + off, 0, len);
+            }
+            return;
+        }
+        switch (nr1) {
+            case 8u: pk_sub16_avx512_precomp_exec_dual<8u>(dsts, srcs, w3_blk0, w3_blk1, count, off, len, first_batch); break;
+            case 7u: pk_sub16_avx512_precomp_exec_dual<7u>(dsts, srcs, w3_blk0, w3_blk1, count, off, len, first_batch); break;
+            case 6u: pk_sub16_avx512_precomp_exec_dual<6u>(dsts, srcs, w3_blk0, w3_blk1, count, off, len, first_batch); break;
+            case 5u: pk_sub16_avx512_precomp_exec_dual<5u>(dsts, srcs, w3_blk0, w3_blk1, count, off, len, first_batch); break;
+            case 4u: pk_sub16_avx512_precomp_exec_dual<4u>(dsts, srcs, w3_blk0, w3_blk1, count, off, len, first_batch); break;
+            case 3u: pk_sub16_avx512_precomp_exec_dual<3u>(dsts, srcs, w3_blk0, w3_blk1, count, off, len, first_batch); break;
+            case 2u: pk_sub16_avx512_precomp_exec_dual<2u>(dsts, srcs, w3_blk0, w3_blk1, count, off, len, first_batch); break;
+            default: pk_sub16_avx512_precomp_exec_dual<1u>(dsts, srcs, w3_blk0, w3_blk1, count, off, len, first_batch); break;
+        }
+    }
+#endif
 #endif
 
     static Tower32Twiddle pk_promote_tw16_to_tw32(const TowerTwiddle& tw16) noexcept {
@@ -3083,6 +3193,11 @@ struct PortableKernelImpl {
 #endif
         &gf8_r4_inv_from_ptrs_impl,
         &gf8_r4_fwd_to_ptrs_impl,
+#if defined(CHEETAH_PK_IMPL_AVX512)
+        &r2b32_bary_accum_sub16_precomp_dual,
+#else
+        nullptr,
+#endif
     };
 
     static constexpr PortableKernelTable kTable = {

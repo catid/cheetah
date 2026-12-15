@@ -174,6 +174,21 @@ void gf256_r8_fwd_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs,
                                const uint8_t* __restrict tw7,
                                size_t bytes,
                                bool nt_store) noexcept;
+void gf256_r8_fwd_xor_scale_inv_gfni(uint8_t* __restrict base,
+                                     size_t row_step,
+                                     const uint8_t* const* __restrict parity_ptrs,
+                                     size_t src_off,
+                                     const uint8_t* __restrict lam8,
+                                     const uint8_t* __restrict tw7,
+                                     size_t bytes) noexcept;
+void gf256_r8_fwd_scale_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs,
+                                     size_t dst_off,
+                                     const uint8_t* __restrict scales,
+                                     const uint8_t* __restrict src_base,
+                                     size_t src_row_step,
+                                     const uint8_t* __restrict tw7,
+                                     size_t bytes,
+                                     bool nt_store) noexcept;
 
 void formal_deriv_cantor_range_avx2(uint8_t* slab, uint32_t n, size_t stride, size_t col_begin, size_t col_end) noexcept;
 void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;
@@ -243,6 +258,8 @@ void gf256_r8_inv_from_ptrs_xor_acc_gfni(uint8_t* __restrict acc_base, size_t ac
 void gf256_r8_inv_from_ptrs_dual_acc_gfni(uint8_t* __restrict dst_lo, uint8_t* __restrict dst_hi, size_t dst_row_step, const uint8_t* const* __restrict src_ptrs, size_t src_off, const uint8_t* __restrict tw7, uint8_t w_lo, size_t bytes, bool init_dst, bool cold_pf = false) noexcept;
 void gf256_r8_fwd_oop_gfni(uint8_t* __restrict dst_base, const uint8_t* __restrict src_base, size_t row_step, const uint8_t* __restrict tw7, size_t bytes) noexcept;
 void gf256_r8_fwd_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs, size_t dst_off, const uint8_t* __restrict src_base, size_t src_row_step, const uint8_t* __restrict tw7, size_t bytes, bool nt_store) noexcept;
+void gf256_r8_fwd_xor_scale_inv_gfni(uint8_t* __restrict base, size_t row_step, const uint8_t* const* __restrict parity_ptrs, size_t src_off, const uint8_t* __restrict lam8, const uint8_t* __restrict tw7, size_t bytes) noexcept;
+void gf256_r8_fwd_scale_to_ptrs_gfni(uint8_t* const* __restrict dst_ptrs, size_t dst_off, const uint8_t* __restrict scales, const uint8_t* __restrict src_base, size_t src_row_step, const uint8_t* __restrict tw7, size_t bytes, bool nt_store) noexcept;
 
 void formal_deriv_cantor_range_avx2(uint8_t* slab, uint32_t n, size_t stride, size_t col_begin, size_t col_end) noexcept;
 void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;

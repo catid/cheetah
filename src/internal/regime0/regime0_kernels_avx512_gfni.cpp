@@ -268,6 +268,8 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
         uint32_t j = j_start;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
 #endif
         for (; j + 2u <= num_src; j += 2u, cm += 2 * Rows) {
             const uint8_t* sa = srcs[j] + cur;
@@ -348,6 +350,17 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
                         acc[r][v]);
                 }
             }
+        }
+    }
+
+    // Dedicated single-pass 128B (2-ZMM) remainder for Vecs == 4 (e.g. S=1408 = 5*256 + 128):
+    // tail-calls tile_wide<Rows, 2> with the full remaining length (which in turn tail-calls
+    // tile_64B if >= 64B remain), keeping BOTH functions at literal 0 ZMM spills!
+    if constexpr (Vecs == 4) {
+        if (pos + 128u <= len) {
+            gf256_matmul_tile_wide<Rows, 2, Row0Ones, NtStore, PrefetchSrc>(
+                dsts, srcs, col_mat, num_src, offset + pos, len - pos, first_batch, col0_is_ones);
+            return;
         }
     }
 
@@ -1263,10 +1276,40 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_small_512(uint8_t* const* dsts,
             const size_t vec_len = c_len & ~size_t(31u);
             for (uint32_t jb = 0; jb < num_src; ) {
                 const uint32_t jcnt = min_u32(kAliasedJb, num_src - jb);
-                for (uint32_t j = 0; j < jcnt; ++j) {
-                    for (uint32_t r = 0; r < rcnt; ++r) {
-                        col_buf[j * rcnt + r] =
-                            row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+                if (rcnt == 4u) {
+                    const uint8_t* r0p = row_major_mat + static_cast<size_t>(r0) * num_src + jb;
+                    const uint8_t* r1p = r0p + num_src;
+                    const uint8_t* r2p = r1p + num_src;
+                    const uint8_t* r3p = r2p + num_src;
+                    uint32_t j = 0u;
+                    for (; j + 4u <= jcnt; j += 4u) {
+                        uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+                        std::memcpy(&w0, r0p + j, 4u);
+                        std::memcpy(&w1, r1p + j, 4u);
+                        std::memcpy(&w2, r2p + j, 4u);
+                        std::memcpy(&w3, r3p + j, 4u);
+                        const __m128i t01 =
+                            _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(w0)),
+                                              _mm_cvtsi32_si128(static_cast<int>(w1)));
+                        const __m128i t23 =
+                            _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(w2)),
+                                              _mm_cvtsi32_si128(static_cast<int>(w3)));
+                        _mm_storeu_si128(
+                            reinterpret_cast<__m128i*>(col_buf + static_cast<size_t>(j) * 4u),
+                            _mm_unpacklo_epi16(t01, t23));
+                    }
+                    for (; j < jcnt; ++j) {
+                        col_buf[j * 4u + 0u] = r0p[j];
+                        col_buf[j * 4u + 1u] = r1p[j];
+                        col_buf[j * 4u + 2u] = r2p[j];
+                        col_buf[j * 4u + 3u] = r3p[j];
+                    }
+                } else {
+                    for (uint32_t j = 0; j < jcnt; ++j) {
+                        for (uint32_t r = 0; r < rcnt; ++r) {
+                            col_buf[j * rcnt + r] =
+                                row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+                        }
                     }
                 }
                 const bool first = (jb == 0u);
@@ -1493,10 +1536,40 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
             const size_t vec_len = c_len & ~size_t(31u);
             for (uint32_t jb = 0; jb < num_src; jb += kSourceBatch) {
                 const uint32_t jcnt = min_u32(kSourceBatch, num_src - jb);
-                for (uint32_t j = 0; j < jcnt; ++j) {
-                    for (uint32_t r = 0; r < rcnt; ++r) {
-                        col_buf[j * rcnt + r] =
-                            row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+                if (rcnt == 4u) {
+                    const uint8_t* r0p = row_major_mat + static_cast<size_t>(r0) * num_src + jb;
+                    const uint8_t* r1p = r0p + num_src;
+                    const uint8_t* r2p = r1p + num_src;
+                    const uint8_t* r3p = r2p + num_src;
+                    uint32_t j = 0u;
+                    for (; j + 4u <= jcnt; j += 4u) {
+                        uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+                        std::memcpy(&w0, r0p + j, 4u);
+                        std::memcpy(&w1, r1p + j, 4u);
+                        std::memcpy(&w2, r2p + j, 4u);
+                        std::memcpy(&w3, r3p + j, 4u);
+                        const __m128i t01 =
+                            _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(w0)),
+                                              _mm_cvtsi32_si128(static_cast<int>(w1)));
+                        const __m128i t23 =
+                            _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(w2)),
+                                              _mm_cvtsi32_si128(static_cast<int>(w3)));
+                        _mm_storeu_si128(
+                            reinterpret_cast<__m128i*>(col_buf + static_cast<size_t>(j) * 4u),
+                            _mm_unpacklo_epi16(t01, t23));
+                    }
+                    for (; j < jcnt; ++j) {
+                        col_buf[j * 4u + 0u] = r0p[j];
+                        col_buf[j * 4u + 1u] = r1p[j];
+                        col_buf[j * 4u + 2u] = r2p[j];
+                        col_buf[j * 4u + 3u] = r3p[j];
+                    }
+                } else {
+                    for (uint32_t j = 0; j < jcnt; ++j) {
+                        for (uint32_t r = 0; r < rcnt; ++r) {
+                            col_buf[j * rcnt + r] =
+                                row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+                        }
                     }
                 }
                 const bool first = (jb == 0u);
@@ -1704,6 +1777,131 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
     while (r + 3u <= num_dst) { run_row_block(r, 3u); r += 3u; }
     while (r + 2u <= num_dst) { run_row_block(r, 2u); r += 2u; }
     while (r + 1u <= num_dst) { run_row_block(r, 1u); r += 1u; }
+}
+
+bool gf256_build_cauchy_merged_repair_gfni(uint8_t* merged_mat,
+                                           const uint32_t* erased_data,
+                                           uint32_t ed,
+                                           const uint32_t* surv_data,
+                                           uint32_t sd,
+                                           const uint32_t* surv_parity,
+                                           uint32_t K) noexcept {
+    if (ed == 0u) return true;
+    if (!merged_mat || !erased_data || !surv_data || !surv_parity ||
+        sd + ed != K || ed > 16u || K == 0u || K > 64u) {
+        return false;
+    }
+
+    alignas(16) uint8_t x_arr[16]{};
+    alignas(16) uint8_t y_arr[16]{};
+    alignas(16) uint8_t s_arr[80]{};
+    alignas(16) uint8_t w_arr[80]{};
+    alignas(16) uint8_t alpha_arr[16]{};
+
+    for (uint32_t b = 0u; b < ed; ++b) {
+        if (erased_data[b] >= K) return false;
+        x_arr[b] = static_cast<uint8_t>(erased_data[b]);
+    }
+    for (uint32_t c = 0u; c < sd; ++c) {
+        if (surv_data[c] >= K) return false;
+        s_arr[c] = static_cast<uint8_t>(surv_data[c]);
+    }
+    for (uint32_t a = 0u; a < ed; ++a) {
+        const uint32_t yv = K + surv_parity[a];
+        if (yv >= 256u) return false;
+        y_arr[a] = static_cast<uint8_t>(yv);
+        s_arr[sd + a] = static_cast<uint8_t>(yv);
+    }
+
+    const __m128i vid = _mm_set1_epi64x(static_cast<long long>(kGF256AffineIdentity));
+    const __m128i vzero = _mm_setzero_si128();
+    const __m128i vone = _mm_set1_epi8(1);
+    const __m128i vk = _mm_set1_epi8(static_cast<char>(static_cast<uint8_t>(K)));
+    const __m128i vidx = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m128i vx = _mm_load_si128(reinterpret_cast<const __m128i*>(x_arr));
+    const __m128i vy = _mm_load_si128(reinterpret_cast<const __m128i*>(y_arr));
+    const uint32_t ed_mask = (uint32_t{1u} << ed) - 1u;
+
+    // alpha[b] = prod_a (X[b] ^ Y[a]) / ((K ^ X[b]) * prod_{u != b} (X[b] ^ X[u]))
+    __m128i a_num = vone;
+    __m128i a_den = _mm_xor_si128(vx, vk);
+    for (uint32_t u = 0u; u < ed; ++u) {
+        const __m128i vy_u = _mm_set1_epi8(static_cast<char>(y_arr[u]));
+        const __m128i vx_u = _mm_set1_epi8(static_cast<char>(x_arr[u]));
+        a_num = _mm_gf2p8mul_epi8(a_num, _mm_xor_si128(vx, vy_u));
+        const __m128i eq_u = _mm_cmpeq_epi8(vidx, _mm_set1_epi8(static_cast<char>(u)));
+        const __m128i diff_x = _mm_sub_epi8(_mm_xor_si128(vx, vx_u), eq_u);
+        a_den = _mm_gf2p8mul_epi8(a_den, diff_x);
+    }
+    if ((static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(a_den, vzero))) & ed_mask) != 0u) {
+        return false;
+    }
+    const __m128i valpha = _mm_gf2p8mul_epi8(a_num, _mm_gf2p8affineinv_epi64_epi8(a_den, vid, 0));
+    _mm_store_si128(reinterpret_cast<__m128i*>(alpha_arr), valpha);
+
+    // beta[a] = K * prod_b (Y[a] ^ X[b]) / (Y[a] * prod_{v != a} (Y[a] ^ Y[v]))
+    __m128i b_num = vk;
+    __m128i b_den = vy;
+    for (uint32_t v = 0u; v < ed; ++v) {
+        const __m128i vx_v = _mm_set1_epi8(static_cast<char>(x_arr[v]));
+        const __m128i vy_v = _mm_set1_epi8(static_cast<char>(y_arr[v]));
+        b_num = _mm_gf2p8mul_epi8(b_num, _mm_xor_si128(vy, vx_v));
+        const __m128i eq_v = _mm_cmpeq_epi8(vidx, _mm_set1_epi8(static_cast<char>(v)));
+        const __m128i diff_y = _mm_sub_epi8(_mm_xor_si128(vy, vy_v), eq_v);
+        b_den = _mm_gf2p8mul_epi8(b_den, diff_y);
+    }
+    if ((static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(b_den, vzero))) & ed_mask) != 0u) {
+        return false;
+    }
+    const __m128i vbeta = _mm_gf2p8mul_epi8(b_num, _mm_gf2p8affineinv_epi64_epi8(b_den, vid, 0));
+
+    // gamma[c] = (K ^ Z[c]) * prod_u (Z[c] ^ X[u]) / prod_u (Z[c] ^ Y[u])
+    for (uint32_t off = 0u; off < sd; off += 16u) {
+        const uint32_t clen = min_u32(16u, sd - off);
+        const uint32_t cmask = (uint32_t{1u} << clen) - 1u;
+        const __m128i vz = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s_arr + off));
+        __m128i g_num = _mm_xor_si128(vz, vk);
+        __m128i g_den = vone;
+        for (uint32_t u = 0u; u < ed; ++u) {
+            const __m128i vx_u = _mm_set1_epi8(static_cast<char>(x_arr[u]));
+            const __m128i vy_u = _mm_set1_epi8(static_cast<char>(y_arr[u]));
+            g_num = _mm_gf2p8mul_epi8(g_num, _mm_xor_si128(vz, vx_u));
+            g_den = _mm_gf2p8mul_epi8(g_den, _mm_xor_si128(vz, vy_u));
+        }
+        if ((static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(g_den, vzero))) & cmask) != 0u) {
+            return false;
+        }
+        const __m128i vgam = _mm_gf2p8mul_epi8(g_num, _mm_gf2p8affineinv_epi64_epi8(g_den, vid, 0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(w_arr + off), vgam);
+    }
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(w_arr + sd), vbeta);
+
+    // merged_mat[b, col] = alpha[b] * w[col] / (X[b] ^ S[col])
+    for (uint32_t b = 0u; b < ed; ++b) {
+        const __m128i vab = _mm_set1_epi8(static_cast<char>(alpha_arr[b]));
+        const __m128i vxb = _mm_set1_epi8(static_cast<char>(x_arr[b]));
+        uint8_t* dst_row = merged_mat + static_cast<size_t>(b) * K;
+        for (uint32_t col = 0u; col < K; col += 16u) {
+            const uint32_t clen = min_u32(16u, K - col);
+            const uint32_t cmask = (uint32_t{1u} << clen) - 1u;
+            const __m128i vs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s_arr + col));
+            const __m128i vw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w_arr + col));
+            const __m128i diff = _mm_xor_si128(vs, vxb);
+            if ((static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(diff, vzero))) & cmask) != 0u) {
+                return false;
+            }
+            const __m128i inv_diff = _mm_gf2p8affineinv_epi64_epi8(diff, vid, 0);
+            const __m128i vrow = _mm_gf2p8mul_epi8(_mm_gf2p8mul_epi8(vw, vab), inv_diff);
+            if (clen == 16u) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_row + col), vrow);
+            } else {
+                alignas(16) uint8_t tmp[16];
+                _mm_store_si128(reinterpret_cast<__m128i*>(tmp), vrow);
+                std::memcpy(dst_row + col, tmp, clen);
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace cheetah_core::r0_avx512_gfni

@@ -44,6 +44,7 @@
 #include "core/topology.hpp"
 #include "optimal_rs_dispatch.hpp"
 #include "portable/portable_factory.hpp"
+#include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec.hpp"
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
@@ -2616,6 +2617,545 @@ void test_wave1_c2b_aligned_spillover_witnesses() {
 #endif
 }
 
+// ============================================================================
+// 13. Wave-3 CH-1..CH-5 Regressions & Internal Parity-Delta Bit-Exactness
+// ============================================================================
+void test_wave3_ch1_to_ch5_regressions() {
+    std::printf("[13/13] Wave-3 CH-1..CH-5 regressions (locality, dec_shuf, prepdec, CH-4, Shard-EC, parity_delta)...\n");
+    using namespace cheetah_core;
+
+    // 13a. CH-1: PhysicalCallerCcdFirst on synthetic asymmetric 3-CCD topology
+    {
+        HardwareTopology synth{};
+        synth.num_logical_cpus = 14;
+        synth.num_physical_cores = 14;
+        synth.num_ccds = 3;
+
+        // CCD 0: 8 cores (0..7); CCD 1: 4 cores (8..11); CCD 2: 2-core sliver (12..13)
+        auto add_ccd = [&](int ccd_id, int base_cpu, int n) {
+            CcdDomain dom{};
+            dom.ccd_id = ccd_id;
+            dom.l3_bytes = 33554432u;
+            for (int i = 0; i < n; ++i) {
+                PhysicalCoreInfo core{};
+                core.physical_core_id = base_cpu + i;
+                core.ccd_id = ccd_id;
+                core.primary_cpu = base_cpu + i;
+                dom.physical_core_indices.push_back(static_cast<int>(synth.cores.size()));
+                dom.primary_cpus.push_back(base_cpu + i);
+                dom.all_cpus.push_back(base_cpu + i);
+                synth.cores.push_back(core);
+            }
+            synth.ccds.push_back(dom);
+        };
+        add_ccd(0, 0, 8);
+        add_ccd(1, 8, 4);
+        add_ccd(2, 12, 2);
+
+        // Request 4 threads from caller on CPU 10 (CCD 1 has 4 cores -> stays local on CCD 1!).
+        const auto local4 = synth.select_cpus_for_caller(4, PinningPolicy::PhysicalCallerCcdFirst, 10);
+        CHECK(local4.size() == 4u);
+        for (int cpu : local4) CHECK(cpu >= 8 && cpu <= 11);
+
+        // Request 6 threads from caller on CPU 12 (CCD 2 has 2-core sliver, 2*2 < 6 -> falls back to CCD 0!).
+        const auto fallback6 = synth.select_cpus_for_caller(6, PinningPolicy::PhysicalCallerCcdFirst, 12);
+        CHECK(fallback6.size() == 6u);
+        for (int cpu : fallback6) CHECK(cpu >= 0 && cpu <= 7);
+
+        // Unknown caller CPU (-1) -> falls back to fullest CCD 0.
+        const auto unk4 = synth.select_cpus_for_caller(4, PinningPolicy::PhysicalCallerCcdFirst, -1);
+        CHECK(unk4.size() == 4u);
+        for (int cpu : unk4) CHECK(cpu >= 0 && cpu <= 7);
+    }
+
+    // 13b. CH-1 + CH-2A + CH-2B: S=1408 MT encode, Direct dec_shuf (12+4 & 16+16), Regime1 dec_shuf (48+16, 64+16, 192+64)
+    {
+        struct Case {
+            CheetahEngine eng;
+            uint32_t K;
+            uint32_t R;
+            size_t S;
+            uint32_t T;
+        };
+        const Case cases[] = {
+            {CHEETAH_ENGINE_DIRECT, 12u, 4u, 256u, 1u},
+            {CHEETAH_ENGINE_DIRECT, 12u, 4u, 1408u, 1u},
+            {CHEETAH_ENGINE_DIRECT, 12u, 4u, 4096u, 1u},
+            {CHEETAH_ENGINE_DIRECT, 16u, 16u, 1408u, 1u},
+            {CHEETAH_ENGINE_GF256_LCH, 48u, 16u, 4096u, 1u},
+            {CHEETAH_ENGINE_GF256_LCH, 48u, 16u, 4096u, 4u},
+            {CHEETAH_ENGINE_GF256_LCH, 64u, 16u, 1408u, 4u},
+            {CHEETAH_ENGINE_GF256_LCH, 192u, 64u, 4096u, 4u},
+            {CHEETAH_ENGINE_GF256_LCH, 200u, 50u, 1408u, 4u},
+        };
+        const CheetahCpuIsa isas[] = {CHEETAH_ISA_AUTO, CHEETAH_ISA_AVX2_GFNI};
+        for (const auto& c : cases) {
+            // Scalar reference parity
+            CheetahOptions opts_ref = cheetah_options_default();
+            opts_ref.engine = c.eng;
+            opts_ref.cpu_isa = CHEETAH_ISA_SCALAR;
+            opts_ref.num_threads = 1u;
+            PlanGuard pg_ref;
+            CHECK(cheetah_plan_create(c.K, c.R, c.S, &opts_ref, &pg_ref.plan) == CHEETAH_SUCCESS);
+            const size_t ws_ref_b = cheetah_plan_workspace_bytes(pg_ref.plan, c.S);
+            AlignedMemGuard ws_ref(ws_ref_b);
+            AlignedMemGuard orig_slab(static_cast<size_t>(c.K) * c.S);
+            AlignedMemGuard par_ref_slab(static_cast<size_t>(c.R) * c.S);
+            AlignedMemGuard par_got_slab(static_cast<size_t>(c.R) * c.S);
+            AlignedMemGuard rec_slab(static_cast<size_t>(c.K) * c.S);
+            std::vector<const void*> orig(c.K);
+            std::vector<void*> par_ref(c.R), par_got(c.R);
+            for (uint32_t i = 0u; i < c.K; ++i) {
+                uint8_t* p = static_cast<uint8_t*>(orig_slab.ptr) + static_cast<size_t>(i) * c.S;
+                for (size_t b = 0u; b < c.S; ++b) p[b] = pattern_byte(i, b, 3100u + c.K);
+                orig[i] = p;
+            }
+            for (uint32_t r = 0u; r < c.R; ++r) {
+                par_ref[r] = static_cast<uint8_t*>(par_ref_slab.ptr) + static_cast<size_t>(r) * c.S;
+                par_got[r] = static_cast<uint8_t*>(par_got_slab.ptr) + static_cast<size_t>(r) * c.S;
+            }
+            CHECK(cheetah_plan_encode(pg_ref.plan, c.S, orig.data(), par_ref.data(), ws_ref.ptr, ws_ref_b) ==
+                  CHEETAH_SUCCESS);
+
+            for (CheetahCpuIsa isa : isas) {
+                CheetahOptions opts = cheetah_options_default();
+                opts.engine = c.eng;
+                opts.cpu_isa = isa;
+                opts.num_threads = c.T;
+                PlanGuard pg;
+                const CheetahResult cr = cheetah_plan_create(c.K, c.R, c.S, &opts, &pg.plan);
+                if (cr == CHEETAH_PLATFORM_UNSUPPORTED) continue;
+                CHECK(cr == CHEETAH_SUCCESS);
+                const size_t ws_b = cheetah_plan_workspace_bytes(pg.plan, c.S);
+                AlignedMemGuard ws(ws_b);
+                std::memset(par_got_slab.ptr, 0xCC, static_cast<size_t>(c.R) * c.S);
+                CHECK(cheetah_plan_encode(pg.plan, c.S, orig.data(), par_got.data(), ws.ptr, ws_b) ==
+                      CHEETAH_SUCCESS);
+                CHECK(std::memcmp(par_got_slab.ptr, par_ref_slab.ptr, static_cast<size_t>(c.R) * c.S) == 0);
+
+                // All-data-loss decode (`R` data erasures, 0 parity erasures = dec_shuf)
+                std::vector<const void*> orig_in = orig;
+                std::vector<const void*> par_in(c.R);
+                std::vector<void*> orig_out(c.K, nullptr);
+                for (uint32_t r = 0u; r < c.R; ++r) par_in[r] = par_got[r];
+                const uint32_t ed = std::min(c.K, c.R);
+                for (uint32_t e = 0u; e < ed; ++e) {
+                    const uint32_t idx = (e * 3u) % c.K;
+                    if (orig_in[idx] == nullptr) continue;
+                    orig_in[idx] = nullptr;
+                    orig_out[idx] = static_cast<uint8_t*>(rec_slab.ptr) + static_cast<size_t>(idx) * c.S;
+                    std::memset(orig_out[idx], 0xEE, c.S);
+                }
+                CHECK(cheetah_plan_decode(pg.plan, c.S, orig_in.data(), par_in.data(), orig_out.data(),
+                                          ws.ptr, ws_b) == CHEETAH_SUCCESS);
+                for (uint32_t i = 0u; i < c.K; ++i) {
+                    if (orig_out[i] != nullptr) {
+                        CHECK(std::memcmp(orig_out[i], orig[i], c.S) == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // 13c. CH-3B: Portable AVX-512 Regime2BTowerLCH32 prepared_decode (K=65537, R=16, S=64 & S=320)
+    {
+        const uint32_t K = 65537u, R = 16u;
+        const size_t sizes[] = {64u, 320u};
+        for (size_t S : sizes) {
+            CheetahOptions opts_p = cheetah_options_default();
+            opts_p.engine = CHEETAH_ENGINE_TOWER_LCH;
+            opts_p.cpu_isa = CHEETAH_ISA_AVX512;
+            opts_p.num_threads = 1u;
+            PlanGuard pg_p;
+            const CheetahResult cr = cheetah_plan_create(K, R, S, &opts_p, &pg_p.plan);
+            if (cr == CHEETAH_PLATFORM_UNSUPPORTED) break;
+            CHECK(cr == CHEETAH_SUCCESS);
+
+            const size_t ws_b = cheetah_plan_workspace_bytes(pg_p.plan, S);
+            AlignedMemGuard ws(ws_b);
+            AlignedMemGuard orig_slab(static_cast<size_t>(K) * S);
+            AlignedMemGuard par_slab(static_cast<size_t>(R) * S);
+            AlignedMemGuard rec_slab(static_cast<size_t>(R) * S);
+            std::vector<const void*> orig(K);
+            std::vector<void*> par(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = static_cast<uint8_t*>(orig_slab.ptr) + static_cast<size_t>(i) * S;
+                const uint8_t b0 = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+                for (size_t b = 0u; b < S; ++b) p[b] = static_cast<uint8_t>(b0 ^ static_cast<uint8_t>(b * 13u));
+                orig[i] = p;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                par[r] = static_cast<uint8_t*>(par_slab.ptr) + static_cast<size_t>(r) * S;
+            }
+            CHECK(cheetah_plan_encode(pg_p.plan, S, orig.data(), par.data(), ws.ptr, ws_b) == CHEETAH_SUCCESS);
+
+            // Decode E = 16 all-data erasures (exercises dual-accumulator bary32 precomp path!)
+            std::vector<const void*> orig_in = orig;
+            std::vector<const void*> par_in(R);
+            std::vector<void*> orig_out(K, nullptr);
+            for (uint32_t r = 0u; r < R; ++r) par_in[r] = par[r];
+            for (uint32_t e = 0u; e < R; ++e) {
+                const uint32_t idx = (e == 0u) ? 0u : (e == R - 1u ? K - 1u : e * 4096u + 3u);
+                orig_in[idx] = nullptr;
+                orig_out[idx] = static_cast<uint8_t*>(rec_slab.ptr) + static_cast<size_t>(e) * S;
+                std::memset(orig_out[idx], 0xEE, S);
+            }
+            CHECK(cheetah_plan_decode(pg_p.plan, S, orig_in.data(), par_in.data(), orig_out.data(),
+                                      ws.ptr, ws_b) == CHEETAH_SUCCESS);
+            for (uint32_t e = 0u; e < R; ++e) {
+                const uint32_t idx = (e == 0u) ? 0u : (e == R - 1u ? K - 1u : e * 4096u + 3u);
+                CHECK(std::memcmp(orig_out[idx], orig[idx], S) == 0);
+            }
+        }
+    }
+
+    // 13d. CH-4: Fused parallel encode validation (`K >= 4096`) + encode_prevalidated + zero ws mutation on error
+    {
+        const uint32_t K = 4096u, R = 8u;
+        const size_t S = 64u;
+        CheetahOptions opts_sc = cheetah_options_default();
+        opts_sc.cpu_isa = CHEETAH_ISA_SCALAR;
+        opts_sc.num_threads = 1u;
+        PlanGuard pg_sc;
+        CHECK(cheetah_plan_create(K, R, S, &opts_sc, &pg_sc.plan) == CHEETAH_SUCCESS);
+
+        CheetahOptions opts_mt = cheetah_options_default();
+        opts_mt.num_threads = 4u;
+        PlanGuard pg_mt;
+        CHECK(cheetah_plan_create(K, R, S, &opts_mt, &pg_mt.plan) == CHEETAH_SUCCESS);
+
+        const size_t ws_sc_b = cheetah_plan_workspace_bytes(pg_sc.plan, S);
+        const size_t ws_mt_b = cheetah_plan_workspace_bytes(pg_mt.plan, S);
+        AlignedMemGuard ws_sc(ws_sc_b), ws_mt(ws_mt_b);
+        AlignedMemGuard orig_slab(static_cast<size_t>(K) * S);
+        AlignedMemGuard par_sc_slab(static_cast<size_t>(R) * S);
+        AlignedMemGuard par_mt_slab(static_cast<size_t>(R) * S);
+
+        std::vector<const void*> orig(K);
+        std::vector<void*> par_sc(R), par_mt(R);
+        for (uint32_t i = 0u; i < K; ++i) {
+            uint8_t* p = static_cast<uint8_t*>(orig_slab.ptr) + static_cast<size_t>(i) * S;
+            for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(i, b, 4096u);
+            orig[i] = p;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            par_sc[r] = static_cast<uint8_t*>(par_sc_slab.ptr) + static_cast<size_t>(r) * S;
+            par_mt[r] = static_cast<uint8_t*>(par_mt_slab.ptr) + static_cast<size_t>(r) * S;
+        }
+        CHECK(cheetah_plan_encode(pg_sc.plan, S, orig.data(), par_sc.data(), ws_sc.ptr, ws_sc_b) == CHEETAH_SUCCESS);
+        CHECK(cheetah_plan_encode(pg_mt.plan, S, orig.data(), par_mt.data(), ws_mt.ptr, ws_mt_b) == CHEETAH_SUCCESS);
+        CHECK(std::memcmp(par_sc_slab.ptr, par_mt_slab.ptr, static_cast<size_t>(R) * S) == 0);
+
+        auto check_ws_untouched = [&](const std::vector<const void*>& o, const std::vector<void*>& p,
+                                      size_t wlen, CheetahResult expected) {
+            std::memset(ws_mt.ptr, 0xA5, ws_mt_b);
+            std::memset(par_mt_slab.ptr, 0x5A, static_cast<size_t>(R) * S);
+            const CheetahResult got = cheetah_plan_encode(pg_mt.plan, S, o.data(), p.data(), ws_mt.ptr, wlen);
+            CHECK(got == expected);
+            const uint8_t* w8 = static_cast<const uint8_t*>(ws_mt.ptr);
+            bool clean = true;
+            for (size_t i = 0u; i < ws_mt_b; ++i) {
+                if (w8[i] != 0xA5u) { clean = false; break; }
+            }
+            CHECK(clean);
+        };
+
+        // NULL original shard -> INVALID_ARGUMENT (even if ws is also too small -> orig takes precedence!)
+        {
+            auto o = orig;
+            o[3000] = nullptr;
+            check_ws_untouched(o, par_mt, ws_mt_b > 0u ? ws_mt_b - 1u : 0u, CHEETAH_INVALID_ARGUMENT);
+        }
+        // Unaligned original shard -> BAD_ALIGNMENT
+        {
+            auto o = orig;
+            o[2500] = static_cast<const uint8_t*>(orig[2500]) + 1u;
+            check_ws_untouched(o, par_mt, ws_mt_b, CHEETAH_BAD_ALIGNMENT);
+        }
+        // NULL recovery shard -> INVALID_ARGUMENT
+        {
+            auto p = par_mt;
+            p[5] = nullptr;
+            check_ws_untouched(orig, p, ws_mt_b > 0u ? ws_mt_b - 1u : 0u, CHEETAH_INVALID_ARGUMENT);
+        }
+        // Workspace too small -> WORKSPACE_TOO_SMALL
+        if (ws_mt_b > 0u) {
+            check_ws_untouched(orig, par_mt, ws_mt_b - 1u, CHEETAH_WORKSPACE_TOO_SMALL);
+        }
+        // Recovery overlapping original -> INVALID_ARGUMENT
+        {
+            auto p = par_mt;
+            p[3] = const_cast<void*>(orig[4000]);
+            check_ws_untouched(orig, p, ws_mt_b, CHEETAH_INVALID_ARGUMENT);
+        }
+        // Recovery overlapping another recovery -> INVALID_ARGUMENT
+        {
+            auto p = par_mt;
+            p[6] = p[1];
+            check_ws_untouched(orig, p, ws_mt_b, CHEETAH_INVALID_ARGUMENT);
+        }
+        // Recovery overlapping workspace -> INVALID_ARGUMENT
+        if (ws_mt_b >= S) {
+            auto p = par_mt;
+            p[2] = ws_mt.ptr;
+            check_ws_untouched(orig, p, ws_mt_b, CHEETAH_INVALID_ARGUMENT);
+        }
+    }
+
+    // 13e. CH-5A: Shard-EC multi-ISA regression + mathematical pigeonhole GF8 projection-0 cancellation test
+    {
+        struct EcCase {
+            uint32_t K;
+            uint32_t R;
+            size_t S;
+            uint32_t E;
+        };
+        const EcCase ec_cases[] = {
+            {10u, 4u, 4096u, 2u},
+            {48u, 16u, 4096u, 2u},
+            {48u, 16u, 4096u, 8u},
+            {192u, 64u, 4096u, 2u},
+            {192u, 64u, 4096u, 32u},
+            {1536u, 512u, 4096u, 2u},
+            {1536u, 512u, 4096u, 256u},
+        };
+        const CheetahCpuIsa ec_isas[] = {CHEETAH_ISA_SCALAR, CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AUTO};
+        for (const auto& ec : ec_cases) {
+            for (CheetahCpuIsa isa : ec_isas) {
+                if (ec.K >= 1536u && isa == CHEETAH_ISA_SCALAR) continue;
+                CheetahOptions opts = cheetah_options_default();
+                opts.cpu_isa = isa;
+                opts.num_threads = 1u;
+                PlanGuard pg;
+                const CheetahResult cr = cheetah_plan_create(ec.K, ec.R, ec.S, &opts, &pg.plan);
+                if (cr == CHEETAH_PLATFORM_UNSUPPORTED) continue;
+                CHECK(cr == CHEETAH_SUCCESS);
+
+                const size_t enc_ws_b = cheetah_plan_workspace_bytes(pg.plan, ec.S);
+                const size_t cor_ws_b = cheetah_plan_correct_workspace_bytes(pg.plan, ec.S);
+                AlignedMemGuard enc_ws(enc_ws_b), cor_ws(cor_ws_b);
+                AlignedMemGuard orig_slab(static_cast<size_t>(ec.K) * ec.S);
+                AlignedMemGuard par_slab(static_cast<size_t>(ec.R) * ec.S);
+                AlignedMemGuard work_o(static_cast<size_t>(ec.K) * ec.S);
+                AlignedMemGuard work_p(static_cast<size_t>(ec.R) * ec.S);
+
+                std::vector<const void*> oc(ec.K);
+                std::vector<void*> om(ec.K), pm(ec.R), pc_w(ec.R);
+                for (uint32_t i = 0u; i < ec.K; ++i) {
+                    uint8_t* p = static_cast<uint8_t*>(orig_slab.ptr) + static_cast<size_t>(i) * ec.S;
+                    for (size_t b = 0u; b < ec.S; ++b) p[b] = pattern_byte(i, b, 5500u + ec.K);
+                    oc[i] = p;
+                    om[i] = static_cast<uint8_t*>(work_o.ptr) + static_cast<size_t>(i) * ec.S;
+                }
+                for (uint32_t r = 0u; r < ec.R; ++r) {
+                    pm[r] = static_cast<uint8_t*>(par_slab.ptr) + static_cast<size_t>(r) * ec.S;
+                    pc_w[r] = static_cast<uint8_t*>(work_p.ptr) + static_cast<size_t>(r) * ec.S;
+                }
+                CHECK(cheetah_plan_encode(pg.plan, ec.S, oc.data(), pm.data(), enc_ws.ptr, enc_ws_b) ==
+                      CHEETAH_SUCCESS);
+                std::memcpy(work_o.ptr, orig_slab.ptr, static_cast<size_t>(ec.K) * ec.S);
+                std::memcpy(work_p.ptr, par_slab.ptr, static_cast<size_t>(ec.R) * ec.S);
+
+                // Corrupt `ec.E` data shards across distinct blocks
+                for (uint32_t e = 0u; e < ec.E; ++e) {
+                    const uint32_t idx = static_cast<uint32_t>((static_cast<uint64_t>(e) * ec.K) / ec.E);
+                    uint8_t* dst = static_cast<uint8_t*>(om[idx]);
+                    for (size_t b = 0u; b < ec.S; ++b) dst[b] ^= static_cast<uint8_t>(0x3Du + e + b);
+                }
+                CheetahErrorReport rep{};
+                rep.struct_size = sizeof(CheetahErrorReport);
+                CHECK(cheetah_plan_correct(pg.plan, ec.S, om.data(), pc_w.data(), nullptr, nullptr,
+                                           CHEETAH_CORRECT_DATA_ONLY, &rep, cor_ws.ptr, cor_ws_b) ==
+                      CHEETAH_SUCCESS);
+                CHECK(rep.num_errors == ec.E);
+                CHECK(std::memcmp(work_o.ptr, orig_slab.ptr, static_cast<size_t>(ec.K) * ec.S) == 0);
+                CHECK(std::memcmp(work_p.ptr, par_slab.ptr, static_cast<size_t>(ec.R) * ec.S) == 0);
+            }
+        }
+
+        // Pigeonhole GF8 projection-0 cancellation trigger:
+        // On 10+4 S=64 e=2, vary byte 0 of corrupted shard 1 over all 256 values (with byte 1 = 0x5A).
+        // By linearity in GF(2^8), EXACTLY ONE x in [0..255] makes dot(err_1, w_col[0]) == 0,
+        // forcing lazy p=1..3 projection fallback and proving 100% bit-exact recovery!
+        {
+            const uint32_t K = 10u, R = 4u;
+            const size_t S = 64u;
+            CheetahOptions opts = cheetah_options_default();
+            opts.num_threads = 1u;
+            PlanGuard pg;
+            CHECK(cheetah_plan_create(K, R, S, &opts, &pg.plan) == CHEETAH_SUCCESS);
+            const size_t enc_ws_b = cheetah_plan_workspace_bytes(pg.plan, S);
+            const size_t cor_ws_b = cheetah_plan_correct_workspace_bytes(pg.plan, S);
+            AlignedMemGuard enc_ws(enc_ws_b), cor_ws(cor_ws_b);
+            AlignedMemGuard orig_slab(static_cast<size_t>(K) * S);
+            AlignedMemGuard par_slab(static_cast<size_t>(R) * S);
+            AlignedMemGuard work_o(static_cast<size_t>(K) * S);
+            AlignedMemGuard work_p(static_cast<size_t>(R) * S);
+            std::vector<const void*> oc(K);
+            std::vector<void*> om(K), pm(R), pw(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = static_cast<uint8_t*>(orig_slab.ptr) + static_cast<size_t>(i) * S;
+                for (size_t b = 0u; b < S; ++b) p[b] = pattern_byte(i, b, 777u);
+                oc[i] = p;
+                om[i] = static_cast<uint8_t*>(work_o.ptr) + static_cast<size_t>(i) * S;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                pm[r] = static_cast<uint8_t*>(par_slab.ptr) + static_cast<size_t>(r) * S;
+                pw[r] = static_cast<uint8_t*>(work_p.ptr) + static_cast<size_t>(r) * S;
+            }
+            CHECK(cheetah_plan_encode(pg.plan, S, oc.data(), pm.data(), enc_ws.ptr, enc_ws_b) == CHEETAH_SUCCESS);
+
+            for (uint32_t x = 0u; x < 256u; ++x) {
+                std::memcpy(work_o.ptr, orig_slab.ptr, static_cast<size_t>(K) * S);
+                std::memcpy(work_p.ptr, par_slab.ptr, static_cast<size_t>(R) * S);
+                static_cast<uint8_t*>(om[1])[0] ^= static_cast<uint8_t>(x);
+                static_cast<uint8_t*>(om[1])[1] ^= 0x5Au;
+                static_cast<uint8_t*>(om[7])[3] ^= 0xC3u;
+                CheetahErrorReport rep{};
+                rep.struct_size = sizeof(CheetahErrorReport);
+                CHECK(cheetah_plan_correct(pg.plan, S, om.data(), pw.data(), nullptr, nullptr,
+                                           CHEETAH_CORRECT_DATA_ONLY, &rep, cor_ws.ptr, cor_ws_b) ==
+                      CHEETAH_SUCCESS);
+                CHECK(rep.num_errors == 2u);
+                CHECK(std::memcmp(work_o.ptr, orig_slab.ptr, static_cast<size_t>(K) * S) == 0);
+            }
+        }
+    }
+
+    // 13f. CH-5B: Strictly internal `update_parity_delta` bit-exactness across all 5 wire engines & ISAs
+    {
+        struct DeltaCase {
+            const char* name;
+            uint32_t K;
+            uint32_t R;
+            size_t S;
+            ScheduleConfig (*make_cfg)(uint32_t, uint32_t);
+            uint32_t update_idx;
+        };
+        auto cfg_d8 = [](uint32_t K, uint32_t R) -> ScheduleConfig {
+            ScheduleConfig sc{};
+            sc.family = CodecFamily::Regime0_AffineGFNI;
+            sc.K = K;
+            sc.M = R;
+            sc.N = K + R;
+            sc.symbol_bits = 8u;
+            sc.chunk_bytes = 4096u;
+            sc.num_threads = 1u;
+            return sc;
+        };
+        auto cfg_d16 = [](uint32_t K, uint32_t R) -> ScheduleConfig {
+            ScheduleConfig sc{};
+            sc.family = CodecFamily::Regime0_AffineGFNI;
+            sc.K = K;
+            sc.M = R;
+            sc.N = K + R;
+            sc.symbol_bits = 16u;
+            sc.chunk_bytes = 4096u;
+            sc.num_threads = 1u;
+            return sc;
+        };
+        auto cfg_r1 = [](uint32_t K, uint32_t R) -> ScheduleConfig {
+            return make_default_regime1_config(K + R, K);
+        };
+        auto cfg_r2a = [](uint32_t K, uint32_t R) -> ScheduleConfig {
+            return make_default_regime2b_config(K + R, K);
+        };
+        auto cfg_r2b = [](uint32_t K, uint32_t R) -> ScheduleConfig {
+            return make_regime2b32_config(K + R, K);
+        };
+
+        const DeltaCase dcases[] = {
+            {"DirectGF8_RAID5",   10u, 1u, 1408u, cfg_d8,  3u},
+            {"DirectGF8_RAID6",   10u, 2u, 1408u, cfg_d8,  7u},
+            {"DirectGF8_General", 12u, 4u, 4096u, cfg_d8,  5u},
+            {"DirectGF16",        20u, 8u, 4096u, cfg_d16, 11u},
+            {"Regime1_Aligned",   48u, 16u, 4096u, cfg_r1, 29u},
+            {"Regime1_Spillover", 64u, 16u, 1408u, cfg_r1, 61u},
+            {"PhiLCH16_HR",       300u, 32u, 4096u, cfg_r2a, 275u},
+            {"PhiLCH16_LR",       16u, 48u, 4096u, cfg_r2a, 9u},
+            {"PhiLCH32_Tail64",   65537u, 4u, 64u, cfg_r2b, 65536u},
+            {"PhiLCH32_PktTail",  65537u, 4u, 192u, cfg_r2b, 12345u},
+        };
+        const auto live_topo = discover_topology();
+        const auto cpus4 = live_topo.select_cpus(std::min<int>(live_topo.num_logical_cpus, 4),
+                                                 PinningPolicy::PhysicalPackedByCcd);
+        PinnedThreadPool pool4(cpus4, &live_topo, /*pin_caller_thread=*/false);
+
+        const CheetahCpuIsa disas[] = {CHEETAH_ISA_SCALAR, CHEETAH_ISA_AVX2_GFNI, CHEETAH_ISA_AVX512_GFNI};
+        for (const auto& dc : dcases) {
+            const ScheduleConfig sc = dc.make_cfg(dc.K, dc.R);
+            auto codec = portable::make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+            CHECK(codec != nullptr);
+            CodecWorkspace ws = make_workspace(*codec, dc.S, false, false);
+
+            AlignedMemGuard orig_slab(static_cast<size_t>(dc.K) * dc.S);
+            AlignedMemGuard new_shard(dc.S);
+            AlignedMemGuard par_old_slab(static_cast<size_t>(dc.R) * dc.S);
+            AlignedMemGuard par_exp_slab(static_cast<size_t>(dc.R) * dc.S);
+            AlignedMemGuard par_got_slab(static_cast<size_t>(dc.R) * dc.S);
+
+            std::vector<const uint8_t*> d_ptrs(dc.K);
+            std::vector<uint8_t*> p_old(dc.R), p_exp(dc.R);
+            std::vector<void*> p_got(dc.R);
+            for (uint32_t i = 0u; i < dc.K; ++i) {
+                uint8_t* p = static_cast<uint8_t*>(orig_slab.ptr) + static_cast<size_t>(i) * dc.S;
+                const uint8_t s0 = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+                for (size_t b = 0u; b < dc.S; ++b) p[b] = static_cast<uint8_t>(s0 ^ static_cast<uint8_t>(b * 17u));
+                d_ptrs[i] = p;
+            }
+            for (size_t b = 0u; b < dc.S; ++b) {
+                static_cast<uint8_t*>(new_shard.ptr)[b] = pattern_byte(dc.update_idx, b, 9876u);
+            }
+            for (uint32_t r = 0u; r < dc.R; ++r) {
+                p_old[r] = static_cast<uint8_t*>(par_old_slab.ptr) + static_cast<size_t>(r) * dc.S;
+                p_exp[r] = static_cast<uint8_t*>(par_exp_slab.ptr) + static_cast<size_t>(r) * dc.S;
+                p_got[r] = static_cast<uint8_t*>(par_got_slab.ptr) + static_cast<size_t>(r) * dc.S;
+            }
+
+            // Encode old stripe, then full re-encode with `update_idx` replaced by `new_shard`.
+            CHECK(codec->encode(d_ptrs.data(), p_old.data(), dc.S, ws, nullptr) == CodecStatus::Ok);
+            const uint8_t* old_shard = d_ptrs[dc.update_idx];
+            d_ptrs[dc.update_idx] = static_cast<const uint8_t*>(new_shard.ptr);
+            CHECK(codec->encode(d_ptrs.data(), p_exp.data(), dc.S, ws, nullptr) == CodecStatus::Ok);
+
+            for (CheetahCpuIsa isa : disas) {
+                if (isa == CHEETAH_ISA_AVX512_GFNI && cheetah_detected_isa() != CHEETAH_ISA_AVX512_GFNI) continue;
+                std::memcpy(par_got_slab.ptr, par_old_slab.ptr, static_cast<size_t>(dc.R) * dc.S);
+                PinnedThreadPool* use_pool = (isa == CHEETAH_ISA_AVX512_GFNI) ? &pool4 : nullptr;
+                CHECK(shard_ec::update_parity_delta(codec.get(), dc.K, dc.R, isa, dc.update_idx, dc.S,
+                                                    old_shard, new_shard.ptr, p_got.data(), use_pool) ==
+                      CHEETAH_SUCCESS);
+                CHECK(std::memcmp(par_got_slab.ptr, par_exp_slab.ptr, static_cast<size_t>(dc.R) * dc.S) == 0);
+            }
+
+            // Validation checks on first case
+            if (dc.K == 12u && dc.R == 4u) {
+                std::memcpy(par_got_slab.ptr, par_old_slab.ptr, static_cast<size_t>(dc.R) * dc.S);
+                // Identical old/new -> fast no-op
+                CHECK(shard_ec::update_parity_delta(codec.get(), dc.K, dc.R, CHEETAH_ISA_SCALAR, dc.update_idx,
+                                                    dc.S, old_shard, old_shard, p_got.data(), nullptr) ==
+                      CHEETAH_SUCCESS);
+                CHECK(std::memcmp(par_got_slab.ptr, par_old_slab.ptr, static_cast<size_t>(dc.R) * dc.S) == 0);
+                // Out-of-range shard_index
+                CHECK(shard_ec::update_parity_delta(codec.get(), dc.K, dc.R, CHEETAH_ISA_SCALAR, dc.K,
+                                                    dc.S, old_shard, new_shard.ptr, p_got.data(), nullptr) ==
+                      CHEETAH_INVALID_ARGUMENT);
+                // Overlapping recovery buffers rejected with 0 mutation
+                auto p_bad = p_got;
+                p_bad[2] = p_bad[0];
+                CHECK(shard_ec::update_parity_delta(codec.get(), dc.K, dc.R, CHEETAH_ISA_SCALAR, dc.update_idx,
+                                                    dc.S, old_shard, new_shard.ptr, p_bad.data(), nullptr) ==
+                      CHEETAH_INVALID_ARGUMENT);
+                CHECK(std::memcmp(par_got_slab.ptr, par_old_slab.ptr, static_cast<size_t>(dc.R) * dc.S) == 0);
+                // Unaligned new_data rejected
+                CHECK(shard_ec::update_parity_delta(codec.get(), dc.K, dc.R, CHEETAH_ISA_SCALAR, dc.update_idx,
+                                                    dc.S, old_shard, static_cast<const uint8_t*>(new_shard.ptr) + 1u,
+                                                    p_got.data(), nullptr) == CHEETAH_INVALID_ARGUMENT);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2637,12 +3177,13 @@ int main() {
     test_wave1_c2a_zero_ws_growth_and_reusable_plan();
     test_wave1_c1_direct_tails_and_nt_store();
     test_wave1_c2b_aligned_spillover_witnesses();
+    test_wave3_ch1_to_ch5_regressions();
 
     const int total_failures = g_failures.load(std::memory_order_relaxed);
     if (total_failures != 0) {
         std::fprintf(stderr, "FAILED: %d runtime test failure(s)\n", total_failures);
         return 1;
     }
-    std::printf("PASS: All 12 runtime + Wave-1 witness test suites succeeded (0 failures)!\n");
+    std::printf("PASS: All 13 runtime + Wave-1/Wave-3 witness test suites succeeded (0 failures)!\n");
     return 0;
 }
