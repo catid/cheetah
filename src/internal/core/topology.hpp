@@ -271,6 +271,8 @@ public:
     uint32_t num_threads() const noexcept { return num_threads_; }
     uint32_t num_active_ccds() const noexcept { return num_active_ccds_; }
     uint32_t ccd0_team_size() const noexcept { return contexts_[0].ccd_team_size; }
+    int slot0_hw_ccd() const noexcept { return slot0_hw_ccd_; }
+    bool caller_on_slot0_ccd() const noexcept;
     bool pinning_ok() const noexcept { return pinning_ok_.load(std::memory_order_relaxed); }
     const std::vector<int>& assigned_cpus() const noexcept { return assigned_cpus_; }
     const ThreadContext& thread_context(uint32_t tid) const noexcept { return contexts_[tid]; }
@@ -476,8 +478,10 @@ private:
 
     uint32_t num_threads_ = 1;
     uint32_t num_active_ccds_ = 1;
+    int slot0_hw_ccd_ = -1;
     std::atomic<bool> pinning_ok_{false};
     std::vector<int> assigned_cpus_;
+    std::vector<int> cpu_to_ccd_lut_;
     std::vector<uint32_t> ccd_thread_prefix_;
     std::vector<uint32_t> ccd_local_order_;
     std::vector<uint32_t> ccd_local_ccd_rank_;

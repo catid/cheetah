@@ -426,6 +426,9 @@ public:
     }
 
     const char* name() const noexcept override { return "Portable_Direct_GF256"; }
+    overlap::ByteSpan object_span() const noexcept override {
+        return overlap::make_span(this, sizeof(*this));
+    }
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
 
@@ -978,6 +981,9 @@ public:
     }
 
     const char* name() const noexcept override { return "Portable_Direct_GF65536"; }
+    overlap::ByteSpan object_span() const noexcept override {
+        return overlap::make_span(this, sizeof(*this));
+    }
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
 
@@ -1943,6 +1949,9 @@ public:
     }
 
     const char* name() const noexcept override { return "Portable_LCH_GF256"; }
+    overlap::ByteSpan object_span() const noexcept override {
+        return overlap::make_span(this, sizeof(*this));
+    }
     CodecFamily family() const noexcept override { return CodecFamily::Regime1_LCH_GF256; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
 
@@ -3641,6 +3650,9 @@ public:
     }
 
     const char* name() const noexcept override { return "Portable_TowerLCH_GF65536"; }
+    overlap::ByteSpan object_span() const noexcept override {
+        return overlap::make_span(this, sizeof(*this));
+    }
     CodecFamily family() const noexcept override { return CodecFamily::Regime2B_TowerLCH; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
 

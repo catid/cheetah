@@ -25,6 +25,9 @@
 # include <dirent.h>
 # include <sched.h>
 # include <sys/mman.h>
+# if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 35))
+#  include <sys/rseq.h>
+# endif
 # include <unistd.h>
 #elif defined(_WIN32)
 # include <malloc.h>
@@ -878,6 +881,10 @@ int HardwareTopology::cpu_to_ccd(int cpu_id) const noexcept {
     return 0;
 }
 
+// Note: PhysicalCallerCcdFirst observes the calling thread's current CPU at pool/plan creation
+// time (`current_cpu_id()`). If the calling thread is later migrated across CCDs (or a plan is
+// invoked from a different thread on another CCD), hot paths verify `caller_on_slot0_ccd()`
+// before narrowing multi-CCD pools to slot 0's CCD team.
 std::vector<int> HardwareTopology::select_cpus(int num_threads, PinningPolicy policy) const {
     const int caller_cpu =
         (policy == PinningPolicy::PhysicalCallerCcdFirst) ? current_cpu_id() : -1;
@@ -1086,6 +1093,16 @@ bool pin_current_thread_to_cpus(const std::vector<int>& cpu_ids) noexcept {
 
 int current_cpu_id() noexcept {
 #if defined(__linux__)
+# if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 35))
+    if (__rseq_size >= 32u) {
+        const auto* rseq_ptr = reinterpret_cast<const volatile struct rseq*>(
+            reinterpret_cast<const char*>(__builtin_thread_pointer()) + __rseq_offset);
+        const int cpu = static_cast<int>(rseq_ptr->cpu_id);
+        if (cpu >= 0) {
+            return cpu;
+        }
+    }
+# endif
     return sched_getcpu();
 #else
     return -1;
@@ -1457,6 +1474,42 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
 
     uint32_t local_ccd_rank = 0u;
     const int slot0_ccd = contexts_[0].hardware_ccd_id;
+    slot0_hw_ccd_ = slot0_ccd;
+    int max_cpu_id = -1;
+    for (const auto& core : topo.cores) {
+        max_cpu_id = std::max(max_cpu_id, core.primary_cpu);
+        max_cpu_id = std::max(max_cpu_id, core.smt_sibling_cpu);
+        for (int sib : core.smt_sibling_cpus) {
+            max_cpu_id = std::max(max_cpu_id, sib);
+        }
+    }
+    for (int cpu : assigned_cpus_) {
+        max_cpu_id = std::max(max_cpu_id, cpu);
+    }
+    cpu_to_ccd_lut_.assign(
+        (max_cpu_id >= 0) ? (static_cast<size_t>(max_cpu_id) + size_t{1u}) : size_t{0u}, -1);
+    for (const auto& core : topo.cores) {
+        if (core.primary_cpu >= 0 &&
+            static_cast<size_t>(core.primary_cpu) < cpu_to_ccd_lut_.size()) {
+            cpu_to_ccd_lut_[static_cast<size_t>(core.primary_cpu)] = core.ccd_id;
+        }
+        if (core.smt_sibling_cpu >= 0 &&
+            static_cast<size_t>(core.smt_sibling_cpu) < cpu_to_ccd_lut_.size()) {
+            cpu_to_ccd_lut_[static_cast<size_t>(core.smt_sibling_cpu)] = core.ccd_id;
+        }
+        for (int sib : core.smt_sibling_cpus) {
+            if (sib >= 0 && static_cast<size_t>(sib) < cpu_to_ccd_lut_.size()) {
+                cpu_to_ccd_lut_[static_cast<size_t>(sib)] = core.ccd_id;
+            }
+        }
+    }
+    for (uint32_t tid = 0u; tid < num_threads_; ++tid) {
+        const int cpu = assigned_cpus_[tid];
+        if (cpu >= 0 && static_cast<size_t>(cpu) < cpu_to_ccd_lut_.size() &&
+            cpu_to_ccd_lut_[static_cast<size_t>(cpu)] < 0) {
+            cpu_to_ccd_lut_[static_cast<size_t>(cpu)] = contexts_[tid].hardware_ccd_id;
+        }
+    }
     const uint32_t slot0_ccd_idx = contexts_[0].ccd_index;
     ccd_local_ccd_rank_[slot0_ccd_idx] = local_ccd_rank++;
     ccd_local_order_.push_back(0u);
@@ -1652,6 +1705,17 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         pinning_ok_.store(caller_pin_ok && all_workers_pinned, std::memory_order_relaxed);
     }
     guard.committed = true;
+}
+
+bool PinnedThreadPool::caller_on_slot0_ccd() const noexcept {
+    if (num_active_ccds_ <= 1u || slot0_hw_ccd_ < 0) {
+        return true;
+    }
+    const int cpu = current_cpu_id();
+    if (cpu < 0 || static_cast<size_t>(cpu) >= cpu_to_ccd_lut_.size()) {
+        return false;
+    }
+    return cpu_to_ccd_lut_[static_cast<size_t>(cpu)] == slot0_hw_ccd_;
 }
 
 void PinnedThreadPool::restore_caller_affinity() noexcept {

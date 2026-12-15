@@ -51,6 +51,9 @@ public:
     Regime2BTowerLCH32& operator=(const Regime2BTowerLCH32&) = delete;
 
     const char* name() const noexcept override { return "Regime2B_PhiLCH32_GF2p32"; }
+    overlap::ByteSpan object_span() const noexcept override {
+        return overlap::make_span(this, sizeof(*this));
+    }
     CodecFamily family() const noexcept override { return CodecFamily::Regime2B_TowerLCH; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
     size_t min_shard_alignment() const noexcept override { return 64u; }

@@ -620,6 +620,11 @@ public:
     // engines override for fused verify, zero-skip slice encode, and LCH slabs.
     // ------------------------------------------------------------------------
 
+    // Exact address span of the concrete codec object for zero-RTTI overlap validation.
+    virtual overlap::ByteSpan object_span() const noexcept {
+        return overlap::make_span(this, sizeof(*this));
+    }
+
     // Read-only wire & geometry descriptor for Shard-EC orchestration.
     virtual ShardECWireDescriptor describe_shard_ec() const noexcept {
         return ShardECWireDescriptor{};

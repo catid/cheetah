@@ -69,7 +69,11 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
 
 // Strictly internal incremental parity-delta updater (O(R * buffer_bytes) instead of O(K * R * buffer_bytes)).
 // Updates `recovery_data[r] ^= G[r, shard_index] * (old_data ^ new_data)` for all `r in [0..R)`
-// bit-exactly across all 5 wire engines and all 6 ISAs, with 0 heap allocations and 0 public ABI changes.
+// bit-exactly across all standard-Cantor, non-GL8-conjugated wire descriptors
+// (`desc.supports_correct && !desc.is_midrate_full && !desc.has_gl8_conj && desc.use_standard_cantor`
+// across R0 Direct, R1 LCH, R2A PhiLCH16, and R2B PhiLCH32 on all 6 ISAs), with 0 heap allocations
+// and 0 public ABI changes. Deterministically returns `CHEETAH_UNSUPPORTED` with 0 output mutation
+// for excluded descriptors (e.g. `MidRateFull` or `GL8`-conjugated codes).
 CheetahResult update_parity_delta(const IErasureCodec* codec,
                                   uint32_t K,
                                   uint32_t R,

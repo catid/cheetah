@@ -6,6 +6,7 @@
 
 #include "regime1_kernels_gfni.hpp"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -4514,6 +4515,7 @@ CHEETAH_NOINLINE void gf256_r8_fwd_xor_scale_inv_t(uint8_t* __restrict base,
                                                    const uint8_t* __restrict lam8,
                                                    const uint8_t* __restrict tw7,
                                                    size_t bytes) noexcept {
+    assert((bytes & 31u) == 0u);
     uint8_t* p0 = base;
     uint8_t* p1 = p0 + row_step;
     uint8_t* p2 = p1 + row_step;
@@ -4530,6 +4532,15 @@ CHEETAH_NOINLINE void gf256_r8_fwd_xor_scale_inv_t(uint8_t* __restrict base,
     const __m512i vl1 = zmm_broadcast_u8(tw7[4]);
     const __m512i vl2 = zmm_broadcast_u8(tw7[5]);
     const __m512i vl3 = zmm_broadcast_u8(tw7[6]);
+
+    const __m512i vlam0 = zmm_broadcast_u8(lam8[0]);
+    const __m512i vlam1 = zmm_broadcast_u8(lam8[1]);
+    const __m512i vlam2 = zmm_broadcast_u8(lam8[2]);
+    const __m512i vlam3 = zmm_broadcast_u8(lam8[3]);
+    const __m512i vlam4 = zmm_broadcast_u8(lam8[4]);
+    const __m512i vlam5 = zmm_broadcast_u8(lam8[5]);
+    const __m512i vlam6 = zmm_broadcast_u8(lam8[6]);
+    const __m512i vlam7 = zmm_broadcast_u8(lam8[7]);
 
     size_t pos = 0;
 #if defined(__clang__)
@@ -4550,25 +4561,25 @@ CHEETAH_NOINLINE void gf256_r8_fwd_xor_scale_inv_t(uint8_t* __restrict base,
         r8_fwd_stage3_half_512(d4, d5, d6, d7, vl2, vl3);
 
         const size_t spos = src_off + pos;
-        auto apply_lane = [&](__m512i& v, uint32_t k) {
+        auto apply_lane = [&](__m512i& v, uint32_t k, __m512i vlam) {
             if constexpr (AllValid) {
                 const __m512i pv = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(parity_ptrs[k] + spos));
-                v = _mm512_gf2p8mul_epi8(_mm512_xor_si512(v, pv), zmm_broadcast_u8(lam8[k]));
+                v = _mm512_gf2p8mul_epi8(_mm512_xor_si512(v, pv), vlam);
             } else if (parity_ptrs[k] != nullptr) {
                 const __m512i pv = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(parity_ptrs[k] + spos));
-                v = _mm512_gf2p8mul_epi8(_mm512_xor_si512(v, pv), zmm_broadcast_u8(lam8[k]));
+                v = _mm512_gf2p8mul_epi8(_mm512_xor_si512(v, pv), vlam);
             } else {
                 v = _mm512_setzero_si512();
             }
         };
-        apply_lane(d0, 0u);
-        apply_lane(d1, 1u);
-        apply_lane(d2, 2u);
-        apply_lane(d3, 3u);
-        apply_lane(d4, 4u);
-        apply_lane(d5, 5u);
-        apply_lane(d6, 6u);
-        apply_lane(d7, 7u);
+        apply_lane(d0, 0u, vlam0);
+        apply_lane(d1, 1u, vlam1);
+        apply_lane(d2, 2u, vlam2);
+        apply_lane(d3, 3u, vlam3);
+        apply_lane(d4, 4u, vlam4);
+        apply_lane(d5, 5u, vlam5);
+        apply_lane(d6, 6u, vlam6);
+        apply_lane(d7, 7u, vlam7);
 
         r8_inv_body_512<ZHi>(d0, d1, d2, d3, d4, d5, d6, d7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
 
@@ -4598,25 +4609,25 @@ CHEETAH_NOINLINE void gf256_r8_fwd_xor_scale_inv_t(uint8_t* __restrict base,
         r8_fwd_stage3_half_256(d0, d1, d2, d3, _mm512_castsi512_si256(vl0), _mm512_castsi512_si256(vl1));
         r8_fwd_stage3_half_256(d4, d5, d6, d7, _mm512_castsi512_si256(vl2), _mm512_castsi512_si256(vl3));
         const size_t spos = src_off + pos;
-        auto apply_lane256 = [&](__m256i& v, uint32_t k) {
+        auto apply_lane256 = [&](__m256i& v, uint32_t k, __m512i vlam) {
             if constexpr (AllValid) {
                 const __m256i pv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(parity_ptrs[k] + spos));
-                v = _mm256_gf2p8mul_epi8(_mm256_xor_si256(v, pv), _mm256_set1_epi8(static_cast<char>(lam8[k])));
+                v = _mm256_gf2p8mul_epi8(_mm256_xor_si256(v, pv), _mm512_castsi512_si256(vlam));
             } else if (parity_ptrs[k] != nullptr) {
                 const __m256i pv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(parity_ptrs[k] + spos));
-                v = _mm256_gf2p8mul_epi8(_mm256_xor_si256(v, pv), _mm256_set1_epi8(static_cast<char>(lam8[k])));
+                v = _mm256_gf2p8mul_epi8(_mm256_xor_si256(v, pv), _mm512_castsi512_si256(vlam));
             } else {
                 v = _mm256_setzero_si256();
             }
         };
-        apply_lane256(d0, 0u);
-        apply_lane256(d1, 1u);
-        apply_lane256(d2, 2u);
-        apply_lane256(d3, 3u);
-        apply_lane256(d4, 4u);
-        apply_lane256(d5, 5u);
-        apply_lane256(d6, 6u);
-        apply_lane256(d7, 7u);
+        apply_lane256(d0, 0u, vlam0);
+        apply_lane256(d1, 1u, vlam1);
+        apply_lane256(d2, 2u, vlam2);
+        apply_lane256(d3, 3u, vlam3);
+        apply_lane256(d4, 4u, vlam4);
+        apply_lane256(d5, 5u, vlam5);
+        apply_lane256(d6, 6u, vlam6);
+        apply_lane256(d7, 7u, vlam7);
         r8_inv_body_256<ZHi>(d0, d1, d2, d3, d4, d5, d6, d7,
                              _mm512_castsi512_si256(vhi),
                              _mm512_castsi512_si256(vm0),

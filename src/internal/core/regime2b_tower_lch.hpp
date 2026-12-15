@@ -69,6 +69,9 @@ public:
     Regime2BTowerLCH& operator=(const Regime2BTowerLCH&) = delete;
 
     const char* name() const noexcept override { return "Regime2B_TowerLCH_GF65536"; }
+    overlap::ByteSpan object_span() const noexcept override {
+        return overlap::make_span(this, sizeof(*this));
+    }
     CodecFamily family() const noexcept override { return CodecFamily::Regime2B_TowerLCH; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
 

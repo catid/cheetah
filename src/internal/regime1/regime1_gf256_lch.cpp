@@ -3204,17 +3204,17 @@ struct Regime1GF256LCH::Impl {
                 max_ccd_team =
                     std::max<uint32_t>(max_ccd_team, pool->thread_context(tid).ccd_team_size);
             }
-            const uint32_t slot0_team = pool->thread_context(0u).ccd_team_size;
-            const size_t stripe_bytes_est = static_cast<size_t>(N) * shard_bytes;
+            const uint32_t slot0_team = pool->ccd0_team_size();
             // On L3-warm Regime1 stripes (<= 2 MiB), stay strictly inside slot 0's local CCD
-            // whenever the pool spans multiple CCDs (whether a 1-CCD-sized pool that spilled
-            // 1 core under taskset -c 1-63 OR a 63-thread multi-CCD pool) so wakeups and
-            // L3 coherence never cross the Infinity Fabric!
-            const uint32_t eff_nt =
-                (pool_ccds > 1u && !is_cold && stripe_bytes_est <= (size_t{2u} * 1024u * 1024u) &&
-                 slot0_team >= 2u)
-                    ? slot0_team
-                    : nt;
+            // ONLY when the caller is currently running on slot 0's CCD and slot 0's CCD team
+            // is substantial (>= 4 cores and >= half of min(nt, 8)) so narrow-CCD masks never
+            // collapse a 16T pool to 2T and migrated callers never thrash a remote CCD!
+            uint32_t eff_nt = nt;
+            if (pool_ccds > 1u && !is_cold && fits_single_ccd_l3(N, shard_bytes) &&
+                slot0_team >= 4u && slot0_team * 2u >= std::min<uint32_t>(nt, 8u) &&
+                slot0_team < nt && pool->caller_on_slot0_ccd()) {
+                eff_nt = slot0_team;
+            }
             const size_t ws_active_cap =
                 (stack_tile >= 64u) ? static_cast<size_t>(eff_nt)
                                     : std::min<size_t>(static_cast<size_t>(eff_nt), max_slabs_64);

@@ -90,6 +90,9 @@ public:
                        std::vector<uint8_t> custom_eval_points = {});
 
     const char* name() const noexcept override { return "Regime0DirectGF256"; }
+    overlap::ByteSpan object_span() const noexcept override {
+        return overlap::make_span(this, sizeof(*this));
+    }
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
     size_t min_shard_alignment() const noexcept override { return 64; }
@@ -163,6 +166,9 @@ public:
                          std::vector<uint16_t> custom_eval_points = {});
 
     const char* name() const noexcept override { return "Regime0DirectGF65536"; }
+    overlap::ByteSpan object_span() const noexcept override {
+        return overlap::make_span(this, sizeof(*this));
+    }
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
     size_t min_shard_alignment() const noexcept override { return 64; }

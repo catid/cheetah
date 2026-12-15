@@ -13048,62 +13048,76 @@ CheetahResult update_parity_delta(const IErasureCodec* codec,
                                   void* const* recovery_data,
                                   PinnedThreadPool* pool) noexcept {
     if (codec == nullptr || K == 0u || R == 0u || shard_index >= K ||
-        buffer_bytes == 0u || (buffer_bytes & 63u) != 0u ||
         old_data == nullptr || new_data == nullptr || recovery_data == nullptr) {
         return CHEETAH_INVALID_ARGUMENT;
     }
+    if (buffer_bytes == 0u || (buffer_bytes & 63u) != 0u) {
+        return CHEETAH_INVALID_SIZE;
+    }
 
-    auto span_ok = [buffer_bytes](const void* p) noexcept -> bool {
-        if (p == nullptr) return false;
+    auto check_buf = [buffer_bytes](const void* p) noexcept -> CheetahResult {
+        if (p == nullptr) return CHEETAH_INVALID_ARGUMENT;
         const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-        return ((a & uintptr_t{63u}) == 0u) &&
-               (a <= std::numeric_limits<uintptr_t>::max() - buffer_bytes);
-    };
-    auto spans_overlap = [buffer_bytes](uintptr_t a, uintptr_t b) noexcept -> bool {
-        return (a < b) ? ((b - a) < buffer_bytes) : ((a - b) < buffer_bytes);
+        if ((a & uintptr_t{63u}) != 0u) return CHEETAH_BAD_ALIGNMENT;
+        if (!overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        return CHEETAH_SUCCESS;
     };
 
-    if (!span_ok(old_data) || !span_ok(new_data)) {
+    if (const CheetahResult rc = check_buf(old_data); rc != CHEETAH_SUCCESS) return rc;
+    if (const CheetahResult rc = check_buf(new_data); rc != CHEETAH_SUCCESS) return rc;
+
+    overlap::ByteSpan rec_arr{};
+    if (!overlap::ptr_array_span(recovery_data, R, rec_arr)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
-    const uintptr_t old_addr = reinterpret_cast<uintptr_t>(old_data);
-    const uintptr_t new_addr = reinterpret_cast<uintptr_t>(new_data);
+    const overlap::ByteSpan old_span = overlap::make_span(old_data, buffer_bytes);
+    const overlap::ByteSpan new_span = overlap::make_span(new_data, buffer_bytes);
+    const overlap::ByteSpan codec_span = codec->object_span();
 
-    // Validate all parity pointers (alignment, wraparound, disjointness from old/new & pairwise).
+    // Validate all parity pointers (null/alignment/span-validity take precedence over overlap,
+    // matching `src/cheetah.cpp`, and check overlap against old/new, `recovery_data[]`, and `*codec`).
     bool mono_asc = true;
     bool mono_desc = true;
+    bool overlap_fail = false;
     uintptr_t prev_addr = 0u;
     for (uint32_t r = 0u; r < R; ++r) {
-        if (!span_ok(recovery_data[r])) return CHEETAH_INVALID_ARGUMENT;
-        const uintptr_t ra = reinterpret_cast<uintptr_t>(recovery_data[r]);
-        if (spans_overlap(ra, old_addr) || spans_overlap(ra, new_addr)) {
-            return CHEETAH_INVALID_ARGUMENT;
+        if (const CheetahResult rc = check_buf(recovery_data[r]); rc != CHEETAH_SUCCESS) {
+            return rc;
+        }
+        const overlap::ByteSpan rs = overlap::make_span(recovery_data[r], buffer_bytes);
+        if (overlap::spans_overlap(rs, old_span) ||
+            overlap::spans_overlap(rs, new_span) ||
+            overlap::spans_overlap(rs, rec_arr) ||
+            overlap::spans_overlap(rs, codec_span)) {
+            overlap_fail = true;
         }
         if (r > 0u) {
-            if (ra <= prev_addr || (ra - prev_addr) < buffer_bytes) mono_asc = false;
-            if (prev_addr <= ra || (prev_addr - ra) < buffer_bytes) mono_desc = false;
+            if (rs.lo <= prev_addr || (rs.lo - prev_addr) < buffer_bytes) mono_asc = false;
+            if (prev_addr <= rs.lo || (prev_addr - rs.lo) < buffer_bytes) mono_desc = false;
         }
-        prev_addr = ra;
+        prev_addr = rs.lo;
+    }
+    if (overlap_fail) {
+        return CHEETAH_INVALID_ARGUMENT;
     }
     if (!mono_asc && !mono_desc && R > 1u) {
-        if (R <= 1024u) {
-            std::array<uintptr_t, 1024> addrs{};
-            for (uint32_t r = 0u; r < R; ++r) {
-                addrs[r] = reinterpret_cast<uintptr_t>(recovery_data[r]);
+        constexpr uint32_t kChunk = 512u;
+        uintptr_t w_chunk[kChunk];
+        for (uint32_t base = 0u; base < R; base += kChunk) {
+            const uint32_t cnt = std::min<uint32_t>(kChunk, R - base);
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                w_chunk[k] = reinterpret_cast<uintptr_t>(recovery_data[base + k]);
             }
-            std::sort(addrs.begin(), addrs.begin() + R);
-            for (uint32_t r = 1u; r < R; ++r) {
-                if ((addrs[r] - addrs[r - 1u]) < buffer_bytes) {
+            overlap::heapsort_uptr(w_chunk, cnt);
+            for (uint32_t k = 1u; k < cnt; ++k) {
+                if ((w_chunk[k] - w_chunk[k - 1u]) < buffer_bytes) {
                     return CHEETAH_INVALID_ARGUMENT;
                 }
             }
-        } else {
-            for (uint32_t r = 0u; r < R; ++r) {
-                const uintptr_t ra = reinterpret_cast<uintptr_t>(recovery_data[r]);
-                for (uint32_t r2 = r + 1u; r2 < R; ++r2) {
-                    if (spans_overlap(ra, reinterpret_cast<uintptr_t>(recovery_data[r2]))) {
-                        return CHEETAH_INVALID_ARGUMENT;
-                    }
+            for (uint32_t j = base + cnt; j < R; ++j) {
+                if (overlap::sorted_overlaps_point(w_chunk, cnt, buffer_bytes,
+                                                   reinterpret_cast<uintptr_t>(recovery_data[j]))) {
+                    return CHEETAH_INVALID_ARGUMENT;
                 }
             }
         }

@@ -42,6 +42,12 @@ enum class Regime1Profile : uint8_t {
     MidRateFull = 3
 };
 
+// Overflow-free check whether an N-shard Regime1 stripe fits comfortably in one 32 MiB CCD L3
+// (~2 MiB working set budget per stripe).
+inline bool fits_single_ccd_l3(uint32_t N, size_t shard_bytes) noexcept {
+    return shard_bytes <= ((size_t{2u} << 20u) / std::max<uint32_t>(1u, N));
+}
+
 // Build a canonical Cantor-8 ScheduleConfig for Regime 1 (N = 1..256, GF(2^8)).
 ScheduleConfig make_default_regime1_config(
     uint32_t N,
@@ -66,6 +72,9 @@ public:
     Regime1GF256LCH& operator=(const Regime1GF256LCH&) = delete;
 
     const char* name() const noexcept override { return "Regime1_LCH_GF256"; }
+    overlap::ByteSpan object_span() const noexcept override {
+        return overlap::make_span(this, sizeof(*this));
+    }
     CodecFamily family() const noexcept override { return CodecFamily::Regime1_LCH_GF256; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
 

@@ -1138,7 +1138,8 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
                                gf256_matmul_dispatch_range(
                                    parity_shards + r0, rcnt, data_shards, cfg_.K,
                                    parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K, off, len,
-                                   cb, /*row0_is_ones=*/(r0 == 0u), /*col0_is_ones=*/true,
+                                   cb, /*row0_is_ones=*/(r0 == 0u && row0_ones_),
+                                   /*col0_is_ones=*/col0_ones_,
                                    /*nt_store=*/use_nt);
                            });
     return CodecStatus::Ok;
@@ -1190,7 +1191,8 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
                                gf256_matmul_dispatch_range(
                                    par_u8 + r0, rcnt, data_u8, cfg_.K,
                                    parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K, off, len,
-                                   cb, /*row0_is_ones=*/(r0 == 0u), /*col0_is_ones=*/true,
+                                   cb, /*row0_is_ones=*/(r0 == 0u && row0_ones_),
+                                   /*col0_is_ones=*/col0_ones_,
                                    /*nt_store=*/use_nt);
                            });
     return CodecStatus::Ok;
@@ -1538,7 +1540,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
             const bool can_merged_1pass =
                 (sd > 0u) &&
                 ((cfg_.K <= 32u && total_dst <= 8u) ||
-                 (shard_bytes >= size_t{4096u} && cfg_.K <= 64u && total_dst <= 16u));
+                 (shard_bytes >= size_t{256u} && cfg_.K <= 64u && total_dst <= 16u));
 
             if (can_merged_1pass) {
                 // C-1: Pre-composed 1-pass M_dec = [B^{-1} A_surv | B^{-1}] (38S -> 14S on 10+4 ed=4!)
@@ -1970,7 +1972,8 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                     gf256_matmul_dispatch_range(
                         dsts, rows, wsrcs, cfg_.K,
                         parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, 0u, slen,
-                        sub_bytes, /*row0_is_ones=*/(r_abs == 0u), /*col0_is_ones=*/true);
+                        sub_bytes, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
+                        /*col0_is_ones=*/col0_ones_);
                     for (uint32_t u = 0u; u < rows; ++u) {
                         const auto* rec_u =
                             static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
@@ -2235,7 +2238,8 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
                                    parity_shards + r0, rcnt, data_shards, cfg_.K,
                                    parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K, alpha_,
                                    off, len, planar_altmap_, cb,
-                                   /*row0_is_ones=*/(r0 == 0u), /*col0_is_ones=*/true);
+                                   /*row0_is_ones=*/(r0 == 0u && row0_ones_),
+                                   /*col0_is_ones=*/col0_ones_);
                            });
     return CodecStatus::Ok;
 }
@@ -2272,7 +2276,8 @@ CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data
                                    par_u8 + r0, rcnt, data_u8, cfg_.K,
                                    parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K, alpha_,
                                    off, len, planar_altmap_, cb,
-                                   /*row0_is_ones=*/(r0 == 0u), /*col0_is_ones=*/true);
+                                   /*row0_is_ones=*/(r0 == 0u && row0_ones_),
+                                   /*col0_is_ones=*/col0_ones_);
                            });
     return CodecStatus::Ok;
 }
@@ -2759,8 +2764,8 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                         gf65536_matmul_dispatch_range(
                             dst5, rows, wsrcs, cfg_.K,
                             parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, alpha_, 0u,
-                            slen, planar_altmap_, kSub, /*row0_is_ones=*/(r_abs == 0u),
-                            /*col0_is_ones=*/true);
+                            slen, planar_altmap_, kSub, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
+                            /*col0_is_ones=*/col0_ones_);
                         for (uint32_t u = 0u; u < rows; ++u) {
                             const auto* rec_u =
                                 static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
@@ -2807,8 +2812,8 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                     gf65536_matmul_dispatch_range(
                         dst2, rows, srcs_buf, cfg_.K,
                         parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, alpha_, off, len,
-                        planar_altmap_, kBigTile, /*row0_is_ones=*/(r_abs == 0u),
-                        /*col0_is_ones=*/true);
+                        planar_altmap_, kBigTile, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
+                        /*col0_is_ones=*/col0_ones_);
                     for (uint32_t u = 0u; u < rows; ++u) {
                         const auto* rec_u =
                             static_cast<const uint8_t*>(recovery_data[r_abs + u]) + base + off;
