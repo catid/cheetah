@@ -2512,6 +2512,15 @@ void bm_advance_specialized(PolyArena& arena,
     Elem* B = reinterpret_cast<Elem*>(arena.ptr_of(st.B.off));
     Elem* T_tmp = reinterpret_cast<Elem*>(arena.ptr_of(st.T_tmp.off));
 
+    if constexpr (Bits == 16u) {
+        if (n_target <= 512u && st.c_len <= 513u && st.b_len <= 513u &&
+            kt != nullptr && kt->berlekamp_massey_gf16 != nullptr) {
+            kt->berlekamp_massey_gf16(C, B, st.c_len, st.b_len, st.L, st.m, st.b_val, st.i_cur,
+                                      S, n_target, ff.alpha);
+            return;
+        }
+    }
+
     uint32_t c_len = st.c_len;
     uint32_t b_len = st.b_len;
     uint32_t L = st.L;
@@ -2545,11 +2554,15 @@ void bm_advance_specialized(PolyArena& arena,
                 }
             }
         } else {
-            for (uint32_t j = 1u; j < c_len; ++j) {
-                const uint32_t cj = C[j];
-                if (cj != 0u) {
-                    const uint32_t sij = S[i - j];
-                    if (sij != 0u) d ^= ff.mul(cj, sij);
+            if (c_len >= 17u && kt != nullptr && kt->bm_dot_gf32 != nullptr && S_rev != nullptr) {
+                d ^= kt->bm_dot_gf32(C + 1u, S_rev + (s_rev_len - i), c_len - 1u, ff.alpha, ff.beta);
+            } else {
+                for (uint32_t j = 1u; j < c_len; ++j) {
+                    const uint32_t cj = C[j];
+                    if (cj != 0u) {
+                        const uint32_t sij = S[i - j];
+                        if (sij != 0u) d ^= ff.mul(cj, sij);
+                    }
                 }
             }
         }
@@ -2586,9 +2599,13 @@ void bm_advance_specialized(PolyArena& arena,
                     }
                 }
             } else {
-                for (uint32_t j = 0u; j < b_len; ++j) {
-                    const uint32_t bj = B[j];
-                    if (bj != 0u) C[j + m] = static_cast<Elem>(C[j + m] ^ ff.mul(coef, bj));
+                if (b_len >= 16u && kt != nullptr && kt->bm_axpy_gf32 != nullptr) {
+                    kt->bm_axpy_gf32(C + m, B, b_len, coef, ff.alpha, ff.beta);
+                } else {
+                    for (uint32_t j = 0u; j < b_len; ++j) {
+                        const uint32_t bj = B[j];
+                        if (bj != 0u) C[j + m] = static_cast<Elem>(C[j + m] ^ ff.mul(coef, bj));
+                    }
                 }
             }
             while (c_len > 0u && C[c_len - 1u] == 0u) --c_len;
@@ -2773,17 +2790,23 @@ bool adaptive_prefix_berlekamp_massey(PolyArena& arena,
     }
 
     // Build contiguous reversed prefix `S_rev[k] = T_raw[p_max - 1 - k]` once in L1D stack
-    // (<= 2 KiB) so SIMD `bm_dot_gf{8,16}` runs contiguously across `C[1..c_len-1]`!
-    alignas(64) uint16_t s_rev_buf[kPrefixBmLen];
+    // (<= 4 KiB) so SIMD `bm_dot_gf{8,16,32}` runs contiguously across `C[1..c_len-1]`!
+    alignas(64) uint32_t s_rev_buf[kPrefixBmLen];
     const uint8_t* s_rev_raw = nullptr;
     if (fft.kt != nullptr) {
         if (arena.f.bits == 8u && fft.kt->bm_dot_gf8 != nullptr && p_max >= 33u) {
             uint8_t* rev8 = reinterpret_cast<uint8_t*>(s_rev_buf);
             for (uint32_t k = 0u; k < p_max; ++k) rev8[k] = T_raw[p_max - 1u - k];
             s_rev_raw = rev8;
-        } else if (arena.f.bits == 16u && fft.kt->bm_dot_gf16 != nullptr && p_max >= 17u) {
+        } else if (arena.f.bits == 16u && fft.kt->bm_dot_gf16 != nullptr && p_max >= 17u &&
+                   !(fft.kt->berlekamp_massey_gf16 != nullptr && p_max <= 512u)) {
+            uint16_t* rev16 = reinterpret_cast<uint16_t*>(s_rev_buf);
             const uint16_t* t16 = reinterpret_cast<const uint16_t*>(T_raw);
-            for (uint32_t k = 0u; k < p_max; ++k) s_rev_buf[k] = t16[p_max - 1u - k];
+            for (uint32_t k = 0u; k < p_max; ++k) rev16[k] = t16[p_max - 1u - k];
+            s_rev_raw = reinterpret_cast<const uint8_t*>(rev16);
+        } else if (arena.f.bits == 32u && fft.kt->bm_dot_gf32 != nullptr && p_max >= 17u) {
+            const uint32_t* t32 = reinterpret_cast<const uint32_t*>(T_raw);
+            for (uint32_t k = 0u; k < p_max; ++k) s_rev_buf[k] = t32[p_max - 1u - k];
             s_rev_raw = reinterpret_cast<const uint8_t*>(s_rev_buf);
         }
     }
@@ -5778,6 +5801,108 @@ inline void dispatch_scale_row(const ShardECModel& model,
     }
 }
 
+// Fused up-to-4-row constant-scalar multiply / multiply-accumulate from ONE shared `src`.
+inline void dispatch_scale4_row(const ShardECModel& model,
+                                const ShardECKernelTable& kt,
+                                uint8_t* const dsts[4],
+                                const uint32_t cs[4],
+                                uint32_t n_dst,
+                                const uint8_t* __restrict src,
+                                size_t len,
+                                bool xor_acc) noexcept {
+    if (n_dst == 0u) return;
+    if (n_dst == 1u) {
+        dispatch_scale_row(model, kt, dsts[0], src, len, cs[0], xor_acc);
+        return;
+    }
+    if (xor_acc) {
+        uint8_t* p_dsts[4];
+        uint32_t p_cs[4];
+        uint32_t pn = 0u;
+        for (uint32_t k = 0u; k < n_dst; ++k) {
+            if (cs[k] != 0u) {
+                p_dsts[pn] = dsts[k];
+                p_cs[pn] = cs[k];
+                ++pn;
+            }
+        }
+        if (pn == 0u) return;
+        if (pn == 1u) {
+            dispatch_scale_row(model, kt, p_dsts[0], src, len, p_cs[0], true);
+            return;
+        }
+        if (model.f.bits == 8u && kt.scale4_gf8 != nullptr) {
+            const uint8_t c8[4] = {
+                static_cast<uint8_t>(p_cs[0]),
+                static_cast<uint8_t>(p_cs[1]),
+                static_cast<uint8_t>(pn > 2u ? p_cs[2] : 0u),
+                static_cast<uint8_t>(pn > 3u ? p_cs[3] : 0u)
+            };
+            kt.scale4_gf8(p_dsts, c8, pn, src, len, true);
+            return;
+        }
+        if (model.f.bits == 16u && kt.scale4_gf16 != nullptr) {
+            const uint16_t c16[4] = {
+                static_cast<uint16_t>(p_cs[0]),
+                static_cast<uint16_t>(p_cs[1]),
+                static_cast<uint16_t>(pn > 2u ? p_cs[2] : 0u),
+                static_cast<uint16_t>(pn > 3u ? p_cs[3] : 0u)
+            };
+            kt.scale4_gf16(p_dsts, c16, pn, src, len,
+                           model.f.alpha, model.desc.planar_altmap, true);
+            return;
+        }
+        if (model.f.bits == 32u && kt.scale4_gf32 != nullptr) {
+            const uint32_t c32[4] = {
+                p_cs[0],
+                p_cs[1],
+                (pn > 2u) ? p_cs[2] : 0u,
+                (pn > 3u) ? p_cs[3] : 0u
+            };
+            kt.scale4_gf32(p_dsts, c32, pn, src, len, model.f.alpha, model.f.beta, true);
+            return;
+        }
+        for (uint32_t k = 0u; k < pn; ++k) {
+            dispatch_scale_row(model, kt, p_dsts[k], src, len, p_cs[k], true);
+        }
+        return;
+    }
+    if (model.f.bits == 8u && kt.scale4_gf8 != nullptr) {
+        const uint8_t c8[4] = {
+            static_cast<uint8_t>(cs[0]),
+            static_cast<uint8_t>(cs[1]),
+            static_cast<uint8_t>(n_dst > 2u ? cs[2] : 0u),
+            static_cast<uint8_t>(n_dst > 3u ? cs[3] : 0u)
+        };
+        kt.scale4_gf8(dsts, c8, n_dst, src, len, false);
+        return;
+    }
+    if (model.f.bits == 16u && kt.scale4_gf16 != nullptr) {
+        const uint16_t c16[4] = {
+            static_cast<uint16_t>(cs[0]),
+            static_cast<uint16_t>(cs[1]),
+            static_cast<uint16_t>(n_dst > 2u ? cs[2] : 0u),
+            static_cast<uint16_t>(n_dst > 3u ? cs[3] : 0u)
+        };
+        kt.scale4_gf16(dsts, c16, n_dst, src, len,
+                       model.f.alpha, model.desc.planar_altmap, false);
+        return;
+    }
+    if (model.f.bits == 32u && kt.scale4_gf32 != nullptr) {
+        const uint32_t c32[4] = {
+            cs[0],
+            cs[1],
+            (n_dst > 2u) ? cs[2] : 0u,
+            (n_dst > 3u) ? cs[3] : 0u
+        };
+        kt.scale4_gf32(dsts, c32, n_dst, src, len, model.f.alpha, model.f.beta, false);
+        return;
+    }
+    for (uint32_t k = 0u; k < n_dst; ++k) {
+        dispatch_scale_row(model, kt, dsts[k], src, len, cs[k], false);
+    }
+}
+
 // Fused read-only check (`C-4a`): returns true iff `(coef * src) == cmp` across `[0, len)`.
 // Dispatches nullable `kt.scale_xor_cmp_gf{8,16,32}` with 4 KiB stack fallback when nullptr.
 inline bool dispatch_scale_xor_cmp(const ShardECModel& model,
@@ -5840,6 +5965,11 @@ inline bool dispatch_scale2_xor_cmp(const ShardECModel& model,
             return kt.scale2_xor_cmp_gf16(src0, src1, cmp, len,
                                           static_cast<uint16_t>(c0), static_cast<uint16_t>(c1),
                                           model.f.alpha, model.desc.planar_altmap) == 0u;
+        }
+    } else {
+        if (kt.scale2_xor_cmp_gf32 != nullptr) {
+            return kt.scale2_xor_cmp_gf32(src0, src1, cmp, len, c0, c1,
+                                          model.f.alpha, model.f.beta) == 0u;
         }
     }
     alignas(64) uint8_t tmp[4096];
@@ -6309,7 +6439,12 @@ void slab_lch_sub_fft(const ShardECModel& model,
                 kt.mem_xor(base_lo, base_hi, span);
             }
         } else if (can_coalesce) {
-            if (!inverse) {
+            if (model.f.bits == 8u && kt.r2_bfly_gf8 != nullptr) {
+                kt.r2_bfly_gf8(base_lo, base_hi, span, static_cast<uint8_t>(tw), inverse);
+            } else if (model.f.bits == 16u && kt.r2_bfly_gf16 != nullptr) {
+                kt.r2_bfly_gf16(base_lo, base_hi, span, static_cast<uint16_t>(tw),
+                                model.f.alpha, model.desc.planar_altmap, inverse);
+            } else if (!inverse) {
                 dispatch_scale_row(model, kt, base_lo, base_hi, span, tw, true);
                 kt.mem_xor(base_hi, base_lo, span);
             } else {
@@ -6320,7 +6455,12 @@ void slab_lch_sub_fft(const ShardECModel& model,
             for (uint32_t i = 0u; i < half; ++i) {
                 uint8_t* lo = base_lo + static_cast<size_t>(i) * stride;
                 uint8_t* hi = base_hi + static_cast<size_t>(i) * stride;
-                if (!inverse) {
+                if (model.f.bits == 8u && kt.r2_bfly_gf8 != nullptr) {
+                    kt.r2_bfly_gf8(lo, hi, stride, static_cast<uint8_t>(tw), inverse);
+                } else if (model.f.bits == 16u && kt.r2_bfly_gf16 != nullptr) {
+                    kt.r2_bfly_gf16(lo, hi, stride, static_cast<uint16_t>(tw),
+                                    model.f.alpha, model.desc.planar_altmap, inverse);
+                } else if (!inverse) {
                     dispatch_scale_row(model, kt, lo, hi, stride, tw, true);
                     kt.mem_xor(hi, lo, stride);
                 } else {
@@ -7179,24 +7319,89 @@ void nw6_apply_ut_vec_rec(const ShardECModel& model,
 
     if (nd.left < 0) {
         const uint8_t* w_tbl = tv.tree_syms + static_cast<size_t>(nd.tbl_off) * sb;
-        uint8_t* row_out = work_top;
-        for (uint32_t i = 0u; i < nd.cnt; ++i) {
+        uint32_t i = 0u;
+        while (i < nd.cnt) {
+            if (i + 4u <= nd.cnt) {
+                const uint32_t d0 = sup.u_data[nd.lo + i + 0u];
+                const uint32_t d1 = sup.u_data[nd.lo + i + 1u];
+                const uint32_t d2 = sup.u_data[nd.lo + i + 2u];
+                const uint32_t d3 = sup.u_data[nd.lo + i + 3u];
+                const bool all_present = (orig_shards[d0] != nullptr) && (orig_shards[d1] != nullptr) &&
+                                         (orig_shards[d2] != nullptr) && (orig_shards[d3] != nullptr);
+                const bool all_erased = (orig_shards[d0] == nullptr) && (orig_shards[d1] == nullptr) &&
+                                        (orig_shards[d2] == nullptr) && (orig_shards[d3] == nullptr);
+                if (all_present) {
+                    uint8_t* dsts[4] = {
+                        static_cast<uint8_t*>(orig_shards[d0]) + chunk_abs,
+                        static_cast<uint8_t*>(orig_shards[d1]) + chunk_abs,
+                        static_cast<uint8_t*>(orig_shards[d2]) + chunk_abs,
+                        static_cast<uint8_t*>(orig_shards[d3]) + chunk_abs
+                    };
+                    for (uint32_t b = 0u; b < g; ++b) {
+                        const uint32_t cs[4] = {
+                            f.load_sym(w_tbl, static_cast<size_t>(i + 0u) * g + b),
+                            f.load_sym(w_tbl, static_cast<size_t>(i + 1u) * g + b),
+                            f.load_sym(w_tbl, static_cast<size_t>(i + 2u) * g + b),
+                            f.load_sym(w_tbl, static_cast<size_t>(i + 3u) * g + b)
+                        };
+                        if ((cs[0] | cs[1] | cs[2] | cs[3]) == 0u) continue;
+                        dispatch_scale4_row(model, kt, dsts, cs, 4u,
+                                            eta_in + static_cast<size_t>(b) * chunk_len,
+                                            chunk_len, /*xor_acc=*/true);
+                    }
+                    i += 4u;
+                    continue;
+                }
+                if (all_erased) {
+                    uint8_t* dsts[4] = {
+                        static_cast<uint8_t*>(rec_orig[d0]) + chunk_abs,
+                        static_cast<uint8_t*>(rec_orig[d1]) + chunk_abs,
+                        static_cast<uint8_t*>(rec_orig[d2]) + chunk_abs,
+                        static_cast<uint8_t*>(rec_orig[d3]) + chunk_abs
+                    };
+                    if (g == 0u) {
+                        for (uint32_t k = 0u; k < 4u; ++k) std::memset(dsts[k], 0, chunk_len);
+                    } else {
+                        for (uint32_t b = 0u; b < g; ++b) {
+                            const uint32_t cs[4] = {
+                                f.load_sym(w_tbl, static_cast<size_t>(i + 0u) * g + b),
+                                f.load_sym(w_tbl, static_cast<size_t>(i + 1u) * g + b),
+                                f.load_sym(w_tbl, static_cast<size_t>(i + 2u) * g + b),
+                                f.load_sym(w_tbl, static_cast<size_t>(i + 3u) * g + b)
+                            };
+                            if (b > 0u && (cs[0] | cs[1] | cs[2] | cs[3]) == 0u) continue;
+                            dispatch_scale4_row(model, kt, dsts, cs, 4u,
+                                                eta_in + static_cast<size_t>(b) * chunk_len,
+                                                chunk_len, /*xor_acc=*/(b > 0u));
+                        }
+                    }
+                    i += 4u;
+                    continue;
+                }
+            }
             const uint32_t u_pos = nd.lo + i;
-            bool first = true;
-            for (uint32_t b = 0u; b < g; ++b) {
-                const uint32_t coef = f.load_sym(w_tbl, static_cast<size_t>(i) * g + b);
-                if (coef == 0u) continue;
-                const uint8_t* src = eta_in + static_cast<size_t>(b) * chunk_len;
-                dispatch_scale_row(model, kt, row_out, src, chunk_len, coef, !first);
-                first = false;
-            }
-            if (first) std::memset(row_out, 0, chunk_len);
             const uint32_t d = sup.u_data[u_pos];
-            if (orig_shards[d] == nullptr) {
-                std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + chunk_abs, row_out, chunk_len);
+            if (orig_shards[d] != nullptr) {
+                uint8_t* dst = static_cast<uint8_t*>(orig_shards[d]) + chunk_abs;
+                for (uint32_t b = 0u; b < g; ++b) {
+                    const uint32_t coef = f.load_sym(w_tbl, static_cast<size_t>(i) * g + b);
+                    if (coef == 0u) continue;
+                    dispatch_scale_row(model, kt, dst, eta_in + static_cast<size_t>(b) * chunk_len,
+                                       chunk_len, coef, /*xor_acc=*/true);
+                }
             } else {
-                kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + chunk_abs, row_out, chunk_len);
+                uint8_t* dst = static_cast<uint8_t*>(rec_orig[d]) + chunk_abs;
+                bool first = true;
+                for (uint32_t b = 0u; b < g; ++b) {
+                    const uint32_t coef = f.load_sym(w_tbl, static_cast<size_t>(i) * g + b);
+                    if (coef == 0u) continue;
+                    dispatch_scale_row(model, kt, dst, eta_in + static_cast<size_t>(b) * chunk_len,
+                                       chunk_len, coef, !first);
+                    first = false;
+                }
+                if (first) std::memset(dst, 0, chunk_len);
             }
+            ++i;
         }
         return;
     }
@@ -7400,7 +7605,9 @@ bool prepare_support_tables(const ShardECModel& model,
                             const uint32_t* cand_err,
                             uint32_t e_cnt,
                             SupportState& sup,
-                            PinnedThreadPool* pool) noexcept {
+                            PinnedThreadPool* pool,
+                            const uint8_t* cached_monic_lam = nullptr,
+                            uint32_t cached_monic_deg = 0u) noexcept {
     const FieldOps& f = model.f;
     const size_t sb = f.sym_bytes;
     const uint32_t K = model.K;
@@ -7625,8 +7832,23 @@ bool prepare_support_tables(const ShardECModel& model,
         }
 
         uint8_t lead_st = 0u;
-        build_monic_locator_cantor(f, ws.ov3a_loc_roots, E, T,
-                                   ws.ov3a_loc_scratch, ws.ov3a_loc_lam_poly, lead_st, &kt, pool);
+        if (cached_monic_lam != nullptr && cached_monic_deg == E && E > 0u && E < T &&
+            s_D == 0u && s_P == 0u && !model.desc.has_spillover && R == T) {
+            // Direct Monic Locator Reuse: `tilde_lam(X)` from single-shot BM+locate_roots is
+            // already the exact monic polynomial `prod_{r in u_data U u_par} (X ^ alpha(r))`!
+            // Skip the O(E log^2 E) subproduct tree completely and run one truncated M2C.
+            const size_t copy_bytes = static_cast<size_t>(E + 1u) * sb;
+            std::memcpy(ws.ov3a_loc_lam_poly, cached_monic_lam, copy_bytes);
+            if (E + 1u < T) {
+                std::memset(ws.ov3a_loc_lam_poly + copy_bytes, 0,
+                            static_cast<size_t>(T - (E + 1u)) * sb);
+            }
+            const uint32_t m2c_sz = std::min<uint32_t>(T, next_pow2_u32(E + 1u));
+            monomial_to_cantor_inplace_typed(f, ws.ov3a_loc_lam_poly, m2c_sz, &kt, pool);
+        } else {
+            build_monic_locator_cantor(f, ws.ov3a_loc_roots, E, T,
+                                       ws.ov3a_loc_scratch, ws.ov3a_loc_lam_poly, lead_st, &kt, pool);
+        }
 
         // Evaluate Lambda(w_r) on Block 0 -> Region A `lam_par[0..R-1]`
         FastCantorCtx ctx0{};
@@ -7941,7 +8163,9 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
                                size_t row_stride,
                                size_t row_rel_off,
                                size_t slen,
-                               PinnedThreadPool* pool) noexcept {
+                               PinnedThreadPool* pool,
+                               bool& out_slab1_ready) noexcept {
+    out_slab1_ready = false;
     const uint32_t R = model.R;
     const uint32_t m_D = sup.m_D;
     const uint32_t m_P = sup.m_P;
@@ -8040,54 +8264,108 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
     auto verify_rows_sub = [&](uint32_t r_lo, uint32_t r_hi,
                                const uint8_t* ed_ptr,
                                size_t rel, size_t sub_len, size_t lane_bias,
-                               uint8_t* worker_row,
+                               uint8_t* worker_row, size_t worker_row_cap,
                                std::atomic<uint64_t>& min_key) noexcept {
         uint32_t up_i = static_cast<uint32_t>(
             std::lower_bound(sup.u_par, sup.u_par + m_P, r_lo) - sup.u_par);
+        const size_t strip_cap = (worker_row_cap >= size_t{4096u}) ? size_t{1024u} : size_t{256u};
 
         if (!model.is_direct && sup.path_a_g_cache != nullptr) {
             // Cached Mode-2 persistent Region-A G[r, 0..m_D) lookup (0 batch_inv, 0 Cantor eval!)
-            for (uint32_t r = r_lo; r < r_hi; ++r) {
-                if (up_i < m_P && sup.u_par[up_i] == r) {
-                    ++up_i;
+            uint32_t batch_r[4];
+            size_t batch_base[4];
+            uint32_t r = r_lo;
+            while (r < r_hi) {
+                if (m_D >= 2u && sub_len >= pkt) {
+                    uint32_t cnt4 = 0u;
+                    while (r < r_hi && cnt4 < 4u) {
+                        if (up_i < m_P && sup.u_par[up_i] == r) { ++up_i; ++r; continue; }
+                        batch_r[cnt4] = r;
+                        batch_base[cnt4] = static_cast<size_t>(r - sup.path_a_g_start) * m_D;
+                        ++cnt4;
+                        ++r;
+                    }
+                    if (cnt4 == 0u) break;
+                    if (cnt4 == 4u) {
+                        uint8_t* wr[4] = {
+                            worker_row + size_t{0u} * strip_cap,
+                            worker_row + size_t{1u} * strip_cap,
+                            worker_row + size_t{2u} * strip_cap,
+                            worker_row + size_t{3u} * strip_cap
+                        };
+                        const uint8_t* syn4[4] = {
+                            syn_buf + static_cast<size_t>(batch_r[0]) * row_stride + row_rel_off + rel,
+                            syn_buf + static_cast<size_t>(batch_r[1]) * row_stride + row_rel_off + rel,
+                            syn_buf + static_cast<size_t>(batch_r[2]) * row_stride + row_rel_off + rel,
+                            syn_buf + static_cast<size_t>(batch_r[3]) * row_stride + row_rel_off + rel
+                        };
+                        for (size_t pos = 0u; pos < sub_len;) {
+                            const size_t take = std::min<size_t>(strip_cap, sub_len - pos);
+                            for (uint32_t b = 0u; b < m_D; ++b) {
+                                const uint32_t g4[4] = {
+                                    model.f.load_sym(sup.path_a_g_cache, batch_base[0] + b),
+                                    model.f.load_sym(sup.path_a_g_cache, batch_base[1] + b),
+                                    model.f.load_sym(sup.path_a_g_cache, batch_base[2] + b),
+                                    model.f.load_sym(sup.path_a_g_cache, batch_base[3] + b)
+                                };
+                                if (b > 0u && (g4[0] | g4[1] | g4[2] | g4[3]) == 0u) continue;
+                                dispatch_scale4_row(model, kt, wr, g4, 4u,
+                                                    ed_ptr + static_cast<size_t>(b) * sub_len + pos,
+                                                    take, /*xor_acc=*/(b > 0u));
+                            }
+                            for (uint32_t k = 0u; k < 4u; ++k) {
+                                if (kt.xor_cmp_or_reduce(wr[k], syn4[k] + pos, take) != 0u) {
+                                    const size_t lane = dispatch_first_diff_lane(model, kt, wr[k], syn4[k] + pos, take);
+                                    if (lane != kNoBadLane) {
+                                        atomic_min_key_update(min_key, lane_bias + (pos / sb) + lane, batch_r[k]);
+                                    }
+                                }
+                            }
+                            pos += take;
+                        }
+                        continue;
+                    }
+                    for (uint32_t k = 0u; k < cnt4; ++k) {
+                        const uint32_t ri = batch_r[k];
+                        const uint8_t* syn_r = syn_buf + static_cast<size_t>(ri) * row_stride + row_rel_off + rel;
+                        bool first = true;
+                        for (uint32_t b = 0u; b < m_D; ++b) {
+                            const uint32_t g_rb = model.f.load_sym(sup.path_a_g_cache, batch_base[k] + b);
+                            if (g_rb == 0u) continue;
+                            dispatch_scale_row(model, kt, worker_row,
+                                               ed_ptr + static_cast<size_t>(b) * sub_len,
+                                               sub_len, g_rb, !first);
+                            first = false;
+                        }
+                        if (first) std::memset(worker_row, 0, sub_len);
+                        if (kt.xor_cmp_or_reduce(worker_row, syn_r, sub_len) != 0u) {
+                            const size_t lane = dispatch_first_diff_lane(model, kt, worker_row, syn_r, sub_len);
+                            if (lane != kNoBadLane) atomic_min_key_update(min_key, lane_bias + lane, ri);
+                        }
+                    }
                     continue;
                 }
+                if (up_i < m_P && sup.u_par[up_i] == r) { ++up_i; ++r; continue; }
                 const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
                 const size_t row_base = static_cast<size_t>(r - sup.path_a_g_start) * m_D;
-                if (m_D == 1u) {
-                    const uint32_t g0 = model.f.load_sym(sup.path_a_g_cache, row_base);
+                const uint32_t g0 = model.f.load_sym(sup.path_a_g_cache, row_base);
+                if (!dispatch_scale_xor_cmp(model, kt, ed_ptr, syn_r, sub_len, g0)) {
                     const uint8_t* cmp_ptr = worker_row;
                     if (g0 == 1u) {
                         cmp_ptr = ed_ptr;
                     } else {
                         dispatch_scale_row(model, kt, worker_row, ed_ptr, sub_len, g0, false);
                     }
-                    if (kt.xor_cmp_or_reduce(cmp_ptr, syn_r, sub_len) != 0u) {
-                        const size_t lane = dispatch_first_diff_lane(model, kt, cmp_ptr, syn_r, sub_len);
-                        if (lane != kNoBadLane) atomic_min_key_update(min_key, lane_bias + lane, r);
-                    }
-                } else {
-                    bool first = true;
-                    for (uint32_t b = 0u; b < m_D; ++b) {
-                        const uint32_t g_rb = model.f.load_sym(sup.path_a_g_cache, row_base + b);
-                        if (g_rb == 0u) continue;
-                        dispatch_scale_row(model, kt, worker_row,
-                                           ed_ptr + static_cast<size_t>(b) * sub_len,
-                                           sub_len, g_rb, !first);
-                        first = false;
-                    }
-                    if (first) std::memset(worker_row, 0, sub_len);
-                    if (kt.xor_cmp_or_reduce(worker_row, syn_r, sub_len) != 0u) {
-                        const size_t lane = dispatch_first_diff_lane(model, kt, worker_row, syn_r, sub_len);
-                        if (lane != kNoBadLane) atomic_min_key_update(min_key, lane_bias + lane, r);
-                    }
+                    const size_t lane = dispatch_first_diff_lane(model, kt, cmp_ptr, syn_r, sub_len);
+                    if (lane != kNoBadLane) atomic_min_key_update(min_key, lane_bias + lane, r);
                 }
+                ++r;
             }
             return;
         }
 
         if (!model.is_direct) {
-            constexpr uint32_t kRowBatch = 64u;
+            constexpr uint32_t kRowBatch = 16u;
             std::array<uint32_t, kRowBatch> b_rows{};
             std::array<uint32_t, kRowBatch> b_rf_num{};
             std::array<uint32_t, kRowBatch * (kPathAMaxTargets + 1u)> b_vals{};
@@ -8150,7 +8428,52 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
                 model.f.batch_inv(b_vals.data(), b_invs.data(), b_scr.data(), tot_inv);
                 const size_t rf_off = static_cast<size_t>(cnt) * m_D;
 
-                for (uint32_t i = 0u; i < cnt; ++i) {
+                uint32_t i = 0u;
+                if (m_D >= 2u && sub_len >= pkt) {
+                    uint8_t* wr[4] = {
+                        worker_row + size_t{0u} * strip_cap,
+                        worker_row + size_t{1u} * strip_cap,
+                        worker_row + size_t{2u} * strip_cap,
+                        worker_row + size_t{3u} * strip_cap
+                    };
+                    while (i + 4u <= cnt) {
+                        uint32_t rf4[4];
+                        const uint8_t* syn4[4];
+                        uint32_t g_mat[4][kPathAMaxTargets];
+                        for (uint32_t k = 0u; k < 4u; ++k) {
+                            const uint32_t ri = b_rows[i + k];
+                            rf4[k] = lch_need_rf_inv
+                                         ? model.f.mul(b_rf_num[i + k], b_invs[rf_off + i + k])
+                                         : b_rf_num[i + k];
+                            syn4[k] = syn_buf + static_cast<size_t>(ri) * row_stride + row_rel_off + rel;
+                            const uint32_t* inv_row = b_invs.data() + static_cast<size_t>(i + k) * m_D;
+                            for (uint32_t b = 0u; b < m_D; ++b) {
+                                g_mat[k][b] = model.f.mul(model.f.mul(cached_tf[b], rf4[k]), inv_row[b]);
+                            }
+                        }
+                        for (size_t pos = 0u; pos < sub_len;) {
+                            const size_t take = std::min<size_t>(strip_cap, sub_len - pos);
+                            for (uint32_t b = 0u; b < m_D; ++b) {
+                                const uint32_t g4[4] = {g_mat[0][b], g_mat[1][b], g_mat[2][b], g_mat[3][b]};
+                                if (b > 0u && (g4[0] | g4[1] | g4[2] | g4[3]) == 0u) continue;
+                                dispatch_scale4_row(model, kt, wr, g4, 4u,
+                                                    ed_ptr + static_cast<size_t>(b) * sub_len + pos,
+                                                    take, /*xor_acc=*/(b > 0u));
+                            }
+                            for (uint32_t k = 0u; k < 4u; ++k) {
+                                if (kt.xor_cmp_or_reduce(wr[k], syn4[k] + pos, take) != 0u) {
+                                    const size_t lane = dispatch_first_diff_lane(model, kt, wr[k], syn4[k] + pos, take);
+                                    if (lane != kNoBadLane) {
+                                        atomic_min_key_update(min_key, lane_bias + (pos / sb) + lane, b_rows[i + k]);
+                                    }
+                                }
+                            }
+                            pos += take;
+                        }
+                        i += 4u;
+                    }
+                }
+                for (; i < cnt; ++i) {
                     const uint32_t ri = b_rows[i];
                     const uint32_t rf = lch_need_rf_inv
                                             ? model.f.mul(b_rf_num[i], b_invs[rf_off + i])
@@ -8160,13 +8483,13 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
 
                     if (m_D == 1u) {
                         const uint32_t g0 = model.f.mul(model.f.mul(cached_tf[0], rf), inv_row[0]);
-                        const uint8_t* cmp_ptr = worker_row;
-                        if (g0 == 1u) {
-                            cmp_ptr = ed_ptr;
-                        } else {
-                            dispatch_scale_row(model, kt, worker_row, ed_ptr, sub_len, g0, false);
-                        }
-                        if (kt.xor_cmp_or_reduce(cmp_ptr, syn_r, sub_len) != 0u) {
+                        if (!dispatch_scale_xor_cmp(model, kt, ed_ptr, syn_r, sub_len, g0)) {
+                            const uint8_t* cmp_ptr = worker_row;
+                            if (g0 == 1u) {
+                                cmp_ptr = ed_ptr;
+                            } else {
+                                dispatch_scale_row(model, kt, worker_row, ed_ptr, sub_len, g0, false);
+                            }
                             const size_t lane = dispatch_first_diff_lane(model, kt, cmp_ptr, syn_r, sub_len);
                             if (lane != kNoBadLane) atomic_min_key_update(min_key, lane_bias + lane, ri);
                         }
@@ -8192,40 +8515,89 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
         }
 
         // DirectGF8 / DirectGF16 check rows
-        for (uint32_t r = r_lo; r < r_hi; ++r) {
-            if (up_i < m_P && sup.u_par[up_i] == r) {
-                ++up_i;
+        uint32_t r = r_lo;
+        while (r < r_hi) {
+            if (m_D >= 2u && sub_len >= pkt) {
+                uint32_t batch_r[4];
+                uint32_t cnt4 = 0u;
+                while (r < r_hi && cnt4 < 4u) {
+                    if (up_i < m_P && sup.u_par[up_i] == r) { ++up_i; ++r; continue; }
+                    batch_r[cnt4++] = r++;
+                }
+                if (cnt4 == 0u) break;
+                if (cnt4 == 4u) {
+                    uint8_t* wr[4] = {
+                        worker_row + size_t{0u} * strip_cap,
+                        worker_row + size_t{1u} * strip_cap,
+                        worker_row + size_t{2u} * strip_cap,
+                        worker_row + size_t{3u} * strip_cap
+                    };
+                    const uint8_t* syn4[4] = {
+                        syn_buf + static_cast<size_t>(batch_r[0]) * row_stride + row_rel_off + rel,
+                        syn_buf + static_cast<size_t>(batch_r[1]) * row_stride + row_rel_off + rel,
+                        syn_buf + static_cast<size_t>(batch_r[2]) * row_stride + row_rel_off + rel,
+                        syn_buf + static_cast<size_t>(batch_r[3]) * row_stride + row_rel_off + rel
+                    };
+                    for (size_t pos = 0u; pos < sub_len;) {
+                        const size_t take = std::min<size_t>(strip_cap, sub_len - pos);
+                        for (uint32_t b = 0u; b < m_D; ++b) {
+                            const uint32_t g4[4] = {
+                                model.g_entry(batch_r[0], sup.u_data[b]),
+                                model.g_entry(batch_r[1], sup.u_data[b]),
+                                model.g_entry(batch_r[2], sup.u_data[b]),
+                                model.g_entry(batch_r[3], sup.u_data[b])
+                            };
+                            if (b > 0u && (g4[0] | g4[1] | g4[2] | g4[3]) == 0u) continue;
+                            dispatch_scale4_row(model, kt, wr, g4, 4u,
+                                                ed_ptr + static_cast<size_t>(b) * sub_len + pos,
+                                                take, /*xor_acc=*/(b > 0u));
+                        }
+                        for (uint32_t k = 0u; k < 4u; ++k) {
+                            if (kt.xor_cmp_or_reduce(wr[k], syn4[k] + pos, take) != 0u) {
+                                const size_t lane = dispatch_first_diff_lane(model, kt, wr[k], syn4[k] + pos, take);
+                                if (lane != kNoBadLane) {
+                                    atomic_min_key_update(min_key, lane_bias + (pos / sb) + lane, batch_r[k]);
+                                }
+                            }
+                        }
+                        pos += take;
+                    }
+                    continue;
+                }
+                for (uint32_t k = 0u; k < cnt4; ++k) {
+                    const uint32_t ri = batch_r[k];
+                    const uint8_t* syn_r = syn_buf + static_cast<size_t>(ri) * row_stride + row_rel_off + rel;
+                    bool first = true;
+                    for (uint32_t b = 0u; b < m_D; ++b) {
+                        const uint32_t g_rb = model.g_entry(ri, sup.u_data[b]);
+                        if (g_rb == 0u) continue;
+                        dispatch_scale_row(model, kt, worker_row,
+                                           ed_ptr + static_cast<size_t>(b) * sub_len,
+                                           sub_len, g_rb, !first);
+                        first = false;
+                    }
+                    if (first) std::memset(worker_row, 0, sub_len);
+                    if (kt.xor_cmp_or_reduce(worker_row, syn_r, sub_len) != 0u) {
+                        const size_t lane = dispatch_first_diff_lane(model, kt, worker_row, syn_r, sub_len);
+                        if (lane != kNoBadLane) atomic_min_key_update(min_key, lane_bias + lane, ri);
+                    }
+                }
                 continue;
             }
+            if (up_i < m_P && sup.u_par[up_i] == r) { ++up_i; ++r; continue; }
             const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
-            if (m_D == 1u) {
-                const uint32_t g0 = model.g_entry(r, sup.u_data[0]);
+            const uint32_t g0 = model.g_entry(r, sup.u_data[0]);
+            if (!dispatch_scale_xor_cmp(model, kt, ed_ptr, syn_r, sub_len, g0)) {
                 const uint8_t* cmp_ptr = worker_row;
                 if (g0 == 1u) {
                     cmp_ptr = ed_ptr;
                 } else {
                     dispatch_scale_row(model, kt, worker_row, ed_ptr, sub_len, g0, false);
                 }
-                if (kt.xor_cmp_or_reduce(cmp_ptr, syn_r, sub_len) != 0u) {
-                    const size_t lane = dispatch_first_diff_lane(model, kt, cmp_ptr, syn_r, sub_len);
-                    if (lane != kNoBadLane) atomic_min_key_update(min_key, lane_bias + lane, r);
-                }
-                continue;
-            }
-            bool first = true;
-            for (uint32_t b = 0u; b < m_D; ++b) {
-                const uint32_t g_rb = model.g_entry(r, sup.u_data[b]);
-                if (g_rb == 0u) continue;
-                dispatch_scale_row(model, kt, worker_row,
-                                   ed_ptr + static_cast<size_t>(b) * sub_len,
-                                   sub_len, g_rb, !first);
-                first = false;
-            }
-            if (first) std::memset(worker_row, 0, sub_len);
-            if (kt.xor_cmp_or_reduce(worker_row, syn_r, sub_len) != 0u) {
-                const size_t lane = dispatch_first_diff_lane(model, kt, worker_row, syn_r, sub_len);
+                const size_t lane = dispatch_first_diff_lane(model, kt, cmp_ptr, syn_r, sub_len);
                 if (lane != kNoBadLane) atomic_min_key_update(min_key, lane_bias + lane, r);
             }
+            ++r;
         }
     };
 
@@ -8274,7 +8646,7 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
                     }
                     if (R > check_start) {
                         verify_rows_sub(check_start, R, ed_local, rel, sub_len, sub_base_lane,
-                                        worker_row, global_min_key);
+                                        worker_row, sizeof(worker_row), global_min_key);
                     }
                     rel += sub_len;
                 }
@@ -8288,6 +8660,7 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
 
     uint8_t* ed_sub = ws.ov3b_slabs;  // m_D * sub_len <= Overlay 3b!
     size_t rel = 0u;
+    size_t num_subs = 0u;
     while (rel < slen) {
         const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_a, false);
         const size_t sub_base_lane = rel / sb;
@@ -8297,8 +8670,29 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
             const uint8_t* src = syn_buf + static_cast<size_t>(sup.r_solve[0]) * row_stride + row_rel_off + rel;
             dispatch_scale_row(model, kt, ed_sub, src, sub_len, c00, false);
         } else {
-            parallel_for_u32(m_D, 1u, sub_len * m_D, pool, [&](uint32_t b_lo, uint32_t b_hi) noexcept {
-                for (uint32_t b = b_lo; b < b_hi; ++b) {
+            parallel_for_u32(m_D, 4u, sub_len * m_D, pool, [&](uint32_t b_lo, uint32_t b_hi) noexcept {
+                uint32_t b = b_lo;
+                while (b + 4u <= b_hi) {
+                    uint8_t* dsts[4] = {
+                        ed_sub + static_cast<size_t>(b + 0u) * sub_len,
+                        ed_sub + static_cast<size_t>(b + 1u) * sub_len,
+                        ed_sub + static_cast<size_t>(b + 2u) * sub_len,
+                        ed_sub + static_cast<size_t>(b + 3u) * sub_len
+                    };
+                    for (uint32_t a = 0u; a < m_D; ++a) {
+                        const uint32_t cs[4] = {
+                            model.f.load_sym(m_inv, static_cast<size_t>(b + 0u) * m_D + a),
+                            model.f.load_sym(m_inv, static_cast<size_t>(b + 1u) * m_D + a),
+                            model.f.load_sym(m_inv, static_cast<size_t>(b + 2u) * m_D + a),
+                            model.f.load_sym(m_inv, static_cast<size_t>(b + 3u) * m_D + a)
+                        };
+                        if (a > 0u && (cs[0] | cs[1] | cs[2] | cs[3]) == 0u) continue;
+                        const uint8_t* src = syn_buf + static_cast<size_t>(sup.r_solve[a]) * row_stride + row_rel_off + rel;
+                        dispatch_scale4_row(model, kt, dsts, cs, 4u, src, sub_len, /*xor_acc=*/(a > 0u));
+                    }
+                    b += 4u;
+                }
+                for (; b < b_hi; ++b) {
                     uint8_t* dst = ed_sub + static_cast<size_t>(b) * sub_len;
                     bool first = true;
                     for (uint32_t a = 0u; a < m_D; ++a) {
@@ -8329,11 +8723,11 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
                         static_cast<uint32_t>((static_cast<uint64_t>(n_check_span) * tid) / nthr);
                     const uint32_t r_hi = check_start +
                         static_cast<uint32_t>((static_cast<uint64_t>(n_check_span) * (tid + 1u)) / nthr);
-                    verify_rows_sub(r_lo, r_hi, ed_sub, rel, sub_len, 0u, worker_row, sub_min_key);
+                    verify_rows_sub(r_lo, r_hi, ed_sub, rel, sub_len, 0u, worker_row, sizeof(worker_row), sub_min_key);
                 });
             } else {
                 alignas(64) uint8_t worker_row[4096];
-                verify_rows_sub(check_start, R, ed_sub, rel, sub_len, 0u, worker_row, sub_min_key);
+                verify_rows_sub(check_start, R, ed_sub, rel, sub_len, 0u, worker_row, sizeof(worker_row), sub_min_key);
             }
             const uint64_t best = sub_min_key.load(std::memory_order_acquire);
             if (best != std::numeric_limits<uint64_t>::max()) {
@@ -8341,7 +8735,9 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
             }
         }
         rel += sub_len;
+        ++num_subs;
     }
+    out_slab1_ready = (num_subs == 1u && slen <= ws.r_tile_a);
     return kNoBadLane;
 }
 
@@ -8359,7 +8755,8 @@ void path_a_commit_tile(const ShardECModel& model,
                         void* const* rec_orig,
                         void* const* rec_par,
                         bool correct_all,
-                        PinnedThreadPool* pool) noexcept {
+                        PinnedThreadPool* pool,
+                        bool reuse_slab1 = false) noexcept {
     const uint32_t m_D = sup.m_D;
     const uint32_t m_P = sup.m_P;
     const size_t pkt = ws.part.pkt_bytes;
@@ -8430,7 +8827,7 @@ void path_a_commit_tile(const ShardECModel& model,
     const uint64_t commit_bytes =
         sat_mul_u64(static_cast<uint64_t>(m_D + (correct_all ? m_P : 0u)), slen);
     const uint32_t commit_cap = shard_ec_thread_cap(commit_bytes, pool);
-    if (commit_cap > 1u && slen >= size_t{16384u} && m_D <= kPathAMaxTargets) {
+    if (!reuse_slab1 && commit_cap > 1u && slen >= size_t{16384u} && m_D <= kPathAMaxTargets) {
         const size_t total_pkts = slen / pkt;
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             commit_cap, std::min<size_t>(total_pkts, slen / size_t{4096u})));
@@ -8491,7 +8888,20 @@ void path_a_commit_tile(const ShardECModel& model,
         const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_a, false);
         const size_t sub_abs = abs_off + rel;
 
-        if (m_D == 1u) {
+        if (reuse_slab1 && rel == 0u && sub_len == slen) {
+            // Reuse exact `ed_sub = M_inv * syn` already computed in `ws.ov3b_slabs` during Verify-Only!
+            parallel_for_u32(m_D, 1u, sub_len, pool, [&](uint32_t b_lo, uint32_t b_hi) noexcept {
+                for (uint32_t b = b_lo; b < b_hi; ++b) {
+                    const uint8_t* dst = ed_sub + static_cast<size_t>(b) * sub_len;
+                    const uint32_t d = sup.u_data[b];
+                    if (orig_shards[d] == nullptr) {
+                        std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + sub_abs, dst, sub_len);
+                    } else {
+                        kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, dst, sub_len);
+                    }
+                }
+            });
+        } else if (m_D == 1u) {
             const uint32_t c00 = model.f.load_sym(m_inv, 0u);
             const uint8_t* src = syn_buf + static_cast<size_t>(sup.r_solve[0]) * row_stride + row_rel_off + rel;
             dispatch_scale_row(model, kt, ed_sub, src, sub_len, c00, false);
@@ -8502,8 +8912,37 @@ void path_a_commit_tile(const ShardECModel& model,
                 kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, ed_sub, sub_len);
             }
         } else {
-            parallel_for_u32(m_D, 1u, sub_len * m_D, pool, [&](uint32_t b_lo, uint32_t b_hi) noexcept {
-                for (uint32_t b = b_lo; b < b_hi; ++b) {
+            parallel_for_u32(m_D, 4u, sub_len * m_D, pool, [&](uint32_t b_lo, uint32_t b_hi) noexcept {
+                uint32_t b = b_lo;
+                while (b + 4u <= b_hi) {
+                    uint8_t* dsts[4] = {
+                        ed_sub + static_cast<size_t>(b + 0u) * sub_len,
+                        ed_sub + static_cast<size_t>(b + 1u) * sub_len,
+                        ed_sub + static_cast<size_t>(b + 2u) * sub_len,
+                        ed_sub + static_cast<size_t>(b + 3u) * sub_len
+                    };
+                    for (uint32_t a = 0u; a < m_D; ++a) {
+                        const uint32_t cs[4] = {
+                            model.f.load_sym(m_inv, static_cast<size_t>(b + 0u) * m_D + a),
+                            model.f.load_sym(m_inv, static_cast<size_t>(b + 1u) * m_D + a),
+                            model.f.load_sym(m_inv, static_cast<size_t>(b + 2u) * m_D + a),
+                            model.f.load_sym(m_inv, static_cast<size_t>(b + 3u) * m_D + a)
+                        };
+                        if (a > 0u && (cs[0] | cs[1] | cs[2] | cs[3]) == 0u) continue;
+                        const uint8_t* src = syn_buf + static_cast<size_t>(sup.r_solve[a]) * row_stride + row_rel_off + rel;
+                        dispatch_scale4_row(model, kt, dsts, cs, 4u, src, sub_len, /*xor_acc=*/(a > 0u));
+                    }
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const uint32_t d = sup.u_data[b + k];
+                        if (orig_shards[d] == nullptr) {
+                            std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + sub_abs, dsts[k], sub_len);
+                        } else {
+                            kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, dsts[k], sub_len);
+                        }
+                    }
+                    b += 4u;
+                }
+                for (; b < b_hi; ++b) {
                     uint8_t* dst = ed_sub + static_cast<size_t>(b) * sub_len;
                     bool first = true;
                     for (uint32_t a = 0u; a < m_D; ++a) {
@@ -8535,6 +8974,35 @@ void path_a_commit_tile(const ShardECModel& model,
 }
 
 // --- Path B: High-Rate Syndrome-Domain Alg 5 + Zero-Tail Degree Theorem ---
+
+// Deterministic strip-width chooser shared by `path_b_hr_verify_only_tile` and `path_b_hr_commit_tile`:
+// keeps each strip `T * strip_len` strictly L1d/L2-hot (<= 32 KiB for T=64, <= 256 KiB for T=512)
+// and exposes independent strips for single-barrier zero-snoop MT execution (+0 B workspace!).
+inline size_t path_b_hr_choose_strip_len(uint32_t T,
+                                         size_t sub_len,
+                                         size_t pkt,
+                                         PinnedThreadPool* pool) noexcept {
+    const size_t min_strip = std::max<size_t>(pkt, size_t{256u});
+    if (sub_len < size_t{2u} * min_strip || (sub_len % min_strip) != 0u) return sub_len;
+    // Target per-strip `T * strip_len` <= 512 KiB on 1T (so half-degree `sub_t * strip_len` <= 256 KiB
+    // in L2, and <= 32 KiB in L1d for T=64 with strip_len=1024, minimizing 4 KiB stride jumps!).
+    // On MT, split down to `sub_len / nt` (512 B for 8T on S=4096) for single-barrier parallelism!
+    size_t cap = size_t{524288u} / std::max<uint32_t>(1u, T);
+    if (T <= 128u && cap > size_t{1024u}) {
+        cap = size_t{1024u};
+    }
+    if (pool != nullptr && pool->num_threads() > 1u) {
+        const size_t mt_cap = sub_len / pool->num_threads();
+        if (mt_cap < cap) cap = mt_cap;
+    }
+    if (cap < min_strip) cap = min_strip;
+    if (cap >= sub_len) return sub_len;
+    size_t best = min_strip;
+    for (size_t s = min_strip; s <= cap; s <<= 1u) {
+        if ((sub_len % s) == 0u) best = s;
+    }
+    return best;
+}
 
 size_t path_b_hr_verify_only_tile(const IErasureCodec* codec,
                                   const ShardECModel& model,
@@ -8584,19 +9052,89 @@ size_t path_b_hr_verify_only_tile(const IErasureCodec* codec,
     while (rel < slen) {
         const size_t sub_len = next_sub_tile_len(pkt, slen - rel, verify_max_sub, true);
         const size_t sub_base_lane = rel / sb;
+        const size_t strip_len = (!sup.hr_nw6_active)
+                                     ? path_b_hr_choose_strip_len(T, sub_len, pkt, pool)
+                                     : sub_len;
+        if (strip_len < sub_len) {
+            const size_t num_strips = sub_len / strip_len;
+            const size_t strip_slab_bytes = static_cast<size_t>(T) * strip_len;
+            std::atomic<uint64_t> sub_min_key{std::numeric_limits<uint64_t>::max()};
+            auto run_strip = [&](size_t si) noexcept {
+                const size_t pos = si * strip_len;
+                const size_t lane_bias = pos / sb;
+                uint8_t* slab1_s = slab1 + si * strip_slab_bytes;
+                if (!codec->lch_block_scaled_ifft(slab1_s, syn_buf + row_rel_off + rel + pos,
+                                                  row_stride, R, lam_par, strip_len)) {
+                    for (uint32_t r = 0u; r < R; ++r) {
+                        const uint32_t lp = model.f.load_sym(lam_par, r);
+                        uint8_t* dst = slab1_s + static_cast<size_t>(r) * strip_len;
+                        if (lp != 0u) {
+                            const uint8_t* src =
+                                syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel + pos;
+                            dispatch_scale_row(model, kt, dst, src, strip_len, lp, false);
+                        } else {
+                            std::memset(dst, 0, strip_len);
+                        }
+                    }
+                    if (R < T) {
+                        std::memset(slab1_s + static_cast<size_t>(R) * strip_len, 0,
+                                    static_cast<size_t>(T - R) * strip_len);
+                    }
+                    slab_lch_block_fft(codec, model, kt, slab1_s, 0u, strip_len, /*inverse=*/true, nullptr);
+                }
+                for (uint32_t k = tail_start; k < T; ++k) {
+                    const uint8_t* row = slab1_s + static_cast<size_t>(k) * strip_len;
+                    if (kt.or_reduce(row, strip_len) != 0u) {
+                        const size_t lane = dispatch_first_nonzero_lane(model, kt, row, strip_len);
+                        if (lane != kNoBadLane) {
+                            atomic_min_key_update(sub_min_key, lane_bias + lane, k);
+                        }
+                    }
+                }
+            };
+            const uint32_t ver_cap = shard_ec_thread_cap(
+                sat_mul_u64(static_cast<uint64_t>(T), sub_len), pool,
+                uint64_t{131072u}, uint64_t{32768u});
+            const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(ver_cap, num_strips));
+            if (nt > 1u) {
+                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    const size_t s_lo = (num_strips * tid) / nthr;
+                    const size_t s_hi = (num_strips * (tid + 1u)) / nthr;
+                    for (size_t si = s_lo; si < s_hi; ++si) {
+                        run_strip(si);
+                    }
+                });
+            } else {
+                for (size_t si = 0u; si < num_strips; ++si) {
+                    run_strip(si);
+                }
+            }
+            const uint64_t best = sub_min_key.load(std::memory_order_acquire);
+            if (best != std::numeric_limits<uint64_t>::max()) {
+                return sub_base_lane + static_cast<size_t>(best >> 32u);
+            }
+            rel += sub_len;
+            ++num_subs;
+            continue;
+        }
 
-        parallel_memset_slab(slab1, static_cast<size_t>(T) * sub_len, pool);
-        // lam_par[r] == 0 for all r in u_par => 100% random-access parallel!
+        // Zero only rows with lp == 0 and padding rows [R, T) (skip dead full-slab memset!).
         parallel_for_u32(R, 32u, sub_len, pool, [&](uint32_t r_lo, uint32_t r_hi) noexcept {
             for (uint32_t r = r_lo; r < r_hi; ++r) {
                 const uint32_t lp = model.f.load_sym(lam_par, r);
+                uint8_t* dst = slab1 + static_cast<size_t>(r) * sub_len;
                 if (lp != 0u) {
                     const uint8_t* src = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
-                    dispatch_scale_row(model, kt, slab1 + static_cast<size_t>(r) * sub_len,
-                                       src, sub_len, lp, false);
+                    dispatch_scale_row(model, kt, dst, src, sub_len, lp, false);
+                } else {
+                    std::memset(dst, 0, sub_len);
                 }
             }
         });
+        if (R < T) {
+            parallel_memset_slab(slab1 + static_cast<size_t>(R) * sub_len,
+                                 static_cast<size_t>(T - R) * sub_len, pool);
+        }
         slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
 
         // Zero-Tail Degree Check: z[T - (R - m) .. T - 1] == 0 across all lanes!
@@ -8799,18 +9337,23 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                     sup.hr_nw6_tree_built = false;
                 }
                 if (!(reuse_slab1 && rel_p == 0u && sub_len == slen)) {
-                    parallel_memset_slab(slab1, slab_bytes, pool);
                     parallel_for_u32(R, 32u, sub_len, pool, [&](uint32_t r_lo, uint32_t r_hi) noexcept {
                         for (uint32_t r = r_lo; r < r_hi; ++r) {
                             const uint32_t lp = model.f.load_sym(lam_par, r);
+                            uint8_t* dst = slab1 + static_cast<size_t>(r) * sub_len;
                             if (lp != 0u) {
                                 const uint8_t* src =
                                     syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel_p;
-                                dispatch_scale_row(model, kt, slab1 + static_cast<size_t>(r) * sub_len,
-                                                   src, sub_len, lp, false);
+                                dispatch_scale_row(model, kt, dst, src, sub_len, lp, false);
+                            } else {
+                                std::memset(dst, 0, sub_len);
                             }
                         }
                     });
+                    if (R < T) {
+                        parallel_memset_slab(slab1 + static_cast<size_t>(R) * sub_len,
+                                             static_cast<size_t>(T - R) * sub_len, pool);
+                    }
                     slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
                 }
                 // slab1 is dead after this sub-tile: run deriv + FFT_0 in-place (skip slab2 memcpy!).
@@ -8858,20 +9401,254 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
         const size_t sub_len = next_sub_tile_len(pkt, slen - rel, ws.r_tile_bc, true);
         const size_t sub_abs = abs_off + rel;
         const size_t slab_bytes = static_cast<size_t>(T) * sub_len;
+        const size_t strip_len = path_b_hr_choose_strip_len(T, sub_len, pkt, pool);
+
+        if (strip_len < sub_len) {
+            // Strip-Major L1d/L2-Resident Single-Barrier Path B Commit:
+            //   - Each strip `si` owns `T * strip_len` bytes (<= 32 KiB L1d on T=64, <= 256 KiB L2 on T=512).
+            //   - Copies ONLY `z_rows = T - (R - m)` nonzero rows of `z` (2x less copy when m <= R/2!)
+            //     and clobbers `slab1_s` in-place on `last_dirty_blk` when `!need_step3`!
+            //   - On MT, all `num_strips` strips run in ONE `dispatch_subset` barrier with ZERO cross-core snoops!
+            const size_t num_strips = sub_len / strip_len;
+            const size_t strip_slab_bytes = static_cast<size_t>(T) * strip_len;
+            const uint32_t m_tot = sup.m_D + sup.m_P;
+            const uint32_t z_rows = (m_tot <= R) ? (T - (R - m_tot)) : T;
+            const uint32_t sub_t = next_pow2_u32(std::max<uint32_t>(1u, z_rows));
+            const uint32_t n_sub = (sub_t < T) ? (T / sub_t) : 1u;
+            const bool try_subblock = (sub_t < T && n_sub <= 64u && (strip_len % pkt) == 0u);
+            const size_t z_copy_bytes = static_cast<size_t>(z_rows) * strip_len;
+            const size_t z_zero_bytes = strip_slab_bytes - z_copy_bytes;
+            const size_t sub_zero_bytes = static_cast<size_t>(sub_t - z_rows) * strip_len;
+            const bool have_slab1 = (reuse_slab1 && rel == 0u && sub_len == slen);
+
+            // Precompute `bf` once per dirty bulk block (cached on stack for `blk < 64`, 0 per-strip inv!).
+            uint32_t dirty_blks = 0u;
+            std::array<uint32_t, 64> bf_cache{};
+            for (uint32_t blk = 1u; blk < model.num_blocks; ++blk) {
+                if (ws.hr_blk_offsets[blk] < ws.hr_blk_offsets[blk + 1u]) {
+                    ++dirty_blks;
+                    if (blk < 64u) {
+                        bf_cache[blk] = model.f.inv(
+                            eval_cantor_s_k(model.f, model.t_dim, cantor_point(model.f.bits, blk * T)));
+                    }
+                }
+            }
+
+            auto run_commit_strip = [&](size_t si, uint8_t* slab2_t) noexcept {
+                const size_t pos = si * strip_len;
+                const size_t strip_abs = sub_abs + pos;
+                uint8_t* slab1_s = slab1 + si * strip_slab_bytes;
+
+                if (!have_slab1) {
+                    if (!codec->lch_block_scaled_ifft(slab1_s, syn_buf + row_rel_off + rel + pos,
+                                                      row_stride, R, lam_par, strip_len)) {
+                        for (uint32_t r = 0u; r < R; ++r) {
+                            const uint32_t lp = model.f.load_sym(lam_par, r);
+                            uint8_t* dst = slab1_s + static_cast<size_t>(r) * strip_len;
+                            if (lp != 0u) {
+                                const uint8_t* src =
+                                    syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel + pos;
+                                dispatch_scale_row(model, kt, dst, src, strip_len, lp, false);
+                            } else {
+                                std::memset(dst, 0, strip_len);
+                            }
+                        }
+                        if (R < T) {
+                            std::memset(slab1_s + static_cast<size_t>(R) * strip_len, 0,
+                                        static_cast<size_t>(T - R) * strip_len);
+                        }
+                        slab_lch_block_fft(codec, model, kt, slab1_s, 0u, strip_len, /*inverse=*/true, nullptr);
+                    }
+                }
+
+                for (uint32_t blk = 1u; blk < model.num_blocks; ++blk) {
+                    const uint32_t b_lo = ws.hr_blk_offsets[blk];
+                    const uint32_t b_hi = ws.hr_blk_offsets[blk + 1u];
+                    if (b_lo == b_hi) continue;
+                    const uint32_t bf = (blk < 64u)
+                                            ? bf_cache[blk]
+                                            : model.f.inv(eval_cantor_s_k(
+                                                  model.f, model.t_dim, cantor_point(model.f.bits, blk * T)));
+                    if (model.f.bits == 8u && T == 64u) {
+                        uint8_t* emit_ptrs[64]{};
+                        uint8_t  emit_scales[64]{};
+                        uint64_t emit_xor_mask = 0u;
+                        for (uint32_t k = b_lo; k < b_hi; ++k) {
+                            const HrDirtyItem it = ws.hr_blk_items[k];
+                            const uint32_t local_i = model.data_coord(it.data_idx) - blk * T;
+                            const uint32_t sc = model.f.mul(bf, model.f.load_sym(inv_lam_u, it.u_data_pos));
+                            emit_scales[local_i] = static_cast<uint8_t>(sc);
+                            if (orig_shards[it.data_idx] == nullptr) {
+                                emit_ptrs[local_i] = static_cast<uint8_t*>(rec_orig[it.data_idx]) + strip_abs;
+                            } else {
+                                emit_ptrs[local_i] = static_cast<uint8_t*>(orig_shards[it.data_idx]) + strip_abs;
+                                emit_xor_mask |= (uint64_t{1u} << local_i);
+                            }
+                        }
+                        if (codec->lch_block_fft_emit(slab1_s, z_rows, blk, strip_len,
+                                                      emit_ptrs, emit_scales, emit_xor_mask)) {
+                            continue;
+                        }
+                    }
+                    bool handled_sub = false;
+                    if (try_subblock) {
+                        // Half-degree (`z[sub_t..T-1] == 0`) sub-block FFT shortcut:
+                        // skips all `log2(T / sub_t)` top stages, skips empty sub-blocks,
+                        // halves L1d/L2 slab footprint, and clobbers `slab1_s` on final sub-block!
+                        uint64_t sb_mask = 0u;
+                        uint32_t last_sb = 0u;
+                        for (uint32_t k = b_lo; k < b_hi; ++k) {
+                            const uint32_t local_i = model.data_coord(ws.hr_blk_items[k].data_idx) - blk * T;
+                            const uint32_t sb_i = local_i / sub_t;
+                            sb_mask |= (uint64_t{1u} << sb_i);
+                            if (sb_i > last_sb) last_sb = sb_i;
+                        }
+                        handled_sub = true;
+                        uint64_t rem_mask = sb_mask;
+                        while (rem_mask != 0u) {
+                            const uint32_t sb_i = static_cast<uint32_t>(std::countr_zero(rem_mask));
+                            rem_mask &= (rem_mask - 1u);
+                            const bool in_place = (!need_step3 && blk == last_dirty_blk && sb_i == last_sb);
+                            uint8_t* work_sub = in_place ? slab1_s : slab2_t;
+                            if (!in_place) {
+                                if (z_copy_bytes > 0u) std::memcpy(work_sub, slab1_s, z_copy_bytes);
+                                if (sub_zero_bytes > 0u) std::memset(work_sub + z_copy_bytes, 0, sub_zero_bytes);
+                            } else if (sub_zero_bytes > 0u) {
+                                std::memset(work_sub + z_copy_bytes, 0, sub_zero_bytes);
+                            }
+                            if (!codec->lch_subblock_fft(work_sub, sub_t, blk * T + sb_i * sub_t,
+                                                         strip_len, /*inverse=*/false)) {
+                                handled_sub = false;
+                                break;
+                            }
+                            const uint32_t sb_lo = sb_i * sub_t;
+                            const uint32_t sb_hi = sb_lo + sub_t;
+                            for (uint32_t k = b_lo; k < b_hi; ++k) {
+                                const HrDirtyItem it = ws.hr_blk_items[k];
+                                const uint32_t local_i = model.data_coord(it.data_idx) - blk * T;
+                                if (local_i < sb_lo || local_i >= sb_hi) continue;
+                                const uint32_t sc = model.f.mul(bf, model.f.load_sym(inv_lam_u, it.u_data_pos));
+                                const uint8_t* row = work_sub + static_cast<size_t>(local_i - sb_lo) * strip_len;
+                                if (orig_shards[it.data_idx] == nullptr) {
+                                    dispatch_scale_row(model, kt,
+                                                       static_cast<uint8_t*>(rec_orig[it.data_idx]) + strip_abs,
+                                                       row, strip_len, sc, false);
+                                } else {
+                                    dispatch_scale_row(model, kt,
+                                                       static_cast<uint8_t*>(orig_shards[it.data_idx]) + strip_abs,
+                                                       row, strip_len, sc, true);
+                                }
+                            }
+                        }
+                    }
+                    if (!handled_sub) {
+                        uint8_t* work_slab = (!need_step3 && blk == last_dirty_blk) ? slab1_s : slab2_t;
+                        if (work_slab != slab1_s) {
+                            if (z_copy_bytes > 0u) std::memcpy(work_slab, slab1_s, z_copy_bytes);
+                            if (z_zero_bytes > 0u) std::memset(work_slab + z_copy_bytes, 0, z_zero_bytes);
+                        }
+                        slab_lch_block_fft(codec, model, kt, work_slab, blk, strip_len, /*inverse=*/false, nullptr);
+                        for (uint32_t k = b_lo; k < b_hi; ++k) {
+                            const HrDirtyItem it = ws.hr_blk_items[k];
+                            const uint32_t local_i = model.data_coord(it.data_idx) - blk * T;
+                            const uint32_t sc = model.f.mul(bf, model.f.load_sym(inv_lam_u, it.u_data_pos));
+                            const uint8_t* row = work_slab + static_cast<size_t>(local_i) * strip_len;
+                            if (orig_shards[it.data_idx] == nullptr) {
+                                dispatch_scale_row(model, kt,
+                                                   static_cast<uint8_t*>(rec_orig[it.data_idx]) + strip_abs,
+                                                   row, strip_len, sc, false);
+                            } else {
+                                dispatch_scale_row(model, kt,
+                                                   static_cast<uint8_t*>(orig_shards[it.data_idx]) + strip_abs,
+                                                   row, strip_len, sc, true);
+                            }
+                        }
+                    }
+                }
+
+                if (need_step3) {
+                    slab_lch_formal_deriv(codec, model, kt, slab1_s, strip_len, nullptr);
+                    slab_lch_block_fft(codec, model, kt, slab1_s, 0u, strip_len, /*inverse=*/false, nullptr);
+                    if (need_blk0_spill) {
+                        for (uint32_t k = blk0_lo; k < blk0_hi; ++k) {
+                            const HrDirtyItem it = ws.hr_blk_items[k];
+                            const uint32_t cd = model.data_coord(it.data_idx);
+                            const uint32_t sc = model.f.load_sym(inv_lam_u, it.u_data_pos);
+                            const uint8_t* row = slab1_s + static_cast<size_t>(cd) * strip_len;
+                            if (orig_shards[it.data_idx] == nullptr) {
+                                dispatch_scale_row(model, kt,
+                                                   static_cast<uint8_t*>(rec_orig[it.data_idx]) + strip_abs,
+                                                   row, strip_len, sc, false);
+                            } else {
+                                dispatch_scale_row(model, kt,
+                                                   static_cast<uint8_t*>(orig_shards[it.data_idx]) + strip_abs,
+                                                   row, strip_len, sc, true);
+                            }
+                        }
+                    }
+                    if (correct_all && sup.m_P > 0u) {
+                        for (uint32_t i = 0u; i < sup.m_P; ++i) {
+                            const uint32_t p = sup.u_par[i];
+                            const uint32_t sc = model.f.load_sym(inv_lam_u, sup.m_D + i);
+                            uint8_t* row = slab1_s + static_cast<size_t>(p) * strip_len;
+                            const uint8_t* syn_p =
+                                syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off + rel + pos;
+                            if (par_shards[p] == nullptr) {
+                                uint8_t* dst_p = static_cast<uint8_t*>(rec_par[p]) + strip_abs;
+                                dispatch_scale_row(model, kt, dst_p, row, strip_len, sc, false);
+                                kt.mem_xor(dst_p, syn_p, strip_len);
+                            } else {
+                                dispatch_scale_row(model, kt, row, row, strip_len, sc, false);
+                                kt.mem_xor(row, syn_p, strip_len);
+                                kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + strip_abs, row, strip_len);
+                            }
+                        }
+                    }
+                }
+            };
+
+            const uint64_t total_work =
+                sat_mul_u64(static_cast<uint64_t>(std::max<uint32_t>(1u, dirty_blks + (need_step3 ? 1u : 0u))),
+                            slab_bytes);
+            const uint32_t com_cap =
+                shard_ec_thread_cap(total_work, pool, uint64_t{131072u}, uint64_t{32768u});
+            const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(com_cap, num_strips));
+            if (nt > 1u) {
+                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    uint8_t* slab2_t = slab2 + static_cast<size_t>(tid) * strip_slab_bytes;
+                    const size_t s_lo = (num_strips * tid) / nthr;
+                    const size_t s_hi = (num_strips * (tid + 1u)) / nthr;
+                    for (size_t si = s_lo; si < s_hi; ++si) {
+                        run_commit_strip(si, slab2_t);
+                    }
+                });
+            } else {
+                for (size_t si = 0u; si < num_strips; ++si) {
+                    run_commit_strip(si, slab2);
+                }
+            }
+            rel += sub_len;
+            continue;
+        }
 
         // 1. Compute z = IFFT_0(Syn_sub * lam_par) into slab1 (or reuse from Mode-1 Verify-Only!).
         if (!(reuse_slab1 && rel == 0u && sub_len == slen)) {
-            parallel_memset_slab(slab1, slab_bytes, pool);
             parallel_for_u32(R, 32u, sub_len, pool, [&](uint32_t r_lo, uint32_t r_hi) noexcept {
                 for (uint32_t r = r_lo; r < r_hi; ++r) {
                     const uint32_t lp = model.f.load_sym(lam_par, r);
+                    uint8_t* dst = slab1 + static_cast<size_t>(r) * sub_len;
                     if (lp != 0u) {
                         const uint8_t* src = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
-                        dispatch_scale_row(model, kt, slab1 + static_cast<size_t>(r) * sub_len,
-                                           src, sub_len, lp, false);
+                        dispatch_scale_row(model, kt, dst, src, sub_len, lp, false);
+                    } else {
+                        std::memset(dst, 0, sub_len);
                     }
                 }
             });
+            if (R < T) {
+                parallel_memset_slab(slab1 + static_cast<size_t>(R) * sub_len,
+                                     static_cast<size_t>(T - R) * sub_len, pool);
+            }
             slab_lch_block_fft(codec, model, kt, slab1, 0u, sub_len, /*inverse=*/true, pool);
         }
 
@@ -9769,7 +10546,9 @@ bool solve_and_union_column(const ShardECModel& model,
                             uint32_t e_max,
                             bool& out_grew,
                             PinnedThreadPool* pool,
-                            bool* v_par_ready = nullptr) noexcept {
+                            bool* v_par_ready = nullptr,
+                            uint8_t* out_monic_lam = nullptr,
+                            uint32_t* out_monic_deg = nullptr) noexcept {
     out_grew = false;
     const uint32_t s = s_D + s_P;
     const uint32_t R = model.R;
@@ -9830,6 +10609,25 @@ bool solve_and_union_column(const ShardECModel& model,
                             more_slots, e_max, more_cnt)) {
         return false;
     }
+    if (out_monic_lam != nullptr && out_monic_deg != nullptr) {
+        *out_monic_deg = 0u;
+        tlam = arena.trim(tlam);
+        if (e_cnt == 0u && s == 0u && more_cnt > 0u &&
+            tlam.len == static_cast<size_t>(more_cnt) + 1u &&
+            (tlam.len * model.f.sym_bytes) <= ws.support_tables_bytes) {
+            const uint32_t lc = arena.get(tlam, more_cnt);
+            if (lc == 1u) {
+                std::memcpy(out_monic_lam, arena.ptr_of(tlam.off), tlam.len * model.f.sym_bytes);
+                *out_monic_deg = more_cnt;
+            } else if (lc != 0u) {
+                const uint32_t inv_lc = model.f.inv(lc);
+                for (uint32_t k = 0u; k <= more_cnt; ++k) {
+                    model.f.store_sym(out_monic_lam, k, model.f.mul(arena.get(tlam, k), inv_lc));
+                }
+                *out_monic_deg = more_cnt;
+            }
+        }
+    }
     return union_sorted_errors(cand_err, e_cnt, more_slots, more_cnt, e_max, out_grew);
 }
 
@@ -9847,7 +10645,8 @@ size_t verify_only_tile_dispatch(const IErasureCodec* codec,
                                  bool& out_slab1_ready) noexcept {
     out_slab1_ready = false;
     if (!sup.use_path_bc) {
-        return path_a_verify_only_tile(model, kt, ws, sup, syn_buf, row_stride, row_rel_off, slen, pool);
+        return path_a_verify_only_tile(model, kt, ws, sup, syn_buf, row_stride, row_rel_off,
+                                       slen, pool, out_slab1_ready);
     }
     if (model.desc.is_highrate) {
         return path_b_hr_verify_only_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off,
@@ -9877,7 +10676,7 @@ void commit_tile_dispatch(const IErasureCodec* codec,
                           bool reuse_slab1 = false) noexcept {
     if (!sup.use_path_bc) {
         path_a_commit_tile(model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
-                           orig_shards, par_shards, rec_orig, rec_par, correct_all, pool);
+                           orig_shards, par_shards, rec_orig, rec_par, correct_all, pool, reuse_slab1);
     } else if (model.desc.is_highrate) {
         path_b_hr_commit_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
                               orig_shards, par_shards, rec_orig, rec_par, correct_all, pool, reuse_slab1);
@@ -10501,9 +11300,54 @@ CHEETAH_NOINLINE bool identify_nw3_candidate(const ShardECModel& model,
     out.m = m;
 
     // 2. Streaming RCEF column-basis extraction across `[0, slen)` (uses 4 KiB L1d stack scratch).
-    //    Scans packet 0 first so full-rank `e >= 5` rejects before touching bytes [pkt..slen).
+    //    Fast O(r_cap^3) scalar rank-(r_cap+1) precheck on leading lanes rejects full-rank `e >= 5`
+    //    in ~100 ns instead of running 4 SIMD RCEF passes (~2.3 us) across packet 0!
     const size_t pkt = (f.bits == 32u) ? size_t{128u} : size_t{64u};
     const size_t sb = f.sym_bytes;
+    {
+        const uint32_t nc = r_cap + 1u;  // <= 13
+        if (slen / sb >= static_cast<size_t>(nc)) {
+            uint32_t qmat[kNw3MaxData + 1u][kNw3MaxM];
+            uint32_t qpiv[kNw3MaxData + 1u];
+            uint8_t  qused[kNw3MaxM]{};
+            bool full_rank_exceeded = true;
+            for (uint32_t c = 0u; c < nc; ++c) {
+                for (uint32_t r = 0u; r < m; ++r) {
+                    const uint8_t* row_r =
+                        syn_buf + static_cast<size_t>(out.B_rows[r]) * row_stride + row_rel_off;
+                    qmat[c][r] = extract_wire_lane(model.desc, row_r, slen, c);
+                }
+                for (uint32_t pc = 0u; pc < c; ++pc) {
+                    const uint32_t factor = qmat[c][qpiv[pc]];
+                    if (factor == 0u) continue;
+                    for (uint32_t r = 0u; r < m; ++r) {
+                        const uint32_t pv = qmat[pc][r];
+                        if (pv != 0u) qmat[c][r] ^= f.mul(factor, pv);
+                    }
+                }
+                uint32_t pr = m;
+                for (uint32_t r = 0u; r < m; ++r) {
+                    if (qused[r] == 0u && qmat[c][r] != 0u) {
+                        pr = r;
+                        break;
+                    }
+                }
+                if (pr == m) {
+                    full_rank_exceeded = false;
+                    break;
+                }
+                qused[pr] = 1u;
+                qpiv[c] = pr;
+                const uint32_t inv_p = f.inv(qmat[c][pr]);
+                if (inv_p != 1u) {
+                    for (uint32_t r = 0u; r < m; ++r) {
+                        if (qmat[c][r] != 0u) qmat[c][r] = f.mul(qmat[c][r], inv_p);
+                    }
+                }
+            }
+            if (full_rank_exceeded) return false;
+        }
+    }
     const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
     alignas(64) uint8_t res_buf[4096];
 
@@ -11412,21 +12256,35 @@ bool validate_writable_commit_disjoint(uint32_t K,
     if (mono_asc) {
         const uintptr_t w_min = reinterpret_cast<uintptr_t>(get_w_ptr(0u));
         const uintptr_t w_max = reinterpret_cast<uintptr_t>(get_w_ptr(W - 1u));
+        uint32_t w_cur = 0u;
+        uintptr_t w_cur_addr = w_min;
+        uintptr_t w_prev_addr = 0u;
         return check_readable_against([&](uintptr_t x) noexcept -> bool {
             if (x < w_min) return (w_min - x) < buffer_bytes;
             if (x >= w_max) return (x - w_max) < buffer_bytes;
-            uint32_t lo = 0u;
-            uint32_t hi = W;
-            while (lo < hi) {
-                const uint32_t mid = lo + ((hi - lo) >> 1u);
-                if (reinterpret_cast<uintptr_t>(get_w_ptr(mid)) < x) {
-                    lo = mid + 1u;
-                } else {
-                    hi = mid;
+            if (w_cur > 0u && x < w_prev_addr) {
+                uint32_t lo = 0u;
+                uint32_t hi = w_cur;
+                while (lo < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1u);
+                    if (reinterpret_cast<uintptr_t>(get_w_ptr(mid)) < x) {
+                        lo = mid + 1u;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                w_cur = lo;
+                w_cur_addr = (w_cur < W) ? reinterpret_cast<uintptr_t>(get_w_ptr(w_cur)) : 0u;
+                w_prev_addr = (w_cur > 0u) ? reinterpret_cast<uintptr_t>(get_w_ptr(w_cur - 1u)) : 0u;
+            } else {
+                while (w_cur < W && w_cur_addr < x) {
+                    w_prev_addr = w_cur_addr;
+                    ++w_cur;
+                    if (w_cur < W) w_cur_addr = reinterpret_cast<uintptr_t>(get_w_ptr(w_cur));
                 }
             }
-            if (lo < W && (reinterpret_cast<uintptr_t>(get_w_ptr(lo)) - x) < buffer_bytes) return true;
-            if (lo > 0u && (x - reinterpret_cast<uintptr_t>(get_w_ptr(lo - 1u))) < buffer_bytes) return true;
+            if (w_cur < W && (w_cur_addr - x) < buffer_bytes) return true;
+            if (w_cur > 0u && (x - w_prev_addr) < buffer_bytes) return true;
             return false;
         });
     }
@@ -11434,21 +12292,35 @@ bool validate_writable_commit_disjoint(uint32_t K,
     if (mono_desc) {
         const uintptr_t w_max = reinterpret_cast<uintptr_t>(get_w_ptr(0u));
         const uintptr_t w_min = reinterpret_cast<uintptr_t>(get_w_ptr(W - 1u));
+        uint32_t w_cur = 0u;
+        uintptr_t w_cur_addr = w_max;
+        uintptr_t w_prev_addr = 0u;
         return check_readable_against([&](uintptr_t x) noexcept -> bool {
             if (x >= w_max) return (x - w_max) < buffer_bytes;
             if (x < w_min) return (w_min - x) < buffer_bytes;
-            uint32_t lo = 0u;
-            uint32_t hi = W;
-            while (lo < hi) {
-                const uint32_t mid = lo + ((hi - lo) >> 1u);
-                if (reinterpret_cast<uintptr_t>(get_w_ptr(mid)) > x) {
-                    lo = mid + 1u;
-                } else {
-                    hi = mid;
+            if (w_cur > 0u && x > w_prev_addr) {
+                uint32_t lo = 0u;
+                uint32_t hi = w_cur;
+                while (lo < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1u);
+                    if (reinterpret_cast<uintptr_t>(get_w_ptr(mid)) > x) {
+                        lo = mid + 1u;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                w_cur = lo;
+                w_cur_addr = (w_cur < W) ? reinterpret_cast<uintptr_t>(get_w_ptr(w_cur)) : 0u;
+                w_prev_addr = (w_cur > 0u) ? reinterpret_cast<uintptr_t>(get_w_ptr(w_cur - 1u)) : 0u;
+            } else {
+                while (w_cur < W && w_cur_addr > x) {
+                    w_prev_addr = w_cur_addr;
+                    ++w_cur;
+                    if (w_cur < W) w_cur_addr = reinterpret_cast<uintptr_t>(get_w_ptr(w_cur));
                 }
             }
-            if (lo < W && (x - reinterpret_cast<uintptr_t>(get_w_ptr(lo))) < buffer_bytes) return true;
-            if (lo > 0u && (reinterpret_cast<uintptr_t>(get_w_ptr(lo - 1u)) - x) < buffer_bytes) return true;
+            if (w_cur < W && (x - w_cur_addr) < buffer_bytes) return true;
+            if (w_cur > 0u && (w_prev_addr - x) < buffer_bytes) return true;
             return false;
         });
     }
@@ -12234,47 +13106,29 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             }
 
             bool tile_projected = false;
-            uint32_t next_proj_col = ws.p0;
 
             if (!support_initialized) {
                 support_initialized = true;
                 // Gate projection & solver on `e_max > 0u`
                 if (e_max > 0u && !(model.is_direct && desc.is_raid6)) {
                     tile_projected = true;
-                    std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
+                    // M-CH-5B: True p=0-only upfront syndrome projection (4x less GF8, 2x less GF16/GF32!).
+                    // Any rare cancelled root is resolved directly via `bad_lane` from live `ws.syn_buf`.
+                    std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
                     project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, 0u, off, slen,
-                                                 ws.p0, ws.proj_cols, pool);
-                    // Solve p=0 first for ALL fields (GF8/GF16/GF32); lazily solve p=1..p0-1 on residual!
-                    const uint32_t init_solve = 1u;
+                                                 1u, ws.proj_cols, pool);
                     bool v_par_ready = false;
-                    for (uint32_t p = 0u; p < init_solve; ++p) {
-                        const uint8_t* yp = ws.proj_cols + static_cast<size_t>(p) * R * model.f.sym_bytes;
-                        bool grew = false;
-                        if (!solve_and_union_column(model, kt, ws, yp, erased_d, s_D, erased_p, s_P,
-                                                    cand_err, e_cnt, e_max, grew, pool, &v_par_ready)) {
-                            write_report_failure(out_report, s);
-                            return CHEETAH_UNCORRECTABLE;
-                        }
-                        if (grew) tables_dirty = true;
+                    bool grew = false;
+                    if (!solve_and_union_column(model, kt, ws, ws.proj_cols, erased_d, s_D, erased_p, s_P,
+                                                cand_err, e_cnt, e_max, grew, pool, &v_par_ready)) {
+                        write_report_failure(out_report, s);
+                        return CHEETAH_UNCORRECTABLE;
                     }
-                    next_proj_col = init_solve;
-                    if (s == 0u && e_cnt == 0u) {
-                        while (next_proj_col < ws.p0) {
-                            const uint8_t* yp =
-                                ws.proj_cols + static_cast<size_t>(next_proj_col++) * R * model.f.sym_bytes;
-                            bool grew = false;
-                            if (!solve_and_union_column(model, kt, ws, yp, erased_d, s_D, erased_p, s_P,
-                                                        cand_err, e_cnt, e_max, grew, pool, &v_par_ready)) {
-                                write_report_failure(out_report, s);
-                                return CHEETAH_UNCORRECTABLE;
-                            }
-                            if (grew) tables_dirty = true;
-                        }
-                    }
+                    if (grew) tables_dirty = true;
                 }
             }
 
-            // Verify-Only on this tile with lazy projection + deterministic bad_lane retry!
+            // Verify-Only on this tile with lazy p=0 projection + direct deterministic bad_lane retry!
             bool tile_verified = false;
             const uint32_t max_retries = e_max + ws.p0 + 3u;
             for (uint32_t retry = 0u; retry < max_retries; ++retry) {
@@ -12293,52 +13147,25 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                     write_report_failure(out_report, s);
                     return CHEETAH_UNCORRECTABLE;
                 }
-                if (tile_projected && next_proj_col < ws.p0) {
-                    bool batch_grew = false;
-                    bool v_par_ready = false;
-                    while (next_proj_col < ws.p0) {
-                        const uint8_t* yp =
-                            ws.proj_cols + static_cast<size_t>(next_proj_col++) * R * model.f.sym_bytes;
-                        bool grew = false;
-                        if (!solve_and_union_column(model, kt, ws, yp, erased_d, s_D, erased_p, s_P,
-                                                    cand_err, e_cnt, e_max, grew, pool, &v_par_ready)) {
-                            write_report_failure(out_report, s);
-                            return CHEETAH_UNCORRECTABLE;
-                        }
-                        if (grew) {
-                            batch_grew = true;
-                            tables_dirty = true;
-                            break;
-                        }
-                    }
-                    if (batch_grew) continue;
-                } else if (!tile_projected) {
+                if (!tile_projected) {
                     tile_projected = true;
-                    bool batch_grew = false;
                     bool v_par_ready = false;
-                    std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
+                    std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
                     project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, 0u, off, slen,
-                                                 ws.p0, ws.proj_cols, pool);
-                    next_proj_col = 0u;
-                    while (next_proj_col < ws.p0) {
-                        const uint8_t* yp =
-                            ws.proj_cols + static_cast<size_t>(next_proj_col++) * R * model.f.sym_bytes;
-                        bool grew = false;
-                        if (!solve_and_union_column(model, kt, ws, yp, erased_d, s_D, erased_p, s_P,
-                                                    cand_err, e_cnt, e_max, grew, pool, &v_par_ready)) {
-                            write_report_failure(out_report, s);
-                            return CHEETAH_UNCORRECTABLE;
-                        }
-                        if (grew) {
-                            batch_grew = true;
-                            tables_dirty = true;
-                            break;
-                        }
+                                                 1u, ws.proj_cols, pool);
+                    bool grew = false;
+                    if (!solve_and_union_column(model, kt, ws, ws.proj_cols, erased_d, s_D, erased_p, s_P,
+                                                cand_err, e_cnt, e_max, grew, pool, &v_par_ready)) {
+                        write_report_failure(out_report, s);
+                        return CHEETAH_UNCORRECTABLE;
                     }
-                    if (batch_grew) continue;
+                    if (grew) {
+                        tables_dirty = true;
+                        continue;
+                    }
                 }
-                // Deterministic single-lane column solve against preserved `ws.syn_buf`!
-                uint8_t* det_col = ws.proj_cols;  // All projection cols consumed; safe to reuse!
+                // Deterministic single-lane column solve directly against preserved `ws.syn_buf`!
+                uint8_t* det_col = ws.proj_cols;
                 extract_syn_column_lane(model, ws.syn_buf, syn_stride, 0u, slen, bad_lane, det_col);
                 bool grew = false;
                 if (!solve_and_union_column(model, kt, ws, det_col, erased_d, s_D, erased_p, s_P,
@@ -12579,7 +13406,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     Nw3Candidate nw3_m1_cand{};
     bool proj_active = need_proj && !try_algo06_m1 && !try_nw3_m1;
     if (proj_active) {
-        std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
+        std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
     }
     bool any_nz = false;
     size_t dirty_tile_count = 0u;
@@ -12587,14 +13414,14 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     {
         auto backfill_projections = [&](size_t up_to_tidx) noexcept {
             if (!need_proj) return;
-            std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
+            std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
             proj_active = true;
             size_t bt_idx = 0u;
             for (size_t boff = 0u; bt_idx <= up_to_tidx;) {
                 const size_t bslen = next_partition_slice(part, buffer_bytes, boff);
                 if (is_dirty_bit(ws.dirty_tile_bits, bt_idx)) {
                     project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride,
-                                                 boff, boff, bslen, ws.p0, ws.proj_cols, pool);
+                                                 boff, boff, bslen, 1u, ws.proj_cols, pool);
                 }
                 boff += bslen;
                 ++bt_idx;
@@ -12648,10 +13475,10 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                             nw3_m1_cand = Nw3Candidate{};
                             if (need_proj) {
                                 std::memset(ws.proj_cols, 0,
-                                            static_cast<size_t>(ws.p0) * R * model.f.sym_bytes);
+                                            static_cast<size_t>(R) * model.f.sym_bytes);
                                 proj_active = true;
                                 project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride,
-                                                             off, off, slen, ws.p0, ws.proj_cols, pool);
+                                                             off, off, slen, 1u, ws.proj_cols, pool);
                                 handled_fast = true;
                             }
                         }
@@ -12670,7 +13497,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                     backfill_projections(t_idx);
                 } else if (!handled_fast && proj_active) {
                     project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, off, off, slen,
-                                                 ws.p0, ws.proj_cols, pool);
+                                                 1u, ws.proj_cols, pool);
                 }
             }
             off += slen;
@@ -12881,41 +13708,35 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     // --- Mode 1 General Unified GRS Solver + 2-Phase Tiled Verify-Then-Commit ---
     uint32_t* cand_err = ws.support_slot1;
     uint32_t  e_cnt = 0u;
-    uint32_t  next_proj_col = ws.p0;
+    uint32_t  cached_lam_deg = 0u;
+    const bool can_cache_lam =
+        (s == 0u && !model.is_direct && model.desc.is_highrate &&
+         !model.desc.has_spillover && model.R == model.T);
 
     if (need_proj) {
-        // Solve p=0 first for ALL fields (GF8/GF16/GF32); lazily solve p=1..p0-1 on residual!
-        const uint32_t init_solve = 1u;
+        // M-CH-5B: Solve p=0 upfront; any rare missed/cancelled root is resolved directly from
+        // live `ws.syn_buf` via deterministic `fail_lane` extraction (0 extra R*S projection passes!).
         bool v_par_ready = false;
-        for (uint32_t p = 0u; p < init_solve; ++p) {
-            const uint8_t* yp = ws.proj_cols + static_cast<size_t>(p) * R * model.f.sym_bytes;
-            bool grew_unused = false;
-            if (!solve_and_union_column(model, kt, ws, yp, erased_d, s_D, erased_p, s_P,
-                                        cand_err, e_cnt, e_max, grew_unused, pool, &v_par_ready)) {
-                write_report_failure(out_report, s);
-                return CHEETAH_UNCORRECTABLE;
-            }
-        }
-        next_proj_col = init_solve;
-        if (s == 0u && e_cnt == 0u) {
-            while (next_proj_col < ws.p0) {
-                const uint8_t* yp =
-                    ws.proj_cols + static_cast<size_t>(next_proj_col++) * R * model.f.sym_bytes;
-                bool grew_unused = false;
-                if (!solve_and_union_column(model, kt, ws, yp, erased_d, s_D, erased_p, s_P,
-                                            cand_err, e_cnt, e_max, grew_unused, pool, &v_par_ready)) {
-                    write_report_failure(out_report, s);
-                    return CHEETAH_UNCORRECTABLE;
-                }
-            }
+        bool grew_unused = false;
+        if (!solve_and_union_column(model, kt, ws, ws.proj_cols, erased_d, s_D, erased_p, s_P,
+                                    cand_err, e_cnt, e_max, grew_unused, pool, &v_par_ready,
+                                    can_cache_lam ? ws.support_tables : nullptr,
+                                    can_cache_lam ? &cached_lam_deg : nullptr)) {
+            write_report_failure(out_report, s);
+            return CHEETAH_UNCORRECTABLE;
         }
     }
 
     const uint32_t max_retries = e_max + ws.p0 + 2u;
     for (uint32_t retry = 0u; retry < max_retries; ++retry) {
         SupportState sup{};
+        const uint8_t* lam_hint = (retry == 0u && cached_lam_deg > 0u && cached_lam_deg == e_cnt)
+                                      ? ws.support_tables
+                                      : nullptr;
+        const uint32_t lam_hint_deg = (lam_hint != nullptr) ? cached_lam_deg : 0u;
+        cached_lam_deg = 0u;
         if (!prepare_support_tables(model, kt, ws, erased_d, s_D, erased_p, s_P,
-                                    cand_err, e_cnt, sup, pool)) {
+                                    cand_err, e_cnt, sup, pool, lam_hint, lam_hint_deg)) {
             write_report_failure(out_report, s);
             return CHEETAH_UNCORRECTABLE;
         }
@@ -12995,31 +13816,13 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             return CHEETAH_SUCCESS;
         }
 
-        // Residual != 0 at (fail_off, fail_lane): consume any deferred projection col FIRST, then det_col!
+        // Residual != 0 at (fail_off, fail_lane): extract deterministic single-lane column directly
+        // from live `ws.syn_buf` and union its BM roots (0 extra R*S re-projections!).
         if (e_cnt >= e_max || (model.is_direct && desc.is_raid6)) {
             write_report_failure(out_report, s);
             return CHEETAH_UNCORRECTABLE;
         }
-        if (next_proj_col < ws.p0) {
-            bool proj_grew = false;
-            bool v_par_ready = false;
-            while (next_proj_col < ws.p0) {
-                const uint8_t* yp =
-                    ws.proj_cols + static_cast<size_t>(next_proj_col++) * R * model.f.sym_bytes;
-                bool grew = false;
-                if (!solve_and_union_column(model, kt, ws, yp, erased_d, s_D, erased_p, s_P,
-                                            cand_err, e_cnt, e_max, grew, pool, &v_par_ready)) {
-                    write_report_failure(out_report, s);
-                    return CHEETAH_UNCORRECTABLE;
-                }
-                if (grew) {
-                    proj_grew = true;
-                    break;
-                }
-            }
-            if (proj_grew) continue;
-        }
-        uint8_t* det_col = ws.proj_cols;  // All projection cols consumed; safe to reuse!
+        uint8_t* det_col = ws.proj_cols;
         extract_syn_column_lane(model, ws.syn_buf, syn_stride, fail_off, fail_slen, fail_lane, det_col);
         bool grew = false;
         if (!solve_and_union_column(model, kt, ws, det_col, erased_d, s_D, erased_p, s_P,
@@ -13173,22 +13976,85 @@ CheetahResult update_parity_delta(const IErasureCodec* codec,
         }
     }
 
+    auto apply_strip_rows = [&](size_t off, size_t take, uint32_t r_lo, uint32_t r_hi,
+                                const uint8_t* delta_buf) noexcept {
+        uint32_t r = r_lo;
+        while (r + 4u <= r_hi) {
+            uint8_t* dsts[4] = {
+                static_cast<uint8_t*>(recovery_data[r + 0u]) + off,
+                static_cast<uint8_t*>(recovery_data[r + 1u]) + off,
+                static_cast<uint8_t*>(recovery_data[r + 2u]) + off,
+                static_cast<uint8_t*>(recovery_data[r + 3u]) + off
+            };
+            const uint32_t cs[4] = {
+                use_g_cache ? g_col_stack[r + 0u] : model.g_entry(r + 0u, shard_index),
+                use_g_cache ? g_col_stack[r + 1u] : model.g_entry(r + 1u, shard_index),
+                use_g_cache ? g_col_stack[r + 2u] : model.g_entry(r + 2u, shard_index),
+                use_g_cache ? g_col_stack[r + 3u] : model.g_entry(r + 3u, shard_index)
+            };
+            dispatch_scale4_row(model, kt, dsts, cs, 4u, delta_buf, take, /*xor_acc=*/true);
+            r += 4u;
+        }
+        for (; r < r_hi; ++r) {
+            const uint32_t g_rj =
+                use_g_cache ? g_col_stack[r] : model.g_entry(r, shard_index);
+            if (g_rj != 0u) {
+                dispatch_scale_row(model, kt,
+                                   static_cast<uint8_t*>(recovery_data[r]) + off,
+                                   delta_buf, take, g_rj, /*xor_acc=*/true);
+            }
+        }
+    };
+
+    // M-CH-5D: Single-barrier outer parallelization + 4-row fused `scale4` parity update!
+    const size_t num_strips = (buffer_bytes + chunk_cap - 1u) / chunk_cap;
+    const uint64_t total_bytes = sat_mul_u64(static_cast<uint64_t>(R), buffer_bytes);
+    const uint32_t cap_nt =
+        shard_ec_thread_cap(total_bytes, pool, uint64_t{262144u}, uint64_t{65536u});
+    if (cap_nt > 1u) {
+        if (num_strips >= static_cast<size_t>(cap_nt)) {
+            pool->dispatch_subset(cap_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                alignas(64) uint8_t delta_buf[4096];
+                const size_t s_lo = (num_strips * tid) / nthr;
+                const size_t s_hi = (num_strips * (tid + 1u)) / nthr;
+                for (size_t si = s_lo; si < s_hi; ++si) {
+                    const size_t off = si * chunk_cap;
+                    const size_t take = std::min<size_t>(chunk_cap, buffer_bytes - off);
+                    kt.mem_xor3(delta_buf, old_u8 + off, new_u8 + off, take);
+                    if (kt.or_reduce(delta_buf, take) != 0u) {
+                        apply_strip_rows(off, take, 0u, R, delta_buf);
+                    }
+                }
+            });
+            return CHEETAH_SUCCESS;
+        }
+        const uint32_t nt = std::min<uint32_t>(cap_nt, (R + 3u) / 4u);
+        if (nt > 1u) {
+            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                const uint32_t r_lo =
+                    static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
+                const uint32_t r_hi =
+                    static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
+                if (r_lo >= r_hi) return;
+                alignas(64) uint8_t delta_buf[4096];
+                for (size_t off = 0u; off < buffer_bytes; off += chunk_cap) {
+                    const size_t take = std::min<size_t>(chunk_cap, buffer_bytes - off);
+                    kt.mem_xor3(delta_buf, old_u8 + off, new_u8 + off, take);
+                    if (kt.or_reduce(delta_buf, take) != 0u) {
+                        apply_strip_rows(off, take, r_lo, r_hi, delta_buf);
+                    }
+                }
+            });
+            return CHEETAH_SUCCESS;
+        }
+    }
+
     alignas(64) uint8_t delta_buf[4096];
     for (size_t off = 0u; off < buffer_bytes;) {
         const size_t take = std::min<size_t>(chunk_cap, buffer_bytes - off);
         kt.mem_xor3(delta_buf, old_u8 + off, new_u8 + off, take);
         if (kt.or_reduce(delta_buf, take) != 0u) {
-            parallel_for_u32(R, 8u, take, pool, [&](uint32_t r_lo, uint32_t r_hi) noexcept {
-                for (uint32_t r = r_lo; r < r_hi; ++r) {
-                    const uint32_t g_rj =
-                        use_g_cache ? g_col_stack[r] : model.g_entry(r, shard_index);
-                    if (g_rj != 0u) {
-                        dispatch_scale_row(model, kt,
-                                           static_cast<uint8_t*>(recovery_data[r]) + off,
-                                           delta_buf, take, g_rj, /*xor_acc=*/true);
-                    }
-                }
-            });
+            apply_strip_rows(off, take, 0u, R, delta_buf);
         }
         off += take;
     }

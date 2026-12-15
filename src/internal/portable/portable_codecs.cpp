@@ -2442,6 +2442,25 @@ public:
         return true;
     }
 
+    bool lch_subblock_fft(uint8_t* slab,
+                          uint32_t sub_size,
+                          uint32_t shift,
+                          size_t stride,
+                          bool inverse) const noexcept override {
+        if (!slab || (stride & 63u) != 0u || M_ == 0u || has_gl8_) return false;
+        if (sub_size == 0u || (sub_size & (sub_size - 1u)) != 0u || sub_size > block_ ||
+            (shift & (sub_size - 1u)) != 0u ||
+            static_cast<uint64_t>(shift) + static_cast<uint64_t>(sub_size) > n_par_) {
+            return false;
+        }
+        if (sub_size <= 1u || stride == 0u) return true;
+        uint32_t sub_dim = 0u;
+        for (uint32_t x = sub_size; x > 1u; x >>= 1u) ++sub_dim;
+        if (inverse) ifft_rec_sub(slab, sub_dim, shift, stride, stride, sub_size);
+        else fft_rec_sub(slab, sub_dim, shift, stride, stride, sub_size);
+        return true;
+    }
+
     bool lch_formal_deriv(uint8_t* slab,
                           size_t stride,
                           PinnedThreadPool* pool) const noexcept override {
@@ -4161,6 +4180,25 @@ public:
             if (inverse) ifft_rec_sub(slab + off, block_dim_, shift, stride, len, block_);
             else fft_rec_sub(slab + off, block_dim_, shift, stride, len, block_);
         });
+        return true;
+    }
+
+    bool lch_subblock_fft(uint8_t* slab,
+                          uint32_t sub_size,
+                          uint32_t shift,
+                          size_t stride,
+                          bool inverse) const noexcept override {
+        if (!slab || (stride & 63u) != 0u || M_ == 0u || !use_planar_ || has_gl8_) return false;
+        if (sub_size == 0u || (sub_size & (sub_size - 1u)) != 0u || sub_size > block_ ||
+            (shift & (sub_size - 1u)) != 0u ||
+            static_cast<uint64_t>(shift) + static_cast<uint64_t>(sub_size) > n_par_) {
+            return false;
+        }
+        if (sub_size <= 1u || stride == 0u) return true;
+        uint32_t sub_dim = 0u;
+        for (uint32_t x = sub_size; x > 1u; x >>= 1u) ++sub_dim;
+        if (inverse) ifft_rec_sub(slab, sub_dim, shift, stride, stride, sub_size);
+        else fft_rec_sub(slab, sub_dim, shift, stride, stride, sub_size);
         return true;
     }
 

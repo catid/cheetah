@@ -120,6 +120,7 @@ CHEETAH_FORCE_INLINE void ssse3_gf16_acc_both(
 struct Ssse3Ops {
     static constexpr const char* kName = "SSSE3";
     static constexpr bool kHasSimdProjectDot = false;
+    static constexpr bool kHasSimdEvalPolyGf8 = false;
     static constexpr bool kHasSimdBary32 = true;
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdGf16Matmul = true;

@@ -32,6 +32,7 @@ static constexpr ScalarMulTable256 kScalarMul = build_scalar_mul256();
 struct ScalarOps {
     static constexpr const char* kName = "Scalar";
     static constexpr bool kHasSimdProjectDot = false;
+    static constexpr bool kHasSimdEvalPolyGf8 = false;
     static constexpr bool kHasSimdBary32 = false;
     static constexpr bool kHasSimdDeinterleave = false;
     static constexpr bool kHasSimdGf16Matmul = false;

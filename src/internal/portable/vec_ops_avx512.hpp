@@ -748,6 +748,7 @@ CHEETAH_FORCE_INLINE void avx512_fwht_r64_fused(__m512i& v0, __m512i& v1,
 struct Avx512LutOps {
     static constexpr const char* kName = "AVX512";
     static constexpr bool kHasSimdProjectDot = true;
+    static constexpr bool kHasSimdEvalPolyGf8 = true;
     static constexpr bool kHasSimdBary32 = true;
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdGf16Matmul = true;
@@ -2741,6 +2742,80 @@ struct Avx512LutOps {
     // Shard-EC 512-bit ZMM Primitives (Zero GFNI, Zero DQ)
     // ========================================================================
 
+    static CHEETAH_FORCE_INLINE void avx512_bs_accum(__m512i s, __m512i w,
+                                                     __m512i& a7, __m512i& a6, __m512i& a5, __m512i& a4,
+                                                     __m512i& a3, __m512i& a2, __m512i& a1, __m512i& a0) noexcept {
+        a7 = _mm512_xor_si512(a7, _mm512_maskz_mov_epi8(_mm512_movepi8_mask(w), s)); w = _mm512_add_epi8(w, w);
+        a6 = _mm512_xor_si512(a6, _mm512_maskz_mov_epi8(_mm512_movepi8_mask(w), s)); w = _mm512_add_epi8(w, w);
+        a5 = _mm512_xor_si512(a5, _mm512_maskz_mov_epi8(_mm512_movepi8_mask(w), s)); w = _mm512_add_epi8(w, w);
+        a4 = _mm512_xor_si512(a4, _mm512_maskz_mov_epi8(_mm512_movepi8_mask(w), s)); w = _mm512_add_epi8(w, w);
+        a3 = _mm512_xor_si512(a3, _mm512_maskz_mov_epi8(_mm512_movepi8_mask(w), s)); w = _mm512_add_epi8(w, w);
+        a2 = _mm512_xor_si512(a2, _mm512_maskz_mov_epi8(_mm512_movepi8_mask(w), s)); w = _mm512_add_epi8(w, w);
+        a1 = _mm512_xor_si512(a1, _mm512_maskz_mov_epi8(_mm512_movepi8_mask(w), s)); w = _mm512_add_epi8(w, w);
+        a0 = _mm512_xor_si512(a0, _mm512_maskz_mov_epi8(_mm512_movepi8_mask(w), s));
+    }
+
+    static CHEETAH_FORCE_INLINE uint8_t avx512_bs_reduce8(__m512i a7, __m512i a6, __m512i a5, __m512i a4,
+                                                          __m512i a3, __m512i a2, __m512i a1, __m512i a0) noexcept {
+        auto xt = [](uint8_t x) noexcept -> uint8_t {
+            return static_cast<uint8_t>((x << 1u) ^ ((x & 0x80u) ? 0x1Bu : 0u));
+        };
+        uint8_t r = avx512_h_xor_u8(a7);
+        r = static_cast<uint8_t>(xt(r) ^ avx512_h_xor_u8(a6));
+        r = static_cast<uint8_t>(xt(r) ^ avx512_h_xor_u8(a5));
+        r = static_cast<uint8_t>(xt(r) ^ avx512_h_xor_u8(a4));
+        r = static_cast<uint8_t>(xt(r) ^ avx512_h_xor_u8(a3));
+        r = static_cast<uint8_t>(xt(r) ^ avx512_h_xor_u8(a2));
+        r = static_cast<uint8_t>(xt(r) ^ avx512_h_xor_u8(a1));
+        r = static_cast<uint8_t>(xt(r) ^ avx512_h_xor_u8(a0));
+        return r;
+    }
+
+    CHEETAH_NOINLINE static void eval_poly_gf8_256(const uint8_t* coeffs,
+                                                   size_t len,
+                                                   uint64_t root_bits[4]) noexcept {
+        if (len == 0u) {
+            root_bits[0] = root_bits[1] = root_bits[2] = root_bits[3] = ~uint64_t{0u};
+            return;
+        }
+        alignas(64) static constexpr uint8_t kElems[256] = {
+              0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+             16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+             32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+             48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+             64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+             80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+             96, 97, 98, 99,100,101,102,103,104,105,106,107,108,109,110,111,
+            112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,
+            128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,
+            144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,
+            160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,
+            176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,
+            192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,
+            208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,
+            224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,
+            240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255
+        };
+        const __m512i x0 = _mm512_load_si512(kElems);
+        const __m512i x1 = _mm512_load_si512(kElems + 64u);
+        const __m512i x2 = _mm512_load_si512(kElems + 128u);
+        const __m512i x3 = _mm512_load_si512(kElems + 192u);
+        __m512i a0 = _mm512_set1_epi8(static_cast<char>(coeffs[len - 1u]));
+        __m512i a1 = a0, a2 = a0, a3 = a0;
+        for (size_t j = len - 1u; j-- > 0u;) {
+            const __m512i c = _mm512_set1_epi8(static_cast<char>(coeffs[j]));
+            a0 = _mm512_xor_si512(avx512_gf8_mul_dyn(a0, x0), c);
+            a1 = _mm512_xor_si512(avx512_gf8_mul_dyn(a1, x1), c);
+            a2 = _mm512_xor_si512(avx512_gf8_mul_dyn(a2, x2), c);
+            a3 = _mm512_xor_si512(avx512_gf8_mul_dyn(a3, x3), c);
+        }
+        const __m512i z = _mm512_setzero_si512();
+        root_bits[0] = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(a0, z));
+        root_bits[1] = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(a1, z));
+        root_bits[2] = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(a2, z));
+        root_bits[3] = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(a3, z));
+    }
+
     CHEETAH_NOINLINE static void project_dot_gf8(const uint8_t* __restrict syn_row,
                                                  const uint8_t* const* __restrict weight_cols,
                                                  uint32_t num_cols,
@@ -2748,15 +2823,19 @@ struct Avx512LutOps {
                                                  uint8_t* __restrict acc_out) noexcept {
         for (uint32_t c = 0u; c < num_cols; ++c) {
             const uint8_t* __restrict wc = weight_cols[c];
-            __m512i acc = _mm512_setzero_si512();
+            const __m512i zero = _mm512_setzero_si512();
+            __m512i a7 = zero, a6 = zero, a5 = zero, a4 = zero;
+            __m512i a3 = zero, a2 = zero, a1 = zero, a0 = zero;
             size_t i = 0u;
             for (; i + 64u <= len; i += 64u) {
-                acc = _mm512_xor_si512(
-                    acc, avx512_gf8_mul_dyn(_mm512_loadu_si512(syn_row + i),
-                                            _mm512_loadu_si512(wc + i)));
+                avx512_bs_accum(_mm512_loadu_si512(syn_row + i), _mm512_loadu_si512(wc + i),
+                                a7, a6, a5, a4, a3, a2, a1, a0);
             }
-            uint8_t r = avx512_h_xor_u8(acc);
-            for (; i < len; ++i) r = static_cast<uint8_t>(r ^ avx512_s_gf8_mul(syn_row[i], wc[i]));
+            uint8_t r = avx512_bs_reduce8(a7, a6, a5, a4, a3, a2, a1, a0);
+            for (; i < len; ++i) {
+                __asm__ volatile("" : "+r"(i));
+                r = static_cast<uint8_t>(r ^ avx512_s_gf8_mul(syn_row[i], wc[i]));
+            }
             acc_out[c] ^= r;
         }
     }

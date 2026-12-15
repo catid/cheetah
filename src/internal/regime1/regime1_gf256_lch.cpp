@@ -7243,6 +7243,112 @@ bool Regime1GF256LCH::lch_block_fft(uint8_t* slab,
     return true;
 }
 
+bool Regime1GF256LCH::lch_subblock_fft(uint8_t* slab,
+                                       uint32_t sub_size,
+                                       uint32_t shift,
+                                       size_t stride,
+                                       bool inverse) const noexcept {
+    if (!slab || (stride & 63u) != 0u || stride == 0u || impl_->M == 0u ||
+        impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj) {
+        return false;
+    }
+    const uint32_t T = impl_->block;
+    if (sub_size == 0u || (sub_size & (sub_size - 1u)) != 0u || sub_size > T ||
+        (shift & (sub_size - 1u)) != 0u ||
+        static_cast<uint64_t>(shift) + static_cast<uint64_t>(sub_size) > impl_->n_par) {
+        return false;
+    }
+    if (sub_size <= 1u) return true;
+    if (inverse) impl_->ifft_slab(slab, sub_size, shift, stride, sub_size, 0u, 1u, nullptr);
+    else impl_->fft_slab(slab, sub_size, shift, stride, sub_size, 0u, 1u, nullptr);
+    return true;
+}
+
+bool Regime1GF256LCH::lch_block_scaled_ifft(uint8_t* dst_slab,
+                                            const uint8_t* syn_buf,
+                                            size_t syn_row_stride,
+                                            uint32_t R,
+                                            const uint8_t* lam_par,
+                                            size_t dst_stride) const noexcept {
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+    if (!dst_slab || !syn_buf || !lam_par || (dst_stride & 63u) != 0u || dst_stride == 0u ||
+        impl_->M == 0u || impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj ||
+        impl_->block != 64u || R > 64u) {
+        return false;
+    }
+    uint8_t top_tw7[7];
+    uint8_t leaf_tw7[8u * 7u];
+    top_tw7[0] = impl_->stage_tw[5][0];
+    top_tw7[1] = impl_->stage_tw[4][0];
+    top_tw7[2] = impl_->stage_tw[4][1];
+    top_tw7[3] = impl_->stage_tw[3][0];
+    top_tw7[4] = impl_->stage_tw[3][1];
+    top_tw7[5] = impl_->stage_tw[3][2];
+    top_tw7[6] = impl_->stage_tw[3][3];
+    for (uint32_t g = 0u; g < 8u; ++g) {
+        const uint32_t ss = g * 8u;
+        uint8_t* lt = leaf_tw7 + g * 7u;
+        lt[0] = impl_->stage_tw[2][ss >> 3u];
+        lt[1] = impl_->stage_tw[1][ss >> 2u];
+        lt[2] = impl_->stage_tw[1][(ss + 4u) >> 2u];
+        lt[3] = impl_->stage_tw[0][ss >> 1u];
+        lt[4] = impl_->stage_tw[0][(ss + 2u) >> 1u];
+        lt[5] = impl_->stage_tw[0][(ss + 4u) >> 1u];
+        lt[6] = impl_->stage_tw[0][(ss + 6u) >> 1u];
+    }
+    r1_avx512_gfni::gf256_t64_scaled_inv_gfni(
+        dst_slab, syn_buf, syn_row_stride, R, lam_par, leaf_tw7, top_tw7, dst_stride, dst_stride);
+    return true;
+#else
+    (void)dst_slab; (void)syn_buf; (void)syn_row_stride; (void)R; (void)lam_par; (void)dst_stride;
+    return false;
+#endif
+}
+
+bool Regime1GF256LCH::lch_block_fft_emit(const uint8_t* src_slab,
+                                         uint32_t src_rows,
+                                         uint32_t block_idx,
+                                         size_t stride,
+                                         uint8_t* const* dst_ptrs,
+                                         const uint8_t* dst_scales,
+                                         uint64_t xor_mask) const noexcept {
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+    if (!src_slab || !dst_ptrs || !dst_scales || (stride & 63u) != 0u || stride == 0u ||
+        impl_->M == 0u || impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj ||
+        impl_->block != 64u || static_cast<uint64_t>(block_idx) * 64u >= impl_->n_par) {
+        return false;
+    }
+    const uint32_t shift = block_idx * 64u;
+    uint8_t top_tw7[7];
+    uint8_t leaf_tw7[8u * 7u];
+    top_tw7[0] = impl_->stage_tw[5][shift >> 6u];
+    top_tw7[1] = impl_->stage_tw[4][shift >> 5u];
+    top_tw7[2] = impl_->stage_tw[4][(shift + 32u) >> 5u];
+    top_tw7[3] = impl_->stage_tw[3][shift >> 4u];
+    top_tw7[4] = impl_->stage_tw[3][(shift + 16u) >> 4u];
+    top_tw7[5] = impl_->stage_tw[3][(shift + 32u) >> 4u];
+    top_tw7[6] = impl_->stage_tw[3][(shift + 48u) >> 4u];
+    for (uint32_t g = 0u; g < 8u; ++g) {
+        const uint32_t ss = shift + g * 8u;
+        uint8_t* lt = leaf_tw7 + g * 7u;
+        lt[0] = impl_->stage_tw[2][ss >> 3u];
+        lt[1] = impl_->stage_tw[1][ss >> 2u];
+        lt[2] = impl_->stage_tw[1][(ss + 4u) >> 2u];
+        lt[3] = impl_->stage_tw[0][ss >> 1u];
+        lt[4] = impl_->stage_tw[0][(ss + 2u) >> 1u];
+        lt[5] = impl_->stage_tw[0][(ss + 4u) >> 1u];
+        lt[6] = impl_->stage_tw[0][(ss + 6u) >> 1u];
+    }
+    r1_avx512_gfni::gf256_t64_fwd_emit_gfni(
+        src_slab, src_rows, top_tw7, leaf_tw7, stride, stride, dst_ptrs, dst_scales, xor_mask);
+    return true;
+#else
+    (void)src_slab; (void)src_rows; (void)block_idx; (void)stride;
+    (void)dst_ptrs; (void)dst_scales; (void)xor_mask;
+    return false;
+#endif
+}
+
 bool Regime1GF256LCH::lch_formal_deriv(uint8_t* slab,
                                        size_t stride,
                                        PinnedThreadPool* pool) const noexcept {

@@ -348,6 +348,26 @@ void gf256_t64_alg5_decode_gfni(const R1T64Alg5Plan* __restrict plan,
                                 size_t off,
                                 size_t bytes) noexcept;
 
+void gf256_t64_scaled_inv_gfni(uint8_t* __restrict dst_slab,
+                               const uint8_t* __restrict syn_buf,
+                               size_t syn_stride,
+                               uint32_t R,
+                               const uint8_t* __restrict lam_par,
+                               const uint8_t* __restrict leaf_tw7,
+                               const uint8_t* __restrict top_tw7,
+                               size_t dst_stride,
+                               size_t bytes) noexcept;
+
+void gf256_t64_fwd_emit_gfni(const uint8_t* __restrict src_slab,
+                             uint32_t src_rows,
+                             const uint8_t* __restrict top_tw7,
+                             const uint8_t* __restrict leaf_tw7,
+                             size_t stride,
+                             size_t bytes,
+                             uint8_t* const* __restrict dst_ptrs,
+                             const uint8_t* __restrict dst_scales,
+                             uint64_t xor_mask) noexcept;
+
 void formal_deriv_cantor_range_avx2(uint8_t* slab, uint32_t n, size_t stride, size_t col_begin, size_t col_end) noexcept;
 void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;
 void formal_deriv_general_row_gfni(uint8_t* slab, uint32_t r, uint32_t n, size_t stride, size_t col_begin, size_t col_end, const uint8_t* deriv_scale) noexcept;

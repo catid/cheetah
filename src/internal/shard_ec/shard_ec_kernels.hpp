@@ -267,6 +267,86 @@ struct ShardECKernelTable {
                                     uint16_t c1,
                                     uint8_t alpha,
                                     bool planar_altmap) noexcept = nullptr;
+
+    uint32_t (*scale2_xor_cmp_gf32)(const uint8_t* src0,
+                                    const uint8_t* src1,
+                                    const uint8_t* cmp,
+                                    size_t len,
+                                    uint32_t c0,
+                                    uint32_t c1,
+                                    uint8_t alpha,
+                                    uint16_t beta) noexcept = nullptr;
+
+    // Single-call planar Berlekamp-Massey over GF(2^16) (`n_target <= 512`, 0 per-step shuffles).
+    void (*berlekamp_massey_gf16)(uint16_t* C,
+                                  uint16_t* B,
+                                  uint32_t& c_len,
+                                  uint32_t& b_len,
+                                  uint32_t& L,
+                                  uint32_t& m,
+                                  uint32_t& b_val,
+                                  uint32_t& i_cur,
+                                  const uint16_t* S,
+                                  uint32_t n_target,
+                                  uint8_t alpha) noexcept = nullptr;
+
+    // Interleaved Berlekamp-Massey dot product & AXPY over GF(2^32).
+    uint32_t (*bm_dot_gf32)(const uint32_t* a,
+                            const uint32_t* b,
+                            size_t n,
+                            uint8_t alpha,
+                            uint16_t beta) noexcept = nullptr;
+
+    void (*bm_axpy_gf32)(uint32_t* __restrict dst,
+                         const uint32_t* __restrict src,
+                         size_t n,
+                         uint32_t coef,
+                         uint8_t alpha,
+                         uint16_t beta) noexcept = nullptr;
+
+    // Fused up-to-4-row constant-scalar multiply / multiply-accumulate from ONE shared `src`:
+    //   For k in [0..n_dst) (`1 <= n_dst <= 4`), `dsts[k] (^)= cs[k] * src` over `len` bytes.
+    void (*scale4_gf8)(uint8_t* const dsts[4],
+                       const uint8_t cs[4],
+                       uint32_t n_dst,
+                       const uint8_t* __restrict src,
+                       size_t len,
+                       bool xor_acc) noexcept = nullptr;
+
+    void (*scale4_gf16)(uint8_t* const dsts[4],
+                        const uint16_t cs[4],
+                        uint32_t n_dst,
+                        const uint8_t* __restrict src,
+                        size_t len,
+                        uint8_t alpha,
+                        bool planar_altmap,
+                        bool xor_acc) noexcept = nullptr;
+
+    void (*scale4_gf32)(uint8_t* const dsts[4],
+                        const uint32_t cs[4],
+                        uint32_t n_dst,
+                        const uint8_t* __restrict src,
+                        size_t len,
+                        uint8_t alpha,
+                        uint16_t beta,
+                        bool xor_acc) noexcept = nullptr;
+
+    // Fused 1-pass Radix-2 butterfly in-place on `(lo, hi)` (`len % 64 == 0`):
+    //   inverse == false: lo ^= tw * hi; hi ^= lo;
+    //   inverse == true:  hi ^= lo; lo ^= tw * hi;
+    void (*r2_bfly_gf8)(uint8_t* __restrict lo,
+                        uint8_t* __restrict hi,
+                        size_t len,
+                        uint8_t tw,
+                        bool inverse) noexcept = nullptr;
+
+    void (*r2_bfly_gf16)(uint8_t* __restrict lo,
+                         uint8_t* __restrict hi,
+                         size_t len,
+                         uint16_t tw,
+                         uint8_t alpha,
+                         bool planar_altmap,
+                         bool inverse) noexcept = nullptr;
 };
 
 // Per-ISA kernel table getters (implemented in isolated leaf TUs).

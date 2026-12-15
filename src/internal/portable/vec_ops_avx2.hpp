@@ -217,7 +217,8 @@ CHEETAH_FORCE_INLINE void avx2_fwht_bfly_128(__m128i& a, __m128i& b, __m128i all
 
 struct Avx2LutOps {
     static constexpr const char* kName = "AVX2";
-    static constexpr bool kHasSimdProjectDot = false;
+    static constexpr bool kHasSimdProjectDot = true;
+    static constexpr bool kHasSimdEvalPolyGf8 = true;
     static constexpr bool kHasSimdBary32 = true;
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdGf16Matmul = true;
@@ -3112,6 +3113,289 @@ struct Avx2LutOps {
             const __m256i nx3 = _mm256_xor_si256(_mm256_loadu_si256(sxp + 3), c3);
             _mm256_storeu_si256(dxp + 3, nx3);
             if (dy) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dy + off + 96u), _mm256_xor_si256(nx3, _mm256_loadu_si256(syp + 3)));
+        }
+    }
+
+    // ========================================================================
+    // M-CH-5A: Pure-AVX2 Deferred-Reduction Bit-Sliced Shard-EC Dot Products
+    //          (0 GFNI, 0 PCLMULQDQ, 0 inner-loop polynomial reductions, 0 spills!)
+    // ========================================================================
+
+    static CHEETAH_FORCE_INLINE uint8_t avx2_s_gf8_mul(uint8_t a, uint8_t b) noexcept {
+        uint8_t r = 0u;
+        for (int bit = 0; bit < 8; ++bit) {
+            if (b & 1u) r ^= a;
+            const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
+            a = static_cast<uint8_t>(a << 1u);
+            if (hi) a ^= 0x1Bu;
+            b >>= 1u;
+        }
+        return r;
+    }
+
+    static CHEETAH_FORCE_INLINE uint16_t avx2_s_gf16_mul(uint16_t a, uint16_t b, uint8_t alpha) noexcept {
+        const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu), a1 = static_cast<uint8_t>(a >> 8u);
+        const uint8_t b0 = static_cast<uint8_t>(b & 0xFFu), b1 = static_cast<uint8_t>(b >> 8u);
+        const uint8_t p0 = avx2_s_gf8_mul(a0, b0);
+        const uint8_t p1 = avx2_s_gf8_mul(a1, b1);
+        const uint8_t p2 = avx2_s_gf8_mul(static_cast<uint8_t>(a0 ^ a1), static_cast<uint8_t>(b0 ^ b1));
+        return static_cast<uint16_t>(
+            static_cast<uint8_t>(p0 ^ avx2_s_gf8_mul(alpha, p1)) |
+            (static_cast<uint16_t>(static_cast<uint8_t>(p0 ^ p2)) << 8u));
+    }
+
+    static CHEETAH_FORCE_INLINE uint8_t avx2_h_xor_u8(__m256i v) noexcept {
+        __m128i x = _mm_xor_si128(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        x = _mm_xor_si128(x, _mm_srli_si128(x, 8));
+        x = _mm_xor_si128(x, _mm_srli_si128(x, 4));
+        x = _mm_xor_si128(x, _mm_srli_si128(x, 2));
+        x = _mm_xor_si128(x, _mm_srli_si128(x, 1));
+        return static_cast<uint8_t>(_mm_cvtsi128_si32(x));
+    }
+
+    static CHEETAH_FORCE_INLINE void avx2_bs_accum(__m256i s, __m256i w, __m256i zero,
+                                                   __m256i& a7, __m256i& a6, __m256i& a5, __m256i& a4,
+                                                   __m256i& a3, __m256i& a2, __m256i& a1, __m256i& a0) noexcept {
+        a7 = _mm256_xor_si256(a7, _mm256_and_si256(s, _mm256_cmpgt_epi8(zero, w))); w = _mm256_add_epi8(w, w);
+        a6 = _mm256_xor_si256(a6, _mm256_and_si256(s, _mm256_cmpgt_epi8(zero, w))); w = _mm256_add_epi8(w, w);
+        a5 = _mm256_xor_si256(a5, _mm256_and_si256(s, _mm256_cmpgt_epi8(zero, w))); w = _mm256_add_epi8(w, w);
+        a4 = _mm256_xor_si256(a4, _mm256_and_si256(s, _mm256_cmpgt_epi8(zero, w))); w = _mm256_add_epi8(w, w);
+        a3 = _mm256_xor_si256(a3, _mm256_and_si256(s, _mm256_cmpgt_epi8(zero, w))); w = _mm256_add_epi8(w, w);
+        a2 = _mm256_xor_si256(a2, _mm256_and_si256(s, _mm256_cmpgt_epi8(zero, w))); w = _mm256_add_epi8(w, w);
+        a1 = _mm256_xor_si256(a1, _mm256_and_si256(s, _mm256_cmpgt_epi8(zero, w))); w = _mm256_add_epi8(w, w);
+        a0 = _mm256_xor_si256(a0, _mm256_and_si256(s, _mm256_cmpgt_epi8(zero, w)));
+    }
+
+    static CHEETAH_FORCE_INLINE uint8_t avx2_bs_reduce8(__m256i a7, __m256i a6, __m256i a5, __m256i a4,
+                                                        __m256i a3, __m256i a2, __m256i a1, __m256i a0) noexcept {
+        auto xt = [](uint8_t x) noexcept -> uint8_t {
+            return static_cast<uint8_t>((x << 1u) ^ ((x & 0x80u) ? 0x1Bu : 0u));
+        };
+        uint8_t r = avx2_h_xor_u8(a7);
+        r = static_cast<uint8_t>(xt(r) ^ avx2_h_xor_u8(a6));
+        r = static_cast<uint8_t>(xt(r) ^ avx2_h_xor_u8(a5));
+        r = static_cast<uint8_t>(xt(r) ^ avx2_h_xor_u8(a4));
+        r = static_cast<uint8_t>(xt(r) ^ avx2_h_xor_u8(a3));
+        r = static_cast<uint8_t>(xt(r) ^ avx2_h_xor_u8(a2));
+        r = static_cast<uint8_t>(xt(r) ^ avx2_h_xor_u8(a1));
+        r = static_cast<uint8_t>(xt(r) ^ avx2_h_xor_u8(a0));
+        return r;
+    }
+
+    // Helper: bit-sliced dot product over strided 32B slices (`syn[i + off_a]`, `wc[i + off_a]`, step `stride`).
+    // Mode 0: dot(s[off0], w[off0]); Mode 1: dot(s[off0]^s[off1], w[off0]^w[off1]);
+    // Mode 2: dot(s[0]^s[32]^s[64]^s[96], w[0]^w[32]^w[64]^w[96]).
+    template <int Mode>
+    static CHEETAH_NOINLINE uint8_t avx2_bs_dot_strided(const uint8_t* __restrict syn,
+                                                        const uint8_t* __restrict wc,
+                                                        size_t len,
+                                                        size_t stride,
+                                                        size_t off0,
+                                                        size_t off1) noexcept {
+        const __m256i zero = _mm256_setzero_si256();
+        __m256i a7 = zero, a6 = zero, a5 = zero, a4 = zero;
+        __m256i a3 = zero, a2 = zero, a1 = zero, a0 = zero;
+        for (size_t i = 0u; i + stride <= len; i += stride) {
+            __m256i s, w;
+            if constexpr (Mode == 0) {
+                s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn + i + off0));
+                w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + i + off0));
+            } else if constexpr (Mode == 1) {
+                s = _mm256_xor_si256(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn + i + off0)),
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn + i + off1)));
+                w = _mm256_xor_si256(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + i + off0)),
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + i + off1)));
+            } else {
+                const __m256i s0 = _mm256_xor_si256(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn + i)),
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn + i + 32u)));
+                const __m256i s1 = _mm256_xor_si256(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn + i + 64u)),
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(syn + i + 96u)));
+                const __m256i w0 = _mm256_xor_si256(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + i)),
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + i + 32u)));
+                const __m256i w1 = _mm256_xor_si256(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + i + 64u)),
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wc + i + 96u)));
+                s = _mm256_xor_si256(s0, s1);
+                w = _mm256_xor_si256(w0, w1);
+            }
+            avx2_bs_accum(s, w, zero, a7, a6, a5, a4, a3, a2, a1, a0);
+        }
+        return avx2_bs_reduce8(a7, a6, a5, a4, a3, a2, a1, a0);
+    }
+
+    CHEETAH_NOINLINE static void project_dot_gf8(const uint8_t* __restrict syn_row,
+                                                 const uint8_t* const* __restrict weight_cols,
+                                                 uint32_t num_cols,
+                                                 size_t len,
+                                                 uint8_t* __restrict acc_out) noexcept {
+        const size_t vec_len = len & ~size_t{31u};
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            const uint8_t* __restrict wc = weight_cols[c];
+            uint8_t r = (vec_len > 0u) ? avx2_bs_dot_strided<0>(syn_row, wc, vec_len, 32u, 0u, 0u) : 0u;
+            for (size_t i = vec_len; i < len; ++i) r = static_cast<uint8_t>(r ^ avx2_s_gf8_mul(syn_row[i], wc[i]));
+            acc_out[c] ^= r;
+        }
+    }
+
+    CHEETAH_NOINLINE static void project_dot_gf16(const uint8_t* __restrict syn_row,
+                                                  const uint8_t* const* __restrict weight_cols,
+                                                  uint32_t num_cols,
+                                                  size_t len,
+                                                  uint8_t alpha,
+                                                  bool planar_altmap,
+                                                  uint16_t* __restrict acc_out) noexcept {
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            const uint8_t* __restrict wc = weight_cols[c];
+            uint8_t r0 = 0u, r1 = 0u, r2 = 0u;
+            if (planar_altmap) {
+                r0 = avx2_bs_dot_strided<0>(syn_row, wc, len, 64u, 0u, 0u);
+                r1 = avx2_bs_dot_strided<0>(syn_row, wc, len, 64u, 32u, 0u);
+                r2 = avx2_bs_dot_strided<1>(syn_row, wc, len, 64u, 0u, 32u);
+            } else {
+                const __m256i shuf = _mm256_load_si256(reinterpret_cast<const __m256i*>(kAvx2DeinterleaveShuf));
+                alignas(32) uint8_t tmp_s[512];
+                alignas(32) uint8_t tmp_w[512];
+                size_t i = 0u;
+                for (; i + 64u <= len; ) {
+                    size_t chunk = len - i;
+                    if (chunk > 512u) chunk = 512u;
+                    chunk &= ~size_t{63u};
+                    for (size_t k = 0u; k < chunk; k += 64u) {
+                        __m256i slo, shi, wlo, whi;
+                        avx2_deinterleave_64B_regs(syn_row + i + k, shuf, slo, shi);
+                        avx2_deinterleave_64B_regs(wc + i + k, shuf, wlo, whi);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp_s + k), slo);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp_s + k + 32u), shi);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp_w + k), wlo);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp_w + k + 32u), whi);
+                    }
+                    r0 ^= avx2_bs_dot_strided<0>(tmp_s, tmp_w, chunk, 64u, 0u, 0u);
+                    r1 ^= avx2_bs_dot_strided<0>(tmp_s, tmp_w, chunk, 64u, 32u, 0u);
+                    r2 ^= avx2_bs_dot_strided<1>(tmp_s, tmp_w, chunk, 64u, 0u, 32u);
+                    i += chunk;
+                }
+                for (; i + 2u <= len; i += 2u) {
+                    const uint8_t a0 = syn_row[i], a1 = syn_row[i + 1u];
+                    const uint8_t b0 = wc[i], b1 = wc[i + 1u];
+                    r0 ^= avx2_s_gf8_mul(a0, b0);
+                    r1 ^= avx2_s_gf8_mul(a1, b1);
+                    r2 ^= avx2_s_gf8_mul(static_cast<uint8_t>(a0 ^ a1), static_cast<uint8_t>(b0 ^ b1));
+                }
+            }
+            acc_out[c] ^= static_cast<uint16_t>(
+                static_cast<uint8_t>(r0 ^ avx2_s_gf8_mul(alpha, r1)) |
+                (static_cast<uint16_t>(static_cast<uint8_t>(r0 ^ r2)) << 8u));
+        }
+    }
+
+    CHEETAH_NOINLINE static void project_dot_gf32(const uint8_t* __restrict syn_row,
+                                                  const uint8_t* const* __restrict weight_cols,
+                                                  uint32_t num_cols,
+                                                  size_t len,
+                                                  uint8_t alpha,
+                                                  uint16_t beta,
+                                                  uint32_t* __restrict acc_out) noexcept {
+        const size_t full_len = len & ~size_t{127u};
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            const uint8_t* __restrict wc = weight_cols[c];
+            uint8_t s00 = avx2_bs_dot_strided<0>(syn_row, wc, full_len, 128u, 0u, 0u);
+            uint8_t s01 = avx2_bs_dot_strided<0>(syn_row, wc, full_len, 128u, 32u, 0u);
+            uint8_t s02 = avx2_bs_dot_strided<1>(syn_row, wc, full_len, 128u, 0u, 32u);
+            uint8_t s10 = avx2_bs_dot_strided<0>(syn_row, wc, full_len, 128u, 64u, 0u);
+            uint8_t s11 = avx2_bs_dot_strided<0>(syn_row, wc, full_len, 128u, 96u, 0u);
+            uint8_t s12 = avx2_bs_dot_strided<1>(syn_row, wc, full_len, 128u, 64u, 96u);
+            uint8_t s20 = avx2_bs_dot_strided<1>(syn_row, wc, full_len, 128u, 0u, 64u);
+            uint8_t s21 = avx2_bs_dot_strided<1>(syn_row, wc, full_len, 128u, 32u, 96u);
+            uint8_t s22 = avx2_bs_dot_strided<2>(syn_row, wc, full_len, 128u, 0u, 0u);
+            if (full_len + 64u <= len) {
+                const uint8_t* sp = syn_row + full_len;
+                const uint8_t* wp = wc + full_len;
+                for (size_t k = 0u; k < 16u; ++k) {
+                    const uint8_t a0 = sp[k], a1 = sp[16u + k], a2 = sp[32u + k], a3 = sp[48u + k];
+                    const uint8_t b0 = wp[k], b1 = wp[16u + k], b2 = wp[32u + k], b3 = wp[48u + k];
+                    const uint8_t u0 = static_cast<uint8_t>(a0 ^ a2), u1 = static_cast<uint8_t>(a1 ^ a3);
+                    const uint8_t v0 = static_cast<uint8_t>(b0 ^ b2), v1 = static_cast<uint8_t>(b1 ^ b3);
+                    s00 ^= avx2_s_gf8_mul(a0, b0);
+                    s01 ^= avx2_s_gf8_mul(a1, b1);
+                    s02 ^= avx2_s_gf8_mul(static_cast<uint8_t>(a0 ^ a1), static_cast<uint8_t>(b0 ^ b1));
+                    s10 ^= avx2_s_gf8_mul(a2, b2);
+                    s11 ^= avx2_s_gf8_mul(a3, b3);
+                    s12 ^= avx2_s_gf8_mul(static_cast<uint8_t>(a2 ^ a3), static_cast<uint8_t>(b2 ^ b3));
+                    s20 ^= avx2_s_gf8_mul(u0, v0);
+                    s21 ^= avx2_s_gf8_mul(u1, v1);
+                    s22 ^= avx2_s_gf8_mul(static_cast<uint8_t>(u0 ^ u1), static_cast<uint8_t>(v0 ^ v1));
+                }
+            }
+            const auto fold16 = [alpha](uint8_t r0, uint8_t r1, uint8_t r2) noexcept -> uint16_t {
+                return static_cast<uint16_t>(
+                    static_cast<uint8_t>(r0 ^ avx2_s_gf8_mul(alpha, r1)) |
+                    (static_cast<uint16_t>(static_cast<uint8_t>(r0 ^ r2)) << 8u));
+            };
+            const uint16_t q_lo = fold16(s00, s01, s02);
+            const uint16_t q_hi = fold16(s10, s11, s12);
+            const uint16_t q_sm = fold16(s20, s21, s22);
+            acc_out[c] ^= static_cast<uint32_t>(
+                              static_cast<uint16_t>(q_lo ^ avx2_s_gf16_mul(beta, q_hi, alpha))) |
+                          (static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ q_sm)) << 16u);
+        }
+    }
+
+    static CHEETAH_FORCE_INLINE __m256i avx2_gf8_mul_dyn(__m256i a, __m256i b, __m256i zero, __m256i poly) noexcept {
+        __m256i res = zero;
+        for (int bit = 0; bit < 8; ++bit) {
+            const __m256i m_res = _mm256_cmpgt_epi8(zero, res);
+            res = _mm256_xor_si256(_mm256_add_epi8(res, res), _mm256_and_si256(m_res, poly));
+            res = _mm256_xor_si256(res, _mm256_and_si256(a, _mm256_cmpgt_epi8(zero, b)));
+            b = _mm256_add_epi8(b, b);
+        }
+        return res;
+    }
+
+    CHEETAH_NOINLINE static void eval_poly_gf8_256(const uint8_t* coeffs,
+                                                   size_t len,
+                                                   uint64_t root_bits[4]) noexcept {
+        if (len == 0u) {
+            root_bits[0] = root_bits[1] = root_bits[2] = root_bits[3] = ~uint64_t{0u};
+            return;
+        }
+        alignas(32) static constexpr uint8_t kElems[256] = {
+              0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+             16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+             32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+             48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+             64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+             80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+             96, 97, 98, 99,100,101,102,103,104,105,106,107,108,109,110,111,
+            112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,
+            128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,
+            144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,
+            160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,
+            176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,
+            192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,
+            208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,
+            224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,
+            240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255
+        };
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i poly = _mm256_set1_epi8(0x1B);
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kElems + q * 64u));
+            const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kElems + q * 64u + 32u));
+            __m256i a0 = _mm256_set1_epi8(static_cast<char>(coeffs[len - 1u]));
+            __m256i a1 = a0;
+            for (size_t j = len - 1u; j-- > 0u;) {
+                const __m256i c = _mm256_set1_epi8(static_cast<char>(coeffs[j]));
+                a0 = _mm256_xor_si256(avx2_gf8_mul_dyn(a0, x0, zero, poly), c);
+                a1 = _mm256_xor_si256(avx2_gf8_mul_dyn(a1, x1, zero, poly), c);
+            }
+            const uint32_t lo_m = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a0, zero)));
+            const uint32_t hi_m = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a1, zero)));
+            root_bits[q] = static_cast<uint64_t>(lo_m) | (static_cast<uint64_t>(hi_m) << 32u);
         }
     }
 };

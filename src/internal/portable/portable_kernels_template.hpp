@@ -4644,6 +4644,163 @@ struct PortableKernelImpl {
         return 0u;
     }
 
+    // M-CH-5A: Populate all 9 portable ShardECKernelTable optional slots across all 5 ISAs!
+    static void sec_eval_poly_gf8_256(const uint8_t* coeffs,
+                                      size_t len,
+                                      uint64_t root_bits[4]) noexcept {
+        if constexpr (Ops::kHasSimdEvalPolyGf8) {
+            Ops::eval_poly_gf8_256(coeffs, len, root_bits);
+            return;
+        }
+        root_bits[0] = root_bits[1] = root_bits[2] = root_bits[3] = 0u;
+        if (len == 0u) {
+            root_bits[0] = root_bits[1] = root_bits[2] = root_bits[3] = ~uint64_t{0u};
+            return;
+        }
+        for (uint32_t x = 0u; x < 256u; ++x) {
+            uint8_t acc = coeffs[len - 1u];
+            const uint8_t xb = static_cast<uint8_t>(x);
+            for (size_t j = len - 1u; j-- > 0u;) {
+                acc = static_cast<uint8_t>(pk_gf256_mul(acc, xb) ^ coeffs[j]);
+            }
+            if (acc == 0u) root_bits[x >> 6u] |= (uint64_t{1u} << (x & 63u));
+        }
+    }
+
+    static void sec_fill_proj_weights_gf8(uint8_t* __restrict dst,
+                                          const uint8_t* __restrict lam_pkt64,
+                                          const uint8_t* __restrict mus,
+                                          size_t n_pkts) noexcept {
+        for (size_t k = 0u; k < n_pkts; ++k) {
+            Ops::scale_buf(dst + k * 64u, lam_pkt64, 64u, mus[k]);
+        }
+    }
+
+    static void sec_fill_proj_weights_gf16(uint8_t* __restrict dst,
+                                           const uint8_t* __restrict lam_pkt64,
+                                           const uint16_t* __restrict mus,
+                                           size_t n_pkts,
+                                           uint8_t alpha,
+                                           bool planar_altmap) noexcept {
+        if (planar_altmap) {
+            for (size_t k = 0u; k < n_pkts; ++k) {
+                const TowerTwiddle tw = pk_make_twiddle(mus[k], alpha);
+                tower_scale_planar(dst + k * 64u, lam_pkt64, tw, 64u);
+            }
+            return;
+        }
+        alignas(64) uint8_t lam_pl[64];
+        alignas(64) uint8_t tmp_pl[64];
+        deinterleave_64B(lam_pl, lam_pkt64, 64u);
+        for (size_t k = 0u; k < n_pkts; ++k) {
+            const TowerTwiddle tw = pk_make_twiddle(mus[k], alpha);
+            tower_scale_planar(tmp_pl, lam_pl, tw, 64u);
+            interleave_64B(dst + k * 64u, tmp_pl, 64u);
+        }
+    }
+
+    static uint8_t sec_bm_dot_gf8(const uint8_t* a,
+                                  const uint8_t* b,
+                                  size_t n) noexcept {
+        uint8_t acc = 0u;
+        const uint8_t* wc[1] = {b};
+        sec_project_dot_gf8(a, wc, 1u, n, &acc);
+        return acc;
+    }
+
+    static void sec_bm_axpy_gf8(uint8_t* __restrict dst,
+                                const uint8_t* __restrict src,
+                                size_t n,
+                                uint8_t coef) noexcept {
+        if (coef == 0u || n == 0u) return;
+        Ops::scale_xor_buf(dst, src, n, coef);
+    }
+
+    static uint16_t sec_bm_dot_gf16(const uint16_t* a,
+                                    const uint16_t* b,
+                                    size_t n,
+                                    uint8_t alpha) noexcept {
+        uint16_t acc = 0u;
+        const size_t nbytes = n * size_t{2u};
+        const uint8_t* wc[1] = {reinterpret_cast<const uint8_t*>(b)};
+        sec_project_dot_gf16(reinterpret_cast<const uint8_t*>(a), wc, 1u, nbytes,
+                             alpha, /*planar_altmap=*/false, &acc);
+        return acc;
+    }
+
+    static void sec_bm_axpy_gf16(uint16_t* __restrict dst,
+                                 const uint16_t* __restrict src,
+                                 size_t n,
+                                 uint16_t coef,
+                                 uint8_t alpha) noexcept {
+        if (coef == 0u || n == 0u) return;
+        const size_t vec_n = n & ~size_t{31u};
+        if (vec_n > 0u) {
+            sec_scale_gf16(reinterpret_cast<uint8_t*>(dst),
+                           reinterpret_cast<const uint8_t*>(src),
+                           vec_n * size_t{2u}, coef, alpha, /*planar_altmap=*/false, /*xor_acc=*/true);
+        }
+        for (size_t i = vec_n; i < n; ++i) {
+            dst[i] = static_cast<uint16_t>(dst[i] ^ pk_tower_mul(src[i], coef, alpha));
+        }
+    }
+
+    static uint32_t sec_scale2_xor_cmp_gf8(const uint8_t* src0,
+                                           const uint8_t* src1,
+                                           const uint8_t* cmp,
+                                           size_t len,
+                                           uint8_t c0,
+                                           uint8_t c1) noexcept {
+        if (len == 0u) return 0u;
+        alignas(64) uint8_t tmp[256];
+        for (size_t i = 0u; i < len; ) {
+            const size_t chunk = pk_min_sz(size_t{256u}, len - i);
+            Ops::scale_buf(tmp, src0 + i, chunk, c0);
+            Ops::scale_xor_buf(tmp, src1 + i, chunk, c1);
+            if (Ops::xor_cmp_or_reduce(tmp, cmp + i, chunk) != 0u) return 1u;
+            i += chunk;
+        }
+        return 0u;
+    }
+
+    static uint32_t sec_scale2_xor_cmp_gf16(const uint8_t* src0,
+                                            const uint8_t* src1,
+                                            const uint8_t* cmp,
+                                            size_t len,
+                                            uint16_t c0,
+                                            uint16_t c1,
+                                            uint8_t alpha,
+                                            bool planar_altmap) noexcept {
+        if (len == 0u) return 0u;
+        const TowerTwiddle tw0 = pk_make_twiddle(c0, alpha);
+        const TowerTwiddle tw1 = pk_make_twiddle(c1, alpha);
+        if (planar_altmap) {
+            alignas(64) uint8_t tmp[256];
+            for (size_t i = 0u; i + 64u <= len; ) {
+                const size_t chunk = pk_min_sz(size_t{256u}, len - i) & ~size_t{63u};
+                tower_scale_planar(tmp, src0 + i, tw0, chunk);
+                tower_scale_xor_planar(tmp, src1 + i, tw1, chunk);
+                if (Ops::xor_cmp_or_reduce(tmp, cmp + i, chunk) != 0u) return 1u;
+                i += chunk;
+            }
+            return 0u;
+        }
+        alignas(64) uint8_t pl0[256];
+        alignas(64) uint8_t pl1[256];
+        alignas(64) uint8_t il[256];
+        for (size_t i = 0u; i + 64u <= len; ) {
+            const size_t chunk = pk_min_sz(size_t{256u}, len - i) & ~size_t{63u};
+            deinterleave_64B(pl0, src0 + i, chunk);
+            deinterleave_64B(pl1, src1 + i, chunk);
+            tower_scale_planar(pl0, pl0, tw0, chunk);
+            tower_scale_xor_planar(pl0, pl1, tw1, chunk);
+            interleave_64B(il, pl0, chunk);
+            if (Ops::xor_cmp_or_reduce(il, cmp + i, chunk) != 0u) return 1u;
+            i += chunk;
+        }
+        return 0u;
+    }
+
     static constexpr cheetah_core::shard_ec::ShardECKernelTable kShardECTable = {
         Ops::kName,
         &Ops::xor_and_or_reduce,
@@ -4670,6 +4827,15 @@ struct PortableKernelImpl {
         &sec_scale_xor_cmp_gf8,
         &sec_scale_xor_cmp_gf16,
         &sec_scale_xor_cmp_gf32,
+        &sec_eval_poly_gf8_256,
+        &sec_fill_proj_weights_gf8,
+        &sec_fill_proj_weights_gf16,
+        &sec_bm_dot_gf8,
+        &sec_bm_axpy_gf8,
+        &sec_bm_dot_gf16,
+        &sec_bm_axpy_gf16,
+        &sec_scale2_xor_cmp_gf8,
+        &sec_scale2_xor_cmp_gf16,
     };
 
     static const cheetah_core::shard_ec::ShardECKernelTable& shard_ec_table() noexcept {

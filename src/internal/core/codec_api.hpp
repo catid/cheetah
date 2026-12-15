@@ -925,6 +925,59 @@ public:
         return false;
     }
 
+    // Optional native-speed power-of-two sub-block LCH FFT / IFFT (`sub_size <= T`,
+    // `(shift & (sub_size - 1)) == 0`, `stride % packet_bytes == 0`, single-thread).
+    // Enables Shard-EC Path B to skip dead top butterfly stages when `deg(z) < T / 2`.
+    virtual bool lch_subblock_fft(uint8_t* slab,
+                                  uint32_t sub_size,
+                                  uint32_t shift,
+                                  size_t stride,
+                                  bool inverse) const noexcept {
+        (void)slab;
+        (void)sub_size;
+        (void)shift;
+        (void)stride;
+        (void)inverse;
+        return false;
+    }
+
+    // Optional fused single-pass L1d scaled Block-0 IFFT:
+    //   `dst_slab = IFFT_0(syn[0..R-1] * lam_par[0..R-1], 0)` (`dst_stride % packet_bytes == 0`).
+    virtual bool lch_block_scaled_ifft(uint8_t* dst_slab,
+                                       const uint8_t* syn_buf,
+                                       size_t syn_row_stride,
+                                       uint32_t R,
+                                       const uint8_t* lam_par,
+                                       size_t dst_stride) const noexcept {
+        (void)dst_slab;
+        (void)syn_buf;
+        (void)syn_row_stride;
+        (void)R;
+        (void)lam_par;
+        (void)dst_stride;
+        return false;
+    }
+
+    // Optional fused single-pass L1d forward block FFT + direct scaled emit into dirty shard slices,
+    // reading only `src_rows <= T` rows from `src_slab` (treating `[src_rows, T)` as zero).
+    // Eliminates `memcpy(slab2, slab1)`, full-slab `dst` writes, and separate `emit` re-reads!
+    virtual bool lch_block_fft_emit(const uint8_t* src_slab,
+                                    uint32_t src_rows,
+                                    uint32_t block_idx,
+                                    size_t stride,
+                                    uint8_t* const* dst_ptrs,
+                                    const uint8_t* dst_scales,
+                                    uint64_t xor_mask) const noexcept {
+        (void)src_slab;
+        (void)src_rows;
+        (void)block_idx;
+        (void)stride;
+        (void)dst_ptrs;
+        (void)dst_scales;
+        (void)xor_mask;
+        return false;
+    }
+
     // Optional native-speed LCH formal derivative hook on a `T` x `stride` slab
     // (`stride % packet_bytes == 0`). Returns `true` if handled natively; `false` falls back
     // to Shard-EC's built-in formal derivative over `ShardECKernelTable`.

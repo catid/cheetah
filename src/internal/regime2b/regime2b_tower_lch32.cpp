@@ -13625,6 +13625,25 @@ bool Regime2BTowerLCH32::lch_block_fft(uint8_t* slab,
     return true;
 }
 
+bool Regime2BTowerLCH32::lch_subblock_fft(uint8_t* slab,
+                                          uint32_t sub_size,
+                                          uint32_t shift,
+                                          size_t stride,
+                                          bool inverse) const noexcept {
+    if (!slab || (stride & size_t(127u)) != 0u) return false;
+    const uint32_t T = impl_->T;
+    const uint64_t total_pts = static_cast<uint64_t>(impl_->num_blocks) * static_cast<uint64_t>(T);
+    if (sub_size == 0u || (sub_size & (sub_size - 1u)) != 0u || sub_size > T ||
+        (shift & (sub_size - 1u)) != 0u ||
+        static_cast<uint64_t>(shift) + static_cast<uint64_t>(sub_size) > total_pts) {
+        return false;
+    }
+    if (sub_size <= 1u || stride == 0u) return true;
+    if (inverse) impl_->ifft_slab(slab, sub_size, shift, stride, sub_size, 0u, 1u, nullptr);
+    else impl_->fft_slab(slab, sub_size, shift, stride, sub_size, 0u, 1u, nullptr);
+    return true;
+}
+
 bool Regime2BTowerLCH32::lch_formal_deriv(uint8_t* slab,
                                           size_t stride,
                                           PinnedThreadPool* pool) const noexcept {

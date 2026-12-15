@@ -312,6 +312,7 @@ struct NeonOps {
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdFwht65535 = true;
     static constexpr bool kHasSimdEvalLocatorGf8 = true;
+    static constexpr bool kHasSimdEvalPolyGf8 = false;
     static constexpr bool kHasSimdGf8R8 = false;
     static constexpr bool kHasSimdTower32Fused = false;
 #if defined(__aarch64__) || defined(_M_ARM64)

@@ -113,6 +113,24 @@ public:
                        size_t stride,
                        bool inverse,
                        PinnedThreadPool* pool = nullptr) const noexcept override;
+    bool lch_subblock_fft(uint8_t* slab,
+                          uint32_t sub_size,
+                          uint32_t shift,
+                          size_t stride,
+                          bool inverse) const noexcept override;
+    bool lch_block_scaled_ifft(uint8_t* dst_slab,
+                               const uint8_t* syn_buf,
+                               size_t syn_row_stride,
+                               uint32_t R,
+                               const uint8_t* lam_par,
+                               size_t dst_stride) const noexcept override;
+    bool lch_block_fft_emit(const uint8_t* src_slab,
+                            uint32_t src_rows,
+                            uint32_t block_idx,
+                            size_t stride,
+                            uint8_t* const* dst_ptrs,
+                            const uint8_t* dst_scales,
+                            uint64_t xor_mask) const noexcept override;
     bool lch_formal_deriv(uint8_t* slab,
                           size_t stride,
                           PinnedThreadPool* pool = nullptr) const noexcept override;

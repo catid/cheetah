@@ -114,6 +114,12 @@ public:
                        bool inverse,
                        PinnedThreadPool* pool = nullptr) const noexcept override;
 
+    bool lch_subblock_fft(uint8_t* slab,
+                          uint32_t sub_size,
+                          uint32_t shift,
+                          size_t stride,
+                          bool inverse) const noexcept override;
+
     bool lch_formal_deriv(uint8_t* slab,
                           size_t stride,
                           PinnedThreadPool* pool = nullptr) const noexcept override;
