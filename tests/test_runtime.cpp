@@ -3980,6 +3980,7 @@ void test_wave3_round2_phase0_regressions() {
         constexpr size_t kTotalSlots = static_cast<size_t>(2u * (K + R) + 4u);
         AlignedMemGuard slab(kTotalSlots * S);
         CHECK(ws.ptr && slab.ptr);
+        std::memset(slab.ptr, 0, kTotalSlots * S);
         auto* base = static_cast<uint8_t*>(slab.ptr);
 
         std::vector<const void*> orig(K), par_c(R);
