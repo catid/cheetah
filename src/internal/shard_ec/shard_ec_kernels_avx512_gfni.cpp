@@ -354,6 +354,35 @@ CHEETAH_NOINLINE void mem_xor_avx512(uint8_t* __restrict dst,
     for (; i < len; ++i) dst[i] = static_cast<uint8_t>(dst[i] ^ src[i]);
 }
 
+CHEETAH_NOINLINE void mem_xor_acc2_avx512(uint8_t* __restrict dst,
+                                          const uint8_t* __restrict a,
+                                          const uint8_t* __restrict b,
+                                          size_t len) noexcept {
+    size_t i = 0u;
+    for (; i + 256u <= len; i += 256u) {
+        _mm512_storeu_si512(dst + i, _mm512_ternarylogic_epi64(
+            _mm512_loadu_si512(dst + i), _mm512_loadu_si512(a + i), _mm512_loadu_si512(b + i), 0x96));
+        _mm512_storeu_si512(dst + i + 64u, _mm512_ternarylogic_epi64(
+            _mm512_loadu_si512(dst + i + 64u), _mm512_loadu_si512(a + i + 64u), _mm512_loadu_si512(b + i + 64u), 0x96));
+        _mm512_storeu_si512(dst + i + 128u, _mm512_ternarylogic_epi64(
+            _mm512_loadu_si512(dst + i + 128u), _mm512_loadu_si512(a + i + 128u), _mm512_loadu_si512(b + i + 128u), 0x96));
+        _mm512_storeu_si512(dst + i + 192u, _mm512_ternarylogic_epi64(
+            _mm512_loadu_si512(dst + i + 192u), _mm512_loadu_si512(a + i + 192u), _mm512_loadu_si512(b + i + 192u), 0x96));
+    }
+    for (; i + 64u <= len; i += 64u) {
+        _mm512_storeu_si512(dst + i, _mm512_ternarylogic_epi64(
+            _mm512_loadu_si512(dst + i), _mm512_loadu_si512(a + i), _mm512_loadu_si512(b + i), 0x96));
+    }
+    for (; i + 32u <= len; i += 32u) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+            _mm256_ternarylogic_epi64(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)), 0x96));
+    }
+    for (; i < len; ++i) dst[i] = static_cast<uint8_t>(dst[i] ^ a[i] ^ b[i]);
+}
+
 CHEETAH_NOINLINE void mem_xor3_avx512(uint8_t* __restrict dst,
                                       const uint8_t* __restrict a,
                                       const uint8_t* __restrict b,
@@ -3887,6 +3916,7 @@ static constexpr ShardECKernelTable kShardECAvx512GfniTable = {
     &or_reduce_avx512,
     &mem_xor_avx512,
     &mem_xor3_avx512,
+    &mem_xor_acc2_avx512,
     &first_nonzero_lane_gf8_avx512,
     &first_nonzero_lane_gf16_avx512,
     &first_nonzero_lane_gf32_avx512,

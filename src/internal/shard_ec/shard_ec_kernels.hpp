@@ -51,6 +51,12 @@ struct ShardECKernelTable {
                      const uint8_t* __restrict b,
                      size_t len) noexcept;
 
+    // Fused 1-pass ternary XOR accumulate: `dst[i] ^= a[i] ^ b[i]` for `i in [0..len)`.
+    void (*mem_xor_acc2)(uint8_t* __restrict dst,
+                         const uint8_t* __restrict a,
+                         const uint8_t* __restrict b,
+                         size_t len) noexcept;
+
     // ------------------------------------------------------------------------
     // Deterministic first-nonzero / first-diff symbol lane scanners
     //   - Guarantee exact `1T == 64T` deterministic `bad_lane` selection.
@@ -311,7 +317,7 @@ struct ShardECKernelTable {
                        uint32_t n_dst,
                        const uint8_t* __restrict src,
                        size_t len,
-                       bool xor_acc) noexcept = nullptr;
+                       bool xor_acc) noexcept;
 
     void (*scale4_gf16)(uint8_t* const dsts[4],
                         const uint16_t cs[4],
@@ -320,7 +326,7 @@ struct ShardECKernelTable {
                         size_t len,
                         uint8_t alpha,
                         bool planar_altmap,
-                        bool xor_acc) noexcept = nullptr;
+                        bool xor_acc) noexcept;
 
     void (*scale4_gf32)(uint8_t* const dsts[4],
                         const uint32_t cs[4],
@@ -329,7 +335,7 @@ struct ShardECKernelTable {
                         size_t len,
                         uint8_t alpha,
                         uint16_t beta,
-                        bool xor_acc) noexcept = nullptr;
+                        bool xor_acc) noexcept;
 
     // Fused 1-pass Radix-2 butterfly in-place on `(lo, hi)` (`len % 64 == 0`):
     //   inverse == false: lo ^= tw * hi; hi ^= lo;
