@@ -11,7 +11,7 @@
 
 ### 4.3 `PhiLCH32`: Scaling to $`N = 16{,}777{,}216 = 2^{24}`$ via Symmetric `8 + 8 + 8` Double Subfield Collapse
 
-For $`65{,}536 < N \le 2^{24}`$, **`PhiLCH32`** lifts the Artin–Schreier tower one quadratic rung higher:
+For $`65{,}536 \lt N \le 2^{24}`$, **`PhiLCH32`** lifts the Artin–Schreier tower one quadratic rung higher:
 
 ```math
 \mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \alpha) \subset \mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \beta) \qquad (\alpha = \mathtt{0x20},\; \beta = \alpha u = \mathtt{0x2000}).
@@ -51,7 +51,7 @@ J A_{64} = A_{128} J, \qquad J\!\left(\bigoplus_b A_b D_b\right) = \bigoplus_b A
 ```
 
 Under $`S = 64`$, HighRate, $`R = T`$, $`2 \le t \le 7`$, zero spillover, verified pure-$`\mathbb{F}_{2^8}`$ local stages, and unmasked encode, every aligned 256-shard subgroup therefore accumulates natively at 64-byte stride (packing all four 16-byte quarter-lanes inside a single 512-bit ZMM or paired 256-bit YMMs) without intermediate padding.
-- **Two-Level `256 -> 65,536` Deferred $`\mathbb{F}_{2^{32}}`$ Shear:** Splitting any 24-bit parent block index into three 8-bit digits $`H_2 \oplus H_1 \oplus L`$ ($`2^{16} \mid H_2`$, $`2^8 \mid H_1 < 2^{16}`$, $`L < 2^8`$) composes Proposition 3.1 across **both** tower seams:
+- **Two-Level `256 -> 65,536` Deferred $`\mathbb{F}_{2^{32}}`$ Shear:** Splitting any 24-bit parent block index into three 8-bit digits $`H_2 \oplus H_1 \oplus L`$ ($`2^{16} \mid H_2`$, $`2^8 \mid H_1 \lt 2^{16}`$, $`L \lt 2^8`$) composes Proposition 3.1 across **both** tower seams:
 
 ```math
 \bigoplus_{H_2, H_1, L} I_\ell(H_2 \oplus H_1 \oplus L)\, \mathbf{y}
@@ -74,13 +74,13 @@ Because $`\mathbb{F}_{2^k} \subset \mathbb{F}_{2^b} \iff k \mid b`$, **$`16 \nmi
 
 When a `PhiLCH32` stripe suffers small loss ($`e_D \le 16`$ barycentric, or $`2 \le e_D + e_P \le \min(16, R)`$ dual-Vandermonde), `PreparedRepairPlan` combines two lower-multiply regimes rather than paying 9-mul Karatsuba across the entire stripe:
 
-**Proposition 4.1 (Subfield-Factored Sub16 & Exterior Toom-2.5 Recovery).** *Under unshifted HighRate Zero-Spillover ($`\gamma = 0`$) with $`T \le 32{,}768`$ on the canonical $`W_{24}`$ basis, every surviving bulk shard with parent coordinate $`p = T + j < 65{,}536`$ has $`y_r, z_j, s_t(z_j) \in \mathbb{F}_{2^{16}}`$, so its generator entry $`G_{r, j} = s_t(z_j) / (y_r \oplus z_j) \in \mathbb{F}_{2^{16}}`$ acts independently on both 2-byte halves:*
+**Proposition 4.1 (Subfield-Factored Sub16 & Exterior Toom-2.5 Recovery).** *Under unshifted HighRate Zero-Spillover ($`\gamma = 0`$) with $`T \le 32{,}768`$ on the canonical $`W_{24}`$ basis, every surviving bulk shard with parent coordinate $`p = T + j \lt 65{,}536`$ has $`y_r, z_j, s_t(z_j) \in \mathbb{F}_{2^{16}}`$, so its generator entry $`G_{r, j} = s_t(z_j) / (y_r \oplus z_j) \in \mathbb{F}_{2^{16}}`$ acts independently on both 2-byte halves:*
 
 ```math
 (a_0 + a_1 v) \cdot w = (w a_0) + (w a_1) v \qquad \big(w \in \mathbb{F}_{2^{16}},\; \mathbf{6 \text{ byte-muls/4B}}\big).
 ```
 
-- **Sub16 (Interior $`p < 65{,}536`$, 3-plane packed):** Prepacks $`(K_0, K_1, K_2) = (w_0, \alpha w_1, w_0 \oplus w_1)`$ across 8 destinations per group (**6 byte-muls/4B**, valid on custom towers too; gated on HighRate zero spillover, $`T \le 32{,}768`$, verified subfield membership, $`1 \le e_D \le 16`$, and data-only or $`e_P = 0`$).
+- **Sub16 (Interior $`p \lt 65{,}536`$, 3-plane packed):** Prepacks $`(K_0, K_1, K_2) = (w_0, \alpha w_1, w_0 \oplus w_1)`$ across 8 destinations per group (**6 byte-muls/4B**, valid on custom towers too; gated on HighRate zero spillover, $`T \le 32{,}768`$, verified subfield membership, $`1 \le e_D \le 16`$, and data-only or $`e_P = 0`$).
 - **Toom-2.5 (Exterior tail $`p \ge 65{,}536`$, 7-plane packed):** Instead of 9-mul Karatsuba, multi-output exterior sums on the canonical tower $`(\mathtt{0x20}, \mathtt{0x2000})`$ pre-evaluate 7 Toom-2.5 coefficient planes across 8 destinations per group (**7 byte-muls/4B**, Proposition 2.1; dual-Vandermonde on HighRate zero-punctured layouts also eliminates the zeroth-moment multiply via pure XOR). Prepared packing generally starts at 5 outputs on GFNI (3 on eligible portable backends; dual high-field counts $`e - 1`$ nonconstant rows; coefficient budget 32 MiB).
 - **`StackLchDeferred` (L1d-Stack 256/512-Shard Deferred-Shear Prepared Decode, `+0 B` WS):** When a HighRate Zero-Spillover `PreparedRepairPlan` faces wider small-loss patterns where $`O(K \log q)`$ deferred-shear LCH beats direct $`O(e_D K)`$ dense/Toom-2.5 summation, strip-mining Proposition 3.1's 256/512-shard deferred-shear LCH inside a `<= 12 KiB` L1d-resident stack slab runs pure-$`\mathbb{F}_{2^8}`$ local transforms and a once-per-group shear before emitting all erased targets directly — preserving the strict **`0 B` caller workspace** contract of `PreparedRepairPlan`. $`\blacksquare`$
 

@@ -15,18 +15,18 @@ Suppose we protect $`K`$ equal-sized data shards $`D_0, D_1, \dots, D_{K-1}`$ (e
 
 ### 1.2 Polynomial Evaluation & MDS Recovery
 
-Irving Reed and Gustave Solomon ([Reed & Solomon, 1960](08-references.md#ref-rs1960)) solved this via the polynomial root bound over any finite field $`\mathbb{F}`$ with $`\lvert\mathbb{F}\rvert \ge N`$: a nonzero polynomial of degree $`< K`$ has at most $`K - 1`$ roots in $`\mathbb{F}`$.
+Irving Reed and Gustave Solomon ([Reed & Solomon, 1960](08-references.md#ref-rs1960)) solved this via the polynomial root bound over any finite field $`\mathbb{F}`$ with $`\lvert\mathbb{F}\rvert \ge N`$: a nonzero polynomial of degree $`\lt K`$ has at most $`K - 1`$ roots in $`\mathbb{F}`$.
 
 Fix $`N`$ **distinct** evaluation points $`\xi_0, \dots, \xi_{N-1} \in \mathbb{F}`$, partitioned into $`K`$ data points $`\xi_0, \dots, \xi_{K-1}`$ and $`R`$ parity points $`\xi_K, \dots, \xi_{N-1}`$.
 
-1. **Systematic Encoding:** Given data symbols $`d_0, \dots, d_{K-1} \in \mathbb{F}`$, there is a unique polynomial $`f(x) \in \mathbb{F}[x]_{< K}`$ satisfying $`f(\xi_k) = d_k`$ ($`0 \le k < K`$). The parity symbols are $`p_r = f(\xi_{K+r})`$ ($`0 \le r < R`$). Because original data shards appear unmodified in the codeword, the code is **systematic**.
+1. **Systematic Encoding:** Given data symbols $`d_0, \dots, d_{K-1} \in \mathbb{F}`$, there is a unique polynomial $`f(x) \in \mathbb{F}[x]_{\lt K}`$ satisfying $`f(\xi_k) = d_k`$ ($`0 \le k \lt K`$). The parity symbols are $`p_r = f(\xi_{K+r})`$ ($`0 \le r \lt R`$). Because original data shards appear unmodified in the codeword, the code is **systematic**.
 2. **Arbitrary Erasure Decoding (MDS Guarantee):** When up to $`R`$ shards are lost, pick any $`K`$-element surviving subset $`\mathcal{I}_K \subseteq \mathcal{I}_{\mathrm{surv}}`$. Lagrange interpolation (Chinese Remainder Theorem modulo $`\prod_{i \in \mathcal{I}_K}(x - \xi_i)`$) uniquely recovers $`f`$:
 
 ```math
 f(x) = \sum_{i \in \mathcal{I}_K} c_i \prod_{\substack{j \in \mathcal{I}_K \\ j \neq i}} \frac{x - \xi_j}{\xi_i - \xi_j}.
 ```
 
-Evaluating $`f(\xi_e)`$ at every erased index $`e \notin \mathcal{I}_{\mathrm{surv}}`$ recovers every missing shard identically. Two distinct degree-$`< K`$ polynomials cannot agree at $`K`$ points, proving the code is **exact MDS**.
+Evaluating $`f(\xi_e)`$ at every erased index $`e \notin \mathcal{I}_{\mathrm{surv}}`$ recovers every missing shard identically. Two distinct degree-$`\lt K`$ polynomials cannot agree at $`K`$ points, proving the code is **exact MDS**.
 
 <a id="13-why-direct-ok-r-matrix-coding-hits-a-wall"></a>
 ### 1.3 Why Direct $`O(KR)`$ Matrix Coding Hits a Wall & Canonical AUTO Dispatch
@@ -38,10 +38,10 @@ Cheetah's **canonical AUTO wire dispatch** selects direct matrix coding only whe
 | Regime | Canonical Condition | Algebraic Code |
 | :--- | :--- | :--- |
 | **Regime 0 (Direct $`\mathbb{F}_{2^8}`$)** | $`N \le 256`$ and ($`R \le 4`$ or $`K \le 4`$) | RAID-5 pure XOR ($`R=1`$); projective RAID-6 ($`R=2`$, $`P_0`$ pure XOR, $`P_1`$ uses $`\mathtt{0x02}^j`$ field multiplies); Row-0/Col-0 Normalized Cauchy ($`R \ge 3`$). |
-| **Regime 1 ($`\mathbb{F}_{2^8}`$ LCH)** | $`N \le 256`$, $`R > 4`$, $`K > 4`$ | Two-Profile Zero-`MidRateFull` $`\mathbb{F}_{2^8}`$ LCH-FFT (§3.5). |
-| **Regime 0 (Direct $`\mathbb{F}_{2^{16}}`$)** | $`256 < N \le 65{,}536`$ and $`R \le 2`$ | RAID-5 pure XOR ($`R=1`$); Row-0/Col-0 Normalized Cauchy over $`\mathbb{F}_{2^{16}}`$ ($`R=2`$). |
-| **Regime 2B (`PhiLCH16`)** | $`256 < N \le 65{,}536`$ and $`R \ge 3`$ | Subfield-Collapsed Quadratic Tower-LCH (§4.1). |
-| **Regime 2B (`PhiLCH32`)** | $`65{,}536 < N \le 2^{24}`$ | Double-Subfield-Collapsed Quartic Tower-LCH (§4.3). |
+| **Regime 1 ($`\mathbb{F}_{2^8}`$ LCH)** | $`N \le 256`$, $`R \gt 4`$, $`K \gt 4`$ | Two-Profile Zero-`MidRateFull` $`\mathbb{F}_{2^8}`$ LCH-FFT (§3.5). |
+| **Regime 0 (Direct $`\mathbb{F}_{2^{16}}`$)** | $`256 \lt N \le 65{,}536`$ and $`R \le 2`$ | RAID-5 pure XOR ($`R=1`$); Row-0/Col-0 Normalized Cauchy over $`\mathbb{F}_{2^{16}}`$ ($`R=2`$). |
+| **Regime 2B (`PhiLCH16`)** | $`256 \lt N \le 65{,}536`$ and $`R \ge 3`$ | Subfield-Collapsed Quadratic Tower-LCH (§4.1). |
+| **Regime 2B (`PhiLCH32`)** | $`65{,}536 \lt N \le 2^{24}`$ | Double-Subfield-Collapsed Quartic Tower-LCH (§4.3). |
 
 *(Unlike XOR-only RAID-5, projective RAID-6 requires nonzero $`\mathbb{F}_{2^8}`$ field multipliers $`\mathtt{0x02}^j`$ on its second parity row $`P_1`$. Under Regime 0 $`\mathbb{F}_{2^8}`$ GFNI streaming, non-temporal stores engage when $`S \ge 262{,}144`$ or ($`S \ge 65{,}536`$ and $`N \ge 12`$) on eligible aligned outputs with a single source batch of $`\le 32`$ sources — an engineering policy with unchanged generator algebra.)*
 
@@ -113,7 +113,7 @@ Unreduced byte products have degree $`\le 14`$, so baseline ARMv8.0-A `PMULL.P8`
 <a id="sec-2-2"></a>
 ### 2.2 Quadratic Artin–Schreier Tower $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \alpha)`$
 
-For $`N > 256`$, Cheetah defines $`\mathbb{F}_{2^{16}}`$ as a degree-2 Artin–Schreier extension ([Artin & Schreier, 1927](08-references.md#ref-as1927); formally proved in `TowerLchShardEc.artinSchreier_irreducible_and_frobenius`):
+For $`N \gt 256`$, Cheetah defines $`\mathbb{F}_{2^{16}}`$ as a degree-2 Artin–Schreier extension ([Artin & Schreier, 1927](08-references.md#ref-as1927); formally proved in `TowerLchShardEc.artinSchreier_irreducible_and_frobenius`):
 
 ```math
 \mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u] / (u^2 + u + \alpha), \qquad \mathrm{Tr}_{\mathbb{F}_{2^8}/\mathbb{F}_2}(\alpha) = 1 \quad (\text{canonical } \alpha = \mathtt{0x20}).

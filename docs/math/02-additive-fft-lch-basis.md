@@ -63,12 +63,12 @@ with $`e_0 = 1`$, $`e_1 = \zeta_4 = \mathtt{0xD7} \in \mathbb{F}_4`$, $`\mathrm{
 \bar{X}_k(x) := \prod_{j : k_j = 1} \bar{s}_j(x), \qquad \deg \bar{X}_k = k.
 ```
 
-Because $`\{\bar{X}_k\}`$ has exactly one polynomial of each degree $`0 \dots 2^D - 1`$, it is a basis of $`\mathbb{F}_{2^b}[x]_{< 2^D}`$ requiring no monomial basis conversion during erasure coding.
+Because $`\{\bar{X}_k\}`$ has exactly one polynomial of each degree $`0 \dots 2^D - 1`$, it is a basis of $`\mathbb{F}_{2^b}[x]_{\lt 2^D}`$ requiring no monomial basis conversion during erasure coding.
 
 <a id="sec-3-3"></a>
 ### 3.3 LCH Butterflies: Radix-2, Cantor Radix-4, Depth-1 $`\mathbb{F}_4`$ Radix-4 & Radix-8
 
-To evaluate $`P(x) = P_{\mathrm{lo}}(x) + \bar{s}_j(x) P_{\mathrm{hi}}(x)`$ ($`\deg P_{\mathrm{lo}}, \deg P_{\mathrm{hi}} < 2^j`$) on $`\omega_c \oplus V_{j+1}`$, let $`w := M_j(c) := \bar{s}_j(\omega_c)`$. On $`\omega_c \oplus V_j`$, $`\bar{s}_j(x) = w`$; on $`\omega_c \oplus v_j \oplus V_j`$, $`\bar{s}_j(x) = w \oplus 1`$. This gives the **1-multiply LCH Radix-2 butterfly**:
+To evaluate $`P(x) = P_{\mathrm{lo}}(x) + \bar{s}_j(x) P_{\mathrm{hi}}(x)`$ ($`\deg P_{\mathrm{lo}}, \deg P_{\mathrm{hi}} \lt 2^j`$) on $`\omega_c \oplus V_{j+1}`$, let $`w := M_j(c) := \bar{s}_j(\omega_c)`$. On $`\omega_c \oplus V_j`$, $`\bar{s}_j(x) = w`$; on $`\omega_c \oplus v_j \oplus V_j`$, $`\bar{s}_j(x) = w \oplus 1`$. This gives the **1-multiply LCH Radix-2 butterfly**:
 
 ```text
   Forward Radix-2 (twiddle w = M_j(c)):        Inverse Radix-2 (twiddle w = M_j(c)):
@@ -110,7 +110,7 @@ Because $`\bar{s}_j'(x) = \delta_j := \kappa_j / \rho_j`$ is constant, the produ
 P'(x) = \sum_{k'=0}^{2^n - 1} \left(\bigoplus_{\substack{j : k'_j = 0 \\ k' \mathbin{\mathrm{xor}} 2^j < 2^n}} \delta_j \cdot a_{k' \mathbin{\mathrm{xor}} 2^j}\right) \bar{X}_{k'}(x).
 ```
 
-Whenever **$`\delta_j = \kappa_j / \rho_j = 1`$** for every active stage $`j < n`$ — true for $`\mathrm{cb}_8`$ and both unit-normalized tower bases `PhiLCH16` and `PhiLCH32` — formal differentiation costs **zero multiplications** (pure XOR accumulation).
+Whenever **$`\delta_j = \kappa_j / \rho_j = 1`$** for every active stage $`j \lt n`$ — true for $`\mathrm{cb}_8`$ and both unit-normalized tower bases `PhiLCH16` and `PhiLCH32` — formal differentiation costs **zero multiplications** (pure XOR accumulation).
 
 ---
 

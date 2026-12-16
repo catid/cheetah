@@ -16,9 +16,11 @@ GitHub runs `cmark-gfm` **before** MathJax. Plain `$...$` and `$$...$$` repeated
 2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``.**
    - `*$`x`$*` and `1. *$`x`$ ...*` break into literal `$<code>x</code>$` on GitHub.
    - Bold `**$`x`$**` is safe, and punctuation between `` `$ `` and `*` (e.g. `... $`x`$.*`) is safe. When starting an italicized theorem/list item with math, start `*` after the leading expression (e.g., `1. $`P(x)`$ *satisfies...*`).
-3. **Display math MUST use fenced ` ```math ` blocks** (never raw `$$ ... $$`).
-   - Inside `$$ ... $$`, `cmark-gfm` strips `\\` -> `\` (breaking `\begin{aligned}`, `\begin{pmatrix}`, `\begin{cases}`) and strips `\&` -> `&` (causing MathJax `Misplaced &` errors on `\mathbin{\&}`). Fenced ` ```math ` blocks are completely protected from `cmark-gfm`.
-4. **Strict MathJax v3 TeX hygiene:**
+3. **Display math MUST use flush-left (column-0) fenced ` ```math ` blocks** (never raw `$$ ... $$`, and **never indent ` ```math ` inside a list item**!).
+   - Inside `$$ ... $$`, `cmark-gfm` strips `\\` -> `\` (breaking `\begin{aligned}`, `\begin{pmatrix}`, `\begin{cases}`) and strips `\&` -> `&` (causing MathJax `Misplaced &` errors on `\mathbin{\&}`). Indented ` ```math ` inside list items fails to convert to `<math-renderer>` on GitHub and renders as a raw `<pre lang="math">` code block.
+4. **Never put raw `<` or `>` inside `` $`...`$ `` inline math — ALWAYS use `\lt` and `\gt`!**
+   - `cmark-gfm` double-escapes `<`/`>` in backtick inline math to `&amp;lt;`/`&amp;gt;`, which browser DOM `textContent` unescapes once to literal `&lt;`/`&gt;`, causing MathJax `Misplaced &` errors on GitHub.
+5. **Strict MathJax v3 TeX hygiene:**
    - Never use `\[...\]` or `\(...\)` delimiters (unsupported on GitHub).
    - Never put `\textbackslash` inside `\text{...}` or `\texttt{...}` (`\textbackslash is only supported in math mode`); exit text mode for `\backslash`.
    - Always escape bitwise AND as `\mathbin{\&}` (never bare `&` outside matrix/alignment environments).
