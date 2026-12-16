@@ -2802,26 +2802,28 @@ static CHEETAH_NOINLINE void sub_r8_fwd_512_t(uint8_t* __restrict base,
 
     size_t pos = 0u;
     for (; pos + 128u <= bytes; pos += 128u) {
-        __m512i a0 = loadu512(p0 + pos); __m512i b0 = loadu512(p0 + pos + 64u);
-        __m512i a1 = loadu512(p1 + pos); __m512i b1 = loadu512(p1 + pos + 64u);
-        __m512i a2 = loadu512(p2 + pos); __m512i b2 = loadu512(p2 + pos + 64u);
-        __m512i a3 = loadu512(p3 + pos); __m512i b3 = loadu512(p3 + pos + 64u);
-        __m512i a4 = loadu512(p4 + pos); __m512i b4 = loadu512(p4 + pos + 64u);
-        __m512i a5 = loadu512(p5 + pos); __m512i b5 = loadu512(p5 + pos + 64u);
-        __m512i a6 = loadu512(p6 + pos); __m512i b6 = loadu512(p6 + pos + 64u);
-        __m512i a7 = loadu512(p7 + pos); __m512i b7 = loadu512(p7 + pos + 64u);
-
-        r8_fwd_core_512<ZHi>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
-        r8_fwd_core_512<ZHi>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
-
-        storeu512(p0 + pos, a0); storeu512(p0 + pos + 64u, b0);
-        storeu512(p1 + pos, a1); storeu512(p1 + pos + 64u, b1);
-        storeu512(p2 + pos, a2); storeu512(p2 + pos + 64u, b2);
-        storeu512(p3 + pos, a3); storeu512(p3 + pos + 64u, b3);
-        storeu512(p4 + pos, a4); storeu512(p4 + pos + 64u, b4);
-        storeu512(p5 + pos, a5); storeu512(p5 + pos + 64u, b5);
-        storeu512(p6 + pos, a6); storeu512(p6 + pos + 64u, b6);
-        storeu512(p7 + pos, a7); storeu512(p7 + pos + 64u, b7);
+        {
+            __m512i a0 = loadu512(p0 + pos), a1 = loadu512(p1 + pos);
+            __m512i a2 = loadu512(p2 + pos), a3 = loadu512(p3 + pos);
+            __m512i a4 = loadu512(p4 + pos), a5 = loadu512(p5 + pos);
+            __m512i a6 = loadu512(p6 + pos), a7 = loadu512(p7 + pos);
+            r8_fwd_core_512<ZHi>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
+            storeu512(p0 + pos, a0); storeu512(p1 + pos, a1);
+            storeu512(p2 + pos, a2); storeu512(p3 + pos, a3);
+            storeu512(p4 + pos, a4); storeu512(p5 + pos, a5);
+            storeu512(p6 + pos, a6); storeu512(p7 + pos, a7);
+        }
+        {
+            __m512i b0 = loadu512(p0 + pos + 64u), b1 = loadu512(p1 + pos + 64u);
+            __m512i b2 = loadu512(p2 + pos + 64u), b3 = loadu512(p3 + pos + 64u);
+            __m512i b4 = loadu512(p4 + pos + 64u), b5 = loadu512(p5 + pos + 64u);
+            __m512i b6 = loadu512(p6 + pos + 64u), b7 = loadu512(p7 + pos + 64u);
+            r8_fwd_core_512<ZHi>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
+            storeu512(p0 + pos + 64u, b0); storeu512(p1 + pos + 64u, b1);
+            storeu512(p2 + pos + 64u, b2); storeu512(p3 + pos + 64u, b3);
+            storeu512(p4 + pos + 64u, b4); storeu512(p5 + pos + 64u, b5);
+            storeu512(p6 + pos + 64u, b6); storeu512(p7 + pos + 64u, b7);
+        }
     }
     if (pos + 64u <= bytes) {
         __m512i a0 = loadu512(p0 + pos); __m512i a1 = loadu512(p1 + pos);
@@ -2876,26 +2878,28 @@ static CHEETAH_NOINLINE void sub_r8_inv_512_t(uint8_t* __restrict base,
 
     size_t pos = 0u;
     for (; pos + 128u <= bytes; pos += 128u) {
-        __m512i a0 = loadu512(p0 + pos); __m512i b0 = loadu512(p0 + pos + 64u);
-        __m512i a1 = loadu512(p1 + pos); __m512i b1 = loadu512(p1 + pos + 64u);
-        __m512i a2 = loadu512(p2 + pos); __m512i b2 = loadu512(p2 + pos + 64u);
-        __m512i a3 = loadu512(p3 + pos); __m512i b3 = loadu512(p3 + pos + 64u);
-        __m512i a4 = loadu512(p4 + pos); __m512i b4 = loadu512(p4 + pos + 64u);
-        __m512i a5 = loadu512(p5 + pos); __m512i b5 = loadu512(p5 + pos + 64u);
-        __m512i a6 = loadu512(p6 + pos); __m512i b6 = loadu512(p6 + pos + 64u);
-        __m512i a7 = loadu512(p7 + pos); __m512i b7 = loadu512(p7 + pos + 64u);
-
-        r8_inv_core_512<ZHi>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
-        r8_inv_core_512<ZHi>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
-
-        storeu512(p0 + pos, a0); storeu512(p0 + pos + 64u, b0);
-        storeu512(p1 + pos, a1); storeu512(p1 + pos + 64u, b1);
-        storeu512(p2 + pos, a2); storeu512(p2 + pos + 64u, b2);
-        storeu512(p3 + pos, a3); storeu512(p3 + pos + 64u, b3);
-        storeu512(p4 + pos, a4); storeu512(p4 + pos + 64u, b4);
-        storeu512(p5 + pos, a5); storeu512(p5 + pos + 64u, b5);
-        storeu512(p6 + pos, a6); storeu512(p6 + pos + 64u, b6);
-        storeu512(p7 + pos, a7); storeu512(p7 + pos + 64u, b7);
+        {
+            __m512i a0 = loadu512(p0 + pos), a1 = loadu512(p1 + pos);
+            __m512i a2 = loadu512(p2 + pos), a3 = loadu512(p3 + pos);
+            __m512i a4 = loadu512(p4 + pos), a5 = loadu512(p5 + pos);
+            __m512i a6 = loadu512(p6 + pos), a7 = loadu512(p7 + pos);
+            r8_inv_core_512<ZHi>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
+            storeu512(p0 + pos, a0); storeu512(p1 + pos, a1);
+            storeu512(p2 + pos, a2); storeu512(p3 + pos, a3);
+            storeu512(p4 + pos, a4); storeu512(p5 + pos, a5);
+            storeu512(p6 + pos, a6); storeu512(p7 + pos, a7);
+        }
+        {
+            __m512i b0 = loadu512(p0 + pos + 64u), b1 = loadu512(p1 + pos + 64u);
+            __m512i b2 = loadu512(p2 + pos + 64u), b3 = loadu512(p3 + pos + 64u);
+            __m512i b4 = loadu512(p4 + pos + 64u), b5 = loadu512(p5 + pos + 64u);
+            __m512i b6 = loadu512(p6 + pos + 64u), b7 = loadu512(p7 + pos + 64u);
+            r8_inv_core_512<ZHi>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
+            storeu512(p0 + pos + 64u, b0); storeu512(p1 + pos + 64u, b1);
+            storeu512(p2 + pos + 64u, b2); storeu512(p3 + pos + 64u, b3);
+            storeu512(p4 + pos + 64u, b4); storeu512(p5 + pos + 64u, b5);
+            storeu512(p6 + pos + 64u, b6); storeu512(p7 + pos + 64u, b7);
+        }
     }
     if (pos + 64u <= bytes) {
         __m512i a0 = loadu512(p0 + pos); __m512i a1 = loadu512(p1 + pos);
@@ -3197,50 +3201,7 @@ static CHEETAH_NOINLINE void sub_r8_inv_from_ptrs_512_t(uint8_t* __restrict dst_
     const __m512i z512 = _mm512_setzero_si512();
 
     size_t pos = 0u;
-    for (; pos + 128u <= bytes; pos += 128u) {
-        __m512i a0, a1, a2, a3, a4, a5, a6, a7;
-        __m512i b0, b1, b2, b3, b4, b5, b6, b7;
-        if constexpr (AllPresent) {
-            a0 = loadu512(src8[0] + pos); b0 = loadu512(src8[0] + pos + 64u);
-            a1 = loadu512(src8[1] + pos); b1 = loadu512(src8[1] + pos + 64u);
-            a2 = loadu512(src8[2] + pos); b2 = loadu512(src8[2] + pos + 64u);
-            a3 = loadu512(src8[3] + pos); b3 = loadu512(src8[3] + pos + 64u);
-            a4 = loadu512(src8[4] + pos); b4 = loadu512(src8[4] + pos + 64u);
-            a5 = loadu512(src8[5] + pos); b5 = loadu512(src8[5] + pos + 64u);
-            a6 = loadu512(src8[6] + pos); b6 = loadu512(src8[6] + pos + 64u);
-            a7 = loadu512(src8[7] + pos); b7 = loadu512(src8[7] + pos + 64u);
-        } else {
-            a0 = (present_mask & 0x01u) ? loadu512(src8[0] + pos) : z512;
-            b0 = (present_mask & 0x01u) ? loadu512(src8[0] + pos + 64u) : z512;
-            a1 = (present_mask & 0x02u) ? loadu512(src8[1] + pos) : z512;
-            b1 = (present_mask & 0x02u) ? loadu512(src8[1] + pos + 64u) : z512;
-            a2 = (present_mask & 0x04u) ? loadu512(src8[2] + pos) : z512;
-            b2 = (present_mask & 0x04u) ? loadu512(src8[2] + pos + 64u) : z512;
-            a3 = (present_mask & 0x08u) ? loadu512(src8[3] + pos) : z512;
-            b3 = (present_mask & 0x08u) ? loadu512(src8[3] + pos + 64u) : z512;
-            a4 = (present_mask & 0x10u) ? loadu512(src8[4] + pos) : z512;
-            b4 = (present_mask & 0x10u) ? loadu512(src8[4] + pos + 64u) : z512;
-            a5 = (present_mask & 0x20u) ? loadu512(src8[5] + pos) : z512;
-            b5 = (present_mask & 0x20u) ? loadu512(src8[5] + pos + 64u) : z512;
-            a6 = (present_mask & 0x40u) ? loadu512(src8[6] + pos) : z512;
-            b6 = (present_mask & 0x40u) ? loadu512(src8[6] + pos + 64u) : z512;
-            a7 = (present_mask & 0x80u) ? loadu512(src8[7] + pos) : z512;
-            b7 = (present_mask & 0x80u) ? loadu512(src8[7] + pos + 64u) : z512;
-        }
-        r8_inv_core_512<ZHi>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
-        r8_inv_core_512<ZHi>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
-
-        uint8_t* dp = dst_base + pos;
-        storeu512(dp, a0); storeu512(dp + 64u, b0); dp += dst_stride;
-        storeu512(dp, a1); storeu512(dp + 64u, b1); dp += dst_stride;
-        storeu512(dp, a2); storeu512(dp + 64u, b2); dp += dst_stride;
-        storeu512(dp, a3); storeu512(dp + 64u, b3); dp += dst_stride;
-        storeu512(dp, a4); storeu512(dp + 64u, b4); dp += dst_stride;
-        storeu512(dp, a5); storeu512(dp + 64u, b5); dp += dst_stride;
-        storeu512(dp, a6); storeu512(dp + 64u, b6); dp += dst_stride;
-        storeu512(dp, a7); storeu512(dp + 64u, b7);
-    }
-    if (pos + 64u <= bytes) {
+    for (; pos + 64u <= bytes; ) {
         __m512i a0, a1, a2, a3, a4, a5, a6, a7;
         if constexpr (AllPresent) {
             a0 = loadu512(src8[0] + pos); a1 = loadu512(src8[1] + pos);
@@ -3312,28 +3273,27 @@ static CHEETAH_NOINLINE void sub_r8_inv_xor_acc_512_t(uint8_t* __restrict acc_ba
 
     size_t pos = 0u;
     for (; pos + 128u <= bytes; pos += 128u) {
-        const uint8_t* sp = tmp_base + pos;
-        __m512i a0 = loadu512(sp); __m512i b0 = loadu512(sp + 64u); sp += row_step;
-        __m512i a1 = loadu512(sp); __m512i b1 = loadu512(sp + 64u); sp += row_step;
-        __m512i a2 = loadu512(sp); __m512i b2 = loadu512(sp + 64u); sp += row_step;
-        __m512i a3 = loadu512(sp); __m512i b3 = loadu512(sp + 64u); sp += row_step;
-        __m512i a4 = loadu512(sp); __m512i b4 = loadu512(sp + 64u); sp += row_step;
-        __m512i a5 = loadu512(sp); __m512i b5 = loadu512(sp + 64u); sp += row_step;
-        __m512i a6 = loadu512(sp); __m512i b6 = loadu512(sp + 64u); sp += row_step;
-        __m512i a7 = loadu512(sp); __m512i b7 = loadu512(sp + 64u);
-
-        r8_inv_core_512<ZHi>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
-        r8_inv_core_512<ZHi>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
-
-        uint8_t* ap = acc_base + pos;
-        storeu512(ap, _mm512_xor_si512(loadu512(ap), a0)); storeu512(ap + 64u, _mm512_xor_si512(loadu512(ap + 64u), b0)); ap += row_step;
-        storeu512(ap, _mm512_xor_si512(loadu512(ap), a1)); storeu512(ap + 64u, _mm512_xor_si512(loadu512(ap + 64u), b1)); ap += row_step;
-        storeu512(ap, _mm512_xor_si512(loadu512(ap), a2)); storeu512(ap + 64u, _mm512_xor_si512(loadu512(ap + 64u), b2)); ap += row_step;
-        storeu512(ap, _mm512_xor_si512(loadu512(ap), a3)); storeu512(ap + 64u, _mm512_xor_si512(loadu512(ap + 64u), b3)); ap += row_step;
-        storeu512(ap, _mm512_xor_si512(loadu512(ap), a4)); storeu512(ap + 64u, _mm512_xor_si512(loadu512(ap + 64u), b4)); ap += row_step;
-        storeu512(ap, _mm512_xor_si512(loadu512(ap), a5)); storeu512(ap + 64u, _mm512_xor_si512(loadu512(ap + 64u), b5)); ap += row_step;
-        storeu512(ap, _mm512_xor_si512(loadu512(ap), a6)); storeu512(ap + 64u, _mm512_xor_si512(loadu512(ap + 64u), b6)); ap += row_step;
-        storeu512(ap, _mm512_xor_si512(loadu512(ap), a7)); storeu512(ap + 64u, _mm512_xor_si512(loadu512(ap + 64u), b7));
+        for (size_t sub = 0u; sub < 128u; sub += 64u) {
+            const uint8_t* sp = tmp_base + pos + sub;
+            __m512i a0 = loadu512(sp); sp += row_step;
+            __m512i a1 = loadu512(sp); sp += row_step;
+            __m512i a2 = loadu512(sp); sp += row_step;
+            __m512i a3 = loadu512(sp); sp += row_step;
+            __m512i a4 = loadu512(sp); sp += row_step;
+            __m512i a5 = loadu512(sp); sp += row_step;
+            __m512i a6 = loadu512(sp); sp += row_step;
+            __m512i a7 = loadu512(sp);
+            r8_inv_core_512<ZHi>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1, vl0, vl1, vl2, vl3);
+            uint8_t* ap = acc_base + pos + sub;
+            storeu512(ap, _mm512_xor_si512(loadu512(ap), a0)); ap += row_step;
+            storeu512(ap, _mm512_xor_si512(loadu512(ap), a1)); ap += row_step;
+            storeu512(ap, _mm512_xor_si512(loadu512(ap), a2)); ap += row_step;
+            storeu512(ap, _mm512_xor_si512(loadu512(ap), a3)); ap += row_step;
+            storeu512(ap, _mm512_xor_si512(loadu512(ap), a4)); ap += row_step;
+            storeu512(ap, _mm512_xor_si512(loadu512(ap), a5)); ap += row_step;
+            storeu512(ap, _mm512_xor_si512(loadu512(ap), a6)); ap += row_step;
+            storeu512(ap, _mm512_xor_si512(loadu512(ap), a7));
+        }
     }
     if (pos + 64u <= bytes) {
         const uint8_t* sp = tmp_base + pos;

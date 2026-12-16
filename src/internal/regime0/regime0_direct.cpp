@@ -2021,9 +2021,9 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
     run_matmul_2d_parallel(
         cfg_.K, cfg_.M, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
             constexpr uint32_t kMaxRows = 12u;
-            const size_t sub_bytes = (rcnt <= 4u) ? size_t{4096u} : size_t{2048u};
+            const size_t sub_bytes = (rcnt <= 4u) ? size_t{1024u} : size_t{512u};
             const uint32_t n_slots = std::min<uint32_t>(kMaxRows, rcnt);
-            alignas(64) uint8_t tmp[kMaxRows * size_t{2048u}];
+            alignas(64) uint8_t tmp[kMaxRows * size_t{512u}];
             uint8_t* dsts[kMaxRows];
             for (uint32_t u = 0u; u < n_slots; ++u) dsts[u] = tmp + u * sub_bytes;
             const uint8_t* wsrcs[256];
@@ -2820,7 +2820,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
             cfg_.K, cfg_.M, shard_bytes, pool,
             [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                 constexpr uint32_t kMaxRows = 5u;
-                constexpr size_t kSub = 4096u;
+                constexpr size_t kSub = 256u;
                 alignas(64) uint8_t tmp[kMaxRows * kSub];
                 uint8_t* dst5[kMaxRows];
                 for (uint32_t u = 0u; u < kMaxRows; ++u) dst5[u] = tmp + u * kSub;
@@ -2869,7 +2869,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
     const uint8_t** srcs_buf = lay.alloc_array<const uint8_t*>(cfg_.K);
     if (lay.overflow || !srcs_buf) return CodecStatus::WorkspaceTooSmall;
 
-    constexpr size_t kBigTile = 8192u;
+    constexpr size_t kBigTile = 2048u;
     for (size_t base = 0u; base < shard_bytes; ) {
         if (mismatch.load(std::memory_order_acquire) != 0u) break;
         const size_t cur_len = std::min(kBigTile, shard_bytes - base);
@@ -3500,7 +3500,7 @@ size_t Regime0RepairAccess::workspace_bytes_gf65536(const IErasureCodec* codec,
         (pay->data_kind == DirectDataExecKind::MergedMatrix) ? plan.desc.erased_data_count : 0u,
         (pay->par_kind == DirectParExecKind::Matrix) ? plan.desc.erased_parity_count : 0u);
     if ((!need_srcs || self->cfg_.K <= kDirectGF16VerifyStackMaxK) &&
-        need_dsts <= kDirectGF16VerifyStackMaxK) {
+        need_dsts <= 128u) {
         return 0u;
     }
     CheckedWorkspaceLayout lay;
@@ -3745,11 +3745,11 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
         (pay->par_kind == DirectParExecKind::Matrix) ? ep : 0u);
 
     const uint8_t* stack_srcs[kDirectGF16VerifyStackMaxK];
-    uint8_t* stack_dsts[kDirectGF16VerifyStackMaxK];
+    uint8_t* stack_dsts[128u];
     const uint8_t** srcs = stack_srcs;
     uint8_t** dsts = stack_dsts;
 
-    if ((need_srcs && K > kDirectGF16VerifyStackMaxK) || need_dsts > kDirectGF16VerifyStackMaxK) {
+    if ((need_srcs && K > kDirectGF16VerifyStackMaxK) || need_dsts > 128u) {
         const size_t req_ws = workspace_bytes_gf65536(codec, nullptr, plan, shard_bytes);
         if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
             return CodecStatus::WorkspaceTooSmall;

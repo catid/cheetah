@@ -663,7 +663,7 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_packed_avx2(uint8_t* const* dsts,
                                                        bool col0_is_ones,
                                                        bool nt_store = false) noexcept {
     constexpr uint32_t kPackJb = 24u;
-    constexpr size_t kPackTw = 512u;
+    constexpr size_t kPackTw = 256u;
     constexpr uint32_t kHoistGroups8 = 8u;
     alignas(64) uint8_t sp[kPackJb][kPackTw];
     const uint8_t* sp_ptrs[kPackJb];
@@ -903,7 +903,7 @@ CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_avx2(uint8_t* const* dsts,
                                                          bool row0_is_ones,
                                                          bool col0_is_ones) noexcept {
     constexpr uint32_t kPackJb = 12u;
-    constexpr size_t kPackTw = 1024u;
+    constexpr size_t kPackTw = 512u;
     constexpr uint32_t kHoistGroups = 6u;  // up to 30 planar / 24 interleaved dst rows hoisted
     alignas(64) uint8_t sp[kPackJb][kPackTw];
     const uint8_t* sp_ptrs[kPackJb];

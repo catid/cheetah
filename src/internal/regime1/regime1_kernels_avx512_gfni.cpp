@@ -6529,7 +6529,7 @@ CHEETAH_NOINLINE void gf256_t64_scaled_inv_gfni(uint8_t* __restrict dst_slab,
                                                 size_t bytes) noexcept {
     if (bytes == 0u) return;
     alignas(64) static constexpr uint8_t kZeroTile[256]{};
-    constexpr size_t kTile = 256u;
+    constexpr size_t kTile = 128u;
     constexpr size_t kGStep = size_t{8u} * kTile + size_t{64u};  // 2112 B (+64B anti-4K-alias)
     alignas(64) uint8_t tmp_buf[size_t{8u} * kGStep];            // 16,896 B <= 24 KiB stack!
 
@@ -6711,7 +6711,7 @@ CHEETAH_NOINLINE void gf256_t64_fwd_emit_gfni(const uint8_t* __restrict src_slab
                                               uint64_t xor_mask) noexcept {
     if (bytes == 0u) return;
     alignas(64) static constexpr uint8_t kZeroTile[256]{};
-    constexpr size_t kTile = 256u;
+    constexpr size_t kTile = 128u;
     constexpr size_t kGStep = size_t{8u} * kTile + size_t{64u};  // 2112 B
     alignas(64) uint8_t tmp_buf[size_t{8u} * kGStep];            // 16,896 B <= 24 KiB stack!
 

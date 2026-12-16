@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +17,14 @@
 #endif
 
 namespace cheetah_core {
+
+namespace detail_gf256 {
+static inline constexpr uint8_t parity8_swar(uint8_t v) noexcept {
+    v ^= static_cast<uint8_t>(v >> 4u);
+    return static_cast<uint8_t>((0x6996u >> (v & 0x0Fu)) & 1u);
+}
+}  // namespace detail_gf256
+
 
 // ============================================================================
 // GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x^2 + 1)  (standard RS poly 0x11D)
@@ -124,8 +131,7 @@ static inline constexpr GF256Tables make_gf256_tables() noexcept {
     }
     t.trace_mask = mask;
     for (uint16_t a = 0; a < 256; ++a) {
-        t.trace_table[a] = static_cast<uint8_t>(
-            std::popcount(static_cast<unsigned>(a & mask)) & 1u);
+        t.trace_table[a] = detail_gf256::parity8_swar(static_cast<uint8_t>(a & mask));
     }
     return t;
 }
@@ -233,7 +239,7 @@ inline constexpr uint64_t kGF256AffineIdentity = 0x0102040810204080ULL;
 
 // Pack row masks rows[0..7] (rows[i] drives output bit i, 0=LSB..7=MSB) into
 // the 64-bit VGF2P8AFFINEQB qword format.
-constexpr uint64_t gf256_rows_to_affine_mat(const std::array<uint8_t, 8>& rows) noexcept {
+[[maybe_unused]] static inline constexpr uint64_t gf256_rows_to_affine_mat(const std::array<uint8_t, 8>& rows) noexcept {
     uint64_t mat = 0;
     for (int out_bit = 0; out_bit < 8; ++out_bit) {
         const int byte_idx = 7 - out_bit;
@@ -242,7 +248,7 @@ constexpr uint64_t gf256_rows_to_affine_mat(const std::array<uint8_t, 8>& rows) 
     return mat;
 }
 
-constexpr std::array<uint8_t, 8> gf256_affine_mat_to_rows(uint64_t mat) noexcept {
+[[maybe_unused]] static inline constexpr std::array<uint8_t, 8> gf256_affine_mat_to_rows(uint64_t mat) noexcept {
     std::array<uint8_t, 8> rows{};
     for (int out_bit = 0; out_bit < 8; ++out_bit) {
         const int byte_idx = 7 - out_bit;
@@ -253,7 +259,7 @@ constexpr std::array<uint8_t, 8> gf256_affine_mat_to_rows(uint64_t mat) noexcept
 
 // Pack column images cols[k] = T(1 << k) (k = 0..7) of an F_2-linear map T
 // into the 64-bit VGF2P8AFFINEQB qword format.
-constexpr uint64_t gf256_cols_to_affine_mat(const std::array<uint8_t, 8>& cols) noexcept {
+[[maybe_unused]] static inline constexpr uint64_t gf256_cols_to_affine_mat(const std::array<uint8_t, 8>& cols) noexcept {
     std::array<uint8_t, 8> rows{};
     for (int out_bit = 0; out_bit < 8; ++out_bit) {
         uint8_t row = 0;
@@ -268,19 +274,19 @@ constexpr uint64_t gf256_cols_to_affine_mat(const std::array<uint8_t, 8>& cols) 
 }
 
 // Exact scalar evaluator matching _mm256_gf2p8affine_epi64_epi8(x, mat, imm8).
-constexpr uint8_t gf256_affine_eval_scalar(uint8_t x, uint64_t mat, uint8_t imm8 = 0) noexcept {
+[[maybe_unused]] static inline constexpr uint8_t gf256_affine_eval_scalar(uint8_t x, uint64_t mat, uint8_t imm8 = 0) noexcept {
     uint8_t out = 0;
     for (int out_bit = 0; out_bit < 8; ++out_bit) {
         const int byte_idx = 7 - out_bit;
         const uint8_t row = static_cast<uint8_t>((mat >> (8 * byte_idx)) & 0xFFu);
-        const unsigned p = static_cast<unsigned>(std::popcount(static_cast<unsigned>(row & x))) & 1u;
+        const unsigned p = static_cast<unsigned>(detail_gf256::parity8_swar(static_cast<uint8_t>(row & x)));
         const unsigned c = static_cast<unsigned>((imm8 >> out_bit) & 1u);
         out = static_cast<uint8_t>(out | ((p ^ c) << out_bit));
     }
     return out;
 }
 
-constexpr std::array<uint8_t, 8> gf256_affine_mat_to_cols(uint64_t mat) noexcept {
+[[maybe_unused]] static inline constexpr std::array<uint8_t, 8> gf256_affine_mat_to_cols(uint64_t mat) noexcept {
     std::array<uint8_t, 8> cols{};
     for (int in_bit = 0; in_bit < 8; ++in_bit) {
         cols[static_cast<std::size_t>(in_bit)] =
@@ -291,7 +297,7 @@ constexpr std::array<uint8_t, 8> gf256_affine_mat_to_cols(uint64_t mat) noexcept
 
 // Convert any F_2-linear callable fn(uint8_t) -> uint8_t to VGF2P8AFFINEQB mat.
 template <typename Fn>
-constexpr uint64_t gf256_linear_fn_to_affine_mat(Fn&& fn) noexcept {
+[[maybe_unused]] static inline constexpr uint64_t gf256_linear_fn_to_affine_mat(Fn&& fn) noexcept {
     std::array<uint8_t, 8> cols{};
     for (int k = 0; k < 8; ++k) {
         cols[static_cast<std::size_t>(k)] = fn(static_cast<uint8_t>(1u << k));
@@ -300,7 +306,7 @@ constexpr uint64_t gf256_linear_fn_to_affine_mat(Fn&& fn) noexcept {
 }
 
 // Build the VGF2P8AFFINEQB matrix representing x -> gf256_mul(c, x).
-constexpr uint64_t gf256_mul_const_to_affine_mat(uint8_t c) noexcept {
+[[maybe_unused]] static inline constexpr uint64_t gf256_mul_const_to_affine_mat(uint8_t c) noexcept {
     std::array<uint8_t, 8> cols{};
     for (int k = 0; k < 8; ++k) {
         cols[static_cast<std::size_t>(k)] = gf256_mul(c, static_cast<uint8_t>(1u << k));
@@ -309,7 +315,7 @@ constexpr uint64_t gf256_mul_const_to_affine_mat(uint8_t c) noexcept {
 }
 
 // Compose two linear maps: result(x) = outer_mat(inner_mat(x)).
-constexpr uint64_t gf256_affine_compose(uint64_t outer_mat, uint64_t inner_mat) noexcept {
+[[maybe_unused]] static inline constexpr uint64_t gf256_affine_compose(uint64_t outer_mat, uint64_t inner_mat) noexcept {
     std::array<uint8_t, 8> cols{};
     for (int k = 0; k < 8; ++k) {
         const uint8_t mid = gf256_affine_eval_scalar(static_cast<uint8_t>(1u << k), inner_mat, 0);
@@ -319,7 +325,7 @@ constexpr uint64_t gf256_affine_compose(uint64_t outer_mat, uint64_t inner_mat) 
 }
 
 // Exact F_2 rank (0..8) of an 8x8 linear matrix.
-constexpr int gf256_affine_rank(uint64_t mat) noexcept {
+[[maybe_unused]] static inline constexpr int gf256_affine_rank(uint64_t mat) noexcept {
     auto rows = gf256_affine_mat_to_rows(mat);
     int rank = 0;
     for (int col = 0; col < 8 && rank < 8; ++col) {
@@ -348,7 +354,7 @@ constexpr int gf256_affine_rank(uint64_t mat) noexcept {
 }
 
 // Invert a GL_8(F_2) linear matrix. Returns true iff invertible.
-constexpr bool gf256_affine_invert(uint64_t mat, uint64_t& inv_out) noexcept {
+[[maybe_unused]] static inline constexpr bool gf256_affine_invert(uint64_t mat, uint64_t& inv_out) noexcept {
     auto a = gf256_affine_mat_to_rows(mat);
     std::array<uint8_t, 8> inv{};
     for (int i = 0; i < 8; ++i) {
@@ -398,17 +404,24 @@ static_assert(gf256_affine_rank(kGF256AffineIdentity) == 8);
 // (Y -> X + 1 satisfies P_11D(X + 1) == P_11B(X), so T^2 = I).
 inline constexpr uint64_t kPascalIso11B11D = 0xFFAACC88F0A0C080ULL;
 
-constexpr std::array<uint64_t, 256> make_gf256_mul_mat_11d() noexcept {
-    std::array<uint64_t, 256> mats{};
+struct GF256MulMat11DTable {
+    uint64_t elems[256];
+    constexpr CHEETAH_FORCE_INLINE uint64_t operator[](std::size_t idx) const noexcept {
+        return elems[idx];
+    }
+};
+
+[[maybe_unused]] static inline constexpr GF256MulMat11DTable make_gf256_mul_mat_11d() noexcept {
+    GF256MulMat11DTable mats{};
     for (uint32_t c = 0u; c < 256u; ++c) {
-        mats[c] = gf256_mul_const_to_affine_mat(static_cast<uint8_t>(c));
+        mats.elems[c] = gf256_mul_const_to_affine_mat(static_cast<uint8_t>(c));
     }
     return mats;
 }
 
 // 2 KiB compile-time .rodata table of VGF2P8AFFINEQB 64-bit multiplication matrices
-// for GF(2^8) mod 0x11D (zero .init_array).
-inline constexpr std::array<uint64_t, 256> kGF256MulMat11D = make_gf256_mul_mat_11d();
+// for GF(2^8) mod 0x11D (zero .init_array, zero -O0 std::array::operator[] COMDAT).
+inline constexpr GF256MulMat11DTable kGF256MulMat11D = make_gf256_mul_mat_11d();
 
 static_assert(kGF256MulMat11D[0x00u] == 0ULL);
 static_assert(kGF256MulMat11D[0x01u] == kGF256AffineIdentity);

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(cheetah
-    VERSION 2.1.0
+    VERSION 2.2.0
     DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (Direct GFNI + Subfield-Collapsed Tower-LCH)"
     LANGUAGES C CXX
 )
@@ -291,6 +291,7 @@ set(CHEETAH_BASELINE_SOURCES
     src/internal/portable/portable_codecs.cpp
     src/internal/portable/kernels_scalar.cpp
     src/internal/shard_ec/shard_ec.cpp
+    src/internal/shard_ec/parity_update.cpp
 )
 
 set(CHEETAH_SIMD_LEAF_SOURCES "")
@@ -718,9 +719,33 @@ if(CHEETAH_ARCH_X86_64)
 endif()
 
 if(CHEETAH_ARCH_ARM64)
-    list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_NEON=1)
+    list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_NEON=1 CHEETAH_BASELINE_ARMV80_ONLY=1)
     set(CHEETAH_NEON_LEAF_SOURCES src/internal/portable/kernels_neon.cpp)
     list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_LEAF_SOURCES})
+    if(NOT MSVC AND NOT CHEETAH_MACOS_UNIVERSAL)
+        set(_cheetah_arm64_base_flags "")
+        check_cxx_compiler_flag("-march=armv8-a+simd+nosve+nocrypto+nosha3" _cheetah_has_armv80_strict)
+        if(_cheetah_has_armv80_strict)
+            list(APPEND _cheetah_arm64_base_flags -march=armv8-a+simd+nosve+nocrypto+nosha3)
+        else()
+            check_cxx_compiler_flag("-march=armv8-a" _cheetah_has_armv8a)
+            if(_cheetah_has_armv8a)
+                list(APPEND _cheetah_arm64_base_flags -march=armv8-a)
+            endif()
+        endif()
+        check_cxx_compiler_flag("-mcpu=generic" _cheetah_has_mcpu_generic)
+        if(_cheetah_has_mcpu_generic)
+            list(APPEND _cheetah_arm64_base_flags -mcpu=generic)
+        endif()
+        if(_cheetah_arm64_base_flags)
+            set_source_files_properties(${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES} PROPERTIES
+                COMPILE_OPTIONS "${_cheetah_arm64_base_flags}"
+            )
+        endif()
+        if(NOT MSVC)
+            set_property(SOURCE ${CHEETAH_NEON_LEAF_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
+        endif()
+    endif()
 elseif(CHEETAH_ARCH_ARM32)
     check_cxx_compiler_flag("-mfpu=neon" _cheetah_has_arm32_neon)
     if(_cheetah_has_arm32_neon)
@@ -976,6 +1001,12 @@ set(_cheetah_exported_symbols
     cheetah_plan_correct_workspace_bytes
     cheetah_plan_locate
     cheetah_plan_correct
+    # CHEETAH_1.1 additive exports (5)
+    cheetah_plan_granularity
+    cheetah_plan_update_workspace_bytes
+    cheetah_plan_update_parity
+    cheetah_plan_update_parity_delta
+    cheetah_plan_update_parity_batch
 )
 
 # Configure-time parity check against include/cheetah.h (BUG-28).
@@ -1087,18 +1118,7 @@ if(BUILD_SHARED_LIBS)
         )
         set_property(TARGET cheetah APPEND PROPERTY LINK_DEPENDS "${_cheetah_exp_file}")
     elseif(UNIX)
-        set(_cheetah_ver_content "{\n  global:\n")
-        foreach(_sym IN LISTS _cheetah_exported_symbols)
-            string(APPEND _cheetah_ver_content "    ${_sym};\n")
-        endforeach()
-        string(APPEND _cheetah_ver_content "  local:\n    *;\n};\n")
-        set(_cheetah_ver_file "${CMAKE_CURRENT_BINARY_DIR}/cheetah_exports.ver")
-        file(CONFIGURE
-            OUTPUT "${_cheetah_ver_file}"
-            CONTENT "@_cheetah_ver_content@"
-            @ONLY
-            NEWLINE_STYLE LF
-        )
+        set(_cheetah_ver_file "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cheetah.map")
         target_link_options(cheetah PRIVATE
             "SHELL:-Xlinker --version-script=\"${_cheetah_ver_file}\""
             "-Wl,--exclude-libs,ALL"

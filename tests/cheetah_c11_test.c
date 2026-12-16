@@ -9,7 +9,18 @@
 #include <string.h>
 
 _Static_assert(CHEETAH_VERSION_MAJOR == 2u, "CHEETAH_VERSION_MAJOR must be 2");
-_Static_assert(CHEETAH_VERSION_MINOR == 1u, "CHEETAH_VERSION_MINOR must be 1");
+_Static_assert(CHEETAH_VERSION_MINOR == 2u, "CHEETAH_VERSION_MINOR must be 2");
+_Static_assert(sizeof(CheetahUpdateKind) == 4u, "CheetahUpdateKind must be 4 bytes");
+_Static_assert(sizeof(CheetahParityUpdate) == (sizeof(void*) == 4u ? 32u : 48u),
+               "CheetahParityUpdate ABI size must be 32B on ILP32 or 48B on LP64/LLP64");
+_Static_assert(offsetof(CheetahParityUpdate, struct_size) == 0u, "struct_size offset");
+_Static_assert(offsetof(CheetahParityUpdate, original_index) == sizeof(size_t), "original_index offset");
+_Static_assert(offsetof(CheetahParityUpdate, kind) == sizeof(size_t) + 4u, "kind offset");
+_Static_assert(offsetof(CheetahParityUpdate, flags) == sizeof(size_t) + 8u, "flags offset");
+_Static_assert(offsetof(CheetahParityUpdate, reserved) == sizeof(size_t) + 12u, "reserved offset");
+_Static_assert(offsetof(CheetahParityUpdate, old_data) == sizeof(size_t) + 16u, "old_data offset");
+_Static_assert(offsetof(CheetahParityUpdate, new_data) == sizeof(size_t) + 16u + sizeof(void*), "new_data offset");
+_Static_assert(offsetof(CheetahParityUpdate, delta) == sizeof(size_t) + 16u + 2u * sizeof(void*), "delta offset");
 _Static_assert(CHEETAH_API_VERSION == 2u, "CHEETAH_API_VERSION must be 2");
 _Static_assert(CHEETAH_HAS_SHARD_EC == 1u, "CHEETAH_HAS_SHARD_EC must be 1");
 _Static_assert(CHEETAH_DATA_CORRUPTED == -12, "CHEETAH_DATA_CORRUPTED must be -12");
@@ -774,6 +785,64 @@ int main(void) {
     }
     if (test_c11_adversarial_misuse() != 0) {
         return 1;
+    }
+    {
+        CheetahPlan* uplan = NULL;
+        C11_CHECK(cheetah_plan_create(8u, 4u, 256u, NULL, &uplan) == CHEETAH_SUCCESS);
+        C11_CHECK(cheetah_plan_granularity(uplan) == 1u);
+        const size_t uws_bytes = cheetah_plan_update_workspace_bytes(uplan, 256u, 2u);
+        C11_CHECK(uws_bytes == 0u);
+        uint8_t* ud[8];
+        uint8_t* up[4];
+        uint8_t* up_ref[4];
+        uint8_t* old_s = (uint8_t*)cheetah_alloc_aligned(256u);
+        uint8_t* new_s = (uint8_t*)cheetah_alloc_aligned(256u);
+        uint8_t* dlt_s = (uint8_t*)cheetah_alloc_aligned(256u);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            ud[i] = (uint8_t*)cheetah_alloc_aligned(256u);
+            fill_shard(ud[i], 256u, 100u + i);
+        }
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            up[r] = (uint8_t*)cheetah_alloc_aligned(256u);
+            up_ref[r] = (uint8_t*)cheetah_alloc_aligned(256u);
+        }
+        const size_t ews_b = cheetah_plan_workspace_bytes(uplan, 256u);
+        void* ews = (ews_b > 0u) ? cheetah_alloc_aligned(ews_b) : NULL;
+        C11_CHECK(cheetah_plan_encode(uplan, 256u, (const void* const*)ud, (void* const*)up, ews, ews_b) == CHEETAH_SUCCESS);
+        memcpy(old_s, ud[2], 256u);
+        fill_shard(new_s, 256u, 777u);
+        memcpy(ud[2], new_s, 256u);
+        C11_CHECK(cheetah_plan_update_parity(uplan, 256u, 2u, old_s, new_s, (void* const*)up, NULL, 0u) == CHEETAH_SUCCESS);
+        fill_shard(dlt_s, 256u, 888u);
+        for (size_t b = 0u; b < 256u; ++b) ud[5][b] ^= dlt_s[b];
+        C11_CHECK(cheetah_plan_update_parity_delta(uplan, 256u, 5u, dlt_s, (void* const*)up, NULL, 0u) == CHEETAH_SUCCESS);
+        memcpy(old_s, ud[1], 256u);
+        fill_shard(new_s, 256u, 999u);
+        memcpy(ud[1], new_s, 256u);
+        for (size_t b = 0u; b < 256u; ++b) ud[6][b] ^= dlt_s[b];
+        CheetahParityUpdate batch[2];
+        memset(batch, 0, sizeof(batch));
+        batch[0].struct_size = sizeof(CheetahParityUpdate);
+        batch[0].original_index = 1u;
+        batch[0].kind = CHEETAH_UPDATE_REPLACE;
+        batch[0].old_data = old_s;
+        batch[0].new_data = new_s;
+        batch[1].struct_size = sizeof(CheetahParityUpdate);
+        batch[1].original_index = 6u;
+        batch[1].kind = CHEETAH_UPDATE_DELTA;
+        batch[1].delta = dlt_s;
+        C11_CHECK(cheetah_plan_update_parity_batch(uplan, 256u, 2u, batch, (void* const*)up, NULL, 0u) == CHEETAH_SUCCESS);
+        C11_CHECK(cheetah_plan_encode(uplan, 256u, (const void* const*)ud, (void* const*)up_ref, ews, ews_b) == CHEETAH_SUCCESS);
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            C11_CHECK(memcmp(up[r], up_ref[r], 256u) == 0);
+        }
+        cheetah_free_aligned(ews);
+        cheetah_free_aligned(old_s);
+        cheetah_free_aligned(new_s);
+        cheetah_free_aligned(dlt_s);
+        for (uint32_t i = 0u; i < 8u; ++i) cheetah_free_aligned(ud[i]);
+        for (uint32_t r = 0u; r < 4u; ++r) { cheetah_free_aligned(up[r]); cheetah_free_aligned(up_ref[r]); }
+        cheetah_plan_destroy(uplan);
     }
 
     printf("cheetah_c11_api_test: PASS (ISA=%s, v%u.%u.%u, ShardEC=%u)\n",

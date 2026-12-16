@@ -397,6 +397,8 @@ private:
 };
 
 using Workspace = AlignedBuffer;
+using UpdateKind = CheetahUpdateKind;
+using ParityUpdate = CheetahParityUpdate;
 
 // ============================================================================
 // RAII Reusable Reed-Solomon Codec (Zero Hot-Path Heap Allocations)
@@ -489,6 +491,23 @@ public:
     }
     [[nodiscard]] size_t correct_workspace_bytes(size_t buffer_bytes) const noexcept {
         return cheetah_plan_correct_workspace_bytes(plan_.get(), buffer_bytes);
+    }
+    [[nodiscard]] size_t granularity() const noexcept {
+        return cheetah_plan_granularity(plan_.get());
+    }
+    [[nodiscard]] size_t update_workspace_bytes(size_t buffer_bytes,
+                                                uint32_t num_updates = 1u) const noexcept {
+        return cheetah_plan_update_workspace_bytes(plan_.get(), buffer_bytes, num_updates);
+    }
+    [[nodiscard]] Workspace make_update_workspace(size_t buffer_bytes,
+                                                  uint32_t num_updates = 1u) const {
+        validate_workspace_query_common(buffer_bytes);
+        if (num_updates > original_count()) {
+            throw std::invalid_argument("cheetah::Codec::make_update_workspace: num_updates > original_count");
+        }
+        Workspace ws(update_workspace_bytes(buffer_bytes, num_updates));
+        ws.reserve_pointer_staging(0u, recovery_count());
+        return ws;
     }
 
     [[nodiscard]] Workspace make_workspace(size_t buffer_bytes) const {
@@ -1620,6 +1639,160 @@ public:
         return cheetah_plan_correct(plan_.get(), buffer_bytes, orig_c, rec_c,
                                     out_orig_c, out_rec_c, correct_flags, out_report,
                                     workspace.data(), workspace.size());
+    }
+
+    // CHEETAH_1.1 incremental parity update methods (raw pointer + C++20 contiguous range overloads).
+    template <typename RecPtr>
+        requires detail::RawPointerArg<RecPtr, void* const*>
+    Result update_parity(size_t buffer_bytes,
+                         uint32_t original_index,
+                         const void* old_data,
+                         const void* new_data,
+                         RecPtr&& recovery_data,
+                         Workspace& workspace) const noexcept {
+        return cheetah_plan_update_parity(
+            plan_.get(), buffer_bytes, original_index, old_data, new_data,
+            static_cast<void* const*>(recovery_data), workspace.data(), workspace.size());
+    }
+
+    Result update_parity(size_t buffer_bytes,
+                         uint32_t original_index,
+                         const void* old_data,
+                         const void* new_data,
+                         void* const* recovery_data) const noexcept {
+        return cheetah_plan_update_parity(
+            plan_.get(), buffer_bytes, original_index, old_data, new_data,
+            recovery_data, nullptr, 0u);
+    }
+
+    template <detail::ContiguousMutPointerRange RecRange>
+    Result update_parity(size_t buffer_bytes,
+                         uint32_t original_index,
+                         const void* old_data,
+                         const void* new_data,
+                         const RecRange& recovery_data,
+                         Workspace& workspace) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_valid_buffer_size_cpp(buffer_bytes)) return CHEETAH_INVALID_SIZE;
+        const size_t R = recovery_count();
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        size_t rec_sz = 0u;
+        if (!detail::extract_range_view(recovery_data, rec_raw, rec_sz) || rec_sz != R) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if constexpr (detail::kIsDirectMutVoidRange<RecRange>) {
+            return cheetah_plan_update_parity(
+                plan_.get(), buffer_bytes, original_index, old_data, new_data,
+                rec_raw, workspace.data(), workspace.size());
+        } else {
+            if (R > 0u && !workspace.ensure_pointer_staging_noexcept(0u, R)) {
+                return CHEETAH_OUT_OF_MEMORY;
+            }
+            for (size_t r = 0u; r < R; ++r) {
+                workspace.stage_mut_ptrs_[r] = static_cast<void*>(rec_raw[r]);
+            }
+            void* const* rec_c = (R > 0u) ? workspace.stage_mut_ptrs_.data() : nullptr;
+            return cheetah_plan_update_parity(
+                plan_.get(), buffer_bytes, original_index, old_data, new_data,
+                rec_c, workspace.data(), workspace.size());
+        }
+    }
+
+    template <typename RecPtr>
+        requires detail::RawPointerArg<RecPtr, void* const*>
+    Result update_parity_delta(size_t buffer_bytes,
+                               uint32_t original_index,
+                               const void* delta,
+                               RecPtr&& recovery_data,
+                               Workspace& workspace) const noexcept {
+        return cheetah_plan_update_parity_delta(
+            plan_.get(), buffer_bytes, original_index, delta,
+            static_cast<void* const*>(recovery_data), workspace.data(), workspace.size());
+    }
+
+    Result update_parity_delta(size_t buffer_bytes,
+                               uint32_t original_index,
+                               const void* delta,
+                               void* const* recovery_data) const noexcept {
+        return cheetah_plan_update_parity_delta(
+            plan_.get(), buffer_bytes, original_index, delta,
+            recovery_data, nullptr, 0u);
+    }
+
+    template <detail::ContiguousMutPointerRange RecRange>
+    Result update_parity_delta(size_t buffer_bytes,
+                               uint32_t original_index,
+                               const void* delta,
+                               const RecRange& recovery_data,
+                               Workspace& workspace) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_valid_buffer_size_cpp(buffer_bytes)) return CHEETAH_INVALID_SIZE;
+        const size_t R = recovery_count();
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        size_t rec_sz = 0u;
+        if (!detail::extract_range_view(recovery_data, rec_raw, rec_sz) || rec_sz != R) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if constexpr (detail::kIsDirectMutVoidRange<RecRange>) {
+            return cheetah_plan_update_parity_delta(
+                plan_.get(), buffer_bytes, original_index, delta,
+                rec_raw, workspace.data(), workspace.size());
+        } else {
+            if (R > 0u && !workspace.ensure_pointer_staging_noexcept(0u, R)) {
+                return CHEETAH_OUT_OF_MEMORY;
+            }
+            for (size_t r = 0u; r < R; ++r) {
+                workspace.stage_mut_ptrs_[r] = static_cast<void*>(rec_raw[r]);
+            }
+            void* const* rec_c = (R > 0u) ? workspace.stage_mut_ptrs_.data() : nullptr;
+            return cheetah_plan_update_parity_delta(
+                plan_.get(), buffer_bytes, original_index, delta,
+                rec_c, workspace.data(), workspace.size());
+        }
+    }
+
+    template <typename RecPtr>
+        requires detail::RawPointerArg<RecPtr, void* const*>
+    Result update_parity_batch(size_t buffer_bytes,
+                               uint32_t num_updates,
+                               const ParityUpdate* updates,
+                               RecPtr&& recovery_data,
+                               Workspace& workspace) const noexcept {
+        return cheetah_plan_update_parity_batch(
+            plan_.get(), buffer_bytes, num_updates, updates,
+            static_cast<void* const*>(recovery_data), workspace.data(), workspace.size());
+    }
+
+    template <detail::ContiguousMutPointerRange RecRange>
+    Result update_parity_batch(size_t buffer_bytes,
+                               uint32_t num_updates,
+                               const ParityUpdate* updates,
+                               const RecRange& recovery_data,
+                               Workspace& workspace) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        if (!is_valid_buffer_size_cpp(buffer_bytes)) return CHEETAH_INVALID_SIZE;
+        const size_t R = recovery_count();
+        const detail::RangeElemPtr<RecRange>* rec_raw = nullptr;
+        size_t rec_sz = 0u;
+        if (!detail::extract_range_view(recovery_data, rec_raw, rec_sz) || rec_sz != R) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if constexpr (detail::kIsDirectMutVoidRange<RecRange>) {
+            return cheetah_plan_update_parity_batch(
+                plan_.get(), buffer_bytes, num_updates, updates,
+                rec_raw, workspace.data(), workspace.size());
+        } else {
+            if (R > 0u && !workspace.ensure_pointer_staging_noexcept(0u, R)) {
+                return CHEETAH_OUT_OF_MEMORY;
+            }
+            for (size_t r = 0u; r < R; ++r) {
+                workspace.stage_mut_ptrs_[r] = static_cast<void*>(rec_raw[r]);
+            }
+            void* const* rec_c = (R > 0u) ? workspace.stage_mut_ptrs_.data() : nullptr;
+            return cheetah_plan_update_parity_batch(
+                plan_.get(), buffer_bytes, num_updates, updates,
+                rec_c, workspace.data(), workspace.size());
+        }
     }
 
 private:

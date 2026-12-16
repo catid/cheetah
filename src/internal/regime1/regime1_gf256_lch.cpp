@@ -97,7 +97,7 @@ inline void barrier_sync_r1(SpinBarrier* bar) noexcept {
     if (bar) bar->arrive_and_wait();
 }
 
-inline constexpr size_t kR1StackSlabBytes = size_t{65536u};
+inline constexpr size_t kR1StackSlabBytes = size_t{8192u};
 
 template <typename TileFn>
 #if defined(_MSC_VER)

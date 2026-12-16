@@ -3136,14 +3136,14 @@ struct Avx512LutOps {
             a0 = _mm512_or_si512(a0, avx512_gf_mac_vec(
                 _mm512_loadu_si512(cmp + i), _mm512_loadu_si512(src + i), lut.lo, lut.hi, mask_0f));
         }
-        uint8_t out = avx512_h_or_u8(_mm512_or_si512(a0, a1));
-        const uint8_t* lo_p = kSplitNibbleTbl.lo[c];
-        const uint8_t* hi_p = kSplitNibbleTbl.hi[c];
-        for (; i < nbytes; ++i) {
-            const uint8_t prod = static_cast<uint8_t>(lo_p[src[i] & 0x0Fu] ^ hi_p[src[i] >> 4u]);
-            out = static_cast<uint8_t>(out | static_cast<uint8_t>(prod ^ cmp[i]));
+        const size_t rem = nbytes - i;
+        if (rem > 0u) {
+            const __mmask64 m = (uint64_t{1u} << rem) - uint64_t{1u};
+            const __m512i vs = _mm512_maskz_loadu_epi8(m, src + i);
+            const __m512i vc = _mm512_maskz_loadu_epi8(m, cmp + i);
+            a0 = _mm512_or_si512(a0, avx512_gf_mac_vec(vc, vs, lut.lo, lut.hi, mask_0f));
         }
-        return out;
+        return avx512_h_or_u8(_mm512_or_si512(a0, a1));
     }
 
     CHEETAH_NOINLINE static void xor3_buf(uint8_t* __restrict dst,

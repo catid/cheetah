@@ -3576,13 +3576,14 @@ CHEETAH_NOINLINE void gfni_encode_s64_range_impl(
     size_t bi_begin,
     size_t bi_end,
     uint8_t* __restrict acc64_out,
+    uint8_t* __restrict scratch_8k,
     const R2B32S64DeferredTables* __restrict tbl,
     uint32_t pf_dist) noexcept {
     const uint32_t t_dim = tbl->t_dim;
     const uint32_t T = tbl->T;
     const size_t slab64 = static_cast<size_t>(T) * size_t{64u};
-    alignas(32) uint8_t leaf64[64u * 64u];
-    alignas(32) uint8_t hi64[64u * 64u];
+    uint8_t* const leaf64 = scratch_8k;
+    uint8_t* const hi64 = scratch_8k + slab64;
     alignas(32) uint8_t acc_coset16[64u * 64u];
 
     auto load_ptr = [&](size_t idx) noexcept -> const uint8_t* {
@@ -3715,14 +3716,14 @@ void gfni_encode_s64_range(const uint8_t* const* u8_ptrs,
                            size_t bi_begin,
                            size_t bi_end,
                            uint8_t* __restrict acc64_out,
-                           const R2B32S64DeferredTables* __restrict tbl,
+                           uint8_t* __restrict scratch_8k, const R2B32S64DeferredTables* __restrict tbl,
                            uint32_t pf_dist) noexcept {
     if (u8_ptrs != nullptr) {
         gfni_encode_s64_range_impl<false>(
-            u8_ptrs, nullptr, data_base_off, bulk_k, bi_begin, bi_end, acc64_out, tbl, pf_dist);
+            u8_ptrs, nullptr, data_base_off, bulk_k, bi_begin, bi_end, acc64_out, scratch_8k, tbl, pf_dist);
     } else {
         gfni_encode_s64_range_impl<true>(
-            nullptr, vp_ptrs, data_base_off, bulk_k, bi_begin, bi_end, acc64_out, tbl, pf_dist);
+            nullptr, vp_ptrs, data_base_off, bulk_k, bi_begin, bi_end, acc64_out, scratch_8k, tbl, pf_dist);
     }
 }
 

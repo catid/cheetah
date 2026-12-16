@@ -420,7 +420,7 @@ void test_pre_init_and_diagnostics() {
 
     // Before cheetah_init(), plan/encode/decode/shard-ec MUST return CHEETAH_NOT_INITIALIZED.
     static_assert(CHEETAH_VERSION_MAJOR == 2u, "CHEETAH_VERSION_MAJOR");
-    static_assert(CHEETAH_VERSION_MINOR == 1u, "CHEETAH_VERSION_MINOR");
+    static_assert(CHEETAH_VERSION_MINOR == 2u, "CHEETAH_VERSION_MINOR");
     static_assert(CHEETAH_API_VERSION == 2u, "CHEETAH_API_VERSION");
     static_assert(CHEETAH_HAS_SHARD_EC == 1u, "CHEETAH_HAS_SHARD_EC");
     static_assert(CHEETAH_DATA_CORRUPTED == -12, "CHEETAH_DATA_CORRUPTED");

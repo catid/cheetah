@@ -24,7 +24,7 @@ namespace {
 // Graviton 3/4 with +sha3), portable 2-op EOR fallback on baseline ARMv8-A / ARMv7.
 CHEETAH_FORCE_INLINE uint8x16_t neon_xor3(
     uint8x16_t a, uint8x16_t b, uint8x16_t c) noexcept {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA3) && (!defined(_MSC_VER) || defined(__clang__))
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA3) && !defined(CHEETAH_BASELINE_ARMV80_ONLY) && (!defined(_MSC_VER) || defined(__clang__))
     return veor3q_u8(a, b, c);
 #else
     return veorq_u8(a, veorq_u8(b, c));
@@ -2392,7 +2392,7 @@ struct NeonOps {
         const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         const NeonTbl tbl_alpha = neon_load_tbl(kSplitNibbleTbl.lo[alpha], kSplitNibbleTbl.hi[alpha]);
-#if defined(__ARM_FEATURE_SHA3)
+#if defined(__ARM_FEATURE_SHA3) && !defined(CHEETAH_BASELINE_ARMV80_ONLY)
         const uint8_t alpha2 = neon_s_gf8_mul(alpha, alpha);
         const NeonTbl tbl_alpha2 = neon_load_tbl(kSplitNibbleTbl.lo[alpha2], kSplitNibbleTbl.hi[alpha2]);
 #endif
@@ -2403,7 +2403,7 @@ struct NeonOps {
             uint8x16_t p0_0, p0_1, p1_0, p1_1, p2_0, p2_1;
             neon_pmull_gf16_mul_pair(va.val[2], va.val[3], vb.val[2], vb.val[3],
                                      p1_0, p1_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
-#if defined(__ARM_FEATURE_SHA3)
+#if defined(__ARM_FEATURE_SHA3) && !defined(CHEETAH_BASELINE_ARMV80_ONLY)
             const uint8x16_t bp1_lo = neon_gf_mul_vec(p1_1, tbl_alpha2, mask_0f);
 #else
             const uint8x16_t bp1_lo = neon_gf_mul_vec(neon_gf_mul_vec(p1_1, tbl_alpha, mask_0f),

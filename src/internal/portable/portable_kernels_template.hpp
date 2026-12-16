@@ -109,8 +109,8 @@ inline bool pk_toom7_decode_eval_tw32(const Tower32Twiddle& tw, uint8_t out7[7])
     return true;
 }
 
-constexpr uint32_t kPkToom7JB = 32u;
-constexpr uint32_t kPkToom7Chunk = 256u;  // 8 * 32
+constexpr uint32_t kPkToom7JB = 8u;
+constexpr uint32_t kPkToom7Chunk = 128u;  // 8 * 32
 
 CHEETAH_FORCE_INLINE __m128i pk_toom7_mul128(__m128i x, uint8_t c, __m128i mask0f) noexcept {
     const __m128i lo = _mm_and_si128(x, mask0f);
@@ -736,41 +736,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
     const uint8_t* const w7_planes[7],
     uint32_t count, size_t off, size_t len, bool first_batch) noexcept {
     size_t pos = 0u;
-    const size_t full512 = len & ~size_t(511u);
-    if (full512 > 0u) {
-        alignas(64) __m512i ev[7][kPkToom7JB][2];
-        alignas(64) __m512i acc[7][8][2];
-        alignas(64) __m512i ev_h[7][kPkToom7JB];
-        for (; full512 - pos >= 512u; pos += 512u) {
-            for (uint32_t j0 = 0u; j0 < count; ) {
-                const uint32_t rem_j = count - j0;
-                const uint32_t jb = (rem_j < kPkToom7JB) ? rem_j : kPkToom7JB;
-                for (uint32_t h = 0u; h < 2u; ++h) {
-                    pk_toom7_avx512_eval_strip256(ev_h, srcs + j0, jb, off + pos + static_cast<size_t>(h) * 256u);
-                    for (uint32_t p = 0u; p < 7u; ++p) {
-                        for (uint32_t j = 0u; j < jb; ++j) ev[p][j][h] = ev_h[p][j];
-                    }
-                }
-                const bool zi = (j0 == 0u);
-                for (uint32_t p = 0u; p < 7u; ++p) {
-                    const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
-                    pk_avx512_accum_plane512<NR>(acc[p], ev[p], wp, jb, zi);
-                }
-                j0 += jb;
-            }
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                alignas(64) __m512i ah[7][8];
-                for (uint32_t p = 0u; p < 7u; ++p) {
-                    for (uint32_t r = 0u; r < NR; ++r) ah[p][r] = acc[p][r][h];
-                }
-                for (uint32_t r = 0u; r < NR; ++r) {
-                    pk_toom7_avx512_reconstruct_row256(
-                        dsts[r] + off + pos + static_cast<size_t>(h) * 256u, ah, r, first_batch);
-                }
-            }
-        }
-    }
-    if (len - pos >= 256u) {
+    while (len - pos >= 256u) {
         alignas(64) __m512i ev[7][kPkToom7JB];
         alignas(64) __m512i acc[7][8];
         for (uint32_t j0 = 0u; j0 < count; ) {
@@ -2609,7 +2575,7 @@ struct PortableKernelImpl {
                 s += ks;
             }
         };
-        constexpr uint32_t kNeonToom7Chunk = 240u;
+        constexpr uint32_t kNeonToom7Chunk = 120u;
         alignas(16) uint8_t w7[7][kNeonToom7Chunk * 8u];
         const uint8_t* w7_ptrs[7] = {
             w7[0], w7[1], w7[2], w7[3], w7[4], w7[5], w7[6],

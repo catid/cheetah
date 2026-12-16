@@ -5264,12 +5264,12 @@ struct ShardECModel {
             };
 
             if (fft.pool != nullptr && fft.pool->num_threads() > 1u &&
-                work_blks >= 4u && q_bytes <= size_t{8192u}) {
+                work_blks >= 4u && q_bytes <= size_t{4096u}) {
                 std::atomic<uint32_t> found_cnt{0u};
                 std::atomic<bool> bad{false};
                 const uint32_t nt = std::min<uint32_t>(fft.pool->num_threads(), work_blks / 2u);
                 fft.pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                    alignas(64) uint8_t local_blk[8192];
+                    alignas(64) uint8_t local_blk[4096];
                     const uint32_t w_lo = static_cast<uint32_t>((static_cast<uint64_t>(work_blks) * tid) / nthr);
                     const uint32_t w_hi = static_cast<uint32_t>((static_cast<uint64_t>(work_blks) * (tid + 1u)) / nthr);
                     for (uint32_t wi = w_lo; wi < w_hi; ++wi) {
@@ -6066,7 +6066,7 @@ void fill_projection_weights_chunk(const ShardECModel& model,
                                    size_t abs_off,
                                    size_t sub_len,
                                    uint32_t p0,
-                                   uint8_t (*w_cols)[4096]) noexcept {
+                                   uint8_t (*w_cols)[1024]) noexcept {
     const FieldOps& f = model.f;
     const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
     const uint32_t mask = f.mask();
@@ -6135,7 +6135,7 @@ void project_syn_slice_accumulate(const ShardECModel& model,
     const size_t sb = f.sym_bytes;
     const uint32_t R = model.R;
     const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
-    const size_t chunk_cap = (size_t{4096u} / pkt_bytes) * pkt_bytes;
+    const size_t chunk_cap = (size_t{1024u} / pkt_bytes) * pkt_bytes;
 
     const uint8_t (*const lam_pkt)[128] = select_proj_lam_packets(model);
     const uint8_t (*const lam_tail)[64] = kConstProjLam.gf32_tail;
@@ -6174,11 +6174,11 @@ void project_syn_slice_accumulate(const ShardECModel& model,
     if (proj_cap > 1u && R < 64u && slen >= size_t{8192u}) {
         const size_t total_pkts = slen / pkt_bytes;
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
-            std::min<size_t>(proj_cap, size_t{64u}),
+            std::min<size_t>(proj_cap, size_t{16u}),
             std::min<size_t>(total_pkts, slen / size_t{2048u})));
         if (nt > 1u) {
             // Per-worker accumulator: p0 * R * sb <= 8 * 64 = 512 bytes per worker!
-            alignas(64) uint8_t worker_acc[64][512];
+            alignas(64) uint8_t worker_acc[16][512];
             const size_t acc_bytes = static_cast<size_t>(p0) * R * sb;
             pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t pkt_lo = (total_pkts * tid) / nthr;
@@ -6188,7 +6188,7 @@ void project_syn_slice_accumulate(const ShardECModel& model,
                 uint8_t* w_acc = worker_acc[tid];
                 std::memset(w_acc, 0, acc_bytes);
                 if (pos_hi <= pos_lo) return;
-                alignas(64) uint8_t w_cols[4][4096];
+                alignas(64) uint8_t w_cols[4][1024];
                 const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
                 size_t pos = pos_lo;
                 while (pos < pos_hi) {
@@ -6215,7 +6215,7 @@ void project_syn_slice_accumulate(const ShardECModel& model,
 
     // Case 2: Single-chunk slice (`slen <= chunk_cap`) -> fill weights ONCE, dispatch rows ONCE!
     if (slen <= chunk_cap) {
-        alignas(64) uint8_t w_cols[4][4096];
+        alignas(64) uint8_t w_cols[4][1024];
         const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
         fill_projection_weights_chunk(model, kt, lam_pkt, lam_tail, abs_off, slen, p0, w_cols);
         parallel_for_u32(R, 16u, slen, pool, [&](uint32_t r_lo, uint32_t r_hi) noexcept {
@@ -6235,7 +6235,7 @@ void project_syn_slice_accumulate(const ShardECModel& model,
                 const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
                 const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
                 if (r_lo >= r_hi) return;
-                alignas(64) uint8_t w_cols[4][4096];
+                alignas(64) uint8_t w_cols[4][1024];
                 const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
                 size_t pos = 0u;
                 while (pos < slen) {
@@ -6254,7 +6254,7 @@ void project_syn_slice_accumulate(const ShardECModel& model,
     }
 
     // Serial fallback
-    alignas(64) uint8_t w_cols[4][4096];
+    alignas(64) uint8_t w_cols[4][1024];
     const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
     size_t pos = 0u;
     while (pos < slen) {
@@ -7723,7 +7723,7 @@ bool prepare_support_tables(const ShardECModel& model,
 
                     parallel_for_u32(check_cnt, 128u, static_cast<size_t>(m_D) * 32u, pool,
                                      [&](uint32_t off_lo, uint32_t off_hi) noexcept {
-                        constexpr uint32_t kRowBatch = 64u;
+                        constexpr uint32_t kRowBatch = 32u;
                         std::array<uint32_t, kRowBatch> b_rows{};
                         std::array<uint32_t, kRowBatch> b_rf_num{};
                         std::array<uint32_t, kRowBatch * (kPathAMaxTargets + 1u)> b_vals{};
@@ -8385,7 +8385,7 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
                                std::atomic<uint64_t>& min_key) noexcept {
         uint32_t up_i = static_cast<uint32_t>(
             std::lower_bound(sup.u_par, sup.u_par + m_P, r_lo) - sup.u_par);
-        const size_t strip_cap = (worker_row_cap >= size_t{4096u}) ? size_t{1024u} : size_t{256u};
+        const size_t strip_cap = (worker_row_cap >= size_t{4096u}) ? size_t{1024u} : ((worker_row_cap >= size_t{1024u}) ? size_t{256u} : size_t{128u});
 
         if (!model.is_direct && sup.path_a_g_cache != nullptr) {
             // Cached Mode-2 persistent Region-A G[r, 0..m_D) lookup (0 batch_inv, 0 Cantor eval!)
@@ -8726,14 +8726,14 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             ver_cap, std::min<size_t>(total_pkts, slen / size_t{4096u})));
         if (nt > 1u) {
-            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{1024u});
+            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{512u});
             std::atomic<uint64_t> global_min_key{std::numeric_limits<uint64_t>::max()};
             pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t rel_lo = ((total_pkts * tid) / nthr) * pkt;
                 const size_t rel_hi = (tid + 1u == nthr) ? slen : (((total_pkts * (tid + 1u)) / nthr) * pkt);
                 if (rel_hi <= rel_lo) return;
-                alignas(64) uint8_t ed_local[kPathAMaxTargets * 1024u];
-                alignas(64) uint8_t worker_row[1024u];
+                alignas(64) uint8_t ed_local[kPathAMaxTargets * 512u];
+                alignas(64) uint8_t worker_row[512u];
                 size_t rel = rel_lo;
                 while (rel < rel_hi) {
                     const size_t sub_base_lane = rel / sb;
@@ -8949,15 +8949,15 @@ void path_a_commit_tile(const ShardECModel& model,
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             commit_cap, std::min<size_t>(total_pkts, slen / size_t{4096u})));
         if (nt > 1u) {
-            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{1024u});
+            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{512u});
             pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t pkt_lo = (total_pkts * tid) / nthr;
                 const size_t pkt_hi = (total_pkts * (tid + 1u)) / nthr;
                 const size_t rel_lo = pkt_lo * pkt;
                 const size_t rel_hi = (tid + 1u == nthr) ? slen : (pkt_hi * pkt);
                 if (rel_hi <= rel_lo) return;
-                alignas(64) uint8_t ed_local[kPathAMaxTargets * 1024u];
-                alignas(64) uint8_t row_tmp[1024u];
+                alignas(64) uint8_t ed_local[kPathAMaxTargets * 512u];
+                alignas(64) uint8_t row_tmp[512u];
                 size_t rel = rel_lo;
                 while (rel < rel_hi) {
                     const size_t sub_len = next_sub_tile_len(pkt, rel_hi - rel, w_sub_cap, false);
@@ -11581,8 +11581,8 @@ CHEETAH_NOINLINE bool identify_nw3_candidate(const ShardECModel& model,
             if (full_rank_exceeded) return false;
         }
     }
-    const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
-    alignas(64) uint8_t res_buf[4096];
+    const size_t chunk_cap = (size_t{1024u} / pkt) * pkt;
+    alignas(64) uint8_t res_buf[1024];
 
     uint32_t raw_cols[kNw3MaxData][kNw3MaxM]{};
     uint32_t U[kNw3MaxData][kNw3MaxM]{};
@@ -11994,7 +11994,7 @@ CHEETAH_NOINLINE bool verify_nw3_tile(const ShardECModel& model,
         }
 
         if (!model.is_direct) {
-            constexpr uint32_t kRowBatch = 64u;
+            constexpr uint32_t kRowBatch = 32u;
             std::array<uint32_t, kRowBatch> b_rows{};
             std::array<uint32_t, kRowBatch> b_rf_num{};
             std::array<uint32_t, kRowBatch * (kNw3MaxData + 1u)> b_vals{};

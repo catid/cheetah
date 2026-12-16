@@ -49,12 +49,15 @@
         CheetahPlan + caller-owned 64-byte aligned workspace.
       - Optional topology-aware multi-threaded execution.
 
-    Shard buffer & aliasing requirements:
-      - `buffer_bytes` must be > 0, <= SIZE_MAX / 4, and a multiple of
-        CHEETAH_GRANULARITY (64).
-      - Every shard pointer and the workspace pointer must be aligned to
-        CHEETAH_ALIGNMENT (64) bytes. Use cheetah_alloc_aligned() /
-        cheetah_free_aligned() or std::aligned_alloc / posix_memalign.
+    Shard buffer & aliasing requirements (v1.1 / 2.2+):
+      - `buffer_bytes` must be > 0, <= SIZE_MAX / 4, and a multiple of the resolved
+        plan's field symbol byte quantum `cheetah_plan_granularity(plan)` (`1` for
+        R == 0 and GF(2^8) engines, `2` for GF(2^16) engines, `4` for GF(2^32) engines;
+        `CHEETAH_GRANULARITY` = 64 remains the universal all-field SIMD packet quantum).
+      - Caller data, parity, and delta shard pointers may have arbitrary 1-byte alignment
+        (64-byte alignment remains recommended for large-buffer non-temporal streaming).
+      - Non-empty `workspace` pointers MUST be aligned to `CHEETAH_ALIGNMENT` (64) bytes.
+        Use cheetah_alloc_aligned() / cheetah_free_aligned() or std::aligned_alloc.
       - Non-overlap contract: within any Cheetah call (encode, decode, verify,
         locate, or correct), all writable byte ranges — including writable output
         or in-place repaired shard buffers, `workspace`, `out_report`, and
@@ -90,7 +93,7 @@ extern "C" {
 #endif
 
 #define CHEETAH_VERSION_MAJOR 2u
-#define CHEETAH_VERSION_MINOR 1u
+#define CHEETAH_VERSION_MINOR 2u
 #define CHEETAH_VERSION_PATCH 0u
 #define CHEETAH_API_VERSION   2u
 #define CHEETAH_HAS_SHARD_EC  1u
@@ -117,8 +120,8 @@ enum {
     CHEETAH_NEED_MORE_DATA       = -1, /* More than recovery_count shards are missing. */
     CHEETAH_INVALID_ARGUMENT     = -2, /* NULL pointer or invalid option value. */
     CHEETAH_INVALID_COUNTS       = -3, /* original_count == 0 or original + recovery > 16777216. */
-    CHEETAH_INVALID_SIZE         = -4, /* buffer_bytes == 0 or not a multiple of 64. */
-    CHEETAH_BAD_ALIGNMENT        = -5, /* Shard or workspace pointer not 64-byte aligned. */
+    CHEETAH_INVALID_SIZE         = -4, /* buffer_bytes == 0, > SIZE_MAX/4, or not a multiple of plan granularity. */
+    CHEETAH_BAD_ALIGNMENT        = -5, /* Required workspace pointer not 64-byte aligned. */
     CHEETAH_WORKSPACE_TOO_SMALL  = -6, /* Caller workspace smaller than required bytes. */
     CHEETAH_UNSUPPORTED          = -7, /* Forced engine cannot serve (original_count, recovery_count). */
     CHEETAH_PLATFORM_UNSUPPORTED = -8, /* Explicitly requested cpu_isa is unavailable on host CPU. */
@@ -208,6 +211,35 @@ typedef struct CheetahErrorReport {
     uint32_t  flags_out;      /* OUT: bit 0 = CHEETAH_REPORT_TRUNCATED iff num_errors > max_locations; others 0. */
 } CheetahErrorReport;
 
+/* Incremental parity update descriptor kind for cheetah_plan_update_parity_batch() (CHEETAH_1.1). */
+#ifdef __cplusplus
+typedef enum CheetahUpdateKind : uint32_t {
+#else
+typedef uint32_t CheetahUpdateKind;
+enum {
+#endif
+    CHEETAH_UPDATE_REPLACE = 0, /* delta := old_data XOR new_data (`delta` field MUST be NULL). */
+    CHEETAH_UPDATE_DELTA   = 1  /* caller supplies precomputed `delta` (`old_data` and `new_data` MUST be NULL). */
+#ifdef __cplusplus
+} CheetahUpdateKind;
+#else
+};
+#endif
+
+/* Tagged zero-padding descriptor for cheetah_plan_update_parity_batch() (CHEETAH_1.1).
+   Exact ABI layout: 48 bytes on 64-bit (LP64/LLP64), 32 bytes on 32-bit (ILP32), 0 implicit padding bytes.
+   Batch arrays MUST be sorted in strictly ascending `original_index` order (O(U) duplicate check). */
+typedef struct CheetahParityUpdate {
+    size_t      struct_size;    /* IN: must equal sizeof(CheetahParityUpdate) (48B 64-bit / 32B 32-bit). */
+    uint32_t    original_index; /* IN: data shard index in [0, original_count); strictly ascending across batch. */
+    uint32_t    kind;           /* IN: CheetahUpdateKind (CHEETAH_UPDATE_REPLACE or CHEETAH_UPDATE_DELTA). */
+    uint32_t    flags;          /* IN: reserved; must be 0. */
+    uint32_t    reserved;       /* IN: reserved; must be 0 (explicit 8-byte pointer alignment). */
+    const void* old_data;       /* IN: buffer_bytes old shard when kind == CHEETAH_UPDATE_REPLACE, else NULL. */
+    const void* new_data;       /* IN: buffer_bytes new shard when kind == CHEETAH_UPDATE_REPLACE, else NULL. */
+    const void* delta;          /* IN: buffer_bytes XOR delta when kind == CHEETAH_UPDATE_DELTA,   else NULL. */
+} CheetahParityUpdate;
+
 /* Configuration options for plan creation and workspace queries. */
 typedef struct CheetahOptions {
     uint32_t      struct_size; /* Must be sizeof(CheetahOptions) (20 bytes). */
@@ -244,6 +276,26 @@ CHEETAH_STATIC_ASSERT(offsetof(CheetahOptions, cpu_isa) == 16u,
                       "CheetahOptions.cpu_isa ABI offset must be 16");
 CHEETAH_STATIC_ASSERT(sizeof(CheetahErrorReport) == (sizeof(void*) == 4u ? 24u : 32u),
                       "CheetahErrorReport ABI size must be 24B on ILP32 or 32B on LP64/LLP64");
+CHEETAH_STATIC_ASSERT(sizeof(CheetahUpdateKind) == 4u,
+                      "CheetahUpdateKind ABI width must be exactly 4 bytes");
+CHEETAH_STATIC_ASSERT(sizeof(CheetahParityUpdate) == (sizeof(void*) == 4u ? 32u : 48u),
+                      "CheetahParityUpdate ABI size must be 32B on ILP32 or 48B on LP64/LLP64");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahParityUpdate, struct_size) == 0u,
+                      "CheetahParityUpdate.struct_size ABI offset must be 0");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahParityUpdate, original_index) == (sizeof(void*) == 4u ? 4u : 8u),
+                      "CheetahParityUpdate.original_index ABI offset mismatch");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahParityUpdate, kind) == (sizeof(void*) == 4u ? 8u : 12u),
+                      "CheetahParityUpdate.kind ABI offset mismatch");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahParityUpdate, flags) == (sizeof(void*) == 4u ? 12u : 16u),
+                      "CheetahParityUpdate.flags ABI offset mismatch");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahParityUpdate, reserved) == (sizeof(void*) == 4u ? 16u : 20u),
+                      "CheetahParityUpdate.reserved ABI offset mismatch");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahParityUpdate, old_data) == (sizeof(void*) == 4u ? 20u : 24u),
+                      "CheetahParityUpdate.old_data ABI offset mismatch");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahParityUpdate, new_data) == (sizeof(void*) == 4u ? 24u : 32u),
+                      "CheetahParityUpdate.new_data ABI offset mismatch");
+CHEETAH_STATIC_ASSERT(offsetof(CheetahParityUpdate, delta) == (sizeof(void*) == 4u ? 28u : 40u),
+                      "CheetahParityUpdate.delta ABI offset mismatch");
 
 # undef CHEETAH_STATIC_ASSERT
 #endif
@@ -537,6 +589,71 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,
                                                   CheetahErrorReport* out_report,
                                                   void* workspace,
                                                   size_t workspace_bytes);
+
+
+/* ============================================================================
+   CHEETAH_1.1 Additive Extensions: Field Granularity & Incremental Parity Updates
+   ============================================================================ */
+
+/*
+    Returns the minimum shard byte-size quantum `g` in {1, 2, 4} for `plan`:
+      - 1 for recovery_count == 0 and all GF(2^8) plans (N <= 256)
+      - 2 for all GF(2^16) plans (257 <= N <= 65,536)
+      - 4 for all GF(2^32) plans (65,537 <= N <= 16,777,216)
+      - 0 if `plan == NULL`.
+*/
+CHEETAH_EXPORT size_t cheetah_plan_granularity(const CheetahPlan* plan);
+
+/*
+    Returns the 64-byte aligned workspace bytes required to execute `num_updates`
+    simultaneous parity updates at `buffer_bytes`.
+    Returns 0 on invalid arguments, recovery_count == 0, num_updates == 0, OR when
+    the plan executes with zero caller workspace (guaranteed 0 whenever
+    recovery_count <= 64 && num_updates <= 4 on valid (plan, buffer_bytes)).
+*/
+CHEETAH_EXPORT size_t cheetah_plan_update_workspace_bytes(const CheetahPlan* plan,
+                                                          size_t buffer_bytes,
+                                                          uint32_t num_updates);
+
+/*
+    Incremental single-shard replacement parity update in O(R * buffer_bytes):
+      For r in [0, R): recovery_data[r] ^= G[r, original_index] * (old_data XOR new_data).
+    All writable recovery_data[0..R-1] buffers and `workspace` must be mutually disjoint
+    and disjoint from `old_data`, `new_data`, pointer arrays, and `plan`.
+*/
+CHEETAH_EXPORT CheetahResult cheetah_plan_update_parity(const CheetahPlan* plan,
+                                                        size_t buffer_bytes,
+                                                        uint32_t original_index,
+                                                        const void* old_data,
+                                                        const void* new_data,
+                                                        void* const* recovery_data,
+                                                        void* workspace,
+                                                        size_t workspace_bytes);
+
+/*
+    Incremental single-shard precomputed-delta parity update in O(R * buffer_bytes):
+      For r in [0, R): recovery_data[r] ^= G[r, original_index] * delta.
+*/
+CHEETAH_EXPORT CheetahResult cheetah_plan_update_parity_delta(const CheetahPlan* plan,
+                                                              size_t buffer_bytes,
+                                                              uint32_t original_index,
+                                                              const void* delta,
+                                                              void* const* recovery_data,
+                                                              void* workspace,
+                                                              size_t workspace_bytes);
+
+/*
+    Fused multi-shard batch parity update across `num_updates` strictly ascending
+    `original_index` descriptors (`CHEETAH_UPDATE_REPLACE` and/or `CHEETAH_UPDATE_DELTA`):
+      For r in [0, R): recovery_data[r] ^= sum_{u=0}^{num_updates-1} G[r, i_u] * Delta_u.
+*/
+CHEETAH_EXPORT CheetahResult cheetah_plan_update_parity_batch(const CheetahPlan* plan,
+                                                              size_t buffer_bytes,
+                                                              uint32_t num_updates,
+                                                              const CheetahParityUpdate* updates,
+                                                              void* const* recovery_data,
+                                                              void* workspace,
+                                                              size_t workspace_bytes);
 
 #ifdef __cplusplus
 }

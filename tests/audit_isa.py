@@ -190,7 +190,14 @@ VALID_TIERS = frozenset({
     "baseline", "ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni", "neon",
 })
 
-EXPECTED_PUBLIC_EXPORT_COUNT = 33
+EXPECTED_V1_1_EXPORTS = frozenset({
+    "cheetah_plan_granularity",
+    "cheetah_plan_update_workspace_bytes",
+    "cheetah_plan_update_parity",
+    "cheetah_plan_update_parity_delta",
+    "cheetah_plan_update_parity_batch",
+})
+EXPECTED_PUBLIC_EXPORT_COUNT = 38
 
 
 def run_cmd(cmd: Sequence[str]) -> str:
@@ -600,13 +607,16 @@ def audit_shared_library(
             f"include/cheetah.h, found {len(header_exports)}"
         )
 
-    nm_dyn = run_cmd(["nm", "-D", "--defined-only", str(so_path)])
+    nm_dyn = run_cmd(["nm", "-D", "--with-symbol-versions", "--defined-only", str(so_path)])
     defined_cheetah: List[str] = []
     non_cheetah: List[str] = []
+    version_errors: List[str] = []
     for line in nm_dyn.splitlines():
         cols = line.split()
         if len(cols) >= 3 and cols[1] in ("T", "W", "D", "R", "B", "V", "u", "i", "I"):
-            sym = cols[2].split("@")[0]
+            raw_sym = cols[2]
+            sym = raw_sym.split("@")[0]
+            ver = raw_sym.split("@@")[1] if "@@" in raw_sym else ""
             if cols[1] in ("i", "I"):
                 non_cheetah.append(f"{cols[1]} {sym}")
                 continue
@@ -614,8 +624,13 @@ def audit_shared_library(
                 continue
             if cols[1] == "T" and sym.startswith("cheetah_"):
                 defined_cheetah.append(sym)
+                exp_ver = "CHEETAH_1.1" if sym in EXPECTED_V1_1_EXPORTS else "CHEETAH_1.0"
+                if ver != exp_ver:
+                    version_errors.append(f"{raw_sym} (expected @@{exp_ver})")
             else:
                 non_cheetah.append(f"{cols[1]} {sym}")
+    if version_errors:
+        errors.append(f"{so_path.name}: ELF symbol version mismatch: {version_errors[:8]}")
 
     defined_cheetah.sort()
     if defined_cheetah != header_exports:
@@ -990,6 +1005,44 @@ def run_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
+    if not tsv_path.is_file():
+        print(f"ERROR: --object-map TSV not found: {tsv_path}", file=sys.stderr)
+        return 2
+    errors: List[str] = []
+    total_insns = 0
+    counts_by_tier: Dict[str, int] = {}
+    for raw_ln in tsv_path.read_text(encoding="utf-8").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        parts = ln.split("\t")
+        if len(parts) < 2:
+            errors.append(f"Malformed --object-map line: {ln}")
+            continue
+        obj_path = Path(parts[0])
+        tier = parts[1].strip()
+        rel_src = parts[2].strip() if len(parts) >= 3 else obj_path.name
+        if tier not in VALID_TIERS:
+            errors.append(f"Unknown tier '{tier}' in --object-map for {rel_src}")
+            continue
+        if not obj_path.is_file():
+            errors.append(f"Missing object file in --object-map: {obj_path}")
+            continue
+        insns, _ = audit_object(obj_path, rel_src, tier, errors, verbose)
+        total_insns += insns
+        counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
+    if errors:
+        print(f"FAIL: Object-map ISA audit found {len(errors)} violation(s):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    tier_summary = ", ".join(f"{t}={c}" for t, c in sorted(counts_by_tier.items()))
+    print(f"PASS: Object-map ISA audit clean ({tsv_path}) — tiers[{tier_summary}], {total_insns:,} insns scanned.")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Manifest-driven x86-64 ELF ISA purity & 33/33 C ABI symbol auditor for Cheetah."
@@ -1048,6 +1101,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Explicit linked ELF binary/.so path(s) to check for SIMD/EVEX leaks (repeatable).",
     )
     parser.add_argument(
+        "--object-map",
+        type=Path,
+        default=None,
+        help="Audit explicit <obj_path>\\t<tier>[\\t<rel_src>] TSV (e.g. Cargo cheetah-sys build).",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in positive/negative instruction classifier fixture tests and exit.",
@@ -1057,6 +1116,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.self_test:
         return run_self_test()
+    if args.object_map is not None:
+        return run_object_map_audit(args.object_map, args.verbose)
 
     if args.build_dir_pos is not None and args.build_dir_opt is not None:
         parser.error("Specify either positional build_dir or --build-dir, not both.")

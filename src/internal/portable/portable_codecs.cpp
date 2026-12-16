@@ -795,13 +795,14 @@ public:
             return CodecStatus::Ok;
         }
 
+        const size_t vcb = std::min<size_t>(cb, size_t{512u});
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
-            alignas(64) uint8_t tmp[4][4096];
+            alignas(64) uint8_t tmp[4][512];
             uint8_t* dst4[4] = {tmp[0], tmp[1], tmp[2], tmp[3]};
             const uint8_t* srcs_shifted[256];
             for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                const size_t slen = std::min(cb, len - sub);
+                const size_t slen = std::min(vcb, len - sub);
                 const size_t pos = off + sub;
                 for (uint32_t j = 0u; j < cfg_.K; ++j) {
                     srcs_shifted[j] = static_cast<const uint8_t*>(original_data[j]) + pos;
@@ -1457,10 +1458,10 @@ public:
             return CodecStatus::Ok;
         }
 
-        const size_t vcb = std::min<size_t>(cfg_.chunk_bytes, size_t{2048u});
+        const size_t vcb = std::min<size_t>(cfg_.chunk_bytes, size_t{512u});
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
-            alignas(64) uint8_t tmp[8][2048];
-            alignas(64) uint8_t wire_tmp[2048];
+            alignas(64) uint8_t tmp[8][512];
+            alignas(64) uint8_t wire_tmp[512];
             uint8_t* dst8[8] = {tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5], tmp[6], tmp[7]};
             for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;

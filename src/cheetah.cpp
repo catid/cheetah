@@ -31,6 +31,8 @@
 #include "optimal_rs_dispatch.hpp"
 #include "portable/portable_factory.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
+#include "core/parity_update.hpp"
+#include "core/shard_layout.hpp"
 #include "shard_ec/shard_ec.hpp"
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
@@ -491,10 +493,12 @@ struct CheetahPlan {
     uint32_t recovery_count = 0u;
     uint32_t total_count = 0u;
     uint32_t num_threads = 1u;
+    uint8_t granularity = 1u;
     size_t staging_prefix_bytes = 0u;
     CheetahEngine resolved_engine = CHEETAH_ENGINE_DIRECT;
     CheetahCpuIsa resolved_isa = CHEETAH_ISA_SCALAR;
     std::unique_ptr<IErasureCodec> codec;          // nullptr only when recovery_count == 0
+    std::vector<uint8_t> update_col_cache;         // Immutable plan-cached column table (Track 2)
     mutable std::mutex pool_mutex;                 // Guards pool across concurrent calls on const plan
     std::unique_ptr<PinnedThreadPool> pool;        // nullptr when num_threads == 1
 };
@@ -910,6 +914,10 @@ CheetahResult build_plan_internal(uint32_t K,
 
         plan->resolved_engine = family_to_engine(sc.family);
         plan->resolved_isa = eff_isa;
+        plan->granularity = cheetah_core::parity_update::resolve_plan_granularity(
+            plan->codec.get(), K, R, plan->resolved_engine);
+        cheetah_core::parity_update::init_plan_update_cache(
+            plan->codec.get(), K, R, plan->granularity, plan->update_col_cache);
         if (create_pool && sc.num_threads > 1u && selected_cpus.size() > 1u) {
             // Never alter the calling application thread's CPU affinity (pin_caller_thread = false).
             plan->pool = std::make_unique<PinnedThreadPool>(
@@ -3201,4 +3209,85 @@ CHEETAH_EXPORT CheetahResult cheetah_decode(size_t buffer_bytes,
     }
 }
 
-}  // extern "C"
+
+CHEETAH_EXPORT size_t cheetah_plan_granularity(const CheetahPlan* plan) {
+    return plan ? static_cast<size_t>(plan->granularity) : 0u;
+}
+
+CHEETAH_EXPORT size_t cheetah_plan_update_workspace_bytes(const CheetahPlan* plan,
+                                                          size_t buffer_bytes,
+                                                          uint32_t num_updates) {
+    if (!plan) return 0u;
+    return cheetah_core::parity_update::layout_update_workspace(
+        plan->codec.get(), plan->original_count, plan->recovery_count,
+        plan->granularity, buffer_bytes, num_updates);
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_update_parity(const CheetahPlan* plan,
+                                                        size_t buffer_bytes,
+                                                        uint32_t original_index,
+                                                        const void* old_data,
+                                                        const void* new_data,
+                                                        void* const* recovery_data,
+                                                        void* workspace,
+                                                        size_t workspace_bytes) {
+    if (!cheetah_internal::is_initialized_ok()) {
+        return CHEETAH_NOT_INITIALIZED;
+    }
+    if (!plan) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    return cheetah_core::parity_update::execute_plan_update_parity(
+        plan->codec.get(), cheetah_core::overlap::make_span(plan, sizeof(CheetahPlan)),
+        plan->original_count, plan->recovery_count, plan->granularity,
+        plan->resolved_engine, plan->resolved_isa,
+        plan->update_col_cache.data(), plan->update_col_cache.size(),
+        buffer_bytes, original_index, old_data, new_data, recovery_data,
+        workspace, workspace_bytes, plan->pool.get(), &plan->pool_mutex);
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_update_parity_delta(const CheetahPlan* plan,
+                                                              size_t buffer_bytes,
+                                                              uint32_t original_index,
+                                                              const void* delta,
+                                                              void* const* recovery_data,
+                                                              void* workspace,
+                                                              size_t workspace_bytes) {
+    if (!cheetah_internal::is_initialized_ok()) {
+        return CHEETAH_NOT_INITIALIZED;
+    }
+    if (!plan) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    return cheetah_core::parity_update::execute_plan_update_parity_delta(
+        plan->codec.get(), cheetah_core::overlap::make_span(plan, sizeof(CheetahPlan)),
+        plan->original_count, plan->recovery_count, plan->granularity,
+        plan->resolved_engine, plan->resolved_isa,
+        plan->update_col_cache.data(), plan->update_col_cache.size(),
+        buffer_bytes, original_index, delta, recovery_data,
+        workspace, workspace_bytes, plan->pool.get(), &plan->pool_mutex);
+}
+
+CHEETAH_EXPORT CheetahResult cheetah_plan_update_parity_batch(const CheetahPlan* plan,
+                                                              size_t buffer_bytes,
+                                                              uint32_t num_updates,
+                                                              const CheetahParityUpdate* updates,
+                                                              void* const* recovery_data,
+                                                              void* workspace,
+                                                              size_t workspace_bytes) {
+    if (!cheetah_internal::is_initialized_ok()) {
+        return CHEETAH_NOT_INITIALIZED;
+    }
+    if (!plan) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    return cheetah_core::parity_update::execute_plan_update_parity_batch(
+        plan->codec.get(), cheetah_core::overlap::make_span(plan, sizeof(CheetahPlan)),
+        plan->original_count, plan->recovery_count, plan->granularity,
+        plan->resolved_engine, plan->resolved_isa,
+        plan->update_col_cache.data(), plan->update_col_cache.size(),
+        buffer_bytes, num_updates, updates, recovery_data,
+        workspace, workspace_bytes, plan->pool.get(), &plan->pool_mutex);
+}
+
+}

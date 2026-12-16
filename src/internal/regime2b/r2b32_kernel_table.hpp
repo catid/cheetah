@@ -727,6 +727,7 @@ struct R2B32KernelTable {
                              size_t bi_begin,
                              size_t bi_end,
                              uint8_t* __restrict acc64_out,
+                             uint8_t* __restrict scratch_8k,
                              const R2B32S64DeferredTables* __restrict tbl,
                              uint32_t pf_dist) noexcept = nullptr;
 };

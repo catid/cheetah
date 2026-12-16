@@ -1469,9 +1469,9 @@ struct Regime2BTowerLCH32::Impl {
     // (never reserving ~37 KiB of leaf buffers on recursive stack frames!).
     CHEETAH_NOINLINE void lch_subproduct_tree_batch32_leaf(const uint32_t* pidxs,
                                                            uint32_t e,
-                                                           uint32_t* out) const noexcept {
-        alignas(64) uint32_t roots_buf[1024];
-        for (uint32_t i = 0u; i < e; ++i) roots_buf[i] = point(pidxs[i]);
+                                                           uint32_t* out,
+                                                           uint32_t* scratch16k) const noexcept {
+        alignas(64) uint32_t polys_a[32u * 33u];
         uint32_t starts32[32];
         uint8_t degs32[32];
         for (uint32_t l = 0u; l < 32u; ++l) {
@@ -1480,20 +1480,23 @@ struct Regime2BTowerLCH32::Impl {
             starts32[l] = sb;
             degs32[l] = static_cast<uint8_t>(se - sb);
         }
-        alignas(64) uint32_t polys_a[32u * 33u];
-        alignas(64) uint32_t polys_b[16u * 65u];
-        alignas(64) uint8_t work16k[16384];
-        kt->loc_ops->subproduct_batch32(roots_buf, starts32, degs32, polys_a, work16k,
-                                        batch32_tw_s, s_gamma.data(), b.data(), tw_b0, alpha, tw_beta);
+        {
+            alignas(64) uint32_t roots_buf[1024];
+            for (uint32_t i = 0u; i < e; ++i) roots_buf[i] = point(pidxs[i]);
+            uint8_t* work16k = reinterpret_cast<uint8_t*>(scratch16k);
+            kt->loc_ops->subproduct_batch32(roots_buf, starts32, degs32, polys_a, work16k,
+                                            batch32_tw_s, s_gamma.data(), b.data(), tw_b0, alpha, tw_beta);
+        }
 
         uint32_t cur_degs[32];
         for (uint32_t l = 0u; l < 32u; ++l) cur_degs[l] = degs32[l];
+        uint32_t* polys_b = scratch16k;            // 1040 words (4,160 B)
+        uint32_t* tmp_a   = scratch16k + 1040u;    // 1024 words (4,096 B)
+        uint32_t* tmp_b   = scratch16k + 2064u;    // 1024 words (4,096 B) -> total 12,352 B <= 16,384 B!
         uint32_t* src_p = polys_a;
         uint32_t* dst_p = polys_b;
         uint32_t cur_cnt = 32u;
         uint32_t cur_stride = 33u;
-        alignas(64) uint32_t tmp_a[1024];
-        alignas(64) uint32_t tmp_b[1024];
         while (cur_cnt > 1u) {
             const uint32_t pairs = cur_cnt >> 1u;
             const uint32_t next_stride = (cur_stride - 1u) * 2u + 1u;
@@ -1549,9 +1552,10 @@ struct Regime2BTowerLCH32::Impl {
         }
 
         // 32-Wide Batched SIMD Leaf for 64 <= e <= 1024 (when NOT a single contiguous run that collapses faster)
-        if (kt->loc_ops != nullptr && e >= 64u && e <= 1024u &&
+        if (kt->loc_ops != nullptr && e >= 513u && e <= 1024u &&
+            (reinterpret_cast<uintptr_t>(scratch) & uintptr_t{63u}) == 0u &&
             pidxs[e - 1u] != pidxs[0] + e - 1u) {
-            lch_subproduct_tree_batch32_leaf(pidxs, e, out);
+            lch_subproduct_tree_batch32_leaf(pidxs, e, out, scratch);
             return;
         }
 
@@ -6164,7 +6168,7 @@ struct Regime2BTowerLCH32::Impl {
             return;
         }
         // Portable fallback (decoupled from Track 4 portable SIMD tables): lift TowerTwiddle -> Tower32Twiddle
-        constexpr uint32_t kChunk = 256u;
+        constexpr uint32_t kChunk = 64u;
         Tower32Twiddle tw32[4][kChunk];
         for (uint32_t base = 0u; base < cnt; base += kChunk) {
             const uint32_t cur = std::min<uint32_t>(kChunk, cnt - base);
@@ -6191,42 +6195,51 @@ struct Regime2BTowerLCH32::Impl {
 
     // Helper: accumulate `k_out` (1..4) weighted outputs using LinTw32 (GFNI) or Tower32Twiddle (portable).
     // `srcs[j]` MUST already be shifted to tile offset; writes `out_dsts[d][0 .. len)`.
+    template <size_t WCap>
     inline void accum_fewloss_weights(uint32_t k_out,
                                       uint8_t* const* out_dsts,
                                       const uint8_t* const* srcs,
-                                      uint32_t (*w_u32)[256],
+                                      uint32_t (*w_u32)[WCap],
                                       uint32_t cnt,
                                       size_t len,
                                       bool first_batch) const noexcept {
+        constexpr uint32_t kSub = 64u;
         if (kt->loc_ops != nullptr) {
-            alignas(64) r2b32::LinTw32 ltw[4][256];
-            const r2b32::LinTw32* ltw_ptrs[4]{};
-            for (uint32_t d = 0u; d < k_out; ++d) {
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    ltw[d][i] = make_lin_tw32_fast(w_u32[d][i]);
+            alignas(64) r2b32::LinTw32 ltw[4][kSub];
+            const r2b32::LinTw32* ltw_ptrs[4] = {ltw[0], ltw[1], ltw[2], ltw[3]};
+            for (uint32_t base = 0u; base < cnt; base += kSub) {
+                const uint32_t cur = std::min<uint32_t>(kSub, cnt - base);
+                const bool fb = first_batch && (base == 0u);
+                for (uint32_t d = 0u; d < k_out; ++d) {
+                    for (uint32_t i = 0u; i < cur; ++i) {
+                        ltw[d][i] = make_lin_tw32_fast(w_u32[d][base + i]);
+                    }
                 }
-                ltw_ptrs[d] = ltw[d];
+                accum_fewloss_lin_precomp(k_out, out_dsts, srcs + base, ltw_ptrs, cur, len, fb, false);
             }
-            accum_fewloss_lin_precomp(k_out, out_dsts, srcs, ltw_ptrs, cnt, len, first_batch, false);
             return;
         }
-        Tower32Twiddle tw_batch[4][256];
-        for (uint32_t d = 0u; d < k_out; ++d) {
-            for (uint32_t i = 0u; i < cnt; ++i) {
-                tw_batch[d][i] = make_tower32_twiddle(w_u32[d][i], alpha, beta);
+        Tower32Twiddle tw_batch[4][kSub];
+        for (uint32_t base = 0u; base < cnt; base += kSub) {
+            const uint32_t cur = std::min<uint32_t>(kSub, cnt - base);
+            const bool fb = first_batch && (base == 0u);
+            for (uint32_t d = 0u; d < k_out; ++d) {
+                for (uint32_t i = 0u; i < cur; ++i) {
+                    tw_batch[d][i] = make_tower32_twiddle(w_u32[d][base + i], alpha, beta);
+                }
             }
-        }
-        if (k_out == 1u) {
-            kt->bary32_accum_1(out_dsts[0], srcs, tw_batch[0], cnt, 0u, len, first_batch, false);
-        } else if (k_out == 2u) {
-            kt->bary32_accum_2(out_dsts[0], out_dsts[1], srcs, tw_batch[0], tw_batch[1],
-                               cnt, 0u, len, first_batch, false);
-        } else if (k_out == 3u) {
-            kt->bary32_accum_3(out_dsts, srcs, tw_batch[0], tw_batch[1], tw_batch[2],
-                               cnt, 0u, len, first_batch, false);
-        } else {
-            kt->bary32_accum_4(out_dsts, srcs, tw_batch[0], tw_batch[1], tw_batch[2], tw_batch[3],
-                               cnt, 0u, len, first_batch, false);
+            if (k_out == 1u) {
+                kt->bary32_accum_1(out_dsts[0], srcs + base, tw_batch[0], cur, 0u, len, fb, false);
+            } else if (k_out == 2u) {
+                kt->bary32_accum_2(out_dsts[0], out_dsts[1], srcs + base, tw_batch[0], tw_batch[1],
+                                   cur, 0u, len, fb, false);
+            } else if (k_out == 3u) {
+                kt->bary32_accum_3(out_dsts, srcs + base, tw_batch[0], tw_batch[1], tw_batch[2],
+                                   cur, 0u, len, fb, false);
+            } else {
+                kt->bary32_accum_4(out_dsts, srcs + base, tw_batch[0], tw_batch[1], tw_batch[2], tw_batch[3],
+                                   cur, 0u, len, fb, false);
+            }
         }
     }
 
@@ -6309,7 +6322,7 @@ struct Regime2BTowerLCH32::Impl {
                                           const uint8_t* const* in_ptrs,
                                           const uint32_t (*mat)[16],
                                           size_t len) const noexcept {
-        constexpr size_t kMatTile = 1024u;
+        constexpr size_t kMatTile = 512u;
         alignas(64) uint8_t tmp[size_t{16u} * kMatTile];
         const uint8_t* tmp_ptrs[16]{};
         uint8_t* dst_slice[16]{};
@@ -6418,7 +6431,7 @@ struct Regime2BTowerLCH32::Impl {
 
         const uint32_t n_threads = (pool != nullptr) ? pool->num_threads() : 1u;
         const bool direct_s_accum = (e == 1u) || (use_gf16_vander && out_cnt == e);
-        size_t tile_bytes = direct_s_accum ? size_t{65536u} : size_t{8192u};
+        size_t tile_bytes = direct_s_accum ? size_t{65536u} : size_t{1024u};
         if (n_threads > 1u && shard_bytes >= size_t{4096u}) {
             const size_t par_tile = std::max<size_t>(
                 size_t{4096u}, ((shard_bytes / static_cast<size_t>(n_threads)) & ~size_t(127u)));
@@ -6433,7 +6446,7 @@ struct Regime2BTowerLCH32::Impl {
                                   size_t off, size_t len, uint8_t* const* out_dsts,
                                   uint8_t* stag_base) noexcept {
             if (e == 1u) {
-                constexpr uint32_t kBatch = 256u;
+                constexpr uint32_t kBatch = 64u;
                 const uint8_t* srcs[kBatch]{};
                 bool first_batch = true;
                 uint32_t cnt = 0u;
@@ -6455,7 +6468,7 @@ struct Regime2BTowerLCH32::Impl {
             }
 
             if (use_gf16_vander) {
-                alignas(64) uint8_t extra_buf[size_t{3u} * size_t{8192u}];
+                alignas(64) uint8_t extra_buf[size_t{3u} * size_t{1024u}];
                 uint8_t* s_dsts[4]{};
                 const uint8_t* s_ptrs[4]{};
                 const bool use_stag = (stag_base != nullptr);
@@ -6469,7 +6482,7 @@ struct Regime2BTowerLCH32::Impl {
                     }
                     s_ptrs[k] = s_dsts[k];
                 }
-                constexpr uint32_t kBatch = 256u;
+                constexpr uint32_t kBatch = 64u;
                 const uint8_t* srcs16[kBatch]{};
                 TowerTwiddle tw16[4][kBatch];
                 const TowerTwiddle tw_one = make_tw16_fast(1u);
@@ -6541,7 +6554,7 @@ struct Regime2BTowerLCH32::Impl {
             }
 
             // General GF(2^32) Lagrange fallback (e.g. gamma >= 65536 or custom high-bit basis)
-            constexpr uint32_t kBatch = 256u;
+            constexpr uint32_t kBatch = 64u;
             const uint8_t* srcs[kBatch]{};
             uint32_t pts[kBatch]{};
             uint32_t diff_x[4][kBatch]{};
@@ -6574,7 +6587,7 @@ struct Regime2BTowerLCH32::Impl {
 
                 if (use_xor_shortcut) {
                     if (kt->loc_ops != nullptr) {
-                        alignas(64) r2b32::LinTw32 ltw[3][256];
+                        alignas(64) r2b32::LinTw32 ltw[3][kBatch];
                         const r2b32::LinTw32* ltw_ptrs[3] = {ltw[0], ltw[1], ltw[2]};
                         for (uint32_t d = 0u; d < w_cnt; ++d) {
                             for (uint32_t i = 0u; i < cnt; ++i) ltw[d][i] = make_lin_tw32_fast(w_u32[d][i]);
@@ -6750,7 +6763,7 @@ struct Regime2BTowerLCH32::Impl {
                                     : out_dsts[r];
                     h_ptrs[r] = h_dsts[r];
                 }
-                constexpr uint32_t kBatch = 256u;
+                constexpr uint32_t kBatch = 64u;
                 const uint8_t* srcs[kBatch]{};
                 uint16_t z16[kBatch]{};
                 uint16_t st16[kBatch]{};
@@ -6949,7 +6962,7 @@ struct Regime2BTowerLCH32::Impl {
         // Process data range [kb..ke) + optional chosen e parities into `out_dsts[0..e-1]` (offset 0).
         auto run_shard_slice = [&](uint32_t kb, uint32_t ke, bool include_q,
                                    size_t off, size_t len, uint8_t* const* out_dsts) noexcept {
-            constexpr uint32_t kBatch = 256u;
+            constexpr uint32_t kBatch = 64u;
             const uint8_t* srcs[kBatch]{};
             uint32_t pts[kBatch]{};
             uint32_t dens[kBatch]{};
@@ -8308,7 +8321,7 @@ struct Regime2BTowerLCH32::Impl {
     static constexpr uint32_t kNw6MaxQ = 2048u;
     static constexpr uint32_t kNw6MaxStackNodes = 512u;
     static constexpr uint32_t kNw6MaxWsNodes = 1024u;
-    static constexpr uint32_t kNw6StackPolyWords = 2048u;
+    static constexpr uint32_t kNw6StackPolyWords = 1536u;
     static constexpr uint32_t kNw6MaxRecomputeG = 128u;
     static constexpr uint16_t kNw6RecomputePoly = 0xFFFFu;
 
@@ -9374,7 +9387,7 @@ struct Regime2BTowerLCH32::Impl {
         const uint32_t lo_mask = (uint32_t{1} << grp_bits) - 1u;
         const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - t_dim);
 
-        constexpr size_t kStackLeafBytes = 8192u;
+        constexpr size_t kStackLeafBytes = 4096u;
         const bool use_stack_hi = (static_cast<size_t>(T) * len <= kStackLeafBytes);
         const bool can_stack_leaf = use_pure_gf8_256
             ? (static_cast<size_t>(T) * size_t{128u} <= kStackLeafBytes)
@@ -10642,7 +10655,8 @@ struct Regime2BTowerLCH32::Impl {
             (can_s64_defer && pure_gf16_st0_lo65536 && t_dim <= 6u &&
              kt->encode_s64_range != nullptr);
         const size_t slab64_b = static_cast<size_t>(T) * size_t{64u};
-        const size_t worker_bytes = (can_s64_native && full_128 == 0u) ? slab64_b : pair_bytes;
+        const bool s64_only = (can_s64_native && full_128 == 0u);
+        const size_t worker_bytes = s64_only ? (size_t{3u} * slab64_b) : pair_bytes;
         constexpr size_t kPrivPrefixBytes = size_t{16384u};
         if (priv_bytes <= kPrivPrefixBytes || (priv_bytes - kPrivPrefixBytes) < worker_bytes) {
             return false;
@@ -10660,9 +10674,7 @@ struct Regime2BTowerLCH32::Impl {
         };
         auto tmp_for = [&](size_t wid) noexcept -> uint8_t* {
             if (wid == 0u) return ws.slabs_base + ws.slab_bytes;
-            return (worker_bytes >= pair_bytes)
-                       ? (priv_buf + kPrivPrefixBytes + (wid - 1u) * worker_bytes + slab_b)
-                       : nullptr;
+            return priv_buf + kPrivPrefixBytes + (wid - 1u) * worker_bytes + (s64_only ? slab64_b : slab_b);
         };
 
         const bool can_s128_defer =
@@ -10764,7 +10776,7 @@ struct Regime2BTowerLCH32::Impl {
                     const void* const* vp_base =
                         (data_shards.vp != nullptr) ? (data_shards.vp + data_shards.offset) : nullptr;
                     kt->encode_s64_range(u8_base, vp_base, src_off, bulk_k, blk_b, blk_e,
-                                         acc_w, &s64_tbl, /*pf_dist=*/16u);
+                                         acc_w, tmp_w, &s64_tbl, /*pf_dist=*/16u);
                     barrier_sync_r2b32(&reduce_bar);
 
                     for (size_t step = 1u; step < W; step <<= 1u) {
@@ -11116,7 +11128,7 @@ struct Regime2BTowerLCH32::Impl {
                     (data_shards.vp != nullptr) ? (data_shards.vp + data_shards.offset) : nullptr;
                 uint8_t* tmp128 = ws.slabs_base + ws.slab_bytes;
                 kt->encode_s64_range(u8_base, vp_base, data_base_off, bulk_k, 0u, total_data_blks,
-                                     ws.slabs_base, &s64_tbl, /*pf_dist=*/16u);
+                                     ws.slabs_base, tmp128, &s64_tbl, /*pf_dist=*/16u);
                 for (uint32_t r = 0u; r < T; ++r) {
                     pad_64_to_128(tmp128 + static_cast<size_t>(r) * size_t{128u},
                                   ws.slabs_base + static_cast<size_t>(r) * size_t{64u});
@@ -11626,9 +11638,14 @@ struct Regime2BTowerLCH32::Impl {
                                                                size_t off,
                                                                size_t len,
                                                                uint8_t* const* out_dsts) noexcept {
-        alignas(64) uint8_t extra_buf[size_t{15u} * size_t{1024u}];
-        run_prepared_slice_core(impl, p, shards, n_threads, b16, e16, b32, e32, include_q,
-                                off, len, out_dsts, nullptr, extra_buf);
+        alignas(64) uint8_t extra_buf[size_t{15u} * size_t{512u}];
+        for (size_t s = 0u; s < len; s += 512u) {
+            const size_t sl = std::min<size_t>(512u, len - s);
+            uint8_t* sub_dsts[16]{};
+            for (uint32_t d = 0u; d < p->out_cnt; ++d) sub_dsts[d] = out_dsts[d] + s;
+            run_prepared_slice_core(impl, p, shards, n_threads, b16, e16, b32, e32, include_q,
+                                    off + s, sl, sub_dsts, nullptr, extra_buf);
+        }
     }
 
     static size_t prepared_workspace_bytes_hook(const IErasureCodec* codec,
@@ -11761,7 +11778,7 @@ struct Regime2BTowerLCH32::Impl {
             const uint32_t min_stack_lch_e = is_512b_tier ? 5u : 4u;
             const bool can_dims = is_single_blk ? (te <= impl->T)
                                                 : (te <= std::min<uint32_t>(16u, impl->M));
-            if (te >= min_stack_lch_e && can_dims) {
+            if (te >= min_stack_lch_e && can_dims && impl->T <= 16u) {
                 payload->mode = PreparedPayload::Mode::StackLchDeferred;
                 payload->e = te;
                 payload->out_cnt = (mode == DecodeMode::RecoverDataOnly) ? ed : te;
@@ -12671,10 +12688,10 @@ struct Regime2BTowerLCH32::Impl {
         const uint32_t grp_bits = (st_begin == 1u) ? 9u : 8u;
         const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - impl->t_dim);
 
-        alignas(64) uint8_t blk_t[16384];
+        alignas(64) uint8_t blk_t[4096];
         alignas(64) uint8_t grp_t[4096];
-        const size_t b_hi = std::min<size_t>(slice_len, (size_t{16384u} / T) & ~size_t{127u});
-        const size_t b_leaf = std::min<size_t>(b_hi, (size_t{4096u} / T) & ~size_t{127u});
+        const size_t b_hi = std::min<size_t>(slice_len, (size_t{4096u} / T) & ~size_t{127u});
+        const size_t b_leaf = b_hi;
         uint8_t* out_dsts[32]{};
         for (uint32_t r = 0u; r < T; ++r) out_dsts[r] = shards[p->out_slots[r]];
 
@@ -12829,10 +12846,10 @@ struct Regime2BTowerLCH32::Impl {
         const uint32_t grp_bits = (st_begin == 1u) ? 9u : 8u;
         const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - impl->t_dim);
 
-        alignas(64) uint8_t acc_syn[4096];
-        alignas(64) uint8_t blk_t[4096];
-        alignas(64) uint8_t grp_t[4096];
-        const size_t b_strip = std::min<size_t>(slice_len, (size_t{4096u} / T) & ~size_t{127u});
+        alignas(64) uint8_t acc_syn[2048];
+        alignas(64) uint8_t blk_t[2048];
+        alignas(64) uint8_t grp_t[2048];
+        const size_t b_strip = std::min<size_t>(slice_len, (size_t{2048u} / T) & ~size_t{127u});
 
         for (size_t s_off = 0u; s_off < slice_len; s_off += b_strip) {
             const size_t slen = std::min<size_t>(b_strip, slice_len - s_off);
@@ -12905,9 +12922,9 @@ struct Regime2BTowerLCH32::Impl {
         const size_t slab128 = static_cast<size_t>(T) * size_t{128u};
         const uint8_t* dirty = p->stack_lch_blk_dirty.data();
 
-        alignas(64) uint8_t acc_syn[4096];
-        alignas(64) uint8_t blk_t[4096];
-        alignas(64) uint8_t grp_t[4096];
+        alignas(64) uint8_t acc_syn[2048];
+        alignas(64) uint8_t blk_t[2048];
+        alignas(64) uint8_t grp_t[2048];
         bool acc_init = false;
 
         uint32_t blk = 1u;
@@ -13041,7 +13058,7 @@ struct Regime2BTowerLCH32::Impl {
                         }
                     }
                 }
-                const size_t b_sub_1p = (size_t{4096u} / impl->T) & ~size_t{127u};
+                const size_t b_sub_1p = (size_t{2048u} / impl->T) & ~size_t{127u};
                 const size_t total_128_pkts = full_128 >> 7u;
                 const size_t nw = (n_threads > 1u && total_128_pkts > 1u)
                                       ? std::min<size_t>(static_cast<size_t>(n_threads), total_128_pkts)

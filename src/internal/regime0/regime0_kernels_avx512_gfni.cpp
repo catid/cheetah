@@ -379,13 +379,34 @@ CHEETAH_NOINLINE void gf256_encode_4row_1pass_512(uint8_t* const* __restrict dst
                                                   uint32_t num_src,
                                                   size_t offset,
                                                   size_t len) noexcept {
-    if (num_src < 2u) [[unlikely]] {
-        gf256_matmul_tile_wide<4, 4, true, false, false>(
-            dsts, srcs, col_mat, num_src, offset, len, true, true);
-        return;
-    }
     const size_t end = offset + len;
     size_t cur = offset;
+    if (num_src < 2u) [[unlikely]] {
+        const size_t full64 = len & ~size_t{63u};
+        if (full64 > 0u) {
+            gf256_matmul_tile_wide<4, 4, true, false, false>(
+                dsts, srcs, col_mat, num_src, offset, full64, true, true);
+            cur += full64;
+        }
+        if (cur < end) {
+            const size_t vec32 = (end - cur) & ~size_t{31u};
+            if (vec32 > 0u) {
+                gf256_matmul_tile_32B_ymm<4, true>(
+                    dsts, srcs, col_mat, num_src, cur, vec32, true, true);
+                cur += vec32;
+            }
+            for (; cur < end; ++cur) {
+                for (int r = 0; r < 4; ++r) {
+                    uint8_t a = 0u;
+                    for (uint32_t j = 0u; j < num_src; ++j) {
+                        a ^= gf256_mul(col_mat[static_cast<size_t>(j) * 4u + r], srcs[j][cur]);
+                    }
+                    dsts[r][cur] = a;
+                }
+            }
+        }
+        return;
+    }
 
     for (; cur + 256u <= end; cur += 256u) {
         const uint8_t* s0 = srcs[0] + cur;
@@ -700,6 +721,11 @@ static CHEETAH_FORCE_INLINE void gf256_encode_1pass_step_512(
         const uint8_t* s1 = srcs[1] + at;
         __m512i sv0[NV];
         __m512i sv1[NV];
+        #if defined(__GNUC__) && !defined(__clang__)
+
+        #pragma GCC unroll 8
+
+        #endif
         for (int v = 0; v < NV; ++v) {
             sv0[v] = _mm512_loadu_si512(
                 reinterpret_cast<const __m512i*>(s0 + static_cast<size_t>(v) * 64u));
@@ -707,20 +733,45 @@ static CHEETAH_FORCE_INLINE void gf256_encode_1pass_step_512(
                 reinterpret_cast<const __m512i*>(s1 + static_cast<size_t>(v) * 64u));
         }
         const uint8_t* cm1 = col_mat + Rows;
+        #if defined(__GNUC__) && !defined(__clang__)
+
+        #pragma GCC unroll 8
+
+        #endif
         for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
             const __m512i vc1 = zmm_broadcast_u8(cm1[r]);
+            #if defined(__GNUC__) && !defined(__clang__)
+
+            #pragma GCC unroll 8
+
+            #endif
             for (int v = 0; v < NV; ++v) {
                 acc[r][v] = _mm512_xor_si512(sv0[v], gf256_mul_m512(sv1[v], vc1));
             }
         }
         if constexpr (Row0Ones) {
+            #if defined(__GNUC__) && !defined(__clang__)
+
+            #pragma GCC unroll 8
+
+            #endif
             for (int v = 0; v < NV; ++v) {
                 acc[0][v] = _mm512_xor_si512(sv0[v], sv1[v]);
             }
         }
         j = 2u;
     } else {
+        #if defined(__GNUC__) && !defined(__clang__)
+
+        #pragma GCC unroll 8
+
+        #endif
         for (int r = 0; r < Rows; ++r) {
+            #if defined(__GNUC__) && !defined(__clang__)
+
+            #pragma GCC unroll 8
+
+            #endif
             for (int v = 0; v < NV; ++v) {
                 acc[r][v] = _mm512_setzero_si512();
             }
@@ -739,6 +790,11 @@ static CHEETAH_FORCE_INLINE void gf256_encode_1pass_step_512(
         const uint8_t* sb = srcs[j + 1u] + at;
         __m512i sva[NV];
         __m512i svb[NV];
+        #if defined(__GNUC__) && !defined(__clang__)
+
+        #pragma GCC unroll 8
+
+        #endif
         for (int v = 0; v < NV; ++v) {
             sva[v] = _mm512_loadu_si512(
                 reinterpret_cast<const __m512i*>(sa + static_cast<size_t>(v) * 64u));
@@ -746,13 +802,28 @@ static CHEETAH_FORCE_INLINE void gf256_encode_1pass_step_512(
                 reinterpret_cast<const __m512i*>(sb + static_cast<size_t>(v) * 64u));
         }
         if constexpr (Row0Ones) {
+            #if defined(__GNUC__) && !defined(__clang__)
+
+            #pragma GCC unroll 8
+
+            #endif
             for (int v = 0; v < NV; ++v) {
                 acc[0][v] = zmm_xor3(acc[0][v], sva[v], svb[v]);
             }
         }
+        #if defined(__GNUC__) && !defined(__clang__)
+
+        #pragma GCC unroll 8
+
+        #endif
         for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
             const __m512i vca = zmm_broadcast_u8(cm[r]);
             const __m512i vcb = zmm_broadcast_u8(cm[Rows + r]);
+            #if defined(__GNUC__) && !defined(__clang__)
+
+            #pragma GCC unroll 8
+
+            #endif
             for (int v = 0; v < NV; ++v) {
                 const __m512i pa = gf256_mul_m512(sva[v], vca);
                 const __m512i pb = gf256_mul_m512(svb[v], vcb);
@@ -763,25 +834,55 @@ static CHEETAH_FORCE_INLINE void gf256_encode_1pass_step_512(
     if (j < num_src) {
         const uint8_t* sj = srcs[j] + at;
         __m512i sv[NV];
+        #if defined(__GNUC__) && !defined(__clang__)
+
+        #pragma GCC unroll 8
+
+        #endif
         for (int v = 0; v < NV; ++v) {
             sv[v] = _mm512_loadu_si512(
                 reinterpret_cast<const __m512i*>(sj + static_cast<size_t>(v) * 64u));
         }
         if constexpr (Row0Ones) {
+            #if defined(__GNUC__) && !defined(__clang__)
+
+            #pragma GCC unroll 8
+
+            #endif
             for (int v = 0; v < NV; ++v) {
                 acc[0][v] = _mm512_xor_si512(acc[0][v], sv[v]);
             }
         }
+        #if defined(__GNUC__) && !defined(__clang__)
+
+        #pragma GCC unroll 8
+
+        #endif
         for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
             const __m512i vc = zmm_broadcast_u8(cm[r]);
+            #if defined(__GNUC__) && !defined(__clang__)
+
+            #pragma GCC unroll 8
+
+            #endif
             for (int v = 0; v < NV; ++v) {
                 acc[r][v] = _mm512_xor_si512(acc[r][v], gf256_mul_m512(sv[v], vc));
             }
         }
     }
 
+    #if defined(__GNUC__) && !defined(__clang__)
+
+    #pragma GCC unroll 8
+
+    #endif
     for (int r = 0; r < Rows; ++r) {
         uint8_t* dr = dsts[r] + at;
+        #if defined(__GNUC__) && !defined(__clang__)
+
+        #pragma GCC unroll 8
+
+        #endif
         for (int v = 0; v < NV; ++v) {
             _mm512_storeu_si512(
                 reinterpret_cast<__m512i*>(dr + static_cast<size_t>(v) * 64u),
@@ -798,14 +899,18 @@ CHEETAH_NOINLINE void gf256_encode_1pass_wide_512(uint8_t* const* __restrict dst
                                                   size_t offset,
                                                   size_t len) noexcept {
     static_assert(Rows * Vecs <= 16, "Keep <= 16 ZMM accumulators for zero spills");
-    if (num_src < 2u) [[unlikely]] {
-        gf256_matmul_tile_wide<Rows, Vecs, Row0Ones, false, false>(
-            dsts, srcs, col_mat, num_src, offset, len, true, Col0Ones);
-        return;
-    }
     constexpr size_t kStep = static_cast<size_t>(Vecs) * 64u;
     const size_t end = offset + len;
     size_t cur = offset;
+    if (num_src < 2u) [[unlikely]] {
+        const size_t full64 = len & ~size_t{63u};
+        if (full64 > 0u) {
+            gf256_matmul_tile_wide<Rows, Vecs, Row0Ones, false, false>(
+                dsts, srcs, col_mat, num_src, offset, full64, true, Col0Ones);
+            cur += full64;
+        }
+        goto tail_lt64;
+    }
     for (; cur + kStep <= end; cur += kStep) {
         gf256_encode_1pass_step_512<Rows, Vecs, Row0Ones, Col0Ones>(
             dsts, srcs, col_mat, num_src, cur);
@@ -824,6 +929,7 @@ CHEETAH_NOINLINE void gf256_encode_1pass_wide_512(uint8_t* const* __restrict dst
             cur += 64u;
         }
     }
+tail_lt64:
     if (cur < end) [[unlikely]] {
         const size_t rem = end - cur;
         const size_t vec32 = rem & ~size_t{31u};
@@ -1571,7 +1677,7 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_packed_512(uint8_t* const* dsts,
                                                       bool col0_is_ones,
                                                       bool nt_store = false) noexcept {
     constexpr uint32_t kPackJb = 24u;
-    constexpr size_t kPackTw = 512u;
+    constexpr size_t kPackTw = 256u;
     constexpr uint32_t kHoistGroups8 = 8u;  // hoist up to 64 dst rows once per jb
     alignas(64) uint8_t sp[kPackJb][kPackTw];
     const uint8_t* sp_ptrs[kPackJb];
@@ -1852,7 +1958,7 @@ CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_512(uint8_t* const* dsts,
                                                         bool row0_is_ones,
                                                         bool col0_is_ones) noexcept {
     constexpr uint32_t kPackJb = 24u;
-    constexpr size_t kPackTw = 512u;
+    constexpr size_t kPackTw = 256u;
     constexpr uint32_t kHoistGroups8 = 4u;  // hoist up to 32 dst rows once per jb
     alignas(64) uint8_t sp[kPackJb][kPackTw];
     const uint8_t* sp_ptrs[kPackJb];
