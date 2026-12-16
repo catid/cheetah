@@ -36,7 +36,7 @@ s_j(V_n) \subseteq \mathbb{F}_{2^8} \iff n - j \le 8.
 s_8(x) = \prod_{z \in \mathbb{F}_{2^8}}(x - z) = x^{256} + x = \phi_8(x) \oplus x \implies s_8(a_0 + a_1 u) = a_1 \in \mathbb{F}_{2^8}.
 ```
 
-For every $`r \in \{0, \dots, 7\}`$, the monic degree-$`2^{8+r}`$ polynomial $`s_r(s_8(x))`$ vanishes on $`V_{8+r} = V_8 + u V_r`$, so **$`s_{8+r} = s_r \circ s_8`$** identically. Evaluating at $`v_{8+r} = u e_r`$ yields $`\rho_{8+r} = s_r(e_r) = 1`$, proving **$`\rho_j = \kappa_j = 1`$** across all 16 stages despite the broken Artin–Schreier chain at $`j = 8`$. Furthermore, for every adjacent stage pair $`j \in \{0, \dots, 14\}`$ (including the tower seam $`j = 7`$), $`s_j(v_{j+1})^2 + s_j(v_{j+1}) = s_{j+1}(v_{j+1}) = 1 \implies s_j(v_{j+1}) \in \{\mathtt{0xBC}, \mathtt{0xBD}\} = \mathbb{F}_4 \setminus \{0, 1\}`$.
+For every $`r \in \{0, \dots, 7\}`$, the monic degree-$`2^{8+r}`$ polynomial $`s_r(s_8(x))`$ vanishes on $`V_{8+r} = V_8 + u V_r`$, so **$`s_{8+r} = s_r \circ s_8`$** identically. Evaluating at $`v_{8+r} = u e_r`$ yields $`\rho_{8+r} = s_r(e_r) = 1`$, proving **$`\rho_j = \kappa_j = 1`$** across all 16 stages despite the broken Artin–Schreier chain at $`j = 8`$. Furthermore, for every adjacent stage pair $`j \in \{0, \dots, 14\}`$ (including the tower seam $`j = 7`$), $`s_j(v_{j+1})^2 + s_j(v_{j+1}) = s_{j+1}(v_{j+1}) = 1 \implies s_j(v_{j+1}) \in \{\mathtt{0xD7}, \mathtt{0xD6}\} = \mathbb{F}_4 \setminus \{0, 1\}`$.
 
 3. **Exact Attainment of All 8 Pure-$`\mathbb{F}_{2^8}`$ Stages at $`\gamma = 0`$:** Every $`x = a_0 + a_1 u \in V_n`$ ($`9 \le n \le 16`$) satisfies $`a_1 \in V_{n-8}`$.
    - *Outer band ($`j \in [8, n - 1]`$):* $`s_j(x) = s_{j-8}(a_1) \in \mathbb{F}_{2^8}`$.

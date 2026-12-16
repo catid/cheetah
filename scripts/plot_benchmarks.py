@@ -641,7 +641,7 @@ def plot_cheetah_architecture(
     draw_box(
         2.8, 21.4, 16.5, 14.8,
         "1. Planar Ingress",
-        "64B / 128B ALTMAP Layout:\nGF(2¹⁶): [32B lo | 32B hi]\nGF(2³²): [4 × 32B planes]\n\n• Native 0x11B tower basis\n• Zero ingress/egress LUT\n• Pure-(K, R) canonical wire\n• Zero hot-path heap allocs",
+        "64B / 128B ALTMAP Layout:\nGF(2¹⁶): [32B lo | 32B hi]\nGF(2³²): [4 × 32B planes]\n\n• Native 0x11D tower basis\n• Zero ingress/egress LUT\n• Pure-(K, R) canonical wire\n• Zero hot-path heap allocs",
         "#FFFFFF", "#475569", "#0F172A", body_size=7.55, title_size=8.9,
     )
     draw_box(
@@ -719,7 +719,7 @@ def plot_cheetah_architecture(
         67.4, 1.8, 30.6, 11.4,
         "7 Bit-Exact CPU Backends & Shard-EC",
         "• AVX-512+GFNI · AVX2+GFNI · AVX-512 · AVX2 · SSSE3\n"
-        "• ARM64 PMULL.P8 deferred 0x11B (+sha3 EOR3; ARMv7 strip)\n"
+        "• ARM64 PMULL.P8 deferred 0x11D (+sha3 EOR3; ARMv7 strip)\n"
         "• Scalar C++20; 0-B verify WS (R=1 or Direct K ≤ 1024)\n"
         "• Atomic 2e + s ≤ R self-healing (0 extra parity bytes)",
         "#FDF2F8", "#DB2777", "#9D174D", body_size=7.35, title_size=8.8,

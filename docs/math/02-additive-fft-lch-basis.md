@@ -47,15 +47,15 @@ Differentiating $`s_{j+1}(x) = s_j(x)^2 + \rho_j s_j(x)`$ in characteristic $`2`
 \kappa_j := s_j'(x) = \prod_{k=0}^{j-1} \rho_k \in \mathbb{F}_{2^b}^* \qquad (\kappa_0 = 1,\;\; \kappa_{j+1} = \rho_j \kappa_j).
 ```
 
-**Byte Cantor Chain vs. Unit-Normalized Tower Bases:** A **Cantor basis** ([Cantor, 1989](08-references.md#ref-cantor1989); `TowerLchShardEc.cantorChain_unit_normalized_and_independent`) fixes $`e_0 = 1`$ and solves $`e_k^2 + e_k = e_{k-1}`$ ($`k = 1, \dots, 7`$), ensuring $`\rho_j = \kappa_j = 1`$ across all 8 byte stages. In $`\mathbb{F}_{2^8}`$ (`0x11B`), the canonical Cantor basis is:
+**Byte Cantor Chain vs. Unit-Normalized Tower Bases:** A **Cantor basis** ([Cantor, 1989](08-references.md#ref-cantor1989); `TowerLchShardEc.cantorChain_unit_normalized_and_independent`) fixes $`e_0 = 1`$ and solves $`e_k^2 + e_k = e_{k-1}`$ ($`k = 1, \dots, 7`$), ensuring $`\rho_j = \kappa_j = 1`$ across all 8 byte stages. In $`\mathbb{F}_{2^8}`$ (`0x11D`), the canonical Cantor basis is:
 
 ```math
-\mathrm{cb}_8 = [\,\mathtt{0x01},\; \mathtt{0xBC},\; \mathtt{0x5C},\; \mathtt{0x0C},\; \mathtt{0xAE},\; \mathtt{0x5A},\; \mathtt{0x0E},\; \mathtt{0x84}\,],
+\mathrm{cb}_8 = [\,\mathtt{0x01},\; \mathtt{0xD7},\; \mathtt{0x4E},\; \mathtt{0x0A},\; \mathtt{0xC5},\; \mathtt{0x48},\; \mathtt{0x09},\; \mathtt{0xFA}\,],
 ```
 
-with $`e_0 = 1`$, $`e_1 = \zeta_4 = \mathtt{0xBC} \in \mathbb{F}_4`$, $`\mathrm{span}(e_0, \dots, e_6) = H_0`$, and $`\mathrm{Tr}(e_7) = 1`$.
+with $`e_0 = 1`$, $`e_1 = \zeta_4 = \mathtt{0xD7} \in \mathbb{F}_4`$, $`\mathrm{span}(e_0, \dots, e_6) = H_0`$, and $`\mathrm{Tr}(e_7) = 1`$.
 
-> **Tower-seam distinction:** Concatenating tower multiples $`(e_j, u e_j, v e_j)`$ in §4 breaks the Artin–Schreier chain at $`j = 8`$ ($`v_8^2 + v_8 = \alpha = \mathtt{0x20} \neq \mathtt{0x84} = v_7`$), yet seam composition $`s_{8+r} = s_r \circ s_8`$ and $`s_{16+r} = s_r \circ s_{16}`$ preserves **$`\rho_j = \kappa_j = 1`$** and adjacent $`\mathbb{F}_4`$ pairing across all 24 stages!
+> **Tower-seam distinction:** Concatenating tower multiples $`(e_j, u e_j, v e_j)`$ in §4 breaks the Artin–Schreier chain at $`j = 8`$ ($`v_8^2 + v_8 = \alpha = \mathtt{0x20} \neq \mathtt{0xFA} = v_7`$), yet seam composition $`s_{8+r} = s_r \circ s_8`$ and $`s_{16+r} = s_r \circ s_{16}`$ preserves **$`\rho_j = \kappa_j = 1`$** and adjacent $`\mathbb{F}_4`$ pairing across all 24 stages!
 
 **The LCH Novel Polynomial Basis ([Lin–Chung–Han, 2014](08-references.md#ref-lch2014); `TowerLchShardEc.novelBasisPoly_degree_and_monic`):** Setting $`\bar{s}_j(x) := s_j(x) / \rho_j`$, define for $`k = \sum_{j=0}^{D-1} k_j 2^j \in [0, 2^D)`$:
 
@@ -84,7 +84,7 @@ To evaluate $`P(x) = P_{\mathrm{lo}}(x) + \bar{s}_j(x) P_{\mathrm{hi}}(x)`$ ($`\
 ```
 
 - **Radix-2:** 1 field multiply + 2 XORs per butterfly ($`w = 0`$: 0 muls, 1 XOR; $`w = 1`$: 0 muls, 1 XOR + swap).
-- **Standard Cantor Radix-4:** Fuses two consecutive stages $`(2j+1, 2j)`$ with top twiddle $`w_{\mathrm{hi}} = M_{2j+1}(c)`$ and bottom twiddles $`w_0 = M_{2j}(c)`$, $`w_1 = w_0 \oplus \zeta`$ ($`\zeta = \bar{s}_{2j}(v_{2j+1}) \in \{\mathtt{0xBC}, \mathtt{0xBD}\}`$): **4 field multiplies + 8 XORs** per 4 points (multiplicative depth 2), halving memory passes vs. Radix-2.
+- **Standard Cantor Radix-4:** Fuses two consecutive stages $`(2j+1, 2j)`$ with top twiddle $`w_{\mathrm{hi}} = M_{2j+1}(c)`$ and bottom twiddles $`w_0 = M_{2j}(c)`$, $`w_1 = w_0 \oplus \zeta`$ ($`\zeta = \bar{s}_{2j}(v_{2j+1}) \in \{\mathtt{0xD7}, \mathtt{0xD6}\}`$): **4 field multiplies + 8 XORs** per 4 points (multiplicative depth 2), halving memory passes vs. Radix-2.
 - **Stage-Decoupled Depth-1 $`\mathbb{F}_4`$-Endomorphism Radix-4:** Whenever $`\zeta = \bar{s}_{2j}(v_{2j+1}) \in \mathbb{F}_4 \setminus \{0, 1\}`$ and $`\rho_{2j} = \rho_{2j+1} = 1`$, set $`\mu_0 = s_{2j}(\omega_c)`$, $`k_2 = \mu_0^2 + \mu_0`$, and $`k_3 = \mu_0 k_2`$. Grouping quarter-cosets over $`z \in \{0, 1, \zeta, \zeta^2\} = \mathbb{F}_4`$ factors the 4-point transform as:
 
 ```math

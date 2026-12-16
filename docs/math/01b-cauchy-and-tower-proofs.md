@@ -66,32 +66,32 @@ For $`\alpha = \mathtt{0x20}`$, the elementary symmetric sum $`e_2(\alpha, \dots
 <a id="2-proof-of-proposition-21-7-point-toom-25-in-gf232"></a>
 ### 2.2 Proof of Proposition 2.1 (7-Point Toom-2.5 in $`\mathbb{F}_{2^{32}}`$)
 
-Let $`\alpha = \mathtt{0x20}`$, $`\alpha^{-1} = \mathtt{0x3A}`$, $`\gamma = \sqrt{\alpha} = \mathtt{0xC5}`$, $`\zeta = \mathtt{0xBC}`$, and $`U(t) = \mathtt{0x3A}(t^2 + t)`$. Since $`v^2 + v = \alpha u`$, we have $`u = U(v)`$ and $`P_a(t) = a_0 + a_1 U(t) + t(a_2 + a_3 U(t))`$ satisfies $`\deg P_a \le 3`$ and $`\deg(P_a P_b) \le 6`$.
+Let $`\alpha = \mathtt{0x20}`$, $`\alpha^{-1} = \mathtt{0x6C}`$, $`\gamma = \sqrt{\alpha} = \mathtt{0x2E}`$, $`\zeta = \mathtt{0xD7}`$, and $`U(t) = \mathtt{0x6C}(t^2 + t)`$ over $`\mathbb{F}_{2^8}`$ (`0x11D`). Since $`v^2 + v = \alpha u`$, we have $`u = U(v)`$ and $`P_a(t) = a_0 + a_1 U(t) + t(a_2 + a_3 U(t))`$ satisfies $`\deg P_a \le 3`$ and $`\deg(P_a P_b) \le 6`$.
 
-**1. 5-Const-Mul Forward Evaluation at $`\{0, 1, \infty, \mathtt{0xBC}, \mathtt{0xBD}, \mathtt{0xC5}, \mathtt{0xC4}\}`$:**
+**1. 5-Const-Mul Forward Evaluation at $`\{0, 1, \infty, \mathtt{0xD7}, \mathtt{0xD6}, \mathtt{0x2E}, \mathtt{0x2F}\}`$:**
 - $`t \in \{0, 1\}`$: $`U(t) = 0`$, giving $`e_0 = a_0`$ and $`e_1 = a_0 \oplus a_2`$ (**0 multiplies**).
-- $`t = \infty`$: the leading $`t^3`$ coefficient is $`\mathtt{0x3A}\, a_3`$; scaling by $`\alpha = \mathtt{0x3A}^{-1}`$ sets $`e_2 = a_3`$ (**0 multiplies**, absorbing $`\mathtt{0x3A}^2 = \mathtt{0x33}`$ into the reconstruction column of $`p_2`$).
-- $`t \in \{\zeta, \zeta \oplus 1\} = \{\mathtt{0xBC}, \mathtt{0xBD}\}`$: $`t^2 + t = 1 \implies U(t) = \mathtt{0x3A}`$. Setting $`m_1 = \mathtt{0x3A}\, a_1`$, $`m_3 = \mathtt{0x3A}\, a_3`$, and $`b_z = a_2 \oplus m_3`$ yields $`e_3 = a_0 \oplus m_1 \oplus \mathtt{0xBC}\, b_z`$ and $`e_4 = e_3 \oplus b_z`$ (**3 multiplies**).
-- $`t \in \{\gamma, \gamma \oplus 1\} = \{\mathtt{0xC5}, \mathtt{0xC4}\}`$: since $`\gamma^2 = \alpha`$,
+- $`t = \infty`$: the leading $`t^3`$ coefficient is $`\mathtt{0x6C}\, a_3`$; scaling by $`\alpha = \mathtt{0x6C}^{-1}`$ sets $`e_2 = a_3`$ (**0 multiplies**, absorbing $`\mathtt{0x6C}^2 = \mathtt{0xE9}`$ into the reconstruction column of $`p_2`$).
+- $`t \in \{\zeta, \zeta \oplus 1\} = \{\mathtt{0xD7}, \mathtt{0xD6}\}`$: $`t^2 + t = 1 \implies U(t) = \mathtt{0x6C}`$. Setting $`m_1 = \mathtt{0x6C}\, a_1`$, $`m_3 = \mathtt{0x6C}\, a_3`$, and $`b_z = a_2 \oplus m_3`$ yields $`e_3 = a_0 \oplus m_1 \oplus \mathtt{0xD7}\, b_z`$ and $`e_4 = e_3 \oplus b_z`$ (**3 multiplies**).
+- $`t \in \{\gamma, \gamma \oplus 1\} = \{\mathtt{0x2E}, \mathtt{0x2F}\}`$: since $`\gamma^2 = \alpha`$,
 
 ```math
-U(\gamma) = \alpha^{-1}(\gamma^2 \oplus \gamma) = 1 \oplus \alpha^{-1}\gamma = \mathtt{0xD5}, \qquad \gamma\, U(\gamma) = \gamma \oplus \alpha^{-1}\gamma^2 = \gamma \oplus 1 = \mathtt{0xC4}.
+U(\gamma) = \alpha^{-1}(\gamma^2 \oplus \gamma) = 1 \oplus \alpha^{-1}\gamma = \mathtt{0x32}, \qquad \gamma\, U(\gamma) = \gamma \oplus \alpha^{-1}\gamma^2 = \gamma \oplus 1 = \mathtt{0x2F}.
 ```
 
-Hence $`P_a(\gamma) = a_0 \oplus a_1 \oplus a_3 \oplus \mathtt{0xC5}(m_1 \oplus a_2 \oplus a_3) =: e_5`$ and $`P_a(\gamma \oplus 1) \oplus P_a(\gamma) = a_2 \oplus U(\gamma) a_3 = a_2 \oplus a_3 \oplus \mathtt{0xC5}\, m_3`$, giving $`e_6 = e_5 \oplus a_2 \oplus a_3 \oplus \mathtt{0xC5}\, m_3`$ (**2 additional multiplies**, 5 total over $`\{\mathtt{0x3A}, \mathtt{0xBC}, \mathtt{0xC5}\}`$).
+Hence $`P_a(\gamma) = a_0 \oplus a_1 \oplus a_3 \oplus \mathtt{0x2E}(m_1 \oplus a_2 \oplus a_3) =: e_5`$ and $`P_a(\gamma \oplus 1) \oplus P_a(\gamma) = a_2 \oplus U(\gamma) a_3 = a_2 \oplus a_3 \oplus \mathtt{0x2E}\, m_3`$, giving $`e_6 = e_5 \oplus a_2 \oplus a_3 \oplus \mathtt{0x2E}\, m_3`$ (**2 additional multiplies**, 5 total over $`\{\mathtt{0x6C}, \mathtt{0xD7}, \mathtt{0x2E}\}`$).
 
-**2. 7 Pointwise Inner Products & $`4 \times 7`$ Reconstruction $`M_{\mathrm{rec}}`$:** Forming $`p_k = \bigoplus_j e_k(w_{r, j}) e_k(X_j)`$ ($`0 \le k \le 6`$) costs **7 byte multiplies per source–output pair**. Writing $`p_{01} = p_0 \oplus p_1`$, $`p_{34} = p_3 \oplus p_4`$, and $`p_{56} = p_5 \oplus p_6`$, Lagrange interpolation modulo $`U(t)^2 + U(t) + \mathtt{0x20}`$ yields:
+**2. 7 Pointwise Inner Products & $`4 \times 7`$ Reconstruction $`M_{\mathrm{rec}}`$:** Forming $`p_k = \bigoplus_j e_k(w_{r, j}) e_k(X_j)`$ ($`0 \le k \le 6`$) costs **7 byte multiplies per source–output pair**. Writing $`p_{01} = p_0 \oplus p_1`$, $`p_{34} = p_3 \oplus p_4`$, and $`p_{56} = p_5 \oplus p_6`$, Lagrange interpolation modulo $`U(t)^2 + U(t) + \mathtt{0x20}`$ over `0x11D` yields:
 
 ```math
 \begin{aligned}
-c_0 &= \mathtt{0x80}\, p_0 \oplus \mathtt{0xF3}\, p_2 \oplus \mathtt{0xBC}\, p_3 \oplus p_4 \oplus \mathtt{0x40}\, p_5 \oplus \mathtt{0x7C}\, p_6, \\
-c_1 &= \mathtt{0xC5}\, p_0 \oplus \mathtt{0x7D}\, p_2 \oplus \mathtt{0x61}\, p_3 \oplus \mathtt{0x63}\, p_4 \oplus \mathtt{0x76}\, p_5 \oplus \mathtt{0xB1}\, p_6, \\
-c_2 &= \mathtt{0x80}\, p_{01} \oplus \mathtt{0xBD}\, p_{34} \oplus \mathtt{0x3C}\, p_{56}, \\
-c_3 &= \mathtt{0xC5}\, p_{01} \oplus \mathtt{0x02}\, p_{34} \oplus \mathtt{0xC7}\, p_{56}.
+c_0 &= \mathtt{0xBD}\, p_0 \oplus \mathtt{0x89}\, p_2 \oplus \mathtt{0x03}\, p_3 \oplus \mathtt{0x67}\, p_4 \oplus \mathtt{0xBE}\, p_5 \oplus \mathtt{0x66}\, p_6, \\
+c_1 &= \mathtt{0x2E}\, p_0 \oplus \mathtt{0x69}\, p_2 \oplus \mathtt{0x4D}\, p_3 \oplus \mathtt{0xF4}\, p_4 \oplus \mathtt{0x19}\, p_5 \oplus \mathtt{0x8E}\, p_6, \\
+c_2 &= \mathtt{0xBD}\, p_{01} \oplus \mathtt{0x64}\, p_{34} \oplus \mathtt{0xD8}\, p_{56}, \\
+c_3 &= \mathtt{0x2E}\, p_{01} \oplus \mathtt{0xB9}\, p_{34} \oplus \mathtt{0x97}\, p_{56}.
 \end{aligned}
 ```
 
-Because $`t \mapsto t \oplus 1`$ leaves $`U(t)`$ invariant while shifting $`P(t)`$ by $`a_2 + a_3 U(t)`$, the odd-part sums $`(p_{01}, p_{34}, p_{56})`$ isolate $`(c_2, c_3)`$ directly (3 + 3 multiplies), while $`(c_0, c_1)`$ require 5 + 6 multiplies (plus identity $`p_4`$), totaling **17 constant-multiply terms** amortized once per output strip. In `PreparedRepairPlan` (§4.6), the 7 scalar evaluation planes $`e_k(w_{r, j})`$ are precomputed and packed into 8-output groups once before iterating over payload strips. $`\blacksquare`$
+Because $`t \mapsto t \oplus 1`$ leaves $`U(t)`$ invariant while shifting $`P(t)`$ by $`a_2 + a_3 U(t)`$, the odd-part sums $`(p_{01}, p_{34}, p_{56})`$ isolate $`(c_2, c_3)`$ directly (3 + 3 multiplies), while $`(c_0, c_1)`$ require 6 + 6 multiplies, totaling **18 constant-multiply terms** amortized once per output strip. In `PreparedRepairPlan` (§4.6), the 7 scalar evaluation planes $`e_k(w_{r, j})`$ are precomputed and packed into 8-output groups once before iterating over payload strips. $`\blacksquare`$
 
 ---
 

@@ -108,7 +108,7 @@ When $`b`$ erased or dirty data shards scatter across many bulk blocks ($`n_{\ma
 \eta_L = (\eta P_R)\big|_{\omega_v \oplus V_{k_L}} \oplus F_{f_L}(v)\!\left(\bigoplus_{\substack{\delta = f_L \\ f_L \mid \delta}}^{g - f_L} I_{f_L}(v \oplus \delta)\, (\eta P_R)\big|_{\omega_{v \oplus \delta} \oplus V_{k_L}}\right).
 ```
 
-(*Complete 3-part proof in [Ch. 5b](05b-philch32-transposed-cauchy-proof.md).*)
+(*Complete 3-part proof of Theorem 4.3 — together with wide $`q \le 2048`$ coupled-projection group-loss rank theory and `0x11D` recovery certificates — lives in [Ch. 5b](05b-philch32-transposed-cauchy-proof.md).*)
 
 ---
 

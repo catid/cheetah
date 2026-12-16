@@ -62,7 +62,7 @@ H_P \cdot \mathrm{Syn} = H \cdot \mathbf{E}_{\mathrm{comb}}, \qquad S_t = \bigop
 | Algebraic Code Family | Evaluation Points $`\xi_i`$ | Dual Weights $`v_i`$ | Systematic Generator $`G_{r, d}`$ |
 | :--- | :--- | :--- | :--- |
 | **RAID-5 ($`R = 1`$)** | Single parity check $`H = [1, \dots, 1]`$ | $`v_i = 1`$ | $`G_{0, d} = 1`$ |
-| **Projective RAID-6 ($`\mathbb{F}_{2^8}, R = 2`$)** | $`\xi_j = g^j`$ ($`g = \mathtt{0x03}`$), $`\xi_K = 0`$, $`\xi_{K+1} = \infty`$ | Projective rows $`[1, \dots, 1, 1, 0]`$ and $`[1, \dots, g^{K-1}, 0, 1]`$ | $`G_{0, d} = 1`$, $`G_{1, d} = \mathtt{0x03}^d`$ |
+| **Projective RAID-6 ($`\mathbb{F}_{2^8}, R = 2`$)** | $`\xi_j = g^j`$ ($`g = \mathtt{0x02}`$), $`\xi_K = 0`$, $`\xi_{K+1} = \infty`$ | Projective rows $`[1, \dots, 1, 1, 0]`$ and $`[1, \dots, g^{K-1}, 0, 1]`$ | $`G_{0, d} = 1`$, $`G_{1, d} = \mathtt{0x02}^d`$ |
 | **Normalized Cauchy ($`\mathbb{F}_{2^8} R \ge 3`$; $`\mathbb{F}_{2^{16}} R \ge 2`$)** | $`\xi_j = \iota(j)`$ ($`j < K`$), $`\xi_{K+r} = \iota(K + r)`$ | $`v_j = \frac{\xi_K \oplus \xi_j}{B(\xi_j)}`$, $`v_{K+r} = \frac{\xi_K}{\xi_{K+r} B'(\xi_{K+r})}`$ ($`B(z) = \prod_{u=0}^{R-1}(z \oplus \xi_{K+u})`$) | $`C'_{r, d} = \frac{\xi_{K+r}(\xi_K \oplus \xi_d)}{\xi_K(\xi_{K+r} \oplus \xi_d)}`$ |
 | **LCH Families ($`\mathbb{F}_{2^8}`$, `PhiLCH16`, `PhiLCH32`)** | $`\xi_i = \omega_{\mathrm{coord}(i)}`$ ($`\gamma = 0`$; $`0`$ at parity $`0`$ in HR, data $`0`$ in LR) | $`v_i = Z_{\mathrm{punc}}(\xi_i) / \kappa_n`$ ($`v_i \equiv 1`$ when $`\mathcal{I}_{\mathrm{punc}} = \emptyset`$ and $`\kappa_n = 1`$) | Scaled-Cauchy formulas below |
 
@@ -98,7 +98,7 @@ S_t = u_{M - 1 - t} \;\oplus\; \bigoplus_{\substack{0 \le j < k \\ \theta_{k, j}
 
 costing **zero multiplies** — and **zero XORs** for all $`t < M - 1`$ whenever $`k \in \{1, 2, 4, 8, 16\}`$ (since $`s_k(X) = X^{2^k} + X`$).
 
-*Linearity for Delta Parity Updates:* By characteristic-$`2`$ linearity, updating a subset of data shards by $`\Delta D = D_{\mathrm{new}} \oplus D_{\mathrm{old}}`$ updates all $`R`$ parity shards directly via $`P_{\mathrm{new}} = P_{\mathrm{old}} \oplus G_{\mathrm{sys}} \Delta D`$ without reading untouched data shards; on non-GFNI SIMD backends, both syndrome projection and $`\mathbb{F}_{2^8}`$ polynomial evaluation execute via bit-sliced / split-nibble lookup tables over `0x11B`.
+*Linearity for Delta Parity Updates:* By characteristic-$`2`$ linearity, updating a subset of data shards by $`\Delta D = D_{\mathrm{new}} \oplus D_{\mathrm{old}}`$ updates all $`R`$ parity shards directly via $`P_{\mathrm{new}} = P_{\mathrm{old}} \oplus G_{\mathrm{sys}} \Delta D`$ without reading untouched data shards; on non-GFNI SIMD backends, both syndrome projection and $`\mathbb{F}_{2^8}`$ polynomial evaluation execute via bit-sliced / split-nibble lookup tables over `0x11D`.
 
 ---
 

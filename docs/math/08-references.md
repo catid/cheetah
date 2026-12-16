@@ -60,7 +60,7 @@ The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proo
 | **IV** | 5 | `scaled_cauchy_single_error_moebius_inversion`, `shifted_forney_modified_syndrome_identity`, `shifted_forney_key_equation_and_forward_locator`, `degreeGradedBasis_top_coeffs_zero_iff`, `highRate_zero_tail_degree_iff` ($`O(1)`$ Möbius inversion, shifted Forney & padded reversal admitting zero points, High-Rate Zero-Tail equivalence). |
 | **V** | 2 | `nonvacuous_tower_phiLCH16_and_phiLCH32`, `nonvacuous_shard_ec_moebius_and_zero_tail_gf256` (purely symbolic $`\mathbb{F}_{2^8}`$ non-vacuity witnesses). |
 
-> **Formalization scope note:** The Lean suite certifies the algebraic theorems above and symbolic $`\mathbb{F}_{2^8}`$ existence witnesses. It does not verify C++ SIMD kernels, Toom-2.5 constants, deferred shear, Stage-3 dual accumulation, full root-finder loops, or hardcoded AES byte tables.
+> **Formalization scope note:** The Lean suite certifies the algebraic theorems above and symbolic $`\mathbb{F}_{2^8}`$ existence witnesses. It does not verify C++ SIMD kernels, Toom-2.5 constants, deferred shear, Stage-3 dual accumulation, full root-finder loops, coupled-projection group-loss certificates ([Ch. 5b §2](05b-philch32-transposed-cauchy-proof.md#sec-ch-t2-proof)), or hardcoded `0x11D` byte tables.
 
 ---
 

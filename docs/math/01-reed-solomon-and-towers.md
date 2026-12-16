@@ -3,7 +3,7 @@
 # Chapter 1: Reed–Solomon Erasure Coding & Artin–Schreier Finite-Field Towers
 
 > [!NOTE]
-> **What you'll learn in this chapter (§1–§2):** How polynomial evaluation achieves Maximum Distance Separable (MDS) erasure recovery, Cheetah's canonical AUTO dispatch and Row-0/Col-0 Normalized Cauchy matrix with $`O(e^2)`$ Schechter inversion, and how Cheetah builds $`\mathbb{F}_{2^{16}}`$ and $`\mathbb{F}_{2^{32}}`$ as iterated Artin–Schreier quadratic towers over $`\mathbb{F}_{2^8}`$ (`0x11B`) with 1-XOR Frobenius conjugation, 3-multiply Karatsuba, prepared 7-point Toom-2.5, and deferred carryless polynomial reduction.
+> **What you'll learn in this chapter (§1–§2):** How polynomial evaluation achieves Maximum Distance Separable (MDS) erasure recovery, Cheetah's canonical AUTO dispatch and Row-0/Col-0 Normalized Cauchy matrix with $`O(e^2)`$ Schechter inversion, and how Cheetah builds $`\mathbb{F}_{2^{16}}`$ and $`\mathbb{F}_{2^{32}}`$ as iterated Artin–Schreier quadratic towers over standard primitive RS $`\mathbb{F}_{2^8}`$ (`0x11D`, generator `0x02`) with the self-inverse Pascal shift isomorphism to AES GFNI, 1-XOR Frobenius conjugation, 3-multiply Karatsuba, prepared 7-point Toom-2.5, and deferred `0x1D` carryless polynomial reduction.
 
 ---
 
@@ -37,13 +37,13 @@ Cheetah's **canonical AUTO wire dispatch** selects direct matrix coding only whe
 
 | Regime | Canonical Condition | Algebraic Code |
 | :--- | :--- | :--- |
-| **Regime 0 (Direct $`\mathbb{F}_{2^8}`$)** | $`N \le 256`$ and ($`R \le 4`$ or $`K \le 4`$) | RAID-5 pure XOR ($`R=1`$); projective RAID-6 ($`R=2`$, $`P_0`$ pure XOR, $`P_1`$ uses $`\mathtt{0x03}^j`$ field multiplies); Row-0/Col-0 Normalized Cauchy ($`R \ge 3`$). |
+| **Regime 0 (Direct $`\mathbb{F}_{2^8}`$)** | $`N \le 256`$ and ($`R \le 4`$ or $`K \le 4`$) | RAID-5 pure XOR ($`R=1`$); projective RAID-6 ($`R=2`$, $`P_0`$ pure XOR, $`P_1`$ uses $`\mathtt{0x02}^j`$ field multiplies); Row-0/Col-0 Normalized Cauchy ($`R \ge 3`$). |
 | **Regime 1 ($`\mathbb{F}_{2^8}`$ LCH)** | $`N \le 256`$, $`R > 4`$, $`K > 4`$ | Two-Profile Zero-`MidRateFull` $`\mathbb{F}_{2^8}`$ LCH-FFT (§3.5). |
 | **Regime 0 (Direct $`\mathbb{F}_{2^{16}}`$)** | $`256 < N \le 65{,}536`$ and $`R \le 2`$ | RAID-5 pure XOR ($`R=1`$); Row-0/Col-0 Normalized Cauchy over $`\mathbb{F}_{2^{16}}`$ ($`R=2`$). |
 | **Regime 2B (`PhiLCH16`)** | $`256 < N \le 65{,}536`$ and $`R \ge 3`$ | Subfield-Collapsed Quadratic Tower-LCH (§4.1). |
 | **Regime 2B (`PhiLCH32`)** | $`65{,}536 < N \le 2^{24}`$ | Double-Subfield-Collapsed Quartic Tower-LCH (§4.3). |
 
-*(Unlike XOR-only RAID-5, projective RAID-6 requires nonzero $`\mathbb{F}_{2^8}`$ field multipliers $`\mathtt{0x03}^j`$ on its second parity row $`P_1`$. Under Regime 0 $`\mathbb{F}_{2^8}`$ GFNI streaming, non-temporal stores engage when $`S \ge 262{,}144`$ or ($`S \ge 65{,}536`$ and $`N \ge 12`$) on eligible aligned outputs with a single source batch of $`\le 32`$ sources — an engineering policy with unchanged generator algebra.)*
+*(Unlike XOR-only RAID-5, projective RAID-6 requires nonzero $`\mathbb{F}_{2^8}`$ field multipliers $`\mathtt{0x02}^j`$ on its second parity row $`P_1`$. Under Regime 0 $`\mathbb{F}_{2^8}`$ GFNI streaming, non-temporal stores engage when $`S \ge 262{,}144`$ or ($`S \ge 65{,}536`$ and $`N \ge 12`$) on eligible aligned outputs with a single source batch of $`\le 32`$ sources — an engineering policy with unchanged generator algebra.)*
 
 #### Row-0 & Column-0 All-Ones Normalized Cauchy Matrix
 
@@ -85,23 +85,30 @@ Whenever $`G_{0, j} = 1`$ for all $`j \in [0, K)`$ (RAID-5, projective RAID-6, a
 In characteristic $`2`$, $`a + b = a - b = a \oplus b`$, $`(a \oplus b)^{2^k} = a^{2^k} \oplus b^{2^k}`$ (**Freshman's Dream**), and the Frobenius map $`\phi_k(x) := x^{2^k}`$ is a field automorphism.
 
 <a id="sec-2-1"></a>
-### 2.1 Base Field $`\mathbb{F}_{2^8}`$ (`0x11B`)
+### 2.1 Base Field $`\mathbb{F}_{2^8}`$ (`0x11D`) & Self-Inverse Pascal Shift Isomorphism
 
-Cheetah builds all larger fields over the AES byte field:
+Cheetah builds all larger fields over the standard primitive Reed–Solomon byte field (with primitive generator $`g = x = \mathtt{0x02}`$ of full multiplicative order $`255`$):
 
 ```math
-\mathbb{F}_{2^8} = \mathbb{F}_2[x] / (x^8 + x^4 + x^3 + x + 1) \qquad (\mathtt{0x11B}).
+\mathbb{F}_{2^8} = \mathbb{F}_2[x] / (x^8 + x^4 + x^3 + x^2 + 1) \qquad (\mathtt{0x11D}).
 ```
 
-- **Absolute Trace:** $`\mathrm{Tr}_{\mathbb{F}_{2^8}/\mathbb{F}_2}(a) := \bigoplus_{r=0}^{7} a^{2^r} \in \{0, 1\}`$ is $`\mathbb{F}_2`$-linear and splits $`\mathbb{F}_{2^8}`$ into the 7-dimensional Artin–Schreier image $`H_0 = \{x^2 \oplus x\}`$ ($`\mathrm{Tr} = 0`$) and its coset $`H_1 = \alpha \oplus H_0`$ ($`\mathrm{Tr} = 1`$). The smallest nonzero trace-1 element is $`\alpha = x^5 = \mathtt{0x20}`$.
-- **Quadratic Subfield $`\mathbb{F}_4 \subset \mathbb{F}_{2^8}`$:** $`\mathbb{F}_4 = \{\mathtt{0x00}, \mathtt{0x01}, \zeta_4, \zeta_4^2\}`$ where $`\zeta_4 = \mathtt{0xBC}`$, $`\zeta_4^2 = \mathtt{0xBD} = \zeta_4 \oplus 1`$, and $`\zeta_4^3 = 1`$.
-- **Deferred Carryless Reduction (AArch64 NEON `PMULL.P8`):** Because modular reduction by $`f(x) = x^8 + x^4 + x^3 + x + 1`$ is $`\mathbb{F}_2`$-linear,
+- **Absolute Trace:** $`\mathrm{Tr}_{\mathbb{F}_{2^8}/\mathbb{F}_2}(a) := \bigoplus_{r=0}^{7} a^{2^r} \in \{0, 1\}`$ is $`\mathbb{F}_2`$-linear and splits $`\mathbb{F}_{2^8}`$ into the 7-dimensional Artin–Schreier image $`H_0 = \{x^2 \oplus x\}`$ ($`\mathrm{Tr} = 0`$) and its coset $`H_1 = \alpha \oplus H_0`$ ($`\mathrm{Tr} = 1`$). The canonical trace-1 element is $`\alpha = x^5 = \mathtt{0x20}`$.
+- **Quadratic Subfield $`\mathbb{F}_4 \subset \mathbb{F}_{2^8}`$:** $`\mathbb{F}_4 = \{\mathtt{0x00}, \mathtt{0x01}, \zeta_4, \zeta_4^2\}`$ where $`\zeta_4 = \mathtt{0xD7}`$, $`\zeta_4^2 = \mathtt{0xD6} = \zeta_4 \oplus 1`$, and $`\zeta_4^3 = 1`$.
+- **Self-Inverse Pascal Shift Isomorphism (`0x11D` $`\leftrightarrow`$ `0x11B`):** Substituting $`x \mapsto x \oplus 1`$ in $`\mathbb{F}_2[x]`$ maps the primitive RS modulus exactly to the AES modulus used by hardware GFNI instructions:
+
+```math
+(x \oplus 1)^8 \oplus (x \oplus 1)^4 \oplus (x \oplus 1)^3 \oplus (x \oplus 1)^2 \oplus 1 = x^8 \oplus x^4 \oplus x^3 \oplus x \oplus 1 \qquad (\mathtt{0x11D} \longleftrightarrow \mathtt{0x11B}).
+```
+
+Because $`(x \oplus 1) \oplus 1 = x`$, the induced $`8 \times 8`$ upper-triangular Pascal matrix $`T = \mathtt{0xFFAACC88F0A0C080}`$ is an exact **involution** ($`T = T^{-1}`$). Constant planar multiplies over `0x11D` execute in a single `VGF2P8AFFINEQB` instruction via the precomputed 256-entry matrix table $`M_c = T \cdot M^{\mathrm{AES}}_{T(c)} \cdot T`$, while dynamic GFNI multiplies and inversions conjugate cleanly via $`T`$ in 1–2 instructions.
+- **Deferred Carryless Reduction (AArch64 NEON `PMULL.P8`):** Because modular reduction by $`f(x) = x^8 + x^4 + x^3 + x^2 + 1`$ (remainder `0x1D`, degree $`4`$) is $`\mathbb{F}_2`$-linear,
 
 ```math
 \bigoplus_j \big(a_j b_j \bmod f\big) = \left(\bigoplus_j a_j b_j\right) \bmod f.
 ```
 
-Unreduced byte products have degree $`\le 14`$, so baseline AArch64 `PMULL.P8` accumulates XOR sums directly in 16-bit lanes and reduces modulo $`f`$ once per accumulated plane (without requiring `+crypto` `PMULL.P64`).
+Unreduced byte products have degree $`\le 14`$, so baseline ARMv8.0-A `PMULL.P8` accumulates XOR sums directly in 16-bit lanes and performs a 2-step `0x1D` carryless reduction once per accumulated plane (without requiring `+crypto` `PMULL.P64`).
 
 <a id="sec-2-2"></a>
 ### 2.2 Quadratic Artin–Schreier Tower $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \alpha)`$
@@ -115,8 +122,8 @@ For $`N > 256`$, Cheetah defines $`\mathbb{F}_{2^{16}}`$ as a degree-2 Artin–S
 ```mermaid
 flowchart BT
     F2["GF(2) = {0, 1} (bits / XOR)"]
-    F4["GF(4) = {0, 1, 0xBC, 0xBD} (z^2 + z + 1 = 0)"]
-    F8["GF(2^8) = GF(2)[x] / (0x11B) (1 byte)"]
+    F4["GF(4) = {0, 1, 0xD7, 0xD6} (z^2 + z + 1 = 0)"]
+    F8["GF(2^8) = GF(2)[x] / (0x11D) (1 byte, gen 0x02)"]
     F16["GF(2^16) = GF(2^8)[u] / (u^2 + u + 0x20) (2 bytes: a0 + a1*u)"]
     F32["GF(2^32) = GF(2^16)[v] / (v^2 + v + 0x2000) (4 bytes: a0 + a1*u + a2*v + a3*uv)"]
     F2 -->|"deg 2"| F4
@@ -161,13 +168,13 @@ On the 24-dimensional evaluation subspace $`W_{24} = \{a_0 + a_1 u + a_2 v : a_i
 
 Nested $`3 \times 3`$ Karatsuba in $`\mathbb{F}_{2^{32}}`$ costs $`9`$ byte multiplies per symbol. For multi-output linear combinations $`Y_r = \bigoplus_j w_{r, j} X_j`$ on the canonical tower $`(\alpha, \beta) = (\mathtt{0x20}, \mathtt{0x2000})`$, univariate embedding cuts bilinear inner products from **$`9`$ to $`7`$ byte multiplies** per source–output pair.
 
-**Proposition 2.1 (Tower-Native 7-Point Toom-2.5 Isomorphism in $`\mathbb{F}_{2^{32}}`$).** *With $`\alpha = \mathtt{0x20}`$, $`\alpha^{-1} = \mathtt{0x3A}`$, $`\gamma := \sqrt{\alpha} = \mathtt{0xC5}`$, $`\zeta = \mathtt{0xBC} \in \mathbb{F}_4 \setminus \{0, 1\}`$, and $`U(t) := \alpha^{-1}(t^2 + t)`$, substituting $`u = U(v)`$ induces the ring isomorphism*
+**Proposition 2.1 (Tower-Native 7-Point Toom-2.5 Isomorphism in $`\mathbb{F}_{2^{32}}`$).** *With $`\alpha = \mathtt{0x20}`$, $`\alpha^{-1} = \mathtt{0x6C}`$, $`\gamma := \sqrt{\alpha} = \mathtt{0x2E}`$, $`\zeta = \mathtt{0xD7} \in \mathbb{F}_4 \setminus \{0, 1\}`$, and $`U(t) := \alpha^{-1}(t^2 + t)`$, substituting $`u = U(v)`$ induces the ring isomorphism*
 
 ```math
 \mathbb{F}_{2^{32}} \cong \mathbb{F}_{2^8}[t] / \big(U(t)^2 + U(t) + \mathtt{0x20}\big), \qquad a = a_0 + a_1 u + a_2 v + a_3 u v \longmapsto P_a(t) := a_0 + a_1 U(t) + t\big(a_2 + a_3 U(t)\big).
 ```
 
-*Evaluating $`P_a(t)`$ at the seven distinct points $`t \in \{0,\; 1,\; \infty,\; \mathtt{0xBC},\; \mathtt{0xBD},\; \mathtt{0xC5},\; \mathtt{0xC4}\}`$ (scaling the $`\infty`$ coordinate to $`e_2 = a_3`$) costs **5 constant $`\mathbb{F}_{2^8}`$ multiplies** over $`\{\mathtt{0x3A}, \mathtt{0xBC}, \mathtt{0xC5}\}`$ per input vector, **7 pointwise byte products** per source–output pair, and one fixed $`4 \times 7`$ linear reconstruction $`M_{\mathrm{rec}}`$ (**17 constant-multiply terms** total, amortized once per output strip). Prepared repair plans pre-evaluate and pack all 7 coefficient planes (8 destinations per group) once across stripes; custom non-canonical towers fall back to Karatsuba or Sub16.* (*Exact evaluation equations, $`M_{\mathrm{rec}}`$ matrix, and full proof in [Ch. 1b §2](01b-cauchy-and-tower-proofs.md#2-proof-of-proposition-21-7-point-toom-25-in-gf232).*)
+*Evaluating $`P_a(t)`$ at the seven distinct points $`t \in \{0,\; 1,\; \infty,\; \mathtt{0xD7},\; \mathtt{0xD6},\; \mathtt{0x2E},\; \mathtt{0x2F}\}`$ (scaling the $`\infty`$ coordinate to $`e_2 = a_3`$) costs **5 constant $`\mathbb{F}_{2^8}`$ multiplies** over $`\{\mathtt{0x6C}, \mathtt{0xD7}, \mathtt{0x2E}\}`$ per input vector, **7 pointwise byte products** per source–output pair, and one fixed $`4 \times 7`$ linear reconstruction $`M_{\mathrm{rec}}`$ (**18 constant-multiply terms** total, amortized once per output strip). Prepared repair plans pre-evaluate and pack all 7 coefficient planes (8 destinations per group) once across stripes; custom non-canonical towers fall back to Karatsuba or Sub16.* (*Exact evaluation equations, $`M_{\mathrm{rec}}`$ matrix, and full proof in [Ch. 1b §2](01b-cauchy-and-tower-proofs.md#2-proof-of-proposition-21-7-point-toom-25-in-gf232).*)
 
 ---
 
