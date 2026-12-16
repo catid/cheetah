@@ -1,0 +1,233 @@
+package cheetah
+
+import (
+	"bytes"
+	"errors"
+	"sync"
+	"testing"
+	"unsafe"
+)
+
+// makeAlignedGoSlice allocates a Go-managed []byte slice aligned to 64 bytes
+// so runtime.Pinner + GOEXPERIMENT=cgocheck2 are exercised on genuine Go heap memory.
+func makeAlignedGoSlice(n int) []byte {
+	raw := make([]byte, n+Alignment)
+	addr := uintptr(unsafe.Pointer(unsafe.SliceData(raw)))
+	off := int((Alignment - (addr % Alignment)) % Alignment)
+	return raw[off : off+n]
+}
+
+func TestPlanGranularityAndUpdateWorkspaceBytes(t *testing.T) {
+	p8, err := NewPlan(32, 32, 64, nil)
+	if err != nil {
+		t.Fatalf("NewPlan 32+32: %v", err)
+	}
+	defer p8.Close()
+	if got := p8.Granularity(); got != 1 {
+		t.Fatalf("32+32 Granularity() = %d, want 1", got)
+	}
+	if ws, err := p8.UpdateWorkspaceBytes(1228, 1); err != nil || ws != 0 {
+		t.Fatalf("32+32 UpdateWorkspaceBytes(1228, 1) = (%d, %v), want (0, nil)", ws, err)
+	}
+	if ws, err := p8.UpdateWorkspaceBytes(1228, 4); err != nil || ws != 0 {
+		t.Fatalf("32+32 UpdateWorkspaceBytes(1228, 4) = (%d, %v), want (0, nil)", ws, err)
+	}
+
+	p16, err := NewPlan(300, 20, 64, nil)
+	if err != nil {
+		t.Fatalf("NewPlan 300+20: %v", err)
+	}
+	defer p16.Close()
+	if got := p16.Granularity(); got != 2 {
+		t.Fatalf("300+20 Granularity() = %d, want 2", got)
+	}
+	if _, err := p16.UpdateWorkspaceBytes(1025, 1); !errors.Is(err, ErrInvalidSize) {
+		t.Fatalf("300+20 odd size err = %v, want ErrInvalidSize", err)
+	}
+
+	p32, err := NewPlan(65537, 4, 64, nil)
+	if err != nil {
+		t.Fatalf("NewPlan 65537+4: %v", err)
+	}
+	defer p32.Close()
+	if got := p32.Granularity(); got != 4 {
+		t.Fatalf("65537+4 Granularity() = %d, want 4", got)
+	}
+}
+
+func TestBytesZeroCopyAlignedAndConcurrent(t *testing.T) {
+	const k, r, s = 16, 4, 4096
+	plan, err := NewPlan(k, r, s, nil)
+	if err != nil {
+		t.Fatalf("NewPlan: %v", err)
+	}
+	defer plan.Close()
+
+	wsNeed, err := plan.WorkspaceBytes(s)
+	if err != nil {
+		t.Fatalf("WorkspaceBytes: %v", err)
+	}
+	vws, err := plan.VerifyWorkspaceBytes(s)
+	if err != nil {
+		t.Fatalf("VerifyWorkspaceBytes: %v", err)
+	}
+	cws, err := plan.CorrectWorkspaceBytes(s)
+	if err != nil {
+		t.Fatalf("CorrectWorkspaceBytes: %v", err)
+	}
+	wsSz := max(wsNeed, max(vws, cws))
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(tid int) {
+			defer wg.Done()
+			ws, err := NewAlignedBuf(wsSz)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer ws.Close()
+
+			data := make([][]byte, k)
+			for i := 0; i < k; i++ {
+				b := makeAlignedGoSlice(s)
+				for j := range b {
+					b[j] = byte((tid*53 + i*19 + j*7) & 0xFF)
+				}
+				data[i] = b
+			}
+			parity := make([][]byte, r)
+			for j := 0; j < r; j++ {
+				parity[j] = makeAlignedGoSlice(s)
+			}
+			if err := plan.EncodeBytes(data, parity, ws); err != nil {
+				errCh <- err
+				return
+			}
+			if err := plan.VerifyBytes(data, parity, ws); err != nil {
+				errCh <- err
+				return
+			}
+
+			erasures := make([]bool, k)
+			erasures[0], erasures[7], erasures[15] = true, true, true
+			out := make([][]byte, k)
+			out[0], out[7], out[15] = makeAlignedGoSlice(s), makeAlignedGoSlice(s), makeAlignedGoSlice(s)
+			if err := plan.DecodeBytes(data, erasures, parity, out, ws); err != nil {
+				errCh <- err
+				return
+			}
+			for _, idx := range []int{0, 7, 15} {
+				if !bytes.Equal(out[idx], data[idx]) {
+					errCh <- errors.New("decoded shard mismatch")
+					return
+				}
+			}
+
+			// Corrupt data[2] and exercise LocateErrorsBytes + CorrectInPlaceBytes on Go heap slices.
+			orig2 := append([]byte(nil), data[2]...)
+			data[2][17] ^= 0xFF
+			if err := plan.VerifyBytes(data, parity, ws); !errors.Is(err, ErrDataCorrupted) {
+				errCh <- errors.New("expected ErrDataCorrupted")
+				return
+			}
+			loc, err := plan.LocateErrorsBytes(data, parity, r, ws)
+			if err != nil || len(loc.ErrorIndices) != 1 || loc.ErrorIndices[0] != 2 {
+				errCh <- errors.New("LocateErrorsBytes mismatch")
+				return
+			}
+			allShards := append(append([][]byte(nil), data...), parity...)
+			rep, err := plan.CorrectInPlaceBytes(allShards, nil, CorrectAll, r, ws)
+			if err != nil || len(rep.ErrorIndices) != 1 || rep.ErrorIndices[0] != 2 || !bytes.Equal(allShards[2], orig2) {
+				errCh <- errors.New("CorrectInPlaceBytes mismatch")
+				return
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Bytes test failed: %v", err)
+	}
+}
+
+func TestBytesUnalignedOddSAndUpdateParity(t *testing.T) {
+	const k, r = 32, 32
+	plan, err := NewPlan(k, r, 1228, nil)
+	if err != nil {
+		t.Fatalf("NewPlan 32+32: %v", err)
+	}
+	defer plan.Close()
+
+	for _, s := range []int{923, 987, 1228} {
+		wsNeed, err := plan.WorkspaceBytes(s)
+		if err != nil {
+			t.Fatalf("WorkspaceBytes(%d): %v", s, err)
+		}
+		ws, err := NewAlignedBuf(wsNeed)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf: %v", err)
+		}
+
+		data := make([][]byte, k)
+		for i := 0; i < k; i++ {
+			raw := make([]byte, 3+s+5)
+			sl := raw[3 : 3+s]
+			for j := range sl {
+				sl[j] = byte((i*31 + j*13 + s) & 0xFF)
+			}
+			data[i] = sl
+		}
+		parity := make([][]byte, r)
+		fresh := make([][]byte, r)
+		for j := 0; j < r; j++ {
+			parity[j] = make([]byte, 5+s+3)[5 : 5+s]
+			fresh[j] = make([]byte, s)
+		}
+
+		if err := plan.EncodeBytes(data, parity, ws); err != nil {
+			ws.Close()
+			t.Fatalf("EncodeBytes S=%d: %v", s, err)
+		}
+		if err := plan.VerifyBytes(data, parity, ws); err != nil {
+			ws.Close()
+			t.Fatalf("VerifyBytes S=%d: %v", s, err)
+		}
+
+		// Update shard 7 (replace) + shard 19 (delta) via batch.
+		old7 := append([]byte(nil), data[7]...)
+		new7 := make([]byte, s)
+		for j := range new7 {
+			new7[j] = byte((j*71 + 9) & 0xFF)
+		}
+		delta19 := make([]byte, s)
+		for j := range delta19 {
+			delta19[j] = byte((j*17 + 5) & 0xFF)
+		}
+		batch := []ParityUpdate{
+			ReplaceUpdate(7, old7, new7),
+			DeltaUpdate(19, delta19),
+		}
+		if err := plan.UpdateParityBatchBytes(batch, parity, nil); err != nil {
+			ws.Close()
+			t.Fatalf("UpdateParityBatchBytes S=%d: %v", s, err)
+		}
+		data[7] = new7
+		for j := range data[19] {
+			data[19][j] ^= delta19[j]
+		}
+		if err := plan.EncodeBytes(data, fresh, ws); err != nil {
+			ws.Close()
+			t.Fatalf("EncodeBytes ref S=%d: %v", s, err)
+		}
+		for j := 0; j < r; j++ {
+			if !bytes.Equal(parity[j], fresh[j]) {
+				ws.Close()
+				t.Fatalf("S=%d batch update parity[%d] mismatch", s, j)
+			}
+		}
+		ws.Close()
+	}
+}

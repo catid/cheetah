@@ -406,7 +406,7 @@ jobs:
           CHEETAH_PYTHON_STATIC_STDCPP: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           set -euo pipefail
-          python -m build --sdist --outdir dist_sdist/
+          python -m build --sdist --outdir dist_sdist/ bindings/python
           python -m pip wheel --no-build-isolation --no-deps --wheel-dir dist_whl/ dist_sdist/*.tar.gz
           python -m pip install --force-reinstall dist_whl/*.whl
       - name: Verify clean-process import & Linux static libstdc++ isolation
@@ -433,42 +433,49 @@ jobs:
             fi
           fi
       - name: Run pytest suite (NumPy-off)
-        run: pytest -v python/tests
+        run: |
+          set -euo pipefail
+          pytest -v bindings/python/tests
+          python3 -B bindings/python/examples/codec.py
+          python3 -B bindings/python/examples/file_protect.py demo
       - name: Install NumPy and re-run pytest suite (NumPy-on)
         run: |
           set -euo pipefail
           python -m pip install --only-binary=:all: numpy
           python -B -c "import numpy; print('numpy', numpy.__version__)"
-          pytest -v python/tests
+          pytest -v bindings/python/tests
 
-  examples-rust-go:
+  bindings-rust-go:
     runs-on: ubuntu-24.04
     defaults:
       run:
         shell: bash
-    name: Rust & Go Examples (incl. Golden Wire Vectors & Go -race)
+    name: Rust & Go Bindings (9-Group ISA Audit, Golden Wire Vectors, Go -race & cgocheck2)
     steps:
       - uses: actions/checkout@v4
-      - name: Build libcheetah.a
+      - name: Test Rust Bindings (Zero-CMake 9-Group cc Build + audit_isa --object-map)
+        working-directory: bindings/rust
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --release
+          cargo run --release --example codec
+          TSV="$(find target/release/build -name cheetah_objects.tsv | head -n 1)"
+          python3 -B ../../tests/audit_isa.py --object-map "${TSV}" -v
+      - name: Build libcheetah.a for Go Bindings
         run: |
           set -euo pipefail
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCHEETAH_BUILD_TESTS=OFF -DCHEETAH_BUILD_EXAMPLES=OFF -DCHEETAH_BUILD_CLI=OFF
           cmake --build build --target cheetah -j
-      - name: Test Rust Example
-        working-directory: examples/rust
-        env:
-          CHEETAH_LIB_DIR: ${{ github.workspace }}/build
-        run: |
-          set -euo pipefail
-          cargo run --release
-          cargo test --release
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
           cache: false
-      - name: Test Go Example (incl. race detector)
-        working-directory: examples/go
+      - name: Test Go Bindings (vet, -race, cgocheck2, unified demo)
+        working-directory: bindings/go
         run: |
           set -euo pipefail
-          go run .
+          go vet ./...
           go test -race -v ./...
+          GOEXPERIMENT=cgocheck2 go test -count=1 ./...
+          go run ./cmd/demo

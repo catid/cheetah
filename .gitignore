@@ -33,8 +33,14 @@ dist/
 *.egg-info/
 .eggs/
 wheelhouse/
-examples/rust/target/
-examples/rust/Cargo.lock
+bindings/rust/target/
+bindings/rust/Cargo.lock
+bindings/python/_csrc/
+bindings/python/build/
+bindings/python/dist/
+bindings/python/*.egg-info/
+bindings/python/cheetah_rs/_cheetah_rs*.so
+bindings/python/cheetah_rs/_cheetah_rs*.pyd
 
 # Lean 4 / Palomar proof build artifacts
 proofs/**/.lake/
