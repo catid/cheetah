@@ -1,6 +1,4 @@
-<img src="docs/logo.svg" alt="Cheetah logo" width="96" height="96" align="right">
-
-# Cheetah-RS
+# <img src="docs/logo.svg" alt="Cheetah logo" width="64" height="64" align="absmiddle">&nbsp; Cheetah-RS
 
 **High-throughput Reed–Solomon erasure coding, incremental parity updates, and silent bit-rot self-healing from 2 to 16.7M shards — up to 1.88 TB/s repair, 1.43 TB/s incremental update, 1.36 TB/s scrub, and 554 GB/s encode.**
 
