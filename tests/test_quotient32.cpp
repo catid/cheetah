@@ -3435,6 +3435,109 @@ static void test_wave4_ch_t2_wide_nw6_2048(const std::vector<IsaEntry>& isas,
     }
 }
 
+void test_p0_r3_01_stack_lch_le8_1pass_zero_ws(const std::vector<IsaEntry>& isas,
+                                               const r2b32::R2B32KernelTable* best_kt,
+                                               const HardwareTopology& eff_topo,
+                                               uint32_t max_t) {
+    const uint32_t eff_mt = std::min<uint32_t>(4u, std::max<uint32_t>(2u, max_t));
+    std::printf("[12/12] P0-R3-01 StackLchDeferred T<=8 0-ws 1-pass regression (K=65537 R=8 & T=4/8 all-ISA)...\n");
+    std::unique_ptr<PinnedThreadPool> pool;
+    if (eff_mt > 1u) {
+        auto cpus = eff_topo.select_cpus(static_cast<int>(eff_mt), PinningPolicy::PhysicalPackedByCcd);
+        if (cpus.size() > 1u) {
+            pool = std::make_unique<PinnedThreadPool>(cpus, &eff_topo, false);
+        }
+    }
+
+    // Exact K=65537, R=8, E=8 multi-block 0-ws execute_repair_plan reproducer (S=512 & non-128B S=516).
+    for (size_t S : {size_t{512u}, size_t{516u}}) {
+        const uint32_t K = 65537u, M = 8u, N = K + M;
+        Regime2BTowerLCH32 c1(make_regime2b32_config(N, K, 1u, 4096u), best_kt);
+        AlignedShards ref(N, S), work(N, S);
+        ref.fill_deterministic(K, 0x50330108u ^ static_cast<uint32_t>(S));
+        CodecWorkspace enc_ws = make_workspace(c1, S, false, false);
+        encode_shards(c1, ref, enc_ws, pool.get());
+        work.copy_from(ref);
+
+        std::vector<uint8_t> m_data8(N, 0u);
+        for (uint32_t idx : {0u, 1u, 2u, 3u, 8u, 9u, 10u, 11u}) m_data8[idx] = 1u;
+
+        std::vector<uint8_t> m_mixed8(N, 0u);
+        for (uint32_t idx : {0u, 1u, 2u, 8u, 9u, 10u, K + 0u, K + 3u}) m_mixed8[idx] = 1u;
+
+        auto check_zero_ws = [&](const Regime2BTowerLCH32& codec,
+                                 const std::vector<uint8_t>& mask,
+                                 DecodeMode mode,
+                                 PinnedThreadPool* p) {
+            PreparedRepairPlan plan{};
+            CHECK(codec.prepare_repair_plan(mask.data(), mode, plan) == CodecStatus::Ok);
+            CHECK(plan.valid());
+            CHECK(codec.prepared_repair_workspace_bytes(plan, S) == 0u);
+            CodecWorkspace zero_ws;
+            for (uint32_t i = 0u; i < N; ++i) {
+                if (mask[i] != 0u) std::memset(work.ptrs[i], 0xA5, S);
+            }
+            CHECK(codec.execute_repair_plan(plan, work.ptrs.data(), S, zero_ws, p) == CodecStatus::Ok);
+            const uint32_t lim = (mode == DecodeMode::RecoverAllErased) ? N : K;
+            for (uint32_t i = 0u; i < lim; ++i) {
+                if (mask[i] != 0u) {
+                    CHECK(std::memcmp(work.ptrs[i], ref.ptrs[i], S) == 0);
+                }
+            }
+            for (uint32_t i = K; i < N; ++i) {
+                if (mask[i] != 0u) std::memcpy(work.ptrs[i], ref.ptrs[i], S);
+            }
+        };
+
+        check_zero_ws(c1, m_data8, DecodeMode::RecoverDataOnly, nullptr);
+        check_zero_ws(c1, m_mixed8, DecodeMode::RecoverAllErased, nullptr);
+        if (pool) {
+            Regime2BTowerLCH32 cmt(make_regime2b32_config(N, K, eff_mt, 4096u), best_kt);
+            check_zero_ws(cmt, m_data8, DecodeMode::RecoverDataOnly, pool.get());
+            check_zero_ws(cmt, m_mixed8, DecodeMode::RecoverAllErased, pool.get());
+        }
+    }
+
+    // Cross-ISA T=4 (b_leaf=256) and T=8 (b_leaf=128) multi-group 0-ws 1-pass check across S in {512, 516, 576}.
+    for (uint32_t M : {4u, 8u}) {
+        const uint32_t K = 1025u, N = K + M;
+        for (size_t S : {size_t{512u}, size_t{516u}, size_t{576u}}) {
+            AlignedShards ref(N, S), work(N, S);
+            ref.fill_deterministic(K, 0x50330000u ^ (M << 16u) ^ static_cast<uint32_t>(S));
+            Regime2BTowerLCH32 c_enc(make_regime2b32_config(N, K, 1u, 4096u), best_kt);
+            CodecWorkspace enc_ws = make_workspace(c_enc, S, false, false);
+            encode_shards(c_enc, ref, enc_ws, nullptr);
+            work.copy_from(ref);
+
+            std::vector<uint8_t> mask(N, 0u);
+            if (M == 4u) {
+                for (uint32_t idx : {0u, 1u, 4u, 5u}) mask[idx] = 1u;
+            } else {
+                for (uint32_t idx : {0u, 1u, 2u, 3u, 8u, 9u, 10u, 11u}) mask[idx] = 1u;
+            }
+
+            for (const auto& isa : isas) {
+                Regime2BTowerLCH32 c1(make_regime2b32_config(N, K, 1u, 4096u), isa.kt);
+                PreparedRepairPlan plan{};
+                CHECK(c1.prepare_repair_plan(mask.data(), DecodeMode::RecoverDataOnly, plan) == CodecStatus::Ok);
+                CodecWorkspace zero_ws;
+                if (c1.prepared_repair_workspace_bytes(plan, S) > 0u) {
+                    zero_ws.ensure(c1.prepared_repair_workspace_bytes(plan, S), false, false);
+                }
+                for (uint32_t i = 0u; i < N; ++i) {
+                    if (mask[i] != 0u) std::memset(work.ptrs[i], 0x5C, S);
+                }
+                CHECK(c1.execute_repair_plan(plan, work.ptrs.data(), S, zero_ws, nullptr) == CodecStatus::Ok);
+                for (uint32_t i = 0u; i < K; ++i) {
+                    if (mask[i] != 0u) {
+                        CHECK(std::memcmp(work.ptrs[i], ref.ptrs[i], S) == 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3460,6 +3563,7 @@ int main() {
     test_wave1_c3a_c3b_c3c(isas, best_kt, eff_topo, max_t);
     test_cycle1_c3d_w2_and_non_gfni_shear(isas, best_kt, eff_topo, max_t);
     test_wave4_ch_t2_wide_nw6_2048(isas, best_kt, eff_topo, max_t);
+    test_p0_r3_01_stack_lch_le8_1pass_zero_ws(isas, best_kt, eff_topo, max_t);
 
     std::printf("ALL QUOTIENT32 TESTS PASSED (%llu checks)!\n",
                 static_cast<unsigned long long>(g_checks.load()));

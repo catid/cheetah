@@ -14468,7 +14468,8 @@ struct Regime2BTowerLCH32::Impl {
                                                      size_t off_b,
                                                      size_t slice_len) noexcept {
         const uint32_t T = impl->T;
-        const size_t b_leaf = std::min<size_t>(slice_len, (size_t{2048u} / T) & ~size_t{127u});
+        const size_t slab_cap = (T <= 8u) ? size_t{1024u} : size_t{2048u};
+        const size_t b_leaf = std::min<size_t>(slice_len, (slab_cap / T) & ~size_t{127u});
         for (size_t chunk = 0u; chunk < slice_len; chunk += size_t{4096u}) {
             const size_t clen = std::min<size_t>(size_t{4096u}, slice_len - chunk);
             const size_t c_off = off_b + chunk;
@@ -15090,7 +15091,7 @@ struct Regime2BTowerLCH32::Impl {
         const size_t full_128 = shard_bytes & ~size_t{127u};
         const size_t tail_len = shard_bytes & size_t{127u};
         if (full_128 > 0u) {
-            bool out_distinct = (p->out_cnt == impl->T && impl->T <= 16u);
+            bool out_distinct = (p->out_cnt == impl->T && impl->T >= 4u && impl->T <= 16u);
             if (out_distinct) {
                 for (uint32_t i = 0u; i < impl->T && out_distinct; ++i) {
                     const uintptr_t ai = reinterpret_cast<uintptr_t>(shards[p->out_slots[i]]);
@@ -15102,7 +15103,9 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
             const size_t b_sub_1p =
-                (impl->T <= 16u) ? ((size_t{2048u} / impl->T) & ~size_t{127u}) : size_t{128u};
+                (impl->T <= 8u)  ? ((size_t{1024u} / impl->T) & ~size_t{127u})
+              : (impl->T <= 16u) ? ((size_t{2048u} / impl->T) & ~size_t{127u})
+                                 : size_t{128u};
             const size_t total_128_pkts = full_128 >> 7u;
             const size_t nw = (n_threads > 1u && total_128_pkts > 1u)
                                   ? std::min<size_t>(static_cast<size_t>(n_threads), total_128_pkts)
