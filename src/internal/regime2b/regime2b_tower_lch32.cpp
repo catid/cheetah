@@ -5038,7 +5038,7 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t* dirty_blk_list = nullptr; // HighRate: num_blocks
         uint8_t* blk_erased_flag = nullptr; // HighRate: num_blocks
         uint32_t* nw6_nodes_ws = nullptr;   // HighRate (M >= 2): 1024 u32s (512 Nw6Nodes, 0 stack!)
-        uint32_t* nw6_poly_ws = nullptr;    // HighRate (M >= 2): 1536 u32s (NW-6 overflow poly pool, 0 stack!)
+        uint32_t* nw6_poly_ws = nullptr;    // HighRate (M >= 32): 2048..18432 u32s (NW-6 overflow poly pool, 0 stack!)
         uint64_t* nw6_meta_ws = nullptr;    // HighRate (M >= 2): 64 u64s ([0..45) Nw6Tree + [45..64) WsLayout)
         uint8_t** par_ptrs_scratch = nullptr; // M > 8: min(M, 256) parity pointer staging for encode_prevalidated
         uint8_t* stage_base = nullptr;      // optional per-worker L2 staging tiles (stage_slots * stage_tile_bytes)
@@ -5216,7 +5216,7 @@ struct Regime2BTowerLCH32::Impl {
             out.blk_erased_flag = lay.alloc_array<uint8_t>(static_cast<size_t>(num_blocks));
             if (M >= 32u) {
                 out.nw6_nodes_ws = lay.alloc_array<uint32_t>(1024u);
-                out.nw6_poly_ws = lay.alloc_array<uint32_t>(1536u);
+                out.nw6_poly_ws = lay.alloc_array<uint32_t>((T >= 4096u) ? 18432u : 2048u);
             }
             if (M >= 2u) {
                 out.nw6_meta_ws = lay.alloc_array<uint64_t>(64u);
@@ -5351,7 +5351,7 @@ struct Regime2BTowerLCH32::Impl {
             (void)lay.alloc_array<uint8_t>(static_cast<size_t>(num_blocks));
             if (M >= 32u) {
                 (void)lay.alloc_array<uint32_t>(1024u);
-                (void)lay.alloc_array<uint32_t>(1536u);
+                (void)lay.alloc_array<uint32_t>((T >= 4096u) ? 18432u : 2048u);
             }
             if (M >= 2u) {
                 (void)lay.alloc_array<uint64_t>(64u);
@@ -9153,7 +9153,8 @@ struct Regime2BTowerLCH32::Impl {
     static constexpr uint32_t kNw6MaxQ = 2048u;
     static constexpr uint32_t kNw6MaxStackNodes = 512u;
     static constexpr uint32_t kNw6MaxWsNodes = 1024u;
-    static constexpr uint32_t kNw6StackPolyWords = 1536u;
+    static constexpr uint32_t kNw6StackPolyWords = 2048u;
+    static constexpr uint32_t kNw6WidePolyWords = 18432u;
     static constexpr uint32_t kNw6MaxRecomputeG = 128u;
     static constexpr uint16_t kNw6RecomputePoly = 0xFFFFu;
 
@@ -9190,6 +9191,7 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t b_cnt = 0u;
         uint32_t cache_min_g = 8u;
         uint32_t ws_pool_cap = 0u;
+        uint32_t stack_poly_cap = kNw6StackPolyWords;
         uint32_t ws_poly_used = 0u;
         uint32_t stack_poly_used = 0u;
         uint32_t node_cnt = 0u;
@@ -9200,7 +9202,7 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t* c_vals = nullptr;        // ws.loc_aux + T [0..q)
         uint32_t* p_root = nullptr;        // ws.loc_scratch [0..q)
         uint32_t* ws_poly_pool = nullptr;   // ws.loc_scratch + q [0..5*T+128-q)
-        uint32_t* stack_poly_pool = nullptr; // ws.nw6_poly_ws [0..kNw6StackPolyWords) (0 stack!)
+        uint32_t* stack_poly_pool = nullptr; // ws.nw6_poly_ws [0..stack_poly_cap) (0 stack!)
         uint32_t* nodes_u32 = nullptr;      // ws.nw6_nodes_ws (<=512) or ws.loc_lam_poly+2048 (<=1024 when T>=4096)
         uint64_t is_obs_bits[kNw6MaxQ / 64u]{};
 
@@ -9257,14 +9259,12 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    CHEETAH_NOINLINE void nw6_eval_subprod_small(const Nw6Tree& tr,
-                                                 uint32_t e_off,
-                                                 uint32_t e_cnt,
-                                                 uint32_t g,
-                                                 uint32_t* out,
-                                                 uint32_t* tmp_c) const noexcept {
-        (void)tmp_c;
-        uint32_t xpts[kNw6MaxRecomputeG];
+    void nw6_eval_subprod_leaf16(const Nw6Tree& tr,
+                                 uint32_t e_off,
+                                 uint32_t e_cnt,
+                                 uint32_t g,
+                                 uint32_t* out) const noexcept {
+        uint32_t xpts[16];
         for (uint32_t j = 0u; j < e_cnt; ++j) {
             xpts[j] = point(tr.erased_slot[e_off + j] + T);
         }
@@ -9276,6 +9276,52 @@ struct Regime2BTowerLCH32::Impl {
             }
             out[r] = prod;
         }
+    }
+
+    void nw6_eval_subprod_le32(const Nw6Tree& tr,
+                               uint32_t e_off,
+                               uint32_t e_cnt,
+                               uint32_t g,
+                               uint32_t* out,
+                               uint32_t* tmp_c) const noexcept {
+        if (e_cnt <= 16u) {
+            nw6_eval_subprod_leaf16(tr, e_off, e_cnt, g, out);
+            return;
+        }
+        const uint32_t mid = e_cnt >> 1u;
+        const uint32_t r_cnt = e_cnt - mid;
+        const uint32_t fL = next_pow2_u32(mid);
+        const uint32_t fR = next_pow2_u32(r_cnt);
+        uint32_t buf_l[64];
+        uint32_t buf_r[64];
+        nw6_eval_subprod_leaf16(tr, e_off, mid, fL, buf_l);
+        nw6_eval_subprod_leaf16(tr, e_off + mid, r_cnt, fR, buf_r);
+        nw6_extend_monic(buf_l, mid, fL, g, tr.v, tmp_c);
+        nw6_extend_monic(buf_r, r_cnt, fR, g, tr.v, tmp_c);
+        for (uint32_t r = 0u; r < g; ++r) out[r] = gf_mul(buf_l[r], buf_r[r]);
+    }
+
+    CHEETAH_NOINLINE void nw6_eval_subprod_small(const Nw6Tree& tr,
+                                                 uint32_t e_off,
+                                                 uint32_t e_cnt,
+                                                 uint32_t g,
+                                                 uint32_t* out,
+                                                 uint32_t* tmp_c) const noexcept {
+        if (e_cnt <= 32u) {
+            nw6_eval_subprod_le32(tr, e_off, e_cnt, g, out, tmp_c);
+            return;
+        }
+        const uint32_t mid = e_cnt >> 1u;
+        const uint32_t r_cnt = e_cnt - mid;
+        const uint32_t fL = next_pow2_u32(mid);
+        const uint32_t fR = next_pow2_u32(r_cnt);
+        uint32_t buf_l[kNw6MaxRecomputeG];
+        uint32_t buf_r[kNw6MaxRecomputeG];
+        nw6_eval_subprod_le32(tr, e_off, mid, fL, buf_l, tmp_c);
+        nw6_eval_subprod_le32(tr, e_off + mid, r_cnt, fR, buf_r, tmp_c);
+        nw6_extend_monic(buf_l, mid, fL, g, tr.v, tmp_c);
+        nw6_extend_monic(buf_r, r_cnt, fR, g, tr.v, tmp_c);
+        for (uint32_t r = 0u; r < g; ++r) out[r] = gf_mul(buf_l[r], buf_r[r]);
     }
 
     CHEETAH_NOINLINE void nw6_recompute_children(const Nw6Tree& tr,
@@ -9341,7 +9387,7 @@ struct Regime2BTowerLCH32::Impl {
             pl_g = tr.ws_poly_pool + tr.ws_poly_used;
             tr.ws_poly_used += 2u * g;
             pr_g = pl_g + g;
-        } else if (g >= tr.cache_min_g && tr.stack_poly_used + 2u * g <= kNw6StackPolyWords) {
+        } else if (g >= tr.cache_min_g && tr.stack_poly_used + 2u * g <= tr.stack_poly_cap) {
             p_off = static_cast<uint16_t>(tr.ws_pool_cap + tr.stack_poly_used);
             pl_g = tr.stack_poly_pool + tr.stack_poly_used;
             tr.stack_poly_used += 2u * g;
@@ -9542,12 +9588,13 @@ struct Regime2BTowerLCH32::Impl {
         tr.b_cnt = b_cnt;
         tr.ws_pool_cap = static_cast<uint32_t>(
             std::min<uint64_t>(uint64_t{5u} * static_cast<uint64_t>(T) + 128u - q, uint64_t{32768u}));
+        tr.stack_poly_cap = (T >= 4096u) ? kNw6WidePolyWords : kNw6StackPolyWords;
         {
             uint32_t min_g = 256u;
             if (q <= 256u) {
                 min_g = 8u;
             } else {
-                const uint32_t avail_words = tr.ws_pool_cap + kNw6StackPolyWords;
+                const uint32_t avail_words = tr.ws_pool_cap + tr.stack_poly_cap;
                 uint32_t cand = q;
                 uint32_t need = 2u * q;
                 while (cand > 8u && need + 2u * q <= avail_words) {
@@ -9567,7 +9614,7 @@ struct Regime2BTowerLCH32::Impl {
         tr.c_vals = ws.loc_aux + T;            // [T .. T + q), precomputed by precompute_nw6_complement!
         tr.p_root = ws.loc_scratch;            // [0 .. q)
         tr.ws_poly_pool = ws.loc_scratch + q;  // [q .. 5*T + 128)
-        tr.stack_poly_pool = ws.nw6_poly_ws;   // [0 .. kNw6StackPolyWords) in workspace (0 stack!)
+        tr.stack_poly_pool = ws.nw6_poly_ws;   // [0 .. tr.stack_poly_cap) in workspace (0 stack!)
         if (b_cnt > 1024u) {
             if (T < 4096u) return false;
             tr.nodes_u32 = ws.loc_lam_poly + 2048u;
