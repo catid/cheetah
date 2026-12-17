@@ -5204,7 +5204,15 @@ struct Regime2BTowerLCH32::Impl {
             out.loc_scratch = lay.alloc_array<uint32_t>(std::max(t_sz * 5u + 128u, min_ctx_words));
             // lam_blk0[T] + dlam_poly[T]
             out.loc_aux = lay.alloc_array<uint32_t>(std::max(t_sz * 2u, (M == 1u) ? size_t{256u} : size_t{0u}));
-            out.dirty_blk_list = lay.alloc_array<uint32_t>(static_cast<size_t>(num_blocks));
+            size_t dirty_words = static_cast<size_t>(num_blocks);
+            if (!has_spillover && max_threads > 1u && T <= 64u &&
+                bulk_k >= 2u * T && (bulk_k % T) == 0u) {
+                const size_t c3b_need_words =
+                    size_t{4096u} +
+                    static_cast<size_t>(max_threads - 1u) * static_cast<size_t>(T) * size_t{64u};
+                dirty_words = std::max<size_t>(dirty_words, c3b_need_words);
+            }
+            out.dirty_blk_list = lay.alloc_array<uint32_t>(dirty_words);
             out.blk_erased_flag = lay.alloc_array<uint8_t>(static_cast<size_t>(num_blocks));
             if (M >= 32u) {
                 out.nw6_nodes_ws = lay.alloc_array<uint32_t>(1024u);
@@ -5331,7 +5339,15 @@ struct Regime2BTowerLCH32::Impl {
             (void)lay.alloc_array<uint32_t>(t_sz + 1u);
             (void)lay.alloc_array<uint32_t>(std::max(t_sz * 5u + 128u, min_ctx_words));
             (void)lay.alloc_array<uint32_t>(std::max(t_sz * 2u, (M == 1u) ? size_t{256u} : size_t{0u}));
-            (void)lay.alloc_array<uint32_t>(static_cast<size_t>(num_blocks));
+            size_t dirty_words = static_cast<size_t>(num_blocks);
+            if (!has_spillover && max_threads > 1u && T <= 64u &&
+                bulk_k >= 2u * T && (bulk_k % T) == 0u) {
+                const size_t c3b_need_words =
+                    size_t{4096u} +
+                    static_cast<size_t>(max_threads - 1u) * static_cast<size_t>(T) * size_t{64u};
+                dirty_words = std::max<size_t>(dirty_words, c3b_need_words);
+            }
+            (void)lay.alloc_array<uint32_t>(dirty_words);
             (void)lay.alloc_array<uint8_t>(static_cast<size_t>(num_blocks));
             if (M >= 32u) {
                 (void)lay.alloc_array<uint32_t>(1024u);
@@ -12293,7 +12309,15 @@ struct Regime2BTowerLCH32::Impl {
         const bool c3b_s64_native =
             (shard_bytes == size_t{64u} && M == T && t_dim >= 2u && t_dim <= 6u &&
              pure_gf8_st0_lo256 && pure_gf16_st0_lo65536 && kt->encode_s64_range != nullptr);
-        const size_t c3b_row_factor = c3b_s64_native ? size_t{64u} : size_t{256u};
+        const size_t c3b_row_factor = c3b_s64_native ? size_t{192u} : size_t{256u};
+        size_t c3b_dirty_words = static_cast<size_t>(num_blocks);
+        if (!has_spillover && max_threads > 1u && T <= 64u &&
+            bulk_k >= 2u * T && (bulk_k % T) == 0u) {
+            const size_t c3b_need_words =
+                size_t{4096u} +
+                static_cast<size_t>(max_threads - 1u) * static_cast<size_t>(T) * size_t{64u};
+            c3b_dirty_words = std::max<size_t>(c3b_dirty_words, c3b_need_words);
+        }
         const bool c3b_base_ok =
             profile == PhiLCH32Profile::HighRate && !from_decode &&
             has_data_ptrs && !has_spillover &&
@@ -12303,7 +12327,7 @@ struct Regime2BTowerLCH32::Impl {
             ws.slabs_base != nullptr && ws.dirty_blk_list != nullptr &&
             ws.slab_bytes >= static_cast<size_t>(T) * size_t{128u} &&
             checked_mul_sz(static_cast<size_t>(T), c3b_row_factor, c3b_pair_bytes) &&
-            checked_mul_sz(static_cast<size_t>(num_blocks), sizeof(uint32_t), c3b_dirty_bytes) &&
+            checked_mul_sz(c3b_dirty_words, sizeof(uint32_t), c3b_dirty_bytes) &&
             c3b_dirty_bytes > size_t{16384u} &&
             (c3b_dirty_bytes - size_t{16384u}) >= c3b_pair_bytes;
         const size_t c3b_extra_workers =
@@ -14274,6 +14298,98 @@ struct Regime2BTowerLCH32::Impl {
         return acc_init;
     }
 
+    static CHEETAH_NOINLINE void apply_deferred_shear_diff_ptrs(const Impl* impl,
+                                                                uint8_t* const* out_dsts,
+                                                                uint32_t st_begin,
+                                                                uint32_t l,
+                                                                uint32_t prev_hi_shift,
+                                                                uint32_t next_hi_shift,
+                                                                size_t clen) noexcept {
+        if (prev_hi_shift == next_hi_shift) return;
+        const uint32_t q = uint32_t{1} << l;
+        for (uint32_t st = st_begin; st < l; ++st) {
+            const uint32_t wp = (prev_hi_shift == 0u) ? 0u : impl->twiddle_raw(st, prev_hi_shift);
+            const uint32_t wn = (next_hi_shift == 0u) ? 0u : impl->twiddle_raw(st, next_hi_shift);
+            const uint32_t hj = wp ^ wn;
+            if (hj == 0u) continue;
+            const uint32_t half = uint32_t{1} << st;
+            const uint32_t step = half << 1u;
+            if (hj == 1u) {
+                for (uint32_t g = 0u; g < q; g += step) {
+                    for (uint32_t j = 0u; j < half; ++j) {
+                        impl->kt->xor_mem(out_dsts[g + j], out_dsts[g + half + j], clen);
+                    }
+                }
+            } else if ((hj >> 16u) == 0u) {
+                const TowerTwiddle tw16 = impl->make_tw16_fast(static_cast<uint16_t>(hj));
+                for (uint32_t g = 0u; g < q; g += step) {
+                    for (uint32_t j = 0u; j < half; ++j) {
+                        impl->kt->tower16_r2_fwd_lo_only(out_dsts[g + j], out_dsts[g + half + j],
+                                                         tw16, clen);
+                    }
+                }
+            } else {
+                const Tower32Twiddle tw32 = make_tower32_twiddle(hj, impl->alpha, impl->beta);
+                for (uint32_t g = 0u; g < q; g += step) {
+                    for (uint32_t j = 0u; j < half; ++j) {
+                        impl->kt->tower32_r2_fwd_lo_only(out_dsts[g + j], out_dsts[g + half + j],
+                                                         tw32, clen);
+                    }
+                }
+            }
+        }
+    }
+
+    static CHEETAH_NOINLINE void apply_deferred_shear_diff_slabs16(const Impl* impl,
+                                                                   uint8_t* const* tile_slabs,
+                                                                   uint32_t st_begin,
+                                                                   uint32_t prev_hi_shift,
+                                                                   uint32_t next_hi_shift) noexcept {
+        if (prev_hi_shift == next_hi_shift) return;
+        constexpr uint32_t l = 4u;
+        constexpr uint32_t q = 16u;
+        constexpr size_t slen = 256u;
+        for (uint32_t st = st_begin; st < l; ++st) {
+            const uint32_t wp = (prev_hi_shift == 0u) ? 0u : impl->twiddle_raw(st, prev_hi_shift);
+            const uint32_t wn = (next_hi_shift == 0u) ? 0u : impl->twiddle_raw(st, next_hi_shift);
+            const uint32_t hj = wp ^ wn;
+            if (hj == 0u) continue;
+            const uint32_t half = uint32_t{1} << st;
+            const uint32_t step = half << 1u;
+            const size_t half_bytes = static_cast<size_t>(half) * slen;
+            if (hj == 1u) {
+                for (uint32_t t = 0u; t < 16u; ++t) {
+                    uint8_t* slab = tile_slabs[t];
+                    for (uint32_t g = 0u; g < q; g += step) {
+                        impl->kt->xor_mem(slab + static_cast<size_t>(g) * slen,
+                                          slab + static_cast<size_t>(g + half) * slen,
+                                          half_bytes);
+                    }
+                }
+            } else if ((hj >> 16u) == 0u) {
+                const TowerTwiddle tw16 = impl->make_tw16_fast(static_cast<uint16_t>(hj));
+                for (uint32_t t = 0u; t < 16u; ++t) {
+                    uint8_t* slab = tile_slabs[t];
+                    for (uint32_t g = 0u; g < q; g += step) {
+                        impl->kt->tower16_r2_fwd_lo_only(slab + static_cast<size_t>(g) * slen,
+                                                         slab + static_cast<size_t>(g + half) * slen,
+                                                         tw16, half_bytes);
+                    }
+                }
+            } else {
+                const Tower32Twiddle tw32 = make_tower32_twiddle(hj, impl->alpha, impl->beta);
+                for (uint32_t t = 0u; t < 16u; ++t) {
+                    uint8_t* slab = tile_slabs[t];
+                    for (uint32_t g = 0u; g < q; g += step) {
+                        impl->kt->tower32_r2_fwd_lo_only(slab + static_cast<size_t>(g) * slen,
+                                                         slab + static_cast<size_t>(g + half) * slen,
+                                                         tw32, half_bytes);
+                    }
+                }
+            }
+        }
+    }
+
     static CHEETAH_NOINLINE bool accum_stack_lch_1pass_chunk_t16(const Impl* impl,
                                                                  const PreparedPayload* p,
                                                                  const uint8_t* em,
@@ -14282,7 +14398,7 @@ struct Regime2BTowerLCH32::Impl {
                                                                  size_t clen) noexcept {
         constexpr uint32_t T = 16u;
         constexpr uint32_t t_dim = 4u;
-        constexpr size_t slen = 128u;
+        constexpr size_t kLeafStep = 256u;
         const uint32_t bulk_k = impl->bulk_k;
         const uint32_t num_blocks = static_cast<uint32_t>(p->stack_lch_blk_dirty.size());
         const uint8_t* dirty = p->stack_lch_blk_dirty.data();
@@ -14293,32 +14409,25 @@ struct Regime2BTowerLCH32::Impl {
             (!use_pure_gf8_256 && impl->active_ds_ops() != nullptr && impl->pure_gf8_st1_lo512);
         const uint32_t st_begin = use_gfni_ds ? 1u : 0u;
         const uint32_t grp_bits = use_gfni_ds ? 9u : 8u;
-        const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - t_dim);
         const uint32_t lo_mask = (uint32_t{1} << grp_bits) - 1u;
         const r2b32::R2B32LocatorOps* ds_ops = impl->active_ds_ops();
 
-        alignas(16) uint8_t blk_t[2048];
-        alignas(16) uint8_t leaf_buf[2048];
-        bool acc_init = false;
-        uint32_t blk = 1u;
-        while (blk < num_blocks) {
-            const uint32_t pos0 = (blk - 1u) * T;
-            if (pos0 >= bulk_k) break;
-            const uint32_t cur_hi = (blk * T) >> grp_bits;
-            uint32_t blk_end = blk + 1u;
-            while (blk_end < num_blocks && (blk_end - blk) < blks_per_grp) {
-                const uint32_t pb = (blk_end - 1u) * T;
-                if (pb >= bulk_k) break;
-                if (((blk_end * T) >> grp_bits) != cur_hi) break;
-                ++blk_end;
-            }
-            const uint32_t g_cnt = blk_end - blk;
-            uint8_t blk_last_pres[32];
-            uint32_t blk_clean_mask = 0u;
-            bool grp_active = false;
-            for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
-                const uint32_t b_idx = blk + gi;
+        uint8_t* out_dsts[16];
+        for (uint32_t r = 0u; r < T; ++r) {
+            out_dsts[r] = shards[p->out_slots[r]] + c_off;
+        }
+
+        alignas(64) uint8_t leaf_buf[4096];
+        bool out_init = false;
+        uint32_t prev_hi_shift = 0u;
+
+        // Fastpath for full 4096 B chunks: store each 256 B tile t in contiguous out_dsts[t] ([16][256 B]),
+        // fusing final stage + XOR via apply_gf8_stages_xor_acc (0 xor_mem calls, 0 16-way L1D page conflicts!),
+        // then 16x16 transpose 256 B blocks back to [row r][tile t] in-place at the end of the chunk.
+        if (clen == size_t{4096u}) {
+            for (uint32_t b_idx = 1u; b_idx < num_blocks; ++b_idx) {
                 const uint32_t pos = (b_idx - 1u) * T;
+                if (pos >= bulk_k) break;
                 const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
                 const bool clean = (take == T && dirty[b_idx] == 0u);
                 uint32_t lp = take;
@@ -14328,96 +14437,204 @@ struct Regime2BTowerLCH32::Impl {
                         if (em[pos + i - 1u] == 0u) { lp = i; break; }
                     }
                 }
-                blk_last_pres[gi] = static_cast<uint8_t>(lp);
-                if (clean) blk_clean_mask |= (uint32_t{1u} << gi);
-                if (lp > 0u) grp_active = true;
-            }
-            if (grp_active) {
-                for (size_t sub = 0u; sub < clen; sub += slen) {
-                    const size_t cur_off = c_off + sub;
-                    bool hi_init = false;
-                    for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
-                        const uint32_t lp = blk_last_pres[gi];
-                        if (lp == 0u) continue;
-                        const bool gi_clean = ((blk_clean_mask >> gi) & uint32_t{1u}) != 0u;
-                        const uint32_t b_idx = blk + gi;
-                        const uint32_t pos = (b_idx - 1u) * T;
-                        const uint32_t blk_shift = b_idx * T;
-                        const uint32_t lo = blk_shift & lo_mask;
-                        uint8_t* work = hi_init ? leaf_buf : blk_t;
-                        if (use_pure_gf8_256 && gi_clean) {
-                            for (uint32_t g = 0u; g < T; g += 4u) {
-                                const uint32_t gs = lo + g;
-                                impl->kt->sub_r4_inv_from_ptrs(
-                                    work + static_cast<size_t>(g) * slen, slen,
-                                    reinterpret_cast<const uint8_t* const*>(shards + pos + g),
-                                    cur_off, slen,
-                                    static_cast<uint8_t>(impl->twiddle_raw(1u, gs)),
-                                    static_cast<uint8_t>(impl->twiddle_raw(0u, gs)),
-                                    static_cast<uint8_t>(impl->twiddle_raw(0u, gs + 2u)));
-                            }
-                            if (!hi_init) {
-                                impl->apply_gf8_stages(blk_t, 2u, t_dim, lo, slen);
-                                hi_init = true;
-                            } else {
-                                impl->apply_gf8_stages_xor_acc(blk_t, leaf_buf, 2u, t_dim, lo, slen);
-                            }
-                        } else if (use_gfni_ds && gi_clean) {
-                            const r2b32::LinTw32 tw0 =
-                                impl->make_lin_tw32_fast(impl->twiddle_raw(0u, blk_shift));
-                            ds_ops->tower32_st0_inv_from_ptrs(
-                                work, T, slen,
-                                reinterpret_cast<const uint8_t* const*>(shards + pos),
-                                cur_off, tw0, impl->tw32_diff_lin[0]);
-                            if (!hi_init) {
-                                impl->apply_gf8_stages(blk_t, 1u, t_dim, lo, slen);
-                                hi_init = true;
-                            } else {
-                                impl->apply_gf8_stages_xor_acc(blk_t, leaf_buf, 1u, t_dim, lo, slen);
-                            }
-                        } else {
-                            for (uint32_t i = 0u; i < lp; ++i) {
-                                uint8_t* dst = work + static_cast<size_t>(i) * slen;
-                                if (em[pos + i] != 0u) std::memset(dst, 0, slen);
-                                else impl->kt->copy_mem(dst, shards[pos + i] + cur_off, slen);
-                            }
-                            if (lp < T) {
-                                std::memset(work + static_cast<size_t>(lp) * slen, 0,
-                                            static_cast<size_t>(T - lp) * slen);
-                            }
-                            if (st_begin == 0u) {
-                                if (!hi_init) {
-                                    impl->apply_gf8_stages(blk_t, 0u, t_dim, lo, slen);
-                                    hi_init = true;
-                                } else {
-                                    impl->apply_gf8_stages_xor_acc(blk_t, leaf_buf, 0u, t_dim, lo, slen);
-                                }
-                            } else {
-                                impl->apply_inv_stage_exact(work, 0u, T, blk_shift, slen);
-                                if (!hi_init) {
-                                    impl->apply_gf8_stages(blk_t, 1u, t_dim, lo, slen);
-                                    hi_init = true;
-                                } else {
-                                    impl->apply_gf8_stages_xor_acc(blk_t, leaf_buf, 1u, t_dim, lo, slen);
-                                }
-                            }
-                        }
+                if (lp == 0u) continue;
+
+                const uint32_t blk_shift = b_idx * T;
+                const uint32_t lo = blk_shift & lo_mask;
+                const uint32_t cur_hi_shift = blk_shift & ~lo_mask;
+                if (out_init && cur_hi_shift != prev_hi_shift) {
+                    apply_deferred_shear_diff_slabs16(impl, out_dsts, st_begin,
+                                                      prev_hi_shift, cur_hi_shift);
+                    prev_hi_shift = cur_hi_shift;
+                } else if (!out_init) {
+                    prev_hi_shift = cur_hi_shift;
+                }
+
+                if (use_pure_gf8_256 && clean) {
+                    const uint8_t w02_0 = static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 0u));
+                    const uint8_t w01_0 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 0u));
+                    const uint8_t w23_0 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 2u));
+                    const uint8_t w02_4 = static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 4u));
+                    const uint8_t w01_4 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 4u));
+                    const uint8_t w23_4 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 6u));
+                    const uint8_t w02_8 = static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 8u));
+                    const uint8_t w01_8 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 8u));
+                    const uint8_t w23_8 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 10u));
+                    const uint8_t w02_c = static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 12u));
+                    const uint8_t w01_c = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 12u));
+                    const uint8_t w23_c = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 14u));
+                    const auto* sbase = reinterpret_cast<const uint8_t* const*>(shards + pos);
+                    for (uint32_t t = 0u; t < 16u; ++t) {
+                        const size_t cur_off = c_off + static_cast<size_t>(t) * kLeafStep;
+                        uint8_t* work = out_init ? leaf_buf : out_dsts[t];
+                        impl->kt->sub_r4_inv_from_ptrs(work + 0u * kLeafStep, kLeafStep, sbase + 0u, cur_off, kLeafStep, w02_0, w01_0, w23_0);
+                        impl->kt->sub_r4_inv_from_ptrs(work + 4u * kLeafStep, kLeafStep, sbase + 4u, cur_off, kLeafStep, w02_4, w01_4, w23_4);
+                        impl->kt->sub_r4_inv_from_ptrs(work + 8u * kLeafStep, kLeafStep, sbase + 8u, cur_off, kLeafStep, w02_8, w01_8, w23_8);
+                        impl->kt->sub_r4_inv_from_ptrs(work + 12u * kLeafStep, kLeafStep, sbase + 12u, cur_off, kLeafStep, w02_c, w01_c, w23_c);
+                        if (!out_init) impl->apply_gf8_stages(out_dsts[t], 2u, t_dim, lo, kLeafStep);
+                        else impl->apply_gf8_stages_xor_acc(out_dsts[t], leaf_buf, 2u, t_dim, lo, kLeafStep);
                     }
-                    if (hi_init) {
-                        impl->apply_deferred_shear(blk_t, st_begin, t_dim, cur_hi << grp_bits, slen);
-                        for (uint32_t r = 0u; r < T; ++r) {
-                            uint8_t* dst_r = shards[p->out_slots[r]] + cur_off;
-                            const uint8_t* src_r = blk_t + static_cast<size_t>(r) * slen;
-                            if (!acc_init) impl->kt->copy_mem(dst_r, src_r, slen);
-                            else impl->kt->xor_mem(dst_r, src_r, slen);
+                } else if (use_gfni_ds && clean) {
+                    const r2b32::LinTw32 tw0 =
+                        impl->make_lin_tw32_fast(impl->twiddle_raw(0u, blk_shift));
+                    const auto* sbase = reinterpret_cast<const uint8_t* const*>(shards + pos);
+                    for (uint32_t t = 0u; t < 16u; ++t) {
+                        const size_t cur_off = c_off + static_cast<size_t>(t) * kLeafStep;
+                        uint8_t* work = out_init ? leaf_buf : out_dsts[t];
+                        ds_ops->tower32_st0_inv_from_ptrs(work, T, kLeafStep, sbase, cur_off,
+                                                          tw0, impl->tw32_diff_lin[0]);
+                        if (!out_init) impl->apply_gf8_stages(out_dsts[t], 1u, t_dim, lo, kLeafStep);
+                        else impl->apply_gf8_stages_xor_acc(out_dsts[t], leaf_buf, 1u, t_dim, lo, kLeafStep);
+                    }
+                } else {
+                    for (uint32_t t = 0u; t < 16u; ++t) {
+                        const size_t cur_off = c_off + static_cast<size_t>(t) * kLeafStep;
+                        uint8_t* work = out_init ? leaf_buf : out_dsts[t];
+                        for (uint32_t i = 0u; i < lp; ++i) {
+                            uint8_t* dst = work + static_cast<size_t>(i) * kLeafStep;
+                            if (em[pos + i] != 0u) std::memset(dst, 0, kLeafStep);
+                            else impl->kt->copy_mem(dst, shards[pos + i] + cur_off, kLeafStep);
+                        }
+                        if (lp < T) {
+                            std::memset(work + static_cast<size_t>(lp) * kLeafStep, 0,
+                                        static_cast<size_t>(T - lp) * kLeafStep);
+                        }
+                        if (st_begin == 0u) {
+                            if (!out_init) impl->apply_gf8_stages(out_dsts[t], 0u, t_dim, lo, kLeafStep);
+                            else impl->apply_gf8_stages_xor_acc(out_dsts[t], leaf_buf, 0u, t_dim, lo, kLeafStep);
+                        } else {
+                            impl->apply_inv_stage_exact(work, 0u, T, blk_shift, kLeafStep);
+                            if (!out_init) impl->apply_gf8_stages(out_dsts[t], 1u, t_dim, lo, kLeafStep);
+                            else impl->apply_gf8_stages_xor_acc(out_dsts[t], leaf_buf, 1u, t_dim, lo, kLeafStep);
                         }
                     }
                 }
-                acc_init = true;
+                out_init = true;
             }
-            blk = blk_end;
+
+            if (out_init) {
+                if (prev_hi_shift != 0u) {
+                    apply_deferred_shear_diff_slabs16(impl, out_dsts, st_begin, prev_hi_shift, 0u);
+                }
+                for (uint32_t t = 0u; t < 16u; ++t) {
+                    for (uint32_t r = t + 1u; r < 16u; ++r) {
+                        uint8_t* p_tr = out_dsts[t] + static_cast<size_t>(r) * kLeafStep;
+                        uint8_t* p_rt = out_dsts[r] + static_cast<size_t>(t) * kLeafStep;
+                        std::memcpy(leaf_buf, p_tr, kLeafStep);
+                        std::memcpy(p_tr, p_rt, kLeafStep);
+                        std::memcpy(p_rt, leaf_buf, kLeafStep);
+                    }
+                }
+            }
+            return out_init;
         }
-        return acc_init;
+
+        for (uint32_t b_idx = 1u; b_idx < num_blocks; ++b_idx) {
+            const uint32_t pos = (b_idx - 1u) * T;
+            if (pos >= bulk_k) break;
+            const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+            const bool clean = (take == T && dirty[b_idx] == 0u);
+            uint32_t lp = take;
+            if (!clean) {
+                lp = 0u;
+                for (uint32_t i = take; i > 0u; --i) {
+                    if (em[pos + i - 1u] == 0u) { lp = i; break; }
+                }
+            }
+            if (lp == 0u) continue;
+
+            const uint32_t blk_shift = b_idx * T;
+            const uint32_t lo = blk_shift & lo_mask;
+            const uint32_t cur_hi_shift = blk_shift & ~lo_mask;
+            if (out_init && cur_hi_shift != prev_hi_shift) {
+                apply_deferred_shear_diff_ptrs(impl, out_dsts, st_begin, t_dim,
+                                               prev_hi_shift, cur_hi_shift, clen);
+                prev_hi_shift = cur_hi_shift;
+            } else if (!out_init) {
+                prev_hi_shift = cur_hi_shift;
+            }
+
+            if (use_pure_gf8_256 && clean) {
+                const uint8_t w02_0 = static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 0u));
+                const uint8_t w01_0 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 0u));
+                const uint8_t w23_0 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 2u));
+                const uint8_t w02_4 = static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 4u));
+                const uint8_t w01_4 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 4u));
+                const uint8_t w23_4 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 6u));
+                const uint8_t w02_8 = static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 8u));
+                const uint8_t w01_8 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 8u));
+                const uint8_t w23_8 = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 10u));
+                const uint8_t w02_c = static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 12u));
+                const uint8_t w01_c = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 12u));
+                const uint8_t w23_c = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 14u));
+                const auto* sbase = reinterpret_cast<const uint8_t* const*>(shards + pos);
+                for (size_t bsub = 0u; bsub < clen; bsub += kLeafStep) {
+                    const size_t slen = std::min<size_t>(kLeafStep, clen - bsub);
+                    const size_t cur_off = c_off + bsub;
+                    impl->kt->sub_r4_inv_from_ptrs(leaf_buf + 0u * slen, slen, sbase + 0u, cur_off, slen, w02_0, w01_0, w23_0);
+                    impl->kt->sub_r4_inv_from_ptrs(leaf_buf + 4u * slen, slen, sbase + 4u, cur_off, slen, w02_4, w01_4, w23_4);
+                    impl->kt->sub_r4_inv_from_ptrs(leaf_buf + 8u * slen, slen, sbase + 8u, cur_off, slen, w02_8, w01_8, w23_8);
+                    impl->kt->sub_r4_inv_from_ptrs(leaf_buf + 12u * slen, slen, sbase + 12u, cur_off, slen, w02_c, w01_c, w23_c);
+                    impl->apply_gf8_stages(leaf_buf, 2u, t_dim, lo, slen);
+                    for (uint32_t r = 0u; r < T; ++r) {
+                        uint8_t* dst_r = out_dsts[r] + bsub;
+                        const uint8_t* src_r = leaf_buf + static_cast<size_t>(r) * slen;
+                        if (!out_init) impl->kt->copy_mem(dst_r, src_r, slen);
+                        else impl->kt->xor_mem(dst_r, src_r, slen);
+                    }
+                }
+            } else if (use_gfni_ds && clean) {
+                const r2b32::LinTw32 tw0 =
+                    impl->make_lin_tw32_fast(impl->twiddle_raw(0u, blk_shift));
+                const auto* sbase = reinterpret_cast<const uint8_t* const*>(shards + pos);
+                for (size_t bsub = 0u; bsub < clen; bsub += kLeafStep) {
+                    const size_t slen = std::min<size_t>(kLeafStep, clen - bsub);
+                    const size_t cur_off = c_off + bsub;
+                    ds_ops->tower32_st0_inv_from_ptrs(leaf_buf, T, slen, sbase, cur_off,
+                                                      tw0, impl->tw32_diff_lin[0]);
+                    impl->apply_gf8_stages(leaf_buf, 1u, t_dim, lo, slen);
+                    for (uint32_t r = 0u; r < T; ++r) {
+                        uint8_t* dst_r = out_dsts[r] + bsub;
+                        const uint8_t* src_r = leaf_buf + static_cast<size_t>(r) * slen;
+                        if (!out_init) impl->kt->copy_mem(dst_r, src_r, slen);
+                        else impl->kt->xor_mem(dst_r, src_r, slen);
+                    }
+                }
+            } else {
+                for (size_t bsub = 0u; bsub < clen; bsub += kLeafStep) {
+                    const size_t slen = std::min<size_t>(kLeafStep, clen - bsub);
+                    const size_t cur_off = c_off + bsub;
+                    for (uint32_t i = 0u; i < lp; ++i) {
+                        uint8_t* dst = leaf_buf + static_cast<size_t>(i) * slen;
+                        if (em[pos + i] != 0u) std::memset(dst, 0, slen);
+                        else impl->kt->copy_mem(dst, shards[pos + i] + cur_off, slen);
+                    }
+                    if (lp < T) {
+                        std::memset(leaf_buf + static_cast<size_t>(lp) * slen, 0,
+                                    static_cast<size_t>(T - lp) * slen);
+                    }
+                    if (st_begin == 0u) {
+                        impl->apply_gf8_stages(leaf_buf, 0u, t_dim, lo, slen);
+                    } else {
+                        impl->apply_inv_stage_exact(leaf_buf, 0u, T, blk_shift, slen);
+                        impl->apply_gf8_stages(leaf_buf, 1u, t_dim, lo, slen);
+                    }
+                    for (uint32_t r = 0u; r < T; ++r) {
+                        uint8_t* dst_r = out_dsts[r] + bsub;
+                        const uint8_t* src_r = leaf_buf + static_cast<size_t>(r) * slen;
+                        if (!out_init) impl->kt->copy_mem(dst_r, src_r, slen);
+                        else impl->kt->xor_mem(dst_r, src_r, slen);
+                    }
+                }
+            }
+            out_init = true;
+        }
+
+        if (out_init && prev_hi_shift != 0u) {
+            apply_deferred_shear_diff_ptrs(impl, out_dsts, st_begin, t_dim,
+                                           prev_hi_shift, 0u, clen);
+        }
+        return out_init;
     }
 
     static inline bool accum_stack_lch_1pass_chunk(const Impl* impl,

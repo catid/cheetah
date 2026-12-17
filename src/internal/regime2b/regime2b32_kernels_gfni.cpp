@@ -2915,7 +2915,7 @@ void gfni_sub_r8_rows(uint8_t* base,
 // (ZERO EVEX, ZERO per-call twiddle decode, ZERO YMM spills!)
 // ============================================================================
 
-static constexpr uint32_t kAvx2GfniPrecompJB = 4u;
+static constexpr uint32_t kAvx2GfniPrecompJB = 12u;
 
 static CHEETAH_FORCE_INLINE __m256i bc_u8_256_imm(uint8_t v) noexcept {
     return gf256_mulmat_256(v);
@@ -3591,9 +3591,9 @@ CHEETAH_NOINLINE void gfni_encode_s64_range_impl(
     const uint32_t t_dim = tbl->t_dim;
     const uint32_t T = tbl->T;
     const size_t slab64 = static_cast<size_t>(T) * size_t{64u};
-    uint8_t* const leaf64 = scratch_8k;
-    uint8_t* const hi64 = scratch_8k + slab64;
-    alignas(32) uint8_t acc_coset16[64u * 64u];
+    alignas(64) uint8_t leaf64[64u * 64u];
+    uint8_t* const hi64 = scratch_8k;
+    uint8_t* const acc_coset16 = scratch_8k + slab64;
 
     auto load_ptr = [&](size_t idx) noexcept -> const uint8_t* {
         if constexpr (UseVp) {
