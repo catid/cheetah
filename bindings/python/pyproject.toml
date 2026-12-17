@@ -1,0 +1,83 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "cmake>=3.20"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cheetah-rs"
+version = "2.2.0"
+description = "High-throughput MDS Reed-Solomon erasure coding, shard-level error correction, and O(R*S) incremental parity updates (AVX-512+GFNI, AVX2+GFNI, AVX-512, AVX2, SSSE3, NEON, Scalar)"
+readme = "README.md"
+license = { file = "License.md" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Christopher A. Taylor" },
+]
+keywords = [
+    "reed-solomon",
+    "erasure-coding",
+    "fec",
+    "forward-error-correction",
+    "galois-field",
+    "simd",
+    "gfni",
+    "avx512",
+    "avx2",
+    "neon",
+    "storage",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Archiving :: Compression",
+    "Topic :: System :: Networking",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/catid/cheetah"
+Repository = "https://github.com/catid/cheetah"
+Issues = "https://github.com/catid/cheetah/issues"
+
+[project.optional-dependencies]
+test = ["pytest>=7", "numpy>=1.24"]
+
+[tool.setuptools]
+package-dir = { "" = "." }
+packages = ["cheetah_rs"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+cheetah_rs = ["py.typed", "*.pyi"]
+
+[tool.setuptools.exclude-package-data]
+cheetah_rs = ["*.c"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.cibuildwheel]
+build = "cp39-* cp310-* cp311-* cp312-* cp313-*"
+skip = "*-musllinux_* *-win32 pp*"
+test-requires = ["pytest"]
+test-command = "pytest {project}/tests"
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+environment = { CHEETAH_PYTHON_STATIC_STDCPP = "1" }
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

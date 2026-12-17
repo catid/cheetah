@@ -1,0 +1,9 @@
+include License.md
+include README.md
+include pyproject.toml
+include setup.py
+recursive-include cheetah_rs *.py *.pyi *.c py.typed
+recursive-include tests *.py
+recursive-include examples *.py
+recursive-include _csrc *
+global-exclude *.o *.a *.so *.dylib *.dll *.pyc __pycache__
