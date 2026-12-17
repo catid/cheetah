@@ -736,7 +736,7 @@ impl Plan {
     }
 
     #[allow(clippy::manual_is_multiple_of)]
-    fn validate_shard_len(&self, shard_bytes: usize) -> Result<(), Error> {
+    pub(crate) fn validate_shard_len(&self, shard_bytes: usize) -> Result<(), Error> {
         if shard_bytes == 0 || shard_bytes % self.granularity != 0 {
             return Err(Error::InvalidSize);
         }
@@ -2006,5 +2006,16 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 11, "expected all 11 golden wire vectors");
+    }
+
+    #[test]
+    fn test_shred_coder_reconstruct_zero_missing_enforces_granularity() {
+        let coder = crate::compat::ShredCoder::new(260, 4).expect("GF16 ShredCoder");
+        assert_eq!(coder.plan().granularity(), 2);
+        let mut odd_shards: Vec<Option<Vec<u8>>> = (0..264).map(|_| Some(vec![0u8; 3])).collect();
+        assert_eq!(
+            coder.reconstruct(&mut odd_shards),
+            Err(Error::InvalidSize)
+        );
     }
 }

@@ -944,16 +944,16 @@ struct Regime1GF256LCH::Impl {
     // 200+50 @ 64K), OR when total stripe reaches active CCD L3 capacity.
     inline bool effective_nt_for(size_t shard_bytes, PinnedThreadPool* pool) const noexcept {
         if (use_nt_stores) return true;
-        if (shard_bytes < 256u || N == 0u) return false;
-        if (!has_spillover && shard_bytes >= size_t{65536u}) {
+        if (shard_bytes < size_t{65536u} || N == 0u) return false;
+        const bool is_mt = (pool != nullptr && pool->num_threads() > 1u &&
+                            strategy != ParallelStrategy::SingleThread);
+        if (!is_mt && !has_spillover) {
             const uint64_t min_for_4m =
                 (uint64_t{4u} * 1024u * 1024u - 1u) / static_cast<uint64_t>(N) + 1u;
             if (static_cast<uint64_t>(shard_bytes) >= min_for_4m) {
                 return true;
             }
         }
-        const bool is_mt = (pool != nullptr && pool->num_threads() > 1u &&
-                            strategy != ParallelStrategy::SingleThread);
         const uint32_t eff_ccds = is_mt ? std::max<uint32_t>(1u, pool->num_active_ccds()) : 1u;
         const uint64_t per_ccd = static_cast<uint64_t>(hw_l3_bytes_per_ccd);
         const uint64_t ccd_cnt = static_cast<uint64_t>(eff_ccds);
@@ -961,8 +961,9 @@ struct Regime1GF256LCH::Impl {
             return false;
         }
         const uint64_t l3_total = ccd_cnt * per_ccd;
-        const uint64_t min_shard = (l3_total - 1u) / static_cast<uint64_t>(N) + 1u;
-        return static_cast<uint64_t>(shard_bytes) >= min_shard;
+        const uint64_t half_l3 = l3_total >> 1u;
+        if (half_l3 == 0ULL) return false;
+        return static_cast<uint64_t>(shard_bytes) > (half_l3 / static_cast<uint64_t>(N));
     }
 
     inline void store_shard_slice(uint8_t* dst_shard,

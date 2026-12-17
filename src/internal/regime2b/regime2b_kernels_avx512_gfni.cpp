@@ -5750,42 +5750,44 @@ static CHEETAH_NOINLINE void tower_r8_inv_from_ptrs_512_t(uint8_t* __restrict ds
                                                           uint8_t present_mask,
                                                           const TowerTwiddle* __restrict tw7,
                                                           size_t bytes) noexcept {
-    alignas(64) static constexpr uint8_t kZero128[128]{};
-    struct SrcLane128 {
-        const uint8_t* base;
-        size_t mask;
-    };
-    SrcLane128 lanes[8];
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        const bool pres = AllPresent || ((present_mask & static_cast<uint8_t>(1u << k)) != 0u);
-        lanes[k] = pres ? SrcLane128{src8[k], ~size_t{0}} : SrcLane128{kZero128, size_t{0}};
-    }
-
     size_t pos = 0u;
-    for (; pos + 128u <= bytes; pos += 128u) {
-        const SrcLane128* lp = lanes;
-        const TowerTwiddle* tw = tw7;
-        CHEETAH_ASM_KEEP("+r"(lp), "+r"(tw));
-        PlanarVec64 a0 = load_planar_128B(lp[0].base + (pos & lp[0].mask));
-        PlanarVec64 a1 = load_planar_128B(lp[1].base + (pos & lp[1].mask));
-        PlanarVec64 a2 = load_planar_128B(lp[2].base + (pos & lp[2].mask));
-        PlanarVec64 a3 = load_planar_128B(lp[3].base + (pos & lp[3].mask));
-        PlanarVec64 a4 = load_planar_128B(lp[4].base + (pos & lp[4].mask));
-        PlanarVec64 a5 = load_planar_128B(lp[5].base + (pos & lp[5].mask));
-        PlanarVec64 a6 = load_planar_128B(lp[6].base + (pos & lp[6].mask));
-        PlanarVec64 a7 = load_planar_128B(lp[7].base + (pos & lp[7].mask));
-        tower_r8_inv_core_512<false, false>(a0, a1, a2, a3, a4, a5, a6, a7, tw);
-        uint8_t* dp = dst_base + pos;
-        store_planar_128B(dp, a0); dp += dst_stride;
-        store_planar_128B(dp, a1); dp += dst_stride;
-        store_planar_128B(dp, a2); dp += dst_stride;
-        store_planar_128B(dp, a3); dp += dst_stride;
-        store_planar_128B(dp, a4); dp += dst_stride;
-        store_planar_128B(dp, a5); dp += dst_stride;
-        store_planar_128B(dp, a6); dp += dst_stride;
-        store_planar_128B(dp, a7);
+    if constexpr (AllPresent) {
+        const uint8_t* s0 = src8[0]; const uint8_t* s1 = src8[1];
+        const uint8_t* s2 = src8[2]; const uint8_t* s3 = src8[3];
+        const uint8_t* s4 = src8[4]; const uint8_t* s5 = src8[5];
+        const uint8_t* s6 = src8[6]; const uint8_t* s7 = src8[7];
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (; pos + 128u <= bytes; pos += 128u) {
+            PlanarVec64 a0 = load_planar_128B(s0 + pos);
+            PlanarVec64 a1 = load_planar_128B(s1 + pos);
+            PlanarVec64 a2 = load_planar_128B(s2 + pos);
+            PlanarVec64 a3 = load_planar_128B(s3 + pos);
+            PlanarVec64 a4 = load_planar_128B(s4 + pos);
+            PlanarVec64 a5 = load_planar_128B(s5 + pos);
+            PlanarVec64 a6 = load_planar_128B(s6 + pos);
+            PlanarVec64 a7 = load_planar_128B(s7 + pos);
+            tower_r8_inv_core_512<false, false>(a0, a1, a2, a3, a4, a5, a6, a7, tw7);
+            uint8_t* dp = dst_base + pos;
+            store_planar_128B(dp, a0); dp += dst_stride;
+            store_planar_128B(dp, a1); dp += dst_stride;
+            store_planar_128B(dp, a2); dp += dst_stride;
+            store_planar_128B(dp, a3); dp += dst_stride;
+            store_planar_128B(dp, a4); dp += dst_stride;
+            store_planar_128B(dp, a5); dp += dst_stride;
+            store_planar_128B(dp, a6); dp += dst_stride;
+            store_planar_128B(dp, a7);
+        }
     }
-    if (pos + 64u <= bytes) {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (; pos + 64u <= bytes; pos += 64u) {
         const uint8_t* s0 = src8[0]; const uint8_t* s1 = src8[1];
         const uint8_t* s2 = src8[2]; const uint8_t* s3 = src8[3];
         const uint8_t* s4 = src8[4]; const uint8_t* s5 = src8[5];
@@ -5859,26 +5861,38 @@ static CHEETAH_NOINLINE void tower_r8_fwd_to_ptrs_512_t(const uint8_t* __restric
     };
 
     size_t pos = 0u;
-    for (; pos + 128u <= bytes; pos += 128u) {
-        PlanarVec64 a0 = load_planar_128B(s0 + pos);
-        PlanarVec64 a1 = load_planar_128B(s1 + pos);
-        PlanarVec64 a2 = load_planar_128B(s2 + pos);
-        PlanarVec64 a3 = load_planar_128B(s3 + pos);
-        PlanarVec64 a4 = load_planar_128B(s4 + pos);
-        PlanarVec64 a5 = load_planar_128B(s5 + pos);
-        PlanarVec64 a6 = load_planar_128B(s6 + pos);
-        PlanarVec64 a7 = load_planar_128B(s7 + pos);
-        tower_r8_fwd_core_512<false, false>(a0, a1, a2, a3, a4, a5, a6, a7, tw7);
-        if (AllWrite || (write_mask & 0x01u)) st128(d0 + pos, a0);
-        if (AllWrite || (write_mask & 0x02u)) st128(d1 + pos, a1);
-        if (AllWrite || (write_mask & 0x04u)) st128(d2 + pos, a2);
-        if (AllWrite || (write_mask & 0x08u)) st128(d3 + pos, a3);
-        if (AllWrite || (write_mask & 0x10u)) st128(d4 + pos, a4);
-        if (AllWrite || (write_mask & 0x20u)) st128(d5 + pos, a5);
-        if (AllWrite || (write_mask & 0x40u)) st128(d6 + pos, a6);
-        if (AllWrite || (write_mask & 0x80u)) st128(d7 + pos, a7);
+    if constexpr (AllWrite) {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (; pos + 128u <= bytes; pos += 128u) {
+            PlanarVec64 a0 = load_planar_128B(s0 + pos);
+            PlanarVec64 a1 = load_planar_128B(s1 + pos);
+            PlanarVec64 a2 = load_planar_128B(s2 + pos);
+            PlanarVec64 a3 = load_planar_128B(s3 + pos);
+            PlanarVec64 a4 = load_planar_128B(s4 + pos);
+            PlanarVec64 a5 = load_planar_128B(s5 + pos);
+            PlanarVec64 a6 = load_planar_128B(s6 + pos);
+            PlanarVec64 a7 = load_planar_128B(s7 + pos);
+            tower_r8_fwd_core_512<false, false>(a0, a1, a2, a3, a4, a5, a6, a7, tw7);
+            st128(d0 + pos, a0);
+            st128(d1 + pos, a1);
+            st128(d2 + pos, a2);
+            st128(d3 + pos, a3);
+            st128(d4 + pos, a4);
+            st128(d5 + pos, a5);
+            st128(d6 + pos, a6);
+            st128(d7 + pos, a7);
+        }
     }
-    if (pos + 64u <= bytes) {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (; pos + 64u <= bytes; pos += 64u) {
         PlanarVec32 a0{loadu256(s0 + pos), loadu256(s0 + pos + 32u)};
         PlanarVec32 a1{loadu256(s1 + pos), loadu256(s1 + pos + 32u)};
         PlanarVec32 a2{loadu256(s2 + pos), loadu256(s2 + pos + 32u)};

@@ -1166,3 +1166,22 @@ def test_v11_shard_ec_unaligned_and_tower_odd():
     rec = c16.decode(erased, p16)
     for idx in (0, 5, 100, 299):
         assert rec[idx] == bytes(d16[idx])
+
+
+
+def test_v11_update_parity_batch_r0_and_u0_validation():
+    c0 = cheetah.Codec(4, 0, 64)
+    c0.update_parity_batch([], [])
+    with pytest.raises(ValueError):
+        c0.update_parity_batch([], [bytearray(64)])
+    with pytest.raises(ValueError):
+        c0.update_parity_batch([cheetah.UpdateSpec.from_delta(0, bytearray(64))], [bytearray(64)])
+    with pytest.raises(TypeError):
+        c0.update_parity_batch([], 12345)  # type: ignore[arg-type]
+
+    c2 = cheetah.Codec(4, 2, 64)
+    p0 = bytearray(64)
+    with pytest.raises(TypeError):
+        c2.update_parity_batch([], [bytearray(64), bytearray(64)], workspace=12345)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        c2.update_parity_batch([], [p0, p0])

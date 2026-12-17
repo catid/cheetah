@@ -180,6 +180,7 @@ impl ShredCoder {
             Some(0) | None => return Err(Error::InvalidSize),
             Some(n) => n,
         };
+        self.plan.validate_shard_len(s)?;
         if missing_total == 0 {
             return Ok(());
         }

@@ -8281,8 +8281,77 @@ void test_v11_cross_track_parity_updates() {
         CheetahParityUpdate dup_upds[2] = {upds[0], upds[0]};
         CHECK(cheetah_plan_update_parity_batch(plan, S, 2u, dup_upds, par_ptrs.data(), nullptr, 0u) ==
               CHEETAH_INVALID_ARGUMENT);
+        // [P2-CARBON-01] (nullptr, non_zero_ws) rejected consistently when req_ws == 0 and on R == 0:
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 0u, nullptr, par_ptrs.data(), nullptr, 64u) ==
+              CHEETAH_INVALID_ARGUMENT);
+        CHECK(cheetah_plan_update_parity(plan, S, 0u, data_ptrs[0], data_ptrs[1], par_ptrs.data(), nullptr, 64u) ==
+              CHEETAH_INVALID_ARGUMENT);
 
         cheetah_plan_destroy(plan);
+    }
+
+    // 4. [P1-CARBON-01] C++20 Codec::update_parity* ContiguousMutPointerRange staged-pointer
+    //    overlap rejection (zero pointer-array corruption when std::span<uint8_t*> aliases recovery_data[0]
+    //    or workspace) + [P2-CARBON-01] R == 0 workspace validation!
+    {
+        cheetah::Codec c8;
+        CHECK(cheetah::Codec::create(8u, 4u, 256u, cheetah::Options{}, c8) == CHEETAH_SUCCESS);
+        cheetah::Workspace uws;
+        std::vector<std::vector<uint8_t>> pbufs(4u, std::vector<uint8_t>(256u, 0x5Au));
+        std::vector<uint8_t> old_b(256u, 0x11u), new_b(256u, 0x22u), del_b(256u, 0x33u);
+
+        // Place typed uint8_t* pointer array INSIDE writable pbufs[0]!
+        auto* typed_in_p0 = reinterpret_cast<uint8_t**>(pbufs[0].data());
+        for (size_t r = 0; r < 4u; ++r) typed_in_p0[r] = pbufs[r].data();
+        uint8_t* const saved_ptrs[4] = {
+            typed_in_p0[0], typed_in_p0[1], typed_in_p0[2], typed_in_p0[3]
+        };
+        std::span<uint8_t*> sp_in_p0(typed_in_p0, 4u);
+
+        CHECK(c8.update_parity(256u, 0u, old_b.data(), new_b.data(), sp_in_p0, uws) ==
+              CHEETAH_INVALID_ARGUMENT);
+        CHECK(c8.update_parity_delta(256u, 0u, del_b.data(), sp_in_p0, uws) ==
+              CHEETAH_INVALID_ARGUMENT);
+        CheetahParityUpdate u1{};
+        u1.struct_size = sizeof(CheetahParityUpdate);
+        u1.original_index = 0u;
+        u1.kind = CHEETAH_UPDATE_DELTA;
+        u1.delta = del_b.data();
+        CHECK(c8.update_parity_batch(256u, 1u, &u1, sp_in_p0, uws) ==
+              CHEETAH_INVALID_ARGUMENT);
+        for (size_t r = 0; r < 4u; ++r) {
+            CHECK(typed_in_p0[r] == saved_ptrs[r]);
+        }
+
+        // Also place typed uint8_t* pointer array INSIDE caller Workspace buffer!
+        uws = cheetah::Workspace(256u);
+        auto* typed_in_ws = reinterpret_cast<uint8_t**>(uws.data());
+        for (size_t r = 0; r < 4u; ++r) typed_in_ws[r] = pbufs[r].data();
+        std::span<uint8_t*> sp_in_ws(typed_in_ws, 4u);
+        CHECK(c8.update_parity_delta(256u, 0u, del_b.data(), sp_in_ws, uws) ==
+              CHEETAH_INVALID_ARGUMENT);
+
+        // req_ws == 0 (8+4, U=1) workspace (nullptr, non-zero) also rejected with INVALID_ARGUMENT:
+        {
+            CheetahPlan* plan84 = nullptr;
+            CHECK(cheetah_plan_create(8u, 4u, 256u, nullptr, &plan84) == CHEETAH_SUCCESS);
+            void* p4[4] = {pbufs[0].data(), pbufs[1].data(), pbufs[2].data(), pbufs[3].data()};
+            CHECK(cheetah_plan_update_parity(plan84, 256u, 0u, old_b.data(), new_b.data(), p4, nullptr, 64u) ==
+                  CHEETAH_INVALID_ARGUMENT);
+            CHECK(cheetah_plan_update_parity_delta(plan84, 256u, 0u, del_b.data(), p4, nullptr, 64u) ==
+                  CHEETAH_INVALID_ARGUMENT);
+            cheetah_plan_destroy(plan84);
+        }
+
+        // R == 0 workspace validation symmetry:
+        CheetahPlan* plan_r0 = nullptr;
+        CHECK(cheetah_plan_create(8u, 0u, 256u, nullptr, &plan_r0) == CHEETAH_SUCCESS);
+        CHECK(cheetah_plan_update_parity_delta(plan_r0, 256u, 0u, del_b.data(), nullptr, nullptr, 64u) ==
+              CHEETAH_INVALID_ARGUMENT);
+        CHECK(cheetah_plan_update_parity_delta(plan_r0, 256u, 0u, del_b.data(), nullptr,
+                                               static_cast<uint8_t*>(uws.data()) + 1u, 64u) ==
+              CHEETAH_BAD_ALIGNMENT);
+        cheetah_plan_destroy(plan_r0);
     }
 
     std::printf("[PASS] v1.1 cross-track Pillar-1 x Pillar-2 incremental parity updates (zero-ws + wide-tier + R=260 + GF32) across %zu ISAs\n",

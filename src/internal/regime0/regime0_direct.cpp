@@ -2,6 +2,7 @@
 
 #include "core/regime0_direct.hpp"
 #include "core/shard_layout.hpp"
+#include "core/topology.hpp"
 #include "regime0_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
@@ -31,6 +32,29 @@ struct R0DirectByteCmpSec {
 inline constexpr R0DirectByteCmpSec kR0DirectByteCmpSec{};
 }  // namespace
 #define CHEETAH_R0_SEC_KERNELS() kR0DirectByteCmpSec
+
+inline bool r0_should_use_nt(uint32_t N,
+                             size_t shard_bytes,
+                             size_t hw_l3_per_ccd,
+                             PinnedThreadPool* pool) noexcept {
+    if (shard_bytes < size_t{65536u} || N == 0u) return false;
+    const bool is_mt = (pool != nullptr && pool->num_threads() > 1u);
+    const uint32_t eff_ccds = is_mt ? std::max<uint32_t>(1u, pool->num_active_ccds()) : 1u;
+    const uint64_t per_ccd = static_cast<uint64_t>(hw_l3_per_ccd);
+    const uint64_t ccd_cnt = static_cast<uint64_t>(eff_ccds);
+    if (per_ccd == 0ULL || ccd_cnt > std::numeric_limits<uint64_t>::max() / per_ccd) {
+        return false;
+    }
+    const uint64_t team_l3_bytes = ccd_cnt * per_ccd;
+    const uint64_t half_l3 = team_l3_bytes >> 1u;
+    if (half_l3 == 0ULL) return false;
+    // Single-threaded execution is bounded by single-core L2/RFO concurrency (~4 MiB stripe budget,
+    // where 1T WC streaming wins both warm & cold at S >= 256 KiB); multi-threaded execution
+    // drives aggregate CCD L3 (~270 GB/s), switching to NT stores only above half of team L3.
+    const uint64_t budget =
+        is_mt ? half_l3 : std::min<uint64_t>(half_l3, uint64_t{4u} * 1024u * 1024u - 1ULL);
+    return static_cast<uint64_t>(shard_bytes) > (budget / static_cast<uint64_t>(N));
+}
 
 using r0_kns::copy_shard_avx2;
 using r0_kns::gf256_build_cauchy_merged_repair_gfni;
@@ -1463,6 +1487,13 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
     cfg_.stage_radices[0] = StageRadix::DirectMatrix;
     cfg_.num_stages = 1;
     cfg_.chunk_bytes = static_cast<uint32_t>(clamp_chunk_bytes(chunk_bytes));
+    {
+        const auto topo = discover_topology();
+        hw_l3_bytes_per_ccd_ =
+            (topo.caches.l3_bytes_per_ccd >= (1ULL << 20))
+                ? topo.caches.l3_bytes_per_ccd
+                : (size_t{32u} * 1024u * 1024u);
+    }
     cfg_.use_planar_layout = false;
     cfg_.basis.field_bits = 8;
 
@@ -1623,7 +1654,7 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
     }
 
     const bool use_nt =
-        (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && cfg_.N >= 12u);
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool);
     if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
         if (has_col_parity_mat_ && !use_nt && shard_bytes <= size_t{4096u}) [[likely]] {
             gf256_encode_1pass_pretransposed(
@@ -1688,7 +1719,7 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
         return CodecStatus::Ok;
     }
     const bool use_nt =
-        (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && cfg_.N >= 12u);
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool);
     if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
         if (has_col_parity_mat_ && !use_nt && shard_bytes <= size_t{4096u}) [[likely]] {
             gf256_encode_1pass_pretransposed(
@@ -1957,7 +1988,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
 
     bool parity_regenerated = false;
     const bool use_nt =
-        (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && cfg_.N >= 12u);
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool);
 
     if (ed > 0) {
         if (sp < ed) {
@@ -3875,7 +3906,7 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
         }
         case DirectDataExecKind::MergedMatrix: {
             const bool use_nt =
-                (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && N >= 12u);
+                r0_should_use_nt(N, shard_bytes, self->hw_l3_bytes_per_ccd_, pool);
             if (K <= 64u && ed <= 32u) {
                 run_matmul_2d_parallel(K, ed, shard_bytes, pool,
                                        [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {

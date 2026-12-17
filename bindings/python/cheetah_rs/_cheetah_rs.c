@@ -2827,13 +2827,39 @@ static PyObject* Plan_update_parity_batch(PlanObject* self, PyObject* args, PyOb
         }
     }
 
-    if (R > 0u) {
-        if (buffer_list_acquire_ex(par_obj, R, 1, 0, NULL, "parity_shards", G, &par_bl, &S,
-                                   use_stack ? st_par_views : NULL,
-                                   use_stack ? st_par_pres : NULL,
-                                   use_stack ? R : 0u) != 0) goto cleanup;
-    } else if (U == 0u) {
+    if (buffer_list_acquire_ex(par_obj, R, 1, 0, NULL, "parity_shards", G, &par_bl, &S,
+                               use_stack ? st_par_views : NULL,
+                               use_stack ? st_par_pres : NULL,
+                               use_stack ? R : 0u) != 0) goto cleanup;
+    if (R == 0u && U == 0u) {
         S = G;
+    }
+
+    const size_t req_ws = cheetah_plan_update_workspace_bytes(self->plan, S, U);
+    if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
+
+    const size_t max_iv = (size_t)R + n_upd_views + (ws.has_view ? 1u : 0u);
+    if (max_iv > 0u) {
+        if (use_stack) {
+            ivs = st_ivs;
+        } else {
+            ivs = (MemInterval*)malloc(max_iv * sizeof(MemInterval));
+            if (ivs == NULL) {
+                PyErr_NoMemory();
+                goto cleanup;
+            }
+        }
+        size_t iv_n = 0u;
+        for (size_t v = 0u; v < n_upd_views; ++v) {
+            if (push_interval(ivs, &iv_n, upd_views[v].buf, S, 0u) != 0) goto cleanup;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (push_interval(ivs, &iv_n, par_bl.views[r].buf, S, 1u) != 0) goto cleanup;
+        }
+        if (ws.has_view && ws.ptr != NULL) {
+            if (push_interval(ivs, &iv_n, ws.ptr, ws.size, 1u) != 0) goto cleanup;
+        }
+        if (check_intervals_no_write_overlap(ivs, iv_n) != 0) goto cleanup;
     }
 
     if (U == 0u) {
@@ -2841,31 +2867,6 @@ static PyObject* Plan_update_parity_batch(PlanObject* self, PyObject* args, PyOb
         ret = Py_None;
         goto cleanup;
     }
-
-    const size_t req_ws = cheetah_plan_update_workspace_bytes(self->plan, S, U);
-    if (workspace_holder_acquire(ws_obj, req_ws, &ws) != 0) goto cleanup;
-
-    const size_t max_iv = (size_t)R + n_upd_views + (ws.has_view ? 1u : 0u);
-    if (use_stack) {
-        ivs = st_ivs;
-    } else {
-        ivs = (MemInterval*)malloc(max_iv * sizeof(MemInterval));
-        if (ivs == NULL) {
-            PyErr_NoMemory();
-            goto cleanup;
-        }
-    }
-    size_t iv_n = 0u;
-    for (size_t v = 0u; v < n_upd_views; ++v) {
-        if (push_interval(ivs, &iv_n, upd_views[v].buf, S, 0u) != 0) goto cleanup;
-    }
-    for (uint32_t r = 0u; r < R; ++r) {
-        if (push_interval(ivs, &iv_n, par_bl.views[r].buf, S, 1u) != 0) goto cleanup;
-    }
-    if (ws.has_view && ws.ptr != NULL) {
-        if (push_interval(ivs, &iv_n, ws.ptr, ws.size, 1u) != 0) goto cleanup;
-    }
-    if (check_intervals_no_write_overlap(ivs, iv_n) != 0) goto cleanup;
 
     if (R > 0u) {
         if (use_stack) {

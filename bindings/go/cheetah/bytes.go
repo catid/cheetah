@@ -93,7 +93,9 @@ func (p *Plan) EncodeBytes(data [][]byte, parity [][]byte, ws *AlignedBuf) error
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-	wsPtr, wsBytes, err := validateWorkspace(ws)
+	bufGuard := lockAlignedBufs(ws)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(ws)
 	if err != nil {
 		return err
 	}
@@ -268,7 +270,9 @@ func (p *Plan) DecodeBytes(
 	if sCount > r {
 		return fmt.Errorf("%d erasures exceed recovery count %d: %w", sCount, r, ErrNeedMoreData)
 	}
-	wsPtr, wsBytes, err := validateWorkspace(ws)
+	bufGuard := lockAlignedBufs(ws)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(ws)
 	if err != nil {
 		return err
 	}
@@ -420,7 +424,9 @@ func (p *Plan) VerifyBytes(data [][]byte, parity [][]byte, ws *AlignedBuf) error
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-	wsPtr, wsBytes, err := validateWorkspace(ws)
+	bufGuard := lockAlignedBufs(ws)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(ws)
 	if err != nil {
 		return err
 	}
@@ -540,7 +546,9 @@ func (p *Plan) LocateErrorsBytes(
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return nil, err
 	}
-	wsPtr, wsBytes, err := validateWorkspace(ws)
+	bufGuard := lockAlignedBufs(ws)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(ws)
 	if err != nil {
 		return nil, err
 	}
@@ -685,7 +693,9 @@ func (p *Plan) CorrectInPlaceBytes(
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return nil, err
 	}
-	wsPtr, wsBytes, err := validateWorkspace(ws)
+	bufGuard := lockAlignedBufs(ws)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(ws)
 	if err != nil {
 		return nil, err
 	}
@@ -864,7 +874,9 @@ func (p *Plan) UpdateParityBytes(
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-	wsPtr, wsBytes, err := validateWorkspace(ws)
+	bufGuard := lockAlignedBufs(ws)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(ws)
 	if err != nil {
 		return err
 	}
@@ -956,7 +968,9 @@ func (p *Plan) UpdateParityDeltaBytes(
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-	wsPtr, wsBytes, err := validateWorkspace(ws)
+	bufGuard := lockAlignedBufs(ws)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(ws)
 	if err != nil {
 		return err
 	}
@@ -1036,14 +1050,38 @@ func (p *Plan) UpdateParityBatchBytes(
 	if len(parity) != int(p.r) {
 		return fmt.Errorf("parity count %d != %d: %w", len(parity), p.r, ErrInvalidCounts)
 	}
+	bufGuard := lockAlignedBufs(ws)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(ws)
+	if err != nil {
+		return err
+	}
 	if len(updates) == 0 {
 		if len(parity) == 0 {
 			return nil
 		}
-		if err := p.validatePlanShardBytesLocked(len(parity[0])); err != nil {
+		shardBytes := len(parity[0])
+		if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 			return err
 		}
-		return nil
+		spans := make([]byteSpan, 0, len(parity)+1)
+		for j, s := range parity {
+			if len(s) != shardBytes {
+				return fmt.Errorf("parity[%d] len %d != %d: %w", j, len(s), shardBytes, ErrInvalidSize)
+			}
+			sp := unsafe.Pointer(unsafe.SliceData(s))
+			spans, err = appendSpan(spans, sp, shardBytes, true)
+			if err != nil {
+				return err
+			}
+		}
+		if wsPtr != nil {
+			spans, err = appendSpan(spans, wsPtr, int(wsBytes), true)
+			if err != nil {
+				return err
+			}
+		}
+		return checkDisjointSpans(spans)
 	}
 
 	var shardBytes int
@@ -1056,10 +1094,6 @@ func (p *Plan) UpdateParityBatchBytes(
 		return fmt.Errorf("invalid update kind %d: %w", updates[0].Kind, ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
-		return err
-	}
-	wsPtr, wsBytes, err := validateWorkspace(ws)
-	if err != nil {
 		return err
 	}
 

@@ -1886,78 +1886,6 @@ struct NeonOps {
     // AArch64 Deferred-Reduction PMULL.P8 Barycentric Accumulator for PhiLCH32
     // ========================================================================
 
-    template <uint32_t KOut>
-    CHEETAH_NOINLINE static void bary_accum_gf32_16_block(
-        uint8_t* const* __restrict dsts,
-        const uint8_t* const* __restrict srcs,
-        const cheetah_core::Tower32Twiddle* const* __restrict tws,
-        uint32_t count,
-        size_t pos,
-        size_t plane_step,
-        bool first_batch) noexcept {
-        const uint8x16_t zero = vdupq_n_u8(0u);
-        uint8x16_t c0_lo0 = zero, c0_hi0 = zero;
-        uint8x16_t c1_lo0 = zero, c1_hi0 = zero;
-        uint8x16_t c2_lo0 = zero, c2_hi0 = zero;
-        uint8x16_t c3_lo0 = zero, c3_hi0 = zero;
-        [[maybe_unused]] uint8x16_t c0_lo1 = zero, c0_hi1 = zero;
-        [[maybe_unused]] uint8x16_t c1_lo1 = zero, c1_hi1 = zero;
-        [[maybe_unused]] uint8x16_t c2_lo1 = zero, c2_hi1 = zero;
-        [[maybe_unused]] uint8x16_t c3_lo1 = zero, c3_hi1 = zero;
-        for (uint32_t j = 0u; j < count; ++j) {
-            const uint8_t* sp = srcs[j] + pos;
-            const uint8x16_t a0 = vld1q_u8(sp);
-            const uint8x16_t a1 = vld1q_u8(sp + plane_step);
-            const uint8x16_t a2 = vld1q_u8(sp + 2u * plane_step);
-            const uint8x16_t a3 = vld1q_u8(sp + 3u * plane_step);
-            neon_pmull_tower32_acc(c0_lo0, c0_hi0, c1_lo0, c1_hi0,
-                                   c2_lo0, c2_hi0, c3_lo0, c3_hi0,
-                                   a0, a1, a2, a3, tws[0][j]);
-            if constexpr (KOut >= 2u) {
-                neon_pmull_tower32_acc(c0_lo1, c0_hi1, c1_lo1, c1_hi1,
-                                       c2_lo1, c2_hi1, c3_lo1, c3_hi1,
-                                       a0, a1, a2, a3, tws[1][j]);
-            }
-        }
-        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
-        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
-        {
-            uint8_t* dp = dsts[0] + pos;
-            uint8x16_t r0 = neon_reduce_pmull_p8(c0_lo0, c0_hi0, red_lo_tbl, red_hi_tbl, mask_0f);
-            uint8x16_t r1 = neon_reduce_pmull_p8(c1_lo0, c1_hi0, red_lo_tbl, red_hi_tbl, mask_0f);
-            uint8x16_t r2 = neon_reduce_pmull_p8(c2_lo0, c2_hi0, red_lo_tbl, red_hi_tbl, mask_0f);
-            uint8x16_t r3 = neon_reduce_pmull_p8(c3_lo0, c3_hi0, red_lo_tbl, red_hi_tbl, mask_0f);
-            if (!first_batch) {
-                r0 = veorq_u8(r0, vld1q_u8(dp));
-                r1 = veorq_u8(r1, vld1q_u8(dp + plane_step));
-                r2 = veorq_u8(r2, vld1q_u8(dp + 2u * plane_step));
-                r3 = veorq_u8(r3, vld1q_u8(dp + 3u * plane_step));
-            }
-            vst1q_u8(dp, r0);
-            vst1q_u8(dp + plane_step, r1);
-            vst1q_u8(dp + 2u * plane_step, r2);
-            vst1q_u8(dp + 3u * plane_step, r3);
-        }
-        if constexpr (KOut >= 2u) {
-            uint8_t* dp = dsts[1] + pos;
-            uint8x16_t r0 = neon_reduce_pmull_p8(c0_lo1, c0_hi1, red_lo_tbl, red_hi_tbl, mask_0f);
-            uint8x16_t r1 = neon_reduce_pmull_p8(c1_lo1, c1_hi1, red_lo_tbl, red_hi_tbl, mask_0f);
-            uint8x16_t r2 = neon_reduce_pmull_p8(c2_lo1, c2_hi1, red_lo_tbl, red_hi_tbl, mask_0f);
-            uint8x16_t r3 = neon_reduce_pmull_p8(c3_lo1, c3_hi1, red_lo_tbl, red_hi_tbl, mask_0f);
-            if (!first_batch) {
-                r0 = veorq_u8(r0, vld1q_u8(dp));
-                r1 = veorq_u8(r1, vld1q_u8(dp + plane_step));
-                r2 = veorq_u8(r2, vld1q_u8(dp + 2u * plane_step));
-                r3 = veorq_u8(r3, vld1q_u8(dp + 3u * plane_step));
-            }
-            vst1q_u8(dp, r0);
-            vst1q_u8(dp + plane_step, r1);
-            vst1q_u8(dp + 2u * plane_step, r2);
-            vst1q_u8(dp + 3u * plane_step, r3);
-        }
-    }
-
     // Delayed Karatsuba for KOut == 1 (XFER-07): accumulates P = sum(A0*m0),
     // Q = sum(C0-only), R = sum(C1-only) separately across all sources and folds
     // C0 = P ^ Q, C1 = P ^ R ONCE after the source loop (eliminates 8 veorq_u8 +
@@ -2072,28 +2000,16 @@ struct NeonOps {
             return;
         }
         const size_t full128 = len & ~size_t{127u};
-        // Batch <= 2 outputs at a time (KOut=2 preserves dual-output kernel;
-        // KOut=1 uses delayed Karatsuba dk1 kernel).
-        for (uint32_t d0 = 0u; d0 < k_out; d0 += 2u) {
-            const uint32_t cnt_d = (k_out - d0 >= 2u) ? 2u : 1u;
-            uint8_t* const* d_blk = dsts + d0;
-            const cheetah_core::Tower32Twiddle* const* t_blk = tws + d0;
-            if (cnt_d == 2u) {
-                for (size_t pos = 0u; pos < full128; pos += 128u) {
-                    bary_accum_gf32_16_block<2u>(d_blk, srcs, t_blk, count, off + pos, 32u, first_batch);
-                    bary_accum_gf32_16_block<2u>(d_blk, srcs, t_blk, count, off + pos + 16u, 32u, first_batch);
-                }
-                if ((len & size_t{64u}) != 0u) {
-                    bary_accum_gf32_16_block<2u>(d_blk, srcs, t_blk, count, off + full128, 16u, first_batch);
-                }
-            } else {
-                for (size_t pos = 0u; pos < full128; pos += 128u) {
-                    bary_accum_gf32_16_block_dk1(d_blk[0], srcs, t_blk[0], count, off + pos, 32u, first_batch);
-                    bary_accum_gf32_16_block_dk1(d_blk[0], srcs, t_blk[0], count, off + pos + 16u, 32u, first_batch);
-                }
-                if ((len & size_t{64u}) != 0u) {
-                    bary_accum_gf32_16_block_dk1(d_blk[0], srcs, t_blk[0], count, off + full128, 16u, first_batch);
-                }
+        // Dispatch every output row via zero-spill Delayed-Karatsuba dk1 (<= 26/32 V-regs, 0 spills at -O2/-O3).
+        for (uint32_t d0 = 0u; d0 < k_out; ++d0) {
+            uint8_t* d_row = dsts[d0];
+            const cheetah_core::Tower32Twiddle* t_row = tws[d0];
+            for (size_t pos = 0u; pos < full128; pos += 128u) {
+                bary_accum_gf32_16_block_dk1(d_row, srcs, t_row, count, off + pos, 32u, first_batch);
+                bary_accum_gf32_16_block_dk1(d_row, srcs, t_row, count, off + pos + 16u, 32u, first_batch);
+            }
+            if ((len & size_t{64u}) != 0u) {
+                bary_accum_gf32_16_block_dk1(d_row, srcs, t_row, count, off + full128, 16u, first_batch);
             }
         }
     }
@@ -2119,12 +2035,9 @@ struct NeonOps {
         bool load_dst,
         bool load_interleaved,
         bool store_interleaved) noexcept {
-        const uint8x16_t zero = vdupq_n_u8(0u);
-        const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
-        const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         for (size_t off = 0u; off + 64u <= tlen; off += 64u) {
             for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                const uint8x16_t zero = vdupq_n_u8(0u);
                 uint8x16_t c0_lo[NR], c0_hi[NR], c1_lo[NR], c1_hi[NR];
                 for (uint32_t r = 0u; r < NR; ++r) {
                     c0_lo[r] = zero;
@@ -2145,6 +2058,9 @@ struct NeonOps {
                                                pa0, pa1, pas, tw);
                     }
                 }
+                const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+                const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
+                const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
                 for (uint32_t r = 0u; r < NR; ++r) {
                     uint8x16_t o0 = neon_reduce_pmull_p8(
                         c0_lo[r], c0_hi[r], red_lo_tbl, red_hi_tbl, mask_0f);
@@ -2221,21 +2137,7 @@ struct NeonOps {
                 }
 
                 uint32_t r0 = 0u;
-                for (; num_dst - r0 >= 4u; r0 += 4u) {
-                    uint8_t* dp[4];
-                    NeonTw16Entry mt[kSrcBatch][4];
-                    for (uint32_t r = 0u; r < 4u; ++r) {
-                        dp[r] = dsts[r0 + r] + dst_offset + pos;
-                        const cheetah_core::TowerTwiddle* trow =
-                            row_major_tw + static_cast<size_t>(r0 + r) * num_src + cb;
-                        for (uint32_t j = 0u; j < jb; ++j) {
-                            mt[j][r] = NeonTw16Entry{trow[j].k0, trow[j].k1, trow[j].k2, trow[j].kind};
-                        }
-                    }
-                    gf16_matmul_tile_pmull<4u>(dp, s_ptrs, jb, mt, tlen,
-                                               load_dst, load_interleaved, store_interleaved);
-                }
-                if (num_dst - r0 >= 2u) {
+                for (; num_dst - r0 >= 2u;) {
                     uint8_t* dp[2];
                     NeonTw16Entry mt[kSrcBatch][2];
                     for (uint32_t r = 0u; r < 2u; ++r) {

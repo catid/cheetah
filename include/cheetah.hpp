@@ -1682,6 +1682,16 @@ public:
                 plan_.get(), buffer_bytes, original_index, old_data, new_data,
                 rec_raw, workspace.data(), workspace.size());
         } else {
+            ParityUpdate single{};
+            single.struct_size = sizeof(ParityUpdate);
+            single.original_index = original_index;
+            single.kind = CHEETAH_UPDATE_REPLACE;
+            single.old_data = old_data;
+            single.new_data = new_data;
+            single.delta = nullptr;
+            if (R > 0u && check_update_staged_rec_overlap(buffer_bytes, rec_raw, R, workspace)) {
+                return resolve_update_staged_overlap(buffer_bytes, 1u, &single, rec_raw, R, workspace);
+            }
             if (R > 0u && !workspace.ensure_pointer_staging_noexcept(0u, R)) {
                 return CHEETAH_OUT_OF_MEMORY;
             }
@@ -1735,6 +1745,16 @@ public:
                 plan_.get(), buffer_bytes, original_index, delta,
                 rec_raw, workspace.data(), workspace.size());
         } else {
+            ParityUpdate single{};
+            single.struct_size = sizeof(ParityUpdate);
+            single.original_index = original_index;
+            single.kind = CHEETAH_UPDATE_DELTA;
+            single.old_data = nullptr;
+            single.new_data = nullptr;
+            single.delta = delta;
+            if (R > 0u && check_update_staged_rec_overlap(buffer_bytes, rec_raw, R, workspace)) {
+                return resolve_update_staged_overlap(buffer_bytes, 1u, &single, rec_raw, R, workspace);
+            }
             if (R > 0u && !workspace.ensure_pointer_staging_noexcept(0u, R)) {
                 return CHEETAH_OUT_OF_MEMORY;
             }
@@ -1779,6 +1799,10 @@ public:
                 plan_.get(), buffer_bytes, num_updates, updates,
                 rec_raw, workspace.data(), workspace.size());
         } else {
+            if (R > 0u && check_update_staged_rec_overlap(buffer_bytes, rec_raw, R, workspace)) {
+                return resolve_update_staged_overlap(
+                    buffer_bytes, num_updates, updates, rec_raw, R, workspace);
+            }
             if (R > 0u && !workspace.ensure_pointer_staging_noexcept(0u, R)) {
                 return CHEETAH_OUT_OF_MEMORY;
             }
@@ -1793,6 +1817,103 @@ public:
     }
 
 private:
+    template <typename RecPtrT>
+    static bool check_update_staged_rec_overlap(size_t buffer_bytes,
+                                                const RecPtrT* rec_raw,
+                                                size_t R,
+                                                const Workspace& workspace) noexcept {
+        if (R == 0u || rec_raw == nullptr) return false;
+        const detail::RawSpan staged_spans[1] = {{rec_raw, R * sizeof(RecPtrT)}};
+        if (detail::span_overlaps_any(workspace.data(), workspace.size(), staged_spans, 1u)) {
+            return true;
+        }
+        for (size_t r = 0u; r < R; ++r) {
+            if (detail::span_overlaps_any(rec_raw[r], buffer_bytes, staged_spans, 1u)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <typename RecPtrT>
+    Result resolve_update_staged_overlap(size_t buffer_bytes,
+                                         uint32_t num_updates,
+                                         const ParityUpdate* updates,
+                                         const RecPtrT* rec_raw,
+                                         size_t R,
+                                         const Workspace& workspace) const noexcept {
+        const size_t g = granularity();
+        if (g == 0u || buffer_bytes == 0u || buffer_bytes > (std::numeric_limits<size_t>::max() / 4u) ||
+            (buffer_bytes % g) != 0u) {
+            return CHEETAH_INVALID_SIZE;
+        }
+        const size_t K = original_count();
+        if (num_updates > K) return CHEETAH_INVALID_ARGUMENT;
+        if (num_updates == 0u) {
+            for (size_t r = 0u; r < R; ++r) {
+                if (rec_raw[r] == nullptr || !detail::cpp_span_valid(rec_raw[r], buffer_bytes)) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+            if (!workspace.data() && workspace.size() > 0u) return CHEETAH_INVALID_ARGUMENT;
+            if (workspace.data() != nullptr && !detail::cpp_aligned64(workspace.data())) {
+                return CHEETAH_BAD_ALIGNMENT;
+            }
+            if (workspace.data() != nullptr && !detail::cpp_span_valid(workspace.data(), workspace.size())) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            // When num_updates == 0, recovery_data is not written and workspace is unused.
+            return CHEETAH_SUCCESS;
+        }
+        if (!updates ||
+            static_cast<size_t>(num_updates) > (std::numeric_limits<size_t>::max() / sizeof(ParityUpdate)) ||
+            !detail::cpp_span_valid(updates, static_cast<size_t>(num_updates) * sizeof(ParityUpdate))) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        for (uint32_t u = 0u; u < num_updates; ++u) {
+            const ParityUpdate& d = updates[u];
+            if (d.struct_size != sizeof(ParityUpdate) || d.flags != 0u || d.reserved != 0u) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            if (d.original_index >= K || (u > 0u && d.original_index <= updates[u - 1u].original_index)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+                if (!d.old_data || !d.new_data || d.delta != nullptr ||
+                    !detail::cpp_span_valid(d.old_data, buffer_bytes) ||
+                    !detail::cpp_span_valid(d.new_data, buffer_bytes)) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            } else if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_DELTA)) {
+                if (!d.delta || d.old_data != nullptr || d.new_data != nullptr ||
+                    !detail::cpp_span_valid(d.delta, buffer_bytes)) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            } else {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+        for (size_t r = 0u; r < R; ++r) {
+            if (rec_raw[r] == nullptr || !detail::cpp_span_valid(rec_raw[r], buffer_bytes)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+        const size_t req_ws = update_workspace_bytes(buffer_bytes, num_updates);
+        if (req_ws > 0u) {
+            if (!workspace.data() || workspace.size() < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
+            if (!detail::cpp_aligned64(workspace.data())) return CHEETAH_BAD_ALIGNMENT;
+            if (!detail::cpp_span_valid(workspace.data(), workspace.size())) return CHEETAH_INVALID_ARGUMENT;
+        } else {
+            if (!workspace.data() && workspace.size() > 0u) return CHEETAH_INVALID_ARGUMENT;
+            if (workspace.data() != nullptr && !detail::cpp_aligned64(workspace.data())) {
+                return CHEETAH_BAD_ALIGNMENT;
+            }
+            if (workspace.data() != nullptr && !detail::cpp_span_valid(workspace.data(), workspace.size())) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+        return CHEETAH_INVALID_ARGUMENT;
+    }
     // Cold-path exact status resolvers when a staged typed caller pointer array overlaps
     // `workspace` or writable shard storage (matches C API validation precedence with 0 allocs).
     template <typename OrigPtrT, typename RecPtrT>

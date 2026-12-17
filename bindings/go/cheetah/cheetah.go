@@ -363,9 +363,10 @@ func (*noCopy) Lock()   {}
 func (*noCopy) Unlock() {}
 
 type alignedBufState struct {
-	mu  sync.RWMutex
-	ptr unsafe.Pointer
-	n   int
+	mu     sync.RWMutex
+	ptr    unsafe.Pointer
+	n      int
+	closed bool
 }
 
 // AlignedBuf owns a 64-byte aligned C-allocated buffer created via cheetah_alloc_aligned.
@@ -458,46 +459,98 @@ func (a *AlignedBuf) Close() {
 		a.state.ptr = nil
 	}
 	a.state.n = 0
+	a.state.closed = true
 }
 
-func (a *AlignedBuf) validateShard(shardBytes int) (unsafe.Pointer, error) {
-	if a == nil || a.state == nil {
+// alignedBufGuard holds sorted, deduplicated read locks across all AlignedBuf handles
+// participating in a cgo operation so concurrent AlignedBuf.Close() cannot free C memory
+// while C/SIMD kernels execute (deadlock-free against repeated handles and AB-BA ordering).
+type alignedBufGuard struct {
+	states []*alignedBufState
+}
+
+func lockAlignedBufs(single *AlignedBuf, lists ...[]*AlignedBuf) alignedBufGuard {
+	capHint := 0
+	if single != nil && single.state != nil {
+		capHint++
+	}
+	for _, lst := range lists {
+		capHint += len(lst)
+	}
+	if capHint == 0 {
+		return alignedBufGuard{}
+	}
+	states := make([]*alignedBufState, 0, capHint)
+	if single != nil && single.state != nil {
+		states = append(states, single.state)
+	}
+	for _, lst := range lists {
+		for _, b := range lst {
+			if b != nil && b.state != nil {
+				states = append(states, b.state)
+			}
+		}
+	}
+	if len(states) == 0 {
+		return alignedBufGuard{}
+	}
+	if len(states) > 1 {
+		sort.Slice(states, func(i, j int) bool {
+			return uintptr(unsafe.Pointer(states[i])) < uintptr(unsafe.Pointer(states[j]))
+		})
+		w := 1
+		for i := 1; i < len(states); i++ {
+			if states[i] != states[w-1] {
+				states[w] = states[i]
+				w++
+			}
+		}
+		states = states[:w]
+	}
+	for _, st := range states {
+		st.mu.RLock()
+	}
+	return alignedBufGuard{states: states}
+}
+
+func (g alignedBufGuard) unlock() {
+	for i := len(g.states) - 1; i >= 0; i-- {
+		g.states[i].mu.RUnlock()
+	}
+}
+
+// validateShardLocked must be called while a.state.mu.RLock() is held via lockAlignedBufs.
+func (a *AlignedBuf) validateShardLocked(shardBytes int) (unsafe.Pointer, error) {
+	if a == nil || a.state == nil || a.state.closed || a.state.ptr == nil {
 		return nil, fmt.Errorf("nil or closed shard buffer: %w", ErrInvalidArgument)
 	}
-	a.state.mu.RLock()
-	ptr := a.state.ptr
-	n := a.state.n
-	a.state.mu.RUnlock()
-	if ptr == nil {
-		return nil, fmt.Errorf("nil or closed shard buffer: %w", ErrInvalidArgument)
+	if a.state.n != shardBytes {
+		return nil, fmt.Errorf("shard buffer length %d != %d: %w", a.state.n, shardBytes, ErrInvalidSize)
 	}
-	if n != shardBytes {
-		return nil, fmt.Errorf("shard buffer length %d != %d: %w", n, shardBytes, ErrInvalidSize)
-	}
-	if uintptr(ptr)%Alignment != 0 {
+	if uintptr(a.state.ptr)%Alignment != 0 {
 		return nil, fmt.Errorf("shard buffer misaligned: %w", ErrBadAlignment)
 	}
-	return ptr, nil
+	return a.state.ptr, nil
 }
 
-func validateWorkspace(ws *AlignedBuf) (unsafe.Pointer, C.size_t, error) {
+// validateWorkspaceLocked must be called while ws.state.mu.RLock() is held via lockAlignedBufs.
+func validateWorkspaceLocked(ws *AlignedBuf) (unsafe.Pointer, C.size_t, error) {
 	if ws == nil || ws.state == nil {
 		return nil, 0, nil
 	}
-	ws.state.mu.RLock()
-	ptr := ws.state.ptr
-	n := ws.state.n
-	ws.state.mu.RUnlock()
-	if n == 0 {
-		return nil, 0, nil
-	}
-	if ptr == nil {
+	if ws.state.closed {
 		return nil, 0, fmt.Errorf("closed workspace buffer: %w", ErrInvalidArgument)
 	}
-	if uintptr(ptr)%Alignment != 0 {
+	if ws.state.n == 0 {
+		return nil, 0, nil
+	}
+	if ws.state.ptr == nil {
+		return nil, 0, fmt.Errorf("closed workspace buffer: %w", ErrInvalidArgument)
+	}
+	if uintptr(ws.state.ptr)%Alignment != 0 {
 		return nil, 0, fmt.Errorf("workspace buffer misaligned: %w", ErrBadAlignment)
 	}
-	return ptr, C.size_t(n), nil
+	return ws.state.ptr, C.size_t(ws.state.n), nil
 }
 
 type byteSpan struct {
@@ -851,7 +904,9 @@ func (p *Plan) Encode(shardBytes int, originals []*AlignedBuf, recovery []*Align
 	if len(originals) != int(p.k) || len(recovery) != int(p.r) {
 		return fmt.Errorf("shard slice counts (%d,%d) != (%d,%d): %w", len(originals), len(recovery), p.k, p.r, ErrInvalidCounts)
 	}
-	wsPtr, wsBytes, err := validateWorkspace(workspace)
+	bufGuard := lockAlignedBufs(workspace, originals, recovery)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(workspace)
 	if err != nil {
 		return err
 	}
@@ -871,7 +926,7 @@ func (p *Plan) Encode(shardBytes int, originals []*AlignedBuf, recovery []*Align
 
 	spans := make([]byteSpan, 0, len(originals)+len(recovery)+1)
 	for i, b := range originals {
-		ptr, err := b.validateShard(shardBytes)
+		ptr, err := b.validateShardLocked(shardBytes)
 		if err != nil {
 			return err
 		}
@@ -882,7 +937,7 @@ func (p *Plan) Encode(shardBytes int, originals []*AlignedBuf, recovery []*Align
 		}
 	}
 	for j, b := range recovery {
-		ptr, err := b.validateShard(shardBytes)
+		ptr, err := b.validateShardLocked(shardBytes)
 		if err != nil {
 			return err
 		}
@@ -987,7 +1042,9 @@ func (p *Plan) decodeImpl(
 	if !tooManyErasures && recoverParity && len(recoveredRecovery) != int(p.r) {
 		return fmt.Errorf("recoveredRecovery count mismatch: %w", ErrInvalidCounts)
 	}
-	wsPtr, wsBytes, err := validateWorkspace(workspace)
+	bufGuard := lockAlignedBufs(workspace, originals, recovery, recoveredOriginal, recoveredRecovery)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(workspace)
 	if err != nil {
 		return err
 	}
@@ -1029,7 +1086,7 @@ func (p *Plan) decodeImpl(
 	spans := make([]byteSpan, 0, len(originals)+len(recovery)+1)
 	for i := 0; i < len(originals); i++ {
 		if originals[i] != nil {
-			ptr, err := originals[i].validateShard(shardBytes)
+			ptr, err := originals[i].validateShardLocked(shardBytes)
 			if err != nil {
 				return err
 			}
@@ -1039,7 +1096,7 @@ func (p *Plan) decodeImpl(
 				return err
 			}
 		} else if !tooManyErasures && recoveredOriginal[i] != nil {
-			ptr, err := recoveredOriginal[i].validateShard(shardBytes)
+			ptr, err := recoveredOriginal[i].validateShardLocked(shardBytes)
 			if err != nil {
 				return err
 			}
@@ -1052,7 +1109,7 @@ func (p *Plan) decodeImpl(
 	}
 	for j := 0; j < len(recovery); j++ {
 		if recovery[j] != nil {
-			ptr, err := recovery[j].validateShard(shardBytes)
+			ptr, err := recovery[j].validateShardLocked(shardBytes)
 			if err != nil {
 				return err
 			}
@@ -1062,7 +1119,7 @@ func (p *Plan) decodeImpl(
 				return err
 			}
 		} else if !tooManyErasures && recoverParity && recoveredRecovery[j] != nil {
-			ptr, err := recoveredRecovery[j].validateShard(shardBytes)
+			ptr, err := recoveredRecovery[j].validateShardLocked(shardBytes)
 			if err != nil {
 				return err
 			}
@@ -1122,7 +1179,9 @@ func (p *Plan) Verify(shardBytes int, originals []*AlignedBuf, recovery []*Align
 	if len(originals) != int(p.k) || len(recovery) != int(p.r) {
 		return fmt.Errorf("shard slice count mismatch: %w", ErrInvalidCounts)
 	}
-	wsPtr, wsBytes, err := validateWorkspace(workspace)
+	bufGuard := lockAlignedBufs(workspace, originals, recovery)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(workspace)
 	if err != nil {
 		return err
 	}
@@ -1142,7 +1201,7 @@ func (p *Plan) Verify(shardBytes int, originals []*AlignedBuf, recovery []*Align
 
 	spans := make([]byteSpan, 0, len(originals)+len(recovery)+1)
 	for i, b := range originals {
-		ptr, err := b.validateShard(shardBytes)
+		ptr, err := b.validateShardLocked(shardBytes)
 		if err != nil {
 			return err
 		}
@@ -1153,7 +1212,7 @@ func (p *Plan) Verify(shardBytes int, originals []*AlignedBuf, recovery []*Align
 		}
 	}
 	for j, b := range recovery {
-		ptr, err := b.validateShard(shardBytes)
+		ptr, err := b.validateShardLocked(shardBytes)
 		if err != nil {
 			return err
 		}
@@ -1241,7 +1300,9 @@ func (p *Plan) Locate(
 	if len(originals) != int(p.k) || len(recovery) != int(p.r) {
 		return nil, fmt.Errorf("shard slice count mismatch: %w", ErrInvalidCounts)
 	}
-	wsPtr, wsBytes, err := validateWorkspace(workspace)
+	bufGuard := lockAlignedBufs(workspace, originals, recovery)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -1262,7 +1323,7 @@ func (p *Plan) Locate(
 	spans := make([]byteSpan, 0, len(originals)+len(recovery)+1)
 	for i, b := range originals {
 		if b != nil {
-			ptr, err := b.validateShard(shardBytes)
+			ptr, err := b.validateShardLocked(shardBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -1275,7 +1336,7 @@ func (p *Plan) Locate(
 	}
 	for j, b := range recovery {
 		if b != nil {
-			ptr, err := b.validateShard(shardBytes)
+			ptr, err := b.validateShardLocked(shardBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -1383,7 +1444,9 @@ func (p *Plan) Correct(
 	if correctAll && !tooManyErasures && len(recoveredRecovery) != int(p.r) {
 		return nil, fmt.Errorf("recoveredRecovery count mismatch: %w", ErrInvalidCounts)
 	}
-	wsPtr, wsBytes, err := validateWorkspace(workspace)
+	bufGuard := lockAlignedBufs(workspace, originals, recovery, recoveredOriginal, recoveredRecovery)
+	defer bufGuard.unlock()
+	wsPtr, wsBytes, err := validateWorkspaceLocked(workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -1431,7 +1494,7 @@ func (p *Plan) Correct(
 	// partial non-identical overlaps; C's cheetah_plan_correct atomically rejects corrupted aliases.
 	for i := 0; i < len(originals); i++ {
 		if originals[i] != nil {
-			ptr, err := originals[i].validateShard(shardBytes)
+			ptr, err := originals[i].validateShardLocked(shardBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -1441,7 +1504,7 @@ func (p *Plan) Correct(
 				return nil, err
 			}
 		} else if !locateOnly && !tooManyErasures && recoveredOriginal[i] != nil {
-			ptr, err := recoveredOriginal[i].validateShard(shardBytes)
+			ptr, err := recoveredOriginal[i].validateShardLocked(shardBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -1454,7 +1517,7 @@ func (p *Plan) Correct(
 	}
 	for j := 0; j < len(recovery); j++ {
 		if recovery[j] != nil {
-			ptr, err := recovery[j].validateShard(shardBytes)
+			ptr, err := recovery[j].validateShardLocked(shardBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -1464,7 +1527,7 @@ func (p *Plan) Correct(
 				return nil, err
 			}
 		} else if correctAll && !tooManyErasures && recoveredRecovery[j] != nil {
-			ptr, err := recoveredRecovery[j].validateShard(shardBytes)
+			ptr, err := recoveredRecovery[j].validateShardLocked(shardBytes)
 			if err != nil {
 				return nil, err
 			}

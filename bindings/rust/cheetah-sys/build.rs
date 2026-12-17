@@ -518,8 +518,8 @@ fn main() {
             } else if probe_cxx_flags(&src_root, &["-march=armv8-a"], is_clang_cl) {
                 arm64_base_flags.push("-march=armv8-a");
             }
-            if probe_cxx_flags(&src_root, &["-mcpu=generic"], is_clang_cl) {
-                arm64_base_flags.push("-mcpu=generic");
+            if probe_cxx_flags(&src_root, &["-mtune=generic"], is_clang_cl) {
+                arm64_base_flags.push("-mtune=generic");
             }
         }
     } else if target_arch == "arm"

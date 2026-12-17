@@ -125,9 +125,10 @@ CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
                 }
             }
         }
-        if (workspace != nullptr && workspace_bytes > 0u) {
-            if (!is_aligned64_u(workspace)) return CHEETAH_BAD_ALIGNMENT;
-            if (!span_valid(workspace, workspace_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        if (!workspace && workspace_bytes > 0u) return CHEETAH_INVALID_ARGUMENT;
+        if (workspace != nullptr && !is_aligned64_u(workspace)) return CHEETAH_BAD_ALIGNMENT;
+        if (workspace != nullptr && !span_valid(workspace, workspace_bytes)) {
+            return CHEETAH_INVALID_ARGUMENT;
         }
         out_ws_view = UpdateWorkspaceView{};
         return CHEETAH_SUCCESS;
@@ -165,6 +166,30 @@ CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
     }
 
     if (R == 0u) {
+        if (!workspace && workspace_bytes > 0u) return CHEETAH_INVALID_ARGUMENT;
+        if (workspace != nullptr && !is_aligned64_u(workspace)) return CHEETAH_BAD_ALIGNMENT;
+        if (workspace != nullptr && !span_valid(workspace, workspace_bytes)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (workspace != nullptr && workspace_bytes > 0u) {
+            const ByteSpan ws0 = make_span(workspace, workspace_bytes);
+            if (spans_overlap(ws0, plan_span) || spans_overlap(ws0, upd_arr)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            for (uint32_t u = 0u; u < num_updates; ++u) {
+                const CheetahParityUpdate& d = updates[u];
+                if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+                    if (spans_overlap(ws0, make_span(d.old_data, buffer_bytes)) ||
+                        spans_overlap(ws0, make_span(d.new_data, buffer_bytes))) {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
+                } else {
+                    if (spans_overlap(ws0, make_span(d.delta, buffer_bytes))) {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
+                }
+            }
+        }
         out_ws_view = UpdateWorkspaceView{};
         return CHEETAH_SUCCESS;
     }
@@ -294,13 +319,13 @@ CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
 
     // Step 4 precedence: CHEETAH_WORKSPACE_TOO_SMALL before CHEETAH_BAD_ALIGNMENT when req_ws > 0.
     // When req_ws == 0, (NULL, any workspace_bytes) and (any_ptr, 0) are accepted untouched.
-    if (req_ws > 0u) {
-        if (!workspace || workspace_bytes < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
-        if (!is_aligned64_u(workspace)) return CHEETAH_BAD_ALIGNMENT;
-        if (!span_valid(workspace, workspace_bytes)) return CHEETAH_INVALID_ARGUMENT;
-    } else if (workspace != nullptr && workspace_bytes > 0u) {
-        if (!is_aligned64_u(workspace)) return CHEETAH_BAD_ALIGNMENT;
-        if (!span_valid(workspace, workspace_bytes)) return CHEETAH_INVALID_ARGUMENT;
+    if (!workspace && workspace_bytes > 0u) return CHEETAH_INVALID_ARGUMENT;
+    if (workspace != nullptr && !is_aligned64_u(workspace)) return CHEETAH_BAD_ALIGNMENT;
+    if (workspace != nullptr && !span_valid(workspace, workspace_bytes)) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    if (req_ws > 0u && (!workspace || workspace_bytes < req_ws)) {
+        return CHEETAH_WORKSPACE_TOO_SMALL;
     }
 
     const ByteSpan ws_span =

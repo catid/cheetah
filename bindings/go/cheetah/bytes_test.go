@@ -231,3 +231,108 @@ func TestBytesUnalignedOddSAndUpdateParity(t *testing.T) {
 		ws.Close()
 	}
 }
+
+func TestGate2AlignedBufConcurrentCloseAndValidation(t *testing.T) {
+	plan, err := NewPlan(4, 2, 1024, nil)
+	if err != nil {
+		t.Fatalf("NewPlan: %v", err)
+	}
+	defer plan.Close()
+
+	data := make([][]byte, 4)
+	par := make([][]byte, 2)
+	for i := range data {
+		data[i] = make([]byte, 256)
+		for b := range data[i] {
+			data[i][b] = byte((i*17 + b) & 0xFF)
+		}
+	}
+	for j := range par {
+		par[j] = make([]byte, 256)
+	}
+	encWsLen, err := plan.WorkspaceBytes(256)
+	if err != nil {
+		t.Fatalf("WorkspaceBytes: %v", err)
+	}
+	encWs, err := NewAlignedBuf(encWsLen)
+	if err != nil {
+		t.Fatalf("NewAlignedBuf: %v", err)
+	}
+	defer encWs.Close()
+	if err := plan.EncodeBytes(data, par, encWs); err != nil {
+		t.Fatalf("EncodeBytes: %v", err)
+	}
+
+	// [P1-NEON-03] 1. Closed workspace rejected on VerifyBytes & empty UpdateParityBatchBytes
+	closedWs, err := NewAlignedBuf(256)
+	if err != nil {
+		t.Fatalf("NewAlignedBuf: %v", err)
+	}
+	closedWs.Close()
+	if err := plan.VerifyBytes(data, par, closedWs); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for closed ws on VerifyBytes, got %v", err)
+	}
+	if err := plan.UpdateParityBatchBytes(nil, par, closedWs); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for closed ws on empty UpdateParityBatchBytes, got %v", err)
+	}
+
+	// [P1-NEON-03] 2. Empty batch validates all parity lengths and parity-vs-parity overlap
+	if err := plan.UpdateParityBatchBytes(nil, [][]byte{par[0], nil}, nil); !errors.Is(err, ErrInvalidSize) {
+		t.Fatalf("expected ErrInvalidSize for nil parity[1] on empty batch, got %v", err)
+	}
+	if err := plan.UpdateParityBatchBytes(nil, [][]byte{par[0], par[0]}, nil); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for overlapping parity on empty batch, got %v", err)
+	}
+
+	// [P0-NEON-03] 3. Concurrent AlignedBuf.Close() stress against Encode / Verify
+	// (including repeated zero-page deduplicated shard handles and reverse AB-BA lock order!)
+	const rounds = 64
+	for r := 0; r < rounds; r++ {
+		sharedOrig, err := NewAlignedBuf(4096)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf: %v", err)
+		}
+		p0, err := NewAlignedBuf(4096)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf: %v", err)
+		}
+		p1, err := NewAlignedBuf(4096)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf: %v", err)
+		}
+		wslen, err := plan.WorkspaceBytes(4096)
+		if err != nil {
+			t.Fatalf("WorkspaceBytes: %v", err)
+		}
+		ws, err := NewAlignedBuf(wslen)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf: %v", err)
+		}
+
+		origsA := []*AlignedBuf{sharedOrig, sharedOrig, sharedOrig, sharedOrig}
+		recsA := []*AlignedBuf{p0, p1}
+		recsB := []*AlignedBuf{p1, p0}
+
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			_ = plan.Encode(4096, origsA, recsA, ws)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = plan.Verify(4096, origsA, recsB, ws)
+		}()
+		go func() {
+			defer wg.Done()
+			sharedOrig.Close()
+			p0.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			ws.Close()
+			p1.Close()
+		}()
+		wg.Wait()
+	}
+}

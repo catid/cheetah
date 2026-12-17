@@ -155,6 +155,7 @@ private:
     size_t ws_prefix_bytes_ = 0u;
     size_t ws_max_ed_ = 0u;
     size_t ws_base_tile_ = 4096u;
+    size_t hw_l3_bytes_per_ccd_ = size_t{32u} * 1024u * 1024u;
     std::vector<uint8_t> raid6_q_coefs_;  // Length K: g^j = exp[j]
     std::vector<uint8_t> parity_mat_;     // M x K row-major systematic parity matrix
     alignas(64) uint8_t col_parity_mat_[8u * 32u]{};  // Prepacked column-major parity matrix (M <= 8, K <= 32)
