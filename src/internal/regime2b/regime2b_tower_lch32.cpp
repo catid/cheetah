@@ -13776,19 +13776,14 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    static CHEETAH_NOINLINE void finish_stack_lch_strip_bulk(const Impl* impl,
-                                                             const PreparedPayload* p,
-                                                             const uint8_t* em,
-                                                             DecodeMode mode,
-                                                             uint8_t* const* shards,
-                                                             uint8_t* acc_buf,
-                                                             uint8_t* opt_tmp_buf,
-                                                             size_t off,
-                                                             size_t len) noexcept {
-        if (p->stack_lch_single_blk) {
-            finish_stack_lch_single_blk(impl, p, em, shards, acc_buf, opt_tmp_buf, off, len, len);
-            return;
-        }
+    static CHEETAH_NOINLINE void finish_stack_lch_multi_blk(const Impl* impl,
+                                                            const PreparedPayload* p,
+                                                            DecodeMode mode,
+                                                            uint8_t* const* shards,
+                                                            uint8_t* acc_buf,
+                                                            uint8_t* opt_tmp_buf,
+                                                            size_t off,
+                                                            size_t len) noexcept {
         const uint32_t T = impl->T;
         const uint32_t K = impl->K;
         const StageCtx stg{};
@@ -14008,6 +14003,22 @@ struct Regime2BTowerLCH32::Impl {
         return hi_init;
     }
 
+    static inline void finish_stack_lch_strip_bulk(const Impl* impl,
+                                                   const PreparedPayload* p,
+                                                   const uint8_t* em,
+                                                   DecodeMode mode,
+                                                   uint8_t* const* shards,
+                                                   uint8_t* acc_buf,
+                                                   uint8_t* opt_tmp_buf,
+                                                   size_t off,
+                                                   size_t len) noexcept {
+        if (p->stack_lch_single_blk) {
+            finish_stack_lch_single_blk(impl, p, em, shards, acc_buf, opt_tmp_buf, off, len, len);
+        } else {
+            finish_stack_lch_multi_blk(impl, p, mode, shards, acc_buf, opt_tmp_buf, off, len);
+        }
+    }
+
     // Opportunistic workspace-backed 1-STLB-pass mode (0 B required workspace; engages only when
     // caller already supplies >= 2 * T * 512 B reusable workspace). Uses `b_leaf = 512 B` sub-slab
     // blocking (`8 KiB` stack `grp_t` + zero-4KiB-aliased `hi_sub`/`acc_sub` sub-slabs in `ws_slice`)
@@ -14181,13 +14192,13 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    static CHEETAH_NOINLINE bool accum_stack_lch_1pass_chunk(const Impl* impl,
-                                                             const PreparedPayload* p,
-                                                             const uint8_t* em,
-                                                             uint8_t* const* shards,
-                                                             size_t c_off,
-                                                             size_t clen,
-                                                             size_t b_leaf) noexcept {
+    static CHEETAH_NOINLINE bool accum_stack_lch_1pass_chunk_le8(const Impl* impl,
+                                                                 const PreparedPayload* p,
+                                                                 const uint8_t* em,
+                                                                 uint8_t* const* shards,
+                                                                 size_t c_off,
+                                                                 size_t clen,
+                                                                 size_t b_leaf) noexcept {
         const uint32_t T = impl->T;
         const uint32_t bulk_k = impl->bulk_k;
         const uint32_t num_blocks = static_cast<uint32_t>(p->stack_lch_blk_dirty.size());
@@ -14203,8 +14214,8 @@ struct Regime2BTowerLCH32::Impl {
         const uint32_t grp_bits = (st_begin == 1u) ? 9u : 8u;
         const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - impl->t_dim);
 
-        alignas(64) uint8_t blk_t[1024];
-        alignas(64) uint8_t leaf_buf[1024];
+        alignas(16) uint8_t blk_t[1024];
+        alignas(16) uint8_t leaf_buf[1024];
         bool acc_init = false;
         uint32_t blk = 1u;
         while (blk < num_blocks) {
@@ -14263,6 +14274,165 @@ struct Regime2BTowerLCH32::Impl {
         return acc_init;
     }
 
+    static CHEETAH_NOINLINE bool accum_stack_lch_1pass_chunk_t16(const Impl* impl,
+                                                                 const PreparedPayload* p,
+                                                                 const uint8_t* em,
+                                                                 uint8_t* const* shards,
+                                                                 size_t c_off,
+                                                                 size_t clen) noexcept {
+        constexpr uint32_t T = 16u;
+        constexpr uint32_t t_dim = 4u;
+        constexpr size_t slen = 128u;
+        const uint32_t bulk_k = impl->bulk_k;
+        const uint32_t num_blocks = static_cast<uint32_t>(p->stack_lch_blk_dirty.size());
+        const uint8_t* dirty = p->stack_lch_blk_dirty.data();
+        const bool use_pure_gf8_256 =
+            (impl->kt->loc_ops == nullptr && impl->pure_gf8_st0_lo256 &&
+             impl->kt->sub_r4_inv_from_ptrs != nullptr);
+        const bool use_gfni_ds =
+            (!use_pure_gf8_256 && impl->active_ds_ops() != nullptr && impl->pure_gf8_st1_lo512);
+        const uint32_t st_begin = use_gfni_ds ? 1u : 0u;
+        const uint32_t grp_bits = use_gfni_ds ? 9u : 8u;
+        const uint32_t blks_per_grp = uint32_t{1} << (grp_bits - t_dim);
+        const uint32_t lo_mask = (uint32_t{1} << grp_bits) - 1u;
+        const r2b32::R2B32LocatorOps* ds_ops = impl->active_ds_ops();
+
+        alignas(16) uint8_t blk_t[2048];
+        alignas(16) uint8_t leaf_buf[2048];
+        bool acc_init = false;
+        uint32_t blk = 1u;
+        while (blk < num_blocks) {
+            const uint32_t pos0 = (blk - 1u) * T;
+            if (pos0 >= bulk_k) break;
+            const uint32_t cur_hi = (blk * T) >> grp_bits;
+            uint32_t blk_end = blk + 1u;
+            while (blk_end < num_blocks && (blk_end - blk) < blks_per_grp) {
+                const uint32_t pb = (blk_end - 1u) * T;
+                if (pb >= bulk_k) break;
+                if (((blk_end * T) >> grp_bits) != cur_hi) break;
+                ++blk_end;
+            }
+            const uint32_t g_cnt = blk_end - blk;
+            uint8_t blk_last_pres[32];
+            uint32_t blk_clean_mask = 0u;
+            bool grp_active = false;
+            for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                const uint32_t b_idx = blk + gi;
+                const uint32_t pos = (b_idx - 1u) * T;
+                const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
+                const bool clean = (take == T && dirty[b_idx] == 0u);
+                uint32_t lp = take;
+                if (!clean) {
+                    lp = 0u;
+                    for (uint32_t i = take; i > 0u; --i) {
+                        if (em[pos + i - 1u] == 0u) { lp = i; break; }
+                    }
+                }
+                blk_last_pres[gi] = static_cast<uint8_t>(lp);
+                if (clean) blk_clean_mask |= (uint32_t{1u} << gi);
+                if (lp > 0u) grp_active = true;
+            }
+            if (grp_active) {
+                for (size_t sub = 0u; sub < clen; sub += slen) {
+                    const size_t cur_off = c_off + sub;
+                    bool hi_init = false;
+                    for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
+                        const uint32_t lp = blk_last_pres[gi];
+                        if (lp == 0u) continue;
+                        const bool gi_clean = ((blk_clean_mask >> gi) & uint32_t{1u}) != 0u;
+                        const uint32_t b_idx = blk + gi;
+                        const uint32_t pos = (b_idx - 1u) * T;
+                        const uint32_t blk_shift = b_idx * T;
+                        const uint32_t lo = blk_shift & lo_mask;
+                        uint8_t* work = hi_init ? leaf_buf : blk_t;
+                        if (use_pure_gf8_256 && gi_clean) {
+                            for (uint32_t g = 0u; g < T; g += 4u) {
+                                const uint32_t gs = lo + g;
+                                impl->kt->sub_r4_inv_from_ptrs(
+                                    work + static_cast<size_t>(g) * slen, slen,
+                                    reinterpret_cast<const uint8_t* const*>(shards + pos + g),
+                                    cur_off, slen,
+                                    static_cast<uint8_t>(impl->twiddle_raw(1u, gs)),
+                                    static_cast<uint8_t>(impl->twiddle_raw(0u, gs)),
+                                    static_cast<uint8_t>(impl->twiddle_raw(0u, gs + 2u)));
+                            }
+                            if (!hi_init) {
+                                impl->apply_gf8_stages(blk_t, 2u, t_dim, lo, slen);
+                                hi_init = true;
+                            } else {
+                                impl->apply_gf8_stages_xor_acc(blk_t, leaf_buf, 2u, t_dim, lo, slen);
+                            }
+                        } else if (use_gfni_ds && gi_clean) {
+                            const r2b32::LinTw32 tw0 =
+                                impl->make_lin_tw32_fast(impl->twiddle_raw(0u, blk_shift));
+                            ds_ops->tower32_st0_inv_from_ptrs(
+                                work, T, slen,
+                                reinterpret_cast<const uint8_t* const*>(shards + pos),
+                                cur_off, tw0, impl->tw32_diff_lin[0]);
+                            if (!hi_init) {
+                                impl->apply_gf8_stages(blk_t, 1u, t_dim, lo, slen);
+                                hi_init = true;
+                            } else {
+                                impl->apply_gf8_stages_xor_acc(blk_t, leaf_buf, 1u, t_dim, lo, slen);
+                            }
+                        } else {
+                            for (uint32_t i = 0u; i < lp; ++i) {
+                                uint8_t* dst = work + static_cast<size_t>(i) * slen;
+                                if (em[pos + i] != 0u) std::memset(dst, 0, slen);
+                                else impl->kt->copy_mem(dst, shards[pos + i] + cur_off, slen);
+                            }
+                            if (lp < T) {
+                                std::memset(work + static_cast<size_t>(lp) * slen, 0,
+                                            static_cast<size_t>(T - lp) * slen);
+                            }
+                            if (st_begin == 0u) {
+                                if (!hi_init) {
+                                    impl->apply_gf8_stages(blk_t, 0u, t_dim, lo, slen);
+                                    hi_init = true;
+                                } else {
+                                    impl->apply_gf8_stages_xor_acc(blk_t, leaf_buf, 0u, t_dim, lo, slen);
+                                }
+                            } else {
+                                impl->apply_inv_stage_exact(work, 0u, T, blk_shift, slen);
+                                if (!hi_init) {
+                                    impl->apply_gf8_stages(blk_t, 1u, t_dim, lo, slen);
+                                    hi_init = true;
+                                } else {
+                                    impl->apply_gf8_stages_xor_acc(blk_t, leaf_buf, 1u, t_dim, lo, slen);
+                                }
+                            }
+                        }
+                    }
+                    if (hi_init) {
+                        impl->apply_deferred_shear(blk_t, st_begin, t_dim, cur_hi << grp_bits, slen);
+                        for (uint32_t r = 0u; r < T; ++r) {
+                            uint8_t* dst_r = shards[p->out_slots[r]] + cur_off;
+                            const uint8_t* src_r = blk_t + static_cast<size_t>(r) * slen;
+                            if (!acc_init) impl->kt->copy_mem(dst_r, src_r, slen);
+                            else impl->kt->xor_mem(dst_r, src_r, slen);
+                        }
+                    }
+                }
+                acc_init = true;
+            }
+            blk = blk_end;
+        }
+        return acc_init;
+    }
+
+    static inline bool accum_stack_lch_1pass_chunk(const Impl* impl,
+                                                   const PreparedPayload* p,
+                                                   const uint8_t* em,
+                                                   uint8_t* const* shards,
+                                                   size_t c_off,
+                                                   size_t clen,
+                                                   size_t b_leaf) noexcept {
+        if (impl->T <= 8u) {
+            return accum_stack_lch_1pass_chunk_le8(impl, p, em, shards, c_off, clen, b_leaf);
+        }
+        return accum_stack_lch_1pass_chunk_t16(impl, p, em, shards, c_off, clen);
+    }
+
     static CHEETAH_NOINLINE void finish_stack_lch_1pass_chunk(const Impl* impl,
                                                               const PreparedPayload* p,
                                                               const uint8_t* em,
@@ -14273,7 +14443,7 @@ struct Regime2BTowerLCH32::Impl {
                                                               size_t b_leaf,
                                                               bool acc_init) noexcept {
         const uint32_t T = impl->T;
-        alignas(64) uint8_t blk_t[1024];
+        alignas(64) uint8_t blk_t[2048];
         for (size_t sub = 0u; sub < clen; sub += b_leaf) {
             const size_t slen = std::min<size_t>(b_leaf, clen - sub);
             const size_t cur_off = c_off + sub;
@@ -14289,7 +14459,7 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    // Strict 0 B-workspace 1-STLB-pass mode when out_cnt == T <= 8 and outputs are pairwise disjoint.
+    // Strict 0 B-workspace 1-STLB-pass mode when out_cnt == T <= 16 and outputs are pairwise disjoint.
     static CHEETAH_NOINLINE void run_stack_lch_1pass(const Impl* impl,
                                                      const PreparedPayload* p,
                                                      const uint8_t* em,
@@ -14298,9 +14468,9 @@ struct Regime2BTowerLCH32::Impl {
                                                      size_t off_b,
                                                      size_t slice_len) noexcept {
         const uint32_t T = impl->T;
-        const size_t b_leaf = std::min<size_t>(slice_len, (size_t{1024u} / T) & ~size_t{127u});
-        for (size_t chunk = 0u; chunk < slice_len; chunk += size_t{2048u}) {
-            const size_t clen = std::min<size_t>(size_t{2048u}, slice_len - chunk);
+        const size_t b_leaf = std::min<size_t>(slice_len, (size_t{2048u} / T) & ~size_t{127u});
+        for (size_t chunk = 0u; chunk < slice_len; chunk += size_t{4096u}) {
+            const size_t clen = std::min<size_t>(size_t{4096u}, slice_len - chunk);
             const size_t c_off = off_b + chunk;
             const bool acc_init =
                 accum_stack_lch_1pass_chunk(impl, p, em, shards, c_off, clen, b_leaf);
@@ -14920,7 +15090,7 @@ struct Regime2BTowerLCH32::Impl {
         const size_t full_128 = shard_bytes & ~size_t{127u};
         const size_t tail_len = shard_bytes & size_t{127u};
         if (full_128 > 0u) {
-            bool out_distinct = (p->out_cnt == impl->T && impl->T <= 8u);
+            bool out_distinct = (p->out_cnt == impl->T && impl->T <= 16u);
             if (out_distinct) {
                 for (uint32_t i = 0u; i < impl->T && out_distinct; ++i) {
                     const uintptr_t ai = reinterpret_cast<uintptr_t>(shards[p->out_slots[i]]);
@@ -14932,7 +15102,7 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
             const size_t b_sub_1p =
-                (impl->T <= 8u) ? ((size_t{1024u} / impl->T) & ~size_t{127u}) : size_t{128u};
+                (impl->T <= 16u) ? ((size_t{2048u} / impl->T) & ~size_t{127u}) : size_t{128u};
             const size_t total_128_pkts = full_128 >> 7u;
             const size_t nw = (n_threads > 1u && total_128_pkts > 1u)
                                   ? std::min<size_t>(static_cast<size_t>(n_threads), total_128_pkts)

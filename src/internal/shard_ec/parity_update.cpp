@@ -470,6 +470,7 @@ struct PuPanelExecCtx {
     uint32_t u_cnt;
     uint32_t r_lo;
     uint32_t r_cnt;
+    uint32_t isa_tier;
     bool row0_is_ones;
 };
 
@@ -483,7 +484,7 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
                                                uint8_t* thread_delta_slab) noexcept {
     if (t_lo >= t_hi || c->bulk_bytes == 0u || c->r_cnt == 0u || c->u_cnt == 0u) return;
 
-    constexpr size_t kStackDeltaBytes = 512u;
+    constexpr size_t kStackDeltaBytes = 4096u;
     alignas(64) uint8_t stack_delta[kStackDeltaBytes];
     uint32_t n_replace = 0u;
     for (uint32_t u = 0u; u < c->u_cnt; ++u) {
@@ -496,11 +497,11 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
     size_t sub_step = kUpdateTileBytes;
     if (thread_delta_slab == nullptr && n_replace > 0u) {
         if (n_replace == 1u) {
-            sub_step = 512u;
+            sub_step = 4096u;
         } else if (n_replace == 2u) {
-            sub_step = 256u;
+            sub_step = 2048u;
         } else {
-            sub_step = 128u;
+            sub_step = 1024u;
         }
     }
 
@@ -544,6 +545,28 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
             }
 
             if (nz_cnt == 0u) continue;
+
+            if (c->desc->field_bits == 8u) {
+                for (uint32_t rl = 0u; rl < c->r_cnt; rl += 4u) {
+                    const uint32_t r_take = std::min<uint32_t>(4u, c->r_cnt - rl);
+                    const uint32_t r = c->r_lo + rl;
+                    uint8_t* dsts[4] = {nullptr, nullptr, nullptr, nullptr};
+                    uint8_t c_mat[4u * 8u];
+                    for (uint32_t k = 0u; k < r_take; ++k) {
+                        dsts[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + off;
+                        const uint32_t* c_row =
+                            c->coeff_panel + static_cast<size_t>(rl + k) * c->u_cnt;
+                        uint8_t* m_row = c_mat + k * nz_cnt;
+                        for (uint32_t idx = 0u; idx < nz_cnt; ++idx) {
+                            m_row[idx] = static_cast<uint8_t>(c_row[nz_u[idx]]);
+                        }
+                    }
+                    const bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
+                    detail_pu_leaf::pu_gf8_mac_rmw_4out(
+                        c->isa_tier, *c->kt, dsts, r_take, nz_ptrs, nz_cnt, c_mat, r0_ones, sub_len);
+                }
+                continue;
+            }
 
             uint32_t rl = 0u;
             if (c->row0_is_ones && c->r_lo == 0u) {
@@ -658,6 +681,7 @@ struct PuTierRunArgs {
     uint32_t R;
     uint32_t num_updates;
     uint32_t eff_nt;
+    uint32_t isa_tier;
 };
 
 CHEETAH_NOINLINE void execute_small_tier_updates(const PuTierRunArgs* a) noexcept {
@@ -696,7 +720,7 @@ CHEETAH_NOINLINE void execute_small_tier_updates(const PuTierRunArgs* a) noexcep
 
         const PuPanelExecCtx pctx{
             a->desc, a->kt, a->updates, active_src_u, panel_coeffs, a->recovery_data,
-            a->L->bulk_bytes, u_cnt, r_lo, r_cnt, row0_ones
+            a->L->bulk_bytes, u_cnt, r_lo, r_cnt, a->isa_tier, row0_ones
         };
 
         if (a->L->bulk_bytes > 0u) {
@@ -791,7 +815,7 @@ CHEETAH_NOINLINE void execute_wide_tier_updates(const PuTierRunArgs* a) noexcept
 
             const PuPanelExecCtx pctx{
                 a->desc, a->kt, a->updates, chunk_src_u, a->ws_view->coeff_panel,
-                a->recovery_data, a->L->bulk_bytes, u_cnt, r_lo, r_cnt, row0_ones
+                a->recovery_data, a->L->bulk_bytes, u_cnt, r_lo, r_cnt, a->isa_tier, row0_ones
             };
 
             if (a->L->bulk_bytes > 0u) {
@@ -887,8 +911,12 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
 
     const uint8_t pkt_bytes =
         (desc.packet_bytes >= 64u) ? static_cast<uint8_t>(desc.packet_bytes) : uint8_t{64u};
-    const ShardTailLayout L =
+    ShardTailLayout L =
         make_shard_tail_layout(e->buffer_bytes, e->granularity, pkt_bytes, desc.planar_altmap);
+    if (desc.field_bits == 8u) {
+        L.bulk_bytes = e->buffer_bytes;
+        L.tail_bytes = 0u;
+    }
     const size_t num_bulk_tiles =
         (L.bulk_bytes / kUpdateTileBytes) + ((L.bulk_bytes % kUpdateTileBytes) != 0u ? 1u : 0u);
 
@@ -905,7 +933,8 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
 
     const PuTierRunArgs targs{
         &desc, &kt, &L, e->col_cache, e->col_cache_bytes, e->updates, e->recovery_data,
-        &ws_view, e->pool, num_bulk_tiles, e->R, e->num_updates, nt
+        &ws_view, e->pool, num_bulk_tiles, e->R, e->num_updates, nt,
+        static_cast<uint32_t>(e->resolved_isa)
     };
 
     if (use_small_stack_tier) {

@@ -1,6 +1,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include "core/regime1_gf256_lch.hpp"
+#include "regime0/regime0_kernels_gfni.hpp"
 #include "regime1_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
@@ -29,7 +30,11 @@ struct R1DirectByteCmpSec {
     CHEETAH_FORCE_INLINE uint8_t xor_cmp_or_reduce(const uint8_t* a,
                                                   const uint8_t* b,
                                                   size_t len) const noexcept {
-        return (len != 0u && std::memcmp(a, b, len) != 0) ? uint8_t{1u} : uint8_t{0u};
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+        return cheetah_core::r0_avx512_gfni::xor_cmp_or_reduce(a, b, len);
+#else
+        return cheetah_core::r0_gfni::xor_cmp_or_reduce(a, b, len);
+#endif
     }
 };
 inline constexpr R1DirectByteCmpSec kR1DirectByteCmpSec{};
@@ -5826,7 +5831,6 @@ struct Regime1GF256LCH::Impl {
                                 const uint16_t* step4_slot,
                                 const uint8_t* step4_scales,
                                 const uint32_t* step4_leaf_mask) const noexcept {
-        plan = R1T16Alg5Plan{};
         auto fill_leaf_tw7 = [&](uint8_t* out, uint32_t g_shift) noexcept {
             out[0] = stage_tw[2][g_shift >> 3];
             out[1] = stage_tw[1][g_shift >> 2];
@@ -5992,7 +5996,6 @@ struct Regime1GF256LCH::Impl {
                                 const uint16_t* step4_slot,
                                 const uint8_t* step4_scales,
                                 const uint32_t* step4_leaf_mask) const noexcept {
-        plan = R1T64Alg5Plan{};
         auto fill_top_tw7 = [&](uint8_t* out, uint32_t boff) noexcept {
             out[0] = stage_tw[5][boff >> 6];
             out[1] = stage_tw[4][boff >> 5];
@@ -6240,7 +6243,6 @@ struct Regime1GF256LCH::Impl {
                                                      const ErasedItem* erased_items,
                                                      uint32_t last_erased_blk,
                                                      bool can_r8_leaf_fuse) const noexcept {
-        std::memset(step4_ws + size_t{512u}, 0, size_t{384u});
         if (!can_r8_leaf_fuse || last_erased_blk == 0u) return;
         const uint32_t T = block;
         auto* step4_slot = reinterpret_cast<uint16_t*>(step4_ws);
@@ -6253,6 +6255,7 @@ struct Regime1GF256LCH::Impl {
                 continue;
             }
             std::memset(step4_slot + bm.off, 0xFF, static_cast<size_t>(T) * sizeof(uint16_t));
+            std::memset(step4_scales + bm.off, 0, static_cast<size_t>(T));
             const ErasedItem* items = erased_items + bm.item_begin;
             uint32_t lmask = 0u;
             for (uint32_t idx = 0u; idx < bm.item_count; ++idx) {

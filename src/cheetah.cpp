@@ -1420,19 +1420,65 @@ CheetahResult validate_encode_small_unsorted(uint32_t K,
 // over original_data[0..K) and recovery_data[0..R), overflow-safe bounding-box overlap proof,
 // and exact error-code precedence (shard null/alignment/wraparound -> workspace -> overlap).
 CHEETAH_NOINLINE_NOVEC
-CheetahResult preflight_and_stage_encode_small(const CheetahPlan* plan,
-                                               size_t buffer_bytes,
-                                               size_t req_ws,
-                                               const void* const* original_data,
-                                               void* const* recovery_data,
-                                               void* workspace,
-                                               size_t workspace_bytes,
-                                               const uint8_t**& out_orig,
-                                               uint8_t**& out_rec) noexcept {
+CheetahResult encode_plan_small_staged_fallback(const CheetahPlan* plan,
+                                                size_t buffer_bytes,
+                                                const void* const* original_data,
+                                                void* const* recovery_data,
+                                                uint8_t* ws_base,
+                                                size_t workspace_bytes) noexcept {
+    const uint32_t K = plan->original_count;
+    const uint32_t R = plan->recovery_count;
+    const size_t prefix = plan->staging_prefix_bytes;
+    CheckedWorkspaceLayout stage_lay(ws_base, prefix);
+    const uint8_t** staged_orig = stage_lay.alloc_array<const uint8_t*>(K);
+    uint8_t** staged_rec = stage_lay.alloc_array<uint8_t*>(R);
+    if (stage_lay.overflow) [[unlikely]] {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+    for (uint32_t i = 0u; i < K; ++i) {
+        staged_orig[i] = static_cast<const uint8_t*>(original_data[i]);
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        staged_rec[r] = static_cast<uint8_t*>(recovery_data[r]);
+    }
+    uint8_t* codec_ws_ptr = (workspace_bytes > prefix) ? (ws_base + prefix) : nullptr;
+    const size_t codec_ws_len = workspace_bytes - prefix;
+    NonOwningWorkspaceView view(codec_ws_ptr, codec_ws_len);
+    try {
+        CodecStatus st = CodecStatus::Ok;
+        if (plan->pool) {
+            std::lock_guard<std::mutex> lk(plan->pool_mutex);
+            st = plan->codec->encode(staged_orig, staged_rec, buffer_bytes, view.ws,
+                                     plan->pool.get());
+        } else {
+            st = plan->codec->encode(staged_orig, staged_rec, buffer_bytes, view.ws, nullptr);
+        }
+        return map_codec_status(st);
+    } catch (const std::bad_alloc&) {
+        return CHEETAH_OUT_OF_MEMORY;
+    } catch (...) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC
+CheetahResult encode_plan_small(const CheetahPlan* plan,
+                                size_t buffer_bytes,
+                                const void* const* original_data,
+                                void* const* recovery_data,
+                                void* workspace,
+                                size_t workspace_bytes) noexcept {
     using namespace cheetah_core::overlap;
     const uint32_t K = plan->original_count;
     const uint32_t R = plan->recovery_count;
     const size_t prefix = plan->staging_prefix_bytes;
+    const size_t raw_codec_ws = plan->codec->workspace_bytes(buffer_bytes);
+    size_t codec_ws = 0u;
+    size_t req_ws = 0u;
+    if (!checked_align64_sz(raw_codec_ws, codec_ws) ||
+        !checked_add_sz(prefix, codec_ws, req_ws) || req_ws == 0u) [[unlikely]] {
+        return CHEETAH_INVALID_SIZE;
+    }
 
     if (!original_data || !recovery_data) [[unlikely]] {
         return CHEETAH_INVALID_ARGUMENT;
@@ -1554,45 +1600,6 @@ CheetahResult preflight_and_stage_encode_small(const CheetahPlan* plan,
     }
 
     uint8_t* ws_base = static_cast<uint8_t*>(workspace);
-    CheckedWorkspaceLayout stage_lay(ws_base, prefix);
-    const uint8_t** staged_orig = stage_lay.alloc_array<const uint8_t*>(K);
-    uint8_t** staged_rec = stage_lay.alloc_array<uint8_t*>(R);
-    if (stage_lay.overflow) [[unlikely]] {
-        return CHEETAH_INTERNAL_ERROR;
-    }
-    std::memcpy(staged_orig, stack_orig, static_cast<size_t>(K) * sizeof(const uint8_t*));
-    std::memcpy(staged_rec, stack_rec, static_cast<size_t>(R) * sizeof(uint8_t*));
-    out_orig = staged_orig;
-    out_rec = staged_rec;
-    return CHEETAH_SUCCESS;
-}
-
-CHEETAH_NOINLINE_NOVEC
-CheetahResult encode_plan_small(const CheetahPlan* plan,
-                                size_t buffer_bytes,
-                                const void* const* original_data,
-                                void* const* recovery_data,
-                                void* workspace,
-                                size_t workspace_bytes) noexcept {
-    const size_t prefix = plan->staging_prefix_bytes;
-    const size_t raw_codec_ws = plan->codec->workspace_bytes(buffer_bytes);
-    size_t codec_ws = 0u;
-    size_t req_ws = 0u;
-    if (!checked_align64_sz(raw_codec_ws, codec_ws) ||
-        !checked_add_sz(prefix, codec_ws, req_ws) || req_ws == 0u) [[unlikely]] {
-        return CHEETAH_INVALID_SIZE;
-    }
-
-    const uint8_t** staged_orig = nullptr;
-    uint8_t** staged_rec = nullptr;
-    const CheetahResult vrc = preflight_and_stage_encode_small(
-        plan, buffer_bytes, req_ws, original_data, recovery_data,
-        workspace, workspace_bytes, staged_orig, staged_rec);
-    if (vrc != CHEETAH_SUCCESS) [[unlikely]] {
-        return vrc;
-    }
-
-    uint8_t* ws_base = static_cast<uint8_t*>(workspace);
     uint8_t* codec_ws_ptr = (workspace_bytes > prefix) ? (ws_base + prefix) : nullptr;
     const size_t codec_ws_len = workspace_bytes - prefix;
     NonOwningWorkspaceView view(codec_ws_ptr, codec_ws_len);
@@ -1601,26 +1608,23 @@ CheetahResult encode_plan_small(const CheetahPlan* plan,
         CodecStatus st = CodecStatus::Ok;
         if (plan->pool) {
             std::lock_guard<std::mutex> lk(plan->pool_mutex);
-            st = plan->codec->encode_prevalidated(staged_orig, original_data, staged_rec,
+            st = plan->codec->encode_prevalidated(stack_orig, original_data, stack_rec,
                                                   recovery_data, buffer_bytes, view.ws,
                                                   plan->pool.get());
-            if (st == CodecStatus::UnsupportedConfig) {
-                st = plan->codec->encode(staged_orig, staged_rec, buffer_bytes, view.ws,
-                                         plan->pool.get());
-            }
         } else {
-            st = plan->codec->encode_prevalidated(staged_orig, original_data, staged_rec,
+            st = plan->codec->encode_prevalidated(stack_orig, original_data, stack_rec,
                                                   recovery_data, buffer_bytes, view.ws, nullptr);
-            if (st == CodecStatus::UnsupportedConfig) {
-                st = plan->codec->encode(staged_orig, staged_rec, buffer_bytes, view.ws, nullptr);
-            }
         }
-        return map_codec_status(st);
+        if (st != CodecStatus::UnsupportedConfig) [[likely]] {
+            return map_codec_status(st);
+        }
     } catch (const std::bad_alloc&) {
         return CHEETAH_OUT_OF_MEMORY;
     } catch (...) {
         return CHEETAH_INTERNAL_ERROR;
     }
+    return encode_plan_small_staged_fallback(
+        plan, buffer_bytes, original_data, recovery_data, ws_base, workspace_bytes);
 }
 
 CHEETAH_NOINLINE_NOVEC

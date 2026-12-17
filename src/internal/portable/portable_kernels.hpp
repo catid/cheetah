@@ -138,17 +138,32 @@ struct PortableKernelTable {
 };
 
 const PortableKernelTable& get_portable_kernels_scalar() noexcept;
+void gf8_mac_rmw_4out_scalar(uint8_t* const dsts[4], uint32_t num_dst,
+                             const uint8_t* const* srcs, uint32_t num_src,
+                             const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 const PortableKernelTable& get_portable_kernels_ssse3() noexcept;
 const PortableKernelTable& get_portable_kernels_avx2() noexcept;
+void gf8_mac_rmw_4out_ssse3(uint8_t* const dsts[4], uint32_t num_dst,
+                            const uint8_t* const* srcs, uint32_t num_src,
+                            const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
+void gf8_mac_rmw_4out_avx2(uint8_t* const dsts[4], uint32_t num_dst,
+                           const uint8_t* const* srcs, uint32_t num_src,
+                           const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
 # if defined(CHEETAH_HAS_AVX512_PORTABLE)
 const PortableKernelTable& get_portable_kernels_avx512() noexcept;
+void gf8_mac_rmw_4out_avx512(uint8_t* const dsts[4], uint32_t num_dst,
+                             const uint8_t* const* srcs, uint32_t num_src,
+                             const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
 # endif
 #endif
 
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
 const PortableKernelTable& get_portable_kernels_neon() noexcept;
+void gf8_mac_rmw_4out_neon(uint8_t* const dsts[4], uint32_t num_dst,
+                           const uint8_t* const* srcs, uint32_t num_src,
+                           const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
 #endif
 
 }  // namespace cheetah_core::portable

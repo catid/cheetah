@@ -3231,6 +3231,29 @@ struct PortableKernelImpl {
         return kTable;
     }
 
+    static CHEETAH_NOINLINE void gf8_mac_rmw_4out(uint8_t* const dsts[4],
+                                                  uint32_t num_dst,
+                                                  const uint8_t* const* srcs,
+                                                  uint32_t num_src,
+                                                  const uint8_t* row_major_mat,
+                                                  bool row0_is_ones,
+                                                  size_t len) noexcept {
+        if (num_dst == 0u || num_src == 0u || len == 0u) return;
+        alignas(64) uint8_t tmp_out[4][256];
+        uint8_t* tmp_ptrs[4] = {tmp_out[0], tmp_out[1], tmp_out[2], tmp_out[3]};
+        const uint8_t* sub_srcs[8];
+        for (size_t pos = 0u; pos < len; pos += size_t{256u}) {
+            const size_t rem = len - pos;
+            const size_t slen = (rem < size_t{256u}) ? rem : size_t{256u};
+            for (uint32_t u = 0u; u < num_src; ++u) sub_srcs[u] = srcs[u] + pos;
+            Ops::gf8_matmul_4out(tmp_ptrs, num_dst, sub_srcs, num_src, row_major_mat,
+                                 row0_is_ones, false, 0u, slen);
+            for (uint32_t r = 0u; r < num_dst; ++r) {
+                Ops::xor_buf(dsts[r] + pos, tmp_out[r], slen);
+            }
+        }
+    }
+
     // ========================================================================
     // Part 3: Shard-EC Kernel Table (Exact 5-ISA Bit-For-Bit Parity)
     // ========================================================================

@@ -26,7 +26,7 @@ struct R0DirectByteCmpSec {
     CHEETAH_FORCE_INLINE uint8_t xor_cmp_or_reduce(const uint8_t* a,
                                                   const uint8_t* b,
                                                   size_t len) const noexcept {
-        return (len != 0u && std::memcmp(a, b, len) != 0) ? uint8_t{1u} : uint8_t{0u};
+        return r0_kns::xor_cmp_or_reduce(a, b, len);
     }
 };
 inline constexpr R0DirectByteCmpSec kR0DirectByteCmpSec{};
@@ -39,7 +39,11 @@ inline bool r0_should_use_nt(uint32_t N,
                              PinnedThreadPool* pool) noexcept {
     if (shard_bytes < size_t{65536u} || N == 0u) return false;
     const bool is_mt = (pool != nullptr && pool->num_threads() > 1u);
-    const uint32_t eff_ccds = is_mt ? std::max<uint32_t>(1u, pool->num_active_ccds()) : 1u;
+    if (!is_mt) {
+        return (shard_bytes >= size_t{262144u}) ||
+               (shard_bytes >= size_t{65536u} && N >= 12u);
+    }
+    const uint32_t eff_ccds = std::max<uint32_t>(1u, pool->num_active_ccds());
     const uint64_t per_ccd = static_cast<uint64_t>(hw_l3_per_ccd);
     const uint64_t ccd_cnt = static_cast<uint64_t>(eff_ccds);
     if (per_ccd == 0ULL || ccd_cnt > std::numeric_limits<uint64_t>::max() / per_ccd) {
@@ -48,12 +52,7 @@ inline bool r0_should_use_nt(uint32_t N,
     const uint64_t team_l3_bytes = ccd_cnt * per_ccd;
     const uint64_t half_l3 = team_l3_bytes >> 1u;
     if (half_l3 == 0ULL) return false;
-    // Single-threaded execution is bounded by single-core L2/RFO concurrency (~4 MiB stripe budget,
-    // where 1T WC streaming wins both warm & cold at S >= 256 KiB); multi-threaded execution
-    // drives aggregate CCD L3 (~270 GB/s), switching to NT stores only above half of team L3.
-    const uint64_t budget =
-        is_mt ? half_l3 : std::min<uint64_t>(half_l3, uint64_t{4u} * 1024u * 1024u - 1ULL);
-    return static_cast<uint64_t>(shard_bytes) > (budget / static_cast<uint64_t>(N));
+    return static_cast<uint64_t>(shard_bytes) > (half_l3 / static_cast<uint64_t>(N));
 }
 
 using r0_kns::copy_shard_avx2;
@@ -2425,7 +2424,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
             return CodecStatus::Ok;
         }
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
-            constexpr size_t kSub = 1024u;
+            constexpr size_t kSub = 4096u;
             alignas(64) uint8_t tmp[kSub];
             const uint8_t* bsrcs[kSourceBatch];
             for (size_t sub = 0u; sub < len; ) {
@@ -2454,7 +2453,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
         const auto* p_rec = static_cast<const uint8_t*>(recovery_data[0]);
         const auto* q_rec = static_cast<const uint8_t*>(recovery_data[1]);
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
-            constexpr size_t kSub = 512u;
+            constexpr size_t kSub = 2048u;
             alignas(64) uint8_t tmp_p[kSub];
             alignas(64) uint8_t tmp_q[kSub];
             const uint8_t* bsrcs[kSourceBatch];
@@ -2483,39 +2482,76 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
     }
 
     // Single parallel dispatch over full shard_bytes (OPT-1): 100% stack-resident (0B WS!).
-    run_matmul_2d_parallel(
-        cfg_.K, cfg_.M, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-            constexpr uint32_t kMaxRows = 4u;
-            constexpr size_t kSub = 128u;
-            constexpr uint32_t kSrcBatch = 24u;
-            alignas(64) uint8_t acc[kMaxRows * kSub];
-            alignas(64) uint8_t tmp[kMaxRows * kSub];
-            uint8_t sub_mat[kMaxRows * kSrcBatch];
-            const uint8_t* wsrcs[kSrcBatch];
-            uint8_t* dsts[kMaxRows];
-            uint8_t* tdsts[kMaxRows];
-            for (uint32_t u = 0u; u < kMaxRows; ++u) {
-                dsts[u] = acc + u * kSub;
-                tdsts[u] = tmp + u * kSub;
-            }
-            for (size_t sub = 0u; sub < len; ) {
-                if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                const size_t slen = std::min(kSub, len - sub);
-                const size_t cur = off + sub;
-                for (uint32_t dr = 0u; dr < rcnt; dr += kMaxRows) {
+    if (cfg_.K <= 24u) {
+        run_matmul_2d_parallel(
+            cfg_.K, cfg_.M, shard_bytes, pool,
+            [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                constexpr uint32_t kMaxRows = 4u;
+                constexpr size_t kSub = 2048u;
+                alignas(64) uint8_t acc[kMaxRows * kSub];
+                const uint8_t* wsrcs[24];
+                uint8_t* dsts[kMaxRows];
+                for (uint32_t u = 0u; u < kMaxRows; ++u) dsts[u] = acc + u * kSub;
+                for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const uint32_t rows = std::min<uint32_t>(kMaxRows, rcnt - dr);
-                    const uint32_t r_abs = r0 + dr;
-                    if (cfg_.K <= kSrcBatch) {
-                        for (uint32_t j = 0u; j < cfg_.K; ++j) {
-                            wsrcs[j] = static_cast<const uint8_t*>(original_data[j]) + cur;
+                    const size_t slen = std::min(kSub, len - sub);
+                    const size_t cur = off + sub;
+                    for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                        wsrcs[j] = static_cast<const uint8_t*>(original_data[j]) + cur;
+                    }
+                    for (uint32_t dr = 0u; dr < rcnt; dr += kMaxRows) {
+                        if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                        const uint32_t rows = std::min<uint32_t>(kMaxRows, rcnt - dr);
+                        const uint32_t r_abs = r0 + dr;
+                        if (has_col_parity_mat_ && r_abs == 0u && rows == cfg_.M &&
+                            (slen & size_t{63u}) == 0u) {
+                            r0_kns::gf256_encode_1pass_pretransposed(
+                                dsts, rows, wsrcs, cfg_.K, col_parity_mat_, 0u, slen,
+                                row0_ones_, col0_ones_);
+                        } else {
+                            gf256_matmul_dispatch_range(
+                                dsts, rows, wsrcs, cfg_.K,
+                                parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, 0u, slen,
+                                kSub, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
+                                /*col0_is_ones=*/col0_ones_);
                         }
-                        gf256_matmul_dispatch_range(
-                            dsts, rows, wsrcs, cfg_.K,
-                            parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, 0u, slen,
-                            kSub, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
-                            /*col0_is_ones=*/col0_ones_);
-                    } else {
+                        for (uint32_t u = 0u; u < rows; ++u) {
+                            const auto* rec_u =
+                                static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
+                            if (sec.xor_cmp_or_reduce(dsts[u], rec_u, slen) != 0u) {
+                                mismatch.store(1u, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                    }
+                    sub += slen;
+                }
+            });
+    } else {
+        run_matmul_2d_parallel(
+            cfg_.K, cfg_.M, shard_bytes, pool,
+            [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                constexpr uint32_t kMaxRows = 4u;
+                constexpr size_t kSub = 512u;
+                constexpr uint32_t kSrcBatch = 24u;
+                alignas(64) uint8_t acc[kMaxRows * kSub];
+                alignas(64) uint8_t tmp[kMaxRows * kSub];
+                uint8_t sub_mat[kMaxRows * kSrcBatch];
+                const uint8_t* wsrcs[kSrcBatch];
+                uint8_t* dsts[kMaxRows];
+                uint8_t* tdsts[kMaxRows];
+                for (uint32_t u = 0u; u < kMaxRows; ++u) {
+                    dsts[u] = acc + u * kSub;
+                    tdsts[u] = tmp + u * kSub;
+                }
+                for (size_t sub = 0u; sub < len; ) {
+                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                    const size_t slen = std::min(kSub, len - sub);
+                    const size_t cur = off + sub;
+                    for (uint32_t dr = 0u; dr < rcnt; dr += kMaxRows) {
+                        if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                        const uint32_t rows = std::min<uint32_t>(kMaxRows, rcnt - dr);
+                        const uint32_t r_abs = r0 + dr;
                         for (uint32_t jb = 0u; jb < cfg_.K; jb += kSrcBatch) {
                             const uint32_t jcnt = std::min<uint32_t>(kSrcBatch, cfg_.K - jb);
                             for (uint32_t u = 0u; u < jcnt; ++u) {
@@ -2536,19 +2572,19 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                                 }
                             }
                         }
-                    }
-                    for (uint32_t u = 0u; u < rows; ++u) {
-                        const auto* rec_u =
-                            static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
-                        if (sec.xor_cmp_or_reduce(dsts[u], rec_u, slen) != 0u) {
-                            mismatch.store(1u, std::memory_order_relaxed);
-                            return;
+                        for (uint32_t u = 0u; u < rows; ++u) {
+                            const auto* rec_u =
+                                static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
+                            if (sec.xor_cmp_or_reduce(dsts[u], rec_u, slen) != 0u) {
+                                mismatch.store(1u, std::memory_order_relaxed);
+                                return;
+                            }
                         }
                     }
+                    sub += slen;
                 }
-                sub += slen;
-            }
-        });
+            });
+    }
     out_match = (mismatch.load(std::memory_order_acquire) == 0u);
     return CodecStatus::Ok;
 }
@@ -3270,7 +3306,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
             return CodecStatus::Ok;
         }
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
-            constexpr size_t kSub = 1024u;
+            constexpr size_t kSub = 4096u;
             alignas(64) uint8_t tmp[kSub];
             const uint8_t* bsrcs[kSourceBatch];
             for (size_t sub = 0u; sub < len; ) {
@@ -3296,41 +3332,69 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
     }
 
     if (cfg_.K <= kDirectGF16VerifyStackMaxK) {
-        // Single parallel dispatch over full shard_bytes (OPT-1) with 5-row GF16 tiles (0B WS!).
-        run_matmul_2d_parallel(
-            cfg_.K, cfg_.M, shard_bytes, pool,
-            [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                constexpr uint32_t kMaxRows = 4u;
-                constexpr size_t kSub = 128u;
-                constexpr uint32_t kSrcBatch = 16u;
-                alignas(64) uint8_t acc[kMaxRows * kSub];
-                alignas(64) uint8_t tmp[kMaxRows * kSub];
-                uint16_t sub_mat[kMaxRows * kSrcBatch];
-                const uint8_t* wsrcs[kSrcBatch];
-                uint8_t* dst5[kMaxRows];
-                uint8_t* tdst5[kMaxRows];
-                for (uint32_t u = 0u; u < kMaxRows; ++u) {
-                    dst5[u] = acc + u * kSub;
-                    tdst5[u] = tmp + u * kSub;
-                }
-                for (size_t sub = 0u; sub < len; ) {
-                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const size_t slen = std::min(kSub, len - sub);
-                    const size_t cur = off + sub;
-                    for (uint32_t dr = 0u; dr < rcnt; dr += kMaxRows) {
+        if (cfg_.K <= 16u) {
+            run_matmul_2d_parallel(
+                cfg_.K, cfg_.M, shard_bytes, pool,
+                [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                    constexpr uint32_t kMaxRows = 4u;
+                    constexpr size_t kSub = 2048u;
+                    alignas(64) uint8_t acc[kMaxRows * kSub];
+                    const uint8_t* wsrcs[16];
+                    uint8_t* dst5[kMaxRows];
+                    for (uint32_t u = 0u; u < kMaxRows; ++u) dst5[u] = acc + u * kSub;
+                    for (size_t sub = 0u; sub < len; ) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                        const uint32_t rows = std::min<uint32_t>(kMaxRows, rcnt - dr);
-                        const uint32_t r_abs = r0 + dr;
-                        if (cfg_.K <= kSrcBatch) {
-                            for (uint32_t j = 0u; j < cfg_.K; ++j) {
-                                wsrcs[j] = static_cast<const uint8_t*>(original_data[j]) + cur;
-                            }
+                        const size_t slen = std::min(kSub, len - sub);
+                        const size_t cur = off + sub;
+                        for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                            wsrcs[j] = static_cast<const uint8_t*>(original_data[j]) + cur;
+                        }
+                        for (uint32_t dr = 0u; dr < rcnt; dr += kMaxRows) {
+                            if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                            const uint32_t rows = std::min<uint32_t>(kMaxRows, rcnt - dr);
+                            const uint32_t r_abs = r0 + dr;
                             gf65536_matmul_dispatch_range(
                                 dst5, rows, wsrcs, cfg_.K,
                                 parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, alpha_, 0u,
                                 slen, planar_altmap_, kSub, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
                                 /*col0_is_ones=*/col0_ones_);
-                        } else {
+                            for (uint32_t u = 0u; u < rows; ++u) {
+                                const auto* rec_u =
+                                    static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
+                                if (sec.xor_cmp_or_reduce(dst5[u], rec_u, slen) != 0u) {
+                                    mismatch.store(1u, std::memory_order_relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                        sub += slen;
+                    }
+                });
+        } else {
+            run_matmul_2d_parallel(
+                cfg_.K, cfg_.M, shard_bytes, pool,
+                [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                    constexpr uint32_t kMaxRows = 4u;
+                    constexpr size_t kSub = 512u;
+                    constexpr uint32_t kSrcBatch = 16u;
+                    alignas(64) uint8_t acc[kMaxRows * kSub];
+                    alignas(64) uint8_t tmp[kMaxRows * kSub];
+                    uint16_t sub_mat[kMaxRows * kSrcBatch];
+                    const uint8_t* wsrcs[kSrcBatch];
+                    uint8_t* dst5[kMaxRows];
+                    uint8_t* tdst5[kMaxRows];
+                    for (uint32_t u = 0u; u < kMaxRows; ++u) {
+                        dst5[u] = acc + u * kSub;
+                        tdst5[u] = tmp + u * kSub;
+                    }
+                    for (size_t sub = 0u; sub < len; ) {
+                        if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                        const size_t slen = std::min(kSub, len - sub);
+                        const size_t cur = off + sub;
+                        for (uint32_t dr = 0u; dr < rcnt; dr += kMaxRows) {
+                            if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                            const uint32_t rows = std::min<uint32_t>(kMaxRows, rcnt - dr);
+                            const uint32_t r_abs = r0 + dr;
                             for (uint32_t jb = 0u; jb < cfg_.K; jb += kSrcBatch) {
                                 const uint32_t jcnt = std::min<uint32_t>(kSrcBatch, cfg_.K - jb);
                                 for (uint32_t u = 0u; u < jcnt; ++u) {
@@ -3353,19 +3417,19 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                                     }
                                 }
                             }
-                        }
-                        for (uint32_t u = 0u; u < rows; ++u) {
-                            const auto* rec_u =
-                                static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
-                            if (sec.xor_cmp_or_reduce(dst5[u], rec_u, slen) != 0u) {
-                                mismatch.store(1u, std::memory_order_relaxed);
-                                return;
+                            for (uint32_t u = 0u; u < rows; ++u) {
+                                const auto* rec_u =
+                                    static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
+                                if (sec.xor_cmp_or_reduce(dst5[u], rec_u, slen) != 0u) {
+                                    mismatch.store(1u, std::memory_order_relaxed);
+                                    return;
+                                }
                             }
                         }
+                        sub += slen;
                     }
-                    sub += slen;
-                }
-            });
+                });
+        }
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
     }
@@ -3382,7 +3446,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
     const uint8_t** srcs_buf = lay.alloc_array<const uint8_t*>(cfg_.K);
     if (lay.overflow || !srcs_buf) return CodecStatus::WorkspaceTooSmall;
 
-    constexpr size_t kBigTile = 512u;
+    constexpr size_t kBigTile = 2048u;
     for (size_t base = 0u; base < shard_bytes; ) {
         if (mismatch.load(std::memory_order_acquire) != 0u) break;
         const size_t cur_len = std::min(kBigTile, shard_bytes - base);

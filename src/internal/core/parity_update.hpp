@@ -101,6 +101,10 @@ void pu_kt_scale1_acc(const ShardECWireDescriptor& desc, const shard_ec::ShardEC
                       uint8_t* dst, const uint8_t* src, size_t len, uint32_t c) noexcept;
 void pu_kt_scale4_acc(const ShardECWireDescriptor& desc, const shard_ec::ShardECKernelTable& kt,
                       uint8_t* const dsts[4], const uint32_t cs[4], const uint8_t* src, size_t len) noexcept;
+void pu_gf8_mac_rmw_4out(uint32_t isa_tier, const shard_ec::ShardECKernelTable& kt,
+                         uint8_t* const dsts[4], uint32_t num_dst,
+                         const uint8_t* const* srcs, uint32_t num_src,
+                         const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
 }  // namespace detail_pu_leaf
 
 }  // namespace cheetah_core::parity_update

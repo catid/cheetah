@@ -11,6 +11,7 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 # include <xmmintrin.h>
 #endif
+#include "regime0/regime0_kernels_gfni.hpp"
 #include "regime2b_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 #include <mutex>
@@ -31,7 +32,11 @@ struct R2bDirectByteCmpSec {
     CHEETAH_FORCE_INLINE uint8_t xor_cmp_or_reduce(const uint8_t* a,
                                                   const uint8_t* b,
                                                   size_t len) const noexcept {
-        return (len != 0u && std::memcmp(a, b, len) != 0) ? uint8_t{1u} : uint8_t{0u};
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+        return cheetah_core::r0_avx512_gfni::xor_cmp_or_reduce(a, b, len);
+#else
+        return cheetah_core::r0_gfni::xor_cmp_or_reduce(a, b, len);
+#endif
     }
 };
 inline constexpr R2bDirectByteCmpSec kR2bDirectByteCmpSec{};

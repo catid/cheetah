@@ -85,6 +85,16 @@ bool gf256_build_cauchy_merged_repair_gfni(uint8_t* merged_mat,
                                            const uint32_t* surv_parity,
                                            uint32_t K) noexcept;
 
+uint8_t xor_cmp_or_reduce(const uint8_t* a, const uint8_t* b, size_t len) noexcept;
+
+void gf256_mac_rmw_4out(uint8_t* const dsts[4],
+                        uint32_t num_dst,
+                        const uint8_t* const* srcs,
+                        uint32_t num_src,
+                        const uint8_t* row_major_mat,
+                        bool row0_is_ones,
+                        size_t len) noexcept;
+
 }  // namespace cheetah_core::r0_gfni
 
 #if defined(CHEETAH_HAS_AVX512_GFNI)
@@ -167,6 +177,16 @@ bool gf256_build_cauchy_merged_repair_gfni(uint8_t* merged_mat,
                                            uint32_t sd,
                                            const uint32_t* surv_parity,
                                            uint32_t K) noexcept;
+
+uint8_t xor_cmp_or_reduce(const uint8_t* a, const uint8_t* b, size_t len) noexcept;
+
+void gf256_mac_rmw_4out(uint8_t* const dsts[4],
+                        uint32_t num_dst,
+                        const uint8_t* const* srcs,
+                        uint32_t num_src,
+                        const uint8_t* row_major_mat,
+                        bool row0_is_ones,
+                        size_t len) noexcept;
 
 }  // namespace cheetah_core::r0_avx512_gfni
 #endif

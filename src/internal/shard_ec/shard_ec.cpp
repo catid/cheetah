@@ -17,6 +17,8 @@
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
 #include "core/shard_layout.hpp"
+#include "portable/portable_kernels.hpp"
+#include "regime0/regime0_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
 namespace cheetah_core::shard_ec {
@@ -6124,7 +6126,7 @@ void fill_projection_weights_chunk(const ShardECModel& model,
                                    size_t abs_off,
                                    size_t sub_len,
                                    uint32_t p0,
-                                   uint8_t (*w_cols)[256]) noexcept {
+                                   uint8_t (*w_cols)[1024]) noexcept {
     const FieldOps& f = model.f;
     const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
     const uint32_t mask = f.mask();
@@ -6225,10 +6227,10 @@ static CHEETAH_NOINLINE void project_syn_slice_range_serial(const ShardECModel& 
                                                             uint8_t* out_cols) noexcept {
     const uint32_t R = model.R;
     const size_t pkt_bytes = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
-    const size_t chunk_cap = (size_t{256u} / pkt_bytes) * pkt_bytes;
+    const size_t chunk_cap = (size_t{1024u} / pkt_bytes) * pkt_bytes;
     const uint8_t (*const lam_pkt)[128] = select_proj_lam_packets(model);
     const uint8_t (*const lam_tail)[64] = kConstProjLam.gf32_tail;
-    alignas(64) uint8_t w_cols[4][256];
+    alignas(64) uint8_t w_cols[4][1024];
     const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
     size_t pos = pos_lo;
     while (pos < pos_hi) {
@@ -15816,6 +15818,57 @@ CHEETAH_NOINLINE void pu_kt_scale4_acc(const ShardECWireDescriptor& desc,
     } else {
         kt.scale4_gf32(dsts, cs, 4u, src, len, desc.tower_alpha, desc.tower_beta, true);
     }
+}
+
+CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
+                                          const shard_ec::ShardECKernelTable& /*kt*/,
+                                          uint8_t* const dsts[4],
+                                          uint32_t num_dst,
+                                          const uint8_t* const* srcs,
+                                          uint32_t num_src,
+                                          const uint8_t* row_major_mat,
+                                          bool row0_is_ones,
+                                          size_t len) noexcept {
+    if (num_dst == 0u || num_src == 0u || len == 0u) return;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (isa_tier == 6u) {
+        cheetah_core::r0_avx512_gfni::gf256_mac_rmw_4out(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
+# endif
+    if (isa_tier == 4u) {
+        cheetah_core::r0_gfni::gf256_mac_rmw_4out(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+    if (isa_tier == 7u || isa_tier == 6u) {
+        portable::gf8_mac_rmw_4out_avx512(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
+# endif
+    if (isa_tier == 3u) {
+        portable::gf8_mac_rmw_4out_avx2(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
+    if (isa_tier == 2u) {
+        portable::gf8_mac_rmw_4out_ssse3(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
+#elif defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+    if (isa_tier == 5u) {
+        portable::gf8_mac_rmw_4out_neon(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
+#endif
+    portable::gf8_mac_rmw_4out_scalar(
+        dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
 }
 
 }  // namespace cheetah_core::parity_update::detail_pu_leaf
