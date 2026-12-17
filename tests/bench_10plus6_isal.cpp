@@ -228,16 +228,38 @@ void build_random_patterns(RandomPattern16 pats[16]) noexcept {
 }
 
 #if CHEETAH_BENCH_HAS_ISAL
-void* resolve_mbin_target(void* fn_addr) noexcept {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(fn_addr);
-    if (p[0] == 0xf3u && p[1] == 0x0fu && p[2] == 0x1eu && p[3] == 0xfau) p += 4;
-    if (p[0] == 0xffu && p[1] == 0x25u) {
-        int32_t disp = 0;
-        std::memcpy(&disp, p + 2, 4u);
-        void* const* slot = reinterpret_cast<void* const*>(p + 6 + disp);
-        return *slot;
+struct MbinTarget {
+    void* target;
+    uint32_t hops;
+};
+
+// Follow up to 4 RIP-relative indirect jump hops ([endbr64] [bnd/ds] jmpq *disp32(%rip))
+// so runtime multibinary verification succeeds identically for static libisal.a (1 hop)
+// and shared libisal.so via PLT/GOT stubs (1-2 hops).
+MbinTarget resolve_mbin_target(void* fn_addr) noexcept {
+    void* cur = fn_addr;
+    uint32_t hops = 0u;
+    while (cur != nullptr && hops < 4u) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(cur);
+        if (p[0] == 0xf3u && p[1] == 0x0fu && p[2] == 0x1eu && p[3] == 0xfau) {
+            p += 4;  // endbr64
+        }
+        if (p[0] == 0xf2u || p[0] == 0x3eu) {
+            p += 1;  // optional bnd / branch-hint prefix on PLT indirect jump
+        }
+        if (p[0] == 0xffu && p[1] == 0x25u) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 2, 4u);
+            void* const* slot = reinterpret_cast<void* const*>(p + 6 + disp);
+            void* next = *slot;
+            if (next == nullptr || next == cur) break;
+            cur = next;
+            ++hops;
+            continue;
+        }
+        break;
     }
-    return nullptr;
+    return MbinTarget{cur, hops};
 }
 
 struct IsalTier {
@@ -404,6 +426,11 @@ int main(int argc, char** argv) {
     std::printf("=== Cheetah v1.1 vs Intel ISA-L 10+6 (K=10, R=6, N=16) Storage Shootout ===\n");
     std::printf("Allowed CPUs discovered: %zu (1T pinned to CPU %d; MT=%uT pinned to %u CPUs)\n",
                 initial_cpus.size(), initial_cpus[0], eff_mt, eff_mt);
+    std::printf(
+        "[Methodology Note] goodput_gbs (stripe_10S_GBs) reports stripe-equivalent K*S/p50 (10*S/p50) "
+        "across all ops (including 1-shard update_parity [8*S physical I/O] and update_parity_delta "
+        "[7*S physical I/O]). ISA-L decode rows (repair_1loss, decode_6loss, decode_random) include "
+        "online 10x10 gf_invert_matrix + ec_init_tables per stripe call.\n");
 
 #if !CHEETAH_BENCH_HAS_ISAL
     std::printf("NOTE: Built without libisal (CHEETAH_BENCH_HAS_ISAL=0); running Cheetah tiers only.\n");
@@ -426,18 +453,28 @@ int main(int argc, char** argv) {
         ec_encode_data_update(64, kK, kR, 0, g_auto, dptrs[0], cptrs);
         (void)xor_gen(3, 64, xptrs);
 
-        void* t_init = resolve_mbin_target(reinterpret_cast<void*>(&ec_init_tables));
-        void* t_enc  = resolve_mbin_target(reinterpret_cast<void*>(&ec_encode_data));
-        void* t_upd  = resolve_mbin_target(reinterpret_cast<void*>(&ec_encode_data_update));
-        void* t_xor  = resolve_mbin_target(reinterpret_cast<void*>(&xor_gen));
+        const MbinTarget t_init = resolve_mbin_target(reinterpret_cast<void*>(&ec_init_tables));
+        const MbinTarget t_enc  = resolve_mbin_target(reinterpret_cast<void*>(&ec_encode_data));
+        const MbinTarget t_upd  = resolve_mbin_target(reinterpret_cast<void*>(&ec_encode_data_update));
+        const MbinTarget t_xor  = resolve_mbin_target(reinterpret_cast<void*>(&xor_gen));
 
         const bool has_512_gfni = cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI);
         if (has_512_gfni) {
+            // Prime direct ISA-specific symbols once as well so lazy PLT slots in shared-libisal
+            // builds resolve to their target code bodies before comparing resolved addresses.
             ec_init_tables_gfni(kK, kR, &a[kK * kK], g_gfni);
+            ec_encode_data_avx512_gfni(64, kK, kR, g_gfni, dptrs, cptrs);
+            ec_encode_data_update_avx512_gfni(64, kK, kR, 0, g_gfni, dptrs[0], cptrs);
+            (void)xor_gen_avx512(3, 64, xptrs);
+
+            const MbinTarget r_enc = resolve_mbin_target(reinterpret_cast<void*>(&ec_encode_data_avx512_gfni));
+            const MbinTarget r_upd = resolve_mbin_target(reinterpret_cast<void*>(&ec_encode_data_update_avx512_gfni));
+            const MbinTarget r_xor = resolve_mbin_target(reinterpret_cast<void*>(&xor_gen_avx512));
+
             const bool ok_tbl = (std::memcmp(g_auto, g_gfni, sizeof(g_auto)) == 0);
-            const bool ok_enc = (t_enc == reinterpret_cast<void*>(&ec_encode_data_avx512_gfni));
-            const bool ok_upd = (t_upd == reinterpret_cast<void*>(&ec_encode_data_update_avx512_gfni));
-            const bool ok_xor = (t_xor == reinterpret_cast<void*>(&xor_gen_avx512));
+            const bool ok_enc = (t_enc.hops >= 1u && t_enc.target != nullptr && t_enc.target == r_enc.target);
+            const bool ok_upd = (t_upd.hops >= 1u && t_upd.target != nullptr && t_upd.target == r_upd.target);
+            const bool ok_xor = (t_xor.hops >= 1u && t_xor.target != nullptr && t_xor.target == r_xor.target);
             std::printf(
                 "[ISA-L Assembly Audit] ec_init_tables->gfni=%s | ec_encode_data->ec_encode_data_avx512_gfni "
                 "(gf_6vect_dot_prod_avx512_gfni)=%s | ec_encode_data_update->avx512_gfni=%s | xor_gen->avx512=%s\n",
@@ -447,7 +484,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
         } else {
-            std::printf("[ISA-L Assembly Audit] Host lacks AVX512_GFNI; runtime target=%p\n", t_enc);
+            std::printf("[ISA-L Assembly Audit] Host lacks AVX512_GFNI; runtime target=%p (hops=%u)\n",
+                        (t_enc.hops >= 1u) ? t_enc.target : nullptr, t_enc.hops);
             (void)t_init;
         }
     }
@@ -529,18 +567,27 @@ int main(int argc, char** argv) {
                     cli.smoke ? 1u : ((S <= 65536u && cmode == "warm") ? 8u : ((S <= 262144u && cmode == "warm") ? 4u : 1u));
 
                 // Allocate 64B-aligned slabs for data, parity, recovered output, and update new_data/delta.
-                const size_t data_slab_b = rot * kK * S;
-                const size_t par_slab_b  = rot * kR * S;
-                auto* data_slab = static_cast<uint8_t*>(cheetah_alloc_aligned(data_slab_b));
-                auto* par_slab  = static_cast<uint8_t*>(cheetah_alloc_aligned(par_slab_b));
-                auto* rec_slab  = static_cast<uint8_t*>(cheetah_alloc_aligned(rot * kR * S));
-                auto* new0_slab = static_cast<uint8_t*>(cheetah_alloc_aligned(rot * S));
-                auto* del0_slab = static_cast<uint8_t*>(cheetah_alloc_aligned(rot * S));
-                auto* scratch_delta = static_cast<uint8_t*>(cheetah_alloc_aligned(std::max<size_t>(S, 32u * 32768u)));
+                // Size scratch_delta dynamically for arbitrary --threads (tid < nt, 32 KiB per worker)
+                // and pre-touch every page of every slab before timing to prevent first-touch page faults.
+                const size_t data_slab_b     = rot * kK * S;
+                const size_t par_slab_b      = rot * kR * S;
+                const size_t rec_slab_b      = rot * kR * S;
+                const size_t upd_slab_b      = rot * S;
+                const size_t scratch_delta_b =
+                    std::max<size_t>(S, static_cast<size_t>(std::max<uint32_t>(1u, nt)) * 32768u);
+                auto* data_slab     = static_cast<uint8_t*>(cheetah_alloc_aligned(data_slab_b));
+                auto* par_slab      = static_cast<uint8_t*>(cheetah_alloc_aligned(par_slab_b));
+                auto* rec_slab      = static_cast<uint8_t*>(cheetah_alloc_aligned(rec_slab_b));
+                auto* new0_slab     = static_cast<uint8_t*>(cheetah_alloc_aligned(upd_slab_b));
+                auto* del0_slab     = static_cast<uint8_t*>(cheetah_alloc_aligned(upd_slab_b));
+                auto* scratch_delta = static_cast<uint8_t*>(cheetah_alloc_aligned(scratch_delta_b));
                 if (!data_slab || !par_slab || !rec_slab || !new0_slab || !del0_slab || !scratch_delta) {
                     std::fprintf(stderr, "ERROR: Slab allocation failed at S=%zu rot=%zu\n", S, rot);
                     return 1;
                 }
+                std::memset(par_slab, 0, par_slab_b);
+                std::memset(rec_slab, 0, rec_slab_b);
+                std::memset(scratch_delta, 0, scratch_delta_b);
 
                 fill_prng(data_slab, kK * S, 0x10060000ULL + S);
                 for (size_t sl = 1u; sl < rot; ++sl) {
@@ -1064,13 +1111,13 @@ int main(int argc, char** argv) {
                 cheetah_free_aligned(data_slab);
 
                 // Print live progress summary for this (nt, cmode, S) block
-                std::printf("\n--- [10+6 | %s | %uT | S=%zu KiB (rot=%zu)] ---\n",
+                std::printf("\n--- [10+6 | %s | %uT | S=%zu KiB (rot=%zu) | stripe_10S_GBs = 10*S/p50] ---\n",
                             cmode.c_str(), nt, S / 1024u, rot);
-                std::printf("%-20s %-18s %-12s %8s %11s %12s\n",
-                            "op", "codec", "isa_tier", "chunk", "p50_us", "goodput_GBs");
+                std::printf("%-20s %-18s %-12s %8s %11s %15s\n",
+                            "op", "codec", "isa_tier", "chunk", "p50_us", "stripe_10S_GBs");
                 for (const auto& r : all_rows) {
                     if (r.threads == nt && r.cache_mode == cmode && r.shard_bytes == S) {
-                        std::printf("%-20s %-18s %-12s %8zu %11.3f %12.4f\n",
+                        std::printf("%-20s %-18s %-12s %8zu %11.3f %15.4f\n",
                                     r.op.c_str(), r.codec.c_str(), r.isa_tier.c_str(),
                                     r.chunk_bytes, r.p50_us, r.goodput_gbs);
                     }

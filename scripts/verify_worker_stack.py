@@ -17,6 +17,9 @@ units, enforcing:
 
 from __future__ import annotations
 
+import contextlib
+import io
+
 import argparse
 import re
 import subprocess
@@ -475,6 +478,18 @@ def audit_worker_stacks(
     build_dir: Path,
     max_worker_bytes: int = FROZEN_MAX_WORKER_STACK_BYTES,
 ) -> Tuple[bool, int, List[str], List[str]]:
+    if isinstance(max_worker_bytes, bool) or not isinstance(max_worker_bytes, int) or max_worker_bytes <= 0:
+        return False, 0, [f"Invalid max_worker_bytes={max_worker_bytes!r} (must be positive int)"], []
+    if max_worker_bytes > FROZEN_MAX_WORKER_STACK_BYTES:
+        return (
+            False,
+            0,
+            [
+                f"Ratchet violation (AGENTS.md Rule 4): max_worker_bytes={max_worker_bytes} "
+                f"exceeds frozen ceiling {FROZEN_MAX_WORKER_STACK_BYTES} B"
+            ],
+            [],
+        )
     pairs, errors = discover_tu_pairs(build_dir)
     if errors:
         return False, 0, errors, []
@@ -1062,9 +1077,30 @@ def run_self_test() -> int:
         if ok:
             raise AssertionError("Self-test #6 (missing .su file) failed to reject!")
 
+    # 7. Fail-closed ratchet ceiling & removed --allow-loosen backdoor -> FAIL CLOSED
+    ok_r1, _, errs_r1, _ = audit_worker_stacks(Path("."), FROZEN_MAX_WORKER_STACK_BYTES + 1)
+    if ok_r1 or not any("Ratchet violation" in e for e in errs_r1):
+        raise AssertionError("Self-test #7a (audit_worker_stacks > 12,288 B) failed to reject!")
+    ok_r2, _, _, _ = audit_worker_stacks(Path("."), 0)
+    if ok_r2:
+        raise AssertionError("Self-test #7b (audit_worker_stacks <= 0) failed to reject!")
+    with contextlib.redirect_stderr(io.StringIO()):
+        if main(["--max-worker-bytes", str(FROZEN_MAX_WORKER_STACK_BYTES + 1)]) == 0:
+            raise AssertionError("Self-test #7c (CLI --max-worker-bytes 12289) failed to reject!")
+        if main(["--max-worker-bytes", "0"]) == 0:
+            raise AssertionError("Self-test #7d (CLI --max-worker-bytes 0) failed to reject!")
+        loosen_rejected = False
+        try:
+            rc_l = main(["--allow-loosen", "--max-worker-bytes", "99999"])
+            loosen_rejected = (rc_l != 0)
+        except SystemExit as exc:
+            loosen_rejected = (exc.code != 0)
+    if not loosen_rejected:
+        raise AssertionError("Self-test #7e (--allow-loosen backdoor) failed to reject!")
+
     print(
-        "[PASS] verify_worker_stack.py --self-test: all 6 positive & negative call-graph, "
-        "indirect kernel-table, VLA, recursion, and missing-.su self-tests passed!"
+        "[PASS] verify_worker_stack.py --self-test: all 7 positive & negative call-graph, "
+        "indirect kernel-table, VLA, recursion, missing-.su, and ratchet-ceiling self-tests passed!"
     )
     return 0
 
@@ -1090,12 +1126,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--max-worker-bytes",
         type=int,
         default=FROZEN_MAX_WORKER_STACK_BYTES,
-        help=f"Maximum allowed active worker stack bytes (default & ceiling: {FROZEN_MAX_WORKER_STACK_BYTES})",
-    )
-    ap.add_argument(
-        "--allow-loosen",
-        action="store_true",
-        help="Explicit QA override allowing --max-worker-bytes > 12288 (for diagnostic exploration only)",
+        help=f"Maximum allowed active worker stack bytes (default & hard ceiling: {FROZEN_MAX_WORKER_STACK_BYTES})",
     )
     ap.add_argument(
         "--self-test",
@@ -1107,7 +1138,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.max_worker_bytes <= 0:
         print("[FAIL] --max-worker-bytes must be positive", file=sys.stderr)
         return 1
-    if args.max_worker_bytes > FROZEN_MAX_WORKER_STACK_BYTES and not args.allow_loosen:
+    if args.max_worker_bytes > FROZEN_MAX_WORKER_STACK_BYTES:
         print(
             f"[FAIL] Ratchet violation: --max-worker-bytes={args.max_worker_bytes} exceeds frozen "
             f"ceiling {FROZEN_MAX_WORKER_STACK_BYTES} B (AGENTS.md Rule 4)",

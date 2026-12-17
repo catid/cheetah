@@ -376,7 +376,8 @@ def pack_gf16_planes_to_shard(
         s = n_bulk_pkts * 32
         out.extend(lo[s : s + h])
         out.extend(hi[s : s + h])
-    assert len(out) == layout.total_bytes
+    if len(out) != layout.total_bytes:
+        raise RuntimeError(f"Packed shard length {len(out)} != {layout.total_bytes}")
     return bytes(out)
 
 
@@ -437,7 +438,8 @@ def pack_gf32_planes_to_shard(
                 out.extend(planes[p][s : s + 16])
             for p in range(4):
                 out.extend(planes[p][s + 16 : s + 16 + h])
-    assert len(out) == layout.total_bytes
+    if len(out) != layout.total_bytes:
+        raise RuntimeError(f"Packed shard length {len(out)} != {layout.total_bytes}")
     return bytes(out)
 
 
@@ -877,11 +879,14 @@ def run_self_test(repo_root: Optional[Path] = None) -> int:
             raise AssertionError(f"kCantor8 F_4 pairing broken at stage pair {j}")
 
     for x in (1, 0x02, 0x53, 0xD7, 0xFF):
-        assert gf8_mul(x, gf8_inv(x)) == 1
+        if gf8_mul(x, gf8_inv(x)) != 1:
+            raise RuntimeError(f"GF(2^8) inverse self-check failed for x=0x{x:02x}")
     for x in (1, 0x0100, 0x20D7, 0xABCD, 0xFFFF):
-        assert gf16_mul(x, gf16_inv(x)) == 1
+        if gf16_mul(x, gf16_inv(x)) != 1:
+            raise RuntimeError(f"GF(2^16) inverse self-check failed for x=0x{x:04x}")
     for x in (1, 0x00010000, 0x12345678, 0xDEADBEEF, 0xFFFFFFFF):
-        assert gf32_mul(x, gf32_inv(x)) == 1
+        if gf32_mul(x, gf32_inv(x)) != 1:
+            raise RuntimeError(f"GF(2^32) inverse self-check failed for x=0x{x:08x}")
 
     tail_cases = [
         ("DIRECT", 8, 1, 17),
@@ -902,7 +907,8 @@ def run_self_test(repo_root: Optional[Path] = None) -> int:
         _, p1 = oracle_encode(eng, d1, k, r, sb)
         _, px = oracle_encode(eng, dx, k, r, sb)
         for r_idx in range(r):
-            assert len(p0[r_idx]) == sb
+            if len(p0[r_idx]) != sb:
+                raise RuntimeError(f"Oracle parity shard length {len(p0[r_idx])} != {sb}")
             expected_xor = bytes(a ^ b for a, b in zip(p0[r_idx], p1[r_idx]))
             if px[r_idx] != expected_xor:
                 raise AssertionError(f"Tail linearity failed for ({eng}, K={k}, R={r}, S={sb})")
@@ -916,7 +922,8 @@ def run_self_test(repo_root: Optional[Path] = None) -> int:
         p1 = encode_lch(d1, k32, r32, sb, field_bits=32)
         px = encode_lch(dx, k32, r32, sb, field_bits=32)
         for r_idx in range(r32):
-            assert len(p0[r_idx]) == sb
+            if len(p0[r_idx]) != sb:
+                raise RuntimeError(f"Oracle parity shard length {len(p0[r_idx])} != {sb}")
             if px[r_idx] != bytes(a ^ b for a, b in zip(p0[r_idx], p1[r_idx])):
                 raise AssertionError(f"GF(2^32) tail linearity failed at S={sb}")
 

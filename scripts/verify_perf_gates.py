@@ -42,6 +42,7 @@ and Cheetah v1.1 release gates:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import io
 import math
@@ -212,6 +213,36 @@ def extract_struct_fp_slots(stripped_hdr: str) -> List[Tuple[str, bool]]:
     return slots
 
 
+def extract_named_struct_fp_slots(
+    stripped_hdr: str, struct_name: str
+) -> List[Tuple[str, bool]]:
+    """Return [(slot_name, has_default_nullptr)] scoped strictly to `struct <struct_name> { ... }`."""
+    m = re.search(rf"\bstruct\s+{re.escape(struct_name)}\s*\{{", stripped_hdr)
+    if not m:
+        return []
+    depth = 1
+    i = m.end()
+    while i < len(stripped_hdr) and depth > 0:
+        if stripped_hdr[i] == "{":
+            depth += 1
+        elif stripped_hdr[i] == "}":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return []
+    return extract_struct_fp_slots(stripped_hdr[m.end() : i - 1])
+
+
+def is_kernel_table_def_or_init(rel: str) -> bool:
+    """Exclude kernel-table declaration headers and per-ISA table initializer TUs from caller search."""
+    name = Path(rel).name
+    return (
+        rel.endswith(("_kernels.hpp", "_kernel_table.hpp", "portable_kernels_template.hpp"))
+        or "_kernels_" in name
+        or name.startswith("kernels_")
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2. Source Spec-Anchor Verifier (`--check-source`)
 # ---------------------------------------------------------------------------
@@ -280,43 +311,50 @@ def check_source_tree(repo_root: Path) -> Tuple[bool, List[str], List[str]]:
                             f"{rel}:{lineno}: BANNED hot-path {kind} inside SIMD leaf: `{ln.strip()}`"
                         )
 
-    # Check 3: Kernel-table live-caller & non-null required-slot verification
+    # Check 3: Kernel-table live-caller & non-null required-slot verification across ALL 3 canonical tables
     sec_hdr_rel = "src/internal/shard_ec/shard_ec_kernels.hpp"
     pk_hdr_rel = "src/internal/portable/portable_kernels.hpp"
     r2b32_hdr_rel = "src/internal/regime2b/r2b32_kernel_table.hpp"
 
-    for req_hdr in (sec_hdr_rel, pk_hdr_rel, r2b32_hdr_rel):
+    table_specs: Tuple[Tuple[str, str, int], ...] = (
+        ("ShardECKernelTable", sec_hdr_rel, 40),
+        ("PortableKernelTable", pk_hdr_rel, 25),
+        ("R2B32KernelTable", r2b32_hdr_rel, 40),
+    )
+
+    caller_search_files: List[Tuple[str, str]] = [
+        (rel, txt)
+        for rel, txt in stripped_by_rel.items()
+        if rel.startswith("src/") and not is_kernel_table_def_or_init(rel)
+    ]
+
+    parsed_slots: Dict[str, List[Tuple[str, bool]]] = {}
+    for struct_name, req_hdr, min_slots in table_specs:
         if req_hdr not in stripped_by_rel:
             errors.append(f"Missing canonical kernel-table header: {req_hdr}")
-
-    if sec_hdr_rel in stripped_by_rel:
-        sec_slots = extract_struct_fp_slots(stripped_by_rel[sec_hdr_rel])
-        if len(sec_slots) < 40:
-            errors.append(f"{sec_hdr_rel}: expected >= 40 ShardECKernelTable slots, found {len(sec_slots)}")
-        for sname, _ in sec_slots:
-            call_re = re.compile(rf"(?:\.|->)\s*{re.escape(sname)}\b")
-            has_caller = any(
-                call_re.search(txt)
-                for rel, txt in stripped_by_rel.items()
-                if rel != sec_hdr_rel and not rel.endswith("_kernels.hpp")
+            continue
+        slots = extract_named_struct_fp_slots(stripped_by_rel[req_hdr], struct_name)
+        parsed_slots[struct_name] = slots
+        if len(slots) < min_slots:
+            errors.append(
+                f"{req_hdr}: expected >= {min_slots} {struct_name} slots, found {len(slots)}"
             )
+        for sname, _ in slots:
+            call_re = re.compile(rf"(?:\.|->)\s*{re.escape(sname)}\s*\(")
+            has_caller = any(call_re.search(txt) for _, txt in caller_search_files)
             if not has_caller:
                 errors.append(
-                    f"Dead ShardECKernelTable slot `{sname}` in {sec_hdr_rel}: 0 non-#if-0 production callers in src/"
+                    f"Dead {struct_name} slot `{sname}` in {req_hdr}: 0 non-#if-0 production callers in src/"
                 )
 
-    if pk_hdr_rel in stripped_by_rel:
-        pk_slots = extract_struct_fp_slots(stripped_by_rel[pk_hdr_rel])
-        if len(pk_slots) < 25:
-            errors.append(f"{pk_hdr_rel}: expected >= 25 PortableKernelTable slots, found {len(pk_slots)}")
-        # Check `kTable = { ... }` in `portable_kernels_template.hpp` has 0 `nullptr` on non-default slots
+    if "PortableKernelTable" in parsed_slots:
+        pk_slots = parsed_slots["PortableKernelTable"]
         pkt_txt = stripped_by_rel.get("src/internal/portable/portable_kernels_template.hpp", "")
         m_kt = re.search(r"PortableKernelTable\s+kTable\s*=\s*\{([^}]+)\}", pkt_txt, flags=re.S)
         if not m_kt:
             errors.append("Missing `PortableKernelTable kTable = { ... }` initializer in portable_kernels_template.hpp")
         else:
             entries = [e.strip() for e in m_kt.group(1).split(",") if e.strip()]
-            # First entry is `Ops::kName`; check required slots are never `nullptr`
             req_non_null_count = sum(1 for _, has_def_null in pk_slots if not has_def_null)
             if "nullptr" in entries[: min(len(entries), req_non_null_count)]:
                 errors.append("PortableKernelTable initializer sets a required non-optional slot to nullptr")
@@ -796,12 +834,56 @@ def load_and_validate_results_dir(
     return len(errors) == 0, cells, errors, info
 
 
+def validate_regression_thresholds(
+    max_noise_pct: float,
+    aligned_max_regression_pct: Optional[float] = None,
+) -> Optional[str]:
+    if (
+        isinstance(max_noise_pct, bool)
+        or not isinstance(max_noise_pct, (int, float))
+        or not math.isfinite(max_noise_pct)
+    ):
+        return f"Ratchet violation (Rule 4): --max-noise-pct={max_noise_pct!r} must be a finite float"
+    if max_noise_pct < 0.0:
+        return f"Regression percentage threshold --max-noise-pct={max_noise_pct} must be >= 0"
+    if max_noise_pct > FROZEN_MAX_NOISE_PCT:
+        return (
+            f"Ratchet violation (Rule 4): --max-noise-pct={max_noise_pct} exceeds frozen "
+            f"{FROZEN_MAX_NOISE_PCT}% ceiling"
+        )
+    if aligned_max_regression_pct is not None:
+        if (
+            isinstance(aligned_max_regression_pct, bool)
+            or not isinstance(aligned_max_regression_pct, (int, float))
+            or not math.isfinite(aligned_max_regression_pct)
+        ):
+            return (
+                f"Ratchet violation (Rule 4): --aligned-max-regression-pct={aligned_max_regression_pct!r} "
+                "must be a finite float"
+            )
+        if aligned_max_regression_pct < 0.0:
+            return (
+                f"Regression percentage threshold --aligned-max-regression-pct={aligned_max_regression_pct} "
+                "must be >= 0"
+            )
+        if aligned_max_regression_pct > FROZEN_MAX_NOISE_PCT or aligned_max_regression_pct > max_noise_pct:
+            return (
+                f"Ratchet violation (Rule 4): --aligned-max-regression-pct={aligned_max_regression_pct} "
+                f"exceeds ceiling min({FROZEN_MAX_NOISE_PCT}%, max_noise_pct={max_noise_pct}%)"
+            )
+    return None
+
+
 def compare_baseline_vs_candidate(
     base_cells: Dict[Tuple[str, Tuple[str, ...], str], MetricCell],
     cand_cells: Dict[Tuple[str, Tuple[str, ...], str], MetricCell],
     max_noise_pct: float = FROZEN_MAX_NOISE_PCT,
     aligned_max_regression_pct: Optional[float] = None,
 ) -> List[str]:
+    thresh_err = validate_regression_thresholds(max_noise_pct, aligned_max_regression_pct)
+    if thresh_err is not None:
+        return [thresh_err]
+
     errors: List[str] = []
     eff_aligned_pct = max_noise_pct if aligned_max_regression_pct is None else aligned_max_regression_pct
 
@@ -813,6 +895,12 @@ def compare_baseline_vs_candidate(
             )
             continue
         ccell = cand_cells[ck]
+        if not math.isfinite(bcell.value) or not math.isfinite(ccell.value):
+            errors.append(
+                f"Non-finite metric cell in {bcell.csv_name} ({bcell.metric_name}): "
+                f"baseline={bcell.value!r}, candidate={ccell.value!r} on key={bcell.key}"
+            )
+            continue
         is_aligned64 = (bcell.shard_bytes > 0) and ((bcell.shard_bytes % 64) == 0)
         tol_pct = eff_aligned_pct if is_aligned64 else max_noise_pct
         if bcell.higher_is_better:
@@ -870,12 +958,15 @@ def _populate_minimal_valid_repo(root: Path) -> None:
         f"static constexpr PortableKernelTable kTable = {{ {pk_init} }};\n",
         encoding="utf-8",
     )
+    r32_slots_decl = "\n".join(f"    void (*r32_{i})(void) noexcept;" for i in range(42))
     (root / "src" / "internal" / "regime2b" / "r2b32_kernel_table.hpp").write_text(
-        "struct R2B32KernelTable { void (*copy_mem)(void) noexcept; };\n",
+        f"struct R2B32KernelTable {{\n    const char* name;\n{r32_slots_decl}\n}};\n",
         encoding="utf-8",
     )
 
     sec_calls = "\n".join(f"    kt.slot_{i}();" for i in range(42))
+    pk_calls = "\n".join(f"    pkt->pk_{i}();" for i in range(26))
+    r32_calls = "\n".join(f"    rkt->r32_{i}();" for i in range(42))
     algo_tokens = [
         "gf256_invert_cauchy_normalized_ws",
         "raid6_pq_stripe",
@@ -893,7 +984,10 @@ def _populate_minimal_valid_repo(root: Path) -> None:
     algo_defs_and_calls = "\n".join(f"void {t}() {{}} void call_{t}() {{ {t}(); }}" for t in algo_tokens)
     (root / "src" / "engine.cpp").write_text(
         f"#include \"internal/shard_ec/shard_ec_kernels.hpp\"\n"
-        f"void run_all(const ShardECKernelTable& kt) {{\n{sec_calls}\n}}\n"
+        f"#include \"internal/portable/portable_kernels.hpp\"\n"
+        f"#include \"internal/regime2b/r2b32_kernel_table.hpp\"\n"
+        f"void run_all(const ShardECKernelTable& kt, const PortableKernelTable* pkt, const R2B32KernelTable* rkt) {{\n"
+        f"{sec_calls}\n{pk_calls}\n{r32_calls}\n}}\n"
         f"{algo_defs_and_calls}\n",
         encoding="utf-8",
     )
@@ -1114,10 +1208,95 @@ def run_self_test() -> int:
         ok14_ws_bad, _, errs14_w, _ = load_and_validate_results_dir(cand_dir, require_v11_rows=True)
         if ok14_ws_bad or not any("zero-workspace contract" in e for e in errs14_w):
             raise AssertionError("Self-test #14c (R<=64, U<=4 update_parity non-zero workspace) failed to reject!")
+        _populate_minimal_valid_results(cand_dir)
+
+        # 15. [P1-NEON-01 / P2-CARBON-02] Dead-slot enforcement across ShardECKernelTable (even with
+        #     `.slot_7 = &fn` initializer in `shard_ec_kernels_avx2.cpp`), PortableKernelTable, & R2B32KernelTable!
+        sec_init_cpp = td / "src" / "internal" / "shard_ec" / "shard_ec_kernels_avx2.cpp"
+        sec_init_cpp.write_text(
+            "static void fn7(void) noexcept {}\n"
+            "ShardECKernelTable kSec = { .slot_7 = &fn7 };\n",
+            encoding="utf-8",
+        )
+        (td / "src" / "engine.cpp").write_text(
+            eng_orig.replace("    kt.slot_7();", ""), encoding="utf-8"
+        )
+        ok15a, errs15a, _ = check_source_tree(td)
+        sec_init_cpp.unlink()
+        (td / "src" / "engine.cpp").write_text(eng_orig, encoding="utf-8")
+        if ok15a or not any("Dead ShardECKernelTable slot `slot_7`" in e for e in errs15a):
+            raise AssertionError(f"Self-test #15a (ShardECKernelTable designated-init only) failed to reject: {errs15a}")
+
+        (td / "src" / "engine.cpp").write_text(
+            eng_orig.replace("    pkt->pk_5();", ""), encoding="utf-8"
+        )
+        ok15b, errs15b, _ = check_source_tree(td)
+        (td / "src" / "engine.cpp").write_text(eng_orig, encoding="utf-8")
+        if ok15b or not any("Dead PortableKernelTable slot `pk_5`" in e for e in errs15b):
+            raise AssertionError(f"Self-test #15b (dead PortableKernelTable slot) failed to reject: {errs15b}")
+
+        r32_init_cpp = td / "src" / "internal" / "regime2b" / "regime2b32_kernels_gfni.cpp"
+        r32_init_cpp.write_text("static void r32_fn(void) noexcept {}\n", encoding="utf-8")
+        (td / "src" / "engine.cpp").write_text(
+            eng_orig.replace("    rkt->r32_9();", ""), encoding="utf-8"
+        )
+        ok15c, errs15c, _ = check_source_tree(td)
+        r32_init_cpp.unlink()
+        (td / "src" / "engine.cpp").write_text(eng_orig, encoding="utf-8")
+        if ok15c or not any("Dead R2B32KernelTable slot `r32_9`" in e for e in errs15c):
+            raise AssertionError(f"Self-test #15c (dead R2B32KernelTable slot) failed to reject: {errs15c}")
+
+        # 16. [P0-CARBON-02 / P0-NEON-02] Fail-closed NaN / Inf / >5.0% / --aligned-max-regression-pct / --allow-loosen
+        (cand_dir / "full_range_16m.csv").write_text(
+            (cand_dir / "full_range_16m.csv").read_text(encoding="utf-8").replace(",120.0,", ",60.0,"),
+            encoding="utf-8",
+        )
+        _, cand_cells_50, _, _ = load_and_validate_results_dir(cand_dir)
+        for bad_noise, bad_aligned in (
+            (float("nan"), None),
+            (float("inf"), None),
+            (-0.1, None),
+            (5.01, None),
+            (99.0, None),
+            (5.0, float("nan")),
+            (5.0, float("inf")),
+            (5.0, -0.1),
+            (5.0, 5.01),
+            (5.0, 99.0),
+            (3.0, 4.0),
+        ):
+            errs16 = compare_baseline_vs_candidate(
+                base_cells, cand_cells_50, max_noise_pct=bad_noise, aligned_max_regression_pct=bad_aligned
+            )
+            if not errs16:
+                raise AssertionError(
+                    f"Self-test #16a failed to reject bad thresholds max_noise={bad_noise}, aligned={bad_aligned}"
+                )
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            for cli_bad in (
+                ["--max-noise-pct", "nan"],
+                ["--max-noise-pct", "inf"],
+                ["--max-noise-pct", "5.1"],
+                ["--max-noise-pct", "-1.0"],
+                ["--aligned-max-regression-pct", "nan"],
+                ["--aligned-max-regression-pct", "99.0"],
+                ["--max-noise-pct", "3.0", "--aligned-max-regression-pct", "4.0"],
+            ):
+                if main(cli_bad) == 0:
+                    raise AssertionError(f"Self-test #16b CLI failed to reject {cli_bad}")
+            loosen_rejected = False
+            try:
+                rc_l = main(["--allow-loosen", "--max-noise-pct", "99.0"])
+                loosen_rejected = (rc_l != 0)
+            except SystemExit as exc:
+                loosen_rejected = (exc.code != 0)
+            if not loosen_rejected:
+                raise AssertionError("Self-test #16c (--allow-loosen backdoor) failed to reject!")
 
     print(
-        "[PASS] verify_perf_gates.py --self-test: all 14 positive & negative Spec-Anchor, "
-        "kernel-table, incumbent, regression, cliff, Agave odd-S, and update_parity self-tests passed!"
+        "[PASS] verify_perf_gates.py --self-test: all 16 positive & negative Spec-Anchor, "
+        "3-table dead-slot, incumbent, regression, NaN/ratchet, cliff, Agave odd-S, and update_parity self-tests passed!"
     )
     return 0
 
@@ -1174,22 +1353,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Require Solana Agave 32+32 (S in {923, 987, 1228}) and update_parity* rows in results",
     )
-    ap.add_argument(
-        "--allow-loosen",
-        action="store_true",
-        help="Explicit QA override allowing --max-noise-pct > 5.0 (diagnostic use only)",
-    )
     args = ap.parse_args(argv)
 
-    if args.max_noise_pct < 0.0 or (args.aligned_max_regression_pct is not None and args.aligned_max_regression_pct < 0.0):
-        print("[FAIL] Regression percentage thresholds must be >= 0", file=sys.stderr)
-        return 1
-    if args.max_noise_pct > FROZEN_MAX_NOISE_PCT and not args.allow_loosen:
-        print(
-            f"[FAIL] Ratchet violation (Rule 4): --max-noise-pct={args.max_noise_pct} exceeds frozen "
-            f"{FROZEN_MAX_NOISE_PCT}% ceiling",
-            file=sys.stderr,
-        )
+    thresh_err = validate_regression_thresholds(args.max_noise_pct, args.aligned_max_regression_pct)
+    if thresh_err is not None:
+        print(f"[FAIL] {thresh_err}", file=sys.stderr)
         return 1
 
     ran_any = False

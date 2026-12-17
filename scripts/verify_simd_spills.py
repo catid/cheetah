@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Fail-closed Hot-Loop SIMD Vector Stack-Spill Detector for Cheetah.
 
-Disassembles compiled SIMD kernel object/library binaries via `objdump -d` (or
-`llvm-objdump -d`) and enforces ZERO compiler vector-register stack spills inside
-call-free backward-branch hot loops across:
+Disassembles compiled SIMD kernel object/library binaries via architecture-aware
+`objdump -d` / `llvm-objdump -d` selection and enforces ZERO compiler vector-register
+stack spills inside call-free backward-branch hot loops across:
   - x86-64 AVX-512 (`%zmm0..%zmm31` stack-frame stores + reloads / EVEX memory ops
-    referencing `[%rsp + disp]` or `[%rbp + disp]`).
+    referencing `[%rsp + disp]` or frame-pointer `[%rbp + disp]`).
   - ARM64 / AArch64 NEON (`q0..q31` `str`/`stp` + `ldr`/`ldp` 128-bit vector spills
-    referencing `[sp, #imm]` or `[x29/fp, #imm]`).
+    referencing `[sp, #imm]` or frame-pointer `[x29/fp, #imm]`).
 
 Distinguishes genuine compiler register-allocator spill/reload slots (slots that are
 BOTH written and read within the same call-free loop) from:
   - Function prologue/epilogue callee-saved register saves/restores outside loops,
+  - `-fomit-frame-pointer` general-purpose pointer usage of `%rbp` / `x29` when the
+    function prologue never establishes `%rbp` from `%rsp` (or `x29`/`fp` from `sp`),
   - Read-only precomputed constant LUT tables staged on the stack prior to the loop,
   - Write-only stack array initialization loops,
   - Scalar stack-argument broadcasts (`vpbroadcastb/w/d/q`), and
@@ -21,13 +23,21 @@ BOTH written and read within the same call-free loop) from:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+FROZEN_MAX_SPILLS = 0
+EM_X86_64 = 62
+EM_AARCH64 = 183
 
 FUNC_HDR_RE = re.compile(r"^([0-9a-fA-F]+)\s+<(.+)>:\s*$")
 INSN_RE = re.compile(
@@ -88,10 +98,35 @@ def detect_arch_from_disasm(asm_text: str) -> str:
     return "x86_64"
 
 
+def _function_establishes_frame_pointer(
+    arch: str, fn_insns: Sequence[Tuple[int, str, str]]
+) -> bool:
+    """Return True iff the function establishes %rbp from %rsp (x86-64) or x29/fp from sp (ARM64)."""
+    if arch == "x86_64":
+        for _, mnem, ops in fn_insns:
+            lm = mnem.lower()
+            if lm == "enter":
+                return True
+            if lm in ("mov", "movq", "lea", "leaq"):
+                # AT&T: `mov %rsp,%rbp` or `lea -0x80(%rsp),%rbp`
+                if re.search(r"%rsp\b.*,\s*%rbp\s*$", ops, re.IGNORECASE):
+                    return True
+                # Intel: `mov rbp, rsp` or `lea rbp, [rsp - 128]`
+                if re.search(r"^\s*rbp\s*,.*\brsp\b", ops, re.IGNORECASE):
+                    return True
+        return False
+    for _, mnem, ops in fn_insns:
+        lm = mnem.lower()
+        if lm in ("mov", "add", "sub"):
+            if re.search(r"^\s*(?:x29|fp)\s*,\s*sp\b", ops, re.IGNORECASE):
+                return True
+    return False
+
+
 def _extract_x86_zmm_stack_access(
-    mnem: str, ops: str
+    mnem: str, ops: str, allow_rbp: bool = True
 ) -> Optional[Tuple[str, Tuple[str, int]]]:
-    """Return ('W'|'R', (base_reg, byte_disp)) if instruction accesses a %zmm stack spill slot."""
+    """Return (W|R, (base_reg, byte_disp)) if instruction accesses a %zmm stack spill slot."""
     low_ops = ops.lower()
     if "zmm" not in low_ops:
         return None
@@ -103,6 +138,8 @@ def _extract_x86_zmm_stack_access(
     att_m = X86_ATT_SLOT_RE.search(ops)
     if att_m:
         base = att_m.group(2).lower().lstrip("%")
+        if base == "rbp" and not allow_rbp:
+            return None
         disp = _parse_int_offset(att_m.group(1))
         slot = (base, disp)
         parts = [p.strip() for p in ops.split(",")]
@@ -116,6 +153,8 @@ def _extract_x86_zmm_stack_access(
     intel_m = X86_INTEL_SLOT_RE.search(ops)
     if intel_m:
         base = intel_m.group(1).lower()
+        if base == "rbp" and not allow_rbp:
+            return None
         sign = intel_m.group(2) or "+"
         disp = _parse_int_offset(intel_m.group(3), sign)
         slot = (base, disp)
@@ -131,9 +170,9 @@ def _extract_x86_zmm_stack_access(
 
 
 def _extract_arm64_q_stack_access(
-    mnem: str, ops: str
+    mnem: str, ops: str, allow_fp: bool = True
 ) -> Optional[Tuple[str, List[Tuple[str, int]]]]:
-    """Return ('W'|'R', [(base_reg, byte_disp_16B), ...]) for ARM64 Q-register stack loads/stores."""
+    """Return (W|R, [(base_reg, byte_disp_16B), ...]) for ARM64 Q-register stack loads/stores."""
     low_mnem = mnem.lower()
     if low_mnem not in ("str", "stur", "stp", "ldr", "ldur", "ldp"):
         return None
@@ -145,6 +184,8 @@ def _extract_arm64_q_stack_access(
     base = sm.group(1).lower()
     if base == "fp":
         base = "x29"
+    if base == "x29" and not allow_fp:
+        return None
     disp = _parse_int_offset(sm.group(2))
     q_regs = ARM64_QREG_RE.findall(ops)
     if low_mnem in ("stp", "ldp") and len(q_regs) >= 2:
@@ -166,6 +207,7 @@ def analyze_disassembly_text(asm_text: str, obj_name: str = "<mem>") -> List[Spi
         if not cur_func or not fn_insns:
             return
         f_start = fn_insns[0][0]
+        uses_frame_ptr = _function_establishes_frame_pointer(arch, fn_insns)
         loops: List[Tuple[int, int]] = []
 
         for addr, mnem, ops in fn_insns:
@@ -186,7 +228,6 @@ def analyze_disassembly_text(asm_text: str, obj_name: str = "<mem>") -> List[Spi
                         if f_start <= tgt < addr:
                             loops.append((tgt, addr))
                     else:
-                        # Plain hex branch target at end of operands (e.g. `b.ne 0x1040` or `cbnz x2, 1040`)
                         toks = [t.strip().lstrip("#") for t in ops.split(",")]
                         last_tok = toks[-1].split()[0] if toks and toks[-1].split() else ""
                         if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", last_tok):
@@ -221,7 +262,7 @@ def analyze_disassembly_text(asm_text: str, obj_name: str = "<mem>") -> List[Spi
                 if not (lo <= a <= hi):
                     continue
                 if arch == "x86_64":
-                    acc = _extract_x86_zmm_stack_access(mn, ops)
+                    acc = _extract_x86_zmm_stack_access(mn, ops, allow_rbp=uses_frame_ptr)
                     if acc is not None:
                         rw, sl = acc
                         if rw == "W":
@@ -230,7 +271,7 @@ def analyze_disassembly_text(asm_text: str, obj_name: str = "<mem>") -> List[Spi
                             r_slots.add(sl)
                         candidates.append((a, mn, ops, [sl], rw))
                 else:
-                    acc_a = _extract_arm64_q_stack_access(mn, ops)
+                    acc_a = _extract_arm64_q_stack_access(mn, ops, allow_fp=uses_frame_ptr)
                     if acc_a is not None:
                         rw, sls = acc_a
                         for sl in sls:
@@ -291,25 +332,110 @@ def is_simd_kernel_object(path: Path) -> bool:
             tgt = comp[:-4]
             if any(
                 tgt.startswith(p)
-                for p in ("cheetah_test", "test_", "bench", "cheetah_bench", "cheetah_cli", "cheetah_basic", "cheetah_cpp_example", "cheetah_multithreaded")
+                for p in (
+                    "cheetah_test",
+                    "test_",
+                    "bench",
+                    "cheetah_bench",
+                    "cheetah_cli",
+                    "cheetah_basic",
+                    "cheetah_cpp_example",
+                    "cheetah_multithreaded",
+                )
             ):
                 return False
     name = path.name
-    # Compiled SIMD kernel leaves (`*_kernels_*.cpp.o`, `kernels_*.cpp.o`, or Cargo `*-kernels_*.o` / `*-*kernels*.o`)
     return ("kernels_" in name or "_kernels" in name) and name.endswith((".o", ".obj"))
 
 
-def find_objdump_tool() -> str:
-    for cand in ("objdump", "llvm-objdump"):
+def detect_elf_machine_bytes(raw: bytes) -> Optional[int]:
+    """Extract ELF e_machine from an ELF object/shared library or static `.a` archive."""
+    if len(raw) >= 20 and raw[:4] == b"\x7fELF":
+        endian = "<" if raw[5] == 1 else (">" if raw[5] == 2 else None)
+        if endian is not None:
+            return int(struct.unpack(endian + "H", raw[18:20])[0])
+    if raw[:8] == b"!<arch>\n":
+        idx = raw.find(b"\x7fELF", 8)
+        if idx >= 0 and idx + 20 <= len(raw):
+            endian = "<" if raw[idx + 5] == 1 else (">" if raw[idx + 5] == 2 else None)
+            if endian is not None:
+                return int(struct.unpack(endian + "H", raw[idx + 18 : idx + 20])[0])
+    return None
+
+
+def detect_elf_machine(path: Path) -> Optional[int]:
+    try:
+        with path.open("rb") as f:
+            head = f.read(2 * 1024 * 1024)
+        return detect_elf_machine_bytes(head)
+    except OSError:
+        return None
+
+
+def objdump_candidates_for_machine(
+    e_machine: Optional[int], host_machine: Optional[str] = None
+) -> Tuple[str, ...]:
+    hm = (host_machine if host_machine is not None else platform.machine()).lower()
+    llvm_cands = (
+        "llvm-objdump-20",
+        "llvm-objdump-19",
+        "llvm-objdump-18",
+        "llvm-objdump-17",
+        "llvm-objdump",
+    )
+    if e_machine == EM_AARCH64:
+        if hm in ("aarch64", "arm64"):
+            return ("objdump", "aarch64-linux-gnu-objdump") + llvm_cands
+        # Cross-arch (e.g. x86_64 host auditing cross-compiled ARM64 ELF): NEVER select host GNU objdump!
+        return ("aarch64-linux-gnu-objdump",) + llvm_cands
+    if e_machine == EM_X86_64:
+        if hm in ("x86_64", "amd64"):
+            return ("objdump", "x86_64-linux-gnu-objdump") + llvm_cands
+        return ("x86_64-linux-gnu-objdump",) + llvm_cands
+    return llvm_cands + ("objdump",)
+
+
+def find_objdump_for_target(
+    path: Path, objdump_override: Optional[str] = None
+) -> str:
+    if objdump_override:
+        found = shutil.which(objdump_override)
+        if found:
+            return found
+        p = Path(objdump_override)
+        if p.is_file():
+            return str(p)
+        raise RuntimeError(f"Requested --objdump binary not found: {objdump_override!r}")
+
+    e_machine = detect_elf_machine(path)
+    cands = objdump_candidates_for_machine(e_machine)
+    for cand in cands:
         found = shutil.which(cand)
         if found:
             return found
-    raise RuntimeError("Neither `objdump` nor `llvm-objdump` found in PATH")
+    raise RuntimeError(
+        f"No suitable disassembler found for {path} (e_machine={e_machine}); tried {cands}"
+    )
 
 
 def audit_targets(
-    targets: Sequence[Path], max_spills: int = 0
+    targets: Sequence[Path],
+    max_spills: int = FROZEN_MAX_SPILLS,
+    objdump_override: Optional[str] = None,
 ) -> Tuple[bool, List[SpillSite], List[str], List[str]]:
+    if isinstance(max_spills, bool) or not isinstance(max_spills, int) or max_spills < 0:
+        return False, [], [f"Invalid max_spills={max_spills!r} (must be 0)"], []
+    if max_spills > FROZEN_MAX_SPILLS:
+        return (
+            False,
+            [],
+            [
+                f"Ratchet violation (AGENTS.md §3): max_spills={max_spills} > {FROZEN_MAX_SPILLS} "
+                "(zero hot-loop vector spills required)"
+            ],
+            [],
+        )
+
     errors: List[str] = []
     obj_paths: List[Path] = []
 
@@ -320,7 +446,6 @@ def audit_targets(
         if t.is_dir():
             found = [p for p in sorted(t.rglob("*")) if p.is_file() and is_simd_kernel_object(p)]
             if not found:
-                # Fallback: check `.a` / `.so` / `.dylib` archives if `.o` files were cleaned
                 found = [
                     p
                     for p in sorted(t.rglob("*"))
@@ -337,7 +462,6 @@ def audit_targets(
     if errors:
         return False, [], errors, []
 
-    # Deduplicate identical object filenames across static+shared targets only if exact same path
     unique_objs: List[Path] = []
     seen_paths: Set[Path] = set()
     for p in obj_paths:
@@ -346,21 +470,28 @@ def audit_targets(
             seen_paths.add(rp)
             unique_objs.append(p)
 
-    objdump_bin = find_objdump_tool()
     all_spills: List[SpillSite] = []
+    tools_used: Set[str] = set()
     for obj in unique_objs:
+        try:
+            objdump_bin = find_objdump_for_target(obj, objdump_override)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+            continue
+        tools_used.add(Path(objdump_bin).name)
         cmd = [objdump_bin, "-d", "-C", str(obj)]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
-            errors.append(f"`{' '.join(cmd)}` failed (rc={proc.returncode}): {proc.stderr.strip()}")
+            errors.append(f"`{" ".join(cmd)}` failed (rc={proc.returncode}): {proc.stderr.strip()}")
             continue
         all_spills.extend(analyze_disassembly_text(proc.stdout, obj.name))
 
     zmm_spills = [s for s in all_spills if s.arch == "x86_64"]
     q_spills = [s for s in all_spills if s.arch == "arm64"]
 
+    tools_label = ", ".join(sorted(tools_used)) if tools_used else "none"
     summary = [
-        f"Audited {len(unique_objs)} compiled SIMD kernel artifacts via `{Path(objdump_bin).name}`.",
+        f"Audited {len(unique_objs)} compiled SIMD kernel artifacts via `{tools_label}`.",
         f"Hot-loop ZMM spills = {len(zmm_spills)}; Hot-loop ARM64 Q spills = {len(q_spills)} "
         f"(total = {len(all_spills)}, ceiling = {max_spills}).",
     ]
@@ -410,7 +541,8 @@ Disassembly of section .text:
     if s1:
         raise AssertionError(f"Self-test #1 (clean x86-64 AVX-512) falsely flagged spills: {s1}")
 
-    # 2. Spilling x86-64 AVX-512 hot loop: `%zmm7` spilled to `-0x2b0(%rbp)` and reloaded via `vpternlogd` -> FAIL (2 sites)!
+    # 2. Spilling x86-64 AVX-512 hot loop with `mov %rsp,%rbp` frame pointer:
+    #    `%zmm7` spilled to `-0x2b0(%rbp)` and reloaded via `vpternlogd` -> FAIL (2 sites)!
     bad_x86 = """
 test_bad_x86.o:     file format elf64-x86-64
 
@@ -478,9 +610,60 @@ Disassembly of section .text:
     if len(s4) != 2 or {x.arch for x in s4} != {"arm64"} or {x.rw for x in s4} != {"W", "R"}:
         raise AssertionError(f"Self-test #4 (spilling ARM64 Q21 via stp+ldr +16B) expected 2 sites, got: {s4}")
 
+    # 5. `-fomit-frame-pointer` x86-64 function using `%rbp` as general-purpose heap pointer (`push %rbp`
+    #    with NO `mov %rsp,%rbp`) doing W+R to `0x0(%rbp)` inside loop -> 0 spills!
+    omit_fp_x86 = """
+test_omit_fp.o:     file format elf64-x86-64
+
+Disassembly of section .text:
+
+0000000000000300 <omit_fp_pointer_rbp(unsigned char*, unsigned long)>:
+ 300:   55                          push   %rbp
+ 301:   48 89 fdf                   mov    %rdi,%rbp
+ 304:   48 31 c0                    xor    %rax,%rax
+ 310:   62 f1 fe 48 6f 45 00        vmovdqu64 0x0(%rbp),%zmm0
+ 317:   62 f1 f5 48 ef c1           vpxorq %zmm1,%zmm0,%zmm0
+ 31d:   62 f1 fe 48 7f 45 00        vmovdqu64 %zmm0,0x0(%rbp)
+ 324:   48 83 c5 40                 add    $0x40,%rbp
+ 328:   48 83 c0 40                 add    $0x40,%rax
+ 32c:   48 39 f0                    cmp    %rsi,%rax
+ 32f:   72 df                       jb     310 <omit_fp_pointer_rbp(unsigned char*, unsigned long)+0x10>
+ 331:   5d                          pop    %rbp
+ 332:   c3                          ret
+"""
+    s5 = analyze_disassembly_text(omit_fp_x86, "test_omit_fp.o")
+    if s5:
+        raise AssertionError(f"Self-test #5 (-fomit-frame-pointer %rbp pointer) falsely flagged spills: {s5}")
+
+    # 6. Cross-arch ELF `e_machine == 183` (EM_AARCH64) detection & host-`objdump` exclusion on x86_64
+    fake_aarch64_elf = b"\x7fELF\x02\x01\x01" + (b"\x00" * 9) + struct.pack("<HH", 1, EM_AARCH64)
+    if detect_elf_machine_bytes(fake_aarch64_elf) != EM_AARCH64:
+        raise AssertionError("Self-test #6a failed to decode EM_AARCH64 (183) from little-endian ELF header")
+    cross_cands = objdump_candidates_for_machine(EM_AARCH64, host_machine="x86_64")
+    if "objdump" in cross_cands:
+        raise AssertionError(f"Self-test #6b included host x86_64 `objdump` for EM_AARCH64: {cross_cands}")
+
+    # 7. Fail-closed ratchet ceiling & removed --allow-loosen backdoor -> FAIL CLOSED
+    ok_r, _, errs_r, _ = audit_targets([Path(".")], max_spills=1)
+    if ok_r or not any("Ratchet violation" in e for e in errs_r):
+        raise AssertionError("Self-test #7a (audit_targets max_spills=1) failed to reject!")
+    with contextlib.redirect_stderr(io.StringIO()):
+        if main(["--max-spills", "1"]) == 0:
+            raise AssertionError("Self-test #7b (CLI --max-spills 1) failed to reject!")
+        if main(["--max-spills", "-1"]) == 0:
+            raise AssertionError("Self-test #7c (CLI --max-spills -1) failed to reject!")
+        loosen_rejected = False
+        try:
+            rc_l = main(["--allow-loosen", "--max-spills", "10"])
+            loosen_rejected = (rc_l != 0)
+        except SystemExit as exc:
+            loosen_rejected = (exc.code != 0)
+    if not loosen_rejected:
+        raise AssertionError("Self-test #7d (--allow-loosen backdoor) failed to reject!")
+
     print(
-        "[PASS] verify_simd_spills.py --self-test: all 4 x86-64 %zmm and ARM64 Q-register "
-        "positive & negative hot-loop spill self-tests passed!"
+        "[PASS] verify_simd_spills.py --self-test: all 7 x86-64 %zmm, ARM64 Q-register, "
+        "-fomit-frame-pointer %rbp, cross-arch ELF, and ratchet-ceiling self-tests passed!"
     )
     return 0
 
@@ -502,15 +685,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional build directory alias",
     )
     ap.add_argument(
-        "--max-spills",
-        type=int,
-        default=0,
-        help="Maximum allowed hot-loop vector spill instructions (default & ceiling: 0)",
+        "--objdump",
+        type=str,
+        default=None,
+        help="Optional explicit objdump / llvm-objdump executable override",
     )
     ap.add_argument(
-        "--allow-loosen",
-        action="store_true",
-        help="Explicit QA override allowing --max-spills > 0 (diagnostic use only)",
+        "--max-spills",
+        type=int,
+        default=FROZEN_MAX_SPILLS,
+        help="Maximum allowed hot-loop vector spill instructions (default & hard ceiling: 0)",
     )
     ap.add_argument(
         "--self-test",
@@ -520,9 +704,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     if args.max_spills < 0:
-        print("[FAIL] --max-spills must be >= 0", file=sys.stderr)
+        print("[FAIL] --max-spills must be 0", file=sys.stderr)
         return 1
-    if args.max_spills > 0 and not args.allow_loosen:
+    if args.max_spills > FROZEN_MAX_SPILLS:
         print(
             f"[FAIL] Ratchet violation: --max-spills={args.max_spills} > 0 (AGENTS.md §3 requires 0 hot-loop spills)",
             file=sys.stderr,
@@ -541,7 +725,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not all_targets:
         all_targets = [Path("build")]
 
-    ok, _, errs, summary = audit_targets(all_targets, args.max_spills)
+    ok, _, errs, summary = audit_targets(
+        all_targets, max_spills=args.max_spills, objdump_override=args.objdump
+    )
     for line in summary:
         print(f"[INFO] {line}")
     if not ok:
