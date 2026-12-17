@@ -2915,7 +2915,7 @@ void gfni_sub_r8_rows(uint8_t* base,
 // (ZERO EVEX, ZERO per-call twiddle decode, ZERO YMM spills!)
 // ============================================================================
 
-static constexpr uint32_t kAvx2GfniPrecompJB = 24u;
+static constexpr uint32_t kAvx2GfniPrecompJB = 4u;
 
 static CHEETAH_FORCE_INLINE __m256i bc_u8_256_imm(uint8_t v) noexcept {
     return gf256_mulmat_256(v);
@@ -3134,6 +3134,31 @@ static CHEETAH_NOINLINE void avx2_gfni_toom7_reconstruct_row64(
 }
 
 template <uint32_t NR>
+static CHEETAH_NOINLINE void avx2_gfni_toom7_precomp_exec_tail64(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w7_planes[7],
+    uint32_t count, size_t off_pos,
+    bool first_batch) noexcept {
+    alignas(16) __m128i ev[7][kAvx2GfniPrecompJB];
+    alignas(16) __m128i acc[7][8];
+    for (uint32_t j0 = 0u; j0 < count; ) {
+        const uint32_t rem_j = count - j0;
+        const uint32_t jb = (rem_j < kAvx2GfniPrecompJB) ? rem_j : kAvx2GfniPrecompJB;
+        avx2_gfni_toom7_eval_tail64(ev, srcs + j0, jb, off_pos);
+        const bool zi = (j0 == 0u);
+        for (uint32_t p = 0u; p < 7u; ++p) {
+            const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+            avx2_gfni_precomp_accum_plane128<NR>(acc[p], ev[p], wp, jb, zi);
+        }
+        j0 += jb;
+    }
+    for (uint32_t r = 0u; r < NR; ++r) {
+        avx2_gfni_toom7_reconstruct_row64(dsts[r] + off_pos, acc, r, first_batch);
+    }
+}
+
+template <uint32_t NR>
 static CHEETAH_NOINLINE void avx2_gfni_toom7_precomp_exec(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
@@ -3162,23 +3187,7 @@ static CHEETAH_NOINLINE void avx2_gfni_toom7_precomp_exec(
         }
     }
     if ((len & size_t(64u)) != 0u) {
-        alignas(16) __m128i ev[7][kAvx2GfniPrecompJB];
-        alignas(16) __m128i acc[7][8];
-        const size_t off_pos = off + full128;
-        for (uint32_t j0 = 0u; j0 < count; ) {
-            const uint32_t rem_j = count - j0;
-            const uint32_t jb = (rem_j < kAvx2GfniPrecompJB) ? rem_j : kAvx2GfniPrecompJB;
-            avx2_gfni_toom7_eval_tail64(ev, srcs + j0, jb, off_pos);
-            const bool zi = (j0 == 0u);
-            for (uint32_t p = 0u; p < 7u; ++p) {
-                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
-                avx2_gfni_precomp_accum_plane128<NR>(acc[p], ev[p], wp, jb, zi);
-            }
-            j0 += jb;
-        }
-        for (uint32_t r = 0u; r < NR; ++r) {
-            avx2_gfni_toom7_reconstruct_row64(dsts[r] + off_pos, acc, r, first_batch);
-        }
+        avx2_gfni_toom7_precomp_exec_tail64<NR>(dsts, srcs, w7_planes, count, off + full128, first_batch);
     }
 }
 

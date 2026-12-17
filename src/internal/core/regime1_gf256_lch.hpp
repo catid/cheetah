@@ -66,6 +66,12 @@ public:
     explicit Regime1GF256LCH(const ScheduleConfig& config,
                              bool use_nt_stores = false,
                              Regime1Profile force_profile = Regime1Profile::Auto);
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
     ~Regime1GF256LCH() override;
 
     Regime1GF256LCH(const Regime1GF256LCH&) = delete;
@@ -77,6 +83,11 @@ public:
     }
     CodecFamily family() const noexcept override { return CodecFamily::Regime1_LCH_GF256; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
+    bool preflight_wire_info(size_t& out_pkt) const noexcept override {
+        if (cfg_.M == 0u) { out_pkt = 0u; return false; }
+        out_pkt = 64u;
+        return true;
+    }
 
     size_t workspace_bytes(size_t shard_bytes) const noexcept override;
     size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override;

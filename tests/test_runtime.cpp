@@ -2866,11 +2866,18 @@ void test_wave3_ch1_to_ch5_regressions() {
             o[3000] = nullptr;
             check_ws_untouched(o, par_mt, ws_mt_b > 0u ? ws_mt_b - 1u : 0u, CHEETAH_INVALID_ARGUMENT);
         }
-        // Unaligned original shard -> BAD_ALIGNMENT
+        // v1.1: +1B unaligned original shard succeeds; +1B misaligned workspace -> BAD_ALIGNMENT!
         {
             auto o = orig;
             o[2500] = static_cast<const uint8_t*>(orig[2500]) + 1u;
-            check_ws_untouched(o, par_mt, ws_mt_b, CHEETAH_BAD_ALIGNMENT);
+            CHECK(cheetah_plan_encode(pg_mt.plan, S, o.data(), par_mt.data(), ws_mt.ptr, ws_mt_b) ==
+                  CHEETAH_SUCCESS);
+            if (ws_mt_b > 1u) {
+                std::memset(ws_mt.ptr, 0xA5, ws_mt_b);
+                CHECK(cheetah_plan_encode(pg_mt.plan, S, orig.data(), par_mt.data(),
+                                          static_cast<uint8_t*>(ws_mt.ptr) + 1u, ws_mt_b - 1u) ==
+                      CHEETAH_BAD_ALIGNMENT);
+            }
         }
         // NULL recovery shard -> INVALID_ARGUMENT
         {
@@ -3147,10 +3154,14 @@ void test_wave3_ch1_to_ch5_regressions() {
                                                     dc.S, old_shard, new_shard.ptr, p_bad.data(), nullptr) ==
                       CHEETAH_INVALID_ARGUMENT);
                 CHECK(std::memcmp(par_got_slab.ptr, par_old_slab.ptr, static_cast<size_t>(dc.R) * dc.S) == 0);
-                // Unaligned new_data rejected with CHEETAH_BAD_ALIGNMENT (M-FIX-2)
+                // v1.1: +1B unaligned new_data succeeds and matches aligned parity update bit-for-bit!
+                std::vector<uint8_t> new_mis(dc.S + 16u, 0u);
+                std::memcpy(new_mis.data() + 1u, new_shard.ptr, dc.S);
+                std::memcpy(par_got_slab.ptr, par_old_slab.ptr, static_cast<size_t>(dc.R) * dc.S);
                 CHECK(shard_ec::update_parity_delta(codec.get(), dc.K, dc.R, CHEETAH_ISA_SCALAR, dc.update_idx,
-                                                    dc.S, old_shard, static_cast<const uint8_t*>(new_shard.ptr) + 1u,
-                                                    p_got.data(), nullptr) == CHEETAH_BAD_ALIGNMENT);
+                                                    dc.S, old_shard, new_mis.data() + 1u,
+                                                    p_got.data(), nullptr) == CHEETAH_SUCCESS);
+                CHECK(std::memcmp(par_got_slab.ptr, par_exp_slab.ptr, static_cast<size_t>(dc.R) * dc.S) == 0);
             }
         }
     }
@@ -3389,7 +3400,7 @@ void test_wave3_round2_phase0_regressions() {
                   CHEETAH_INVALID_ARGUMENT);
             CHECK(std::memcmp(rec_slab.ptr, snap.data(), snap.size()) == 0);
 
-            // (b) CHEETAH_INVALID_SIZE (S = 0, S = 65) and CHEETAH_BAD_ALIGNMENT (ptr + 1).
+            // (b) v1.1: S = 0 -> CHEETAH_INVALID_SIZE; S = 65 & +1B shard alignment succeed on GF8!
             std::vector<void*> p_ok(R);
             for (uint32_t r = 0u; r < R; ++r) {
                 p_ok[r] = static_cast<uint8_t*>(rec_slab.ptr) + static_cast<size_t>(r) * S;
@@ -3399,16 +3410,16 @@ void test_wave3_round2_phase0_regressions() {
                   CHEETAH_INVALID_SIZE);
             CHECK(shard_ec::update_parity_delta(codec.get(), K, R, CHEETAH_ISA_SCALAR, 0u, 65u,
                                                 old_b.ptr, new_b.ptr, p_ok.data(), nullptr) ==
-                  CHEETAH_INVALID_SIZE);
-            CHECK(shard_ec::update_parity_delta(codec.get(), K, R, CHEETAH_ISA_SCALAR, 0u, S,
+                  CHEETAH_SUCCESS);
+            CHECK(shard_ec::update_parity_delta(codec.get(), K, R, CHEETAH_ISA_SCALAR, 0u, 63u,
                                                 static_cast<const uint8_t*>(old_b.ptr) + 1u,
                                                 new_b.ptr, p_ok.data(), nullptr) ==
-                  CHEETAH_BAD_ALIGNMENT);
+                  CHEETAH_SUCCESS);
             auto p_mis = p_ok;
             p_mis[3] = static_cast<uint8_t*>(p_ok[3]) + 1u;
-            CHECK(shard_ec::update_parity_delta(codec.get(), K, R, CHEETAH_ISA_SCALAR, 0u, S,
+            CHECK(shard_ec::update_parity_delta(codec.get(), K, R, CHEETAH_ISA_SCALAR, 0u, 63u,
                                                 old_b.ptr, new_b.ptr, p_mis.data(), nullptr) ==
-                  CHEETAH_BAD_ALIGNMENT);
+                  CHEETAH_SUCCESS);
         }
 
         // (c) Alias recovery_data[0] with `*codec` storage (aligned placement-new concrete codec).
@@ -3692,16 +3703,16 @@ void test_wave3_round2_phase0_regressions() {
             par[r] = static_cast<uint8_t*>(p_slab.ptr) + static_cast<size_t>(r) * S;
         }
         for (int rep = 0; rep < 8; ++rep) {
-            // BAD_ALIGNMENT in chunk 0 (idx 10), nullptr in chunk 1 (idx 2000) -> BAD_ALIGNMENT!
+            // v1.1: +1B shard at idx 10 is valid; nullptr in chunk 1 (idx 2000) -> INVALID_ARGUMENT!
             auto o_a = base_orig;
             o_a[10] = static_cast<const uint8_t*>(base_orig[10]) + 1u;
             o_a[2000] = nullptr;
             const CheetahResult r1a = cheetah_plan_encode(p1.plan, S, o_a.data(), par.data(), ws.ptr, wsb);
             const CheetahResult rma = cheetah_plan_encode(pm.plan, S, o_a.data(), par.data(), ws.ptr, wsb);
-            CHECK(r1a == CHEETAH_BAD_ALIGNMENT);
+            CHECK(r1a == CHEETAH_INVALID_ARGUMENT);
             CHECK(rma == r1a);
 
-            // nullptr in chunk 0 (idx 10), BAD_ALIGNMENT in chunk 1 (idx 2000) -> INVALID_ARGUMENT!
+            // nullptr in chunk 0 (idx 10), +1B shard in chunk 1 (idx 2000) -> INVALID_ARGUMENT!
             auto o_b = base_orig;
             o_b[10] = nullptr;
             o_b[2000] = static_cast<const uint8_t*>(base_orig[2000]) + 1u;

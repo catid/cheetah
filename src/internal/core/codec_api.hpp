@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../cheetah_compiler.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -512,12 +514,8 @@ struct ShardECWireDescriptor {
 
     // Ordered F_2-basis & affine shift (for all LCH engines; standard Cantor by default)
     bool     use_standard_cantor = true;
-    uint32_t gamma = 0u;                // Affine shift gamma
-    uint32_t basis_dim = 0u;            // 8 (GF8), 16 (GF16), or 24 (GF32)
-    std::array<uint32_t, 24> basis_v{}; // Ordered F_2 basis vectors v_0..v_{basis_dim-1}
     bool     has_gl8_conj = false;      // Non-identity GL_8(F_2) conjugation (always false in C API)
-    uint64_t gl8_fwd = 0x0102040810204080ULL;
-    uint64_t gl8_inv = 0x0102040810204080ULL;
+    uint32_t gamma = 0u;                // Affine shift gamma
 
     // Hardware & schedule metadata
     uint32_t max_threads = 1u;
@@ -559,9 +557,12 @@ public:
     virtual CodecFamily family() const noexcept = 0;
     virtual const ScheduleConfig& config() const noexcept = 0;
 
-    // Required pointer alignment and shard size granularity (typically 64 bytes).
-    virtual size_t min_shard_alignment() const noexcept { return 64; }
-    virtual size_t shard_size_granularity() const noexcept { return 64; }
+    // Required external shard pointer alignment (1 byte in v1.1+) and field-granular shard size.
+    virtual size_t min_shard_alignment() const noexcept { return 1u; }
+    virtual size_t shard_size_granularity() const noexcept {
+        const uint32_t bits = config().symbol_bits;
+        return (bits == 32u) ? size_t{4u} : ((bits == 16u) ? size_t{2u} : size_t{1u});
+    }
 
     // Minimum workspace size in bytes required for encode/decode at `shard_bytes`.
     virtual size_t workspace_bytes(size_t shard_bytes) const noexcept = 0;
@@ -716,74 +717,34 @@ public:
     //     on every dirty tile), `encode_slice_zero_null_noexcept()` MUST execute
     //     deterministically with zero heap allocations, zero thrown exceptions, and
     //     infallible `CodecStatus::Ok` completion on all built-in engines.
+    static CHEETAH_NOINLINE bool query_preflight_wire_pkt(const IErasureCodec* self,
+                                                          size_t& out_pkt) noexcept {
+        const ShardECWireDescriptor desc = self->describe_shard_ec();
+        if (!desc.supports_verify || desc.family == ShardECFamily::Unsupported) {
+            out_pkt = 0u;
+            return false;
+        }
+        out_pkt = (desc.packet_bytes >= size_t{64u})
+                      ? static_cast<size_t>(desc.packet_bytes)
+                      : size_t{64u};
+        return true;
+    }
+
+    virtual bool preflight_wire_info(size_t& out_pkt) const noexcept {
+        return query_preflight_wire_pkt(this, out_pkt);
+    }
+
     virtual bool preflight_encode_slice_zero_null(const void* const* data_shards,
                                                   size_t byte_offset,
                                                   uint8_t* const* parity_out,
                                                   size_t slice_bytes,
                                                   const CodecWorkspace& workspace,
                                                   PinnedThreadPool* pool = nullptr,
-                                                  size_t total_shard_bytes = 0u) const noexcept {
-        (void)pool;
-        const ShardECWireDescriptor desc = describe_shard_ec();
-        if (!desc.supports_verify || desc.family == ShardECFamily::Unsupported) {
-            return false;
-        }
-        const ScheduleConfig& sc = config();
-        const size_t pkt = (desc.packet_bytes >= size_t{64u})
-                               ? static_cast<size_t>(desc.packet_bytes)
-                               : size_t{64u};
-        const size_t align = min_shard_alignment();
-        auto is_aligned = [align](const void* p) noexcept -> bool {
-            if (align <= size_t{1u}) return true;
-            const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-            return ((align & (align - size_t{1u})) == 0u) ? ((addr & (align - size_t{1u})) == 0u)
-                                                           : ((addr % align) == 0u);
-        };
-        size_t slice_end = 0u;
-        if (!data_shards || !parity_out ||
-            (slice_bytes & size_t{63u}) != 0u ||
-            (byte_offset % pkt) != 0u ||
-            !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
-            return false;
-        }
-        if (total_shard_bytes != size_t{0u}) {
-            if ((total_shard_bytes & size_t{63u}) != 0u || slice_end > total_shard_bytes) {
-                return false;
-            }
-            if (pkt == size_t{128u} && slice_bytes > size_t{0u} &&
-                (slice_bytes % size_t{128u}) != 0u && slice_end != total_shard_bytes) {
-                return false;
-            }
-        }
-        if (sc.M == 0u || slice_bytes == 0u) {
-            return true;
-        }
-        for (uint32_t j = 0u; j < sc.K; ++j) {
-            if (data_shards[j] != nullptr &&
-                (!is_aligned(data_shards[j]) || !overlap::span_valid(data_shards[j], slice_end))) {
-                return false;
-            }
-        }
-        for (uint32_t r = 0u; r < sc.M; ++r) {
-            if (!parity_out[r] || !is_aligned(parity_out[r]) ||
-                !overlap::span_valid(parity_out[r], slice_bytes)) {
-                return false;
-            }
-        }
-        const size_t req_ws = workspace_bytes(slice_bytes);
-        if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
-            return false;
-        }
-        if (req_ws > 0u && (!workspace.data() || !is_aligned(workspace.data()) ||
-                            !overlap::span_valid(workspace.data(), workspace.capacity_bytes()))) {
-            return false;
-        }
-        return true;
-    }
+                                                  size_t total_shard_bytes = 0u) const noexcept;
 
     // Non-throwing Mode-2 Shard-EC replay hook (BUG-17). Callers MUST satisfy
     // `preflight_encode_slice_zero_null(...) == true` before crossing the Pass-2 commit boundary.
-    virtual CodecStatus encode_slice_zero_null_noexcept(const void* const* data_shards,
+    virtual CodecStatus zero_null_slice_par_noexcept(const void* const* data_shards,
                                                         size_t byte_offset,
                                                         uint8_t* const* parity_out,
                                                         size_t slice_bytes,
@@ -812,65 +773,37 @@ public:
     // ------------------------------------------------------------------------
 
     virtual size_t prepared_repair_workspace_bytes(const PreparedRepairPlan& plan,
-                                                   size_t shard_bytes) const noexcept {
-        if (!plan_matches_this(plan)) {
-            return kWorkspaceOverflow;
-        }
-        if (repair_vtable_ != nullptr && repair_vtable_->workspace_bytes != nullptr) {
-            return repair_vtable_->workspace_bytes(this, repair_ctx_, plan, shard_bytes);
-        }
-        return workspace_bytes(shard_bytes);
-    }
+                                                   size_t shard_bytes) const noexcept;
+
+    static void clear_prepared_repair_plan(PreparedRepairPlan& plan) noexcept;
+
+    static CodecStatus build_fallback_repair_plan(const IErasureCodec* self,
+                                                  const ScheduleConfig& sc,
+                                                  CodecFamily fam,
+                                                  const uint8_t* erased_mask,
+                                                  DecodeMode mode,
+                                                  PreparedRepairPlan& out_plan);
 
     virtual CodecStatus prepare_repair_plan(const uint8_t* erased_mask,
                                             DecodeMode mode,
                                             PreparedRepairPlan& out_plan) const {
         if (repair_vtable_ != nullptr && repair_vtable_->prepare != nullptr) {
-            PreparedRepairPlan tmp{};
+            out_plan.owner_codec = nullptr;
+            out_plan.codec_tag = 0u;
+            out_plan.payload.reset();
             const CodecStatus st =
-                repair_vtable_->prepare(this, repair_ctx_, erased_mask, mode, tmp);
+                repair_vtable_->prepare(this, repair_ctx_, erased_mask, mode, out_plan);
             if (st != CodecStatus::Ok) {
-                out_plan = PreparedRepairPlan{};
+                clear_prepared_repair_plan(out_plan);
                 return st;
             }
-            if (!plan_matches_this(tmp)) {
-                out_plan = PreparedRepairPlan{};
+            if (!plan_matches_this(out_plan)) {
+                clear_prepared_repair_plan(out_plan);
                 return CodecStatus::InternalError;
             }
-            out_plan = std::move(tmp);
             return CodecStatus::Ok;
         }
-        if (!erased_mask) {
-            out_plan = PreparedRepairPlan{};
-            return CodecStatus::InvalidArguments;
-        }
-        const ScheduleConfig& sc = config();
-        const ShardECWireDescriptor desc = describe_shard_ec();
-        const uint8_t fb = (desc.family != ShardECFamily::Unsupported)
-                               ? desc.field_bits
-                               : static_cast<uint8_t>(sc.symbol_bits);
-        const uint16_t pkt = (desc.family != ShardECFamily::Unsupported)
-                                 ? desc.packet_bytes
-                                 : static_cast<uint16_t>(sc.symbol_bits == 32u ? 128u : 64u);
-        const bool planar = (desc.family != ShardECFamily::Unsupported)
-                                ? desc.planar_altmap
-                                : sc.use_planar_layout;
-        PreparedRepairPlan tmp{};
-        const CodecStatus st = build_repair_descriptor(
-            sc.K, sc.M, fb, pkt, planar, erased_mask, mode, tmp.desc);
-        if (st != CodecStatus::Ok) {
-            out_plan = PreparedRepairPlan{};
-            return st;
-        }
-        tmp.owner_codec = static_cast<const void*>(this);
-        tmp.codec_tag = static_cast<uint64_t>(family());
-        tmp.desc.strategy =
-            (tmp.desc.total_erased_count == 0u ||
-             (mode == DecodeMode::RecoverDataOnly && tmp.desc.erased_data_count == 0u))
-                ? RepairStrategy::ZeroLoss
-                : RepairStrategy::FallbackDecode;
-        out_plan = std::move(tmp);
-        return CodecStatus::Ok;
+        return build_fallback_repair_plan(this, config(), family(), erased_mask, mode, out_plan);
     }
 
     virtual CodecStatus execute_repair_plan(const PreparedRepairPlan& plan,

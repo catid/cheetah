@@ -95,8 +95,13 @@ public:
     }
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
-    size_t min_shard_alignment() const noexcept override { return 64; }
-    size_t shard_size_granularity() const noexcept override { return 64; }
+    size_t min_shard_alignment() const noexcept override { return 1u; }
+    size_t shard_size_granularity() const noexcept override { return 1u; }
+    bool preflight_wire_info(size_t& out_pkt) const noexcept override {
+        if (cfg_.M == 0u) { out_pkt = 0u; return false; }
+        out_pkt = 64u;
+        return true;
+    }
     size_t workspace_bytes(size_t shard_bytes) const noexcept override;
     size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override;
 
@@ -176,8 +181,13 @@ public:
     }
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
-    size_t min_shard_alignment() const noexcept override { return 64; }
-    size_t shard_size_granularity() const noexcept override { return 64; }
+    size_t min_shard_alignment() const noexcept override { return 1u; }
+    size_t shard_size_granularity() const noexcept override { return 2u; }
+    bool preflight_wire_info(size_t& out_pkt) const noexcept override {
+        if (cfg_.M == 0u) { out_pkt = 0u; return false; }
+        out_pkt = 64u;
+        return true;
+    }
     size_t workspace_bytes(size_t shard_bytes) const noexcept override;
     size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override;
 

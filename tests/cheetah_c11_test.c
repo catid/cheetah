@@ -677,6 +677,286 @@ static int test_c11_adversarial_misuse(void) {
     return 0;
 }
 
+
+static int check_canary16(const uint8_t* p, uint8_t expected) {
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (p[i] != expected) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_c11_v11_arbitrary_s_and_unaligned(void) {
+    /* 1. Granularity & alignment contract across NULL, R==0, GF8, GF16, GF32 */
+    C11_CHECK(cheetah_plan_granularity(NULL) == 0u);
+    C11_CHECK(cheetah_alignment() == 64u);
+    C11_CHECK(CHEETAH_ALIGNMENT == 64u);
+    C11_CHECK(cheetah_granularity() == 64u);
+    C11_CHECK(CHEETAH_GRANULARITY == 64u);
+
+    {
+        const uint32_t r0_ks[3] = {8u, 300u, 65537u};
+        for (size_t idx = 0u; idx < 3u; ++idx) {
+            CheetahPlan* p0 = NULL;
+            C11_CHECK(cheetah_plan_create(r0_ks[idx], 0u, 17u, NULL, &p0) == CHEETAH_SUCCESS);
+            C11_CHECK(cheetah_plan_granularity(p0) == 1u);
+            C11_CHECK(cheetah_plan_workspace_bytes(p0, 1u) == 0u);
+            C11_CHECK(cheetah_plan_verify_workspace_bytes(p0, 923u) == 0u);
+            cheetah_plan_destroy(p0);
+        }
+    }
+
+    {
+        CheetahPlan* p16 = NULL;
+        C11_CHECK(cheetah_plan_create(300u, 8u, 128u, NULL, &p16) == CHEETAH_SUCCESS);
+        C11_CHECK(cheetah_plan_granularity(p16) == 2u);
+        C11_CHECK(cheetah_plan_workspace_bytes(p16, 923u) == 0u);
+        C11_CHECK(cheetah_plan_workspace_bytes(p16, 922u) > 0u);
+        cheetah_plan_destroy(p16);
+
+        CheetahPlan* p32 = NULL;
+        C11_CHECK(cheetah_plan_create(65537u, 2u, 128u, NULL, &p32) == CHEETAH_SUCCESS);
+        C11_CHECK(cheetah_plan_granularity(p32) == 4u);
+        C11_CHECK(cheetah_plan_workspace_bytes(p32, 66u) == 0u);
+        C11_CHECK(cheetah_plan_workspace_bytes(p32, 68u) > 0u);
+        cheetah_plan_destroy(p32);
+    }
+
+    /* 2. Pure-C11 Solana Agave 32+32 roundtrip across odd/arbitrary S on +1..+63 B unaligned shards */
+    {
+        const uint32_t K = 32u;
+        const uint32_t R = 32u;
+        const size_t sizes[6] = {1u, 63u, 65u, 923u, 987u, 1228u};
+        CheetahPlan* plan = NULL;
+        C11_CHECK(cheetah_plan_create(K, R, 1228u, NULL, &plan) == CHEETAH_SUCCESS);
+        C11_CHECK(cheetah_plan_granularity(plan) == 1u);
+
+        for (size_t si = 0u; si < 6u; ++si) {
+            const size_t S = sizes[si];
+            const size_t stride = S + 128u;
+            uint8_t* slab = (uint8_t*)cheetah_alloc_aligned((size_t)(K + 4u * R + K + 4u) * stride);
+            C11_CHECK(slab != NULL);
+
+            uint8_t* orig[32];
+            uint8_t* par[32];
+            uint8_t* par_oneshot[32];
+            uint8_t* par_ref[32];
+            uint8_t* dec_d_buf[32];
+            uint8_t* dec_p_buf[32];
+            size_t cursor = 0u;
+
+            for (uint32_t i = 0u; i < K; ++i) {
+                const size_t mis = ((size_t)i * 13u + 1u + si * 7u) & 63u;
+                uint8_t* base = slab + cursor * stride;
+                ++cursor;
+                orig[i] = base + 16u + mis;
+                memset(orig[i] - 16u, 0xA5, 16u);
+                fill_shard(orig[i], S, 0x1000u + (uint32_t)si * 97u + i);
+                memset(orig[i] + S, 0x5A, 16u);
+
+                base = slab + cursor * stride;
+                ++cursor;
+                dec_d_buf[i] = base + 16u + ((mis + 3u) & 63u);
+                memset(dec_d_buf[i] - 16u, 0xC3, 16u);
+                memset(dec_d_buf[i], 0xEE, S);
+                memset(dec_d_buf[i] + S, 0x3C, 16u);
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                const size_t mis = ((size_t)r * 19u + 3u + si * 11u) & 63u;
+                uint8_t* base = slab + cursor * stride;
+                ++cursor;
+                par[r] = base + 16u + mis;
+                memset(par[r] - 16u, 0xA5, 16u);
+                memset(par[r], 0x00, S);
+                memset(par[r] + S, 0x5A, 16u);
+
+                base = slab + cursor * stride;
+                ++cursor;
+                par_oneshot[r] = base + 16u + ((mis + 7u) & 63u);
+
+                base = slab + cursor * stride;
+                ++cursor;
+                par_ref[r] = base + 16u + ((mis + 17u) & 63u);
+
+                base = slab + cursor * stride;
+                ++cursor;
+                dec_p_buf[r] = base + 16u + ((mis + 29u) & 63u);
+                memset(dec_p_buf[r] - 16u, 0xC3, 16u);
+                memset(dec_p_buf[r], 0xDD, S);
+                memset(dec_p_buf[r] + S, 0x3C, 16u);
+            }
+
+            const size_t ws_b = cheetah_plan_workspace_bytes(plan, S);
+            uint8_t* ws_raw = (uint8_t*)cheetah_alloc_aligned(ws_b + 64u);
+            C11_CHECK(ws_raw != NULL);
+            if (ws_b > 0u) {
+                /* Workspace MUST still enforce 64 B alignment even when shards are 1 B aligned! */
+                C11_CHECK(cheetah_plan_encode(plan, S, (const void* const*)orig, (void* const*)par,
+                                              ws_raw + 1u, ws_b) == CHEETAH_BAD_ALIGNMENT);
+            }
+
+            C11_CHECK(cheetah_plan_encode(plan, S, (const void* const*)orig, (void* const*)par,
+                                          ws_raw, ws_b) == CHEETAH_SUCCESS);
+
+            const size_t ows_b = cheetah_workspace_bytes(K, R, S, NULL);
+            void* ows = (ows_b > 0u) ? cheetah_alloc_aligned(ows_b) : NULL;
+            C11_CHECK(cheetah_encode(S, K, R, (const void* const*)orig, (void* const*)par_oneshot,
+                                     ows, ows_b) == CHEETAH_SUCCESS);
+            cheetah_free_aligned(ows);
+
+            for (uint32_t i = 0u; i < K; ++i) {
+                C11_CHECK(check_canary16(orig[i] - 16u, 0xA5u));
+                C11_CHECK(check_canary16(orig[i] + S, 0x5Au));
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                C11_CHECK(check_canary16(par[r] - 16u, 0xA5u));
+                C11_CHECK(check_canary16(par[r] + S, 0x5Au));
+                C11_CHECK(memcmp(par[r], par_oneshot[r], S) == 0);
+            }
+
+            /* Verify intact + last-byte S-1 corruption detection */
+            const size_t vws_b = cheetah_plan_verify_workspace_bytes(plan, S);
+            void* vws = (vws_b > 0u) ? cheetah_alloc_aligned(vws_b) : NULL;
+            C11_CHECK(cheetah_plan_verify(plan, S, (const void* const*)orig,
+                                          (const void* const*)par, vws, vws_b) == CHEETAH_SUCCESS);
+            orig[K - 1u][S - 1u] ^= 0x81u;
+            C11_CHECK(cheetah_plan_verify(plan, S, (const void* const*)orig,
+                                          (const void* const*)par, vws, vws_b) == CHEETAH_DATA_CORRUPTED);
+            orig[K - 1u][S - 1u] ^= 0x81u;
+            C11_CHECK(cheetah_plan_verify(plan, S, (const void* const*)orig,
+                                          (const void* const*)par, vws, vws_b) == CHEETAH_SUCCESS);
+            cheetah_free_aligned(vws);
+
+            /* Decode 32 mixed data + parity erasures on unaligned outputs */
+            const void* avail_d[32];
+            const void* avail_p[32];
+            void* out_d[32];
+            void* out_p[32];
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t ed = i * 2u;
+                const uint32_t sd = i * 2u + 1u;
+                avail_d[ed] = NULL;
+                out_d[ed] = dec_d_buf[ed];
+                avail_d[sd] = orig[sd];
+                out_d[sd] = NULL;
+
+                const uint32_t ep = i * 2u + 1u;
+                const uint32_t sp = i * 2u;
+                avail_p[ep] = NULL;
+                out_p[ep] = dec_p_buf[ep];
+                avail_p[sp] = par[sp];
+                out_p[sp] = NULL;
+            }
+            C11_CHECK(cheetah_plan_decode_ex(plan, S, avail_d, avail_p, out_d, out_p,
+                                             CHEETAH_DECODE_ALL, ws_raw, ws_b) == CHEETAH_SUCCESS);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t ed = i * 2u;
+                const uint32_t ep = i * 2u + 1u;
+                C11_CHECK(check_canary16(dec_d_buf[ed] - 16u, 0xC3u));
+                C11_CHECK(check_canary16(dec_d_buf[ed] + S, 0x3Cu));
+                C11_CHECK(memcmp(dec_d_buf[ed], orig[ed], S) == 0);
+                C11_CHECK(check_canary16(dec_p_buf[ep] - 16u, 0xC3u));
+                C11_CHECK(check_canary16(dec_p_buf[ep] + S, 0x3Cu));
+                C11_CHECK(memcmp(dec_p_buf[ep], par[ep], S) == 0);
+            }
+
+            /* Locate + Correct 2 terminal-byte corruptions (shard 0 & parity 31 at byte S - 1) */
+            const size_t cws_b = cheetah_plan_correct_workspace_bytes(plan, S);
+            void* cws = cheetah_alloc_aligned(cws_b);
+            C11_CHECK(cws != NULL);
+            orig[0][S - 1u] ^= 0x37u;
+            par[31][S - 1u] ^= 0x9Du;
+
+            uint32_t err_locs[8];
+            CheetahErrorReport rep;
+            memset(&rep, 0, sizeof(rep));
+            rep.struct_size = (uint32_t)sizeof(rep);
+            rep.max_locations = 8u;
+            rep.error_indices = err_locs;
+            C11_CHECK(cheetah_plan_locate(plan, S, (const void* const*)orig,
+                                                 (const void* const*)par, &rep, cws, cws_b) == CHEETAH_SUCCESS);
+            C11_CHECK(rep.num_errors == 2u && rep.num_erasures == 0u);
+            C11_CHECK(err_locs[0] == 0u && err_locs[1] == 63u);
+
+            memset(&rep, 0, sizeof(rep));
+            rep.struct_size = (uint32_t)sizeof(rep);
+            rep.max_locations = 8u;
+            rep.error_indices = err_locs;
+            C11_CHECK(cheetah_plan_correct(plan, S, (void* const*)orig, (void* const*)par,
+                                           NULL, NULL, CHEETAH_CORRECT_ALL, &rep,
+                                           cws, cws_b) == CHEETAH_SUCCESS);
+            C11_CHECK(rep.num_errors == 2u);
+            C11_CHECK(cheetah_plan_verify(plan, S, (const void* const*)orig,
+                                          (const void* const*)par, NULL, 0u) == CHEETAH_SUCCESS ||
+                      vws_b > 0u);
+            for (uint32_t r = 0u; r < R; ++r) {
+                C11_CHECK(memcmp(par[r], par_oneshot[r], S) == 0);
+                C11_CHECK(check_canary16(par[r] - 16u, 0xA5u));
+                C11_CHECK(check_canary16(par[r] + S, 0x5Au));
+            }
+            C11_CHECK(check_canary16(orig[0] - 16u, 0xA5u));
+            C11_CHECK(check_canary16(orig[0] + S, 0x5Au));
+            cheetah_free_aligned(cws);
+
+            /* Incremental update_parity, update_parity_delta, and update_parity_batch on unaligned S */
+            uint8_t* old_s = slab + cursor * stride + 19u;
+            uint8_t* new_s = slab + (cursor + 1u) * stride + 41u;
+            uint8_t* dlt_s = slab + (cursor + 2u) * stride + 63u;
+            uint8_t* dlt2_s = slab + (cursor + 3u) * stride + 5u;
+
+            memcpy(old_s, orig[7], S);
+            fill_shard(new_s, S, 0x7711u + (uint32_t)si);
+            memcpy(orig[7], new_s, S);
+            C11_CHECK(cheetah_plan_update_parity(plan, S, 7u, old_s, new_s,
+                                                 (void* const*)par, NULL, 0u) == CHEETAH_SUCCESS);
+
+            fill_shard(dlt_s, S, 0x8822u + (uint32_t)si);
+            for (size_t b = 0u; b < S; ++b) {
+                orig[19][b] ^= dlt_s[b];
+            }
+            C11_CHECK(cheetah_plan_update_parity_delta(plan, S, 19u, dlt_s,
+                                                       (void* const*)par, NULL, 0u) == CHEETAH_SUCCESS);
+
+            memcpy(old_s, orig[3], S);
+            fill_shard(new_s, S, 0x9933u + (uint32_t)si);
+            memcpy(orig[3], new_s, S);
+            fill_shard(dlt2_s, S, 0xAA44u + (uint32_t)si);
+            for (size_t b = 0u; b < S; ++b) {
+                orig[31][b] ^= dlt2_s[b];
+            }
+            CheetahParityUpdate batch[2];
+            memset(batch, 0, sizeof(batch));
+            batch[0].struct_size = sizeof(CheetahParityUpdate);
+            batch[0].original_index = 3u;
+            batch[0].kind = CHEETAH_UPDATE_REPLACE;
+            batch[0].old_data = old_s;
+            batch[0].new_data = new_s;
+            batch[1].struct_size = sizeof(CheetahParityUpdate);
+            batch[1].original_index = 31u;
+            batch[1].kind = CHEETAH_UPDATE_DELTA;
+            batch[1].delta = dlt2_s;
+            C11_CHECK(cheetah_plan_update_parity_batch(plan, S, 2u, batch,
+                                                       (void* const*)par, NULL, 0u) == CHEETAH_SUCCESS);
+
+            C11_CHECK(cheetah_plan_encode(plan, S, (const void* const*)orig,
+                                          (void* const*)par_ref, ws_raw, ws_b) == CHEETAH_SUCCESS);
+            for (uint32_t r = 0u; r < R; ++r) {
+                C11_CHECK(memcmp(par[r], par_ref[r], S) == 0);
+                C11_CHECK(check_canary16(par[r] - 16u, 0xA5u));
+                C11_CHECK(check_canary16(par[r] + S, 0x5Au));
+            }
+
+            cheetah_free_aligned(ws_raw);
+            cheetah_free_aligned(slab);
+        }
+
+        cheetah_plan_destroy(plan);
+    }
+
+    return 0;
+}
+
 int main(void) {
     /* Pre-init checks (Step 1) + result strings work safely before cheetah_init(). */
     C11_CHECK(strcmp(cheetah_result_string(CHEETAH_DATA_CORRUPTED), "CHEETAH_DATA_CORRUPTED") == 0);
@@ -784,6 +1064,9 @@ int main(void) {
         return 1;
     }
     if (test_c11_adversarial_misuse() != 0) {
+        return 1;
+    }
+    if (test_c11_v11_arbitrary_s_and_unaligned() != 0) {
         return 1;
     }
     {

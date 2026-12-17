@@ -35,6 +35,124 @@
 #include "core/shard_layout.hpp"
 #include "shard_ec/shard_ec.hpp"
 
+namespace cheetah_core {
+
+bool IErasureCodec::preflight_encode_slice_zero_null(const void* const* data_shards,
+                                                     size_t byte_offset,
+                                                     uint8_t* const* parity_out,
+                                                     size_t slice_bytes,
+                                                     const CodecWorkspace& workspace,
+                                                     PinnedThreadPool* pool,
+                                                     size_t total_shard_bytes) const noexcept {
+    (void)pool;
+    size_t pkt = 0u;
+    if (!preflight_wire_info(pkt)) {
+        return false;
+    }
+    const ScheduleConfig& sc = config();
+    const size_t align = min_shard_alignment();
+    const size_t gran = std::max<size_t>(size_t{1u}, shard_size_granularity());
+    auto is_aligned = [align](const void* p) noexcept -> bool {
+        if (align <= size_t{1u}) return true;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        return ((align & (align - size_t{1u})) == 0u) ? ((addr & (align - size_t{1u})) == 0u)
+                                                       : ((addr % align) == 0u);
+    };
+    auto is_ws_aligned64 = [](const void* p) noexcept -> bool {
+        return (reinterpret_cast<uintptr_t>(p) & uintptr_t{63u}) == 0u;
+    };
+    size_t slice_end = 0u;
+    if (!data_shards || !parity_out ||
+        (slice_bytes % gran) != 0u ||
+        (byte_offset % pkt) != 0u ||
+        !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
+        return false;
+    }
+    if (total_shard_bytes != size_t{0u}) {
+        if ((total_shard_bytes % gran) != 0u || slice_end > total_shard_bytes) {
+            return false;
+        }
+        if (slice_bytes > size_t{0u} &&
+            (slice_bytes % pkt) != 0u && slice_end != total_shard_bytes) {
+            return false;
+        }
+    }
+    if (sc.M == 0u || slice_bytes == 0u) {
+        return true;
+    }
+    for (uint32_t j = 0u; j < sc.K; ++j) {
+        if (data_shards[j] != nullptr &&
+            (!is_aligned(data_shards[j]) || !overlap::span_valid(data_shards[j], slice_end))) {
+            return false;
+        }
+    }
+    for (uint32_t r = 0u; r < sc.M; ++r) {
+        if (!parity_out[r] || !is_aligned(parity_out[r]) ||
+            !overlap::span_valid(parity_out[r], slice_bytes)) {
+            return false;
+        }
+    }
+    const size_t req_ws = workspace_bytes(slice_bytes);
+    if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
+        return false;
+    }
+    if (req_ws > 0u && (!workspace.data() || !is_ws_aligned64(workspace.data()) ||
+                        !overlap::span_valid(workspace.data(), workspace.capacity_bytes()))) {
+        return false;
+    }
+    return true;
+}
+
+size_t IErasureCodec::prepared_repair_workspace_bytes(const PreparedRepairPlan& plan,
+                                                      size_t shard_bytes) const noexcept {
+    if (!plan_matches_this(plan)) {
+        return kWorkspaceOverflow;
+    }
+    if (repair_vtable_ != nullptr && repair_vtable_->workspace_bytes != nullptr) {
+        return repair_vtable_->workspace_bytes(this, repair_ctx_, plan, shard_bytes);
+    }
+    return workspace_bytes(shard_bytes);
+}
+
+CHEETAH_NOINLINE void IErasureCodec::clear_prepared_repair_plan(PreparedRepairPlan& plan) noexcept {
+    plan = PreparedRepairPlan{};
+}
+
+CHEETAH_NOINLINE CodecStatus IErasureCodec::build_fallback_repair_plan(
+    const IErasureCodec* self,
+    const ScheduleConfig& sc,
+    CodecFamily fam,
+    const uint8_t* erased_mask,
+    DecodeMode mode,
+    PreparedRepairPlan& out_plan) {
+    if (!erased_mask) {
+        clear_prepared_repair_plan(out_plan);
+        return CodecStatus::InvalidArguments;
+    }
+    out_plan.owner_codec = nullptr;
+    out_plan.codec_tag = 0u;
+    out_plan.payload.reset();
+    const uint8_t fb = static_cast<uint8_t>(sc.symbol_bits);
+    const uint16_t pkt = static_cast<uint16_t>(sc.symbol_bits == 32u ? 128u : 64u);
+    const bool planar = sc.use_planar_layout;
+    const CodecStatus st = build_repair_descriptor(
+        sc.K, sc.M, fb, pkt, planar, erased_mask, mode, out_plan.desc);
+    if (st != CodecStatus::Ok) {
+        clear_prepared_repair_plan(out_plan);
+        return st;
+    }
+    out_plan.owner_codec = static_cast<const void*>(self);
+    out_plan.codec_tag = static_cast<uint64_t>(fam);
+    out_plan.desc.strategy =
+        (out_plan.desc.total_erased_count == 0u ||
+         (mode == DecodeMode::RecoverDataOnly && out_plan.desc.erased_data_count == 0u))
+            ? RepairStrategy::ZeroLoss
+            : RepairStrategy::FallbackDecode;
+    return CodecStatus::Ok;
+}
+
+}  // namespace cheetah_core
+
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 #include "core/regime0_direct.hpp"
 #include "core/regime1_gf256_lch.hpp"
@@ -472,11 +590,20 @@ inline CheetahResult validate_counts(uint32_t K, uint32_t R) noexcept {
     return CHEETAH_SUCCESS;
 }
 
-inline CheetahResult validate_buffer_size(size_t buffer_bytes) noexcept {
+inline CheetahResult validate_buffer_bounds(size_t buffer_bytes) noexcept {
     constexpr size_t kMaxBufferBytes = std::numeric_limits<size_t>::max() / size_t{4u};
-    if (buffer_bytes == 0u ||
-        buffer_bytes > kMaxBufferBytes ||
-        (buffer_bytes & size_t(CHEETAH_GRANULARITY - 1u)) != 0u) {
+    if (buffer_bytes == 0u || buffer_bytes > kMaxBufferBytes) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    return CHEETAH_SUCCESS;
+}
+
+inline CheetahResult validate_buffer_size_for_granularity(size_t buffer_bytes,
+                                                          uint8_t granularity) noexcept {
+    const CheetahResult rc = validate_buffer_bounds(buffer_bytes);
+    if (rc != CHEETAH_SUCCESS) return rc;
+    const size_t g = (granularity > 0u) ? static_cast<size_t>(granularity) : size_t{1u};
+    if ((buffer_bytes % g) != 0u) {
         return CHEETAH_INVALID_SIZE;
     }
     return CHEETAH_SUCCESS;
@@ -544,6 +671,7 @@ CheetahResult build_plan_internal(uint32_t K,
     // Fastpath: recovery_count == 0 requires no parity engine or thread pool.
     if (R == 0u) {
         plan->num_threads = 1u;
+        plan->granularity = 1u;
         if (opts.engine == CHEETAH_ENGINE_AUTO) {
             plan->resolved_engine = (N <= 256u) ? CHEETAH_ENGINE_DIRECT : CHEETAH_ENGINE_TOWER_LCH;
         } else {
@@ -572,7 +700,23 @@ CheetahResult build_plan_internal(uint32_t K,
     // Wire format NEVER depends on hint_buffer_bytes, num_threads, hw_cpus, or cpu_isa.
     const CheetahEngine canonical_engine =
         (opts.engine == CHEETAH_ENGINE_AUTO) ? resolve_canonical_auto_engine(K, R) : opts.engine;
-    const size_t safe_hint = (hint_buffer_bytes == 0u) ? size_t(4096u) : hint_buffer_bytes;
+    const auto static_engine_gran = [](uint32_t k_in, uint32_t r_in, CheetahEngine eng) noexcept -> uint8_t {
+        if (r_in == 0u) return 1u;
+        const uint64_t n_tot = static_cast<uint64_t>(k_in) + static_cast<uint64_t>(r_in);
+        if (eng == CHEETAH_ENGINE_GF256_LCH) return 1u;
+        if (eng == CHEETAH_ENGINE_DIRECT) return (n_tot <= 256u) ? 1u : 2u;
+        return (n_tot <= 65536u) ? 2u : 4u;
+    };
+    const uint8_t pre_gran = static_engine_gran(K, R, canonical_engine);
+    if (hint_buffer_bytes != 0u &&
+        (hint_buffer_bytes % static_cast<size_t>(pre_gran)) != 0u) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    const size_t safe_hint_raw = (hint_buffer_bytes == 0u) ? size_t{4096u} : hint_buffer_bytes;
+    const size_t safe_hint =
+        (safe_hint_raw <= (std::numeric_limits<size_t>::max() - size_t{63u}))
+            ? std::max<size_t>(size_t{64u}, (safe_hint_raw + size_t{63u}) & ~size_t{63u})
+            : (safe_hint_raw & ~size_t{63u});
 
     ScheduleConfig sc{};
     PinningPolicy pinning = PinningPolicy::PhysicalPackedByCcd;
@@ -1066,14 +1210,12 @@ CheetahResult stage_encode_ptrs(uint32_t K,
     for (uint32_t i = 0u; i < K; ++i) {
         const void* p = original_data[i];
         if (!p) return CHEETAH_INVALID_ARGUMENT;
-        if (!is_aligned64(p)) return CHEETAH_BAD_ALIGNMENT;
         if (!cheetah_core::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         if (out_orig) out_orig[i] = static_cast<const uint8_t*>(p);
     }
     for (uint32_t r = 0u; r < R; ++r) {
         void* p = recovery_data[r];
         if (!p) return CHEETAH_INVALID_ARGUMENT;
-        if (!is_aligned64(p)) return CHEETAH_BAD_ALIGNMENT;
         if (!cheetah_core::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         if (out_rec) out_rec[r] = static_cast<uint8_t*>(p);
     }
@@ -1278,23 +1420,19 @@ CheetahResult validate_encode_small_unsorted(uint32_t K,
 // over original_data[0..K) and recovery_data[0..R), overflow-safe bounding-box overlap proof,
 // and exact error-code precedence (shard null/alignment/wraparound -> workspace -> overlap).
 CHEETAH_NOINLINE_NOVEC
-CheetahResult encode_plan_small(const CheetahPlan* plan,
-                                size_t buffer_bytes,
-                                const void* const* original_data,
-                                void* const* recovery_data,
-                                void* workspace,
-                                size_t workspace_bytes) noexcept {
+CheetahResult preflight_and_stage_encode_small(const CheetahPlan* plan,
+                                               size_t buffer_bytes,
+                                               size_t req_ws,
+                                               const void* const* original_data,
+                                               void* const* recovery_data,
+                                               void* workspace,
+                                               size_t workspace_bytes,
+                                               const uint8_t**& out_orig,
+                                               uint8_t**& out_rec) noexcept {
     using namespace cheetah_core::overlap;
     const uint32_t K = plan->original_count;
     const uint32_t R = plan->recovery_count;
     const size_t prefix = plan->staging_prefix_bytes;
-    const size_t raw_codec_ws = plan->codec->workspace_bytes(buffer_bytes);
-    size_t codec_ws = 0u;
-    size_t req_ws = 0u;
-    if (!checked_align64_sz(raw_codec_ws, codec_ws) ||
-        !checked_add_sz(prefix, codec_ws, req_ws) || req_ws == 0u) [[unlikely]] {
-        return CHEETAH_INVALID_SIZE;
-    }
 
     if (!original_data || !recovery_data) [[unlikely]] {
         return CHEETAH_INVALID_ARGUMENT;
@@ -1314,10 +1452,7 @@ CheetahResult encode_plan_small(const CheetahPlan* plan,
     for (uint32_t i = 0u; i < K; ++i) {
         const void* p = original_data[i];
         const uintptr_t u = reinterpret_cast<uintptr_t>(p);
-        if (((u - uintptr_t{1u}) >= max_valid_addr) |
-            ((u & uintptr_t{63u}) != 0u)) [[unlikely]] {
-            if (u == 0u) return CHEETAH_INVALID_ARGUMENT;
-            if ((u & uintptr_t{63u}) != 0u) return CHEETAH_BAD_ALIGNMENT;
+        if ((u - uintptr_t{1u}) >= max_valid_addr) [[unlikely]] {
             return CHEETAH_INVALID_ARGUMENT;
         }
         stack_orig[i] = static_cast<const uint8_t*>(p);
@@ -1333,10 +1468,7 @@ CheetahResult encode_plan_small(const CheetahPlan* plan,
     for (uint32_t r = 0u; r < R; ++r) {
         void* p = recovery_data[r];
         const uintptr_t u = reinterpret_cast<uintptr_t>(p);
-        if (((u - uintptr_t{1u}) >= max_valid_addr) |
-            ((u & uintptr_t{63u}) != 0u)) [[unlikely]] {
-            if (u == 0u) return CHEETAH_INVALID_ARGUMENT;
-            if ((u & uintptr_t{63u}) != 0u) return CHEETAH_BAD_ALIGNMENT;
+        if ((u - uintptr_t{1u}) >= max_valid_addr) [[unlikely]] {
             return CHEETAH_INVALID_ARGUMENT;
         }
         stack_rec[r] = static_cast<uint8_t*>(p);
@@ -1422,6 +1554,45 @@ CheetahResult encode_plan_small(const CheetahPlan* plan,
     }
 
     uint8_t* ws_base = static_cast<uint8_t*>(workspace);
+    CheckedWorkspaceLayout stage_lay(ws_base, prefix);
+    const uint8_t** staged_orig = stage_lay.alloc_array<const uint8_t*>(K);
+    uint8_t** staged_rec = stage_lay.alloc_array<uint8_t*>(R);
+    if (stage_lay.overflow) [[unlikely]] {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+    std::memcpy(staged_orig, stack_orig, static_cast<size_t>(K) * sizeof(const uint8_t*));
+    std::memcpy(staged_rec, stack_rec, static_cast<size_t>(R) * sizeof(uint8_t*));
+    out_orig = staged_orig;
+    out_rec = staged_rec;
+    return CHEETAH_SUCCESS;
+}
+
+CHEETAH_NOINLINE_NOVEC
+CheetahResult encode_plan_small(const CheetahPlan* plan,
+                                size_t buffer_bytes,
+                                const void* const* original_data,
+                                void* const* recovery_data,
+                                void* workspace,
+                                size_t workspace_bytes) noexcept {
+    const size_t prefix = plan->staging_prefix_bytes;
+    const size_t raw_codec_ws = plan->codec->workspace_bytes(buffer_bytes);
+    size_t codec_ws = 0u;
+    size_t req_ws = 0u;
+    if (!checked_align64_sz(raw_codec_ws, codec_ws) ||
+        !checked_add_sz(prefix, codec_ws, req_ws) || req_ws == 0u) [[unlikely]] {
+        return CHEETAH_INVALID_SIZE;
+    }
+
+    const uint8_t** staged_orig = nullptr;
+    uint8_t** staged_rec = nullptr;
+    const CheetahResult vrc = preflight_and_stage_encode_small(
+        plan, buffer_bytes, req_ws, original_data, recovery_data,
+        workspace, workspace_bytes, staged_orig, staged_rec);
+    if (vrc != CHEETAH_SUCCESS) [[unlikely]] {
+        return vrc;
+    }
+
+    uint8_t* ws_base = static_cast<uint8_t*>(workspace);
     uint8_t* codec_ws_ptr = (workspace_bytes > prefix) ? (ws_base + prefix) : nullptr;
     const size_t codec_ws_len = workspace_bytes - prefix;
     NonOwningWorkspaceView view(codec_ws_ptr, codec_ws_len);
@@ -1430,18 +1601,18 @@ CheetahResult encode_plan_small(const CheetahPlan* plan,
         CodecStatus st = CodecStatus::Ok;
         if (plan->pool) {
             std::lock_guard<std::mutex> lk(plan->pool_mutex);
-            st = plan->codec->encode_prevalidated(stack_orig, original_data, stack_rec,
+            st = plan->codec->encode_prevalidated(staged_orig, original_data, staged_rec,
                                                   recovery_data, buffer_bytes, view.ws,
                                                   plan->pool.get());
             if (st == CodecStatus::UnsupportedConfig) {
-                st = plan->codec->encode(stack_orig, stack_rec, buffer_bytes, view.ws,
+                st = plan->codec->encode(staged_orig, staged_rec, buffer_bytes, view.ws,
                                          plan->pool.get());
             }
         } else {
-            st = plan->codec->encode_prevalidated(stack_orig, original_data, stack_rec,
+            st = plan->codec->encode_prevalidated(staged_orig, original_data, staged_rec,
                                                   recovery_data, buffer_bytes, view.ws, nullptr);
             if (st == CodecStatus::UnsupportedConfig) {
-                st = plan->codec->encode(stack_orig, stack_rec, buffer_bytes, view.ws, nullptr);
+                st = plan->codec->encode(staged_orig, staged_rec, buffer_bytes, view.ws, nullptr);
             }
         }
         return map_codec_status(st);
@@ -1482,7 +1653,6 @@ CheetahResult stage_decode_ptrs(uint32_t K,
         if (!p) {
             ++lost_orig;
         } else {
-            if (!is_aligned64(p)) return CHEETAH_BAD_ALIGNMENT;
             if (!cheetah_core::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         }
     }
@@ -1491,7 +1661,6 @@ CheetahResult stage_decode_ptrs(uint32_t K,
         if (!p) {
             ++lost_rec;
         } else {
-            if (!is_aligned64(p)) return CHEETAH_BAD_ALIGNMENT;
             if (!cheetah_core::overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         }
     }
@@ -1525,7 +1694,6 @@ CheetahResult stage_decode_ptrs(uint32_t K,
         } else {
             void* dst = recovered_original[i];
             if (!dst) return CHEETAH_INVALID_ARGUMENT;
-            if (!is_aligned64(dst)) return CHEETAH_BAD_ALIGNMENT;
             if (!cheetah_core::overlap::span_valid(dst, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
             if (out_shards) {
                 out_shards[i] = static_cast<uint8_t*>(dst);
@@ -1544,7 +1712,6 @@ CheetahResult stage_decode_ptrs(uint32_t K,
         } else if (recover_all) {
             void* dst = recovered_recovery[r];
             if (!dst) return CHEETAH_INVALID_ARGUMENT;
-            if (!is_aligned64(dst)) return CHEETAH_BAD_ALIGNMENT;
             if (!cheetah_core::overlap::span_valid(dst, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
             if (out_shards) {
                 out_shards[idx] = static_cast<uint8_t*>(dst);
@@ -1594,7 +1761,6 @@ CheetahResult validate_encode_large_fused(const CheetahPlan* plan,
     for (uint32_t r = 0u; r < R; ++r) {
         void* p = recovery_data[r];
         if (!p) { rec_err = CHEETAH_INVALID_ARGUMENT; break; }
-        if (!is_aligned64(p)) { rec_err = CHEETAH_BAD_ALIGNMENT; break; }
         if (!span_valid(p, buffer_bytes)) { rec_err = CHEETAH_INVALID_ARGUMENT; break; }
     }
 
@@ -1692,7 +1858,6 @@ CheetahResult validate_encode_large_fused(const CheetahPlan* plan,
         for (uint32_t i = ib; i < ie; ++i) {
             const void* p = original_data[i];
             if (!p) { local_err = CHEETAH_INVALID_ARGUMENT; break; }
-            if (!is_aligned64(p)) { local_err = CHEETAH_BAD_ALIGNMENT; break; }
             if (!span_valid(p, buffer_bytes)) { local_err = CHEETAH_INVALID_ARGUMENT; break; }
             if (do_disjoint && !local_df) {
                 const uintptr_t x = reinterpret_cast<uintptr_t>(p);
@@ -2262,7 +2427,7 @@ CheetahResult validate_verify_plan_disjoint(const CheetahPlan* plan,
                                             void* workspace,
                                             size_t workspace_bytes) noexcept {
     using namespace cheetah_core::overlap;
-    if (validate_buffer_size(buffer_bytes) != CHEETAH_SUCCESS ||
+    if (validate_buffer_size_for_granularity(buffer_bytes, plan->granularity) != CHEETAH_SUCCESS ||
         plan->recovery_count == 0u || !plan->codec ||
         workspace == nullptr || workspace_bytes == 0u ||
         !is_aligned64(workspace) || !span_valid(workspace, workspace_bytes)) {
@@ -2288,13 +2453,13 @@ CheetahResult validate_verify_plan_disjoint(const CheetahPlan* plan,
         return CHEETAH_SUCCESS;
     }
     for (uint32_t j = 0u; j < K; ++j) {
-        if (!original_data[j] || !is_aligned64(original_data[j]) ||
+        if (!original_data[j] ||
             !span_valid(original_data[j], buffer_bytes)) {
             return CHEETAH_SUCCESS;
         }
     }
     for (uint32_t r = 0u; r < R; ++r) {
-        if (!recovery_data[r] || !is_aligned64(recovery_data[r]) ||
+        if (!recovery_data[r] ||
             !span_valid(recovery_data[r], buffer_bytes)) {
             return CHEETAH_SUCCESS;
         }
@@ -2321,7 +2486,7 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
                                              void* workspace,
                                              size_t workspace_bytes) noexcept {
     using namespace cheetah_core::overlap;
-    if (validate_buffer_size(buffer_bytes) != CHEETAH_SUCCESS ||
+    if (validate_buffer_size_for_granularity(buffer_bytes, plan->granularity) != CHEETAH_SUCCESS ||
         (correct_flags & ~uint32_t{3u}) != 0u) {
         return CHEETAH_SUCCESS;
     }
@@ -2360,8 +2525,7 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
         }
         for (uint32_t j = 0u; j < K; ++j) {
             if (original_data[j] != nullptr &&
-                (!is_aligned64(original_data[j]) ||
-                 !span_valid(original_data[j], buffer_bytes))) {
+                !span_valid(original_data[j], buffer_bytes)) {
                 return CHEETAH_SUCCESS;
             }
         }
@@ -2401,16 +2565,14 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
     for (uint32_t j = 0u; j < K; ++j) {
         if (original_data[j] == nullptr) {
             ++s_D;
-        } else if (!is_aligned64(original_data[j]) ||
-                   !span_valid(original_data[j], buffer_bytes)) {
+        } else if (!span_valid(original_data[j], buffer_bytes)) {
             return CHEETAH_SUCCESS;
         }
     }
     for (uint32_t r = 0u; r < R; ++r) {
         if (recovery_data[r] == nullptr) {
             ++s_P;
-        } else if (!is_aligned64(recovery_data[r]) ||
-                   !span_valid(recovery_data[r], buffer_bytes)) {
+        } else if (!span_valid(recovery_data[r], buffer_bytes)) {
             return CHEETAH_SUCCESS;
         }
     }
@@ -2437,7 +2599,7 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
             }
             for (uint32_t j = 0u; j < K; ++j) {
                 if (original_data[j] == nullptr) {
-                    if (!recovered_original[j] || !is_aligned64(recovered_original[j]) ||
+                    if (!recovered_original[j] ||
                         !span_valid(recovered_original[j], buffer_bytes)) {
                         return CHEETAH_SUCCESS;
                     }
@@ -2451,7 +2613,7 @@ CheetahResult validate_correct_plan_disjoint(const CheetahPlan* plan,
             }
             for (uint32_t r = 0u; r < R; ++r) {
                 if (recovery_data[r] == nullptr) {
-                    if (!recovered_recovery[r] || !is_aligned64(recovered_recovery[r]) ||
+                    if (!recovered_recovery[r] ||
                         !span_valid(recovered_recovery[r], buffer_bytes)) {
                         return CHEETAH_SUCCESS;
                     }
@@ -2540,20 +2702,37 @@ CHEETAH_EXPORT size_t cheetah_workspace_bytes(uint32_t original_count,
             return 0u;
         }
         if (validate_counts(original_count, recovery_count) != CHEETAH_SUCCESS ||
-            validate_buffer_size(buffer_bytes) != CHEETAH_SUCCESS) {
+            validate_buffer_bounds(buffer_bytes) != CHEETAH_SUCCESS) {
             return 0u;
         }
         CheetahOptions clean_opts{};
         if (validate_options(opts, clean_opts) != CHEETAH_SUCCESS) {
             return 0u;
         }
+        const CheetahEngine canon_eng =
+            (clean_opts.engine == CHEETAH_ENGINE_AUTO)
+                ? ((recovery_count == 0u) ? CHEETAH_ENGINE_DIRECT
+                                          : resolve_canonical_auto_engine(original_count, recovery_count))
+                : clean_opts.engine;
+        const uint64_t n_ws = static_cast<uint64_t>(original_count) + static_cast<uint64_t>(recovery_count);
+        const uint8_t req_gran =
+            (recovery_count == 0u || canon_eng == CHEETAH_ENGINE_GF256_LCH)
+                ? uint8_t{1u}
+                : ((canon_eng == CHEETAH_ENGINE_DIRECT)
+                       ? ((n_ws <= 256u) ? uint8_t{1u} : uint8_t{2u})
+                       : ((n_ws <= 65536u) ? uint8_t{2u} : uint8_t{4u}));
+        if ((buffer_bytes % static_cast<size_t>(req_gran)) != 0u) {
+            return 0u;
+        }
+        const size_t cache_hint =
+            std::max<size_t>(size_t{64u}, (buffer_bytes + size_t{63u}) & ~size_t{63u});
         const CheetahOptions def = cheetah_options_default();
         if (clean_opts.engine == def.engine &&
             clean_opts.cpu_isa == def.cpu_isa &&
             clean_opts.num_threads == def.num_threads &&
             clean_opts.flags == def.flags) {
             std::shared_ptr<const CheetahPlan> plan;
-            if (oneshot_cache().get_or_create(original_count, recovery_count, buffer_bytes,
+            if (oneshot_cache().get_or_create(original_count, recovery_count, cache_hint,
                                               clean_opts, plan) != CHEETAH_SUCCESS) {
                 return 0u;
             }
@@ -2589,11 +2768,31 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_create(uint32_t original_count,
         CheetahResult rc = validate_counts(original_count, recovery_count);
         if (rc != CHEETAH_SUCCESS) return rc;
 
-        rc = validate_buffer_size(buffer_bytes);
+        rc = validate_buffer_bounds(buffer_bytes);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         CheetahOptions clean_opts{};
         rc = validate_options(opts, clean_opts);
+        if (rc != CHEETAH_SUCCESS) return rc;
+
+        const uint32_t total_n = original_count + recovery_count;
+        if ((clean_opts.engine == CHEETAH_ENGINE_GF256_LCH && total_n > 256u) ||
+            (clean_opts.engine == CHEETAH_ENGINE_DIRECT && total_n > 65536u)) {
+            return CHEETAH_UNSUPPORTED;
+        }
+        const CheetahEngine canon_eng =
+            (clean_opts.engine == CHEETAH_ENGINE_AUTO)
+                ? ((recovery_count == 0u) ? CHEETAH_ENGINE_DIRECT
+                                          : resolve_canonical_auto_engine(original_count, recovery_count))
+                : clean_opts.engine;
+        const uint64_t n_ws = static_cast<uint64_t>(original_count) + static_cast<uint64_t>(recovery_count);
+        const uint8_t req_gran =
+            (recovery_count == 0u || canon_eng == CHEETAH_ENGINE_GF256_LCH)
+                ? uint8_t{1u}
+                : ((canon_eng == CHEETAH_ENGINE_DIRECT)
+                       ? ((n_ws <= 256u) ? uint8_t{1u} : uint8_t{2u})
+                       : ((n_ws <= 65536u) ? uint8_t{2u} : uint8_t{4u}));
+        rc = validate_buffer_size_for_granularity(buffer_bytes, req_gran);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         std::unique_ptr<CheetahPlan> plan;
@@ -2642,7 +2841,8 @@ CHEETAH_EXPORT uint32_t cheetah_plan_num_threads(const CheetahPlan* plan) {
 CHEETAH_EXPORT size_t cheetah_plan_workspace_bytes(const CheetahPlan* plan,
                                                    size_t buffer_bytes) {
     try {
-        if (!plan || validate_buffer_size(buffer_bytes) != CHEETAH_SUCCESS) {
+        if (!plan ||
+            validate_buffer_size_for_granularity(buffer_bytes, plan->granularity) != CHEETAH_SUCCESS) {
             return 0u;
         }
         if (plan->recovery_count == 0u || !plan->codec) {
@@ -2674,7 +2874,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
     if (!plan) [[unlikely]] {
         return CHEETAH_INVALID_ARGUMENT;
     }
-    CheetahResult rc = validate_buffer_size(buffer_bytes);
+    CheetahResult rc = validate_buffer_size_for_granularity(buffer_bytes, plan->granularity);
     if (rc != CHEETAH_SUCCESS) [[unlikely]] return rc;
 
     // Small-geometry fused fastpath (K <= 64, 1 <= R <= 16): tail-call with 6 register args!
@@ -2764,13 +2964,8 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
         // Preserve strict shard-pointer / alignment precedence before workspace validation.
         // For small K, R <= 64, stage directly into hot stack arrays in pass 1 (0 bytes written
         // to workspace before disjointness succeeds, and 0 redundant copy loop after!).
-        const uint8_t* stack_orig[64];
-        uint8_t* stack_rec[64];
-        const bool use_stack_stage = (plan->original_count <= 64u && plan->recovery_count <= 64u);
         rc = stage_encode_ptrs(plan->original_count, plan->recovery_count, buffer_bytes,
-                               original_data, recovery_data,
-                               use_stack_stage ? stack_orig : nullptr,
-                               use_stack_stage ? stack_rec : nullptr);
+                               original_data, recovery_data, nullptr, nullptr);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         if (!workspace) {
@@ -2793,24 +2988,17 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
         if (rc != CHEETAH_SUCCESS) return rc;
 
         uint8_t* ws_base = static_cast<uint8_t*>(workspace);
-        const uint8_t** staged_orig = nullptr;
-        uint8_t** staged_rec = nullptr;
-        if (use_stack_stage) {
-            staged_orig = stack_orig;
-            staged_rec = stack_rec;
-        } else {
-            CheckedWorkspaceLayout stage_lay(ws_base, prefix);
-            staged_orig = stage_lay.alloc_array<const uint8_t*>(plan->original_count);
-            staged_rec = stage_lay.alloc_array<uint8_t*>(plan->recovery_count);
-            if (stage_lay.overflow) {
-                return CHEETAH_INTERNAL_ERROR;
-            }
-            for (uint32_t i = 0u; i < plan->original_count; ++i) {
-                staged_orig[i] = static_cast<const uint8_t*>(original_data[i]);
-            }
-            for (uint32_t r = 0u; r < plan->recovery_count; ++r) {
-                staged_rec[r] = static_cast<uint8_t*>(recovery_data[r]);
-            }
+        CheckedWorkspaceLayout stage_lay(ws_base, prefix);
+        const uint8_t** staged_orig = stage_lay.alloc_array<const uint8_t*>(plan->original_count);
+        uint8_t** staged_rec = stage_lay.alloc_array<uint8_t*>(plan->recovery_count);
+        if (stage_lay.overflow) {
+            return CHEETAH_INTERNAL_ERROR;
+        }
+        for (uint32_t i = 0u; i < plan->original_count; ++i) {
+            staged_orig[i] = static_cast<const uint8_t*>(original_data[i]);
+        }
+        for (uint32_t r = 0u; r < plan->recovery_count; ++r) {
+            staged_rec[r] = static_cast<uint8_t*>(recovery_data[r]);
         }
 
         uint8_t* codec_ws_ptr = (workspace_bytes > prefix) ? (ws_base + prefix) : nullptr;
@@ -2861,7 +3049,7 @@ static CheetahResult plan_decode_ex_impl(const CheetahPlan* plan,
         if (decode_flags != CHEETAH_DECODE_DATA_ONLY && decode_flags != CHEETAH_DECODE_ALL) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        CheetahResult rc = validate_buffer_size(buffer_bytes);
+        CheetahResult rc = validate_buffer_size_for_granularity(buffer_bytes, plan->granularity);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         const uint32_t K = plan->original_count;
@@ -2869,7 +3057,7 @@ static CheetahResult plan_decode_ex_impl(const CheetahPlan* plan,
         const uint32_t N = plan->total_count;
         const bool recover_all = (decode_flags == CHEETAH_DECODE_ALL);
 
-        // Fastpath: recovery_count == 0 (verify all originals exist, are 64B-aligned, and workspace valid).
+        // Fastpath: recovery_count == 0 (verify all originals exist and workspace valid).
         if (R == 0u || !plan->codec) {
             cheetah_core::overlap::ByteSpan orig_arr{};
             if (!original_data || !cheetah_core::overlap::ptr_array_span(original_data, K, orig_arr)) {
@@ -2877,7 +3065,6 @@ static CheetahResult plan_decode_ex_impl(const CheetahPlan* plan,
             }
             for (uint32_t i = 0u; i < K; ++i) {
                 if (!original_data[i]) return CHEETAH_NEED_MORE_DATA;
-                if (!is_aligned64(original_data[i])) return CHEETAH_BAD_ALIGNMENT;
                 if (!cheetah_core::overlap::span_valid(original_data[i], buffer_bytes)) {
                     return CHEETAH_INVALID_ARGUMENT;
                 }
@@ -2893,16 +3080,11 @@ static CheetahResult plan_decode_ex_impl(const CheetahPlan* plan,
         // Validate shard pointers, 64B alignment, s > R (NEED_MORE_DATA), and
         // required recovery destinations BEFORE workspace validation (matching encode & correct!).
         // For N <= 64, stage directly into hot stack arrays (0 workspace writes before disjointness!).
-        uint8_t* stack_shards[64];
-        uint8_t stack_mask[64];
-        const bool use_stack_stage = (N <= 64u);
         uint32_t lost_orig = 0u;
         uint32_t lost_rec = 0u;
         rc = stage_decode_ptrs(K, R, buffer_bytes, original_data, recovery_data,
                                recovered_original, recovered_recovery, recover_all,
-                               use_stack_stage ? stack_shards : nullptr,
-                               use_stack_stage ? stack_mask : nullptr,
-                               lost_orig, lost_rec);
+                               nullptr, nullptr, lost_orig, lost_rec);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         size_t prefix = 0u;
@@ -2936,39 +3118,32 @@ static CheetahResult plan_decode_ex_impl(const CheetahPlan* plan,
         }
 
         uint8_t* ws_base = static_cast<uint8_t*>(workspace);
-        uint8_t** staged_shards = nullptr;
-        uint8_t* staged_mask = nullptr;
-        if (use_stack_stage) {
-            staged_shards = stack_shards;
-            staged_mask = stack_mask;
-        } else {
-            CheckedWorkspaceLayout stage_lay(ws_base, prefix);
-            staged_shards = stage_lay.alloc_array<uint8_t*>(N);
-            staged_mask = stage_lay.alloc_array<uint8_t>(N);
-            if (stage_lay.overflow) {
-                return CHEETAH_INTERNAL_ERROR;
+        CheckedWorkspaceLayout stage_lay(ws_base, prefix);
+        uint8_t** staged_shards = stage_lay.alloc_array<uint8_t*>(N);
+        uint8_t* staged_mask = stage_lay.alloc_array<uint8_t>(N);
+        if (stage_lay.overflow) {
+            return CHEETAH_INTERNAL_ERROR;
+        }
+        for (uint32_t i = 0u; i < K; ++i) {
+            if (original_data[i]) {
+                staged_shards[i] = const_cast<uint8_t*>(static_cast<const uint8_t*>(original_data[i]));
+                staged_mask[i] = 0u;
+            } else {
+                staged_shards[i] = static_cast<uint8_t*>(recovered_original[i]);
+                staged_mask[i] = 1u;
             }
-            for (uint32_t i = 0u; i < K; ++i) {
-                if (original_data[i]) {
-                    staged_shards[i] = const_cast<uint8_t*>(static_cast<const uint8_t*>(original_data[i]));
-                    staged_mask[i] = 0u;
-                } else {
-                    staged_shards[i] = static_cast<uint8_t*>(recovered_original[i]);
-                    staged_mask[i] = 1u;
-                }
-            }
-            for (uint32_t r = 0u; r < R; ++r) {
-                const uint32_t idx = K + r;
-                if (recovery_data[r]) {
-                    staged_shards[idx] = const_cast<uint8_t*>(static_cast<const uint8_t*>(recovery_data[r]));
-                    staged_mask[idx] = 0u;
-                } else if (recover_all) {
-                    staged_shards[idx] = static_cast<uint8_t*>(recovered_recovery[r]);
-                    staged_mask[idx] = 1u;
-                } else {
-                    staged_shards[idx] = nullptr;
-                    staged_mask[idx] = 1u;
-                }
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            const uint32_t idx = K + r;
+            if (recovery_data[r]) {
+                staged_shards[idx] = const_cast<uint8_t*>(static_cast<const uint8_t*>(recovery_data[r]));
+                staged_mask[idx] = 0u;
+            } else if (recover_all) {
+                staged_shards[idx] = static_cast<uint8_t*>(recovered_recovery[r]);
+                staged_mask[idx] = 1u;
+            } else {
+                staged_shards[idx] = nullptr;
+                staged_mask[idx] = 1u;
             }
         }
 
@@ -3161,12 +3336,24 @@ CHEETAH_EXPORT CheetahResult cheetah_encode(size_t buffer_bytes,
         }
         CheetahResult rc = validate_counts(original_count, recovery_count);
         if (rc != CHEETAH_SUCCESS) return rc;
-        rc = validate_buffer_size(buffer_bytes);
+        const CheetahEngine canon_eng =
+            (recovery_count == 0u) ? CHEETAH_ENGINE_DIRECT
+                                   : resolve_canonical_auto_engine(original_count, recovery_count);
+        const uint64_t n_tot = static_cast<uint64_t>(original_count) + static_cast<uint64_t>(recovery_count);
+        const uint8_t req_gran =
+            (recovery_count == 0u || canon_eng == CHEETAH_ENGINE_GF256_LCH)
+                ? uint8_t{1u}
+                : ((canon_eng == CHEETAH_ENGINE_DIRECT)
+                       ? ((n_tot <= 256u) ? uint8_t{1u} : uint8_t{2u})
+                       : ((n_tot <= 65536u) ? uint8_t{2u} : uint8_t{4u}));
+        rc = validate_buffer_size_for_granularity(buffer_bytes, req_gran);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         const CheetahOptions opts = cheetah_options_default();
+        const size_t cache_hint =
+            std::max<size_t>(size_t{64u}, (buffer_bytes + size_t{63u}) & ~size_t{63u});
         std::shared_ptr<const CheetahPlan> plan;
-        rc = oneshot_cache().get_or_create(original_count, recovery_count, buffer_bytes, opts, plan);
+        rc = oneshot_cache().get_or_create(original_count, recovery_count, cache_hint, opts, plan);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         return cheetah_plan_encode(plan.get(), buffer_bytes, original_data, recovery_data,
@@ -3192,12 +3379,24 @@ CHEETAH_EXPORT CheetahResult cheetah_decode(size_t buffer_bytes,
         }
         CheetahResult rc = validate_counts(original_count, recovery_count);
         if (rc != CHEETAH_SUCCESS) return rc;
-        rc = validate_buffer_size(buffer_bytes);
+        const CheetahEngine canon_eng =
+            (recovery_count == 0u) ? CHEETAH_ENGINE_DIRECT
+                                   : resolve_canonical_auto_engine(original_count, recovery_count);
+        const uint64_t n_tot = static_cast<uint64_t>(original_count) + static_cast<uint64_t>(recovery_count);
+        const uint8_t req_gran =
+            (recovery_count == 0u || canon_eng == CHEETAH_ENGINE_GF256_LCH)
+                ? uint8_t{1u}
+                : ((canon_eng == CHEETAH_ENGINE_DIRECT)
+                       ? ((n_tot <= 256u) ? uint8_t{1u} : uint8_t{2u})
+                       : ((n_tot <= 65536u) ? uint8_t{2u} : uint8_t{4u}));
+        rc = validate_buffer_size_for_granularity(buffer_bytes, req_gran);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         const CheetahOptions opts = cheetah_options_default();
+        const size_t cache_hint =
+            std::max<size_t>(size_t{64u}, (buffer_bytes + size_t{63u}) & ~size_t{63u});
         std::shared_ptr<const CheetahPlan> plan;
-        rc = oneshot_cache().get_or_create(original_count, recovery_count, buffer_bytes, opts, plan);
+        rc = oneshot_cache().get_or_create(original_count, recovery_count, cache_hint, opts, plan);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         return cheetah_plan_decode(plan.get(), buffer_bytes, original_data, recovery_data,

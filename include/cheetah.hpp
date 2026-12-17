@@ -1463,9 +1463,6 @@ public:
                                 if (out_orig_raw[i] == nullptr) {
                                     return CHEETAH_INVALID_ARGUMENT;
                                 }
-                                if ((reinterpret_cast<uintptr_t>(out_orig_raw[i]) & uintptr_t{63u}) != 0u) {
-                                    return CHEETAH_BAD_ALIGNMENT;
-                                }
                                 if (!detail::cpp_span_valid(out_orig_raw[i], buffer_bytes)) {
                                     return CHEETAH_INVALID_ARGUMENT;
                                 }
@@ -1809,12 +1806,10 @@ private:
         if (req_ws == 0u) return CHEETAH_INVALID_SIZE;
         for (size_t i = 0u; i < K; ++i) {
             if (orig_raw[i] == nullptr) return CHEETAH_INVALID_ARGUMENT;
-            if (!detail::cpp_aligned64(orig_raw[i])) return CHEETAH_BAD_ALIGNMENT;
             if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         }
         for (size_t r = 0u; r < R; ++r) {
             if (rec_raw[r] == nullptr) return CHEETAH_INVALID_ARGUMENT;
-            if (!detail::cpp_aligned64(rec_raw[r])) return CHEETAH_BAD_ALIGNMENT;
             if (!detail::cpp_span_valid(rec_raw[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         }
         if (workspace.data() == nullptr) return CHEETAH_INVALID_ARGUMENT;
@@ -1837,13 +1832,11 @@ private:
                                          const Workspace& workspace) const noexcept {
         for (size_t i = 0u; i < K; ++i) {
             if (orig_raw[i] != nullptr) {
-                if (!detail::cpp_aligned64(orig_raw[i])) return CHEETAH_BAD_ALIGNMENT;
                 if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
             }
         }
         for (size_t r = 0u; r < R; ++r) {
             if (rec_raw[r] != nullptr) {
-                if (!detail::cpp_aligned64(rec_raw[r])) return CHEETAH_BAD_ALIGNMENT;
                 if (!detail::cpp_span_valid(rec_raw[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
             }
         }
@@ -1852,7 +1845,6 @@ private:
             for (size_t i = 0u; i < K; ++i) {
                 if (orig_raw[i] == nullptr) {
                     if (out_orig_raw[i] == nullptr) return CHEETAH_INVALID_ARGUMENT;
-                    if (!detail::cpp_aligned64(out_orig_raw[i])) return CHEETAH_BAD_ALIGNMENT;
                     if (!detail::cpp_span_valid(out_orig_raw[i], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
                 }
             }
@@ -1862,7 +1854,6 @@ private:
             for (size_t r = 0u; r < R; ++r) {
                 if (rec_raw[r] == nullptr) {
                     if (out_rec_raw[r] == nullptr) return CHEETAH_INVALID_ARGUMENT;
-                    if (!detail::cpp_aligned64(out_rec_raw[r])) return CHEETAH_BAD_ALIGNMENT;
                     if (!detail::cpp_span_valid(out_rec_raw[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
                 }
             }
@@ -1885,12 +1876,10 @@ private:
                                          const Workspace& workspace) const noexcept {
         for (size_t i = 0u; i < K; ++i) {
             if (orig_raw[i] == nullptr) return CHEETAH_INVALID_ARGUMENT;
-            if (!detail::cpp_aligned64(orig_raw[i])) return CHEETAH_BAD_ALIGNMENT;
             if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         }
         for (size_t r = 0u; r < R; ++r) {
             if (rec_raw[r] == nullptr) return CHEETAH_INVALID_ARGUMENT;
-            if (!detail::cpp_aligned64(rec_raw[r])) return CHEETAH_BAD_ALIGNMENT;
             if (!detail::cpp_span_valid(rec_raw[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
         }
         const size_t req_ws = verify_workspace_bytes(buffer_bytes);
@@ -1945,10 +1934,6 @@ private:
         if (R == 0u) {
             for (size_t i = 0u; i < K; ++i) {
                 if (orig_raw[i] != nullptr) {
-                    if (!detail::cpp_aligned64(orig_raw[i])) {
-                        out_status = CHEETAH_BAD_ALIGNMENT;
-                        return true;
-                    }
                     if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) {
                         out_status = CHEETAH_INVALID_ARGUMENT;
                         return true;
@@ -1973,9 +1958,6 @@ private:
         for (size_t i = 0u; i < K; ++i) {
             if (orig_raw[i] == nullptr) {
                 ++s_D;
-            } else if (!detail::cpp_aligned64(orig_raw[i])) {
-                out_status = CHEETAH_BAD_ALIGNMENT;
-                return true;
             } else if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) {
                 out_status = CHEETAH_INVALID_ARGUMENT;
                 return true;
@@ -1984,9 +1966,6 @@ private:
         for (size_t r = 0u; r < R; ++r) {
             if (rec_raw[r] == nullptr) {
                 ++s_P;
-            } else if (!detail::cpp_aligned64(rec_raw[r])) {
-                out_status = CHEETAH_BAD_ALIGNMENT;
-                return true;
             } else if (!detail::cpp_span_valid(rec_raw[r], buffer_bytes)) {
                 out_status = CHEETAH_INVALID_ARGUMENT;
                 return true;
@@ -2008,10 +1987,6 @@ private:
                             out_status = CHEETAH_INVALID_ARGUMENT;
                             return true;
                         }
-                        if (!detail::cpp_aligned64(out_orig_raw[i])) {
-                            out_status = CHEETAH_BAD_ALIGNMENT;
-                            return true;
-                        }
                         if (!detail::cpp_span_valid(out_orig_raw[i], buffer_bytes)) {
                             out_status = CHEETAH_INVALID_ARGUMENT;
                             return true;
@@ -2028,10 +2003,6 @@ private:
                     if (rec_raw[r] == nullptr) {
                         if (out_rec_raw[r] == nullptr) {
                             out_status = CHEETAH_INVALID_ARGUMENT;
-                            return true;
-                        }
-                        if (!detail::cpp_aligned64(out_rec_raw[r])) {
-                            out_status = CHEETAH_BAD_ALIGNMENT;
                             return true;
                         }
                         if (!detail::cpp_span_valid(out_rec_raw[r], buffer_bytes)) {
@@ -2097,8 +2068,6 @@ private:
         for (size_t i = 0u; i < K; ++i) {
             if (orig_raw[i] == nullptr) {
                 ++out_sd;
-            } else if ((reinterpret_cast<uintptr_t>(orig_raw[i]) & uintptr_t{63u}) != 0u) {
-                return CHEETAH_BAD_ALIGNMENT;
             } else if (!detail::cpp_span_valid(orig_raw[i], buffer_bytes)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
@@ -2109,8 +2078,6 @@ private:
         for (size_t r = 0u; r < R; ++r) {
             if (rec_raw[r] == nullptr) {
                 ++out_sp;
-            } else if ((reinterpret_cast<uintptr_t>(rec_raw[r]) & uintptr_t{63u}) != 0u) {
-                return CHEETAH_BAD_ALIGNMENT;
             } else if (!detail::cpp_span_valid(rec_raw[r], buffer_bytes)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
@@ -2119,10 +2086,12 @@ private:
         return CHEETAH_INVALID_ARGUMENT;
     }
 
-    static constexpr bool is_valid_buffer_size_cpp(size_t buffer_bytes) noexcept {
-        return buffer_bytes > 0u &&
+    bool is_valid_buffer_size_cpp(size_t buffer_bytes) const noexcept {
+        const size_t g = granularity();
+        return g > 0u &&
+               buffer_bytes > 0u &&
                buffer_bytes <= (std::numeric_limits<size_t>::max() / size_t{4u}) &&
-               (buffer_bytes & size_t{63u}) == 0u;
+               (buffer_bytes % g) == 0u;
     }
 
     void validate_workspace_query_common(size_t buffer_bytes) const {
@@ -2131,7 +2100,7 @@ private:
         }
         if (!is_valid_buffer_size_cpp(buffer_bytes)) {
             throw std::invalid_argument(
-                "cheetah::Codec: buffer_bytes must be > 0, <= SIZE_MAX/4, and a multiple of 64");
+                "cheetah::Codec: buffer_bytes must be > 0, <= SIZE_MAX/4, and a multiple of plan granularity()");
         }
     }
 

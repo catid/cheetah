@@ -45,6 +45,12 @@ public:
                                 const r2b32::R2B32KernelTable* kernels,
                                 bool allow_parent_bump = true,
                                 uint32_t max_capacity = 16777216u);
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
     ~Regime2BTowerLCH32() override;
 
     Regime2BTowerLCH32(const Regime2BTowerLCH32&) = delete;
@@ -56,8 +62,13 @@ public:
     }
     CodecFamily family() const noexcept override { return CodecFamily::Regime2B_TowerLCH; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
-    size_t min_shard_alignment() const noexcept override { return 64u; }
-    size_t shard_size_granularity() const noexcept override { return 64u; }
+    size_t min_shard_alignment() const noexcept override { return 1u; }
+    size_t shard_size_granularity() const noexcept override { return 4u; }
+    bool preflight_wire_info(size_t& out_pkt) const noexcept override {
+        if (cfg_.M == 0u) { out_pkt = 0u; return false; }
+        out_pkt = 128u;
+        return true;
+    }
 
     size_t workspace_bytes(size_t shard_bytes) const noexcept override;
     size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override;

@@ -1048,9 +1048,11 @@ void test_prepared_contracts_and_concurrency(const r2b32::R2B32KernelTable* kt) 
         work.ptrs[0] = nullptr;
         CHECK(codec.execute_repair_plan(plan, work.ptrs.data(), S, empty_ws, nullptr) ==
               CodecStatus::InvalidArguments);
-        work.ptrs[0] = saved + 1u;
+        std::vector<uint8_t> mis_s0(S + 16u, 0x3Cu);
+        std::memcpy(mis_s0.data() + 1u, saved, S);
+        work.ptrs[0] = mis_s0.data() + 1u;
         CHECK(codec.execute_repair_plan(plan, work.ptrs.data(), S, empty_ws, nullptr) ==
-              CodecStatus::UnalignedBuffer);
+              CodecStatus::Ok);
         work.ptrs[0] = saved;
 
         // 0-byte shard & ZeroLoss accept empty (nullptr, 0) workspace!
@@ -3043,11 +3045,15 @@ void test_cycle1_c3d_w2_and_non_gfni_shear(const std::vector<IsaEntry>& isas,
             align64_sz(static_cast<size_t>(N) * sizeof(uint8_t*)) + align64_sz(static_cast<size_t>(N)),
             align64_sz(static_cast<size_t>(K) * sizeof(const uint8_t*)) +
                 align64_sz(static_cast<size_t>(M) * sizeof(uint8_t*)));
-        const size_t exp_ws1 = staging_prefix + size_t{173184u};
-        const size_t exp_ws8 = staging_prefix + size_t{1090688u};
+        // v1.1 P0-1: +1,664 B + align64(16 * sizeof(uint8_t*)) relocated from worker stack to
+        // workspace (DualLagCtx/BarySubCtx slots + WsLayout header + par_ptrs_scratch) so all
+        // worker call-chains satisfy verify_worker_stack.py (<= 12,288 B).
+        const size_t p0_stack_reloc = size_t{1664u} + align64_sz(size_t{16u} * sizeof(uint8_t*));
+        const size_t exp_ws1 = staging_prefix + size_t{173184u} + p0_stack_reloc;
+        const size_t exp_ws8 = staging_prefix + size_t{1090688u} + p0_stack_reloc;
         if constexpr (sizeof(uint8_t*) == 8u) {
-            CHECK(exp_ws1 == 763264u);
-            CHECK(exp_ws8 == 1680768u);
+            CHECK(exp_ws1 == 765056u);
+            CHECK(exp_ws8 == 1682560u);
         }
         const int avail_cpus = eff_topo.num_logical_cpus;
         for (const auto& isa : isas) {

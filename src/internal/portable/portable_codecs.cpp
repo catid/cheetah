@@ -23,6 +23,7 @@
 
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
+#include "core/shard_layout.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
@@ -40,6 +41,10 @@ using cheetah_core::kCantor8;
 
 inline constexpr size_t align64(size_t n) noexcept {
     return (n + 63u) & ~size_t(63u);
+}
+
+inline constexpr size_t phys_bytes64(size_t n) noexcept {
+    return (n <= size_t{64u}) ? size_t{64u} : align64(n);
 }
 
 inline bool is_aligned64_ptr(const void* p) noexcept {
@@ -254,6 +259,9 @@ void run_stripe_parallel(size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
     pool->dispatch_shard_chunk_parallel(num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
         if (sb < se) fn(sb * 64u, (se - sb) * 64u);
     });
+    if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+        fn(num_stripes * 64u, tail);
+    }
 }
 
 template <typename Fn>
@@ -272,6 +280,9 @@ void run_direct_matmul_parallel(uint32_t K,
     pool->dispatch_subset_chunks(num_stripes, active_t, [&](uint32_t, size_t sb, size_t se) {
         if (sb < se) fn(sb * 64u, (se - sb) * 64u);
     });
+    if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+        fn(num_stripes * 64u, tail);
+    }
 }
 
 template <typename Fn>
@@ -299,6 +310,9 @@ void run_direct_stripe_parallel_tid(uint32_t K,
     pool->dispatch_subset_chunks(num_stripes, nt, [&](uint32_t rank, size_t sb, size_t se) {
         if (sb < se) fn(static_cast<size_t>(rank), sb * 64u, (se - sb) * 64u);
     });
+    if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+        fn(size_t{0}, num_stripes * 64u, tail);
+    }
 }
 
 bool gf256_invert_matrix(uint8_t* mat, uint8_t* inv, uint32_t dim) noexcept {
@@ -462,14 +476,15 @@ public:
         s.syn_mat = lay.alloc_matrix<uint8_t>(max_ed, K);
         s.dst_ptrs = lay.alloc_array<uint8_t*>(max_ed);
 
-        s.tile_cap = std::min<size_t>(shard_bytes, static_cast<size_t>(cfg_.chunk_bytes));
+        const size_t s_phys = phys_bytes64(shard_bytes);
+        s.tile_cap = std::min<size_t>(s_phys, static_cast<size_t>(cfg_.chunk_bytes));
         size_t raw_slot = 0u;
         if (!checked_mul_sz(max_ed, s.tile_cap, raw_slot) ||
             !checked_align64_sz(raw_slot, s.slot_stride)) {
             lay.overflow = true;
             return s;
         }
-        const size_t stripes = std::max<size_t>(1u, shard_bytes / 64u);
+        const size_t stripes = std::max<size_t>(1u, s_phys / 64u);
         s.num_slots = std::min<size_t>(std::max<size_t>(1u, cfg_.num_threads), stripes);
         s.syn_buf = lay.alloc_matrix<uint8_t>(s.num_slots, s.slot_stride);
         return s;
@@ -492,16 +507,13 @@ public:
                        size_t shard_bytes,
                        CodecWorkspace&,
                        PinnedThreadPool* pool) const override {
-        if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
         if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
         for (uint32_t j = 0; j < cfg_.K; ++j) {
             if (!data_shards[j]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
         }
         for (uint32_t r = 0; r < cfg_.M; ++r) {
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
         }
 
         const size_t cb = cfg_.chunk_bytes;
@@ -525,7 +537,7 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
-        if ((shard_bytes & 63u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
+        if (!shards || !erased_mask) return CodecStatus::InvalidArguments;
         if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
             return CodecStatus::InvalidArguments;
         }
@@ -534,9 +546,6 @@ public:
             const bool need = (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < cfg_.K);
             if (need) {
                 if (!shards[i]) return CodecStatus::InvalidArguments;
-                if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
-                    return CodecStatus::UnalignedBuffer;
-                }
             }
             if (erased_mask[i] != 0) {
                 ++total_erased;
@@ -604,21 +613,19 @@ public:
                 });
             } else {
                 const uint8_t inv_b = gf256_inv(parity_mat_[static_cast<size_t>(p) * cfg_.K + ea]);
-                const uint8_t* fold_srcs[256];
-                uint8_t fold_row[256];
                 for (uint32_t j = 0; j < sd; ++j) {
-                    fold_srcs[j] = shards[surv_data[j]];
-                    fold_row[j] = gf256_mul(
+                    sd_srcs[j] = shards[surv_data[j]];
+                    syn_mat[j] = gf256_mul(
                         inv_b, parity_mat_[static_cast<size_t>(p) * cfg_.K + surv_data[j]]);
                 }
-                fold_srcs[sd] = shards[cfg_.K + p];
-                fold_row[sd] = inv_b;
+                sd_srcs[sd] = shards[cfg_.K + p];
+                syn_mat[sd] = inv_b;
                 const uint32_t nsrc = sd + 1u;
                 run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                     uint8_t* dst1[1] = {dst_ea};
                     for (size_t sub = 0; sub < len; sub += cb) {
                         const size_t slen = std::min(cb, len - sub);
-                        kt_->gf8_matmul_4out(dst1, 1u, fold_srcs, nsrc, fold_row,
+                        kt_->gf8_matmul_4out(dst1, 1u, sd_srcs, nsrc, syn_mat,
                                              /*row0_is_ones=*/false, /*col0_is_ones=*/false,
                                              off + sub, slen);
                     }
@@ -643,41 +650,80 @@ public:
             run_direct_stripe_parallel_tid(cfg_.K, ed, shard_bytes, s.num_slots, pool,
                                            [&](size_t tid, size_t off, size_t len) {
                 uint8_t* slot_syn = syn_buf + tid * s.slot_stride;
-                uint8_t* syn_wptrs[256];
-                const uint8_t* syn_rptrs[256];
-                const uint8_t* sd_shifted[256];
-                uint8_t* dst_shifted[256];
-                for (uint32_t a = 0; a < ed; ++a) {
-                    syn_wptrs[a] = slot_syn + static_cast<size_t>(a) * cb;
-                    syn_rptrs[a] = syn_wptrs[a];
-                }
                 for (size_t sub = 0; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
-                    if (sd == 0u) {
-                        for (uint32_t a = 0; a < ed; ++a) {
-                            std::memcpy(syn_wptrs[a], shards[cfg_.K + surv_par[a]] + pos, slen);
+                    for (uint32_t a0 = 0u; a0 < ed; a0 += 4u) {
+                        const uint32_t acnt = std::min<uint32_t>(4u, ed - a0);
+                        uint8_t* syn_w4[4];
+                        for (uint32_t a = 0u; a < acnt; ++a) {
+                            syn_w4[a] = slot_syn + static_cast<size_t>(a0 + a) * cb;
+                            std::memcpy(syn_w4[a], shards[cfg_.K + surv_par[a0 + a]] + pos, slen);
                         }
-                    } else {
-                        for (uint32_t j = 0; j < sd; ++j) sd_shifted[j] = sd_srcs[j] + pos;
-                        kt_->gf8_matmul_4out(syn_wptrs, ed, sd_shifted, sd, syn_mat,
-                                             /*row0_is_ones=*/false, /*col0_is_ones=*/false,
-                                             size_t{0u}, slen);
-                        for (uint32_t a = 0; a < ed; ++a) {
-                            kt_->xor_buf(syn_wptrs[a], shards[cfg_.K + surv_par[a]] + pos, slen);
+                        for (uint32_t j0 = 0u; j0 < sd; j0 += 32u) {
+                            const uint32_t jcnt = std::min<uint32_t>(32u, sd - j0);
+                            const uint8_t* sd_sub[32];
+                            uint8_t mat_sub[4u * 32u];
+                            alignas(64) uint8_t tmp_acc[4][128];
+                            uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
+                            for (uint32_t j = 0u; j < jcnt; ++j) sd_sub[j] = sd_srcs[j0 + j];
+                            for (uint32_t a = 0u; a < acnt; ++a) {
+                                std::memcpy(mat_sub + static_cast<size_t>(a) * jcnt,
+                                            syn_mat + static_cast<size_t>(a0 + a) * sd + j0, jcnt);
+                            }
+                            for (size_t cs = 0u; cs < slen; cs += 128u) {
+                                const size_t clen = std::min<size_t>(128u, slen - cs);
+                                const uint8_t* sd_cs[32];
+                                for (uint32_t j = 0u; j < jcnt; ++j) sd_cs[j] = sd_sub[j] + pos + cs;
+                                kt_->gf8_matmul_4out(tmp_dst4, acnt, sd_cs, jcnt, mat_sub,
+                                                     false, false, 0u, clen);
+                                for (uint32_t a = 0u; a < acnt; ++a) {
+                                    kt_->xor_buf(syn_w4[a] + cs, tmp_acc[a], clen);
+                                }
+                            }
                         }
                     }
-                    for (uint32_t a = 0; a < ed; ++a) dst_shifted[a] = dst_ptrs[a] + pos;
-                    kt_->gf8_matmul_4out(dst_shifted, ed, syn_rptrs, ed, b_inv,
-                                         /*row0_is_ones=*/false, /*col0_is_ones=*/false,
-                                         size_t{0u}, slen);
+                    for (uint32_t a0 = 0u; a0 < ed; a0 += 4u) {
+                        const uint32_t acnt = std::min<uint32_t>(4u, ed - a0);
+                        uint8_t* dst4[4];
+                        for (uint32_t a = 0u; a < acnt; ++a) dst4[a] = dst_ptrs[a0 + a] + pos;
+                        for (uint32_t b0 = 0u; b0 < ed; b0 += 32u) {
+                            const uint32_t bcnt = std::min<uint32_t>(32u, ed - b0);
+                            const uint8_t* syn_r[32];
+                            uint8_t mat_sub[4u * 32u];
+                            for (uint32_t b = 0u; b < bcnt; ++b) {
+                                syn_r[b] = slot_syn + static_cast<size_t>(b0 + b) * cb;
+                            }
+                            for (uint32_t a = 0u; a < acnt; ++a) {
+                                std::memcpy(mat_sub + static_cast<size_t>(a) * bcnt,
+                                            b_inv + static_cast<size_t>(a0 + a) * ed + b0, bcnt);
+                            }
+                            if (b0 == 0u) {
+                                kt_->gf8_matmul_4out(dst4, acnt, syn_r, bcnt, mat_sub,
+                                                     false, false, 0u, slen);
+                            } else {
+                                alignas(64) uint8_t tmp_acc[4][128];
+                                uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
+                                for (size_t cs = 0u; cs < slen; cs += 128u) {
+                                    const size_t clen = std::min<size_t>(128u, slen - cs);
+                                    const uint8_t* syn_cs[32];
+                                    for (uint32_t b = 0u; b < bcnt; ++b) syn_cs[b] = syn_r[b] + cs;
+                                    kt_->gf8_matmul_4out(tmp_dst4, acnt, syn_cs, bcnt, mat_sub,
+                                                         false, false, 0u, clen);
+                                    for (uint32_t a = 0u; a < acnt; ++a) {
+                                        kt_->xor_buf(dst4[a] + cs, tmp_acc[a], clen);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             });
         }
 
         if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
             run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
-                uint8_t row4_mat[4u * 256u];
+                uint8_t row4_mat[4u * 32u];
                 uint8_t* row4_dst[4];
                 for (size_t sub = 0; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
@@ -685,15 +731,35 @@ public:
                     for (uint32_t r0 = 0; r0 < ep; r0 += 4u) {
                         const uint32_t rcnt = std::min<uint32_t>(4u, ep - r0);
                         for (uint32_t r = 0; r < rcnt; ++r) {
-                            const uint32_t pidx = erased_par[r0 + r];
-                            row4_dst[r] = shards[cfg_.K + pidx];
-                            std::memcpy(row4_mat + static_cast<size_t>(r) * cfg_.K,
-                                        parity_mat_.data() + static_cast<size_t>(pidx) * cfg_.K,
-                                        cfg_.K);
+                            row4_dst[r] = shards[cfg_.K + erased_par[r0 + r]];
                         }
-                        kt_->gf8_matmul_4out(row4_dst, rcnt, shards, cfg_.K, row4_mat,
-                                             /*row0_is_ones=*/(erased_par[r0] == 0u),
-                                             /*col0_is_ones=*/true, pos, slen);
+                        for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 32u) {
+                            const uint32_t jcnt = std::min<uint32_t>(32u, cfg_.K - j0);
+                            for (uint32_t r = 0; r < rcnt; ++r) {
+                                std::memcpy(row4_mat + static_cast<size_t>(r) * jcnt,
+                                            parity_mat_.data() + static_cast<size_t>(erased_par[r0 + r]) * cfg_.K + j0,
+                                            jcnt);
+                            }
+                            if (j0 == 0u) {
+                                kt_->gf8_matmul_4out(row4_dst, rcnt, shards, jcnt, row4_mat,
+                                                     (erased_par[r0] == 0u), true, pos, slen);
+                            } else {
+                                alignas(64) uint8_t tmp_acc[4][128];
+                                uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
+                                for (size_t cs = 0u; cs < slen; cs += 128u) {
+                                    const size_t clen = std::min<size_t>(128u, slen - cs);
+                                    const uint8_t* srcs_cs[32];
+                                    for (uint32_t j = 0u; j < jcnt; ++j) {
+                                        srcs_cs[j] = shards[j0 + j] + pos + cs;
+                                    }
+                                    kt_->gf8_matmul_4out(tmp_dst4, rcnt, srcs_cs, jcnt, row4_mat,
+                                                         (erased_par[r0] == 0u), false, 0u, clen);
+                                    for (uint32_t r = 0; r < rcnt; ++r) {
+                                        kt_->xor_buf(row4_dst[r] + pos + cs, tmp_acc[r], clen);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -735,7 +801,7 @@ public:
                              PinnedThreadPool* pool,
                              bool prevalidated = false) const override {
         out_match = false;
-        if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
+        if (!original_data || !recovery_data) {
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
@@ -746,11 +812,9 @@ public:
         if (!prevalidated) {
             for (uint32_t j = 0u; j < cfg_.K; ++j) {
                 if (!original_data[j]) return CodecStatus::InvalidArguments;
-                if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
             }
             for (uint32_t r = 0u; r < cfg_.M; ++r) {
                 if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-                if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
             }
         }
 
@@ -774,10 +838,10 @@ public:
                     }
                     return;
                 }
-                alignas(64) uint8_t acc[4096];
+                alignas(64) uint8_t acc[256];
                 for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const size_t slen = std::min(cb, len - sub);
+                    const size_t slen = std::min<size_t>(size_t{256u}, len - sub);
                     const size_t pos = off + sub;
                     sec.mem_xor3(acc, static_cast<const uint8_t*>(original_data[0]) + pos,
                                  static_cast<const uint8_t*>(original_data[1]) + pos, slen);
@@ -795,30 +859,46 @@ public:
             return CodecStatus::Ok;
         }
 
-        const size_t vcb = std::min<size_t>(cb, size_t{512u});
+        const size_t vcb = std::min<size_t>(cb, size_t{128u});
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
-            alignas(64) uint8_t tmp[4][512];
-            uint8_t* dst4[4] = {tmp[0], tmp[1], tmp[2], tmp[3]};
-            const uint8_t* srcs_shifted[256];
+            alignas(64) uint8_t acc[4][128];
+            alignas(64) uint8_t part[4][128];
+            uint8_t* dst_acc[4] = {acc[0], acc[1], acc[2], acc[3]};
+            uint8_t* dst_part[4] = {part[0], part[1], part[2], part[3]};
             for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                 const size_t slen = std::min(vcb, len - sub);
                 const size_t pos = off + sub;
-                for (uint32_t j = 0u; j < cfg_.K; ++j) {
-                    srcs_shifted[j] = static_cast<const uint8_t*>(original_data[j]) + pos;
-                }
                 for (uint32_t r0 = 0u; r0 < cfg_.M; r0 += 4u) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const uint32_t rcnt = std::min<uint32_t>(4u, cfg_.M - r0);
-                    kt_->gf8_matmul_4out(dst4, rcnt, srcs_shifted, cfg_.K,
-                                         parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K,
-                                         /*row0_is_ones=*/(r0 == 0u),
-                                         /*col0_is_ones=*/true,
-                                         size_t{0u}, slen);
+                    for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 32u) {
+                        const uint32_t jcnt = std::min<uint32_t>(32u, cfg_.K - j0);
+                        const uint8_t* srcs_sub[32];
+                        uint8_t mat_sub[4u * 32u];
+                        for (uint32_t j = 0u; j < jcnt; ++j) {
+                            srcs_sub[j] = static_cast<const uint8_t*>(original_data[j0 + j]) + pos;
+                        }
+                        for (uint32_t r = 0u; r < rcnt; ++r) {
+                            std::memcpy(mat_sub + static_cast<size_t>(r) * jcnt,
+                                        parity_mat_.data() + static_cast<size_t>(r0 + r) * cfg_.K + j0,
+                                        jcnt);
+                        }
+                        if (j0 == 0u) {
+                            kt_->gf8_matmul_4out(dst_acc, rcnt, srcs_sub, jcnt, mat_sub,
+                                                 (r0 == 0u), true, 0u, slen);
+                        } else {
+                            kt_->gf8_matmul_4out(dst_part, rcnt, srcs_sub, jcnt, mat_sub,
+                                                 (r0 == 0u), false, 0u, slen);
+                            for (uint32_t r = 0u; r < rcnt; ++r) {
+                                kt_->xor_buf(acc[r], part[r], slen);
+                            }
+                        }
+                    }
                     for (uint32_t r = 0u; r < rcnt; ++r) {
                         const auto* rec =
                             static_cast<const uint8_t*>(recovery_data[r0 + r]) + pos;
-                        if (sec.xor_cmp_or_reduce(tmp[r], rec, slen) != 0u) {
+                        if (sec.xor_cmp_or_reduce(acc[r], rec, slen) != 0u) {
                             mismatch.store(1u, std::memory_order_relaxed);
                             return;
                         }
@@ -838,31 +918,19 @@ public:
                                        CodecWorkspace&,
                                        PinnedThreadPool* pool) const override {
         size_t slice_end = 0u;
-        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+        if ((byte_offset & 63u) != 0u ||
             !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
-        for (uint32_t j = 0u; j < cfg_.K; ++j) {
-            if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
-                return CodecStatus::UnalignedBuffer;
-            }
-        }
         for (uint32_t r = 0u; r < cfg_.M; ++r) {
             if (!parity_out[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
         }
 
-        uint32_t live_idx[256];
-        const uint8_t* live_srcs[256];
         uint32_t live_cnt = 0u;
         for (uint32_t j = 0u; j < cfg_.K; ++j) {
-            if (data_shards[j] != nullptr) {
-                live_idx[live_cnt] = j;
-                live_srcs[live_cnt] = static_cast<const uint8_t*>(data_shards[j]) + byte_offset;
-                ++live_cnt;
-            }
+            if (data_shards[j] != nullptr) ++live_cnt;
         }
         if (live_cnt == 0u) {
             for (uint32_t r = 0u; r < cfg_.M; ++r) {
@@ -871,40 +939,52 @@ public:
             return CodecStatus::Ok;
         }
 
-        const size_t cb = cfg_.chunk_bytes;
-        if (live_cnt == cfg_.K) {
-            run_direct_matmul_parallel(cfg_.K, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
-                for (size_t sub = 0u; sub < len; sub += cb) {
-                    const size_t slen = std::min(cb, len - sub);
-                    kt_->gf8_matmul_4out(parity_out, cfg_.M, live_srcs, cfg_.K,
-                                         parity_mat_.data(), /*row0_is_ones=*/true,
-                                         /*col0_is_ones=*/true, off + sub, slen);
-                }
-            });
-            return CodecStatus::Ok;
-        }
-
-        const bool col0_ones = (live_idx[0] == 0u);
+        const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{128u});
         run_direct_matmul_parallel(live_cnt, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
-            uint8_t row4_mat[4u * 256u];
+            uint8_t row4_mat[4u * 32u];
             uint8_t* row4_dst[4];
+            alignas(64) uint8_t tmp_part[4][128];
+            uint8_t* dst_part[4] = {tmp_part[0], tmp_part[1], tmp_part[2], tmp_part[3]};
             for (size_t sub = 0u; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 const size_t pos = off + sub;
                 for (uint32_t r0 = 0u; r0 < cfg_.M; r0 += 4u) {
                     const uint32_t rcnt = std::min<uint32_t>(4u, cfg_.M - r0);
-                    for (uint32_t r = 0u; r < rcnt; ++r) {
-                        row4_dst[r] = parity_out[r0 + r];
-                        const uint8_t* full_row =
-                            parity_mat_.data() + static_cast<size_t>(r0 + r) * cfg_.K;
-                        uint8_t* dst_row = row4_mat + static_cast<size_t>(r) * live_cnt;
-                        for (uint32_t a = 0u; a < live_cnt; ++a) {
-                            dst_row[a] = full_row[live_idx[a]];
+                    for (uint32_t r = 0u; r < rcnt; ++r) row4_dst[r] = parity_out[r0 + r];
+                    bool first_batch = true;
+                    uint32_t j = 0u;
+                    while (j < cfg_.K) {
+                        const uint8_t* batch_srcs[32];
+                        uint32_t batch_idx[32];
+                        uint32_t bcnt = 0u;
+                        for (; j < cfg_.K && bcnt < 32u; ++j) {
+                            if (data_shards[j] != nullptr) {
+                                batch_srcs[bcnt] = static_cast<const uint8_t*>(data_shards[j]) + byte_offset + pos;
+                                batch_idx[bcnt] = j;
+                                ++bcnt;
+                            }
+                        }
+                        if (bcnt == 0u) break;
+                        for (uint32_t r = 0u; r < rcnt; ++r) {
+                            const uint8_t* full_row =
+                                parity_mat_.data() + static_cast<size_t>(r0 + r) * cfg_.K;
+                            uint8_t* dst_row = row4_mat + static_cast<size_t>(r) * bcnt;
+                            for (uint32_t a = 0u; a < bcnt; ++a) dst_row[a] = full_row[batch_idx[a]];
+                        }
+                        if (first_batch) {
+                            uint8_t* dst_init[4];
+                            for (uint32_t r = 0u; r < rcnt; ++r) dst_init[r] = row4_dst[r] + pos;
+                            kt_->gf8_matmul_4out(dst_init, rcnt, batch_srcs, bcnt, row4_mat,
+                                                 (r0 == 0u), (batch_idx[0] == 0u), 0u, slen);
+                            first_batch = false;
+                        } else {
+                            kt_->gf8_matmul_4out(dst_part, rcnt, batch_srcs, bcnt, row4_mat,
+                                                 (r0 == 0u), false, 0u, slen);
+                            for (uint32_t r = 0u; r < rcnt; ++r) {
+                                kt_->xor_buf(row4_dst[r] + pos, tmp_part[r], slen);
+                            }
                         }
                     }
-                    kt_->gf8_matmul_4out(row4_dst, rcnt, live_srcs, live_cnt, row4_mat,
-                                         /*row0_is_ones=*/(r0 == 0u),
-                                         /*col0_is_ones=*/col0_ones, pos, slen);
                 }
             }
         });
@@ -1031,15 +1111,16 @@ public:
         s.raw_syn_tw = lay.alloc_bytes(syn_tw_bytes);
         s.dst_ptrs = lay.alloc_array<uint8_t*>(max_ed);
 
+        const size_t s_phys = phys_bytes64(shard_bytes);
         const size_t cb = std::min<size_t>(static_cast<size_t>(cfg_.chunk_bytes), size_t{4096u});
-        s.tile_cap = std::min<size_t>(shard_bytes, cb);
+        s.tile_cap = std::min<size_t>(s_phys, cb);
         size_t raw_slot = 0u;
         if (!checked_mul_sz(max_ed, s.tile_cap, raw_slot) ||
             !checked_align64_sz(raw_slot, s.slot_stride)) {
             lay.overflow = true;
             return s;
         }
-        const size_t stripes = std::max<size_t>(1u, shard_bytes / 64u);
+        const size_t stripes = std::max<size_t>(1u, s_phys / 64u);
         s.num_slots = std::min<size_t>(std::max<size_t>(1u, cfg_.num_threads), stripes);
         s.syn_buf = lay.alloc_matrix<uint8_t>(s.num_slots, s.slot_stride);
         return s;
@@ -1047,6 +1128,7 @@ public:
 
     size_t workspace_bytes(size_t shard_bytes) const noexcept override {
         if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
+        if ((shard_bytes & size_t{1u}) != 0u) return kWorkspaceOverflow;
         CheckedWorkspaceLayout lay;
         (void)layout_ws(lay, shard_bytes);
         return lay.total_bytes();
@@ -1062,16 +1144,14 @@ public:
                        size_t shard_bytes,
                        CodecWorkspace&,
                        PinnedThreadPool* pool) const override {
-        if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
+        if ((shard_bytes & 1u) != 0u) return CodecStatus::InvalidArguments;
         if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
         for (uint32_t j = 0; j < cfg_.K; ++j) {
             if (!data_shards[j]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
         }
         for (uint32_t r = 0; r < cfg_.M; ++r) {
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
         }
 
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, 4096u);
@@ -1113,7 +1193,7 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
-        if ((shard_bytes & 63u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
+        if ((shard_bytes & 1u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
         if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
             return CodecStatus::InvalidArguments;
         }
@@ -1122,9 +1202,6 @@ public:
             const bool need = (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < cfg_.K);
             if (need) {
                 if (!shards[i]) return CodecStatus::InvalidArguments;
-                if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
-                    return CodecStatus::UnalignedBuffer;
-                }
             }
             if (erased_mask[i] != 0) {
                 ++total_erased;
@@ -1247,17 +1324,14 @@ public:
                         uint8_t* syn_wptrs[64];
                         for (uint32_t a = 0u; a < acnt; ++a) {
                             syn_wptrs[a] = slot_syn + static_cast<size_t>(a0 + a) * cb;
-                            if (planar_) {
-                                std::memcpy(syn_wptrs[a], shards[cfg_.K + surv_par[a0 + a]] + pos, slen);
-                            } else {
-                                kt_->deinterleave_64B(syn_wptrs[a], shards[cfg_.K + surv_par[a0 + a]] + pos, slen);
-                            }
+                            wire_to_planar_buf(syn_wptrs[a], shards[cfg_.K + surv_par[a0 + a]] + pos, slen);
                         }
                         if (sd > 0u) {
                             run_gf16_matmul(syn_wptrs, acnt, size_t{0u},
                                             sd_srcs, sd, pos,
                                             syn_tw + static_cast<size_t>(a0) * sd, slen,
-                                            planar_, /*dst_planar=*/true, /*xor_acc=*/true);
+                                            planar_, /*dst_planar=*/true, /*xor_acc=*/true,
+                                            /*src_is_wire=*/true, /*dst_is_wire=*/false);
                         }
                     }
                     // Step B: Solve dst_ptrs = b_inv * slot_syn via multi-row gf16_matmul.
@@ -1267,15 +1341,20 @@ public:
                             syn_rptrs[b] = slot_syn + static_cast<size_t>(b) * cb;
                         }
                         run_gf16_matmul(dst_ptrs, ed, pos, syn_rptrs, ed, size_t{0u},
-                                        b_inv_tw, slen, /*src_planar=*/true, planar_, /*xor_acc=*/false);
+                                        b_inv_tw, slen, /*src_planar=*/true, planar_, /*xor_acc=*/false,
+                                        /*src_is_wire=*/false, /*dst_is_wire=*/true);
                     } else {
-                        alignas(64) uint8_t il_tmp[4096];
-                        for (uint32_t a0 = 0u; a0 < ed; a0 += 32u) {
-                            const uint32_t acnt = std::min<uint32_t>(32u, ed - a0);
-                            for (uint32_t b0 = 0u; b0 < ed; b0 += 32u) {
-                                const uint32_t bcnt = std::min<uint32_t>(32u, ed - b0);
-                                const uint8_t* syn_b[32];
-                                TowerTwiddle b_sub[32u * 32u];
+                        const size_t bulk_s = slen & ~size_t{63u};
+                        const size_t tail_s = slen & size_t{63u};
+                        for (uint32_t a0 = 0u; a0 < ed; a0 += 4u) {
+                            const uint32_t acnt = std::min<uint32_t>(4u, ed - a0);
+                            alignas(64) uint8_t out_tail[4][64];
+                            uint8_t* tail_ptrs[4];
+                            for (uint32_t a = 0u; a < acnt; ++a) tail_ptrs[a] = out_tail[a];
+                            for (uint32_t b0 = 0u; b0 < ed; b0 += 8u) {
+                                const uint32_t bcnt = std::min<uint32_t>(8u, ed - b0);
+                                const uint8_t* syn_b[8];
+                                TowerTwiddle b_sub[4u * 8u];
                                 for (uint32_t b = 0u; b < bcnt; ++b) {
                                     syn_b[b] = slot_syn + static_cast<size_t>(b0 + b) * cb;
                                 }
@@ -1285,14 +1364,30 @@ public:
                                         b_inv_tw + static_cast<size_t>(a0 + a) * ed + b0,
                                         static_cast<size_t>(bcnt) * sizeof(TowerTwiddle));
                                 }
-                                run_gf16_matmul(dst_ptrs + a0, acnt, pos, syn_b, bcnt, size_t{0u},
-                                                b_sub, slen, /*src_planar=*/true, /*dst_planar=*/true,
-                                                /*xor_acc=*/(b0 > 0u));
+                                if (bulk_s > 0u) {
+                                    run_gf16_matmul_aligned(dst_ptrs + a0, acnt, pos, syn_b, bcnt, size_t{0u},
+                                                            b_sub, bulk_s, /*src_planar=*/true, /*dst_planar=*/true,
+                                                            /*xor_acc=*/(b0 > 0u));
+                                }
+                                if (tail_s > 0u) {
+                                    run_gf16_matmul_aligned(tail_ptrs, acnt, size_t{0u}, syn_b, bcnt, bulk_s,
+                                                            b_sub, size_t{64u}, /*src_planar=*/true, /*dst_planar=*/true,
+                                                            /*xor_acc=*/(b0 > 0u));
+                                }
                             }
-                            if (!planar_) {
+                            if (bulk_s > 0u && !planar_) {
+                                alignas(64) uint8_t il_tmp[128];
                                 for (uint32_t a = 0u; a < acnt; ++a) {
-                                    std::memcpy(il_tmp, dst_ptrs[a0 + a] + pos, slen);
-                                    kt_->interleave_64B(dst_ptrs[a0 + a] + pos, il_tmp, slen);
+                                    for (size_t off_b = 0u; off_b < bulk_s; off_b += 128u) {
+                                        const size_t tlen = std::min<size_t>(128u, bulk_s - off_b);
+                                        std::memcpy(il_tmp, dst_ptrs[a0 + a] + pos + off_b, tlen);
+                                        kt_->interleave_64B(dst_ptrs[a0 + a] + pos + off_b, il_tmp, tlen);
+                                    }
+                                }
+                            }
+                            if (tail_s > 0u) {
+                                for (uint32_t a = 0u; a < acnt; ++a) {
+                                    planar_buf_to_wire(dst_ptrs[a0 + a] + pos + bulk_s, out_tail[a], tail_s);
                                 }
                             }
                         }
@@ -1311,7 +1406,6 @@ public:
                 }
             }
             run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
-                alignas(64) uint8_t il_tmp[4096];
                 for (size_t sub = 0; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
@@ -1335,15 +1429,15 @@ public:
                                             slen, planar_, planar_, /*xor_acc=*/false);
                         }
                     } else {
-                        for (uint32_t r0 = r_start; r0 < ep; r0 += 16u) {
-                            const uint32_t rcnt = std::min<uint32_t>(16u, ep - r0);
-                            uint8_t* par_dst[16];
+                        for (uint32_t r0 = r_start; r0 < ep; r0 += 4u) {
+                            const uint32_t rcnt = std::min<uint32_t>(4u, ep - r0);
+                            uint8_t* par_dst[4];
                             for (uint32_t r = 0u; r < rcnt; ++r) {
                                 par_dst[r] = shards[cfg_.K + erased_par[r0 + r]];
                             }
-                            for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 64u) {
-                                const uint32_t jcnt = std::min<uint32_t>(64u, cfg_.K - j0);
-                                TowerTwiddle tw_blk[16u * 64u];
+                            for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 16u) {
+                                const uint32_t jcnt = std::min<uint32_t>(16u, cfg_.K - j0);
+                                TowerTwiddle tw_blk[4u * 16u];
                                 for (uint32_t r = 0u; r < rcnt; ++r) {
                                     std::memcpy(
                                         tw_blk + static_cast<size_t>(r) * jcnt,
@@ -1351,14 +1445,8 @@ public:
                                         static_cast<size_t>(jcnt) * sizeof(TowerTwiddle));
                                 }
                                 run_gf16_matmul(par_dst, rcnt, pos, shards + j0, jcnt, pos,
-                                                tw_blk, slen, planar_, /*dst_planar=*/true,
+                                                tw_blk, slen, planar_, planar_,
                                                 /*xor_acc=*/(j0 > 0u));
-                            }
-                            if (!planar_) {
-                                for (uint32_t r = 0u; r < rcnt; ++r) {
-                                    std::memcpy(il_tmp, par_dst[r] + pos, slen);
-                                    kt_->interleave_64B(par_dst[r] + pos, il_tmp, slen);
-                                }
                             }
                         }
                     }
@@ -1398,7 +1486,7 @@ public:
                              PinnedThreadPool* pool,
                              bool prevalidated = false) const override {
         out_match = false;
-        if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
+        if ((shard_bytes & 1u) != 0u || !original_data || !recovery_data) {
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
@@ -1409,11 +1497,9 @@ public:
         if (!prevalidated) {
             for (uint32_t j = 0u; j < cfg_.K; ++j) {
                 if (!original_data[j]) return CodecStatus::InvalidArguments;
-                if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
             }
             for (uint32_t r = 0u; r < cfg_.M; ++r) {
                 if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-                if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
             }
         }
 
@@ -1437,10 +1523,10 @@ public:
                     }
                     return;
                 }
-                alignas(64) uint8_t acc[4096];
+                alignas(64) uint8_t acc[256];
                 for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const size_t slen = std::min(cb, len - sub);
+                    const size_t slen = std::min<size_t>(size_t{256u}, len - sub);
                     const size_t pos = off + sub;
                     sec.mem_xor3(acc, static_cast<const uint8_t*>(original_data[0]) + pos,
                                  static_cast<const uint8_t*>(original_data[1]) + pos, slen);
@@ -1458,11 +1544,11 @@ public:
             return CodecStatus::Ok;
         }
 
-        const size_t vcb = std::min<size_t>(cfg_.chunk_bytes, size_t{512u});
+        const size_t vcb = std::min<size_t>(cfg_.chunk_bytes, size_t{128u});
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
-            alignas(64) uint8_t tmp[8][512];
-            alignas(64) uint8_t wire_tmp[512];
-            uint8_t* dst8[8] = {tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5], tmp[6], tmp[7]};
+            alignas(64) uint8_t tmp[2][128];
+            alignas(64) uint8_t wire_tmp[128];
+            uint8_t* dst8[2] = {tmp[0], tmp[1]};
             for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                 const size_t slen = std::min(vcb, len - sub);
@@ -1489,22 +1575,23 @@ public:
                         }
                     }
                 }
-                // Rows 1..M-1: batched 8-row gf16_matmul with hoisted deinterleave_64B.
-                for (uint32_t r0 = 1u; r0 < cfg_.M; r0 += 8u) {
+                // Rows 1..M-1: batched 2-row gf16_matmul with hoisted deinterleave_64B.
+                for (uint32_t r0 = 1u; r0 < cfg_.M; r0 += 2u) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const uint32_t rcnt = std::min<uint32_t>(8u, cfg_.M - r0);
-                    for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 64u) {
-                        const uint32_t jcnt = std::min<uint32_t>(64u, cfg_.K - j0);
-                        const uint8_t* src_blk[64];
+                    const uint32_t rcnt = std::min<uint32_t>(2u, cfg_.M - r0);
+                    for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 16u) {
+                        const uint32_t jcnt = std::min<uint32_t>(16u, cfg_.K - j0);
+                        const uint8_t* src_blk[16];
                         for (uint32_t j = 0u; j < jcnt; ++j) {
                             src_blk[j] = static_cast<const uint8_t*>(original_data[j0 + j]);
                         }
                         if (j0 == 0u && jcnt == cfg_.K) {
                             run_gf16_matmul(dst8, rcnt, size_t{0u}, src_blk, jcnt, pos,
                                             parity_tw_.data() + static_cast<size_t>(r0) * cfg_.K,
-                                            slen, planar_, /*dst_planar=*/true, /*xor_acc=*/false);
+                                            slen, planar_, /*dst_planar=*/true, /*xor_acc=*/false,
+                                            /*src_is_wire=*/true, /*dst_is_wire=*/false);
                         } else {
-                            TowerTwiddle tw_blk[8u * 64u];
+                            TowerTwiddle tw_blk[2u * 16u];
                             for (uint32_t r = 0u; r < rcnt; ++r) {
                                 std::memcpy(
                                     tw_blk + static_cast<size_t>(r) * jcnt,
@@ -1513,15 +1600,13 @@ public:
                             }
                             run_gf16_matmul(dst8, rcnt, size_t{0u}, src_blk, jcnt, pos,
                                             tw_blk, slen, planar_, /*dst_planar=*/true,
-                                            /*xor_acc=*/(j0 > 0u));
+                                            /*xor_acc=*/(j0 > 0u),
+                                            /*src_is_wire=*/true, /*dst_is_wire=*/false);
                         }
                     }
                     for (uint32_t r = 0u; r < rcnt; ++r) {
-                        const uint8_t* cmp_buf = tmp[r];
-                        if (!planar_) {
-                            kt_->interleave_64B(wire_tmp, tmp[r], slen);
-                            cmp_buf = wire_tmp;
-                        }
+                        planar_buf_to_wire(wire_tmp, tmp[r], slen);
+                        const uint8_t* cmp_buf = wire_tmp;
                         const auto* rec = static_cast<const uint8_t*>(recovery_data[r0 + r]) + pos;
                         if (sec.xor_cmp_or_reduce(cmp_buf, rec, slen) != 0u) {
                             mismatch.store(1u, std::memory_order_relaxed);
@@ -1543,20 +1628,14 @@ public:
                                        CodecWorkspace&,
                                        PinnedThreadPool* pool) const override {
         size_t slice_end = 0u;
-        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+        if ((byte_offset & 63u) != 0u || (slice_bytes & 1u) != 0u ||
             !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
             return CodecStatus::InvalidArguments;
         }
         if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
-        for (uint32_t j = 0u; j < cfg_.K; ++j) {
-            if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
-                return CodecStatus::UnalignedBuffer;
-            }
-        }
         for (uint32_t r = 0u; r < cfg_.M; ++r) {
             if (!parity_out[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
         }
 
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
@@ -1584,7 +1663,6 @@ public:
         }
 
         run_direct_matmul_parallel(cfg_.K, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
-            alignas(64) uint8_t il_tmp[4096];
             for (size_t sub = 0u; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 const size_t out_pos = off + sub;
@@ -1610,15 +1688,15 @@ public:
                     }
                 }
                 // Rows 1..M-1: batched gf16_matmul over non-null data shards.
-                for (uint32_t r0 = 1u; r0 < cfg_.M; r0 += 8u) {
-                    const uint32_t rcnt = std::min<uint32_t>(8u, cfg_.M - r0);
+                for (uint32_t r0 = 1u; r0 < cfg_.M; r0 += 2u) {
+                    const uint32_t rcnt = std::min<uint32_t>(2u, cfg_.M - r0);
                     bool any_acc = false;
                     uint32_t j = 0u;
                     while (j < cfg_.K) {
-                        const uint8_t* live_blk[64];
-                        uint32_t live_idx[64];
+                        const uint8_t* live_blk[16];
+                        uint32_t live_idx[16];
                         uint32_t lcnt = 0u;
-                        for (; j < cfg_.K && lcnt < 64u; ++j) {
+                        for (; j < cfg_.K && lcnt < 16u; ++j) {
                             if (data_shards[j] != nullptr) {
                                 live_blk[lcnt] = static_cast<const uint8_t*>(data_shards[j]);
                                 live_idx[lcnt] = j;
@@ -1626,7 +1704,7 @@ public:
                             }
                         }
                         if (lcnt == 0u) break;
-                        TowerTwiddle tw_blk[8u * 64u];
+                        TowerTwiddle tw_blk[2u * 16u];
                         for (uint32_t r = 0u; r < rcnt; ++r) {
                             const TowerTwiddle* full_row =
                                 parity_tw_.data() + static_cast<size_t>(r0 + r) * cfg_.K;
@@ -1634,15 +1712,9 @@ public:
                             for (uint32_t a = 0u; a < lcnt; ++a) dst_row[a] = full_row[live_idx[a]];
                         }
                         run_gf16_matmul(parity_out + r0, rcnt, out_pos, live_blk, lcnt, in_pos,
-                                        tw_blk, slen, planar_, /*dst_planar=*/true,
+                                        tw_blk, slen, planar_, planar_,
                                         /*xor_acc=*/any_acc);
                         any_acc = true;
-                    }
-                    if (!planar_) {
-                        for (uint32_t r = 0u; r < rcnt; ++r) {
-                            std::memcpy(il_tmp, parity_out[r0 + r] + out_pos, slen);
-                            kt_->interleave_64B(parity_out[r0 + r] + out_pos, il_tmp, slen);
-                        }
                     }
                 }
             }
@@ -1651,27 +1723,63 @@ public:
     }
 
 private:
-    void run_gf16_matmul(uint8_t* const* dsts,
-                         uint32_t num_dst,
-                         size_t dst_offset,
-                         const uint8_t* const* srcs,
-                         uint32_t num_src,
-                         size_t src_offset,
-                         const TowerTwiddle* row_major_tw,
-                         size_t len,
-                         bool src_planar,
-                         bool dst_planar,
-                         bool xor_acc) const noexcept {
+    void wire_to_planar_buf(uint8_t* dst_planar, const uint8_t* src_wire, size_t len) const noexcept {
+        const size_t bulk = len & ~size_t{63u};
+        if (bulk > 0u) {
+            if (planar_) std::memcpy(dst_planar, src_wire, bulk);
+            else kt_->deinterleave_64B(dst_planar, src_wire, bulk);
+        }
+        if (const size_t tail = len & size_t{63u}; tail > 0u) {
+            const ShardTailLayout tl = make_shard_tail_layout(tail, uint8_t{2u}, uint8_t{64u}, planar_);
+            if (!planar_) {
+                alignas(64) uint8_t tmp_pkt[64];
+                stage_tail_in(tmp_pkt, src_wire + bulk, tl);
+                kt_->deinterleave_64B(dst_planar + bulk, tmp_pkt, size_t{64u});
+            } else {
+                stage_tail_in(dst_planar + bulk, src_wire + bulk, tl);
+            }
+        }
+    }
+
+    void planar_buf_to_wire(uint8_t* dst_wire, const uint8_t* src_planar, size_t len) const noexcept {
+        const size_t bulk = len & ~size_t{63u};
+        if (bulk > 0u) {
+            if (planar_) std::memcpy(dst_wire, src_planar, bulk);
+            else kt_->interleave_64B(dst_wire, src_planar, bulk);
+        }
+        if (const size_t tail = len & size_t{63u}; tail > 0u) {
+            const ShardTailLayout tl = make_shard_tail_layout(tail, uint8_t{2u}, uint8_t{64u}, planar_);
+            if (!planar_) {
+                alignas(64) uint8_t il_pkt[64];
+                kt_->interleave_64B(il_pkt, src_planar + bulk, size_t{64u});
+                commit_tail_out(dst_wire + bulk, il_pkt, tl);
+            } else {
+                commit_tail_out(dst_wire + bulk, src_planar + bulk, tl);
+            }
+        }
+    }
+
+    void run_gf16_matmul_aligned(uint8_t* const* dsts,
+                                 uint32_t num_dst,
+                                 size_t dst_offset,
+                                 const uint8_t* const* srcs,
+                                 uint32_t num_src,
+                                 size_t src_offset,
+                                 const TowerTwiddle* row_major_tw,
+                                 size_t len,
+                                 bool src_planar,
+                                 bool dst_planar,
+                                 bool xor_acc) const noexcept {
+        if (len == 0u || num_dst == 0u) return;
         if (kt_->gf16_matmul) {
             kt_->gf16_matmul(dsts, num_dst, dst_offset, srcs, num_src, src_offset,
                              row_major_tw, len, src_planar, dst_planar, xor_acc);
             return;
         }
-        // Safe fallback if a custom PortableKernelTable leaves gf16_matmul null.
-        alignas(64) uint8_t src_tmp[512];
-        alignas(64) uint8_t dst_tmp[512];
-        for (size_t pos = 0u; pos < len; pos += 512u) {
-            const size_t tlen = std::min<size_t>(512u, len - pos);
+        alignas(64) uint8_t src_tmp[128];
+        alignas(64) uint8_t dst_tmp[128];
+        for (size_t pos = 0u; pos < len; pos += 128u) {
+            const size_t tlen = std::min<size_t>(128u, len - pos);
             for (uint32_t r = 0u; r < num_dst; ++r) {
                 uint8_t* dp = dsts[r] + dst_offset + pos;
                 uint8_t* acc = dst_planar ? dp : dst_tmp;
@@ -1694,6 +1802,122 @@ private:
                 if (!init) std::memset(acc, 0, tlen);
                 if (!dst_planar) kt_->interleave_64B(dp, dst_tmp, tlen);
             }
+        }
+    }
+
+    CHEETAH_NOINLINE void run_gf16_matmul_tail(uint8_t* const* dsts,
+                                               uint32_t num_dst,
+                                               size_t dst_tail_off,
+                                               const uint8_t* const* srcs,
+                                               uint32_t num_src,
+                                               size_t src_tail_off,
+                                               const TowerTwiddle* row_major_tw,
+                                               size_t tail,
+                                               bool src_planar,
+                                               bool dst_planar,
+                                               bool xor_acc,
+                                               bool src_is_wire,
+                                               bool dst_is_wire) const noexcept {
+        if (num_dst == 0u || tail == 0u) return;
+        const ShardTailLayout tl_src = make_shard_tail_layout(tail, uint8_t{2u}, uint8_t{64u}, src_planar);
+        const ShardTailLayout tl_dst = make_shard_tail_layout(tail, uint8_t{2u}, uint8_t{64u}, dst_planar);
+        if (num_src == 0u) {
+            if (!xor_acc) {
+                for (uint32_t r = 0u; r < num_dst; ++r) {
+                    std::memset(dsts[r] + dst_tail_off, 0, dst_is_wire ? tail : size_t{64u});
+                }
+            }
+            return;
+        }
+        alignas(64) uint8_t src_pkts[4][64];
+        alignas(64) uint8_t dst_pkts[1][64];
+        TowerTwiddle sub_tw[1u * 4u];
+        for (uint32_t r0 = 0u; r0 < num_dst; r0 += 1u) {
+            const uint32_t rcnt = 1u;
+            uint8_t* dp[1];
+            for (uint32_t r = 0u; r < rcnt; ++r) {
+                dp[r] = dst_pkts[r];
+                if (xor_acc) {
+                    if (dst_is_wire) {
+                        if (!dst_planar) {
+                            alignas(64) uint8_t tmp_pkt[64];
+                            stage_tail_in(tmp_pkt, dsts[r0 + r] + dst_tail_off, tl_dst);
+                            kt_->deinterleave_64B(dst_pkts[r], tmp_pkt, size_t{64u});
+                        } else {
+                            stage_tail_in(dst_pkts[r], dsts[r0 + r] + dst_tail_off, tl_dst);
+                        }
+                    } else {
+                        std::memcpy(dst_pkts[r], dsts[r0 + r] + dst_tail_off, size_t{64u});
+                    }
+                } else {
+                    std::memset(dst_pkts[r], 0, size_t{64u});
+                }
+            }
+            for (uint32_t j0 = 0u; j0 < num_src; j0 += 4u) {
+                const uint32_t jcnt = std::min<uint32_t>(4u, num_src - j0);
+                const uint8_t* sp[4];
+                for (uint32_t j = 0u; j < jcnt; ++j) {
+                    if (src_is_wire) {
+                        if (!src_planar) {
+                            alignas(64) uint8_t tmp_pkt[64];
+                            stage_tail_in(tmp_pkt, srcs[j0 + j] + src_tail_off, tl_src);
+                            kt_->deinterleave_64B(src_pkts[j], tmp_pkt, size_t{64u});
+                        } else {
+                            stage_tail_in(src_pkts[j], srcs[j0 + j] + src_tail_off, tl_src);
+                        }
+                    } else {
+                        std::memcpy(src_pkts[j], srcs[j0 + j] + src_tail_off, size_t{64u});
+                    }
+                    sp[j] = src_pkts[j];
+                }
+                for (uint32_t r = 0u; r < rcnt; ++r) {
+                    std::memcpy(
+                        sub_tw + static_cast<size_t>(r) * jcnt,
+                        row_major_tw + static_cast<size_t>(r0 + r) * num_src + j0,
+                        static_cast<size_t>(jcnt) * sizeof(TowerTwiddle));
+                }
+                run_gf16_matmul_aligned(dp, rcnt, size_t{0u}, sp, jcnt, size_t{0u},
+                                        sub_tw, size_t{64u}, /*src_planar=*/true, /*dst_planar=*/true,
+                                        /*xor_acc=*/(xor_acc || j0 > 0u));
+            }
+            for (uint32_t r = 0u; r < rcnt; ++r) {
+                if (dst_is_wire) {
+                    if (!dst_planar) {
+                        alignas(64) uint8_t il_pkt[64];
+                        kt_->interleave_64B(il_pkt, dst_pkts[r], size_t{64u});
+                        commit_tail_out(dsts[r0 + r] + dst_tail_off, il_pkt, tl_dst);
+                    } else {
+                        commit_tail_out(dsts[r0 + r] + dst_tail_off, dst_pkts[r], tl_dst);
+                    }
+                } else {
+                    std::memcpy(dsts[r0 + r] + dst_tail_off, dst_pkts[r], size_t{64u});
+                }
+            }
+        }
+    }
+
+    void run_gf16_matmul(uint8_t* const* dsts,
+                         uint32_t num_dst,
+                         size_t dst_offset,
+                         const uint8_t* const* srcs,
+                         uint32_t num_src,
+                         size_t src_offset,
+                         const TowerTwiddle* row_major_tw,
+                         size_t len,
+                         bool src_planar,
+                         bool dst_planar,
+                         bool xor_acc,
+                         bool src_is_wire = true,
+                         bool dst_is_wire = true) const noexcept {
+        const size_t bulk = len & ~size_t{63u};
+        if (bulk > 0u) [[likely]] {
+            run_gf16_matmul_aligned(dsts, num_dst, dst_offset, srcs, num_src, src_offset,
+                                    row_major_tw, bulk, src_planar, dst_planar, xor_acc);
+        }
+        if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+            run_gf16_matmul_tail(dsts, num_dst, dst_offset + bulk, srcs, num_src, src_offset + bulk,
+                                 row_major_tw, tail, src_planar, dst_planar, xor_acc,
+                                 src_is_wire, dst_is_wire);
         }
     }
 
@@ -1989,7 +2213,8 @@ public:
 
     size_t workspace_bytes_for(size_t shard_bytes, uint32_t nt, uint32_t chunk_bytes) const noexcept {
         const uint32_t plan_nt = std::max<uint32_t>(1u, nt);
-        const size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap_for(plan_nt, chunk_bytes));
+        const size_t s_phys = phys_bytes64(shard_bytes);
+        const size_t tile = std::min<size_t>(s_phys, cache_tile_cap_for(plan_nt, chunk_bytes));
         const size_t slabs = static_cast<size_t>(plan_nt);
         size_t raw_slab = 0u, aligned_slab = 0u, slabs_bytes = 0u, total = 0u;
         if (!checked_mul_sz(slab_rows(), tile, raw_slab) ||
@@ -2032,16 +2257,13 @@ public:
                        size_t shard_bytes,
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool) const override {
-        if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
         if (M_ == 0u || shard_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
         for (uint32_t j = 0; j < K_; ++j) {
             if (!data_shards[j]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
         }
         for (uint32_t r = 0; r < M_; ++r) {
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
         }
         return encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
     }
@@ -2052,7 +2274,7 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
-        if ((shard_bytes & 63u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
+        if (!shards || !erased_mask) return CodecStatus::InvalidArguments;
         if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
             return CodecStatus::InvalidArguments;
         }
@@ -2061,9 +2283,6 @@ public:
             const bool need = (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < K_);
             if (need) {
                 if (!shards[i]) return CodecStatus::InvalidArguments;
-                if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
-                    return CodecStatus::UnalignedBuffer;
-                }
             }
             if (erased_mask[i] != 0) {
                 if (i < K_) ++ed_cnt; else ++ep_cnt;
@@ -2121,15 +2340,11 @@ public:
         d.is_raid5 = (profile_ == PortableProfile::HighRate && M_ == 1u);
         bool is_std = (gamma_ == 0u);
         for (uint32_t j = 0u; j < 8u; ++j) {
-            d.basis_v[j] = basis_v_[j];
             if (basis_v_[j] != kCantor8[j]) is_std = false;
         }
         d.use_standard_cantor = is_std;
         d.gamma = gamma_;
-        d.basis_dim = 8u;
         d.has_gl8_conj = has_gl8_;
-        d.gl8_fwd = gl8_fwd_;
-        d.gl8_inv = gl8_inv_;
         d.max_threads = std::max<uint32_t>(1u, cfg_.num_threads);
         d.hw_ccds = 1u;
         d.spill_mini_lam_surv_8 = mini_lam_surv_.empty() ? nullptr : mini_lam_surv_.data();
@@ -2145,7 +2360,7 @@ public:
                              PinnedThreadPool* pool,
                              bool prevalidated = false) const override {
         out_match = false;
-        if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
+        if (!original_data || !recovery_data) {
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u) return CodecStatus::UnsupportedConfig;
@@ -2156,11 +2371,9 @@ public:
         if (!prevalidated) {
             for (uint32_t j = 0u; j < K_; ++j) {
                 if (!original_data[j]) return CodecStatus::InvalidArguments;
-                if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
             }
             for (uint32_t r = 0u; r < M_; ++r) {
                 if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-                if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
             }
         }
 
@@ -2184,10 +2397,10 @@ public:
                     }
                     return;
                 }
-                alignas(64) uint8_t acc[4096];
+                alignas(64) uint8_t acc[256];
                 for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const size_t slen = std::min(cb, len - sub);
+                    const size_t slen = std::min<size_t>(size_t{256u}, len - sub);
                     const size_t pos = off + sub;
                     sec.mem_xor3(acc, static_cast<const uint8_t*>(original_data[0]) + pos,
                                  static_cast<const uint8_t*>(original_data[1]) + pos, slen);
@@ -2404,20 +2617,14 @@ public:
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool) const override {
         size_t slice_end = 0u;
-        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+        if ((byte_offset & 63u) != 0u ||
             !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u || slice_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
-        for (uint32_t j = 0u; j < K_; ++j) {
-            if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
-                return CodecStatus::UnalignedBuffer;
-            }
-        }
         for (uint32_t r = 0u; r < M_; ++r) {
             if (!parity_out[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
         }
         return encode_internal_t(PortPtrSlice{data_shards}, byte_offset, parity_out, nullptr,
                                  slice_bytes, workspace, pool);
@@ -2488,32 +2695,37 @@ private:
             kt_->eval_locator_logs_gf8(erased_parent, fwht_log_g32_.data(), n_par_, n_dim_, out_logs);
             return;
         }
-        int64_t f[256];
+        eval_locator_logs_scalar_fallback(erased_parent, out_logs);
+    }
+
+    CHEETAH_NOINLINE void eval_locator_logs_scalar_fallback(const uint8_t* erased_parent,
+                                                            uint8_t* out_logs) const noexcept {
+        int32_t f[256];
         for (uint32_t i = 0; i < n_par_; ++i) f[i] = (erased_parent[i] != 0) ? 1 : 0;
         for (uint32_t len = 1u; len < n_par_; len <<= 1) {
             const uint32_t step = len << 1;
             for (uint32_t i = 0; i < n_par_; i += step) {
                 for (uint32_t j = 0; j < len; ++j) {
-                    const int64_t u = f[i + j], v = f[i + j + len];
+                    const int32_t u = f[i + j], v = f[i + j + len];
                     f[i + j] = u + v;
                     f[i + j + len] = u - v;
                 }
             }
         }
-        for (uint32_t i = 0; i < n_par_; ++i) f[i] *= fwht_log_g_[i];
+        for (uint32_t i = 0; i < n_par_; ++i) f[i] *= static_cast<int32_t>(fwht_log_g_[i]);
         for (uint32_t len = 1u; len < n_par_; len <<= 1) {
             const uint32_t step = len << 1;
             for (uint32_t i = 0; i < n_par_; i += step) {
                 for (uint32_t j = 0; j < len; ++j) {
-                    const int64_t u = f[i + j], v = f[i + j + len];
+                    const int32_t u = f[i + j], v = f[i + j + len];
                     f[i + j] = u + v;
                     f[i + j + len] = u - v;
                 }
             }
         }
         for (uint32_t i = 0; i < n_par_; ++i) {
-            const int64_t val = f[i] >> n_dim_;
-            out_logs[i] = static_cast<uint8_t>(val % kModulus8);
+            const int32_t val = f[i] >> n_dim_;
+            out_logs[i] = static_cast<uint8_t>(static_cast<uint32_t>(val) % kModulus8);
         }
     }
 
@@ -2541,9 +2753,9 @@ private:
                                size_t len,
                                const shard_ec::ShardECKernelTable& sec) const noexcept {
         if (!has_gl8_) return sec.xor_cmp_or_reduce(slab_row, wire_rec, len) == 0u;
-        alignas(64) uint8_t tmp[4096];
-        for (size_t pos = 0u; pos < len; pos += size_t{4096u}) {
-            const size_t slen = std::min<size_t>(size_t{4096u}, len - pos);
+        alignas(64) uint8_t tmp[256];
+        for (size_t pos = 0u; pos < len; pos += size_t{256u}) {
+            const size_t slen = std::min<size_t>(size_t{256u}, len - pos);
             std::memcpy(tmp, slab_row + pos, slen);
             kt_->affine_inplace(tmp, gl8_inv_, slen);
             if (sec.xor_cmp_or_reduce(tmp, wire_rec + pos, slen) != 0u) return false;
@@ -2972,11 +3184,15 @@ private:
     CodecStatus decode_high_alg5(uint8_t* const* shards, const uint8_t* erased_mask, uint32_t /*ep_cnt*/,
                                  size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool,
                                  DecodeMode mode) const {
+        const size_t min_ws = workspace_bytes(size_t{64u});
+        if (ws.capacity_bytes() < min_ws) return CodecStatus::WorkspaceTooSmall;
+        if (!ws.data() || !is_aligned64_ptr(ws.data())) return CodecStatus::UnalignedBuffer;
         const uint32_t T = block_;
         const uint32_t num_blocks = n_par_ / T;
-        uint8_t erased_parent[256]{};
-        uint8_t loc_logs[256]{};
-        uint8_t blk0_lam[256]{};
+        uint8_t* erased_parent = ws.data();
+        uint8_t* loc_logs = ws.data() + 256u;
+        uint8_t* blk0_lam = ws.data() + 512u;
+        std::memset(erased_parent, 0, 768u);
         for (uint32_t r = 0; r < M_; ++r) {
             if (erased_mask[K_ + r]) erased_parent[r] = 1u;
         }
@@ -3195,9 +3411,13 @@ private:
             });
         }
 
-        uint8_t erased_parent[256]{};
-        uint8_t loc_logs[256]{};
-        uint8_t surv_lam[256]{};
+        const size_t min_ws = workspace_bytes(size_t{64u});
+        if (ws.capacity_bytes() < min_ws) return CodecStatus::WorkspaceTooSmall;
+        if (!ws.data() || !is_aligned64_ptr(ws.data())) return CodecStatus::UnalignedBuffer;
+        uint8_t* erased_parent = ws.data();
+        uint8_t* loc_logs = ws.data() + 256u;
+        uint8_t* surv_lam = ws.data() + 512u;
+        std::memset(erased_parent, 0, 768u);
         for (uint32_t j = 0; j < K_; ++j) if (erased_mask[j]) erased_parent[j] = 1u;
         if (has_spillover_) {
             for (uint32_t s = 0; s < spill_; ++s) {
@@ -3720,7 +3940,8 @@ public:
 
     size_t workspace_bytes_for(size_t shard_bytes, uint32_t nt, uint32_t chunk_bytes) const noexcept {
         const uint32_t plan_nt = std::max<uint32_t>(1u, nt);
-        const size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap_for(plan_nt, chunk_bytes));
+        const size_t s_phys = phys_bytes64(shard_bytes);
+        const size_t tile = std::min<size_t>(s_phys, cache_tile_cap_for(plan_nt, chunk_bytes));
         const size_t slabs = static_cast<size_t>(plan_nt);
         size_t raw_slab = 0u, aligned_slab = 0u, slabs_bytes = 0u, total = 0u;
         if (!checked_mul_sz(slab_rows(), tile, raw_slab) ||
@@ -3734,6 +3955,7 @@ public:
 
     size_t workspace_bytes(size_t shard_bytes) const noexcept override {
         if (M_ == 0u || shard_bytes == 0u) return 0u;
+        if ((shard_bytes & size_t{1u}) != 0u) return kWorkspaceOverflow;
         const size_t raw_ws = workspace_bytes_for(shard_bytes, cfg_.num_threads, cfg_.chunk_bytes);
         if (cfg_.has_legacy_schedule) {
             const uint32_t leg_chunk = static_cast<uint32_t>(clamp_tile_bytes(cfg_.legacy_chunk_bytes));
@@ -3747,6 +3969,7 @@ public:
 
     size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override {
         if (M_ == 0u || shard_bytes == 0u) return 0u;
+        if ((shard_bytes & size_t{1u}) != 0u) return kWorkspaceOverflow;
         if (profile_ == PortableProfile::HighRate && M_ == 1u) return 0u;
         const size_t v_tile_cap = compute_verify_tile_cap(
             static_cast<size_t>(M_), size_t{64u}, static_cast<size_t>(block_));
@@ -3763,16 +3986,14 @@ public:
                        size_t shard_bytes,
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool) const override {
-        if ((shard_bytes & 63u) != 0u) return CodecStatus::InvalidArguments;
+        if ((shard_bytes & 1u) != 0u) return CodecStatus::InvalidArguments;
         if (M_ == 0u || shard_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
         for (uint32_t j = 0; j < K_; ++j) {
             if (!data_shards[j]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
         }
         for (uint32_t r = 0; r < M_; ++r) {
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
         }
         return encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
     }
@@ -3783,7 +4004,7 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
-        if ((shard_bytes & 63u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
+        if ((shard_bytes & 1u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
         if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
             return CodecStatus::InvalidArguments;
         }
@@ -3792,9 +4013,6 @@ public:
             const bool need = (erased_mask[i] == 0) || (mode == DecodeMode::RecoverAllErased) || (i < K_);
             if (need) {
                 if (!shards[i]) return CodecStatus::InvalidArguments;
-                if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
-                    return CodecStatus::UnalignedBuffer;
-                }
             }
             if (erased_mask[i] != 0) {
                 if (i < K_) ++ed_cnt; else ++ep_cnt;
@@ -3861,11 +4079,7 @@ public:
         }
         d.use_standard_cantor = is_std;
         d.gamma = gamma_;
-        d.basis_dim = 16u;
-        for (uint32_t i = 0u; i < 16u; ++i) d.basis_v[i] = basis_v_[i];
         d.has_gl8_conj = has_gl8_;
-        d.gl8_fwd = gl8_fwd_;
-        d.gl8_inv = gl8_inv_;
         d.max_threads = std::max<uint32_t>(1u, cfg_.num_threads);
         d.hw_ccds = 1u;
         d.spill_mini_lam_surv_16_tw =
@@ -3883,7 +4097,7 @@ public:
                              PinnedThreadPool* pool,
                              bool prevalidated = false) const override {
         out_match = false;
-        if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
+        if ((shard_bytes & 1u) != 0u || !original_data || !recovery_data) {
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u) return CodecStatus::UnsupportedConfig;
@@ -3894,11 +4108,9 @@ public:
         if (!prevalidated) {
             for (uint32_t j = 0u; j < K_; ++j) {
                 if (!original_data[j]) return CodecStatus::InvalidArguments;
-                if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
             }
             for (uint32_t r = 0u; r < M_; ++r) {
                 if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-                if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
             }
         }
 
@@ -3922,10 +4134,10 @@ public:
                     }
                     return;
                 }
-                alignas(64) uint8_t acc[4096];
+                alignas(64) uint8_t acc[256];
                 for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                    const size_t slen = std::min(cb, len - sub);
+                    const size_t slen = std::min<size_t>(size_t{256u}, len - sub);
                     const size_t pos = off + sub;
                     sec.mem_xor3(acc, static_cast<const uint8_t*>(original_data[0]) + pos,
                                  static_cast<const uint8_t*>(original_data[1]) + pos, slen);
@@ -3959,7 +4171,7 @@ public:
             CodecStatus st = CodecStatus::Ok;
             if (profile_ == PortableProfile::HighRate) {
                 const uint32_t T = block_;
-                st = run_tiles(cur_len, workspace, pool, [&](uint8_t* slab, size_t off, size_t len) {
+                st = run_tiles(cur_len, workspace, pool, [&](uint8_t* slab, size_t off, size_t len, bool, const ShardTailLayout* tail_tl) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t abs_off = base + off;
                     uint8_t* acc = slab;
@@ -3973,7 +4185,7 @@ public:
                             if (i < take) {
                                 load_slice(dst + static_cast<size_t>(i) * len,
                                            static_cast<const uint8_t*>(original_data[pos + i]),
-                                           abs_off, len);
+                                           abs_off, len, tail_tl);
                             } else {
                                 std::memset(dst + static_cast<size_t>(i) * len, 0, len);
                             }
@@ -3997,7 +4209,7 @@ public:
                             if (!cmp_slice_planar_vs_wire(
                                     acc + static_cast<size_t>(r) * len,
                                     static_cast<const uint8_t*>(recovery_data[r]) + abs_off,
-                                    len, sec)) {
+                                    len, sec, tail_tl)) {
                                 mismatch.store(1u, std::memory_order_release);
                                 return;
                             }
@@ -4006,7 +4218,7 @@ public:
                         fft_rec(acc, block_dim_, 0u, len, T);
                         for (uint32_t j = 0u; j < spill_; ++j) {
                             load_slice(tmp, static_cast<const uint8_t*>(original_data[bulk_k_ + j]),
-                                       abs_off, len);
+                                       abs_off, len, tail_tl);
                             kt_->xor_buf(acc + static_cast<size_t>(M_ + j) * len, tmp, len);
                         }
                         if (spill_use_cauchy_) {
@@ -4021,7 +4233,7 @@ public:
                                 if (!cmp_slice_planar_vs_wire(
                                         dst,
                                         static_cast<const uint8_t*>(recovery_data[i]) + abs_off,
-                                        len, sec)) {
+                                        len, sec, tail_tl)) {
                                     mismatch.store(1u, std::memory_order_release);
                                     return;
                                 }
@@ -4044,7 +4256,7 @@ public:
                                 if (!cmp_slice_planar_vs_wire(
                                         dst,
                                         static_cast<const uint8_t*>(recovery_data[i]) + abs_off,
-                                        len, sec)) {
+                                        len, sec, tail_tl)) {
                                     mismatch.store(1u, std::memory_order_release);
                                     return;
                                 }
@@ -4054,14 +4266,14 @@ public:
                 });
             } else {
                 const uint32_t P = block_;
-                st = run_tiles(cur_len, workspace, pool, [&](uint8_t* slab, size_t off, size_t len) {
+                st = run_tiles(cur_len, workspace, pool, [&](uint8_t* slab, size_t off, size_t len, bool, const ShardTailLayout* tail_tl) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t abs_off = base + off;
                     uint8_t* coeffs = slab;
                     uint8_t* ev = slab + static_cast<size_t>(P) * len;
                     for (uint32_t i = 0u; i < K_; ++i) {
                         load_slice(coeffs + static_cast<size_t>(i) * len,
-                                   static_cast<const uint8_t*>(original_data[i]), abs_off, len);
+                                   static_cast<const uint8_t*>(original_data[i]), abs_off, len, tail_tl);
                     }
                     if (!has_spillover_) {
                         for (uint32_t i = K_; i < P; ++i) {
@@ -4104,7 +4316,7 @@ public:
                             if (!cmp_slice_planar_vs_wire(
                                     coeffs + static_cast<size_t>(K_ + s) * len,
                                     static_cast<const uint8_t*>(recovery_data[pidx]) + abs_off,
-                                    len, sec)) {
+                                    len, sec, tail_tl)) {
                                 mismatch.store(1u, std::memory_order_release);
                                 return;
                             }
@@ -4121,7 +4333,7 @@ public:
                             if (!cmp_slice_planar_vs_wire(
                                     ev + static_cast<size_t>(i) * len,
                                     static_cast<const uint8_t*>(recovery_data[p_done + i]) + abs_off,
-                                    len, sec)) {
+                                    len, sec, tail_tl)) {
                                 mismatch.store(1u, std::memory_order_release);
                                 return;
                             }
@@ -4145,20 +4357,14 @@ public:
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool) const override {
         size_t slice_end = 0u;
-        if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+        if ((byte_offset & 63u) != 0u || (slice_bytes & 1u) != 0u ||
             !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
             return CodecStatus::InvalidArguments;
         }
         if (M_ == 0u || slice_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
-        for (uint32_t j = 0u; j < K_; ++j) {
-            if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
-                return CodecStatus::UnalignedBuffer;
-            }
-        }
         for (uint32_t r = 0u; r < M_; ++r) {
             if (!parity_out[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
         }
         return encode_internal_t(PortPtrSlice{data_shards}, byte_offset, parity_out, nullptr,
                                  slice_bytes, workspace, pool);
@@ -4262,38 +4468,85 @@ private:
         run_fwht_65535(out_logs, n_par_);
     }
 
-    void load_slice(uint8_t* dst, const uint8_t* src, size_t off, size_t len) const noexcept {
+    void load_slice(uint8_t* dst, const uint8_t* src, size_t off, size_t len,
+                    const ShardTailLayout* tail_tl = nullptr) const noexcept {
+        if (tail_tl != nullptr) [[unlikely]] {
+            if (!use_planar_) {
+                alignas(64) uint8_t tmp_pkt[64];
+                stage_tail_in(tmp_pkt, src + off, *tail_tl);
+                kt_->deinterleave_64B(dst, tmp_pkt, size_t{64u});
+            } else {
+                stage_tail_in(dst, src + off, *tail_tl);
+            }
+            if (has_gl8_) kt_->affine_inplace(dst, gl8_fwd_, size_t{64u});
+            return;
+        }
         if (use_planar_) std::memcpy(dst, src + off, len);
         else kt_->deinterleave_64B(dst, src + off, len);
         if (has_gl8_) kt_->affine_inplace(dst, gl8_fwd_, len);
     }
-    void load_scale_slice(uint8_t* dst, const uint8_t* src, size_t off, size_t len, const TowerTwiddle& tw) const noexcept {
+    void load_scale_slice(uint8_t* dst, const uint8_t* src, size_t off, size_t len,
+                          const TowerTwiddle& tw, const ShardTailLayout* tail_tl = nullptr) const noexcept {
         if (tw.kind == TwiddleKind::Zero) { std::memset(dst, 0, len); return; }
-        if (use_planar_ && !has_gl8_) { kt_->tower_scale_planar(dst, src + off, tw, len); return; }
-        load_slice(dst, src, off, len);
+        if (tail_tl == nullptr && use_planar_ && !has_gl8_) {
+            kt_->tower_scale_planar(dst, src + off, tw, len);
+            return;
+        }
+        load_slice(dst, src, off, len, tail_tl);
         if (tw.kind != TwiddleKind::One) kt_->tower_scale_planar(dst, dst, tw, len);
     }
-    void store_slice(uint8_t* dst, uint8_t* src, size_t off, size_t len) const noexcept {
+    void store_slice(uint8_t* dst, uint8_t* src, size_t off, size_t len,
+                     const ShardTailLayout* tail_tl = nullptr) const noexcept {
+        if (tail_tl != nullptr) [[unlikely]] {
+            if (has_gl8_) kt_->affine_inplace(src, gl8_inv_, size_t{64u});
+            if (!use_planar_) {
+                alignas(64) uint8_t il_pkt[64];
+                kt_->interleave_64B(il_pkt, src, size_t{64u});
+                commit_tail_out(dst + off, il_pkt, *tail_tl);
+            } else {
+                commit_tail_out(dst + off, src, *tail_tl);
+            }
+            return;
+        }
         if (has_gl8_) kt_->affine_inplace(src, gl8_inv_, len);
         if (use_planar_) std::memcpy(dst + off, src, len);
         else kt_->interleave_64B(dst + off, src, len);
     }
-    void scale_store_slice(uint8_t* dst, uint8_t* src, size_t off, size_t len, const TowerTwiddle& tw) const noexcept {
-        if (use_planar_ && !has_gl8_) { kt_->tower_scale_planar(dst + off, src, tw, len); return; }
+    void scale_store_slice(uint8_t* dst, uint8_t* src, size_t off, size_t len,
+                           const TowerTwiddle& tw, const ShardTailLayout* tail_tl = nullptr) const noexcept {
+        if (tail_tl == nullptr && use_planar_ && !has_gl8_) {
+            kt_->tower_scale_planar(dst + off, src, tw, len);
+            return;
+        }
         kt_->tower_scale_planar(src, src, tw, len);
-        store_slice(dst, src, off, len);
+        store_slice(dst, src, off, len, tail_tl);
     }
     bool cmp_slice_planar_vs_wire(const uint8_t* planar_row,
                                   const uint8_t* wire_rec,
                                   size_t len,
-                                  const shard_ec::ShardECKernelTable& sec) const noexcept {
+                                  const shard_ec::ShardECKernelTable& sec,
+                                  const ShardTailLayout* tail_tl = nullptr) const noexcept {
+        if (tail_tl != nullptr) [[unlikely]] {
+            alignas(64) uint8_t pkt[64];
+            alignas(64) uint8_t wire_tail[64];
+            std::memcpy(pkt, planar_row, size_t{64u});
+            if (has_gl8_) kt_->affine_inplace(pkt, gl8_inv_, size_t{64u});
+            if (!use_planar_) {
+                alignas(64) uint8_t il_pkt[64];
+                kt_->interleave_64B(il_pkt, pkt, size_t{64u});
+                commit_tail_out(wire_tail, il_pkt, *tail_tl);
+            } else {
+                commit_tail_out(wire_tail, pkt, *tail_tl);
+            }
+            return sec.xor_cmp_or_reduce(wire_tail, wire_rec, tail_tl->tail_bytes) == 0u;
+        }
         if (use_planar_ && !has_gl8_) {
             return sec.xor_cmp_or_reduce(planar_row, wire_rec, len) == 0u;
         }
-        alignas(64) uint8_t tmp_a[4096];
-        alignas(64) uint8_t tmp_b[4096];
-        for (size_t pos = 0u; pos < len; pos += size_t{4096u}) {
-            const size_t slen = std::min<size_t>(size_t{4096u}, len - pos);
+        alignas(64) uint8_t tmp_a[256];
+        alignas(64) uint8_t tmp_b[256];
+        for (size_t pos = 0u; pos < len; pos += size_t{256u}) {
+            const size_t slen = std::min<size_t>(size_t{256u}, len - pos);
             const uint8_t* cur = planar_row + pos;
             if (has_gl8_) {
                 std::memcpy(tmp_a, cur, slen);
@@ -4452,13 +4705,25 @@ private:
         if (max_nt_fit < static_cast<size_t>(nt)) {
             nt = static_cast<uint32_t>(std::max<size_t>(size_t{1u}, max_nt_fit));
         }
+        const size_t bulk_bytes = shard_bytes & ~size_t{63u};
+        const size_t tail_bytes = shard_bytes & size_t{63u};
+        auto run_tail = [&]() {
+            if (tail_bytes > 0u) [[unlikely]] {
+                const ShardTailLayout tl = make_shard_tail_layout(tail_bytes, uint8_t{2u}, uint8_t{64u}, use_planar_);
+                fn(slab_base, bulk_bytes, size_t{64u}, false, &tl);
+            }
+        };
+        if (bulk_bytes == 0u) {
+            run_tail();
+            return CodecStatus::Ok;
+        }
         const size_t max_slab_per_t = avail / static_cast<size_t>(nt);
         const size_t max_tile_budget = (rows > 0u) ? ((max_slab_per_t / rows) & ~size_t{63u}) : size_t{64u};
-        size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap(nt));
-        if (nt > 1u && shard_bytes >= 128u) {
+        size_t tile = std::min<size_t>(bulk_bytes, cache_tile_cap(nt));
+        if (nt > 1u && bulk_bytes >= 128u) {
             size_t total_work = 0u;
             size_t desired_tiles = static_cast<size_t>(nt);
-            if (checked_mul_sz(static_cast<size_t>(N_), shard_bytes, total_work)) {
+            if (checked_mul_sz(static_cast<size_t>(N_), bulk_bytes, total_work)) {
                 constexpr size_t kMinWorkPerThread = 64u * 1024u;
                 desired_tiles = std::min<size_t>(
                     static_cast<size_t>(nt),
@@ -4466,7 +4731,7 @@ private:
             }
             if (desired_tiles > 1u) {
                 const size_t par_tile = std::max<size_t>(
-                    size_t{64u}, (shard_bytes / desired_tiles) & ~size_t{63u});
+                    size_t{64u}, (bulk_bytes / desired_tiles) & ~size_t{63u});
                 if (tile > par_tile) tile = par_tile;
             }
         }
@@ -4477,16 +4742,14 @@ private:
             tile = size_t{64u};
             sb = min_sb;
         }
-        const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
+        const size_t num_tiles = ceil_div_sz(bulk_bytes, tile);
         if (nt <= 1u || num_tiles <= 1u) {
             for (size_t t = 0; t < num_tiles; ++t) {
                 const size_t off = t * tile;
-                if constexpr (std::is_invocable_v<TileFn&, uint8_t*, size_t, size_t, bool>) {
-                    fn(slab_base, off, std::min(tile, shard_bytes - off), false);
-                } else {
-                    fn(slab_base, off, std::min(tile, shard_bytes - off));
-                }
+                fn(slab_base, off, std::min(tile, bulk_bytes - off), false,
+                   static_cast<const ShardTailLayout*>(nullptr));
             }
+            run_tail();
             return CodecStatus::Ok;
         }
         pool->dispatch_subset_chunks(num_tiles, nt, [&](uint32_t rank, size_t tb, size_t te) {
@@ -4494,13 +4757,11 @@ private:
             uint8_t* slab = slab_base + static_cast<size_t>(rank) * sb;
             for (size_t t = tb; t < te; ++t) {
                 const size_t off = t * tile;
-                if constexpr (std::is_invocable_v<TileFn&, uint8_t*, size_t, size_t, bool>) {
-                    fn(slab, off, std::min(tile, shard_bytes - off), true);
-                } else {
-                    fn(slab, off, std::min(tile, shard_bytes - off));
-                }
+                fn(slab, off, std::min(tile, bulk_bytes - off), true,
+                   static_cast<const ShardTailLayout*>(nullptr));
             }
         });
+        run_tail();
         return CodecStatus::Ok;
     }
 
@@ -4965,11 +5226,11 @@ private:
                     ds_eligible = pure_gf8_st2_lo1024_;
                 }
             }
-            return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len, bool is_parallel) {
+            return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len, bool is_parallel, const ShardTailLayout* tail_tl) {
                 const size_t src_off = data_base_off + off;
                 uint8_t* acc = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(T) * len;
-                if (ds_eligible) {
+                if (ds_eligible && tail_tl == nullptr) {
                     const bool acc_init = accumulate_bulk_deferred_shear(
                         acc, tmp, data_shards, src_off, nullptr, len, ds_st_begin, ds_grp_bits);
                     if (!acc_init) {
@@ -5001,7 +5262,7 @@ private:
                         uint8_t* dst = init ? tmp : acc;
                         for (uint32_t i = 0u; i < T; ++i) {
                             const uint8_t* src = (i < in_lim) ? data_shards[pos + i] : nullptr;
-                            if (src) load_slice(dst + static_cast<size_t>(i) * len, src, src_off, len);
+                            if (src) load_slice(dst + static_cast<size_t>(i) * len, src, src_off, len, tail_tl);
                             else std::memset(dst + static_cast<size_t>(i) * len, 0, len);
                         }
                         ifft_rec(dst, block_dim_, shift, len, in_lim);
@@ -5022,7 +5283,7 @@ private:
                     fft_rec(acc, block_dim_, 0u, len, max_out);
                     for (uint32_t r = 0; r < max_out; ++r) {
                         if (!write_mask || write_mask[r]) {
-                            store_slice(parity_shards[r], acc + static_cast<size_t>(r) * len, off, len);
+                            store_slice(parity_shards[r], acc + static_cast<size_t>(r) * len, off, len, tail_tl);
                         }
                     }
                 } else {
@@ -5030,7 +5291,7 @@ private:
                     for (uint32_t j = 0; j < spill_; ++j) {
                         const uint8_t* sp = data_shards[bulk_k_ + j];
                         if (sp) {
-                            load_slice(tmp, sp, src_off, len);
+                            load_slice(tmp, sp, src_off, len, tail_tl);
                             kt_->xor_buf(acc + static_cast<size_t>(M_ + j) * len, tmp, len);
                         }
                     }
@@ -5044,7 +5305,7 @@ private:
                                 kt_->tower_scale_xor_planar(
                                     dst, acc + static_cast<size_t>(M_ + j) * len, crow[j], len);
                             }
-                            store_slice(parity_shards[i], dst, off, len);
+                            store_slice(parity_shards[i], dst, off, len, tail_tl);
                         }
                     } else {
                         std::memset(tmp, 0, static_cast<size_t>(M_) * len);
@@ -5061,7 +5322,7 @@ private:
                             uint8_t* dst = acc + static_cast<size_t>(i) * len;
                             kt_->tower_scale_xor_planar(dst, tmp + static_cast<size_t>(i) * len,
                                                         mini_inv_lam_d_tw_[i], len);
-                            store_slice(parity_shards[i], dst, off, len);
+                            store_slice(parity_shards[i], dst, off, len, tail_tl);
                         }
                     }
                 }
@@ -5069,7 +5330,7 @@ private:
         }
         // LowRate (Zero-Spillover & Spillover)
         const uint32_t P = block_;
-        return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
+        return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len, bool, const ShardTailLayout* tail_tl) {
             const size_t src_off = data_base_off + off;
             uint8_t* coeffs = slab;
             uint8_t* ev = slab + static_cast<size_t>(P) * len;
@@ -5077,7 +5338,7 @@ private:
             for (uint32_t i = 0u; i < K_; ++i) {
                 const uint8_t* src = data_shards[i];
                 if (src) {
-                    load_slice(coeffs + static_cast<size_t>(i) * len, src, src_off, len);
+                    load_slice(coeffs + static_cast<size_t>(i) * len, src, src_off, len, tail_tl);
                     in_lim = i + 1u;
                 } else {
                     std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
@@ -5134,9 +5395,9 @@ private:
                         uint8_t* src_row = coeffs + static_cast<size_t>(K_ + s) * len;
                         if (has_gl8_) {
                             std::memcpy(ev, src_row, len);
-                            store_slice(parity_shards[pidx], ev, off, len);
+                            store_slice(parity_shards[pidx], ev, off, len, tail_tl);
                         } else {
-                            store_slice(parity_shards[pidx], src_row, off, len);
+                            store_slice(parity_shards[pidx], src_row, off, len, tail_tl);
                         }
                     }
                 }
@@ -5152,9 +5413,10 @@ private:
                 }
                 if (blk_out > 0u) {
                     if (in_lim == 0u) {
+                        const size_t zbytes = (tail_tl != nullptr) ? static_cast<size_t>(tail_tl->tail_bytes) : len;
                         for (uint32_t i = 0; i < blk_out; ++i) {
                             if (!write_mask || write_mask[p_done + i]) {
-                                std::memset(parity_shards[p_done + i] + off, 0, len);
+                                std::memset(parity_shards[p_done + i] + off, 0, zbytes);
                             }
                         }
                     } else {
@@ -5162,7 +5424,7 @@ private:
                         fft_rec(ev, block_dim_, shift, len, blk_out);
                         for (uint32_t i = 0; i < blk_out; ++i) {
                             if (!write_mask || write_mask[p_done + i]) {
-                                store_slice(parity_shards[p_done + i], ev + static_cast<size_t>(i) * len, off, len);
+                                store_slice(parity_shards[p_done + i], ev + static_cast<size_t>(i) * len, off, len, tail_tl);
                             }
                         }
                     }
@@ -5288,11 +5550,11 @@ private:
         const uint64_t matmul_mul_cost = (pure_gf8_st0_lo256_ && bulk_k_ <= 256u) ? 4u : 2u;
         const bool use_matmul_4a =
             !has_spillover_ && use_planar_ && !has_gl8_ && kt_->gf16_matmul != nullptr &&
-            e_bulk > 0u && e_bulk <= 32u && e_total > 0u && e_total <= 32u &&
+            e_bulk > 0u && e_bulk <= 4u && e_total > 0u && e_total <= 4u &&
             matmul_mul_cost * static_cast<uint64_t>(e_bulk) * static_cast<uint64_t>(e_total) <=
                 static_cast<uint64_t>(num_dirty_blks) * static_cast<uint64_t>(T) *
-                static_cast<uint64_t>(std::max<uint32_t>(1u, block_dim_));
-        alignas(64) TowerTwiddle tw_mat_4a[32u * 32u];
+                static_cast<uint32_t>(std::max<uint32_t>(1u, block_dim_));
+        alignas(64) TowerTwiddle tw_mat_4a[4u * 4u];
         if (use_matmul_4a) {
             uint32_t basis_bits = 0u;
             while ((uint32_t{1} << basis_bits) < e_total) ++basis_bits;
@@ -5318,11 +5580,11 @@ private:
             }
         }
 
-        return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
+        return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len, bool, const ShardTailLayout* tail_tl) {
             uint8_t* h_later = slab;
             uint8_t* tmp = slab + static_cast<size_t>(T) * len;
             bool acc_init = false;
-            if (ds_eligible) {
+            if (ds_eligible && tail_tl == nullptr) {
                 acc_init = accumulate_bulk_deferred_shear(
                     h_later, tmp, shards, off, erased_parent + T, len, ds_st_begin, ds_grp_bits);
             } else {
@@ -5336,7 +5598,7 @@ private:
                     uint8_t* dst = acc_init ? tmp : h_later;
                     for (uint32_t i = 0; i < T; ++i) {
                         if (i < in_lim && !erased_parent[boff + i]) {
-                            load_slice(dst + static_cast<size_t>(i) * len, shards[boff + i - T], off, len);
+                            load_slice(dst + static_cast<size_t>(i) * len, shards[boff + i - T], off, len, tail_tl);
                         } else std::memset(dst + static_cast<size_t>(i) * len, 0, len);
                     }
                     ifft_rec(dst, block_dim_, boff, len, in_lim);
@@ -5348,7 +5610,7 @@ private:
                 }
             }
 
-            const bool use_cropped_q = (can_crop_q && acc_init);
+            const bool use_cropped_q = (can_crop_q && acc_init && tail_tl == nullptr);
             const uint32_t step3_rows = use_cropped_q ? crop_q : T;
             const uint32_t blk0_eval_lim = use_cropped_q ? crop_q : std::max(blk0_in_full, blk0_rec_lim);
             if (acc_init) {
@@ -5356,11 +5618,20 @@ private:
                 if (need_blk0_rec) {
                     for (uint32_t i = 0; i < blk0_rec_lim; ++i) {
                         if (!erased_parent[i]) continue;
+                        uint8_t* stash_dst = nullptr;
                         if (mode == DecodeMode::RecoverAllErased && i < M_) {
-                            std::memcpy(shards[K_ + i] + off, h_later + static_cast<size_t>(i) * len, len);
+                            stash_dst = shards[K_ + i] + off;
                         } else if (has_spillover_ && i >= M_ && i < M_ + spill_) {
-                            std::memcpy(shards[bulk_k_ + (i - M_)] + off,
-                                        h_later + static_cast<size_t>(i) * len, len);
+                            stash_dst = shards[bulk_k_ + (i - M_)] + off;
+                        }
+                        if (stash_dst != nullptr) {
+                            if (tail_tl != nullptr) {
+                                const ShardTailLayout stash_tl =
+                                    make_shard_tail_layout(tail_tl->tail_bytes, uint8_t{2u}, uint8_t{64u}, true);
+                                commit_tail_out(stash_dst, h_later + static_cast<size_t>(i) * len, stash_tl);
+                            } else {
+                                std::memcpy(stash_dst, h_later + static_cast<size_t>(i) * len, len);
+                            }
                         }
                     }
                 }
@@ -5374,28 +5645,28 @@ private:
                 if (i < z_in_lim && !erased_parent[i]) {
                     if (i < M_) {
                         if (acc_init) {
-                            if (use_planar_ && !has_gl8_) {
+                            if (tail_tl == nullptr && use_planar_ && !has_gl8_) {
                                 kt_->xor_buf(row, shards[K_ + i] + off, len);
                             } else {
-                                load_slice(tmp, shards[K_ + i], off, len);
+                                load_slice(tmp, shards[K_ + i], off, len, tail_tl);
                                 kt_->xor_buf(row, tmp, len);
                             }
                             kt_->tower_scale_planar(row, row, blk0_lam[i], len);
                         } else {
-                            load_scale_slice(row, shards[K_ + i], off, len, blk0_lam[i]);
+                            load_scale_slice(row, shards[K_ + i], off, len, blk0_lam[i], tail_tl);
                         }
                     } else if (has_spillover_ && i < M_ + spill_) {
                         const uint32_t d_idx = bulk_k_ + (i - M_);
                         if (acc_init) {
-                            if (use_planar_ && !has_gl8_) {
+                            if (tail_tl == nullptr && use_planar_ && !has_gl8_) {
                                 kt_->xor_buf(row, shards[d_idx] + off, len);
                             } else {
-                                load_slice(tmp, shards[d_idx], off, len);
+                                load_slice(tmp, shards[d_idx], off, len, tail_tl);
                                 kt_->xor_buf(row, tmp, len);
                             }
                             kt_->tower_scale_planar(row, row, blk0_lam[i], len);
                         } else {
-                            load_scale_slice(row, shards[d_idx], off, len, blk0_lam[i]);
+                            load_scale_slice(row, shards[d_idx], off, len, blk0_lam[i], tail_tl);
                         }
                     } else {
                         if (acc_init) kt_->tower_scale_planar(row, row, blk0_lam[i], len);
@@ -5412,7 +5683,7 @@ private:
             }
 
             // Step 4a: Bulk blocks (keep z_coeffs immutable in h_later for Step 4b!).
-            if (use_matmul_4a) {
+            if (use_matmul_4a && tail_tl == nullptr) {
                 alignas(64) const uint8_t* z_srcs[32];
                 for (uint32_t d = 0u; d < e_total; ++d) {
                     z_srcs[d] = h_later + static_cast<size_t>(d) * len;
@@ -5440,7 +5711,7 @@ private:
                         if (erased_mask[coord - T]) {
                             const uint16_t rev = tower_mul(bf, log_exp_->exp_tbl[kModulus16 - loc_logs[coord]], alpha_);
                             scale_store_slice(shards[coord - T], tmp + static_cast<size_t>(i) * len,
-                                              off, len, make_tower_twiddle(rev, alpha_));
+                                              off, len, make_tower_twiddle(rev, alpha_), tail_tl);
                         }
                     }
                 }
@@ -5462,8 +5733,18 @@ private:
                     const TowerTwiddle inv_tw =
                         make_tower_twiddle(log_exp_->exp_tbl[kModulus16 - loc_logs[i]], alpha_);
                     kt_->tower_scale_planar(tmp, h_later + static_cast<size_t>(i) * len, inv_tw, len);
-                    if (acc_init) kt_->xor_buf(tmp, dst_shard + off, len);
-                    store_slice(dst_shard, tmp, off, len);
+                    if (acc_init) {
+                        if (tail_tl != nullptr) {
+                            const ShardTailLayout stash_tl =
+                                make_shard_tail_layout(tail_tl->tail_bytes, uint8_t{2u}, uint8_t{64u}, true);
+                            alignas(64) uint8_t saved_pkt[64];
+                            stage_tail_in(saved_pkt, dst_shard + off, stash_tl);
+                            kt_->xor_buf(tmp, saved_pkt, len);
+                        } else {
+                            kt_->xor_buf(tmp, dst_shard + off, len);
+                        }
+                    }
+                    store_slice(dst_shard, tmp, off, len, tail_tl);
                 }
             }
         });
@@ -5500,25 +5781,25 @@ private:
                     if (erased_mask[K_ + bulk_r_ + s]) blk0_out = K_ + s + 1u;
                 }
             }
-            return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
+            return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len, bool, const ShardTailLayout* tail_tl) {
                 uint8_t* coeffs = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(P) * len;
                 const uint32_t p_clean = (clean_blk - 1u) * P;
                 for (uint32_t i = 0; i < P; ++i) {
-                    load_slice(coeffs + static_cast<size_t>(i) * len, shards[K_ + p_clean + i], off, len);
+                    load_slice(coeffs + static_cast<size_t>(i) * len, shards[K_ + p_clean + i], off, len, tail_tl);
                 }
                 ifft_rec(coeffs, block_dim_, clean_blk * P, len, P);
                 if (blk0_out > 0u) {
                     std::memcpy(tmp, coeffs, static_cast<size_t>(P) * len);
                     fft_rec(tmp, block_dim_, 0u, len, blk0_out);
                     for (uint32_t j = 0; j < K_ && j < blk0_out; ++j) {
-                        if (erased_mask[j]) store_slice(shards[j], tmp + static_cast<size_t>(j) * len, off, len);
+                        if (erased_mask[j]) store_slice(shards[j], tmp + static_cast<size_t>(j) * len, off, len, tail_tl);
                     }
                     if (mode == DecodeMode::RecoverAllErased && has_spillover_) {
                         for (uint32_t s = 0; s < spill_ && (K_ + s) < blk0_out; ++s) {
                             if (erased_mask[K_ + bulk_r_ + s]) {
                                 store_slice(shards[K_ + bulk_r_ + s],
-                                            tmp + static_cast<size_t>(K_ + s) * len, off, len);
+                                            tmp + static_cast<size_t>(K_ + s) * len, off, len, tail_tl);
                             }
                         }
                     }
@@ -5538,7 +5819,7 @@ private:
                         fft_rec(tmp, block_dim_, blk * P, len, out_lim);
                         for (uint32_t i = 0; i < out_lim; ++i) {
                             if (erased_mask[K_ + p_start + i]) {
-                                store_slice(shards[K_ + p_start + i], tmp + static_cast<size_t>(i) * len, off, len);
+                                store_slice(shards[K_ + p_start + i], tmp + static_cast<size_t>(i) * len, off, len, tail_tl);
                             }
                         }
                     }
@@ -5592,14 +5873,14 @@ private:
             }
         }
 
-        return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
+        return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len, bool, const ShardTailLayout* tail_tl) {
             uint8_t* g = slab;
             uint8_t* tmp = slab + static_cast<size_t>(P) * len;
             if (blk0_in > 0u) {
                 for (uint32_t i = 0; i < P; ++i) {
                     if (i < blk0_in && !erased_parent[i]) {
                         const uint8_t* src_sh = (i < K_) ? shards[i] : shards[K_ + bulk_r_ + (i - K_)];
-                        load_scale_slice(g + static_cast<size_t>(i) * len, src_sh, off, len, surv_lam[i]);
+                        load_scale_slice(g + static_cast<size_t>(i) * len, src_sh, off, len, surv_lam[i], tail_tl);
                     } else std::memset(g + static_cast<size_t>(i) * len, 0, len);
                 }
                 ifft_rec(g, block_dim_, 0u, len, blk0_in);
@@ -5618,7 +5899,7 @@ private:
                     const uint32_t coord = boff + i;
                     if (i < in_lim && !erased_parent[coord]) {
                         load_scale_slice(tmp + static_cast<size_t>(i) * len, shards[K_ + (coord - P)],
-                                         off, len, surv_lam[coord]);
+                                         off, len, surv_lam[coord], tail_tl);
                     } else std::memset(tmp + static_cast<size_t>(i) * len, 0, len);
                 }
                 ifft_rec(tmp, block_dim_, boff, len, in_lim);
@@ -5639,15 +5920,15 @@ private:
                         if (has_gl8_) {
                             std::memcpy(g + static_cast<size_t>(j) * len,
                                         tmp + static_cast<size_t>(j) * len, len);
-                            store_slice(shards[j], g + static_cast<size_t>(j) * len, off, len);
+                            store_slice(shards[j], g + static_cast<size_t>(j) * len, off, len, tail_tl);
                         } else {
-                            store_slice(shards[j], tmp + static_cast<size_t>(j) * len, off, len);
+                            store_slice(shards[j], tmp + static_cast<size_t>(j) * len, off, len, tail_tl);
                         }
                     } else {
-                        scale_store_slice(shards[j], g + static_cast<size_t>(j) * len, off, len, inv_tw);
+                        scale_store_slice(shards[j], g + static_cast<size_t>(j) * len, off, len, inv_tw, tail_tl);
                     }
                 } else if (need_bulk_par_rec) {
-                    load_slice(tmp + static_cast<size_t>(j) * len, shards[j], off, len);
+                    load_slice(tmp + static_cast<size_t>(j) * len, shards[j], off, len, tail_tl);
                 }
             }
             if (has_spillover_) {
@@ -5663,16 +5944,16 @@ private:
                             if (has_gl8_) {
                                 std::memcpy(g + static_cast<size_t>(coord) * len,
                                             tmp + static_cast<size_t>(coord) * len, len);
-                                store_slice(shards[K_ + pidx], g + static_cast<size_t>(coord) * len, off, len);
+                                store_slice(shards[K_ + pidx], g + static_cast<size_t>(coord) * len, off, len, tail_tl);
                             } else {
-                                store_slice(shards[K_ + pidx], tmp + static_cast<size_t>(coord) * len, off, len);
+                                store_slice(shards[K_ + pidx], tmp + static_cast<size_t>(coord) * len, off, len, tail_tl);
                             }
                         } else if (mode == DecodeMode::RecoverAllErased) {
                             scale_store_slice(shards[K_ + pidx], g + static_cast<size_t>(coord) * len,
-                                              off, len, inv_tw);
+                                              off, len, inv_tw, tail_tl);
                         }
                     } else if (need_bulk_par_rec) {
-                        load_slice(tmp + static_cast<size_t>(coord) * len, shards[K_ + pidx], off, len);
+                        load_slice(tmp + static_cast<size_t>(coord) * len, shards[K_ + pidx], off, len, tail_tl);
                     }
                 }
                 if (need_bulk_par_rec) {
@@ -5703,7 +5984,7 @@ private:
                     fft_rec(g, block_dim_, blk * P, len, out_lim);
                     for (uint32_t i = 0; i < out_lim; ++i) {
                         if (erased_mask[K_ + p_start + i]) {
-                            store_slice(shards[K_ + p_start + i], g + static_cast<size_t>(i) * len, off, len);
+                            store_slice(shards[K_ + p_start + i], g + static_cast<size_t>(i) * len, off, len, tail_tl);
                         }
                     }
                 }

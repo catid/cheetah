@@ -1,6 +1,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include "core/regime2b_tower_lch.hpp"
+#include "core/shard_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,12 +22,138 @@ namespace cheetah_core {
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
 namespace r2b_avx512_detail {
 using namespace cheetah_core::r2b_avx512_gfni;
-# define CHEETAH_R2B_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_avx512_gfni()
 #else
 namespace {
 using namespace cheetah_core::r2b_gfni;
-# define CHEETAH_R2B_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_gfni()
 #endif
+
+struct R2bDirectByteCmpSec {
+    CHEETAH_FORCE_INLINE uint8_t xor_cmp_or_reduce(const uint8_t* a,
+                                                  const uint8_t* b,
+                                                  size_t len) const noexcept {
+        return (len != 0u && std::memcmp(a, b, len) != 0) ? uint8_t{1u} : uint8_t{0u};
+    }
+};
+inline constexpr R2bDirectByteCmpSec kR2bDirectByteCmpSec{};
+#define CHEETAH_R2B_SEC_KERNELS() kR2bDirectByteCmpSec
+
+template <typename Fn>
+CHEETAH_NOINLINE void r2b_invoke_1t_range(const Fn& fn, size_t off, size_t len) {
+    fn(off, len);
+}
+
+template <typename TileFn>
+CHEETAH_NOINLINE void r2b_invoke_1t_tiles(const TileFn& tile_fn,
+                                          uint8_t* slab_base,
+                                          size_t bulk_bytes,
+                                          size_t tile,
+                                          size_t num_tiles) {
+    for (size_t t = 0u; t < num_tiles; ++t) {
+        const size_t off = t * tile;
+        const size_t len = std::min(tile, bulk_bytes - off);
+        tile_fn(slab_base, off, len, 0u, 1u, nullptr,
+                static_cast<const ShardTailLayout*>(nullptr));
+    }
+}
+
+template <typename TileFn>
+CHEETAH_NOINLINE void r2b_invoke_tail_tile(const TileFn& tile_fn,
+                                           uint8_t* slab_base,
+                                           size_t bulk_bytes,
+                                           size_t tail_bytes,
+                                           bool use_planar) {
+    if (tail_bytes > 0u) {
+        const ShardTailLayout tl = make_shard_tail_layout(tail_bytes, uint8_t{2u}, uint8_t{64u}, use_planar);
+        tile_fn(slab_base, bulk_bytes, size_t{64u}, 0u, 1u, nullptr, &tl);
+    }
+}
+
+template <typename Fn>
+CHEETAH_NOINLINE void r2b_pool_dispatch_chunks(PinnedThreadPool* pool, size_t num_chunks, const Fn& fn) {
+    pool->dispatch_shard_chunk_parallel(num_chunks, [&fn](const ThreadContext& ctx, size_t sb, size_t se) {
+        fn(ctx, sb, se);
+    });
+}
+
+template <typename Fn>
+CHEETAH_NOINLINE void r2b_pool_dispatch_butterfly(PinnedThreadPool* pool, const Fn& fn) {
+    pool->dispatch_butterfly_parallel([&fn](const ThreadContext& ctx) {
+        fn(ctx);
+    });
+}
+
+template <typename Fn>
+CHEETAH_NOINLINE void r2b_pool_dispatch_2d(PinnedThreadPool* pool, size_t num_tiles, const Fn& fn) {
+    pool->dispatch_2d_ccd_hybrid(num_tiles, [&fn](const ThreadContext& ctx, size_t tb, size_t te) {
+        fn(ctx, tb, te);
+    });
+}
+
+inline bool r2b16_is_aligned64(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & uintptr_t{63u}) == 0u;
+}
+
+inline bool r2b16_all_dsts_aligned64(uint8_t* const* dsts,
+                                     uint32_t count,
+                                     size_t off,
+                                     uint8_t wmask = 0xFFu) noexcept {
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (((wmask >> i) & 1u) == 0u) continue;
+        if (dsts[i] != nullptr && !r2b16_is_aligned64(dsts[i] + off)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline size_t r2b16_phys_bytes64(size_t shard_bytes) noexcept {
+    if (shard_bytes == 0u) return 0u;
+    return (shard_bytes <= (std::numeric_limits<size_t>::max() - size_t{63u}))
+               ? std::max<size_t>(size_t{64u}, (shard_bytes + size_t{63u}) & ~size_t{63u})
+               : (shard_bytes & ~size_t{63u});
+}
+
+CHEETAH_NOINLINE_NOVEC void r2b16_raid5_xor_batch_tail(uint8_t* dst,
+                                                       const uint8_t* const* srcs,
+                                                       uint32_t cnt,
+                                                       size_t tail_off,
+                                                       size_t tail,
+                                                       bool first_batch) noexcept {
+    if (cnt == 0u) {
+        if (first_batch) std::memset(dst + tail_off, 0, tail);
+        return;
+    }
+    alignas(64) uint8_t dst_pkt[64]{};
+    alignas(64) uint8_t src_pkts[8][64];
+    const uint8_t* sp[8];
+    for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
+    if (!first_batch) std::memcpy(dst_pkt, dst + tail_off, tail);
+    for (uint32_t jb = 0u; jb < cnt; jb += 8u) {
+        const uint32_t jcnt = std::min<uint32_t>(8u, cnt - jb);
+        for (uint32_t u = 0u; u < jcnt; ++u) {
+            std::memcpy(src_pkts[u], srcs[jb + u] + tail_off, tail);
+        }
+        raid5_xor_batch_avx2(dst_pkt, sp, jcnt, 0u, 64u, first_batch && (jb == 0u), false);
+    }
+    std::memcpy(dst + tail_off, dst_pkt, tail);
+}
+
+inline void r2b16_raid5_xor_batch(uint8_t* dst,
+                                  const uint8_t* const* srcs,
+                                  uint32_t cnt,
+                                  size_t off,
+                                  size_t len,
+                                  bool first_batch,
+                                  bool nt_store) noexcept {
+    const size_t bulk = len & ~size_t{63u};
+    if (bulk > 0u) [[likely]] {
+        const bool eff_nt = nt_store && r2b16_is_aligned64(dst + off);
+        raid5_xor_batch_avx2(dst, srcs, cnt, off, bulk, first_batch, eff_nt);
+    }
+    if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+        r2b16_raid5_xor_batch_tail(dst, srcs, cnt, off + bulk, tail, first_batch);
+    }
+}
 
 struct R2bPtrSlice {
     const uint8_t* const* u8 = nullptr;
@@ -844,12 +971,16 @@ struct Regime2BTowerLCH::Impl {
     //      cosets via 32-coset-wide VEX GFNI LCH-FFT (0 hot-path heap allocs, < 7 KiB stack frame!).
     CHEETAH_NOINLINE_NOVEC void eval_locator_logs_poly_bridge(
         const uint8_t* erased_parent,
-        const uint32_t* er_idx,
         uint32_t total_e,
         uint16_t* locator_logs,
         bool highrate_sparse_out,
         uint8_t* poly_scratch,
         size_t poly_scratch_bytes) const noexcept {
+        uint32_t er_idx[512];
+        uint32_t er_k = 0u;
+        for (uint32_t i = 0u; i < n_par && er_k < total_e; ++i) {
+            if (erased_parent[i] != 0u) er_idx[er_k++] = i;
+        }
         const uint32_t B = std::max<uint32_t>(16u, next_pow2_u32(total_e));
         const uint32_t tau = log2_pow2_u32(B);
         const uint32_t C = n_par >> tau;
@@ -944,7 +1075,7 @@ struct Regime2BTowerLCH::Impl {
         // Pack planar [B][32] lo/hi buffers tightly: use caller scratch when available, or 4 KiB
         // stack buffer when B <= 64 (caller strictly gates B > 64 on avail_scratch_bytes >= B * 64).
         alignas(64) uint8_t wc_buf64[64] = {};
-        alignas(64) uint8_t stack_buf[64u * 64u];
+        alignas(64) uint8_t stack_buf[16u * 64u];
         const size_t plane_bytes = static_cast<size_t>(B) * 32u;
         uint8_t* const buf_lo =
             (poly_scratch != nullptr && poly_scratch_bytes >= plane_bytes * 2u)
@@ -1024,9 +1155,45 @@ struct Regime2BTowerLCH::Impl {
 
     // Branch A helper (out-of-line so its stack frame never stacks with eval_locator_logs_poly_bridge!).
     // Full-Coset Closed-Form (s_5 / c_5) + Small Signed Residual (<= 32 residual points).
+    static inline uint32_t count_coset32_erased(const uint8_t* p) noexcept {
+        uint32_t c = 0u;
+        for (uint32_t u = 0u; u < 32u; ++u) c += (p[u] != 0u) ? 1u : 0u;
+        return c;
+    }
+
+    struct Coset32ScanSummary {
+        uint32_t total_e;
+        uint32_t full32_cnt;
+        uint32_t res_tot;
+        uint32_t dirty_bulk_c32;
+    };
+
+    CHEETAH_NOINLINE_NOVEC Coset32ScanSummary summarize_erased_cosets32(
+        const uint8_t* erased_parent,
+        uint32_t blk0_c32) const noexcept {
+        const uint32_t c32 = n_par >> 5u;
+        uint8_t c32_cnt[2048];
+        Coset32ScanSummary s{};
+        s.total_e = scan_erased_cosets32_avx2(erased_parent, n_par, c32_cnt);
+        if (s.total_e == 0u) return s;
+        for (uint32_t coset_idx = 0u; coset_idx < c32; ++coset_idx) {
+            const uint32_t cnt = c32_cnt[coset_idx];
+            if (cnt == 0u) continue;
+            if (coset_idx >= blk0_c32) ++s.dirty_bulk_c32;
+            if (cnt == 32u) {
+                ++s.full32_cnt;
+            } else if (cnt <= 16u) {
+                s.res_tot += cnt;
+            } else {
+                ++s.full32_cnt;
+                s.res_tot += (32u - cnt);
+            }
+        }
+        return s;
+    }
+
     CHEETAH_NOINLINE_NOVEC void eval_locator_logs_branch_a(
         const uint8_t* erased_parent,
-        const uint8_t* c32_cnt,
         uint32_t c32,
         uint32_t blk0_c32,
         uint32_t full32_cnt,
@@ -1038,17 +1205,18 @@ struct Regime2BTowerLCH::Impl {
             std::memset(coset_const, 0, static_cast<size_t>(c32) * sizeof(uint16_t));
             const uint16_t* phi = coset32_phi_log.data();
             for (uint32_t k = 0; k < c32; ++k) {
-                if (c32_cnt[k] <= 16u) continue;
+                if (count_coset32_erased(erased_parent + (k << 5u)) <= 16u) continue;
                 for (uint32_t j = 0; j < c32; ++j) {
                     coset_const[j] = static_cast<uint16_t>(add_mod_65535(coset_const[j], phi[j ^ k]));
                 }
             }
         } else {
-            uint8_t full_mask[2048];
             for (uint32_t k = 0; k < c32; ++k) {
-                full_mask[k] = (c32_cnt[k] > 16u) ? uint8_t{1} : uint8_t{0};
+                coset_const[k] = (count_coset32_erased(erased_parent + (k << 5u)) > 16u)
+                                     ? uint16_t{1}
+                                     : uint16_t{0};
             }
-            fwht_mod_65535_from_u8_avx2(full_mask, coset_const, c32);
+            fwht_mod_65535_avx2(coset_const, c32);
             mul_mod_65535_array_avx2(coset_const, coset32_phi_walsh.data(), c32);
             fwht_mod_65535_avx2(coset_const, c32);
         }
@@ -1059,9 +1227,9 @@ struct Regime2BTowerLCH::Impl {
         uint32_t n_neg = 0u;
         if (res_tot > 0u) {
             for (uint32_t coset_idx = 0; coset_idx < c32; ++coset_idx) {
-                const uint32_t cnt = c32_cnt[coset_idx];
-                if (cnt == 0u || cnt == 32u) continue;
                 const uint32_t base = coset_idx << 5u;
+                const uint32_t cnt = count_coset32_erased(erased_parent + base);
+                if (cnt == 0u || cnt == 32u) continue;
                 if (cnt <= 16u) {
                     for (uint32_t u = 0; u < 32u; ++u) {
                         if (erased_parent[base + u] != 0u) pos_e[n_pos++] = base + u;
@@ -1087,9 +1255,9 @@ struct Regime2BTowerLCH::Impl {
                     locator_logs, subspace_log.data(), 0u, blk0_c32 << 5u, pos_e, n_pos, neg_e, n_neg, false);
             }
             for (uint32_t coset_idx = blk0_c32; coset_idx < c32; ++coset_idx) {
-                const uint32_t cnt = c32_cnt[coset_idx];
-                if (cnt == 0u) continue;
                 const uint32_t base = coset_idx << 5u;
+                const uint32_t cnt = count_coset32_erased(erased_parent + base);
+                if (cnt == 0u) continue;
                 if (res_tot == 0u) {
                     splat_coset_consts_avx2(locator_logs + base, coset_const + coset_idx, 1u, 32u, false);
                 } else if (cnt <= 4u) {
@@ -1140,61 +1308,36 @@ struct Regime2BTowerLCH::Impl {
             return;
         }
 
-        // Single-pass AVX2 32-byte coset occupancy scan (<= 2048 cosets, ~0.35 us at 64K!).
         const uint32_t c32 = n_par >> 5u;
-        uint8_t c32_cnt[2048];
-        const uint32_t total_e = scan_erased_cosets32_avx2(erased_parent, n_par, c32_cnt);
+        const uint32_t blk0_c32 = std::max<uint32_t>(1u, block >> 5u);
+        const Coset32ScanSummary csum = summarize_erased_cosets32(erased_parent, blk0_c32);
+        const uint32_t total_e = csum.total_e;
         if (total_e == 0u) {
             const uint32_t zlen = highrate_sparse_out ? block : n_par;
             std::memset(locator_logs, 0, static_cast<size_t>(zlen) * sizeof(uint16_t));
             return;
         }
+        const uint32_t full32_cnt = csum.full32_cnt;
+        const uint32_t res_tot = csum.res_tot;
+        const uint32_t dirty_bulk_c32 = csum.dirty_bulk_c32;
 
-        // Inspect coset structure: full/near-full size-32 cosets vs sparse partial cosets.
-        uint32_t full32_cnt = 0u;
-        uint32_t res_pos_cnt = 0u;
-        uint32_t res_neg_cnt = 0u;
-        uint32_t dirty_bulk_c32 = 0u;
-        const uint32_t blk0_c32 = std::max<uint32_t>(1u, block >> 5u);
-        for (uint32_t coset_idx = 0; coset_idx < c32; ++coset_idx) {
-            const uint32_t cnt = c32_cnt[coset_idx];
-            if (cnt == 0u) continue;
-            if (coset_idx >= blk0_c32) ++dirty_bulk_c32;
-            if (cnt == 32u) {
-                ++full32_cnt;
-            } else if (cnt <= 16u) {
-                res_pos_cnt += cnt;
-            } else {
-                ++full32_cnt;
-                res_neg_cnt += (32u - cnt);
-            }
-        }
-        const uint32_t res_tot = res_pos_cnt + res_neg_cnt;
-
-        // Branch A: Full-Coset Closed-Form (s_5 / c_5) + Small Signed Residual!
-        // Handles aligned & unaligned bursts, rack failures, and punctured tails in 1..15 us!
         const uint32_t touched_c32 = highrate_sparse_out ? (blk0_c32 + dirty_bulk_c32) : c32;
         const uint64_t branch_a_work = static_cast<uint64_t>(touched_c32) * static_cast<uint64_t>(res_tot);
         const uint64_t fwht_budget = static_cast<uint64_t>(c32) * static_cast<uint64_t>(std::max<uint32_t>(8u, n_dim));
         if (full32_cnt > 0u && res_tot <= 32u && (res_tot == 0u || branch_a_work <= fwht_budget)) {
-            eval_locator_logs_branch_a(erased_parent, c32_cnt, c32, blk0_c32, full32_cnt,
+            eval_locator_logs_branch_a(erased_parent, c32, blk0_c32, full32_cnt,
                                        res_tot, locator_logs, highrate_sparse_out);
             return;
         }
 
-        // Branch B: Vectorized Direct XOR-Sum (tiny |E|).
         const uint32_t direct_lim = highrate_sparse_out
             ? ((block <= 1024u) ? 24u : 16u)
             : ((n_par <= 4096u) ? 16u : 12u);
         if (total_e <= direct_lim) {
             uint32_t er_idx[32];
             uint32_t k = 0u;
-            for (uint32_t coset_idx = 0; coset_idx < c32; ++coset_idx) {
-                if (c32_cnt[coset_idx] == 0u) continue;
-                const uint32_t base = coset_idx << 5u;
-                for (uint32_t u = 0; u < 32u; ++u) {
-                    if (erased_parent[base + u] != 0u) er_idx[k++] = base + u;
-                }
+            for (uint32_t i = 0u; i < n_par && k < total_e; ++i) {
+                if (erased_parent[i] != 0u) er_idx[k++] = i;
             }
             if (!highrate_sparse_out) {
                 add_subspace_log_xor_avx2(locator_logs, subspace_log.data(), n_par, er_idx, total_e, true);
@@ -1213,24 +1356,13 @@ struct Regime2BTowerLCH::Impl {
             return;
         }
 
-        // Branch C: Tang-Han-Chen (arXiv:2611.39008) O(2^m log 2^tau) Coset-Partitioned Polynomial Bridge!
-        // Strictly gates B > 64 on caller-provided scratch >= 2 * B * 32 bytes (falls back to Branch D otherwise).
         const uint32_t B_poly = std::max<uint32_t>(16u, next_pow2_u32(total_e));
         const uint32_t max_b_poly = std::min<uint32_t>(512u, n_par >> 6u);
         const size_t need_poly_scratch = static_cast<size_t>(B_poly) * 64u;
         const bool has_poly_scratch =
-            (B_poly <= 64u) || (poly_scratch != nullptr && poly_scratch_bytes >= need_poly_scratch);
+            (B_poly <= 16u) || (poly_scratch != nullptr && poly_scratch_bytes >= need_poly_scratch);
         if (total_e <= 512u && B_poly <= max_b_poly && B_poly < n_par && has_poly_scratch) {
-            uint32_t er_idx[512];
-            uint32_t k = 0u;
-            for (uint32_t coset_idx = 0; coset_idx < c32; ++coset_idx) {
-                if (c32_cnt[coset_idx] == 0u) continue;
-                const uint32_t base = coset_idx << 5u;
-                for (uint32_t u = 0; u < 32u; ++u) {
-                    if (erased_parent[base + u] != 0u) er_idx[k++] = base + u;
-                }
-            }
-            eval_locator_logs_poly_bridge(erased_parent, er_idx, total_e, locator_logs,
+            eval_locator_logs_poly_bridge(erased_parent, total_e, locator_logs,
                                           highrate_sparse_out, poly_scratch, poly_scratch_bytes);
             return;
         }
@@ -1397,11 +1529,31 @@ struct Regime2BTowerLCH::Impl {
         return true;
     }
 
+    CHEETAH_NOINLINE_NOVEC void load_shard_slice_tail(uint8_t* dst_planar,
+                                                      const uint8_t* src_tail,
+                                                      const ShardTailLayout& tl) const noexcept {
+        if (!use_planar) {
+            alignas(64) uint8_t tmp_pkt[64];
+            stage_tail_in(tmp_pkt, src_tail, tl);
+            copy_deinterleave_64B(dst_planar, tmp_pkt, size_t{64u});
+        } else {
+            stage_tail_in(dst_planar, src_tail, tl);
+        }
+        if (has_gl8_conj) {
+            apply_gl8_affine_inplace(dst_planar, gl8_fwd, size_t{64u});
+        }
+    }
+
     // Ingress a single shard slice [off .. off + len) into 64B ALTMAP planar workspace.
     inline void load_shard_slice(uint8_t* dst_planar,
                                  const uint8_t* src_shard,
                                  size_t off,
-                                 size_t len) const noexcept {
+                                 size_t len,
+                                 const ShardTailLayout* tail_tl = nullptr) const noexcept {
+        if (tail_tl != nullptr) [[unlikely]] {
+            load_shard_slice_tail(dst_planar, src_shard + off, *tail_tl);
+            return;
+        }
         if (use_planar) {
             copy_mem_avx2(dst_planar, src_shard + off, len);
         } else {
@@ -1417,16 +1569,17 @@ struct Regime2BTowerLCH::Impl {
                                            const uint8_t* src_shard,
                                            size_t off,
                                            size_t len,
-                                           const TowerTwiddle& tw) const noexcept {
+                                           const TowerTwiddle& tw,
+                                           const ShardTailLayout* tail_tl = nullptr) const noexcept {
         if (tw.kind == TwiddleKind::Zero) {
             std::memset(dst_planar, 0, len);
             return;
         }
-        if (use_planar && !has_gl8_conj) {
+        if (tail_tl == nullptr && use_planar && !has_gl8_conj) {
             tower_scale_mem_gfni(dst_planar, src_shard + off, tw, len);
             return;
         }
-        load_shard_slice(dst_planar, src_shard, off, len);
+        load_shard_slice(dst_planar, src_shard, off, len, tail_tl);
         if (tw.kind != TwiddleKind::One) {
             tower_scale_mem_gfni(dst_planar, dst_planar, tw, len);
         }
@@ -1476,20 +1629,41 @@ struct Regime2BTowerLCH::Impl {
         return is_mt ? uint8_t{1u} : uint8_t{2u};
     }
 
+    CHEETAH_NOINLINE_NOVEC void store_shard_slice_tail(uint8_t* dst_tail,
+                                                       uint8_t* src_planar,
+                                                       const ShardTailLayout& tl) const noexcept {
+        if (has_gl8_conj) {
+            apply_gl8_affine_inplace(src_planar, gl8_inv, size_t{64u});
+        }
+        if (!use_planar) {
+            alignas(64) uint8_t il_pkt[64];
+            copy_interleave_64B(il_pkt, src_planar, size_t{64u}, false);
+            commit_tail_out(dst_tail, il_pkt, tl);
+        } else {
+            commit_tail_out(dst_tail, src_planar, tl);
+        }
+    }
+
     // Egress a single 64B ALTMAP planar workspace slice out to user shard buffer [off .. off + len).
     inline void store_shard_slice(uint8_t* dst_shard,
                                   uint8_t* src_planar,
                                   size_t off,
                                   size_t len,
-                                  bool nt_store) const noexcept {
+                                  bool nt_store,
+                                  const ShardTailLayout* tail_tl = nullptr) const noexcept {
+        if (tail_tl != nullptr) [[unlikely]] {
+            store_shard_slice_tail(dst_shard + off, src_planar, *tail_tl);
+            return;
+        }
+        const bool eff_nt = nt_store && r2b16_is_aligned64(dst_shard + off);
         if (has_gl8_conj) {
             apply_gl8_affine_inplace(src_planar, gl8_inv, len);
         }
         if (use_planar) {
-            if (nt_store) store_mem_nt_avx2(dst_shard + off, src_planar, len);
+            if (eff_nt) store_mem_nt_avx2(dst_shard + off, src_planar, len);
             else copy_mem_avx2(dst_shard + off, src_planar, len);
         } else {
-            copy_interleave_64B(dst_shard + off, src_planar, len, nt_store);
+            copy_interleave_64B(dst_shard + off, src_planar, len, eff_nt);
         }
     }
 
@@ -1500,37 +1674,31 @@ struct Regime2BTowerLCH::Impl {
                                             size_t off,
                                             size_t len,
                                             const TowerTwiddle& tw,
-                                            bool nt_store) const noexcept {
+                                            bool nt_store,
+                                            const ShardTailLayout* tail_tl = nullptr) const noexcept {
         if (tw.kind == TwiddleKind::Zero) {
-            std::memset(dst_shard + off, 0, len);
+            std::memset(dst_shard + off, 0, tail_tl ? tail_tl->tail_bytes : len);
             return;
         }
-        if (use_planar && !has_gl8_conj) {
-            tower_scale_store_gfni(dst_shard + off, src_planar, tw, len, nt_store);
+        if (tail_tl == nullptr && use_planar && !has_gl8_conj) {
+            const bool eff_nt = nt_store && r2b16_is_aligned64(dst_shard + off);
+            tower_scale_store_gfni(dst_shard + off, src_planar, tw, len, eff_nt);
             return;
         }
         if (tw.kind != TwiddleKind::One) {
             tower_scale_mem_gfni(src_planar, src_planar, tw, len);
         }
-        store_shard_slice(dst_shard, src_planar, off, len, nt_store);
+        store_shard_slice(dst_shard, src_planar, off, len, nt_store, tail_tl);
     }
 
-    // Read-only variant of scale_and_store_shard_slice: NEVER mutates `src_planar`
-    // (safe when multiple outputs or threads share `src_planar`, e.g., q == 1).
-    inline void scale_and_store_shard_slice_ro(uint8_t* dst_shard,
-                                               const uint8_t* src_planar,
-                                               size_t off,
-                                               size_t len,
-                                               const TowerTwiddle& tw,
-                                               bool nt_store) const noexcept {
-        if (tw.kind == TwiddleKind::Zero) {
-            std::memset(dst_shard + off, 0, len);
-            return;
-        }
-        if (use_planar && !has_gl8_conj) {
-            tower_scale_store_gfni(dst_shard + off, src_planar, tw, len, nt_store);
-            return;
-        }
+    CHEETAH_NOINLINE_NOVEC void scale_and_store_shard_slice_ro_slow(
+        uint8_t* dst_shard,
+        const uint8_t* src_planar,
+        size_t off,
+        size_t len,
+        const TowerTwiddle& tw,
+        bool nt_store,
+        const ShardTailLayout* tail_tl) const noexcept {
         alignas(64) uint8_t buf[256];
         for (size_t c = 0u; c < len; c += sizeof(buf)) {
             const size_t ch = std::min(sizeof(buf), len - c);
@@ -1539,29 +1707,59 @@ struct Regime2BTowerLCH::Impl {
             } else {
                 tower_scale_mem_gfni(buf, src_planar + c, tw, ch);
             }
-            store_shard_slice(dst_shard, buf, off + c, ch, nt_store);
+            store_shard_slice(dst_shard, buf, off + c, ch, nt_store, tail_tl);
         }
     }
 
-    // Read-only scale-and-XOR into user shard buffer (works for planar, interleaved, and GL8).
+    inline void scale_and_store_shard_slice_ro(uint8_t* dst_shard,
+                                               const uint8_t* src_planar,
+                                               size_t off,
+                                               size_t len,
+                                               const TowerTwiddle& tw,
+                                               bool nt_store,
+                                               const ShardTailLayout* tail_tl = nullptr) const noexcept {
+        if (tw.kind == TwiddleKind::Zero) {
+            std::memset(dst_shard + off, 0, tail_tl ? tail_tl->tail_bytes : len);
+            return;
+        }
+        if (tail_tl == nullptr && use_planar && !has_gl8_conj) [[likely]] {
+            const bool eff_nt = nt_store && r2b16_is_aligned64(dst_shard + off);
+            tower_scale_store_gfni(dst_shard + off, src_planar, tw, len, eff_nt);
+            return;
+        }
+        scale_and_store_shard_slice_ro_slow(dst_shard, src_planar, off, len, tw, nt_store, tail_tl);
+    }
+
+    CHEETAH_NOINLINE_NOVEC void scale_xor_shard_slice_ro_slow(
+        uint8_t* dst_shard,
+        const uint8_t* src_planar,
+        size_t off,
+        size_t len,
+        const TowerTwiddle& tw,
+        bool nt_store,
+        const ShardTailLayout* tail_tl) const noexcept {
+        alignas(64) uint8_t buf[256];
+        for (size_t c = 0u; c < len; c += sizeof(buf)) {
+            const size_t ch = std::min(sizeof(buf), len - c);
+            load_shard_slice(buf, dst_shard, off + c, ch, tail_tl);
+            tower_scale_xor_mem_gfni(buf, src_planar + c, tw, ch);
+            store_shard_slice(dst_shard, buf, off + c, ch, nt_store, tail_tl);
+        }
+    }
+
     inline void scale_xor_shard_slice_ro(uint8_t* dst_shard,
                                          const uint8_t* src_planar,
                                          size_t off,
                                          size_t len,
                                          const TowerTwiddle& tw,
-                                         bool nt_store) const noexcept {
+                                         bool nt_store,
+                                         const ShardTailLayout* tail_tl = nullptr) const noexcept {
         if (tw.kind == TwiddleKind::Zero) return;
-        if (use_planar && !has_gl8_conj) {
+        if (tail_tl == nullptr && use_planar && !has_gl8_conj) [[likely]] {
             tower_scale_xor_mem_gfni(dst_shard + off, src_planar, tw, len);
             return;
         }
-        alignas(64) uint8_t buf[256];
-        for (size_t c = 0u; c < len; c += sizeof(buf)) {
-            const size_t ch = std::min(sizeof(buf), len - c);
-            load_shard_slice(buf, dst_shard, off + c, ch);
-            tower_scale_xor_mem_gfni(buf, src_planar + c, tw, ch);
-            store_shard_slice(dst_shard, buf, off + c, ch, nt_store);
-        }
+        scale_xor_shard_slice_ro_slow(dst_shard, src_planar, off, len, tw, nt_store, tail_tl);
     }
 
     // ========================================================================
@@ -3372,7 +3570,8 @@ struct Regime2BTowerLCH::Impl {
                         stage_tw[0][(shift + 4u) >> 1].k0,
                         stage_tw[0][(shift + 6u) >> 1].k0,
                     };
-                    sub_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, nt_store);
+                    const bool eff_nt8 = nt_store && r2b16_all_dsts_aligned64(d8, 8u, 0u, wmask);
+                    sub_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, eff_nt8);
                     return;
                 }
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
@@ -3389,7 +3588,8 @@ struct Regime2BTowerLCH::Impl {
                         stage_tw[0][(shift + 4u) >> 1],
                         stage_tw[0][(shift + 6u) >> 1],
                     };
-                    tower_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, nt_store);
+                    const bool eff_nt8 = nt_store && r2b16_all_dsts_aligned64(d8, 8u, 0u, wmask);
+                    tower_r8_fwd_to_ptrs_gfni(slab, stride, d8, wmask, tw7, stride, eff_nt8);
                     return;
                 }
 #endif
@@ -3400,8 +3600,9 @@ struct Regime2BTowerLCH::Impl {
                     const uint8_t m02 = stage_tw[1][shift >> 2].k0;
                     const uint8_t m01 = stage_tw[0][shift >> 1].k0;
                     const uint8_t m23 = stage_tw[0][(shift + 2u) >> 1].k0;
+                    const bool eff_nt4 = nt_store && r2b16_all_dsts_aligned64(d4, 4u, 0u, wmask);
                     sub_r4_cantor_fwd_to_ptrs_gfni(slab, stride, d4, wmask, m02, m01, m23, stride,
-                                                   nt_store);
+                                                   eff_nt4);
                     return;
                 }
             }
@@ -4371,7 +4572,7 @@ struct Regime2BTowerLCH::Impl {
 
     // Regenerate 1..4 scattered outside erased parities via single-stream barycentric pass
     // (HighRate, !has_spillover, planar, !has_gl8_conj, after all K data shards are intact!).
-    CodecStatus regen_highrate_outside_parities_bary(uint8_t* const* shards,
+    CHEETAH_NOINLINE CodecStatus regen_highrate_outside_parities_bary(uint8_t* const* shards,
                                                      const uint32_t* out_par_idx,
                                                      uint32_t ep_out,
                                                      size_t shard_bytes,
@@ -4429,6 +4630,9 @@ struct Regime2BTowerLCH::Impl {
                 num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
                     if (sb < se) run_range(sb * 64u, (se - sb) * 64u);
                 });
+            if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+                run_range(num_stripes * 64u, tail);
+            }
         }
         return CodecStatus::Ok;
     }
@@ -4541,12 +4745,13 @@ struct Regime2BTowerLCH::Impl {
     size_t required_workspace_bytes(size_t shard_bytes) const noexcept {
         if (M == 0 || shard_bytes == 0) return 0;
         if (profile == LCHProfile::HighRate && M == 1u) return 0;
+        const size_t s_phys = r2b16_phys_bytes64(shard_bytes);
         const uint32_t hw_ccds = hw_num_ccds;
         const size_t meta = metadata_scratch_bytes();
-        const size_t tile = effective_tile_bytes_for(shard_bytes, strategy, num_threads_hint, hw_ccds);
+        const size_t tile = effective_tile_bytes_for(s_phys, strategy, num_threads_hint, hw_ccds);
         size_t sb = 0u;
         if (!checked_mul_sz(slab_rows(), tile, sb)) return kWorkspaceOverflow;
-        const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
+        const size_t num_tiles = ceil_div_sz(s_phys, tile);
         size_t slabs = 1;
         if (strategy == ParallelStrategy::ShardChunkParallel) {
             slabs = std::min<size_t>(num_tiles, num_threads_hint);
@@ -4584,11 +4789,11 @@ struct Regime2BTowerLCH::Impl {
     }
 
     template <typename TileFn>
-    CodecStatus dispatch_tiles(size_t shard_bytes,
-                               CodecWorkspace& workspace,
-                               PinnedThreadPool* pool,
-                               TileFn&& tile_fn,
-                               bool eff_nt = false) const {
+    CHEETAH_NOINLINE CodecStatus dispatch_tiles(size_t shard_bytes,
+                                                CodecWorkspace& workspace,
+                                                PinnedThreadPool* pool,
+                                                TileFn&& tile_fn,
+                                                bool eff_nt = false) const {
         const size_t meta = metadata_scratch_bytes();
         const size_t min_sb = slab_bytes_for_tile(64u);
         if (workspace.capacity_bytes() < meta + min_sb) {
@@ -4605,24 +4810,29 @@ struct Regime2BTowerLCH::Impl {
                 : workspace.capacity_bytes();
         uint8_t* slab_base = workspace.data() + meta;
         const size_t avail = effective_cap - meta;
-        const size_t max_slabs_64 = avail / min_sb;  // >= 1
-        const size_t num_tiles_64 = ceil_div_sz(shard_bytes, 64u);
+        const size_t bulk_bytes = shard_bytes & ~size_t{63u};
+        const size_t tail_bytes = shard_bytes & size_t{63u};
 
         auto finish_nt = [&]() {
             if (eff_nt) sfence_x86();
         };
 
+        if (bulk_bytes == 0u) {
+            r2b_invoke_tail_tile(tile_fn, slab_base, bulk_bytes, tail_bytes, use_planar);
+            return CodecStatus::Ok;
+        }
+
+        const size_t max_slabs_64 = avail / min_sb;  // >= 1
+        const size_t num_tiles_64 = ceil_div_sz(bulk_bytes, 64u);
+
         if (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread) {
             const size_t desired =
-                effective_tile_bytes_for(shard_bytes, ParallelStrategy::SingleThread, 1u, 1u);
-            const size_t tile = fit_tile_to_budget(shard_bytes, desired, 1u, avail);
-            const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
-            for (size_t t = 0; t < num_tiles; ++t) {
-                const size_t off = t * tile;
-                const size_t len = std::min(tile, shard_bytes - off);
-                tile_fn(slab_base, off, len, 0u, 1u, nullptr);
-            }
+                effective_tile_bytes_for(bulk_bytes, ParallelStrategy::SingleThread, 1u, 1u);
+            const size_t tile = fit_tile_to_budget(bulk_bytes, desired, 1u, avail);
+            const size_t num_tiles = ceil_div_sz(bulk_bytes, tile);
+            r2b_invoke_1t_tiles(tile_fn, slab_base, bulk_bytes, tile, num_tiles);
             finish_nt();
+            r2b_invoke_tail_tile(tile_fn, slab_base, bulk_bytes, tail_bytes, use_planar);
             return CodecStatus::Ok;
         }
 
@@ -4651,49 +4861,53 @@ struct Regime2BTowerLCH::Impl {
         }
 
         if (eff_strat == ParallelStrategy::ShardChunkParallel) {
-            const size_t desired = effective_tile_bytes_for(shard_bytes, eff_strat, nt, pool_ccds);
-            const size_t tile = fit_tile_to_budget(shard_bytes, desired, nt, avail);
+            const size_t desired = effective_tile_bytes_for(bulk_bytes, eff_strat, nt, pool_ccds);
+            const size_t tile = fit_tile_to_budget(bulk_bytes, desired, nt, avail);
             const size_t sb = slab_bytes_for_tile(tile);
-            const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
-            pool->dispatch_shard_chunk_parallel(
-                num_tiles, [&](const ThreadContext& ctx, size_t tb, size_t te) {
+            const size_t num_tiles = ceil_div_sz(bulk_bytes, tile);
+            r2b_pool_dispatch_chunks(
+                pool, num_tiles, [&](const ThreadContext& ctx, size_t tb, size_t te) {
                     if (tb >= te) return;
                     uint8_t* slab = slab_base + static_cast<size_t>(ctx.global_tid) * sb;
                     for (size_t t = tb; t < te; ++t) {
                         const size_t off = t * tile;
-                        const size_t len = std::min(tile, shard_bytes - off);
-                        tile_fn(slab, off, len, 0u, 1u, nullptr);
+                        const size_t len = std::min(tile, bulk_bytes - off);
+                        tile_fn(slab, off, len, 0u, 1u, nullptr,
+                                static_cast<const ShardTailLayout*>(nullptr));
                     }
                     finish_nt();
                 });
+            r2b_invoke_tail_tile(tile_fn, slab_base, bulk_bytes, tail_bytes, use_planar);
             return CodecStatus::Ok;
         }
 
         if (eff_strat == ParallelStrategy::ButterflyParallel) {
             const size_t desired =
-                effective_tile_bytes_for(shard_bytes, eff_strat, nt, pool_ccds);
-            const size_t tile = fit_tile_to_budget(shard_bytes, desired, 1u, avail);
-            const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
-            pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
+                effective_tile_bytes_for(bulk_bytes, eff_strat, nt, pool_ccds);
+            const size_t tile = fit_tile_to_budget(bulk_bytes, desired, 1u, avail);
+            const size_t num_tiles = ceil_div_sz(bulk_bytes, tile);
+            r2b_pool_dispatch_butterfly(pool, [&](const ThreadContext& ctx) {
                 const uint32_t lt = ctx.global_tid;
                 const uint32_t ts = ctx.num_threads;
                 for (size_t t = 0; t < num_tiles; ++t) {
                     const size_t off = t * tile;
-                    const size_t len = std::min(tile, shard_bytes - off);
-                    tile_fn(slab_base, off, len, lt, ts, ctx.global_barrier);
+                    const size_t len = std::min(tile, bulk_bytes - off);
+                    tile_fn(slab_base, off, len, lt, ts, ctx.global_barrier,
+                            static_cast<const ShardTailLayout*>(nullptr));
                 }
                 finish_nt();
             });
+            r2b_invoke_tail_tile(tile_fn, slab_base, bulk_bytes, tail_bytes, use_planar);
             return CodecStatus::Ok;
         }
 
         // Hybrid2DCCD: each active CCD owns an independent slab and cooperates via intra-CCD barrier!
-        const size_t desired = effective_tile_bytes_for(shard_bytes, eff_strat, nt, pool_ccds);
-        const size_t tile = fit_tile_to_budget(shard_bytes, desired, pool_ccds, avail);
+        const size_t desired = effective_tile_bytes_for(bulk_bytes, eff_strat, nt, pool_ccds);
+        const size_t tile = fit_tile_to_budget(bulk_bytes, desired, pool_ccds, avail);
         const size_t sb = slab_bytes_for_tile(tile);
-        const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
-        pool->dispatch_2d_ccd_hybrid(
-            num_tiles, [&](const ThreadContext& ctx, size_t tb, size_t te) {
+        const size_t num_tiles = ceil_div_sz(bulk_bytes, tile);
+        r2b_pool_dispatch_2d(
+            pool, num_tiles, [&](const ThreadContext& ctx, size_t tb, size_t te) {
                 if (tb >= te) return;
                 const size_t slot =
                     (num_tiles < pool_ccds) ? tb : static_cast<size_t>(ctx.ccd_index);
@@ -4702,11 +4916,13 @@ struct Regime2BTowerLCH::Impl {
                 const uint32_t ts = ctx.ccd_team_size;
                 for (size_t t = tb; t < te; ++t) {
                     const size_t off = t * tile;
-                    const size_t len = std::min(tile, shard_bytes - off);
-                    tile_fn(slab, off, len, lt, ts, ctx.ccd_barrier);
+                    const size_t len = std::min(tile, bulk_bytes - off);
+                    tile_fn(slab, off, len, lt, ts, ctx.ccd_barrier,
+                            static_cast<const ShardTailLayout*>(nullptr));
                 }
                 finish_nt();
             });
+        r2b_invoke_tail_tile(tile_fn, slab_base, bulk_bytes, tail_bytes, use_planar);
         return CodecStatus::Ok;
     }
 
@@ -4722,7 +4938,8 @@ struct Regime2BTowerLCH::Impl {
                                       bool allow_nt = true) const {
         const size_t num_stripes = shard_bytes / 64u;
         const size_t cb = chunk_bytes;
-        const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool);
+        const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool) &&
+                            r2b16_is_aligned64(dst_parity);
         const bool fast_dense_u8 = (data_shards.u8 != nullptr && data_base_off == 0u);
         auto run_range = [&](size_t off, size_t len) {
             if (fast_dense_u8) {
@@ -4731,8 +4948,8 @@ struct Regime2BTowerLCH::Impl {
                     for (uint32_t jb = 0; jb < K; jb += 32u) {
                         const uint32_t jcnt = std::min<uint32_t>(32u, K - jb);
                         const bool last = (jb + jcnt == K);
-                        raid5_xor_batch_avx2(dst_parity, data_shards.u8 + data_shards.offset + jb,
-                                             jcnt, off + sub, slen, jb == 0, last && eff_nt);
+                        r2b16_raid5_xor_batch(dst_parity, data_shards.u8 + data_shards.offset + jb,
+                                              jcnt, off + sub, slen, jb == 0, last && eff_nt);
                     }
                 }
                 if (eff_nt) sfence_x86();
@@ -4750,13 +4967,13 @@ struct Regime2BTowerLCH::Impl {
                     if (!p) continue;
                     bsrcs[bcnt++] = p + src_off;
                     if (bcnt == 32u) {
-                        raid5_xor_batch_avx2(dst_ptr, bsrcs, bcnt, 0u, slen, !dst_init, false);
+                        r2b16_raid5_xor_batch(dst_ptr, bsrcs, bcnt, 0u, slen, !dst_init, false);
                         dst_init = true;
                         bcnt = 0u;
                     }
                 }
                 if (bcnt > 0u) {
-                    raid5_xor_batch_avx2(dst_ptr, bsrcs, bcnt, 0u, slen, !dst_init, eff_nt);
+                    r2b16_raid5_xor_batch(dst_ptr, bsrcs, bcnt, 0u, slen, !dst_init, eff_nt);
                     dst_init = true;
                 } else if (!dst_init) {
                     std::memset(dst_ptr, 0, slen);
@@ -4766,65 +4983,46 @@ struct Regime2BTowerLCH::Impl {
         };
         if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
             strategy == ParallelStrategy::SingleThread) {
-            run_range(0, shard_bytes);
+            r2b_invoke_1t_range(run_range, 0u, shard_bytes);
         } else {
-            pool->dispatch_shard_chunk_parallel(
-                num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+            r2b_pool_dispatch_chunks(
+                pool, num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
                     if (sb < se) run_range(sb * 64u, (se - sb) * 64u);
                 });
+            if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+                r2b_invoke_1t_range(run_range, num_stripes * 64u, tail);
+            }
         }
         return CodecStatus::Ok;
     }
 
-    // Shared helper to encode parity (optionally writing ONLY erased parity indices if mask != nullptr,
-    // and supporting NULL data shards + `data_base_off` for Shard-EC `encode_slice_zero_null`).
-    CodecStatus encode_internal(R2bPtrSlice data_shards,
-                                size_t data_base_off,
-                                uint8_t* const* parity_shards,
-                                const uint8_t* parity_write_mask,
-                                size_t shard_bytes,
-                                CodecWorkspace& workspace,
-                                PinnedThreadPool* pool,
-                                bool allow_nt = true) const {
-        if (M == 0 || shard_bytes == 0) return CodecStatus::Ok;
-
-        if (profile == LCHProfile::HighRate && M == 1u) {
-            if (parity_write_mask && parity_write_mask[0] == 0) return CodecStatus::Ok;
-            return encode_raid5_fastpath(data_shards, data_base_off, parity_shards[0], shard_bytes,
-                                         pool, allow_nt);
+    CHEETAH_NOINLINE int try_encode_nw7a_1t_r2b(R2bPtrSlice data_shards,
+                                                size_t data_base_off,
+                                                uint8_t* const* parity_shards,
+                                                const uint8_t* parity_write_mask,
+                                                size_t shard_bytes,
+                                                CodecWorkspace& workspace,
+                                                PinnedThreadPool* pool,
+                                                bool eff_nt) const {
+        const uint32_t T = block;
+        const bool zero_copy_planar = (use_planar && !has_gl8_conj);
+        const uint32_t mapped_k = has_spillover ? bulk_k : K;
+        const bool enc_defer_gf16_256 = (pure_gf8_lo256 && block_dim >= 2u && block_dim <= 6u);
+        const bool enc_defer_gf16_1024 = (pure_gf8_st2_lo1024 && block_dim == 7u);
+        if (!(!has_spillover && zero_copy_planar && (enc_defer_gf16_256 || enc_defer_gf16_1024) &&
+              M == T && parity_write_mask == nullptr &&
+              shard_bytes >= 64u && (shard_bytes & size_t{63u}) == 0u &&
+              (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread))) {
+            return -1;
         }
-
-        if (profile == LCHProfile::HighRate) {
-            const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool);
-            // Compute highest parity index we actually need to write (output pruning!).
-            uint32_t max_out = M;
-            if (parity_write_mask) {
-                max_out = 0;
-                for (uint32_t r = 0; r < M; ++r) {
-                    if (parity_write_mask[r] != 0) max_out = r + 1u;
-                }
-                if (max_out == 0) return CodecStatus::Ok;
-            }
-            const uint32_t T = block;
-            const bool zero_copy_planar = (use_planar && !has_gl8_conj);
-            const uint32_t mapped_k = has_spillover ? bulk_k : K;
-
-            // NW-7a (R2-3A / C-3c): 1-STLB-pass 256/1024-shard pure-GF(2^8) deferred-shear HighRate GF16 encoder!
-            // Bounded strictly to T <= 128 (block_dim in [2..6]: st_begin=0/256-shard; block_dim==7: st_begin=2/1024-shard).
-            const bool enc_defer_gf16_256 = (pure_gf8_lo256 && block_dim >= 2u && block_dim <= 6u);
-            const bool enc_defer_gf16_1024 = (pure_gf8_st2_lo1024 && block_dim == 7u);
-            if (!has_spillover && zero_copy_planar && (enc_defer_gf16_256 || enc_defer_gf16_1024) &&
-                M == T && parity_write_mask == nullptr &&
-                shard_bytes >= 64u && (shard_bytes & size_t{63u}) == 0u &&
-                (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread)) {
                 const size_t meta = metadata_scratch_bytes();
                 const size_t min_sb = slab_bytes_for_tile(64u);
                 if (workspace.capacity_bytes() < meta + min_sb) {
-                    return CodecStatus::WorkspaceTooSmall;
+                    return static_cast<int>(CodecStatus::WorkspaceTooSmall);
                 }
                 if (workspace.data() == nullptr ||
                     (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
-                    return CodecStatus::UnalignedBuffer;
+                    return static_cast<int>(CodecStatus::UnalignedBuffer);
                 }
                 // Verify pairwise non-overlapping parity buffers (public API contract in include/cheetah.h
                 // forbids writable-writable & writable-readable overlap; full range check defends C++ callers).
@@ -4920,15 +5118,54 @@ struct Regime2BTowerLCH::Impl {
                                              slen, M, eff_nt, 0u, 1u, nullptr);
                         }
                     }
-                    if (eff_nt) sfence_x86();
-                    return CodecStatus::Ok;
+            if (eff_nt) sfence_x86();
+            return static_cast<int>(CodecStatus::Ok);
+        }
+        return -1;
+    }
+
+    // Shared helper to encode parity (optionally writing ONLY erased parity indices if mask != nullptr,
+    // and supporting NULL data shards + `data_base_off` for Shard-EC `encode_slice_zero_null`).
+    CHEETAH_NOINLINE CodecStatus encode_internal(R2bPtrSlice data_shards,
+                                                 size_t data_base_off,
+                                                 uint8_t* const* parity_shards,
+                                                 const uint8_t* parity_write_mask,
+                                                 size_t shard_bytes,
+                                                 CodecWorkspace& workspace,
+                                                 PinnedThreadPool* pool,
+                                                 bool allow_nt = true) const {
+        if (M == 0 || shard_bytes == 0) return CodecStatus::Ok;
+
+        if (profile == LCHProfile::HighRate && M == 1u) {
+            if (parity_write_mask && parity_write_mask[0] == 0) return CodecStatus::Ok;
+            return encode_raid5_fastpath(data_shards, data_base_off, parity_shards[0], shard_bytes,
+                                         pool, allow_nt);
+        }
+
+        if (profile == LCHProfile::HighRate) {
+            const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool);
+            uint32_t max_out = M;
+            if (parity_write_mask) {
+                max_out = 0;
+                for (uint32_t r = 0; r < M; ++r) {
+                    if (parity_write_mask[r] != 0) max_out = r + 1u;
                 }
+                if (max_out == 0) return CodecStatus::Ok;
+            }
+            const uint32_t T = block;
+            const uint32_t mapped_k = has_spillover ? bulk_k : K;
+            if (const int nw7a_rc = try_encode_nw7a_1t_r2b(
+                    data_shards, data_base_off, parity_shards, parity_write_mask,
+                    shard_bytes, workspace, pool, eff_nt);
+                nw7a_rc >= 0) {
+                return static_cast<CodecStatus>(nw7a_rc);
             }
             const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
             return dispatch_tiles(
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                    SpinBarrier* bar) {
+                    SpinBarrier* bar, const ShardTailLayout* tail_tl) {
+                    const bool zero_copy_planar = (tail_tl == nullptr) && use_planar && !has_gl8_conj;
                     const size_t d_off = data_base_off + off;
                     uint8_t* acc = slab;
                     uint8_t* tmp = single_bulk_no_tmp() ? nullptr : (slab + static_cast<size_t>(T) * len);
@@ -4953,7 +5190,7 @@ struct Regime2BTowerLCH::Impl {
                                 const uint8_t* p = data_shards.get(pos + i);
                                 if (p != nullptr) {
                                     load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
-                                                     p, d_off, len);
+                                                     p, d_off, len, tail_tl);
                                 } else {
                                     std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
                                 }
@@ -4989,7 +5226,7 @@ struct Regime2BTowerLCH::Impl {
                                 if (!parity_write_mask || parity_write_mask[r] != 0) {
                                     store_shard_slice(parity_shards[r],
                                                       acc + static_cast<size_t>(r) * len, off, len,
-                                                      eff_nt);
+                                                      eff_nt, tail_tl);
                                 }
                             }
                             if (ts > 1u) barrier_sync_r2b(bar);
@@ -5007,7 +5244,7 @@ struct Regime2BTowerLCH::Impl {
                             xor_mem_avx2(dst_d, p + d_off, len);
                         } else {
                             uint8_t* scratch_row = tmp + static_cast<size_t>(M + j) * len;
-                            load_shard_slice(scratch_row, p, d_off, len);
+                            load_shard_slice(scratch_row, p, d_off, len, tail_tl);
                             xor_mem_avx2(dst_d, scratch_row, len);
                         }
                     }
@@ -5022,7 +5259,7 @@ struct Regime2BTowerLCH::Impl {
                                 tower_scale_xor_mem_gfni(
                                     row, acc + static_cast<size_t>(M + j) * len, crow[j], len);
                             }
-                            store_shard_slice(parity_shards[i], row, off, len, eff_nt);
+                            store_shard_slice(parity_shards[i], row, off, len, eff_nt, tail_tl);
                         }
                         if (ts > 1u) barrier_sync_r2b(bar);
                     } else {
@@ -5045,7 +5282,7 @@ struct Regime2BTowerLCH::Impl {
                             uint8_t* row = acc + static_cast<size_t>(i) * len;
                             tower_scale_xor_mem_gfni(row, tmp + static_cast<size_t>(i) * len,
                                                      spill_mini_inv_lam_d_tw[i], len);
-                            store_shard_slice(parity_shards[i], row, off, len, eff_nt);
+                            store_shard_slice(parity_shards[i], row, off, len, eff_nt, tail_tl);
                         }
                         if (ts > 1u) barrier_sync_r2b(bar);
                     }
@@ -5056,7 +5293,6 @@ struct Regime2BTowerLCH::Impl {
         if (profile == LCHProfile::LowRate) {
             const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool);
             const uint32_t P = block;
-            const bool zero_copy_planar = (use_planar && !has_gl8_conj);
             const uint32_t mapped_r = has_spillover ? bulk_r : M;
             uint32_t last_active_p_done = UINT32_MAX;
             for (uint32_t pd = 0; pd < mapped_r; pd += P) {
@@ -5085,7 +5321,8 @@ struct Regime2BTowerLCH::Impl {
             return dispatch_tiles(
                 shard_bytes, workspace, pool,
                 [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                    SpinBarrier* bar) {
+                    SpinBarrier* bar, const ShardTailLayout* tail_tl) {
+                    const bool zero_copy_planar = (tail_tl == nullptr) && use_planar && !has_gl8_conj;
                     const size_t d_off = data_base_off + off;
                     uint8_t* coeffs = slab;
                     uint8_t* ev = slab + static_cast<size_t>(P) * len;
@@ -5098,7 +5335,7 @@ struct Regime2BTowerLCH::Impl {
                                 const uint8_t* p = data_shards.get(i);
                                 if (p != nullptr) {
                                     load_shard_slice(coeffs + static_cast<size_t>(i) * len,
-                                                     p, d_off, len);
+                                                     p, d_off, len, tail_tl);
                                 } else {
                                     std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
                                 }
@@ -5112,7 +5349,7 @@ struct Regime2BTowerLCH::Impl {
                             const uint8_t* p = data_shards.get(i);
                             if (p != nullptr) {
                                 load_shard_slice(coeffs + static_cast<size_t>(i) * len,
-                                                 p, d_off, len);
+                                                 p, d_off, len, tail_tl);
                             } else {
                                 std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
                             }
@@ -5131,12 +5368,15 @@ struct Regime2BTowerLCH::Impl {
                                 if (j < spill && (!parity_write_mask || parity_write_mask[bulk_r + j] != 0)) {
                                     // Preserve coeffs[K+j] intact for IFFT_0 below!
                                     if (zero_copy_planar) {
-                                        if (eff_nt) store_mem_nt_avx2(parity_shards[bulk_r + j] + off, dst_row, len);
-                                        else copy_mem_avx2(parity_shards[bulk_r + j] + off, dst_row, len);
+                                        if (eff_nt && r2b16_is_aligned64(parity_shards[bulk_r + j] + off)) {
+                                            store_mem_nt_avx2(parity_shards[bulk_r + j] + off, dst_row, len);
+                                        } else {
+                                            copy_mem_avx2(parity_shards[bulk_r + j] + off, dst_row, len);
+                                        }
                                     } else {
                                         uint8_t* tmp_row = ev + static_cast<size_t>(K + j) * len;
                                         copy_mem_avx2(tmp_row, dst_row, len);
-                                        store_shard_slice(parity_shards[bulk_r + j], tmp_row, off, len, eff_nt);
+                                        store_shard_slice(parity_shards[bulk_r + j], tmp_row, off, len, eff_nt, tail_tl);
                                     }
                                 }
                             }
@@ -5158,12 +5398,15 @@ struct Regime2BTowerLCH::Impl {
                                                      spill_mini_inv_lam_d_tw[j], len);
                                 if (j < spill && (!parity_write_mask || parity_write_mask[bulk_r + j] != 0)) {
                                     if (zero_copy_planar) {
-                                        if (eff_nt) store_mem_nt_avx2(parity_shards[bulk_r + j] + off, dst_row, len);
-                                        else copy_mem_avx2(parity_shards[bulk_r + j] + off, dst_row, len);
+                                        if (eff_nt && r2b16_is_aligned64(parity_shards[bulk_r + j] + off)) {
+                                            store_mem_nt_avx2(parity_shards[bulk_r + j] + off, dst_row, len);
+                                        } else {
+                                            copy_mem_avx2(parity_shards[bulk_r + j] + off, dst_row, len);
+                                        }
                                     } else {
                                         uint8_t* tmp_row = ev + static_cast<size_t>(K + j) * len;
                                         copy_mem_avx2(tmp_row, dst_row, len);
-                                        store_shard_slice(parity_shards[bulk_r + j], tmp_row, off, len, eff_nt);
+                                        store_shard_slice(parity_shards[bulk_r + j], tmp_row, off, len, eff_nt, tail_tl);
                                     }
                                 }
                             }
@@ -5198,7 +5441,7 @@ struct Regime2BTowerLCH::Impl {
                                         if (!wmask || wmask[i] != 0) {
                                             store_shard_slice(parity_shards[p_done + i],
                                                               coeffs + static_cast<size_t>(i) * len,
-                                                              off, len, eff_nt);
+                                                              off, len, eff_nt, tail_tl);
                                         }
                                     }
                                     if (ts > 1u) barrier_sync_r2b(bar);
@@ -5209,7 +5452,7 @@ struct Regime2BTowerLCH::Impl {
                                     if (!wmask || wmask[i] != 0) {
                                         store_shard_slice(parity_shards[p_done + i],
                                                           ev + static_cast<size_t>(i) * len, off,
-                                                          len, eff_nt);
+                                                          len, eff_nt, tail_tl);
                                     }
                                 }
                                 if (ts > 1u) barrier_sync_r2b(bar);
@@ -5227,14 +5470,14 @@ struct Regime2BTowerLCH::Impl {
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                SpinBarrier* bar) {
+                SpinBarrier* bar, const ShardTailLayout* tail_tl) {
                 const size_t d_off = data_base_off + off;
                 // Only populate [0..K): ifft_slab(..., K) overwrites [K..n_par) via zero_hi!
                 for (uint32_t i = lt; i < K; i += ts) {
                     const uint8_t* p = data_shards.get(i);
                     if (p != nullptr) {
                         load_and_scale_shard_slice(slab + static_cast<size_t>(i) * len,
-                                                   p, d_off, len, mid_enc_lam_tw[i]);
+                                                   p, d_off, len, mid_enc_lam_tw[i], tail_tl);
                     } else {
                         std::memset(slab + static_cast<size_t>(i) * len, 0, len);
                     }
@@ -5248,7 +5491,7 @@ struct Regime2BTowerLCH::Impl {
                     if (!parity_write_mask || parity_write_mask[r] != 0) {
                         scale_and_store_shard_slice(parity_shards[r],
                                                     slab + static_cast<size_t>(K + r) * len, off,
-                                                    len, mid_enc_inv_lamd_tw[r], eff_nt);
+                                                    len, mid_enc_inv_lamd_tw[r], eff_nt, tail_tl);
                     }
                 }
                 if (ts > 1u) barrier_sync_r2b(bar);
@@ -5285,7 +5528,7 @@ struct Regime2BTowerLCH::Impl {
         if (profile == LCHProfile::HighRate && M == 1u) {
             const uint8_t* p_rec = rec_ptrs.get(0u);
             const size_t num_stripes = shard_bytes / 64u;
-            constexpr size_t kSub = 4096u;
+            constexpr size_t kSub = 128u;
             auto run_r = [&](size_t off, size_t len) noexcept {
                 if (K == 1u) {
                     const uint8_t* d0 = data_ptrs.get(0u);
@@ -5309,7 +5552,7 @@ struct Regime2BTowerLCH::Impl {
                     for (uint32_t jb = 0u; jb < K; jb += 32u) {
                         const uint32_t jcnt = std::min<uint32_t>(32u, K - jb);
                         for (uint32_t u = 0u; u < jcnt; ++u) bsrcs[u] = data_ptrs.get(jb + u) + cur;
-                        raid5_xor_batch_avx2(tmp, bsrcs, jcnt, 0u, slen, jb == 0u, false);
+                        r2b16_raid5_xor_batch(tmp, bsrcs, jcnt, 0u, slen, jb == 0u, false);
                     }
                     if (sec.xor_cmp_or_reduce(tmp, p_rec + cur, slen) != 0u) {
                         mismatch.store(1u, std::memory_order_relaxed);
@@ -5320,12 +5563,15 @@ struct Regime2BTowerLCH::Impl {
             };
             if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
                 strategy == ParallelStrategy::SingleThread) {
-                run_r(0u, shard_bytes);
+                r2b_invoke_1t_range(run_r, 0u, shard_bytes);
             } else {
-                pool->dispatch_shard_chunk_parallel(
-                    num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                r2b_pool_dispatch_chunks(
+                    pool, num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
                         if (sb < se) run_r(sb * 64u, (se - sb) * 64u);
                     });
+                if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+                    r2b_invoke_1t_range(run_r, num_stripes * 64u, tail);
+                }
             }
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
             return CodecStatus::Ok;
@@ -5333,7 +5579,7 @@ struct Regime2BTowerLCH::Impl {
 
         const size_t v_tile_cap = compute_verify_tile_cap(
             static_cast<size_t>(M), size_t{64u}, static_cast<size_t>(block));
-        const size_t v_tile = std::min(shard_bytes, v_tile_cap);
+        const size_t v_tile = std::min(r2b16_phys_bytes64(shard_bytes), v_tile_cap);
         const size_t enc_ws = required_workspace_bytes(v_tile);
         size_t req_ws = 0u;
         if (enc_ws == kWorkspaceOverflow || !checked_align64_sz(enc_ws, req_ws) ||
@@ -5347,14 +5593,33 @@ struct Regime2BTowerLCH::Impl {
         }
 
         auto cmp_row = [&](const uint8_t* slab_row, const uint8_t* rec_shard, size_t abs_off,
-                           size_t len) noexcept {
+                           size_t len, const ShardTailLayout* tail_tl = nullptr) noexcept {
+            if (tail_tl != nullptr) [[unlikely]] {
+                alignas(64) uint8_t pkt[64];
+                alignas(64) uint8_t wire_tail[64];
+                copy_mem_avx2(pkt, slab_row, size_t{64u});
+                if (has_gl8_conj) {
+                    apply_gl8_affine_inplace(pkt, gl8_inv, size_t{64u});
+                }
+                if (!use_planar) {
+                    alignas(64) uint8_t il_pkt[64];
+                    copy_interleave_64B(il_pkt, pkt, size_t{64u}, false);
+                    commit_tail_out(wire_tail, il_pkt, *tail_tl);
+                } else {
+                    commit_tail_out(wire_tail, pkt, *tail_tl);
+                }
+                if (sec.xor_cmp_or_reduce(wire_tail, rec_shard + abs_off, tail_tl->tail_bytes) != 0u) {
+                    mismatch.store(1u, std::memory_order_relaxed);
+                }
+                return;
+            }
             if (use_planar && !has_gl8_conj) {
                 if (sec.xor_cmp_or_reduce(slab_row, rec_shard + abs_off, len) != 0u) {
                     mismatch.store(1u, std::memory_order_relaxed);
                 }
                 return;
             }
-            constexpr size_t kTmp = 4096u;
+            constexpr size_t kTmp = 64u;
             alignas(64) uint8_t tmp_a[kTmp];
             alignas(64) uint8_t tmp_b[kTmp];
             for (size_t sub = 0u; sub < len; ) {
@@ -5385,13 +5650,13 @@ struct Regime2BTowerLCH::Impl {
 
             if (profile == LCHProfile::HighRate) {
                 const uint32_t T = block;
-                const bool zero_copy_planar = (use_planar && !has_gl8_conj);
                 const uint32_t mapped_k = has_spillover ? bulk_k : K;
                 st = dispatch_tiles(
                     cur_slice, workspace, pool,
                     [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                        SpinBarrier* bar) {
+                        SpinBarrier* bar, const ShardTailLayout* tail_tl) {
                         if (ts == 1u && mismatch.load(std::memory_order_relaxed) != 0u) return;
+                        const bool zero_copy_planar = (tail_tl == nullptr) && use_planar && !has_gl8_conj;
                         const size_t abs_off = base + off;
                         uint8_t* acc = slab;
                         uint8_t* tmp =
@@ -5415,7 +5680,7 @@ struct Regime2BTowerLCH::Impl {
                                 uint8_t* dst_blk = acc_init ? tmp : acc;
                                 for (uint32_t i = lt; i < take; i += ts) {
                                     load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
-                                                     data_ptrs.get(pos + i), abs_off, len);
+                                                     data_ptrs.get(pos + i), abs_off, len, tail_tl);
                                 }
                                 if (ts > 1u) barrier_sync_r2b(bar);
                                 ifft_slab(dst_blk, T, shift, len, take, lt, ts, bar);
@@ -5442,7 +5707,7 @@ struct Regime2BTowerLCH::Impl {
                             fft_slab(acc, T, 0u, len, M, lt, ts, bar);
                             for (uint32_t r = lt; r < M; r += ts) {
                                 cmp_row(acc + static_cast<size_t>(r) * len, rec_ptrs.get(r),
-                                        abs_off, len);
+                                        abs_off, len, tail_tl);
                             }
                             if (ts > 1u) barrier_sync_r2b(bar);
                             return;
@@ -5455,7 +5720,7 @@ struct Regime2BTowerLCH::Impl {
                             } else {
                                 uint8_t* scratch_row = tmp + static_cast<size_t>(M + j) * len;
                                 load_shard_slice(scratch_row, data_ptrs.get(bulk_k + j), abs_off,
-                                                 len);
+                                                 len, tail_tl);
                                 xor_mem_avx2(dst_d, scratch_row, len);
                             }
                         }
@@ -5470,7 +5735,7 @@ struct Regime2BTowerLCH::Impl {
                                     tower_scale_xor_mem_gfni(
                                         row, acc + static_cast<size_t>(M + j) * len, crow[j], len);
                                 }
-                                cmp_row(row, rec_ptrs.get(i), abs_off, len);
+                                cmp_row(row, rec_ptrs.get(i), abs_off, len, tail_tl);
                             }
                             if (ts > 1u) barrier_sync_r2b(bar);
                         } else {
@@ -5491,20 +5756,20 @@ struct Regime2BTowerLCH::Impl {
                                 uint8_t* row = acc + static_cast<size_t>(i) * len;
                                 tower_scale_xor_mem_gfni(row, tmp + static_cast<size_t>(i) * len,
                                                          spill_mini_inv_lam_d_tw[i], len);
-                                cmp_row(row, rec_ptrs.get(i), abs_off, len);
+                                cmp_row(row, rec_ptrs.get(i), abs_off, len, tail_tl);
                             }
                             if (ts > 1u) barrier_sync_r2b(bar);
                         }
                     });
             } else if (profile == LCHProfile::LowRate) {
                 const uint32_t P = block;
-                const bool zero_copy_planar = (use_planar && !has_gl8_conj);
                 const uint32_t mapped_r = has_spillover ? bulk_r : M;
                 st = dispatch_tiles(
                     cur_slice, workspace, pool,
                     [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                        SpinBarrier* bar) {
+                        SpinBarrier* bar, const ShardTailLayout* tail_tl) {
                         if (ts == 1u && mismatch.load(std::memory_order_relaxed) != 0u) return;
+                        const bool zero_copy_planar = (tail_tl == nullptr) && use_planar && !has_gl8_conj;
                         const size_t abs_off = base + off;
                         uint8_t* coeffs = slab;
                         uint8_t* ev = slab + static_cast<size_t>(P) * len;
@@ -5515,7 +5780,7 @@ struct Regime2BTowerLCH::Impl {
                             } else {
                                 for (uint32_t i = lt; i < K; i += ts) {
                                     load_shard_slice(coeffs + static_cast<size_t>(i) * len,
-                                                     data_ptrs.get(i), abs_off, len);
+                                                     data_ptrs.get(i), abs_off, len, tail_tl);
                                 }
                                 if (ts > 1u) barrier_sync_r2b(bar);
                                 ifft_slab(coeffs, P, 0u, len, K, lt, ts, bar);
@@ -5523,7 +5788,7 @@ struct Regime2BTowerLCH::Impl {
                         } else {
                             for (uint32_t i = lt; i < K; i += ts) {
                                 load_shard_slice(coeffs + static_cast<size_t>(i) * len,
-                                                 data_ptrs.get(i), abs_off, len);
+                                                 data_ptrs.get(i), abs_off, len, tail_tl);
                             }
                             if (ts > 1u) barrier_sync_r2b(bar);
                             if (spill_mode == SpilloverMode::Cauchy) {
@@ -5538,7 +5803,7 @@ struct Regime2BTowerLCH::Impl {
                                             len);
                                     }
                                     if (j < spill) {
-                                        cmp_row(dst_row, rec_ptrs.get(bulk_r + j), abs_off, len);
+                                        cmp_row(dst_row, rec_ptrs.get(bulk_r + j), abs_off, len, tail_tl);
                                     }
                                 }
                                 if (ts > 1u) barrier_sync_r2b(bar);
@@ -5559,7 +5824,7 @@ struct Regime2BTowerLCH::Impl {
                                                          ev + static_cast<size_t>(K + j) * len,
                                                          spill_mini_inv_lam_d_tw[j], len);
                                     if (j < spill) {
-                                        cmp_row(dst_row, rec_ptrs.get(bulk_r + j), abs_off, len);
+                                        cmp_row(dst_row, rec_ptrs.get(bulk_r + j), abs_off, len, tail_tl);
                                     }
                                 }
                                 if (ts > 1u) barrier_sync_r2b(bar);
@@ -5575,14 +5840,14 @@ struct Regime2BTowerLCH::Impl {
                                 fft_slab(coeffs, P, shift, len, take, lt, ts, bar);
                                 for (uint32_t i = lt; i < take; i += ts) {
                                     cmp_row(coeffs + static_cast<size_t>(i) * len,
-                                            rec_ptrs.get(p_done + i), abs_off, len);
+                                            rec_ptrs.get(p_done + i), abs_off, len, tail_tl);
                                 }
                                 if (ts > 1u) barrier_sync_r2b(bar);
                             } else {
                                 fft_slab_from_src(ev, coeffs, P, shift, len, take, lt, ts, bar);
                                 for (uint32_t i = lt; i < take; i += ts) {
                                     cmp_row(ev + static_cast<size_t>(i) * len,
-                                            rec_ptrs.get(p_done + i), abs_off, len);
+                                            rec_ptrs.get(p_done + i), abs_off, len, tail_tl);
                                 }
                                 if (ts > 1u) barrier_sync_r2b(bar);
                             }
@@ -5595,13 +5860,13 @@ struct Regime2BTowerLCH::Impl {
                 st = dispatch_tiles(
                     cur_slice, workspace, pool,
                     [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                        SpinBarrier* bar) {
+                        SpinBarrier* bar, const ShardTailLayout* tail_tl) {
                         if (ts == 1u && mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const size_t abs_off = base + off;
                         for (uint32_t i = lt; i < K; i += ts) {
                             load_and_scale_shard_slice(slab + static_cast<size_t>(i) * len,
                                                        data_ptrs.get(i), abs_off, len,
-                                                       mid_enc_lam_tw[i]);
+                                                       mid_enc_lam_tw[i], tail_tl);
                         }
                         if (ts > 1u) barrier_sync_r2b(bar);
                         ifft_slab(slab, n_par, 0u, len, K, lt, ts, bar);
@@ -5611,7 +5876,7 @@ struct Regime2BTowerLCH::Impl {
                         for (uint32_t r = lt; r < M; r += ts) {
                             uint8_t* row = slab + static_cast<size_t>(K + r) * len;
                             tower_scale_mem_gfni(row, row, mid_enc_inv_lamd_tw[r], len);
-                            cmp_row(row, rec_ptrs.get(r), abs_off, len);
+                            cmp_row(row, rec_ptrs.get(r), abs_off, len, tail_tl);
                         }
                         if (ts > 1u) barrier_sync_r2b(bar);
                     });
@@ -5700,55 +5965,117 @@ struct Regime2BTowerLCH::Impl {
                                     bool first_batch,
                                     bool last_batch,
                                     bool eff_nt) const noexcept {
-        const bool nt = first_batch && last_batch && eff_nt;
-        if (grp_e == 1u) {
-            if (len >= 1024u) {
-                uint8_t* d0 = dsts[0] + off;
-                for (uint32_t j = 0; j < count; ++j) {
-                    if (first_batch && j == 0u) {
-                        tower_scale_mem_gfni(d0, srcs[0] + off, tw0[0], len);
-                    } else {
-                        tower_scale_xor_mem_gfni(d0, srcs[j] + off, tw0[j], len);
+        auto run_aligned = [&](uint8_t* const* d_ptrs, const uint8_t* const* s_ptrs, size_t a_off,
+                               size_t a_len, bool allow_nt_aligned) noexcept -> bool {
+            const bool nt = first_batch && last_batch && allow_nt_aligned &&
+                            r2b16_all_dsts_aligned64(d_ptrs, grp_e, a_off);
+            if (grp_e == 1u) {
+                if (a_len >= 1024u) {
+                    uint8_t* d0 = d_ptrs[0] + a_off;
+                    for (uint32_t j = 0; j < count; ++j) {
+                        if (first_batch && j == 0u) {
+                            tower_scale_mem_gfni(d0, s_ptrs[0] + a_off, tw0[0], a_len);
+                        } else {
+                            tower_scale_xor_mem_gfni(d0, s_ptrs[j] + a_off, tw0[j], a_len);
+                        }
                     }
+                    return false;
                 }
-                return false;
+                bary_accum_1_gfni(d_ptrs[0], s_ptrs, tw0, count, a_off, a_len, first_batch, nt);
+                return nt;
             }
-            bary_accum_1_gfni(dsts[0], srcs, tw0, count, off, len, first_batch, nt);
+            if (grp_e == 2u) {
+                bary_accum_2_gfni(d_ptrs[0], d_ptrs[1], s_ptrs, tw0, tw1, count, a_off, a_len,
+                                  first_batch, nt);
+            } else if (grp_e == 3u) {
+                bary_accum_3_gfni(d_ptrs, s_ptrs, tw0, tw1, tw2, count, a_off, a_len, first_batch,
+                                  nt);
+            } else {
+                bary_accum_4_gfni(d_ptrs, s_ptrs, tw0, tw1, tw2, tw3, count, a_off, a_len,
+                                  first_batch, nt);
+            }
             return nt;
+        };
+        const size_t bulk = len & ~size_t{63u};
+        bool did_nt = false;
+        if (bulk > 0u) [[likely]] {
+            did_nt = run_aligned(dsts, srcs, off, bulk, eff_nt);
         }
-        if (grp_e == 2u) {
-            bary_accum_2_gfni(dsts[0], dsts[1], srcs, tw0, tw1, count, off, len, first_batch, nt);
-        } else if (grp_e == 3u) {
-            bary_accum_3_gfni(dsts, srcs, tw0, tw1, tw2, count, off, len, first_batch, nt);
-        } else {
-            bary_accum_4_gfni(dsts, srcs, tw0, tw1, tw2, tw3, count, off, len, first_batch, nt);
+        if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+            dispatch_bary_batch_stripe_tail(dsts, srcs, tw0, tw1, tw2, tw3, grp_e, count,
+                                            off + bulk, tail, first_batch);
         }
-        return nt;
+        return did_nt;
     }
 
-    CodecStatus exec_direct_bary_oneshot(uint8_t* const* shards,
-                                         const uint8_t* erased_mask,
-                                         uint32_t e_d,
-                                         uint32_t erased_par_cnt,
-                                         size_t shard_bytes,
-                                         CodecWorkspace& workspace,
-                                         PinnedThreadPool* pool,
-                                         DecodeMode mode) const {
-        if (e_d == 0u || e_d > kMaxBaryE) return CodecStatus::InvalidArguments;
-        uint32_t c_erased[kMaxBaryE] = {};
+    CHEETAH_NOINLINE_NOVEC void dispatch_bary_batch_stripe_tail(
+        uint8_t* const* dsts,
+        const uint8_t* const* srcs,
+        const TowerTwiddle* tw0,
+        const TowerTwiddle* tw1,
+        const TowerTwiddle* tw2,
+        const TowerTwiddle* tw3,
+        uint32_t grp_e,
+        uint32_t count,
+        size_t tail_off,
+        size_t tail,
+        bool first_batch) const noexcept {
+        if (grp_e == 0u || grp_e > 4u) return;
+        const ShardTailLayout tl = make_shard_tail_layout(tail, uint8_t{2u}, uint8_t{64u}, use_planar);
+        alignas(64) uint8_t dst_pkts[4][64]{};
+        alignas(64) uint8_t src_pkts[8][64];
+        uint8_t* dp[4];
+        const uint8_t* sp[8];
+        for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
+        for (uint32_t m = 0u; m < grp_e; ++m) {
+            dp[m] = dst_pkts[m];
+            if (!first_batch) stage_tail_in(dst_pkts[m], dsts[m] + tail_off, tl);
+        }
+        for (uint32_t jb = 0u; jb < count; jb += 8u) {
+            const uint32_t jcnt = std::min<uint32_t>(8u, count - jb);
+            for (uint32_t u = 0u; u < jcnt; ++u) {
+                stage_tail_in(src_pkts[u], srcs[jb + u] + tail_off, tl);
+            }
+            const bool fb = first_batch && (jb == 0u);
+            if (grp_e == 1u) {
+                bary_accum_1_gfni(dp[0], sp, tw0 + jb, jcnt, 0u, 64u, fb, false);
+            } else if (grp_e == 2u) {
+                bary_accum_2_gfni(dp[0], dp[1], sp, tw0 + jb, tw1 + jb, jcnt, 0u, 64u, fb, false);
+            } else if (grp_e == 3u) {
+                bary_accum_3_gfni(dp, sp, tw0 + jb, tw1 + jb, tw2 + jb, jcnt, 0u, 64u, fb, false);
+            } else {
+                bary_accum_4_gfni(dp, sp, tw0 + jb, tw1 + jb, tw2 + jb, tw3 + jb, jcnt, 0u, 64u, fb, false);
+            }
+        }
+        for (uint32_t m = 0u; m < grp_e; ++m) {
+            commit_tail_out(dsts[m] + tail_off, dst_pkts[m], tl);
+        }
+    }
+
+    struct R2bBaryOneshotWs {
+        uint32_t c_erased[kMaxBaryE];
+        uint32_t log_N[kMaxBaryE];
+        uint8_t* dsts[kMaxBaryE];
+    };
+
+    CHEETAH_NOINLINE CodecStatus setup_direct_bary_oneshot_ws(uint8_t* const* shards,
+                                                              const uint8_t* erased_mask,
+                                                              uint32_t e_d,
+                                                              uint16_t* surv_log_D,
+                                                              uint32_t* surv_slots,
+                                                              R2bBaryOneshotWs& bws) const noexcept {
         uint32_t p_surv[kMaxBaryE] = {};
         uint32_t c_psurv[kMaxBaryE] = {};
-        uint8_t* dsts[kMaxBaryE] = {};
-        uint32_t di = 0;
-        for (uint32_t j = 0; j < K && di < e_d; ++j) {
+        uint32_t di = 0u;
+        for (uint32_t j = 0u; j < K && di < e_d; ++j) {
             if (erased_mask[j] != 0u) {
-                c_erased[di] = coord_of_shard(j);
-                dsts[di] = shards[j];
+                bws.c_erased[di] = coord_of_shard(j);
+                bws.dsts[di] = shards[j];
                 ++di;
             }
         }
-        uint32_t pi = 0;
-        for (uint32_t r = 0; r < M && pi < e_d; ++r) {
+        uint32_t pi = 0u;
+        for (uint32_t r = 0u; r < M && pi < e_d; ++r) {
             if (erased_mask[K + r] == 0u) {
                 p_surv[pi] = K + r;
                 c_psurv[pi] = coord_of_shard(K + r);
@@ -5756,145 +6083,202 @@ struct Regime2BTowerLCH::Impl {
             }
         }
         if (di != e_d || pi != e_d) return CodecStatus::TooManyErasures;
-
-        uint32_t log_N[kMaxBaryE] = {};
-        compute_bary_numerators(c_erased, c_psurv, e_d, log_N);
-
-        // Precompute surv_log_D[0..K-1] and surv_slots[0..K-1] ONCE in workspace metadata (0 heap allocs!).
-        uint8_t* cur = workspace.data();
-        uint16_t* surv_log_D = reinterpret_cast<uint16_t*>(cur);
-        cur += align64(static_cast<size_t>(K) * sizeof(uint16_t));
-        uint32_t* surv_slots = reinterpret_cast<uint32_t*>(cur);
+        compute_bary_numerators(bws.c_erased, c_psurv, e_d, bws.log_N);
         uint32_t s_pos = 0u;
         for (uint32_t j = 0u; j < K; ++j) {
             if (erased_mask[j] != 0u) continue;
             surv_slots[s_pos] = j;
             surv_log_D[s_pos] = compute_bary_log_D_for_surv(
-                coord_of_shard(j), false, c_erased, c_psurv, e_d);
+                coord_of_shard(j), false, bws.c_erased, c_psurv, e_d);
             ++s_pos;
         }
         for (uint32_t u = 0u; u < e_d; ++u) {
             surv_slots[s_pos] = p_surv[u];
             surv_log_D[s_pos] = compute_bary_log_D_for_surv(
-                c_psurv[u], true, c_erased, c_psurv, e_d);
+                c_psurv[u], true, bws.c_erased, c_psurv, e_d);
             ++s_pos;
         }
+        return CodecStatus::Ok;
+    }
 
+    CHEETAH_NOINLINE void run_direct_bary_oneshot_range(uint8_t* const* shards,
+                                                        const uint16_t* surv_log_D,
+                                                        const uint32_t* surv_slots,
+                                                        const R2bBaryOneshotWs& bws,
+                                                        uint32_t e_d,
+                                                        size_t strip_cap,
+                                                        bool eff_nt,
+                                                        size_t range_off,
+                                                        size_t range_len) const {
+        constexpr uint32_t kBatch = 8u;
+        const uint8_t* b_srcs[kBatch];
+        TowerTwiddle b_tw[4][kBatch];
+        TowerTwiddle tmp_tw[4];
+        bool did_nt = false;
+        for (size_t sub = 0; sub < range_len; sub += strip_cap) {
+            const size_t slen = std::min(strip_cap, range_len - sub);
+            for (uint32_t pos = 0u; pos < K; pos += kBatch) {
+                const uint32_t cnt = std::min<uint32_t>(kBatch, K - pos);
+                for (uint32_t bi = 0u; bi < cnt; ++bi) {
+                    b_srcs[bi] = shards[surv_slots[pos + bi]];
+                }
+                const bool first = (pos == 0u);
+                const bool last = ((pos + cnt) == K);
+                for (uint32_t g = 0u; g < e_d; g += 4u) {
+                    const uint32_t g_end = std::min<uint32_t>(e_d, g + 4u);
+                    const uint32_t gn = g_end - g;
+                    for (uint32_t bi = 0u; bi < cnt; ++bi) {
+                        const uint32_t slot = surv_slots[pos + bi];
+                        compute_bary_group_tw(coord_of_shard(slot), surv_log_D[pos + bi],
+                                              bws.c_erased, bws.log_N, g, g_end, tmp_tw);
+                        for (uint32_t m = 0u; m < gn; ++m) b_tw[m][bi] = tmp_tw[m];
+                    }
+                    did_nt |= dispatch_bary_batch_stripe(
+                        bws.dsts + g, b_srcs, b_tw[0], b_tw[1], b_tw[2], b_tw[3], gn, cnt,
+                        range_off + sub, slen, first, last, eff_nt);
+                }
+            }
+        }
+        if (did_nt) sfence_x86();
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_direct_bary_oneshot(uint8_t* const* shards,
+                                                          const uint8_t* erased_mask,
+                                                          uint32_t e_d,
+                                                          uint32_t erased_par_cnt,
+                                                          size_t shard_bytes,
+                                                          CodecWorkspace& workspace,
+                                                          PinnedThreadPool* pool,
+                                                          DecodeMode mode) const {
+        if (e_d == 0u || e_d > kMaxBaryE) return CodecStatus::InvalidArguments;
+        uint8_t* cur = workspace.data();
+        uint16_t* surv_log_D = reinterpret_cast<uint16_t*>(cur);
+        cur += align64(static_cast<size_t>(K) * sizeof(uint16_t));
+        uint32_t* surv_slots = reinterpret_cast<uint32_t*>(cur);
+        cur += align64(static_cast<size_t>(K) * sizeof(uint32_t));
+        static_assert(sizeof(R2bBaryOneshotWs) <= size_t{256u}, "Fits in >=256B min slab_bytes_for_tile(64)");
+        auto* bws = new (static_cast<void*>(cur)) R2bBaryOneshotWs{};
+        if (const CodecStatus sst = setup_direct_bary_oneshot_ws(
+                shards, erased_mask, e_d, surv_log_D, surv_slots, *bws);
+            sst != CodecStatus::Ok) {
+            return sst;
+        }
         const size_t num_stripes = shard_bytes / 64u;
         const bool eff_nt = (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u)
                                 ? false
                                 : effective_nt_for(shard_bytes, pool);
         const size_t strip_cap = std::min<size_t>(
-            shard_bytes, (e_d == 1u) ? size_t{8192u} : ((e_d <= 4u) ? size_t{4096u} : size_t{2048u}));
-        auto run_range = [&](size_t range_off, size_t range_len) {
-            constexpr uint32_t kBatch = 8u;
-            const uint8_t* b_srcs[kBatch];
-            TowerTwiddle b_tw[4][kBatch];
-            TowerTwiddle tmp_tw[4];
-            bool did_nt = false;
-            for (size_t sub = 0; sub < range_len; sub += strip_cap) {
-                const size_t slen = std::min(strip_cap, range_len - sub);
-                // 8-source batch outer / 4-output group inner: 1.0x source DRAM stream!
-                for (uint32_t pos = 0u; pos < K; pos += kBatch) {
-                    const uint32_t cnt = std::min<uint32_t>(kBatch, K - pos);
-                    for (uint32_t bi = 0u; bi < cnt; ++bi) {
-                        b_srcs[bi] = shards[surv_slots[pos + bi]];
-                    }
-                    const bool first = (pos == 0u);
-                    const bool last = ((pos + cnt) == K);
-                    for (uint32_t g = 0u; g < e_d; g += 4u) {
-                        const uint32_t g_end = std::min<uint32_t>(e_d, g + 4u);
-                        const uint32_t gn = g_end - g;
-                        for (uint32_t bi = 0u; bi < cnt; ++bi) {
-                            const uint32_t slot = surv_slots[pos + bi];
-                            compute_bary_group_tw(coord_of_shard(slot), surv_log_D[pos + bi],
-                                                  c_erased, log_N, g, g_end, tmp_tw);
-                            for (uint32_t m = 0u; m < gn; ++m) b_tw[m][bi] = tmp_tw[m];
-                        }
-                        did_nt |= dispatch_bary_batch_stripe(
-                            dsts + g, b_srcs, b_tw[0], b_tw[1], b_tw[2], b_tw[3], gn, cnt,
-                            range_off + sub, slen, first, last, eff_nt);
-                    }
-                }
-            }
-            if (did_nt) sfence_x86();
-        };
-
+            r2b16_phys_bytes64(shard_bytes),
+            (e_d == 1u) ? size_t{8192u} : ((e_d <= 4u) ? size_t{4096u} : size_t{2048u}));
         if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
             strategy == ParallelStrategy::SingleThread) {
-            run_range(0u, shard_bytes);
+            run_direct_bary_oneshot_range(shards, surv_log_D, surv_slots, *bws, e_d, strip_cap, eff_nt, 0u, shard_bytes);
         } else {
-            pool->dispatch_shard_chunk_parallel(
-                num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
-                    if (sb < se) run_range(sb * 64u, (se - sb) * 64u);
+            r2b_pool_dispatch_chunks(
+                pool, num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                    if (sb < se) {
+                        run_direct_bary_oneshot_range(shards, surv_log_D, surv_slots, *bws, e_d,
+                                                      strip_cap, eff_nt, sb * 64u, (se - sb) * 64u);
+                    }
                 });
+            if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+                run_direct_bary_oneshot_range(shards, surv_log_D, surv_slots, *bws, e_d, strip_cap,
+                                              eff_nt, num_stripes * 64u, tail);
+            }
         }
-
         if (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u) {
             return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
         }
         return CodecStatus::Ok;
     }
 
-    CodecStatus exec_direct_bary_planned(uint8_t* const* shards,
-                                         const uint8_t* erased_mask,
-                                         const uint32_t* d_erased,
-                                         const uint32_t* surv_shard_idx,
-                                         const TowerTwiddle* const* bary_tw_ptrs,
-                                         uint32_t e_d,
-                                         uint32_t erased_par_cnt,
-                                         size_t shard_bytes,
-                                         CodecWorkspace& workspace,
-                                         PinnedThreadPool* pool,
-                                         DecodeMode mode) const {
+    CHEETAH_NOINLINE void run_direct_bary_planned_range(uint8_t* const* shards,
+                                                        const uint32_t* d_erased,
+                                                        const uint32_t* surv_shard_idx,
+                                                        const std::vector<TowerTwiddle>* bary_tw_vecs,
+                                                        uint32_t e_d,
+                                                        size_t strip_cap,
+                                                        bool eff_nt,
+                                                        size_t range_off,
+                                                        size_t range_len) const {
         uint8_t* dsts[kMaxBaryE] = {};
-        for (uint32_t m = 0; m < e_d; ++m) dsts[m] = shards[d_erased[m]];
+        for (uint32_t m = 0u; m < e_d; ++m) dsts[m] = shards[d_erased[m]];
+        constexpr uint32_t kBatch = 8u;
+        const uint8_t* b_srcs[kBatch];
+        bool did_nt = false;
+        for (size_t sub = 0; sub < range_len; sub += strip_cap) {
+            const size_t slen = std::min(strip_cap, range_len - sub);
+            for (uint32_t pos = 0u; pos < K; pos += kBatch) {
+                const uint32_t cnt = std::min<uint32_t>(kBatch, K - pos);
+                for (uint32_t bi = 0u; bi < cnt; ++bi) {
+                    b_srcs[bi] = shards[surv_shard_idx[pos + bi]];
+                }
+                const bool first = (pos == 0u);
+                const bool last = (pos + cnt == K);
+                for (uint32_t g = 0u; g < e_d; g += 4u) {
+                    const uint32_t gn = std::min<uint32_t>(4u, e_d - g);
+                    did_nt |= dispatch_bary_batch_stripe(
+                        dsts + g, b_srcs,
+                        bary_tw_vecs[g].data() + pos,
+                        (gn > 1u) ? (bary_tw_vecs[g + 1u].data() + pos) : nullptr,
+                        (gn > 2u) ? (bary_tw_vecs[g + 2u].data() + pos) : nullptr,
+                        (gn > 3u) ? (bary_tw_vecs[g + 3u].data() + pos) : nullptr,
+                        gn, cnt, range_off + sub, slen, first, last, eff_nt);
+                }
+            }
+        }
+        if (did_nt) sfence_x86();
+    }
 
+    CHEETAH_NOINLINE void dispatch_bary_planned_mt_r2b(
+        uint8_t* const* shards,
+        const uint32_t* d_erased,
+        const uint32_t* surv_shard_idx,
+        const std::vector<TowerTwiddle>* bary_tw_vecs,
+        uint32_t e_d,
+        size_t strip_cap,
+        bool eff_nt,
+        size_t num_stripes,
+        PinnedThreadPool* pool) const {
+        r2b_pool_dispatch_chunks(
+            pool, num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                if (sb < se) {
+                    run_direct_bary_planned_range(shards, d_erased, surv_shard_idx, bary_tw_vecs,
+                                                  e_d, strip_cap, eff_nt, sb * 64u, (se - sb) * 64u);
+                }
+            });
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_direct_bary_planned(uint8_t* const* shards,
+                                                          const uint8_t* erased_mask,
+                                                          const uint32_t* d_erased,
+                                                          const uint32_t* surv_shard_idx,
+                                                          const std::vector<TowerTwiddle>* bary_tw_vecs,
+                                                          uint32_t e_d,
+                                                          uint32_t erased_par_cnt,
+                                                          size_t shard_bytes,
+                                                          CodecWorkspace& workspace,
+                                                          PinnedThreadPool* pool,
+                                                          DecodeMode mode) const {
         const size_t num_stripes = shard_bytes / 64u;
         const bool eff_nt = (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u)
                                 ? false
                                 : effective_nt_for(shard_bytes, pool);
         const size_t strip_cap = std::min<size_t>(
-            shard_bytes, (e_d == 1u) ? size_t{8192u} : ((e_d <= 4u) ? size_t{4096u} : size_t{2048u}));
-        auto run_range = [&](size_t range_off, size_t range_len) {
-            constexpr uint32_t kBatch = 8u;
-            const uint8_t* b_srcs[kBatch];
-            bool did_nt = false;
-            for (size_t sub = 0; sub < range_len; sub += strip_cap) {
-                const size_t slen = std::min(strip_cap, range_len - sub);
-                // 8-source batch outer / 4-output group inner: 1.0x source DRAM stream!
-                for (uint32_t pos = 0u; pos < K; pos += kBatch) {
-                    const uint32_t cnt = std::min<uint32_t>(kBatch, K - pos);
-                    for (uint32_t bi = 0u; bi < cnt; ++bi) {
-                        b_srcs[bi] = shards[surv_shard_idx[pos + bi]];
-                    }
-                    const bool first = (pos == 0u);
-                    const bool last = (pos + cnt == K);
-                    for (uint32_t g = 0u; g < e_d; g += 4u) {
-                        const uint32_t gn = std::min<uint32_t>(4u, e_d - g);
-                        did_nt |= dispatch_bary_batch_stripe(
-                            dsts + g, b_srcs,
-                            bary_tw_ptrs[g] + pos,
-                            (gn > 1u) ? (bary_tw_ptrs[g + 1u] + pos) : nullptr,
-                            (gn > 2u) ? (bary_tw_ptrs[g + 2u] + pos) : nullptr,
-                            (gn > 3u) ? (bary_tw_ptrs[g + 3u] + pos) : nullptr,
-                            gn, cnt, range_off + sub, slen, first, last, eff_nt);
-                    }
-                }
-            }
-            if (did_nt) sfence_x86();
-        };
-
+            r2b16_phys_bytes64(shard_bytes),
+            (e_d == 1u) ? size_t{8192u} : ((e_d <= 4u) ? size_t{4096u} : size_t{2048u}));
         if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
             strategy == ParallelStrategy::SingleThread) {
-            run_range(0u, shard_bytes);
+            run_direct_bary_planned_range(shards, d_erased, surv_shard_idx, bary_tw_vecs,
+                                          e_d, strip_cap, eff_nt, 0u, shard_bytes);
         } else {
-            pool->dispatch_shard_chunk_parallel(
-                num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
-                    if (sb < se) run_range(sb * 64u, (se - sb) * 64u);
-                });
+            dispatch_bary_planned_mt_r2b(shards, d_erased, surv_shard_idx, bary_tw_vecs,
+                                         e_d, strip_cap, eff_nt, num_stripes, pool);
+            if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+                run_direct_bary_planned_range(shards, d_erased, surv_shard_idx, bary_tw_vecs,
+                                              e_d, strip_cap, eff_nt, num_stripes * 64u, tail);
+            }
         }
-
         if (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u) {
             return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
         }
@@ -5913,7 +6297,8 @@ struct Regime2BTowerLCH::Impl {
         const uint32_t n_surv = N - 1u;
         const size_t num_stripes = shard_bytes / 64u;
         const size_t cb = chunk_bytes;
-        const bool eff_nt = effective_nt_for(shard_bytes, pool);
+        const bool eff_nt = effective_nt_for(shard_bytes, pool) &&
+                            r2b16_is_aligned64(shards[target]);
         auto run_range = [&](size_t off, size_t len) {
             const uint8_t* batch[32];
             for (size_t sub = 0; sub < len; sub += cb) {
@@ -5926,27 +6311,30 @@ struct Regime2BTowerLCH::Impl {
                     if (bcnt == 32u || (emitted + bcnt) == n_surv) {
                         const bool first = (emitted == 0u);
                         const bool last = ((emitted + bcnt) == n_surv);
-                        raid5_xor_batch_avx2(shards[target], batch, bcnt, off + sub, slen,
-                                             first, last && eff_nt);
+                        r2b16_raid5_xor_batch(shards[target], batch, bcnt, off + sub, slen,
+                                              first, last && eff_nt);
                         emitted += bcnt;
                         bcnt = 0;
                     }
                 }
                 if (bcnt > 0u) {
-                    raid5_xor_batch_avx2(shards[target], batch, bcnt, off + sub, slen,
-                                         emitted == 0u, eff_nt);
+                    r2b16_raid5_xor_batch(shards[target], batch, bcnt, off + sub, slen,
+                                          emitted == 0u, eff_nt);
                 }
             }
             if (eff_nt) sfence_x86();
         };
         if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
             strategy == ParallelStrategy::SingleThread) {
-            run_range(0, shard_bytes);
+            r2b_invoke_1t_range(run_range, 0u, shard_bytes);
         } else {
-            pool->dispatch_shard_chunk_parallel(
-                num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+            r2b_pool_dispatch_chunks(
+                pool, num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
                     if (sb < se) run_range(sb * 64u, (se - sb) * 64u);
                 });
+            if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+                r2b_invoke_1t_range(run_range, num_stripes * 64u, tail);
+            }
         }
         return CodecStatus::Ok;
     }
@@ -5979,26 +6367,26 @@ struct Regime2BTowerLCH::Impl {
         return true;
     }
 
-    CodecStatus exec_high_single_block(uint8_t* const* shards,
-                                       const uint8_t* erased_mask,
-                                       uint32_t erased_blk,
-                                       uint32_t erased_out_lim,
-                                       size_t shard_bytes,
-                                       CodecWorkspace& workspace,
-                                       PinnedThreadPool* pool) const {
+    CHEETAH_NOINLINE void run_high_single_block_tile(uint8_t* const* shards,
+                                                     const uint8_t* erased_mask,
+                                                     uint32_t erased_blk,
+                                                     uint32_t erased_out_lim,
+                                                     bool eff_nt,
+                                                     uint8_t ptr_mode,
+                                                     uint8_t* slab,
+                                                     size_t off,
+                                                     size_t len,
+                                                     uint32_t lt,
+                                                     uint32_t ts,
+                                                     SpinBarrier* bar,
+                                                     const ShardTailLayout* tail_tl) const {
         const uint32_t T = block;
         const uint32_t num_blocks = n_par / T;
-        const bool zero_copy_planar = (use_planar && !has_gl8_conj);
         const uint32_t erased_pos = (erased_blk - 1u) * T;
         const uint32_t erased_take = std::min(T, K - erased_pos);
         const uint32_t erased_shift = erased_blk * T;
-        const bool eff_nt = effective_nt_for(shard_bytes, pool);
-
-        const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
-        return dispatch_tiles(
-            shard_bytes, workspace, pool,
-            [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                SpinBarrier* bar) {
+        {
+                const bool zero_copy_planar = (tail_tl == nullptr) && use_planar && !has_gl8_conj;
                 uint8_t* acc = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(T) * len;
 
@@ -6009,7 +6397,7 @@ struct Regime2BTowerLCH::Impl {
                 } else {
                     for (uint32_t i = lt; i < T; i += ts) {
                         load_shard_slice(acc + static_cast<size_t>(i) * len, shards[K + i], off,
-                                         len);
+                                         len, tail_tl);
                     }
                     if (ts > 1u) barrier_sync_r2b(bar);
                     ifft_slab(acc, T, 0u, len, T, lt, ts, bar);
@@ -6028,7 +6416,7 @@ struct Regime2BTowerLCH::Impl {
                     } else {
                         for (uint32_t i = lt; i < take; i += ts) {
                             load_shard_slice(tmp + static_cast<size_t>(i) * len, shards[pos + i],
-                                             off, len);
+                                             off, len, tail_tl);
                         }
                         if (ts > 1u) barrier_sync_r2b(bar);
                         ifft_slab(tmp, T, shift, len, take, lt, ts, bar);
@@ -6051,11 +6439,29 @@ struct Regime2BTowerLCH::Impl {
                     for (uint32_t i = lt; i < erased_out_lim; i += ts) {
                         if (wmask[i] != 0u) {
                             store_shard_slice(shards[erased_pos + i],
-                                              acc + static_cast<size_t>(i) * len, off, len, eff_nt);
+                                              acc + static_cast<size_t>(i) * len, off, len, eff_nt, tail_tl);
                         }
                     }
                     if (ts > 1u) barrier_sync_r2b(bar);
                 }
+        }
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_high_single_block(uint8_t* const* shards,
+                                                        const uint8_t* erased_mask,
+                                                        uint32_t erased_blk,
+                                                        uint32_t erased_out_lim,
+                                                        size_t shard_bytes,
+                                                        CodecWorkspace& workspace,
+                                                        PinnedThreadPool* pool) const {
+        const bool eff_nt = effective_nt_for(shard_bytes, pool);
+        const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
+        return dispatch_tiles(
+            shard_bytes, workspace, pool,
+            [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                SpinBarrier* bar, const ShardTailLayout* tail_tl) {
+                run_high_single_block_tile(shards, erased_mask, erased_blk, erased_out_lim,
+                                           eff_nt, ptr_mode, slab, off, len, lt, ts, bar, tail_tl);
             },
             eff_nt);
     }
@@ -6078,7 +6484,7 @@ struct Regime2BTowerLCH::Impl {
         return 0u;
     }
 
-    CodecStatus exec_low_clean_block(uint8_t* const* shards,
+    CHEETAH_NOINLINE CodecStatus exec_low_clean_block(uint8_t* const* shards,
                                      const uint8_t* erased_mask,
                                      uint32_t clean_blk,
                                      size_t shard_bytes,
@@ -6088,7 +6494,6 @@ struct Regime2BTowerLCH::Impl {
         const uint32_t P = block;
         const uint32_t num_blocks = n_par / P;
         const uint32_t mapped_bulk = has_spillover ? bulk_r : M;
-        const bool zero_copy_planar = (use_planar && !has_gl8_conj);
         const bool rec_all = (mode == DecodeMode::RecoverAllErased);
 
         uint32_t b0_lim = 0u;
@@ -6116,13 +6521,38 @@ struct Regime2BTowerLCH::Impl {
             }
         }
 
-        const uint32_t clean_pb = (clean_blk - 1u) * P;
         const bool eff_nt = effective_nt_for(shard_bytes, pool);
         const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                SpinBarrier* bar) {
+                SpinBarrier* bar, const ShardTailLayout* tail_tl) {
+                run_low_clean_block_tile(shards, erased_mask, clean_blk, b0_lim, last_dirty_blk,
+                                         rec_all, eff_nt, ptr_mode, slab, off, len, lt, ts, bar, tail_tl);
+            },
+            eff_nt);
+    }
+
+    CHEETAH_NOINLINE void run_low_clean_block_tile(uint8_t* const* shards,
+                                                   const uint8_t* erased_mask,
+                                                   uint32_t clean_blk,
+                                                   uint32_t b0_lim,
+                                                   uint32_t last_dirty_blk,
+                                                   bool rec_all,
+                                                   bool eff_nt,
+                                                   uint8_t ptr_mode,
+                                                   uint8_t* slab,
+                                                   size_t off,
+                                                   size_t len,
+                                                   uint32_t lt,
+                                                   uint32_t ts,
+                                                   SpinBarrier* bar,
+                                                   const ShardTailLayout* tail_tl) const {
+        const uint32_t P = block;
+        const uint32_t mapped_bulk = has_spillover ? bulk_r : M;
+        const uint32_t clean_pb = (clean_blk - 1u) * P;
+        {
+                const bool zero_copy_planar = (tail_tl == nullptr) && use_planar && !has_gl8_conj;
                 uint8_t* coeffs = slab;
                 uint8_t* ev = slab + static_cast<size_t>(P) * len;
 
@@ -6133,7 +6563,7 @@ struct Regime2BTowerLCH::Impl {
                 } else {
                     for (uint32_t i = lt; i < P; i += ts) {
                         load_shard_slice(coeffs + static_cast<size_t>(i) * len,
-                                         shards[K + clean_pb + i], off, len);
+                                         shards[K + clean_pb + i], off, len, tail_tl);
                     }
                     if (ts > 1u) barrier_sync_r2b(bar);
                     ifft_slab(coeffs, P, clean_blk * P, len, P, lt, ts, bar);
@@ -6150,7 +6580,7 @@ struct Regime2BTowerLCH::Impl {
                     for (uint32_t i = lt; i < std::min(K, b0_lim); i += ts) {
                         if (erased_mask[i] != 0u) {
                             store_shard_slice(shards[i], b0_buf + static_cast<size_t>(i) * len, off,
-                                              len, eff_nt);
+                                              len, eff_nt, tail_tl);
                         }
                     }
                     if (rec_all && has_spillover && b0_lim > K) {
@@ -6160,7 +6590,7 @@ struct Regime2BTowerLCH::Impl {
                             if (erased_mask[slot] != 0u) {
                                 store_shard_slice(shards[slot],
                                                   b0_buf + static_cast<size_t>(K + j) * len, off,
-                                                  len, eff_nt);
+                                                  len, eff_nt, tail_tl);
                             }
                         }
                     }
@@ -6190,7 +6620,7 @@ struct Regime2BTowerLCH::Impl {
                                 if (wmask[i] != 0u) {
                                     store_shard_slice(shards[K + pb + i],
                                                       coeffs + static_cast<size_t>(i) * len, off,
-                                                      len, eff_nt);
+                                                      len, eff_nt, tail_tl);
                                 }
                             }
                             if (ts > 1u) barrier_sync_r2b(bar);
@@ -6201,67 +6631,101 @@ struct Regime2BTowerLCH::Impl {
                             if (wmask[i] != 0u) {
                                 store_shard_slice(shards[K + pb + i],
                                                   ev + static_cast<size_t>(i) * len, off, len,
-                                                  eff_nt);
+                                                  eff_nt, tail_tl);
                             }
                         }
                         if (ts > 1u) barrier_sync_r2b(bar);
                     }
                 }
-            },
-            eff_nt);
+        }
     }
 
     // Unified ALGO-02 + ALGO-03 HighRate Alg 5 (supports Zero-Spillover & Spillover,
     // Cropped Bulk IFFT with Carbon #1887 P0 shift fix, Reduced Quotient Locator,
     // !acc_init Zero-Skip (#2C), single_bulk_no_tmp half-slab (#2B), and Sparse tw^1 subcoset FFT!).
-    CodecStatus exec_high_alg5(uint8_t* const* shards,
-                               const uint8_t* erased_mask,
-                               const uint8_t* erased_parent,
-                               const TowerTwiddle* blk0_lam_tw,
-                               uint32_t q,
-                               uint32_t q_dim,
-                               uint32_t v,
-                               bool can_crop_bulk,
-                               uint32_t q_active_lim,
-                               const HighBlockMeta* blocks,
-                               const ErasedItem* erased_items,
-                               uint32_t last_erased_blk,
-                               const ErasedItem* blk0_inside,
-                               uint32_t blk0_inside_cnt,
-                               uint32_t blk0_inside_out_lim,
-                               const ErasedItem* blk0_outside,
-                               uint32_t blk0_outside_cnt,
-                               uint32_t blk0_outside_out_lim,
-                               const uint32_t* out_par_idx,
-                               uint32_t ep_out_bary,
-                               uint32_t erased_par_cnt,
-                               size_t shard_bytes,
-                               CodecWorkspace& workspace,
-                               PinnedThreadPool* pool,
-                               DecodeMode mode) const {
+    struct R2bHighAlg5Setup {
+        const uint8_t* erased_parent;
+        const TowerTwiddle* blk0_lam_tw;
+        const HighBlockMeta* blocks;
+        const ErasedItem* erased_items;
+        const ErasedItem* blk0_items;
+        const ErasedItem* blk0_outside;
+        uint32_t q;
+        uint32_t q_dim;
+        uint32_t v;
+        uint32_t q_active_lim;
+        uint32_t last_erased_blk;
+        uint32_t blk0_inside_cnt;
+        uint32_t blk0_inside_out_lim;
+        uint32_t blk0_outside_cnt;
+        uint32_t blk0_outside_out_lim;
+        uint32_t out_par_idx[4];
+        uint32_t ep_out_bary;
+        bool can_crop_bulk;
+    };
+
+    struct R2bLowAlg4Setup {
+        const uint8_t* erased_parent;
+        const TowerTwiddle* surv_lam_tw;
+        const ErasedItem* erased_data_items;
+        const ErasedItem* erased_b0_extra_items;
+        const LowParBlockMeta* pblks;
+        const ErasedItem* erased_par_items;
+        uint32_t n_erased_data;
+        uint32_t n_erased_b0_extra;
+        uint32_t last_dirty_par_blk;
+        uint32_t blk0_in_lim;
+        uint32_t blk0_data_out_lim;
+    };
+
+    struct R2bHighAlg5TileCtx {
+        uint8_t* const* shards;
+        const R2bHighAlg5Setup* s;
+        uint32_t eff_in_cnt;
+        uint32_t eff_in_out_lim;
+        uint32_t eff_out_cnt;
+        uint32_t eff_out_out_lim;
+        bool half_slab;
+        bool eff_nt;
+        bool use_defer_crop_st;
+        uint8_t ptr_mode;
+    };
+
+    CHEETAH_NOINLINE void run_high_alg5_tile_body(const R2bHighAlg5TileCtx& tc,
+                                                  uint8_t* slab,
+                                                  size_t off,
+                                                  size_t len,
+                                                  uint32_t lt,
+                                                  uint32_t ts,
+                                                  SpinBarrier* bar,
+                                                  size_t custom_sub_bytes,
+                                                  const ShardTailLayout* tail_tl = nullptr) const {
         const uint32_t T = block;
         const uint32_t num_blocks = n_par / T;
-        const bool zero_copy_planar = (use_planar && !has_gl8_conj);
-        const bool half_slab = single_bulk_no_tmp();
-        const bool defer_par_reencode =
-            half_slab && (mode == DecodeMode::RecoverAllErased) && (erased_par_cnt > 0u);
-        const uint32_t eff_in_cnt = defer_par_reencode ? 0u : blk0_inside_cnt;
-        const uint32_t eff_in_out_lim = defer_par_reencode ? 0u : blk0_inside_out_lim;
-        const uint32_t eff_out_cnt = defer_par_reencode ? 0u : blk0_outside_cnt;
-        const uint32_t eff_out_out_lim = defer_par_reencode ? 0u : blk0_outside_out_lim;
-        const uint32_t eff_ep_out_bary =
-            (defer_par_reencode || mode == DecodeMode::RecoverDataOnly) ? 0u : ep_out_bary;
-        const bool eff_nt =
-            (defer_par_reencode || eff_ep_out_bary > 0u) ? false : effective_nt_for(shard_bytes, pool);
-
-        const bool use_defer_crop_st =
-            can_crop_bulk && block_dim > q_dim && (block >> q_dim) <= 1024u &&
-            ((pure_gf8_lo256 && q_dim >= 2u && q_dim <= 6u) ||
-             (pure_gf8_st2_lo1024 && q_dim == 7u));
-        const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
-
-        auto run_alg5_tile = [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                                 SpinBarrier* bar, size_t custom_sub_bytes) {
+        uint8_t* const* shards = tc.shards;
+        const uint8_t* erased_parent = tc.s->erased_parent;
+        const TowerTwiddle* blk0_lam_tw = tc.s->blk0_lam_tw;
+        const uint32_t q = tc.s->q;
+        const uint32_t q_dim = tc.s->q_dim;
+        const uint32_t v = tc.s->v;
+        const bool can_crop_bulk = tc.s->can_crop_bulk;
+        const uint32_t q_active_lim = tc.s->q_active_lim;
+        const HighBlockMeta* blocks = tc.s->blocks;
+        const ErasedItem* erased_items = tc.s->erased_items;
+        const uint32_t last_erased_blk = tc.s->last_erased_blk;
+        const ErasedItem* blk0_inside = tc.s->blk0_items;
+        const ErasedItem* blk0_outside = tc.s->blk0_outside;
+        const uint32_t eff_in_cnt = tc.eff_in_cnt;
+        const uint32_t eff_in_out_lim = tc.eff_in_out_lim;
+        const uint32_t eff_out_cnt = tc.eff_out_cnt;
+        const uint32_t eff_out_out_lim = tc.eff_out_out_lim;
+        const bool half_slab = tc.half_slab;
+        const bool eff_nt = tc.eff_nt;
+        const bool use_defer_crop_st = tc.use_defer_crop_st;
+        const uint8_t ptr_mode = tc.ptr_mode;
+        {
+                const bool zero_copy_planar = (tail_tl == nullptr) && use_planar && !has_gl8_conj;
+                const bool eff_crop_bulk = can_crop_bulk && (tail_tl == nullptr);
                 uint8_t* h_later = slab;
                 uint8_t* tmp =
                     (custom_sub_bytes > 0u)
@@ -6282,7 +6746,7 @@ struct Regime2BTowerLCH::Impl {
                 for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                     const auto& bm = blocks[blk];
                     if (bm.surv_in_lim == 0u) continue;
-                    if (can_crop_bulk) {
+                    if (eff_crop_bulk) {
                         const uint8_t* const* blk_ptrs = shards + (bm.off - T);
                         const uint8_t* skip_m = erased_parent + bm.off;
                         if (use_defer_crop_st && (ts <= 1u || !bar) &&
@@ -6317,7 +6781,7 @@ struct Regime2BTowerLCH::Impl {
                             const uint32_t coord = bm.off + i;
                             if (erased_parent[coord] == 0u) {
                                 load_shard_slice(dst_blk + static_cast<size_t>(i) * len,
-                                                 shards[coord - T], off, len);
+                                                 shards[coord - T], off, len, tail_tl);
                             } else {
                                 std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
                             }
@@ -6339,7 +6803,7 @@ struct Regime2BTowerLCH::Impl {
                 // Step 2: Evaluate H_0 on Block-0 subcoset [v, v+q) (or full [0, T)), pre-seed targets,
                 // and form z_eval[0..q-1] = (H_0(omega_{v+j}) ^ f_0(omega_{v+j})) * Lambda(omega_{v+j}).
                 if (acc_init) {
-                    if (can_crop_bulk) {
+                    if (eff_crop_bulk) {
                         const uint32_t b0_rel_lim =
                             (eff_in_out_lim > v) ? (eff_in_out_lim - v) : 0u;
                         const uint32_t h_fft_lim_q = std::max(q_active_lim, b0_rel_lim);
@@ -6377,9 +6841,7 @@ struct Regime2BTowerLCH::Impl {
                                 if (zero_copy_planar) {
                                     copy_mem_avx2(shards[slot] + off, src_row, len);
                                 } else {
-                                    if (has_gl8_conj) apply_gl8_affine_inplace(src_row, gl8_inv, len);
-                                    if (use_planar) copy_mem_avx2(shards[slot] + off, src_row, len);
-                                    else copy_interleave_64B(shards[slot] + off, src_row, len, false);
+                                    store_shard_slice(shards[slot], src_row, off, len, false, tail_tl);
                                 }
                             }
                         }
@@ -6387,11 +6849,18 @@ struct Regime2BTowerLCH::Impl {
                             for (uint32_t idx = lt; idx < eff_out_cnt; idx += ts) {
                                 const uint32_t coord = blk0_outside[idx].index;
                                 const uint32_t slot = blk0_outside[idx].slot;
-                                const uint8_t* src_row = h_later + static_cast<size_t>(coord) * len;
+                                uint8_t* src_row = h_later + static_cast<size_t>(coord) * len;
                                 if (zero_copy_planar) {
                                     copy_mem_avx2(shards[slot] + off, src_row, len);
+                                } else if (has_gl8_conj) {
+                                    alignas(64) uint8_t row_copy[64];
+                                    for (size_t c = 0u; c < len; c += 64u) {
+                                        copy_mem_avx2(row_copy, src_row + c, 64u);
+                                        store_shard_slice(shards[slot], row_copy, off + c, 64u,
+                                                          false, tail_tl);
+                                    }
                                 } else {
-                                    copy_interleave_64B(shards[slot] + off, src_row, len, false);
+                                    store_shard_slice(shards[slot], src_row, off, len, false, tail_tl);
                                 }
                             }
                         }
@@ -6410,8 +6879,11 @@ struct Regime2BTowerLCH::Impl {
                                         tower_xor_scale_inplace_gfni(dst_row, shards[K + coord] + off,
                                                                      blk0_lam_tw[j], len);
                                     } else {
-                                        uint8_t* p_tmp = tmp + static_cast<size_t>(j) * len;
-                                        load_shard_slice(p_tmp, shards[K + coord], off, len);
+                                        alignas(64) uint8_t stack_p_tmp[64];
+                                        uint8_t* p_tmp = (tmp != nullptr)
+                                                             ? (tmp + static_cast<size_t>(j) * len)
+                                                             : stack_p_tmp;
+                                        load_shard_slice(p_tmp, shards[K + coord], off, len, tail_tl);
                                         if (v > 0u) copy_mem_avx2(dst_row, src_row, len);
                                         xor_mem_avx2(dst_row, p_tmp, len);
                                         tower_scale_mem_gfni(dst_row, dst_row, blk0_lam_tw[j], len);
@@ -6423,8 +6895,11 @@ struct Regime2BTowerLCH::Impl {
                                         tower_xor_scale_inplace_gfni(dst_row, shards[sp_slot] + off,
                                                                      blk0_lam_tw[j], len);
                                     } else {
-                                        uint8_t* p_tmp = tmp + static_cast<size_t>(j) * len;
-                                        load_shard_slice(p_tmp, shards[sp_slot], off, len);
+                                        alignas(64) uint8_t stack_p_tmp[64];
+                                        uint8_t* p_tmp = (tmp != nullptr)
+                                                             ? (tmp + static_cast<size_t>(j) * len)
+                                                             : stack_p_tmp;
+                                        load_shard_slice(p_tmp, shards[sp_slot], off, len, tail_tl);
                                         if (v > 0u) copy_mem_avx2(dst_row, src_row, len);
                                         xor_mem_avx2(dst_row, p_tmp, len);
                                         tower_scale_mem_gfni(dst_row, dst_row, blk0_lam_tw[j], len);
@@ -6445,10 +6920,10 @@ struct Regime2BTowerLCH::Impl {
                         if (erased_parent[coord] == 0u) {
                             if (coord < M) {
                                 load_and_scale_shard_slice(row, shards[K + coord], off, len,
-                                                           blk0_lam_tw[j]);
+                                                           blk0_lam_tw[j], tail_tl);
                             } else if (has_spillover && (coord - M) < spill) {
                                 load_and_scale_shard_slice(row, shards[bulk_k + (coord - M)], off,
-                                                           len, blk0_lam_tw[j]);
+                                                           len, blk0_lam_tw[j], tail_tl);
                             } else {
                                 std::memset(row, 0, len);
                             }
@@ -6478,7 +6953,7 @@ struct Regime2BTowerLCH::Impl {
                     if (q == 1u) {
                         for (uint32_t idx = lt; idx < bm.item_count; idx += ts) {
                             scale_and_store_shard_slice_ro(shards[items[idx].slot], h_later, off,
-                                                           len, items[idx].tw, eff_nt);
+                                                           len, items[idx].tw, eff_nt, tail_tl);
                         }
                         if (ts > 1u) barrier_sync_r2b(bar);
                         continue;
@@ -6488,7 +6963,7 @@ struct Regime2BTowerLCH::Impl {
                         if (use_sparse_block_fft(bm.item_count, T, ts, bar)) {
                             auto bulk_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
                                 scale_and_store_shard_slice(shards[items[tb].slot], row_ptr, off,
-                                                            len, items[tb].tw, eff_nt);
+                                                            len, items[tb].tw, eff_nt, tail_tl);
                             };
                             if (can_clobber) {
                                 fft_sparse_rec(h_later, block_dim, bm.off, len, 0u, items, 0u,
@@ -6509,7 +6984,7 @@ struct Regime2BTowerLCH::Impl {
                                 scale_and_store_shard_slice(
                                     shards[items[idx].slot],
                                     eval_buf + static_cast<size_t>(items[idx].index) * len, off,
-                                    len, items[idx].tw, eff_nt);
+                                    len, items[idx].tw, eff_nt, tail_tl);
                             }
                             if (ts > 1u) barrier_sync_r2b(bar);
                         }
@@ -6529,7 +7004,7 @@ struct Regime2BTowerLCH::Impl {
                             if (use_sparse_block_fft(sub_cnt, q, ts, bar)) {
                                 auto bulk_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
                                     scale_and_store_shard_slice(shards[items[p + tb].slot], row_ptr,
-                                                                off, len, items[p + tb].tw, eff_nt);
+                                                                off, len, items[p + tb].tw, eff_nt, tail_tl);
                                 };
                                 if (can_clobber) {
                                     fft_sparse_rec(h_later, q_dim, sub_shift, len, sub_base,
@@ -6551,7 +7026,7 @@ struct Regime2BTowerLCH::Impl {
                                         shards[items[idx].slot],
                                         eval_buf +
                                             static_cast<size_t>(items[idx].index - sub_base) * len,
-                                        off, len, items[idx].tw, eff_nt);
+                                        off, len, items[idx].tw, eff_nt, tail_tl);
                                 }
                                 if (ts > 1u) barrier_sync_r2b(bar);
                             }
@@ -6567,10 +7042,10 @@ struct Regime2BTowerLCH::Impl {
                                             const uint8_t* ev_row) noexcept {
                         if (!acc_init) {
                             scale_and_store_shard_slice_ro(shards[it.slot], ev_row, off, len, it.tw,
-                                                           eff_nt);
+                                                           eff_nt, tail_tl);
                         } else {
                             scale_xor_shard_slice_ro(shards[it.slot], ev_row, off, len, it.tw,
-                                                     eff_nt);
+                                                     eff_nt, tail_tl);
                         }
                     };
                     if (q == 1u) {
@@ -6632,9 +7107,9 @@ struct Regime2BTowerLCH::Impl {
                         const TowerTwiddle& tw = blk0_inside[idx].tw;
                         if (!acc_init) {
                             scale_and_store_shard_slice_ro(shards[slot], ev_row, off, len, tw,
-                                                           eff_nt);
+                                                           eff_nt, tail_tl);
                         } else {
-                            scale_xor_shard_slice_ro(shards[slot], ev_row, off, len, tw, eff_nt);
+                            scale_xor_shard_slice_ro(shards[slot], ev_row, off, len, tw, eff_nt, tail_tl);
                         }
                     };
                     if (q == 1u) {
@@ -6657,52 +7132,109 @@ struct Regime2BTowerLCH::Impl {
                         if (ts > 1u) barrier_sync_r2b(bar);
                     }
                 }
-            };
+        }
+    }
 
+    CHEETAH_NOINLINE int try_high_alg5_defer_crop_1t(const R2bHighAlg5TileCtx& tc,
+                                                     size_t shard_bytes,
+                                                     CodecWorkspace& workspace,
+                                                     PinnedThreadPool* pool) const {
+        if (!(tc.use_defer_crop_st && !tc.half_slab &&
+              (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread))) {
+            return -1;
+        }
+        const uint32_t q = tc.s->q;
+        const size_t meta = metadata_scratch_bytes();
+        const size_t min_sb = slab_bytes_for_tile(64u);
+        if (workspace.capacity_bytes() < meta + min_sb) {
+            return static_cast<int>(CodecStatus::WorkspaceTooSmall);
+        }
+        if (workspace.data() == nullptr ||
+            (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+            return static_cast<int>(CodecStatus::UnalignedBuffer);
+        }
+        const size_t req = required_workspace_bytes(shard_bytes);
+        const size_t effective_cap =
+            (req >= meta + min_sb && req < workspace.capacity_bytes())
+                ? req
+                : workspace.capacity_bytes();
+        uint8_t* slab_base = workspace.data() + meta;
+        const size_t avail = effective_cap - meta;
+        const size_t bulk_bytes = shard_bytes & ~size_t{63u};
+        const size_t tail_bytes = shard_bytes & size_t{63u};
+        const size_t max_tile = (avail / (static_cast<size_t>(2u) * static_cast<size_t>(q))) & ~size_t(63u);
+        const size_t tile = (bulk_bytes > 0u)
+                                ? std::min<size_t>(bulk_bytes, std::max<size_t>(size_t{64u}, max_tile))
+                                : size_t{64u};
+        if (tile < size_t{64u} ||
+            static_cast<size_t>(2u) * static_cast<size_t>(q) * tile > avail) {
+            return -1;
+        }
+        if (bulk_bytes > 0u) {
+            const size_t num_tiles = ceil_div_sz(bulk_bytes, tile);
+            for (size_t t = 0u; t < num_tiles; ++t) {
+                const size_t off = t * tile;
+                const size_t len = std::min(tile, bulk_bytes - off);
+                const size_t sub_bytes = avail - static_cast<size_t>(q) * len;
+                run_high_alg5_tile_body(tc, slab_base, off, len, 0u, 1u, nullptr, sub_bytes, nullptr);
+            }
+            if (tc.eff_nt) sfence_x86();
+        }
+        if (tail_bytes > 0u) [[unlikely]] {
+            const ShardTailLayout tl = make_shard_tail_layout(tail_bytes, uint8_t{2u}, uint8_t{64u}, use_planar);
+            run_high_alg5_tile_body(tc, slab_base, bulk_bytes, size_t{64u}, 0u, 1u, nullptr, 0u, &tl);
+        }
+        return static_cast<int>(CodecStatus::Ok);
+    }
+
+    CHEETAH_NOINLINE CodecStatus dispatch_high_alg5_tiles_r2b(const R2bHighAlg5TileCtx& tc,
+                                                              size_t shard_bytes,
+                                                              CodecWorkspace& workspace,
+                                                              PinnedThreadPool* pool,
+                                                              bool eff_nt) const {
+        return dispatch_tiles(
+            shard_bytes, workspace, pool,
+            [&tc, this](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                        SpinBarrier* bar, const ShardTailLayout* tail_tl) {
+                this->run_high_alg5_tile_body(tc, slab, off, len, lt, ts, bar, 0u, tail_tl);
+            },
+            eff_nt);
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_high_alg5(uint8_t* const* shards,
+                                                const uint8_t* erased_mask,
+                                                const R2bHighAlg5Setup& s,
+                                                uint32_t erased_par_cnt,
+                                                size_t shard_bytes,
+                                                CodecWorkspace& workspace,
+                                                PinnedThreadPool* pool,
+                                                DecodeMode mode) const {
+        const bool half_slab = single_bulk_no_tmp();
+        const bool defer_par_reencode =
+            half_slab && (mode == DecodeMode::RecoverAllErased) && (erased_par_cnt > 0u);
+        const uint32_t eff_in_cnt = defer_par_reencode ? 0u : s.blk0_inside_cnt;
+        const uint32_t eff_in_out_lim = defer_par_reencode ? 0u : s.blk0_inside_out_lim;
+        const uint32_t eff_out_cnt = defer_par_reencode ? 0u : s.blk0_outside_cnt;
+        const uint32_t eff_out_out_lim = defer_par_reencode ? 0u : s.blk0_outside_out_lim;
+        const uint32_t eff_ep_out_bary =
+            (defer_par_reencode || mode == DecodeMode::RecoverDataOnly) ? 0u : s.ep_out_bary;
+        const bool eff_nt =
+            (defer_par_reencode || eff_ep_out_bary > 0u) ? false : effective_nt_for(shard_bytes, pool);
+        const bool use_defer_crop_st =
+            s.can_crop_bulk && block_dim > s.q_dim && (block >> s.q_dim) <= 1024u &&
+            ((pure_gf8_lo256 && s.q_dim >= 2u && s.q_dim <= 6u) ||
+             (pure_gf8_st2_lo1024 && s.q_dim == 7u));
+        const uint8_t ptr_mode = ptr_load_mode_for(shard_bytes, pool);
+        const R2bHighAlg5TileCtx tc{
+            shards, &s, eff_in_cnt, eff_in_out_lim, eff_out_cnt, eff_out_out_lim,
+            half_slab, eff_nt, use_defer_crop_st, ptr_mode
+        };
         CodecStatus st = CodecStatus::Ok;
-        if (use_defer_crop_st && !half_slab &&
-            (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread)) {
-            const size_t meta = metadata_scratch_bytes();
-            const size_t min_sb = slab_bytes_for_tile(64u);
-            if (workspace.capacity_bytes() < meta + min_sb) {
-                return CodecStatus::WorkspaceTooSmall;
-            }
-            if (workspace.data() == nullptr ||
-                (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
-                return CodecStatus::UnalignedBuffer;
-            }
-            const size_t req = required_workspace_bytes(shard_bytes);
-            const size_t effective_cap =
-                (req >= meta + min_sb && req < workspace.capacity_bytes())
-                    ? req
-                    : workspace.capacity_bytes();
-            uint8_t* slab_base = workspace.data() + meta;
-            const size_t avail = effective_cap - meta;
-            const size_t max_tile = (avail / (static_cast<size_t>(2u) * static_cast<size_t>(q))) & ~size_t(63u);
-            const size_t tile = std::min<size_t>(shard_bytes, std::max<size_t>(size_t{64u}, max_tile));
-            if (tile >= size_t{64u} &&
-                static_cast<size_t>(2u) * static_cast<size_t>(q) * tile <= avail) {
-                const size_t num_tiles = ceil_div_sz(shard_bytes, tile);
-                for (size_t t = 0u; t < num_tiles; ++t) {
-                    const size_t off = t * tile;
-                    const size_t len = std::min(tile, shard_bytes - off);
-                    const size_t sub_bytes = avail - static_cast<size_t>(q) * len;
-                    run_alg5_tile(slab_base, off, len, 0u, 1u, nullptr, sub_bytes);
-                }
-                if (eff_nt) sfence_x86();
-            } else {
-                st = dispatch_tiles(
-                    shard_bytes, workspace, pool,
-                    [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                        SpinBarrier* bar) { run_alg5_tile(slab, off, len, lt, ts, bar, 0u); },
-                    eff_nt);
-            }
+        if (const int dc_rc = try_high_alg5_defer_crop_1t(tc, shard_bytes, workspace, pool);
+            dc_rc >= 0) {
+            st = static_cast<CodecStatus>(dc_rc);
         } else {
-            st = dispatch_tiles(
-                shard_bytes, workspace, pool,
-                [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                    SpinBarrier* bar) { run_alg5_tile(slab, off, len, lt, ts, bar, 0u); },
-                eff_nt);
+            st = dispatch_high_alg5_tiles_r2b(tc, shard_bytes, workspace, pool, eff_nt);
         }
         if (st != CodecStatus::Ok) return st;
 
@@ -6710,7 +7242,7 @@ struct Regime2BTowerLCH::Impl {
             return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
         }
         if (eff_ep_out_bary > 0u) {
-            return regen_highrate_outside_parities_bary(shards, out_par_idx, eff_ep_out_bary,
+            return regen_highrate_outside_parities_bary(shards, s.out_par_idx, eff_ep_out_bary,
                                                         shard_bytes, pool);
         }
         return CodecStatus::Ok;
@@ -6718,33 +7250,31 @@ struct Regime2BTowerLCH::Impl {
 
     // Unified LowRate Alg 4 (supports Zero-Spillover & Spillover, plus direct Zero-Cauchy /
     // Zero-MiniLCH RecoverAllErased parity recovery with Sparse tw^1 dirty bulk FFTs!).
-    CodecStatus exec_low_alg4(uint8_t* const* shards,
-                              const uint8_t* erased_parent,
-                              const TowerTwiddle* surv_lam_tw,
-                              const ErasedItem* erased_data_items,
-                              uint32_t n_erased_data,
-                              const ErasedItem* erased_b0_extra_items,
-                              uint32_t n_erased_b0_extra,
-                              const LowParBlockMeta* pblks,
-                              const ErasedItem* erased_par_items,
-                              uint32_t last_dirty_par_blk,
-                              uint32_t blk0_in_lim,
-                              uint32_t blk0_data_out_lim,
-                              uint32_t erased_par_cnt,
-                              size_t shard_bytes,
-                              CodecWorkspace& workspace,
-                              PinnedThreadPool* pool,
-                              DecodeMode mode) const {
+    CHEETAH_NOINLINE void run_low_alg4_tile_body(uint8_t* const* shards,
+                                                 const R2bLowAlg4Setup& s,
+                                                 bool rec_all_par,
+                                                 uint32_t b0_out_lim,
+                                                 bool eff_nt,
+                                                 uint8_t* slab,
+                                                 size_t off,
+                                                 size_t len,
+                                                 uint32_t lt,
+                                                 uint32_t ts,
+                                                 SpinBarrier* bar,
+                                                 const ShardTailLayout* tail_tl) const {
         const uint32_t P = block;
         const uint32_t num_blocks = n_par / P;
-        const bool rec_all_par = (mode == DecodeMode::RecoverAllErased) && (erased_par_cnt > 0u);
-        const uint32_t b0_out_lim = (rec_all_par && has_spillover) ? P : blk0_data_out_lim;
-        const bool eff_nt = effective_nt_for(shard_bytes, pool);
-
-        return dispatch_tiles(
-            shard_bytes, workspace, pool,
-            [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                SpinBarrier* bar) {
+        const uint8_t* erased_parent = s.erased_parent;
+        const TowerTwiddle* surv_lam_tw = s.surv_lam_tw;
+        const ErasedItem* erased_data_items = s.erased_data_items;
+        const uint32_t n_erased_data = s.n_erased_data;
+        const ErasedItem* erased_b0_extra_items = s.erased_b0_extra_items;
+        const uint32_t n_erased_b0_extra = s.n_erased_b0_extra;
+        const LowParBlockMeta* pblks = s.pblks;
+        const ErasedItem* erased_par_items = s.erased_par_items;
+        const uint32_t last_dirty_par_blk = s.last_dirty_par_blk;
+        const uint32_t blk0_in_lim = s.blk0_in_lim;
+        {
                 uint8_t* g = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(P) * len;
 
@@ -6754,7 +7284,7 @@ struct Regime2BTowerLCH::Impl {
                         if (erased_parent[i] == 0u) {
                             const uint32_t slot = (i < K) ? i : (K + bulk_r + (i - K));
                             load_and_scale_shard_slice(g + static_cast<size_t>(i) * len,
-                                                       shards[slot], off, len, surv_lam_tw[i]);
+                                                       shards[slot], off, len, surv_lam_tw[i], tail_tl);
                         } else {
                             std::memset(g + static_cast<size_t>(i) * len, 0, len);
                         }
@@ -6779,7 +7309,7 @@ struct Regime2BTowerLCH::Impl {
                         if (erased_parent[coord] == 0u) {
                             load_and_scale_shard_slice(tmp + static_cast<size_t>(i) * len,
                                                        shards[K + (coord - P)], off, len,
-                                                       surv_lam_tw[coord]);
+                                                       surv_lam_tw[coord], tail_tl);
                         } else {
                             std::memset(tmp + static_cast<size_t>(i) * len, 0, len);
                         }
@@ -6801,7 +7331,7 @@ struct Regime2BTowerLCH::Impl {
                                        scale_and_store_shard_slice(shards[erased_data_items[tb].slot],
                                                                    row_ptr, off, len,
                                                                    erased_data_items[tb].tw,
-                                                                   eff_nt);
+                                                                   eff_nt, tail_tl);
                                    });
                     return;
                 }
@@ -6814,7 +7344,7 @@ struct Regime2BTowerLCH::Impl {
                         if (erased_parent[i] == 0u) {
                             const uint32_t slot = (i < K) ? i : (K + bulk_r + (i - K));
                             load_shard_slice(tmp + static_cast<size_t>(i) * len, shards[slot], off,
-                                             len);
+                                             len, tail_tl);
                         }
                     }
                     for (uint32_t idx = lt; idx < n_erased_data; idx += ts) {
@@ -6824,9 +7354,9 @@ struct Regime2BTowerLCH::Impl {
                         tower_scale_mem_gfni(dst_tmp, src_g, erased_data_items[idx].tw, len);
                         if (has_gl8_conj) {
                             copy_mem_avx2(src_g, dst_tmp, len);
-                            store_shard_slice(shards[j], src_g, off, len, eff_nt);
+                            store_shard_slice(shards[j], src_g, off, len, eff_nt, tail_tl);
                         } else {
-                            store_shard_slice(shards[j], dst_tmp, off, len, eff_nt);
+                            store_shard_slice(shards[j], dst_tmp, off, len, eff_nt, tail_tl);
                         }
                     }
                     if (has_spillover) {
@@ -6838,9 +7368,9 @@ struct Regime2BTowerLCH::Impl {
                             if (it.slot != UINT32_MAX) {
                                 if (has_gl8_conj) {
                                     copy_mem_avx2(src_g, dst_tmp, len);
-                                    store_shard_slice(shards[it.slot], src_g, off, len, eff_nt);
+                                    store_shard_slice(shards[it.slot], src_g, off, len, eff_nt, tail_tl);
                                 } else {
-                                    store_shard_slice(shards[it.slot], dst_tmp, off, len, eff_nt);
+                                    store_shard_slice(shards[it.slot], dst_tmp, off, len, eff_nt, tail_tl);
                                 }
                             }
                         }
@@ -6858,7 +7388,7 @@ struct Regime2BTowerLCH::Impl {
                         if (use_sparse_block_fft(pb.item_count, P, ts, bar)) {
                             auto par_leaf = [&](uint32_t tb, uint8_t* row_ptr) noexcept {
                                 store_shard_slice(shards[pitems[tb].slot], row_ptr, off, len,
-                                                  eff_nt);
+                                                  eff_nt, tail_tl);
                             };
                             if (is_last) {
                                 fft_sparse_rec(tmp, block_dim, pb.off, len, 0u, pitems, 0u,
@@ -6879,7 +7409,7 @@ struct Regime2BTowerLCH::Impl {
                                 store_shard_slice(
                                     shards[pitems[idx].slot],
                                     ev_buf + static_cast<size_t>(pitems[idx].index) * len, off,
-                                    len, eff_nt);
+                                    len, eff_nt, tail_tl);
                             }
                             if (ts > 1u) barrier_sync_r2b(bar);
                         }
@@ -6888,7 +7418,7 @@ struct Regime2BTowerLCH::Impl {
                     for (uint32_t idx = lt; idx < n_erased_data; idx += ts) {
                         const uint32_t j = erased_data_items[idx].index;
                         scale_and_store_shard_slice(shards[j], g + static_cast<size_t>(j) * len,
-                                                    off, len, erased_data_items[idx].tw, eff_nt);
+                                                    off, len, erased_data_items[idx].tw, eff_nt, tail_tl);
                     }
                     if (rec_all_par && has_spillover) {
                         for (uint32_t idx = lt; idx < n_erased_b0_extra; idx += ts) {
@@ -6896,17 +7426,37 @@ struct Regime2BTowerLCH::Impl {
                             if (it.slot != UINT32_MAX) {
                                 scale_and_store_shard_slice(shards[it.slot],
                                                             g + static_cast<size_t>(it.index) * len,
-                                                            off, len, it.tw, eff_nt);
+                                                            off, len, it.tw, eff_nt, tail_tl);
                             }
                         }
                     }
                     if (ts > 1u) barrier_sync_r2b(bar);
                 }
+        }
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_low_alg4(uint8_t* const* shards,
+                                               const R2bLowAlg4Setup& s,
+                                               uint32_t erased_par_cnt,
+                                               size_t shard_bytes,
+                                               CodecWorkspace& workspace,
+                                               PinnedThreadPool* pool,
+                                               DecodeMode mode) const {
+        const uint32_t P = block;
+        const bool rec_all_par = (mode == DecodeMode::RecoverAllErased) && (erased_par_cnt > 0u);
+        const uint32_t b0_out_lim = (rec_all_par && has_spillover) ? P : s.blk0_data_out_lim;
+        const bool eff_nt = effective_nt_for(shard_bytes, pool);
+        return dispatch_tiles(
+            shard_bytes, workspace, pool,
+            [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
+                SpinBarrier* bar, const ShardTailLayout* tail_tl) {
+                run_low_alg4_tile_body(shards, s, rec_all_par, b0_out_lim, eff_nt,
+                                       slab, off, len, lt, ts, bar, tail_tl);
             },
             eff_nt);
     }
 
-    CodecStatus exec_mid_generic(uint8_t* const* shards,
+    CHEETAH_NOINLINE CodecStatus exec_mid_generic(uint8_t* const* shards,
                                  const uint8_t* erased_parent,
                                  const TowerTwiddle* surv_lam_tw,
                                  const ErasedItem* recover_items,
@@ -6921,11 +7471,11 @@ struct Regime2BTowerLCH::Impl {
         return dispatch_tiles(
             shard_bytes, workspace, pool,
             [&](uint8_t* slab, size_t off, size_t len, uint32_t lt, uint32_t ts,
-                SpinBarrier* bar) {
+                SpinBarrier* bar, const ShardTailLayout* tail_tl) {
                 for (uint32_t i = lt; i < in_lim; i += ts) {
                     if (erased_parent[i] == 0) {
                         load_and_scale_shard_slice(slab + static_cast<size_t>(i) * len,
-                                                   shards[i], off, len, surv_lam_tw[i]);
+                                                   shards[i], off, len, surv_lam_tw[i], tail_tl);
                     } else {
                         std::memset(slab + static_cast<size_t>(i) * len, 0, len);
                     }
@@ -6939,7 +7489,7 @@ struct Regime2BTowerLCH::Impl {
                     const uint32_t shard_i = recover_items[idx].index;
                     scale_and_store_shard_slice(shards[shard_i],
                                                 slab + static_cast<size_t>(shard_i) * len, off,
-                                                len, recover_items[idx].tw, eff_nt);
+                                                len, recover_items[idx].tw, eff_nt, tail_tl);
                 }
                 if (ts > 1u) barrier_sync_r2b(bar);
             },
@@ -7029,21 +7579,10 @@ struct Regime2BTowerLCH::Impl {
         return decode_mid_generic(shards, erased_mask, shard_bytes, workspace, pool, mode);
     }
 
-    CodecStatus decode_high_alg5(uint8_t* const* shards,
-                                 const uint8_t* erased_mask,
-                                 uint32_t erased_par_cnt,
-                                 size_t shard_bytes,
-                                 CodecWorkspace& workspace,
-                                 PinnedThreadPool* pool,
-                                 DecodeMode mode) const {
-        const size_t meta_bytes = metadata_scratch_bytes();
-        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
-            return CodecStatus::WorkspaceTooSmall;
-        }
-        if (workspace.data() == nullptr ||
-            (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
-            return CodecStatus::UnalignedBuffer;
-        }
+    CHEETAH_NOINLINE void setup_decode_high_alg5_ws(const uint8_t* erased_mask,
+                                                    CodecWorkspace& workspace,
+                                                    DecodeMode mode,
+                                                    R2bHighAlg5Setup& out_s) const noexcept {
         const uint32_t T = block;
         const uint32_t num_blocks = n_par / T;
         const uint32_t mapped_k = has_spillover ? bulk_k : K;
@@ -7195,20 +7734,33 @@ struct Regime2BTowerLCH::Impl {
             }
         }
 
-        return exec_high_alg5(shards, erased_mask, erased_parent, blk0_lam_tw, q, q_dim, v,
-                              can_crop_bulk, q_active_lim, blocks, erased_items, last_erased_blk,
-                              blk0_items, blk0_inside_cnt, blk0_inside_out_lim, blk0_outside,
-                              blk0_outside_cnt, blk0_outside_out_lim, out_par_idx, ep_out_bary,
-                              erased_par_cnt, shard_bytes, workspace, pool, mode);
+        out_s.erased_parent = erased_parent;
+        out_s.blk0_lam_tw = blk0_lam_tw;
+        out_s.blocks = blocks;
+        out_s.erased_items = erased_items;
+        out_s.blk0_items = blk0_items;
+        out_s.blk0_outside = blk0_outside;
+        out_s.q = q;
+        out_s.q_dim = q_dim;
+        out_s.v = v;
+        out_s.q_active_lim = q_active_lim;
+        out_s.last_erased_blk = last_erased_blk;
+        out_s.blk0_inside_cnt = blk0_inside_cnt;
+        out_s.blk0_inside_out_lim = blk0_inside_out_lim;
+        out_s.blk0_outside_cnt = blk0_outside_cnt;
+        out_s.blk0_outside_out_lim = blk0_outside_out_lim;
+        for (uint32_t k = 0u; k < 4u; ++k) out_s.out_par_idx[k] = out_par_idx[k];
+        out_s.ep_out_bary = ep_out_bary;
+        out_s.can_crop_bulk = can_crop_bulk;
     }
 
-    CodecStatus decode_low_alg4(uint8_t* const* shards,
-                                const uint8_t* erased_mask,
-                                uint32_t erased_par_cnt,
-                                size_t shard_bytes,
-                                CodecWorkspace& workspace,
-                                PinnedThreadPool* pool,
-                                DecodeMode mode) const {
+    CHEETAH_NOINLINE CodecStatus decode_high_alg5(uint8_t* const* shards,
+                                                  const uint8_t* erased_mask,
+                                                  uint32_t erased_par_cnt,
+                                                  size_t shard_bytes,
+                                                  CodecWorkspace& workspace,
+                                                  PinnedThreadPool* pool,
+                                                  DecodeMode mode) const {
         const size_t meta_bytes = metadata_scratch_bytes();
         if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
             return CodecStatus::WorkspaceTooSmall;
@@ -7217,6 +7769,15 @@ struct Regime2BTowerLCH::Impl {
             (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
             return CodecStatus::UnalignedBuffer;
         }
+        auto* sp = reinterpret_cast<R2bHighAlg5Setup*>(workspace.data() + meta_bytes);
+        setup_decode_high_alg5_ws(erased_mask, workspace, mode, *sp);
+        const R2bHighAlg5Setup s = *sp;
+        return exec_high_alg5(shards, erased_mask, s, erased_par_cnt, shard_bytes, workspace, pool, mode);
+    }
+
+    CHEETAH_NOINLINE void setup_decode_low_alg4_ws(const uint8_t* erased_mask,
+                                                   CodecWorkspace& workspace,
+                                                   R2bLowAlg4Setup& out_s) const noexcept {
         const uint32_t P = block;
         const uint32_t num_blocks = n_par / P;
         const uint32_t mapped_bulk = has_spillover ? bulk_r : M;
@@ -7317,13 +7878,41 @@ struct Regime2BTowerLCH::Impl {
             }
         }
 
-        return exec_low_alg4(shards, erased_parent, surv_lam_tw, erased_data_items, n_erased_data,
-                             erased_b0_extra_items, n_erased_b0_extra, pblks, erased_par_items,
-                             last_dirty_par_blk, blk0_in_lim, blk0_data_out_lim, erased_par_cnt,
-                             shard_bytes, workspace, pool, mode);
+        out_s.erased_parent = erased_parent;
+        out_s.surv_lam_tw = surv_lam_tw;
+        out_s.erased_data_items = erased_data_items;
+        out_s.erased_b0_extra_items = erased_b0_extra_items;
+        out_s.pblks = pblks;
+        out_s.erased_par_items = erased_par_items;
+        out_s.n_erased_data = n_erased_data;
+        out_s.n_erased_b0_extra = n_erased_b0_extra;
+        out_s.last_dirty_par_blk = last_dirty_par_blk;
+        out_s.blk0_in_lim = blk0_in_lim;
+        out_s.blk0_data_out_lim = blk0_data_out_lim;
     }
 
-    CodecStatus decode_mid_generic(uint8_t* const* shards,
+    CHEETAH_NOINLINE CodecStatus decode_low_alg4(uint8_t* const* shards,
+                                                 const uint8_t* erased_mask,
+                                                 uint32_t erased_par_cnt,
+                                                 size_t shard_bytes,
+                                                 CodecWorkspace& workspace,
+                                                 PinnedThreadPool* pool,
+                                                 DecodeMode mode) const {
+        const size_t meta_bytes = metadata_scratch_bytes();
+        if (workspace.capacity_bytes() < meta_bytes + slab_bytes_for_tile(64u)) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        if (workspace.data() == nullptr ||
+            (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+            return CodecStatus::UnalignedBuffer;
+        }
+        auto* sp = reinterpret_cast<R2bLowAlg4Setup*>(workspace.data() + meta_bytes);
+        setup_decode_low_alg4_ws(erased_mask, workspace, *sp);
+        const R2bLowAlg4Setup s = *sp;
+        return exec_low_alg4(shards, s, erased_par_cnt, shard_bytes, workspace, pool, mode);
+    }
+
+    CHEETAH_NOINLINE CodecStatus decode_mid_generic(uint8_t* const* shards,
                                    const uint8_t* erased_mask,
                                    size_t shard_bytes,
                                    CodecWorkspace& workspace,
@@ -7445,15 +8034,14 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
         if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
             return CodecStatus::InvalidArguments;
         }
+        if (K < N && (shard_bytes & size_t{1u}) != 0u) {
+            return CodecStatus::InvalidArguments;
+        }
         for (uint32_t i = 0; i < N; ++i) {
             const bool needed =
                 (erased_mask[i] == 0u) || (mode == DecodeMode::RecoverAllErased) || (i < K);
             if (needed) {
                 if (!shards[i]) return CodecStatus::InvalidArguments;
-                if (shard_bytes > 0u &&
-                    (reinterpret_cast<uintptr_t>(shards[i]) & size_t{63u}) != 0u) {
-                    return CodecStatus::UnalignedBuffer;
-                }
             }
         }
         return CodecStatus::Ok;
@@ -7850,6 +8438,7 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
                                          size_t shard_bytes) noexcept {
         const auto* im = static_cast<const Regime2BTowerLCH::Impl*>(ctx);
         const auto* pay = plan.payload_as<PreparedRepairPayload>();
+        if (im && im->M > 0u && (shard_bytes & size_t{1u}) != 0u) return kWorkspaceOverflow;
         if (!im || !pay || !pay->handle.impl || shard_bytes == 0u) return 0u;
         const auto& p = *pay->handle.impl;
         const DecodeMode mode = plan.desc.decode_mode;
@@ -7933,7 +8522,7 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
         const auto* self = static_cast<const Regime2BTowerLCH*>(codec);
         const auto* im = static_cast<const Regime2BTowerLCH::Impl*>(ctx);
         const auto* pay = plan.payload_as<PreparedRepairPayload>();
-        if (!self || !im || !pay || !pay->handle.impl || !shards || (shard_bytes & 63u) != 0u ||
+        if (!self || !im || !pay || !pay->handle.impl || !shards || (shard_bytes & 1u) != 0u ||
             plan.desc.erased_mask.size() != im->N) {
             return CodecStatus::InvalidArguments;
         }
@@ -7949,13 +8538,9 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
             return im->exec_raid5_decode(shards, p.raid5_target, shard_bytes, pool);
         }
         if (p.use_direct_bary && (mode == DecodeMode::RecoverDataOnly || p.erased_par_cnt == 0u)) {
-            const TowerTwiddle* tw_ptrs[kMaxBaryE] = {};
-            for (uint32_t m = 0u; m < p.erased_data_cnt; ++m) {
-                tw_ptrs[m] = p.bary_tw[m].data();
-            }
             return im->exec_direct_bary_planned(
                 shards, plan.desc.erased_mask.data(), p.bary_d_erased.data(),
-                p.bary_surv_idx.data(), tw_ptrs, p.erased_data_cnt, p.erased_par_cnt, shard_bytes,
+                p.bary_surv_idx.data(), p.bary_tw.data(), p.erased_data_cnt, p.erased_par_cnt, shard_bytes,
                 workspace, pool, mode);
         }
         return self->decode_with_plan(pay->handle, shards, plan.desc.erased_mask.data(),
@@ -8033,7 +8618,7 @@ size_t Regime2BTowerLCH::verify_workspace_bytes(size_t shard_bytes) const noexce
     if (impl_->profile == LCHProfile::HighRate && cfg_.M == 1u) return 0u;
     const size_t v_tile_cap = compute_verify_tile_cap(
         static_cast<size_t>(cfg_.M), size_t{64u}, static_cast<size_t>(impl_->block));
-    const size_t v_tile = std::min(shard_bytes, v_tile_cap);
+    const size_t v_tile = std::min(r2b16_phys_bytes64(shard_bytes), v_tile_cap);
     const size_t enc_ws = impl_->required_workspace_bytes(v_tile);
     if (enc_ws == kWorkspaceOverflow) return kWorkspaceOverflow;
     size_t aligned = 0u;
@@ -8046,20 +8631,14 @@ CodecStatus Regime2BTowerLCH::encode(const uint8_t* const* data_shards,
                                      size_t shard_bytes,
                                      CodecWorkspace& workspace,
                                      PinnedThreadPool* pool) const {
-    if ((shard_bytes & 63u) != 0) return CodecStatus::InvalidArguments;
+    if ((shard_bytes & 1u) != 0u) return CodecStatus::InvalidArguments;
     if (cfg_.M == 0 || shard_bytes == 0) return CodecStatus::Ok;
     if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
     for (uint32_t j = 0; j < cfg_.K; ++j) {
         if (!data_shards[j]) return CodecStatus::InvalidArguments;
-        if ((reinterpret_cast<uintptr_t>(data_shards[j]) & size_t{63u}) != 0u) {
-            return CodecStatus::UnalignedBuffer;
-        }
     }
     for (uint32_t r = 0; r < cfg_.M; ++r) {
         if (!parity_shards[r]) return CodecStatus::InvalidArguments;
-        if ((reinterpret_cast<uintptr_t>(parity_shards[r]) & size_t{63u}) != 0u) {
-            return CodecStatus::UnalignedBuffer;
-        }
     }
     return impl_->encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
 }
@@ -8070,7 +8649,7 @@ CodecStatus Regime2BTowerLCH::decode(uint8_t* const* shards,
                                      CodecWorkspace& workspace,
                                      PinnedThreadPool* pool,
                                      DecodeMode mode) const {
-    if ((shard_bytes & 63u) != 0 || !shards || !erased_mask) {
+    if ((shard_bytes & 1u) != 0u || !shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
     const CodecStatus ptr_st =
@@ -8117,11 +8696,7 @@ ShardECWireDescriptor Regime2BTowerLCH::describe_shard_ec() const noexcept {
     }
     d.use_standard_cantor = is_std;
     d.gamma = impl_->gamma;
-    d.basis_dim = 16u;
-    for (uint32_t i = 0u; i < 16u; ++i) d.basis_v[i] = impl_->basis_v[i];
     d.has_gl8_conj = impl_->has_gl8_conj;
-    d.gl8_fwd = impl_->gl8_fwd;
-    d.gl8_inv = impl_->gl8_inv;
     d.max_threads = impl_->num_threads_hint;
     d.hw_ccds = impl_->hw_num_ccds;
     d.spill_mini_lam_surv_16_tw =
@@ -8139,7 +8714,7 @@ CodecStatus Regime2BTowerLCH::verify_fused(const void* const* original_data,
                                            PinnedThreadPool* pool,
                                            bool prevalidated) const {
     out_match = false;
-    if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
+    if ((shard_bytes & 1u) != 0u || !original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
@@ -8150,15 +8725,9 @@ CodecStatus Regime2BTowerLCH::verify_fused(const void* const* original_data,
     if (!prevalidated) {
         for (uint32_t j = 0u; j < cfg_.K; ++j) {
             if (!original_data[j]) return CodecStatus::InvalidArguments;
-            if ((reinterpret_cast<uintptr_t>(original_data[j]) & size_t{63u}) != 0u) {
-                return CodecStatus::UnalignedBuffer;
-            }
         }
         for (uint32_t r = 0u; r < cfg_.M; ++r) {
             if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-            if ((reinterpret_cast<uintptr_t>(recovery_data[r]) & size_t{63u}) != 0u) {
-                return CodecStatus::UnalignedBuffer;
-            }
         }
     }
     return impl_->verify_fused_internal(original_data, recovery_data, shard_bytes, workspace,
@@ -8172,23 +8741,14 @@ CodecStatus Regime2BTowerLCH::encode_slice_zero_null(const void* const* data_sha
                                                      CodecWorkspace& workspace,
                                                      PinnedThreadPool* pool) const {
     size_t slice_end = 0u;
-    if ((byte_offset & 63u) != 0u || (slice_bytes & 63u) != 0u ||
+    if ((byte_offset & 63u) != 0u || (slice_bytes & 1u) != 0u ||
         !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
     if (!data_shards || !parity_out) return CodecStatus::InvalidArguments;
-    for (uint32_t j = 0u; j < cfg_.K; ++j) {
-        if (data_shards[j] != nullptr &&
-            (reinterpret_cast<uintptr_t>(data_shards[j]) & size_t{63u}) != 0u) {
-            return CodecStatus::UnalignedBuffer;
-        }
-    }
     for (uint32_t r = 0u; r < cfg_.M; ++r) {
         if (!parity_out[r]) return CodecStatus::InvalidArguments;
-        if ((reinterpret_cast<uintptr_t>(parity_out[r]) & size_t{63u}) != 0u) {
-            return CodecStatus::UnalignedBuffer;
-        }
     }
     return impl_->encode_internal(R2bPtrSlice{nullptr, data_shards, 0u}, byte_offset, parity_out,
                                   nullptr, slice_bytes, workspace, pool, /*allow_nt=*/false);
@@ -8282,6 +8842,119 @@ Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
     return DecodePlanHandle::Impl::build_decode_plan(*impl_, erased_mask, /*rec_all_hint=*/true);
 }
 
+namespace {
+
+template <typename ImplT, typename PlanT>
+CHEETAH_NOINLINE CodecStatus r2b_decode_plan_highrate(const ImplT* im,
+                                                      const PlanT& p,
+                                                      uint8_t* const* shards,
+                                                      const uint8_t* erased_mask,
+                                                      size_t shard_bytes,
+                                                      CodecWorkspace& workspace,
+                                                      PinnedThreadPool* pool,
+                                                      DecodeMode mode) {
+    const auto& b0_in =
+        (mode == DecodeMode::RecoverDataOnly) ? p.blk0_items_data : p.blk0_items_all;
+    const uint32_t b0_in_lim =
+        (mode == DecodeMode::RecoverDataOnly) ? p.blk0_out_lim_data : p.blk0_out_lim_all;
+    const auto& b0_out =
+        (mode == DecodeMode::RecoverDataOnly) ? p.blk0_outside_data : p.blk0_outside_all;
+    const uint32_t b0_out_lim = (mode == DecodeMode::RecoverDataOnly)
+                                    ? p.blk0_outside_out_lim_data
+                                    : p.blk0_outside_out_lim_all;
+    typename ImplT::R2bHighAlg5Setup s{
+        p.erased_parent.data(),
+        p.blk0_lam_tw.data(),
+        p.high_blocks.data(),
+        p.high_erased_items.empty() ? nullptr : p.high_erased_items.data(),
+        b0_in.empty() ? nullptr : b0_in.data(),
+        b0_out.empty() ? nullptr : b0_out.data(),
+        p.high_q,
+        p.high_q_dim,
+        p.high_v,
+        p.blk0_active_lim,
+        p.last_erased_blk,
+        static_cast<uint32_t>(b0_in.size()),
+        b0_in_lim,
+        static_cast<uint32_t>(b0_out.size()),
+        b0_out_lim,
+        {p.out_par_idx[0], p.out_par_idx[1], p.out_par_idx[2], p.out_par_idx[3]},
+        p.ep_out_bary,
+        p.high_can_crop_bulk
+    };
+    return im->exec_high_alg5(shards, erased_mask, s, p.erased_par_cnt, shard_bytes, workspace,
+                              pool, mode);
+}
+
+template <typename ImplT, typename PlanT>
+CHEETAH_NOINLINE CodecStatus r2b_decode_plan_lowrate(const ImplT* im,
+                                                     const PlanT& p,
+                                                     uint8_t* const* shards,
+                                                     size_t shard_bytes,
+                                                     CodecWorkspace& workspace,
+                                                     PinnedThreadPool* pool,
+                                                     DecodeMode mode) {
+    const typename ImplT::R2bLowAlg4Setup s{
+        p.erased_parent.data(),
+        p.surv_lam_tw.data(),
+        p.low_erased_data_items.data(),
+        p.low_erased_b0_extra_items.data(),
+        p.low_pblks.data(),
+        p.low_erased_par_items.data(),
+        static_cast<uint32_t>(p.low_erased_data_items.size()),
+        static_cast<uint32_t>(p.low_erased_b0_extra_items.size()),
+        p.last_dirty_par_blk,
+        p.blk0_in_lim,
+        p.blk0_data_out_lim
+    };
+    return im->exec_low_alg4(shards, s, p.erased_par_cnt, shard_bytes, workspace, pool, mode);
+}
+
+template <class ImplT, class PlanImplT>
+static CHEETAH_NOINLINE CodecStatus preflight_r2b_decode_plan(
+    const ImplT* impl,
+    const ScheduleConfig& cfg,
+    const PlanImplT* p_ptr,
+    uint8_t* const* shards,
+    const uint8_t* erased_mask,
+    size_t shard_bytes,
+    const CodecWorkspace& workspace,
+    DecodeMode mode,
+    bool& out_done) noexcept {
+    out_done = false;
+    if ((shard_bytes & 1u) != 0u || !shards || !erased_mask || !p_ptr) {
+        return CodecStatus::InvalidArguments;
+    }
+    const CodecStatus ptr_st =
+        PlanImplT::validate_decode_ptrs(shards, erased_mask, cfg.N, cfg.K, shard_bytes, mode);
+    if (ptr_st != CodecStatus::Ok) return ptr_st;
+    const auto& p = *p_ptr;
+    if (p.owner != impl || p.expected_erased.size() != cfg.N ||
+        !PlanImplT::mask_matches(erased_mask, p.expected_erased.data(), cfg.N)) {
+        return CodecStatus::InvalidArguments;
+    }
+    if (p.erased_data_cnt + p.erased_par_cnt > cfg.M) return CodecStatus::TooManyErasures;
+    if (p.erased_data_cnt + p.erased_par_cnt == 0u || shard_bytes == 0u ||
+        (p.erased_data_cnt == 0u && mode == DecodeMode::RecoverDataOnly)) {
+        out_done = true;
+        return CodecStatus::Ok;
+    }
+    if (impl->profile == LCHProfile::HighRate && impl->M == 1u) {
+        return CodecStatus::Ok;
+    }
+    const size_t meta_bytes = impl->metadata_scratch_bytes();
+    if (workspace.capacity_bytes() < meta_bytes + impl->slab_bytes_for_tile(64u)) {
+        return CodecStatus::WorkspaceTooSmall;
+    }
+    if (workspace.data() == nullptr ||
+        (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
+        return CodecStatus::UnalignedBuffer;
+    }
+    return CodecStatus::Ok;
+}
+
+}  // namespace
+
 CodecStatus Regime2BTowerLCH::decode_with_plan(const DecodePlanHandle& plan,
                                                uint8_t* const* shards,
                                                const uint8_t* erased_mask,
@@ -8289,34 +8962,15 @@ CodecStatus Regime2BTowerLCH::decode_with_plan(const DecodePlanHandle& plan,
                                                CodecWorkspace& workspace,
                                                PinnedThreadPool* pool,
                                                DecodeMode mode) const {
-    if ((shard_bytes & 63u) != 0 || !shards || !erased_mask || !plan.impl) {
-        return CodecStatus::InvalidArguments;
-    }
-    const CodecStatus ptr_st =
-        DecodePlanHandle::Impl::validate_decode_ptrs(shards, erased_mask, cfg_.N, cfg_.K, shard_bytes, mode);
-    if (ptr_st != CodecStatus::Ok) {
-        return ptr_st;
+    bool done_early = false;
+    if (const CodecStatus pst = preflight_r2b_decode_plan(
+            impl_.get(), cfg_, plan.impl.get(), shards, erased_mask, shard_bytes, workspace, mode, done_early);
+        pst != CodecStatus::Ok || done_early) {
+        return pst;
     }
     const auto& p = *plan.impl;
-    if (p.owner != impl_.get() || p.expected_erased.size() != cfg_.N ||
-        !DecodePlanHandle::Impl::mask_matches(erased_mask, p.expected_erased.data(), cfg_.N)) {
-        return CodecStatus::InvalidArguments;
-    }
-    if (p.erased_data_cnt + p.erased_par_cnt > cfg_.M) return CodecStatus::TooManyErasures;
-    if (p.erased_data_cnt + p.erased_par_cnt == 0u || shard_bytes == 0u) return CodecStatus::Ok;
-    if (p.erased_data_cnt == 0u && mode == DecodeMode::RecoverDataOnly) {
-        return CodecStatus::Ok;
-    }
     if (impl_->profile == LCHProfile::HighRate && impl_->M == 1u) {
         return impl_->exec_raid5_decode(shards, p.raid5_target, shard_bytes, pool);
-    }
-    const size_t meta_bytes = impl_->metadata_scratch_bytes();
-    if (workspace.capacity_bytes() < meta_bytes + impl_->slab_bytes_for_tile(64u)) {
-        return CodecStatus::WorkspaceTooSmall;
-    }
-    if (workspace.data() == nullptr ||
-        (reinterpret_cast<uintptr_t>(workspace.data()) & size_t{63u}) != 0u) {
-        return CodecStatus::UnalignedBuffer;
     }
     if (p.use_single_xor) {
         return impl_->exec_raid5_decode(shards, p.raid5_target, shard_bytes, pool);
@@ -8327,12 +8981,8 @@ CodecStatus Regime2BTowerLCH::decode_with_plan(const DecodePlanHandle& plan,
     }
 
     if (p.use_direct_bary) {
-        const TowerTwiddle* tw_ptrs[kMaxBaryE] = {};
-        for (uint32_t m = 0u; m < p.erased_data_cnt; ++m) {
-            tw_ptrs[m] = p.bary_tw[m].data();
-        }
         return impl_->exec_direct_bary_planned(
-            shards, erased_mask, p.bary_d_erased.data(), p.bary_surv_idx.data(), tw_ptrs,
+            shards, erased_mask, p.bary_d_erased.data(), p.bary_surv_idx.data(), p.bary_tw.data(),
             p.erased_data_cnt, p.erased_par_cnt, shard_bytes, workspace, pool, mode);
     }
     if (p.single_erased_blk != 0u) {
@@ -8344,32 +8994,11 @@ CodecStatus Regime2BTowerLCH::decode_with_plan(const DecodePlanHandle& plan,
                                            workspace, pool, mode);
     }
     if (impl_->profile == LCHProfile::HighRate) {
-        const auto& b0_in =
-            (mode == DecodeMode::RecoverDataOnly) ? p.blk0_items_data : p.blk0_items_all;
-        const uint32_t b0_in_lim =
-            (mode == DecodeMode::RecoverDataOnly) ? p.blk0_out_lim_data : p.blk0_out_lim_all;
-        const auto& b0_out =
-            (mode == DecodeMode::RecoverDataOnly) ? p.blk0_outside_data : p.blk0_outside_all;
-        const uint32_t b0_out_lim = (mode == DecodeMode::RecoverDataOnly)
-                                        ? p.blk0_outside_out_lim_data
-                                        : p.blk0_outside_out_lim_all;
-        return impl_->exec_high_alg5(
-            shards, erased_mask, p.erased_parent.data(), p.blk0_lam_tw.data(), p.high_q,
-            p.high_q_dim, p.high_v, p.high_can_crop_bulk, p.blk0_active_lim, p.high_blocks.data(),
-            p.high_erased_items.empty() ? nullptr : p.high_erased_items.data(), p.last_erased_blk,
-            b0_in.empty() ? nullptr : b0_in.data(), static_cast<uint32_t>(b0_in.size()), b0_in_lim,
-            b0_out.empty() ? nullptr : b0_out.data(), static_cast<uint32_t>(b0_out.size()),
-            b0_out_lim, p.out_par_idx, p.ep_out_bary, p.erased_par_cnt, shard_bytes, workspace,
-            pool, mode);
+        return r2b_decode_plan_highrate(impl_.get(), p, shards, erased_mask, shard_bytes, workspace,
+                                        pool, mode);
     }
     if (impl_->profile == LCHProfile::LowRate) {
-        return impl_->exec_low_alg4(
-            shards, p.erased_parent.data(), p.surv_lam_tw.data(),
-            p.low_erased_data_items.data(), static_cast<uint32_t>(p.low_erased_data_items.size()),
-            p.low_erased_b0_extra_items.data(),
-            static_cast<uint32_t>(p.low_erased_b0_extra_items.size()), p.low_pblks.data(),
-            p.low_erased_par_items.data(), p.last_dirty_par_blk, p.blk0_in_lim,
-            p.blk0_data_out_lim, p.erased_par_cnt, shard_bytes, workspace, pool, mode);
+        return r2b_decode_plan_lowrate(impl_.get(), p, shards, shard_bytes, workspace, pool, mode);
     }
     if (mode == DecodeMode::RecoverDataOnly) {
         return impl_->exec_mid_generic(shards, p.erased_parent.data(), p.surv_lam_tw.data(),

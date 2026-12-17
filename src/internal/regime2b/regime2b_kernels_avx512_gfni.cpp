@@ -5750,42 +5750,54 @@ static CHEETAH_NOINLINE void tower_r8_inv_from_ptrs_512_t(uint8_t* __restrict ds
                                                           uint8_t present_mask,
                                                           const TowerTwiddle* __restrict tw7,
                                                           size_t bytes) noexcept {
-    const uint8_t* s0 = src8[0]; const uint8_t* s1 = src8[1];
-    const uint8_t* s2 = src8[2]; const uint8_t* s3 = src8[3];
-    const uint8_t* s4 = src8[4]; const uint8_t* s5 = src8[5];
-    const uint8_t* s6 = src8[6]; const uint8_t* s7 = src8[7];
-    uint8_t* d0 = dst_base;
-    uint8_t* d1 = d0 + dst_stride;
-    uint8_t* d2 = d1 + dst_stride;
-    uint8_t* d3 = d2 + dst_stride;
-    uint8_t* d4 = d3 + dst_stride;
-    uint8_t* d5 = d4 + dst_stride;
-    uint8_t* d6 = d5 + dst_stride;
-    uint8_t* d7 = d6 + dst_stride;
+    alignas(64) static constexpr uint8_t kZero128[128]{};
+    struct SrcLane128 {
+        const uint8_t* base;
+        size_t mask;
+    };
+    SrcLane128 lanes[8];
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const bool pres = AllPresent || ((present_mask & static_cast<uint8_t>(1u << k)) != 0u);
+        lanes[k] = pres ? SrcLane128{src8[k], ~size_t{0}} : SrcLane128{kZero128, size_t{0}};
+    }
 
-    const __m512i z512 = _mm512_setzero_si512();
-    const PlanarVec64 pz64{z512, z512};
     size_t pos = 0u;
     for (; pos + 128u <= bytes; pos += 128u) {
-        PlanarVec64 a0 = (AllPresent || (present_mask & 0x01u)) ? load_planar_128B(s0 + pos) : pz64;
-        PlanarVec64 a1 = (AllPresent || (present_mask & 0x02u)) ? load_planar_128B(s1 + pos) : pz64;
-        PlanarVec64 a2 = (AllPresent || (present_mask & 0x04u)) ? load_planar_128B(s2 + pos) : pz64;
-        PlanarVec64 a3 = (AllPresent || (present_mask & 0x08u)) ? load_planar_128B(s3 + pos) : pz64;
-        PlanarVec64 a4 = (AllPresent || (present_mask & 0x10u)) ? load_planar_128B(s4 + pos) : pz64;
-        PlanarVec64 a5 = (AllPresent || (present_mask & 0x20u)) ? load_planar_128B(s5 + pos) : pz64;
-        PlanarVec64 a6 = (AllPresent || (present_mask & 0x40u)) ? load_planar_128B(s6 + pos) : pz64;
-        PlanarVec64 a7 = (AllPresent || (present_mask & 0x80u)) ? load_planar_128B(s7 + pos) : pz64;
-        tower_r8_inv_core_512<false, false>(a0, a1, a2, a3, a4, a5, a6, a7, tw7);
-        store_planar_128B(d0 + pos, a0);
-        store_planar_128B(d1 + pos, a1);
-        store_planar_128B(d2 + pos, a2);
-        store_planar_128B(d3 + pos, a3);
-        store_planar_128B(d4 + pos, a4);
-        store_planar_128B(d5 + pos, a5);
-        store_planar_128B(d6 + pos, a6);
-        store_planar_128B(d7 + pos, a7);
+        const SrcLane128* lp = lanes;
+        const TowerTwiddle* tw = tw7;
+        CHEETAH_ASM_KEEP("+r"(lp), "+r"(tw));
+        PlanarVec64 a0 = load_planar_128B(lp[0].base + (pos & lp[0].mask));
+        PlanarVec64 a1 = load_planar_128B(lp[1].base + (pos & lp[1].mask));
+        PlanarVec64 a2 = load_planar_128B(lp[2].base + (pos & lp[2].mask));
+        PlanarVec64 a3 = load_planar_128B(lp[3].base + (pos & lp[3].mask));
+        PlanarVec64 a4 = load_planar_128B(lp[4].base + (pos & lp[4].mask));
+        PlanarVec64 a5 = load_planar_128B(lp[5].base + (pos & lp[5].mask));
+        PlanarVec64 a6 = load_planar_128B(lp[6].base + (pos & lp[6].mask));
+        PlanarVec64 a7 = load_planar_128B(lp[7].base + (pos & lp[7].mask));
+        tower_r8_inv_core_512<false, false>(a0, a1, a2, a3, a4, a5, a6, a7, tw);
+        uint8_t* dp = dst_base + pos;
+        store_planar_128B(dp, a0); dp += dst_stride;
+        store_planar_128B(dp, a1); dp += dst_stride;
+        store_planar_128B(dp, a2); dp += dst_stride;
+        store_planar_128B(dp, a3); dp += dst_stride;
+        store_planar_128B(dp, a4); dp += dst_stride;
+        store_planar_128B(dp, a5); dp += dst_stride;
+        store_planar_128B(dp, a6); dp += dst_stride;
+        store_planar_128B(dp, a7);
     }
     if (pos + 64u <= bytes) {
+        const uint8_t* s0 = src8[0]; const uint8_t* s1 = src8[1];
+        const uint8_t* s2 = src8[2]; const uint8_t* s3 = src8[3];
+        const uint8_t* s4 = src8[4]; const uint8_t* s5 = src8[5];
+        const uint8_t* s6 = src8[6]; const uint8_t* s7 = src8[7];
+        uint8_t* d0 = dst_base;
+        uint8_t* d1 = d0 + dst_stride;
+        uint8_t* d2 = d1 + dst_stride;
+        uint8_t* d3 = d2 + dst_stride;
+        uint8_t* d4 = d3 + dst_stride;
+        uint8_t* d5 = d4 + dst_stride;
+        uint8_t* d6 = d5 + dst_stride;
+        uint8_t* d7 = d6 + dst_stride;
         const __m256i z256 = _mm256_setzero_si256();
         auto ld64 = [&](const uint8_t* sp, uint8_t bit) noexcept -> PlanarVec32 {
             if (AllPresent || (present_mask & bit)) {
@@ -6260,41 +6272,59 @@ static CHEETAH_NOINLINE void bary_accum_4_512_impl(uint8_t* __restrict d0p,
                                                    size_t off,
                                                    size_t len,
                                                    bool first_batch) noexcept {
+    uint8_t* dst_arr[4] = {d0p, d1p, d2p, d3p};
+    const TowerTwiddle* tw_arr[4] = {tw0, tw1, tw2, tw3};
     size_t pos = 0u;
     for (; pos + 128u <= len; pos += 128u) {
+        uint8_t* const* dstp = dst_arr;
+        CHEETAH_ASM_KEEP("+r"(dstp));
         PlanarVec64 a0, a1, a2, a3;
         if (first_batch) {
             const __m512i z = _mm512_setzero_si512();
             a0 = {z, z}; a1 = {z, z}; a2 = {z, z}; a3 = {z, z};
         } else {
-            a0 = load_planar_128B(d0p + pos);
-            a1 = load_planar_128B(d1p + pos);
-            a2 = load_planar_128B(d2p + pos);
-            a3 = load_planar_128B(d3p + pos);
+            a0 = load_planar_128B(dstp[0] + pos);
+            a1 = load_planar_128B(dstp[1] + pos);
+            a2 = load_planar_128B(dstp[2] + pos);
+            a3 = load_planar_128B(dstp[3] + pos);
         }
         const size_t cur = off + pos;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
         for (uint32_t j = 0u; j < count; ++j) {
-            const PlanarVec64 x = load_planar_128B(srcs[j] + cur);
+            const TowerTwiddle* const* twp = tw_arr;
+            const uint8_t* const* sp = srcs;
+            CHEETAH_ASM_KEEP("+r"(twp), "+r"(sp));
+            const PlanarVec64 x = load_planar_128B(sp[j] + cur);
             const __m512i sx = _mm512_xor_si512(x.lo, x.hi);
-            tower_mul_xor_presum_512(a0, x, sx, bcast_u8_512(tw0[j].k0),
-                                     bcast_u8_512(tw0[j].k1), bcast_u8_512(tw0[j].k2));
-            tower_mul_xor_presum_512(a1, x, sx, bcast_u8_512(tw1[j].k0),
-                                     bcast_u8_512(tw1[j].k1), bcast_u8_512(tw1[j].k2));
-            tower_mul_xor_presum_512(a2, x, sx, bcast_u8_512(tw2[j].k0),
-                                     bcast_u8_512(tw2[j].k1), bcast_u8_512(tw2[j].k2));
-            tower_mul_xor_presum_512(a3, x, sx, bcast_u8_512(tw3[j].k0),
-                                     bcast_u8_512(tw3[j].k1), bcast_u8_512(tw3[j].k2));
+            const TowerTwiddle t0 = twp[0][j];
+            const TowerTwiddle t1 = twp[1][j];
+            const TowerTwiddle t2 = twp[2][j];
+            const TowerTwiddle t3 = twp[3][j];
+            tower_mul_xor_presum_512(a0, x, sx, bcast_u8_512(t0.k0),
+                                     bcast_u8_512(t0.k1), bcast_u8_512(t0.k2));
+            tower_mul_xor_presum_512(a1, x, sx, bcast_u8_512(t1.k0),
+                                     bcast_u8_512(t1.k1), bcast_u8_512(t1.k2));
+            tower_mul_xor_presum_512(a2, x, sx, bcast_u8_512(t2.k0),
+                                     bcast_u8_512(t2.k1), bcast_u8_512(t2.k2));
+            tower_mul_xor_presum_512(a3, x, sx, bcast_u8_512(t3.k0),
+                                     bcast_u8_512(t3.k1), bcast_u8_512(t3.k2));
         }
+        dstp = dst_arr;
+        CHEETAH_ASM_KEEP("+r"(dstp));
         if constexpr (UseNt) {
-            stream_planar_128B(d0p + pos, a0);
-            stream_planar_128B(d1p + pos, a1);
-            stream_planar_128B(d2p + pos, a2);
-            stream_planar_128B(d3p + pos, a3);
+            stream_planar_128B(dstp[0] + pos, a0);
+            stream_planar_128B(dstp[1] + pos, a1);
+            stream_planar_128B(dstp[2] + pos, a2);
+            stream_planar_128B(dstp[3] + pos, a3);
         } else {
-            store_planar_128B(d0p + pos, a0);
-            store_planar_128B(d1p + pos, a1);
-            store_planar_128B(d2p + pos, a2);
-            store_planar_128B(d3p + pos, a3);
+            store_planar_128B(dstp[0] + pos, a0);
+            store_planar_128B(dstp[1] + pos, a1);
+            store_planar_128B(dstp[2] + pos, a2);
+            store_planar_128B(dstp[3] + pos, a3);
         }
     }
     if (pos + 64u <= len) {

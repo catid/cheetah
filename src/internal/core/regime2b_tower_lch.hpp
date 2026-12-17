@@ -63,6 +63,12 @@ public:
     explicit Regime2BTowerLCH(const ScheduleConfig& config,
                               bool use_nt_stores = false,
                               LCHProfile force_profile = LCHProfile::Auto);
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
     ~Regime2BTowerLCH() override;
 
     Regime2BTowerLCH(const Regime2BTowerLCH&) = delete;
@@ -74,6 +80,11 @@ public:
     }
     CodecFamily family() const noexcept override { return CodecFamily::Regime2B_TowerLCH; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
+    bool preflight_wire_info(size_t& out_pkt) const noexcept override {
+        if (cfg_.M == 0u) { out_pkt = 0u; return false; }
+        out_pkt = 64u;
+        return true;
+    }
 
     size_t workspace_bytes(size_t shard_bytes) const noexcept override;
     size_t verify_workspace_bytes(size_t shard_bytes) const noexcept override;

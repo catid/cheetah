@@ -1,6 +1,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include "core/regime0_direct.hpp"
+#include "core/shard_layout.hpp"
 #include "regime0_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
@@ -15,23 +16,447 @@ namespace cheetah_core {
 
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
 namespace r0_kns = cheetah_core::r0_avx512_gfni;
-# define CHEETAH_R0_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_avx512_gfni()
 #else
 namespace r0_kns = cheetah_core::r0_gfni;
-# define CHEETAH_R0_SEC_KERNELS() cheetah_core::shard_ec::get_shard_ec_kernels_gfni()
 #endif
+
+namespace {
+struct R0DirectByteCmpSec {
+    CHEETAH_FORCE_INLINE uint8_t xor_cmp_or_reduce(const uint8_t* a,
+                                                  const uint8_t* b,
+                                                  size_t len) const noexcept {
+        return (len != 0u && std::memcmp(a, b, len) != 0) ? uint8_t{1u} : uint8_t{0u};
+    }
+};
+inline constexpr R0DirectByteCmpSec kR0DirectByteCmpSec{};
+}  // namespace
+#define CHEETAH_R0_SEC_KERNELS() kR0DirectByteCmpSec
 
 using r0_kns::copy_shard_avx2;
 using r0_kns::gf256_build_cauchy_merged_repair_gfni;
-using r0_kns::gf256_encode_1pass_pretransposed;
-using r0_kns::gf256_matmul_dispatch_range;
-using r0_kns::gf65536_matmul_dispatch_range;
-using r0_kns::raid5_xor_stripe;
-using r0_kns::raid6_pq_stripe;
-using r0_kns::raid6_solve_two_data_inplace_gfni;
-using r0_kns::solve_two_data_inplace_gf65536_gfni;
 
 namespace {
+
+inline bool all_dsts_aligned64_at(uint8_t* const* dsts,
+                                  uint32_t num_dst,
+                                  size_t offset) noexcept {
+    for (uint32_t r = 0u; r < num_dst; ++r) {
+        if (((reinterpret_cast<uintptr_t>(dsts[r]) + offset) & uintptr_t{63u}) != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline size_t direct_phys_bytes64(size_t shard_bytes) noexcept {
+    if (shard_bytes == 0u) return 0u;
+    return (shard_bytes <= (std::numeric_limits<size_t>::max() - size_t{63u}))
+               ? std::max<size_t>(size_t{64u}, (shard_bytes + size_t{63u}) & ~size_t{63u})
+               : (shard_bytes & ~size_t{63u});
+}
+
+CHEETAH_NOINLINE_NOVEC void raid5_xor_stripe_tail(uint8_t* __restrict dst,
+                                                  const uint8_t* const* __restrict srcs,
+                                                  uint32_t num_src,
+                                                  size_t tail_off,
+                                                  size_t tail,
+                                                  bool first_batch) noexcept {
+    if (num_src == 0u) {
+        if (first_batch) std::memset(dst + tail_off, 0, tail);
+        return;
+    }
+    alignas(64) uint8_t dst_pkt[64]{};
+    alignas(64) uint8_t src_pkts[8][64];
+    const uint8_t* sp[8];
+    for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
+    if (!first_batch) {
+        std::memcpy(dst_pkt, dst + tail_off, tail);
+    }
+    for (uint32_t jb = 0u; jb < num_src; jb += 8u) {
+        const uint32_t jcnt = std::min<uint32_t>(8u, num_src - jb);
+        for (uint32_t u = 0u; u < jcnt; ++u) {
+            std::memcpy(src_pkts[u], srcs[jb + u] + tail_off, tail);
+        }
+        r0_kns::raid5_xor_stripe(dst_pkt, sp, jcnt, 0u, 64u, first_batch && (jb == 0u));
+    }
+    std::memcpy(dst + tail_off, dst_pkt, tail);
+}
+
+inline void raid5_xor_stripe(uint8_t* __restrict dst,
+                             const uint8_t* const* __restrict srcs,
+                             uint32_t num_src,
+                             size_t offset,
+                             size_t len,
+                             bool first_batch) noexcept {
+    const size_t bulk = len & ~size_t{63u};
+    if (bulk > 0u) [[likely]] {
+        r0_kns::raid5_xor_stripe(dst, srcs, num_src, offset, bulk, first_batch);
+    }
+    if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+        raid5_xor_stripe_tail(dst, srcs, num_src, offset + bulk, tail, first_batch);
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC void raid6_pq_stripe_tail(uint8_t* __restrict dst_p,
+                                                 uint8_t* __restrict dst_q,
+                                                 const uint8_t* const* __restrict srcs,
+                                                 const uint8_t* __restrict coefs_q,
+                                                 uint32_t num_src,
+                                                 size_t tail_off,
+                                                 size_t tail,
+                                                 bool first_batch) noexcept {
+    if (num_src == 0u) {
+        if (first_batch) {
+            std::memset(dst_p + tail_off, 0, tail);
+            std::memset(dst_q + tail_off, 0, tail);
+        }
+        return;
+    }
+    alignas(64) uint8_t p_pkt[64]{};
+    alignas(64) uint8_t q_pkt[64]{};
+    alignas(64) uint8_t src_pkts[8][64];
+    const uint8_t* sp[8];
+    for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
+    if (!first_batch) {
+        std::memcpy(p_pkt, dst_p + tail_off, tail);
+        std::memcpy(q_pkt, dst_q + tail_off, tail);
+    }
+    for (uint32_t jb = 0u; jb < num_src; jb += 8u) {
+        const uint32_t jcnt = std::min<uint32_t>(8u, num_src - jb);
+        for (uint32_t u = 0u; u < jcnt; ++u) {
+            std::memcpy(src_pkts[u], srcs[jb + u] + tail_off, tail);
+        }
+        r0_kns::raid6_pq_stripe(p_pkt, q_pkt, sp, coefs_q + jb, jcnt, 0u, 64u,
+                                first_batch && (jb == 0u));
+    }
+    std::memcpy(dst_p + tail_off, p_pkt, tail);
+    std::memcpy(dst_q + tail_off, q_pkt, tail);
+}
+
+inline void raid6_pq_stripe(uint8_t* __restrict dst_p,
+                            uint8_t* __restrict dst_q,
+                            const uint8_t* const* __restrict srcs,
+                            const uint8_t* __restrict coefs_q,
+                            uint32_t num_src,
+                            size_t offset,
+                            size_t len,
+                            bool first_batch) noexcept {
+    const size_t bulk = len & ~size_t{63u};
+    if (bulk > 0u) [[likely]] {
+        r0_kns::raid6_pq_stripe(dst_p, dst_q, srcs, coefs_q, num_src, offset, bulk, first_batch);
+    }
+    if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+        raid6_pq_stripe_tail(dst_p, dst_q, srcs, coefs_q, num_src, offset + bulk, tail,
+                             first_batch);
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC void raid6_solve_two_data_inplace_tail(uint8_t* __restrict buf_a,
+                                                              uint8_t* __restrict buf_b,
+                                                              uint8_t coef_a_sp,
+                                                              uint8_t coef_inv_diff,
+                                                              size_t tail_off,
+                                                              size_t tail) noexcept {
+    alignas(64) uint8_t a_pkt[64]{};
+    alignas(64) uint8_t b_pkt[64]{};
+    std::memcpy(a_pkt, buf_a + tail_off, tail);
+    std::memcpy(b_pkt, buf_b + tail_off, tail);
+    r0_kns::raid6_solve_two_data_inplace_gfni(a_pkt, b_pkt, coef_a_sp, coef_inv_diff, 0u, 64u);
+    std::memcpy(buf_a + tail_off, a_pkt, tail);
+    std::memcpy(buf_b + tail_off, b_pkt, tail);
+}
+
+inline void raid6_solve_two_data_inplace_gfni(uint8_t* __restrict buf_a,
+                                              uint8_t* __restrict buf_b,
+                                              uint8_t coef_a_sp,
+                                              uint8_t coef_inv_diff,
+                                              size_t offset,
+                                              size_t len) noexcept {
+    const size_t bulk = len & ~size_t{63u};
+    if (bulk > 0u) [[likely]] {
+        r0_kns::raid6_solve_two_data_inplace_gfni(buf_a, buf_b, coef_a_sp, coef_inv_diff, offset,
+                                                  bulk);
+    }
+    if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+        raid6_solve_two_data_inplace_tail(buf_a, buf_b, coef_a_sp, coef_inv_diff, offset + bulk,
+                                          tail);
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC void solve_two_data_inplace_gf65536_tail(uint8_t* __restrict buf_a,
+                                                                uint8_t* __restrict buf_b,
+                                                                uint16_t coef_a_sp,
+                                                                uint16_t coef_inv_diff,
+                                                                uint8_t alpha,
+                                                                bool planar_altmap,
+                                                                size_t tail_off,
+                                                                size_t tail) noexcept {
+    const ShardTailLayout tl = make_shard_tail_layout(tail, uint8_t{2u}, uint8_t{64u}, planar_altmap);
+    alignas(64) uint8_t a_pkt[64];
+    alignas(64) uint8_t b_pkt[64];
+    stage_tail_in(a_pkt, buf_a + tail_off, tl);
+    stage_tail_in(b_pkt, buf_b + tail_off, tl);
+    r0_kns::solve_two_data_inplace_gf65536_gfni(a_pkt, b_pkt, coef_a_sp, coef_inv_diff, alpha,
+                                                planar_altmap, 0u, 64u);
+    commit_tail_out(buf_a + tail_off, a_pkt, tl);
+    commit_tail_out(buf_b + tail_off, b_pkt, tl);
+}
+
+inline void solve_two_data_inplace_gf65536_gfni(uint8_t* __restrict buf_a,
+                                                uint8_t* __restrict buf_b,
+                                                uint16_t coef_a_sp,
+                                                uint16_t coef_inv_diff,
+                                                uint8_t alpha,
+                                                bool planar_altmap,
+                                                size_t offset,
+                                                size_t len) noexcept {
+    const size_t bulk = len & ~size_t{63u};
+    if (bulk > 0u) [[likely]] {
+        r0_kns::solve_two_data_inplace_gf65536_gfni(buf_a, buf_b, coef_a_sp, coef_inv_diff, alpha,
+                                                    planar_altmap, offset, bulk);
+    }
+    if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+        solve_two_data_inplace_gf65536_tail(buf_a, buf_b, coef_a_sp, coef_inv_diff, alpha,
+                                            planar_altmap, offset + bulk, tail);
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC void gf256_matmul_dispatch_range_tail(uint8_t* const* dsts,
+                                                             uint32_t num_dst,
+                                                             const uint8_t* const* srcs,
+                                                             uint32_t num_src,
+                                                             const uint8_t* row_major_mat,
+                                                             size_t tail_off,
+                                                             size_t tail,
+                                                             bool row0_is_ones,
+                                                             bool col0_is_ones) noexcept {
+    if (num_dst == 0u) return;
+    if (num_src == 0u) {
+        for (uint32_t r = 0u; r < num_dst; ++r) {
+            std::memset(dsts[r] + tail_off, 0, tail);
+        }
+        return;
+    }
+    alignas(64) uint8_t src_pkts[8][64];
+    alignas(64) uint8_t dst_pkts[4][64];
+    alignas(64) uint8_t tmp_pkts[4][64];
+    uint8_t sub_mat[4 * 8];
+    const uint8_t* sp[8];
+    uint8_t* dp[4];
+    uint8_t* tp[4];
+    for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        dp[r] = dst_pkts[r];
+        tp[r] = tmp_pkts[r];
+    }
+    for (uint32_t r0 = 0u; r0 < num_dst; r0 += 4u) {
+        const uint32_t rcnt = std::min<uint32_t>(4u, num_dst - r0);
+        for (uint32_t jb = 0u; jb < num_src; jb += 8u) {
+            const uint32_t jcnt = std::min<uint32_t>(8u, num_src - jb);
+            for (uint32_t u = 0u; u < jcnt; ++u) {
+                std::memcpy(src_pkts[u], srcs[jb + u] + tail_off, tail);
+            }
+            for (uint32_t r = 0u; r < rcnt; ++r) {
+                std::memcpy(sub_mat + static_cast<size_t>(r) * jcnt,
+                            row_major_mat + static_cast<size_t>(r0 + r) * num_src + jb, jcnt);
+            }
+            r0_kns::gf256_matmul_dispatch_range(
+                (jb == 0u) ? dp : tp, rcnt, sp, jcnt, sub_mat, 0u, 64u, 64u,
+                /*row0_is_ones=*/(r0 == 0u && row0_is_ones),
+                /*col0_is_ones=*/(jb == 0u && col0_is_ones),
+                /*nt_store=*/false);
+            if (jb > 0u) {
+                for (uint32_t r = 0u; r < rcnt; ++r) {
+                    for (size_t b = 0u; b < tail; ++b) {
+                        dst_pkts[r][b] ^= tmp_pkts[r][b];
+                    }
+                }
+            }
+        }
+        for (uint32_t r = 0u; r < rcnt; ++r) {
+            std::memcpy(dsts[r0 + r] + tail_off, dst_pkts[r], tail);
+        }
+    }
+}
+
+inline void gf256_matmul_dispatch_range(uint8_t* const* dsts,
+                                        uint32_t num_dst,
+                                        const uint8_t* const* srcs,
+                                        uint32_t num_src,
+                                        const uint8_t* row_major_mat,
+                                        size_t offset,
+                                        size_t len,
+                                        size_t chunk_bytes,
+                                        bool row0_is_ones = false,
+                                        bool col0_is_ones = false,
+                                        bool nt_store = false) noexcept {
+    const size_t bulk = len & ~size_t{63u};
+    if (bulk > 0u) [[likely]] {
+        const bool eff_nt = nt_store && all_dsts_aligned64_at(dsts, num_dst, offset);
+        r0_kns::gf256_matmul_dispatch_range(dsts, num_dst, srcs, num_src, row_major_mat, offset,
+                                            bulk, chunk_bytes, row0_is_ones, col0_is_ones, eff_nt);
+    }
+    if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+        gf256_matmul_dispatch_range_tail(dsts, num_dst, srcs, num_src, row_major_mat,
+                                         offset + bulk, tail, row0_is_ones, col0_is_ones);
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC void gf256_encode_1pass_pretransposed_tail(
+    uint8_t* const* __restrict dsts,
+    uint32_t num_dst,
+    const uint8_t* const* __restrict srcs,
+    uint32_t num_src,
+    const uint8_t* __restrict col_mat,
+    size_t tail_off,
+    size_t tail,
+    bool row0_is_ones,
+    bool col0_is_ones) noexcept {
+    if (num_dst == 0u) return;
+    if (num_src == 0u) {
+        for (uint32_t r = 0u; r < num_dst; ++r) {
+            std::memset(dsts[r] + tail_off, 0, tail);
+        }
+        return;
+    }
+    alignas(64) uint8_t src_pkts[8][64];
+    alignas(64) uint8_t dst_pkts[16][64];
+    alignas(64) uint8_t tmp_pkts[16][64];
+    const uint8_t* sp[8];
+    uint8_t* dp[16];
+    uint8_t* tp[16];
+    for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
+    for (uint32_t r = 0u; r < 16u; ++r) {
+        dp[r] = dst_pkts[r];
+        tp[r] = tmp_pkts[r];
+    }
+    for (uint32_t jb = 0u; jb < num_src; jb += 8u) {
+        const uint32_t jcnt = std::min<uint32_t>(8u, num_src - jb);
+        for (uint32_t u = 0u; u < jcnt; ++u) {
+            std::memcpy(src_pkts[u], srcs[jb + u] + tail_off, tail);
+        }
+        r0_kns::gf256_encode_1pass_pretransposed(
+            (jb == 0u) ? dp : tp, num_dst, sp, jcnt,
+            col_mat + static_cast<size_t>(jb) * num_dst, 0u, 64u,
+            row0_is_ones, (jb == 0u) && col0_is_ones);
+        if (jb > 0u) {
+            for (uint32_t r = 0u; r < num_dst; ++r) {
+                for (size_t b = 0u; b < tail; ++b) {
+                    dst_pkts[r][b] ^= tmp_pkts[r][b];
+                }
+            }
+        }
+    }
+    for (uint32_t r = 0u; r < num_dst; ++r) {
+        std::memcpy(dsts[r] + tail_off, dst_pkts[r], tail);
+    }
+}
+
+inline void gf256_encode_1pass_pretransposed(uint8_t* const* __restrict dsts,
+                                             uint32_t num_dst,
+                                             const uint8_t* const* __restrict srcs,
+                                             uint32_t num_src,
+                                             const uint8_t* __restrict col_mat,
+                                             size_t offset,
+                                             size_t len,
+                                             bool row0_is_ones,
+                                             bool col0_is_ones) noexcept {
+    const size_t bulk = len & ~size_t{63u};
+    if (bulk > 0u) [[likely]] {
+        r0_kns::gf256_encode_1pass_pretransposed(dsts, num_dst, srcs, num_src, col_mat, offset,
+                                                 bulk, row0_is_ones, col0_is_ones);
+    }
+    if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+        gf256_encode_1pass_pretransposed_tail(dsts, num_dst, srcs, num_src, col_mat, offset + bulk,
+                                              tail, row0_is_ones, col0_is_ones);
+    }
+}
+
+CHEETAH_NOINLINE_NOVEC void gf65536_matmul_dispatch_range_tail(uint8_t* const* dsts,
+                                                               uint32_t num_dst,
+                                                               const uint8_t* const* srcs,
+                                                               uint32_t num_src,
+                                                               const uint16_t* row_major_mat,
+                                                               uint8_t alpha,
+                                                               size_t tail_off,
+                                                               size_t tail,
+                                                               bool planar_altmap,
+                                                               bool row0_is_ones,
+                                                               bool col0_is_ones) noexcept {
+    if (num_dst == 0u) return;
+    if (num_src == 0u) {
+        for (uint32_t r = 0u; r < num_dst; ++r) {
+            std::memset(dsts[r] + tail_off, 0, tail);
+        }
+        return;
+    }
+    const ShardTailLayout tl = make_shard_tail_layout(tail, uint8_t{2u}, uint8_t{64u}, planar_altmap);
+    alignas(64) uint8_t src_pkts[8][64];
+    alignas(64) uint8_t dst_pkts[4][64];
+    alignas(64) uint8_t tmp_pkts[4][64];
+    uint16_t sub_mat[4 * 8];
+    const uint8_t* sp[8];
+    uint8_t* dp[4];
+    uint8_t* tp[4];
+    for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        dp[r] = dst_pkts[r];
+        tp[r] = tmp_pkts[r];
+    }
+    for (uint32_t r0 = 0u; r0 < num_dst; r0 += 4u) {
+        const uint32_t rcnt = std::min<uint32_t>(4u, num_dst - r0);
+        for (uint32_t jb = 0u; jb < num_src; jb += 8u) {
+            const uint32_t jcnt = std::min<uint32_t>(8u, num_src - jb);
+            for (uint32_t u = 0u; u < jcnt; ++u) {
+                stage_tail_in(src_pkts[u], srcs[jb + u] + tail_off, tl);
+            }
+            for (uint32_t r = 0u; r < rcnt; ++r) {
+                std::memcpy(sub_mat + static_cast<size_t>(r) * jcnt,
+                            row_major_mat + static_cast<size_t>(r0 + r) * num_src + jb,
+                            static_cast<size_t>(jcnt) * sizeof(uint16_t));
+            }
+            r0_kns::gf65536_matmul_dispatch_range(
+                (jb == 0u) ? dp : tp, rcnt, sp, jcnt, sub_mat, alpha, 0u, 64u, planar_altmap, 64u,
+                /*row0_is_ones=*/(r0 == 0u && row0_is_ones),
+                /*col0_is_ones=*/(jb == 0u && col0_is_ones));
+            if (jb > 0u) {
+                for (uint32_t r = 0u; r < rcnt; ++r) {
+                    for (size_t b = 0u; b < 64u; ++b) {
+                        dst_pkts[r][b] ^= tmp_pkts[r][b];
+                    }
+                }
+            }
+        }
+        for (uint32_t r = 0u; r < rcnt; ++r) {
+            commit_tail_out(dsts[r0 + r] + tail_off, dst_pkts[r], tl);
+        }
+    }
+}
+
+inline void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
+                                          uint32_t num_dst,
+                                          const uint8_t* const* srcs,
+                                          uint32_t num_src,
+                                          const uint16_t* row_major_mat,
+                                          uint8_t alpha,
+                                          size_t offset,
+                                          size_t len,
+                                          bool planar_altmap,
+                                          size_t chunk_bytes,
+                                          bool row0_is_ones = false,
+                                          bool col0_is_ones = false) noexcept {
+    const size_t bulk = len & ~size_t{63u};
+    if (bulk > 0u) [[likely]] {
+        r0_kns::gf65536_matmul_dispatch_range(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
+                                              offset, bulk, planar_altmap, chunk_bytes,
+                                              row0_is_ones, col0_is_ones);
+    }
+    if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
+        gf65536_matmul_dispatch_range_tail(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
+                                           offset + bulk, tail, planar_altmap, row0_is_ones,
+                                           col0_is_ones);
+    }
+}
 
 // Explicit #1909 normalized-Cauchy row-0 / col-0 all-ones checks.
 CHEETAH_NOINLINE_NOVEC bool direct_row0_all_ones_u8(const std::vector<uint8_t>& mat,
@@ -642,18 +1067,28 @@ inline uint32_t compute_direct_active_threads(uint32_t K,
 }
 
 template <typename Fn>
-void dispatch_subset_chunks(PinnedThreadPool* pool,
-                            uint32_t active_t,
-                            size_t total_chunks,
-                            Fn&& fn) {
+CHEETAH_NOINLINE void r0_invoke_1t_range(const Fn& fn, size_t a, size_t b) {
+    fn(a, b);
+}
+
+template <typename Fn>
+CHEETAH_NOINLINE void r0_invoke_1t_matmul(const Fn& fn, uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+    fn(r0, rcnt, off, len);
+}
+
+template <typename Fn>
+CHEETAH_NOINLINE void dispatch_subset_chunks(PinnedThreadPool* pool,
+                                             uint32_t active_t,
+                                             size_t total_chunks,
+                                             Fn&& fn) {
     if (total_chunks == 0u) return;
     if (!pool || active_t <= 1u || total_chunks <= 1u) {
-        fn(size_t{0}, total_chunks);
+        r0_invoke_1t_range(fn, size_t{0}, total_chunks);
         return;
     }
-    // True CCD-aware subset dispatch: notifies and joins ONLY participating workers!
-    pool->dispatch_subset_chunks(total_chunks, active_t, [&](uint32_t, size_t sb, size_t se) {
-        if (sb < se) fn(sb, se);
+    const Fn* fn_ptr = &fn;
+    pool->dispatch_subset_chunks(total_chunks, active_t, [fn_ptr](uint32_t, size_t sb, size_t se) {
+        if (sb < se) (*fn_ptr)(sb, se);
     });
 }
 
@@ -663,25 +1098,29 @@ void run_stripe_parallel_active(uint32_t active_t, size_t shard_bytes, PinnedThr
         return;
     }
     if (!pool || active_t <= 1u) [[likely]] {
-        fn(size_t{0}, shard_bytes);
+        r0_invoke_1t_range(fn, size_t{0}, shard_bytes);
         return;
     }
-    // Group S >= 1 MiB into 4 KiB page-aligned chunks and S in [64 KiB, 1 MiB) into 512 B
-    // (8-cache-line) chunks so 63T/20T/14T partitions stay balanced (<= 1.17x vs 2.00x) and
-    // avoid 2D row-split double source reads, with exact partial-tail support.
     const unsigned unit_shift = (shard_bytes >= size_t{1048576u})
                                     ? 12u
                                     : ((shard_bytes >= size_t{65536u}) ? 9u : 6u);
     const size_t unit_bytes = size_t{1u} << unit_shift;
     const size_t num_units = (shard_bytes + unit_bytes - size_t{1u}) >> unit_shift;
     if (num_units <= 1u) {
-        fn(size_t{0}, shard_bytes);
+        r0_invoke_1t_range(fn, size_t{0}, shard_bytes);
         return;
     }
-    dispatch_subset_chunks(pool, active_t, num_units, [&](size_t sb, size_t se) {
-        const size_t off = sb << unit_shift;
-        const size_t end = std::min(shard_bytes, se << unit_shift);
-        if (off < end) fn(off, end - off);
+    struct StripeLoopCtx {
+        const Fn* fn;
+        size_t shard_bytes;
+        unsigned unit_shift;
+    };
+    const StripeLoopCtx lctx{&fn, shard_bytes, unit_shift};
+    const StripeLoopCtx* lp = &lctx;
+    dispatch_subset_chunks(pool, active_t, num_units, [lp](size_t sb, size_t se) {
+        const size_t off = sb << lp->unit_shift;
+        const size_t end = std::min(lp->shard_bytes, se << lp->unit_shift);
+        if (off < end) (*lp->fn)(off, end - off);
     });
 }
 
@@ -704,12 +1143,12 @@ void run_matmul_2d_parallel_active(uint32_t active_t,
         return;
     }
     if (!pool || active_t <= 1u) [[likely]] {
-        fn(uint32_t{0}, num_dst, size_t{0}, tile_bytes);
+        r0_invoke_1t_matmul(fn, uint32_t{0}, num_dst, size_t{0}, tile_bytes);
         return;
     }
     const size_t nt = static_cast<size_t>(std::min<uint32_t>(active_t, pool->num_threads()));
     if (nt <= 1u) {
-        fn(uint32_t{0}, num_dst, size_t{0}, tile_bytes);
+        r0_invoke_1t_matmul(fn, uint32_t{0}, num_dst, size_t{0}, tile_bytes);
         return;
     }
     const unsigned unit_shift = (tile_bytes >= size_t{1048576u})
@@ -718,35 +1157,47 @@ void run_matmul_2d_parallel_active(uint32_t active_t,
     const size_t unit_bytes = size_t{1u} << unit_shift;
     const size_t num_units = (tile_bytes + unit_bytes - size_t{1u}) >> unit_shift;
     if (num_units <= 1u && num_dst <= 1u) {
-        fn(uint32_t{0}, num_dst, size_t{0}, tile_bytes);
+        r0_invoke_1t_matmul(fn, uint32_t{0}, num_dst, size_t{0}, tile_bytes);
         return;
     }
+    struct MatmulLoopCtx {
+        const Fn* fn;
+        size_t tile_bytes;
+        size_t num_units;
+        uint32_t num_dst;
+        uint32_t want_row_tiles;
+        unsigned unit_shift;
+    };
     if (num_units >= nt || num_dst == 1u) {
+        const MatmulLoopCtx mctx{&fn, tile_bytes, num_units, num_dst, 1u, unit_shift};
+        const MatmulLoopCtx* mp = &mctx;
         dispatch_subset_chunks(pool, static_cast<uint32_t>(nt), num_units,
-                               [&](size_t sb, size_t se) {
-            const size_t off = sb << unit_shift;
-            const size_t end = std::min(tile_bytes, se << unit_shift);
-            if (off < end) fn(uint32_t{0}, num_dst, off, end - off);
+                               [mp](size_t sb, size_t se) {
+            const size_t off = sb << mp->unit_shift;
+            const size_t end = std::min(mp->tile_bytes, se << mp->unit_shift);
+            if (off < end) (*mp->fn)(uint32_t{0}, mp->num_dst, off, end - off);
         });
         return;
     }
     const uint32_t want_row_tiles =
         std::min<uint32_t>(num_dst, static_cast<uint32_t>((nt + num_units - 1u) / num_units));
     const size_t total_tasks = static_cast<size_t>(want_row_tiles) * num_units;
+    const MatmulLoopCtx mctx{&fn, tile_bytes, num_units, num_dst, want_row_tiles, unit_shift};
+    const MatmulLoopCtx* mp = &mctx;
     dispatch_subset_chunks(pool, static_cast<uint32_t>(nt), total_tasks,
-                           [&](size_t tb, size_t te) {
+                           [mp](size_t tb, size_t te) {
         size_t cur = tb;
         while (cur < te) {
-            const uint32_t rt = static_cast<uint32_t>(cur / num_units);
-            const size_t s0 = cur % num_units;
-            const size_t row_end_task = std::min(te, static_cast<size_t>(rt + 1u) * num_units);
+            const uint32_t rt = static_cast<uint32_t>(cur / mp->num_units);
+            const size_t s0 = cur % mp->num_units;
+            const size_t row_end_task = std::min(te, static_cast<size_t>(rt + 1u) * mp->num_units);
             const size_t s1 = s0 + (row_end_task - cur);
-            const uint32_t r0 = (num_dst * rt) / want_row_tiles;
-            const uint32_t r1 = (num_dst * (rt + 1u)) / want_row_tiles;
-            const size_t off = s0 << unit_shift;
-            const size_t end = std::min(tile_bytes, s1 << unit_shift);
+            const uint32_t r0 = (mp->num_dst * rt) / mp->want_row_tiles;
+            const uint32_t r1 = (mp->num_dst * (rt + 1u)) / mp->want_row_tiles;
+            const size_t off = s0 << mp->unit_shift;
+            const size_t end = std::min(mp->tile_bytes, s1 << mp->unit_shift);
             if (r0 < r1 && off < end) {
-                fn(r0, r1 - r0, off, end - off);
+                (*mp->fn)(r0, r1 - r0, off, end - off);
             }
             cur = row_end_task;
         }
@@ -811,7 +1262,7 @@ DirectGF256Scratch layout_direct_gf256_ws(CheckedWorkspaceLayout& lay,
         s.has_syn_buf = (shard_bytes > 0u);
         if (s.has_syn_buf) {
             const size_t base_tile = std::max<size_t>(chunk_bytes, size_t{4096u});
-            s.syn_tile = std::min<size_t>(shard_bytes, base_tile);
+            s.syn_tile = std::min<size_t>(direct_phys_bytes64(shard_bytes), base_tile);
             s.syn_buf = lay.alloc_matrix<uint8_t>(max_ed, s.syn_tile);
         }
     }
@@ -864,7 +1315,7 @@ DirectGF65536Scratch layout_direct_gf65536_ws(CheckedWorkspaceLayout& lay,
         s.has_syn_buf = (shard_bytes > 0u);
         if (s.has_syn_buf) {
             const size_t base_tile = std::max<size_t>(chunk_bytes, size_t{4096u});
-            s.syn_tile = std::min<size_t>(shard_bytes, base_tile);
+            s.syn_tile = std::min<size_t>(direct_phys_bytes64(shard_bytes), base_tile);
             s.syn_buf = lay.alloc_matrix<uint8_t>(max_ed, s.syn_tile);
         }
     }
@@ -1107,7 +1558,7 @@ size_t Regime0DirectGF256::workspace_bytes(size_t shard_bytes) const noexcept {
     if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
     if (cfg_.M < 3u) return ws_prefix_bytes_;
     if (ws_prefix_bytes_ == kWorkspaceOverflow) [[unlikely]] return kWorkspaceOverflow;
-    const size_t syn_tile = std::min<size_t>(shard_bytes, ws_base_tile_);
+    const size_t syn_tile = std::min<size_t>(direct_phys_bytes64(shard_bytes), ws_base_tile_);
     size_t syn_bytes = 0u;
     size_t syn_aligned = 0u;
     size_t total = 0u;
@@ -1129,9 +1580,6 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
                                        size_t shard_bytes,
                                        CodecWorkspace& /*workspace*/,
                                        PinnedThreadPool* pool) const {
-    if ((shard_bytes & 63u) != 0) {
-        return CodecStatus::InvalidArguments;
-    }
     if (cfg_.M == 0 || shard_bytes == 0) {
         return CodecStatus::Ok;
     }
@@ -1140,11 +1588,9 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
     }
     for (uint32_t j = 0; j < cfg_.K; ++j) {
         if (!data_shards[j]) return CodecStatus::InvalidArguments;
-        if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
     }
     for (uint32_t r = 0; r < cfg_.M; ++r) {
         if (!parity_shards[r]) return CodecStatus::InvalidArguments;
-        if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
     }
 
     const size_t cb = cfg_.chunk_bytes;
@@ -1273,7 +1719,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool,
                                        DecodeMode mode) const {
-    if ((shard_bytes & 63u) != 0 || !shards || !erased_mask) {
+    if (!shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
     if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
@@ -1291,9 +1737,6 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
         const bool need = !is_erased || recover_all || (i < cfg_.K);
         if (need) {
             if (!shards[i]) return CodecStatus::InvalidArguments;
-            if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
-                return CodecStatus::UnalignedBuffer;
-            }
         }
     }
     if (erased_count > cfg_.M) {
@@ -1684,10 +2127,11 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                             mrow[sd + a] = acc;
                         }
                     }
-                    const uint8_t* m_src[64];
+                    const uint8_t** m_src = ws_s.srcs_buf;
                     for (uint32_t c = 0; c < sd; ++c) m_src[c] = shards[surv_data[c]];
                     for (uint32_t a = 0; a < ed; ++a) m_src[sd + a] = shards[cfg_.K + surv_parity[a]];
-                    uint8_t* m_dst[16];
+                    uint8_t* m_dst2[2]{};
+                    uint8_t** m_dst = (ws_s.dst_ptrs != nullptr) ? ws_s.dst_ptrs : m_dst2;
                     for (uint32_t b = 0; b < ed; ++b) m_dst[b] = shards[erased_data[b]];
                     for (uint32_t r = 0; r < ep_regen; ++r) m_dst[ed + r] = shards[cfg_.K + erased_parity[r]];
 
@@ -1717,17 +2161,9 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                         });
                     return CodecStatus::Ok;
                 };
-                CodecStatus merged_st = CodecStatus::Ok;
-                if (cfg_.K <= 32u && total_dst <= 8u) {
-                    alignas(64) uint8_t merged_mat_small[8u * 32u];
-                    merged_st = run_merged_with_buf(merged_mat_small);
-                } else {
-                    auto run_ext = [&]() CHEETAH_NOINLINE_NOVEC -> CodecStatus {
-                        alignas(64) uint8_t merged_mat_ext[16u * 64u];
-                        return run_merged_with_buf(merged_mat_ext);
-                    };
-                    merged_st = run_ext();
-                }
+                uint8_t merged_mat_m2[2u * 64u];
+                uint8_t* merged_buf = (ws_s.syn_mat != nullptr) ? ws_s.syn_mat : merged_mat_m2;
+                const CodecStatus merged_st = run_merged_with_buf(merged_buf);
                 if (merged_st != CodecStatus::Ok) {
                     return merged_st;
                 }
@@ -1784,15 +2220,15 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                     const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool, ed);
                     const bool use_two_phase =
                         has_syn_buf &&
-                        (ed > 32u ||
+                        (ed > 16u ||
                          (active_t > 1u && (shard_bytes / 64u) < active_t && ed > 1u));
                     if (!use_two_phase) {
-                        // 1D fused L1d-local syndrome + B^{-1} solve (ed <= 32, stack-only, zero allocs!).
+                        // 1D fused L1d-local syndrome + B^{-1} solve (ed <= 16, stack-only, zero allocs!).
                         run_stripe_parallel_active(active_t, shard_bytes, pool, [&](size_t off, size_t len) {
-                            constexpr size_t kSub = 256;
-                            alignas(64) uint8_t stack_syn[32u * kSub];
-                            uint8_t* dst_sub_ptrs[32];
-                            const uint8_t* syn_ptrs[32];
+                            constexpr size_t kSub = 64;
+                            alignas(64) uint8_t stack_syn[16u * kSub];
+                            uint8_t* dst_sub_ptrs[16];
+                            const uint8_t* syn_ptrs[16];
 
                             for (size_t outer = 0; outer < len; outer += cb) {
                                 const size_t olen = std::min(cb, len - outer);
@@ -1918,7 +2354,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                                              PinnedThreadPool* pool,
                                              bool prevalidated) const {
     out_match = false;
-    if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
+    if (!original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
@@ -1929,11 +2365,9 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
     if (!prevalidated) {
         for (uint32_t j = 0u; j < cfg_.K; ++j) {
             if (!original_data[j]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
         }
         for (uint32_t r = 0u; r < cfg_.M; ++r) {
             if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
         }
     }
 
@@ -1960,7 +2394,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
             return CodecStatus::Ok;
         }
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
-            constexpr size_t kSub = 4096u;
+            constexpr size_t kSub = 1024u;
             alignas(64) uint8_t tmp[kSub];
             const uint8_t* bsrcs[kSourceBatch];
             for (size_t sub = 0u; sub < len; ) {
@@ -1989,7 +2423,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
         const auto* p_rec = static_cast<const uint8_t*>(recovery_data[0]);
         const auto* q_rec = static_cast<const uint8_t*>(recovery_data[1]);
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
-            constexpr size_t kSub = 4096u;
+            constexpr size_t kSub = 512u;
             alignas(64) uint8_t tmp_p[kSub];
             alignas(64) uint8_t tmp_q[kSub];
             const uint8_t* bsrcs[kSourceBatch];
@@ -2020,29 +2454,58 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
     // Single parallel dispatch over full shard_bytes (OPT-1): 100% stack-resident (0B WS!).
     run_matmul_2d_parallel(
         cfg_.K, cfg_.M, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-            constexpr uint32_t kMaxRows = 12u;
-            const size_t sub_bytes = (rcnt <= 4u) ? size_t{1024u} : size_t{512u};
-            const uint32_t n_slots = std::min<uint32_t>(kMaxRows, rcnt);
-            alignas(64) uint8_t tmp[kMaxRows * size_t{512u}];
+            constexpr uint32_t kMaxRows = 4u;
+            constexpr size_t kSub = 128u;
+            constexpr uint32_t kSrcBatch = 24u;
+            alignas(64) uint8_t acc[kMaxRows * kSub];
+            alignas(64) uint8_t tmp[kMaxRows * kSub];
+            uint8_t sub_mat[kMaxRows * kSrcBatch];
+            const uint8_t* wsrcs[kSrcBatch];
             uint8_t* dsts[kMaxRows];
-            for (uint32_t u = 0u; u < n_slots; ++u) dsts[u] = tmp + u * sub_bytes;
-            const uint8_t* wsrcs[256];
+            uint8_t* tdsts[kMaxRows];
+            for (uint32_t u = 0u; u < kMaxRows; ++u) {
+                dsts[u] = acc + u * kSub;
+                tdsts[u] = tmp + u * kSub;
+            }
             for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                const size_t slen = std::min(sub_bytes, len - sub);
+                const size_t slen = std::min(kSub, len - sub);
                 const size_t cur = off + sub;
-                for (uint32_t j = 0u; j < cfg_.K; ++j) {
-                    wsrcs[j] = static_cast<const uint8_t*>(original_data[j]) + cur;
-                }
                 for (uint32_t dr = 0u; dr < rcnt; dr += kMaxRows) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const uint32_t rows = std::min<uint32_t>(kMaxRows, rcnt - dr);
                     const uint32_t r_abs = r0 + dr;
-                    gf256_matmul_dispatch_range(
-                        dsts, rows, wsrcs, cfg_.K,
-                        parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, 0u, slen,
-                        sub_bytes, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
-                        /*col0_is_ones=*/col0_ones_);
+                    if (cfg_.K <= kSrcBatch) {
+                        for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                            wsrcs[j] = static_cast<const uint8_t*>(original_data[j]) + cur;
+                        }
+                        gf256_matmul_dispatch_range(
+                            dsts, rows, wsrcs, cfg_.K,
+                            parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, 0u, slen,
+                            kSub, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
+                            /*col0_is_ones=*/col0_ones_);
+                    } else {
+                        for (uint32_t jb = 0u; jb < cfg_.K; jb += kSrcBatch) {
+                            const uint32_t jcnt = std::min<uint32_t>(kSrcBatch, cfg_.K - jb);
+                            for (uint32_t u = 0u; u < jcnt; ++u) {
+                                wsrcs[u] = static_cast<const uint8_t*>(original_data[jb + u]) + cur;
+                            }
+                            for (uint32_t u = 0u; u < rows; ++u) {
+                                std::memcpy(sub_mat + static_cast<size_t>(u) * jcnt,
+                                            parity_mat_.data() + static_cast<size_t>(r_abs + u) * cfg_.K + jb,
+                                            jcnt);
+                            }
+                            gf256_matmul_dispatch_range(
+                                (jb == 0u) ? dsts : tdsts, rows, wsrcs, jcnt, sub_mat, 0u, slen,
+                                kSub, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
+                                /*col0_is_ones=*/(jb == 0u && col0_ones_));
+                            if (jb > 0u) {
+                                for (uint32_t u = 0u; u < rows; ++u) {
+                                    for (size_t b = 0u; b < slen; ++b) dsts[u][b] ^= tdsts[u][b];
+                                }
+                            }
+                        }
+                    }
                     for (uint32_t u = 0u; u < rows; ++u) {
                         const auto* rec_u =
                             static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
@@ -2066,19 +2529,13 @@ CodecStatus Regime0DirectGF256::encode_slice_zero_null(const void* const* data_s
                                                        CodecWorkspace& workspace,
                                                        PinnedThreadPool* pool) const {
     size_t slice_end = 0u;
-    if ((slice_bytes & 63u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out ||
+    if ((byte_offset & 63u) != 0u || !data_shards || !parity_out ||
         !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
-    for (uint32_t j = 0u; j < cfg_.K; ++j) {
-        if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
-            return CodecStatus::UnalignedBuffer;
-        }
-    }
     for (uint32_t r = 0u; r < cfg_.M; ++r) {
         if (!parity_out[r]) return CodecStatus::InvalidArguments;
-        if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
     }
 
     const size_t req_ws = workspace_bytes(slice_bytes);
@@ -2268,7 +2725,7 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
                                          size_t shard_bytes,
                                          CodecWorkspace& /*workspace*/,
                                          PinnedThreadPool* pool) const {
-    if ((shard_bytes & 63u) != 0) {
+    if ((shard_bytes & 1u) != 0u) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0 || shard_bytes == 0) {
@@ -2279,11 +2736,9 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
     }
     for (uint32_t j = 0; j < cfg_.K; ++j) {
         if (!data_shards[j]) return CodecStatus::InvalidArguments;
-        if (!is_aligned64_ptr(data_shards[j])) return CodecStatus::UnalignedBuffer;
     }
     for (uint32_t r = 0; r < cfg_.M; ++r) {
         if (!parity_shards[r]) return CodecStatus::InvalidArguments;
-        if (!is_aligned64_ptr(parity_shards[r])) return CodecStatus::UnalignedBuffer;
     }
 
     const size_t cb = cfg_.chunk_bytes;
@@ -2363,7 +2818,7 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                                          CodecWorkspace& workspace,
                                          PinnedThreadPool* pool,
                                          DecodeMode mode) const {
-    if ((shard_bytes & 63u) != 0 || !shards || !erased_mask) {
+    if ((shard_bytes & 1u) != 0u || !shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
     if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
@@ -2381,9 +2836,6 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
         const bool need = !is_erased || recover_all || (i < cfg_.K);
         if (need) {
             if (!shards[i]) return CodecStatus::InvalidArguments;
-            if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
-                return CodecStatus::UnalignedBuffer;
-            }
         }
     }
     if (erased_count > cfg_.M) {
@@ -2614,14 +3066,14 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                 const uint32_t active_t = compute_direct_active_threads(cfg_.K, shard_bytes, pool, ed);
                 const bool use_two_phase =
                     has_syn_buf &&
-                    (ed > 32u ||
+                    (ed > 16u ||
                      (active_t > 1u && (shard_bytes / 64u) < active_t && ed > 1u));
                 if (!use_two_phase) {
                     run_stripe_parallel_active(active_t, shard_bytes, pool, [&](size_t off, size_t len) {
-                        constexpr size_t kSub = 256;
-                        alignas(64) uint8_t stack_syn[32u * kSub];
-                        uint8_t* dst_sub_ptrs[32];
-                        const uint8_t* syn_ptrs[32];
+                        constexpr size_t kSub = 64;
+                        alignas(64) uint8_t stack_syn[16u * kSub];
+                        uint8_t* dst_sub_ptrs[16];
+                        const uint8_t* syn_ptrs[16];
 
                         for (size_t outer = 0; outer < len; outer += cb) {
                             const size_t olen = std::min(cb, len - outer);
@@ -2747,7 +3199,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                                                PinnedThreadPool* pool,
                                                bool prevalidated) const {
     out_match = false;
-    if ((shard_bytes & 63u) != 0u || !original_data || !recovery_data) {
+    if ((shard_bytes & 1u) != 0u || !original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u) return CodecStatus::UnsupportedConfig;
@@ -2758,11 +3210,9 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
     if (!prevalidated) {
         for (uint32_t j = 0u; j < cfg_.K; ++j) {
             if (!original_data[j]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(original_data[j])) return CodecStatus::UnalignedBuffer;
         }
         for (uint32_t r = 0u; r < cfg_.M; ++r) {
             if (!recovery_data[r]) return CodecStatus::InvalidArguments;
-            if (!is_aligned64_ptr(recovery_data[r])) return CodecStatus::UnalignedBuffer;
         }
     }
 
@@ -2789,7 +3239,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
             return CodecStatus::Ok;
         }
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
-            constexpr size_t kSub = 4096u;
+            constexpr size_t kSub = 1024u;
             alignas(64) uint8_t tmp[kSub];
             const uint8_t* bsrcs[kSourceBatch];
             for (size_t sub = 0u; sub < len; ) {
@@ -2819,28 +3269,60 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
         run_matmul_2d_parallel(
             cfg_.K, cfg_.M, shard_bytes, pool,
             [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                constexpr uint32_t kMaxRows = 5u;
-                constexpr size_t kSub = 256u;
+                constexpr uint32_t kMaxRows = 4u;
+                constexpr size_t kSub = 128u;
+                constexpr uint32_t kSrcBatch = 16u;
+                alignas(64) uint8_t acc[kMaxRows * kSub];
                 alignas(64) uint8_t tmp[kMaxRows * kSub];
+                uint16_t sub_mat[kMaxRows * kSrcBatch];
+                const uint8_t* wsrcs[kSrcBatch];
                 uint8_t* dst5[kMaxRows];
-                for (uint32_t u = 0u; u < kMaxRows; ++u) dst5[u] = tmp + u * kSub;
-                const uint8_t* wsrcs[kDirectGF16VerifyStackMaxK];
+                uint8_t* tdst5[kMaxRows];
+                for (uint32_t u = 0u; u < kMaxRows; ++u) {
+                    dst5[u] = acc + u * kSub;
+                    tdst5[u] = tmp + u * kSub;
+                }
                 for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(kSub, len - sub);
                     const size_t cur = off + sub;
-                    for (uint32_t j = 0u; j < cfg_.K; ++j) {
-                        wsrcs[j] = static_cast<const uint8_t*>(original_data[j]) + cur;
-                    }
                     for (uint32_t dr = 0u; dr < rcnt; dr += kMaxRows) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                         const uint32_t rows = std::min<uint32_t>(kMaxRows, rcnt - dr);
                         const uint32_t r_abs = r0 + dr;
-                        gf65536_matmul_dispatch_range(
-                            dst5, rows, wsrcs, cfg_.K,
-                            parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, alpha_, 0u,
-                            slen, planar_altmap_, kSub, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
-                            /*col0_is_ones=*/col0_ones_);
+                        if (cfg_.K <= kSrcBatch) {
+                            for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                                wsrcs[j] = static_cast<const uint8_t*>(original_data[j]) + cur;
+                            }
+                            gf65536_matmul_dispatch_range(
+                                dst5, rows, wsrcs, cfg_.K,
+                                parity_mat_.data() + static_cast<size_t>(r_abs) * cfg_.K, alpha_, 0u,
+                                slen, planar_altmap_, kSub, /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
+                                /*col0_is_ones=*/col0_ones_);
+                        } else {
+                            for (uint32_t jb = 0u; jb < cfg_.K; jb += kSrcBatch) {
+                                const uint32_t jcnt = std::min<uint32_t>(kSrcBatch, cfg_.K - jb);
+                                for (uint32_t u = 0u; u < jcnt; ++u) {
+                                    wsrcs[u] = static_cast<const uint8_t*>(original_data[jb + u]) + cur;
+                                }
+                                for (uint32_t u = 0u; u < rows; ++u) {
+                                    std::memcpy(
+                                        sub_mat + static_cast<size_t>(u) * jcnt,
+                                        parity_mat_.data() + static_cast<size_t>(r_abs + u) * cfg_.K + jb,
+                                        static_cast<size_t>(jcnt) * sizeof(uint16_t));
+                                }
+                                gf65536_matmul_dispatch_range(
+                                    (jb == 0u) ? dst5 : tdst5, rows, wsrcs, jcnt, sub_mat, alpha_, 0u,
+                                    slen, planar_altmap_, kSub,
+                                    /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
+                                    /*col0_is_ones=*/(jb == 0u && col0_ones_));
+                                if (jb > 0u) {
+                                    for (uint32_t u = 0u; u < rows; ++u) {
+                                        for (size_t b = 0u; b < slen; ++b) dst5[u][b] ^= tdst5[u][b];
+                                    }
+                                }
+                            }
+                        }
                         for (uint32_t u = 0u; u < rows; ++u) {
                             const auto* rec_u =
                                 static_cast<const uint8_t*>(recovery_data[r_abs + u]) + cur;
@@ -2869,7 +3351,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
     const uint8_t** srcs_buf = lay.alloc_array<const uint8_t*>(cfg_.K);
     if (lay.overflow || !srcs_buf) return CodecStatus::WorkspaceTooSmall;
 
-    constexpr size_t kBigTile = 2048u;
+    constexpr size_t kBigTile = 512u;
     for (size_t base = 0u; base < shard_bytes; ) {
         if (mismatch.load(std::memory_order_acquire) != 0u) break;
         const size_t cur_len = std::min(kBigTile, shard_bytes - base);
@@ -2912,19 +3394,13 @@ CodecStatus Regime0DirectGF65536::encode_slice_zero_null(const void* const* data
                                                          CodecWorkspace& workspace,
                                                          PinnedThreadPool* pool) const {
     size_t slice_end = 0u;
-    if ((slice_bytes & 63u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out ||
+    if ((slice_bytes & 1u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out ||
         !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
         return CodecStatus::InvalidArguments;
     }
     if (cfg_.M == 0u || slice_bytes == 0u) return CodecStatus::Ok;
-    for (uint32_t j = 0u; j < cfg_.K; ++j) {
-        if (data_shards[j] != nullptr && !is_aligned64_ptr(data_shards[j])) {
-            return CodecStatus::UnalignedBuffer;
-        }
-    }
     for (uint32_t r = 0u; r < cfg_.M; ++r) {
         if (!parity_out[r]) return CodecStatus::InvalidArguments;
-        if (!is_aligned64_ptr(parity_out[r])) return CodecStatus::UnalignedBuffer;
     }
 
     const size_t req_ws = workspace_bytes(slice_bytes);
@@ -3078,29 +3554,33 @@ CodecStatus Regime0RepairAccess::prepare_gf256(const IErasureCodec* codec,
     out_plan.codec_tag = static_cast<uint64_t>(codec->family());
 
     auto pay = std::make_shared<DirectGF256RepairPayload>();
-    const uint32_t ed = out_plan.desc.erased_data_count;
-    const uint32_t ep = out_plan.desc.erased_parity_count;
-    const uint32_t sd = K - ed;
+    auto fill_pay = [](const Regime0DirectGF256* self_p, DecodeMode mode_p,
+                       PreparedRepairPlan& plan_p, DirectGF256RepairPayload* pay_p)
+                        CHEETAH_NOINLINE -> CodecStatus {
+        const uint32_t K = self_p->cfg_.K;
+        const uint32_t M = self_p->cfg_.M;
+        (void)M;
+        auto* self = self_p;
+        const DecodeMode mode = mode_p;
+        auto& out_plan = plan_p;
+        auto* pay = pay_p;
+        const uint32_t ed = out_plan.desc.erased_data_count;
+        const uint32_t ep = out_plan.desc.erased_parity_count;
+        const uint32_t sd = K - ed;
 
-    if (out_plan.desc.total_erased_count == 0u ||
-        (mode == DecodeMode::RecoverDataOnly && ed == 0u)) {
-        out_plan.desc.strategy = RepairStrategy::ZeroLoss;
-        out_plan.desc.coeff_bytes = 0u;
-        out_plan.payload = std::move(pay);
-        return CodecStatus::Ok;
-    }
-
-    if (self->is_raid5_fastpath_) {
-        if (ed > 0u) {
-            pay->data_kind = DirectDataExecKind::Raid5Xor;
-        } else {
-            pay->par_kind = DirectParExecKind::Raid5Xor;
+        if (out_plan.desc.total_erased_count == 0u ||
+            (mode == DecodeMode::RecoverDataOnly && ed == 0u)) {
+            out_plan.desc.strategy = RepairStrategy::ZeroLoss;
+            out_plan.desc.coeff_bytes = 0u;
+            return CodecStatus::Ok;
         }
-        out_plan.desc.strategy = RepairStrategy::SingleXor;
-        out_plan.desc.coeff_bytes = 0u;
-        out_plan.payload = std::move(pay);
-        return CodecStatus::Ok;
-    }
+        if (self->is_raid5_fastpath_) {
+            if (ed > 0u) pay->data_kind = DirectDataExecKind::Raid5Xor;
+            else pay->par_kind = DirectParExecKind::Raid5Xor;
+            out_plan.desc.strategy = RepairStrategy::SingleXor;
+            out_plan.desc.coeff_bytes = 0u;
+            return CodecStatus::Ok;
+        }
 
     if (self->is_raid6_fastpath_) {
         const bool p_erased = (out_plan.desc.erased_mask[K] != 0u);
@@ -3159,7 +3639,6 @@ CodecStatus Regime0RepairAccess::prepare_gf256(const IErasureCodec* codec,
         }
         out_plan.desc.coeff_bytes =
             pay->merged_mat.size() + pay->two_coefs_q.size() + pay->erased_par_mat.size();
-        out_plan.payload = std::move(pay);
         return CodecStatus::Ok;
     }
 
@@ -3291,8 +3770,12 @@ CodecStatus Regime0RepairAccess::prepare_gf256(const IErasureCodec* codec,
         out_plan.desc.strategy = RepairStrategy::ScaledCauchy;
     }
 
-    out_plan.desc.coeff_bytes =
-        pay->merged_mat.size() + pay->two_coefs_q.size() + pay->erased_par_mat.size();
+        out_plan.desc.coeff_bytes =
+            pay->merged_mat.size() + pay->two_coefs_q.size() + pay->erased_par_mat.size();
+        return CodecStatus::Ok;
+    };
+    const CodecStatus fst = fill_pay(self, mode, out_plan, pay.get());
+    if (fst != CodecStatus::Ok) return fst;
     out_plan.payload = std::move(pay);
     return CodecStatus::Ok;
 }
@@ -3306,7 +3789,7 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
                                                PinnedThreadPool* pool) {
     const auto* self = static_cast<const Regime0DirectGF256*>(codec);
     const auto* pay = plan.payload_as<DirectGF256RepairPayload>();
-    if (!pay || !shards || (shard_bytes & 63u) != 0u ||
+    if (!pay || !shards ||
         plan.desc.erased_mask.size() != self->cfg_.N) {
         return CodecStatus::InvalidArguments;
     }
@@ -3318,9 +3801,6 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
                           (mode == DecodeMode::RecoverAllErased) || (i < K);
         if (need) {
             if (!shards[i]) return CodecStatus::InvalidArguments;
-            if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
-                return CodecStatus::UnalignedBuffer;
-            }
         }
     }
     if (shard_bytes == 0u ||
@@ -3332,9 +3812,6 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
     const uint32_t ed = plan.desc.erased_data_count;
     const uint32_t ep = plan.desc.erased_parity_count;
     const uint32_t sd = K - ed;
-
-    const uint8_t* srcs[256];
-    uint8_t* dsts[256];
 
     switch (pay->data_kind) {
         case DirectDataExecKind::None:
@@ -3348,15 +3825,16 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
                     copy_shard_avx2(shards[ea] + off, shards[src_idx] + off, len);
                 });
             } else {
-                for (uint32_t c = 0u; c < K; ++c) {
-                    srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
-                }
                 run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    const uint8_t* bsrcs[kSourceBatch];
                     for (size_t sub = 0u; sub < len; sub += cb) {
                         const size_t slen = std::min(cb, len - sub);
                         for (uint32_t jb = 0u; jb < K; jb += kSourceBatch) {
                             const uint32_t jcnt = std::min(kSourceBatch, K - jb);
-                            raid5_xor_stripe(shards[ea], srcs + jb, jcnt, off + sub, slen, jb == 0u);
+                            for (uint32_t u = 0u; u < jcnt; ++u) {
+                                bsrcs[u] = shards[plan.desc.selected_survivor_indices[jb + u]];
+                            }
+                            raid5_xor_stripe(shards[ea], bsrcs, jcnt, off + sub, slen, jb == 0u);
                         }
                     }
                 });
@@ -3366,10 +3844,8 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
         case DirectDataExecKind::Row0TwoFast: {
             const uint32_t ea = plan.desc.erased_data_indices[0];
             const uint32_t eb = plan.desc.erased_data_indices[1];
-            for (uint32_t c = 0u; c < sd; ++c) {
-                srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
-            }
             run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                const uint8_t* bsrcs[kSourceBatch];
                 for (size_t sub = 0u; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     if (sd == 0u) {
@@ -3379,7 +3855,10 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
                     } else {
                         for (uint32_t jb = 0u; jb < sd; jb += kSourceBatch) {
                             const uint32_t jcnt = std::min(kSourceBatch, sd - jb);
-                            raid6_pq_stripe(shards[ea], shards[eb], srcs + jb,
+                            for (uint32_t u = 0u; u < jcnt; ++u) {
+                                bsrcs[u] = shards[plan.desc.selected_survivor_indices[jb + u]];
+                            }
+                            raid6_pq_stripe(shards[ea], shards[eb], bsrcs,
                                             pay->two_coefs_q.data() + jb, jcnt, off + sub, slen,
                                             jb == 0u);
                         }
@@ -3395,27 +3874,71 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
             break;
         }
         case DirectDataExecKind::MergedMatrix: {
-            for (uint32_t c = 0u; c < K; ++c) {
-                srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
-            }
-            for (uint32_t b = 0u; b < ed; ++b) {
-                dsts[b] = shards[plan.desc.erased_data_indices[b]];
-            }
             const bool use_nt =
                 (shard_bytes >= size_t{262144u}) || (shard_bytes >= size_t{65536u} && N >= 12u);
-            if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
-                gf256_matmul_dispatch_range(
-                    dsts, ed, srcs, K, pay->merged_mat.data(),
-                    size_t{0}, shard_bytes, cb, false, false, use_nt);
-                break;
+            if (K <= 64u && ed <= 32u) {
+                run_matmul_2d_parallel(K, ed, shard_bytes, pool,
+                                       [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                           const uint8_t* srcs64[64];
+                                           uint8_t* dsts32[32];
+                                           for (uint32_t c = 0u; c < K; ++c) {
+                                               srcs64[c] = shards[plan.desc.selected_survivor_indices[c]];
+                                           }
+                                           for (uint32_t b = 0u; b < rcnt; ++b) {
+                                               dsts32[b] = shards[plan.desc.erased_data_indices[r0 + b]];
+                                           }
+                                           gf256_matmul_dispatch_range(
+                                               dsts32, rcnt, srcs64, K,
+                                               pay->merged_mat.data() + static_cast<size_t>(r0) * K,
+                                               off, len, cb, false, false, use_nt);
+                                       });
+            } else {
+                run_matmul_2d_parallel(
+                    K, ed, shard_bytes, pool,
+                    [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                        constexpr uint32_t kRowB = 4u;
+                        constexpr uint32_t kSrcB = 24u;
+                        constexpr size_t kSubB = 128u;
+                        alignas(64) uint8_t tmp[kRowB * kSubB];
+                        uint8_t sub_mat[kRowB * kSrcB];
+                        const uint8_t* bsrcs[kSrcB];
+                        uint8_t* bdsts[kRowB];
+                        uint8_t* tdsts[kRowB];
+                        for (uint32_t u = 0u; u < kRowB; ++u) tdsts[u] = tmp + u * kSubB;
+                        for (size_t sub = 0u; sub < len; sub += kSubB) {
+                            const size_t slen = std::min(kSubB, len - sub);
+                            const size_t cur = off + sub;
+                            for (uint32_t dr = 0u; dr < rcnt; dr += kRowB) {
+                                const uint32_t rows = std::min<uint32_t>(kRowB, rcnt - dr);
+                                const uint32_t r_abs = r0 + dr;
+                                for (uint32_t u = 0u; u < rows; ++u) {
+                                    bdsts[u] = shards[plan.desc.erased_data_indices[r_abs + u]] + cur;
+                                }
+                                for (uint32_t jb = 0u; jb < K; jb += kSrcB) {
+                                    const uint32_t jcnt = std::min<uint32_t>(kSrcB, K - jb);
+                                    for (uint32_t u = 0u; u < jcnt; ++u) {
+                                        bsrcs[u] =
+                                            shards[plan.desc.selected_survivor_indices[jb + u]] + cur;
+                                    }
+                                    for (uint32_t u = 0u; u < rows; ++u) {
+                                        std::memcpy(
+                                            sub_mat + static_cast<size_t>(u) * jcnt,
+                                            pay->merged_mat.data() + static_cast<size_t>(r_abs + u) * K + jb,
+                                            jcnt);
+                                    }
+                                    gf256_matmul_dispatch_range(
+                                        (jb == 0u) ? bdsts : tdsts, rows, bsrcs, jcnt, sub_mat,
+                                        0u, slen, kSubB);
+                                    if (jb > 0u) {
+                                        for (uint32_t u = 0u; u < rows; ++u) {
+                                            for (size_t b = 0u; b < slen; ++b) bdsts[u][b] ^= tdsts[u][b];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
             }
-            run_matmul_2d_parallel(K, ed, shard_bytes, pool,
-                                   [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                                       gf256_matmul_dispatch_range(
-                                           dsts + r0, rcnt, srcs, K,
-                                           pay->merged_mat.data() + static_cast<size_t>(r0) * K,
-                                           off, len, cb, false, false, use_nt);
-                                   });
             break;
         }
         case DirectDataExecKind::FallbackDecode:
@@ -3461,16 +3984,21 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
             break;
         }
         case DirectParExecKind::Matrix: {
-            for (uint32_t r = 0u; r < ep; ++r) {
-                dsts[r] = shards[K + plan.desc.erased_parity_indices[r]];
-            }
             run_matmul_2d_parallel(
                 K, ep, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                    gf256_matmul_dispatch_range(
-                        dsts + r0, rcnt, shards, K,
-                        pay->erased_par_mat.data() + static_cast<size_t>(r0) * K, off, len, cb,
-                        /*row0_is_ones=*/(pay->regen_row0_ones && r0 == 0u),
-                        /*col0_is_ones=*/pay->regen_col0_ones);
+                    uint8_t* sub_dsts[16];
+                    for (uint32_t dr = 0u; dr < rcnt; dr += 16u) {
+                        const uint32_t rows = std::min<uint32_t>(16u, rcnt - dr);
+                        const uint32_t r_abs = r0 + dr;
+                        for (uint32_t u = 0u; u < rows; ++u) {
+                            sub_dsts[u] = shards[K + plan.desc.erased_parity_indices[r_abs + u]];
+                        }
+                        gf256_matmul_dispatch_range(
+                            sub_dsts, rows, shards, K,
+                            pay->erased_par_mat.data() + static_cast<size_t>(r_abs) * K, off, len, cb,
+                            /*row0_is_ones=*/(pay->regen_row0_ones && r_abs == 0u),
+                            /*col0_is_ones=*/pay->regen_col0_ones);
+                    }
                 });
             break;
         }
@@ -3487,6 +4015,9 @@ size_t Regime0RepairAccess::workspace_bytes_gf65536(const IErasureCodec* codec,
                                                     size_t shard_bytes) noexcept {
     const auto* self = static_cast<const Regime0DirectGF65536*>(codec);
     const auto* pay = plan.payload_as<DirectGF65536RepairPayload>();
+    if (self && self->cfg_.M > 0u && (shard_bytes & size_t{1u}) != 0u) {
+        return kWorkspaceOverflow;
+    }
     if (shard_bytes == 0u || !pay ||
         (pay->data_kind == DirectDataExecKind::None && pay->par_kind == DirectParExecKind::None)) {
         return 0u;
@@ -3529,29 +4060,33 @@ CodecStatus Regime0RepairAccess::prepare_gf65536(const IErasureCodec* codec,
     out_plan.codec_tag = static_cast<uint64_t>(codec->family());
 
     auto pay = std::make_shared<DirectGF65536RepairPayload>();
-    const uint32_t ed = out_plan.desc.erased_data_count;
-    const uint32_t ep = out_plan.desc.erased_parity_count;
-    const uint32_t sd = K - ed;
+    auto fill_pay = [](const Regime0DirectGF65536* self_p, DecodeMode mode_p,
+                       PreparedRepairPlan& plan_p, DirectGF65536RepairPayload* pay_p)
+                        CHEETAH_NOINLINE -> CodecStatus {
+        const uint32_t K = self_p->cfg_.K;
+        const uint32_t M = self_p->cfg_.M;
+        (void)M;
+        auto* self = self_p;
+        const DecodeMode mode = mode_p;
+        auto& out_plan = plan_p;
+        auto* pay = pay_p;
+        const uint32_t ed = out_plan.desc.erased_data_count;
+        const uint32_t ep = out_plan.desc.erased_parity_count;
+        const uint32_t sd = K - ed;
 
-    if (out_plan.desc.total_erased_count == 0u ||
-        (mode == DecodeMode::RecoverDataOnly && ed == 0u)) {
-        out_plan.desc.strategy = RepairStrategy::ZeroLoss;
-        out_plan.desc.coeff_bytes = 0u;
-        out_plan.payload = std::move(pay);
-        return CodecStatus::Ok;
-    }
-
-    if (self->is_raid5_fastpath_) {
-        if (ed > 0u) {
-            pay->data_kind = DirectDataExecKind::Raid5Xor;
-        } else {
-            pay->par_kind = DirectParExecKind::Raid5Xor;
+        if (out_plan.desc.total_erased_count == 0u ||
+            (mode == DecodeMode::RecoverDataOnly && ed == 0u)) {
+            out_plan.desc.strategy = RepairStrategy::ZeroLoss;
+            out_plan.desc.coeff_bytes = 0u;
+            return CodecStatus::Ok;
         }
-        out_plan.desc.strategy = RepairStrategy::SingleXor;
-        out_plan.desc.coeff_bytes = 0u;
-        out_plan.payload = std::move(pay);
-        return CodecStatus::Ok;
-    }
+        if (self->is_raid5_fastpath_) {
+            if (ed > 0u) pay->data_kind = DirectDataExecKind::Raid5Xor;
+            else pay->par_kind = DirectParExecKind::Raid5Xor;
+            out_plan.desc.strategy = RepairStrategy::SingleXor;
+            out_plan.desc.coeff_bytes = 0u;
+            return CodecStatus::Ok;
+        }
 
     const bool row0_ones = self->row0_ones_;
     const bool col0_ones = self->col0_ones_;
@@ -3692,9 +4227,13 @@ CodecStatus Regime0RepairAccess::prepare_gf65536(const IErasureCodec* codec,
         out_plan.desc.strategy = RepairStrategy::ScaledCauchy;
     }
 
-    out_plan.desc.coeff_bytes =
-        (pay->merged_mat.size() + pay->two_syn_mat.size() + pay->erased_par_mat.size()) *
-        sizeof(uint16_t);
+        out_plan.desc.coeff_bytes =
+            (pay->merged_mat.size() + pay->two_syn_mat.size() + pay->erased_par_mat.size()) *
+            sizeof(uint16_t);
+        return CodecStatus::Ok;
+    };
+    const CodecStatus fst = fill_pay(self, mode, out_plan, pay.get());
+    if (fst != CodecStatus::Ok) return fst;
     out_plan.payload = std::move(pay);
     return CodecStatus::Ok;
 }
@@ -3708,7 +4247,7 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
                                                  PinnedThreadPool* pool) {
     const auto* self = static_cast<const Regime0DirectGF65536*>(codec);
     const auto* pay = plan.payload_as<DirectGF65536RepairPayload>();
-    if (!pay || !shards || (shard_bytes & 63u) != 0u ||
+    if (!pay || !shards || (shard_bytes & 1u) != 0u ||
         plan.desc.erased_mask.size() != self->cfg_.N) {
         return CodecStatus::InvalidArguments;
     }
@@ -3725,9 +4264,6 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
                           (mode == DecodeMode::RecoverAllErased) || (i < K);
         if (need) {
             if (!shards[i]) return CodecStatus::InvalidArguments;
-            if (shard_bytes > 0u && !is_aligned64_ptr(shards[i])) {
-                return CodecStatus::UnalignedBuffer;
-            }
         }
     }
     if (shard_bytes == 0u ||
@@ -3744,10 +4280,8 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
         (pay->data_kind == DirectDataExecKind::MergedMatrix) ? ed : 0u,
         (pay->par_kind == DirectParExecKind::Matrix) ? ep : 0u);
 
-    const uint8_t* stack_srcs[kDirectGF16VerifyStackMaxK];
-    uint8_t* stack_dsts[128u];
-    const uint8_t** srcs = stack_srcs;
-    uint8_t** dsts = stack_dsts;
+    const uint8_t** srcs = nullptr;
+    uint8_t** dsts = nullptr;
 
     if ((need_srcs && K > kDirectGF16VerifyStackMaxK) || need_dsts > 128u) {
         const size_t req_ws = workspace_bytes_gf65536(codec, nullptr, plan, shard_bytes);
@@ -3814,15 +4348,16 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
                     copy_shard_avx2(shards[ea] + off, shards[src_idx] + off, len);
                 });
             } else {
-                for (uint32_t c = 0u; c < K; ++c) {
-                    srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
-                }
                 run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
+                    const uint8_t* bsrcs[kSourceBatch];
                     for (size_t sub = 0u; sub < len; sub += cb) {
                         const size_t slen = std::min(cb, len - sub);
                         for (uint32_t jb = 0u; jb < K; jb += kSourceBatch) {
                             const uint32_t jcnt = std::min(kSourceBatch, K - jb);
-                            raid5_xor_stripe(shards[ea], srcs + jb, jcnt, off + sub, slen, jb == 0u);
+                            for (uint32_t u = 0u; u < jcnt; ++u) {
+                                bsrcs[u] = shards[plan.desc.selected_survivor_indices[jb + u]];
+                            }
+                            raid5_xor_stripe(shards[ea], bsrcs, jcnt, off + sub, slen, jb == 0u);
                         }
                     }
                 });
@@ -3832,8 +4367,10 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
         case DirectDataExecKind::Row0TwoFast: {
             const uint32_t ea = plan.desc.erased_data_indices[0];
             const uint32_t eb = plan.desc.erased_data_indices[1];
-            for (uint32_t c = 0u; c < sd; ++c) {
-                srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+            if (srcs != nullptr && sd > 0u) {
+                for (uint32_t c = 0u; c < sd; ++c) {
+                    srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+                }
             }
             uint8_t* dst2[2] = {shards[ea], shards[eb]};
             run_stripe_parallel(K, shard_bytes, pool, [&](size_t off, size_t len) {
@@ -3843,12 +4380,64 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
                         copy_shard_avx2(shards[ea] + off + sub, shards[K] + off + sub, slen);
                         copy_shard_avx2(shards[eb] + off + sub, shards[K + pay->r1] + off + sub,
                                         slen);
-                    } else {
+                    } else if (srcs != nullptr) {
                         gf65536_matmul_dispatch_range(dst2, 2u, srcs, sd, pay->two_syn_mat.data(),
                                                       self->alpha_, off + sub, slen,
                                                       self->planar_altmap_, slen,
                                                       /*row0_is_ones=*/true,
                                                       /*col0_is_ones=*/pay->two_col0_ones);
+                        const uint8_t* p0_only[1] = {shards[K]};
+                        const uint8_t* p1_only[1] = {shards[K + pay->r1]};
+                        raid5_xor_stripe(shards[ea], p0_only, 1u, off + sub, slen, false);
+                        raid5_xor_stripe(shards[eb], p1_only, 1u, off + sub, slen, false);
+                    } else if (sd <= 32u) {
+                        const uint8_t* s32[32];
+                        for (uint32_t c = 0u; c < sd; ++c) {
+                            s32[c] = shards[plan.desc.selected_survivor_indices[c]];
+                        }
+                        gf65536_matmul_dispatch_range(dst2, 2u, s32, sd, pay->two_syn_mat.data(),
+                                                      self->alpha_, off + sub, slen,
+                                                      self->planar_altmap_, slen,
+                                                      /*row0_is_ones=*/true,
+                                                      /*col0_is_ones=*/pay->two_col0_ones);
+                        const uint8_t* p0_only[1] = {shards[K]};
+                        const uint8_t* p1_only[1] = {shards[K + pay->r1]};
+                        raid5_xor_stripe(shards[ea], p0_only, 1u, off + sub, slen, false);
+                        raid5_xor_stripe(shards[eb], p1_only, 1u, off + sub, slen, false);
+                    } else {
+                        constexpr uint32_t kSrcB = 24u;
+                        constexpr size_t kSubB = 256u;
+                        alignas(64) uint8_t tmp[2u * kSubB];
+                        uint16_t sub_mat[2u * kSrcB];
+                        const uint8_t* bsrcs[kSrcB];
+                        uint8_t* tdst2[2] = {tmp, tmp + kSubB};
+                        for (size_t s2 = 0u; s2 < slen; s2 += kSubB) {
+                            const size_t s2len = std::min(kSubB, slen - s2);
+                            const size_t cur = off + sub + s2;
+                            uint8_t* cdst2[2] = {shards[ea] + cur, shards[eb] + cur};
+                            for (uint32_t jb = 0u; jb < sd; jb += kSrcB) {
+                                const uint32_t jcnt = std::min<uint32_t>(kSrcB, sd - jb);
+                                for (uint32_t u = 0u; u < jcnt; ++u) {
+                                    bsrcs[u] =
+                                        shards[plan.desc.selected_survivor_indices[jb + u]] + cur;
+                                }
+                                std::memcpy(sub_mat, pay->two_syn_mat.data() + jb,
+                                            static_cast<size_t>(jcnt) * sizeof(uint16_t));
+                                std::memcpy(sub_mat + jcnt, pay->two_syn_mat.data() + sd + jb,
+                                            static_cast<size_t>(jcnt) * sizeof(uint16_t));
+                                gf65536_matmul_dispatch_range(
+                                    (jb == 0u) ? cdst2 : tdst2, 2u, bsrcs, jcnt, sub_mat,
+                                    self->alpha_, 0u, s2len, self->planar_altmap_, kSubB,
+                                    /*row0_is_ones=*/true,
+                                    /*col0_is_ones=*/(jb == 0u && pay->two_col0_ones));
+                                if (jb > 0u) {
+                                    for (size_t b = 0u; b < s2len; ++b) {
+                                        cdst2[0][b] ^= tdst2[0][b];
+                                        cdst2[1][b] ^= tdst2[1][b];
+                                    }
+                                }
+                            }
+                        }
                         const uint8_t* p0_only[1] = {shards[K]};
                         const uint8_t* p1_only[1] = {shards[K + pay->r1]};
                         raid5_xor_stripe(shards[ea], p0_only, 1u, off + sub, slen, false);
@@ -3862,19 +4451,83 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
             break;
         }
         case DirectDataExecKind::MergedMatrix: {
-            for (uint32_t c = 0u; c < K; ++c) {
-                srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+            if (srcs != nullptr && dsts != nullptr) {
+                for (uint32_t c = 0u; c < K; ++c) {
+                    srcs[c] = shards[plan.desc.selected_survivor_indices[c]];
+                }
+                for (uint32_t b = 0u; b < ed; ++b) {
+                    dsts[b] = shards[plan.desc.erased_data_indices[b]];
+                }
+                run_matmul_2d_parallel(K, ed, shard_bytes, pool,
+                                       [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                           gf65536_matmul_dispatch_range(
+                                               dsts + r0, rcnt, srcs, K,
+                                               pay->merged_mat.data() + static_cast<size_t>(r0) * K,
+                                               self->alpha_, off, len, self->planar_altmap_, cb);
+                                       });
+            } else if (K <= 32u && ed <= 16u) {
+                run_matmul_2d_parallel(K, ed, shard_bytes, pool,
+                                       [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                                           const uint8_t* s32[32];
+                                           uint8_t* d16[16];
+                                           for (uint32_t c = 0u; c < K; ++c) {
+                                               s32[c] = shards[plan.desc.selected_survivor_indices[c]];
+                                           }
+                                           for (uint32_t b = 0u; b < rcnt; ++b) {
+                                               d16[b] = shards[plan.desc.erased_data_indices[r0 + b]];
+                                           }
+                                           gf65536_matmul_dispatch_range(
+                                               d16, rcnt, s32, K,
+                                               pay->merged_mat.data() + static_cast<size_t>(r0) * K,
+                                               self->alpha_, off, len, self->planar_altmap_, cb);
+                                       });
+            } else {
+                run_matmul_2d_parallel(
+                    K, ed, shard_bytes, pool,
+                    [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                        constexpr uint32_t kRowB = 4u;
+                        constexpr uint32_t kSrcB = 16u;
+                        constexpr size_t kSubB = 128u;
+                        alignas(64) uint8_t tmp[kRowB * kSubB];
+                        uint16_t sub_mat[kRowB * kSrcB];
+                        const uint8_t* bsrcs[kSrcB];
+                        uint8_t* bdsts[kRowB];
+                        uint8_t* tdsts[kRowB];
+                        for (uint32_t u = 0u; u < kRowB; ++u) tdsts[u] = tmp + u * kSubB;
+                        for (size_t sub = 0u; sub < len; sub += kSubB) {
+                            const size_t slen = std::min(kSubB, len - sub);
+                            const size_t cur = off + sub;
+                            for (uint32_t dr = 0u; dr < rcnt; dr += kRowB) {
+                                const uint32_t rows = std::min<uint32_t>(kRowB, rcnt - dr);
+                                const uint32_t r_abs = r0 + dr;
+                                for (uint32_t u = 0u; u < rows; ++u) {
+                                    bdsts[u] = shards[plan.desc.erased_data_indices[r_abs + u]] + cur;
+                                }
+                                for (uint32_t jb = 0u; jb < K; jb += kSrcB) {
+                                    const uint32_t jcnt = std::min<uint32_t>(kSrcB, K - jb);
+                                    for (uint32_t u = 0u; u < jcnt; ++u) {
+                                        bsrcs[u] =
+                                            shards[plan.desc.selected_survivor_indices[jb + u]] + cur;
+                                    }
+                                    for (uint32_t u = 0u; u < rows; ++u) {
+                                        std::memcpy(
+                                            sub_mat + static_cast<size_t>(u) * jcnt,
+                                            pay->merged_mat.data() + static_cast<size_t>(r_abs + u) * K + jb,
+                                            static_cast<size_t>(jcnt) * sizeof(uint16_t));
+                                    }
+                                    gf65536_matmul_dispatch_range(
+                                        (jb == 0u) ? bdsts : tdsts, rows, bsrcs, jcnt, sub_mat,
+                                        self->alpha_, 0u, slen, self->planar_altmap_, kSubB);
+                                    if (jb > 0u) {
+                                        for (uint32_t u = 0u; u < rows; ++u) {
+                                            for (size_t b = 0u; b < slen; ++b) bdsts[u][b] ^= tdsts[u][b];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
             }
-            for (uint32_t b = 0u; b < ed; ++b) {
-                dsts[b] = shards[plan.desc.erased_data_indices[b]];
-            }
-            run_matmul_2d_parallel(K, ed, shard_bytes, pool,
-                                   [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                                       gf65536_matmul_dispatch_range(
-                                           dsts + r0, rcnt, srcs, K,
-                                           pay->merged_mat.data() + static_cast<size_t>(r0) * K,
-                                           self->alpha_, off, len, self->planar_altmap_, cb);
-                                   });
             break;
         }
         case DirectDataExecKind::FallbackDecode:
@@ -3898,17 +4551,22 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
             break;
         }
         case DirectParExecKind::Matrix: {
-            for (uint32_t r = 0u; r < ep; ++r) {
-                dsts[r] = shards[K + plan.desc.erased_parity_indices[r]];
-            }
             run_matmul_2d_parallel(
                 K, ep, shard_bytes, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                    gf65536_matmul_dispatch_range(
-                        dsts + r0, rcnt, shards, K,
-                        pay->erased_par_mat.data() + static_cast<size_t>(r0) * K, self->alpha_, off,
-                        len, self->planar_altmap_, cb,
-                        /*row0_is_ones=*/(pay->regen_row0_ones && r0 == 0u),
-                        /*col0_is_ones=*/pay->regen_col0_ones);
+                    uint8_t* sub_dsts[16];
+                    for (uint32_t dr = 0u; dr < rcnt; dr += 16u) {
+                        const uint32_t rows = std::min<uint32_t>(16u, rcnt - dr);
+                        const uint32_t r_abs = r0 + dr;
+                        for (uint32_t u = 0u; u < rows; ++u) {
+                            sub_dsts[u] = shards[K + plan.desc.erased_parity_indices[r_abs + u]];
+                        }
+                        gf65536_matmul_dispatch_range(
+                            sub_dsts, rows, shards, K,
+                            pay->erased_par_mat.data() + static_cast<size_t>(r_abs) * K, self->alpha_, off,
+                            len, self->planar_altmap_, cb,
+                            /*row0_is_ones=*/(pay->regen_row0_ones && r_abs == 0u),
+                            /*col0_is_ones=*/pay->regen_col0_ones);
+                    }
                 });
             break;
         }

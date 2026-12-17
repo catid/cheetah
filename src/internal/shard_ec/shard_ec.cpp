@@ -15,6 +15,7 @@
 
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
+#include "core/shard_layout.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
 namespace cheetah_core::shard_ec {
@@ -765,13 +766,18 @@ inline uint32_t eval_cantor_s_k(const FieldOps& f, uint32_t k, uint32_t x) noexc
 }
 
 struct DyadicCoset {
-    uint32_t base = 0u;
-    uint8_t  k = 0u;
+    uint32_t packed = 0u;
+
+    static constexpr DyadicCoset make(uint32_t base, uint8_t k) noexcept {
+        return DyadicCoset{((base >> k) << 5u) | static_cast<uint32_t>(k)};
+    }
+    constexpr uint8_t k() const noexcept { return static_cast<uint8_t>(packed & 0x1Fu); }
+    constexpr uint32_t base() const noexcept { return (packed >> 5u) << k(); }
 };
 
 // Fixed-capacity stack list of <= 48 aligned dyadic cosets partitioning [lo, hi) (hi <= 2^24).
 struct DyadicInterval {
-    std::array<DyadicCoset, 50> cosets{};
+    std::array<DyadicCoset, 48> cosets{};
     uint32_t count = 0u;
 
     static DyadicInterval decompose(uint32_t lo, uint32_t hi) noexcept {
@@ -785,7 +791,7 @@ struct DyadicInterval {
                 if (next_sz > rem || (cur & (next_sz - 1u)) != 0u) break;
                 ++k;
             }
-            di.cosets[di.count++] = DyadicCoset{cur, k};
+            di.cosets[di.count++] = DyadicCoset::make(cur, k);
             cur += (uint32_t{1u} << k);
         }
         return di;
@@ -798,8 +804,8 @@ struct DyadicInterval {
         const uint32_t x_pt = cantor_point(f.bits, x_coord);
         uint32_t acc = 1u;
         for (uint32_t i = 0u; i < count; ++i) {
-            const uint32_t base = cosets[i].base;
-            const uint32_t k = cosets[i].k;
+            const uint32_t base = cosets[i].base();
+            const uint32_t k = cosets[i].k();
             const uint32_t sz = uint32_t{1u} << k;
             if (deriv_at_root && x_coord >= base && x_coord < base + sz) {
                 continue;
@@ -840,8 +846,8 @@ struct StdSubspacePolyCtx {
                                  uint32_t x_val) const noexcept {
         uint32_t acc = 1u;
         for (uint32_t i = 0u; i < di.count; ++i) {
-            const uint32_t base = di.cosets[i].base;
-            const uint32_t k = di.cosets[i].k;
+            const uint32_t base = di.cosets[i].base();
+            const uint32_t k = di.cosets[i].k();
             const uint32_t sz = uint32_t{1u} << k;
             if (x_val >= base && x_val < base + sz) {
                 acc = f.mul(acc, p_deriv[k]);
@@ -5495,6 +5501,8 @@ struct ShardECWorkView {
     uint32_t*  hr_blk_offsets = nullptr; // CSR offsets [0..num_blocks] (HR LCH only)
     HrDirtyItem* hr_blk_items = nullptr; // CSR items [0..min(K,R)) (HR LCH only)
     size_t     hr_blk_items_bytes = 0u;
+    ShardECModel* model_storage = nullptr;
+    uint8_t*   state_blob = nullptr;     // Persistent 2048B slot for SupportState + Nw3Candidate
 
     uint32_t m_a_max = 1u;
     uint32_t p0 = 2u;
@@ -5531,15 +5539,66 @@ struct ShardECWorkView {
 
 // SINGLE authoritative sizing + carving routine (docs/shard_ec_design.md §6.3B).
 // Pass `ws_base == nullptr` for pure sizing; pass caller buffer for carving.
-bool build_shard_ec_layout(const IErasureCodec* codec,
-                           const ShardECWireDescriptor& desc,
-                           size_t S,
-                           uint8_t* ws_base,
-                           size_t ws_cap,
-                           ShardECWorkView& out) noexcept {
+inline bool shard_ec_phys_bytes(const ShardECWireDescriptor& desc,
+                                size_t S,
+                                size_t& out_phys) noexcept {
+    out_phys = 0u;
+    const size_t gran = std::max<size_t>(1u, static_cast<size_t>(desc.sym_bytes));
+    const size_t pkt = (gran == 4u) ? size_t{128u} : size_t{64u};
+    if (S == 0u || (S % gran) != 0u || S > (std::numeric_limits<size_t>::max() / 4u)) {
+        return false;
+    }
+    const size_t rem = S % pkt;
+    if (rem == 0u) {
+        out_phys = S;
+        return true;
+    }
+    if (!checked_add_sz(S, pkt - rem, out_phys) ||
+        out_phys > (std::numeric_limits<size_t>::max() / 4u)) {
+        return false;
+    }
+    return true;
+}
+
+inline ShardTailLayout make_desc_tail_layout(const ShardECWireDescriptor& desc,
+                                             size_t tail_bytes) noexcept {
+    const uint8_t gran = desc.sym_bytes;
+    const uint8_t pkt = (gran == 4u) ? uint8_t{128u} : uint8_t{64u};
+    const bool planar = (gran == 4u) ? true : ((gran == 2u) ? desc.planar_altmap : false);
+    return make_shard_tail_layout(tail_bytes, gran, pkt, planar);
+}
+
+static CHEETAH_NOINLINE bool query_desc_and_enc_ws_small(const IErasureCodec* codec,
+                                                         size_t S,
+                                                         ShardECWireDescriptor& out_desc,
+                                                         size_t& out_enc_ws,
+                                                         size_t& out_ver_ws) noexcept {
+    if (!codec) return false;
+    out_desc = codec->describe_shard_ec();
+    if (!out_desc.supports_correct || out_desc.R == 0u || out_desc.K == 0u) return false;
+    size_t s_phys = 0u;
+    if (!shard_ec_phys_bytes(out_desc, S, s_phys)) return false;
+    const TilePartition part = compute_tile_partition(out_desc, s_phys);
+    out_enc_ws = codec->workspace_bytes(part.b_tile);
+    if (out_enc_ws == kWorkspaceOverflow) return false;
+    out_ver_ws = out_desc.supports_verify ? codec->verify_workspace_bytes(S) : size_t{0u};
+    return out_ver_ws != kWorkspaceOverflow;
+}
+
+bool build_shard_ec_layout_pure(const ShardECWireDescriptor& desc,
+                                size_t enc_ws,
+                                size_t ver_ws,
+                                size_t S,
+                                uint8_t* ws_base,
+                                size_t ws_cap,
+                                ShardECWorkView& out) noexcept {
     out = ShardECWorkView{};
-    if (!codec || !desc.supports_correct || desc.R == 0u || desc.K == 0u) return false;
-    if (S == 0u || S > (std::numeric_limits<size_t>::max() / 4u) || (S & size_t{63u}) != 0u) {
+    if (enc_ws == kWorkspaceOverflow || ver_ws == kWorkspaceOverflow ||
+        !desc.supports_correct || desc.R == 0u || desc.K == 0u) {
+        return false;
+    }
+    size_t s_phys = 0u;
+    if (!shard_ec_phys_bytes(desc, S, s_phys)) {
         return false;
     }
 
@@ -5548,7 +5607,7 @@ bool build_shard_ec_layout(const IErasureCodec* codec,
     const size_t sb = desc.sym_bytes;
     const bool is_direct = (desc.family == ShardECFamily::DirectGF8 ||
                             desc.family == ShardECFamily::DirectGF16);
-    const TilePartition part = compute_tile_partition(desc, S);
+    const TilePartition part = compute_tile_partition(desc, s_phys);
     const size_t pkt = part.pkt_bytes;
     const size_t b_tile = part.b_tile;
     const uint32_t p0 = (sb == 1u) ? 4u : 2u;
@@ -5613,6 +5672,8 @@ bool build_shard_ec_layout(const IErasureCodec* codec,
         out.hr_blk_items = lay_p.alloc_array<HrDirtyItem>(min_kr);
         out.hr_blk_items_bytes = static_cast<size_t>(min_kr) * sizeof(HrDirtyItem);
     }
+    out.model_storage = lay_p.alloc_array<ShardECModel>(1u);
+    out.state_blob = lay_p.alloc_bytes(size_t{4096u});
     if (lay_p.overflow) return false;
     const size_t persist_end = lay_p.offset;
     out.persist_end = persist_end;
@@ -5624,8 +5685,6 @@ bool build_shard_ec_layout(const IErasureCodec* codec,
     };
 
     // --- Overlay 1: Live Codec Tile Encode Workspace ---
-    const size_t enc_ws = codec->workspace_bytes(b_tile);
-    if (enc_ws == kWorkspaceOverflow) return false;
     CheckedWorkspaceLayout ov1 = make_overlay();
     out.ov1_enc_ws = ov1.alloc_bytes(enc_ws);
     out.ov1_enc_bytes = enc_ws;
@@ -5707,8 +5766,6 @@ bool build_shard_ec_layout(const IErasureCodec* codec,
     const size_t corr_total = std::max(std::max(ov1.offset, ov2.offset),
                                        std::max(ov3a.offset, ov3b.offset));
     // Also ensure workspace accommodates speculative zero-write `verify_fused` when `s == 0`!
-    const size_t ver_ws = desc.supports_verify ? codec->verify_workspace_bytes(S) : size_t{0u};
-    if (ver_ws == kWorkspaceOverflow) return false;
     out.total_bytes = std::max(corr_total, ver_ws);
     return true;
 }
@@ -6066,7 +6123,7 @@ void fill_projection_weights_chunk(const ShardECModel& model,
                                    size_t abs_off,
                                    size_t sub_len,
                                    uint32_t p0,
-                                   uint8_t (*w_cols)[1024]) noexcept {
+                                   uint8_t (*w_cols)[256]) noexcept {
     const FieldOps& f = model.f;
     const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
     const uint32_t mask = f.mask();
@@ -6121,151 +6178,173 @@ void fill_projection_weights_chunk(const ShardECModel& model,
 // XOR-accumulate native-packet projection of `syn_rows[0..R-1]` (slice `[abs_off, abs_off + slen)`)
 // into `proj_cols` (`p0` columns of `R` symbols each, stride `R * sb`).
 // Uses ONE thread-pool dispatch per slice (byte-chunk parallel for small R, row-parallel for large R).
-void project_syn_slice_accumulate(const ShardECModel& model,
-                                  const ShardECKernelTable& kt,
-                                  const uint8_t* syn_buf,
-                                  size_t row_stride,
-                                  size_t row_rel_off,
-                                  size_t abs_off,
-                                  size_t slen,
-                                  uint32_t p0,
-                                  uint8_t* proj_cols,
-                                  PinnedThreadPool* pool) noexcept {
+static inline void project_dot_row_into(const ShardECModel& model,
+                                        const ShardECKernelTable& kt,
+                                        uint32_t p0,
+                                        const uint8_t* row,
+                                        const uint8_t* const* w_ptrs,
+                                        size_t take,
+                                        uint32_t r,
+                                        uint8_t* out_cols,
+                                        uint32_t out_stride_r) noexcept {
     const FieldOps& f = model.f;
     const size_t sb = f.sym_bytes;
-    const uint32_t R = model.R;
-    const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
-    const size_t chunk_cap = (size_t{1024u} / pkt_bytes) * pkt_bytes;
+    if (f.bits == 8u) {
+        uint8_t acc[4]{};
+        kt.project_dot_gf8(row, w_ptrs, p0, take, acc);
+        for (uint32_t p = 0u; p < p0; ++p) {
+            out_cols[static_cast<size_t>(p) * out_stride_r + r] ^= acc[p];
+        }
+    } else if (f.bits == 16u) {
+        uint16_t acc[2]{};
+        kt.project_dot_gf16(row, w_ptrs, p0, take, f.alpha, model.desc.planar_altmap, acc);
+        for (uint32_t p = 0u; p < p0; ++p) {
+            f.xor_sym(out_cols + static_cast<size_t>(p) * out_stride_r * sb, r, acc[p]);
+        }
+    } else {
+        uint32_t acc[2]{};
+        kt.project_dot_gf32(row, w_ptrs, p0, take, f.alpha, f.beta, acc);
+        for (uint32_t p = 0u; p < p0; ++p) {
+            f.xor_sym(out_cols + static_cast<size_t>(p) * out_stride_r * sb, r, acc[p]);
+        }
+    }
+}
 
+static CHEETAH_NOINLINE void project_syn_slice_range_serial(const ShardECModel& model,
+                                                            const ShardECKernelTable& kt,
+                                                            const uint8_t* syn_buf,
+                                                            size_t row_stride,
+                                                            size_t row_rel_off,
+                                                            size_t abs_off,
+                                                            size_t pos_lo,
+                                                            size_t pos_hi,
+                                                            uint32_t r_lo,
+                                                            uint32_t r_hi,
+                                                            uint32_t p0,
+                                                            uint8_t* out_cols) noexcept {
+    const uint32_t R = model.R;
+    const size_t pkt_bytes = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t chunk_cap = (size_t{256u} / pkt_bytes) * pkt_bytes;
     const uint8_t (*const lam_pkt)[128] = select_proj_lam_packets(model);
     const uint8_t (*const lam_tail)[64] = kConstProjLam.gf32_tail;
-
-    auto dot_row_into = [&](const uint8_t* row,
-                            const uint8_t* const* w_ptrs,
-                            size_t take,
-                            uint32_t r,
-                            uint8_t* out_cols,
-                            uint32_t out_stride_r) noexcept {
-        if (f.bits == 8u) {
-            uint8_t acc[4]{};
-            kt.project_dot_gf8(row, w_ptrs, p0, take, acc);
-            for (uint32_t p = 0u; p < p0; ++p) {
-                out_cols[static_cast<size_t>(p) * out_stride_r + r] ^= acc[p];
-            }
-        } else if (f.bits == 16u) {
-            uint16_t acc[2]{};
-            kt.project_dot_gf16(row, w_ptrs, p0, take, f.alpha, model.desc.planar_altmap, acc);
-            for (uint32_t p = 0u; p < p0; ++p) {
-                f.xor_sym(out_cols + static_cast<size_t>(p) * out_stride_r * sb, r, acc[p]);
-            }
-        } else {
-            uint32_t acc[2]{};
-            kt.project_dot_gf32(row, w_ptrs, p0, take, f.alpha, f.beta, acc);
-            for (uint32_t p = 0u; p < p0; ++p) {
-                f.xor_sym(out_cols + static_cast<size_t>(p) * out_stride_r * sb, r, acc[p]);
-            }
-        }
-    };
-
-    const size_t total_bytes = static_cast<size_t>(R) * slen;
-    const uint32_t proj_cap = shard_ec_thread_cap(static_cast<uint64_t>(total_bytes), pool);
-
-    // Case 1: Small R (< 64) with large slice -> byte-chunk parallelism across packet boundaries!
-    if (proj_cap > 1u && R < 64u && slen >= size_t{8192u}) {
-        const size_t total_pkts = slen / pkt_bytes;
-        const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
-            std::min<size_t>(proj_cap, size_t{16u}),
-            std::min<size_t>(total_pkts, slen / size_t{2048u})));
-        if (nt > 1u) {
-            // Per-worker accumulator: p0 * R * sb <= 8 * 64 = 512 bytes per worker!
-            alignas(64) uint8_t worker_acc[16][512];
-            const size_t acc_bytes = static_cast<size_t>(p0) * R * sb;
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                const size_t pkt_lo = (total_pkts * tid) / nthr;
-                const size_t pkt_hi = (total_pkts * (tid + 1u)) / nthr;
-                const size_t pos_lo = pkt_lo * pkt_bytes;
-                const size_t pos_hi = (tid + 1u == nthr) ? slen : (pkt_hi * pkt_bytes);
-                uint8_t* w_acc = worker_acc[tid];
-                std::memset(w_acc, 0, acc_bytes);
-                if (pos_hi <= pos_lo) return;
-                alignas(64) uint8_t w_cols[4][1024];
-                const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
-                size_t pos = pos_lo;
-                while (pos < pos_hi) {
-                    const size_t take = std::min<size_t>(chunk_cap, pos_hi - pos);
-                    fill_projection_weights_chunk(model, kt, lam_pkt, lam_tail,
-                                                  abs_off + pos, take, p0, w_cols);
-                    for (uint32_t r = 0u; r < R; ++r) {
-                        const uint8_t* row = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + pos;
-                        dot_row_into(row, w_ptrs, take, r, w_acc, R);
-                    }
-                    pos += take;
-                }
-            });
-            // Deterministic XOR merge across tid = 0..nt-1
-            for (uint32_t tid = 0u; tid < nt; ++tid) {
-                const uint8_t* w_acc = worker_acc[tid];
-                for (size_t i = 0u; i < acc_bytes; ++i) {
-                    proj_cols[i] ^= w_acc[i];
-                }
-            }
-            return;
-        }
-    }
-
-    // Case 2: Single-chunk slice (`slen <= chunk_cap`) -> fill weights ONCE, dispatch rows ONCE!
-    if (slen <= chunk_cap) {
-        alignas(64) uint8_t w_cols[4][1024];
-        const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
-        fill_projection_weights_chunk(model, kt, lam_pkt, lam_tail, abs_off, slen, p0, w_cols);
-        parallel_for_u32(R, 16u, slen, pool, [&](uint32_t r_lo, uint32_t r_hi) noexcept {
-            for (uint32_t r = r_lo; r < r_hi; ++r) {
-                const uint8_t* row = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off;
-                dot_row_into(row, w_ptrs, slen, r, proj_cols, R);
-            }
-        });
-        return;
-    }
-
-    // Case 3: Large R (>= 64) with multi-chunk slice -> ONE row-parallel dispatch, L1d-private weights!
-    if (proj_cap > 1u && R >= 32u) {
-        const uint32_t nt = std::min<uint32_t>(proj_cap, R / 8u);
-        if (nt > 1u) {
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
-                const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
-                if (r_lo >= r_hi) return;
-                alignas(64) uint8_t w_cols[4][1024];
-                const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
-                size_t pos = 0u;
-                while (pos < slen) {
-                    const size_t take = std::min<size_t>(chunk_cap, slen - pos);
-                    fill_projection_weights_chunk(model, kt, lam_pkt, lam_tail,
-                                                  abs_off + pos, take, p0, w_cols);
-                    for (uint32_t r = r_lo; r < r_hi; ++r) {
-                        const uint8_t* row = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + pos;
-                        dot_row_into(row, w_ptrs, take, r, proj_cols, R);
-                    }
-                    pos += take;
-                }
-            });
-            return;
-        }
-    }
-
-    // Serial fallback
-    alignas(64) uint8_t w_cols[4][1024];
+    alignas(64) uint8_t w_cols[4][256];
     const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
-    size_t pos = 0u;
-    while (pos < slen) {
-        const size_t take = std::min<size_t>(chunk_cap, slen - pos);
-        fill_projection_weights_chunk(model, kt, lam_pkt, lam_tail, abs_off + pos, take, p0, w_cols);
-        for (uint32_t r = 0u; r < R; ++r) {
+    size_t pos = pos_lo;
+    while (pos < pos_hi) {
+        const size_t take = std::min<size_t>(chunk_cap, pos_hi - pos);
+        fill_projection_weights_chunk(model, kt, lam_pkt, lam_tail,
+                                      abs_off + pos, take, p0, w_cols);
+        for (uint32_t r = r_lo; r < r_hi; ++r) {
             const uint8_t* row = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + pos;
-            dot_row_into(row, w_ptrs, take, r, proj_cols, R);
+            project_dot_row_into(model, kt, p0, row, w_ptrs, take, r, out_cols, R);
         }
         pos += take;
     }
+}
+
+CHEETAH_NOINLINE void project_syn_slice_accumulate(const ShardECModel& model,
+                                                   const ShardECKernelTable& kt,
+                                                   const uint8_t* syn_buf,
+                                                   size_t row_stride,
+                                                   size_t row_rel_off,
+                                                   size_t abs_off,
+                                                   size_t slen,
+                                                   uint32_t p0,
+                                                   uint8_t* proj_cols,
+                                                   PinnedThreadPool* pool) noexcept {
+    const size_t sb = model.f.sym_bytes;
+    const uint32_t R = model.R;
+    const size_t pkt_bytes = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t total_bytes = static_cast<size_t>(R) * slen;
+    const uint32_t proj_cap = shard_ec_thread_cap(static_cast<uint64_t>(total_bytes), pool);
+    const size_t acc_bytes = static_cast<size_t>(p0) * R * sb;
+
+    if (proj_cap > 1u && R < 64u && slen >= size_t{8192u} && acc_bytes <= size_t{256u}) {
+        const size_t total_pkts = slen / pkt_bytes;
+        const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
+            std::min<size_t>(proj_cap, size_t{8u}),
+            std::min<size_t>(total_pkts, slen / size_t{2048u})));
+        if (nt > 1u) {
+            alignas(64) uint8_t worker_acc[8][256];
+            struct ByteChunkProjCtx {
+                const ShardECModel* model;
+                const ShardECKernelTable* kt;
+                const uint8_t* syn_buf;
+                size_t row_stride;
+                size_t row_rel_off;
+                size_t abs_off;
+                size_t slen;
+                size_t total_pkts;
+                size_t pkt_bytes;
+                size_t acc_bytes;
+                uint32_t R;
+                uint32_t p0;
+                uint8_t (*worker_acc)[256];
+            };
+            const ByteChunkProjCtx pctx{
+                &model, &kt, syn_buf, row_stride, row_rel_off, abs_off, slen,
+                total_pkts, pkt_bytes, acc_bytes, R, p0, worker_acc
+            };
+            struct ByteChunkProjTask {
+                const ByteChunkProjCtx* c;
+                void operator()(uint32_t tid, uint32_t nthr, const ThreadContext&) const noexcept {
+                    const size_t pkt_lo = (c->total_pkts * tid) / nthr;
+                    const size_t pkt_hi = (c->total_pkts * (tid + 1u)) / nthr;
+                    const size_t pos_lo = pkt_lo * c->pkt_bytes;
+                    const size_t pos_hi = (tid + 1u == nthr) ? c->slen : (pkt_hi * c->pkt_bytes);
+                    uint8_t* w_acc = c->worker_acc[tid];
+                    std::memset(w_acc, 0, c->acc_bytes);
+                    if (pos_hi <= pos_lo) return;
+                    project_syn_slice_range_serial(*c->model, *c->kt, c->syn_buf, c->row_stride,
+                                                   c->row_rel_off, c->abs_off, pos_lo, pos_hi,
+                                                   0u, c->R, c->p0, w_acc);
+                }
+            };
+            pool->dispatch_subset(nt, ByteChunkProjTask{&pctx});
+            for (uint32_t tid = 0u; tid < nt; ++tid) {
+                const uint8_t* w_acc = worker_acc[tid];
+                for (size_t i = 0u; i < acc_bytes; ++i) proj_cols[i] ^= w_acc[i];
+            }
+            return;
+        }
+    }
+
+    if (proj_cap > 1u && R >= 32u) {
+        const uint32_t nt = std::min<uint32_t>(proj_cap, R / 8u);
+        if (nt > 1u) {
+            struct RowProjCtx {
+                const ShardECModel* model;
+                const ShardECKernelTable* kt;
+                const uint8_t* syn_buf;
+                size_t row_stride;
+                size_t row_rel_off;
+                size_t abs_off;
+                size_t slen;
+                uint32_t R;
+                uint32_t p0;
+                uint8_t* proj_cols;
+            };
+            const RowProjCtx rctx{
+                &model, &kt, syn_buf, row_stride, row_rel_off, abs_off, slen, R, p0, proj_cols
+            };
+            struct RowProjTask {
+                const RowProjCtx* c;
+                void operator()(uint32_t tid, uint32_t nthr, const ThreadContext&) const noexcept {
+                    const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(c->R) * tid) / nthr);
+                    const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(c->R) * (tid + 1u)) / nthr);
+                    if (r_lo >= r_hi) return;
+                    project_syn_slice_range_serial(*c->model, *c->kt, c->syn_buf, c->row_stride,
+                                                   c->row_rel_off, c->abs_off, 0u, c->slen,
+                                                   r_lo, r_hi, c->p0, c->proj_cols);
+                }
+            };
+            pool->dispatch_subset(nt, RowProjTask{&rctx});
+            return;
+        }
+    }
+
+    project_syn_slice_range_serial(model, kt, syn_buf, row_stride, row_rel_off,
+                                   abs_off, 0u, slen, 0u, R, p0, proj_cols);
 }
 
 inline size_t dispatch_first_nonzero_lane(const ShardECModel& model,
@@ -6953,18 +7032,58 @@ void zero_erased_slice(void* const* recovered_original,
                        bool correct_all,
                        bool locate_only,
                        size_t abs_off,
-                       size_t slen) noexcept {
-    if (locate_only || (s_D == 0u && (!correct_all || s_P == 0u))) return;
+                       size_t slen,
+                       size_t real_S = std::numeric_limits<size_t>::max()) noexcept {
+    if (locate_only || (s_D == 0u && (!correct_all || s_P == 0u)) || abs_off >= real_S) return;
+    const size_t nbytes = std::min<size_t>(slen, real_S - abs_off);
+    if (nbytes == 0u) return;
     for (uint32_t i = 0u; i < s_D; ++i) {
         uint8_t* dst = static_cast<uint8_t*>(recovered_original[erased_d[i]]);
-        std::memset(dst + abs_off, 0, slen);
+        std::memset(dst + abs_off, 0, nbytes);
     }
     if (correct_all) {
         for (uint32_t i = 0u; i < s_P; ++i) {
             uint8_t* dst = static_cast<uint8_t*>(recovered_recovery[erased_p[i]]);
-            std::memset(dst + abs_off, 0, slen);
+            std::memset(dst + abs_off, 0, nbytes);
         }
     }
+}
+
+inline void emit_commit_out(void* base_ptr,
+                            size_t byte_off,
+                            const uint8_t* pkt_src,
+                            size_t len,
+                            bool is_xor,
+                            const ShardECKernelTable& kt,
+                            const ShardTailLayout* tail_tl) noexcept {
+    uint8_t* dst = static_cast<uint8_t*>(base_ptr) + byte_off;
+    if (tail_tl != nullptr) [[unlikely]] {
+        if (is_xor) xor_tail_out(dst, pkt_src, *tail_tl);
+        else commit_tail_out(dst, pkt_src, *tail_tl);
+        return;
+    }
+    if (is_xor) kt.mem_xor(dst, pkt_src, len);
+    else std::memcpy(dst, pkt_src, len);
+}
+
+inline void emit_scaled_commit_out(const ShardECModel& model,
+                                   const ShardECKernelTable& kt,
+                                   void* base_ptr,
+                                   size_t byte_off,
+                                   const uint8_t* pkt_src,
+                                   size_t len,
+                                   uint32_t scale,
+                                   bool is_xor,
+                                   const ShardTailLayout* tail_tl) noexcept {
+    uint8_t* dst = static_cast<uint8_t*>(base_ptr) + byte_off;
+    if (tail_tl != nullptr) [[unlikely]] {
+        alignas(64) uint8_t tmp_pkt[128];
+        dispatch_scale_row(model, kt, tmp_pkt, pkt_src, len, scale, false);
+        if (is_xor) xor_tail_out(dst, tmp_pkt, *tail_tl);
+        else commit_tail_out(dst, tmp_pkt, *tail_tl);
+        return;
+    }
+    dispatch_scale_row(model, kt, dst, pkt_src, len, scale, is_xor);
 }
 
 // ============================================================================
@@ -7317,7 +7436,8 @@ void nw6_apply_ut_vec_rec(const ShardECModel& model,
                           size_t chunk_len,
                           size_t chunk_abs,
                           void* const* orig_shards,
-                          void* const* rec_orig) noexcept {
+                          void* const* rec_orig,
+                          const ShardTailLayout* tail_tl = nullptr) noexcept {
     const FieldOps& f = model.f;
     const size_t sb = f.sym_bytes;
     const Nw6Node& nd = tv.nodes[node_idx];
@@ -7327,7 +7447,7 @@ void nw6_apply_ut_vec_rec(const ShardECModel& model,
         const uint8_t* w_tbl = tv.tree_syms + static_cast<size_t>(nd.tbl_off) * sb;
         uint32_t i = 0u;
         while (i < nd.cnt) {
-            if (i + 4u <= nd.cnt) {
+            if (tail_tl == nullptr && i + 4u <= nd.cnt) {
                 const uint32_t d0 = sup.u_data[nd.lo + i + 0u];
                 const uint32_t d1 = sup.u_data[nd.lo + i + 1u];
                 const uint32_t d2 = sup.u_data[nd.lo + i + 2u];
@@ -7387,7 +7507,20 @@ void nw6_apply_ut_vec_rec(const ShardECModel& model,
             }
             const uint32_t u_pos = nd.lo + i;
             const uint32_t d = sup.u_data[u_pos];
-            if (orig_shards[d] != nullptr) {
+            if (tail_tl != nullptr) [[unlikely]] {
+                alignas(64) uint8_t pkt_acc[128];
+                bool first = true;
+                for (uint32_t b = 0u; b < g; ++b) {
+                    const uint32_t coef = f.load_sym(w_tbl, static_cast<size_t>(i) * g + b);
+                    if (coef == 0u) continue;
+                    dispatch_scale_row(model, kt, pkt_acc, eta_in + static_cast<size_t>(b) * chunk_len,
+                                       chunk_len, coef, !first);
+                    first = false;
+                }
+                if (first) std::memset(pkt_acc, 0, chunk_len);
+                emit_commit_out(orig_shards[d] ? orig_shards[d] : rec_orig[d], chunk_abs,
+                                pkt_acc, chunk_len, orig_shards[d] != nullptr, kt, tail_tl);
+            } else if (orig_shards[d] != nullptr) {
                 uint8_t* dst = static_cast<uint8_t*>(orig_shards[d]) + chunk_abs;
                 for (uint32_t b = 0u; b < g; ++b) {
                     const uint32_t coef = f.load_sym(w_tbl, static_cast<size_t>(i) * g + b);
@@ -7471,7 +7604,7 @@ void nw6_apply_ut_vec_rec(const ShardECModel& model,
             }
         }
         nw6_apply_ut_vec_rec(model, kt, tv, sup, ch_idx, eta_ch, eta_ch + f_bytes,
-                             chunk_len, chunk_abs, orig_shards, rec_orig);
+                             chunk_len, chunk_abs, orig_shards, rec_orig, tail_tl);
     };
 
     run_child(nd.left, pr_big);
@@ -8873,7 +9006,8 @@ void path_a_commit_tile(const ShardECModel& model,
                         void* const* rec_par,
                         bool correct_all,
                         PinnedThreadPool* pool,
-                        bool reuse_slab1 = false) noexcept {
+                        bool reuse_slab1 = false,
+                        const ShardTailLayout* tail_tl = nullptr) noexcept {
     const uint32_t m_D = sup.m_D;
     const uint32_t m_P = sup.m_P;
     const size_t pkt = ws.part.pkt_bytes;
@@ -8885,11 +9019,8 @@ void path_a_commit_tile(const ShardECModel& model,
             for (uint32_t i = i_lo; i < i_hi; ++i) {
                 const uint32_t p = sup.u_par[i];
                 const uint8_t* src = syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off;
-                if (par_shards[p] == nullptr) {
-                    std::memcpy(static_cast<uint8_t*>(rec_par[p]) + abs_off, src, slen);
-                } else {
-                    kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + abs_off, src, slen);
-                }
+                emit_commit_out(par_shards[p] ? par_shards[p] : rec_par[p], abs_off,
+                                src, slen, par_shards[p] != nullptr, kt, tail_tl);
             }
         });
         return;
@@ -8932,11 +9063,8 @@ void path_a_commit_tile(const ShardECModel& model,
                     }
                 }
             }
-            if (par_shards[p] == nullptr) {
-                std::memcpy(static_cast<uint8_t*>(rec_par[p]) + sub_abs, row_tmp, sub_len);
-            } else {
-                kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + sub_abs, row_tmp, sub_len);
-            }
+            emit_commit_out(par_shards[p] ? par_shards[p] : rec_par[p], sub_abs,
+                            row_tmp, sub_len, par_shards[p] != nullptr, kt, tail_tl);
         }
     };
 
@@ -9011,11 +9139,8 @@ void path_a_commit_tile(const ShardECModel& model,
                 for (uint32_t b = b_lo; b < b_hi; ++b) {
                     const uint8_t* dst = ed_sub + static_cast<size_t>(b) * sub_len;
                     const uint32_t d = sup.u_data[b];
-                    if (orig_shards[d] == nullptr) {
-                        std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + sub_abs, dst, sub_len);
-                    } else {
-                        kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, dst, sub_len);
-                    }
+                    emit_commit_out(orig_shards[d] ? orig_shards[d] : rec_orig[d], sub_abs,
+                                    dst, sub_len, orig_shards[d] != nullptr, kt, tail_tl);
                 }
             });
         } else if (m_D == 1u) {
@@ -9023,11 +9148,8 @@ void path_a_commit_tile(const ShardECModel& model,
             const uint8_t* src = syn_buf + static_cast<size_t>(sup.r_solve[0]) * row_stride + row_rel_off + rel;
             dispatch_scale_row(model, kt, ed_sub, src, sub_len, c00, false);
             const uint32_t d = sup.u_data[0];
-            if (orig_shards[d] == nullptr) {
-                std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + sub_abs, ed_sub, sub_len);
-            } else {
-                kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, ed_sub, sub_len);
-            }
+            emit_commit_out(orig_shards[d] ? orig_shards[d] : rec_orig[d], sub_abs,
+                            ed_sub, sub_len, orig_shards[d] != nullptr, kt, tail_tl);
         } else {
             parallel_for_u32(m_D, 4u, sub_len * m_D, pool, [&](uint32_t b_lo, uint32_t b_hi) noexcept {
                 uint32_t b = b_lo;
@@ -9051,11 +9173,8 @@ void path_a_commit_tile(const ShardECModel& model,
                     }
                     for (uint32_t k = 0u; k < 4u; ++k) {
                         const uint32_t d = sup.u_data[b + k];
-                        if (orig_shards[d] == nullptr) {
-                            std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + sub_abs, dsts[k], sub_len);
-                        } else {
-                            kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, dsts[k], sub_len);
-                        }
+                        emit_commit_out(orig_shards[d] ? orig_shards[d] : rec_orig[d], sub_abs,
+                                        dsts[k], sub_len, orig_shards[d] != nullptr, kt, tail_tl);
                     }
                     b += 4u;
                 }
@@ -9071,11 +9190,8 @@ void path_a_commit_tile(const ShardECModel& model,
                     }
                     if (first) std::memset(dst, 0, sub_len);
                     const uint32_t d = sup.u_data[b];
-                    if (orig_shards[d] == nullptr) {
-                        std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + sub_abs, dst, sub_len);
-                    } else {
-                        kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, dst, sub_len);
-                    }
+                    emit_commit_out(orig_shards[d] ? orig_shards[d] : rec_orig[d], sub_abs,
+                                    dst, sub_len, orig_shards[d] != nullptr, kt, tail_tl);
                 }
             });
         }
@@ -9307,7 +9423,8 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                            void* const* rec_par,
                            bool correct_all,
                            PinnedThreadPool* pool,
-                           bool reuse_slab1) noexcept {
+                           bool reuse_slab1,
+                           const ShardTailLayout* tail_tl = nullptr) noexcept {
     const uint32_t R = model.R;
     const uint32_t T = model.T;
     const size_t sb = model.f.sym_bytes;
@@ -9403,7 +9520,7 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                 }
                 nw6_apply_ut_vec_rec(model, kt, tv, sup, 0, eta_root,
                                      eta_root + static_cast<size_t>(q_obs) * chunk_len,
-                                     chunk_len, abs_off + rel_off, orig_shards, rec_orig);
+                                     chunk_len, abs_off + rel_off, orig_shards, rec_orig, tail_tl);
             };
 
             const size_t full_chunks = slen / max_chunk;
@@ -9483,14 +9600,15 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                         uint8_t* row = slab1 + static_cast<size_t>(p) * sub_len;
                         const uint8_t* syn_p =
                             syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off + rel_p;
-                        if (par_shards[p] == nullptr) {
+                        if (tail_tl == nullptr && par_shards[p] == nullptr) {
                             uint8_t* dst_p = static_cast<uint8_t*>(rec_par[p]) + sub_abs;
                             dispatch_scale_row(model, kt, dst_p, row, sub_len, sc, false);
                             kt.mem_xor(dst_p, syn_p, sub_len);
                         } else {
                             dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
                             kt.mem_xor(row, syn_p, sub_len);
-                            kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + sub_abs, row, sub_len);
+                            emit_commit_out(par_shards[p] ? par_shards[p] : rec_par[p], sub_abs,
+                                            row, sub_len, par_shards[p] != nullptr, kt, tail_tl);
                         }
                     }
                 });
@@ -9789,13 +9907,10 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                     const uint32_t local_i = model.data_coord(it.data_idx) - blk * T;
                     const uint32_t sc = model.f.mul(bf, model.f.load_sym(inv_lam_u, it.u_data_pos));
                     const uint8_t* row = work_slab + static_cast<size_t>(local_i) * sub_len;
-                    if (orig_shards[it.data_idx] == nullptr) {
-                        dispatch_scale_row(model, kt, static_cast<uint8_t*>(rec_orig[it.data_idx]) + sub_abs,
-                                           row, sub_len, sc, false);
-                    } else {
-                        dispatch_scale_row(model, kt, static_cast<uint8_t*>(orig_shards[it.data_idx]) + sub_abs,
-                                           row, sub_len, sc, true);
-                    }
+                    emit_scaled_commit_out(
+                        model, kt,
+                        orig_shards[it.data_idx] ? orig_shards[it.data_idx] : rec_orig[it.data_idx],
+                        sub_abs, row, sub_len, sc, orig_shards[it.data_idx] != nullptr, tail_tl);
                 }
             });
         }
@@ -9813,13 +9928,10 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                         const uint32_t cd = model.data_coord(it.data_idx);
                         const uint32_t sc = model.f.load_sym(inv_lam_u, it.u_data_pos);
                         const uint8_t* row = slab1 + static_cast<size_t>(cd) * sub_len;
-                        if (orig_shards[it.data_idx] == nullptr) {
-                            dispatch_scale_row(model, kt, static_cast<uint8_t*>(rec_orig[it.data_idx]) + sub_abs,
-                                               row, sub_len, sc, false);
-                        } else {
-                            dispatch_scale_row(model, kt, static_cast<uint8_t*>(orig_shards[it.data_idx]) + sub_abs,
-                                               row, sub_len, sc, true);
-                        }
+                        emit_scaled_commit_out(
+                            model, kt,
+                            orig_shards[it.data_idx] ? orig_shards[it.data_idx] : rec_orig[it.data_idx],
+                            sub_abs, row, sub_len, sc, orig_shards[it.data_idx] != nullptr, tail_tl);
                     }
                 });
             }
@@ -9830,14 +9942,15 @@ void path_b_hr_commit_tile(const IErasureCodec* codec,
                         const uint32_t sc = model.f.load_sym(inv_lam_u, sup.m_D + i);
                         uint8_t* row = slab1 + static_cast<size_t>(p) * sub_len;
                         const uint8_t* syn_p = syn_buf + static_cast<size_t>(p) * row_stride + row_rel_off + rel;
-                        if (par_shards[p] == nullptr) {
+                        if (tail_tl == nullptr && par_shards[p] == nullptr) {
                             uint8_t* dst_p = static_cast<uint8_t*>(rec_par[p]) + sub_abs;
                             dispatch_scale_row(model, kt, dst_p, row, sub_len, sc, false);
                             kt.mem_xor(dst_p, syn_p, sub_len);
                         } else {
                             dispatch_scale_row(model, kt, row, row, sub_len, sc, false);
                             kt.mem_xor(row, syn_p, sub_len);
-                            kt.mem_xor(static_cast<uint8_t*>(par_shards[p]) + sub_abs, row, sub_len);
+                            emit_commit_out(par_shards[p] ? par_shards[p] : rec_par[p], sub_abs,
+                                            row, sub_len, par_shards[p] != nullptr, kt, tail_tl);
                         }
                     }
                 });
@@ -10197,7 +10310,8 @@ void path_c_lr_commit_tile(const IErasureCodec* codec,
                            void* const* rec_par,
                            bool correct_all,
                            PinnedThreadPool* pool,
-                           bool reuse_coeffs_in_slab1) noexcept {
+                           bool reuse_coeffs_in_slab1,
+                           const ShardTailLayout* tail_tl = nullptr) noexcept {
     const uint32_t K = model.K;
     const uint32_t T = model.T;
     const size_t pkt = ws.part.pkt_bytes;
@@ -10230,11 +10344,8 @@ void path_c_lr_commit_tile(const IErasureCodec* codec,
             for (uint32_t i = i_lo; i < i_hi; ++i) {
                 const uint32_t d = sup.u_data[i];
                 const uint8_t* b0_d = b0_slab + static_cast<size_t>(d) * sub_len;
-                if (orig_shards[d] == nullptr) {
-                    std::memcpy(static_cast<uint8_t*>(rec_orig[d]) + sub_abs, b0_d, sub_len);
-                } else {
-                    kt.mem_xor(static_cast<uint8_t*>(orig_shards[d]) + sub_abs, b0_d, sub_len);
-                }
+                emit_commit_out(orig_shards[d] ? orig_shards[d] : rec_orig[d], sub_abs,
+                                b0_d, sub_len, orig_shards[d] != nullptr, kt, tail_tl);
             }
         });
 
@@ -10250,7 +10361,12 @@ void path_c_lr_commit_tile(const IErasureCodec* codec,
                             const uint32_t s_i = r - model.desc.bulk_r;
                             const uint8_t* b0_row = b0_slab + static_cast<size_t>(K + s_i) * sub_len;
                             const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
-                            if (par_shards[r] == nullptr) {
+                            if (tail_tl != nullptr) [[unlikely]] {
+                                alignas(64) uint8_t tmp_pkt[128];
+                                kt.mem_xor3(tmp_pkt, syn_r, b0_row, sub_len);
+                                emit_commit_out(par_shards[r] ? par_shards[r] : rec_par[r], sub_abs,
+                                                tmp_pkt, sub_len, par_shards[r] != nullptr, kt, tail_tl);
+                            } else if (par_shards[r] == nullptr) {
                                 kt.mem_xor3(static_cast<uint8_t*>(rec_par[r]) + sub_abs, syn_r, b0_row, sub_len);
                             } else {
                                 uint8_t* dst = static_cast<uint8_t*>(par_shards[r]) + sub_abs;
@@ -10292,7 +10408,12 @@ void path_c_lr_commit_tile(const IErasureCodec* codec,
                             const uint32_t i = r - base;
                             const uint8_t* ev_i = slab2 + static_cast<size_t>(i) * sub_len;
                             const uint8_t* syn_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
-                            if (par_shards[r] == nullptr) {
+                            if (tail_tl != nullptr) [[unlikely]] {
+                                alignas(64) uint8_t tmp_pkt[128];
+                                kt.mem_xor3(tmp_pkt, syn_r, ev_i, sub_len);
+                                emit_commit_out(par_shards[r] ? par_shards[r] : rec_par[r], sub_abs,
+                                                tmp_pkt, sub_len, par_shards[r] != nullptr, kt, tail_tl);
+                            } else if (par_shards[r] == nullptr) {
                                 kt.mem_xor3(static_cast<uint8_t*>(rec_par[r]) + sub_abs, syn_r, ev_i, sub_len);
                             } else {
                                 uint8_t* dst = static_cast<uint8_t*>(par_shards[r]) + sub_abs;
@@ -10323,18 +10444,18 @@ inline bool is_dirty_bit(const uint8_t* bits, size_t idx) noexcept {
 // Compute raw syndrome slice Syn[0..R-1][0..slen) for stripe byte range [abs_off, abs_off + slen)
 // into `syn_buf + r * row_stride + row_rel_off`. Returns true iff ANY byte in the slice is nonzero.
 // Not noexcept: exceptions from `codec->encode_slice_zero_null` propagate to src/cheetah.cpp's try/catch.
-bool compute_syn_slice(const IErasureCodec* codec,
-                       const ShardECModel& model,
-                       const ShardECKernelTable& kt,
-                       ShardECWorkView& ws,
-                       const void* const* orig_shards,
-                       const void* const* par_shards,
-                       size_t row_stride,
-                       size_t row_rel_off,
-                       size_t abs_off,
-                       size_t slen,
-                       PinnedThreadPool* pool,
-                       CodecStatus& out_st) {
+bool compute_syn_slice_aligned(const IErasureCodec* codec,
+                               const ShardECModel& model,
+                               const ShardECKernelTable& kt,
+                               ShardECWorkView& ws,
+                               const void* const* orig_shards,
+                               const void* const* par_shards,
+                               size_t row_stride,
+                               size_t row_rel_off,
+                               size_t abs_off,
+                               size_t slen,
+                               PinnedThreadPool* pool,
+                               CodecStatus& out_st) {
     const uint32_t R = model.R;
     for (uint32_t r = 0u; r < R; ++r) {
         ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off;
@@ -10409,18 +10530,74 @@ bool compute_syn_slice(const IErasureCodec* codec,
     return any_nz.load(std::memory_order_acquire) != 0u;
 }
 
+bool compute_syn_slice(const IErasureCodec* codec,
+                       const ShardECModel& model,
+                       const ShardECKernelTable& kt,
+                       ShardECWorkView& ws,
+                       const void* const* orig_shards,
+                       const void* const* par_shards,
+                       size_t row_stride,
+                       size_t row_rel_off,
+                       size_t abs_off,
+                       size_t slen,
+                       size_t real_S,
+                       PinnedThreadPool* pool,
+                       CodecStatus& out_st) {
+    if (abs_off + slen <= real_S) [[likely]] {
+        return compute_syn_slice_aligned(codec, model, kt, ws, orig_shards, par_shards,
+                                         row_stride, row_rel_off, abs_off, slen, pool, out_st);
+    }
+    const size_t pkt = ws.part.pkt_bytes;
+    const size_t real_slen = real_S - abs_off;
+    const size_t bulk_sub = (real_slen / pkt) * pkt;
+    const size_t tail_bytes = real_slen - bulk_sub;
+    bool bulk_nz = false;
+    out_st = CodecStatus::Ok;
+    if (bulk_sub > 0u) {
+        bulk_nz = compute_syn_slice_aligned(codec, model, kt, ws, orig_shards, par_shards,
+                                            row_stride, row_rel_off, abs_off, bulk_sub, pool, out_st);
+        if (out_st != CodecStatus::Ok) return false;
+    }
+    const uint32_t R = model.R;
+    const size_t abs_tail = abs_off + bulk_sub;
+    for (uint32_t r = 0u; r < R; ++r) {
+        ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + bulk_sub;
+    }
+    NonOwningWs enc_ws(ws.ov1_enc_ws, ws.ov1_enc_bytes);
+    out_st = codec->encode_slice_zero_null(orig_shards, abs_tail, ws.syn_ptrs, tail_bytes,
+                                           enc_ws.ws, nullptr);
+    if (out_st != CodecStatus::Ok) return false;
+
+    const ShardTailLayout tl = make_desc_tail_layout(model.desc, tail_bytes);
+    uint8_t tail_or = 0u;
+    alignas(64) uint8_t enc_pkt[128];
+    alignas(64) uint8_t rec_pkt[128];
+    for (uint32_t r = 0u; r < R; ++r) {
+        uint8_t* syn_r = ws.syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + bulk_sub;
+        stage_tail_in(enc_pkt, syn_r, tl);
+        if (par_shards[r] != nullptr) {
+            stage_tail_in(rec_pkt, static_cast<const uint8_t*>(par_shards[r]) + abs_tail, tl);
+            tail_or |= kt.xor_and_or_reduce(enc_pkt, rec_pkt, pkt);
+        } else {
+            tail_or |= kt.or_reduce(enc_pkt, pkt);
+        }
+        std::memcpy(syn_r, enc_pkt, pkt);
+    }
+    return bulk_nz || (tail_or != 0u);
+}
+
 // Infallible `noexcept` single-row syndrome recomputation for Mode-2 Pass-2 commit
 // across ALL ShardEC families (RAID-5, RAID-6, Direct, HighRate/LowRate/Spillover LCH).
 // Eliminates any fallible virtual hook call during Mode-2 Pass-2 commit (BUG-17).
-void infallible_direct_syn_row(const ShardECModel& model,
-                               const ShardECKernelTable& kt,
-                               const void* const* orig_shards,
-                               const void* const* par_shards,
-                               uint32_t row_idx,
-                               size_t abs_off,
-                               size_t slen,
-                               uint8_t* dst,
-                               PinnedThreadPool* pool) noexcept {
+void infallible_direct_syn_row_aligned(const ShardECModel& model,
+                                       const ShardECKernelTable& kt,
+                                       const void* const* orig_shards,
+                                       const void* const* par_shards,
+                                       uint32_t row_idx,
+                                       size_t abs_off,
+                                       size_t slen,
+                                       uint8_t* dst,
+                                       PinnedThreadPool* pool) noexcept {
     const uint32_t K = model.K;
     const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
     const bool pure_xor =
@@ -10478,9 +10655,63 @@ void infallible_direct_syn_row(const ShardECModel& model,
     run_range(0u, slen);
 }
 
-// Compute the exact required syndrome rows into `ws.syn_buf` using 100% noexcept
-// allocation-free mathematical fallback if a custom/fault-injected codec violates the
-// `preflight_encode_slice_zero_null` contract during Mode-2 Pass-2 replay (BUG-17).
+void infallible_direct_syn_row(const ShardECModel& model,
+                               const ShardECKernelTable& kt,
+                               const void* const* orig_shards,
+                               const void* const* par_shards,
+                               uint32_t row_idx,
+                               size_t abs_off,
+                               size_t slen,
+                               size_t real_S,
+                               uint8_t* dst,
+                               PinnedThreadPool* pool) noexcept {
+    if (abs_off + slen <= real_S) [[likely]] {
+        infallible_direct_syn_row_aligned(model, kt, orig_shards, par_shards, row_idx,
+                                          abs_off, slen, dst, pool);
+        return;
+    }
+    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t real_slen = real_S - abs_off;
+    const size_t bulk_sub = (real_slen / pkt) * pkt;
+    const size_t tail_bytes = real_slen - bulk_sub;
+    if (bulk_sub > 0u) {
+        infallible_direct_syn_row_aligned(model, kt, orig_shards, par_shards, row_idx,
+                                          abs_off, bulk_sub, dst, pool);
+    }
+    const bool pure_xor =
+        (row_idx == 0u) && model.is_direct &&
+        (model.desc.is_raid5 || model.desc.is_raid6 ||
+         (model.desc.direct_parity_mat_8 == nullptr && model.desc.direct_parity_mat_16 == nullptr));
+    const ShardTailLayout tl = make_desc_tail_layout(model.desc, tail_bytes);
+    const size_t abs_tail = abs_off + bulk_sub;
+    uint8_t* out = dst + bulk_sub;
+    bool first = true;
+    if (par_shards[row_idx] != nullptr) {
+        stage_tail_in(out, static_cast<const uint8_t*>(par_shards[row_idx]) + abs_tail, tl);
+        first = false;
+    }
+    alignas(64) uint8_t src_pkt[128];
+    for (uint32_t j = 0u; j < model.K; ++j) {
+        if (orig_shards[j] == nullptr) continue;
+        stage_tail_in(src_pkt, static_cast<const uint8_t*>(orig_shards[j]) + abs_tail, tl);
+        if (pure_xor) {
+            if (first) {
+                std::memcpy(out, src_pkt, pkt);
+                first = false;
+            } else {
+                kt.mem_xor(out, src_pkt, pkt);
+            }
+        } else {
+            const uint32_t coef = model.g_entry(row_idx, j);
+            if (coef != 0u) {
+                dispatch_scale_row(model, kt, out, src_pkt, pkt, coef, !first);
+                first = false;
+            }
+        }
+    }
+    if (first) std::memset(out, 0, pkt);
+}
+
 void infallible_replay_fallback_rows(const ShardECModel& model,
                                      const ShardECKernelTable& kt,
                                      ShardECWorkView& ws,
@@ -10490,45 +10721,85 @@ void infallible_replay_fallback_rows(const ShardECModel& model,
                                      size_t row_stride,
                                      size_t abs_off,
                                      size_t slen,
+                                     size_t real_S,
                                      bool correct_all,
                                      PinnedThreadPool* pool) noexcept {
     if (!sup.use_path_bc) {
         for (uint32_t i = 0u; i < sup.m_D; ++i) {
             const uint32_t r = sup.r_solve[i];
-            infallible_direct_syn_row(model, kt, orig_shards, par_shards, r, abs_off, slen,
+            infallible_direct_syn_row(model, kt, orig_shards, par_shards, r, abs_off, slen, real_S,
                                       ws.syn_buf + static_cast<size_t>(r) * row_stride, pool);
         }
         if (correct_all) {
             for (uint32_t i = 0u; i < sup.m_P; ++i) {
                 const uint32_t r = sup.u_par[i];
-                infallible_direct_syn_row(model, kt, orig_shards, par_shards, r, abs_off, slen,
+                infallible_direct_syn_row(model, kt, orig_shards, par_shards, r, abs_off, slen, real_S,
                                           ws.syn_buf + static_cast<size_t>(r) * row_stride, pool);
             }
         }
         return;
     }
     for (uint32_t r = 0u; r < model.R; ++r) {
-        infallible_direct_syn_row(model, kt, orig_shards, par_shards, r, abs_off, slen,
+        infallible_direct_syn_row(model, kt, orig_shards, par_shards, r, abs_off, slen, real_S,
                                   ws.syn_buf + static_cast<size_t>(r) * row_stride, pool);
     }
 }
 
-// Non-throwing Mode-2 Pass-2 syndrome replay (BUG-17):
-// Uses `codec->encode_slice_zero_null_noexcept` (pre-validated by `validate_mode2_replay_schedule`),
-// falling back seamlessly to `infallible_replay_fallback_rows` if a non-conforming custom codec
-// ever returns non-Ok after preflight so Pass-2 commit can NEVER fail mid-mutation.
-void replay_syn_slice_noexcept(const IErasureCodec* codec,
-                               const ShardECModel& model,
-                               const ShardECKernelTable& kt,
-                               ShardECWorkView& ws,
-                               const SupportState& sup,
-                               const void* const* orig_shards,
-                               const void* const* par_shards,
-                               size_t row_stride,
-                               size_t abs_off,
-                               size_t slen,
-                               bool correct_all,
-                               PinnedThreadPool* pool) noexcept {
+bool preflight_syn_slice(const IErasureCodec* codec,
+                         const ShardECModel& model,
+                         ShardECWorkView& ws,
+                         const void* const* orig_shards,
+                         size_t row_stride,
+                         size_t abs_off,
+                         size_t slen,
+                         size_t real_S,
+                         PinnedThreadPool* pool) noexcept {
+    const uint32_t R = model.R;
+    NonOwningWs enc_ws(ws.ov1_enc_ws, ws.ov1_enc_bytes);
+    if (abs_off + slen <= real_S) [[likely]] {
+        for (uint32_t r = 0u; r < R; ++r) {
+            ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * row_stride;
+        }
+        const uint64_t enc_bytes = sat_mul_u64(static_cast<uint64_t>(model.N), slen);
+        PinnedThreadPool* enc_pool = (enc_bytes >= uint64_t{262144u}) ? pool : nullptr;
+        return codec->preflight_encode_slice_zero_null(
+            orig_shards, abs_off, ws.syn_ptrs, slen, enc_ws.ws, enc_pool, real_S);
+    }
+    const size_t pkt = ws.part.pkt_bytes;
+    const size_t real_slen = real_S - abs_off;
+    const size_t bulk_sub = (real_slen / pkt) * pkt;
+    const size_t tail_bytes = real_slen - bulk_sub;
+    if (bulk_sub > 0u) {
+        for (uint32_t r = 0u; r < R; ++r) {
+            ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * row_stride;
+        }
+        const uint64_t enc_bytes = sat_mul_u64(static_cast<uint64_t>(model.N), bulk_sub);
+        PinnedThreadPool* enc_pool = (enc_bytes >= uint64_t{262144u}) ? pool : nullptr;
+        if (!codec->preflight_encode_slice_zero_null(
+                orig_shards, abs_off, ws.syn_ptrs, bulk_sub, enc_ws.ws, enc_pool, real_S)) {
+            return false;
+        }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * row_stride + bulk_sub;
+    }
+    return codec->preflight_encode_slice_zero_null(
+        orig_shards, abs_off + bulk_sub, ws.syn_ptrs, tail_bytes, enc_ws.ws, nullptr, real_S);
+}
+
+void replay_syn_slice_noexcept_aligned(const IErasureCodec* codec,
+                                       const ShardECModel& model,
+                                       const ShardECKernelTable& kt,
+                                       ShardECWorkView& ws,
+                                       const SupportState& sup,
+                                       const void* const* orig_shards,
+                                       const void* const* par_shards,
+                                       size_t row_stride,
+                                       size_t abs_off,
+                                       size_t slen,
+                                       size_t real_S,
+                                       bool correct_all,
+                                       PinnedThreadPool* pool) noexcept {
     const uint32_t R = model.R;
     for (uint32_t r = 0u; r < R; ++r) {
         ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * row_stride;
@@ -10536,11 +10807,11 @@ void replay_syn_slice_noexcept(const IErasureCodec* codec,
     NonOwningWs enc_ws(ws.ov1_enc_ws, ws.ov1_enc_bytes);
     const uint64_t enc_bytes = sat_mul_u64(static_cast<uint64_t>(model.N), slen);
     PinnedThreadPool* enc_pool = (enc_bytes >= uint64_t{262144u}) ? pool : nullptr;
-    const CodecStatus st = codec->encode_slice_zero_null_noexcept(
+    const CodecStatus st = codec->zero_null_slice_par_noexcept(
         orig_shards, abs_off, ws.syn_ptrs, slen, enc_ws.ws, enc_pool);
     if (st != CodecStatus::Ok) {
         infallible_replay_fallback_rows(model, kt, ws, sup, orig_shards, par_shards,
-                                        row_stride, abs_off, slen, correct_all, pool);
+                                        row_stride, abs_off, slen, real_S, correct_all, pool);
         return;
     }
     const size_t total_bytes = static_cast<size_t>(R) * slen;
@@ -10589,6 +10860,87 @@ void replay_syn_slice_noexcept(const IErasureCodec* codec,
         }
     }
     xor_range(0u, R);
+}
+
+void replay_syn_slice_noexcept(const IErasureCodec* codec,
+                               const ShardECModel& model,
+                               const ShardECKernelTable& kt,
+                               ShardECWorkView& ws,
+                               const SupportState& sup,
+                               const void* const* orig_shards,
+                               const void* const* par_shards,
+                               size_t row_stride,
+                               size_t abs_off,
+                               size_t slen,
+                               size_t real_S,
+                               bool correct_all,
+                               PinnedThreadPool* pool) noexcept {
+    if (abs_off + slen <= real_S) [[likely]] {
+        replay_syn_slice_noexcept_aligned(codec, model, kt, ws, sup, orig_shards, par_shards,
+                                          row_stride, abs_off, slen, real_S, correct_all, pool);
+        return;
+    }
+    const size_t pkt = ws.part.pkt_bytes;
+    const size_t real_slen = real_S - abs_off;
+    const size_t bulk_sub = (real_slen / pkt) * pkt;
+    const size_t tail_bytes = real_slen - bulk_sub;
+    if (bulk_sub > 0u) {
+        replay_syn_slice_noexcept_aligned(codec, model, kt, ws, sup, orig_shards, par_shards,
+                                          row_stride, abs_off, bulk_sub, real_S, correct_all, pool);
+    }
+    const uint32_t R = model.R;
+    const size_t abs_tail = abs_off + bulk_sub;
+    for (uint32_t r = 0u; r < R; ++r) {
+        ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * row_stride + bulk_sub;
+    }
+    NonOwningWs enc_ws(ws.ov1_enc_ws, ws.ov1_enc_bytes);
+    const CodecStatus st = codec->zero_null_slice_par_noexcept(
+        orig_shards, abs_tail, ws.syn_ptrs, tail_bytes, enc_ws.ws, nullptr);
+    if (st != CodecStatus::Ok) {
+        infallible_replay_fallback_rows(model, kt, ws, sup, orig_shards, par_shards,
+                                        row_stride, abs_off, slen, real_S, correct_all, pool);
+        return;
+    }
+    const ShardTailLayout tl = make_desc_tail_layout(model.desc, tail_bytes);
+    alignas(64) uint8_t enc_pkt[128];
+    alignas(64) uint8_t rec_pkt[128];
+    for (uint32_t r = 0u; r < R; ++r) {
+        uint8_t* syn_r = ws.syn_buf + static_cast<size_t>(r) * row_stride + bulk_sub;
+        stage_tail_in(enc_pkt, syn_r, tl);
+        if (par_shards[r] != nullptr) {
+            stage_tail_in(rec_pkt, static_cast<const uint8_t*>(par_shards[r]) + abs_tail, tl);
+            kt.mem_xor(enc_pkt, rec_pkt, pkt);
+        }
+        std::memcpy(syn_r, enc_pkt, pkt);
+    }
+}
+
+inline void commit_raw_syn_to_wire(const ShardECWireDescriptor& desc,
+                                   void* dst_base,
+                                   const uint8_t* syn_src,
+                                   size_t abs_off,
+                                   size_t slen_phys,
+                                   size_t real_S,
+                                   bool is_xor,
+                                   const ShardECKernelTable& kt,
+                                   PinnedThreadPool* pool) noexcept {
+    uint8_t* dst = static_cast<uint8_t*>(dst_base);
+    if (abs_off + slen_phys <= real_S) [[likely]] {
+        if (is_xor) kt.mem_xor(dst + abs_off, syn_src, slen_phys);
+        else parallel_memcpy_slab(dst + abs_off, syn_src, slen_phys, pool);
+        return;
+    }
+    const size_t pkt = (desc.sym_bytes == 4u) ? size_t{128u} : size_t{64u};
+    const size_t real_slen = real_S - abs_off;
+    const size_t bulk_sub = (real_slen / pkt) * pkt;
+    const size_t tail_bytes = real_slen - bulk_sub;
+    if (bulk_sub > 0u) {
+        if (is_xor) kt.mem_xor(dst + abs_off, syn_src, bulk_sub);
+        else parallel_memcpy_slab(dst + abs_off, syn_src, bulk_sub, pool);
+    }
+    const ShardTailLayout tl = make_desc_tail_layout(desc, tail_bytes);
+    if (is_xor) xor_tail_out(dst + abs_off + bulk_sub, syn_src + bulk_sub, tl);
+    else commit_tail_out(dst + abs_off + bulk_sub, syn_src + bulk_sub, tl);
 }
 
 // Merge sorted `more[0..more_cnt)` into sorted `cand[0..cand_cnt)` in O(cand_cnt + more_cnt)
@@ -10890,6 +11242,36 @@ size_t verify_only_tile_dispatch(const IErasureCodec* codec,
 }
 
 // Dispatch Infallible Direct-Emit Commit across Path A / Path B / Path C for one dirty tile.
+void commit_tile_dispatch_impl(const IErasureCodec* codec,
+                               const ShardECModel& model,
+                               const ShardECKernelTable& kt,
+                               const ShardECWorkView& ws,
+                               SupportState& sup,
+                               const uint8_t* syn_buf,
+                               size_t row_stride,
+                               size_t row_rel_off,
+                               size_t abs_off,
+                               size_t slen,
+                               void* const* orig_shards,
+                               void* const* par_shards,
+                               void* const* rec_orig,
+                               void* const* rec_par,
+                               bool correct_all,
+                               PinnedThreadPool* pool,
+                               bool reuse_slab1,
+                               const ShardTailLayout* tail_tl) noexcept {
+    if (!sup.use_path_bc) {
+        path_a_commit_tile(model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
+                           orig_shards, par_shards, rec_orig, rec_par, correct_all, pool, reuse_slab1, tail_tl);
+    } else if (model.desc.is_highrate) {
+        path_b_hr_commit_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
+                              orig_shards, par_shards, rec_orig, rec_par, correct_all, pool, reuse_slab1, tail_tl);
+    } else {
+        path_c_lr_commit_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
+                              orig_shards, par_shards, rec_orig, rec_par, correct_all, pool, reuse_slab1, tail_tl);
+    }
+}
+
 void commit_tile_dispatch(const IErasureCodec* codec,
                           const ShardECModel& model,
                           const ShardECKernelTable& kt,
@@ -10900,6 +11282,7 @@ void commit_tile_dispatch(const IErasureCodec* codec,
                           size_t row_rel_off,
                           size_t abs_off,
                           size_t slen,
+                          size_t real_S,
                           void* const* orig_shards,
                           void* const* par_shards,
                           void* const* rec_orig,
@@ -10907,16 +11290,26 @@ void commit_tile_dispatch(const IErasureCodec* codec,
                           bool correct_all,
                           PinnedThreadPool* pool,
                           bool reuse_slab1 = false) noexcept {
-    if (!sup.use_path_bc) {
-        path_a_commit_tile(model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
-                           orig_shards, par_shards, rec_orig, rec_par, correct_all, pool, reuse_slab1);
-    } else if (model.desc.is_highrate) {
-        path_b_hr_commit_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
-                              orig_shards, par_shards, rec_orig, rec_par, correct_all, pool, reuse_slab1);
-    } else {
-        path_c_lr_commit_tile(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off, abs_off, slen,
-                              orig_shards, par_shards, rec_orig, rec_par, correct_all, pool, reuse_slab1);
+    if (abs_off + slen <= real_S) [[likely]] {
+        commit_tile_dispatch_impl(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off,
+                                  abs_off, slen, orig_shards, par_shards, rec_orig, rec_par,
+                                  correct_all, pool, reuse_slab1, nullptr);
+        return;
     }
+    const size_t pkt = ws.part.pkt_bytes;
+    const size_t real_slen = real_S - abs_off;
+    const size_t bulk_sub = (real_slen / pkt) * pkt;
+    const size_t tail_bytes = real_slen - bulk_sub;
+    if (bulk_sub > 0u) {
+        commit_tile_dispatch_impl(codec, model, kt, ws, sup, syn_buf, row_stride, row_rel_off,
+                                  abs_off, bulk_sub, orig_shards, par_shards, rec_orig, rec_par,
+                                  correct_all, pool, /*reuse_slab1=*/false, nullptr);
+    }
+    const ShardTailLayout tl = make_desc_tail_layout(model.desc, tail_bytes);
+    commit_tile_dispatch_impl(codec, model, kt, ws, sup, syn_buf, row_stride,
+                              row_rel_off + bulk_sub, abs_off + bulk_sub, pkt,
+                              orig_shards, par_shards, rec_orig, rec_par, correct_all,
+                              /*pool=*/nullptr, /*reuse_slab1=*/(reuse_slab1 && bulk_sub == 0u), &tl);
 }
 
 // Extract single-lane column `Syn_tile[:, local_lane]` into `out_col[0..R-1]` (using wire layout!).
@@ -11367,15 +11760,15 @@ bool verify_algo06_tile(const ShardECModel& model,
 
 // Infallible `noexcept` single-shard commit for a fully verified `Algo06Candidate`.
 // Applies `dst[abs_off..abs_off+slen) ^= coef * syn_row[0..slen)` directly in one pass.
-void commit_algo06_slice(const ShardECModel& model,
-                         const ShardECKernelTable& kt,
-                         const Algo06Candidate& cand,
-                         const uint8_t* syn_row_ptr,
-                         size_t abs_off,
-                         size_t slen,
-                         void* const* orig_shards,
-                         void* const* par_shards,
-                         PinnedThreadPool* pool) noexcept {
+void commit_algo06_slice_aligned(const ShardECModel& model,
+                                 const ShardECKernelTable& kt,
+                                 const Algo06Candidate& cand,
+                                 const uint8_t* syn_row_ptr,
+                                 size_t abs_off,
+                                 size_t slen,
+                                 void* const* orig_shards,
+                                 void* const* par_shards,
+                                 PinnedThreadPool* pool) noexcept {
     uint8_t* dst = cand.is_parity
                        ? (static_cast<uint8_t*>(par_shards[cand.slot - model.K]) + abs_off)
                        : (static_cast<uint8_t*>(orig_shards[cand.slot]) + abs_off);
@@ -11400,6 +11793,36 @@ void commit_algo06_slice(const ShardECModel& model,
         }
     }
     dispatch_scale_row(model, kt, dst, syn_row_ptr, slen, coef, true);
+}
+
+void commit_algo06_slice(const ShardECModel& model,
+                         const ShardECKernelTable& kt,
+                         const Algo06Candidate& cand,
+                         const uint8_t* syn_row_ptr,
+                         size_t abs_off,
+                         size_t slen,
+                         size_t real_S,
+                         void* const* orig_shards,
+                         void* const* par_shards,
+                         PinnedThreadPool* pool) noexcept {
+    if (abs_off + slen <= real_S) [[likely]] {
+        commit_algo06_slice_aligned(model, kt, cand, syn_row_ptr, abs_off, slen,
+                                    orig_shards, par_shards, pool);
+        return;
+    }
+    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
+    const size_t real_slen = real_S - abs_off;
+    const size_t bulk_sub = (real_slen / pkt) * pkt;
+    const size_t tail_bytes = real_slen - bulk_sub;
+    if (bulk_sub > 0u) {
+        commit_algo06_slice_aligned(model, kt, cand, syn_row_ptr, abs_off, bulk_sub,
+                                    orig_shards, par_shards, pool);
+    }
+    void* base_ptr = cand.is_parity ? par_shards[cand.slot - model.K] : orig_shards[cand.slot];
+    const uint32_t coef = cand.is_parity ? 1u : cand.inv_g0;
+    const ShardTailLayout tl = make_desc_tail_layout(model.desc, tail_bytes);
+    emit_scaled_commit_out(model, kt, base_ptr, abs_off + bulk_sub,
+                           syn_row_ptr + bulk_sub, pkt, coef, /*is_xor=*/true, &tl);
 }
 
 // ============================================================================
@@ -12343,8 +12766,9 @@ inline CheetahResult map_slice_hook_error(CodecStatus st) noexcept {
     return map_internal_codec_status(st);
 }
 
-inline bool is_valid_buffer_size(size_t S) noexcept {
-    return S > 0u && S <= (std::numeric_limits<size_t>::max() / 4u) && (S & size_t{63u}) == 0u;
+inline bool is_valid_buffer_size(size_t S, size_t gran) noexcept {
+    return S > 0u && gran > 0u && S <= (std::numeric_limits<size_t>::max() / 4u) &&
+           (S % gran) == 0u;
 }
 
 // Compute next TilePartition slice `(abs_off, slen)` iteratively (zero array allocation!).
@@ -12367,12 +12791,23 @@ bool layout_verify_workspace(const IErasureCodec* codec,
                              size_t& out_bytes) noexcept {
     out_bytes = 0u;
     if (!codec || K == 0u || R == 0u) return false;
-    if (!is_valid_buffer_size(buffer_bytes)) return false;
+    if (!is_valid_buffer_size(buffer_bytes, codec->shard_size_granularity())) return false;
     const ShardECWireDescriptor desc = codec->describe_shard_ec();
     if (!desc.supports_verify) return false;
     const size_t req = codec->verify_workspace_bytes(buffer_bytes);
     if (req == kWorkspaceOverflow) return false;
     out_bytes = req;
+    return true;
+}
+
+static CHEETAH_NOINLINE bool compute_layout_total_pure(const ShardECWireDescriptor& desc,
+                                                       size_t enc_ws,
+                                                       size_t ver_ws,
+                                                       size_t buffer_bytes,
+                                                       size_t& out_bytes) noexcept {
+    ShardECWorkView view{};
+    if (!build_shard_ec_layout_pure(desc, enc_ws, ver_ws, buffer_bytes, nullptr, 0u, view)) return false;
+    out_bytes = view.total_bytes;
     return true;
 }
 
@@ -12383,15 +12818,14 @@ bool layout_correct_workspace(const IErasureCodec* codec,
                               size_t& out_bytes) noexcept {
     out_bytes = 0u;
     if (!codec || K == 0u || R == 0u) return false;
-    if (!is_valid_buffer_size(buffer_bytes)) return false;
-    const ShardECWireDescriptor desc = codec->describe_shard_ec();
-    if (!desc.supports_correct || desc.is_midrate_full || desc.has_gl8_conj || !desc.use_standard_cantor) {
+    if (!is_valid_buffer_size(buffer_bytes, codec->shard_size_granularity())) return false;
+    ShardECWireDescriptor desc{};
+    size_t enc_ws = 0u, ver_ws = 0u;
+    if (!query_desc_and_enc_ws_small(codec, buffer_bytes, desc, enc_ws, ver_ws)) return false;
+    if (desc.is_midrate_full || desc.has_gl8_conj || !desc.use_standard_cantor) {
         return false;
     }
-    ShardECWorkView view{};
-    if (!build_shard_ec_layout(codec, desc, buffer_bytes, nullptr, 0u, view)) return false;
-    out_bytes = view.total_bytes;
-    return true;
+    return compute_layout_total_pure(desc, enc_ws, ver_ws, buffer_bytes, out_bytes);
 }
 
 struct CorrectMetaSpans {
@@ -12596,7 +13030,8 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
                                   size_t workspace_bytes,
                                   PinnedThreadPool* pool) {
     // Step 2: Buffer size check (BEFORE R == 0!)
-    if (!is_valid_buffer_size(buffer_bytes)) {
+    const size_t gran = codec ? codec->shard_size_granularity() : size_t{1u};
+    if (!is_valid_buffer_size(buffer_bytes, gran)) {
         return CHEETAH_INVALID_SIZE;
     }
     // Step 5: R == 0 & engine support check (BEFORE shard/workspace checks!)
@@ -12607,7 +13042,7 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
     if (!desc.supports_verify) {
         return CHEETAH_UNSUPPORTED;
     }
-    // Step 6: Shard pointer, 64B alignment & span wraparound preflight (intact-stripe API!)
+    // Step 6: Shard pointer & span wraparound preflight (1 B shard alignment; intact-stripe API!)
     overlap::ByteSpan orig_arr{};
     overlap::ByteSpan rec_arr{};
     if (!original_data || !recovery_data ||
@@ -12617,12 +13052,10 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
     }
     for (uint32_t j = 0u; j < K; ++j) {
         if (!original_data[j]) return CHEETAH_INVALID_ARGUMENT;
-        if (!is_aligned64(original_data[j])) return CHEETAH_BAD_ALIGNMENT;
         if (!overlap::span_valid(original_data[j], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
     }
     for (uint32_t r = 0u; r < R; ++r) {
         if (!recovery_data[r]) return CHEETAH_INVALID_ARGUMENT;
-        if (!is_aligned64(recovery_data[r])) return CHEETAH_BAD_ALIGNMENT;
         if (!overlap::span_valid(recovery_data[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
     }
     // Step 7: Workspace check reusing validated `desc` (accepts (NULL, 0) for valid 0B codecs;
@@ -12672,24 +13105,277 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
     return match ? CHEETAH_SUCCESS : CHEETAH_DATA_CORRUPTED;
 }
 
-CheetahResult execute_plan_correct(const IErasureCodec* codec,
-                                   uint32_t K,
-                                   uint32_t R,
-                                   CheetahEngine resolved_engine,
-                                   CheetahCpuIsa resolved_isa,
-                                   size_t buffer_bytes,
-                                   void* const* original_data,
-                                   void* const* recovery_data,
-                                   void* const* recovered_original,
-                                   void* const* recovered_recovery,
-                                   uint32_t correct_flags,
-                                   CheetahErrorReport* out_report,
-                                   void* workspace,
-                                   size_t workspace_bytes,
-                                   PinnedThreadPool* pool) {
+static inline bool ensure_correct_support_tables(const ShardECModel& model,
+                                                 const ShardECKernelTable& kt,
+                                                 ShardECWorkView& ws,
+                                                 const uint32_t* erased_d,
+                                                 uint32_t s_D,
+                                                 const uint32_t* erased_p,
+                                                 uint32_t s_P,
+                                                 const uint32_t* cand_err,
+                                                 uint32_t e_cnt,
+                                                 SupportState& sup,
+                                                 bool& tables_dirty,
+                                                 PinnedThreadPool* pool,
+                                                 bool need_commit) noexcept {
+    if (!tables_dirty && sup.valid && (!need_commit || sup.commit_tables_ready)) return true;
+    tables_dirty = false;
+    return prepare_support_tables(model, kt, ws, erased_d, s_D, erased_p, s_P,
+                                  cand_err, e_cnt, sup, pool, nullptr, 0u,
+                                  /*lam_par_only=*/!need_commit);
+}
+
+static CHEETAH_NOINLINE void backfill_mode1_projections(const ShardECModel& model,
+                                                        const ShardECKernelTable& kt,
+                                                        const ShardECWorkView& ws,
+                                                        size_t s_phys,
+                                                        size_t syn_stride,
+                                                        size_t up_to_tidx,
+                                                        bool need_proj,
+                                                        bool& proj_active,
+                                                        PinnedThreadPool* pool) noexcept {
+    if (!need_proj) return;
+    std::memset(ws.proj_cols, 0, static_cast<size_t>(model.R) * model.f.sym_bytes);
+    proj_active = true;
+    size_t bt_idx = 0u;
+    for (size_t boff = 0u; bt_idx <= up_to_tidx;) {
+        const size_t bslen = next_partition_slice(ws.part, s_phys, boff);
+        if (is_dirty_bit(ws.dirty_tile_bits, bt_idx)) {
+            project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride,
+                                         boff, boff, bslen, 1u, ws.proj_cols, pool);
+        }
+        boff += bslen;
+        ++bt_idx;
+    }
+}
+
+struct PlanCorrectPreparedCtx {
+    ShardECWorkView ws{};
+    CorrectMetaSpans meta{};
+    void* const* original_data = nullptr;
+    void* const* recovery_data = nullptr;
+    void* const* recovered_original = nullptr;
+    void* const* recovered_recovery = nullptr;
+    CheetahErrorReport* out_report = nullptr;
+    size_t buffer_bytes = 0u;
+    size_t s_phys = 0u;
+    uint32_t s_D = 0u;
+    uint32_t s_P = 0u;
+    uint32_t s = 0u;
+    uint32_t e_max = 0u;
+    bool correct_all = false;
+    bool locate_only = false;
+    bool done_early = false;
+};
+
+static CHEETAH_NOINLINE void query_codec_gran_and_corr_ok(const IErasureCodec* codec,
+                                                          size_t& out_gran,
+                                                          bool& out_corr_ok) noexcept {
+    if (!codec) {
+        out_gran = 1u;
+        out_corr_ok = false;
+        return;
+    }
+    out_gran = codec->shard_size_granularity();
+    const ShardECWireDescriptor desc = codec->describe_shard_ec();
+    out_corr_ok = desc.supports_correct && !desc.is_midrate_full &&
+                  !desc.has_gl8_conj && desc.use_standard_cantor;
+}
+
+static CHEETAH_NOINLINE bool compute_ws_and_spec_pure(const ShardECWireDescriptor& desc,
+                                                      size_t enc_ws,
+                                                      size_t ver_ws,
+                                                      size_t buffer_bytes,
+                                                      uint32_t s,
+                                                      bool locate_only,
+                                                      size_t& out_req_ws,
+                                                      bool& out_speculate) noexcept {
+    ShardECWorkView size_view{};
+    if (!build_shard_ec_layout_pure(desc, enc_ws, ver_ws, buffer_bytes, nullptr, 0u, size_view)) {
+        return false;
+    }
+    out_req_ws = size_view.total_bytes;
+    const uint32_t e_max = (desc.R - s) >> 1u;
+    const bool is_direct_family =
+        (desc.family == ShardECFamily::DirectGF8 || desc.family == ShardECFamily::DirectGF16);
+    out_speculate =
+        (s == 0u) && desc.supports_verify &&
+        (e_max == 0u || !size_view.part.is_mode1 ||
+         (!locate_only && (is_direct_family ||
+                           (desc.family == ShardECFamily::Regime1GF8LCH && buffer_bytes >= size_t{16384u}) ||
+                           buffer_bytes > size_view.part.exec_tile_bytes)));
+    return true;
+}
+
+static CHEETAH_NOINLINE bool query_correct_ws_and_spec(const IErasureCodec* codec,
+                                                       size_t buffer_bytes,
+                                                       uint32_t s,
+                                                       bool locate_only,
+                                                       size_t& out_req_ws,
+                                                       bool& out_speculate) noexcept {
+    ShardECWireDescriptor desc{};
+    size_t enc_ws = 0u, ver_ws = 0u;
+    if (!query_desc_and_enc_ws_small(codec, buffer_bytes, desc, enc_ws, ver_ws)) return false;
+    return compute_ws_and_spec_pure(desc, enc_ws, ver_ws, buffer_bytes, s, locate_only,
+                                    out_req_ws, out_speculate);
+}
+
+static CHEETAH_NOINLINE CheetahResult run_correct_speculate_verify(
+    const IErasureCodec* codec,
+    size_t buffer_bytes,
+    const void* const* orig_c,
+    const void* const* par_c,
+    CheetahErrorReport* out_report,
+    void* workspace,
+    size_t workspace_bytes,
+    PinnedThreadPool* pool,
+    uint32_t e_max,
+    bool& out_done_early) {
+    out_done_early = false;
+    NonOwningWs ver_ws_view(static_cast<uint8_t*>(workspace), workspace_bytes);
+    bool match = false;
+    const CodecStatus vst = codec->verify_fused(
+        orig_c, par_c, buffer_bytes, ver_ws_view.ws, match, pool, /*prevalidated=*/true);
+    if (vst != CodecStatus::Ok) {
+        return map_slice_hook_error(vst);
+    }
+    if (match) {
+        write_report_success(out_report, nullptr, 0u, 0u);
+        out_done_early = true;
+        return CHEETAH_SUCCESS;
+    }
+    if (e_max == 0u) {
+        write_report_failure(out_report, 0u);
+        out_done_early = true;
+        return CHEETAH_UNCORRECTABLE;
+    }
+    return CHEETAH_SUCCESS;
+}
+
+[[maybe_unused]] static CHEETAH_NOINLINE CheetahResult carve_correct_ctx_in_ws(
+    const IErasureCodec* codec,
+    uint32_t K,
+    uint32_t R,
+    size_t buffer_bytes,
+    void* const* original_data,
+    void* const* recovery_data,
+    void* const* recovered_original,
+    void* const* recovered_recovery,
+    uint32_t correct_flags,
+    uint32_t s_D,
+    uint32_t s_P,
+    const CorrectMetaSpans& meta,
+    void* workspace,
+    size_t workspace_bytes,
+    PlanCorrectPreparedCtx*& out_ctx) noexcept {
+    out_ctx = nullptr;
+    static_assert(sizeof(ShardECWireDescriptor) <= size_t{512u} &&
+                  sizeof(ShardECWorkView) <= size_t{512u},
+                  "Scratch descriptor/view fit in validated >=4 KiB workspace prefix");
+    auto* ws_u8 = static_cast<uint8_t*>(workspace);
+    auto* d_tmp = new (static_cast<void*>(ws_u8)) ShardECWireDescriptor{};
+    size_t enc_ws = 0u, ver_ws = 0u;
+    if (!query_desc_and_enc_ws_small(codec, buffer_bytes, *d_tmp, enc_ws, ver_ws)) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+    auto* v_tmp = new (static_cast<void*>(ws_u8 + size_t{512u})) ShardECWorkView{};
+    if (!build_shard_ec_layout_pure(*d_tmp, enc_ws, ver_ws, buffer_bytes, ws_u8, workspace_bytes, *v_tmp) ||
+        v_tmp->model_storage == nullptr || v_tmp->state_blob == nullptr) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+    uint8_t* state_blob = v_tmp->state_blob;
+    auto* desc_s = new (static_cast<void*>(state_blob)) ShardECWireDescriptor(*d_tmp);
+    static_assert(sizeof(PlanCorrectPreparedCtx) <= size_t{2048u},
+                  "PlanCorrectPreparedCtx fits in state_blob + 2048");
+    auto* ctx = new (static_cast<void*>(state_blob + size_t{2048u})) PlanCorrectPreparedCtx{};
+    ctx->ws = *v_tmp;
+    ctx->ws.model_storage->init(*desc_s);
+    if (!shard_ec_phys_bytes(*desc_s, buffer_bytes, ctx->s_phys)) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
+    const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
+    uint32_t* erased_d = ctx->ws.support_slot0;
+    uint32_t* erased_p = ctx->ws.support_slot0 + s_D;
+    if (s_D > 0u) {
+        uint32_t di = 0u;
+        for (uint32_t j = 0u; j < K; ++j) {
+            if (original_data[j] == nullptr) erased_d[di++] = j;
+        }
+    }
+    if (s_P > 0u) {
+        uint32_t pi = 0u;
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (recovery_data[r] == nullptr) erased_p[pi++] = r;
+        }
+    }
+    if (!locate_only && (s_D > 0u || (correct_all && s_P > 0u))) {
+        bool borrowed_unused = false;
+        if (!validate_writable_commit_disjoint(K, R, buffer_bytes,
+                                               original_data, recovery_data,
+                                               recovered_original, recovered_recovery,
+                                               correct_all, erased_d, s_D, erased_p, s_P,
+                                               meta, ctx->ws.ov2_arena, ctx->ws.ov2_arena_bytes,
+                                               borrowed_unused)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+    }
+    std::memset(ctx->ws.dirty_tile_bits, 0, (ctx->ws.part.bitmap_bits + 7u) / 8u);
+    ctx->meta = meta;
+    ctx->s_D = s_D;
+    ctx->s_P = s_P;
+    ctx->s = s_D + s_P;
+    ctx->e_max = (R - ctx->s) >> 1u;
+    ctx->correct_all = correct_all;
+    ctx->locate_only = locate_only;
+    out_ctx = ctx;
+    return CHEETAH_SUCCESS;
+}
+
+struct CorrectCallBox {
+    const IErasureCodec* codec;
+    void* const* original_data;
+    void* const* recovery_data;
+    void* const* recovered_original;
+    void* const* recovered_recovery;
+    CheetahErrorReport* out_report;
+    void* workspace;
+    PinnedThreadPool* pool;
+    size_t buffer_bytes;
+    size_t workspace_bytes;
+    uint32_t K;
+    uint32_t R;
+    uint32_t correct_flags;
+    CheetahEngine resolved_engine;
+};
+
+static CHEETAH_NOINLINE CheetahResult preflight_correct_before_ws_pure(
+    const CorrectCallBox* cb,
+    size_t gran,
+    bool corr_ok,
+    CorrectMetaSpans& meta,
+    uint32_t& out_s_D,
+    uint32_t& out_s_P) noexcept {
+    const uint32_t K = cb->K;
+    const uint32_t R = cb->R;
+    const CheetahEngine resolved_engine = cb->resolved_engine;
+    const size_t buffer_bytes = cb->buffer_bytes;
+    void* const* original_data = cb->original_data;
+    void* const* recovery_data = cb->recovery_data;
+    void* const* recovered_original = cb->recovered_original;
+    void* const* recovered_recovery = cb->recovered_recovery;
+    const uint32_t correct_flags = cb->correct_flags;
+    CheetahErrorReport* out_report = cb->out_report;
+    void* workspace = cb->workspace;
+    const size_t workspace_bytes = cb->workspace_bytes;
+    static_assert(((sizeof(SupportState) + size_t{63u}) & ~size_t{63u}) + ((sizeof(Nw3Candidate) + size_t{63u}) & ~size_t{63u}) <= size_t{2048u},
+                  "ShardECWorkView::state_blob must fit SupportState + Nw3Candidate");
+    meta = CorrectMetaSpans{};
+    out_s_D = 0u;
+    out_s_P = 0u;
     // --- Strict 7-Step Validation Precedence (docs/shard_ec_design.md §6.2) ---
     // Step 2: Buffer size check (BEFORE R == 0 check; NEVER touches out_report!)
-    if (!is_valid_buffer_size(buffer_bytes)) {
+    if (!is_valid_buffer_size(buffer_bytes, gran)) {
         return CHEETAH_INVALID_SIZE;
     }
     // Step 3: Flags validation
@@ -12700,7 +13386,6 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
 
     // Step 4: Report validation (24B ILP32 / 32B LP64 + span wraparound/overlap; NEVER touches out_report!)
-    CorrectMetaSpans meta{};
     if (out_report != nullptr) {
         if (!overlap::span_valid(out_report, sizeof(CheetahErrorReport))) {
             return CHEETAH_INVALID_ARGUMENT;
@@ -12736,8 +13421,6 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         for (uint32_t j = 0u; j < K; ++j) {
             if (original_data[j] == nullptr) {
                 ++s_D0;
-            } else if (!is_aligned64(original_data[j])) {
-                return CHEETAH_BAD_ALIGNMENT;
             } else if (!overlap::span_valid(original_data[j], buffer_bytes)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
@@ -12789,11 +13472,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         }
         return CHEETAH_UNSUPPORTED;
     }
-    if (!codec) {
-        return CHEETAH_UNSUPPORTED;
-    }
-    const ShardECWireDescriptor desc = codec->describe_shard_ec();
-    if (!desc.supports_correct || desc.is_midrate_full || desc.has_gl8_conj || !desc.use_standard_cantor) {
+    if (!corr_ok) {
         return CHEETAH_UNSUPPORTED;
     }
 
@@ -12814,8 +13493,6 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     for (uint32_t j = 0u; j < K; ++j) {
         if (original_data[j] == nullptr) {
             ++s_D;
-        } else if (!is_aligned64(original_data[j])) {
-            return CHEETAH_BAD_ALIGNMENT;
         } else if (!overlap::span_valid(original_data[j], buffer_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
         } else {
@@ -12828,8 +13505,6 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     for (uint32_t r = 0u; r < R; ++r) {
         if (recovery_data[r] == nullptr) {
             ++s_P;
-        } else if (!is_aligned64(recovery_data[r])) {
-            return CHEETAH_BAD_ALIGNMENT;
         } else if (!overlap::span_valid(recovery_data[r], buffer_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
         } else {
@@ -12887,7 +13562,6 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             for (uint32_t j = 0u; j < K; ++j) {
                 if (original_data[j] == nullptr) {
                     if (!recovered_original[j]) return CHEETAH_INVALID_ARGUMENT;
-                    if (!is_aligned64(recovered_original[j])) return CHEETAH_BAD_ALIGNMENT;
                     if (!overlap::span_valid(recovered_original[j], buffer_bytes)) {
                         return CHEETAH_INVALID_ARGUMENT;
                     }
@@ -12910,7 +13584,6 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             for (uint32_t r = 0u; r < R; ++r) {
                 if (recovery_data[r] == nullptr) {
                     if (!recovered_recovery[r]) return CHEETAH_INVALID_ARGUMENT;
-                    if (!is_aligned64(recovered_recovery[r])) return CHEETAH_BAD_ALIGNMENT;
                     if (!overlap::span_valid(recovered_recovery[r], buffer_bytes)) {
                         return CHEETAH_INVALID_ARGUMENT;
                     }
@@ -12925,25 +13598,30 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         }
     }
 
-    // Step 7: Unified CheckedWorkspaceLayout sizing + carving + pre-write workspace overlap guard!
-    ShardECWorkView size_view{};
-    if (!build_shard_ec_layout(codec, desc, buffer_bytes, nullptr, 0u, size_view)) {
-        return CHEETAH_INVALID_SIZE;
-    }
-    if (!workspace) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
-    if (!is_aligned64(workspace)) {
-        return CHEETAH_BAD_ALIGNMENT;
-    }
-    if (!overlap::span_valid(workspace, workspace_bytes)) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
-    if (workspace_bytes < size_view.total_bytes) {
-        return CHEETAH_WORKSPACE_TOO_SMALL;
-    }
-    // Reject workspace overlapping report, error_indices, pointer arrays, or ANY shard
-    // BEFORE writing a single byte into workspace or invoking speculative verify_fused!
+    out_s_D = s_D;
+    out_s_P = s_P;
+    return CHEETAH_SUCCESS;
+}
+
+static CHEETAH_NOINLINE CheetahResult validate_correct_ws_nonoverlap(
+    uint32_t K,
+    uint32_t R,
+    size_t buffer_bytes,
+    void* const* original_data,
+    void* const* recovery_data,
+    void* const* recovered_original,
+    void* const* recovered_recovery,
+    uint32_t correct_flags,
+    size_t req_ws,
+    void* workspace,
+    size_t workspace_bytes,
+    CorrectMetaSpans& meta) noexcept {
+    if (!workspace) return CHEETAH_INVALID_ARGUMENT;
+    if (!is_aligned64(workspace)) return CHEETAH_BAD_ALIGNMENT;
+    if (!overlap::span_valid(workspace, workspace_bytes)) return CHEETAH_INVALID_ARGUMENT;
+    if (workspace_bytes < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
+    const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
+    const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
     meta.ws = overlap::make_span(workspace, workspace_bytes);
     if (overlap::spans_overlap(meta.ws, meta.rep) ||
         overlap::spans_overlap(meta.ws, meta.idx) ||
@@ -12975,96 +13653,56 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             return CHEETAH_INVALID_ARGUMENT;
         }
     }
+    return CHEETAH_SUCCESS;
+}
 
-    const uint32_t e_max = (R - s) >> 1u;
-    const void* const* orig_c = static_cast<const void* const*>(original_data);
-    const void* const* par_c = static_cast<const void* const*>(recovery_data);
-
-    // Cost-model-gated speculative zero-write `verify_fused` when `s == 0`!
-    // Preserves 13x-24x clean `cor(0e)` wins on Direct, Mode-2, RAID-5, and multi-slice Mode-1 while
-    // eliminating the 2x double-encode tax on `locate()` and single-slice Mode-1 4K/64B LCH!
-    const bool is_direct_family =
-        (desc.family == ShardECFamily::DirectGF8 || desc.family == ShardECFamily::DirectGF16);
-    const bool speculate_verify =
-        (s == 0u) && desc.supports_verify &&
-        (e_max == 0u || !size_view.part.is_mode1 ||
-         (!locate_only && (is_direct_family ||
-                           (desc.family == ShardECFamily::Regime1GF8LCH && buffer_bytes >= size_t{16384u}) ||
-                           buffer_bytes > size_view.part.exec_tile_bytes)));
-    if (speculate_verify) {
-        NonOwningWs ver_ws_view(static_cast<uint8_t*>(workspace), workspace_bytes);
-        bool match = false;
-        const CodecStatus vst = codec->verify_fused(
-            orig_c, par_c, buffer_bytes, ver_ws_view.ws, match, pool, /*prevalidated=*/true);
-        if (vst != CodecStatus::Ok) {
-            return map_slice_hook_error(vst);
-        }
-        if (match) {
-            write_report_success(out_report, nullptr, 0u, 0u);
-            return CHEETAH_SUCCESS;
-        }
-        if (e_max == 0u) {
-            write_report_failure(out_report, 0u);
-            return CHEETAH_UNCORRECTABLE;
-        }
-    }
-
-    ShardECWorkView ws{};
-    if (!build_shard_ec_layout(codec, desc, buffer_bytes,
-                               static_cast<uint8_t*>(workspace), workspace_bytes, ws)) {
-        return CHEETAH_INTERNAL_ERROR;
-    }
-
-    ShardECModel model{};
-    model.init(desc);
-    const ShardECKernelTable& kt = get_shard_ec_kernels(static_cast<uint32_t>(resolved_isa));
+static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
+    const IErasureCodec* codec,
+    const ShardECKernelTable& kt,
+    PinnedThreadPool* pool,
+    PlanCorrectPreparedCtx& ctx) {
+    ShardECWorkView& ws = ctx.ws;
+    const ShardECModel& model = *ws.model_storage;
+    const uint32_t K = model.K;
+    const uint32_t R = model.R;
+    const size_t buffer_bytes = ctx.buffer_bytes;
+    void* const* original_data = ctx.original_data;
+    void* const* recovery_data = ctx.recovery_data;
+    void* const* recovered_original = ctx.recovered_original;
+    void* const* recovered_recovery = ctx.recovered_recovery;
+    CheetahErrorReport* out_report = ctx.out_report;
+    const ShardECWireDescriptor& desc = model.desc;
     const TilePartition& part = ws.part;
-
-    // Populate sorted erased_d[0..s_D) and erased_p[0..s_P) ONLY when s_D / s_P > 0
+    const CorrectMetaSpans& meta = ctx.meta;
+    const size_t s_phys = ctx.s_phys;
+    const uint32_t s_D = ctx.s_D;
+    const uint32_t s_P = ctx.s_P;
+    const uint32_t s = ctx.s;
+    const uint32_t e_max = ctx.e_max;
+    const bool correct_all = ctx.correct_all;
+    const bool locate_only = ctx.locate_only;
     uint32_t* erased_d = ws.support_slot0;
     uint32_t* erased_p = ws.support_slot0 + s_D;
-    if (s_D > 0u) {
-        uint32_t di = 0u;
-        for (uint32_t j = 0u; j < K; ++j) {
-            if (original_data[j] == nullptr) erased_d[di++] = j;
-        }
-    }
-    if (s_P > 0u) {
-        uint32_t pi = 0u;
-        for (uint32_t r = 0u; r < R; ++r) {
-            if (recovery_data[r] == nullptr) erased_p[pi++] = r;
-        }
-    }
-    // Validate erased writable destinations are mutually disjoint and disjoint from
-    // all surviving shards and pointer arrays BEFORE any clean zero-fill or RAID-5/general write!
-    if (!locate_only && (s_D > 0u || (correct_all && s_P > 0u))) {
-        bool borrowed_unused = false;
-        if (!validate_writable_commit_disjoint(K, R, buffer_bytes,
-                                               original_data, recovery_data,
-                                               recovered_original, recovered_recovery,
-                                               correct_all, erased_d, s_D, erased_p, s_P,
-                                               meta, ws.ov2_arena, ws.ov2_arena_bytes,
-                                               borrowed_unused)) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
-    }
-    std::memset(ws.dirty_tile_bits, 0, (part.bitmap_bits + 7u) / 8u);
-
-    // ========================================================================
-    // MODE 2: Bounded-Workspace Packet-Tiled Policy (S > b_tile_cap(R))
-    // ========================================================================
-    if (!part.is_mode1) {
+    const void* const* orig_c = static_cast<const void* const*>(original_data);
+    const void* const* par_c = static_cast<const void* const*>(recovery_data);
+    static constexpr size_t kM2Nw3Off = (sizeof(SupportState) + size_t{63u}) & ~size_t{63u};
+    static constexpr size_t kM2A06Off = (kM2Nw3Off + sizeof(Nw3Candidate) + size_t{63u}) & ~size_t{63u};
+    static_assert(kM2A06Off + sizeof(Algo06Candidate) <= size_t{2048u},
+                  "Mode-2 state_blob fits SupportState + Nw3Candidate + Algo06Candidate");
+    SupportState& sup = *::new (static_cast<void*>(ws.state_blob)) SupportState{};
+    Nw3Candidate& nw3_cand = *::new (static_cast<void*>(ws.state_blob + kM2Nw3Off)) Nw3Candidate{};
+    {
         const size_t syn_stride = part.b_tile;
         bool any_dirty = false;
 
         // --- Mode 2 Native Bounded RAID-5 (R == 1) ---
         if (R == 1u) {
             size_t t_idx = 0u;
-            for (size_t off = 0u; off < buffer_bytes;) {
-                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            for (size_t off = 0u; off < s_phys;) {
+                const size_t slen = next_partition_slice(part, s_phys, off);
                 CodecStatus st = CodecStatus::Ok;
                 const bool nz = compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
-                                                  syn_stride, 0u, off, slen, pool, st);
+                                                  syn_stride, 0u, off, slen, buffer_bytes, pool, st);
                 if (st != CodecStatus::Ok) return map_slice_hook_error(st);
                 if (nz) {
                     if (s == 0u) {
@@ -13083,22 +13721,29 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             }
             if (!any_dirty) {
                 zero_erased_slice(recovered_original, recovered_recovery,
-                                  erased_d, s_D, erased_p, s_P, correct_all, false, 0u, buffer_bytes);
+                                  erased_d, s_D, erased_p, s_P, correct_all, false, 0u, buffer_bytes, buffer_bytes);
                 write_report_success(out_report, nullptr, 0u, s);
                 return CHEETAH_SUCCESS;
             }
             // Pass 2: 100% infallible `noexcept` direct XOR replay (zero fallible hook calls — !)
             t_idx = 0u;
-            for (size_t off = 0u; off < buffer_bytes;) {
-                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            for (size_t off = 0u; off < s_phys;) {
+                const size_t slen = next_partition_slice(part, s_phys, off);
                 if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
                     zero_erased_slice(recovered_original, recovered_recovery,
-                                      erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
+                                      erased_d, s_D, erased_p, s_P, correct_all, false, off, slen, buffer_bytes);
                 } else {
-                    uint8_t* dst = (s_D > 0u)
-                                       ? (static_cast<uint8_t*>(recovered_original[erased_d[0]]) + off)
-                                       : (static_cast<uint8_t*>(recovered_recovery[erased_p[0]]) + off);
-                    infallible_direct_syn_row(model, kt, orig_c, par_c, 0u, off, slen, dst, pool);
+                    void* dst_base = (s_D > 0u) ? recovered_original[erased_d[0]]
+                                                : recovered_recovery[erased_p[0]];
+                    if (off + slen <= buffer_bytes) [[likely]] {
+                        infallible_direct_syn_row(model, kt, orig_c, par_c, 0u, off, slen, buffer_bytes,
+                                                  static_cast<uint8_t*>(dst_base) + off, pool);
+                    } else {
+                        infallible_direct_syn_row(model, kt, orig_c, par_c, 0u, off, slen, buffer_bytes,
+                                                  ws.syn_buf, pool);
+                        commit_raw_syn_to_wire(desc, dst_base, ws.syn_buf, off, slen, buffer_bytes,
+                                               /*is_xor=*/false, kt, pool);
+                    }
                 }
                 off += slen;
                 ++t_idx;
@@ -13114,11 +13759,11 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             uint32_t coef_r1 = 0u;
 
             size_t t_idx = 0u;
-            for (size_t off = 0u; off < buffer_bytes;) {
-                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            for (size_t off = 0u; off < s_phys;) {
+                const size_t slen = next_partition_slice(part, s_phys, off);
                 CodecStatus st = CodecStatus::Ok;
                 const bool nz = compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
-                                                  syn_stride, 0u, off, slen, pool, st);
+                                                  syn_stride, 0u, off, slen, buffer_bytes, pool, st);
                 if (st != CodecStatus::Ok) return map_slice_hook_error(st);
                 if (nz) {
                     set_dirty_bit(ws.dirty_tile_bits, t_idx);
@@ -13210,18 +13855,17 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             }
             // Pass 2: 100% infallible `noexcept` direct single-row replay
             t_idx = 0u;
-            for (size_t off = 0u; off < buffer_bytes;) {
-                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            for (size_t off = 0u; off < s_phys;) {
+                const size_t slen = next_partition_slice(part, s_phys, off);
                 if (is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
                     const uint32_t row_need = (cand_slot == K + 1u) ? 1u : 0u;
-                    infallible_direct_syn_row(model, kt, orig_c, par_c, row_need, off, slen, ws.syn_buf, pool);
-                    if (cand_slot == K) {
-                        kt.mem_xor(static_cast<uint8_t*>(recovery_data[0]) + off, ws.syn_buf, slen);
-                    } else if (cand_slot == K + 1u) {
-                        kt.mem_xor(static_cast<uint8_t*>(recovery_data[1]) + off, ws.syn_buf, slen);
-                    } else {
-                        kt.mem_xor(static_cast<uint8_t*>(original_data[cand_slot]) + off, ws.syn_buf, slen);
-                    }
+                    infallible_direct_syn_row(model, kt, orig_c, par_c, row_need, off, slen, buffer_bytes,
+                                              ws.syn_buf, pool);
+                    void* dst_base = (cand_slot == K) ? recovery_data[0]
+                                                      : ((cand_slot == K + 1u) ? recovery_data[1]
+                                                                               : original_data[cand_slot]);
+                    commit_raw_syn_to_wire(desc, dst_base, ws.syn_buf, off, slen, buffer_bytes,
+                                           /*is_xor=*/true, kt, pool);
                 }
                 off += slen;
                 ++t_idx;
@@ -13235,35 +13879,21 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         uint32_t  e_cnt = 0u;
         bool      support_initialized = false;  // Explicit flag: NEVER re-project erasure-only!
         bool      tables_dirty = true;
-        SupportState sup{};
-
-        // ALGO-06 state for Mode-2 `s == 0, R >= 3` deterministic single-error fast-path:
-        // stays active across tiles iff every dirty tile verifies exact rank-1 consistency
-        // under the same single slot; cleanly hands off to NW-3 (e = 2..4) or general Mode-2
-        // solver on tile 0 / tile k > 0 with ZERO wasted tile encodes and ZERO premature writes!
         bool algo06_active = (s == 0u && R >= 3u && !(model.is_direct && desc.is_raid6));
-        Algo06Candidate algo06_cand{};
+        Algo06Candidate& algo06_cand =
+            *::new (static_cast<void*>(ws.state_blob + kM2A06Off)) Algo06Candidate{};
         bool nw3_active = nw3_eligible(model, s_D, s_P, e_max);
-        Nw3Candidate nw3_cand{};
-
-        auto ensure_tables = [&](bool need_commit) noexcept -> bool {
-            if (!tables_dirty && sup.valid && (!need_commit || sup.commit_tables_ready)) return true;
-            tables_dirty = false;
-            return prepare_support_tables(model, kt, ws, erased_d, s_D, erased_p, s_P,
-                                          cand_err, e_cnt, sup, pool, nullptr, 0u,
-                                          /*lam_par_only=*/!need_commit);
-        };
 
         // Pass 1: Certify EVERY tile privately in bounded R * B_tile scratch & union global support!
         size_t t_idx = 0u;
         size_t last_live_tile = std::numeric_limits<size_t>::max();
         size_t last_live_off = 0u;
         size_t last_live_slen = 0u;
-        for (size_t off = 0u; off < buffer_bytes;) {
-            const size_t slen = next_partition_slice(part, buffer_bytes, off);
+        for (size_t off = 0u; off < s_phys;) {
+            const size_t slen = next_partition_slice(part, s_phys, off);
             CodecStatus st = CodecStatus::Ok;
             const bool nz = compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
-                                              syn_stride, 0u, off, slen, pool, st);
+                                              syn_stride, 0u, off, slen, buffer_bytes, pool, st);
             if (st != CodecStatus::Ok) return map_slice_hook_error(st);
             last_live_tile = t_idx;
             last_live_off = off;
@@ -13369,7 +13999,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             const size_t lanes_per_pkt = part.pkt_bytes / model.f.sym_bytes;
             const uint32_t max_retries = e_max + ws.p0 + 3u;
             for (uint32_t retry = 0u; retry < max_retries; ++retry) {
-                if (!ensure_tables(/*need_commit=*/false)) {
+                if (!ensure_correct_support_tables(model, kt, ws, erased_d, s_D, erased_p, s_P, cand_err, e_cnt, sup, tables_dirty, pool, /*need_commit=*/false)) {
                     write_report_failure(out_report, s);
                     return CHEETAH_UNCORRECTABLE;
                 }
@@ -13479,19 +14109,13 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                  is_dirty_bit(ws.dirty_tile_bits, last_live_tile));
             const bool use_single_row_replay = (model.is_direct || model.K <= 64u);
             if (!use_single_row_replay) {
-                for (uint32_t r = 0u; r < R; ++r) {
-                    ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * syn_stride;
-                }
-                NonOwningWs enc_ws(ws.ov1_enc_ws, ws.ov1_enc_bytes);
                 size_t pf_idx = 0u;
-                for (size_t off = 0u; off < buffer_bytes;) {
-                    const size_t slen = next_partition_slice(part, buffer_bytes, off);
+                for (size_t off = 0u; off < s_phys;) {
+                    const size_t slen = next_partition_slice(part, s_phys, off);
                     if (is_dirty_bit(ws.dirty_tile_bits, pf_idx) &&
                         !(reuse_last_live && pf_idx == last_live_tile)) {
-                        const uint64_t enc_bytes = sat_mul_u64(static_cast<uint64_t>(model.N), slen);
-                        PinnedThreadPool* enc_pool = (enc_bytes >= uint64_t{262144u}) ? pool : nullptr;
-                        if (!codec->preflight_encode_slice_zero_null(
-                                orig_c, off, ws.syn_ptrs, slen, enc_ws.ws, enc_pool, buffer_bytes)) {
+                        if (!preflight_syn_slice(codec, model, ws, orig_c, syn_stride,
+                                                 off, slen, buffer_bytes, pool)) {
                             return CHEETAH_INTERNAL_ERROR;
                         }
                     }
@@ -13504,60 +14128,26 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             if (reuse_last_live) {
                 const uint8_t* live_row = ws.syn_buf + static_cast<size_t>(row_need) * syn_stride;
                 commit_algo06_slice(model, kt, algo06_cand, live_row, last_live_off, last_live_slen,
-                                    original_data, recovery_data, pool);
+                                    buffer_bytes, original_data, recovery_data, pool);
             }
+            sup = SupportState{};
+            sup.use_path_bc = true;
             t_idx = 0u;
-            for (size_t off = 0u; off < buffer_bytes;) {
-                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            for (size_t off = 0u; off < s_phys;) {
+                const size_t slen = next_partition_slice(part, s_phys, off);
                 if (is_dirty_bit(ws.dirty_tile_bits, t_idx) &&
                     !(reuse_last_live && t_idx == last_live_tile)) {
                     if (use_single_row_replay) {
                         infallible_direct_syn_row(model, kt, orig_c, par_c, row_need, off, slen,
-                                                  ws.syn_buf, pool);
+                                                  buffer_bytes, ws.syn_buf, pool);
                         commit_algo06_slice(model, kt, algo06_cand, ws.syn_buf, off, slen,
-                                            original_data, recovery_data, pool);
+                                            buffer_bytes, original_data, recovery_data, pool);
                     } else {
-                        for (uint32_t r = 0u; r < R; ++r) {
-                            ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * syn_stride;
-                        }
-                        NonOwningWs enc_ws(ws.ov1_enc_ws, ws.ov1_enc_bytes);
-                        const uint64_t enc_bytes = sat_mul_u64(static_cast<uint64_t>(model.N), slen);
-                        PinnedThreadPool* enc_pool = (enc_bytes >= uint64_t{262144u}) ? pool : nullptr;
-                        const CodecStatus st = codec->encode_slice_zero_null_noexcept(
-                            orig_c, off, ws.syn_ptrs, slen, enc_ws.ws, enc_pool);
-                        if (st == CodecStatus::Ok) {
-                            uint8_t* syn_r = ws.syn_buf + static_cast<size_t>(row_need) * syn_stride;
-                            if (par_c[row_need] != nullptr) {
-                                const uint8_t* p_r = static_cast<const uint8_t*>(par_c[row_need]) + off;
-                                const uint32_t xcap = shard_ec_thread_cap(static_cast<uint64_t>(slen), pool);
-                                if (xcap > 1u && slen >= size_t{65536u}) {
-                                    const size_t n64 = slen >> 6u;
-                                    const uint32_t nt = static_cast<uint32_t>(
-                                        std::min<size_t>(xcap, std::min<size_t>(n64, slen / size_t{16384u})));
-                                    if (nt > 1u) {
-                                        pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr,
-                                                                      const ThreadContext&) noexcept {
-                                            const size_t lo = mul_div_size_safe(n64, tid, nthr) << 6u;
-                                            const size_t hi = (tid + 1u == nthr)
-                                                                  ? slen
-                                                                  : (mul_div_size_safe(n64, tid + 1u, nthr) << 6u);
-                                            if (hi > lo) kt.mem_xor(syn_r + lo, p_r + lo, hi - lo);
-                                        });
-                                    } else {
-                                        kt.mem_xor(syn_r, p_r, slen);
-                                    }
-                                } else {
-                                    kt.mem_xor(syn_r, p_r, slen);
-                                }
-                            }
-                            commit_algo06_slice(model, kt, algo06_cand, syn_r, off, slen,
-                                                original_data, recovery_data, pool);
-                        } else {
-                            infallible_direct_syn_row(model, kt, orig_c, par_c, row_need, off, slen,
-                                                      ws.syn_buf, pool);
-                            commit_algo06_slice(model, kt, algo06_cand, ws.syn_buf, off, slen,
-                                                original_data, recovery_data, pool);
-                        }
+                        replay_syn_slice_noexcept(codec, model, kt, ws, sup, orig_c, par_c,
+                                                  syn_stride, off, slen, buffer_bytes, true, pool);
+                        const uint8_t* syn_r = ws.syn_buf + static_cast<size_t>(row_need) * syn_stride;
+                        commit_algo06_slice(model, kt, algo06_cand, syn_r, off, slen,
+                                            buffer_bytes, original_data, recovery_data, pool);
                     }
                 }
                 off += slen;
@@ -13585,7 +14175,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
 
         // Pass 2: Strictly Atomic Verify-Then-Commit (BUG-17).
         // If DATA_ONLY mode has only parity errors/erasures (0 data mutations), skip Pass 2!
-        if (!ensure_tables(/*need_commit=*/true)) {
+        if (!ensure_correct_support_tables(model, kt, ws, erased_d, s_D, erased_p, s_P, cand_err, e_cnt, sup, tables_dirty, pool, /*need_commit=*/true)) {
             write_report_failure(out_report, s);
             return CHEETAH_UNCORRECTABLE;
         }
@@ -13610,19 +14200,13 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             (last_live_tile != std::numeric_limits<size_t>::max() &&
              is_dirty_bit(ws.dirty_tile_bits, last_live_tile));
         {
-            for (uint32_t r = 0u; r < R; ++r) {
-                ws.syn_ptrs[r] = ws.syn_buf + static_cast<size_t>(r) * syn_stride;
-            }
-            NonOwningWs enc_ws(ws.ov1_enc_ws, ws.ov1_enc_bytes);
             size_t pf_idx = 0u;
-            for (size_t off = 0u; off < buffer_bytes;) {
-                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            for (size_t off = 0u; off < s_phys;) {
+                const size_t slen = next_partition_slice(part, s_phys, off);
                 if (is_dirty_bit(ws.dirty_tile_bits, pf_idx) &&
                     !(reuse_last_live && pf_idx == last_live_tile)) {
-                    const uint64_t enc_bytes = sat_mul_u64(static_cast<uint64_t>(model.N), slen);
-                    PinnedThreadPool* enc_pool = (enc_bytes >= uint64_t{262144u}) ? pool : nullptr;
-                    if (!codec->preflight_encode_slice_zero_null(
-                            orig_c, off, ws.syn_ptrs, slen, enc_ws.ws, enc_pool, buffer_bytes)) {
+                    if (!preflight_syn_slice(codec, model, ws, orig_c, syn_stride,
+                                             off, slen, buffer_bytes, pool)) {
                         return CHEETAH_INTERNAL_ERROR;
                     }
                 }
@@ -13633,23 +14217,23 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         // --- COMMIT BOUNDARY: 100% noexcept infallible Pass-2 commit (0 failure returns!) ---
         if (reuse_last_live) {
             commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, 0u,
-                                 last_live_off, last_live_slen,
+                                 last_live_off, last_live_slen, buffer_bytes,
                                  original_data, recovery_data, recovered_original, recovered_recovery,
                                  correct_all, pool);
         }
         t_idx = 0u;
-        for (size_t off = 0u; off < buffer_bytes;) {
-            const size_t slen = next_partition_slice(part, buffer_bytes, off);
+        for (size_t off = 0u; off < s_phys;) {
+            const size_t slen = next_partition_slice(part, s_phys, off);
             if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
                 zero_erased_slice(recovered_original, recovered_recovery,
-                                  erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
+                                  erased_d, s_D, erased_p, s_P, correct_all, false, off, slen, buffer_bytes);
             } else if (!(reuse_last_live && t_idx == last_live_tile)) {
                 replay_syn_slice_noexcept(codec, model, kt, ws, sup, orig_c, par_c,
-                                          syn_stride, off, slen, correct_all, pool);
+                                          syn_stride, off, slen, buffer_bytes, correct_all, pool);
                 sup.hr_nw6_tree_built = false;  // Overlay 1 replay clobbers Overlay 3b tail!
                 commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, off, slen,
-                                     original_data, recovery_data, recovered_original, recovered_recovery,
-                                     correct_all, pool);
+                                     buffer_bytes, original_data, recovery_data,
+                                     recovered_original, recovered_recovery, correct_all, pool);
             }
             off += slen;
             ++t_idx;
@@ -13657,51 +14241,60 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         write_report_success(out_report, cand_err, e_cnt, s);
         return CHEETAH_SUCCESS;
     }
+}
 
-    // ========================================================================
-    // MODE 1: Full-Syn 1-Pass Tile-Sliced Policy (S <= b_tile_cap(R))
-    // ========================================================================
-    const size_t syn_stride = buffer_bytes;  // Full S bytes per row in Region A.syn_buf!
+struct Mode1Pass1Outcome {
+    Algo06Candidate algo06_cand{};
+    size_t          dirty_tile_count = 0u;
+    bool            any_nz = false;
+    bool            algo06_alive = false;
+    bool            nw3_alive = false;
+};
+
+static inline CheetahResult run_mode1_pass1_scan(
+    const IErasureCodec* codec,
+    const ShardECModel& model,
+    const ShardECKernelTable& kt,
+    ShardECWorkView& ws,
+    size_t buffer_bytes,
+    const void* const* orig_c,
+    const void* const* par_c,
+    const PlanCorrectPreparedCtx& ctx,
+    Nw3Candidate& nw3_m1_cand,
+    PinnedThreadPool* pool,
+    Mode1Pass1Outcome& out_p1) {
+    const ShardECWireDescriptor& desc = model.desc;
+    const TilePartition& part = ws.part;
+    const size_t s_phys = ctx.s_phys;
+    const uint32_t R = model.R;
+    const uint32_t s_D = ctx.s_D;
+    const uint32_t s_P = ctx.s_P;
+    const uint32_t s = ctx.s;
+    const uint32_t e_max = ctx.e_max;
+    const uint32_t* erased_d = ws.support_slot0;
+    const uint32_t* erased_p = ws.support_slot0 + s_D;
+    const size_t syn_stride = s_phys;
     const bool need_proj = (e_max > 0u && !(model.is_direct && desc.is_raid6));
-    // ALGO-06 (`e = 1, s = 0, R >= 3`) + NW-3 (`e <= 4` narrow-prefix) live deferral in Mode 1:
-    // Defer eager full-R projection until both ALGO-06 (30 ns) and NW-3 (< 1 us reject on e >= 5)
-    // reject on the first dirty tile, backfilling projections cleanly on split-tile disagreement.
     const bool try_algo06_m1 = (s == 0u && R >= 3u && !(model.is_direct && desc.is_raid6));
     const bool try_nw3_m1 = nw3_eligible(model, s_D, s_P, e_max);
     bool algo06_m1_alive = try_algo06_m1;
     bool nw3_m1_alive = try_nw3_m1;
-    Algo06Candidate algo06_m1_cand{};
-    Nw3Candidate nw3_m1_cand{};
+    Algo06Candidate& algo06_m1_cand = out_p1.algo06_cand;
+    algo06_m1_cand = Algo06Candidate{};
     bool proj_active = need_proj && !try_algo06_m1 && !try_nw3_m1;
     if (proj_active) {
         std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
     }
     bool any_nz = false;
     size_t dirty_tile_count = 0u;
-
     {
-        auto backfill_projections = [&](size_t up_to_tidx) noexcept {
-            if (!need_proj) return;
-            std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
-            proj_active = true;
-            size_t bt_idx = 0u;
-            for (size_t boff = 0u; bt_idx <= up_to_tidx;) {
-                const size_t bslen = next_partition_slice(part, buffer_bytes, boff);
-                if (is_dirty_bit(ws.dirty_tile_bits, bt_idx)) {
-                    project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride,
-                                                 boff, boff, bslen, 1u, ws.proj_cols, pool);
-                }
-                boff += bslen;
-                ++bt_idx;
-            }
-        };
 
         size_t t_idx = 0u;
-        for (size_t off = 0u; off < buffer_bytes;) {
-            const size_t slen = next_partition_slice(part, buffer_bytes, off);
+        for (size_t off = 0u; off < s_phys;) {
+            const size_t slen = next_partition_slice(part, s_phys, off);
             CodecStatus st = CodecStatus::Ok;
             const bool nz = compute_syn_slice(codec, model, kt, ws, orig_c, par_c,
-                                              syn_stride, off, off, slen, pool, st);
+                                              syn_stride, off, off, slen, buffer_bytes, pool, st);
             if (st != CodecStatus::Ok) return map_slice_hook_error(st);
             if (nz) {
                 any_nz = true;
@@ -13727,7 +14320,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                         algo06_m1_alive = false;
                         algo06_m1_cand = Algo06Candidate{};
                         nw3_m1_alive = false;
-                        backfill_projections(t_idx);
+                        backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_proj, proj_active, pool);
                         handled_fast = true;
                     }
                 }
@@ -13757,12 +14350,12 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                         // Later dirty tile disagreed with prior NW-3 support: backfill general path!
                         nw3_m1_alive = false;
                         nw3_m1_cand = Nw3Candidate{};
-                        backfill_projections(t_idx);
+                        backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_proj, proj_active, pool);
                         handled_fast = true;
                     }
                 }
                 if (!handled_fast && !proj_active && need_proj) {
-                    backfill_projections(t_idx);
+                    backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_proj, proj_active, pool);
                 } else if (!handled_fast && proj_active) {
                     project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, off, off, slen,
                                                  1u, ws.proj_cols, pool);
@@ -13772,6 +14365,73 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             ++t_idx;
         }
     }
+    out_p1.dirty_tile_count = dirty_tile_count;
+    out_p1.any_nz = any_nz;
+    out_p1.algo06_alive = algo06_m1_alive;
+    out_p1.nw3_alive = nw3_m1_alive;
+    return CHEETAH_SUCCESS;
+}
+
+static constexpr size_t kMode1Nw3Off = (sizeof(SupportState) + size_t{63u}) & ~size_t{63u};
+static constexpr size_t kMode1P1Off  = (kMode1Nw3Off + sizeof(Nw3Candidate) + size_t{63u}) & ~size_t{63u};
+static_assert(kMode1P1Off + sizeof(Mode1Pass1Outcome) <= size_t{2048u},
+              "SupportState + Nw3Candidate + Mode1Pass1Outcome fit in state_blob[0..2048)");
+
+static CHEETAH_NOINLINE CheetahResult run_mode1_phase1_into_blob(
+    const IErasureCodec* codec,
+    const ShardECKernelTable& kt,
+    PinnedThreadPool* pool,
+    PlanCorrectPreparedCtx& ctx) {
+    ShardECWorkView& ws = ctx.ws;
+    (void)::new (static_cast<void*>(ws.state_blob)) SupportState{};
+    Nw3Candidate& nw3_m1_cand =
+        *::new (static_cast<void*>(ws.state_blob + kMode1Nw3Off)) Nw3Candidate{};
+    Mode1Pass1Outcome& p1 =
+        *::new (static_cast<void*>(ws.state_blob + kMode1P1Off)) Mode1Pass1Outcome{};
+    return run_mode1_pass1_scan(
+        codec, *ws.model_storage, kt, ws, ctx.buffer_bytes,
+        static_cast<const void* const*>(ctx.original_data),
+        static_cast<const void* const*>(ctx.recovery_data),
+        ctx, nw3_m1_cand, pool, p1);
+}
+
+static CHEETAH_NOINLINE CheetahResult finish_mode1_phase2_from_blob(
+    const IErasureCodec* codec,
+    const ShardECKernelTable& kt,
+    PinnedThreadPool* pool,
+    PlanCorrectPreparedCtx& ctx) {
+    ShardECWorkView& ws = ctx.ws;
+    const ShardECModel& model = *ws.model_storage;
+    const uint32_t K = model.K;
+    const uint32_t R = model.R;
+    const size_t buffer_bytes = ctx.buffer_bytes;
+    void* const* original_data = ctx.original_data;
+    void* const* recovery_data = ctx.recovery_data;
+    void* const* recovered_original = ctx.recovered_original;
+    void* const* recovered_recovery = ctx.recovered_recovery;
+    CheetahErrorReport* out_report = ctx.out_report;
+    const ShardECWireDescriptor& desc = model.desc;
+    const TilePartition& part = ws.part;
+    const CorrectMetaSpans& meta = ctx.meta;
+    const size_t s_phys = ctx.s_phys;
+    const uint32_t s_D = ctx.s_D;
+    const uint32_t s_P = ctx.s_P;
+    const uint32_t s = ctx.s;
+    const uint32_t e_max = ctx.e_max;
+    const bool correct_all = ctx.correct_all;
+    const bool locate_only = ctx.locate_only;
+    uint32_t* erased_d = ws.support_slot0;
+    uint32_t* erased_p = ws.support_slot0 + s_D;
+    SupportState& sup = *reinterpret_cast<SupportState*>(ws.state_blob);
+    Nw3Candidate& nw3_m1_cand = *reinterpret_cast<Nw3Candidate*>(ws.state_blob + kMode1Nw3Off);
+    const Mode1Pass1Outcome& p1 = *reinterpret_cast<const Mode1Pass1Outcome*>(ws.state_blob + kMode1P1Off);
+    const size_t syn_stride = s_phys;
+    const bool need_proj = (e_max > 0u && !(model.is_direct && desc.is_raid6));
+    const bool any_nz = p1.any_nz;
+    const size_t dirty_tile_count = p1.dirty_tile_count;
+    const bool algo06_m1_alive = p1.algo06_alive;
+    const bool nw3_m1_alive = p1.nw3_alive;
+    const Algo06Candidate& algo06_m1_cand = p1.algo06_cand;
 
     // Clean Happy Path (1 single pass, 0 DRAM re-reads!)
     if (!any_nz) {
@@ -13789,11 +14449,11 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         }
         if (!locate_only) {
             if (s_D > 0u) {
-                parallel_memcpy_slab(static_cast<uint8_t*>(recovered_original[erased_d[0]]),
-                                     ws.syn_buf, buffer_bytes, pool);
+                commit_raw_syn_to_wire(desc, recovered_original[erased_d[0]],
+                                       ws.syn_buf, 0u, s_phys, buffer_bytes, /*is_xor=*/false, kt, pool);
             } else if (correct_all && s_P > 0u) {
-                parallel_memcpy_slab(static_cast<uint8_t*>(recovered_recovery[erased_p[0]]),
-                                     ws.syn_buf, buffer_bytes, pool);
+                commit_raw_syn_to_wire(desc, recovered_recovery[erased_p[0]],
+                                       ws.syn_buf, 0u, s_phys, buffer_bytes, /*is_xor=*/false, kt, pool);
             }
         }
         write_report_success(out_report, nullptr, 0u, s);
@@ -13804,8 +14464,8 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     if (model.is_direct && R == 2u && s == 0u && (desc.is_raid6 || model.f.bits == 16u)) {
         const uint8_t* syn0 = ws.syn_buf;
         const uint8_t* syn1 = ws.syn_buf + syn_stride;
-        const size_t e0 = dispatch_first_nonzero_lane(model, kt, syn0, buffer_bytes);
-        const size_t e1 = dispatch_first_nonzero_lane(model, kt, syn1, buffer_bytes);
+        const size_t e0 = dispatch_first_nonzero_lane(model, kt, syn0, s_phys);
+        const size_t e1 = dispatch_first_nonzero_lane(model, kt, syn1, s_phys);
 
         if (e0 != kNoBadLane && e1 == kNoBadLane) {
             const uint32_t err_idx = K;
@@ -13818,7 +14478,8 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                         nullptr, 0u, &up_one, 1u, meta, nullptr, 0u, borrowed_unused)) {
                     return CHEETAH_INVALID_ARGUMENT;
                 }
-                kt.mem_xor(static_cast<uint8_t*>(recovery_data[0]), syn0, buffer_bytes);
+                commit_raw_syn_to_wire(desc, recovery_data[0], syn0, 0u, s_phys, buffer_bytes,
+                                       /*is_xor=*/true, kt, pool);
             }
             write_report_success(out_report, &err_idx, 1u, s);
             return CHEETAH_SUCCESS;
@@ -13834,13 +14495,14 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                         nullptr, 0u, &up_one, 1u, meta, nullptr, 0u, borrowed_unused)) {
                     return CHEETAH_INVALID_ARGUMENT;
                 }
-                kt.mem_xor(static_cast<uint8_t*>(recovery_data[1]), syn1, buffer_bytes);
+                commit_raw_syn_to_wire(desc, recovery_data[1], syn1, 0u, s_phys, buffer_bytes,
+                                       /*is_xor=*/true, kt, pool);
             }
             write_report_success(out_report, &err_idx, 1u, s);
             return CHEETAH_SUCCESS;
         }
-        const uint32_t v0 = extract_wire_lane(desc, syn0, buffer_bytes, e0);
-        const uint32_t v1 = extract_wire_lane(desc, syn1, buffer_bytes, e0);
+        const uint32_t v0 = extract_wire_lane(desc, syn0, s_phys, e0);
+        const uint32_t v1 = extract_wire_lane(desc, syn1, s_phys, e0);
         if (v1 == 0u) {
             write_report_failure(out_report, s);
             return CHEETAH_UNCORRECTABLE;
@@ -13870,7 +14532,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             }
             coef = model.g_entry(1u, j_star);
         }
-        if (!verify_scaled_pair(model, kt, syn0, syn1, buffer_bytes, coef)) {
+        if (!verify_scaled_pair(model, kt, syn0, syn1, s_phys, coef)) {
             write_report_failure(out_report, s);
             return CHEETAH_UNCORRECTABLE;
         }
@@ -13882,7 +14544,8 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                     &j_star, 1u, nullptr, 0u, meta, nullptr, 0u, borrowed_unused)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
-            kt.mem_xor(static_cast<uint8_t*>(original_data[j_star]), syn0, buffer_bytes);
+            commit_raw_syn_to_wire(desc, original_data[j_star], syn0, 0u, s_phys, buffer_bytes,
+                                   /*is_xor=*/true, kt, pool);
         }
         write_report_success(out_report, &j_star, 1u, s);
         return CHEETAH_SUCCESS;
@@ -13913,14 +14576,14 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         const uint32_t row_need = cand.is_parity ? (cand.slot - K) : 0u;
         const uint8_t* syn_row = ws.syn_buf + static_cast<size_t>(row_need) * syn_stride;
         if (dirty_tile_count == part.num_exec_tiles) {
-            commit_algo06_slice(model, kt, cand, syn_row, 0u, buffer_bytes,
+            commit_algo06_slice(model, kt, cand, syn_row, 0u, s_phys, buffer_bytes,
                                 original_data, recovery_data, pool);
         } else {
             size_t t_idx = 0u;
-            for (size_t off = 0u; off < buffer_bytes;) {
-                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            for (size_t off = 0u; off < s_phys;) {
+                const size_t slen = next_partition_slice(part, s_phys, off);
                 if (is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
-                    commit_algo06_slice(model, kt, cand, syn_row + off, off, slen,
+                    commit_algo06_slice(model, kt, cand, syn_row + off, off, slen, buffer_bytes,
                                         original_data, recovery_data, pool);
                 }
                 off += slen;
@@ -13935,7 +14598,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     if (nw3_m1_alive && nw3_m1_cand.valid) {
         uint32_t* cand_err = ws.support_slot1;
         uint32_t  e_cnt = 0u;
-        SupportState sup{};
+        sup = SupportState{};
         finalize_nw3_support(model, ws, nw3_m1_cand, erased_p, s_P, cand_err, e_cnt, sup);
         if (locate_only) {
             write_report_success(out_report, cand_err, e_cnt, s);
@@ -13950,20 +14613,20 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             return CHEETAH_INVALID_ARGUMENT;
         }
         if (dirty_tile_count == part.num_exec_tiles) {
-            path_a_commit_tile(model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, 0u, buffer_bytes,
-                               original_data, recovery_data, recovered_original, recovered_recovery,
-                               correct_all, pool);
+            commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, 0u, s_phys,
+                                 buffer_bytes, original_data, recovery_data,
+                                 recovered_original, recovered_recovery, correct_all, pool);
         } else {
             size_t t_idx = 0u;
-            for (size_t off = 0u; off < buffer_bytes;) {
-                const size_t slen = next_partition_slice(part, buffer_bytes, off);
+            for (size_t off = 0u; off < s_phys;) {
+                const size_t slen = next_partition_slice(part, s_phys, off);
                 if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
                     zero_erased_slice(recovered_original, recovered_recovery,
-                                      erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
+                                      erased_d, s_D, erased_p, s_P, correct_all, false, off, slen, buffer_bytes);
                 } else {
-                    path_a_commit_tile(model, kt, ws, sup, ws.syn_buf, syn_stride, off, off, slen,
-                                       original_data, recovery_data, recovered_original, recovered_recovery,
-                                       correct_all, pool);
+                    commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, off, off, slen,
+                                         buffer_bytes, original_data, recovery_data,
+                                         recovered_original, recovered_recovery, correct_all, pool);
                 }
                 off += slen;
                 ++t_idx;
@@ -13996,7 +14659,6 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     }
 
     const uint32_t max_retries = e_max + ws.p0 + 2u;
-    SupportState sup{};
     bool tables_dirty = true;
     size_t m1_cert_off = 0u;  // CH-T1-CORE: monotonic exact certified byte prefix [0, m1_cert_off)
     const size_t lanes_per_pkt = part.pkt_bytes / model.f.sym_bytes;
@@ -14031,8 +14693,8 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
         bool   single_slab1_ready = false;
 
         size_t t_idx = 0u;
-        for (size_t off = 0u; off < buffer_bytes;) {
-            const size_t slen = next_partition_slice(part, buffer_bytes, off);
+        for (size_t off = 0u; off < s_phys;) {
+            const size_t slen = next_partition_slice(part, s_phys, off);
             const size_t tile_end = off + slen;
             if (tile_end <= m1_cert_off) {
                 off = tile_end;
@@ -14118,19 +14780,19 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
             if (sup.use_path_bc && model.desc.is_highrate && sup.hr_nw6_active &&
                 dirty_tile_count == part.num_exec_tiles) {
                 commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, 0u,
-                                     buffer_bytes, original_data, recovery_data,
+                                     s_phys, buffer_bytes, original_data, recovery_data,
                                      recovered_original, recovered_recovery,
                                      correct_all, pool, single_slab1_ready);
             } else {
                 t_idx = 0u;
-                for (size_t off = 0u; off < buffer_bytes;) {
-                    const size_t slen = next_partition_slice(part, buffer_bytes, off);
+                for (size_t off = 0u; off < s_phys;) {
+                    const size_t slen = next_partition_slice(part, s_phys, off);
                     if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
                         zero_erased_slice(recovered_original, recovered_recovery,
-                                          erased_d, s_D, erased_p, s_P, correct_all, false, off, slen);
+                                          erased_d, s_D, erased_p, s_P, correct_all, false, off, slen, buffer_bytes);
                     } else {
                         commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, off, off, slen,
-                                             original_data, recovery_data, recovered_original, recovered_recovery,
+                                             buffer_bytes, original_data, recovery_data, recovered_original, recovered_recovery,
                                              correct_all, pool, single_slab1_ready);
                     }
                     off += slen;
@@ -14177,38 +14839,224 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     return CHEETAH_UNCORRECTABLE;
 }
 
+static CHEETAH_NOINLINE CheetahResult validate_correct_all_pure(
+    const CorrectCallBox* cb,
+    size_t gran,
+    bool corr_ok,
+    bool check_ws,
+    size_t req_ws,
+    CorrectMetaSpans* opt_out_meta,
+    uint32_t& out_s_D,
+    uint32_t& out_s_P) noexcept {
+    CorrectMetaSpans local_meta{};
+    CorrectMetaSpans& meta = (opt_out_meta != nullptr) ? *opt_out_meta : local_meta;
+    if (const CheetahResult prc = preflight_correct_before_ws_pure(
+            cb, gran, corr_ok, meta, out_s_D, out_s_P);
+        prc != CHEETAH_SUCCESS) {
+        return prc;
+    }
+    if (!check_ws) return CHEETAH_SUCCESS;
+    return validate_correct_ws_nonoverlap(
+        cb->K, cb->R, cb->buffer_bytes, cb->original_data, cb->recovery_data,
+        cb->recovered_original, cb->recovered_recovery, cb->correct_flags,
+        req_ws, cb->workspace, cb->workspace_bytes, meta);
+}
+
+static CHEETAH_NOINLINE CheetahResult carve_correct_ctx_from_box(
+    const CorrectCallBox* cb,
+    size_t gran,
+    bool corr_ok,
+    size_t req_ws,
+    PlanCorrectPreparedCtx*& out_ctx) noexcept {
+    out_ctx = nullptr;
+    static_assert(sizeof(ShardECWireDescriptor) <= size_t{512u} &&
+                  sizeof(ShardECWorkView) <= size_t{512u},
+                  "Scratch descriptor/view fit in validated >=4 KiB workspace prefix");
+    auto* ws_u8 = static_cast<uint8_t*>(cb->workspace);
+    auto* d_tmp = new (static_cast<void*>(ws_u8)) ShardECWireDescriptor{};
+    size_t enc_ws = 0u, ver_ws = 0u;
+    if (!query_desc_and_enc_ws_small(cb->codec, cb->buffer_bytes, *d_tmp, enc_ws, ver_ws)) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+    auto* v_tmp = new (static_cast<void*>(ws_u8 + size_t{512u})) ShardECWorkView{};
+    if (!build_shard_ec_layout_pure(*d_tmp, enc_ws, ver_ws, cb->buffer_bytes, ws_u8, cb->workspace_bytes, *v_tmp) ||
+        v_tmp->model_storage == nullptr || v_tmp->state_blob == nullptr) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+    uint8_t* state_blob = v_tmp->state_blob;
+    auto* desc_s = new (static_cast<void*>(state_blob)) ShardECWireDescriptor(*d_tmp);
+    auto* ctx = new (static_cast<void*>(state_blob + size_t{2048u})) PlanCorrectPreparedCtx{};
+    ctx->ws = *v_tmp;
+    ctx->ws.model_storage->init(*desc_s);
+    if (!shard_ec_phys_bytes(*desc_s, cb->buffer_bytes, ctx->s_phys)) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    uint32_t s_D = 0u, s_P = 0u;
+    if (const CheetahResult vrc = validate_correct_all_pure(
+            cb, gran, corr_ok, true, req_ws, &ctx->meta, s_D, s_P);
+        vrc != CHEETAH_SUCCESS) {
+        return vrc;
+    }
+    const bool correct_all = (cb->correct_flags & CHEETAH_CORRECT_ALL) != 0u;
+    const bool locate_only = (cb->correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
+    uint32_t* erased_d = ctx->ws.support_slot0;
+    uint32_t* erased_p = ctx->ws.support_slot0 + s_D;
+    if (s_D > 0u) {
+        uint32_t di = 0u;
+        for (uint32_t j = 0u; j < cb->K; ++j) {
+            if (cb->original_data[j] == nullptr) erased_d[di++] = j;
+        }
+    }
+    if (s_P > 0u) {
+        uint32_t pi = 0u;
+        for (uint32_t r = 0u; r < cb->R; ++r) {
+            if (cb->recovery_data[r] == nullptr) erased_p[pi++] = r;
+        }
+    }
+    if (!locate_only && (s_D > 0u || (correct_all && s_P > 0u))) {
+        bool borrowed_unused = false;
+        if (!validate_writable_commit_disjoint(cb->K, cb->R, cb->buffer_bytes,
+                                               cb->original_data, cb->recovery_data,
+                                               cb->recovered_original, cb->recovered_recovery,
+                                               correct_all, erased_d, s_D, erased_p, s_P,
+                                               ctx->meta, ctx->ws.ov2_arena, ctx->ws.ov2_arena_bytes,
+                                               borrowed_unused)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+    }
+    std::memset(ctx->ws.dirty_tile_bits, 0, (ctx->ws.part.bitmap_bits + 7u) / 8u);
+    ctx->original_data = cb->original_data;
+    ctx->recovery_data = cb->recovery_data;
+    ctx->recovered_original = cb->recovered_original;
+    ctx->recovered_recovery = cb->recovered_recovery;
+    ctx->out_report = cb->out_report;
+    ctx->buffer_bytes = cb->buffer_bytes;
+    ctx->s_D = s_D;
+    ctx->s_P = s_P;
+    ctx->s = s_D + s_P;
+    ctx->e_max = (cb->R - ctx->s) >> 1u;
+    ctx->correct_all = correct_all;
+    ctx->locate_only = locate_only;
+    out_ctx = ctx;
+    return CHEETAH_SUCCESS;
+}
+
+static CHEETAH_NOINLINE CheetahResult setup_correct_ctx_box(
+    const IErasureCodec* codec,
+    uint32_t K,
+    uint32_t R,
+    CheetahEngine resolved_engine,
+    size_t buffer_bytes,
+    void* const* original_data,
+    void* const* recovery_data,
+    void* const* recovered_original,
+    void* const* recovered_recovery,
+    uint32_t correct_flags,
+    CheetahErrorReport* out_report,
+    void* workspace,
+    size_t workspace_bytes,
+    PinnedThreadPool* pool,
+    bool& out_done_early,
+    PlanCorrectPreparedCtx*& out_ctx) {
+    out_done_early = false;
+    out_ctx = nullptr;
+    const CorrectCallBox cb{
+        codec, original_data, recovery_data, recovered_original, recovered_recovery,
+        out_report, workspace, pool, buffer_bytes, workspace_bytes, K, R, correct_flags, resolved_engine
+    };
+    size_t gran = 1u;
+    bool corr_ok = false;
+    query_codec_gran_and_corr_ok(codec, gran, corr_ok);
+    uint32_t s_D = 0u, s_P = 0u;
+    if (const CheetahResult prc = validate_correct_all_pure(&cb, gran, corr_ok, false, 0u, nullptr, s_D, s_P);
+        prc != CHEETAH_SUCCESS) {
+        return prc;
+    }
+    size_t req_ws = 0u;
+    bool speculate_verify = false;
+    const uint32_t s = s_D + s_P;
+    if (!query_correct_ws_and_spec(
+            codec, buffer_bytes, s, (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u, req_ws, speculate_verify)) {
+        return CHEETAH_INVALID_SIZE;
+    }
+    if (const CheetahResult wrc = validate_correct_all_pure(&cb, gran, corr_ok, true, req_ws, nullptr, s_D, s_P);
+        wrc != CHEETAH_SUCCESS) {
+        return wrc;
+    }
+    if (speculate_verify) {
+        const CheetahResult src = run_correct_speculate_verify(
+            codec, buffer_bytes,
+            static_cast<const void* const*>(original_data),
+            static_cast<const void* const*>(recovery_data),
+            out_report, workspace, workspace_bytes, pool, (R - s) >> 1u, out_done_early);
+        if (src != CHEETAH_SUCCESS || out_done_early) {
+            return src;
+        }
+    }
+    return carve_correct_ctx_from_box(&cb, gran, corr_ok, req_ws, out_ctx);
+}
+
+CheetahResult execute_plan_correct(const IErasureCodec* codec,
+                                   uint32_t K,
+                                   uint32_t R,
+                                   CheetahEngine resolved_engine,
+                                   CheetahCpuIsa resolved_isa,
+                                   size_t buffer_bytes,
+                                   void* const* original_data,
+                                   void* const* recovery_data,
+                                   void* const* recovered_original,
+                                   void* const* recovered_recovery,
+                                   uint32_t correct_flags,
+                                   CheetahErrorReport* out_report,
+                                   void* workspace,
+                                   size_t workspace_bytes,
+                                   PinnedThreadPool* pool) {
+    bool done_early = false;
+    PlanCorrectPreparedCtx* ctx = nullptr;
+    if (const CheetahResult prc = setup_correct_ctx_box(
+            codec, K, R, resolved_engine, buffer_bytes,
+            original_data, recovery_data, recovered_original, recovered_recovery,
+            correct_flags, out_report, workspace, workspace_bytes, pool,
+            done_early, ctx);
+        prc != CHEETAH_SUCCESS || done_early) {
+        return prc;
+    }
+    const ShardECKernelTable& kt = get_shard_ec_kernels(static_cast<uint32_t>(resolved_isa));
+    if (!ctx->ws.part.is_mode1) {
+        return execute_plan_correct_mode2(codec, kt, pool, *ctx);
+    }
+    if (const CheetahResult p1_rc = run_mode1_phase1_into_blob(codec, kt, pool, *ctx);
+        p1_rc != CHEETAH_SUCCESS) {
+        return p1_rc;
+    }
+    return finish_mode1_phase2_from_blob(codec, kt, pool, *ctx);
+}
+
 // ============================================================================
 // Strictly Internal Incremental Parity-Delta Updater (CH-5B, 0 ABI exports)
 // ============================================================================
 
-CheetahResult update_parity_delta(const IErasureCodec* codec,
-                                  uint32_t K,
-                                  uint32_t R,
-                                  CheetahCpuIsa resolved_isa,
-                                  uint32_t shard_index,
-                                  size_t buffer_bytes,
-                                  const void* old_data,
-                                  const void* new_data,
-                                  void* const* recovery_data,
-                                  PinnedThreadPool* pool) noexcept {
-    if (codec == nullptr || K == 0u || R == 0u || shard_index >= K ||
+static CHEETAH_NOINLINE CheetahResult validate_update_parity_delta_args(
+    size_t gran,
+    overlap::ByteSpan codec_span,
+    uint32_t K,
+    uint32_t R,
+    uint32_t shard_index,
+    size_t buffer_bytes,
+    const void* old_data,
+    const void* new_data,
+    void* const* recovery_data) noexcept {
+    if (K == 0u || R == 0u || shard_index >= K ||
         old_data == nullptr || new_data == nullptr || recovery_data == nullptr) {
         return CHEETAH_INVALID_ARGUMENT;
     }
-    if (buffer_bytes == 0u || (buffer_bytes & 63u) != 0u) {
+    if (!is_valid_buffer_size(buffer_bytes, gran)) {
         return CHEETAH_INVALID_SIZE;
     }
-
-    auto check_buf = [buffer_bytes](const void* p) noexcept -> CheetahResult {
-        if (p == nullptr) return CHEETAH_INVALID_ARGUMENT;
-        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-        if ((a & uintptr_t{63u}) != 0u) return CHEETAH_BAD_ALIGNMENT;
-        if (!overlap::span_valid(p, buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
-        return CHEETAH_SUCCESS;
-    };
-
-    if (const CheetahResult rc = check_buf(old_data); rc != CHEETAH_SUCCESS) return rc;
-    if (const CheetahResult rc = check_buf(new_data); rc != CHEETAH_SUCCESS) return rc;
+    if (!overlap::span_valid(old_data, buffer_bytes) ||
+        !overlap::span_valid(new_data, buffer_bytes)) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
 
     overlap::ByteSpan rec_arr{};
     if (!overlap::ptr_array_span(recovery_data, R, rec_arr)) {
@@ -14216,19 +15064,17 @@ CheetahResult update_parity_delta(const IErasureCodec* codec,
     }
     const overlap::ByteSpan old_span = overlap::make_span(old_data, buffer_bytes);
     const overlap::ByteSpan new_span = overlap::make_span(new_data, buffer_bytes);
-    const overlap::ByteSpan codec_span = codec->object_span();
 
-    // Validate all parity pointers (null/alignment/span-validity take precedence over overlap,
-    // matching `src/cheetah.cpp`, and check overlap against old/new, `recovery_data[]`, and `*codec`).
     bool mono_asc = true;
     bool mono_desc = true;
     bool overlap_fail = false;
     uintptr_t prev_addr = 0u;
     for (uint32_t r = 0u; r < R; ++r) {
-        if (const CheetahResult rc = check_buf(recovery_data[r]); rc != CHEETAH_SUCCESS) {
-            return rc;
+        const void* rp = recovery_data[r];
+        if (rp == nullptr || !overlap::span_valid(rp, buffer_bytes)) {
+            return CHEETAH_INVALID_ARGUMENT;
         }
-        const overlap::ByteSpan rs = overlap::make_span(recovery_data[r], buffer_bytes);
+        const overlap::ByteSpan rs = overlap::make_span(rp, buffer_bytes);
         if (overlap::spans_overlap(rs, old_span) ||
             overlap::spans_overlap(rs, new_span) ||
             overlap::spans_overlap(rs, rec_arr) ||
@@ -14245,7 +15091,7 @@ CheetahResult update_parity_delta(const IErasureCodec* codec,
         return CHEETAH_INVALID_ARGUMENT;
     }
     if (!mono_asc && !mono_desc && R > 1u) {
-        constexpr uint32_t kChunk = 512u;
+        constexpr uint32_t kChunk = 128u;
         uintptr_t w_chunk[kChunk];
         for (uint32_t base = 0u; base < R; base += kChunk) {
             const uint32_t cnt = std::min<uint32_t>(kChunk, R - base);
@@ -14266,138 +15112,613 @@ CheetahResult update_parity_delta(const IErasureCodec* codec,
             }
         }
     }
+    return CHEETAH_SUCCESS;
+}
 
-    const ShardECWireDescriptor desc = codec->describe_shard_ec();
+static constexpr uint8_t kUpdDirect   = 1u << 0;
+static constexpr uint8_t kUpdRaid5    = 1u << 1;
+static constexpr uint8_t kUpdRaid6    = 1u << 2;
+static constexpr uint8_t kUpdHighRate = 1u << 3;
+static constexpr uint8_t kUpdSpill    = 1u << 4;
+static constexpr uint8_t kUpdHaveMini = 1u << 5;
+static constexpr uint8_t kUpdMini16Tw = 1u << 6;
+
+struct UpdateParityTinyMeta {
+    uint8_t     bits = 8u;
+    uint8_t     alpha = 0x20u;
+    uint8_t     t_dim = 0u;
+    uint8_t     flags = 0u;
+    bool        planar_altmap = true;
+    uint8_t     pad8 = 0u;
+    uint16_t    beta = 0x2000u;
+    uint32_t    shard_index = 0u;
+    uint32_t    K = 0u;
+    uint32_t    R = 0u;
+    uint32_t    bulk_r = 0u;
+    uint32_t    ad = 0u;
+    uint32_t    tf = 0u;
+    const void* mat_or_mini = nullptr;
+    size_t      buffer_bytes = 0u;
+
+    constexpr uint32_t T_val() const noexcept { return uint32_t{1u} << t_dim; }
+    constexpr uint8_t sym_bytes_val() const noexcept { return static_cast<uint8_t>(bits >> 3u); }
+    constexpr uint16_t pkt_val() const noexcept { return (bits == 32u) ? uint16_t{128u} : uint16_t{64u}; }
+};
+static_assert(sizeof(UpdateParityTinyMeta) == size_t{48u}, "UpdateParityTinyMeta must stay 48 B");
+
+static inline uint32_t upd_mini_inv_at(const UpdateParityTinyMeta& meta, uint32_t idx) noexcept {
+    if (meta.bits == 8u) {
+        return static_cast<const uint8_t*>(meta.mat_or_mini)[idx];
+    }
+    if (meta.bits == 16u) {
+        if ((meta.flags & kUpdMini16Tw) != 0u) {
+            const TowerTwiddle& tw = static_cast<const TowerTwiddle*>(meta.mat_or_mini)[idx];
+            return tower_pack(tw.k0, static_cast<uint8_t>(tw.k0 ^ tw.k2));
+        }
+        return static_cast<const uint16_t*>(meta.mat_or_mini)[idx];
+    }
+    return static_cast<const uint32_t*>(meta.mat_or_mini)[idx];
+}
+
+// Pure scalar generator-window evaluator (ind == 0, zero codec calls, zero ShardECModel!).
+static CHEETAH_NOINLINE void eval_update_g_window_pure(const UpdateParityTinyMeta& meta,
+                                                       uint32_t shard_index,
+                                                       uint32_t r0,
+                                                       uint32_t cnt,
+                                                       uint32_t* out_cs) noexcept {
+    const FieldOps f = FieldOps::make(meta.bits, meta.alpha, meta.beta);
+    if ((meta.flags & kUpdDirect) != 0u) {
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const uint32_t r = r0 + i;
+            if ((meta.flags & kUpdRaid5) != 0u) {
+                out_cs[i] = 1u;
+            } else if ((meta.flags & kUpdRaid6) != 0u) {
+                out_cs[i] = (r == 0u) ? 1u : meta.tf;
+            } else if (meta.bits == 8u && meta.mat_or_mini != nullptr) {
+                out_cs[i] = static_cast<const uint8_t*>(meta.mat_or_mini)[static_cast<size_t>(r) * meta.K];
+            } else if (meta.bits == 16u && meta.mat_or_mini != nullptr) {
+                out_cs[i] = static_cast<const uint16_t*>(meta.mat_or_mini)[static_cast<size_t>(r) * meta.K];
+            } else {
+                const uint32_t xr = meta.K + r;
+                const uint32_t num = f.mul(f.div(xr, meta.K), meta.K ^ shard_index);
+                out_cs[i] = f.div(num, xr ^ shard_index);
+            }
+        }
+        return;
+    }
+    const bool is_hr = (meta.flags & kUpdHighRate) != 0u;
+    const bool has_sp = (meta.flags & kUpdSpill) != 0u;
+    const bool have_mini = (meta.flags & kUpdHaveMini) != 0u;
+    DyadicInterval qd_di{};
+    const uint32_t T_m = meta.T_val();
+    if (has_sp && !have_mini) {
+        qd_di = DyadicInterval::decompose(is_hr ? meta.R : meta.K, T_m);
+    }
+    uint32_t diffs[8]{};
+    uint32_t invs[8]{};
+    uint32_t scr[8]{};
+    uint32_t crs[8]{};
+    uint32_t ars[8]{};
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint32_t r = r0 + i;
+        const uint32_t cr = is_hr ? r : ((!has_sp || r < meta.bulk_r) ? (T_m + r) : (meta.K + (r - meta.bulk_r)));
+        const uint32_t ar = cantor_point(meta.bits, cr);
+        crs[i] = cr;
+        ars[i] = ar;
+        diffs[i] = ar ^ meta.ad;
+    }
+    f.batch_inv(diffs, invs, scr, cnt);
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint32_t r = r0 + i;
+        const uint32_t cr = crs[i];
+        uint32_t rf = 1u;
+        if (!has_sp) {
+            if (!is_hr) {
+                const uint32_t blk = cr / T_m;
+                rf = eval_cantor_s_k(f, meta.t_dim, cantor_point(meta.bits, blk * T_m));
+            }
+        } else if (is_hr) {
+            rf = have_mini ? upd_mini_inv_at(meta, r) : qd_di.eval_cantor(f, r, false);
+        } else if (cr < T_m) {
+            rf = have_mini ? upd_mini_inv_at(meta, cr - meta.K) : f.inv(qd_di.eval_cantor(f, cr, true));
+        } else {
+            const uint32_t qd_r = qd_di.eval_cantor(f, cr, false);
+            rf = f.div(eval_cantor_s_k(f, meta.t_dim, ars[i]), qd_r);
+        }
+        out_cs[i] = f.mul(f.mul(meta.tf, rf), invs[i]);
+    }
+}
+
+static CHEETAH_NOINLINE bool init_update_tiny_from_desc(const ShardECWireDescriptor& desc,
+                                                        uint32_t K,
+                                                        uint32_t R,
+                                                        uint32_t shard_index,
+                                                        bool fill_g,
+                                                        UpdateParityTinyMeta& meta) noexcept {
     if (!desc.supports_correct || desc.is_midrate_full || desc.has_gl8_conj ||
         !desc.use_standard_cantor || desc.K != K || desc.R != R) {
+        return false;
+    }
+    meta.bits = desc.field_bits;
+    meta.alpha = desc.tower_alpha;
+    meta.planar_altmap = desc.planar_altmap;
+    meta.beta = desc.tower_beta;
+    meta.shard_index = shard_index;
+    meta.K = K;
+    meta.R = R;
+    const bool is_direct =
+        (desc.family == ShardECFamily::DirectGF8 || desc.family == ShardECFamily::DirectGF16);
+    if (is_direct) {
+        meta.flags = kUpdDirect |
+                     (desc.is_raid5 ? kUpdRaid5 : 0u) |
+                     (desc.is_raid6 ? kUpdRaid6 : 0u);
+        if (desc.is_raid6) {
+            meta.tf = desc.raid6_q_coefs_8 ? desc.raid6_q_coefs_8[shard_index]
+                                           : kGF8Tbl.exp_g3[shard_index];
+        } else if (meta.bits == 8u && desc.direct_parity_mat_8 != nullptr) {
+            meta.mat_or_mini = desc.direct_parity_mat_8 + shard_index;
+        } else if (meta.bits == 16u && desc.direct_parity_mat_16 != nullptr) {
+            meta.mat_or_mini = desc.direct_parity_mat_16 + shard_index;
+        }
+    } else {
+        const uint32_t T = std::max<uint32_t>(1u, desc.T);
+        const uint8_t t_dim = static_cast<uint8_t>(log2_pow2_u32(T));
+        meta.t_dim = t_dim;
+        meta.bulk_r = desc.bulk_r;
+        uint8_t fl = (desc.is_highrate ? kUpdHighRate : 0u) |
+                     (desc.has_spillover ? kUpdSpill : 0u);
+        bool have_mini = false;
+        const void* mini_inv = nullptr;
+        const void* mini_surv = nullptr;
+        bool mini_tw = false;
+        if (desc.use_minilch) {
+            if (meta.bits == 8u && desc.spill_mini_lam_surv_8 && desc.spill_mini_inv_lam_d_8) {
+                have_mini = true;
+                mini_surv = desc.spill_mini_lam_surv_8;
+                mini_inv = desc.spill_mini_inv_lam_d_8;
+            } else if (meta.bits == 16u) {
+                if (desc.spill_mini_lam_surv_16 && desc.spill_mini_inv_lam_d_16) {
+                    have_mini = true;
+                    mini_surv = desc.spill_mini_lam_surv_16;
+                    mini_inv = desc.spill_mini_inv_lam_d_16;
+                } else if (desc.spill_mini_lam_surv_16_tw && desc.spill_mini_inv_lam_d_16_tw) {
+                    have_mini = true;
+                    mini_tw = true;
+                    mini_surv = desc.spill_mini_lam_surv_16_tw;
+                    mini_inv = desc.spill_mini_inv_lam_d_16_tw;
+                }
+            } else if (meta.bits == 32u && desc.spill_mini_lam_surv_32 && desc.spill_mini_inv_lam_d_32) {
+                have_mini = true;
+                mini_surv = desc.spill_mini_lam_surv_32;
+                mini_inv = desc.spill_mini_inv_lam_d_32;
+            }
+        }
+        if (have_mini) fl |= kUpdHaveMini;
+        if (mini_tw) fl |= kUpdMini16Tw;
+        meta.flags = fl;
+        meta.mat_or_mini = mini_inv;
+
+        const FieldOps f = FieldOps::make(meta.bits, meta.alpha, meta.beta);
+        const uint32_t cd = !desc.is_highrate
+                                ? shard_index
+                                : ((!desc.has_spillover || shard_index < desc.bulk_k)
+                                       ? (T + shard_index)
+                                       : (R + (shard_index - desc.bulk_k)));
+        const uint32_t ad = cantor_point(meta.bits, cd);
+        meta.ad = ad;
+        auto mini_surv_at = [&](uint32_t idx) noexcept -> uint32_t {
+            if (meta.bits == 8u) return static_cast<const uint8_t*>(mini_surv)[idx];
+            if (meta.bits == 16u) {
+                if (mini_tw) {
+                    const TowerTwiddle& tw = static_cast<const TowerTwiddle*>(mini_surv)[idx];
+                    return tower_pack(tw.k0, static_cast<uint8_t>(tw.k0 ^ tw.k2));
+                }
+                return static_cast<const uint16_t*>(mini_surv)[idx];
+            }
+            return static_cast<const uint32_t*>(mini_surv)[idx];
+        };
+        if (!desc.has_spillover) {
+            if (desc.is_highrate) {
+                const uint32_t blk = cd / T;
+                meta.tf = eval_cantor_s_k(f, t_dim, cantor_point(meta.bits, blk * T));
+            } else {
+                meta.tf = 1u;
+            }
+        } else {
+            const DyadicInterval qd_di =
+                DyadicInterval::decompose(desc.is_highrate ? R : K, T);
+            if (desc.is_highrate) {
+                if (cd < T) {
+                    meta.tf = have_mini ? mini_surv_at(cd - R)
+                                        : f.inv(qd_di.eval_cantor(f, cd, true));
+                } else {
+                    const uint32_t qd_d = qd_di.eval_cantor(f, cd, false);
+                    meta.tf = f.div(eval_cantor_s_k(f, t_dim, ad), qd_d);
+                }
+            } else {
+                meta.tf = have_mini ? mini_surv_at(shard_index)
+                                    : qd_di.eval_cantor(f, shard_index, false);
+            }
+        }
+    }
+    (void)fill_g;
+    return true;
+}
+
+
+
+static inline void tiny_dispatch_scale_row(const UpdateParityTinyMeta& meta,
+                                           const ShardECKernelTable& kt,
+                                           uint8_t* dst,
+                                           const uint8_t* src,
+                                           size_t len,
+                                           uint32_t c,
+                                           bool xor_acc) noexcept {
+    if (meta.bits == 8u) {
+        kt.scale_gf8(dst, src, len, static_cast<uint8_t>(c), xor_acc);
+    } else if (meta.bits == 16u) {
+        kt.scale_gf16(dst, src, len, static_cast<uint16_t>(c), meta.alpha, meta.planar_altmap, xor_acc);
+    } else {
+        kt.scale_gf32(dst, src, len, c, meta.alpha, meta.beta, xor_acc);
+    }
+}
+
+static inline void tiny_dispatch_scale4_row(const UpdateParityTinyMeta& meta,
+                                            const ShardECKernelTable& kt,
+                                            uint8_t* const* dsts,
+                                            const uint32_t* cs,
+                                            const uint8_t* src,
+                                            size_t len,
+                                            bool xor_acc) noexcept {
+    if (meta.bits == 8u && kt.scale4_gf8 != nullptr) {
+        const uint8_t c8[4] = {
+            static_cast<uint8_t>(cs[0]), static_cast<uint8_t>(cs[1]),
+            static_cast<uint8_t>(cs[2]), static_cast<uint8_t>(cs[3])
+        };
+        kt.scale4_gf8(dsts, c8, 4u, src, len, xor_acc);
+        return;
+    }
+    if (meta.bits == 16u && kt.scale4_gf16 != nullptr) {
+        const uint16_t c16[4] = {
+            static_cast<uint16_t>(cs[0]), static_cast<uint16_t>(cs[1]),
+            static_cast<uint16_t>(cs[2]), static_cast<uint16_t>(cs[3])
+        };
+        kt.scale4_gf16(dsts, c16, 4u, src, len, meta.alpha, meta.planar_altmap, xor_acc);
+        return;
+    }
+    if (meta.bits == 32u && kt.scale4_gf32 != nullptr) {
+        kt.scale4_gf32(dsts, cs, 4u, src, len, meta.alpha, meta.beta, xor_acc);
+        return;
+    }
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        if (cs[k] != 0u) {
+            tiny_dispatch_scale_row(meta, kt, dsts[k], src, len, cs[k], xor_acc);
+        } else if (!xor_acc) {
+            std::memset(dsts[k], 0, len);
+        }
+    }
+}
+
+static inline void tiny_apply_strip_rows_inline(const UpdateParityTinyMeta& meta,
+                                                const ShardECKernelTable& kt,
+                                                uint32_t shard_index,
+                                                void* const* recovery_data,
+                                                size_t off,
+                                                size_t take,
+                                                uint32_t r_lo,
+                                                uint32_t r_hi,
+                                                const uint8_t* delta_buf) noexcept {
+    uint32_t r = r_lo;
+    while (r + 4u <= r_hi) {
+        uint8_t* dsts[4] = {
+            static_cast<uint8_t*>(recovery_data[r + 0u]) + off,
+            static_cast<uint8_t*>(recovery_data[r + 1u]) + off,
+            static_cast<uint8_t*>(recovery_data[r + 2u]) + off,
+            static_cast<uint8_t*>(recovery_data[r + 3u]) + off
+        };
+        uint32_t cs[4];
+        eval_update_g_window_pure(meta, shard_index, r, 4u, cs);
+        tiny_dispatch_scale4_row(meta, kt, dsts, cs, delta_buf, take, /*xor_acc=*/true);
+        r += 4u;
+    }
+    if (r < r_hi) {
+        const uint32_t rem = r_hi - r;
+        uint32_t cs[4]{};
+        eval_update_g_window_pure(meta, shard_index, r, rem, cs);
+        for (uint32_t i = 0u; i < rem; ++i) {
+            if (cs[i] != 0u) {
+                tiny_dispatch_scale_row(meta, kt,
+                                        static_cast<uint8_t*>(recovery_data[r + i]) + off,
+                                        delta_buf, take, cs[i], /*xor_acc=*/true);
+            }
+        }
+    }
+}
+
+
+
+
+
+struct UpdPreflightSlot {
+    const void* old_data;
+    const void* new_data;
+    void* const* recovery_data;
+    size_t buffer_bytes;
+    uint32_t K;
+    uint32_t R;
+    uint32_t shard_index;
+    uint32_t pad0;
+};
+static_assert(sizeof(UpdPreflightSlot) == size_t{48u}, "Matches UpdateParityTinyMeta");
+
+union UpdSlot56 {
+    UpdPreflightSlot pre;
+    UpdateParityTinyMeta meta;
+    UpdSlot56() noexcept : pre{} {}
+};
+
+static CHEETAH_NOINLINE void query_upd_gran_and_span(const IErasureCodec* codec,
+                                                     size_t& out_gran,
+                                                     overlap::ByteSpan& out_span) noexcept {
+    out_gran = codec->shard_size_granularity();
+    out_span = codec->object_span();
+}
+
+static CHEETAH_NOINLINE CheetahResult preflight_upd_slot(const IErasureCodec* codec,
+                                                         const UpdPreflightSlot* p) noexcept {
+    if (codec == nullptr) return CHEETAH_INVALID_ARGUMENT;
+    size_t gran = 1u;
+    overlap::ByteSpan c_span{};
+    query_upd_gran_and_span(codec, gran, c_span);
+    return validate_update_parity_delta_args(
+        gran, c_span, p->K, p->R, p->shard_index, p->buffer_bytes,
+        p->old_data, p->new_data, p->recovery_data);
+}
+
+static CHEETAH_NOINLINE bool init_update_tiny_from_slot_pure(const ShardECWireDescriptor& desc,
+                                                             UpdSlot56* s) noexcept {
+    const uint32_t K = s->pre.K;
+    const uint32_t R = s->pre.R;
+    const uint32_t si = s->pre.shard_index;
+    const size_t buf_bytes = s->pre.buffer_bytes;
+    s->meta = UpdateParityTinyMeta{};
+    if (!init_update_tiny_from_desc(desc, K, R, si, false, s->meta)) return false;
+    s->meta.buffer_bytes = buf_bytes;
+    return true;
+}
+
+static CHEETAH_NOINLINE bool fill_upd_meta_slot(const IErasureCodec* codec,
+                                                UpdSlot56* s) noexcept {
+    const ShardECWireDescriptor desc = codec->describe_shard_ec();
+    return init_update_tiny_from_slot_pure(desc, s);
+}
+
+static CHEETAH_NOINLINE uint32_t eval_single_g_pure(const UpdateParityTinyMeta& m,
+                                                    uint32_t r) noexcept {
+    uint32_t g_rj = 0u;
+    eval_update_g_window_pure(m, m.shard_index, r, 1u, &g_rj);
+    return g_rj;
+}
+
+struct UpdMtDispCtx {
+    const UpdateParityTinyMeta* meta;
+    const ShardECKernelTable* kt;
+    const uint8_t* old_u8;
+    const uint8_t* new_u8;
+    void* const* recovery_data;
+    size_t bulk_bytes;
+    bool by_strip;
+};
+
+static CHEETAH_NOINLINE void exec_upd_mt_worker(const UpdMtDispCtx* c,
+                                                uint32_t tid,
+                                                uint32_t nthr) noexcept {
+    const size_t bulk_bytes = c->bulk_bytes;
+    const size_t num_strips = (bulk_bytes + size_t{127u}) >> 7u;
+    alignas(16) uint8_t delta_buf[128];
+    if (c->by_strip) {
+        const size_t s_lo = (num_strips * tid) / nthr;
+        const size_t s_hi = (num_strips * (tid + 1u)) / nthr;
+        for (size_t si = s_lo; si < s_hi; ++si) {
+            const size_t off = si * size_t{128u};
+            const size_t take = std::min<size_t>(size_t{128u}, bulk_bytes - off);
+            c->kt->mem_xor3(delta_buf, c->old_u8 + off, c->new_u8 + off, take);
+            if (c->kt->or_reduce(delta_buf, take) != 0u) {
+                tiny_apply_strip_rows_inline(*c->meta, *c->kt, c->meta->shard_index,
+                                             c->recovery_data, off, take, 0u, c->meta->R, delta_buf);
+            }
+        }
+        return;
+    }
+    const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(c->meta->R) * tid) / nthr);
+    const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(c->meta->R) * (tid + 1u)) / nthr);
+    if (r_lo >= r_hi) return;
+    for (size_t off = 0u; off < bulk_bytes; off += size_t{128u}) {
+        const size_t take = std::min<size_t>(size_t{128u}, bulk_bytes - off);
+        c->kt->mem_xor3(delta_buf, c->old_u8 + off, c->new_u8 + off, take);
+        if (c->kt->or_reduce(delta_buf, take) != 0u) {
+            tiny_apply_strip_rows_inline(*c->meta, *c->kt, c->meta->shard_index,
+                                         c->recovery_data, off, take, r_lo, r_hi, delta_buf);
+        }
+    }
+}
+
+static CHEETAH_NOINLINE void dispatch_upd_mt_6reg(const UpdateParityTinyMeta* m,
+                                                  const ShardECKernelTable* kt,
+                                                  const uint8_t* old_u8,
+                                                  const uint8_t* new_u8,
+                                                  void* const* recovery_data,
+                                                  PinnedThreadPool* pool) noexcept {
+    const size_t bulk_bytes = m->buffer_bytes & ~(static_cast<size_t>(m->pkt_val()) - size_t{1u});
+    const uint64_t total_bytes = sat_mul_u64(static_cast<uint64_t>(m->R), bulk_bytes);
+    const uint32_t cap_nt =
+        shard_ec_thread_cap(total_bytes, pool, uint64_t{262144u}, uint64_t{65536u});
+    const size_t num_strips = (bulk_bytes + size_t{127u}) >> 7u;
+    const uint32_t row_nt = std::min<uint32_t>(cap_nt, (m->R + 3u) / 4u);
+    const bool by_strip = (num_strips >= static_cast<size_t>(cap_nt));
+    const UpdMtDispCtx dc{m, kt, old_u8, new_u8, recovery_data, bulk_bytes, by_strip};
+    struct UpdTask {
+        const UpdMtDispCtx* ctx;
+        void operator()(uint32_t tid, uint32_t nthr, const ThreadContext&) const noexcept {
+            exec_upd_mt_worker(ctx, tid, nthr);
+        }
+    };
+    pool->dispatch_subset(by_strip ? cap_nt : row_nt, UpdTask{&dc});
+}
+
+static CHEETAH_NOINLINE void run_upd_1t_pkt64_5reg(const UpdateParityTinyMeta* m,
+                                                   const ShardECKernelTable* kt,
+                                                   const uint8_t* old_u8,
+                                                   const uint8_t* new_u8,
+                                                   void* const* recovery_data) noexcept {
+    const size_t bulk_bytes = m->buffer_bytes & ~size_t{63u};
+    alignas(16) uint8_t delta_pkt[64];
+    for (size_t off = 0u; off < bulk_bytes; off += size_t{64u}) {
+        kt->mem_xor3(delta_pkt, old_u8 + off, new_u8 + off, size_t{64u});
+        if (kt->or_reduce(delta_pkt, size_t{64u}) != 0u) {
+            tiny_apply_strip_rows_inline(*m, *kt, m->shard_index,
+                                         recovery_data, off, size_t{64u}, 0u, m->R, delta_pkt);
+        }
+    }
+}
+
+static CHEETAH_NOINLINE void run_upd_1t_pkt128_5reg(const UpdateParityTinyMeta* m,
+                                                    const ShardECKernelTable* kt,
+                                                    const uint8_t* old_u8,
+                                                    const uint8_t* new_u8,
+                                                    void* const* recovery_data) noexcept {
+    const size_t bulk_bytes = m->buffer_bytes & ~size_t{127u};
+    const uint8_t alpha = m->alpha;
+    const uint16_t beta = m->beta;
+    const uint32_t R = m->R;
+    for (uint32_t r = 0u; r < R; ++r) {
+        const uint32_t g_rj = eval_single_g_pure(*m, r);
+        if (g_rj == 0u) continue;
+        auto* rec_r = static_cast<uint8_t*>(recovery_data[r]);
+        for (size_t off = 0u; off < bulk_bytes; off += size_t{128u}) {
+            if (std::memcmp(old_u8 + off, new_u8 + off, size_t{128u}) != 0) {
+                kt->scale_gf32(rec_r + off, old_u8 + off, size_t{128u}, g_rj, alpha, beta, true);
+                kt->scale_gf32(rec_r + off, new_u8 + off, size_t{128u}, g_rj, alpha, beta, true);
+            }
+        }
+    }
+}
+
+static CHEETAH_NOINLINE uint8_t classify_upd_exec_mode_pure(const UpdateParityTinyMeta* m,
+                                                            PinnedThreadPool* pool) noexcept {
+    const size_t pkt = m->pkt_val();
+    const size_t bulk_bytes = m->buffer_bytes & ~(pkt - size_t{1u});
+    const uint8_t tail_bit = ((m->buffer_bytes & (pkt - size_t{1u})) != 0u) ? uint8_t{4u} : uint8_t{0u};
+    if (bulk_bytes == 0u) return tail_bit;
+    const uint64_t total_bytes = sat_mul_u64(static_cast<uint64_t>(m->R), bulk_bytes);
+    const uint32_t cap_nt =
+        shard_ec_thread_cap(total_bytes, pool, uint64_t{262144u}, uint64_t{65536u});
+    const size_t num_strips = (bulk_bytes + size_t{127u}) >> 7u;
+    const uint32_t row_nt = std::min<uint32_t>(cap_nt, (m->R + 3u) / 4u);
+    if (cap_nt > 1u && (num_strips >= static_cast<size_t>(cap_nt) || row_nt > 1u)) {
+        return static_cast<uint8_t>(tail_bit | 1u);
+    }
+    return static_cast<uint8_t>(tail_bit | ((pkt == size_t{64u}) ? 2u : 3u));
+}
+
+// Pure ind=0 scalar tail updater (0 indirect calls => 0 edges into BIG_SCC!).
+static CHEETAH_NOINLINE void run_upd_tail_pure_4reg(const UpdateParityTinyMeta* m,
+                                                    const uint8_t* old_u8,
+                                                    const uint8_t* new_u8,
+                                                    void* const* recovery_data) noexcept {
+    const size_t pkt = m->pkt_val();
+    const size_t bulk_bytes = m->buffer_bytes & ~(pkt - size_t{1u});
+    const size_t tail_bytes = m->buffer_bytes - bulk_bytes;
+    const ShardTailLayout tl = make_shard_tail_layout(
+        tail_bytes, m->sym_bytes_val(), static_cast<uint8_t>(pkt), m->planar_altmap);
+    alignas(16) uint8_t base_delta[128];
+    alignas(16) uint8_t scaled_pkt[128];
+    stage_tail_in(base_delta, old_u8 + bulk_bytes, tl);
+    stage_tail_in(scaled_pkt, new_u8 + bulk_bytes, tl);
+    uint64_t any = 0u;
+    for (size_t i = 0u; i < pkt; ++i) {
+        base_delta[i] ^= scaled_pkt[i];
+        any |= base_delta[i];
+    }
+    if (any == 0u) return;
+    const FieldOps f = FieldOps::make(m->bits, m->alpha, m->beta);
+    for (uint32_t r = 0u; r < m->R; ++r) {
+        const uint32_t g_rj = eval_single_g_pure(*m, r);
+        if (g_rj == 0u) continue;
+        if (m->bits == 8u) {
+            for (size_t k = 0u; k < 64u; ++k) {
+                scaled_pkt[k] = static_cast<uint8_t>(f.mul(base_delta[k], g_rj));
+            }
+        } else if (m->bits == 16u) {
+            if (m->planar_altmap) {
+                for (size_t k = 0u; k < 32u; ++k) {
+                    const uint32_t v = tower_pack(base_delta[k], base_delta[32u + k]);
+                    const uint32_t p = f.mul(v, g_rj);
+                    scaled_pkt[k] = tower_lo(static_cast<uint16_t>(p));
+                    scaled_pkt[32u + k] = tower_hi(static_cast<uint16_t>(p));
+                }
+            } else {
+                for (size_t k = 0u; k < 32u; ++k) {
+                    const uint32_t v = tower_pack(base_delta[2u * k], base_delta[2u * k + 1u]);
+                    const uint32_t p = f.mul(v, g_rj);
+                    scaled_pkt[2u * k] = tower_lo(static_cast<uint16_t>(p));
+                    scaled_pkt[2u * k + 1u] = tower_hi(static_cast<uint16_t>(p));
+                }
+            }
+        } else {
+            for (size_t k = 0u; k < 32u; ++k) {
+                const uint32_t v = static_cast<uint32_t>(base_delta[k]) |
+                                   (static_cast<uint32_t>(base_delta[32u + k]) << 8u) |
+                                   (static_cast<uint32_t>(base_delta[64u + k]) << 16u) |
+                                   (static_cast<uint32_t>(base_delta[96u + k]) << 24u);
+                const uint32_t p = f.mul(v, g_rj);
+                scaled_pkt[k] = static_cast<uint8_t>(p & 0xFFu);
+                scaled_pkt[32u + k] = static_cast<uint8_t>((p >> 8u) & 0xFFu);
+                scaled_pkt[64u + k] = static_cast<uint8_t>((p >> 16u) & 0xFFu);
+                scaled_pkt[96u + k] = static_cast<uint8_t>((p >> 24u) & 0xFFu);
+            }
+        }
+        xor_tail_out(static_cast<uint8_t*>(recovery_data[r]) + bulk_bytes, scaled_pkt, tl);
+    }
+}
+
+CheetahResult update_parity_delta(const IErasureCodec* codec,
+                                  uint32_t K,
+                                  uint32_t R,
+                                  CheetahCpuIsa resolved_isa,
+                                  uint32_t shard_index,
+                                  size_t buffer_bytes,
+                                  const void* old_data,
+                                  const void* new_data,
+                                  void* const* recovery_data,
+                                  PinnedThreadPool* pool) noexcept {
+    UpdSlot56 slot{};
+    slot.pre = UpdPreflightSlot{
+        old_data, new_data, recovery_data, buffer_bytes, K, R, shard_index, 0u
+    };
+    if (const CheetahResult vrc = preflight_upd_slot(codec, &slot.pre); vrc != CHEETAH_SUCCESS) {
+        return vrc;
+    }
+    if (!fill_upd_meta_slot(codec, &slot)) {
         return CHEETAH_UNSUPPORTED;
     }
-    ShardECModel model{};
-    model.init(desc);
-
-    // Identical source pointers -> guaranteed zero delta after full validation.
     if (old_data == new_data) {
         return CHEETAH_SUCCESS;
     }
-
+    const uint8_t mflags = classify_upd_exec_mode_pure(&slot.meta, pool);
+    const uint8_t mode = static_cast<uint8_t>(mflags & 3u);
     const ShardECKernelTable& kt = get_shard_ec_kernels(static_cast<uint32_t>(resolved_isa));
-    const uint8_t* old_u8 = static_cast<const uint8_t*>(old_data);
-    const uint8_t* new_u8 = static_cast<const uint8_t*>(new_data);
-    const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
-    const size_t chunk_cap = (size_t{4096u} / pkt) * pkt;
-
-    // Pre-cache generator column `G[r, shard_index]` on stack for `R <= 1024` (0 heap allocs!).
-    std::array<uint32_t, 1024> g_col_stack{};
-    const bool use_g_cache = (R <= 1024u);
-    if (use_g_cache) {
-        if (model.is_direct) {
-            for (uint32_t r = 0u; r < R; ++r) {
-                g_col_stack[r] = model.g_entry(r, shard_index);
-            }
-        } else {
-            // Batch-inverted LCH column evaluation: 1 inversion per 64 parity rows!
-            uint32_t ad = 0u;
-            uint32_t tf = 0u;
-            model.prepare_lch_target_factors(&shard_index, 1u, &ad, &tf);
-            constexpr uint32_t kBatch = 64u;
-            std::array<uint32_t, kBatch> diffs{};
-            std::array<uint32_t, kBatch> invs{};
-            std::array<uint32_t, kBatch> scr{};
-            for (uint32_t r0 = 0u; r0 < R; r0 += kBatch) {
-                const uint32_t cnt = std::min<uint32_t>(kBatch, R - r0);
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    diffs[i] = model.alpha_of(K + r0 + i) ^ ad;
-                }
-                model.f.batch_inv(diffs.data(), invs.data(), scr.data(), cnt);
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    const uint32_t rf = model.lch_row_factor(r0 + i);
-                    g_col_stack[r0 + i] = model.f.mul(model.f.mul(tf, rf), invs[i]);
-                }
-            }
-        }
+    const auto* old_u8 = static_cast<const uint8_t*>(old_data);
+    const auto* new_u8 = static_cast<const uint8_t*>(new_data);
+    if (mode == 1u) {
+        dispatch_upd_mt_6reg(&slot.meta, &kt, old_u8, new_u8, recovery_data, pool);
+    } else if (mode == 2u) {
+        run_upd_1t_pkt64_5reg(&slot.meta, &kt, old_u8, new_u8, recovery_data);
+    } else if (mode == 3u) {
+        run_upd_1t_pkt128_5reg(&slot.meta, &kt, old_u8, new_u8, recovery_data);
     }
-
-    auto apply_strip_rows = [&](size_t off, size_t take, uint32_t r_lo, uint32_t r_hi,
-                                const uint8_t* delta_buf) noexcept {
-        uint32_t r = r_lo;
-        while (r + 4u <= r_hi) {
-            uint8_t* dsts[4] = {
-                static_cast<uint8_t*>(recovery_data[r + 0u]) + off,
-                static_cast<uint8_t*>(recovery_data[r + 1u]) + off,
-                static_cast<uint8_t*>(recovery_data[r + 2u]) + off,
-                static_cast<uint8_t*>(recovery_data[r + 3u]) + off
-            };
-            const uint32_t cs[4] = {
-                use_g_cache ? g_col_stack[r + 0u] : model.g_entry(r + 0u, shard_index),
-                use_g_cache ? g_col_stack[r + 1u] : model.g_entry(r + 1u, shard_index),
-                use_g_cache ? g_col_stack[r + 2u] : model.g_entry(r + 2u, shard_index),
-                use_g_cache ? g_col_stack[r + 3u] : model.g_entry(r + 3u, shard_index)
-            };
-            dispatch_scale4_row(model, kt, dsts, cs, 4u, delta_buf, take, /*xor_acc=*/true);
-            r += 4u;
-        }
-        for (; r < r_hi; ++r) {
-            const uint32_t g_rj =
-                use_g_cache ? g_col_stack[r] : model.g_entry(r, shard_index);
-            if (g_rj != 0u) {
-                dispatch_scale_row(model, kt,
-                                   static_cast<uint8_t*>(recovery_data[r]) + off,
-                                   delta_buf, take, g_rj, /*xor_acc=*/true);
-            }
-        }
-    };
-
-    // M-CH-5D: Single-barrier outer parallelization + 4-row fused `scale4` parity update!
-    const size_t num_strips = (buffer_bytes + chunk_cap - 1u) / chunk_cap;
-    const uint64_t total_bytes = sat_mul_u64(static_cast<uint64_t>(R), buffer_bytes);
-    const uint32_t cap_nt =
-        shard_ec_thread_cap(total_bytes, pool, uint64_t{262144u}, uint64_t{65536u});
-    if (cap_nt > 1u) {
-        if (num_strips >= static_cast<size_t>(cap_nt)) {
-            pool->dispatch_subset(cap_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                alignas(64) uint8_t delta_buf[4096];
-                const size_t s_lo = (num_strips * tid) / nthr;
-                const size_t s_hi = (num_strips * (tid + 1u)) / nthr;
-                for (size_t si = s_lo; si < s_hi; ++si) {
-                    const size_t off = si * chunk_cap;
-                    const size_t take = std::min<size_t>(chunk_cap, buffer_bytes - off);
-                    kt.mem_xor3(delta_buf, old_u8 + off, new_u8 + off, take);
-                    if (kt.or_reduce(delta_buf, take) != 0u) {
-                        apply_strip_rows(off, take, 0u, R, delta_buf);
-                    }
-                }
-            });
-            return CHEETAH_SUCCESS;
-        }
-        const uint32_t nt = std::min<uint32_t>(cap_nt, (R + 3u) / 4u);
-        if (nt > 1u) {
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                const uint32_t r_lo =
-                    static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
-                const uint32_t r_hi =
-                    static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
-                if (r_lo >= r_hi) return;
-                alignas(64) uint8_t delta_buf[4096];
-                for (size_t off = 0u; off < buffer_bytes; off += chunk_cap) {
-                    const size_t take = std::min<size_t>(chunk_cap, buffer_bytes - off);
-                    kt.mem_xor3(delta_buf, old_u8 + off, new_u8 + off, take);
-                    if (kt.or_reduce(delta_buf, take) != 0u) {
-                        apply_strip_rows(off, take, r_lo, r_hi, delta_buf);
-                    }
-                }
-            });
-            return CHEETAH_SUCCESS;
-        }
-    }
-
-    alignas(64) uint8_t delta_buf[4096];
-    for (size_t off = 0u; off < buffer_bytes;) {
-        const size_t take = std::min<size_t>(chunk_cap, buffer_bytes - off);
-        kt.mem_xor3(delta_buf, old_u8 + off, new_u8 + off, take);
-        if (kt.or_reduce(delta_buf, take) != 0u) {
-            apply_strip_rows(off, take, 0u, R, delta_buf);
-        }
-        off += take;
+    if ((mflags & 4u) != 0u) {
+        run_upd_tail_pure_4reg(&slot.meta, old_u8, new_u8, recovery_data);
     }
     return CHEETAH_SUCCESS;
 }
