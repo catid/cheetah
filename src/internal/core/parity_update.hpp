@@ -11,6 +11,7 @@
 
 #include "cheetah.h"
 #include "core/codec_api.hpp"
+#include "shard_ec/shard_ec_kernels.hpp"
 
 namespace cheetah_core::parity_update {
 
@@ -86,5 +87,20 @@ CheetahResult execute_plan_update_parity_batch(const IErasureCodec* codec,
                                                size_t workspace_bytes,
                                                PinnedThreadPool* pool,
                                                std::mutex* pool_mutex) noexcept;
+
+
+namespace detail_pu_leaf {
+overlap::ByteSpan pu_codec_object_span(const IErasureCodec* codec) noexcept;
+ShardECWireDescriptor pu_codec_describe(const IErasureCodec* codec) noexcept;
+uint32_t pu_codec_symbol_bits(const IErasureCodec* codec) noexcept;
+void pu_kt_mem_xor(const shard_ec::ShardECKernelTable& kt, uint8_t* dst, const uint8_t* src, size_t len) noexcept;
+void pu_kt_mem_xor3(const shard_ec::ShardECKernelTable& kt, uint8_t* dst, const uint8_t* a, const uint8_t* b, size_t len) noexcept;
+void pu_kt_mem_xor_acc2(const shard_ec::ShardECKernelTable& kt, uint8_t* dst, const uint8_t* a, const uint8_t* b, size_t len) noexcept;
+uint32_t pu_kt_or_reduce(const shard_ec::ShardECKernelTable& kt, const uint8_t* buf, size_t len) noexcept;
+void pu_kt_scale1_acc(const ShardECWireDescriptor& desc, const shard_ec::ShardECKernelTable& kt,
+                      uint8_t* dst, const uint8_t* src, size_t len, uint32_t c) noexcept;
+void pu_kt_scale4_acc(const ShardECWireDescriptor& desc, const shard_ec::ShardECKernelTable& kt,
+                      uint8_t* const dsts[4], const uint32_t cs[4], const uint8_t* src, size_t len) noexcept;
+}  // namespace detail_pu_leaf
 
 }  // namespace cheetah_core::parity_update

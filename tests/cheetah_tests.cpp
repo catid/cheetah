@@ -7911,6 +7911,384 @@ void test_v11_arbitrary_s_and_guard_pages() {
                 host_isas.size());
 }
 
+
+void test_v11_cross_track_parity_updates() {
+    std::vector<CheetahCpuIsa> host_isas;
+    for (CheetahCpuIsa isa : {
+             CHEETAH_ISA_SCALAR,
+             CHEETAH_ISA_SSSE3,
+             CHEETAH_ISA_AVX2,
+             CHEETAH_ISA_AVX2_GFNI,
+             CHEETAH_ISA_AVX512,
+             CHEETAH_ISA_AVX512_GFNI,
+             CHEETAH_ISA_NEON,
+         }) {
+        CheetahOptions probe = cheetah_options_default();
+        probe.cpu_isa = isa;
+        CheetahPlan* p = nullptr;
+        const CheetahResult rc = cheetah_plan_create(8u, 4u, 256u, &probe, &p);
+        if (rc == CHEETAH_SUCCESS) {
+            host_isas.push_back(isa);
+            cheetah_plan_destroy(p);
+        } else {
+            CHECK(rc == CHEETAH_PLATFORM_UNSUPPORTED);
+        }
+    }
+    CHECK(!host_isas.empty() && host_isas.front() == CHEETAH_ISA_SCALAR);
+
+    auto fill_det = [](uint8_t* p, size_t n, uint64_t seed) {
+        uint64_t st = seed ^ 0x9E3779B97F4A7C15ULL;
+        for (size_t i = 0; i < n; ++i) {
+            st ^= st >> 12;
+            st ^= st << 25;
+            st ^= st >> 27;
+            p[i] = static_cast<uint8_t>((st * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+    };
+
+    // 1. Cross-ISA x (1T, 4T) x arbitrary S % g == 0 x unaligned PROT_NONE end-guarded
+    //    zero-workspace (R <= 64, U <= 4), RAID-5 (R == 1), AND wide-tier (U > 4 & R > 64 & U > 32)!
+    struct UpdateCase {
+        CheetahEngine eng;
+        uint32_t K;
+        uint32_t R;
+        uint32_t U;
+        size_t S;
+        uint32_t nt;
+    };
+    const UpdateCase ucases[] = {
+        // RAID-5 1-pass ternary-XOR fastpath (1T & 4T, tiny/odd/multi-tile)
+        {CHEETAH_ENGINE_DIRECT,    8u,   1u,  1u, 1u,    1u},
+        {CHEETAH_ENGINE_DIRECT,    8u,   1u,  4u, 63u,   1u},
+        {CHEETAH_ENGINE_DIRECT,    8u,   1u,  6u, 923u,  1u},
+        {CHEETAH_ENGINE_DIRECT,    12u,  1u,  7u, 8195u, 4u},
+        // GF(2^8) Direct & LCH zero-workspace (U <= 4, R <= 64) on odd/prime/Solana S
+        {CHEETAH_ENGINE_DIRECT,    4u,   2u,  3u, 65u,   1u},
+        {CHEETAH_ENGINE_DIRECT,    10u,  6u,  4u, 987u,  1u},
+        {CHEETAH_ENGINE_DIRECT,    10u,  6u,  4u, 4097u, 4u},
+        {CHEETAH_ENGINE_GF256_LCH, 32u,  32u, 4u, 1u,    1u},
+        {CHEETAH_ENGINE_GF256_LCH, 32u,  32u, 4u, 923u,  1u},
+        {CHEETAH_ENGINE_GF256_LCH, 32u,  32u, 4u, 1228u, 4u},
+        {CHEETAH_ENGINE_GF256_LCH, 40u,  12u, 4u, 4097u, 4u},
+        // GF(2^8) Wide-tier (U > 4 and R > 64 and U > 32 multi-chunk!)
+        {CHEETAH_ENGINE_GF256_LCH, 32u,  32u, 9u,  923u,  1u},
+        {CHEETAH_ENGINE_GF256_LCH, 32u,  32u, 9u,  8195u, 4u},
+        {CHEETAH_ENGINE_GF256_LCH, 180u, 70u, 35u, 987u,  4u},
+        // GF(2^16) Direct & Tower LCH (zero-workspace U <= 4 AND wide-tier R = 80 > 64, U = 7 > 4!)
+        {CHEETAH_ENGINE_DIRECT,    200u, 12u, 4u, 66u,   1u},
+        {CHEETAH_ENGINE_TOWER_LCH, 300u, 20u, 4u, 2u,    1u},
+        {CHEETAH_ENGINE_TOWER_LCH, 300u, 20u, 4u, 986u,  1u},
+        {CHEETAH_ENGINE_TOWER_LCH, 300u, 20u, 6u, 4098u, 4u},
+        {CHEETAH_ENGINE_TOWER_LCH, 200u, 80u, 7u, 986u,  4u},
+        {CHEETAH_ENGINE_TOWER_LCH, 200u, 80u, 7u, 4098u, 4u},
+    };
+
+    for (CheetahCpuIsa isa : host_isas) {
+        for (const auto& uc : ucases) {
+            CheetahOptions opts = cheetah_options_default();
+            opts.engine = uc.eng;
+            opts.cpu_isa = isa;
+            opts.num_threads = uc.nt;
+            CheetahPlan* plan = nullptr;
+            CHECK(cheetah_plan_create(uc.K, uc.R, 128u, &opts, &plan) == CHEETAH_SUCCESS);
+            const size_t g = cheetah_plan_granularity(plan);
+            CHECK((uc.S % g) == 0u);
+
+            const size_t ews_b = cheetah_plan_workspace_bytes(plan, uc.S);
+            const size_t uws_b = cheetah_plan_update_workspace_bytes(plan, uc.S, uc.U);
+            const size_t cws_b = cheetah_plan_correct_workspace_bytes(plan, uc.S);
+            if (uc.R <= 64u && uc.U <= 4u) {
+                CHECK(uws_b == 0u);
+            } else {
+                CHECK(uws_b > 0u);
+            }
+
+            cheetah::AlignedBuffer ews(ews_b ? ews_b : 64u);
+            cheetah::AlignedBuffer uws(uws_b ? uws_b : 64u);
+            cheetah::AlignedBuffer cws(cws_b ? cws_b : 64u);
+
+            std::vector<std::vector<uint8_t>> data_vec(uc.K, std::vector<uint8_t>(uc.S));
+            std::vector<const void*> data_ptrs(uc.K);
+            for (uint32_t i = 0; i < uc.K; ++i) {
+                fill_det(data_vec[i].data(), uc.S, (uint64_t(isa) << 40) ^ (uint64_t(uc.K) << 20) ^ i);
+                data_ptrs[i] = data_vec[i].data();
+            }
+
+            // Allocate unaligned PROT_NONE end-adjacent guarded parity shards!
+            std::vector<V11GuardedBuf> par_guarded(uc.R);
+            std::vector<void*> par_ptrs(uc.R);
+            std::vector<std::vector<uint8_t>> par_ref(uc.R, std::vector<uint8_t>(uc.S));
+            std::vector<void*> par_ref_ptrs(uc.R);
+            for (uint32_t r = 0; r < uc.R; ++r) {
+                par_guarded[r].init(uc.S, V11GuardMode::EndAdjacent, 0u);
+                par_ptrs[r] = par_guarded[r].ptr;
+                par_ref_ptrs[r] = par_ref[r].data();
+            }
+
+            CHECK(cheetah_plan_encode(plan, uc.S, data_ptrs.data(), par_ptrs.data(),
+                                      ews_b ? ews.data() : nullptr, ews_b) == CHEETAH_SUCCESS);
+
+            // Build strictly ascending mixed REPLACE + DELTA + (old==new) + zero-delta batch
+            // in PROT_NONE end-adjacent PROT_READ input buffers!
+            std::vector<uint32_t> chosen;
+            chosen.reserve(uc.U);
+            for (uint32_t u = 0; u < uc.U; ++u) {
+                const uint32_t idx = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(u) * uc.K) / uc.U);
+                chosen.push_back(idx);
+            }
+            for (uint32_t u = 1; u < uc.U; ++u) {
+                if (chosen[u] <= chosen[u - 1u]) chosen[u] = chosen[u - 1u] + 1u;
+            }
+            CHECK(chosen.back() < uc.K);
+
+            std::vector<V11GuardedBuf> g_old(uc.U), g_new(uc.U), g_del(uc.U);
+            std::vector<CheetahParityUpdate> descs(uc.U);
+            for (uint32_t u = 0; u < uc.U; ++u) {
+                const uint32_t idx = chosen[u];
+                std::memset(&descs[u], 0, sizeof(CheetahParityUpdate));
+                descs[u].struct_size = sizeof(CheetahParityUpdate);
+                descs[u].original_index = idx;
+
+                if (uc.U >= 4u && u == 1u) {
+                    // Exercise old_data == new_data no-op elision!
+                    g_old[u].init(uc.S, V11GuardMode::EndAdjacent, 0u);
+                    std::memcpy(g_old[u].ptr, data_vec[idx].data(), uc.S);
+                    g_old[u].set_read_only();
+                    descs[u].kind = CHEETAH_UPDATE_REPLACE;
+                    descs[u].old_data = g_old[u].ptr;
+                    descs[u].new_data = g_old[u].ptr;
+                } else if ((u & 1u) == 0u) {
+                    g_old[u].init(uc.S, V11GuardMode::EndAdjacent, 0u);
+                    g_new[u].init(uc.S, V11GuardMode::StartAdjacent, (u * 7u + 3u) % 63u + 1u);
+                    std::memcpy(g_old[u].ptr, data_vec[idx].data(), uc.S);
+                    fill_det(g_new[u].ptr, uc.S, 0xCAFE0000ULL ^ (uint64_t(u) << 16) ^ uc.S);
+                    std::memcpy(data_vec[idx].data(), g_new[u].ptr, uc.S);
+                    g_old[u].set_read_only();
+                    g_new[u].set_read_only();
+                    descs[u].kind = CHEETAH_UPDATE_REPLACE;
+                    descs[u].old_data = g_old[u].ptr;
+                    descs[u].new_data = g_new[u].ptr;
+                } else {
+                    g_del[u].init(uc.S, V11GuardMode::EndAdjacent, 0u);
+                    if (uc.U >= 4u && u == 3u) {
+                        std::memset(g_del[u].ptr, 0, uc.S);
+                    } else {
+                        fill_det(g_del[u].ptr, uc.S, 0xBEEF0000ULL ^ (uint64_t(u) << 16) ^ uc.S);
+                        for (size_t b = 0; b < uc.S; ++b) {
+                            data_vec[idx][b] ^= g_del[u].ptr[b];
+                        }
+                    }
+                    g_del[u].set_read_only();
+                    descs[u].kind = CHEETAH_UPDATE_DELTA;
+                    descs[u].delta = g_del[u].ptr;
+                }
+            }
+
+            {
+                ScopedZeroAllocCheck z("v1.1 cross-track plan_update_parity_batch");
+                CHECK(cheetah_plan_update_parity_batch(
+                          plan, uc.S, uc.U, descs.data(), par_ptrs.data(),
+                          uws_b ? uws.data() : nullptr, uws_b) == CHEETAH_SUCCESS);
+            }
+
+            // Verify canaries, bit-for-bit equality against fresh encode, AND valid Shard-EC codeword!
+            CHECK(cheetah_plan_encode(plan, uc.S, data_ptrs.data(), par_ref_ptrs.data(),
+                                      ews_b ? ews.data() : nullptr, ews_b) == CHEETAH_SUCCESS);
+            for (uint32_t r = 0; r < uc.R; ++r) {
+                par_guarded[r].verify_canaries();
+                CHECK(std::memcmp(par_ptrs[r], par_ref[r].data(), uc.S) == 0);
+            }
+            CHECK(cheetah_plan_verify(plan, uc.S, data_ptrs.data(),
+                                      const_cast<const void* const*>(par_ptrs.data()),
+                                      ews_b ? ews.data() : nullptr, ews_b) == CHEETAH_SUCCESS);
+            CheetahErrorReport rep{};
+            rep.struct_size = static_cast<uint32_t>(sizeof(rep));
+            CHECK(cheetah_plan_locate(plan, uc.S, data_ptrs.data(),
+                                      const_cast<const void* const*>(par_ptrs.data()),
+                                      &rep, cws.data(), cws_b) == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 0u);
+
+            cheetah_plan_destroy(plan);
+        }
+    }
+
+    // 2. GF(2^32) PhiLCH32 (65537+5: 4-row fused panel + 1-row remainder!) across S in {4, 68, 4100}
+    //    with unaligned PROT_NONE end-adjacent buffers: wide batch U=5 vs sequential single updates!
+    {
+        CheetahOptions opts = cheetah_options_default();
+        opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+        opts.num_threads = 4u;
+        constexpr uint32_t K32 = 65537u;
+        constexpr uint32_t R32 = 5u;
+        CheetahPlan* plan32 = nullptr;
+        CHECK(cheetah_plan_create(K32, R32, 132u, &opts, &plan32) == CHEETAH_SUCCESS);
+        CHECK(cheetah_plan_granularity(plan32) == 4u);
+
+        for (size_t S : {size_t(4u), size_t(68u), size_t(4100u)}) {
+            CHECK(cheetah_plan_update_workspace_bytes(plan32, S, 3u) == 0u);
+            const size_t uws5_b = cheetah_plan_update_workspace_bytes(plan32, S, 5u);
+            CHECK(uws5_b > 0u);
+            cheetah::AlignedBuffer uws5(uws5_b);
+
+            std::vector<V11GuardedBuf> par_batch(R32), par_seq(R32);
+            void* pb_ptrs[R32]{};
+            void* ps_ptrs[R32]{};
+            for (uint32_t r = 0; r < R32; ++r) {
+                par_batch[r].init(S, V11GuardMode::EndAdjacent, 0u);
+                par_seq[r].init(S, V11GuardMode::StartAdjacent, (r * 3u + 1u) % 7u + 1u);
+                fill_det(par_batch[r].ptr, S, 0x32320000ULL ^ (uint64_t(r) << 8) ^ S);
+                std::memcpy(par_seq[r].ptr, par_batch[r].ptr, S);
+                pb_ptrs[r] = par_batch[r].ptr;
+                ps_ptrs[r] = par_seq[r].ptr;
+            }
+
+            const uint32_t idxs[5] = {0u, 17u, 1024u, 32768u, 65536u};
+            V11GuardedBuf o_buf[5], n_buf[5], d_buf[5];
+            CheetahParityUpdate batch5[5]{};
+            for (uint32_t u = 0; u < 5u; ++u) {
+                batch5[u].struct_size = sizeof(CheetahParityUpdate);
+                batch5[u].original_index = idxs[u];
+                if ((u & 1u) == 0u) {
+                    o_buf[u].init(S, V11GuardMode::EndAdjacent, 0u);
+                    n_buf[u].init(S, V11GuardMode::StartAdjacent, (u * 5u + 1u) % 15u + 1u);
+                    fill_det(o_buf[u].ptr, S, 0x11110000ULL ^ u ^ S);
+                    fill_det(n_buf[u].ptr, S, 0x22220000ULL ^ u ^ S);
+                    o_buf[u].set_read_only();
+                    n_buf[u].set_read_only();
+                    batch5[u].kind = CHEETAH_UPDATE_REPLACE;
+                    batch5[u].old_data = o_buf[u].ptr;
+                    batch5[u].new_data = n_buf[u].ptr;
+                    CHECK(cheetah_plan_update_parity(plan32, S, idxs[u], o_buf[u].ptr, n_buf[u].ptr,
+                                                     ps_ptrs, nullptr, 0u) == CHEETAH_SUCCESS);
+                } else {
+                    d_buf[u].init(S, V11GuardMode::EndAdjacent, 0u);
+                    fill_det(d_buf[u].ptr, S, 0x33330000ULL ^ u ^ S);
+                    d_buf[u].set_read_only();
+                    batch5[u].kind = CHEETAH_UPDATE_DELTA;
+                    batch5[u].delta = d_buf[u].ptr;
+                    CHECK(cheetah_plan_update_parity_delta(plan32, S, idxs[u], d_buf[u].ptr,
+                                                           ps_ptrs, nullptr, 0u) == CHEETAH_SUCCESS);
+                }
+            }
+            {
+                ScopedZeroAllocCheck z("v1.1 GF32 U=5 wide update_parity_batch");
+                CHECK(cheetah_plan_update_parity_batch(plan32, S, 5u, batch5, pb_ptrs,
+                                                       uws5.data(), uws5_b) == CHEETAH_SUCCESS);
+            }
+            for (uint32_t r = 0; r < R32; ++r) {
+                par_batch[r].verify_canaries();
+                par_seq[r].verify_canaries();
+                CHECK(std::memcmp(pb_ptrs[r], ps_ptrs[r], S) == 0);
+            }
+        }
+        cheetah_plan_destroy(plan32);
+    }
+
+    // 3. R = 260 > 256 non-monotonic shuffled recovery_data:
+    //    (a) overlapping recovery_data[17] & recovery_data[243] rejected with CHEETAH_INVALID_ARGUMENT
+    //        and ZERO bytes mutated in 0xA5-poisoned workspace or parity shards!
+    //    (b) valid non-monotonic shuffled R = 260 U = 5 batch matches fresh encode bit-for-bit!
+    {
+        constexpr uint32_t K = 300u;
+        constexpr uint32_t R = 260u;
+        constexpr size_t S = 130u;  // g = 2, non-multiple of 64!
+        CheetahOptions opts = cheetah_options_default();
+        opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+        CheetahPlan* plan = nullptr;
+        CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+
+        const size_t ews_b = cheetah_plan_workspace_bytes(plan, S);
+        const size_t uws_b = cheetah_plan_update_workspace_bytes(plan, S, 5u);
+        CHECK(uws_b > 0u);
+        cheetah::AlignedBuffer ews(ews_b);
+        cheetah::AlignedBuffer uws(uws_b);
+
+        std::vector<std::vector<uint8_t>> data(K, std::vector<uint8_t>(S));
+        std::vector<const void*> data_ptrs(K);
+        for (uint32_t i = 0; i < K; ++i) {
+            fill_det(data[i].data(), S, 0x260000ULL ^ i);
+            data_ptrs[i] = data[i].data();
+        }
+        // Single slab with shuffled non-monotonic slice assignments so !mono_asc && !mono_desc!
+        std::vector<uint8_t> par_slab(static_cast<size_t>(R) * (S + 13u), 0u);
+        std::vector<void*> par_ptrs(R);
+        for (uint32_t r = 0; r < R; ++r) {
+            const uint32_t perm = static_cast<uint32_t>((r * 97u + 41u) % R);
+            par_ptrs[r] = par_slab.data() + static_cast<size_t>(perm) * (S + 13u);
+        }
+        CHECK(cheetah_plan_encode(plan, S, data_ptrs.data(), par_ptrs.data(), ews.data(), ews_b) ==
+              CHEETAH_SUCCESS);
+        const std::vector<uint8_t> slab_before = par_slab;
+
+        std::vector<uint8_t> dlt(5u * S);
+        CheetahParityUpdate upds[5]{};
+        for (uint32_t u = 0; u < 5u; ++u) {
+            fill_det(dlt.data() + u * S, S, 0x777000ULL ^ u);
+            upds[u].struct_size = sizeof(CheetahParityUpdate);
+            upds[u].original_index = u * 50u + 3u;
+            upds[u].kind = CHEETAH_UPDATE_DELTA;
+            upds[u].delta = dlt.data() + u * S;
+        }
+
+        // (a) Overlap recovery_data[243] into recovery_data[17] + 2: must fail WITHOUT touching workspace!
+        std::vector<void*> bad_par = par_ptrs;
+        bad_par[243] = static_cast<uint8_t*>(bad_par[17]) + 2u;
+        uint8_t* uws_raw = static_cast<uint8_t*>(uws.data());
+        std::memset(uws_raw, 0xA5, uws_b);
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 5u, upds, bad_par.data(), uws.data(), uws_b) ==
+              CHEETAH_INVALID_ARGUMENT);
+        for (size_t b = 0; b < uws_b; ++b) {
+            CHECK(uws_raw[b] == 0xA5u);
+        }
+        CHECK(par_slab == slab_before);
+        // Precedence consistency: overlap INVALID_ARGUMENT also wins when workspace is undersized!
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 5u, upds, bad_par.data(), nullptr, 0u) ==
+              CHEETAH_INVALID_ARGUMENT);
+
+        // (b) Valid non-monotonic R = 260 U = 5 update matches fresh encode!
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 5u, upds, par_ptrs.data(), uws.data(), uws_b) ==
+              CHEETAH_SUCCESS);
+        for (uint32_t u = 0; u < 5u; ++u) {
+            const uint32_t idx = upds[u].original_index;
+            for (size_t b = 0; b < S; ++b) data[idx][b] ^= dlt[u * S + b];
+        }
+        std::vector<std::vector<uint8_t>> fresh(R, std::vector<uint8_t>(S));
+        std::vector<void*> fresh_ptrs(R);
+        for (uint32_t r = 0; r < R; ++r) fresh_ptrs[r] = fresh[r].data();
+        CHECK(cheetah_plan_encode(plan, S, data_ptrs.data(), fresh_ptrs.data(), ews.data(), ews_b) ==
+              CHEETAH_SUCCESS);
+        for (uint32_t r = 0; r < R; ++r) {
+            CHECK(std::memcmp(par_ptrs[r], fresh[r].data(), S) == 0);
+        }
+
+        // Negative & precedence checks (granularity, unsorted batch, workspace alignment/size, U=0):
+        CHECK(cheetah_plan_update_parity_batch(plan, S + 1u, 5u, upds, par_ptrs.data(), uws.data(), uws_b) ==
+              CHEETAH_INVALID_SIZE);
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 5u, upds, par_ptrs.data(), nullptr, 0u) ==
+              CHEETAH_WORKSPACE_TOO_SMALL);
+        cheetah::AlignedBuffer uws_pad(uws_b + 64u);
+        uint8_t* uws_pad_raw = static_cast<uint8_t*>(uws_pad.data());
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 5u, upds, par_ptrs.data(), uws_pad_raw + 1u, uws_b) ==
+              CHEETAH_BAD_ALIGNMENT);
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 0u, nullptr, par_ptrs.data(), nullptr, 0u) ==
+              CHEETAH_SUCCESS);
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 0u, nullptr, nullptr, nullptr, 0u) ==
+              CHEETAH_INVALID_ARGUMENT);
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 0u, nullptr, par_ptrs.data(), uws_pad_raw + 1u, 64u) ==
+              CHEETAH_BAD_ALIGNMENT);
+
+        CheetahParityUpdate dup_upds[2] = {upds[0], upds[0]};
+        CHECK(cheetah_plan_update_parity_batch(plan, S, 2u, dup_upds, par_ptrs.data(), nullptr, 0u) ==
+              CHEETAH_INVALID_ARGUMENT);
+
+        cheetah_plan_destroy(plan);
+    }
+
+    std::printf("[PASS] v1.1 cross-track Pillar-1 x Pillar-2 incremental parity updates (zero-ws + wide-tier + R=260 + GF32) across %zu ISAs\n",
+                host_isas.size());
+}
+
 }  // namespace
 
 int main() {
@@ -7934,6 +8312,7 @@ int main() {
     test_frozen_golden_wire_vectors();
     test_cpp20_concepts_staged_overlap_and_boundaries();
     test_v11_arbitrary_s_and_guard_pages();
+    test_v11_cross_track_parity_updates();
 
     std::printf("ALL CHEETAH TESTS PASSED (%d checks)!\n", g_checks.load());
     return 0;

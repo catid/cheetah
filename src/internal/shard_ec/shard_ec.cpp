@@ -3,6 +3,7 @@
 //     0 non-baseline SIMD instructions, 0 mutable global state, and 100% 5-ISA parity.
 
 #include "shard_ec/shard_ec.hpp"
+#include "core/parity_update.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15723,4 +15724,98 @@ CheetahResult update_parity_delta(const IErasureCodec* codec,
     return CHEETAH_SUCCESS;
 }
 
+
 }  // namespace cheetah_core::shard_ec
+
+namespace cheetah_core::parity_update::detail_pu_leaf {
+
+CHEETAH_NOINLINE overlap::ByteSpan pu_codec_object_span(const IErasureCodec* codec) noexcept {
+    return codec->object_span();
+}
+
+CHEETAH_NOINLINE ShardECWireDescriptor pu_codec_describe(const IErasureCodec* codec) noexcept {
+    return codec->describe_shard_ec();
+}
+
+CHEETAH_NOINLINE uint32_t pu_codec_symbol_bits(const IErasureCodec* codec) noexcept {
+    return codec->config().symbol_bits;
+}
+
+CHEETAH_NOINLINE void pu_kt_mem_xor(const shard_ec::ShardECKernelTable& kt,
+                                    uint8_t* dst,
+                                    const uint8_t* src,
+                                    size_t len) noexcept {
+    kt.mem_xor(dst, src, len);
+}
+
+CHEETAH_NOINLINE void pu_kt_mem_xor3(const shard_ec::ShardECKernelTable& kt,
+                                     uint8_t* dst,
+                                     const uint8_t* a,
+                                     const uint8_t* b,
+                                     size_t len) noexcept {
+    kt.mem_xor3(dst, a, b, len);
+}
+
+CHEETAH_NOINLINE void pu_kt_mem_xor_acc2(const shard_ec::ShardECKernelTable& kt,
+                                         uint8_t* dst,
+                                         const uint8_t* a,
+                                         const uint8_t* b,
+                                         size_t len) noexcept {
+    kt.mem_xor_acc2(dst, a, b, len);
+}
+
+CHEETAH_NOINLINE uint32_t pu_kt_or_reduce(const shard_ec::ShardECKernelTable& kt,
+                                          const uint8_t* buf,
+                                          size_t len) noexcept {
+    return kt.or_reduce(buf, len);
+}
+
+CHEETAH_NOINLINE void pu_kt_scale1_acc(const ShardECWireDescriptor& desc,
+                                       const shard_ec::ShardECKernelTable& kt,
+                                       uint8_t* dst,
+                                       const uint8_t* src,
+                                       size_t len,
+                                       uint32_t c) noexcept {
+    if (c == 0u || len == 0u) return;
+    if (c == 1u) {
+        kt.mem_xor(dst, src, len);
+        return;
+    }
+    if (desc.field_bits == 8u) {
+        kt.scale_gf8(dst, src, len, static_cast<uint8_t>(c), true);
+    } else if (desc.field_bits == 16u) {
+        kt.scale_gf16(dst, src, len, static_cast<uint16_t>(c), desc.tower_alpha, desc.planar_altmap, true);
+    } else {
+        kt.scale_gf32(dst, src, len, c, desc.tower_alpha, desc.tower_beta, true);
+    }
+}
+
+CHEETAH_NOINLINE void pu_kt_scale4_acc(const ShardECWireDescriptor& desc,
+                                       const shard_ec::ShardECKernelTable& kt,
+                                       uint8_t* const dsts[4],
+                                       const uint32_t cs[4],
+                                       const uint8_t* src,
+                                       size_t len) noexcept {
+    if ((cs[0] | cs[1] | cs[2] | cs[3]) == 0u || len == 0u) return;
+    if (desc.field_bits == 8u) {
+        const uint8_t c8[4] = {
+            static_cast<uint8_t>(cs[0]),
+            static_cast<uint8_t>(cs[1]),
+            static_cast<uint8_t>(cs[2]),
+            static_cast<uint8_t>(cs[3]),
+        };
+        kt.scale4_gf8(dsts, c8, 4u, src, len, true);
+    } else if (desc.field_bits == 16u) {
+        const uint16_t c16[4] = {
+            static_cast<uint16_t>(cs[0]),
+            static_cast<uint16_t>(cs[1]),
+            static_cast<uint16_t>(cs[2]),
+            static_cast<uint16_t>(cs[3]),
+        };
+        kt.scale4_gf16(dsts, c16, 4u, src, len, desc.tower_alpha, desc.planar_altmap, true);
+    } else {
+        kt.scale4_gf32(dsts, cs, 4u, src, len, desc.tower_alpha, desc.tower_beta, true);
+    }
+}
+
+}  // namespace cheetah_core::parity_update::detail_pu_leaf

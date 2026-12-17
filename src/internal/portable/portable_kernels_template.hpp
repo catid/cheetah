@@ -1448,7 +1448,7 @@ struct PortableKernelImpl {
             }
             return;
         }
-        constexpr uint32_t kSrcBatch = 16u;
+        constexpr uint32_t kSrcBatch = 12u;
         constexpr size_t kTileBytes = 512u;
         alignas(64) uint8_t src_pack[kSrcBatch][kTileBytes];
         alignas(64) uint8_t dst_tmp[kTileBytes];

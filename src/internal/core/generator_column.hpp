@@ -724,7 +724,7 @@ inline void populate_plan_col_cache(const IErasureCodec* codec,
     out_cache.clear();
     if (!codec || K == 0u || R <= 1u) return;
 
-    const ShardECWireDescriptor desc = codec->describe_shard_ec();
+    const ShardECWireDescriptor desc = detail_pu_leaf::pu_codec_describe(codec);
     if (desc.family == ShardECFamily::Unsupported || desc.is_midrate_full ||
         desc.has_gl8_conj || !desc.use_standard_cantor) {
         return;
