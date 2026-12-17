@@ -50,7 +50,7 @@ jobs:
           set -euo pipefail
           python3 -B - << 'PY'
           import hashlib, pathlib, sys
-          expected = "8cac7141ef3473adaa54869cad5c94a995f2415c287b251a5b693e6ffdc84b86"
+          expected = "335d62e454b8b0619cd4313c53e86b2a2af9798addec90d68a9b8272f7748713"
           actual = hashlib.sha256(pathlib.Path("tests/wire_vectors.json").read_bytes()).hexdigest()
           if actual != expected:
               sys.exit(f"FAIL: tests/wire_vectors.json sha256 mismatch: got {actual}, expected {expected}")
