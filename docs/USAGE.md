@@ -98,15 +98,15 @@ assert report.error_indices == (3, 18) and report.num_erasures == 2
 assert cheetah.join_bytes(healed_data, orig_len) == b"hello world " * 4000
 ```
 
-Build from source locally with `pip install .` (requires CMake >= 3.20 and a C++20 compiler) and run tests with `pytest python/tests`.
+Build from source locally with `pip install ./bindings/python` (requires CMake >= 3.20 and a C++20 compiler) and run tests with `pytest bindings/python/tests`.
 
 ### Self-Contained Examples & Frozen Golden Wire Vectors
 
-All cross-language example dependencies are optional and localized inside [`examples/`](../examples/):
+All cross-language bindings and examples are optional and localized inside [`bindings/`](../bindings/) and [`examples/`](../examples/):
 
-- **Python:** [`examples/python/file_protect.py`](../examples/python/file_protect.py) ([README](../examples/python/README.md)) — end-to-end demo (incl. zero-copy `AlignedBuffer` throughput snippet) and atomic file `encode`/`verify`/`heal` CLI, certified across Python `3.9`, `3.12`, and `3.13`.
-- **Rust (zero external crates):** [`examples/rust/`](../examples/rust/README.md) — reusable `cheetah_rs` safe FFI library crate (`examples/rust/src/lib.rs`) + demo binary around `include/cheetah.h` (`cargo run --release`, `cargo test --release` verifying all 11 frozen golden wire vectors and all 7 ISAs incl. `CHEETAH_ISA_AVX512 = 7`).
-- **Go (zero external modules, `cgocheck=2` safe):** [`examples/go/`](../examples/go/README.md) — reusable `examples/go/cheetah` cgo package with C-heap pointer arrays, native Go fuzz targets (`FuzzCheetahRoundTrip`, `FuzzCheetahCorrect`), and full frozen golden wire vector tests (`go run .`, `go test ./...`).
+- **Python:** [`bindings/python/examples/file_protect.py`](../bindings/python/examples/file_protect.py) ([README](../bindings/python/README.md)) — end-to-end demo (incl. zero-copy `AlignedBuffer` throughput snippet) and atomic file `encode`/`verify`/`heal` CLI, certified across Python `3.9`, `3.12`, and `3.13`.
+- **Rust (zero external crates):** [`bindings/rust/`](../bindings/rust/README.md) — reusable `cheetah-ec` / `cheetah-sys` safe FFI workspace + demo binary around `include/cheetah.h` (`cargo run --release`, `cargo test --release` verifying all 11 frozen golden wire vectors and all 7 ISAs incl. `CHEETAH_ISA_AVX512 = 7`).
+- **Go (zero external modules, `cgocheck=2` safe):** [`bindings/go/`](../bindings/go/README.md) — reusable `bindings/go/cheetah` cgo package with C-heap pointer arrays, native Go fuzz targets (`FuzzCheetahRoundTrip`, `FuzzCheetahCorrect`), and full frozen golden wire vector tests (`go run .`, `go test ./...`).
 - **C11 / C++20:** [`examples/basic_c_api.cpp`](../examples/basic_c_api.cpp), [`examples/cpp_example.cpp`](../examples/cpp_example.cpp), and [`examples/multithreaded_example.cpp`](../examples/multithreaded_example.cpp).
 - **Frozen Canonical `0x11D` Golden Wire Vectors:** [`tests/wire_vectors.json`](../tests/wire_vectors.json) pins 11 canonical `(K, R, S)` test vectors spanning Direct `GF(2^8)`/`GF(2^16)`, `GF256_LCH`, `PhiLCH16`, `AUTO`, and `PhiLCH32` (`65,537+4`), cross-verified across C++, Python, Rust, Go, CLI, and all 7 CPU ISAs.
 
