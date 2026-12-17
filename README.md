@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" alt="Cheetah logo" width="96" height="96" align="right">
+
 # Cheetah-RS
 
 **High-throughput Reed–Solomon erasure coding, incremental parity updates, and silent bit-rot self-healing from 2 to 16.7M shards — up to 1.88 TB/s repair, 1.43 TB/s incremental update, 1.36 TB/s scrub, and 554 GB/s encode.**
@@ -56,7 +58,7 @@ Full 13-chart suite, methodology, portability sweeps, and regimes where Intel IS
 ## Why Cheetah Is Fast
 
 - **Standard Primitive `0x11D` Field & Tower Algebra:** Uses the standard primitive Reed–Solomon base polynomial **`0x11D`** ($`x^8 + x^4 + x^3 + x^2 + 1`$, primitive generator `0x02`) with Artin–Schreier Cantor tower constants $`\alpha = \texttt{0x20}`$ and $`\beta = \texttt{0x2000}`$, executing single-instruction `VGF2P8AFFINEQB` planar GFNI multiplies on x86-64 and 2-step `0x1D` deferred `PMULL.P8` reduction on ARM64 NEON.
-- **Subfield-Collapsed Tower-LCH (`PhiLCH16` & `PhiLCH32`):** Collapses the top `8` stages of `GF(2^16)` and top `16` stages of `GF(2^32)` additive FFTs into cache-resident 1-byte `GF(2^8)` and 2-byte `GF(2^16)` butterflies, pairing wide-erasure recovery (`94,208+4,096`, `e = 1,056..2,048` up to **`84.6 GB/s`**) with **`256×` headroom past `65,536` to `16,777,216` (`2^24`) shards**.
+- **Subfield-Collapsed Tower-LCH (`PhiLCH16` & `PhiLCH32`):** Collapses the top `8` stages of `GF(2^16)` and top `16` stages of `GF(2^32)` additive FFTs into cache-resident 1-byte `GF(2^8)` and 2-byte `GF(2^16)` butterflies, pairing wide-erasure recovery (`94,208+4,096`, `e = 1,056..2,048` up to **`89.5 GB/s`**) with **`256×` headroom past `65,536` to `16,777,216` (`2^24`) shards**.
 - **Fused Single-Pass Incremental Updates & Native Odd-`S`:** Updates `1..U` changed shards directly into parity via fused `GF(2^8)`/`GF(2^16)`/`GF(2^32)` read-modify-write MAC loops (`0 B` workspace for `R <= 64, U <= 4`), and handles arbitrary non-64B-multiple shard sizes down to field symbol granularity (`1 / 2 / 4 B`) with zero wire padding.
 - **Built-In Silent Bit-Rot Self-Healing (`2e + s <= R`):** Single-pass `verify`, read-only `locate`, and atomic Verify-Then-Commit `correct` heal `e` corrupted + `s` erased shards with **`0` extra parity bytes** and **`0` caller bytes mutated** on uncorrectable inputs.
 - **Cache-Blocked 7-ISA Runtime Dispatch:** Auto-selects `AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARM64/32 NEON`, or portable `Scalar` C++20 at runtime (`0` `SIGILL` risk, `0` hot-path heap allocations, 64 B non-temporal DRAM streaming, and canonical wire parity certified by [`tests/wire_vectors.json`](tests/wire_vectors.json)).
