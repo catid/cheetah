@@ -459,16 +459,22 @@ static void test_r2b32_barycentric(const std::vector<IsaEntry>& isas) {
     Rng64 rng(0xAAAABBBBCCCCDDDDULL);
     const auto* ref32 = isas[0].kt->r2b32;
 
-    // Verify formal_deriv_cantor_range == formal_deriv_cantor_row for n in {1, 2, 4, 8}
+    // Verify formal_deriv_cantor_range against row-by-row Cantor formal derivative oracle for n in {1, 2, 4, 8}
     // (specifically catching n == 1 zeroing row 0!)
     for (uint32_t dn : {1u, 2u, 4u, 8u}) {
         constexpr size_t stride = 192u;
         AlignedBuf init_slab(static_cast<size_t>(dn) * stride);
         rng.fill(init_slab.ptr, init_slab.size);
         AlignedBuf ref_row_slab(init_slab.size);
-        std::memcpy(ref_row_slab.ptr, init_slab.ptr, init_slab.size);
         for (uint32_t r = 0u; r < dn; ++r) {
-            ref32->formal_deriv_cantor_row(ref_row_slab.ptr, r, dn, stride);
+            uint8_t* dst = ref_row_slab.ptr + static_cast<size_t>(r) * stride;
+            std::memset(dst, 0, stride);
+            for (uint32_t bit = 1u; bit < dn; bit <<= 1u) {
+                if ((r & bit) == 0u) {
+                    const uint8_t* src = init_slab.ptr + static_cast<size_t>(r | bit) * stride;
+                    for (size_t b = 0u; b < stride; ++b) dst[b] ^= src[b];
+                }
+            }
         }
         for (const auto& entry : isas) {
             AlignedBuf got_rng(init_slab.size);
@@ -2279,9 +2285,8 @@ static void test_cycle1_c3d_and_shear(const std::vector<IsaEntry>& isas) {
             CHECK_TRUE(entry.kt->gf8_r4_fwd_to_ptrs != nullptr,
                        "expected non-null gf8_r4_fwd_to_ptrs on portable ISA");
             CHECK_TRUE(entry.kt->r2b32 != nullptr &&
-                           entry.kt->r2b32->sub_r4_inv_from_ptrs != nullptr &&
-                           entry.kt->r2b32->sub_r4_fwd_to_ptrs != nullptr,
-                       "expected non-null r2b32 sub_r4_{inv_from_ptrs,fwd_to_ptrs} on portable ISA");
+                           entry.kt->r2b32->sub_r4_inv_from_ptrs != nullptr,
+                       "expected non-null r2b32 sub_r4_inv_from_ptrs on portable ISA");
         }
 
         // C1. gf8_r4_inv_from_ptrs & gf8_r4_fwd_to_ptrs (all 16 null masks, 4 twiddle zero/nz modes, odd tails)
@@ -2370,21 +2375,6 @@ static void test_cycle1_c3d_and_shear(const std::vector<IsaEntry>& isas) {
                             for (int r = 0; r < 4; ++r) {
                                 CHECK_TRUE(std::memcmp(got_f[r].ptr, ref_fwd[r].ptr, buf_sz) == 0,
                                            "gf8_r4_fwd_to_ptrs parity mismatch");
-                            }
-                        }
-                        if (entry.kt->r2b32 && entry.kt->r2b32->sub_r4_fwd_to_ptrs != nullptr) {
-                            std::array<AlignedBuf, 4> got_f;
-                            uint8_t* dp[4];
-                            for (int r = 0; r < 4; ++r) {
-                                got_f[r] = AlignedBuf(buf_sz);
-                                std::memset(got_f[r].ptr, static_cast<uint8_t>(0x50 + r), buf_sz);
-                                dp[r] = ((mask >> r) & 1u) ? got_f[r].ptr : nullptr;
-                            }
-                            entry.kt->r2b32->sub_r4_fwd_to_ptrs(dp, r4_off, ref_inv.ptr, row_step, len,
-                                                                tw02, tw01, tw23);
-                            for (int r = 0; r < 4; ++r) {
-                                CHECK_TRUE(std::memcmp(got_f[r].ptr, ref_fwd[r].ptr, buf_sz) == 0,
-                                           "r2b32.sub_r4_fwd_to_ptrs parity mismatch");
                             }
                         }
                     }

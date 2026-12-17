@@ -602,7 +602,6 @@ struct R2B32KernelTable {
     // Pure-XOR Cantor formal derivative on slab (col_begin, col_end multiples of 64B)
     void (*formal_deriv_cantor_range)(uint8_t* slab, uint32_t n, size_t stride,
                                       size_t col_begin, size_t col_end) noexcept;
-    void (*formal_deriv_cantor_row)(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;
 
     // Optional accelerated SIMD locator ops (defaults to nullptr on portable backends!)
     const R2B32LocatorOps* loc_ops = nullptr;
@@ -701,9 +700,6 @@ struct R2B32KernelTable {
     void (*sub_r4_inv_from_ptrs)(uint8_t* __restrict dst_base, size_t dst_row_step,
                                  const uint8_t* const s[4], size_t src_off, size_t bytes,
                                  uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept = nullptr;
-    void (*sub_r4_fwd_to_ptrs)(uint8_t* const d[4], size_t dst_off,
-                               const uint8_t* __restrict src_base, size_t src_row_step, size_t bytes,
-                               uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept = nullptr;
 
     // Optional fused 2-row-block (9..16 outputs) pre-packed 3-plane GF(2^16)-subfield MAC:
     // computes `ev[3][jb][2]` ONCE per strip and reuses it across block 0 (8 outputs) and

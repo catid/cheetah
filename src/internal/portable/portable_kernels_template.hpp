@@ -2890,18 +2890,6 @@ struct PortableKernelImpl {
         }
     }
 
-    static void r2b32_formal_deriv_cantor_row(uint8_t* slab, uint32_t r,
-                                              uint32_t n, size_t stride) noexcept {
-        uint8_t* dst = slab + static_cast<size_t>(r) * stride;
-        std::memset(dst, 0, stride);
-        for (uint32_t bit = 1u; bit < n; bit <<= 1u) {
-            if ((r & bit) == 0u) {
-                const uint8_t* src = slab + static_cast<size_t>(r | bit) * stride;
-                Ops::xor_buf(dst, src, stride);
-            }
-        }
-    }
-
 #if !defined(CHEETAH_PK_IMPL_SCALAR)
     // Pure portable ctz32 (zero __builtin_ctz / tzcnt / rep bsf across all x86 & ARM tiers).
     static CHEETAH_FORCE_INLINE uint32_t pk_ctz32(uint32_t v) noexcept {
@@ -3179,7 +3167,6 @@ struct PortableKernelImpl {
         &r2b32_bary_accum_3,
         &r2b32_bary_accum_4,
         &r2b32_formal_deriv_cantor_range,
-        &r2b32_formal_deriv_cantor_row,
         nullptr,
         false,
         &r2b32_bary_accum_1_gf16sub,
@@ -3201,7 +3188,6 @@ struct PortableKernelImpl {
         nullptr,
 #endif
         &gf8_r4_inv_from_ptrs_impl,
-        &gf8_r4_fwd_to_ptrs_impl,
 #if defined(CHEETAH_PK_IMPL_AVX512)
         &r2b32_bary_accum_sub16_precomp_dual,
 #else
@@ -3230,8 +3216,6 @@ struct PortableKernelImpl {
         &tower_r2_fwd_planar,
         &tower_r2_inv_planar,
         &tower_r2_inv_zero_hi_planar,
-        &tower_r4_fwd_planar,
-        &tower_r4_inv_planar,
         &tower_r4_fwd_planar_batch,
         &tower_r4_inv_planar_batch,
         &kR2B32,

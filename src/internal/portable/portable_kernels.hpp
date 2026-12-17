@@ -73,18 +73,6 @@ struct PortableKernelTable {
                                 const TowerTwiddle& tw, size_t bytes) noexcept;
     void (*tower_r2_inv_zero_hi_planar)(uint8_t* __restrict x, uint8_t* __restrict y,
                                         const TowerTwiddle& tw, size_t bytes) noexcept;
-    void (*tower_r4_fwd_planar)(uint8_t* __restrict p0, uint8_t* __restrict p1,
-                                uint8_t* __restrict p2, uint8_t* __restrict p3,
-                                const TowerTwiddle& tw02,
-                                const TowerTwiddle& tw01,
-                                const TowerTwiddle& tw23,
-                                size_t bytes) noexcept;
-    void (*tower_r4_inv_planar)(uint8_t* __restrict p0, uint8_t* __restrict p1,
-                                uint8_t* __restrict p2, uint8_t* __restrict p3,
-                                const TowerTwiddle& tw02,
-                                const TowerTwiddle& tw01,
-                                const TowerTwiddle& tw23,
-                                size_t bytes) noexcept;
     void (*tower_r4_fwd_planar_batch)(uint8_t* base, uint32_t quarter,
                                       size_t row_stride, size_t bytes,
                                       const TowerTwiddle& tw02,

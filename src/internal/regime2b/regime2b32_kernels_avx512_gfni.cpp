@@ -2994,28 +2994,6 @@ CHEETAH_NOINLINE void avx512_formal_deriv_cantor_range(uint8_t* slab, uint32_t n
     }
 }
 
-CHEETAH_NOINLINE void avx512_formal_deriv_cantor_row(uint8_t* slab, uint32_t r,
-                                                     uint32_t n, size_t stride) noexcept {
-    if (!slab || n == 0u || (n & (n - 1u)) != 0u || r >= n) return;
-    const size_t vec_bytes = stride & ~size_t(31u);
-    if (vec_bytes == 0u) return;
-    const uint8_t* srcs[32];
-    uint32_t cnt = 0u;
-    for (uint32_t j = 0u; j < 31u; ++j) {
-        const uint32_t bit = uint32_t{1} << j;
-        if (bit >= n) break;
-        if ((r & bit) == 0u) {
-            srcs[cnt++] = slab + static_cast<size_t>(r | bit) * stride;
-        }
-    }
-    uint8_t* dst = slab + static_cast<size_t>(r) * stride;
-    if (cnt == 0u) {
-        std::memset(dst, 0, vec_bytes);
-        return;
-    }
-    avx512_xor_srcs_range(dst, srcs, cnt, 0u, vec_bytes);
-}
-
 // ============================================================================
 // Streaming 1..4-Output Barycentric MAC (Tower32Twiddle & LinTw32, 256B ZMM)
 // ============================================================================
@@ -7578,7 +7556,6 @@ static constexpr R2B32KernelTable kR2B32Avx512GfniTable = {
     &avx512_bary32_accum_3,
     &avx512_bary32_accum_4,
     &avx512_formal_deriv_cantor_range,
-    &avx512_formal_deriv_cantor_row,
     &kR2B32LocatorOpsAvx512Gfni,
     true,
     &avx512_bary32_accum_1_gf16sub,
@@ -7589,7 +7566,6 @@ static constexpr R2B32KernelTable kR2B32Avx512GfniTable = {
     nullptr,
     &avx512_bary32_accum_toom7_precomp,
     &avx512_bary32_accum_sub16_precomp,
-    nullptr,
     nullptr,
     nullptr,
     &avx512_encode_s64_range,
