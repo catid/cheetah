@@ -136,6 +136,11 @@ std::vector<int> get_initial_allowed_cpus() {
             if (CPU_ISSET(c, &mask)) cpus.push_back(c);
         }
     }
+#else
+    const unsigned hc = std::thread::hardware_concurrency();
+    for (unsigned c = 0u; c < hc; ++c) {
+        cpus.push_back(static_cast<int>(c));
+    }
 #endif
     if (cpus.empty()) cpus.push_back(0);
     return cpus;
@@ -517,6 +522,8 @@ int main(int argc, char** argv) {
         {"cheetah_direct", "AVX2_GFNI",   CHEETAH_ENGINE_DIRECT, CHEETAH_ISA_AVX2_GFNI},
         {"cheetah_direct", "AVX2",        CHEETAH_ENGINE_DIRECT, CHEETAH_ISA_AVX2},
         {"cheetah_auto",   "AVX2",        CHEETAH_ENGINE_AUTO,   CHEETAH_ISA_AVX2},
+        {"cheetah_direct", "NEON",        CHEETAH_ENGINE_DIRECT, CHEETAH_ISA_NEON},
+        {"cheetah_auto",   "NEON",        CHEETAH_ENGINE_AUTO,   CHEETAH_ISA_NEON},
     };
 
 #if CHEETAH_BENCH_HAS_ISAL
@@ -612,8 +619,9 @@ int main(int argc, char** argv) {
                 // -----------------------------------------------------------------
                 for (const auto& ct : cheetah_tiers) {
                     if (!cheetah_internal::isa_is_available(ct.isa)) continue;
-                    // For MT, limit ISA sweep to AVX512_GFNI and AVX2 so runtime stays crisp.
-                    if (nt > 1u && ct.isa != CHEETAH_ISA_AVX512_GFNI && ct.isa != CHEETAH_ISA_AVX2) continue;
+                    // For MT, limit ISA sweep to AVX512_GFNI, AVX2, and NEON so runtime stays crisp.
+                    if (nt > 1u && ct.isa != CHEETAH_ISA_AVX512_GFNI &&
+                        ct.isa != CHEETAH_ISA_AVX2 && ct.isa != CHEETAH_ISA_NEON) continue;
 
                     if (nt > 1u) set_thread_cpus(mt_cpus);
                     CheetahOptions opts = cheetah_options_default();

@@ -1832,8 +1832,8 @@ void test_large_n_4m() {
 }
 
 uint64_t detect_available_ram_bytes() noexcept {
-    uint64_t avail = 0u;
 #if defined(__linux__)
+    uint64_t avail = 0u;
     // Prefer MemAvailable from /proc/meminfo, capped by effective cgroup v2/v1 limit!
     {
         std::ifstream meminfo("/proc/meminfo");

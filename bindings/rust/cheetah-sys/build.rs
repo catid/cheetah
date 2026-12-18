@@ -66,6 +66,11 @@ const GROUP_N_NEON: &[&str] = &[
     "src/internal/portable/kernels_neon.cpp",
 ];
 
+/// NS: ARMv8.0-A + FEAT_SHA3 (EOR3) NEON leaf TU (1 file, -fno-exceptions).
+const GROUP_NS_NEON_SHA3: &[&str] = &[
+    "src/internal/portable/kernels_neon_sha3.cpp",
+];
+
 const X86_BASELINE_COMMON: &[&str] = &[
     "-march=x86-64",
     "-mtune=generic",
@@ -100,6 +105,7 @@ const X86_BASELINE_COMMON: &[&str] = &[
     "-mno-fma",
     "-mno-f16c",
     "-mno-cx16",
+    "-mno-sahf",
 ];
 
 const X86_SIMD_EXTRA_NEG: &[&str] = &[
@@ -457,6 +463,8 @@ fn main() {
     let mut has_prefer_vw512 = false;
     let mut tune_flag: Option<&str> = None;
     let mut arm64_base_flags: Vec<&str> = Vec::new();
+    let mut arm64_sha3_flags: Vec<&str> = Vec::new();
+    let mut has_arm64_sha3 = false;
     let mut arm32_has_neon = false;
 
     if target_arch == "x86_64" {
@@ -509,17 +517,62 @@ fn main() {
         isa_defines.push(("CHEETAH_HAS_NEON", "1"));
         isa_defines.push(("CHEETAH_BASELINE_ARMV80_ONLY", "1"));
         if !is_msvc_cl {
-            if probe_cxx_flags(
-                &src_root,
-                &["-march=armv8-a+simd+nosve+nocrypto+nosha3"],
-                is_clang_cl,
-            ) {
-                arm64_base_flags.push("-march=armv8-a+simd+nosve+nocrypto+nosha3");
-            } else if probe_cxx_flags(&src_root, &["-march=armv8-a"], is_clang_cl) {
-                arm64_base_flags.push("-march=armv8-a");
+            let is_apple_os = matches!(
+                target_os.as_str(),
+                "macos" | "ios" | "tvos" | "watchos" | "visionos"
+            );
+            let mut has_mtune_generic = false;
+            if is_apple_os {
+                if probe_cxx_flags(
+                    &src_root,
+                    &["-mcpu=generic+nosve+nocrypto+nosha3"],
+                    is_clang_cl,
+                ) {
+                    arm64_base_flags.push("-mcpu=generic+nosve+nocrypto+nosha3");
+                } else if probe_cxx_flags(&src_root, &["-mcpu=generic"], is_clang_cl) {
+                    arm64_base_flags.push("-mcpu=generic");
+                }
+            } else {
+                if probe_cxx_flags(
+                    &src_root,
+                    &["-march=armv8-a+simd+nosve+nocrypto+nosha3"],
+                    is_clang_cl,
+                ) {
+                    arm64_base_flags.push("-march=armv8-a+simd+nosve+nocrypto+nosha3");
+                } else if probe_cxx_flags(&src_root, &["-march=armv8-a"], is_clang_cl) {
+                    arm64_base_flags.push("-march=armv8-a");
+                }
+                if probe_cxx_flags(&src_root, &["-mtune=generic"], is_clang_cl) {
+                    has_mtune_generic = true;
+                    arm64_base_flags.push("-mtune=generic");
+                }
             }
-            if probe_cxx_flags(&src_root, &["-mtune=generic"], is_clang_cl) {
-                arm64_base_flags.push("-mtune=generic");
+            if src_root
+                .join("src/internal/portable/kernels_neon_sha3.cpp")
+                .is_file()
+            {
+                if is_apple_os {
+                    if probe_cxx_flags(
+                        &src_root,
+                        &["-mcpu=generic+nosve+nocrypto+sha3"],
+                        is_clang_cl,
+                    ) {
+                        has_arm64_sha3 = true;
+                        isa_defines.push(("CHEETAH_HAS_NEON_SHA3", "1"));
+                        arm64_sha3_flags.push("-mcpu=generic+nosve+nocrypto+sha3");
+                    }
+                } else if probe_cxx_flags(
+                    &src_root,
+                    &["-march=armv8-a+simd+nosve+nocrypto+sha3"],
+                    is_clang_cl,
+                ) {
+                    has_arm64_sha3 = true;
+                    isa_defines.push(("CHEETAH_HAS_NEON_SHA3", "1"));
+                    arm64_sha3_flags.push("-march=armv8-a+simd+nosve+nocrypto+sha3");
+                    if has_mtune_generic {
+                        arm64_sha3_flags.push("-mtune=generic");
+                    }
+                }
             }
         }
     } else if target_arch == "arm"
@@ -710,6 +763,17 @@ fn main() {
                 b.flag("-fno-exceptions");
             }
         });
+        // Group NS: ARMv8.0-A + FEAT_SHA3 (EOR3) NEON leaf (1 TU, -fno-exceptions).
+        if has_arm64_sha3 {
+            compile_group("ns_neon_sha3", "neon_sha3", GROUP_NS_NEON_SHA3, &|b| {
+                for &f in &arm64_sha3_flags {
+                    b.flag(f);
+                }
+                if !is_msvc_cl && !is_clang_cl {
+                    b.flag("-fno-exceptions");
+                }
+            });
+        }
     } else if target_arch == "arm" && arm32_has_neon {
         compile_group("n_neon_arm32", "neon", GROUP_N_NEON, &|b| {
             b.flag("-mfpu=neon");

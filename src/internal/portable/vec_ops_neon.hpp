@@ -43,6 +43,15 @@ CHEETAH_FORCE_INLINE NeonTbl neon_load_tbl(const uint8_t* lo_ptr,
     return NeonTbl{vld1q_u8(lo_ptr), vld1q_u8(hi_ptr)};
 }
 
+CHEETAH_FORCE_INLINE NeonTbl neon_load_pair_tbl(uint8_t c) noexcept {
+    const NibblePair& e = kNibblePairTbl.entry[c];
+    return NeonTbl{vld1q_u8(e.lo), vld1q_u8(e.hi)};
+}
+
+CHEETAH_FORCE_INLINE poly8x16_t neon_ld1r_p8(const uint8_t* p) noexcept {
+    return vreinterpretq_p8_u8(vld1q_dup_u8(p));
+}
+
 CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_nibbles(
     uint8x16_t lo_nib, uint8x16_t hi_nib, NeonTbl tbl) noexcept {
     return veorq_u8(vqtbl1q_u8(tbl.lo, lo_nib), vqtbl1q_u8(tbl.hi, hi_nib));
@@ -278,6 +287,11 @@ CHEETAH_FORCE_INLINE NeonTbl neon_load_tbl(const uint8_t* lo_ptr,
     return t;
 }
 
+CHEETAH_FORCE_INLINE NeonTbl neon_load_pair_tbl(uint8_t c) noexcept {
+    const NibblePair& e = kNibblePairTbl.entry[c];
+    return neon_load_tbl(e.lo, e.hi);
+}
+
 CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_nibbles(
     uint8x16_t lo_nib, uint8x16_t hi_nib, NeonTbl tbl) noexcept {
     const uint8x8_t r0 = veor_u8(vtbl2_u8(tbl.lo, vget_low_u8(lo_nib)),
@@ -307,19 +321,24 @@ CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_xor_vec(
 }
 #endif
 
-struct NeonOps {
+#ifndef CHEETAH_NEON_OPS_NAME
+# define CHEETAH_NEON_OPS_NAME NeonOps
+#endif
+
+struct CHEETAH_NEON_OPS_NAME {
     static constexpr const char* kName = "NEON";
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdFwht65535 = true;
     static constexpr bool kHasSimdEvalLocatorGf8 = true;
     static constexpr bool kHasSimdEvalPolyGf8 = false;
-    static constexpr bool kHasSimdGf8R8 = false;
     static constexpr bool kHasSimdTower32Fused = false;
 #if defined(__aarch64__) || defined(_M_ARM64)
+    static constexpr bool kHasSimdGf8R8 = true;
     static constexpr bool kHasSimdProjectDot = true;
     static constexpr bool kHasSimdBary32 = true;
     static constexpr bool kHasSimdGf16Matmul = true;
 #else
+    static constexpr bool kHasSimdGf8R8 = false;
     static constexpr bool kHasSimdProjectDot = false;
     static constexpr bool kHasSimdBary32 = false;
     static constexpr bool kHasSimdGf16Matmul = false;
@@ -393,21 +412,26 @@ struct NeonOps {
             if (dst != src) std::memcpy(dst, src, nbytes);
             return;
         }
-        const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[c], kSplitNibbleTbl.hi[c]);
+        const NeonTbl tbl = neon_load_pair_tbl(c);
         [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
-        for (; i + 32u <= nbytes; i += 32u) {
+        for (; i + 64u <= nbytes; i += 64u) {
             const uint8x16_t v0 = vld1q_u8(src + i);
             const uint8x16_t v1 = vld1q_u8(src + i + 16);
+            const uint8x16_t v2 = vld1q_u8(src + i + 32);
+            const uint8x16_t v3 = vld1q_u8(src + i + 48);
             vst1q_u8(dst + i, neon_gf_mul_vec(v0, tbl, mask_0f));
             vst1q_u8(dst + i + 16, neon_gf_mul_vec(v1, tbl, mask_0f));
+            vst1q_u8(dst + i + 32, neon_gf_mul_vec(v2, tbl, mask_0f));
+            vst1q_u8(dst + i + 48, neon_gf_mul_vec(v3, tbl, mask_0f));
         }
         for (; i + 16u <= nbytes; i += 16u) {
             vst1q_u8(dst + i, neon_gf_mul_vec(vld1q_u8(src + i), tbl, mask_0f));
         }
+        const NibblePair& ep = kNibblePairTbl.entry[c];
         for (; i < nbytes; ++i) {
             const uint8_t x = src[i];
-            dst[i] = static_cast<uint8_t>(kSplitNibbleTbl.lo[c][x & 0x0F] ^ kSplitNibbleTbl.hi[c][x >> 4]);
+            dst[i] = static_cast<uint8_t>(ep.lo[x & 0x0F] ^ ep.hi[x >> 4]);
         }
     }
 
@@ -420,24 +444,30 @@ struct NeonOps {
             xor_buf(dst, src, nbytes);
             return;
         }
-        const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[c], kSplitNibbleTbl.hi[c]);
+        const NeonTbl tbl = neon_load_pair_tbl(c);
         [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
-        for (; i + 32u <= nbytes; i += 32u) {
+        for (; i + 64u <= nbytes; i += 64u) {
             const uint8x16_t s0 = vld1q_u8(src + i);
             const uint8x16_t s1 = vld1q_u8(src + i + 16);
+            const uint8x16_t s2 = vld1q_u8(src + i + 32);
+            const uint8x16_t s3 = vld1q_u8(src + i + 48);
             const uint8x16_t d0 = vld1q_u8(dst + i);
             const uint8x16_t d1 = vld1q_u8(dst + i + 16);
+            const uint8x16_t d2 = vld1q_u8(dst + i + 32);
+            const uint8x16_t d3 = vld1q_u8(dst + i + 48);
             vst1q_u8(dst + i, neon_gf_mul_xor_vec(d0, s0, tbl, mask_0f));
             vst1q_u8(dst + i + 16, neon_gf_mul_xor_vec(d1, s1, tbl, mask_0f));
+            vst1q_u8(dst + i + 32, neon_gf_mul_xor_vec(d2, s2, tbl, mask_0f));
+            vst1q_u8(dst + i + 48, neon_gf_mul_xor_vec(d3, s3, tbl, mask_0f));
         }
         for (; i + 16u <= nbytes; i += 16u) {
             vst1q_u8(dst + i, neon_gf_mul_xor_vec(vld1q_u8(dst + i), vld1q_u8(src + i), tbl, mask_0f));
         }
+        const NibblePair& ep = kNibblePairTbl.entry[c];
         for (; i < nbytes; ++i) {
             const uint8_t x = src[i];
-            dst[i] = static_cast<uint8_t>(
-                dst[i] ^ kSplitNibbleTbl.lo[c][x & 0x0F] ^ kSplitNibbleTbl.hi[c][x >> 4]);
+            dst[i] = static_cast<uint8_t>(dst[i] ^ ep.lo[x & 0x0F] ^ ep.hi[x >> 4]);
         }
     }
 
@@ -450,11 +480,15 @@ struct NeonOps {
         const NeonTbl tbl = neon_load_tbl(lo, hi);
         [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
-        for (; i + 32u <= nbytes; i += 32u) {
+        for (; i + 64u <= nbytes; i += 64u) {
             const uint8x16_t v0 = vld1q_u8(buf + i);
             const uint8x16_t v1 = vld1q_u8(buf + i + 16);
+            const uint8x16_t v2 = vld1q_u8(buf + i + 32);
+            const uint8x16_t v3 = vld1q_u8(buf + i + 48);
             vst1q_u8(buf + i, neon_gf_mul_vec(v0, tbl, mask_0f));
             vst1q_u8(buf + i + 16, neon_gf_mul_vec(v1, tbl, mask_0f));
+            vst1q_u8(buf + i + 32, neon_gf_mul_vec(v2, tbl, mask_0f));
+            vst1q_u8(buf + i + 48, neon_gf_mul_vec(v3, tbl, mask_0f));
         }
         for (; i + 16u <= nbytes; i += 16u) {
             vst1q_u8(buf + i, neon_gf_mul_vec(vld1q_u8(buf + i), tbl, mask_0f));
@@ -475,15 +509,23 @@ struct NeonOps {
         }
         if (w == 1u) {
             size_t i = 0;
-            for (; i + 32u <= nbytes; i += 32u) {
+            for (; i + 64u <= nbytes; i += 64u) {
                 const uint8x16_t a0 = vld1q_u8(x + i);
-                const uint8x16_t b0 = vld1q_u8(y + i);
                 const uint8x16_t a1 = vld1q_u8(x + i + 16);
+                const uint8x16_t a2 = vld1q_u8(x + i + 32);
+                const uint8x16_t a3 = vld1q_u8(x + i + 48);
+                const uint8x16_t b0 = vld1q_u8(y + i);
                 const uint8x16_t b1 = vld1q_u8(y + i + 16);
+                const uint8x16_t b2 = vld1q_u8(y + i + 32);
+                const uint8x16_t b3 = vld1q_u8(y + i + 48);
                 vst1q_u8(x + i, veorq_u8(a0, b0));
-                vst1q_u8(y + i, a0);
                 vst1q_u8(x + i + 16, veorq_u8(a1, b1));
+                vst1q_u8(x + i + 32, veorq_u8(a2, b2));
+                vst1q_u8(x + i + 48, veorq_u8(a3, b3));
+                vst1q_u8(y + i, a0);
                 vst1q_u8(y + i + 16, a1);
+                vst1q_u8(y + i + 32, a2);
+                vst1q_u8(y + i + 48, a3);
             }
             for (; i + 16u <= nbytes; i += 16u) {
                 const uint8x16_t a0 = vld1q_u8(x + i);
@@ -498,20 +540,30 @@ struct NeonOps {
             }
             return;
         }
-        const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[w], kSplitNibbleTbl.hi[w]);
+        const NeonTbl tbl = neon_load_pair_tbl(w);
         [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
-        for (; i + 32u <= nbytes; i += 32u) {
+        for (; i + 64u <= nbytes; i += 64u) {
             const uint8x16_t a0 = vld1q_u8(x + i);
-            const uint8x16_t b0 = vld1q_u8(y + i);
             const uint8x16_t a1 = vld1q_u8(x + i + 16);
+            const uint8x16_t a2 = vld1q_u8(x + i + 32);
+            const uint8x16_t a3 = vld1q_u8(x + i + 48);
+            const uint8x16_t b0 = vld1q_u8(y + i);
             const uint8x16_t b1 = vld1q_u8(y + i + 16);
+            const uint8x16_t b2 = vld1q_u8(y + i + 32);
+            const uint8x16_t b3 = vld1q_u8(y + i + 48);
             const uint8x16_t nx0 = neon_gf_mul_xor_vec(a0, b0, tbl, mask_0f);
             const uint8x16_t nx1 = neon_gf_mul_xor_vec(a1, b1, tbl, mask_0f);
+            const uint8x16_t nx2 = neon_gf_mul_xor_vec(a2, b2, tbl, mask_0f);
+            const uint8x16_t nx3 = neon_gf_mul_xor_vec(a3, b3, tbl, mask_0f);
             vst1q_u8(x + i, nx0);
-            vst1q_u8(y + i, veorq_u8(nx0, b0));
             vst1q_u8(x + i + 16, nx1);
+            vst1q_u8(x + i + 32, nx2);
+            vst1q_u8(x + i + 48, nx3);
+            vst1q_u8(y + i, veorq_u8(nx0, b0));
             vst1q_u8(y + i + 16, veorq_u8(nx1, b1));
+            vst1q_u8(y + i + 32, veorq_u8(nx2, b2));
+            vst1q_u8(y + i + 48, veorq_u8(nx3, b3));
         }
         for (; i + 16u <= nbytes; i += 16u) {
             const uint8x16_t a0 = vld1q_u8(x + i);
@@ -520,11 +572,11 @@ struct NeonOps {
             vst1q_u8(x + i, nx0);
             vst1q_u8(y + i, veorq_u8(nx0, b0));
         }
+        const NibblePair& ep = kNibblePairTbl.entry[w];
         for (; i < nbytes; ++i) {
             const uint8_t a = x[i];
             const uint8_t b = y[i];
-            const uint8_t nx = static_cast<uint8_t>(
-                a ^ kSplitNibbleTbl.lo[w][b & 0x0F] ^ kSplitNibbleTbl.hi[w][b >> 4]);
+            const uint8_t nx = static_cast<uint8_t>(a ^ ep.lo[b & 0x0F] ^ ep.hi[b >> 4]);
             x[i] = nx;
             y[i] = static_cast<uint8_t>(nx ^ b);
         }
@@ -540,15 +592,23 @@ struct NeonOps {
         }
         if (w == 1u) {
             size_t i = 0;
-            for (; i + 32u <= nbytes; i += 32u) {
+            for (; i + 64u <= nbytes; i += 64u) {
                 const uint8x16_t a0 = vld1q_u8(x + i);
-                const uint8x16_t b0 = vld1q_u8(y + i);
                 const uint8x16_t a1 = vld1q_u8(x + i + 16);
+                const uint8x16_t a2 = vld1q_u8(x + i + 32);
+                const uint8x16_t a3 = vld1q_u8(x + i + 48);
+                const uint8x16_t b0 = vld1q_u8(y + i);
                 const uint8x16_t b1 = vld1q_u8(y + i + 16);
+                const uint8x16_t b2 = vld1q_u8(y + i + 32);
+                const uint8x16_t b3 = vld1q_u8(y + i + 48);
                 vst1q_u8(x + i, b0);
-                vst1q_u8(y + i, veorq_u8(a0, b0));
                 vst1q_u8(x + i + 16, b1);
+                vst1q_u8(x + i + 32, b2);
+                vst1q_u8(x + i + 48, b3);
+                vst1q_u8(y + i, veorq_u8(a0, b0));
                 vst1q_u8(y + i + 16, veorq_u8(a1, b1));
+                vst1q_u8(y + i + 32, veorq_u8(a2, b2));
+                vst1q_u8(y + i + 48, veorq_u8(a3, b3));
             }
             for (; i + 16u <= nbytes; i += 16u) {
                 const uint8x16_t a0 = vld1q_u8(x + i);
@@ -564,20 +624,30 @@ struct NeonOps {
             }
             return;
         }
-        const NeonTbl tbl = neon_load_tbl(kSplitNibbleTbl.lo[w], kSplitNibbleTbl.hi[w]);
+        const NeonTbl tbl = neon_load_pair_tbl(w);
         [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0;
-        for (; i + 32u <= nbytes; i += 32u) {
+        for (; i + 64u <= nbytes; i += 64u) {
             const uint8x16_t a0 = vld1q_u8(x + i);
-            const uint8x16_t b0 = vld1q_u8(y + i);
             const uint8x16_t a1 = vld1q_u8(x + i + 16);
+            const uint8x16_t a2 = vld1q_u8(x + i + 32);
+            const uint8x16_t a3 = vld1q_u8(x + i + 48);
+            const uint8x16_t b0 = vld1q_u8(y + i);
             const uint8x16_t b1 = vld1q_u8(y + i + 16);
+            const uint8x16_t b2 = vld1q_u8(y + i + 32);
+            const uint8x16_t b3 = vld1q_u8(y + i + 48);
             const uint8x16_t ny0 = veorq_u8(a0, b0);
             const uint8x16_t ny1 = veorq_u8(a1, b1);
+            const uint8x16_t ny2 = veorq_u8(a2, b2);
+            const uint8x16_t ny3 = veorq_u8(a3, b3);
             vst1q_u8(y + i, ny0);
-            vst1q_u8(x + i, neon_gf_mul_xor_vec(a0, ny0, tbl, mask_0f));
             vst1q_u8(y + i + 16, ny1);
+            vst1q_u8(y + i + 32, ny2);
+            vst1q_u8(y + i + 48, ny3);
+            vst1q_u8(x + i, neon_gf_mul_xor_vec(a0, ny0, tbl, mask_0f));
             vst1q_u8(x + i + 16, neon_gf_mul_xor_vec(a1, ny1, tbl, mask_0f));
+            vst1q_u8(x + i + 32, neon_gf_mul_xor_vec(a2, ny2, tbl, mask_0f));
+            vst1q_u8(x + i + 48, neon_gf_mul_xor_vec(a3, ny3, tbl, mask_0f));
         }
         for (; i + 16u <= nbytes; i += 16u) {
             const uint8x16_t a0 = vld1q_u8(x + i);
@@ -586,12 +656,12 @@ struct NeonOps {
             vst1q_u8(y + i, ny0);
             vst1q_u8(x + i, neon_gf_mul_xor_vec(a0, ny0, tbl, mask_0f));
         }
+        const NibblePair& ep = kNibblePairTbl.entry[w];
         for (; i < nbytes; ++i) {
             const uint8_t a = x[i];
             const uint8_t ny = static_cast<uint8_t>(a ^ y[i]);
             y[i] = ny;
-            x[i] = static_cast<uint8_t>(
-                a ^ kSplitNibbleTbl.lo[w][ny & 0x0F] ^ kSplitNibbleTbl.hi[w][ny >> 4]);
+            x[i] = static_cast<uint8_t>(a ^ ep.lo[ny & 0x0F] ^ ep.hi[ny >> 4]);
         }
     }
 
@@ -660,12 +730,50 @@ struct NeonOps {
                                               uint8_t tw01,
                                               uint8_t tw23) noexcept {
         [[maybe_unused]] const NeonTbl t02 = Z02 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)}
-                                                 : neon_load_tbl(kSplitNibbleTbl.lo[tw02], kSplitNibbleTbl.hi[tw02]);
+                                                 : neon_load_pair_tbl(tw02);
         [[maybe_unused]] const NeonTbl t01 = Z01 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)}
-                                                 : neon_load_tbl(kSplitNibbleTbl.lo[tw01], kSplitNibbleTbl.hi[tw01]);
-        const NeonTbl t23 = neon_load_tbl(kSplitNibbleTbl.lo[tw23], kSplitNibbleTbl.hi[tw23]);
+                                                 : neon_load_pair_tbl(tw01);
+        const NeonTbl t23 = neon_load_pair_tbl(tw23);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            uint8x16_t a0 = vld1q_u8(p0 + i);
+            uint8x16_t b0 = vld1q_u8(p0 + i + 16u);
+            uint8x16_t a1 = vld1q_u8(p1 + i);
+            uint8x16_t b1 = vld1q_u8(p1 + i + 16u);
+            uint8x16_t a2 = vld1q_u8(p2 + i);
+            uint8x16_t b2 = vld1q_u8(p2 + i + 16u);
+            uint8x16_t a3 = vld1q_u8(p3 + i);
+            uint8x16_t b3 = vld1q_u8(p3 + i + 16u);
+            if constexpr (!Z02) {
+                a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                b0 = neon_gf_mul_xor_vec(b0, b2, t02, mask_0f);
+                a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                b1 = neon_gf_mul_xor_vec(b1, b3, t02, mask_0f);
+            }
+            a2 = veorq_u8(a2, a0);
+            b2 = veorq_u8(b2, b0);
+            a3 = veorq_u8(a3, a1);
+            b3 = veorq_u8(b3, b1);
+            if constexpr (!Z01) {
+                a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                b0 = neon_gf_mul_xor_vec(b0, b1, t01, mask_0f);
+            }
+            a1 = veorq_u8(a1, a0);
+            b1 = veorq_u8(b1, b0);
+            a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+            b2 = neon_gf_mul_xor_vec(b2, b3, t23, mask_0f);
+            a3 = veorq_u8(a3, a2);
+            b3 = veorq_u8(b3, b2);
+            vst1q_u8(p0 + i, a0);
+            vst1q_u8(p0 + i + 16u, b0);
+            vst1q_u8(p1 + i, a1);
+            vst1q_u8(p1 + i + 16u, b1);
+            vst1q_u8(p2 + i, a2);
+            vst1q_u8(p2 + i + 16u, b2);
+            vst1q_u8(p3 + i, a3);
+            vst1q_u8(p3 + i + 16u, b3);
+        }
         for (; i + 16u <= nbytes; i += 16u) {
             uint8x16_t a0 = vld1q_u8(p0 + i);
             uint8x16_t a1 = vld1q_u8(p1 + i);
@@ -701,12 +809,50 @@ struct NeonOps {
                                               uint8_t tw01,
                                               uint8_t tw23) noexcept {
         [[maybe_unused]] const NeonTbl t02 = Z02 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)}
-                                                 : neon_load_tbl(kSplitNibbleTbl.lo[tw02], kSplitNibbleTbl.hi[tw02]);
+                                                 : neon_load_pair_tbl(tw02);
         [[maybe_unused]] const NeonTbl t01 = Z01 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)}
-                                                 : neon_load_tbl(kSplitNibbleTbl.lo[tw01], kSplitNibbleTbl.hi[tw01]);
-        const NeonTbl t23 = neon_load_tbl(kSplitNibbleTbl.lo[tw23], kSplitNibbleTbl.hi[tw23]);
+                                                 : neon_load_pair_tbl(tw01);
+        const NeonTbl t23 = neon_load_pair_tbl(tw23);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         size_t i = 0u;
+        for (; i + 32u <= nbytes; i += 32u) {
+            uint8x16_t a0 = vld1q_u8(p0 + i);
+            uint8x16_t b0 = vld1q_u8(p0 + i + 16u);
+            uint8x16_t a1 = vld1q_u8(p1 + i);
+            uint8x16_t b1 = vld1q_u8(p1 + i + 16u);
+            uint8x16_t a2 = vld1q_u8(p2 + i);
+            uint8x16_t b2 = vld1q_u8(p2 + i + 16u);
+            uint8x16_t a3 = vld1q_u8(p3 + i);
+            uint8x16_t b3 = vld1q_u8(p3 + i + 16u);
+            a1 = veorq_u8(a1, a0);
+            b1 = veorq_u8(b1, b0);
+            if constexpr (!Z01) {
+                a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                b0 = neon_gf_mul_xor_vec(b0, b1, t01, mask_0f);
+            }
+            a3 = veorq_u8(a3, a2);
+            b3 = veorq_u8(b3, b2);
+            a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+            b2 = neon_gf_mul_xor_vec(b2, b3, t23, mask_0f);
+            a2 = veorq_u8(a2, a0);
+            b2 = veorq_u8(b2, b0);
+            a3 = veorq_u8(a3, a1);
+            b3 = veorq_u8(b3, b1);
+            if constexpr (!Z02) {
+                a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                b0 = neon_gf_mul_xor_vec(b0, b2, t02, mask_0f);
+                a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                b1 = neon_gf_mul_xor_vec(b1, b3, t02, mask_0f);
+            }
+            vst1q_u8(p0 + i, a0);
+            vst1q_u8(p0 + i + 16u, b0);
+            vst1q_u8(p1 + i, a1);
+            vst1q_u8(p1 + i + 16u, b1);
+            vst1q_u8(p2 + i, a2);
+            vst1q_u8(p2 + i + 16u, b2);
+            vst1q_u8(p3 + i, a3);
+            vst1q_u8(p3 + i + 16u, b3);
+        }
         for (; i + 16u <= nbytes; i += 16u) {
             uint8x16_t a0 = vld1q_u8(p0 + i);
             uint8x16_t a1 = vld1q_u8(p1 + i);
@@ -771,10 +917,10 @@ struct NeonOps {
                                                     size_t row_stride, size_t nbytes,
                                                     uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
         [[maybe_unused]] const NeonTbl t02 = Z02 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)}
-                                                 : neon_load_tbl(kSplitNibbleTbl.lo[tw02], kSplitNibbleTbl.hi[tw02]);
+                                                 : neon_load_pair_tbl(tw02);
         [[maybe_unused]] const NeonTbl t01 = Z01 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)}
-                                                 : neon_load_tbl(kSplitNibbleTbl.lo[tw01], kSplitNibbleTbl.hi[tw01]);
-        const NeonTbl t23 = neon_load_tbl(kSplitNibbleTbl.lo[tw23], kSplitNibbleTbl.hi[tw23]);
+                                                 : neon_load_pair_tbl(tw01);
+        const NeonTbl t23 = neon_load_pair_tbl(tw23);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         const size_t q_step = static_cast<size_t>(quarter) * row_stride;
         const size_t vec_end = nbytes & ~size_t{15u};
@@ -785,7 +931,34 @@ struct NeonOps {
                 uint8_t* p1 = row_base + q_step;
                 uint8_t* p2 = row_base + 2u * q_step;
                 uint8_t* p3 = row_base + 3u * q_step;
-                for (size_t i = 0u; i < vec_end; i += 16u) {
+                size_t i = 0u;
+                for (; i + 32u <= vec_end; i += 32u) {
+                    uint8x16_t a0 = vld1q_u8(p0 + i), b0 = vld1q_u8(p0 + i + 16u);
+                    uint8x16_t a1 = vld1q_u8(p1 + i), b1 = vld1q_u8(p1 + i + 16u);
+                    uint8x16_t a2 = vld1q_u8(p2 + i), b2 = vld1q_u8(p2 + i + 16u);
+                    uint8x16_t a3 = vld1q_u8(p3 + i), b3 = vld1q_u8(p3 + i + 16u);
+                    if constexpr (!Z02) {
+                        a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                        b0 = neon_gf_mul_xor_vec(b0, b2, t02, mask_0f);
+                        a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                        b1 = neon_gf_mul_xor_vec(b1, b3, t02, mask_0f);
+                    }
+                    a2 = veorq_u8(a2, a0); b2 = veorq_u8(b2, b0);
+                    a3 = veorq_u8(a3, a1); b3 = veorq_u8(b3, b1);
+                    if constexpr (!Z01) {
+                        a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                        b0 = neon_gf_mul_xor_vec(b0, b1, t01, mask_0f);
+                    }
+                    a1 = veorq_u8(a1, a0); b1 = veorq_u8(b1, b0);
+                    a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+                    b2 = neon_gf_mul_xor_vec(b2, b3, t23, mask_0f);
+                    a3 = veorq_u8(a3, a2); b3 = veorq_u8(b3, b2);
+                    vst1q_u8(p0 + i, a0); vst1q_u8(p0 + i + 16u, b0);
+                    vst1q_u8(p1 + i, a1); vst1q_u8(p1 + i + 16u, b1);
+                    vst1q_u8(p2 + i, a2); vst1q_u8(p2 + i + 16u, b2);
+                    vst1q_u8(p3 + i, a3); vst1q_u8(p3 + i + 16u, b3);
+                }
+                for (; i < vec_end; i += 16u) {
                     uint8x16_t a0 = vld1q_u8(p0 + i);
                     uint8x16_t a1 = vld1q_u8(p1 + i);
                     uint8x16_t a2 = vld1q_u8(p2 + i);
@@ -824,10 +997,10 @@ struct NeonOps {
                                                     size_t row_stride, size_t nbytes,
                                                     uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
         [[maybe_unused]] const NeonTbl t02 = Z02 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)}
-                                                 : neon_load_tbl(kSplitNibbleTbl.lo[tw02], kSplitNibbleTbl.hi[tw02]);
+                                                 : neon_load_pair_tbl(tw02);
         [[maybe_unused]] const NeonTbl t01 = Z01 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)}
-                                                 : neon_load_tbl(kSplitNibbleTbl.lo[tw01], kSplitNibbleTbl.hi[tw01]);
-        const NeonTbl t23 = neon_load_tbl(kSplitNibbleTbl.lo[tw23], kSplitNibbleTbl.hi[tw23]);
+                                                 : neon_load_pair_tbl(tw01);
+        const NeonTbl t23 = neon_load_pair_tbl(tw23);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         const size_t q_step = static_cast<size_t>(quarter) * row_stride;
         const size_t vec_end = nbytes & ~size_t{15u};
@@ -838,7 +1011,34 @@ struct NeonOps {
                 uint8_t* p1 = row_base + q_step;
                 uint8_t* p2 = row_base + 2u * q_step;
                 uint8_t* p3 = row_base + 3u * q_step;
-                for (size_t i = 0u; i < vec_end; i += 16u) {
+                size_t i = 0u;
+                for (; i + 32u <= vec_end; i += 32u) {
+                    uint8x16_t a0 = vld1q_u8(p0 + i), b0 = vld1q_u8(p0 + i + 16u);
+                    uint8x16_t a1 = vld1q_u8(p1 + i), b1 = vld1q_u8(p1 + i + 16u);
+                    uint8x16_t a2 = vld1q_u8(p2 + i), b2 = vld1q_u8(p2 + i + 16u);
+                    uint8x16_t a3 = vld1q_u8(p3 + i), b3 = vld1q_u8(p3 + i + 16u);
+                    a1 = veorq_u8(a1, a0); b1 = veorq_u8(b1, b0);
+                    if constexpr (!Z01) {
+                        a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                        b0 = neon_gf_mul_xor_vec(b0, b1, t01, mask_0f);
+                    }
+                    a3 = veorq_u8(a3, a2); b3 = veorq_u8(b3, b2);
+                    a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+                    b2 = neon_gf_mul_xor_vec(b2, b3, t23, mask_0f);
+                    a2 = veorq_u8(a2, a0); b2 = veorq_u8(b2, b0);
+                    a3 = veorq_u8(a3, a1); b3 = veorq_u8(b3, b1);
+                    if constexpr (!Z02) {
+                        a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                        b0 = neon_gf_mul_xor_vec(b0, b2, t02, mask_0f);
+                        a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                        b1 = neon_gf_mul_xor_vec(b1, b3, t02, mask_0f);
+                    }
+                    vst1q_u8(p0 + i, a0); vst1q_u8(p0 + i + 16u, b0);
+                    vst1q_u8(p1 + i, a1); vst1q_u8(p1 + i + 16u, b1);
+                    vst1q_u8(p2 + i, a2); vst1q_u8(p2 + i + 16u, b2);
+                    vst1q_u8(p3 + i, a3); vst1q_u8(p3 + i + 16u, b3);
+                }
+                for (; i < vec_end; i += 16u) {
                     uint8x16_t a0 = vld1q_u8(p0 + i);
                     uint8x16_t a1 = vld1q_u8(p1 + i);
                     uint8x16_t a2 = vld1q_u8(p2 + i);
@@ -869,6 +1069,526 @@ struct NeonOps {
                                 row_base + 2u * q_step, row_base + 3u * q_step,
                                 vec_end, nbytes, tw02, tw01, tw23);
             }
+        }
+    }
+
+    static void neon_gf8_r2_fwd_oop(uint8_t* __restrict dx, uint8_t* __restrict dy,
+                                    const uint8_t* __restrict sx, const uint8_t* __restrict sy,
+                                    size_t nbytes, uint8_t w) noexcept {
+        size_t i = 0u;
+        if (w == 0u) {
+            std::memcpy(dx, sx, nbytes);
+            for (; i + 64u <= nbytes; i += 64u) {
+                vst1q_u8(dy + i, veorq_u8(vld1q_u8(sx + i), vld1q_u8(sy + i)));
+                vst1q_u8(dy + i + 16u, veorq_u8(vld1q_u8(sx + i + 16u), vld1q_u8(sy + i + 16u)));
+                vst1q_u8(dy + i + 32u, veorq_u8(vld1q_u8(sx + i + 32u), vld1q_u8(sy + i + 32u)));
+                vst1q_u8(dy + i + 48u, veorq_u8(vld1q_u8(sx + i + 48u), vld1q_u8(sy + i + 48u)));
+            }
+            for (; i + 16u <= nbytes; i += 16u) {
+                vst1q_u8(dy + i, veorq_u8(vld1q_u8(sx + i), vld1q_u8(sy + i)));
+            }
+            for (; i < nbytes; ++i) dy[i] = static_cast<uint8_t>(sx[i] ^ sy[i]);
+            return;
+        }
+        if (w == 1u) {
+            for (; i + 64u <= nbytes; i += 64u) {
+                const uint8x16_t a0 = vld1q_u8(sx + i), a1 = vld1q_u8(sx + i + 16u);
+                const uint8x16_t a2 = vld1q_u8(sx + i + 32u), a3 = vld1q_u8(sx + i + 48u);
+                vst1q_u8(dx + i, veorq_u8(a0, vld1q_u8(sy + i)));
+                vst1q_u8(dx + i + 16u, veorq_u8(a1, vld1q_u8(sy + i + 16u)));
+                vst1q_u8(dx + i + 32u, veorq_u8(a2, vld1q_u8(sy + i + 32u)));
+                vst1q_u8(dx + i + 48u, veorq_u8(a3, vld1q_u8(sy + i + 48u)));
+                vst1q_u8(dy + i, a0); vst1q_u8(dy + i + 16u, a1);
+                vst1q_u8(dy + i + 32u, a2); vst1q_u8(dy + i + 48u, a3);
+            }
+            for (; i + 16u <= nbytes; i += 16u) {
+                const uint8x16_t a0 = vld1q_u8(sx + i);
+                vst1q_u8(dx + i, veorq_u8(a0, vld1q_u8(sy + i)));
+                vst1q_u8(dy + i, a0);
+            }
+            for (; i < nbytes; ++i) {
+                const uint8_t a = sx[i];
+                dx[i] = static_cast<uint8_t>(a ^ sy[i]);
+                dy[i] = a;
+            }
+            return;
+        }
+        const NeonTbl tbl = neon_load_pair_tbl(w);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        for (; i + 32u <= nbytes; i += 32u) {
+            const uint8x16_t a0 = vld1q_u8(sx + i), a1 = vld1q_u8(sx + i + 16u);
+            const uint8x16_t b0 = vld1q_u8(sy + i), b1 = vld1q_u8(sy + i + 16u);
+            const uint8x16_t nx0 = neon_gf_mul_xor_vec(a0, b0, tbl, mask_0f);
+            const uint8x16_t nx1 = neon_gf_mul_xor_vec(a1, b1, tbl, mask_0f);
+            vst1q_u8(dx + i, nx0); vst1q_u8(dx + i + 16u, nx1);
+            vst1q_u8(dy + i, veorq_u8(nx0, b0)); vst1q_u8(dy + i + 16u, veorq_u8(nx1, b1));
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            const uint8x16_t a0 = vld1q_u8(sx + i), b0 = vld1q_u8(sy + i);
+            const uint8x16_t nx0 = neon_gf_mul_xor_vec(a0, b0, tbl, mask_0f);
+            vst1q_u8(dx + i, nx0);
+            vst1q_u8(dy + i, veorq_u8(nx0, b0));
+        }
+        const NibblePair& ep = kNibblePairTbl.entry[w];
+        for (; i < nbytes; ++i) {
+            const uint8_t a = sx[i], b = sy[i];
+            const uint8_t nx = static_cast<uint8_t>(a ^ ep.lo[b & 0x0Fu] ^ ep.hi[b >> 4u]);
+            dx[i] = nx;
+            dy[i] = static_cast<uint8_t>(nx ^ b);
+        }
+    }
+
+    static void neon_gf8_r2_inv_oop(uint8_t* __restrict dx, uint8_t* __restrict dy,
+                                    const uint8_t* __restrict sx, const uint8_t* __restrict sy,
+                                    size_t nbytes, uint8_t w) noexcept {
+        size_t i = 0u;
+        if (w == 0u) {
+            std::memcpy(dx, sx, nbytes);
+            for (; i + 64u <= nbytes; i += 64u) {
+                vst1q_u8(dy + i, veorq_u8(vld1q_u8(sx + i), vld1q_u8(sy + i)));
+                vst1q_u8(dy + i + 16u, veorq_u8(vld1q_u8(sx + i + 16u), vld1q_u8(sy + i + 16u)));
+                vst1q_u8(dy + i + 32u, veorq_u8(vld1q_u8(sx + i + 32u), vld1q_u8(sy + i + 32u)));
+                vst1q_u8(dy + i + 48u, veorq_u8(vld1q_u8(sx + i + 48u), vld1q_u8(sy + i + 48u)));
+            }
+            for (; i + 16u <= nbytes; i += 16u) {
+                vst1q_u8(dy + i, veorq_u8(vld1q_u8(sx + i), vld1q_u8(sy + i)));
+            }
+            for (; i < nbytes; ++i) dy[i] = static_cast<uint8_t>(sx[i] ^ sy[i]);
+            return;
+        }
+        if (w == 1u) {
+            std::memcpy(dx, sy, nbytes);
+            for (; i + 64u <= nbytes; i += 64u) {
+                vst1q_u8(dy + i, veorq_u8(vld1q_u8(sx + i), vld1q_u8(sy + i)));
+                vst1q_u8(dy + i + 16u, veorq_u8(vld1q_u8(sx + i + 16u), vld1q_u8(sy + i + 16u)));
+                vst1q_u8(dy + i + 32u, veorq_u8(vld1q_u8(sx + i + 32u), vld1q_u8(sy + i + 32u)));
+                vst1q_u8(dy + i + 48u, veorq_u8(vld1q_u8(sx + i + 48u), vld1q_u8(sy + i + 48u)));
+            }
+            for (; i + 16u <= nbytes; i += 16u) {
+                vst1q_u8(dy + i, veorq_u8(vld1q_u8(sx + i), vld1q_u8(sy + i)));
+            }
+            for (; i < nbytes; ++i) dy[i] = static_cast<uint8_t>(sx[i] ^ sy[i]);
+            return;
+        }
+        const NeonTbl tbl = neon_load_pair_tbl(w);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        for (; i + 32u <= nbytes; i += 32u) {
+            const uint8x16_t a0 = vld1q_u8(sx + i), a1 = vld1q_u8(sx + i + 16u);
+            const uint8x16_t ny0 = veorq_u8(a0, vld1q_u8(sy + i));
+            const uint8x16_t ny1 = veorq_u8(a1, vld1q_u8(sy + i + 16u));
+            vst1q_u8(dy + i, ny0); vst1q_u8(dy + i + 16u, ny1);
+            vst1q_u8(dx + i, neon_gf_mul_xor_vec(a0, ny0, tbl, mask_0f));
+            vst1q_u8(dx + i + 16u, neon_gf_mul_xor_vec(a1, ny1, tbl, mask_0f));
+        }
+        for (; i + 16u <= nbytes; i += 16u) {
+            const uint8x16_t a0 = vld1q_u8(sx + i);
+            const uint8x16_t ny0 = veorq_u8(a0, vld1q_u8(sy + i));
+            vst1q_u8(dy + i, ny0);
+            vst1q_u8(dx + i, neon_gf_mul_xor_vec(a0, ny0, tbl, mask_0f));
+        }
+        const NibblePair& ep = kNibblePairTbl.entry[w];
+        for (; i < nbytes; ++i) {
+            const uint8_t a = sx[i], ny = static_cast<uint8_t>(a ^ sy[i]);
+            dy[i] = ny;
+            dx[i] = static_cast<uint8_t>(a ^ ep.lo[ny & 0x0Fu] ^ ep.hi[ny >> 4u]);
+        }
+    }
+
+    static void gf8_r8_fwd(uint8_t* base, size_t row_step, const uint8_t* tw7, size_t bytes) noexcept {
+        uint8_t* p[8];
+        for (size_t i = 0u; i < 8u; ++i) p[i] = base + i * row_step;
+        constexpr size_t kStrip = 512u;
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+            gf8_r4_fwd(p[0] + off, p[2] + off, p[4] + off, p[6] + off, chunk, tw7[0], tw7[1], tw7[2]);
+            gf8_r4_fwd(p[1] + off, p[3] + off, p[5] + off, p[7] + off, chunk, tw7[0], tw7[1], tw7[2]);
+            gf8_r2_fwd(p[0] + off, p[1] + off, chunk, tw7[3]);
+            gf8_r2_fwd(p[2] + off, p[3] + off, chunk, tw7[4]);
+            gf8_r2_fwd(p[4] + off, p[5] + off, chunk, tw7[5]);
+            gf8_r2_fwd(p[6] + off, p[7] + off, chunk, tw7[6]);
+        }
+    }
+
+    static void gf8_r8_inv(uint8_t* base, size_t row_step, const uint8_t* tw7, size_t bytes) noexcept {
+        uint8_t* p[8];
+        for (size_t i = 0u; i < 8u; ++i) p[i] = base + i * row_step;
+        constexpr size_t kStrip = 512u;
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+            gf8_r2_inv(p[0] + off, p[1] + off, chunk, tw7[3]);
+            gf8_r2_inv(p[2] + off, p[3] + off, chunk, tw7[4]);
+            gf8_r2_inv(p[4] + off, p[5] + off, chunk, tw7[5]);
+            gf8_r2_inv(p[6] + off, p[7] + off, chunk, tw7[6]);
+            gf8_r4_inv(p[0] + off, p[2] + off, p[4] + off, p[6] + off, chunk, tw7[0], tw7[1], tw7[2]);
+            gf8_r4_inv(p[1] + off, p[3] + off, p[5] + off, p[7] + off, chunk, tw7[0], tw7[1], tw7[2]);
+        }
+    }
+
+    static void gf8_r8_fwd_oop(uint8_t* dst_base, const uint8_t* src_base, size_t row_step,
+                               const uint8_t* tw7, size_t bytes) noexcept {
+        constexpr size_t kStrip = 512u;
+        alignas(64) uint8_t buf[8u * kStrip];
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+            for (size_t r = 0u; r < 8u; ++r) {
+                std::memcpy(buf + r * kStrip, src_base + r * row_step + off, chunk);
+            }
+            gf8_r4_fwd(buf + 0u * kStrip, buf + 2u * kStrip, buf + 4u * kStrip, buf + 6u * kStrip, chunk, tw7[0], tw7[1], tw7[2]);
+            gf8_r4_fwd(buf + 1u * kStrip, buf + 3u * kStrip, buf + 5u * kStrip, buf + 7u * kStrip, chunk, tw7[0], tw7[1], tw7[2]);
+            neon_gf8_r2_fwd_oop(dst_base + 0u * row_step + off, dst_base + 1u * row_step + off, buf + 0u * kStrip, buf + 1u * kStrip, chunk, tw7[3]);
+            neon_gf8_r2_fwd_oop(dst_base + 2u * row_step + off, dst_base + 3u * row_step + off, buf + 2u * kStrip, buf + 3u * kStrip, chunk, tw7[4]);
+            neon_gf8_r2_fwd_oop(dst_base + 4u * row_step + off, dst_base + 5u * row_step + off, buf + 4u * kStrip, buf + 5u * kStrip, chunk, tw7[5]);
+            neon_gf8_r2_fwd_oop(dst_base + 6u * row_step + off, dst_base + 7u * row_step + off, buf + 6u * kStrip, buf + 7u * kStrip, chunk, tw7[6]);
+        }
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void neon_gf8_r4_inv_xor_acc_strided_t(
+        uint8_t* __restrict acc_base, size_t acc_step,
+        const uint8_t* __restrict tmp_base, size_t tmp_step,
+        size_t bytes, uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        [[maybe_unused]] const NeonTbl t02 = Z02 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)} : neon_load_pair_tbl(tw02);
+        [[maybe_unused]] const NeonTbl t01 = Z01 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)} : neon_load_pair_tbl(tw01);
+        const NeonTbl t23 = neon_load_pair_tbl(tw23);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        const uint8_t* s0 = tmp_base;
+        const uint8_t* s1 = tmp_base + tmp_step;
+        const uint8_t* s2 = tmp_base + 2u * tmp_step;
+        const uint8_t* s3 = tmp_base + 3u * tmp_step;
+        uint8_t* d0 = acc_base;
+        uint8_t* d1 = acc_base + acc_step;
+        uint8_t* d2 = acc_base + 2u * acc_step;
+        uint8_t* d3 = acc_base + 3u * acc_step;
+        size_t i = 0u;
+        for (; i + 32u <= bytes; i += 32u) {
+            uint8x16_t a0 = vld1q_u8(s0 + i), b0 = vld1q_u8(s0 + i + 16u);
+            uint8x16_t a1 = vld1q_u8(s1 + i), b1 = vld1q_u8(s1 + i + 16u);
+            uint8x16_t a2 = vld1q_u8(s2 + i), b2 = vld1q_u8(s2 + i + 16u);
+            uint8x16_t a3 = vld1q_u8(s3 + i), b3 = vld1q_u8(s3 + i + 16u);
+            a1 = veorq_u8(a1, a0); b1 = veorq_u8(b1, b0);
+            if constexpr (!Z01) {
+                a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                b0 = neon_gf_mul_xor_vec(b0, b1, t01, mask_0f);
+            }
+            a3 = veorq_u8(a3, a2); b3 = veorq_u8(b3, b2);
+            a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+            b2 = neon_gf_mul_xor_vec(b2, b3, t23, mask_0f);
+            a2 = veorq_u8(a2, a0); b2 = veorq_u8(b2, b0);
+            a3 = veorq_u8(a3, a1); b3 = veorq_u8(b3, b1);
+            if constexpr (!Z02) {
+                a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                b0 = neon_gf_mul_xor_vec(b0, b2, t02, mask_0f);
+                a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                b1 = neon_gf_mul_xor_vec(b1, b3, t02, mask_0f);
+            }
+            vst1q_u8(d0 + i, veorq_u8(vld1q_u8(d0 + i), a0));
+            vst1q_u8(d0 + i + 16u, veorq_u8(vld1q_u8(d0 + i + 16u), b0));
+            vst1q_u8(d1 + i, veorq_u8(vld1q_u8(d1 + i), a1));
+            vst1q_u8(d1 + i + 16u, veorq_u8(vld1q_u8(d1 + i + 16u), b1));
+            vst1q_u8(d2 + i, veorq_u8(vld1q_u8(d2 + i), a2));
+            vst1q_u8(d2 + i + 16u, veorq_u8(vld1q_u8(d2 + i + 16u), b2));
+            vst1q_u8(d3 + i, veorq_u8(vld1q_u8(d3 + i), a3));
+            vst1q_u8(d3 + i + 16u, veorq_u8(vld1q_u8(d3 + i + 16u), b3));
+        }
+        for (; i + 16u <= bytes; i += 16u) {
+            uint8x16_t a0 = vld1q_u8(s0 + i), a1 = vld1q_u8(s1 + i);
+            uint8x16_t a2 = vld1q_u8(s2 + i), a3 = vld1q_u8(s3 + i);
+            a1 = veorq_u8(a1, a0);
+            if constexpr (!Z01) a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+            a3 = veorq_u8(a3, a2);
+            a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+            a2 = veorq_u8(a2, a0); a3 = veorq_u8(a3, a1);
+            if constexpr (!Z02) {
+                a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+            }
+            vst1q_u8(d0 + i, veorq_u8(vld1q_u8(d0 + i), a0));
+            vst1q_u8(d1 + i, veorq_u8(vld1q_u8(d1 + i), a1));
+            vst1q_u8(d2 + i, veorq_u8(vld1q_u8(d2 + i), a2));
+            vst1q_u8(d3 + i, veorq_u8(vld1q_u8(d3 + i), a3));
+        }
+        if (i < bytes) {
+            const NibblePair& e02 = kNibblePairTbl.entry[tw02];
+            const NibblePair& e01 = kNibblePairTbl.entry[tw01];
+            const NibblePair& e23 = kNibblePairTbl.entry[tw23];
+            for (; i < bytes; ++i) {
+                uint8_t a0 = s0[i], a1 = s1[i], a2 = s2[i], a3 = s3[i];
+                a1 ^= a0;
+                if constexpr (!Z01) a0 = static_cast<uint8_t>(a0 ^ e01.lo[a1 & 0x0Fu] ^ e01.hi[a1 >> 4u]);
+                a3 ^= a2;
+                a2 = static_cast<uint8_t>(a2 ^ e23.lo[a3 & 0x0Fu] ^ e23.hi[a3 >> 4u]);
+                a2 ^= a0; a3 ^= a1;
+                if constexpr (!Z02) {
+                    a0 = static_cast<uint8_t>(a0 ^ e02.lo[a2 & 0x0Fu] ^ e02.hi[a2 >> 4u]);
+                    a1 = static_cast<uint8_t>(a1 ^ e02.lo[a3 & 0x0Fu] ^ e02.hi[a3 >> 4u]);
+                }
+                d0[i] ^= a0; d1[i] ^= a1; d2[i] ^= a2; d3[i] ^= a3;
+            }
+        }
+    }
+
+    static void gf8_r4_inv_xor_acc_strided(uint8_t* __restrict acc_base, size_t acc_step,
+                                           const uint8_t* __restrict tmp_base, size_t tmp_step,
+                                           uint8_t tw02, uint8_t tw01, uint8_t tw23,
+                                           size_t bytes) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) neon_gf8_r4_inv_xor_acc_strided_t<true, true>(acc_base, acc_step, tmp_base, tmp_step, bytes, 0u, 0u, tw23);
+            else neon_gf8_r4_inv_xor_acc_strided_t<true, false>(acc_base, acc_step, tmp_base, tmp_step, bytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) neon_gf8_r4_inv_xor_acc_strided_t<false, true>(acc_base, acc_step, tmp_base, tmp_step, bytes, tw02, 0u, tw23);
+            else neon_gf8_r4_inv_xor_acc_strided_t<false, false>(acc_base, acc_step, tmp_base, tmp_step, bytes, tw02, tw01, tw23);
+        }
+    }
+
+    static void gf8_r4_inv_xor_acc(uint8_t* __restrict acc_base, const uint8_t* __restrict tmp_base,
+                                   size_t row_step, uint8_t tw02, uint8_t tw01, uint8_t tw23,
+                                   size_t bytes) noexcept {
+        gf8_r4_inv_xor_acc_strided(acc_base, row_step, tmp_base, row_step, tw02, tw01, tw23, bytes);
+    }
+
+    static void gf8_r8_inv_xor_acc(uint8_t* acc_base, const uint8_t* tmp_base, size_t row_step,
+                                   const uint8_t* tw7, size_t bytes) noexcept {
+        constexpr size_t kStrip = 512u;
+        alignas(64) uint8_t buf[8u * kStrip];
+        for (size_t off = 0u; off < bytes; off += kStrip) {
+            const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+            neon_gf8_r2_inv_oop(buf + 0u * kStrip, buf + 1u * kStrip, tmp_base + 0u * row_step + off, tmp_base + 1u * row_step + off, chunk, tw7[3]);
+            neon_gf8_r2_inv_oop(buf + 2u * kStrip, buf + 3u * kStrip, tmp_base + 2u * row_step + off, tmp_base + 3u * row_step + off, chunk, tw7[4]);
+            neon_gf8_r2_inv_oop(buf + 4u * kStrip, buf + 5u * kStrip, tmp_base + 4u * row_step + off, tmp_base + 5u * row_step + off, chunk, tw7[5]);
+            neon_gf8_r2_inv_oop(buf + 6u * kStrip, buf + 7u * kStrip, tmp_base + 6u * row_step + off, tmp_base + 7u * row_step + off, chunk, tw7[6]);
+            gf8_r4_inv_xor_acc_strided(acc_base + 0u * row_step + off, 2u * row_step,
+                                       buf + 0u * kStrip, 2u * kStrip, tw7[0], tw7[1], tw7[2], chunk);
+            gf8_r4_inv_xor_acc_strided(acc_base + 1u * row_step + off, 2u * row_step,
+                                       buf + 1u * kStrip, 2u * kStrip, tw7[0], tw7[1], tw7[2], chunk);
+        }
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void neon_gf8_r4_inv_from_ptrs_t(
+        uint8_t* __restrict dst_base, size_t dst_row_step,
+        const uint8_t* const s[4], size_t src_off, size_t bytes,
+        uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        [[maybe_unused]] const NeonTbl t02 = Z02 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)} : neon_load_pair_tbl(tw02);
+        [[maybe_unused]] const NeonTbl t01 = Z01 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)} : neon_load_pair_tbl(tw01);
+        const NeonTbl t23 = neon_load_pair_tbl(tw23);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        const uint8_t* s0 = s[0] ? (s[0] + src_off) : nullptr;
+        const uint8_t* s1 = s[1] ? (s[1] + src_off) : nullptr;
+        const uint8_t* s2 = s[2] ? (s[2] + src_off) : nullptr;
+        const uint8_t* s3 = s[3] ? (s[3] + src_off) : nullptr;
+        uint8_t* p0 = dst_base;
+        uint8_t* p1 = dst_base + dst_row_step;
+        uint8_t* p2 = dst_base + 2u * dst_row_step;
+        uint8_t* p3 = dst_base + 3u * dst_row_step;
+        size_t i = 0u;
+        if (s0 && s1 && s2 && s3) {
+            for (; i + 32u <= bytes; i += 32u) {
+                uint8x16_t a0 = vld1q_u8(s0 + i), b0 = vld1q_u8(s0 + i + 16u);
+                uint8x16_t a1 = vld1q_u8(s1 + i), b1 = vld1q_u8(s1 + i + 16u);
+                uint8x16_t a2 = vld1q_u8(s2 + i), b2 = vld1q_u8(s2 + i + 16u);
+                uint8x16_t a3 = vld1q_u8(s3 + i), b3 = vld1q_u8(s3 + i + 16u);
+                a1 = veorq_u8(a1, a0); b1 = veorq_u8(b1, b0);
+                if constexpr (!Z01) {
+                    a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                    b0 = neon_gf_mul_xor_vec(b0, b1, t01, mask_0f);
+                }
+                a3 = veorq_u8(a3, a2); b3 = veorq_u8(b3, b2);
+                a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+                b2 = neon_gf_mul_xor_vec(b2, b3, t23, mask_0f);
+                a2 = veorq_u8(a2, a0); b2 = veorq_u8(b2, b0);
+                a3 = veorq_u8(a3, a1); b3 = veorq_u8(b3, b1);
+                if constexpr (!Z02) {
+                    a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                    b0 = neon_gf_mul_xor_vec(b0, b2, t02, mask_0f);
+                    a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                    b1 = neon_gf_mul_xor_vec(b1, b3, t02, mask_0f);
+                }
+                vst1q_u8(p0 + i, a0); vst1q_u8(p0 + i + 16u, b0);
+                vst1q_u8(p1 + i, a1); vst1q_u8(p1 + i + 16u, b1);
+                vst1q_u8(p2 + i, a2); vst1q_u8(p2 + i + 16u, b2);
+                vst1q_u8(p3 + i, a3); vst1q_u8(p3 + i + 16u, b3);
+            }
+            for (; i + 16u <= bytes; i += 16u) {
+                uint8x16_t a0 = vld1q_u8(s0 + i), a1 = vld1q_u8(s1 + i);
+                uint8x16_t a2 = vld1q_u8(s2 + i), a3 = vld1q_u8(s3 + i);
+                a1 = veorq_u8(a1, a0);
+                if constexpr (!Z01) a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                a3 = veorq_u8(a3, a2);
+                a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+                a2 = veorq_u8(a2, a0); a3 = veorq_u8(a3, a1);
+                if constexpr (!Z02) {
+                    a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                    a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                }
+                vst1q_u8(p0 + i, a0); vst1q_u8(p1 + i, a1);
+                vst1q_u8(p2 + i, a2); vst1q_u8(p3 + i, a3);
+            }
+        } else {
+            const uint8x16_t z = vdupq_n_u8(0u);
+            for (; i + 16u <= bytes; i += 16u) {
+                uint8x16_t a0 = s0 ? vld1q_u8(s0 + i) : z;
+                uint8x16_t a1 = s1 ? vld1q_u8(s1 + i) : z;
+                uint8x16_t a2 = s2 ? vld1q_u8(s2 + i) : z;
+                uint8x16_t a3 = s3 ? vld1q_u8(s3 + i) : z;
+                a1 = veorq_u8(a1, a0);
+                if constexpr (!Z01) a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                a3 = veorq_u8(a3, a2);
+                a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+                a2 = veorq_u8(a2, a0); a3 = veorq_u8(a3, a1);
+                if constexpr (!Z02) {
+                    a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                    a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                }
+                vst1q_u8(p0 + i, a0); vst1q_u8(p1 + i, a1);
+                vst1q_u8(p2 + i, a2); vst1q_u8(p3 + i, a3);
+            }
+        }
+        if (i < bytes) {
+            const NibblePair& e02 = kNibblePairTbl.entry[tw02];
+            const NibblePair& e01 = kNibblePairTbl.entry[tw01];
+            const NibblePair& e23 = kNibblePairTbl.entry[tw23];
+            for (; i < bytes; ++i) {
+                uint8_t a0 = s0 ? s0[i] : 0u;
+                uint8_t a1 = s1 ? s1[i] : 0u;
+                uint8_t a2 = s2 ? s2[i] : 0u;
+                uint8_t a3 = s3 ? s3[i] : 0u;
+                a1 ^= a0;
+                if constexpr (!Z01) a0 = static_cast<uint8_t>(a0 ^ e01.lo[a1 & 0x0Fu] ^ e01.hi[a1 >> 4u]);
+                a3 ^= a2;
+                a2 = static_cast<uint8_t>(a2 ^ e23.lo[a3 & 0x0Fu] ^ e23.hi[a3 >> 4u]);
+                a2 ^= a0; a3 ^= a1;
+                if constexpr (!Z02) {
+                    a0 = static_cast<uint8_t>(a0 ^ e02.lo[a2 & 0x0Fu] ^ e02.hi[a2 >> 4u]);
+                    a1 = static_cast<uint8_t>(a1 ^ e02.lo[a3 & 0x0Fu] ^ e02.hi[a3 >> 4u]);
+                }
+                p0[i] = a0; p1[i] = a1; p2[i] = a2; p3[i] = a3;
+            }
+        }
+    }
+
+    static void gf8_r4_inv_from_ptrs(uint8_t* __restrict dst_base, size_t dst_row_step,
+                                     const uint8_t* const s[4], size_t src_off, size_t bytes,
+                                     uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) neon_gf8_r4_inv_from_ptrs_t<true, true>(dst_base, dst_row_step, s, src_off, bytes, 0u, 0u, tw23);
+            else neon_gf8_r4_inv_from_ptrs_t<true, false>(dst_base, dst_row_step, s, src_off, bytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) neon_gf8_r4_inv_from_ptrs_t<false, true>(dst_base, dst_row_step, s, src_off, bytes, tw02, 0u, tw23);
+            else neon_gf8_r4_inv_from_ptrs_t<false, false>(dst_base, dst_row_step, s, src_off, bytes, tw02, tw01, tw23);
+        }
+    }
+
+    template <bool Z02, bool Z01>
+    CHEETAH_NOINLINE static void neon_gf8_r4_fwd_to_ptrs_t(
+        uint8_t* const d[4], size_t dst_off,
+        const uint8_t* __restrict src_base, size_t src_row_step, size_t bytes,
+        uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        [[maybe_unused]] const NeonTbl t02 = Z02 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)} : neon_load_pair_tbl(tw02);
+        [[maybe_unused]] const NeonTbl t01 = Z01 ? NeonTbl{vdupq_n_u8(0), vdupq_n_u8(0)} : neon_load_pair_tbl(tw01);
+        const NeonTbl t23 = neon_load_pair_tbl(tw23);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+        const uint8_t* p0 = src_base;
+        const uint8_t* p1 = src_base + src_row_step;
+        const uint8_t* p2 = src_base + 2u * src_row_step;
+        const uint8_t* p3 = src_base + 3u * src_row_step;
+        uint8_t* d0 = d[0] ? (d[0] + dst_off) : nullptr;
+        uint8_t* d1 = d[1] ? (d[1] + dst_off) : nullptr;
+        uint8_t* d2 = d[2] ? (d[2] + dst_off) : nullptr;
+        uint8_t* d3 = d[3] ? (d[3] + dst_off) : nullptr;
+        size_t i = 0u;
+        if (d0 && d1 && d2 && d3) {
+            for (; i + 32u <= bytes; i += 32u) {
+                uint8x16_t a0 = vld1q_u8(p0 + i), b0 = vld1q_u8(p0 + i + 16u);
+                uint8x16_t a1 = vld1q_u8(p1 + i), b1 = vld1q_u8(p1 + i + 16u);
+                uint8x16_t a2 = vld1q_u8(p2 + i), b2 = vld1q_u8(p2 + i + 16u);
+                uint8x16_t a3 = vld1q_u8(p3 + i), b3 = vld1q_u8(p3 + i + 16u);
+                if constexpr (!Z02) {
+                    a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                    b0 = neon_gf_mul_xor_vec(b0, b2, t02, mask_0f);
+                    a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                    b1 = neon_gf_mul_xor_vec(b1, b3, t02, mask_0f);
+                }
+                a2 = veorq_u8(a2, a0); b2 = veorq_u8(b2, b0);
+                a3 = veorq_u8(a3, a1); b3 = veorq_u8(b3, b1);
+                if constexpr (!Z01) {
+                    a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                    b0 = neon_gf_mul_xor_vec(b0, b1, t01, mask_0f);
+                }
+                a1 = veorq_u8(a1, a0); b1 = veorq_u8(b1, b0);
+                a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+                b2 = neon_gf_mul_xor_vec(b2, b3, t23, mask_0f);
+                a3 = veorq_u8(a3, a2); b3 = veorq_u8(b3, b2);
+                vst1q_u8(d0 + i, a0); vst1q_u8(d0 + i + 16u, b0);
+                vst1q_u8(d1 + i, a1); vst1q_u8(d1 + i + 16u, b1);
+                vst1q_u8(d2 + i, a2); vst1q_u8(d2 + i + 16u, b2);
+                vst1q_u8(d3 + i, a3); vst1q_u8(d3 + i + 16u, b3);
+            }
+            for (; i + 16u <= bytes; i += 16u) {
+                uint8x16_t a0 = vld1q_u8(p0 + i), a1 = vld1q_u8(p1 + i);
+                uint8x16_t a2 = vld1q_u8(p2 + i), a3 = vld1q_u8(p3 + i);
+                if constexpr (!Z02) {
+                    a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                    a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                }
+                a2 = veorq_u8(a2, a0); a3 = veorq_u8(a3, a1);
+                if constexpr (!Z01) a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                a1 = veorq_u8(a1, a0);
+                a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+                a3 = veorq_u8(a3, a2);
+                vst1q_u8(d0 + i, a0); vst1q_u8(d1 + i, a1);
+                vst1q_u8(d2 + i, a2); vst1q_u8(d3 + i, a3);
+            }
+        } else {
+            for (; i + 16u <= bytes; i += 16u) {
+                uint8x16_t a0 = vld1q_u8(p0 + i), a1 = vld1q_u8(p1 + i);
+                uint8x16_t a2 = vld1q_u8(p2 + i), a3 = vld1q_u8(p3 + i);
+                if constexpr (!Z02) {
+                    a0 = neon_gf_mul_xor_vec(a0, a2, t02, mask_0f);
+                    a1 = neon_gf_mul_xor_vec(a1, a3, t02, mask_0f);
+                }
+                a2 = veorq_u8(a2, a0); a3 = veorq_u8(a3, a1);
+                if constexpr (!Z01) a0 = neon_gf_mul_xor_vec(a0, a1, t01, mask_0f);
+                a1 = veorq_u8(a1, a0);
+                a2 = neon_gf_mul_xor_vec(a2, a3, t23, mask_0f);
+                a3 = veorq_u8(a3, a2);
+                if (d0) vst1q_u8(d0 + i, a0);
+                if (d1) vst1q_u8(d1 + i, a1);
+                if (d2) vst1q_u8(d2 + i, a2);
+                if (d3) vst1q_u8(d3 + i, a3);
+            }
+        }
+        if (i < bytes) {
+            const NibblePair& e02 = kNibblePairTbl.entry[tw02];
+            const NibblePair& e01 = kNibblePairTbl.entry[tw01];
+            const NibblePair& e23 = kNibblePairTbl.entry[tw23];
+            for (; i < bytes; ++i) {
+                uint8_t a0 = p0[i], a1 = p1[i], a2 = p2[i], a3 = p3[i];
+                if constexpr (!Z02) {
+                    a0 = static_cast<uint8_t>(a0 ^ e02.lo[a2 & 0x0Fu] ^ e02.hi[a2 >> 4u]);
+                    a1 = static_cast<uint8_t>(a1 ^ e02.lo[a3 & 0x0Fu] ^ e02.hi[a3 >> 4u]);
+                }
+                a2 ^= a0; a3 ^= a1;
+                if constexpr (!Z01) a0 = static_cast<uint8_t>(a0 ^ e01.lo[a1 & 0x0Fu] ^ e01.hi[a1 >> 4u]);
+                a1 ^= a0;
+                a2 = static_cast<uint8_t>(a2 ^ e23.lo[a3 & 0x0Fu] ^ e23.hi[a3 >> 4u]);
+                a3 ^= a2;
+                if (d0) d0[i] = a0;
+                if (d1) d1[i] = a1;
+                if (d2) d2[i] = a2;
+                if (d3) d3[i] = a3;
+            }
+        }
+    }
+
+    static void gf8_r4_fwd_to_ptrs(uint8_t* const d[4], size_t dst_off,
+                                   const uint8_t* __restrict src_base, size_t src_row_step,
+                                   size_t bytes, uint8_t tw02, uint8_t tw01, uint8_t tw23) noexcept {
+        if (tw02 == 0u) {
+            if (tw01 == 0u) neon_gf8_r4_fwd_to_ptrs_t<true, true>(d, dst_off, src_base, src_row_step, bytes, 0u, 0u, tw23);
+            else neon_gf8_r4_fwd_to_ptrs_t<true, false>(d, dst_off, src_base, src_row_step, bytes, 0u, tw01, tw23);
+        } else {
+            if (tw01 == 0u) neon_gf8_r4_fwd_to_ptrs_t<false, true>(d, dst_off, src_base, src_row_step, bytes, tw02, 0u, tw23);
+            else neon_gf8_r4_fwd_to_ptrs_t<false, false>(d, dst_off, src_base, src_row_step, bytes, tw02, tw01, tw23);
         }
     }
 
@@ -957,9 +1677,10 @@ struct NeonOps {
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
-    // AArch64 baseline PMULL.P8 + deferred 0x11D reduction GF(2^8) matmul:
-    // Zero 8 KiB LUT loads inside the k-loop; reduces mod 0x11D ONCE per output row!
-    template <int Rows, bool Row0Ones>
+    // AArch64 register-blocked split-nibble + EOR3 GF(2^8) matmul (1..8 rows in 1 pass, 0 spills):
+    //   - Uses 32B-paired ldp q, q from kNibblePairTbl + vqtbl1q_u8 + neon_xor3 (EOR3 on +sha3)
+    //     across all 4 NEON SIMD pipes with zero GPR->SIMD dup stalls and zero stack acc tiles.
+    template <int Rows, bool Row0Ones, bool XorAcc = false>
     CHEETAH_NOINLINE static void gf8_matmul_4out_t(uint8_t* const* __restrict dsts,
                                                    const uint8_t* const* __restrict srcs,
                                                    uint32_t num_src,
@@ -968,25 +1689,44 @@ struct NeonOps {
                                                    size_t offset,
                                                    size_t len) noexcept {
         const uint32_t j_start = col0_is_ones ? 1u : 0u;
+        const uint8x16_t zero = vdupq_n_u8(0u);
         if constexpr (Rows == 1 && Row0Ones) {
             size_t pos = 0u;
             for (; pos + 64u <= len; pos += 64u) {
                 const size_t cur = offset + pos;
-                uint8x16_t a0, a1, a2, a3;
+                uint8x16_t a0 = XorAcc ? vld1q_u8(dsts[0] + cur) : zero;
+                uint8x16_t a1 = XorAcc ? vld1q_u8(dsts[0] + cur + 16u) : zero;
+                uint8x16_t a2 = XorAcc ? vld1q_u8(dsts[0] + cur + 32u) : zero;
+                uint8x16_t a3 = XorAcc ? vld1q_u8(dsts[0] + cur + 48u) : zero;
                 if (col0_is_ones) {
-                    a0 = vld1q_u8(srcs[0] + cur);
-                    a1 = vld1q_u8(srcs[0] + cur + 16u);
-                    a2 = vld1q_u8(srcs[0] + cur + 32u);
-                    a3 = vld1q_u8(srcs[0] + cur + 48u);
-                } else {
-                    const uint8x16_t z = vdupq_n_u8(0u);
-                    a0 = z; a1 = z; a2 = z; a3 = z;
+                    const uint8_t* s0 = srcs[0] + cur;
+                    if constexpr (XorAcc) {
+                        a0 = veorq_u8(a0, vld1q_u8(s0));
+                        a1 = veorq_u8(a1, vld1q_u8(s0 + 16u));
+                        a2 = veorq_u8(a2, vld1q_u8(s0 + 32u));
+                        a3 = veorq_u8(a3, vld1q_u8(s0 + 48u));
+                    } else {
+                        a0 = vld1q_u8(s0);
+                        a1 = vld1q_u8(s0 + 16u);
+                        a2 = vld1q_u8(s0 + 32u);
+                        a3 = vld1q_u8(s0 + 48u);
+                    }
                 }
-                for (uint32_t j = j_start; j < num_src; ++j) {
-                    a0 = veorq_u8(a0, vld1q_u8(srcs[j] + cur));
-                    a1 = veorq_u8(a1, vld1q_u8(srcs[j] + cur + 16u));
-                    a2 = veorq_u8(a2, vld1q_u8(srcs[j] + cur + 32u));
-                    a3 = veorq_u8(a3, vld1q_u8(srcs[j] + cur + 48u));
+                uint32_t j = j_start;
+                for (; j + 2u <= num_src; j += 2u) {
+                    const uint8_t* p0 = srcs[j] + cur;
+                    const uint8_t* p1 = srcs[j + 1u] + cur;
+                    a0 = neon_xor3(a0, vld1q_u8(p0), vld1q_u8(p1));
+                    a1 = neon_xor3(a1, vld1q_u8(p0 + 16u), vld1q_u8(p1 + 16u));
+                    a2 = neon_xor3(a2, vld1q_u8(p0 + 32u), vld1q_u8(p1 + 32u));
+                    a3 = neon_xor3(a3, vld1q_u8(p0 + 48u), vld1q_u8(p1 + 48u));
+                }
+                if (j < num_src) {
+                    const uint8_t* p0 = srcs[j] + cur;
+                    a0 = veorq_u8(a0, vld1q_u8(p0));
+                    a1 = veorq_u8(a1, vld1q_u8(p0 + 16u));
+                    a2 = veorq_u8(a2, vld1q_u8(p0 + 32u));
+                    a3 = veorq_u8(a3, vld1q_u8(p0 + 48u));
                 }
                 vst1q_u8(dsts[0] + cur, a0);
                 vst1q_u8(dsts[0] + cur + 16u, a1);
@@ -995,128 +1735,201 @@ struct NeonOps {
             }
             for (; pos + 16u <= len; pos += 16u) {
                 const size_t cur = offset + pos;
-                uint8x16_t a0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : vdupq_n_u8(0u);
-                for (uint32_t j = j_start; j < num_src; ++j) {
-                    a0 = veorq_u8(a0, vld1q_u8(srcs[j] + cur));
+                uint8x16_t a0 = XorAcc ? vld1q_u8(dsts[0] + cur) : zero;
+                if (col0_is_ones) a0 = XorAcc ? veorq_u8(a0, vld1q_u8(srcs[0] + cur)) : vld1q_u8(srcs[0] + cur);
+                uint32_t j = j_start;
+                for (; j + 2u <= num_src; j += 2u) {
+                    a0 = neon_xor3(a0, vld1q_u8(srcs[j] + cur), vld1q_u8(srcs[j + 1u] + cur));
                 }
+                if (j < num_src) a0 = veorq_u8(a0, vld1q_u8(srcs[j] + cur));
                 vst1q_u8(dsts[0] + cur, a0);
             }
             for (; pos < len; ++pos) {
                 const size_t cur = offset + pos;
-                uint8_t a = col0_is_ones ? srcs[0][cur] : uint8_t{0};
+                uint8_t a = XorAcc ? dsts[0][cur] : uint8_t{0};
+                if (col0_is_ones) a = static_cast<uint8_t>(a ^ srcs[0][cur]);
                 for (uint32_t j = j_start; j < num_src; ++j) a = static_cast<uint8_t>(a ^ srcs[j][cur]);
                 dsts[0][cur] = a;
             }
             (void)row_major_mat;
             return;
         } else {
-            const uint8x16_t zero = vdupq_n_u8(0u);
-            constexpr int kMulStart = Row0Ones ? 1 : 0;
-            constexpr int kMulRows = Rows - kMulStart;
-
+            // Explicit scalar V-registers (NO local uint8x16_t arrays -> 0 stack spills across Rows=1..8):
+            // 32B/iter uses at most 16 acc + 1 mask + 4 nibble + 4 tbl/tmp = 25/32 V-regs at Rows=8!
+            const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
             size_t pos = 0u;
-            if constexpr (kMulRows <= 3) {
-                for (; pos + 32u <= len; pos += 32u) {
-                    const size_t cur = offset + pos;
-                    [[maybe_unused]] uint8x16_t xor0 = zero;
-                    [[maybe_unused]] uint8x16_t xor1 = zero;
-                    if constexpr (Row0Ones) {
-                        if (col0_is_ones) {
-                            xor0 = vld1q_u8(srcs[0] + cur);
-                            xor1 = vld1q_u8(srcs[0] + cur + 16u);
-                        }
-                    }
-                    uint8x16_t acc0_lo[kMulRows], acc0_hi[kMulRows];
-                    uint8x16_t acc1_lo[kMulRows], acc1_hi[kMulRows];
-                    for (int r = 0; r < kMulRows; ++r) {
-                        acc0_lo[r] = zero; acc0_hi[r] = zero;
-                        acc1_lo[r] = zero; acc1_hi[r] = zero;
-                    }
-                    for (uint32_t j = j_start; j < num_src; ++j) {
-                        const uint8x16_t x0 = vld1q_u8(srcs[j] + cur);
-                        const uint8x16_t x1 = vld1q_u8(srcs[j] + cur + 16u);
-                        if constexpr (Row0Ones) {
-                            xor0 = veorq_u8(xor0, x0);
-                            xor1 = veorq_u8(xor1, x1);
-                        }
-                        const poly8x16_t px0 = vreinterpretq_p8_u8(x0);
-                        const poly8x16_t px1 = vreinterpretq_p8_u8(x1);
-                        for (int r = 0; r < kMulRows; ++r) {
-                            const uint8_t c = row_major_mat[static_cast<size_t>(kMulStart + r) * num_src + j];
-                            const poly8x16_t vc = neon_dup_p8(c);
-                            neon_pmull_p8_acc(acc0_lo[r], acc0_hi[r], px0, vc);
-                            neon_pmull_p8_acc(acc1_lo[r], acc1_hi[r], px1, vc);
-                        }
-                    }
-                    const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
-                    const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
-                    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
-                    const uint8x16_t s0_0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : zero;
-                    const uint8x16_t s0_1 = col0_is_ones ? vld1q_u8(srcs[0] + cur + 16u) : zero;
-                    if constexpr (Row0Ones) {
-                        vst1q_u8(dsts[0] + cur, xor0);
-                        vst1q_u8(dsts[0] + cur + 16u, xor1);
-                    }
-                    for (int r = 0; r < kMulRows; ++r) {
-                        uint8x16_t res0 = neon_reduce_pmull_p8(acc0_lo[r], acc0_hi[r], red_lo_tbl, red_hi_tbl, mask_0f);
-                        uint8x16_t res1 = neon_reduce_pmull_p8(acc1_lo[r], acc1_hi[r], red_lo_tbl, red_hi_tbl, mask_0f);
-                        if (col0_is_ones) {
-                            res0 = veorq_u8(res0, s0_0);
-                            res1 = veorq_u8(res1, s0_1);
-                        }
-                        vst1q_u8(dsts[kMulStart + r] + cur, res0);
-                        vst1q_u8(dsts[kMulStart + r] + cur + 16u, res1);
-                    }
+            for (; pos + 32u <= len; pos += 32u) {
+                const size_t cur = offset + pos;
+                const uint8x16_t s0_0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : zero;
+                const uint8x16_t s0_1 = col0_is_ones ? vld1q_u8(srcs[0] + cur + 16u) : zero;
+                uint8x16_t r0_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[0] + cur), s0_0) : s0_0;
+                uint8x16_t r0_1 = XorAcc ? veorq_u8(vld1q_u8(dsts[0] + cur + 16u), s0_1) : s0_1;
+                [[maybe_unused]] uint8x16_t r1_0 = zero, r1_1 = zero;
+                [[maybe_unused]] uint8x16_t r2_0 = zero, r2_1 = zero;
+                [[maybe_unused]] uint8x16_t r3_0 = zero, r3_1 = zero;
+                [[maybe_unused]] uint8x16_t r4_0 = zero, r4_1 = zero;
+                [[maybe_unused]] uint8x16_t r5_0 = zero, r5_1 = zero;
+                [[maybe_unused]] uint8x16_t r6_0 = zero, r6_1 = zero;
+                [[maybe_unused]] uint8x16_t r7_0 = zero, r7_1 = zero;
+                if constexpr (Rows >= 2) {
+                    r1_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[1] + cur), s0_0) : s0_0;
+                    r1_1 = XorAcc ? veorq_u8(vld1q_u8(dsts[1] + cur + 16u), s0_1) : s0_1;
                 }
+                if constexpr (Rows >= 3) {
+                    r2_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[2] + cur), s0_0) : s0_0;
+                    r2_1 = XorAcc ? veorq_u8(vld1q_u8(dsts[2] + cur + 16u), s0_1) : s0_1;
+                }
+                if constexpr (Rows >= 4) {
+                    r3_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[3] + cur), s0_0) : s0_0;
+                    r3_1 = XorAcc ? veorq_u8(vld1q_u8(dsts[3] + cur + 16u), s0_1) : s0_1;
+                }
+                if constexpr (Rows >= 5) {
+                    r4_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[4] + cur), s0_0) : s0_0;
+                    r4_1 = XorAcc ? veorq_u8(vld1q_u8(dsts[4] + cur + 16u), s0_1) : s0_1;
+                }
+                if constexpr (Rows >= 6) {
+                    r5_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[5] + cur), s0_0) : s0_0;
+                    r5_1 = XorAcc ? veorq_u8(vld1q_u8(dsts[5] + cur + 16u), s0_1) : s0_1;
+                }
+                if constexpr (Rows >= 7) {
+                    r6_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[6] + cur), s0_0) : s0_0;
+                    r6_1 = XorAcc ? veorq_u8(vld1q_u8(dsts[6] + cur + 16u), s0_1) : s0_1;
+                }
+                if constexpr (Rows >= 8) {
+                    r7_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[7] + cur), s0_0) : s0_0;
+                    r7_1 = XorAcc ? veorq_u8(vld1q_u8(dsts[7] + cur + 16u), s0_1) : s0_1;
+                }
+
+                #if defined(__clang__)
+                # pragma clang loop unroll(disable)
+                #endif
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    const uint8x16_t x0 = vld1q_u8(srcs[j] + cur);
+                    const uint8x16_t x1 = vld1q_u8(srcs[j] + cur + 16u);
+                    if constexpr (Row0Ones) {
+                        r0_0 = veorq_u8(r0_0, x0);
+                        r0_1 = veorq_u8(r0_1, x1);
+                    }
+                    const uint8x16_t lo0 = vandq_u8(x0, mask_0f);
+                    const uint8x16_t hi0 = vshrq_n_u8(x0, 4);
+                    const uint8x16_t lo1 = vandq_u8(x1, mask_0f);
+                    const uint8x16_t hi1 = vshrq_n_u8(x1, 4);
+                    auto mac_pair = [&](uint8x16_t& a0, uint8x16_t& a1, int row_idx) noexcept {
+                        const uint8_t c = row_major_mat[static_cast<size_t>(row_idx) * num_src + j];
+                        const NeonTbl tbl = neon_load_pair_tbl(c);
+                        a0 = neon_gf_mul_xor_nibbles(a0, lo0, hi0, tbl);
+                        a1 = neon_gf_mul_xor_nibbles(a1, lo1, hi1, tbl);
+#if defined(__GNUC__) || defined(__clang__)
+                        __asm__ volatile("" : "+w"(a0), "+w"(a1));
+#endif
+                    };
+                    if constexpr (!Row0Ones) mac_pair(r0_0, r0_1, 0);
+                    if constexpr (Rows >= 2) mac_pair(r1_0, r1_1, 1);
+                    if constexpr (Rows >= 3) mac_pair(r2_0, r2_1, 2);
+                    if constexpr (Rows >= 4) mac_pair(r3_0, r3_1, 3);
+                    if constexpr (Rows >= 5) mac_pair(r4_0, r4_1, 4);
+                    if constexpr (Rows >= 6) mac_pair(r5_0, r5_1, 5);
+                    if constexpr (Rows >= 7) mac_pair(r6_0, r6_1, 6);
+                    if constexpr (Rows >= 8) mac_pair(r7_0, r7_1, 7);
+                }
+
+                vst1q_u8(dsts[0] + cur, r0_0);
+                vst1q_u8(dsts[0] + cur + 16u, r0_1);
+                if constexpr (Rows >= 2) { vst1q_u8(dsts[1] + cur, r1_0); vst1q_u8(dsts[1] + cur + 16u, r1_1); }
+                if constexpr (Rows >= 3) { vst1q_u8(dsts[2] + cur, r2_0); vst1q_u8(dsts[2] + cur + 16u, r2_1); }
+                if constexpr (Rows >= 4) { vst1q_u8(dsts[3] + cur, r3_0); vst1q_u8(dsts[3] + cur + 16u, r3_1); }
+                if constexpr (Rows >= 5) { vst1q_u8(dsts[4] + cur, r4_0); vst1q_u8(dsts[4] + cur + 16u, r4_1); }
+                if constexpr (Rows >= 6) { vst1q_u8(dsts[5] + cur, r5_0); vst1q_u8(dsts[5] + cur + 16u, r5_1); }
+                if constexpr (Rows >= 7) { vst1q_u8(dsts[6] + cur, r6_0); vst1q_u8(dsts[6] + cur + 16u, r6_1); }
+                if constexpr (Rows >= 8) { vst1q_u8(dsts[7] + cur, r7_0); vst1q_u8(dsts[7] + cur + 16u, r7_1); }
             }
             for (; pos + 16u <= len; pos += 16u) {
                 const size_t cur = offset + pos;
-                [[maybe_unused]] uint8x16_t xor0 = zero;
-                uint8x16_t acc0_lo[kMulRows], acc0_hi[kMulRows];
-                for (int r = 0; r < kMulRows; ++r) {
-                    acc0_lo[r] = zero; acc0_hi[r] = zero;
-                }
+                const uint8x16_t s0_0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : zero;
+                uint8x16_t r0_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[0] + cur), s0_0) : s0_0;
+                [[maybe_unused]] uint8x16_t r1_0 = zero, r2_0 = zero, r3_0 = zero;
+                [[maybe_unused]] uint8x16_t r4_0 = zero, r5_0 = zero, r6_0 = zero, r7_0 = zero;
+                if constexpr (Rows >= 2) r1_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[1] + cur), s0_0) : s0_0;
+                if constexpr (Rows >= 3) r2_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[2] + cur), s0_0) : s0_0;
+                if constexpr (Rows >= 4) r3_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[3] + cur), s0_0) : s0_0;
+                if constexpr (Rows >= 5) r4_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[4] + cur), s0_0) : s0_0;
+                if constexpr (Rows >= 6) r5_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[5] + cur), s0_0) : s0_0;
+                if constexpr (Rows >= 7) r6_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[6] + cur), s0_0) : s0_0;
+                if constexpr (Rows >= 8) r7_0 = XorAcc ? veorq_u8(vld1q_u8(dsts[7] + cur), s0_0) : s0_0;
                 for (uint32_t j = j_start; j < num_src; ++j) {
                     const uint8x16_t x0 = vld1q_u8(srcs[j] + cur);
-                    if constexpr (Row0Ones) xor0 = veorq_u8(xor0, x0);
-                    const poly8x16_t px0 = vreinterpretq_p8_u8(x0);
-                    for (int r = 0; r < kMulRows; ++r) {
-                        const uint8_t c = row_major_mat[static_cast<size_t>(kMulStart + r) * num_src + j];
-                        const poly8x16_t vc = neon_dup_p8(c);
-                        neon_pmull_p8_acc(acc0_lo[r], acc0_hi[r], px0, vc);
-                    }
+                    if constexpr (Row0Ones) r0_0 = veorq_u8(r0_0, x0);
+                    const uint8x16_t lo0 = vandq_u8(x0, mask_0f);
+                    const uint8x16_t hi0 = vshrq_n_u8(x0, 4);
+                    auto mac_one = [&](uint8x16_t& a0, int row_idx) noexcept {
+                        const uint8_t c = row_major_mat[static_cast<size_t>(row_idx) * num_src + j];
+                        a0 = neon_gf_mul_xor_nibbles(a0, lo0, hi0, neon_load_pair_tbl(c));
+                    };
+                    if constexpr (!Row0Ones) mac_one(r0_0, 0);
+                    if constexpr (Rows >= 2) mac_one(r1_0, 1);
+                    if constexpr (Rows >= 3) mac_one(r2_0, 2);
+                    if constexpr (Rows >= 4) mac_one(r3_0, 3);
+                    if constexpr (Rows >= 5) mac_one(r4_0, 4);
+                    if constexpr (Rows >= 6) mac_one(r5_0, 5);
+                    if constexpr (Rows >= 7) mac_one(r6_0, 6);
+                    if constexpr (Rows >= 8) mac_one(r7_0, 7);
                 }
-                const uint8x16_t red_lo_tbl = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
-                const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
-                const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
-                const uint8x16_t s0_0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : zero;
-                if constexpr (Row0Ones) {
-                    if (col0_is_ones) xor0 = veorq_u8(xor0, s0_0);
-                    vst1q_u8(dsts[0] + cur, xor0);
-                }
-                for (int r = 0; r < kMulRows; ++r) {
-                    uint8x16_t res0 = neon_reduce_pmull_p8(acc0_lo[r], acc0_hi[r], red_lo_tbl, red_hi_tbl, mask_0f);
-                    if (col0_is_ones) res0 = veorq_u8(res0, s0_0);
-                    vst1q_u8(dsts[kMulStart + r] + cur, res0);
-                }
+                vst1q_u8(dsts[0] + cur, r0_0);
+                if constexpr (Rows >= 2) vst1q_u8(dsts[1] + cur, r1_0);
+                if constexpr (Rows >= 3) vst1q_u8(dsts[2] + cur, r2_0);
+                if constexpr (Rows >= 4) vst1q_u8(dsts[3] + cur, r3_0);
+                if constexpr (Rows >= 5) vst1q_u8(dsts[4] + cur, r4_0);
+                if constexpr (Rows >= 6) vst1q_u8(dsts[5] + cur, r5_0);
+                if constexpr (Rows >= 7) vst1q_u8(dsts[6] + cur, r6_0);
+                if constexpr (Rows >= 8) vst1q_u8(dsts[7] + cur, r7_0);
             }
             for (; pos < len; ++pos) {
                 const size_t cur = offset + pos;
                 uint8_t acc[Rows];
                 const uint8_t init_v = col0_is_ones ? srcs[0][cur] : uint8_t{0};
-                for (int r = 0; r < Rows; ++r) acc[r] = init_v;
+                for (int r = 0; r < Rows; ++r) {
+                    acc[r] = XorAcc ? static_cast<uint8_t>(dsts[r][cur] ^ init_v) : init_v;
+                }
                 for (uint32_t j = j_start; j < num_src; ++j) {
                     const uint8_t x = srcs[j][cur];
                     if constexpr (Row0Ones) acc[0] = static_cast<uint8_t>(acc[0] ^ x);
                     const uint8_t lo_n = static_cast<uint8_t>(x & 0x0F);
                     const uint8_t hi_n = static_cast<uint8_t>(x >> 4);
-                    for (int r = kMulStart; r < Rows; ++r) {
+                    for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
                         const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + j];
-                        acc[r] = static_cast<uint8_t>(
-                            acc[r] ^ kSplitNibbleTbl.lo[c][lo_n] ^ kSplitNibbleTbl.hi[c][hi_n]);
+                        const NibblePair& ep = kNibblePairTbl.entry[c];
+                        acc[r] = static_cast<uint8_t>(acc[r] ^ ep.lo[lo_n] ^ ep.hi[hi_n]);
                     }
                 }
                 for (int r = 0; r < Rows; ++r) dsts[r][cur] = acc[r];
+            }
+        }
+    }
+
+    static void gf8_mac_rmw_4out(uint8_t* const dsts[4],
+                                 uint32_t num_dst,
+                                 const uint8_t* const* srcs,
+                                 uint32_t num_src,
+                                 const uint8_t* row_major_mat,
+                                 bool row0_is_ones,
+                                 size_t len) noexcept {
+        if (num_dst == 0u || num_src == 0u || len == 0u) return;
+        const uint32_t rcnt = (num_dst >= 4u) ? 4u : num_dst;
+        if (row0_is_ones) {
+            switch (rcnt) {
+                case 4: gf8_matmul_4out_t<4, true, true>(dsts, srcs, num_src, row_major_mat, false, 0u, len); break;
+                case 3: gf8_matmul_4out_t<3, true, true>(dsts, srcs, num_src, row_major_mat, false, 0u, len); break;
+                case 2: gf8_matmul_4out_t<2, true, true>(dsts, srcs, num_src, row_major_mat, false, 0u, len); break;
+                case 1: gf8_matmul_4out_t<1, true, true>(dsts, srcs, num_src, row_major_mat, false, 0u, len); break;
+                default: break;
+            }
+        } else {
+            switch (rcnt) {
+                case 4: gf8_matmul_4out_t<4, false, true>(dsts, srcs, num_src, row_major_mat, false, 0u, len); break;
+                case 3: gf8_matmul_4out_t<3, false, true>(dsts, srcs, num_src, row_major_mat, false, 0u, len); break;
+                case 2: gf8_matmul_4out_t<2, false, true>(dsts, srcs, num_src, row_major_mat, false, 0u, len); break;
+                case 1: gf8_matmul_4out_t<1, false, true>(dsts, srcs, num_src, row_major_mat, false, 0u, len); break;
+                default: break;
             }
         }
     }
@@ -1266,14 +2079,43 @@ struct NeonOps {
             const bool blk_row0 = row0_is_ones && (r0 == 0u);
             uint8_t* const* d = dsts + r0;
             const uint8_t* m = row_major_mat + static_cast<size_t>(r0) * num_src;
-#if !defined(__ARM_FEATURE_CRYPTO)
+#if defined(__aarch64__) || defined(_M_ARM64)
+            const uint32_t rcnt = (rem >= 8u) ? 8u : rem;
+            if (blk_row0) {
+                switch (rcnt) {
+                    case 8: gf8_matmul_4out_t<8, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 7: gf8_matmul_4out_t<7, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 6: gf8_matmul_4out_t<6, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 5: gf8_matmul_4out_t<5, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 4: gf8_matmul_4out_t<4, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 3: gf8_matmul_4out_t<3, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 2: gf8_matmul_4out_t<2, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 1: gf8_matmul_4out_t<1, true>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    default: break;
+                }
+            } else {
+                switch (rcnt) {
+                    case 8: gf8_matmul_4out_t<8, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 7: gf8_matmul_4out_t<7, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 6: gf8_matmul_4out_t<6, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 5: gf8_matmul_4out_t<5, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 4: gf8_matmul_4out_t<4, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 3: gf8_matmul_4out_t<3, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 2: gf8_matmul_4out_t<2, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    case 1: gf8_matmul_4out_t<1, false>(d, srcs, num_src, m, col0_is_ones, offset, len); break;
+                    default: break;
+                }
+            }
+            r0 += rcnt;
+#else
+# if !defined(__ARM_FEATURE_CRYPTO)
             if (rem >= 8u) {
                 if (blk_row0) gf8_matmul_4out_t<8, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 else gf8_matmul_4out_t<8, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 r0 += 8u;
                 continue;
             }
-#endif
+# endif
             const uint32_t rcnt = (rem >= 4u) ? 4u : rem;
             if (blk_row0) {
                 switch (rcnt) {
@@ -1293,15 +2135,16 @@ struct NeonOps {
                 }
             }
             r0 += rcnt;
+#endif
         }
     }
 
     static void tower_scale_planar_general(uint8_t* dst, const uint8_t* src,
                                            uint8_t k0, uint8_t k1, uint8_t k2,
                                            size_t bytes) noexcept {
-        const NeonTbl t0 = neon_load_tbl(kSplitNibbleTbl.lo[k0], kSplitNibbleTbl.hi[k0]);
-        const NeonTbl t1 = neon_load_tbl(kSplitNibbleTbl.lo[k1], kSplitNibbleTbl.hi[k1]);
-        const NeonTbl t2 = neon_load_tbl(kSplitNibbleTbl.lo[k2], kSplitNibbleTbl.hi[k2]);
+        const NeonTbl t0 = neon_load_pair_tbl(k0);
+        const NeonTbl t1 = neon_load_pair_tbl(k1);
+        const NeonTbl t2 = neon_load_pair_tbl(k2);
         [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         for (size_t off = 0; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0; lane < 32u; lane += 16u) {
@@ -1324,9 +2167,9 @@ struct NeonOps {
                                                const uint8_t* __restrict src,
                                                uint8_t k0, uint8_t k1, uint8_t k2,
                                                size_t bytes) noexcept {
-        const NeonTbl t0 = neon_load_tbl(kSplitNibbleTbl.lo[k0], kSplitNibbleTbl.hi[k0]);
-        const NeonTbl t1 = neon_load_tbl(kSplitNibbleTbl.lo[k1], kSplitNibbleTbl.hi[k1]);
-        const NeonTbl t2 = neon_load_tbl(kSplitNibbleTbl.lo[k2], kSplitNibbleTbl.hi[k2]);
+        const NeonTbl t0 = neon_load_pair_tbl(k0);
+        const NeonTbl t1 = neon_load_pair_tbl(k1);
+        const NeonTbl t2 = neon_load_pair_tbl(k2);
         [[maybe_unused]] const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         for (size_t off = 0; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0; lane < 32u; lane += 16u) {
@@ -1560,6 +2403,174 @@ struct NeonOps {
             }
         }
     }
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static CHEETAH_FORCE_INLINE void neon_tower_r2_fwd_regs(
+        uint8x16_t& x0, uint8x16_t& x1, uint8x16_t& y0, uint8x16_t& y1,
+        const cheetah_core::TowerTwiddle& tw, uint8x16_t mask_0f) noexcept {
+        using cheetah_core::TwiddleKind;
+        if (tw.kind == TwiddleKind::Zero) {
+            y0 = veorq_u8(y0, x0);
+            y1 = veorq_u8(y1, x1);
+            return;
+        }
+        if (tw.kind == TwiddleKind::One) {
+            const uint8x16_t ox0 = x0;
+            const uint8x16_t ox1 = x1;
+            x0 = veorq_u8(x0, y0);
+            x1 = veorq_u8(x1, y1);
+            y0 = ox0;
+            y1 = ox1;
+            return;
+        }
+        if (tw.kind == TwiddleKind::Subfield) {
+            const NeonTbl t0 = neon_load_pair_tbl(tw.k0);
+            const uint8x16_t nx0 = neon_gf_mul_xor_vec(x0, y0, t0, mask_0f);
+            const uint8x16_t nx1 = neon_gf_mul_xor_vec(x1, y1, t0, mask_0f);
+            y0 = veorq_u8(y0, nx0);
+            y1 = veorq_u8(y1, nx1);
+            x0 = nx0;
+            x1 = nx1;
+            return;
+        }
+        const NeonTbl t0 = neon_load_pair_tbl(tw.k0);
+        const NeonTbl t1 = neon_load_pair_tbl(tw.k1);
+        const NeonTbl t2 = neon_load_pair_tbl(tw.k2);
+        const uint8x16_t lo_a = vandq_u8(y0, mask_0f);
+        const uint8x16_t hi_a = vshrq_n_u8(y0, 4);
+        const uint8x16_t p0 = neon_gf_mul_nibbles(lo_a, hi_a, t0);
+        const uint8x16_t lo_b = vandq_u8(y1, mask_0f);
+        const uint8x16_t hi_b = vshrq_n_u8(y1, 4);
+        const uint8x16_t p1 = neon_gf_mul_nibbles(lo_b, hi_b, t1);
+        const uint8x16_t nx0 = neon_xor3(x0, p0, p1);
+        y0 = veorq_u8(y0, nx0);
+        x0 = nx0;
+        const uint8x16_t p2 = neon_gf_mul_nibbles(veorq_u8(lo_a, lo_b), veorq_u8(hi_a, hi_b), t2);
+        const uint8x16_t nx1 = neon_xor3(x1, p0, p2);
+        y1 = veorq_u8(y1, nx1);
+        x1 = nx1;
+    }
+
+    static CHEETAH_FORCE_INLINE void neon_tower_r2_inv_regs(
+        uint8x16_t& x0, uint8x16_t& x1, uint8x16_t& y0, uint8x16_t& y1,
+        const cheetah_core::TowerTwiddle& tw, uint8x16_t mask_0f) noexcept {
+        using cheetah_core::TwiddleKind;
+        if (tw.kind == TwiddleKind::Zero) {
+            y0 = veorq_u8(y0, x0);
+            y1 = veorq_u8(y1, x1);
+            return;
+        }
+        if (tw.kind == TwiddleKind::One) {
+            const uint8x16_t oy0 = y0;
+            const uint8x16_t oy1 = y1;
+            y0 = veorq_u8(x0, y0);
+            y1 = veorq_u8(x1, y1);
+            x0 = oy0;
+            x1 = oy1;
+            return;
+        }
+        if (tw.kind == TwiddleKind::Subfield) {
+            const NeonTbl t0 = neon_load_pair_tbl(tw.k0);
+            y0 = veorq_u8(y0, x0);
+            y1 = veorq_u8(y1, x1);
+            x0 = neon_gf_mul_xor_vec(x0, y0, t0, mask_0f);
+            x1 = neon_gf_mul_xor_vec(x1, y1, t0, mask_0f);
+            return;
+        }
+        const NeonTbl t0 = neon_load_pair_tbl(tw.k0);
+        const NeonTbl t1 = neon_load_pair_tbl(tw.k1);
+        const NeonTbl t2 = neon_load_pair_tbl(tw.k2);
+        y0 = veorq_u8(y0, x0);
+        y1 = veorq_u8(y1, x1);
+        const uint8x16_t lo_a = vandq_u8(y0, mask_0f);
+        const uint8x16_t hi_a = vshrq_n_u8(y0, 4);
+        const uint8x16_t p0 = neon_gf_mul_nibbles(lo_a, hi_a, t0);
+        const uint8x16_t lo_b = vandq_u8(y1, mask_0f);
+        const uint8x16_t hi_b = vshrq_n_u8(y1, 4);
+        const uint8x16_t p1 = neon_gf_mul_nibbles(lo_b, hi_b, t1);
+        x0 = neon_xor3(x0, p0, p1);
+        const uint8x16_t p2 = neon_gf_mul_nibbles(veorq_u8(lo_a, lo_b), veorq_u8(hi_a, hi_b), t2);
+        x1 = neon_xor3(x1, p0, p2);
+    }
+
+    CHEETAH_NOINLINE static void tower_r4_fwd_planar_general(
+        uint8_t* __restrict p0, uint8_t* __restrict p1,
+        uint8_t* __restrict p2, uint8_t* __restrict p3,
+        const cheetah_core::TowerTwiddle& tw02,
+        const cheetah_core::TowerTwiddle& tw01,
+        const cheetah_core::TowerTwiddle& tw23,
+        size_t bytes) noexcept {
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                uint8x16_t r0_0 = vld1q_u8(p0 + off + lane), r0_1 = vld1q_u8(p0 + off + 32u + lane);
+                uint8x16_t r1_0 = vld1q_u8(p1 + off + lane), r1_1 = vld1q_u8(p1 + off + 32u + lane);
+                uint8x16_t r2_0 = vld1q_u8(p2 + off + lane), r2_1 = vld1q_u8(p2 + off + 32u + lane);
+                uint8x16_t r3_0 = vld1q_u8(p3 + off + lane), r3_1 = vld1q_u8(p3 + off + 32u + lane);
+                neon_tower_r2_fwd_regs(r0_0, r0_1, r2_0, r2_1, tw02, mask_0f);
+                neon_tower_r2_fwd_regs(r1_0, r1_1, r3_0, r3_1, tw02, mask_0f);
+                neon_tower_r2_fwd_regs(r0_0, r0_1, r1_0, r1_1, tw01, mask_0f);
+                neon_tower_r2_fwd_regs(r2_0, r2_1, r3_0, r3_1, tw23, mask_0f);
+                vst1q_u8(p0 + off + lane, r0_0); vst1q_u8(p0 + off + 32u + lane, r0_1);
+                vst1q_u8(p1 + off + lane, r1_0); vst1q_u8(p1 + off + 32u + lane, r1_1);
+                vst1q_u8(p2 + off + lane, r2_0); vst1q_u8(p2 + off + 32u + lane, r2_1);
+                vst1q_u8(p3 + off + lane, r3_0); vst1q_u8(p3 + off + 32u + lane, r3_1);
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r4_inv_planar_general(
+        uint8_t* __restrict p0, uint8_t* __restrict p1,
+        uint8_t* __restrict p2, uint8_t* __restrict p3,
+        const cheetah_core::TowerTwiddle& tw02,
+        const cheetah_core::TowerTwiddle& tw01,
+        const cheetah_core::TowerTwiddle& tw23,
+        size_t bytes) noexcept {
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                uint8x16_t r0_0 = vld1q_u8(p0 + off + lane), r0_1 = vld1q_u8(p0 + off + 32u + lane);
+                uint8x16_t r1_0 = vld1q_u8(p1 + off + lane), r1_1 = vld1q_u8(p1 + off + 32u + lane);
+                uint8x16_t r2_0 = vld1q_u8(p2 + off + lane), r2_1 = vld1q_u8(p2 + off + 32u + lane);
+                uint8x16_t r3_0 = vld1q_u8(p3 + off + lane), r3_1 = vld1q_u8(p3 + off + 32u + lane);
+                neon_tower_r2_inv_regs(r0_0, r0_1, r1_0, r1_1, tw01, mask_0f);
+                neon_tower_r2_inv_regs(r2_0, r2_1, r3_0, r3_1, tw23, mask_0f);
+                neon_tower_r2_inv_regs(r0_0, r0_1, r2_0, r2_1, tw02, mask_0f);
+                neon_tower_r2_inv_regs(r1_0, r1_1, r3_0, r3_1, tw02, mask_0f);
+                vst1q_u8(p0 + off + lane, r0_0); vst1q_u8(p0 + off + 32u + lane, r0_1);
+                vst1q_u8(p1 + off + lane, r1_0); vst1q_u8(p1 + off + 32u + lane, r1_1);
+                vst1q_u8(p2 + off + lane, r2_0); vst1q_u8(p2 + off + 32u + lane, r2_1);
+                vst1q_u8(p3 + off + lane, r3_0); vst1q_u8(p3 + off + 32u + lane, r3_1);
+            }
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r4_fwd_planar_general_batch(
+        uint8_t* base, uint32_t quarter, size_t row_stride, size_t bytes,
+        const cheetah_core::TowerTwiddle& tw02,
+        const cheetah_core::TowerTwiddle& tw01,
+        const cheetah_core::TowerTwiddle& tw23) noexcept {
+        const size_t q_step = static_cast<size_t>(quarter) * row_stride;
+        for (uint32_t r = 0u; r < quarter; ++r) {
+            uint8_t* p0 = base + static_cast<size_t>(r) * row_stride;
+            tower_r4_fwd_planar_general(p0, p0 + q_step, p0 + 2u * q_step, p0 + 3u * q_step,
+                                        tw02, tw01, tw23, bytes);
+        }
+    }
+
+    CHEETAH_NOINLINE static void tower_r4_inv_planar_general_batch(
+        uint8_t* base, uint32_t quarter, size_t row_stride, size_t bytes,
+        const cheetah_core::TowerTwiddle& tw02,
+        const cheetah_core::TowerTwiddle& tw01,
+        const cheetah_core::TowerTwiddle& tw23) noexcept {
+        const size_t q_step = static_cast<size_t>(quarter) * row_stride;
+        for (uint32_t r = 0u; r < quarter; ++r) {
+            uint8_t* p0 = base + static_cast<size_t>(r) * row_stride;
+            tower_r4_inv_planar_general(p0, p0 + q_step, p0 + 2u * q_step, p0 + 3u * q_step,
+                                        tw02, tw01, tw23, bytes);
+        }
+    }
+#endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
     // ========================================================================
@@ -2432,7 +3443,7 @@ struct NeonOps {
 #if defined(__GNUC__) || defined(__clang__)
             __asm__ volatile("" : "+r"(w0), "+r"(w1));
 #endif
-            neon_pmull_p8_acc2(lo, hi, s0, neon_dup_p8(w0[idx]), s1, neon_dup_p8(w1[idx]));
+            neon_pmull_p8_acc2(lo, hi, s0, neon_ld1r_p8(w0 + idx), s1, neon_ld1r_p8(w1 + idx));
 #if defined(__GNUC__) || defined(__clang__)
             __asm__ volatile("" : "+w"(lo), "+w"(hi));
 #endif
@@ -2455,14 +3466,14 @@ struct NeonOps {
         if (j < jb) {
             const poly8x16_t s0 = vreinterpretq_p8_u8(ev_p[j]);
             const uint8_t* w0 = wp + static_cast<size_t>(j) * 8u;
-            neon_pmull_p8_acc(l0, h0, s0, neon_dup_p8(w0[0]));
-            if constexpr (NR >= 2u) neon_pmull_p8_acc(l1, h1, s0, neon_dup_p8(w0[1]));
-            if constexpr (NR >= 3u) neon_pmull_p8_acc(l2, h2, s0, neon_dup_p8(w0[2]));
-            if constexpr (NR >= 4u) neon_pmull_p8_acc(l3, h3, s0, neon_dup_p8(w0[3]));
-            if constexpr (NR >= 5u) neon_pmull_p8_acc(l4, h4, s0, neon_dup_p8(w0[4]));
-            if constexpr (NR >= 6u) neon_pmull_p8_acc(l5, h5, s0, neon_dup_p8(w0[5]));
-            if constexpr (NR >= 7u) neon_pmull_p8_acc(l6, h6, s0, neon_dup_p8(w0[6]));
-            if constexpr (NR >= 8u) neon_pmull_p8_acc(l7, h7, s0, neon_dup_p8(w0[7]));
+            neon_pmull_p8_acc(l0, h0, s0, neon_ld1r_p8(w0 + 0u));
+            if constexpr (NR >= 2u) neon_pmull_p8_acc(l1, h1, s0, neon_ld1r_p8(w0 + 1u));
+            if constexpr (NR >= 3u) neon_pmull_p8_acc(l2, h2, s0, neon_ld1r_p8(w0 + 2u));
+            if constexpr (NR >= 4u) neon_pmull_p8_acc(l3, h3, s0, neon_ld1r_p8(w0 + 3u));
+            if constexpr (NR >= 5u) neon_pmull_p8_acc(l4, h4, s0, neon_ld1r_p8(w0 + 4u));
+            if constexpr (NR >= 6u) neon_pmull_p8_acc(l5, h5, s0, neon_ld1r_p8(w0 + 5u));
+            if constexpr (NR >= 7u) neon_pmull_p8_acc(l6, h6, s0, neon_ld1r_p8(w0 + 6u));
+            if constexpr (NR >= 8u) neon_pmull_p8_acc(l7, h7, s0, neon_ld1r_p8(w0 + 7u));
         }
         dst_lo[0] = l0; dst_hi[0] = h0;
         if constexpr (NR >= 2u) { dst_lo[1] = l1; dst_hi[1] = h1; }

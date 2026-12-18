@@ -79,6 +79,7 @@ _X86_BASELINE_FLAGS: Tuple[str, ...] = (
     "-mno-fma",
     "-mno-f16c",
     "-mno-cx16",
+    "-mno-sahf",
     "-mno-sse2avx",
 )
 

@@ -46,6 +46,8 @@
 # if __has_include(<asm/hwcap.h>)
 #  include <asm/hwcap.h>
 # endif
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__APPLE__)
+# include <sys/sysctl.h>
 #endif
 
 #if defined(_WIN32)
@@ -61,6 +63,7 @@ constexpr uint32_t kCapAvx2Gfni   = 1u << 3u;
 constexpr uint32_t kCapNeon       = 1u << 4u;
 constexpr uint32_t kCapAvx512Gfni = 1u << 5u;
 constexpr uint32_t kCapAvx512     = 1u << 6u;
+constexpr uint32_t kCapNeonSha3   = 1u << 7u;
 
 struct X86CpuidFeatures {
     bool has_ssse3 = false;
@@ -251,18 +254,43 @@ uint32_t probe_host_isa_caps() noexcept {
 #elif defined(__aarch64__) || defined(_M_ARM64)
 # if defined(CHEETAH_HAS_NEON)
 #  if defined(__linux__)
+    const unsigned long hwcap = getauxval(AT_HWCAP);
     constexpr unsigned long kAsimdBit =
 #   ifdef HWCAP_ASIMD
         static_cast<unsigned long>(HWCAP_ASIMD);
 #   else
         (1UL << 1u);
 #   endif
-    if ((getauxval(AT_HWCAP) & kAsimdBit) != 0UL) {
+    if ((hwcap & kAsimdBit) != 0UL) {
         caps |= kCapNeon;
+#   if defined(CHEETAH_HAS_NEON_SHA3)
+        constexpr unsigned long kSha3Bit =
+#    ifdef HWCAP_SHA3
+            static_cast<unsigned long>(HWCAP_SHA3);
+#    else
+            (1UL << 17u);
+#    endif
+        if ((hwcap & kSha3Bit) != 0UL) {
+            caps |= kCapNeonSha3;
+        }
+#   endif
     }
 #  else
     // AArch64 on macOS (Apple Silicon), Windows ARM64, BSD, etc. guarantees ASIMD/NEON.
     caps |= kCapNeon;
+#   if defined(CHEETAH_HAS_NEON_SHA3) && defined(__APPLE__)
+    {
+        int sha3_ok = 0;
+        size_t sz = sizeof(sha3_ok);
+        if ((::sysctlbyname("hw.optional.arm.FEAT_SHA3", &sha3_ok, &sz, nullptr, 0) == 0 &&
+             sha3_ok != 0) ||
+            (sz = sizeof(sha3_ok),
+             ::sysctlbyname("hw.optional.armv8_2_sha3", &sha3_ok, &sz, nullptr, 0) == 0 &&
+                 sha3_ok != 0)) {
+            caps |= kCapNeonSha3;
+        }
+    }
+#   endif
 #  endif
 # endif  // CHEETAH_HAS_NEON
 
@@ -326,6 +354,10 @@ bool isa_is_available(CheetahCpuIsa isa) noexcept {
 
 CheetahCpuIsa resolve_isa(CheetahCpuIsa requested) noexcept {
     return resolve_isa_from_caps(requested, cached_host_caps());
+}
+
+bool has_neon_sha3() noexcept {
+    return (cached_host_caps() & kCapNeonSha3) != 0u;
 }
 
 }  // namespace cheetah_internal

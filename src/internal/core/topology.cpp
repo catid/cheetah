@@ -31,6 +31,10 @@
 # include <unistd.h>
 #elif defined(__unix__) || defined(__APPLE__)
 # include <pthread.h>
+# if defined(__APPLE__)
+#  include <pthread/qos.h>
+#  include <sys/sysctl.h>
+# endif
 # include <unistd.h>
 #elif defined(_WIN32)
 # include <malloc.h>
@@ -354,6 +358,35 @@ std::map<int, int> discover_cpu_to_numa(int& num_numa_nodes_out) {
 
 #endif  // defined(__linux__)
 
+#if defined(__APPLE__)
+size_t read_apple_sysctl_size(const char* name) noexcept {
+    uint64_t v64 = 0u;
+    size_t sz = sizeof(v64);
+    if (::sysctlbyname(name, &v64, &sz, nullptr, 0) == 0) {
+        if (sz == sizeof(uint64_t)) {
+            return static_cast<size_t>(v64);
+        }
+        if (sz == sizeof(uint32_t)) {
+            uint32_t v32 = 0u;
+            std::memcpy(&v32, &v64, sizeof(v32));
+            return static_cast<size_t>(v32);
+        }
+    }
+    return 0u;
+}
+
+bool read_apple_sysctl_string(const char* name, char* buf, size_t cap) noexcept {
+    if (!buf || cap == 0u) return false;
+    size_t sz = cap;
+    if (::sysctlbyname(name, buf, &sz, nullptr, 0) != 0 || sz == 0u) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[cap - 1u] = '\0';
+    return true;
+}
+#endif
+
 HardwareTopology make_fallback_topology() {
     HardwareTopology topo{};
     const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
@@ -362,21 +395,104 @@ HardwareTopology make_fallback_topology() {
     topo.num_ccds = 1;
     topo.num_numa_nodes = 1;
     topo.smt_enabled = false;
-    topo.caches.cache_line_bytes = 64;
+    topo.caches.cache_line_bytes = kCacheLineBytes;
+
+#if defined(__APPLE__)
+    const size_t line_sz = read_apple_sysctl_size("hw.cachelinesize");
+    if (line_sz >= 32u && line_sz <= 256u) {
+        topo.caches.cache_line_bytes = line_sz;
+    }
+    const size_t phys_cpus = read_apple_sysctl_size("hw.physicalcpu");
+    const size_t log_cpus = read_apple_sysctl_size("hw.logicalcpu");
+    if (log_cpus >= 1u) {
+        topo.num_logical_cpus = static_cast<int>(log_cpus);
+    }
+    if (phys_cpus >= 1u && static_cast<int>(phys_cpus) <= topo.num_logical_cpus) {
+        topo.num_physical_cores = static_cast<int>(phys_cpus);
+    } else {
+        topo.num_physical_cores = topo.num_logical_cpus;
+    }
+
+    const size_t nlevels = read_apple_sysctl_size("hw.nperflevels");
+    size_t fast_phys = 0u;
+    size_t fast_total_l2 = 0u;
+    if (nlevels >= 1u && nlevels <= 8u) {
+        for (size_t lvl = 0u; lvl < nlevels; ++lvl) {
+            char key[64]{};
+            char lvl_name[32]{};
+            std::snprintf(key, sizeof(key), "hw.perflevel%zu.name", lvl);
+            const bool got_name = read_apple_sysctl_string(key, lvl_name, sizeof(lvl_name));
+            const bool is_eff = got_name && std::strstr(lvl_name, "Efficiency") != nullptr;
+
+            std::snprintf(key, sizeof(key), "hw.perflevel%zu.physicalcpu", lvl);
+            const size_t lvl_phys = read_apple_sysctl_size(key);
+            std::snprintf(key, sizeof(key), "hw.perflevel%zu.cpusperl2", lvl);
+            const size_t lvl_perl2 = std::max<size_t>(1u, read_apple_sysctl_size(key));
+            std::snprintf(key, sizeof(key), "hw.perflevel%zu.l2cachesize", lvl);
+            const size_t lvl_l2 = read_apple_sysctl_size(key);
+
+            if (lvl == 0u) {
+                std::snprintf(key, sizeof(key), "hw.perflevel%zu.l1dcachesize", lvl);
+                topo.caches.l1d_bytes = read_apple_sysctl_size(key);
+                std::snprintf(key, sizeof(key), "hw.perflevel%zu.l1icachesize", lvl);
+                topo.caches.l1i_bytes = read_apple_sysctl_size(key);
+                if (lvl_l2 > 0u) {
+                    topo.caches.l2_bytes = lvl_l2 / lvl_perl2;
+                }
+            }
+            if (!is_eff && lvl_phys > 0u) {
+                fast_phys += lvl_phys;
+                if (lvl_l2 > 0u) {
+                    const size_t clusters = (lvl_phys + lvl_perl2 - 1u) / lvl_perl2;
+                    fast_total_l2 += clusters * lvl_l2;
+                }
+            }
+        }
+    }
+    if (topo.caches.l1d_bytes == 0u) {
+        topo.caches.l1d_bytes = read_apple_sysctl_size("hw.l1dcachesize");
+    }
+    if (topo.caches.l1i_bytes == 0u) {
+        topo.caches.l1i_bytes = read_apple_sysctl_size("hw.l1icachesize");
+    }
+    if (topo.caches.l2_bytes == 0u) {
+        topo.caches.l2_bytes = read_apple_sysctl_size("hw.l2cachesize");
+    }
+    const size_t hw_l3 = read_apple_sysctl_size("hw.l3cachesize");
+    if (hw_l3 > 0u) {
+        topo.caches.l3_bytes_per_ccd = hw_l3;
+    } else if (fast_total_l2 > 0u) {
+        topo.caches.l3_bytes_per_ccd = fast_total_l2;
+    }
+    if (fast_phys > 0u && static_cast<int>(fast_phys) <= topo.num_physical_cores) {
+        topo.num_fast_cores = static_cast<int>(fast_phys);
+    }
+#endif
+
     CcdDomain ccd{};
     ccd.ccd_id = 0;
-    for (int c = 0; c < topo.num_logical_cpus; ++c) {
+    ccd.l3_bytes = topo.caches.l3_bytes_per_ccd;
+    const int phys = std::max(1, topo.num_physical_cores);
+    const int logc = std::max(phys, topo.num_logical_cpus);
+    topo.smt_enabled = (logc > phys);
+    for (int c = 0; c < phys; ++c) {
         PhysicalCoreInfo core{};
         core.physical_core_id = c;
         core.ccd_id = 0;
         core.numa_node = 0;
         core.primary_cpu = c;
         core.smt_sibling_cpu = -1;
-        topo.cores.push_back(core);
+        for (int sib = phys + c; sib < logc; sib += phys) {
+            if (core.smt_sibling_cpu < 0) core.smt_sibling_cpu = sib;
+            core.smt_sibling_cpus.push_back(sib);
+            ccd.smt_cpus.push_back(sib);
+        }
+        topo.cores.push_back(std::move(core));
         ccd.physical_core_indices.push_back(c);
         ccd.primary_cpus.push_back(c);
-        ccd.all_cpus.push_back(c);
     }
+    ccd.all_cpus = ccd.primary_cpus;
+    ccd.all_cpus.insert(ccd.all_cpus.end(), ccd.smt_cpus.begin(), ccd.smt_cpus.end());
     topo.ccds.push_back(std::move(ccd));
     return topo;
 }
@@ -604,6 +720,7 @@ constinit std::atomic<uint64_t> g_fork_epoch{1ull};
 constinit std::atomic<uint64_t> g_atfork_state{0ull};
 constinit std::atomic<uint64_t> g_fork_epoch_pid{0ull};
 constinit std::atomic<std::atomic<uint32_t>*> g_wipe_marker{nullptr};
+constinit std::atomic<uint32_t> g_cached_online_cpus{0u};
 
 bool sync_fork_epoch_for_pid(std::atomic<uint64_t>& epoch_pid_state,
                              std::atomic<uint64_t>& fork_epoch,
@@ -954,6 +1071,7 @@ HardwareTopology filter_topology_with_optional_affinity(
     HardwareTopology out{};
     out.caches = base.caches;
     out.num_numa_nodes = base.num_numa_nodes;
+    out.num_fast_cores = base.num_fast_cores;
 
     std::map<int, int> old_to_new_ccd;
     int total_logical = 0;
@@ -1617,9 +1735,25 @@ bool SpinBarrier::try_arrive_and_wait() noexcept {
                 }
                 cpu_relax();
             }
+#if defined(__linux__)
             const uint64_t spin_window = waiter_spin_window_ns();
+#else
+            const uint32_t hw_cpus = detail::g_cached_online_cpus.load(std::memory_order_relaxed);
+            const bool oversub = (hw_cpus > 0u) && (expected_ > hw_cpus);
+            const bool full_machine = (hw_cpus == 0u) || (expected_ >= hw_cpus);
+            const uint64_t spin_window =
+                oversub ? 6000ULL : (full_machine ? 50000ULL : waiter_spin_window_ns());
+            const uint64_t yield_after_ns =
+                oversub ? 3000ULL : (full_machine ? 35000ULL : spin_window);
+#endif
             const uint64_t t_start = read_spin_clock_ns();
+            uint64_t elapsed_ns = 0ULL;
             for (;;) {
+#if !defined(__linux__)
+                if (elapsed_ns >= yield_after_ns) {
+                    std::this_thread::yield();
+                }
+#endif
                 for (uint32_t s = 0u; s < kFastSpinChunk; ++s) {
                     observed = generation_.load(std::memory_order_acquire);
                     if (observed != gen) {
@@ -1627,7 +1761,8 @@ bool SpinBarrier::try_arrive_and_wait() noexcept {
                     }
                     cpu_relax();
                 }
-                if ((read_spin_clock_ns() - t_start) >= spin_window) {
+                elapsed_ns = read_spin_clock_ns() - t_start;
+                if (elapsed_ns >= spin_window) {
                     break;
                 }
             }
@@ -1722,6 +1857,9 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
                                  void* fork_tracking_user) {
     assigned_cpus_ = cpus;
     num_threads_ = static_cast<uint32_t>(assigned_cpus_.size());
+    online_cpus_ = static_cast<uint32_t>(std::max(1, topo.num_logical_cpus));
+    detail::g_cached_online_cpus.store(online_cpus_, std::memory_order_relaxed);
+    fast_cores_ = (topo.num_fast_cores > 0) ? static_cast<uint32_t>(topo.num_fast_cores) : 0u;
     if (num_threads_ == 0) {
         assigned_cpus_.push_back(0);
         num_threads_ = 1;
@@ -2198,7 +2336,18 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
     (void)pin_caller_thread;
     (void)initial_caller_cpu;
     (void)ccd_mask;
+# if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+# endif
 #endif
+    const bool oversub_pool = (num_threads_ > online_cpus_);
+    const bool full_machine_pool = (num_threads_ >= online_cpus_);
+    const uint64_t eff_spin_window =
+        worker_pinning_ok ? spin_window
+                          : (oversub_pool ? 6000ULL : (full_machine_pool ? 50000ULL : 300000ULL));
+    const uint64_t worker_yield_after_ns =
+        worker_pinning_ok ? spin_window
+                          : (oversub_pool ? 3000ULL : (full_machine_pool ? 35000ULL : eff_spin_window));
     slot.pinning_ok.store(worker_pinning_ok ? uint8_t{1u} : uint8_t{0u},
                           std::memory_order_relaxed);
     slot.last_cpu.store(current_cpu_id(), std::memory_order_relaxed);
@@ -2214,7 +2363,11 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
         bool woke = (slot.wake_epoch.load(std::memory_order_acquire) != seen_epoch);
         if (!woke && !skip_next_spin) {
             const uint64_t t_start = read_spin_clock_ns();
+            uint64_t elapsed_ns = 0ULL;
             for (;;) {
+                if (!worker_pinning_ok && elapsed_ns >= worker_yield_after_ns) {
+                    std::this_thread::yield();
+                }
                 for (int s = 0; s < kSpinCheckChunk; ++s) {
                     if (slot.wake_epoch.load(std::memory_order_acquire) != seen_epoch) {
                         woke = true;
@@ -2225,7 +2378,8 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
                 if (woke) {
                     break;
                 }
-                if ((read_spin_clock_ns() - t_start) >= spin_window) {
+                elapsed_ns = read_spin_clock_ns() - t_start;
+                if (elapsed_ns >= eff_spin_window) {
                     break;
                 }
             }
@@ -2488,14 +2642,33 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
                     cur = slot.done_epoch.load(std::memory_order_acquire);
                 }
                 if (cur != target) {
-                    const uint64_t spin_window = waiter_spin_window_ns();
+                    const bool is_pinned = pinning_ok_.load(std::memory_order_relaxed);
+                    const bool oversub_disp = !is_pinned && (nt > online_cpus_);
+                    const bool full_machine_disp = !is_pinned && (nt >= online_cpus_);
+                    const uint64_t spin_window =
+                        is_pinned ? waiter_spin_window_ns()
+                                  : (oversub_disp ? 6000ULL
+                                                  : (full_machine_disp ? 50000ULL
+                                                                       : waiter_spin_window_ns()));
+                    const uint64_t yield_after_ns =
+                        is_pinned ? spin_window
+                                  : (oversub_disp ? 3000ULL
+                                                  : (full_machine_disp ? 35000ULL : spin_window));
                     const uint64_t t_start = read_spin_clock_ns();
+                    uint64_t elapsed_ns = 0ULL;
                     while (cur != target) {
+                        if (!is_pinned && elapsed_ns >= yield_after_ns) {
+                            std::this_thread::yield();
+                        }
                         for (uint32_t s = 0u; cur != target && s < kDoneFastChunk; ++s) {
                             cpu_relax();
                             cur = slot.done_epoch.load(std::memory_order_acquire);
                         }
-                        if (cur == target || (read_spin_clock_ns() - t_start) >= spin_window) {
+                        if (cur == target) {
+                            break;
+                        }
+                        elapsed_ns = read_spin_clock_ns() - t_start;
+                        if (elapsed_ns >= spin_window) {
                             break;
                         }
                     }

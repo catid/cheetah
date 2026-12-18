@@ -3616,6 +3616,26 @@ int main(int argc, char** argv) {
     test_cycle1_c3d_and_shear(isas);
     test_cycle2_xor_sub16_and_mt_egress(isas);
 
+#if defined(CHEETAH_HAS_NEON) && defined(CHEETAH_HAS_NEON_SHA3) && \
+    (defined(__aarch64__) || defined(_M_ARM64))
+    if (&cheetah_core::portable::get_portable_kernels_neon() !=
+        &cheetah_core::portable::get_portable_kernels_neon_armv80()) {
+        std::printf("test_portable: verifying strict ARMv8.0-A fallback NEON table alongside active +sha3 NEON table\n");
+        std::vector<IsaEntry> armv80_isas = {
+            isas[0],
+            IsaEntry{
+                CHEETAH_ISA_NEON,
+                &cheetah_core::portable::get_portable_kernels_neon_armv80(),
+                &cheetah_core::shard_ec::get_shard_ec_kernels_neon_armv80(),
+            },
+        };
+        test_odd_tail_kernels_cross_isa(armv80_isas);
+        test_deinterleave_and_gf16_matmul(armv80_isas);
+        test_r2b32_toom7_many(armv80_isas);
+        test_shard_ec_tables(armv80_isas);
+    }
+#endif
+
     if (g_failures != 0) {
         std::fprintf(stderr, "test_portable: %d failure(s)\n", g_failures);
         return 1;

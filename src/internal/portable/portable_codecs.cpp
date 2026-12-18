@@ -652,131 +652,190 @@ public:
                     b_mat[static_cast<size_t>(a) * ed + b] =
                         parity_mat_[static_cast<size_t>(p) * cfg_.K + erased_data[b]];
                 }
-                for (uint32_t j = 0; j < sd; ++j) {
-                    syn_mat[static_cast<size_t>(a) * sd + j] =
-                        parity_mat_[static_cast<size_t>(p) * cfg_.K + surv_data[j]];
-                }
                 dst_ptrs[a] = shards[erased_data[a]];
             }
             for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
             if (!gf256_invert_matrix(b_mat, b_inv, ed)) return CodecStatus::InternalError;
 
-            run_direct_stripe_parallel_tid(cfg_.K, ed, shard_bytes, s.num_slots, pool,
-                                           [&](size_t tid, size_t off, size_t len) {
-                uint8_t* slot_syn = syn_buf + tid * s.slot_stride;
-                for (size_t sub = 0; sub < len; sub += cb) {
-                    const size_t slen = std::min(cb, len - sub);
-                    const size_t pos = off + sub;
-                    for (uint32_t a0 = 0u; a0 < ed; a0 += 4u) {
-                        const uint32_t acnt = std::min<uint32_t>(4u, ed - a0);
-                        uint8_t* syn_w4[4];
-                        for (uint32_t a = 0u; a < acnt; ++a) {
-                            syn_w4[a] = slot_syn + static_cast<size_t>(a0 + a) * cb;
-                            std::memcpy(syn_w4[a], shards[cfg_.K + surv_par[a0 + a]] + pos, slen);
+            // Single-pass fused decode matrix M_dec = [B^-1 * A | B^-1] (ed x K) directly into
+            // already-allocated syn_mat (+0 B workspace, 0 syn_buf round-trip, 0 128B chunking):
+            // Identical ed * K byte-multiplies as 2-stage syndrome + solve, while eliminating
+            // ed * shard_bytes memcpy + syn_buf writes/reads when O(ed^2 * sd) setup is negligible.
+            if (static_cast<uint64_t>(ed) * static_cast<uint64_t>(sd) <=
+                static_cast<uint64_t>(shard_bytes) * 4ULL) {
+                for (uint32_t c = 0; c < ed; ++c) {
+                    sd_srcs[sd + c] = shards[cfg_.K + surv_par[c]];
+                }
+                for (uint32_t a = 0; a < ed; ++a) {
+                    uint8_t* m_row = syn_mat + static_cast<size_t>(a) * cfg_.K;
+                    const uint8_t* binv_row = b_inv + static_cast<size_t>(a) * ed;
+                    for (uint32_t j = 0; j < sd; ++j) {
+                        const uint32_t dj = surv_data[j];
+                        uint8_t acc = 0u;
+                        for (uint32_t c = 0; c < ed; ++c) {
+                            acc ^= gf256_mul(
+                                binv_row[c],
+                                parity_mat_[static_cast<size_t>(surv_par[c]) * cfg_.K + dj]);
                         }
-                        for (uint32_t j0 = 0u; j0 < sd; j0 += 32u) {
-                            const uint32_t jcnt = std::min<uint32_t>(32u, sd - j0);
-                            const uint8_t* sd_sub[32];
-                            uint8_t mat_sub[4u * 32u];
-                            alignas(64) uint8_t tmp_acc[4][128];
-                            uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
-                            for (uint32_t j = 0u; j < jcnt; ++j) sd_sub[j] = sd_srcs[j0 + j];
+                        m_row[j] = acc;
+                    }
+                    std::memcpy(m_row + sd, binv_row, ed);
+                }
+                run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        kt_->gf8_matmul_4out(dst_ptrs, ed, sd_srcs, cfg_.K, syn_mat,
+                                             /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                             off + sub, slen);
+                    }
+                });
+            } else {
+                for (uint32_t a = 0; a < ed; ++a) {
+                    const uint32_t p = surv_par[a];
+                    for (uint32_t j = 0; j < sd; ++j) {
+                        syn_mat[static_cast<size_t>(a) * sd + j] =
+                            parity_mat_[static_cast<size_t>(p) * cfg_.K + surv_data[j]];
+                    }
+                }
+                run_direct_stripe_parallel_tid(cfg_.K, ed, shard_bytes, s.num_slots, pool,
+                                               [&](size_t tid, size_t off, size_t len) {
+                    uint8_t* slot_syn = syn_buf + tid * s.slot_stride;
+                    for (size_t sub = 0; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        const size_t pos = off + sub;
+                        for (uint32_t a0 = 0u; a0 < ed; a0 += 4u) {
+                            const uint32_t acnt = std::min<uint32_t>(4u, ed - a0);
+                            uint8_t* syn_w4[4];
                             for (uint32_t a = 0u; a < acnt; ++a) {
-                                std::memcpy(mat_sub + static_cast<size_t>(a) * jcnt,
-                                            syn_mat + static_cast<size_t>(a0 + a) * sd + j0, jcnt);
+                                syn_w4[a] = slot_syn + static_cast<size_t>(a0 + a) * cb;
+                                std::memcpy(syn_w4[a], shards[cfg_.K + surv_par[a0 + a]] + pos, slen);
                             }
-                            for (size_t cs = 0u; cs < slen; cs += 128u) {
-                                const size_t clen = std::min<size_t>(128u, slen - cs);
-                                const uint8_t* sd_cs[32];
-                                for (uint32_t j = 0u; j < jcnt; ++j) sd_cs[j] = sd_sub[j] + pos + cs;
-                                kt_->gf8_matmul_4out(tmp_dst4, acnt, sd_cs, jcnt, mat_sub,
-                                                     false, false, 0u, clen);
+                            for (uint32_t j0 = 0u; j0 < sd; j0 += 32u) {
+                                const uint32_t jcnt = std::min<uint32_t>(32u, sd - j0);
+                                const uint8_t* sd_sub[32];
+                                uint8_t mat_sub[4u * 32u];
+                                alignas(64) uint8_t tmp_acc[4][128];
+                                uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
+                                for (uint32_t j = 0u; j < jcnt; ++j) sd_sub[j] = sd_srcs[j0 + j];
                                 for (uint32_t a = 0u; a < acnt; ++a) {
-                                    kt_->xor_buf(syn_w4[a] + cs, tmp_acc[a], clen);
+                                    std::memcpy(mat_sub + static_cast<size_t>(a) * jcnt,
+                                                syn_mat + static_cast<size_t>(a0 + a) * sd + j0, jcnt);
+                                }
+                                for (size_t cs = 0u; cs < slen; cs += 128u) {
+                                    const size_t clen = std::min<size_t>(128u, slen - cs);
+                                    const uint8_t* sd_cs[32];
+                                    for (uint32_t j = 0u; j < jcnt; ++j) sd_cs[j] = sd_sub[j] + pos + cs;
+                                    kt_->gf8_matmul_4out(tmp_dst4, acnt, sd_cs, jcnt, mat_sub,
+                                                         false, false, 0u, clen);
+                                    for (uint32_t a = 0u; a < acnt; ++a) {
+                                        kt_->xor_buf(syn_w4[a] + cs, tmp_acc[a], clen);
+                                    }
                                 }
                             }
                         }
-                    }
-                    for (uint32_t a0 = 0u; a0 < ed; a0 += 4u) {
-                        const uint32_t acnt = std::min<uint32_t>(4u, ed - a0);
-                        uint8_t* dst4[4];
-                        for (uint32_t a = 0u; a < acnt; ++a) dst4[a] = dst_ptrs[a0 + a] + pos;
-                        for (uint32_t b0 = 0u; b0 < ed; b0 += 32u) {
-                            const uint32_t bcnt = std::min<uint32_t>(32u, ed - b0);
-                            const uint8_t* syn_r[32];
-                            uint8_t mat_sub[4u * 32u];
-                            for (uint32_t b = 0u; b < bcnt; ++b) {
-                                syn_r[b] = slot_syn + static_cast<size_t>(b0 + b) * cb;
-                            }
-                            for (uint32_t a = 0u; a < acnt; ++a) {
-                                std::memcpy(mat_sub + static_cast<size_t>(a) * bcnt,
-                                            b_inv + static_cast<size_t>(a0 + a) * ed + b0, bcnt);
-                            }
-                            if (b0 == 0u) {
-                                kt_->gf8_matmul_4out(dst4, acnt, syn_r, bcnt, mat_sub,
-                                                     false, false, 0u, slen);
-                            } else {
-                                alignas(64) uint8_t tmp_acc[4][128];
-                                uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
-                                for (size_t cs = 0u; cs < slen; cs += 128u) {
-                                    const size_t clen = std::min<size_t>(128u, slen - cs);
-                                    const uint8_t* syn_cs[32];
-                                    for (uint32_t b = 0u; b < bcnt; ++b) syn_cs[b] = syn_r[b] + cs;
-                                    kt_->gf8_matmul_4out(tmp_dst4, acnt, syn_cs, bcnt, mat_sub,
-                                                         false, false, 0u, clen);
-                                    for (uint32_t a = 0u; a < acnt; ++a) {
-                                        kt_->xor_buf(dst4[a] + cs, tmp_acc[a], clen);
+                        for (uint32_t a0 = 0u; a0 < ed; a0 += 4u) {
+                            const uint32_t acnt = std::min<uint32_t>(4u, ed - a0);
+                            uint8_t* dst4[4];
+                            for (uint32_t a = 0u; a < acnt; ++a) dst4[a] = dst_ptrs[a0 + a] + pos;
+                            for (uint32_t b0 = 0u; b0 < ed; b0 += 32u) {
+                                const uint32_t bcnt = std::min<uint32_t>(32u, ed - b0);
+                                const uint8_t* syn_r[32];
+                                uint8_t mat_sub[4u * 32u];
+                                for (uint32_t b = 0u; b < bcnt; ++b) {
+                                    syn_r[b] = slot_syn + static_cast<size_t>(b0 + b) * cb;
+                                }
+                                for (uint32_t a = 0u; a < acnt; ++a) {
+                                    std::memcpy(mat_sub + static_cast<size_t>(a) * bcnt,
+                                                b_inv + static_cast<size_t>(a0 + a) * ed + b0, bcnt);
+                                }
+                                if (b0 == 0u) {
+                                    kt_->gf8_matmul_4out(dst4, acnt, syn_r, bcnt, mat_sub,
+                                                         false, false, 0u, slen);
+                                } else {
+                                    alignas(64) uint8_t tmp_acc[4][128];
+                                    uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
+                                    for (size_t cs = 0u; cs < slen; cs += 128u) {
+                                        const size_t clen = std::min<size_t>(128u, slen - cs);
+                                        const uint8_t* syn_cs[32];
+                                        for (uint32_t b = 0u; b < bcnt; ++b) syn_cs[b] = syn_r[b] + cs;
+                                        kt_->gf8_matmul_4out(tmp_dst4, acnt, syn_cs, bcnt, mat_sub,
+                                                             false, false, 0u, clen);
+                                        for (uint32_t a = 0u; a < acnt; ++a) {
+                                            kt_->xor_buf(dst4[a] + cs, tmp_acc[a], clen);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            });
+                });
+            }
         }
 
         if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
-            run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
-                uint8_t row4_mat[4u * 32u];
-                uint8_t* row4_dst[4];
-                for (size_t sub = 0; sub < len; sub += cb) {
-                    const size_t slen = std::min(cb, len - sub);
-                    const size_t pos = off + sub;
-                    for (uint32_t r0 = 0; r0 < ep; r0 += 4u) {
-                        const uint32_t rcnt = std::min<uint32_t>(4u, ep - r0);
-                        for (uint32_t r = 0; r < rcnt; ++r) {
-                            row4_dst[r] = shards[cfg_.K + erased_par[r0 + r]];
+            if (cfg_.K <= 32u) {
+                run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
+                    uint8_t row8_mat[8u * 32u];
+                    uint8_t* row8_dst[8];
+                    for (uint32_t r0 = 0u; r0 < ep; r0 += 8u) {
+                        const uint32_t rcnt = std::min<uint32_t>(8u, ep - r0);
+                        for (uint32_t r = 0u; r < rcnt; ++r) {
+                            row8_dst[r] = shards[cfg_.K + erased_par[r0 + r]];
+                            std::memcpy(
+                                row8_mat + static_cast<size_t>(r) * cfg_.K,
+                                parity_mat_.data() + static_cast<size_t>(erased_par[r0 + r]) * cfg_.K,
+                                cfg_.K);
                         }
-                        for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 32u) {
-                            const uint32_t jcnt = std::min<uint32_t>(32u, cfg_.K - j0);
+                        for (size_t sub = 0u; sub < len; sub += cb) {
+                            const size_t slen = std::min(cb, len - sub);
+                            kt_->gf8_matmul_4out(row8_dst, rcnt, shards, cfg_.K, row8_mat,
+                                                 (erased_par[r0] == 0u), true, off + sub, slen);
+                        }
+                    }
+                });
+            } else {
+                run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
+                    uint8_t row4_mat[4u * 32u];
+                    uint8_t* row4_dst[4];
+                    for (size_t sub = 0; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        const size_t pos = off + sub;
+                        for (uint32_t r0 = 0; r0 < ep; r0 += 4u) {
+                            const uint32_t rcnt = std::min<uint32_t>(4u, ep - r0);
                             for (uint32_t r = 0; r < rcnt; ++r) {
-                                std::memcpy(row4_mat + static_cast<size_t>(r) * jcnt,
-                                            parity_mat_.data() + static_cast<size_t>(erased_par[r0 + r]) * cfg_.K + j0,
-                                            jcnt);
+                                row4_dst[r] = shards[cfg_.K + erased_par[r0 + r]];
                             }
-                            if (j0 == 0u) {
-                                kt_->gf8_matmul_4out(row4_dst, rcnt, shards, jcnt, row4_mat,
-                                                     (erased_par[r0] == 0u), true, pos, slen);
-                            } else {
-                                alignas(64) uint8_t tmp_acc[4][128];
-                                uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
-                                for (size_t cs = 0u; cs < slen; cs += 128u) {
-                                    const size_t clen = std::min<size_t>(128u, slen - cs);
-                                    const uint8_t* srcs_cs[32];
-                                    for (uint32_t j = 0u; j < jcnt; ++j) {
-                                        srcs_cs[j] = shards[j0 + j] + pos + cs;
-                                    }
-                                    kt_->gf8_matmul_4out(tmp_dst4, rcnt, srcs_cs, jcnt, row4_mat,
-                                                         (erased_par[r0] == 0u), false, 0u, clen);
-                                    for (uint32_t r = 0; r < rcnt; ++r) {
-                                        kt_->xor_buf(row4_dst[r] + pos + cs, tmp_acc[r], clen);
+                            for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 32u) {
+                                const uint32_t jcnt = std::min<uint32_t>(32u, cfg_.K - j0);
+                                for (uint32_t r = 0; r < rcnt; ++r) {
+                                    std::memcpy(row4_mat + static_cast<size_t>(r) * jcnt,
+                                                parity_mat_.data() + static_cast<size_t>(erased_par[r0 + r]) * cfg_.K + j0,
+                                                jcnt);
+                                }
+                                if (j0 == 0u) {
+                                    kt_->gf8_matmul_4out(row4_dst, rcnt, shards, jcnt, row4_mat,
+                                                         (erased_par[r0] == 0u), true, pos, slen);
+                                } else {
+                                    alignas(64) uint8_t tmp_acc[4][128];
+                                    uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
+                                    for (size_t cs = 0u; cs < slen; cs += 128u) {
+                                        const size_t clen = std::min<size_t>(128u, slen - cs);
+                                        const uint8_t* srcs_cs[32];
+                                        for (uint32_t j = 0u; j < jcnt; ++j) {
+                                            srcs_cs[j] = shards[j0 + j] + pos + cs;
+                                        }
+                                        kt_->gf8_matmul_4out(tmp_dst4, rcnt, srcs_cs, jcnt, row4_mat,
+                                                             (erased_par[r0] == 0u), false, 0u, clen);
+                                        for (uint32_t r = 0; r < rcnt; ++r) {
+                                            kt_->xor_buf(row4_dst[r] + pos + cs, tmp_acc[r], clen);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            });
+                });
+            }
         }
         return CodecStatus::Ok;
     }
@@ -874,10 +933,11 @@ public:
         }
 
         if (cfg_.K <= 32u) {
-            const size_t vcb = std::min<size_t>(cb, size_t{1024u});
+            const size_t vcb = std::min<size_t>(cb, size_t{512u});
             run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
-                alignas(64) uint8_t acc[4][1024];
-                uint8_t* dst_acc[4] = {acc[0], acc[1], acc[2], acc[3]};
+                alignas(64) uint8_t acc[8][512];
+                uint8_t* dst_acc[8] = {acc[0], acc[1], acc[2], acc[3],
+                                       acc[4], acc[5], acc[6], acc[7]};
                 const uint8_t* srcs_sub[32];
                 for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
@@ -886,9 +946,9 @@ public:
                     for (uint32_t j = 0u; j < cfg_.K; ++j) {
                         srcs_sub[j] = static_cast<const uint8_t*>(original_data[j]) + pos;
                     }
-                    for (uint32_t r0 = 0u; r0 < cfg_.M; r0 += 4u) {
+                    for (uint32_t r0 = 0u; r0 < cfg_.M; r0 += 8u) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                        const uint32_t rcnt = std::min<uint32_t>(4u, cfg_.M - r0);
+                        const uint32_t rcnt = std::min<uint32_t>(8u, cfg_.M - r0);
                         kt_->gf8_matmul_4out(
                             dst_acc, rcnt, srcs_sub, cfg_.K,
                             parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K,

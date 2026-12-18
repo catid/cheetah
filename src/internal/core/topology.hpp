@@ -22,6 +22,12 @@
 
 namespace cheetah_core {
 
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+inline constexpr size_t kCacheLineBytes = 128u;
+#else
+inline constexpr size_t kCacheLineBytes = 64u;
+#endif
+
 // ============================================================================
 // Portable CPU Spin-Wait Relax & Overflow-Safe 64/32-bit Scaling Helpers
 // ============================================================================
@@ -90,6 +96,7 @@ enum class PinningPolicy : uint8_t {
 struct HardwareTopology {
     int num_logical_cpus = 1;
     int num_physical_cores = 1;
+    int num_fast_cores = 0;  // Non-Efficiency physical cores on AMP chips (0 = homogeneous)
     int num_ccds = 1;
     int num_numa_nodes = 1;
     bool smt_enabled = false;
@@ -263,7 +270,7 @@ struct SpinBarrierAborted : std::exception {
     const char* what() const noexcept override;
 };
 
-class alignas(64) SpinBarrier {
+class alignas(kCacheLineBytes) SpinBarrier {
 public:
     explicit SpinBarrier(uint32_t expected_threads = 1) noexcept
         : expected_(expected_threads == 0 ? 1u : expected_threads) {}
@@ -291,10 +298,10 @@ public:
 
 private:
     static constexpr uint32_t kAbortedBit = 0x80000000u;
-    uint32_t expected_;
-    alignas(64) std::atomic<uint32_t> arrived_{0};
-    alignas(64) std::atomic<uint32_t> generation_{0};
+    alignas(kCacheLineBytes) std::atomic<uint32_t> arrived_{0};
+    alignas(kCacheLineBytes) std::atomic<uint32_t> generation_{0};
     alignas(64) std::atomic<uint32_t> waiters_{0};
+    uint32_t expected_;
 };
 
 // ============================================================================
@@ -605,10 +612,12 @@ private:
 
     uint32_t num_threads_ = 1;
     uint32_t num_active_ccds_ = 1;
+    uint32_t online_cpus_ = 1;
+    uint32_t fast_cores_ = 0;
     int slot0_hw_ccd_ = -1;
     bool pin_caller_thread_ = false;
     std::atomic<bool> pinning_ok_{false};
-    alignas(64) std::atomic<int> vacant_cpu_{-1};
+    alignas(kCacheLineBytes) std::atomic<int> vacant_cpu_{-1};
     std::vector<int> assigned_cpus_;
     std::vector<int> cpu_to_ccd_lut_;
     std::vector<int> cpu_to_core_lut_;
@@ -640,7 +649,7 @@ private:
     ErasedSubsetTaskFn current_fn_ = nullptr;
     void* current_data_ = nullptr;
 
-    struct alignas(64) WorkerSlot {
+    struct alignas(kCacheLineBytes) WorkerSlot {
         std::atomic<uint32_t> wake_epoch{0};
         std::atomic<uint32_t> sleeping{0};
         std::atomic<uint32_t> done_epoch{0};
@@ -662,7 +671,7 @@ private:
     };
     std::unique_ptr<WorkerSlot[]> worker_slots_;
 
-    alignas(64) std::atomic<bool> stop_{false};
+    alignas(kCacheLineBytes) std::atomic<bool> stop_{false};
 };
 
 }  // namespace cheetah_core
