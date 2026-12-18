@@ -1299,6 +1299,11 @@ CheetahResult get_or_create_oneshot_plan(uint32_t K,
         if (!c) {
             return false;
         }
+#if defined(_WIN32)
+        cur_pid = current_process_id();
+        cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_acquire);
+        return c->is_owned_by(cur_pid, cur_epoch);
+#else
         if (use_wipe_fastpath) {
             if (wipe_marker->load(std::memory_order_acquire) !=
                 cheetah_core::detail::kWipeMarkerArmed) {
@@ -1307,22 +1312,37 @@ CheetahResult get_or_create_oneshot_plan(uint32_t K,
             cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_acquire);
             return c->is_owned_by_epoch(cur_epoch);
         }
-        cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_acquire);
         cur_pid = current_process_id();
-        return c->is_owned_by(cur_pid, cur_epoch);
+        const uint64_t pid_st =
+            cheetah_core::detail::g_fork_epoch_pid.load(std::memory_order_acquire);
+        cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_acquire);
+        return pid_st == (static_cast<uint64_t>(cur_pid) << 1u) &&
+               c->is_owned_by(cur_pid, cur_epoch);
+#endif
     };
 
     uint64_t cur_epoch = 0ull;
     uint32_t cur_pid = 0u;
     OneShotPlanCache* cache = g_oneshot_singleton.load(std::memory_order_acquire);
     while (!cache_owned_here(cache, cur_epoch, cur_pid)) {
-        if (use_wipe_fastpath &&
-            wipe_marker->load(std::memory_order_acquire) !=
+#if !defined(_WIN32)
+        if (use_wipe_fastpath) {
+            if (wipe_marker->load(std::memory_order_acquire) !=
                 cheetah_core::detail::kWipeMarkerArmed) {
-            if (!ensure_fork_tracking_registered()) {
-                return build_uncached();
+                if (!ensure_fork_tracking_registered()) {
+                    return build_uncached();
+                }
+            }
+        } else {
+            const uint32_t chk_pid = current_process_id();
+            if (cheetah_core::detail::g_fork_epoch_pid.load(std::memory_order_acquire) !=
+                (static_cast<uint64_t>(chk_pid) << 1u)) {
+                if (!ensure_fork_tracking_registered()) {
+                    return build_uncached();
+                }
             }
         }
+#endif
         cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_acquire);
         cur_pid = current_process_id();
         auto* fresh = new OneShotPlanCache(cur_pid, cur_epoch);

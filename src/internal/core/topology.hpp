@@ -134,6 +134,15 @@ bool sync_fork_epoch_for_pid(std::atomic<uint64_t>& epoch_pid_state,
                              std::atomic<uint64_t>& fork_epoch,
                              uint32_t cur_pid,
                              uint64_t wait_limit_ms = 50u) noexcept;
+inline bool is_pid_fallback_owned(uint32_t owner_pid,
+                                  uint64_t owner_fork_epoch,
+                                  uint32_t cur_pid,
+                                  uint64_t epoch_pid_state,
+                                  uint64_t cur_fork_epoch) noexcept {
+    return epoch_pid_state == (static_cast<uint64_t>(cur_pid) << 1u) &&
+           cur_pid == owner_pid &&
+           cur_fork_epoch == owner_fork_epoch;
+}
 bool ensure_fork_tracking_registered_slow() noexcept;
 #if defined(__linux__)
 using AffinityQueryFn = int (*)(size_t set_sz, cpu_set_t* set, void* user) noexcept;
@@ -342,8 +351,11 @@ public:
             }
             return detail::g_fork_epoch.load(std::memory_order_acquire) != owner_fork_epoch_;
         }
-        return detail::g_fork_epoch.load(std::memory_order_acquire) != owner_fork_epoch_ ||
-               current_process_id() != owner_pid_;
+        const uint32_t cur_pid = current_process_id();
+        const uint64_t pid_st = detail::g_fork_epoch_pid.load(std::memory_order_acquire);
+        const uint64_t cur_ep = detail::g_fork_epoch.load(std::memory_order_acquire);
+        return !detail::is_pid_fallback_owned(
+            owner_pid_, owner_fork_epoch_, cur_pid, pid_st, cur_ep);
 #endif
     }
 

@@ -5018,6 +5018,34 @@ void test_v111_hardening_regressions() {
             // Second callback in same recycled PID 100 remains idempotent (stays 3).
             CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(reuse_pid_st, reuse_ep, 100u, 20u));
             CHECK(reuse_ep.load(std::memory_order_acquire) == 3ull);
+
+            // CH-R8-P1-01 residual (prepare timeout leaving foreign busy claim 401 before epoch bump):
+            // Inherited (owner_pid=100, epoch=1) MUST be rejected by is_pid_fallback_owned() BEFORE
+            // child synchronization when pid_st == (200<<1)|1 == 401 (or same-PID busy 201), AND
+            // STILL rejected after child sync advances epoch 1 -> 2, while a fresh child pool
+            // (owner_pid=100, epoch=2) is accepted once pid_st == 200!
+            std::atomic<uint64_t> busy_pid_st{(uint64_t{200u} << 1u) | 1ull};  // 401
+            std::atomic<uint64_t> busy_ep{1ull};
+            const auto b_t0 = std::chrono::steady_clock::now();
+            CHECK(!cheetah_core::detail::sync_fork_epoch_for_pid(busy_pid_st, busy_ep, 200u, 20u));
+            const auto b_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - b_t0).count();
+            CHECK(b_ms >= 15 && b_ms < 2000);
+            CHECK(busy_pid_st.load(std::memory_order_acquire) == 401ull);
+            CHECK(busy_ep.load(std::memory_order_acquire) == 1ull);
+            // Before child sync in recycled PID 100: foreign busy state 401 rejected immediately!
+            CHECK(!cheetah_core::detail::is_pid_fallback_owned(
+                100u, 1ull, 100u, busy_pid_st.load(std::memory_order_acquire),
+                busy_ep.load(std::memory_order_acquire)));
+            // Same-PID incomplete busy state 201 also rejected immediately!
+            CHECK(!cheetah_core::detail::is_pid_fallback_owned(100u, 1ull, 100u, 201ull, 1ull));
+            // Child sync recovers foreign busy 401 -> 200 and bumps epoch 1 -> 2!
+            CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(busy_pid_st, busy_ep, 100u, 20u));
+            CHECK(busy_pid_st.load(std::memory_order_acquire) == 200ull);
+            CHECK(busy_ep.load(std::memory_order_acquire) == 2ull);
+            // Inherited (100, 1) still rejected; fresh child-owned (100, 2) accepted!
+            CHECK(!cheetah_core::detail::is_pid_fallback_owned(100u, 1ull, 100u, 200ull, 2ull));
+            CHECK(cheetah_core::detail::is_pid_fallback_owned(100u, 2ull, 100u, 200ull, 2ull));
         }
     }
 }
