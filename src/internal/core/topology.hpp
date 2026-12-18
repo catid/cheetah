@@ -114,12 +114,16 @@ std::vector<int> parse_cpu_list(const char* text);
 bool pin_current_thread_to_cpu(int cpu_id) noexcept;
 bool pin_current_thread_to_cpus(const std::vector<int>& cpu_ids) noexcept;
 int current_cpu_id() noexcept;
+struct AtforkCallbacks {
+    void (*prepare)() noexcept;
+    void (*parent)() noexcept;
+    void (*child)() noexcept;
+};
+
 uint32_t current_process_id() noexcept;
 uint64_t current_fork_epoch() noexcept;
-void ensure_fork_tracking_registered() noexcept;
-void register_oneshot_cache_atfork(void (*prepare)() noexcept,
-                                   void (*parent)() noexcept,
-                                   void (*child)() noexcept) noexcept;
+bool ensure_fork_tracking_registered() noexcept;
+bool register_oneshot_cache_atfork(const AtforkCallbacks* cbs) noexcept;
 
 namespace detail {
 #if defined(__linux__)

@@ -1201,7 +1201,8 @@ def test_multithreaded_codec_and_oneshot_cache_posix_fork_safety():
     p16 = mt_gf16.encode(d16)
     assert mt_gf16.verify(d16, p16) is True
 
-    # Also warm the C++ OneShotPlanCache prior to fork().
+    # Exercise Python one-shot convenience helper prior to fork() (native C cheetah_encode
+    # OneShotPlanCache fork-safety is additionally covered directly in C++ test_runtime.cpp).
     os_par = cheetah.encode(d8, r=4)
     assert len(os_par) == 4
 
@@ -1232,7 +1233,7 @@ def test_multithreaded_codec_and_oneshot_cache_posix_fork_safety():
 
             assert mt_gf16.encode(d16) == p16
 
-            # 2. OneShotPlanCache works cleanly across fork().
+            # 2. Python one-shot convenience helper works cleanly across fork().
             assert cheetah.encode(d8, r=4) == os_par
 
             # 3. Fresh multithreaded plans created inside the child spawn their own fresh workers.
@@ -1254,7 +1255,25 @@ def test_multithreaded_codec_and_oneshot_cache_posix_fork_safety():
         finally:
             os._exit(code)
     else:
-        _, status = os.waitpid(pid, 0)
+        import signal
+        import time
+        deadline = time.monotonic() + 15.0
+        status = 0
+        reaped = False
+        while time.monotonic() < deadline:
+            wpid, st = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                status = st
+                reaped = True
+                break
+            time.sleep(0.01)
+        if not reaped:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+            pytest.fail("fork() child timed out after 15s (deadlock regression!)")
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"fork child failed: status={status}"
         # Parent multithreaded pools continue working unaffected after child exits.
         assert mt_gf8.encode(d8) == p8

@@ -3101,7 +3101,7 @@ void test_wave3_ch1_to_ch5_regressions() {
             {"DirectGF8_RAID5",   10u, 1u, 1408u, cfg_d8,  3u},
             {"DirectGF8_RAID6",   10u, 2u, 1408u, cfg_d8,  7u},
             {"DirectGF8_General", 12u, 4u, 4096u, cfg_d8,  5u},
-            {"DirectGF16",        20u, 8u, 4096u, cfg_d16, 11u},
+            {"DirectGF16",        260u, 8u, 4096u, cfg_d16, 11u},
             {"Regime1_Aligned",   48u, 16u, 4096u, cfg_r1, 29u},
             {"Regime1_Spillover", 64u, 16u, 1408u, cfg_r1, 61u},
             {"PhiLCH16_HR",       300u, 32u, 4096u, cfg_r2a, 275u},
@@ -3177,6 +3177,9 @@ void test_wave3_ch1_to_ch5_regressions() {
                 else pub_opts.engine = CHEETAH_ENGINE_TOWER_LCH;
                 PlanGuard pub_pg;
                 CHECK(cheetah_plan_create(dc.K, dc.R, dc.S, &pub_opts, &pub_pg.plan) == CHEETAH_SUCCESS);
+                if (dc.K + dc.R > 256u && dc.K + dc.R <= 65536u) {
+                    CHECK(cheetah_plan_granularity(pub_pg.plan) == 2u);
+                }
                 const size_t pub_ws_enc = cheetah_plan_workspace_bytes(pub_pg.plan, dc.S);
                 AlignedMemGuard pub_ws(pub_ws_enc);
                 std::vector<const void*> pub_d(dc.K);
@@ -4468,10 +4471,13 @@ void test_v111_hardening_regressions() {
             {1u, 1u, CHEETAH_ENGINE_GF256_LCH},
             {4u, 2u, CHEETAH_ENGINE_GF256_LCH},
             {15u, 3u, CHEETAH_ENGINE_GF256_LCH},
+            {12u, 4u, CHEETAH_ENGINE_GF256_LCH},
             {4u, 2u, CHEETAH_ENGINE_TOWER_LCH},
             {260u, 2u, CHEETAH_ENGINE_TOWER_LCH},
+            {260u, 4u, CHEETAH_ENGINE_TOWER_LCH},
             {65537u, 2u, CHEETAH_ENGINE_TOWER_LCH},
             {4u, 2u, CHEETAH_ENGINE_DIRECT},
+            {10u, 4u, CHEETAH_ENGINE_DIRECT},
         };
         for (const auto& sc : scases) {
             for (uint32_t nt : {1u, 2u}) {
@@ -4482,7 +4488,7 @@ void test_v111_hardening_regressions() {
                 PlanGuard pg;
                 CHECK(cheetah_plan_create(sc.K, sc.R, 64u, &opts, &pg.plan) == CHEETAH_SUCCESS);
                 const size_t gran = cheetah_plan_granularity(pg.plan);
-                const size_t s_list[] = {gran, 2u * gran, 63u * gran, 64u, 65u * gran};
+                const size_t s_list[] = {gran, 2u * gran, 63u * gran, 64u, 65u * gran, 8192u};
                 for (size_t S : s_list) {
                     if (sc.K > 1000u && S != gran) continue;
                     const size_t ews = cheetah_plan_workspace_bytes(pg.plan, S);
@@ -4505,6 +4511,10 @@ void test_v111_hardening_regressions() {
                     }
                     CHECK(cheetah_plan_encode(pg.plan, S, d_c.data(), p_m.data(), ws.ptr, ews) ==
                           CHEETAH_SUCCESS);
+                    const size_t vws = cheetah_plan_verify_workspace_bytes(pg.plan, S);
+                    AlignedMemGuard ws_ver(std::max<size_t>(vws, 64u));
+                    CHECK(cheetah_plan_verify(pg.plan, S, d_c.data(), p_c.data(),
+                                              vws > 0u ? ws_ver.ptr : nullptr, vws) == CHEETAH_SUCCESS);
 
                     uint32_t err_idx[4] = {};
                     CheetahErrorReport rep{};
@@ -4555,17 +4565,45 @@ void test_v111_hardening_regressions() {
         for (uint32_t r = 0u; r < R; ++r) {
             par_ptrs[r] = par_slab.data() + static_cast<size_t>(R - 1u - r) * S;
         }
+        // Make par_ptrs genuinely non-monotone (neither ascending nor descending).
+        std::swap(par_ptrs[1u], par_ptrs[500u]);
+        auto check_ws_untouched_a5 = [&]() {
+            for (size_t b = 0u; b < uws; ++b) {
+                if (static_cast<const uint8_t*>(ws.ptr)[b] != 0xA5u) {
+                    CHECK(false);
+                    break;
+                }
+            }
+        };
+        // (a) Input delta aliases workspace
         CHECK(cheetah_plan_update_parity_delta(pg.plan, S, 0u, ws.ptr, par_ptrs.data(), ws.ptr, uws) ==
               CHEETAH_INVALID_ARGUMENT);
-        for (size_t b = 0u; b < uws; ++b) {
-            if (static_cast<const uint8_t*>(ws.ptr)[b] != 0xA5u) {
-                CHECK(false);
-                break;
-            }
-        }
+        check_ws_untouched_a5();
+
+        // (b) Duplicate parity pointer at R = 1030 (> 1024): workspace MUST remain 100% 0xA5 (CH-P1-05)
+        void* saved_last = par_ptrs[R - 1u];
         par_ptrs[R - 1u] = par_ptrs[17u];
         CHECK(cheetah_plan_update_parity_delta(pg.plan, S, 0u, delta.data(), par_ptrs.data(), ws.ptr, uws) ==
               CHEETAH_INVALID_ARGUMENT);
+        check_ws_untouched_a5();
+
+        // (c) Partial 1-byte parity-parity overlap at R = 1030: workspace MUST remain 100% 0xA5
+        par_ptrs[R - 1u] = static_cast<uint8_t*>(par_ptrs[333u]) + (S - 1u);
+        CHECK(cheetah_plan_update_parity_delta(pg.plan, S, 0u, delta.data(), par_ptrs.data(), ws.ptr, uws) ==
+              CHEETAH_INVALID_ARGUMENT);
+        check_ws_untouched_a5();
+
+        // (d) Input delta overlaps parity[900] at R = 1030: workspace MUST remain 100% 0xA5
+        par_ptrs[R - 1u] = saved_last;
+        CHECK(cheetah_plan_update_parity_delta(pg.plan, S, 0u,
+                                               static_cast<const uint8_t*>(par_ptrs[900u]) + 7u,
+                                               par_ptrs.data(), ws.ptr, uws) ==
+              CHEETAH_INVALID_ARGUMENT);
+        check_ws_untouched_a5();
+
+        // (e) Valid non-monotone R = 1030 parity update succeeds cleanly
+        CHECK(cheetah_plan_update_parity_delta(pg.plan, S, 0u, delta.data(), par_ptrs.data(), ws.ptr, uws) ==
+              CHEETAH_SUCCESS);
     }
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))

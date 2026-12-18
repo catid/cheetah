@@ -143,7 +143,7 @@ inline void dispatch_scale4_acc(const ShardECWireDescriptor& desc,
 }
 
 // Fail-atomic argument, descriptor, aliasing/overlap, and workspace validator.
-// Separated into a CHEETAH_NOINLINE leaf so its 2 KiB stack array never adds to worker frames.
+// Separated into a CHEETAH_NOINLINE leaf so its cold validation frame never adds to worker frames.
 CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
     const IErasureCodec* codec,
     overlap::ByteSpan plan_span,
@@ -390,48 +390,27 @@ CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
         }
     }
 
-    bool carved_ws = false;
-    if (ws_rc == CHEETAH_SUCCESS && req_ws > 0u) {
-        if (!build_update_workspace_layout(K, R, granularity, buffer_bytes, num_updates,
-                                           static_cast<uint8_t*>(workspace), workspace_bytes,
-                                           out_ws_view)) {
-            ws_rc = CHEETAH_WORKSPACE_TOO_SMALL;
-        } else {
-            carved_ws = true;
-        }
-    }
-
+    // Non-monotone parity overlap preflight (CH-P1-05, CH-P2-02):
+    // Runs strictly read-only via 1,024-entry (8 KiB) stack chunks (single-pass O((R+U) log R) for
+    // R <= 1,024; chunked O(R(R+U)/1024) for R > 1,024) BEFORE writing a single byte to caller
+    // workspace, guaranteeing F-05 untouched-workspace-on-error across all R <= 65,535.
     if (!mono_asc && !mono_desc) {
-        if (R > 1024u && carved_ws && out_ws_view.overlap_addrs != nullptr) {
-            uintptr_t* ov = out_ws_view.overlap_addrs;
-            for (uint32_t r = 0u; r < R; ++r) {
-                ov[r] = reinterpret_cast<uintptr_t>(recovery_data[r]);
-            }
-            heapsort_uptr(ov, R);
-            for (uint32_t r = 1u; r < R; ++r) {
-                if ((ov[r] - ov[r - 1u]) < buffer_bytes) {
-                    return CHEETAH_INVALID_ARGUMENT;
-                }
-            }
-            const uintptr_t c_min = ov[0];
-            const uintptr_t c_max = ov[R - 1u];
-            if (check_inputs_against_sorted([&](uintptr_t x) noexcept {
-                    return bbox_overlaps(c_min, c_max + buffer_bytes, ByteSpan{x, buffer_bytes}) &&
-                           sorted_overlaps_point(ov, R, buffer_bytes, x);
-                })) {
-                return CHEETAH_INVALID_ARGUMENT;
-            }
-        } else {
-            const CheetahResult ov_rc =
-                check_nonmono_stack(R, buffer_bytes, recovery_data, num_updates, updates);
-            if (ov_rc != CHEETAH_SUCCESS) {
-                return ov_rc;
-            }
+        const CheetahResult ov_rc =
+            check_nonmono_stack(R, buffer_bytes, recovery_data, num_updates, updates);
+        if (ov_rc != CHEETAH_SUCCESS) {
+            return ov_rc;
         }
     }
 
     if (ws_rc != CHEETAH_SUCCESS) {
         return ws_rc;
+    }
+    if (req_ws > 0u) {
+        if (!build_update_workspace_layout(K, R, granularity, buffer_bytes, num_updates,
+                                           static_cast<uint8_t*>(workspace), workspace_bytes,
+                                           out_ws_view)) {
+            return CHEETAH_WORKSPACE_TOO_SMALL;
+        }
     }
     if (req_ws == 0u) {
         out_ws_view = size_view;
@@ -542,7 +521,7 @@ struct PuPanelExecCtx {
 
 // Single-RMW-pass 4-row fused bulk tile executor over [t_lo * 4096, min(bulk_bytes, t_hi * 4096)).
 //   - If thread_delta_slab == nullptr (zero-workspace tier, u_cnt <= 4): uses a 4,096 B
-//     64B-aligned stack tile buffer subdivided across the active REPLACE sources (<= 4.5 KiB frame,
+//     64B-aligned stack tile buffer subdivided across the active REPLACE sources (~4.7 KiB frame,
 //     gated <= 12,288 B by verify_worker_stack.py!).
 //   - If thread_delta_slab != nullptr (wide tier, u_cnt <= 32): uses thread_delta_slab[u * 4096].
 CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,

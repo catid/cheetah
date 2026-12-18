@@ -435,6 +435,118 @@ func TestAlignedBufHelpersPinnerAndMaxLocationsClamp(t *testing.T) {
 	runtime.KeepAlive(dataBufs)
 	runtime.KeepAlive(parBufs)
 
+	// CH-Nit-06: Also exercise C-backed AlignedBuf.Bytes() with DecodeBytes & UpdateParity*Bytes!
+	{
+		recBuf, err := NewAlignedBuf(s)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf rec: %v", err)
+		}
+		defer recBuf.Close()
+		availD := make([][]byte, k)
+		copy(availD, dataSlices)
+		availD[0] = nil
+		outD := make([][]byte, k)
+		outD[0] = recBuf.Bytes()
+		if err := plan.DecodeBytes(availD, nil, parSlices, outD, ws); err != nil {
+			t.Fatalf("DecodeBytes on AlignedBuf.Bytes(): %v", err)
+		}
+		if !bytes.Equal(recBuf.Bytes(), dataSlices[0]) {
+			t.Fatalf("DecodeBytes on AlignedBuf.Bytes() mismatch")
+		}
+
+		newBuf, err := NewAlignedBuf(s)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf new: %v", err)
+		}
+		defer newBuf.Close()
+		newSl := newBuf.Bytes()
+		for b := 0; b < s; b++ {
+			newSl[b] = dataSlices[1][b] ^ 0x55
+		}
+		if err := plan.UpdateParityBytes(1, dataSlices[1], newSl, parSlices, nil); err != nil {
+			t.Fatalf("UpdateParityBytes on AlignedBuf.Bytes(): %v", err)
+		}
+		copy(dataSlices[1], newSl)
+		if err := plan.VerifyBytes(dataSlices, parSlices, ws); err != nil {
+			t.Fatalf("VerifyBytes after UpdateParityBytes on AlignedBuf.Bytes(): %v", err)
+		}
+	}
+
+	// CH-P1-08: Leading or trailing non-nil empty make([]byte, 0) in LocateErrorsBytes & DecodeBytes MUST return ErrInvalidSize (never OOB read!)
+	{
+		badLocLead := make([][]byte, k)
+		copy(badLocLead, dataSlices)
+		badLocLead[0] = make([]byte, 0)
+		if _, err := plan.LocateErrorsBytes(badLocLead, parSlices, 2, ws); !errors.Is(err, ErrInvalidSize) {
+			t.Fatalf("expected ErrInvalidSize on leading 0-byte slice in LocateErrorsBytes, got %v", err)
+		}
+		badLocTrail := make([][]byte, k)
+		copy(badLocTrail, dataSlices)
+		badLocTrail[k-1] = make([]byte, 0)
+		if _, err := plan.LocateErrorsBytes(badLocTrail, parSlices, 2, ws); !errors.Is(err, ErrInvalidSize) {
+			t.Fatalf("expected ErrInvalidSize on trailing 0-byte slice in LocateErrorsBytes, got %v", err)
+		}
+		badLocParLead := make([][]byte, k) // all nil data so parity[0] is first surviving shard!
+		badPar := make([][]byte, r)
+		copy(badPar, parSlices)
+		badPar[0] = make([]byte, 0)
+		if _, err := plan.LocateErrorsBytes(badLocParLead, badPar, 2, ws); !errors.Is(err, ErrInvalidSize) {
+			t.Fatalf("expected ErrInvalidSize on leading 0-byte parity slice in LocateErrorsBytes, got %v", err)
+		}
+
+		outDec := make([][]byte, k)
+		outDec[1] = make([]byte, s)
+		badDecLead := make([][]byte, k)
+		copy(badDecLead, dataSlices)
+		badDecLead[0] = make([]byte, 0)
+		badDecLead[1] = nil
+		if err := plan.DecodeBytes(badDecLead, nil, parSlices, outDec, ws); !errors.Is(err, ErrInvalidSize) {
+			t.Fatalf("expected ErrInvalidSize on leading 0-byte slice in DecodeBytes, got %v", err)
+		}
+		badDecPar := make([][]byte, k) // all k=6? erase 2 data shards [0,1], surviving starts at [2] or test k<=r parity-first
+		copy(badDecPar, dataSlices)
+		badDecPar[0] = nil
+		badDecPar[1] = nil
+		outDec[0] = make([]byte, s)
+		if err := plan.DecodeBytes(badDecPar, nil, badPar, outDec, ws); !errors.Is(err, ErrInvalidSize) {
+			t.Fatalf("expected ErrInvalidSize on 0-byte parity slice in DecodeBytes, got %v", err)
+		}
+		p22, err := NewPlan(2, 2, s, nil)
+		if err != nil {
+			t.Fatalf("NewPlan(2,2): %v", err)
+		}
+		defer p22.Close()
+		allNilData := make([][]byte, 2)
+		badPar22 := [][]byte{make([]byte, 0), make([]byte, s)}
+		out22 := [][]byte{make([]byte, s), make([]byte, s)}
+		if err := p22.DecodeBytes(allNilData, nil, badPar22, out22, nil); !errors.Is(err, ErrInvalidSize) {
+			t.Fatalf("expected ErrInvalidSize when first surviving shard is 0-byte parity[0] in DecodeBytes, got %v", err)
+		}
+	}
+
+	// CH-P1-07: Shared inner *planState across value copy & GC finalizer safety (no premature destroy or double-free).
+	{
+		var copyVal Plan
+		func() {
+			pOrig, err := NewPlan(4, 2, 64, nil)
+			if err != nil {
+				t.Fatalf("NewPlan orig: %v", err)
+			}
+			// Deliberately copy outer Plan value and drop pOrig so GC collects pOrig while copyVal stays live.
+			copyPtr := (*[unsafe.Sizeof(Plan{})]byte)(unsafe.Pointer(pOrig))
+			*(*[unsafe.Sizeof(Plan{})]byte)(unsafe.Pointer(&copyVal)) = *copyPtr
+		}()
+		runtime.GC()
+		runtime.GC()
+		if copyVal.OriginalCount() != 4 || copyVal.RecoveryCount() != 2 {
+			t.Fatalf("shared *planState prematurely finalized while value copy was live!")
+		}
+		copyVal.Close()
+		if copyVal.OriginalCount() != 0 {
+			t.Fatalf("expected 0 after Close() on shared *planState")
+		}
+	}
+
 	// Exercise GC finalizer safety when AlignedBuf and Plan are dropped without explicit Close().
 	func() {
 		pTmp, err := NewPlan(4, 2, 64, nil)

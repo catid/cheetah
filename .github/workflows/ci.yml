@@ -513,10 +513,51 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           set -euo pipefail
-          ctest --test-dir build-fuzz -R "_smoke$" --output-on-failure
+          ctest --test-dir build-fuzz -R "_smoke$" --no-tests=error --output-on-failure
           ./build-fuzz/fuzz_cheetah_c_api -runs=25000 -max_total_time=20
           ./build-fuzz/fuzz_cheetah_codec -runs=10000 -max_total_time=15
           ./build-fuzz/fuzz_shard_ec -runs=10000 -max_total_time=15
+
+  arm64-cross-qemu:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    name: Linux ARM64 Cross-Compile + QEMU Cortex-A53 CTest & ELF Audit
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARM64 Cross Toolchain & QEMU User Emulator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user ninja-build
+
+      - name: Cross-Build ARM64 Release Shared & Audit ARMv8.0-A ELF / Spills
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_CROSSCOMPILING_EMULATOR="qemu-aarch64;-L;/usr/aarch64-linux-gnu;-cpu;cortex-a53" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCHEETAH_BUILD_TESTS=ON \
+            -DCHEETAH_BUILD_EXAMPLES=ON \
+            -DCHEETAH_BUILD_CLI=ON \
+            -DCHEETAH_WARNINGS_AS_ERRORS=ON
+          cmake --build build-arm64 -j
+          python3 -B scripts/verify_simd_spills.py build-arm64
+          python3 -B tests/audit_isa.py build-arm64 --hooks-off --require-shared --check-linked-elfs -v
+
+      - name: Run Cross-Compiled ARM64 CTests via CMAKE_CROSSCOMPILING_EMULATOR
+        run: |
+          set -euo pipefail
+          ctest --test-dir build-arm64 \
+            -R "^(cheetah_c11_api_test|cheetah_c11_short_enums_test|test_small_repair|test_portable|test_runtime|cheetah_cli_test)$" \
+            --no-tests=error --output-on-failure -j 4
 
   lean-proofs:
     runs-on: ubuntu-24.04
@@ -526,14 +567,17 @@ jobs:
     name: Lean 4 Algebraic & Bound Proofs (3-Kernel Comparator)
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Check Whether Lean Proof Files Changed
         id: check_paths
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
-            if ! git diff --name-only FETCH_HEAD...HEAD | grep -Eq '^(proofs/|\.github/workflows/ci\.yml$)'; then
+            git fetch --no-tags origin "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+            CHANGED="$(git diff --name-only "refs/remotes/origin/${{ github.base_ref }}...HEAD")"
+            if ! grep -Eq '^(proofs/|\.github/workflows/ci\.yml$)' <<< "$CHANGED"; then
               echo "run_lean=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi

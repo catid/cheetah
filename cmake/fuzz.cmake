@@ -9,7 +9,7 @@
 #                            built from CHEETAH_BASELINE_SOURCES and
 #                            CHEETAH_SIMD_LEAF_SOURCES while strictly preserving
 #                            Track 0's per-TU baseline x86-64 and SIMD leaf flags
-#   - fuzz_cheetah_c_api   : all 33 exported C ABI functions under hostile inputs
+#   - fuzz_cheetah_c_api   : all 38 exported C ABI functions (33 CHEETAH_1.0 + 5 CHEETAH_1.1) under hostile inputs
 #   - fuzz_cheetah_codec   : within-engine cross-ISA differential parity fuzzer
 #   - fuzz_shard_ec        : ShardEC recovery & BUG-17 zero-partial-write fuzzer
 #   - fuzz_smoke           : custom target running deterministic smoke iterations
@@ -364,7 +364,7 @@ function(_cheetah_add_fuzzer target_name src_rel)
     if(_cheetah_fuzz_is_libfuzzer_driver)
         set(_smoke_dir "${CMAKE_CURRENT_BINARY_DIR}/fuzz_smoke_artifacts/${target_name}")
         file(MAKE_DIRECTORY "${_smoke_dir}")
-        if(CHEETAH_BUILD_TESTS AND (NOT DEFINED BUILD_TESTING OR BUILD_TESTING))
+        if((CHEETAH_BUILD_TESTS OR CHEETAH_BUILD_FUZZERS) AND (NOT DEFINED BUILD_TESTING OR BUILD_TESTING))
             add_test(
                 NAME "${target_name}_smoke"
                 COMMAND $<TARGET_FILE:${target_name}>
@@ -380,8 +380,12 @@ function(_cheetah_add_fuzzer target_name src_rel)
 endfunction()
 
 # ----------------------------------------------------------------------------
-# Register All 3 Fuzz Targets
+# Register All 3 Fuzz Targets (enable_testing() at directory scope so CTest *_smoke
+# tests register even when -DCHEETAH_BUILD_TESTS=OFF, CH-P2-08)
 # ----------------------------------------------------------------------------
+if((CHEETAH_BUILD_TESTS OR CHEETAH_BUILD_FUZZERS) AND (NOT DEFINED BUILD_TESTING OR BUILD_TESTING))
+    enable_testing()
+endif()
 _cheetah_add_fuzzer(fuzz_cheetah_c_api fuzz/fuzz_cheetah_c_api.cpp)
 _cheetah_add_fuzzer(fuzz_cheetah_codec fuzz/fuzz_cheetah_codec.cpp)
 _cheetah_add_fuzzer(fuzz_shard_ec      fuzz/fuzz_shard_ec.cpp)

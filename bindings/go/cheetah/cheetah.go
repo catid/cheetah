@@ -23,9 +23,9 @@ import (
 )
 
 const (
-	// Alignment is the required byte alignment for all shard and workspace buffers.
+	// Alignment is the required byte alignment for AlignedBuf and caller workspaces (64 B).
 	Alignment = 64
-	// Granularity is the required byte-size multiple for all shard lengths.
+	// Granularity is the legacy v1.0 64 B constant; for per-plan 1/2/4 B shard quantum use Plan.Granularity().
 	Granularity = 64
 	// MaxShards is the maximum total shard count (K + R <= 16,777,216).
 	MaxShards = 16777216
@@ -500,6 +500,7 @@ func (a *AlignedBuf) CopyTo(dst []byte) int {
 
 // WithBytes invokes fn with a zero-copy slice view while holding a read lock that keeps the
 // underlying C allocation alive across fn's execution (passes nil when empty or closed).
+// NOTE: WithBytes is non-reentrant with Close() on the same goroutine (do not call a.Close() inside fn).
 func (a *AlignedBuf) WithBytes(fn func([]byte)) {
 	if fn == nil {
 		return
@@ -706,15 +707,33 @@ func checkDisjointSpans(spans []byteSpan) error {
 	return checkDisjointSpansEx(spans, false)
 }
 
-// Plan wraps an opaque C CheetahPlan handle. A Plan is safe for concurrent use
-// across goroutines when each caller supplies disjoint workspaces and outputs.
-type Plan struct {
-	_   noCopy
+type planState struct {
 	mu  sync.RWMutex
 	raw *C.CheetahPlan
 	k   uint32
 	r   uint32
 	g   int
+}
+
+func (s *planState) close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	runtime.SetFinalizer(s, nil)
+	if s.raw != nil {
+		C.cheetah_plan_destroy(s.raw)
+		s.raw = nil
+	}
+}
+
+// Plan wraps an opaque C CheetahPlan handle. A Plan is safe for concurrent use
+// across goroutines when each caller supplies disjoint workspaces and outputs.
+// Always release deterministic native resources with defer plan.Close().
+type Plan struct {
+	_     noCopy
+	state *planState
 }
 
 // NewPlan initializes Cheetah if needed and creates a reusable codec plan.
@@ -751,29 +770,30 @@ func NewPlan(originalCount, recoveryCount uint32, hintShardBytes int, opts *Opti
 	if gran < 1 {
 		gran = 1
 	}
-	p := &Plan{raw: raw, k: originalCount, r: recoveryCount, g: gran}
-	runtime.SetFinalizer(p, (*Plan).Close)
-	return p, nil
+	st := &planState{raw: raw, k: originalCount, r: recoveryCount, g: gran}
+	runtime.SetFinalizer(st, (*planState).close)
+	return &Plan{state: st}, nil
 }
 
 // Granularity returns the minimum shard byte-size quantum (1 for GF(2^8) or R==0,
 // 2 for GF(2^16), 4 for GF(2^32)). Returns 0 if the plan is nil or closed.
 func (p *Plan) Granularity() int {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return 0
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return 0
 	}
-	return p.g
+	return p.state.g
 }
 
 // validatePlanShardBytesLocked validates shardBytes while p.mu.RLock() is held.
 func (p *Plan) validatePlanShardBytesLocked(shardBytes int) error {
-	if shardBytes <= 0 || shardBytes > maxInt/4 || (p.g > 1 && shardBytes%p.g != 0) {
-		return fmt.Errorf("invalid shardBytes %d for granularity %d: %w", shardBytes, p.g, ErrInvalidSize)
+	if shardBytes <= 0 || shardBytes > maxInt/4 || (p.state.g > 1 && shardBytes%p.state.g != 0) {
+		return fmt.Errorf("invalid shardBytes %d for granularity %d: %w", shardBytes, p.state.g, ErrInvalidSize)
 	}
 	return nil
 }
@@ -782,131 +802,133 @@ func (p *Plan) validatePlanShardBytesLocked(shardBytes int) error {
 // numUpdates simultaneous incremental parity updates at shardBytes (guaranteed 0 whenever
 // recovery_count <= 64 && numUpdates <= 4 on valid inputs).
 func (p *Plan) UpdateWorkspaceBytes(shardBytes int, numUpdates uint32) (int, error) {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return 0, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return 0, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return 0, err
 	}
-	raw := C.cheetah_plan_update_workspace_bytes(p.raw, C.size_t(shardBytes), C.uint32_t(numUpdates))
+	raw := C.cheetah_plan_update_workspace_bytes(p.state.raw, C.size_t(shardBytes), C.uint32_t(numUpdates))
 	return sizeToInt(raw)
 }
 
 // Close destroys the underlying C plan. Safe to call multiple times or concurrently.
 func (p *Plan) Close() {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	runtime.SetFinalizer(p, nil)
-	if p.raw != nil {
-		C.cheetah_plan_destroy(p.raw)
-		p.raw = nil
-	}
+	p.state.close()
 }
 
 // OriginalCount returns the plan's original data shard count (K).
 func (p *Plan) OriginalCount() uint32 {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return 0
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return 0
 	}
-	return uint32(C.cheetah_plan_original_count(p.raw))
+	return uint32(C.cheetah_plan_original_count(p.state.raw))
 }
 
 // RecoveryCount returns the plan's recovery parity shard count (R).
 func (p *Plan) RecoveryCount() uint32 {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return 0
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return 0
 	}
-	return uint32(C.cheetah_plan_recovery_count(p.raw))
+	return uint32(C.cheetah_plan_recovery_count(p.state.raw))
 }
 
 // Engine returns the resolved Reed-Solomon engine.
 func (p *Plan) Engine() Engine {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return EngineAuto
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return EngineAuto
 	}
-	return Engine(C.cheetah_plan_engine(p.raw))
+	return Engine(C.cheetah_plan_engine(p.state.raw))
 }
 
 // ISA returns the resolved CPU ISA backend.
 func (p *Plan) ISA() CpuIsa {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return CpuIsaScalar
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return CpuIsaScalar
 	}
-	return CpuIsa(C.cheetah_plan_isa(p.raw))
+	return CpuIsa(C.cheetah_plan_isa(p.state.raw))
 }
 
 // EngineDetail returns the resolved engine/field description string.
 func (p *Plan) EngineDetail() string {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return ""
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return ""
 	}
-	return C.GoString(C.cheetah_plan_engine_detail(p.raw))
+	return C.GoString(C.cheetah_plan_engine_detail(p.state.raw))
 }
 
 // NumThreads returns the effective worker thread count on the plan.
 func (p *Plan) NumThreads() uint32 {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return 0
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return 0
 	}
-	return uint32(C.cheetah_plan_num_threads(p.raw))
+	return uint32(C.cheetah_plan_num_threads(p.state.raw))
 }
 
 // WorkspaceBytes returns the minimum workspace size in bytes for Encode/Decode/DecodeAll.
 func (p *Plan) WorkspaceBytes(shardBytes int) (int, error) {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return 0, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
 	if err := validatePositiveShardBytes(shardBytes); err != nil {
 		return 0, err
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return 0, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return 0, err
 	}
-	raw := C.cheetah_plan_workspace_bytes(p.raw, C.size_t(shardBytes))
-	if p.r > 0 && raw == 0 {
+	raw := C.cheetah_plan_workspace_bytes(p.state.raw, C.size_t(shardBytes))
+	if p.state.r > 0 && raw == 0 {
 		return 0, fmt.Errorf("workspace sizing failed or overflowed: %w", ErrInvalidSize)
 	}
 	return sizeToInt(raw)
@@ -914,46 +936,48 @@ func (p *Plan) WorkspaceBytes(shardBytes int) (int, error) {
 
 // VerifyWorkspaceBytes returns the minimum workspace size in bytes for Verify.
 func (p *Plan) VerifyWorkspaceBytes(shardBytes int) (int, error) {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return 0, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
 	if err := validatePositiveShardBytes(shardBytes); err != nil {
 		return 0, err
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return 0, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return 0, err
 	}
-	if p.r == 0 {
+	if p.state.r == 0 {
 		return 0, fmt.Errorf("verify requires recovery_count > 0: %w", ErrUnsupported)
 	}
-	return sizeToInt(C.cheetah_plan_verify_workspace_bytes(p.raw, C.size_t(shardBytes)))
+	return sizeToInt(C.cheetah_plan_verify_workspace_bytes(p.state.raw, C.size_t(shardBytes)))
 }
 
 // CorrectWorkspaceBytes returns the minimum workspace size in bytes for Locate and Correct.
 func (p *Plan) CorrectWorkspaceBytes(shardBytes int) (int, error) {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return 0, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
 	if err := validatePositiveShardBytes(shardBytes); err != nil {
 		return 0, err
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return 0, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return 0, err
 	}
-	if p.r == 0 {
+	if p.state.r == 0 {
 		return 0, fmt.Errorf("locate/correct requires recovery_count > 0: %w", ErrUnsupported)
 	}
-	raw := C.cheetah_plan_correct_workspace_bytes(p.raw, C.size_t(shardBytes))
+	raw := C.cheetah_plan_correct_workspace_bytes(p.state.raw, C.size_t(shardBytes))
 	if raw == 0 {
 		return 0, fmt.Errorf("correct workspace sizing failed or overflowed: %w", ErrInvalidSize)
 	}
@@ -962,22 +986,23 @@ func (p *Plan) CorrectWorkspaceBytes(shardBytes int) (int, error) {
 
 // Encode computes R recovery parity shards from K original data shards.
 func (p *Plan) Encode(shardBytes int, originals []*AlignedBuf, recovery []*AlignedBuf, workspace *AlignedBuf) error {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
 	if err := validatePositiveShardBytes(shardBytes); err != nil {
 		return err
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-	if len(originals) != int(p.k) || len(recovery) != int(p.r) {
-		return fmt.Errorf("shard slice counts (%d,%d) != (%d,%d): %w", len(originals), len(recovery), p.k, p.r, ErrInvalidCounts)
+	if len(originals) != int(p.state.k) || len(recovery) != int(p.state.r) {
+		return fmt.Errorf("shard slice counts (%d,%d) != (%d,%d): %w", len(originals), len(recovery), p.state.k, p.state.r, ErrInvalidCounts)
 	}
 	bufGuard := lockAlignedBufs(workspace, originals, recovery)
 	defer bufGuard.unlock()
@@ -1033,7 +1058,7 @@ func (p *Plan) Encode(shardBytes int, originals []*AlignedBuf, recovery []*Align
 	}
 
 	rc := C.cheetah_plan_encode(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),
@@ -1078,21 +1103,22 @@ func (p *Plan) decodeImpl(
 	flags DecodeFlags,
 	workspace *AlignedBuf,
 ) error {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
 	if err := validatePositiveShardBytes(shardBytes); err != nil {
 		return err
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-	if len(originals) != int(p.k) || len(recovery) != int(p.r) {
+	if len(originals) != int(p.state.k) || len(recovery) != int(p.state.r) {
 		return fmt.Errorf("shard slice count mismatch: %w", ErrInvalidCounts)
 	}
 	if (flags &^ DecodeAll) != 0 {
@@ -1110,11 +1136,11 @@ func (p *Plan) decodeImpl(
 			sCount++
 		}
 	}
-	tooManyErasures := sCount > int(p.r)
-	if !tooManyErasures && len(recoveredOriginal) != int(p.k) {
+	tooManyErasures := sCount > int(p.state.r)
+	if !tooManyErasures && len(recoveredOriginal) != int(p.state.k) {
 		return fmt.Errorf("shard slice count mismatch: %w", ErrInvalidCounts)
 	}
-	if !tooManyErasures && recoverParity && len(recoveredRecovery) != int(p.r) {
+	if !tooManyErasures && recoverParity && len(recoveredRecovery) != int(p.state.r) {
 		return fmt.Errorf("recoveredRecovery count mismatch: %w", ErrInvalidCounts)
 	}
 	bufGuard := lockAlignedBufs(workspace, originals, recovery, recoveredOriginal, recoveredRecovery)
@@ -1216,7 +1242,7 @@ func (p *Plan) decodeImpl(
 	}
 
 	rc := C.cheetah_plan_decode_ex(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),
@@ -1237,21 +1263,22 @@ func (p *Plan) decodeImpl(
 // Verify performs fast fused intact-stripe parity verification.
 // Returns ErrDataCorrupted (wrapped in *CheetahError) if any parity mismatch is detected.
 func (p *Plan) Verify(shardBytes int, originals []*AlignedBuf, recovery []*AlignedBuf, workspace *AlignedBuf) error {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
 	if err := validatePositiveShardBytes(shardBytes); err != nil {
 		return err
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-	if len(originals) != int(p.k) || len(recovery) != int(p.r) {
+	if len(originals) != int(p.state.k) || len(recovery) != int(p.state.r) {
 		return fmt.Errorf("shard slice count mismatch: %w", ErrInvalidCounts)
 	}
 	bufGuard := lockAlignedBufs(workspace, originals, recovery)
@@ -1308,7 +1335,7 @@ func (p *Plan) Verify(shardBytes int, originals []*AlignedBuf, recovery []*Align
 	}
 
 	rc := C.cheetah_plan_verify(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),
@@ -1358,21 +1385,22 @@ func (p *Plan) Locate(
 	maxLocations uint32,
 	workspace *AlignedBuf,
 ) (*ErrorReport, error) {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return nil, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
 	if err := validatePositiveShardBytes(shardBytes); err != nil {
 		return nil, err
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return nil, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return nil, err
 	}
-	if len(originals) != int(p.k) || len(recovery) != int(p.r) {
+	if len(originals) != int(p.state.k) || len(recovery) != int(p.state.r) {
 		return nil, fmt.Errorf("shard slice count mismatch: %w", ErrInvalidCounts)
 	}
 	bufGuard := lockAlignedBufs(workspace, originals, recovery)
@@ -1432,7 +1460,7 @@ func (p *Plan) Locate(
 		return nil, err
 	}
 
-	allocCap := clampMaxLocations(maxLocations, p.r)
+	allocCap := clampMaxLocations(maxLocations, p.state.r)
 	errIdx, errIdxRaw, err := checkedAllocUint32Array(allocCap)
 	if err != nil {
 		return nil, err
@@ -1447,7 +1475,7 @@ func (p *Plan) Locate(
 		error_indices: (*C.uint32_t)(errIdxRaw),
 	}
 	rc := C.cheetah_plan_locate(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),
@@ -1477,21 +1505,22 @@ func (p *Plan) Correct(
 	maxLocations uint32,
 	workspace *AlignedBuf,
 ) (*ErrorReport, error) {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return nil, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
 	if err := validatePositiveShardBytes(shardBytes); err != nil {
 		return nil, err
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return nil, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return nil, err
 	}
-	if len(originals) != int(p.k) || len(recovery) != int(p.r) {
+	if len(originals) != int(p.state.k) || len(recovery) != int(p.state.r) {
 		return nil, fmt.Errorf("shard slice count mismatch: %w", ErrInvalidCounts)
 	}
 	if (flags &^ (CorrectAll | CorrectLocateOnly)) != 0 {
@@ -1512,11 +1541,11 @@ func (p *Plan) Correct(
 		}
 	}
 	// Preserve include/cheetah.h:511-521 precedence: when s > R, destination slots are unread.
-	tooManyErasures := sCount > int(p.r)
-	if !locateOnly && !tooManyErasures && len(recoveredOriginal) != int(p.k) {
+	tooManyErasures := sCount > int(p.state.r)
+	if !locateOnly && !tooManyErasures && len(recoveredOriginal) != int(p.state.k) {
 		return nil, fmt.Errorf("recoveredOriginal count mismatch: %w", ErrInvalidCounts)
 	}
-	if correctAll && !tooManyErasures && len(recoveredRecovery) != int(p.r) {
+	if correctAll && !tooManyErasures && len(recoveredRecovery) != int(p.state.r) {
 		return nil, fmt.Errorf("recoveredRecovery count mismatch: %w", ErrInvalidCounts)
 	}
 	bufGuard := lockAlignedBufs(workspace, originals, recovery, recoveredOriginal, recoveredRecovery)
@@ -1623,7 +1652,7 @@ func (p *Plan) Correct(
 		return nil, err
 	}
 
-	allocCap := clampMaxLocations(maxLocations, p.r)
+	allocCap := clampMaxLocations(maxLocations, p.state.r)
 	errIdx, errIdxRaw, err := checkedAllocUint32Array(allocCap)
 	if err != nil {
 		return nil, err
@@ -1638,7 +1667,7 @@ func (p *Plan) Correct(
 		error_indices: (*C.uint32_t)(errIdxRaw),
 	}
 	rc := C.cheetah_plan_correct(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),

@@ -51,8 +51,27 @@ struct PoolDiagAtomics {
     std::atomic<bool> trace_enabled{false};
 };
 PoolDiagAtomics g_pool_diag{};
-std::mutex g_pool_trace_mu{};
+std::atomic<uint64_t> g_pool_trace_lock{0ull};
 PoolDispatchTrace g_pool_last_trace{};
+
+struct PoolTraceLockGuard {
+    PoolTraceLockGuard() noexcept {
+        const uint32_t pid = current_process_id();
+        const uint64_t claim = (static_cast<uint64_t>(pid) << 1u) | 1ull;
+        uint64_t expected = 0ull;
+        while (!g_pool_trace_lock.compare_exchange_strong(expected, claim,
+                                                          std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+            if ((expected & 1ull) != 0ull && static_cast<uint32_t>(expected >> 1u) != pid) {
+                continue;  // Fork-recoverable takeover if vanished parent thread held trace lock
+            }
+            expected = 0ull;
+        }
+    }
+    ~PoolTraceLockGuard() noexcept {
+        g_pool_trace_lock.store(0ull, std::memory_order_release);
+    }
+};
 #endif
 
 #if defined(__linux__)
@@ -530,29 +549,40 @@ inline uint64_t waiter_spin_window_ns() noexcept {
 }
 
 // Constant-initialized .bss fork-epoch & atfork registry (ZERO .init_array constructors).
-std::atomic<uint64_t> g_fork_epoch{1ull};
-std::atomic<uint64_t> g_atfork_state{0ull};
-std::atomic<void (*)() noexcept> g_oneshot_prepare_cb{nullptr};
-std::atomic<void (*)() noexcept> g_oneshot_parent_cb{nullptr};
-std::atomic<void (*)() noexcept> g_oneshot_child_cb{nullptr};
+constexpr uint64_t kAtforkRegistered = 2ull;
+constinit std::atomic<uint64_t> g_fork_epoch{1ull};
+constinit std::atomic<uint64_t> g_atfork_state{0ull};
+constinit std::atomic<const AtforkCallbacks*> g_oneshot_cbs{nullptr};
+// Latched inside cheetah_atfork_prepare on the forking thread so parent/child always pair 1:1
+// with the exact callback bundle (or nullptr) observed during prepare (CH-P1-01).
+constinit const AtforkCallbacks* g_active_fork_cbs = nullptr;
 
 #if !defined(_WIN32)
 void cheetah_atfork_prepare() noexcept {
-    if (auto fn = g_oneshot_prepare_cb.load(std::memory_order_acquire)) {
-        fn();
+    const AtforkCallbacks* cbs = g_oneshot_cbs.load(std::memory_order_acquire);
+    g_active_fork_cbs = cbs;
+    if (cbs && cbs->prepare) {
+        cbs->prepare();
     }
 }
 
 void cheetah_atfork_parent() noexcept {
-    if (auto fn = g_oneshot_parent_cb.load(std::memory_order_acquire)) {
-        fn();
+    const AtforkCallbacks* cbs = g_active_fork_cbs;
+    g_active_fork_cbs = nullptr;
+    if (cbs && cbs->parent) {
+        cbs->parent();
     }
 }
 
 void cheetah_atfork_child() noexcept {
     g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
-    if (auto fn = g_oneshot_child_cb.load(std::memory_order_acquire)) {
-        fn();
+    // Invocation of cheetah_atfork_child proves pthread_atfork already succeeded in the parent,
+    // even if fork() raced before the registering parent thread stored kAtforkRegistered (CH-P1-02).
+    g_atfork_state.store(kAtforkRegistered, std::memory_order_release);
+    const AtforkCallbacks* cbs = g_active_fork_cbs;
+    g_active_fork_cbs = nullptr;
+    if (cbs && cbs->child) {
+        cbs->child();
     }
 }
 #endif
@@ -571,23 +601,27 @@ uint64_t current_fork_epoch() noexcept {
     return g_fork_epoch.load(std::memory_order_acquire);
 }
 
-void ensure_fork_tracking_registered() noexcept {
-#if !defined(_WIN32)
-    constexpr uint64_t kRegistered = 2ull;
-    if (g_atfork_state.load(std::memory_order_acquire) == kRegistered) {
-        return;
+bool ensure_fork_tracking_registered() noexcept {
+#if defined(_WIN32)
+    return true;
+#else
+    if (g_atfork_state.load(std::memory_order_acquire) == kAtforkRegistered) {
+        return true;
     }
     const uint32_t cur_pid = current_process_id();
     const uint64_t my_claim = (static_cast<uint64_t>(cur_pid) << 2u) | 1ull;
     uint64_t expected = 0ull;
-    while (!g_atfork_state.compare_exchange_weak(expected, my_claim,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_acquire)) {
-        if (expected == kRegistered) {
-            return;
+    while (!g_atfork_state.compare_exchange_strong(expected, my_claim,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+        if (expected == kAtforkRegistered) {
+            return true;
         }
-        // Fork-recoverable: if a forked child inherited an in-progress state from the parent PID,
-        // take over registration instead of spinning forever on a vanished parent thread.
+        if (expected == 0ull) {
+            continue;
+        }
+        // Fork-recoverable: if a forked child inherited an in-progress claim from a parent thread
+        // whose pthread_atfork() had NOT completed prior to fork(), take over registration once.
         if ((expected & 3ull) == 1ull && static_cast<uint32_t>(expected >> 2u) != cur_pid) {
             continue;
         }
@@ -597,20 +631,22 @@ void ensure_fork_tracking_registered() noexcept {
     if (::pthread_atfork(&cheetah_atfork_prepare,
                          &cheetah_atfork_parent,
                          &cheetah_atfork_child) == 0) {
-        g_atfork_state.store(kRegistered, std::memory_order_release);
-    } else {
-        g_atfork_state.store(0ull, std::memory_order_release);
+        g_atfork_state.store(kAtforkRegistered, std::memory_order_release);
+        return true;
     }
+    g_atfork_state.store(0ull, std::memory_order_release);
+    return false;
 #endif
 }
 
-void register_oneshot_cache_atfork(void (*prepare)() noexcept,
-                                   void (*parent)() noexcept,
-                                   void (*child)() noexcept) noexcept {
-    g_oneshot_prepare_cb.store(prepare, std::memory_order_release);
-    g_oneshot_parent_cb.store(parent, std::memory_order_release);
-    g_oneshot_child_cb.store(child, std::memory_order_release);
-    ensure_fork_tracking_registered();
+bool register_oneshot_cache_atfork(const AtforkCallbacks* cbs) noexcept {
+    if (cbs != nullptr) {
+        const AtforkCallbacks* expected = nullptr;
+        (void)g_oneshot_cbs.compare_exchange_strong(expected, cbs,
+                                                    std::memory_order_release,
+                                                    std::memory_order_relaxed);
+    }
+    return ensure_fork_tracking_registered();
 }
 
 std::vector<int> parse_cpu_list(const char* text) {
@@ -851,7 +887,7 @@ void set_pool_trace_enabled(bool enabled) noexcept {
 }
 
 PoolDispatchTrace get_last_pool_dispatch_trace() {
-    std::lock_guard<std::mutex> lock(g_pool_trace_mu);
+    PoolTraceLockGuard lock;
     return g_pool_last_trace;
 }
 #endif
@@ -1667,7 +1703,7 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         ++scan_ccd_idx;
     }
 
-    ensure_fork_tracking_registered();
+    (void)ensure_fork_tracking_registered();
     owner_pid_ = current_process_id();
     owner_fork_epoch_ = current_fork_epoch();
 
@@ -2304,7 +2340,7 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     if (diag_trace) {
         local_trace.join_complete_ns = read_spin_clock_ns();
-        std::lock_guard<std::mutex> lock(g_pool_trace_mu);
+        PoolTraceLockGuard lock;
         g_pool_last_trace = std::move(local_trace);
     }
 #endif

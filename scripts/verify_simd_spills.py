@@ -147,7 +147,7 @@ def _extract_x86_zmm_stack_access(
         if X86_ATT_SLOT_RE.search(parts[-1]):
             if low_mnem.startswith((
                 "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
-                "vextracti", "vextractf", "vpcompress",
+                "vextracti", "vextractf", "vpcompress", "vcompress",
             )):
                 return ("W", slot)
             return None
@@ -166,7 +166,7 @@ def _extract_x86_zmm_stack_access(
         if X86_INTEL_SLOT_RE.search(parts[0]):
             if low_mnem.startswith((
                 "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
-                "vextracti", "vextractf", "vpcompress",
+                "vextracti", "vextractf", "vpcompress", "vcompress",
             )):
                 return ("W", slot)
             return None
@@ -488,7 +488,8 @@ def audit_targets(
         cmd = [objdump_bin, "-d", "-C", str(obj)]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
-            errors.append(f"`{" ".join(cmd)}` failed (rc={proc.returncode}): {proc.stderr.strip()}")
+            cmd_str = " ".join(cmd)
+            errors.append(f"`{cmd_str}` failed (rc={proc.returncode}): {proc.stderr.strip()}")
             continue
         all_spills.extend(analyze_disassembly_text(proc.stdout, obj.name))
 

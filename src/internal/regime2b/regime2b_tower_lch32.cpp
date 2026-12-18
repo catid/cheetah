@@ -124,16 +124,20 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
     const uint32_t cur_pid = current_process_id();
     const uint64_t my_claim = (static_cast<uint64_t>(cur_pid) << 2u) | 1ull;
     uint64_t expected = 0ull;
-    while (!s_state.compare_exchange_weak(expected, my_claim,
-                                          std::memory_order_acq_rel,
-                                          std::memory_order_acquire)) {
+    while (!s_state.compare_exchange_strong(expected, my_claim,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
         if (expected == kPublished) {
             return OnlineHwInfoR2b32{s_cached_ccds, s_cached_l3};
+        }
+        if (expected == 0ull) {
+            continue;
         }
         if ((expected & 3ull) == 1ull && static_cast<uint32_t>(expected >> 2u) != cur_pid) {
             // Inherited in-progress state from vanished parent thread across fork(): take over.
             continue;
         }
+        // Same-PID sibling thread is actively probing: sleep until s_state changes from `expected`.
         s_state.wait(expected, std::memory_order_acquire);
         expected = 0ull;
     }

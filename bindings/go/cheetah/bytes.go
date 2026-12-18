@@ -78,16 +78,17 @@ func checkedAllocUpdateArray(n int) ([]C.CheetahParityUpdate, unsafe.Pointer, er
 // EncodeBytes performs zero-copy systematic encoding over standard Go [][]byte slices
 // (arbitrary 1-byte alignment, uniform shard length S divisible by p.Granularity()).
 func (p *Plan) EncodeBytes(data [][]byte, parity [][]byte, ws *AlignedBuf) error {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
-	if len(data) != int(p.k) || len(parity) != int(p.r) {
-		return fmt.Errorf("shard slice counts (%d,%d) != (%d,%d): %w", len(data), len(parity), p.k, p.r, ErrInvalidCounts)
+	if len(data) != int(p.state.k) || len(parity) != int(p.state.r) {
+		return fmt.Errorf("shard slice counts (%d,%d) != (%d,%d): %w", len(data), len(parity), p.state.k, p.state.r, ErrInvalidCounts)
 	}
 	shardBytes := len(data[0])
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
@@ -157,7 +158,7 @@ func (p *Plan) EncodeBytes(data [][]byte, parity [][]byte, ws *AlignedBuf) error
 	}
 
 	rc := C.cheetah_plan_encode(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),
@@ -187,16 +188,17 @@ func (p *Plan) DecodeBytes(
 	out [][]byte,
 	ws *AlignedBuf,
 ) error {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
-	k := int(p.k)
-	r := int(p.r)
+	k := int(p.state.k)
+	r := int(p.state.r)
 	if len(availData) != k || len(availParity) != r {
 		return fmt.Errorf("shard slice counts (%d,%d) != (%d,%d): %w", len(availData), len(availParity), k, r, ErrInvalidCounts)
 	}
@@ -239,6 +241,9 @@ func (p *Plan) DecodeBytes(
 				}
 			}
 		} else {
+			if len(availData[i]) == 0 {
+				return fmt.Errorf("availData[%d] is empty (0 bytes): %w", i, ErrInvalidSize)
+			}
 			if shardBytes == 0 {
 				shardBytes = len(availData[i])
 			} else if len(availData[i]) != shardBytes {
@@ -257,6 +262,9 @@ func (p *Plan) DecodeBytes(
 				}
 			}
 		} else {
+			if len(availParity[j]) == 0 {
+				return fmt.Errorf("availParity[%d] is empty (0 bytes): %w", j, ErrInvalidSize)
+			}
 			if shardBytes == 0 {
 				shardBytes = len(availParity[j])
 			} else if len(availParity[j]) != shardBytes {
@@ -386,7 +394,7 @@ func (p *Plan) DecodeBytes(
 		flags = DecodeAll
 	}
 	rc := C.cheetah_plan_decode_ex(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),
@@ -406,18 +414,19 @@ func (p *Plan) DecodeBytes(
 // VerifyBytes performs zero-copy intact-stripe parity verification over Go [][]byte slices.
 // Returns nil if parity matches or an error matching ErrDataCorrupted on mismatch.
 func (p *Plan) VerifyBytes(data [][]byte, parity [][]byte, ws *AlignedBuf) error {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
-	if len(data) != int(p.k) || len(parity) != int(p.r) {
-		return fmt.Errorf("shard slice counts (%d,%d) != (%d,%d): %w", len(data), len(parity), p.k, p.r, ErrInvalidCounts)
+	if len(data) != int(p.state.k) || len(parity) != int(p.state.r) {
+		return fmt.Errorf("shard slice counts (%d,%d) != (%d,%d): %w", len(data), len(parity), p.state.k, p.state.r, ErrInvalidCounts)
 	}
-	if p.r == 0 {
+	if p.state.r == 0 {
 		return fmt.Errorf("verify requires recovery_count > 0: %w", ErrUnsupported)
 	}
 	shardBytes := len(data[0])
@@ -486,7 +495,7 @@ func (p *Plan) VerifyBytes(data [][]byte, parity [][]byte, ws *AlignedBuf) error
 	}
 
 	rc := C.cheetah_plan_verify(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),
@@ -507,16 +516,17 @@ func (p *Plan) LocateErrorsBytes(
 	maxLocations uint32,
 	ws *AlignedBuf,
 ) (*ErrorReport, error) {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return nil, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return nil, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
-	k := int(p.k)
-	r := int(p.r)
+	k := int(p.state.k)
+	r := int(p.state.r)
 	if len(data) != k || len(parity) != r {
 		return nil, fmt.Errorf("shard slice counts (%d,%d) != (%d,%d): %w", len(data), len(parity), k, r, ErrInvalidCounts)
 	}
@@ -527,6 +537,9 @@ func (p *Plan) LocateErrorsBytes(
 	shardBytes := 0
 	for i, s := range data {
 		if s != nil {
+			if len(s) == 0 {
+				return nil, fmt.Errorf("data[%d] is empty (0 bytes): %w", i, ErrInvalidSize)
+			}
 			if shardBytes == 0 {
 				shardBytes = len(s)
 			} else if len(s) != shardBytes {
@@ -536,6 +549,9 @@ func (p *Plan) LocateErrorsBytes(
 	}
 	for j, s := range parity {
 		if s != nil {
+			if len(s) == 0 {
+				return nil, fmt.Errorf("parity[%d] is empty (0 bytes): %w", j, ErrInvalidSize)
+			}
 			if shardBytes == 0 {
 				shardBytes = len(s)
 			} else if len(s) != shardBytes {
@@ -605,7 +621,7 @@ func (p *Plan) LocateErrorsBytes(
 		return nil, err
 	}
 
-	allocCap := clampMaxLocations(maxLocations, p.r)
+	allocCap := clampMaxLocations(maxLocations, p.state.r)
 	idxSlice, idxRaw, err := checkedAllocUint32Array(allocCap)
 	if err != nil {
 		return nil, err
@@ -620,7 +636,7 @@ func (p *Plan) LocateErrorsBytes(
 	rawRep.error_indices = (*C.uint32_t)(idxRaw)
 
 	rc := C.cheetah_plan_locate(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),
@@ -665,16 +681,17 @@ func (p *Plan) CorrectInPlaceBytes(
 	maxLocations uint32,
 	ws *AlignedBuf,
 ) (*ErrorReport, error) {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return nil, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return nil, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
-	k := int(p.k)
-	r := int(p.r)
+	k := int(p.state.k)
+	r := int(p.state.r)
 	if len(shards) != k+r {
 		return nil, fmt.Errorf("shards length %d != %d: %w", len(shards), k+r, ErrInvalidCounts)
 	}
@@ -793,7 +810,7 @@ func (p *Plan) CorrectInPlaceBytes(
 		return nil, err
 	}
 
-	allocCap := clampMaxLocations(maxLocations, p.r)
+	allocCap := clampMaxLocations(maxLocations, p.state.r)
 	idxSlice, idxRaw, err := checkedAllocUint32Array(allocCap)
 	if err != nil {
 		return nil, err
@@ -808,7 +825,7 @@ func (p *Plan) CorrectInPlaceBytes(
 	rawRep.error_indices = (*C.uint32_t)(idxRaw)
 
 	rc := C.cheetah_plan_correct(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(origRaw),
 		(*unsafe.Pointer)(parRaw),
@@ -852,16 +869,17 @@ func (p *Plan) UpdateParityBytes(
 	parity [][]byte,
 	ws *AlignedBuf,
 ) error {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
-	if len(parity) != int(p.r) {
-		return fmt.Errorf("parity count %d != %d: %w", len(parity), p.r, ErrInvalidCounts)
+	if len(parity) != int(p.state.r) {
+		return fmt.Errorf("parity count %d != %d: %w", len(parity), p.state.r, ErrInvalidCounts)
 	}
 	shardBytes := len(oldShard)
 	if len(newShard) != shardBytes {
@@ -925,7 +943,7 @@ func (p *Plan) UpdateParityBytes(
 	}
 
 	rc := C.cheetah_plan_update_parity(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		C.uint32_t(originalIndex),
 		oldPtr,
@@ -949,16 +967,17 @@ func (p *Plan) UpdateParityDeltaBytes(
 	parity [][]byte,
 	ws *AlignedBuf,
 ) error {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
-	if len(parity) != int(p.r) {
-		return fmt.Errorf("parity count %d != %d: %w", len(parity), p.r, ErrInvalidCounts)
+	if len(parity) != int(p.state.r) {
+		return fmt.Errorf("parity count %d != %d: %w", len(parity), p.state.r, ErrInvalidCounts)
 	}
 	shardBytes := len(delta)
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
@@ -1014,7 +1033,7 @@ func (p *Plan) UpdateParityDeltaBytes(
 	}
 
 	rc := C.cheetah_plan_update_parity_delta(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		C.uint32_t(originalIndex),
 		deltaPtr,
@@ -1035,16 +1054,17 @@ func (p *Plan) UpdateParityBatchBytes(
 	parity [][]byte,
 	ws *AlignedBuf,
 ) error {
-	if p == nil {
+	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.raw == nil {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
-	if len(parity) != int(p.r) {
-		return fmt.Errorf("parity count %d != %d: %w", len(parity), p.r, ErrInvalidCounts)
+	if len(parity) != int(p.state.r) {
+		return fmt.Errorf("parity count %d != %d: %w", len(parity), p.state.r, ErrInvalidCounts)
 	}
 	bufGuard := lockAlignedBufs(ws)
 	defer bufGuard.unlock()
@@ -1178,7 +1198,7 @@ func (p *Plan) UpdateParityBatchBytes(
 	}
 
 	rc := C.cheetah_plan_update_parity_batch(
-		p.raw,
+		p.state.raw,
 		C.size_t(shardBytes),
 		C.uint32_t(len(updates)),
 		(*C.CheetahParityUpdate)(updRaw),

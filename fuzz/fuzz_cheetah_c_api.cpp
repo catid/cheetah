@@ -1491,13 +1491,48 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
                                            out0.data(), tws.ptr, enc_ws_sz) == CHEETAH_SUCCESS);
             FUZZ_CHECK(std::memcmp(rec0.ptr, to[0].ptr, S) == 0);
         };
+        struct ThreadJoinGuard {
+            std::thread t;
+            ~ThreadJoinGuard() noexcept {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        };
         try {
-            std::thread t1(worker, seed ^ 0x1111ULL);
-            std::thread t2(worker, seed ^ 0x2222ULL);
-            t1.join();
-            t2.join();
+            ThreadJoinGuard g1{std::thread(worker, seed ^ 0x1111ULL)};
+            ThreadJoinGuard g2{std::thread(worker, seed ^ 0x2222ULL)};
         } catch (const std::system_error&) {
             // Transient OS thread-limit refusal is non-fatal in fuzzing environments.
+        }
+    }
+
+    // CH-P2-10: Exercise nonzero update_workspace_bytes (R > 64 or U > 4) and GF32 (gran == 4) parity updates.
+    if (fdp.ConsumeIntegralInRange<uint8_t>(0u, 7u) == 0u) {
+        const bool test_gf32 = fdp.ConsumeBool();
+        const uint32_t wK = test_gf32 ? 65537u : 12u;
+        const uint32_t wR = test_gf32 ? 2u : 66u;
+        const size_t wS = test_gf32 ? (size_t{4u} * fdp.ConsumeIntegralInRange<size_t>(1u, 4u))
+                                    : fdp.ConsumeIntegralInRange<size_t>(1u, 65u);
+        PlanGuard wpg;
+        if (cheetah_plan_create(wK, wR, 64u, nullptr, &wpg.ptr) == CHEETAH_SUCCESS) {
+            const uint32_t u_cnt = test_gf32 ? 1u : 5u;
+            const size_t uws = cheetah_plan_update_workspace_bytes(wpg.ptr, wS, u_cnt);
+            AlignedBuf uws_buf(std::max<size_t>(uws, 64u));
+            std::vector<uint8_t> par_slab(static_cast<size_t>(wR) * wS, 0u);
+            std::vector<void*> par_m(wR);
+            for (uint32_t r = 0u; r < wR; ++r) par_m[r] = par_slab.data() + static_cast<size_t>(r) * wS;
+            std::vector<uint8_t> d_buf(static_cast<size_t>(u_cnt) * wS, 0x5Au);
+            std::vector<CheetahParityUpdate> upds(u_cnt);
+            for (uint32_t u = 0u; u < u_cnt; ++u) {
+                upds[u].struct_size = sizeof(CheetahParityUpdate);
+                upds[u].original_index = test_gf32 ? (wK - 1u) : (u * 2u);
+                upds[u].kind = CHEETAH_UPDATE_DELTA;
+                upds[u].delta = d_buf.data() + static_cast<size_t>(u) * wS;
+            }
+            FUZZ_CHECK(cheetah_plan_update_parity_batch(wpg.ptr, wS, u_cnt, upds.data(), par_m.data(),
+                                                        uws > 0u ? uws_buf.ptr : nullptr, uws) ==
+                       CHEETAH_SUCCESS);
         }
     }
 }

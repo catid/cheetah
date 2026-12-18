@@ -199,13 +199,24 @@ inline uint32_t next_pow2_u32(uint32_t v) noexcept {
     return p;
 }
 
+constinit std::atomic<const HardwareTopology*> g_cached_online_topo{nullptr};
+
 const HardwareTopology& cached_online_topology() {
-    // Immortal singleton of UNFILTERED online hardware topology (BUG-04):
-    // avoids static-teardown UAF AND ensures an initially affinity-restricted caller
-    // never permanently locks later wider-affinity callers to fewer threads.
-    static const HardwareTopology* const topo =
-        new HardwareTopology(discover_online_topology());
-    return *topo;
+    // Lock-free .bss singleton of UNFILTERED online hardware topology (BUG-04 + CH-P1-03):
+    // ZERO .init_array, ZERO __cxa_guard_acquire (fork-safe if a sibling thread is mid-discovery),
+    // avoids static-teardown UAF, and keeps cached topology independent of initial caller affinity.
+    if (const auto* existing = g_cached_online_topo.load(std::memory_order_acquire)) {
+        return *existing;
+    }
+    auto* fresh = new HardwareTopology(discover_online_topology());
+    const HardwareTopology* expected = nullptr;
+    if (g_cached_online_topo.compare_exchange_strong(expected, fresh,
+                                                     std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {
+        return *fresh;
+    }
+    delete fresh;
+    return *expected;
 }
 
 // Non-owning RAII view over caller-supplied workspace bytes.
@@ -1144,12 +1155,19 @@ public:
                 bytes += kMaxTotalBytes;
             }
         } else {
+            // Conservative retained-memory upper bounds including fixed codec/twiddle/basis tables
+            // (CH-P2-01: Tower16 retains >= 1,180 KiB per plan even at small N).
             const size_t n_pow2 = static_cast<size_t>(next_pow2_u32(p.total_count));
-            const size_t per_slot = (n <= 256u) ? size_t{4u} : ((n <= 65536u) ? size_t{8u} : size_t{16u});
-            if (n_pow2 <= kMaxTotalBytes / per_slot) {
+            const size_t base_overhead =
+                (n <= 256u) ? (size_t{64u} * 1024u)
+                            : ((n <= 65536u) ? (size_t{1280u} * 1024u) : (size_t{2048u} * 1024u));
+            const size_t per_slot =
+                (n <= 256u) ? size_t{16u} : ((n <= 65536u) ? size_t{32u} : size_t{64u});
+            bytes += base_overhead;
+            if (n_pow2 <= (kMaxTotalBytes - std::min(bytes, kMaxTotalBytes)) / per_slot) {
                 bytes += n_pow2 * per_slot;
             } else {
-                bytes += kMaxTotalBytes;
+                bytes = kMaxTotalBytes + 1u;
             }
         }
         return bytes;
@@ -1220,7 +1238,6 @@ public:
 
     void atfork_prepare() noexcept { mu_.lock(); }
     void atfork_parent() noexcept { mu_.unlock(); }
-    void atfork_child() noexcept { mu_.unlock(); }
 
 private:
     struct CacheNode {
@@ -1235,30 +1252,66 @@ private:
     size_t total_bytes_ = 0u;
 };
 
-std::atomic<OneShotPlanCache*> g_oneshot_singleton{nullptr};
+constinit std::atomic<OneShotPlanCache*> g_oneshot_singleton{nullptr};
+constinit OneShotPlanCache* g_oneshot_locked_for_fork = nullptr;
 
 void oneshot_atfork_prepare() noexcept {
-    if (auto* c = g_oneshot_singleton.load(std::memory_order_acquire)) c->atfork_prepare();
+    OneShotPlanCache* c = g_oneshot_singleton.load(std::memory_order_acquire);
+    g_oneshot_locked_for_fork = c;
+    if (c != nullptr) {
+        c->atfork_prepare();
+    }
 }
 void oneshot_atfork_parent() noexcept {
-    if (auto* c = g_oneshot_singleton.load(std::memory_order_acquire)) c->atfork_parent();
+    OneShotPlanCache* c = g_oneshot_locked_for_fork;
+    g_oneshot_locked_for_fork = nullptr;
+    if (c != nullptr) {
+        c->atfork_parent();
+    }
 }
 void oneshot_atfork_child() noexcept {
-    if (auto* c = g_oneshot_singleton.load(std::memory_order_acquire)) c->atfork_child();
+    // Process-local replacement in child: drop the inherited locked cache pointer rather than
+    // unlocking a std::mutex acquired in the parent process, so the child lazily allocates a
+    // fresh unlocked OneShotPlanCache on first use (CH-P1-01, CH-P1-03).
+    g_oneshot_locked_for_fork = nullptr;
+    g_oneshot_singleton.store(nullptr, std::memory_order_release);
 }
 
-OneShotPlanCache& oneshot_cache() {
-    // Immortal singleton (stores only num_threads == 1 plans, zero live worker threads):
-    // avoids static-teardown UAF and quiesces mu_ across POSIX fork() via pthread_atfork.
-    static OneShotPlanCache* const cache = []() {
-        auto* c = new OneShotPlanCache();
-        g_oneshot_singleton.store(c, std::memory_order_release);
-        register_oneshot_cache_atfork(&oneshot_atfork_prepare,
-                                      &oneshot_atfork_parent,
-                                      &oneshot_atfork_child);
-        return c;
-    }();
-    return *cache;
+constexpr AtforkCallbacks kOneshotAtforkHooks{
+    &oneshot_atfork_prepare,
+    &oneshot_atfork_parent,
+    &oneshot_atfork_child,
+};
+
+CheetahResult get_or_create_oneshot_plan(uint32_t K,
+                                         uint32_t R,
+                                         size_t buffer_bytes,
+                                         const CheetahOptions& opts,
+                                         std::shared_ptr<const CheetahPlan>& out) {
+    // Zero-__cxa_guard_acquire, zero-.init_array cache lookup (CH-P1-02, CH-P1-03):
+    // If pthread_atfork registration fails (e.g. ENOMEM), bypass caching so mu_ is never used unprotected.
+    if (!register_oneshot_cache_atfork(&kOneshotAtforkHooks)) {
+        std::unique_ptr<CheetahPlan> uncached;
+        const CheetahResult rc = build_plan_internal(K, R, buffer_bytes, opts, uncached);
+        if (rc == CHEETAH_SUCCESS) {
+            out = std::shared_ptr<const CheetahPlan>(std::move(uncached));
+        }
+        return rc;
+    }
+    OneShotPlanCache* cache = g_oneshot_singleton.load(std::memory_order_acquire);
+    if (cache == nullptr) {
+        auto* fresh = new OneShotPlanCache();
+        OneShotPlanCache* expected = nullptr;
+        if (g_oneshot_singleton.compare_exchange_strong(expected, fresh,
+                                                        std::memory_order_acq_rel,
+                                                        std::memory_order_acquire)) {
+            cache = fresh;
+        } else {
+            delete fresh;
+            cache = expected;
+        }
+    }
+    return cache->get_or_create(K, R, buffer_bytes, opts, out);
 }
 
 // Keep hot-path validation/staging scalar so GCC never emits auto-vectorized YMM spills.
@@ -2199,7 +2252,7 @@ CheetahResult validate_decode_unsorted_writable_leaf(uint32_t K,
 }
 
 // Cold helper: check a sorted writable run (ascending via `w_cur`) against an unsorted
-// readable run `r_arr[0..r_len)` (non-null entries) using 4 KiB stack chunks + bbox pruning.
+// readable run `r_arr[0..r_len)` (non-null entries) using 1,024-entry (8 KiB) stack chunks + bbox pruning.
 CHEETAH_NOINLINE_NOVEC
 bool sorted_writable_vs_unsorted_readable_disjoint(MaskedRunCursor w_cur,
                                                    const void* const* r_arr,
@@ -2237,7 +2290,8 @@ bool sorted_writable_vs_unsorted_readable_disjoint(MaskedRunCursor w_cur,
 // Large-W runtime overlap check (W > 64): 0 heap allocations, 0 workspace writes on error or success!
 //  - Fast-path A (O(K+R)): monotonic writable runs with disjoint bounding box vs surviving inputs.
 //  - Fast-path B (O(K+R)): linear two-pointer merges across up to 2 sorted writable x 2 sorted readable runs.
-//  - Cold fallback: bounding-box-pruned 512-entry (4 KiB) stack-chunked check for genuinely unsorted inputs.
+//  - Cold fallback: bounding-box-pruned 1,024-entry (8 KiB) stack-chunked check for genuinely unsorted inputs
+//    (exact O((W+K+R) log W) single-pass for W <= 1,024; chunked O(W(W+K+R)/1024) above 1,024 with 0 workspace writes).
 CHEETAH_NOINLINE_NOVEC
 CheetahResult validate_decode_disjoint_large(uint32_t K,
                                              uint32_t R,
@@ -2823,8 +2877,8 @@ CHEETAH_EXPORT size_t cheetah_workspace_bytes(uint32_t original_count,
             clean_opts.num_threads == def.num_threads &&
             clean_opts.flags == def.flags) {
             std::shared_ptr<const CheetahPlan> plan;
-            if (oneshot_cache().get_or_create(original_count, recovery_count, cache_hint,
-                                              clean_opts, plan) != CHEETAH_SUCCESS) {
+            if (get_or_create_oneshot_plan(original_count, recovery_count, cache_hint,
+                                           clean_opts, plan) != CHEETAH_SUCCESS) {
                 return 0u;
             }
             return cheetah_plan_workspace_bytes(plan.get(), buffer_bytes);
@@ -3482,7 +3536,7 @@ CHEETAH_EXPORT CheetahResult cheetah_encode(size_t buffer_bytes,
         const size_t cache_hint =
             std::max<size_t>(size_t{64u}, (buffer_bytes + size_t{63u}) & ~size_t{63u});
         std::shared_ptr<const CheetahPlan> plan;
-        rc = oneshot_cache().get_or_create(original_count, recovery_count, cache_hint, opts, plan);
+        rc = get_or_create_oneshot_plan(original_count, recovery_count, cache_hint, opts, plan);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         return cheetah_plan_encode(plan.get(), buffer_bytes, original_data, recovery_data,
@@ -3525,7 +3579,7 @@ CHEETAH_EXPORT CheetahResult cheetah_decode(size_t buffer_bytes,
         const size_t cache_hint =
             std::max<size_t>(size_t{64u}, (buffer_bytes + size_t{63u}) & ~size_t{63u});
         std::shared_ptr<const CheetahPlan> plan;
-        rc = oneshot_cache().get_or_create(original_count, recovery_count, cache_hint, opts, plan);
+        rc = get_or_create_oneshot_plan(original_count, recovery_count, cache_hint, opts, plan);
         if (rc != CHEETAH_SUCCESS) return rc;
 
         return cheetah_plan_decode(plan.get(), buffer_bytes, original_data, recovery_data,

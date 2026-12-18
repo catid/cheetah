@@ -195,14 +195,26 @@ ARM64_INSN_BYTES_RE = re.compile(
 )
 
 # Strictly forbidden extensions in ARMv8.0-A (+simd+nosve+nocrypto+nosha3) baseline & NEON TUs:
+# Reject both suffixed (z0.b, p0/z, p0.b) and bare (ldr z0, [x0]; ldr p0, [x0]) SVE/SME registers!
 ARM64_SVE_REG_RE = re.compile(
-    r"\bz(?:[0-9]|[12][0-9]|3[01])\.[bhsdq]\b|\bp(?:[0-9]|1[0-5])(?:/[zm]|\.[bhsdq])\b|\b(?:za|zt0)\b",
+    r"\bz(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?\b|\bp(?:[0-9]|1[0-5])(?:/[zm]|\.[bhsdq])?\b|\b(?:za|zt0|ffr)\b",
     re.IGNORECASE,
 )
 ARM64_SVE_MNEM_RE = re.compile(
     r"^(?:cnt[bhwd]|inc[bhwdp]|dec[bhwdp]|rdvl|addvl|addpl|ptrue|ptrues|pfalse|pfirst|pnext|ptest|"
     r"while(?:lt|le|lo|ls|gt|ge|hi|hs)|smstart|smstop|ld[1-4][bhwd]|st[1-4][bhwd]|ldff1[bhwd]|ldnf1[bhwd])$"
 )
+# Optional ARMv8.2-A FEAT_FP16 scalar (h0..h31) and vector (.4h/.8h/.h[lane]) half-precision FP arithmetic
+# (note: ARMv8.0-A permits only FP16<->FP32/FP64 conversions fcvt/fcvtn/fcvtn2/fcvtl/fcvtl2 and scalar h-reg loads/stores).
+ARM64_FP_ARITH_MNEM_RE = re.compile(
+    r"^(?:f(?:add|addp|sub|mul|mulx|mla|mls|nmla|nmls|nmul|div|abs|neg|sqrt|"
+    r"max|min|maxnm|minnm|maxp|minp|maxnmp|minnmp|"
+    r"cmp|cmpe|ccmp|ccmpe|cmeq|cmge|cmgt|cmle|cmlt|acge|acgt|csel|"
+    r"recpe|recps|recpx|rsqrte|rsqrts|rint[a-z0-9]*|"
+    r"cvt[azmnp][su]|mov)|[su]cvtf)$"
+)
+ARM64_FP16_VEC_OPERAND_RE = re.compile(r"\.(?:4h|8h)\b|\.h\s*\[", re.IGNORECASE)
+ARM64_FP16_SCALAR_HREG_RE = re.compile(r"\bh(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
 ARM64_SHA3_MNEM_RE = re.compile(r"^(?:eor3|bcax|rax1|xar)$")
 ARM64_CRYPTO_MNEM_RE = re.compile(
     r"^(?:aese|aesd|aesmc|aesimc|"
@@ -449,21 +461,30 @@ def check_arm64_instruction(
     """Enforce strict ARMv8.0-A (+simd+nosve+nocrypto+nosha3) purity on baseline and neon TUs."""
     if tier not in ("baseline", "neon"):
         return f"invalid tier '{tier}' for ARM64 object"
-    low_mnem = mnem.lower()
-    if low_mnem in ("udf", ".inst", ".word", ".byte", "(bad)", "<unknown>"):
+    low_mnem = mnem.strip().lower()
+    if (
+        not low_mnem
+        or low_mnem.startswith(("<", "."))
+        or low_mnem in ("udf", "(bad)", "undefined")
+    ):
         return f"undecodable/undefined ARM64 instruction '{mnem}'"
-    if ARM64_SVE_REG_RE.search(code) or ARM64_SVE_MNEM_RE.match(low_mnem):
+    # Check raw 32-bit machine word for 64x64->128 FEAT_PMULL (`0 Q 001110 11 1 Rm[20:16] 111000 Rn Rd`)
+    # unconditionally (excludes Rm bits [20:16] via mask 0xBFE0FC00, CH-P1-06).
+    if raw_word is not None and (raw_word & 0xBFE0FC00) == 0x0EE0E000:
+        return f"forbidden +crypto 64-bit '{mnem}' (.1q/.1d/.2d FEAT_PMULL) in {tier} ARMv8.0-A TU"
+    toks = code.split(None, 1)
+    ops = toks[1] if len(toks) > 1 else ""
+    if ARM64_SVE_MNEM_RE.match(low_mnem) or ARM64_SVE_REG_RE.search(ops):
         return f"forbidden SVE/SVE2/SME instruction '{mnem}' in {tier} ARMv8.0-A TU"
     if ARM64_SHA3_MNEM_RE.match(low_mnem):
         return f"forbidden ARMv8.2-A +sha3 instruction '{mnem}' in {tier} ARMv8.0-A TU"
     if ARM64_CRYPTO_MNEM_RE.match(low_mnem):
         return f"forbidden +crypto (AES/SHA/SM3/SM4) instruction '{mnem}' in {tier} ARMv8.0-A TU"
-    if low_mnem in ("pmull", "pmull2"):
-        # 8x8->16-bit pmull/pmull2 (.8h/.8b/.16b, size=00: 0x0e20e000 / 0x4e20e000) is baseline ARMv8.0-A ASIMD.
-        # 64x64->128-bit pmull/pmull2 (.1q/.1d/.2d, size=11: 0x0ee0e000 / 0x4ee0e000) requires optional FEAT_PMULL (+crypto).
-        is_pmull64_enc = (raw_word is not None) and ((raw_word & 0xBFFFE000) == 0x0EE0E000)
-        if is_pmull64_enc or ARM64_PMULL64_OPERAND_RE.search(code):
-            return f"forbidden +crypto 64-bit '{mnem}' (.1q/.1d/.2d FEAT_PMULL) in {tier} ARMv8.0-A TU"
+    if low_mnem in ("pmull", "pmull2") and ARM64_PMULL64_OPERAND_RE.search(ops):
+        return f"forbidden +crypto 64-bit '{mnem}' (.1q/.1d/.2d FEAT_PMULL) in {tier} ARMv8.0-A TU"
+    if ARM64_FP_ARITH_MNEM_RE.match(low_mnem):
+        if ARM64_FP16_VEC_OPERAND_RE.search(ops) or ARM64_FP16_SCALAR_HREG_RE.search(ops):
+            return f"forbidden ARMv8.2-A FEAT_FP16 instruction '{mnem}' in {tier} ARMv8.0-A TU"
     if ARM64_CRC32_MNEM_RE.match(low_mnem):
         return f"forbidden optional CRC32 instruction '{mnem}' in {tier} ARMv8.0-A TU"
     if ARM64_LSE_MNEM_RE.match(low_mnem):
@@ -627,7 +648,11 @@ def verify_arm64_elf(path: Path) -> bool:
 
 
 def parse_arm64_disasm_line(line: str) -> Optional[Tuple[int, str, str]]:
-    """Parse an ARM64 objdump/llvm-objdump line -> (raw_u32_word, mnem, clean_code)."""
+    """Parse an ARM64 objdump/llvm-objdump line -> (raw_u32_word, mnem, clean_code).
+
+    Preserves `<unknown>` / `<undefined>` / `.inst` / empty mnemonics fail-closed rather than
+    stripping leading `<...>` tokens into empty strings (CH-P1-06).
+    """
     mw = ARM64_INSN_WORD_RE.match(line)
     if mw:
         raw_word = int(mw.group(1), 16)
@@ -639,9 +664,14 @@ def parse_arm64_disasm_line(line: str) -> Optional[Tuple[int, str, str]]:
         b = [int(x, 16) for x in mb.group(1).split()]
         raw_word = struct.unpack("<I", bytes(b))[0]
         rest = mb.group(2)
-    code = rest.split("//")[0].split(";")[0].split("<")[0].strip()
+    no_cmt = rest.split("//")[0].split(";")[0].strip()
+    if not no_cmt or no_cmt.startswith("<"):
+        tok = no_cmt.split()[0].lower() if no_cmt else "<empty>"
+        return (raw_word, tok, no_cmt or "<empty>")
+    # Strip trailing branch target symbol annotation (`b.ne 8398 <fn+0x128>`) while preserving mnemonic
+    code = re.sub(r"\s+<[^<>]+>\s*$", "", no_cmt).strip()
     toks = code.split()
-    mnem = toks[0].lower() if toks else ""
+    mnem = toks[0].lower() if toks else "<empty>"
     return (raw_word, mnem, code)
 
 
@@ -691,9 +721,7 @@ def audit_object(
             if parsed is None:
                 continue
             raw_word, mnem, code = parsed
-            if not mnem:
-                continue
-            if mnem in ("(bad)", ".byte", ".word", ".inst", "<unknown>"):
+            if not mnem or mnem.startswith(("<", ".")) or mnem in ("(bad)", "udf", "undefined"):
                 bad_count += 1
                 if bad_count <= 5:
                     errors.append(f"{rel_src} ({tier}): undecodable ARM64 instruction '{mnem}': {line.strip()}")
@@ -869,9 +897,7 @@ def audit_linked_elf(
             if parsed is None:
                 continue
             raw_word, mnem, code = parsed
-            if not mnem:
-                continue
-            if mnem in ("(bad)", ".byte", ".word", ".inst", "<unknown>"):
+            if not mnem or mnem.startswith(("<", ".")) or mnem in ("(bad)", "udf", "undefined"):
                 leaks += 1
                 if leaks <= 5:
                     errors.append(f"{elf_path.name}: undecodable ARM64 instruction '{mnem}' in <{cur_sym}>: {line.strip()}")
@@ -1061,38 +1087,63 @@ def run_self_test() -> int:
             failures.append(f"FALSE NEGATIVE ({tier}, {mnem}): escaped audit!")
 
     arm64_must_pass = [
-        ("baseline", 0x6E221C20, "eor", "eor v0.16b, v1.16b, v2.16b"),
-        ("neon", 0x4E020020, "tbl", "tbl v0.16b, { v1.16b }, v2.16b"),
-        ("neon", 0x0E22E023, "pmull", "pmull v3.8h, v1.8b, v2.8b"),
-        ("neon", 0x4E22E024, "pmull2", "pmull2 v4.8h, v1.16b, v2.16b"),
-        ("baseline", 0x0E22E023, "pmull", "pmull v3.8h, v1.8b, v2.8b"),
-        ("baseline", 0xD65F03C0, "ret", "ret"),
+        ("baseline", "   0: 6e221c20 	eor	v0.16b, v1.16b, v2.16b"),
+        ("neon",     "   4: 4e020020 	tbl	v0.16b, { v1.16b }, v2.16b"),
+        ("neon",     "   8: 0e22e023 	pmull	v3.8h, v1.8b, v2.8b"),
+        ("neon",     "   c: 4e22e024 	pmull2	v4.8h, v1.16b, v2.16b"),
+        ("neon",     "  10: 4e628420 	add	v0.8h, v1.8h, v2.8h"),
+        ("baseline", "  14: 1ee24020 	fcvt	s0, h1"),
+        ("baseline", "  18: 54fffa21 	b.ne	8398 <fn+0x128>"),
+        ("baseline", "  1c: d65f03c0 	ret"),
     ]
     arm64_must_fail = [
-        ("baseline", 0x0EE2E020, "pmull", "pmull v0.1q, v1.1d, v2.1d"),
-        ("neon", 0x4EE2E020, "pmull2", "pmull2 v0.1q, v1.2d, v2.2d"),
-        ("neon", 0x4E284820, "aese", "aese v0.16b, v1.16b"),
-        ("neon", 0x5E024020, "sha256h", "sha256h q0, q1, v2.4s"),
-        ("neon", 0xCE020820, "eor3", "eor3 v0.16b, v1.16b, v2.16b, v3.16b"),
-        ("neon", 0xCE220820, "bcax", "bcax v0.16b, v1.16b, v2.16b, v3.16b"),
-        ("neon", 0xCE820420, "xar", "xar v0.2d, v1.2d, v2.2d, #1"),
-        ("neon", 0x04203000, "eor", "eor z0.d, z0.d, z1.d"),
-        ("baseline", 0x2518E3E0, "ptrue", "ptrue p0.b"),
-        ("baseline", 0x1AC15000, "crc32cb", "crc32cb w0, w0, w1"),
-        ("baseline", 0xC8E1FC20, "casal", "casal x1, x0, [x1]"),
-        ("baseline", 0xF8E10020, "ldaddal", "ldaddal x1, x0, [x1]"),
-        ("neon", 0x6E829420, "udot", "udot v0.4s, v1.16b, v2.16b"),
-        ("neon", 0x4E82A420, "smmla", "smmla v0.4s, v1.16b, v2.16b"),
-        ("neon", 0x6E42EC20, "bfmmla", "bfmmla v0.4s, v1.8h, v2.8h"),
+        ("baseline", "   0: 0ee2e020 	pmull	v0.1q, v1.1d, v2.1d"),
+        ("neon",     "   4: 4ee2e020 	pmull2	v0.1q, v1.2d, v2.2d"),
+        # Raw-word PMULL64 with Rm=v2 != v0 and stripped operand suffixes (CH-P1-06d):
+        ("neon",     "   8: 0ee2e020 	pmull	v0, v1, v2"),
+        # <unknown> and .inst undecoded lines (CH-P1-06a):
+        ("baseline", "   c: 20 e0 e2 0e 	<unknown>"),
+        ("neon",     "  10: 0ee2e020 	.inst	0x0ee2e020 ; undefined"),
+        # Bare SVE z0..z31 / p0..p15 loads/stores without .b/.d or /z suffix (CH-P1-06c):
+        ("neon",     "  14: 85804000 	ldr	z0, [x0]"),
+        ("baseline", "  18: 85800000 	ldr	p0, [x0]"),
+        # ARMv8.2-A FEAT_FP16 scalar & vector half-precision arithmetic (CH-P1-06b):
+        ("baseline", "  1c: 1ee22820 	fadd	h0, h1, h2"),
+        ("neon",     "  20: 4e42d420 	fadd	v0.8h, v1.8h, v2.8h"),
+        ("neon",     "  24: 0e421420 	fmla	v0.4h, v1.4h, v2.4h"),
+        ("baseline", "  28: 1ee60020 	fmov	h0, w1"),
+        ("neon",     "  2c: 4e284820 	aese	v0.16b, v1.16b"),
+        ("neon",     "  30: 5e024020 	sha256h	q0, q1, v2.4s"),
+        ("neon",     "  34: ce020820 	eor3	v0.16b, v1.16b, v2.16b, v3.16b"),
+        ("neon",     "  38: ce220820 	bcax	v0.16b, v1.16b, v2.16b, v3.16b"),
+        ("neon",     "  3c: ce820420 	xar	v0.2d, v1.2d, v2.2d, #1"),
+        ("neon",     "  40: 04203000 	eor	z0.d, z0.d, z1.d"),
+        ("baseline", "  44: 2518e3e0 	ptrue	p0.b"),
+        ("baseline", "  48: 1ac15000 	crc32cb	w0, w0, w1"),
+        ("baseline", "  4c: c8e1fc20 	casal	x1, x0, [x1]"),
+        ("baseline", "  50: f8e10020 	ldaddal	x1, x0, [x1]"),
+        ("neon",     "  54: 6e829420 	udot	v0.4s, v1.16b, v2.16b"),
+        ("neon",     "  58: 4e82a420 	smmla	v0.4s, v1.16b, v2.16b"),
+        ("neon",     "  5c: 6e42ec20 	bfmmla	v0.4s, v1.8h, v2.8h"),
     ]
-    for tier, word, mnem, code in arm64_must_pass:
+    for tier, line in arm64_must_pass:
+        parsed = parse_arm64_disasm_line(line)
+        if parsed is None:
+            failures.append(f"ARM64 PARSE FAIL on positive fixture: {line!r}")
+            continue
+        word, mnem, code = parsed
         r = check_arm64_instruction(tier, word, mnem, code)
         if r is not None:
             failures.append(f"ARM64 FALSE POSITIVE ({tier}, {mnem}): {r}")
-    for tier, word, mnem, code in arm64_must_fail:
+    for tier, line in arm64_must_fail:
+        parsed = parse_arm64_disasm_line(line)
+        if parsed is None:
+            failures.append(f"ARM64 PARSE FAIL on negative fixture: {line!r}")
+            continue
+        word, mnem, code = parsed
         r = check_arm64_instruction(tier, word, mnem, code)
         if r is None:
-            failures.append(f"ARM64 FALSE NEGATIVE ({tier}, {mnem}): escaped audit!")
+            failures.append(f"ARM64 FALSE NEGATIVE ({tier}, {line.strip()}): escaped audit!")
     if not is_allowed_static_runtime_insn("__aarch64_ldadd4_acq_rel", "ldaddal"):
         failures.append("ARM64 FALSE POSITIVE (__aarch64_ldadd4_acq_rel outline-atomics stub)")
     if is_allowed_static_runtime_insn("cheetah_plan_encode", "ldaddal"):
@@ -1110,6 +1161,17 @@ cheetah_avx512.o:     file format elf64-x86-64
 """
     if len(verify_simd_spills.analyze_disassembly_text(evex_non_vmov_spill_asm, "cheetah_avx512.o")) < 2:
         failures.append("SPILL FALSE NEGATIVE (non-vmov* vpcompressb + vpxorq %zmm spill loop)")
+    evex_vcompresspd_spill_asm = """
+cheetah_avx512.o:     file format elf64-x86-64
+0000000000001020 <vcompresspd_zmm_spill_loop>:
+    1020: 62 f2 fd 48 8a 44 24 01  vcompresspd %zmm0,0x40(%rsp)
+    1028: 62 f1 75 48 ef 4c 24 01  vpxorq 0x40(%rsp),%zmm1,%zmm1
+    1030: 48 ff c9                 dec    %rcx
+    1033: 75 eb                    jne    1020 <vcompresspd_zmm_spill_loop>
+    1035: c3                       ret
+"""
+    if len(verify_simd_spills.analyze_disassembly_text(evex_vcompresspd_spill_asm, "cheetah_avx512.o")) < 2:
+        failures.append("SPILL FALSE NEGATIVE (vcompresspd + vpxorq %zmm spill loop)")
 
     if failures:
         print("FAIL: audit_isa.py self-test failed:", file=sys.stderr)
@@ -1241,7 +1303,7 @@ def run_audit(args: argparse.Namespace) -> int:
                 arts.append(p)
         diag_checked = audit_diag_off_symbols(arts, errors, arch=arch)
 
-    # Exact 33/33 public C ABI header/CMake + libcheetah.so audit
+    # Exact 38/38 public C ABI header/CMake + libcheetah.so audit
     header_exports = parse_header_exports(source_dir / "include" / "cheetah.h")
     cmake_exports = parse_cmake_exports(source_dir / "CMakeLists.txt")
     if header_exports != cmake_exports:

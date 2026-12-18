@@ -336,7 +336,7 @@ CHEETAH_EXPORT const char* cheetah_result_string(CheetahResult result);
 CHEETAH_EXPORT const char* cheetah_engine_name(CheetahEngine engine);
 CHEETAH_EXPORT const char* cheetah_isa_name(CheetahCpuIsa isa);
 
-/* Required pointer alignment (64) and shard byte-size granularity (64). */
+/* Recommended SIMD/workspace alignment (64) and legacy v1.0 64B constant (for per-plan 1/2/4B quantum use cheetah_plan_granularity()). */
 CHEETAH_EXPORT size_t cheetah_alignment(void);
 CHEETAH_EXPORT size_t cheetah_granularity(void);
 
@@ -373,7 +373,7 @@ CHEETAH_EXPORT size_t cheetah_workspace_bytes(uint32_t original_count,
 
 /*
     One-shot systematic encode (single-threaded, CHEETAH_ENGINE_AUTO).
-      buffer_bytes: > 0 and multiple of resolved granularity (1, 2, or 4 B; see cheetah_granularity()).
+      buffer_bytes: > 0 and multiple of resolved codec granularity (1, 2, or 4 B; see cheetah_plan_granularity()).
       original_data[0..original_count-1]: readable original shards (any byte alignment; 64B recommended).
       recovery_data[0..recovery_count-1]: writable parity output shards (any byte alignment; 64B recommended).
       workspace: 64B-aligned scratch of size >= cheetah_workspace_bytes(..., NULL).

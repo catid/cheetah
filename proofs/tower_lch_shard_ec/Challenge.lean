@@ -36,12 +36,13 @@ This module specifies the trusted mathematical statement surface for the algebra
 
 2. **Artin–Schreier Quadratic/Quartic Towers & Subfield-Collapsed LCH (`PhiLCH16` & `PhiLCH32`:
    `artinSchreier_irreducible_and_frobenius`, `phiLCH16_seam_and_subfield_collapse`,
-   `phiLCH32_quartic_frobenius_and_W24_maps`, `phiLCH32_seam_and_double_subfield_collapse`):**
+   `phiLCH32_quartic_frobenius_and_W24_maps`, `phiLCH32_seam_and_double_subfield_collapse`,
+   `canonical_0x11D_0x20_0x2000_tower_frobenius`):**
    Over $\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \alpha)$
    ($\operatorname{Tr}_{\mathbb{F}_{2^8}/\mathbb{F}_2}(\alpha) = 1$) and
    $\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \beta)$
-   ($\sum_{r=0}^7 \beta^{2^r} = u$), proves Artin–Schreier irreducibility, sparse Frobenius shifts
-   $u^{256} = u + 1$, $v^{256} = v + u$, $v^{65536} = v + 1$, tower seam compositions
+   ($\delta(\beta) = \sum_{r=0}^7 \beta^{2^r} \in \{u, u + 1\}$, with shipped $\beta = \mathtt{0x2000} = \alpha u$ satisfying $\delta(\beta) = u + 1$), proves Artin–Schreier irreducibility, sparse Frobenius shifts
+   $u^{256} = u + 1$, $v^{256} = v + \delta(\beta)$, $v^{65536} = v + 1$, tower seam compositions
    $s_{8+r} = s_r \circ s_8$ and $s_{16+r} = s_r \circ s_{16}$ preserving $\rho_j = \kappa_j = 1$
    and universal adjacent $\mathbb{F}_4$ radix-4 twiddle pairing $s_j(b_{j+1})^2 + s_j(b_{j+1}) = 1$
    across all $16$ (`PhiLCH16`) and $24$ (`PhiLCH32`) stages (including seams $j = 7, 15$), exact
