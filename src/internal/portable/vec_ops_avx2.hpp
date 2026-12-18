@@ -1062,7 +1062,8 @@ struct Avx2LutOps {
             } else if constexpr (kMulRows == 2) {
                 // kMulRows == 2 (e.g. RS(10+6) Pass 2 <2, false> and R == 3 <3, true>), len <= 4096 B:
                 // 512 B j-outer cache tile with 2-Column (j, j+1) pairing and k += 32u inner step.
-                //   - Peak live YMMs: 8 (lo0/hi0/lo1/hi1) + 1 (mask_0f) + 4 (scratch) = 13/16 (0 spills).
+                //   - Process col j (x0 -> ln0/hn0 -> p0/p1) before loading col j+1 (x1 -> ln1/hn1)
+                //     so peak live YMMs stay <= 15/16 (9 LUT/mask + <= 6 scratch, 0 spills on GCC & Clang).
                 //   - Direct first-pair seed eliminates memset(0) + first 2 RMW passes over acc_tile,
                 //     cutting acc_tile L1D traffic by > 2x while avoiding k += 64u MSHR stalls.
                 for (; pos + 32u <= len; ) {
@@ -1134,27 +1135,33 @@ struct Avx2LutOps {
 #pragma GCC unroll 1
 #endif
                         for (size_t k = 0u; k < tlen; k += 32u) {
+                            // Process col j before loading col j+1 so ln0/hn0 die before x1/ln1/hn1 go live.
                             const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj0 + k));
-                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj1 + k));
+                            const __m256i ln0 = _mm256_and_si256(x0, mask_0f);
+                            const __m256i hn0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                            __m256i p0 = _mm256_xor_si256(
+                                _mm256_shuffle_epi8(lo0[0], ln0),
+                                _mm256_shuffle_epi8(hi0[0], hn0));
+                            __m256i p1 = _mm256_xor_si256(
+                                _mm256_shuffle_epi8(lo0[1], ln0),
+                                _mm256_shuffle_epi8(hi0[1], hn0));
+                            const uint8_t* sj1_k = sj1 + k;
+#if defined(__GNUC__) || defined(__clang__)
+                            asm volatile("" : "+r"(sj1_k) : "x"(p0), "x"(p1));
+#endif
+                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj1_k));
                             if constexpr (Row0Ones) {
                                 _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[0] + k),
                                                    _mm256_xor_si256(x0, x1));
                             }
-                            const __m256i ln0 = _mm256_and_si256(x0, mask_0f);
-                            const __m256i hn0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
                             const __m256i ln1 = _mm256_and_si256(x1, mask_0f);
                             const __m256i hn1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
-                            for (int m = 0; m < 2; ++m) {
-                                const __m256i p0 = _mm256_xor_si256(
-                                    _mm256_shuffle_epi8(lo0[m], ln0),
-                                    _mm256_shuffle_epi8(hi0[m], hn0));
-                                const __m256i p1 = _mm256_xor_si256(
-                                    _mm256_shuffle_epi8(lo1[m], ln1),
-                                    _mm256_shuffle_epi8(hi1[m], hn1));
-                                _mm256_store_si256(
-                                    reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k),
-                                    _mm256_xor_si256(p0, p1));
-                            }
+                            p0 = _mm256_xor_si256(p0, _mm256_shuffle_epi8(lo1[0], ln1));
+                            p0 = _mm256_xor_si256(p0, _mm256_shuffle_epi8(hi1[0], hn1));
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[kMulStart + 0] + k), p0);
+                            p1 = _mm256_xor_si256(p1, _mm256_shuffle_epi8(lo1[1], ln1));
+                            p1 = _mm256_xor_si256(p1, _mm256_shuffle_epi8(hi1[1], hn1));
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[kMulStart + 1] + k), p1);
                         }
                         j += 2u;
                     } else if (j < num_src) {
@@ -1216,30 +1223,37 @@ struct Avx2LutOps {
 #pragma GCC unroll 1
 #endif
                         for (size_t k = 0u; k < tlen; k += 32u) {
+                            // Process col j before loading col j+1 so ln0/hn0 die before x1/ln1/hn1 go live.
                             const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj0 + k));
-                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj1 + k));
+                            const __m256i ln0 = _mm256_and_si256(x0, mask_0f);
+                            const __m256i hn0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                            __m256i p0 = _mm256_xor_si256(
+                                _mm256_shuffle_epi8(lo0[0], ln0),
+                                _mm256_shuffle_epi8(hi0[0], hn0));
+                            __m256i p1 = _mm256_xor_si256(
+                                _mm256_shuffle_epi8(lo0[1], ln0),
+                                _mm256_shuffle_epi8(hi0[1], hn0));
+                            const uint8_t* sj1_k = sj1 + k;
+#if defined(__GNUC__) || defined(__clang__)
+                            asm volatile("" : "+r"(sj1_k) : "x"(p0), "x"(p1));
+#endif
+                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj1_k));
                             if constexpr (Row0Ones) {
                                 auto* a0p = reinterpret_cast<__m256i*>(acc_tile[0] + k);
                                 _mm256_store_si256(
                                     a0p, _mm256_xor_si256(_mm256_load_si256(a0p),
                                                           _mm256_xor_si256(x0, x1)));
                             }
-                            const __m256i ln0 = _mm256_and_si256(x0, mask_0f);
-                            const __m256i hn0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
                             const __m256i ln1 = _mm256_and_si256(x1, mask_0f);
                             const __m256i hn1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
-                            for (int m = 0; m < 2; ++m) {
-                                auto* ap = reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k);
-                                const __m256i p0 = _mm256_xor_si256(
-                                    _mm256_shuffle_epi8(lo0[m], ln0),
-                                    _mm256_shuffle_epi8(hi0[m], hn0));
-                                const __m256i p1 = _mm256_xor_si256(
-                                    _mm256_shuffle_epi8(lo1[m], ln1),
-                                    _mm256_shuffle_epi8(hi1[m], hn1));
-                                _mm256_store_si256(
-                                    ap, _mm256_xor_si256(_mm256_load_si256(ap),
-                                                         _mm256_xor_si256(p0, p1)));
-                            }
+                            auto* ap0 = reinterpret_cast<__m256i*>(acc_tile[kMulStart + 0] + k);
+                            p0 = _mm256_xor_si256(p0, _mm256_shuffle_epi8(lo1[0], ln1));
+                            p0 = _mm256_xor_si256(p0, _mm256_shuffle_epi8(hi1[0], hn1));
+                            _mm256_store_si256(ap0, _mm256_xor_si256(_mm256_load_si256(ap0), p0));
+                            auto* ap1 = reinterpret_cast<__m256i*>(acc_tile[kMulStart + 1] + k);
+                            p1 = _mm256_xor_si256(p1, _mm256_shuffle_epi8(lo1[1], ln1));
+                            p1 = _mm256_xor_si256(p1, _mm256_shuffle_epi8(hi1[1], hn1));
+                            _mm256_store_si256(ap1, _mm256_xor_si256(_mm256_load_si256(ap1), p1));
                         }
                     }
 

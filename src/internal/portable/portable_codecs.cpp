@@ -541,14 +541,17 @@ public:
 #else
         constexpr bool is_avx512_kt = false;
 #endif
-        const uint64_t stripe_bytes =
-            static_cast<uint64_t>(cfg_.N) * static_cast<uint64_t>(shard_bytes);
+        const bool stripe_exceeds_1536k =
+            (cfg_.N > 0u) &&
+            (static_cast<uint64_t>(shard_bytes) >
+             (uint64_t{1572864u} / static_cast<uint64_t>(cfg_.N)));
         size_t target_cb = static_cast<size_t>(cfg_.chunk_bytes);
         if (is_avx512_kt && shard_bytes > size_t{4096u}) {
-            target_cb = (stripe_bytes <= uint64_t{1572864u}) ? size_t{8192u} : size_t{16384u};
-        } else if (is_avx2_kt && (cfg_.M <= 4u || cfg_.K > 11u) && shard_bytes > size_t{4096u} && stripe_bytes > uint64_t{1572864u}) {
-            // 9 * 512 B = 4608 B: keeps 10 * 4.5 KiB = 45 KiB < 48 KiB L1D across 2-pass RS(10+6)
-            // while routing DRAM-resident (> 1.5 MiB) stripes to the 1-stream k+=32u 512 B tile.
+            target_cb = !stripe_exceeds_1536k ? size_t{8192u} : size_t{16384u};
+        } else if (is_avx2_kt && (cfg_.M <= 4u || cfg_.K > 11u) && shard_bytes > size_t{4096u} && stripe_exceeds_1536k) {
+            // 9 * 512 B = 4608 B (> 4096 B): routes DRAM-resident (> 1.5 MiB) single-pass (M <= 4)
+            // or wide-K (K > 11) AVX2 stripes to the 1-stream k += 32u 512 B tile while keeping
+            // 2-pass low-K stripes (e.g. RS(10+6)) at 4096 B so 10 * 4 KiB stays L1D-resident.
             target_cb = size_t{4608u};
         }
         const size_t cb = std::max<size_t>(static_cast<size_t>(cfg_.chunk_bytes), target_cb);
