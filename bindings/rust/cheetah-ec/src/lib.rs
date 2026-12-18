@@ -393,13 +393,21 @@ impl AlignedBuf {
         })
     }
 
-    /// Ensure `self.len() >= min_len`, reallocating (64-byte aligned) only when growing.
+    /// Ensure `self.len() >= min_len`, reallocating (64-byte aligned) and preserving existing
+    /// `0..self.len` prefix bytes when growing.
     pub fn ensure_len(&mut self, min_len: usize) -> Result<(), Error> {
         if min_len <= self.capacity {
             self.len = self.len.max(min_len);
             return Ok(());
         }
         let grown = Self::new(min_len)?;
+        if self.len > 0 {
+            // SAFETY: `self.ptr` is valid for `self.len` bytes, `grown.ptr` is freshly allocated
+            // for `min_len >= self.len` bytes, and the allocations do not overlap.
+            unsafe {
+                ptr::copy_nonoverlapping(self.ptr.as_ptr(), grown.ptr.as_ptr(), self.len);
+            }
+        }
         *self = grown;
         Ok(())
     }
@@ -552,7 +560,7 @@ impl Scratch {
         s.mut_ptrs_a.reserve(k.max(r));
         s.mut_ptrs_b.reserve(r);
         s.updates.reserve(4.min(k));
-        s.error_indices.reserve(r);
+        s.error_indices.reserve(r / 2);
         Ok(s)
     }
 
@@ -588,6 +596,41 @@ impl fmt::Debug for Scratch {
         f.debug_struct("Scratch")
             .field("workspace_len", &self.workspace.len())
             .finish()
+    }
+}
+
+/// RAII guard ensuring transient raw pointers in [`Scratch`] are cleared on every exit path
+/// (including early `?` error returns and unwinds).
+struct ScratchGuard<'a>(&'a mut Scratch);
+
+impl<'a> ScratchGuard<'a> {
+    #[inline]
+    fn new(scratch: &'a mut Scratch) -> Self {
+        scratch.clear_transient_ptrs();
+        Self(scratch)
+    }
+}
+
+impl Deref for ScratchGuard<'_> {
+    type Target = Scratch;
+
+    #[inline]
+    fn deref(&self) -> &Scratch {
+        self.0
+    }
+}
+
+impl DerefMut for ScratchGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Scratch {
+        self.0
+    }
+}
+
+impl Drop for ScratchGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.clear_transient_ptrs();
     }
 }
 
@@ -758,7 +801,7 @@ impl Plan {
         let s = data[0].as_ref().len();
         self.validate_shard_len(s)?;
 
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         for d in data {
             let sl = d.as_ref();
             if sl.len() != s {
@@ -813,7 +856,7 @@ impl Plan {
         let s = data[0].as_mut().len();
         self.validate_shard_len(s)?;
 
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         for d in data.iter_mut() {
             let sl = d.as_mut();
             if sl.len() != s {
@@ -860,8 +903,7 @@ impl Plan {
         out_data: &mut [Option<OD>],
         scratch: &mut Scratch,
     ) -> Result<(), Error> {
-        let mut empty_out_parity: Vec<Option<&mut [u8]>> = (0..self.r).map(|_| None).collect();
-        self.decode_inner(data, parity, out_data, &mut empty_out_parity, false, scratch)
+        self.decode_inner::<D, P, OD, &mut [u8]>(data, parity, out_data, None, scratch)
     }
 
     /// Erasure decode recovering both lost original shards and lost parity shards (`CHEETAH_DECODE_ALL`).
@@ -873,7 +915,7 @@ impl Plan {
         out_parity: &mut [Option<OP>],
         scratch: &mut Scratch,
     ) -> Result<(), Error> {
-        self.decode_inner(data, parity, out_data, out_parity, true, scratch)
+        self.decode_inner(data, parity, out_data, Some(out_parity), scratch)
     }
 
     fn decode_inner<D: AsRef<[u8]>, P: AsRef<[u8]>, OD: AsMut<[u8]>, OP: AsMut<[u8]>>(
@@ -881,16 +923,16 @@ impl Plan {
         data: &[Option<D>],
         parity: &[Option<P>],
         out_data: &mut [Option<OD>],
-        out_parity: &mut [Option<OP>],
-        decode_all: bool,
+        mut out_parity: Option<&mut [Option<OP>]>,
         scratch: &mut Scratch,
     ) -> Result<(), Error> {
+        let decode_all = out_parity.is_some();
         let k = self.k as usize;
         let r = self.r as usize;
         if data.len() != k
             || parity.len() != r
             || out_data.len() != k
-            || (decode_all && out_parity.len() != r)
+            || out_parity.as_ref().is_some_and(|op| op.len() != r)
         {
             return Err(Error::InvalidCounts);
         }
@@ -908,7 +950,7 @@ impl Plan {
             }
         };
 
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         let mut missing_d = 0usize;
         let mut missing_p = 0usize;
 
@@ -949,8 +991,8 @@ impl Plan {
                 None => {
                     missing_p += 1;
                     scratch.const_ptrs_b.push(ptr::null());
-                    if decode_all {
-                        match out_parity[j].as_mut() {
+                    if let Some(op) = out_parity.as_deref_mut() {
+                        match op[j].as_mut() {
                             Some(out) => {
                                 let sl = out.as_mut();
                                 check_len(sl.len())?;
@@ -1037,7 +1079,7 @@ impl Plan {
         let s = shards[0].as_mut().len();
         self.validate_shard_len(s)?;
 
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         let mut missing_total = 0usize;
         for (idx, shard) in shards.iter_mut().enumerate() {
             let sl = shard.as_mut();
@@ -1127,7 +1169,7 @@ impl Plan {
         let s = data[0].as_ref().len();
         self.validate_shard_len(s)?;
 
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         for d in data {
             let sl = d.as_ref();
             if sl.len() != s {
@@ -1185,7 +1227,7 @@ impl Plan {
         }
 
         let mut shard_len: Option<usize> = None;
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         for slot in data {
             match slot {
                 Some(buf) => {
@@ -1233,7 +1275,7 @@ impl Plan {
             return Err(e);
         }
 
-        let max_loc = r;
+        let max_loc = r / 2;
         scratch.error_indices.resize(max_loc, 0);
         let mut raw_report = sys::CheetahErrorReport {
             struct_size: size_of::<sys::CheetahErrorReport>() as u32,
@@ -1301,7 +1343,7 @@ impl Plan {
         //   const_ptrs_b -> recovery_data (*mut c_void cast)
         //   mut_ptrs_a   -> recovered_original
         //   mut_ptrs_b   -> recovered_recovery
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         for (idx, shard) in shards.iter_mut().enumerate() {
             let sl = shard.as_mut();
             if sl.len() != s {
@@ -1329,12 +1371,16 @@ impl Plan {
             }
         }
 
-        let max_loc = r;
+        let max_loc = r / 2;
         scratch.error_indices.resize(max_loc, 0);
         let mut raw_report = sys::CheetahErrorReport {
             struct_size: size_of::<sys::CheetahErrorReport>() as u32,
             max_locations: max_loc as u32,
-            error_indices: scratch.error_indices.as_mut_ptr(),
+            error_indices: if max_loc == 0 {
+                ptr::null_mut()
+            } else {
+                scratch.error_indices.as_mut_ptr()
+            },
             num_errors: 0,
             num_erasures: 0,
             flags_out: 0,
@@ -1398,7 +1444,7 @@ impl Plan {
         }
         self.validate_shard_len(s)?;
 
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         for p in parity.iter_mut() {
             let sl = p.as_mut();
             if sl.len() != s {
@@ -1448,7 +1494,7 @@ impl Plan {
         let s = delta.len();
         self.validate_shard_len(s)?;
 
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         for p in parity.iter_mut() {
             let sl = p.as_mut();
             if sl.len() != s {
@@ -1510,7 +1556,7 @@ impl Plan {
         };
         self.validate_shard_len(s)?;
 
-        scratch.clear_transient_ptrs();
+        let mut scratch = ScratchGuard::new(scratch);
         for upd in updates {
             let desc = match *upd {
                 ParityUpdate::Replace {
@@ -2017,5 +2063,110 @@ mod tests {
             coder.reconstruct(&mut odd_shards),
             Err(Error::InvalidSize)
         );
+    }
+
+    #[test]
+    fn test_aligned_buf_ensure_len_preserves_prefix() {
+        let mut buf = AlignedBuf::new(67).expect("alloc 67 B");
+        for (i, b) in buf.as_mut_slice().iter_mut().enumerate() {
+            *b = ((i * 29 + 11) & 0xFF) as u8;
+        }
+        let expected_prefix = buf.as_slice().to_vec();
+        buf.ensure_len(513).expect("grow to 513 B");
+        assert_eq!(buf.len(), 513);
+        assert_eq!(&buf.as_slice()[..67], expected_prefix.as_slice());
+        assert!(buf.as_slice()[67..].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn test_scratch_guard_clears_transient_ptrs_on_early_error_and_r1_correct() {
+        let plan = Plan::new(4, 1).expect("4+1 RAID-5 plan");
+        let mut scratch = Scratch::new();
+
+        // Trigger mismatched shard length mid-iteration in decode and verify transient vectors are cleared.
+        let d0 = vec![0x11u8; 64];
+        let d1 = vec![0x22u8; 64];
+        let d2 = vec![0x33u8; 32]; // mismatched!
+        let data = [Some(d0.as_slice()), None, Some(d2.as_slice()), Some(d1.as_slice())];
+        let p0 = vec![0x44u8; 64];
+        let parity = [Some(p0.as_slice())];
+        let mut out1 = vec![0u8; 64];
+        let mut out_data: [Option<&mut [u8]>; 4] = [None, Some(out1.as_mut_slice()), None, None];
+        assert_eq!(
+            plan.decode(&data, &parity, &mut out_data, &mut scratch),
+            Err(Error::InvalidSize)
+        );
+        assert!(scratch.const_ptrs_a.is_empty());
+        assert!(scratch.mut_ptrs_a.is_empty());
+
+        // Exercise R=1 (max_loc = r / 2 == 0) correct_in_place with 1 known erasure (2*0 + 1 <= 1).
+        let s = 97usize;
+        let orig: Vec<Vec<u8>> = (0..4)
+            .map(|i| (0..s).map(|j| ((i * 43 + j * 7 + 3) & 0xFF) as u8).collect())
+            .collect();
+        let mut par = vec![vec![0u8; s]; 1];
+        plan.encode(&orig, &mut par, &mut scratch).unwrap();
+
+        let mut stripe: Vec<Vec<u8>> = orig.clone();
+        stripe.push(par[0].clone());
+        stripe[2].fill(0xEE);
+        let present = [true, true, false, true, true];
+        let rep = plan
+            .correct_in_place(&mut stripe, &present, true, &mut scratch)
+            .expect("R=1 erasure recovery via correct_in_place");
+        assert_eq!(rep.num_errors, 0);
+        assert_eq!(rep.num_erasures, 1);
+        assert_eq!(stripe[2], orig[2]);
+    }
+
+    #[test]
+    fn test_update_parity_single_delta_and_batch_matches_full_encode() {
+        for &(k, r, s) in &[(10u32, 4u32, 923usize), (16, 6, 307), (300, 20, 514)] {
+            let plan = Plan::create(k, r, s, Options::default()).unwrap();
+            let mut scratch = Scratch::for_plan(&plan, s).unwrap();
+            let mut data: Vec<Vec<u8>> = (0..k as usize)
+                .map(|i| (0..s).map(|j| ((i * 31 + j * 17 + 5) & 0xFF) as u8).collect())
+                .collect();
+            let mut parity: Vec<Vec<u8>> = (0..r as usize).map(|_| vec![0u8; s]).collect();
+            plan.encode(&data, &mut parity, &mut scratch).unwrap();
+
+            // 1. update_parity (single replacement)
+            let new0: Vec<u8> = (0..s).map(|j| ((j * 53 + 99) & 0xFF) as u8).collect();
+            plan.update_parity(0, &data[0], &new0, &mut parity, &mut scratch).unwrap();
+            data[0] = new0;
+
+            // 2. update_parity_delta (single precomputed XOR delta)
+            let new3: Vec<u8> = (0..s).map(|j| ((j * 71 + 19) & 0xFF) as u8).collect();
+            let delta3: Vec<u8> = data[3].iter().zip(&new3).map(|(a, b)| a ^ b).collect();
+            plan.update_parity_delta(3, &delta3, &mut parity, &mut scratch).unwrap();
+            data[3] = new3;
+
+            // 3. update_parity_batch (mixed Replace + Delta in ascending index order)
+            let idx_a = 1usize;
+            let idx_b = (k as usize) - 1;
+            let new_a: Vec<u8> = (0..s).map(|j| ((j * 13 + 211) & 0xFF) as u8).collect();
+            let new_b: Vec<u8> = (0..s).map(|j| ((j * 97 + 43) & 0xFF) as u8).collect();
+            let delta_b: Vec<u8> = data[idx_b].iter().zip(&new_b).map(|(a, b)| a ^ b).collect();
+            {
+                let batch = [
+                    ParityUpdate::Replace {
+                        original_index: idx_a as u32,
+                        old_data: &data[idx_a],
+                        new_data: &new_a,
+                    },
+                    ParityUpdate::Delta {
+                        original_index: idx_b as u32,
+                        delta: &delta_b,
+                    },
+                ];
+                plan.update_parity_batch(&batch, &mut parity, &mut scratch).unwrap();
+            }
+            data[idx_a] = new_a;
+            data[idx_b] = new_b;
+
+            let mut expected_parity: Vec<Vec<u8>> = (0..r as usize).map(|_| vec![0u8; s]).collect();
+            plan.encode(&data, &mut expected_parity, &mut scratch).unwrap();
+            assert_eq!(parity, expected_parity, "mismatch for {k}+{r} S={s}");
+        }
     }
 }

@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
 
-"""Zero-dependency x86-64 ELF ISA purity, COMDAT/init_array, Diag-OFF & 33-symbol ABI auditor.
+"""Zero-dependency x86-64 & ARM64 ELF ISA purity, spill, COMDAT/init_array, Diag-OFF & 38-symbol ABI auditor.
 
 Reads the build-configured ``cheetah_isa_manifest.json`` emitted by ``CMakeLists.txt``
 (BUG-30) and verifies every object and linked ELF artifact against Cheetah's strict
@@ -26,9 +26,9 @@ per-TU ISA isolation and public C ABI contracts (BUG-28, BUG-29, BUG-30):
      (zero GFNI/BMI/POPCNT/FMA/F16C/AVX512CD/VBMI*/VNNI/IFMA/BF16/FP16/VAES/VPCLMULQDQ),
      and ``avx512_gfni`` (zero FMA/F16C/AVX512CD/VBMI*/VNNI/IFMA/BF16/FP16/VAES/VPCLMULQDQ;
      runtime CPUID uniformly gates AVX-512 tiers on ``AVX512F+DQ+BW+VL`` across compilers).
-3. Exact 33/33 public C ABI symbol audit:
+3. Exact 38/38 public C ABI symbol audit (33 CHEETAH_1.0 + 5 CHEETAH_1.1):
    - Cross-checks ``include/cheetah.h`` ``CHEETAH_EXPORT`` declarations against
-     ``CMakeLists.txt`` ``_cheetah_exported_symbols`` (exact 33 symbols).
+     ``CMakeLists.txt`` ``_cheetah_exported_symbols`` (exact 38 symbols).
    - When ``libcheetah.so`` is present (or ``--require-shared``), verifies dynamic exports
      match 1-to-1 with zero extra/non-``cheetah_*`` exports and zero GNU IFUNC leaks.
 4. Hooks-OFF / Pool-Diag-OFF symbol hygiene (auto-detected from ``CMakeCache.txt`` or
@@ -49,12 +49,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+_REPO_ROOT_DEFAULT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT_DEFAULT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT_DEFAULT / "scripts"))
+import verify_simd_spills  # type: ignore[import-not-found]
 
 # ---------------------------------------------------------------------------
 # x86-64 Instruction & Raw-Byte Decoding Helpers
@@ -175,11 +182,53 @@ LIBSTDCPP_RNG_SYM_RE = re.compile(
 LIBGCC_UNWIND_SYM_RE = re.compile(
     r"^_Unwind_(?:RaiseException(?:_Phase2)?|ForcedUnwind(?:_Phase2)?|Resume(?:_or_Rethrow)?|Backtrace)$"
 )
+LIBGCC_AARCH64_LSE_STUB_RE = re.compile(
+    r"^__aarch64_(?:cas|swp|ldadd|ldclr|ldeor|ldset)(?:1|2|4|8|16)_(?:relax|acq|rel|acq_rel)$"
+)
+
+# ARM64 disassembly instruction line (`   1040: 6e221c20   eor v0.16b, v1.16b, v2.16b`)
+ARM64_INSN_WORD_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\s+(.*)$"
+)
+ARM64_INSN_BYTES_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2}){3})\s+(.*)$"
+)
+
+# Strictly forbidden extensions in ARMv8.0-A (+simd+nosve+nocrypto+nosha3) baseline & NEON TUs:
+ARM64_SVE_REG_RE = re.compile(
+    r"\bz(?:[0-9]|[12][0-9]|3[01])\.[bhsdq]\b|\bp(?:[0-9]|1[0-5])(?:/[zm]|\.[bhsdq])\b|\b(?:za|zt0)\b",
+    re.IGNORECASE,
+)
+ARM64_SVE_MNEM_RE = re.compile(
+    r"^(?:cnt[bhwd]|inc[bhwdp]|dec[bhwdp]|rdvl|addvl|addpl|ptrue|ptrues|pfalse|pfirst|pnext|ptest|"
+    r"while(?:lt|le|lo|ls|gt|ge|hi|hs)|smstart|smstop|ld[1-4][bhwd]|st[1-4][bhwd]|ldff1[bhwd]|ldnf1[bhwd])$"
+)
+ARM64_SHA3_MNEM_RE = re.compile(r"^(?:eor3|bcax|rax1|xar)$")
+ARM64_CRYPTO_MNEM_RE = re.compile(
+    r"^(?:aese|aesd|aesmc|aesimc|"
+    r"sha1(?:c|p|m|h|su0|su1)|sha256(?:h|h2|su0|su1)|sha512(?:h|h2|su0|su1)|"
+    r"sm3(?:ss1|tt1a|tt1b|tt2a|tt2b|partw1|partw2)|sm4(?:e|ekey))$"
+)
+ARM64_PMULL64_OPERAND_RE = re.compile(r"\.(?:1q|1d|2d)\b", re.IGNORECASE)
+ARM64_CRC32_MNEM_RE = re.compile(r"^crc32c?[bhwx]$")
+ARM64_LSE_MNEM_RE = re.compile(
+    r"^(?:cas|casa|casal|casl|casb|cash|casab|casalb|caslb|casah|casalh|caslh|"
+    r"casp|caspa|caspal|caspl|"
+    r"swp|swpa|swpal|swpl|swpb|swph|swpab|swpalb|swplb|swpah|swpalh|swplh|"
+    r"ld(?:add|clr|eor|set|smax|smin|umax|umin)(?:a|al|l)?[bh]?|"
+    r"st(?:add|clr|eor|set|smax|smin|umax|umin)l?[bh]?)$"
+)
+ARM64_V81PLUS_SIMD_MNEM_RE = re.compile(
+    r"^(?:sqrdmlah|sqrdmlsh|udot|sdot|usdot|sudot|smmla|ummla|usmmla|"
+    r"bfdot|bfmmla|bfmlalb|bfmlalt|bfcvt|bfcvtn|bfcvtn2|fjcvtzs)$"
+)
 
 def is_allowed_static_runtime_insn(base_sym: str, mnem: str) -> bool:
     if mnem in ("rdrand", "rdseed") and LIBSTDCPP_RNG_SYM_RE.match(base_sym):
         return True
     if mnem in ("rdsspd", "rdsspq", "incsspd", "incsspq") and LIBGCC_UNWIND_SYM_RE.match(base_sym):
+        return True
+    if ARM64_LSE_MNEM_RE.match(mnem) and LIBGCC_AARCH64_LSE_STUB_RE.match(base_sym):
         return True
     return False
 
@@ -394,6 +443,36 @@ def check_instruction(
 # Manifest & Export Extraction (BUG-28, BUG-30)
 # ---------------------------------------------------------------------------
 
+def check_arm64_instruction(
+    tier: str, raw_word: Optional[int], mnem: str, code: str
+) -> Optional[str]:
+    """Enforce strict ARMv8.0-A (+simd+nosve+nocrypto+nosha3) purity on baseline and neon TUs."""
+    if tier not in ("baseline", "neon"):
+        return f"invalid tier '{tier}' for ARM64 object"
+    low_mnem = mnem.lower()
+    if low_mnem in ("udf", ".inst", ".word", ".byte", "(bad)", "<unknown>"):
+        return f"undecodable/undefined ARM64 instruction '{mnem}'"
+    if ARM64_SVE_REG_RE.search(code) or ARM64_SVE_MNEM_RE.match(low_mnem):
+        return f"forbidden SVE/SVE2/SME instruction '{mnem}' in {tier} ARMv8.0-A TU"
+    if ARM64_SHA3_MNEM_RE.match(low_mnem):
+        return f"forbidden ARMv8.2-A +sha3 instruction '{mnem}' in {tier} ARMv8.0-A TU"
+    if ARM64_CRYPTO_MNEM_RE.match(low_mnem):
+        return f"forbidden +crypto (AES/SHA/SM3/SM4) instruction '{mnem}' in {tier} ARMv8.0-A TU"
+    if low_mnem in ("pmull", "pmull2"):
+        # 8x8->16-bit pmull/pmull2 (.8h/.8b/.16b, size=00: 0x0e20e000 / 0x4e20e000) is baseline ARMv8.0-A ASIMD.
+        # 64x64->128-bit pmull/pmull2 (.1q/.1d/.2d, size=11: 0x0ee0e000 / 0x4ee0e000) requires optional FEAT_PMULL (+crypto).
+        is_pmull64_enc = (raw_word is not None) and ((raw_word & 0xBFFFE000) == 0x0EE0E000)
+        if is_pmull64_enc or ARM64_PMULL64_OPERAND_RE.search(code):
+            return f"forbidden +crypto 64-bit '{mnem}' (.1q/.1d/.2d FEAT_PMULL) in {tier} ARMv8.0-A TU"
+    if ARM64_CRC32_MNEM_RE.match(low_mnem):
+        return f"forbidden optional CRC32 instruction '{mnem}' in {tier} ARMv8.0-A TU"
+    if ARM64_LSE_MNEM_RE.match(low_mnem):
+        return f"forbidden ARMv8.1-A LSE atomic instruction '{mnem}' in {tier} ARMv8.0-A TU"
+    if ARM64_V81PLUS_SIMD_MNEM_RE.match(low_mnem):
+        return f"forbidden ARMv8.1+ SIMD extension '{mnem}' in {tier} ARMv8.0-A TU"
+    return None
+
+
 def load_isa_manifest(manifest_path: Path) -> Tuple[str, Dict[str, str]]:
     """Load build-generated cheetah_isa_manifest.json -> (arch, {rel_src_path: tier})."""
     if not manifest_path.is_file():
@@ -505,64 +584,157 @@ def object_rel_source(search_root: Path, obj_path: Path) -> str:
     return rel
 
 
+def find_readelf_tool(arch: str = "x86_64") -> str:
+    cands = (
+        ("aarch64-linux-gnu-readelf", "readelf", "llvm-readelf-20", "llvm-readelf")
+        if arch == "arm64"
+        else ("readelf", "llvm-readelf-20", "llvm-readelf")
+    )
+    for c in cands:
+        p = shutil.which(c)
+        if p:
+            return p
+    raise RuntimeError(f"Required readelf tool not found (tried {cands})")
+
+
+def find_nm_tool(arch: str = "x86_64") -> str:
+    cands = (
+        ("aarch64-linux-gnu-nm", "nm", "llvm-nm-20", "llvm-nm")
+        if arch == "arm64"
+        else ("nm", "llvm-nm-20", "llvm-nm")
+    )
+    for c in cands:
+        p = shutil.which(c)
+        if p:
+            return p
+    raise RuntimeError(f"Required nm tool not found (tried {cands})")
+
+
 def verify_x86_64_elf(path: Path) -> bool:
-    hdr = run_cmd(["readelf", "-h", str(path)])
+    em = verify_simd_spills.detect_elf_machine(path)
+    if em is not None:
+        return em == verify_simd_spills.EM_X86_64
+    hdr = run_cmd([find_readelf_tool("x86_64"), "-h", str(path)])
     return "Advanced Micro Devices X86-64" in hdr or "X86-64" in hdr
+
+
+def verify_arm64_elf(path: Path) -> bool:
+    em = verify_simd_spills.detect_elf_machine(path)
+    if em is not None:
+        return em == verify_simd_spills.EM_AARCH64
+    hdr = run_cmd([find_readelf_tool("arm64"), "-h", str(path)])
+    return "AArch64" in hdr
+
+
+def parse_arm64_disasm_line(line: str) -> Optional[Tuple[int, str, str]]:
+    """Parse an ARM64 objdump/llvm-objdump line -> (raw_u32_word, mnem, clean_code)."""
+    mw = ARM64_INSN_WORD_RE.match(line)
+    if mw:
+        raw_word = int(mw.group(1), 16)
+        rest = mw.group(2)
+    else:
+        mb = ARM64_INSN_BYTES_RE.match(line)
+        if not mb:
+            return None
+        b = [int(x, 16) for x in mb.group(1).split()]
+        raw_word = struct.unpack("<I", bytes(b))[0]
+        rest = mb.group(2)
+    code = rest.split("//")[0].split(";")[0].split("<")[0].strip()
+    toks = code.split()
+    mnem = toks[0].lower() if toks else ""
+    return (raw_word, mnem, code)
 
 
 # ---------------------------------------------------------------------------
 # Audit Routines
 # ---------------------------------------------------------------------------
 
-def audit_object(obj_path: Path, rel_src: str, tier: str, errors: List[str], verbose: bool) -> Tuple[int, int]:
-    if not verify_x86_64_elf(obj_path):
-        errors.append(f"{rel_src}: expected x86-64 ELF object")
-        return 0, 0
+def audit_object(
+    obj_path: Path, rel_src: str, tier: str, errors: List[str], verbose: bool, arch: str = "x86_64"
+) -> Tuple[int, int]:
+    if arch == "arm64":
+        if not verify_arm64_elf(obj_path):
+            errors.append(f"{rel_src}: expected ARM64 (AArch64) ELF object")
+            return 0, 0
+    else:
+        if not verify_x86_64_elf(obj_path):
+            errors.append(f"{rel_src}: expected x86-64 ELF object")
+            return 0, 0
 
-    sec = run_cmd(["readelf", "-SW", str(obj_path)])
+    readelf_bin = find_readelf_tool(arch)
+    sec = run_cmd([readelf_bin, "-SW", str(obj_path)])
     if re.search(r"\.(?:gnu\.lto_|llvm\.lto)\S*", sec):
         errors.append(f"{rel_src} ({tier}): contains LTO bitcode section (.gnu.lto_/.llvm.lto)")
     if re.search(r"\.(?:init_array|ctors)\b", sec):
         errors.append(f"{rel_src} ({tier}): contains static constructor (.init_array/.ctors)")
 
     if tier != "baseline":
-        grp = run_cmd(["readelf", "-gW", str(obj_path)])
+        grp = run_cmd([readelf_bin, "-gW", str(obj_path)])
         for line in grp.splitlines():
             if ".text" in line:
                 errors.append(f"{rel_src} ({tier}): executable .text COMDAT group: {line.strip()}")
                 break
-        syms = run_cmd(["readelf", "-Ws", str(obj_path)])
+        syms = run_cmd([readelf_bin, "-Ws", str(obj_path)])
         for line in syms.splitlines():
             parts = line.split()
             if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
                 errors.append(f"{rel_src} ({tier}): weak/unique FUNC symbol: {line.strip()}")
                 break
 
-    dis = run_cmd(["objdump", "-d", "--show-raw-insn", "--insn-width=16", str(obj_path)])
-    insn_count = 0
-    bad_count = 0
-    for line in dis.splitlines():
-        m = INSN_RE.match(line)
-        if not m:
-            continue
-        raw = [int(b, 16) for b in m.group(1).split()]
-        code = m.group(2).split("#")[0].split("<")[0].strip()
-        mnem = parse_mnemonic(code)
-        if not mnem:
-            continue
-        if mnem in ("(bad)", ".byte"):
-            bad_count += 1
-            if bad_count <= 5:
-                errors.append(f"{rel_src} ({tier}): undecodable instruction '{mnem}': {line.strip()}")
-            continue
-        insn_count += 1
-        reason = check_instruction(
-            tier, raw, mnem, code, allow_xgetbv=(rel_src == "src/cheetah_cpu.cpp")
+    objdump_bin = verify_simd_spills.find_objdump_for_target(obj_path)
+    if arch == "arm64":
+        dis = run_cmd([objdump_bin, "-d", str(obj_path)])
+        insn_count = 0
+        bad_count = 0
+        for line in dis.splitlines():
+            parsed = parse_arm64_disasm_line(line)
+            if parsed is None:
+                continue
+            raw_word, mnem, code = parsed
+            if not mnem:
+                continue
+            if mnem in ("(bad)", ".byte", ".word", ".inst", "<unknown>"):
+                bad_count += 1
+                if bad_count <= 5:
+                    errors.append(f"{rel_src} ({tier}): undecodable ARM64 instruction '{mnem}': {line.strip()}")
+                continue
+            insn_count += 1
+            reason = check_arm64_instruction(tier, raw_word, mnem, code)
+            if reason is not None:
+                bad_count += 1
+                if bad_count <= 5:
+                    errors.append(f"{rel_src} ({tier}): {reason}: {line.strip()}")
+    else:
+        objdump_cmd = (
+            [objdump_bin, "-d", "--show-raw-insn", str(obj_path)]
+            if "llvm-objdump" in Path(objdump_bin).name
+            else [objdump_bin, "-d", "--show-raw-insn", "--insn-width=16", str(obj_path)]
         )
-        if reason is not None:
-            bad_count += 1
-            if bad_count <= 5:
-                errors.append(f"{rel_src} ({tier}): {reason}: {line.strip()}")
+        dis = run_cmd(objdump_cmd)
+        insn_count = 0
+        bad_count = 0
+        for line in dis.splitlines():
+            m = INSN_RE.match(line)
+            if not m:
+                continue
+            raw = [int(b, 16) for b in m.group(1).split()]
+            code = m.group(2).split("#")[0].split("<")[0].strip()
+            mnem = parse_mnemonic(code)
+            if not mnem:
+                continue
+            if mnem in ("(bad)", ".byte"):
+                bad_count += 1
+                if bad_count <= 5:
+                    errors.append(f"{rel_src} ({tier}): undecodable instruction '{mnem}': {line.strip()}")
+                continue
+            insn_count += 1
+            reason = check_instruction(
+                tier, raw, mnem, code, allow_xgetbv=(rel_src == "src/cheetah_cpu.cpp")
+            )
+            if reason is not None:
+                bad_count += 1
+                if bad_count <= 5:
+                    errors.append(f"{rel_src} ({tier}): {reason}: {line.strip()}")
 
     if insn_count == 0:
         errors.append(f"{rel_src} ({tier}): decoded 0 machine instructions (empty/corrupt/slim-LTO object?)")
@@ -572,15 +744,16 @@ def audit_object(obj_path: Path, rel_src: str, tier: str, errors: List[str], ver
     return insn_count, bad_count
 
 
-def audit_diag_off_symbols(artifacts: Iterable[Path], errors: List[str]) -> int:
+def audit_diag_off_symbols(artifacts: Iterable[Path], errors: List[str], arch: str = "x86_64") -> int:
+    nm_bin = find_nm_tool(arch)
     checked = 0
     for art in artifacts:
         if not art.is_file():
             continue
         checked += 1
-        out = run_cmd(["nm", "-C", str(art)])
+        out = run_cmd([nm_bin, "-C", str(art)])
         if art.suffix == ".so" or ".so." in art.name:
-            out += "\n" + run_cmd(["nm", "-D", "-C", str(art)])
+            out += "\n" + run_cmd([nm_bin, "-D", "-C", str(art)])
         hits = [ln.strip() for ln in out.splitlines() if POOL_DIAG_SYMBOL_RE.search(ln)]
         for h in hits[:5]:
             errors.append(f"Pool-Diag-OFF violation in {art.name}: {h}")
@@ -607,7 +780,8 @@ def audit_shared_library(
             f"include/cheetah.h, found {len(header_exports)}"
         )
 
-    nm_dyn = run_cmd(["nm", "-D", "--with-symbol-versions", "--defined-only", str(so_path)])
+    nm_bin = find_nm_tool("arm64" if verify_arm64_elf(so_path) else "x86_64")
+    nm_dyn = run_cmd([nm_bin, "-D", "--with-symbol-versions", "--defined-only", str(so_path)])
     defined_cheetah: List[str] = []
     non_cheetah: List[str] = []
     version_errors: List[str] = []
@@ -657,17 +831,72 @@ def audit_linked_elf(
     xgetbv_objs: Sequence[Path],
     errors: List[str],
     verbose: bool,
+    arch: str = "x86_64",
 ) -> int:
-    if not verify_x86_64_elf(elf_path):
-        errors.append(f"{elf_path.name}: expected x86-64 ELF binary")
-        return 0
+    if arch == "arm64":
+        if not verify_arm64_elf(elf_path):
+            errors.append(f"{elf_path.name}: expected ARM64 (AArch64) ELF binary")
+            return 0
+    else:
+        if not verify_x86_64_elf(elf_path):
+            errors.append(f"{elf_path.name}: expected x86-64 ELF binary")
+            return 0
+
+    nm_bin = find_nm_tool(arch)
+    objdump_bin = verify_simd_spills.find_objdump_for_target(elf_path)
+
+    if arch == "arm64":
+        dis = run_cmd([objdump_bin, "-d", "-C", str(elf_path)])
+        cur_sym = ""
+        insn_count = 0
+        leaks = 0
+        for line in dis.splitlines():
+            mh = SYM_HDR_RE.match(line)
+            if mh:
+                cur_sym = mh.group(1)
+                continue
+            if (
+                cur_sym.endswith("@plt")
+                or cur_sym.startswith("$d")
+                or cur_sym in (
+                    "_init", "_fini", "_start", "__libc_csu_init", "__libc_csu_fini",
+                    "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux",
+                    "frame_dummy", "call_weak_fn", "_dl_relocate_static_pie",
+                )
+            ):
+                continue
+            parsed = parse_arm64_disasm_line(line)
+            if parsed is None:
+                continue
+            raw_word, mnem, code = parsed
+            if not mnem:
+                continue
+            if mnem in ("(bad)", ".byte", ".word", ".inst", "<unknown>"):
+                leaks += 1
+                if leaks <= 5:
+                    errors.append(f"{elf_path.name}: undecodable ARM64 instruction '{mnem}' in <{cur_sym}>: {line.strip()}")
+                continue
+            insn_count += 1
+            base_sym = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
+            if is_allowed_static_runtime_insn(base_sym, mnem):
+                continue
+            reason = check_arm64_instruction("baseline", raw_word, mnem, code)
+            if reason is not None:
+                leaks += 1
+                if leaks <= 5:
+                    errors.append(f"{elf_path.name}: {reason} in <{cur_sym}>: {line.strip()}")
+        if insn_count == 0:
+            errors.append(f"{elf_path.name}: decoded 0 machine instructions in linked ARM64 ELF")
+        if verbose:
+            print(f"  [LINKED ELF ] {elf_path.name:54s} insns={insn_count:7d} leaks={leaks}")
+        return insn_count
 
     allowed_simd_syms: Set[str] = set()
     allowed_evex_syms: Set[str] = set()
     allowed_xgetbv_syms: Set[str] = set()
     for tier, objs in simd_objs_by_tier.items():
         for obj in objs:
-            nm_out = run_cmd(["nm", "-C", "--defined-only", str(obj)])
+            nm_out = run_cmd([nm_bin, "-C", "--defined-only", str(obj)])
             for line in nm_out.splitlines():
                 parts = line.split(None, 2)
                 if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
@@ -675,13 +904,18 @@ def audit_linked_elf(
                     if tier in ("avx512", "avx512_gfni"):
                         allowed_evex_syms.add(parts[2])
     for obj in xgetbv_objs:
-        nm_out = run_cmd(["nm", "-C", "--defined-only", str(obj)])
+        nm_out = run_cmd([nm_bin, "-C", "--defined-only", str(obj)])
         for line in nm_out.splitlines():
             parts = line.split(None, 2)
             if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
                 allowed_xgetbv_syms.add(parts[2])
 
-    dis = run_cmd(["objdump", "-d", "-C", "--show-raw-insn", "--insn-width=16", str(elf_path)])
+    objdump_cmd = (
+        [objdump_bin, "-d", "-C", "--show-raw-insn", str(elf_path)]
+        if "llvm-objdump" in Path(objdump_bin).name
+        else [objdump_bin, "-d", "-C", "--show-raw-insn", "--insn-width=16", str(elf_path)]
+    )
+    dis = run_cmd(objdump_cmd)
     cur_sym = ""
     insn_count = 0
     leaks = 0
@@ -825,21 +1059,70 @@ def run_self_test() -> int:
         r = check_instruction(tier, raw, mnem, code)
         if r is None:
             failures.append(f"FALSE NEGATIVE ({tier}, {mnem}): escaped audit!")
+
+    arm64_must_pass = [
+        ("baseline", 0x6E221C20, "eor", "eor v0.16b, v1.16b, v2.16b"),
+        ("neon", 0x4E020020, "tbl", "tbl v0.16b, { v1.16b }, v2.16b"),
+        ("neon", 0x0E22E023, "pmull", "pmull v3.8h, v1.8b, v2.8b"),
+        ("neon", 0x4E22E024, "pmull2", "pmull2 v4.8h, v1.16b, v2.16b"),
+        ("baseline", 0x0E22E023, "pmull", "pmull v3.8h, v1.8b, v2.8b"),
+        ("baseline", 0xD65F03C0, "ret", "ret"),
+    ]
+    arm64_must_fail = [
+        ("baseline", 0x0EE2E020, "pmull", "pmull v0.1q, v1.1d, v2.1d"),
+        ("neon", 0x4EE2E020, "pmull2", "pmull2 v0.1q, v1.2d, v2.2d"),
+        ("neon", 0x4E284820, "aese", "aese v0.16b, v1.16b"),
+        ("neon", 0x5E024020, "sha256h", "sha256h q0, q1, v2.4s"),
+        ("neon", 0xCE020820, "eor3", "eor3 v0.16b, v1.16b, v2.16b, v3.16b"),
+        ("neon", 0xCE220820, "bcax", "bcax v0.16b, v1.16b, v2.16b, v3.16b"),
+        ("neon", 0xCE820420, "xar", "xar v0.2d, v1.2d, v2.2d, #1"),
+        ("neon", 0x04203000, "eor", "eor z0.d, z0.d, z1.d"),
+        ("baseline", 0x2518E3E0, "ptrue", "ptrue p0.b"),
+        ("baseline", 0x1AC15000, "crc32cb", "crc32cb w0, w0, w1"),
+        ("baseline", 0xC8E1FC20, "casal", "casal x1, x0, [x1]"),
+        ("baseline", 0xF8E10020, "ldaddal", "ldaddal x1, x0, [x1]"),
+        ("neon", 0x6E829420, "udot", "udot v0.4s, v1.16b, v2.16b"),
+        ("neon", 0x4E82A420, "smmla", "smmla v0.4s, v1.16b, v2.16b"),
+        ("neon", 0x6E42EC20, "bfmmla", "bfmmla v0.4s, v1.8h, v2.8h"),
+    ]
+    for tier, word, mnem, code in arm64_must_pass:
+        r = check_arm64_instruction(tier, word, mnem, code)
+        if r is not None:
+            failures.append(f"ARM64 FALSE POSITIVE ({tier}, {mnem}): {r}")
+    for tier, word, mnem, code in arm64_must_fail:
+        r = check_arm64_instruction(tier, word, mnem, code)
+        if r is None:
+            failures.append(f"ARM64 FALSE NEGATIVE ({tier}, {mnem}): escaped audit!")
+    if not is_allowed_static_runtime_insn("__aarch64_ldadd4_acq_rel", "ldaddal"):
+        failures.append("ARM64 FALSE POSITIVE (__aarch64_ldadd4_acq_rel outline-atomics stub)")
+    if is_allowed_static_runtime_insn("cheetah_plan_encode", "ldaddal"):
+        failures.append("ARM64 FALSE NEGATIVE (cheetah_plan_encode must never allow LSE ldaddal)")
+
+    # Verify non-vmov* EVEX ZMM spill/reload detection (vpcompressb store + vpxorq reload inside hot loop)
+    evex_non_vmov_spill_asm = """
+cheetah_avx512.o:     file format elf64-x86-64
+0000000000001000 <non_vmov_zmm_spill_loop>:
+    1000: 62 f2 7d 48 63 44 24 01  vpcompressb %zmm0,0x40(%rsp)
+    1008: 62 f1 75 48 ef 4c 24 01  vpxorq 0x40(%rsp),%zmm1,%zmm1
+    1010: 48 ff c9                 dec    %rcx
+    1013: 75 eb                    jne    1000 <non_vmov_zmm_spill_loop>
+    1015: c3                       ret
+"""
+    if len(verify_simd_spills.analyze_disassembly_text(evex_non_vmov_spill_asm, "cheetah_avx512.o")) < 2:
+        failures.append("SPILL FALSE NEGATIVE (non-vmov* vpcompressb + vpxorq %zmm spill loop)")
+
     if failures:
         print("FAIL: audit_isa.py self-test failed:", file=sys.stderr)
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         return 1
-    print(f"PASS: audit_isa.py self-test ({len(must_pass)} positive + {len(must_fail)} negative fixtures)")
+    tot_pos = len(must_pass) + len(arm64_must_pass)
+    tot_neg = len(must_fail) + len(arm64_must_fail)
+    print(f"PASS: audit_isa.py self-test ({tot_pos} positive + {tot_neg} negative x86-64/ARM64 fixtures + spill check)")
     return 0
 
 
 def run_audit(args: argparse.Namespace) -> int:
-    for tool in ("objdump", "readelf", "nm"):
-        if shutil.which(tool) is None:
-            print(f"ERROR: required binutils tool '{tool}' not found on PATH", file=sys.stderr)
-            return 2
-
     build_dir = args.build_dir.resolve()
     source_dir = args.source_dir.resolve()
     if not build_dir.is_dir():
@@ -850,30 +1133,52 @@ def run_audit(args: argparse.Namespace) -> int:
         args.manifest.resolve() if args.manifest else (build_dir / "cheetah_isa_manifest.json")
     )
     arch, src_to_tier = load_isa_manifest(manifest_path)
-    if arch != "x86_64":
+    if arch == "aarch64":
+        arch = "arm64"
+    if arch not in ("x86_64", "arm64"):
         print(
-            f"ERROR: manifest arch is '{arch}' (this ELF ISA auditor targets x86_64 builds)",
+            f"ERROR: manifest arch is '{arch}' (this ELF ISA auditor targets x86_64 and arm64 builds)",
             file=sys.stderr,
         )
         return 2
+
+    # Ensure required binutils exist for target arch
+    _ = find_readelf_tool(arch)
+    _ = find_nm_tool(arch)
 
     expected_by_tier: Dict[str, Set[str]] = {}
     for rel_src, tier in src_to_tier.items():
         expected_by_tier.setdefault(tier, set()).add(rel_src)
 
-    if len(expected_by_tier.get("baseline", set())) < 10:
+    min_baseline = 8 if arch == "arm64" else 10
+    if len(expected_by_tier.get("baseline", set())) < min_baseline:
         print(
-            f"ERROR: expected >=10 baseline TUs in {manifest_path}, got "
+            f"ERROR: expected >={min_baseline} baseline TUs in {manifest_path}, got "
             f"{len(expected_by_tier.get('baseline', set()))}",
             file=sys.stderr,
         )
         return 2
-    if expected_by_tier.get("neon"):
+    if arch == "arm64" and len(expected_by_tier.get("neon", set())) < 1:
+        print(f"ERROR: expected >=1 neon TU in arm64 manifest {manifest_path}", file=sys.stderr)
+        return 2
+    if arch == "x86_64" and expected_by_tier.get("neon"):
         print(
             f"ERROR: unexpected NEON TUs in x86_64 manifest: {sorted(expected_by_tier['neon'])}",
             file=sys.stderr,
         )
         return 2
+    if arch == "arm64":
+        x86_tiers_present = {
+            t: sorted(expected_by_tier[t])
+            for t in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni")
+            if expected_by_tier.get(t)
+        }
+        if x86_tiers_present:
+            print(
+                f"ERROR: unexpected x86-64 SIMD TUs in arm64 manifest: {x86_tiers_present}",
+                file=sys.stderr,
+            )
+            return 2
 
     search_root, objs = discover_cheetah_objects(build_dir, args.config)
     if not objs:
@@ -893,10 +1198,13 @@ def run_audit(args: argparse.Namespace) -> int:
         if tier is None:
             errors.append(f"Unclassified library object file (not in cheetah_isa_manifest.json): {rel_src}")
             continue
-        if tier == "neon":
+        if arch == "x86_64" and tier == "neon":
             errors.append(f"Unexpected NEON object in x86_64 build: {rel_src}")
             continue
-        insns, _ = audit_object(obj, rel_src, tier, errors, args.verbose)
+        if arch == "arm64" and tier not in ("baseline", "neon"):
+            errors.append(f"Unexpected x86-64 SIMD object ({tier}) in arm64 build: {rel_src}")
+            continue
+        insns, _ = audit_object(obj, rel_src, tier, errors, args.verbose, arch=arch)
         total_insns += insns
         seen_sources.add(rel_src)
         counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
@@ -905,10 +1213,21 @@ def run_audit(args: argparse.Namespace) -> int:
         if tier != "baseline":
             simd_objs_by_tier.setdefault(tier, []).append(obj)
 
-    expected_all = set(src_to_tier.keys()) - expected_by_tier.get("neon", set())
+    expected_all = set(src_to_tier.keys())
+    if arch == "x86_64":
+        expected_all -= expected_by_tier.get("neon", set())
     missing_objs = sorted(expected_all - seen_sources)
     if missing_objs:
         errors.append(f"Missing expected manifested objects in {search_root}: {missing_objs}")
+
+    # Hot-loop SIMD vector stack-spill gate (%zmm on AVX-512, q0..q31 on ARM64 NEON leaf TUs)
+    spill_targets: List[Path] = []
+    for stier in ("avx512", "avx512_gfni", "neon"):
+        spill_targets.extend(simd_objs_by_tier.get(stier, []))
+    if spill_targets:
+        sp_ok, _, sp_errs, _ = verify_simd_spills.audit_targets(spill_targets)
+        if not sp_ok:
+            errors.extend(sp_errs)
 
     # Pool-Diag-OFF symbol hygiene check
     diag_off = args.hooks_off or (detect_pool_diag_off(build_dir) is True)
@@ -920,7 +1239,7 @@ def run_audit(args: argparse.Namespace) -> int:
         for p in (a_path, so_path):
             if p is not None:
                 arts.append(p)
-        diag_checked = audit_diag_off_symbols(arts, errors)
+        diag_checked = audit_diag_off_symbols(arts, errors, arch=arch)
 
     # Exact 33/33 public C ABI header/CMake + libcheetah.so audit
     header_exports = parse_header_exports(source_dir / "include" / "cheetah.h")
@@ -977,18 +1296,19 @@ def run_audit(args: argparse.Namespace) -> int:
 
     linked_audited = 0
     for elf in linked_targets:
-        audit_linked_elf(elf, simd_objs_by_tier, xgetbv_objs, errors, args.verbose)
+        audit_linked_elf(elf, simd_objs_by_tier, xgetbv_objs, errors, args.verbose, arch=arch)
         linked_audited += 1
 
+    arch_label = "ARM64 (ARMv8.0-A)" if arch == "arm64" else "x86-64"
     if errors:
-        print(f"FAIL: Cheetah x86-64 ELF ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
+        print(f"FAIL: Cheetah {arch_label} ELF ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
     tier_summary = ", ".join(
         f"{t}={counts_by_tier.get(t, 0)}"
-        for t in ("baseline", "ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni")
+        for t in ("baseline", "ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni", "neon")
         if counts_by_tier.get(t, 0) > 0
     )
     abi_msg = (
@@ -998,8 +1318,8 @@ def run_audit(args: argparse.Namespace) -> int:
     )
     diag_msg = f"diag_off=verified({diag_checked} arts)" if diag_off else "diag_off=skipped(diag_on)"
     print(
-        f"PASS: Cheetah x86-64 ELF ISA audit clean ({build_dir}) — "
-        f"tiers[{tier_summary}], 0 .text COMDAT, 0 weak FUNC, 0 .init_array, "
+        f"PASS: Cheetah {arch_label} ELF ISA audit clean ({build_dir}) — "
+        f"tiers[{tier_summary}], 0 .text COMDAT, 0 weak FUNC, 0 .init_array, 0 hot-loop spills, "
         f"{diag_msg}, {abi_msg}, linked_elfs={linked_audited}, {total_insns:,} insns scanned."
     )
     return 0
@@ -1030,9 +1350,14 @@ def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
         if not obj_path.is_file():
             errors.append(f"Missing object file in --object-map: {obj_path}")
             continue
-        insns, _ = audit_object(obj_path, rel_src, tier, errors, verbose)
+        obj_arch = "arm64" if verify_arm64_elf(obj_path) else "x86_64"
+        insns, _ = audit_object(obj_path, rel_src, tier, errors, verbose, arch=obj_arch)
         total_insns += insns
         counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
+        if tier in ("avx512", "avx512_gfni", "neon"):
+            sp_ok, _, sp_errs, _ = verify_simd_spills.audit_targets([obj_path])
+            if not sp_ok:
+                errors.extend(sp_errs)
     if errors:
         print(f"FAIL: Object-map ISA audit found {len(errors)} violation(s):", file=sys.stderr)
         for err in errors:
@@ -1045,7 +1370,7 @@ def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Manifest-driven x86-64 ELF ISA purity & 33/33 C ABI symbol auditor for Cheetah."
+        description="Manifest-driven x86-64 & ARM64 ELF ISA purity, spill & 38/38 C ABI symbol auditor for Cheetah."
     )
     parser.add_argument(
         "build_dir_pos",

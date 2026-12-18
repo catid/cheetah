@@ -2,7 +2,7 @@
 
 Lean `v4.35.0-rc2` + Mathlib formalization of **Subfield-Collapsed Artin–Schreier Tower Lin–Chung–Han (LCH) Transforms (`PhiLCH16`, `PhiLCH32`) and Shard-Level Reed–Solomon Error/Erasure Decoding** adapted from [Cheetah-RS](https://github.com/catid/cheetah), prepared for submission to the [Palomar Registry](https://palomar-registry.org/) via [https://submit.palomar-registry.org/](https://submit.palomar-registry.org/).
 
-All `12` core definitions carry complete bodies (`0` definition `sorry`s), and all `21` advertised theorems in `Challenge.lean` (`comparator.json`) have complete symbolic proofs in `Solution.lean` (`TowerLchShardEc/*`) using only the standard Lean axioms (`propext`, `Quot.sound`, `Classical.choice`), with `sorry` confined strictly to the `21` theorem stubs in `Challenge.lean` and zero `native_decide`.
+All `12` core definitions carry complete bodies (`0` definition `sorry`s), and all `22` advertised theorems in `Challenge.lean` (`comparator.json`) have complete symbolic proofs in `Solution.lean` (`TowerLchShardEc/*`) using only the standard Lean axioms (`propext`, `Quot.sound`, `Classical.choice`), with `sorry` confined strictly to the `22` theorem stubs in `Challenge.lean` and zero `native_decide`.
 
 ## Mathematical Scope
 
@@ -14,7 +14,7 @@ All `12` core definitions carry complete bodies (`0` definition `sorry`s), and a
 - **Part II — Artin–Schreier Tower (`GF(2^8) → GF(2^16) → GF(2^32)`), `PhiLCH16` & `PhiLCH32` (`TowerLchShardEc/TowerPhiLch.lean`):**
   - Quadratic Artin–Schreier irreducibility of `X^2 + X + α` over `|F_8| = 256` under `Tr(α) = 1` and 1-XOR `256`-power Frobenius `u^256 = u + 1` (`artinSchreier_irreducible_and_frobenius`).
   - `PhiLCH16` seam composition `s_{8+r} = s_r ∘ s_8` on the 16-dimensional tower basis in `F_16`, unit normalization `ρ_j = κ_j = 1`, universal adjacent `GF(4)` radix-4 pairing across the `j = 7` seam, and exact stage-collapse equivalence `s_j(V_n) ⊆ F_8 ↔ n - j ≤ 8` (`phiLCH16_seam_and_subfield_collapse`).
-  - Quartic Artin–Schreier Frobenius (`v^256 = v + u`, `v^65536 = v + 1`), 24-element independence, exact characterization `W_24 = s_{16}^{-1}(F_8)` (`s_8(W_24) ⊆ F_16`, `s_{16}(W_24) ⊆ F_8`, `s_{16}(u v) = u ∉ F_8`), and `PhiLCH32` double subfield collapse on `W_24 ⊂ F_32` into `F_8` (`n - j ≤ 8`) and `F_16` (`n - j ≤ 16`) across all 24 stages (`phiLCH32_quartic_frobenius_and_W24_maps`, `phiLCH32_seam_and_double_subfield_collapse`).
+  - Quartic Artin–Schreier Frobenius (`v^256 = v + δ(β)` for `δ(β) ∈ {u, u + 1}`, `v^65536 = v + 1`), canonical `0x11D` / `α = 0x20` / `β = 0x2000` trace and half-trace `δ(0x2000) = u + 1` (`v^256 = v + u + 1`), 24-element independence, exact characterization `W_24 = s_{16}^{-1}(F_8)` (`s_8(W_24) ⊆ F_16`, `s_{16}(W_24) ⊆ F_8`, `s_{16}(u v) = u ∉ F_8`), and `PhiLCH32` double subfield collapse on `W_24 ⊂ F_32` into `F_8` (`n - j ≤ 8`) and `F_16` (`n - j ≤ 16`) across all 24 stages (`phiLCH32_quartic_frobenius_and_W24_maps`, `phiLCH32_seam_and_double_subfield_collapse`, `canonical_0x11D_0x20_0x2000_tower_frobenius`).
 - **Part III — Shard-Level Error/Erasure MDS Guarantees, GRS Duals & Syndrome-Only Equivalence (`TowerLchShardEc/ShardEcMds.lean`):**
   - Equivalence of `R × R` minor invertibility with `R ≤ N` and minimum nonzero codeword weight `≥ R + 1`, plus conditional exact attainment of minimum weight `R + 1` whenever `R < N` (`mdsParityCheck_minWeight_iff`).
   - Bounded-distance MDS uniqueness (`2 |E| + |I_er| ≤ R`) and multi-lane cross-lane zero-silent-miscorrection theorem (`bounded_distance_mds_unique`, `multiLane_zero_silent_miscorrection`).
@@ -29,16 +29,16 @@ All `12` core definitions carry complete bodies (`0` definition `sorry`s), and a
 
 ## Repository Structure
 
-- `Challenge.lean` — Small, self-contained trusted statement surface importing only `Mathlib.*` (`12` definitions, `21` advertised theorems, `0` definition holes).
+- `Challenge.lean` — Small, self-contained trusted statement surface importing only `Mathlib.*` (`12` definitions, `22` advertised theorems, `0` definition holes).
 - `Solution.lean` — Exports every advertised declaration in `Challenge.lean` (`comparator.json`) via `TowerLchShardEc`.
 - `TowerLchShardEc/Defs.lean` — Public definitions shared across `TowerLchShardEc` (`subspaceSpan`, `subspacePoly`, `subspaceEvalConst`, `subspaceDerivConst`, `novelBasisPoly`, `IsCantorChain`, `phiLCH16Basis`, `phiLCH32Basis`, `W24Set`, `IsMDSParityCheck`, `systematicParityCheck`, `combineVec`).
 - `TowerLchShardEc/SubspaceCantor.lean` — Proofs of Part I (`5` theorems).
-- `TowerLchShardEc/TowerPhiLch.lean` — Proofs of Part II (`4` theorems).
+- `TowerLchShardEc/TowerPhiLch.lean` — Proofs of Part II (`5` theorems).
 - `TowerLchShardEc/ShardEcMds.lean` — Proofs of Part III (`5` theorems).
 - `TowerLchShardEc/SolversZeroTail.lean` — Proofs of Part IV (`5` theorems).
 - `TowerLchShardEc/Witnesses.lean` — Proofs of Part V (`2` symbolic non-vacuity theorems).
 - `comparator.json` — Declaration manifest verified across Lean's default kernel, `nanoda`, and `con-ron` by `lake comparator`.
-- `formalization.yaml` — `v0.4` formalization metadata, provenance, and 21-theorem alignment table.
+- `formalization.yaml` — `v0.4` formalization metadata, provenance, and 22-theorem alignment table.
 - `docbuild/` — Nested `doc-gen4` API documentation build configuration.
 
 ## Local Verification

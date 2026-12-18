@@ -1185,3 +1185,77 @@ def test_v11_update_parity_batch_r0_and_u0_validation():
         c2.update_parity_batch([], [bytearray(64), bytearray(64)], workspace=12345)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         c2.update_parity_batch([], [p0, p0])
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX os.fork() required")
+def test_multithreaded_codec_and_oneshot_cache_posix_fork_safety():
+    # Warm multithreaded worker pools and module-level one-shot plan cache BEFORE fork().
+    mt_gf8 = cheetah.Codec(16, 6, 923, num_threads=4)
+    mt_gf16 = cheetah.Codec(300, 20, 514, num_threads=4)
+
+    d8 = _make_shards(16, 923, seed=701)
+    p8 = mt_gf8.encode(d8)
+    assert mt_gf8.verify(d8, p8) is True
+
+    d16 = _make_shards(300, 514, seed=702)
+    p16 = mt_gf16.encode(d16)
+    assert mt_gf16.verify(d16, p16) is True
+
+    # Also warm the C++ OneShotPlanCache prior to fork().
+    os_par = cheetah.encode(d8, r=4)
+    assert len(os_par) == 4
+
+    import warnings
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            # 1. Inherited multithreaded plans fall back cleanly to 1T caller execution in child.
+            assert mt_gf8.encode(d8) == p8
+            erased8 = [None if i in (1, 7, 14) else d8[i] for i in range(16)]
+            assert mt_gf8.decode(erased8, p8) == d8
+
+            par_mut = [bytearray(x) for x in p8]
+            new_d2 = _flip_byte(d8[2], 17, 0x7E)
+            mt_gf8.update_parity(2, d8[2], new_d2, par_mut)
+            d8_mod = list(d8)
+            d8_mod[2] = new_d2
+            assert [bytes(x) for x in par_mut] == mt_gf8.encode(d8_mod)
+
+            corrupted_d8 = list(d8)
+            corrupted_d8[4] = _flip_byte(corrupted_d8[4], 100, 0x33)
+            healed_d, healed_p, rep = mt_gf8.correct(corrupted_d8, p8)
+            assert rep.error_indices == (4,)
+            assert healed_d == d8 and healed_p == p8
+
+            assert mt_gf16.encode(d16) == p16
+
+            # 2. OneShotPlanCache works cleanly across fork().
+            assert cheetah.encode(d8, r=4) == os_par
+
+            # 3. Fresh multithreaded plans created inside the child spawn their own fresh workers.
+            child_mt = cheetah.Codec(12, 4, 257, num_threads=2)
+            dc = _make_shards(12, 257, seed=703)
+            pc = child_mt.encode(dc)
+            assert child_mt.verify(dc, pc) is True
+
+            # 4. Explicit teardown & GC of inherited parent-thread-pool plans must never hang or crash.
+            del child_mt
+            del mt_gf8
+            del mt_gf16
+            gc.collect()
+            code = 0
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+            code = 2
+        finally:
+            os._exit(code)
+    else:
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"fork child failed: status={status}"
+        # Parent multithreaded pools continue working unaffected after child exits.
+        assert mt_gf8.encode(d8) == p8
+        assert mt_gf16.encode(d16) == p16

@@ -232,52 +232,8 @@ inline void fwht_mod_65535(uint16_t* data, uint32_t n) noexcept {
 }
 
 
-CHEETAH_NOINLINE_NOVEC uint16_t find_primitive_tower_element(
-    uint8_t alpha) noexcept {
-    constexpr std::array<uint32_t, 4> kFactors = {3u, 5u, 17u, 257u};
-    for (uint32_t cand = 256u; cand < kOrder16; ++cand) {
-        bool ok = true;
-        for (uint32_t p : kFactors) {
-            if (tower_pow(static_cast<uint16_t>(cand), kModulus16 / p, alpha) == 1u) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return static_cast<uint16_t>(cand);
-    }
-    return 0;
-}
-
-// Per-alpha cached multiplicative log/exp tables for O(N_par log N_par) FWHT locator.
-struct TowerLogExpTables {
-    uint8_t alpha = kDefaultTowerAlpha;
-    std::vector<uint16_t> exp_tbl;  // size 65536 (exp_tbl[65535] == exp_tbl[0] == 1)
-    std::vector<uint16_t> log_tbl;  // size 65536 (log_tbl[0] == 0)
-
-    CHEETAH_NOINLINE_NOVEC explicit TowerLogExpTables(
-        uint8_t alpha_in)
-        : alpha(alpha_in), exp_tbl(kOrder16, 0), log_tbl(kOrder16, 0) {
-        const uint16_t gen = find_primitive_tower_element(alpha);
-        uint16_t cur = 1;
-        for (uint32_t i = 0; i < kModulus16; ++i) {
-            exp_tbl[i] = cur;
-            log_tbl[cur] = static_cast<uint16_t>(i);
-            cur = tower_mul(cur, gen, alpha);
-        }
-        exp_tbl[kModulus16] = 1;
-        log_tbl[0] = 0;
-    }
-};
-
 const TowerLogExpTables* get_tower_log_exp_tables(uint8_t alpha) {
-    static std::mutex mu;
-    static std::array<std::shared_ptr<const TowerLogExpTables>, 256> cache{};
-    std::lock_guard<std::mutex> lk(mu);
-    auto& slot = cache[alpha];
-    if (!slot) {
-        slot = std::make_shared<TowerLogExpTables>(alpha);
-    }
-    return slot.get();
+    return get_shared_tower_log_exp_tables(alpha);
 }
 
 CHEETAH_NOINLINE void barrier_sync_r2b(SpinBarrier* bar) noexcept {

@@ -1071,7 +1071,7 @@ struct NeonOps {
             }
             for (; pos + 16u <= len; pos += 16u) {
                 const size_t cur = offset + pos;
-                [[maybe_unused]] uint8x16_t xor0 = (Row0Ones && col0_is_ones) ? vld1q_u8(srcs[0] + cur) : zero;
+                [[maybe_unused]] uint8x16_t xor0 = zero;
                 uint8x16_t acc0_lo[kMulRows], acc0_hi[kMulRows];
                 for (int r = 0; r < kMulRows; ++r) {
                     acc0_lo[r] = zero; acc0_hi[r] = zero;
@@ -1090,7 +1090,10 @@ struct NeonOps {
                 const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
                 const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
                 const uint8x16_t s0_0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : zero;
-                if constexpr (Row0Ones) vst1q_u8(dsts[0] + cur, xor0);
+                if constexpr (Row0Ones) {
+                    if (col0_is_ones) xor0 = veorq_u8(xor0, s0_0);
+                    vst1q_u8(dsts[0] + cur, xor0);
+                }
                 for (int r = 0; r < kMulRows; ++r) {
                     uint8x16_t res0 = neon_reduce_pmull_p8(acc0_lo[r], acc0_hi[r], red_lo_tbl, red_hi_tbl, mask_0f);
                     if (col0_is_ones) res0 = veorq_u8(res0, s0_0);
@@ -1661,32 +1664,32 @@ struct NeonOps {
                 uint8x16_t c1_p0_lo = zero, c1_p0_hi = zero;
                 uint8x16_t c1_p1_lo = zero, c1_p1_hi = zero;
                 uint8x16_t c1_p2_lo = zero, c1_p2_hi = zero;
-                for (size_t i = 0u; i + 64u <= len; i += 64u) {
+                const size_t n_halves = (len >> 6u) << 1u;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                    for (size_t lane = 0u; lane < 32u; lane += 16u) {
-                        const uint8x16_t a0 = vld1q_u8(syn_row + i + lane);
-                        const uint8x16_t a1 = vld1q_u8(syn_row + i + 32u + lane);
-                        const poly8x16_t pa0 = vreinterpretq_p8_u8(a0);
-                        const poly8x16_t pa1 = vreinterpretq_p8_u8(a1);
-                        const poly8x16_t pas = vreinterpretq_p8_u8(veorq_u8(a0, a1));
-                        {
-                            const uint8x16_t b0 = vld1q_u8(w0 + i + lane);
-                            const uint8x16_t b1 = vld1q_u8(w0 + i + 32u + lane);
-                            neon_pmull_p8_acc(c0_p0_lo, c0_p0_hi, pa0, vreinterpretq_p8_u8(b0));
-                            neon_pmull_p8_acc(c0_p1_lo, c0_p1_hi, pa1, vreinterpretq_p8_u8(b1));
-                            neon_pmull_p8_acc(c0_p2_lo, c0_p2_hi, pas, vreinterpretq_p8_u8(veorq_u8(b0, b1)));
-                        }
-                        {
-                            const uint8x16_t b0 = vld1q_u8(w1 + i + lane);
-                            const uint8x16_t b1 = vld1q_u8(w1 + i + 32u + lane);
-                            neon_pmull_p8_acc(c1_p0_lo, c1_p0_hi, pa0, vreinterpretq_p8_u8(b0));
-                            neon_pmull_p8_acc(c1_p1_lo, c1_p1_hi, pa1, vreinterpretq_p8_u8(b1));
-                            neon_pmull_p8_acc(c1_p2_lo, c1_p2_hi, pas, vreinterpretq_p8_u8(veorq_u8(b0, b1)));
-                        }
+                for (size_t h = 0u; h < n_halves; ++h) {
+                    const size_t off = ((h >> 1u) << 6u) | ((h & 1u) << 4u);
+                    const uint8x16_t a0 = vld1q_u8(syn_row + off);
+                    const uint8x16_t a1 = vld1q_u8(syn_row + off + 32u);
+                    const poly8x16_t pa0 = vreinterpretq_p8_u8(a0);
+                    const poly8x16_t pa1 = vreinterpretq_p8_u8(a1);
+                    const poly8x16_t pas = vreinterpretq_p8_u8(veorq_u8(a0, a1));
+                    {
+                        const uint8x16_t b0 = vld1q_u8(w0 + off);
+                        const uint8x16_t b1 = vld1q_u8(w0 + off + 32u);
+                        neon_pmull_p8_acc(c0_p0_lo, c0_p0_hi, pa0, vreinterpretq_p8_u8(b0));
+                        neon_pmull_p8_acc(c0_p1_lo, c0_p1_hi, pa1, vreinterpretq_p8_u8(b1));
+                        neon_pmull_p8_acc(c0_p2_lo, c0_p2_hi, pas, vreinterpretq_p8_u8(veorq_u8(b0, b1)));
+                    }
+                    {
+                        const uint8x16_t b0 = vld1q_u8(w1 + off);
+                        const uint8x16_t b1 = vld1q_u8(w1 + off + 32u);
+                        neon_pmull_p8_acc(c1_p0_lo, c1_p0_hi, pa0, vreinterpretq_p8_u8(b0));
+                        neon_pmull_p8_acc(c1_p1_lo, c1_p1_hi, pa1, vreinterpretq_p8_u8(b1));
+                        neon_pmull_p8_acc(c1_p2_lo, c1_p2_hi, pas, vreinterpretq_p8_u8(veorq_u8(b0, b1)));
                     }
                 }
                 acc_out[0] ^= neon_fold_gf16_epilogue(
@@ -1778,103 +1781,118 @@ struct NeonOps {
         const uint8x16_t zero = vdupq_n_u8(0u);
         for (uint32_t c = 0u; c < num_cols; ++c) {
             const uint8_t* __restrict wc = weight_cols[c];
-            // 9 unreduced PMULL.P8 pairs = 18 V-regs <= 32 V-regs (0 spills).
-            uint8x16_t q00_lo = zero, q00_hi = zero;
-            uint8x16_t q01_lo = zero, q01_hi = zero;
-            uint8x16_t q02_lo = zero, q02_hi = zero;
-            uint8x16_t q10_lo = zero, q10_hi = zero;
-            uint8x16_t q11_lo = zero, q11_hi = zero;
-            uint8x16_t q12_lo = zero, q12_hi = zero;
-            uint8x16_t q20_lo = zero, q20_hi = zero;
-            uint8x16_t q21_lo = zero, q21_hi = zero;
-            uint8x16_t q22_lo = zero, q22_hi = zero;
+            const size_t n_halves = (full_len >> 7u) << 1u;
 
-            for (size_t i = 0u; i < full_len; i += 128u) {
+            // Phase 1: q_lo & q_hi (6 PMULL.P8 pairs = 12 V-regs <= 32 V-regs, 0 spills under GCC/Clang).
+            uint16_t q_lo = 0u;
+            uint16_t q_hi = 0u;
+            {
+                uint8x16_t q00_lo = zero, q00_hi = zero;
+                uint8x16_t q01_lo = zero, q01_hi = zero;
+                uint8x16_t q02_lo = zero, q02_hi = zero;
+                uint8x16_t q10_lo = zero, q10_hi = zero;
+                uint8x16_t q11_lo = zero, q11_hi = zero;
+                uint8x16_t q12_lo = zero, q12_hi = zero;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                for (size_t lane = 0u; lane < 32u; lane += 16u) {
-                    const uint8x16_t a0 = vld1q_u8(syn_row + i + lane);
-                    const uint8x16_t a1 = vld1q_u8(syn_row + i + 32u + lane);
-                    const uint8x16_t a2 = vld1q_u8(syn_row + i + 64u + lane);
-                    const uint8x16_t a3 = vld1q_u8(syn_row + i + 96u + lane);
-                    const uint8x16_t b0 = vld1q_u8(wc + i + lane);
-                    const uint8x16_t b1 = vld1q_u8(wc + i + 32u + lane);
-                    const uint8x16_t b2 = vld1q_u8(wc + i + 64u + lane);
-                    const uint8x16_t b3 = vld1q_u8(wc + i + 96u + lane);
-
+                for (size_t h = 0u; h < n_halves; ++h) {
+                    const size_t off = ((h >> 1u) << 7u) | ((h & 1u) << 4u);
+                    const uint8x16_t a0 = vld1q_u8(syn_row + off);
+                    const uint8x16_t a1 = vld1q_u8(syn_row + off + 32u);
+                    const uint8x16_t b0 = vld1q_u8(wc + off);
+                    const uint8x16_t b1 = vld1q_u8(wc + off + 32u);
                     neon_pmull_p8_acc(q00_lo, q00_hi, vreinterpretq_p8_u8(a0), vreinterpretq_p8_u8(b0));
                     neon_pmull_p8_acc(q01_lo, q01_hi, vreinterpretq_p8_u8(a1), vreinterpretq_p8_u8(b1));
                     neon_pmull_p8_acc(q02_lo, q02_hi,
                                       vreinterpretq_p8_u8(veorq_u8(a0, a1)),
                                       vreinterpretq_p8_u8(veorq_u8(b0, b1)));
 
+                    const uint8x16_t a2 = vld1q_u8(syn_row + off + 64u);
+                    const uint8x16_t a3 = vld1q_u8(syn_row + off + 96u);
+                    const uint8x16_t b2 = vld1q_u8(wc + off + 64u);
+                    const uint8x16_t b3 = vld1q_u8(wc + off + 96u);
                     neon_pmull_p8_acc(q10_lo, q10_hi, vreinterpretq_p8_u8(a2), vreinterpretq_p8_u8(b2));
                     neon_pmull_p8_acc(q11_lo, q11_hi, vreinterpretq_p8_u8(a3), vreinterpretq_p8_u8(b3));
                     neon_pmull_p8_acc(q12_lo, q12_hi,
                                       vreinterpretq_p8_u8(veorq_u8(a2, a3)),
                                       vreinterpretq_p8_u8(veorq_u8(b2, b3)));
+                }
+                if (full_len + 64u <= len) {
+                    const uint8_t* sp = syn_row + full_len;
+                    const uint8_t* wp = wc + full_len;
+                    const uint8x16_t a0 = vld1q_u8(sp);
+                    const uint8x16_t a1 = vld1q_u8(sp + 16u);
+                    const uint8x16_t a2 = vld1q_u8(sp + 32u);
+                    const uint8x16_t a3 = vld1q_u8(sp + 48u);
+                    const uint8x16_t b0 = vld1q_u8(wp);
+                    const uint8x16_t b1 = vld1q_u8(wp + 16u);
+                    const uint8x16_t b2 = vld1q_u8(wp + 32u);
+                    const uint8x16_t b3 = vld1q_u8(wp + 48u);
+                    neon_pmull_p8_acc(q00_lo, q00_hi, vreinterpretq_p8_u8(a0), vreinterpretq_p8_u8(b0));
+                    neon_pmull_p8_acc(q01_lo, q01_hi, vreinterpretq_p8_u8(a1), vreinterpretq_p8_u8(b1));
+                    neon_pmull_p8_acc(q02_lo, q02_hi,
+                                      vreinterpretq_p8_u8(veorq_u8(a0, a1)),
+                                      vreinterpretq_p8_u8(veorq_u8(b0, b1)));
+                    neon_pmull_p8_acc(q10_lo, q10_hi, vreinterpretq_p8_u8(a2), vreinterpretq_p8_u8(b2));
+                    neon_pmull_p8_acc(q11_lo, q11_hi, vreinterpretq_p8_u8(a3), vreinterpretq_p8_u8(b3));
+                    neon_pmull_p8_acc(q12_lo, q12_hi,
+                                      vreinterpretq_p8_u8(veorq_u8(a2, a3)),
+                                      vreinterpretq_p8_u8(veorq_u8(b2, b3)));
+                }
+                q_lo = neon_fold_gf16_epilogue(
+                    neon_h_xor_reduce_pmull_p8(q00_lo, q00_hi),
+                    neon_h_xor_reduce_pmull_p8(q01_lo, q01_hi),
+                    neon_h_xor_reduce_pmull_p8(q02_lo, q02_hi), alpha);
+                q_hi = neon_fold_gf16_epilogue(
+                    neon_h_xor_reduce_pmull_p8(q10_lo, q10_hi),
+                    neon_h_xor_reduce_pmull_p8(q11_lo, q11_hi),
+                    neon_h_xor_reduce_pmull_p8(q12_lo, q12_hi), alpha);
+            }
 
-                    const uint8x16_t s0 = veorq_u8(a0, a2);
-                    const uint8x16_t s1 = veorq_u8(a1, a3);
-                    const uint8x16_t t0 = veorq_u8(b0, b2);
-                    const uint8x16_t t1 = veorq_u8(b1, b3);
+            // Phase 2: Karatsuba cross-sum q_sm (3 PMULL.P8 pairs = 6 V-regs <= 32 V-regs, 0 spills).
+            uint16_t q_sm = 0u;
+            {
+                uint8x16_t q20_lo = zero, q20_hi = zero;
+                uint8x16_t q21_lo = zero, q21_hi = zero;
+                uint8x16_t q22_lo = zero, q22_hi = zero;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                for (size_t h = 0u; h < n_halves; ++h) {
+                    const size_t off = ((h >> 1u) << 7u) | ((h & 1u) << 4u);
+                    const uint8x16_t s0 = veorq_u8(vld1q_u8(syn_row + off), vld1q_u8(syn_row + off + 64u));
+                    const uint8x16_t s1 = veorq_u8(vld1q_u8(syn_row + off + 32u), vld1q_u8(syn_row + off + 96u));
+                    const uint8x16_t t0 = veorq_u8(vld1q_u8(wc + off), vld1q_u8(wc + off + 64u));
+                    const uint8x16_t t1 = veorq_u8(vld1q_u8(wc + off + 32u), vld1q_u8(wc + off + 96u));
                     neon_pmull_p8_acc(q20_lo, q20_hi, vreinterpretq_p8_u8(s0), vreinterpretq_p8_u8(t0));
                     neon_pmull_p8_acc(q21_lo, q21_hi, vreinterpretq_p8_u8(s1), vreinterpretq_p8_u8(t1));
                     neon_pmull_p8_acc(q22_lo, q22_hi,
                                       vreinterpretq_p8_u8(veorq_u8(s0, s1)),
                                       vreinterpretq_p8_u8(veorq_u8(t0, t1)));
                 }
+                if (full_len + 64u <= len) {
+                    const uint8_t* sp = syn_row + full_len;
+                    const uint8_t* wp = wc + full_len;
+                    const uint8x16_t s0 = veorq_u8(vld1q_u8(sp), vld1q_u8(sp + 32u));
+                    const uint8x16_t s1 = veorq_u8(vld1q_u8(sp + 16u), vld1q_u8(sp + 48u));
+                    const uint8x16_t t0 = veorq_u8(vld1q_u8(wp), vld1q_u8(wp + 32u));
+                    const uint8x16_t t1 = veorq_u8(vld1q_u8(wp + 16u), vld1q_u8(wp + 48u));
+                    neon_pmull_p8_acc(q20_lo, q20_hi, vreinterpretq_p8_u8(s0), vreinterpretq_p8_u8(t0));
+                    neon_pmull_p8_acc(q21_lo, q21_hi, vreinterpretq_p8_u8(s1), vreinterpretq_p8_u8(t1));
+                    neon_pmull_p8_acc(q22_lo, q22_hi,
+                                      vreinterpretq_p8_u8(veorq_u8(s0, s1)),
+                                      vreinterpretq_p8_u8(veorq_u8(t0, t1)));
+                }
+                q_sm = neon_fold_gf16_epilogue(
+                    neon_h_xor_reduce_pmull_p8(q20_lo, q20_hi),
+                    neon_h_xor_reduce_pmull_p8(q21_lo, q21_hi),
+                    neon_h_xor_reduce_pmull_p8(q22_lo, q22_hi), alpha);
             }
-            if (full_len + 64u <= len) {
-                const uint8_t* sp = syn_row + full_len;
-                const uint8_t* wp = wc + full_len;
-                const uint8x16_t a0 = vld1q_u8(sp);
-                const uint8x16_t a1 = vld1q_u8(sp + 16u);
-                const uint8x16_t a2 = vld1q_u8(sp + 32u);
-                const uint8x16_t a3 = vld1q_u8(sp + 48u);
-                const uint8x16_t b0 = vld1q_u8(wp);
-                const uint8x16_t b1 = vld1q_u8(wp + 16u);
-                const uint8x16_t b2 = vld1q_u8(wp + 32u);
-                const uint8x16_t b3 = vld1q_u8(wp + 48u);
-
-                neon_pmull_p8_acc(q00_lo, q00_hi, vreinterpretq_p8_u8(a0), vreinterpretq_p8_u8(b0));
-                neon_pmull_p8_acc(q01_lo, q01_hi, vreinterpretq_p8_u8(a1), vreinterpretq_p8_u8(b1));
-                neon_pmull_p8_acc(q02_lo, q02_hi,
-                                  vreinterpretq_p8_u8(veorq_u8(a0, a1)),
-                                  vreinterpretq_p8_u8(veorq_u8(b0, b1)));
-
-                neon_pmull_p8_acc(q10_lo, q10_hi, vreinterpretq_p8_u8(a2), vreinterpretq_p8_u8(b2));
-                neon_pmull_p8_acc(q11_lo, q11_hi, vreinterpretq_p8_u8(a3), vreinterpretq_p8_u8(b3));
-                neon_pmull_p8_acc(q12_lo, q12_hi,
-                                  vreinterpretq_p8_u8(veorq_u8(a2, a3)),
-                                  vreinterpretq_p8_u8(veorq_u8(b2, b3)));
-
-                const uint8x16_t s0 = veorq_u8(a0, a2);
-                const uint8x16_t s1 = veorq_u8(a1, a3);
-                const uint8x16_t t0 = veorq_u8(b0, b2);
-                const uint8x16_t t1 = veorq_u8(b1, b3);
-                neon_pmull_p8_acc(q20_lo, q20_hi, vreinterpretq_p8_u8(s0), vreinterpretq_p8_u8(t0));
-                neon_pmull_p8_acc(q21_lo, q21_hi, vreinterpretq_p8_u8(s1), vreinterpretq_p8_u8(t1));
-                neon_pmull_p8_acc(q22_lo, q22_hi,
-                                  vreinterpretq_p8_u8(veorq_u8(s0, s1)),
-                                  vreinterpretq_p8_u8(veorq_u8(t0, t1)));
-            }
-
-            const uint16_t q_lo = neon_fold_gf16_epilogue(
-                neon_h_xor_reduce_pmull_p8(q00_lo, q00_hi),
-                neon_h_xor_reduce_pmull_p8(q01_lo, q01_hi),
-                neon_h_xor_reduce_pmull_p8(q02_lo, q02_hi), alpha);
-            const uint16_t q_hi = neon_fold_gf16_epilogue(
-                neon_h_xor_reduce_pmull_p8(q10_lo, q10_hi),
-                neon_h_xor_reduce_pmull_p8(q11_lo, q11_hi),
-                neon_h_xor_reduce_pmull_p8(q12_lo, q12_hi), alpha);
-            const uint16_t q_sm = neon_fold_gf16_epilogue(
-                neon_h_xor_reduce_pmull_p8(q20_lo, q20_hi),
-                neon_h_xor_reduce_pmull_p8(q21_lo, q21_hi),
-                neon_h_xor_reduce_pmull_p8(q22_lo, q22_hi), alpha);
             const uint32_t res = static_cast<uint32_t>(
                                      static_cast<uint16_t>(q_lo ^ neon_s_gf16_mul(beta, q_hi, alpha))) |
                                  (static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ q_sm)) << 16u);

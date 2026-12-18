@@ -13,14 +13,16 @@ thread_local! {
 }
 
 fn with_tls_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
-    TLS_SCRATCH.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            f(&mut guard)
-        } else {
-            let mut fallback = Scratch::new();
-            f(&mut fallback)
-        }
-    })
+    let mut f_opt = Some(f);
+    if let Ok(Some(res)) = TLS_SCRATCH.try_with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .map(|mut guard| (f_opt.take().expect("invoked once"))(&mut guard))
+    }) {
+        return res;
+    }
+    let mut fallback = Scratch::new();
+    (f_opt.take().expect("invoked once"))(&mut fallback)
 }
 
 /// Drop-in Reed-Solomon shred coder (`Send + Sync`, zero hot-path allocations via thread-local

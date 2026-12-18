@@ -149,7 +149,7 @@ Recomputing the coupled side-projection parameter $`b_s \in \mathbb{F}_{2^{16}}`
 | `2048` | `32` | `65 / 128` | `0xD291` | `0x00D7` |
 
 - **Combinatorial Certification Leverage:** At $`(q, t) = (1024, 16)`$, Theorem 4.5 lifts a single $`65 \times 65`$ reduced-group MDS check under $`b_s = \mathtt{0xC2D4}`$ to certify all $`\binom{128}{65} \approx 2.36 \times 10^{37}`$ group-loss masks per box simultaneously. Exhaustive small-domain verification under `0x11D` across all `784` mask/direction pairs (`400` full-rank, `384` rank-deficient) confirms 100% exact equivalence between full erasure rank and reduced group rank.
-- *Formalization scope boundary:* Theorems 4.4–4.5 and the `0x11D` certificate table above are verified algebraically and computationally over `0x11D`; they are outside the 21-theorem machine-checked Lean 4 suite in `proofs/tower_lch_shard_ec/` ([Ch. 8](08-references.md)).
+- *Formalization scope boundary:* Theorems 4.4–4.5 and the `0x11D` certificate table above are verified algebraically and computationally over `0x11D`; they are outside the 22-theorem machine-checked Lean 4 suite in `proofs/tower_lch_shard_ec/` ([Ch. 8](08-references.md)).
 
 ---
 

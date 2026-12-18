@@ -24,7 +24,7 @@ Cheetah encodes, decodes, verifies, locates, and atomically self-heals stripes u
 
 ## RS(10+6) Shootout vs 512-Bit Intel ISA-L (`32 KiB .. 4 MiB`)
 
-Measured apples-to-apples on an idle pinned **AMD Ryzen Threadripper 9980X** (`GCC 13.3 -O3`, `AVX-512+GFNI`, verified `ec_encode_data_avx512_gfni` 512-bit ISA-L dispatch) across `1,320` certified rows in [results/cheetah_10plus6_shootout_9980x.csv](../results/cheetah_10plus6_shootout_9980x.csv). For every cell, Intel ISA-L is credited with `max(isal_unchunked, isal_best_chunked)` across chunk sizes `4 KiB..32 KiB`.
+Measured apples-to-apples on an idle pinned **AMD Ryzen Threadripper 9980X** (`GCC 13.3 -O3`, `AVX-512+GFNI`, verified `ec_encode_data_avx512_gfni` 512-bit ISA-L dispatch) across `1,320` certified rows in [results/cheetah_10plus6_shootout_9980x.csv](../results/cheetah_10plus6_shootout_9980x.csv). For every cell, Intel ISA-L is credited with `max(isal_unchunked, isal_best_chunked)` across chunk sizes `4 KiB..32 KiB`, and both libraries perform dynamic per-call erasure-matrix inversion and table setup symmetrically inside the timed decode window (`cheetah_plan_decode` vs `gf_invert_matrix` + `ec_init_tables` + `ec_encode_data`). *"Warm"* measures repeated iterations over a single allocated stripe (note that at `S = 4 MiB`, `(10 + 6) * 4 MiB = 64 MiB` exceeds a single CCD's `32 MiB` L3 slice and spills into cross-CCD L3/DRAM), whereas *"Cold"* rotates across disjoint stripes exceeding aggregate LLC.
 
 ![Cheetah v1.1 vs 512-Bit Intel ISA-L RS(10+6) Shootout](charts/cheetah_10plus6_vs_isal.png)
 
@@ -48,7 +48,7 @@ Measured apples-to-apples on an idle pinned **AMD Ryzen Threadripper 9980X** (`G
 
 ## v1.1 Incremental Parity Updates & Arbitrary Odd-`S` Support
 
-Sourced verbatim from [results/cheetah_v11_odd_s_update.csv](../results/cheetah_v11_odd_s_update.csv) (`80/80` certified rows on idle pinned 9980X, `AVX-512+GFNI`, `verified = 1`, `hot_alloc = 0`). Every incremental update row below executes with **`0 B` caller workspace**.
+Sourced verbatim from [results/cheetah_v11_odd_s_update.csv](../results/cheetah_v11_odd_s_update.csv) (`80/80` certified rows on idle pinned 9980X, `AVX-512+GFNI`, `verified = 1`, `hot_alloc = 0`). Every incremental update row below executes with **`0 B` caller workspace** and reports effective stripe goodput `K * S / t` for apples-to-apples speedup ratios against full `K * S` re-encoding (physical parity write bandwidth is `(R / K) * (K * S / t)`, e.g., `91.6 GB/s` of parity updated at `1,431.7 GB/s` effective stripe goodput on `1,000+64 4 KiB 1T`).
 
 ![Cheetah v1.1 Incremental Parity Updates & Arbitrary Odd-S Support](charts/cheetah_v11_update_odd_s.png)
 

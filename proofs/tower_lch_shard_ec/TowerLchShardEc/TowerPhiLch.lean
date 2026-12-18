@@ -642,12 +642,12 @@ private theorem subspacePoly_eq_X_pow_add_X_of_unit_field
 
 /-- **`PhiLCH32` Quartic Frobenius Action & Exact $W_{24}$ Domain Characterization (§2.3, §4.3):**
 In the iterated Artin–Schreier tower $F_8 \subset F_{16} \subset F_{32}$ with $v^2 + v + \beta = 0$
-and $\delta(\beta) = \sum_{r=0}^7 \beta^{2^r} = u$, the Frobenius powers satisfy $v^{256} = v + u$
-and $v^{65536} = v + 1$; the 24-element basis $b_{32}$ is $\mathbb{F}_2$-independent with
-$s_8(X) = X^{256} + X$ and $s_{16}(X) = X^{65536} + X$; on $W_{24}$, $s_8(a_0 + a_1 u + a_2 v) =
-a_1 + a_2 u \in F_{16}$ and $s_{16}(a_0 + a_1 u + a_2 v) = a_2 \in F_8$; moreover
-$s_{16}(x) \in F_8 \iff x \in W_{24}$ for all $x \in F_{32}$, with explicit non-membership witness
-$s_{16}(u v) = u \notin F_8$. -/
+and $\delta(\beta) = \sum_{r=0}^7 \beta^{2^r} \in \{u, u + 1\}$, the Frobenius powers satisfy
+$v^{256} = v + \delta(\beta)$ and $v^{65536} = v + 1$; the 24-element basis $b_{32}$ is
+$\mathbb{F}_2$-independent with $s_8(X) = X^{256} + X$ and $s_{16}(X) = X^{65536} + X$; on $W_{24}$,
+$s_8(a_0 + a_1 u + a_2 v) = a_1 + a_2 \delta(\beta) \in F_{16}$ and
+$s_{16}(a_0 + a_1 u + a_2 v) = a_2 \in F_8$; moreover $s_{16}(x) \in F_8 \iff x \in W_{24}$ for all
+$x \in F_{32}$, with explicit non-membership witness $s_{16}(u v) = u \notin F_8$. -/
 theorem phiLCH32_quartic_frobenius_and_W24_maps
     {F₈ F₁₆ F₃₂ : Type*} [Field F₈] [Finite F₈] [Algebra (ZMod 2) F₈]
     [Field F₁₆] [Algebra (ZMod 2) F₁₆] [Algebra F₈ F₁₆] [IsScalarTower (ZMod 2) F₈ F₁₆]
@@ -658,19 +658,22 @@ theorem phiLCH32_quartic_frobenius_and_W24_maps
     (hfin₁₆ : Module.finrank F₈ F₁₆ = 2) (hfin₃₂ : Module.finrank F₁₆ F₃₂ = 2)
     (α : F₈) (hTr : (∑ r ∈ Finset.range 8, α ^ (2 ^ r)) = 1)
     (u : F₁₆) (hu : u ^ 2 + u + algebraMap F₈ F₁₆ α = 0)
-    (β : F₁₆) (hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u)
+    (β : F₁₆) (hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u ∨
+      (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1)
     (v : F₃₂) (hv : v ^ 2 + v + algebraMap F₁₆ F₃₂ β = 0)
     (e : ℕ → F₈) (he : IsCantorChain e 8) :
+    let δ := ∑ r ∈ Finset.range 8, β ^ (2 ^ r)
     let u₃₂ := algebraMap F₁₆ F₃₂ u
+    let δ₃₂ := algebraMap F₁₆ F₃₂ δ
     let b₃₂ := phiLCH32Basis e u₃₂ v
-    (v ^ 256 = v + u₃₂ ∧ v ^ 65536 = v + 1) ∧
+    (v ^ 256 = v + δ₃₂ ∧ v ^ 65536 = v + 1) ∧
     LinearIndependent (ZMod 2) (fun i : Fin 24 => b₃₂ i) ∧
     (subspacePoly b₃₂ 8 = Polynomial.X ^ 256 + Polynomial.X ∧
       subspacePoly b₃₂ 16 = Polynomial.X ^ 65536 + Polynomial.X) ∧
     (∀ a₀ a₁ a₂ : F₈,
       let x := algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * u₃₂ + algebraMap F₈ F₃₂ a₂ * v
       (subspacePoly b₃₂ 8).eval x =
-        algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ a₁ + algebraMap F₈ F₁₆ a₂ * u) ∧
+        algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ a₁ + algebraMap F₈ F₁₆ a₂ * δ) ∧
       (subspacePoly b₃₂ 16).eval x = algebraMap F₈ F₃₂ a₂) ∧
     (∀ x ∈ W24Set F₈ u₃₂ v,
       (subspacePoly b₃₂ 8).eval x ∈ Set.range (algebraMap F₁₆ F₃₂)) ∧
@@ -684,7 +687,7 @@ theorem phiLCH32_quartic_frobenius_and_W24_maps
   have _ : CharP F₁₆ 2 := charP_two_of_algebra_zmod2
   have _ : CharP F₃₂ 2 := charP_two_of_algebra_zmod2
   have h2_32 : (2 : F₃₂) = 0 := two_eq_zero_char2
-  intro u₃₂ b₃₂
+  intro δ u₃₂ δ₃₂ b₃₂
   rcases (artinSchreier_irreducible_and_frobenius hcard α hTr).2 u hu with ⟨hu256_16, hfrob16⟩
   have hu32_256 : u₃₂ ^ 256 = u₃₂ + 1 := by
     dsimp [u₃₂]
@@ -697,27 +700,32 @@ theorem phiLCH32_quartic_frobenius_and_W24_maps
       _ = algebraMap F₁₆ F₃₂ β := by rw [hv, zero_add]
   have htele_v := frob_telescoping_char2 8 v
   rw [hv_sq] at htele_v
-  have hmap_δ : (∑ r ∈ Finset.range 8, (algebraMap F₁₆ F₃₂ β) ^ (2 ^ r)) = u₃₂ := by
-    dsimp [u₃₂]
-    rw [← hδ]
+  have hmap_δ : (∑ r ∈ Finset.range 8, (algebraMap F₁₆ F₃₂ β) ^ (2 ^ r)) = δ₃₂ := by
+    dsimp [δ₃₂, δ]
     simp [map_sum, map_pow]
   have h2_8_eq : (2 ^ 8 : ℕ) = 256 := by norm_num
   have h2_16_eq : (2 ^ 16 : ℕ) = 65536 := by norm_num
   have h256_sq_eq : (256 * 256 : ℕ) = 65536 := by norm_num
-  have hv256_add : v ^ 256 + v = u₃₂ := by
+  have hv256_add : v ^ 256 + v = δ₃₂ := by
     rw [h2_8_eq, hmap_δ] at htele_v
     exact htele_v
-  have hv256 : v ^ 256 = v + u₃₂ := by
+  have hv256 : v ^ 256 = v + δ₃₂ := by
     calc
       v ^ 256 = (v ^ 256 + v) + v := by
         rw [add_assoc, add_self_eq_zero_char2, add_zero]
-      _ = u₃₂ + v := by rw [hv256_add]
-      _ = v + u₃₂ := add_comm u₃₂ v
+      _ = δ₃₂ + v := by rw [hv256_add]
+      _ = v + δ₃₂ := add_comm δ₃₂ v
+  have hδ32_256 : δ₃₂ ^ 256 = δ₃₂ + 1 := by
+    rcases hδ with hδ_u | hδ_u1
+    · have h_eq : δ₃₂ = u₃₂ := by dsimp [δ₃₂, u₃₂, δ]; rw [hδ_u]
+      rw [h_eq, hu32_256]
+    · have h_eq : δ₃₂ = u₃₂ + 1 := by dsimp [δ₃₂, u₃₂, δ]; rw [hδ_u1, map_add, map_one]
+      rw [h_eq, add_pow_two_pow_field 8 256 h2_8_eq u₃₂ 1, hu32_256, one_pow_field 256]
   have hv65536 : v ^ 65536 = v + 1 := by
     rw [pow_sq_step_field h256_sq_eq v, hv256,
-      add_pow_two_pow_field 8 256 h2_8_eq v u₃₂, hv256, hu32_256]
+      add_pow_two_pow_field 8 256 h2_8_eq v δ₃₂, hv256, hδ32_256]
     calc
-      (v + u₃₂) + (u₃₂ + 1) = v + 1 + (u₃₂ + u₃₂) := by ring
+      (v + δ₃₂) + (δ₃₂ + 1) = v + 1 + (δ₃₂ + δ₃₂) := by ring
       _ = v + 1 := by rw [add_self_eq_zero_char2, add_zero]
   -- First 16 elements of b₃₂ are algebraMap F₁₆ F₃₂ (b₁₆ j)
   let b₁₆ := phiLCH16Basis e u
@@ -756,14 +764,14 @@ theorem phiLCH32_quartic_frobenius_and_W24_maps
   have hW24_eval : ∀ a₀ a₁ a₂ : F₈,
       let x := algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * u₃₂ + algebraMap F₈ F₃₂ a₂ * v
       (subspacePoly b₃₂ 8).eval x =
-        algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ a₁ + algebraMap F₈ F₁₆ a₂ * u) ∧
+        algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ a₁ + algebraMap F₈ F₁₆ a₂ * δ) ∧
       (subspacePoly b₃₂ 16).eval x = algebraMap F₈ F₃₂ a₂ := by
     intro a₀ a₁ a₂
     dsimp
     set x := algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * u₃₂ + algebraMap F₈ F₃₂ a₂ * v
     have hx256 : x ^ 256 =
         algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * (u₃₂ + 1) +
-          algebraMap F₈ F₃₂ a₂ * (v + u₃₂) := by
+          algebraMap F₈ F₃₂ a₂ * (v + δ₃₂) := by
       dsimp [x]
       rw [add_pow_two_pow_field 8 256 h2_8_eq
         (algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * u₃₂) (algebraMap F₈ F₃₂ a₂ * v),
@@ -772,21 +780,21 @@ theorem phiLCH32_quartic_frobenius_and_W24_maps
         mul_pow_field 256, mul_pow_field 256,
         hfrob8_32, hfrob8_32, hfrob8_32, hu32_256, hv256]
     have hs8_x : (subspacePoly b₃₂ 8).eval x =
-        algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ a₁ + algebraMap F₈ F₁₆ a₂ * u) := by
+        algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ a₁ + algebraMap F₈ F₁₆ a₂ * δ) := by
       rw [eval_subspacePoly_eq_X_pow_add_X_field b₃₂ 8 256 hs8_32 x, hx256]
       dsimp [x]
       rw [map_add, map_mul, ← IsScalarTower.algebraMap_apply F₈ F₁₆ F₃₂,
         ← IsScalarTower.algebraMap_apply F₈ F₁₆ F₃₂]
-      change _ = algebraMap F₈ F₃₂ a₁ + algebraMap F₈ F₃₂ a₂ * u₃₂
+      change _ = algebraMap F₈ F₃₂ a₁ + algebraMap F₈ F₃₂ a₂ * δ₃₂
       calc
         (algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * (u₃₂ + 1) +
-            algebraMap F₈ F₃₂ a₂ * (v + u₃₂)) +
+            algebraMap F₈ F₃₂ a₂ * (v + δ₃₂)) +
           (algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * u₃₂ + algebraMap F₈ F₃₂ a₂ * v)
           = (algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₀) +
               (algebraMap F₈ F₃₂ a₁ * u₃₂ + algebraMap F₈ F₃₂ a₁ * u₃₂) +
               (algebraMap F₈ F₃₂ a₂ * v + algebraMap F₈ F₃₂ a₂ * v) +
-              (algebraMap F₈ F₃₂ a₁ + algebraMap F₈ F₃₂ a₂ * u₃₂) := by ring
-        _ = algebraMap F₈ F₃₂ a₁ + algebraMap F₈ F₃₂ a₂ * u₃₂ := by
+              (algebraMap F₈ F₃₂ a₁ + algebraMap F₈ F₃₂ a₂ * δ₃₂) := by ring
+        _ = algebraMap F₈ F₃₂ a₁ + algebraMap F₈ F₃₂ a₂ * δ₃₂ := by
             rw [add_self_eq_zero_char2, zero_add, add_self_eq_zero_char2, zero_add,
               add_self_eq_zero_char2, zero_add]
     have hx65536 : x ^ 65536 =
@@ -977,7 +985,8 @@ theorem phiLCH32_seam_and_double_subfield_collapse
     (hfin₁₆ : Module.finrank F₈ F₁₆ = 2) (hfin₃₂ : Module.finrank F₁₆ F₃₂ = 2)
     (α : F₈) (hTr : (∑ r ∈ Finset.range 8, α ^ (2 ^ r)) = 1)
     (u : F₁₆) (hu : u ^ 2 + u + algebraMap F₈ F₁₆ α = 0)
-    (β : F₁₆) (hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u)
+    (β : F₁₆) (hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u ∨
+      (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1)
     (v : F₃₂) (hv : v ^ 2 + v + algebraMap F₁₆ F₃₂ β = 0)
     (e : ℕ → F₈) (he : IsCantorChain e 8) :
     let u₃₂ := algebraMap F₁₆ F₃₂ u
@@ -1135,6 +1144,8 @@ theorem phiLCH32_seam_and_double_subfield_collapse
   have hfin_F16_sub : Module.finrank (ZMod 2) F16_sub = 16 := by
     change Module.finrank (ZMod 2) (LinearMap.range φ16_lin) = 16
     rw [LinearMap.finrank_range_of_inj (RingHom.injective (algebraMap F₁₆ F₃₂)), hfin_F16]
+  let δ := ∑ r ∈ Finset.range 8, β ^ (2 ^ r)
+  let δ₃₂ := algebraMap F₁₆ F₃₂ δ
   have hu32_sq_mem : u₃₂ ^ 2 + u₃₂ ∈ Set.range (algebraMap F₈ F₃₂) := by
     refine ⟨α, ?_⟩
     dsimp [u₃₂]
@@ -1143,6 +1154,17 @@ theorem phiLCH32_seam_and_double_subfield_collapse
     have hu' := hu
     rw [← sub_eq_add_char2] at hu'
     exact (sub_eq_zero.mp hu').symm
+  have hδ32_sq_mem : δ₃₂ ^ 2 + δ₃₂ ∈ Set.range (algebraMap F₈ F₃₂) := by
+    rcases hδ with hδ_u | hδ_u1
+    · have h_eq : δ₃₂ = u₃₂ := by dsimp [δ₃₂, u₃₂, δ]; rw [hδ_u]
+      rwa [h_eq]
+    · have h_eq : δ₃₂ = u₃₂ + 1 := by dsimp [δ₃₂, u₃₂, δ]; rw [hδ_u1, map_add, map_one]
+      have hsq_eq : δ₃₂ ^ 2 + δ₃₂ = u₃₂ ^ 2 + u₃₂ := by
+        rw [h_eq, add_sq_char2, one_pow]
+        calc
+          (u₃₂ ^ 2 + 1) + (u₃₂ + 1) = (u₃₂ ^ 2 + u₃₂) + (1 + 1) := by ring
+          _ = u₃₂ ^ 2 + u₃₂ := by rw [add_self_eq_zero_char2, add_zero]
+      rwa [hsq_eq]
   have hv_sq_mem : v ^ 2 + v ∈ Set.range (algebraMap F₁₆ F₃₂) := by
     refine ⟨β, ?_⟩
     have hv' := hv
@@ -1216,11 +1238,11 @@ theorem phiLCH32_seam_and_double_subfield_collapse
             rw [hj_split, iterFrobAdd_add_comp, eval_comp, ← hs_iter 8 (by decide), hb_m,
               (hW24_eval 0 0 (e (m - 16))).1]
             simp only [map_zero, zero_add, map_mul, ← IsScalarTower.algebraMap_apply F₈ F₁₆ F₃₂]
-            change (iterFrobAdd (j - 8)).eval (algebraMap F₈ F₃₂ (e (m - 16)) * u₃₂) ∈ _
+            change (iterFrobAdd (j - 8)).eval (algebraMap F₈ F₃₂ (e (m - 16)) * δ₃₂) ∈ _
             rw [mul_comm]
             exact iterFrobAdd_mul_cantor_mem_range
               (algebraMap F₈ F₃₂) (algebraMap F₈ F₃₂) (fun a => ⟨a, rfl⟩)
-              e he u₃₂ hu32_sq_mem (m - 16) (by omega) (j - 8) (by omega)
+              e he δ₃₂ hδ32_sq_mem (m - 16) (by omega) (j - 8) (by omega)
       intro x hx
       change (subspacePoly b₃₂ j).eval x ∈ F8_sub
       refine Submodule.span_induction ?_ ?_ ?_ ?_ hx
@@ -1270,5 +1292,256 @@ theorem phiLCH32_seam_and_double_subfield_collapse
         rw [subspacePoly_eval_zmod2_smul]
         exact F16_sub.smul_mem c hx₁
   exact ⟨hiff_F8, hiff_F16⟩
+
+private lemma reduce_0x11D_char2
+    {R : Type*} [CommRing R] (h2 : (2 : R) = 0)
+    (g : R) (hg : g ^ 8 + g ^ 4 + g ^ 3 + g ^ 2 + 1 = 0)
+    {P Q M N : R}
+    (hid : P = Q + M * (g ^ 8 + g ^ 4 + g ^ 3 + g ^ 2 + 1) + 2 * N) :
+    P = Q := by
+  rw [hid, hg, h2, mul_zero, zero_mul, add_zero, add_zero]
+
+/-- **Canonical `0x11D` / `α = 0x20` / `β = 0x2000` Tower Frobenius & Trace Identities (§2.3):**
+For any root $g \in F_8$ ($|F_8| = 256$) of the standard primitive Reed–Solomon polynomial
+$g^8 + g^4 + g^3 + g^2 + 1 = 0$ (`0x11D`), setting $\alpha = g^5$ (`0x20`) and
+$\beta = \alpha u$ (`0x2000`, where $u^2 + u + \alpha = 0$ in $F_{16}$ and $v^2 + v + \beta = 0$
+in $F_{32}$) yields $\operatorname{Tr}_{F_8/\mathbb{F}_2}(\alpha) = 1$, quadratic elementary
+symmetric sum $\sum_{r=0}^7 \sum_{k=0}^{r-1} \alpha^{2^k + 2^r} = 1$, half-trace
+$\delta(\beta) = \sum_{r=0}^7 \beta^{2^r} = u + 1$, absolute trace
+$\operatorname{Tr}_{F_{16}/\mathbb{F}_2}(\beta) = \sum_{r=0}^{15} \beta^{2^r} = 1$, Frobenius powers
+$v^{256} = v + u + 1$ and $v^{65536} = v + 1$, and the exact 4-tuple coordinate Frobenius maps on
+$z = a_0 + a_1 u + a_2 v + a_3 u v$ ($a_i \in F_8$). -/
+theorem canonical_0x11D_0x20_0x2000_tower_frobenius
+    {F₈ F₁₆ F₃₂ : Type*} [Field F₈] [Finite F₈] [Algebra (ZMod 2) F₈]
+    [Field F₁₆] [Algebra (ZMod 2) F₁₆] [Algebra F₈ F₁₆] [IsScalarTower (ZMod 2) F₈ F₁₆]
+    [Field F₃₂] [Algebra (ZMod 2) F₃₂] [Algebra F₈ F₃₂] [Algebra F₁₆ F₃₂]
+    [IsScalarTower (ZMod 2) F₈ F₃₂] [IsScalarTower F₈ F₁₆ F₃₂]
+    [IsScalarTower (ZMod 2) F₁₆ F₃₂]
+    (hcard : Nat.card F₈ = 256)
+    (g : F₈) (hg : g ^ 8 + g ^ 4 + g ^ 3 + g ^ 2 + 1 = 0)
+    (u : F₁₆) (hu : u ^ 2 + u + algebraMap F₈ F₁₆ (g ^ 5) = 0)
+    (v : F₃₂) (hv : v ^ 2 + v + algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ (g ^ 5) * u) = 0) :
+    let α := g ^ 5
+    let β := algebraMap F₈ F₁₆ α * u
+    let u₃₂ := algebraMap F₁₆ F₃₂ u
+    (∑ r ∈ Finset.range 8, α ^ (2 ^ r)) = 1 ∧
+    (∑ r ∈ Finset.range 8, ∑ k ∈ Finset.range r, α ^ (2 ^ k) * α ^ (2 ^ r)) = 1 ∧
+    (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1 ∧
+    (∑ r ∈ Finset.range 16, β ^ (2 ^ r)) = 1 ∧
+    v ^ 256 = v + u₃₂ + 1 ∧
+    v ^ 65536 = v + 1 ∧
+    (∀ a₀ a₁ a₂ a₃ : F₈,
+      let z := algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * u₃₂ +
+        algebraMap F₈ F₃₂ a₂ * v + algebraMap F₈ F₃₂ a₃ * (u₃₂ * v)
+      z ^ 256 =
+        algebraMap F₈ F₃₂ (a₀ + a₁ + a₂ + (1 + α) * a₃) +
+          algebraMap F₈ F₃₂ (a₁ + a₂ + a₃) * u₃₂ +
+          algebraMap F₈ F₃₂ (a₂ + a₃) * v +
+          algebraMap F₈ F₃₂ a₃ * (u₃₂ * v) ∧
+      z ^ 65536 =
+        algebraMap F₈ F₃₂ (a₀ + a₂) +
+          algebraMap F₈ F₃₂ (a₁ + a₃) * u₃₂ +
+          algebraMap F₈ F₃₂ a₂ * v +
+          algebraMap F₈ F₃₂ a₃ * (u₃₂ * v)) := by
+  have _ : CharP F₈ 2 := charP_two_of_algebra_zmod2
+  have _ : CharP F₁₆ 2 := charP_two_of_algebra_zmod2
+  have _ : CharP F₃₂ 2 := charP_two_of_algebra_zmod2
+  have h2_8 : (2 : F₈) = 0 := two_eq_zero_char2
+  have h2_16 : (2 : F₁₆) = 0 := two_eq_zero_char2
+  have h2_32 : (2 : F₃₂) = 0 := two_eq_zero_char2
+  intro α β u₃₂
+  have hstep : ∀ r : ℕ, α ^ (2 ^ (r + 1)) = (α ^ (2 ^ r)) ^ 2 := by
+    intro r
+    rw [Nat.pow_succ, pow_mul]
+  have ha0 : α ^ (2 ^ 0) = g ^ 5 := by simp [α]
+  have ha1 : α ^ (2 ^ 1) = g ^ 6 + g ^ 5 + g ^ 4 + g ^ 2 := by
+    rw [hstep 0, ha0]
+    exact reduce_0x11D_char2 h2_8 g hg
+      (M := g ^ 2) (N := -(g ^ 6) - g ^ 5 - g ^ 4 - g ^ 2) (by ring)
+  have ha2 : α ^ (2 ^ 2) = g ^ 7 + g ^ 5 + g ^ 4 + g ^ 2 := by
+    rw [hstep 1, ha1]
+    exact reduce_0x11D_char2 h2_8 g hg
+      (M := g ^ 4 + 2 * g ^ 3 + 3 * g ^ 2 + 2 * g + 2)
+      (N := -(g ^ 7) - 2 * g ^ 6 - 4 * g ^ 5 - 4 * g ^ 4 - 3 * g ^ 3 - 3 * g ^ 2 - g - 1)
+      (by ring)
+  have ha3 : α ^ (2 ^ 3) = g ^ 6 + g ^ 5 + g ^ 3 + g := by
+    rw [hstep 2, ha2]
+    exact reduce_0x11D_char2 h2_8 g hg
+      (M := g ^ 6 + 2 * g ^ 4 + 2 * g ^ 3 + 3 * g - 2)
+      (N := -(g ^ 7) - 2 * g ^ 6 - 3 * g ^ 5 - g ^ 4 - 2 * g ^ 3 + g ^ 2 - 2 * g + 1)
+      (by ring)
+  have ha4 : α ^ (2 ^ 4) = g ^ 7 + g ^ 6 + g ^ 5 + g ^ 4 + g ^ 3 + g ^ 2 + 1 := by
+    rw [hstep 3, ha3]
+    exact reduce_0x11D_char2 h2_8 g hg
+      (M := g ^ 4 + 2 * g ^ 3 + g ^ 2 + 2 * g + 1)
+      (N := -(g ^ 7) - g ^ 6 - 3 * g ^ 5 - 2 * g ^ 4 - 3 * g ^ 3 - g ^ 2 - g - 1)
+      (by ring)
+  have ha5 : α ^ (2 ^ 5) = g ^ 7 + g ^ 6 + g ^ 5 + g ^ 2 + g := by
+    rw [hstep 4, ha4]
+    exact reduce_0x11D_char2 h2_8 g hg
+      (M := g ^ 6 + 2 * g ^ 5 + 3 * g ^ 4 + 4 * g ^ 3 + 4 * g ^ 2 + 3 * g - 1)
+      (N := -2 * g ^ 7 - 4 * g ^ 6 - 5 * g ^ 5 - 3 * g ^ 4 - 2 * g ^ 3 - g ^ 2 - 2 * g + 1)
+      (by ring)
+  have ha6 : α ^ (2 ^ 6) = g ^ 7 + g ^ 5 + g ^ 4 + g ^ 3 + g ^ 2 + g := by
+    rw [hstep 5, ha5]
+    exact reduce_0x11D_char2 h2_8 g hg
+      (M := g ^ 6 + 2 * g ^ 5 + 3 * g ^ 4 + 2 * g ^ 3 - g - 2)
+      (N := -2 * g ^ 7 - 2 * g ^ 6 - 2 * g ^ 5 + g ^ 3 + g ^ 2 + 1)
+      (by ring)
+  have ha7 : α ^ (2 ^ 7) = g ^ 5 + g ^ 3 + g ^ 2 + g := by
+    rw [hstep 6, ha6]
+    exact reduce_0x11D_char2 h2_8 g hg
+      (M := g ^ 6 + 2 * g ^ 4 + 2 * g ^ 3 + 2 * g ^ 2 + 3 * g + 2)
+      (N := -(g ^ 6) - 2 * g ^ 5 - 3 * g ^ 4 - 3 * g ^ 3 - 2 * g ^ 2 - 2 * g - 1)
+      (by ring)
+  have hTr : (∑ r ∈ Finset.range 8, α ^ (2 ^ r)) = 1 := by
+    simp only [Finset.sum_range_succ, Finset.range_zero, Finset.sum_empty, zero_add,
+      ha0, ha1, ha2, ha3, ha4, ha5, ha6, ha7]
+    exact reduce_0x11D_char2 h2_8 g hg (M := 0)
+      (N := 2 * g ^ 7 + 2 * g ^ 6 + 4 * g ^ 5 + 2 * g ^ 4 + 2 * g ^ 3 + 3 * g ^ 2 + 2 * g)
+      (by ring)
+  have he2 : (∑ r ∈ Finset.range 8, ∑ k ∈ Finset.range r, α ^ (2 ^ k) * α ^ (2 ^ r)) = 1 := by
+    simp only [Finset.sum_range_succ, Finset.range_zero, Finset.sum_empty, zero_add,
+      ha0, ha1, ha2, ha3, ha4, ha5, ha6, ha7]
+    exact reduce_0x11D_char2 h2_8 g hg
+      (M := 6 * g ^ 6 + 14 * g ^ 5 + 34 * g ^ 4 + 41 * g ^ 3 + 50 * g ^ 2 + 42 * g + 15)
+      (N := -8 * g ^ 7 - 37 * g ^ 6 - 52 * g ^ 5 - 55 * g ^ 4 - 37 * g ^ 3 - 27 * g ^ 2 -
+        19 * g - 8)
+      (by ring)
+  have hu_sq16 : u ^ 2 + u = algebraMap F₈ F₁₆ α := by
+    calc
+      u ^ 2 + u = (u ^ 2 + u + algebraMap F₈ F₁₆ α) + algebraMap F₈ F₁₆ α := by
+        rw [add_assoc, add_self_eq_zero_char2, add_zero]
+      _ = algebraMap F₈ F₁₆ α := by rw [hu, zero_add]
+  have hu_pow16 : ∀ r : ℕ,
+      u ^ (2 ^ r) = u + ∑ k ∈ Finset.range r, algebraMap F₈ F₁₆ (α ^ (2 ^ k)) := by
+    intro r
+    have htel := frob_telescoping_char2 r u
+    rw [hu_sq16] at htel
+    calc
+      u ^ (2 ^ r) = (u ^ (2 ^ r) + u) + u := by
+        rw [add_assoc, add_self_eq_zero_char2, add_zero]
+      _ = (∑ k ∈ Finset.range r, (algebraMap F₈ F₁₆ α) ^ (2 ^ k)) + u := by rw [htel]
+      _ = u + ∑ k ∈ Finset.range r, algebraMap F₈ F₁₆ (α ^ (2 ^ k)) := by
+        rw [add_comm]
+        simp [map_pow]
+  have hδ_β : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1 := by
+    have hterm : ∀ r : ℕ,
+        β ^ (2 ^ r) =
+          algebraMap F₈ F₁₆ (α ^ (2 ^ r)) * u +
+            algebraMap F₈ F₁₆ (∑ k ∈ Finset.range r, α ^ (2 ^ k) * α ^ (2 ^ r)) := by
+      intro r
+      dsimp [β]
+      rw [mul_pow, ← map_pow, hu_pow16 r, mul_add, Finset.mul_sum, map_sum]
+      congr 1
+      apply Finset.sum_congr rfl
+      intro k _
+      rw [map_mul, mul_comm]
+    simp_rw [hterm]
+    rw [Finset.sum_add_distrib, ← Finset.sum_mul, ← map_sum, ← map_sum, hTr, he2,
+      map_one, one_mul]
+  rcases (artinSchreier_irreducible_and_frobenius hcard α hTr).2 u hu with ⟨hu256_16, _⟩
+  have h2_8_eq : (2 ^ 8 : ℕ) = 256 := by norm_num
+  have h2_16_eq : (2 ^ 16 : ℕ) = 65536 := by norm_num
+  have h256_sq_eq : (256 * 256 : ℕ) = 65536 := by norm_num
+  have hsum_pow256 : ∀ s : Finset ℕ, ∀ f : ℕ → F₁₆,
+      (∑ r ∈ s, f r) ^ 256 = ∑ r ∈ s, (f r) ^ 256 := by
+    intro s f
+    classical
+    induction s using Finset.induction_on with
+    | empty => simp
+    | @insert a s ha ih =>
+      rw [Finset.sum_insert ha, add_pow_two_pow_field 8 256 h2_8_eq, ih, Finset.sum_insert ha]
+  have hTr16_β : (∑ r ∈ Finset.range 16, β ^ (2 ^ r)) = 1 := by
+    have h16_split : (16 : ℕ) = 8 + 8 := rfl
+    rw [h16_split, Finset.sum_range_add]
+    have hupper : (∑ x ∈ Finset.range 8, β ^ (2 ^ (8 + x))) =
+        (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) ^ 256 := by
+      rw [hsum_pow256]
+      apply Finset.sum_congr rfl
+      intro r _
+      rw [pow_add, h2_8_eq, mul_comm 256 (2 ^ r), pow_mul]
+    rw [hupper, hδ_β, add_pow_two_pow_field 8 256 h2_8_eq u 1, hu256_16, one_pow_field 256]
+    calc
+      (u + 1) + ((u + 1) + 1) = (u + u) + (1 + 1) + 1 := by ring
+      _ = 1 := by rw [add_self_eq_zero_char2, add_self_eq_zero_char2, zero_add, zero_add]
+  have hu32_256 : u₃₂ ^ 256 = u₃₂ + 1 := by
+    dsimp [u₃₂]
+    rw [← map_pow, hu256_16, map_add, map_one]
+  have hv_sq : v ^ 2 + v = algebraMap F₁₆ F₃₂ β := by
+    calc
+      v ^ 2 + v = (v ^ 2 + v + algebraMap F₁₆ F₃₂ β) + algebraMap F₁₆ F₃₂ β := by
+        rw [add_assoc, add_self_eq_zero_char2, add_zero]
+      _ = algebraMap F₁₆ F₃₂ β := by rw [hv, zero_add]
+  have htele_v := frob_telescoping_char2 8 v
+  rw [hv_sq, h2_8_eq] at htele_v
+  have hmap_δ : (∑ r ∈ Finset.range 8, (algebraMap F₁₆ F₃₂ β) ^ (2 ^ r)) = u₃₂ + 1 := by
+    dsimp [u₃₂]
+    have h1 := congrArg (algebraMap F₁₆ F₃₂) hδ_β
+    simpa [map_sum, map_pow, map_add, map_one] using h1
+  have hv256 : v ^ 256 = v + u₃₂ + 1 := by
+    rw [hmap_δ] at htele_v
+    calc
+      v ^ 256 = (v ^ 256 + v) + v := by
+        rw [add_assoc, add_self_eq_zero_char2, add_zero]
+      _ = (u₃₂ + 1) + v := by rw [htele_v]
+      _ = v + u₃₂ + 1 := by ring
+  have hv65536 : v ^ 65536 = v + 1 := by
+    rw [pow_sq_step_field h256_sq_eq v, hv256,
+      add_pow_two_pow_field 8 256 h2_8_eq (v + u₃₂) 1,
+      add_pow_two_pow_field 8 256 h2_8_eq v u₃₂,
+      hv256, hu32_256, one_pow_field 256]
+    calc
+      ((v + u₃₂ + 1) + (u₃₂ + 1)) + 1 = v + (u₃₂ + u₃₂) + (1 + 1) + 1 := by ring
+      _ = v + 1 := by rw [add_self_eq_zero_char2, add_self_eq_zero_char2, add_zero, add_zero]
+  have hfrob8_32 : ∀ a : F₈, (algebraMap F₈ F₃₂ a) ^ 256 = algebraMap F₈ F₃₂ a := by
+    intro a
+    rw [← map_pow, pow_256_eq_self_of_card_256 hcard a]
+  have hfrob8_65536 : ∀ a : F₈, (algebraMap F₈ F₃₂ a) ^ 65536 = algebraMap F₈ F₃₂ a := by
+    intro a
+    rw [pow_sq_step_field h256_sq_eq (algebraMap F₈ F₃₂ a), hfrob8_32, hfrob8_32]
+  have hu32_65536 : u₃₂ ^ 65536 = u₃₂ := by
+    rw [pow_sq_step_field h256_sq_eq u₃₂, hu32_256,
+      add_pow_two_pow_field 8 256 h2_8_eq u₃₂ 1, hu32_256,
+      one_pow_field 256, add_assoc, add_self_eq_zero_char2, add_zero]
+  have hu32_sq : u₃₂ ^ 2 + u₃₂ = algebraMap F₈ F₃₂ α := by
+    dsimp [u₃₂]
+    rw [IsScalarTower.algebraMap_apply F₈ F₁₆ F₃₂, ← map_pow, ← map_add, hu_sq16]
+  have huv_256 : (u₃₂ * v) ^ 256 =
+      (1 + algebraMap F₈ F₃₂ α) + u₃₂ + v + (u₃₂ * v) := by
+    rw [mul_pow_field 256, hu32_256, hv256]
+    calc
+      (u₃₂ + 1) * (v + u₃₂ + 1)
+        = (u₃₂ ^ 2 + u₃₂) + 1 + u₃₂ + v + u₃₂ * v := by ring
+      _ = (1 + algebraMap F₈ F₃₂ α) + u₃₂ + v + (u₃₂ * v) := by
+          rw [hu32_sq]
+          ring
+  have huv_65536 : (u₃₂ * v) ^ 65536 = u₃₂ + u₃₂ * v := by
+    rw [mul_pow_field 65536, hu32_65536, hv65536]
+    ring
+  refine ⟨hTr, he2, hδ_β, hTr16_β, hv256, hv65536, ?_⟩
+  intro a₀ a₁ a₂ a₃
+  dsimp
+  set z := algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * u₃₂ +
+    algebraMap F₈ F₃₂ a₂ * v + algebraMap F₈ F₃₂ a₃ * (u₃₂ * v)
+  constructor
+  · dsimp [z]
+    rw [add_pow_two_pow_field 8 256 h2_8_eq,
+      add_pow_two_pow_field 8 256 h2_8_eq,
+      add_pow_two_pow_field 8 256 h2_8_eq,
+      mul_pow_field 256, mul_pow_field 256, mul_pow_field 256,
+      hfrob8_32, hfrob8_32, hfrob8_32, hfrob8_32,
+      hu32_256, hv256, huv_256]
+    simp only [map_add, map_mul, map_one]
+    ring
+  · dsimp [z]
+    rw [add_pow_two_pow_field 16 65536 h2_16_eq,
+      add_pow_two_pow_field 16 65536 h2_16_eq,
+      add_pow_two_pow_field 16 65536 h2_16_eq,
+      mul_pow_field 65536, mul_pow_field 65536, mul_pow_field 65536,
+      hfrob8_65536, hfrob8_65536, hfrob8_65536, hfrob8_65536,
+      hu32_65536, hv65536, huv_65536]
+    simp only [map_add]
+    ring
 
 end TowerLchShardEc

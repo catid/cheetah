@@ -151,10 +151,10 @@ p_0 = a_0 K_0, \quad p_1 = a_1 K_1, \quad p_2 = (a_0 \oplus a_1) K_2, \qquad a w
 <a id="sec-2-3"></a>
 ### 2.3 Degree-4 Iterated Quadratic Tower $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \beta)`$
 
-Stacking a second Artin–Schreier step yields $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \beta)`$ with $`\mathrm{Tr}_{16/2}(\beta) = 1`$. Selecting $`\beta = \alpha u = \mathtt{0x2000}`$ makes $`\delta(\beta) := \bigoplus_{r=0}^7 \beta^{2^r} = u`$ identically (since the elementary symmetric sum $`e_2(\alpha, \dots, \alpha^{128}) = 0`$ for $`\alpha = \mathtt{0x20}`$), giving maximally sparse Frobenius actions (formalized in `TowerLchShardEc.phiLCH32_quartic_frobenius_and_W24_maps`):
+Stacking a second Artin–Schreier step yields $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \beta)`$ with $`\mathrm{Tr}_{16/2}(\beta) = 1`$. Selecting $`\beta = \alpha u = \mathtt{0x2000}`$ over `0x11D` makes $`\delta(\beta) := \bigoplus_{r=0}^7 \beta^{2^r} = u \oplus 1`$ identically (since the quadratic elementary symmetric sum $`e_2(\alpha, \dots, \alpha^{128}) = 1`$ for $`\alpha = \mathtt{0x20}`$, whose minimal polynomial is $`X^8 + X^7 + X^6 + X^5 + X^4 + X + 1`$), giving sparse Frobenius actions (formalized in `TowerLchShardEc.phiLCH32_quartic_frobenius_and_W24_maps` and `TowerLchShardEc.canonical_0x11D_0x20_0x2000_tower_frobenius`):
 
 ```math
-\phi_8(v) = v \oplus u, \qquad \phi_{16}(v) = v \oplus 1, \qquad \phi_8(a_0, a_1, a_2, a_3) = (a_0 \oplus a_1 \oplus \alpha a_3,\; a_1 \oplus a_2,\; a_2 \oplus a_3,\; a_3),
+\phi_8(v) = v \oplus u \oplus 1, \qquad \phi_{16}(v) = v \oplus 1, \qquad \phi_8(a_0, a_1, a_2, a_3) = \big(a_0 \oplus a_1 \oplus a_2 \oplus (1 \oplus \alpha) a_3,\; a_1 \oplus a_2 \oplus a_3,\; a_2 \oplus a_3,\; a_3\big),
 ```
 
 ```math

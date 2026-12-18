@@ -4,14 +4,19 @@
 import hashlib
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
 
+EMU_PREFIX = []
+CLI_EXE = ""
+
 
 def run(cmd, *, timeout=60, cwd=None):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    full_cmd = list(EMU_PREFIX) + list(cmd) if (EMU_PREFIX and cmd and cmd[0] == CLI_EXE) else list(cmd)
+    return subprocess.run(full_cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
 
 
 def sha256_file(path):
@@ -26,10 +31,18 @@ def sha256_file(path):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("Usage: cheetah_cli_test.py <path-to-cheetah-binary>")
-    exe = os.path.abspath(sys.argv[1])
+    global EMU_PREFIX, CLI_EXE
+    if len(sys.argv) < 2:
+        sys.exit("Usage: cheetah_cli_test.py [emulator args ...] <path-to-cheetah-binary>")
+    exe = os.path.abspath(sys.argv[-1])
     assert os.path.isfile(exe), f"CLI binary not found: {exe}"
+    CLI_EXE = exe
+    if len(sys.argv) > 2:
+        EMU_PREFIX = [a for a in sys.argv[1:-1] if a]
+    elif os.environ.get("CHEETAH_CLI_EMULATOR"):
+        EMU_PREFIX = shlex.split(os.environ["CHEETAH_CLI_EMULATOR"])
+    else:
+        EMU_PREFIX = []
 
     # 1. --version, --help, info (--json)
     r = run([exe, "--version"])
@@ -329,13 +342,17 @@ def main():
             # /dev/full stdout write failure MUST exit non-zero!
             if os.path.exists("/dev/full"):
                 with open("/dev/full", "wb") as df:
-                    pr = subprocess.run([exe, "info", "--json"], stdout=df, stderr=subprocess.PIPE)
+                    full_cmd = list(EMU_PREFIX) + [exe, "info", "--json"]
+                    pr = subprocess.run(full_cmd, stdout=df, stderr=subprocess.PIPE)
                     assert pr.returncode != 0, "Expected non-zero exit on /dev/full stdout failure!"
 
             # Zero-reported-size procfs file MUST be rejected by tail EOF check (never silent empty stripe!)
-            if os.path.exists("/proc/cpuinfo"):
-                r = run([exe, "encode", "-k", "2", "-r", "1", "/proc/cpuinfo", "-o", os.path.join(td, "proc_out")])
-                assert r.returncode == 1, f"Expected rc=1 on /proc/cpuinfo, got {r.returncode}: {r.stdout}"
+            # Note: use /proc/version rather than /proc/cpuinfo because qemu-user virtualizes /proc/cpuinfo
+            # into a regular non-zero-st_size temporary file while leaving /proc/version as true st_size==0 procfs.
+            proc_probe = "/proc/version" if os.path.exists("/proc/version") else "/proc/cpuinfo"
+            if os.path.exists(proc_probe) and os.stat(proc_probe).st_size == 0:
+                r = run([exe, "encode", "-k", "2", "-r", "1", proc_probe, "-o", os.path.join(td, "proc_out")])
+                assert r.returncode == 1, f"Expected rc=1 on {proc_probe}, got {r.returncode}: {r.stdout}"
 
             # Write+execute-only (non-listable 0300) output directory MUST fail scan (when not root)!
             if hasattr(os, "geteuid") and os.geteuid() != 0:

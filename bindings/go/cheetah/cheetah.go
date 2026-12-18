@@ -369,6 +369,20 @@ type alignedBufState struct {
 	closed bool
 }
 
+func (st *alignedBufState) finalize() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.ptr != nil {
+		C.cheetah_free_aligned(st.ptr)
+		st.ptr = nil
+	}
+	st.n = 0
+	st.closed = true
+}
+
 // AlignedBuf owns a 64-byte aligned C-allocated buffer created via cheetah_alloc_aligned.
 // Call Close() when finished to release the underlying C allocation.
 type AlignedBuf struct {
@@ -393,7 +407,9 @@ func NewAlignedBuf(n int) (*AlignedBuf, error) {
 		return nil, fmt.Errorf("cheetah_alloc_aligned(%d) misaligned: %w", n, ErrBadAlignment)
 	}
 	clear(unsafe.Slice((*byte)(p), n))
-	return &AlignedBuf{state: &alignedBufState{ptr: p, n: n}}, nil
+	st := &alignedBufState{ptr: p, n: n}
+	runtime.SetFinalizer(st, (*alignedBufState).finalize)
+	return &AlignedBuf{state: st}, nil
 }
 
 // NewAlignedBufFromBytes allocates a 64-byte aligned buffer initialized with a copy of src.
@@ -429,7 +445,12 @@ func (a *AlignedBuf) IsAligned() bool {
 	return a.state.ptr != nil && uintptr(a.state.ptr)%Alignment == 0
 }
 
-// Bytes returns a slice view over the aligned C buffer (nil when empty or closed).
+// Bytes returns a zero-copy slice view over the aligned C buffer (nil when empty or closed).
+//
+// WARNING: The returned slice aliases C-allocated memory owned by AlignedBuf, not Go GC memory.
+// The caller MUST keep the AlignedBuf alive (e.g. via runtime.KeepAlive(a) or WithBytes) for as
+// long as the slice is read or written, and MUST NOT use the slice after Close(). Use CloneBytes
+// or CopyTo when a Go-heap-managed copy independent of AlignedBuf's lifetime is needed.
 func (a *AlignedBuf) Bytes() []byte {
 	if a == nil || a.state == nil {
 		return nil
@@ -442,9 +463,58 @@ func (a *AlignedBuf) Bytes() []byte {
 	return unsafe.Slice((*byte)(a.state.ptr), a.state.n)
 }
 
-// Slice returns a slice view over the aligned C buffer (alias for Bytes).
+// Slice returns a zero-copy slice view over the aligned C buffer (alias for Bytes; see Bytes
+// lifetime warning).
 func (a *AlignedBuf) Slice() []byte {
 	return a.Bytes()
+}
+
+// CloneBytes returns a newly allocated Go-managed copy of the buffer contents (nil when empty or closed).
+func (a *AlignedBuf) CloneBytes() []byte {
+	if a == nil || a.state == nil {
+		return nil
+	}
+	a.state.mu.RLock()
+	defer a.state.mu.RUnlock()
+	if a.state.n == 0 || a.state.ptr == nil {
+		return nil
+	}
+	out := make([]byte, a.state.n)
+	copy(out, unsafe.Slice((*byte)(a.state.ptr), a.state.n))
+	return out
+}
+
+// CopyTo copies up to min(len(dst), a.Len()) bytes into dst while holding a read lock on the
+// underlying C allocation, returning the number of bytes copied.
+func (a *AlignedBuf) CopyTo(dst []byte) int {
+	if a == nil || a.state == nil || len(dst) == 0 {
+		return 0
+	}
+	a.state.mu.RLock()
+	defer a.state.mu.RUnlock()
+	if a.state.n == 0 || a.state.ptr == nil {
+		return 0
+	}
+	return copy(dst, unsafe.Slice((*byte)(a.state.ptr), a.state.n))
+}
+
+// WithBytes invokes fn with a zero-copy slice view while holding a read lock that keeps the
+// underlying C allocation alive across fn's execution (passes nil when empty or closed).
+func (a *AlignedBuf) WithBytes(fn func([]byte)) {
+	if fn == nil {
+		return
+	}
+	if a == nil || a.state == nil {
+		fn(nil)
+		return
+	}
+	a.state.mu.RLock()
+	defer a.state.mu.RUnlock()
+	if a.state.n == 0 || a.state.ptr == nil {
+		fn(nil)
+		return
+	}
+	fn(unsafe.Slice((*byte)(a.state.ptr), a.state.n))
 }
 
 // Close releases the underlying C allocation. Safe to call multiple times, concurrently, or on nil.
@@ -454,6 +524,7 @@ func (a *AlignedBuf) Close() {
 	}
 	a.state.mu.Lock()
 	defer a.state.mu.Unlock()
+	runtime.SetFinalizer(a.state, nil)
 	if a.state.ptr != nil {
 		C.cheetah_free_aligned(a.state.ptr)
 		a.state.ptr = nil
@@ -638,6 +709,7 @@ func checkDisjointSpans(spans []byteSpan) error {
 // Plan wraps an opaque C CheetahPlan handle. A Plan is safe for concurrent use
 // across goroutines when each caller supplies disjoint workspaces and outputs.
 type Plan struct {
+	_   noCopy
 	mu  sync.RWMutex
 	raw *C.CheetahPlan
 	k   uint32
@@ -679,7 +751,9 @@ func NewPlan(originalCount, recoveryCount uint32, hintShardBytes int, opts *Opti
 	if gran < 1 {
 		gran = 1
 	}
-	return &Plan{raw: raw, k: originalCount, r: recoveryCount, g: gran}, nil
+	p := &Plan{raw: raw, k: originalCount, r: recoveryCount, g: gran}
+	runtime.SetFinalizer(p, (*Plan).Close)
+	return p, nil
 }
 
 // Granularity returns the minimum shard byte-size quantum (1 for GF(2^8) or R==0,
@@ -730,6 +804,7 @@ func (p *Plan) Close() {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	runtime.SetFinalizer(p, nil)
 	if p.raw != nil {
 		C.cheetah_plan_destroy(p.raw)
 		p.raw = nil

@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 
+# Versioning axes (F11):
+#   - Product release tags: v1.0, v1.1, v1.1.1, ...
+#   - Shared-library SONAME / CMake VERSION: 2.2.0 (SOVERSION 2 => libcheetah.so.2, ABI-compatible across v1.x)
+#   - Additive ELF symbol-version nodes (cmake/cheetah.map): CHEETAH_1.0 (33 exports) + CHEETAH_1.1 (5 exports) = 38 exports
 project(cheetah
     VERSION 2.2.0
     DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (Direct GFNI + Subfield-Collapsed Tower-LCH)"
@@ -742,6 +746,14 @@ if(CHEETAH_ARCH_ARM64)
                 COMPILE_OPTIONS "${_cheetah_arm64_base_flags}"
             )
         endif()
+        set_property(SOURCE ${CHEETAH_NEON_LEAF_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
+    elseif(CHEETAH_MACOS_UNIVERSAL)
+        check_cxx_compiler_flag("-Xarch_arm64 -march=armv8-a+simd" _cheetah_has_xarch_arm64_armv80)
+        if(_cheetah_has_xarch_arm64_armv80)
+            set_property(SOURCE ${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES}
+                APPEND PROPERTY COMPILE_OPTIONS "-Xarch_arm64" "-march=armv8-a+simd"
+            )
+        endif()
         if(NOT MSVC)
             set_property(SOURCE ${CHEETAH_NEON_LEAF_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
         endif()
@@ -965,7 +977,7 @@ if(NOT _cheetah_pgo_mode STREQUAL "OFF")
 endif()
 
 # ----------------------------------------------------------------------------
-# Exact Public C ABI Symbol Allowlist (33 CHEETAH_EXPORT functions in cheetah.h)
+# Exact Public C ABI Symbol Allowlist (38 CHEETAH_EXPORT functions: 33 CHEETAH_1.0 + 5 CHEETAH_1.1)
 # ----------------------------------------------------------------------------
 set(_cheetah_exported_symbols
     cheetah_init
@@ -1425,9 +1437,15 @@ if(CHEETAH_BUILD_TESTS)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_10plus6_isal.cpp")
         _cheetah_add_internal_cpp_target(bench_10plus6_isal tests/bench_10plus6_isal.cpp FALSE)
-        set(_cheetah_isal_hints "/home/catid/wave3/isal_install")
+        set(_cheetah_isal_hints "")
         if(CHEETAH_ISAL_ROOT)
-            list(PREPEND _cheetah_isal_hints "${CHEETAH_ISAL_ROOT}")
+            list(APPEND _cheetah_isal_hints "${CHEETAH_ISAL_ROOT}")
+        endif()
+        if(DEFINED ENV{CHEETAH_ISAL_ROOT} AND NOT "$ENV{CHEETAH_ISAL_ROOT}" STREQUAL "")
+            list(APPEND _cheetah_isal_hints "$ENV{CHEETAH_ISAL_ROOT}")
+        endif()
+        if(DEFINED ENV{ISAL_ROOT} AND NOT "$ENV{ISAL_ROOT}" STREQUAL "")
+            list(APPEND _cheetah_isal_hints "$ENV{ISAL_ROOT}")
         endif()
         find_library(CHEETAH_ISAL_LIBRARY NAMES libisal.a isal HINTS ${_cheetah_isal_hints} PATH_SUFFIXES lib lib64)
         find_path(CHEETAH_ISAL_INCLUDE_DIR NAMES isa-l/erasure_code.h erasure_code.h HINTS ${_cheetah_isal_hints} PATH_SUFFIXES include)
@@ -1456,6 +1474,7 @@ if(CHEETAH_BUILD_TESTS)
                 NAME cheetah_cli_test
                 COMMAND ${Python3_EXECUTABLE}
                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/cheetah_cli_test.py
+                        ${CMAKE_CROSSCOMPILING_EMULATOR}
                         $<TARGET_FILE:cheetah_cli>
             )
         endif()

@@ -3,6 +3,7 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <vector>
 #include "core/gf256.hpp"
 
 #if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)
@@ -428,6 +429,65 @@ static inline constexpr uint32_t tower32_square(uint32_t a,
     const uint16_t a1_sq = tower_square(a1, alpha);
     return tower32_pack(static_cast<uint16_t>(a0_sq ^ tower_mul(beta, a1_sq, alpha)), a1_sq);
 }
+
+[[maybe_unused]] static inline consteval bool verify_default_tower32_artin_schreier() noexcept {
+    // 1. delta(0x2000) = sum_{r=0}^7 (0x2000)^{2^r} = 0x0101 = u + 1 over GF(2^8)/0x11D.
+    uint16_t cur = kDefaultTower32Beta;
+    uint16_t delta = 0u;
+    for (int r = 0; r < 8; ++r) {
+        delta = static_cast<uint16_t>(delta ^ cur);
+        cur = tower_square(cur, kDefaultTowerAlpha);
+    }
+    if (delta != 0x0101u) return false;
+
+    // 2. Tr_{16/2}(0x2000) = sum_{r=0}^{15} (0x2000)^{2^r} = 1 => v^2 + v + 0x2000 is irreducible.
+    uint16_t tr16 = delta;
+    for (int r = 8; r < 16; ++r) {
+        tr16 = static_cast<uint16_t>(tr16 ^ cur);
+        cur = tower_square(cur, kDefaultTowerAlpha);
+    }
+    if (tr16 != 0x0001u) return false;
+
+    // 3. v^{256} = v + u + 1 = 0x00010101 and v^{65536} = v + 1 = 0x00010001.
+    uint32_t v_pow = 0x00010000u;
+    for (int r = 0; r < 8; ++r) v_pow = tower32_square(v_pow);
+    if (v_pow != 0x00010101u) return false;
+    for (int r = 8; r < 16; ++r) v_pow = tower32_square(v_pow);
+    if (v_pow != 0x00010001u) return false;
+
+    // 4. Exact 4-tuple Frobenius automorphism phi_8(z) = z^{256} across all 32 F_2 basis elements:
+    //    phi_8(a0, a1, a2, a3) = (a0 ^ a1 ^ a2 ^ ((1 ^ alpha) * a3), a1 ^ a2 ^ a3, a2 ^ a3, a3).
+    for (int bit = 0; bit < 32; ++bit) {
+        const uint32_t z = uint32_t{1u} << bit;
+        uint32_t z256 = z;
+        for (int r = 0; r < 8; ++r) z256 = tower32_square(z256);
+        const uint32_t phi = z256;
+        const uint8_t a0 = static_cast<uint8_t>(z & 0xFFu);
+        const uint8_t a1 = static_cast<uint8_t>((z >> 8) & 0xFFu);
+        const uint8_t a2 = static_cast<uint8_t>((z >> 16) & 0xFFu);
+        const uint8_t a3 = static_cast<uint8_t>((z >> 24) & 0xFFu);
+        const uint8_t c0 = static_cast<uint8_t>(
+            a0 ^ a1 ^ a2 ^ gf256_mul(static_cast<uint8_t>(1u ^ kDefaultTowerAlpha), a3));
+        const uint8_t c1 = static_cast<uint8_t>(a1 ^ a2 ^ a3);
+        const uint8_t c2 = static_cast<uint8_t>(a2 ^ a3);
+        const uint8_t c3 = a3;
+        if (phi != tower32_pack4(c0, c1, c2, c3)) return false;
+    }
+    return true;
+}
+static_assert(verify_default_tower32_artin_schreier(),
+              "kDefaultTower32Beta=0x2000 must satisfy delta=u+1, Tr_{16/2}=1, v^256=v+u+1, and exact 4-tuple phi_8");
+
+// Shared immortal lock-free per-alpha GF(2^16) multiplicative log/exp tables (F3/O7).
+struct TowerLogExpTables {
+    uint8_t alpha = kDefaultTowerAlpha;
+    std::vector<uint16_t> exp_tbl;  // size 65536 (exp_tbl[65535] == exp_tbl[0] == 1)
+    std::vector<uint16_t> log_tbl;  // size 65536 (log_tbl[0] == 0)
+
+    CHEETAH_NOINLINE_NOVEC explicit TowerLogExpTables(uint8_t alpha_in);
+};
+
+const TowerLogExpTables* get_shared_tower_log_exp_tables(uint8_t alpha);
 
 static inline constexpr uint16_t tower32_norm16(uint32_t a,
                                                 uint8_t alpha = kDefaultTowerAlpha,

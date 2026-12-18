@@ -1333,21 +1333,6 @@ constexpr DispatchSelection select_optimal_dispatch(uint32_t N,
     return sel;
 }}
 
-// Convenience wrapper returning ScheduleConfig only.
-constexpr ScheduleConfig select_optimal_schedule(uint32_t N,
-                                                 uint32_t K,
-                                                 size_t shard_bytes,
-                                                 uint32_t max_threads = 128u) noexcept {{
-    return select_optimal_dispatch(N, K, shard_bytes, max_threads).schedule;
-}}
-
-constexpr PinningPolicy select_optimal_pinning(uint32_t N,
-                                               uint32_t K,
-                                               size_t shard_bytes,
-                                               uint32_t max_threads = 128u) noexcept {{
-    return select_optimal_dispatch(N, K, shard_bytes, max_threads).pinning_policy;
-}}
-
 }}  // namespace cheetah_core::dispatch
 """
     return header, table_sha

@@ -145,6 +145,7 @@ public:
 
 private:
     friend struct Regime0RepairAccess;
+    friend struct Regime0TestAccess;
     ScheduleConfig cfg_{};
     bool is_raid5_fastpath_ = false;
     bool is_raid6_fastpath_ = false;
@@ -234,6 +235,7 @@ public:
 
 private:
     friend struct Regime0RepairAccess;
+    friend struct Regime0TestAccess;
     ScheduleConfig cfg_{};
     uint8_t alpha_ = kDefaultTowerAlpha;
     bool planar_altmap_ = true;

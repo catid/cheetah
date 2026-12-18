@@ -1,25 +1,28 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// libFuzzer target: Exhaustive C ABI fuzzer exercising ALL 33/33 exported
-// cheetah_* functions in include/cheetah.h under hostile and valid inputs:
-//   1. cheetah_init                      18. cheetah_plan_destroy
-//   2. cheetah_is_supported              19. cheetah_plan_engine
-//   3. cheetah_detected_isa              20. cheetah_plan_isa
-//   4. cheetah_options_default           21. cheetah_plan_engine_detail
-//   5. cheetah_result_string             22. cheetah_plan_original_count
-//   6. cheetah_engine_name               23. cheetah_plan_recovery_count
-//   7. cheetah_isa_name                  24. cheetah_plan_num_threads
-//   8. cheetah_alignment                 25. cheetah_plan_workspace_bytes
-//   9. cheetah_granularity               26. cheetah_plan_encode
-//  10. cheetah_alloc_aligned             27. cheetah_plan_decode
-//  11. cheetah_free_aligned              28. cheetah_plan_decode_ex
-//  12. cheetah_encode_work_count         29. cheetah_plan_verify_workspace_bytes
-//  13. cheetah_decode_work_count         30. cheetah_plan_verify
-//  14. cheetah_workspace_bytes           31. cheetah_plan_correct_workspace_bytes
-//  15. cheetah_encode                    32. cheetah_plan_locate
-//  16. cheetah_decode                    33. cheetah_plan_correct
-//  17. cheetah_plan_create
+// libFuzzer target: Exhaustive C ABI fuzzer exercising ALL 38/38 exported
+// cheetah_* functions in include/cheetah.h (33 CHEETAH_1.0 + 5 CHEETAH_1.1)
+// under hostile and valid inputs:
+//   1. cheetah_init                      20. cheetah_plan_isa
+//   2. cheetah_is_supported              21. cheetah_plan_engine_detail
+//   3. cheetah_detected_isa              22. cheetah_plan_original_count
+//   4. cheetah_options_default           23. cheetah_plan_recovery_count
+//   5. cheetah_result_string             24. cheetah_plan_num_threads
+//   6. cheetah_engine_name               25. cheetah_plan_workspace_bytes
+//   7. cheetah_isa_name                  26. cheetah_plan_encode
+//   8. cheetah_alignment                 27. cheetah_plan_decode
+//   9. cheetah_granularity               28. cheetah_plan_decode_ex
+//  10. cheetah_alloc_aligned             29. cheetah_plan_verify_workspace_bytes
+//  11. cheetah_free_aligned              30. cheetah_plan_verify
+//  12. cheetah_encode_work_count         31. cheetah_plan_correct_workspace_bytes
+//  13. cheetah_decode_work_count         32. cheetah_plan_locate
+//  14. cheetah_workspace_bytes           33. cheetah_plan_correct
+//  15. cheetah_encode                    34. cheetah_plan_granularity
+//  16. cheetah_decode                    35. cheetah_plan_update_workspace_bytes
+//  17. cheetah_plan_create               36. cheetah_plan_update_parity
+//  18. cheetah_plan_destroy              37. cheetah_plan_update_parity_delta
+//  19. cheetah_plan_engine               38. cheetah_plan_update_parity_batch
 
 #include <fuzzer/FuzzedDataProvider.h>
 
@@ -51,6 +54,8 @@ static_assert(offsetof(CheetahOptions, cpu_isa) == 16u, "cpu_isa offset");
 static_assert(sizeof(CheetahErrorReport) == (sizeof(void*) == 4u ? 24u : 32u),
               "CheetahErrorReport ABI size mismatch");
 static_assert(static_cast<uint32_t>(CHEETAH_ISA_AVX512) == 7u, "CHEETAH_ISA_AVX512 == 7");
+static_assert(sizeof(CheetahUpdateKind) == 4u, "CheetahUpdateKind must be 4 bytes");
+static_assert(offsetof(CheetahParityUpdate, struct_size) == 0u, "CheetahParityUpdate::struct_size offset");
 
 namespace {
 
@@ -154,6 +159,9 @@ bool run_preinit_and_init() noexcept {
     FUZZ_CHECK(cheetah_plan_verify(nullptr, 64u, nullptr, nullptr, nullptr, 0u) == CHEETAH_NOT_INITIALIZED);
     FUZZ_CHECK(cheetah_plan_locate(nullptr, 64u, nullptr, nullptr, nullptr, nullptr, 0u) == CHEETAH_NOT_INITIALIZED);
     FUZZ_CHECK(cheetah_plan_correct(nullptr, 64u, nullptr, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, 0u) == CHEETAH_NOT_INITIALIZED);
+    FUZZ_CHECK(cheetah_plan_update_parity(nullptr, 64u, 0u, nullptr, nullptr, nullptr, nullptr, 0u) == CHEETAH_NOT_INITIALIZED);
+    FUZZ_CHECK(cheetah_plan_update_parity_delta(nullptr, 64u, 0u, nullptr, nullptr, nullptr, 0u) == CHEETAH_NOT_INITIALIZED);
+    FUZZ_CHECK(cheetah_plan_update_parity_batch(nullptr, 64u, 0u, nullptr, nullptr, nullptr, 0u) == CHEETAH_NOT_INITIALIZED);
 
     FUZZ_CHECK(cheetah_init() == CHEETAH_SUCCESS);
 
@@ -270,6 +278,8 @@ void fuzz_metadata_and_hostile_create(FuzzedDataProvider& fdp) noexcept {
     FUZZ_CHECK(cheetah_plan_workspace_bytes(nullptr, 64u) == 0u);
     FUZZ_CHECK(cheetah_plan_verify_workspace_bytes(nullptr, 64u) == 0u);
     FUZZ_CHECK(cheetah_plan_correct_workspace_bytes(nullptr, 64u) == 0u);
+    FUZZ_CHECK(cheetah_plan_granularity(nullptr) == 0u);
+    FUZZ_CHECK(cheetah_plan_update_workspace_bytes(nullptr, 64u, 1u) == 0u);
 
     // Hostile cheetah_plan_create & cheetah_workspace_bytes
     FUZZ_CHECK(cheetah_plan_create(4u, 2u, 64u, nullptr, nullptr) == CHEETAH_INVALID_ARGUMENT);
@@ -293,10 +303,13 @@ void fuzz_metadata_and_hostile_create(FuzzedDataProvider& fdp) noexcept {
         FUZZ_CHECK(cheetah_decode(64u, bk, br, nullptr, nullptr, nullptr, nullptr, 0u) == CHEETAH_INVALID_COUNTS);
     }
 
-    // Hostile buffer_bytes (0, non-multiple of 64, > SIZE_MAX / 4)
+    // Hostile buffer_bytes:
+    //  (1) Universal invalid sizes (0 and > SIZE_MAX / 4) rejected across all fields incl. gran == 1
+    //  (2) Non-multiple of field symbol granularity rejected on GF(2^16) (gran == 2) & GF(2^32) (gran == 4)
     constexpr size_t kMaxBuf = std::numeric_limits<size_t>::max() / size_t{4u};
-    const std::array<size_t, 7> bad_sizes = {
-        0u, 1u, 32u, 63u, 65u,
+    const std::array<size_t, 4> bad_sizes = {
+        0u,
+        kMaxBuf + 1u,
         (kMaxBuf & ~size_t{63u}) + 64u,
         std::numeric_limits<size_t>::max(),
     };
@@ -308,6 +321,14 @@ void fuzz_metadata_and_hostile_create(FuzzedDataProvider& fdp) noexcept {
         FUZZ_CHECK(cheetah_workspace_bytes(4u, 2u, bs, nullptr) == 0u);
         FUZZ_CHECK(cheetah_encode(bs, 4u, 2u, nullptr, nullptr, nullptr, 0u) == CHEETAH_INVALID_SIZE);
         FUZZ_CHECK(cheetah_decode(bs, 4u, 2u, nullptr, nullptr, nullptr, nullptr, 0u) == CHEETAH_INVALID_SIZE);
+    }
+    {
+        const std::array<size_t, 4> odd16_sizes = {1u, 33u, 63u, 923u};
+        const size_t os16 = odd16_sizes[fdp.ConsumeIntegralInRange<size_t>(0u, odd16_sizes.size() - 1u)];
+        PlanGuard pg16;
+        FUZZ_CHECK(cheetah_plan_create(300u, 4u, os16, nullptr, &pg16.ptr) == CHEETAH_INVALID_SIZE);
+        FUZZ_CHECK(pg16.ptr == nullptr);
+        FUZZ_CHECK(cheetah_workspace_bytes(300u, 4u, os16, nullptr) == 0u);
     }
 
     // Hostile CheetahOptions (bad struct_size, bad flags, out-of-range engine/ISA, domain violations)
@@ -387,8 +408,6 @@ void fuzz_metadata_and_hostile_create(FuzzedDataProvider& fdp) noexcept {
 void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
     const uint32_t K = fdp.ConsumeIntegralInRange<uint32_t>(1u, 16u);
     const uint32_t R = fdp.ConsumeIntegralInRange<uint32_t>(0u, 8u);
-    constexpr std::array<size_t, 5> kSizes = {64u, 128u, 192u, 256u, 512u};
-    const size_t S = kSizes[fdp.ConsumeIntegralInRange<size_t>(0u, kSizes.size() - 1u)];
 
     CheetahOptions opts = cheetah_options_default();
     opts.engine = static_cast<CheetahEngine>(fdp.ConsumeIntegralInRange<uint32_t>(0u, 3u));
@@ -396,10 +415,17 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
     opts.num_threads = fdp.ConsumeIntegralInRange<uint32_t>(0u, 2u);
 
     PlanGuard pg;
-    const CheetahResult crc = cheetah_plan_create(K, R, S, &opts, &pg.ptr);
+    const CheetahResult crc = cheetah_plan_create(K, R, 64u, &opts, &pg.ptr);
     FUZZ_CHECK(crc == CHEETAH_SUCCESS && pg.ptr != nullptr);
 
     const CheetahPlan* plan = pg.ptr;
+    const size_t gran = cheetah_plan_granularity(plan);
+    FUZZ_CHECK(gran == 1u || gran == 2u || gran == 4u);
+    const std::array<size_t, 9> kSizes = {
+        gran, 3u * gran, 17u * gran, 63u * gran, 64u, 65u * gran, 128u, 192u, 512u
+    };
+    const size_t S = kSizes[fdp.ConsumeIntegralInRange<size_t>(0u, kSizes.size() - 1u)];
+
     FUZZ_CHECK(cheetah_plan_original_count(plan) == K);
     FUZZ_CHECK(cheetah_plan_recovery_count(plan) == R);
     FUZZ_CHECK(cheetah_plan_num_threads(plan) >= 1u);
@@ -409,16 +435,27 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
     FUZZ_CHECK(detail != nullptr && detail[0] != '\0');
 
     // Invalid buffer_bytes on workspace sizing helpers -> 0
+    constexpr size_t kOverMaxBuf = std::numeric_limits<size_t>::max() / size_t{4u} + 1u;
     FUZZ_CHECK(cheetah_plan_workspace_bytes(plan, 0u) == 0u);
-    FUZZ_CHECK(cheetah_plan_workspace_bytes(plan, 63u) == 0u);
+    FUZZ_CHECK(cheetah_plan_workspace_bytes(plan, kOverMaxBuf) == 0u);
     FUZZ_CHECK(cheetah_plan_verify_workspace_bytes(plan, 0u) == 0u);
-    FUZZ_CHECK(cheetah_plan_verify_workspace_bytes(plan, 65u) == 0u);
+    FUZZ_CHECK(cheetah_plan_verify_workspace_bytes(plan, kOverMaxBuf) == 0u);
     FUZZ_CHECK(cheetah_plan_correct_workspace_bytes(plan, 0u) == 0u);
-    FUZZ_CHECK(cheetah_plan_correct_workspace_bytes(plan, 65u) == 0u);
+    FUZZ_CHECK(cheetah_plan_correct_workspace_bytes(plan, kOverMaxBuf) == 0u);
+    FUZZ_CHECK(cheetah_plan_update_workspace_bytes(plan, 0u, 1u) == 0u);
+    FUZZ_CHECK(cheetah_plan_update_workspace_bytes(plan, kOverMaxBuf, 1u) == 0u);
+    if (gran > 1u) {
+        FUZZ_CHECK(cheetah_plan_workspace_bytes(plan, S + 1u) == 0u);
+        FUZZ_CHECK(cheetah_plan_verify_workspace_bytes(plan, S + 1u) == 0u);
+        FUZZ_CHECK(cheetah_plan_correct_workspace_bytes(plan, S + 1u) == 0u);
+        FUZZ_CHECK(cheetah_plan_update_workspace_bytes(plan, S + 1u, 1u) == 0u);
+    }
 
     const size_t enc_ws_bytes = cheetah_plan_workspace_bytes(plan, S);
     const size_t ver_ws_bytes = cheetah_plan_verify_workspace_bytes(plan, S);
     const size_t cor_ws_bytes = cheetah_plan_correct_workspace_bytes(plan, S);
+    const size_t upd_ws_bytes = cheetah_plan_update_workspace_bytes(plan, S, 4u);
+    FUZZ_CHECK(upd_ws_bytes == 0u);
     if (R == 0u) {
         FUZZ_CHECK(enc_ws_bytes == 0u);
         FUZZ_CHECK(ver_ws_bytes == 0u);
@@ -518,19 +555,52 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
     FUZZ_CHECK(cheetah_plan_correct(nullptr, S, orig_m.data(), rec_m.data(), out_orig_m.data(),
                                     out_rec_m.data(), CHEETAH_CORRECT_ALL, nullptr,
                                     ws.ptr, cor_ws_bytes) == CHEETAH_INVALID_ARGUMENT);
+    FUZZ_CHECK(cheetah_plan_update_parity(nullptr, S, 0u, orig_c[0], orig_c[0],
+                                          R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+               CHEETAH_INVALID_ARGUMENT);
+    FUZZ_CHECK(cheetah_plan_update_parity_delta(nullptr, S, 0u, orig_c[0],
+                                                R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+               CHEETAH_INVALID_ARGUMENT);
+    FUZZ_CHECK(cheetah_plan_update_parity_batch(nullptr, S, 0u, nullptr,
+                                                R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+               CHEETAH_INVALID_ARGUMENT);
 
-    // (b) Bad buffer_bytes on all plan ops
-    const size_t bad_s = fdp.ConsumeBool() ? 0u : (S + 1u);
-    FUZZ_CHECK(cheetah_plan_encode(plan, bad_s, orig_c.data(), rec_m.data(), ws.ptr, enc_ws_bytes) ==
+    // (b) Bad buffer_bytes on all plan ops (respecting v1.1 field granularity!)
+    const size_t bad_s = (gran == 1u)
+                             ? (fdp.ConsumeBool() ? 0u : kOverMaxBuf)
+                             : (fdp.ConsumeBool() ? 0u : (S + 1u));
+    FUZZ_CHECK(cheetah_plan_encode(plan, bad_s, orig_c.data(),
+                                   R > 0u ? rec_m.data() : nullptr, ws.ptr, enc_ws_bytes) ==
                CHEETAH_INVALID_SIZE);
-    FUZZ_CHECK(cheetah_plan_decode_ex(plan, bad_s, orig_c.data(), rec_c.data(), out_orig_m.data(),
-                                      out_rec_m.data(), CHEETAH_DECODE_DATA_ONLY,
+    FUZZ_CHECK(cheetah_plan_decode_ex(plan, bad_s, orig_c.data(),
+                                      R > 0u ? rec_c.data() : nullptr, out_orig_m.data(),
+                                      R > 0u ? out_rec_m.data() : nullptr, CHEETAH_DECODE_DATA_ONLY,
                                       ws.ptr, enc_ws_bytes) == CHEETAH_INVALID_SIZE);
-    FUZZ_CHECK(cheetah_plan_verify(plan, bad_s, orig_c.data(), rec_c.data(), ws.ptr, ver_ws_bytes) ==
+    if (R > 0u) {
+        FUZZ_CHECK(cheetah_plan_verify(plan, bad_s, orig_c.data(), rec_c.data(), ws.ptr, ver_ws_bytes) ==
+                   CHEETAH_INVALID_SIZE);
+        FUZZ_CHECK(cheetah_plan_locate(plan, bad_s, orig_c.data(), rec_c.data(), nullptr,
+                                       ws.ptr, cor_ws_bytes) == CHEETAH_INVALID_SIZE);
+        FUZZ_CHECK(cheetah_plan_correct(plan, bad_s, orig_m.data(), rec_m.data(), out_orig_m.data(),
+                                        out_rec_m.data(), CHEETAH_CORRECT_DATA_ONLY, nullptr,
+                                        ws.ptr, cor_ws_bytes) == CHEETAH_INVALID_SIZE);
+    }
+    FUZZ_CHECK(cheetah_plan_update_parity(plan, bad_s, 0u, orig_c[0], orig_c[0],
+                                          R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
                CHEETAH_INVALID_SIZE);
-    FUZZ_CHECK(cheetah_plan_correct(plan, bad_s, orig_m.data(), rec_m.data(), out_orig_m.data(),
-                                    out_rec_m.data(), CHEETAH_CORRECT_DATA_ONLY, nullptr,
-                                    ws.ptr, cor_ws_bytes) == CHEETAH_INVALID_SIZE);
+    FUZZ_CHECK(cheetah_plan_update_parity_delta(plan, bad_s, 0u, orig_c[0],
+                                                R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+               CHEETAH_INVALID_SIZE);
+    {
+        CheetahParityUpdate u0{};
+        u0.struct_size = sizeof(CheetahParityUpdate);
+        u0.original_index = 0u;
+        u0.kind = CHEETAH_UPDATE_DELTA;
+        u0.delta = orig_c[0];
+        FUZZ_CHECK(cheetah_plan_update_parity_batch(plan, bad_s, 1u, &u0,
+                                                    R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_SIZE);
+    }
 
     // (c) Bad decode_flags & correct_flags
     const uint32_t bad_dflags = fdp.ConsumeIntegralInRange<uint32_t>(2u, 0xFFFFFFFFu);
@@ -542,24 +612,30 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
                                     out_rec_m.data(), bad_cflags, nullptr,
                                     ws.ptr, cor_ws_bytes) == CHEETAH_INVALID_ARGUMENT);
 
-    // (d) Misaligned original shard pointer
+    // (d) v1.1 Arbitrary 1-byte shard pointer alignment: +misalign shard pointers SUCCEED bit-identically!
     {
-        auto bad_orig_c = orig_c;
-        auto bad_orig_m = orig_m;
         const uint32_t idx = fdp.ConsumeIntegralInRange<uint32_t>(0u, K - 1u);
-        bad_orig_c[idx] = orig_bufs[idx].ptr + misalign;
-        bad_orig_m[idx] = orig_bufs[idx].ptr + misalign;
-        FUZZ_CHECK(cheetah_plan_encode(plan, S, bad_orig_c.data(), R > 0u ? rec_m.data() : nullptr,
-                                       ws.ptr, enc_ws_bytes) == CHEETAH_BAD_ALIGNMENT);
-        FUZZ_CHECK(cheetah_plan_decode(plan, S, bad_orig_c.data(), R > 0u ? rec_c.data() : nullptr,
-                                       out_orig_m.data(), ws.ptr, enc_ws_bytes) == CHEETAH_BAD_ALIGNMENT);
+        AlignedBuf mis_in(S + 64u);
+        std::memcpy(mis_in.ptr + misalign, orig_bufs[idx].ptr, S);
+        auto unaligned_orig_c = orig_c;
+        unaligned_orig_c[idx] = mis_in.ptr + misalign;
+
+        std::vector<AlignedBuf> mis_par_bufs;
+        std::vector<void*> mis_par_m(R);
+        mis_par_bufs.reserve(R);
+        for (uint32_t r = 0u; r < R; ++r) {
+            mis_par_bufs.emplace_back(S + 64u);
+            mis_par_m[r] = mis_par_bufs.back().ptr + misalign;
+        }
+        FUZZ_CHECK(cheetah_plan_encode(plan, S, unaligned_orig_c.data(),
+                                       R > 0u ? mis_par_m.data() : nullptr,
+                                       ws.ptr, enc_ws_bytes) == CHEETAH_SUCCESS);
+        for (uint32_t r = 0u; r < R; ++r) {
+            FUZZ_CHECK(std::memcmp(mis_par_m[r], snap_rec[r].data(), S) == 0);
+        }
         if (R > 0u) {
-            FUZZ_CHECK(cheetah_plan_verify(plan, S, bad_orig_c.data(), rec_c.data(),
-                                           ws.ptr, ver_ws_bytes) == CHEETAH_BAD_ALIGNMENT);
-            FUZZ_CHECK(cheetah_plan_correct(plan, S, bad_orig_m.data(), rec_m.data(),
-                                            out_orig_m.data(), out_rec_m.data(),
-                                            CHEETAH_CORRECT_DATA_ONLY, nullptr,
-                                            ws.ptr, cor_ws_bytes) == CHEETAH_BAD_ALIGNMENT);
+            FUZZ_CHECK(cheetah_plan_verify(plan, S, unaligned_orig_c.data(), rec_c.data(),
+                                           ws.ptr, ver_ws_bytes) == CHEETAH_SUCCESS);
         }
     }
 
@@ -787,6 +863,89 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
         FUZZ_CHECK(cheetah_plan_verify(plan, S, orig_c.data(), rec_c.data(), nullptr, 0u) ==
                    CHEETAH_SUCCESS);
     }
+
+    // (k) Hostile CHEETAH_1.1 incremental parity update checks (0 bytes mutated on every rejection!)
+    {
+        AlignedBuf delta_tmp(S);
+        fill_pattern(delta_tmp.ptr, S, seed ^ 0xABCDEFULL);
+
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, K, orig_c[0], delta_tmp.ptr,
+                                              R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_update_parity_delta(plan, S, K, delta_tmp.ptr,
+                                                    R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, 0u, nullptr, delta_tmp.ptr,
+                                              R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, 0u, orig_c[0], nullptr,
+                                              R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_update_parity_delta(plan, S, 0u, nullptr,
+                                                    R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        if (R > 0u) {
+            FUZZ_CHECK(cheetah_plan_update_parity(plan, S, 0u, orig_c[0], delta_tmp.ptr,
+                                                  nullptr, nullptr, 0u) ==
+                       CHEETAH_INVALID_ARGUMENT);
+            auto alias_par = rec_m;
+            alias_par[0] = delta_tmp.ptr;
+            FUZZ_CHECK(cheetah_plan_update_parity_delta(plan, S, 0u, delta_tmp.ptr,
+                                                        alias_par.data(), nullptr, 0u) ==
+                       CHEETAH_INVALID_ARGUMENT);
+            if (R >= 2u) {
+                auto dup_par = rec_m;
+                dup_par[1] = dup_par[0];
+                FUZZ_CHECK(cheetah_plan_update_parity(plan, S, 0u, orig_c[0], delta_tmp.ptr,
+                                                      dup_par.data(), nullptr, 0u) ==
+                           CHEETAH_INVALID_ARGUMENT);
+            }
+        }
+
+        CheetahParityUpdate bad_u{};
+        bad_u.struct_size = sizeof(CheetahParityUpdate) - 4u;
+        bad_u.original_index = 0u;
+        bad_u.kind = CHEETAH_UPDATE_DELTA;
+        bad_u.delta = delta_tmp.ptr;
+        FUZZ_CHECK(cheetah_plan_update_parity_batch(plan, S, 1u, &bad_u,
+                                                    R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        bad_u.struct_size = sizeof(CheetahParityUpdate);
+        bad_u.kind = static_cast<CheetahUpdateKind>(99u);
+        FUZZ_CHECK(cheetah_plan_update_parity_batch(plan, S, 1u, &bad_u,
+                                                    R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        bad_u.kind = CHEETAH_UPDATE_DELTA;
+        bad_u.flags = 1u;
+        FUZZ_CHECK(cheetah_plan_update_parity_batch(plan, S, 1u, &bad_u,
+                                                    R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        bad_u.flags = 0u;
+        bad_u.old_data = orig_c[0];
+        FUZZ_CHECK(cheetah_plan_update_parity_batch(plan, S, 1u, &bad_u,
+                                                    R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+
+        CheetahParityUpdate pair_u[2]{};
+        for (int q = 0; q < 2; ++q) {
+            pair_u[q].struct_size = sizeof(CheetahParityUpdate);
+            pair_u[q].original_index = 0u;
+            pair_u[q].kind = CHEETAH_UPDATE_DELTA;
+            pair_u[q].delta = delta_tmp.ptr;
+        }
+        FUZZ_CHECK(cheetah_plan_update_parity_batch(plan, S, 2u, pair_u,
+                                                    R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        if (K >= 2u) {
+            pair_u[0].original_index = 1u;
+            pair_u[1].original_index = 0u;
+            FUZZ_CHECK(cheetah_plan_update_parity_batch(plan, S, 2u, pair_u,
+                                                        R > 0u ? rec_m.data() : nullptr, nullptr, 0u) ==
+                       CHEETAH_INVALID_ARGUMENT);
+        }
+    }
+    check_all_shards_untouched();
 }
 
 // ----------------------------------------------------------------------------
@@ -795,9 +954,6 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
 void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
     const uint32_t K = fdp.ConsumeIntegralInRange<uint32_t>(1u, 24u);
     const uint32_t R = fdp.ConsumeIntegralInRange<uint32_t>(0u, 10u);
-    constexpr std::array<size_t, 6> kSizes = {64u, 128u, 192u, 256u, 512u, 1024u};
-    const size_t S1 = kSizes[fdp.ConsumeIntegralInRange<size_t>(0u, kSizes.size() - 1u)];
-    const size_t S2 = kSizes[fdp.ConsumeIntegralInRange<size_t>(0u, kSizes.size() - 1u)];
 
     CheetahOptions opts = cheetah_options_default();
     opts.engine = static_cast<CheetahEngine>(fdp.ConsumeIntegralInRange<uint32_t>(0u, 3u));
@@ -805,8 +961,15 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
     opts.num_threads = fdp.ConsumeBool() ? 1u : fdp.ConsumeIntegralInRange<uint32_t>(0u, 3u);
 
     PlanGuard pg;
-    FUZZ_CHECK(cheetah_plan_create(K, R, S1, &opts, &pg.ptr) == CHEETAH_SUCCESS);
+    FUZZ_CHECK(cheetah_plan_create(K, R, 64u, &opts, &pg.ptr) == CHEETAH_SUCCESS);
     const CheetahPlan* plan = pg.ptr;
+    const size_t gran = cheetah_plan_granularity(plan);
+    FUZZ_CHECK(gran == 1u || gran == 2u || gran == 4u);
+    const std::array<size_t, 9> kSizes = {
+        gran, 2u * gran, 15u * gran, 63u * gran, 64u, 65u * gran, 128u, 307u * gran, 1024u
+    };
+    const size_t S1 = kSizes[fdp.ConsumeIntegralInRange<size_t>(0u, kSizes.size() - 1u)];
+    const size_t S2 = kSizes[fdp.ConsumeIntegralInRange<size_t>(0u, kSizes.size() - 1u)];
 
     // Also test one-shot API (cheetah_workspace_bytes / cheetah_encode / cheetah_decode) on (K, R, S1).
     const size_t os_ws_sz = cheetah_workspace_bytes(K, R, S1, nullptr);
@@ -902,6 +1065,101 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
     // Verify intact stripe
     FUZZ_CHECK(cheetah_plan_verify(plan, S, orig_c.data(), rec_c.data(), ws.ptr, ver_ws_sz) ==
                CHEETAH_SUCCESS);
+
+    // 3b-upd. Valid CHEETAH_1.1 incremental parity updates (single replace, single delta, and batch)
+    {
+        std::vector<AlignedBuf> upd_par_bufs;
+        std::vector<void*> upd_par_m(R);
+        upd_par_bufs.reserve(R);
+        for (uint32_t r = 0u; r < R; ++r) {
+            upd_par_bufs.emplace_back(S);
+            std::memcpy(upd_par_bufs.back().ptr, rec_c[r], S);
+            upd_par_m[r] = upd_par_bufs.back().ptr;
+        }
+        std::vector<std::vector<uint8_t>> work_orig(K);
+        std::vector<const void*> work_orig_c(K);
+        for (uint32_t i = 0u; i < K; ++i) {
+            const uint8_t* src_p = static_cast<const uint8_t*>(orig_c[i]);
+            work_orig[i].assign(src_p, src_p + S);
+            work_orig_c[i] = work_orig[i].data();
+        }
+
+        const uint32_t idx0 = fdp.ConsumeIntegralInRange<uint32_t>(0u, K - 1u);
+        std::vector<uint8_t> next0(S);
+        fill_pattern(next0.data(), S, seed ^ 0x515151ULL);
+        FUZZ_CHECK(cheetah_plan_update_workspace_bytes(plan, S, 1u) == 0u);
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, idx0, work_orig[idx0].data(), next0.data(),
+                                              upd_par_m.data(), nullptr, 0u) == CHEETAH_SUCCESS);
+        work_orig[idx0] = next0;
+        work_orig_c[idx0] = work_orig[idx0].data();
+
+        const uint32_t idx1 = fdp.ConsumeIntegralInRange<uint32_t>(0u, K - 1u);
+        std::vector<uint8_t> delta1(S);
+        fill_pattern(delta1.data(), S, seed ^ 0x626262ULL);
+        FUZZ_CHECK(cheetah_plan_update_parity_delta(plan, S, idx1, delta1.data(),
+                                                    upd_par_m.data(), nullptr, 0u) == CHEETAH_SUCCESS);
+        for (size_t b = 0u; b < S; ++b) work_orig[idx1][b] ^= delta1[b];
+
+        const uint32_t max_u = std::min<uint32_t>(K, 4u);
+        const uint32_t u_cnt = fdp.ConsumeIntegralInRange<uint32_t>(0u, max_u);
+        std::vector<CheetahParityUpdate> batch_u;
+        std::vector<std::vector<uint8_t>> batch_bufs;
+        batch_u.reserve(u_cnt);
+        batch_bufs.reserve(u_cnt * 2u);
+        uint32_t cur_idx = 0u;
+        for (uint32_t u = 0u; u < u_cnt && cur_idx < K; ++u) {
+            const uint32_t rem_slots = K - cur_idx;
+            const uint32_t rem_need = u_cnt - u;
+            const uint32_t step = (rem_slots > rem_need)
+                                      ? fdp.ConsumeIntegralInRange<uint32_t>(0u, rem_slots - rem_need)
+                                      : 0u;
+            const uint32_t slot = cur_idx + step;
+            cur_idx = slot + 1u;
+
+            CheetahParityUpdate desc{};
+            desc.struct_size = sizeof(CheetahParityUpdate);
+            desc.original_index = slot;
+            batch_bufs.emplace_back(S);
+            fill_pattern(batch_bufs.back().data(), S, seed ^ (0x730000ULL + slot));
+            if (fdp.ConsumeBool()) {
+                desc.kind = CHEETAH_UPDATE_REPLACE;
+                desc.old_data = work_orig[slot].data();
+                desc.new_data = batch_bufs.back().data();
+            } else {
+                desc.kind = CHEETAH_UPDATE_DELTA;
+                desc.delta = batch_bufs.back().data();
+            }
+            batch_u.push_back(desc);
+        }
+        const uint32_t eff_u = static_cast<uint32_t>(batch_u.size());
+        FUZZ_CHECK(cheetah_plan_update_workspace_bytes(plan, S, eff_u) == 0u);
+        FUZZ_CHECK(cheetah_plan_update_parity_batch(plan, S, eff_u,
+                                                    eff_u > 0u ? batch_u.data() : nullptr,
+                                                    upd_par_m.data(), nullptr, 0u) == CHEETAH_SUCCESS);
+        for (const auto& desc : batch_u) {
+            if (desc.kind == CHEETAH_UPDATE_REPLACE) {
+                const auto* np = static_cast<const uint8_t*>(desc.new_data);
+                work_orig[desc.original_index].assign(np, np + S);
+            } else {
+                const auto* dp = static_cast<const uint8_t*>(desc.delta);
+                for (size_t b = 0u; b < S; ++b) work_orig[desc.original_index][b] ^= dp[b];
+            }
+            work_orig_c[desc.original_index] = work_orig[desc.original_index].data();
+        }
+
+        std::vector<AlignedBuf> ref_par_bufs;
+        std::vector<void*> ref_par_m(R);
+        ref_par_bufs.reserve(R);
+        for (uint32_t r = 0u; r < R; ++r) {
+            ref_par_bufs.emplace_back(S);
+            ref_par_m[r] = ref_par_bufs.back().ptr;
+        }
+        FUZZ_CHECK(cheetah_plan_encode(plan, S, work_orig_c.data(), ref_par_m.data(),
+                                       ws.ptr, enc_ws_sz) == CHEETAH_SUCCESS);
+        for (uint32_t r = 0u; r < R; ++r) {
+            FUZZ_CHECK(std::memcmp(upd_par_m[r], ref_par_m[r], S) == 0);
+        }
+    }
 
     // Decode_ex with DECODE_ALL recovering mixed original + parity erasures
     {

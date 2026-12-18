@@ -145,7 +145,10 @@ def _extract_x86_zmm_stack_access(
         parts = [p.strip() for p in ops.split(",")]
         # In AT&T syntax, destination is the LAST operand
         if X86_ATT_SLOT_RE.search(parts[-1]):
-            if low_mnem.startswith(("vmovdqa", "vmovdqu", "vmovaps", "vmovups")):
+            if low_mnem.startswith((
+                "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
+                "vextracti", "vextractf", "vpcompress",
+            )):
                 return ("W", slot)
             return None
         return ("R", slot)
@@ -161,7 +164,10 @@ def _extract_x86_zmm_stack_access(
         parts = [p.strip() for p in ops.split(",")]
         # In Intel syntax, destination is the FIRST operand
         if X86_INTEL_SLOT_RE.search(parts[0]):
-            if low_mnem.startswith(("vmovdqa", "vmovdqu", "vmovaps", "vmovups")):
+            if low_mnem.startswith((
+                "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
+                "vextracti", "vextractf", "vpcompress",
+            )):
                 return ("W", slot)
             return None
         return ("R", slot)
@@ -699,7 +705,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in x86-64 %zmm and ARM64 Q disassembly self-tests",
+        help="Run built-in x86-64 %%zmm and ARM64 Q disassembly self-tests",
     )
     args = ap.parse_args(argv)
 
@@ -718,6 +724,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         all_targets.append(args.build_dir)
 
     if args.self_test:
+        _ = ap.format_help()
         rc = run_self_test()
         if rc != 0 or not all_targets:
             return rc

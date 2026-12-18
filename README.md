@@ -17,7 +17,7 @@ Every Cheetah codec shares one canonical wire format across all 5 core operation
 | Operation (C11 / C++20 / Python) | When to Use It | Complexity & Workspace |
 | :--- | :--- | :--- |
 | **Full Encode**<br>`cheetah_plan_encode` / `encode` | Writing a new stripe of `K` data shards to generate all `R` parity shards. Accepts any shard size `S > 0` divisible by field granularity `g` (`1 B` for `N <= 256`, `2 B` for `N <= 65,536`, `4 B` for `N <= 16.7M`) — no forced 64-byte padding. | `O(K * R * S)` direct or `O(N log N * S)` LCH; caller-reused workspace. |
-| **Incremental Parity Update**<br>`cheetah_plan_update_parity`<br>`cheetah_plan_update_parity_delta`<br>`cheetah_plan_update_parity_batch` | Mutating `1..U` data shards in an existing stripe (block storage overwrites, database pages, small-write log compaction). Pass `(old, new)`, a precomputed `old ^ new` delta, or a strictly ascending batch of `U` updates in one fused parity pass. | **`O(U * R * S)`** (**`1.7×–60.2×`** faster than full re-encode); **`0 B` workspace** for `R <= 64, U <= 4`. |
+| **Incremental Parity Update**<br>`cheetah_plan_update_parity`<br>`cheetah_plan_update_parity_delta`<br>`cheetah_plan_update_parity_batch` | Mutating `1..U` data shards in an existing stripe (block storage overwrites, database pages, small-write log compaction). Pass `(old, new)`, a precomputed `old ^ new` delta, or a strictly ascending batch of `U` updates in one fused parity pass. | **`O(U * R * S)`** (**`1.96×–60.2×`** faster than full re-encode for `U = 1`; **`1.13×–60.2×`** across `U = 1, 2, 4`); **`0 B` workspace** for `R <= 64, U <= 4`. |
 | **Erasure Decode**<br>`cheetah_plan_decode` / `decode` | Reconstructing up to `R` missing shards whose positions are **known** (`NULL` / `None` in your shard array), such as dropped UDP/QUIC packets or offline disks. | Fast-path 1-loss and small-loss repair; caller-reused workspace. |
 | **Silent Corruption Scrub**<br>`cheetah_plan_verify` / `verify` | Background storage scrubbing or receive-side integrity check across all `K + R` shards when you want a fast boolean answer on whether the stripe is clean. | Single-pass parity check with early exit; **`0 B` workspace** on small direct stripes. |
 | **Locate & Atomic Self-Heal**<br>`cheetah_plan_locate` / `locate`<br>`cheetah_plan_correct` / `correct` | When `verify` fails or drives/links may return silently corrupted shards at **unknown** indices alongside known erasures (`2e + s <= R`). `locate` is strictly read-only; `correct` atomically verifies before mutating any caller shard (`0` bytes modified if uncorrectable). | Exact bounded-distance MDS recovery over the **same `R` parity shards (`0` extra parity bytes)**. |
@@ -28,12 +28,12 @@ Every Cheetah codec shares one canonical wire format across all 5 core operation
 
 ## Benchmarks at a Glance
 
-Measured on an idle **64-core AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, verified goodput `K * S / t`):
+Measured on an idle **64-core AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`; all cells report effective stripe goodput `K * S / t` so incremental updates compare directly against full `K * S` stripe re-encodes):
 
-| Workload | Certified Goodput | Highlight |
+| Workload | Certified Goodput (`K * S / t`) | Highlight |
 | :--- | :--- | :--- |
-| **`RS(10+6)` vs 512-Bit Intel ISA-L (`32 KiB..4 MiB`)** | **1T Warm:** `56–70 GB/s` enc · `50–68 GB/s` 6-loss<br>**8T Warm:** `316–459 GB/s` enc · `331–450 GB/s` 6-loss | **`1.21×–2.68×`** warm `1T` encode & **`1.60×–2.94×`** `1T` 6-loss decode vs best 512-bit ISA-L (`1.01×–2.87×` cold DRAM enc, `1.01×–2.94×` cold 6-loss dec) |
-| **Incremental Parity Updates (`0 B` Workspace)** | **`1,432 GB/s`** (`1000+64 4 KiB 1T`)<br>**`1,304 GB/s`** (`10+6 1 MiB 8T`) · **`483 GB/s`** (`16+4 64 KiB 1T`) | **`1.7×–60.2×`** faster than full re-encode across `U = 1, 2, 4` (`update_parity`, `update_parity_delta`, and fused `update_parity_batch`) |
+| **`RS(10+6)` `DIRECT` vs 512-Bit Intel ISA-L (`32 KiB..4 MiB`)** | **1T Warm:** `45.1–69.7 GB/s` enc · `44.5–68.0 GB/s` 6-loss<br>**8T Warm:** `59.1–459.2 GB/s` enc · `59.0–450.1 GB/s` 6-loss | **`1.21×–2.68×`** warm `1T` enc & **`1.60×–2.94×`** `1T` 6-loss dec (`8T` warm enc `0.77×` at `32 KiB`, **`1.05×–1.44×`** at `64 KiB..4 MiB`; cold enc `0.98×–2.87×`, cold 6-loss dec **`1.01×–2.94×`**) |
+| **Incremental Parity Updates (`0 B` Workspace)** | **`1,432 GB/s`** (`1000+64 4 KiB 1T`, `91.6 GB/s` parity written)<br>**`1,304 GB/s`** (`10+6 1 MiB 8T`) · **`483 GB/s`** (`16+4 64 KiB 1T`) | **`1.96×–60.2×`** faster than full re-encode for `U = 1` (**`1.13×–60.2×`** across `U = 1, 2, 4` in `update_parity`, `update_parity_delta`, and fused `update_parity_batch`) |
 | **Zero-Padding Arbitrary Odd-`S` (`32+32` Solana Agave)** | **`21.4–23.1 GB/s`** enc · **`19.5–20.9 GB/s`** dec (`923–1,228 B`, `1T`) | Native 1-byte granularity (`0` wire padding); `update_parity_delta` hits **`65.2–67.8 GB/s`** (`3.0×–3.1×`), `16+4 923 B` encodes at **`73.4 GB/s`** |
 | **Object Storage & Scrub (`10+4` .. `256+64`, `64T`)** | **`554 GB/s`** enc · **`1,884 GB/s`** repair · **`1,360 GB/s`** scrub | **`1.88 TB/s`** 1-loss repair & **`1.36 TB/s`** `0`-WS scrub (`10+4 1 MiB`); **`11/11`** cold-DRAM storage sweep vs Leopard 2 & ISA-L |
 | **Wide Storage & Archival (`384+128` .. `16,448+16,448`, `64T`)** | **`379 GB/s`** enc · **`330 GB/s`** dec (`64 KiB`)<br>**`56–100 GB/s`** enc · **`36–77 GB/s`** dec (`1–4 GiB`) | **`3.7×–13.4×`** faster encode & **`1.7×–14.8×`** faster max-loss decode vs Leopard 2 GFNI (up to **`39.4×`** vs Leopard v1) |
@@ -132,7 +132,7 @@ Zero-malloc **C11 ABI** (`include/cheetah.h`, `38` exports), `pkg-config` / `fin
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** & **[docs/benchmark_tables.md](docs/benchmark_tables.md)** — Full 13-chart suite, `10+6` ISA-L shootout, `v1.1` update & odd-`S` sweeps, and competitor comparisons.
 - **[math.md](math.md)** & **[math_details.md](math_details.md)** — 5-minute mathematical overview plus full Subfield-Collapsed Tower-LCH and `2e + s <= R` proofs.
 - **[code_details.md](code_details.md)** — 7-ISA SIMD kernels, cache/NT blocking, workspace layouts, and Code-to-Math map.
-- **[proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/)** — Machine-checked 21-theorem Lean 4 + Mathlib formalization of Tower-LCH and Shard-EC (`Lean` + `nanoda` + `con-ron`).
+- **[proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/)** — Machine-checked 22-theorem Lean 4 + Mathlib formalization of Tower-LCH and Shard-EC (`Lean` + `nanoda` + `con-ron`).
 
 ## Credits
 

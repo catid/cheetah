@@ -3,7 +3,7 @@
 # Chapter 8: Primary Literature, References & Lean 4 Formalization
 
 > [!NOTE]
-> **What you'll learn in this chapter (§7–§8):** Complete bibliographic citations, DOIs, and arXiv/ePrint identifiers for all primary papers cited across Chapters 1–7, plus the complete 21-theorem Lean 4 formalization inventory (`proofs/tower_lch_shard_ec/`).
+> **What you'll learn in this chapter (§7–§8):** Complete bibliographic citations, DOIs, and arXiv/ePrint identifiers for all primary papers cited across Chapters 1–7, plus the complete 22-theorem Lean 4 formalization inventory (`proofs/tower_lch_shard_ec/`).
 
 ---
 
@@ -50,12 +50,12 @@
 
 ## 8. Machine-Checked Lean 4 Formalization (`TowerLchShardEc`)
 
-The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proofs/tower_lch_shard_ec/README.md)** ([manifest](../../proofs/tower_lch_shard_ec/formalization.yaml), [comparator](../../proofs/tower_lch_shard_ec/comparator.json)) mechanizes **21 proved theorems** and **12 complete core definitions** in Lean + Mathlib `v4.35.0-rc2` with zero solution `sorry`s, zero definition `sorry`s, no `native_decide`, standard axioms (`propext`, `Quot.sound`, `Classical.choice`), and multi-kernel verification reported across Lean, `nanoda`, and `con-ron`:
+The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proofs/tower_lch_shard_ec/README.md)** ([manifest](../../proofs/tower_lch_shard_ec/formalization.yaml), [comparator](../../proofs/tower_lch_shard_ec/comparator.json)) mechanizes **22 proved theorems** and **12 complete core definitions** in Lean + Mathlib `v4.35.0-rc2` with zero solution `sorry`s, zero definition `sorry`s, no `native_decide`, standard axioms (`propext`, `Quot.sound`, `Classical.choice`), and multi-kernel verification reported across Lean, `nanoda`, and `con-ron`:
 
 | Part | Count | Lean Declarations (`TowerLchShardEc.*`) & Mathematical Scope |
 | :---: | :---: | :--- |
 | **I** | 5 | `subspacePoly_monic_additive_and_deriv`, `subspacePoly_ker_and_prod`, `cantorChain_unit_normalized_and_independent`, `novelBasisPoly_degree_and_monic`, `subspace_stage_collapse_finrank_bound` (subspace vanishing, Cantor normalization, rank–nullity & affine-shift criterion). |
-| **II** | 4 | `artinSchreier_irreducible_and_frobenius`, `phiLCH16_seam_and_subfield_collapse`, `phiLCH32_quartic_frobenius_and_W24_maps`, `phiLCH32_seam_and_double_subfield_collapse` (quadratic/quartic Artin–Schreier towers, $`s_j(V_n) \subseteq \mathbb{F}_{2^k} \iff n - j \le k`$, $`W_{24} = s_{16}^{-1}(\mathbb{F}_{2^8})`$, universal adjacent $`\mathbb{F}_4`$ pairing including seams $`j = 7, 15`$). |
+| **II** | 5 | `artinSchreier_irreducible_and_frobenius`, `phiLCH16_seam_and_subfield_collapse`, `phiLCH32_quartic_frobenius_and_W24_maps`, `phiLCH32_seam_and_double_subfield_collapse`, `canonical_0x11D_0x20_0x2000_tower_frobenius` (quadratic/quartic Artin–Schreier towers across $`\delta(\beta) \in \{u, u \oplus 1\}`$, canonical `0x11D` / $`\alpha = \mathtt{0x20}`$ / $`\beta = \mathtt{0x2000}`$ half-trace $`\delta(\mathtt{0x2000}) = u \oplus 1`$, $`s_j(V_n) \subseteq \mathbb{F}_{2^k} \iff n - j \le k`$, $`W_{24} = s_{16}^{-1}(\mathbb{F}_{2^8})`$, universal adjacent $`\mathbb{F}_4`$ pairing including seams $`j = 7, 15`$). |
 | **III** | 5 | `mdsParityCheck_minWeight_iff`, `bounded_distance_mds_unique`, `multiLane_zero_silent_miscorrection`, `syndrome_only_equivalence`, `grs_dual_orthogonality_and_mds` (Singleton/MDS equivalence, bounded-distance uniqueness, multi-lane zero silent miscorrection, $`H_P \mathrm{Syn} = H E`$, affine GRS duality). |
 | **IV** | 5 | `scaled_cauchy_single_error_moebius_inversion`, `shifted_forney_modified_syndrome_identity`, `shifted_forney_key_equation_and_forward_locator`, `degreeGradedBasis_top_coeffs_zero_iff`, `highRate_zero_tail_degree_iff` ($`O(1)`$ Möbius inversion, shifted Forney & padded reversal admitting zero points, High-Rate Zero-Tail equivalence). |
 | **V** | 2 | `nonvacuous_tower_phiLCH16_and_phiLCH32`, `nonvacuous_shard_ec_moebius_and_zero_tail_gf256` (purely symbolic $`\mathbb{F}_{2^8}`$ non-vacuity witnesses). |

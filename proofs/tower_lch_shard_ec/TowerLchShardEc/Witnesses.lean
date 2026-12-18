@@ -244,7 +244,8 @@ theorem nonvacuous_tower_phiLCH16_and_phiLCH32 :
       IsCantorChain e 8 ∧
       (∑ r ∈ Finset.range 8, α ^ (2 ^ r)) = 1 ∧
       u ^ 2 + u + algebraMap (GaloisField 2 8) F₁₆ α = 0 ∧
-      (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u ∧
+      β = algebraMap (GaloisField 2 8) F₁₆ α * u ∧
+      ((∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u ∨ (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1) ∧
       v ^ 2 + v + algebraMap F₁₆ F₃₂ β = 0 ∧
       (∀ n, 9 ≤ n → n ≤ 16 → ∀ j, n - 8 ≤ j → j < n →
         ∀ x ∈ subspaceSpan (phiLCH16Basis e u) n,
@@ -340,18 +341,15 @@ theorem nonvacuous_tower_phiLCH16_and_phiLCH32 :
           have : ((w + u) + 1) + (u + 1) = w + (u + u) + (1 + 1) := by ring
           rw [this, add_self_eq_zero_char2, add_self_eq_zero_char2, add_zero, add_zero]
         _ = u + 1 := by rw [h2, zero_add]
-  let β : F₁₆ := if w = u then β₀ else β₀ + α₁₆
-  have hβ_eval : (iterFrobAdd 7 : Polynomial F₁₆).eval β = u := by
-    by_cases hwu : w = u
-    · simp [β, hwu, w]
-    · have hw_eq : w = u + 1 := hwu_cases.resolve_left hwu
-      simp only [β, hwu, ↓reduceIte]
-      rw [iterFrobAdd_eval_add_char2, hTr_α₁₆]
-      change w + 1 = u
-      rw [hw_eq, add_assoc, add_self_eq_zero_char2, add_zero]
-  have hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u := by
-    rw [iterFrobAdd_seven_eq_sum, eval_finsetSum] at hβ_eval
-    simpa using hβ_eval
+  let β : F₁₆ := β₀
+  have hβ_def : β = algebraMap (GaloisField 2 8) F₁₆ α * u := rfl
+  have hw_eq_sum : w = ∑ r ∈ Finset.range 8, β ^ (2 ^ r) := by
+    dsimp [w, β]
+    rw [iterFrobAdd_seven_eq_sum, eval_finsetSum]
+    simp
+  have hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u ∨
+      (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1 := by
+    rwa [← hw_eq_sum]
   -- Quartic Artin-Schreier extension F₃₂ = AdjoinRoot (X^2 + X + β)
   let P₃₂ : Polynomial F₁₆ := X ^ 2 + X + C β
   rcases monic_and_natDegree_X_sq_add_X_add_C β with ⟨hP₃₂_mon, hP₃₂_deg⟩
@@ -364,13 +362,13 @@ theorem nonvacuous_tower_phiLCH16_and_phiLCH32 :
         y ^ 2 + y = (y ^ 2 + y + β) + β := by
           rw [add_assoc, add_self_eq_zero_char2, add_zero]
         _ = β := by rw [h0, zero_add]
-    have hy256 : y ^ 256 + y = u := by
+    have hy256 : y ^ 256 + y = w := by
       have htel := frob_telescoping_char2 8 y
       have h2_8_eq : (2 ^ 8 : ℕ) = 256 := by norm_num
       rw [h2_8_eq] at htel
       rw [htel]
       simp_rw [hy_sq]
-      exact hδ
+      exact hw_eq_sum.symm
     have hu_not_F8 : u ∉ Set.range (algebraMap (GaloisField 2 8) F₁₆) := by
       rintro ⟨c, hc⟩
       have hc256 : (algebraMap (GaloisField 2 8) F₁₆ c) ^ 256 =
@@ -386,7 +384,13 @@ theorem nonvacuous_tower_phiLCH16_and_phiLCH32 :
         algebraMap (GaloisField 2 8) F₁₆ a₁ :=
       (hAS16.2 u hu).2 a₀ a₁
     rw [hy256] at hfrob_y
-    exact hu_not_F8 ⟨a₁, hfrob_y.symm⟩
+    rcases hwu_cases with hwu | hwu1
+    · rw [hwu] at hfrob_y
+      exact hu_not_F8 ⟨a₁, hfrob_y.symm⟩
+    · rw [hwu1] at hfrob_y
+      apply hu_not_F8
+      refine ⟨a₁ + 1, ?_⟩
+      rw [map_add, map_one, ← hfrob_y, add_assoc, add_self_eq_zero_char2, add_zero]
   let _ : Fact (Irreducible P₃₂) := ⟨hirr₃₂⟩
   let F₃₂ : Type := AdjoinRoot P₃₂
   let v : F₃₂ := AdjoinRoot.root P₃₂
@@ -412,7 +416,7 @@ theorem nonvacuous_tower_phiLCH16_and_phiLCH32 :
   refine ⟨e, α, F₁₆, F₃₂, inferInstance, hfin16_inst, inferInstance, inferInstance, inferInstance,
     inferInstance, hfin32_inst, inferInstance, inferInstance, inferInstance, inferInstance,
     inferInstance, inferInstance, u, β, v,
-    hcard8, hcard16, hcard32, hfin₁₆, hfin₃₂, he, hTr, hu, hδ, hv, ?_, ?_⟩
+    hcard8, hcard16, hcard32, hfin₁₆, hfin₃₂, he, hTr, hu, hβ_def, hδ, hv, ?_, ?_⟩
   · intro n hn9 hn16 j hnj1 hjn
     exact (hphi16.2.2.2.2.2.2 n hn16 j (Nat.le_of_lt hjn)).mpr (by omega)
   · dsimp

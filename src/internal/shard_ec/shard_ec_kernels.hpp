@@ -21,7 +21,8 @@ struct ShardECKernelTable {
     const char* isa_name;
 
     // ------------------------------------------------------------------------
-    // Field-independent 64B-aligned bytewise primitives (`len % 64 == 0`)
+    // Field-independent bytewise primitives (arbitrary alignment & arbitrary `len` in v1.1+,
+    // vectorized 64B/32B/16B bulk loops with exact scalar/masked byte tail handling)
     // ------------------------------------------------------------------------
 
     // Computes `dst[i] ^= src[i]` for `i in [0..len)` and returns the bitwise OR

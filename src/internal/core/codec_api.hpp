@@ -677,8 +677,8 @@ public:
     //   - `data_shards[0..K-1]`: caller pointers to START of each original shard; any NULL
     //     entry represents a known erasure and MUST be treated as all-zero bytes!
     //   - Reads `[byte_offset, byte_offset + slice_bytes)` from each non-NULL `data_shards[j]`.
-    //   - Writes computed parities directly to `parity_out[r][0 .. slice_bytes)` (64B-aligned).
-    //   - `byte_offset % packet_bytes == 0`; `slice_bytes % 64 == 0`.
+    //   - Writes computed parities directly to `parity_out[r][0 .. slice_bytes)` (internal 64B-aligned staging or arbitrary-aligned caller tail).
+    //   - `byte_offset % packet_bytes == 0`; bulk internal tiles satisfy `slice_bytes % 64 == 0` (terminal v1.1+ shard tails satisfy `slice_bytes % granularity() == 0`).
     //   - Terminal-tail precondition on GF32 (`packet_bytes == 128`): every non-terminal slice
     //     MUST have `slice_bytes % 128 == 0`; `slice_bytes % 128 == 64` is ONLY valid for the
     //     genuine terminal 64B quarter-lane tail (`[16B b0 | 16B b1 | 16B b2 | 16B b3]`) at the

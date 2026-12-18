@@ -27,6 +27,56 @@
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
+namespace cheetah_core {
+
+CHEETAH_NOINLINE_NOVEC TowerLogExpTables::TowerLogExpTables(uint8_t alpha_in)
+    : alpha(alpha_in), exp_tbl(65536u, 0u), log_tbl(65536u, 0u) {
+    constexpr uint32_t kOrd16 = 65536u;
+    constexpr uint32_t kMod16 = 65535u;
+    constexpr std::array<uint32_t, 4> kFactors = {3u, 5u, 17u, 257u};
+    uint16_t gen = 0u;
+    for (uint32_t cand = 256u; cand < kOrd16; ++cand) {
+        bool ok = true;
+        for (uint32_t p : kFactors) {
+            if (tower_pow(static_cast<uint16_t>(cand), kMod16 / p, alpha) == 1u) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            gen = static_cast<uint16_t>(cand);
+            break;
+        }
+    }
+    uint16_t cur = 1u;
+    for (uint32_t i = 0u; i < kMod16; ++i) {
+        exp_tbl[i] = cur;
+        log_tbl[cur] = static_cast<uint16_t>(i);
+        cur = tower_mul(cur, gen, alpha);
+    }
+    exp_tbl[kMod16] = 1u;
+    log_tbl[0] = 0u;
+}
+
+const TowerLogExpTables* get_shared_tower_log_exp_tables(uint8_t alpha) {
+    // Constant-initialized .bss pointer slots: zero .init_array, zero mutex held during build,
+    // 100% fork-safe, and immortal process-lifetime storage shared across Portable & Regime2B.
+    static std::atomic<const TowerLogExpTables*> s_cache[256]{};
+    if (const TowerLogExpTables* hit = s_cache[alpha].load(std::memory_order_acquire)) {
+        return hit;
+    }
+    auto fresh = std::make_unique<TowerLogExpTables>(alpha);
+    const TowerLogExpTables* expected = nullptr;
+    if (s_cache[alpha].compare_exchange_strong(expected, fresh.get(),
+                                               std::memory_order_release,
+                                               std::memory_order_acquire)) {
+        return fresh.release();
+    }
+    return expected;
+}
+
+}  // namespace cheetah_core
+
 namespace cheetah_core::portable {
 
 namespace {
@@ -170,46 +220,10 @@ void fwht_mod_65535_u16(uint16_t* data, uint32_t n) noexcept {
     }
 }
 
-struct PortableTowerLogExp {
-    uint8_t alpha = kDefaultTowerAlpha;
-    std::vector<uint16_t> exp_tbl;
-    std::vector<uint16_t> log_tbl;
+using PortableTowerLogExp = TowerLogExpTables;
 
-    explicit PortableTowerLogExp(uint8_t alpha_in)
-        : alpha(alpha_in), exp_tbl(kOrder16, 0), log_tbl(kOrder16, 0) {
-        constexpr std::array<uint32_t, 4> kFactors = {3u, 5u, 17u, 257u};
-        uint16_t gen = 0;
-        for (uint32_t cand = 256u; cand < kOrder16; ++cand) {
-            bool ok = true;
-            for (uint32_t p : kFactors) {
-                if (tower_pow(static_cast<uint16_t>(cand), kModulus16 / p, alpha) == 1u) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) {
-                gen = static_cast<uint16_t>(cand);
-                break;
-            }
-        }
-        uint16_t cur = 1u;
-        for (uint32_t i = 0u; i < kModulus16; ++i) {
-            exp_tbl[i] = cur;
-            log_tbl[cur] = static_cast<uint16_t>(i);
-            cur = tower_mul(cur, gen, alpha);
-        }
-        exp_tbl[kModulus16] = 1u;
-        log_tbl[0] = 0u;
-    }
-};
-
-std::shared_ptr<const PortableTowerLogExp> get_portable_tower_log_exp(uint8_t alpha) {
-    static std::mutex mu;
-    static std::array<std::shared_ptr<const PortableTowerLogExp>, 256> cache{};
-    std::lock_guard<std::mutex> lk(mu);
-    auto& slot = cache[alpha];
-    if (!slot) slot = std::make_shared<PortableTowerLogExp>(alpha);
-    return slot;
+const PortableTowerLogExp* get_portable_tower_log_exp(uint8_t alpha) {
+    return get_shared_tower_log_exp_tables(alpha);
 }
 
 enum class PortableProfile : uint8_t {
@@ -6083,7 +6097,7 @@ private:
     std::array<std::array<uint16_t, 16>, 16> sbar_basis_{};
     std::array<std::vector<TowerTwiddle>, 16> stage_tw_{};
     std::vector<uint16_t> subspace_pt_, subspace_log_, active_walsh_kernel_, block_factor_;
-    std::shared_ptr<const PortableTowerLogExp> log_exp_;
+    const PortableTowerLogExp* log_exp_ = nullptr;
     std::vector<TowerTwiddle> spill_cauchy_tw_, mini_lam_surv_tw_, mini_inv_lam_d_tw_, block_factor_tw_;
 };
 

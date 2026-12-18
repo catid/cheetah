@@ -114,6 +114,12 @@ std::vector<int> parse_cpu_list(const char* text);
 bool pin_current_thread_to_cpu(int cpu_id) noexcept;
 bool pin_current_thread_to_cpus(const std::vector<int>& cpu_ids) noexcept;
 int current_cpu_id() noexcept;
+uint32_t current_process_id() noexcept;
+uint64_t current_fork_epoch() noexcept;
+void ensure_fork_tracking_registered() noexcept;
+void register_oneshot_cache_atfork(void (*prepare)() noexcept,
+                                   void (*parent)() noexcept,
+                                   void (*child)() noexcept) noexcept;
 
 namespace detail {
 #if defined(__linux__)
@@ -268,9 +274,14 @@ public:
     PinnedThreadPool(const PinnedThreadPool&) = delete;
     PinnedThreadPool& operator=(const PinnedThreadPool&) = delete;
 
-    uint32_t num_threads() const noexcept { return num_threads_; }
-    uint32_t num_active_ccds() const noexcept { return num_active_ccds_; }
-    uint32_t ccd0_team_size() const noexcept { return contexts_[0].ccd_team_size; }
+    bool is_forked_child() const noexcept {
+        return current_fork_epoch() != owner_fork_epoch_ ||
+               current_process_id() != owner_pid_;
+    }
+
+    uint32_t num_threads() const noexcept { return is_forked_child() ? 1u : num_threads_; }
+    uint32_t num_active_ccds() const noexcept { return is_forked_child() ? 1u : num_active_ccds_; }
+    uint32_t ccd0_team_size() const noexcept { return is_forked_child() ? 1u : contexts_[0].ccd_team_size; }
     int slot0_hw_ccd() const noexcept { return slot0_hw_ccd_; }
     bool caller_on_slot0_ccd() const noexcept;
     bool pinning_ok() const noexcept { return pinning_ok_.load(std::memory_order_relaxed); }
@@ -279,8 +290,9 @@ public:
 
     template <typename Fn>
     void dispatch_all(Fn&& fn) {
-        if (num_threads_ <= 1u) {
-            fn(contexts_[0]);
+        if (num_threads_ <= 1u || is_forked_child()) {
+            ThreadContext local_ctx = make_single_thread_context();
+            fn(local_ctx);
             return;
         }
         using FnObj = std::remove_reference_t<Fn>;
@@ -299,9 +311,12 @@ public:
     // nulled whenever `nt` does not cover the full CCD team of `ctx.ccd_index`.
     template <typename Fn>
     void dispatch_subset(uint32_t active_t, Fn&& fn) {
-        const uint32_t nt = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, num_threads_);
+        const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
+        const uint32_t nt = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, eff_cap);
         if (nt <= 1u) {
-            ThreadContext local_ctx = sanitize_subset_context(contexts_[0], nt);
+            ThreadContext local_ctx = is_forked_child()
+                                          ? make_single_thread_context()
+                                          : sanitize_subset_context(contexts_[0], nt);
             fn(uint32_t{0}, uint32_t{1}, local_ctx);
             return;
         }
@@ -324,7 +339,8 @@ public:
         if (total_chunks == 0u) {
             return;
         }
-        const uint32_t max_t = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, num_threads_);
+        const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
+        const uint32_t max_t = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, eff_cap);
         const uint32_t nt = static_cast<uint32_t>(
             std::min<size_t>(static_cast<size_t>(max_t), total_chunks));
         if (nt <= 1u) {
@@ -352,13 +368,11 @@ public:
     template <typename Fn>
     void dispatch_ccd0_team(Fn&& fn) {
         const uint32_t team = ccd0_team_size();
-        if (team <= 1u || num_threads_ <= 1u) {
+        if (team <= 1u || num_threads_ <= 1u || is_forked_child()) {
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
             record_ccd0_team_dispatch();
 #endif
-            ThreadContext local_ctx = contexts_[0];
-            local_ctx.ccd_barrier = nullptr;
-            local_ctx.global_barrier = nullptr;
+            ThreadContext local_ctx = make_single_thread_context();
             fn(local_ctx);
             return;
         }
@@ -375,14 +389,11 @@ public:
         if (total_chunks == 0) {
             return;
         }
+        const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
         const uint32_t nt = static_cast<uint32_t>(
-            std::min<size_t>(static_cast<size_t>(num_threads_), total_chunks));
+            std::min<size_t>(static_cast<size_t>(eff_cap), total_chunks));
         if (nt <= 1u) {
-            ThreadContext local_ctx = contexts_[0];
-            local_ctx.global_tid = 0u;
-            local_ctx.num_threads = 1u;
-            local_ctx.ccd_barrier = nullptr;
-            local_ctx.global_barrier = nullptr;
+            ThreadContext local_ctx = make_single_thread_context();
             fn(local_ctx, size_t{0}, total_chunks);
             return;
         }
@@ -414,9 +425,8 @@ public:
         if (total_chunks == 0) {
             return;
         }
-        if (num_threads_ <= 1u) {
-            ThreadContext local_ctx = contexts_[0];
-            local_ctx.global_barrier = nullptr;
+        if (num_threads_ <= 1u || is_forked_child()) {
+            ThreadContext local_ctx = make_single_thread_context();
             fn(local_ctx, size_t{0}, total_chunks);
             return;
         }
@@ -447,6 +457,19 @@ public:
 
 private:
     using ErasedSubsetTaskFn = void (*)(void*, uint32_t, uint32_t, const ThreadContext&);
+
+    ThreadContext make_single_thread_context() const noexcept {
+        ThreadContext out = contexts_[0];
+        out.global_tid = 0u;
+        out.num_threads = 1u;
+        out.ccd_index = 0u;
+        out.num_active_ccds = 1u;
+        out.local_tid = 0u;
+        out.ccd_team_size = 1u;
+        out.ccd_barrier = nullptr;
+        out.global_barrier = nullptr;
+        return out;
+    }
 
     ThreadContext sanitize_subset_context(const ThreadContext& ctx, uint32_t active_nt) const noexcept {
         ThreadContext out = ctx;
@@ -491,8 +514,17 @@ private:
     std::vector<uint32_t> ccd_local_prefix_threads_;
     std::vector<std::unique_ptr<SpinBarrier>> ccd_barriers_;
     std::unique_ptr<SpinBarrier> global_barrier_;
+    union WorkerThreadSlot {
+        WorkerThreadSlot() noexcept {}
+        ~WorkerThreadSlot() noexcept {}
+        std::thread thread;
+    };
+
     std::vector<ThreadContext> contexts_;
-    std::vector<std::thread> workers_;
+    std::unique_ptr<WorkerThreadSlot[]> workers_;
+    uint32_t launched_workers_ = 0u;
+    uint32_t owner_pid_ = 0u;
+    uint64_t owner_fork_epoch_ = 0ull;
 
 #if defined(__linux__)
     bool caller_affinity_saved_ = false;

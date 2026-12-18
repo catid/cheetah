@@ -4,7 +4,7 @@ This guide explains the core mathematical ideas that let **Cheetah-RS** encode, 
 
 - **Want every theorem & proof step by step?** Read **[math_details.md](math_details.md)**.
 - **Want the 7-ISA SIMD kernels, cache tiling & Code-to-Math source map?** Read **[code_details.md](code_details.md)**.
-- **Want machine-checked Lean 4 proofs?** See **[proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/README.md)** (`21` proved theorems, `12` core definitions, Lean + Mathlib `v4.35.0-rc2`, multi-kernel verified via Lean, `nanoda`, and `con-ron`).
+- **Want machine-checked Lean 4 proofs?** See **[proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/README.md)** (`22` proved theorems, `12` core definitions, Lean + Mathlib `v4.35.0-rc2`, multi-kernel verified via Lean, `nanoda`, and `con-ron`).
 
 ---
 
@@ -88,7 +88,7 @@ yields $`O(N(1 + \log\min(K, R)))`$ systematic coding through additive butterfli
 Aligning evaluation subspaces with the Artin–Schreier tower basis $`v_j = e_j`$, $`v_{8+j} = e_j u`$, $`v_{16+j} = e_j v`$ gives exact seam projections:
 
 ```math
-s_8(a_0 + a_1 u + a_2 v) = a_1 + a_2 u \in \mathbb{F}_{2^{16}}, \qquad s_{16}(a_0 + a_1 u + a_2 v) = a_2 \in \mathbb{F}_{2^8},
+s_8(a_0 + a_1 u + a_2 v) = (a_1 \oplus a_2) + a_2 u \in \mathbb{F}_{2^{16}}, \qquad s_{16}(a_0 + a_1 u + a_2 v) = a_2 \in \mathbb{F}_{2^8},
 ```
 
 characterizing the 24-dimensional transform subspace as $`W_{24} = s_{16}^{-1}(\mathbb{F}_{2^8})`$ ($`s_{16}(uv) = u \notin \mathbb{F}_{2^8}`$) while preserving unit constants $`\rho_j = \kappa_j = 1`$ and $`\mathbb{F}_4`$ pairing across all 24 stages (including tower seams $`j = 7, 15`$). By rank–nullity, $`s_j(V_n) \subseteq \mathbb{F}_{2^k} \iff n - j \le k`$ at $`\gamma = 0`$:
@@ -145,4 +145,4 @@ Cheetah projects only the primary column $`p = 0`$ upfront (deferring extra colu
 | Cantor Chains, LCH Butterflies & Deferred Shear | [Ch. 2](docs/math/02-additive-fft-lch-basis.md) · [Ch. 3](docs/math/03-lch-layouts-and-quotient.md) · [Ch. 3b](docs/math/03b-lch-decoding-proofs.md) | [code_details.md §3–§4](code_details.md#4-cache-hierarchy-blocking-nt-egress--algorithmic-fastpath-crossovers) |
 | `PhiLCH16`, `PhiLCH32` (`8+8+8`) & Transposed $`U^\top`$ | [Ch. 4](docs/math/04-tower-lch-philch16.md) · [Ch. 5](docs/math/05-tower-lch-philch32.md) · [Ch. 5b](docs/math/05b-philch32-transposed-cauchy-proof.md) | [code_details.md §4](code_details.md#4-cache-hierarchy-blocking-nt-egress--algorithmic-fastpath-crossovers) |
 | GRS Duals, $`H_P \mathrm{Syn} = H E`$ & Shard-EC Solvers | [Ch. 6](docs/math/06-shard-ec-syndromes.md) · [Ch. 7](docs/math/07-shard-ec-solvers-and-repair.md) · [Ch. 7b](docs/math/07b-shard-ec-solvers-and-roots-proofs.md) | [code_details.md §5–§6](code_details.md#5-shard-ec-execution-engine-workspace-overlays--repair-paths) |
-| Lean 4 Formalization (21 Theorems) & References | [Ch. 8](docs/math/08-references.md) · [proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/README.md) | [formalization.yaml](proofs/tower_lch_shard_ec/formalization.yaml) |
+| Lean 4 Formalization (22 Theorems) & References | [Ch. 8](docs/math/08-references.md) · [proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/README.md) | [formalization.yaml](proofs/tower_lch_shard_ec/formalization.yaml) |

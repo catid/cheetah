@@ -605,10 +605,8 @@ func (p *Plan) LocateErrorsBytes(
 		return nil, err
 	}
 
-	if uint64(maxLocations) > uint64(maxInt) {
-		return nil, fmt.Errorf("maxLocations %d overflows Go int: %w", maxLocations, ErrInvalidArgument)
-	}
-	idxSlice, idxRaw, err := checkedAllocUint32Array(int(maxLocations))
+	allocCap := clampMaxLocations(maxLocations, p.r)
+	idxSlice, idxRaw, err := checkedAllocUint32Array(allocCap)
 	if err != nil {
 		return nil, err
 	}
@@ -618,7 +616,7 @@ func (p *Plan) LocateErrorsBytes(
 
 	var rawRep C.CheetahErrorReport
 	rawRep.struct_size = C.uint32_t(unsafe.Sizeof(rawRep))
-	rawRep.max_locations = C.uint32_t(maxLocations)
+	rawRep.max_locations = C.uint32_t(allocCap)
 	rawRep.error_indices = (*C.uint32_t)(idxRaw)
 
 	rc := C.cheetah_plan_locate(
@@ -643,8 +641,8 @@ func (p *Plan) LocateErrorsBytes(
 		return rep, err
 	}
 	nWritten := int(rep.NumErrors)
-	if nWritten > int(maxLocations) {
-		nWritten = int(maxLocations)
+	if nWritten > allocCap {
+		nWritten = allocCap
 	}
 	if nWritten > 0 {
 		rep.ErrorIndices = make([]uint32, nWritten)
@@ -795,10 +793,8 @@ func (p *Plan) CorrectInPlaceBytes(
 		return nil, err
 	}
 
-	if uint64(maxLocations) > uint64(maxInt) {
-		return nil, fmt.Errorf("maxLocations %d overflows Go int: %w", maxLocations, ErrInvalidArgument)
-	}
-	idxSlice, idxRaw, err := checkedAllocUint32Array(int(maxLocations))
+	allocCap := clampMaxLocations(maxLocations, p.r)
+	idxSlice, idxRaw, err := checkedAllocUint32Array(allocCap)
 	if err != nil {
 		return nil, err
 	}
@@ -808,7 +804,7 @@ func (p *Plan) CorrectInPlaceBytes(
 
 	var rawRep C.CheetahErrorReport
 	rawRep.struct_size = C.uint32_t(unsafe.Sizeof(rawRep))
-	rawRep.max_locations = C.uint32_t(maxLocations)
+	rawRep.max_locations = C.uint32_t(allocCap)
 	rawRep.error_indices = (*C.uint32_t)(idxRaw)
 
 	rc := C.cheetah_plan_correct(
@@ -835,8 +831,8 @@ func (p *Plan) CorrectInPlaceBytes(
 		return rep, err
 	}
 	nWritten := int(rep.NumErrors)
-	if nWritten > int(maxLocations) {
-		nWritten = int(maxLocations)
+	if nWritten > allocCap {
+		nWritten = allocCap
 	}
 	if nWritten > 0 {
 		rep.ErrorIndices = make([]uint32, nWritten)

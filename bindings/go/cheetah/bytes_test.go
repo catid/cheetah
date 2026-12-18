@@ -3,6 +3,8 @@ package cheetah
 import (
 	"bytes"
 	"errors"
+	"math"
+	"runtime"
 	"sync"
 	"testing"
 	"unsafe"
@@ -335,4 +337,118 @@ func TestGate2AlignedBufConcurrentCloseAndValidation(t *testing.T) {
 		}()
 		wg.Wait()
 	}
+}
+
+func TestAlignedBufHelpersPinnerAndMaxLocationsClamp(t *testing.T) {
+	const k, r, s = 8, 4, 307
+	plan, err := NewPlan(k, r, s, nil)
+	if err != nil {
+		t.Fatalf("NewPlan: %v", err)
+	}
+	defer plan.Close()
+
+	// Exercise AlignedBuf.Bytes() passed into *Bytes APIs (Go 1.22+ runtime.Pinner on C memory)
+	// plus CloneBytes, CopyTo, and WithBytes.
+	dataBufs := make([]*AlignedBuf, k)
+	dataSlices := make([][]byte, k)
+	for i := 0; i < k; i++ {
+		b, err := NewAlignedBuf(s)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf data[%d]: %v", i, err)
+		}
+		defer b.Close()
+		b.WithBytes(func(view []byte) {
+			for j := range view {
+				view[j] = byte((i*41 + j*13 + 7) & 0xFF)
+			}
+		})
+		dataBufs[i] = b
+		dataSlices[i] = b.Bytes()
+	}
+
+	cloned0 := dataBufs[0].CloneBytes()
+	if !bytes.Equal(cloned0, dataSlices[0]) {
+		t.Fatalf("CloneBytes mismatch")
+	}
+	dst := make([]byte, 19)
+	if n := dataBufs[0].CopyTo(dst); n != 19 || !bytes.Equal(dst, cloned0[:19]) {
+		t.Fatalf("CopyTo = %d, mismatch", n)
+	}
+
+	parBufs := make([]*AlignedBuf, r)
+	parSlices := make([][]byte, r)
+	for j := 0; j < r; j++ {
+		b, err := NewAlignedBuf(s)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf parity[%d]: %v", j, err)
+		}
+		defer b.Close()
+		parBufs[j] = b
+		parSlices[j] = b.Bytes()
+	}
+
+	wsNeed, err := plan.WorkspaceBytes(s)
+	if err != nil {
+		t.Fatalf("WorkspaceBytes: %v", err)
+	}
+	cwsNeed, err := plan.CorrectWorkspaceBytes(s)
+	if err != nil {
+		t.Fatalf("CorrectWorkspaceBytes: %v", err)
+	}
+	ws, err := NewAlignedBuf(max(wsNeed, cwsNeed))
+	if err != nil {
+		t.Fatalf("NewAlignedBuf ws: %v", err)
+	}
+	defer ws.Close()
+
+	if err := plan.EncodeBytes(dataSlices, parSlices, ws); err != nil {
+		t.Fatalf("EncodeBytes on C-backed AlignedBuf.Bytes(): %v", err)
+	}
+	if err := plan.VerifyBytes(dataSlices, parSlices, ws); err != nil {
+		t.Fatalf("VerifyBytes on C-backed AlignedBuf.Bytes(): %v", err)
+	}
+
+	// Corrupt 2 shards (2e = 4 <= R) and pass math.MaxUint32 / (1<<30) maxLocations.
+	orig2 := dataBufs[2].CloneBytes()
+	origP1 := parBufs[1].CloneBytes()
+	dataSlices[2][5] ^= 0xA5
+	parSlices[1][s-1] ^= 0x3C
+
+	repLoc, err := plan.LocateErrorsBytes(dataSlices, parSlices, math.MaxUint32, ws)
+	if err != nil {
+		t.Fatalf("LocateErrorsBytes(MaxUint32): %v", err)
+	}
+	if repLoc.NumErrors != 2 || len(repLoc.ErrorIndices) != 2 || repLoc.ErrorIndices[0] != 2 || repLoc.ErrorIndices[1] != uint32(k+1) {
+		t.Fatalf("LocateErrorsBytes(MaxUint32) got %+v", repLoc)
+	}
+
+	allShards := make([][]byte, 0, k+r)
+	allShards = append(allShards, dataSlices...)
+	allShards = append(allShards, parSlices...)
+	repCor, err := plan.CorrectInPlaceBytes(allShards, nil, CorrectAll, 1<<30, ws)
+	if err != nil {
+		t.Fatalf("CorrectInPlaceBytes(1<<30): %v", err)
+	}
+	if repCor.NumErrors != 2 || !bytes.Equal(dataSlices[2], orig2) || !bytes.Equal(parSlices[1], origP1) {
+		t.Fatalf("CorrectInPlaceBytes(1<<30) failed recovery: %+v", repCor)
+	}
+	runtime.KeepAlive(dataBufs)
+	runtime.KeepAlive(parBufs)
+
+	// Exercise GC finalizer safety when AlignedBuf and Plan are dropped without explicit Close().
+	func() {
+		pTmp, err := NewPlan(4, 2, 64, nil)
+		if err != nil {
+			t.Fatalf("NewPlan tmp: %v", err)
+		}
+		bTmp, err := NewAlignedBuf(256)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf tmp: %v", err)
+		}
+		if pTmp.RecoveryCount() != 2 || bTmp.Len() != 256 {
+			t.Fatalf("unexpected tmp state")
+		}
+	}()
+	runtime.GC()
+	runtime.GC()
 }

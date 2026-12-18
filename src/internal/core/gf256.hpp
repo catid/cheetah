@@ -429,6 +429,46 @@ static_assert(gf256_affine_compose(kPascalIso11B11D, kPascalIso11B11D) == kGF256
 static_assert(gf256_mul(0x53u, 0x8Cu) == 1u);
 static_assert(gf256_affine_eval_scalar(0x53u, kGF256MulMat11D[0x8Cu], 0u) == 1u);
 
+[[maybe_unused]] static inline consteval bool verify_pascal_iso_homomorphism() noexcept {
+    auto mul_gfni_poly = [](uint8_t a, uint8_t b) constexpr noexcept -> uint8_t {
+        uint8_t p = 0u;
+        for (int bit = 0; bit < 8; ++bit) {
+            if ((b & 1u) != 0u) p = static_cast<uint8_t>(p ^ a);
+            const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
+            a = static_cast<uint8_t>(a << 1u);
+            if (hi != 0u) a = static_cast<uint8_t>(a ^ 0x1Bu);
+            b = static_cast<uint8_t>(b >> 1u);
+        }
+        return p;
+    };
+    if (gf256_affine_rank(kPascalIso11B11D) != 8) return false;
+    if (gf256_affine_eval_scalar(0x01u, kPascalIso11B11D, 0u) != 0x01u) return false;
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t bi = static_cast<uint8_t>(1u << i);
+        const uint8_t ti = gf256_affine_eval_scalar(bi, kPascalIso11B11D, 0u);
+        if (gf256_affine_eval_scalar(ti, kPascalIso11B11D, 0u) != bi) return false;
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t bj = static_cast<uint8_t>(1u << j);
+            const uint8_t tj = gf256_affine_eval_scalar(bj, kPascalIso11B11D, 0u);
+            if (gf256_affine_eval_scalar(static_cast<uint8_t>(bi ^ bj), kPascalIso11B11D, 0u) !=
+                static_cast<uint8_t>(ti ^ tj)) {
+                return false;
+            }
+            if (gf256_affine_eval_scalar(gf256_mul(bi, bj), kPascalIso11B11D, 0u) !=
+                mul_gfni_poly(ti, tj)) {
+                return false;
+            }
+            if (gf256_affine_eval_scalar(mul_gfni_poly(bi, bj), kPascalIso11B11D, 0u) !=
+                gf256_mul(ti, tj)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+static_assert(verify_pascal_iso_homomorphism(),
+              "kPascalIso11B11D must be a self-inverse GF(2^8) field isomorphism across all 8x8 basis pairs");
+
 // ============================================================================
 // Strict AVX2 + VEX GFNI SIMD primitives (128/256-bit) over GF(2^8) mod 0x11D
 // ============================================================================

@@ -13255,6 +13255,37 @@ static CHEETAH_NOINLINE CheetahResult run_correct_speculate_verify(
     return CHEETAH_SUCCESS;
 }
 
+static CHEETAH_NOINLINE CheetahResult materialize_layout_and_ctx_pure(
+    const ShardECWireDescriptor* d_in_ws,
+    size_t enc_ws,
+    size_t ver_ws,
+    size_t buffer_bytes,
+    uint8_t* ws_u8,
+    size_t workspace_bytes,
+    ShardECWireDescriptor*& out_desc_s,
+    PlanCorrectPreparedCtx*& out_ctx) noexcept {
+    out_desc_s = nullptr;
+    out_ctx = nullptr;
+    // Copy d_in_ws onto this pure non-virtual leaf's stack and keep ShardECWorkView on stack too,
+    // so placement-new into state_blob can NEVER alias d_local or v_local ([P0-CH-1]) while keeping
+    // the caller's virtual-dispatch frame tiny for the <= 12,288 B worker stack gate!
+    const ShardECWireDescriptor d_local = *d_in_ws;
+    ShardECWorkView v_local{};
+    if (!build_shard_ec_layout_pure(d_local, enc_ws, ver_ws, buffer_bytes, ws_u8, workspace_bytes, v_local) ||
+        v_local.model_storage == nullptr || v_local.state_blob == nullptr) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
+    uint8_t* state_blob = v_local.state_blob;
+    auto* desc_s = new (static_cast<void*>(state_blob)) ShardECWireDescriptor(d_local);
+    static_assert(sizeof(PlanCorrectPreparedCtx) <= size_t{2048u},
+                  "PlanCorrectPreparedCtx fits in state_blob + 2048");
+    auto* ctx = new (static_cast<void*>(state_blob + size_t{2048u})) PlanCorrectPreparedCtx{};
+    ctx->ws = v_local;
+    out_desc_s = desc_s;
+    out_ctx = ctx;
+    return CHEETAH_SUCCESS;
+}
+
 [[maybe_unused]] static CHEETAH_NOINLINE CheetahResult carve_correct_ctx_in_ws(
     const IErasureCodec* codec,
     uint32_t K,
@@ -13272,26 +13303,21 @@ static CHEETAH_NOINLINE CheetahResult run_correct_speculate_verify(
     size_t workspace_bytes,
     PlanCorrectPreparedCtx*& out_ctx) noexcept {
     out_ctx = nullptr;
-    static_assert(sizeof(ShardECWireDescriptor) <= size_t{512u} &&
-                  sizeof(ShardECWorkView) <= size_t{512u},
-                  "Scratch descriptor/view fit in validated >=4 KiB workspace prefix");
+    static_assert(sizeof(ShardECWireDescriptor) <= size_t{512u},
+                  "Scratch descriptor fits in validated >=4 KiB workspace prefix");
     auto* ws_u8 = static_cast<uint8_t*>(workspace);
-    auto* d_tmp = new (static_cast<void*>(ws_u8)) ShardECWireDescriptor{};
+    auto* d_ws = new (static_cast<void*>(ws_u8)) ShardECWireDescriptor{};
     size_t enc_ws = 0u, ver_ws = 0u;
-    if (!query_desc_and_enc_ws_small(codec, buffer_bytes, *d_tmp, enc_ws, ver_ws)) {
+    if (!query_desc_and_enc_ws_small(codec, buffer_bytes, *d_ws, enc_ws, ver_ws)) {
         return CHEETAH_INTERNAL_ERROR;
     }
-    auto* v_tmp = new (static_cast<void*>(ws_u8 + size_t{512u})) ShardECWorkView{};
-    if (!build_shard_ec_layout_pure(*d_tmp, enc_ws, ver_ws, buffer_bytes, ws_u8, workspace_bytes, *v_tmp) ||
-        v_tmp->model_storage == nullptr || v_tmp->state_blob == nullptr) {
-        return CHEETAH_INTERNAL_ERROR;
+    ShardECWireDescriptor* desc_s = nullptr;
+    PlanCorrectPreparedCtx* ctx = nullptr;
+    if (const CheetahResult mrc = materialize_layout_and_ctx_pure(
+            d_ws, enc_ws, ver_ws, buffer_bytes, ws_u8, workspace_bytes, desc_s, ctx);
+        mrc != CHEETAH_SUCCESS) {
+        return mrc;
     }
-    uint8_t* state_blob = v_tmp->state_blob;
-    auto* desc_s = new (static_cast<void*>(state_blob)) ShardECWireDescriptor(*d_tmp);
-    static_assert(sizeof(PlanCorrectPreparedCtx) <= size_t{2048u},
-                  "PlanCorrectPreparedCtx fits in state_blob + 2048");
-    auto* ctx = new (static_cast<void*>(state_blob + size_t{2048u})) PlanCorrectPreparedCtx{};
-    ctx->ws = *v_tmp;
     ctx->ws.model_storage->init(*desc_s);
     if (!shard_ec_phys_bytes(*desc_s, buffer_bytes, ctx->s_phys)) {
         return CHEETAH_INVALID_SIZE;
@@ -14872,24 +14898,21 @@ static CHEETAH_NOINLINE CheetahResult carve_correct_ctx_from_box(
     size_t req_ws,
     PlanCorrectPreparedCtx*& out_ctx) noexcept {
     out_ctx = nullptr;
-    static_assert(sizeof(ShardECWireDescriptor) <= size_t{512u} &&
-                  sizeof(ShardECWorkView) <= size_t{512u},
-                  "Scratch descriptor/view fit in validated >=4 KiB workspace prefix");
+    static_assert(sizeof(ShardECWireDescriptor) <= size_t{512u},
+                  "Scratch descriptor fits in validated >=4 KiB workspace prefix");
     auto* ws_u8 = static_cast<uint8_t*>(cb->workspace);
-    auto* d_tmp = new (static_cast<void*>(ws_u8)) ShardECWireDescriptor{};
+    auto* d_ws = new (static_cast<void*>(ws_u8)) ShardECWireDescriptor{};
     size_t enc_ws = 0u, ver_ws = 0u;
-    if (!query_desc_and_enc_ws_small(cb->codec, cb->buffer_bytes, *d_tmp, enc_ws, ver_ws)) {
+    if (!query_desc_and_enc_ws_small(cb->codec, cb->buffer_bytes, *d_ws, enc_ws, ver_ws)) {
         return CHEETAH_INTERNAL_ERROR;
     }
-    auto* v_tmp = new (static_cast<void*>(ws_u8 + size_t{512u})) ShardECWorkView{};
-    if (!build_shard_ec_layout_pure(*d_tmp, enc_ws, ver_ws, cb->buffer_bytes, ws_u8, cb->workspace_bytes, *v_tmp) ||
-        v_tmp->model_storage == nullptr || v_tmp->state_blob == nullptr) {
-        return CHEETAH_INTERNAL_ERROR;
+    ShardECWireDescriptor* desc_s = nullptr;
+    PlanCorrectPreparedCtx* ctx = nullptr;
+    if (const CheetahResult mrc = materialize_layout_and_ctx_pure(
+            d_ws, enc_ws, ver_ws, cb->buffer_bytes, ws_u8, cb->workspace_bytes, desc_s, ctx);
+        mrc != CHEETAH_SUCCESS) {
+        return mrc;
     }
-    uint8_t* state_blob = v_tmp->state_blob;
-    auto* desc_s = new (static_cast<void*>(state_blob)) ShardECWireDescriptor(*d_tmp);
-    auto* ctx = new (static_cast<void*>(state_blob + size_t{2048u})) PlanCorrectPreparedCtx{};
-    ctx->ws = *v_tmp;
     ctx->ws.model_storage->init(*desc_s);
     if (!shard_ec_phys_bytes(*desc_s, cb->buffer_bytes, ctx->s_phys)) {
         return CHEETAH_INVALID_SIZE;

@@ -110,25 +110,32 @@ inline uint64_t parse_cache_size_bytes_r2b32(const char* s) noexcept {
 inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
     constexpr uint64_t kMinL3 = uint64_t{1u} * 1024u * 1024u;
     constexpr uint64_t kDefL3 = uint64_t{32u} * 1024u * 1024u;
-    // States: 0 = uninitialized, 1 = probing, 2 = published.
-    // Constant-initialized .bss storage: ZERO .init_array, ZERO fscanf/__isoc23_*,
-    // coherent (num_ccds, l3_bytes_per_ccd) publication, single sysfs walk under contention.
-    static std::atomic<uint32_t> s_state{0u};
+    // States: 0 = uninitialized, (pid << 2) | 1 = probing in pid, 2 = published.
+    // Constant-initialized .bss storage: ZERO .init_array, fork-recoverable if a sibling
+    // thread was probing across fork(), coherent publication, single sysfs walk under contention.
+    constexpr uint64_t kPublished = 2ull;
+    static std::atomic<uint64_t> s_state{0ull};
     static uint32_t s_cached_ccds = 0u;
     static uint64_t s_cached_l3 = 0ull;
-    if (s_state.load(std::memory_order_acquire) == 2u) {
+    if (s_state.load(std::memory_order_acquire) == kPublished) {
         return OnlineHwInfoR2b32{s_cached_ccds, s_cached_l3};
     }
 
-    uint32_t expected = 0u;
-    while (!s_state.compare_exchange_weak(expected, 1u,
+    const uint32_t cur_pid = current_process_id();
+    const uint64_t my_claim = (static_cast<uint64_t>(cur_pid) << 2u) | 1ull;
+    uint64_t expected = 0ull;
+    while (!s_state.compare_exchange_weak(expected, my_claim,
                                           std::memory_order_acq_rel,
                                           std::memory_order_acquire)) {
-        if (expected == 2u) {
+        if (expected == kPublished) {
             return OnlineHwInfoR2b32{s_cached_ccds, s_cached_l3};
         }
-        s_state.wait(1u, std::memory_order_acquire);
-        expected = 0u;
+        if ((expected & 3ull) == 1ull && static_cast<uint32_t>(expected >> 2u) != cur_pid) {
+            // Inherited in-progress state from vanished parent thread across fork(): take over.
+            continue;
+        }
+        s_state.wait(expected, std::memory_order_acquire);
+        expected = 0ull;
     }
 
     OnlineHwInfoR2b32 out{1u, kDefL3};
@@ -259,11 +266,11 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
     if (probed_ok) {
         s_cached_ccds = out.num_ccds;
         s_cached_l3 = out.l3_bytes_per_ccd;
-        s_state.store(2u, std::memory_order_release);
+        s_state.store(kPublished, std::memory_order_release);
         s_state.notify_all();
         return out;
     }
-    s_state.store(0u, std::memory_order_release);
+    s_state.store(0ull, std::memory_order_release);
     s_state.notify_all();
     return out;
 }

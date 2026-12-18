@@ -888,7 +888,13 @@ int read_process_thread_count() {
 void test_const_prot_read_and_no_thread_leak() {
     // 1. Regression test for [V-CHEETAH-BUG-2]: cheetah_workspace_bytes() with num_threads != 1
     //    must NEVER spawn/leak persistent OS worker threads!
-    const int threads_before = read_process_thread_count();
+    //    Wait briefly for the kernel /proc/self/status Threads: counter to finish reaping
+    //    the previous test's just-joined worker pthreads (especially under qemu-user TCG).
+    int threads_before = read_process_thread_count();
+    for (int spin = 0; spin < 100 && threads_before > 1; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        threads_before = read_process_thread_count();
+    }
     for (uint32_t i = 0; i < 40u; ++i) {
         CheetahOptions opts = cheetah_options_default();
         opts.num_threads = (i % 3u == 0u) ? 0u : ((i % 3u == 1u) ? 8u : 16u);

@@ -304,12 +304,12 @@ theorem phiLCH16_seam_and_subfield_collapse
 
 /-- **`PhiLCH32` Quartic Frobenius Action & Exact $W_{24}$ Domain Characterization (§2.3, §4.3):**
 In the iterated Artin–Schreier tower $F_8 \subset F_{16} \subset F_{32}$ with $v^2 + v + \beta = 0$
-and $\delta(\beta) = \sum_{r=0}^7 \beta^{2^r} = u$, the Frobenius powers satisfy $v^{256} = v + u$
-and $v^{65536} = v + 1$; the 24-element basis $b_{32}$ is $\mathbb{F}_2$-independent with
-$s_8(X) = X^{256} + X$ and $s_{16}(X) = X^{65536} + X$; on $W_{24}$, $s_8(a_0 + a_1 u + a_2 v) =
-a_1 + a_2 u \in F_{16}$ and $s_{16}(a_0 + a_1 u + a_2 v) = a_2 \in F_8$; moreover
-$s_{16}(x) \in F_8 \iff x \in W_{24}$ for all $x \in F_{32}$, with explicit non-membership witness
-$s_{16}(u v) = u \notin F_8$. -/
+and $\delta(\beta) = \sum_{r=0}^7 \beta^{2^r} \in \{u, u + 1\}$, the Frobenius powers satisfy
+$v^{256} = v + \delta(\beta)$ and $v^{65536} = v + 1$; the 24-element basis $b_{32}$ is
+$\mathbb{F}_2$-independent with $s_8(X) = X^{256} + X$ and $s_{16}(X) = X^{65536} + X$; on $W_{24}$,
+$s_8(a_0 + a_1 u + a_2 v) = a_1 + a_2 \delta(\beta) \in F_{16}$ and
+$s_{16}(a_0 + a_1 u + a_2 v) = a_2 \in F_8$; moreover $s_{16}(x) \in F_8 \iff x \in W_{24}$ for all
+$x \in F_{32}$, with explicit non-membership witness $s_{16}(u v) = u \notin F_8$. -/
 theorem phiLCH32_quartic_frobenius_and_W24_maps
     {F₈ F₁₆ F₃₂ : Type*} [Field F₈] [Finite F₈] [Algebra (ZMod 2) F₈]
     [Field F₁₆] [Algebra (ZMod 2) F₁₆] [Algebra F₈ F₁₆] [IsScalarTower (ZMod 2) F₈ F₁₆]
@@ -320,19 +320,22 @@ theorem phiLCH32_quartic_frobenius_and_W24_maps
     (hfin₁₆ : Module.finrank F₈ F₁₆ = 2) (hfin₃₂ : Module.finrank F₁₆ F₃₂ = 2)
     (α : F₈) (hTr : (∑ r ∈ Finset.range 8, α ^ (2 ^ r)) = 1)
     (u : F₁₆) (hu : u ^ 2 + u + algebraMap F₈ F₁₆ α = 0)
-    (β : F₁₆) (hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u)
+    (β : F₁₆) (hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u ∨
+      (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1)
     (v : F₃₂) (hv : v ^ 2 + v + algebraMap F₁₆ F₃₂ β = 0)
     (e : ℕ → F₈) (he : IsCantorChain e 8) :
+    let δ := ∑ r ∈ Finset.range 8, β ^ (2 ^ r)
     let u₃₂ := algebraMap F₁₆ F₃₂ u
+    let δ₃₂ := algebraMap F₁₆ F₃₂ δ
     let b₃₂ := phiLCH32Basis e u₃₂ v
-    (v ^ 256 = v + u₃₂ ∧ v ^ 65536 = v + 1) ∧
+    (v ^ 256 = v + δ₃₂ ∧ v ^ 65536 = v + 1) ∧
     LinearIndependent (ZMod 2) (fun i : Fin 24 => b₃₂ i) ∧
     (subspacePoly b₃₂ 8 = Polynomial.X ^ 256 + Polynomial.X ∧
       subspacePoly b₃₂ 16 = Polynomial.X ^ 65536 + Polynomial.X) ∧
     (∀ a₀ a₁ a₂ : F₈,
       let x := algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * u₃₂ + algebraMap F₈ F₃₂ a₂ * v
       (subspacePoly b₃₂ 8).eval x =
-        algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ a₁ + algebraMap F₈ F₁₆ a₂ * u) ∧
+        algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ a₁ + algebraMap F₈ F₁₆ a₂ * δ) ∧
       (subspacePoly b₃₂ 16).eval x = algebraMap F₈ F₃₂ a₂) ∧
     (∀ x ∈ W24Set F₈ u₃₂ v,
       (subspacePoly b₃₂ 8).eval x ∈ Set.range (algebraMap F₁₆ F₃₂)) ∧
@@ -361,7 +364,8 @@ theorem phiLCH32_seam_and_double_subfield_collapse
     (hfin₁₆ : Module.finrank F₈ F₁₆ = 2) (hfin₃₂ : Module.finrank F₁₆ F₃₂ = 2)
     (α : F₈) (hTr : (∑ r ∈ Finset.range 8, α ^ (2 ^ r)) = 1)
     (u : F₁₆) (hu : u ^ 2 + u + algebraMap F₈ F₁₆ α = 0)
-    (β : F₁₆) (hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u)
+    (β : F₁₆) (hδ : (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u ∨
+      (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1)
     (v : F₃₂) (hv : v ^ 2 + v + algebraMap F₁₆ F₃₂ β = 0)
     (e : ℕ → F₈) (he : IsCantorChain e 8) :
     let u₃₂ := algebraMap F₁₆ F₃₂ u
@@ -384,6 +388,50 @@ theorem phiLCH32_seam_and_double_subfield_collapse
         ((∀ x ∈ subspaceSpan b₃₂ n,
           (subspacePoly b₃₂ j).eval x ∈ Set.range (algebraMap F₁₆ F₃₂)) ↔
           n - j ≤ 16)) := by
+  sorry
+
+/-- **Canonical `0x11D` / `α = 0x20` / `β = 0x2000` Tower Frobenius & Trace Identities (§2.3):**
+For any root $g \in F_8$ ($|F_8| = 256$) of the standard primitive Reed–Solomon polynomial
+$g^8 + g^4 + g^3 + g^2 + 1 = 0$ (`0x11D`), setting $\alpha = g^5$ (`0x20`) and
+$\beta = \alpha u$ (`0x2000`, where $u^2 + u + \alpha = 0$ in $F_{16}$ and $v^2 + v + \beta = 0$
+in $F_{32}$) yields $\operatorname{Tr}_{F_8/\mathbb{F}_2}(\alpha) = 1$, quadratic elementary
+symmetric sum $\sum_{r=0}^7 \sum_{k=0}^{r-1} \alpha^{2^k + 2^r} = 1$, half-trace
+$\delta(\beta) = \sum_{r=0}^7 \beta^{2^r} = u + 1$, absolute trace
+$\operatorname{Tr}_{F_{16}/\mathbb{F}_2}(\beta) = \sum_{r=0}^{15} \beta^{2^r} = 1$, Frobenius powers
+$v^{256} = v + u + 1$ and $v^{65536} = v + 1$, and the exact 4-tuple coordinate Frobenius maps on
+$z = a_0 + a_1 u + a_2 v + a_3 u v$ ($a_i \in F_8$). -/
+theorem canonical_0x11D_0x20_0x2000_tower_frobenius
+    {F₈ F₁₆ F₃₂ : Type*} [Field F₈] [Finite F₈] [Algebra (ZMod 2) F₈]
+    [Field F₁₆] [Algebra (ZMod 2) F₁₆] [Algebra F₈ F₁₆] [IsScalarTower (ZMod 2) F₈ F₁₆]
+    [Field F₃₂] [Algebra (ZMod 2) F₃₂] [Algebra F₈ F₃₂] [Algebra F₁₆ F₃₂]
+    [IsScalarTower (ZMod 2) F₈ F₃₂] [IsScalarTower F₈ F₁₆ F₃₂]
+    [IsScalarTower (ZMod 2) F₁₆ F₃₂]
+    (hcard : Nat.card F₈ = 256)
+    (g : F₈) (hg : g ^ 8 + g ^ 4 + g ^ 3 + g ^ 2 + 1 = 0)
+    (u : F₁₆) (hu : u ^ 2 + u + algebraMap F₈ F₁₆ (g ^ 5) = 0)
+    (v : F₃₂) (hv : v ^ 2 + v + algebraMap F₁₆ F₃₂ (algebraMap F₈ F₁₆ (g ^ 5) * u) = 0) :
+    let α := g ^ 5
+    let β := algebraMap F₈ F₁₆ α * u
+    let u₃₂ := algebraMap F₁₆ F₃₂ u
+    (∑ r ∈ Finset.range 8, α ^ (2 ^ r)) = 1 ∧
+    (∑ r ∈ Finset.range 8, ∑ k ∈ Finset.range r, α ^ (2 ^ k) * α ^ (2 ^ r)) = 1 ∧
+    (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1 ∧
+    (∑ r ∈ Finset.range 16, β ^ (2 ^ r)) = 1 ∧
+    v ^ 256 = v + u₃₂ + 1 ∧
+    v ^ 65536 = v + 1 ∧
+    (∀ a₀ a₁ a₂ a₃ : F₈,
+      let z := algebraMap F₈ F₃₂ a₀ + algebraMap F₈ F₃₂ a₁ * u₃₂ +
+        algebraMap F₈ F₃₂ a₂ * v + algebraMap F₈ F₃₂ a₃ * (u₃₂ * v)
+      z ^ 256 =
+        algebraMap F₈ F₃₂ (a₀ + a₁ + a₂ + (1 + α) * a₃) +
+          algebraMap F₈ F₃₂ (a₁ + a₂ + a₃) * u₃₂ +
+          algebraMap F₈ F₃₂ (a₂ + a₃) * v +
+          algebraMap F₈ F₃₂ a₃ * (u₃₂ * v) ∧
+      z ^ 65536 =
+        algebraMap F₈ F₃₂ (a₀ + a₂) +
+          algebraMap F₈ F₃₂ (a₁ + a₃) * u₃₂ +
+          algebraMap F₈ F₃₂ a₂ * v +
+          algebraMap F₈ F₃₂ a₃ * (u₃₂ * v)) := by
   sorry
 
 /-! ## Part III: Shard-EC Bounded-Distance Uniqueness, Syndrome-Only Equivalence & GRS Duality -/
@@ -654,7 +702,8 @@ theorem nonvacuous_tower_phiLCH16_and_phiLCH32 :
       IsCantorChain e 8 ∧
       (∑ r ∈ Finset.range 8, α ^ (2 ^ r)) = 1 ∧
       u ^ 2 + u + algebraMap (GaloisField 2 8) F₁₆ α = 0 ∧
-      (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u ∧
+      β = algebraMap (GaloisField 2 8) F₁₆ α * u ∧
+      ((∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u ∨ (∑ r ∈ Finset.range 8, β ^ (2 ^ r)) = u + 1) ∧
       v ^ 2 + v + algebraMap F₁₆ F₃₂ β = 0 ∧
       (∀ n, 9 ≤ n → n ≤ 16 → ∀ j, n - 8 ≤ j → j < n →
         ∀ x ∈ subspaceSpan (phiLCH16Basis e u) n,

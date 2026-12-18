@@ -11,6 +11,7 @@
     "TowerLchShardEc.phiLCH16_seam_and_subfield_collapse",
     "TowerLchShardEc.phiLCH32_quartic_frobenius_and_W24_maps",
     "TowerLchShardEc.phiLCH32_seam_and_double_subfield_collapse",
+    "TowerLchShardEc.canonical_0x11D_0x20_0x2000_tower_frobenius",
     "TowerLchShardEc.mdsParityCheck_minWeight_iff",
     "TowerLchShardEc.bounded_distance_mds_unique",
     "TowerLchShardEc.multiLane_zero_silent_miscorrection",

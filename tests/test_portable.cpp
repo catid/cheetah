@@ -3478,6 +3478,109 @@ void test_gf256_0x11d_exhaustive_65536_cross_isa(const std::vector<IsaEntry>& is
                 sec_list.size());
 }
 
+
+static void test_odd_tail_kernels_cross_isa(const std::vector<IsaEntry>& isas) {
+    using namespace cheetah_core;
+    struct SecEntry {
+        const char* name;
+        const shard_ec::ShardECKernelTable* tbl;
+    };
+    std::vector<SecEntry> sec_list;
+    for (const auto& e : isas) {
+        if (e.sec) sec_list.push_back({e.kt->isa_name, e.sec});
+    }
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+        sec_list.push_back({"AVX2_GFNI", &shard_ec::get_shard_ec_kernels_gfni()});
+    }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI)) {
+        sec_list.push_back({"AVX512_GFNI", &shard_ec::get_shard_ec_kernels_avx512_gfni()});
+    }
+# endif
+#endif
+    const shard_ec::ShardECKernelTable* ref = sec_list[0].tbl;
+    Rng64 rng(0x9E3779B97F4A7C15ULL);
+    const size_t odd_lens[] = {1u, 2u, 3u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 1228u};
+    const size_t mis_offs[] = {0u, 1u, 3u, 15u, 31u, 63u};
+    constexpr size_t kGuard = 32u;
+
+    for (size_t len : odd_lens) {
+        for (size_t off : mis_offs) {
+            const size_t cap = kGuard + off + len + kGuard;
+            AlignedBuf a(cap), b(cap), init_d(cap), ref_d(cap), got_d(cap);
+            rng.fill(a.ptr, cap);
+            rng.fill(b.ptr, cap);
+            rng.fill(init_d.ptr, cap);
+            const uint8_t* pa = a.ptr + kGuard + off;
+            const uint8_t* pb = b.ptr + kGuard + off;
+
+            const uint8_t c8 = static_cast<uint8_t>((len * 37u + off * 13u + 0x5Bu) | 1u);
+            const uint8_t r_or = ref->or_reduce(pa, len);
+            const uint8_t r_cmp = ref->xor_cmp_or_reduce(pa, pb, len);
+            const size_t r_fnz = ref->first_nonzero_lane_gf8(pa, len);
+            const size_t r_fd = ref->first_diff_lane_gf8(pa, pb, len);
+
+            for (size_t idx = 1u; idx < sec_list.size(); ++idx) {
+                const auto* g = sec_list[idx].tbl;
+                CHECK_TRUE(g->or_reduce(pa, len) == r_or, "odd-tail or_reduce");
+                CHECK_TRUE(g->xor_cmp_or_reduce(pa, pb, len) == r_cmp, "odd-tail xor_cmp_or_reduce");
+                CHECK_TRUE(g->first_nonzero_lane_gf8(pa, len) == r_fnz, "odd-tail first_nonzero_lane_gf8");
+                CHECK_TRUE(g->first_diff_lane_gf8(pa, pb, len) == r_fd, "odd-tail first_diff_lane_gf8");
+
+                for (bool xacc : {false, true}) {
+                    std::memcpy(ref_d.ptr, init_d.ptr, cap);
+                    std::memcpy(got_d.ptr, init_d.ptr, cap);
+                    ref->scale_gf8(ref_d.ptr + kGuard + off, pa, len, c8, xacc);
+                    g->scale_gf8(got_d.ptr + kGuard + off, pa, len, c8, xacc);
+                    CHECK_TRUE(std::memcmp(ref_d.ptr, got_d.ptr, cap) == 0, "odd-tail scale_gf8");
+                }
+
+                std::memcpy(ref_d.ptr, init_d.ptr, cap);
+                std::memcpy(got_d.ptr, init_d.ptr, cap);
+                std::memcpy(ref_d.ptr + kGuard + off, pa, len);
+                std::memcpy(got_d.ptr + kGuard + off, pa, len);
+                ref->pointwise_mul_gf8(ref_d.ptr + kGuard + off, pb, len);
+                g->pointwise_mul_gf8(got_d.ptr + kGuard + off, pb, len);
+                CHECK_TRUE(std::memcmp(ref_d.ptr, got_d.ptr, cap) == 0, "odd-tail pointwise_mul_gf8");
+
+                std::memcpy(ref_d.ptr, init_d.ptr, cap);
+                std::memcpy(got_d.ptr, init_d.ptr, cap);
+                ref->mem_xor(ref_d.ptr + kGuard + off, pa, len);
+                g->mem_xor(got_d.ptr + kGuard + off, pa, len);
+                CHECK_TRUE(std::memcmp(ref_d.ptr, got_d.ptr, cap) == 0, "odd-tail mem_xor");
+
+                std::memcpy(ref_d.ptr, init_d.ptr, cap);
+                std::memcpy(got_d.ptr, init_d.ptr, cap);
+                ref->mem_xor3(ref_d.ptr + kGuard + off, pa, pb, len);
+                g->mem_xor3(got_d.ptr + kGuard + off, pa, pb, len);
+                CHECK_TRUE(std::memcmp(ref_d.ptr, got_d.ptr, cap) == 0, "odd-tail mem_xor3");
+
+                std::memcpy(ref_d.ptr, init_d.ptr, cap);
+                std::memcpy(got_d.ptr, init_d.ptr, cap);
+                const uint8_t rx = ref->xor_and_or_reduce(ref_d.ptr + kGuard + off, pa, len);
+                const uint8_t gx = g->xor_and_or_reduce(got_d.ptr + kGuard + off, pa, len);
+                CHECK_TRUE(rx == gx && std::memcmp(ref_d.ptr, got_d.ptr, cap) == 0, "odd-tail xor_and_or_reduce");
+
+                if ((len & 1u) == 0u) {
+                    const uint16_t c16 = static_cast<uint16_t>(0x3A7Bu ^ static_cast<uint16_t>(len));
+                    for (bool xacc : {false, true}) {
+                        std::memcpy(ref_d.ptr, init_d.ptr, cap);
+                        std::memcpy(got_d.ptr, init_d.ptr, cap);
+                        ref->scale_gf16(ref_d.ptr + kGuard + off, pa, len, c16,
+                                        cheetah_core::kDefaultTowerAlpha, false, xacc);
+                        g->scale_gf16(got_d.ptr + kGuard + off, pa, len, c16,
+                                      cheetah_core::kDefaultTowerAlpha, false, xacc);
+                        CHECK_TRUE(std::memcmp(ref_d.ptr, got_d.ptr, cap) == 0, "odd-tail scale_gf16 interleaved");
+                    }
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_odd_tail_kernels_cross_isa (%zu live hardware ISAs, odd/unaligned tails)\n",
+                sec_list.size());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3501,6 +3604,7 @@ int main(int argc, char** argv) {
     std::printf("\n");
 
     test_gf256_0x11d_exhaustive_65536_cross_isa(isas);
+    test_odd_tail_kernels_cross_isa(isas);
     test_deinterleave_and_gf16_matmul(isas);
     test_fwht_mod65535(isas);
     test_r2b32_barycentric(isas);

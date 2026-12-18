@@ -61,7 +61,7 @@ In the quartic step $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \b
 \delta(\alpha u) = \mathrm{Tr}_{\mathbb{F}_{2^8}/\mathbb{F}_2}(\alpha)\, u \;\oplus\; \bigoplus_{0 \le i < r \le 7} \alpha^{2^i + 2^r}.
 ```
 
-For $`\alpha = \mathtt{0x20}`$, the elementary symmetric sum $`e_2(\alpha, \dots, \alpha^{128})`$ equals $`0`$, so $`\delta(\mathtt{0x2000}) = u`$, giving $`\phi_8(v) = v \oplus u`$ and $`\phi_{16}(v) = \phi_8^2(v) = v \oplus 1`$. $`\blacksquare`$
+For $`\alpha = \mathtt{0x20}`$ over `0x11D` (minimal polynomial $`X^8 + X^7 + X^6 + X^5 + X^4 + X + 1`$), the quadratic elementary symmetric sum $`e_2(\alpha, \dots, \alpha^{128})`$ equals $`1`$, so $`\delta(\mathtt{0x2000}) = u \oplus 1`$ and $`\mathrm{Tr}_{\mathbb{F}_{2^{16}}/\mathbb{F}_2}(\mathtt{0x2000}) = (u \oplus 1) \oplus u = 1`$, giving $`\phi_8(v) = v \oplus u \oplus 1`$ and $`\phi_{16}(v) = \phi_8^2(v) = (v \oplus u \oplus 1) \oplus (u \oplus 1) \oplus 1 = v \oplus 1`$. $`\blacksquare`$
 
 <a id="2-proof-of-proposition-21-7-point-toom-25-in-gf232"></a>
 ### 2.2 Proof of Proposition 2.1 (7-Point Toom-2.5 in $`\mathbb{F}_{2^{32}}`$)

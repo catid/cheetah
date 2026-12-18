@@ -373,8 +373,9 @@ CHEETAH_EXPORT size_t cheetah_workspace_bytes(uint32_t original_count,
 
 /*
     One-shot systematic encode (single-threaded, CHEETAH_ENGINE_AUTO).
-      original_data[0..original_count-1]: readable 64B-aligned original shards.
-      recovery_data[0..recovery_count-1]: writable 64B-aligned parity output shards.
+      buffer_bytes: > 0 and multiple of resolved granularity (1, 2, or 4 B; see cheetah_granularity()).
+      original_data[0..original_count-1]: readable original shards (any byte alignment; 64B recommended).
+      recovery_data[0..recovery_count-1]: writable parity output shards (any byte alignment; 64B recommended).
       workspace: 64B-aligned scratch of size >= cheetah_workspace_bytes(..., NULL).
 */
 CHEETAH_EXPORT CheetahResult cheetah_encode(size_t buffer_bytes,
@@ -389,8 +390,9 @@ CHEETAH_EXPORT CheetahResult cheetah_encode(size_t buffer_bytes,
     One-shot systematic erasure decode (single-threaded, CHEETAH_ENGINE_AUTO).
       original_data[0..original_count-1]: surviving original shard pointer, or NULL if lost.
       recovery_data[0..recovery_count-1]: surviving recovery shard pointer, or NULL if lost.
-      recovered_original[0..original_count-1]: writable 64B-aligned output buffer for every
-          index i where original_data[i] == NULL (ignored where original_data[i] != NULL).
+      recovered_original[0..original_count-1]: writable output buffer (any byte alignment;
+          64B recommended) for every index i where original_data[i] == NULL
+          (ignored where original_data[i] != NULL).
       workspace: 64B-aligned scratch of size >= cheetah_workspace_bytes(..., NULL).
 */
 CHEETAH_EXPORT CheetahResult cheetah_decode(size_t buffer_bytes,
@@ -409,8 +411,9 @@ CHEETAH_EXPORT CheetahResult cheetah_decode(size_t buffer_bytes,
 /*
     Create a reusable plan tuned for (original_count, recovery_count, buffer_bytes)
     and optional `opts` (NULL => CHEETAH_ENGINE_AUTO, 1 thread).
-    The resulting plan may also execute at other valid multiples-of-64 buffer sizes
-    provided the caller supplies >= cheetah_plan_workspace_bytes(plan, actual_bytes).
+    The resulting plan may also execute at any positive `actual_bytes` that is a multiple
+    of `cheetah_plan_granularity(plan)` (1, 2, or 4 B), provided the caller supplies
+    >= cheetah_plan_workspace_bytes(plan, actual_bytes).
 */
 CHEETAH_EXPORT CheetahResult cheetah_plan_create(uint32_t original_count,
                                                  uint32_t recovery_count,
@@ -469,7 +472,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_decode(const CheetahPlan* plan,
 /*
     Extended zero-allocation decode supporting CHEETAH_DECODE_DATA_ONLY or CHEETAH_DECODE_ALL.
     When CHEETAH_DECODE_ALL is specified, recovered_recovery[j] must provide a writable
-    64B-aligned output buffer for every index j where recovery_data[j] == NULL.
+    output buffer (any byte alignment; 64B recommended) for every index j where recovery_data[j] == NULL.
     All writable output buffers and `workspace` must be mutually non-overlapping and
     disjoint from surviving input shards, pointer arrays, and `plan` (and disjoint across
     concurrent calls; read-only surviving input shards may share backing storage).
@@ -500,9 +503,9 @@ CHEETAH_EXPORT size_t cheetah_plan_verify_workspace_bytes(const CheetahPlan* pla
 /*
     Fast fused intact-stripe parity verification (zero external R * tile syndrome buffer,
     zero hot-path heap allocations, 100% supported across all engines).
-    All original_data[0..K-1] and recovery_data[0..R-1] entries must be non-NULL and
-    64-byte aligned, and `workspace` (when non-NULL / non-empty) must be disjoint from
-    all input shard buffers, pointer arrays, and the plan.
+    All original_data[0..K-1] and recovery_data[0..R-1] entries must be non-NULL (any byte
+    alignment; 64B recommended), `workspace` (when non-NULL / non-empty) must be 64-byte
+    aligned and disjoint from all input shard buffers, pointer arrays, and the plan.
     Returns:
       - CHEETAH_SUCCESS        iff every computed parity byte matches recovery_data[]
       - CHEETAH_DATA_CORRUPTED iff any parity mismatch is detected (with early tile exit)

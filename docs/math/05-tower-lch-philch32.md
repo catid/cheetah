@@ -23,7 +23,7 @@ Nested $`3 \times 3`$ Karatsuba costs $`9`$ $`\mathbb{F}_{2^8}`$ multiplies per 
 v_j = e_j, \qquad v_{8+j} = e_j u, \qquad v_{16+j} = e_j v \qquad (j = 0, \dots, 7).
 ```
 
-Then $`s_8(a_0 + a_1 u + a_2 v) = a_1 + a_2 u \in \mathbb{F}_{2^{16}}`$ and $`s_{16}(a_0 + a_1 u + a_2 v) = a_2 \in \mathbb{F}_{2^8}`$, yielding seam compositions **$`s_{8+r} = s_r \circ s_8`$** and **$`s_{16+r} = s_r \circ s_{16}`$**, unit constants **$`\rho_j = \kappa_j = 1`$** across all 24 stages (zero-multiply formal derivatives even at $`N = 2^{24}`$), and universal adjacent $`\mathbb{F}_4`$ pairing including seams $`j = 7, 15`$.
+With $`\delta(\mathtt{0x2000}) = u \oplus 1`$, $`s_8(a_0 + a_1 u + a_2 v) = (a_1 \oplus a_2) + a_2 u \in \mathbb{F}_{2^{16}}`$ and $`s_{16}(a_0 + a_1 u + a_2 v) = a_2 \in \mathbb{F}_{2^8}`$, yielding seam compositions **$`s_{8+r} = s_r \circ s_8`$** and **$`s_{16+r} = s_r \circ s_{16}`$**, unit constants **$`\rho_j = \kappa_j = 1`$** across all 24 stages (zero-multiply formal derivatives even at $`N = 2^{24}`$), and universal adjacent $`\mathbb{F}_4`$ pairing including seams $`j = 7, 15`$.
 
 **Theorem 4.2 (Double Subfield Collapse for Every $`n \in [17, 24]`$ at $`\gamma = 0`$).** *(Formalized in Lean 4 as `TowerLchShardEc.phiLCH32_seam_and_double_subfield_collapse`.) Inside any active parent $`V_n \subseteq W_{24}`$ ($`17 \le n \le 24`$) at $`\gamma = 0`$, the exact collapse equivalences $`s_j(V_n) \subseteq \mathbb{F}_{2^k} \iff n - j \le k`$ hold for both $`k = 8`$ and $`k = 16`$, attaining both rank–nullity upper bounds with equality:*
 

@@ -2656,7 +2656,7 @@ CodecStatus Regime0DirectGF256::encode_slice_zero_null(const void* const* data_s
     }
 
     const uint8_t* mat_ptr = parity_mat_.data();
-    const bool col0_ones = (data_shards[0] != nullptr);
+    const bool col0_ones = col0_ones_ && (data_shards[0] != nullptr);
     if (sd < cfg_.K) {
         for (uint32_t r = 0u; r < cfg_.M; ++r) {
             const uint8_t* prow = parity_mat_.data() + static_cast<size_t>(r) * cfg_.K;
@@ -2687,7 +2687,7 @@ CodecStatus Regime0DirectGF256::encode_slice_zero_null(const void* const* data_s
                                       gf256_matmul_dispatch_range(
                                           parity_out + r0, rcnt, ws_s.srcs_buf, sd,
                                           mat_ptr + static_cast<size_t>(r0) * sd, off, len, cb,
-                                          /*row0_is_ones=*/(r0 == 0u), /*col0_is_ones=*/col0_ones);
+                                          /*row0_is_ones=*/(r0 == 0u && row0_ones_), /*col0_is_ones=*/col0_ones);
                                   });
     return CodecStatus::Ok;
 }
@@ -3571,7 +3571,7 @@ CodecStatus Regime0DirectGF65536::encode_slice_zero_null(const void* const* data
     }
 
     const uint16_t* mat_ptr = parity_mat_.data();
-    const bool col0_ones = (data_shards[0] != nullptr);
+    const bool col0_ones = col0_ones_ && (data_shards[0] != nullptr);
     if (sd < cfg_.K) {
         for (uint32_t r = 0u; r < cfg_.M; ++r) {
             const uint16_t* prow = parity_mat_.data() + static_cast<size_t>(r) * cfg_.K;
@@ -3585,7 +3585,7 @@ CodecStatus Regime0DirectGF65536::encode_slice_zero_null(const void* const* data
                                gf65536_matmul_dispatch_range(
                                    parity_out + r0, rcnt, ws_s.srcs_buf, sd,
                                    mat_ptr + static_cast<size_t>(r0) * sd, alpha_, off, len,
-                                   planar_altmap_, cb, /*row0_is_ones=*/(r0 == 0u),
+                                   planar_altmap_, cb, /*row0_is_ones=*/(r0 == 0u && row0_ones_),
                                    /*col0_is_ones=*/col0_ones);
                            });
     return CodecStatus::Ok;

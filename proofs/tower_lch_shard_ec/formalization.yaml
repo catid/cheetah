@@ -126,11 +126,11 @@ related_formalizations: []
 status:
   scope: >-
     All 12 core definitions in Challenge.lean and TowerLchShardEc/Defs.lean
-    carry complete bodies (zero definition sorrys), and all 21 advertised
+    carry complete bodies (zero definition sorrys), and all 22 advertised
     theorems in Challenge.lean and comparator.json are proved completely and
     symbolically in Solution.lean (TowerLchShardEc/*) in Lean v4.35.0-rc2 +
     Mathlib without custom axioms, sorry (confined strictly to Challenge.lean's
-    21 statement stubs), or native_decide. Formalized results cover: (1) Part I
+    22 statement stubs), or native_decide. Formalized results cover: (1) Part I
     — monicity, degree 2^j, F_2-additivity, formal derivative kappa_j, exact
     kernel V_j, and monic linear-factor product of subspacePoly; F_2-linear
     independence and unit normalization (rho_j = kappa_j = 1, s_j' = 1) of
@@ -147,9 +147,11 @@ status:
     classification s_j(V_n) subseteq F_8 <-> n - j <= 8; quartic Artin-Schreier
     Frobenius maps on W_24 subset F_{32} (s_8(W_24) subseteq F_{16},
     s_{16}(W_24) subseteq F_8, W_24 = s_{16}^-1(F_8), and s_{16}(u v) = u
-    notin F_8); and PhiLCH32 double seam compositions, adjacent GF(4) pairing
+    notin F_8); PhiLCH32 double seam compositions, adjacent GF(4) pairing
     across both seams j = 7, 15, and exact double subfield collapse on W_24
-    into F_8 (n - j <= 8) and F_{16} (n - j <= 16); (3) Part III — equivalence
+    into F_8 (n - j <= 8) and F_{16} (n - j <= 16) across delta(beta) in {u, u + 1};
+    and concrete canonical 0x11D / alpha = 0x20 / beta = 0x2000 trace, half-trace
+    delta(0x2000) = u + 1, and 4-tuple quartic Frobenius identities; (3) Part III — equivalence
     of MDS R x R minor invertibility with R <= N and minimum nonzero codeword
     weight >= R + 1, plus conditional exact attainment of weight R + 1 whenever
     R < N; bounded-distance MDS uniqueness (2e + s <= R); multi-lane
@@ -259,8 +261,8 @@ review:
     minimum-weight R + 1 attainment to mdsParityCheck_minWeight_iff, added
     injective-x data-index uniqueness to
     scaled_cauchy_single_error_moebius_inversion, and coupled the Part-V 12+4
-    witness across Parts I, III, and IV. Phase B verified complete symbolic
-    proofs of all 21 theorems across Lean's default kernel, nanoda, and
+    witness across Parts I, III, and IV. Phase B and v1.1.1 hardening verified complete symbolic
+    proofs of all 22 theorems across Lean's default kernel, nanoda, and
     con-ron, while the two Part-V symbolic witnesses directly instantiate the
     full F_8 -> F_{16} -> F_{32} PhiLCH16/PhiLCH32 tower hypotheses and a
     Zero-Spillover (I_par = B_0, U_P = empty) 12+4 affine GRS / LCH instance
@@ -309,12 +311,17 @@ alignment:
       lean: "TowerLchShardEc.phiLCH32_quartic_frobenius_and_W24_maps"
       module: "Challenge"
       status: "proved"
-      note: "Proves v^256 = v + u, v^65536 = v + 1, 24-element independence, s_8(W_24) subseteq F_{16}, W_24 = s_{16}^-1(F_8), and s_{16}(u v) = u notin F_8."
+      note: "Under delta(beta) in {u, u + 1}, proves v^256 = v + delta(beta), v^65536 = v + 1, 24-element independence, s_8(W_24) subseteq F_{16}, W_24 = s_{16}^-1(F_8), and s_{16}(u v) = u notin F_8."
     - source: "Part II (Theorem 4.2, §4.3): PhiLCH32 Seam Compositions and Exact Double Subfield Collapse"
       lean: "TowerLchShardEc.phiLCH32_seam_and_double_subfield_collapse"
       module: "Challenge"
       status: "proved"
-      note: "Proves double seam compositions on W_24, adjacent GF(4) pairing across all stages including j = 7, 15, and exact iff collapse into F_8 (n - j <= 8) and F_{16} (n - j <= 16)."
+      note: "Under delta(beta) in {u, u + 1}, proves double seam compositions on W_24, adjacent GF(4) pairing across all stages including j = 7, 15, and exact iff collapse into F_8 (n - j <= 8) and F_{16} (n - j <= 16)."
+    - source: "Part II (§2.3): Canonical 0x11D / alpha = 0x20 / beta = 0x2000 Tower Frobenius and Trace Identities"
+      lean: "TowerLchShardEc.canonical_0x11D_0x20_0x2000_tower_frobenius"
+      module: "Challenge"
+      status: "proved"
+      note: "For g^8 + g^4 + g^3 + g^2 + 1 = 0, alpha = g^5, beta = alpha u, proves Tr(alpha) = 1, e_2(alpha) = 1, delta(beta) = u + 1, Tr_{16/2}(beta) = 1, v^256 = v + u + 1, v^65536 = v + 1, and exact 4-tuple z^256 and z^65536 formulas."
     - source: "Part III (§5.1): Singleton / MDS Parity-Check Minimum-Distance Equivalence and Attainment"
       lean: "TowerLchShardEc.mdsParityCheck_minWeight_iff"
       module: "Challenge"

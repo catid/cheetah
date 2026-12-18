@@ -223,8 +223,8 @@ std::unique_ptr<IErasureCodec> make_codec_for_family(ShardECFamily fam,
             return portable::make_portable_codec(sc, port_isa);
         }
         case ShardECFamily::Regime1GF8LCH: {
-            ScheduleConfig sc = make_default_regime1_config(N, K);
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+            ScheduleConfig sc = make_default_regime1_config(N, K);
 # if defined(CHEETAH_HAS_AVX512_GFNI)
             if (isa == CHEETAH_ISA_AVX512_GFNI) {
                 return make_regime1_codec_avx512(sc);
@@ -233,12 +233,21 @@ std::unique_ptr<IErasureCodec> make_codec_for_family(ShardECFamily fam,
             if (use_gfni) {
                 return std::make_unique<Regime1GF256LCH>(sc);
             }
+#else
+            ScheduleConfig sc{};
+            sc.family = CodecFamily::Regime1_LCH_GF256;
+            sc.N = N;
+            sc.K = K;
+            sc.M = R;
+            sc.symbol_bits = 8u;
+            sc.chunk_bytes = 4096u;
+            sc.num_threads = 1u;
 #endif
             return portable::make_portable_codec(sc, port_isa);
         }
         case ShardECFamily::PhiLCH16: {
-            ScheduleConfig sc = make_default_regime2b_config(N, K, kDefaultTowerAlpha, planar_altmap);
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+            ScheduleConfig sc = make_default_regime2b_config(N, K, kDefaultTowerAlpha, planar_altmap);
 # if defined(CHEETAH_HAS_AVX512_GFNI)
             if (isa == CHEETAH_ISA_AVX512_GFNI) {
                 return make_regime2b_codec_avx512(sc);
@@ -247,6 +256,17 @@ std::unique_ptr<IErasureCodec> make_codec_for_family(ShardECFamily fam,
             if (use_gfni) {
                 return std::make_unique<Regime2BTowerLCH>(sc);
             }
+#else
+            ScheduleConfig sc{};
+            sc.family = CodecFamily::Regime2B_TowerLCH;
+            sc.N = N;
+            sc.K = K;
+            sc.M = R;
+            sc.symbol_bits = 16u;
+            sc.basis.tower_alpha = kDefaultTowerAlpha;
+            sc.use_planar_layout = planar_altmap;
+            sc.chunk_bytes = 4096u;
+            sc.num_threads = 1u;
 #endif
             return portable::make_portable_codec(sc, port_isa);
         }
@@ -1899,7 +1919,20 @@ void test_r2_3b_root_finders(CheetahCpuIsa isa, PinnedThreadPool* pool) {
             ft_ad.check_case({1u, 19u, 45u, 88u, 130u, 210u, 301u, 335u}, {}, 0xA174u, true);
             ft_ad.check_case(pick_distinct_slots(340u, 16u, rng), {}, 0xA175u, true);
 
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
             ScheduleConfig sc_l16 = make_default_regime2b_config(540u, 500u, alt_alpha, true);
+#else
+            ScheduleConfig sc_l16{};
+            sc_l16.family = CodecFamily::Regime2B_TowerLCH;
+            sc_l16.N = 540u;
+            sc_l16.K = 500u;
+            sc_l16.M = 40u;
+            sc_l16.symbol_bits = 16u;
+            sc_l16.basis.tower_alpha = alt_alpha;
+            sc_l16.use_planar_layout = true;
+            sc_l16.chunk_bytes = 4096u;
+            sc_l16.num_threads = 1u;
+#endif
             auto alt_l16 = portable::make_portable_codec(sc_l16, CHEETAH_ISA_SCALAR);
             CHECK(alt_l16->describe_shard_ec().tower_alpha == alt_alpha);
             FastSlotTester ft_al{};
