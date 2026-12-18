@@ -1242,8 +1242,12 @@ public:
         return CHEETAH_SUCCESS;
     }
 
-    explicit OneShotPlanCache(uint64_t owner_fork_epoch)
-        : owner_fork_epoch_(owner_fork_epoch) {}
+    OneShotPlanCache(uint32_t owner_pid, uint64_t owner_fork_epoch)
+        : owner_pid_(owner_pid), owner_fork_epoch_(owner_fork_epoch) {}
+
+    bool is_owned_by(uint32_t pid, uint64_t fork_epoch) const noexcept {
+        return owner_pid_ == pid && owner_fork_epoch_ == fork_epoch;
+    }
 
     bool is_owned_by_epoch(uint64_t fork_epoch) const noexcept {
         return owner_fork_epoch_ == fork_epoch;
@@ -1256,6 +1260,7 @@ private:
         size_t bytes = 0u;
     };
     using ListType = std::list<CacheNode>;
+    const uint32_t owner_pid_ = 0u;
     const uint64_t owner_fork_epoch_ = 0ull;
     std::mutex mu_;
     ListType lru_;
@@ -1270,21 +1275,57 @@ CheetahResult get_or_create_oneshot_plan(uint32_t K,
                                          size_t buffer_bytes,
                                          const CheetahOptions& opts,
                                          std::shared_ptr<const CheetahPlan>& out) {
-    // Lock-free fork-epoch process ownership (CH-P1-01, CH-P1-02, CH-P1-03):
-    // Zero hot-path syscalls (0 SYS_getpid), zero atfork locks, zero __cxa_guard_acquire,
-    // zero .init_array. If pthread_atfork registration fails/times out, bypass caching cleanly.
-    if (!ensure_fork_tracking_registered()) {
+    // Lock-free kernel-verified fork-epoch process ownership (CH-P1-01/02/03, CH-R6-P1-01):
+    // Zero hot-path syscalls on Linux 4.14+ (MADV_WIPEONFORK + acquire/release epoch proof),
+    // automatic PID+epoch fallback on non-Linux / pre-4.14, zero atfork locks, zero .init_array.
+    auto build_uncached = [&]() -> CheetahResult {
         std::unique_ptr<CheetahPlan> uncached;
         const CheetahResult rc = build_plan_internal(K, R, buffer_bytes, opts, uncached);
         if (rc == CHEETAH_SUCCESS) {
             out = std::shared_ptr<const CheetahPlan>(std::move(uncached));
         }
         return rc;
+    };
+    if (!ensure_fork_tracking_registered()) {
+        return build_uncached();
     }
-    uint64_t cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_relaxed);
+    const std::atomic<uint32_t>* wipe_marker =
+        cheetah_core::detail::g_wipe_marker.load(std::memory_order_acquire);
+    const bool use_wipe_fastpath = (wipe_marker != nullptr);
+
+    auto cache_owned_here = [&](const OneShotPlanCache* c,
+                                uint64_t& cur_epoch,
+                                uint32_t& cur_pid) noexcept -> bool {
+        if (!c) {
+            return false;
+        }
+        if (use_wipe_fastpath) {
+            if (wipe_marker->load(std::memory_order_acquire) !=
+                cheetah_core::detail::kWipeMarkerArmed) {
+                return false;
+            }
+            cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_acquire);
+            return c->is_owned_by_epoch(cur_epoch);
+        }
+        cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_acquire);
+        cur_pid = current_process_id();
+        return c->is_owned_by(cur_pid, cur_epoch);
+    };
+
+    uint64_t cur_epoch = 0ull;
+    uint32_t cur_pid = 0u;
     OneShotPlanCache* cache = g_oneshot_singleton.load(std::memory_order_acquire);
-    while (cache == nullptr || !cache->is_owned_by_epoch(cur_epoch)) {
-        auto* fresh = new OneShotPlanCache(cur_epoch);
+    while (!cache_owned_here(cache, cur_epoch, cur_pid)) {
+        if (use_wipe_fastpath &&
+            wipe_marker->load(std::memory_order_acquire) !=
+                cheetah_core::detail::kWipeMarkerArmed) {
+            if (!ensure_fork_tracking_registered()) {
+                return build_uncached();
+            }
+        }
+        cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_acquire);
+        cur_pid = current_process_id();
+        auto* fresh = new OneShotPlanCache(cur_pid, cur_epoch);
         if (g_oneshot_singleton.compare_exchange_strong(cache, fresh,
                                                         std::memory_order_acq_rel,
                                                         std::memory_order_acquire)) {
@@ -1294,7 +1335,6 @@ CheetahResult get_or_create_oneshot_plan(uint32_t K,
             break;
         }
         delete fresh;
-        cur_epoch = cheetah_core::detail::g_fork_epoch.load(std::memory_order_relaxed);
     }
     return cache->get_or_create(K, R, buffer_bytes, opts, out);
 }

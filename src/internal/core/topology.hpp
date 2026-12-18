@@ -120,8 +120,15 @@ class PinnedThreadPool;
 
 namespace detail {
 inline constexpr uint64_t kAtforkRegistered = 2ull;
+inline constexpr uint32_t kWipeMarkerWiped = 0u;
+inline constexpr uint32_t kWipeMarkerArmed = 1u;
+inline constexpr uint32_t kWipeMarkerRearming = 2u;
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "MADV_WIPEONFORK marker requires lock-free 32-bit atomics");
 extern constinit std::atomic<uint64_t> g_fork_epoch;
 extern constinit std::atomic<uint64_t> g_atfork_state;
+extern constinit std::atomic<std::atomic<uint32_t>*> g_wipe_marker;
+bool rearm_wipe_marker(std::atomic<uint32_t>* marker, uint64_t wait_limit_ms = 50u) noexcept;
 bool ensure_fork_tracking_registered_slow() noexcept;
 #if defined(__linux__)
 using AffinityQueryFn = int (*)(size_t set_sz, cpu_set_t* set, void* user) noexcept;
@@ -158,7 +165,12 @@ inline bool ensure_fork_tracking_registered() noexcept {
     return true;
 #else
     if (detail::g_atfork_state.load(std::memory_order_acquire) == detail::kAtforkRegistered) {
-        return true;
+        const std::atomic<uint32_t>* marker =
+            detail::g_wipe_marker.load(std::memory_order_acquire);
+        if (marker == nullptr ||
+            marker->load(std::memory_order_acquire) == detail::kWipeMarkerArmed) {
+            return true;
+        }
     }
     return detail::ensure_fork_tracking_registered_slow();
 #endif
@@ -305,15 +317,34 @@ public:
     PinnedThreadPool(const PinnedThreadPool&) = delete;
     PinnedThreadPool& operator=(const PinnedThreadPool&) = delete;
 
-    // Hot-path 1-cycle fork detection (0 syscalls): init_pool() guarantees pthread_atfork is
-    // registered before any worker thread is launched or caller affinity is narrowed (CH-R4-P1-01).
+    // Hot-path kernel-verified fork detection (0 syscalls on Linux 4.14+ via MADV_WIPEONFORK):
+    // Acquire load of g_wipe_marker BEFORE acquire load of g_fork_epoch establishes happens-before
+    // with any re-arm (g_fork_epoch++ -> marker.store(1, release)), catching even glibc overlapping
+    // fork() where cheetah_atfork_child() is skipped (CH-R6-P1-01). Falls back to PID check when
+    // MADV_WIPEONFORK is unavailable (non-Linux / pre-4.14).
     bool is_forked_child() const noexcept {
-        return detail::g_fork_epoch.load(std::memory_order_relaxed) != owner_fork_epoch_;
+#if defined(_WIN32)
+        return false;
+#else
+        if (const std::atomic<uint32_t>* marker =
+                detail::g_wipe_marker.load(std::memory_order_acquire)) {
+            if (marker->load(std::memory_order_acquire) != detail::kWipeMarkerArmed) {
+                return true;
+            }
+            return detail::g_fork_epoch.load(std::memory_order_acquire) != owner_fork_epoch_;
+        }
+        return detail::g_fork_epoch.load(std::memory_order_acquire) != owner_fork_epoch_ ||
+               current_process_id() != owner_pid_;
+#endif
     }
 
     // Belt-and-suspenders cold teardown check (destructor / affinity restore only).
     bool is_forked_child_cold() const noexcept {
+#if defined(_WIN32)
+        return false;
+#else
         return is_forked_child() || current_process_id() != owner_pid_;
+#endif
     }
 
     uint32_t num_threads() const noexcept { return is_forked_child() ? 1u : num_threads_; }

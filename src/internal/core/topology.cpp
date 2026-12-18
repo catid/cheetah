@@ -550,9 +550,22 @@ inline uint64_t waiter_spin_window_ns() noexcept {
 
 #if !defined(_WIN32)
 void cheetah_atfork_child() noexcept {
-    // 100% lock-free, async-signal-safe, and idempotent (even if invoked more than once across an
-    // overlap between an already-started fork() and concurrent pthread_atfork registration, CH-P1-01/02).
-    detail::g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
+    // 100% lock-free, async-signal-safe, and idempotent (CH-P1-01/02, CH-R6-P1-01):
+    // When Linux MADV_WIPEONFORK is active, transition 0u -> 2u -> epoch++ -> 1u (release)
+    // so happens-before matches rearm_wipe_marker() identically; otherwise bump epoch directly.
+    if (std::atomic<uint32_t>* marker = detail::g_wipe_marker.load(std::memory_order_acquire)) {
+        uint32_t expected = detail::kWipeMarkerWiped;
+        if (marker->compare_exchange_strong(expected, detail::kWipeMarkerRearming,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+            detail::g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
+            marker->store(detail::kWipeMarkerArmed, std::memory_order_release);
+        } else {
+            detail::g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
+        }
+    } else {
+        detail::g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
+    }
     detail::g_atfork_state.store(detail::kAtforkRegistered, std::memory_order_release);
 }
 #endif
@@ -569,9 +582,53 @@ uint32_t current_process_id() noexcept {
 
 namespace detail {
 
-// Constant-initialized .data/.bss fork-epoch & child-only atfork registry (ZERO .init_array, ZERO locks).
+// Constant-initialized .data/.bss fork-epoch, atfork registry & MADV_WIPEONFORK marker (ZERO .init_array, ZERO locks).
 constinit std::atomic<uint64_t> g_fork_epoch{1ull};
 constinit std::atomic<uint64_t> g_atfork_state{0ull};
+constinit std::atomic<std::atomic<uint32_t>*> g_wipe_marker{nullptr};
+
+bool rearm_wipe_marker(std::atomic<uint32_t>* marker, uint64_t wait_limit_ms) noexcept {
+    if (!marker) {
+        return true;
+    }
+    uint32_t cur = marker->load(std::memory_order_acquire);
+    if (cur == kWipeMarkerArmed) {
+        return true;
+    }
+    bool wait_started = false;
+    std::chrono::steady_clock::time_point wait_start{};
+    uint32_t wait_iters = 0u;
+    const auto wait_limit = std::chrono::milliseconds(wait_limit_ms);
+    while (cur != kWipeMarkerArmed) {
+        if (cur == kWipeMarkerWiped) {
+            uint32_t expected = kWipeMarkerWiped;
+            if (marker->compare_exchange_strong(expected, kWipeMarkerRearming,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+                g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
+                marker->store(kWipeMarkerArmed, std::memory_order_release);
+                return true;
+            }
+            cur = expected;
+            continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!wait_started) {
+            wait_start = now;
+            wait_started = true;
+        } else if (now - wait_start >= wait_limit) {
+            return false;
+        }
+        if (wait_iters < 64u) {
+            ++wait_iters;
+            cpu_relax();
+        } else {
+            std::this_thread::yield();
+        }
+        cur = marker->load(std::memory_order_acquire);
+    }
+    return true;
+}
 
 bool ensure_fork_tracking_registered_with_state(
     std::atomic<uint64_t>& state,
@@ -636,12 +693,44 @@ bool ensure_fork_tracking_registered_slow() noexcept {
 #if defined(_WIN32)
     return true;
 #else
+    if (g_atfork_state.load(std::memory_order_acquire) == kAtforkRegistered) {
+        std::atomic<uint32_t>* marker = g_wipe_marker.load(std::memory_order_acquire);
+        return rearm_wipe_marker(marker, 50u);
+    }
     auto register_posix = [](void*) noexcept -> int {
+#if defined(__linux__) && defined(MADV_WIPEONFORK)
+        // Map a single kernel-enforced MADV_WIPEONFORK marker page BEFORE pthread_atfork()
+        // and BEFORE publishing kAtforkRegistered. On madvise failure, munmap immediately and
+        // fall back cleanly to g_wipe_marker == nullptr (PID+epoch check).
+        if (g_wipe_marker.load(std::memory_order_acquire) == nullptr) {
+            const long psz = ::sysconf(_SC_PAGESIZE);
+            const size_t page_bytes = (psz > 0) ? static_cast<size_t>(psz) : size_t{4096u};
+            void* page = ::mmap(nullptr, page_bytes, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (page != MAP_FAILED) {
+                if (::madvise(page, page_bytes, MADV_WIPEONFORK) == 0) {
+                    auto* m = new (page) std::atomic<uint32_t>(kWipeMarkerArmed);
+                    std::atomic<uint32_t>* expected = nullptr;
+                    if (!g_wipe_marker.compare_exchange_strong(expected, m,
+                                                               std::memory_order_acq_rel,
+                                                               std::memory_order_acquire)) {
+                        ::munmap(page, page_bytes);
+                    }
+                } else {
+                    ::munmap(page, page_bytes);
+                }
+            }
+        }
+#endif
         return ::pthread_atfork(nullptr, nullptr, &cheetah_atfork_child);
     };
-    return ensure_fork_tracking_registered_with_state(
-        g_atfork_state, current_process_id(), current_fork_epoch(),
-        register_posix, nullptr, 50u);
+    if (!ensure_fork_tracking_registered_with_state(
+            g_atfork_state, current_process_id(), current_fork_epoch(),
+            register_posix, nullptr, 50u)) {
+        return false;
+    }
+    std::atomic<uint32_t>* marker = g_wipe_marker.load(std::memory_order_acquire);
+    return rearm_wipe_marker(marker, 50u);
 #endif
 }
 
@@ -1738,6 +1827,13 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         ++scan_ccd_idx;
     }
 
+    if ((num_threads_ > 1u || pin_caller_thread) && !fork_tracking_fn &&
+        !ensure_fork_tracking_registered()) {
+        assigned_cpus_.resize(1u);
+        num_threads_ = 1u;
+        pin_caller_thread = false;
+        pin_caller_thread_ = false;
+    }
     owner_pid_ = current_process_id();
     owner_fork_epoch_ = current_fork_epoch();
 

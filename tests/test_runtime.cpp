@@ -37,7 +37,11 @@
 #include <vector>
 
 #if defined(__linux__)
+# include <pthread.h>
 # include <sched.h>
+# include <signal.h>
+# include <sys/wait.h>
+# include <unistd.h>
 #endif
 
 #include "core/codec_api.hpp"
@@ -4870,12 +4874,309 @@ void test_v111_hardening_regressions() {
             CHECK(ran_sub == 1u);
         }
         CHECK(tctx.calls == 2);
+
+        // 4. CH-R6-P1-01: rearm_wipe_marker() handles 0u->2u->epoch++->1u, concurrent 2u->1u wait,
+        //    and bounded timeout on stuck 2u without hanging.
+        {
+            const uint64_t ep_before = cheetah_core::current_fork_epoch();
+            std::atomic<uint32_t> m_wiped{cheetah_core::detail::kWipeMarkerWiped};
+            CHECK(cheetah_core::detail::rearm_wipe_marker(&m_wiped, 20u));
+            CHECK(m_wiped.load(std::memory_order_acquire) == cheetah_core::detail::kWipeMarkerArmed);
+            CHECK(cheetah_core::current_fork_epoch() >= ep_before + 1ull);
+
+            std::atomic<uint32_t> m_rearming{cheetah_core::detail::kWipeMarkerRearming};
+            std::thread releaser([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                m_rearming.store(cheetah_core::detail::kWipeMarkerArmed, std::memory_order_release);
+            });
+            const bool ok_wait = cheetah_core::detail::rearm_wipe_marker(&m_rearming, 500u);
+            releaser.join();
+            CHECK(ok_wait);
+            CHECK(m_rearming.load(std::memory_order_acquire) == cheetah_core::detail::kWipeMarkerArmed);
+
+            std::atomic<uint32_t> m_stuck{cheetah_core::detail::kWipeMarkerRearming};
+            const auto st0 = std::chrono::steady_clock::now();
+            const bool ok_stuck_m = cheetah_core::detail::rearm_wipe_marker(&m_stuck, 20u);
+            const auto st_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - st0).count();
+            CHECK(!ok_stuck_m);
+            CHECK(st_ms >= 15 && st_ms < 2000);
+            CHECK(m_stuck.load(std::memory_order_acquire) == cheetah_core::detail::kWipeMarkerRearming);
+        }
+
+#if defined(__linux__)
+        // 5. CH-R6-P1-01: Spawn a fresh /proc/self/exe subprocess (zero prior Cheetah state) to
+        //    reproduce glibc 2.39 first-registration overlapping fork() while a prepare callback holds
+        //    fork() open, proving MADV_WIPEONFORK catches the skipped child callback cleanly.
+        {
+            const pid_t spid = ::fork();
+            CHECK(spid >= 0);
+            if (spid == 0) {
+                char exe[] = "/proc/self/exe";
+                char flag[] = "--ch-r6-p1-01-child";
+                char* argv_child[] = {exe, flag, nullptr};
+                ::execv("/proc/self/exe", argv_child);
+                _exit(127);
+            }
+            const auto wd0 = std::chrono::steady_clock::now();
+            int wst = 0;
+            pid_t got = 0;
+            while ((got = ::waitpid(spid, &wst, WNOHANG)) == 0) {
+                if (std::chrono::steady_clock::now() - wd0 >= std::chrono::seconds(10)) {
+                    (void)::kill(spid, SIGKILL);
+                    (void)::waitpid(spid, &wst, 0);
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(got == spid);
+            CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+        }
+#endif
     }
 }
 
+#if defined(__linux__)
+std::atomic<bool> g_r6_prep_active{false};
+std::atomic<bool> g_r6_prep_entered{false};
+std::atomic<bool> g_r6_prep_release{false};
+
+void r6_blocking_prepare_cb() {
+    if (!g_r6_prep_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    g_r6_prep_entered.store(true, std::memory_order_release);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!g_r6_prep_release.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() - t0 >= std::chrono::seconds(3)) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+}
+
+int run_ch_r6_p1_01_overlapping_fork_child() {
+    // Runs in a virgin process BEFORE cheetah_init() so Cheetah has NOT registered pthread_atfork yet.
+    if (::pthread_atfork(&r6_blocking_prepare_cb, nullptr, nullptr) != 0) {
+        return 11;
+    }
+
+    constexpr uint32_t K = 16u;
+    constexpr uint32_t R = 4u;
+    constexpr size_t S = 4096u;
+    std::vector<uint8_t> orig_slab(K * S);
+    for (size_t i = 0; i < orig_slab.size(); ++i) {
+        orig_slab[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+    }
+    std::vector<const void*> orig_c(K);
+    for (uint32_t i = 0; i < K; ++i) orig_c[i] = orig_slab.data() + i * S;
+
+    std::vector<uint8_t> par_ref(R * S, 0u);
+    std::vector<uint8_t> os_par_ref(R * S, 0u);
+    std::atomic<CheetahPlan*> shared_plan{nullptr};
+    std::atomic<size_t> shared_wsb{0u};
+    std::atomic<size_t> shared_os_wsb{0u};
+    std::atomic<int> worker_err{0};
+    std::atomic<bool> fork_done{false};
+
+    g_r6_prep_active.store(true, std::memory_order_release);
+    std::thread registrar([&]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!g_r6_prep_entered.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() - t0 >= std::chrono::seconds(3)) {
+                worker_err.store(12, std::memory_order_release);
+                g_r6_prep_release.store(true, std::memory_order_release);
+                return;
+            }
+            std::this_thread::yield();
+        }
+        // Main thread is now paused inside glibc fork() prepare callback! Perform Cheetah's VERY
+        // FIRST initialization, 2T pool creation, and OneShotPlanCache population right here.
+        if (cheetah_init() != CHEETAH_SUCCESS) {
+            worker_err.store(13, std::memory_order_release);
+            g_r6_prep_release.store(true, std::memory_order_release);
+            return;
+        }
+        CheetahOptions opts = cheetah_options_default();
+        opts.num_threads = 2u;
+        CheetahPlan* plan = nullptr;
+        if (cheetah_plan_create(K, R, S, &opts, &plan) != CHEETAH_SUCCESS || !plan) {
+            worker_err.store(14, std::memory_order_release);
+            g_r6_prep_release.store(true, std::memory_order_release);
+            return;
+        }
+        const size_t wsb = cheetah_plan_workspace_bytes(plan, S);
+        void* ws = cheetah_alloc_aligned(wsb);
+        std::vector<void*> par_m(R);
+        for (uint32_t r = 0; r < R; ++r) par_m[r] = par_ref.data() + r * S;
+        if (!ws || cheetah_plan_encode(plan, S, orig_c.data(), par_m.data(), ws, wsb) != CHEETAH_SUCCESS) {
+            cheetah_free_aligned(ws);
+            cheetah_plan_destroy(plan);
+            worker_err.store(15, std::memory_order_release);
+            g_r6_prep_release.store(true, std::memory_order_release);
+            return;
+        }
+        cheetah_free_aligned(ws);
+
+        const size_t oswsb = cheetah_workspace_bytes(K, R, S, nullptr);
+        void* osws = cheetah_alloc_aligned(oswsb);
+        std::vector<void*> os_par_m(R);
+        for (uint32_t r = 0; r < R; ++r) os_par_m[r] = os_par_ref.data() + r * S;
+        if (!osws || cheetah_encode(S, K, R, orig_c.data(), os_par_m.data(), osws, oswsb) != CHEETAH_SUCCESS) {
+            cheetah_free_aligned(osws);
+            cheetah_plan_destroy(plan);
+            worker_err.store(16, std::memory_order_release);
+            g_r6_prep_release.store(true, std::memory_order_release);
+            return;
+        }
+        cheetah_free_aligned(osws);
+
+        shared_wsb.store(wsb, std::memory_order_release);
+        shared_os_wsb.store(oswsb, std::memory_order_release);
+        shared_plan.store(plan, std::memory_order_release);
+        g_r6_prep_release.store(true, std::memory_order_release);
+
+        const auto t1 = std::chrono::steady_clock::now();
+        while (!fork_done.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() - t1 >= std::chrono::seconds(6)) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        cheetah_plan_destroy(plan);
+    });
+
+    const pid_t cpid = ::fork();
+    if (cpid < 0) {
+        g_r6_prep_release.store(true, std::memory_order_release);
+        fork_done.store(true, std::memory_order_release);
+        registrar.join();
+        return 17;
+    }
+    if (cpid == 0) {
+        g_r6_prep_active.store(false, std::memory_order_release);
+        if (worker_err.load(std::memory_order_acquire) != 0) {
+            _exit(20);
+        }
+        CheetahPlan* inherited = shared_plan.load(std::memory_order_acquire);
+        const size_t wsb = shared_wsb.load(std::memory_order_acquire);
+        const size_t oswsb = shared_os_wsb.load(std::memory_order_acquire);
+        if (!inherited || wsb == 0u || oswsb == 0u) {
+            _exit(21);
+        }
+        // On Linux 4.14+, MADV_WIPEONFORK must be active and wiped to 0u if glibc skipped
+        // cheetah_atfork_child() (or already re-armed with epoch >= 2 if callback ran).
+        const auto* wm = cheetah_core::detail::g_wipe_marker.load(std::memory_order_acquire);
+        if (wm != nullptr) {
+            const uint32_t mval = wm->load(std::memory_order_acquire);
+            const uint64_t ep = cheetah_core::current_fork_epoch();
+            if (mval == cheetah_core::detail::kWipeMarkerArmed && ep <= 1ull) {
+                _exit(22);  // Marker neither wiped nor epoch bumped: fork undetected!
+            }
+        }
+        // 1. Encode on inherited 2T plan BEFORE re-arming (must safely fall back to 1T, no hang).
+        void* ws = cheetah_alloc_aligned(wsb);
+        std::vector<uint8_t> cpar(R * S, 0u);
+        std::vector<void*> cpar_m(R);
+        for (uint32_t r = 0; r < R; ++r) cpar_m[r] = cpar.data() + r * S;
+        if (!ws || cheetah_plan_encode(inherited, S, orig_c.data(), cpar_m.data(), ws, wsb) != CHEETAH_SUCCESS) {
+            _exit(23);
+        }
+        if (std::memcmp(cpar.data(), par_ref.data(), R * S) != 0) {
+            _exit(24);
+        }
+        // 2. One-shot encode must replace inherited cache cleanly and re-arm marker / bump epoch.
+        void* osws = cheetah_alloc_aligned(oswsb);
+        std::vector<uint8_t> cospar(R * S, 0u);
+        std::vector<void*> cospar_m(R);
+        for (uint32_t r = 0; r < R; ++r) cospar_m[r] = cospar.data() + r * S;
+        if (!osws || cheetah_encode(S, K, R, orig_c.data(), cospar_m.data(), osws, oswsb) != CHEETAH_SUCCESS) {
+            _exit(25);
+        }
+        if (std::memcmp(cospar.data(), os_par_ref.data(), R * S) != 0) {
+            _exit(26);
+        }
+        if (wm != nullptr) {
+            if (wm->load(std::memory_order_acquire) != cheetah_core::detail::kWipeMarkerArmed ||
+                cheetah_core::current_fork_epoch() < 2ull) {
+                _exit(27);
+            }
+        }
+        // 3. Re-encode on inherited 2T plan AFTER marker re-arm: must STILL detect fork via epoch!
+        std::fill(cpar.begin(), cpar.end(), 0u);
+        if (cheetah_plan_encode(inherited, S, orig_c.data(), cpar_m.data(), ws, wsb) != CHEETAH_SUCCESS ||
+            std::memcmp(cpar.data(), par_ref.data(), R * S) != 0) {
+            _exit(28);
+        }
+        // 4. Create & encode with a fresh plan in the child, then destroy both cleanly.
+        //    (TSan's default die_after_fork=1 aborts thread creation after a multi-threaded fork,
+        //    so use 1T under TSan and 2T under non-TSan GCC/Clang/ASan builds.)
+        CheetahOptions opts = cheetah_options_default();
+#if defined(__SANITIZE_THREAD__)
+        opts.num_threads = 1u;
+#elif defined(__has_feature)
+# if __has_feature(thread_sanitizer)
+        opts.num_threads = 1u;
+# else
+        opts.num_threads = 2u;
+# endif
+#else
+        opts.num_threads = 2u;
+#endif
+        CheetahPlan* fresh = nullptr;
+        if (cheetah_plan_create(K, R, S, &opts, &fresh) != CHEETAH_SUCCESS || !fresh) {
+            _exit(29);
+        }
+        const size_t fwsb = cheetah_plan_workspace_bytes(fresh, S);
+        void* fws = cheetah_alloc_aligned(fwsb);
+        std::fill(cpar.begin(), cpar.end(), 0u);
+        if (!fws || cheetah_plan_encode(fresh, S, orig_c.data(), cpar_m.data(), fws, fwsb) != CHEETAH_SUCCESS ||
+            std::memcmp(cpar.data(), par_ref.data(), R * S) != 0) {
+            _exit(30);
+        }
+        cheetah_free_aligned(fws);
+        cheetah_plan_destroy(fresh);
+        cheetah_free_aligned(osws);
+        cheetah_free_aligned(ws);
+        cheetah_plan_destroy(inherited);
+        _exit(0);
+    }
+
+    g_r6_prep_active.store(false, std::memory_order_release);
+    const auto wd0 = std::chrono::steady_clock::now();
+    int wst = 0;
+    pid_t got = 0;
+    while ((got = ::waitpid(cpid, &wst, WNOHANG)) == 0) {
+        if (std::chrono::steady_clock::now() - wd0 >= std::chrono::seconds(5)) {
+            (void)::kill(cpid, SIGKILL);
+            (void)::waitpid(cpid, &wst, 0);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    fork_done.store(true, std::memory_order_release);
+    registrar.join();
+    if (worker_err.load(std::memory_order_acquire) != 0) {
+        return worker_err.load(std::memory_order_acquire);
+    }
+    if (got != cpid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        return 31;
+    }
+    return 0;
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(__linux__)
+    if (argc >= 2 && std::strcmp(argv[1], "--ch-r6-p1-01-child") == 0) {
+        return run_ch_r6_p1_01_overlapping_fork_child();
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     if (cheetah_init() != CHEETAH_SUCCESS) {
         std::fprintf(stderr, "FAIL: cheetah_init() failed\n");
         return 1;
