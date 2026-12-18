@@ -681,14 +681,6 @@ if(CHEETAH_ARCH_X86_64)
         )
         if(NOT MSVC)
             list(APPEND CHEETAH_AVX2_ONLY_FLAGS -fno-exceptions)
-            check_cxx_compiler_flag("-falign-functions=64" _cheetah_has_align_fn64)
-            if(_cheetah_has_align_fn64)
-                list(APPEND CHEETAH_AVX2_ONLY_FLAGS -falign-functions=64)
-            endif()
-            check_cxx_compiler_flag("-falign-loops=64" _cheetah_has_align_loop64)
-            if(_cheetah_has_align_loop64)
-                list(APPEND CHEETAH_AVX2_ONLY_FLAGS -falign-loops=64)
-            endif()
         endif()
         set_source_files_properties(${CHEETAH_AVX2_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_AVX2_ONLY_FLAGS}"
@@ -727,6 +719,17 @@ if(CHEETAH_ARCH_X86_64)
         set_source_files_properties(${CHEETAH_SSSE3_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_SSSE3_ONLY_FLAGS}"
         )
+        # Keep x86-64 SIMD leaf kernel entry points 64-byte aligned so unrelated
+        # baseline TU edits cannot shift hot kernels across 64B cache/uOp-cache lines.
+        # Deliberately omit -falign-loops=64 (which pads tight inner LUT loops).
+        if(NOT MSVC)
+            check_cxx_compiler_flag("-falign-functions=64" _cheetah_has_align_fn64)
+            if(_cheetah_has_align_fn64)
+                set_property(SOURCE ${CHEETAH_SIMD_LEAF_SOURCES}
+                    APPEND PROPERTY COMPILE_OPTIONS -falign-functions=64
+                )
+            endif()
+        endif()
     endif()
 endif()
 

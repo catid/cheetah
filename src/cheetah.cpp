@@ -1289,9 +1289,11 @@ CheetahResult get_or_create_oneshot_plan(uint32_t K,
     if (!ensure_fork_tracking_registered()) {
         return build_uncached();
     }
+#if !defined(_WIN32)
     const std::atomic<uint32_t>* wipe_marker =
         cheetah_core::detail::g_wipe_marker.load(std::memory_order_acquire);
     const bool use_wipe_fastpath = (wipe_marker != nullptr);
+#endif
 
     auto cache_owned_here = [&](const OneShotPlanCache* c,
                                 uint64_t& cur_epoch,
