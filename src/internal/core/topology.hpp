@@ -127,8 +127,13 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free,
               "MADV_WIPEONFORK marker requires lock-free 32-bit atomics");
 extern constinit std::atomic<uint64_t> g_fork_epoch;
 extern constinit std::atomic<uint64_t> g_atfork_state;
+extern constinit std::atomic<uint64_t> g_fork_epoch_pid;
 extern constinit std::atomic<std::atomic<uint32_t>*> g_wipe_marker;
 bool rearm_wipe_marker(std::atomic<uint32_t>* marker, uint64_t wait_limit_ms = 50u) noexcept;
+bool sync_fork_epoch_for_pid(std::atomic<uint64_t>& epoch_pid_state,
+                             std::atomic<uint64_t>& fork_epoch,
+                             uint32_t cur_pid,
+                             uint64_t wait_limit_ms = 50u) noexcept;
 bool ensure_fork_tracking_registered_slow() noexcept;
 #if defined(__linux__)
 using AffinityQueryFn = int (*)(size_t set_sz, cpu_set_t* set, void* user) noexcept;
@@ -167,8 +172,12 @@ inline bool ensure_fork_tracking_registered() noexcept {
     if (detail::g_atfork_state.load(std::memory_order_acquire) == detail::kAtforkRegistered) {
         const std::atomic<uint32_t>* marker =
             detail::g_wipe_marker.load(std::memory_order_acquire);
-        if (marker == nullptr ||
-            marker->load(std::memory_order_acquire) == detail::kWipeMarkerArmed) {
+        if (marker != nullptr) {
+            if (marker->load(std::memory_order_acquire) == detail::kWipeMarkerArmed) {
+                return true;
+            }
+        } else if (detail::g_fork_epoch_pid.load(std::memory_order_acquire) ==
+                   (static_cast<uint64_t>(current_process_id()) << 1u)) {
             return true;
         }
     }

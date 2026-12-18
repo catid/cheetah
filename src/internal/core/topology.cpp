@@ -550,9 +550,13 @@ inline uint64_t waiter_spin_window_ns() noexcept {
 
 #if !defined(_WIN32)
 void cheetah_atfork_child() noexcept {
-    // 100% lock-free, async-signal-safe, and idempotent (CH-P1-01/02, CH-R6-P1-01):
-    // When Linux MADV_WIPEONFORK is active, transition 0u -> 2u -> epoch++ -> 1u (release)
-    // so happens-before matches rearm_wipe_marker() identically; otherwise bump epoch directly.
+    // 100% lock-free, async-signal-safe, and idempotent (CH-P1-01/02, CH-R6-P1-01, CH-R7-P1-01):
+    // ONLY the first claimant in this child advances g_fork_epoch:
+    //  - With Linux MADV_WIPEONFORK: ONLY the successful 0u -> 2u CAS advances g_fork_epoch
+    //    (if an earlier-registered child atfork callback already rearmed marker to 1u, do NOT
+    //    double-bump or invalidate live child-owned pools!).
+    //  - Without MADV_WIPEONFORK (PID fallback): sync_fork_epoch_for_pid() advances g_fork_epoch
+    //    at most once per child PID via 2-phase (pid << 1) | 1 -> epoch++ -> (pid << 1).
     if (std::atomic<uint32_t>* marker = detail::g_wipe_marker.load(std::memory_order_acquire)) {
         uint32_t expected = detail::kWipeMarkerWiped;
         if (marker->compare_exchange_strong(expected, detail::kWipeMarkerRearming,
@@ -560,11 +564,10 @@ void cheetah_atfork_child() noexcept {
                                             std::memory_order_acquire)) {
             detail::g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
             marker->store(detail::kWipeMarkerArmed, std::memory_order_release);
-        } else {
-            detail::g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
         }
     } else {
-        detail::g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
+        (void)detail::sync_fork_epoch_for_pid(
+            detail::g_fork_epoch_pid, detail::g_fork_epoch, current_process_id(), 50u);
     }
     detail::g_atfork_state.store(detail::kAtforkRegistered, std::memory_order_release);
 }
@@ -585,7 +588,56 @@ namespace detail {
 // Constant-initialized .data/.bss fork-epoch, atfork registry & MADV_WIPEONFORK marker (ZERO .init_array, ZERO locks).
 constinit std::atomic<uint64_t> g_fork_epoch{1ull};
 constinit std::atomic<uint64_t> g_atfork_state{0ull};
+constinit std::atomic<uint64_t> g_fork_epoch_pid{0ull};
 constinit std::atomic<std::atomic<uint32_t>*> g_wipe_marker{nullptr};
+
+bool sync_fork_epoch_for_pid(std::atomic<uint64_t>& epoch_pid_state,
+                             std::atomic<uint64_t>& fork_epoch,
+                             uint32_t cur_pid,
+                             uint64_t wait_limit_ms) noexcept {
+    if (cur_pid == 0u) {
+        return false;
+    }
+    const uint64_t target_done = static_cast<uint64_t>(cur_pid) << 1u;
+    const uint64_t target_busy = target_done | 1ull;
+    uint64_t cur = epoch_pid_state.load(std::memory_order_acquire);
+    if (cur == target_done) {
+        return true;
+    }
+    bool wait_started = false;
+    std::chrono::steady_clock::time_point wait_start{};
+    uint32_t wait_iters = 0u;
+    const auto wait_limit = std::chrono::milliseconds(wait_limit_ms);
+    while (cur != target_done) {
+        if (cur != target_busy) {
+            if (epoch_pid_state.compare_exchange_strong(cur, target_busy,
+                                                        std::memory_order_acq_rel,
+                                                        std::memory_order_acquire)) {
+                if (cur != 0ull) {
+                    fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
+                }
+                epoch_pid_state.store(target_done, std::memory_order_release);
+                return true;
+            }
+            continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!wait_started) {
+            wait_start = now;
+            wait_started = true;
+        } else if (now - wait_start >= wait_limit) {
+            return false;
+        }
+        if (wait_iters < 64u) {
+            ++wait_iters;
+            cpu_relax();
+        } else {
+            std::this_thread::yield();
+        }
+        cur = epoch_pid_state.load(std::memory_order_acquire);
+    }
+    return true;
+}
 
 bool rearm_wipe_marker(std::atomic<uint32_t>* marker, uint64_t wait_limit_ms) noexcept {
     if (!marker) {
@@ -694,8 +746,10 @@ bool ensure_fork_tracking_registered_slow() noexcept {
     return true;
 #else
     if (g_atfork_state.load(std::memory_order_acquire) == kAtforkRegistered) {
-        std::atomic<uint32_t>* marker = g_wipe_marker.load(std::memory_order_acquire);
-        return rearm_wipe_marker(marker, 50u);
+        if (std::atomic<uint32_t>* marker = g_wipe_marker.load(std::memory_order_acquire)) {
+            return rearm_wipe_marker(marker, 50u);
+        }
+        return sync_fork_epoch_for_pid(g_fork_epoch_pid, g_fork_epoch, current_process_id(), 50u);
     }
     auto register_posix = [](void*) noexcept -> int {
 #if defined(__linux__) && defined(MADV_WIPEONFORK)
@@ -729,8 +783,10 @@ bool ensure_fork_tracking_registered_slow() noexcept {
             register_posix, nullptr, 50u)) {
         return false;
     }
-    std::atomic<uint32_t>* marker = g_wipe_marker.load(std::memory_order_acquire);
-    return rearm_wipe_marker(marker, 50u);
+    if (std::atomic<uint32_t>* marker = g_wipe_marker.load(std::memory_order_acquire)) {
+        return rearm_wipe_marker(marker, 50u);
+    }
+    return sync_fork_epoch_for_pid(g_fork_epoch_pid, g_fork_epoch, current_process_id(), 50u);
 #endif
 }
 

@@ -4932,7 +4932,70 @@ void test_v111_hardening_regressions() {
             CHECK(got == spid);
             CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
         }
+
+        // 6. CH-R7-P1-01: Bounded virgin-process regression test for an earlier-registered
+        //    application child atfork callback creating a live 2T plan BEFORE cheetah_atfork_child()
+        //    runs (verifies zero double-bump, continued child ownership, and clean worker join).
+        {
+            const pid_t spid = ::fork();
+            CHECK(spid >= 0);
+            if (spid == 0) {
+                char exe[] = "/proc/self/exe";
+                char flag[] = "--ch-r7-p1-01-child";
+                char* argv_child[] = {exe, flag, nullptr};
+                ::execv("/proc/self/exe", argv_child);
+                _exit(127);
+            }
+            const auto wd0 = std::chrono::steady_clock::now();
+            int wst = 0;
+            pid_t got = 0;
+            while ((got = ::waitpid(spid, &wst, WNOHANG)) == 0) {
+                if (std::chrono::steady_clock::now() - wd0 >= std::chrono::seconds(10)) {
+                    (void)::kill(spid, SIGKILL);
+                    (void)::waitpid(spid, &wst, 0);
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(got == spid);
+            CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+        }
 #endif
+
+        // 7. CH-R7-P1-01 (PID-fallback idempotency): sync_fork_epoch_for_pid() advances epoch
+        //    at most once per child PID, handles concurrent busy wait, and times out cleanly.
+        {
+            std::atomic<uint64_t> pid_st{0ull};
+            std::atomic<uint64_t> ep{1ull};
+            // Initial parent PID 100: transitions 0 -> (100<<1), epoch stays 1.
+            CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(pid_st, ep, 100u, 20u));
+            CHECK(pid_st.load(std::memory_order_acquire) == (uint64_t{100u} << 1u));
+            CHECK(ep.load(std::memory_order_acquire) == 1ull);
+            // Earlier child callback in PID 200: bumps epoch once (1 -> 2).
+            CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(pid_st, ep, 200u, 20u));
+            CHECK(pid_st.load(std::memory_order_acquire) == (uint64_t{200u} << 1u));
+            CHECK(ep.load(std::memory_order_acquire) == 2ull);
+            // Late cheetah_atfork_child() in PID 200: idempotent NO-OP (epoch stays 2!).
+            CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(pid_st, ep, 200u, 20u));
+            CHECK(ep.load(std::memory_order_acquire) == 2ull);
+            // Concurrent sibling waiting on busy state ((300<<1)|1) -> observes completion & epoch.
+            pid_st.store((uint64_t{300u} << 1u) | 1ull, std::memory_order_release);
+            std::thread finisher([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                ep.fetch_add(1ull, std::memory_order_seq_cst);
+                pid_st.store(uint64_t{300u} << 1u, std::memory_order_release);
+            });
+            CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(pid_st, ep, 300u, 500u));
+            finisher.join();
+            CHECK(ep.load(std::memory_order_acquire) == 3ull);
+            // Stuck busy state times out cleanly within bounded deadline.
+            pid_st.store((uint64_t{400u} << 1u) | 1ull, std::memory_order_release);
+            const auto pt0 = std::chrono::steady_clock::now();
+            CHECK(!cheetah_core::detail::sync_fork_epoch_for_pid(pid_st, ep, 400u, 20u));
+            const auto pms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - pt0).count();
+            CHECK(pms >= 15 && pms < 2000);
+        }
     }
 }
 
@@ -4963,7 +5026,7 @@ int run_ch_r6_p1_01_overlapping_fork_child() {
 
     constexpr uint32_t K = 16u;
     constexpr uint32_t R = 4u;
-    constexpr size_t S = 4096u;
+    constexpr size_t S = 65536u;
     std::vector<uint8_t> orig_slab(K * S);
     for (size_t i = 0; i < orig_slab.size(); ++i) {
         orig_slab[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
@@ -5002,6 +5065,13 @@ int run_ch_r6_p1_01_overlapping_fork_child() {
         CheetahPlan* plan = nullptr;
         if (cheetah_plan_create(K, R, S, &opts, &plan) != CHEETAH_SUCCESS || !plan) {
             worker_err.store(14, std::memory_order_release);
+            g_r6_prep_release.store(true, std::memory_order_release);
+            return;
+        }
+        if (cheetah_core::discover_topology().num_logical_cpus >= 2 &&
+            cheetah_plan_num_threads(plan) != 2u) {
+            cheetah_plan_destroy(plan);
+            worker_err.store(32, std::memory_order_release);
             g_r6_prep_release.store(true, std::memory_order_release);
             return;
         }
@@ -5164,6 +5234,129 @@ int run_ch_r6_p1_01_overlapping_fork_child() {
     }
     return 0;
 }
+
+std::atomic<bool> g_r7_child_cb_active{false};
+std::atomic<CheetahPlan*> g_r7_child_plan{nullptr};
+std::atomic<uint64_t> g_r7_child_epoch_in_cb{0ull};
+std::atomic<int> g_r7_child_cb_err{0};
+
+void r7_earlier_app_child_cb() {
+    if (!g_r7_child_cb_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Single-threaded parent forked: runs BEFORE cheetah_atfork_child() (POSIX FIFO child order).
+    // Create a live 2T Cheetah plan right inside this earlier child callback!
+    constexpr uint32_t K = 16u;
+    constexpr uint32_t R = 4u;
+    constexpr size_t S = 65536u;
+    CheetahOptions opts = cheetah_options_default();
+    opts.num_threads = 2u;
+    CheetahPlan* plan = nullptr;
+    if (cheetah_plan_create(K, R, S, &opts, &plan) != CHEETAH_SUCCESS || !plan) {
+        g_r7_child_cb_err.store(41, std::memory_order_release);
+        return;
+    }
+    if (cheetah_core::discover_topology().num_logical_cpus >= 2 &&
+        cheetah_plan_num_threads(plan) != 2u) {
+        cheetah_plan_destroy(plan);
+        g_r7_child_cb_err.store(42, std::memory_order_release);
+        return;
+    }
+    g_r7_child_epoch_in_cb.store(cheetah_core::current_fork_epoch(), std::memory_order_release);
+    g_r7_child_plan.store(plan, std::memory_order_release);
+}
+
+int run_ch_r7_p1_01_earlier_child_handler_test() {
+    // Virgin process BEFORE cheetah_init(): register application child callback BEFORE Cheetah!
+    if (::pthread_atfork(nullptr, nullptr, &r7_earlier_app_child_cb) != 0) {
+        return 40;
+    }
+    if (cheetah_init() != CHEETAH_SUCCESS) {
+        return 43;
+    }
+    constexpr uint32_t K = 16u;
+    constexpr uint32_t R = 4u;
+    constexpr size_t S = 65536u;
+    // Register Cheetah's atfork handler via default 1T workspace query (parent stays single-threaded!).
+    if (cheetah_workspace_bytes(K, R, S, nullptr) == 0u) {
+        return 44;
+    }
+    std::vector<uint8_t> orig_slab(K * S);
+    for (size_t i = 0; i < orig_slab.size(); ++i) {
+        orig_slab[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xFFu);
+    }
+    std::vector<const void*> orig_c(K);
+    for (uint32_t i = 0; i < K; ++i) orig_c[i] = orig_slab.data() + i * S;
+    std::vector<uint8_t> ref_par(R * S, 0u);
+    std::vector<void*> ref_par_m(R);
+    for (uint32_t r = 0; r < R; ++r) ref_par_m[r] = ref_par.data() + r * S;
+    const size_t oswsb = cheetah_workspace_bytes(K, R, S, nullptr);
+    void* osws = cheetah_alloc_aligned(oswsb);
+    if (!osws || cheetah_encode(S, K, R, orig_c.data(), ref_par_m.data(), osws, oswsb) != CHEETAH_SUCCESS) {
+        cheetah_free_aligned(osws);
+        return 45;
+    }
+    cheetah_free_aligned(osws);
+
+    g_r7_child_cb_active.store(true, std::memory_order_release);
+    const pid_t cpid = ::fork();
+    if (cpid < 0) {
+        return 46;
+    }
+    if (cpid == 0) {
+        g_r7_child_cb_active.store(false, std::memory_order_release);
+        if (g_r7_child_cb_err.load(std::memory_order_acquire) != 0) {
+            _exit(g_r7_child_cb_err.load(std::memory_order_acquire));
+        }
+        CheetahPlan* plan = g_r7_child_plan.load(std::memory_order_acquire);
+        const uint64_t ep_cb = g_r7_child_epoch_in_cb.load(std::memory_order_acquire);
+        if (!plan || ep_cb < 2ull) {
+            _exit(47);
+        }
+        // CRITICAL (CH-R7-P1-01): cheetah_atfork_child() ran AFTER r7_earlier_app_child_cb().
+        // g_fork_epoch MUST NOT have been double-bumped past ep_cb!
+        const uint64_t ep_after = cheetah_core::current_fork_epoch();
+        if (ep_after != ep_cb) {
+            _exit(48);
+        }
+        const auto* wm = cheetah_core::detail::g_wipe_marker.load(std::memory_order_acquire);
+        if (wm != nullptr && wm->load(std::memory_order_acquire) != cheetah_core::detail::kWipeMarkerArmed) {
+            _exit(49);
+        }
+        // Encode using the live 2T child-owned plan created inside the earlier callback.
+        const size_t wsb = cheetah_plan_workspace_bytes(plan, S);
+        void* ws = cheetah_alloc_aligned(wsb);
+        std::vector<uint8_t> cpar(R * S, 0u);
+        std::vector<void*> cpar_m(R);
+        for (uint32_t r = 0; r < R; ++r) cpar_m[r] = cpar.data() + r * S;
+        if (!ws || cheetah_plan_encode(plan, S, orig_c.data(), cpar_m.data(), ws, wsb) != CHEETAH_SUCCESS ||
+            std::memcmp(cpar.data(), ref_par.data(), R * S) != 0) {
+            _exit(50);
+        }
+        cheetah_free_aligned(ws);
+        // Destroying plan MUST cleanly shut down & join its live worker thread (0 UAF under ASan/TSan).
+        cheetah_plan_destroy(plan);
+        // Full exit (not _exit) would run atexit; _exit(0) after clean destroy matches fork child hygiene.
+        _exit(0);
+    }
+
+    g_r7_child_cb_active.store(false, std::memory_order_release);
+    const auto wd0 = std::chrono::steady_clock::now();
+    int wst = 0;
+    pid_t got = 0;
+    while ((got = ::waitpid(cpid, &wst, WNOHANG)) == 0) {
+        if (std::chrono::steady_clock::now() - wd0 >= std::chrono::seconds(5)) {
+            (void)::kill(cpid, SIGKILL);
+            (void)::waitpid(cpid, &wst, 0);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (got != cpid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        return 51;
+    }
+    return 0;
+}
 #endif
 
 }  // namespace
@@ -5172,6 +5365,9 @@ int main(int argc, char** argv) {
 #if defined(__linux__)
     if (argc >= 2 && std::strcmp(argv[1], "--ch-r6-p1-01-child") == 0) {
         return run_ch_r6_p1_01_overlapping_fork_child();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--ch-r7-p1-01-child") == 0) {
+        return run_ch_r7_p1_01_earlier_child_handler_test();
     }
 #else
     (void)argc;
