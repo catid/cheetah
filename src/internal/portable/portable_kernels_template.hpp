@@ -3238,7 +3238,7 @@ struct PortableKernelImpl {
                                                   const uint8_t* row_major_mat,
                                                   bool row0_is_ones,
                                                   size_t len) noexcept {
-        if (num_dst == 0u || num_src == 0u || len == 0u) return;
+        if (num_dst == 0u || num_dst > 4u || num_src == 0u || len == 0u) return;
         if constexpr (requires {
                           Ops::gf8_mac_rmw_4out(dsts, num_dst, srcs, num_src, row_major_mat,
                                                 row0_is_ones, len);

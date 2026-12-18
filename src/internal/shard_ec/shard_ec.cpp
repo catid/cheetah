@@ -15823,7 +15823,7 @@ CHEETAH_NOINLINE void pu_kt_mac_rmw_4out_wide(const ShardECWireDescriptor& desc,
                                               uint32_t num_src,
                                               const uint32_t* row_major_mat,
                                               size_t len) noexcept {
-    if (num_dst == 0u || num_src == 0u || len == 0u) return;
+    if (num_dst == 0u || num_dst > 4u || num_src == 0u || len == 0u) return;
     // Execute directly across the caller's 4 KiB L1D tile (4 * 4 KiB = 16 KiB <= 48 KiB L1D),
     // fusing 1..4 parity rows (including 1..3 tail rows!) in a single scale4_gf16 / scale4_gf32 pass.
     for (uint32_t u = 0u; u < num_src; ++u) {

@@ -93,7 +93,7 @@ CHEETAH_NOINLINE_NOVEC void raid5_xor_stripe_tail(uint8_t* __restrict dst,
         return;
     }
     alignas(64) uint8_t dst_pkt[64]{};
-    alignas(64) uint8_t src_pkts[8][64];
+    alignas(64) uint8_t src_pkts[8][64]{};
     const uint8_t* sp[8];
     for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
     if (!first_batch) {
@@ -141,7 +141,7 @@ CHEETAH_NOINLINE_NOVEC void raid6_pq_stripe_tail(uint8_t* __restrict dst_p,
     }
     alignas(64) uint8_t p_pkt[64]{};
     alignas(64) uint8_t q_pkt[64]{};
-    alignas(64) uint8_t src_pkts[8][64];
+    alignas(64) uint8_t src_pkts[8][64]{};
     const uint8_t* sp[8];
     for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
     if (!first_batch) {
@@ -264,7 +264,7 @@ CHEETAH_NOINLINE_NOVEC void gf256_matmul_dispatch_range_tail(uint8_t* const* dst
         }
         return;
     }
-    alignas(64) uint8_t src_pkts[16][64];
+    alignas(64) uint8_t src_pkts[16][64]{};
     alignas(64) uint8_t dst_pkts[8][64];
     alignas(64) uint8_t tmp_pkts[8][64];
     uint8_t sub_mat[8 * 16];
@@ -346,7 +346,7 @@ CHEETAH_NOINLINE_NOVEC void gf256_encode_1pass_pretransposed_tail(
         }
         return;
     }
-    alignas(64) uint8_t src_pkts[8][64];
+    alignas(64) uint8_t src_pkts[8][64]{};
     alignas(64) uint8_t dst_pkts[16][64];
     alignas(64) uint8_t tmp_pkts[16][64];
     const uint8_t* sp[8];
