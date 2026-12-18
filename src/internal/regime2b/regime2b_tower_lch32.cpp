@@ -121,28 +121,30 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
         return OnlineHwInfoR2b32{s_cached_ccds, s_cached_l3};
     }
 
-    (void)ensure_fork_tracking_registered();
-    const uint32_t cur_pid = current_process_id();
-    const uint64_t cur_epoch = current_fork_epoch();
-    const uint64_t my_claim =
-        (static_cast<uint64_t>(cur_pid) << 32u) | ((cur_epoch & 0x3FFFFFFFull) << 2u) | 1ull;
-    uint64_t expected = 0ull;
-    while (!s_state.compare_exchange_strong(expected, my_claim,
-                                            std::memory_order_acq_rel,
-                                            std::memory_order_acquire)) {
-        if (expected == kPublished) {
-            return OnlineHwInfoR2b32{s_cached_ccds, s_cached_l3};
+    const bool can_cache = ensure_fork_tracking_registered();
+    if (can_cache) {
+        const uint32_t cur_pid = current_process_id();
+        const uint64_t cur_epoch = current_fork_epoch();
+        const uint64_t my_claim =
+            (static_cast<uint64_t>(cur_pid) << 32u) | ((cur_epoch & 0x3FFFFFFFull) << 2u) | 1ull;
+        uint64_t expected = 0ull;
+        while (!s_state.compare_exchange_strong(expected, my_claim,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+            if (expected == kPublished) {
+                return OnlineHwInfoR2b32{s_cached_ccds, s_cached_l3};
+            }
+            if (expected == 0ull) {
+                continue;
+            }
+            if ((expected & 3ull) == 1ull && expected != my_claim) {
+                // Inherited in-progress state from vanished parent/ancestor across fork(): take over.
+                continue;
+            }
+            // Same-(PID, fork_epoch) sibling thread is actively probing: sleep until s_state changes.
+            s_state.wait(expected, std::memory_order_acquire);
+            expected = 0ull;
         }
-        if (expected == 0ull) {
-            continue;
-        }
-        if ((expected & 3ull) == 1ull && expected != my_claim) {
-            // Inherited in-progress state from vanished parent/ancestor across fork(): take over.
-            continue;
-        }
-        // Same-(PID, fork_epoch) sibling thread is actively probing: sleep until s_state changes.
-        s_state.wait(expected, std::memory_order_acquire);
-        expected = 0ull;
     }
 
     OnlineHwInfoR2b32 out{1u, kDefL3};
@@ -270,6 +272,9 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
         probed_ok = false;
     }
 
+    if (!can_cache) {
+        return out;
+    }
     if (probed_ok) {
         s_cached_ccds = out.num_ccds;
         s_cached_l3 = out.l3_bytes_per_ccd;

@@ -203,7 +203,7 @@ ARM64_SVE_REG_RE = re.compile(
 )
 ARM64_SVE_MNEM_RE = re.compile(
     r"^(?:cnt[bhwdp]|inc[bhwdp]|dec[bhwdp]|[su]q(?:inc|dec)[bhwdp]|"
-    r"rdvl|addvl|addpl|rdsvl|addsvl|setffr|wrffr|rdffr|ctermeq|ctermne|"
+    r"rdvl|addvl|addpl|rdsvl|addsvl|addspl|setffr|wrffr|rdffr|ctermeq|ctermne|"
     r"ptrue|ptrues|pfalse|pfirst|pnext|ptest|"
     r"while(?:lt|le|lo|ls|gt|ge|hi|hs)|smstart|smstop|ld[1-4][bhwd]|st[1-4][bhwd]|ldff1[bhwd]|ldnf1[bhwd])$"
 )
@@ -1150,6 +1150,7 @@ def run_self_test() -> int:
         ("baseline", "  a0: 25208000 	cntp	x0, p0, p1.b"),
         ("baseline", "  a4: 04bf5820 	rdsvl	x0, #1"),
         ("baseline", "  a8: 04215820 	addsvl	x0, x1, #1"),
+        ("baseline", "  ac: 04615820 	addspl	x0, x1, #1"),
         ("neon",     "   0: 0ee2e020"),
         ("baseline", "   4: 20 e0 e2 0e"),
     ]

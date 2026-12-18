@@ -1236,7 +1236,7 @@ public:
         return CHEETAH_SUCCESS;
     }
 
-    OneShotPlanCache(uint32_t owner_pid, uint64_t owner_fork_epoch) noexcept
+    OneShotPlanCache(uint32_t owner_pid, uint64_t owner_fork_epoch)
         : owner_pid_(owner_pid), owner_fork_epoch_(owner_fork_epoch) {}
 
     bool is_owned_by(uint32_t pid, uint64_t fork_epoch) const noexcept {

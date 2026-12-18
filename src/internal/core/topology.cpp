@@ -588,6 +588,10 @@ bool ensure_fork_tracking_registered() noexcept {
     const uint64_t my_claim =
         (static_cast<uint64_t>(cur_pid) << 32u) | ((cur_epoch & 0x3FFFFFFFull) << 2u) | 1ull;
     uint64_t expected = 0ull;
+    bool wait_started = false;
+    std::chrono::steady_clock::time_point wait_start{};
+    uint32_t wait_iters = 0u;
+    constexpr auto kClaimWaitLimit = std::chrono::milliseconds(50);
     while (!g_atfork_state.compare_exchange_strong(expected, my_claim,
                                                    std::memory_order_acq_rel,
                                                    std::memory_order_acquire)) {
@@ -602,7 +606,21 @@ bool ensure_fork_tracking_registered() noexcept {
         if ((expected & 3ull) == 1ull && expected != my_claim) {
             continue;
         }
-        cpu_relax();
+        // Bounded contention wait on same-(PID, fork_epoch) claim (or unexpected state) so an
+        // abandoned claim across PID reuse cannot spin forever (CH-P1-02).
+        const auto now = std::chrono::steady_clock::now();
+        if (!wait_started) {
+            wait_start = now;
+            wait_started = true;
+        } else if (now - wait_start >= kClaimWaitLimit) {
+            return false;
+        }
+        if (wait_iters < 64u) {
+            ++wait_iters;
+            cpu_relax();
+        } else {
+            std::this_thread::yield();
+        }
         expected = 0ull;
     }
     if (::pthread_atfork(nullptr, nullptr, &cheetah_atfork_child) == 0) {
