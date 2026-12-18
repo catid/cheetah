@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -4772,6 +4773,104 @@ void test_v111_hardening_regressions() {
         }
     }
 #endif
+
+    // CH-P1-02 / CH-R4-P1-01: Bounded regression test for fork-tracking registration timeout
+    // (abandoned same-(PID, epoch) claim across PID reuse) and PinnedThreadPool 1T fallback.
+    {
+        const uint32_t pid = cheetah_core::current_process_id();
+        const uint64_t epoch = cheetah_core::current_fork_epoch();
+        const uint64_t my_claim =
+            (static_cast<uint64_t>(pid) << 32u) | ((epoch & 0x3FFFFFFFull) << 2u) | 1ull;
+
+        // 1. Abandoned same-(pid, epoch) claim must time out within bounded deadline without mutating state.
+        std::atomic<uint64_t> stuck_state{my_claim};
+        int reg_calls = 0;
+        auto dummy_reg = [](void* u) noexcept -> int {
+            ++(*static_cast<int*>(u));
+            return 0;
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok_stuck = cheetah_core::detail::ensure_fork_tracking_registered_with_state(
+            stuck_state, pid, epoch, dummy_reg, &reg_calls, /*wait_limit_ms=*/20u);
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+        CHECK(!ok_stuck);
+        CHECK(reg_calls == 0);
+        CHECK(stuck_state.load(std::memory_order_acquire) == my_claim);
+        CHECK(elapsed_ms >= 15 && elapsed_ms < 2000);
+
+        // 2. Foreign-PID claim must be taken over immediately and transition to registered (2).
+        const uint64_t foreign_claim =
+            (static_cast<uint64_t>(pid ^ 1u) << 32u) | ((epoch & 0x3FFFFFFFull) << 2u) | 1ull;
+        std::atomic<uint64_t> foreign_state{foreign_claim};
+        int foreign_calls = 0;
+        CHECK(cheetah_core::detail::ensure_fork_tracking_registered_with_state(
+            foreign_state, pid, epoch, dummy_reg, &foreign_calls, /*wait_limit_ms=*/20u));
+        CHECK(foreign_calls == 1);
+        CHECK(foreign_state.load(std::memory_order_acquire) == 2ull);
+
+        // 3. PinnedThreadPool creation under registration timeout must degrade cleanly to 1T (0 workers).
+        struct TimeoutTrackerCtx {
+            std::atomic<uint64_t>* state;
+            uint32_t pid;
+            uint64_t epoch;
+            int calls = 0;
+        };
+        TimeoutTrackerCtx tctx{&stuck_state, pid, epoch, 0};
+        auto timeout_tracker = [](void* raw) noexcept -> bool {
+            auto* c = static_cast<TimeoutTrackerCtx*>(raw);
+            ++c->calls;
+            auto noop_reg = [](void*) noexcept -> int { return 0; };
+            return cheetah_core::detail::ensure_fork_tracking_registered_with_state(
+                *c->state, c->pid, c->epoch, noop_reg, nullptr, /*wait_limit_ms=*/20u);
+        };
+        cheetah_core::HardwareTopology fake_topo;
+        fake_topo.num_logical_cpus = 2;
+        fake_topo.num_physical_cores = 2;
+        fake_topo.num_ccds = 1;
+        cheetah_core::PhysicalCoreInfo c0;
+        c0.physical_core_id = 0; c0.ccd_id = 0; c0.primary_cpu = 0;
+        cheetah_core::PhysicalCoreInfo c1;
+        c1.physical_core_id = 1; c1.ccd_id = 0; c1.primary_cpu = 1;
+        fake_topo.cores = {c0, c1};
+        cheetah_core::CcdDomain dom;
+        dom.ccd_id = 0; dom.primary_cpus = {0, 1}; dom.all_cpus = {0, 1};
+        fake_topo.ccds = {dom};
+
+        for (bool pin_caller : {false, true}) {
+            const auto pt0 = std::chrono::steady_clock::now();
+            auto degraded = cheetah_core::detail::make_pinned_thread_pool_with_fork_tracker(
+                {0, 1}, fake_topo, pin_caller, timeout_tracker, &tctx);
+            const auto pelapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - pt0).count();
+            CHECK(degraded != nullptr);
+            CHECK(pelapsed_ms < 2000);
+            CHECK(degraded->num_threads() == 1u);
+            CHECK(degraded->assigned_cpus().size() == 1u);
+            if (pin_caller) {
+                CHECK(!degraded->pinning_ok());
+            }
+            uint32_t ran = 0u;
+            degraded->dispatch_all([&](const cheetah_core::ThreadContext& ctx) {
+                CHECK(ctx.global_tid == 0u);
+                CHECK(ctx.num_threads == 1u);
+                ++ran;
+            });
+            CHECK(ran == 1u);
+            uint32_t ran_sub = 0u;
+            degraded->dispatch_subset(2u, [&](uint32_t rank, uint32_t count, const cheetah_core::ThreadContext& ctx) {
+                CHECK(rank == 0u);
+                CHECK(count == 1u);
+                CHECK(ctx.global_tid == 0u);
+                CHECK(ctx.num_threads == 1u);
+                ++ran_sub;
+            });
+            CHECK(ran_sub == 1u);
+        }
+        CHECK(tctx.calls == 2);
+    }
 }
 
 }  // namespace

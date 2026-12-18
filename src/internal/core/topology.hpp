@@ -118,12 +118,29 @@ uint32_t current_process_id() noexcept;
 uint64_t current_fork_epoch() noexcept;
 bool ensure_fork_tracking_registered() noexcept;
 
+class PinnedThreadPool;
+
 namespace detail {
 #if defined(__linux__)
 using AffinityQueryFn = int (*)(size_t set_sz, cpu_set_t* set, void* user) noexcept;
 std::optional<std::vector<int>> query_allowed_cpus_with_fn(
     int max_cpu_hint, AffinityQueryFn fn, void* user);
 #endif
+using ForkAtforkRegisterFn = int (*)(void* user) noexcept;
+using ForkTrackingCheckFn = bool (*)(void* user) noexcept;
+bool ensure_fork_tracking_registered_with_state(
+    std::atomic<uint64_t>& state,
+    uint32_t cur_pid,
+    uint64_t cur_epoch,
+    ForkAtforkRegisterFn register_fn,
+    void* user,
+    uint64_t wait_limit_ms = 50u) noexcept;
+std::unique_ptr<PinnedThreadPool> make_pinned_thread_pool_with_fork_tracker(
+    const std::vector<int>& explicit_cpus,
+    const HardwareTopology& topo,
+    bool pin_caller_thread,
+    ForkTrackingCheckFn fork_tracking_fn,
+    void* user);
 HardwareTopology make_single_thread_fallback_topology(const CacheSummary* caches = nullptr);
 HardwareTopology filter_topology_with_optional_affinity(
     const HardwareTopology& base,
@@ -480,9 +497,24 @@ private:
         return out;
     }
 
+    friend std::unique_ptr<PinnedThreadPool> detail::make_pinned_thread_pool_with_fork_tracker(
+        const std::vector<int>& explicit_cpus,
+        const HardwareTopology& topo,
+        bool pin_caller_thread,
+        detail::ForkTrackingCheckFn fork_tracking_fn,
+        void* user);
+
+    PinnedThreadPool(const std::vector<int>& explicit_cpus,
+                     const HardwareTopology& topo,
+                     bool pin_caller_thread,
+                     detail::ForkTrackingCheckFn fork_tracking_fn,
+                     void* fork_tracking_user);
+
     void init_pool(const std::vector<int>& cpus,
                    const HardwareTopology& topo,
-                   bool pin_caller_thread);
+                   bool pin_caller_thread,
+                   detail::ForkTrackingCheckFn fork_tracking_fn = nullptr,
+                   void* fork_tracking_user = nullptr);
     void restore_caller_affinity() noexcept;
     void abort_barriers() noexcept;
     void reset_barriers() noexcept;

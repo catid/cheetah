@@ -576,25 +576,31 @@ uint64_t current_fork_epoch() noexcept {
     return g_fork_epoch.load(std::memory_order_acquire);
 }
 
-bool ensure_fork_tracking_registered() noexcept {
-#if defined(_WIN32)
-    return true;
-#else
-    if (g_atfork_state.load(std::memory_order_acquire) == kAtforkRegistered) {
+namespace detail {
+
+bool ensure_fork_tracking_registered_with_state(
+    std::atomic<uint64_t>& state,
+    uint32_t cur_pid,
+    uint64_t cur_epoch,
+    ForkAtforkRegisterFn register_fn,
+    void* user,
+    uint64_t wait_limit_ms) noexcept {
+    if (state.load(std::memory_order_acquire) == kAtforkRegistered) {
         return true;
     }
-    const uint32_t cur_pid = current_process_id();
-    const uint64_t cur_epoch = current_fork_epoch();
+    if (!register_fn) {
+        return false;
+    }
     const uint64_t my_claim =
         (static_cast<uint64_t>(cur_pid) << 32u) | ((cur_epoch & 0x3FFFFFFFull) << 2u) | 1ull;
     uint64_t expected = 0ull;
     bool wait_started = false;
     std::chrono::steady_clock::time_point wait_start{};
     uint32_t wait_iters = 0u;
-    constexpr auto kClaimWaitLimit = std::chrono::milliseconds(50);
-    while (!g_atfork_state.compare_exchange_strong(expected, my_claim,
-                                                   std::memory_order_acq_rel,
-                                                   std::memory_order_acquire)) {
+    const auto claim_wait_limit = std::chrono::milliseconds(wait_limit_ms);
+    while (!state.compare_exchange_strong(expected, my_claim,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
         if (expected == kAtforkRegistered) {
             return true;
         }
@@ -612,7 +618,7 @@ bool ensure_fork_tracking_registered() noexcept {
         if (!wait_started) {
             wait_start = now;
             wait_started = true;
-        } else if (now - wait_start >= kClaimWaitLimit) {
+        } else if (now - wait_start >= claim_wait_limit) {
             return false;
         }
         if (wait_iters < 64u) {
@@ -623,12 +629,29 @@ bool ensure_fork_tracking_registered() noexcept {
         }
         expected = 0ull;
     }
-    if (::pthread_atfork(nullptr, nullptr, &cheetah_atfork_child) == 0) {
-        g_atfork_state.store(kAtforkRegistered, std::memory_order_release);
+    if (register_fn(user) == 0) {
+        state.store(kAtforkRegistered, std::memory_order_release);
         return true;
     }
-    g_atfork_state.store(0ull, std::memory_order_release);
+    state.store(0ull, std::memory_order_release);
     return false;
+}
+
+}  // namespace detail
+
+bool ensure_fork_tracking_registered() noexcept {
+#if defined(_WIN32)
+    return true;
+#else
+    if (g_atfork_state.load(std::memory_order_acquire) == kAtforkRegistered) {
+        return true;
+    }
+    auto register_posix = [](void*) noexcept -> int {
+        return ::pthread_atfork(nullptr, nullptr, &cheetah_atfork_child);
+    };
+    return detail::ensure_fork_tracking_registered_with_state(
+        g_atfork_state, current_process_id(), current_fork_epoch(),
+        register_posix, nullptr, 50u);
 #endif
 }
 
@@ -1516,14 +1539,51 @@ PinnedThreadPool::PinnedThreadPool(const std::vector<int>& explicit_cpus,
     }
 }
 
+PinnedThreadPool::PinnedThreadPool(const std::vector<int>& explicit_cpus,
+                                   const HardwareTopology& topo,
+                                   bool pin_caller_thread,
+                                   detail::ForkTrackingCheckFn fork_tracking_fn,
+                                   void* fork_tracking_user) {
+    if (explicit_cpus.empty()) {
+        init_pool(topo.select_cpus(1, PinningPolicy::PhysicalPackedByCcd), topo,
+                  pin_caller_thread, fork_tracking_fn, fork_tracking_user);
+    } else {
+        init_pool(explicit_cpus, topo, pin_caller_thread, fork_tracking_fn, fork_tracking_user);
+    }
+}
+
+namespace detail {
+std::unique_ptr<PinnedThreadPool> make_pinned_thread_pool_with_fork_tracker(
+    const std::vector<int>& explicit_cpus,
+    const HardwareTopology& topo,
+    bool pin_caller_thread,
+    ForkTrackingCheckFn fork_tracking_fn,
+    void* user) {
+    return std::unique_ptr<PinnedThreadPool>(
+        new PinnedThreadPool(explicit_cpus, topo, pin_caller_thread, fork_tracking_fn, user));
+}
+}  // namespace detail
+
 void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
                                  const HardwareTopology& topo,
-                                 bool pin_caller_thread) {
+                                 bool pin_caller_thread,
+                                 detail::ForkTrackingCheckFn fork_tracking_fn,
+                                 void* fork_tracking_user) {
     assigned_cpus_ = cpus;
     num_threads_ = static_cast<uint32_t>(assigned_cpus_.size());
     if (num_threads_ == 0) {
         assigned_cpus_.push_back(0);
         num_threads_ = 1;
+    }
+    const bool requested_pin_caller = pin_caller_thread;
+    if ((num_threads_ > 1u || pin_caller_thread) &&
+        !(fork_tracking_fn ? fork_tracking_fn(fork_tracking_user)
+                           : ensure_fork_tracking_registered())) {
+        // Never launch background workers or narrow caller affinity unless child fork-epoch
+        // tracking is registered; otherwise PID reuse across fork() could alias owner_pid_ (CH-R4-P1-01).
+        assigned_cpus_.resize(1u);
+        num_threads_ = 1u;
+        pin_caller_thread = false;
     }
     pin_caller_thread_ = pin_caller_thread;
 
@@ -1686,7 +1746,6 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         ++scan_ccd_idx;
     }
 
-    (void)ensure_fork_tracking_registered();
     owner_pid_ = current_process_id();
     owner_fork_epoch_ = current_fork_epoch();
 
@@ -1725,7 +1784,7 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         }
     } guard{this, ready};
 
-    bool caller_pin_ok = !pin_caller_thread;
+    bool caller_pin_ok = !requested_pin_caller;
 #if defined(__linux__)
     if (pin_caller_thread) {
         owner_pthread_ = pthread_self();

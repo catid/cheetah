@@ -1087,11 +1087,17 @@ CheetahResult build_plan_internal(uint32_t K,
             plan->codec.get(), K, R, plan->resolved_engine);
         cheetah_core::parity_update::init_plan_update_cache(
             plan->codec.get(), K, R, plan->granularity, plan->update_col_cache);
-        if (create_pool && sc.num_threads > 1u && selected_cpus.size() > 1u) {
+        if (create_pool && sc.num_threads > 1u && selected_cpus.size() > 1u &&
+            ensure_fork_tracking_registered()) {
             // Never alter the calling application thread's CPU affinity (pin_caller_thread = false).
             plan->pool = std::make_unique<PinnedThreadPool>(
                 selected_cpus, &topo, /*pin_caller_thread=*/false);
-            plan->num_threads = plan->pool->num_threads();
+            if (plan->pool->num_threads() <= 1u) {
+                plan->pool.reset();
+                plan->num_threads = 1u;
+            } else {
+                plan->num_threads = plan->pool->num_threads();
+            }
         } else {
             plan->num_threads = create_pool ? 1u : sc.num_threads;
         }
