@@ -1188,8 +1188,8 @@ def test_v11_update_parity_batch_r0_and_u0_validation():
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX os.fork() required")
-def test_multithreaded_codec_and_oneshot_cache_posix_fork_safety():
-    # Warm multithreaded worker pools and module-level one-shot plan cache BEFORE fork().
+def test_multithreaded_codec_and_module_oneshot_posix_fork_safety():
+    # Warm multithreaded worker pools and exercise module-level one-shot helpers across fork().
     mt_gf8 = cheetah.Codec(16, 6, 923, num_threads=4)
     mt_gf16 = cheetah.Codec(300, 20, 514, num_threads=4)
 

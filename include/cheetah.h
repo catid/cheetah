@@ -336,7 +336,7 @@ CHEETAH_EXPORT const char* cheetah_result_string(CheetahResult result);
 CHEETAH_EXPORT const char* cheetah_engine_name(CheetahEngine engine);
 CHEETAH_EXPORT const char* cheetah_isa_name(CheetahCpuIsa isa);
 
-/* Recommended SIMD/workspace alignment (64) and legacy v1.0 64B constant (for per-plan 1/2/4B quantum use cheetah_plan_granularity()). */
+/* Required 64-byte workspace/SIMD alignment (64) and legacy v1.0 64B constant (for per-plan 1/2/4B quantum use cheetah_plan_granularity()). */
 CHEETAH_EXPORT size_t cheetah_alignment(void);
 CHEETAH_EXPORT size_t cheetah_granularity(void);
 

@@ -1236,8 +1236,12 @@ public:
         return CHEETAH_SUCCESS;
     }
 
-    void atfork_prepare() noexcept { mu_.lock(); }
-    void atfork_parent() noexcept { mu_.unlock(); }
+    OneShotPlanCache(uint32_t owner_pid, uint64_t owner_fork_epoch) noexcept
+        : owner_pid_(owner_pid), owner_fork_epoch_(owner_fork_epoch) {}
+
+    bool is_owned_by(uint32_t pid, uint64_t fork_epoch) const noexcept {
+        return owner_pid_ == pid && owner_fork_epoch_ == fork_epoch;
+    }
 
 private:
     struct CacheNode {
@@ -1246,6 +1250,8 @@ private:
         size_t bytes = 0u;
     };
     using ListType = std::list<CacheNode>;
+    const uint32_t owner_pid_ = 0u;
+    const uint64_t owner_fork_epoch_ = 0ull;
     std::mutex mu_;
     ListType lru_;
     std::unordered_map<OneShotKey, ListType::iterator, OneShotKeyHash> map_;
@@ -1253,44 +1259,16 @@ private:
 };
 
 constinit std::atomic<OneShotPlanCache*> g_oneshot_singleton{nullptr};
-constinit OneShotPlanCache* g_oneshot_locked_for_fork = nullptr;
-
-void oneshot_atfork_prepare() noexcept {
-    OneShotPlanCache* c = g_oneshot_singleton.load(std::memory_order_acquire);
-    g_oneshot_locked_for_fork = c;
-    if (c != nullptr) {
-        c->atfork_prepare();
-    }
-}
-void oneshot_atfork_parent() noexcept {
-    OneShotPlanCache* c = g_oneshot_locked_for_fork;
-    g_oneshot_locked_for_fork = nullptr;
-    if (c != nullptr) {
-        c->atfork_parent();
-    }
-}
-void oneshot_atfork_child() noexcept {
-    // Process-local replacement in child: drop the inherited locked cache pointer rather than
-    // unlocking a std::mutex acquired in the parent process, so the child lazily allocates a
-    // fresh unlocked OneShotPlanCache on first use (CH-P1-01, CH-P1-03).
-    g_oneshot_locked_for_fork = nullptr;
-    g_oneshot_singleton.store(nullptr, std::memory_order_release);
-}
-
-constexpr AtforkCallbacks kOneshotAtforkHooks{
-    &oneshot_atfork_prepare,
-    &oneshot_atfork_parent,
-    &oneshot_atfork_child,
-};
 
 CheetahResult get_or_create_oneshot_plan(uint32_t K,
                                          uint32_t R,
                                          size_t buffer_bytes,
                                          const CheetahOptions& opts,
                                          std::shared_ptr<const CheetahPlan>& out) {
-    // Zero-__cxa_guard_acquire, zero-.init_array cache lookup (CH-P1-02, CH-P1-03):
-    // If pthread_atfork registration fails (e.g. ENOMEM), bypass caching so mu_ is never used unprotected.
-    if (!register_oneshot_cache_atfork(&kOneshotAtforkHooks)) {
+    // Lock-free PID + fork-epoch process ownership (CH-P1-01, CH-P1-02, CH-P1-03):
+    // Zero atfork mutex locking, zero __cxa_guard_acquire, zero .init_array. If pthread_atfork
+    // registration fails (e.g. ENOMEM), bypass caching so PID reuse can never alias owner_pid_.
+    if (!ensure_fork_tracking_registered()) {
         std::unique_ptr<CheetahPlan> uncached;
         const CheetahResult rc = build_plan_internal(K, R, buffer_bytes, opts, uncached);
         if (rc == CHEETAH_SUCCESS) {
@@ -1298,18 +1276,22 @@ CheetahResult get_or_create_oneshot_plan(uint32_t K,
         }
         return rc;
     }
+    uint32_t cur_pid = current_process_id();
+    uint64_t cur_epoch = current_fork_epoch();
     OneShotPlanCache* cache = g_oneshot_singleton.load(std::memory_order_acquire);
-    if (cache == nullptr) {
-        auto* fresh = new OneShotPlanCache();
-        OneShotPlanCache* expected = nullptr;
-        if (g_oneshot_singleton.compare_exchange_strong(expected, fresh,
+    while (cache == nullptr || !cache->is_owned_by(cur_pid, cur_epoch)) {
+        auto* fresh = new OneShotPlanCache(cur_pid, cur_epoch);
+        if (g_oneshot_singleton.compare_exchange_strong(cache, fresh,
                                                         std::memory_order_acq_rel,
                                                         std::memory_order_acquire)) {
+            // Intentionally abandon inherited foreign-process `cache` (if non-null) without touching
+            // its std::mutex or internal heap nodes, which may have been mid-mutation across fork().
             cache = fresh;
-        } else {
-            delete fresh;
-            cache = expected;
+            break;
         }
+        delete fresh;
+        cur_pid = current_process_id();
+        cur_epoch = current_fork_epoch();
     }
     return cache->get_or_create(K, R, buffer_bytes, opts, out);
 }

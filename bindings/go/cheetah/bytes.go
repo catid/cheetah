@@ -1145,8 +1145,11 @@ func (p *Plan) UpdateParityBatchBytes(
 		desc.kind = C.uint32_t(item.Kind)
 		switch item.Kind {
 		case UpdateReplace:
-			if item.Delta != nil || len(item.OldData) != shardBytes || len(item.NewData) != shardBytes {
-				return fmt.Errorf("update[%d] invalid replace buffers: %w", u, ErrInvalidArgument)
+			if item.Delta != nil {
+				return fmt.Errorf("update[%d] replace item has non-nil Delta: %w", u, ErrInvalidArgument)
+			}
+			if len(item.OldData) != shardBytes || len(item.NewData) != shardBytes {
+				return fmt.Errorf("update[%d] invalid replace buffer size: %w", u, ErrInvalidSize)
 			}
 			oldPtr := pinSlice(&pin, item.OldData)
 			newPtr := pinSlice(&pin, item.NewData)
@@ -1161,8 +1164,11 @@ func (p *Plan) UpdateParityBatchBytes(
 				return err
 			}
 		case UpdateDelta:
-			if item.OldData != nil || item.NewData != nil || len(item.Delta) != shardBytes {
-				return fmt.Errorf("update[%d] invalid delta buffer: %w", u, ErrInvalidArgument)
+			if item.OldData != nil || item.NewData != nil {
+				return fmt.Errorf("update[%d] delta item has non-nil OldData/NewData: %w", u, ErrInvalidArgument)
+			}
+			if len(item.Delta) != shardBytes {
+				return fmt.Errorf("update[%d] invalid delta buffer size: %w", u, ErrInvalidSize)
 			}
 			deltaPtr := pinSlice(&pin, item.Delta)
 			desc.delta = deltaPtr

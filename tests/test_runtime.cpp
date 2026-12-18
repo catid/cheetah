@@ -4711,6 +4711,65 @@ void test_v111_hardening_regressions() {
             CHECK(cheetah_plan_encode(mt_pg.plan, S, d_c.data(), pm_after.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
             CHECK(std::memcmp(p_after.data(), p_ref.data(), R * S) == 0);
         }
+
+        // CH-P1-01 / CH-P1-02: Concurrent fork() from multiple threads with a populated OneShotPlanCache
+        // (verifies zero global-latch data races under TSan and zero lost-unlock / child deadlocks).
+        {
+            constexpr int kForkThreads = 2;
+            constexpr int kForkRounds = 4;
+            for (int round = 0; round < kForkRounds; ++round) {
+                std::atomic<int> ready{0};
+                std::atomic<bool> go{false};
+                std::atomic<int> failures{0};
+                std::vector<std::thread> forkers;
+                forkers.reserve(kForkThreads);
+                for (int t = 0; t < kForkThreads; ++t) {
+                    forkers.emplace_back([&, t]() {
+                        AlignedMemGuard t_ws(os_wsb);
+                        std::vector<uint8_t> t_par(R * S, 0u);
+                        void* t_pm[4] = {
+                            t_par.data() + 0u * S,
+                            t_par.data() + 1u * S,
+                            t_par.data() + 2u * S,
+                            t_par.data() + 3u * S,
+                        };
+                        ready.fetch_add(1, std::memory_order_acq_rel);
+                        while (!go.load(std::memory_order_acquire)) {
+                            std::this_thread::yield();
+                        }
+                        const pid_t cpid = ::fork();
+                        if (cpid < 0) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (cpid == 0) {
+                            if (cheetah_encode(S, K, R, d_c.data(), t_pm, t_ws.ptr, os_wsb) != CHEETAH_SUCCESS) {
+                                _exit(21 + t);
+                            }
+                            if (std::memcmp(t_par.data(), os_par.data(), R * S) != 0) {
+                                _exit(31 + t);
+                            }
+                            _exit(0);
+                        }
+                        int st = 0;
+                        if (::waitpid(cpid, &st, 0) != cpid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (cheetah_encode(S, K, R, d_c.data(), t_pm, t_ws.ptr, os_wsb) != CHEETAH_SUCCESS ||
+                            std::memcmp(t_par.data(), os_par.data(), R * S) != 0) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    });
+                }
+                while (ready.load(std::memory_order_acquire) < kForkThreads) {
+                    std::this_thread::yield();
+                }
+                go.store(true, std::memory_order_release);
+                for (auto& th : forkers) th.join();
+                CHECK(failures.load(std::memory_order_relaxed) == 0);
+            }
+        }
     }
 #endif
 }

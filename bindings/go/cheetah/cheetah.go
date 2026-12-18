@@ -500,7 +500,8 @@ func (a *AlignedBuf) CopyTo(dst []byte) int {
 
 // WithBytes invokes fn with a zero-copy slice view while holding a read lock that keeps the
 // underlying C allocation alive across fn's execution (passes nil when empty or closed).
-// NOTE: WithBytes is non-reentrant with Close() on the same goroutine (do not call a.Close() inside fn).
+// NOTE: Do not re-enter methods on the same *AlignedBuf (Close, Len, Bytes, WithBytes) inside fn;
+// RWMutex prohibits upgrading RLock to Lock and blocks nested RLock behind a concurrent Close() waiter.
 func (a *AlignedBuf) WithBytes(fn func([]byte)) {
 	if fn == nil {
 		return
@@ -790,7 +791,7 @@ func (p *Plan) Granularity() int {
 	return p.state.g
 }
 
-// validatePlanShardBytesLocked validates shardBytes while p.mu.RLock() is held.
+// validatePlanShardBytesLocked validates shardBytes while p.state.mu.RLock() is held.
 func (p *Plan) validatePlanShardBytesLocked(shardBytes int) error {
 	if shardBytes <= 0 || shardBytes > maxInt/4 || (p.state.g > 1 && shardBytes%p.state.g != 0) {
 		return fmt.Errorf("invalid shardBytes %d for granularity %d: %w", shardBytes, p.state.g, ErrInvalidSize)

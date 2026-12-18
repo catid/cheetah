@@ -1515,7 +1515,9 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
         const size_t wS = test_gf32 ? (size_t{4u} * fdp.ConsumeIntegralInRange<size_t>(1u, 4u))
                                     : fdp.ConsumeIntegralInRange<size_t>(1u, 65u);
         PlanGuard wpg;
-        if (cheetah_plan_create(wK, wR, 64u, nullptr, &wpg.ptr) == CHEETAH_SUCCESS) {
+        const CheetahResult wrc = cheetah_plan_create(wK, wR, 64u, nullptr, &wpg.ptr);
+        FUZZ_CHECK(wrc == CHEETAH_SUCCESS || wrc == CHEETAH_OUT_OF_MEMORY);
+        if (wrc == CHEETAH_SUCCESS) {
             const uint32_t u_cnt = test_gf32 ? 1u : 5u;
             const size_t uws = cheetah_plan_update_workspace_bytes(wpg.ptr, wS, u_cnt);
             AlignedBuf uws_buf(std::max<size_t>(uws, 64u));

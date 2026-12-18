@@ -187,11 +187,12 @@ LIBGCC_AARCH64_LSE_STUB_RE = re.compile(
 )
 
 # ARM64 disassembly instruction line (`   1040: 6e221c20   eor v0.16b, v1.16b, v2.16b`)
+# Trailing mnemonic group is optional so raw-only hex lines (`0: 0ee2e020`) fail closed (CH-P1-06).
 ARM64_INSN_WORD_RE = re.compile(
-    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\s+(.*)$"
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})(?:\s+(.*))?$"
 )
 ARM64_INSN_BYTES_RE = re.compile(
-    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2}){3})\s+(.*)$"
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2}){3})(?:\s+(.*))?$"
 )
 
 # Strictly forbidden extensions in ARMv8.0-A (+simd+nosve+nocrypto+nosha3) baseline & NEON TUs:
@@ -201,14 +202,17 @@ ARM64_SVE_REG_RE = re.compile(
     re.IGNORECASE,
 )
 ARM64_SVE_MNEM_RE = re.compile(
-    r"^(?:cnt[bhwd]|inc[bhwdp]|dec[bhwdp]|rdvl|addvl|addpl|ptrue|ptrues|pfalse|pfirst|pnext|ptest|"
+    r"^(?:cnt[bhwdp]|inc[bhwdp]|dec[bhwdp]|[su]q(?:inc|dec)[bhwdp]|"
+    r"rdvl|addvl|addpl|rdsvl|addsvl|setffr|wrffr|rdffr|ctermeq|ctermne|"
+    r"ptrue|ptrues|pfalse|pfirst|pnext|ptest|"
     r"while(?:lt|le|lo|ls|gt|ge|hi|hs)|smstart|smstop|ld[1-4][bhwd]|st[1-4][bhwd]|ldff1[bhwd]|ldnf1[bhwd])$"
 )
-# Optional ARMv8.2-A FEAT_FP16 scalar (h0..h31) and vector (.4h/.8h/.h[lane]) half-precision FP arithmetic
+# Optional ARMv8.2-A FEAT_FP16 / FEAT_FHM / FEAT_FCMA scalar (h0..h31) and vector (.4h/.8h/.h[lane]) FP arithmetic
 # (note: ARMv8.0-A permits only FP16<->FP32/FP64 conversions fcvt/fcvtn/fcvtn2/fcvtl/fcvtl2 and scalar h-reg loads/stores).
 ARM64_FP_ARITH_MNEM_RE = re.compile(
-    r"^(?:f(?:add|addp|sub|mul|mulx|mla|mls|nmla|nmls|nmul|div|abs|neg|sqrt|"
-    r"max|min|maxnm|minnm|maxp|minp|maxnmp|minnmp|"
+    r"^(?:f(?:add|addp|sub|abd|mul|mulx|mla|mls|nmla|nmls|nmul|"
+    r"madd|msub|nmadd|nmsub|mlal2?|mlsl2?|cadd|cmla|div|abs|neg|sqrt|"
+    r"max|min|maxnm|minnm|maxp|minp|maxnmp|minnmp|maxv|minv|maxnmv|minnmv|"
     r"cmp|cmpe|ccmp|ccmpe|cmeq|cmge|cmgt|cmle|cmlt|acge|acgt|csel|"
     r"recpe|recps|recpx|rsqrte|rsqrts|rint[a-z0-9]*|"
     r"cvt[azmnp][su]|mov)|[su]cvtf)$"
@@ -232,6 +236,7 @@ ARM64_LSE_MNEM_RE = re.compile(
 )
 ARM64_V81PLUS_SIMD_MNEM_RE = re.compile(
     r"^(?:sqrdmlah|sqrdmlsh|udot|sdot|usdot|sudot|smmla|ummla|usmmla|"
+    r"fmlal|fmlal2|fmlsl|fmlsl2|fcadd|fcmla|"
     r"bfdot|bfmmla|bfmlalb|bfmlalt|bfcvt|bfcvtn|bfcvtn2|fjcvtzs)$"
 )
 
@@ -656,14 +661,14 @@ def parse_arm64_disasm_line(line: str) -> Optional[Tuple[int, str, str]]:
     mw = ARM64_INSN_WORD_RE.match(line)
     if mw:
         raw_word = int(mw.group(1), 16)
-        rest = mw.group(2)
+        rest = mw.group(2) or ""
     else:
         mb = ARM64_INSN_BYTES_RE.match(line)
         if not mb:
             return None
         b = [int(x, 16) for x in mb.group(1).split()]
         raw_word = struct.unpack("<I", bytes(b))[0]
-        rest = mb.group(2)
+        rest = mb.group(2) or ""
     no_cmt = rest.split("//")[0].split(";")[0].strip()
     if not no_cmt or no_cmt.startswith("<"):
         tok = no_cmt.split()[0].lower() if no_cmt else "<empty>"
@@ -1125,6 +1130,28 @@ def run_self_test() -> int:
         ("neon",     "  54: 6e829420 	udot	v0.4s, v1.16b, v2.16b"),
         ("neon",     "  58: 4e82a420 	smmla	v0.4s, v1.16b, v2.16b"),
         ("neon",     "  5c: 6e42ec20 	bfmmla	v0.4s, v1.8h, v2.8h"),
+        # R3 CH-P1-06 10+ mechanically reproduced escapes (FEAT_FP16/FHM/FCMA, reg-free/GP SVE, raw-only hex):
+        ("baseline", "  60: 1fc20c20 	fmadd	h0, h1, h2, h3"),
+        ("baseline", "  64: 1fc28c20 	fmsub	h0, h1, h2, h3"),
+        ("baseline", "  68: 1fe20c20 	fnmadd	h0, h1, h2, h3"),
+        ("baseline", "  6c: 1fe28c20 	fnmsub	h0, h1, h2, h3"),
+        ("neon",     "  70: 6ec2d420 	fabd	v0.8h, v1.8h, v2.8h"),
+        ("neon",     "  74: 6e30f820 	fmaxv	h0, v1.8h"),
+        ("neon",     "  78: 6eb0f820 	fminv	h0, v1.8h"),
+        ("neon",     "  7c: 6e30c820 	fmaxnmv	h0, v1.8h"),
+        ("neon",     "  80: 6eb0c820 	fminnmv	h0, v1.8h"),
+        ("neon",     "  84: 0e22ec20 	fmlal	v0.4s, v1.4h, v2.4h"),
+        ("neon",     "  88: 6e82c420 	fcmla	v0.4s, v1.4s, v2.4s, #0"),
+        ("baseline", "  8c: 252c9000 	setffr"),
+        ("baseline", "  90: 25289000 	wrffr	p0.b"),
+        ("baseline", "  94: 2519f000 	rdffr	p0.b"),
+        ("baseline", "  98: 0430f400 	sqincb	x0"),
+        ("baseline", "  9c: 04e0fc01 	uqdecd	x1"),
+        ("baseline", "  a0: 25208000 	cntp	x0, p0, p1.b"),
+        ("baseline", "  a4: 04bf5820 	rdsvl	x0, #1"),
+        ("baseline", "  a8: 04215820 	addsvl	x0, x1, #1"),
+        ("neon",     "   0: 0ee2e020"),
+        ("baseline", "   4: 20 e0 e2 0e"),
     ]
     for tier, line in arm64_must_pass:
         parsed = parse_arm64_disasm_line(line)

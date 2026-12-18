@@ -547,6 +547,50 @@ func TestAlignedBufHelpersPinnerAndMaxLocationsClamp(t *testing.T) {
 		}
 	}
 
+	// CH-R2-P2-02 & Nit-05: AlignedBuf.Bytes() on UpdateParityDeltaBytes/UpdateParityBatchBytes,
+	// non-first empty slice in UpdateParityBatchBytes -> ErrInvalidSize, and zero-value Plan safety.
+	{
+		deltaBuf, err := NewAlignedBuf(s)
+		if err != nil {
+			t.Fatalf("NewAlignedBuf delta: %v", err)
+		}
+		defer deltaBuf.Close()
+		dSl := deltaBuf.Bytes()
+		for b := 0; b < s; b++ {
+			dSl[b] = byte((b * 7) ^ 0x3C)
+		}
+		if err := plan.UpdateParityDeltaBytes(0, dSl, parSlices, nil); err != nil {
+			t.Fatalf("UpdateParityDeltaBytes on AlignedBuf.Bytes(): %v", err)
+		}
+		for b := 0; b < s; b++ {
+			dataSlices[0][b] ^= dSl[b]
+		}
+		if err := plan.UpdateParityBatchBytes([]ParityUpdate{DeltaUpdate(0, dSl)}, parSlices, nil); err != nil {
+			t.Fatalf("UpdateParityBatchBytes on AlignedBuf.Bytes(): %v", err)
+		}
+		for b := 0; b < s; b++ {
+			dataSlices[0][b] ^= dSl[b]
+		}
+		if err := plan.VerifyBytes(dataSlices, parSlices, ws); err != nil {
+			t.Fatalf("VerifyBytes after UpdateParityDelta/Batch on AlignedBuf.Bytes(): %v", err)
+		}
+		if err := plan.UpdateParityBatchBytes(
+			[]ParityUpdate{DeltaUpdate(0, dSl), DeltaUpdate(1, dSl[:0])},
+			parSlices,
+			nil,
+		); !errors.Is(err, ErrInvalidSize) {
+			t.Fatalf("expected ErrInvalidSize on non-first buf[:0] in UpdateParityBatchBytes, got %v", err)
+		}
+		var zp Plan
+		if zp.OriginalCount() != 0 || zp.RecoveryCount() != 0 || zp.Granularity() != 0 {
+			t.Fatalf("expected zero counts on zero-value Plan")
+		}
+		if err := zp.EncodeBytes(dataSlices, parSlices, nil); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument on zero-value Plan.EncodeBytes, got %v", err)
+		}
+		zp.Close()
+	}
+
 	// Exercise GC finalizer safety when AlignedBuf and Plan are dropped without explicit Close().
 	func() {
 		pTmp, err := NewPlan(4, 2, 64, nil)

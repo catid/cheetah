@@ -548,42 +548,17 @@ inline uint64_t waiter_spin_window_ns() noexcept {
     return 150000ULL;   // Exact 150 us frequency-independent barrier/join spin deadline
 }
 
-// Constant-initialized .bss fork-epoch & atfork registry (ZERO .init_array constructors).
+// Constant-initialized .bss fork-epoch & child-only atfork registry (ZERO .init_array, ZERO atfork locks).
 constexpr uint64_t kAtforkRegistered = 2ull;
 constinit std::atomic<uint64_t> g_fork_epoch{1ull};
 constinit std::atomic<uint64_t> g_atfork_state{0ull};
-constinit std::atomic<const AtforkCallbacks*> g_oneshot_cbs{nullptr};
-// Latched inside cheetah_atfork_prepare on the forking thread so parent/child always pair 1:1
-// with the exact callback bundle (or nullptr) observed during prepare (CH-P1-01).
-constinit const AtforkCallbacks* g_active_fork_cbs = nullptr;
 
 #if !defined(_WIN32)
-void cheetah_atfork_prepare() noexcept {
-    const AtforkCallbacks* cbs = g_oneshot_cbs.load(std::memory_order_acquire);
-    g_active_fork_cbs = cbs;
-    if (cbs && cbs->prepare) {
-        cbs->prepare();
-    }
-}
-
-void cheetah_atfork_parent() noexcept {
-    const AtforkCallbacks* cbs = g_active_fork_cbs;
-    g_active_fork_cbs = nullptr;
-    if (cbs && cbs->parent) {
-        cbs->parent();
-    }
-}
-
 void cheetah_atfork_child() noexcept {
+    // 100% lock-free, async-signal-safe, and idempotent (even if invoked more than once across an
+    // overlap between an already-started fork() and concurrent pthread_atfork registration, CH-P1-01/02).
     g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
-    // Invocation of cheetah_atfork_child proves pthread_atfork already succeeded in the parent,
-    // even if fork() raced before the registering parent thread stored kAtforkRegistered (CH-P1-02).
     g_atfork_state.store(kAtforkRegistered, std::memory_order_release);
-    const AtforkCallbacks* cbs = g_active_fork_cbs;
-    g_active_fork_cbs = nullptr;
-    if (cbs && cbs->child) {
-        cbs->child();
-    }
 }
 #endif
 
@@ -609,7 +584,9 @@ bool ensure_fork_tracking_registered() noexcept {
         return true;
     }
     const uint32_t cur_pid = current_process_id();
-    const uint64_t my_claim = (static_cast<uint64_t>(cur_pid) << 2u) | 1ull;
+    const uint64_t cur_epoch = current_fork_epoch();
+    const uint64_t my_claim =
+        (static_cast<uint64_t>(cur_pid) << 32u) | ((cur_epoch & 0x3FFFFFFFull) << 2u) | 1ull;
     uint64_t expected = 0ull;
     while (!g_atfork_state.compare_exchange_strong(expected, my_claim,
                                                    std::memory_order_acq_rel,
@@ -621,32 +598,20 @@ bool ensure_fork_tracking_registered() noexcept {
             continue;
         }
         // Fork-recoverable: if a forked child inherited an in-progress claim from a parent thread
-        // whose pthread_atfork() had NOT completed prior to fork(), take over registration once.
-        if ((expected & 3ull) == 1ull && static_cast<uint32_t>(expected >> 2u) != cur_pid) {
+        // whose pthread_atfork() had NOT completed prior to fork(), take over registration.
+        if ((expected & 3ull) == 1ull && expected != my_claim) {
             continue;
         }
         cpu_relax();
         expected = 0ull;
     }
-    if (::pthread_atfork(&cheetah_atfork_prepare,
-                         &cheetah_atfork_parent,
-                         &cheetah_atfork_child) == 0) {
+    if (::pthread_atfork(nullptr, nullptr, &cheetah_atfork_child) == 0) {
         g_atfork_state.store(kAtforkRegistered, std::memory_order_release);
         return true;
     }
     g_atfork_state.store(0ull, std::memory_order_release);
     return false;
 #endif
-}
-
-bool register_oneshot_cache_atfork(const AtforkCallbacks* cbs) noexcept {
-    if (cbs != nullptr) {
-        const AtforkCallbacks* expected = nullptr;
-        (void)g_oneshot_cbs.compare_exchange_strong(expected, cbs,
-                                                    std::memory_order_release,
-                                                    std::memory_order_relaxed);
-    }
-    return ensure_fork_tracking_registered();
 }
 
 std::vector<int> parse_cpu_list(const char* text) {
