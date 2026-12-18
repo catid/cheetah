@@ -1606,6 +1606,18 @@ struct Avx512LutOps {
                 if (blk_row0) gf8_matmul_tile_zmm<8u, 2u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 else gf8_matmul_tile_zmm<8u, 2u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 r0 += 8u;
+            } else if (rem == 7u && len >= 8192u) {
+                if (blk_row0) gf8_matmul_tile_zmm<7u, 2u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                else gf8_matmul_tile_zmm<7u, 2u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                r0 += 7u;
+            } else if (rem == 6u && len >= 8192u) {
+                if (blk_row0) gf8_matmul_tile_zmm<6u, 2u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                else gf8_matmul_tile_zmm<6u, 2u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                r0 += 6u;
+            } else if (rem == 5u && len >= 8192u) {
+                if (blk_row0) gf8_matmul_tile_zmm<5u, 2u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                else gf8_matmul_tile_zmm<5u, 2u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
+                r0 += 5u;
             } else if (rem >= 4u) {
                 if (blk_row0) gf8_matmul_tile_zmm<4u, 4u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 else gf8_matmul_tile_zmm<4u, 4u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
@@ -1622,6 +1634,138 @@ struct Avx512LutOps {
                 if (blk_row0) gf8_matmul_tile_zmm<1u, 4u, true>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 else gf8_matmul_tile_zmm<1u, 4u, false>(d, srcs, num_src, m, col0_is_ones, offset, len);
                 r0 += 1u;
+            }
+        }
+    }
+
+    template <uint32_t Rows, bool Row0Ones>
+    CHEETAH_NOINLINE static void gf8_mac_rmw_4out_zmm(uint8_t* const dsts[4],
+                                                      const uint8_t* const* __restrict srcs,
+                                                      uint32_t num_src,
+                                                      const uint8_t* __restrict row_major_mat,
+                                                      size_t len) noexcept {
+        constexpr uint32_t kMulStart = Row0Ones ? 1u : 0u;
+        const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+        const auto* tbl = kNibblePairTbl.entry;
+        size_t pos = 0u;
+        for (; pos + 128u <= len; pos += 128u) {
+            __m512i a0[Rows], a1[Rows];
+            avx512_unroll<0u, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                constexpr uint32_t r = decltype(idx)::value;
+                a0[r] = _mm512_loadu_si512(dsts[r] + pos);
+                a1[r] = _mm512_loadu_si512(dsts[r] + pos + 64u);
+            });
+            for (uint32_t u = 0u; u < num_src; ++u) {
+                const __m512i x0 = _mm512_loadu_si512(srcs[u] + pos);
+                const __m512i x1 = _mm512_loadu_si512(srcs[u] + pos + 64u);
+                if constexpr (Row0Ones) {
+                    a0[0] = _mm512_xor_si512(a0[0], x0);
+                    a1[0] = _mm512_xor_si512(a1[0], x1);
+                }
+                if constexpr (kMulStart < Rows) {
+                    const __m512i lo0 = _mm512_and_si512(x0, mask_0f);
+                    const __m512i hi0 = _mm512_and_si512(_mm512_srli_epi16(x0, 4), mask_0f);
+                    const __m512i lo1 = _mm512_and_si512(x1, mask_0f);
+                    const __m512i hi1 = _mm512_and_si512(_mm512_srli_epi16(x1, 4), mask_0f);
+                    avx512_unroll<kMulStart, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                        constexpr uint32_t r = decltype(idx)::value;
+                        const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + u];
+                        const __m512i t_lo = avx512_broadcast_16B(tbl[c].lo);
+                        const __m512i t_hi = avx512_broadcast_16B(tbl[c].hi);
+                        a0[r] = _mm512_ternarylogic_epi64(
+                            a0[r], _mm512_shuffle_epi8(t_lo, lo0), _mm512_shuffle_epi8(t_hi, hi0), 0x96);
+                        a1[r] = _mm512_ternarylogic_epi64(
+                            a1[r], _mm512_shuffle_epi8(t_lo, lo1), _mm512_shuffle_epi8(t_hi, hi1), 0x96);
+                    });
+                }
+            }
+            avx512_unroll<0u, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                constexpr uint32_t r = decltype(idx)::value;
+                _mm512_storeu_si512(dsts[r] + pos, a0[r]);
+                _mm512_storeu_si512(dsts[r] + pos + 64u, a1[r]);
+            });
+        }
+        for (; pos + 64u <= len; pos += 64u) {
+            __m512i a0[Rows];
+            avx512_unroll<0u, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                constexpr uint32_t r = decltype(idx)::value;
+                a0[r] = _mm512_loadu_si512(dsts[r] + pos);
+            });
+            for (uint32_t u = 0u; u < num_src; ++u) {
+                const __m512i x0 = _mm512_loadu_si512(srcs[u] + pos);
+                if constexpr (Row0Ones) a0[0] = _mm512_xor_si512(a0[0], x0);
+                if constexpr (kMulStart < Rows) {
+                    const __m512i lo0 = _mm512_and_si512(x0, mask_0f);
+                    const __m512i hi0 = _mm512_and_si512(_mm512_srli_epi16(x0, 4), mask_0f);
+                    avx512_unroll<kMulStart, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                        constexpr uint32_t r = decltype(idx)::value;
+                        const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + u];
+                        const __m512i t_lo = avx512_broadcast_16B(tbl[c].lo);
+                        const __m512i t_hi = avx512_broadcast_16B(tbl[c].hi);
+                        a0[r] = _mm512_ternarylogic_epi64(
+                            a0[r], _mm512_shuffle_epi8(t_lo, lo0), _mm512_shuffle_epi8(t_hi, hi0), 0x96);
+                    });
+                }
+            }
+            avx512_unroll<0u, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                constexpr uint32_t r = decltype(idx)::value;
+                _mm512_storeu_si512(dsts[r] + pos, a0[r]);
+            });
+        }
+        if (pos < len) {
+            const __mmask64 km = (uint64_t{1} << static_cast<uint32_t>(len - pos)) - uint64_t{1};
+            __m512i a0[Rows];
+            avx512_unroll<0u, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                constexpr uint32_t r = decltype(idx)::value;
+                a0[r] = _mm512_maskz_loadu_epi8(km, dsts[r] + pos);
+            });
+            for (uint32_t u = 0u; u < num_src; ++u) {
+                const __m512i x0 = _mm512_maskz_loadu_epi8(km, srcs[u] + pos);
+                if constexpr (Row0Ones) a0[0] = _mm512_xor_si512(a0[0], x0);
+                if constexpr (kMulStart < Rows) {
+                    const __m512i lo0 = _mm512_and_si512(x0, mask_0f);
+                    const __m512i hi0 = _mm512_and_si512(_mm512_srli_epi16(x0, 4), mask_0f);
+                    avx512_unroll<kMulStart, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                        constexpr uint32_t r = decltype(idx)::value;
+                        const uint8_t c = row_major_mat[static_cast<size_t>(r) * num_src + u];
+                        const __m512i t_lo = avx512_broadcast_16B(tbl[c].lo);
+                        const __m512i t_hi = avx512_broadcast_16B(tbl[c].hi);
+                        a0[r] = _mm512_ternarylogic_epi64(
+                            a0[r], _mm512_shuffle_epi8(t_lo, lo0), _mm512_shuffle_epi8(t_hi, hi0), 0x96);
+                    });
+                }
+            }
+            avx512_unroll<0u, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                constexpr uint32_t r = decltype(idx)::value;
+                _mm512_mask_storeu_epi8(dsts[r] + pos, km, a0[r]);
+            });
+        }
+        (void)row_major_mat;
+    }
+
+    static void gf8_mac_rmw_4out(uint8_t* const dsts[4],
+                                 uint32_t num_dst,
+                                 const uint8_t* const* __restrict srcs,
+                                 uint32_t num_src,
+                                 const uint8_t* __restrict row_major_mat,
+                                 bool row0_is_ones,
+                                 size_t len) noexcept {
+        if (num_dst == 0u || num_src == 0u || len == 0u) return;
+        if (row0_is_ones) {
+            switch (num_dst) {
+                case 4u: gf8_mac_rmw_4out_zmm<4u, true>(dsts, srcs, num_src, row_major_mat, len); break;
+                case 3u: gf8_mac_rmw_4out_zmm<3u, true>(dsts, srcs, num_src, row_major_mat, len); break;
+                case 2u: gf8_mac_rmw_4out_zmm<2u, true>(dsts, srcs, num_src, row_major_mat, len); break;
+                case 1u: gf8_mac_rmw_4out_zmm<1u, true>(dsts, srcs, num_src, row_major_mat, len); break;
+                default: break;
+            }
+        } else {
+            switch (num_dst) {
+                case 4u: gf8_mac_rmw_4out_zmm<4u, false>(dsts, srcs, num_src, row_major_mat, len); break;
+                case 3u: gf8_mac_rmw_4out_zmm<3u, false>(dsts, srcs, num_src, row_major_mat, len); break;
+                case 2u: gf8_mac_rmw_4out_zmm<2u, false>(dsts, srcs, num_src, row_major_mat, len); break;
+                case 1u: gf8_mac_rmw_4out_zmm<1u, false>(dsts, srcs, num_src, row_major_mat, len); break;
+                default: break;
             }
         }
     }

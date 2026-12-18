@@ -15815,6 +15815,41 @@ CHEETAH_NOINLINE void pu_kt_scale1_acc(const ShardECWireDescriptor& desc,
     }
 }
 
+CHEETAH_NOINLINE void pu_kt_mac_rmw_4out_wide(const ShardECWireDescriptor& desc,
+                                              const shard_ec::ShardECKernelTable& kt,
+                                              uint8_t* const dsts[4],
+                                              uint32_t num_dst,
+                                              const uint8_t* const* srcs,
+                                              uint32_t num_src,
+                                              const uint32_t* row_major_mat,
+                                              size_t len) noexcept {
+    if (num_dst == 0u || num_src == 0u || len == 0u) return;
+    // Execute directly across the caller's 4 KiB L1D tile (4 * 4 KiB = 16 KiB <= 48 KiB L1D),
+    // fusing 1..4 parity rows (including 1..3 tail rows!) in a single scale4_gf16 / scale4_gf32 pass.
+    for (uint32_t u = 0u; u < num_src; ++u) {
+        const uint32_t cs[4] = {
+            row_major_mat[0u * num_src + u],
+            (num_dst >= 2u) ? row_major_mat[1u * num_src + u] : 0u,
+            (num_dst >= 3u) ? row_major_mat[2u * num_src + u] : 0u,
+            (num_dst >= 4u) ? row_major_mat[3u * num_src + u] : 0u,
+        };
+        if ((cs[0] | cs[1] | cs[2] | cs[3]) == 0u) continue;
+        if (desc.field_bits == 16u) {
+            const uint16_t c16[4] = {
+                static_cast<uint16_t>(cs[0]),
+                static_cast<uint16_t>(cs[1]),
+                static_cast<uint16_t>(cs[2]),
+                static_cast<uint16_t>(cs[3]),
+            };
+            kt.scale4_gf16(dsts, c16, num_dst, srcs[u], len,
+                           desc.tower_alpha, desc.planar_altmap, true);
+        } else {
+            kt.scale4_gf32(dsts, cs, num_dst, srcs[u], len,
+                           desc.tower_alpha, desc.tower_beta, true);
+        }
+    }
+}
+
 CHEETAH_NOINLINE void pu_kt_scale4_acc(const ShardECWireDescriptor& desc,
                                        const shard_ec::ShardECKernelTable& kt,
                                        uint8_t* const dsts[4],

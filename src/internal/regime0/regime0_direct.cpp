@@ -264,22 +264,22 @@ CHEETAH_NOINLINE_NOVEC void gf256_matmul_dispatch_range_tail(uint8_t* const* dst
         }
         return;
     }
-    alignas(64) uint8_t src_pkts[8][64];
-    alignas(64) uint8_t dst_pkts[4][64];
-    alignas(64) uint8_t tmp_pkts[4][64];
-    uint8_t sub_mat[4 * 8];
-    const uint8_t* sp[8];
-    uint8_t* dp[4];
-    uint8_t* tp[4];
-    for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
-    for (uint32_t r = 0u; r < 4u; ++r) {
+    alignas(64) uint8_t src_pkts[16][64];
+    alignas(64) uint8_t dst_pkts[8][64];
+    alignas(64) uint8_t tmp_pkts[8][64];
+    uint8_t sub_mat[8 * 16];
+    const uint8_t* sp[16];
+    uint8_t* dp[8];
+    uint8_t* tp[8];
+    for (uint32_t u = 0u; u < 16u; ++u) sp[u] = src_pkts[u];
+    for (uint32_t r = 0u; r < 8u; ++r) {
         dp[r] = dst_pkts[r];
         tp[r] = tmp_pkts[r];
     }
-    for (uint32_t r0 = 0u; r0 < num_dst; r0 += 4u) {
-        const uint32_t rcnt = std::min<uint32_t>(4u, num_dst - r0);
-        for (uint32_t jb = 0u; jb < num_src; jb += 8u) {
-            const uint32_t jcnt = std::min<uint32_t>(8u, num_src - jb);
+    for (uint32_t r0 = 0u; r0 < num_dst; r0 += 8u) {
+        const uint32_t rcnt = std::min<uint32_t>(8u, num_dst - r0);
+        for (uint32_t jb = 0u; jb < num_src; jb += 16u) {
+            const uint32_t jcnt = std::min<uint32_t>(16u, num_src - jb);
             for (uint32_t u = 0u; u < jcnt; ++u) {
                 std::memcpy(src_pkts[u], srcs[jb + u] + tail_off, tail);
             }
@@ -1573,9 +1573,9 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
         parity_mat_, cfg_.K, cfg_.M, is_raid5_fastpath_, is_raid6_fastpath_);
 
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
-    const bool single_tile_m = (M == 3u || M == 4u || M == 6u || M == 8u);
+    const bool single_tile_m = (M >= 1u && M <= 8u);
 #else
-    const bool single_tile_m = (M == 3u || M == 4u || M == 8u);
+    const bool single_tile_m = (M >= 1u && M <= 4u) || (M == 8u);
 #endif
     if (single_tile_m && K <= 32u) {
         for (uint32_t j = 0u; j < K; ++j) {
@@ -2259,8 +2259,9 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                     if (!use_two_phase) {
                         // 1D fused L1d-local syndrome + B^{-1} solve (ed <= 16, stack-only, zero allocs!).
                         run_stripe_parallel_active(active_t, shard_bytes, pool, [&](size_t off, size_t len) {
-                            constexpr size_t kSub = 64;
-                            alignas(64) uint8_t stack_syn[16u * kSub];
+                            alignas(64) uint8_t stack_syn[2048];
+                            const size_t kSub = (ed <= 4u) ? size_t{512u}
+                                                           : ((ed <= 8u) ? size_t{256u} : size_t{128u});
                             uint8_t* dst_sub_ptrs[16];
                             const uint8_t* syn_ptrs[16];
 
@@ -2269,16 +2270,16 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                                 gf256_matmul_dispatch_range(dst_ptrs, ed, srcs_buf, sd,
                                                             syn_mat, off + outer, olen, olen,
                                                             syn_row0_ones, syn_col0_ones);
-                                for (uint32_t a = 0; a < ed; ++a) {
-                                    const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[a]]};
-                                    raid5_xor_stripe(dst_ptrs[a], p_one, 1, off + outer, olen, false);
-                                }
                                 for (size_t sub = 0; sub < olen; sub += kSub) {
                                     const size_t slen = std::min(kSub, olen - sub);
                                     const size_t cur = off + outer + sub;
                                     for (uint32_t a = 0; a < ed; ++a) {
-                                        uint8_t* buf = stack_syn + static_cast<size_t>(a) * slen;
-                                        copy_shard_avx2(buf, dst_ptrs[a] + cur, slen);
+                                        uint8_t* buf = stack_syn + static_cast<size_t>(a) * kSub;
+                                        const uint8_t* xor_pair[2] = {
+                                            dst_ptrs[a] + cur,
+                                            shards[cfg_.K + surv_parity[a]] + cur,
+                                        };
+                                        raid5_xor_stripe(buf, xor_pair, 2u, 0u, slen, true);
                                         syn_ptrs[a] = buf;
                                         dst_sub_ptrs[a] = dst_ptrs[a] + cur;
                                     }

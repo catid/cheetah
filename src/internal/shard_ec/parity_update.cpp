@@ -617,7 +617,12 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
             uint32_t rl = 0u;
             if (c->row0_is_ones && c->r_lo == 0u) {
                 uint8_t* dst0 = static_cast<uint8_t*>(c->recovery_data[0]) + off;
-                for (uint32_t idx = 0u; idx < nz_cnt; ++idx) {
+                uint32_t idx = 0u;
+                for (; idx + 2u <= nz_cnt; idx += 2u) {
+                    detail_pu_leaf::pu_kt_mem_xor_acc2(
+                        *c->kt, dst0, nz_ptrs[idx], nz_ptrs[idx + 1u], sub_len);
+                }
+                if (idx < nz_cnt) {
                     detail_pu_leaf::pu_kt_mem_xor(*c->kt, dst0, nz_ptrs[idx], sub_len);
                 }
                 rl = 1u;
@@ -642,13 +647,22 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
                 }
             }
 
-            for (; rl < c->r_cnt; ++rl) {
-                uint8_t* dst = static_cast<uint8_t*>(c->recovery_data[c->r_lo + rl]) + off;
-                const uint32_t* c_row = c->coeff_panel + static_cast<size_t>(rl) * c->u_cnt;
-                for (uint32_t idx = 0u; idx < nz_cnt; ++idx) {
-                    const uint32_t u = nz_u[idx];
-                    dispatch_scale1_acc(*c->desc, *c->kt, dst, nz_ptrs[idx], sub_len, c_row[u]);
+            if (rl < c->r_cnt) {
+                const uint32_t r_take = c->r_cnt - rl;
+                const uint32_t r = c->r_lo + rl;
+                uint8_t* dsts[4] = {nullptr, nullptr, nullptr, nullptr};
+                uint32_t c_mat32[4u * 8u];
+                for (uint32_t k = 0u; k < r_take; ++k) {
+                    dsts[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + off;
+                    const uint32_t* c_row =
+                        c->coeff_panel + static_cast<size_t>(rl + k) * c->u_cnt;
+                    uint32_t* m_row = c_mat32 + k * nz_cnt;
+                    for (uint32_t idx = 0u; idx < nz_cnt; ++idx) {
+                        m_row[idx] = c_row[nz_u[idx]];
+                    }
                 }
+                detail_pu_leaf::pu_kt_mac_rmw_4out_wide(
+                    *c->desc, *c->kt, dsts, r_take, nz_ptrs, nz_cnt, c_mat32, sub_len);
             }
         }
     }

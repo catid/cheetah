@@ -530,7 +530,15 @@ public:
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
         }
 
-        const size_t cb = cfg_.chunk_bytes;
+        const size_t target_cb =
+            (shard_bytes <= size_t{4096u})
+                ? size_t{4096u}
+                : ((static_cast<uint64_t>(cfg_.N) * static_cast<uint64_t>(shard_bytes) <= uint64_t{1572864u})
+                       ? size_t{8192u}
+                       : size_t{16384u});
+        const size_t cb = (shard_bytes > size_t{4096u})
+                              ? std::max<size_t>(static_cast<size_t>(cfg_.chunk_bytes), target_cb)
+                              : static_cast<size_t>(cfg_.chunk_bytes);
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
