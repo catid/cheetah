@@ -4995,6 +4995,29 @@ void test_v111_hardening_regressions() {
             const auto pms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - pt0).count();
             CHECK(pms >= 15 && pms < 2000);
+
+            // CH-R8-P1-01: Skipped child callback -> untouched intermediate PID 200 -> prepare(200)
+            // before second fork -> descendant recycling original ancestor PID 100 MUST advance epoch
+            // past original PID 100 (and stay idempotent across earlier child cb + atfork child cb!).
+            std::atomic<uint64_t> reuse_pid_st{0ull};
+            std::atomic<uint64_t> reuse_ep{1ull};
+            // Parent PID 100 registers & creates pool at (pid=100, epoch=1).
+            CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(reuse_pid_st, reuse_ep, 100u, 20u));
+            const uint64_t orig_parent_ep = reuse_ep.load(std::memory_order_acquire);
+            CHECK(orig_parent_ep == 1ull);
+            // Overlapping fork -> untouched Child PID 200 (callback skipped; state still 100<<1).
+            // Original PID 100 exits; PID 200 calls fork() -> prepare runs in PID 200 BEFORE clone()!
+            CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(reuse_pid_st, reuse_ep, 200u, 20u));
+            CHECK(reuse_pid_st.load(std::memory_order_acquire) == (uint64_t{200u} << 1u));
+            CHECK(reuse_ep.load(std::memory_order_acquire) == 2ull);
+            // Descendant receives recycled PID 100: inherits 200<<1 != 100<<1 -> bumps epoch (2->3 != 1)!
+            CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(reuse_pid_st, reuse_ep, 100u, 20u));
+            CHECK(reuse_pid_st.load(std::memory_order_acquire) == (uint64_t{100u} << 1u));
+            CHECK(reuse_ep.load(std::memory_order_acquire) == 3ull);
+            CHECK(reuse_ep.load(std::memory_order_acquire) != orig_parent_ep);
+            // Second callback in same recycled PID 100 remains idempotent (stays 3).
+            CHECK(cheetah_core::detail::sync_fork_epoch_for_pid(reuse_pid_st, reuse_ep, 100u, 20u));
+            CHECK(reuse_ep.load(std::memory_order_acquire) == 3ull);
         }
     }
 }
@@ -5258,6 +5281,12 @@ void r7_earlier_app_child_cb() {
     }
     if (cheetah_core::discover_topology().num_logical_cpus >= 2 &&
         cheetah_plan_num_threads(plan) != 2u) {
+        cheetah_plan_destroy(plan);
+        g_r7_child_cb_err.store(42, std::memory_order_release);
+        return;
+    }
+    // Also exercise one-shot workspace query so fork-epoch sync runs even on 1-CPU hosts (R8 P2-01).
+    if (cheetah_workspace_bytes(K, R, S, nullptr) == 0u) {
         cheetah_plan_destroy(plan);
         g_r7_child_cb_err.store(42, std::memory_order_release);
         return;

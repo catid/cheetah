@@ -549,6 +549,20 @@ inline uint64_t waiter_spin_window_ns() noexcept {
 }
 
 #if !defined(_WIN32)
+void cheetah_atfork_prepare_pid_fallback() noexcept {
+    // 100% lock-free, 0-mutex prepare hook (CH-R8-P1-01):
+    // On Linux 4.14+ (MADV_WIPEONFORK active): immediate 1-cycle no-op (0 syscalls).
+    // On non-Linux / pre-4.14 PID fallback: ensures g_fork_epoch_pid reflects the forking
+    // parent PID P BEFORE clone() (even if P was an untouched skipped-callback child).
+    // Because P stays alive during clone(), pid(child) != pid(P) ALWAYS, preventing recycled
+    // ancestor PIDs from ever matching inherited g_fork_epoch_pid!
+    if (detail::g_wipe_marker.load(std::memory_order_acquire) != nullptr) {
+        return;
+    }
+    (void)detail::sync_fork_epoch_for_pid(
+        detail::g_fork_epoch_pid, detail::g_fork_epoch, current_process_id(), 50u);
+}
+
 void cheetah_atfork_child() noexcept {
     // 100% lock-free, async-signal-safe, and idempotent (CH-P1-01/02, CH-R6-P1-01, CH-R7-P1-01):
     // ONLY the first claimant in this child advances g_fork_epoch:
@@ -776,7 +790,7 @@ bool ensure_fork_tracking_registered_slow() noexcept {
             }
         }
 #endif
-        return ::pthread_atfork(nullptr, nullptr, &cheetah_atfork_child);
+        return ::pthread_atfork(&cheetah_atfork_prepare_pid_fallback, nullptr, &cheetah_atfork_child);
     };
     if (!ensure_fork_tracking_registered_with_state(
             g_atfork_state, current_process_id(), current_fork_epoch(),
