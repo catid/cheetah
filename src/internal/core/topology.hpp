@@ -115,12 +115,14 @@ bool pin_current_thread_to_cpu(int cpu_id) noexcept;
 bool pin_current_thread_to_cpus(const std::vector<int>& cpu_ids) noexcept;
 int current_cpu_id() noexcept;
 uint32_t current_process_id() noexcept;
-uint64_t current_fork_epoch() noexcept;
-bool ensure_fork_tracking_registered() noexcept;
 
 class PinnedThreadPool;
 
 namespace detail {
+inline constexpr uint64_t kAtforkRegistered = 2ull;
+extern constinit std::atomic<uint64_t> g_fork_epoch;
+extern constinit std::atomic<uint64_t> g_atfork_state;
+bool ensure_fork_tracking_registered_slow() noexcept;
 #if defined(__linux__)
 using AffinityQueryFn = int (*)(size_t set_sz, cpu_set_t* set, void* user) noexcept;
 std::optional<std::vector<int>> query_allowed_cpus_with_fn(
@@ -146,6 +148,21 @@ HardwareTopology filter_topology_with_optional_affinity(
     const HardwareTopology& base,
     const std::optional<std::vector<int>>& allowed);
 }  // namespace detail
+
+inline uint64_t current_fork_epoch() noexcept {
+    return detail::g_fork_epoch.load(std::memory_order_acquire);
+}
+
+inline bool ensure_fork_tracking_registered() noexcept {
+#if defined(_WIN32)
+    return true;
+#else
+    if (detail::g_atfork_state.load(std::memory_order_acquire) == detail::kAtforkRegistered) {
+        return true;
+    }
+    return detail::ensure_fork_tracking_registered_slow();
+#endif
+}
 
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
 struct PoolDiagCounters {
@@ -288,9 +305,15 @@ public:
     PinnedThreadPool(const PinnedThreadPool&) = delete;
     PinnedThreadPool& operator=(const PinnedThreadPool&) = delete;
 
+    // Hot-path 1-cycle fork detection (0 syscalls): init_pool() guarantees pthread_atfork is
+    // registered before any worker thread is launched or caller affinity is narrowed (CH-R4-P1-01).
     bool is_forked_child() const noexcept {
-        return current_fork_epoch() != owner_fork_epoch_ ||
-               current_process_id() != owner_pid_;
+        return detail::g_fork_epoch.load(std::memory_order_relaxed) != owner_fork_epoch_;
+    }
+
+    // Belt-and-suspenders cold teardown check (destructor / affinity restore only).
+    bool is_forked_child_cold() const noexcept {
+        return is_forked_child() || current_process_id() != owner_pid_;
     }
 
     uint32_t num_threads() const noexcept { return is_forked_child() ? 1u : num_threads_; }

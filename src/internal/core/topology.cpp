@@ -548,17 +548,12 @@ inline uint64_t waiter_spin_window_ns() noexcept {
     return 150000ULL;   // Exact 150 us frequency-independent barrier/join spin deadline
 }
 
-// Constant-initialized .bss fork-epoch & child-only atfork registry (ZERO .init_array, ZERO atfork locks).
-constexpr uint64_t kAtforkRegistered = 2ull;
-constinit std::atomic<uint64_t> g_fork_epoch{1ull};
-constinit std::atomic<uint64_t> g_atfork_state{0ull};
-
 #if !defined(_WIN32)
 void cheetah_atfork_child() noexcept {
     // 100% lock-free, async-signal-safe, and idempotent (even if invoked more than once across an
     // overlap between an already-started fork() and concurrent pthread_atfork registration, CH-P1-01/02).
-    g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
-    g_atfork_state.store(kAtforkRegistered, std::memory_order_release);
+    detail::g_fork_epoch.fetch_add(1ull, std::memory_order_seq_cst);
+    detail::g_atfork_state.store(detail::kAtforkRegistered, std::memory_order_release);
 }
 #endif
 
@@ -572,11 +567,11 @@ uint32_t current_process_id() noexcept {
 #endif
 }
 
-uint64_t current_fork_epoch() noexcept {
-    return g_fork_epoch.load(std::memory_order_acquire);
-}
-
 namespace detail {
+
+// Constant-initialized .data/.bss fork-epoch & child-only atfork registry (ZERO .init_array, ZERO locks).
+constinit std::atomic<uint64_t> g_fork_epoch{1ull};
+constinit std::atomic<uint64_t> g_atfork_state{0ull};
 
 bool ensure_fork_tracking_registered_with_state(
     std::atomic<uint64_t>& state,
@@ -637,23 +632,20 @@ bool ensure_fork_tracking_registered_with_state(
     return false;
 }
 
-}  // namespace detail
-
-bool ensure_fork_tracking_registered() noexcept {
+bool ensure_fork_tracking_registered_slow() noexcept {
 #if defined(_WIN32)
     return true;
 #else
-    if (g_atfork_state.load(std::memory_order_acquire) == kAtforkRegistered) {
-        return true;
-    }
     auto register_posix = [](void*) noexcept -> int {
         return ::pthread_atfork(nullptr, nullptr, &cheetah_atfork_child);
     };
-    return detail::ensure_fork_tracking_registered_with_state(
+    return ensure_fork_tracking_registered_with_state(
         g_atfork_state, current_process_id(), current_fork_epoch(),
         register_posix, nullptr, 50u);
 #endif
 }
+
+}  // namespace detail
 
 std::vector<int> parse_cpu_list(const char* text) {
     std::vector<int> out;
@@ -1939,7 +1931,7 @@ bool PinnedThreadPool::caller_on_slot0_ccd() const noexcept {
 void PinnedThreadPool::restore_caller_affinity() noexcept {
 #if defined(__linux__)
     if (saved_caller_cpuset_ != nullptr) {
-        if (!is_forked_child() && caller_affinity_saved_ &&
+        if (!is_forked_child_cold() && caller_affinity_saved_ &&
             pthread_equal(pthread_self(), owner_pthread_)) {
             (void)pthread_setaffinity_np(owner_pthread_, saved_caller_cpuset_bytes_,
                                          saved_caller_cpuset_);
@@ -1976,7 +1968,7 @@ void PinnedThreadPool::reset_barriers() noexcept {
 
 PinnedThreadPool::~PinnedThreadPool() {
     if (launched_workers_ > 0u) {
-        if (!is_forked_child()) {
+        if (!is_forked_child_cold()) {
             stop_.store(true, std::memory_order_release);
             for (uint32_t tid = 1u; tid <= launched_workers_; ++tid) {
                 auto& slot = worker_slots_[tid];
