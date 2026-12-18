@@ -719,16 +719,24 @@ if(CHEETAH_ARCH_X86_64)
         set_source_files_properties(${CHEETAH_SSSE3_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_SSSE3_ONLY_FLAGS}"
         )
-        # Keep AVX2 and VEX AVX2+GFNI leaf kernel entry points 64-byte aligned so unrelated
-        # baseline TU edits cannot shift hot kernels across 64B cache/uOp-cache lines.
-        # Deliberately omit -falign-loops=64 (pads inner LUT loops) and leave AVX-512 leaf TUs
-        # unpadded so compact AVX-512 L1I footprints remain unchanged.
+        # Keep AVX2, VEX AVX2+GFNI leaf kernels, and Regime 0 AVX-512 orchestration/kernel TUs
+        # 64-byte aligned so unrelated TU edits cannot shift hot kernels across Zen 5 64B
+        # cache/uOp-cache/BTB lines. Deliberately omit -falign-loops=64 (pads inner LUT loops)
+        # and leave Regime 1/2b AVX-512 leaf TUs unpadded so compact Regime 2b L1I footprints
+        # remain unchanged.
         if(NOT MSVC)
             check_cxx_compiler_flag("-falign-functions=64" _cheetah_has_align_fn64)
             if(_cheetah_has_align_fn64)
                 set_property(SOURCE ${CHEETAH_AVX2_LEAF_SOURCES} ${CHEETAH_GFNI_LEAF_SOURCES}
                     APPEND PROPERTY COMPILE_OPTIONS -falign-functions=64
                 )
+                if(_cheetah_has_avx512_gfni_flags)
+                    set_property(SOURCE
+                        src/internal/regime0/regime0_direct_avx512.cpp
+                        src/internal/regime0/regime0_kernels_avx512_gfni.cpp
+                        APPEND PROPERTY COMPILE_OPTIONS -falign-functions=64
+                    )
+                endif()
             endif()
         endif()
     endif()
