@@ -885,8 +885,111 @@ struct Avx2LutOps {
             constexpr int kMulStart = Row0Ones ? 1 : 0;
             constexpr int kMulRows = Rows - kMulStart;
             const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+            constexpr size_t kTileBytes = 512u;
+            alignas(32) uint8_t acc_tile[Rows][kTileBytes];
 
-            if constexpr (kMulRows == 1) {
+            if (len > size_t{4096u}) {
+                // DRAM-resident (> 1.5 MiB) stripe (cb = 4608 B): 1-stream 512 B j-outer cache tile
+                // with 32 B inner step (<= 12/16 YMMs, 0 spills, avoids 64 KiB set-alias MSHR stalls).
+                for (; pos + 32u <= len; ) {
+                    const size_t rem_vec = (len - pos) & ~size_t{31u};
+                    const size_t tlen = (rem_vec < kTileBytes) ? rem_vec : kTileBytes;
+                    const size_t cur = offset + pos;
+
+                    uint32_t j = j_start;
+                    if (col0_is_ones) {
+                        const uint8_t* s0 = srcs[0] + cur;
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
+                            for (int r = 0; r < Rows; ++r) {
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k), v0);
+                            }
+                        }
+                    } else if (j < num_src) {
+                        const uint8_t* s0 = srcs[j] + cur;
+                        __m256i lo_tbl[kMulRows];
+                        __m256i hi_tbl[kMulRows];
+                        for (int m = 0; m < kMulRows; ++m) {
+                            const uint8_t c =
+                                row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                            lo_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                            hi_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
+                        }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
+                            if constexpr (Row0Ones) {
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[0] + k), x);
+                            }
+                            const __m256i lo_nib = _mm256_and_si256(x, mask_0f);
+                            const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
+                            for (int m = 0; m < kMulRows; ++m) {
+                                const __m256i prod = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo_tbl[m], lo_nib),
+                                    _mm256_shuffle_epi8(hi_tbl[m], hi_nib));
+                                _mm256_store_si256(
+                                    reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k), prod);
+                            }
+                        }
+                        ++j;
+                    } else {
+                        const __m256i z = _mm256_setzero_si256();
+                        for (int r = 0; r < Rows; ++r) {
+                            for (size_t k = 0u; k < tlen; k += 32u) {
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k), z);
+                            }
+                        }
+                    }
+
+                    for (; j < num_src; ++j) {
+                        const uint8_t* sj = srcs[j] + cur;
+                        __m256i lo_tbl[kMulRows];
+                        __m256i hi_tbl[kMulRows];
+                        for (int m = 0; m < kMulRows; ++m) {
+                            const uint8_t c =
+                                row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                            lo_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                            hi_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
+                        }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + k));
+                            if constexpr (Row0Ones) {
+                                auto* a0p = reinterpret_cast<__m256i*>(acc_tile[0] + k);
+                                _mm256_store_si256(a0p, _mm256_xor_si256(_mm256_load_si256(a0p), x));
+                            }
+                            const __m256i lo_nib = _mm256_and_si256(x, mask_0f);
+                            const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
+                            for (int m = 0; m < kMulRows; ++m) {
+                                auto* ap = reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k);
+                                const __m256i a = _mm256_load_si256(ap);
+                                const __m256i prod = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo_tbl[m], lo_nib),
+                                    _mm256_shuffle_epi8(hi_tbl[m], hi_nib));
+                                _mm256_store_si256(ap, _mm256_xor_si256(a, prod));
+                            }
+                        }
+                    }
+
+                    for (int r = 0; r < Rows; ++r) {
+                        uint8_t* dr = dsts[r] + cur;
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            _mm256_storeu_si256(
+                                reinterpret_cast<__m256i*>(dr + k),
+                                _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_tile[r] + k)));
+                        }
+                    }
+                    pos += tlen;
+                }
+            } else if constexpr (kMulRows == 1) {
                 for (; pos + 128u <= len; pos += 128u) {
                     const size_t cur = offset + pos;
                     __m256i a0[Rows], a1[Rows], a2[Rows], a3[Rows];
@@ -956,26 +1059,350 @@ struct Avx2LutOps {
                         _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr + 96u), a3[r]);
                     }
                 }
-            }
-
-            if (kMulRows >= 2 && num_src > 8u && len > 4096u && len <= 8192u && (len - pos) >= 512u) {
-                constexpr size_t kTileBytes = 512u;
-                alignas(32) uint8_t acc_tile[Rows][kTileBytes];
-                for (; pos + 64u <= len; ) {
-                    const size_t rem_vec = (len - pos) & ~size_t{63u};
-                    if (rem_vec == 0u) break;
+            } else if constexpr (kMulRows == 2) {
+                // kMulRows == 2 (e.g. RS(10+6) Pass 2 <2, false> and R == 3 <3, true>), len <= 4096 B:
+                // 512 B j-outer cache tile with 2-Column (j, j+1) pairing and k += 32u inner step.
+                //   - Peak live YMMs: 8 (lo0/hi0/lo1/hi1) + 1 (mask_0f) + 4 (scratch) = 13/16 (0 spills).
+                //   - Direct first-pair seed eliminates memset(0) + first 2 RMW passes over acc_tile,
+                //     cutting acc_tile L1D traffic by > 2x while avoiding k += 64u MSHR stalls.
+                for (; pos + 32u <= len; ) {
+                    const size_t rem_vec = (len - pos) & ~size_t{31u};
                     const size_t tlen = (rem_vec < kTileBytes) ? rem_vec : kTileBytes;
                     const size_t cur = offset + pos;
+
+                    uint32_t j = j_start;
                     if (col0_is_ones) {
                         const uint8_t* s0 = srcs[0] + cur;
-                        for (size_t k = 0u; k < tlen; k += 64u) {
-                            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
-                            const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k + 32u));
-                            for (int r = 0; r < Rows; ++r) {
-                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k), v0);
-                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k + 32u), v1);
+                        if (j < num_src) {
+                            const uint8_t* s1 = srcs[j] + cur;
+                            __m256i lo_tbl[2], hi_tbl[2];
+                            for (int m = 0; m < 2; ++m) {
+                                const uint8_t c =
+                                    row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                                lo_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                                hi_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
+                            }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                            for (size_t k = 0u; k < tlen; k += 32u) {
+                                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
+                                const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + k));
+                                if constexpr (Row0Ones) {
+                                    _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[0] + k),
+                                                       _mm256_xor_si256(v0, x));
+                                }
+                                const __m256i ln = _mm256_and_si256(x, mask_0f);
+                                const __m256i hn = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
+                                for (int m = 0; m < 2; ++m) {
+                                    const __m256i prod = _mm256_xor_si256(
+                                        _mm256_shuffle_epi8(lo_tbl[m], ln),
+                                        _mm256_shuffle_epi8(hi_tbl[m], hn));
+                                    _mm256_store_si256(
+                                        reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k),
+                                        _mm256_xor_si256(v0, prod));
+                                }
+                            }
+                            ++j;
+                        } else {
+                            for (size_t k = 0u; k < tlen; k += 32u) {
+                                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
+                                for (int r = 0; r < Rows; ++r) {
+                                    _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k), v0);
+                                }
                             }
                         }
+                    } else if (j + 1u < num_src) {
+                        const uint8_t* sj0 = srcs[j] + cur;
+                        const uint8_t* sj1 = srcs[j + 1u] + cur;
+                        __m256i lo0[2], hi0[2], lo1[2], hi1[2];
+                        for (int m = 0; m < 2; ++m) {
+                            const uint8_t c0 =
+                                row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                            const uint8_t c1 =
+                                row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + (j + 1u)];
+                            lo0[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c0].lo);
+                            hi0[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c0].hi);
+                            lo1[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c1].lo);
+                            hi1[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c1].hi);
+                        }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj0 + k));
+                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj1 + k));
+                            if constexpr (Row0Ones) {
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[0] + k),
+                                                   _mm256_xor_si256(x0, x1));
+                            }
+                            const __m256i ln0 = _mm256_and_si256(x0, mask_0f);
+                            const __m256i hn0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                            const __m256i ln1 = _mm256_and_si256(x1, mask_0f);
+                            const __m256i hn1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+                            for (int m = 0; m < 2; ++m) {
+                                const __m256i p0 = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo0[m], ln0),
+                                    _mm256_shuffle_epi8(hi0[m], hn0));
+                                const __m256i p1 = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo1[m], ln1),
+                                    _mm256_shuffle_epi8(hi1[m], hn1));
+                                _mm256_store_si256(
+                                    reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k),
+                                    _mm256_xor_si256(p0, p1));
+                            }
+                        }
+                        j += 2u;
+                    } else if (j < num_src) {
+                        const uint8_t* s0 = srcs[j] + cur;
+                        __m256i lo_tbl[2], hi_tbl[2];
+                        for (int m = 0; m < 2; ++m) {
+                            const uint8_t c =
+                                row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                            lo_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                            hi_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
+                        }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
+                            if constexpr (Row0Ones) {
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[0] + k), x);
+                            }
+                            const __m256i ln = _mm256_and_si256(x, mask_0f);
+                            const __m256i hn = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
+                            for (int m = 0; m < 2; ++m) {
+                                const __m256i prod = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo_tbl[m], ln),
+                                    _mm256_shuffle_epi8(hi_tbl[m], hn));
+                                _mm256_store_si256(
+                                    reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k), prod);
+                            }
+                        }
+                        ++j;
+                    } else {
+                        const __m256i z = _mm256_setzero_si256();
+                        for (int r = 0; r < Rows; ++r) {
+                            for (size_t k = 0u; k < tlen; k += 32u) {
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k), z);
+                            }
+                        }
+                    }
+
+                    for (; j + 1u < num_src; j += 2u) {
+                        const uint8_t* sj0 = srcs[j] + cur;
+                        const uint8_t* sj1 = srcs[j + 1u] + cur;
+                        __m256i lo0[2], hi0[2], lo1[2], hi1[2];
+                        for (int m = 0; m < 2; ++m) {
+                            const uint8_t c0 =
+                                row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                            const uint8_t c1 =
+                                row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + (j + 1u)];
+                            lo0[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c0].lo);
+                            hi0[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c0].hi);
+                            lo1[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c1].lo);
+                            hi1[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c1].hi);
+                        }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj0 + k));
+                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj1 + k));
+                            if constexpr (Row0Ones) {
+                                auto* a0p = reinterpret_cast<__m256i*>(acc_tile[0] + k);
+                                _mm256_store_si256(
+                                    a0p, _mm256_xor_si256(_mm256_load_si256(a0p),
+                                                          _mm256_xor_si256(x0, x1)));
+                            }
+                            const __m256i ln0 = _mm256_and_si256(x0, mask_0f);
+                            const __m256i hn0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                            const __m256i ln1 = _mm256_and_si256(x1, mask_0f);
+                            const __m256i hn1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+                            for (int m = 0; m < 2; ++m) {
+                                auto* ap = reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k);
+                                const __m256i p0 = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo0[m], ln0),
+                                    _mm256_shuffle_epi8(hi0[m], hn0));
+                                const __m256i p1 = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo1[m], ln1),
+                                    _mm256_shuffle_epi8(hi1[m], hn1));
+                                _mm256_store_si256(
+                                    ap, _mm256_xor_si256(_mm256_load_si256(ap),
+                                                         _mm256_xor_si256(p0, p1)));
+                            }
+                        }
+                    }
+
+                    for (; j < num_src; ++j) {
+                        const uint8_t* sj = srcs[j] + cur;
+                        __m256i lo_tbl[2], hi_tbl[2];
+                        for (int m = 0; m < 2; ++m) {
+                            const uint8_t c =
+                                row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                            lo_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                            hi_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
+                        }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + k));
+                            if constexpr (Row0Ones) {
+                                auto* a0p = reinterpret_cast<__m256i*>(acc_tile[0] + k);
+                                _mm256_store_si256(a0p, _mm256_xor_si256(_mm256_load_si256(a0p), x));
+                            }
+                            const __m256i ln = _mm256_and_si256(x, mask_0f);
+                            const __m256i hn = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
+                            for (int m = 0; m < 2; ++m) {
+                                auto* ap = reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k);
+                                const __m256i prod = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo_tbl[m], ln),
+                                    _mm256_shuffle_epi8(hi_tbl[m], hn));
+                                _mm256_store_si256(ap, _mm256_xor_si256(_mm256_load_si256(ap), prod));
+                            }
+                        }
+                    }
+
+                    for (int r = 0; r < Rows; ++r) {
+                        uint8_t* dr = dsts[r] + cur;
+                        for (size_t k = 0u; k < tlen; k += 32u) {
+                            _mm256_storeu_si256(
+                                reinterpret_cast<__m256i*>(dr + k),
+                                _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_tile[r] + k)));
+                        }
+                    }
+                    pos += tlen;
+                }
+            } else {
+                // kMulRows >= 3 (<4, true> and <4, false>), len <= 4096 B (cache-resident & sub-512 B / odd-S chunks):
+                // 512 B j-outer cache tile wrapping a fused-seed 2-Vec (64 B = 2xYMM) inner loop
+                // (<= 14/16 YMMs live => 0 spills).
+                for (; pos + 64u <= len; ) {
+                    const size_t rem_vec = (len - pos) & ~size_t{63u};
+                    const size_t tlen = (rem_vec < kTileBytes) ? rem_vec : kTileBytes;
+                    const size_t cur = offset + pos;
+
+                    uint32_t j = j_start;
+                    if (col0_is_ones) {
+                        const uint8_t* s0 = srcs[0] + cur;
+                        if (j < num_src) {
+                            const uint8_t* s1 = srcs[j] + cur;
+                            __m256i lo_tbl[kMulRows];
+                            __m256i hi_tbl[kMulRows];
+                            for (int m = 0; m < kMulRows; ++m) {
+                                const uint8_t c =
+                                    row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                                lo_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                                hi_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
+                            }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                            for (size_t k = 0u; k < tlen; k += 64u) {
+                                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
+                                const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + k));
+                                if constexpr (Row0Ones) {
+                                    _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[0] + k),
+                                                       _mm256_xor_si256(v0, x0));
+                                }
+                                const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
+                                const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                                for (int m = 0; m < kMulRows; ++m) {
+                                    const __m256i p0 = _mm256_xor_si256(
+                                        _mm256_shuffle_epi8(lo_tbl[m], lo0),
+                                        _mm256_shuffle_epi8(hi_tbl[m], hi0));
+                                    _mm256_store_si256(
+                                        reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k),
+                                        _mm256_xor_si256(v0, p0));
+                                }
+
+                                const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k + 32u));
+                                const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + k + 32u));
+                                if constexpr (Row0Ones) {
+                                    _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[0] + k + 32u),
+                                                       _mm256_xor_si256(v1, x1));
+                                }
+                                const __m256i lo1 = _mm256_and_si256(x1, mask_0f);
+                                const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+                                for (int m = 0; m < kMulRows; ++m) {
+                                    const __m256i p1 = _mm256_xor_si256(
+                                        _mm256_shuffle_epi8(lo_tbl[m], lo1),
+                                        _mm256_shuffle_epi8(hi_tbl[m], hi1));
+                                    _mm256_store_si256(
+                                        reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k + 32u),
+                                        _mm256_xor_si256(v1, p1));
+                                }
+                            }
+                            ++j;
+                        } else {
+                            for (size_t k = 0u; k < tlen; k += 64u) {
+                                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
+                                const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k + 32u));
+                                for (int r = 0; r < Rows; ++r) {
+                                    _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k), v0);
+                                    _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[r] + k + 32u), v1);
+                                }
+                            }
+                        }
+                    } else if (j < num_src) {
+                        const uint8_t* s0 = srcs[j] + cur;
+                        __m256i lo_tbl[kMulRows];
+                        __m256i hi_tbl[kMulRows];
+                        for (int m = 0; m < kMulRows; ++m) {
+                            const uint8_t c =
+                                row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
+                            lo_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                            hi_tbl[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
+                        }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (size_t k = 0u; k < tlen; k += 64u) {
+                            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k));
+                            if constexpr (Row0Ones) {
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[0] + k), x0);
+                            }
+                            const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
+                            const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                            for (int m = 0; m < kMulRows; ++m) {
+                                const __m256i p0 = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo_tbl[m], lo0),
+                                    _mm256_shuffle_epi8(hi_tbl[m], hi0));
+                                _mm256_store_si256(
+                                    reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k), p0);
+                            }
+
+                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + k + 32u));
+                            if constexpr (Row0Ones) {
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(acc_tile[0] + k + 32u), x1);
+                            }
+                            const __m256i lo1 = _mm256_and_si256(x1, mask_0f);
+                            const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+                            for (int m = 0; m < kMulRows; ++m) {
+                                const __m256i p1 = _mm256_xor_si256(
+                                    _mm256_shuffle_epi8(lo_tbl[m], lo1),
+                                    _mm256_shuffle_epi8(hi_tbl[m], hi1));
+                                _mm256_store_si256(
+                                    reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k + 32u), p1);
+                            }
+                        }
+                        ++j;
                     } else {
                         const __m256i z = _mm256_setzero_si256();
                         for (int r = 0; r < Rows; ++r) {
@@ -985,7 +1412,8 @@ struct Avx2LutOps {
                             }
                         }
                     }
-                    for (uint32_t j = j_start; j < num_src; ++j) {
+
+                    for (; j < num_src; ++j) {
                         const uint8_t* sj = srcs[j] + cur;
                         __m256i lo_tbl[kMulRows];
                         __m256i hi_tbl[kMulRows];
@@ -1002,31 +1430,37 @@ struct Avx2LutOps {
 #endif
                         for (size_t k = 0u; k < tlen; k += 64u) {
                             const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + k));
-                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + k + 32u));
                             if constexpr (Row0Ones) {
                                 auto* a0p0 = reinterpret_cast<__m256i*>(acc_tile[0] + k);
-                                auto* a0p1 = reinterpret_cast<__m256i*>(acc_tile[0] + k + 32u);
                                 _mm256_store_si256(a0p0, _mm256_xor_si256(_mm256_load_si256(a0p0), x0));
-                                _mm256_store_si256(a0p1, _mm256_xor_si256(_mm256_load_si256(a0p1), x1));
                             }
                             const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
                             const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
-                            const __m256i lo1 = _mm256_and_si256(x1, mask_0f);
-                            const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
                             for (int m = 0; m < kMulRows; ++m) {
                                 auto* ap0 = reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k);
-                                auto* ap1 = reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k + 32u);
                                 const __m256i p0 = _mm256_xor_si256(
                                     _mm256_shuffle_epi8(lo_tbl[m], lo0),
                                     _mm256_shuffle_epi8(hi_tbl[m], hi0));
+                                _mm256_store_si256(ap0, _mm256_xor_si256(_mm256_load_si256(ap0), p0));
+                            }
+
+                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + k + 32u));
+                            if constexpr (Row0Ones) {
+                                auto* a0p1 = reinterpret_cast<__m256i*>(acc_tile[0] + k + 32u);
+                                _mm256_store_si256(a0p1, _mm256_xor_si256(_mm256_load_si256(a0p1), x1));
+                            }
+                            const __m256i lo1 = _mm256_and_si256(x1, mask_0f);
+                            const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+                            for (int m = 0; m < kMulRows; ++m) {
+                                auto* ap1 = reinterpret_cast<__m256i*>(acc_tile[kMulStart + m] + k + 32u);
                                 const __m256i p1 = _mm256_xor_si256(
                                     _mm256_shuffle_epi8(lo_tbl[m], lo1),
                                     _mm256_shuffle_epi8(hi_tbl[m], hi1));
-                                _mm256_store_si256(ap0, _mm256_xor_si256(_mm256_load_si256(ap0), p0));
                                 _mm256_store_si256(ap1, _mm256_xor_si256(_mm256_load_si256(ap1), p1));
                             }
                         }
                     }
+
                     for (int r = 0; r < Rows; ++r) {
                         uint8_t* dr = dsts[r] + cur;
                         for (size_t k = 0u; k < tlen; k += 64u) {
@@ -1042,59 +1476,6 @@ struct Avx2LutOps {
                 }
             }
 
-            for (; pos + 64u <= len; pos += 64u) {
-                const size_t cur = offset + pos;
-                __m256i a0[Rows], a1[Rows];
-                if (col0_is_ones) {
-                    const uint8_t* s0 = srcs[0] + cur;
-                    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0));
-                    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + 32u));
-                    for (int r = 0; r < Rows; ++r) {
-                        a0[r] = v0;
-                        a1[r] = v1;
-                    }
-                } else {
-                    const __m256i z = _mm256_setzero_si256();
-                    for (int r = 0; r < Rows; ++r) {
-                        a0[r] = z;
-                        a1[r] = z;
-                    }
-                }
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#elif defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
-                for (uint32_t j = j_start; j < num_src; ++j) {
-                    const uint8_t* sj = srcs[j] + cur;
-                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj));
-                    const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sj + 32u));
-                    if constexpr (Row0Ones) {
-                        a0[0] = _mm256_xor_si256(a0[0], x0);
-                        a1[0] = _mm256_xor_si256(a1[0], x1);
-                    }
-                    const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
-                    const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
-                    const __m256i lo1 = _mm256_and_si256(x1, mask_0f);
-                    const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
-                    for (int m = 0; m < kMulRows; ++m) {
-                        const uint8_t c =
-                            row_major_mat[static_cast<size_t>(kMulStart + m) * num_src + j];
-                        const __m256i tbl_lo = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
-                        a0[kMulStart + m] = _mm256_xor_si256(a0[kMulStart + m], _mm256_shuffle_epi8(tbl_lo, lo0));
-                        a1[kMulStart + m] = _mm256_xor_si256(a1[kMulStart + m], _mm256_shuffle_epi8(tbl_lo, lo1));
-                        const __m256i tbl_hi = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
-                        a0[kMulStart + m] = _mm256_xor_si256(a0[kMulStart + m], _mm256_shuffle_epi8(tbl_hi, hi0));
-                        a1[kMulStart + m] = _mm256_xor_si256(a1[kMulStart + m], _mm256_shuffle_epi8(tbl_hi, hi1));
-                    }
-                }
-                for (int r = 0; r < Rows; ++r) {
-                    uint8_t* dr = dsts[r] + cur;
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr), a0[r]);
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr + 32u), a1[r]);
-                }
-            }
-
             for (; pos + 32u <= len; pos += 32u) {
                 const size_t cur = offset + pos;
                 __m256i a0[Rows];
@@ -1105,6 +1486,11 @@ struct Avx2LutOps {
                     const __m256i z = _mm256_setzero_si256();
                     for (int r = 0; r < Rows; ++r) a0[r] = z;
                 }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
                 for (uint32_t j = j_start; j < num_src; ++j) {
                     const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[j] + cur));
                     if constexpr (Row0Ones) a0[0] = _mm256_xor_si256(a0[0], x0);

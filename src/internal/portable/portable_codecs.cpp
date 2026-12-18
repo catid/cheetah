@@ -530,15 +530,28 @@ public:
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
         }
 
-        const size_t target_cb =
-            (shard_bytes <= size_t{4096u})
-                ? size_t{4096u}
-                : ((static_cast<uint64_t>(cfg_.N) * static_cast<uint64_t>(shard_bytes) <= uint64_t{1572864u})
-                       ? size_t{8192u}
-                       : size_t{16384u});
-        const size_t cb = (shard_bytes > size_t{4096u})
-                              ? std::max<size_t>(static_cast<size_t>(cfg_.chunk_bytes), target_cb)
-                              : static_cast<size_t>(cfg_.chunk_bytes);
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        const bool is_avx2_kt = (kt_ == &get_portable_kernels_avx2());
+#else
+        constexpr bool is_avx2_kt = false;
+#endif
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64)) && \
+    defined(CHEETAH_HAS_AVX512_PORTABLE)
+        const bool is_avx512_kt = (kt_ == &get_portable_kernels_avx512());
+#else
+        constexpr bool is_avx512_kt = false;
+#endif
+        const uint64_t stripe_bytes =
+            static_cast<uint64_t>(cfg_.N) * static_cast<uint64_t>(shard_bytes);
+        size_t target_cb = static_cast<size_t>(cfg_.chunk_bytes);
+        if (is_avx512_kt && shard_bytes > size_t{4096u}) {
+            target_cb = (stripe_bytes <= uint64_t{1572864u}) ? size_t{8192u} : size_t{16384u};
+        } else if (is_avx2_kt && (cfg_.M <= 4u || cfg_.K > 11u) && shard_bytes > size_t{4096u} && stripe_bytes > uint64_t{1572864u}) {
+            // 9 * 512 B = 4608 B: keeps 10 * 4.5 KiB = 45 KiB < 48 KiB L1D across 2-pass RS(10+6)
+            // while routing DRAM-resident (> 1.5 MiB) stripes to the 1-stream k+=32u 512 B tile.
+            target_cb = size_t{4608u};
+        }
+        const size_t cb = std::max<size_t>(static_cast<size_t>(cfg_.chunk_bytes), target_cb);
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
