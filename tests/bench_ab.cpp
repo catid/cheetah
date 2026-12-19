@@ -27,6 +27,10 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 #include "core/codec_api.hpp"
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"

@@ -12046,8 +12046,10 @@ struct Regime2BTowerLCH32::Impl {
         const bool can_zc_in = (T >= 2u && kt->loc_ops != nullptr);
         const bool can_zc_out = (T >= 2u && active_ds_ops() != nullptr &&
                                  stage_tier_in_block(0u, 0u, t_dim) == StageTier::GF2p32);
-        static_assert(alignof(SpinBarrier) <= 128u && sizeof(SpinBarrier) <= 256u &&
-                      alignof(PrivReduceCtx) <= 128u && sizeof(PrivReduceCtx) <= 512u,
+        static_assert(alignof(SpinBarrier) <= 128u && sizeof(SpinBarrier) <= 512u &&
+                      alignof(PrivReduceCtx) <= 128u && sizeof(PrivReduceCtx) <= 512u &&
+                      (alignof(SpinBarrier) + sizeof(SpinBarrier) +
+                       alignof(PrivReduceCtx) + sizeof(PrivReduceCtx)) <= kPrivPrefixBytes,
                       "Aligned SpinBarrier + PrivReduceCtx fit inside 16 KiB priv_buf prefix");
         constexpr uintptr_t kBarAlign = alignof(SpinBarrier);
         constexpr uintptr_t kCtxAlign = alignof(PrivReduceCtx);
