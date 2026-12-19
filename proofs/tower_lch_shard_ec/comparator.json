@@ -23,9 +23,26 @@
     "TowerLchShardEc.degreeGradedBasis_top_coeffs_zero_iff",
     "TowerLchShardEc.highRate_zero_tail_degree_iff",
     "TowerLchShardEc.nonvacuous_tower_phiLCH16_and_phiLCH32",
-    "TowerLchShardEc.nonvacuous_shard_ec_moebius_and_zero_tail_gf256"
+    "TowerLchShardEc.nonvacuous_shard_ec_moebius_and_zero_tail_gf256",
+    "TowerLchShardEc.schechter_normalizedCauchy_inv_and_merged_repair",
+    "TowerLchShardEc.normalizedCauchy_row0_col0_mds_and_dual_weights",
+    "TowerLchShardEc.shortened_punctured_mds_and_schur_rmw",
+    "TowerLchShardEc.lch_butterflies_f4_radix4_and_deferred_shear",
+    "TowerLchShardEc.novelBasis_zeroMul_formal_derivative",
+    "TowerLchShardEc.lch_block_sum_and_zero_padding_alg5_recovery",
+    "TowerLchShardEc.pascal_shift_0x11D_0x11B_and_toom25_gf32",
+    "TowerLchShardEc.transposed_cauchy_recovery_and_char2_sq_norm",
+    "TowerLchShardEc.coupled_projection_check_overlap_ceiling",
+    "TowerLchShardEc.binary_subspace_group_loss_rank_reduction",
+    "TowerLchShardEc.narrow_prefix_annihilated_moments_and_hankel",
+    "TowerLchShardEc.multiLane_adversarial_fallback_step_and_prefix_retention",
+    "TowerLchShardEc.char2_frobenius_newton_and_subfield_gcd_split"
   ],
   "definition_names": [],
-  "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
   "enable_nanoda": true
 }
