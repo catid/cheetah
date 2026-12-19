@@ -931,6 +931,9 @@ struct PuBatchEntryArgs {
     uint8_t granularity;
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
 CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e) noexcept {
     UpdateWorkspaceView ws_view{};
     const CheetahResult vrc = validate_and_carve_update_batch(

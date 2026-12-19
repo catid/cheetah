@@ -298,10 +298,10 @@ public:
 
 private:
     static constexpr uint32_t kAbortedBit = 0x80000000u;
+    uint32_t expected_;
     alignas(kCacheLineBytes) std::atomic<uint32_t> arrived_{0};
     alignas(kCacheLineBytes) std::atomic<uint32_t> generation_{0};
-    alignas(64) std::atomic<uint32_t> waiters_{0};
-    uint32_t expected_;
+    alignas(kCacheLineBytes) std::atomic<uint32_t> waiters_{0};
 };
 
 // ============================================================================

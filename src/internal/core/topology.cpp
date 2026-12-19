@@ -1768,6 +1768,9 @@ const char* SpinBarrierAborted::what() const noexcept {
     return "SpinBarrier aborted";
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
 bool SpinBarrier::try_arrive_and_wait() noexcept {
     if (expected_ <= 1u) {
         return (generation_.load(std::memory_order_acquire) & kAbortedBit) == 0u;
@@ -2368,6 +2371,9 @@ PinnedThreadPool::~PinnedThreadPool() {
     restore_caller_affinity();
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
 void PinnedThreadPool::worker_loop(uint32_t tid,
                                    bool pin_caller_thread,
                                    int initial_caller_cpu,
@@ -2413,6 +2419,7 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 # endif
 #endif
+#if !defined(__linux__)
     const bool oversub_pool = (num_threads_ > online_cpus_);
     const bool full_machine_pool = (num_threads_ >= online_cpus_);
     const uint64_t eff_spin_window =
@@ -2421,6 +2428,7 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
     const uint64_t worker_yield_after_ns =
         worker_pinning_ok ? spin_window
                           : (oversub_pool ? 3000ULL : (full_machine_pool ? 35000ULL : eff_spin_window));
+#endif
     slot.pinning_ok.store(worker_pinning_ok ? uint8_t{1u} : uint8_t{0u},
                           std::memory_order_relaxed);
     slot.last_cpu.store(current_cpu_id(), std::memory_order_relaxed);
@@ -2436,6 +2444,23 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
         bool woke = (slot.wake_epoch.load(std::memory_order_acquire) != seen_epoch);
         if (!woke && !skip_next_spin) {
             const uint64_t t_start = read_spin_clock_ns();
+#if defined(__linux__)
+            for (;;) {
+                for (int s = 0; s < kSpinCheckChunk; ++s) {
+                    if (slot.wake_epoch.load(std::memory_order_acquire) != seen_epoch) {
+                        woke = true;
+                        break;
+                    }
+                    cpu_relax();
+                }
+                if (woke) {
+                    break;
+                }
+                if ((read_spin_clock_ns() - t_start) >= spin_window) {
+                    break;
+                }
+            }
+#else
             uint64_t elapsed_ns = 0ULL;
             for (;;) {
                 if (!worker_pinning_ok && elapsed_ns >= worker_yield_after_ns) {
@@ -2456,6 +2481,7 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
                     break;
                 }
             }
+#endif
         }
         skip_next_spin = false;
         if (!woke) {
@@ -2568,6 +2594,9 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
     }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
 void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
                                               ErasedSubsetTaskFn fn,
                                               void* user_data) {
@@ -2715,6 +2744,19 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
                     cur = slot.done_epoch.load(std::memory_order_acquire);
                 }
                 if (cur != target) {
+#if defined(__linux__)
+                    const uint64_t spin_window = waiter_spin_window_ns();
+                    const uint64_t t_start = read_spin_clock_ns();
+                    while (cur != target) {
+                        for (uint32_t s = 0u; cur != target && s < kDoneFastChunk; ++s) {
+                            cpu_relax();
+                            cur = slot.done_epoch.load(std::memory_order_acquire);
+                        }
+                        if (cur == target || (read_spin_clock_ns() - t_start) >= spin_window) {
+                            break;
+                        }
+                    }
+#else
                     const bool is_pinned = pinning_ok_.load(std::memory_order_relaxed);
                     const bool oversub_disp = !is_pinned && (nt > online_cpus_);
                     const bool full_machine_disp = !is_pinned && (nt >= online_cpus_);
@@ -2745,6 +2787,7 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
                             break;
                         }
                     }
+#endif
                 }
             }
             if (cur != target) {

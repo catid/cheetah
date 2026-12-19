@@ -632,18 +632,29 @@ public:
 #else
         constexpr bool is_avx512_kt = false;
 #endif
+        const size_t eff_threads =
+            (pool != nullptr && pool->num_threads() > 1u)
+                ? static_cast<size_t>(pool->num_threads())
+                : size_t{1u};
+        const size_t per_thread_bytes = shard_bytes / eff_threads;
         const bool stripe_exceeds_1536k =
             (cfg_.N > 0u) &&
             (static_cast<uint64_t>(shard_bytes) >
              (uint64_t{1572864u} / static_cast<uint64_t>(cfg_.N)));
+        // Once a wide-K (K > 11, e.g. RS(16+4) at S >= 64 KiB => 1.25 MiB) stripe exceeds
+        // modern x86 1 MiB (16-way, 64 KiB way-strided) L2 capacity with > 4 KiB per worker,
+        // route AVX2 decode to the 1-pass 4608 B (9 * 512 B j-outer L1D tile) schedule while
+        // keeping RS(10+6) 64 KiB (1.0 MiB, K = 10 <= 11) and MT sub-4 KiB slices on 2-pass L1D.
+        const bool wide_stripe_exceeds_1024k =
+            (cfg_.N > 0u) && (cfg_.K > 11u) && (per_thread_bytes > size_t{4096u}) &&
+            (static_cast<uint64_t>(shard_bytes) >
+             (uint64_t{1048576u} / static_cast<uint64_t>(cfg_.N)));
         size_t target_cb = s.tile_cap;
         if (is_avx512_kt && shard_bytes > size_t{4096u}) {
             target_cb = !stripe_exceeds_1536k ? size_t{8192u} : size_t{16384u};
-        } else if (is_avx2_kt && ((ed == 0u && ep <= 4u) || ed == 1u || cfg_.K > 11u) &&
-                   shard_bytes > size_t{4096u} && stripe_exceeds_1536k) {
-            // Route wide-K (K > 11) or single-pass DRAM-resident (> 1.5 MiB) AVX2 decode stripes
-            // to the 4608 B (9 * 512 B > 4096 B) 1-stream k += 32u tile while keeping 2-pass low-K
-            // stripes (e.g. RS(10+6)) at 4096 B so 10 * 4 KiB stays L1D-resident.
+        } else if (is_avx2_kt && shard_bytes > size_t{4096u} &&
+                   (wide_stripe_exceeds_1024k ||
+                    ((((ed == 0u && ep <= 4u) || ed == 1u) || cfg_.K > 11u) && stripe_exceeds_1536k))) {
             target_cb = size_t{4608u};
         }
         const size_t cb = std::max<size_t>(s.tile_cap, target_cb);
@@ -710,7 +721,9 @@ public:
             // x86 stripes with nsrc > 11u) so wide-K power-of-2-strided Direct8 stripes stream
             // DRAM/L3 once in a single multi-row gf8_matmul_4out pass instead of re-reading evicted lines.
             const bool x86_cold_wide =
-                (is_avx2_kt || is_avx512_kt) && stripe_exceeds_1536k && (nsrc > 11u);
+                (nsrc > 11u) &&
+                (((is_avx2_kt || is_avx512_kt) && stripe_exceeds_1536k) ||
+                 (is_avx2_kt && wide_stripe_exceeds_1024k));
             const bool p0_survives = (surv_par[0] == 0u) && (nsrc <= 64u) && !x86_cold_wide;
             const uint32_t r_first = p0_survives ? 1u : 0u;
             for (uint32_t r = r_first; r < ed; ++r) {

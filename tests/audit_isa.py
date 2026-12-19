@@ -2613,7 +2613,7 @@ cheetah_avx512.o:     file format elf64-x86-64
                             if not le_sys:
                                 failures.append(f"P1-6c FALSE NEGATIVE ({sys_nm} escaped linked {leaf_t} Mach-O dylib)")
                         lipo_bin = shutil.which("llvm-lipo-20") or shutil.which("llvm-lipo") or shutil.which("lipo")
-                    if lipo_bin:
+                        if lipo_bin:
                             sx_clean = Path(td) / f"p16c_{sys_nm}_x86.s"
                             sx_clean.write_text(".text\n.globl _leaf_fn\n_leaf_fn:\n  ret\n", encoding="utf-8")
                             ox_clean = Path(td) / f"p16c_{sys_nm}_x86.o"
@@ -2686,7 +2686,7 @@ cheetah_avx512.o:     file format elf64-x86-64
                             failures.append(f"P1-7d FALSE NEGATIVE (x86-64 MH_OBJECT {bad_sec_spec} escaped object audit)")
 
                         lipo_bin = shutil.which("llvm-lipo-20") or shutil.which("llvm-lipo") or shutil.which("lipo")
-                    if lipo_bin:
+                        if lipo_bin:
                             du_p = Path(td) / f"libp17d_{bad_tag}_univ.dylib"
                             subprocess.run([lipo_bin, "-create", "-output", str(du_p), str(da_p), str(dx_p)], check=True)
                             for u_arch in ("arm64", "x86_64"):
@@ -2742,7 +2742,7 @@ cheetah_avx512.o:     file format elf64-x86-64
                             failures.append(f"P1-8 FALSE NEGATIVE (x86-64 Mach-O C function `{fn_nm}` escaped linked audit)")
 
                         lipo_bin = shutil.which("llvm-lipo-20") or shutil.which("llvm-lipo") or shutil.which("lipo")
-                    if lipo_bin:
+                        if lipo_bin:
                             du18 = Path(td) / f"libp18_{fn_nm}_univ.dylib"
                             subprocess.run([lipo_bin, "-create", "-output", str(du18), str(da18), str(dx18)], check=True)
                             for u_arch in ("arm64", "x86_64"):
