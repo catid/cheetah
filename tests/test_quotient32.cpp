@@ -2387,7 +2387,7 @@ void test_wave1_c3a_c3b_c3c(const std::vector<IsaEntry>& isas,
     {
         const uint32_t K = 4096u, M = 64u, N = K + M;
         const size_t kDriverBScratch = 262144u;  // 16384B prefix + 15 * 16384B pairs (16 workers)
-        AlignedBuffer scratch = allocate_aligned_buffer(kDriverBScratch, false, false);
+        AlignedBuffer scratch = allocate_aligned_buffer(kDriverBScratch + 64u, false, false);
 
         Regime2BTowerLCH32 ref_codec(make_regime2b32_config(N, K, 1u, 4096u), isas[0].kt);
         Regime2BTowerLCH32 best_codec(make_regime2b32_config(N, K, 16u, 4096u), best_kt);
@@ -2407,7 +2407,8 @@ void test_wave1_c3a_c3b_c3c(const std::vector<IsaEntry>& isas,
 
             CodecWorkspace ws = make_workspace(best_codec, S, false, false);
 
-            // Test both power-of-2 AND non-power-of-2 worker counts up to W=16!
+            // Test both power-of-2 AND non-power-of-2 worker counts up to W=16,
+            // alternating 0 mod 128 and 64 mod 128 scratch alignment (Apple 128B SpinBarrier check)!
             const std::vector<uint32_t> worker_counts =
                 san ? std::vector<uint32_t>{2u, 3u, 5u, 8u} : std::vector<uint32_t>{2u, 3u, 5u, 8u, 16u};
             for (uint32_t W : worker_counts) {
@@ -2417,9 +2418,10 @@ void test_wave1_c3a_c3b_c3c(const std::vector<IsaEntry>& isas,
                 }
                 PinnedThreadPool w_pool(w_cpus, &eff_topo, false);
                 for (uint32_t r = 0u; r < M; ++r) std::memset(pptrs[r], 0xA5, S);
+                uint8_t* scratch_ptr = static_cast<uint8_t*>(scratch.ptr) + ((W & 1u) != 0u ? size_t{64u} : size_t{0u});
                 CHECK(best_codec.encode_private_reduce_with_scratch(
                           dptrs.data(), pptrs.data(), S, ws,
-                          scratch.ptr, kDriverBScratch, &w_pool) == CodecStatus::Ok);
+                          scratch_ptr, kDriverBScratch, &w_pool) == CodecStatus::Ok);
                 for (uint32_t r = 0u; r < M; ++r) {
                     CHECK(std::memcmp(pptrs[r], orig.ptrs[K + r], S) == 0);
                 }

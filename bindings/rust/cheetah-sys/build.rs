@@ -594,6 +594,16 @@ fn main() {
             if is_apple_os {
                 if probe_cxx_flags(
                     &src_root,
+                    &[
+                        "-march=armv8-a+simd+nosve+nocrypto+nosha3",
+                        "-mcpu=generic+nosve+nocrypto+nosha3",
+                    ],
+                    is_clang_cl,
+                ) {
+                    arm64_base_flags.push("-march=armv8-a+simd+nosve+nocrypto+nosha3");
+                    arm64_base_flags.push("-mcpu=generic+nosve+nocrypto+nosha3");
+                } else if probe_cxx_flags(
+                    &src_root,
                     &["-mcpu=generic+nosve+nocrypto+nosha3"],
                     is_clang_cl,
                 ) {
@@ -622,6 +632,17 @@ fn main() {
             {
                 if is_apple_os {
                     if probe_cxx_flags(
+                        &src_root,
+                        &[
+                            "-march=armv8-a+simd+nosve+nocrypto+sha3",
+                            "-mcpu=generic+nosve+nocrypto+sha3",
+                        ],
+                        is_clang_cl,
+                    ) {
+                        has_arm64_sha3 = true;
+                        arm64_sha3_flags.push("-march=armv8-a+simd+nosve+nocrypto+sha3");
+                        arm64_sha3_flags.push("-mcpu=generic+nosve+nocrypto+sha3");
+                    } else if probe_cxx_flags(
                         &src_root,
                         &["-mcpu=generic+nosve+nocrypto+sha3"],
                         is_clang_cl,
