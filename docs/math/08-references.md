@@ -45,6 +45,8 @@
   Peter L. Montgomery, *"Speeding the Pollard and Elliptic Curve Methods of Factorization,"* Mathematics of Computation, vol. 48, no. 177, pp. 243–264, 1987 (Section 10.3.1). [DOI: 10.1090/S0025-5718-1987-0866113-7](https://doi.org/10.1090/S0025-5718-1987-0866113-7)
 - <a id="ref-vzgg2013"></a>**Half-GCD & Fast Polynomial Arithmetic:**
   Joachim von zur Gathen and Jürgen Gerhard, *Modern Computer Algebra* (3rd ed.), Chapter 11 (Algorithm 11.4, Fast Euclidean Algorithm), Cambridge University Press, 2013. [DOI: 10.1017/CBO9781139856065](https://doi.org/10.1017/CBO9781139856065)
+- <a id="ref-reid2026"></a>**Direct $`\mathbb{F}_{2^8}`$ SIMD & Incremental Parity-Update Kernel Optimizations:**
+  Correspondence with Jeff Reid (`jeffareid@jeffareid.net`), 2026 (single-pass `R = 1, 2, 5, 7` GFNI & non-GFNI `AVX-512` matmuls, zero-spill `AVX2` `VPSHUFB` cache tiling, and register-hoisted read-modify-write parity updates).
 
 ---
 

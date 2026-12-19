@@ -4,6 +4,14 @@ All notable changes to Cheetah-RS are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-19
+
+### Performance
+- **Single-Pass `R = 1, 2, 5, 7` Direct `AVX-512+GFNI` & Non-GFNI `AVX-512` Kernels (`0` wire/ABI changes):** 256-byte (`4×ZMM`) `VPTERNLOGQ` XOR for `R = 1` with branchless single-source RMW fastpath, pretransposed `Col0Ones` 1-pass `R = 2` (256 B) and `R = 5, 7` (128 B, warm + cold-DRAM non-temporal streaming) GFNI kernels, paired-ZMM `<5..7, 2>` non-GFNI `AVX-512` dispatch, and 2 KiB L1D syndrome staging in `Regime0DirectGF256::decode` for `K > 64`.
+- **Zero-Spill 2-Vec / 4-Vec `AVX2` `VPSHUFB` Kernels:** Register-resident 128-byte (4-Vec) and 64-byte (2-Vec) inner loops with 512-byte `j`-outer L1D cache tiling (`0` hot-loop YMM spills across GCC-13 & Clang-20 `-O2`/`-O3`), lifting `AVX2` direct encoding and incremental parity updates across warm cache and cold DRAM.
+- **Register-Hoisted Incremental Parity Updates (`0 B` workspace):** Hoists GFNI bit-matrices across `1..4` updates per fused pass, adds zero-stack in-place `AVX-512`/`AVX2` read-modify-write MAC kernels, and fuses wide `GF(2^16)`/`GF(2^32)` tail rows (`update_parity*` up to **`+49%..+80%`** on `10+6`, `16+4`, and `32+32` odd-`S`, reaching **`1.67 TB/s`** on `10+6 1 MiB 8T`).
+- **Compiler Codegen Hardening:** Scoped 64-byte function alignment to Regime 0 `AVX-512` TUs and enforced compile-time row/vector unrolling so genuine `-O2` builds sustain `0` ZMM/YMM hot-loop spills across GCC-13 and Clang-20. *(Attribution: Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`.)*
+
 ### Added
 - **Plain 512-bit AVX-512F/BW/VL portable backend (`CHEETAH_ISA_AVX512 = 7`)** without GFNI/VBMI requirements (expanding Cheetah-RS to **7 CPU ISAs**: `AVX512_GFNI`, `AVX2_GFNI`, `AVX512`, `AVX2`, `SSSE3`, `NEON`, `SCALAR`), using split-nibble ZMM lookup tables (`split_nibble_tables.hpp`, `vec_ops_avx512.hpp`, `kernels_avx512.cpp`) across all engines and Shard-EC.
 - **Unified Reduced Quotient Locator & Cropped Shifted Bulk Inverse Transform** across `GF256_LCH`, `PhiLCH16`, and `PhiLCH32`, reducing HighRate Alg-5 bulk decode transform complexity from `O(K log T)` to `O(K(1 + log q))` with exact displaced-subcoset shift handling and outside-parity recovery.
