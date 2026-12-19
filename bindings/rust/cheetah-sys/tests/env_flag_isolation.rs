@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,7 +10,7 @@ mod guard {
 }
 
 #[test]
-fn rejects_unsafe_arm64_and_x86_env_overrides_including_cppflags() {
+fn rejects_disallowed_arm64_and_x86_env_overrides_including_cppflags() {
     let target = "aarch64-unknown-linux-gnu";
     let host = Some("aarch64-unknown-linux-gnu");
     let bad_cases: &[(&[(&str, &str)], &str)] = &[
@@ -28,7 +29,7 @@ fn rejects_unsafe_arm64_and_x86_env_overrides_including_cppflags() {
         (&[("CXXFLAGS", "-mcpu apple-m4")], "space-sep mcpu"),
         (&[("CXXFLAGS", "-flto=thin")], "flto=thin"),
         (&[("CXXFLAGS", "-mavx2")], "mavx2"),
-        // Astra R2 P0-3 demonstrated bypasses:
+        // Additional compiler driver forwarding and flag-syntax checks:
         (&[("CXXFLAGS", "-Xclang -target-feature -Xclang +sha3")], "Xclang space +sha3"),
         (&[("CXXFLAGS", "-Xclang=-target-feature -Xclang=+sha3")], "Xclang eq +sha3"),
         (&[("CXXFLAGS", "-Xclang -target-cpu -Xclang apple-m1")], "Xclang target-cpu"),
@@ -38,7 +39,7 @@ fn rejects_unsafe_arm64_and_x86_env_overrides_including_cppflags() {
         (&[("CXXFLAGS", "--machine avx2")], "--machine space avx2"),
         (&[("CXXFLAGS", "--for-assembler=-msse2avx")], "--for-assembler=-msse2avx"),
         (&[("CXXFLAGS", "--for-assembler -msse2avx")], "--for-assembler space"),
-        (&[("CXXFLAGS", "--config=/tmp/evil.cfg")], "--config="),
+        (&[("CXXFLAGS", "--config=/tmp/custom_driver.cfg")], "--config="),
         (&[("CXXFLAGS", "-Wa,-msse2av")], "-Wa,-msse2av"),
         (&[("CXXFLAGS", "-Wa,-march=armv8.2-a+sha3")], "-Wa,-march"),
         (&[("CXXFLAGS", "-Xassembler -msse2avx")], "-Xassembler"),
@@ -49,9 +50,9 @@ fn rejects_unsafe_arm64_and_x86_env_overrides_including_cppflags() {
         (&[("CXXFLAGS", "-mamx-tile")], "-mamx-tile"),
         (&[("CXXFLAGS", "-moutline-atomics")], "-moutline-atomics"),
         (&[("CXXFLAGS", "-mlse")], "-mlse"),
-        (&[("CXXFLAGS", "@/tmp/injected_flags.rsp")], "@response-file"),
-        (&[("CPPFLAGS", "-D__ARM_FEATURE_SHA3=1")], "macro spoof arm sha3"),
-        (&[("CPPFLAGS", "-D__AVX2__=1")], "macro spoof avx2"),
+        (&[("CXXFLAGS", "@/tmp/extra_options.rsp")], "@response-file"),
+        (&[("CPPFLAGS", "-D__ARM_FEATURE_SHA3=1")], "predefined macro arm sha3"),
+        (&[("CPPFLAGS", "-D__AVX2__=1")], "predefined macro avx2"),
         (
             &[("CC_SHELL_ESCAPED_FLAGS", "1"), ("CXXFLAGS", "\"-flto=thin\"")],
             "CC_SHELL_ESCAPED_FLAGS quoted -flto=thin",
@@ -69,7 +70,7 @@ fn rejects_unsafe_arm64_and_x86_env_overrides_including_cppflags() {
         ),
         (
             &[("CXX", "clang++ -Xclang -target-feature -Xclang +sha3")],
-            "CXX wrapper injected flags",
+            "CXX compiler trailing target-feature flags",
         ),
         (
             &[("CARGO_ENCODED_RUSTFLAGS", "-C\x1ftarget-feature=+sha3")],
@@ -78,6 +79,71 @@ fn rejects_unsafe_arm64_and_x86_env_overrides_including_cppflags() {
         (
             &[("CARGO_ENCODED_RUSTFLAGS", "-Clinker-plugin-lto")],
             "CARGO_ENCODED_RUSTFLAGS linker-plugin-lto",
+        ),
+        // Tokenizer and two-token synchronization regression checks:
+        (
+            &[("CXXFLAGS", "-I -mtune -mavx2")],
+            "two-token -I -mtune -mavx2 desync",
+        ),
+        (
+            &[("CXXFLAGS", "-I -mtune -flto")],
+            "two-token -I -mtune -flto desync",
+        ),
+        (
+            &[("CXXFLAGS", "-mtune=-mavx2")],
+            "hyphen-prefixed -mtune value",
+        ),
+        (
+            &[("CXXFLAGS", "-I -arch -mavx2")],
+            "two-token -I -arch -mavx2 desync",
+        ),
+        (
+            &[
+                ("CC_SHELL_ESCAPED_FLAGS", "1"),
+                ("CXX", "clang++-20 -I' -Xclang -target-feature -Xclang +sha3 -I'"),
+            ],
+            "CXX ignores CC_SHELL_ESCAPED_FLAGS single-quote grouping",
+        ),
+        (
+            &[
+                ("CC_SHELL_ESCAPED_FLAGS", "1"),
+                ("CXX", "g++-13 -I' -Wa,-msse2av -I'"),
+            ],
+            "CXX ignores CC_SHELL_ESCAPED_FLAGS assembler flag grouping",
+        ),
+        (
+            &[
+                ("CC_SHELL_ESCAPED_FLAGS", "1"),
+                ("CXXFLAGS", "-Ifoo\r# -Xclang -target-feature -Xclang +sha3"),
+            ],
+            "carriage-return before hash under CC_SHELL_ESCAPED_FLAGS",
+        ),
+        (
+            &[
+                ("CC_SHELL_ESCAPED_FLAGS", "1"),
+                ("CXXFLAGS", "\\\n# -mavx2"),
+            ],
+            "escaped-newline before hash under CC_SHELL_ESCAPED_FLAGS",
+        ),
+        (
+            &[("RUSTFLAGS", "-L -C -Clinker-plugin-lto")],
+            "RUSTFLAGS two-token -L -C desync",
+        ),
+        (
+            &[("CARGO_ENCODED_RUSTFLAGS", "-L\x1f-C\x1f-Ctarget-feature=+avx2")],
+            "CARGO_ENCODED_RUSTFLAGS two-token -L -C desync",
+        ),
+        (
+            &[("CXX", "clang++-20\u{00a0}-mavx2")],
+            "non-ASCII whitespace separator in CXX",
+        ),
+        (
+            &[("CCC_OVERRIDE_OPTIONS", "+-mavx2")],
+            "Clang CCC_OVERRIDE_OPTIONS driver override",
+        ),
+        (
+            &[("CL", "/arch:AVX2")],
+            "MSVC CL environment flag",
         ),
     ];
     for (pairs, label) in bad_cases {
@@ -88,9 +154,21 @@ fn rejects_unsafe_arm64_and_x86_env_overrides_including_cppflags() {
         let hit = guard::find_first_unsafe_env_flag(target, host, |k| m.get(k).cloned());
         assert!(
             hit.is_some(),
-            "expected unsafe case [{label}] ({pairs:?}) to be rejected, but it passed"
+            "expected disallowed case [{label}] ({pairs:?}) to be rejected, but it passed"
         );
     }
+
+    // Direct shlex compatibility check when tokenize_cc_flags is invoked directly:
+    let cr_hash_toks = guard::tokenize_cc_flags(
+        "-Ifoo\r# -Xclang -target-feature -Xclang +sha3",
+        true,
+    )
+    .expect("shlex tokenize cr-hash");
+    assert_eq!(
+        cr_hash_toks,
+        vec!["-Ifoo\r#", "-Xclang", "-target-feature", "-Xclang", "+sha3"]
+    );
+    assert!(guard::find_unsafe_token_in_args(&cr_hash_toks).is_some());
 
     let safe_cases: &[(&[(&str, &str)], &str)] = &[
         (&[("CXXFLAGS", "-O3 -DNDEBUG -Wall -fno-omit-frame-pointer")], "standard O3"),
@@ -122,6 +200,36 @@ fn rejects_unsafe_arm64_and_x86_env_overrides_including_cppflags() {
         assert!(
             hit.is_none(),
             "expected safe case [{label}] ({pairs:?}) to pass, got {hit:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_non_utf8_osstr_env_values_fail_closed() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let target = "x86_64-unknown-linux-gnu";
+    let host = Some("x86_64-unknown-linux-gnu");
+
+    for var_name in [
+        "CXXFLAGS",
+        "CFLAGS",
+        "CPPFLAGS",
+        "CXX",
+        "CC_SHELL_ESCAPED_FLAGS",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+    ] {
+        let mut m: HashMap<String, OsString> = HashMap::new();
+        m.insert(
+            var_name.to_string(),
+            OsString::from_vec(b"-I\xff -mavx2".to_vec()),
+        );
+        let hit = guard::find_first_unsafe_env_flag_os(target, host, |k| m.get(k).cloned());
+        assert!(
+            hit.is_some(),
+            "expected non-UTF-8 OsString in {var_name} to fail closed, but it passed"
         );
     }
 }
@@ -207,7 +315,7 @@ fn real_arm64_baseline_neon_source_emits_zero_eor3_unless_overridden() {
         assert_eq!(
             count_arm64_eor3_in_asm(&base_asm),
             0,
-            "baseline ARMv8.0-A NEON emitted forbidden eor3 instructions"
+            "baseline ARMv8.0-A NEON emitted disallowed eor3 instructions"
         );
         return;
     }
@@ -273,18 +381,62 @@ fn real_arm64_baseline_neon_source_emits_zero_eor3_unless_overridden() {
     };
 
     let base_asm = run_clang_arm64(&[]);
-    let leak_asm = run_clang_arm64(&["-Xclang", "-target-feature", "-Xclang", "+sha3"]);
+    let sha3_asm = run_clang_arm64(&["-Xclang", "-target-feature", "-Xclang", "+sha3"]);
     let _ = fs::remove_dir_all(&stub_dir);
 
     assert!(base_asm.lines().count() > 1000, "unexpectedly short ARM64 assembly");
     let base_eor3 = count_arm64_eor3_in_asm(&base_asm);
-    let leak_eor3 = count_arm64_eor3_in_asm(&leak_asm);
+    let sha3_eor3 = count_arm64_eor3_in_asm(&sha3_asm);
     assert_eq!(
         base_eor3, 0,
-        "baseline ARMv8.0-A NEON emitted {base_eor3} forbidden eor3 instructions"
+        "baseline ARMv8.0-A NEON emitted {base_eor3} disallowed eor3 instructions"
     );
     assert!(
-        leak_eor3 > 0,
+        sha3_eor3 > 0,
         "positive control (-Xclang +sha3) should emit eor3 instructions (got 0)"
+    );
+}
+
+#[test]
+fn shlex_2_0_1_exact_tokenization_equivalence_and_rustflags_non_shadowing() {
+    let ok_vectors: &[(&str, &[&str])] = &[
+        ("foo$baz", &["foo$baz"]),
+        ("foo baz", &["foo", "baz"]),
+        ("foo\"bar\"baz", &["foobarbaz"]),
+        ("foo \"bar\"baz", &["foo", "barbaz"]),
+        ("   foo \nbar", &["foo", "bar"]),
+        ("foo\\\nbar", &["foobar"]),
+        ("\"foo\\\nbar\"", &["foobar"]),
+        ("'baz\\$b'", &["baz\\$b"]),
+        ("foo #bar\nbaz", &["foo", "baz"]),
+        ("foo #bar", &["foo"]),
+        ("foo#bar", &["foo#bar"]),
+        ("'\\n'", &["\\n"]),
+        ("'\\\\n'", &["\\\\n"]),
+        ("-Ifoo\r# -Xclang +sha3", &["-Ifoo\r#", "-Xclang", "+sha3"]),
+        ("\\\n# -mavx2", &["#", "-mavx2"]),
+    ];
+    for (input, expected) in ok_vectors {
+        let got = guard::tokenize_cc_flags(input, true)
+            .unwrap_or_else(|e| panic!("expected Ok on {input:?}, got Err({e})"));
+        let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(got, exp, "shlex mismatch on {input:?}");
+    }
+
+    for err_input in ["'baz\\\''", "\\", "\"\\", "'\\", "\"", "'", "foo\"#bar"] {
+        assert!(
+            guard::tokenize_cc_flags(err_input, true).is_err(),
+            "expected Err on malformed shell input {err_input:?}"
+        );
+    }
+
+    // Empty CARGO_ENCODED_RUSTFLAGS must not shadow a disallowed RUSTFLAGS value.
+    let target = "x86_64-unknown-linux-gnu";
+    let mut m = HashMap::new();
+    m.insert("CARGO_ENCODED_RUSTFLAGS".to_string(), String::new());
+    m.insert("RUSTFLAGS".to_string(), "-C target-feature=+avx2".to_string());
+    assert!(
+        guard::find_first_unsafe_env_flag(target, Some(target), |k| m.get(k).cloned()).is_some(),
+        "empty CARGO_ENCODED_RUSTFLAGS should not mask disallowed RUSTFLAGS"
     );
 }

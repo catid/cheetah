@@ -1,7 +1,99 @@
-pub fn cc_env_bool_is_true(val: &str) -> bool {
+use std::ffi::{OsStr, OsString};
+
+pub fn cc_env_bool_is_true_os(val: &OsStr) -> bool {
     !val.is_empty() && val != "0" && val != "false" && val != "no"
 }
 
+pub fn cc_env_bool_is_true(val: &str) -> bool {
+    cc_env_bool_is_true_os(OsStr::new(val))
+}
+
+fn validate_env_text(val: &OsStr, allow_unit_sep: bool) -> Result<&str, String> {
+    let Some(text) = val.to_str() else {
+        return Err("non-UTF-8 environment value".to_string());
+    };
+    for ch in text.chars() {
+        if ch.is_control() {
+            let allowed = ch == ' ' || ch == '\t' || (allow_unit_sep && ch == '\x1f');
+            if !allowed {
+                return Err(format!("control character U+{:04X}", ch as u32));
+            }
+        } else if ch.is_whitespace() && !ch.is_ascii() {
+            return Err(format!("non-ASCII whitespace U+{:04X}", ch as u32));
+        }
+    }
+    Ok(text)
+}
+
+fn shlex_parse_double(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) -> Result<(), String> {
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some(esc @ ('$' | '`' | '"' | '\\')) => out.push(esc),
+                Some('\n') => {}
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => {
+                    return Err(
+                        "trailing backslash in double-quoted CC_SHELL_ESCAPED_FLAGS".to_string()
+                    );
+                }
+            },
+            '"' => return Ok(()),
+            other => out.push(other),
+        }
+    }
+    Err("unclosed double quote in CC_SHELL_ESCAPED_FLAGS".to_string())
+}
+
+fn shlex_parse_single(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) -> Result<(), String> {
+    for ch in chars.by_ref() {
+        if ch == '\'' {
+            return Ok(());
+        }
+        out.push(ch);
+    }
+    Err("unclosed single quote in CC_SHELL_ESCAPED_FLAGS".to_string())
+}
+
+fn shlex_parse_word(
+    mut ch: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<String, String> {
+    let mut word = String::new();
+    loop {
+        match ch {
+            '"' => shlex_parse_double(chars, &mut word)?,
+            '\'' => shlex_parse_single(chars, &mut word)?,
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                Some(esc) => word.push(esc),
+                None => {
+                    return Err("trailing backslash in CC_SHELL_ESCAPED_FLAGS".to_string());
+                }
+            },
+            ' ' | '\t' | '\n' => break,
+            other => word.push(other),
+        }
+        let Some(next_ch) = chars.next() else {
+            break;
+        };
+        ch = next_ch;
+    }
+    Ok(word)
+}
+
+/// Tokenizes `*FLAGS` matching `cc 1.15.0` (`shlex 2.0.1` when `shell_escaped` is true,
+/// `str::split_ascii_whitespace` when `shell_escaped` is false) and fails closed on
+/// malformed quoting or trailing escapes.
 pub fn tokenize_cc_flags(val: &str, shell_escaped: bool) -> Result<Vec<String>, String> {
     if !shell_escaped {
         return Ok(val
@@ -10,87 +102,32 @@ pub fn tokenize_cc_flags(val: &str, shell_escaped: bool) -> Result<Vec<String>, 
             .collect());
     }
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_word = false;
     let mut chars = val.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' => {
-                in_word = true;
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        closed = true;
-                        break;
-                    }
-                    cur.push(c);
-                }
-                if !closed {
-                    return Err("unclosed single quote in CC_SHELL_ESCAPED_FLAGS".to_string());
-                }
-            }
-            '"' => {
-                in_word = true;
-                let mut closed = false;
-                while let Some(c) = chars.next() {
-                    if c == '"' {
-                        closed = true;
-                        break;
-                    }
-                    if c == '\\' {
-                        match chars.next() {
-                            Some('\n') => {}
-                            Some(esc @ ('$' | '`' | '"' | '\\')) => cur.push(esc),
-                            Some(other) => {
-                                cur.push('\\');
-                                cur.push(other);
-                            }
-                            None => {
-                                return Err(
-                                    "trailing backslash in double-quoted CC_SHELL_ESCAPED_FLAGS"
-                                        .to_string(),
-                                );
-                            }
+    while let Some(mut ch) = chars.next() {
+        let mut have_word_start = true;
+        loop {
+            match ch {
+                ' ' | '\t' | '\n' => {}
+                '#' => {
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
                         }
-                    } else {
-                        cur.push(c);
                     }
                 }
-                if !closed {
-                    return Err("unclosed double quote in CC_SHELL_ESCAPED_FLAGS".to_string());
-                }
+                _ => break,
             }
-            '\\' => match chars.next() {
-                Some('\n') => {}
-                Some(esc) => {
-                    in_word = true;
-                    cur.push(esc);
-                }
-                None => {
-                    return Err("trailing backslash in CC_SHELL_ESCAPED_FLAGS".to_string());
-                }
-            },
-            '#' if !in_word => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-            }
-            c if c.is_ascii_whitespace() => {
-                if in_word {
-                    out.push(std::mem::take(&mut cur));
-                    in_word = false;
-                }
-            }
-            c => {
-                in_word = true;
-                cur.push(c);
+            if let Some(next_ch) = chars.next() {
+                ch = next_ch;
+            } else {
+                have_word_start = false;
+                break;
             }
         }
-    }
-    if in_word {
-        out.push(cur);
+        if !have_word_start {
+            break;
+        }
+        out.push(shlex_parse_word(ch, &mut chars)?);
     }
     Ok(out)
 }
@@ -167,9 +204,10 @@ pub fn is_allowed_baseline_m_flag(raw_case_tok: &str) -> bool {
         return true;
     }
     if let Some(tune_cpu) = tok.strip_prefix("-mtune=") {
-        return !tune_cpu.is_empty()
-            && tune_cpu
-                .bytes()
+        let bytes = tune_cpu.as_bytes();
+        return bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
     }
     tok.starts_with("-mmacosx-version-min=")
@@ -205,7 +243,7 @@ fn unwrap_clang_cl_prefix(raw: &str) -> Result<&str, ()> {
     }
 }
 
-pub fn is_unsafe_single_token(raw_tok: &str) -> bool {
+fn is_unsafe_single_token_core(raw_tok: &str) -> bool {
     let Ok(unwrapped) = unwrap_clang_cl_prefix(raw_tok) else {
         return true;
     };
@@ -215,8 +253,12 @@ pub fn is_unsafe_single_token(raw_tok: &str) -> bool {
     }
     if tok == "-xclang"
         || tok.starts_with("-xclang=")
+        || tok == "/xclang"
+        || tok.starts_with("/xclang=")
         || tok == "-mllvm"
         || tok.starts_with("-mllvm=")
+        || tok == "/mllvm"
+        || tok.starts_with("/mllvm=")
         || tok == "-xassembler"
         || tok.starts_with("-xassembler=")
         || tok == "-xpreprocessor"
@@ -278,7 +320,7 @@ pub fn is_unsafe_single_token(raw_tok: &str) -> bool {
     {
         return true;
     }
-    for pref in ["-d", "--define-macro="] {
+    for pref in ["-d", "/d", "--define-macro="] {
         if let Some(mname) = tok.strip_prefix(pref) {
             if mname.starts_with("__avx")
                 || mname.starts_with("__sse3")
@@ -287,6 +329,8 @@ pub fn is_unsafe_single_token(raw_tok: &str) -> bool {
                 || mname.starts_with("__fma")
                 || mname.starts_with("__gfni")
                 || mname.starts_with("__bmi")
+                || mname.starts_with("__sve")
+                || mname.starts_with("__arm_neon")
                 || mname.starts_with("__arm_feature_")
             {
                 return true;
@@ -298,6 +342,8 @@ pub fn is_unsafe_single_token(raw_tok: &str) -> bool {
         || tok.starts_with("--machine-")
         || tok.starts_with("/arch:")
         || tok.starts_with("-arch:")
+        || tok.starts_with("/favor:")
+        || tok.starts_with("-favor:")
     {
         return true;
     }
@@ -307,26 +353,27 @@ pub fn is_unsafe_single_token(raw_tok: &str) -> bool {
     false
 }
 
+pub fn is_unsafe_single_token(raw_tok: &str) -> bool {
+    if is_unsafe_single_token_core(raw_tok) {
+        return true;
+    }
+    if raw_tok.contains('"') {
+        let dequoted = raw_tok.replace('"', "");
+        if is_unsafe_single_token_core(&dequoted) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates every argument 1-by-1 without ever skipping `idx + 1`, preventing two-token
+/// option desynchronization (e.g. `-I <flag-name> <disallowed-flag>`).
 pub fn find_unsafe_token_in_args(args: &[String]) -> Option<String> {
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let raw_tok = &args[idx];
+    for (idx, raw_tok) in args.iter().enumerate() {
         let Ok(unwrapped) = unwrap_clang_cl_prefix(raw_tok) else {
             return Some(raw_tok.clone());
         };
         let low = unwrapped.to_ascii_lowercase();
-        if matches!(low.as_str(), "-march" | "-mcpu" | "-mtune") {
-            let Some(next_raw) = args.get(idx + 1) else {
-                return Some(raw_tok.clone());
-            };
-            let next_clean = strip_outer_quotes(next_raw);
-            let joined = format!("{low}={next_clean}");
-            if !is_allowed_baseline_m_flag(&joined) {
-                return Some(format!("{raw_tok} {next_raw}"));
-            }
-            idx += 2;
-            continue;
-        }
         if low == "-arch" {
             let Some(next_raw) = args.get(idx + 1) else {
                 return Some(raw_tok.clone());
@@ -335,73 +382,76 @@ pub fn find_unsafe_token_in_args(args: &[String]) -> Option<String> {
             if !matches!(next_low.as_str(), "x86_64" | "arm64") {
                 return Some(format!("{raw_tok} {next_raw}"));
             }
-            idx += 2;
             continue;
         }
         if is_unsafe_single_token(raw_tok) {
             return Some(raw_tok.clone());
         }
-        idx += 1;
     }
     None
 }
 
+fn is_unsafe_rustflags_codegen_val(raw_opt: &str) -> bool {
+    let low = strip_outer_quotes(raw_opt).trim().to_ascii_lowercase();
+    if low == "linker-plugin-lto"
+        || (low.starts_with("linker-plugin-lto=")
+            && !matches!(
+                low.as_str(),
+                "linker-plugin-lto=no"
+                    | "linker-plugin-lto=false"
+                    | "linker-plugin-lto=off"
+                    | "linker-plugin-lto=0"
+            ))
+    {
+        return true;
+    }
+    if low == "embed-bitcode"
+        || matches!(
+            low.as_str(),
+            "embed-bitcode=yes"
+                | "embed-bitcode=y"
+                | "embed-bitcode=true"
+                | "embed-bitcode=on"
+                | "embed-bitcode=1"
+        )
+    {
+        return true;
+    }
+    if let Some(feats) = low.strip_prefix("target-feature=") {
+        if feats
+            .split(',')
+            .any(|f| f.trim().starts_with('+') && f.trim() != "+crt-static")
+        {
+            return true;
+        }
+    }
+    if let Some(cpu) = low.strip_prefix("target-cpu=") {
+        if !matches!(cpu.trim(), "generic" | "x86-64") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates every rustc token 1-by-1 (`idx += 1` strictly) so `-L -C -Clinker-plugin-lto`
+/// cannot skip checking the following flag.
 fn find_unsafe_rustflags_token(tokens: &[String]) -> Option<String> {
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let raw = strip_outer_quotes(&tokens[idx]);
-        let opt = if raw == "-C" || raw == "--codegen" {
+    for (idx, tok) in tokens.iter().enumerate() {
+        let raw = strip_outer_quotes(tok);
+        if raw == "-C" || raw == "--codegen" {
             let Some(next) = tokens.get(idx + 1) else {
                 return Some(raw.to_string());
             };
-            idx += 2;
-            strip_outer_quotes(next).to_string()
-        } else if let Some(rest) = raw.strip_prefix("-C") {
-            idx += 1;
-            strip_outer_quotes(rest).to_string()
-        } else if let Some(rest) = raw.strip_prefix("--codegen=") {
-            idx += 1;
-            strip_outer_quotes(rest).to_string()
-        } else {
-            idx += 1;
-            continue;
-        };
-        let low = opt.to_ascii_lowercase();
-        if low == "linker-plugin-lto"
-            || (low.starts_with("linker-plugin-lto=")
-                && !matches!(
-                    low.as_str(),
-                    "linker-plugin-lto=no"
-                        | "linker-plugin-lto=false"
-                        | "linker-plugin-lto=off"
-                        | "linker-plugin-lto=0"
-                ))
-        {
-            return Some(format!("-C{opt}"));
-        }
-        if low == "embed-bitcode"
-            || matches!(
-                low.as_str(),
-                "embed-bitcode=yes"
-                    | "embed-bitcode=y"
-                    | "embed-bitcode=true"
-                    | "embed-bitcode=on"
-                    | "embed-bitcode=1"
-            )
-        {
-            return Some(format!("-C{opt}"));
-        }
-        if let Some(feats) = low.strip_prefix("target-feature=") {
-            if feats
-                .split(',')
-                .any(|f| f.trim().starts_with('+') && f.trim() != "+crt-static")
-            {
-                return Some(format!("-C{opt}"));
+            if is_unsafe_rustflags_codegen_val(next) {
+                return Some(format!("-C{}", strip_outer_quotes(next)));
             }
-        }
-        if let Some(cpu) = low.strip_prefix("target-cpu=") {
-            if !matches!(cpu.trim(), "generic" | "x86-64") {
-                return Some(format!("-C{opt}"));
+        } else if let Some(rest) = raw.strip_prefix("-C") {
+            if is_unsafe_rustflags_codegen_val(rest) {
+                return Some(format!("-C{}", strip_outer_quotes(rest)));
+            }
+        } else if let Some(rest) = raw.strip_prefix("--codegen=") {
+            if is_unsafe_rustflags_codegen_val(rest) {
+                return Some(format!("-C{}", strip_outer_quotes(rest)));
             }
         }
     }
@@ -425,18 +475,22 @@ pub fn candidate_env_flag_vars(target: &str, host: Option<&str>) -> Vec<String> 
         push_unique(&mut vars, format!("{base}_{target_us_all}"));
         push_unique(&mut vars, format!("{base}_{target}"));
     }
-    if let Some(h) = host {
-        if h == target {
+    if host.is_none() || host == Some(target) {
+        for base in ["CFLAGS", "CXXFLAGS", "CPPFLAGS"] {
+            push_unique(&mut vars, format!("HOST_{base}"));
+        }
+        if let Some(h) = host {
             let host_us_dash = h.replace('-', "_");
             let host_us_all = h.replace(['-', '.'], "_");
             for base in ["CFLAGS", "CXXFLAGS", "CPPFLAGS"] {
-                push_unique(&mut vars, format!("HOST_{base}"));
                 push_unique(&mut vars, format!("{base}_{host_us_dash}"));
                 push_unique(&mut vars, format!("{base}_{host_us_all}"));
                 push_unique(&mut vars, format!("{base}_{h}"));
             }
         }
     }
+    push_unique(&mut vars, "CL".to_string());
+    push_unique(&mut vars, "_CL_".to_string());
     vars
 }
 
@@ -451,12 +505,14 @@ pub fn candidate_compiler_vars(target: &str, host: Option<&str>) -> Vec<String> 
         push_unique(&mut vars, format!("{base}_{target_us_all}"));
         push_unique(&mut vars, format!("{base}_{target}"));
     }
-    if let Some(h) = host {
-        if h == target {
+    if host.is_none() || host == Some(target) {
+        for base in ["CC", "CXX"] {
+            push_unique(&mut vars, format!("HOST_{base}"));
+        }
+        if let Some(h) = host {
             let host_us_dash = h.replace('-', "_");
             let host_us_all = h.replace(['-', '.'], "_");
             for base in ["CC", "CXX"] {
-                push_unique(&mut vars, format!("HOST_{base}"));
                 push_unique(&mut vars, format!("{base}_{host_us_dash}"));
                 push_unique(&mut vars, format!("{base}_{host_us_all}"));
                 push_unique(&mut vars, format!("{base}_{h}"));
@@ -469,6 +525,8 @@ pub fn candidate_compiler_vars(target: &str, host: Option<&str>) -> Vec<String> 
 pub fn watched_env_vars(target: &str, host: Option<&str>) -> Vec<String> {
     let mut vars = vec![
         "CC_SHELL_ESCAPED_FLAGS".to_string(),
+        "CC_KNOWN_WRAPPER_CUSTOM".to_string(),
+        "CCC_OVERRIDE_OPTIONS".to_string(),
         "CARGO_ENCODED_RUSTFLAGS".to_string(),
         "RUSTFLAGS".to_string(),
     ];
@@ -481,23 +539,53 @@ pub fn watched_env_vars(target: &str, host: Option<&str>) -> Vec<String> {
     vars
 }
 
-pub fn find_first_unsafe_env_flag<F>(
+pub fn find_first_unsafe_env_flag_os<F>(
     target: &str,
     host: Option<&str>,
-    mut get_var: F,
+    mut get_var_os: F,
 ) -> Option<(String, String)>
 where
-    F: FnMut(&str) -> Option<String>,
+    F: FnMut(&str) -> Option<OsString>,
 {
-    let shell_escaped = get_var("CC_SHELL_ESCAPED_FLAGS")
-        .as_deref()
-        .is_some_and(cc_env_bool_is_true);
+    let shell_escaped = if let Some(raw_se) = get_var_os("CC_SHELL_ESCAPED_FLAGS") {
+        let se_text = match validate_env_text(&raw_se, false) {
+            Ok(t) => t,
+            Err(reason) => return Some(("CC_SHELL_ESCAPED_FLAGS".to_string(), reason)),
+        };
+        cc_env_bool_is_true(se_text)
+    } else {
+        false
+    };
+
+    if let Some(raw_wrapper) = get_var_os("CC_KNOWN_WRAPPER_CUSTOM") {
+        if let Err(reason) = validate_env_text(&raw_wrapper, false) {
+            return Some(("CC_KNOWN_WRAPPER_CUSTOM".to_string(), reason));
+        }
+    }
+
+    if let Some(raw_ccc) = get_var_os("CCC_OVERRIDE_OPTIONS") {
+        let ccc_text = match validate_env_text(&raw_ccc, false) {
+            Ok(t) => t,
+            Err(reason) => return Some(("CCC_OVERRIDE_OPTIONS".to_string(), reason)),
+        };
+        if !ccc_text.trim().is_empty() {
+            return Some((
+                "CCC_OVERRIDE_OPTIONS".to_string(),
+                ccc_text.trim().to_string(),
+            ));
+        }
+    }
 
     for var in candidate_env_flag_vars(target, host) {
-        let Some(val) = get_var(&var) else {
+        let Some(raw_val) = get_var_os(&var) else {
             continue;
         };
-        let toks = match tokenize_cc_flags(&val, shell_escaped) {
+        let val = match validate_env_text(&raw_val, false) {
+            Ok(t) => t,
+            Err(reason) => return Some((var, reason)),
+        };
+        let is_msvc_cl_env = matches!(var.as_str(), "CL" | "_CL_");
+        let toks = match tokenize_cc_flags(val, !is_msvc_cl_env && shell_escaped) {
             Ok(t) => t,
             Err(reason) => return Some((var, reason)),
         };
@@ -506,38 +594,35 @@ where
         }
     }
 
+    // `cc 1.15.0` `env_tool` always splits `CC`/`CXX` via `str::split_whitespace()`,
+    // ignoring `CC_SHELL_ESCAPED_FLAGS`. Match that exact tokenization and inspect every
+    // trailing token starting at index 1.
     for var in candidate_compiler_vars(target, host) {
-        let Some(val) = get_var(&var) else {
+        let Some(raw_val) = get_var_os(&var) else {
             continue;
         };
-        let toks = match tokenize_cc_flags(&val, shell_escaped) {
+        let val = match validate_env_text(&raw_val, false) {
             Ok(t) => t,
             Err(reason) => return Some((var, reason)),
         };
+        let toks: Vec<String> = val.split_whitespace().map(ToString::to_string).collect();
+        if let Some(first) = toks.first() {
+            if first.starts_with('-') || first.starts_with('@') {
+                return Some((var, first.clone()));
+            }
+        }
         if toks.len() > 1 {
-            let first_base = toks[0]
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let start = if matches!(
-                first_base.as_str(),
-                "ccache" | "sccache" | "ccache.exe" | "sccache.exe"
-            ) && toks.len() > 2
-                && !toks[1].starts_with('-')
-                && !toks[1].starts_with('@')
-            {
-                2
-            } else {
-                1
-            };
-            if let Some(bad) = find_unsafe_token_in_args(&toks[start..]) {
+            if let Some(bad) = find_unsafe_token_in_args(&toks[1..]) {
                 return Some((var, bad));
             }
         }
     }
 
-    if let Some(enc_rf) = get_var("CARGO_ENCODED_RUSTFLAGS") {
+    if let Some(raw_enc_rf) = get_var_os("CARGO_ENCODED_RUSTFLAGS") {
+        let enc_rf = match validate_env_text(&raw_enc_rf, true) {
+            Ok(t) => t,
+            Err(reason) => return Some(("CARGO_ENCODED_RUSTFLAGS".to_string(), reason)),
+        };
         let toks: Vec<String> = enc_rf
             .split('\x1f')
             .filter(|s| !s.is_empty())
@@ -546,7 +631,12 @@ where
         if let Some(bad) = find_unsafe_rustflags_token(&toks) {
             return Some(("CARGO_ENCODED_RUSTFLAGS".to_string(), bad));
         }
-    } else if let Some(rf) = get_var("RUSTFLAGS") {
+    }
+    if let Some(raw_rf) = get_var_os("RUSTFLAGS") {
+        let rf = match validate_env_text(&raw_rf, false) {
+            Ok(t) => t,
+            Err(reason) => return Some(("RUSTFLAGS".to_string(), reason)),
+        };
         let toks: Vec<String> = rf
             .split_ascii_whitespace()
             .map(ToString::to_string)
@@ -557,4 +647,15 @@ where
     }
 
     None
+}
+
+pub fn find_first_unsafe_env_flag<F>(
+    target: &str,
+    host: Option<&str>,
+    mut get_var: F,
+) -> Option<(String, String)>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    find_first_unsafe_env_flag_os(target, host, |k| get_var(k).map(OsString::from))
 }

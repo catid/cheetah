@@ -264,7 +264,9 @@ include!("build_env_guard.rs");
 
 fn check_unsafe_env_flags(target: &str) {
     println!("cargo:rerun-if-env-changed=CHEETAH_SYS_ALLOW_UNSAFE_ENV_FLAGS");
-    if env::var("CHEETAH_SYS_ALLOW_UNSAFE_ENV_FLAGS").as_deref() == Ok("1") {
+    if env::var_os("CHEETAH_SYS_ALLOW_UNSAFE_ENV_FLAGS").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
         return;
     }
     let host = env::var("HOST").ok();
@@ -272,10 +274,10 @@ fn check_unsafe_env_flags(target: &str) {
         println!("cargo:rerun-if-env-changed={var}");
     }
     if let Some((var, bad_tok)) =
-        find_first_unsafe_env_flag(target, host.as_deref(), |k| env::var(k).ok())
+        find_first_unsafe_env_flag_os(target, host.as_deref(), |k| env::var_os(k))
     {
         panic!(
-            "cheetah-sys: {var} contains {bad_tok}, which breaks Cheetah per-TU ISA \
+            "cheetah-sys: {var} contains {bad_tok}, which violates Cheetah per-TU ISA \
              isolation (baseline TUs must remain strict SSE2 / ARMv8.0-A and LTO must \
              stay OFF). Remove {bad_tok} from {var} or set \
              CHEETAH_SYS_ALLOW_UNSAFE_ENV_FLAGS=1 to override at your own risk."
@@ -487,6 +489,7 @@ fn probe_arm64_sve2_compile(
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_env_guard.rs");
 
     if env::var_os("CARGO_FEATURE_SYSTEM_CHEETAH").is_some() {
         link_system_cheetah(&manifest_dir);
