@@ -3952,10 +3952,11 @@ static CHEETAH_FORCE_INLINE __m512i pu_mul_gf16_512(__m512i x, const PuPackedGf1
 
 static CHEETAH_FORCE_INLINE void pu_pair8_512(__m512i& a, __m512i& b, uint64_t mat) noexcept {
     __m512i vmat = _mm512_set1_epi64(static_cast<long long>(mat));
-#if defined(__clang__) && ((defined(__apple_build_version__) && (__clang_major__ < 17)) || (!defined(__apple_build_version__) && (__clang_major__ < 19)))
-    // Work around LLVM <= 18 X86 EVEX CD8_Scale bug on VGF2P8AFFINEQBZrmbi ({1to8} disp8):
-    // Clang <= 18 fails to scale non-zero disp8 byte offsets by 1/8 when folding a 64-bit
-    // memory broadcast into vgf2p8affineqb, reading offset*8 instead of offset.
+#if defined(__clang__) && ((defined(__apple_build_version__) && (__clang_major__ <= 17)) || (!defined(__apple_build_version__) && (__clang_major__ < 20)))
+    // Work around LLVM < 20 X86 EVEX CD8_Scale bug on VGF2P8AFFINEQBZrmbi ({1to8} disp8,
+    // fixed in LLVM 20 via llvm/llvm-project@efc36715006b): Clang < 20 (and AppleClang <= 17,
+    // based on LLVM <= 19) fails to scale non-zero disp8 byte offsets by 1/8 when folding a
+    // 64-bit memory broadcast into vgf2p8affineqb, reading offset*8 instead of offset.
     asm("" : "+v"(vmat));
 #endif
     a = _mm512_xor_si512(a, gf256_mul_m512(b, vmat));

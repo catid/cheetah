@@ -62,6 +62,18 @@ const GROUP_ZG_AVX512_GFNI: &[&str] = &[
     "src/internal/shard_ec/shard_ec_kernels_avx512_gfni.cpp",
 ];
 
+/// Pre-Clang-20 split of GROUP_ZG_AVX512_GFNI matching CMakeLists.txt:632-648:
+/// Regime 0/1 compile with standard AVX-512 GFNI flags; Regime 2b/2b32/Shard-EC add -fno-unroll-loops.
+const GROUP_ZG_AVX512_GFNI_CORE: &[&str] = &[
+    "src/internal/regime0/regime0_kernels_avx512_gfni.cpp",
+    "src/internal/regime1/regime1_kernels_avx512_gfni.cpp",
+];
+const GROUP_ZG_AVX512_GFNI_NO_UNROLL: &[&str] = &[
+    "src/internal/regime2b/regime2b_kernels_avx512_gfni.cpp",
+    "src/internal/regime2b/regime2b32_kernels_avx512_gfni.cpp",
+    "src/internal/shard_ec/shard_ec_kernels_avx512_gfni.cpp",
+];
+
 /// N: ARMv8.0-A / ARM32 NEON leaf TU (1 file, -fno-exceptions).
 const GROUP_N_NEON: &[&str] = &[
     "src/internal/portable/kernels_neon.cpp",
@@ -487,6 +499,60 @@ fn probe_arm64_sve2_compile(
     }
 }
 
+fn probe_x86_pre_clang20(
+    src_root: &Path,
+    out_dir: &Path,
+    is_clang_cl: bool,
+    has_znver5: bool,
+) -> bool {
+    let probe_dir = out_dir.join("cheetah_pre_clang20_probe");
+    if fs::create_dir_all(&probe_dir).is_err() {
+        return false;
+    }
+    let src_path = probe_dir.join("pre_clang20_probe.cpp");
+    let obj_path = probe_dir.join("pre_clang20_probe.o");
+    let _ = fs::remove_file(&obj_path);
+    let apple_cond = if has_znver5 {
+        "(defined(__apple_build_version__) && (__clang_major__ <= 17))"
+    } else {
+        "defined(__apple_build_version__)"
+    };
+    let snippet = format!(
+        "#if defined(__clang__) && ({apple_cond} || (!defined(__apple_build_version__) && (__clang_major__ < 20)))\n\
+         int cheetah_pre_clang20_fn() {{ return 1; }}\n\
+         #else\n\
+         #error \"not pre-Clang-20\"\n\
+         #endif\n"
+    );
+    if fs::write(&src_path, snippet).is_err() {
+        return false;
+    }
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .opt_level(0)
+        .inherit_rustflags(false)
+        .out_dir(&probe_dir)
+        .include(src_root.join("include"));
+    if is_clang_cl {
+        build.flag("/std:c++20");
+    } else {
+        build.flag("-std=c++20");
+    }
+    let compiler = build.get_compiler();
+    let mut cmd = compiler.to_command();
+    cmd.arg("-c").arg(&src_path);
+    if is_clang_cl {
+        cmd.arg(format!("/Fo{}", obj_path.display()));
+    } else {
+        cmd.arg("-o").arg(&obj_path);
+    }
+    match cmd.output() {
+        Ok(out) => out.status.success() && obj_path.is_file(),
+        Err(_) => false,
+    }
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
@@ -521,6 +587,7 @@ fn main() {
     let mut has_avx512_gfni = false;
     let mut has_avx512_portable = false;
     let mut has_prefer_vw512 = false;
+    let mut is_x86_pre_clang20 = false;
     let mut tune_flag: Option<&str> = None;
     let mut arm64_base_flags: Vec<&str> = Vec::new();
     let mut arm64_sha3_flags: Vec<&str> = Vec::new();
@@ -563,6 +630,7 @@ fn main() {
                 );
             has_prefer_vw512 =
                 probe_cxx_flags(&src_root, &out_dir, &["-mprefer-vector-width=512"], is_clang_cl);
+
             if !is_clang_cl {
                 for cand in ["-mtune=znver5", "-mtune=znver4", "-mtune=znver3", "-mtune=generic"] {
                     if probe_cxx_flags(&src_root, &out_dir, &[cand], false) {
@@ -570,6 +638,14 @@ fn main() {
                         break;
                     }
                 }
+            }
+            if is_clang {
+                is_x86_pre_clang20 = probe_x86_pre_clang20(
+                    &src_root,
+                    &out_dir,
+                    is_clang_cl,
+                    tune_flag == Some("-mtune=znver5"),
+                );
             }
         }
         if has_avx512_gfni {
@@ -752,7 +828,7 @@ fn main() {
         }
     };
 
-    // Group B0: Common baseline (8 TUs, exceptions & RTTI ON).
+    // Group B0: Common baseline (9 TUs, exceptions & RTTI ON).
     compile_group("b0_baseline", "baseline", GROUP_B0, &apply_x86_baseline);
 
     if target_arch == "x86_64" {
@@ -835,6 +911,9 @@ fn main() {
                     if let Some(tf) = tune_flag {
                         push_wrapped_x86_flag(b, tf, is_clang_cl);
                     }
+                    if is_x86_pre_clang20 {
+                        push_wrapped_x86_flag(b, "-fno-vectorize", is_clang_cl);
+                    }
                     if !is_clang_cl {
                         b.flag("-fno-exceptions");
                     }
@@ -844,32 +923,51 @@ fn main() {
 
         // Group ZG: AVX-512F/BW/VL + GFNI leaves (5 TUs, -fno-exceptions).
         if has_avx512_gfni {
-            compile_group(
-                "zg_avx512_gfni",
-                "avx512_gfni",
-                GROUP_ZG_AVX512_GFNI,
-                &|b| {
-                    b.define("CHEETAH_ALLOW_AVX512_LEAF", "1");
-                    if is_msvc_cl {
-                        b.flag("/arch:AVX512");
-                        b.define("CHEETAH_ENABLE_GFNI", "1");
-                        b.define("CHEETAH_ENABLE_AVX512_GFNI", "1");
-                    } else {
-                        for &f in X86_AVX512_GFNI_FLAGS
-                            .iter()
-                            .chain(X86_SIMD_EXTRA_NEG.iter())
-                        {
-                            push_wrapped_x86_flag(b, f, is_clang_cl);
-                        }
-                        if let Some(tf) = tune_flag {
-                            push_wrapped_x86_flag(b, tf, is_clang_cl);
-                        }
-                        if !is_clang_cl {
-                            b.flag("-fno-exceptions");
-                        }
+            let apply_zg_common = |b: &mut cc::Build, no_unroll: bool| {
+                b.define("CHEETAH_ALLOW_AVX512_LEAF", "1");
+                if is_msvc_cl {
+                    b.flag("/arch:AVX512");
+                    b.define("CHEETAH_ENABLE_GFNI", "1");
+                    b.define("CHEETAH_ENABLE_AVX512_GFNI", "1");
+                } else {
+                    for &f in X86_AVX512_GFNI_FLAGS
+                        .iter()
+                        .chain(X86_SIMD_EXTRA_NEG.iter())
+                    {
+                        push_wrapped_x86_flag(b, f, is_clang_cl);
                     }
-                },
-            );
+                    if let Some(tf) = tune_flag {
+                        push_wrapped_x86_flag(b, tf, is_clang_cl);
+                    }
+                    if no_unroll {
+                        push_wrapped_x86_flag(b, "-fno-unroll-loops", is_clang_cl);
+                    }
+                    if !is_clang_cl {
+                        b.flag("-fno-exceptions");
+                    }
+                }
+            };
+            if is_x86_pre_clang20 && !is_msvc_cl {
+                compile_group(
+                    "zg_avx512_gfni",
+                    "avx512_gfni",
+                    GROUP_ZG_AVX512_GFNI_CORE,
+                    &|b| apply_zg_common(b, false),
+                );
+                compile_group(
+                    "zg_avx512_gfni_no_unroll",
+                    "avx512_gfni",
+                    GROUP_ZG_AVX512_GFNI_NO_UNROLL,
+                    &|b| apply_zg_common(b, true),
+                );
+            } else {
+                compile_group(
+                    "zg_avx512_gfni",
+                    "avx512_gfni",
+                    GROUP_ZG_AVX512_GFNI,
+                    &|b| apply_zg_common(b, false),
+                );
+            }
         }
     } else if target_arch == "aarch64" {
         // Group N: ARMv8.0-A NEON leaf (1 TU, -fno-exceptions).

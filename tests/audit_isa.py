@@ -2,7 +2,10 @@
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
 
-"""Zero-dependency x86-64 & ARM64 ELF ISA purity, spill, COMDAT/init_array, Diag-OFF & 38-symbol ABI auditor.
+"""Zero-dependency x86-64 & ARM64 ELF & Mach-O ISA purity, spill, COMDAT/init_array, Diag-OFF & 38-symbol ABI auditor.
+
+Scope: Audits POSIX ELF (Linux/BSD) and Apple Mach-O (single-arch & universal2) objects and
+shared libraries; Windows PE/COFF binaries are outside the scope of this auditor.
 
 Reads the build-configured ``cheetah_isa_manifest.json`` emitted by ``CMakeLists.txt``
 (BUG-30) and verifies every object and linked ELF artifact against Cheetah's strict
@@ -3099,7 +3102,7 @@ def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Manifest-driven x86-64 & ARM64 ELF ISA purity, spill & 38/38 C ABI symbol auditor for Cheetah."
+        description="Manifest-driven x86-64 & ARM64 ELF/Mach-O ISA purity, spill & 38/38 C ABI symbol auditor for Cheetah (POSIX ELF & Apple Mach-O scope)."
     )
     parser.add_argument(
         "build_dir_pos",
