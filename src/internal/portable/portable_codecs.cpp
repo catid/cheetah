@@ -27,6 +27,13 @@
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+namespace cheetah_internal {
+bool arm64_has_sha3() noexcept;
+bool arm64_has_sve2() noexcept;
+}  // namespace cheetah_internal
+#endif
+
 namespace cheetah_core {
 
 CHEETAH_NOINLINE_NOVEC TowerLogExpTables::TowerLogExpTables(uint8_t alpha_in)
@@ -590,7 +597,6 @@ public:
         uint8_t* b_inv = s.b_inv;
         uint8_t* syn_mat = s.syn_mat;
         uint8_t** dst_ptrs = s.dst_ptrs;
-        uint8_t* syn_buf = s.syn_buf;
 
         uint32_t ed = 0, sd = 0, ep = 0, sp = 0;
         for (uint32_t i = 0; i < cfg_.N; ++i) {
@@ -648,135 +654,127 @@ public:
         } else if (ed > 1u) {
             for (uint32_t a = 0; a < ed; ++a) {
                 const uint32_t p = surv_par[a];
+                const uint8_t* prow = parity_mat_.data() + static_cast<size_t>(p) * cfg_.K;
                 for (uint32_t b = 0; b < ed; ++b) {
-                    b_mat[static_cast<size_t>(a) * ed + b] =
-                        parity_mat_[static_cast<size_t>(p) * cfg_.K + erased_data[b]];
-                }
-                for (uint32_t j = 0; j < sd; ++j) {
-                    syn_mat[static_cast<size_t>(a) * sd + j] =
-                        parity_mat_[static_cast<size_t>(p) * cfg_.K + surv_data[j]];
+                    b_mat[static_cast<size_t>(a) * ed + b] = prow[erased_data[b]];
                 }
                 dst_ptrs[a] = shards[erased_data[a]];
             }
-            for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
             if (!gf256_invert_matrix(b_mat, b_inv, ed)) return CodecStatus::InternalError;
 
-            run_direct_stripe_parallel_tid(cfg_.K, ed, shard_bytes, s.num_slots, pool,
-                                           [&](size_t tid, size_t off, size_t len) {
-                uint8_t* slot_syn = syn_buf + tid * s.slot_stride;
+            // Single-pass merged repair matrix M = B^{-1} * [C_surv | I_{ed}] (+0 B workspace:
+            // sd_srcs holds sd + ed == K pointers; syn_mat holds ed * K <= max_ed * K bytes).
+            // When surv_par[0] == 0 (P_0 survives), row 0 of C is all-1s so D_erased[0] is
+            // recovered by pure XOR of [D_surv, P_0, D_erased[1..ed-1]] (cutting e=2 muls by 2x).
+            for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
+            for (uint32_t a = 0; a < ed; ++a) sd_srcs[sd + a] = shards[cfg_.K + surv_par[a]];
+            const uint32_t nsrc = sd + ed;
+            const bool p0_survives = (surv_par[0] == 0u);
+            const uint32_t r_first = p0_survives ? 1u : 0u;
+            for (uint32_t r = r_first; r < ed; ++r) {
+                uint8_t* mrow = syn_mat + static_cast<size_t>(r) * nsrc;
+                const uint8_t* brow = b_inv + static_cast<size_t>(r) * ed;
+                for (uint32_t j = 0; j < sd; ++j) {
+                    const uint32_t dj = surv_data[j];
+                    uint8_t acc = p0_survives ? brow[0] : uint8_t{0u};
+                    for (uint32_t a = r_first; a < ed; ++a) {
+                        acc ^= gf256_mul(
+                            brow[a],
+                            parity_mat_[static_cast<size_t>(surv_par[a]) * cfg_.K + dj]);
+                    }
+                    mrow[j] = acc;
+                }
+                for (uint32_t a = 0; a < ed; ++a) {
+                    mrow[sd + a] = brow[a];
+                }
+            }
+
+            static constexpr uint8_t kOne = 1u;
+            run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
                 for (size_t sub = 0; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
-                    for (uint32_t a0 = 0u; a0 < ed; a0 += 4u) {
-                        const uint32_t acnt = std::min<uint32_t>(4u, ed - a0);
-                        uint8_t* syn_w4[4];
-                        for (uint32_t a = 0u; a < acnt; ++a) {
-                            syn_w4[a] = slot_syn + static_cast<size_t>(a0 + a) * cb;
-                            std::memcpy(syn_w4[a], shards[cfg_.K + surv_par[a0 + a]] + pos, slen);
-                        }
-                        for (uint32_t j0 = 0u; j0 < sd; j0 += 32u) {
-                            const uint32_t jcnt = std::min<uint32_t>(32u, sd - j0);
-                            const uint8_t* sd_sub[32];
-                            uint8_t mat_sub[4u * 32u];
-                            alignas(64) uint8_t tmp_acc[4][128];
-                            uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
-                            for (uint32_t j = 0u; j < jcnt; ++j) sd_sub[j] = sd_srcs[j0 + j];
-                            for (uint32_t a = 0u; a < acnt; ++a) {
-                                std::memcpy(mat_sub + static_cast<size_t>(a) * jcnt,
-                                            syn_mat + static_cast<size_t>(a0 + a) * sd + j0, jcnt);
-                            }
-                            for (size_t cs = 0u; cs < slen; cs += 128u) {
-                                const size_t clen = std::min<size_t>(128u, slen - cs);
-                                const uint8_t* sd_cs[32];
-                                for (uint32_t j = 0u; j < jcnt; ++j) sd_cs[j] = sd_sub[j] + pos + cs;
-                                kt_->gf8_matmul_4out(tmp_dst4, acnt, sd_cs, jcnt, mat_sub,
-                                                     false, false, 0u, clen);
-                                for (uint32_t a = 0u; a < acnt; ++a) {
-                                    kt_->xor_buf(syn_w4[a] + cs, tmp_acc[a], clen);
-                                }
+                    if (p0_survives) {
+                        kt_->gf8_matmul_4out(dst_ptrs + 1u, ed - 1u, sd_srcs, nsrc,
+                                             syn_mat + nsrc, /*row0_is_ones=*/false,
+                                             /*col0_is_ones=*/false, pos, slen);
+                        if (nsrc <= 64u) {
+                            const uint8_t* xor_srcs[64];
+                            for (uint32_t j = 0u; j <= sd; ++j) xor_srcs[j] = sd_srcs[j];
+                            for (uint32_t r = 1u; r < ed; ++r) xor_srcs[sd + r] = dst_ptrs[r];
+                            kt_->gf8_matmul_4out(dst_ptrs, 1u, xor_srcs, nsrc, &kOne,
+                                                 /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                                 pos, slen);
+                        } else {
+                            kt_->gf8_matmul_4out(dst_ptrs, 1u, sd_srcs, sd + 1u, &kOne,
+                                                 /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                                 pos, slen);
+                            for (uint32_t r = 1u; r < ed; ++r) {
+                                kt_->xor_buf(dst_ptrs[0] + pos, dst_ptrs[r] + pos, slen);
                             }
                         }
-                    }
-                    for (uint32_t a0 = 0u; a0 < ed; a0 += 4u) {
-                        const uint32_t acnt = std::min<uint32_t>(4u, ed - a0);
-                        uint8_t* dst4[4];
-                        for (uint32_t a = 0u; a < acnt; ++a) dst4[a] = dst_ptrs[a0 + a] + pos;
-                        for (uint32_t b0 = 0u; b0 < ed; b0 += 32u) {
-                            const uint32_t bcnt = std::min<uint32_t>(32u, ed - b0);
-                            const uint8_t* syn_r[32];
-                            uint8_t mat_sub[4u * 32u];
-                            for (uint32_t b = 0u; b < bcnt; ++b) {
-                                syn_r[b] = slot_syn + static_cast<size_t>(b0 + b) * cb;
-                            }
-                            for (uint32_t a = 0u; a < acnt; ++a) {
-                                std::memcpy(mat_sub + static_cast<size_t>(a) * bcnt,
-                                            b_inv + static_cast<size_t>(a0 + a) * ed + b0, bcnt);
-                            }
-                            if (b0 == 0u) {
-                                kt_->gf8_matmul_4out(dst4, acnt, syn_r, bcnt, mat_sub,
-                                                     false, false, 0u, slen);
-                            } else {
-                                alignas(64) uint8_t tmp_acc[4][128];
-                                uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
-                                for (size_t cs = 0u; cs < slen; cs += 128u) {
-                                    const size_t clen = std::min<size_t>(128u, slen - cs);
-                                    const uint8_t* syn_cs[32];
-                                    for (uint32_t b = 0u; b < bcnt; ++b) syn_cs[b] = syn_r[b] + cs;
-                                    kt_->gf8_matmul_4out(tmp_dst4, acnt, syn_cs, bcnt, mat_sub,
-                                                         false, false, 0u, clen);
-                                    for (uint32_t a = 0u; a < acnt; ++a) {
-                                        kt_->xor_buf(dst4[a] + cs, tmp_acc[a], clen);
-                                    }
-                                }
-                            }
-                        }
+                    } else {
+                        kt_->gf8_matmul_4out(dst_ptrs, ed, sd_srcs, nsrc, syn_mat,
+                                             /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                             pos, slen);
                     }
                 }
             });
         }
 
         if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
-            run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
-                uint8_t row4_mat[4u * 32u];
-                uint8_t* row4_dst[4];
-                for (size_t sub = 0; sub < len; sub += cb) {
-                    const size_t slen = std::min(cb, len - sub);
-                    const size_t pos = off + sub;
-                    for (uint32_t r0 = 0; r0 < ep; r0 += 4u) {
-                        const uint32_t rcnt = std::min<uint32_t>(4u, ep - r0);
-                        for (uint32_t r = 0; r < rcnt; ++r) {
-                            row4_dst[r] = shards[cfg_.K + erased_par[r0 + r]];
-                        }
-                        for (uint32_t j0 = 0u; j0 < cfg_.K; j0 += 32u) {
-                            const uint32_t jcnt = std::min<uint32_t>(32u, cfg_.K - j0);
-                            for (uint32_t r = 0; r < rcnt; ++r) {
-                                std::memcpy(row4_mat + static_cast<size_t>(r) * jcnt,
-                                            parity_mat_.data() + static_cast<size_t>(erased_par[r0 + r]) * cfg_.K + j0,
-                                            jcnt);
-                            }
-                            if (j0 == 0u) {
-                                kt_->gf8_matmul_4out(row4_dst, rcnt, shards, jcnt, row4_mat,
-                                                     (erased_par[r0] == 0u), true, pos, slen);
-                            } else {
-                                alignas(64) uint8_t tmp_acc[4][128];
-                                uint8_t* tmp_dst4[4] = {tmp_acc[0], tmp_acc[1], tmp_acc[2], tmp_acc[3]};
-                                for (size_t cs = 0u; cs < slen; cs += 128u) {
-                                    const size_t clen = std::min<size_t>(128u, slen - cs);
-                                    const uint8_t* srcs_cs[32];
-                                    for (uint32_t j = 0u; j < jcnt; ++j) {
-                                        srcs_cs[j] = shards[j0 + j] + pos + cs;
-                                    }
-                                    kt_->gf8_matmul_4out(tmp_dst4, rcnt, srcs_cs, jcnt, row4_mat,
-                                                         (erased_par[r0] == 0u), false, 0u, clen);
-                                    for (uint32_t r = 0; r < rcnt; ++r) {
-                                        kt_->xor_buf(row4_dst[r] + pos + cs, tmp_acc[r], clen);
-                                    }
+            const uint32_t max_ed_cap = std::min(cfg_.K, cfg_.M);
+            if (ep <= max_ed_cap) {
+                for (uint32_t r = 0u; r < ep; ++r) {
+                    const uint32_t pidx = erased_par[r];
+                    dst_ptrs[r] = shards[cfg_.K + pidx];
+                    std::memcpy(syn_mat + static_cast<size_t>(r) * cfg_.K,
+                                parity_mat_.data() + static_cast<size_t>(pidx) * cfg_.K,
+                                cfg_.K);
+                }
+                const bool ep_row0_ones = (erased_par[0] == 0u);
+                run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        kt_->gf8_matmul_4out(dst_ptrs, ep, shards, cfg_.K, syn_mat,
+                                             ep_row0_ones, /*col0_is_ones=*/true,
+                                             off + sub, slen);
+                    }
+                });
+            } else {
+                run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
+                    uint8_t row4_mat[4u * 256u];
+                    uint8_t* row4_dst[4];
+                    for (size_t sub = 0; sub < len; sub += cb) {
+                        const size_t slen = std::min(cb, len - sub);
+                        const size_t pos = off + sub;
+                        if (cfg_.K <= 256u) {
+                            for (uint32_t r0 = 0; r0 < ep; r0 += 4u) {
+                                const uint32_t rcnt = std::min<uint32_t>(4u, ep - r0);
+                                for (uint32_t r = 0; r < rcnt; ++r) {
+                                    const uint32_t pidx = erased_par[r0 + r];
+                                    row4_dst[r] = shards[cfg_.K + pidx];
+                                    std::memcpy(row4_mat + static_cast<size_t>(r) * cfg_.K,
+                                                parity_mat_.data() + static_cast<size_t>(pidx) * cfg_.K,
+                                                cfg_.K);
                                 }
+                                kt_->gf8_matmul_4out(row4_dst, rcnt, shards, cfg_.K, row4_mat,
+                                                     (erased_par[r0] == 0u), /*col0_is_ones=*/true,
+                                                     pos, slen);
+                            }
+                        } else {
+                            for (uint32_t r = 0; r < ep; ++r) {
+                                const uint32_t pidx = erased_par[r];
+                                uint8_t* dst1[1] = {shards[cfg_.K + pidx]};
+                                kt_->gf8_matmul_4out(
+                                    dst1, 1u, shards, cfg_.K,
+                                    parity_mat_.data() + static_cast<size_t>(pidx) * cfg_.K,
+                                    (pidx == 0u), /*col0_is_ones=*/true, pos, slen);
                             }
                         }
                     }
-                }
-            });
+                });
+            }
         }
         return CodecStatus::Ok;
     }
@@ -1235,7 +1233,7 @@ public:
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
         }
 
-        const size_t cb = std::min<size_t>(cfg_.chunk_bytes, 4096u);
+        size_t cb = std::min<size_t>(cfg_.chunk_bytes, 4096u);
         static constexpr uint8_t kOne = 1u;
         if (cfg_.M == 1u) {
             run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
@@ -1249,6 +1247,11 @@ public:
             });
             return CodecStatus::Ok;
         }
+        // Bound (K + M) * cb to 512 KiB (multiple of 512 B, min 512 B) so data shards touched by
+        // row-0 XOR stay L2-resident (e.g. 257 KiB on 512+2 vs 2.01 MiB L2 spill at cb = 4096).
+        const size_t n_tot = std::max<size_t>(1u, static_cast<size_t>(cfg_.K) + cfg_.M);
+        const size_t l2_cb = std::max<size_t>(512u, (size_t{512u * 1024u} / n_tot) & ~size_t{511u});
+        cb = std::min<size_t>(cb, l2_cb);
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             uint8_t* dst0[1] = {parity_shards[0]};
             for (size_t sub = 0; sub < len; sub += cb) {
@@ -1371,6 +1374,70 @@ public:
                     }
                 });
             }
+        } else if (ed > 1u && (ed <= 4u || static_cast<size_t>(ed) * ed <= shard_bytes)) {
+            // Single-pass merged GF(2^16) repair matrix M = B^{-1} * [C_surv | I_{ed}] (+0 B WS).
+            // When surv_par[0] == 0 (P_0 survives), row 0 of Normalized Cauchy is all-1s so only
+            // ed - 1 rows require GF(2^16) multiplies and dst_ptrs[0] is recovered by pure XOR!
+            for (uint32_t a = 0; a < ed; ++a) {
+                const uint32_t p = surv_par[a];
+                const uint16_t* prow = parity_mat_.data() + static_cast<size_t>(p) * cfg_.K;
+                for (uint32_t b = 0; b < ed; ++b) {
+                    b_mat[static_cast<size_t>(a) * ed + b] = prow[erased_data[b]];
+                }
+                dst_ptrs[a] = shards[erased_data[a]];
+            }
+            if (!gf65536_invert_matrix(b_mat, b_inv, ed, alpha_)) return CodecStatus::InternalError;
+
+            const uint32_t nsrc = sd + ed;
+            TowerTwiddle* syn_tw = start_lifetime_array<TowerTwiddle>(
+                s.raw_syn_tw, static_cast<size_t>(ed) * nsrc);
+            for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
+            for (uint32_t a = 0; a < ed; ++a) sd_srcs[sd + a] = shards[cfg_.K + surv_par[a]];
+
+            const bool p0_survives = (surv_par[0] == 0u);
+            const uint32_t r_first = p0_survives ? 1u : 0u;
+            for (uint32_t r = r_first; r < ed; ++r) {
+                TowerTwiddle* mrow = syn_tw + static_cast<size_t>(r) * nsrc;
+                const uint16_t* brow = b_inv + static_cast<size_t>(r) * ed;
+                for (uint32_t j = 0; j < sd; ++j) {
+                    const uint32_t dj = surv_data[j];
+                    uint16_t acc = p0_survives ? brow[0] : uint16_t{0u};
+                    for (uint32_t a = r_first; a < ed; ++a) {
+                        acc ^= tower_mul(
+                            brow[a],
+                            parity_mat_[static_cast<size_t>(surv_par[a]) * cfg_.K + dj],
+                            alpha_);
+                    }
+                    mrow[j] = make_tower_twiddle(acc, alpha_);
+                }
+                for (uint32_t a = 0; a < ed; ++a) {
+                    mrow[sd + a] = make_tower_twiddle(brow[a], alpha_);
+                }
+            }
+
+            const size_t n_tot = std::max<size_t>(1u, static_cast<size_t>(nsrc) + ed);
+            const size_t l2_cb = std::max<size_t>(512u, (size_t{512u * 1024u} / n_tot) & ~size_t{511u});
+            const size_t eff_cb = p0_survives ? std::min<size_t>(cb, l2_cb) : cb;
+            static constexpr uint8_t kOne = 1u;
+            run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
+                for (size_t sub = 0; sub < len; sub += eff_cb) {
+                    const size_t slen = std::min(eff_cb, len - sub);
+                    const size_t pos = off + sub;
+                    if (p0_survives) {
+                        run_gf16_matmul(dst_ptrs + 1u, ed - 1u, pos, sd_srcs, nsrc, pos,
+                                        syn_tw + nsrc, slen, planar_, planar_, /*xor_acc=*/false);
+                        kt_->gf8_matmul_4out(dst_ptrs, 1u, sd_srcs, sd + 1u, &kOne,
+                                             /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                             pos, slen);
+                        for (uint32_t r = 1u; r < ed; ++r) {
+                            kt_->xor_buf(dst_ptrs[0] + pos, dst_ptrs[r] + pos, slen);
+                        }
+                    } else {
+                        run_gf16_matmul(dst_ptrs, ed, pos, sd_srcs, nsrc, pos,
+                                        syn_tw, slen, planar_, planar_, /*xor_acc=*/false);
+                    }
+                }
+            });
         } else if (ed > 1u) {
             TowerTwiddle* b_inv_tw = start_lifetime_array<TowerTwiddle>(
                 s.raw_b_inv_tw, static_cast<size_t>(ed) * ed);
@@ -2524,24 +2591,33 @@ public:
                     uint32_t pos = 0u, shift = T;
                     while (pos < bulk_k_) {
                         const uint32_t take = std::min(T, bulk_k_ - pos);
-                        uint8_t* dst = init ? tmp : acc;
-                        for (uint32_t i = 0u; i < T; ++i) {
-                            if (i < take) {
-                                load_slice(dst + static_cast<size_t>(i) * len,
-                                           static_cast<const uint8_t*>(original_data[pos + i]),
-                                           abs_off, len);
-                            } else {
-                                std::memset(dst + static_cast<size_t>(i) * len, 0, len);
-                            }
-                        }
-                        ifft_rec(dst, block_dim_, shift, len, take);
-                        if (init) {
-                            for (uint32_t i = 0u; i < T; ++i) {
-                                kt_->xor_buf(acc + static_cast<size_t>(i) * len,
-                                             tmp + static_cast<size_t>(i) * len, len);
-                            }
-                        } else {
+                        if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_inv_from_ptrs != nullptr) {
+                            ifft_block_from_ptrs_acc(
+                                acc, tmp, init, shift, abs_off, len, take,
+                                [&](uint32_t i) -> const uint8_t* {
+                                    return static_cast<const uint8_t*>(original_data[pos + i]);
+                                });
                             init = true;
+                        } else {
+                            uint8_t* dst = init ? tmp : acc;
+                            for (uint32_t i = 0u; i < T; ++i) {
+                                if (i < take) {
+                                    load_slice(dst + static_cast<size_t>(i) * len,
+                                               static_cast<const uint8_t*>(original_data[pos + i]),
+                                               abs_off, len);
+                                } else {
+                                    std::memset(dst + static_cast<size_t>(i) * len, 0, len);
+                                }
+                            }
+                            ifft_rec(dst, block_dim_, shift, len, take);
+                            if (init) {
+                                for (uint32_t i = 0u; i < T; ++i) {
+                                    kt_->xor_buf(acc + static_cast<size_t>(i) * len,
+                                                 tmp + static_cast<size_t>(i) * len, len);
+                                }
+                            } else {
+                                init = true;
+                            }
                         }
                         pos += take;
                         shift += T;
@@ -2859,6 +2935,33 @@ private:
             fft_rec_sub(slab, q - 1u, shift, row_stride, len, out_lim);
             return;
         }
+        if ((q == 3u || q >= 5u) && kt_->r2b32 != nullptr) {
+            const uint32_t quarter = sz >> 2u;
+            const uint32_t eighth = sz >> 3u;
+            const uint8_t tw7[7] = {
+                tw,
+                stage_tw_[q - 2u][shift >> (q - 1u)],
+                stage_tw_[q - 2u][(shift + half) >> (q - 1u)],
+                stage_tw_[q - 3u][shift >> (q - 2u)],
+                stage_tw_[q - 3u][(shift + quarter) >> (q - 2u)],
+                stage_tw_[q - 3u][(shift + half) >> (q - 2u)],
+                stage_tw_[q - 3u][(shift + half + quarter) >> (q - 2u)],
+            };
+            const size_t step8 = static_cast<size_t>(eighth) * row_stride;
+            for (uint32_t r = 0u; r < eighth; ++r) {
+                kt_->r2b32->sub_r8_fwd(slab + static_cast<size_t>(r) * row_stride, step8, tw7, len);
+            }
+            if (q > 3u) {
+                for (uint32_t o = 0u; o < 8u; ++o) {
+                    const uint32_t base_row = o * eighth;
+                    if (base_row >= out_lim) break;
+                    fft_rec_sub(slab + static_cast<size_t>(base_row) * row_stride,
+                                q - 3u, shift + base_row, row_stride, len,
+                                std::min(eighth, out_lim - base_row));
+                }
+            }
+            return;
+        }
         if (q >= 2u) {
             const uint32_t quarter = sz >> 2;
             const uint32_t st_lo = q - 2u;
@@ -2903,6 +3006,36 @@ private:
             }
             return;
         }
+        if ((q == 3u || q >= 5u) && kt_->r2b32 != nullptr) {
+            const uint32_t quarter = sz >> 2u;
+            const uint32_t eighth = sz >> 3u;
+            if (in_lim > sz - eighth) {
+                if (q > 3u) {
+                    for (uint32_t o = 0u; o < 7u; ++o) {
+                        const uint32_t base_row = o * eighth;
+                        ifft_rec_sub(slab + static_cast<size_t>(base_row) * row_stride,
+                                     q - 3u, shift + base_row, row_stride, len, eighth);
+                    }
+                    ifft_rec_sub(slab + static_cast<size_t>(7u * eighth) * row_stride,
+                                 q - 3u, shift + 7u * eighth, row_stride, len,
+                                 in_lim - 7u * eighth);
+                }
+                const uint8_t tw7[7] = {
+                    tw,
+                    stage_tw_[q - 2u][shift >> (q - 1u)],
+                    stage_tw_[q - 2u][(shift + half) >> (q - 1u)],
+                    stage_tw_[q - 3u][shift >> (q - 2u)],
+                    stage_tw_[q - 3u][(shift + quarter) >> (q - 2u)],
+                    stage_tw_[q - 3u][(shift + half) >> (q - 2u)],
+                    stage_tw_[q - 3u][(shift + half + quarter) >> (q - 2u)],
+                };
+                const size_t step8 = static_cast<size_t>(eighth) * row_stride;
+                for (uint32_t r = 0u; r < eighth; ++r) {
+                    kt_->r2b32->sub_r8_inv(slab + static_cast<size_t>(r) * row_stride, step8, tw7, len);
+                }
+                return;
+            }
+        }
         if (q >= 2u) {
             const uint32_t quarter = sz >> 2;
             if (in_lim > half + quarter) {
@@ -2931,6 +3064,313 @@ private:
         }
     }
 
+    // Iterative (zero-recursion) upper FFT/IFFT helpers executing only stages st >= 2
+    // (leaving bottom 2 stages st = 0, 1 for zero-copy pointer-fused gf8_r4_*_ptrs).
+    void fft_above_q2(uint8_t* slab, uint32_t q_top, uint32_t shift_top,
+                      size_t len, uint32_t out_lim_top) const noexcept {
+        if (q_top <= 2u || q_top > 8u || out_lim_top == 0u) return;
+        struct FftWork {
+            uint32_t row0;
+            uint32_t q;
+            uint32_t shift;
+            uint32_t lim;
+        };
+        FftWork stk[24];
+        uint32_t sp = 0u;
+        stk[sp++] = FftWork{0u, q_top, shift_top, out_lim_top};
+        while (sp > 0u) {
+            const FftWork w = stk[--sp];
+            if (w.q <= 2u || w.q > 8u || w.lim == 0u) continue;
+            uint8_t* sub = slab + static_cast<size_t>(w.row0) * len;
+            const uint32_t sz = uint32_t{1} << w.q;
+            const uint32_t half = sz >> 1u;
+            const uint8_t tw = stage_tw_[w.q - 1u][w.shift >> w.q];
+            if (w.lim <= half) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    kt_->scale_xor_buf(sub + static_cast<size_t>(i) * len,
+                                       sub + static_cast<size_t>(half + i) * len, len, tw);
+                }
+                if (w.q > 3u) {
+                    stk[sp++] = FftWork{w.row0, w.q - 1u, w.shift, w.lim};
+                }
+                continue;
+            }
+            if ((w.q == 5u || w.q >= 7u) && kt_->r2b32 != nullptr) {
+                const uint32_t quarter = sz >> 2u;
+                const uint32_t eighth = sz >> 3u;
+                const uint8_t tw7[7] = {
+                    tw,
+                    stage_tw_[w.q - 2u][w.shift >> (w.q - 1u)],
+                    stage_tw_[w.q - 2u][(w.shift + half) >> (w.q - 1u)],
+                    stage_tw_[w.q - 3u][w.shift >> (w.q - 2u)],
+                    stage_tw_[w.q - 3u][(w.shift + quarter) >> (w.q - 2u)],
+                    stage_tw_[w.q - 3u][(w.shift + half) >> (w.q - 2u)],
+                    stage_tw_[w.q - 3u][(w.shift + half + quarter) >> (w.q - 2u)],
+                };
+                const size_t step8 = static_cast<size_t>(eighth) * len;
+                for (uint32_t r = 0u; r < eighth; ++r) {
+                    kt_->r2b32->sub_r8_fwd(sub + static_cast<size_t>(r) * len, step8, tw7, len);
+                }
+                if (w.q > 5u) {
+                    for (uint32_t o = 8u; o-- > 0u; ) {
+                        const uint32_t base_row = o * eighth;
+                        if (base_row >= w.lim) continue;
+                        stk[sp++] = FftWork{w.row0 + base_row, w.q - 3u,
+                                            w.shift + base_row,
+                                            std::min(eighth, w.lim - base_row)};
+                    }
+                }
+                continue;
+            }
+            if (w.q >= 4u) {
+                const uint32_t quarter = sz >> 2u;
+                const uint8_t tw01 = stage_tw_[w.q - 2u][w.shift >> (w.q - 1u)];
+                const uint8_t tw23 = stage_tw_[w.q - 2u][(w.shift + half) >> (w.q - 1u)];
+                kt_->gf8_r4_fwd_batch(sub, quarter, len, len, tw, tw01, tw23);
+                if (w.q > 4u) {
+                    const uint32_t rem_hi = w.lim - half;
+                    if (rem_hi > quarter) {
+                        stk[sp++] = FftWork{w.row0 + half + quarter, w.q - 2u,
+                                            w.shift + half + quarter, rem_hi - quarter};
+                    }
+                    stk[sp++] = FftWork{w.row0 + half, w.q - 2u,
+                                        w.shift + half, std::min(quarter, rem_hi)};
+                    stk[sp++] = FftWork{w.row0 + quarter, w.q - 2u,
+                                        w.shift + quarter, quarter};
+                    stk[sp++] = FftWork{w.row0, w.q - 2u, w.shift, quarter};
+                }
+                continue;
+            }
+            // w.q == 3u: 1 remaining stage (st = 2).
+            for (uint32_t i = 0u; i < half; ++i) {
+                kt_->gf8_r2_fwd(sub + static_cast<size_t>(i) * len,
+                                sub + static_cast<size_t>(half + i) * len, len, tw);
+            }
+        }
+    }
+
+    void ifft_above_q2(uint8_t* slab, uint32_t q_top, uint32_t shift_top,
+                       size_t len, uint32_t in_lim_top) const noexcept {
+        if (q_top <= 2u || q_top > 8u || in_lim_top == 0u) return;
+        struct IfftWork {
+            uint32_t row0;
+            uint32_t q;
+            uint32_t shift;
+            uint32_t lim;
+            uint32_t post;
+        };
+        IfftWork stk[32];
+        uint32_t sp = 0u;
+        stk[sp++] = IfftWork{0u, q_top, shift_top, in_lim_top, 0u};
+        while (sp > 0u) {
+            const IfftWork w = stk[--sp];
+            if (w.q <= 2u || w.q > 8u || w.lim == 0u) continue;
+            uint8_t* sub = slab + static_cast<size_t>(w.row0) * len;
+            const uint32_t sz = uint32_t{1} << w.q;
+            const uint32_t half = sz >> 1u;
+            const uint8_t tw = stage_tw_[w.q - 1u][w.shift >> w.q];
+            if (w.post == 0u) {
+                if (w.lim <= half) {
+                    stk[sp++] = IfftWork{w.row0, w.q, w.shift, w.lim, 1u};
+                    if (w.q > 3u) {
+                        stk[sp++] = IfftWork{w.row0, w.q - 1u, w.shift, w.lim, 0u};
+                    }
+                    continue;
+                }
+                if ((w.q == 5u || w.q >= 7u) && kt_->r2b32 != nullptr && w.lim > sz - (sz >> 3u)) {
+                    stk[sp++] = IfftWork{w.row0, w.q, w.shift, w.lim, 2u};
+                    if (w.q > 5u) {
+                        const uint32_t eighth = sz >> 3u;
+                        stk[sp++] = IfftWork{w.row0 + 7u * eighth, w.q - 3u,
+                                             w.shift + 7u * eighth, w.lim - 7u * eighth, 0u};
+                        for (uint32_t o = 7u; o-- > 0u; ) {
+                            stk[sp++] = IfftWork{w.row0 + o * eighth, w.q - 3u,
+                                                 w.shift + o * eighth, eighth, 0u};
+                        }
+                    }
+                    continue;
+                }
+                if (w.q >= 4u && w.lim > half + (sz >> 2u)) {
+                    stk[sp++] = IfftWork{w.row0, w.q, w.shift, w.lim, 3u};
+                    if (w.q > 4u) {
+                        const uint32_t quarter = sz >> 2u;
+                        stk[sp++] = IfftWork{w.row0 + half + quarter, w.q - 2u,
+                                             w.shift + half + quarter, w.lim - half - quarter, 0u};
+                        stk[sp++] = IfftWork{w.row0 + half, w.q - 2u,
+                                             w.shift + half, quarter, 0u};
+                        stk[sp++] = IfftWork{w.row0 + quarter, w.q - 2u,
+                                             w.shift + quarter, quarter, 0u};
+                        stk[sp++] = IfftWork{w.row0, w.q - 2u, w.shift, quarter, 0u};
+                    }
+                    continue;
+                }
+                stk[sp++] = IfftWork{w.row0, w.q, w.shift, w.lim, 4u};
+                if (w.q > 3u) {
+                    stk[sp++] = IfftWork{w.row0 + half, w.q - 1u,
+                                         w.shift + half, w.lim - half, 0u};
+                    stk[sp++] = IfftWork{w.row0, w.q - 1u, w.shift, half, 0u};
+                }
+                continue;
+            }
+            if (w.post == 1u) {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    kt_->gf8_r2_inv_zero_hi(sub + static_cast<size_t>(i) * len,
+                                            sub + static_cast<size_t>(half + i) * len, len, tw);
+                }
+            } else if (w.post == 2u) {
+                const uint32_t quarter = sz >> 2u;
+                const uint32_t eighth = sz >> 3u;
+                const uint8_t tw7[7] = {
+                    tw,
+                    stage_tw_[w.q - 2u][w.shift >> (w.q - 1u)],
+                    stage_tw_[w.q - 2u][(w.shift + half) >> (w.q - 1u)],
+                    stage_tw_[w.q - 3u][w.shift >> (w.q - 2u)],
+                    stage_tw_[w.q - 3u][(w.shift + quarter) >> (w.q - 2u)],
+                    stage_tw_[w.q - 3u][(w.shift + half) >> (w.q - 2u)],
+                    stage_tw_[w.q - 3u][(w.shift + half + quarter) >> (w.q - 2u)],
+                };
+                const size_t step8 = static_cast<size_t>(eighth) * len;
+                for (uint32_t r = 0u; r < eighth; ++r) {
+                    kt_->r2b32->sub_r8_inv(sub + static_cast<size_t>(r) * len, step8, tw7, len);
+                }
+            } else if (w.post == 3u) {
+                const uint32_t quarter = sz >> 2u;
+                const uint8_t tw01 = stage_tw_[w.q - 2u][w.shift >> (w.q - 1u)];
+                const uint8_t tw23 = stage_tw_[w.q - 2u][(w.shift + half) >> (w.q - 1u)];
+                kt_->gf8_r4_inv_batch(sub, quarter, len, len, tw, tw01, tw23);
+            } else {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    kt_->gf8_r2_inv(sub + static_cast<size_t>(i) * len,
+                                    sub + static_cast<size_t>(half + i) * len, len, tw);
+                }
+            }
+        }
+    }
+
+    template <typename SrcFn>
+    void ifft_block_from_ptrs_acc(uint8_t* acc,
+                                  uint8_t* tmp,
+                                  bool acc_initialized,
+                                  uint32_t shift,
+                                  size_t src_off,
+                                  size_t len,
+                                  uint32_t in_lim,
+                                  SrcFn&& get_src) const noexcept {
+        const uint32_t T = block_;
+        uint8_t* dst = acc_initialized ? tmp : acc;
+        for (uint32_t g = 0u; g < T; g += 4u) {
+            if (g >= in_lim) {
+                std::memset(dst + static_cast<size_t>(g) * len, 0, size_t{4u} * len);
+                continue;
+            }
+            const uint8_t* s4[4] = {
+                (g + 0u < in_lim) ? get_src(g + 0u) : nullptr,
+                (g + 1u < in_lim) ? get_src(g + 1u) : nullptr,
+                (g + 2u < in_lim) ? get_src(g + 2u) : nullptr,
+                (g + 3u < in_lim) ? get_src(g + 3u) : nullptr,
+            };
+            const uint32_t sh = shift + g;
+            kt_->gf8_r4_inv_from_ptrs(dst + static_cast<size_t>(g) * len, len,
+                                      s4, src_off, len,
+                                      stage_tw_[1][sh >> 2u],
+                                      stage_tw_[0][sh >> 1u],
+                                      stage_tw_[0][(sh + 2u) >> 1u]);
+        }
+        if (!acc_initialized) {
+            ifft_above_q2(acc, block_dim_, shift, len, in_lim);
+            return;
+        }
+        if (block_dim_ == 5u && in_lim > 28u && kt_->r2b32 != nullptr) {
+            const uint8_t tw7[7] = {
+                stage_tw_[4][shift >> 5u],
+                stage_tw_[3][shift >> 4u],
+                stage_tw_[3][(shift + 16u) >> 4u],
+                stage_tw_[2][shift >> 3u],
+                stage_tw_[2][(shift + 8u) >> 3u],
+                stage_tw_[2][(shift + 16u) >> 3u],
+                stage_tw_[2][(shift + 24u) >> 3u],
+            };
+            const size_t step8 = size_t{4u} * len;
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                kt_->r2b32->sub_r8_inv_xor_acc(acc + static_cast<size_t>(r) * len,
+                                               tmp + static_cast<size_t>(r) * len,
+                                               step8, tw7, len);
+            }
+            return;
+        }
+        if (block_dim_ == 4u && in_lim > 12u && kt_->r2b32 != nullptr) {
+            const uint8_t tw = stage_tw_[3][shift >> 4u];
+            const uint8_t tw01 = stage_tw_[2][shift >> 3u];
+            const uint8_t tw23 = stage_tw_[2][(shift + 8u) >> 3u];
+            const size_t step4 = size_t{4u} * len;
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                kt_->r2b32->sub_r4_inv_xor_acc(acc + static_cast<size_t>(r) * len,
+                                               tmp + static_cast<size_t>(r) * len,
+                                               step4, tw, tw01, tw23, len);
+            }
+            return;
+        }
+        ifft_above_q2(tmp, block_dim_, shift, len, in_lim);
+        for (uint32_t i = 0u; i < T; ++i) {
+            kt_->xor_buf(acc + static_cast<size_t>(i) * len,
+                         tmp + static_cast<size_t>(i) * len, len);
+        }
+    }
+
+    template <typename DstFn>
+    void fft_block_to_ptrs(uint8_t* src_slab,
+                           uint8_t* tmp_slab,
+                           bool preserve_src,
+                           uint32_t shift,
+                           size_t dst_off,
+                           size_t len,
+                           uint32_t out_lim,
+                           DstFn&& get_dst) const noexcept {
+        if (out_lim == 0u) return;
+        const uint32_t T = block_;
+        uint8_t* work = src_slab;
+        if (preserve_src) {
+            work = tmp_slab;
+            if (block_dim_ == 5u && out_lim > 16u && kt_->r2b32 != nullptr) {
+                const uint8_t tw7[7] = {
+                    stage_tw_[4][shift >> 5u],
+                    stage_tw_[3][shift >> 4u],
+                    stage_tw_[3][(shift + 16u) >> 4u],
+                    stage_tw_[2][shift >> 3u],
+                    stage_tw_[2][(shift + 8u) >> 3u],
+                    stage_tw_[2][(shift + 16u) >> 3u],
+                    stage_tw_[2][(shift + 24u) >> 3u],
+                };
+                const size_t step8 = size_t{4u} * len;
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    kt_->r2b32->sub_r8_fwd_oop(work + static_cast<size_t>(r) * len,
+                                               src_slab + static_cast<size_t>(r) * len,
+                                               step8, tw7, len);
+                }
+            } else {
+                std::memcpy(work, src_slab, static_cast<size_t>(T) * len);
+                fft_above_q2(work, block_dim_, shift, len, out_lim);
+            }
+        } else {
+            fft_above_q2(work, block_dim_, shift, len, out_lim);
+        }
+        for (uint32_t g = 0u; g < out_lim; g += 4u) {
+            uint8_t* d4[4] = {
+                (g + 0u < out_lim) ? get_dst(g + 0u) : nullptr,
+                (g + 1u < out_lim) ? get_dst(g + 1u) : nullptr,
+                (g + 2u < out_lim) ? get_dst(g + 2u) : nullptr,
+                (g + 3u < out_lim) ? get_dst(g + 3u) : nullptr,
+            };
+            if (!d4[0] && !d4[1] && !d4[2] && !d4[3]) continue;
+            const uint32_t sh = shift + g;
+            kt_->gf8_r4_fwd_to_ptrs(d4, dst_off,
+                                    work + static_cast<size_t>(g) * len, len, len,
+                                    stage_tw_[1][sh >> 2u],
+                                    stage_tw_[0][sh >> 1u],
+                                    stage_tw_[0][(sh + 2u) >> 1u]);
+        }
+    }
+
     void formal_deriv_sub(uint8_t* slab, uint32_t n,
                           size_t row_stride, size_t len) const noexcept {
         if (n == 0u) return;
@@ -2938,16 +3378,29 @@ private:
             std::memset(slab, 0, len);
             return;
         }
-        const uint32_t log_n = log2_pow2_u32(n);
+        const uint32_t log_n = std::min<uint32_t>(8u, log2_pow2_u32(n));
         for (uint32_t r = 0; r < n; ++r) {
             uint8_t* dst = slab + static_cast<size_t>(r) * row_stride;
-            std::memset(dst, 0, len);
+            const uint8_t* srcs[8];
+            uint8_t coefs[8];
+            uint32_t cnt = 0u;
             for (uint32_t j = 0; j < log_n; ++j) {
                 const uint32_t bit = uint32_t{1} << j;
                 if ((r & bit) == 0u) {
-                    kt_->scale_xor_buf(dst, slab + static_cast<size_t>(r | bit) * row_stride,
-                                       len, deriv_scale_[j]);
+                    srcs[cnt] = slab + static_cast<size_t>(r | bit) * row_stride;
+                    coefs[cnt] = deriv_scale_[j];
+                    ++cnt;
                 }
+            }
+            if (cnt == 0u) {
+                std::memset(dst, 0, len);
+            } else if (cnt == 1u) {
+                kt_->scale_buf(dst, srcs[0], len, coefs[0]);
+            } else {
+                uint8_t* dst1[1] = {dst};
+                kt_->gf8_matmul_4out(dst1, 1u, srcs, cnt, coefs,
+                                     /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                     size_t{0u}, len);
             }
         }
     }
@@ -2987,6 +3440,13 @@ private:
         const size_t max_slab_per_t = avail / static_cast<size_t>(nt);
         const size_t max_tile_budget = (rows > 0u) ? ((max_slab_per_t / rows) & ~size_t{63u}) : size_t{64u};
         size_t tile = std::min<size_t>(shard_bytes, cache_tile_cap(nt));
+        if (rows >= 64u) {
+            // Keep active 2*T slab (e.g. T=32 -> 64*1024 = 64 KiB) inside L1d and prevent
+            // 8-way Radix-8 stride step8 = (T/8)*tile from hitting 16 KiB 4-way L1d set aliasing.
+            const size_t l1_tile =
+                std::max<size_t>(size_t{512u}, (size_t{64u * 1024u} / rows) & ~size_t{63u});
+            tile = std::min<size_t>(tile, l1_tile);
+        }
         if (nt > 1u && shard_bytes >= 128u) {
             size_t total_work = 0u;
             size_t desired_tiles = static_cast<size_t>(nt);
@@ -3084,20 +3544,27 @@ private:
                         if (data_shards[pos + i] != nullptr) in_lim = i + 1u;
                     }
                     if (in_lim > 0u) {
-                        uint8_t* dst = init ? tmp : acc;
-                        for (uint32_t i = 0u; i < T; ++i) {
-                            const uint8_t* src = (i < in_lim) ? data_shards[pos + i] : nullptr;
-                            if (src) load_slice(dst + static_cast<size_t>(i) * len, src, src_off, len);
-                            else std::memset(dst + static_cast<size_t>(i) * len, 0, len);
-                        }
-                        ifft_rec(dst, block_dim_, shift, len, in_lim);
-                        if (init) {
-                            for (uint32_t i = 0u; i < T; ++i) {
-                                kt_->xor_buf(acc + static_cast<size_t>(i) * len,
-                                             tmp + static_cast<size_t>(i) * len, len);
-                            }
-                        } else {
+                        if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_inv_from_ptrs != nullptr) {
+                            ifft_block_from_ptrs_acc(
+                                acc, tmp, init, shift, src_off, len, in_lim,
+                                [&](uint32_t i) -> const uint8_t* { return data_shards[pos + i]; });
                             init = true;
+                        } else {
+                            uint8_t* dst = init ? tmp : acc;
+                            for (uint32_t i = 0u; i < T; ++i) {
+                                const uint8_t* src = (i < in_lim) ? data_shards[pos + i] : nullptr;
+                                if (src) load_slice(dst + static_cast<size_t>(i) * len, src, src_off, len);
+                                else std::memset(dst + static_cast<size_t>(i) * len, 0, len);
+                            }
+                            ifft_rec(dst, block_dim_, shift, len, in_lim);
+                            if (init) {
+                                for (uint32_t i = 0u; i < T; ++i) {
+                                    kt_->xor_buf(acc + static_cast<size_t>(i) * len,
+                                                 tmp + static_cast<size_t>(i) * len, len);
+                                }
+                            } else {
+                                init = true;
+                            }
                         }
                     }
                     pos += take;
@@ -3105,10 +3572,17 @@ private:
                 }
                 if (!init) std::memset(acc, 0, static_cast<size_t>(T) * len);
                 if (!has_spillover_) {
-                    fft_rec(acc, block_dim_, 0u, len, max_out);
-                    for (uint32_t r = 0; r < max_out; ++r) {
-                        if (!write_mask || write_mask[r]) {
-                            store_slice(parity_shards[r], acc + static_cast<size_t>(r) * len, off, len);
+                    if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_fwd_to_ptrs != nullptr) {
+                        fft_block_to_ptrs(acc, tmp, /*preserve_src=*/false, 0u, off, len, max_out,
+                                          [&](uint32_t r) -> uint8_t* {
+                                              return (!write_mask || write_mask[r]) ? parity_shards[r] : nullptr;
+                                          });
+                    } else {
+                        fft_rec(acc, block_dim_, 0u, len, max_out);
+                        for (uint32_t r = 0; r < max_out; ++r) {
+                            if (!write_mask || write_mask[r]) {
+                                store_slice(parity_shards[r], acc + static_cast<size_t>(r) * len, off, len);
+                            }
                         }
                     }
                 } else {
@@ -3117,19 +3591,53 @@ private:
                     for (uint32_t j = 0; j < spill_; ++j) {
                         const uint8_t* sp = data_shards[bulk_k_ + j];
                         if (sp) {
-                            load_slice(tmp, sp, src_off, len);
-                            kt_->xor_buf(acc + static_cast<size_t>(M_ + j) * len, tmp, len);
+                            if (!has_gl8_) {
+                                kt_->xor_buf(acc + static_cast<size_t>(M_ + j) * len, sp + src_off, len);
+                            } else {
+                                load_slice(tmp, sp, src_off, len);
+                                kt_->xor_buf(acc + static_cast<size_t>(M_ + j) * len, tmp, len);
+                            }
                         }
                     }
                     if (spill_use_cauchy_) {
-                        for (uint32_t i = 0; i < max_out; ++i) {
-                            if (write_mask && !write_mask[i]) continue;
-                            uint8_t* dst = acc + static_cast<size_t>(i) * len;
-                            const uint8_t* crow = spill_cauchy_.data() + static_cast<size_t>(i) * spill_d_;
-                            for (uint32_t j = 0; j < spill_d_; ++j) {
-                                kt_->scale_xor_buf(dst, acc + static_cast<size_t>(M_ + j) * len, len, crow[j]);
+                        if (!has_gl8_ && spill_d_ > 0u && spill_d_ <= 32u) {
+                            const uint8_t* delta_srcs[32];
+                            for (uint32_t j = 0u; j < spill_d_; ++j) {
+                                delta_srcs[j] = acc + static_cast<size_t>(M_ + j) * len;
                             }
-                            store_slice(parity_shards[i], dst, off, len);
+                            uint32_t i = 0u;
+                            while (i < max_out) {
+                                uint8_t* out4[4];
+                                uint32_t idx4[4];
+                                uint8_t crow4[4u * 32u];
+                                uint32_t rcnt = 0u;
+                                for (; i < max_out && rcnt < 4u; ++i) {
+                                    if (write_mask && !write_mask[i]) continue;
+                                    out4[rcnt] = parity_shards[i] + off;
+                                    idx4[rcnt] = i;
+                                    std::memcpy(crow4 + static_cast<size_t>(rcnt) * spill_d_,
+                                                spill_cauchy_.data() + static_cast<size_t>(i) * spill_d_,
+                                                spill_d_);
+                                    ++rcnt;
+                                }
+                                if (rcnt == 0u) break;
+                                kt_->gf8_matmul_4out(out4, rcnt, delta_srcs, spill_d_, crow4,
+                                                     /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                                     size_t{0u}, len);
+                                for (uint32_t r = 0u; r < rcnt; ++r) {
+                                    kt_->xor_buf(out4[r], acc + static_cast<size_t>(idx4[r]) * len, len);
+                                }
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < max_out; ++i) {
+                                if (write_mask && !write_mask[i]) continue;
+                                uint8_t* dst = acc + static_cast<size_t>(i) * len;
+                                const uint8_t* crow = spill_cauchy_.data() + static_cast<size_t>(i) * spill_d_;
+                                for (uint32_t j = 0; j < spill_d_; ++j) {
+                                    kt_->scale_xor_buf(dst, acc + static_cast<size_t>(M_ + j) * len, len, crow[j]);
+                                }
+                                store_slice(parity_shards[i], dst, off, len);
+                            }
                         }
                     } else {
                         std::memset(tmp, 0, static_cast<size_t>(M_) * len);
@@ -3157,21 +3665,35 @@ private:
             uint8_t* coeffs = slab;
             uint8_t* ev = slab + static_cast<size_t>(P) * len;
             uint32_t in_lim = 0u;
-            for (uint32_t i = 0u; i < K_; ++i) {
-                const uint8_t* src = data_shards[i];
-                if (src) {
-                    load_slice(coeffs + static_cast<size_t>(i) * len, src, src_off, len);
-                    in_lim = i + 1u;
-                } else {
-                    std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
+            if (!has_spillover_ && !has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_inv_from_ptrs != nullptr) {
+                for (uint32_t i = 0u; i < K_; ++i) {
+                    if (data_shards[i] != nullptr) in_lim = i + 1u;
+                }
+                if (in_lim > 0u) {
+                    ifft_block_from_ptrs_acc(
+                        coeffs, ev, /*acc_initialized=*/false, 0u, src_off, len, in_lim,
+                        [&](uint32_t i) -> const uint8_t* {
+                            return (i < K_) ? data_shards[i] : nullptr;
+                        });
+                }
+            } else {
+                for (uint32_t i = 0u; i < K_; ++i) {
+                    const uint8_t* src = data_shards[i];
+                    if (src) {
+                        load_slice(coeffs + static_cast<size_t>(i) * len, src, src_off, len);
+                        in_lim = i + 1u;
+                    } else {
+                        std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
+                    }
+                }
+                if (!has_spillover_) {
+                    for (uint32_t i = K_; i < P; ++i) {
+                        std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
+                    }
+                    ifft_rec(coeffs, block_dim_, 0u, len, in_lim);
                 }
             }
-            if (!has_spillover_) {
-                for (uint32_t i = K_; i < P; ++i) {
-                    std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
-                }
-                ifft_rec(coeffs, block_dim_, 0u, len, in_lim);
-            } else {
+            if (has_spillover_) {
                 if (in_lim == 0u) {
                     std::memset(coeffs + static_cast<size_t>(K_) * len, 0,
                                 static_cast<size_t>(spill_d_) * len);
@@ -3237,11 +3759,37 @@ private:
                             }
                         }
                     } else {
-                        std::memcpy(ev, coeffs, static_cast<size_t>(P) * len);
-                        fft_rec(ev, block_dim_, shift, len, blk_out);
-                        for (uint32_t i = 0; i < blk_out; ++i) {
-                            if (!write_mask || write_mask[p_done + i]) {
-                                store_slice(parity_shards[p_done + i], ev + static_cast<size_t>(i) * len, off, len);
+                        // Check if any later parity block also has unmasked outputs before copying coeffs!
+                        bool need_preserve = false;
+                        if (p_done + take < bulk_r_) {
+                            if (!write_mask) {
+                                need_preserve = true;
+                            } else {
+                                for (uint32_t r = p_done + take; r < bulk_r_; ++r) {
+                                    if (write_mask[r]) { need_preserve = true; break; }
+                                }
+                            }
+                        }
+                        if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_fwd_to_ptrs != nullptr) {
+                            fft_block_to_ptrs(
+                                coeffs, ev, need_preserve, shift, off, len, blk_out,
+                                [&](uint32_t i) -> uint8_t* {
+                                    return (!write_mask || write_mask[p_done + i])
+                                        ? parity_shards[p_done + i]
+                                        : nullptr;
+                                });
+                        } else {
+                            uint8_t* work = coeffs;
+                            if (need_preserve) {
+                                std::memcpy(ev, coeffs, static_cast<size_t>(P) * len);
+                                work = ev;
+                            }
+                            fft_rec(work, block_dim_, shift, len, blk_out);
+                            for (uint32_t i = 0; i < blk_out; ++i) {
+                                if (!write_mask || write_mask[p_done + i]) {
+                                    store_slice(parity_shards[p_done + i],
+                                                work + static_cast<size_t>(i) * len, off, len);
+                                }
                             }
                         }
                     }
@@ -3304,6 +3852,15 @@ private:
             }
         }
         const bool need_blk0_rec = (blk0_rec_lim > 0u);
+        uint32_t last_bulk_rec_blk = 0u;
+        for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+            const uint32_t boff = blk * T;
+            if (boff >= T + bulk_k_) break;
+            const uint32_t take = std::min(T, (T + bulk_k_) - boff);
+            for (uint32_t i = 0u; i < take; ++i) {
+                if (erased_mask[boff + i - T]) { last_bulk_rec_blk = blk; break; }
+            }
+        }
 
         return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
             uint8_t* h_later = slab;
@@ -3316,18 +3873,27 @@ private:
                 uint32_t in_lim = 0;
                 for (uint32_t i = 0; i < take; ++i) if (!erased_parent[boff + i]) in_lim = i + 1u;
                 if (in_lim == 0u) continue;
-                uint8_t* dst = acc_init ? tmp : h_later;
-                for (uint32_t i = 0; i < T; ++i) {
-                    if (i < in_lim && !erased_parent[boff + i]) {
-                        load_slice(dst + static_cast<size_t>(i) * len, shards[boff + i - T], off, len);
-                    } else std::memset(dst + static_cast<size_t>(i) * len, 0, len);
-                }
-                ifft_rec(dst, block_dim_, boff, len, in_lim);
-                if (acc_init) {
+                if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_inv_from_ptrs != nullptr) {
+                    ifft_block_from_ptrs_acc(
+                        h_later, tmp, acc_init, boff, off, len, in_lim,
+                        [&](uint32_t i) -> const uint8_t* {
+                            return !erased_parent[boff + i] ? shards[boff + i - T] : nullptr;
+                        });
+                    acc_init = true;
+                } else {
+                    uint8_t* dst = acc_init ? tmp : h_later;
                     for (uint32_t i = 0; i < T; ++i) {
-                        kt_->xor_buf(h_later + static_cast<size_t>(i) * len, tmp + static_cast<size_t>(i) * len, len);
+                        if (i < in_lim && !erased_parent[boff + i]) {
+                            load_slice(dst + static_cast<size_t>(i) * len, shards[boff + i - T], off, len);
+                        } else std::memset(dst + static_cast<size_t>(i) * len, 0, len);
                     }
-                } else acc_init = true;
+                    ifft_rec(dst, block_dim_, boff, len, in_lim);
+                    if (acc_init) {
+                        for (uint32_t i = 0; i < T; ++i) {
+                            kt_->xor_buf(h_later + static_cast<size_t>(i) * len, tmp + static_cast<size_t>(i) * len, len);
+                        }
+                    } else acc_init = true;
+                }
             }
 
             const uint32_t blk0_eval_lim = std::max(blk0_in_full, blk0_rec_lim);
@@ -3353,8 +3919,12 @@ private:
                 if (i < z_in_lim && !erased_parent[i]) {
                     if (i < M_) {
                         if (acc_init) {
-                            load_slice(tmp, shards[K_ + i], off, len);
-                            kt_->xor_buf(row, tmp, len);
+                            if (!has_gl8_) {
+                                kt_->xor_buf(row, shards[K_ + i] + off, len);
+                            } else {
+                                load_slice(tmp, shards[K_ + i], off, len);
+                                kt_->xor_buf(row, tmp, len);
+                            }
                             kt_->scale_buf(row, row, len, blk0_lam[i]);
                         } else {
                             load_scale_slice(row, shards[K_ + i], off, len, blk0_lam[i]);
@@ -3362,8 +3932,12 @@ private:
                     } else if (has_spillover_ && i < M_ + spill_) {
                         const uint32_t d_idx = bulk_k_ + (i - M_);
                         if (acc_init) {
-                            load_slice(tmp, shards[d_idx], off, len);
-                            kt_->xor_buf(row, tmp, len);
+                            if (!has_gl8_) {
+                                kt_->xor_buf(row, shards[d_idx] + off, len);
+                            } else {
+                                load_slice(tmp, shards[d_idx], off, len);
+                                kt_->xor_buf(row, tmp, len);
+                            }
                             kt_->scale_buf(row, row, len, blk0_lam[i]);
                         } else {
                             load_scale_slice(row, shards[d_idx], off, len, blk0_lam[i]);
@@ -3379,7 +3953,7 @@ private:
             }
             ifft_rec(h_later, block_dim_, 0u, len, z_in_lim);
 
-            // Step 4a: Bulk blocks (keep z_coeffs immutable in h_later for Step 4b!).
+            // Step 4a: Bulk blocks (preserve z_coeffs in h_later only when needed by later blk or 4b!).
             for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                 const uint32_t boff = blk * T;
                 if (boff >= T + bulk_k_) break;
@@ -3387,14 +3961,46 @@ private:
                 uint32_t out_lim = 0;
                 for (uint32_t i = 0; i < take; ++i) if (erased_mask[boff + i - T]) out_lim = i + 1u;
                 if (out_lim == 0u) continue;
-                std::memcpy(tmp, h_later, static_cast<size_t>(T) * len);
-                fft_rec(tmp, block_dim_, boff, len, out_lim);
+                const bool preserve_h = need_blk0_rec || (blk < last_bulk_rec_blk);
+                uint8_t* work = h_later;
+                if (preserve_h) {
+                    work = tmp;
+                    if (block_dim_ == 5u && out_lim > 16u && kt_->r2b32 != nullptr) {
+                        const uint8_t tw7[7] = {
+                            stage_tw_[4][boff >> 5u],
+                            stage_tw_[3][boff >> 4u],
+                            stage_tw_[3][(boff + 16u) >> 4u],
+                            stage_tw_[2][boff >> 3u],
+                            stage_tw_[2][(boff + 8u) >> 3u],
+                            stage_tw_[2][(boff + 16u) >> 3u],
+                            stage_tw_[2][(boff + 24u) >> 3u],
+                        };
+                        const size_t step8 = size_t{4u} * len;
+                        for (uint32_t r = 0u; r < 4u; ++r) {
+                            kt_->r2b32->sub_r8_fwd_oop(work + static_cast<size_t>(r) * len,
+                                                       h_later + static_cast<size_t>(r) * len,
+                                                       step8, tw7, len);
+                        }
+                        for (uint32_t o = 0u; o < 8u; ++o) {
+                            const uint32_t base_row = o * 4u;
+                            if (base_row >= out_lim) break;
+                            fft_rec_sub(work + static_cast<size_t>(base_row) * len,
+                                        2u, boff + base_row, len, len,
+                                        std::min<uint32_t>(4u, out_lim - base_row));
+                        }
+                    } else {
+                        std::memcpy(work, h_later, static_cast<size_t>(T) * len);
+                        fft_rec(work, block_dim_, boff, len, out_lim);
+                    }
+                } else {
+                    fft_rec(work, block_dim_, boff, len, out_lim);
+                }
                 const uint8_t bf = block_factor_[blk];
                 for (uint32_t i = 0; i < out_lim; ++i) {
                     const uint32_t coord = boff + i;
                     if (erased_mask[coord - T]) {
                         const uint8_t rev = gf256_mul(bf, kGF256Tables.exp_table[kModulus8 - loc_logs[coord]]);
-                        scale_store_slice(shards[coord - T], tmp + static_cast<size_t>(i) * len, off, len, rev);
+                        scale_store_slice(shards[coord - T], work + static_cast<size_t>(i) * len, off, len, rev);
                     }
                 }
             }
@@ -3446,30 +4052,67 @@ private:
                     if (erased_mask[K_ + bulk_r_ + s]) blk0_out = K_ + s + 1u;
                 }
             }
+            uint32_t last_rec_blk = 0u;
+            if (mode == DecodeMode::RecoverAllErased) {
+                for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
+                    if (blk == clean_blk) continue;
+                    const uint32_t p_start = (blk - 1u) * P;
+                    if (p_start >= bulk_r_) break;
+                    const uint32_t take = std::min(P, bulk_r_ - p_start);
+                    for (uint32_t i = 0; i < take; ++i) {
+                        if (erased_mask[K_ + p_start + i]) { last_rec_blk = blk; break; }
+                    }
+                }
+            }
             return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
                 uint8_t* coeffs = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(P) * len;
                 const uint32_t p_clean = (clean_blk - 1u) * P;
-                for (uint32_t i = 0; i < P; ++i) {
-                    load_slice(coeffs + static_cast<size_t>(i) * len, shards[K_ + p_clean + i], off, len);
-                }
-                ifft_rec(coeffs, block_dim_, clean_blk * P, len, P);
-                if (blk0_out > 0u) {
-                    std::memcpy(tmp, coeffs, static_cast<size_t>(P) * len);
-                    fft_rec(tmp, block_dim_, 0u, len, blk0_out);
-                    for (uint32_t j = 0; j < K_ && j < blk0_out; ++j) {
-                        if (erased_mask[j]) store_slice(shards[j], tmp + static_cast<size_t>(j) * len, off, len);
+                if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_inv_from_ptrs != nullptr) {
+                    ifft_block_from_ptrs_acc(
+                        coeffs, tmp, /*acc_initialized=*/false, clean_blk * P, off, len, P,
+                        [&](uint32_t i) -> const uint8_t* { return shards[K_ + p_clean + i]; });
+                } else {
+                    for (uint32_t i = 0; i < P; ++i) {
+                        load_slice(coeffs + static_cast<size_t>(i) * len, shards[K_ + p_clean + i], off, len);
                     }
-                    if (mode == DecodeMode::RecoverAllErased && has_spillover_) {
-                        for (uint32_t s = 0; s < spill_ && (K_ + s) < blk0_out; ++s) {
-                            if (erased_mask[K_ + bulk_r_ + s]) {
-                                store_slice(shards[K_ + bulk_r_ + s],
-                                            tmp + static_cast<size_t>(K_ + s) * len, off, len);
+                    ifft_rec(coeffs, block_dim_, clean_blk * P, len, P);
+                }
+                if (blk0_out > 0u) {
+                    const bool preserve_blk0 = (last_rec_blk != 0u);
+                    if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_fwd_to_ptrs != nullptr) {
+                        fft_block_to_ptrs(
+                            coeffs, tmp, preserve_blk0, 0u, off, len, blk0_out,
+                            [&](uint32_t idx) -> uint8_t* {
+                                if (idx < K_) return erased_mask[idx] ? shards[idx] : nullptr;
+                                if (mode == DecodeMode::RecoverAllErased && has_spillover_ &&
+                                    (idx - K_) < spill_) {
+                                    const uint32_t pidx = K_ + bulk_r_ + (idx - K_);
+                                    return erased_mask[pidx] ? shards[pidx] : nullptr;
+                                }
+                                return nullptr;
+                            });
+                    } else {
+                        uint8_t* work = coeffs;
+                        if (preserve_blk0) {
+                            std::memcpy(tmp, coeffs, static_cast<size_t>(P) * len);
+                            work = tmp;
+                        }
+                        fft_rec(work, block_dim_, 0u, len, blk0_out);
+                        for (uint32_t j = 0; j < K_ && j < blk0_out; ++j) {
+                            if (erased_mask[j]) store_slice(shards[j], work + static_cast<size_t>(j) * len, off, len);
+                        }
+                        if (mode == DecodeMode::RecoverAllErased && has_spillover_) {
+                            for (uint32_t s = 0; s < spill_ && (K_ + s) < blk0_out; ++s) {
+                                if (erased_mask[K_ + bulk_r_ + s]) {
+                                    store_slice(shards[K_ + bulk_r_ + s],
+                                                work + static_cast<size_t>(K_ + s) * len, off, len);
+                                }
                             }
                         }
                     }
                 }
-                if (mode == DecodeMode::RecoverAllErased) {
+                if (last_rec_blk != 0u) {
                     for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                         if (blk == clean_blk) continue;
                         const uint32_t p_start = (blk - 1u) * P;
@@ -3480,11 +4123,27 @@ private:
                             if (erased_mask[K_ + p_start + i]) out_lim = i + 1u;
                         }
                         if (out_lim == 0u) continue;
-                        std::memcpy(tmp, coeffs, static_cast<size_t>(P) * len);
-                        fft_rec(tmp, block_dim_, blk * P, len, out_lim);
-                        for (uint32_t i = 0; i < out_lim; ++i) {
-                            if (erased_mask[K_ + p_start + i]) {
-                                store_slice(shards[K_ + p_start + i], tmp + static_cast<size_t>(i) * len, off, len);
+                        const bool preserve_blk = (blk < last_rec_blk);
+                        if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_fwd_to_ptrs != nullptr) {
+                            fft_block_to_ptrs(
+                                coeffs, tmp, preserve_blk, blk * P, off, len, out_lim,
+                                [&](uint32_t i) -> uint8_t* {
+                                    return erased_mask[K_ + p_start + i]
+                                        ? shards[K_ + p_start + i]
+                                        : nullptr;
+                                });
+                        } else {
+                            uint8_t* work = coeffs;
+                            if (preserve_blk) {
+                                std::memcpy(tmp, coeffs, static_cast<size_t>(P) * len);
+                                work = tmp;
+                            }
+                            fft_rec(work, block_dim_, blk * P, len, out_lim);
+                            for (uint32_t i = 0; i < out_lim; ++i) {
+                                if (erased_mask[K_ + p_start + i]) {
+                                    store_slice(shards[K_ + p_start + i],
+                                                work + static_cast<size_t>(i) * len, off, len);
+                                }
                             }
                         }
                     }
@@ -4849,10 +5508,11 @@ private:
     void apply_gf8_stages_inv_inplace(uint8_t* buf, uint32_t st_begin,
                                       uint32_t lo_shift, size_t cur_sub) const noexcept {
         const uint32_t T = block_;
+        const uint32_t bdim = std::min<uint32_t>(block_dim_, 16u);
         const auto* r2b = kt_->r2b32;
         uint32_t st = st_begin;
-        while (st < block_dim_) {
-            const uint32_t rem = block_dim_ - st;
+        while (st < bdim && st < 16u) {
+            const uint32_t rem = bdim - st;
             if (rem == 1u) {
                 const uint32_t half = uint32_t{1} << st;
                 const uint32_t gstep = half << 1u;
@@ -4865,7 +5525,7 @@ private:
                     kt_->gf8_r2_inv(gx, gx + half_bytes, half_bytes, tw8);
                 }
                 st += 1u;
-            } else if (rem >= 3u && rem != 4u && r2b != nullptr &&
+            } else if (rem >= 3u && rem != 4u && st <= 13u && r2b != nullptr &&
                        ((static_cast<size_t>(uint32_t{1} << st) * cur_sub) & size_t{127u}) == 0u) {
                 const uint32_t eighth = uint32_t{1} << st;
                 const uint32_t gstep = eighth << 3u;
@@ -4886,6 +5546,7 @@ private:
                 }
                 st += 3u;
             } else {
+                if (st >= 15u) break;
                 const uint32_t quarter = uint32_t{1} << st;
                 const uint32_t gstep = quarter << 2u;
                 const uint32_t num_g = T >> (st + 2u);
@@ -4907,14 +5568,15 @@ private:
     void apply_gf8_stages_inv_xor_acc(uint8_t* hi_buf, uint8_t* leaf_buf, uint32_t st_begin,
                                       uint32_t lo_shift, size_t cur_sub) const noexcept {
         const uint32_t T = block_;
+        const uint32_t bdim = std::min<uint32_t>(block_dim_, 16u);
         const auto* r2b = kt_->r2b32;
-        if (st_begin >= block_dim_) {
+        if (st_begin >= bdim) {
             kt_->xor_buf(hi_buf, leaf_buf, static_cast<size_t>(T) * cur_sub);
             return;
         }
         uint32_t st = st_begin;
-        while (st < block_dim_) {
-            const uint32_t rem = block_dim_ - st;
+        while (st < bdim && st < 16u) {
+            const uint32_t rem = bdim - st;
             if (rem == 1u) {
                 const uint32_t half = uint32_t{1} << st;
                 const size_t half_bytes = static_cast<size_t>(half) * cur_sub;
@@ -4929,7 +5591,7 @@ private:
                 }
                 return;
             }
-            if (rem == 2u) {
+            if (rem == 2u && st <= 14u) {
                 const uint32_t quarter = uint32_t{1} << st;
                 const size_t row_step = static_cast<size_t>(quarter) * cur_sub;
                 const uint8_t tw02 = stage_tw_[st + 1u][lo_shift >> (st + 2u)].k0;
@@ -4945,7 +5607,7 @@ private:
                 }
                 return;
             }
-            if (rem == 3u) {
+            if (rem == 3u && st <= 13u) {
                 const uint32_t eighth = uint32_t{1} << st;
                 const size_t row_step = static_cast<size_t>(eighth) * cur_sub;
                 if (r2b != nullptr && (row_step & size_t{127u}) == 0u) {
@@ -4963,6 +5625,7 @@ private:
                 }
             }
             // Intermediate stages (rem >= 4 or fallback): run 2 stages in-place on leaf_buf.
+            if (st >= 15u) break;
             const uint32_t quarter = uint32_t{1} << st;
             const uint32_t gstep = quarter << 2u;
             const uint32_t num_g = T >> (st + 2u);
@@ -5165,8 +5828,8 @@ private:
         }
         const uint32_t T = block_;
         const auto* r2b = kt_->r2b32;
-        uint32_t st_top = block_dim_;
-        while (st_top > 2u) {
+        uint32_t st_top = std::min<uint32_t>(block_dim_, 7u);
+        while (st_top > 2u && st_top <= 7u) {
             const uint32_t rem = st_top - 2u;
             if (rem >= 3u && rem != 4u && r2b != nullptr &&
                 ((static_cast<size_t>(uint32_t{1} << (st_top - 3u)) * len) & size_t{127u}) == 0u) {
@@ -6119,6 +6782,16 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
 #endif
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
+            if (cheetah_internal::arm64_has_sve2()) {
+                return &get_portable_kernels_sve2();
+            }
+# endif
+# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+            if (cheetah_internal::arm64_has_sha3()) {
+                return &get_portable_kernels_neon_sha3();
+            }
+# endif
             return &get_portable_kernels_neon();
 #endif
         default:

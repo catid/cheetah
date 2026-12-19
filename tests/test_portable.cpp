@@ -47,6 +47,8 @@
 
 namespace cheetah_internal {
 bool isa_is_available(CheetahCpuIsa isa) noexcept;
+bool arm64_has_sha3() noexcept;
+bool arm64_has_sve2() noexcept;
 }  // namespace cheetah_internal
 
 namespace {
@@ -3581,6 +3583,514 @@ static void test_odd_tail_kernels_cross_isa(const std::vector<IsaEntry>& isas) {
                 sec_list.size());
 }
 
+// ============================================================================
+// ARM64 Multi-Tier (NEON / NEON+SHA3 / SVE2+SHA3) & Merged-Decode / R8 Parity
+// ============================================================================
+
+static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<IsaEntry>& isas) {
+    Rng64 rng(0xA64F00D5CA1AB1E5ULL);
+    auto pool = std::make_unique<PinnedThreadPool>(2);
+
+    // 1. Cross-ISA verification of Direct GF(2^8) (including M > K, P_0 surviving vs erased,
+    //    sd == 0), Direct GF(2^16) L2-bounded + merged decode, and LCH GF(2^8) R8 + ptr-fused paths.
+    {
+        struct Direct8Case { uint32_t K; uint32_t M; size_t S; };
+        const Direct8Case d8_cases[] = {
+            {16u, 4u, 576u},
+            {10u, 6u, 4129u},
+            {4u, 4u, 193u},
+            {4u, 8u, 257u},  // M > K -> exercises ep > max_ed parity recovery branch!
+        };
+        for (const auto& tc : d8_cases) {
+            const uint32_t N = tc.K + tc.M;
+            ScheduleConfig sc{};
+            sc.N = N;
+            sc.K = tc.K;
+            sc.M = tc.M;
+            sc.family = CodecFamily::Regime0_AffineGFNI;
+            sc.symbol_bits = 8u;
+            sc.num_threads = 2u;
+            sc.chunk_bytes = 256u;
+
+            auto ref_c = make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+            std::vector<AlignedBuf> orig(N);
+            std::vector<const uint8_t*> d_ptrs(tc.K);
+            std::vector<uint8_t*> p_ref(tc.M);
+            for (uint32_t i = 0u; i < N; ++i) {
+                orig[i] = AlignedBuf(tc.S);
+                if (i < tc.K) {
+                    rng.fill(orig[i].ptr, tc.S);
+                    d_ptrs[i] = orig[i].ptr;
+                } else {
+                    p_ref[i - tc.K] = orig[i].ptr;
+                }
+            }
+            CodecWorkspace rws;
+            rws.ensure(ref_c->workspace_bytes(tc.S), false, false);
+            CHECK_TRUE(ref_c->encode(d_ptrs.data(), p_ref.data(), tc.S, rws, nullptr) == CodecStatus::Ok,
+                       "Direct8 ref encode");
+
+            for (size_t idx = 1u; idx < isas.size(); ++idx) {
+                auto c = make_portable_codec(sc, isas[idx].isa);
+                CodecWorkspace ws;
+                ws.ensure(c->workspace_bytes(tc.S), false, false);
+                for (bool lose_p0 : {false, true}) {
+                    for (uint32_t ed = 1u; ed <= std::min(tc.K, tc.M); ++ed) {
+                        const uint32_t max_ep = tc.M - ed;
+                        const uint32_t ep = lose_p0 ? std::min<uint32_t>(max_ep, std::max<uint32_t>(1u, max_ep))
+                                                    : (max_ep > 1u ? max_ep - 1u : 0u);
+                        if (lose_p0 && ep == 0u) continue;
+                        std::vector<AlignedBuf> cur(N);
+                        std::vector<uint8_t*> ptrs(N);
+                        std::vector<uint8_t> mask(N, 0u);
+                        for (uint32_t i = 0u; i < N; ++i) {
+                            cur[i] = AlignedBuf(tc.S);
+                            std::memcpy(cur[i].ptr, orig[i].ptr, tc.S);
+                            ptrs[i] = cur[i].ptr;
+                        }
+                        for (uint32_t e = 0u; e < ed; ++e) {
+                            const uint32_t di = (e * 3u + (lose_p0 ? 1u : 0u)) % tc.K;
+                            if (mask[di]) {
+                                for (uint32_t k = 0u; k < tc.K; ++k) if (!mask[k]) { mask[k] = 1u; std::memset(cur[k].ptr, 0xEE, tc.S); break; }
+                            } else {
+                                mask[di] = 1u;
+                                std::memset(cur[di].ptr, 0xEE, tc.S);
+                            }
+                        }
+                        for (uint32_t e = 0u; e < ep; ++e) {
+                            const uint32_t pi = tc.K + (lose_p0 ? e : (tc.M - 1u - e));
+                            mask[pi] = 1u;
+                            std::memset(cur[pi].ptr, 0xDD, tc.S);
+                        }
+                        CHECK_TRUE(c->decode(ptrs.data(), mask.data(), tc.S, ws, pool.get(),
+                                             DecodeMode::RecoverAllErased) == CodecStatus::Ok,
+                                   "Direct8 merged decode failed");
+                        for (uint32_t i = 0u; i < N; ++i) {
+                            CHECK_TRUE(std::memcmp(cur[i].ptr, orig[i].ptr, tc.S) == 0,
+                                       "Direct8 merged decode mismatch");
+                        }
+                    }
+                }
+                if (tc.M > tc.K) {
+                    // Explicitly test ep = tc.M (> max_ed = tc.K) pure parity recovery!
+                    std::vector<AlignedBuf> cur(N);
+                    std::vector<uint8_t*> ptrs(N);
+                    std::vector<uint8_t> mask(N, 0u);
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        cur[i] = AlignedBuf(tc.S);
+                        std::memcpy(cur[i].ptr, orig[i].ptr, tc.S);
+                        ptrs[i] = cur[i].ptr;
+                        if (i >= tc.K) {
+                            mask[i] = 1u;
+                            std::memset(cur[i].ptr, 0x77, tc.S);
+                        }
+                    }
+                    CHECK_TRUE(c->decode(ptrs.data(), mask.data(), tc.S, ws, pool.get(),
+                                         DecodeMode::RecoverAllErased) == CodecStatus::Ok,
+                               "Direct8 ep > max_ed decode failed");
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        CHECK_TRUE(std::memcmp(cur[i].ptr, orig[i].ptr, tc.S) == 0,
+                                   "Direct8 ep > max_ed decode mismatch");
+                    }
+                }
+            }
+        }
+
+        // Direct GF(2^16) L2-bounded encode + merged decode (planar & interleaved, P_0 surviving & lost)
+        for (bool planar : {false, true}) {
+            ScheduleConfig sc{};
+            sc.N = 20u;
+            sc.K = 16u;
+            sc.M = 4u;
+            sc.family = CodecFamily::Regime0_AffineGFNI;
+            sc.symbol_bits = 16u;
+            sc.num_threads = 2u;
+            sc.chunk_bytes = 4096u;
+            sc.use_planar_layout = planar;
+            const size_t S = 1090u;  // non-64B even tail!
+
+            auto ref_c = make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+            std::vector<AlignedBuf> orig(20u);
+            std::vector<const uint8_t*> d_ptrs(16u);
+            std::vector<uint8_t*> p_ref(4u);
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                orig[i] = AlignedBuf(S);
+                if (i < 16u) { rng.fill(orig[i].ptr, S); d_ptrs[i] = orig[i].ptr; }
+                else p_ref[i - 16u] = orig[i].ptr;
+            }
+            CodecWorkspace rws;
+            rws.ensure(ref_c->workspace_bytes(S), false, false);
+            CHECK_TRUE(ref_c->encode(d_ptrs.data(), p_ref.data(), S, rws, nullptr) == CodecStatus::Ok,
+                       "Direct16 ref encode");
+
+            for (size_t idx = 1u; idx < isas.size(); ++idx) {
+                auto c = make_portable_codec(sc, isas[idx].isa);
+                CodecWorkspace ws;
+                ws.ensure(c->workspace_bytes(S), false, false);
+                for (bool lose_p0 : {false, true}) {
+                    for (uint32_t ed : {1u, 2u, 3u, 4u}) {
+                        if (lose_p0 && ed == 4u) continue;
+                        std::vector<AlignedBuf> cur(20u);
+                        std::vector<uint8_t*> ptrs(20u);
+                        std::vector<uint8_t> mask(20u, 0u);
+                        for (uint32_t i = 0u; i < 20u; ++i) {
+                            cur[i] = AlignedBuf(S);
+                            std::memcpy(cur[i].ptr, orig[i].ptr, S);
+                            ptrs[i] = cur[i].ptr;
+                        }
+                        for (uint32_t e = 0u; e < ed; ++e) {
+                            mask[e * 3u] = 1u;
+                            std::memset(cur[e * 3u].ptr, 0xAA, S);
+                        }
+                        if (lose_p0) {
+                            mask[16u] = 1u;
+                            std::memset(cur[16u].ptr, 0xBB, S);
+                        }
+                        CHECK_TRUE(c->decode(ptrs.data(), mask.data(), S, ws, pool.get(),
+                                             DecodeMode::RecoverAllErased) == CodecStatus::Ok,
+                                   "Direct16 merged decode failed");
+                        for (uint32_t i = 0u; i < 20u; ++i) {
+                            CHECK_TRUE(std::memcmp(cur[i].ptr, orig[i].ptr, S) == 0,
+                                       "Direct16 merged decode mismatch");
+                        }
+                    }
+                }
+            }
+        }
+
+        // LCH GF(2^8) R8 + pointer-fused ingress/egress + 4-row Cauchy spillover + formal_deriv
+        struct Lch8Case { uint32_t K; uint32_t M; size_t S; };
+        const Lch8Case lch_cases[] = {
+            {10u, 6u, 513u},     // HighRate T=8 Cauchy spillover, odd tail
+            {20u, 12u, 1024u},   // HighRate T=16 sub_r4_inv_xor_acc
+            {128u, 32u, 333u},   // HighRate T=32 sub_r8_inv_xor_acc + ptr egress, odd tail
+            {32u, 32u, 577u},    // LowRate P=32 clean_blk + dirty_blk, odd tail
+            {16u, 48u, 256u},    // LowRate P=16 multi-parity-block preserve_src
+        };
+        for (const auto& lc : lch_cases) {
+            const uint32_t N = lc.K + lc.M;
+            ScheduleConfig sc{};
+            sc.N = N;
+            sc.K = lc.K;
+            sc.M = lc.M;
+            sc.family = CodecFamily::Regime1_LCH_GF256;
+            sc.symbol_bits = 8u;
+            sc.num_threads = 2u;
+            sc.chunk_bytes = 256u;
+
+            auto ref_c = make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+            std::vector<AlignedBuf> orig(N);
+            std::vector<const uint8_t*> d_ptrs(lc.K);
+            std::vector<const void*> d_void(lc.K);
+            std::vector<uint8_t*> p_ref(lc.M);
+            std::vector<const void*> p_void(lc.M);
+            for (uint32_t i = 0u; i < N; ++i) {
+                orig[i] = AlignedBuf(lc.S);
+                if (i < lc.K) {
+                    rng.fill(orig[i].ptr, lc.S);
+                    d_ptrs[i] = orig[i].ptr;
+                    d_void[i] = orig[i].ptr;
+                } else {
+                    p_ref[i - lc.K] = orig[i].ptr;
+                    p_void[i - lc.K] = orig[i].ptr;
+                }
+            }
+            CodecWorkspace rws;
+            rws.ensure(ref_c->workspace_bytes(lc.S), false, false);
+            CHECK_TRUE(ref_c->encode(d_ptrs.data(), p_ref.data(), lc.S, rws, nullptr) == CodecStatus::Ok,
+                       "LCH8 ref encode");
+
+            for (size_t idx = 1u; idx < isas.size(); ++idx) {
+                auto c = make_portable_codec(sc, isas[idx].isa);
+                CodecWorkspace ws;
+                ws.ensure(c->workspace_bytes(lc.S), false, false);
+                std::vector<AlignedBuf> p_got(lc.M);
+                std::vector<uint8_t*> p_got_ptrs(lc.M);
+                for (uint32_t r = 0u; r < lc.M; ++r) {
+                    p_got[r] = AlignedBuf(lc.S);
+                    p_got_ptrs[r] = p_got[r].ptr;
+                }
+                CHECK_TRUE(c->encode(d_ptrs.data(), p_got_ptrs.data(), lc.S, ws, pool.get()) == CodecStatus::Ok,
+                           "LCH8 opt encode failed");
+                for (uint32_t r = 0u; r < lc.M; ++r) {
+                    CHECK_TRUE(std::memcmp(p_got[r].ptr, orig[lc.K + r].ptr, lc.S) == 0,
+                               "LCH8 opt encode mismatch");
+                }
+                CodecWorkspace vws;
+                vws.ensure(c->verify_workspace_bytes(lc.S), false, false);
+                bool ok = false;
+                CHECK_TRUE(c->verify_fused(d_void.data(), p_void.data(), lc.S, vws, ok, pool.get()) == CodecStatus::Ok && ok,
+                           "LCH8 opt verify_fused failed");
+
+                // Test both data-only erasures (clean parity block) and mixed data+parity erasures (formal_deriv)
+                for (int mode_i = 0; mode_i < 2; ++mode_i) {
+                    std::vector<AlignedBuf> cur(N);
+                    std::vector<uint8_t*> ptrs(N);
+                    std::vector<uint8_t> mask(N, 0u);
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        cur[i] = AlignedBuf(lc.S);
+                        std::memcpy(cur[i].ptr, orig[i].ptr, lc.S);
+                        ptrs[i] = cur[i].ptr;
+                    }
+                    if (mode_i == 0) {
+                        const uint32_t cnt = std::min(lc.K, lc.M);
+                        for (uint32_t e = 0u; e < cnt; ++e) {
+                            mask[e] = 1u;
+                            std::memset(cur[e].ptr, 0xCC, lc.S);
+                        }
+                    } else {
+                        const uint32_t ep = std::min<uint32_t>(lc.M / 2u, 4u);
+                        const uint32_t ed = lc.M - ep;
+                        for (uint32_t e = 0u; e < ed && e < lc.K; ++e) {
+                            const uint32_t di = (e * 5u + 1u) % lc.K;
+                            mask[di] = 1u;
+                            std::memset(cur[di].ptr, 0xCC, lc.S);
+                        }
+                        for (uint32_t e = 0u; e < ep; ++e) {
+                            const uint32_t pi = lc.K + ((e * 11u) % lc.M);
+                            mask[pi] = 1u;
+                            std::memset(cur[pi].ptr, 0xDD, lc.S);
+                        }
+                    }
+                    CHECK_TRUE(c->decode(ptrs.data(), mask.data(), lc.S, ws, pool.get(),
+                                         DecodeMode::RecoverAllErased) == CodecStatus::Ok,
+                               "LCH8 opt decode failed");
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        CHECK_TRUE(std::memcmp(cur[i].ptr, orig[i].ptr, lc.S) == 0,
+                                   "LCH8 opt decode mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    // 2. Direct bit-for-bit verification of ALL live ARM64 kernel tiers (NEON / NEON+SHA3 / SVE2)
+    //    against SCALAR across gf8_mac_rmw_4out, sub_r8_*, gf8_r4_*_ptrs, tower32_*, eval_poly_gf8_256.
+    struct Arm64Tier {
+        const char* label;
+        const PortableKernelTable* kt;
+        const ShardECKernelTable* sec;
+        void (*mac_rmw)(uint8_t* const dsts[4], uint32_t num_dst,
+                        const uint8_t* const* srcs, uint32_t num_src,
+                        const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
+    };
+    std::vector<Arm64Tier> tiers;
+    tiers.push_back({"neon", &cheetah_core::portable::get_portable_kernels_neon(),
+                     &cheetah_core::shard_ec::get_shard_ec_kernels_neon(),
+                     &cheetah_core::portable::gf8_mac_rmw_4out_neon});
+# if defined(CHEETAH_HAS_ARM64_SHA3)
+    if (cheetah_internal::arm64_has_sha3()) {
+        tiers.push_back({"neon_sha3", &cheetah_core::portable::get_portable_kernels_neon_sha3(),
+                         &cheetah_core::shard_ec::get_shard_ec_kernels_neon_sha3(),
+                         &cheetah_core::portable::gf8_mac_rmw_4out_neon_sha3});
+    }
+# endif
+# if defined(CHEETAH_HAS_ARM64_SVE2)
+    if (cheetah_internal::arm64_has_sve2()) {
+        tiers.push_back({"sve2", &cheetah_core::portable::get_portable_kernels_sve2(),
+                         &cheetah_core::shard_ec::get_shard_ec_kernels_sve2(),
+                         &cheetah_core::portable::gf8_mac_rmw_4out_sve2});
+    }
+# endif
+
+    const PortableKernelTable* ref_kt = &cheetah_core::portable::get_portable_kernels_scalar();
+    const ShardECKernelTable* ref_sec = &cheetah_core::shard_ec::get_shard_ec_kernels_scalar();
+
+    for (const auto& tier : tiers) {
+        // 2a. gf8_mac_rmw_4out across 1..4 rows, row0_is_ones, odd lengths
+        for (size_t len : {size_t{1u}, size_t{15u}, size_t{16u}, size_t{64u}, size_t{131u}}) {
+            for (uint32_t nd = 1u; nd <= 4u; ++nd) {
+                for (uint32_t ns : {1u, 2u, 5u, 8u}) {
+                    for (bool r0_ones : {false, true}) {
+                        std::vector<AlignedBuf> sbuf(ns), d_ref(4u), d_got(4u);
+                        const uint8_t* sptrs[8];
+                        uint8_t* dr_ptrs[4];
+                        uint8_t* dg_ptrs[4];
+                        for (uint32_t j = 0u; j < ns; ++j) {
+                            sbuf[j] = AlignedBuf(len);
+                            rng.fill(sbuf[j].ptr, len);
+                            sptrs[j] = sbuf[j].ptr;
+                        }
+                        for (uint32_t r = 0u; r < 4u; ++r) {
+                            d_ref[r] = AlignedBuf(len);
+                            d_got[r] = AlignedBuf(len);
+                            rng.fill(d_ref[r].ptr, len);
+                            std::memcpy(d_got[r].ptr, d_ref[r].ptr, len);
+                            dr_ptrs[r] = d_ref[r].ptr;
+                            dg_ptrs[r] = d_got[r].ptr;
+                        }
+                        uint8_t mat[32];
+                        rng.fill(mat, sizeof(mat));
+                        if (r0_ones) for (uint32_t j = 0u; j < ns; ++j) mat[j] = 1u;
+                        cheetah_core::portable::gf8_mac_rmw_4out_scalar(dr_ptrs, nd, sptrs, ns, mat, r0_ones, len);
+                        tier.mac_rmw(dg_ptrs, nd, sptrs, ns, mat, r0_ones, len);
+                        for (uint32_t r = 0u; r < nd; ++r) {
+                            CHECK_TRUE(std::memcmp(d_ref[r].ptr, d_got[r].ptr, len) == 0,
+                                       "ARM64 tier gf8_mac_rmw_4out mismatch");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. sub_r8_fwd, sub_r8_inv, sub_r8_fwd_oop, sub_r8_inv_xor_acc, sub_r4_inv_xor_acc
+        for (size_t len : {size_t{1u}, size_t{15u}, size_t{16u}, size_t{64u}, size_t{145u}}) {
+            const size_t step = (len + 63u) & ~size_t{63u};
+            AlignedBuf src(8u * step), r_buf(8u * step), g_buf(8u * step), r_acc(8u * step), g_acc(8u * step);
+            rng.fill(src.ptr, 8u * step);
+            rng.fill(r_acc.ptr, 8u * step);
+            std::memcpy(g_acc.ptr, r_acc.ptr, 8u * step);
+            uint8_t tw7[7];
+            rng.fill(tw7, 7u);
+            tw7[0] = 0u;  // also exercise zero-twiddle template dispatch!
+
+            std::memcpy(r_buf.ptr, src.ptr, 8u * step);
+            std::memcpy(g_buf.ptr, src.ptr, 8u * step);
+            ref_kt->r2b32->sub_r8_fwd(r_buf.ptr, step, tw7, len);
+            tier.kt->r2b32->sub_r8_fwd(g_buf.ptr, step, tw7, len);
+            for (size_t r = 0u; r < 8u; ++r) {
+                CHECK_TRUE(std::memcmp(r_buf.ptr + r * step, g_buf.ptr + r * step, len) == 0,
+                           "ARM64 tier sub_r8_fwd mismatch");
+            }
+            ref_kt->r2b32->sub_r8_inv(r_buf.ptr, step, tw7, len);
+            tier.kt->r2b32->sub_r8_inv(g_buf.ptr, step, tw7, len);
+            for (size_t r = 0u; r < 8u; ++r) {
+                CHECK_TRUE(std::memcmp(r_buf.ptr + r * step, g_buf.ptr + r * step, len) == 0,
+                           "ARM64 tier sub_r8_inv mismatch");
+            }
+            ref_kt->r2b32->sub_r8_fwd_oop(r_buf.ptr, src.ptr, step, tw7, len);
+            tier.kt->r2b32->sub_r8_fwd_oop(g_buf.ptr, src.ptr, step, tw7, len);
+            for (size_t r = 0u; r < 8u; ++r) {
+                CHECK_TRUE(std::memcmp(r_buf.ptr + r * step, g_buf.ptr + r * step, len) == 0,
+                           "ARM64 tier sub_r8_fwd_oop mismatch");
+            }
+            tw7[0] = 0x53u;
+            ref_kt->r2b32->sub_r8_inv_xor_acc(r_acc.ptr, src.ptr, step, tw7, len);
+            tier.kt->r2b32->sub_r8_inv_xor_acc(g_acc.ptr, src.ptr, step, tw7, len);
+            for (size_t r = 0u; r < 8u; ++r) {
+                CHECK_TRUE(std::memcmp(r_acc.ptr + r * step, g_acc.ptr + r * step, len) == 0,
+                           "ARM64 tier sub_r8_inv_xor_acc mismatch");
+            }
+            ref_kt->r2b32->sub_r4_inv_xor_acc(r_acc.ptr, src.ptr, step, tw7[0], tw7[1], tw7[2], len);
+            tier.kt->r2b32->sub_r4_inv_xor_acc(g_acc.ptr, src.ptr, step, tw7[0], tw7[1], tw7[2], len);
+            for (size_t r = 0u; r < 4u; ++r) {
+                CHECK_TRUE(std::memcmp(r_acc.ptr + r * step, g_acc.ptr + r * step, len) == 0,
+                           "ARM64 tier sub_r4_inv_xor_acc mismatch");
+            }
+        }
+
+        // 2c. gf8_r4_inv_from_ptrs & gf8_r4_fwd_to_ptrs across all 16 null-pointer masks
+        for (uint32_t pmask = 0u; pmask < 16u; ++pmask) {
+            const size_t len = 83u;
+            const size_t step = 128u;
+            AlignedBuf s0(len), s1(len), s2(len), s3(len), r_sl(4u * step), g_sl(4u * step);
+            AlignedBuf rd0(len), rd1(len), rd2(len), rd3(len), gd0(len), gd1(len), gd2(len), gd3(len);
+            rng.fill(s0.ptr, len); rng.fill(s1.ptr, len); rng.fill(s2.ptr, len); rng.fill(s3.ptr, len);
+            const uint8_t* sp[4] = {
+                (pmask & 1u) ? s0.ptr : nullptr,
+                (pmask & 2u) ? s1.ptr : nullptr,
+                (pmask & 4u) ? s2.ptr : nullptr,
+                (pmask & 8u) ? s3.ptr : nullptr,
+            };
+            const uint8_t tw02 = (pmask & 1u) ? 0x37u : 0u;
+            const uint8_t tw01 = (pmask & 2u) ? 0x9Bu : 0u;
+            const uint8_t tw23 = 0xE1u;
+            ref_kt->gf8_r4_inv_from_ptrs(r_sl.ptr, step, sp, 0u, len, tw02, tw01, tw23);
+            tier.kt->gf8_r4_inv_from_ptrs(g_sl.ptr, step, sp, 0u, len, tw02, tw01, tw23);
+            for (size_t r = 0u; r < 4u; ++r) {
+                CHECK_TRUE(std::memcmp(r_sl.ptr + r * step, g_sl.ptr + r * step, len) == 0,
+                           "ARM64 tier gf8_r4_inv_from_ptrs mismatch");
+            }
+            uint8_t* rdp[4] = {
+                (pmask & 1u) ? rd0.ptr : nullptr,
+                (pmask & 2u) ? rd1.ptr : nullptr,
+                (pmask & 4u) ? rd2.ptr : nullptr,
+                (pmask & 8u) ? rd3.ptr : nullptr,
+            };
+            uint8_t* gdp[4] = {
+                (pmask & 1u) ? gd0.ptr : nullptr,
+                (pmask & 2u) ? gd1.ptr : nullptr,
+                (pmask & 4u) ? gd2.ptr : nullptr,
+                (pmask & 8u) ? gd3.ptr : nullptr,
+            };
+            ref_kt->gf8_r4_fwd_to_ptrs(rdp, 0u, r_sl.ptr, step, len, tw02, tw01, tw23);
+            tier.kt->gf8_r4_fwd_to_ptrs(gdp, 0u, g_sl.ptr, step, len, tw02, tw01, tw23);
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                if (rdp[r]) {
+                    CHECK_TRUE(std::memcmp(rdp[r], gdp[r], len) == 0,
+                               "ARM64 tier gf8_r4_fwd_to_ptrs mismatch");
+                }
+            }
+        }
+
+        // 2d. tower32_scale, tower32_scale_xor, tower32_r2_fwd, tower32_r2_inv across all Twiddle32Kind
+        {
+            const uint32_t w_samples[] = {
+                0u, 1u, 0x0000005Au, 0x00003B7Cu, 0x4D2E0000u, 0x61936193u, 0x9C41F28Bu,
+            };
+            const size_t bytes = 256u;
+            for (uint32_t w : w_samples) {
+                const auto tw = cheetah_core::make_tower32_twiddle(
+                    w, cheetah_core::kDefaultTowerAlpha, cheetah_core::kDefaultTower32Beta);
+                AlignedBuf sx(bytes), sy(bytes), rx(bytes), ry(bytes), gx(bytes), gy(bytes);
+                rng.fill(sx.ptr, bytes);
+                rng.fill(sy.ptr, bytes);
+
+                ref_kt->r2b32->tower32_scale(rx.ptr, sx.ptr, tw, bytes);
+                tier.kt->r2b32->tower32_scale(gx.ptr, sx.ptr, tw, bytes);
+                CHECK_TRUE(std::memcmp(rx.ptr, gx.ptr, bytes) == 0, "ARM64 tier tower32_scale mismatch");
+
+                std::memcpy(rx.ptr, sy.ptr, bytes);
+                std::memcpy(gx.ptr, sy.ptr, bytes);
+                ref_kt->r2b32->tower32_scale_xor(rx.ptr, sx.ptr, tw, bytes);
+                tier.kt->r2b32->tower32_scale_xor(gx.ptr, sx.ptr, tw, bytes);
+                CHECK_TRUE(std::memcmp(rx.ptr, gx.ptr, bytes) == 0, "ARM64 tier tower32_scale_xor mismatch");
+
+                std::memcpy(rx.ptr, sx.ptr, bytes); std::memcpy(ry.ptr, sy.ptr, bytes);
+                std::memcpy(gx.ptr, sx.ptr, bytes); std::memcpy(gy.ptr, sy.ptr, bytes);
+                ref_kt->r2b32->tower32_r2_fwd(rx.ptr, ry.ptr, tw, bytes);
+                tier.kt->r2b32->tower32_r2_fwd(gx.ptr, gy.ptr, tw, bytes);
+                CHECK_TRUE(std::memcmp(rx.ptr, gx.ptr, bytes) == 0 &&
+                           std::memcmp(ry.ptr, gy.ptr, bytes) == 0,
+                           "ARM64 tier tower32_r2_fwd mismatch");
+
+                ref_kt->r2b32->tower32_r2_inv(rx.ptr, ry.ptr, tw, bytes);
+                tier.kt->r2b32->tower32_r2_inv(gx.ptr, gy.ptr, tw, bytes);
+                CHECK_TRUE(std::memcmp(rx.ptr, gx.ptr, bytes) == 0 &&
+                           std::memcmp(ry.ptr, gy.ptr, bytes) == 0,
+                           "ARM64 tier tower32_r2_inv mismatch");
+            }
+        }
+
+        // 2e. ShardEC eval_poly_gf8_256 & mem_xor_acc2
+        for (uint32_t plen : {1u, 2u, 17u, 64u, 128u, 255u}) {
+            uint8_t poly[255];
+            rng.fill(poly, plen);
+            uint64_t r_out[4]{}, g_out[4]{};
+            ref_sec->eval_poly_gf8_256(poly, plen, r_out);
+            tier.sec->eval_poly_gf8_256(poly, plen, g_out);
+            CHECK_TRUE(std::memcmp(r_out, g_out, sizeof(r_out)) == 0,
+                       "ARM64 tier eval_poly_gf8_256 mismatch");
+        }
+        for (size_t xlen : {size_t{1u}, size_t{15u}, size_t{64u}, size_t{131u}}) {
+            AlignedBuf a(xlen), b(xlen), rd0(xlen), gd0(xlen);
+            rng.fill(a.ptr, xlen); rng.fill(b.ptr, xlen);
+            rng.fill(rd0.ptr, xlen);
+            std::memcpy(gd0.ptr, rd0.ptr, xlen);
+            ref_sec->mem_xor_acc2(rd0.ptr, a.ptr, b.ptr, xlen);
+            tier.sec->mem_xor_acc2(gd0.ptr, a.ptr, b.ptr, xlen);
+            CHECK_TRUE(std::memcmp(rd0.ptr, gd0.ptr, xlen) == 0,
+                       "ARM64 tier mem_xor_acc2 mismatch");
+        }
+    }
+    std::printf("  [PASS] ARM64 multi-tier parity verified across %zu compiled+live tier(s):", tiers.size());
+    for (const auto& t : tiers) std::printf(" %s", t.label);
+    std::printf("\n");
+#endif
+    std::printf("[PASS] test_arm64_multi_tier_and_direct_lch_fastpaths\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3615,6 +4125,7 @@ int main(int argc, char** argv) {
     test_wave1_legacy_clamp_and_portable_ds(isas);
     test_cycle1_c3d_and_shear(isas);
     test_cycle2_xor_sub16_and_mt_egress(isas);
+    test_arm64_multi_tier_and_direct_lch_fastpaths(isas);
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_portable: %d failure(s)\n", g_failures);
