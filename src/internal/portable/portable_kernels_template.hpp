@@ -1665,6 +1665,9 @@ struct PortableKernelImpl {
             Ops::gf8_r4_fwd(p0, p1, p2, p3, bytes, tw02.k0, tw01.k0, tw23.k0);
             return;
         }
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        Ops::tower_r4_fwd_planar_general(p0, p1, p2, p3, tw02, tw01, tw23, bytes);
+#else
         constexpr size_t kStrip = 512u;
         for (size_t off = 0u; off < bytes; off += kStrip) {
             const size_t chunk = pk_min_sz(kStrip, bytes - off);
@@ -1672,6 +1675,7 @@ struct PortableKernelImpl {
             tower_r2_fwd_planar(p0 + off, p1 + off, tw01, chunk);
             tower_r2_fwd_planar(p2 + off, p3 + off, tw23, chunk);
         }
+#endif
     }
 
     static void tower_r4_inv_planar(uint8_t* __restrict p0, uint8_t* __restrict p1,
@@ -1686,6 +1690,9 @@ struct PortableKernelImpl {
             Ops::gf8_r4_inv(p0, p1, p2, p3, bytes, tw02.k0, tw01.k0, tw23.k0);
             return;
         }
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        Ops::tower_r4_inv_planar_general(p0, p1, p2, p3, tw02, tw01, tw23, bytes);
+#else
         constexpr size_t kStrip = 512u;
         for (size_t off = 0u; off < bytes; off += kStrip) {
             const size_t chunk = pk_min_sz(kStrip, bytes - off);
@@ -1693,6 +1700,7 @@ struct PortableKernelImpl {
             tower_r2_inv_planar(p2 + off, p3 + off, tw23, chunk);
             tower_r2_inv_2pair_planar(p0 + off, p2 + off, p1 + off, p3 + off, tw02, chunk);
         }
+#endif
     }
 
     static void tower_r2_fwd_planar_batch(uint8_t* base, uint32_t count,
@@ -1831,6 +1839,9 @@ struct PortableKernelImpl {
             Ops::gf8_r4_fwd_batch(base, quarter, row_stride, bytes, tw02.k0, tw01.k0, tw23.k0);
             return;
         }
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        Ops::tower_r4_fwd_planar_general_batch(base, quarter, row_stride, bytes, tw02, tw01, tw23);
+#else
         constexpr size_t kStrip = 512u;
         const size_t strip_cap = pk_min_sz(kStrip, bytes);
         const uint32_t b_rows = (strip_cap <= 4096u)
@@ -1851,6 +1862,7 @@ struct PortableKernelImpl {
                 tower_r2_fwd_planar_batch(p2, cnt, row_stride, q_step, tw23, chunk);
             }
         }
+#endif
     }
 
     static void tower_r4_inv_planar_batch(uint8_t* base, uint32_t quarter,
@@ -1865,6 +1877,9 @@ struct PortableKernelImpl {
             Ops::gf8_r4_inv_batch(base, quarter, row_stride, bytes, tw02.k0, tw01.k0, tw23.k0);
             return;
         }
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        Ops::tower_r4_inv_planar_general_batch(base, quarter, row_stride, bytes, tw02, tw01, tw23);
+#else
         constexpr size_t kStrip = 512u;
         const size_t strip_cap = pk_min_sz(kStrip, bytes);
         const uint32_t b_rows = (strip_cap <= 4096u)
@@ -1885,6 +1900,7 @@ struct PortableKernelImpl {
                 tower_r2_inv_2batch_planar(p0, p1, cnt, row_stride, h_step, tw02, chunk);
             }
         }
+#endif
     }
 
     static void tower_r2_inv_zero_hi_planar(uint8_t* __restrict x, uint8_t* __restrict y,
@@ -3600,6 +3616,31 @@ struct PortableKernelImpl {
             else tower_scale_planar(dst, src, tw, len);
             return;
         }
+#if defined(CHEETAH_PK_IMPL_NEON)
+        const NeonTbl t0 = neon_load_lut(tw.k0);
+        const NeonTbl t1 = neon_load_lut(tw.k1);
+        const NeonTbl t2 = neon_load_lut(tw.k2);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        for (size_t i = 0u; i + 64u <= len; i += 64u) {
+            for (size_t h = 0u; h < 64u; h += 32u) {
+                const uint8x16x2_t q = vld2q_u8(src + i + h);
+                const uint8x16_t lo_a = vandq_u8(q.val[0], mask_0f);
+                const uint8x16_t hi_a = vshrq_n_u8(q.val[0], 4);
+                const uint8x16_t p0 = neon_gf_mul_nibbles(lo_a, hi_a, t0);
+                const uint8x16_t lo_b = vandq_u8(q.val[1], mask_0f);
+                const uint8x16_t hi_b = vshrq_n_u8(q.val[1], 4);
+                uint8x16x2_t out;
+                out.val[0] = neon_gf_mul_xor_nibbles(p0, lo_b, hi_b, t1);
+                out.val[1] = neon_gf_mul_xor_nibbles(p0, veorq_u8(lo_a, lo_b), veorq_u8(hi_a, hi_b), t2);
+                if (xor_acc) {
+                    const uint8x16x2_t prev = vld2q_u8(dst + i + h);
+                    out.val[0] = veorq_u8(out.val[0], prev.val[0]);
+                    out.val[1] = veorq_u8(out.val[1], prev.val[1]);
+                }
+                vst2q_u8(dst + i + h, out);
+            }
+        }
+#else
         alignas(64) uint8_t tmp_pl[64];
         alignas(64) uint8_t tmp_il[64];
         for (size_t i = 0u; i + 64u <= len; i += 64u) {
@@ -3612,6 +3653,7 @@ struct PortableKernelImpl {
                 interleave_64B(dst + i, tmp_pl, 64u);
             }
         }
+#endif
     }
 
     static void sec_scale_gf32(uint8_t* dst, const uint8_t* src, size_t len,
@@ -4669,6 +4711,44 @@ struct PortableKernelImpl {
             }
             return;
         }
+#if defined(CHEETAH_PK_IMPL_NEON)
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        const uint8x16x2_t q0 = vld2q_u8(lam_pkt64);
+        const uint8x16x2_t q1 = vld2q_u8(lam_pkt64 + 32u);
+        for (size_t k = 0u; k < n_pkts; ++k) {
+            uint8_t* dp = dst + k * 64u;
+            const TowerTwiddle tw = pk_make_twiddle(mus[k], alpha);
+            if (tw.kind == TwiddleKind::Zero) {
+                std::memset(dp, 0, 64u);
+                continue;
+            }
+            if (tw.kind == TwiddleKind::One) {
+                std::memcpy(dp, lam_pkt64, 64u);
+                continue;
+            }
+            if (tw.kind == TwiddleKind::Subfield) {
+                Ops::scale_buf(dp, lam_pkt64, 64u, tw.k0);
+                continue;
+            }
+            const NeonTbl t0 = neon_load_lut(tw.k0);
+            const NeonTbl t1 = neon_load_lut(tw.k1);
+            const NeonTbl t2 = neon_load_lut(tw.k2);
+            auto scale_half = [&](uint8x16x2_t q, uint8_t* out_p) noexcept {
+                const uint8x16_t lo_a = vandq_u8(q.val[0], mask_0f);
+                const uint8x16_t hi_a = vshrq_n_u8(q.val[0], 4);
+                const uint8x16_t p0 = neon_gf_mul_nibbles(lo_a, hi_a, t0);
+                const uint8x16_t lo_b = vandq_u8(q.val[1], mask_0f);
+                const uint8x16_t hi_b = vshrq_n_u8(q.val[1], 4);
+                uint8x16x2_t out;
+                out.val[0] = neon_gf_mul_xor_nibbles(p0, lo_b, hi_b, t1);
+                out.val[1] = neon_gf_mul_xor_nibbles(
+                    p0, veorq_u8(lo_a, lo_b), veorq_u8(hi_a, hi_b), t2);
+                vst2q_u8(out_p, out);
+            };
+            scale_half(q0, dp);
+            scale_half(q1, dp + 32u);
+        }
+#else
         alignas(64) uint8_t lam_pl[64];
         alignas(64) uint8_t tmp_pl[64];
         deinterleave_64B(lam_pl, lam_pkt64, 64u);
@@ -4677,6 +4757,7 @@ struct PortableKernelImpl {
             tower_scale_planar(tmp_pl, lam_pl, tw, 64u);
             interleave_64B(dst + k * 64u, tmp_pl, 64u);
         }
+#endif
     }
 
     static uint8_t sec_bm_dot_gf8(const uint8_t* a,
@@ -4838,9 +4919,11 @@ struct PortableKernelImpl {
                 _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i)), x0));
         }
 #elif defined(CHEETAH_PK_IMPL_NEON)
-        for (; i + 32u <= len; i += 32u) {
+        for (; i + 64u <= len; i += 64u) {
             vst1q_u8(dst + i, neon_xor3(vld1q_u8(dst + i), vld1q_u8(a + i), vld1q_u8(b + i)));
             vst1q_u8(dst + i + 16u, neon_xor3(vld1q_u8(dst + i + 16u), vld1q_u8(a + i + 16u), vld1q_u8(b + i + 16u)));
+            vst1q_u8(dst + i + 32u, neon_xor3(vld1q_u8(dst + i + 32u), vld1q_u8(a + i + 32u), vld1q_u8(b + i + 32u)));
+            vst1q_u8(dst + i + 48u, neon_xor3(vld1q_u8(dst + i + 48u), vld1q_u8(a + i + 48u), vld1q_u8(b + i + 48u)));
         }
         for (; i + 16u <= len; i += 16u) {
             vst1q_u8(dst + i, neon_xor3(vld1q_u8(dst + i), vld1q_u8(a + i), vld1q_u8(b + i)));
@@ -4998,12 +5081,26 @@ struct PortableKernelImpl {
             }
         }
 #elif defined(CHEETAH_PK_IMPL_NEON)
-        const NeonTbl t0 = neon_load_tbl(kSplitNibbleTbl.lo[cs[0]], kSplitNibbleTbl.hi[cs[0]]);
-        const NeonTbl t1 = neon_load_tbl(kSplitNibbleTbl.lo[cs[1]], kSplitNibbleTbl.hi[cs[1]]);
-        const NeonTbl t2 = neon_load_tbl(kSplitNibbleTbl.lo[cs[2]], kSplitNibbleTbl.hi[cs[2]]);
-        const NeonTbl t3 = neon_load_tbl(kSplitNibbleTbl.lo[cs[3]], kSplitNibbleTbl.hi[cs[3]]);
+        const NeonTbl t0 = neon_load_lut(cs[0]);
+        const NeonTbl t1 = neon_load_lut(cs[1]);
+        const NeonTbl t2 = neon_load_lut(cs[2]);
+        const NeonTbl t3 = neon_load_lut(cs[3]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
         if (xor_acc) {
+            for (; i + 32u <= len; i += 32u) {
+                const uint8x16_t s0 = vld1q_u8(src + i);
+                const uint8x16_t s1 = vld1q_u8(src + i + 16u);
+                const uint8x16_t lo0 = vandq_u8(s0, mask_0f), hi0 = vshrq_n_u8(s0, 4);
+                const uint8x16_t lo1 = vandq_u8(s1, mask_0f), hi1 = vshrq_n_u8(s1, 4);
+                vst1q_u8(d0 + i, neon_gf_mul_xor_nibbles(vld1q_u8(d0 + i), lo0, hi0, t0));
+                vst1q_u8(d0 + i + 16u, neon_gf_mul_xor_nibbles(vld1q_u8(d0 + i + 16u), lo1, hi1, t0));
+                vst1q_u8(d1 + i, neon_gf_mul_xor_nibbles(vld1q_u8(d1 + i), lo0, hi0, t1));
+                vst1q_u8(d1 + i + 16u, neon_gf_mul_xor_nibbles(vld1q_u8(d1 + i + 16u), lo1, hi1, t1));
+                vst1q_u8(d2 + i, neon_gf_mul_xor_nibbles(vld1q_u8(d2 + i), lo0, hi0, t2));
+                vst1q_u8(d2 + i + 16u, neon_gf_mul_xor_nibbles(vld1q_u8(d2 + i + 16u), lo1, hi1, t2));
+                vst1q_u8(d3 + i, neon_gf_mul_xor_nibbles(vld1q_u8(d3 + i), lo0, hi0, t3));
+                vst1q_u8(d3 + i + 16u, neon_gf_mul_xor_nibbles(vld1q_u8(d3 + i + 16u), lo1, hi1, t3));
+            }
             for (; i + 16u <= len; i += 16u) {
                 const uint8x16_t s = vld1q_u8(src + i);
                 const uint8x16_t lo_nib = vandq_u8(s, mask_0f);
@@ -5014,6 +5111,20 @@ struct PortableKernelImpl {
                 vst1q_u8(d3 + i, neon_gf_mul_xor_nibbles(vld1q_u8(d3 + i), lo_nib, hi_nib, t3));
             }
         } else {
+            for (; i + 32u <= len; i += 32u) {
+                const uint8x16_t s0 = vld1q_u8(src + i);
+                const uint8x16_t s1 = vld1q_u8(src + i + 16u);
+                const uint8x16_t lo0 = vandq_u8(s0, mask_0f), hi0 = vshrq_n_u8(s0, 4);
+                const uint8x16_t lo1 = vandq_u8(s1, mask_0f), hi1 = vshrq_n_u8(s1, 4);
+                vst1q_u8(d0 + i, neon_gf_mul_nibbles(lo0, hi0, t0));
+                vst1q_u8(d0 + i + 16u, neon_gf_mul_nibbles(lo1, hi1, t0));
+                vst1q_u8(d1 + i, neon_gf_mul_nibbles(lo0, hi0, t1));
+                vst1q_u8(d1 + i + 16u, neon_gf_mul_nibbles(lo1, hi1, t1));
+                vst1q_u8(d2 + i, neon_gf_mul_nibbles(lo0, hi0, t2));
+                vst1q_u8(d2 + i + 16u, neon_gf_mul_nibbles(lo1, hi1, t2));
+                vst1q_u8(d3 + i, neon_gf_mul_nibbles(lo0, hi0, t3));
+                vst1q_u8(d3 + i + 16u, neon_gf_mul_nibbles(lo1, hi1, t3));
+            }
             for (; i + 16u <= len; i += 16u) {
                 const uint8x16_t s = vld1q_u8(src + i);
                 const uint8x16_t lo_nib = vandq_u8(s, mask_0f);

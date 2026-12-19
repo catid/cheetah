@@ -79,6 +79,7 @@ _X86_BASELINE_FLAGS: Tuple[str, ...] = (
     "-mno-fma",
     "-mno-f16c",
     "-mno-cx16",
+    "-mno-sahf",
     "-mno-sse2avx",
 )
 
@@ -602,9 +603,10 @@ class CheetahBuildExt(build_ext):
                         required_flags=req_x86,
                     )
                     ext.extra_compile_args.extend(probed)
-            elif "arm64" in target_arches and sys.platform != "darwin":
-                # Pin the C extension wrapper on POSIX ARM64 to strict ARMv8.0-A baseline
-                # (matching CMakeLists.txt so inherited -march=native/armv9-a cannot leak SVE/SHA3/LSE).
+            if "arm64" in target_arches:
+                # Pin the C extension wrapper on POSIX/Apple ARM64 to strict ARMv8.0-A baseline
+                # (matching CMakeLists.txt so inherited -march=native or AppleClang -mcpu=apple-m1
+                # cannot leak SVE/SHA3/LSE).
                 compiler_so = list(getattr(self.compiler, "compiler_so", None) or [])
                 cc_env = os.environ.get("CC", "")
                 probe_compiler_cmd = (
@@ -612,17 +614,37 @@ class CheetahBuildExt(build_ext):
                     if compiler_so
                     else (shlex.split(cc_env) if cc_env.strip() else ["cc"])
                 )
-                probed_arm = _probe_supported_c_flags(
-                    probe_compiler_cmd,
-                    ("-march=armv8-a+simd+nosve+nocrypto+nosha3", "-mtune=generic"),
-                    build_temp,
-                )
-                if not any(f.startswith("-march=") for f in probed_arm):
-                    probed_arm = [
-                        *_probe_supported_c_flags(probe_compiler_cmd, ("-march=armv8-a",), build_temp),
-                        *probed_arm,
-                    ]
-                ext.extra_compile_args.extend(probed_arm)
+                if sys.platform == "darwin":
+                    probed_arm = _probe_supported_c_flags(
+                        probe_compiler_cmd,
+                        ("-mcpu=generic+nosve+nocrypto+nosha3",),
+                        build_temp,
+                        arch_prefix=("-arch", "arm64"),
+                    )
+                    if not probed_arm:
+                        probed_arm = _probe_supported_c_flags(
+                            probe_compiler_cmd,
+                            ("-mcpu=generic",),
+                            build_temp,
+                            arch_prefix=("-arch", "arm64"),
+                        )
+                    if len(target_arches) > 1:
+                        for flag in probed_arm:
+                            ext.extra_compile_args.extend(["-Xarch_arm64", flag])
+                    else:
+                        ext.extra_compile_args.extend(probed_arm)
+                else:
+                    probed_arm = _probe_supported_c_flags(
+                        probe_compiler_cmd,
+                        ("-march=armv8-a+simd+nosve+nocrypto+nosha3", "-mtune=generic"),
+                        build_temp,
+                    )
+                    if not any(f.startswith("-march=") for f in probed_arm):
+                        probed_arm = [
+                            *_probe_supported_c_flags(probe_compiler_cmd, ("-march=armv8-a",), build_temp),
+                            *probed_arm,
+                        ]
+                    ext.extra_compile_args.extend(probed_arm)
 
             if sys.platform == "darwin":
                 ext.extra_link_args.extend(["-lc++", "-lpthread"])

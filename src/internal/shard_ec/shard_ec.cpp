@@ -66,7 +66,7 @@ const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept {
                 return get_shard_ec_kernels_neon_sha3();
             }
 # endif
-            return get_shard_ec_kernels_neon();
+            return get_shard_ec_kernels_neon_armv80();
 #endif
         case CHEETAH_ISA_SCALAR:
         default:
@@ -15916,7 +15916,7 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
             return;
         }
 # endif
-        portable::gf8_mac_rmw_4out_neon(
+        portable::gf8_mac_rmw_4out_neon_armv80(
             dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
         return;
     }

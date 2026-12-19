@@ -3898,9 +3898,9 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
                         const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
     };
     std::vector<Arm64Tier> tiers;
-    tiers.push_back({"neon", &cheetah_core::portable::get_portable_kernels_neon(),
-                     &cheetah_core::shard_ec::get_shard_ec_kernels_neon(),
-                     &cheetah_core::portable::gf8_mac_rmw_4out_neon});
+    tiers.push_back({"neon_armv80", &cheetah_core::portable::get_portable_kernels_neon_armv80(),
+                     &cheetah_core::shard_ec::get_shard_ec_kernels_neon_armv80(),
+                     &cheetah_core::portable::gf8_mac_rmw_4out_neon_armv80});
 # if defined(CHEETAH_HAS_ARM64_SHA3)
     if (cheetah_internal::arm64_has_sha3()) {
         tiers.push_back({"neon_sha3", &cheetah_core::portable::get_portable_kernels_neon_sha3(),
@@ -3999,6 +3999,38 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
             for (size_t r = 0u; r < 4u; ++r) {
                 CHECK_TRUE(std::memcmp(r_acc.ptr + r * step, g_acc.ptr + r * step, len) == 0,
                            "ARM64 tier sub_r4_inv_xor_acc mismatch");
+            }
+        }
+        // Also verify L1d/L2 anti-aliasing Radix-8 paths at 16 KiB and 128 KiB row_step strides
+        for (size_t astep : {size_t{16384u}, size_t{131072u}}) {
+            const size_t alen = 577u;
+            AlignedBuf src(8u * astep), r_buf(8u * astep), g_buf(8u * astep), r_acc(8u * astep), g_acc(8u * astep);
+            for (size_t r = 0u; r < 8u; ++r) {
+                rng.fill(src.ptr + r * astep, alen);
+                rng.fill(r_acc.ptr + r * astep, alen);
+                std::memcpy(g_acc.ptr + r * astep, r_acc.ptr + r * astep, alen);
+                std::memcpy(r_buf.ptr + r * astep, src.ptr + r * astep, alen);
+                std::memcpy(g_buf.ptr + r * astep, src.ptr + r * astep, alen);
+            }
+            uint8_t tw7[7];
+            rng.fill(tw7, 7u);
+            ref_kt->r2b32->sub_r8_fwd(r_buf.ptr, astep, tw7, alen);
+            tier.kt->r2b32->sub_r8_fwd(g_buf.ptr, astep, tw7, alen);
+            for (size_t r = 0u; r < 8u; ++r) {
+                CHECK_TRUE(std::memcmp(r_buf.ptr + r * astep, g_buf.ptr + r * astep, alen) == 0,
+                           "ARM64 tier aliased sub_r8_fwd mismatch");
+            }
+            ref_kt->r2b32->sub_r8_inv(r_buf.ptr, astep, tw7, alen);
+            tier.kt->r2b32->sub_r8_inv(g_buf.ptr, astep, tw7, alen);
+            for (size_t r = 0u; r < 8u; ++r) {
+                CHECK_TRUE(std::memcmp(r_buf.ptr + r * astep, g_buf.ptr + r * astep, alen) == 0,
+                           "ARM64 tier aliased sub_r8_inv mismatch");
+            }
+            ref_kt->r2b32->sub_r8_inv_xor_acc(r_acc.ptr, src.ptr, astep, tw7, alen);
+            tier.kt->r2b32->sub_r8_inv_xor_acc(g_acc.ptr, src.ptr, astep, tw7, alen);
+            for (size_t r = 0u; r < 8u; ++r) {
+                CHECK_TRUE(std::memcmp(r_acc.ptr + r * astep, g_acc.ptr + r * astep, alen) == 0,
+                           "ARM64 tier aliased sub_r8_inv_xor_acc mismatch");
             }
         }
 
@@ -4104,6 +4136,74 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
             tier.sec->mem_xor_acc2(gd0.ptr, a.ptr, b.ptr, xlen);
             CHECK_TRUE(std::memcmp(rd0.ptr, gd0.ptr, xlen) == 0,
                        "ARM64 tier mem_xor_acc2 mismatch");
+        }
+
+        // 2f. gf8_matmul_4out across 1..8 output rows (exercising gf8_matmul_8out_t<5..8>)
+        for (size_t mlen : {size_t{1u}, size_t{17u}, size_t{32u}, size_t{64u}, size_t{149u}}) {
+            for (uint32_t nd = 1u; nd <= 8u; ++nd) {
+                for (bool r0_ones : {false, true}) {
+                    for (bool c0_ones : {false, true}) {
+                        constexpr uint32_t kNs = 7u;
+                        std::vector<AlignedBuf> sbuf(kNs), d_ref(nd), d_got(nd);
+                        const uint8_t* sptrs[kNs];
+                        uint8_t* dr_ptrs[8];
+                        uint8_t* dg_ptrs[8];
+                        for (uint32_t j = 0u; j < kNs; ++j) {
+                            sbuf[j] = AlignedBuf(mlen);
+                            rng.fill(sbuf[j].ptr, mlen);
+                            sptrs[j] = sbuf[j].ptr;
+                        }
+                        for (uint32_t r = 0u; r < nd; ++r) {
+                            d_ref[r] = AlignedBuf(mlen);
+                            d_got[r] = AlignedBuf(mlen);
+                            dr_ptrs[r] = d_ref[r].ptr;
+                            dg_ptrs[r] = d_got[r].ptr;
+                        }
+                        uint8_t mat[8u * kNs];
+                        rng.fill(mat, sizeof(mat));
+                        if (r0_ones) {
+                            for (uint32_t j = 0u; j < kNs; ++j) mat[j] = 1u;
+                        }
+                        if (c0_ones) {
+                            for (uint32_t r = 0u; r < nd; ++r) mat[r * kNs] = 1u;
+                        }
+                        ref_kt->gf8_matmul_4out(dr_ptrs, nd, sptrs, kNs, mat, r0_ones, c0_ones, 0u, mlen);
+                        tier.kt->gf8_matmul_4out(dg_ptrs, nd, sptrs, kNs, mat, r0_ones, c0_ones, 0u, mlen);
+                        for (uint32_t r = 0u; r < nd; ++r) {
+                            CHECK_TRUE(std::memcmp(d_ref[r].ptr, d_got[r].ptr, mlen) == 0,
+                                       "ARM64 tier gf8_matmul_4out 1..8-row mismatch");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2g. 1-pass tower_r4_fwd_planar / tower_r4_inv_planar / *_batch across all TwiddleKind mixes
+        {
+            const uint16_t tw16_samples[] = {0u, 1u, 0x005Au, 0x3B7Cu, 0x9F1Eu};
+            const size_t bytes = 192u;
+            for (uint16_t w02 : tw16_samples) {
+                for (uint16_t w01 : {uint16_t{0u}, uint16_t{1u}, uint16_t{0x00A3u}, uint16_t{0x7C51u}}) {
+                    const auto tw02 = cheetah_core::make_tower_twiddle(w02, cheetah_core::kDefaultTowerAlpha);
+                    const auto tw01 = cheetah_core::make_tower_twiddle(w01, cheetah_core::kDefaultTowerAlpha);
+                    const auto tw23 = cheetah_core::make_tower_twiddle(
+                        static_cast<uint16_t>(w01 ^ 0x4E2Du), cheetah_core::kDefaultTowerAlpha);
+                    AlignedBuf src(4u * 3u * bytes), r_buf(4u * 3u * bytes), g_buf(4u * 3u * bytes);
+                    rng.fill(src.ptr, 4u * 3u * bytes);
+                    std::memcpy(r_buf.ptr, src.ptr, 4u * 3u * bytes);
+                    std::memcpy(g_buf.ptr, src.ptr, 4u * 3u * bytes);
+                    ref_kt->tower_r4_fwd_planar_batch(r_buf.ptr, 3u, bytes, bytes, tw02, tw01, tw23);
+                    tier.kt->tower_r4_fwd_planar_batch(g_buf.ptr, 3u, bytes, bytes, tw02, tw01, tw23);
+                    CHECK_TRUE(std::memcmp(r_buf.ptr, g_buf.ptr, 4u * 3u * bytes) == 0,
+                               "ARM64 tier tower_r4_fwd_planar_batch mismatch");
+                    ref_kt->tower_r4_inv_planar_batch(r_buf.ptr, 3u, bytes, bytes, tw02, tw01, tw23);
+                    tier.kt->tower_r4_inv_planar_batch(g_buf.ptr, 3u, bytes, bytes, tw02, tw01, tw23);
+                    CHECK_TRUE(std::memcmp(r_buf.ptr, g_buf.ptr, 4u * 3u * bytes) == 0,
+                               "ARM64 tier tower_r4_inv_planar_batch mismatch");
+                    CHECK_TRUE(std::memcmp(r_buf.ptr, src.ptr, 4u * 3u * bytes) == 0,
+                               "ARM64 tier tower_r4 planar roundtrip mismatch");
+                }
+            }
         }
     }
     std::printf("  [PASS] ARM64 multi-tier parity verified across %zu compiled+live tier(s):", tiers.size());

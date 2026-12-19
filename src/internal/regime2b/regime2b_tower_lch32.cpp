@@ -83,6 +83,7 @@ struct OnlineHwInfoR2b32 {
     uint64_t l3_bytes_per_ccd;
 };
 
+#if defined(__linux__)
 inline uint64_t parse_cache_size_bytes_r2b32(const char* s) noexcept {
     if (!s) return 0ull;
     while (*s == ' ' || *s == '\t') ++s;
@@ -106,6 +107,7 @@ inline uint64_t parse_cache_size_bytes_r2b32(const char* s) noexcept {
     }
     return val;
 }
+#endif
 
 inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
     constexpr uint64_t kMinL3 = uint64_t{1u} * 1024u * 1024u;
