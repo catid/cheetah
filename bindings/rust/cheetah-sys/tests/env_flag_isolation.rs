@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -145,6 +146,72 @@ fn rejects_disallowed_arm64_and_x86_env_overrides_including_cppflags() {
             &[("CL", "/arch:AVX2")],
             "MSVC CL environment flag",
         ),
+        // clang-cl CL / _CL_ `#` -> `=` normalization and quoting checks:
+        (
+            &[("CL", "-Xclang#-target-feature -Xclang#+sha3")],
+            "clang-cl CL hash-equals +sha3",
+        ),
+        (
+            &[("_CL_", "-Xclang#-target-feature -Xclang#+sha3")],
+            "clang-cl _CL_ hash-equals +sha3",
+        ),
+        (
+            &[("CL", "-Xclang#-target-feature -Xclang#+avx2")],
+            "clang-cl CL hash-equals +avx2",
+        ),
+        (
+            &[("CL", "-flto#thin")],
+            "clang-cl CL hash-equals -flto#thin",
+        ),
+        (
+            &[("_CL_", "/clang:-march#armv8.2-a+sha3")],
+            "clang-cl _CL_ /clang: hash-equals march",
+        ),
+        (
+            &[("CL", "\"/clang:-march=armv8.2-a+sha3\"")],
+            "clang-cl CL double-quoted /clang: march",
+        ),
+        (
+            &[("CL", "\"/W4")],
+            "clang-cl CL unclosed double quote fail-closed",
+        ),
+        // Rustc `-C` / `--codegen` underscore aliases and explicit `-Clto` checks:
+        (
+            &[("RUSTFLAGS", "-Ctarget_feature=+avx2")],
+            "RUSTFLAGS underscore -Ctarget_feature=+avx2",
+        ),
+        (
+            &[("CARGO_ENCODED_RUSTFLAGS", "-C\x1ftarget_feature=+sha3")],
+            "CARGO_ENCODED_RUSTFLAGS underscore target_feature=+sha3",
+        ),
+        (
+            &[("RUSTFLAGS", "-Ctarget_cpu=native")],
+            "RUSTFLAGS underscore -Ctarget_cpu=native",
+        ),
+        (
+            &[("RUSTFLAGS", "-Clinker_plugin_lto")],
+            "RUSTFLAGS underscore -Clinker_plugin_lto",
+        ),
+        (
+            &[("RUSTFLAGS", "-Cembed_bitcode=yes")],
+            "RUSTFLAGS underscore -Cembed_bitcode=yes",
+        ),
+        (
+            &[("RUSTFLAGS", "-Clto=thin")],
+            "RUSTFLAGS -Clto=thin",
+        ),
+        (
+            &[("RUSTFLAGS", "-Clto")],
+            "RUSTFLAGS bare -Clto",
+        ),
+        (
+            &[("CARGO_ENCODED_RUSTFLAGS", "--codegen=lto=fat")],
+            "CARGO_ENCODED_RUSTFLAGS --codegen=lto=fat",
+        ),
+        (
+            &[("RUSTFLAGS", "-Zcross_lang_lto")],
+            "RUSTFLAGS -Zcross_lang_lto",
+        ),
     ];
     for (pairs, label) in bad_cases {
         let mut m = HashMap::new();
@@ -190,6 +257,14 @@ fn rejects_disallowed_arm64_and_x86_env_overrides_including_cppflags() {
             ],
             "CC_SHELL_ESCAPED_FLAGS safe quoted flags",
         ),
+        (&[("CL", "/W4 /EHsc /GL-")], "MSVC CL safe baseline flags"),
+        (
+            &[(
+                "RUSTFLAGS",
+                "-Clto=off -Clinker_plugin_lto=no -Cembed_bitcode=no -Ctarget_cpu=generic -Ctarget_feature=+crt-static",
+            )],
+            "RUSTFLAGS explicit disabled LTO and baseline target_cpu",
+        ),
     ];
     for (pairs, label) in safe_cases {
         let mut m = HashMap::new();
@@ -217,6 +292,8 @@ fn rejects_non_utf8_osstr_env_values_fail_closed() {
         "CFLAGS",
         "CPPFLAGS",
         "CXX",
+        "CL",
+        "_CL_",
         "CC_SHELL_ESCAPED_FLAGS",
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
@@ -232,6 +309,18 @@ fn rejects_non_utf8_osstr_env_values_fail_closed() {
             "expected non-UTF-8 OsString in {var_name} to fail closed, but it passed"
         );
     }
+
+    // Unrelated non-UTF-8 environment variables must not disturb clean builds.
+    let mut clean_m: HashMap<String, OsString> = HashMap::new();
+    clean_m.insert(
+        "UNRELATED_SESSION_COOKIE".to_string(),
+        OsString::from_vec(b"raw\xffbytes".to_vec()),
+    );
+    clean_m.insert("CXXFLAGS".to_string(), OsString::from("-O3 -DNDEBUG"));
+    assert!(
+        guard::find_first_unsafe_env_flag_os(target, host, |k| clean_m.get(k).cloned()).is_none(),
+        "unrelated non-UTF-8 env var should not fail a clean build"
+    );
 }
 
 fn find_executable(candidates: &[&str]) -> Option<String> {
@@ -275,6 +364,68 @@ fn count_arm64_eor3_in_asm(asm_text: &str) -> usize {
         .count()
 }
 
+fn probe_arm64_compiler(prog: &str, base_args: &[String], temp_dir: &Path) -> bool {
+    let probe_src = temp_dir.join("arm64_neon_probe.cpp");
+    if fs::write(
+        &probe_src,
+        concat!(
+            "#include <cstddef>\n",
+            "#include <cstdint>\n",
+            "#include <arm_neon.h>\n",
+            "static_assert(sizeof(void*) == 8, \"expected 64-bit AArch64 target\");\n",
+            "uint8x16_t cheetah_probe(uint8x16_t a, uint8x16_t b) { return veorq_u8(a, b); }\n",
+        ),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let out = Command::new(prog)
+        .args(base_args)
+        .args(["-O2", "-std=c++20", "-S", "-o", "-"])
+        .arg(&probe_src)
+        .output();
+    let _ = fs::remove_file(&probe_src);
+    matches!(out, Ok(o) if o.status.success() && !o.stdout.is_empty())
+}
+
+fn resolve_configured_arm64_cxx() -> Option<(String, Vec<String>)> {
+    let keys: &[&str] = if cfg!(target_arch = "aarch64") {
+        &[
+            "CHEETAH_TEST_AARCH64_CXX",
+            "CXX_aarch64_unknown_linux_gnu",
+            "CXX_aarch64-unknown-linux-gnu",
+            "CXX_aarch64_apple_darwin",
+            "CXX_aarch64-apple-darwin",
+            "CXX",
+        ]
+    } else {
+        &[
+            "CHEETAH_TEST_AARCH64_CXX",
+            "CXX_aarch64_unknown_linux_gnu",
+            "CXX_aarch64-unknown-linux-gnu",
+            "CXX_aarch64_apple_darwin",
+            "CXX_aarch64-apple-darwin",
+        ]
+    };
+    for key in keys {
+        if let Some(val) = env::var(key).ok().filter(|s| !s.trim().is_empty()) {
+            let mut parts = val.split_whitespace();
+            if let Some(prog) = parts.next() {
+                let mut args: Vec<String> = parts.map(ToString::to_string).collect();
+                if let Some(sysroot) = env::var("CHEETAH_TEST_AARCH64_SYSROOT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    args.push(format!("--sysroot={sysroot}"));
+                }
+                return Some((prog.to_string(), args));
+            }
+        }
+    }
+    None
+}
+
 #[test]
 fn real_arm64_baseline_neon_source_emits_zero_eor3_unless_overridden() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -286,114 +437,252 @@ fn real_arm64_baseline_neon_source_emits_zero_eor3_unless_overridden() {
     let neon_cpp = repo_root.join("src/internal/portable/kernels_neon.cpp");
     assert!(neon_cpp.is_file(), "missing {}", neon_cpp.display());
 
-    // Prefer native/cross AArch64 g++, otherwise cross-compile via clang++ --target=aarch64-linux-gnu
-    if let Some(aarch64_gxx) = find_executable(&["aarch64-linux-gnu-g++-13", "aarch64-linux-gnu-g++"]) {
-        let base_out = Command::new(&aarch64_gxx)
-            .args([
-                "-O3",
-                "-DNDEBUG",
-                "-std=c++20",
-                "-fno-exceptions",
-                "-fno-rtti",
-                "-march=armv8-a+simd+nosve+nocrypto+nosha3",
-                "-I",
-            ])
-            .arg(repo_root.join("include"))
-            .arg("-I")
-            .arg(repo_root.join("src/internal"))
-            .args(["-S", "-o", "-"])
-            .arg(&neon_cpp)
-            .output()
-            .expect("compile baseline neon with aarch64 g++");
-        assert!(
-            base_out.status.success(),
-            "aarch64 g++ baseline neon compile failed: {}",
-            String::from_utf8_lossy(&base_out.stderr)
-        );
-        let base_asm = String::from_utf8_lossy(&base_out.stdout);
-        assert!(base_asm.lines().count() > 1000, "unexpectedly short assembly output");
+    let require_asm_test = env::var_os("CHEETAH_REQUIRE_ARM64_ASM_TEST").as_deref()
+        == Some(OsStr::new("1"))
+        || cfg!(target_arch = "aarch64");
+
+    let work_dir = env::temp_dir().join(format!("cheetah_arm64_probe_{}", std::process::id()));
+    fs::create_dir_all(&work_dir).expect("mkdir temp arm64 probe dir");
+
+    // 1. Configured AArch64 C++ compiler, native aarch64 compiler, or AArch64 cross-g++.
+    let mut direct_candidates: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    if let Some((cfg_prog, cfg_args)) = resolve_configured_arm64_cxx() {
+        let pos_flag = if cfg_prog.contains("clang") {
+            vec![
+                "-Xclang".to_string(),
+                "-target-feature".to_string(),
+                "-Xclang".to_string(),
+                "+sha3".to_string(),
+            ]
+        } else {
+            vec!["-march=armv8.2-a+simd+sha3+nosve".to_string()]
+        };
+        direct_candidates.push((cfg_prog, cfg_args, pos_flag));
+    }
+    if let Some(aarch64_gxx) =
+        find_executable(&["aarch64-linux-gnu-g++-13", "aarch64-linux-gnu-g++"])
+    {
+        direct_candidates.push((
+            aarch64_gxx,
+            Vec::new(),
+            vec!["-march=armv8.2-a+simd+sha3+nosve".to_string()],
+        ));
+    }
+    if cfg!(target_arch = "aarch64") {
+        if let Some(native_cxx) = find_executable(&["clang++-20", "clang++", "g++-13", "g++", "c++"])
+        {
+            let pos_flag = if native_cxx.contains("clang") {
+                vec![
+                    "-Xclang".to_string(),
+                    "-target-feature".to_string(),
+                    "-Xclang".to_string(),
+                    "+sha3".to_string(),
+                ]
+            } else {
+                vec!["-march=armv8.2-a+simd+sha3+nosve".to_string()]
+            };
+            direct_candidates.push((native_cxx, Vec::new(), pos_flag));
+        }
+    }
+
+    for (prog, prefix_args, sha3_override_args) in &direct_candidates {
+        let mut probe_args = prefix_args.clone();
+        probe_args.push("-march=armv8-a+simd+nosve+nocrypto+nosha3".to_string());
+        if !probe_arm64_compiler(prog, &probe_args, &work_dir) {
+            continue;
+        }
+        let run_direct = |extra_flags: &[String]| -> String {
+            let out = Command::new(prog)
+                .args(prefix_args)
+                .args([
+                    "-O3",
+                    "-DNDEBUG",
+                    "-std=c++20",
+                    "-fno-exceptions",
+                    "-fno-rtti",
+                    "-march=armv8-a+simd+nosve+nocrypto+nosha3",
+                ])
+                .arg("-I")
+                .arg(repo_root.join("include"))
+                .arg("-I")
+                .arg(repo_root.join("src/internal"))
+                .args(extra_flags)
+                .args(["-S", "-o", "-"])
+                .arg(&neon_cpp)
+                .output()
+                .expect("compile kernels_neon.cpp with AArch64 C++ compiler");
+            assert!(
+                out.status.success(),
+                "{prog} compile failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let base_asm = run_direct(&[]);
+        let sha3_asm = run_direct(sha3_override_args);
+        let _ = fs::remove_dir_all(&work_dir);
+
+        assert!(base_asm.lines().count() > 1000, "unexpectedly short ARM64 assembly");
+        let base_eor3 = count_arm64_eor3_in_asm(&base_asm);
+        let sha3_eor3 = count_arm64_eor3_in_asm(&sha3_asm);
         assert_eq!(
-            count_arm64_eor3_in_asm(&base_asm),
-            0,
-            "baseline ARMv8.0-A NEON emitted disallowed eor3 instructions"
+            base_eor3, 0,
+            "baseline ARMv8.0-A NEON emitted {base_eor3} disallowed eor3 instructions"
+        );
+        assert!(
+            sha3_eor3 > 0,
+            "positive control ({sha3_override_args:?}) should emit eor3 instructions (got 0)"
         );
         return;
     }
 
-    let clangxx = find_executable(&["clang++-20", "clang++-19", "clang++-18", "clang++"])
-        .expect("neither aarch64-linux-gnu-g++ nor clang++ available for ARM64 baseline isolation test");
+    // 2. Cross-compile fallback via clang++ if AArch64-compatible headers/sysroot are usable.
+    if let Some(clangxx) = find_executable(&["clang++-20", "clang++-19", "clang++-18", "clang++"]) {
+        let mut candidate_flag_sets: Vec<Vec<String>> = Vec::new();
 
-    let stub_dir = std::env::temp_dir().join(format!("cheetah_arm64_stub_{}", std::process::id()));
-    let gnu_dir = stub_dir.join("gnu");
-    fs::create_dir_all(&gnu_dir).expect("mkdir temp gnu stub dir");
-    fs::write(gnu_dir.join("stubs-32.h"), b"/* stub for cross -S syntax/codegen test */\n")
-        .expect("write stubs-32.h");
+        if let Some(sysroot) = env::var("CHEETAH_TEST_AARCH64_SYSROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            candidate_flag_sets.push(vec![
+                "--target=aarch64-linux-gnu".to_string(),
+                format!("--sysroot={sysroot}"),
+            ]);
+        }
+        if let Some(sdkroot) = env::var("SDKROOT").ok().filter(|s| !s.trim().is_empty()) {
+            candidate_flag_sets.push(vec![
+                "--target=arm64-apple-macos11".to_string(),
+                "-isysroot".to_string(),
+                sdkroot,
+            ]);
+        }
+        if Path::new("/usr/aarch64-linux-gnu/include").is_dir()
+            || Path::new("/usr/include/aarch64-linux-gnu").is_dir()
+        {
+            let mut a64_flags = vec!["--target=aarch64-linux-gnu".to_string()];
+            if let Some(ver) = newest_host_libstdcxx_ver() {
+                for p in [
+                    format!("/usr/aarch64-linux-gnu/include/c++/{ver}"),
+                    format!("/usr/aarch64-linux-gnu/include/c++/{ver}/aarch64-linux-gnu"),
+                    format!("/usr/include/c++/{ver}"),
+                    format!("/usr/include/aarch64-linux-gnu/c++/{ver}"),
+                ] {
+                    if Path::new(&p).is_dir() {
+                        a64_flags.push("-isystem".to_string());
+                        a64_flags.push(p);
+                    }
+                }
+            }
+            for sys in [
+                "/usr/aarch64-linux-gnu/include",
+                "/usr/include/aarch64-linux-gnu",
+                "/usr/include",
+            ] {
+                if Path::new(sys).is_dir() {
+                    a64_flags.push("-isystem".to_string());
+                    a64_flags.push(sys.to_string());
+                }
+            }
+            candidate_flag_sets.push(a64_flags);
+        }
 
-    let mut isystem_args: Vec<String> = vec![
-        "-isystem".to_string(),
-        stub_dir.to_string_lossy().into_owned(),
-    ];
-    if let Some(ver) = newest_host_libstdcxx_ver() {
-        let p1 = format!("/usr/include/c++/{ver}");
-        let p2 = format!("/usr/include/x86_64-linux-gnu/c++/{ver}");
-        let p3 = format!("/usr/include/aarch64-linux-gnu/c++/{ver}");
-        for p in [p1, p3, p2] {
-            if Path::new(&p).is_dir() {
-                isystem_args.push("-isystem".to_string());
-                isystem_args.push(p);
+        // Freestanding-friendly host header fallback (probed with 64-bit pointer static_assert
+        // and `__LP64__` / `__WORDSIZE=64` so 32-bit wordsize fallback headers cannot misconfigure uintptr_t).
+        let gnu_dir = work_dir.join("gnu");
+        let _ = fs::create_dir_all(&gnu_dir);
+        let _ = fs::write(gnu_dir.join("stubs-32.h"), b"/* cross -S syntax probe stub */\n");
+        let _ = fs::write(gnu_dir.join("stubs-lp64.h"), b"/* cross -S syntax probe stub */\n");
+        let mut host_fallback = vec![
+            "--target=aarch64-linux-gnu".to_string(),
+            "-D__WORDSIZE=64".to_string(),
+            "-isystem".to_string(),
+            work_dir.to_string_lossy().into_owned(),
+        ];
+        if let Some(ver) = newest_host_libstdcxx_ver() {
+            for p in [
+                format!("/usr/include/c++/{ver}"),
+                format!("/usr/include/aarch64-linux-gnu/c++/{ver}"),
+                format!("/usr/include/x86_64-linux-gnu/c++/{ver}"),
+            ] {
+                if Path::new(&p).is_dir() {
+                    host_fallback.push("-isystem".to_string());
+                    host_fallback.push(p);
+                }
             }
         }
-    }
-    for sys in ["/usr/include/aarch64-linux-gnu", "/usr/include/x86_64-linux-gnu", "/usr/include"] {
-        if Path::new(sys).is_dir() {
-            isystem_args.push("-isystem".to_string());
-            isystem_args.push(sys.to_string());
+        for sys in [
+            "/usr/include/aarch64-linux-gnu",
+            "/usr/include/x86_64-linux-gnu",
+            "/usr/include",
+        ] {
+            if Path::new(sys).is_dir() {
+                host_fallback.push("-isystem".to_string());
+                host_fallback.push(sys.to_string());
+            }
+        }
+        candidate_flag_sets.push(host_fallback);
+
+        for flag_set in &candidate_flag_sets {
+            let mut probe_args = flag_set.clone();
+            probe_args.push("-march=armv8-a+simd+nosve+nocrypto+nosha3".to_string());
+            if !probe_arm64_compiler(&clangxx, &probe_args, &work_dir) {
+                continue;
+            }
+            let run_clang_arm64 = |extra_flags: &[&str]| -> String {
+                let out = Command::new(&clangxx)
+                    .args(flag_set)
+                    .args([
+                        "-O3",
+                        "-DNDEBUG",
+                        "-std=c++20",
+                        "-fno-exceptions",
+                        "-fno-rtti",
+                        "-march=armv8-a+simd+nosve+nocrypto+nosha3",
+                    ])
+                    .arg("-I")
+                    .arg(repo_root.join("include"))
+                    .arg("-I")
+                    .arg(repo_root.join("src/internal"))
+                    .args(extra_flags)
+                    .args(["-S", "-o", "-"])
+                    .arg(&neon_cpp)
+                    .output()
+                    .expect("invoke clang++ for ARM64 assembly isolation check");
+                assert!(
+                    out.status.success(),
+                    "clang++ ARM64 compile failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+
+            let base_asm = run_clang_arm64(&[]);
+            let sha3_asm = run_clang_arm64(&["-Xclang", "-target-feature", "-Xclang", "+sha3"]);
+            let _ = fs::remove_dir_all(&work_dir);
+
+            assert!(base_asm.lines().count() > 1000, "unexpectedly short ARM64 assembly");
+            let base_eor3 = count_arm64_eor3_in_asm(&base_asm);
+            let sha3_eor3 = count_arm64_eor3_in_asm(&sha3_asm);
+            assert_eq!(
+                base_eor3, 0,
+                "baseline ARMv8.0-A NEON emitted {base_eor3} disallowed eor3 instructions"
+            );
+            assert!(
+                sha3_eor3 > 0,
+                "positive control (-Xclang +sha3) should emit eor3 instructions (got 0)"
+            );
+            return;
         }
     }
 
-    let run_clang_arm64 = |extra_flags: &[&str]| -> String {
-        let out = Command::new(&clangxx)
-            .args([
-                "--target=aarch64-linux-gnu",
-                "-O3",
-                "-DNDEBUG",
-                "-std=c++20",
-                "-fno-exceptions",
-                "-fno-rtti",
-                "-march=armv8-a+simd+nosve+nocrypto+nosha3",
-            ])
-            .args(&isystem_args)
-            .arg("-I")
-            .arg(repo_root.join("include"))
-            .arg("-I")
-            .arg(repo_root.join("src/internal"))
-            .args(extra_flags)
-            .args(["-S", "-o", "-"])
-            .arg(&neon_cpp)
-            .output()
-            .expect("invoke clang++ --target=aarch64-linux-gnu");
-        assert!(
-            out.status.success(),
-            "clang++ --target=aarch64-linux-gnu failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-
-    let base_asm = run_clang_arm64(&[]);
-    let sha3_asm = run_clang_arm64(&["-Xclang", "-target-feature", "-Xclang", "+sha3"]);
-    let _ = fs::remove_dir_all(&stub_dir);
-
-    assert!(base_asm.lines().count() > 1000, "unexpectedly short ARM64 assembly");
-    let base_eor3 = count_arm64_eor3_in_asm(&base_asm);
-    let sha3_eor3 = count_arm64_eor3_in_asm(&sha3_asm);
-    assert_eq!(
-        base_eor3, 0,
-        "baseline ARMv8.0-A NEON emitted {base_eor3} disallowed eor3 instructions"
-    );
+    let _ = fs::remove_dir_all(&work_dir);
     assert!(
-        sha3_eor3 > 0,
-        "positive control (-Xclang +sha3) should emit eor3 instructions (got 0)"
+        !require_asm_test,
+        "CHEETAH_REQUIRE_ARM64_ASM_TEST=1 (or native aarch64), but no usable AArch64 C++ compiler/sysroot was found"
+    );
+    eprintln!(
+        "note: skipping compiler-backed ARM64 assembly check (no AArch64 C++ toolchain/sysroot provisioned on host; set CHEETAH_REQUIRE_ARM64_ASM_TEST=1 in CI to require)"
     );
 }
 
@@ -423,7 +712,7 @@ fn shlex_2_0_1_exact_tokenization_equivalence_and_rustflags_non_shadowing() {
         assert_eq!(got, exp, "shlex mismatch on {input:?}");
     }
 
-    for err_input in ["'baz\\\''", "\\", "\"\\", "'\\", "\"", "'", "foo\"#bar"] {
+    for err_input in ["'baz\\''", "\\", "\"\\", "'\\", "\"", "'", "foo\"#bar"] {
         assert!(
             guard::tokenize_cc_flags(err_input, true).is_err(),
             "expected Err on malformed shell input {err_input:?}"

@@ -25,6 +25,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import json
+import os
 import platform
 import re
 import shutil
@@ -243,41 +245,256 @@ def _extract_arm64_q_stack_access(
     return (rw, slots)
 
 
-def _is_macho_func_header(line: str) -> Optional[str]:
+SECTION_BANNER_RE = re.compile(
+    r"^(?:Contents of\s+\(([A-Za-z0-9_]+,[A-Za-z0-9_.$]+)\)\s+section"
+    r"|\(([A-Za-z0-9_]+,[A-Za-z0-9_.$]+)\)\s+section"
+    r"|Disassembly of section\s+(.+?):)\s*$"
+)
+ARCHIVE_OR_FILE_BANNER_RE = re.compile(
+    r"^(?:Archive\s*:.*|.+:\s+file format\s+.+|.+\([^()]+\.(?:o|obj)\):)\s*$",
+    re.IGNORECASE,
+)
+MACHO_FILETYPE_RE = re.compile(
+    r"\b(OBJECT|EXECUTE|DYLIB|BUNDLE|PRELOAD|KEXT_BUNDLE|DYLINKER|FVMLIB|CORE|DSYM)\b"
+)
+X86_ONLY_BASELINE_MANIFEST_SRCS: Set[str] = {
+    "src/internal/regime0/regime0_direct.cpp",
+    "src/internal/regime1/regime1_gf256_lch.cpp",
+    "src/internal/regime2b/regime2b_tower_lch.cpp",
+    "src/internal/regime0/regime0_direct_avx512.cpp",
+    "src/internal/regime1/regime1_gf256_lch_avx512.cpp",
+    "src/internal/regime2b/regime2b_tower_lch_avx512.cpp",
+}
+
+
+def match_section_banner(line: str) -> Optional[str]:
+    m = SECTION_BANNER_RE.match(line.strip())
+    if not m:
+        return None
+    return (m.group(1) or m.group(2) or m.group(3) or "").strip()
+
+
+def _is_macho_func_header(line: str, obj_name: str = "") -> Optional[str]:
     m = MACHO_FUNC_HDR_RE.match(line)
     if not m:
         return None
     cand = m.group(1).strip()
     low = cand.lower()
+    obj_base = Path(obj_name.split("[")[0]).name.lower() if obj_name else ""
     if (
         "/" in cand
         or "\\" in cand
         or low.startswith("disassembly of ")
         or low.startswith("contents of ")
+        or low.startswith("archive ")
         or low.endswith(" section")
         or low in ("section",)
+        or "(architecture " in low
+        or "file format " in low
+        or low.endswith((".o", ".obj", ".a", ".so", ".dylib", ".dll", ".exe"))
+        or ".so." in low
+        or (obj_base and low == obj_base)
     ):
         return None
     return cand
 
 
+def enumerate_macho_exec_sections(
+    objdump_bin: str, target_path: Path, arch: str
+) -> Tuple[List[Tuple[str, str]], int, Set[str], List[str]]:
+    """Enumerate all non-empty executable Mach-O sections in slice `arch` via `--private-headers`.
+
+    Returns `(unique_seg_sect_pairs, total_exec_section_instances, linker_stub_sections, errors)`.
+    """
+    cmd = [objdump_bin, "--macho", f"--arch={arch}", "--private-headers", str(target_path)]
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return [], 0, set(), [
+            f"`{' '.join(cmd)}` failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        ]
+
+    instances: List[Tuple[str, str, str, str]] = []
+    enum_errs: List[str] = []
+    cur_filetype = ""
+    seg_initprot = ""
+    in_section = False
+    sec_name = ""
+    seg_name = ""
+    sec_size = 0
+    sec_type = ""
+    sec_attrs = ""
+
+    def flush_sec() -> None:
+        nonlocal in_section, sec_name, seg_name, sec_size, sec_type, sec_attrs
+        if not in_section:
+            return
+        in_section = False
+        if sec_size > 0 and seg_name and sec_name:
+            has_insn_attr = (
+                "PURE_INSTRUCTIONS" in sec_attrs or "SOME_INSTRUCTIONS" in sec_attrs
+            )
+            seg_exec = cur_filetype not in ("OBJECT", "") and "x" in seg_initprot
+            if has_insn_attr or seg_exec:
+                if seg_exec and not has_insn_attr:
+                    enum_errs.append(
+                        f"{target_path.name}[{arch}]: executable segment section "
+                        f"({seg_name},{sec_name}) lacks PURE_INSTRUCTIONS/SOME_INSTRUCTIONS"
+                    )
+                instances.append((seg_name, sec_name, cur_filetype, sec_type))
+        sec_name = ""
+        seg_name = ""
+        sec_size = 0
+        sec_type = ""
+        sec_attrs = ""
+
+    for raw_ln in proc.stdout.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if s.startswith(("Archive :", "Mach header", "Load command ")):
+            flush_sec()
+            if s.startswith("Load command "):
+                seg_initprot = ""
+            continue
+        if s.startswith("MH_MAGIC"):
+            m_ft = MACHO_FILETYPE_RE.search(s)
+            if m_ft:
+                cur_filetype = m_ft.group(1)
+            continue
+        if s == "Section":
+            flush_sec()
+            in_section = True
+            continue
+        if not in_section:
+            if s.startswith("initprot "):
+                seg_initprot = s.split(None, 1)[1].strip().lower()
+            continue
+        if s.startswith("sectname "):
+            sec_name = s.split(None, 1)[1].strip()
+        elif s.startswith("segname "):
+            seg_name = s.split(None, 1)[1].strip()
+        elif s.startswith("size "):
+            val_s = s.split(None, 1)[1].strip()
+            try:
+                sec_size = int(val_s, 0)
+            except ValueError:
+                sec_size = 0
+        elif s.startswith("type "):
+            sec_type = s.split(None, 1)[1].strip()
+        elif s.startswith("attributes "):
+            sec_attrs = s.split(None, 1)[1].strip()
+
+    flush_sec()
+    unique_pairs = list(dict.fromkeys((seg, sect) for (seg, sect, _, _) in instances))
+    linker_stubs: Set[str] = set()
+    for seg, sect, ftype, stype in instances:
+        if ftype in ("EXECUTE", "DYLIB", "BUNDLE") and (
+            stype == "S_SYMBOL_STUBS"
+            or sect in ("__stubs", "__stub_helper", "__objc_stubs", "__auth_stubs")
+        ):
+            linker_stubs.add(f"{seg},{sect}")
+    return unique_pairs, len(instances), linker_stubs, enum_errs
+
+
+def disassemble_macho_slice(
+    objdump_bin: str,
+    target_path: Path,
+    arch: str,
+    decode_flags: Sequence[str] = (),
+    demangle: bool = False,
+) -> Tuple[str, List[Tuple[str, str]], int, Set[str], List[str]]:
+    """Disassemble every non-empty executable Mach-O section in slice `arch` explicitly."""
+    unique_pairs, total_instances, linker_stubs, enum_errs = enumerate_macho_exec_sections(
+        objdump_bin, target_path, arch
+    )
+    if enum_errs or not unique_pairs:
+        return "", unique_pairs, total_instances, linker_stubs, enum_errs
+    sec_args = [f"--section={seg},{sect}" for (seg, sect) in unique_pairs]
+    extra = ["-C"] if demangle else []
+    cmd = [
+        objdump_bin,
+        "--macho",
+        "--no-symbolic-operands",
+        *decode_flags,
+        f"--arch={arch}",
+        *sec_args,
+        *extra,
+        str(target_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0 and decode_flags:
+        cmd_fb = [
+            objdump_bin,
+            "--macho",
+            "--no-symbolic-operands",
+            f"--arch={arch}",
+            *sec_args,
+            *extra,
+            str(target_path),
+        ]
+        proc = subprocess.run(
+            cmd_fb,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    if proc.returncode != 0:
+        return "", unique_pairs, total_instances, linker_stubs, [
+            f"`{' '.join(cmd)}` failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        ]
+    return proc.stdout, unique_pairs, total_instances, linker_stubs, []
+
+
 def analyze_disassembly_stats(
-    asm_text: str, obj_name: str = "<mem>", arch_hint: Optional[str] = None
+    asm_text: str,
+    obj_name: str = "<mem>",
+    arch_hint: Optional[str] = None,
+    require_section_banner: bool = False,
+    expected_exec_sections: Optional[int] = None,
+    linker_stub_sections: Optional[Set[str]] = None,
+    section_errors_out: Optional[List[str]] = None,
 ) -> Tuple[List[SpillSite], int, int]:
     arch = arch_hint if arch_hint in ("x86_64", "arm64") else detect_arch_from_disasm(asm_text)
     spills: List[SpillSite] = []
     func_count = 0
     insn_count = 0
 
+    in_exec_section = not require_section_banner
+    cur_sec_label: Optional[str] = None
+    sec_func_count = 0
+    sec_insn_count = 0
+    seen_exec_sections = 0
+
     cur_func: Optional[str] = None
     fn_insns: List[Tuple[int, str, str]] = []
 
     def flush_func() -> None:
-        nonlocal func_count, insn_count
+        nonlocal func_count, insn_count, sec_func_count, sec_insn_count
         if not cur_func or not fn_insns:
             return
         func_count += 1
         insn_count += len(fn_insns)
+        sec_func_count += 1
+        sec_insn_count += len(fn_insns)
         f_start = fn_insns[0][0]
         uses_frame_ptr = _function_establishes_frame_pointer(arch, fn_insns)
         loops: List[Tuple[int, int]] = []
@@ -398,26 +615,74 @@ def analyze_disassembly_stats(
                         )
                     )
 
+    def close_section() -> None:
+        nonlocal cur_func, fn_insns, cur_sec_label
+        flush_func()
+        cur_func = None
+        fn_insns = []
+        if cur_sec_label is not None:
+            if (sec_func_count == 0 or sec_insn_count == 0) and section_errors_out is not None:
+                section_errors_out.append(
+                    f"{obj_name}: executable section ({cur_sec_label}) has "
+                    f"funcs={sec_func_count}, insns={sec_insn_count} — refusing blind pass"
+                )
+            cur_sec_label = None
+
+    unheaded_errs = 0
     for line in asm_text.splitlines():
+        if ARCHIVE_OR_FILE_BANNER_RE.match(line):
+            close_section()
+            if require_section_banner:
+                in_exec_section = False
+            continue
+        sec_lbl = match_section_banner(line)
+        if sec_lbl is not None:
+            close_section()
+            in_exec_section = True
+            cur_sec_label = sec_lbl
+            seen_exec_sections += 1
+            sec_func_count = 0
+            sec_insn_count = 0
+            if linker_stub_sections and sec_lbl in linker_stub_sections:
+                cur_func = sec_lbl.split(",")[-1]
+                fn_insns = []
+            continue
         fm = FUNC_HDR_RE.match(line)
         if fm:
             flush_func()
+            in_exec_section = True
             cur_func = fm.group(2).strip()
             fn_insns = []
             continue
-        mf = _is_macho_func_header(line)
-        if mf is not None:
-            flush_func()
-            cur_func = mf
-            fn_insns = []
-            continue
-        if cur_func is None:
-            continue
+        if in_exec_section:
+            mf = _is_macho_func_header(line, obj_name=obj_name)
+            if mf is not None:
+                flush_func()
+                cur_func = mf
+                fn_insns = []
+                continue
         im = INSN_RE.match(line) or INSN_NOHEX_RE.match(line)
         if im:
+            if cur_func is None:
+                if in_exec_section and section_errors_out is not None:
+                    unheaded_errs += 1
+                    if unheaded_errs <= 5:
+                        section_errors_out.append(
+                            f"{obj_name}: instruction outside recognized function header "
+                            f"in ({cur_sec_label or 'unknown'}): {line.strip()}"
+                        )
+                continue
             fn_insns.append((int(im.group(1), 16), im.group(2), im.group(3)))
 
-    flush_func()
+    close_section()
+    if (
+        expected_exec_sections is not None
+        and seen_exec_sections != expected_exec_sections
+        and section_errors_out is not None
+    ):
+        section_errors_out.append(
+            f"{obj_name}: disassembled {seen_exec_sections}/{expected_exec_sections} executable sections"
+        )
     return spills, func_count, insn_count
 
 
@@ -623,8 +888,100 @@ def audit_targets(
             [],
         )
 
+    def _tier_required_arches(tier: str, rel_src: str, manifest_arch: str) -> List[str]:
+        if tier in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni"):
+            return ["x86_64"]
+        if tier in ("neon", "neon_sha3", "sve2"):
+            return ["arm64"]
+        if manifest_arch == "macos_universal":
+            if rel_src in X86_ONLY_BASELINE_MANIFEST_SRCS:
+                return ["x86_64"]
+            return ["x86_64", "arm64"]
+        if manifest_arch in ("arm64", "aarch64"):
+            return ["arm64"]
+        return ["x86_64"]
+
+    def _infer_dir_manifest_arches(root_dir: Path, candidates: Sequence[Path]) -> Dict[Path, List[str]]:
+        mapping: Dict[Path, List[str]] = {}
+        tsv_files = sorted(root_dir.rglob("cheetah_objects.tsv"))
+        for tsv in tsv_files:
+            try:
+                for raw_ln in tsv.read_text(encoding="utf-8").splitlines():
+                    ln = raw_ln.strip()
+                    if not ln or ln.startswith("#"):
+                        continue
+                    parts = ln.split("\t")
+                    if len(parts) >= 2:
+                        op = Path(parts[0])
+                        tier = parts[1].strip()
+                        rel_s = parts[2].strip() if len(parts) >= 3 else op.name
+                        if op.exists():
+                            mapping[op.resolve()] = _tier_required_arches(tier, rel_s, "")
+            except OSError:
+                pass
+
+        m_path = root_dir / "cheetah_isa_manifest.json"
+        if not m_path.is_file():
+            found_m = sorted(root_dir.rglob("cheetah_isa_manifest.json"))
+            if found_m:
+                m_path = found_m[0]
+        if m_path.is_file():
+            try:
+                m_data = json.loads(m_path.read_text(encoding="utf-8"))
+                m_arch = str(m_data.get("arch", ""))
+                tiers_obj = m_data.get("tiers", {})
+                src_to_tier: Dict[str, str] = {}
+                base_to_src_tier: Dict[str, Tuple[str, str]] = {}
+                if isinstance(tiers_obj, dict):
+                    for tier, srcs in tiers_obj.items():
+                        if isinstance(srcs, list):
+                            for s in srcs:
+                                s_norm = str(s).replace("\\", "/")
+                                src_to_tier[s_norm] = str(tier)
+                                base_to_src_tier[Path(s_norm).name] = (s_norm, str(tier))
+                for cand in candidates:
+                    rc = cand.resolve()
+                    if rc in mapping:
+                        continue
+                    if cand.name.startswith("libcheetah") and cand.suffix in (".a", ".so", ".dylib"):
+                        if m_arch == "macos_universal":
+                            mapping[rc] = ["x86_64", "arm64"]
+                        elif m_arch in ("arm64", "aarch64"):
+                            mapping[rc] = ["arm64"]
+                        elif m_arch == "x86_64":
+                            mapping[rc] = ["x86_64"]
+                        continue
+                    rel_cand = ""
+                    parts = cand.parts
+                    for i, comp in enumerate(parts):
+                        if comp.endswith(".dir") and i + 1 < len(parts):
+                            rel_cand = "/".join(parts[i + 1 :])
+                            break
+                    for suf in (".o", ".obj"):
+                        if rel_cand.endswith(suf):
+                            rel_cand = rel_cand[: -len(suf)]
+                            break
+                    if rel_cand in src_to_tier:
+                        mapping[rc] = _tier_required_arches(src_to_tier[rel_cand], rel_cand, m_arch)
+                        continue
+                    bname = cand.name
+                    for suf in (".o", ".obj"):
+                        if bname.endswith(suf):
+                            bname = bname[: -len(suf)]
+                            break
+                    bname_stripped = re.sub(r"^[0-9a-fA-F]{16}-", "", bname)
+                    for key in (bname, bname_stripped, f"{bname_stripped}.cpp"):
+                        if key in base_to_src_tier:
+                            s_rel, tier = base_to_src_tier[key]
+                            mapping[rc] = _tier_required_arches(tier, s_rel, m_arch)
+                            break
+            except (OSError, ValueError, TypeError):
+                pass
+        return mapping
+
     errors: List[str] = []
     obj_paths: List[Path] = []
+    dir_manifest_arches: Dict[Path, List[str]] = {}
 
     for t in targets:
         if not t.exists():
@@ -642,6 +999,8 @@ def audit_targets(
                 ]
             if not found:
                 errors.append(f"No compiled SIMD kernel objects or libcheetah binaries found under {t}")
+            else:
+                dir_manifest_arches.update(_infer_dir_manifest_arches(t, found))
             obj_paths.extend(found)
         else:
             obj_paths.append(t)
@@ -675,31 +1034,54 @@ def audit_targets(
             if not m_arches:
                 errors.append(f"{obj.name}: Mach-O binary contains 0 supported architecture slices")
                 continue
-            if required_arches is not None:
-                req_list = [ ("arm64" if a == "aarch64" else a) for a in required_arches ]
-                missing_sl = [a for a in req_list if a not in m_arches]
+            eff_req = (
+                [("arm64" if a == "aarch64" else a) for a in required_arches]
+                if required_arches is not None
+                else dir_manifest_arches.get(obj.resolve())
+            )
+            if eff_req is not None:
+                missing_sl = [a for a in eff_req if a not in m_arches]
                 if missing_sl:
-                    errors.append(f"{obj.name}: missing required Mach-O slice(s) {missing_sl} (present={m_arches})")
+                    errors.append(
+                        f"{obj.name}: missing required Mach-O slice(s) {missing_sl} (present={m_arches})"
+                    )
                     continue
-                slices = req_list
+                active_set = set(eff_req)
+                # When required_arches was explicitly specified by caller, inspect those slices;
+                # in standalone directory mode, also inspect any non-empty inactive slice for spills.
+                slices = list(eff_req) if required_arches is not None else list(m_arches)
             else:
-                slices = m_arches
+                active_set = set(m_arches)
+                slices = list(m_arches)
+
             for sl_arch in slices:
-                macho_extra = ["--macho", "--no-symbolic-operands"]
-                if sl_arch == "arm64":
-                    macho_extra.append("--mattr=+all")
-                cmd = [objdump_bin, *macho_extra, f"--arch={sl_arch}", "-d", "-C", str(obj)]
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                if proc.returncode != 0:
-                    cmd = [objdump_bin, "--no-symbolic-operands", f"--arch={sl_arch}", "-d", "-C", str(obj)]
-                    proc = subprocess.run(cmd, capture_output=True, text=True)
-                if proc.returncode != 0:
-                    cmd_str = " ".join(cmd)
-                    errors.append(f"`{cmd_str}` failed (rc={proc.returncode}): {proc.stderr.strip()}")
-                    continue
-                sl_spills, fn_cnt, insn_cnt = analyze_disassembly_stats(
-                    proc.stdout, f"{obj.name}[{sl_arch}]", arch_hint=sl_arch
+                dec_flags = ["--mattr=+all"] if sl_arch == "arm64" else []
+                dis_out, exec_pairs, exp_secs, stub_secs, dis_errs = disassemble_macho_slice(
+                    objdump_bin, obj, sl_arch, decode_flags=dec_flags, demangle=True
                 )
+                if dis_errs:
+                    errors.extend(dis_errs)
+                    continue
+                if exp_secs == 0:
+                    if sl_arch not in active_set:
+                        continue
+                    errors.append(
+                        f"{obj.name}[{sl_arch}]: disassembled 0 recognized functions/instructions "
+                        "(funcs=0, insns=0) — refusing blind pass"
+                    )
+                    continue
+                sec_errs: List[str] = []
+                sl_spills, fn_cnt, insn_cnt = analyze_disassembly_stats(
+                    dis_out,
+                    f"{obj.name}[{sl_arch}]",
+                    arch_hint=sl_arch,
+                    require_section_banner=True,
+                    expected_exec_sections=exp_secs,
+                    linker_stub_sections=stub_secs,
+                    section_errors_out=sec_errs,
+                )
+                if sec_errs:
+                    errors.extend(sec_errs)
                 if fn_cnt == 0 or insn_cnt == 0:
                     errors.append(
                         f"{obj.name}[{sl_arch}]: disassembled 0 recognized functions/instructions "
@@ -1091,6 +1473,208 @@ _arm_macho_spill_loop:
             if ok_sx or len(sp_sx) != 2:
                 raise AssertionError(
                     f"Self-test #9e (symbolic x86-64 Mach-O branch jne _x86) failed: ok={ok_sx}, sp={sp_sx}, errs={errs_sx}"
+                )
+
+            # Helper to build thin 64-bit Mach-O with arbitrary multiple executable sections & optional symbols
+            def _make_multi_sec_macho64(
+                cputype: int,
+                cpusubtype: int,
+                sections: Sequence[Tuple[bytes, bytes, bytes]],
+                symbols: Sequence[Tuple[bytes, int, int]],
+            ) -> bytes:
+                hdr_sz = 32
+                nsects = len(sections)
+                seg_cmd_sz = 72 + 80 * nsects
+                sym_cmd_sz = 24 if symbols else 0
+                cmds_sz = seg_cmd_sz + sym_cmd_sz
+                cur_off = (hdr_sz + cmds_sz + 15) & ~15
+                sec_Hdrs = bytearray()
+                code_blob = bytearray()
+                cur_addr = 0
+                for seg_nm, sect_nm, scode in sections:
+                    pad = ((cur_off + len(code_blob) + 15) & ~15) - (cur_off + len(code_blob))
+                    code_blob.extend(b"\x00" * pad)
+                    s_off = cur_off + len(code_blob)
+                    s_addr = (cur_addr + 15) & ~15
+                    code_blob.extend(scode)
+                    cur_addr = s_addr + len(scode)
+                    sec_Hdrs.extend(
+                        struct.pack(
+                            "<16s16sQQIIIIIIII",
+                            sect_nm.ljust(16, b"\x00"),
+                            seg_nm.ljust(16, b"\x00"),
+                            s_addr,
+                            len(scode),
+                            s_off,
+                            4,
+                            0,
+                            0,
+                            0x80000400,
+                            0,
+                            0,
+                            0,
+                        )
+                    )
+                ncmds = 1 + (1 if symbols else 0)
+                hdr = struct.pack(
+                    "<IIIIIIII", MACHO_MH_MAGIC_64, cputype, cpusubtype, 1, ncmds, cmds_sz, 0, 0
+                )
+                seg = struct.pack(
+                    "<II16sQQQQIIII",
+                    0x19,
+                    seg_cmd_sz,
+                    b"\x00" * 16,
+                    0,
+                    cur_addr,
+                    cur_off,
+                    len(code_blob),
+                    7,
+                    7,
+                    nsects,
+                    0,
+                )
+                buf = bytearray(hdr + seg + sec_Hdrs)
+                if symbols:
+                    sym_off = (cur_off + len(code_blob) + 7) & ~7
+                    strtab = bytearray(b"\x00")
+                    nlists = bytearray()
+                    for sname, ssect1, sval in symbols:
+                        soff_s = len(strtab)
+                        strtab.extend(sname + b"\x00")
+                        nlists.extend(struct.pack("<IBBHQ", soff_s, 0x0F, ssect1, 0, sval))
+                    str_off = sym_off + len(nlists)
+                    symcmd = struct.pack(
+                        "<IIIIII", 0x02, sym_cmd_sz, sym_off, len(symbols), str_off, len(strtab)
+                    )
+                    buf.extend(symcmd)
+                    buf.extend(b"\x00" * (cur_off - len(buf)))
+                    buf.extend(code_blob)
+                    buf.extend(b"\x00" * (sym_off - len(buf)))
+                    buf.extend(nlists + strtab)
+                else:
+                    buf.extend(b"\x00" * (cur_off - len(buf)))
+                    buf.extend(code_blob)
+                return bytes(buf)
+
+            def _wrap_fat(x86_b: bytes, arm_b: bytes) -> bytes:
+                o_x = 64
+                o_a = (o_x + len(x86_b) + 63) & ~63
+                fb = bytearray(
+                    struct.pack(">II", MACHO_FAT_MAGIC, 2)
+                    + struct.pack(">IIIII", MACHO_CPU_TYPE_X86_64, 3, o_x, len(x86_b), 4)
+                    + struct.pack(">IIIII", MACHO_CPU_TYPE_ARM64, 0, o_a, len(arm_b), 4)
+                )
+                fb.extend(b"\x00" * (o_x - len(fb)) + x86_b)
+                fb.extend(b"\x00" * (o_a - len(fb)) + arm_b)
+                return bytes(fb)
+
+            # P1-4: Bare-filename (`nosym.o` and extensionless `_nosym`) symbol-free Mach-O MUST fail closed!
+            nosym_arm = _make_multi_sec_macho64(
+                MACHO_CPU_TYPE_ARM64, 0, [(b"__TEXT", b"__text", struct.pack("<I", 0xD65F03C0))], []
+            )
+            nosym_x86 = _make_multi_sec_macho64(
+                MACHO_CPU_TYPE_X86_64, 3, [(b"__TEXT", b"__text", b"\xc3")], []
+            )
+            bare_dir = Path(td) / "bare_cwd"
+            bare_dir.mkdir(parents=True, exist_ok=True)
+            (bare_dir / "nosym.o").write_bytes(_wrap_fat(x86_thin, nosym_arm))
+            (bare_dir / "nosym_x86.o").write_bytes(_wrap_fat(nosym_x86, arm_clean_thin))
+            (bare_dir / "_nosym").write_bytes(nosym_arm)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(bare_dir)
+                for bname in ("nosym.o", "nosym_x86.o", "_nosym"):
+                    ok_bn, _, errs_bn, _ = audit_targets([Path(bname)])
+                    if ok_bn:
+                        raise AssertionError(
+                            f"Self-test P1-4 (bare filename {bname!r} symbol-free Mach-O) falsely passed!"
+                        )
+            finally:
+                os.chdir(prev_cwd)
+
+            # P1-5: Secondary executable Mach-O section (`__TEXT,__text_cold`) spills & symbol-free checks!
+            arm_multi_spill = _make_multi_sec_macho64(
+                MACHO_CPU_TYPE_ARM64,
+                0,
+                [
+                    (b"__TEXT", b"__text", struct.pack("<I", 0xD65F03C0)),
+                    (b"__TEXT", b"__text_cold", arm_sym_code),
+                ],
+                [(b"_ok_text", 1, 0), (b"_cold_spill", 2, 0x10)],
+            )
+            p_arm_cold = Path(td) / "arm_cold_spill.o"
+            p_arm_cold.write_bytes(_wrap_fat(x86_thin, arm_multi_spill))
+            ok_ac, sp_ac, _, _ = audit_targets([p_arm_cold])
+            if ok_ac or len(sp_ac) != 2:
+                raise AssertionError(
+                    f"Self-test P1-5a (ARM64 Q spill in __TEXT,__text_cold) failed: ok={ok_ac}, sp={sp_ac}"
+                )
+
+            x86_multi_spill = _make_multi_sec_macho64(
+                MACHO_CPU_TYPE_X86_64,
+                3,
+                [
+                    (b"__TEXT", b"__text", b"\xc3"),
+                    (b"__TEXT", b"__text_cold", x86_sym_code),
+                ],
+                [(b"_ok_text", 1, 0), (b"_cold_x86_spill", 2, 0x10)],
+            )
+            p_x86_cold = Path(td) / "x86_cold_spill.o"
+            p_x86_cold.write_bytes(_wrap_fat(x86_multi_spill, arm_clean_thin))
+            ok_xc, sp_xc, _, _ = audit_targets([p_x86_cold])
+            if ok_xc or len(sp_xc) != 2:
+                raise AssertionError(
+                    f"Self-test P1-5b (x86-64 ZMM spill in __TEXT,__text_cold) failed: ok={ok_xc}, sp={sp_xc}"
+                )
+
+            arm_cold_nosym = _make_multi_sec_macho64(
+                MACHO_CPU_TYPE_ARM64,
+                0,
+                [
+                    (b"__TEXT", b"__text", struct.pack("<I", 0xD65F03C0)),
+                    (b"__TEXT", b"__text_cold", struct.pack("<I", 0xD65F03C0)),
+                ],
+                [(b"_ok_text", 1, 0)],
+            )
+            p_cold_ns = Path(td) / "arm_cold_nosym.o"
+            p_cold_ns.write_bytes(_wrap_fat(x86_thin, arm_cold_nosym))
+            ok_cns, _, _, _ = audit_targets([p_cold_ns])
+            if ok_cns:
+                raise AssertionError(
+                    "Self-test P1-5c (symbol-free __TEXT,__text_cold after valid __TEXT,__text) falsely passed!"
+                )
+
+            # P2-10: Standalone universal directory mode with inactive slices (`kernels_avx512` & `kernels_neon`)
+            u_dir = Path(td) / "univ_stand_dir"
+            u_cm = u_dir / "CMakeFiles" / "cheetah.dir" / "src" / "internal" / "portable"
+            u_cm.mkdir(parents=True, exist_ok=True)
+            (u_dir / "cheetah_isa_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "arch": "macos_universal",
+                        "tiers": {
+                            "avx512": ["src/internal/portable/kernels_avx512.cpp"],
+                            "neon": ["src/internal/portable/kernels_neon.cpp"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            empty_x86_sl = _make_multi_sec_macho64(MACHO_CPU_TYPE_X86_64, 3, [], [])
+            empty_arm_sl = _make_multi_sec_macho64(MACHO_CPU_TYPE_ARM64, 0, [], [])
+            (u_cm / "kernels_avx512.cpp.o").write_bytes(_wrap_fat(x86_thin, empty_arm_sl))
+            (u_cm / "kernels_neon.cpp.o").write_bytes(_wrap_fat(empty_x86_sl, arm_clean_thin))
+            ok_ud, sp_ud, errs_ud, _ = audit_targets([u_dir])
+            if not ok_ud or sp_ud:
+                raise AssertionError(
+                    f"Self-test P2-10a (universal dir mode with inactive slices) falsely failed: errs={errs_ud}"
+                )
+            # Active slice empty MUST still fail closed in universal directory mode!
+            (u_cm / "kernels_avx512.cpp.o").write_bytes(_wrap_fat(empty_x86_sl, empty_arm_sl))
+            ok_ud_bad, _, _, _ = audit_targets([u_dir])
+            if ok_ud_bad:
+                raise AssertionError(
+                    "Self-test P2-10b (universal dir mode with empty active x86_64 slice) falsely passed!"
                 )
 
     # Also test raw text symbolic backward branches directly without --no-symbolic-operands

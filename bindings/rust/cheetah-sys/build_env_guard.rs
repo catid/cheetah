@@ -132,6 +132,69 @@ pub fn tokenize_cc_flags(val: &str, shell_escaped: bool) -> Result<Vec<String>, 
     Ok(out)
 }
 
+/// Tokenizes MSVC `cl.exe` / `clang-cl` `CL` and `_CL_` environment strings:
+/// `cl.exe` and `clang-cl` translate `#` -> `=` before parsing Windows double-quoted arguments.
+/// We reject `#` outright and also fail closed on unclosed quotes when parsing Windows arguments.
+pub fn tokenize_msvc_cl_env(val: &str) -> Result<Vec<String>, String> {
+    if val.contains('#') {
+        return Err("disallowed '#' option assignment in CL/_CL_".to_string());
+    }
+    let normalized = val.replace('#', "=");
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut in_quotes = false;
+    let mut chars = normalized.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                in_word = true;
+                let mut bs_count = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    bs_count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    for _ in 0..(bs_count / 2) {
+                        cur.push('\\');
+                    }
+                    if bs_count % 2 == 1 {
+                        cur.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                } else {
+                    for _ in 0..bs_count {
+                        cur.push('\\');
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                in_quotes = !in_quotes;
+            }
+            c if !in_quotes && c.is_ascii_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_quotes {
+        return Err("unclosed double quote in CL/_CL_".to_string());
+    }
+    if in_word {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
 pub fn is_allowed_baseline_m_flag(raw_case_tok: &str) -> bool {
     if matches!(
         raw_case_tok,
@@ -392,49 +455,59 @@ pub fn find_unsafe_token_in_args(args: &[String]) -> Option<String> {
 }
 
 fn is_unsafe_rustflags_codegen_val(raw_opt: &str) -> bool {
-    let low = strip_outer_quotes(raw_opt).trim().to_ascii_lowercase();
-    if low == "linker-plugin-lto"
-        || (low.starts_with("linker-plugin-lto=")
-            && !matches!(
-                low.as_str(),
-                "linker-plugin-lto=no"
-                    | "linker-plugin-lto=false"
-                    | "linker-plugin-lto=off"
-                    | "linker-plugin-lto=0"
-            ))
-    {
-        return true;
-    }
-    if low == "embed-bitcode"
-        || matches!(
-            low.as_str(),
-            "embed-bitcode=yes"
-                | "embed-bitcode=y"
-                | "embed-bitcode=true"
-                | "embed-bitcode=on"
-                | "embed-bitcode=1"
-        )
-    {
-        return true;
-    }
-    if let Some(feats) = low.strip_prefix("target-feature=") {
-        if feats
-            .split(',')
-            .any(|f| f.trim().starts_with('+') && f.trim() != "+crt-static")
-        {
-            return true;
+    let trimmed = strip_outer_quotes(raw_opt).trim();
+    let (raw_key, raw_val) = match trimmed.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (trimmed, None),
+    };
+    let key = strip_outer_quotes(raw_key)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let val = raw_val.map(|v| strip_outer_quotes(v).trim().to_ascii_lowercase());
+
+    match key.as_str() {
+        "lto" | "linker-plugin-lto" | "embed-bitcode" => {
+            !matches!(val.as_deref(), Some("no" | "n" | "false" | "off" | "0"))
         }
-    }
-    if let Some(cpu) = low.strip_prefix("target-cpu=") {
-        if !matches!(cpu.trim(), "generic" | "x86-64") {
-            return true;
+        "target-feature" => {
+            let Some(feats) = val.as_deref() else {
+                return true;
+            };
+            feats.split(',').any(|f| {
+                let t = f.trim();
+                t.starts_with('+') && t != "+crt-static"
+            })
         }
+        "target-cpu" => !matches!(val.as_deref(), Some("generic" | "x86-64")),
+        _ => false,
+    }
+}
+
+fn is_unsafe_rustflags_z_val(raw_opt: &str) -> bool {
+    let trimmed = strip_outer_quotes(raw_opt).trim();
+    let (raw_key, raw_val) = match trimmed.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (trimmed, None),
+    };
+    let key = strip_outer_quotes(raw_key)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let val = raw_val.map(|v| strip_outer_quotes(v).trim().to_ascii_lowercase());
+
+    if matches!(
+        key.as_str(),
+        "cross-lang-lto" | "thinlto" | "lto" | "embed-bitcode"
+    ) {
+        return !matches!(val.as_deref(), Some("no" | "n" | "false" | "off" | "0"));
     }
     false
 }
 
-/// Validates every rustc token 1-by-1 (`idx += 1` strictly) so `-L -C -Clinker-plugin-lto`
-/// cannot skip checking the following flag.
+/// Validates every rustc token 1-by-1 (`idx += 1` strictly) and normalizes `_` -> `-` on
+/// `-C` / `--codegen` / `-Z` keys so `-Ctarget_feature`, `-Ctarget_cpu`, `-Clinker_plugin_lto`,
+/// and `-Clto` are handled identically to their hyphenated spellings.
 fn find_unsafe_rustflags_token(tokens: &[String]) -> Option<String> {
     for (idx, tok) in tokens.iter().enumerate() {
         let raw = strip_outer_quotes(tok);
@@ -452,6 +525,17 @@ fn find_unsafe_rustflags_token(tokens: &[String]) -> Option<String> {
         } else if let Some(rest) = raw.strip_prefix("--codegen=") {
             if is_unsafe_rustflags_codegen_val(rest) {
                 return Some(format!("-C{}", strip_outer_quotes(rest)));
+            }
+        } else if raw == "-Z" {
+            let Some(next) = tokens.get(idx + 1) else {
+                return Some(raw.to_string());
+            };
+            if is_unsafe_rustflags_z_val(next) {
+                return Some(format!("-Z{}", strip_outer_quotes(next)));
+            }
+        } else if let Some(rest) = raw.strip_prefix("-Z") {
+            if is_unsafe_rustflags_z_val(rest) {
+                return Some(format!("-Z{}", strip_outer_quotes(rest)));
             }
         }
     }
@@ -584,8 +668,24 @@ where
             Ok(t) => t,
             Err(reason) => return Some((var, reason)),
         };
-        let is_msvc_cl_env = matches!(var.as_str(), "CL" | "_CL_");
-        let toks = match tokenize_cc_flags(val, !is_msvc_cl_env && shell_escaped) {
+        if matches!(var.as_str(), "CL" | "_CL_") {
+            let win_toks = match tokenize_msvc_cl_env(val) {
+                Ok(t) => t,
+                Err(reason) => return Some((var, reason)),
+            };
+            if let Some(bad) = find_unsafe_token_in_args(&win_toks) {
+                return Some((var, bad));
+            }
+            let ws_toks = val
+                .split_ascii_whitespace()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            if let Some(bad) = find_unsafe_token_in_args(&ws_toks) {
+                return Some((var, bad));
+            }
+            continue;
+        }
+        let toks = match tokenize_cc_flags(val, shell_escaped) {
             Ok(t) => t,
             Err(reason) => return Some((var, reason)),
         };
