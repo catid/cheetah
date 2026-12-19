@@ -56,11 +56,15 @@ X86_INTEL_SLOT_RE = re.compile(
     r"\[\s*(rsp|rbp)\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?\s*\]", re.IGNORECASE
 )
 
-# ARM64 stack memory operand: `[sp]`, `[sp, #64]`, `[sp, #0x40]`, `[x29, #-32]`, `[fp, #16]`
+# ARM64 stack memory operand: `[sp]`, `[sp, #64]`, `[sp, #0x40]`, `[x29, #-32]`, `[fp, #16]`,
+# plus SVE VL/PL-scaled stack offsets `[sp, #3, mul vl]`, `[x29, #-2, mul vl]`.
 ARM64_SLOT_RE = re.compile(
-    r"\[\s*(sp|x29|fp)\s*(?:,\s*#?(-?0x[0-9a-fA-F]+|-?\d+))?\s*\]", re.IGNORECASE
+    r"\[\s*(sp|x29|fp)\s*(?:,\s*#?(-?0x[0-9a-fA-F]+|-?\d+)(\s*,\s*mul\s+vl)?)?\s*\]",
+    re.IGNORECASE,
 )
 ARM64_QREG_RE = re.compile(r"\bq(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
+ARM64_ZREG_RE = re.compile(r"\bz(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?\b", re.IGNORECASE)
+ARM64_PREG_RE = re.compile(r"\bp(?:[0-9]|1[0-5])(?:/[zm]|\.[bhsdq])?\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -178,11 +182,18 @@ def _extract_x86_zmm_stack_access(
 def _extract_arm64_q_stack_access(
     mnem: str, ops: str, allow_fp: bool = True
 ) -> Optional[Tuple[str, List[Tuple[str, int]]]]:
-    """Return (W|R, [(base_reg, byte_disp_16B), ...]) for ARM64 Q-register stack loads/stores."""
+    """Return (W|R, [(base_tag, disp), ...]) for ARM64 Q/SVE-Z/SVE-P stack spill loads/stores."""
     low_mnem = mnem.lower()
-    if low_mnem not in ("str", "stur", "stp", "ldr", "ldur", "ldp"):
+    is_store = low_mnem in ("str", "stur", "stp")
+    is_load = low_mnem in ("ldr", "ldur", "ldp")
+    if not (is_store or is_load):
         return None
-    if not ARM64_QREG_RE.search(ops):
+    has_q = bool(ARM64_QREG_RE.search(ops))
+    has_z = bool(ARM64_ZREG_RE.search(ops))
+    # For `st1*`/`ld1*`, SVE always specifies a governing predicate `pN` PLUS a `zN` vector; only
+    # bare `str pN, [sp, ...]` / `ldr pN, [sp, ...]` (where `has_z` is False) is a predicate spill.
+    has_p = (not has_z) and (not has_q) and low_mnem in ("str", "ldr") and bool(ARM64_PREG_RE.search(ops))
+    if not (has_q or has_z or has_p):
         return None
     sm = ARM64_SLOT_RE.search(ops)
     if not sm:
@@ -193,12 +204,18 @@ def _extract_arm64_q_stack_access(
     if base == "x29" and not allow_fp:
         return None
     disp = _parse_int_offset(sm.group(2))
-    q_regs = ARM64_QREG_RE.findall(ops)
-    if low_mnem in ("stp", "ldp") and len(q_regs) >= 2:
-        slots = [(base, disp), (base, disp + 16)]
+    is_mul_vl = bool(sm.group(3))
+    if has_p:
+        slot_base = f"{base}_pl" if (is_mul_vl and disp != 0) else f"{base}_p"
+        slots = [(slot_base, disp)]
+    elif has_z and is_mul_vl and disp != 0:
+        slots = [(f"{base}_vl", disp)]
+    elif has_q and low_mnem in ("stp", "ldp"):
+        q_regs = ARM64_QREG_RE.findall(ops)
+        slots = [(base, disp), (base, disp + 16)] if len(q_regs) >= 2 else [(base, disp)]
     else:
         slots = [(base, disp)]
-    rw = "W" if low_mnem in ("str", "stur", "stp") else "R"
+    rw = "W" if is_store else "R"
     return (rw, slots)
 
 
@@ -668,8 +685,51 @@ Disassembly of section .text:
     if not loosen_rejected:
         raise AssertionError("Self-test #7d (--allow-loosen backdoor) failed to reject!")
 
+    # 8. ARM64 SVE `z0..z31` and `p0..p15` stack spills (`[sp, #imm, mul vl]`) inside leaf hot loop
+    #    must FAIL, whereas SVE prologue/epilogue callee-saved `str/ldr z8/p4` outside loop -> 0 spills!
+    clean_sve = """
+test_clean_sve.o:     file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000000400 <clean_sve2_kernel>:
+ 400:   e58043e8    str z8, [sp, #1, mul vl]
+ 404:   e58003e4    str p4, [sp, #1, mul vl]
+ 408:   d2800003    mov x3, #0x0
+ 40c:   a4034020    ld1b {z0.b}, p0/z, [x1, x3]
+ 410:   e4034000    st1b {z0.b}, p0, [x0, x3]
+ 414:   0430e3e3    incb x3
+ 418:   eb02007f    cmp x3, x2
+ 41c:   54ffff83    b.cc 40c <clean_sve2_kernel+0xc>
+ 420:   858003e4    ldr p4, [sp, #1, mul vl]
+ 424:   858043e8    ldr z8, [sp, #1, mul vl]
+ 428:   d65f03c0    ret
+"""
+    if analyze_disassembly_text(clean_sve, "test_clean_sve.o"):
+        raise AssertionError("Self-test #8a (clean SVE prologue/epilogue) falsely flagged spills")
+
+    bad_sve = """
+test_bad_sve.o:     file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000000500 <spilling_sve2_kernel>:
+ 500:   d2800003    mov x3, #0x0
+ 504:   e58243e7    str z7, [sp, #2, mul vl]
+ 508:   e58103e3    str p3, [sp, #1, mul vl]
+ 50c:   858243e7    ldr z7, [sp, #2, mul vl]
+ 510:   858103e3    ldr p3, [sp, #1, mul vl]
+ 514:   0430e3e3    incb x3
+ 518:   eb02007f    cmp x3, x2
+ 51c:   54ffff43    b.cc 504 <spilling_sve2_kernel+0x4>
+ 520:   d65f03c0    ret
+"""
+    s8 = analyze_disassembly_text(bad_sve, "test_bad_sve.o")
+    if len(s8) != 4 or {x.rw for x in s8} != {"W", "R"}:
+        raise AssertionError(f"Self-test #8b (spilling SVE Z7 + P3) expected 4 W+R sites, got: {s8}")
+
     print(
-        "[PASS] verify_simd_spills.py --self-test: all 7 x86-64 %zmm, ARM64 Q-register, "
+        "[PASS] verify_simd_spills.py --self-test: all 8 x86-64 %zmm, ARM64 Q/SVE Z/P-register, "
         "-fomit-frame-pointer %rbp, cross-arch ELF, and ratchet-ceiling self-tests passed!"
     )
     return 0

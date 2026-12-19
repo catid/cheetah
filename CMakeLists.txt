@@ -780,17 +780,32 @@ if(CHEETAH_ARCH_ARM64)
         endif()
 
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_sve2.cpp")
+            check_cxx_compiler_flag("-march=armv8-a+sve2+sha3 -msve-vector-bits=scalable" _cheetah_has_arm64_sve_scalable)
             set(_cheetah_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
-            set(CMAKE_REQUIRED_FLAGS "-march=armv8-a+sve2+sha3")
+            if(_cheetah_has_arm64_sve_scalable)
+                set(CMAKE_REQUIRED_FLAGS "-march=armv8-a+sve2+sha3 -msve-vector-bits=scalable")
+            else()
+                set(CMAKE_REQUIRED_FLAGS "-march=armv8-a+sve2+sha3")
+            endif()
             check_cxx_source_compiles("
                 #include <arm_sve.h>
-                int main() { return static_cast<int>(svcntb()); }
+                #if defined(__ARM_FEATURE_SVE_BITS) && (__ARM_FEATURE_SVE_BITS != 0)
+                # error \"SVE2 leaf requires scalable VLA SVE (__ARM_FEATURE_SVE_BITS == 0)\"
+                #endif
+                int main() {
+                    svuint8_t a = svdup_u8(1u), b = svdup_u8(2u), c = svdup_u8(4u);
+                    svuint8_t r = sveor3_u8(a, b, c);
+                    return static_cast<int>(svcntb()) + static_cast<int>(svlastb_u8(svptrue_b8(), r));
+                }
             " _cheetah_has_arm64_sve2)
             set(CMAKE_REQUIRED_FLAGS "${_cheetah_saved_req_flags}")
             if(_cheetah_has_arm64_sve2)
                 list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_SVE2=1)
                 set(CHEETAH_SVE2_LEAF_SOURCES src/internal/portable/kernels_sve2.cpp)
                 set(_cheetah_arm64_sve2_flags -march=armv8-a+sve2+sha3)
+                if(_cheetah_has_arm64_sve_scalable)
+                    list(APPEND _cheetah_arm64_sve2_flags -msve-vector-bits=scalable)
+                endif()
                 if(_cheetah_has_mtune_generic)
                     list(APPEND _cheetah_arm64_sve2_flags -mtune=generic)
                 endif()

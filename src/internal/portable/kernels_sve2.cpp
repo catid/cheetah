@@ -12,6 +12,10 @@
 
 #include <arm_sve.h>
 
+#if defined(__ARM_FEATURE_SVE_BITS) && (__ARM_FEATURE_SVE_BITS != 0)
+# error "kernels_sve2.cpp requires scalable VLA SVE (-msve-vector-bits=scalable); fixed __ARM_FEATURE_SVE_BITS breaks 128-bit SVE2 CPUs"
+#endif
+
 #define CHEETAH_PK_IMPL_NEON 1
 #define CHEETAH_NEON_OPS_STRUCT_NAME NeonSve2BaseOps
 #include "vec_ops_neon.hpp"

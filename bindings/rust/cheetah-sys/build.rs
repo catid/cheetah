@@ -432,6 +432,68 @@ fn probe_cxx_flags(
     true
 }
 
+fn probe_arm64_sve2_compile(
+    src_root: &Path,
+    out_dir: &Path,
+    flags: &[&str],
+    is_clang_cl: bool,
+) -> bool {
+    if !probe_cxx_flags(src_root, flags, is_clang_cl) {
+        return false;
+    }
+    let probe_dir = out_dir.join("cheetah_sve2_probe");
+    if fs::create_dir_all(&probe_dir).is_err() {
+        return false;
+    }
+    let src_path = probe_dir.join("sve2_probe.cpp");
+    let obj_path = probe_dir.join("sve2_probe.o");
+    let snippet = concat!(
+        "#include <arm_sve.h>\n",
+        "#if defined(__ARM_FEATURE_SVE_BITS) && (__ARM_FEATURE_SVE_BITS != 0)\n",
+        "# error \"SVE2 leaf requires scalable VLA SVE (__ARM_FEATURE_SVE_BITS == 0)\"\n",
+        "#endif\n",
+        "int cheetah_sve2_probe_fn() {\n",
+        "    svuint8_t a = svdup_u8(1u), b = svdup_u8(2u), c = svdup_u8(4u);\n",
+        "    svuint8_t r = sveor3_u8(a, b, c);\n",
+        "    return static_cast<int>(svcntb()) + static_cast<int>(svlastb_u8(svptrue_b8(), r));\n",
+        "}\n",
+    );
+    if fs::write(&src_path, snippet).is_err() {
+        return false;
+    }
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .opt_level(3)
+        .inherit_rustflags(false)
+        .out_dir(&probe_dir)
+        .include(src_root.join("include"));
+    if is_clang_cl {
+        build.flag("/std:c++20");
+    } else {
+        build.flag("-std=c++20");
+    }
+    for &f in flags {
+        if is_clang_cl {
+            build.flag(format!("/clang:{f}"));
+        } else {
+            build.flag(f);
+        }
+    }
+    let compiler = build.get_compiler();
+    let mut cmd = compiler.to_command();
+    cmd.arg("-c").arg(&src_path);
+    if is_clang_cl {
+        cmd.arg(format!("/Fo{}", obj_path.display()));
+    } else {
+        cmd.arg("-o").arg(&obj_path);
+    }
+    match cmd.output() {
+        Ok(out) => out.status.success() && obj_path.is_file(),
+        Err(_) => false,
+    }
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
@@ -468,6 +530,7 @@ fn main() {
     let mut tune_flag: Option<&str> = None;
     let mut arm64_base_flags: Vec<&str> = Vec::new();
     let mut arm64_has_mtune_generic = false;
+    let mut arm64_has_sve_scalable = false;
     let mut has_arm64_sha3 = false;
     let mut has_arm64_sve2 = false;
     let mut arm32_has_neon = false;
@@ -550,14 +613,22 @@ fn main() {
             if src_root
                 .join("src/internal/portable/kernels_sve2.cpp")
                 .is_file()
-                && probe_cxx_flags(
-                    &src_root,
-                    &["-march=armv8-a+sve2+sha3"],
-                    is_clang_cl,
-                )
             {
-                has_arm64_sve2 = true;
-                isa_defines.push(("CHEETAH_HAS_ARM64_SVE2", "1"));
+                let has_scalable = probe_cxx_flags(
+                    &src_root,
+                    &["-march=armv8-a+sve2+sha3", "-msve-vector-bits=scalable"],
+                    is_clang_cl,
+                );
+                let probe_flags: &[&str] = if has_scalable {
+                    &["-march=armv8-a+sve2+sha3", "-msve-vector-bits=scalable"]
+                } else {
+                    &["-march=armv8-a+sve2+sha3"]
+                };
+                if probe_arm64_sve2_compile(&src_root, &out_dir, probe_flags, is_clang_cl) {
+                    has_arm64_sve2 = true;
+                    arm64_has_sve_scalable = has_scalable;
+                    isa_defines.push(("CHEETAH_HAS_ARM64_SVE2", "1"));
+                }
             }
         }
     } else if target_arch == "arm"
@@ -762,6 +833,9 @@ fn main() {
         if has_arm64_sve2 {
             compile_group("sv_sve2", "sve2", GROUP_SV_SVE2, &|b| {
                 b.flag("-march=armv8-a+sve2+sha3");
+                if arm64_has_sve_scalable {
+                    b.flag("-msve-vector-bits=scalable");
+                }
                 if arm64_has_mtune_generic {
                     b.flag("-mtune=generic");
                 }

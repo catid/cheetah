@@ -475,10 +475,7 @@ public:
         uint8_t* b_inv = nullptr;
         uint8_t* syn_mat = nullptr;
         uint8_t** dst_ptrs = nullptr;
-        uint8_t* syn_buf = nullptr;
         size_t tile_cap = 0u;
-        size_t slot_stride = 0u;
-        size_t num_slots = 1u;
     };
 
     DirectGF256Scratch layout_ws(CheckedWorkspaceLayout& lay, size_t shard_bytes) const noexcept {
@@ -499,15 +496,6 @@ public:
 
         const size_t s_phys = phys_bytes64(shard_bytes);
         s.tile_cap = std::min<size_t>(s_phys, static_cast<size_t>(cfg_.chunk_bytes));
-        size_t raw_slot = 0u;
-        if (!checked_mul_sz(max_ed, s.tile_cap, raw_slot) ||
-            !checked_align64_sz(raw_slot, s.slot_stride)) {
-            lay.overflow = true;
-            return s;
-        }
-        const size_t stripes = std::max<size_t>(1u, s_phys / 64u);
-        s.num_slots = std::min<size_t>(std::max<size_t>(1u, cfg_.num_threads), stripes);
-        s.syn_buf = lay.alloc_matrix<uint8_t>(s.num_slots, s.slot_stride);
         return s;
     }
 
@@ -669,7 +657,10 @@ public:
             for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
             for (uint32_t a = 0; a < ed; ++a) sd_srcs[sd + a] = shards[cfg_.K + surv_par[a]];
             const uint32_t nsrc = sd + ed;
-            const bool p0_survives = (surv_par[0] == 0u);
+            // Gate the 2-pass P_0-survives split on nsrc <= 64u so large-K stripes (e.g. 512+2
+            // with 64 KiB-strided shards aliasing 256 ways onto 8-way L2 sets) stream L3 ONCE
+            // in a single multi-row run_gf16_matmul pass rather than re-reading 32 MiB from L3.
+            const bool p0_survives = (surv_par[0] == 0u) && (nsrc <= 64u);
             const uint32_t r_first = p0_survives ? 1u : 0u;
             for (uint32_t r = r_first; r < ed; ++r) {
                 uint8_t* mrow = syn_mat + static_cast<size_t>(r) * nsrc;
@@ -698,21 +689,12 @@ public:
                         kt_->gf8_matmul_4out(dst_ptrs + 1u, ed - 1u, sd_srcs, nsrc,
                                              syn_mat + nsrc, /*row0_is_ones=*/false,
                                              /*col0_is_ones=*/false, pos, slen);
-                        if (nsrc <= 64u) {
-                            const uint8_t* xor_srcs[64];
-                            for (uint32_t j = 0u; j <= sd; ++j) xor_srcs[j] = sd_srcs[j];
-                            for (uint32_t r = 1u; r < ed; ++r) xor_srcs[sd + r] = dst_ptrs[r];
-                            kt_->gf8_matmul_4out(dst_ptrs, 1u, xor_srcs, nsrc, &kOne,
-                                                 /*row0_is_ones=*/true, /*col0_is_ones=*/true,
-                                                 pos, slen);
-                        } else {
-                            kt_->gf8_matmul_4out(dst_ptrs, 1u, sd_srcs, sd + 1u, &kOne,
-                                                 /*row0_is_ones=*/true, /*col0_is_ones=*/true,
-                                                 pos, slen);
-                            for (uint32_t r = 1u; r < ed; ++r) {
-                                kt_->xor_buf(dst_ptrs[0] + pos, dst_ptrs[r] + pos, slen);
-                            }
-                        }
+                        const uint8_t* xor_srcs[64];
+                        for (uint32_t j = 0u; j <= sd; ++j) xor_srcs[j] = sd_srcs[j];
+                        for (uint32_t r = 1u; r < ed; ++r) xor_srcs[sd + r] = dst_ptrs[r];
+                        kt_->gf8_matmul_4out(dst_ptrs, 1u, xor_srcs, nsrc, &kOne,
+                                             /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                             pos, slen);
                     } else {
                         kt_->gf8_matmul_4out(dst_ptrs, ed, sd_srcs, nsrc, syn_mat,
                                              /*row0_is_ones=*/false, /*col0_is_ones=*/false,
@@ -1394,7 +1376,7 @@ public:
             for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
             for (uint32_t a = 0; a < ed; ++a) sd_srcs[sd + a] = shards[cfg_.K + surv_par[a]];
 
-            const bool p0_survives = (surv_par[0] == 0u);
+            const bool p0_survives = (surv_par[0] == 0u) && (nsrc <= 64u || ed <= 9u);
             const uint32_t r_first = p0_survives ? 1u : 0u;
             for (uint32_t r = r_first; r < ed; ++r) {
                 TowerTwiddle* mrow = syn_tw + static_cast<size_t>(r) * nsrc;
@@ -1415,29 +1397,85 @@ public:
                 }
             }
 
-            const size_t n_tot = std::max<size_t>(1u, static_cast<size_t>(nsrc) + ed);
-            const size_t l2_cb = std::max<size_t>(512u, (size_t{512u * 1024u} / n_tot) & ~size_t{511u});
-            const size_t eff_cb = p0_survives ? std::min<size_t>(cb, l2_cb) : cb;
             static constexpr uint8_t kOne = 1u;
-            run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
-                for (size_t sub = 0; sub < len; sub += eff_cb) {
-                    const size_t slen = std::min(eff_cb, len - sub);
-                    const size_t pos = off + sub;
-                    if (p0_survives) {
-                        run_gf16_matmul(dst_ptrs + 1u, ed - 1u, pos, sd_srcs, nsrc, pos,
-                                        syn_tw + nsrc, slen, planar_, planar_, /*xor_acc=*/false);
-                        kt_->gf8_matmul_4out(dst_ptrs, 1u, sd_srcs, sd + 1u, &kOne,
-                                             /*row0_is_ones=*/true, /*col0_is_ones=*/true,
-                                             pos, slen);
-                        for (uint32_t r = 1u; r < ed; ++r) {
-                            kt_->xor_buf(dst_ptrs[0] + pos, dst_ptrs[r] + pos, slen);
+            if (p0_survives && nsrc > 64u) {
+                // Large-K (e.g. 512+2 / 512+4 with 64 KiB-strided shards aliasing onto 8-way L2 sets):
+                // fuse row-0 pure XOR inside the jb=16 source-batch loop (16 * 2048 B = 32 KiB <= 64 KiB L1d)
+                // so all 512 shards stream from L3 ONCE while still cutting GF(2^16) multiply rows to ed - 1!
+                const auto& sec = get_shard_ec_for_portable(kt_);
+                const size_t fuse_cb = std::min<size_t>(cb, size_t{2048u});
+                const uint32_t mul_rows = ed - 1u;
+                run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0; sub < len; sub += fuse_cb) {
+                        const size_t slen = std::min(fuse_cb, len - sub);
+                        const size_t pos = off + sub;
+                        uint8_t* dst0 = dst_ptrs[0] + pos;
+                        for (uint32_t j0 = 0u; j0 < nsrc; j0 += 16u) {
+                            const uint32_t jcnt = std::min<uint32_t>(16u, nsrc - j0);
+                            TowerTwiddle tw_blk[8u * 16u];
+                            for (uint32_t r = 0u; r < mul_rows; ++r) {
+                                std::memcpy(
+                                    tw_blk + static_cast<size_t>(r) * jcnt,
+                                    syn_tw + static_cast<size_t>(1u + r) * nsrc + j0,
+                                    static_cast<size_t>(jcnt) * sizeof(TowerTwiddle));
+                            }
+                            run_gf16_matmul(dst_ptrs + 1u, mul_rows, pos,
+                                            sd_srcs + j0, jcnt, pos,
+                                            tw_blk, slen, planar_, planar_,
+                                            /*xor_acc=*/(j0 > 0u));
+                            if (j0 <= sd) {
+                                const uint32_t xcnt = std::min<uint32_t>(jcnt, sd + 1u - j0);
+                                if (j0 == 0u) {
+                                    kt_->gf8_matmul_4out(dst_ptrs, 1u, sd_srcs, xcnt, &kOne,
+                                                         /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                                         pos, slen);
+                                } else {
+                                    uint32_t u = 0u;
+                                    for (; u + 2u <= xcnt; u += 2u) {
+                                        sec.mem_xor_acc2(dst0,
+                                                         sd_srcs[j0 + u] + pos,
+                                                         sd_srcs[j0 + u + 1u] + pos,
+                                                         slen);
+                                    }
+                                    if (u < xcnt) {
+                                        kt_->xor_buf(dst0, sd_srcs[j0 + u] + pos, slen);
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        run_gf16_matmul(dst_ptrs, ed, pos, sd_srcs, nsrc, pos,
-                                        syn_tw, slen, planar_, planar_, /*xor_acc=*/false);
+                        uint32_t r = 1u;
+                        for (; r + 2u <= ed; r += 2u) {
+                            sec.mem_xor_acc2(dst0, dst_ptrs[r] + pos, dst_ptrs[r + 1u] + pos, slen);
+                        }
+                        if (r < ed) {
+                            kt_->xor_buf(dst0, dst_ptrs[r] + pos, slen);
+                        }
                     }
-                }
-            });
+                });
+            } else {
+                const size_t n_tot = std::max<size_t>(1u, static_cast<size_t>(nsrc) + ed);
+                const size_t l2_cb = std::max<size_t>(512u, (size_t{512u * 1024u} / n_tot) & ~size_t{511u});
+                const size_t eff_cb = p0_survives ? std::min<size_t>(cb, l2_cb) : cb;
+                run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0; sub < len; sub += eff_cb) {
+                        const size_t slen = std::min(eff_cb, len - sub);
+                        const size_t pos = off + sub;
+                        if (p0_survives) {
+                            run_gf16_matmul(dst_ptrs + 1u, ed - 1u, pos, sd_srcs, nsrc, pos,
+                                            syn_tw + nsrc, slen, planar_, planar_, /*xor_acc=*/false);
+                            kt_->gf8_matmul_4out(dst_ptrs, 1u, sd_srcs, sd + 1u, &kOne,
+                                                 /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                                 pos, slen);
+                            for (uint32_t r = 1u; r < ed; ++r) {
+                                kt_->xor_buf(dst_ptrs[0] + pos, dst_ptrs[r] + pos, slen);
+                            }
+                        } else {
+                            run_gf16_matmul(dst_ptrs, ed, pos, sd_srcs, nsrc, pos,
+                                            syn_tw, slen, planar_, planar_, /*xor_acc=*/false);
+                        }
+                    }
+                });
+            }
         } else if (ed > 1u) {
             TowerTwiddle* b_inv_tw = start_lifetime_array<TowerTwiddle>(
                 s.raw_b_inv_tw, static_cast<size_t>(ed) * ed);
