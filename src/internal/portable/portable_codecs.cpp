@@ -621,7 +621,32 @@ public:
             }
         }
 
-        const size_t cb = s.tile_cap;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        const bool is_avx2_kt = (kt_ == &get_portable_kernels_avx2());
+#else
+        constexpr bool is_avx2_kt = false;
+#endif
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64)) && \
+    defined(CHEETAH_HAS_AVX512_PORTABLE)
+        const bool is_avx512_kt = (kt_ == &get_portable_kernels_avx512());
+#else
+        constexpr bool is_avx512_kt = false;
+#endif
+        const bool stripe_exceeds_1536k =
+            (cfg_.N > 0u) &&
+            (static_cast<uint64_t>(shard_bytes) >
+             (uint64_t{1572864u} / static_cast<uint64_t>(cfg_.N)));
+        size_t target_cb = s.tile_cap;
+        if (is_avx512_kt && shard_bytes > size_t{4096u}) {
+            target_cb = !stripe_exceeds_1536k ? size_t{8192u} : size_t{16384u};
+        } else if (is_avx2_kt && ((ed == 0u && ep <= 4u) || ed == 1u || cfg_.K > 11u) &&
+                   shard_bytes > size_t{4096u} && stripe_exceeds_1536k) {
+            // Route wide-K (K > 11) or single-pass DRAM-resident (> 1.5 MiB) AVX2 decode stripes
+            // to the 4608 B (9 * 512 B > 4096 B) 1-stream k += 32u tile while keeping 2-pass low-K
+            // stripes (e.g. RS(10+6)) at 4096 B so 10 * 4 KiB stays L1D-resident.
+            target_cb = size_t{4608u};
+        }
+        const size_t cb = std::max<size_t>(s.tile_cap, target_cb);
         if (ed == 1u) {
             // XFER-12: Direct e=1 fastpath (normalized Cauchy / RAID-5 / RAID-6 row 0 is all 1s).
             // - P_0 survives: pure XOR (0 muls, 0 matrix inv, 0 syn_buf).
@@ -684,7 +709,9 @@ public:
             // Gate the 2-pass P_0-survives split on nsrc <= 64u so large-K stripes (e.g. 512+2
             // with 64 KiB-strided shards aliasing 256 ways onto 8-way L2 sets) stream L3 ONCE
             // in a single multi-row run_gf16_matmul pass rather than re-reading 32 MiB from L3.
-            const bool p0_survives = (surv_par[0] == 0u) && (nsrc <= 64u);
+            const bool x86_cold_wide =
+                (is_avx2_kt || is_avx512_kt) && stripe_exceeds_1536k && (nsrc > 11u);
+            const bool p0_survives = (surv_par[0] == 0u) && (nsrc <= 64u) && !x86_cold_wide;
             const uint32_t r_first = p0_survives ? 1u : 0u;
             for (uint32_t r = r_first; r < ed; ++r) {
                 uint8_t* mrow = syn_mat + static_cast<size_t>(r) * nsrc;
