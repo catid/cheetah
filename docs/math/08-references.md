@@ -3,7 +3,7 @@
 # Chapter 8: Primary Literature, References & Lean 4 Formalization
 
 > [!NOTE]
-> **What you'll learn in this chapter (§7–§8):** Complete bibliographic citations, DOIs, and arXiv/ePrint identifiers for all primary papers cited across Chapters 1–7, plus the complete 22-theorem Lean 4 formalization inventory (`proofs/tower_lch_shard_ec/`).
+> **What you'll learn in this chapter (§7–§8):** Complete bibliographic citations, DOIs, and arXiv/ePrint identifiers for all primary papers cited across Chapters 1–7, plus the complete 35-theorem Lean 4 formalization inventory (`proofs/tower_lch_shard_ec/`).
 
 ---
 
@@ -52,7 +52,7 @@
 
 ## 8. Machine-Checked Lean 4 Formalization (`TowerLchShardEc`)
 
-The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proofs/tower_lch_shard_ec/README.md)** ([manifest](../../proofs/tower_lch_shard_ec/formalization.yaml), [comparator](../../proofs/tower_lch_shard_ec/comparator.json)) mechanizes **22 proved theorems** and **12 complete core definitions** in Lean + Mathlib `v4.35.0-rc2` with zero solution `sorry`s, zero definition `sorry`s, no `native_decide`, standard axioms (`propext`, `Quot.sound`, `Classical.choice`), and multi-kernel verification reported across Lean, `nanoda`, and `con-ron`:
+The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proofs/tower_lch_shard_ec/README.md)** ([manifest](../../proofs/tower_lch_shard_ec/formalization.yaml), [comparator](../../proofs/tower_lch_shard_ec/comparator.json)) mechanizes **35 proved theorems** and **12 complete core definitions** in Lean + Mathlib `v4.35.0-rc2` with zero solution `sorry`s, zero definition `sorry`s, no `native_decide`, standard axioms (`propext`, `Quot.sound`, `Classical.choice`), and multi-kernel verification reported across Lean, `nanoda`, and `con-ron`:
 
 | Part | Count | Lean Declarations (`TowerLchShardEc.*`) & Mathematical Scope |
 | :---: | :---: | :--- |
@@ -61,8 +61,12 @@ The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proo
 | **III** | 5 | `mdsParityCheck_minWeight_iff`, `bounded_distance_mds_unique`, `multiLane_zero_silent_miscorrection`, `syndrome_only_equivalence`, `grs_dual_orthogonality_and_mds` (Singleton/MDS equivalence, bounded-distance uniqueness, multi-lane zero silent miscorrection, $`H_P \mathrm{Syn} = H E`$, affine GRS duality). |
 | **IV** | 5 | `scaled_cauchy_single_error_moebius_inversion`, `shifted_forney_modified_syndrome_identity`, `shifted_forney_key_equation_and_forward_locator`, `degreeGradedBasis_top_coeffs_zero_iff`, `highRate_zero_tail_degree_iff` ($`O(1)`$ Möbius inversion, shifted Forney & padded reversal admitting zero points, High-Rate Zero-Tail equivalence). |
 | **V** | 2 | `nonvacuous_tower_phiLCH16_and_phiLCH32`, `nonvacuous_shard_ec_moebius_and_zero_tail_gf256` (purely symbolic $`\mathbb{F}_{2^8}`$ non-vacuity witnesses). |
+| **VI.A** | 3 | `schechter_normalizedCauchy_inv_and_merged_repair`, `normalizedCauchy_row0_col0_mds_and_dual_weights`, `shortened_punctured_mds_and_schur_rmw` (Schechter normalized-Cauchy inverse & merged repair, Row-0/Col-0 MDS & GRS dual weights, shortened/punctured MDS & sparse delta-RMW parity exactness). |
+| **VI.B** | 3 | `lch_butterflies_f4_radix4_and_deferred_shear`, `novelBasis_zeroMul_formal_derivative`, `lch_block_sum_and_zero_padding_alg5_recovery` (radix-2/$`\mathbb{F}_4`$ radix-4 butterflies & deferred shear, zero-multiply LCH formal derivative, coset block-sum & zero-virtual-padding HighRate Alg 5 recovery). |
+| **VI.C** | 4 | `pascal_shift_0x11D_0x11B_and_toom25_gf32`, `transposed_cauchy_recovery_and_char2_sq_norm`, `coupled_projection_check_overlap_ceiling`, `binary_subspace_group_loss_rank_reduction` (involutive Pascal `0x11D`<->`0x11B` shift & 7-point Toom-2.5 over $`\mathbb{F}_{2^{32}}`$, transposed $`U^\top`$ Cauchy & 1-column squaring normalization, check-overlap ceiling, and $`(I \oplus \tau_g)^2 = 0`$ group-loss rank reduction). |
+| **VI.D** | 3 | `narrow_prefix_annihilated_moments_and_hankel`, `multiLane_adversarial_fallback_step_and_prefix_retention`, `char2_frobenius_newton_and_subfield_gcd_split` (narrow-prefix stacked Vandermonde–Hankel uniqueness, multi-lane adversarial fallback support discovery & prefix retention, Frobenius Newton-reciprocal doubling, $`\mathbb{F}_{2^{32}}/\mathbb{F}_{2^{16}}`$ Subfield-GCD & trace root splitting). |
 
-> **Formalization scope note:** The Lean suite certifies the algebraic theorems above and symbolic $`\mathbb{F}_{2^8}`$ existence witnesses. It does not verify C++ SIMD kernels, Toom-2.5 constants, deferred shear, Stage-3 dual accumulation, full root-finder loops, coupled-projection group-loss certificates ([Ch. 5b §2](05b-philch32-transposed-cauchy-proof.md#sec-ch-t2-proof)), or hardcoded `0x11D` byte tables.
+> **Formalization scope note:** The 35-theorem Lean suite certifies the algebraic theorems above and symbolic $`\mathbb{F}_{2^8}`$ existence witnesses. It does not verify C++ SIMD kernels, Stage-3 dual accumulation, concrete `0x11D` $`b_s`$ group-certificate matrices ([Ch. 5b §2](05b-philch32-transposed-cauchy-proof.md#sec-ch-t2-proof)), or hardcoded `0x11D` byte tables.
 
 ---
 
