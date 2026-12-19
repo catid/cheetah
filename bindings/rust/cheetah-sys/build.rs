@@ -268,7 +268,7 @@ fn check_unsafe_env_flags(target: &str) {
         return;
     }
     let host = env::var("HOST").ok();
-    for var in candidate_env_flag_vars(target, host.as_deref()) {
+    for var in watched_env_vars(target, host.as_deref()) {
         println!("cargo:rerun-if-env-changed={var}");
     }
     if let Some((var, bad_tok)) =

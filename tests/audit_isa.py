@@ -195,6 +195,25 @@ ARM64_INSN_WORD_RE = re.compile(
 ARM64_INSN_BYTES_RE = re.compile(
     r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2}){3})(?:\s+(.*))?$"
 )
+ARM64_DIRECTIVE_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+(\.(?:long|word|inst|short|hword|byte|quad)\b.*)$",
+    re.IGNORECASE,
+)
+X86_DIRECTIVE_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+(\.(?:byte|short|word|long|quad|value)\b.*)$",
+    re.IGNORECASE,
+)
+
+# Genuinely x86-only baseline orchestration TUs guarded by `#if defined(__x86_64__) || defined(_M_X64)`
+# (NOTE: `src/internal/regime2b/regime2b_tower_lch32.cpp` is cross-platform and MUST be audited on ARM64!).
+X86_ONLY_BASELINE_SOURCES = frozenset({
+    "src/internal/regime0/regime0_direct.cpp",
+    "src/internal/regime1/regime1_gf256_lch.cpp",
+    "src/internal/regime2b/regime2b_tower_lch.cpp",
+    "src/internal/regime0/regime0_direct_avx512.cpp",
+    "src/internal/regime1/regime1_gf256_lch_avx512.cpp",
+    "src/internal/regime2b/regime2b_tower_lch_avx512.cpp",
+})
 
 # Strictly forbidden extensions in ARMv8.0-A (+simd+nosve+nocrypto+nosha3) baseline & NEON TUs:
 # Reject both suffixed (z0.b, p0/z, p0.b) and bare (ldr z0, [x0]; ldr p0, [x0]) SVE/SME registers!
@@ -694,20 +713,24 @@ def detect_macho_cputypes_bytes(raw: bytes) -> Optional[Set[int]]:
         if magic_le in (MACHO_MH_CIGAM_64, MACHO_MH_CIGAM_32):
             return {struct.unpack(">I", raw[4:8])[0]}
         magic_be = struct.unpack(">I", raw[:4])[0]
-        if magic_be == MACHO_FAT_MAGIC:
+        if magic_be in (MACHO_FAT_MAGIC, 0xCAFEBABF):
+            esize = 32 if magic_be == 0xCAFEBABF else 20
             nfat = struct.unpack(">I", raw[4:8])[0]
-            if 0 < nfat <= 16 and len(raw) >= 8 + nfat * 20:
+            if 0 < nfat <= 16 and len(raw) >= 8 + nfat * esize:
                 return {
-                    struct.unpack(">I", raw[8 + i * 20 : 12 + i * 20])[0]
+                    struct.unpack(">I", raw[8 + i * esize : 12 + i * esize])[0]
                     for i in range(nfat)
                 }
-        if magic_be == MACHO_FAT_CIGAM:
+            return set()
+        if magic_be in (MACHO_FAT_CIGAM, 0xBFBAFECA):
+            esize = 32 if magic_be == 0xBFBAFECA else 20
             nfat = struct.unpack("<I", raw[4:8])[0]
-            if 0 < nfat <= 16 and len(raw) >= 8 + nfat * 20:
+            if 0 < nfat <= 16 and len(raw) >= 8 + nfat * esize:
                 return {
-                    struct.unpack("<I", raw[8 + i * 20 : 12 + i * 20])[0]
+                    struct.unpack("<I", raw[8 + i * esize : 12 + i * esize])[0]
                     for i in range(nfat)
                 }
+            return set()
     if raw[:8] == b"!<arch>\n":
         le_sig = struct.pack("<I", MACHO_MH_MAGIC_64)
         idx = raw.find(le_sig, 8)
@@ -735,10 +758,38 @@ def macho_arch_args(arch: str, is_macho: bool) -> List[str]:
     return ["--arch=arm64"] if arch == "arm64" else ["--arch=x86_64"]
 
 
-def disassemble_x86_binary(objdump_bin: str, target_path: Path, demangle: bool = False) -> str:
+def _match_disasm_func_header(line: str, is_macho: bool) -> Optional[str]:
+    mh = SYM_HDR_RE.match(line)
+    if mh:
+        return mh.group(1)
+    if is_macho:
+        return verify_simd_spills._is_macho_func_header(line)
+    return None
+
+
+def disassemble_arm64_binary(objdump_bin: str, target_path: Path, demangle: bool = False) -> str:
+    extra = ["-C"] if demangle else []
     if is_macho_binary(target_path):
+        for flags in (
+            ["--macho", "--mattr=+all", "--no-symbolic-operands", "--arch=arm64", "-d", *extra],
+            ["--mattr=+all", "--no-symbolic-operands", "--arch=arm64", "-d", *extra],
+            ["--arch=arm64", "-d", *extra],
+        ):
+            proc = subprocess.run(
+                [objdump_bin, *flags, str(target_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+        return run_cmd([objdump_bin, "--arch=arm64", "-d", *extra, str(target_path)])
+    if "llvm-objdump" in Path(objdump_bin).name:
         proc = subprocess.run(
-            [objdump_bin, "--macho", "--arch=x86_64", "-d", str(target_path)],
+            [objdump_bin, "--mattr=+all", "-d", *extra, str(target_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -748,9 +799,29 @@ def disassemble_x86_binary(objdump_bin: str, target_path: Path, demangle: bool =
         )
         if proc.returncode == 0:
             return proc.stdout
-        cmd = [objdump_bin, "--arch=x86_64", "-d", *(["-C"] if demangle else []), str(target_path)]
-        return run_cmd(cmd)
+    return run_cmd([objdump_bin, "-d", *extra, str(target_path)])
+
+
+def disassemble_x86_binary(objdump_bin: str, target_path: Path, demangle: bool = False) -> str:
     extra = ["-C"] if demangle else []
+    if is_macho_binary(target_path):
+        for flags in (
+            ["--macho", "--no-symbolic-operands", "--arch=x86_64", "-d", *extra],
+            ["--macho", "--arch=x86_64", "-d", *extra],
+        ):
+            proc = subprocess.run(
+                [objdump_bin, *flags, str(target_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+        cmd = [objdump_bin, "--arch=x86_64", "-d", *extra, str(target_path)]
+        return run_cmd(cmd)
     if "llvm-objdump" in Path(objdump_bin).name:
         return run_cmd([objdump_bin, "-d", *extra, "--show-raw-insn", str(target_path)])
     return run_cmd([objdump_bin, "-d", *extra, "--show-raw-insn", "--insn-width=16", str(target_path)])
@@ -790,11 +861,20 @@ def parse_arm64_disasm_line(line: str) -> Optional[Tuple[int, str, str]]:
         rest = mw.group(2) or ""
     else:
         mb = ARM64_INSN_BYTES_RE.match(line)
-        if not mb:
-            return None
-        b = [int(x, 16) for x in mb.group(1).split()]
-        raw_word = struct.unpack("<I", bytes(b))[0]
-        rest = mb.group(2) or ""
+        if mb:
+            b = [int(x, 16) for x in mb.group(1).split()]
+            raw_word = struct.unpack("<I", bytes(b))[0]
+            rest = mb.group(2) or ""
+        else:
+            md = ARM64_DIRECTIVE_RE.match(line)
+            if not md:
+                return None
+            no_cmt_d = md.group(1).split("//")[0].split(";")[0].strip()
+            dtoks = no_cmt_d.split()
+            dmnem = dtoks[0].lower() if dtoks else ".long"
+            m_hex = re.search(r"0x([0-9a-fA-F]{1,8})\b", no_cmt_d)
+            dword = int(m_hex.group(1), 16) if m_hex else 0
+            return (dword, dmnem, no_cmt_d)
     no_cmt = rest.split("//")[0].split(";")[0].strip()
     if not no_cmt or no_cmt.startswith("<"):
         tok = no_cmt.split()[0].lower() if no_cmt else "<empty>"
@@ -811,7 +891,13 @@ def parse_arm64_disasm_line(line: str) -> Optional[Tuple[int, str, str]]:
 # ---------------------------------------------------------------------------
 
 def audit_object(
-    obj_path: Path, rel_src: str, tier: str, errors: List[str], verbose: bool, arch: str = "x86_64"
+    obj_path: Path,
+    rel_src: str,
+    tier: str,
+    errors: List[str],
+    verbose: bool,
+    arch: str = "x86_64",
+    allow_empty_slice: bool = False,
 ) -> Tuple[int, int]:
     if arch == "arm64":
         if not verify_arm64_elf(obj_path):
@@ -859,13 +945,27 @@ def audit_object(
                     errors.append(f"{rel_src} ({tier}): weak/unique FUNC symbol: {line.strip()}")
                     break
 
+    func_count = 0
+    cur_sym = ""
     if arch == "arm64":
-        dis = run_cmd([objdump_bin, *m_arch, "-d", str(obj_path)])
+        dis = disassemble_arm64_binary(objdump_bin, obj_path, demangle=False)
         insn_count = 0
         bad_count = 0
         for line in dis.splitlines():
+            fn_hdr = _match_disasm_func_header(line, is_macho_obj)
+            if fn_hdr is not None:
+                cur_sym = fn_hdr
+                func_count += 1
+                continue
             parsed = parse_arm64_disasm_line(line)
             if parsed is None:
+                continue
+            if not cur_sym:
+                bad_count += 1
+                if bad_count <= 5:
+                    errors.append(
+                        f"{rel_src} ({tier}) [arm64]: instruction outside recognized function header: {line.strip()}"
+                    )
                 continue
             raw_word, mnem, code = parsed
             if not mnem or mnem.startswith(("<", ".")) or mnem in ("(bad)", "udf", "undefined"):
@@ -884,10 +984,28 @@ def audit_object(
         insn_count = 0
         bad_count = 0
         for line in dis.splitlines():
+            fn_hdr = _match_disasm_func_header(line, is_macho_obj)
+            if fn_hdr is not None:
+                cur_sym = fn_hdr
+                func_count += 1
+                continue
             m = INSN_RE.match(line)
             if not m:
+                md = X86_DIRECTIVE_RE.match(line)
+                if md:
+                    dmnem = md.group(1).split()[0].lower()
+                    bad_count += 1
+                    if bad_count <= 5:
+                        errors.append(f"{rel_src} ({tier}): undecodable instruction '{dmnem}': {line.strip()}")
                 continue
             if "@ KIND_" in m.group(2):
+                continue
+            if not cur_sym:
+                bad_count += 1
+                if bad_count <= 5:
+                    errors.append(
+                        f"{rel_src} ({tier}) [x86_64]: instruction outside recognized function header: {line.strip()}"
+                    )
                 continue
             raw = [int(b, 16) for b in m.group(1).split()]
             raw_code = m.group(2).split("#")[0].strip()
@@ -899,7 +1017,7 @@ def audit_object(
                 mnem = parse_mnemonic(code)
             if not mnem:
                 continue
-            if mnem in ("(bad)", ".byte"):
+            if mnem in ("(bad)", ".byte") or mnem.startswith("."):
                 bad_count += 1
                 if bad_count <= 5:
                     errors.append(f"{rel_src} ({tier}): undecodable instruction '{mnem}': {line.strip()}")
@@ -913,6 +1031,10 @@ def audit_object(
                 if bad_count <= 5:
                     errors.append(f"{rel_src} ({tier}): {reason}: {line.strip()}")
 
+    if allow_empty_slice and insn_count == 0 and func_count == 0 and bad_count == 0:
+        return 0, 0
+    if func_count == 0:
+        errors.append(f"{rel_src} ({tier}) [{arch}]: recognized 0 function headers in disassembly")
     if insn_count == 0:
         errors.append(f"{rel_src} ({tier}): decoded 0 machine instructions (empty/corrupt/slim-LTO object?)")
 
@@ -1072,14 +1194,16 @@ def audit_linked_elf(
                     if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
                         _add_norm_sym(allowed_arm64_sve2_syms, parts[2])
 
-        dis = run_cmd([objdump_bin, *macho_arch_args("arm64", is_macho_elf), "-d", "-C", str(elf_path)])
+        dis = disassemble_arm64_binary(objdump_bin, elf_path, demangle=True)
         cur_sym = ""
+        func_count = 0
         insn_count = 0
         leaks = 0
         for line in dis.splitlines():
-            mh = SYM_HDR_RE.match(line) or (MACHO_SYM_HDR_RE.match(line) if is_macho_elf else None)
-            if mh:
-                cur_sym = mh.group(1)
+            fn_hdr = _match_disasm_func_header(line, is_macho_elf)
+            if fn_hdr is not None:
+                cur_sym = fn_hdr
+                func_count += 1
                 continue
             if (
                 cur_sym.endswith("@plt")
@@ -1094,6 +1218,11 @@ def audit_linked_elf(
                 continue
             parsed = parse_arm64_disasm_line(line)
             if parsed is None:
+                continue
+            if not cur_sym:
+                leaks += 1
+                if leaks <= 5:
+                    errors.append(f"{elf_path.name}: ARM64 instruction outside recognized function header: {line.strip()}")
                 continue
             raw_word, mnem, code = parsed
             if not mnem or mnem.startswith(("<", ".")) or mnem in ("(bad)", "udf", "undefined"):
@@ -1125,6 +1254,8 @@ def audit_linked_elf(
                 leaks += 1
                 if leaks <= 5:
                     errors.append(f"{elf_path.name}: {reason} in <{cur_sym}>: {line.strip()}")
+        if func_count == 0:
+            errors.append(f"{elf_path.name}: recognized 0 function headers in linked ARM64 binary")
         if insn_count == 0:
             errors.append(f"{elf_path.name}: decoded 0 machine instructions in linked ARM64 binary")
         if verbose:
@@ -1156,12 +1287,14 @@ def audit_linked_elf(
 
     dis = disassemble_x86_binary(objdump_bin, elf_path, demangle=True)
     cur_sym = ""
+    func_count = 0
     insn_count = 0
     leaks = 0
     for line in dis.splitlines():
-        mh = SYM_HDR_RE.match(line) or (MACHO_SYM_HDR_RE.match(line) if is_macho_elf else None)
-        if mh:
-            cur_sym = mh.group(1)
+        fn_hdr = _match_disasm_func_header(line, is_macho_elf)
+        if fn_hdr is not None:
+            cur_sym = fn_hdr
+            func_count += 1
             continue
         if cur_sym.endswith("@plt") or cur_sym in (
             "_init", "_fini", "_start", "__stubs", "__stub_helper",
@@ -1170,8 +1303,19 @@ def audit_linked_elf(
             continue
         m = INSN_RE.match(line)
         if not m:
+            md = X86_DIRECTIVE_RE.match(line)
+            if md:
+                dmnem = md.group(1).split()[0].lower()
+                leaks += 1
+                if leaks <= 5:
+                    errors.append(f"{elf_path.name}: undecodable instruction '{dmnem}' in <{cur_sym}>: {line.strip()}")
             continue
         if "@ KIND_" in m.group(2):
+            continue
+        if not cur_sym:
+            leaks += 1
+            if leaks <= 5:
+                errors.append(f"{elf_path.name}: x86-64 instruction outside recognized function header: {line.strip()}")
             continue
         raw = [int(b, 16) for b in m.group(1).split()]
         raw_code = m.group(2).split("#")[0].strip()
@@ -1541,16 +1685,185 @@ cheetah_avx512.o:     file format elf64-x86-64
         )
         fat.extend(b"\x00" * (o1 - len(fat)) + x86_sl)
         fat.extend(b"\x00" * (o2 - len(fat)) + arm_sl)
+        def _mk_fat2(x86_b: bytes, arm_b: bytes) -> bytes:
+            a1, a2 = 64, (64 + len(x86_b) + 63) & ~63
+            fb = bytearray(
+                struct.pack(">II", MACHO_FAT_MAGIC, 2)
+                + struct.pack(">IIIII", MACHO_CPU_TYPE_X86_64, 3, a1, len(x86_b), 4)
+                + struct.pack(">IIIII", MACHO_CPU_TYPE_ARM64, 0, a2, len(arm_b), 4)
+            )
+            fb.extend(b"\x00" * (a1 - len(fb)) + x86_b)
+            fb.extend(b"\x00" * (a2 - len(fb)) + arm_b)
+            return bytes(fb)
+
+        def _mk_macho64_nosym(cputype: int, cpusub: int, code: bytes) -> bytes:
+            hdr_sz, seg_sz = 32, 152
+            text_off = (hdr_sz + seg_sz + 15) & ~15
+            hdr = struct.pack("<IIIIIIII", MACHO_MH_MAGIC_64, cputype, cpusub, 1, 1, seg_sz, 0, 0)
+            seg = struct.pack("<II16sQQQQIIII", 0x19, seg_sz, b"\x00" * 16, 0, len(code), text_off, len(code), 7, 7, 1, 0)
+            sect = struct.pack("<16s16sQQIIIIIIII", b"__text".ljust(16, b"\x00"), b"__TEXT".ljust(16, b"\x00"), 0, len(code), text_off, 4, 0, 0, 0x80000400, 0, 0, 0)
+            b_arr = bytearray(hdr + seg + sect)
+            b_arr.extend(b"\x00" * (text_off - len(b_arr)) + code)
+            return bytes(b_arr)
+
+        # Direct parser check for Mach-O `.long` directive line without raw bytes (P1-4)
+        p_long = parse_arm64_disasm_line("      10:\t\t.long\t0xce130ce3")
+        if p_long is None or not p_long[1].startswith(".") or check_arm64_instruction("baseline", *p_long) is None:
+            failures.append("ARM64 .long DIRECTIVE PARSER FALSE NEGATIVE")
+
         with tempfile.TemporaryDirectory() as td:
+            import io, contextlib
             fp = Path(td) / "kernels_neon.cpp.o"
             fp.write_bytes(bytes(fat))
             tsv = Path(td) / "map.tsv"
             tsv.write_text(f"{fp}\tneon\tsrc/internal/portable/kernels_neon.cpp\n", encoding="utf-8")
-            import io, contextlib
             with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
                 rc_om = run_object_map_audit(tsv, verbose=False)
             if rc_om == 0:
-                failures.append("UNIVERSAL MACHO SPILL FALSE NEGATIVE (run_object_map_audit missed ARM64 Q-spill slice)")
+                failures.append("UNIVERSAL MACHO SPILL FALSE NEGATIVE (numeric ARM64 Q-spill slice)")
+
+            # P1-2a: Symbolic ARM64 backward branch targeting _arm (0x0)
+            arm_sym_spill = _mk_macho64(
+                MACHO_CPU_TYPE_ARM64,
+                0,
+                struct.pack("<5I", 0x3D800BE6, 0x3DC00BE7, 0xF1000400, 0x54FFFFA1, 0xD65F03C0),
+                b"_arm",
+            )
+            fp_sym_arm = Path(td) / "sym_arm_neon.o"
+            fp_sym_arm.write_bytes(_mk_fat2(x86_sl, arm_sym_spill))
+            tsv_sa = Path(td) / "map_sa.tsv"
+            tsv_sa.write_text(f"{fp_sym_arm}\tneon\tsrc/internal/portable/kernels_neon.cpp\n", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                if run_object_map_audit(tsv_sa, verbose=False) == 0:
+                    failures.append("P1-2 FALSE NEGATIVE (symbolic ARM64 Mach-O Q-spill loop)")
+
+            # P1-2b: Symbolic x86-64 backward branch targeting _x86 (0x0)
+            x86_sym_spill = _mk_macho64(
+                MACHO_CPU_TYPE_X86_64,
+                3,
+                bytes.fromhex("62f1fe487f442401 62f1fe486f4c2401 48ffc9 75eb c3"),
+                b"_x86",
+            )
+            arm_clean_sl = _mk_macho64(MACHO_CPU_TYPE_ARM64, 0, struct.pack("<I", 0xD65F03C0), b"_arm_ok")
+            fp_sym_x86 = Path(td) / "sym_x86_avx512.o"
+            fp_sym_x86.write_bytes(_mk_fat2(x86_sym_spill, arm_clean_sl))
+            tsv_sx = Path(td) / "map_sx.tsv"
+            tsv_sx.write_text(f"{fp_sym_x86}\tavx512\tsrc/internal/portable/kernels_avx512.cpp\n", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                if run_object_map_audit(tsv_sx, verbose=False) == 0:
+                    failures.append("P1-2 FALSE NEGATIVE (symbolic x86-64 Mach-O ZMM-spill loop)")
+
+            # P1-4a: Mixed valid ret + forbidden SHA3 eor3 in universal baseline, NEON, and linked binary
+            arm_eor3_ret = _mk_macho64(
+                MACHO_CPU_TYPE_ARM64,
+                0,
+                struct.pack("<2I", 0xCE130CE3, 0xD65F03C0),
+                b"_arm",
+            )
+            fp_eor3 = Path(td) / "eor3_univ.o"
+            fp_eor3.write_bytes(_mk_fat2(x86_sl, arm_eor3_ret))
+            for bad_tier in ("baseline", "neon"):
+                tsv_e3 = Path(td) / f"map_eor3_{bad_tier}.tsv"
+                tsv_e3.write_text(f"{fp_eor3}\t{bad_tier}\tsrc/internal/portable/portable_codecs.cpp\n", encoding="utf-8")
+                with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                    if run_object_map_audit(tsv_e3, verbose=False) == 0:
+                        failures.append(f"P1-4 FALSE NEGATIVE (universal {bad_tier} Mach-O mixed eor3 + ret)")
+            le_errs: List[str] = []
+            audit_linked_elf(fp_eor3, {}, [], le_errs, verbose=False, arch="arm64")
+            if not le_errs:
+                failures.append("P1-4 FALSE NEGATIVE (universal linked ARM64 Mach-O mixed eor3 + ret)")
+
+            # P1-4b: Mixed valid ret + genuinely undecoded .long 0xffffffff in universal ARM64 slice
+            arm_undef_ret = _mk_macho64(
+                MACHO_CPU_TYPE_ARM64,
+                0,
+                struct.pack("<2I", 0xFFFFFFFF, 0xD65F03C0),
+                b"_arm",
+            )
+            fp_undef = Path(td) / "undef_univ.o"
+            fp_undef.write_bytes(_mk_fat2(x86_sl, arm_undef_ret))
+            tsv_ud = Path(td) / "map_undef.tsv"
+            tsv_ud.write_text(f"{fp_undef}\tbaseline\tsrc/internal/portable/portable_codecs.cpp\n", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                if run_object_map_audit(tsv_ud, verbose=False) == 0:
+                    failures.append("P1-4 FALSE NEGATIVE (universal baseline Mach-O mixed .long 0xffffffff + ret)")
+
+            # P1-4c: Universal baseline slice with valid instruction bytes but 0 function headers
+            arm_nosym = _mk_macho64_nosym(MACHO_CPU_TYPE_ARM64, 0, struct.pack("<I", 0xD65F03C0))
+            fp_nosym = Path(td) / "nosym_univ.o"
+            fp_nosym.write_bytes(_mk_fat2(x86_sl, arm_nosym))
+            tsv_ns = Path(td) / "map_nosym.tsv"
+            tsv_ns.write_text(f"{fp_nosym}\tbaseline\tsrc/internal/portable/portable_codecs.cpp\n", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                if run_object_map_audit(tsv_ns, verbose=False) == 0:
+                    failures.append("P1-4 FALSE NEGATIVE (universal baseline Mach-O functionless slice)")
+
+            # P1-3: Universal manifest run_audit() MUST audit regime2b_tower_lch32.cpp on ARM64
+            ub_dir = Path(td) / "univ_build"
+            obj_root = ub_dir / "CMakeFiles" / "cheetah.dir"
+            r2b32_rel = "src/internal/regime2b/regime2b_tower_lch32.cpp"
+            univ_base_srcs = [
+                "src/cheetah_cpu.cpp",
+                "src/cheetah.cpp",
+                "src/internal/core/topology.cpp",
+                r2b32_rel,
+                "src/internal/portable/portable_codecs.cpp",
+                "src/internal/portable/kernels_scalar.cpp",
+                "src/internal/shard_ec/shard_ec.cpp",
+                "src/internal/shard_ec/parity_update.cpp",
+                "src/internal/regime0/regime0_direct.cpp",
+                "src/internal/regime1/regime1_gf256_lch.cpp",
+                "src/internal/regime2b/regime2b_tower_lch.cpp",
+            ]
+            ub_dir.mkdir(parents=True, exist_ok=True)
+            (ub_dir / "cheetah_isa_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "arch": "macos_universal",
+                        "tiers": {
+                            "baseline": univ_base_srcs,
+                            "neon": ["src/internal/portable/kernels_neon.cpp"],
+                            "ssse3": ["src/internal/portable/kernels_ssse3.cpp"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            arm_pmull64_ret = _mk_macho64(
+                MACHO_CPU_TYPE_ARM64,
+                0,
+                struct.pack("<2I", 0x0EE1E000, 0xD65F03C0),  # pmull v0.1q, v0.1d, v1.1d; ret
+                b"_r2b32",
+            )
+            arm_empty_sl = _mk_macho64_nosym(MACHO_CPU_TYPE_ARM64, 0, b"")
+            clean_fat = _mk_fat2(x86_sl, arm_clean_sl)
+            x86_only_fat = _mk_fat2(x86_sl, arm_empty_sl)
+            for s_rel in univ_base_srcs + [
+                "src/internal/portable/kernels_neon.cpp",
+                "src/internal/portable/kernels_ssse3.cpp",
+            ]:
+                op = obj_root / f"{s_rel}.o"
+                op.parent.mkdir(parents=True, exist_ok=True)
+                op.write_bytes(x86_only_fat if s_rel in X86_ONLY_BASELINE_SOURCES else clean_fat)
+
+            # First verify the clean universal build passes run_audit() (rc == 0)
+            err_ok, out_ok = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(err_ok), contextlib.redirect_stdout(out_ok):
+                rc_p13_ok = main([str(ub_dir)])
+            if rc_p13_ok != 0:
+                failures.append(
+                    f"P1-3 FALSE POSITIVE (clean macos_universal failed: {err_ok.getvalue().strip()})"
+                )
+
+            # Now inject ARM64 pmull.1q into regime2b_tower_lch32.cpp.o and assert rejection specifically on it
+            (obj_root / f"{r2b32_rel}.o").write_bytes(_mk_fat2(x86_sl, arm_pmull64_ret))
+            err_bad, out_bad = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(err_bad), contextlib.redirect_stdout(out_bad):
+                rc_p13_bad = main([str(ub_dir)])
+            if rc_p13_bad == 0 or "regime2b_tower_lch32.cpp" not in err_bad.getvalue():
+                failures.append(
+                    "P1-3 FALSE NEGATIVE (macos_universal skipped ARM64 pmull.1q in regime2b_tower_lch32.cpp)"
+                )
 
     if failures:
         print("FAIL: audit_isa.py self-test failed:", file=sys.stderr)
@@ -1659,18 +1972,27 @@ def run_audit(args: argparse.Namespace) -> int:
             continue
         if arch == "macos_universal":
             if tier in ("neon", "neon_sha3", "sve2"):
-                obj_arches = ["arm64"]
+                obj_arch_specs: List[Tuple[str, bool]] = [("arm64", False)]
             elif tier in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni"):
-                obj_arches = ["x86_64"]
-            elif rel_src.startswith("src/internal/regime"):
-                # x86-only baseline regime orchestrators guarded by `#if defined(__x86_64__)`
-                obj_arches = ["x86_64"]
+                obj_arch_specs = [("x86_64", False)]
+            elif rel_src in X86_ONLY_BASELINE_SOURCES:
+                # x86-only baseline regime orchestrators guarded by `#if defined(__x86_64__)`:
+                # still audit the ARM64 slice for any stray instructions while allowing an empty ARM64 slice.
+                obj_arch_specs = [("x86_64", False), ("arm64", True)]
             else:
-                obj_arches = ["x86_64", "arm64"]
+                obj_arch_specs = [("x86_64", False), ("arm64", False)]
         else:
-            obj_arches = [arch]
-        for obj_arch in obj_arches:
-            insns, _ = audit_object(obj, rel_src, tier, errors, args.verbose, arch=obj_arch)
+            obj_arch_specs = [(arch, False)]
+        for obj_arch, allow_empty_sl in obj_arch_specs:
+            insns, _ = audit_object(
+                obj,
+                rel_src,
+                tier,
+                errors,
+                args.verbose,
+                arch=obj_arch,
+                allow_empty_slice=allow_empty_sl,
+            )
             total_insns += insns
         seen_sources.add(rel_src)
         counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
@@ -1855,7 +2177,19 @@ def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
             else:
                 target_arches = ["arm64" if verify_arm64_elf(obj_path) else "x86_64"]
         for obj_arch in target_arches:
-            insns, _ = audit_object(obj_path, rel_src, tier, errors, verbose, arch=obj_arch)
+            insns, _ = audit_object(
+                obj_path,
+                rel_src,
+                tier,
+                errors,
+                verbose,
+                arch=obj_arch,
+                allow_empty_slice=(
+                    obj_arch == "arm64"
+                    and len(target_arches) > 1
+                    and rel_src in X86_ONLY_BASELINE_SOURCES
+                ),
+            )
             total_insns += insns
         counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
         if tier in ("avx512", "avx512_gfni", "neon", "neon_sha3", "sve2"):

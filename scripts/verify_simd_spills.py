@@ -282,6 +282,27 @@ def analyze_disassembly_stats(
         uses_frame_ptr = _function_establishes_frame_pointer(arch, fn_insns)
         loops: List[Tuple[int, int]] = []
 
+        def _resolve_target_token(tok: str) -> Optional[int]:
+            clean = tok.strip().lstrip("$#")
+            if not clean:
+                return None
+            if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", clean):
+                return int(clean, 16)
+            sym_tok = clean.strip("<>")
+            cands = {cur_func}
+            if cur_func.startswith("_") and len(cur_func) > 1:
+                cands.add(cur_func[1:])
+            else:
+                cands.add("_" + cur_func)
+            if sym_tok in cands:
+                return f_start
+            m_off = re.match(r"^(.+?)\+(0x[0-9a-fA-F]+|\d+)$", sym_tok)
+            if m_off and m_off.group(1) in cands:
+                off_s = m_off.group(2)
+                off_v = int(off_s, 16) if off_s.lower().startswith("0x") else int(off_s, 10)
+                return f_start + off_v
+            return None
+
         for addr, mnem, ops in fn_insns:
             lm = mnem.lower()
             if arch == "x86_64":
@@ -289,29 +310,23 @@ def analyze_disassembly_stats(
                     if not ops.startswith("*"):
                         m = X86_BR_TARGET_RE.search(ops)
                         if m:
-                            tgt = int(m.group(1), 16)
-                            if f_start <= tgt < addr:
-                                loops.append((tgt, addr))
+                            tgt: Optional[int] = int(m.group(1), 16)
                         else:
-                            first_tok = ops.split()[0].lstrip("$#") if ops.split() else ""
-                            if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", first_tok):
-                                tgt = int(first_tok, 16)
-                                if f_start <= tgt < addr:
-                                    loops.append((tgt, addr))
+                            first_tok = ops.split()[0] if ops.split() else ""
+                            tgt = _resolve_target_token(first_tok)
+                        if tgt is not None and f_start <= tgt < addr:
+                            loops.append((tgt, addr))
             else:
                 if lm in ("b", "cbz", "cbnz", "tbz", "tbnz") or lm.startswith("b."):
                     m = ARM64_BR_TARGET_RE.search(ops)
                     if m:
                         tgt = int(m.group(1), 16)
-                        if f_start <= tgt < addr:
-                            loops.append((tgt, addr))
                     else:
-                        toks = [t.strip().lstrip("#") for t in ops.split(",")]
+                        toks = [t.strip() for t in ops.split(",")]
                         last_tok = toks[-1].split()[0] if toks and toks[-1].split() else ""
-                        if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", last_tok):
-                            tgt = int(last_tok, 16)
-                            if f_start <= tgt < addr:
-                                loops.append((tgt, addr))
+                        tgt = _resolve_target_token(last_tok)
+                    if tgt is not None and f_start <= tgt < addr:
+                        loops.append((tgt, addr))
 
         if not loops:
             return
@@ -670,8 +685,14 @@ def audit_targets(
             else:
                 slices = m_arches
             for sl_arch in slices:
-                cmd = [objdump_bin, f"--arch={sl_arch}", "-d", "-C", str(obj)]
+                macho_extra = ["--macho", "--no-symbolic-operands"]
+                if sl_arch == "arm64":
+                    macho_extra.append("--mattr=+all")
+                cmd = [objdump_bin, *macho_extra, f"--arch={sl_arch}", "-d", "-C", str(obj)]
                 proc = subprocess.run(cmd, capture_output=True, text=True)
+                if proc.returncode != 0:
+                    cmd = [objdump_bin, "--no-symbolic-operands", f"--arch={sl_arch}", "-d", "-C", str(obj)]
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
                 if proc.returncode != 0:
                     cmd_str = " ".join(cmd)
                     errors.append(f"`{cmd_str}` failed (rc={proc.returncode}): {proc.stderr.strip()}")
@@ -1026,6 +1047,59 @@ _arm_macho_spill_loop:
             ok_e, _, errs_e, _ = audit_targets([empty_p])
             if ok_e or not any("0 recognized functions/instructions" in e for e in errs_e):
                 raise AssertionError(f"Self-test #9c (0-insn Mach-O object) failed to fail closed: ok={ok_e}, errs={errs_e}")
+
+            # Self-test #9d & #9e: Symbolic Mach-O backward branches targeting function entry 0x0 (_arm and _x86)
+            arm_sym_code = struct.pack(
+                "<5I",
+                0x3D800BE6,  # 0x0: str q6, [sp, #0x20]
+                0x3DC00BE7,  # 0x4: ldr q7, [sp, #0x20]
+                0xF1000400,  # 0x8: subs x0, x0, #1
+                0x54FFFFA1,  # 0xc: b.ne 0x0 (_arm)
+                0xD65F03C0,  # 0x10: ret
+            )
+            arm_sym_thin = _make_thin_macho64(MACHO_CPU_TYPE_ARM64, 0, arm_sym_code, b"_arm")
+            off_s2 = (64 + len(x86_thin) + 63) & ~63
+            fat_arm_sym = bytearray(
+                struct.pack(">II", MACHO_FAT_MAGIC, 2)
+                + struct.pack(">IIIII", MACHO_CPU_TYPE_X86_64, 3, 64, len(x86_thin), 4)
+                + struct.pack(">IIIII", MACHO_CPU_TYPE_ARM64, 0, off_s2, len(arm_sym_thin), 4)
+            )
+            fat_arm_sym.extend(b"\x00" * (64 - len(fat_arm_sym)) + x86_thin)
+            fat_arm_sym.extend(b"\x00" * (off_s2 - len(fat_arm_sym)) + arm_sym_thin)
+            sym_arm_p = Path(td) / "universal_sym_arm.o"
+            sym_arm_p.write_bytes(bytes(fat_arm_sym))
+            ok_sa, sp_sa, errs_sa, _ = audit_targets([sym_arm_p])
+            if ok_sa or len(sp_sa) != 2:
+                raise AssertionError(
+                    f"Self-test #9d (symbolic ARM64 Mach-O branch b.ne _arm) failed: ok={ok_sa}, sp={sp_sa}, errs={errs_sa}"
+                )
+
+            x86_sym_code = bytes.fromhex("62f1fe487f442401 62f1fe486f4c2401 48ffc9 75eb c3")
+            x86_sym_thin = _make_thin_macho64(MACHO_CPU_TYPE_X86_64, 3, x86_sym_code, b"_x86")
+            arm_clean_thin = _make_thin_macho64(MACHO_CPU_TYPE_ARM64, 0, struct.pack("<I", 0xD65F03C0), b"_arm_clean")
+            off_x2 = (64 + len(x86_sym_thin) + 63) & ~63
+            fat_x86_sym = bytearray(
+                struct.pack(">II", MACHO_FAT_MAGIC, 2)
+                + struct.pack(">IIIII", MACHO_CPU_TYPE_X86_64, 3, 64, len(x86_sym_thin), 4)
+                + struct.pack(">IIIII", MACHO_CPU_TYPE_ARM64, 0, off_x2, len(arm_clean_thin), 4)
+            )
+            fat_x86_sym.extend(b"\x00" * (64 - len(fat_x86_sym)) + x86_sym_thin)
+            fat_x86_sym.extend(b"\x00" * (off_x2 - len(fat_x86_sym)) + arm_clean_thin)
+            sym_x86_p = Path(td) / "universal_sym_x86.o"
+            sym_x86_p.write_bytes(bytes(fat_x86_sym))
+            ok_sx, sp_sx, errs_sx, _ = audit_targets([sym_x86_p])
+            if ok_sx or len(sp_sx) != 2:
+                raise AssertionError(
+                    f"Self-test #9e (symbolic x86-64 Mach-O branch jne _x86) failed: ok={ok_sx}, sp={sp_sx}, errs={errs_sx}"
+                )
+
+    # Also test raw text symbolic backward branches directly without --no-symbolic-operands
+    sym_arm_txt = "_arm:\n 0: str q6, [sp, #0x20]\n 4: ldr q7, [sp, #0x20]\n 8: subs x0, x0, #0x1\n c: b.ne _arm\n 10: ret\n"
+    if len(analyze_disassembly_text(sym_arm_txt, "sym_arm.o", arch_hint="arm64")) != 2:
+        raise AssertionError("Self-test #9f (raw text b.ne _arm symbolic loop) failed")
+    sym_x86_txt = "_x86:\n 0: 62 f1 fe 48 7f 44 24 01\tvmovdqu64 %zmm0, 0x40(%rsp)\n 8: 62 f1 fe 48 6f 4c 24 01\tvmovdqu64 0x40(%rsp), %zmm1\n 10: 48 ff c9\tdecq %rcx\n 13: 75 eb\tjne _x86\n 15: c3\tretq\n"
+    if len(analyze_disassembly_text(sym_x86_txt, "sym_x86.o", arch_hint="x86_64")) != 2:
+        raise AssertionError("Self-test #9g (raw text jne _x86 symbolic loop) failed")
 
     print(
         "[PASS] verify_simd_spills.py --self-test: all 9 x86-64 %zmm, ARM64 Q/SVE Z/P-register, "
