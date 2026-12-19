@@ -274,13 +274,17 @@ ARM64_V81PLUS_SIMD_MNEM_RE = re.compile(
 ARM64_RCPC_MNEM_RE = re.compile(
     r"^(?:ldapr[bh]?|ldapur(?:b|h|sb|sh|sw)?|stlur[bh]?|ldap1|stl1|ldiapp|stilp)$"
 )
-# ARMv8.4+/v8.5+ FlagM / FlagM2, SB, WFxT, MTE, MOPS, HBC, and non-NOP PAuth instructions:
+# ARMv8.4+/v8.5+ FlagM / FlagM2, SB, WFxT, MTE, MOPS, HBC, SPECRES/BRBE/GCS, raw SYS/SYSL, and non-NOP PAuth:
 ARM64_POST_V80_SYS_AND_MISC_MNEM_RE = re.compile(
     r"^(?:cfinv|rmif|setf8|setf16|axflag|xaflag|sb|wfet|wfit|"
+    r"sys|sysl|at|tlbi|cfp|dvp|cpp|brb|gcsb|gcspushm|gcspopm|gcsss1|gcsss2|gcspushx|gcspopcx|gcspopx|"
     r"irg|gmi|subp|subps|addg|subg|stg|stzg|st2g|stz2g|stgp|ldg|ldgm|stgm|stzgm|"
     r"cpyf?(?:p|m|e)[a-z]*|setg?(?:p|m|e)[a-z]*|bc\.[a-z]{2}|"
     r"pacd[ab]|paci[ab]|pacga|autd[ab]|auti[ab]|reta[ab]|bra[ab]z?|blra[ab]z?)$"
 )
+# Strict ARMv8.0-A user-space EL0 `dc` / `ic` maintenance operations (excludes CCPP `cvap`, CCDP `cvadp`, MTE `gva`/`gzva`, etc.):
+ARM64_V80_ALLOWED_DC_OPS = frozenset({"zva", "civac", "cvac", "cvau"})
+ARM64_V80_ALLOWED_IC_OPS = frozenset({"ivau"})
 ARM64_UNNAMED_SYSREG_RE = re.compile(r"\bS[0-3]_[0-7]_C\d+_C\d+_[0-7]\b", re.IGNORECASE)
 
 def is_allowed_static_runtime_insn(base_sym: str, mnem: str) -> bool:
@@ -573,6 +577,14 @@ def check_arm64_instruction(
         return f"forbidden post-ARMv8.0-A extension '{mnem}' in {tier} ARM64 TU"
     if ARM64_V81PLUS_SIMD_MNEM_RE.match(low_mnem):
         return f"forbidden ARMv8.1+ SIMD/FP extension '{mnem}' in {tier} ARM64 TU"
+    if low_mnem == "dc":
+        dc_op = ops.split(",", 1)[0].strip().lower()
+        if dc_op not in ARM64_V80_ALLOWED_DC_OPS:
+            return f"forbidden post-ARMv8.0-A data-cache operation 'dc {dc_op}' in {tier} ARM64 TU"
+    if low_mnem == "ic":
+        ic_op = ops.split(",", 1)[0].strip().lower()
+        if ic_op not in ARM64_V80_ALLOWED_IC_OPS:
+            return f"forbidden non-EL0/post-ARMv8.0-A instruction-cache operation 'ic {ic_op}' in {tier} ARM64 TU"
     if low_mnem in ("msr", "mrs") and ARM64_UNNAMED_SYSREG_RE.search(ops):
         return f"forbidden post-ARMv8.0-A unnamed system-register access '{code}' in {tier} ARM64 TU"
     return None
@@ -809,18 +821,25 @@ def disassemble_arm64_binary_with_meta(
     target_path: Path,
     demangle: bool = False,
     decode_flags: Optional[Sequence[str]] = None,
+    preserve_decode_flags: bool = False,
 ) -> Tuple[str, List[Tuple[str, str]], Optional[int], Set[str], List[str]]:
     eff_flags = list(decode_flags) if decode_flags is not None else ["--mattr=+all"]
     if is_macho_binary(target_path):
         return verify_simd_spills.disassemble_macho_slice(
-            objdump_bin, target_path, "arm64", decode_flags=eff_flags, demangle=demangle
+            objdump_bin,
+            target_path,
+            "arm64",
+            decode_flags=eff_flags,
+            demangle=demangle,
+            preserve_decode_flags=preserve_decode_flags,
         )
     extra = ["-C"] if demangle else []
-    if "llvm-objdump" in Path(objdump_bin).name:
+    if "llvm-objdump" in Path(objdump_bin).name or preserve_decode_flags:
+        cmd = [objdump_bin, *eff_flags, "-d", *extra, str(target_path)]
         proc = subprocess.run(
-            [objdump_bin, *eff_flags, "-d", *extra, str(target_path)],
+            cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -828,6 +847,10 @@ def disassemble_arm64_binary_with_meta(
         )
         if proc.returncode == 0:
             return proc.stdout, [], None, set(), []
+        if preserve_decode_flags:
+            return "", [], None, set(), [
+                f"`{' '.join(cmd)}` failed (rc={proc.returncode}): {proc.stderr.strip()}"
+            ]
     out = run_cmd([objdump_bin, "-d", *extra, str(target_path)])
     return out, [], None, set(), []
 
@@ -1067,6 +1090,7 @@ def audit_object(
                 obj_path,
                 demangle=False,
                 decode_flags=arm64_tier_strict_decode_flags(tier),
+                preserve_decode_flags=True,
             )
             if strict_errs:
                 bad_count += len(strict_errs)
@@ -1100,7 +1124,7 @@ def audit_object(
                     if (
                         not smnem
                         or smnem.startswith(("<", "."))
-                        or smnem in ("(bad)", "udf", "undefined")
+                        or smnem in ("(bad)", "udf", "undefined", "sys", "sysl")
                         or ARM64_UNNAMED_SYSREG_RE.search(scode)
                     ):
                         bad_count += 1
@@ -1496,6 +1520,7 @@ def audit_linked_elf(
                 elf_path,
                 demangle=True,
                 decode_flags=arm64_tier_strict_decode_flags("baseline"),
+                preserve_decode_flags=True,
             )
             if s_errs:
                 leaks += len(s_errs)
@@ -1550,7 +1575,7 @@ def audit_linked_elf(
                     if (
                         not smnem
                         or smnem.startswith(("<", "."))
-                        or smnem in ("(bad)", "udf", "undefined")
+                        or smnem in ("(bad)", "udf", "undefined", "sys", "sysl")
                         or ARM64_UNNAMED_SYSREG_RE.search(scode)
                     ):
                         leaks += 1
@@ -1979,6 +2004,18 @@ def run_self_test() -> int:
         ("neon",      " 134: 4e21e820 	frint32z	v0.4s, v1.4s"),
         ("baseline",  " 138: d500401f 	msr	S0_0_C4_C0_0, xzr"),
         ("baseline",  " 13c: d50330ff 	msr	S0_3_C3_C0_7, xzr"),
+        # P1-6 R5 optional cache maintenance (`dc cvap/cvadp/gva/gzva`) and raw `sys`/`sysl` encodings:
+        ("baseline",  " 140: d50b7c20 	dc	cvap, x0"),
+        ("neon",      " 144: d50b7c20 	dc	cvap, x0"),
+        ("baseline",  " 148: d50b7d20 	dc	cvadp, x0"),
+        ("neon",      " 14c: d50b7d20 	dc	cvadp, x0"),
+        ("baseline",  " 150: d50b7460 	dc	gva, x0"),
+        ("neon",      " 154: d50b7480 	dc	gzva, x0"),
+        ("baseline",  " 158: d50b7c20 	sys	#0x3, c7, c12, #0x1, x0"),
+        ("neon",      " 15c: d50b7d20 	sys	#0x3, c7, c13, #0x1, x0"),
+        ("baseline",  " 160: d50b7460 	sys	#0x3, c7, c4, #0x3, x0"),
+        ("baseline",  " 164: d50b7480 	sys	#0x3, c7, c4, #0x4, x0"),
+        ("baseline",  " 168: d5280000 	sysl	x0, #0x0, c0, c0, #0x0"),
     ]
     for tier, line in arm64_must_pass:
         parsed = parse_arm64_disasm_line(line)
@@ -2355,6 +2392,10 @@ cheetah_avx512.o:     file format elf64-x86-64
                 ("rmif", 0xBA008403),
                 ("sb", 0xD50330FF),
                 ("frint32x.4s", 0x6E21E820),
+                ("dc_cvap", 0xD50B7C20),
+                ("dc_cvadp", 0xD50B7D20),
+                ("dc_gva", 0xD50B7460),
+                ("dc_gzva", 0xD50B7480),
             ]
             for label_p16, w32 in p16_bad_words:
                 sl_bad = _mk_macho64(
@@ -2433,6 +2474,44 @@ cheetah_avx512.o:     file format elf64-x86-64
                     audit_linked_elf(o_rcpc, {}, [], le_rcpc, verbose=False, arch="arm64")
                     if not le_rcpc:
                         failures.append("P1-6b FALSE NEGATIVE (Clang -march=armv8-a+rcpc ldapr acquire load escaped linked audit)")
+
+                # P1-7: Genuine linked Mach-O dylibs (int f(void){return 1;} & string-returning function with
+                # __TEXT,__unwind_info / __TEXT,__cstring / __TEXT,__const) for BOTH arm64 and x86_64!
+                ld64_bin = next(
+                    (shutil.which(c) for c in ("ld64.lld-20", "ld64.lld-19", "ld64.lld-18", "ld64.lld") if shutil.which(c)),
+                    None,
+                )
+                if ld64_bin:
+                    for case_nm, c_body in (
+                        ("int_ret", "int f(void) { return 1; }\n"),
+                        ("str_ret", 'int f(void) { return 1; }\nconst char *g(void) { return "cheetah-dylib"; }\n'),
+                    ):
+                        dc_src = Path(td) / f"p17_{case_nm}.c"
+                        dc_src.write_text(c_body, encoding="utf-8")
+                        for m_arch, c_tgt, c_fl in (
+                            (
+                                "arm64",
+                                "arm64-apple-macos11",
+                                ["-march=armv8-a+simd+nosve+nocrypto+nosha3", "-mcpu=generic+nosve+nocrypto+nosha3"],
+                            ),
+                            ("x86_64", "x86_64-apple-macos11", ["-march=x86-64"]),
+                        ):
+                            do_p = Path(td) / f"p17_{case_nm}_{m_arch}.o"
+                            dd_p = Path(td) / f"libp17_{case_nm}_{m_arch}.dylib"
+                            subprocess.run(
+                                [clang_bin, f"--target={c_tgt}", "-O2", *c_fl, "-c", str(dc_src), "-o", str(do_p)],
+                                check=True,
+                            )
+                            subprocess.run(
+                                [ld64_bin, "-arch", m_arch, "-platform_version", "macos", "11.0", "11.0", "-dylib", str(do_p), "-o", str(dd_p)],
+                                check=True,
+                            )
+                            d_errs: List[str] = []
+                            audit_linked_elf(dd_p, {}, [], d_errs, verbose=False, arch=m_arch)
+                            if d_errs:
+                                failures.append(
+                                    f"P1-7 FALSE POSITIVE (clean {m_arch} linked Mach-O dylib {case_nm} failed: {d_errs})"
+                                )
 
     if failures:
         print("FAIL: audit_isa.py self-test failed:", file=sys.stderr)

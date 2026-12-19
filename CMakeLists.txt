@@ -523,10 +523,18 @@ if(CHEETAH_ARCH_X86_64)
             -mno-lzcnt
         )
 
+        # Helper formatting compiler-probe flag strings for single-arch, Apple universal, or clang-cl.
+        function(_cheetah_format_x86_probe_flags out_var)
+            _cheetah_wrap_x86_flags(_probe_list ${ARGN})
+            string(JOIN " " _probe_str ${_probe_list})
+            set(${out_var} "${_probe_str}" PARENT_SCOPE)
+        endfunction()
+
         set(CHEETAH_TUNE_FLAG "")
-        if(NOT CHEETAH_MACOS_UNIVERSAL AND NOT MSVC)
+        if(NOT MSVC)
             foreach(_tune znver5 znver4 znver3 generic)
-                check_cxx_compiler_flag("-mtune=${_tune}" _has_tune_${_tune})
+                _cheetah_format_x86_probe_flags(_cheetah_tune_probe "-mtune=${_tune}")
+                check_cxx_compiler_flag("${_cheetah_tune_probe}" _has_tune_${_tune})
                 if(_has_tune_${_tune})
                     set(CHEETAH_TUNE_FLAG "-mtune=${_tune}")
                     break()
@@ -563,13 +571,6 @@ if(CHEETAH_ARCH_X86_64)
         set_source_files_properties(${CHEETAH_GFNI_LEAF_SOURCES} PROPERTIES
             COMPILE_OPTIONS "${CHEETAH_GFNI_FLAGS}"
         )
-
-        # Helper formatting compiler-probe flag strings for single-arch, Apple universal, or clang-cl.
-        function(_cheetah_format_x86_probe_flags out_var)
-            _cheetah_wrap_x86_flags(_probe_list ${ARGN})
-            string(JOIN " " _probe_str ${_probe_list})
-            set(${out_var} "${_probe_str}" PARENT_SCOPE)
-        endfunction()
 
         # Isolated 512-bit AVX-512F/BW/VL + GFNI leaf TUs (32 ZMMs, VPTERNLOGD, 64B NT stores).
         # Keep -mno-fma and -mno-f16c OFF AVX-512 TUs so Clang 20 retains __AVX512F__.

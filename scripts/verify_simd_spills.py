@@ -341,14 +341,54 @@ def enumerate_macho_exec_sections(
             has_insn_attr = (
                 "PURE_INSTRUCTIONS" in sec_attrs or "SOME_INSTRUCTIONS" in sec_attrs
             )
-            seg_exec = cur_filetype not in ("OBJECT", "") and "x" in seg_initprot
-            if has_insn_attr or seg_exec:
-                if seg_exec and not has_insn_attr:
+            if has_insn_attr:
+                instances.append((seg_name, sec_name, cur_filetype, sec_type))
+            elif cur_filetype not in ("OBJECT", "") and "x" in seg_initprot:
+                # Standard Mach-O `__TEXT` read-only data / unwind / literal sections reside in
+                # the `r-x` `__TEXT` segment without instruction attributes; skip those while still
+                # failing closed if a code-named or unrecognized section strips instruction flags.
+                noncode_types = {
+                    "S_CSTRING_LITERALS",
+                    "S_4BYTE_LITERALS",
+                    "S_8BYTE_LITERALS",
+                    "S_16BYTE_LITERALS",
+                    "S_LITERAL_POINTERS",
+                    "S_COALESCED",
+                    "S_INTERPOSING",
+                    "S_DTRACE_DOF",
+                    "S_MOD_INIT_FUNC_POINTERS",
+                    "S_MOD_TERM_FUNC_POINTERS",
+                    "S_NON_LAZY_SYMBOL_POINTERS",
+                    "S_LAZY_SYMBOL_POINTERS",
+                    "S_THREAD_LOCAL_REGULAR",
+                    "S_THREAD_LOCAL_VARIABLES",
+                }
+                noncode_names = {
+                    "__cstring",
+                    "__const",
+                    "__unwind_info",
+                    "__eh_frame",
+                    "__gcc_except_tab",
+                    "__ustring",
+                    "__oslogstring",
+                    "__info_plist",
+                    "__dof_magmalloc",
+                    "__typelink",
+                    "__itablink",
+                    "__gosymtab",
+                    "__gopclntab",
+                    "__rodata",
+                }
+                is_known_noncode = (
+                    sec_type in noncode_types
+                    or sec_name in noncode_names
+                    or sec_name.startswith(("__literal", "__objc_", "__swift5_"))
+                )
+                if not is_known_noncode:
                     enum_errs.append(
                         f"{target_path.name}[{arch}]: executable segment section "
                         f"({seg_name},{sec_name}) lacks PURE_INSTRUCTIONS/SOME_INSTRUCTIONS"
                     )
-                instances.append((seg_name, sec_name, cur_filetype, sec_type))
         sec_name = ""
         seg_name = ""
         sec_size = 0
@@ -410,6 +450,7 @@ def disassemble_macho_slice(
     arch: str,
     decode_flags: Sequence[str] = (),
     demangle: bool = False,
+    preserve_decode_flags: bool = False,
 ) -> Tuple[str, List[Tuple[str, str]], int, Set[str], List[str]]:
     """Disassemble every non-empty executable Mach-O section in slice `arch` explicitly."""
     unique_pairs, total_instances, linker_stubs, enum_errs = enumerate_macho_exec_sections(
@@ -438,7 +479,7 @@ def disassemble_macho_slice(
         errors="replace",
         check=False,
     )
-    if proc.returncode != 0 and decode_flags:
+    if proc.returncode != 0 and decode_flags and not preserve_decode_flags:
         cmd_fb = [
             objdump_bin,
             "--macho",
@@ -1676,6 +1717,101 @@ _arm_macho_spill_loop:
                 raise AssertionError(
                     "Self-test P2-10b (universal dir mode with empty active x86_64 slice) falsely passed!"
                 )
+
+            # P1-7: Linked Mach-O DYLIB with __TEXT read-only data/unwind sections (__unwind_info, __cstring, __const)
+            def _make_dylib_with_rodata(cputype: int, cpusubtype: int, code: bytes, sym: bytes) -> bytes:
+                hdr_sz = 32
+                nsects = 4
+                seg_cmd_sz = 72 + 80 * nsects
+                id_cmd_sz = 32
+                sym_cmd_sz = 24
+                cmds_sz = seg_cmd_sz + id_cmd_sz + sym_cmd_sz
+                base_off = (hdr_sz + cmds_sz + 15) & ~15
+                sec_specs = [
+                    (b"__text", b"__TEXT", code, 0x80000400),
+                    (b"__cstring", b"__TEXT", b"cheetah\x00", 0x00000002),
+                    (b"__unwind_info", b"__TEXT", b"\x01\x00\x00\x00\x1c\x00\x00\x00", 0x00000000),
+                    (b"__const", b"__TEXT", b"\x01\x02\x03\x04", 0x00000000),
+                ]
+                blob = bytearray()
+                shdrs = bytearray()
+                cur_a = 0
+                for snm, gnm, sbytes, sflags in sec_specs:
+                    pad = ((base_off + len(blob) + 15) & ~15) - (base_off + len(blob))
+                    blob.extend(b"\x00" * pad)
+                    soff = base_off + len(blob)
+                    saddr = (cur_a + 15) & ~15
+                    blob.extend(sbytes)
+                    cur_a = saddr + len(sbytes)
+                    shdrs.extend(
+                        struct.pack(
+                            "<16s16sQQIIIIIIII",
+                            snm.ljust(16, b"\x00"),
+                            gnm.ljust(16, b"\x00"),
+                            saddr,
+                            len(sbytes),
+                            soff,
+                            4,
+                            0,
+                            0,
+                            sflags,
+                            0,
+                            0,
+                            0,
+                        )
+                    )
+                # filetype = 6 (MH_DYLIB), ncmds = 3 (LC_SEGMENT_64 + LC_ID_DYLIB + LC_SYMTAB), initprot = 5 (r-x)
+                hdr = struct.pack("<IIIIIIII", MACHO_MH_MAGIC_64, cputype, cpusubtype, 6, 3, cmds_sz, 0, 0)
+                seg = struct.pack(
+                    "<II16sQQQQIIII", 0x19, seg_cmd_sz, b"__TEXT".ljust(16, b"\x00"),
+                    0, cur_a, base_off, len(blob), 5, 5, nsects, 0
+                )
+                idcmd = struct.pack("<IIIIII8s", 0x0D, id_cmd_sz, 24, 0, 0x10000, 0x10000, b"libt.so\x00")
+                sym_off = (base_off + len(blob) + 7) & ~7
+                strtab = b"\x00" + sym + b"\x00"
+                nl = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
+                symc = struct.pack("<IIIIII", 0x02, sym_cmd_sz, sym_off, 1, sym_off + len(nl), len(strtab))
+                out_b = bytearray(hdr + seg + shdrs + idcmd + symc)
+                out_b.extend(b"\x00" * (base_off - len(out_b)) + blob)
+                out_b.extend(b"\x00" * (sym_off - len(out_b)) + nl + strtab)
+                return bytes(out_b)
+
+            dyl_arm = Path(td) / "libclean_arm.dylib"
+            dyl_arm.write_bytes(_make_dylib_with_rodata(MACHO_CPU_TYPE_ARM64, 0, struct.pack("<I", 0xD65F03C0), b"_f"))
+            ok_da, _, errs_da, _ = audit_targets([dyl_arm])
+            if not ok_da:
+                raise AssertionError(f"Self-test P1-7a (ARM64 Mach-O dylib with __unwind_info/__cstring) failed: {errs_da}")
+
+            dyl_x86 = Path(td) / "libclean_x86.dylib"
+            dyl_x86.write_bytes(_make_dylib_with_rodata(MACHO_CPU_TYPE_X86_64, 3, b"\xc3", b"_f"))
+            ok_dx, _, errs_dx, _ = audit_targets([dyl_x86])
+            if not ok_dx:
+                raise AssertionError(f"Self-test P1-7b (x86-64 Mach-O dylib with __unwind_info/__cstring) failed: {errs_dx}")
+
+            clang_b = next((shutil.which(c) for c in ("clang-20", "clang-19", "clang-18", "clang") if shutil.which(c)), None)
+            ld64_b = next((shutil.which(c) for c in ("ld64.lld-20", "ld64.lld-19", "ld64.lld-18", "ld64.lld") if shutil.which(c)), None)
+            if clang_b and ld64_b:
+                c_src = Path(td) / "real_dylib.c"
+                c_src.write_text(
+                    'int f(void) { return 1; }\nconst char *g(void) { return "cheetah-macho"; }\n',
+                    encoding="utf-8",
+                )
+                for m_arch, c_tgt, c_extra in (
+                    ("arm64", "arm64-apple-macos11", ["-march=armv8-a+simd+nosve+nocrypto+nosha3", "-mcpu=generic+nosve+nocrypto+nosha3"]),
+                    ("x86_64", "x86_64-apple-macos11", ["-march=x86-64"]),
+                ):
+                    ro_p = Path(td) / f"real_{m_arch}.o"
+                    rd_p = Path(td) / f"libreal_{m_arch}.dylib"
+                    subprocess.run([clang_b, f"--target={c_tgt}", "-O2", *c_extra, "-c", str(c_src), "-o", str(ro_p)], check=True)
+                    subprocess.run(
+                        [ld64_b, "-arch", m_arch, "-platform_version", "macos", "11.0", "11.0", "-dylib", str(ro_p), "-o", str(rd_p)],
+                        check=True,
+                    )
+                    ok_rd, _, errs_rd, _ = audit_targets([rd_p])
+                    if not ok_rd:
+                        raise AssertionError(
+                            f"Self-test P1-7c (real ld64.lld {m_arch} dylib) failed: {errs_rd}"
+                        )
 
     # Also test raw text symbolic backward branches directly without --no-symbolic-operands
     sym_arm_txt = "_arm:\n 0: str q6, [sp, #0x20]\n 4: ldr q7, [sp, #0x20]\n 8: subs x0, x0, #0x1\n c: b.ne _arm\n 10: ret\n"
