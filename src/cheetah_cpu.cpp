@@ -46,6 +46,8 @@
 # if __has_include(<asm/hwcap.h>)
 #  include <asm/hwcap.h>
 # endif
+#elif defined(__aarch64__) && defined(__APPLE__)
+# include <sys/sysctl.h>
 #endif
 
 #if defined(_WIN32)
@@ -61,6 +63,37 @@ constexpr uint32_t kCapAvx2Gfni   = 1u << 3u;
 constexpr uint32_t kCapNeon       = 1u << 4u;
 constexpr uint32_t kCapAvx512Gfni = 1u << 5u;
 constexpr uint32_t kCapAvx512     = 1u << 6u;
+constexpr uint32_t kCapArm64Sha3  = 1u << 7u;
+constexpr uint32_t kCapArm64Sve2  = 1u << 8u;
+
+struct Arm64HwcapFeatures {
+    bool has_asimd = false;
+    bool has_sha3 = false;
+    bool has_sve = false;
+    bool has_sve2 = false;
+};
+
+// Pure ARM64 HWCAP/sysctl -> capability-bitmask evaluator.
+// Separated from live OS probes so synthetic capability matrices can be verified
+// deterministically across x86-64 and ARM64 hosts.
+uint32_t evaluate_arm64_isa_caps(const Arm64HwcapFeatures& f,
+                                 bool compiled_neon,
+                                 bool compiled_arm64_sha3,
+                                 bool compiled_arm64_sve2) noexcept {
+    uint32_t caps = kCapScalar;
+    if (!compiled_neon || !f.has_asimd) {
+        return caps;
+    }
+    caps |= kCapNeon;
+    if (compiled_arm64_sha3 && f.has_sha3) {
+        caps |= kCapArm64Sha3;
+    }
+    // kernels_sve2.cpp compiles with -march=armv8-a+sve2+sha3, requiring ASIMD+SHA3+SVE+SVE2.
+    if (compiled_arm64_sve2 && f.has_sha3 && f.has_sve && f.has_sve2) {
+        caps |= kCapArm64Sve2;
+    }
+    return caps;
+}
 
 struct X86CpuidFeatures {
     bool has_ssse3 = false;
@@ -250,6 +283,7 @@ uint32_t probe_host_isa_caps() noexcept {
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
 # if defined(CHEETAH_HAS_NEON)
+    Arm64HwcapFeatures feat{};
 #  if defined(__linux__)
     constexpr unsigned long kAsimdBit =
 #   ifdef HWCAP_ASIMD
@@ -257,13 +291,62 @@ uint32_t probe_host_isa_caps() noexcept {
 #   else
         (1UL << 1u);
 #   endif
-    if ((getauxval(AT_HWCAP) & kAsimdBit) != 0UL) {
-        caps |= kCapNeon;
+    constexpr unsigned long kSha3Bit =
+#   ifdef HWCAP_SHA3
+        static_cast<unsigned long>(HWCAP_SHA3);
+#   else
+        (1UL << 17u);
+#   endif
+    constexpr unsigned long kSveBit =
+#   ifdef HWCAP_SVE
+        static_cast<unsigned long>(HWCAP_SVE);
+#   else
+        (1UL << 22u);
+#   endif
+    constexpr unsigned long kSve2Bit =
+#   ifdef HWCAP2_SVE2
+        static_cast<unsigned long>(HWCAP2_SVE2);
+#   else
+        (1UL << 1u);
+#   endif
+    const unsigned long hwcap = getauxval(AT_HWCAP);
+#   ifdef AT_HWCAP2
+    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+#   else
+    const unsigned long hwcap2 = 0UL;
+#   endif
+    feat.has_asimd = (hwcap & kAsimdBit) != 0UL;
+    feat.has_sha3  = (hwcap & kSha3Bit) != 0UL;
+    feat.has_sve   = (hwcap & kSveBit) != 0UL;
+    feat.has_sve2  = (hwcap2 & kSve2Bit) != 0UL;
+#  elif defined(__APPLE__)
+    feat.has_asimd = true;
+    int sha3_val = 0;
+    size_t sha3_len = sizeof(sha3_val);
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA3", &sha3_val, &sha3_len, nullptr, 0) == 0 && sha3_val != 0) {
+        feat.has_sha3 = true;
+    } else {
+        sha3_val = 0;
+        sha3_len = sizeof(sha3_val);
+        if (sysctlbyname("hw.optional.armv8_2_sha3", &sha3_val, &sha3_len, nullptr, 0) == 0 && sha3_val != 0) {
+            feat.has_sha3 = true;
+        }
     }
 #  else
-    // AArch64 on macOS (Apple Silicon), Windows ARM64, BSD, etc. guarantees ASIMD/NEON.
-    caps |= kCapNeon;
+    // AArch64 on Windows ARM64, BSD, etc. guarantees ASIMD/NEON.
+    feat.has_asimd = true;
 #  endif
+#  if defined(CHEETAH_HAS_ARM64_SHA3)
+    constexpr bool kCompiledArm64Sha3 = true;
+#  else
+    constexpr bool kCompiledArm64Sha3 = false;
+#  endif
+#  if defined(CHEETAH_HAS_ARM64_SVE2)
+    constexpr bool kCompiledArm64Sve2 = true;
+#  else
+    constexpr bool kCompiledArm64Sve2 = false;
+#  endif
+    caps = evaluate_arm64_isa_caps(feat, /*compiled_neon=*/true, kCompiledArm64Sha3, kCompiledArm64Sve2);
 # endif  // CHEETAH_HAS_NEON
 
 #elif defined(__arm__) || defined(_M_ARM)
@@ -326,6 +409,14 @@ bool isa_is_available(CheetahCpuIsa isa) noexcept {
 
 CheetahCpuIsa resolve_isa(CheetahCpuIsa requested) noexcept {
     return resolve_isa_from_caps(requested, cached_host_caps());
+}
+
+bool arm64_has_sha3() noexcept {
+    return (cached_host_caps() & kCapArm64Sha3) != 0u;
+}
+
+bool arm64_has_sve2() noexcept {
+    return (cached_host_caps() & kCapArm64Sve2) != 0u;
 }
 
 }  // namespace cheetah_internal

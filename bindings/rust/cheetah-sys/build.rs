@@ -66,6 +66,16 @@ const GROUP_N_NEON: &[&str] = &[
     "src/internal/portable/kernels_neon.cpp",
 ];
 
+/// NS: ARMv8.2-A FEAT_SHA3 (EOR3) NEON leaf TU (1 file, -fno-exceptions).
+const GROUP_NS_NEON_SHA3: &[&str] = &[
+    "src/internal/portable/kernels_neon_sha3.cpp",
+];
+
+/// SV: ARM64 SVE2 + FEAT_SHA3 leaf TU (1 file, -fno-exceptions).
+const GROUP_SV_SVE2: &[&str] = &[
+    "src/internal/portable/kernels_sve2.cpp",
+];
+
 const X86_BASELINE_COMMON: &[&str] = &[
     "-march=x86-64",
     "-mtune=generic",
@@ -457,6 +467,9 @@ fn main() {
     let mut has_prefer_vw512 = false;
     let mut tune_flag: Option<&str> = None;
     let mut arm64_base_flags: Vec<&str> = Vec::new();
+    let mut arm64_has_mtune_generic = false;
+    let mut has_arm64_sha3 = false;
+    let mut has_arm64_sve2 = false;
     let mut arm32_has_neon = false;
 
     if target_arch == "x86_64" {
@@ -520,6 +533,31 @@ fn main() {
             }
             if probe_cxx_flags(&src_root, &["-mtune=generic"], is_clang_cl) {
                 arm64_base_flags.push("-mtune=generic");
+                arm64_has_mtune_generic = true;
+            }
+            if src_root
+                .join("src/internal/portable/kernels_neon_sha3.cpp")
+                .is_file()
+                && probe_cxx_flags(
+                    &src_root,
+                    &["-march=armv8-a+simd+sha3+nosve"],
+                    is_clang_cl,
+                )
+            {
+                has_arm64_sha3 = true;
+                isa_defines.push(("CHEETAH_HAS_ARM64_SHA3", "1"));
+            }
+            if src_root
+                .join("src/internal/portable/kernels_sve2.cpp")
+                .is_file()
+                && probe_cxx_flags(
+                    &src_root,
+                    &["-march=armv8-a+sve2+sha3"],
+                    is_clang_cl,
+                )
+            {
+                has_arm64_sve2 = true;
+                isa_defines.push(("CHEETAH_HAS_ARM64_SVE2", "1"));
             }
         }
     } else if target_arch == "arm"
@@ -710,6 +748,28 @@ fn main() {
                 b.flag("-fno-exceptions");
             }
         });
+        if has_arm64_sha3 {
+            compile_group("ns_neon_sha3", "neon_sha3", GROUP_NS_NEON_SHA3, &|b| {
+                b.flag("-march=armv8-a+simd+sha3+nosve");
+                if arm64_has_mtune_generic {
+                    b.flag("-mtune=generic");
+                }
+                if !is_msvc_cl && !is_clang_cl {
+                    b.flag("-fno-exceptions");
+                }
+            });
+        }
+        if has_arm64_sve2 {
+            compile_group("sv_sve2", "sve2", GROUP_SV_SVE2, &|b| {
+                b.flag("-march=armv8-a+sve2+sha3");
+                if arm64_has_mtune_generic {
+                    b.flag("-mtune=generic");
+                }
+                if !is_msvc_cl && !is_clang_cl {
+                    b.flag("-fno-exceptions");
+                }
+            });
+        }
     } else if target_arch == "arm" && arm32_has_neon {
         compile_group("n_neon_arm32", "neon", GROUP_N_NEON, &|b| {
             b.flag("-mfpu=neon");
