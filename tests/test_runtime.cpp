@@ -69,6 +69,22 @@ inline constexpr uint32_t kCapAvx2Gfni   = 1u << 3u;
 inline constexpr uint32_t kCapNeon       = 1u << 4u;
 inline constexpr uint32_t kCapAvx512Gfni = 1u << 5u;
 inline constexpr uint32_t kCapAvx512     = 1u << 6u;
+inline constexpr uint32_t kCapArm64Sha3  = 1u << 7u;
+inline constexpr uint32_t kCapArm64Sve2  = 1u << 8u;
+
+struct Arm64HwcapFeatures {
+    bool has_asimd = false;
+    bool has_sha3 = false;
+    bool has_sve = false;
+    bool has_sve2 = false;
+};
+
+uint32_t evaluate_arm64_isa_caps(const Arm64HwcapFeatures& f,
+                                 bool compiled_neon,
+                                 bool compiled_arm64_sha3,
+                                 bool compiled_arm64_sve2) noexcept;
+bool arm64_has_sha3() noexcept;
+bool arm64_has_sve2() noexcept;
 
 struct X86CpuidFeatures {
     bool has_ssse3 = false;
@@ -5416,6 +5432,65 @@ int run_ch_r7_p1_01_earlier_child_handler_test() {
 }
 #endif
 
+// ============================================================================
+// 15. ARM64 3-Tier HWCAP Evaluator Matrix & Runtime Page-Size Buffer Tests
+// ============================================================================
+void test_arm64_hwcap_tiers_and_64k_pages() {
+    std::printf("[15/15] ARM64 3-tier HWCAP evaluator & runtime page-size allocator...\n");
+
+    // Exhaustive 128-case synthetic matrix: 16 HWCAP bitmasks x 8 compile-flag tuples.
+    for (uint32_t hw = 0u; hw < 16u; ++hw) {
+        cheetah_internal::Arm64HwcapFeatures f{};
+        f.has_asimd = (hw & 1u) != 0u;
+        f.has_sha3  = (hw & 2u) != 0u;
+        f.has_sve   = (hw & 4u) != 0u;
+        f.has_sve2  = (hw & 8u) != 0u;
+        for (uint32_t cf = 0u; cf < 8u; ++cf) {
+            const bool c_neon = (cf & 1u) != 0u;
+            const bool c_sha3 = (cf & 2u) != 0u;
+            const bool c_sve2 = (cf & 4u) != 0u;
+            const uint32_t caps =
+                cheetah_internal::evaluate_arm64_isa_caps(f, c_neon, c_sha3, c_sve2);
+            CHECK((caps & cheetah_internal::kCapScalar) != 0u);
+            const bool exp_neon = c_neon && f.has_asimd;
+            const bool exp_sha3 = exp_neon && c_sha3 && f.has_sha3;
+            const bool exp_sve2 = exp_neon && c_sve2 && f.has_sha3 && f.has_sve && f.has_sve2;
+            CHECK(((caps & cheetah_internal::kCapNeon) != 0u) == exp_neon);
+            CHECK(((caps & cheetah_internal::kCapArm64Sha3) != 0u) == exp_sha3);
+            CHECK(((caps & cheetah_internal::kCapArm64Sve2) != 0u) == exp_sve2);
+            const CheetahCpuIsa auto_isa =
+                cheetah_internal::resolve_isa_from_caps(CHEETAH_ISA_AUTO, caps);
+            CHECK(auto_isa == (exp_neon ? CHEETAH_ISA_NEON : CHEETAH_ISA_SCALAR));
+        }
+    }
+
+    // Verify dynamic page-size prefault + THP-threshold allocator across 4K/64K/2M boundaries.
+    size_t host_page = 4096u;
+#if defined(__linux__) || defined(__APPLE__)
+    const long sc_pg = ::sysconf(_SC_PAGESIZE);
+    if (sc_pg > 0) host_page = static_cast<size_t>(sc_pg);
+#endif
+    const size_t alloc_sizes[] = {
+        64u,
+        4096u,
+        65536u,
+        host_page + 64u,
+        4u * host_page,
+        2u * 1024u * 1024u,
+    };
+    for (size_t sz : alloc_sizes) {
+        auto ab = cheetah_core::allocate_aligned_buffer(sz, /*use_hugepage=*/true,
+                                                        /*populate=*/true);
+        CHECK(ab.ptr != nullptr);
+        CHECK((reinterpret_cast<uintptr_t>(ab.ptr) & 63u) == 0u);
+        for (size_t off = 0u; off < sz; off += host_page) {
+            ab.ptr[off] = static_cast<uint8_t>((off / host_page) ^ 0x5Au);
+        }
+        ab.ptr[sz - 1u] = 0xA5u;
+        CHECK(ab.ptr[sz - 1u] == 0xA5u);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5451,12 +5526,13 @@ int main(int argc, char** argv) {
     test_wave3_ch1_to_ch5_regressions();
     test_wave3_round2_phase0_regressions();
     test_v111_hardening_regressions();
+    test_arm64_hwcap_tiers_and_64k_pages();
 
     const int total_failures = g_failures.load(std::memory_order_relaxed);
     if (total_failures != 0) {
         std::fprintf(stderr, "FAILED: %d runtime test failure(s)\n", total_failures);
         return 1;
     }
-    std::printf("PASS: All 14 runtime + Wave-1/Wave-3 witness test suites succeeded (0 failures)!\n");
+    std::printf("PASS: All 15 runtime + Wave-1/Wave-3 + ARM64 witness test suites succeeded (0 failures)!\n");
     return 0;
 }

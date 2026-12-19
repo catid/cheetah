@@ -21,6 +21,13 @@
 #include "regime0/regime0_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+namespace cheetah_internal {
+bool arm64_has_sha3() noexcept;
+bool arm64_has_sve2() noexcept;
+}  // namespace cheetah_internal
+#endif
+
 namespace cheetah_core::shard_ec {
 
 // ============================================================================
@@ -49,6 +56,16 @@ const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept {
 #endif
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
+            if (cheetah_internal::arm64_has_sve2()) {
+                return get_shard_ec_kernels_sve2();
+            }
+# endif
+# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+            if (cheetah_internal::arm64_has_sha3()) {
+                return get_shard_ec_kernels_neon_sha3();
+            }
+# endif
             return get_shard_ec_kernels_neon();
 #endif
         case CHEETAH_ISA_SCALAR:
@@ -6505,7 +6522,7 @@ void slab_lch_sub_fft(const ShardECModel& model,
                       uint32_t shift_pt,
                       size_t stride,
                       bool inverse) noexcept {
-    if (dim == 0u) return;
+    if (dim == 0u || dim > 24u) return;
     FastCantorCtx ctx{};
     ctx.init(model.f, dim, shift_pt);
     const uint32_t len = uint32_t{1u} << dim;
@@ -15885,6 +15902,20 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
     }
 #elif defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
     if (isa_tier == 5u) {
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
+        if (cheetah_internal::arm64_has_sve2()) {
+            portable::gf8_mac_rmw_4out_sve2(
+                dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+            return;
+        }
+# endif
+# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+        if (cheetah_internal::arm64_has_sha3()) {
+            portable::gf8_mac_rmw_4out_neon_sha3(
+                dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+            return;
+        }
+# endif
         portable::gf8_mac_rmw_4out_neon(
             dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
         return;

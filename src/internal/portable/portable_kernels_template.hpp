@@ -96,6 +96,16 @@ inline bool pk_twiddle_is_subfield(const TowerTwiddle& tw) noexcept {
            tw.kind == TwiddleKind::Subfield;
 }
 
+template <typename T, typename = void>
+struct pk_has_simd_gf8_mac_rmw {
+    static constexpr bool value = false;
+};
+
+template <typename T>
+struct pk_has_simd_gf8_mac_rmw<T, decltype((void)T::kHasSimdGf8MacRmw, void())> {
+    static constexpr bool value = T::kHasSimdGf8MacRmw;
+};
+
 #if defined(CHEETAH_PK_IMPL_AVX512) || defined(CHEETAH_PK_IMPL_AVX2)
 // ============================================================================
 // NW-5 (EXP-3 / S2): Tower-Native sqrt(alpha)=0x2E 5-Const-Mul 7-Pt Toom-2.5
@@ -3239,6 +3249,10 @@ struct PortableKernelImpl {
                                                   bool row0_is_ones,
                                                   size_t len) noexcept {
         if (num_dst == 0u || num_src == 0u || len == 0u) return;
+        if constexpr (pk_has_simd_gf8_mac_rmw<Ops>::value) {
+            Ops::gf8_mac_rmw_4out(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+            return;
+        }
         alignas(64) uint8_t tmp_out[4][256];
         uint8_t* tmp_ptrs[4] = {tmp_out[0], tmp_out[1], tmp_out[2], tmp_out[3]};
         const uint8_t* sub_srcs[8];
@@ -4825,13 +4839,11 @@ struct PortableKernelImpl {
         }
 #elif defined(CHEETAH_PK_IMPL_NEON)
         for (; i + 32u <= len; i += 32u) {
-            const uint8x16_t x0 = veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i));
-            const uint8x16_t x1 = veorq_u8(vld1q_u8(a + i + 16u), vld1q_u8(b + i + 16u));
-            vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), x0));
-            vst1q_u8(dst + i + 16u, veorq_u8(vld1q_u8(dst + i + 16u), x1));
+            vst1q_u8(dst + i, neon_xor3(vld1q_u8(dst + i), vld1q_u8(a + i), vld1q_u8(b + i)));
+            vst1q_u8(dst + i + 16u, neon_xor3(vld1q_u8(dst + i + 16u), vld1q_u8(a + i + 16u), vld1q_u8(b + i + 16u)));
         }
         for (; i + 16u <= len; i += 16u) {
-            vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i))));
+            vst1q_u8(dst + i, neon_xor3(vld1q_u8(dst + i), vld1q_u8(a + i), vld1q_u8(b + i)));
         }
 #else
         for (; i + 8u <= len; i += 8u) {
