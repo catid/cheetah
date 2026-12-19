@@ -406,31 +406,53 @@ fn new_group_build(
 
 fn probe_cxx_flags(
     src_root: &Path,
+    out_dir: &Path,
     flags: &[&str],
     is_clang_cl: bool,
 ) -> bool {
-    let mut probe = cc::Build::new();
-    probe
+    let probe_dir = out_dir.join("cheetah_flag_probe");
+    if fs::create_dir_all(&probe_dir).is_err() {
+        return false;
+    }
+    let src_path = probe_dir.join("flag_probe.cpp");
+    let obj_path = probe_dir.join("flag_probe.o");
+    if fs::write(&src_path, "int cheetah_flag_probe_fn() { return 0; }\n").is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(&obj_path);
+    let mut build = cc::Build::new();
+    build
         .cpp(true)
         .opt_level(3)
         .inherit_rustflags(false)
+        .out_dir(&probe_dir)
         .include(src_root.join("include"));
     if is_clang_cl {
-        probe.flag("/std:c++20");
+        build.flag("/std:c++20");
+        build.flag("/WX");
     } else {
-        probe.flag("-std=c++20");
+        build.flag("-std=c++20");
+        build.flag("-Werror");
     }
     for &f in flags {
-        let wrapped = if is_clang_cl {
-            format!("/clang:{f}")
+        if is_clang_cl {
+            build.flag(format!("/clang:{f}"));
         } else {
-            f.to_string()
-        };
-        if !probe.is_flag_supported(&wrapped).unwrap_or(false) {
-            return false;
+            build.flag(f);
         }
     }
-    true
+    let compiler = build.get_compiler();
+    let mut cmd = compiler.to_command();
+    cmd.arg("-c").arg(&src_path);
+    if is_clang_cl {
+        cmd.arg(format!("/Fo{}", obj_path.display()));
+    } else {
+        cmd.arg("-o").arg(&obj_path);
+    }
+    match cmd.output() {
+        Ok(out) => out.status.success() && obj_path.is_file(),
+        Err(_) => false,
+    }
 }
 
 fn probe_arm64_sve2_compile(
@@ -439,7 +461,7 @@ fn probe_arm64_sve2_compile(
     flags: &[&str],
     is_clang_cl: bool,
 ) -> bool {
-    if !probe_cxx_flags(src_root, flags, is_clang_cl) {
+    if !probe_cxx_flags(src_root, out_dir, flags, is_clang_cl) {
         return false;
     }
     let probe_dir = out_dir.join("cheetah_sve2_probe");
@@ -555,6 +577,7 @@ fn main() {
         } else {
             has_avx512_gfni = probe_cxx_flags(
                 &src_root,
+                &out_dir,
                 &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mgfni"],
                 is_clang_cl,
             );
@@ -563,14 +586,15 @@ fn main() {
                 .is_file()
                 && probe_cxx_flags(
                     &src_root,
+                    &out_dir,
                     &["-mavx512f", "-mavx512bw", "-mavx512vl"],
                     is_clang_cl,
                 );
             has_prefer_vw512 =
-                probe_cxx_flags(&src_root, &["-mprefer-vector-width=512"], is_clang_cl);
+                probe_cxx_flags(&src_root, &out_dir, &["-mprefer-vector-width=512"], is_clang_cl);
             if !is_clang_cl {
                 for cand in ["-mtune=znver5", "-mtune=znver4", "-mtune=znver3", "-mtune=generic"] {
-                    if probe_cxx_flags(&src_root, &[cand], false) {
+                    if probe_cxx_flags(&src_root, &out_dir, &[cand], false) {
                         tune_flag = Some(cand);
                         break;
                     }
@@ -592,36 +616,41 @@ fn main() {
                 "macos" | "ios" | "tvos" | "watchos" | "visionos"
             );
             if is_apple_os {
-                if probe_cxx_flags(
-                    &src_root,
-                    &[
-                        "-march=armv8-a+simd+nosve+nocrypto+nosha3",
-                        "-mcpu=generic+nosve+nocrypto+nosha3",
-                    ],
-                    is_clang_cl,
-                ) {
+                if is_clang
+                    && probe_cxx_flags(
+                        &src_root,
+                        &out_dir,
+                        &[
+                            "-march=armv8-a+simd+nosve+nocrypto+nosha3",
+                            "-mcpu=generic+nosve+nocrypto+nosha3",
+                        ],
+                        is_clang_cl,
+                    )
+                {
                     arm64_base_flags.push("-march=armv8-a+simd+nosve+nocrypto+nosha3");
                     arm64_base_flags.push("-mcpu=generic+nosve+nocrypto+nosha3");
                 } else if probe_cxx_flags(
                     &src_root,
+                    &out_dir,
                     &["-mcpu=generic+nosve+nocrypto+nosha3"],
                     is_clang_cl,
                 ) {
                     arm64_base_flags.push("-mcpu=generic+nosve+nocrypto+nosha3");
-                } else if probe_cxx_flags(&src_root, &["-mcpu=generic"], is_clang_cl) {
+                } else if probe_cxx_flags(&src_root, &out_dir, &["-mcpu=generic"], is_clang_cl) {
                     arm64_base_flags.push("-mcpu=generic");
                 }
             } else {
                 if probe_cxx_flags(
                     &src_root,
+                    &out_dir,
                     &["-march=armv8-a+simd+nosve+nocrypto+nosha3"],
                     is_clang_cl,
                 ) {
                     arm64_base_flags.push("-march=armv8-a+simd+nosve+nocrypto+nosha3");
-                } else if probe_cxx_flags(&src_root, &["-march=armv8-a"], is_clang_cl) {
+                } else if probe_cxx_flags(&src_root, &out_dir, &["-march=armv8-a"], is_clang_cl) {
                     arm64_base_flags.push("-march=armv8-a");
                 }
-                if probe_cxx_flags(&src_root, &["-mtune=generic"], is_clang_cl) {
+                if probe_cxx_flags(&src_root, &out_dir, &["-mtune=generic"], is_clang_cl) {
                     arm64_base_flags.push("-mtune=generic");
                     arm64_has_mtune_generic = true;
                 }
@@ -631,19 +660,23 @@ fn main() {
                 .is_file()
             {
                 if is_apple_os {
-                    if probe_cxx_flags(
-                        &src_root,
-                        &[
-                            "-march=armv8-a+simd+nosve+nocrypto+sha3",
-                            "-mcpu=generic+nosve+nocrypto+sha3",
-                        ],
-                        is_clang_cl,
-                    ) {
+                    if is_clang
+                        && probe_cxx_flags(
+                            &src_root,
+                            &out_dir,
+                            &[
+                                "-march=armv8-a+simd+nosve+nocrypto+sha3",
+                                "-mcpu=generic+nosve+nocrypto+sha3",
+                            ],
+                            is_clang_cl,
+                        )
+                    {
                         has_arm64_sha3 = true;
                         arm64_sha3_flags.push("-march=armv8-a+simd+nosve+nocrypto+sha3");
                         arm64_sha3_flags.push("-mcpu=generic+nosve+nocrypto+sha3");
                     } else if probe_cxx_flags(
                         &src_root,
+                        &out_dir,
                         &["-mcpu=generic+nosve+nocrypto+sha3"],
                         is_clang_cl,
                     ) {
@@ -652,6 +685,7 @@ fn main() {
                     }
                 } else if probe_cxx_flags(
                     &src_root,
+                    &out_dir,
                     &["-march=armv8-a+simd+sha3+nosve"],
                     is_clang_cl,
                 ) {
@@ -672,6 +706,7 @@ fn main() {
             {
                 let has_scalable = probe_cxx_flags(
                     &src_root,
+                    &out_dir,
                     &["-march=armv8-a+sve2+sha3", "-msve-vector-bits=scalable"],
                     is_clang_cl,
                 );
@@ -689,7 +724,7 @@ fn main() {
         }
     } else if target_arch == "arm"
         && !is_msvc_cl
-        && probe_cxx_flags(&src_root, &["-mfpu=neon"], is_clang_cl)
+        && probe_cxx_flags(&src_root, &out_dir, &["-mfpu=neon"], is_clang_cl)
     {
         isa_defines.push(("CHEETAH_HAS_NEON", "1"));
         arm32_has_neon = true;
