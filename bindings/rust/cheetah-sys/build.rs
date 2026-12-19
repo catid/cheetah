@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// B0: Common baseline TUs (8 files, exceptions & RTTI enabled, strict baseline ISA).
+/// B0: Common baseline TUs (9 files, exceptions & RTTI enabled, strict baseline ISA).
 const GROUP_B0: &[&str] = &[
     "src/cheetah_cpu.cpp",
     "src/cheetah.cpp",
@@ -12,6 +12,7 @@ const GROUP_B0: &[&str] = &[
     "src/internal/portable/kernels_scalar.cpp",
     "src/internal/shard_ec/shard_ec.cpp",
     "src/internal/shard_ec/parity_update.cpp",
+    "src/internal/shard_ec/parity_update_cantor_gf16.cpp",
 ];
 
 /// B1: x86-64 baseline orchestration TUs (3 files, strict SSE2 baseline, exceptions/RTTI ON).

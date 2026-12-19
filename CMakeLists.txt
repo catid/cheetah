@@ -296,6 +296,7 @@ set(CHEETAH_BASELINE_SOURCES
     src/internal/portable/kernels_scalar.cpp
     src/internal/shard_ec/shard_ec.cpp
     src/internal/shard_ec/parity_update.cpp
+    src/internal/shard_ec/parity_update_cantor_gf16.cpp
 )
 
 set(CHEETAH_SIMD_LEAF_SOURCES "")

@@ -2301,6 +2301,7 @@ cheetah_avx512.o:     file format elf64-x86-64
                 "src/internal/portable/kernels_scalar.cpp",
                 "src/internal/shard_ec/shard_ec.cpp",
                 "src/internal/shard_ec/parity_update.cpp",
+                "src/internal/shard_ec/parity_update_cantor_gf16.cpp",
                 "src/internal/regime0/regime0_direct.cpp",
                 "src/internal/regime1/regime1_gf256_lch.cpp",
                 "src/internal/regime2b/regime2b_tower_lch.cpp",
