@@ -198,8 +198,14 @@ ARM64_INSN_BYTES_RE = re.compile(
 # Strictly forbidden extensions in ARMv8.0-A (+simd+nosve+nocrypto+nosha3) baseline & NEON TUs:
 # Reject both suffixed (z0.b, p0/z, p0.b) and bare (ldr z0, [x0]; ldr p0, [x0]) SVE/SME registers!
 # SME registers/mnemonics remain forbidden across EVERY ARM64 tier (including sve2).
-ARM64_SME_REG_RE = re.compile(r"\b(?:za|zt0)\b", re.IGNORECASE)
-ARM64_SME_MNEM_RE = re.compile(r"^(?:smstart|smstop|rdsvl|addsvl|addspl)$")
+ARM64_SME_REG_RE = re.compile(
+    r"\b(?:za[0-9]*[hv]?(?:\.[bhsdq])?|zt0)\b", re.IGNORECASE
+)
+ARM64_SME_MNEM_RE = re.compile(
+    r"^(?:smstart|smstop|rdsvl|addsvl|addspl|"
+    r"fmopa|fmops|bfmopa|bfmops|smopa|smops|umopa|umops|"
+    r"sumopa|sumops|usmopa|usmops|bmopa|bmops|zero|mova)$"
+)
 ARM64_SVE_REG_RE = re.compile(
     r"\bz(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?\b|\bp(?:[0-9]|1[0-5])(?:/[zm]|\.[bhsdq])?\b|\bffr\b",
     re.IGNORECASE,
@@ -1209,6 +1215,10 @@ def run_self_test() -> int:
         ("sve2",      "  e8: 1ee22820 	fadd	h0, h1, h2"),
         ("sve2",      "  ec: 4e82a420 	smmla	v0.4s, v1.16b, v2.16b"),
         ("sve2",      "  f0: 6e42ec20 	bfmmla	v0.4s, v1.8h, v2.8h"),
+        ("sve2",      "  f4: 80812000 	fmopa	za0.s, p0/m, p1/m, z0.s, z1.s"),
+        ("sve2",      "  f8: a0812001 	smopa	za1.s, p0/m, p1/m, z0.b, z1.b"),
+        ("sve2",      "  fc: c0820000 	mova	z0.s, p0/m, za0h.s[w12, 0]"),
+        ("sve2",      " 100: c00800ff 	zero	{za0.d}"),
     ]
     for tier, line in arm64_must_pass:
         parsed = parse_arm64_disasm_line(line)

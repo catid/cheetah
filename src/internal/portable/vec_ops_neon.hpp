@@ -991,44 +991,79 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
         static_assert(Rows >= 1 && Rows <= 4, "AArch64 gf8_matmul_4out_t expects Rows in 1..4");
         const uint32_t j_start = col0_is_ones ? 1u : 0u;
         if constexpr (Rows == 1 && Row0Ones) {
-            size_t pos = 0u;
-            for (; pos + 64u <= len; pos += 64u) {
-                const size_t cur = offset + pos;
-                uint8x16_t a0, a1, a2, a3;
-                if (col0_is_ones) {
-                    a0 = vld1q_u8(srcs[0] + cur);
-                    a1 = vld1q_u8(srcs[0] + cur + 16u);
-                    a2 = vld1q_u8(srcs[0] + cur + 32u);
-                    a3 = vld1q_u8(srcs[0] + cur + 48u);
-                } else {
-                    const uint8x16_t z = vdupq_n_u8(0u);
-                    a0 = z; a1 = z; a2 = z; a3 = z;
+            constexpr uint32_t kXorBatch = 32u;
+            uint8_t* __restrict dst0 = dsts[0];
+            uint32_t jb = 0u;
+            bool first_batch = true;
+            do {
+                const uint32_t j_end = (num_src - jb > kXorBatch) ? (jb + kXorBatch) : num_src;
+                const uint32_t j_beg = first_batch ? j_start : jb;
+                size_t pos = 0u;
+                for (; pos + 64u <= len; pos += 64u) {
+                    const size_t cur = offset + pos;
+                    uint8x16_t a0, a1, a2, a3;
+                    if (!first_batch) {
+                        a0 = vld1q_u8(dst0 + cur);
+                        a1 = vld1q_u8(dst0 + cur + 16u);
+                        a2 = vld1q_u8(dst0 + cur + 32u);
+                        a3 = vld1q_u8(dst0 + cur + 48u);
+                    } else if (col0_is_ones) {
+                        a0 = vld1q_u8(srcs[0] + cur);
+                        a1 = vld1q_u8(srcs[0] + cur + 16u);
+                        a2 = vld1q_u8(srcs[0] + cur + 32u);
+                        a3 = vld1q_u8(srcs[0] + cur + 48u);
+                    } else {
+                        const uint8x16_t z = vdupq_n_u8(0u);
+                        a0 = z; a1 = z; a2 = z; a3 = z;
+                    }
+                    uint32_t j = j_beg;
+                    for (; j + 2u <= j_end; j += 2u) {
+                        const uint8_t* s0 = srcs[j] + cur;
+                        const uint8_t* s1 = srcs[j + 1u] + cur;
+                        a0 = neon_xor3(a0, vld1q_u8(s0), vld1q_u8(s1));
+                        a1 = neon_xor3(a1, vld1q_u8(s0 + 16u), vld1q_u8(s1 + 16u));
+                        a2 = neon_xor3(a2, vld1q_u8(s0 + 32u), vld1q_u8(s1 + 32u));
+                        a3 = neon_xor3(a3, vld1q_u8(s0 + 48u), vld1q_u8(s1 + 48u));
+                    }
+                    for (; j < j_end; ++j) {
+                        const uint8_t* sj = srcs[j] + cur;
+                        a0 = veorq_u8(a0, vld1q_u8(sj));
+                        a1 = veorq_u8(a1, vld1q_u8(sj + 16u));
+                        a2 = veorq_u8(a2, vld1q_u8(sj + 32u));
+                        a3 = veorq_u8(a3, vld1q_u8(sj + 48u));
+                    }
+                    vst1q_u8(dst0 + cur, a0);
+                    vst1q_u8(dst0 + cur + 16u, a1);
+                    vst1q_u8(dst0 + cur + 32u, a2);
+                    vst1q_u8(dst0 + cur + 48u, a3);
                 }
-                for (uint32_t j = j_start; j < num_src; ++j) {
-                    a0 = veorq_u8(a0, vld1q_u8(srcs[j] + cur));
-                    a1 = veorq_u8(a1, vld1q_u8(srcs[j] + cur + 16u));
-                    a2 = veorq_u8(a2, vld1q_u8(srcs[j] + cur + 32u));
-                    a3 = veorq_u8(a3, vld1q_u8(srcs[j] + cur + 48u));
+                for (; pos + 16u <= len; pos += 16u) {
+                    const size_t cur = offset + pos;
+                    uint8x16_t a0 = !first_batch
+                        ? vld1q_u8(dst0 + cur)
+                        : (col0_is_ones ? vld1q_u8(srcs[0] + cur) : vdupq_n_u8(0u));
+                    uint32_t j = j_beg;
+                    for (; j + 2u <= j_end; j += 2u) {
+                        a0 = neon_xor3(a0, vld1q_u8(srcs[j] + cur), vld1q_u8(srcs[j + 1u] + cur));
+                    }
+                    for (; j < j_end; ++j) {
+                        a0 = veorq_u8(a0, vld1q_u8(srcs[j] + cur));
+                    }
+                    vst1q_u8(dst0 + cur, a0);
                 }
-                vst1q_u8(dsts[0] + cur, a0);
-                vst1q_u8(dsts[0] + cur + 16u, a1);
-                vst1q_u8(dsts[0] + cur + 32u, a2);
-                vst1q_u8(dsts[0] + cur + 48u, a3);
-            }
-            for (; pos + 16u <= len; pos += 16u) {
-                const size_t cur = offset + pos;
-                uint8x16_t a0 = col0_is_ones ? vld1q_u8(srcs[0] + cur) : vdupq_n_u8(0u);
-                for (uint32_t j = j_start; j < num_src; ++j) {
-                    a0 = veorq_u8(a0, vld1q_u8(srcs[j] + cur));
+                for (; pos < len; ++pos) {
+                    const size_t cur = offset + pos;
+                    uint8_t a = !first_batch
+                        ? dst0[cur]
+                        : (col0_is_ones ? srcs[0][cur] : uint8_t{0});
+                    for (uint32_t j = j_beg; j < j_end; ++j) {
+                        a = static_cast<uint8_t>(a ^ srcs[j][cur]);
+                    }
+                    dst0[cur] = a;
                 }
-                vst1q_u8(dsts[0] + cur, a0);
-            }
-            for (; pos < len; ++pos) {
-                const size_t cur = offset + pos;
-                uint8_t a = col0_is_ones ? srcs[0][cur] : uint8_t{0};
-                for (uint32_t j = j_start; j < num_src; ++j) a = static_cast<uint8_t>(a ^ srcs[j][cur]);
-                dsts[0][cur] = a;
-            }
+                first_batch = false;
+                jb = j_end;
+            } while (jb < num_src);
             (void)row_major_mat;
             return;
         } else {

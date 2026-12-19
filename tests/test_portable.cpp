@@ -3696,62 +3696,84 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
             }
         }
 
-        // Direct GF(2^16) L2-bounded encode + merged decode (planar & interleaved, P_0 surviving & lost)
-        for (bool planar : {false, true}) {
-            ScheduleConfig sc{};
-            sc.N = 20u;
-            sc.K = 16u;
-            sc.M = 4u;
-            sc.family = CodecFamily::Regime0_AffineGFNI;
-            sc.symbol_bits = 16u;
-            sc.num_threads = 2u;
-            sc.chunk_bytes = 4096u;
-            sc.use_planar_layout = planar;
-            const size_t S = 1090u;  // non-64B even tail!
+        // Direct GF(2^16) L2-bounded encode + merged decode (planar & interleaved, P_0 surviving & lost,
+        // both small K=16<=64 and large multi-tile K=260>64).
+        struct Direct16Case { uint32_t K; uint32_t M; size_t S; uint32_t chunk; };
+        const Direct16Case d16_cases[] = {
+            {16u, 4u, 1090u, 4096u},
+            {260u, 4u, 1538u, 512u},
+        };
+        for (const auto& dc : d16_cases) {
+            const uint32_t N = dc.K + dc.M;
+            for (bool planar : {false, true}) {
+                ScheduleConfig sc{};
+                sc.N = N;
+                sc.K = dc.K;
+                sc.M = dc.M;
+                sc.family = CodecFamily::Regime0_AffineGFNI;
+                sc.symbol_bits = 16u;
+                sc.num_threads = 2u;
+                sc.chunk_bytes = dc.chunk;
+                sc.use_planar_layout = planar;
+                const size_t S = dc.S;
 
-            auto ref_c = make_portable_codec(sc, CHEETAH_ISA_SCALAR);
-            std::vector<AlignedBuf> orig(20u);
-            std::vector<const uint8_t*> d_ptrs(16u);
-            std::vector<uint8_t*> p_ref(4u);
-            for (uint32_t i = 0u; i < 20u; ++i) {
-                orig[i] = AlignedBuf(S);
-                if (i < 16u) { rng.fill(orig[i].ptr, S); d_ptrs[i] = orig[i].ptr; }
-                else p_ref[i - 16u] = orig[i].ptr;
-            }
-            CodecWorkspace rws;
-            rws.ensure(ref_c->workspace_bytes(S), false, false);
-            CHECK_TRUE(ref_c->encode(d_ptrs.data(), p_ref.data(), S, rws, nullptr) == CodecStatus::Ok,
-                       "Direct16 ref encode");
+                auto ref_c = make_portable_codec(sc, CHEETAH_ISA_SCALAR);
+                std::vector<AlignedBuf> orig(N);
+                std::vector<const uint8_t*> d_ptrs(dc.K);
+                std::vector<uint8_t*> p_ref(dc.M);
+                for (uint32_t i = 0u; i < N; ++i) {
+                    orig[i] = AlignedBuf(S);
+                    if (i < dc.K) { rng.fill(orig[i].ptr, S); d_ptrs[i] = orig[i].ptr; }
+                    else p_ref[i - dc.K] = orig[i].ptr;
+                }
+                CodecWorkspace rws;
+                rws.ensure(ref_c->workspace_bytes(S), false, false);
+                CHECK_TRUE(ref_c->encode(d_ptrs.data(), p_ref.data(), S, rws, nullptr) == CodecStatus::Ok,
+                           "Direct16 ref encode");
 
-            for (size_t idx = 1u; idx < isas.size(); ++idx) {
-                auto c = make_portable_codec(sc, isas[idx].isa);
-                CodecWorkspace ws;
-                ws.ensure(c->workspace_bytes(S), false, false);
-                for (bool lose_p0 : {false, true}) {
-                    for (uint32_t ed : {1u, 2u, 3u, 4u}) {
-                        if (lose_p0 && ed == 4u) continue;
-                        std::vector<AlignedBuf> cur(20u);
-                        std::vector<uint8_t*> ptrs(20u);
-                        std::vector<uint8_t> mask(20u, 0u);
-                        for (uint32_t i = 0u; i < 20u; ++i) {
-                            cur[i] = AlignedBuf(S);
-                            std::memcpy(cur[i].ptr, orig[i].ptr, S);
-                            ptrs[i] = cur[i].ptr;
-                        }
-                        for (uint32_t e = 0u; e < ed; ++e) {
-                            mask[e * 3u] = 1u;
-                            std::memset(cur[e * 3u].ptr, 0xAA, S);
-                        }
-                        if (lose_p0) {
-                            mask[16u] = 1u;
-                            std::memset(cur[16u].ptr, 0xBB, S);
-                        }
-                        CHECK_TRUE(c->decode(ptrs.data(), mask.data(), S, ws, pool.get(),
-                                             DecodeMode::RecoverAllErased) == CodecStatus::Ok,
-                                   "Direct16 merged decode failed");
-                        for (uint32_t i = 0u; i < 20u; ++i) {
-                            CHECK_TRUE(std::memcmp(cur[i].ptr, orig[i].ptr, S) == 0,
-                                       "Direct16 merged decode mismatch");
+                for (size_t idx = 1u; idx < isas.size(); ++idx) {
+                    auto c = make_portable_codec(sc, isas[idx].isa);
+                    CodecWorkspace ws;
+                    ws.ensure(c->workspace_bytes(S), false, false);
+                    std::vector<AlignedBuf> p_got(dc.M);
+                    std::vector<uint8_t*> p_got_ptrs(dc.M);
+                    for (uint32_t r = 0u; r < dc.M; ++r) {
+                        p_got[r] = AlignedBuf(S);
+                        p_got_ptrs[r] = p_got[r].ptr;
+                    }
+                    CHECK_TRUE(c->encode(d_ptrs.data(), p_got_ptrs.data(), S, ws, pool.get()) == CodecStatus::Ok,
+                               "Direct16 opt encode failed");
+                    for (uint32_t r = 0u; r < dc.M; ++r) {
+                        CHECK_TRUE(std::memcmp(p_got[r].ptr, orig[dc.K + r].ptr, S) == 0,
+                                   "Direct16 opt encode mismatch");
+                    }
+                    for (bool lose_p0 : {false, true}) {
+                        for (uint32_t ed : {1u, 2u, 3u, 4u}) {
+                            if (lose_p0 && ed == dc.M) continue;
+                            std::vector<AlignedBuf> cur(N);
+                            std::vector<uint8_t*> ptrs(N);
+                            std::vector<uint8_t> mask(N, 0u);
+                            for (uint32_t i = 0u; i < N; ++i) {
+                                cur[i] = AlignedBuf(S);
+                                std::memcpy(cur[i].ptr, orig[i].ptr, S);
+                                ptrs[i] = cur[i].ptr;
+                            }
+                            for (uint32_t e = 0u; e < ed; ++e) {
+                                const uint32_t di = (e * 61u) % dc.K;
+                                mask[di] = 1u;
+                                std::memset(cur[di].ptr, 0xAA, S);
+                            }
+                            if (lose_p0) {
+                                mask[dc.K] = 1u;
+                                std::memset(cur[dc.K].ptr, 0xBB, S);
+                            }
+                            CHECK_TRUE(c->decode(ptrs.data(), mask.data(), S, ws, pool.get(),
+                                                 DecodeMode::RecoverAllErased) == CodecStatus::Ok,
+                                       "Direct16 merged decode failed");
+                            for (uint32_t i = 0u; i < N; ++i) {
+                                CHECK_TRUE(std::memcmp(cur[i].ptr, orig[i].ptr, S) == 0,
+                                           "Direct16 merged decode mismatch");
+                            }
                         }
                     }
                 }
