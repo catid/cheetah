@@ -517,7 +517,20 @@ int main(int argc, char** argv) {
         {"cheetah_direct", "AVX2_GFNI",   CHEETAH_ENGINE_DIRECT, CHEETAH_ISA_AVX2_GFNI},
         {"cheetah_direct", "AVX2",        CHEETAH_ENGINE_DIRECT, CHEETAH_ISA_AVX2},
         {"cheetah_auto",   "AVX2",        CHEETAH_ENGINE_AUTO,   CHEETAH_ISA_AVX2},
+        {"cheetah_direct", "NEON",        CHEETAH_ENGINE_DIRECT, CHEETAH_ISA_NEON},
+        {"cheetah_auto",   "NEON",        CHEETAH_ENGINE_AUTO,   CHEETAH_ISA_NEON},
     };
+    const CheetahTier scalar_fallback_tiers[] = {
+        {"cheetah_direct", "SCALAR",      CHEETAH_ENGINE_DIRECT, CHEETAH_ISA_SCALAR},
+        {"cheetah_auto",   "SCALAR",      CHEETAH_ENGINE_AUTO,   CHEETAH_ISA_SCALAR},
+    };
+    bool has_any_simd_tier = false;
+    for (const auto& ct : cheetah_tiers) {
+        if (cheetah_internal::isa_is_available(ct.isa)) {
+            has_any_simd_tier = true;
+            break;
+        }
+    }
 
 #if CHEETAH_BENCH_HAS_ISAL
     const IsalTier isal_tiers[] = {
@@ -610,10 +623,19 @@ int main(int argc, char** argv) {
                 // -----------------------------------------------------------------
                 // 1. Benchmark Cheetah across available ISA tiers
                 // -----------------------------------------------------------------
-                for (const auto& ct : cheetah_tiers) {
+                const CheetahTier* active_tiers =
+                    has_any_simd_tier ? cheetah_tiers : scalar_fallback_tiers;
+                const size_t active_tier_cnt =
+                    has_any_simd_tier ? (sizeof(cheetah_tiers) / sizeof(cheetah_tiers[0]))
+                                      : (sizeof(scalar_fallback_tiers) / sizeof(scalar_fallback_tiers[0]));
+                for (size_t ti = 0u; ti < active_tier_cnt; ++ti) {
+                    const auto& ct = active_tiers[ti];
                     if (!cheetah_internal::isa_is_available(ct.isa)) continue;
-                    // For MT, limit ISA sweep to AVX512_GFNI and AVX2 so runtime stays crisp.
-                    if (nt > 1u && ct.isa != CHEETAH_ISA_AVX512_GFNI && ct.isa != CHEETAH_ISA_AVX2) continue;
+                    // For MT, limit ISA sweep to primary host tiers so runtime stays crisp.
+                    if (nt > 1u && ct.isa != CHEETAH_ISA_AVX512_GFNI && ct.isa != CHEETAH_ISA_AVX2 &&
+                        ct.isa != CHEETAH_ISA_NEON && ct.isa != CHEETAH_ISA_SCALAR) {
+                        continue;
+                    }
 
                     if (nt > 1u) set_thread_cpus(mt_cpus);
                     CheetahOptions opts = cheetah_options_default();
@@ -1128,6 +1150,10 @@ int main(int argc, char** argv) {
     }
 
     if (csv_fp) std::fclose(csv_fp);
+    if (all_rows.empty()) {
+        std::fprintf(stderr, "ERROR: 10+6 shootout executed zero codec rows!\n");
+        return 1;
+    }
     std::printf("\nALL 10+6 SHOOTOUT VERIFICATIONS & TIMINGS PASSED.\n");
     return 0;
 }

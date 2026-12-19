@@ -550,22 +550,26 @@ int run_prepared_decode_bench(const Config& cfg) {
 
     CodecWorkspace encode_ws = make_workspace(*codec, S, /*use_hugepage=*/false, /*populate=*/true);
 
-    std::vector<AlignedBuffer> orig_bufs(K);
-    std::vector<AlignedBuffer> par_bufs(R);
-    std::vector<AlignedBuffer> rec_bufs(E);
+    // Allocate contiguous 64B-aligned slabs (matching standard decode bench) so 64 KiB-page
+    // kernels (e.g. Linux ARM64 64K) do not create K separate 64 KiB mmap VMAs / TLB entries!
+    size_t orig_slab_bytes = 0u, par_slab_bytes = 0u;
+    if (!cheetah_core::checked_mul_sz(static_cast<size_t>(K), S, orig_slab_bytes) ||
+        !cheetah_core::checked_mul_sz(static_cast<size_t>(R), S, par_slab_bytes)) {
+        std::fprintf(stderr, "ERROR: prepared_decode slab size overflow\n");
+        return 2;
+    }
+    AlignedBuffer orig_slab = allocate_aligned_buffer(orig_slab_bytes, true, true);
+    AlignedBuffer par_slab = allocate_aligned_buffer(par_slab_bytes, true, true);
+    AlignedBuffer rec_slab = allocate_aligned_buffer(rec_slab_bytes, true, true);
     std::vector<const uint8_t*> orig_ptrs(K);
     std::vector<uint8_t*> par_ptrs(R);
     for (uint32_t i = 0u; i < K; ++i) {
-        orig_bufs[i] = allocate_aligned_buffer(S, false, true);
-        fill_deterministic(orig_bufs[i].ptr, S, cfg.seed + i * 31u);
-        orig_ptrs[i] = orig_bufs[i].ptr;
+        uint8_t* p = orig_slab.ptr + static_cast<size_t>(i) * S;
+        fill_deterministic(p, S, cfg.seed + i * 31u);
+        orig_ptrs[i] = p;
     }
     for (uint32_t r = 0u; r < R; ++r) {
-        par_bufs[r] = allocate_aligned_buffer(S, false, true);
-        par_ptrs[r] = par_bufs[r].ptr;
-    }
-    for (uint32_t e = 0u; e < E; ++e) {
-        rec_bufs[e] = allocate_aligned_buffer(S, false, true);
+        par_ptrs[r] = par_slab.ptr + static_cast<size_t>(r) * S;
     }
 
     if (codec->encode(orig_ptrs.data(), par_ptrs.data(), S, encode_ws, pool.get()) != CodecStatus::Ok) {
@@ -575,11 +579,11 @@ int run_prepared_decode_bench(const Config& cfg) {
 
     std::vector<uint8_t> mask(N, 0u);
     std::vector<uint8_t*> shards(N, nullptr);
-    for (uint32_t i = 0u; i < K; ++i) shards[i] = orig_bufs[i].ptr;
-    for (uint32_t r = 0u; r < R; ++r) shards[K + r] = par_bufs[r].ptr;
+    for (uint32_t i = 0u; i < K; ++i) shards[i] = orig_slab.ptr + static_cast<size_t>(i) * S;
+    for (uint32_t r = 0u; r < R; ++r) shards[K + r] = par_ptrs[r];
     for (uint32_t e = 0u; e < E; ++e) {
         mask[e] = 1u;
-        shards[e] = rec_bufs[e].ptr;
+        shards[e] = rec_slab.ptr + static_cast<size_t>(e) * S;
     }
 
     SharedDecodePlan shared_plan;
@@ -600,14 +604,15 @@ int run_prepared_decode_bench(const Config& cfg) {
     }
 
     if (cfg.verify) {
-        for (uint32_t e = 0u; e < E; ++e) std::memset(rec_bufs[e].ptr, 0xCC, S);
+        std::memset(rec_slab.ptr, 0xCC, rec_slab_bytes);
         if (codec->execute_repair_plan(*shared_plan, shards.data(), S, repair_ws, pool.get()) !=
             CodecStatus::Ok) {
             std::fprintf(stderr, "ERROR: execute_repair_plan failed\n");
             return 1;
         }
         for (uint32_t e = 0u; e < E; ++e) {
-            if (std::memcmp(rec_bufs[e].ptr, orig_bufs[e].ptr, S) != 0) {
+            if (std::memcmp(rec_slab.ptr + static_cast<size_t>(e) * S,
+                            orig_slab.ptr + static_cast<size_t>(e) * S, S) != 0) {
                 std::fprintf(stderr, "ERROR: prepared_decode mismatch on shard %u\n", e);
                 return 1;
             }

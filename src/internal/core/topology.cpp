@@ -1461,30 +1461,104 @@ void AlignedBuffer::reset() noexcept {
     hugepage_advised = false;
 }
 
+namespace {
+
+size_t query_runtime_page_size() noexcept {
+    constexpr size_t kFallbackPageSize = 4096u;
+    static std::atomic<size_t> s_page_size{0u};
+    if (const size_t hit = s_page_size.load(std::memory_order_relaxed); hit != 0u) {
+        return hit;
+    }
+    size_t psz = kFallbackPageSize;
+#if !defined(_WIN32) && defined(_SC_PAGESIZE)
+    const long raw = ::sysconf(_SC_PAGESIZE);
+    if (raw > 0) {
+        const size_t cand = static_cast<size_t>(raw);
+        if (cand >= 4096u && (cand & (cand - 1u)) == 0u) {
+            psz = cand;
+        }
+    }
+#endif
+    s_page_size.store(psz, std::memory_order_relaxed);
+    return psz;
+}
+
+#if defined(__linux__)
+size_t query_linux_thp_pmd_size(size_t base_page_size) noexcept {
+    constexpr size_t kDefaultHugeSize = 2ULL * 1024ULL * 1024ULL;
+    constexpr size_t kMaxSupportedPmdAlign = 1ULL * 1024ULL * 1024ULL * 1024ULL;
+    static std::atomic<size_t> s_pmd_size{0u};
+    if (const size_t hit = s_pmd_size.load(std::memory_order_relaxed); hit != 0u) {
+        return hit;
+    }
+    size_t pmd = std::max<size_t>(kDefaultHugeSize, base_page_size);
+    if (FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", "r")) {
+        char buf[64]{};
+        if (std::fgets(buf, sizeof(buf), f) != nullptr) {
+            unsigned long long val = 0ULL;
+            const char* p = buf;
+            while (*p == ' ' || *p == '\t') ++p;
+            bool any_digit = false;
+            while (*p >= '0' && *p <= '9') {
+                any_digit = true;
+                const unsigned long long d = static_cast<unsigned long long>(*p - '0');
+                if (val > (std::numeric_limits<unsigned long long>::max() - d) / 10ULL) {
+                    any_digit = false;
+                    break;
+                }
+                val = val * 10ULL + d;
+                ++p;
+            }
+            if (any_digit && val >= static_cast<unsigned long long>(pmd) &&
+                val <= static_cast<unsigned long long>(kMaxSupportedPmdAlign) &&
+                (val & (val - 1ULL)) == 0ULL) {
+                pmd = static_cast<size_t>(val);
+            }
+        }
+        std::fclose(f);
+    }
+    s_pmd_size.store(pmd, std::memory_order_relaxed);
+    return pmd;
+}
+#endif
+
+}  // namespace
+
 AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool populate) {
     AlignedBuffer buf{};
     if (size_bytes == 0) {
         return buf;
     }
 
-    constexpr size_t kPageSize = 4096;
+    const size_t page_size = query_runtime_page_size();
 #if defined(__linux__)
-    constexpr size_t kHugePageSize = 2ULL * 1024ULL * 1024ULL;
-    if (size_bytes > (static_cast<size_t>(-1) - 2u * kHugePageSize)) {
+    constexpr size_t kMinContigHugeSize = 2ULL * 1024ULL * 1024ULL;
+    const size_t contig_huge_size = std::max<size_t>(kMinContigHugeSize, page_size);
+    const size_t pmd_huge_size = use_hugepage ? query_linux_thp_pmd_size(page_size) : contig_huge_size;
+    const size_t max_align_pad = std::max<size_t>(contig_huge_size, pmd_huge_size);
+    if (size_bytes > (static_cast<size_t>(-1) - 2u * max_align_pad)) {
         throw std::bad_alloc();
     }
-    const size_t rounded = (size_bytes + kPageSize - 1u) & ~(kPageSize - 1u);
+    const size_t rounded = (size_bytes + page_size - 1u) & ~(page_size - 1u);
 
-    if (use_hugepage && rounded >= kHugePageSize) {
-        const size_t hp_rounded = (size_bytes + kHugePageSize - 1u) & ~(kHugePageSize - 1u);
-        const size_t raw_len = hp_rounded + kHugePageSize;
+    if (use_hugepage && rounded >= contig_huge_size) {
+        // Round physical populated capacity up to 2 MiB (covering 4K PMD THP and ARM64 64K
+        // 32-page Contiguous-PTE / mTHP without wasting physical RAM on 512 MiB PMD kernels),
+        // while aligning the virtual base address to full `pmd_huge_size` whenever the
+        // allocation reaches `pmd_huge_size` (e.g. >= 32 MiB on 16K or >= 512 MiB on 64K).
+        const size_t hp_rounded = (size_bytes + contig_huge_size - 1u) & ~(contig_huge_size - 1u);
+        const size_t hp_align =
+            (pmd_huge_size > contig_huge_size && hp_rounded >= pmd_huge_size)
+                ? pmd_huge_size
+                : contig_huge_size;
+        const size_t raw_len = hp_rounded + hp_align;
         void* raw = mmap(nullptr, raw_len, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (raw == MAP_FAILED) {
             throw std::bad_alloc();
         }
         const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
-        const uintptr_t aligned_addr = (raw_addr + kHugePageSize - 1u) & ~(kHugePageSize - 1u);
+        const uintptr_t aligned_addr = (raw_addr + hp_align - 1u) & ~(hp_align - 1u);
         auto* aligned_ptr = reinterpret_cast<uint8_t*>(aligned_addr);
 
         bool advised = false;
@@ -1492,7 +1566,7 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
         advised = (madvise(aligned_ptr, hp_rounded, MADV_HUGEPAGE) == 0);
 # endif
         if (populate) {
-            for (size_t off = 0; off < hp_rounded; off += kPageSize) {
+            for (size_t off = 0; off < hp_rounded; off += page_size) {
                 volatile uint8_t* p = aligned_ptr + off;
                 *p = 0;
             }
@@ -1539,18 +1613,18 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
     return buf;
 #else
     (void)use_hugepage;
-    if (size_bytes > (static_cast<size_t>(-1) - kPageSize)) {
+    if (size_bytes > (static_cast<size_t>(-1) - page_size)) {
         throw std::bad_alloc();
     }
-    const size_t rounded = (size_bytes + kPageSize - 1u) & ~(kPageSize - 1u);
+    const size_t rounded = (size_bytes + page_size - 1u) & ~(page_size - 1u);
     void* raw = nullptr;
 # if defined(_WIN32)
-    raw = _aligned_malloc(rounded, kPageSize);
+    raw = _aligned_malloc(rounded, page_size);
     if (!raw) {
         throw std::bad_alloc();
     }
 # else
-    if (posix_memalign(&raw, kPageSize, rounded) != 0 || !raw) {
+    if (posix_memalign(&raw, page_size, rounded) != 0 || !raw) {
         throw std::bad_alloc();
     }
 # endif
