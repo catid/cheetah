@@ -1,3 +1,4 @@
+#include <new>
 // Strictly pure-POD 512-bit AVX-512F/BW/VL + GFNI leaf kernels for Cheetah Shard-EC.
 // ZERO STL headers, ZERO COMDATs (-fno-exceptions), ZERO static constructors (.init_array),
 // ZERO inner-loop ZMM/YMM stack spills.
@@ -3909,6 +3910,396 @@ CHEETAH_NOINLINE void r2_bfly_gf16_avx512(uint8_t* __restrict lo,
     }
 }
 
+
+// ============================================================================
+// Guarded High-Rate Cantor GF(2^16) (alpha = 0x20, planar 64B ALTMAP) Fast Paths
+// All large temporaries live strictly in caller-validated workspace (`0` stack ZMM arrays,
+// `0` hot-loop ZMM spills at both -O3 and -O2, leaf frames <= 608 B << 12,288 B).
+// ============================================================================
+
+struct alignas(64) PuPackedGf16_512 {
+    __m512i diag;
+    __m512i off;
+};
+
+static CHEETAH_FORCE_INLINE void pu_store_packed_gf16_0x20(
+    PuPackedGf16_512& dst, uint16_t x) noexcept {
+    const uint8_t k0 = static_cast<uint8_t>(x & 0xFFu);
+    const uint8_t k1 = static_cast<uint8_t>(x >> 8u);
+    const uint8_t k2 = static_cast<uint8_t>(k0 ^ k1);
+    const uint8_t k_off_lo = s_gf8_mul(0x20u, k1);
+    const __m256i d_lo = _mm256_set1_epi64x(static_cast<long long>(kGF256MulMat11D[k0]));
+    const __m256i d_hi = _mm256_set1_epi64x(static_cast<long long>(kGF256MulMat11D[k2]));
+    const __m256i o_lo = _mm256_set1_epi64x(static_cast<long long>(kGF256MulMat11D[k_off_lo]));
+    const __m256i o_hi = _mm256_set1_epi64x(static_cast<long long>(kGF256MulMat11D[k1]));
+    dst.diag = _mm512_inserti64x4(_mm512_castsi256_si512(d_lo), d_hi, 1);
+    dst.off  = _mm512_inserti64x4(_mm512_castsi256_si512(o_lo), o_hi, 1);
+}
+
+static CHEETAH_FORCE_INLINE void pu_sched_barrier4(
+    __m512i& a, __m512i& b, __m512i& c, __m512i& d) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+v"(a), "+v"(b), "+v"(c), "+v"(d));
+#else
+    (void)a; (void)b; (void)c; (void)d;
+#endif
+}
+
+static CHEETAH_FORCE_INLINE __m512i pu_mul_gf16_512(__m512i x, const PuPackedGf16_512& p) noexcept {
+    const __m512i y = _mm512_shuffle_i64x2(x, x, 0x4E);
+    return _mm512_xor_si512(gf256_mul_m512(x, p.diag), gf256_mul_m512(y, p.off));
+}
+
+static CHEETAH_FORCE_INLINE void pu_pair8_512(__m512i& a, __m512i& b, uint64_t mat) noexcept {
+    a = _mm512_xor_si512(a, gf256_mul_m512(b, _mm512_set1_epi64(static_cast<long long>(mat))));
+    b = _mm512_xor_si512(b, a);
+}
+
+static CHEETAH_FORCE_INLINE void pu_four8_512(
+    __m512i& a, __m512i& b, __m512i& c, __m512i& d,
+    uint64_t m2, uint64_t m1, uint64_t m3) noexcept {
+    pu_pair8_512(a, c, m2);
+    pu_pair8_512(b, d, m2);
+    pu_pair8_512(a, b, m1);
+    pu_pair8_512(c, d, m3);
+}
+
+static CHEETAH_FORCE_INLINE void pu_eight8_512(__m512i& v0, __m512i& v1, __m512i& v2, __m512i& v3,
+                                               __m512i& v4, __m512i& v5, __m512i& v6, __m512i& v7,
+                                               const uint64_t* __restrict t) noexcept {
+    const uint64_t m4 = t[4];
+    pu_pair8_512(v0, v4, m4);
+    pu_pair8_512(v1, v5, m4);
+    pu_pair8_512(v2, v6, m4);
+    pu_pair8_512(v3, v7, m4);
+    pu_four8_512(v0, v1, v2, v3, t[2], t[1], t[3]);
+    pu_four8_512(v4, v5, v6, v7, t[6], t[5], t[7]);
+}
+
+struct alignas(64) PuRational32Avx512Scratch {
+    __m512i          del[32][16];     // 32 KiB
+    __m512i          coeff[32][16];   // 32 KiB
+    __m512i          tmp[16][32];     // 32 KiB
+    __m512i          v[4][16][8];     // 32 KiB
+    PuPackedGf16_512 w[32 * 32];      // 128 KiB: [(i/4)*32*4 + j*4 + (i%4)]
+    PuPackedGf16_512 sc[1024];        // 128 KiB
+    PuPackedGf16_512 hi[4][5];        // 2,560 B
+    uint64_t         tw[1024];        // 8 KiB
+    uint8_t          levels[4];       // 4 B
+};
+static_assert(sizeof(PuRational32Avx512Scratch) == 404032u && sizeof(PuRational32Avx512Scratch) <= 524288u, "404,032 B fits >5x inside 2 MiB delta_tile_slab");
+
+CHEETAH_NOINLINE static void pu_rat32_w_delta_4x4(
+    PuRational32Avx512Scratch* __restrict s, uint32_t P) noexcept {
+    for (uint32_t i = 0u; i < 32u; i += 4u) {
+        const PuPackedGf16_512* c = s->w + i * 32u;
+        uint32_t a = 0u;
+        for (; a + 4u <= P; a += 4u) {
+            __m512i acc00 = _mm512_setzero_si512(), acc01 = _mm512_setzero_si512();
+            __m512i acc02 = _mm512_setzero_si512(), acc03 = _mm512_setzero_si512();
+            __m512i acc10 = _mm512_setzero_si512(), acc11 = _mm512_setzero_si512();
+            __m512i acc12 = _mm512_setzero_si512(), acc13 = _mm512_setzero_si512();
+            __m512i acc20 = _mm512_setzero_si512(), acc21 = _mm512_setzero_si512();
+            __m512i acc22 = _mm512_setzero_si512(), acc23 = _mm512_setzero_si512();
+            __m512i acc30 = _mm512_setzero_si512(), acc31 = _mm512_setzero_si512();
+            __m512i acc32 = _mm512_setzero_si512(), acc33 = _mm512_setzero_si512();
+
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                const __m512i x0 = s->del[j][a + 0u];
+                const __m512i x1 = s->del[j][a + 1u];
+                const __m512i x2 = s->del[j][a + 2u];
+                const __m512i x3 = s->del[j][a + 3u];
+                const __m512i sw0 = _mm512_shuffle_i64x2(x0, x0, 0x4E);
+                const __m512i sw1 = _mm512_shuffle_i64x2(x1, x1, 0x4E);
+                const __m512i sw2 = _mm512_shuffle_i64x2(x2, x2, 0x4E);
+                const __m512i sw3 = _mm512_shuffle_i64x2(x3, x3, 0x4E);
+
+                {
+                    const __m512i td = c[j * 4u + 0u].diag;
+                    const __m512i to = c[j * 4u + 0u].off;
+                    acc00 = _mm512_xor_si512(acc00, _mm512_xor_si512(gf256_mul_m512(x0, td), gf256_mul_m512(sw0, to)));
+                    acc01 = _mm512_xor_si512(acc01, _mm512_xor_si512(gf256_mul_m512(x1, td), gf256_mul_m512(sw1, to)));
+                    acc02 = _mm512_xor_si512(acc02, _mm512_xor_si512(gf256_mul_m512(x2, td), gf256_mul_m512(sw2, to)));
+                    acc03 = _mm512_xor_si512(acc03, _mm512_xor_si512(gf256_mul_m512(x3, td), gf256_mul_m512(sw3, to)));
+                    pu_sched_barrier4(acc00, acc01, acc02, acc03);
+                }
+                {
+                    const __m512i td = c[j * 4u + 1u].diag;
+                    const __m512i to = c[j * 4u + 1u].off;
+                    acc10 = _mm512_xor_si512(acc10, _mm512_xor_si512(gf256_mul_m512(x0, td), gf256_mul_m512(sw0, to)));
+                    acc11 = _mm512_xor_si512(acc11, _mm512_xor_si512(gf256_mul_m512(x1, td), gf256_mul_m512(sw1, to)));
+                    acc12 = _mm512_xor_si512(acc12, _mm512_xor_si512(gf256_mul_m512(x2, td), gf256_mul_m512(sw2, to)));
+                    acc13 = _mm512_xor_si512(acc13, _mm512_xor_si512(gf256_mul_m512(x3, td), gf256_mul_m512(sw3, to)));
+                    pu_sched_barrier4(acc10, acc11, acc12, acc13);
+                }
+                {
+                    const __m512i td = c[j * 4u + 2u].diag;
+                    const __m512i to = c[j * 4u + 2u].off;
+                    acc20 = _mm512_xor_si512(acc20, _mm512_xor_si512(gf256_mul_m512(x0, td), gf256_mul_m512(sw0, to)));
+                    acc21 = _mm512_xor_si512(acc21, _mm512_xor_si512(gf256_mul_m512(x1, td), gf256_mul_m512(sw1, to)));
+                    acc22 = _mm512_xor_si512(acc22, _mm512_xor_si512(gf256_mul_m512(x2, td), gf256_mul_m512(sw2, to)));
+                    acc23 = _mm512_xor_si512(acc23, _mm512_xor_si512(gf256_mul_m512(x3, td), gf256_mul_m512(sw3, to)));
+                    pu_sched_barrier4(acc20, acc21, acc22, acc23);
+                }
+                {
+                    const __m512i td = c[j * 4u + 3u].diag;
+                    const __m512i to = c[j * 4u + 3u].off;
+                    acc30 = _mm512_xor_si512(acc30, _mm512_xor_si512(gf256_mul_m512(x0, td), gf256_mul_m512(sw0, to)));
+                    acc31 = _mm512_xor_si512(acc31, _mm512_xor_si512(gf256_mul_m512(x1, td), gf256_mul_m512(sw1, to)));
+                    acc32 = _mm512_xor_si512(acc32, _mm512_xor_si512(gf256_mul_m512(x2, td), gf256_mul_m512(sw2, to)));
+                    acc33 = _mm512_xor_si512(acc33, _mm512_xor_si512(gf256_mul_m512(x3, td), gf256_mul_m512(sw3, to)));
+                    pu_sched_barrier4(acc30, acc31, acc32, acc33);
+                }
+            }
+
+            s->coeff[i + 0u][a + 0u] = acc00; s->coeff[i + 0u][a + 1u] = acc01;
+            s->coeff[i + 0u][a + 2u] = acc02; s->coeff[i + 0u][a + 3u] = acc03;
+            s->coeff[i + 1u][a + 0u] = acc10; s->coeff[i + 1u][a + 1u] = acc11;
+            s->coeff[i + 1u][a + 2u] = acc12; s->coeff[i + 1u][a + 3u] = acc13;
+            s->coeff[i + 2u][a + 0u] = acc20; s->coeff[i + 2u][a + 1u] = acc21;
+            s->coeff[i + 2u][a + 2u] = acc22; s->coeff[i + 2u][a + 3u] = acc23;
+            s->coeff[i + 3u][a + 0u] = acc30; s->coeff[i + 3u][a + 1u] = acc31;
+            s->coeff[i + 3u][a + 2u] = acc32; s->coeff[i + 3u][a + 3u] = acc33;
+        }
+        for (; a < P; ++a) {
+            __m512i acc0 = _mm512_setzero_si512(), acc1 = _mm512_setzero_si512();
+            __m512i acc2 = _mm512_setzero_si512(), acc3 = _mm512_setzero_si512();
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                const __m512i x0 = s->del[j][a];
+                const __m512i sw0 = _mm512_shuffle_i64x2(x0, x0, 0x4E);
+                acc0 = _mm512_xor_si512(acc0, _mm512_xor_si512(gf256_mul_m512(x0, c[j * 4u + 0u].diag), gf256_mul_m512(sw0, c[j * 4u + 0u].off)));
+                acc1 = _mm512_xor_si512(acc1, _mm512_xor_si512(gf256_mul_m512(x0, c[j * 4u + 1u].diag), gf256_mul_m512(sw0, c[j * 4u + 1u].off)));
+                acc2 = _mm512_xor_si512(acc2, _mm512_xor_si512(gf256_mul_m512(x0, c[j * 4u + 2u].diag), gf256_mul_m512(sw0, c[j * 4u + 2u].off)));
+                acc3 = _mm512_xor_si512(acc3, _mm512_xor_si512(gf256_mul_m512(x0, c[j * 4u + 3u].diag), gf256_mul_m512(sw0, c[j * 4u + 3u].off)));
+            }
+            s->coeff[i + 0u][a] = acc0;
+            s->coeff[i + 1u][a] = acc1;
+            s->coeff[i + 2u][a] = acc2;
+            s->coeff[i + 3u][a] = acc3;
+        }
+    }
+}
+
+CHEETAH_NOINLINE static void pu_rat32_emit_group(
+    PuRational32Avx512Scratch* __restrict s,
+    uint32_t g,
+    void* const* __restrict y,
+    size_t off,
+    uint32_t P) noexcept {
+    const uint32_t nlev = s->levels[g];
+    for (uint32_t a = 0u; a < P; ++a) {
+        __m512i* c = s->tmp[a];
+        for (uint32_t j = 0u; j < 32u; ++j) c[j] = s->coeff[j][a];
+        for (uint32_t h = 1u, lev = 0u; lev < nlev; h <<= 1u, ++lev) {
+            const PuPackedGf16_512& h_tw = s->hi[g][lev];
+            for (uint32_t i = 0u; i < 32u; i += 2u * h) {
+                for (uint32_t k = 0u; k < h; ++k) {
+                    c[i + k] = _mm512_xor_si512(c[i + k], pu_mul_gf16_512(c[i + k + h], h_tw));
+                }
+            }
+        }
+    }
+
+    const uint32_t b_start = g * 256u;
+    const uint32_t b_end = b_start + 256u;
+    for (uint32_t b = b_start; b < b_end; b += 32u) {
+        const uint64_t tw16 = s->tw[b + 16u];
+        const uint64_t tw8  = s->tw[b + 8u];
+        const uint64_t tw24 = s->tw[b + 24u];
+        for (uint32_t a = 0u; a < P; ++a) {
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                __m512i x0 = s->tmp[a][j + 0u];
+                __m512i x1 = s->tmp[a][j + 8u];
+                __m512i x2 = s->tmp[a][j + 16u];
+                __m512i x3 = s->tmp[a][j + 24u];
+                pu_four8_512(x0, x1, x2, x3, tw16, tw8, tw24);
+                s->v[0][a][j] = x0;
+                s->v[1][a][j] = x1;
+                s->v[2][a][j] = x2;
+                s->v[3][a][j] = x3;
+            }
+        }
+
+        const uint32_t total_steps = 4u * P;
+        for (uint32_t k = 0u; k < 32u; k += 8u) {
+            const uint32_t k_blk = k >> 3u;
+            const uint64_t* tw_blk = s->tw + b + k;
+            for (uint32_t a = 0u; a < P; ++a) {
+                const uint32_t ahead = k_blk * P + a + 10u;
+                if (ahead < total_steps) {
+                    const uint32_t pf_row_base = b + (ahead / P) * 8u;
+                    const size_t pf_off = off + static_cast<size_t>(ahead % P) * 64u;
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        #if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(static_cast<uint8_t*>(y[pf_row_base + j]) + pf_off, 1, 3);
+#else
+                        _mm_prefetch(reinterpret_cast<const char*>(static_cast<uint8_t*>(y[pf_row_base + j]) + pf_off), _MM_HINT_T0);
+#endif
+                    }
+                }
+                __m512i* row = s->v[k_blk][a];
+                __m512i r0 = row[0], r1 = row[1], r2 = row[2], r3 = row[3];
+                __m512i r4 = row[4], r5 = row[5], r6 = row[6], r7 = row[7];
+                pu_eight8_512(r0, r1, r2, r3, r4, r5, r6, r7, tw_blk);
+
+                const size_t out_off = off + static_cast<size_t>(a) * 64u;
+                const uint32_t rb = b + k;
+                { uint8_t* d = static_cast<uint8_t*>(y[rb + 0u]) + out_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r0, s->sc[rb + 0u]), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(y[rb + 1u]) + out_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r1, s->sc[rb + 1u]), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(y[rb + 2u]) + out_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r2, s->sc[rb + 2u]), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(y[rb + 3u]) + out_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r3, s->sc[rb + 3u]), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(y[rb + 4u]) + out_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r4, s->sc[rb + 4u]), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(y[rb + 5u]) + out_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r5, s->sc[rb + 5u]), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(y[rb + 6u]) + out_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r6, s->sc[rb + 6u]), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(y[rb + 7u]) + out_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r7, s->sc[rb + 7u]), _mm512_loadu_si512(d))); }
+            }
+        }
+    }
+}
+
+CHEETAH_NOINLINE static void pu_rational32_gf16_avx512(
+    const PuRational32Plan* __restrict plan,
+    const PuUpdatePairPtrs* __restrict pairs,
+    void* const* __restrict recovery_data,
+    size_t slice_off,
+    size_t slice_bytes,
+    void* __restrict ws_scratch) noexcept {
+    auto* s = ::new (ws_scratch) PuRational32Avx512Scratch;
+    for (uint32_t j = 0u; j < 32u; ++j) {
+        const uint16_t* col = plan->w_col_major + j * 32u;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            pu_store_packed_gf16_0x20(s->w[(i >> 2u) * 32u * 4u + j * 4u + (i & 3u)], col[i]);
+        }
+    }
+    for (uint32_t r = 0u; r < 1024u; ++r) {
+        pu_store_packed_gf16_0x20(s->sc[r], plan->sc[r]);
+        s->tw[r] = kGF256MulMat11D[plan->tw_idx[r]];
+    }
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        s->levels[g] = plan->levels[g];
+        for (uint32_t lev = 0u; lev < 5u; ++lev) {
+            pu_store_packed_gf16_0x20(s->hi[g][lev], plan->hi[g][lev]);
+        }
+    }
+
+    const size_t slice_end = slice_off + slice_bytes;
+    for (size_t off = slice_off; off < slice_end; off += 1024u) {
+        const uint32_t rem_pkts = static_cast<uint32_t>((slice_end - off) >> 6u);
+        const uint32_t P = (rem_pkts < 16u) ? rem_pkts : 16u;
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            const uint8_t* a = pairs[j].old_ptr + off;
+            const uint8_t* b = pairs[j].new_ptr + off;
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#elif defined(__GNUC__)
+#pragma GCC unroll 4
+#endif
+            for (uint32_t k = 0u; k < P; ++k) {
+                s->del[j][k] = _mm512_xor_si512(
+                    _mm512_loadu_si512(a + static_cast<size_t>(k) * 64u),
+                    _mm512_loadu_si512(b + static_cast<size_t>(k) * 64u));
+            }
+        }
+        pu_rat32_w_delta_4x4(s, P);
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            pu_rat32_emit_group(s, g, recovery_data, off, P);
+        }
+    }
+}
+
+struct alignas(64) PuCompact64Avx512Scratch {
+    __m512i          v[4][64];        // 16 KiB
+    __m512i          scratch[64];     // 4 KiB (replaces 4 KiB stack array!)
+    PuPackedGf16_512 inv[64];         // 8 KiB
+    PuPackedGf16_512 scale0;          // 128 B
+    uint64_t         tw[64];          // 512 B
+};
+static_assert(sizeof(PuCompact64Avx512Scratch) == 29312u && sizeof(PuCompact64Avx512Scratch) <= 65536u, "29,312 B fits inside 64 KiB coeff_panel");
+
+CHEETAH_NOINLINE static void pu_compact64_gf16_avx512(
+    const PuCompact64Plan* __restrict plan,
+    const PuUpdatePairPtrs* __restrict pairs,
+    uint32_t num_updates,
+    void* const* __restrict recovery_data,
+    size_t slice_off,
+    size_t slice_bytes,
+    void* __restrict ws_scratch) noexcept {
+    auto* s = ::new (ws_scratch) PuCompact64Avx512Scratch;
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        pu_store_packed_gf16_0x20(s->inv[i], plan->inv[i]);
+        s->tw[i]  = kGF256MulMat11D[plan->tw_idx[i]];
+    }
+    pu_store_packed_gf16_0x20(s->scale0, plan->scale0);
+
+    const uint64_t tw_col[8] = {
+        0ULL, s->tw[8], s->tw[16], s->tw[24],
+        s->tw[32], s->tw[40], s->tw[48], s->tw[56],
+    };
+
+    const size_t slice_end = slice_off + slice_bytes;
+    for (size_t off = slice_off; off < slice_end; off += 256u) {
+        const uint32_t rem_pkts = static_cast<uint32_t>((slice_end - off) >> 6u);
+        const uint32_t P = (rem_pkts < 4u) ? rem_pkts : 4u;
+
+        for (uint32_t a = 0u; a < P; ++a) {
+            __m512i* va = s->v[a];
+            const __m512i z0 = _mm512_setzero_si512();
+            for (uint32_t j = 0u; j < 64u; ++j) va[j] = z0;
+
+            const size_t pkt_off = off + static_cast<size_t>(a) * 64u;
+            for (uint32_t j = 0u; j < num_updates; ++j) {
+                va[pairs[j].rel_idx] = _mm512_xor_si512(
+                    _mm512_loadu_si512(pairs[j].old_ptr + pkt_off),
+                    _mm512_loadu_si512(pairs[j].new_ptr + pkt_off));
+            }
+
+            // 64-point in-place inverse LCH-FFT over GF(2^16)
+            for (uint32_t h = 1u; h < 64u; h <<= 1u) {
+                for (uint32_t i = 0u; i < 64u; i += 2u * h) {
+                    const PuPackedGf16_512& tw_inv = s->inv[i + h];
+                    for (uint32_t j = i; j < i + h; ++j) {
+                        va[j + h] = _mm512_xor_si512(va[j + h], va[j]);
+                        va[j] = _mm512_xor_si512(va[j], pu_mul_gf16_512(va[j + h], tw_inv));
+                    }
+                }
+            }
+        }
+
+        // 64-point forward LCH-FFT at parity group n=0 (levels[0] == 0: pure GF(256) butterflies!)
+        for (uint32_t a = 0u; a < P; ++a) {
+            const __m512i* ga = s->v[a];
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                __m512i x0 = ga[j + 0u],  x1 = ga[j + 8u],  x2 = ga[j + 16u], x3 = ga[j + 24u];
+                __m512i x4 = ga[j + 32u], x5 = ga[j + 40u], x6 = ga[j + 48u], x7 = ga[j + 56u];
+                pu_eight8_512(x0, x1, x2, x3, x4, x5, x6, x7, tw_col);
+                s->scratch[j + 0u]  = x0; s->scratch[j + 8u]  = x1;
+                s->scratch[j + 16u] = x2; s->scratch[j + 24u] = x3;
+                s->scratch[j + 32u] = x4; s->scratch[j + 40u] = x5;
+                s->scratch[j + 48u] = x6; s->scratch[j + 56u] = x7;
+            }
+
+            const size_t pkt_off = off + static_cast<size_t>(a) * 64u;
+            const PuPackedGf16_512 sc0 = s->scale0;
+            for (uint32_t k = 0u; k < 64u; k += 8u) {
+                __m512i r0 = s->scratch[k + 0u], r1 = s->scratch[k + 1u];
+                __m512i r2 = s->scratch[k + 2u], r3 = s->scratch[k + 3u];
+                __m512i r4 = s->scratch[k + 4u], r5 = s->scratch[k + 5u];
+                __m512i r6 = s->scratch[k + 6u], r7 = s->scratch[k + 7u];
+                pu_eight8_512(r0, r1, r2, r3, r4, r5, r6, r7, s->tw + k);
+
+                { uint8_t* d = static_cast<uint8_t*>(recovery_data[k + 0u]) + pkt_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r0, sc0), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(recovery_data[k + 1u]) + pkt_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r1, sc0), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(recovery_data[k + 2u]) + pkt_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r2, sc0), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(recovery_data[k + 3u]) + pkt_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r3, sc0), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(recovery_data[k + 4u]) + pkt_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r4, sc0), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(recovery_data[k + 5u]) + pkt_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r5, sc0), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(recovery_data[k + 6u]) + pkt_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r6, sc0), _mm512_loadu_si512(d))); }
+                { uint8_t* d = static_cast<uint8_t*>(recovery_data[k + 7u]) + pkt_off; _mm512_storeu_si512(d, _mm512_xor_si512(pu_mul_gf16_512(r7, sc0), _mm512_loadu_si512(d))); }
+            }
+        }
+    }
+}
+
 static constexpr ShardECKernelTable kShardECAvx512GfniTable = {
     "AVX512_GFNI",
     &xor_and_or_reduce_avx512,
@@ -3954,6 +4345,8 @@ static constexpr ShardECKernelTable kShardECAvx512GfniTable = {
     &scale4_gf32_avx512,
     &r2_bfly_gf8_avx512,
     &r2_bfly_gf16_avx512,
+    &pu_rational32_gf16_avx512,
+    &pu_compact64_gf16_avx512,
 };
 
 }  // namespace

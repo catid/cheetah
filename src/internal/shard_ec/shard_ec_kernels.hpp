@@ -17,6 +17,27 @@
 
 namespace cheetah_core::shard_ec {
 
+struct PuUpdatePairPtrs {
+    const uint8_t* old_ptr;
+    const uint8_t* new_ptr;
+    uint32_t       rel_idx;
+    uint32_t       pad0;
+};
+
+struct PuRational32Plan {
+    uint16_t w_col_major[32 * 32]; // [j * 32 + i] for j in 0..31, i in 0..31
+    uint16_t sc[1024];             // [r] for r in 0..1023
+    uint16_t hi[4][5];             // [g][lev] for g in 0..3, lev in 0..4
+    uint8_t  tw_idx[1024];         // [b + j + h] low-byte twiddle in GF(256)
+    uint8_t  levels[4];            // [g] active tower-shift levels (0..5)
+};
+
+struct PuCompact64Plan {
+    uint16_t inv[64];              // [b + h] inverse-FFT GF(2^16) twiddles
+    uint16_t scale0;               // t / D(X) constant across 64-row parity coset
+    uint8_t  tw_idx[64];           // [j + h] forward-FFT GF(256) twiddles
+};
+
 struct ShardECKernelTable {
     const char* isa_name;
 
@@ -354,6 +375,25 @@ struct ShardECKernelTable {
                          uint8_t alpha,
                          bool planar_altmap,
                          bool inverse) noexcept = nullptr;
+
+    // Optional guarded high-rate Cantor GF(2^16) (alpha = 0x20, planar 64B ALTMAP) parity-update
+    // fast paths reusing caller workspace (0 stack temporaries, 0 hot-path allocations):
+    //   1) pu_rational32_gf16: U=32 scattered updates -> R=1024 parities (S % 64 == 0)
+    //   2) pu_compact64_gf16:  U<=64 updates inside one aligned 64-point coset -> R=64 parities (S % 64 == 0)
+    void (*pu_rational32_gf16)(const PuRational32Plan* __restrict plan,
+                               const PuUpdatePairPtrs* __restrict pairs,
+                               void* const* __restrict recovery_data,
+                               size_t slice_off,
+                               size_t slice_bytes,
+                               void* __restrict ws_scratch) noexcept = nullptr;
+
+    void (*pu_compact64_gf16)(const PuCompact64Plan* __restrict plan,
+                              const PuUpdatePairPtrs* __restrict pairs,
+                              uint32_t num_updates,
+                              void* const* __restrict recovery_data,
+                              size_t slice_off,
+                              size_t slice_bytes,
+                              void* __restrict ws_scratch) noexcept = nullptr;
 };
 
 // Per-ISA kernel table getters (implemented in isolated leaf TUs).

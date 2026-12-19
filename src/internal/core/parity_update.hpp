@@ -11,6 +11,7 @@
 
 #include "cheetah.h"
 #include "core/codec_api.hpp"
+#include "core/update_layout.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
 namespace cheetah_core::parity_update {
@@ -113,6 +114,29 @@ void pu_kt_mac_rmw_4out_wide(const ShardECWireDescriptor& desc,
                              uint32_t num_src,
                              const uint32_t* row_major_mat,
                              size_t len) noexcept;
+bool pu_try_guarded_cantor_gf16(const ShardECWireDescriptor& desc,
+                                const shard_ec::ShardECKernelTable& kt,
+                                const UpdateWorkspaceView& ws_view,
+                                const uint8_t* col_cache,
+                                size_t col_cache_bytes,
+                                uint32_t R,
+                                uint32_t num_updates,
+                                const CheetahParityUpdate* updates,
+                                void* const* recovery_data,
+                                size_t slice_bytes) noexcept;
+void pu_kt_compact64_gf16(const shard_ec::ShardECKernelTable& kt,
+                          const shard_ec::PuCompact64Plan* plan,
+                          const shard_ec::PuUpdatePairPtrs* pairs,
+                          uint32_t num_updates,
+                          void* const* recovery_data,
+                          size_t slice_bytes,
+                          void* ws_scratch) noexcept;
+void pu_kt_rational32_gf16(const shard_ec::ShardECKernelTable& kt,
+                           const shard_ec::PuRational32Plan* plan,
+                           const shard_ec::PuUpdatePairPtrs* pairs,
+                           void* const* recovery_data,
+                           size_t slice_bytes,
+                           void* ws_scratch) noexcept;
 }  // namespace detail_pu_leaf
 
 }  // namespace cheetah_core::parity_update

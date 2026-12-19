@@ -120,6 +120,33 @@ CheetahCpuIsa resolve_isa_from_caps(CheetahCpuIsa requested, uint32_t caps) noex
 
 namespace {
 
+#if defined(__linux__)
+static char* g_runtime_argv0 = nullptr;
+
+[[noreturn]] static void exec_self_child_flag(char* flag) noexcept {
+    if (g_runtime_argv0 != nullptr && g_runtime_argv0[0] != '\0') {
+        char* argv_direct[] = {g_runtime_argv0, flag, nullptr};
+        ::execv(g_runtime_argv0, argv_direct);
+        if (errno == ENOEXEC) {
+            // Foreign-ISA user-mode QEMU without binfmt_misc: re-exec via qemu-aarch64
+            char qbin[] = "/usr/bin/qemu-aarch64";
+            char lopt[] = "-L";
+            char ldir[] = "/usr/aarch64-linux-gnu";
+            char* argv_qemu[] = {qbin, lopt, ldir, g_runtime_argv0, flag, nullptr};
+            ::execv(qbin, argv_qemu);
+            char pexe[] = "/proc/self/exe";
+            char* argv_pexe[] = {pexe, g_runtime_argv0, flag, nullptr};
+            ::execv(pexe, argv_pexe);
+        }
+    }
+    char exe[] = "/proc/self/exe";
+    char* argv_child[] = {exe, flag, nullptr};
+    ::execv("/proc/self/exe", argv_child);
+    _exit(127);
+}
+#endif
+
+
 std::atomic<int> g_failures{0};
 
 #define CHECK(cond)                                                                      \
@@ -4928,11 +4955,8 @@ void test_v111_hardening_regressions() {
             const pid_t spid = ::fork();
             CHECK(spid >= 0);
             if (spid == 0) {
-                char exe[] = "/proc/self/exe";
                 char flag[] = "--ch-r6-p1-01-child";
-                char* argv_child[] = {exe, flag, nullptr};
-                ::execv("/proc/self/exe", argv_child);
-                _exit(127);
+                exec_self_child_flag(flag);
             }
             const auto wd0 = std::chrono::steady_clock::now();
             int wst = 0;
@@ -4956,11 +4980,8 @@ void test_v111_hardening_regressions() {
             const pid_t spid = ::fork();
             CHECK(spid >= 0);
             if (spid == 0) {
-                char exe[] = "/proc/self/exe";
                 char flag[] = "--ch-r7-p1-01-child";
-                char* argv_child[] = {exe, flag, nullptr};
-                ::execv("/proc/self/exe", argv_child);
-                _exit(127);
+                exec_self_child_flag(flag);
             }
             const auto wd0 = std::chrono::steady_clock::now();
             int wst = 0;
@@ -5495,6 +5516,7 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
 
 int main(int argc, char** argv) {
 #if defined(__linux__)
+    g_runtime_argv0 = (argc >= 1) ? argv[0] : nullptr;
     if (argc >= 2 && std::strcmp(argv[1], "--ch-r6-p1-01-child") == 0) {
         return run_ch_r6_p1_01_overlapping_fork_child();
     }

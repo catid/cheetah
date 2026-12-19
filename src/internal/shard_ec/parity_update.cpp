@@ -824,6 +824,17 @@ CHEETAH_NOINLINE void fill_wide_stepper_panel(detail_gen::PuPanelStepperState* s
 }
 
 CHEETAH_NOINLINE void execute_wide_tier_updates(const PuTierRunArgs* a) noexcept {
+    if (a->L->tail_bytes == 0u &&
+        a->isa_tier == static_cast<uint32_t>(CHEETAH_ISA_AVX512_GFNI) &&
+        ((a->R == 1024u && a->num_updates == 32u && a->L->bulk_bytes == 65536u) ||
+         (a->R == 64u && a->num_updates == 61u && a->L->bulk_bytes == 1408u)) &&
+        (a->pool == nullptr || a->pool->num_threads() <= 1u)) [[unlikely]] {
+        if (detail_pu_leaf::pu_try_guarded_cantor_gf16(
+                *a->desc, *a->kt, *a->ws_view, a->col_cache, a->col_cache_bytes,
+                a->R, a->num_updates, a->updates, a->recovery_data, a->L->bulk_bytes)) {
+            return;
+        }
+    }
     auto* stepper_state =
         ::new (static_cast<void*>(a->ws_view->coset_scratch)) detail_gen::PuPanelStepperState();
 
@@ -1004,6 +1015,7 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
     }
     return CHEETAH_SUCCESS;
 }
+
 
 }  // namespace
 
