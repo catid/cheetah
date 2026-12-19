@@ -3503,7 +3503,9 @@ static void test_odd_tail_kernels_cross_isa(const std::vector<IsaEntry>& isas) {
 #endif
     const shard_ec::ShardECKernelTable* ref = sec_list[0].tbl;
     Rng64 rng(0x9E3779B97F4A7C15ULL);
-    const size_t odd_lens[] = {1u, 2u, 3u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 1228u};
+    const size_t odd_lens[] = {
+        1u, 2u, 3u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 66u, 96u, 98u, 127u, 128u, 129u, 130u, 1228u
+    };
     const size_t mis_offs[] = {0u, 1u, 3u, 15u, 31u, 63u};
     constexpr size_t kGuard = 32u;
 
@@ -3574,6 +3576,17 @@ static void test_odd_tail_kernels_cross_isa(const std::vector<IsaEntry>& isas) {
                         g->scale_gf16(got_d.ptr + kGuard + off, pa, len, c16,
                                       cheetah_core::kDefaultTowerAlpha, false, xacc);
                         CHECK_TRUE(std::memcmp(ref_d.ptr, got_d.ptr, cap) == 0, "odd-tail scale_gf16 interleaved");
+                        const size_t active64 = len & ~size_t{63u};
+                        if (active64 >= 64u) {
+                            CHECK_TRUE(std::memcmp(got_d.ptr + kGuard + off, init_d.ptr + kGuard + off, active64) != 0,
+                                       "odd-tail scale_gf16 interleaved active 64B packet modified");
+                        }
+                        if (len > active64) {
+                            CHECK_TRUE(std::memcmp(got_d.ptr + kGuard + off + active64,
+                                                   init_d.ptr + kGuard + off + active64,
+                                                   len - active64) == 0,
+                                       "odd-tail scale_gf16 interleaved <64B tail preserved");
+                        }
                     }
                 }
             }
@@ -4248,6 +4261,47 @@ int main(int argc, char** argv) {
     test_cycle1_c3d_and_shear(isas);
     test_cycle2_xor_sub16_and_mt_egress(isas);
     test_arm64_multi_tier_and_direct_lch_fastpaths(isas);
+
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    {
+        struct ArmFallbackTier {
+            const char* label;
+            const cheetah_core::portable::PortableKernelTable* kt;
+            const cheetah_core::shard_ec::ShardECKernelTable* sec;
+        };
+        std::vector<ArmFallbackTier> fallback_tiers;
+        const auto* active_arm_kt = &cheetah_core::portable::get_portable_kernels_neon();
+        if (&cheetah_core::portable::get_portable_kernels_neon_armv80() != active_arm_kt) {
+            fallback_tiers.push_back({
+                "neon_armv80",
+                &cheetah_core::portable::get_portable_kernels_neon_armv80(),
+                &cheetah_core::shard_ec::get_shard_ec_kernels_neon_armv80(),
+            });
+        }
+# if defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3)
+        if (cheetah_internal::arm64_has_sha3() &&
+            &cheetah_core::portable::get_portable_kernels_neon_sha3() != active_arm_kt) {
+            fallback_tiers.push_back({
+                "neon_sha3",
+                &cheetah_core::portable::get_portable_kernels_neon_sha3(),
+                &cheetah_core::shard_ec::get_shard_ec_kernels_neon_sha3(),
+            });
+        }
+# endif
+        for (const auto& ft : fallback_tiers) {
+            std::printf("test_portable: verifying full differential suites on fallback ARM64 tier '%s'\n",
+                        ft.label);
+            std::vector<IsaEntry> fb_isas = {
+                isas[0],
+                IsaEntry{CHEETAH_ISA_NEON, ft.kt, ft.sec},
+            };
+            test_odd_tail_kernels_cross_isa(fb_isas);
+            test_deinterleave_and_gf16_matmul(fb_isas);
+            test_r2b32_toom7_many(fb_isas);
+            test_shard_ec_tables(fb_isas);
+        }
+    }
+#endif
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_portable: %d failure(s)\n", g_failures);

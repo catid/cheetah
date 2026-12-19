@@ -12046,10 +12046,17 @@ struct Regime2BTowerLCH32::Impl {
         const bool can_zc_in = (T >= 2u && kt->loc_ops != nullptr);
         const bool can_zc_out = (T >= 2u && active_ds_ops() != nullptr &&
                                  stage_tier_in_block(0u, 0u, t_dim) == StageTier::GF2p32);
-        static_assert(sizeof(SpinBarrier) <= 256u && sizeof(PrivReduceCtx) <= 512u,
-                      "SpinBarrier + PrivReduceCtx fit inside 16 KiB priv_buf prefix");
-        auto* reduce_bar = new (static_cast<void*>(priv_buf)) SpinBarrier(static_cast<uint32_t>(W));
-        auto* pctx = new (static_cast<void*>(priv_buf + 256u)) PrivReduceCtx{
+        static_assert(alignof(SpinBarrier) <= 128u && sizeof(SpinBarrier) <= 256u &&
+                      alignof(PrivReduceCtx) <= 128u && sizeof(PrivReduceCtx) <= 512u,
+                      "Aligned SpinBarrier + PrivReduceCtx fit inside 16 KiB priv_buf prefix");
+        constexpr uintptr_t kBarAlign = alignof(SpinBarrier);
+        constexpr uintptr_t kCtxAlign = alignof(PrivReduceCtx);
+        const uintptr_t bar_addr =
+            (reinterpret_cast<uintptr_t>(priv_buf) + (kBarAlign - 1u)) & ~(kBarAlign - 1u);
+        const uintptr_t ctx_addr =
+            (bar_addr + sizeof(SpinBarrier) + (kCtxAlign - 1u)) & ~(kCtxAlign - 1u);
+        auto* reduce_bar = new (reinterpret_cast<void*>(bar_addr)) SpinBarrier(static_cast<uint32_t>(W));
+        auto* pctx = new (reinterpret_cast<void*>(ctx_addr)) PrivReduceCtx{
             data_shards, data_base_off, parity_shards, parity_base_off, &ws, priv_buf,
             worker_bytes, slab_b, slab64_b, full_128, tail_64, total_data_blks, W, blks_per_grp,
             reduce_bar, s64_only, can_s64_defer, can_s64_native, can_s128_defer,

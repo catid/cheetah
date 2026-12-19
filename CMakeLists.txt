@@ -743,17 +743,25 @@ if(CHEETAH_ARCH_ARM64)
     list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_LEAF_SOURCES})
     if(NOT MSVC AND NOT CHEETAH_MACOS_UNIVERSAL)
         set(_cheetah_arm64_base_flags "")
-        set(_cheetah_has_mtune_generic FALSE)
         if(APPLE)
-            # Override AppleClang's implicit -mcpu=apple-m1 (ARMv8.5-A LSE/SHA3) under -arch arm64
-            # using -mcpu= alone (passing both -march= and -mcpu= triggers a -Werror conflict on GCC).
-            check_cxx_compiler_flag("-mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_mcpu_generic_strict)
-            if(_cheetah_has_mcpu_generic_strict)
-                list(APPEND _cheetah_arm64_base_flags -mcpu=generic+nosve+nocrypto+nosha3)
+            # Override BOTH AppleClang's implicit -mcpu=apple-m1 (ARMv8.5-A LSE/SHA3) AND any
+            # externally inherited -march=armv8.x flag on Clang; on non-Clang compilers (e.g.
+            # Homebrew GCC where combining -march= and -mcpu= triggers a -Werror conflict), fall
+            # back to -mcpu=generic+... alone.
+            if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                check_cxx_compiler_flag("-march=armv8-a+simd+nosve+nocrypto+nosha3 -mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_apple_armv80_pair)
+            endif()
+            if(_cheetah_has_apple_armv80_pair)
+                list(APPEND _cheetah_arm64_base_flags -march=armv8-a+simd+nosve+nocrypto+nosha3 -mcpu=generic+nosve+nocrypto+nosha3)
             else()
-                check_cxx_compiler_flag("-mcpu=generic" _cheetah_has_mcpu_generic)
-                if(_cheetah_has_mcpu_generic)
-                    list(APPEND _cheetah_arm64_base_flags -mcpu=generic)
+                check_cxx_compiler_flag("-mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_mcpu_generic_strict)
+                if(_cheetah_has_mcpu_generic_strict)
+                    list(APPEND _cheetah_arm64_base_flags -mcpu=generic+nosve+nocrypto+nosha3)
+                else()
+                    check_cxx_compiler_flag("-mcpu=generic" _cheetah_has_mcpu_generic)
+                    if(_cheetah_has_mcpu_generic)
+                        list(APPEND _cheetah_arm64_base_flags -mcpu=generic)
+                    endif()
                 endif()
             endif()
         else()
@@ -784,9 +792,16 @@ if(CHEETAH_ARCH_ARM64)
             set(_cheetah_arm64_sha3_flags "")
             if(APPLE)
                 # AppleClang requires +sha3 AFTER +nocrypto; GNU as requires +sha3 BEFORE +nosve.
-                check_cxx_compiler_flag("-mcpu=generic+nosve+nocrypto+sha3" _cheetah_has_mcpu_generic_sha3)
-                if(_cheetah_has_mcpu_generic_sha3)
-                    list(APPEND _cheetah_arm64_sha3_flags -mcpu=generic+nosve+nocrypto+sha3)
+                if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                    check_cxx_compiler_flag("-march=armv8-a+simd+nosve+nocrypto+sha3 -mcpu=generic+nosve+nocrypto+sha3" _cheetah_has_apple_sha3_pair)
+                endif()
+                if(_cheetah_has_apple_sha3_pair)
+                    list(APPEND _cheetah_arm64_sha3_flags -march=armv8-a+simd+nosve+nocrypto+sha3 -mcpu=generic+nosve+nocrypto+sha3)
+                else()
+                    check_cxx_compiler_flag("-mcpu=generic+nosve+nocrypto+sha3" _cheetah_has_mcpu_generic_sha3)
+                    if(_cheetah_has_mcpu_generic_sha3)
+                        list(APPEND _cheetah_arm64_sha3_flags -mcpu=generic+nosve+nocrypto+sha3)
+                    endif()
                 endif()
             else()
                 check_cxx_compiler_flag("-march=armv8-a+simd+sha3+nosve" _cheetah_has_arm64_sha3)
@@ -846,24 +861,46 @@ if(CHEETAH_ARCH_ARM64)
             endif()
         endif()
     elseif(CHEETAH_MACOS_UNIVERSAL)
-        check_cxx_compiler_flag("-Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_xarch_arm64_armv80)
-        if(_cheetah_has_xarch_arm64_armv80)
+        check_cxx_compiler_flag("-Xarch_arm64 -march=armv8-a+simd+nosve+nocrypto+nosha3 -Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_xarch_arm64_armv80_pair)
+        if(_cheetah_has_xarch_arm64_armv80_pair)
             set_property(SOURCE ${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES}
-                APPEND PROPERTY COMPILE_OPTIONS "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+nosha3"
+                APPEND PROPERTY COMPILE_OPTIONS
+                "-Xarch_arm64" "-march=armv8-a+simd+nosve+nocrypto+nosha3"
+                "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+nosha3"
             )
+        else()
+            check_cxx_compiler_flag("-Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_xarch_arm64_armv80)
+            if(_cheetah_has_xarch_arm64_armv80)
+                set_property(SOURCE ${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES}
+                    APPEND PROPERTY COMPILE_OPTIONS "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+nosha3"
+                )
+            endif()
         endif()
         if(NOT MSVC)
             set_property(SOURCE ${CHEETAH_NEON_LEAF_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
         endif()
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_neon_sha3.cpp")
-            check_cxx_compiler_flag("-Xarch_arm64 -mcpu=generic+nosve+nocrypto+sha3" _cheetah_has_xarch_arm64_sha3)
-            if(_cheetah_has_xarch_arm64_sha3)
+            check_cxx_compiler_flag("-Xarch_arm64 -march=armv8-a+simd+nosve+nocrypto+sha3 -Xarch_arm64 -mcpu=generic+nosve+nocrypto+sha3" _cheetah_has_xarch_arm64_sha3_pair)
+            if(_cheetah_has_xarch_arm64_sha3_pair)
                 list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_SHA3=1 CHEETAH_HAS_NEON_SHA3=1)
                 set(CHEETAH_NEON_SHA3_LEAF_SOURCES src/internal/portable/kernels_neon_sha3.cpp)
                 set_property(SOURCE ${CHEETAH_NEON_SHA3_LEAF_SOURCES}
-                    APPEND PROPERTY COMPILE_OPTIONS "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+sha3" "-fno-exceptions"
+                    APPEND PROPERTY COMPILE_OPTIONS
+                    "-Xarch_arm64" "-march=armv8-a+simd+nosve+nocrypto+sha3"
+                    "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+sha3"
+                    "-fno-exceptions"
                 )
                 list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_SHA3_LEAF_SOURCES})
+            else()
+                check_cxx_compiler_flag("-Xarch_arm64 -mcpu=generic+nosve+nocrypto+sha3" _cheetah_has_xarch_arm64_sha3)
+                if(_cheetah_has_xarch_arm64_sha3)
+                    list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_SHA3=1 CHEETAH_HAS_NEON_SHA3=1)
+                    set(CHEETAH_NEON_SHA3_LEAF_SOURCES src/internal/portable/kernels_neon_sha3.cpp)
+                    set_property(SOURCE ${CHEETAH_NEON_SHA3_LEAF_SOURCES}
+                        APPEND PROPERTY COMPILE_OPTIONS "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+sha3" "-fno-exceptions"
+                    )
+                    list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_SHA3_LEAF_SOURCES})
+                endif()
             endif()
         endif()
     endif()

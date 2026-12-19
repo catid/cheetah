@@ -228,7 +228,7 @@ ARM64_FP_ARITH_MNEM_RE = re.compile(
     r"recpe|recps|recpx|rsqrte|rsqrts|rint[a-z0-9]*|"
     r"cvt[azmnp][su]|mov)|[su]cvtf)$"
 )
-ARM64_FP16_VEC_OPERAND_RE = re.compile(r"\.(?:4h|8h)\b|\.h\s*\[", re.IGNORECASE)
+ARM64_FP16_VEC_OPERAND_RE = re.compile(r"\.(?:4h|8h|h)\b|\.h\s*\[", re.IGNORECASE)
 ARM64_FP16_SCALAR_HREG_RE = re.compile(r"\bh(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
 ARM64_SHA3_MNEM_RE = re.compile(r"^(?:eor3|bcax|rax1|xar)$")
 ARM64_CRYPTO_MNEM_RE = re.compile(
@@ -500,6 +500,13 @@ def check_arm64_instruction(
         return f"forbidden +crypto 64-bit '{mnem}' (.1q/.1d/.2d FEAT_PMULL) in {tier} ARM64 TU"
     toks = code.split(None, 1)
     ops = toks[1] if len(toks) > 1 else ""
+    # Normalize Apple/LLVM Mach-O mnemonic arrangement suffixes (`eor3.16b`, `fadd.8h`, `aese.16b`,
+    # `pmull.1q`, `xar.2d`) while preserving the arrangement token in `ops` for FP16/PMULL64 checks.
+    m_arr = re.match(r"^([a-z][a-z0-9_]*)\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d|q)$", low_mnem)
+    if m_arr:
+        low_mnem = m_arr.group(1)
+        arr_suf = m_arr.group(2)
+        ops = f".{arr_suf} {ops}" if ops else f".{arr_suf}"
     if ARM64_SME_MNEM_RE.match(low_mnem) or ARM64_SME_REG_RE.search(ops):
         return f"forbidden SME instruction '{mnem}' in {tier} ARM64 TU"
     if tier != "sve2":
@@ -1320,6 +1327,14 @@ def run_self_test() -> int:
         ("sve2",      "  34: 04203000 	eor	z0.d, z0.d, z1.d"),
         ("sve2",      "  38: a4002000 	ld1rqb	{z0.b}, p0/z, [x0]"),
         ("sve2",      "  3c: 45216820 	pmullb	z0.h, z1.b, z2.b"),
+        # Darwin / Apple llvm-objdump mnemonic-suffixed ARMv8.0-A & +sha3 forms:
+        ("baseline",  "  40: 6e221c20 	eor.16b	v0, v1, v2"),
+        ("neon",      "  44: 4e020020 	tbl.16b	v0, { v1 }, v2"),
+        ("neon",      "  48: 0e22e023 	pmull.8h	v3, v1, v2"),
+        ("neon",      "  4c: 4e628420 	add.8h	v0, v1, v2"),
+        ("neon_sha3", "  50: ce020820 	eor3.16b	v0, v1, v2, v3"),
+        ("neon_sha3", "  54: ce220820 	bcax.16b	v0, v1, v2, v3"),
+        ("neon_sha3", "  58: ce820420 	xar.2d	v0, v1, v2, #1"),
     ]
     arm64_must_fail = [
         ("baseline", "   0: 0ee2e020 	pmull	v0.1q, v1.1d, v2.1d"),
@@ -1368,6 +1383,16 @@ def run_self_test() -> int:
         ("baseline", "  98: 0430f400 	sqincb	x0"),
         ("baseline", "  9c: 04e0fc01 	uqdecd	x1"),
         ("baseline", "  a0: 25208000 	cntp	x0, p0, p1.b"),
+        # Darwin / Apple llvm-objdump mnemonic-suffixed forbidden forms:
+        ("baseline", "  a4: ce020820 	eor3.16b	v0, v1, v2, v3"),
+        ("neon",     "  a8: ce020820 	eor3.16b	v0, v1, v2, v3"),
+        ("neon",     "  ac: ce220820 	bcax.16b	v0, v1, v2, v3"),
+        ("neon",     "  b0: ce820420 	xar.2d	v0, v1, v2, #1"),
+        ("baseline", "  b4: 4e42d420 	fadd.8h	v0, v1, v2"),
+        ("neon",     "  b8: 0e421420 	fmla.4h	v0, v1, v2"),
+        ("neon",     "  bc: 4e284820 	aese.16b	v0, v1"),
+        ("neon",     "  c0: 0ee2e020 	pmull.1q	v0, v1, v2"),
+        ("neon",     "  c4: 6e829420 	udot.4s	v0, v1, v2"),
         ("baseline", "  a4: 04bf5820 	rdsvl	x0, #1"),
         ("baseline", "  a8: 04215820 	addsvl	x0, x1, #1"),
         ("baseline", "  ac: 04615820 	addspl	x0, x1, #1"),

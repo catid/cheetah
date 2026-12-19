@@ -361,6 +361,7 @@ def _probe_supported_c_flags(
     scratch_dir: Path,
     arch_prefix: Sequence[str] = (),
     required_flags: Sequence[str] = (),
+    all_or_nothing: bool = False,
 ) -> List[str]:
     """Return subset of `flags` cleanly accepted by `compiler_cmd` under `-Werror`.
 
@@ -401,6 +402,8 @@ def _probe_supported_c_flags(
         # Fast path: single subprocess when compiler supports every flag (e.g. GCC 13+).
         if _try_flags(flags):
             supported = list(flags)
+        elif all_or_nothing:
+            supported = []
         else:
             supported = [flag for flag in flags if _try_flags([flag])]
         missing_req = [f for f in required_flags if f not in supported]
@@ -617,10 +620,21 @@ class CheetahBuildExt(build_ext):
                 if sys.platform == "darwin":
                     probed_arm = _probe_supported_c_flags(
                         probe_compiler_cmd,
-                        ("-mcpu=generic+nosve+nocrypto+nosha3",),
+                        (
+                            "-march=armv8-a+simd+nosve+nocrypto+nosha3",
+                            "-mcpu=generic+nosve+nocrypto+nosha3",
+                        ),
                         build_temp,
                         arch_prefix=("-arch", "arm64"),
+                        all_or_nothing=True,
                     )
+                    if not probed_arm:
+                        probed_arm = _probe_supported_c_flags(
+                            probe_compiler_cmd,
+                            ("-mcpu=generic+nosve+nocrypto+nosha3",),
+                            build_temp,
+                            arch_prefix=("-arch", "arm64"),
+                        )
                     if not probed_arm:
                         probed_arm = _probe_supported_c_flags(
                             probe_compiler_cmd,
