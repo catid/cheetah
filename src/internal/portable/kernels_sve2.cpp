@@ -23,11 +23,15 @@
 namespace {
 
 struct Sve2Ops : NeonSve2BaseOps {
-    static void xor_buf(uint8_t* __restrict dst,
-                        const uint8_t* __restrict src,
-                        size_t nbytes) noexcept {
-        const svbool_t pt = svptrue_b8();
+    CHEETAH_NOINLINE static void xor_buf(uint8_t* __restrict dst,
+                                         const uint8_t* __restrict src,
+                                         size_t nbytes) noexcept {
         const size_t vl = svcntb();
+        if (vl <= 16u) {
+            NeonSve2BaseOps::xor_buf(dst, src, nbytes);
+            return;
+        }
+        const svbool_t pt = svptrue_b8();
         const size_t vl4 = vl * 4u;
         size_t i = 0u;
         for (; i + vl4 <= nbytes; i += vl4) {
@@ -51,12 +55,16 @@ struct Sve2Ops : NeonSve2BaseOps {
         }
     }
 
-    static void xor3_buf(uint8_t* __restrict dst,
-                         const uint8_t* __restrict a,
-                         const uint8_t* __restrict b,
-                         size_t nbytes) noexcept {
-        const svbool_t pt = svptrue_b8();
+    CHEETAH_NOINLINE static void xor3_buf(uint8_t* __restrict dst,
+                                          const uint8_t* __restrict a,
+                                          const uint8_t* __restrict b,
+                                          size_t nbytes) noexcept {
         const size_t vl = svcntb();
+        if (vl <= 16u) {
+            NeonSve2BaseOps::xor3_buf(dst, a, b, nbytes);
+            return;
+        }
+        const svbool_t pt = svptrue_b8();
         const size_t vl4 = vl * 4u;
         size_t i = 0u;
         for (; i + vl4 <= nbytes; i += vl4) {
@@ -72,9 +80,10 @@ struct Sve2Ops : NeonSve2BaseOps {
         }
     }
 
-    static uint8_t or_reduce(const uint8_t* __restrict buf, size_t nbytes) noexcept {
-        const svbool_t pt = svptrue_b8();
+    CHEETAH_NOINLINE static uint8_t or_reduce(const uint8_t* __restrict buf, size_t nbytes) noexcept {
         const size_t vl = svcntb();
+        if (vl <= 16u) return NeonSve2BaseOps::or_reduce(buf, nbytes);
+        const svbool_t pt = svptrue_b8();
         const size_t vl4 = vl * 4u;
         svuint8_t a0 = svdup_n_u8(0u);
         svuint8_t a1 = svdup_n_u8(0u);
@@ -92,12 +101,13 @@ struct Sve2Ops : NeonSve2BaseOps {
         return svorv_u8(pt, a0);
     }
 
-    static uint8_t xor_and_or_reduce(uint8_t* __restrict dst,
-                                     const uint8_t* __restrict src,
-                                     size_t nbytes) noexcept {
+    CHEETAH_NOINLINE static uint8_t xor_and_or_reduce(uint8_t* __restrict dst,
+                                                      const uint8_t* __restrict src,
+                                                      size_t nbytes) noexcept {
         if (src == nullptr) return or_reduce(dst, nbytes);
-        const svbool_t pt = svptrue_b8();
         const size_t vl = svcntb();
+        if (vl <= 16u) return NeonSve2BaseOps::xor_and_or_reduce(dst, src, nbytes);
+        const svbool_t pt = svptrue_b8();
         const size_t vl2 = vl * 2u;
         svuint8_t a0 = svdup_n_u8(0u);
         svuint8_t a1 = svdup_n_u8(0u);
@@ -121,11 +131,12 @@ struct Sve2Ops : NeonSve2BaseOps {
         return svorv_u8(pt, a0);
     }
 
-    static uint8_t xor_cmp_or_reduce(const uint8_t* __restrict a,
-                                     const uint8_t* __restrict b,
-                                     size_t nbytes) noexcept {
-        const svbool_t pt = svptrue_b8();
+    CHEETAH_NOINLINE static uint8_t xor_cmp_or_reduce(const uint8_t* __restrict a,
+                                                      const uint8_t* __restrict b,
+                                                      size_t nbytes) noexcept {
         const size_t vl = svcntb();
+        if (vl <= 16u) return NeonSve2BaseOps::xor_cmp_or_reduce(a, b, nbytes);
+        const svbool_t pt = svptrue_b8();
         const size_t vl2 = vl * 2u;
         svuint8_t a0 = svdup_n_u8(0u);
         svuint8_t a1 = svdup_n_u8(0u);
@@ -143,18 +154,22 @@ struct Sve2Ops : NeonSve2BaseOps {
         return svorv_u8(pt, a0);
     }
 
-    static void scale_buf(uint8_t* dst,
-                          const uint8_t* src,
-                          size_t nbytes,
-                          uint8_t c) noexcept {
+    CHEETAH_NOINLINE static void scale_buf(uint8_t* dst,
+                                           const uint8_t* src,
+                                           size_t nbytes,
+                                           uint8_t c) noexcept {
         if (nbytes == 0u) return;
         if (c == 0u) { std::memset(dst, 0, nbytes); return; }
         if (c == 1u) { if (dst != src) std::memcpy(dst, src, nbytes); return; }
+        const size_t vl = svcntb();
+        if (vl <= 16u) {
+            NeonSve2BaseOps::scale_buf(dst, src, nbytes, c);
+            return;
+        }
         const svbool_t pt = svptrue_b8();
         const NibblePair& p = kNibblePairTbl.entry[c];
         const svuint8_t tlo = svld1rq_u8(pt, p.lo);
         const svuint8_t thi = svld1rq_u8(pt, p.hi);
-        const size_t vl = svcntb();
         const size_t vl2 = vl * 2u;
         size_t i = 0u;
         for (; i + vl2 <= nbytes; i += vl2) {
@@ -177,17 +192,21 @@ struct Sve2Ops : NeonSve2BaseOps {
         }
     }
 
-    static void scale_xor_buf(uint8_t* __restrict dst,
-                              const uint8_t* __restrict src,
-                              size_t nbytes,
-                              uint8_t c) noexcept {
+    CHEETAH_NOINLINE static void scale_xor_buf(uint8_t* __restrict dst,
+                                               const uint8_t* __restrict src,
+                                               size_t nbytes,
+                                               uint8_t c) noexcept {
         if (c == 0u || nbytes == 0u) return;
         if (c == 1u) { xor_buf(dst, src, nbytes); return; }
+        const size_t vl = svcntb();
+        if (vl <= 16u) {
+            NeonSve2BaseOps::scale_xor_buf(dst, src, nbytes, c);
+            return;
+        }
         const svbool_t pt = svptrue_b8();
         const NibblePair& p = kNibblePairTbl.entry[c];
         const svuint8_t tlo = svld1rq_u8(pt, p.lo);
         const svuint8_t thi = svld1rq_u8(pt, p.hi);
-        const size_t vl = svcntb();
         const size_t vl2 = vl * 2u;
         size_t i = 0u;
         for (; i + vl2 <= nbytes; i += vl2) {
@@ -213,14 +232,18 @@ struct Sve2Ops : NeonSve2BaseOps {
         }
     }
 
-    static void gf8_r2_fwd(uint8_t* __restrict x,
-                           uint8_t* __restrict y,
-                           size_t nbytes,
-                           uint8_t w) noexcept {
+    CHEETAH_NOINLINE static void gf8_r2_fwd(uint8_t* __restrict x,
+                                            uint8_t* __restrict y,
+                                            size_t nbytes,
+                                            uint8_t w) noexcept {
         if (nbytes == 0u) return;
         if (w == 0u) { xor_buf(y, x, nbytes); return; }
-        const svbool_t pt = svptrue_b8();
         const size_t vl = svcntb();
+        if (vl <= 16u) {
+            NeonSve2BaseOps::gf8_r2_fwd(x, y, nbytes, w);
+            return;
+        }
+        const svbool_t pt = svptrue_b8();
         const size_t vl2 = vl * 2u;
         size_t i = 0u;
         if (w == 1u) {
@@ -273,14 +296,18 @@ struct Sve2Ops : NeonSve2BaseOps {
         }
     }
 
-    static void gf8_r2_inv(uint8_t* __restrict x,
-                           uint8_t* __restrict y,
-                           size_t nbytes,
-                           uint8_t w) noexcept {
+    CHEETAH_NOINLINE static void gf8_r2_inv(uint8_t* __restrict x,
+                                            uint8_t* __restrict y,
+                                            size_t nbytes,
+                                            uint8_t w) noexcept {
         if (nbytes == 0u) return;
         if (w == 0u) { xor_buf(y, x, nbytes); return; }
-        const svbool_t pt = svptrue_b8();
         const size_t vl = svcntb();
+        if (vl <= 16u) {
+            NeonSve2BaseOps::gf8_r2_inv(x, y, nbytes, w);
+            return;
+        }
+        const svbool_t pt = svptrue_b8();
         const size_t vl2 = vl * 2u;
         size_t i = 0u;
         if (w == 1u) {

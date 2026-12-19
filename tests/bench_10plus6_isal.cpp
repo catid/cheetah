@@ -136,6 +136,11 @@ std::vector<int> get_initial_allowed_cpus() {
             if (CPU_ISSET(c, &mask)) cpus.push_back(c);
         }
     }
+#else
+    const unsigned hc = std::thread::hardware_concurrency();
+    for (unsigned c = 0u; c < hc; ++c) {
+        cpus.push_back(static_cast<int>(c));
+    }
 #endif
     if (cpus.empty()) cpus.push_back(0);
     return cpus;

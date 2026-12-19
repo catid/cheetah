@@ -46,7 +46,7 @@
 # if __has_include(<asm/hwcap.h>)
 #  include <asm/hwcap.h>
 # endif
-#elif defined(__aarch64__) && defined(__APPLE__)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__APPLE__)
 # include <sys/sysctl.h>
 #endif
 
@@ -336,7 +336,7 @@ uint32_t probe_host_isa_caps() noexcept {
     // AArch64 on Windows ARM64, BSD, etc. guarantees ASIMD/NEON.
     feat.has_asimd = true;
 #  endif
-#  if defined(CHEETAH_HAS_ARM64_SHA3)
+#  if defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3)
     constexpr bool kCompiledArm64Sha3 = true;
 #  else
     constexpr bool kCompiledArm64Sha3 = false;
@@ -413,6 +413,10 @@ CheetahCpuIsa resolve_isa(CheetahCpuIsa requested) noexcept {
 
 bool arm64_has_sha3() noexcept {
     return (cached_host_caps() & kCapArm64Sha3) != 0u;
+}
+
+bool has_neon_sha3() noexcept {
+    return arm64_has_sha3();
 }
 
 bool arm64_has_sve2() noexcept {

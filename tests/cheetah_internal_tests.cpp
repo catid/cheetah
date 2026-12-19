@@ -85,6 +85,7 @@ bool test_under_tsan() noexcept {
 #endif
 }
 
+#if defined(__linux__)
 bool parse_u64_decimal(const std::string& tok, uint64_t& out) noexcept {
     if (tok.empty()) return false;
     uint64_t val = 0u;
@@ -97,6 +98,7 @@ bool parse_u64_decimal(const std::string& tok, uint64_t& out) noexcept {
     out = val;
     return true;
 }
+#endif
 
 // Effective available RAM in bytes, clamped by Linux cgroup v2/v1 memory limits (headroom).
 uint64_t detect_available_ram_bytes() noexcept {

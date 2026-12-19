@@ -749,22 +749,23 @@ public:
                 });
             } else {
                 run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
-                    uint8_t row4_mat[4u * 256u];
-                    uint8_t* row4_dst[4];
+                    uint8_t row_mat[4u * 256u];
+                    uint8_t* row_dst[8];
+                    const uint32_t batch_rows = (cfg_.K <= 128u) ? 8u : 4u;
                     for (size_t sub = 0; sub < len; sub += cb) {
                         const size_t slen = std::min(cb, len - sub);
                         const size_t pos = off + sub;
                         if (cfg_.K <= 256u) {
-                            for (uint32_t r0 = 0; r0 < ep; r0 += 4u) {
-                                const uint32_t rcnt = std::min<uint32_t>(4u, ep - r0);
+                            for (uint32_t r0 = 0; r0 < ep; r0 += batch_rows) {
+                                const uint32_t rcnt = std::min<uint32_t>(batch_rows, ep - r0);
                                 for (uint32_t r = 0; r < rcnt; ++r) {
                                     const uint32_t pidx = erased_par[r0 + r];
-                                    row4_dst[r] = shards[cfg_.K + pidx];
-                                    std::memcpy(row4_mat + static_cast<size_t>(r) * cfg_.K,
+                                    row_dst[r] = shards[cfg_.K + pidx];
+                                    std::memcpy(row_mat + static_cast<size_t>(r) * cfg_.K,
                                                 parity_mat_.data() + static_cast<size_t>(pidx) * cfg_.K,
                                                 cfg_.K);
                                 }
-                                kt_->gf8_matmul_4out(row4_dst, rcnt, shards, cfg_.K, row4_mat,
+                                kt_->gf8_matmul_4out(row_dst, rcnt, shards, cfg_.K, row_mat,
                                                      (erased_par[r0] == 0u), /*col0_is_ones=*/true,
                                                      pos, slen);
                             }
@@ -878,10 +879,12 @@ public:
         }
 
         if (cfg_.K <= 32u) {
-            const size_t vcb = std::min<size_t>(cb, size_t{1024u});
+            const size_t vcb = std::min<size_t>(cb, size_t{512u});
             run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
-                alignas(64) uint8_t acc[4][1024];
-                uint8_t* dst_acc[4] = {acc[0], acc[1], acc[2], acc[3]};
+                alignas(64) uint8_t acc[8][512];
+                uint8_t* dst_acc[8] = {
+                    acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]
+                };
                 const uint8_t* srcs_sub[32];
                 for (size_t sub = 0u; sub < len; ) {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
@@ -890,9 +893,9 @@ public:
                     for (uint32_t j = 0u; j < cfg_.K; ++j) {
                         srcs_sub[j] = static_cast<const uint8_t*>(original_data[j]) + pos;
                     }
-                    for (uint32_t r0 = 0u; r0 < cfg_.M; r0 += 4u) {
+                    for (uint32_t r0 = 0u; r0 < cfg_.M; r0 += 8u) {
                         if (mismatch.load(std::memory_order_relaxed) != 0u) return;
-                        const uint32_t rcnt = std::min<uint32_t>(4u, cfg_.M - r0);
+                        const uint32_t rcnt = std::min<uint32_t>(8u, cfg_.M - r0);
                         kt_->gf8_matmul_4out(
                             dst_acc, rcnt, srcs_sub, cfg_.K,
                             parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K,
@@ -6854,7 +6857,7 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
                 return &get_portable_kernels_neon_sha3();
             }
 # endif
-            return &get_portable_kernels_neon();
+            return &get_portable_kernels_neon_armv80();
 #endif
         default:
             return nullptr;
