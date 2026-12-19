@@ -706,9 +706,9 @@ public:
             for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
             for (uint32_t a = 0; a < ed; ++a) sd_srcs[sd + a] = shards[cfg_.K + surv_par[a]];
             const uint32_t nsrc = sd + ed;
-            // Gate the 2-pass P_0-survives split on nsrc <= 64u so large-K stripes (e.g. 512+2
-            // with 64 KiB-strided shards aliasing 256 ways onto 8-way L2 sets) stream L3 ONCE
-            // in a single multi-row run_gf16_matmul pass rather than re-reading 32 MiB from L3.
+            // Gate the 2-pass P_0-survives split on nsrc <= 64u (and bypass it on cold > 1.5 MiB
+            // x86 stripes with nsrc > 11u) so wide-K power-of-2-strided Direct8 stripes stream
+            // DRAM/L3 once in a single multi-row gf8_matmul_4out pass instead of re-reading evicted lines.
             const bool x86_cold_wide =
                 (is_avx2_kt || is_avx512_kt) && stripe_exceeds_1536k && (nsrc > 11u);
             const bool p0_survives = (surv_par[0] == 0u) && (nsrc <= 64u) && !x86_cold_wide;
@@ -1784,10 +1784,10 @@ public:
             return CodecStatus::Ok;
         }
 
-        const size_t vcb = std::min<size_t>(cfg_.chunk_bytes, size_t{1024u});
+        const size_t vcb = std::min<size_t>(cfg_.chunk_bytes, size_t{512u});
         run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
-            alignas(64) uint8_t tmp[2][1024];
-            alignas(64) uint8_t wire_tmp[1024];
+            alignas(64) uint8_t tmp[2][512];
+            alignas(64) uint8_t wire_tmp[512];
             uint8_t* dst8[2] = {tmp[0], tmp[1]};
             for (size_t sub = 0u; sub < len; ) {
                 if (mismatch.load(std::memory_order_relaxed) != 0u) return;

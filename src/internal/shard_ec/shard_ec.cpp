@@ -16194,18 +16194,17 @@ CHEETAH_NOINLINE bool pu_try_guarded_cantor_gf16(
     const size_t slab_avail =
         static_cast<size_t>(ws_view.u_chunk) * ws_view.slab_threads * kUpdateTileBytes;
     if (ws_view.delta_tile_slab == nullptr || !is_aligned64(ws_view.delta_tile_slab) ||
-        ws_view.coeff_panel == nullptr || !is_aligned64(ws_view.coeff_panel) ||
+        ws_view.coset_scratch == nullptr || !is_aligned64(ws_view.coset_scratch) ||
         slab_avail < kPuRational32MinSlabBytes) {
         return false;
     }
     constexpr size_t kRatPairsOff = (sizeof(shard_ec::PuRational32Plan) + 63u) & ~size_t{63u};
     static_assert(kRatPairsOff + 32u * sizeof(shard_ec::PuUpdatePairPtrs) <=
-                      kUpdateCoeffPanelWords * sizeof(uint32_t),
-                  "Rational-32 plan + pairs must fit inside 64 KiB coeff_panel");
-    uint8_t* const panel_bytes = reinterpret_cast<uint8_t*>(ws_view.coeff_panel);
-    auto* plan = ::new (static_cast<void*>(panel_bytes)) shard_ec::PuRational32Plan;
+                      kUpdateCosetScratchBytes,
+                  "Rational-32 plan + pairs must fit inside 8 KiB coset_scratch");
+    auto* plan = ::new (static_cast<void*>(ws_view.coset_scratch)) shard_ec::PuRational32Plan;
     auto* pairs = start_lifetime_array<shard_ec::PuUpdatePairPtrs>(
-        static_cast<void*>(panel_bytes + kRatPairsOff), 32u);
+        static_cast<void*>(ws_view.coset_scratch + kRatPairsOff), 32u);
     if (!pu_build_rational32_plan_leaf(desc, updates, plan, pairs)) {
         return false;
     }

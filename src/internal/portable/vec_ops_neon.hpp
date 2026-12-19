@@ -2966,12 +2966,15 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
         if (num_dst == 0u || len == 0u) return;
         if (num_src == 0u) {
             if (!xor_acc) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                 for (uint32_t r = 0u; r < num_dst; ++r) std::memset(dsts[r] + dst_offset, 0, len);
             }
             return;
         }
         constexpr uint32_t kSrcBatch = 16u;
-        constexpr size_t kTileBytes = 512u;
+        constexpr size_t kTileBytes = 256u;
         alignas(16) uint8_t src_pack[kSrcBatch][kTileBytes];
         const uint8_t* s_ptrs[kSrcBatch];
 
@@ -2987,11 +2990,17 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                 const bool store_interleaved = !dst_planar;
 
                 if (!src_planar) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                     for (uint32_t j = 0u; j < jb; ++j) {
                         deinterleave_64B(src_pack[j], srcs[cb + j] + src_offset + pos, tlen);
                         s_ptrs[j] = src_pack[j];
                     }
                 } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                     for (uint32_t j = 0u; j < jb; ++j) {
                         s_ptrs[j] = srcs[cb + j] + src_offset + pos;
                     }
@@ -3001,10 +3010,16 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                 for (; num_dst - r0 >= 2u;) {
                     uint8_t* dp[2];
                     NeonTw16Entry mt[kSrcBatch][2];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                     for (uint32_t r = 0u; r < 2u; ++r) {
                         dp[r] = dsts[r0 + r] + dst_offset + pos;
                         const cheetah_core::TowerTwiddle* trow =
                             row_major_tw + static_cast<size_t>(r0 + r) * num_src + cb;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                         for (uint32_t j = 0u; j < jb; ++j) {
                             mt[j][r] = NeonTw16Entry{trow[j].k0, trow[j].k1, trow[j].k2, trow[j].kind};
                         }
@@ -3018,6 +3033,9 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                     NeonTw16Entry mt[kSrcBatch][1];
                     const cheetah_core::TowerTwiddle* trow =
                         row_major_tw + static_cast<size_t>(r0) * num_src + cb;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                     for (uint32_t j = 0u; j < jb; ++j) {
                         mt[j][0] = NeonTw16Entry{trow[j].k0, trow[j].k1, trow[j].k2, trow[j].kind};
                     }
@@ -3027,6 +3045,130 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                 cb += jb;
             }
         }
+    }
+
+    CHEETAH_NOINLINE static uint32_t sec_scale_tw_xor_cmp_gf16(
+        const uint8_t* __restrict src,
+        const uint8_t* __restrict cmp,
+        size_t len,
+        const cheetah_core::TowerTwiddle& tw,
+        bool planar_altmap) noexcept {
+        const uint8x16_t zero = vdupq_n_u8(0u);
+        const uint8x16_t red_lo_tbl = vld1q_u8(kNibblePairTbl.entry[0x1Du].lo);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kNibblePairTbl.entry[0x1Du].hi);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        const poly8x16_t vk0 = neon_ld1r_p8(&tw.k0);
+        const poly8x16_t vk1 = neon_ld1r_p8(&tw.k1);
+        const poly8x16_t vk2 = neon_ld1r_p8(&tw.k2);
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (size_t i = 0u; i + 64u <= len; i += 64u) {
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                uint8x16_t v0, v1, c0, c1;
+                if (planar_altmap) {
+                    v0 = vld1q_u8(src + i + lane);
+                    v1 = vld1q_u8(src + i + 32u + lane);
+                    c0 = vld1q_u8(cmp + i + lane);
+                    c1 = vld1q_u8(cmp + i + 32u + lane);
+                } else {
+                    const uint8x16x2_t sv = vld2q_u8(src + i + 2u * lane);
+                    const uint8x16x2_t cv = vld2q_u8(cmp + i + 2u * lane);
+                    v0 = sv.val[0];
+                    v1 = sv.val[1];
+                    c0 = cv.val[0];
+                    c1 = cv.val[1];
+                }
+                uint8x16_t r0_lo = zero, r0_hi = zero, r1_lo = zero, r1_hi = zero;
+                neon_pmull_tower16_acc_branchless(
+                    r0_lo, r0_hi, r1_lo, r1_hi,
+                    vreinterpretq_p8_u8(v0), vreinterpretq_p8_u8(v1),
+                    vreinterpretq_p8_u8(veorq_u8(v0, v1)), vk0, vk1, vk2);
+                const uint8x16_t o0 = neon_reduce_pmull_p8(r0_lo, r0_hi, red_lo_tbl, red_hi_tbl, mask_0f);
+                const uint8x16_t o1 = neon_reduce_pmull_p8(r1_lo, r1_hi, red_lo_tbl, red_hi_tbl, mask_0f);
+                const uint8x16_t diff = vorrq_u8(veorq_u8(o0, c0), veorq_u8(o1, c1));
+                const uint8x8_t p = vorr_u8(vget_low_u8(diff), vget_high_u8(diff));
+                if (vget_lane_u64(vreinterpret_u64_u8(p), 0) != 0ULL) return 1u;
+            }
+        }
+        return 0u;
+    }
+
+    CHEETAH_NOINLINE static uint32_t sec_scale2_tw_xor_cmp_gf16(
+        const uint8_t* __restrict src0,
+        const uint8_t* __restrict src1,
+        const uint8_t* __restrict cmp,
+        size_t len,
+        const cheetah_core::TowerTwiddle& tw0,
+        const cheetah_core::TowerTwiddle& tw1,
+        bool planar_altmap) noexcept {
+        const uint8x16_t zero = vdupq_n_u8(0u);
+        const uint8x16_t red_lo_tbl = vld1q_u8(kNibblePairTbl.entry[0x1Du].lo);
+        const uint8x16_t red_hi_tbl = vld1q_u8(kNibblePairTbl.entry[0x1Du].hi);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        const poly8x16_t vk0_0 = neon_ld1r_p8(&tw0.k0);
+        const poly8x16_t vk1_0 = neon_ld1r_p8(&tw0.k1);
+        const poly8x16_t vk2_0 = neon_ld1r_p8(&tw0.k2);
+        const poly8x16_t vk0_1 = neon_ld1r_p8(&tw1.k0);
+        const poly8x16_t vk1_1 = neon_ld1r_p8(&tw1.k1);
+        const poly8x16_t vk2_1 = neon_ld1r_p8(&tw1.k2);
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (size_t i = 0u; i + 64u <= len; i += 64u) {
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+            for (size_t lane = 0u; lane < 32u; lane += 16u) {
+                uint8x16_t a0, a1, b0, b1, c0, c1;
+                if (planar_altmap) {
+                    a0 = vld1q_u8(src0 + i + lane);
+                    a1 = vld1q_u8(src0 + i + 32u + lane);
+                    b0 = vld1q_u8(src1 + i + lane);
+                    b1 = vld1q_u8(src1 + i + 32u + lane);
+                    c0 = vld1q_u8(cmp + i + lane);
+                    c1 = vld1q_u8(cmp + i + 32u + lane);
+                } else {
+                    const uint8x16x2_t sa = vld2q_u8(src0 + i + 2u * lane);
+                    const uint8x16x2_t sb = vld2q_u8(src1 + i + 2u * lane);
+                    const uint8x16x2_t sc = vld2q_u8(cmp + i + 2u * lane);
+                    a0 = sa.val[0];
+                    a1 = sa.val[1];
+                    b0 = sb.val[0];
+                    b1 = sb.val[1];
+                    c0 = sc.val[0];
+                    c1 = sc.val[1];
+                }
+                uint8x16_t r0_lo = zero, r0_hi = zero, r1_lo = zero, r1_hi = zero;
+                neon_pmull_tower16_acc_branchless(
+                    r0_lo, r0_hi, r1_lo, r1_hi,
+                    vreinterpretq_p8_u8(a0), vreinterpretq_p8_u8(a1),
+                    vreinterpretq_p8_u8(veorq_u8(a0, a1)), vk0_0, vk1_0, vk2_0);
+                neon_pmull_tower16_acc_branchless(
+                    r0_lo, r0_hi, r1_lo, r1_hi,
+                    vreinterpretq_p8_u8(b0), vreinterpretq_p8_u8(b1),
+                    vreinterpretq_p8_u8(veorq_u8(b0, b1)), vk0_1, vk1_1, vk2_1);
+                const uint8x16_t o0 = neon_reduce_pmull_p8(r0_lo, r0_hi, red_lo_tbl, red_hi_tbl, mask_0f);
+                const uint8x16_t o1 = neon_reduce_pmull_p8(r1_lo, r1_hi, red_lo_tbl, red_hi_tbl, mask_0f);
+                const uint8x16_t diff = vorrq_u8(veorq_u8(o0, c0), veorq_u8(o1, c1));
+                const uint8x8_t p = vorr_u8(vget_low_u8(diff), vget_high_u8(diff));
+                if (vget_lane_u64(vreinterpret_u64_u8(p), 0) != 0ULL) return 1u;
+            }
+        }
+        return 0u;
     }
 
     // ========================================================================

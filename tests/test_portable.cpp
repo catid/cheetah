@@ -3612,7 +3612,12 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
             {16u, 4u, 576u},
             {10u, 6u, 4129u},
             {4u, 4u, 193u},
-            {4u, 8u, 257u},  // M > K -> exercises ep > max_ed parity recovery branch!
+            {4u, 8u, 257u},     // M > K -> exercises ep > max_ed parity recovery branch!
+            {11u, 4u, 104857u}, // K=11 (N=15), exact 1572864/15 = 104857 threshold
+            {11u, 4u, 104858u}, // K=11 (N=15), threshold + 1 (> 1.5 MiB, low-K 2-pass L1D route)
+            {12u, 4u, 98303u},  // K=12 (N=16), threshold - 1 (98304 - 1, non-aligned odd tail)
+            {12u, 4u, 98304u},  // K=12 (N=16), exact 1572864/16 = 98304 threshold
+            {12u, 4u, 98305u},  // K=12 (N=16), threshold + 1 (> 1.5 MiB, wide-K 4608B 1-pass route + odd tail!)
         };
         for (const auto& tc : d8_cases) {
             const uint32_t N = tc.K + tc.M;
@@ -3675,13 +3680,43 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
                             mask[pi] = 1u;
                             std::memset(cur[pi].ptr, 0xDD, tc.S);
                         }
-                        CHECK_TRUE(c->decode(ptrs.data(), mask.data(), tc.S, ws, pool.get(),
-                                             DecodeMode::RecoverAllErased) == CodecStatus::Ok,
-                                   "Direct8 merged decode failed");
-                        for (uint32_t i = 0u; i < N; ++i) {
-                            CHECK_TRUE(std::memcmp(cur[i].ptr, orig[i].ptr, tc.S) == 0,
-                                       "Direct8 merged decode mismatch");
+                        for (PinnedThreadPool* p_use : {static_cast<PinnedThreadPool*>(nullptr), pool.get()}) {
+                            if (p_use != nullptr) {
+                                for (uint32_t i = 0u; i < N; ++i) {
+                                    if (mask[i]) std::memset(cur[i].ptr, 0xA5, tc.S);
+                                }
+                            }
+                            CHECK_TRUE(c->decode(ptrs.data(), mask.data(), tc.S, ws, p_use,
+                                                 DecodeMode::RecoverAllErased) == CodecStatus::Ok,
+                                       "Direct8 merged decode failed");
+                            for (uint32_t i = 0u; i < N; ++i) {
+                                CHECK_TRUE(std::memcmp(cur[i].ptr, orig[i].ptr, tc.S) == 0,
+                                           "Direct8 merged decode mismatch");
+                            }
                         }
+                    }
+                }
+                {
+                    // Also test parity-only recovery (ed == 0, ep == min(2, tc.M)) across 1T & MT!
+                    const uint32_t ep_only = std::min<uint32_t>(2u, tc.M);
+                    std::vector<AlignedBuf> cur(N);
+                    std::vector<uint8_t*> ptrs(N);
+                    std::vector<uint8_t> mask(N, 0u);
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        cur[i] = AlignedBuf(tc.S);
+                        std::memcpy(cur[i].ptr, orig[i].ptr, tc.S);
+                        ptrs[i] = cur[i].ptr;
+                    }
+                    for (uint32_t e = 0u; e < ep_only; ++e) {
+                        mask[tc.K + e] = 1u;
+                        std::memset(cur[tc.K + e].ptr, 0x5A, tc.S);
+                    }
+                    CHECK_TRUE(c->decode(ptrs.data(), mask.data(), tc.S, ws, nullptr,
+                                         DecodeMode::RecoverAllErased) == CodecStatus::Ok,
+                               "Direct8 parity-only 1T decode failed");
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        CHECK_TRUE(std::memcmp(cur[i].ptr, orig[i].ptr, tc.S) == 0,
+                                   "Direct8 parity-only 1T decode mismatch");
                     }
                 }
                 if (tc.M > tc.K) {

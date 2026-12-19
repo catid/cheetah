@@ -260,59 +260,26 @@ fn emit_rerun_for_tree(dir: &Path) {
     }
 }
 
+include!("build_env_guard.rs");
+
 fn check_unsafe_env_flags(target: &str) {
     println!("cargo:rerun-if-env-changed=CHEETAH_SYS_ALLOW_UNSAFE_ENV_FLAGS");
     if env::var("CHEETAH_SYS_ALLOW_UNSAFE_ENV_FLAGS").as_deref() == Ok("1") {
         return;
     }
-    let target_us = target.replace('-', "_");
-    let vars = [
-        "CFLAGS".to_string(),
-        "CXXFLAGS".to_string(),
-        "TARGET_CFLAGS".to_string(),
-        "TARGET_CXXFLAGS".to_string(),
-        format!("CFLAGS_{target_us}"),
-        format!("CXXFLAGS_{target_us}"),
-        format!("CFLAGS_{target}"),
-        format!("CXXFLAGS_{target}"),
-    ];
-    for var in &vars {
+    let host = env::var("HOST").ok();
+    for var in candidate_env_flag_vars(target, host.as_deref()) {
         println!("cargo:rerun-if-env-changed={var}");
-        let Ok(val) = env::var(var) else {
-            continue;
-        };
-        for raw_tok in val.split_whitespace() {
-            let tok = raw_tok.to_ascii_lowercase();
-            let forbidden = tok == "-march=native"
-                || tok.starts_with("-march=x86-64-v")
-                || tok.starts_with("-mavx")
-                || tok == "-mgfni"
-                || tok == "-msse3"
-                || tok == "-mssse3"
-                || tok.starts_with("-msse4")
-                || tok == "-mbmi"
-                || tok == "-mbmi2"
-                || tok == "-mpopcnt"
-                || tok == "-mpclmul"
-                || tok == "-mvpclmulqdq"
-                || tok == "-mfma"
-                || tok == "-flto"
-                || tok.starts_with("-flto=")
-                || tok == "-msse2avx"
-                || tok.contains("-msse2avx")
-                || tok.starts_with("/arch:avx")
-                || tok.starts_with("-arch:avx")
-                || tok == "/gl"
-                || tok == "-gl";
-            if forbidden {
-                panic!(
-                    "cheetah-sys: {var} contains {raw_tok}, which breaks Cheetah per-TU ISA \
-                     isolation (baseline TUs must remain strict SSE2 / ARMv8.0-A and LTO must \
-                     stay OFF). Remove {raw_tok} from {var} or set \
-                     CHEETAH_SYS_ALLOW_UNSAFE_ENV_FLAGS=1 to override at your own risk."
-                );
-            }
-        }
+    }
+    if let Some((var, bad_tok)) =
+        find_first_unsafe_env_flag(target, host.as_deref(), |k| env::var(k).ok())
+    {
+        panic!(
+            "cheetah-sys: {var} contains {bad_tok}, which breaks Cheetah per-TU ISA \
+             isolation (baseline TUs must remain strict SSE2 / ARMv8.0-A and LTO must \
+             stay OFF). Remove {bad_tok} from {var} or set \
+             CHEETAH_SYS_ALLOW_UNSAFE_ENV_FLAGS=1 to override at your own risk."
+        );
     }
 }
 

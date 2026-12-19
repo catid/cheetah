@@ -4244,7 +4244,15 @@ CHEETAH_NOINLINE static void pu_compact64_gf16_avx512(
         for (uint32_t a = 0u; a < P; ++a) {
             __m512i* va = s->v[a];
             const __m512i z0 = _mm512_setzero_si512();
-            for (uint32_t j = 0u; j < 64u; ++j) va[j] = z0;
+            for (uint32_t j = 0u; j < 64u; j += 4u) {
+                _mm512_store_si512(va + j + 0u, z0);
+                _mm512_store_si512(va + j + 1u, z0);
+                _mm512_store_si512(va + j + 2u, z0);
+                _mm512_store_si512(va + j + 3u, z0);
+#if defined(__GNUC__) || defined(__clang__)
+                asm volatile("" : : "r"(va + j) : "memory");
+#endif
+            }
 
             const size_t pkt_off = off + static_cast<size_t>(a) * 64u;
             for (uint32_t j = 0u; j < num_updates; ++j) {

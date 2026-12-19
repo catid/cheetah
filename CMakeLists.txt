@@ -873,24 +873,29 @@ if(CHEETAH_ARCH_ARM64)
             check_cxx_compiler_flag("-Xarch_arm64 -march=armv8-a+simd+nosve+nocrypto+nosha3 -Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_xarch_arm64_armv80_pair)
         endif()
         if(_cheetah_has_xarch_arm64_armv80_pair)
-            set(_cheetah_xarch_arm64_base
+            set(_cheetah_xarch_arm64_base_src
                 "-Xarch_arm64" "-march=armv8-a+simd+nosve+nocrypto+nosha3"
                 "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+nosha3"
             )
-            set_property(SOURCE ${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES}
-                APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_xarch_arm64_base}
+            set(_cheetah_xarch_arm64_base_tgt
+                "SHELL:-Xarch_arm64 -march=armv8-a+simd+nosve+nocrypto+nosha3"
+                "SHELL:-Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3"
             )
-            list(APPEND CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_xarch_arm64_base})
-            list(APPEND CHEETAH_X86_BASELINE_C_TARGET_FLAGS ${_cheetah_xarch_arm64_base})
+            set_property(SOURCE ${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES}
+                APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_xarch_arm64_base_src}
+            )
+            list(APPEND CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_xarch_arm64_base_tgt})
+            list(APPEND CHEETAH_X86_BASELINE_C_TARGET_FLAGS ${_cheetah_xarch_arm64_base_tgt})
         else()
             check_cxx_compiler_flag("-Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_xarch_arm64_armv80)
             if(_cheetah_has_xarch_arm64_armv80)
-                set(_cheetah_xarch_arm64_base "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+nosha3")
+                set(_cheetah_xarch_arm64_base_src "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+nosha3")
+                set(_cheetah_xarch_arm64_base_tgt "SHELL:-Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3")
                 set_property(SOURCE ${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES}
-                    APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_xarch_arm64_base}
+                    APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_xarch_arm64_base_src}
                 )
-                list(APPEND CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_xarch_arm64_base})
-                list(APPEND CHEETAH_X86_BASELINE_C_TARGET_FLAGS ${_cheetah_xarch_arm64_base})
+                list(APPEND CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_xarch_arm64_base_tgt})
+                list(APPEND CHEETAH_X86_BASELINE_C_TARGET_FLAGS ${_cheetah_xarch_arm64_base_tgt})
             endif()
         endif()
         if(NOT MSVC)

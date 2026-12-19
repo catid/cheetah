@@ -1933,7 +1933,6 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
     num_threads_ = static_cast<uint32_t>(assigned_cpus_.size());
     online_cpus_ = static_cast<uint32_t>(std::max(1, topo.num_logical_cpus));
     detail::g_cached_online_cpus.store(online_cpus_, std::memory_order_relaxed);
-    fast_cores_ = (topo.num_fast_cores > 0) ? static_cast<uint32_t>(topo.num_fast_cores) : 0u;
     if (num_threads_ == 0) {
         assigned_cpus_.push_back(0);
         num_threads_ = 1;

@@ -1,6 +1,6 @@
 // Guarded Cantor GF(2^16) Parity-Update Fast-Path Equivalence, Canary & Full-Stripe Oracle Tests
 //   1. Exact caller workspace invariants (2,187,264 B bulk; 204,800 B compact; 0 B small tier).
-//   2. 32 validation, canary, sentinel, untouched-on-error, tail, layout & multi-worker checks.
+//   2. 50 validation, canary, sentinel, untouched-on-error, tail, layout & multi-worker checks.
 //   3. Exhaustive 41,664 C(64,3) untouched-triple mask check rotating 128 origins x 64 offsets.
 //   4. Independent zero-Cheetah Cantor GF(2^16) full-stripe re-encoding + 48-symbol direct
 //      Lagrange check + final-byte bit-flip negative controls across 3 fresh holdout seeds/shape.
@@ -427,12 +427,16 @@ static void run_exhaustive_41664_masks() {
     CheetahParityUpdate u[U]{};
     uint32_t n = 0u;
     std::set<uint32_t> origins;
+    std::vector<uint8_t> seen_origin_offset(128u * 64u, 0u);
 
     for (uint32_t i = 0u; i < 64u; ++i) {
         for (uint32_t j = i + 1u; j < 64u; ++j) {
             for (uint32_t k = j + 1u; k < 64u; ++k) {
-                const uint32_t origin = (n % (K / 64u)) * 64u;
+                const uint32_t origin_idx = n % (K / 64u);
+                const uint32_t origin = origin_idx * 64u;
+                const uint32_t byte_off = ((n / (K / 64u)) + 17u * origin_idx) % 64u;
                 origins.insert(origin);
+                seen_origin_offset[origin_idx * 64u + byte_off] = 1u;
                 uint32_t ptr = 0u;
                 for (uint32_t c = 0u; c < 64u; ++c) {
                     if (c != i && c != j && c != k) {
@@ -447,7 +451,7 @@ static void run_exhaustive_41664_masks() {
                     }
                 }
                 for (uint32_t r = 0u; r < R; ++r) {
-                    const size_t offset = (n % 64u) + static_cast<size_t>((r + n) % R) * S;
+                    const size_t offset = static_cast<size_t>(byte_off) + static_cast<size_t>((r + n) % R) * S;
                     da[r] = a.data() + offset;
                     db[r] = b.data() + offset;
                 }
@@ -458,10 +462,12 @@ static void run_exhaustive_41664_masks() {
             }
         }
     }
-    PU_REQUIRE(n == 41664u && origins.size() == 128u);
+    const size_t combo_cnt = static_cast<size_t>(
+        std::count(seen_origin_offset.begin(), seen_origin_offset.end(), uint8_t{1u}));
+    PU_REQUIRE(n == 41664u && origins.size() == 128u && combo_cnt == 8192u);
     cheetah_plan_destroy(p_fast);
     cheetah_plan_destroy(p_ctrl);
-    std::printf("[PASS] Exhaustive 41,664/41,664 C(64,3) untouched-triple masks exact across 128 origins x 64 offsets!\n");
+    std::printf("[PASS] Exhaustive 41,664/41,664 C(64,3) untouched-triple masks exact across all 8,192 (128 origins x 64 offsets) combinations!\n");
 }
 
 static void verify_full_stripe_seed(uint32_t U, uint32_t R, uint32_t S, uint64_t seed) {

@@ -237,8 +237,8 @@ automation:
       models: ["gemini-4-carbon-high", "gpt-6.3-astra"]
       framework: "Antigravity + Codex CLI"
       tool_setup: >-
-        Lean v4.35.0-rc2 + Mathlib v4.35.0-rc2 with lake build
-        (-DwarningAsError=true) elaboration, cross-model statement-fidelity and
+        Lean v4.35.0-rc2 + Mathlib v4.35.0-rc2 with lake build Solution TowerLchShardEc
+        (--wfail / -DwarningAsError=true) elaboration, cross-model statement-fidelity and
         proof audits, and three-kernel verification via lake comparator (Lean
         default kernel, nanoda, and con-ron).
       cost:
@@ -307,7 +307,7 @@ review:
     reduction (previously noted as unformalized in Ch. 5b), narrow-prefix
     stacked Hankel, multi-lane fallback convergence with monotonic prefix
     retention, and Frobenius Newton / subfield-GCD / basis-escape trace root
-    splitting. Verified end-to-end with zero warnings (-DwarningAsError=true)
+    splitting. Solution modules verified end-to-end with zero warnings (lake build Solution TowerLchShardEc --wfail; Challenge.lean carries only the 35 intentional sorry stubs)
     and three-kernel replay (Lean default kernel, nanoda, and con-ron).
 
 alignment:

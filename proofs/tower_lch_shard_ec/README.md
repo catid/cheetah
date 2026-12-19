@@ -1,8 +1,8 @@
 # TowerLchShardEc — Formal Verification of Subfield-Collapsed Artin–Schreier Tower LCH Transforms & Shard-Level Reed–Solomon Error Correction
 
-Lean `v4.35.0-rc2` + Mathlib formalization of **Subfield-Collapsed Artin–Schreier Tower Lin–Chung–Han (LCH) Transforms (`PhiLCH16`, `PhiLCH32`), Schechter–Cauchy & Zero-Virtual-Padding Alg 5 Erasure Coding, Transposed Spectral Cauchy & Coupled Group-Loss Rank, and Shard-Level Reed–Solomon Error/Erasure Decoding** adapted from [Cheetah-RS](https://github.com/catid/cheetah), prepared for submission to the [Palomar Registry](https://palomar-registry.org/).
+Lean `v4.35.0-rc2` + Mathlib formalization of **Subfield-Collapsed Artin–Schreier Tower Lin–Chung–Han (LCH) Transforms (`PhiLCH16`, `PhiLCH32`), Schechter–Cauchy & Zero-Virtual-Padding Alg 5 Erasure Coding, Transposed Spectral Cauchy & Coupled Group-Loss Rank, and Shard-Level Reed–Solomon Error/Erasure Decoding** adapted from [Cheetah-RS](https://github.com/catid/cheetah), prepared for submission to the [Palomar Registry](https://palomar-registry.org/) via <https://submit.palomar-registry.org/>.
 
-All `12` core definitions carry complete bodies (`0` definition `sorry`s), and all `35` advertised theorems in `Challenge.lean` (`comparator.json`) have complete symbolic proofs in `Solution.lean` (`TowerLchShardEc/*`) using only the standard Lean axioms (`propext`, `Quot.sound`, `Classical.choice`), with `sorry` confined strictly to the `35` theorem stubs in `Challenge.lean` (`957` physical lines, `74.7 KiB`) and zero `native_decide`.
+All `12` core definitions carry complete bodies (`0` definition `sorry`s), and all `35` advertised theorems in `Challenge.lean` (`comparator.json`) have complete symbolic proofs in `Solution.lean` (`TowerLchShardEc/*`) using only the standard Lean axioms (`propext`, `Quot.sound`, `Classical.choice`), with `sorry` confined strictly to the `35` theorem stubs in `Challenge.lean` (`957` physical lines, `74,702 B` / `72.95 KiB`) and zero `native_decide`.
 
 ## Mathematical Scope (`35` Theorems Across Parts I–VI)
 

@@ -38,8 +38,17 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 FROZEN_MAX_SPILLS = 0
 EM_X86_64 = 62
 EM_AARCH64 = 183
+MACHO_MH_MAGIC_64 = 0xFEEDFACF
+MACHO_MH_CIGAM_64 = 0xCFFAEDFE
+MACHO_FAT_MAGIC = 0xCAFEBABE
+MACHO_FAT_CIGAM = 0xBEBAFECA
+MACHO_FAT_MAGIC_64 = 0xCAFEBABF
+MACHO_FAT_CIGAM_64 = 0xBFBAFECA
+MACHO_CPU_TYPE_X86_64 = 0x01000007
+MACHO_CPU_TYPE_ARM64 = 0x0100000C
 
 FUNC_HDR_RE = re.compile(r"^([0-9a-fA-F]+)\s+<(.+)>:\s*$")
+MACHO_FUNC_HDR_RE = re.compile(r"^([_A-Za-z$][\w$.<>:, ()*&~+-]*):\s*$")
 INSN_RE = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2,8}\s+)+\s*([a-zA-Z0-9_.]+)\s*(.*)$"
 )
@@ -94,10 +103,25 @@ def detect_arch_from_disasm(asm_text: str) -> str:
         return "arm64"
     if "x86-64" in head or "x86_64" in head:
         return "x86_64"
-    # Fallback heuristic on instruction registers
-    if "%rsp" in asm_text or "%zmm" in asm_text or "%ymm" in asm_text:
+    # Fallback heuristic on instruction registers / mnemonics (including Mach-O --macho output)
+    if (
+        "%rsp" in asm_text
+        or "%rbp" in asm_text
+        or "%zmm" in asm_text
+        or "%ymm" in asm_text
+        or "%xmm" in asm_text
+    ):
         return "x86_64"
-    if re.search(r"\b(?:stp|ldp|cbnz|cbz)\b", asm_text) or "[sp" in asm_text.lower():
+    if (
+        re.search(
+            r"\b(?:stp|ldp|cbnz|cbz|tbz|tbnz|retab|retaa|b\.(?:eq|ne|lt|le|gt|ge|lo|ls|hi|hs|cc|cs|mi|pl))\b",
+            asm_text,
+            re.IGNORECASE,
+        )
+        or re.search(r"\b[qvz](?:[0-9]|[12][0-9]|3[01])(?:\.[0-9]*[bhsdq])?\b", asm_text, re.IGNORECASE)
+        or "[sp" in asm_text.lower()
+        or "[x29" in asm_text.lower()
+    ):
         return "arm64"
     return "x86_64"
 
@@ -219,16 +243,41 @@ def _extract_arm64_q_stack_access(
     return (rw, slots)
 
 
-def analyze_disassembly_text(asm_text: str, obj_name: str = "<mem>") -> List[SpillSite]:
-    arch = detect_arch_from_disasm(asm_text)
+def _is_macho_func_header(line: str) -> Optional[str]:
+    m = MACHO_FUNC_HDR_RE.match(line)
+    if not m:
+        return None
+    cand = m.group(1).strip()
+    low = cand.lower()
+    if (
+        "/" in cand
+        or "\\" in cand
+        or low.startswith("disassembly of ")
+        or low.startswith("contents of ")
+        or low.endswith(" section")
+        or low in ("section",)
+    ):
+        return None
+    return cand
+
+
+def analyze_disassembly_stats(
+    asm_text: str, obj_name: str = "<mem>", arch_hint: Optional[str] = None
+) -> Tuple[List[SpillSite], int, int]:
+    arch = arch_hint if arch_hint in ("x86_64", "arm64") else detect_arch_from_disasm(asm_text)
     spills: List[SpillSite] = []
+    func_count = 0
+    insn_count = 0
 
     cur_func: Optional[str] = None
     fn_insns: List[Tuple[int, str, str]] = []
 
     def flush_func() -> None:
+        nonlocal func_count, insn_count
         if not cur_func or not fn_insns:
             return
+        func_count += 1
+        insn_count += len(fn_insns)
         f_start = fn_insns[0][0]
         uses_frame_ptr = _function_establishes_frame_pointer(arch, fn_insns)
         loops: List[Tuple[int, int]] = []
@@ -243,6 +292,12 @@ def analyze_disassembly_text(asm_text: str, obj_name: str = "<mem>") -> List[Spi
                             tgt = int(m.group(1), 16)
                             if f_start <= tgt < addr:
                                 loops.append((tgt, addr))
+                        else:
+                            first_tok = ops.split()[0].lstrip("$#") if ops.split() else ""
+                            if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", first_tok):
+                                tgt = int(first_tok, 16)
+                                if f_start <= tgt < addr:
+                                    loops.append((tgt, addr))
             else:
                 if lm in ("b", "cbz", "cbnz", "tbz", "tbnz") or lm.startswith("b."):
                     m = ARM64_BR_TARGET_RE.search(ops)
@@ -335,6 +390,12 @@ def analyze_disassembly_text(asm_text: str, obj_name: str = "<mem>") -> List[Spi
             cur_func = fm.group(2).strip()
             fn_insns = []
             continue
+        mf = _is_macho_func_header(line)
+        if mf is not None:
+            flush_func()
+            cur_func = mf
+            fn_insns = []
+            continue
         if cur_func is None:
             continue
         im = INSN_RE.match(line) or INSN_NOHEX_RE.match(line)
@@ -342,6 +403,13 @@ def analyze_disassembly_text(asm_text: str, obj_name: str = "<mem>") -> List[Spi
             fn_insns.append((int(im.group(1), 16), im.group(2), im.group(3)))
 
     flush_func()
+    return spills, func_count, insn_count
+
+
+def analyze_disassembly_text(
+    asm_text: str, obj_name: str = "<mem>", arch_hint: Optional[str] = None
+) -> List[SpillSite]:
+    spills, _, _ = analyze_disassembly_stats(asm_text, obj_name=obj_name, arch_hint=arch_hint)
     return spills
 
 
@@ -418,6 +486,70 @@ def objdump_candidates_for_machine(
     return llvm_cands + ("objdump",)
 
 
+def detect_macho_cputypes_bytes(raw: bytes) -> Optional[Set[int]]:
+    if len(raw) >= 8:
+        magic_le = struct.unpack("<I", raw[:4])[0]
+        magic_be = struct.unpack(">I", raw[:4])[0]
+        if magic_le == MACHO_MH_MAGIC_64:
+            return {struct.unpack("<I", raw[4:8])[0]}
+        if magic_be == MACHO_MH_MAGIC_64:
+            return {struct.unpack(">I", raw[4:8])[0]}
+        if magic_be == MACHO_FAT_MAGIC:
+            nfat = struct.unpack(">I", raw[4:8])[0]
+            if 0 < nfat <= 16 and len(raw) >= 8 + nfat * 20:
+                return {struct.unpack(">I", raw[8 + i * 20 : 12 + i * 20])[0] for i in range(nfat)}
+            return set()
+        if magic_be == MACHO_FAT_CIGAM:
+            nfat = struct.unpack("<I", raw[4:8])[0]
+            if 0 < nfat <= 16 and len(raw) >= 8 + nfat * 20:
+                return {struct.unpack("<I", raw[8 + i * 20 : 12 + i * 20])[0] for i in range(nfat)}
+            return set()
+        if magic_be == MACHO_FAT_MAGIC_64:
+            nfat = struct.unpack(">I", raw[4:8])[0]
+            if 0 < nfat <= 16 and len(raw) >= 8 + nfat * 32:
+                return {struct.unpack(">I", raw[8 + i * 32 : 12 + i * 32])[0] for i in range(nfat)}
+            return set()
+        if magic_be == MACHO_FAT_CIGAM_64:
+            nfat = struct.unpack("<I", raw[4:8])[0]
+            if 0 < nfat <= 16 and len(raw) >= 8 + nfat * 32:
+                return {struct.unpack("<I", raw[8 + i * 32 : 12 + i * 32])[0] for i in range(nfat)}
+            return set()
+    if raw[:8] == b"!<arch>\n":
+        cputypes: Set[int] = set()
+        le_sig = struct.pack("<I", MACHO_MH_MAGIC_64)
+        pos = 8
+        while True:
+            idx = raw.find(le_sig, pos)
+            if idx < 0 or idx + 8 > len(raw):
+                break
+            cputypes.add(struct.unpack("<I", raw[idx + 4 : idx + 8])[0])
+            pos = idx + 8
+        if cputypes:
+            return cputypes
+    return None
+
+
+def detect_macho_arches(path: Path) -> Optional[Tuple[List[str], Set[int]]]:
+    try:
+        with path.open("rb") as f:
+            head = f.read(2 * 1024 * 1024)
+    except OSError:
+        return None
+    mc = detect_macho_cputypes_bytes(head)
+    if mc is None:
+        return None
+    arches: List[str] = []
+    unknown: Set[int] = set()
+    if MACHO_CPU_TYPE_X86_64 in mc:
+        arches.append("x86_64")
+    if MACHO_CPU_TYPE_ARM64 in mc:
+        arches.append("arm64")
+    for ct in mc:
+        if ct not in (MACHO_CPU_TYPE_X86_64, MACHO_CPU_TYPE_ARM64):
+            unknown.add(ct)
+    return arches, unknown
+
+
 def find_objdump_for_target(
     path: Path, objdump_override: Optional[str] = None
 ) -> str:
@@ -429,6 +561,22 @@ def find_objdump_for_target(
         if p.is_file():
             return str(p)
         raise RuntimeError(f"Requested --objdump binary not found: {objdump_override!r}")
+
+    macho_info = detect_macho_arches(path)
+    if macho_info is not None:
+        llvm_cands: Tuple[str, ...] = (
+            "llvm-objdump-20",
+            "llvm-objdump-19",
+            "llvm-objdump-18",
+            "llvm-objdump-17",
+            "llvm-objdump",
+        )
+        cands = llvm_cands + (("objdump",) if sys.platform == "darwin" else ())
+        for cand in cands:
+            found = shutil.which(cand)
+            if found:
+                return found
+        raise RuntimeError(f"No Mach-O capable llvm-objdump found for {path}; tried {cands}")
 
     e_machine = detect_elf_machine(path)
     cands = objdump_candidates_for_machine(e_machine)
@@ -445,6 +593,7 @@ def audit_targets(
     targets: Sequence[Path],
     max_spills: int = FROZEN_MAX_SPILLS,
     objdump_override: Optional[str] = None,
+    required_arches: Optional[Sequence[str]] = None,
 ) -> Tuple[bool, List[SpillSite], List[str], List[str]]:
     if isinstance(max_spills, bool) or not isinstance(max_spills, int) or max_spills < 0:
         return False, [], [f"Invalid max_spills={max_spills!r} (must be 0)"], []
@@ -502,13 +651,69 @@ def audit_targets(
             errors.append(str(exc))
             continue
         tools_used.add(Path(objdump_bin).name)
-        cmd = [objdump_bin, "-d", "-C", str(obj)]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            cmd_str = " ".join(cmd)
-            errors.append(f"`{cmd_str}` failed (rc={proc.returncode}): {proc.stderr.strip()}")
-            continue
-        all_spills.extend(analyze_disassembly_text(proc.stdout, obj.name))
+        macho_info = detect_macho_arches(obj)
+        if macho_info is not None:
+            m_arches, m_unknown = macho_info
+            if m_unknown:
+                errors.append(f"{obj.name}: unsupported Mach-O cputype(s): {[hex(x) for x in sorted(m_unknown)]}")
+                continue
+            if not m_arches:
+                errors.append(f"{obj.name}: Mach-O binary contains 0 supported architecture slices")
+                continue
+            if required_arches is not None:
+                req_list = [ ("arm64" if a == "aarch64" else a) for a in required_arches ]
+                missing_sl = [a for a in req_list if a not in m_arches]
+                if missing_sl:
+                    errors.append(f"{obj.name}: missing required Mach-O slice(s) {missing_sl} (present={m_arches})")
+                    continue
+                slices = req_list
+            else:
+                slices = m_arches
+            for sl_arch in slices:
+                cmd = [objdump_bin, f"--arch={sl_arch}", "-d", "-C", str(obj)]
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                if proc.returncode != 0:
+                    cmd_str = " ".join(cmd)
+                    errors.append(f"`{cmd_str}` failed (rc={proc.returncode}): {proc.stderr.strip()}")
+                    continue
+                sl_spills, fn_cnt, insn_cnt = analyze_disassembly_stats(
+                    proc.stdout, f"{obj.name}[{sl_arch}]", arch_hint=sl_arch
+                )
+                if fn_cnt == 0 or insn_cnt == 0:
+                    errors.append(
+                        f"{obj.name}[{sl_arch}]: disassembled 0 recognized functions/instructions "
+                        f"(funcs={fn_cnt}, insns={insn_cnt}) — refusing blind pass"
+                    )
+                    continue
+                all_spills.extend(sl_spills)
+        else:
+            em = detect_elf_machine(obj)
+            elf_arch: Optional[str] = (
+                "arm64" if em == EM_AARCH64 else ("x86_64" if em == EM_X86_64 else None)
+            )
+            if required_arches is not None and elf_arch is not None:
+                req_list = [("arm64" if a == "aarch64" else a) for a in required_arches]
+                if len(req_list) > 1 or (req_list and elf_arch not in req_list):
+                    errors.append(
+                        f"{obj.name}: ELF arch '{elf_arch}' does not satisfy required slice(s) {req_list}"
+                    )
+                    continue
+            cmd = [objdump_bin, "-d", "-C", str(obj)]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                cmd_str = " ".join(cmd)
+                errors.append(f"`{cmd_str}` failed (rc={proc.returncode}): {proc.stderr.strip()}")
+                continue
+            el_spills, fn_cnt, insn_cnt = analyze_disassembly_stats(
+                proc.stdout, obj.name, arch_hint=elf_arch
+            )
+            if fn_cnt == 0 or insn_cnt == 0:
+                errors.append(
+                    f"{obj.name}: disassembled 0 recognized functions/instructions "
+                    f"(funcs={fn_cnt}, insns={insn_cnt}) — refusing blind pass"
+                )
+                continue
+            all_spills.extend(el_spills)
 
     zmm_spills = [s for s in all_spills if s.arch == "x86_64"]
     q_spills = [s for s in all_spills if s.arch == "arm64"]
@@ -728,9 +933,104 @@ Disassembly of section .text:
     if len(s8) != 4 or {x.rw for x in s8} != {"W", "R"}:
         raise AssertionError(f"Self-test #8b (spilling SVE Z7 + P3) expected 4 W+R sites, got: {s8}")
 
+    # 9. Mach-O `--macho` / otool style disassembly (no `<sym>:` angle brackets, plain hex branch targets)
+    #    AND universal fat Mach-O 2-slice (`x86_64` clean + `arm64` spilling) + 0-insn fail-closed gate!
+    macho_arm64_asm = """
+test_macho_arm64.o:
+(__TEXT,__text) section
+_arm_macho_spill_loop:
+       0: 00 00 80 d2   mov x0, #0x0
+       4: e0 03 80 3d   str q0, [sp]
+       8: e0 03 c0 3d   ldr q0, [sp]
+       c: 00 04 00 91   add x0, x0, #0x1
+      10: 1f 00 01 eb   cmp x0, x1
+      14: 81 ff ff 54   b.ne 0x4
+      18: c0 03 5f d6   ret
+"""
+    s9m = analyze_disassembly_text(macho_arm64_asm, "test_macho_arm64.o")
+    if len(s9m) != 2 or {x.arch for x in s9m} != {"arm64"} or {x.rw for x in s9m} != {"W", "R"}:
+        raise AssertionError(f"Self-test #9a (Mach-O --macho ARM64 Q spill) expected 2 W+R sites, got: {s9m}")
+
+    def _make_thin_macho64(cputype: int, cpusubtype: int, code: bytes, sym_name: bytes) -> bytes:
+        # Minimal valid 64-bit MH_OBJECT with LC_SEGMENT_64 (__TEXT,__text) + LC_SYMTAB (1 external symbol at 0)
+        hdr_sz = 32
+        seg_cmd_sz = 72 + 80
+        sym_cmd_sz = 24
+        cmds_sz = seg_cmd_sz + sym_cmd_sz
+        text_off = (hdr_sz + cmds_sz + 15) & ~15
+        sym_off = (text_off + len(code) + 7) & ~7
+        strtab = b"\x00" + sym_name + b"\x00"
+        str_off = sym_off + 16
+        hdr = struct.pack("<IIIIIIII", MACHO_MH_MAGIC_64, cputype, cpusubtype, 1, 2, cmds_sz, 0, 0)
+        seg = struct.pack(
+            "<II16sQQQQIIII",
+            0x19, seg_cmd_sz, b"\x00" * 16, 0, len(code), text_off, len(code), 7, 7, 1, 0,
+        )
+        sect = struct.pack(
+            "<16s16sQQIIIIIIII",
+            b"__text".ljust(16, b"\x00"), b"__TEXT".ljust(16, b"\x00"),
+            0, len(code), text_off, 4, 0, 0, 0x80000400, 0, 0, 0,
+        )
+        symcmd = struct.pack("<IIIIII", 0x02, sym_cmd_sz, sym_off, 1, str_off, len(strtab))
+        nlist64 = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
+        buf = bytearray(hdr + seg + sect + symcmd)
+        buf.extend(b"\x00" * (text_off - len(buf)))
+        buf.extend(code)
+        buf.extend(b"\x00" * (sym_off - len(buf)))
+        buf.extend(nlist64)
+        buf.extend(strtab)
+        return bytes(buf)
+
+    import tempfile
+    x86_thin = _make_thin_macho64(MACHO_CPU_TYPE_X86_64, 3, b"\xc3", b"_x86_clean")
+    arm_code = struct.pack(
+        "<6I",
+        0xD2800008,  # mov x8, #0
+        0x3D8003E0,  # str q0, [sp]
+        0x3DC003E0,  # ldr q0, [sp]
+        0x91000508,  # add x8, x8, #1
+        0x54FFFFA1,  # b.ne -12 (0x4)
+        0xD65F03C0,  # ret
+    )
+    arm_thin = _make_thin_macho64(MACHO_CPU_TYPE_ARM64, 0, arm_code, b"_arm_spill")
+    off1 = 64
+    off2 = (off1 + len(x86_thin) + 63) & ~63
+    fat_hdr = struct.pack(
+        ">II", MACHO_FAT_MAGIC, 2
+    ) + struct.pack(
+        ">IIIII", MACHO_CPU_TYPE_X86_64, 3, off1, len(x86_thin), 4
+    ) + struct.pack(
+        ">IIIII", MACHO_CPU_TYPE_ARM64, 0, off2, len(arm_thin), 4
+    )
+    fat_bytes = bytearray(fat_hdr)
+    fat_bytes.extend(b"\x00" * (off1 - len(fat_bytes)))
+    fat_bytes.extend(x86_thin)
+    fat_bytes.extend(b"\x00" * (off2 - len(fat_bytes)))
+    fat_bytes.extend(arm_thin)
+
+    empty_arm_thin = _make_thin_macho64(MACHO_CPU_TYPE_ARM64, 0, b"", b"_empty")
+    has_llvm_objdump = any(
+        shutil.which(c) for c in ("llvm-objdump-20", "llvm-objdump-19", "llvm-objdump-18", "llvm-objdump-17", "llvm-objdump")
+    )
+    if has_llvm_objdump:
+        with tempfile.TemporaryDirectory() as td:
+            fat_p = Path(td) / "universal_spill.o"
+            fat_p.write_bytes(bytes(fat_bytes))
+            ok_u, sp_u, errs_u, _ = audit_targets([fat_p])
+            if ok_u or len(sp_u) != 2:
+                raise AssertionError(
+                    f"Self-test #9b (universal Mach-O hidden ARM64 spill) failed to catch 2 spills: ok={ok_u}, sp={sp_u}, errs={errs_u}"
+                )
+            empty_p = Path(td) / "empty_slice.o"
+            empty_p.write_bytes(empty_arm_thin)
+            ok_e, _, errs_e, _ = audit_targets([empty_p])
+            if ok_e or not any("0 recognized functions/instructions" in e for e in errs_e):
+                raise AssertionError(f"Self-test #9c (0-insn Mach-O object) failed to fail closed: ok={ok_e}, errs={errs_e}")
+
     print(
-        "[PASS] verify_simd_spills.py --self-test: all 8 x86-64 %zmm, ARM64 Q/SVE Z/P-register, "
-        "-fomit-frame-pointer %rbp, cross-arch ELF, and ratchet-ceiling self-tests passed!"
+        "[PASS] verify_simd_spills.py --self-test: all 9 x86-64 %zmm, ARM64 Q/SVE Z/P-register, "
+        "universal Mach-O 2-slice, 0-insn fail-closed, -fomit-frame-pointer %rbp, cross-arch ELF, "
+        "and ratchet-ceiling self-tests passed!"
     )
     return 0
 

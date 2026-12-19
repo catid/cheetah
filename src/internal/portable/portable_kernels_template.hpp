@@ -4613,6 +4613,11 @@ struct PortableKernelImpl {
         if (tw.kind == TwiddleKind::Subfield) {
             return Ops::scale_xor_cmp_gf8(src, cmp, len, tw.k0);
         }
+        if constexpr (requires {
+            Ops::sec_scale_tw_xor_cmp_gf16(src, cmp, len, tw, planar_altmap);
+        }) {
+            return Ops::sec_scale_tw_xor_cmp_gf16(src, cmp, len, tw, planar_altmap);
+        }
         if (planar_altmap) {
             alignas(64) uint8_t tmp[256];
             for (size_t i = 0u; i + 64u <= len; ) {
@@ -4846,6 +4851,11 @@ struct PortableKernelImpl {
         if (len == 0u) return 0u;
         const TowerTwiddle tw0 = pk_make_twiddle(c0, alpha);
         const TowerTwiddle tw1 = pk_make_twiddle(c1, alpha);
+        if constexpr (requires {
+            Ops::sec_scale2_tw_xor_cmp_gf16(src0, src1, cmp, len, tw0, tw1, planar_altmap);
+        }) {
+            return Ops::sec_scale2_tw_xor_cmp_gf16(src0, src1, cmp, len, tw0, tw1, planar_altmap);
+        }
         if (planar_altmap) {
             alignas(64) uint8_t tmp[256];
             for (size_t i = 0u; i + 64u <= len; ) {

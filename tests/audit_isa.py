@@ -215,7 +215,7 @@ ARM64_SVE_MNEM_RE = re.compile(
     r"^(?:cnt[bhwdp]|inc[bhwdp]|dec[bhwdp]|[su]q(?:inc|dec)[bhwdp]|"
     r"rdvl|addvl|addpl|setffr|wrffr|rdffr|ctermeq|ctermne|"
     r"ptrue|ptrues|pfalse|pfirst|pnext|ptest|"
-    r"while(?:lt|le|lo|ls|gt|ge|hi|hs)|ld[1-4]rq?[bhwd]|st[1-4][bhwd]|ldff1[bhwd]|ldnf1[bhwd])$"
+    r"while(?:lt|le|lo|ls|gt|ge|hi|hs)|ld[1-4](?:rq?)?[bhwd]|st[1-4][bhwd]|ldff1[bhwd]|ldnf1[bhwd])$"
 )
 ARM64_SVE_PMULL128_OPERAND_RE = re.compile(r"\.q\b", re.IGNORECASE)
 # Optional ARMv8.2-A FEAT_FP16 / FEAT_FHM / FEAT_FCMA scalar (h0..h31) and vector (.4h/.8h/.h[lane]) FP arithmetic
@@ -1453,6 +1453,11 @@ def run_self_test() -> int:
         ("sve2",      "  f8: a0812001 	smopa	za1.s, p0/m, p1/m, z0.b, z1.b"),
         ("sve2",      "  fc: c0820000 	mova	z0.s, p0/m, za0h.s[w12, 0]"),
         ("sve2",      " 100: c00800ff 	zero	{za0.d}"),
+        # Truncated / bare-mnemonic SVE ld1..ld4 without operand registers (Astra P2-4):
+        ("baseline",  " 104: a400a000 	ld1b"),
+        ("neon",      " 108: a400a000 	ld1b"),
+        ("neon_sha3", " 10c: a540a000 	ld2h"),
+        ("baseline",  " 110: e400a000 	st1b"),
     ]
     for tier, line in arm64_must_pass:
         parsed = parse_arm64_disasm_line(line)
@@ -1501,6 +1506,52 @@ cheetah_avx512.o:     file format elf64-x86-64
     if len(verify_simd_spills.analyze_disassembly_text(evex_vcompresspd_spill_asm, "cheetah_avx512.o")) < 2:
         failures.append("SPILL FALSE NEGATIVE (vcompresspd + vpxorq %zmm spill loop)")
 
+    # Universal Mach-O 2-slice object-map test (clean x86_64 slice + spilling/leaking ARM64 slice)
+    has_llvm_objdump = any(
+        shutil.which(c) for c in ("llvm-objdump-20", "llvm-objdump-19", "llvm-objdump-18", "llvm-objdump-17", "llvm-objdump")
+    )
+    if has_llvm_objdump:
+        import tempfile
+        def _mk_macho64(cputype: int, cpusub: int, code: bytes, sym: bytes) -> bytes:
+            hdr_sz, seg_sz, sym_sz = 32, 152, 24
+            text_off = (hdr_sz + seg_sz + sym_sz + 15) & ~15
+            sym_off = (text_off + len(code) + 7) & ~7
+            strtab = b"\x00" + sym + b"\x00"
+            str_off = sym_off + 16
+            hdr = struct.pack("<IIIIIIII", MACHO_MH_MAGIC_64, cputype, cpusub, 1, 2, seg_sz + sym_sz, 0, 0)
+            seg = struct.pack("<II16sQQQQIIII", 0x19, seg_sz, b"\x00" * 16, 0, len(code), text_off, len(code), 7, 7, 1, 0)
+            sect = struct.pack("<16s16sQQIIIIIIII", b"__text".ljust(16, b"\x00"), b"__TEXT".ljust(16, b"\x00"), 0, len(code), text_off, 4, 0, 0, 0x80000400, 0, 0, 0)
+            symc = struct.pack("<IIIIII", 0x02, sym_sz, sym_off, 1, str_off, len(strtab))
+            nl = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
+            b_arr = bytearray(hdr + seg + sect + symc)
+            b_arr.extend(b"\x00" * (text_off - len(b_arr)))
+            b_arr.extend(code)
+            b_arr.extend(b"\x00" * (sym_off - len(b_arr)))
+            b_arr.extend(nl + strtab)
+            return bytes(b_arr)
+
+        x86_sl = _mk_macho64(MACHO_CPU_TYPE_X86_64, 3, b"\xc3", b"_x86_ok")
+        arm_spill_code = struct.pack("<6I", 0xD2800008, 0x3D8003E0, 0x3DC003E0, 0x91000508, 0x54FFFFA1, 0xD65F03C0)
+        arm_sl = _mk_macho64(MACHO_CPU_TYPE_ARM64, 0, arm_spill_code, b"_arm_spill")
+        o1, o2 = 64, (64 + len(x86_sl) + 63) & ~63
+        fat = bytearray(
+            struct.pack(">II", MACHO_FAT_MAGIC, 2)
+            + struct.pack(">IIIII", MACHO_CPU_TYPE_X86_64, 3, o1, len(x86_sl), 4)
+            + struct.pack(">IIIII", MACHO_CPU_TYPE_ARM64, 0, o2, len(arm_sl), 4)
+        )
+        fat.extend(b"\x00" * (o1 - len(fat)) + x86_sl)
+        fat.extend(b"\x00" * (o2 - len(fat)) + arm_sl)
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "kernels_neon.cpp.o"
+            fp.write_bytes(bytes(fat))
+            tsv = Path(td) / "map.tsv"
+            tsv.write_text(f"{fp}\tneon\tsrc/internal/portable/kernels_neon.cpp\n", encoding="utf-8")
+            import io, contextlib
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                rc_om = run_object_map_audit(tsv, verbose=False)
+            if rc_om == 0:
+                failures.append("UNIVERSAL MACHO SPILL FALSE NEGATIVE (run_object_map_audit missed ARM64 Q-spill slice)")
+
     if failures:
         print("FAIL: audit_isa.py self-test failed:", file=sys.stderr)
         for f in failures:
@@ -1525,22 +1576,24 @@ def run_audit(args: argparse.Namespace) -> int:
     arch, src_to_tier = load_isa_manifest(manifest_path)
     if arch == "aarch64":
         arch = "arm64"
-    if arch not in ("x86_64", "arm64"):
+    if arch not in ("x86_64", "arm64", "macos_universal"):
         print(
-            f"ERROR: manifest arch is '{arch}' (this ELF ISA auditor targets x86_64 and arm64 builds)",
+            f"ERROR: manifest arch is '{arch}' (this ELF/Mach-O ISA auditor targets x86_64, arm64, and macos_universal builds)",
             file=sys.stderr,
         )
         return 2
+    manifest_arches: List[str] = ["x86_64", "arm64"] if arch == "macos_universal" else [arch]
 
     search_root, objs = discover_cheetah_objects(build_dir, args.config)
     if not objs:
         print(f"ERROR: no library .o files found under {search_root}", file=sys.stderr)
         return 2
 
-    # Ensure required binutils exist for target arch (readelf only needed for non-Mach-O ELF builds)
-    _ = find_nm_tool(arch)
-    if any(not is_macho_binary(o) for o in objs):
-        _ = find_readelf_tool(arch)
+    any_non_macho = any(not is_macho_binary(o) for o in objs)
+    for ma in manifest_arches:
+        _ = find_nm_tool(ma, is_macho=(not any_non_macho))
+        if any_non_macho:
+            _ = find_readelf_tool(ma)
 
     expected_by_tier: Dict[str, Set[str]] = {}
     for rel_src, tier in src_to_tier.items():
@@ -1554,8 +1607,8 @@ def run_audit(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    if arch == "arm64" and len(expected_by_tier.get("neon", set())) < 1:
-        print(f"ERROR: expected >=1 neon TU in arm64 manifest {manifest_path}", file=sys.stderr)
+    if arch in ("arm64", "macos_universal") and len(expected_by_tier.get("neon", set())) < 1:
+        print(f"ERROR: expected >=1 neon TU in {arch} manifest {manifest_path}", file=sys.stderr)
         return 2
     if arch == "x86_64" and (
         expected_by_tier.get("neon")
@@ -1604,8 +1657,21 @@ def run_audit(args: argparse.Namespace) -> int:
         if arch == "arm64" and tier not in ("baseline", "neon", "neon_sha3", "sve2"):
             errors.append(f"Unexpected x86-64 SIMD object ({tier}) in arm64 build: {rel_src}")
             continue
-        insns, _ = audit_object(obj, rel_src, tier, errors, args.verbose, arch=arch)
-        total_insns += insns
+        if arch == "macos_universal":
+            if tier in ("neon", "neon_sha3", "sve2"):
+                obj_arches = ["arm64"]
+            elif tier in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni"):
+                obj_arches = ["x86_64"]
+            elif rel_src.startswith("src/internal/regime"):
+                # x86-only baseline regime orchestrators guarded by `#if defined(__x86_64__)`
+                obj_arches = ["x86_64"]
+            else:
+                obj_arches = ["x86_64", "arm64"]
+        else:
+            obj_arches = [arch]
+        for obj_arch in obj_arches:
+            insns, _ = audit_object(obj, rel_src, tier, errors, args.verbose, arch=obj_arch)
+            total_insns += insns
         seen_sources.add(rel_src)
         counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
         if rel_src == "src/cheetah_cpu.cpp":
@@ -1622,15 +1688,26 @@ def run_audit(args: argparse.Namespace) -> int:
         errors.append(f"Missing expected manifested objects in {search_root}: {missing_objs}")
 
     # Hot-loop SIMD vector stack-spill gate (%zmm on AVX-512, q0..q31 on ARM64 leaf TUs)
-    spill_targets: List[Path] = []
-    for stier in ("avx512", "avx512_gfni", "neon", "neon_sha3", "sve2"):
-        spill_targets.extend(simd_objs_by_tier.get(stier, []))
-    if spill_targets:
-        sp_ok, _, sp_errs, _ = verify_simd_spills.audit_targets(spill_targets)
+    x86_spill_targets: List[Path] = []
+    for stier in ("avx512", "avx512_gfni"):
+        x86_spill_targets.extend(simd_objs_by_tier.get(stier, []))
+    if x86_spill_targets:
+        sp_ok, _, sp_errs, _ = verify_simd_spills.audit_targets(
+            x86_spill_targets, required_arches=["x86_64"]
+        )
+        if not sp_ok:
+            errors.extend(sp_errs)
+    arm_spill_targets: List[Path] = []
+    for stier in ("neon", "neon_sha3", "sve2"):
+        arm_spill_targets.extend(simd_objs_by_tier.get(stier, []))
+    if arm_spill_targets:
+        sp_ok, _, sp_errs, _ = verify_simd_spills.audit_targets(
+            arm_spill_targets, required_arches=["arm64"]
+        )
         if not sp_ok:
             errors.extend(sp_errs)
 
-    # Pool-Diag-OFF symbol hygiene check
+    # Pool-Diag-OFF symbol hygiene check across every declared architecture slice
     diag_off = args.hooks_off or (detect_pool_diag_off(build_dir) is True)
     diag_checked = 0
     so_path = find_artifact(build_dir, "libcheetah.so", args.config) or find_artifact(
@@ -1642,9 +1719,10 @@ def run_audit(args: argparse.Namespace) -> int:
         for p in (a_path, so_path):
             if p is not None:
                 arts.append(p)
-        diag_checked = audit_diag_off_symbols(arts, errors, arch=arch)
+        for ma in manifest_arches:
+            diag_checked = audit_diag_off_symbols(arts, errors, arch=ma)
 
-    # Exact 38/38 public C ABI header/CMake + libcheetah.so audit
+    # Exact 38/38 public C ABI header/CMake + libcheetah.so/.dylib audit across every slice
     header_exports = parse_header_exports(source_dir / "include" / "cheetah.h")
     cmake_exports = parse_cmake_exports(source_dir / "CMakeLists.txt")
     if header_exports != cmake_exports:
@@ -1662,13 +1740,14 @@ def run_audit(args: argparse.Namespace) -> int:
 
     shared_export_count = 0
     if so_path is not None:
-        shared_export_count = audit_shared_library(
-            so_path, header_exports, cmake_exports, errors, args.verbose, arch=arch
-        )
+        for ma in manifest_arches:
+            shared_export_count = audit_shared_library(
+                so_path, header_exports, cmake_exports, errors, args.verbose, arch=ma
+            )
     elif args.require_shared:
-        errors.append(f"Required shared library libcheetah.so not found under {build_dir}")
+        errors.append(f"Required shared library libcheetah.so/.dylib not found under {build_dir}")
 
-    # Linked-ELF audit
+    # Linked-ELF/Mach-O audit across every declared architecture slice
     linked_targets: List[Path] = []
     if args.linked_elf:
         for raw_p in args.linked_elf:
@@ -1700,10 +1779,15 @@ def run_audit(args: argparse.Namespace) -> int:
 
     linked_audited = 0
     for elf in linked_targets:
-        audit_linked_elf(elf, simd_objs_by_tier, xgetbv_objs, errors, args.verbose, arch=arch)
+        for ma in manifest_arches:
+            audit_linked_elf(elf, simd_objs_by_tier, xgetbv_objs, errors, args.verbose, arch=ma)
         linked_audited += 1
 
-    arch_label = "ARM64 (ARMv8.0-A)" if arch == "arm64" else "x86-64"
+    arch_label = (
+        "macOS Universal (x86-64 + ARM64)"
+        if arch == "macos_universal"
+        else ("ARM64 (ARMv8.0-A)" if arch == "arm64" else "x86-64")
+    )
     if errors:
         print(f"FAIL: Cheetah {arch_label} ELF ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
         for err in errors:
@@ -1775,7 +1859,9 @@ def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
             total_insns += insns
         counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
         if tier in ("avx512", "avx512_gfni", "neon", "neon_sha3", "sve2"):
-            sp_ok, _, sp_errs, _ = verify_simd_spills.audit_targets([obj_path])
+            sp_ok, _, sp_errs, _ = verify_simd_spills.audit_targets(
+                [obj_path], required_arches=target_arches
+            )
             if not sp_ok:
                 errors.extend(sp_errs)
     if errors:

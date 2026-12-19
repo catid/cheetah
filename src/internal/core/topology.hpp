@@ -613,7 +613,6 @@ private:
     uint32_t num_threads_ = 1;
     uint32_t num_active_ccds_ = 1;
     uint32_t online_cpus_ = 1;
-    uint32_t fast_cores_ = 0;
     int slot0_hw_ccd_ = -1;
     bool pin_caller_thread_ = false;
     std::atomic<bool> pinning_ok_{false};
