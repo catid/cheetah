@@ -542,6 +542,18 @@ if(CHEETAH_ARCH_X86_64)
             endforeach()
         endif()
 
+        # Universal Darwin x86-64 fallback for Clang < 20 (and pre-LLVM-20 AppleClang lacking znver5):
+        # Clang 20+ achieves 0 ZMM spills natively with `-mtune=znver5`, whereas Clang 18's `-mtune=znver4`
+        # fallback requires `-Xarch_x86_64 -fno-vectorize` on portable AVX-512 and `-Xarch_x86_64
+        # -fno-unroll-loops` on Regime 2b / 2b32 / Shard-EC AVX-512 GFNI leaves to hold 0 ZMM spills.
+        set(_cheetah_univ_x86_pre_clang20 FALSE)
+        if(CHEETAH_MACOS_UNIVERSAL AND (
+            (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "20.0")
+            OR (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND NOT _has_tune_znver5)
+        ))
+            set(_cheetah_univ_x86_pre_clang20 TRUE)
+        endif()
+
         # Strict VEX AVX2 + VEX GFNI (16 YMMs, zero EVEX / AVX-512).
         set(_cheetah_gfni_raw
             -march=x86-64
@@ -616,6 +628,24 @@ if(CHEETAH_ARCH_X86_64)
                 COMPILE_OPTIONS "${CHEETAH_AVX512_GFNI_FLAGS}"
                 COMPILE_DEFINITIONS "CHEETAH_ALLOW_AVX512_LEAF=1"
             )
+            if(_cheetah_univ_x86_pre_clang20)
+                _cheetah_wrap_x86_flags(
+                    _cheetah_avx512_gfni_no_unroll_flags
+                    ${_cheetah_avx512_gfni_raw}
+                    -fno-unroll-loops
+                )
+                if(NOT MSVC)
+                    list(APPEND _cheetah_avx512_gfni_no_unroll_flags -fno-exceptions)
+                endif()
+                set_source_files_properties(
+                    src/internal/regime2b/regime2b_kernels_avx512_gfni.cpp
+                    src/internal/regime2b/regime2b32_kernels_avx512_gfni.cpp
+                    src/internal/shard_ec/shard_ec_kernels_avx512_gfni.cpp
+                    PROPERTIES
+                    COMPILE_OPTIONS "${_cheetah_avx512_gfni_no_unroll_flags}"
+                    COMPILE_DEFINITIONS "CHEETAH_ALLOW_AVX512_LEAF=1"
+                )
+            endif()
         endif()
 
         # Plain non-GFNI 512-bit AVX-512F/BW/VL portable leaf TU (XFER-05, guarded by EXISTS).
@@ -650,6 +680,9 @@ if(CHEETAH_ARCH_X86_64)
                 endif()
                 if(CHEETAH_TUNE_FLAG)
                     list(APPEND _cheetah_avx512_portable_raw "${CHEETAH_TUNE_FLAG}")
+                endif()
+                if(_cheetah_univ_x86_pre_clang20)
+                    list(APPEND _cheetah_avx512_portable_raw -fno-vectorize)
                 endif()
                 _cheetah_wrap_x86_flags(CHEETAH_AVX512_PORTABLE_FLAGS ${_cheetah_avx512_portable_raw})
                 if(NOT MSVC)

@@ -274,10 +274,10 @@ ARM64_V81PLUS_SIMD_MNEM_RE = re.compile(
 ARM64_RCPC_MNEM_RE = re.compile(
     r"^(?:ldapr[bh]?|ldapur(?:b|h|sb|sh|sw)?|stlur[bh]?|ldap1|stl1|ldiapp|stilp)$"
 )
-# ARMv8.4+/v8.5+ FlagM / FlagM2, SB, WFxT, MTE, MOPS, HBC, SPECRES/BRBE/GCS, raw SYS/SYSL, and non-NOP PAuth:
+# ARMv8.4+/v8.5+ FlagM / FlagM2, SB, WFxT, MTE, MOPS, HBC, SPECRES/PREDRES2/ITE/BRBE/GCS, raw SYS/SYSL, and non-NOP PAuth:
 ARM64_POST_V80_SYS_AND_MISC_MNEM_RE = re.compile(
     r"^(?:cfinv|rmif|setf8|setf16|axflag|xaflag|sb|wfet|wfit|"
-    r"sys|sysl|at|tlbi|cfp|dvp|cpp|brb|gcsb|gcspushm|gcspopm|gcsss1|gcsss2|gcspushx|gcspopcx|gcspopx|"
+    r"sys|sysl|at|tlbi|cfp|dvp|cpp|cosp|trcit|brb|gcsb|gcspushm|gcspopm|gcsss1|gcsss2|gcspushx|gcspopcx|gcspopx|"
     r"irg|gmi|subp|subps|addg|subg|stg|stzg|st2g|stz2g|stgp|ldg|ldgm|stgm|stzgm|"
     r"cpyf?(?:p|m|e)[a-z]*|setg?(?:p|m|e)[a-z]*|bc\.[a-z]{2}|"
     r"pacd[ab]|paci[ab]|pacga|autd[ab]|auti[ab]|reta[ab]|bra[ab]z?|blra[ab]z?)$"
@@ -285,6 +285,15 @@ ARM64_POST_V80_SYS_AND_MISC_MNEM_RE = re.compile(
 # Strict ARMv8.0-A user-space EL0 `dc` / `ic` maintenance operations (excludes CCPP `cvap`, CCDP `cvadp`, MTE `gva`/`gzva`, etc.):
 ARM64_V80_ALLOWED_DC_OPS = frozenset({"zva", "civac", "cvac", "cvau"})
 ARM64_V80_ALLOWED_IC_OPS = frozenset({"ivau"})
+# Exact 5 permitted ARMv8.0-A EL0 cache maintenance 32-bit `SYS` encodings (with Rt[4:0] masked via `& 0xFFFFFFE0`),
+# closing all 65,536 `SYS`/`SYSL` (`(word & 0xFFD80000) == 0xD5080000`) encodings across every ARM64 tier:
+ARM64_V80_EL0_CACHE_SYS_WORDS = frozenset({
+    0xD50B7420,  # dc zva, Xt
+    0xD50B7A20,  # dc cvac, Xt
+    0xD50B7B20,  # dc cvau, Xt
+    0xD50B7E20,  # dc civac, Xt
+    0xD50B7520,  # ic ivau, Xt
+})
 ARM64_UNNAMED_SYSREG_RE = re.compile(r"\bS[0-3]_[0-7]_C\d+_C\d+_[0-7]\b", re.IGNORECASE)
 
 def is_allowed_static_runtime_insn(base_sym: str, mnem: str) -> bool:
@@ -542,6 +551,14 @@ def check_arm64_instruction(
         or ((raw_word & 0xFFFFF01F) == 0xD503401F and ((raw_word >> 5) & 0x7) in (3, 4, 5))
     ):
         return f"forbidden SME SVCR instruction '{mnem}' in {tier} ARM64 TU"
+    # Raw 32-bit gate across the entire 65,536-encoding SYS/SYSL space (`(word & 0xFFD80000) == 0xD5080000`)
+    # across ALL ARM64 tiers (baseline, neon, neon_sha3, and sve2): permit ONLY the 5 ARMv8.0-A EL0 cache ops.
+    if raw_word is not None and (raw_word & 0xFFD80000) == 0xD5080000:
+        if (raw_word & 0xFFFFFFE0) not in ARM64_V80_EL0_CACHE_SYS_WORDS:
+            return (
+                f"forbidden non-ARMv8.0-A-EL0 SYS/SYSL instruction '{mnem}' "
+                f"(0x{raw_word:08x}) in {tier} ARM64 TU"
+            )
     toks = code.split(None, 1)
     ops = toks[1] if len(toks) > 1 else ""
     # Normalize Apple/LLVM Mach-O mnemonic arrangement suffixes (`eor3.16b`, `fadd.8h`, `aese.16b`,
@@ -1055,7 +1072,7 @@ def audit_object(
                         f"{rel_src} ({tier}) [arm64]: instruction outside recognized function header: {line.strip()}"
                     )
                 continue
-            if cur_sym.startswith("$d"):
+            if (not is_macho_obj) and cur_sym.startswith("$d"):
                 sec_insns += 1
                 continue
             raw_word, mnem, code = parsed
@@ -1115,7 +1132,7 @@ def audit_object(
                         st_sym = shdr
                         st_in_sec = True
                         continue
-                    if st_sym.startswith("$d"):
+                    if (not is_macho_obj) and st_sym.startswith("$d"):
                         continue
                     sparsed = parse_arm64_disasm_line(sline)
                     if sparsed is None:
@@ -1454,7 +1471,9 @@ def audit_linked_elf(
                 func_count += 1
                 sec_funcs += 1
                 continue
-            if cur_sym.endswith("@plt") or cur_sym.startswith("$d") or cur_sym in crt_skip_syms:
+            if (not is_macho_elf) and (
+                cur_sym.endswith("@plt") or cur_sym.startswith("$d") or cur_sym in crt_skip_syms
+            ):
                 sec_insns += 1
                 continue
             parsed = parse_arm64_disasm_line(line)
@@ -1480,7 +1499,9 @@ def audit_linked_elf(
             sec_insns += 1
             base_sym = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
             norm_sym = base_sym[1:] if base_sym.startswith("_") else base_sym
-            if is_allowed_static_runtime_insn(base_sym, mnem) or is_allowed_static_runtime_insn(norm_sym, mnem):
+            if (not is_macho_elf) and (
+                is_allowed_static_runtime_insn(base_sym, mnem) or is_allowed_static_runtime_insn(norm_sym, mnem)
+            ):
                 continue
             if (
                 cur_sym in allowed_arm64_sve2_syms
@@ -1508,24 +1529,32 @@ def audit_linked_elf(
                 f"{elf_path.name}: disassembled {seen_secs}/{exp_secs} executable ARM64 sections"
             )
 
-        # Structural baseline-feature decoding pass on baseline functions in linked ARM64 image (P1-6):
+        # Structural tier-scoped feature decoding pass across baseline, neon_sha3, and sve2 functions (P1-6):
         llvm_od = (
             objdump_bin
             if "llvm-objdump" in Path(objdump_bin).name
             else find_llvm_objdump_optional()
         )
         if llvm_od and insn_count > 0 and leaks == 0:
-            s_dis, _, _, s_stubs, s_errs = disassemble_arm64_binary_with_meta(
-                llvm_od,
-                elf_path,
-                demangle=True,
-                decode_flags=arm64_tier_strict_decode_flags("baseline"),
-                preserve_decode_flags=True,
-            )
-            if s_errs:
-                leaks += len(s_errs)
-                errors.extend(f"{elf_path.name} [strict decode]: {e}" for e in s_errs)
-            else:
+            active_linked_tiers = ["baseline"]
+            if allowed_arm64_sha3_syms:
+                active_linked_tiers.append("neon_sha3")
+            if allowed_arm64_sve2_syms:
+                active_linked_tiers.append("sve2")
+            for chk_tier in active_linked_tiers:
+                if leaks > 0:
+                    break
+                s_dis, _, _, s_stubs, s_errs = disassemble_arm64_binary_with_meta(
+                    llvm_od,
+                    elf_path,
+                    demangle=True,
+                    decode_flags=arm64_tier_strict_decode_flags(chk_tier),
+                    preserve_decode_flags=True,
+                )
+                if s_errs:
+                    leaks += len(s_errs)
+                    errors.extend(f"{elf_path.name} [strict {chk_tier} decode]: {e}" for e in s_errs)
+                    break
                 st_in_sec = not is_macho_elf
                 st_sym = ""
                 for sline in s_dis.splitlines():
@@ -1546,25 +1575,36 @@ def audit_linked_elf(
                         st_sym = shdr
                         st_in_sec = True
                         continue
-                    if (
-                        not st_sym
-                        or st_sym.endswith("@plt")
+                    if not st_sym:
+                        continue
+                    if (not is_macho_elf) and (
+                        st_sym.endswith("@plt")
                         or st_sym.startswith("$d")
                         or st_sym in crt_skip_syms
                     ):
                         continue
                     b_sym = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", st_sym)
                     n_sym = b_sym[1:] if b_sym.startswith("_") else b_sym
-                    if (
+                    if (not is_macho_elf) and (
                         LIBGCC_AARCH64_LSE_STUB_RE.match(b_sym)
                         or LIBGCC_AARCH64_LSE_STUB_RE.match(n_sym)
-                        or st_sym in allowed_arm64_sve2_syms
+                    ):
+                        continue
+                    if (
+                        st_sym in allowed_arm64_sve2_syms
                         or b_sym in allowed_arm64_sve2_syms
                         or n_sym in allowed_arm64_sve2_syms
-                        or st_sym in allowed_arm64_sha3_syms
+                    ):
+                        sym_tier = "sve2"
+                    elif (
+                        st_sym in allowed_arm64_sha3_syms
                         or b_sym in allowed_arm64_sha3_syms
                         or n_sym in allowed_arm64_sha3_syms
                     ):
+                        sym_tier = "neon_sha3"
+                    else:
+                        sym_tier = "baseline"
+                    if sym_tier != chk_tier:
                         continue
                     sparsed = parse_arm64_disasm_line(sline)
                     if sparsed is None:
@@ -1581,8 +1621,8 @@ def audit_linked_elf(
                         leaks += 1
                         if leaks <= 5:
                             errors.append(
-                                f"{elf_path.name}: instruction in baseline <{st_sym}> exceeds "
-                                f"ARMv8.0-A ISA ceiling ('{smnem}'): {sline.strip()}"
+                                f"{elf_path.name}: instruction in {chk_tier} <{st_sym}> exceeds "
+                                f"ARMv8.0-A tier ISA ceiling ('{smnem}'): {sline.strip()}"
                             )
 
         if func_count == 0:
@@ -1674,9 +1714,12 @@ def audit_linked_elf(
             func_count += 1
             x_sec_funcs += 1
             continue
-        if cur_sym.endswith("@plt") or cur_sym in (
-            "_init", "_fini", "_start",
-            "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy",
+        if (not is_macho_elf) and (
+            cur_sym.endswith("@plt")
+            or cur_sym in (
+                "_init", "_fini", "_start",
+                "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy",
+            )
         ):
             x_sec_insns += 1
             continue
@@ -1733,7 +1776,9 @@ def audit_linked_elf(
             or norm_sym in allowed_simd_syms
         ):
             continue
-        if is_allowed_static_runtime_insn(base_sym, mnem) or is_allowed_static_runtime_insn(norm_sym, mnem):
+        if (not is_macho_elf) and (
+            is_allowed_static_runtime_insn(base_sym, mnem) or is_allowed_static_runtime_insn(norm_sym, mnem)
+        ):
             continue
         reason = check_instruction(
             "baseline", raw, mnem, code,
@@ -2016,6 +2061,13 @@ def run_self_test() -> int:
         ("baseline",  " 160: d50b7460 	sys	#0x3, c7, c4, #0x3, x0"),
         ("baseline",  " 164: d50b7480 	sys	#0x3, c7, c4, #0x4, x0"),
         ("baseline",  " 168: d5280000 	sysl	x0, #0x0, c0, c0, #0x0"),
+        # P1-6 R6 `trcit` (FEAT_ITE) and `cosp` (FEAT_PREDRES2) across all ARM64 tiers:
+        ("baseline",  " 16c: d50b72e0 	trcit	x0"),
+        ("neon_sha3", " 170: d50b72e0 	trcit	x0"),
+        ("sve2",      " 174: d50b72e0 	trcit	x0"),
+        ("baseline",  " 178: d50b73c0 	cosp	rctx, x0"),
+        ("neon_sha3", " 17c: d50b73c0 	cosp	rctx, x0"),
+        ("sve2",      " 180: d50b73c0 	cosp	rctx, x0"),
     ]
     for tier, line in arm64_must_pass:
         parsed = parse_arm64_disasm_line(line)
@@ -2035,6 +2087,30 @@ def run_self_test() -> int:
         r = check_arm64_instruction(tier, word, mnem, code)
         if r is None:
             failures.append(f"ARM64 FALSE NEGATIVE ({tier}, {line.strip()}): escaped audit!")
+    # Exhaustive 65,536-encoding SYS/SYSL proof (`(L in {0,1}) x (16,384 op1/CRn/CRm/op2) x (Rt in {0, 31})`):
+    # Exactly the 10 `{x0, xzr}` encodings of `{dc zva, dc cvac, dc cvau, dc civac, ic ivau}` are permitted!
+    sys_accepted = 0
+    for l_bit in (0, 1):
+        base_w = 0xD5080000 | (l_bit << 21)
+        for sys_idx in range(1 << 14):
+            w_no_rt = base_w | (sys_idx << 5)
+            for rt in (0, 31):
+                w_full = w_no_rt | rt
+                r_b = check_arm64_instruction("baseline", w_full, "nop", "nop")
+                r_n = check_arm64_instruction("neon", w_full, "nop", "nop")
+                r_sh = check_arm64_instruction("neon_sha3", w_full, "nop", "nop")
+                r_sv = check_arm64_instruction("sve2", w_full, "nop", "nop")
+                acc_set = {r_b is None, r_n is None, r_sh is None, r_sv is None}
+                if len(acc_set) != 1:
+                    failures.append(
+                        f"SYS/SYSL tier mismatch at 0x{w_full:08x}: base={r_b}, neon={r_n}, sha3={r_sh}, sve2={r_sv}"
+                    )
+                    break
+                if r_b is None:
+                    sys_accepted += 1
+    if sys_accepted != 10:
+        failures.append(f"SYS/SYSL 65,536-word sweep accepted {sys_accepted} words (expected exact 10)")
+
     if not is_allowed_static_runtime_insn("__aarch64_ldadd4_acq_rel", "ldaddal"):
         failures.append("ARM64 FALSE POSITIVE (__aarch64_ldadd4_acq_rel outline-atomics stub)")
     if is_allowed_static_runtime_insn("cheetah_plan_encode", "ldaddal"):
@@ -2512,6 +2588,170 @@ cheetah_avx512.o:     file format elf64-x86-64
                                 failures.append(
                                     f"P1-7 FALSE POSITIVE (clean {m_arch} linked Mach-O dylib {case_nm} failed: {d_errs})"
                                 )
+
+                    # P1-6c: `trcit x0` (0xd50b72e0) and `cosp rctx, x0` (0xd50b73c0) linked inside
+                    # `neon_sha3` and `sve2` functions MUST be rejected by `audit_linked_elf`!
+                    for sys_nm, sys_asm in (
+                        ("trcit", "sys #3, c7, c2, #7, x0"),
+                        ("cosp", "sys #3, c7, c3, #6, x0"),
+                    ):
+                        s_sys = Path(td) / f"p16c_{sys_nm}.s"
+                        s_sys.write_text(
+                            f".text\n.globl _leaf_fn\n_leaf_fn:\n  {sys_asm}\n  ret\n",
+                            encoding="utf-8",
+                        )
+                        o_sys = Path(td) / f"p16c_{sys_nm}.o"
+                        d_sys = Path(td) / f"libp16c_{sys_nm}.dylib"
+                        subprocess.run([clang_bin, "--target=arm64-apple-macos11", "-c", str(s_sys), "-o", str(o_sys)], check=True)
+                        subprocess.run(
+                            [ld64_bin, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0", "-dylib", str(o_sys), "-o", str(d_sys)],
+                            check=True,
+                        )
+                        for leaf_t in ("neon_sha3", "sve2"):
+                            le_sys: List[str] = []
+                            audit_linked_elf(d_sys, {leaf_t: [o_sys]}, [], le_sys, verbose=False, arch="arm64")
+                            if not le_sys:
+                                failures.append(f"P1-6c FALSE NEGATIVE ({sys_nm} escaped linked {leaf_t} Mach-O dylib)")
+                        lipo_bin = shutil.which("llvm-lipo-20") or shutil.which("llvm-lipo") or shutil.which("lipo")
+                    if lipo_bin:
+                            sx_clean = Path(td) / f"p16c_{sys_nm}_x86.s"
+                            sx_clean.write_text(".text\n.globl _leaf_fn\n_leaf_fn:\n  ret\n", encoding="utf-8")
+                            ox_clean = Path(td) / f"p16c_{sys_nm}_x86.o"
+                            dx_clean = Path(td) / f"libp16c_{sys_nm}_x86.dylib"
+                            du_sys = Path(td) / f"libp16c_{sys_nm}_univ.dylib"
+                            subprocess.run([clang_bin, "--target=x86_64-apple-macos11", "-c", str(sx_clean), "-o", str(ox_clean)], check=True)
+                            subprocess.run(
+                                [ld64_bin, "-arch", "x86_64", "-platform_version", "macos", "11.0", "11.0", "-dylib", str(ox_clean), "-o", str(dx_clean)],
+                                check=True,
+                            )
+                            subprocess.run([lipo_bin, "-create", "-output", str(du_sys), str(d_sys), str(dx_clean)], check=True)
+                            for leaf_t in ("neon_sha3", "sve2"):
+                                leu_sys: List[str] = []
+                                audit_linked_elf(du_sys, {leaf_t: [o_sys]}, [], leu_sys, verbose=False, arch="arm64")
+                                if not leu_sys:
+                                    failures.append(f"P1-6c FALSE NEGATIVE ({sys_nm} escaped universal[{leaf_t}] Mach-O dylib)")
+
+                    # P1-7d: Unattributed `S_COALESCED` `__text_cold` / `__unk_coal` and `__objc_code` /
+                    # `__literal_code` / `__swift5_code` in linked Mach-O dylibs MUST fail closed!
+                    for bad_sec_spec, bad_tag in (
+                        ("__TEXT,__text_cold,coalesced", "coal_cold"),
+                        ("__TEXT,__unk_coal,coalesced", "coal_unk"),
+                        ("__TEXT,__objc_code,regular", "objc_code"),
+                        ("__TEXT,__literal_code,regular", "lit_code"),
+                        ("__TEXT,__swift5_code,regular", "swift5_code"),
+                    ):
+                        sa_p = Path(td) / f"p17d_{bad_tag}_arm.s"
+                        sa_p.write_text(
+                            ".text\n.globl _hot\n_hot:\n  b _cold\n"
+                            f".section {bad_sec_spec}\n_cold:\n  .long 0xce020c20\n  .long 0xd65f03c0\n",
+                            encoding="utf-8",
+                        )
+                        oa_p = Path(td) / f"p17d_{bad_tag}_arm.o"
+                        da_p = Path(td) / f"libp17d_{bad_tag}_arm.dylib"
+                        subprocess.run([clang_bin, "--target=arm64-apple-macos11", "-c", str(sa_p), "-o", str(oa_p)], check=True)
+                        subprocess.run(
+                            [ld64_bin, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0", "-dylib", str(oa_p), "-o", str(da_p)],
+                            check=True,
+                        )
+                        ea_p: List[str] = []
+                        audit_linked_elf(da_p, {}, [], ea_p, verbose=False, arch="arm64")
+                        if not ea_p:
+                            failures.append(f"P1-7d FALSE NEGATIVE (ARM64 {bad_sec_spec} escaped linked audit)")
+
+                        sx_p = Path(td) / f"p17d_{bad_tag}_x86.s"
+                        sx_p.write_text(
+                            ".text\n.globl _hot\n_hot:\n  jmp _cold\n"
+                            f".section {bad_sec_spec}\n_cold:\n  .byte 0xc5,0xf8,0x77,0xc3\n",
+                            encoding="utf-8",
+                        )
+                        ox_p = Path(td) / f"p17d_{bad_tag}_x86.o"
+                        dx_p = Path(td) / f"libp17d_{bad_tag}_x86.dylib"
+                        subprocess.run([clang_bin, "--target=x86_64-apple-macos11", "-c", str(sx_p), "-o", str(ox_p)], check=True)
+                        subprocess.run(
+                            [ld64_bin, "-arch", "x86_64", "-platform_version", "macos", "11.0", "11.0", "-dylib", str(ox_p), "-o", str(dx_p)],
+                            check=True,
+                        )
+                        ex_p: List[str] = []
+                        audit_linked_elf(dx_p, {}, [], ex_p, verbose=False, arch="x86_64")
+                        if not ex_p:
+                            failures.append(f"P1-7d FALSE NEGATIVE (x86-64 {bad_sec_spec} escaped linked audit)")
+
+                        eo_a: List[str] = []
+                        audit_object(oa_p, f"p17d_{bad_tag}_arm.s", "baseline", eo_a, verbose=False, arch="arm64")
+                        if not eo_a:
+                            failures.append(f"P1-7d FALSE NEGATIVE (ARM64 MH_OBJECT {bad_sec_spec} escaped object audit)")
+                        eo_x: List[str] = []
+                        audit_object(ox_p, f"p17d_{bad_tag}_x86.s", "baseline", eo_x, verbose=False, arch="x86_64")
+                        if not eo_x:
+                            failures.append(f"P1-7d FALSE NEGATIVE (x86-64 MH_OBJECT {bad_sec_spec} escaped object audit)")
+
+                        lipo_bin = shutil.which("llvm-lipo-20") or shutil.which("llvm-lipo") or shutil.which("lipo")
+                    if lipo_bin:
+                            du_p = Path(td) / f"libp17d_{bad_tag}_univ.dylib"
+                            subprocess.run([lipo_bin, "-create", "-output", str(du_p), str(da_p), str(dx_p)], check=True)
+                            for u_arch in ("arm64", "x86_64"):
+                                eu_p: List[str] = []
+                                audit_linked_elf(du_p, {}, [], eu_p, verbose=False, arch=u_arch)
+                                if not eu_p:
+                                    failures.append(
+                                        f"P1-7d FALSE NEGATIVE (universal[{u_arch}] {bad_sec_spec} escaped linked audit)"
+                                    )
+
+                    # P1-8: Linked Mach-O C functions named `init`, `fini`, and `start` MUST NOT inherit ELF CRT skips!
+                    for fn_nm in ("init", "fini", "start"):
+                        ca_p = Path(td) / f"p18_{fn_nm}_arm.c"
+                        ca_p.write_text(
+                            f'void {fn_nm}(void) {{ __asm__ volatile("dc cvap, x0"); }}\n'
+                            'const char *w(void) { return "test"; }\n',
+                            encoding="utf-8",
+                        )
+                        oa18 = Path(td) / f"p18_{fn_nm}_arm.o"
+                        da18 = Path(td) / f"libp18_{fn_nm}_arm.dylib"
+                        subprocess.run(
+                            [clang_bin, "--target=arm64-apple-macos11", "-march=armv8.5-a", "-O2", "-c", str(ca_p), "-o", str(oa18)],
+                            check=True,
+                        )
+                        subprocess.run(
+                            [ld64_bin, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0", "-dylib", str(oa18), "-o", str(da18)],
+                            check=True,
+                        )
+                        ea18: List[str] = []
+                        audit_linked_elf(da18, {}, [], ea18, verbose=False, arch="arm64")
+                        if not ea18:
+                            failures.append(f"P1-8 FALSE NEGATIVE (ARM64 Mach-O C function `{fn_nm}` escaped linked audit)")
+
+                        cx_p = Path(td) / f"p18_{fn_nm}_x86.c"
+                        cx_p.write_text(
+                            f'void {fn_nm}(void) {{ __asm__ volatile("vzeroupper"); }}\n'
+                            'const char *w(void) { return "test"; }\n',
+                            encoding="utf-8",
+                        )
+                        ox18 = Path(td) / f"p18_{fn_nm}_x86.o"
+                        dx18 = Path(td) / f"libp18_{fn_nm}_x86.dylib"
+                        subprocess.run(
+                            [clang_bin, "--target=x86_64-apple-macos11", "-mavx", "-O2", "-c", str(cx_p), "-o", str(ox18)],
+                            check=True,
+                        )
+                        subprocess.run(
+                            [ld64_bin, "-arch", "x86_64", "-platform_version", "macos", "11.0", "11.0", "-dylib", str(ox18), "-o", str(dx18)],
+                            check=True,
+                        )
+                        ex18: List[str] = []
+                        audit_linked_elf(dx18, {}, [], ex18, verbose=False, arch="x86_64")
+                        if not ex18:
+                            failures.append(f"P1-8 FALSE NEGATIVE (x86-64 Mach-O C function `{fn_nm}` escaped linked audit)")
+
+                        lipo_bin = shutil.which("llvm-lipo-20") or shutil.which("llvm-lipo") or shutil.which("lipo")
+                    if lipo_bin:
+                            du18 = Path(td) / f"libp18_{fn_nm}_univ.dylib"
+                            subprocess.run([lipo_bin, "-create", "-output", str(du18), str(da18), str(dx18)], check=True)
+                            for u_arch in ("arm64", "x86_64"):
+                                eu18: List[str] = []
+                                audit_linked_elf(du18, {}, [], eu18, verbose=False, arch=u_arch)
+                                if not eu18:
+                                    failures.append(
+                                        f"P1-8 FALSE NEGATIVE (universal[{u_arch}] Mach-O C function `{fn_nm}` escaped linked audit)"
+                                    )
 
     if failures:
         print("FAIL: audit_isa.py self-test failed:", file=sys.stderr)

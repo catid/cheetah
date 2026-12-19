@@ -341,29 +341,25 @@ def enumerate_macho_exec_sections(
             has_insn_attr = (
                 "PURE_INSTRUCTIONS" in sec_attrs or "SOME_INSTRUCTIONS" in sec_attrs
             )
+            sec_low = sec_name.lower()
+            is_code_or_stub_named = (
+                sec_low.startswith("__text")
+                or "code" in sec_low
+                or "stub" in sec_low
+                or sec_type == "S_SYMBOL_STUBS"
+            )
             if has_insn_attr:
                 instances.append((seg_name, sec_name, cur_filetype, sec_type))
-            elif cur_filetype not in ("OBJECT", "") and "x" in seg_initprot:
+            elif (
+                (cur_filetype not in ("OBJECT", "") and "x" in seg_initprot)
+                or (cur_filetype == "OBJECT" and (seg_name == "__TEXT" or is_code_or_stub_named))
+            ):
                 # Standard Mach-O `__TEXT` read-only data / unwind / literal sections reside in
-                # the `r-x` `__TEXT` segment without instruction attributes; skip those while still
-                # failing closed if a code-named or unrecognized section strips instruction flags.
-                noncode_types = {
-                    "S_CSTRING_LITERALS",
-                    "S_4BYTE_LITERALS",
-                    "S_8BYTE_LITERALS",
-                    "S_16BYTE_LITERALS",
-                    "S_LITERAL_POINTERS",
-                    "S_COALESCED",
-                    "S_INTERPOSING",
-                    "S_DTRACE_DOF",
-                    "S_MOD_INIT_FUNC_POINTERS",
-                    "S_MOD_TERM_FUNC_POINTERS",
-                    "S_NON_LAZY_SYMBOL_POINTERS",
-                    "S_LAZY_SYMBOL_POINTERS",
-                    "S_THREAD_LOCAL_REGULAR",
-                    "S_THREAD_LOCAL_VARIABLES",
-                }
-                noncode_names = {
+                # `__TEXT` without instruction attributes. Reject code/stub-named sections first,
+                # never grant a blanket `S_COALESCED` or prefix exemption, and allow only exact
+                # known Darwin non-code metadata section names.
+
+                exact_noncode_names = {
                     "__cstring",
                     "__const",
                     "__unwind_info",
@@ -372,19 +368,38 @@ def enumerate_macho_exec_sections(
                     "__ustring",
                     "__oslogstring",
                     "__info_plist",
+                    "__literal4",
+                    "__literal8",
+                    "__literal16",
+                    "__objc_classname",
+                    "__objc_methname",
+                    "__objc_methtype",
+                    "__objc_classrefs",
+                    "__objc_superrefs",
+                    "__objc_selrefs",
+                    "__objc_protorefs",
+                    "__objc_classlist",
+                    "__objc_nlclslist",
+                    "__objc_catlist",
+                    "__objc_nlcatlist",
+                    "__objc_protolist",
+                    "__objc_imageinfo",
+                    "__objc_const",
+                    "__swift5_typeref",
+                    "__swift5_reflstr",
+                    "__swift5_fieldmd",
+                    "__swift5_assocty",
+                    "__swift5_proto",
+                    "__swift5_protos",
+                    "__swift5_types",
+                    "__swift5_builtin",
+                    "__swift5_capture",
+                    "__swift5_mpenum",
+                    "__swift5_acfuncs",
                     "__dof_magmalloc",
-                    "__typelink",
-                    "__itablink",
-                    "__gosymtab",
-                    "__gopclntab",
                     "__rodata",
                 }
-                is_known_noncode = (
-                    sec_type in noncode_types
-                    or sec_name in noncode_names
-                    or sec_name.startswith(("__literal", "__objc_", "__swift5_"))
-                )
-                if not is_known_noncode:
+                if is_code_or_stub_named or sec_name not in exact_noncode_names:
                     enum_errs.append(
                         f"{target_path.name}[{arch}]: executable segment section "
                         f"({seg_name},{sec_name}) lacks PURE_INSTRUCTIONS/SOME_INSTRUCTIONS"
@@ -1812,6 +1827,64 @@ _arm_macho_spill_loop:
                         raise AssertionError(
                             f"Self-test P1-7c (real ld64.lld {m_arch} dylib) failed: {errs_rd}"
                         )
+
+                # P1-7d: Genuine linked Mach-O dylibs with unattributed S_COALESCED `__text_cold` / `__unk_coal`
+                # or unattributed prefix-named `__objc_code` / `__literal_code` / `__swift5_code` MUST fail closed!
+                for bad_sec_spec, bad_tag in (
+                    ("__TEXT,__text_cold,coalesced", "coalesced_text_cold"),
+                    ("__TEXT,__unk_coal,coalesced", "coalesced_unk"),
+                    ("__TEXT,__objc_code,regular", "objc_code"),
+                    ("__TEXT,__literal_code,regular", "literal_code"),
+                    ("__TEXT,__swift5_code,regular", "swift5_code"),
+                ):
+                    s_arm = Path(td) / f"bad_{bad_tag}_arm.s"
+                    s_arm.write_text(
+                        ".text\n.globl _hot\n_hot:\n  b _cold\n"
+                        f".section {bad_sec_spec}\n_cold:\n"
+                        "  .long 0x3d800be6\n  .long 0x3dc00be7\n  .long 0xf1000400\n  .long 0x54ffffa1\n  .long 0xd65f03c0\n",
+                        encoding="utf-8",
+                    )
+                    bo_a = Path(td) / f"bad_{bad_tag}_arm.o"
+                    bd_a = Path(td) / f"libbad_{bad_tag}_arm.dylib"
+                    subprocess.run([clang_b, "--target=arm64-apple-macos11", "-c", str(s_arm), "-o", str(bo_a)], check=True)
+                    subprocess.run(
+                        [ld64_b, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0", "-dylib", str(bo_a), "-o", str(bd_a)],
+                        check=True,
+                    )
+                    ok_ba, _, _, _ = audit_targets([bd_a])
+                    if ok_ba:
+                        raise AssertionError(f"Self-test P1-7d (ARM64 {bad_sec_spec}) falsely passed!")
+
+                    s_x86 = Path(td) / f"bad_{bad_tag}_x86.s"
+                    s_x86.write_text(
+                        ".text\n.globl _hot\n_hot:\n  jmp _cold\n"
+                        f".section {bad_sec_spec}\n_cold:\n"
+                        "  .byte 0x62,0xf1,0xfe,0x48,0x7f,0x44,0x24,0x01\n"
+                        "  .byte 0x62,0xf1,0xfe,0x48,0x6f,0x4c,0x24,0x01\n"
+                        "  .byte 0x48,0xff,0xc9,0x75,0xeb,0xc3\n",
+                        encoding="utf-8",
+                    )
+                    bo_x = Path(td) / f"bad_{bad_tag}_x86.o"
+                    bd_x = Path(td) / f"libbad_{bad_tag}_x86.dylib"
+                    subprocess.run([clang_b, "--target=x86_64-apple-macos11", "-c", str(s_x86), "-o", str(bo_x)], check=True)
+                    subprocess.run(
+                        [ld64_b, "-arch", "x86_64", "-platform_version", "macos", "11.0", "11.0", "-dylib", str(bo_x), "-o", str(bd_x)],
+                        check=True,
+                    )
+                    ok_bx, _, _, _ = audit_targets([bd_x])
+                    if ok_bx:
+                        raise AssertionError(f"Self-test P1-7d (x86-64 {bad_sec_spec}) falsely passed!")
+                    for bo_chk, bo_lbl in ((bo_a, "ARM64 MH_OBJECT"), (bo_x, "x86-64 MH_OBJECT")):
+                        ok_bo, _, _, _ = audit_targets([bo_chk])
+                        if ok_bo:
+                            raise AssertionError(f"Self-test P1-7d ({bo_lbl} {bad_sec_spec}) falsely passed!")
+                    lipo_b = shutil.which("llvm-lipo-20") or shutil.which("llvm-lipo") or shutil.which("lipo")
+                    if lipo_b:
+                        bd_u = Path(td) / f"libbad_{bad_tag}_univ.dylib"
+                        subprocess.run([lipo_b, "-create", "-output", str(bd_u), str(bd_a), str(bd_x)], check=True)
+                        ok_bu, _, _, _ = audit_targets([bd_u])
+                        if ok_bu:
+                            raise AssertionError(f"Self-test P1-7d (universal {bad_sec_spec}) falsely passed!")
 
     # Also test raw text symbolic backward branches directly without --no-symbolic-operands
     sym_arm_txt = "_arm:\n 0: str q6, [sp, #0x20]\n 4: ldr q7, [sp, #0x20]\n 8: subs x0, x0, #0x1\n c: b.ne _arm\n 10: ret\n"
