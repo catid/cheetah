@@ -322,7 +322,9 @@ if(CHEETAH_ARCH_X86_64)
     list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_X86_SIMD=1)
 
     # Native x86-64 orchestration TUs (still compiled at STRICT baseline ISA!).
-    list(APPEND CHEETAH_BASELINE_SOURCES
+    # Prepend ahead of portable_codecs/shard_ec/parity_update so portable/update edits never shift
+    # hot Regime 0 / Regime 1 instruction addresses across Zen 5 4 KiB BTB/op-cache boundaries.
+    list(PREPEND CHEETAH_BASELINE_SOURCES
         src/internal/regime0/regime0_direct.cpp
         src/internal/regime1/regime1_gf256_lch.cpp
         src/internal/regime2b/regime2b_tower_lch.cpp
@@ -414,12 +416,12 @@ if(CHEETAH_ARCH_X86_64)
         if(_cheetah_msvc_has_avx512_gfni)
             list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
             set(CHEETAH_AVX512_GFNI_LEAF_SOURCES ${_cheetah_avx512_gfni_candidates})
-            list(APPEND CHEETAH_BASELINE_SOURCES
+            list(PREPEND CHEETAH_BASELINE_SOURCES
                 src/internal/regime0/regime0_direct_avx512.cpp
                 src/internal/regime1/regime1_gf256_lch_avx512.cpp
                 src/internal/regime2b/regime2b_tower_lch_avx512.cpp
             )
-            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+            list(PREPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
             set_source_files_properties(${CHEETAH_AVX512_GFNI_LEAF_SOURCES} PROPERTIES
                 COMPILE_OPTIONS "/arch:AVX512"
                 COMPILE_DEFINITIONS "CHEETAH_ENABLE_GFNI=1;CHEETAH_ENABLE_AVX512_GFNI=1;CHEETAH_ALLOW_AVX512_LEAF=1"
@@ -596,11 +598,11 @@ if(CHEETAH_ARCH_X86_64)
                 src/internal/regime1/regime1_gf256_lch_avx512.cpp
                 src/internal/regime2b/regime2b_tower_lch_avx512.cpp
             )
-            list(APPEND CHEETAH_BASELINE_SOURCES ${CHEETAH_AVX512_BASELINE_WRAPPERS})
+            list(PREPEND CHEETAH_BASELINE_SOURCES ${CHEETAH_AVX512_BASELINE_WRAPPERS})
             set_source_files_properties(${CHEETAH_AVX512_BASELINE_WRAPPERS} PROPERTIES
                 COMPILE_OPTIONS "${CHEETAH_X86_BASELINE_FLAGS}"
             )
-            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+            list(PREPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
             set(_cheetah_avx512_gfni_raw
                 -march=x86-64
                 -mavx2

@@ -4,6 +4,10 @@
 
 #if defined(CHEETAH_HAS_AVX512_GFNI) && (defined(__x86_64__) || defined(_M_X64))
 
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__ELF__)
+__asm__(".pushsection .text\n\t.balign 4096\n\t.popsection");
+#endif
+
 #include "regime0_kernels_gfni.hpp"
 
 #include <cstddef>

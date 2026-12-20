@@ -676,12 +676,12 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_1src_gf8(const PuPanelExecCtx* c,
     const size_t worker_bytes = (off_end > off_begin) ? (off_end - off_begin) : size_t{0u};
     const bool mt_large_multirow =
         (worker_bytes < c->bulk_bytes) && (c->r_cnt > 4u) && (c->bulk_bytes >= size_t{262144u});
-    if (mt_large_multirow) {
+    const CheetahParityUpdate& d0 = c->base_updates[c->src_map[0]];
+    const bool is_rep = (d0.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE));
+    if (mt_large_multirow && !is_rep) {
         return false;
     }
 
-    const CheetahParityUpdate& d0 = c->base_updates[c->src_map[0]];
-    const bool is_rep = (d0.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE));
     const uint8_t* base_a = static_cast<const uint8_t*>(is_rep ? d0.old_data : d0.delta);
     const uint8_t* base_b = is_rep ? static_cast<const uint8_t*>(d0.new_data) : nullptr;
     if (!is_rep && c->r_cnt > 4u &&
@@ -710,10 +710,7 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_1src_gf8(const PuPanelExecCtx* c,
         return true;
     }
 
-    const size_t max_coalesce =
-        (worker_bytes <= size_t{65536u} && c->bulk_bytes > size_t{131072u})
-            ? kUpdateTileBytes
-            : size_t{32768u};
+    constexpr size_t max_coalesce = size_t{32768u};
     size_t pos = off_begin;
     while (pos < off_end) {
         const size_t tile4k = std::min<size_t>(kUpdateTileBytes, off_end - pos);
