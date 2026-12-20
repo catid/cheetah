@@ -128,53 +128,6 @@ inline const shard_ec::ShardECKernelTable& get_shard_ec_for_portable(
     return shard_ec::get_shard_ec_kernels(isa_tier_from_portable_table(kt));
 }
 
-inline void dispatch_portable_gf8_mac_rmw_4out(const PortableKernelTable* kt,
-                                               uint8_t* const dsts[4], uint32_t num_dst,
-                                               const uint8_t* const* srcs, uint32_t num_src,
-                                               const uint8_t* row_major_mat, bool row0_is_ones,
-                                               size_t len) noexcept {
-#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
-# if defined(CHEETAH_HAS_AVX512_PORTABLE)
-    if (kt == &get_portable_kernels_avx512()) {
-        gf8_mac_rmw_4out_avx512(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-        return;
-    }
-# endif
-    if (kt == &get_portable_kernels_avx2()) {
-        gf8_mac_rmw_4out_avx2(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-        return;
-    }
-    if (kt == &get_portable_kernels_ssse3()) {
-        gf8_mac_rmw_4out_ssse3(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-        return;
-    }
-#endif
-#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
-# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
-    if (kt == &get_portable_kernels_sve2()) {
-        gf8_mac_rmw_4out_sve2(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-        return;
-    }
-# endif
-# if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3)) && (defined(__aarch64__) || defined(_M_ARM64))
-    if (kt == &get_portable_kernels_neon_sha3()) {
-        gf8_mac_rmw_4out_neon_sha3(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-        return;
-    }
-# endif
-    if (kt == &get_portable_kernels_neon()) {
-        gf8_mac_rmw_4out_neon(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-        return;
-    }
-    if (kt == &get_portable_kernels_neon_armv80()) {
-        gf8_mac_rmw_4out_neon_armv80(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-        return;
-    }
-#endif
-    (void)kt;
-    gf8_mac_rmw_4out_scalar(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-}
-
 // Montgomery batch inversion over GF(2^8) and GF(2^16) (XFER-14):
 // Computes out[i] = inv(in[i]) (with 0 -> 0) using 1 field inversion + 3*(n-1) muls.
 inline void gf8_montgomery_batch_inv(const uint8_t* in, uint8_t* out, size_t n) noexcept {
@@ -706,8 +659,9 @@ public:
         }
         const size_t cb = std::max<size_t>(s.tile_cap, target_cb);
         // Fuse erased-parity regeneration directly into the L1D-hot data-recovery tile loop
-        // whenever ed > 0 && ep > 0 && K <= 32 && ep <= 8, eliminating a second full-stripe
-        // cold DRAM read pass over all K data shards (+0 B workspace, +0 B worker stack).
+        // whenever RecoverAllErased has ed > 0 && 0 < ep <= min(8, K, M) && K <= 32 (excluding
+        // AVX2 at K > 11), eliminating a second full-stripe cold DRAM read pass over all K data
+        // shards (+0 B workspace, +0 B worker stack).
         uint8_t* ep_dst_ptrs[8] = {};
         alignas(64) uint8_t ep_mat[8u * 32u];
         const uint32_t max_fuse_ep = std::min<uint32_t>(8u, std::min(cfg_.K, cfg_.M));
@@ -805,12 +759,13 @@ public:
 
             static constexpr uint8_t kOne = 1u;
             const uint32_t par_rows = ed + (fuse_ep ? ep : 0u);
-            // On 4-output SIMD kernels (AVX2 / NEON / SSSE3, and plain AVX-512 at ed >= 6),
-            // multi-megabyte stripes with 1-stage merged M force 2..3 passes over all K surviving
-            // shards or >12-way 4 KiB L1D page-aliasing conflicts on the P_0 XOR pass. A 6,144 B
-            // L1D-resident stack syndrome buffer (1,024 B sub-tiles for ed <= 6, 768 B for ed in
-            // {7, 8}; +0 B WS, <= 7.0 KiB measured worker stack) streams every surviving shard ONCE
-            // and writes every erased shard ONCE while preserving the P_0 pure-XOR multiply reduction.
+            // On 4-output SIMD kernels (AVX2 / NEON / SSSE3, and plain AVX-512 on > 1.5 MiB K <= 11
+            // stripes at ed >= 4 below 4 MiB or ed >= 5 at >= 4 MiB), multi-megabyte stripes with
+            // 1-stage merged M force 2..3 passes over all K surviving shards or >12-way 4 KiB L1D
+            // page-aliasing conflicts on the P_0 XOR pass. A 6,144 B L1D-resident stack syndrome
+            // buffer (1,024 B sub-tiles for ed <= 6, 768 B for ed in {7, 8}; +0 B WS, <= 7.0 KiB
+            // measured worker stack) streams every surviving shard ONCE and writes every erased
+            // shard ONCE while preserving the P_0 pure-XOR multiply reduction.
             const bool use_stack_syn =
                 (ed <= 8u && sd > 0u && sd <= 24u) &&
                 ((!is_avx512_kt && (eff_threads > size_t{1u} || shard_bytes >= size_t{1048576u}) &&
@@ -3751,9 +3706,9 @@ private:
             tile = std::min<size_t>(tile, size_t{1024u});
         } else if (rows == 16u) {
             // T=8 (rows=16, e.g. RS(10+6)): keep 2048 B on <= 128 KiB stripes for balanced 8T L1d
-            // subdivision, and use 16384 B (4 full DRAM pages, 16*16 KiB = 256 KiB <= 1 MiB L2)
-            // on >= 256 KiB stripes to maximize 4-channel DDR5 sequential row-buffer bursts.
-            const size_t r16_cap = (shard_bytes <= size_t{131072u}) ? size_t{2048u} : size_t{16384u};
+            // subdivision, and allow full 4096 B page tiles (16*4 KiB = 64 KiB, matching the public
+            // GF256_LCH chunk_bytes ceiling) on >= 256 KiB stripes to avoid half-page DDR5 row splits.
+            const size_t r16_cap = (shard_bytes <= size_t{131072u}) ? size_t{2048u} : size_t{4096u};
             tile = std::min<size_t>(tile, r16_cap);
         }
         if (nt > 1u && shard_bytes >= 128u) {
@@ -3914,53 +3869,27 @@ private:
                             for (uint32_t j = 0u; j < spill_d_; ++j) {
                                 delta_srcs[j] = acc + static_cast<size_t>(M_ + j) * len;
                             }
-                            if (len >= size_t{8192u}) {
-                                uint32_t i = 0u;
-                                while (i < max_out) {
-                                    uint8_t* acc4[4] = {nullptr, nullptr, nullptr, nullptr};
-                                    uint8_t crow4[4u * 32u];
-                                    uint32_t rcnt = 0u;
-                                    for (; i < max_out && rcnt < 4u; ++i) {
-                                        if (write_mask && !write_mask[i]) continue;
-                                        acc4[rcnt] = acc + static_cast<size_t>(i) * len;
-                                        std::memcpy(crow4 + static_cast<size_t>(rcnt) * spill_d_,
-                                                    spill_cauchy_.data() + static_cast<size_t>(i) * spill_d_,
-                                                    spill_d_);
-                                        ++rcnt;
-                                    }
-                                    if (rcnt == 0u) break;
-                                    dispatch_portable_gf8_mac_rmw_4out(
-                                        kt_, acc4, rcnt, delta_srcs, spill_d_, crow4,
-                                        /*row0_is_ones=*/false, len);
+                            uint32_t i = 0u;
+                            while (i < max_out) {
+                                uint8_t* out4[4];
+                                uint32_t idx4[4];
+                                uint8_t crow4[4u * 32u];
+                                uint32_t rcnt = 0u;
+                                for (; i < max_out && rcnt < 4u; ++i) {
+                                    if (write_mask && !write_mask[i]) continue;
+                                    out4[rcnt] = parity_shards[i] + off;
+                                    idx4[rcnt] = i;
+                                    std::memcpy(crow4 + static_cast<size_t>(rcnt) * spill_d_,
+                                                spill_cauchy_.data() + static_cast<size_t>(i) * spill_d_,
+                                                spill_d_);
+                                    ++rcnt;
                                 }
-                                for (uint32_t r = 0u; r < max_out; ++r) {
-                                    if (!write_mask || write_mask[r]) {
-                                        store_slice(parity_shards[r], acc + static_cast<size_t>(r) * len, off, len);
-                                    }
-                                }
-                            } else {
-                                uint32_t i = 0u;
-                                while (i < max_out) {
-                                    uint8_t* out4[4];
-                                    uint32_t idx4[4];
-                                    uint8_t crow4[4u * 32u];
-                                    uint32_t rcnt = 0u;
-                                    for (; i < max_out && rcnt < 4u; ++i) {
-                                        if (write_mask && !write_mask[i]) continue;
-                                        out4[rcnt] = parity_shards[i] + off;
-                                        idx4[rcnt] = i;
-                                        std::memcpy(crow4 + static_cast<size_t>(rcnt) * spill_d_,
-                                                    spill_cauchy_.data() + static_cast<size_t>(i) * spill_d_,
-                                                    spill_d_);
-                                        ++rcnt;
-                                    }
-                                    if (rcnt == 0u) break;
-                                    kt_->gf8_matmul_4out(out4, rcnt, delta_srcs, spill_d_, crow4,
-                                                         /*row0_is_ones=*/false, /*col0_is_ones=*/false,
-                                                         size_t{0u}, len);
-                                    for (uint32_t r = 0u; r < rcnt; ++r) {
-                                        kt_->xor_buf(out4[r], acc + static_cast<size_t>(idx4[r]) * len, len);
-                                    }
+                                if (rcnt == 0u) break;
+                                kt_->gf8_matmul_4out(out4, rcnt, delta_srcs, spill_d_, crow4,
+                                                     /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                                     size_t{0u}, len);
+                                for (uint32_t r = 0u; r < rcnt; ++r) {
+                                    kt_->xor_buf(out4[r], acc + static_cast<size_t>(idx4[r]) * len, len);
                                 }
                             }
                         } else {
