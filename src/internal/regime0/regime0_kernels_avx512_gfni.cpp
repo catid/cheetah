@@ -3195,6 +3195,130 @@ CHEETAH_NOINLINE void gf256_mac_rmw_1src_8out_512_t(uint8_t* const dsts[8],
     (void)s_p1;
 }
 
+template <int Rows, bool Row0Ones>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
+CHEETAH_NOINLINE void gf256_mac_rmw_2src_8out_512_t(uint8_t* const dsts[8],
+                                                    const uint8_t* __restrict a0,
+                                                    const uint8_t* __restrict b0,
+                                                    const uint8_t* __restrict a1,
+                                                    const uint8_t* __restrict b1,
+                                                    const uint8_t* __restrict coeffs0,
+                                                    const uint8_t* __restrict coeffs1,
+                                                    size_t len) noexcept {
+    static_assert(Rows >= 1 && Rows <= 6, "1..6 RMW output rows (<= 19 live ZMMs, 0 spills)");
+    uint8_t* __restrict d0 = dsts[0];
+    uint8_t* __restrict d1 = (Rows >= 2) ? dsts[1] : nullptr;
+    uint8_t* __restrict d2 = (Rows >= 3) ? dsts[2] : nullptr;
+    uint8_t* __restrict d3 = (Rows >= 4) ? dsts[3] : nullptr;
+    uint8_t* __restrict d4 = (Rows >= 5) ? dsts[4] : nullptr;
+    uint8_t* __restrict d5 = (Rows >= 6) ? dsts[5] : nullptr;
+
+    const __m512i m0_0 = (!Row0Ones) ? gf256_mulmat_512(coeffs0[0]) : _mm512_setzero_si512();
+    const __m512i m0_1 = (Rows >= 2) ? gf256_mulmat_512(coeffs0[1]) : _mm512_setzero_si512();
+    const __m512i m0_2 = (Rows >= 3) ? gf256_mulmat_512(coeffs0[2]) : _mm512_setzero_si512();
+    const __m512i m0_3 = (Rows >= 4) ? gf256_mulmat_512(coeffs0[3]) : _mm512_setzero_si512();
+    const __m512i m0_4 = (Rows >= 5) ? gf256_mulmat_512(coeffs0[4]) : _mm512_setzero_si512();
+    const __m512i m0_5 = (Rows >= 6) ? gf256_mulmat_512(coeffs0[5]) : _mm512_setzero_si512();
+
+    const __m512i m1_0 = (!Row0Ones) ? gf256_mulmat_512(coeffs1[0]) : _mm512_setzero_si512();
+    const __m512i m1_1 = (Rows >= 2) ? gf256_mulmat_512(coeffs1[1]) : _mm512_setzero_si512();
+    const __m512i m1_2 = (Rows >= 3) ? gf256_mulmat_512(coeffs1[2]) : _mm512_setzero_si512();
+    const __m512i m1_3 = (Rows >= 4) ? gf256_mulmat_512(coeffs1[3]) : _mm512_setzero_si512();
+    const __m512i m1_4 = (Rows >= 5) ? gf256_mulmat_512(coeffs1[4]) : _mm512_setzero_si512();
+    const __m512i m1_5 = (Rows >= 6) ? gf256_mulmat_512(coeffs1[5]) : _mm512_setzero_si512();
+
+    const bool has_b0 = (b0 != nullptr);
+    const bool has_b1 = (b1 != nullptr);
+    size_t pos = 0u;
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (; pos + 128u <= len; pos += 128u) {
+        __m512i x0 = _mm512_loadu_si512(a0 + pos);
+        __m512i x1 = _mm512_loadu_si512(a0 + pos + 64u);
+        if (has_b0) {
+            x0 = _mm512_xor_si512(x0, _mm512_loadu_si512(b0 + pos));
+            x1 = _mm512_xor_si512(x1, _mm512_loadu_si512(b0 + pos + 64u));
+        }
+        __m512i y0 = _mm512_loadu_si512(a1 + pos);
+        __m512i y1 = _mm512_loadu_si512(a1 + pos + 64u);
+        if (has_b1) {
+            y0 = _mm512_xor_si512(y0, _mm512_loadu_si512(b1 + pos));
+            y1 = _mm512_xor_si512(y1, _mm512_loadu_si512(b1 + pos + 64u));
+        }
+        if constexpr (Row0Ones) {
+            const __m512i xy0 = _mm512_xor_si512(x0, y0);
+            const __m512i xy1 = _mm512_xor_si512(x1, y1);
+            _mm512_storeu_si512(d0 + pos,       _mm512_xor_si512(_mm512_loadu_si512(d0 + pos),       xy0));
+            _mm512_storeu_si512(d0 + pos + 64u, _mm512_xor_si512(_mm512_loadu_si512(d0 + pos + 64u), xy1));
+        } else {
+            const __m512i p0 = _mm512_xor_si512(gf256_mul_m512(x0, m0_0), gf256_mul_m512(y0, m1_0));
+            const __m512i p1 = _mm512_xor_si512(gf256_mul_m512(x1, m0_0), gf256_mul_m512(y1, m1_0));
+            _mm512_storeu_si512(d0 + pos,       _mm512_xor_si512(_mm512_loadu_si512(d0 + pos),       p0));
+            _mm512_storeu_si512(d0 + pos + 64u, _mm512_xor_si512(_mm512_loadu_si512(d0 + pos + 64u), p1));
+        }
+        if constexpr (Rows >= 2) {
+            auto rmw_row = [&](uint8_t* __restrict dr, __m512i mr0, __m512i mr1) noexcept {
+                const __m512i p0 = _mm512_xor_si512(gf256_mul_m512(x0, mr0), gf256_mul_m512(y0, mr1));
+                const __m512i p1 = _mm512_xor_si512(gf256_mul_m512(x1, mr0), gf256_mul_m512(y1, mr1));
+                _mm512_storeu_si512(dr + pos,       _mm512_xor_si512(_mm512_loadu_si512(dr + pos),       p0));
+                _mm512_storeu_si512(dr + pos + 64u, _mm512_xor_si512(_mm512_loadu_si512(dr + pos + 64u), p1));
+            };
+            rmw_row(d1, m0_1, m1_1);
+            if constexpr (Rows >= 3) rmw_row(d2, m0_2, m1_2);
+            if constexpr (Rows >= 4) rmw_row(d3, m0_3, m1_3);
+            if constexpr (Rows >= 5) rmw_row(d4, m0_4, m1_4);
+            if constexpr (Rows >= 6) rmw_row(d5, m0_5, m1_5);
+        }
+    }
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (; pos + 64u <= len; pos += 64u) {
+        __m512i sx = _mm512_loadu_si512(a0 + pos);
+        if (has_b0) sx = _mm512_xor_si512(sx, _mm512_loadu_si512(b0 + pos));
+        __m512i sy = _mm512_loadu_si512(a1 + pos);
+        if (has_b1) sy = _mm512_xor_si512(sy, _mm512_loadu_si512(b1 + pos));
+        if constexpr (Row0Ones) {
+            _mm512_storeu_si512(d0 + pos, _mm512_xor_si512(_mm512_loadu_si512(d0 + pos), _mm512_xor_si512(sx, sy)));
+        } else {
+            _mm512_storeu_si512(d0 + pos, _mm512_xor_si512(_mm512_loadu_si512(d0 + pos),
+                _mm512_xor_si512(gf256_mul_m512(sx, m0_0), gf256_mul_m512(sy, m1_0))));
+        }
+        if constexpr (Rows >= 2) _mm512_storeu_si512(d1 + pos, _mm512_xor_si512(_mm512_loadu_si512(d1 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_1), gf256_mul_m512(sy, m1_1))));
+        if constexpr (Rows >= 3) _mm512_storeu_si512(d2 + pos, _mm512_xor_si512(_mm512_loadu_si512(d2 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_2), gf256_mul_m512(sy, m1_2))));
+        if constexpr (Rows >= 4) _mm512_storeu_si512(d3 + pos, _mm512_xor_si512(_mm512_loadu_si512(d3 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_3), gf256_mul_m512(sy, m1_3))));
+        if constexpr (Rows >= 5) _mm512_storeu_si512(d4 + pos, _mm512_xor_si512(_mm512_loadu_si512(d4 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_4), gf256_mul_m512(sy, m1_4))));
+        if constexpr (Rows >= 6) _mm512_storeu_si512(d5 + pos, _mm512_xor_si512(_mm512_loadu_si512(d5 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_5), gf256_mul_m512(sy, m1_5))));
+    }
+
+    if (pos < len) {
+        const __mmask64 km = (uint64_t{1} << static_cast<uint32_t>(len - pos)) - uint64_t{1};
+        __m512i sx = _mm512_maskz_loadu_epi8(km, a0 + pos);
+        if (has_b0) sx = _mm512_xor_si512(sx, _mm512_maskz_loadu_epi8(km, b0 + pos));
+        __m512i sy = _mm512_maskz_loadu_epi8(km, a1 + pos);
+        if (has_b1) sy = _mm512_xor_si512(sy, _mm512_maskz_loadu_epi8(km, b1 + pos));
+        if constexpr (Row0Ones) {
+            _mm512_mask_storeu_epi8(d0 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d0 + pos), _mm512_xor_si512(sx, sy)));
+        } else {
+            _mm512_mask_storeu_epi8(d0 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d0 + pos),
+                _mm512_xor_si512(gf256_mul_m512(sx, m0_0), gf256_mul_m512(sy, m1_0))));
+        }
+        if constexpr (Rows >= 2) _mm512_mask_storeu_epi8(d1 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d1 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_1), gf256_mul_m512(sy, m1_1))));
+        if constexpr (Rows >= 3) _mm512_mask_storeu_epi8(d2 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d2 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_2), gf256_mul_m512(sy, m1_2))));
+        if constexpr (Rows >= 4) _mm512_mask_storeu_epi8(d3 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d3 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_3), gf256_mul_m512(sy, m1_3))));
+        if constexpr (Rows >= 5) _mm512_mask_storeu_epi8(d4 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d4 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_4), gf256_mul_m512(sy, m1_4))));
+        if constexpr (Rows >= 6) _mm512_mask_storeu_epi8(d5 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d5 + pos), _mm512_xor_si512(gf256_mul_m512(sx, m0_5), gf256_mul_m512(sy, m1_5))));
+    }
+}
+
 }  // namespace
 
 CHEETAH_NOINLINE void gf256_mac_rmw_1src_8out(uint8_t* const dsts[8],
@@ -3264,6 +3388,47 @@ CHEETAH_NOINLINE void gf256_mac_rmw_1src_8out(uint8_t* const dsts[8],
             case 2u: gf256_mac_rmw_1src_8out_512_t<2, false, false>(dsts, src, nullptr, coeffs, len); break;
             case 1u: gf256_mac_rmw_1src_8out_512_t<1, false, false>(dsts, src, nullptr, coeffs, len); break;
             default: break;
+        }
+    }
+}
+
+CHEETAH_NOINLINE void gf256_mac_rmw_2src_8out(uint8_t* const dsts[8],
+                                              uint32_t num_dst,
+                                              const uint8_t* __restrict a0,
+                                              const uint8_t* __restrict b0,
+                                              const uint8_t* __restrict a1,
+                                              const uint8_t* __restrict b1,
+                                              const uint8_t* __restrict coeffs0,
+                                              const uint8_t* __restrict coeffs1,
+                                              bool row0_is_ones,
+                                              size_t len) noexcept {
+    if (num_dst == 0u || num_dst > 8u || !a0 || !a1 || len == 0u) return;
+    for (uint32_t rl = 0u; rl < num_dst; rl += 6u) {
+        const uint32_t take = (num_dst - rl > 6u) ? 6u : (num_dst - rl);
+        uint8_t* const* sub_d = dsts + rl;
+        const uint8_t* sub_c0 = coeffs0 + rl;
+        const uint8_t* sub_c1 = coeffs1 + rl;
+        const bool sub_r0 = (row0_is_ones && rl == 0u);
+        if (sub_r0) {
+            switch (take) {
+                case 6u: gf256_mac_rmw_2src_8out_512_t<6, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 5u: gf256_mac_rmw_2src_8out_512_t<5, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 4u: gf256_mac_rmw_2src_8out_512_t<4, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 3u: gf256_mac_rmw_2src_8out_512_t<3, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 2u: gf256_mac_rmw_2src_8out_512_t<2, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 1u: gf256_mac_rmw_2src_8out_512_t<1, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                default: break;
+            }
+        } else {
+            switch (take) {
+                case 6u: gf256_mac_rmw_2src_8out_512_t<6, false>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 5u: gf256_mac_rmw_2src_8out_512_t<5, false>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 4u: gf256_mac_rmw_2src_8out_512_t<4, false>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 3u: gf256_mac_rmw_2src_8out_512_t<3, false>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 2u: gf256_mac_rmw_2src_8out_512_t<2, false>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                case 1u: gf256_mac_rmw_2src_8out_512_t<1, false>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
+                default: break;
+            }
         }
     }
 }

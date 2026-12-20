@@ -3705,10 +3705,17 @@ private:
             // T=16 (rows=32): 1024 B keeps 32*1024 = 32 KiB <= 48 KiB L1d with exact power-of-2 worker division.
             tile = std::min<size_t>(tile, size_t{1024u});
         } else if (rows == 16u) {
-            // T=8 (rows=16, e.g. RS(10+6)): keep 2048 B on <= 128 KiB stripes for balanced 8T L1d
-            // subdivision, and allow full 4096 B page tiles (16*4 KiB = 64 KiB, matching the public
-            // GF256_LCH chunk_bytes ceiling) on >= 256 KiB stripes to avoid half-page DDR5 row splits.
-            const size_t r16_cap = (shard_bytes <= size_t{131072u}) ? size_t{2048u} : size_t{4096u};
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+            const bool avx2_mt_large =
+                (kt_ == &get_portable_kernels_avx2()) && (nt > 1u) && (shard_bytes >= size_t{262144u});
+#else
+            constexpr bool avx2_mt_large = false;
+#endif
+            // T=8 (rows=16, e.g. RS(10+6)): keep 2048 B on <= 128 KiB stripes (and on >= 256 KiB MT
+            // AVX2 where non-fused acc+tmp uses all 16 rows = 32 KiB <= 48 KiB 12-way L1d), and allow
+            // 4096 B page tiles elsewhere on >= 256 KiB stripes.
+            const size_t r16_cap =
+                (shard_bytes <= size_t{131072u} || avx2_mt_large) ? size_t{2048u} : size_t{4096u};
             tile = std::min<size_t>(tile, r16_cap);
         }
         if (nt > 1u && shard_bytes >= 128u) {
@@ -3794,8 +3801,18 @@ private:
                 for (uint32_t r = 0; r < M_; ++r) if (write_mask[r]) max_out = r + 1u;
                 if (max_out == 0u) return CodecStatus::Ok;
             }
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+            const bool is_avx2_kt = (kt_ == &get_portable_kernels_avx2());
+#else
+            constexpr bool is_avx2_kt = false;
+#endif
             const uint32_t T = block_;
-            return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len) {
+            return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len, bool is_mt) {
+                // On multi-threaded x86 AVX2 stripes >= 256 KiB, 4-stream fused pointer butterfly
+                // reads/writes across 8 workers open 32 concurrent DRAM streams and thrash 4-channel
+                // DDR5 row buffers; sequential load_slice + L1D butterfly + store_slice avoids bank thrash.
+                const bool allow_ptr_fusion =
+                    !(is_avx2_kt && is_mt && shard_bytes >= size_t{262144u});
                 const size_t src_off = data_base_off + off;
                 uint8_t* acc = slab;
                 uint8_t* tmp = slab + static_cast<size_t>(T) * len;
@@ -3808,7 +3825,8 @@ private:
                         if (data_shards[pos + i] != nullptr) in_lim = i + 1u;
                     }
                     if (in_lim > 0u) {
-                        if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_inv_from_ptrs != nullptr) {
+                        if (allow_ptr_fusion && !has_gl8_ && block_dim_ >= 2u &&
+                            kt_->gf8_r4_inv_from_ptrs != nullptr) {
                             ifft_block_from_ptrs_acc(
                                 acc, tmp, init, shift, src_off, len, in_lim,
                                 [&](uint32_t i) -> const uint8_t* { return data_shards[pos + i]; });
@@ -3836,7 +3854,8 @@ private:
                 }
                 if (!init) std::memset(acc, 0, static_cast<size_t>(T) * len);
                 if (!has_spillover_) {
-                    if (!has_gl8_ && block_dim_ >= 2u && kt_->gf8_r4_fwd_to_ptrs != nullptr) {
+                    if (allow_ptr_fusion && !has_gl8_ && block_dim_ >= 2u &&
+                        kt_->gf8_r4_fwd_to_ptrs != nullptr) {
                         fft_block_to_ptrs(acc, tmp, /*preserve_src=*/false, 0u, off, len, max_out,
                                           [&](uint32_t r) -> uint8_t* {
                                               return (!write_mask || write_mask[r]) ? parity_shards[r] : nullptr;

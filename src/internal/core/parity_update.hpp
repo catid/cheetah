@@ -110,6 +110,12 @@ void pu_gf8_mac_rmw_1src_8out(uint32_t isa_tier, const shard_ec::ShardECKernelTa
                               uint8_t* const dsts[8], uint32_t num_dst,
                               const uint8_t* src, const uint8_t* src_xor,
                               const uint8_t* coeffs, bool row0_is_ones, size_t len) noexcept;
+void pu_gf8_mac_rmw_2src_8out(uint32_t isa_tier, const shard_ec::ShardECKernelTable& kt,
+                              uint8_t* const dsts[8], uint32_t num_dst,
+                              const uint8_t* a0, const uint8_t* b0,
+                              const uint8_t* a1, const uint8_t* b1,
+                              const uint8_t* coeffs0, const uint8_t* coeffs1,
+                              bool row0_is_ones, size_t len) noexcept;
 void pu_kt_mac_rmw_4out_wide(const ShardECWireDescriptor& desc,
                              const shard_ec::ShardECKernelTable& kt,
                              uint8_t* const dsts[4],
