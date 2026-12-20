@@ -1,6 +1,6 @@
-## Benchmarks — Full-Range `N = 16 .. 16,777,216 (2^24)` & Comparisons vs Upstream Leopard (v1 & v2) and Intel ISA-L v2.31.0
+## Benchmarks — Full-Range `N = 16 .. 16,777,216 (2^24)` & Comparisons vs Upstream Leopard and Intel ISA-L
 
-> Measured apples-to-apples on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** using identical 64B-aligned buffers and `CLOCK_MONOTONIC_RAW` medians after warmup: `vs_actual_leopard` uses 3–9 repeats (`>= 15` for short unbatched calls) with mandatory 5-pattern exact MDS verification; `full_range_16m` & `stage3_avx2_nogfni` use 7 repeats (5 if `>= 150 ms`, 3 if `>= 800 ms`; 5/3 on non-GFNI) verified bit-exact on burst, seeded random, and 4-loss masks. All values report **Goodput** (`K·S / t_median`, SI decimal GB/s); in all `Enc / Dec` comparison tables below, `Dec` reports **max-data erasure decode** (shuffled `E_d = M = R` lost data shards). Cheetah `AUTO` runs **512-bit AVX-512F/BW/VL + GFNI (32 ZMMs)** in isolated leaf TUs (across 7 supported CPU ISAs including plain non-GFNI `CHEETAH_ISA_AVX512 = 7`, while 128-bit `SSSE3` and 256-bit `AVX2` / `AVX2+GFNI` leaf TUs stay untouched at `-mno-avx512*` with 0 EVEX). In `results/vs_actual_leopard.csv`, 100% (`282/282`) of `cheetah_auto` and `cheetah_tower` rows were refreshed on the idle 9980X alongside preserved verified `leopard*`/`isal*` reference rows (upstream Leopard 2 in **AVX2**, **AVX2+GFNI (256-bit VEX)**, **AVX-512VL (EVEX 256-bit)**, and **Native AUTO (Zen 5)** modes).
+> Measured apples-to-apples on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** using identical 64B-aligned buffers and `CLOCK_MONOTONIC_RAW` medians after warmup: `vs_actual_leopard` uses 3–9 repeats (`>= 15` for short unbatched calls) with mandatory 5-pattern exact MDS verification; the full-range and non-GFNI `AVX2` sweeps use 7 repeats (5 if `>= 150 ms`, 3 if `>= 800 ms`; 5/3 on non-GFNI) verified bit-exact on burst, seeded random, and 4-loss masks. All values report **Goodput** (`K·S / t_median`, SI decimal GB/s); in all `Enc / Dec` comparison tables below, `Dec` reports **max-data erasure decode** (shuffled `E_d = M = R` lost data shards). Cheetah `AUTO` runs **512-bit AVX-512F/BW/VL + GFNI (32 ZMMs)** in isolated leaf TUs (across 7 supported CPU ISAs including plain non-GFNI `CHEETAH_ISA_AVX512 = 7`, while 128-bit `SSSE3` and 256-bit `AVX2` / `AVX2+GFNI` leaf TUs stay untouched at `-mno-avx512*` with 0 EVEX). In `results/vs_actual_leopard.csv`, 100% (`282/282`) of `cheetah_auto` and `cheetah_tower` rows were refreshed on the idle 9980X alongside preserved verified `leopard*`/`isal*` reference rows (upstream Leopard 2 in **AVX2**, **AVX2+GFNI (256-bit VEX)**, **AVX-512VL (EVEX 256-bit)**, and **Native AUTO (Zen 5)** modes).
 
 ### Full-Range Scaling (`N = 16 .. 16,777,216 = 2^24`, Cheetah `AUTO`, `AVX-512+GFNI`)
 
@@ -43,7 +43,7 @@
 | 16.7M r=0.96 (16106127+671089, 256 B) | 256 B | 4.0 GiB | 3.47 / 3.01 / 1.28 / 7.16 | **22.11 / 15.61** / 5.81 / **52.13** | 452.0 MiB |
 | 16.7M low-R (16777152+64, 64 B) | 64 B | 1.0 GiB | 17.38 / 3.96 / 3.85 / 2.12 | **155.00 / 2.37** / 2.29 / **16.41** | 145.3 MiB |
 
-### Non-GFNI `AVX2` (`CHEETAH_ISA_AVX2`) Portability Spot-Check (`10+4` to `16.7M`, `results/stage3_avx2_nogfni.csv`)
+### Non-GFNI `AVX2` (`CHEETAH_ISA_AVX2`) Portability Spot-Check (`10+4` to `16.7M`)
 
 | Workload | Engine | `1T` Enc / Burst / Rand / 4-Loss (GB/s) | MT (Req 64T) Enc / Burst / Rand / 4-Loss (GB/s) | MT `T` |
 | :--- | :--- | :---: | :---: | ---: |
@@ -57,7 +57,7 @@
 | 3145728+1048576 (1 KiB) | PhiLCH32 GF(2^32) | 1.35 / 1.35 / 0.45 / 4.88 | **20.50 / 18.69** / 4.05 / **74.94** | 64T |
 | 12582912+4194304 (256 B) | PhiLCH32 GF(2^32) | 1.22 / 1.21 / 0.25 / 2.42 | **11.47 / 9.89** / 2.15 / **36.28** | 64T |
 
-### Headline Large-Code (`256 < N <= 65,536`) Benchmark Charts vs Leopard (v1 & v2)
+### Headline Large-Code (`256 < N <= 65,536`) Benchmark Charts vs Leopard 1 & 2
 
 > In all `Enc / Dec` comparison tables below (`results/vs_actual_leopard.csv`), `Enc` is systematic encode goodput and `Dec` is **max-data erasure decode** goodput (shuffled `E_d = M = R` lost data shards; seeded uniform random decode is shown in Part B below).
 
@@ -69,7 +69,7 @@
 
 ### Single-Core (1T) Scaling — `S = 4 KiB`, Rate `K/N = 0.75` (`Enc / Dec` GB/s)
 
-| `N` | `K` | Cheetah AUTO (512b AVX-512+GFNI) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |
+| `N` | `K` | Cheetah AUTO (512b AVX-512+GFNI) | Leopard 1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |
 | ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 16 | 12 | **113.14 / 84.35** | 54.00 / 9.92 | 51.83 / 15.02 | 76.95 / 18.55 | 39.98 / 16.03 | 51.66 / 35.87 | **1.47x / 4.55x** |
 | 32 | 24 | **69.94 / 41.47** | 32.59 / 7.54 | 31.95 / 8.60 | 41.04 / 11.72 | 32.75 / 7.68 | 16.01 / 10.07 | **1.70x / 3.54x** |
@@ -90,7 +90,7 @@
 
 ### Single-Core (1T) Scaling — `S = 64 KiB`, Rate `K/N = 0.75` (`Enc / Dec` GB/s)
 
-| `N` | `K` | Cheetah AUTO (512b AVX-512+GFNI) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |
+| `N` | `K` | Cheetah AUTO (512b AVX-512+GFNI) | Leopard 1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |
 | ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 16 | 12 | **111.07 / 123.79** | 51.95 / 9.42 | 52.21 / 18.81 | 67.87 / 24.03 | 38.48 / 20.14 | 34.17 / 34.78 | **1.64x / 5.15x** |
 | 32 | 24 | **59.43 / 47.39** | 28.39 / 6.75 | 30.51 / 9.45 | 34.92 / 11.03 | 26.57 / 8.47 | 1.43 / 2.09 | **1.70x / 4.30x** |
@@ -111,7 +111,7 @@
 
 ### Multi-Core (64C/128T) Scaling — `S = 64 KiB`, Rate `K/N = 0.75` (`Enc / Dec` GB/s)
 
-| `N` | `K` | Tier | Cheetah AUTO (Engine) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Cheetah vs Leo2-GFNI |
+| `N` | `K` | Tier | Cheetah AUTO (Engine) | Leopard 1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Cheetah vs Leo2-GFNI |
 | ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 512 | 384 | L3-CCD | **254.33 / 138.81** (Regime2B_TowerLCH_GF65536_64T) | 49.90 / 17.45 | 32.47 / 63.61 | 51.48 / 77.51 | 32.09 / 67.44 | **4.94x / 1.79x** |
 | 1,024 | 768 | L3-Agg | **308.79 / 134.77** (Regime2B_TowerLCH_GF65536_64T) | 25.81 / 15.74 | 26.90 / 61.10 | 68.16 / 79.11 | 23.01 / 67.10 | **4.53x / 1.70x** |
@@ -127,7 +127,7 @@
 
 ### Realistic Workload A — Packet / Video / QUIC FEC (1T, Warm, `Enc / Dec` GB/s)
 
-| Workload | Cheetah AUTO (512b AVX-512+GFNI) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Leopard 2 (AUTO) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |
+| Workload | Cheetah AUTO (512b AVX-512+GFNI) | Leopard 1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Leopard 2 (AUTO) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 10+4 (1408 B) | **140.21 / 54.20** | 46.12 / 7.52 | 38.96 / 8.57 | 42.96 / 10.11 | 33.65 / 9.19 | 39.59 / 8.79 | 62.57 / 23.43 | **3.26x / 5.36x** |
 | 12+4 (1408 B) | **147.40 / 58.56** | 45.26 / 7.64 | 39.11 / 8.33 | 45.37 / 9.81 | 35.04 / 8.69 | 38.76 / 8.23 | 61.04 / 25.75 | **3.25x / 5.97x** |
@@ -144,7 +144,7 @@
 
 > Note: `MT` rows in this cold-storage table cap at `64T` per codec; across `results/vs_actual_leopard.csv`, auto-tuned `MT` rows span `1T` (tiny L1/L2 stripes avoiding thread-pool overhead) up to `64T` (storage/scaling/archival) and `128T` (`200+50 1.4 KiB`).
 
-| Workload | Cheetah AUTO (512b AVX-512+GFNI) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Leopard 2 (AUTO) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |
+| Workload | Cheetah AUTO (512b AVX-512+GFNI) | Leopard 1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Leopard 2 (AUTO) | ISA-L (GFNI) | Cheetah vs Leo2-GFNI |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 10+4 (64 KiB) | **86.62 / 84.14** | 42.16 / 20.09 | 55.55 / 24.91 | 55.98 / 33.52 | 23.86 / 30.30 | 52.69 / 28.67 | 36.85 / 35.89 | **1.55x / 2.51x** |
 | 16+4 (64 KiB) | **114.16 / 103.55** | 36.72 / 21.10 | 48.81 / 30.13 | 52.30 / 34.94 | 36.02 / 30.37 | 49.74 / 31.55 | 49.76 / 44.68 | **2.18x / 2.96x** |
@@ -160,7 +160,7 @@
 
 ### Realistic Workload C — Huge Archival / AI Checkpoints (MT, 1–4 GiB True DRAM, `S = 64 KiB`, `Enc / Dec` GB/s)
 
-| Workload | Cheetah AUTO (512b AVX-512+GFNI) | Leopard v1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Cheetah vs Leo2-GFNI |
+| Workload | Cheetah AUTO (512b AVX-512+GFNI) | Leopard 1 (AVX2) | Leopard 2 (AVX2) | Leopard 2 (256b GFNI) | Leopard 2 (AVX-512VL) | Cheetah vs Leo2-GFNI |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | 12288+4096 (1 GiB) | **99.94 / 76.71** | 14.26 / 2.77 | 13.93 / 10.86 | 16.52 / 11.72 | 12.03 / 10.61 | **6.05x / 6.55x** |
 | 24480+8160 (2 GiB) | **77.40 / 56.55** | 7.44 / 2.35 | 7.39 / 5.60 | 8.65 / 5.46 | 6.97 / 5.48 | **8.95x / 10.36x** |
@@ -265,7 +265,7 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
 | `65,537+1,000` (4 KiB) | **12.31 / 12.74** | 10.45 / 10.24 | **9.09 / 8.98** | 7.51 / 7.39 | 3.65 / 3.62 | 0.52 / 0.52 | **1.21× / 1.22×** |
 | `98,304+32,768` (4 KiB) | **6.06 / 3.32** | 4.41 / 2.42 | **3.47 / 2.03** | 2.96 / 1.75 | 1.79 / 1.06 | 0.27 / 0.17 | **1.17× / 1.16×** |
 
-#### Plain `AVX-512` (Non-GFNI) vs `AVX2` & `AVX-512+GFNI` Cold-Slab Encode Scaling (`results/cheetah_phase3_r2_highlights.json`)
+#### Plain `AVX-512` (Non-GFNI) vs `AVX2` & `AVX-512+GFNI` Cold-Slab Encode Scaling
 
 | Shape (`K+R`, `S`, Threads) | `AVX-512+GFNI` (GB/s) | `AVX-512` No-GFNI (GB/s) | `AVX2` No-GFNI (GB/s) | `AVX-512` vs `AVX2` |
 | :--- | ---: | ---: | ---: | ---: |
@@ -276,7 +276,7 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
 
 ---
 
-### High-Rate Small-Loss Erasure Recovery (`AVX-512+GFNI`, `results/cheetah_phase3_r2_highlights.json`)
+### High-Rate Small-Loss Erasure Recovery (`AVX-512+GFNI`)
 
 > Unified reduced-quotient locator, cropped shifted bulk inverse transform, and subfield-factored `GF(2^32)` residual recovery (goodput GB/s, median of idle-host runs, 100% bit-exact verified).
 
@@ -291,9 +291,9 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
 
 ---
 
-### Multi-Error Shard-EC Scaling (`e = 1 .. 128`, `AVX-512+GFNI`, `results/cheetah_phase3_r2_highlights.json`)
+### Multi-Error Shard-EC Scaling (`e = 1 .. 128`, `AVX-512+GFNI`)
 
-> Showcases Tier-0.5 scaled-Cauchy `e = 1` fastpath, closed-form characteristic-2 degree-3/4 solvers, and deterministic Coordinate-Bit Subspace-GCD & `GF(2^32)/GF(2^16)` Subfield-GCD root finders (`Locate / Correct` Goodput GB/s, `+0 B` workspace, 100% bit-exact verified).
+> Showcases scaled-Cauchy `e = 1` fastpath, closed-form characteristic-2 degree-3/4 solvers, and deterministic Coordinate-Bit Subspace-GCD & `GF(2^32)/GF(2^16)` Subfield-GCD root finders (`Locate / Correct` Goodput GB/s, zero extra workspace, 100% bit-exact verified).
 
 | Shape (`K+R`, `S`, Threads) | `e = 1` (GB/s) | `e = 3` (GB/s) | `e = 4` (GB/s) | `e = 16` (GB/s) | `e = 64` (GB/s) | `e = 128` (GB/s) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -309,13 +309,13 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
 
 ---
 
-### Next-Wave `v1` Highlights (`NW-7a`, `NW-2`, `NW-3`, `NW-5` + Track 3B, `NW-6`)
+### Deferred-Shear, Multi-Error, Toom-2.5 & Transposed Product-Tree Highlights
 
-> Measured on the idle Threadripper 9980X (`GCC 13.3 -O3 -DNDEBUG`, Hooks-OFF, `1T = CPU 8`, `8T = CCD1 CPUs 8..15`; `148/148` rows `verified == 1`). Full datasets archived in `results/cheetah_next_wave_highlights.csv` and `results/cheetah_next_wave_highlights.json`.
+> Measured on the idle Threadripper 9980X (`GCC 13.3 -O3 -DNDEBUG`, `1T = CPU 8`, `8T = CCD1 CPUs 8..15`; `148/148` rows `verified == 1`). Full raw datasets archived in [results/](../results/).
 
-#### `NW-7a` — Pure-`GF(2^8)` Deferred-Shear High-Rate Encode (`PhiLCH16` & `PhiLCH32`, Goodput GB/s)
+#### Pure-`GF(2^8)` Deferred-Shear High-Rate Encode (`PhiLCH16` & `PhiLCH32`, Goodput GB/s)
 
-> Note: `NW-7a` deferred-shear encode runs on **`1T` `AVX-512+GFNI`** (`SingleThread`, `M == T`, `T in {4..64}`: `10,000+4` and `65,537+16`); `8T` columns use multi-threaded HighRate encode, `1T` `AVX-512` / `AVX2` columns are non-deferred portable/fallback comparison baselines, and `10,000+1,000` / `65,537+1,000` (`T = 1,024`, `M != T`) are standard HighRate control rows.
+> Note: Deferred-shear encode runs on **`1T` `AVX-512+GFNI`** (`SingleThread`, `M == T`, `T in {4..64}`: `10,000+4` and `65,537+16`); `8T` columns use multi-threaded HighRate encode, `1T` `AVX-512` / `AVX2` columns are non-deferred portable/fallback comparison baselines, and `10,000+1,000` / `65,537+1,000` (`T = 1,024`, `M != T`) are standard HighRate control rows.
 
 | Subpath / Role | Shape (`K+R`, `S`) | `1T` `AVX-512+GFNI` | `8T` `AVX-512+GFNI` (MT HighRate) | `1T` `AVX-512` (non-deferred) | `1T` `AVX2` (non-deferred) | `1T / 8T` WS |
 | :--- | :--- | :---: | :---: | :---: | :---: | ---: |
@@ -326,9 +326,9 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
 | `GF32_DeferredShear` (`1T` GFNI deferred-shear) | `65,537+16` (64 KiB) | **20.84** (206.12 ms) | **51.70** (83.08 ms) | — | — | 745.4 KiB / 1.60 MiB |
 | Standard HighRate control (`T=1,024`) | `65,537+1,000` (4 KiB) | **12.50** (21.48 ms) | **36.40** (7.37 ms) | — | — | 8.61 MiB / 64.61 MiB |
 
-#### `NW-2` — Deferred-Shear Cropped Bulk IFFT (`oneshot` & `PreparedRepairPlan`, Goodput GB/s)
+#### Deferred-Shear Cropped Bulk IFFT (`oneshot` & `PreparedRepairPlan`, Goodput GB/s)
 
-> Note: `NW-2` deferred-shear cropped IFFT runs on **GFNI** (`1T`/`8T` `AVX-512+GFNI`) for `q_dim in [2..6]` (`q in {4..64}`, i.e., `e in {16, 64}` below); `e = 256` (`q = 256`) and non-GFNI `1T` `AVX-512` / `AVX2` columns run non-deferred cropped IFFT baselines (and `GF16_PreparedRepair` is the `0 B` WS `PreparedRepairPlan` path).
+> Note: Deferred-shear cropped IFFT runs on **GFNI** (`1T`/`8T` `AVX-512+GFNI`) for `q_dim in [2..6]` (`q in {4..64}`, i.e., `e in {16, 64}` below); `e = 256` (`q = 256`) and non-GFNI `1T` `AVX-512` / `AVX2` columns run non-deferred cropped IFFT baselines (and `GF16_PreparedRepair` is the `0 B` WS `PreparedRepairPlan` path).
 
 | Subpath / Role | Shape (`K+R`, `S`) | `e` | `1T` `AVX-512+GFNI` | `8T` `AVX-512+GFNI` | `1T` `AVX-512` (non-deferred) | `1T` `AVX2` (non-deferred) | `1T / 8T` WS |
 | :--- | :--- | ---: | :---: | :---: | :---: | :---: | ---: |
@@ -340,7 +340,7 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
 | `GF32_CroppedIFFT` (GFNI deferred-shear) | `65,537+1,000` (4 KiB) | 16 | **19.59** (13.71 ms) | **45.45** (5.91 ms) | 12.76 | 10.68 | 8.61 MiB / 64.61 MiB |
 | `GF32_CroppedIFFT` (GFNI deferred-shear) | `65,537+1,000` (4 KiB) | 64 | **17.08** (15.72 ms) | **46.53** (5.77 ms) | — | — | 8.61 MiB / 64.61 MiB |
 
-#### `NW-3` — Shard-EC Tier 0.75 Narrow-Prefix Multi-Row `e <= 4` (`192+64`, `Locate / Correct` GB/s)
+#### Shard-EC Narrow-Prefix Multi-Row `e <= 4` (`192+64`, `Locate / Correct` GB/s)
 
 | Shape (`S`) | Faults (`e, s`) | `1T` `AVX-512+GFNI` (`Loc / Cor`) | `8T` `AVX-512+GFNI` (`Loc / Cor`) | `1T` `AVX-512` (`Loc / Cor`) | `1T` `AVX2` (`Loc / Cor`) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
@@ -354,7 +354,7 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
 | `192+64` (64 KiB) | `e=3, s=0` | **19.25 / 18.18** | **55.61 / 45.19** | — | — |
 | `192+64` (64 KiB) | `e=4, s=0` | **18.53 / 16.55** | **48.57 / 41.27** | — | — |
 
-#### `NW-5` + Track 3B — Tower-Native Toom-2.5 `GF(2^32)` `PreparedRepairPlan` (`0 B` `1T` WS, Goodput GB/s)
+#### Tower-Native Toom-2.5 `GF(2^32)` `PreparedRepairPlan` (`0 B` `1T` WS, Goodput GB/s)
 
 | Subpath | Shape (`K+R`, `S`) | `e` | `1T` `AVX-512+GFNI` | `8T` `AVX-512+GFNI` | `1T` `AVX-512` | `1T` `AVX2` | `1T / 8T` WS |
 | :--- | :--- | ---: | :---: | :---: | :---: | :---: | ---: |
@@ -371,7 +371,7 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
 | `DualVandermonde_sub` | `4,096+64` (4 KiB) | 8 | **12.18** (1.38 ms) | — | 10.41 | 6.68 | 0 B / — |
 | `DualVandermonde_sub` | `4,096+64` (4 KiB) | 16 | **6.13** (2.74 ms) | — | 5.31 | 3.38 | 0 B / — |
 
-#### `NW-6` — Transposed Product-Tree `U^T` (`65,537+1,000`, `4 KiB`, Goodput GB/s)
+#### Transposed Product-Tree `U^T` (`65,537+1,000`, `4 KiB`, Goodput GB/s)
 
 | Subpath | Op / Faults | `1T` `AVX-512+GFNI` | `8T` `AVX-512+GFNI` | `1T` `AVX-512` | `1T` `AVX2` | `1T / 8T` WS |
 | :--- | :--- | :---: | :---: | :---: | :---: | ---: |

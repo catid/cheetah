@@ -1,8 +1,8 @@
-# Cheetah-RS — Build, API, Language Bindings & CLI Guide (`v2.1+ (Unreleased)`)
+# Cheetah — Build, API, Language Bindings & CLI Guide
 
-> **Navigation:** [Overview](../README.md) · [Curated Benchmark Tables](benchmark_tables.md) · [Math in 5 Minutes](../math.md) · [Full Proofs](../math_details.md) · [Implementation & 7-ISA SIMD Details](../code_details.md) · [Security](../SECURITY.md) · [Changelog](../CHANGELOG.md)
+> **Navigation:** [Overview](../README.md) · [Benchmarks](BENCHMARKS.md) · [Detailed Tables](benchmark_tables.md) · [Math in 5 Minutes](../math.md) · [Full Proofs](../math_details.md) · [Implementation & 7-ISA SIMD Details](../code_details.md) · [Security](../SECURITY.md)
 
-Complete build, C11/C++20 API, Python (`cheetah-rs`), Rust, Go, CLI, and wire-format/fuzzing verification reference for Cheetah-RS.
+Complete build, C11/C++20 API, Python (`cheetah-rs`), Rust, Go, CLI, and fuzzing reference for Cheetah.
 
 ### Contents
 
@@ -11,22 +11,22 @@ Complete build, C11/C++20 API, Python (`cheetah-rs`), Rust, Go, CLI, and wire-fo
 - [Python Package (`cheetah-rs`) & Cross-Language Examples](#python-package-cheetah-rs--cross-language-examples)
 - [Quickstart: Encode & Decode (C++20 & C11)](#quickstart-encode--decode-c20--c11)
 - [Quickstart: Verify, Locate & Self-Heal (C++20 & C11)](#quickstart-verify-locate--self-heal-c20--c11)
-- [API Summary & Contract (`v2.1+ (Unreleased)`)](#api-summary--contract-v21-unreleased)
+- [API Summary & Contract](#api-summary--contract)
 - [Command-Line Tool & Linux Releases](#command-line-tool--linux-releases)
-- [Verification, Fuzzing & Wire-Format Certification](#verification-fuzzing--wire-format-certification)
+- [Verification & Fuzzing](#verification--fuzzing)
 
 ---
 
 ## Capabilities & Feature Summary
 
 - **Full `N = 1 .. 16,777,216 (2^24)` exact MDS coverage**: spans small packet/QUIC FEC, distributed object storage, multi-gigabyte archival stripes, and ultra-wide `131K..16.7M` stripes — exceeding the traditional 16-bit Reed–Solomon `65,536`-shard ceiling by **256×** behind one unified API.
-- **Shard-level error detection & atomic self-healing (`0` wire-format changes)**: `cheetah_plan_verify`, `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`) across **every Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH`) up to `16.7M` shards** on all **7 CPU ISAs** (`0 B` verify workspace on Direct `GF(2^8)`, Direct `GF(2^16)` with `K <= 1024`, `PortableDirect*`, & RAID-5; Tier-0.5 scaled-Cauchy `e = 1` ratio inversion; Tier-0.75 narrow-prefix multi-row `e <= 4` discovery; Adaptive Prefix-BM + Tier 1.75 Prefix-HGCD + unit-constant `(1+zA)(1+zB)` gamma tree; incremental residual discovery & monotonic verified-prefix retention across retries; **closed-form characteristic-2 degree-3/4 solvers, deterministic Coordinate-Bit Subspace-GCD / `GF(2^32)/GF(2^16)` Subfield-GCD root finders, & transposed spectral `U^T` Forney evaluation** at `+0 B` workspace sustaining **`204.0 GB/s`** verify / **`70.8 GB/s`** 1-error correct on `192+64 @ 4 KiB (8T)`, **`43.1 GB/s`** at exact full-radius `e = R/2 = 256` on `1,024+512 @ 64 KiB (63T)`, and **`22.3 GB/s`** `1T` non-GFNI `AVX2` correct on `10+4 @ 64 KiB`; and strict preflighted Verify-Then-Commit atomicity with pre-commit writable overlap validation and `0` shard/recovery bytes mutated on failure).
-- **CPU-agnostic fast algorithms**: combines Direct Cauchy / RAID-5 / RAID-6 fastpaths (`N <= 65,536`, over standard primitive RS `GF(2^8)` `0x11D` with generator `0x02`, unit-row-0 low-erasure fastpaths, and `O(e^2)` Schechter–Cauchy inversion), Native `GF(2^8)` Pruned LCH-FFT (`N <= 256`, with fused ingress/egress kernels, 64 B NT bursts at `N * S >= L3`, and 1-pass streaming barycentric repair for up to `12` losses), Subfield-Collapsed Quadratic Tower-LCH (`PhiLCH16`, `N <= 65,536`, with unified reduced-quotient locator, pure-`GF(2^8)` deferred-shear high-rate encode & cropped shifted bulk IFFT cutting High-Rate small-loss recovery to `O(K(1 + log q))`, 4-branch coset-partitioned locator with Tang–Han–Chen polynomial bridge, strict-L3 64 B NT bursts, 1-pass streaming barycentric repair for up to `16` losses, and spillover-aware Block-0 high-rate encoding), and Double-Subfield-Collapsed Quartic Tower-LCH (`PhiLCH32`, `N <= 16,777,216`, with pure-`GF(2^8)` deferred-shear encode/cropped IFFT, tower-native 7-point Toom-2.5 `GF(2^32)` `PreparedRepairPlan` kernels, wide `q = 2048` transposed product-tree `U^T` inverse Cauchy sustaining up to **`91.0 GB/s`** on `94,208+4,096` `e = 1,056..2,048`, subfield-factored `GF(2^32)` residual recovery using `6` vs `9` byte multiplies/4B on `p < 65,536`, cooperative multi-stage strided L2 staging tiles, and direct 128 B / staged NT egress). See [math.md](../math.md), [math_details.md](../math_details.md), and [code_details.md](../code_details.md).
-- **Runs on every CPU with 7-ISA runtime dispatch & zero 128b/256b regression**: x86-64 (**`AVX-512+GFNI`** 512-bit ZMM using `VGF2P8AFFINEQB` planar `0x11D` multiplies, self-inverse Pascal involution `0xFFAACC88F0A0C080` for dynamic GFNI operations, 32 ZMMs, `VPTERNLOGD`, and 64 B `VMOVNTDQ` in 5 isolated leaf TUs; untouched **`AVX2+GFNI`** 256-bit VEX with 0 EVEX; **plain 512-bit `AVX-512` (`CHEETAH_ISA_AVX512 = 7`, non-GFNI)** split-nibble ZMM leaves delivering up to **`2.10×`** over `AVX2` across the `1T` ISA sweep; register-fused Radix-4 **`AVX2`** without GFNI; **`SSSE3`**), ARM64 (`NEON` with baseline ARMv8.0-A `PMULL.P8` deferred `0x1D` (`0x11D`) reduction + guarded ARMv8.2-SHA3 `EOR3` + `PMULL.8H` `GF(2^16)` matmul validated across `ARMv8.0-A`, `neoverse-v2`, and `apple-m3`), ARM32 (`NEON` `vtbl2_u8` LUT path), and portable `Scalar` C++20 (RISC-V, PowerPC, s390x, LoongArch, WebAssembly, or any C++20 target).
-- **100% pure-`(K, R)` bit-exact cross-ISA wire format**: every engine policy — **including `CHEETAH_ENGINE_AUTO`** and every explicit engine (`DIRECT`, `GF256_LCH`, `TOWER_LCH`) — selects a frozen canonical `0x11D` wire descriptor strictly from `(K, R)` and the selected `CheetahEngine` alone. Any two peers using the same `CheetahEngine` policy decode bit-for-bit identically across all **7 ISAs** (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `NEON`, `Scalar`), thread counts (`1T`, `MT`, or `num_threads=0`), and buffer sizes — verified by 11 frozen canonical `0x11D` golden wire vectors ([`tests/wire_vectors.json`](../tests/wire_vectors.json)) across C++, Python, Rust, and Go.
-- **Zero dynamic heap allocations on hot paths**: reusable `CheetahPlan` + caller-owned 64-byte aligned workspace.
-- **Thread-safe & affinity-aware**: concurrent calls on a shared `const CheetahPlan*` (lock-free at `1T`) plus live `sched_getaffinity`-filtered, CCD-aware multi-threading (`num_threads > 1` or `0` for hardware auto-tuning).
-- **Clean C11, C++20, Python (`cheetah-rs`), plus Rust & Go bindings/examples**: Leopard-style one-shot C functions (`cheetah_encode` / `cheetah_decode`), reusable Plan API (`cheetah_plan_*`, **`38/38`** `CHEETAH_EXPORT` symbols, fixed-width 32-bit `-fshort-enums`-safe enums with `sizeof(CheetahOptions) == 20 B`), header-only RAII C++20 wrapper (`include/cheetah.hpp`), zero-dependency C11 Python package (`import cheetah_rs` with GIL release, `AlignedBuffer` PEP 3118 zero-copy / NumPy / `mmap` interop), self-contained Rust (`cheetah_rs` crate) & Go (`examples/go/cheetah`) FFI packages under [`examples/`](../examples/), and relocatable `find_package(cheetah CONFIG)` + `pkg-config` (`cheetah.pc`) consumer packaging.
+- **Shard-level error detection & atomic self-healing (`0` extra parity bytes):** `cheetah_plan_verify`, `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`) across **every Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH`) up to `16.7M` shards** on all **7 CPU ISAs** (`0 B` verify workspace on Direct `GF(2^8)`, Direct `GF(2^16)` with `K <= 1,024`, portable direct paths, and RAID-5; strict Verify-Then-Commit atomicity leaving caller shard and recovery buffers untouched on failure).
+- **CPU-agnostic fast algorithms:** Combines Direct Cauchy / RAID-5 / RAID-6 fastpaths (`N <= 65,536`, primitive `GF(2^8)` `0x11D`), Native `GF(2^8)` Pruned LCH-FFT (`N <= 256`), Subfield-Collapsed Quadratic Tower-LCH (`PhiLCH16`, `N <= 65,536`), and Double-Subfield-Collapsed Quartic Tower-LCH (`PhiLCH32`, `N <= 16,777,216`). See [math.md](../math.md), [math_details.md](../math_details.md), and [code_details.md](../code_details.md).
+- **7-ISA runtime dispatch:** Automatically selects `AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512` (no GFNI), `AVX2`, `SSSE3`, `ARM NEON` (baseline `ARMv8.0-A` + runtime `SHA3` / `SVE2`), or portable `Scalar` C++20 at runtime.
+- **Deterministic cross-ISA wire format:** Every engine policy (`CHEETAH_ENGINE_AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH`) produces bit-identical parity strictly from `(K, R)` and the selected engine across all **7 ISAs**, thread counts, and language bindings (C, C++, Python, Rust, and Go).
+- **Zero dynamic heap allocations on hot paths:** Reusable `CheetahPlan` + caller-owned workspace (`1 / 2 / 4 B` unpadded shard lengths and `0 B`-workspace delta parity updates).
+- **Thread-safe & affinity-aware:** Concurrent calls on a shared `const CheetahPlan*` plus live `sched_getaffinity`-filtered, CCD-aware multi-threading (`num_threads > 1` or `0` for auto-tuning).
+- **Clean C99/C11, C++20, Python (`cheetah-rs`), Rust & Go bindings:** One-shot (`cheetah_encode` / `cheetah_decode`) and Plan APIs (`cheetah_plan_*`, fixed-width 32-bit enums with `sizeof(CheetahOptions) == 20 B`), header-only RAII C++20 wrapper (`include/cheetah.hpp`), zero-dependency Python package, Rust crate, Go package, and CMake/`pkg-config` packaging.
 - **Permissive BSD-3-Clause license** with zero external library dependencies.
 
 ---
@@ -100,15 +100,14 @@ assert cheetah.join_bytes(healed_data, orig_len) == b"hello world " * 4000
 
 Build from source locally with `pip install ./bindings/python` (requires CMake >= 3.20 and a C++20 compiler) and run tests with `pytest bindings/python/tests`.
 
-### Self-Contained Examples & Frozen Golden Wire Vectors
+### Self-Contained Examples & Cross-Language Bindings
 
 All cross-language bindings and examples are optional and localized inside [`bindings/`](../bindings/) and [`examples/`](../examples/):
 
-- **Python:** [`bindings/python/examples/file_protect.py`](../bindings/python/examples/file_protect.py) ([README](../bindings/python/README.md)) — end-to-end demo (incl. zero-copy `AlignedBuffer` throughput snippet) and atomic file `encode`/`verify`/`heal` CLI, certified across Python `3.9`, `3.12`, and `3.13`.
-- **Rust (zero external crates):** [`bindings/rust/`](../bindings/rust/README.md) — reusable `cheetah-ec` / `cheetah-sys` safe FFI workspace + demo binary around `include/cheetah.h` (`cargo run --release`, `cargo test --release` verifying all 11 frozen golden wire vectors and all 7 ISAs incl. `CHEETAH_ISA_AVX512 = 7`).
-- **Go (zero external modules, `cgocheck=2` safe):** [`bindings/go/`](../bindings/go/README.md) — reusable `bindings/go/cheetah` cgo package with C-heap pointer arrays, native Go fuzz targets (`FuzzCheetahRoundTrip`, `FuzzCheetahCorrect`), and full frozen golden wire vector tests (`go run .`, `go test ./...`).
+- **Python:** [`bindings/python/examples/file_protect.py`](../bindings/python/examples/file_protect.py) ([README](../bindings/python/README.md)) — end-to-end demo (incl. zero-copy `AlignedBuffer` throughput snippet) and atomic file `encode`/`verify`/`heal` CLI, tested across Python `3.9`–`3.13`.
+- **Rust (zero external crates):** [`bindings/rust/`](../bindings/rust/README.md) — reusable `cheetah-ec` / `cheetah-sys` safe FFI workspace + demo binary around `include/cheetah.h` (`cargo run --release`, `cargo test --release`).
+- **Go (zero external modules, `cgocheck=2` safe):** [`bindings/go/`](../bindings/go/README.md) — reusable `bindings/go/cheetah` cgo package with C-heap pointer arrays and native Go fuzz targets (`go run .`, `go test ./...`).
 - **C11 / C++20:** [`examples/basic_c_api.cpp`](../examples/basic_c_api.cpp), [`examples/cpp_example.cpp`](../examples/cpp_example.cpp), and [`examples/multithreaded_example.cpp`](../examples/multithreaded_example.cpp).
-- **Frozen Canonical `0x11D` Golden Wire Vectors:** [`tests/wire_vectors.json`](../tests/wire_vectors.json) pins 11 canonical `(K, R, S)` test vectors spanning Direct `GF(2^8)`/`GF(2^16)`, `GF256_LCH`, `PhiLCH16`, `AUTO`, and `PhiLCH32` (`65,537+4`), cross-verified across C++, Python, Rust, Go, CLI, and all 7 CPU ISAs.
 
 ---
 
@@ -275,7 +274,7 @@ cheetah_free_aligned(ver_ws);
 
 ---
 
-## API Summary & Contract (`v2.1+ (Unreleased)`)
+## API Summary & Contract
 
 | Operation | C11 Plan API (`include/cheetah.h`) | C++20 RAII API (`include/cheetah.hpp`) | Workspace Sizer |
 | :--- | :--- | :--- | :--- |
@@ -301,7 +300,7 @@ See [examples/basic_c_api.cpp](../examples/basic_c_api.cpp), [examples/cpp_examp
 Cheetah ships a standalone reference and research command-line utility (`cheetah`, built by default with `-DCHEETAH_BUILD_CLI=ON` and installed to `bin/cheetah`). Prebuilt portable Linux binaries (statically linked against `libgcc`/`libstdc++`, compiled at baseline ISA with runtime SIMD dispatch, requiring only `glibc >= 2.35`) are published for both **`linux-x86_64`** and **`linux-arm64`** on [GitHub Releases](https://github.com/catid/cheetah/releases):
 
 ```bash
-# Download and verify a Linux release tarball (replace TAG and ARCH with e.g. v2.1.0 and x86_64/arm64)
+# Download and verify a Linux release tarball (set TAG to the release tag and ARCH to x86_64 or arm64)
 curl -fsSLO "https://github.com/catid/cheetah/releases/download/${TAG}/cheetah-${TAG}-linux-${ARCH}.tar.gz"
 curl -fsSLO "https://github.com/catid/cheetah/releases/download/${TAG}/SHA256SUMS.txt"
 sha256sum -c --ignore-missing SHA256SUMS.txt
@@ -331,12 +330,12 @@ cheetah decode stripe_dir -o recovered.bin           # erasure decode + FNV-1a64
 
 ---
 
-## Verification, Fuzzing & Wire-Format Certification
+## Verification & Fuzzing
 
-- **Immutable Wire-Format Compatibility:** Certified bit-for-bit against frozen canonical `0x11D` golden vectors in [`tests/wire_vectors.json`](../tests/wire_vectors.json) (`SHA-256: 335d62e454b8b0619cd4313c53e86b2a2af9798addec90d68a9b8272f7748713`) across C11/C++20, Python (`3.9`, `3.12`, `3.13`), Rust, Go, the `cheetah` CLI, and all **7 CPU ISAs** (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `NEON`, `Scalar`).
-- **Stable C11 ABI & Cross-Compiler Safety:** All **`38/38`** `CHEETAH_EXPORT` symbols preserved under `CHEETAH_API_VERSION == 2`, with fixed-width 32-bit `-fshort-enums`-safe enums (`sizeof(CheetahOptions) == 20 B`) and manifest-driven zero-`SIGILL` ELF ISA verification (`tests/audit_isa.py`).
-- **Continuous & Opt-In Fuzzing (`CHEETAH_BUILD_FUZZERS=ON`):** Three OSS-Fuzz-ready Clang `libFuzzer` targets (`fuzz_cheetah_c_api`, `fuzz_cheetah_codec`, `fuzz_shard_ec`; see `fuzz/README.md`) plus native Go fuzzers (`FuzzCheetahRoundTrip`, `FuzzCheetahCorrect`) certified across **`1.90M`** Clang-20 `libFuzzer` executions (ASan + UBSan + LSan), **`14,563`** ThreadSanitizer corpus replays, and **`1.66M`** Go fuzz executions with **`0` crashes, `0` data races, `0` memory leaks, and `0` undefined behavior**.
-- **Security Policy & Release History:** See [SECURITY.md](../SECURITY.md) and [CHANGELOG.md](../CHANGELOG.md).
+- **Cross-ISA Wire Compatibility:** Bit-identical parity verified across C11/C++20, Python, Rust, Go, the `cheetah` CLI, and all **7 CPU ISAs** (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `NEON`, `Scalar`).
+- **Fixed-Width Public Types & ISA Isolation:** Public enums use explicit 32-bit widths (`sizeof(CheetahOptions) == 20 B`, `-fshort-enums` safe), and non-baseline SIMD instructions are strictly isolated inside runtime-dispatched leaf translation units.
+- **Opt-In Fuzzing (`CHEETAH_BUILD_FUZZERS=ON`):** Three OSS-Fuzz-ready Clang `libFuzzer` targets (`fuzz_cheetah_c_api`, `fuzz_cheetah_codec`, `fuzz_shard_ec`; see [fuzz/README.md](../fuzz/README.md)) plus native Go fuzzers (`FuzzCheetahRoundTrip`, `FuzzCheetahCorrect`) verified under ASan, UBSan, LSan, and TSan with zero crashes, races, leaks, or undefined behavior.
+- **Security Policy:** See [SECURITY.md](../SECURITY.md).
 
 ---
 

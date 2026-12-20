@@ -1,12 +1,12 @@
 # Cheetah-RS `libFuzzer` + Sanitizer Suite
 
-This directory contains three OSS-Fuzz-ready `libFuzzer` targets covering the Cheetah-RS C ABI, within-engine cross-ISA differential parity, and ShardEC errors-and-erasures correction atomicity.
+This directory contains three OSS-Fuzz-ready `libFuzzer` targets covering the Cheetah C API, within-engine cross-ISA differential parity, and ShardEC errors-and-erasures correction atomicity.
 
 ## Targets
 
 | Target | Source | Coverage |
 | --- | --- | --- |
-| `fuzz_cheetah_c_api` | [fuzz_cheetah_c_api.cpp](fuzz_cheetah_c_api.cpp) | All 38/38 exported `cheetah_*` C ABI functions (`33` `CHEETAH_1.0` + `5` `CHEETAH_1.1` in `include/cheetah.h`) under hostile inputs: zero/overflowing `(K, R, buffer_bytes)`, misaligned/NULL/wrapping/aliased pointers, invalid `CheetahOptions` / enum values (incl. `CHEETAH_ISA_AVX512 = 7` and out-of-range enums), undersized workspaces, hostile `CheetahErrorReport`, read-only input deduplication, plan reuse across shard sizes, and concurrent `const CheetahPlan*` calls |
+| `fuzz_cheetah_c_api` | [fuzz_cheetah_c_api.cpp](fuzz_cheetah_c_api.cpp) | All exported `cheetah_*` C functions in `include/cheetah.h` under hostile inputs: zero/overflowing `(K, R, buffer_bytes)`, misaligned/NULL/wrapping/aliased pointers, invalid `CheetahOptions` / enum values (incl. `CHEETAH_ISA_AVX512 = 7` and out-of-range enums), undersized workspaces, hostile `CheetahErrorReport`, read-only input deduplication, plan reuse across shard sizes, and concurrent `const CheetahPlan*` calls |
 | `fuzz_cheetah_codec` | [fuzz_cheetah_codec.cpp](fuzz_cheetah_codec.cpp) | Within-engine cross-ISA differential parity across every supported host ISA (`SCALAR`, `SSSE3`, `AVX2`, `AVX512`, `AVX2_GFNI`, `AVX512_GFNI`, `NEON`) and `1T` vs multi-thread execution; spans Direct GF8/GF16 (RAID-5, RAID-6, Cauchy), GF8/GF16/GF32 LCH HighRate/LowRate/Spillover, `S in {64, 128, 192, 256, 320, 512, 1024, 4096}` (incl. GF32 `64 B [16 B x 4]` tails and `>= 1024 B` paths), non-prefix `v != 0` parity erasures, and `DATA_ONLY` / `DECODE_ALL` |
 | `fuzz_shard_ec` | [fuzz_shard_ec.cpp](fuzz_shard_ec.cpp) | `cheetah_plan_verify`, `cheetah_plan_locate`, and `cheetah_plan_correct` across GF8/GF16/GF32, all generator families, Mode-1 and Mode-2 multi-tile stripes, `e=1, s=0, R>=3` fastpaths, `e>=2`, mixed erasures + errors (`2e + s <= R`), and adversarial uncorrectable / split-tile corruptions (`2e + s > R`), enforcing 100% exact recovery on correctable stripes and strict zero-partial-write atomicity on every error status |
 

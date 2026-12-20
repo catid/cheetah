@@ -1,6 +1,6 @@
 # Cheetah-RS Go Bindings (`bindings/go`)
 
-Self-contained, zero-dependency Go (`cgo`) bindings for Cheetah-RS (`CHEETAH_1.0` + `CHEETAH_1.1`):
+Self-contained, zero-dependency Go (`cgo`) bindings for Cheetah:
 
 - **`github.com/catid/cheetah/bindings/go/cheetah`**:
   - Zero-copy `runtime.Pinner` slice API (`EncodeBytes`, `DecodeBytes`, `VerifyBytes`, `LocateErrorsBytes`, `CorrectInPlaceBytes`, `UpdateParityBytes`, `UpdateParityDeltaBytes`, `UpdateParityBatchBytes`) supporting arbitrary 1-byte alignment and odd shard sizes (`S % plan.Granularity() == 0`).

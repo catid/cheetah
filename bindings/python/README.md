@@ -1,8 +1,8 @@
 # Cheetah-RS Python Bindings (`cheetah-rs`)
 
-Self-contained Python C11 PEP 3118 bindings for **Cheetah-RS** MDS Reed-Solomon erasure coding,
+Self-contained Python C11 PEP 3118 bindings for **Cheetah** MDS Reed–Solomon erasure coding,
 shard-level error correction (`Shard-EC`), and incremental `O(R * S)` parity updates
-(`CHEETAH_1.0` + `CHEETAH_1.1`, zero runtime third-party dependencies).
+(zero runtime third-party dependencies).
 
 ## Features
 
