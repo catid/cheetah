@@ -2,6 +2,8 @@
 
 **Cheetah is a zero-allocation C99/C++20 Reed–Solomon erasure-coding and error-correction library (with Rust, Go, and Python bindings) that reconstructs the original data bit-for-bit from any `K` surviving shards of a `(K + R)`-shard stripe.** It scales from classic `10+6` storage stripes (`535.3 GB/s` across 8 cores, `1.34×–2.93×` faster than 512-bit Intel ISA-L across 1-core warm encode and 6-loss decode) up to `16,777,216`-shard data-availability blocks, unpadded shard lengths (`1`-, `2`-, or `4`-byte field granularity), `0 B`-workspace delta parity updates, and built-in silent-corruption repair.
 
+![Cheetah Reed-Solomon animation: 5+3 stripe suffers an erased shard D2 and silent bit-rot on D5, then single-pass verify and parity P1-P3 rebuild and heal both](docs/charts/cheetah_rs_demo.gif)
+
 ## How It Works
 
 **Dual-regime Reed–Solomon architecture.** Low-redundancy stripes (`K + R <= 256`, plus direct stripes up to `65,536` shards) run through single-pass L1/L2 cache-striped `SIMD` Cauchy matrix kernels or pruned byte-field LCH transforms. Massive blocks up to `16,777,216` (`2^24`) shards switch automatically to an **additive Tower FFT** (Lin–Chung–Han over a Cantor basis), cutting scaling from quadratic `O(K * R)` to `O(N log N)` and collapsing the upper `8` to `16` stages into byte and 16-bit finite-field arithmetic over `GF(2^8)` (`0x11D`).
