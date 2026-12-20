@@ -15960,9 +15960,8 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_1src_8out(uint32_t isa_tier,
     }
 }
 
-CHEETAH_NOINLINE void pu_gf8_mac_rmw_2src_8out(uint32_t isa_tier,
-                                               const shard_ec::ShardECKernelTable& kt,
-                                               uint8_t* const dsts[8],
+#if defined(CHEETAH_HAS_X86_SIMD) && defined(CHEETAH_HAS_AVX512_GFNI) && (defined(__x86_64__) || defined(_M_X64))
+CHEETAH_NOINLINE void pu_gf8_mac_rmw_2src_8out(uint8_t* const dsts[8],
                                                uint32_t num_dst,
                                                const uint8_t* a0,
                                                const uint8_t* b0,
@@ -15972,21 +15971,10 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_2src_8out(uint32_t isa_tier,
                                                const uint8_t* coeffs1,
                                                bool row0_is_ones,
                                                size_t len) noexcept {
-    if (num_dst == 0u || !a0 || !a1 || len == 0u) return;
-#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
-# if defined(CHEETAH_HAS_AVX512_GFNI)
-    if (isa_tier == 6u) {
-        cheetah_core::r0_avx512_gfni::gf256_mac_rmw_2src_8out(
-            dsts, num_dst, a0, b0, a1, b1, coeffs0, coeffs1, row0_is_ones, len);
-        return;
-    }
-# endif
-#endif
-    pu_gf8_mac_rmw_1src_8out(isa_tier, kt, dsts, num_dst, a0, b0, coeffs0,
-                             row0_is_ones && (coeffs0[0] == 1u), len);
-    pu_gf8_mac_rmw_1src_8out(isa_tier, kt, dsts, num_dst, a1, b1, coeffs1,
-                             row0_is_ones && (coeffs1[0] == 1u), len);
+    cheetah_core::r0_avx512_gfni::gf256_mac_rmw_2src_8out(
+        dsts, num_dst, a0, b0, a1, b1, coeffs0, coeffs1, row0_is_ones, len);
 }
+#endif
 
 CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
                                           const shard_ec::ShardECKernelTable& /*kt*/,

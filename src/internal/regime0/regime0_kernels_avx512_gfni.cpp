@@ -3416,7 +3416,6 @@ CHEETAH_NOINLINE void gf256_mac_rmw_2src_8out(uint8_t* const dsts[8],
                 case 4u: gf256_mac_rmw_2src_8out_512_t<4, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
                 case 3u: gf256_mac_rmw_2src_8out_512_t<3, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
                 case 2u: gf256_mac_rmw_2src_8out_512_t<2, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
-                case 1u: gf256_mac_rmw_2src_8out_512_t<1, true>(sub_d, a0, b0, a1, b1, sub_c0, sub_c1, len); break;
                 default: break;
             }
         } else {
