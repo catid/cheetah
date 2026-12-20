@@ -1962,7 +1962,7 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
     # --- Panel B: Overhead Ratio vs Encode (t_op / t_encode, log y-axis, lower is better) ---
     ax2.set_title("B. Cost Relative to Encode (t_op / t_encode, log scale — lower is better; 1.0× = encode parity)", pad=9, color="#0F172A")
     shade_regimes(ax2)
-    ax2.axhspan(0.28, 1.05, color="#DCFCE7", alpha=0.35, zorder=0)
+    ax2.axhspan(0.12, 1.05, color="#DCFCE7", alpha=0.35, zorder=0)
     ax2.axhline(1.0, color="#15803D", linestyle="--", linewidth=1.6, zorder=3)
 
     line_specs = [
@@ -1992,8 +1992,8 @@ def plot_shard_ec(sec_rows: List[Dict[str, Any]], out_path: Path) -> None:
 
     ax2.set_yscale("log")
     ax2.set_xlim(x_min, x_max)
-    ax2.set_ylim(0.28, 56.0)
-    ax2.set_yticks([0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0])
+    ax2.set_ylim(0.12, 56.0)
+    ax2.set_yticks([0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0])
     ax2.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}×"))
     ax2.set_ylabel("Latency Ratio vs Encode (log scale)")
     ax2.set_xticks(xs)
