@@ -2340,6 +2340,9 @@ public:
         N_ = cfg_.N;
         K_ = cfg_.K;
         M_ = cfg_.M;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        is_x86_avx2_kt_ = (kt_ == &get_portable_kernels_avx2());
+#endif
         gamma_ = static_cast<uint8_t>(sc.basis.affine_shift & 0xFFu);
         if (sc.basis.gl8_conjugation != 0u && sc.basis.gl8_conjugation != kGF256AffineIdentity) {
             gl8_fwd_ = sc.basis.gl8_conjugation;
@@ -3179,7 +3182,7 @@ private:
             fft_rec_sub(slab, q - 1u, shift, row_stride, len, out_lim);
             return;
         }
-        if ((q == 3u || q >= 5u) && kt_->r2b32 != nullptr) {
+        if ((q >= 5u || (q == 3u && !is_x86_avx2_kt())) && kt_->r2b32 != nullptr) {
             const uint32_t quarter = sz >> 2u;
             const uint32_t eighth = sz >> 3u;
             const uint8_t tw7[7] = {
@@ -3250,7 +3253,7 @@ private:
             }
             return;
         }
-        if ((q == 3u || q >= 5u) && kt_->r2b32 != nullptr) {
+        if ((q >= 5u || (q == 3u && !is_x86_avx2_kt())) && kt_->r2b32 != nullptr) {
             const uint32_t quarter = sz >> 2u;
             const uint32_t eighth = sz >> 3u;
             if (in_lim > sz - eighth) {
@@ -3705,17 +3708,10 @@ private:
             // T=16 (rows=32): 1024 B keeps 32*1024 = 32 KiB <= 48 KiB L1d with exact power-of-2 worker division.
             tile = std::min<size_t>(tile, size_t{1024u});
         } else if (rows == 16u) {
-#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
-            const bool avx2_mt_large =
-                (kt_ == &get_portable_kernels_avx2()) && (nt > 1u) && (shard_bytes >= size_t{262144u});
-#else
-            constexpr bool avx2_mt_large = false;
-#endif
-            // T=8 (rows=16, e.g. RS(10+6)): keep 2048 B on <= 128 KiB stripes (and on >= 256 KiB MT
-            // AVX2 where non-fused acc+tmp uses all 16 rows = 32 KiB <= 48 KiB 12-way L1d), and allow
-            // 4096 B page tiles elsewhere on >= 256 KiB stripes.
+            // T=8 (rows=16, e.g. RS(10+6)): keep 2048 B on <= 128 KiB stripes and allow
+            // 4096 B page tiles on >= 256 KiB stripes.
             const size_t r16_cap =
-                (shard_bytes <= size_t{131072u} || avx2_mt_large) ? size_t{2048u} : size_t{4096u};
+                (shard_bytes <= size_t{131072u}) ? size_t{2048u} : size_t{4096u};
             tile = std::min<size_t>(tile, r16_cap);
         }
         if (nt > 1u && shard_bytes >= 128u) {
@@ -3801,11 +3797,7 @@ private:
                 for (uint32_t r = 0; r < M_; ++r) if (write_mask[r]) max_out = r + 1u;
                 if (max_out == 0u) return CodecStatus::Ok;
             }
-#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
-            const bool is_avx2_kt = (kt_ == &get_portable_kernels_avx2());
-#else
-            constexpr bool is_avx2_kt = false;
-#endif
+            const bool is_avx2_kt = is_x86_avx2_kt();
             const uint32_t T = block_;
             return run_tiles(shard_bytes, ws, pool, [&](uint8_t* slab, size_t off, size_t len, bool is_mt) {
                 // On multi-threaded x86 AVX2 stripes >= 256 KiB, 4-stream fused pointer butterfly
@@ -4602,6 +4594,17 @@ private:
     PortableProfile profile_ = PortableProfile::HighRate;
     uint32_t n_par_ = 1, n_dim_ = 0, block_ = 1, block_dim_ = 0;
     uint32_t bulk_k_ = 0, bulk_r_ = 0, spill_ = 0, spill_d_ = 0;
+    bool is_x86_avx2_kt() const noexcept {
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        return is_x86_avx2_kt_;
+#else
+        return false;
+#endif
+    }
+
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    bool is_x86_avx2_kt_ = false;
+#endif
     bool has_spillover_ = false;
     bool has_zero_punctured_ = false;
     bool spill_use_cauchy_ = false;
