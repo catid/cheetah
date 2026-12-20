@@ -107,7 +107,9 @@ done:
 }
 ```
 
-> **For production:** Reuse one `CheetahPlan` across threads with one `64`-byte-aligned workspace per worker. `CHEETAH_ENGINE_AUTO` selects an engine deterministically from `(K, R)` and produces bit-identical parity across supported CPUs and thread counts; if you force an explicit engine (such as `CHEETAH_ENGINE_DIRECT`), decode persisted parity with that same engine. See [`include/cheetah.h`](include/cheetah.h) and C++20 [`include/cheetah.hpp`](include/cheetah.hpp).
+> **Production tips:**
+> - **Reuse plans and workspaces:** Build one `CheetahPlan` and share it across threads, giving each worker thread its own reusable scratch workspace so encoding and decoding never allocate.
+> - **Stick to `CHEETAH_ENGINE_AUTO`:** It picks the right algorithm automatically from `(K, R)` and guarantees bit-identical parity across CPUs and thread counts (only match engines manually if you explicitly override it). See [`cheetah.h`](include/cheetah.h) and [`cheetah.hpp`](include/cheetah.hpp).
 
 - **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99/C11, C++20, **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)** (`pip install cheetah-rs`), CMake/`pkg-config`, and CLI.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** & **[docs/benchmark_tables.md](docs/benchmark_tables.md)** — 13-chart suite, `RS(10+6)` ISA-L shootout, parity updates, unpadded shard lengths, Leopard comparisons, `16.7M` scaling, and `ARM64`.
