@@ -322,9 +322,7 @@ if(CHEETAH_ARCH_X86_64)
     list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_X86_SIMD=1)
 
     # Native x86-64 orchestration TUs (still compiled at STRICT baseline ISA!).
-    # Prepend ahead of portable_codecs/shard_ec/parity_update so portable/update edits never shift
-    # hot Regime 0 / Regime 1 instruction addresses across Zen 5 4 KiB BTB/op-cache boundaries.
-    list(PREPEND CHEETAH_BASELINE_SOURCES
+    list(APPEND CHEETAH_BASELINE_SOURCES
         src/internal/regime0/regime0_direct.cpp
         src/internal/regime1/regime1_gf256_lch.cpp
         src/internal/regime2b/regime2b_tower_lch.cpp
@@ -416,12 +414,12 @@ if(CHEETAH_ARCH_X86_64)
         if(_cheetah_msvc_has_avx512_gfni)
             list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
             set(CHEETAH_AVX512_GFNI_LEAF_SOURCES ${_cheetah_avx512_gfni_candidates})
-            list(PREPEND CHEETAH_BASELINE_SOURCES
-                src/internal/regime0/regime0_direct_avx512.cpp
+            list(APPEND CHEETAH_BASELINE_SOURCES
                 src/internal/regime1/regime1_gf256_lch_avx512.cpp
                 src/internal/regime2b/regime2b_tower_lch_avx512.cpp
+                src/internal/regime0/regime0_direct_avx512.cpp
             )
-            list(PREPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
             set_source_files_properties(${CHEETAH_AVX512_GFNI_LEAF_SOURCES} PROPERTIES
                 COMPILE_OPTIONS "/arch:AVX512"
                 COMPILE_DEFINITIONS "CHEETAH_ENABLE_GFNI=1;CHEETAH_ENABLE_AVX512_GFNI=1;CHEETAH_ALLOW_AVX512_LEAF=1"
@@ -594,15 +592,15 @@ if(CHEETAH_ARCH_X86_64)
             list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
             set(CHEETAH_AVX512_GFNI_LEAF_SOURCES ${_cheetah_avx512_gfni_candidates})
             set(CHEETAH_AVX512_BASELINE_WRAPPERS
-                src/internal/regime0/regime0_direct_avx512.cpp
                 src/internal/regime1/regime1_gf256_lch_avx512.cpp
                 src/internal/regime2b/regime2b_tower_lch_avx512.cpp
+                src/internal/regime0/regime0_direct_avx512.cpp
             )
-            list(PREPEND CHEETAH_BASELINE_SOURCES ${CHEETAH_AVX512_BASELINE_WRAPPERS})
+            list(APPEND CHEETAH_BASELINE_SOURCES ${CHEETAH_AVX512_BASELINE_WRAPPERS})
             set_source_files_properties(${CHEETAH_AVX512_BASELINE_WRAPPERS} PROPERTIES
                 COMPILE_OPTIONS "${CHEETAH_X86_BASELINE_FLAGS}"
             )
-            list(PREPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
             set(_cheetah_avx512_gfni_raw
                 -march=x86-64
                 -mavx2
@@ -772,6 +770,15 @@ if(CHEETAH_ARCH_X86_64)
                         src/internal/regime0/regime0_direct_avx512.cpp
                         src/internal/regime0/regime0_kernels_avx512_gfni.cpp
                         APPEND PROPERTY COMPILE_OPTIONS -falign-functions=64
+                    )
+                endif()
+                if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                    # Anchor cheetah_cpu.cpp (object #1 ahead of cheetah.cpp and topology.cpp) to a
+                    # 128B boundary without trailing label/jump pad so cheetah_plan_decode /
+                    # cheetah_plan_encode stay off Zen 5 64B/4K BTB alias boundaries when .cold changes.
+                    set_property(SOURCE src/cheetah_cpu.cpp
+                        APPEND PROPERTY COMPILE_OPTIONS
+                        -falign-functions=128 -falign-labels=1 -falign-jumps=1
                     )
                 endif()
             endif()
