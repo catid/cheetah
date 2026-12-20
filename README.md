@@ -1,33 +1,33 @@
 # <img src="docs/logo.svg" alt="Cheetah logo" width="64" height="64" align="absmiddle">&nbsp; Cheetah — High-Speed Reed–Solomon Erasure Coding & Self-Healing
 
-**Cheetah is a zero-allocation C99/C++20 Reed–Solomon erasure-coding and error-correction library (with Rust, Go, and Python bindings) that reconstructs any $`K`$ of $`K + R`$ shards bit-for-bit.** It scales from classic `10+6` storage stripes (`540.0 GB/s` across 8 cores, `1.34×–2.88×` faster than 512-bit Intel ISA-L on 1-core warm encode and 6-loss decode) up to `16,777,216`-shard data-availability blocks with native odd-byte shard lengths, `0 B`-workspace delta parity updates, and built-in silent-corruption repair.
+**Cheetah is a zero-allocation C99/C++20 Reed–Solomon erasure-coding and error-correction library (with Rust, Go, and Python bindings) that reconstructs the original data bit-for-bit from any `K` surviving shards of a `(K + R)`-shard stripe.** It scales from classic `10+6` storage stripes (`535.3 GB/s` across 8 cores, `1.34×–2.93×` faster than 512-bit Intel ISA-L across 1-core warm encode and 6-loss decode) up to `16,777,216`-shard data-availability blocks, unpadded shard lengths (`1`-, `2`-, or `4`-byte field granularity), `0 B`-workspace delta parity updates, and built-in silent-corruption repair.
 
 ## How It Works
 
-**Dual-regime Reed–Solomon architecture.** Low-redundancy stripes (`K + R <= 256`, plus direct stripes up to `65,536` shards) run through single-pass L1/L2 cache-striped `SIMD` Cauchy matrix kernels or byte-field transforms that beat hand-tuned Vandermonde encoders. Massive blocks up to `16,777,216` ($`2^{24}`$) shards switch automatically to an **additive Tower FFT** (Lin–Chung–Han over a Cantor basis), cutting scaling from quadratic $`O(K R)`$ to $`O(N \log N)`$ and collapsing the upper `8` to `16` stages into byte and 16-bit finite-field arithmetic over $`\mathbb{F}_{2^8}`$ (`0x11D`).
+**Dual-regime Reed–Solomon architecture.** Low-redundancy stripes (`K + R <= 256`, plus direct stripes up to `65,536` shards) run through single-pass L1/L2 cache-striped `SIMD` Cauchy matrix kernels or pruned byte-field LCH transforms. Massive blocks up to `16,777,216` (`2^24`) shards switch automatically to an **additive Tower FFT** (Lin–Chung–Han over a Cantor basis), cutting scaling from quadratic `O(K * R)` to `O(N log N)` and collapsing the upper `8` to `16` stages into byte and 16-bit finite-field arithmetic over `GF(2^8)` (`0x11D`).
 
-**Delta parity updates & unpadded tails.** Modifying `1`–`4` shards ($`R \le 64`$) updates parity from `old XOR new` deltas with **`0 B` workspace**; guarded Cantor batches update `32`–`61` shards on `8,192`-shard stripes in caller workspace. Odd shard lengths down to `1 / 2 / 4 B` (like Solana's `923`, `987`, and `1,228 B` packets) encode and decode natively with **`0` padding bytes**.
+**Delta parity updates & unpadded shard lengths.** Modifying `1`–`4` shards (`R <= 64`) updates parity from `old XOR new` deltas with **`0 B` workspace**, while specialized Cantor `GF(2^16)` schedules handle `32` or `61` replacements on stripes with `8,192` data shards (`8,192+1,024` at `64 KiB` and `8,192+64` at `1,408 B`) in caller workspace. Byte-field stripes (`K + R <= 256`, or low-parity direct stripes) accept any positive byte length down to `1 B` (such as `923 B` and `987 B` packets), while larger `GF(2^16)` and `GF(2^32)` stripes require only `2`- or `4`-byte length alignment (such as `1,228 B`), avoiding 64-byte wire padding.
 
-**Built-in silent-corruption repair.** Over the same MDS parity (`0` extra wire bytes), `verify` scrubs stripes, `locate` finds corrupted indices read-only, and atomic `correct` heals $`e`$ unknown corrupted shards plus $`s`$ erasures ($`2e + s \le R`$) without mutating uncorrectable inputs. See **[math.md](math.md)**, **[math_details.md](math_details.md)** ([`docs/math/`](docs/math/01-reed-solomon-and-towers.md)), **[code_details.md](code_details.md)**, and **[proofs/](proofs/tower_lch_shard_ec/README.md)** (`35` Lean 4 theorems).
+**Built-in silent-corruption repair.** Over the same MDS parity (`0` extra wire bytes), `verify` scrubs stripes, `locate` finds corrupted indices read-only, and atomic `correct` heals `e` unknown corrupted shards plus `s` erasures within bounded-distance radius (`2e + s <= R`), leaving caller shard and recovery buffers untouched whenever correction reports failure. See **[math.md](math.md)**, **[math_details.md](math_details.md)** ([`docs/math/`](docs/math/01-reed-solomon-and-towers.md)), **[code_details.md](code_details.md)**, and **[proofs/](proofs/tower_lch_shard_ec/README.md)** (`35` Lean 4 theorems).
 
 ## Where It's Useful
 
 Certified `AMD Ryzen Threadripper 9980X` (`ARM64`: `Neoverse-V2` & Apple Silicon) benchmarks from **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**:
-- **Effective Throughput (`GB/s` = $`10^9`$ `B/s`):** Original stripe bytes ($`K \cdot S`$) processed per second (`p50` median, including decode matrix inversion).
+- **Effective Throughput (`GB/s` = `10^9 B/s`):** Original stripe bytes (`K * S`) processed per second (`p50` median; decode timings cover the complete per-stripe call, including whatever matrix preparation or direct XOR recovery each library requires).
 - **Warm vs. Cold Cache:** *Warm* iterates on one stripe in L1/L2/L3 cache; *Cold* rotates disjoint stripes larger than L3 to measure DRAM throughput.
 - **Delta Update Ratio (`×` vs. full re-encode):** Speedup of updating parity from shard deltas (`K * S / t_update`) over full re-encoding (`K * S / t_encode`).
 
 **Distributed object & block storage**
 
-Scale-out storage (`10+6` and `16+4` stripes) burns CPU and DRAM bandwidth rebuilding failed drives. Across `RS(10+6)` (`32 KiB–4 MiB`), Cheetah `DIRECT` beats 512-bit Intel ISA-L by **1.34×–2.63×** on 1T warm encode (`540.0 GB/s`, **1.42×** 8T), **1.98×–2.88×** 1T warm 6-loss decode, **1.05×–2.76×** 1T cold encode, and **1.59×–1.60×** 8T cold 4 MiB.
+Scale-out storage (`10+6` and `16+4` stripes) burns CPU and DRAM bandwidth rebuilding failed drives. Across `RS(10+6)` (`32 KiB–4 MiB`), Cheetah `DIRECT` beats 512-bit Intel ISA-L by **1.34×–2.64×** on 1T warm encode (**535.3 GB/s**, **1.41×** 8T), **2.07×–2.93×** 1T warm 6-loss decode, **1.04×–2.75×** 1T cold encode, and **1.58×–1.60×** 8T cold 4 MiB.
 
 **In-place parity updates & log-structured storage**
 
-Small overwrites normally force storage engines to re-read peer shards. Zero-workspace delta updates reach **1,633.4 GB/s** (**5.25×** vs. full re-encoding on `10+6` 1 MiB 8T) and **1,424.9 GB/s** (**60.1×** on `1000+64` 4 KiB 1T), while 1T guarded Cantor `GF(2^16)` batches hit **1,818.7 GB/s** (`8192+64`, U=61) and **148.7 GB/s** (`8192+1024`, U=32).
+Small overwrites normally force storage engines to re-read peer shards. Zero-workspace delta updates reach **1,637.2 GB/s** (**8.24×** vs. full re-encoding on `10+6` 1 MiB 8T) and **1,420.0 GB/s** (**63.0×** on `1000+64` 4 KiB 1T), while 1T Cantor `GF(2^16)` schedules hit **1,820.6 GB/s** (`8192+64`, U=61) and **150.7 GB/s** (`8192+1024`, U=32).
 
 **Blockchain data availability & validator shreds**
 
-Solana Agave and Ethereum PeerDAS waste bandwidth on 64-byte padding or 65,536-shard caps. Unpadded `32+32` (`923/987/1,228 B`, 1T) hits **22.3–23.0 GB/s** encode, **20.1–21.1 GB/s** burst decode, **17.4–19.9 GB/s** verify, and **7.9–9.2 GB/s** 1-error heal; `64 B` DA hits **331.0 GB/s** (`1M+64`, 16T) and **158.7 GB/s** (`16M+64`, 63T).
+Validator shreds benefit from coding exact packet-sized payloads without 64-byte padding, while data-availability blocks scale across millions of small cells. Unpadded `32+32` (`923/987/1,228 B`, 1T) reaches **22.9–23.5 GB/s** encode, **19.6–20.7 GB/s** burst decode, **17.6–20.1 GB/s** verify, and **8.0–9.3 GB/s** 1-error heal; `64 B` DA hits **333.0 GB/s** (`1M+64`, 16T) and **158.0 GB/s** (`16M+64`, 63T).
 
 **Silent-corruption detection & in-place error correction**
 
@@ -35,13 +35,13 @@ Cold archives, NVMe tiers, and P2P relays hit silent bit flips without external 
 
 **Multi-architecture production servers (`x86-64` & `ARM64`)**
 
-Intel, AMD, Graviton, and Apple Silicon fleets need bit-identical shards without tuning. One binary dispatches `x86-64` and `ARM64` `SIMD` (including baseline `ARMv8.0-A` NEON) within 12 KiB worker stacks, reaching **90.5 / 71.4 GB/s** 8T encode / 4-loss decode on `Neoverse-V2` (`16+4`, 1 MiB) across C99, C++20, Rust, Go, and Python.
+Intel, AMD, Graviton, and Apple Silicon fleets need bit-identical shards per engine without tuning. One binary dispatches `x86-64` and `ARM64` `SIMD` (including baseline `ARMv8.0-A` NEON) within 12 KiB worker stacks, reaching **90.5 / 71.4 GB/s** 8T encode / 4-loss decode on `Neoverse-V2` (`16+4`, 1 MiB) across C99, C++20, Rust, Go, and Python.
 
 ## Cheetah vs. 512-Bit Intel ISA-L
 
 ![Cheetah vs 512-Bit Intel ISA-L RS(10+6) Shootout](docs/charts/cheetah_10plus6_vs_isal.png)
 
-Across `RS(10+6)` (`32 KiB`–`4 MiB`, crediting 512-bit Intel ISA-L with best chunked or unchunked speed per cell and timing matrix inversion inside decode), Cheetah `DIRECT` wins every 1-core warm and cold cell and peaks at **540.0 GB/s** 8T warm encode (**1,098.7 GB/s** 1-loss repair), while ISA-L leads two 8T warm points (`32 KiB` encode, `1 MiB` 6-loss decode) and warm `10+6` single-shard delta updates. [Full benchmarks →](docs/BENCHMARKS.md)
+Across `RS(10+6)` (`32 KiB`–`4 MiB`, crediting 512-bit Intel ISA-L with best chunked or unchunked speed per cell and timing each library's complete per-stripe decode call end-to-end), Cheetah `DIRECT` wins every 1-core warm and cold encode and 6-loss decode cell (`20/20`) and peaks at **535.3 GB/s** 8T warm encode (**1,204.8 GB/s** 1-loss repair), while ISA-L leads two 8T warm plotted points (`32 KiB` encode, `1 MiB` 6-loss decode), 8T warm `4 MiB` `DIRECT` 1-loss repair (where Cheetah `AUTO` leads at **180.5** vs **151.7 GB/s**), and warm `10+6` single-shard delta updates. [Full benchmarks →](docs/BENCHMARKS.md)
 
 ## Quick Start
 
@@ -58,7 +58,7 @@ Encode an odd-byte `16+6` stripe (`923 B`), update parity in place (`0 B` worksp
 #include <string.h>
 
 int main(void) {
-  enum { K = 16, R = 6, S = 923, STRIDE = 960 }; /* 923 B odd shards (64 B slots) */
+  enum { K = 16, R = 6, S = 923, STRIDE = 960 }; /* 923 B shards in 960 B, 64-byte-aligned slots */
   uint8_t *slab = (uint8_t *)cheetah_alloc_aligned((size_t)(K + R + 2) * STRIDE);
   const void *c_orig[K], *c_rec[R];
   void *m_orig[K], *m_rec[R], *r_orig[K], *r_rec[R], *ws = NULL, *cor_ws = NULL;
@@ -107,10 +107,10 @@ done:
 }
 ```
 
-> **For production:** Reuse one `CheetahPlan` across threads with one `64`-byte-aligned workspace per worker (`0` hot-path allocations; wire parity certified by [`tests/wire_vectors.json`](tests/wire_vectors.json)). See [`include/cheetah.h`](include/cheetah.h) and C++20 [`include/cheetah.hpp`](include/cheetah.hpp).
+> **For production:** Reuse one `CheetahPlan` across threads with one `64`-byte-aligned workspace per worker. `CHEETAH_ENGINE_AUTO` selects an engine deterministically from `(K, R)` and produces bit-identical parity across supported CPUs and thread counts; if you force an explicit engine (such as `CHEETAH_ENGINE_DIRECT`), decode persisted parity with that same engine. See [`include/cheetah.h`](include/cheetah.h) and C++20 [`include/cheetah.hpp`](include/cheetah.hpp).
 
 - **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99/C11, C++20, **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)** (`pip install cheetah-rs`), CMake/`pkg-config`, and CLI.
-- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** & **[docs/benchmark_tables.md](docs/benchmark_tables.md)** — 13-chart suite, `RS(10+6)` ISA-L shootout, parity updates, odd-`S`, Leopard v1/v2, `16.7M` scaling, and `ARM64`.
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** & **[docs/benchmark_tables.md](docs/benchmark_tables.md)** — 13-chart suite, `RS(10+6)` ISA-L shootout, parity updates, unpadded shard lengths, Leopard comparisons, `16.7M` scaling, and `ARM64`.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_details.md](code_details.md)** & **[proofs/](proofs/tower_lch_shard_ec/README.md)** — 5-minute overview, [`docs/math/`](docs/math/01-reed-solomon-and-towers.md) proofs, `SIMD` internals, and `35` Lean 4 theorems.
 
 ## Credits
@@ -119,8 +119,8 @@ Created and maintained by **Christopher A. Taylor** (`catid/cheetah`, <mrcatid@g
 - **Lin, Chung, Han, Al-Naffouri, Chen, Tang, Cai, Yu, Li, Bai, et al.** — Novel polynomial basis LCH-FFT, fast erasure decoding, and FWHT vanishing polynomials (`FOCS 2014`, `IEEE TIT 2016`, `IEEE TIT 2026`, `arXiv:2611.39008`), plus **Chen, Chien, Chiu, Huang, Lin, Peng & Yang** (`IACR ePrint 2026/1588`).
 - **Artin & Schreier** (`1927`), **Cantor** (`1989`), and **Gao & Mateer** (`2010`) — Artin–Schreier towers and additive FFTs over binary extension fields.
 - **Schechter** (`1959`), **Reed & Solomon** (`1960`), **Forney** (`1965`), **Berlekamp & Massey** (`1968–1969`), **Cantor & Zassenhaus** (`1981`), **Welch & Berlekamp** (`1986`), **Montgomery** (`1987`), and **von zur Gathen & Gerhard** (`2013`) — Cauchy inversion, bounded-distance errors-and-erasures decoding, batch inversion, and fast Half-GCD solvers.
-- **Jeff Reid** — Correspondence with Jeff Reid <jeffareid@jeffareid.net> (direct `GF(2^8)` `R = 1, 2, 5, 7` matrix schedules, zero-spill 256-bit cache tiling, hoisted read-modify-write parity updates, and guarded Cantor `GF(2^16)` parity updates).
-- **Christopher A. Taylor (`catid`)** — [Leopard-RS](https://github.com/catid/leopard) API heritage and reference benchmarks.
+- **Jeff Reid** (`Correspondence with Jeff Reid <jeffareid@jeffareid.net>`) — Direct `GF(2^8)` kernel optimization insights (`R = 1, 2, 5, 7` single-pass GFNI, zero-spill AVX2 tiling, and hoisted read-modify-write parity updates) and guarded Cantor `GF(2^16)` parity updates.
+- **Christopher A. Taylor (`catid`)** — [Leopard-RS](https://github.com/catid/leopard) API heritage and reference benchmarks; **Intel Corporation** — [Intel ISA-L](https://github.com/intel/isa-l) Cauchy Reed–Solomon benchmark baseline.
 
 Full bibliographic citations and DOIs live in **[docs/math/08-references.md](docs/math/08-references.md)** (chapter index in **[math_details.md](math_details.md)**) and **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
