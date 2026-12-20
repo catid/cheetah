@@ -1638,12 +1638,205 @@ struct Avx512LutOps {
         }
     }
 
+    template <uint32_t Rows, bool Row0Ones, bool HasXorSrc = false>
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((aligned(64)))
+#endif
+    CHEETAH_NOINLINE static void gf8_mac_rmw_1src_8out_zmm(uint8_t* const* __restrict dsts,
+                                                           const uint8_t* __restrict s0,
+                                                           const uint8_t* __restrict s1,
+                                                           const uint8_t* __restrict coeffs,
+                                                           size_t len) noexcept {
+        static_assert(Rows >= 1u && Rows <= 8u, "1..8 RMW rows");
+        constexpr uint32_t kMulStart = Row0Ones ? 1u : 0u;
+        const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+        const auto* tbl = kNibblePairTbl.entry;
+        __m512i t_lo[Rows];
+        __m512i t_hi[Rows];
+        avx512_unroll<kMulStart, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+            constexpr uint32_t r = decltype(idx)::value;
+            const uint8_t c = coeffs[r];
+            t_lo[r] = avx512_broadcast_16B(tbl[c].lo);
+            t_hi[r] = avx512_broadcast_16B(tbl[c].hi);
+        });
+        size_t pos = 0u;
+        if constexpr ((Rows - kMulStart) <= 5u) {
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#endif
+        for (; pos + 256u <= len; pos += 256u) {
+            __m512i lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+            {
+                __m512i x0 = _mm512_loadu_si512(s0 + pos);
+                __m512i x1 = _mm512_loadu_si512(s0 + pos + 64u);
+                __m512i x2 = _mm512_loadu_si512(s0 + pos + 128u);
+                __m512i x3 = _mm512_loadu_si512(s0 + pos + 192u);
+                if constexpr (HasXorSrc) {
+                    x0 = _mm512_xor_si512(x0, _mm512_loadu_si512(s1 + pos));
+                    x1 = _mm512_xor_si512(x1, _mm512_loadu_si512(s1 + pos + 64u));
+                    x2 = _mm512_xor_si512(x2, _mm512_loadu_si512(s1 + pos + 128u));
+                    x3 = _mm512_xor_si512(x3, _mm512_loadu_si512(s1 + pos + 192u));
+                }
+                if constexpr (Row0Ones) {
+                    uint8_t* __restrict d0 = dsts[0] + pos;
+                    _mm512_storeu_si512(d0,        _mm512_xor_si512(_mm512_loadu_si512(d0),        x0));
+                    _mm512_storeu_si512(d0 + 64u,  _mm512_xor_si512(_mm512_loadu_si512(d0 + 64u),  x1));
+                    _mm512_storeu_si512(d0 + 128u, _mm512_xor_si512(_mm512_loadu_si512(d0 + 128u), x2));
+                    _mm512_storeu_si512(d0 + 192u, _mm512_xor_si512(_mm512_loadu_si512(d0 + 192u), x3));
+                }
+                lo0 = _mm512_and_si512(x0, mask_0f);
+                hi0 = _mm512_and_si512(_mm512_srli_epi16(x0, 4), mask_0f);
+                lo1 = _mm512_and_si512(x1, mask_0f);
+                hi1 = _mm512_and_si512(_mm512_srli_epi16(x1, 4), mask_0f);
+                lo2 = _mm512_and_si512(x2, mask_0f);
+                hi2 = _mm512_and_si512(_mm512_srli_epi16(x2, 4), mask_0f);
+                lo3 = _mm512_and_si512(x3, mask_0f);
+                hi3 = _mm512_and_si512(_mm512_srli_epi16(x3, 4), mask_0f);
+            }
+            if constexpr (kMulStart < Rows) {
+                avx512_unroll<kMulStart, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                    constexpr uint32_t r = decltype(idx)::value;
+                    uint8_t* __restrict dr = dsts[r] + pos;
+                    _mm512_storeu_si512(dr, _mm512_ternarylogic_epi64(
+                        _mm512_loadu_si512(dr), _mm512_shuffle_epi8(t_lo[r], lo0), _mm512_shuffle_epi8(t_hi[r], hi0), 0x96));
+                    _mm512_storeu_si512(dr + 64u, _mm512_ternarylogic_epi64(
+                        _mm512_loadu_si512(dr + 64u), _mm512_shuffle_epi8(t_lo[r], lo1), _mm512_shuffle_epi8(t_hi[r], hi1), 0x96));
+                    _mm512_storeu_si512(dr + 128u, _mm512_ternarylogic_epi64(
+                        _mm512_loadu_si512(dr + 128u), _mm512_shuffle_epi8(t_lo[r], lo2), _mm512_shuffle_epi8(t_hi[r], hi2), 0x96));
+                    _mm512_storeu_si512(dr + 192u, _mm512_ternarylogic_epi64(
+                        _mm512_loadu_si512(dr + 192u), _mm512_shuffle_epi8(t_lo[r], lo3), _mm512_shuffle_epi8(t_hi[r], hi3), 0x96));
+                });
+            }
+        }
+        }
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#endif
+        for (; pos + 64u <= len; pos += 64u) {
+            __m512i x0 = _mm512_loadu_si512(s0 + pos);
+            if constexpr (HasXorSrc) x0 = _mm512_xor_si512(x0, _mm512_loadu_si512(s1 + pos));
+            if constexpr (Row0Ones) {
+                uint8_t* __restrict d0 = dsts[0] + pos;
+                _mm512_storeu_si512(d0, _mm512_xor_si512(_mm512_loadu_si512(d0), x0));
+            }
+            if constexpr (kMulStart < Rows) {
+                const __m512i lo0 = _mm512_and_si512(x0, mask_0f);
+                const __m512i hi0 = _mm512_and_si512(_mm512_srli_epi16(x0, 4), mask_0f);
+                avx512_unroll<kMulStart, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                    constexpr uint32_t r = decltype(idx)::value;
+                    uint8_t* __restrict dr = dsts[r] + pos;
+                    const __m512i a0 = _mm512_ternarylogic_epi64(
+                        _mm512_loadu_si512(dr),
+                        _mm512_shuffle_epi8(t_lo[r], lo0),
+                        _mm512_shuffle_epi8(t_hi[r], hi0),
+                        0x96);
+                    _mm512_storeu_si512(dr, a0);
+                });
+            }
+        }
+        if (pos < len) {
+            const __mmask64 km = (uint64_t{1} << static_cast<uint32_t>(len - pos)) - uint64_t{1};
+            __m512i x0 = _mm512_maskz_loadu_epi8(km, s0 + pos);
+            if constexpr (HasXorSrc) x0 = _mm512_xor_si512(x0, _mm512_maskz_loadu_epi8(km, s1 + pos));
+            if constexpr (Row0Ones) {
+                uint8_t* __restrict d0 = dsts[0] + pos;
+                _mm512_mask_storeu_epi8(d0, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d0), x0));
+            }
+            if constexpr (kMulStart < Rows) {
+                const __m512i lo0 = _mm512_and_si512(x0, mask_0f);
+                const __m512i hi0 = _mm512_and_si512(_mm512_srli_epi16(x0, 4), mask_0f);
+                avx512_unroll<kMulStart, Rows>([&](auto idx) CHEETAH_AVX512_LAMBDA_INLINE {
+                    constexpr uint32_t r = decltype(idx)::value;
+                    uint8_t* __restrict dr = dsts[r] + pos;
+                    const __m512i a0 = _mm512_ternarylogic_epi64(
+                        _mm512_maskz_loadu_epi8(km, dr),
+                        _mm512_shuffle_epi8(t_lo[r], lo0),
+                        _mm512_shuffle_epi8(t_hi[r], hi0),
+                        0x96);
+                    _mm512_mask_storeu_epi8(dr, km, a0);
+                });
+            }
+        }
+        (void)s1;
+        (void)coeffs;
+    }
+
+    static void gf8_mac_rmw_1src_8out(uint8_t* const dsts[8],
+                                      uint32_t num_dst,
+                                      const uint8_t* __restrict src,
+                                      const uint8_t* __restrict src_xor,
+                                      const uint8_t* __restrict coeffs,
+                                      bool row0_is_ones,
+                                      size_t len) noexcept {
+        if (num_dst == 0u || num_dst > 8u || !src || len == 0u) return;
+        if (src_xor != nullptr) {
+            if (row0_is_ones) {
+                switch (num_dst) {
+                    case 8u: gf8_mac_rmw_1src_8out_zmm<8u, true, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 7u: gf8_mac_rmw_1src_8out_zmm<7u, true, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 6u: gf8_mac_rmw_1src_8out_zmm<6u, true, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 5u: gf8_mac_rmw_1src_8out_zmm<5u, true, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 4u: gf8_mac_rmw_1src_8out_zmm<4u, true, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 3u: gf8_mac_rmw_1src_8out_zmm<3u, true, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 2u: gf8_mac_rmw_1src_8out_zmm<2u, true, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 1u: gf8_mac_rmw_1src_8out_zmm<1u, true, true>(dsts, src, src_xor, coeffs, len); break;
+                    default: break;
+                }
+            } else {
+                switch (num_dst) {
+                    case 8u: gf8_mac_rmw_1src_8out_zmm<8u, false, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 7u: gf8_mac_rmw_1src_8out_zmm<7u, false, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 6u: gf8_mac_rmw_1src_8out_zmm<6u, false, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 5u: gf8_mac_rmw_1src_8out_zmm<5u, false, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 4u: gf8_mac_rmw_1src_8out_zmm<4u, false, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 3u: gf8_mac_rmw_1src_8out_zmm<3u, false, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 2u: gf8_mac_rmw_1src_8out_zmm<2u, false, true>(dsts, src, src_xor, coeffs, len); break;
+                    case 1u: gf8_mac_rmw_1src_8out_zmm<1u, false, true>(dsts, src, src_xor, coeffs, len); break;
+                    default: break;
+                }
+            }
+            return;
+        }
+        if (row0_is_ones) {
+            switch (num_dst) {
+                case 8u: gf8_mac_rmw_1src_8out_zmm<8u, true, false>(dsts, src, nullptr, coeffs, len); break;
+                case 7u: gf8_mac_rmw_1src_8out_zmm<7u, true, false>(dsts, src, nullptr, coeffs, len); break;
+                case 6u: gf8_mac_rmw_1src_8out_zmm<6u, true, false>(dsts, src, nullptr, coeffs, len); break;
+                case 5u: gf8_mac_rmw_1src_8out_zmm<5u, true, false>(dsts, src, nullptr, coeffs, len); break;
+                case 4u: gf8_mac_rmw_1src_8out_zmm<4u, true, false>(dsts, src, nullptr, coeffs, len); break;
+                case 3u: gf8_mac_rmw_1src_8out_zmm<3u, true, false>(dsts, src, nullptr, coeffs, len); break;
+                case 2u: gf8_mac_rmw_1src_8out_zmm<2u, true, false>(dsts, src, nullptr, coeffs, len); break;
+                case 1u: xor_buf(dsts[0], src, len); break;
+                default: break;
+            }
+        } else {
+            switch (num_dst) {
+                case 8u: gf8_mac_rmw_1src_8out_zmm<8u, false, false>(dsts, src, nullptr, coeffs, len); break;
+                case 7u: gf8_mac_rmw_1src_8out_zmm<7u, false, false>(dsts, src, nullptr, coeffs, len); break;
+                case 6u: gf8_mac_rmw_1src_8out_zmm<6u, false, false>(dsts, src, nullptr, coeffs, len); break;
+                case 5u: gf8_mac_rmw_1src_8out_zmm<5u, false, false>(dsts, src, nullptr, coeffs, len); break;
+                case 4u: gf8_mac_rmw_1src_8out_zmm<4u, false, false>(dsts, src, nullptr, coeffs, len); break;
+                case 3u: gf8_mac_rmw_1src_8out_zmm<3u, false, false>(dsts, src, nullptr, coeffs, len); break;
+                case 2u: gf8_mac_rmw_1src_8out_zmm<2u, false, false>(dsts, src, nullptr, coeffs, len); break;
+                case 1u: gf8_mac_rmw_1src_8out_zmm<1u, false, false>(dsts, src, nullptr, coeffs, len); break;
+                default: break;
+            }
+        }
+    }
+
     template <uint32_t Rows, bool Row0Ones>
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((aligned(64)))
+#endif
     CHEETAH_NOINLINE static void gf8_mac_rmw_4out_zmm(uint8_t* const dsts[4],
                                                       const uint8_t* const* __restrict srcs,
                                                       uint32_t num_src,
                                                       const uint8_t* __restrict row_major_mat,
                                                       size_t len) noexcept {
+        if (num_src == 1u) {
+            gf8_mac_rmw_1src_8out_zmm<Rows, Row0Ones, false>(dsts, srcs[0], nullptr, row_major_mat, len);
+            return;
+        }
         constexpr uint32_t kMulStart = Row0Ones ? 1u : 0u;
         const __m512i mask_0f = _mm512_set1_epi8(0x0F);
         const auto* tbl = kNibblePairTbl.entry;

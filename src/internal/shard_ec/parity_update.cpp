@@ -524,6 +524,9 @@ struct PuPanelExecCtx {
 //     64B-aligned stack tile buffer subdivided across the active REPLACE sources (~4.7 KiB frame,
 //     gated <= 12,288 B by verify_worker_stack.py!).
 //   - If thread_delta_slab != nullptr (wide tier, u_cnt <= 32): uses thread_delta_slab[u * 4096].
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
 CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
                                                size_t t_lo,
                                                size_t t_hi,
@@ -554,6 +557,87 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
     const size_t off_begin = t_lo * kUpdateTileBytes;
     const size_t off_end = std::min<size_t>(c->bulk_bytes, t_hi * kUpdateTileBytes);
 
+    // Zero-stack-delta fused 1-source GF(2^8) AVX-512 / AVX-512+GFNI fastpath:
+    // Streams [off_begin, off_end) in 32 KiB hardware-prefetcher-friendly panels (with 4 KiB
+    // zero-delta skip whenever head64 matches), eliminating stack_delta writes/reloads and 4 KiB call breaks.
+    if (c->desc->field_bits == 8u && c->u_cnt == 1u &&
+        (c->isa_tier == 6u || c->isa_tier == 7u)) {
+        const CheetahParityUpdate& d0 = c->base_updates[c->src_map[0]];
+        const bool is_rep = (d0.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE));
+        const uint8_t* base_a = static_cast<const uint8_t*>(is_rep ? d0.old_data : d0.delta);
+        const uint8_t* base_b = is_rep ? static_cast<const uint8_t*>(d0.new_data) : nullptr;
+        uint8_t coeffs_all[8];
+        (void)coeffs_all;
+        size_t pos = off_begin;
+        while (pos < off_end) {
+            const size_t tile4k = std::min<size_t>(kUpdateTileBytes, off_end - pos);
+            bool head_nz = false;
+            if (tile4k >= sizeof(uint64_t)) {
+                uint64_t ha = 0u, hb = 0u;
+                std::memcpy(&ha, base_a + pos, sizeof(ha));
+                if (is_rep) std::memcpy(&hb, base_b + pos, sizeof(hb));
+                head_nz = ((ha ^ hb) != 0u);
+            } else if (tile4k > 0u) {
+                head_nz = (((base_a[pos]) ^ (is_rep ? base_b[pos] : uint8_t{0u})) != 0u);
+            }
+            if (!head_nz) {
+                if (is_rep) {
+                    detail_pu_leaf::pu_kt_mem_xor3(*c->kt, stack_delta, base_a + pos, base_b + pos, tile4k);
+                    if (detail_pu_leaf::pu_kt_or_reduce(*c->kt, stack_delta, tile4k) == 0u) {
+                        pos += tile4k;
+                        continue;
+                    }
+                    for (uint32_t rl = 0u; rl < c->r_cnt; rl += 8u) {
+                        const uint32_t r_take = std::min<uint32_t>(8u, c->r_cnt - rl);
+                        const uint32_t r = c->r_lo + rl;
+                        uint8_t* dsts8[8] = {};
+                        uint8_t coeffs8[8] = {};
+                        for (uint32_t k = 0u; k < r_take; ++k) {
+                            dsts8[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + pos;
+                            coeffs8[k] = static_cast<uint8_t>(c->coeff_panel[rl + k]);
+                        }
+                        const bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
+                        detail_pu_leaf::pu_gf8_mac_rmw_1src_8out(
+                            c->isa_tier, *c->kt, dsts8, r_take, stack_delta, nullptr, coeffs8, r0_ones, tile4k);
+                    }
+                    pos += tile4k;
+                    continue;
+                } else if (detail_pu_leaf::pu_kt_or_reduce(*c->kt, base_a + pos, tile4k) == 0u) {
+                    pos += tile4k;
+                    continue;
+                }
+            }
+            // Coalesce up to 8 consecutive non-zero 4 KiB tiles (32 KiB) into one fused RMW stream call!
+            size_t span = tile4k;
+            while (span < size_t{32768u} && (pos + span) < off_end) {
+                const size_t nxt = std::min<size_t>(kUpdateTileBytes, off_end - (pos + span));
+                if (nxt < sizeof(uint64_t)) break;
+                uint64_t ha = 0u, hb = 0u;
+                std::memcpy(&ha, base_a + pos + span, sizeof(ha));
+                if (is_rep) std::memcpy(&hb, base_b + pos + span, sizeof(hb));
+                if ((ha ^ hb) == 0u) break;
+                span += nxt;
+            }
+            for (uint32_t rl = 0u; rl < c->r_cnt; rl += 8u) {
+                const uint32_t r_take = std::min<uint32_t>(8u, c->r_cnt - rl);
+                const uint32_t r = c->r_lo + rl;
+                uint8_t* dsts8[8] = {};
+                uint8_t coeffs8[8] = {};
+                for (uint32_t k = 0u; k < r_take; ++k) {
+                    dsts8[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + pos;
+                    coeffs8[k] = static_cast<uint8_t>(c->coeff_panel[rl + k]);
+                }
+                const bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
+                detail_pu_leaf::pu_gf8_mac_rmw_1src_8out(
+                    c->isa_tier, *c->kt, dsts8, r_take,
+                    base_a + pos, is_rep ? (base_b + pos) : nullptr,
+                    coeffs8, r0_ones, span);
+            }
+            pos += span;
+        }
+        return;
+    }
+
     for (size_t off = off_begin; off < off_end; off += sub_step) {
         const size_t sub_len = std::min<size_t>(sub_step, off_end - off);
         uint32_t rep_slot = 0u;
@@ -582,8 +666,18 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
                 } else {
                     dp = static_cast<const uint8_t*>(d.delta) + off;
                 }
-                if (c->u_cnt == 1u && detail_pu_leaf::pu_kt_or_reduce(*c->kt, dp, sub_len) == 0u) {
-                    continue;
+                if (c->u_cnt == 1u) {
+                    bool head_nz = false;
+                    if (sub_len >= sizeof(uint64_t)) {
+                        uint64_t h64 = 0u;
+                        std::memcpy(&h64, dp, sizeof(h64));
+                        head_nz = (h64 != 0u);
+                    } else if (sub_len > 0u) {
+                        head_nz = (dp[0] != 0u);
+                    }
+                    if (!head_nz && detail_pu_leaf::pu_kt_or_reduce(*c->kt, dp, sub_len) == 0u) {
+                        continue;
+                    }
                 }
                 nz_ptrs[nz_cnt] = dp;
                 nz_u[nz_cnt] = u;
@@ -593,6 +687,24 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
             if (nz_cnt == 0u) continue;
 
             if (c->desc->field_bits == 8u) {
+                if (nz_cnt == 1u && (c->isa_tier == 6u || c->isa_tier == 7u)) {
+                    const uint32_t u0 = nz_u[0];
+                    for (uint32_t rl = 0u; rl < c->r_cnt; rl += 8u) {
+                        const uint32_t r_take = std::min<uint32_t>(8u, c->r_cnt - rl);
+                        const uint32_t r = c->r_lo + rl;
+                        uint8_t* dsts8[8] = {};
+                        uint8_t coeffs8[8] = {};
+                        for (uint32_t k = 0u; k < r_take; ++k) {
+                            dsts8[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + off;
+                            coeffs8[k] = static_cast<uint8_t>(
+                                c->coeff_panel[static_cast<size_t>(rl + k) * c->u_cnt + u0]);
+                        }
+                        const bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
+                        detail_pu_leaf::pu_gf8_mac_rmw_1src_8out(
+                            c->isa_tier, *c->kt, dsts8, r_take, nz_ptrs[0], nullptr, coeffs8, r0_ones, sub_len);
+                    }
+                    continue;
+                }
                 for (uint32_t rl = 0u; rl < c->r_cnt; rl += 4u) {
                     const uint32_t r_take = std::min<uint32_t>(4u, c->r_cnt - rl);
                     const uint32_t r = c->r_lo + rl;

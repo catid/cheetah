@@ -650,7 +650,7 @@ public:
             (static_cast<uint64_t>(shard_bytes) >
              (uint64_t{1048576u} / static_cast<uint64_t>(cfg_.N)));
         size_t target_cb = s.tile_cap;
-        if (is_avx512_kt && shard_bytes > size_t{4096u}) {
+        if (is_avx512_kt && shard_bytes > size_t{4096u} && (!stripe_exceeds_1536k || cfg_.K > 11u)) {
             target_cb = !stripe_exceeds_1536k ? size_t{8192u} : size_t{16384u};
         } else if (is_avx2_kt && shard_bytes > size_t{4096u} &&
                    (wide_stripe_exceeds_1024k ||
@@ -710,62 +710,140 @@ public:
             }
             if (!gf256_invert_matrix(b_mat, b_inv, ed)) return CodecStatus::InternalError;
 
-            // Single-pass merged repair matrix M = B^{-1} * [C_surv | I_{ed}] (+0 B workspace:
-            // sd_srcs holds sd + ed == K pointers; syn_mat holds ed * K <= max_ed * K bytes).
-            // When surv_par[0] == 0 (P_0 survives), row 0 of C is all-1s so D_erased[0] is
-            // recovered by pure XOR of [D_surv, P_0, D_erased[1..ed-1]] (cutting e=2 muls by 2x).
-            for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
-            for (uint32_t a = 0; a < ed; ++a) sd_srcs[sd + a] = shards[cfg_.K + surv_par[a]];
-            const uint32_t nsrc = sd + ed;
-            // Gate the 2-pass P_0-survives split on nsrc <= 64u (and bypass it on cold > 1.5 MiB
-            // x86 stripes with nsrc > 11u) so wide-K power-of-2-strided Direct8 stripes stream
-            // DRAM/L3 once in a single multi-row gf8_matmul_4out pass instead of re-reading evicted lines.
-            const bool x86_cold_wide =
-                (nsrc > 11u) &&
-                (((is_avx2_kt || is_avx512_kt) && stripe_exceeds_1536k) ||
-                 (is_avx2_kt && wide_stripe_exceeds_1024k));
-            const bool p0_survives = (surv_par[0] == 0u) && (nsrc <= 64u) && !x86_cold_wide;
-            const uint32_t r_first = p0_survives ? 1u : 0u;
-            for (uint32_t r = r_first; r < ed; ++r) {
-                uint8_t* mrow = syn_mat + static_cast<size_t>(r) * nsrc;
-                const uint8_t* brow = b_inv + static_cast<size_t>(r) * ed;
-                for (uint32_t j = 0; j < sd; ++j) {
-                    const uint32_t dj = surv_data[j];
-                    uint8_t acc = p0_survives ? brow[0] : uint8_t{0u};
-                    for (uint32_t a = r_first; a < ed; ++a) {
-                        acc ^= gf256_mul(
-                            brow[a],
-                            parity_mat_[static_cast<size_t>(surv_par[a]) * cfg_.K + dj]);
-                    }
-                    mrow[j] = acc;
-                }
-                for (uint32_t a = 0; a < ed; ++a) {
-                    mrow[sd + a] = brow[a];
-                }
-            }
-
             static constexpr uint8_t kOne = 1u;
-            run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
-                for (size_t sub = 0; sub < len; sub += cb) {
-                    const size_t slen = std::min(cb, len - sub);
-                    const size_t pos = off + sub;
-                    if (p0_survives) {
-                        kt_->gf8_matmul_4out(dst_ptrs + 1u, ed - 1u, sd_srcs, nsrc,
-                                             syn_mat + nsrc, /*row0_is_ones=*/false,
-                                             /*col0_is_ones=*/false, pos, slen);
-                        const uint8_t* xor_srcs[64];
-                        for (uint32_t j = 0u; j <= sd; ++j) xor_srcs[j] = sd_srcs[j];
-                        for (uint32_t r = 1u; r < ed; ++r) xor_srcs[sd + r] = dst_ptrs[r];
-                        kt_->gf8_matmul_4out(dst_ptrs, 1u, xor_srcs, nsrc, &kOne,
-                                             /*row0_is_ones=*/true, /*col0_is_ones=*/true,
-                                             pos, slen);
-                    } else {
-                        kt_->gf8_matmul_4out(dst_ptrs, ed, sd_srcs, nsrc, syn_mat,
-                                             /*row0_is_ones=*/false, /*col0_is_ones=*/false,
-                                             pos, slen);
+            // On 4-output SIMD kernels (AVX2 / NEON / SSSE3), ed in [5..8] with 1-stage merged M
+            // forces 2..3 full passes over all K surviving shards (up to 3x DRAM reads + 12-way
+            // 4 KiB L1D page-aliasing thrash). A 4 KiB L1D-resident stack syndrome tile (+0 B WS,
+            // <= 4.6 KiB worker stack) streams every surviving shard ONCE and writes every erased
+            // shard ONCE while preserving the P_0 pure-XOR multiply reduction.
+            const bool use_stack_syn =
+                (ed <= 8u && sd > 0u && sd <= 24u) &&
+                ((!is_avx512_kt && (eff_threads > size_t{1u} || shard_bytes >= size_t{1048576u}) &&
+                  (ed >= 5u || (ed >= 3u && cfg_.K <= 11u))) ||
+                 (is_avx512_kt && stripe_exceeds_1536k && ed >= 6u && cfg_.K <= 11u));
+            if (use_stack_syn) {
+                for (uint32_t j = 0u; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
+                for (uint32_t a = 0u; a < ed; ++a) sd_srcs[sd + a] = shards[cfg_.K + surv_par[a]];
+                const bool p0_surv = (surv_par[0] == 0u);
+                const uint32_t a_first = p0_surv ? 1u : 0u;
+                for (uint32_t a = a_first; a < ed; ++a) {
+                    const uint8_t* prow =
+                        parity_mat_.data() + static_cast<size_t>(surv_par[a]) * cfg_.K;
+                    uint8_t* srow = syn_mat + static_cast<size_t>(a) * sd;
+                    for (uint32_t j = 0u; j < sd; ++j) {
+                        srow[j] = prow[surv_data[j]];
                     }
                 }
-            });
+                const size_t syn_tile = (ed <= 6u) ? size_t{1024u} : size_t{768u};
+                run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
+                    alignas(64) uint8_t stack_syn_raw[6144];
+                    uint8_t* syn_ptrs[8];
+                    const uint8_t* syn_cptrs[8];
+                    for (uint32_t a = 0u; a < ed; ++a) {
+                        syn_ptrs[a] = stack_syn_raw + static_cast<size_t>(a) * syn_tile;
+                        syn_cptrs[a] = syn_ptrs[a];
+                    }
+                    const uint8_t* d_off[25];
+                    uint8_t* dst_off[8];
+                    const uint8_t* xor_tail[8];
+                    for (size_t sub = 0u; sub < len; sub += syn_tile) {
+                        const size_t slen = std::min<size_t>(syn_tile, len - sub);
+                        const size_t pos = off + sub;
+                        for (uint32_t j = 0u; j < sd; ++j) d_off[j] = sd_srcs[j] + pos;
+                        for (uint32_t r = 0u; r < ed; ++r) dst_off[r] = dst_ptrs[r] + pos;
+                        if (p0_surv) {
+                            d_off[sd] = sd_srcs[sd] + pos;
+                            kt_->gf8_matmul_4out(syn_ptrs, 1u, d_off, sd + 1u, &kOne,
+                                                 /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                                 size_t{0u}, slen);
+                            kt_->gf8_matmul_4out(syn_ptrs + 1u, ed - 1u, d_off, sd,
+                                                 syn_mat + sd, /*row0_is_ones=*/false,
+                                                 /*col0_is_ones=*/false, size_t{0u}, slen);
+                            for (uint32_t a = 1u; a < ed; ++a) {
+                                kt_->xor_buf(syn_ptrs[a], sd_srcs[sd + a] + pos, slen);
+                            }
+                            kt_->gf8_matmul_4out(dst_off + 1u, ed - 1u, syn_cptrs, ed,
+                                                 b_inv + ed, /*row0_is_ones=*/false,
+                                                 /*col0_is_ones=*/false, size_t{0u}, slen);
+                            xor_tail[0] = syn_ptrs[0];
+                            for (uint32_t r = 1u; r < ed; ++r) xor_tail[r] = dst_off[r];
+                            kt_->gf8_matmul_4out(dst_off, 1u, xor_tail, ed, &kOne,
+                                                 /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                                 size_t{0u}, slen);
+                        } else {
+                            kt_->gf8_matmul_4out(syn_ptrs, ed, d_off, sd, syn_mat,
+                                                 /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                                 size_t{0u}, slen);
+                            for (uint32_t a = 0u; a < ed; ++a) {
+                                kt_->xor_buf(syn_ptrs[a], sd_srcs[sd + a] + pos, slen);
+                            }
+                            kt_->gf8_matmul_4out(dst_off, ed, syn_cptrs, ed, b_inv,
+                                                 /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                                 size_t{0u}, slen);
+                        }
+                    }
+                });
+            } else {
+                // Single-pass merged repair matrix M = B^{-1} * [C_surv | I_{ed}] (+0 B workspace:
+                // sd_srcs holds sd + ed == K pointers; syn_mat holds ed * K <= max_ed * K bytes).
+                // When surv_par[0] == 0 (P_0 survives), row 0 of C is all-1s so D_erased[0] is
+                // recovered by pure XOR of [D_surv, P_0, D_erased[1..ed-1]] (cutting e=2 muls by 2x).
+                for (uint32_t j = 0; j < sd; ++j) sd_srcs[j] = shards[surv_data[j]];
+                for (uint32_t a = 0; a < ed; ++a) sd_srcs[sd + a] = shards[cfg_.K + surv_par[a]];
+                const uint32_t nsrc = sd + ed;
+                // Gate the 2-pass P_0-survives split on nsrc <= 64u (and bypass it on cold > 1.5 MiB
+                // x86 stripes with nsrc > 11u, or 1-pass 5..8-row ZMM AVX-512 tiles) so wide stripes
+                // stream DRAM/L3 once instead of re-reading evicted lines.
+                const bool x86_cold_wide =
+                    (nsrc > 11u) &&
+                    (((is_avx2_kt || is_avx512_kt) && stripe_exceeds_1536k) ||
+                     (is_avx2_kt && wide_stripe_exceeds_1024k));
+                const bool p0_survives = (surv_par[0] == 0u) && (nsrc <= 64u) && !x86_cold_wide;
+                const uint32_t r_first = p0_survives ? 1u : 0u;
+                for (uint32_t r = r_first; r < ed; ++r) {
+                    uint8_t* mrow = syn_mat + static_cast<size_t>(r) * nsrc;
+                    const uint8_t* brow = b_inv + static_cast<size_t>(r) * ed;
+                    for (uint32_t j = 0; j < sd; ++j) {
+                        const uint32_t dj = surv_data[j];
+                        uint8_t acc = p0_survives ? brow[0] : uint8_t{0u};
+                        for (uint32_t a = r_first; a < ed; ++a) {
+                            acc ^= gf256_mul(
+                                brow[a],
+                                parity_mat_[static_cast<size_t>(surv_par[a]) * cfg_.K + dj]);
+                        }
+                        mrow[j] = acc;
+                    }
+                    for (uint32_t a = 0; a < ed; ++a) {
+                        mrow[sd + a] = brow[a];
+                    }
+                }
+
+                const size_t step_cb =
+                    (p0_survives && (static_cast<size_t>(nsrc + ed) * cb > size_t{40960u}))
+                        ? std::min<size_t>(cb, size_t{2048u})
+                        : cb;
+                run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
+                    for (size_t sub = 0; sub < len; sub += step_cb) {
+                        const size_t slen = std::min(step_cb, len - sub);
+                        const size_t pos = off + sub;
+                        if (p0_survives) {
+                            kt_->gf8_matmul_4out(dst_ptrs + 1u, ed - 1u, sd_srcs, nsrc,
+                                                 syn_mat + nsrc, /*row0_is_ones=*/false,
+                                                 /*col0_is_ones=*/false, pos, slen);
+                            const uint8_t* xor_srcs[64];
+                            for (uint32_t j = 0u; j <= sd; ++j) xor_srcs[j] = sd_srcs[j];
+                            for (uint32_t r = 1u; r < ed; ++r) xor_srcs[sd + r] = dst_ptrs[r];
+                            kt_->gf8_matmul_4out(dst_ptrs, 1u, xor_srcs, nsrc, &kOne,
+                                                 /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                                 pos, slen);
+                        } else {
+                            kt_->gf8_matmul_4out(dst_ptrs, ed, sd_srcs, nsrc, syn_mat,
+                                                 /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                                 pos, slen);
+                        }
+                    }
+                });
+            }
         }
 
         if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
@@ -3362,8 +3440,11 @@ private:
                                   uint32_t in_lim,
                                   SrcFn&& get_src) const noexcept {
         const uint32_t T = block_;
+        const uint32_t half = T >> 1u;
+        const bool half_only = (block_dim_ >= 3u) && (in_lim <= half);
+        const uint32_t g_cap = half_only ? half : T;
         uint8_t* dst = acc_initialized ? tmp : acc;
-        for (uint32_t g = 0u; g < T; g += 4u) {
+        for (uint32_t g = 0u; g < g_cap; g += 4u) {
             if (g >= in_lim) {
                 std::memset(dst + static_cast<size_t>(g) * len, 0, size_t{4u} * len);
                 continue;
@@ -3383,6 +3464,14 @@ private:
         }
         if (!acc_initialized) {
             ifft_above_q2(acc, block_dim_, shift, len, in_lim);
+            return;
+        }
+        if (half_only) {
+            ifft_above_q2(tmp, block_dim_ - 1u, shift, len, in_lim);
+            const size_t half_bytes = static_cast<size_t>(half) * len;
+            const uint8_t tw = stage_tw_[block_dim_ - 1u][shift >> block_dim_];
+            kt_->xor_buf(acc + half_bytes, tmp, half_bytes);
+            kt_->scale_xor_buf(acc, tmp, half_bytes, static_cast<uint8_t>(tw ^ 1u));
             return;
         }
         if (block_dim_ == 5u && in_lim > 28u && kt_->r2b32 != nullptr) {
@@ -3551,6 +3640,13 @@ private:
             const size_t l1_tile =
                 std::max<size_t>(size_t{512u}, (size_t{64u * 1024u} / rows) & ~size_t{63u});
             tile = std::min<size_t>(tile, l1_tile);
+        } else if (rows == 32u) {
+            // T=16 (rows=32): 1024 B keeps 32*1024 = 32 KiB <= 48 KiB L1d with exact power-of-2 worker division.
+            tile = std::min<size_t>(tile, size_t{1024u});
+        } else if (rows == 16u) {
+            // T=8 (rows=16, e.g. RS(10+6)): 2048 B keeps 16*2048 = 32 KiB (active 24 KiB) <= 48 KiB L1d
+            // with 4 rows per L1d set (<= 8 ways total with 4 shards) and exact power-of-2 worker division.
+            tile = std::min<size_t>(tile, size_t{2048u});
         }
         if (nt > 1u && shard_bytes >= 128u) {
             size_t total_work = 0u;

@@ -15901,6 +15901,41 @@ CHEETAH_NOINLINE void pu_kt_scale4_acc(const ShardECWireDescriptor& desc,
     }
 }
 
+CHEETAH_NOINLINE void pu_gf8_mac_rmw_1src_8out(uint32_t isa_tier,
+                                               const shard_ec::ShardECKernelTable& kt,
+                                               uint8_t* const dsts[8],
+                                               uint32_t num_dst,
+                                               const uint8_t* src,
+                                               const uint8_t* src_xor,
+                                               const uint8_t* coeffs,
+                                               bool row0_is_ones,
+                                               size_t len) noexcept {
+    if (num_dst == 0u || !src || len == 0u) return;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (isa_tier == 6u) {
+        cheetah_core::r0_avx512_gfni::gf256_mac_rmw_1src_8out(
+            dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
+        return;
+    }
+# endif
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+    if (isa_tier == 7u || isa_tier == 6u) {
+        portable::gf8_mac_rmw_1src_8out_avx512(
+            dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
+        return;
+    }
+# endif
+#endif
+    (void)src_xor;
+    const uint8_t* s1[1] = {src};
+    for (uint32_t rl = 0u; rl < num_dst; rl += 4u) {
+        const uint32_t r_take = (num_dst - rl >= 4u) ? 4u : (num_dst - rl);
+        pu_gf8_mac_rmw_4out(isa_tier, kt, dsts + rl, r_take, s1, 1u,
+                            coeffs + rl, row0_is_ones && (rl == 0u), len);
+    }
+}
+
 CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
                                           const shard_ec::ShardECKernelTable& /*kt*/,
                                           uint8_t* const dsts[4],
