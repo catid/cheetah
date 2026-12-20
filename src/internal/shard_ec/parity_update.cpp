@@ -557,17 +557,55 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
     const size_t off_begin = t_lo * kUpdateTileBytes;
     const size_t off_end = std::min<size_t>(c->bulk_bytes, t_hi * kUpdateTileBytes);
 
-    // Zero-stack-delta fused 1-source GF(2^8) AVX-512 / AVX-512+GFNI fastpath:
-    // Streams [off_begin, off_end) in 32 KiB hardware-prefetcher-friendly panels (with 4 KiB
-    // zero-delta skip whenever head64 matches), eliminating stack_delta writes/reloads and 4 KiB call breaks.
-    if (c->desc->field_bits == 8u && c->u_cnt == 1u &&
-        (c->isa_tier == 6u || c->isa_tier == 7u)) {
+    const size_t worker_bytes = (off_end > off_begin) ? (off_end - off_begin) : size_t{0u};
+    // Zero-stack-delta fused 1-source GF(2^8) AVX2_GFNI / AVX-512 / AVX-512+GFNI fastpath:
+    // - For REPLACE (`old ^ new` fused in registers): eliminates stack_delta writes & 2-pass reloads.
+    // - For DELTA (`!is_rep`): uses 1-pass 8-row RMW when <= 4 parity rows or L2-resident (`<= 768 KiB`
+    //   per worker, e.g. 64 KiB 1T -> 330 GB/s), and 4 KiB L1D-cached 4+(R-4) RMW (`r_step = 4`)
+    //   on multi-megabyte L3/DRAM stripes (`<= 5` ways / `<= 20` L1D MSHRs per pass -> 137+ GB/s).
+    // - Multi-tile 32 KiB coalescing is disabled on sub-64 KiB MT cold DRAM slices (`bulk_bytes > 128 KiB`)
+    //   and L1D-split 4-row tiles so workers never stall on 4 KiB-strided cold lookahead reads.
+    const bool mt_large_multirow =
+        (worker_bytes < c->bulk_bytes) && (c->r_cnt > 4u) && (c->bulk_bytes >= size_t{262144u});
+    if (c->desc->field_bits == 8u && c->u_cnt == 1u && !mt_large_multirow &&
+        (c->isa_tier == 4u || c->isa_tier == 6u || c->isa_tier == 7u)) {
         const CheetahParityUpdate& d0 = c->base_updates[c->src_map[0]];
         const bool is_rep = (d0.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE));
         const uint8_t* base_a = static_cast<const uint8_t*>(is_rep ? d0.old_data : d0.delta);
         const uint8_t* base_b = is_rep ? static_cast<const uint8_t*>(d0.new_data) : nullptr;
-        uint8_t coeffs_all[8];
-        (void)coeffs_all;
+        if (!is_rep && c->r_cnt > 4u &&
+            (static_cast<size_t>(c->r_cnt) + 1u) * worker_bytes > size_t{786432u}) {
+            // L3/DRAM-scale multi-parity DELTA (`> 4` rows, `> 768 KiB` working set):
+            // Pre-warm `delta[pos..pos+4096)` into L1D via `or_reduce` (zero RFO queue contention,
+            // plus exact zero-tile skip) and update parities in 4-row L1D-resident RMW panels
+            // (`<= 4` RFO streams = `<= 16` L1D MSHRs per pass, Row0Ones RAID-5 XOR on row 0).
+            for (size_t pos = off_begin; pos < off_end; pos += kUpdateTileBytes) {
+                const size_t tile4k = std::min<size_t>(kUpdateTileBytes, off_end - pos);
+                if (detail_pu_leaf::pu_kt_or_reduce(*c->kt, base_a + pos, tile4k) == 0u) {
+                    continue;
+                }
+                const uint8_t* src1[1] = {base_a + pos};
+                for (uint32_t rl = 0u; rl < c->r_cnt; rl += 4u) {
+                    const uint32_t r_take = std::min<uint32_t>(4u, c->r_cnt - rl);
+                    const uint32_t r = c->r_lo + rl;
+                    uint8_t* dsts4[4] = {nullptr, nullptr, nullptr, nullptr};
+                    uint8_t coeffs4[4] = {};
+                    for (uint32_t k = 0u; k < r_take; ++k) {
+                        dsts4[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + pos;
+                        coeffs4[k] = static_cast<uint8_t>(c->coeff_panel[rl + k]);
+                    }
+                    const bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
+                    detail_pu_leaf::pu_gf8_mac_rmw_4out(
+                        c->isa_tier, *c->kt, dsts4, r_take,
+                        src1, 1u, coeffs4, r0_ones, tile4k);
+                }
+            }
+            return;
+        }
+        const size_t max_coalesce =
+            (worker_bytes <= size_t{65536u} && c->bulk_bytes > size_t{131072u})
+                ? kUpdateTileBytes
+                : size_t{32768u};
         size_t pos = off_begin;
         while (pos < off_end) {
             const size_t tile4k = std::min<size_t>(kUpdateTileBytes, off_end - pos);
@@ -607,9 +645,8 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
                     continue;
                 }
             }
-            // Coalesce up to 8 consecutive non-zero 4 KiB tiles (32 KiB) into one fused RMW stream call!
             size_t span = tile4k;
-            while (span < size_t{32768u} && (pos + span) < off_end) {
+            while (span < max_coalesce && (pos + span) < off_end) {
                 const size_t nxt = std::min<size_t>(kUpdateTileBytes, off_end - (pos + span));
                 if (nxt < sizeof(uint64_t)) break;
                 uint64_t ha = 0u, hb = 0u;
@@ -687,7 +724,9 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles(const PuPanelExecCtx* c,
             if (nz_cnt == 0u) continue;
 
             if (c->desc->field_bits == 8u) {
-                if (nz_cnt == 1u && (c->isa_tier == 6u || c->isa_tier == 7u)) {
+                if (nz_cnt == 1u && !mt_large_multirow &&
+                    (c->isa_tier == 4u || c->isa_tier == 6u || c->isa_tier == 7u) &&
+                    (c->r_cnt <= 4u || (static_cast<size_t>(c->r_cnt + 1u) * worker_bytes <= size_t{786432u}))) {
                     const uint32_t u0 = nz_u[0];
                     for (uint32_t rl = 0u; rl < c->r_cnt; rl += 8u) {
                         const uint32_t r_take = std::min<uint32_t>(8u, c->r_cnt - rl);

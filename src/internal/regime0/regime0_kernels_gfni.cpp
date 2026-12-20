@@ -1569,7 +1569,190 @@ CHEETAH_NOINLINE void gf256_mac_rmw_4out_256_t(uint8_t* const dsts[4],
     (void)mat;
 }
 
+template <int Rows, bool Row0Ones, bool HasXorSrc>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
+CHEETAH_NOINLINE void gf256_mac_rmw_1src_8out_256_t(uint8_t* const dsts[8],
+                                                    const uint8_t* __restrict s_p0,
+                                                    const uint8_t* __restrict s_p1,
+                                                    const uint8_t* __restrict coeffs,
+                                                    size_t len) noexcept {
+    static_assert(Rows >= 1 && Rows <= 8, "1..8 RMW output rows");
+    uint8_t* __restrict d0 = dsts[0];
+    uint8_t* __restrict d1 = (Rows >= 2) ? dsts[1] : nullptr;
+    uint8_t* __restrict d2 = (Rows >= 3) ? dsts[2] : nullptr;
+    uint8_t* __restrict d3 = (Rows >= 4) ? dsts[3] : nullptr;
+    uint8_t* __restrict d4 = (Rows >= 5) ? dsts[4] : nullptr;
+    uint8_t* __restrict d5 = (Rows >= 6) ? dsts[5] : nullptr;
+    uint8_t* __restrict d6 = (Rows >= 7) ? dsts[6] : nullptr;
+    uint8_t* __restrict d7 = (Rows >= 8) ? dsts[7] : nullptr;
+
+    const __m256i m0 = (!Row0Ones) ? gf256_mulmat_256(coeffs[0]) : _mm256_setzero_si256();
+    const __m256i m1 = (Rows >= 2) ? gf256_mulmat_256(coeffs[1]) : _mm256_setzero_si256();
+    const __m256i m2 = (Rows >= 3) ? gf256_mulmat_256(coeffs[2]) : _mm256_setzero_si256();
+    const __m256i m3 = (Rows >= 4) ? gf256_mulmat_256(coeffs[3]) : _mm256_setzero_si256();
+    const __m256i m4 = (Rows >= 5) ? gf256_mulmat_256(coeffs[4]) : _mm256_setzero_si256();
+    const __m256i m5 = (Rows >= 6) ? gf256_mulmat_256(coeffs[5]) : _mm256_setzero_si256();
+    const __m256i m6 = (Rows >= 7) ? gf256_mulmat_256(coeffs[6]) : _mm256_setzero_si256();
+    const __m256i m7 = (Rows >= 8) ? gf256_mulmat_256(coeffs[7]) : _mm256_setzero_si256();
+
+    size_t pos = 0u;
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (; pos + 64u <= len; pos += 64u) {
+        __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s_p0 + pos));
+        __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s_p0 + pos + 32u));
+        if constexpr (HasXorSrc) {
+            x0 = _mm256_xor_si256(x0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s_p1 + pos)));
+            x1 = _mm256_xor_si256(x1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s_p1 + pos + 32u)));
+        }
+        if constexpr (Row0Ones) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + pos),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + pos)), x0));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + pos + 32u),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + pos + 32u)), x1));
+        } else {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + pos),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + pos)), gf256_mul_m256(x0, m0)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + pos + 32u),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + pos + 32u)), gf256_mul_m256(x1, m0)));
+        }
+        if constexpr (Rows >= 2) {
+            auto rmw_row = [&](uint8_t* __restrict dr, __m256i mr) noexcept {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr + pos),
+                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dr + pos)), gf256_mul_m256(x0, mr)));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr + pos + 32u),
+                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dr + pos + 32u)), gf256_mul_m256(x1, mr)));
+            };
+            rmw_row(d1, m1);
+            if constexpr (Rows >= 3) rmw_row(d2, m2);
+            if constexpr (Rows >= 4) rmw_row(d3, m3);
+            if constexpr (Rows >= 5) rmw_row(d4, m4);
+            if constexpr (Rows >= 6) rmw_row(d5, m5);
+            if constexpr (Rows >= 7) rmw_row(d6, m6);
+            if constexpr (Rows >= 8) rmw_row(d7, m7);
+        }
+    }
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (; pos + 32u <= len; pos += 32u) {
+        __m256i sx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s_p0 + pos));
+        if constexpr (HasXorSrc) {
+            sx = _mm256_xor_si256(sx, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s_p1 + pos)));
+        }
+        if constexpr (Row0Ones) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + pos),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + pos)), sx));
+        } else {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + pos),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + pos)), gf256_mul_m256(sx, m0)));
+        }
+        if constexpr (Rows >= 2) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d1 + pos), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d1 + pos)), gf256_mul_m256(sx, m1)));
+        if constexpr (Rows >= 3) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d2 + pos), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d2 + pos)), gf256_mul_m256(sx, m2)));
+        if constexpr (Rows >= 4) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d3 + pos), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d3 + pos)), gf256_mul_m256(sx, m3)));
+        if constexpr (Rows >= 5) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d4 + pos), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d4 + pos)), gf256_mul_m256(sx, m4)));
+        if constexpr (Rows >= 6) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d5 + pos), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d5 + pos)), gf256_mul_m256(sx, m5)));
+        if constexpr (Rows >= 7) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d6 + pos), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d6 + pos)), gf256_mul_m256(sx, m6)));
+        if constexpr (Rows >= 8) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d7 + pos), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d7 + pos)), gf256_mul_m256(sx, m7)));
+    }
+
+    for (; pos < len; ++pos) {
+        uint8_t sv = s_p0[pos];
+        if constexpr (HasXorSrc) sv ^= s_p1[pos];
+        if constexpr (Row0Ones) d0[pos] ^= sv;
+        else                    d0[pos] ^= gf256_mul(sv, coeffs[0]);
+        if constexpr (Rows >= 2) d1[pos] ^= gf256_mul(sv, coeffs[1]);
+        if constexpr (Rows >= 3) d2[pos] ^= gf256_mul(sv, coeffs[2]);
+        if constexpr (Rows >= 4) d3[pos] ^= gf256_mul(sv, coeffs[3]);
+        if constexpr (Rows >= 5) d4[pos] ^= gf256_mul(sv, coeffs[4]);
+        if constexpr (Rows >= 6) d5[pos] ^= gf256_mul(sv, coeffs[5]);
+        if constexpr (Rows >= 7) d6[pos] ^= gf256_mul(sv, coeffs[6]);
+        if constexpr (Rows >= 8) d7[pos] ^= gf256_mul(sv, coeffs[7]);
+    }
+    (void)s_p1;
+    (void)coeffs;
+}
+
 }  // namespace
+
+CHEETAH_NOINLINE void gf256_mac_rmw_1src_8out(uint8_t* const dsts[8],
+                                              uint32_t num_dst,
+                                              const uint8_t* __restrict src,
+                                              const uint8_t* __restrict src_xor,
+                                              const uint8_t* __restrict coeffs,
+                                              bool row0_is_ones,
+                                              size_t len) noexcept {
+    if (num_dst == 0u || num_dst > 8u || !src || len == 0u) return;
+    if (row0_is_ones && num_dst == 1u) {
+        if (src_xor) {
+            const uint8_t* s2[2] = {src, src_xor};
+            raid5_xor_stripe(dsts[0], s2, 2u, 0u, len, false);
+        } else {
+            const uint8_t* s1[1] = {src};
+            raid5_xor_stripe(dsts[0], s1, 1u, 0u, len, false);
+        }
+        return;
+    }
+    if (src_xor != nullptr) {
+        if (row0_is_ones) {
+            switch (num_dst) {
+                case 8u: gf256_mac_rmw_1src_8out_256_t<8, true, true>(dsts, src, src_xor, coeffs, len); break;
+                case 7u: gf256_mac_rmw_1src_8out_256_t<7, true, true>(dsts, src, src_xor, coeffs, len); break;
+                case 6u: gf256_mac_rmw_1src_8out_256_t<6, true, true>(dsts, src, src_xor, coeffs, len); break;
+                case 5u: gf256_mac_rmw_1src_8out_256_t<5, true, true>(dsts, src, src_xor, coeffs, len); break;
+                case 4u: gf256_mac_rmw_1src_8out_256_t<4, true, true>(dsts, src, src_xor, coeffs, len); break;
+                case 3u: gf256_mac_rmw_1src_8out_256_t<3, true, true>(dsts, src, src_xor, coeffs, len); break;
+                case 2u: gf256_mac_rmw_1src_8out_256_t<2, true, true>(dsts, src, src_xor, coeffs, len); break;
+                default: break;
+            }
+        } else {
+            switch (num_dst) {
+                case 8u: gf256_mac_rmw_1src_8out_256_t<8, false, true>(dsts, src, src_xor, coeffs, len); break;
+                case 7u: gf256_mac_rmw_1src_8out_256_t<7, false, true>(dsts, src, src_xor, coeffs, len); break;
+                case 6u: gf256_mac_rmw_1src_8out_256_t<6, false, true>(dsts, src, src_xor, coeffs, len); break;
+                case 5u: gf256_mac_rmw_1src_8out_256_t<5, false, true>(dsts, src, src_xor, coeffs, len); break;
+                case 4u: gf256_mac_rmw_1src_8out_256_t<4, false, true>(dsts, src, src_xor, coeffs, len); break;
+                case 3u: gf256_mac_rmw_1src_8out_256_t<3, false, true>(dsts, src, src_xor, coeffs, len); break;
+                case 2u: gf256_mac_rmw_1src_8out_256_t<2, false, true>(dsts, src, src_xor, coeffs, len); break;
+                case 1u: gf256_mac_rmw_1src_8out_256_t<1, false, true>(dsts, src, src_xor, coeffs, len); break;
+                default: break;
+            }
+        }
+        return;
+    }
+    if (row0_is_ones) {
+        switch (num_dst) {
+            case 8u: gf256_mac_rmw_1src_8out_256_t<8, true, false>(dsts, src, nullptr, coeffs, len); break;
+            case 7u: gf256_mac_rmw_1src_8out_256_t<7, true, false>(dsts, src, nullptr, coeffs, len); break;
+            case 6u: gf256_mac_rmw_1src_8out_256_t<6, true, false>(dsts, src, nullptr, coeffs, len); break;
+            case 5u: gf256_mac_rmw_1src_8out_256_t<5, true, false>(dsts, src, nullptr, coeffs, len); break;
+            case 4u: gf256_mac_rmw_1src_8out_256_t<4, true, false>(dsts, src, nullptr, coeffs, len); break;
+            case 3u: gf256_mac_rmw_1src_8out_256_t<3, true, false>(dsts, src, nullptr, coeffs, len); break;
+            case 2u: gf256_mac_rmw_1src_8out_256_t<2, true, false>(dsts, src, nullptr, coeffs, len); break;
+            default: break;
+        }
+    } else {
+        switch (num_dst) {
+            case 8u: gf256_mac_rmw_1src_8out_256_t<8, false, false>(dsts, src, nullptr, coeffs, len); break;
+            case 7u: gf256_mac_rmw_1src_8out_256_t<7, false, false>(dsts, src, nullptr, coeffs, len); break;
+            case 6u: gf256_mac_rmw_1src_8out_256_t<6, false, false>(dsts, src, nullptr, coeffs, len); break;
+            case 5u: gf256_mac_rmw_1src_8out_256_t<5, false, false>(dsts, src, nullptr, coeffs, len); break;
+            case 4u: gf256_mac_rmw_1src_8out_256_t<4, false, false>(dsts, src, nullptr, coeffs, len); break;
+            case 3u: gf256_mac_rmw_1src_8out_256_t<3, false, false>(dsts, src, nullptr, coeffs, len); break;
+            case 2u: gf256_mac_rmw_1src_8out_256_t<2, false, false>(dsts, src, nullptr, coeffs, len); break;
+            case 1u: gf256_mac_rmw_1src_8out_256_t<1, false, false>(dsts, src, nullptr, coeffs, len); break;
+            default: break;
+        }
+    }
+}
 
 CHEETAH_NOINLINE void gf256_mac_rmw_4out(uint8_t* const dsts[4],
                                          uint32_t num_dst,

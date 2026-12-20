@@ -15926,8 +15926,32 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_1src_8out(uint32_t isa_tier,
         return;
     }
 # endif
+    if (isa_tier == 4u) {
+        cheetah_core::r0_gfni::gf256_mac_rmw_1src_8out(
+            dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
+        return;
+    }
 #endif
-    (void)src_xor;
+    if (src_xor != nullptr) {
+        uint8_t xor_stage[64];
+        const uint8_t* s1[1] = {xor_stage};
+        for (size_t off = 0u; off < len; off += sizeof(xor_stage)) {
+            const size_t chunk = (len - off > sizeof(xor_stage)) ? sizeof(xor_stage) : (len - off);
+            for (size_t b = 0u; b < chunk; ++b) {
+                xor_stage[b] = static_cast<uint8_t>(src[off + b] ^ src_xor[off + b]);
+            }
+            for (uint32_t rl = 0u; rl < num_dst; rl += 4u) {
+                const uint32_t r_take = (num_dst - rl >= 4u) ? 4u : (num_dst - rl);
+                uint8_t* sub_dsts[4] = {nullptr, nullptr, nullptr, nullptr};
+                for (uint32_t k = 0u; k < r_take; ++k) {
+                    sub_dsts[k] = dsts[rl + k] + off;
+                }
+                pu_gf8_mac_rmw_4out(isa_tier, kt, sub_dsts, r_take, s1, 1u,
+                                    coeffs + rl, row0_is_ones && (rl == 0u), chunk);
+            }
+        }
+        return;
+    }
     const uint8_t* s1[1] = {src};
     for (uint32_t rl = 0u; rl < num_dst; rl += 4u) {
         const uint32_t r_take = (num_dst - rl >= 4u) ? 4u : (num_dst - rl);
