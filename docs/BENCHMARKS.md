@@ -305,7 +305,7 @@ Across all `1,206` rows in [results/vs_actual_leopard.csv](../results/vs_actual_
 
 ## Verified ARM64 Performance (Linux Neoverse-V2 & Apple Silicon M5 Max / M4 Max)
 
-On `AArch64`, `CHEETAH_ISA_NEON` compiles its baseline library and orchestration units strictly for **`ARMv8.0-A` NEON** (`0` `FEAT_PMULL` 64-bit carry-less or `SVE` leaks in baseline TUs, worst-case active worker call-chain **`<= 12,288 B`** (`11,808 B` on Linux `ARM64` `GCC 13 -O3 -fstack-usage`, `12,280 B` on `x86-64` `GCC 13 -O3 -fstack-usage`) certified by `scripts/verify_worker_stack.py`) while upgrading internally at runtime through `ARMv8.0-A NEON` -> `NEON + FEAT_SHA3` -> scalable `SVE2 + FEAT_SHA3`. All measurements below report verified goodput (`K * S / t_p50`, decimal GB/s, `--verify` enabled on every row):
+On `AArch64`, `CHEETAH_ISA_NEON` compiles its baseline library and orchestration units strictly for **`ARMv8.0-A` NEON** (`0` `FEAT_PMULL` 64-bit carry-less or `SVE` leaks in baseline TUs, worst-case active worker call-chain **`<= 12,288 B`** (`11,504 B` on Linux `ARM64` `GCC 13 -O3 -fstack-usage`, `12,280 B` on `x86-64` `GCC 13 -O3 -fstack-usage`) certified by `scripts/verify_worker_stack.py`) while upgrading internally at runtime through `ARMv8.0-A NEON` -> `NEON + FEAT_SHA3` -> scalable `SVE2 + FEAT_SHA3`. All measurements below report verified goodput (`K * S / t_p50`, decimal GB/s, `--verify` enabled on every row):
 
 ### Linux Server ARM64 — `72`-Core ARM Neoverse-V2 (`64 KiB` Pages, `GCC 13.3 -O3`)
 

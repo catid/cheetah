@@ -4,7 +4,7 @@
 Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regression & Release Gates)
 and Cheetah v1.1 release gates:
   1. `--self-test`:
-       Runs 14 deterministic in-memory positive & negative unit tests exercising:
+       Runs 18 deterministic in-memory positive & negative unit tests exercising:
          - Clean 8-CSV baseline + source Spec-Anchor pass
          - Banned `0x11B` / `0X11BU` polynomial literal in `include/` or `src/` rejected
          - Hot-path heap allocation (`malloc` / `new` / `.resize(`) in SIMD leaf rejected
@@ -768,10 +768,28 @@ def load_and_validate_results_dir(
         if pf.name in CANONICAL_CSV_FILES:
             continue
         with pf.open(newline="", encoding="utf-8") as f:
-            rows = list(csv.DictReader(f))
+            reader = csv.DictReader(f)
+            fieldnames = list(reader.fieldnames or ())
+            rows = list(reader)
         if not rows:
             errors.append(f"{pf}: empty extra CSV")
             continue
+        if pf.name == "cheetah_10plus6_shootout_9980x.csv":
+            req_sh_cols = (
+                "cache_mode",
+                "threads",
+                "shard_bytes",
+                "op",
+                "codec",
+                "isa_tier",
+                "chunk_bytes",
+                "p50_us",
+                "goodput_gbs",
+            )
+            missing_sh = [c for c in req_sh_cols if c not in fieldnames]
+            if missing_sh:
+                errors.append(f"{pf}: missing required shootout column(s): {missing_sh}")
+                continue
         for idx, r in enumerate(rows, 2):
             ctx = f"{pf.name}:{idx}"
             vcol = "verified" if "verified" in r else ("verified_all_5_patterns" if "verified_all_5_patterns" in r else None)
@@ -1386,8 +1404,22 @@ def run_self_test() -> int:
         if ok_sn or not any("p50_us" in e for e in errs_sn):
             raise AssertionError(f"Self-test #17d failed to reject NaN p50_us: ok={ok_sn}, errs={errs_sn}")
 
+        # 18. Shootout CSV missing required `p50_us` column must FAIL schema validation
+        sh_nocol_dir = td / "res_shootout_nocol"
+        _populate_minimal_valid_results(sh_nocol_dir)
+        (sh_nocol_dir / "cheetah_10plus6_shootout_9980x.csv").write_text(
+            "cache_mode,threads,shard_bytes,op,codec,isa_tier,chunk_bytes,goodput_gbs\n"
+            "warm,1,65536,encode,cheetah_direct,AVX512_GFNI,0,72.5900\n",
+            encoding="utf-8",
+        )
+        ok_sm, _, errs_sm, _ = load_and_validate_results_dir(sh_nocol_dir, require_v11_rows=False)
+        if ok_sm or not any("p50_us" in e for e in errs_sm):
+            raise AssertionError(
+                f"Self-test #18 failed to reject missing shootout p50_us column: ok={ok_sm}, errs={errs_sm}"
+            )
+
     print(
-        "[PASS] verify_perf_gates.py --self-test: all 17 positive & negative Spec-Anchor, "
+        "[PASS] verify_perf_gates.py --self-test: all 18 positive & negative Spec-Anchor, "
         "3-table dead-slot, incumbent, regression, NaN/ratchet, cliff, Agave odd-S, update_parity, and shootout self-tests passed!"
     )
     return 0
@@ -1400,7 +1432,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument(
         "--self-test",
         action="store_true",
-        help="Run 14 deterministic in-memory positive and negative self-tests",
+        help="Run 18 deterministic in-memory positive and negative self-tests",
     )
     ap.add_argument(
         "--check-source",
