@@ -814,7 +814,28 @@ def load_and_validate_results_dir(
                             f"(speedup_vs_encode={sp:.4f} <= 1.00x)"
                         )
 
-            key = tuple(f"{col}={r[col]}" for col in sorted(r.keys()) if col not in ("throughput_gbs", "encode_goodput_gbs", "goodput_gbs", "enc_gbs", "median_ms", "p10_ms", "p90_ms", "speedup_vs_encode"))
+            for lat_col in ("p50_us", "p10_us", "p90_us", "median_us"):
+                if lat_col in r:
+                    _parse_pos_float(r[lat_col], f"{ctx}.{lat_col}", errors)
+
+            key = tuple(
+                f"{col}={r[col]}"
+                for col in sorted(r.keys())
+                if col not in (
+                    "throughput_gbs",
+                    "encode_goodput_gbs",
+                    "goodput_gbs",
+                    "enc_gbs",
+                    "median_ms",
+                    "p10_ms",
+                    "p90_ms",
+                    "p50_us",
+                    "p10_us",
+                    "p90_us",
+                    "median_us",
+                    "speedup_vs_encode",
+                )
+            )
             if tp > 0.0:
                 record_cell(pf.name, key, tp_col or "throughput_gbs", sb, tp, True)
 
@@ -1294,9 +1315,80 @@ def run_self_test() -> int:
             if not loosen_rejected:
                 raise AssertionError("Self-test #16c (--allow-loosen backdoor) failed to reject!")
 
+        # 17. Shootout CSV (`cheetah_10plus6_shootout_9980x.csv`): exclude measured `p50_us`
+        #     from workload identity key while validating `p50_us` finiteness, <=5% regression,
+        #     and deleted-row ratchets.
+        sh_header = "cache_mode,threads,shard_bytes,op,codec,isa_tier,chunk_bytes,p50_us,goodput_gbs\n"
+        sh_row1 = "warm,1,65536,encode,cheetah_direct,AVX512_GFNI,0,9.028,72.5900\n"
+        sh_row2 = "cold,8,4194304,decode_6loss,cheetah_direct,AVX2,0,1871.360,22.4132\n"
+        sh_base_dir = td / "res_shootout_base"
+        _populate_minimal_valid_results(sh_base_dir)
+        (sh_base_dir / "cheetah_10plus6_shootout_9980x.csv").write_text(
+            sh_header + sh_row1 + sh_row2, encoding="utf-8"
+        )
+        ok_sb, cells_sb, errs_sb, _ = load_and_validate_results_dir(sh_base_dir, require_v11_rows=False)
+        if not ok_sb:
+            raise AssertionError(f"Self-test #17 base shootout failed: {errs_sb}")
+
+        # 17a: changed p50_us within -5% noise band must PASS (no false deleted-row error)
+        sh_ok_dir = td / "res_shootout_ok"
+        _populate_minimal_valid_results(sh_ok_dir)
+        (sh_ok_dir / "cheetah_10plus6_shootout_9980x.csv").write_text(
+            sh_header
+            + "warm,1,65536,encode,cheetah_direct,AVX512_GFNI,0,9.200,71.2348\n"
+            + "cold,8,4194304,decode_6loss,cheetah_direct,AVX2,0,1800.000,23.3017\n",
+            encoding="utf-8",
+        )
+        ok_sc, cells_sc, errs_sc, _ = load_and_validate_results_dir(sh_ok_dir, require_v11_rows=False)
+        if not ok_sc:
+            raise AssertionError(f"Self-test #17a load failed: {errs_sc}")
+        errs17a = compare_baseline_vs_candidate(cells_sb, cells_sc)
+        if errs17a:
+            raise AssertionError(f"Self-test #17a falsely rejected valid p50_us update: {errs17a}")
+
+        # 17b: >5% goodput_gbs drop with updated p50_us must FAIL with Throughput regression
+        sh_reg_dir = td / "res_shootout_reg"
+        _populate_minimal_valid_results(sh_reg_dir)
+        (sh_reg_dir / "cheetah_10plus6_shootout_9980x.csv").write_text(
+            sh_header
+            + sh_row1
+            + "cold,8,4194304,decode_6loss,cheetah_direct,AVX2,0,2000.000,20.9715\n",
+            encoding="utf-8",
+        )
+        ok_sr, cells_sr, errs_sr, _ = load_and_validate_results_dir(sh_reg_dir, require_v11_rows=False)
+        if not ok_sr:
+            raise AssertionError(f"Self-test #17b load failed: {errs_sr}")
+        errs17b = compare_baseline_vs_candidate(cells_sb, cells_sr)
+        if not any("Throughput regression" in e and "cheetah_10plus6_shootout_9980x.csv" in e for e in errs17b):
+            raise AssertionError(f"Self-test #17b failed to catch >5% shootout regression: {errs17b}")
+
+        # 17c: deleted shootout row must FAIL with Ratchet violation
+        sh_del_dir = td / "res_shootout_del"
+        _populate_minimal_valid_results(sh_del_dir)
+        (sh_del_dir / "cheetah_10plus6_shootout_9980x.csv").write_text(
+            sh_header + sh_row1, encoding="utf-8"
+        )
+        ok_sd, cells_sd, errs_sd, _ = load_and_validate_results_dir(sh_del_dir, require_v11_rows=False)
+        if not ok_sd:
+            raise AssertionError(f"Self-test #17c load failed: {errs_sd}")
+        errs17c = compare_baseline_vs_candidate(cells_sb, cells_sd)
+        if not any("Ratchet violation" in e and "cheetah_10plus6_shootout_9980x.csv" in e for e in errs17c):
+            raise AssertionError(f"Self-test #17c failed to catch deleted shootout row: {errs17c}")
+
+        # 17d: NaN/non-positive p50_us must FAIL validation
+        sh_nan_dir = td / "res_shootout_nan"
+        _populate_minimal_valid_results(sh_nan_dir)
+        (sh_nan_dir / "cheetah_10plus6_shootout_9980x.csv").write_text(
+            sh_header + sh_row1 + "cold,8,4194304,decode_6loss,cheetah_direct,AVX2,0,nan,22.4132\n",
+            encoding="utf-8",
+        )
+        ok_sn, _, errs_sn, _ = load_and_validate_results_dir(sh_nan_dir, require_v11_rows=False)
+        if ok_sn or not any("p50_us" in e for e in errs_sn):
+            raise AssertionError(f"Self-test #17d failed to reject NaN p50_us: ok={ok_sn}, errs={errs_sn}")
+
     print(
-        "[PASS] verify_perf_gates.py --self-test: all 16 positive & negative Spec-Anchor, "
-        "3-table dead-slot, incumbent, regression, NaN/ratchet, cliff, Agave odd-S, and update_parity self-tests passed!"
+        "[PASS] verify_perf_gates.py --self-test: all 17 positive & negative Spec-Anchor, "
+        "3-table dead-slot, incumbent, regression, NaN/ratchet, cliff, Agave odd-S, update_parity, and shootout self-tests passed!"
     )
     return 0
 
