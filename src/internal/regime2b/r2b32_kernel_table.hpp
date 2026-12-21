@@ -425,25 +425,9 @@ struct R2B32LocatorOps {
                                 size_t run_bytes,
                                 size_t run_stride) noexcept;
 
-    // Optional multi-output LinTw32 / delayed 3-product Karatsuba accumulators (XFER-03/04).
-    // All default to nullptr so Track 3 & Track 4 remain 100% decoupled; orchestrator falls
-    // back to bary32_accum_{1,2}_lin / Tower32Twiddle when nullptr.
+    // Optional multi-output LinTw32 delayed 3-product Karatsuba accumulators.
+    // All default to nullptr; orchestrator falls back to bary32_accum_{1,2}_lin / Tower32Twiddle.
     // Preserves full 128B [32B x 4] planar packets + optional 64B [16B x 4] quarter-lane tail.
-    void (*bary32_accum_3_lin)(uint8_t* const* __restrict dsts,
-                               const uint8_t* const* __restrict srcs,
-                               const LinTw32* __restrict tw0,
-                               const LinTw32* __restrict tw1,
-                               const LinTw32* __restrict tw2,
-                               uint32_t count, size_t len,
-                               bool first_batch, bool nt_store) noexcept = nullptr;
-    void (*bary32_accum_4_lin)(uint8_t* const* __restrict dsts,
-                               const uint8_t* const* __restrict srcs,
-                               const LinTw32* __restrict tw0,
-                               const LinTw32* __restrict tw1,
-                               const LinTw32* __restrict tw2,
-                               const LinTw32* __restrict tw3,
-                               uint32_t count, size_t len,
-                               bool first_batch, bool nt_store) noexcept = nullptr;
     void (*bary32_accum_1_dk_lin)(uint8_t* __restrict dst0,
                                   const uint8_t* const* __restrict srcs,
                                   const LinTw32* __restrict tw0,
@@ -471,18 +455,6 @@ struct R2B32LocatorOps {
                                   const LinTw32* __restrict tw3,
                                   uint32_t count, size_t len,
                                   bool first_batch, bool nt_store) noexcept = nullptr;
-
-    // Optional genuine-GF(2^32) fused 2-stage Radix-4 row butterfly (XFER-19; nullptr => R2 fallback).
-    void (*tower32_r4_rows_lin)(uint8_t* p0_base,
-                                uint8_t* p1_base,
-                                uint8_t* p2_base,
-                                uint8_t* p3_base,
-                                uint32_t nrows,
-                                size_t stride,
-                                const LinTw32& tw02,
-                                const LinTw32& tw01,
-                                const LinTw32& tw23,
-                                bool forward) noexcept = nullptr;
 
     // Optional multi-output LinTw32 7-point Toom-2.5 (sqrt(alpha)=0x2E, 5-const-mul) MAC
     // (NW-5 / EXP-3 / S2). Computes dsts[r][0..len) ^= sum_{j<count} tws[r][j] * srcs[j][0..len)

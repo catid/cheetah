@@ -335,9 +335,6 @@ CheetahResult pgo_plan_create(uint32_t K, uint32_t R, size_t S,
                               const CheetahOptions* in_opts, CheetahPlan** out_plan) noexcept {
     CheetahOptions opts = in_opts ? *in_opts : cheetah_options_default();
     opts.hint_shard_bytes = (S <= 0xFFFFFFFFu) ? static_cast<uint32_t>(S) : 0u;
-    if (opts.engine == static_cast<CheetahEngine>(3u) && (K + R > 65536u)) {
-        opts.engine = CHEETAH_ENGINE_PHILCH32;
-    }
     return cheetah_plan_create(K, R, &opts, out_plan);
 }
 
@@ -710,46 +707,47 @@ void run_driver_a(const std::vector<CheetahCpuIsa>& tiers) {
 
         CheetahThreadPool* pool = nullptr;
         PGO_REQUIRE_OK(cheetah_thread_pool_create(2u, CHEETAH_SPIN_HOLD_OFF, &pool));
-        PGO_REQUIRE(cheetah_thread_pool_num_threads(pool) == 2u);
+        const uint32_t pool_nt = cheetah_thread_pool_num_threads(pool);
+        PGO_REQUIRE(pool_nt >= 1u && pool_nt <= 2u);
 
-        const uint32_t K = 10u, R = 3u;
-        const size_t S = 1024u;
-        CheetahOptions opts = cheetah_options_default();
-        opts.pool = pool;
-        opts.hint_shard_bytes = static_cast<uint32_t>(S);
-        PlanGuard pg;
-        PGO_REQUIRE_OK(cheetah_plan_create(K, R, &opts, &pg.plan));
-        PGO_REQUIRE(cheetah_plan_granularity(pg.plan) == 1u);
-        size_t ws_bytes = 0u;
-        PGO_REQUIRE_OK(cheetah_plan_scratch_bytes(pg.plan, S, CHEETAH_OP_ALL, K, &ws_bytes));
-        void* ws_raw = (ws_bytes > 0u) ? cheetah_alloc_aligned(ws_bytes) : nullptr;
+        {
+            const uint32_t K = 10u, R = 3u;
+            const size_t S = 1024u;
+            CheetahOptions opts = cheetah_options_default();
+            opts.pool = pool;
+            opts.hint_shard_bytes = static_cast<uint32_t>(S);
+            PlanGuard pg;
+            PGO_REQUIRE_OK(cheetah_plan_create(K, R, &opts, &pg.plan));
+            PGO_REQUIRE(cheetah_plan_granularity(pg.plan) == 1u);
+            size_t ws_bytes = 0u;
+            PGO_REQUIRE_OK(cheetah_plan_scratch_bytes(pg.plan, S, CHEETAH_OP_ALL, K, &ws_bytes));
+            void* ws_raw = (ws_bytes > 0u) ? cheetah_alloc_aligned(ws_bytes) : nullptr;
 
-        ContiguousShardSlab slab(K + R, S);
-        slab.fill_deterministic(K, UINT64_C(0xA0000001));
-        std::vector<const void*> dptrs(K);
-        std::vector<void*> pptrs(R);
-        for (uint32_t i = 0u; i < K; ++i) dptrs[i] = slab.ptrs[i];
-        for (uint32_t r = 0u; r < R; ++r) pptrs[r] = slab.ptrs[K + r];
+            ContiguousShardSlab slab(K + R, S);
+            slab.fill_deterministic(K, UINT64_C(0xA0000001));
+            std::vector<const void*> dptrs(K);
+            std::vector<void*> pptrs(R);
+            for (uint32_t i = 0u; i < K; ++i) dptrs[i] = slab.ptrs[i];
+            for (uint32_t r = 0u; r < R; ++r) pptrs[r] = slab.ptrs[K + r];
 
-        PGO_REQUIRE_OK(cheetah_plan_encode(pg.plan, S, dptrs.data(), pptrs.data(), ws_raw, ws_bytes));
+            PGO_REQUIRE_OK(cheetah_plan_encode(pg.plan, S, dptrs.data(), pptrs.data(), ws_raw, ws_bytes));
 
-        ContiguousShardSlab rec_out(2u, S);
-        std::vector<const void*> dec_d = dptrs;
-        std::vector<const void*> dec_p(R);
-        std::vector<void*> out_d(K, nullptr);
-        for (uint32_t r = 0u; r < R; ++r) dec_p[r] = slab.ptrs[K + r];
-        dec_d[1] = nullptr;
-        dec_d[7] = nullptr;
-        out_d[1] = rec_out.ptrs[0];
-        out_d[7] = rec_out.ptrs[1];
-        PGO_REQUIRE_OK(pgo_plan_decode_compat(pg.plan, S, dec_d.data(), dec_p.data(),
-                                              out_d.data(), nullptr, CHEETAH_RECOVER_DATA_ONLY,
-                                              ws_raw, ws_bytes));
-        PGO_REQUIRE(std::memcmp(out_d[1], slab.ptrs[1], S) == 0);
-        PGO_REQUIRE(std::memcmp(out_d[7], slab.ptrs[7], S) == 0);
-        cheetah_free_aligned(ws_raw);
-        pg.~PlanGuard();
-        pg.plan = nullptr;
+            ContiguousShardSlab rec_out(2u, S);
+            std::vector<const void*> dec_d = dptrs;
+            std::vector<const void*> dec_p(R);
+            std::vector<void*> out_d(K, nullptr);
+            for (uint32_t r = 0u; r < R; ++r) dec_p[r] = slab.ptrs[K + r];
+            dec_d[1] = nullptr;
+            dec_d[7] = nullptr;
+            out_d[1] = rec_out.ptrs[0];
+            out_d[7] = rec_out.ptrs[1];
+            PGO_REQUIRE_OK(pgo_plan_decode_compat(pg.plan, S, dec_d.data(), dec_p.data(),
+                                                  out_d.data(), nullptr, CHEETAH_RECOVER_DATA_ONLY,
+                                                  ws_raw, ws_bytes));
+            PGO_REQUIRE(std::memcmp(out_d[1], slab.ptrs[1], S) == 0);
+            PGO_REQUIRE(std::memcmp(out_d[7], slab.ptrs[7], S) == 0);
+            cheetah_free_aligned(ws_raw);
+        }
         cheetah_thread_pool_destroy(pool);
     }
 
@@ -891,7 +889,7 @@ void run_driver_a(const std::vector<CheetahCpuIsa>& tiers) {
         for (CheetahCpuIsa isa : tiers) {
             const bool is_scalar = (isa == CHEETAH_ISA_SCALAR);
             CheetahOptions opts = cheetah_options_default();
-            opts.engine = CHEETAH_ENGINE_PHILCH16;
+            opts.engine = CHEETAH_ENGINE_PHILCH32;
             opts.num_threads = 1u;
             opts.cpu_isa = isa;
 
@@ -981,7 +979,7 @@ void run_driver_a(const std::vector<CheetahCpuIsa>& tiers) {
 
         for (CheetahCpuIsa isa : tiers) {
             CheetahOptions opts = cheetah_options_default();
-            opts.engine = CHEETAH_ENGINE_PHILCH16;
+            opts.engine = CHEETAH_ENGINE_PHILCH32;
             opts.num_threads = 1u;
             opts.cpu_isa = isa;
             PlanGuard pg;
@@ -1038,7 +1036,7 @@ void run_driver_a(const std::vector<CheetahCpuIsa>& tiers) {
             WorkspaceSlab ws;
             for (CheetahCpuIsa isa : tiers) {
                 CheetahOptions opts = cheetah_options_default();
-                opts.engine = CHEETAH_ENGINE_PHILCH16;
+                opts.engine = CHEETAH_ENGINE_PHILCH32;
                 opts.num_threads = 1u;
                 opts.cpu_isa = isa;
                 PlanGuard pg;
@@ -1191,7 +1189,7 @@ void run_driver_a(const std::vector<CheetahCpuIsa>& tiers) {
         // Encode canonical parity once with host-fastest ISA.
         {
             CheetahOptions enc_opts = cheetah_options_default();
-            enc_opts.engine = CHEETAH_ENGINE_PHILCH16;
+            enc_opts.engine = CHEETAH_ENGINE_PHILCH32;
             enc_opts.num_threads = 1u;
             enc_opts.cpu_isa = cheetah_detected_isa();
             PlanGuard pg;
@@ -1209,7 +1207,7 @@ void run_driver_a(const std::vector<CheetahCpuIsa>& tiers) {
         for (CheetahCpuIsa isa : tiers) {
             const bool is_scalar = (isa == CHEETAH_ISA_SCALAR);
             CheetahOptions opts = cheetah_options_default();
-            opts.engine = CHEETAH_ENGINE_PHILCH16;
+            opts.engine = CHEETAH_ENGINE_PHILCH32;
             opts.num_threads = 1u;
             opts.cpu_isa = isa;
             PlanGuard pg;
@@ -1300,7 +1298,7 @@ void run_driver_b(const std::vector<CheetahCpuIsa>& tiers, uint32_t requested_th
         for (CheetahCpuIsa isa : tiers) {
             const bool is_scalar = (isa == CHEETAH_ISA_SCALAR);
             CheetahOptions opts = cheetah_options_default();
-            opts.engine = CHEETAH_ENGINE_PHILCH16;
+            opts.engine = CHEETAH_ENGINE_PHILCH32;
             opts.num_threads = mt_8;
             opts.cpu_isa = isa;
 

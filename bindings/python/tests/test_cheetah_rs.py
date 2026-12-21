@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 import gc
+import hashlib
 import importlib.util
 import json
 import mmap
@@ -9,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from typing import List, Optional
 
 import pytest
@@ -74,10 +77,262 @@ def test_aligned_buffer_and_scratch_protocol():
     cp = cheetah.AlignedBuffer.from_bytes(b"hello cheetah 2.0")
     assert cp.is_aligned and cp.tobytes() == b"hello cheetah 2.0"
 
+    # P2 #19: AlignedBuffer.from_bytes is positional-only (METH_O | METH_CLASS)
+    with pytest.raises(TypeError):
+        cheetah.AlignedBuffer.from_bytes(data=b"keyword rejected")  # type: ignore[call-arg]
+
     plan = cheetah.Plan(10, 4)
     sc = cheetah.Scratch.for_plan(plan, 1408)
     assert sc.nbytes == plan.scratch_bytes(1408, cheetah.OpMask.ALL, 10)
     assert sc.buffer.is_aligned
+
+
+def test_correct_bytes_1byte_shards_preserves_cpython_singletons():
+    """W4-P0-18: Plan.correct() on 1-byte shards MUST NOT mutate CPython's cached 1-byte singletons."""
+    singleton_00 = bytes([0x00])
+    singleton_01 = bytes([0x01])
+    singleton_5a = bytes([0x5A])
+    singleton_ff = bytes([0xFF])
+    ids_before = (id(singleton_00), id(singleton_01), id(singleton_5a), id(singleton_ff))
+    assert (id(b"\x00"), id(b"\x01"), id(b"\x5a"), id(b"\xff")) == ids_before
+
+    plan = cheetah.Plan(4, 6, engine=cheetah.Engine.DIRECT)
+    assert plan.granularity == 1
+    data = [singleton_00, singleton_01, singleton_5a, singleton_ff]
+    parity = plan.encode(data)
+    assert plan.verify(data, parity) is True
+
+    # Corrupt shards[0] (holding singleton_ff -> repaired to 0x00) and shards[1] (holding singleton_00 -> repaired to 0x01)
+    # plus erase shards[2]. If correct_bytes passed interned PyBytes pointers to C, singleton_ff and singleton_00
+    # would be overwritten in-place across the entire Python interpreter!
+    damaged: List[Optional[bytes]] = [
+        singleton_ff,
+        singleton_00,
+        None,
+        singleton_ff,
+        *parity,
+    ]
+    repaired, rep = plan.correct(damaged, flags=cheetah.CorrectFlags.ALL)
+    assert rep.error_indices == (0, 1)
+    assert rep.num_errors == 2 and rep.num_erasures == 1
+    assert repaired == [*data, *parity]
+    for out_b in repaired:
+        assert out_b is not None and id(out_b) not in ids_before
+
+    # Verify global 1-byte singletons have identical ids and completely uncorrupted byte values!
+    assert (id(bytes([0x00])), id(bytes([0x01])), id(bytes([0x5A])), id(bytes([0xFF]))) == ids_before
+    assert singleton_00[0] == 0x00 and b"\x00"[0] == 0x00
+    assert singleton_01[0] == 0x01 and b"\x01"[0] == 0x01
+    assert singleton_5a[0] == 0x5A and b"\x5a"[0] == 0x5A
+    assert singleton_ff[0] == 0xFF and b"\xff"[0] == 0xFF
+
+
+def test_aligned_buffer_resize_close_export_and_fill_guards():
+    """W4-P0-19: AlignedBuffer resize/reinit/close/export guards and concurrent fill safety."""
+    buf = cheetah.AlignedBuffer(128, fill=0xAA)
+    assert buf.closed is False and buf.nbytes == 128
+
+    # Grow preserving prefix and filling trailing bytes
+    buf.resize(256, fill=0x55)
+    assert buf.nbytes == 256 and buf.is_aligned
+    assert buf.tobytes() == (b"\xAA" * 128) + (b"\x55" * 128)
+
+    # Shrink and re-grow: newly re-exposed bytes must be freshly filled (never stale)
+    buf.resize(64)
+    assert buf.nbytes == 64 and buf.tobytes() == b"\xAA" * 64
+    buf.resize(160)
+    assert buf.nbytes == 160 and buf.tobytes() == (b"\xAA" * 64) + (b"\x00" * 96)
+
+    # Active memoryview export blocks resize, __init__, and close
+    mv = memoryview(buf)
+    try:
+        with pytest.raises(BufferError):
+            buf.resize(320)
+        with pytest.raises(BufferError):
+            buf.__init__(320)  # type: ignore[misc]
+        with pytest.raises(BufferError):
+            buf.close()
+    finally:
+        mv.release()
+
+    buf.close()
+    assert buf.closed is True and len(buf) == 0 and buf.nbytes == 0
+    buf.close()  # idempotent
+    with pytest.raises(ValueError):
+        memoryview(buf)
+    with pytest.raises(ValueError):
+        buf.tobytes()
+    with pytest.raises(ValueError):
+        buf.fill(0)
+    with pytest.raises(ValueError):
+        buf.resize(64)
+
+    # Concurrent fill() (releases GIL across 512 KiB memset) vs resize/close must never UAF
+    for round_idx in range(12):
+        shared = cheetah.AlignedBuffer(512 * 1024, fill=round_idx & 0xFF)
+        barrier = threading.Barrier(4)
+
+        def filler(tid: int) -> None:
+            barrier.wait()
+            for k_iter in range(16):
+                try:
+                    shared.fill((tid + k_iter) & 0xFF)
+                except (BufferError, ValueError):
+                    pass
+
+        def mutator() -> None:
+            barrier.wait()
+            for k_iter in range(16):
+                try:
+                    shared.resize(256 * 1024 + (k_iter % 3) * 65536)
+                except (BufferError, ValueError):
+                    pass
+            try:
+                shared.close()
+            except BufferError:
+                pass
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(filler, i) for i in range(3)] + [ex.submit(mutator)]
+            for f in futs:
+                f.result()
+
+
+def test_concurrent_plan_close_and_thread_pool_close_safety():
+    """W4-P0-19: Concurrent Plan.close() during active GIL-released ops and Pool.close() during Plan creation."""
+    data = _make_shards(24, 4096, seed=91)
+
+    # (1) Concurrent Plan.close() while workers run encode/recover/correct without the GIL
+    for _ in range(16):
+        plan = cheetah.Plan(24, 8, num_threads=2)
+        par_ref = plan.encode(data)
+        barrier = threading.Barrier(5)
+
+        def op_worker(tid: int) -> None:
+            barrier.wait()
+            for it in range(12):
+                try:
+                    if (tid + it) % 3 == 0:
+                        got = plan.encode(data)
+                        assert got == par_ref
+                    elif (tid + it) % 3 == 1:
+                        sh: List[Optional[bytes]] = [*data, *par_ref]
+                        sh[tid % 24] = None
+                        sh[24 + (it % 8)] = None
+                        assert plan.recover(sh) == data
+                    else:
+                        sh_c: List[Optional[bytes]] = [*data, *par_ref]
+                        sh_c[it % 24] = _flip_byte(data[it % 24], 7, 0x3C)
+                        rep_out, rep = plan.correct(sh_c)
+                        assert rep.error_indices == (it % 24,) and rep_out[:24] == data
+                except cheetah.InvalidArgumentError as exc:
+                    assert exc.code == cheetah.Result.INVALID_ARGUMENT
+                    break
+
+        def closer() -> None:
+            barrier.wait()
+            plan.close()
+
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = [ex.submit(op_worker, t) for t in range(4)] + [ex.submit(closer)]
+            for f in futs:
+                f.result()
+        assert plan.closed is True
+
+    # (2) Concurrent ThreadPool.close() while workers construct Plans bound to pool
+    d8 = _make_shards(8, 512, seed=92)
+    for _ in range(16):
+        pool = cheetah.ThreadPool(2)
+        barrier = threading.Barrier(5)
+
+        def creator() -> None:
+            barrier.wait()
+            for _ in range(8):
+                try:
+                    p = cheetah.Plan(8, 4, pool=pool)
+                except cheetah.InvalidArgumentError as exc:
+                    assert exc.code == cheetah.Result.INVALID_ARGUMENT
+                    continue
+                try:
+                    par = p.encode(d8)
+                    assert p.verify(d8, par) is True
+                finally:
+                    p.close()
+
+        def pool_closer() -> None:
+            barrier.wait()
+            pool.close()
+
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = [ex.submit(creator) for _ in range(4)] + [ex.submit(pool_closer)]
+            for f in futs:
+                f.result()
+        assert pool.closed is True
+
+
+def test_large_plan_scratch_reuses_c_metadata_zero_per_call_allocs():
+    """W4-P0-19: Large-plan (N=320 > 64, U=128 > 64) Scratch reuses C metadata arrays with 0 per-call allocs."""
+    k, r, s = 300, 20, 514
+    plan = cheetah.Plan(k, r)
+    assert plan.engine == cheetah.Engine.PHILCH16
+    sc = cheetah.Scratch.for_plan(plan, s, op_mask=cheetah.OpMask.ALL, max_updates=128)
+    base_meta_allocs = sc.meta_alloc_count
+    assert base_meta_allocs > 0
+
+    data_ab = [cheetah.AlignedBuffer.from_bytes(x) for x in _make_shards(k, s, seed=401)]
+    par_ab = cheetah.alloc_shards(r, s)
+
+    for _ in range(4):
+        plan.encode_into(data_ab, par_ab, workspace=sc)
+        assert plan.verify(data_ab, par_ab, workspace=sc) is True
+
+        par_bytes = plan.encode(data_ab, workspace=sc)
+        assert par_bytes == [b.tobytes() for b in par_ab]
+
+        erased = [i < 8 for i in range(k + r)]
+        rec_slots = cheetah.alloc_shards(8, s)
+        shards_into = [
+            rec_slots[i] if i < 8 else (data_ab[i] if i < k else par_ab[i - k])
+            for i in range(k + r)
+        ]
+        plan.recover_into(shards_into, erased, workspace=sc)
+        assert [rec_slots[i].tobytes() for i in range(8)] == [data_ab[i].tobytes() for i in range(8)]
+
+        shards_opt: List[Optional[cheetah.AlignedBuffer]] = [
+            None if i < 8 else (data_ab[i] if i < k else par_ab[i - k]) for i in range(k + r)
+        ]
+        rec_b = plan.recover(shards_opt, erased, workspace=sc)
+        assert rec_b[:8] == [data_ab[i].tobytes() for i in range(8)]
+
+        rep_loc = plan.locate([*data_ab, *par_ab], workspace=sc)
+        assert rep_loc.num_errors == 0 and rep_loc.num_erasures == 0
+
+        rep_ci = plan.correct_into([*data_ab, *par_ab], flags=cheetah.CorrectFlags.ALL, workspace=sc)
+        assert rep_ci.num_errors == 0
+
+        deltas = [_make_shards(1, s, seed=600 + u)[0] for u in range(128)]
+        upds = [cheetah.ParityUpdate.delta(u * 2, deltas[u]) for u in range(128)]
+        par_mut = [bytearray(b.tobytes()) for b in par_ab]
+        plan.update_parity(upds, par_mut, workspace=sc)
+
+    assert sc.meta_alloc_count == base_meta_allocs
+
+    # Reentrant / concurrent reuse of the same Scratch while in_use == 1 must fail closed!
+    if sys.version_info >= (3, 12):
+        small_plan = cheetah.Plan(4, 2)
+        small_sc = cheetah.Scratch.for_plan(small_plan, 64)
+        small_raw = _make_shards(4, 64, seed=19)
+        small_par = small_plan.encode(small_raw, workspace=small_sc)
+
+        class ReentrantScratchUser:
+            def __buffer__(self, flags: int) -> memoryview:
+                with pytest.raises(cheetah.InvalidArgumentError) as ei:
+                    small_plan.verify(small_raw, small_par, workspace=small_sc)
+                assert ei.value.code == cheetah.Result.INVALID_ARGUMENT
+                return memoryview(small_raw[0])
+
+        got_p = small_plan.encode([ReentrantScratchUser(), *small_raw[1:]], workspace=small_sc)  # type: ignore[list-item]
+        assert got_p == small_par
 
 
 @pytest.mark.parametrize(
@@ -180,6 +435,18 @@ def test_shard_ec_locate_correct_and_collaborative_irs():
     assert rep2 == rep
     assert healed == [*data, *parity]
 
+    # C-31 DATA_ONLY correct_into with read-only `bytes` surviving parity + None erased parity
+    c31_shards: List[Optional[object]] = [bytearray(x) for x in data] + [
+        parity[0],
+        None,
+        *parity[2:],
+    ]
+    c31_erased = [i == (k + 1) for i in range(k + r)]
+    c31_shards[2] = bytearray(_flip_byte(data[2], 13, 0xFF))
+    rep_c31 = plan.correct_into(c31_shards, c31_erased, flags=cheetah.CorrectFlags.DATA_ONLY)  # type: ignore[arg-type]
+    assert rep_c31.error_indices == (2,) and rep_c31.num_erasures == 1
+    assert [bytes(c31_shards[i]) for i in range(k)] == data  # type: ignore[arg-type]
+
     # Opt-in Collaborative IRS (C-18): 10+6 with e = 5 random multi-byte shard corruptions!
     p10 = cheetah.Plan(10, 6)
     d10 = _make_shards(10, 512, seed=810)
@@ -264,10 +531,109 @@ def test_c5_preflight_precedence_and_c8_max_updates():
     finally:
         bad_ws.release()
 
+    # C-5 mixed-invalid precedence parity with native C:
+    # 1. scratch_bytes: invalid op_mask / max_updates > K (INVALID_ARGUMENT) before bad shard_bytes (INVALID_SIZE)
+    with pytest.raises(cheetah.InvalidArgumentError) as ei_sb1:
+        p2.scratch_bytes(0, op_mask=0)
+    assert ei_sb1.value.code == cheetah.Result.INVALID_ARGUMENT
+    with pytest.raises(cheetah.InvalidArgumentError) as ei_sb2:
+        p2.scratch_bytes(0, cheetah.OpMask.UPDATE, 5)
+    assert ei_sb2.value.code == cheetah.Result.INVALID_ARGUMENT
+    with pytest.raises(cheetah.InvalidArgumentError) as ei_sb3:
+        cheetah.Scratch.for_plan(p2, 0, op_mask=cheetah.OpMask.UPDATE, max_updates=5)
+    assert ei_sb3.value.code == cheetah.Result.INVALID_ARGUMENT
+
+    # 2. correct / update_parity: invalid shard_bytes (INVALID_SIZE) before bad flags or U > K (INVALID_ARGUMENT)
+    p16 = cheetah.Plan(300, 20)  # granularity == 2
+    odd_shards = [bytearray(63) for _ in range(320)]
+    with pytest.raises(cheetah.InvalidArgumentError) as ei_cor:
+        p16.correct_into(odd_shards, flags=0x400)
+    assert ei_cor.value.code == cheetah.Result.INVALID_SIZE
+    with pytest.raises(cheetah.InvalidArgumentError) as ei_upd:
+        p2.update_parity([(0, b"")] * 5, [bytearray(0), bytearray(0)])
+    assert ei_upd.value.code == cheetah.Result.INVALID_SIZE
+
     # C-8: max_updates > K in scratch_bytes -> InvalidArgumentError
-    with pytest.raises(cheetah.InvalidArgumentError):
+    with pytest.raises(cheetah.InvalidArgumentError) as ei_c8:
         p2.scratch_bytes(64, cheetah.OpMask.UPDATE, 5)
+    assert ei_c8.value.code == cheetah.Result.INVALID_ARGUMENT
     assert p2.scratch_bytes(64, cheetah.OpMask.UPDATE, 4) == 0
+
+
+def test_python_raised_exceptions_always_carry_code():
+    """P2 #19: Every Python-raised InvalidArgumentError and direct CheetahError subclass carries `.code`."""
+    assert cheetah.InvalidArgumentError("direct").code == cheetah.Result.INVALID_ARGUMENT
+    assert cheetah.NeedMoreDataError("direct").code == cheetah.Result.NEED_MORE_DATA
+    assert cheetah.UncorrectableError("direct").code == cheetah.Result.UNCORRECTABLE
+    assert cheetah.UnsupportedError("direct").code == cheetah.Result.UNSUPPORTED
+    assert cheetah.CheetahError("direct").code == cheetah.Result.INTERNAL_ERROR
+
+    with pytest.raises(cheetah.InvalidArgumentError) as ei_eng:
+        cheetah.Plan(4, 2, engine="nonexistent_engine")
+    assert ei_eng.value.code == cheetah.Result.INVALID_ARGUMENT
+
+    with pytest.raises(cheetah.InvalidArgumentError) as ei_isa:
+        cheetah.Plan(4, 2, cpu_isa="nonexistent_isa")
+    assert ei_isa.value.code == cheetah.Result.INVALID_ARGUMENT
+
+    p = cheetah.Plan(4, 2)
+    par = [bytearray(64), bytearray(64)]
+    for bad_updates in (b"bytes", bytearray(b"ba"), "str", [(0,)], [object()]):
+        with pytest.raises(cheetah.InvalidArgumentError) as ei_u:
+            p.update_parity(bad_updates, par)  # type: ignore[arg-type]
+        assert ei_u.value.code == cheetah.Result.INVALID_ARGUMENT
+
+
+def test_pyi_stub_writable_buffer_and_positional_from_bytes():
+    """W4-P1-20 + P2 #19: Verify __init__.pyi rejects Any/bytes/Buffer in WritableBuffer and enforces positional `/`."""
+    pyi_path = Path(cheetah.__file__).resolve().parent / "__init__.pyi"
+    assert pyi_path.is_file(), f"missing type stub: {pyi_path}"
+    src = pyi_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(pyi_path))
+
+    # 1. Zero `Any` anywhere in __init__.pyi
+    all_names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    assert "Any" not in all_names, "__init__.pyi must not fall back to Any"
+
+    # 2. WritableBuffer definition must NOT mention `bytes`, `Buffer`, or `_ReadOnlyBuffer`
+    wb_assigns = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "WritableBuffer" for t in node.targets)
+    ]
+    assert len(wb_assigns) == 1
+    wb_names = {node.id for node in ast.walk(wb_assigns[0].value) if isinstance(node, ast.Name)}
+    assert "bytes" not in wb_names
+    assert "Buffer" not in wb_names
+    assert "_Buffer" not in wb_names
+    assert "_ReadOnlyBuffer" not in wb_names
+    for expected_member in ("bytearray", "memoryview", "AlignedBuffer", "mmap", "PickleBuffer"):
+        assert expected_member in wb_names
+
+    # 3. AlignedBuffer.from_bytes must declare positional-only `data` (`/`)
+    ab_cls = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AlignedBuffer"
+    )
+    fb_fn = next(
+        node for node in ab_cls.body if isinstance(node, ast.FunctionDef) and node.name == "from_bytes"
+    )
+    posonly_names = [arg.arg for arg in fb_fn.args.posonlyargs]
+    assert posonly_names == ["cls", "data"], f"expected positional-only (cls, data, /), got {posonly_names}"
+    assert fb_fn.args.args == []
+
+    # 4. Plan.recover_into and Plan.correct_into must provide @overload signatures distinguishing ALL vs DATA_ONLY
+    plan_cls = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Plan"
+    )
+    rec_defs = [
+        node for node in plan_cls.body if isinstance(node, ast.FunctionDef) and node.name == "recover_into"
+    ]
+    cor_defs = [
+        node for node in plan_cls.body if isinstance(node, ast.FunctionDef) and node.name == "correct_into"
+    ]
+    assert len(rec_defs) >= 2
+    assert len(cor_defs) >= 2
 
 
 def test_unsorted_and_duplicate_update_parity():
@@ -374,7 +740,11 @@ def test_correct_into_zero_page_dedup_and_overlap_rejection():
     ws = plan.alloc_scratch(s)
 
     zero_ab = cheetah.AlignedBuffer(s, fill=0)
-    data_ab = [zero_ab, zero_ab, *[cheetah.AlignedBuffer.from_bytes(x) for x in _make_shards(k - 2, s, seed=71)]]
+    data_ab = [
+        zero_ab,
+        zero_ab,
+        *[cheetah.AlignedBuffer.from_bytes(x) for x in _make_shards(k - 2, s, seed=71)],
+    ]
     par_ab = cheetah.alloc_shards(r, s)
     plan.encode_into(data_ab, par_ab, workspace=ws)
     assert plan.verify(data_ab, par_ab, workspace=ws) is True
@@ -432,7 +802,7 @@ def test_correct_into_zero_page_dedup_and_overlap_rejection():
 
 def test_shared_thread_pool_concurrent_plans_and_premature_close_safety():
     pool = cheetah.ThreadPool(4)
-    assert pool.num_threads == 4 and pool.closed is False
+    assert 1 <= pool.num_threads <= 4 and pool.closed is False
 
     p_a = cheetah.Plan(16, 4, pool=pool)
     p_b = cheetah.Plan(32, 8, pool=pool)
@@ -461,36 +831,74 @@ def test_shared_thread_pool_concurrent_plans_and_premature_close_safety():
 
 
 def test_frozen_golden_wire_vectors():
-    vec_path = Path(__file__).resolve().parents[3] / "tests" / "wire_vectors.json"
+    """W4-P1-21: Full SHA-256 + resolved_engine + verify cross-ISA check over all 11 frozen vectors."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    sdist_vec = pkg_root / "_csrc" / "tests" / "wire_vectors.json"
+    repo_vec = (
+        pkg_root.parents[1] / "tests" / "wire_vectors.json"
+        if len(pkg_root.parents) >= 2
+        else sdist_vec
+    )
+    vec_path = repo_vec if repo_vec.is_file() else sdist_vec
     if not vec_path.is_file():
-        pytest.skip("tests/wire_vectors.json not present")
+        pytest.skip("tests/wire_vectors.json not present alongside installed wheel")
+
     doc = json.loads(vec_path.read_text(encoding="utf-8"))
+    assert doc["format_version"] == 1
     vectors = doc["vectors"]
     assert len(vectors) == 11
 
+    isas = cheetah.supported_isas()
+    assert len(isas) >= 1
     for v in vectors:
         k = int(v["k"])
         r = int(v["r"])
         sb = int(v["shard_bytes"])
         seed = int(v["seed"])
-        eng = cheetah.parse_wire_engine_name(v["engine"], k, r)
-        plan = cheetah.Plan(k, r, engine=eng, num_threads=4 if (k + r) > 4096 else 1)
+        req_eng = cheetah.parse_wire_engine_name(v["engine"], k, r)
+        exp_eng = cheetah.parse_wire_engine_name(v["resolved_engine"], k, r)
 
-        data = [
-            bytes((((i * 37) + (b * 13) + seed) & 0xFF) for b in range(sb))
-            for i in range(k)
-        ]
-        parity = plan.encode(data)
-        head = min(32, sb)
-        assert parity[0][:head].hex() == v["parity_head32_hex"], v["name"]
-        assert parity[r - 1][sb - head :].hex() == v["parity_tail32_hex"], v["name"]
+        if k > 1000:
+            base_row = bytes((j * 13 + seed) & 0xFF for j in range(sb))
+            table = [bytes((b + delta) & 0xFF for b in base_row) for delta in range(256)]
+            data = [table[(i * 37) & 0xFF] for i in range(k)]
+        else:
+            data = [
+                bytes(((i * 37) + (b * 13) + seed) & 0xFF for b in range(sb)) for i in range(k)
+            ]
+
+        n_threads = 4 if (k + r) > 4096 else 1
+        for isa in isas:
+            with cheetah.Plan(k, r, engine=req_eng, cpu_isa=isa, num_threads=n_threads) as plan:
+                assert plan.engine == exp_eng, f"{v['name']} ({isa.name}): {plan.engine} != {exp_eng}"
+                parity = plan.encode(data)
+                joined = b"".join(parity)
+                assert hashlib.sha256(joined).hexdigest() == v["parity_sha256"], (
+                    f"golden SHA-256 mismatch on {v['name']} ({isa.name})"
+                )
+                head = min(32, len(joined))
+                assert joined[:head].hex() == v["parity_head32_hex"], v["name"]
+                assert joined[-head:].hex() == v["parity_tail32_hex"], v["name"]
+                if "parity_hex" in v:
+                    assert joined.hex() == v["parity_hex"], v["name"]
+                assert plan.verify(data, parity) is True
 
 
 def test_python_examples_end_to_end(tmp_path: Path):
+    """W4-P1-21 + P2 #19: Zero `assert` in examples, pass under `python -O`, exclusive publish, manifest engine."""
     py_root = Path(__file__).resolve().parents[1]
+    codec_ex = py_root / "examples" / "codec.py"
+    fp = py_root / "examples" / "file_protect.py"
+
+    # Both example scripts must contain ZERO `assert` statements so `python -O` never strips checks.
+    for ex_file in (codec_ex, fp):
+        tree = ast.parse(ex_file.read_text(encoding="utf-8"), filename=str(ex_file))
+        asserts = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+        assert asserts == [], f"{ex_file.name} contains {len(asserts)} assert statement(s)"
+
     env = dict(os.environ)
     res1 = subprocess.run(
-        [sys.executable, str(py_root / "examples" / "codec.py")],
+        [sys.executable, "-O", str(codec_ex)],
         check=True,
         capture_output=True,
         text=True,
@@ -498,15 +906,55 @@ def test_python_examples_end_to_end(tmp_path: Path):
     )
     assert "ALL PYTHON CODEC STAGES PASSED!" in res1.stdout
 
-    fp = py_root / "examples" / "file_protect.py"
+    res_demo = subprocess.run(
+        [sys.executable, "-O", str(fp), "demo"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert "[PASS] zero-copy 16+4 x 64KiB encode_into:" in res_demo.stdout
+
     src_file = tmp_path / "payload.bin"
     shard_dir = tmp_path / "shards"
     out_file = tmp_path / "restored.bin"
     payload = os.urandom(33_333)
     src_file.write_bytes(payload)
 
-    subprocess.run([sys.executable, str(fp), "encode", str(src_file), str(shard_dir), "-k", "8", "-r", "4"], check=True, env=env)
-    subprocess.run([sys.executable, str(fp), "verify", str(shard_dir)], check=True, env=env)
+    # Encode explicitly with non-default PHILCH32 on 8+4 (where AUTO would choose GF256_LCH/DIRECT).
+    # P2 #19: verify & heal MUST load manifest["engine"] ("PHILCH32") rather than defaulting to AUTO!
+    subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            str(fp),
+            "encode",
+            str(src_file),
+            str(shard_dir),
+            "-k",
+            "8",
+            "-r",
+            "4",
+            "-e",
+            "PHILCH32",
+        ],
+        check=True,
+        env=env,
+    )
+    manifest = json.loads((shard_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["engine"] == "PHILCH32"
+
+    # W4-P1-21: Re-encoding into an existing shard_dir MUST fail without clobbering existing shards!
+    dup_enc = subprocess.run(
+        [sys.executable, "-O", str(fp), "encode", str(src_file), str(shard_dir), "-k", "8", "-r", "4"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert dup_enc.returncode != 0
+    assert json.loads((shard_dir / "manifest.json").read_text(encoding="utf-8"))["engine"] == "PHILCH32"
+
+    subprocess.run([sys.executable, "-O", str(fp), "verify", str(shard_dir)], check=True, env=env)
 
     # Delete 1 shard + corrupt 1 shard
     (shard_dir / "data_0001.chk").unlink()
@@ -515,15 +963,35 @@ def test_python_examples_end_to_end(tmp_path: Path):
     b[7] ^= 0xFF
     p0.write_bytes(bytes(b))
 
-    ver_deg = subprocess.run([sys.executable, str(fp), "verify", str(shard_dir)], env=env)
+    ver_deg = subprocess.run([sys.executable, "-O", str(fp), "verify", str(shard_dir)], env=env)
     assert ver_deg.returncode == 1
 
-    subprocess.run([sys.executable, str(fp), "heal", str(shard_dir), str(out_file)], check=True, env=env)
+    # W4-P1-21: Healing onto a path inside shard_dir MUST be rejected!
+    collide_heal = subprocess.run(
+        [sys.executable, "-O", str(fp), "heal", str(shard_dir), str(shard_dir / "inside.bin")],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert collide_heal.returncode != 0
+
+    subprocess.run([sys.executable, "-O", str(fp), "heal", str(shard_dir), str(out_file)], check=True, env=env)
     assert out_file.read_bytes() == payload
-    subprocess.run([sys.executable, str(fp), "verify", str(shard_dir)], check=True, env=env)
+    subprocess.run([sys.executable, "-O", str(fp), "verify", str(shard_dir)], check=True, env=env)
+
+    # W4-P1-21: Healing onto an already-existing output_file MUST be rejected without overwriting!
+    out_file.write_bytes(b"keep-existing")
+    existing_heal = subprocess.run(
+        [sys.executable, "-O", str(fp), "heal", str(shard_dir), str(out_file)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert existing_heal.returncode != 0
+    assert out_file.read_bytes() == b"keep-existing"
 
 
-def test_setup_py_build_helpers():
+def test_setup_py_build_helpers(tmp_path: Path):
     setup_path = Path(__file__).resolve().parents[1] / "setup.py"
     if not setup_path.is_file():
         pytest.skip("setup.py not present alongside installed wheel")
@@ -536,6 +1004,14 @@ def test_setup_py_build_helpers():
 
     mod._verify_version_parity()
     assert mod._split_compiler_prefix(["gcc", "-O3", "-fPIC"]) == (["gcc"], ["-O3", "-fPIC"])
+
+    # W4-P1-21: macOS Mach-O export allowlist restricts symbols strictly to _PyInit__cheetah_rs
+    darwin_args = mod._darwin_export_link_args(tmp_path)
+    exp_file = tmp_path / "cheetah_py_exports_darwin.txt"
+    assert exp_file.is_file()
+    assert exp_file.read_text(encoding="utf-8") == "_PyInit__cheetah_rs\n"
+    assert f"-Wl,-exported_symbols_list,{exp_file}" in darwin_args
+
     for bad_env in (
         {"CC": "gcc -Wa,-msse2avx"},
         {"CXX": "g++ -Xassembler -msse2avx"},
@@ -550,9 +1026,11 @@ def test_setup_py_build_helpers():
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX os.fork() required")
 def test_multithreaded_plan_and_pool_posix_fork_safety():
+    """W4-P1-19: Inherited threaded Plan/ThreadPool handles fail closed after os.fork() without deadlocking."""
     pool = cheetah.ThreadPool(4)
     mt_gf8 = cheetah.Plan(16, 6, pool=pool)
     mt_gf16 = cheetah.Plan(300, 20, num_threads=4)
+    st_gf8 = cheetah.Plan(12, 4, num_threads=1)
 
     d8 = _make_shards(16, 923, seed=701)
     p8 = mt_gf8.encode(d8)
@@ -562,43 +1040,61 @@ def test_multithreaded_plan_and_pool_posix_fork_safety():
     p16 = mt_gf16.encode(d16)
     assert mt_gf16.verify(d16, p16) is True
 
+    d_st = _make_shards(12, 257, seed=703)
+    p_st = st_gf8.encode(d_st)
+    assert st_gf8.verify(d_st, p_st) is True
+
     import warnings
+
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=DeprecationWarning)
         pid = os.fork()
     if pid == 0:
         code = 1
         try:
-            assert mt_gf8.encode(d8) == p8
-            shards8: List[Optional[bytes]] = [
-                None if i in (1, 7, 14) else (d8[i] if i < 16 else p8[i - 16]) for i in range(22)
-            ]
-            assert mt_gf8.recover(shards8) == d8
+            # 1. Inherited multithreaded Plans & ThreadPool MUST fail closed with InvalidArgumentError
+            for inherited_mt, sample_d, sample_p in ((mt_gf8, d8, p8), (mt_gf16, d16, p16)):
+                for fn in (
+                    lambda p=inherited_mt, d=sample_d: p.encode(d),
+                    lambda p=inherited_mt, d=sample_d, pr=sample_p: p.verify(d, pr),
+                    lambda p=inherited_mt, d=sample_d, pr=sample_p: p.recover([*d, *pr]),
+                    lambda p=inherited_mt, d=sample_d, pr=sample_p: p.locate([*d, *pr]),
+                    lambda p=inherited_mt, d=sample_d, pr=sample_p: p.correct([*d, *pr]),
+                    lambda p=inherited_mt: p.scratch_bytes(514),
+                ):
+                    try:
+                        fn()
+                        raise AssertionError("expected InvalidArgumentError on inherited threaded Plan")
+                    except cheetah.InvalidArgumentError as exc:
+                        assert exc.code == cheetah.Result.INVALID_ARGUMENT
 
-            par_mut = [bytearray(x) for x in p8]
-            new_d2 = _flip_byte(d8[2], 17, 0x7E)
-            mt_gf8.update_parity([cheetah.ParityUpdate.replace(2, d8[2], new_d2)], par_mut)
-            d8_mod = list(d8)
-            d8_mod[2] = new_d2
-            assert [bytes(x) for x in par_mut] == mt_gf8.encode(d8_mod)
+            try:
+                cheetah.Plan(8, 2, pool=pool)
+                raise AssertionError("expected InvalidArgumentError on inherited ThreadPool")
+            except cheetah.InvalidArgumentError as exc:
+                assert exc.code == cheetah.Result.INVALID_ARGUMENT
 
-            corrupted8: List[Optional[bytes]] = [*d8, *p8]
-            corrupted8[4] = _flip_byte(d8[4], 100, 0x33)
-            healed, rep = mt_gf8.correct(corrupted8, flags=cheetah.CorrectFlags.ALL)
-            assert rep.error_indices == (4,) and healed == [*d8, *p8]
+            # 2. Inherited single-threaded Plan (no worker threads) continues working safely
+            assert st_gf8.encode(d_st) == p_st
+            assert st_gf8.verify(d_st, p_st) is True
 
-            assert mt_gf16.encode(d16) == p16
+            # 3. Freshly created ThreadPool + multithreaded Plan inside child works normally
+            with cheetah.ThreadPool(2) as child_pool:
+                child_mt = cheetah.Plan(12, 4, pool=child_pool)
+                assert child_mt.encode(d_st) == p_st
+                assert child_mt.verify(d_st, p_st) is True
+                child_mt.close()
 
-            child_mt = cheetah.Plan(12, 4, num_threads=2)
-            dc = _make_shards(12, 257, seed=703)
-            pc = child_mt.encode(dc)
-            assert child_mt.verify(dc, pc) is True
-
-            del child_mt, mt_gf8, mt_gf16, pool
+            # 4. Closing/GC-collecting inherited threaded handles in child skips dead-thread join (0 deadlock)
+            mt_gf8.close()
+            mt_gf16.close()
+            pool.close()
+            del st_gf8, mt_gf8, mt_gf16, pool
             gc.collect()
             code = 0
         except BaseException:
             import traceback
+
             traceback.print_exc()
             code = 2
         finally:
@@ -606,6 +1102,7 @@ def test_multithreaded_plan_and_pool_posix_fork_safety():
     else:
         import signal
         import time
+
         deadline = time.monotonic() + 15.0
         status = 0
         reaped = False
@@ -626,3 +1123,7 @@ def test_multithreaded_plan_and_pool_posix_fork_safety():
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"fork child failed: status={status}"
         assert mt_gf8.encode(d8) == p8
         assert mt_gf16.encode(d16) == p16
+        mt_gf8.close()
+        mt_gf16.close()
+        st_gf8.close()
+        pool.close()

@@ -272,18 +272,23 @@ inline uint32_t compute_direct_active_threads(uint32_t K,
 }
 
 template <typename Fn>
+CHEETAH_NOINLINE void portable_invoke_1t_range(Fn& fn, size_t off, size_t len) {
+    fn(off, len);
+}
+
+template <typename Fn>
 void run_stripe_parallel(size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
     if (shard_bytes == 0u) return;
     const size_t num_stripes = shard_bytes / 64u;
     if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u) {
-        fn(size_t{0}, shard_bytes);
+        portable_invoke_1t_range(fn, size_t{0}, shard_bytes);
         return;
     }
     pool->dispatch_shard_chunk_parallel(num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
         if (sb < se) fn(sb * 64u, (se - sb) * 64u);
     });
     if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
-        fn(num_stripes * 64u, tail);
+        portable_invoke_1t_range(fn, num_stripes * 64u, tail);
     }
 }
 
@@ -297,14 +302,14 @@ void run_direct_matmul_parallel(uint32_t K,
     const size_t num_stripes = shard_bytes / 64u;
     const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool, num_dst);
     if (!pool || active_t <= 1u || num_stripes <= 1u) {
-        fn(size_t{0}, shard_bytes);
+        portable_invoke_1t_range(fn, size_t{0}, shard_bytes);
         return;
     }
     pool->dispatch_subset_chunks(num_stripes, active_t, [&](uint32_t, size_t sb, size_t se) {
         if (sb < se) fn(sb * 64u, (se - sb) * 64u);
     });
     if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
-        fn(num_stripes * 64u, tail);
+        portable_invoke_1t_range(fn, num_stripes * 64u, tail);
     }
 }
 
@@ -413,11 +418,15 @@ bool gf65536_invert_matrix(uint16_t* mat, uint16_t* inv, uint32_t dim, uint8_t a
 // ============================================================================
 
 class PortableDirectGF256 final : public IErasureCodec {
+    bool valid_ = true;
 public:
+    bool init_valid() const noexcept override { return valid_ && kt_ != nullptr; }
+
     PortableDirectGF256(const ScheduleConfig& sc, const PortableKernelTable* kt)
         : cfg_(sc), kt_(kt) {
-        if (sc.N == 0u || sc.K == 0u || sc.K > sc.N || sc.N > 256u) {
-            throw std::invalid_argument("PortableDirectGF256 requires 1 <= K <= N <= 256");
+        if (!kt_ || sc.N == 0u || sc.K == 0u || sc.K > sc.N || sc.N > 256u) {
+            valid_ = false;
+            return;
         }
         cfg_.M = sc.N - sc.K;
         cfg_.family = CodecFamily::Regime0_AffineGFNI;
@@ -584,6 +593,15 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
+        return exec_repair_pd8(shards, erased_mask, shard_bytes, workspace, pool, mode);
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_repair_pd8(uint8_t* const* shards,
+                                                 const uint8_t* erased_mask,
+                                                 size_t shard_bytes,
+                                                 CodecWorkspace& workspace,
+                                                 PinnedThreadPool* pool,
+                                                 DecodeMode mode) const {
         if (!shards || !erased_mask) return CodecStatus::InvalidArguments;
         if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
             return CodecStatus::InvalidArguments;
@@ -1165,6 +1183,14 @@ public:
                                        size_t slice_bytes,
                                        CodecWorkspace&,
                                        PinnedThreadPool* pool) const override {
+        return exec_zero_null_pd8(data_shards, byte_offset, parity_out, slice_bytes, pool);
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_zero_null_pd8(const void* const* data_shards,
+                                                    size_t byte_offset,
+                                                    uint8_t* const* parity_out,
+                                                    size_t slice_bytes,
+                                                    PinnedThreadPool* pool) const {
         size_t slice_end = 0u;
         if ((byte_offset & 63u) != 0u ||
             !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
@@ -1283,11 +1309,15 @@ private:
 // ============================================================================
 
 class PortableDirectGF65536 final : public IErasureCodec {
+    bool valid_ = true;
 public:
+    bool init_valid() const noexcept override { return valid_ && kt_ != nullptr; }
+
     PortableDirectGF65536(const ScheduleConfig& sc, const PortableKernelTable* kt)
         : cfg_(sc), kt_(kt) {
-        if (sc.N == 0u || sc.K == 0u || sc.K > sc.N || sc.N > 65536u) {
-            throw std::invalid_argument("PortableDirectGF65536 requires 1 <= K <= N <= 65536");
+        if (!kt_ || sc.N == 0u || sc.K == 0u || sc.K > sc.N || sc.N > 65536u) {
+            valid_ = false;
+            return;
         }
         alpha_ = gf65536_is_valid_alpha(sc.basis.tower_alpha) ? sc.basis.tower_alpha : kDefaultTowerAlpha;
         planar_ = sc.use_planar_layout;
@@ -1492,6 +1522,15 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool,
                        DecodeMode mode) const override {
+        return exec_repair_pd16(shards, erased_mask, shard_bytes, workspace, pool, mode);
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_repair_pd16(uint8_t* const* shards,
+                                                  const uint8_t* erased_mask,
+                                                  size_t shard_bytes,
+                                                  CodecWorkspace& workspace,
+                                                  PinnedThreadPool* pool,
+                                                  DecodeMode mode) const {
         if ((shard_bytes & 1u) != 0u || !shards || !erased_mask) return CodecStatus::InvalidArguments;
         if (mode != DecodeMode::RecoverAllErased && mode != DecodeMode::RecoverDataOnly) {
             return CodecStatus::InvalidArguments;
@@ -2353,11 +2392,15 @@ private:
 // ============================================================================
 
 class PortableLCHGF256 final : public IErasureCodec {
+    bool valid_ = true;
 public:
+    bool init_valid() const noexcept override { return valid_ && kt_ != nullptr; }
+
     PortableLCHGF256(const ScheduleConfig& sc, const PortableKernelTable* kt)
         : cfg_(sc), kt_(kt) {
-        if (sc.N == 0u || sc.K == 0u || sc.K > sc.N || sc.N > kOrder8) {
-            throw std::invalid_argument("PortableLCHGF256 requires 1 <= K <= N <= 256");
+        if (!kt_ || sc.N == 0u || sc.K == 0u || sc.K > sc.N || sc.N > kOrder8) {
+            valid_ = false;
+            return;
         }
         cfg_.M = sc.N - sc.K;
         cfg_.family = CodecFamily::Regime1_LCH_GF256;
@@ -2374,7 +2417,7 @@ public:
         if (sc.basis.gl8_conjugation != 0u && sc.basis.gl8_conjugation != kGF256AffineIdentity) {
             gl8_fwd_ = sc.basis.gl8_conjugation;
             if (!gf256_affine_invert(gl8_fwd_, gl8_inv_)) {
-                throw std::invalid_argument("PortableLCHGF256: singular gl8_conjugation");
+                valid_ = false; return;
             }
             has_gl8_ = true;
         }
@@ -3707,7 +3750,7 @@ private:
     }
 
     template <typename TileFn>
-    CodecStatus run_tiles(size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool, TileFn&& fn) const {
+    CHEETAH_NOINLINE CodecStatus run_tiles(size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool, TileFn&& fn) const {
         const size_t meta = align64(4096u);
         const size_t rows = slab_rows();
         size_t min_raw = 0u, min_sb = 0u, min_need = 0u;
@@ -4654,11 +4697,15 @@ private:
 // ============================================================================
 
 class PortableTowerLCH final : public IErasureCodec {
+    bool valid_ = true;
 public:
+    bool init_valid() const noexcept override { return valid_ && kt_ != nullptr; }
+
     PortableTowerLCH(const ScheduleConfig& sc, const PortableKernelTable* kt)
         : cfg_(sc), kt_(kt) {
-        if (sc.N == 0u || sc.K == 0u || sc.K > sc.N || sc.N > kOrder16) {
-            throw std::invalid_argument("PortableTowerLCH requires 1 <= K <= N <= 65536");
+        if (!kt_ || sc.N == 0u || sc.K == 0u || sc.K > sc.N || sc.N > kOrder16) {
+            valid_ = false;
+            return;
         }
         cfg_.M = sc.N - sc.K;
         cfg_.family = CodecFamily::Regime2B_TowerLCH;
@@ -4674,7 +4721,7 @@ public:
         if (sc.basis.gl8_conjugation != 0u && sc.basis.gl8_conjugation != kGF256AffineIdentity) {
             gl8_fwd_ = sc.basis.gl8_conjugation;
             if (!gf256_affine_invert(gl8_fwd_, gl8_inv_)) {
-                throw std::invalid_argument("PortableLCHGF256: singular gl8_conjugation");
+                valid_ = false; return;
             }
             has_gl8_ = true;
         }
@@ -5160,6 +5207,16 @@ public:
                              bool& out_match,
                              PinnedThreadPool* pool,
                              bool prevalidated = false) const override {
+        return exec_check_ptlch(original_data, recovery_data, shard_bytes, workspace, out_match, pool, prevalidated);
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_check_ptlch(const void* const* original_data,
+                                                  const void* const* recovery_data,
+                                                  size_t shard_bytes,
+                                                  CodecWorkspace& workspace,
+                                                  bool& out_match,
+                                                  PinnedThreadPool* pool,
+                                                  bool prevalidated) const {
         out_match = false;
         if ((shard_bytes & 1u) != 0u || !original_data || !recovery_data) {
             return CodecStatus::InvalidArguments;
@@ -5748,7 +5805,7 @@ private:
     }
 
     template <typename TileFn>
-    CodecStatus run_tiles(size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool, TileFn&& fn) const {
+    CHEETAH_NOINLINE CodecStatus run_tiles(size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool, TileFn&& fn) const {
         const size_t meta = meta_bytes();
         const size_t rows = slab_rows();
         size_t min_raw = 0u, min_sb = 0u, min_need = 0u;
@@ -7123,25 +7180,36 @@ std::unique_ptr<IErasureCodec> make_portable_codec(const ScheduleConfig& sc,
                                                    CheetahCpuIsa isa) {
     const PortableKernelTable* kt = get_portable_kernels_for_isa(isa);
     if (!kt) {
-        throw std::invalid_argument("Requested portable CPU ISA is not compiled for this target");
+        return nullptr;
     }
+    std::unique_ptr<IErasureCodec> codec;
     switch (sc.family) {
         case CodecFamily::Regime0_AffineGFNI:
             if (sc.N <= 256u && sc.symbol_bits != 16u) {
-                return std::make_unique<PortableDirectGF256>(sc, kt);
+                codec.reset(new (std::nothrow) PortableDirectGF256(sc, kt));
+            } else {
+                codec.reset(new (std::nothrow) PortableDirectGF65536(sc, kt));
             }
-            return std::make_unique<PortableDirectGF65536>(sc, kt);
+            break;
         case CodecFamily::Regime1_LCH_GF256:
-            return std::make_unique<PortableLCHGF256>(sc, kt);
+            codec.reset(new (std::nothrow) PortableLCHGF256(sc, kt));
+            break;
         case CodecFamily::Regime2B_TowerLCH:
             if (sc.N > 65536u || sc.symbol_bits == 32u) {
-                return std::make_unique<Regime2BTowerLCH32>(
-                    sc, kt->r2b32, /*allow_parent_bump=*/true, /*max_capacity=*/16777216u);
+                if (!kt->r2b32) return nullptr;
+                codec.reset(new (std::nothrow) Regime2BTowerLCH32(
+                    sc, kt->r2b32, /*allow_parent_bump=*/true, /*max_capacity=*/16777216u));
+            } else {
+                codec.reset(new (std::nothrow) PortableTowerLCH(sc, kt));
             }
-            return std::make_unique<PortableTowerLCH>(sc, kt);
+            break;
         default:
-            throw std::invalid_argument("Unsupported codec family for portable backend");
+            return nullptr;
     }
+    if (!codec || !codec->init_valid()) {
+        return nullptr;
+    }
+    return codec;
 }
 
 }  // namespace cheetah_core::portable

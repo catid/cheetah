@@ -3149,9 +3149,6 @@ struct PortableKernelImpl {
         nullptr,
         nullptr,
         nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
     };
 #endif
 

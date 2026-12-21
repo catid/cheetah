@@ -340,7 +340,6 @@ std::string to_lower_ascii(std::string_view sv) {
 }
 
 constexpr CheetahEngine kCliEngineTowerAlias = static_cast<CheetahEngine>(0x7Fu);
-constexpr CheetahResult kCliParityMismatch = static_cast<CheetahResult>(-99);
 
 inline CheetahEngine normalize_cli_engine(CheetahEngine eng, uint32_t k, uint32_t r) noexcept {
     if (eng == kCliEngineTowerAlias) {
@@ -448,16 +447,60 @@ inline size_t cli_scratch_or_zero(const CheetahPlan* plan, size_t sb, uint32_t o
     return (cheetah_plan_scratch_bytes(plan, sb, op_mask, 0u, &out) == CHEETAH_SUCCESS) ? out : 0u;
 }
 
+struct CliStageBuffers {
+    std::vector<void*> shards_mut;
+    std::vector<const void*> shards_ro;
+    std::vector<uint8_t> erased;
+
+    explicit CliStageBuffers(size_t n)
+        : shards_mut(n, nullptr), shards_ro(n, nullptr), erased(n, 0u) {}
+};
+
 inline CheetahResult cli_plan_verify(const CheetahPlan* plan,
                                      size_t sb,
                                      const void* const* orig,
                                      const void* const* rec,
                                      void* ws,
-                                     size_t ws_bytes) noexcept {
+                                     size_t ws_bytes,
+                                     bool& out_valid) noexcept {
     uint8_t valid = 0u;
     const CheetahResult rc = cheetah_plan_verify(plan, sb, orig, rec, &valid, ws, ws_bytes);
-    if (rc != CHEETAH_SUCCESS) return rc;
-    return (valid != 0u) ? CHEETAH_SUCCESS : kCliParityMismatch;
+    out_valid = (rc == CHEETAH_SUCCESS) && (valid != 0u);
+    return rc;
+}
+
+inline CheetahResult cli_plan_decode_staged(const CheetahPlan* plan,
+                                            size_t sb,
+                                            const void* const* orig,
+                                            const void* const* rec,
+                                            void* const* out_orig,
+                                            void* const* out_rec,
+                                            uint32_t flags,
+                                            void* ws,
+                                            size_t ws_bytes,
+                                            CliStageBuffers& stg) noexcept {
+    const uint32_t k = cheetah_plan_original_count(plan);
+    const uint32_t r = cheetah_plan_recovery_count(plan);
+    for (uint32_t i = 0u; i < k; ++i) {
+        if (orig && orig[i]) {
+            stg.shards_mut[i] = const_cast<void*>(orig[i]);
+            stg.erased[i] = 0u;
+        } else {
+            stg.erased[i] = 1u;
+            stg.shards_mut[i] = out_orig ? out_orig[i] : nullptr;
+        }
+    }
+    for (uint32_t j = 0u; j < r; ++j) {
+        const size_t idx = static_cast<size_t>(k) + j;
+        if (rec && rec[j]) {
+            stg.shards_mut[idx] = const_cast<void*>(rec[j]);
+            stg.erased[idx] = 0u;
+        } else {
+            stg.erased[idx] = 1u;
+            stg.shards_mut[idx] = ((flags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[j] : nullptr;
+        }
+    }
+    return cheetah_plan_recover(plan, sb, stg.shards_mut.data(), stg.erased.data(), flags, ws, ws_bytes);
 }
 
 inline CheetahResult cli_plan_decode_ex(const CheetahPlan* plan,
@@ -469,28 +512,45 @@ inline CheetahResult cli_plan_decode_ex(const CheetahPlan* plan,
                                         uint32_t flags,
                                         void* ws,
                                         size_t ws_bytes) {
+    CliStageBuffers stg(static_cast<size_t>(cheetah_plan_original_count(plan)) +
+                        cheetah_plan_recovery_count(plan));
+    return cli_plan_decode_staged(plan, sb, orig, rec, out_orig, out_rec, flags, ws, ws_bytes, stg);
+}
+
+inline CheetahResult cli_plan_locate_staged(const CheetahPlan* plan,
+                                            size_t sb,
+                                            const void* const* orig,
+                                            const void* const* rec,
+                                            CheetahErrorReport* rep,
+                                            void* ws,
+                                            size_t ws_bytes,
+                                            CliStageBuffers& stg) noexcept {
     const uint32_t k = cheetah_plan_original_count(plan);
     const uint32_t r = cheetah_plan_recovery_count(plan);
-    std::vector<void*> shards(static_cast<size_t>(k) + r, nullptr);
-    std::vector<uint8_t> erased(static_cast<size_t>(k) + r, 0u);
+    bool any_erased = false;
     for (uint32_t i = 0u; i < k; ++i) {
         if (orig && orig[i]) {
-            shards[i] = const_cast<void*>(orig[i]);
+            stg.shards_ro[i] = orig[i];
+            stg.erased[i] = 0u;
         } else {
-            erased[i] = 1u;
-            shards[i] = out_orig ? out_orig[i] : nullptr;
+            stg.shards_ro[i] = nullptr;
+            stg.erased[i] = 1u;
+            any_erased = true;
         }
     }
     for (uint32_t j = 0u; j < r; ++j) {
         const size_t idx = static_cast<size_t>(k) + j;
         if (rec && rec[j]) {
-            shards[idx] = const_cast<void*>(rec[j]);
+            stg.shards_ro[idx] = rec[j];
+            stg.erased[idx] = 0u;
         } else {
-            erased[idx] = 1u;
-            shards[idx] = ((flags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[j] : nullptr;
+            stg.shards_ro[idx] = nullptr;
+            stg.erased[idx] = 1u;
+            any_erased = true;
         }
     }
-    return cheetah_plan_recover(plan, sb, shards.data(), erased.data(), flags, ws, ws_bytes);
+    return cheetah_plan_locate(plan, sb, stg.shards_ro.data(), any_erased ? stg.erased.data() : nullptr,
+                               rep, ws, ws_bytes);
 }
 
 inline CheetahResult cli_plan_locate_4arr(const CheetahPlan* plan,
@@ -500,22 +560,48 @@ inline CheetahResult cli_plan_locate_4arr(const CheetahPlan* plan,
                                           CheetahErrorReport* rep,
                                           void* ws,
                                           size_t ws_bytes) {
+    CliStageBuffers stg(static_cast<size_t>(cheetah_plan_original_count(plan)) +
+                        cheetah_plan_recovery_count(plan));
+    return cli_plan_locate_staged(plan, sb, orig, rec, rep, ws, ws_bytes, stg);
+}
+
+inline CheetahResult cli_plan_correct_staged(const CheetahPlan* plan,
+                                             size_t sb,
+                                             void* const* orig,
+                                             void* const* rec,
+                                             void* const* out_orig,
+                                             void* const* out_rec,
+                                             uint32_t cflags,
+                                             CheetahErrorReport* rep,
+                                             void* ws,
+                                             size_t ws_bytes,
+                                             CliStageBuffers& stg) noexcept {
     const uint32_t k = cheetah_plan_original_count(plan);
     const uint32_t r = cheetah_plan_recovery_count(plan);
-    std::vector<const void*> shards(static_cast<size_t>(k) + r, nullptr);
-    std::vector<uint8_t> erased(static_cast<size_t>(k) + r, 0u);
     bool any_erased = false;
     for (uint32_t i = 0u; i < k; ++i) {
-        if (orig && orig[i]) shards[i] = orig[i];
-        else { erased[i] = 1u; any_erased = true; }
+        if (orig && orig[i]) {
+            stg.shards_mut[i] = orig[i];
+            stg.erased[i] = 0u;
+        } else {
+            stg.erased[i] = 1u;
+            any_erased = true;
+            stg.shards_mut[i] = out_orig ? out_orig[i] : nullptr;
+        }
     }
     for (uint32_t j = 0u; j < r; ++j) {
         const size_t idx = static_cast<size_t>(k) + j;
-        if (rec && rec[j]) shards[idx] = rec[j];
-        else { erased[idx] = 1u; any_erased = true; }
+        if (rec && rec[j]) {
+            stg.shards_mut[idx] = rec[j];
+            stg.erased[idx] = 0u;
+        } else {
+            stg.erased[idx] = 1u;
+            any_erased = true;
+            stg.shards_mut[idx] = ((cflags & CHEETAH_CORRECT_ALL) != 0u && out_rec) ? out_rec[j] : nullptr;
+        }
     }
-    return cheetah_plan_locate(plan, sb, shards.data(), any_erased ? erased.data() : nullptr,
-                               rep, ws, ws_bytes);
+    return cheetah_plan_correct(plan, sb, stg.shards_mut.data(), any_erased ? stg.erased.data() : nullptr,
+                                cflags, rep, ws, ws_bytes);
 }
 
 inline CheetahResult cli_plan_correct_4arr(const CheetahPlan* plan,
@@ -528,32 +614,9 @@ inline CheetahResult cli_plan_correct_4arr(const CheetahPlan* plan,
                                            CheetahErrorReport* rep,
                                            void* ws,
                                            size_t ws_bytes) {
-    const uint32_t k = cheetah_plan_original_count(plan);
-    const uint32_t r = cheetah_plan_recovery_count(plan);
-    std::vector<void*> shards(static_cast<size_t>(k) + r, nullptr);
-    std::vector<uint8_t> erased(static_cast<size_t>(k) + r, 0u);
-    bool any_erased = false;
-    for (uint32_t i = 0u; i < k; ++i) {
-        if (orig && orig[i]) {
-            shards[i] = orig[i];
-        } else {
-            erased[i] = 1u;
-            any_erased = true;
-            shards[i] = out_orig ? out_orig[i] : nullptr;
-        }
-    }
-    for (uint32_t j = 0u; j < r; ++j) {
-        const size_t idx = static_cast<size_t>(k) + j;
-        if (rec && rec[j]) {
-            shards[idx] = rec[j];
-        } else {
-            erased[idx] = 1u;
-            any_erased = true;
-            shards[idx] = ((cflags & CHEETAH_CORRECT_ALL) != 0u && out_rec) ? out_rec[j] : nullptr;
-        }
-    }
-    return cheetah_plan_correct(plan, sb, shards.data(), any_erased ? erased.data() : nullptr,
-                                cflags, rep, ws, ws_bytes);
+    CliStageBuffers stg(static_cast<size_t>(cheetah_plan_original_count(plan)) +
+                        cheetah_plan_recovery_count(plan));
+    return cli_plan_correct_staged(plan, sb, orig, rec, out_orig, out_rec, cflags, rep, ws, ws_bytes, stg);
 }
 
 // Convert fs::path to UTF-8 string cleanly on both POSIX and Windows.
@@ -1457,7 +1520,7 @@ bool load_and_validate_manifest(const fs::path& stripe_dir,
             if (seen_sb) { err = "duplicate manifest key: shard_bytes"; return false; }
             uint64_t v = 0u;
             if (!cur.parse_u64(v) || !is_valid_shard_bytes(v)) {
-                err = "invalid shard_bytes in manifest (must be > 0 and multiple of 64)";
+                err = "invalid shard_bytes in manifest (must be > 0 and <= SIZE_MAX/4)";
                 return false;
             }
             m.shard_bytes = v;
@@ -1571,8 +1634,8 @@ void print_usage() {
 void print_info_usage() {
     std::printf(
         "Usage: cheetah info [-k K] [-r R] [-s|--shard-bytes S] [--engine E] [--isa I] [-t T] [--json]\n"
-        "  Engines: auto, direct, gf256_lch, tower_lch\n"
-        "  ISAs:    auto, avx512_gfni, avx2_gfni, avx512, avx2, ssse3, neon, scalar\n");
+        "  Engines: auto, direct, gf256_lch, philch16, philch32, tower_lch\n"
+        "  ISAs:    auto, avx512_gfni, avx2_gfni, avx512, avx2, ssse3, sve2, neon_sha3, neon, scalar\n");
 }
 
 void print_bench_usage() {
@@ -1642,7 +1705,7 @@ int cmd_info(int argc, char** argv) {
             has_r = true;
         } else if ((arg == "-s" || arg == "--shard-bytes") && i + 1 < argc) {
             if (!parse_byte_size_strict(argv[++i], shard_bytes) || !is_valid_shard_bytes(shard_bytes)) {
-                std::fprintf(stderr, "error: invalid --shard-bytes (must be > 0 and multiple of 64)\n");
+                std::fprintf(stderr, "error: invalid --shard-bytes (must be > 0, <= SIZE_MAX/4, and divisible by plan granularity)\n");
                 return 1;
             }
         } else if (arg == "--engine" && i + 1 < argc) {
@@ -1829,7 +1892,7 @@ int cmd_bench(int argc, char** argv) {
             has_r = true;
         } else if ((arg == "-s" || arg == "--shard-bytes") && i + 1 < argc) {
             if (!parse_byte_size_strict(argv[++i], shard_bytes) || !is_valid_shard_bytes(shard_bytes)) {
-                std::fprintf(stderr, "error: invalid -s/--shard-bytes (must be > 0 and multiple of 64)\n");
+                std::fprintf(stderr, "error: invalid -s/--shard-bytes (must be > 0, <= SIZE_MAX/4, and divisible by plan granularity)\n");
                 return 1;
             }
         } else if ((arg == "-t" || arg == "--threads") && i + 1 < argc) {
@@ -2034,6 +2097,7 @@ int cmd_bench(int argc, char** argv) {
         c_rec[j] = m_rec[j];
     }
 
+    CliStageBuffers bench_stage(static_cast<size_t>(k) + r);
     const double payload_gb = static_cast<double>(orig_bytes_u64) * 1e-9;
     std::vector<BenchRow> rows;
     double enc_median_ms = 0.0;
@@ -2108,7 +2172,7 @@ int cmd_bench(int argc, char** argv) {
                 dec_orig[i] = nullptr;
                 rec_out[i] = out_slab.data() + static_cast<size_t>(i) * sb_sz;
             }
-            const CheetahResult cert_st = cli_plan_decode_ex(plan.get(), sb_sz, dec_orig.data(), c_rec.data(), rec_out.data(), nullptr, CHEETAH_RECOVER_DATA_ONLY, enc_ws.data(), enc_ws.size());
+            const CheetahResult cert_st = cli_plan_decode_staged(plan.get(), sb_sz, dec_orig.data(), c_rec.data(), rec_out.data(), nullptr, CHEETAH_RECOVER_DATA_ONLY, enc_ws.data(), enc_ws.size(), bench_stage);
             if (cert_st != CHEETAH_SUCCESS) {
                 std::fprintf(stderr, "error: decode certification failed: %s\n",
                              cheetah_result_string(cert_st));
@@ -2121,7 +2185,7 @@ int cmd_bench(int argc, char** argv) {
                 }
             }
             for (uint32_t w = 0u; w < warmup; ++w) {
-                if (cli_plan_decode_ex(plan.get(), sb_sz, dec_orig.data(), c_rec.data(), rec_out.data(), nullptr, CHEETAH_RECOVER_DATA_ONLY, enc_ws.data(), enc_ws.size()) != CHEETAH_SUCCESS) {
+                if (cli_plan_decode_staged(plan.get(), sb_sz, dec_orig.data(), c_rec.data(), rec_out.data(), nullptr, CHEETAH_RECOVER_DATA_ONLY, enc_ws.data(), enc_ws.size(), bench_stage) != CHEETAH_SUCCESS) {
                     std::fprintf(stderr, "error: decode failed\n");
                     return 1;
                 }
@@ -2129,7 +2193,7 @@ int cmd_bench(int argc, char** argv) {
             std::vector<uint64_t> samples(iters);
             for (uint32_t it = 0u; it < iters; ++it) {
                 const uint64_t t0 = monotonic_ns();
-                const CheetahResult st = cli_plan_decode_ex(plan.get(), sb_sz, dec_orig.data(), c_rec.data(), rec_out.data(), nullptr, CHEETAH_RECOVER_DATA_ONLY, enc_ws.data(), enc_ws.size());
+                const CheetahResult st = cli_plan_decode_staged(plan.get(), sb_sz, dec_orig.data(), c_rec.data(), rec_out.data(), nullptr, CHEETAH_RECOVER_DATA_ONLY, enc_ws.data(), enc_ws.size(), bench_stage);
                 const uint64_t t1 = monotonic_ns();
                 if (st != CHEETAH_SUCCESS) {
                     std::fprintf(stderr, "error: decode failed: %s\n", cheetah_result_string(st));
@@ -2144,14 +2208,15 @@ int cmd_bench(int argc, char** argv) {
     // Phase 3: Fused Verify (clean)
     if (want_ver && r > 0u) {
         cheetah::AlignedBuffer ver_ws(ver_wsb);
+        bool ver_ok = false;
         if (cli_plan_verify(plan.get(), sb_sz, c_orig.data(), c_rec.data(),
-                                ver_ws.data(), ver_ws.size()) != CHEETAH_SUCCESS) {
+                            ver_ws.data(), ver_ws.size(), ver_ok) != CHEETAH_SUCCESS || !ver_ok) {
             std::fprintf(stderr, "error: verify certification failed on clean stripe\n");
             return 1;
         }
         for (uint32_t w = 0u; w < warmup; ++w) {
             if (cli_plan_verify(plan.get(), sb_sz, c_orig.data(), c_rec.data(),
-                                    ver_ws.data(), ver_ws.size()) != CHEETAH_SUCCESS) {
+                                ver_ws.data(), ver_ws.size(), ver_ok) != CHEETAH_SUCCESS || !ver_ok) {
                 std::fprintf(stderr, "error: verify failed\n");
                 return 1;
             }
@@ -2160,10 +2225,11 @@ int cmd_bench(int argc, char** argv) {
         for (uint32_t it = 0u; it < iters; ++it) {
             const uint64_t t0 = monotonic_ns();
             const CheetahResult st = cli_plan_verify(
-                plan.get(), sb_sz, c_orig.data(), c_rec.data(), ver_ws.data(), ver_ws.size());
+                plan.get(), sb_sz, c_orig.data(), c_rec.data(), ver_ws.data(), ver_ws.size(), ver_ok);
             const uint64_t t1 = monotonic_ns();
-            if (st != CHEETAH_SUCCESS) {
-                std::fprintf(stderr, "error: verify failed: %s\n", cheetah_result_string(st));
+            if (st != CHEETAH_SUCCESS || !ver_ok) {
+                std::fprintf(stderr, "error: verify failed: %s\n",
+                             (st != CHEETAH_SUCCESS) ? cheetah_result_string(st) : "PARITY_MISMATCH");
                 return 1;
             }
             samples[it] = t1 - t0;
@@ -2178,27 +2244,27 @@ int cmd_bench(int argc, char** argv) {
 
         if (mode == "all") {
             CheetahErrorReport rep = cheetah::make_error_report(err_idx_buf.data(), r);
-            if (cli_plan_correct_4arr(plan.get(), sb_sz, m_orig.data(), m_rec.data(),
-                                     nullptr, nullptr, CHEETAH_CORRECT_ALL,
-                                     &rep, cor_ws.data(), cor_ws.size()) != CHEETAH_SUCCESS ||
+            if (cli_plan_correct_staged(plan.get(), sb_sz, m_orig.data(), m_rec.data(),
+                                        nullptr, nullptr, CHEETAH_CORRECT_ALL,
+                                        &rep, cor_ws.data(), cor_ws.size(), bench_stage) != CHEETAH_SUCCESS ||
                 rep.num_errors != 0u || rep.num_erasures != 0u) {
                 std::fprintf(stderr, "error: clean correct certification failed\n");
                 return 1;
             }
             for (uint32_t w = 0u; w < warmup; ++w) {
                 rep = cheetah::make_error_report(err_idx_buf.data(), r);
-                (void)cli_plan_correct_4arr(plan.get(), sb_sz, m_orig.data(), m_rec.data(),
-                                           nullptr, nullptr, CHEETAH_CORRECT_ALL,
-                                           &rep, cor_ws.data(), cor_ws.size());
+                (void)cli_plan_correct_staged(plan.get(), sb_sz, m_orig.data(), m_rec.data(),
+                                              nullptr, nullptr, CHEETAH_CORRECT_ALL,
+                                              &rep, cor_ws.data(), cor_ws.size(), bench_stage);
             }
             std::vector<uint64_t> samples(iters);
             for (uint32_t it = 0u; it < iters; ++it) {
                 rep = cheetah::make_error_report(err_idx_buf.data(), r);
                 const uint64_t t0 = monotonic_ns();
-                const CheetahResult st = cli_plan_correct_4arr(
+                const CheetahResult st = cli_plan_correct_staged(
                     plan.get(), sb_sz, m_orig.data(), m_rec.data(),
                     nullptr, nullptr, CHEETAH_CORRECT_ALL,
-                    &rep, cor_ws.data(), cor_ws.size());
+                    &rep, cor_ws.data(), cor_ws.size(), bench_stage);
                 const uint64_t t1 = monotonic_ns();
                 if (st != CHEETAH_SUCCESS) {
                     std::fprintf(stderr, "error: clean correct failed: %s\n", cheetah_result_string(st));
@@ -2268,9 +2334,9 @@ int cmd_bench(int argc, char** argv) {
 
             if (want_loc) {
                 CheetahErrorReport rep = cheetah::make_error_report(err_idx_buf.data(), r);
-                const CheetahResult st = cli_plan_locate_4arr(
+                const CheetahResult st = cli_plan_locate_staged(
                     plan.get(), sb_sz, loc_orig.data(), loc_rec.data(),
-                    &rep, cor_ws.data(), cor_ws.size());
+                    &rep, cor_ws.data(), cor_ws.size(), bench_stage);
                 if (st != CHEETAH_SUCCESS || rep.num_errors != err_cnt || rep.num_erasures != eras_cnt) {
                     std::fprintf(stderr, "error: locate certification failed: %s (e=%u/%u s=%u/%u)\n",
                                  cheetah_result_string(st), rep.num_errors, err_cnt, rep.num_erasures, eras_cnt);
@@ -2284,16 +2350,16 @@ int cmd_bench(int argc, char** argv) {
                 }
                 for (uint32_t w = 0u; w < warmup; ++w) {
                     rep = cheetah::make_error_report(err_idx_buf.data(), r);
-                    (void)cli_plan_locate_4arr(plan.get(), sb_sz, loc_orig.data(), loc_rec.data(),
-                                              &rep, cor_ws.data(), cor_ws.size());
+                    (void)cli_plan_locate_staged(plan.get(), sb_sz, loc_orig.data(), loc_rec.data(),
+                                                 &rep, cor_ws.data(), cor_ws.size(), bench_stage);
                 }
                 std::vector<uint64_t> samples(iters);
                 for (uint32_t it = 0u; it < iters; ++it) {
                     rep = cheetah::make_error_report(err_idx_buf.data(), r);
                     const uint64_t t0 = monotonic_ns();
-                    const CheetahResult rst = cli_plan_locate_4arr(
+                    const CheetahResult rst = cli_plan_locate_staged(
                         plan.get(), sb_sz, loc_orig.data(), loc_rec.data(),
-                        &rep, cor_ws.data(), cor_ws.size());
+                        &rep, cor_ws.data(), cor_ws.size(), bench_stage);
                     const uint64_t t1 = monotonic_ns();
                     if (rst != CHEETAH_SUCCESS) {
                         std::fprintf(stderr, "error: locate failed: %s\n", cheetah_result_string(rst));
@@ -2311,11 +2377,11 @@ int cmd_bench(int argc, char** argv) {
                 };
                 reset_corrupt();
                 CheetahErrorReport rep = cheetah::make_error_report(err_idx_buf.data(), r);
-                const CheetahResult st = cli_plan_correct_4arr(
+                const CheetahResult st = cli_plan_correct_staged(
                     plan.get(), sb_sz, work_orig.data(), work_rec.data(),
                     s_d ? out_orig_ptrs.data() : nullptr,
                     s_p ? out_rec_ptrs.data() : nullptr,
-                    CHEETAH_CORRECT_ALL, &rep, cor_ws.data(), cor_ws.size());
+                    CHEETAH_CORRECT_ALL, &rep, cor_ws.data(), cor_ws.size(), bench_stage);
                 if (st != CHEETAH_SUCCESS || rep.num_errors != err_cnt || rep.num_erasures != eras_cnt) {
                     std::fprintf(stderr, "error: correct certification failed: %s\n",
                                  cheetah_result_string(st));
@@ -2344,22 +2410,22 @@ int cmd_bench(int argc, char** argv) {
                 for (uint32_t w = 0u; w < warmup; ++w) {
                     reset_corrupt();
                     rep = cheetah::make_error_report(err_idx_buf.data(), r);
-                    (void)cli_plan_correct_4arr(
+                    (void)cli_plan_correct_staged(
                         plan.get(), sb_sz, work_orig.data(), work_rec.data(),
                         s_d ? out_orig_ptrs.data() : nullptr,
                         s_p ? out_rec_ptrs.data() : nullptr,
-                        CHEETAH_CORRECT_ALL, &rep, cor_ws.data(), cor_ws.size());
+                        CHEETAH_CORRECT_ALL, &rep, cor_ws.data(), cor_ws.size(), bench_stage);
                 }
                 std::vector<uint64_t> samples(iters);
                 for (uint32_t it = 0u; it < iters; ++it) {
                     reset_corrupt();
                     rep = cheetah::make_error_report(err_idx_buf.data(), r);
                     const uint64_t t0 = monotonic_ns();
-                    const CheetahResult rst = cli_plan_correct_4arr(
+                    const CheetahResult rst = cli_plan_correct_staged(
                         plan.get(), sb_sz, work_orig.data(), work_rec.data(),
                         s_d ? out_orig_ptrs.data() : nullptr,
                         s_p ? out_rec_ptrs.data() : nullptr,
-                        CHEETAH_CORRECT_ALL, &rep, cor_ws.data(), cor_ws.size());
+                        CHEETAH_CORRECT_ALL, &rep, cor_ws.data(), cor_ws.size(), bench_stage);
                     const uint64_t t1 = monotonic_ns();
                     if (rst != CHEETAH_SUCCESS) {
                         std::fprintf(stderr, "error: correct failed: %s\n", cheetah_result_string(rst));
@@ -2459,7 +2525,7 @@ int cmd_encode(int argc, char** argv) {
             has_r = true;
         } else if (!end_opts && (arg == "-s" || arg == "--shard-bytes") && i + 1 < argc) {
             if (!parse_byte_size_strict(argv[++i], shard_bytes) || !is_valid_shard_bytes(shard_bytes)) {
-                std::fprintf(stderr, "error: invalid -s/--shard-bytes (must be > 0 and multiple of 64)\n");
+                std::fprintf(stderr, "error: invalid -s/--shard-bytes (must be > 0, <= SIZE_MAX/4, and divisible by plan granularity)\n");
                 return 1;
             }
             has_sb = true;
@@ -3102,15 +3168,16 @@ int cmd_verify(int argc, char** argv) {
     const uint32_t k = manifest.k;
     const uint32_t r = manifest.r;
     CheetahResult vr = CHEETAH_SUCCESS;
+    bool parity_valid = true;
     if (r > 0u) {
         std::vector<const void*> c_orig(k), c_rec(r);
         for (uint32_t i = 0u; i < k; ++i) c_orig[i] = st.data_slab.data() + static_cast<size_t>(i) * sb;
         for (uint32_t j = 0u; j < r; ++j) c_rec[j] = st.rec_slab.data() + static_cast<size_t>(j) * sb;
         cheetah::AlignedBuffer ws(wsb);
-        vr = cli_plan_verify(plan.get(), sb, c_orig.data(), c_rec.data(), ws.data(), ws.size());
+        vr = cli_plan_verify(plan.get(), sb, c_orig.data(), c_rec.data(), ws.data(), ws.size(), parity_valid);
     }
 
-    if (vr == CHEETAH_SUCCESS) {
+    if (vr == CHEETAH_SUCCESS && parity_valid) {
         uint64_t digest = 0u;
         bool tail_bad = false;
         if (!verify_stripe_payload_and_tail(st, digest, tail_bad)) {
@@ -3140,10 +3207,10 @@ int cmd_verify(int argc, char** argv) {
         }
         return 0;
     }
-    if (vr == kCliParityMismatch) {
+    if (vr == CHEETAH_SUCCESS && !parity_valid) {
         if (json) {
-            std::printf("{\"status\": \"corrupted\", \"result\": \"%s\", \"k\": %u, \"r\": %u, \"shard_bytes\": %zu}\n",
-                        cheetah_result_string(vr), k, r, sb);
+            std::printf("{\"status\": \"corrupted\", \"result\": \"PARITY_MISMATCH\", \"k\": %u, \"r\": %u, \"shard_bytes\": %zu}\n",
+                        k, r, sb);
         } else {
             std::printf("CORRUPTED: parity mismatch detected in %s (%u+%u)\n",
                         path_to_utf8(stripe_dir).c_str(), k, r);
@@ -3811,15 +3878,16 @@ int cmd_selftest(int argc, char** argv) {
 
             const size_t vwsb = cli_scratch_or_zero(plan.get(), tc.sb, CHEETAH_OP_VERIFY);
             cheetah::AlignedBuffer vws(vwsb);
+            bool selftest_valid = false;
             if (cli_plan_verify(plan.get(), tc.sb, c_orig.data(), c_rec.data(),
-                                    vws.data(), vws.size()) != CHEETAH_SUCCESS) {
+                                vws.data(), vws.size(), selftest_valid) != CHEETAH_SUCCESS || !selftest_valid) {
                 ok = false;
                 note = std::string("verify(clean) failed on ") + cheetah_isa_name(isa);
                 break;
             }
             rec.data()[tc.sb - 1u] ^= 0x01u;
             if (cli_plan_verify(plan.get(), tc.sb, c_orig.data(), c_rec.data(),
-                                    vws.data(), vws.size()) != kCliParityMismatch) {
+                                vws.data(), vws.size(), selftest_valid) != CHEETAH_SUCCESS || selftest_valid) {
                 ok = false;
                 note = std::string("verify(corrupt) missed 1-bit flip on ") + cheetah_isa_name(isa);
                 break;

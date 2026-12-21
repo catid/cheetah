@@ -2334,38 +2334,37 @@ CHEETAH_NOINLINE void berlekamp_massey_gf16_gfni(uint16_t* C,
     alignas(32) uint8_t buf_C_hi[kCap];
     alignas(32) uint8_t buf_B_lo[kCap];
     alignas(32) uint8_t buf_B_hi[kCap];
-    alignas(32) uint8_t buf_T_lo[kCap];
-    alignas(32) uint8_t buf_T_hi[kCap];
-    alignas(32) uint8_t sr_lo[kCap];
-    alignas(32) uint8_t sr_hi[kCap];
-    std::memset(buf_C_lo, 0, kCap);
-    std::memset(buf_C_hi, 0, kCap);
-    std::memset(buf_B_lo, 0, kCap);
-    std::memset(buf_B_hi, 0, kCap);
-    std::memset(buf_T_lo, 0, kCap);
-    std::memset(buf_T_hi, 0, kCap);
-    std::memset(sr_lo, 0, kCap);
-    std::memset(sr_hi, 0, kCap);
-    for (uint32_t k = 0u; k < c_len; ++k) {
-        buf_C_lo[k] = static_cast<uint8_t>(C[k] & 0xFFu);
-        buf_C_hi[k] = static_cast<uint8_t>(C[k] >> 8u);
-    }
-    for (uint32_t k = 0u; k < b_len; ++k) {
-        buf_B_lo[k] = static_cast<uint8_t>(B[k] & 0xFFu);
-        buf_B_hi[k] = static_cast<uint8_t>(B[k] >> 8u);
-    }
-    for (uint32_t k = 0u; k < n_target; ++k) {
-        const uint16_t sk = S[n_target - 1u - k];
-        sr_lo[k] = t_iso(static_cast<uint8_t>(sk & 0xFFu));
-        sr_hi[k] = t_iso(static_cast<uint8_t>(sk >> 8u));
-    }
+    alignas(32) uint8_t buf_sr_lo[kCap];
+    alignas(32) uint8_t buf_sr_hi[kCap];
     uint8_t* pC_lo = buf_C_lo;
     uint8_t* pC_hi = buf_C_hi;
     uint8_t* pB_lo = buf_B_lo;
     uint8_t* pB_hi = buf_B_hi;
-    uint8_t* pT_lo = buf_T_lo;
-    uint8_t* pT_hi = buf_T_hi;
-    uint32_t t_dirty = 0u;
+    uint8_t* sr_lo = buf_sr_lo;
+    uint8_t* sr_hi = buf_sr_hi;
+    __asm__ volatile("" : "+r"(pC_lo), "+r"(pC_hi), "+r"(pB_lo), "+r"(pB_hi), "+r"(sr_lo), "+r"(sr_hi));
+    std::memset(pC_lo, 0, kCap);
+    std::memset(pC_hi, 0, kCap);
+    std::memset(pB_lo, 0, kCap);
+    std::memset(pB_hi, 0, kCap);
+    std::memset(sr_lo, 0, kCap);
+    std::memset(sr_hi, 0, kCap);
+    for (uint32_t k = 0u; k < c_len; ++k) {
+        __asm__ volatile("" : "+r"(k));
+        pC_lo[k] = static_cast<uint8_t>(C[k] & 0xFFu);
+        pC_hi[k] = static_cast<uint8_t>(C[k] >> 8u);
+    }
+    for (uint32_t k = 0u; k < b_len; ++k) {
+        __asm__ volatile("" : "+r"(k));
+        pB_lo[k] = static_cast<uint8_t>(B[k] & 0xFFu);
+        pB_hi[k] = static_cast<uint8_t>(B[k] >> 8u);
+    }
+    for (uint32_t k = 0u; k < n_target; ++k) {
+        __asm__ volatile("" : "+r"(k));
+        const uint16_t sk = S[n_target - 1u - k];
+        sr_lo[k] = t_iso(static_cast<uint8_t>(sk & 0xFFu));
+        sr_hi[k] = t_iso(static_cast<uint8_t>(sk >> 8u));
+    }
     uint32_t cur_c = c_len, cur_b = b_len, cur_L = L, cur_m = m, cur_bval = b_val;
 
     for (uint32_t i = i_cur; i < n_target; ++i) {
@@ -2400,41 +2399,54 @@ CHEETAH_NOINLINE void berlekamp_massey_gf16_gfni(uint16_t* C,
         } else {
             const uint32_t old_c = cur_c;
             const bool grow_L = (2u * cur_L <= i);
-            if (grow_L) {
-                if (old_c > 0u) {
-                    std::memcpy(pT_lo, pC_lo, old_c);
-                    std::memcpy(pT_hi, pC_hi, old_c);
-                }
-                if (t_dirty > old_c) {
-                    std::memset(pT_lo + old_c, 0, t_dirty - old_c);
-                    std::memset(pT_hi + old_c, 0, t_dirty - old_c);
-                }
-            }
             const uint16_t coef = s_gf16_div_gfni(d, static_cast<uint16_t>(cur_bval), alpha);
             const uint8_t w0 = static_cast<uint8_t>(coef & 0xFFu);
             const uint8_t w1 = static_cast<uint8_t>(coef >> 8u);
             const __m256i vk0 = gf256_mulmat_256(w0);
             const __m256i vk1 = gf256_mulmat_256(s_gf8_mul(alpha, w1));
             const __m256i vk2 = gf256_mulmat_256(static_cast<uint8_t>(w0 ^ w1));
-            for (uint32_t k = 0u; k < cur_b; k += 32u) {
-                const __m256i bl = _mm256_load_si256(reinterpret_cast<const __m256i*>(pB_lo + k));
-                const __m256i bh = _mm256_load_si256(reinterpret_cast<const __m256i*>(pB_hi + k));
-                const __m256i p0 = gf256_mul_m256(bl, vk0);
-                const __m256i dl = _mm256_xor_si256(p0, gf256_mul_m256(bh, vk1));
-                const __m256i dh = _mm256_xor_si256(p0, gf256_mul_m256(_mm256_xor_si256(bl, bh), vk2));
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(pC_lo + cur_m + k),
-                                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pC_lo + cur_m + k)), dl));
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(pC_hi + cur_m + k),
-                                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pC_hi + cur_m + k)), dh));
+            if (grow_L) {
+                const uint32_t covered = (cur_b + 31u) & ~uint32_t{31u};
+                for (uint32_t k = covered; k < old_c; k += 32u) {
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(pB_lo + k),
+                                       _mm256_load_si256(reinterpret_cast<const __m256i*>(pC_lo + k)));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(pB_hi + k),
+                                       _mm256_load_si256(reinterpret_cast<const __m256i*>(pC_hi + k)));
+                }
+                for (uint32_t k = covered; k > 0u; ) {
+                    k -= 32u;
+                    const __m256i bl = _mm256_load_si256(reinterpret_cast<const __m256i*>(pB_lo + k));
+                    const __m256i bh = _mm256_load_si256(reinterpret_cast<const __m256i*>(pB_hi + k));
+                    const __m256i cl_old = _mm256_load_si256(reinterpret_cast<const __m256i*>(pC_lo + k));
+                    const __m256i ch_old = _mm256_load_si256(reinterpret_cast<const __m256i*>(pC_hi + k));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(pB_lo + k), cl_old);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(pB_hi + k), ch_old);
+                    const __m256i p0 = gf256_mul_m256(bl, vk0);
+                    const __m256i dl = _mm256_xor_si256(p0, gf256_mul_m256(bh, vk1));
+                    const __m256i dh = _mm256_xor_si256(p0, gf256_mul_m256(_mm256_xor_si256(bl, bh), vk2));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(pC_lo + cur_m + k),
+                                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pC_lo + cur_m + k)), dl));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(pC_hi + cur_m + k),
+                                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pC_hi + cur_m + k)), dh));
+                }
+            } else {
+                for (uint32_t k = 0u; k < cur_b; k += 32u) {
+                    const __m256i bl = _mm256_load_si256(reinterpret_cast<const __m256i*>(pB_lo + k));
+                    const __m256i bh = _mm256_load_si256(reinterpret_cast<const __m256i*>(pB_hi + k));
+                    const __m256i p0 = gf256_mul_m256(bl, vk0);
+                    const __m256i dl = _mm256_xor_si256(p0, gf256_mul_m256(bh, vk1));
+                    const __m256i dh = _mm256_xor_si256(p0, gf256_mul_m256(_mm256_xor_si256(bl, bh), vk2));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(pC_lo + cur_m + k),
+                                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pC_lo + cur_m + k)), dl));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(pC_hi + cur_m + k),
+                                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pC_hi + cur_m + k)), dh));
+                }
             }
             const uint32_t need = cur_b + cur_m;
             if (cur_c < need) cur_c = need;
             while (cur_c > 0u && (pC_lo[cur_c - 1u] | pC_hi[cur_c - 1u]) == 0u) --cur_c;
             if (grow_L) {
                 cur_L = i + 1u - cur_L;
-                t_dirty = cur_b;
-                uint8_t* tmp = pB_lo; pB_lo = pT_lo; pT_lo = tmp;
-                tmp = pB_hi; pB_hi = pT_hi; pT_hi = tmp;
                 cur_b = old_c;
                 cur_bval = d;
                 cur_m = 1u;

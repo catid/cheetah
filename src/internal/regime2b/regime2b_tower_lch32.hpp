@@ -128,6 +128,7 @@ public:
                           PinnedThreadPool* pool = nullptr) const noexcept override;
 
     // Diagnostic / oracle-alignment accessors
+    bool init_valid() const noexcept override;
     PhiLCH32Profile profile() const noexcept;
     PhiLCH32SpilloverMode spillover_mode() const noexcept;
     bool has_spillover() const noexcept;

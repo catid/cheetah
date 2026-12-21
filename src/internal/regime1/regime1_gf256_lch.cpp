@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -641,13 +642,13 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
-    CHEETAH_NOINLINE_NOVEC void init(
+    CHEETAH_NOINLINE_NOVEC bool init(
         const ScheduleConfig& cfg, bool nt_stores, Regime1Profile force_profile) {
         N = cfg.N;
         K = cfg.K;
         M = cfg.N - cfg.K;
         if (cfg.basis.affine_shift > 0xFFu) {
-            throw std::invalid_argument("Regime1GF256LCH: affine_shift exceeds 8 bits");
+            return false;
         }
         gamma = static_cast<uint8_t>(cfg.basis.affine_shift);
         use_nt_stores = nt_stores;
@@ -672,7 +673,7 @@ struct Regime1GF256LCH::Impl {
         gl8_fwd = (cfg.basis.gl8_conjugation == 0) ? kGF256AffineIdentity : cfg.basis.gl8_conjugation;
         if (gl8_fwd != kGF256AffineIdentity) {
             if (!gf256_affine_invert(gl8_fwd, gl8_inv)) {
-                throw std::invalid_argument("Regime1GF256LCH: gl8_conjugation is singular");
+                return false;
             }
             has_gl8_conj = true;
         }
@@ -691,7 +692,7 @@ struct Regime1GF256LCH::Impl {
         // Validate ordered F_2-basis (v_0..v_7): dim must be in 1..8 (default Cantor-8 already
         // populated by Regime1GF256LCH ctor when basis was defaulted).
         if (cfg.basis.dim == 0 || cfg.basis.dim > 8u) {
-            throw std::invalid_argument("Regime1GF256LCH: basis.dim must be in 1..8");
+            return false;
         }
         const uint32_t raw_dim = cfg.basis.dim;
         {
@@ -712,11 +713,11 @@ struct Regime1GF256LCH::Impl {
             for (uint32_t j = 0; j < raw_dim; ++j) {
                 const uint32_t raw_v = cfg.basis.basis_vectors[j];
                 if (raw_v == 0 || raw_v > 0xFFu) {
-                    throw std::invalid_argument("Regime1GF256LCH: invalid basis vector");
+                    return false;
                 }
                 const uint8_t v8 = static_cast<uint8_t>(raw_v);
                 if (!try_insert(v8)) {
-                    throw std::invalid_argument("Regime1GF256LCH: linearly dependent basis vectors");
+                    return false;
                 }
                 basis_v[j] = v8;
             }
@@ -736,7 +737,7 @@ struct Regime1GF256LCH::Impl {
         for (uint32_t j = 0; j < 8; ++j) {
             const uint8_t bj = eval_s(j, basis_v[j]);
             if (bj == 0) {
-                throw std::invalid_argument("Regime1GF256LCH: s_j(v_j) == 0");
+                return false;
             }
             b[j] = bj;
             b_inv[j] = gf256_inv(bj);
@@ -780,7 +781,7 @@ struct Regime1GF256LCH::Impl {
             if (profile == Regime1Profile::HighRate) {
                 block = next_pow2_u32(M);
                 if (block >= kOrder8) {
-                    throw std::invalid_argument("Regime1GF256LCH: HighRate requires M <= 128");
+                    return false;
                 }
                 n_par = std::min<uint32_t>(kOrder8, next_pow2_u32(block + K));
                 bulk_k = std::min<uint32_t>(K, n_par - block);
@@ -790,7 +791,7 @@ struct Regime1GF256LCH::Impl {
             } else if (profile == Regime1Profile::LowRate) {
                 block = next_pow2_u32(K);
                 if (block >= kOrder8) {
-                    throw std::invalid_argument("Regime1GF256LCH: LowRate requires K <= 128");
+                    return false;
                 }
                 n_par = std::min<uint32_t>(kOrder8, next_pow2_u32(block + M));
                 bulk_r = std::min<uint32_t>(M, n_par - block);
@@ -915,9 +916,9 @@ struct Regime1GF256LCH::Impl {
         }
 
         // C-16: Precompute exact LCH generator matrix in both row-major and column-major layout
-        // for small K <= 32, 2 <= M <= 8, K * M <= 160 (e.g. AUTO 10+6 -> 60 B!) so encode &
+        // for small K <= 24, 2 <= M <= 8 (<= 192 B, e.g. AUTO 10+6 -> 60 B!) so encode &
         // verify_fused evaluate exact LCH parity via 1-pass pretransposed GFNI with 0 slab traffic!
-        if (!has_gl8_conj && K >= 1u && K <= 32u && M >= 2u && M <= 8u && (K * M <= 160u)) {
+        if (!has_gl8_conj && K >= 1u && K <= 24u && M >= 2u && M <= 8u) {
             alignas(64) uint8_t basis_data[32][64]{};
             alignas(64) uint8_t basis_par[8][64]{};
             const uint8_t* d_ptrs[32];
@@ -951,14 +952,11 @@ struct Regime1GF256LCH::Impl {
                         }
                     }
                     has_direct_lch_mat_ = true;
-#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
                     has_col_lch_mat_ = (M >= 2u && M <= 8u);
-#else
-                    has_col_lch_mat_ = (M >= 2u && M <= 4u) || (M == 8u);
-#endif
                 }
             }
         }
+            return true;
     }
 
     // ========================================================================
@@ -3583,7 +3581,8 @@ struct Regime1GF256LCH::Impl {
         if (!init_hi && max_out > 8u) zero_half(p_hi);
     }
 
-    CHEETAH_NOINLINE void run_raid5_slice_null_range_r1(const uint8_t* const* data_shards,
+    template <typename PtrT>
+    CHEETAH_NOINLINE void run_raid5_slice_null_range_r1(const PtrT* data_shards,
                                                         uint8_t* parity_out,
                                                         size_t data_base_off,
                                                         uint32_t sd,
@@ -3599,7 +3598,9 @@ struct Regime1GF256LCH::Impl {
             while (seen < sd) {
                 uint32_t jcnt = 0u;
                 while (j < K && jcnt < 32u) {
-                    if (data_shards[j] != nullptr) bsrcs[jcnt++] = data_shards[j] + data_base_off;
+                    if (data_shards[j] != nullptr) {
+                        bsrcs[jcnt++] = static_cast<const uint8_t*>(data_shards[j]) + data_base_off;
+                    }
                     ++j;
                 }
                 const bool first = (seen == 0u);
@@ -3611,7 +3612,8 @@ struct Regime1GF256LCH::Impl {
         if (eff_nt) sfence_x86();
     }
 
-    CHEETAH_NOINLINE CodecStatus encode_raid5_slice_null_r1(const uint8_t* const* data_shards,
+    template <typename PtrT>
+    CHEETAH_NOINLINE CodecStatus encode_raid5_slice_null_r1(const PtrT* data_shards,
                                                             uint8_t* parity_out,
                                                             size_t shard_bytes,
                                                             PinnedThreadPool* pool,
@@ -4321,8 +4323,8 @@ struct Regime1GF256LCH::Impl {
     }
 
     // Fused zero-external-syndrome-buffer parity verification (all 3 profiles + M==1 RAID-5).
-    CodecStatus verify_fused_internal(const uint8_t* const* data_shards,
-                                      const uint8_t* const* parity_shards,
+    CodecStatus verify_fused_internal(const void* const* data_shards,
+                                      const void* const* parity_shards,
                                       size_t shard_bytes,
                                       CodecWorkspace& workspace,
                                       bool& out_match,
@@ -4339,7 +4341,7 @@ struct Regime1GF256LCH::Impl {
         // M == 1 RAID-5: 0B workspace (stack-buffered), accepts (NULL, 0) cleanly!
         if (profile == Regime1Profile::HighRate && M == 1u) {
             const size_t num_stripes = shard_bytes / 64u;
-            const uint8_t* p_rec = parity_shards[0];
+            const uint8_t* p_rec = static_cast<const uint8_t*>(parity_shards[0]);
             auto run_r = [&](size_t off, size_t len) {
                 constexpr size_t kSub = 1024u;
                 alignas(64) uint8_t tmp[kSub];
@@ -4350,7 +4352,7 @@ struct Regime1GF256LCH::Impl {
                     const size_t cur = off + sub;
                     for (uint32_t jb = 0u; jb < K; jb += 32u) {
                         const uint32_t jcnt = std::min<uint32_t>(32u, K - jb);
-                        for (uint32_t u = 0u; u < jcnt; ++u) bsrcs[u] = data_shards[jb + u] + cur;
+                        for (uint32_t u = 0u; u < jcnt; ++u) bsrcs[u] = static_cast<const uint8_t*>(data_shards[jb + u]) + cur;
                         r1_raid5_xor_batch(tmp, bsrcs, jcnt, 0u, slen, jb == 0u, false);
                     }
                     if (sec.xor_cmp_or_reduce(tmp, p_rec + cur, slen) != 0u) {
@@ -4396,7 +4398,7 @@ struct Regime1GF256LCH::Impl {
             namespace r0_kns_lch = cheetah_core::r0_gfni;
 #endif
             auto run_v = [&](size_t off, size_t len) noexcept {
-                constexpr size_t kSub = 1024u;
+                constexpr size_t kSub = 512u;
                 alignas(64) uint8_t tmp[8][kSub];
                 uint8_t* tptrs[8];
                 for (uint32_t r = 0u; r < M; ++r) tptrs[r] = tmp[r];
@@ -4405,13 +4407,13 @@ struct Regime1GF256LCH::Impl {
                     if (mismatch.load(std::memory_order_relaxed) != 0u) return;
                     const size_t slen = std::min(kSub, len - sub);
                     const size_t cur = off + sub;
-                    for (uint32_t j = 0u; j < K; ++j) d_sub[j] = data_shards[j] + cur;
+                    for (uint32_t j = 0u; j < K; ++j) d_sub[j] = static_cast<const uint8_t*>(data_shards[j]) + cur;
                     r0_kns_lch::gf256_encode_1pass_pretransposed(
                         tptrs, M, d_sub, K, lch_col_mat_,
                         0u, slen, lch_row0_ones_, lch_col0_ones_);
                     uint8_t acc_or = 0u;
                     for (uint32_t r = 0u; r < M; ++r) {
-                        acc_or |= sec.xor_cmp_or_reduce(tmp[r], parity_shards[r] + cur, slen);
+                        acc_or |= sec.xor_cmp_or_reduce(tmp[r], static_cast<const uint8_t*>(parity_shards[r]) + cur, slen);
                     }
                     if (acc_or != 0u) {
                         mismatch.store(1u, std::memory_order_relaxed);
@@ -4454,8 +4456,8 @@ struct Regime1GF256LCH::Impl {
                                              out_match, pool);
     }
 
-    CHEETAH_NOINLINE CodecStatus verify_tail_64B(const uint8_t* const* data_shards,
-                                                 const uint8_t* const* parity_shards,
+    CHEETAH_NOINLINE CodecStatus verify_tail_64B(const void* const* data_shards,
+                                                 const void* const* parity_shards,
                                                  size_t bulk,
                                                  size_t tail,
                                                  CodecWorkspace& workspace,
@@ -4470,7 +4472,7 @@ struct Regime1GF256LCH::Impl {
         for (uint32_t j = 0u; j < K; ++j) {
             uint8_t* p = pkt_base + static_cast<size_t>(j) * 64u;
             std::memset(p, 0, 64u);
-            std::memcpy(p, data_shards[j] + bulk, tail);
+            std::memcpy(p, static_cast<const uint8_t*>(data_shards[j]) + bulk, tail);
             d_pkts[j] = p;
         }
         for (uint32_t r = 0u; r < M; ++r) {
@@ -4483,7 +4485,7 @@ struct Regime1GF256LCH::Impl {
             d_pkts, p_pkts, nullptr, 64u, sub_view.ws, nullptr, 0u, false, false);
         if (tst != CodecStatus::Ok) return tst;
         for (uint32_t r = 0u; r < M; ++r) {
-            if (sec.xor_cmp_or_reduce(p_pkts[r], parity_shards[r] + bulk, tail) != 0u) {
+            if (sec.xor_cmp_or_reduce(p_pkts[r], static_cast<const uint8_t*>(parity_shards[r]) + bulk, tail) != 0u) {
                 out_match = false;
                 return CodecStatus::Ok;
             }
@@ -4961,13 +4963,25 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
-    CHEETAH_NOINLINE CodecStatus verify_fused_aligned_internal(const uint8_t* const* data_shards,
-                                                               const uint8_t* const* parity_shards,
+    CHEETAH_NOINLINE CodecStatus verify_fused_aligned_internal(const void* const* raw_data_shards,
+                                                               const void* const* raw_parity_shards,
                                                                size_t shard_bytes,
                                                                CodecWorkspace& workspace,
                                                                bool& out_match,
                                                                PinnedThreadPool* pool) const {
         out_match = false;
+        CheckedWorkspaceLayout mlay(workspace.data(), metadata_scratch_bytes());
+        const uint8_t** data_shards = mlay.alloc_array<const uint8_t*>(K);
+        const uint8_t** parity_shards = mlay.alloc_array<const uint8_t*>(M);
+        if (mlay.overflow || (K > 0u && !data_shards) || (M > 0u && !parity_shards)) {
+            return CodecStatus::WorkspaceTooSmall;
+        }
+        for (uint32_t j = 0u; j < K; ++j) {
+            data_shards[j] = static_cast<const uint8_t*>(raw_data_shards[j]);
+        }
+        for (uint32_t r = 0u; r < M; ++r) {
+            parity_shards[r] = static_cast<const uint8_t*>(raw_parity_shards[r]);
+        }
         std::atomic<uint32_t> mismatch{0u};
         const size_t v_tile_cap = compute_verify_tile_cap(
             static_cast<size_t>(M), size_t{64u}, static_cast<size_t>(block));
@@ -8286,9 +8300,10 @@ struct Regime1GF256LCH::Impl {
 Regime1GF256LCH::Regime1GF256LCH(const ScheduleConfig& config,
                                  bool use_nt_stores,
                                  Regime1Profile force_profile)
-    : cfg_(config), impl_(std::make_unique<Impl>()) {
-    if (config.N == 0 || config.K == 0 || config.K > config.N || config.N > kOrder8) {
-        throw std::invalid_argument("Regime1GF256LCH requires 1 <= K <= N <= 256");
+    : cfg_(config), impl_(new (std::nothrow) Impl()) {
+    if (!impl_ || config.N == 0 || config.K == 0 || config.K > config.N || config.N > kOrder8) {
+        impl_.reset();
+        return;
     }
     cfg_.family = CodecFamily::Regime1_LCH_GF256;
     cfg_.M = config.N - config.K;
@@ -8307,7 +8322,7 @@ Regime1GF256LCH::Regime1GF256LCH(const ScheduleConfig& config,
     // Populate default Cantor-8 ONLY when basis.dim == 0 or AlgebraicBasis was left at its
     // untouched default-constructed state (dim == 8, field_bits == 8, !is_standard_cantor,
     // all basis_vectors == 0). Preserve caller-supplied affine_shift; invalid custom bases
-    // (e.g. basis_vectors[0] == 0 with dim > 0, or dim > 8) throw std::invalid_argument!
+    // (e.g. basis_vectors[0] == 0 with dim > 0, or dim > 8) fail closed (!init_valid()).
     if (cfg_.basis.dim == 0 ||
         (cfg_.basis.dim == 8 && cfg_.basis.field_bits == 8 && !cfg_.basis.is_standard_cantor &&
          all_basis_zero)) {
@@ -8322,17 +8337,37 @@ Regime1GF256LCH::Regime1GF256LCH(const ScheduleConfig& config,
         }
     }
 
-    impl_->init(cfg_, use_nt_stores, force_profile);
+    if (!impl_->init(cfg_, use_nt_stores, force_profile)) {
+        impl_.reset();
+        return;
+    }
     set_repair_plan_vtable(&Impl::kRepairVtable, impl_.get());
+}
+
+bool Regime1GF256LCH::init_valid() const noexcept {
+    return impl_ != nullptr;
+}
+
+bool Regime1GF256LCH::query_aligned_spillover_u(uint32_t& out_u, bool avx512_only) const noexcept {
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+    if (!avx512_only) return false;
+#else
+    if (avx512_only) return false;
+#endif
+    if (!impl_) return false;
+    out_u = aligned_spillover_u();
+    return true;
 }
 
 Regime1GF256LCH::~Regime1GF256LCH() = default;
 
 size_t Regime1GF256LCH::workspace_bytes(size_t shard_bytes) const noexcept {
+    if (!impl_) return kWorkspaceOverflow;
     return impl_->required_workspace_bytes(shard_bytes);
 }
 
 size_t Regime1GF256LCH::verify_workspace_bytes(size_t shard_bytes) const noexcept {
+    if (!impl_) return kWorkspaceOverflow;
     if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
     if (impl_->profile == Regime1Profile::HighRate && cfg_.M == 1u) return 0u;
     const size_t v_tile_cap = compute_verify_tile_cap(
@@ -8350,6 +8385,7 @@ CodecStatus Regime1GF256LCH::encode(const uint8_t* const* data_shards,
                                     size_t shard_bytes,
                                     CodecWorkspace& workspace,
                                     PinnedThreadPool* pool) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     if (cfg_.M == 0 || shard_bytes == 0) return CodecStatus::Ok;
     if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
     for (uint32_t j = 0; j < cfg_.K; ++j) {
@@ -8368,6 +8404,7 @@ CodecStatus Regime1GF256LCH::encode_prevalidated(const uint8_t* const* data_u8,
                                                  size_t shard_bytes,
                                                  CodecWorkspace& workspace,
                                                  PinnedThreadPool* pool) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     (void)data_vp;
     (void)par_vp;
     if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
@@ -8381,6 +8418,7 @@ CodecStatus Regime1GF256LCH::decode(uint8_t* const* shards,
                                     CodecWorkspace& workspace,
                                     PinnedThreadPool* pool,
                                     DecodeMode mode) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     if (!shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
@@ -8445,6 +8483,7 @@ CodecStatus Regime1GF256LCH::verify_fused(const void* const* original_data,
                                           bool& out_match,
                                           PinnedThreadPool* pool,
                                           bool prevalidated) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     out_match = false;
     if (!original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
@@ -8462,10 +8501,7 @@ CodecStatus Regime1GF256LCH::verify_fused(const void* const* original_data,
             if (!recovery_data[r]) return CodecStatus::InvalidArguments;
         }
     }
-    return impl_->verify_fused_internal(
-        reinterpret_cast<const uint8_t* const*>(original_data),
-        reinterpret_cast<const uint8_t* const*>(recovery_data),
-        shard_bytes, workspace, out_match, pool);
+    return impl_->verify_fused_internal(original_data, recovery_data, shard_bytes, workspace, out_match, pool);
 }
 
 CodecStatus Regime1GF256LCH::encode_slice_zero_null(const void* const* data_shards,
@@ -8474,6 +8510,7 @@ CodecStatus Regime1GF256LCH::encode_slice_zero_null(const void* const* data_shar
                                                     size_t slice_bytes,
                                                     CodecWorkspace& workspace,
                                                     PinnedThreadPool* pool) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     size_t slice_end = 0u;
     if ((byte_offset & 63u) != 0u || !data_shards || !parity_out ||
         !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
@@ -8483,9 +8520,29 @@ CodecStatus Regime1GF256LCH::encode_slice_zero_null(const void* const* data_shar
     for (uint32_t r = 0u; r < cfg_.M; ++r) {
         if (!parity_out[r]) return CodecStatus::InvalidArguments;
     }
+    if (impl_->profile == Regime1Profile::HighRate && cfg_.M == 1u) {
+        return impl_->encode_raid5_slice_null_r1(
+            data_shards, parity_out[0], slice_bytes, pool, byte_offset, /*allow_nt=*/false);
+    }
+    const size_t need_ws = ((slice_bytes & size_t{63u}) == 0u)
+                               ? (impl_->metadata_scratch_bytes() + impl_->slab_bytes_for_tile(64u))
+                               : impl_->min_tail_workspace_bytes();
+    if (need_ws == kWorkspaceOverflow || workspace.capacity_bytes() < need_ws) {
+        return CodecStatus::WorkspaceTooSmall;
+    }
+    if (!workspace.data() || !is_aligned64_ptr(workspace.data())) {
+        return CodecStatus::UnalignedBuffer;
+    }
+    CheckedWorkspaceLayout meta_lay(workspace.data(), impl_->metadata_scratch_bytes());
+    const uint8_t** data_u8 = meta_lay.alloc_array<const uint8_t*>(cfg_.K);
+    if (meta_lay.overflow || (cfg_.K > 0u && !data_u8)) {
+        return CodecStatus::WorkspaceTooSmall;
+    }
+    for (uint32_t j = 0u; j < cfg_.K; ++j) {
+        data_u8[j] = static_cast<const uint8_t*>(data_shards[j]);
+    }
     return impl_->encode_internal(
-        reinterpret_cast<const uint8_t* const*>(data_shards),
-        parity_out, nullptr, slice_bytes, workspace, pool,
+        data_u8, parity_out, nullptr, slice_bytes, workspace, pool,
         byte_offset, /*allow_null_data=*/true, /*allow_nt=*/false);
 }
 
@@ -8735,14 +8792,19 @@ void Regime1GF256LCH::set_force_cauchy_spillover(bool force_cauchy) noexcept {
 }  // namespace avx512_backend
 
 std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config) {
-    return std::make_unique<avx512_backend::Regime1GF256LCH>(config);
+    std::unique_ptr<avx512_backend::Regime1GF256LCH> codec(
+        new (std::nothrow) avx512_backend::Regime1GF256LCH(config));
+    if (!codec || !codec->init_valid()) return nullptr;
+    return codec;
 }
 
 std::unique_ptr<IErasureCodec> make_regime1_codec_avx512_with_spill(
     const ScheduleConfig& config,
     bool force_cauchy_spillover,
     uint32_t aligned_u_override) {
-    auto codec = std::make_unique<avx512_backend::Regime1GF256LCH>(config);
+    std::unique_ptr<avx512_backend::Regime1GF256LCH> codec(
+        new (std::nothrow) avx512_backend::Regime1GF256LCH(config));
+    if (!codec || !codec->init_valid()) return nullptr;
     if (force_cauchy_spillover) {
         codec->set_force_cauchy_spillover(true);
     } else if (aligned_u_override != 0u) {
@@ -8753,22 +8815,21 @@ std::unique_ptr<IErasureCodec> make_regime1_codec_avx512_with_spill(
 
 bool query_regime1_avx512_aligned_spillover_u(const IErasureCodec* codec,
                                               uint32_t& out_u) noexcept {
-    if (const auto* r1 = dynamic_cast<const avx512_backend::Regime1GF256LCH*>(codec)) {
-        out_u = r1->aligned_spillover_u();
-        return true;
-    }
-    return false;
+    return codec != nullptr && codec->query_aligned_spillover_u(out_u, /*avx512_only=*/true);
 }
 #else
 std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config) {
-    return std::make_unique<Regime1GF256LCH>(config);
+    std::unique_ptr<Regime1GF256LCH> codec(new (std::nothrow) Regime1GF256LCH(config));
+    if (!codec || !codec->init_valid()) return nullptr;
+    return codec;
 }
 
 std::unique_ptr<IErasureCodec> make_regime1_codec_with_spill(
     const ScheduleConfig& config,
     bool force_cauchy_spillover,
     uint32_t aligned_u_override) {
-    auto codec = std::make_unique<Regime1GF256LCH>(config);
+    std::unique_ptr<Regime1GF256LCH> codec(new (std::nothrow) Regime1GF256LCH(config));
+    if (!codec || !codec->init_valid()) return nullptr;
     if (force_cauchy_spillover) {
         codec->set_force_cauchy_spillover(true);
     } else if (aligned_u_override != 0u) {
@@ -8778,11 +8839,7 @@ std::unique_ptr<IErasureCodec> make_regime1_codec_with_spill(
 }
 
 bool query_regime1_aligned_spillover_u(const IErasureCodec* codec, uint32_t& out_u) noexcept {
-    if (const auto* r1 = dynamic_cast<const Regime1GF256LCH*>(codec)) {
-        out_u = r1->aligned_spillover_u();
-        return true;
-    }
-    return false;
+    return codec != nullptr && codec->query_aligned_spillover_u(out_u, /*avx512_only=*/false);
 }
 #endif
 

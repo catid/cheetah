@@ -198,9 +198,6 @@ CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
     }
     const ByteSpan upd_arr = make_span(updates, upd_arr_bytes);
 
-    if (num_updates > K) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
     for (uint32_t u = 0u; u < num_updates; ++u) {
         const CheetahParityUpdate& d = updates[u];
         if (d.original_index >= K || !d.new_data || !span_valid(d.new_data, buffer_bytes)) {
@@ -1369,17 +1366,16 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
         return CHEETAH_SUCCESS;
     }
 
-    CheetahParityUpdate stack_a[64];
-    CheetahParityUpdate stack_b[64];
-    CheetahParityUpdate* cur_buf =
-        (e->num_updates <= 64u)
-            ? stack_a
-            : reinterpret_cast<CheetahParityUpdate*>(ws_view.sorted_updates_a);
-    CheetahParityUpdate* nxt_buf =
-        (e->num_updates <= 64u)
-            ? stack_b
-            : reinterpret_cast<CheetahParityUpdate*>(ws_view.sorted_updates_b);
-    if (!cur_buf || !nxt_buf) {
+    CheetahParityUpdate stack_sorted[64];
+    CheetahParityUpdate stack_wave[64];
+    UpdateDupRun stack_runs[33];
+    CheetahParityUpdate* sorted_buf =
+        (e->num_updates <= 64u) ? stack_sorted : ws_view.sorted_updates_a;
+    CheetahParityUpdate* wave_buf =
+        (e->num_updates <= 64u) ? stack_wave : ws_view.sorted_updates_b;
+    UpdateDupRun* runs =
+        (e->num_updates <= 64u) ? stack_runs : ws_view.dup_runs;
+    if (!sorted_buf || !wave_buf || !runs) {
         return CHEETAH_INTERNAL_ERROR;
     }
 
@@ -1389,25 +1385,42 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
         if ((d.old_data != nullptr) && d.old_data == d.new_data) {
             continue;
         }
-        cur_buf[rem++] = d;
+        sorted_buf[rem++] = d;
     }
-    heapsort_parity_updates(cur_buf, rem);
+    heapsort_parity_updates(sorted_buf, rem);
 
-    while (rem > 0u) {
+    // Emit Wave 0 and record active duplicate-index runs in a single O(U) scan
+    // so total descriptor copies across ALL waves equals `rem <= U` (strictly O(U)!).
+    uint32_t w0_cnt = 0u;
+    uint32_t n_runs = 0u;
+    uint32_t idx_scan = 0u;
+    while (idx_scan < rem) {
+        const uint32_t orig_idx = sorted_buf[idx_scan].original_index;
+        wave_buf[w0_cnt++] = sorted_buf[idx_scan];
+        uint32_t run_end = idx_scan + 1u;
+        while (run_end < rem && sorted_buf[run_end].original_index == orig_idx) {
+            ++run_end;
+        }
+        if (run_end > idx_scan + 1u) {
+            runs[n_runs++] = UpdateDupRun{idx_scan + 1u, run_end};
+        }
+        idx_scan = run_end;
+    }
+    if (w0_cnt > 0u) {
+        exec_sorted_unique_wave(e, desc, kt, L, num_bulk_tiles, ws_view, wave_buf, w0_cnt, w0_cnt);
+    }
+    while (n_runs > 0u) {
         uint32_t w_cnt = 0u;
-        uint32_t dup_cnt = 0u;
-        for (uint32_t i = 0u; i < rem; ++i) {
-            if (w_cnt == 0u || cur_buf[i].original_index > cur_buf[w_cnt - 1u].original_index) {
-                cur_buf[w_cnt++] = cur_buf[i];
-            } else {
-                nxt_buf[dup_cnt++] = cur_buf[i];
+        uint32_t nxt_runs = 0u;
+        for (uint32_t r = 0u; r < n_runs; ++r) {
+            UpdateDupRun dr = runs[r];
+            wave_buf[w_cnt++] = sorted_buf[dr.cur++];
+            if (dr.cur < dr.end) {
+                runs[nxt_runs++] = dr;
             }
         }
-        exec_sorted_unique_wave(e, desc, kt, L, num_bulk_tiles, ws_view, cur_buf, w_cnt, w_cnt);
-        CheetahParityUpdate* tmp = cur_buf;
-        cur_buf = nxt_buf;
-        nxt_buf = tmp;
-        rem = dup_cnt;
+        exec_sorted_unique_wave(e, desc, kt, L, num_bulk_tiles, ws_view, wave_buf, w_cnt, w_cnt);
+        n_runs = nxt_runs;
     }
     return CHEETAH_SUCCESS;
 }

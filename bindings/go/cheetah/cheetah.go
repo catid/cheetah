@@ -1,9 +1,11 @@
-// Package cheetah provides safe, zero-dependency, zero-allocation Go bindings
-// for the Cheetah-RS CHEETAH_2.0 C11 Reed-Solomon erasure coding ABI (include/cheetah.h).
+// Package cheetah provides safe, zero-dependency Go bindings for the Cheetah-RS
+// CHEETAH_2.0 C11 Reed-Solomon erasure coding ABI (include/cheetah.h).
 //
-// All cgo pointer staging lives inside reusable C-allocated Scratch slabs with
-// explicit runtime.Pinner lifecycles, keeping every call strictly compliant with
-// GOEXPERIMENT=cgocheck2 and achieving 0 allocs/op on reused Scratch handles.
+// C-heap AlignedBuf calls paired with a reused per-goroutine Scratch achieve
+// strict 0 B/op, 0 allocs/op on all hot paths. Standard Go [][]byte methods
+// (*Bytes) stage pointers in the same reusable C Scratch slabs (0 C-heap
+// allocations per call) with explicit runtime.Pinner lifecycles for full
+// GOEXPERIMENT=cgocheck2 compliance.
 package cheetah
 
 /*
@@ -42,6 +44,8 @@ const (
 
 	maxInt   = int(^uint(0) >> 1)
 	maxSizeT = ^C.size_t(0)
+	// MaxShardBytes mirrors C's SIZE_MAX / 4 shard size ceiling (fits in Go int on 32-bit and 64-bit).
+	MaxShardBytes = int(maxSizeT / 4)
 )
 
 // Result mirrors CheetahResult from include/cheetah.h (CHEETAH_2.0).
@@ -218,8 +222,8 @@ const (
 type RecoverFlags uint32
 
 const (
-	RecoverDataOnly        RecoverFlags = C.CHEETAH_RECOVER_DATA_ONLY
-	RecoverAll             RecoverFlags = C.CHEETAH_RECOVER_ALL
+	RecoverDataOnly         RecoverFlags = C.CHEETAH_RECOVER_DATA_ONLY
+	RecoverAll              RecoverFlags = C.CHEETAH_RECOVER_ALL
 	RecoverFlagPrevalidated RecoverFlags = C.CHEETAH_FLAG_PREVALIDATED
 )
 
@@ -233,7 +237,13 @@ const (
 	CorrectFlagPrevalidated CorrectFlags = C.CHEETAH_FLAG_PREVALIDATED
 )
 
-// LocateReport holds discovered corrupted shard indices and counts from Locate or Correct.
+// LocateReport holds discovered corrupted shard indices and counts from Locate/LocateBytes
+// or Correct/CorrectBytes.
+//
+// Lifetime note: When a non-nil *Scratch is supplied, ErrorIndices aliases Scratch's internal
+// reusable buffer to achieve 0 allocs/op and remains valid only until the next Locate*/Correct*
+// call or Scratch.Close() on that *Scratch. Copy ErrorIndices (or use LocateInto / LocateBytesInto
+// with a caller-owned slice) if retaining the indices across subsequent Scratch operations.
 type LocateReport struct {
 	ErrorIndices []uint32
 	NumErrors    uint32
@@ -307,7 +317,7 @@ func sizeToInt(sz C.size_t) (int, error) {
 }
 
 func validatePositiveShardBytes(shardBytes int) error {
-	if shardBytes <= 0 || shardBytes > maxInt/4 {
+	if shardBytes <= 0 || shardBytes > MaxShardBytes {
 		return fmt.Errorf("invalid shardBytes %d: %w", shardBytes, ErrInvalidSize)
 	}
 	return nil
@@ -366,6 +376,9 @@ func (s *threadPoolState) close() {
 }
 
 // ThreadPool wraps an opaque CheetahThreadPool shareable across many Plans.
+//
+// Calling Close() marks the pool closed to new Plans immediately while deferring
+// C worker destruction until every live Plan bound to the pool has been closed.
 type ThreadPool struct {
 	state *threadPoolState
 }
@@ -453,6 +466,11 @@ func (s *alignedBufState) finalize() {
 }
 
 // AlignedBuf owns a 64-byte aligned C heap buffer allocated via cheetah_alloc_aligned.
+//
+// Call Close() deterministically when finished (a GC finalizer provides a fallback
+// safety net). Any raw []byte view obtained via Bytes() or Slice() aliases C memory
+// directly and MUST NOT be read or written after Close() or after the AlignedBuf
+// becomes unreachable to the Go garbage collector.
 type AlignedBuf struct {
 	state *alignedBufState
 }
@@ -479,6 +497,7 @@ func NewAlignedBuf(n int) (*AlignedBuf, error) {
 	return &AlignedBuf{state: st}, nil
 }
 
+// NewAlignedBufFromBytes allocates a 64-byte aligned buffer initialized with a copy of src.
 func NewAlignedBufFromBytes(src []byte) (*AlignedBuf, error) {
 	b, err := NewAlignedBuf(len(src))
 	if err != nil {
@@ -509,6 +528,13 @@ func (a *AlignedBuf) IsAligned() bool {
 	return a.state.ptr != nil && uintptr(a.state.ptr)%Alignment == 0
 }
 
+// Bytes returns a zero-copy []byte view backed directly by AlignedBuf's C-heap memory.
+//
+// Lifetime & concurrency warning: Because Go's garbage collector does not track C pointers
+// inside the returned slice header, the caller MUST keep `a` reachable (e.g. via defer a.Close()
+// or runtime.KeepAlive(a)) for the entire use of the slice and MUST NOT call a.Close()
+// concurrently or access the slice after a.Close(). When a scoped callback or Go-heap copy
+// is preferred, use WithBytes, CopyTo, or CloneBytes instead.
 func (a *AlignedBuf) Bytes() []byte {
 	if a == nil || a.state == nil {
 		return nil
@@ -521,10 +547,12 @@ func (a *AlignedBuf) Bytes() []byte {
 	return unsafe.Slice((*byte)(a.state.ptr), a.state.n)
 }
 
+// Slice is an alias for Bytes; the same C-memory lifetime and Close() rules apply.
 func (a *AlignedBuf) Slice() []byte {
 	return a.Bytes()
 }
 
+// CloneBytes returns a fresh Go-heap []byte copy that remains valid after a.Close().
 func (a *AlignedBuf) CloneBytes() []byte {
 	if a == nil || a.state == nil {
 		return nil
@@ -539,6 +567,7 @@ func (a *AlignedBuf) CloneBytes() []byte {
 	return out
 }
 
+// CopyTo copies up to len(dst) bytes into a caller-owned Go slice under a read lock.
 func (a *AlignedBuf) CopyTo(dst []byte) int {
 	if a == nil || a.state == nil || len(dst) == 0 {
 		return 0
@@ -551,6 +580,8 @@ func (a *AlignedBuf) CopyTo(dst []byte) int {
 	return copy(dst, unsafe.Slice((*byte)(a.state.ptr), a.state.n))
 }
 
+// WithBytes invokes fn with a read-locked []byte view, preventing concurrent Close() or GC
+// finalization for the duration of fn. Do not retain the slice argument after fn returns.
 func (a *AlignedBuf) WithBytes(fn func([]byte)) {
 	if fn == nil {
 		return
@@ -568,6 +599,8 @@ func (a *AlignedBuf) WithBytes(fn func([]byte)) {
 	fn(unsafe.Slice((*byte)(a.state.ptr), a.state.n))
 }
 
+// Close releases the underlying 64-byte aligned C buffer immediately (idempotent).
+// Any slice previously returned by Bytes() or Slice() becomes invalid upon Close().
 func (a *AlignedBuf) Close() {
 	if a == nil || a.state == nil {
 		return
@@ -778,17 +811,77 @@ func (s *scratchState) ensureScalarsLocked() (*C.cheetah_go_scalars_t, error) {
 	return s.scalars, nil
 }
 
-func (s *scratchState) sortDedupAndRLock(buf []*alignedBufState) {
-	for i := 1; i < len(buf); i++ {
-		cur := buf[i]
-		curAddr := uintptr(unsafe.Pointer(cur))
-		j := i - 1
-		for j >= 0 && uintptr(unsafe.Pointer(buf[j])) > curAddr {
-			buf[j+1] = buf[j]
-			j--
-		}
-		buf[j+1] = cur
+// sortAlignedStates sorts buf in ascending uintptr address order with 0 allocations:
+//   - O(N) fastpath when already non-decreasing
+//   - in-place insertion sort for small N <= 24
+//   - iterative O(N log N) binary max-heap heapsort for N > 24 (0 recursion, 0 allocs)
+func sortAlignedStates(buf []*alignedBufState) {
+	n := len(buf)
+	if n <= 1 {
+		return
 	}
+	sorted := true
+	prev := uintptr(unsafe.Pointer(buf[0]))
+	for i := 1; i < n; i++ {
+		cur := uintptr(unsafe.Pointer(buf[i]))
+		if cur < prev {
+			sorted = false
+			break
+		}
+		prev = cur
+	}
+	if sorted {
+		return
+	}
+	if n <= 24 {
+		for i := 1; i < n; i++ {
+			cur := buf[i]
+			curAddr := uintptr(unsafe.Pointer(cur))
+			j := i - 1
+			for j >= 0 && uintptr(unsafe.Pointer(buf[j])) > curAddr {
+				buf[j+1] = buf[j]
+				j--
+			}
+			buf[j+1] = cur
+		}
+		return
+	}
+
+	siftDown := func(root, end int) {
+		val := buf[root]
+		valAddr := uintptr(unsafe.Pointer(val))
+		for {
+			child := 2*root + 1
+			if child >= end {
+				break
+			}
+			childAddr := uintptr(unsafe.Pointer(buf[child]))
+			if right := child + 1; right < end {
+				if rightAddr := uintptr(unsafe.Pointer(buf[right])); rightAddr > childAddr {
+					child = right
+					childAddr = rightAddr
+				}
+			}
+			if valAddr >= childAddr {
+				break
+			}
+			buf[root] = buf[child]
+			root = child
+		}
+		buf[root] = val
+	}
+
+	for start := (n - 2) / 2; start >= 0; start-- {
+		siftDown(start, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		buf[0], buf[end] = buf[end], buf[0]
+		siftDown(0, end)
+	}
+}
+
+func (s *scratchState) sortDedupAndRLock(buf []*alignedBufState) {
+	sortAlignedStates(buf)
 	if len(buf) > 1 {
 		w := 1
 		for i := 1; i < len(buf); i++ {
@@ -856,8 +949,14 @@ func (s *scratchState) unlockAligned() {
 	s.lockBuf = s.lockBuf[:0]
 }
 
-// Scratch holds reusable C workspace + pointer/mask staging buffers for zero-allocation calls.
-// Not safe for concurrent use by two goroutines simultaneously; use one Scratch per worker goroutine.
+// Scratch holds reusable C workspace + pointer/mask/update staging slabs for zero-allocation calls.
+//
+// Concurrency & lifetime rules:
+//   - A Scratch instance is NOT safe for concurrent use by multiple goroutines simultaneously;
+//     use one Scratch per worker goroutine (or a sync.Pool of *Scratch) when sharing a *Plan.
+//   - Do not call Scratch.Close() concurrently with an in-flight Plan call using it.
+//   - LocateReport.ErrorIndices returned by Locate, LocateBytes, Correct, or CorrectBytes with a
+//     non-nil *Scratch aliases Scratch's internal buffer until the next Locate*/Correct* call or Close().
 type Scratch struct {
 	state *scratchState
 }
@@ -869,7 +968,8 @@ func NewEmptyScratch() *Scratch {
 	return &Scratch{state: st}
 }
 
-// NewScratch pre-allocates all C workspace and staging arrays for plan at shardBytes across OpAll.
+// NewScratch pre-allocates all C workspace and staging arrays for plan at shardBytes across OpAll
+// (including full K update descriptor slots so any U <= K update batch performs 0 reallocations).
 func NewScratch(plan *Plan, shardBytes int) (*Scratch, error) {
 	if plan == nil {
 		return nil, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
@@ -877,7 +977,8 @@ func NewScratch(plan *Plan, shardBytes int) (*Scratch, error) {
 	return NewScratchOps(plan, shardBytes, OpAll, plan.OriginalCount())
 }
 
-// NewScratchOps pre-allocates Scratch for specific opMask and maxUpdates.
+// NewScratchOps pre-allocates Scratch for specific opMask and maxUpdates (0 hot-path reallocations
+// for any update batch with len(updates) <= maxUpdates).
 func NewScratchOps(plan *Plan, shardBytes int, opMask OpMask, maxUpdates uint32) (*Scratch, error) {
 	if plan == nil {
 		return nil, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
@@ -890,8 +991,20 @@ func NewScratchOps(plan *Plan, shardBytes int, opMask OpMask, maxUpdates uint32)
 	r := int(plan.RecoveryCount())
 	n := k + r
 
+	uPre := 0
+	if (opMask & OpUpdate) != 0 {
+		uPre = int(maxUpdates)
+		if uPre > k {
+			uPre = k
+		}
+	}
+	lockCap := n
+	if r+2*uPre > lockCap {
+		lockCap = r + 2*uPre
+	}
+
 	st := &scratchState{
-		lockBuf: make([]*alignedBufState, 0, n+4),
+		lockBuf: make([]*alignedBufState, 0, lockCap),
 	}
 	if _, _, err := st.ensureWsLocked(wsReq); err != nil {
 		st.freeCSlabsLocked()
@@ -915,10 +1028,6 @@ func NewScratchOps(plan *Plan, shardBytes int, opMask OpMask, maxUpdates uint32)
 		st.freeCSlabsLocked()
 		return nil, err
 	}
-	uPre := int(maxUpdates)
-	if uPre > 64 {
-		uPre = 64
-	}
 	if uPre > 0 {
 		if _, _, err := st.ensureUpdatesLocked(uPre); err != nil {
 			st.freeCSlabsLocked()
@@ -929,7 +1038,6 @@ func NewScratchOps(plan *Plan, shardBytes int, opMask OpMask, maxUpdates uint32)
 		st.freeCSlabsLocked()
 		return nil, err
 	}
-	st.lockBuf = make([]*alignedBufState, 0, n+2*uPre)
 	runtime.SetFinalizer(st, (*scratchState).finalize)
 	return &Scratch{state: st}, nil
 }
@@ -984,7 +1092,7 @@ type planState struct {
 	k         uint32
 	r         uint32
 	g         int
-	poolOwner *ThreadPool // keeps shared ThreadPool alive across GC!
+	poolOwner *threadPoolState // immutable reference to acquired *threadPoolState (W4-P0-17)
 }
 
 func (s *planState) finalize() {
@@ -1002,13 +1110,17 @@ func (s *planState) close() {
 		C.cheetah_plan_destroy(s.raw)
 		s.raw = nil
 	}
-	if s.poolOwner != nil && s.poolOwner.state != nil {
-		s.poolOwner.state.releaseFromPlan()
+	if s.poolOwner != nil {
+		s.poolOwner.releaseFromPlan()
+		s.poolOwner = nil
 	}
-	s.poolOwner = nil
 }
 
-// Plan wraps an immutable, lock-free C CheetahPlan handle (safe for concurrent goroutines).
+// Plan wraps an immutable, lock-free C CheetahPlan handle.
+//
+// Concurrency rules: A *Plan is safe for concurrent calls across multiple goroutines
+// provided each concurrent call supplies its own per-goroutine *Scratch (or nil) and
+// mutually disjoint writable output shard buffers.
 type Plan struct {
 	state *planState
 }
@@ -1018,7 +1130,7 @@ type Plan struct {
 func NewPlan(originalCount, recoveryCount uint32, opts *Options) (*Plan, error) {
 	var rawPlan *C.CheetahPlan
 	var rc C.CheetahResult
-	var poolRef *ThreadPool
+	var poolSt *threadPoolState
 
 	if opts == nil {
 		rc = C.cheetah_plan_create(C.uint32_t(originalCount), C.uint32_t(recoveryCount), nil, &rawPlan)
@@ -1031,19 +1143,20 @@ func NewPlan(originalCount, recoveryCount uint32, opts *Options) (*Plan, error) 
 		cOpts.nt_policy = C.CheetahNtPolicy(opts.NtPolicy)
 		cOpts.hint_shard_bytes = C.uint32_t(opts.HintShardBytes)
 		if opts.Pool != nil {
-			if opts.Pool.state == nil {
+			acquiredState := opts.Pool.state
+			if acquiredState == nil {
 				return nil, fmt.Errorf("invalid ThreadPool: %w", ErrInvalidArgument)
 			}
-			poolRaw, err := opts.Pool.state.acquireForPlan()
+			poolRaw, err := acquiredState.acquireForPlan()
 			if err != nil {
 				return nil, err
 			}
 			cOpts.pool = poolRaw
-			poolRef = opts.Pool
+			poolSt = acquiredState
 			rc = C.cheetah_plan_create(C.uint32_t(originalCount), C.uint32_t(recoveryCount), &cOpts, &rawPlan)
 			if rc != C.CHEETAH_SUCCESS {
-				opts.Pool.state.releaseFromPlan()
-				poolRef = nil
+				acquiredState.releaseFromPlan()
+				poolSt = nil
 			}
 		} else {
 			rc = C.cheetah_plan_create(C.uint32_t(originalCount), C.uint32_t(recoveryCount), &cOpts, &rawPlan)
@@ -1061,7 +1174,7 @@ func NewPlan(originalCount, recoveryCount uint32, opts *Options) (*Plan, error) 
 		k:         originalCount,
 		r:         recoveryCount,
 		g:         g,
-		poolOwner: poolRef,
+		poolOwner: poolSt,
 	}
 	runtime.SetFinalizer(st, (*planState).finalize)
 	return &Plan{state: st}, nil
@@ -1161,11 +1274,15 @@ func (p *Plan) validatePlanShardBytesLocked(shardBytes int) error {
 }
 
 func (p *Plan) scratchBytesWithLocked(st *scratchState, shardBytes int, opMask OpMask, maxUpdates uint32) (int, error) {
-	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
-		return 0, err
+	// Mirror native C cheetah_plan_scratch_bytes validation order: opMask & maxUpdates BEFORE shardBytes.
+	if opMask == 0 || (opMask&^OpAll) != 0 {
+		return 0, fmt.Errorf("invalid opMask 0x%x: %w", uint32(opMask), ErrInvalidArgument)
 	}
 	if (opMask&OpUpdate) != 0 && maxUpdates > p.state.k {
 		return 0, fmt.Errorf("maxUpdates %d > originalCount %d: %w", maxUpdates, p.state.k, ErrInvalidArgument)
+	}
+	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
+		return 0, err
 	}
 	if st != nil {
 		sc, err := st.ensureScalarsLocked()
@@ -1215,6 +1332,11 @@ func (p *Plan) ScratchBytes(shardBytes int, opMask OpMask, maxUpdates uint32) (i
 		return 0, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
 	return p.scratchBytesLocked(shardBytes, opMask, maxUpdates)
+}
+
+// UpdateWorkspaceBytes is a convenience helper forwarding to p.ScratchBytes(shardBytes, OpUpdate, maxUpdates).
+func (p *Plan) UpdateWorkspaceBytes(shardBytes int, maxUpdates uint32) (int, error) {
+	return p.ScratchBytes(shardBytes, OpUpdate, maxUpdates)
 }
 
 // AlignedParityUpdate describes one AlignedBuf shard mutation for Plan.UpdateParity.
@@ -1323,9 +1445,6 @@ func (p *Plan) Verify(shardBytes int, data []*AlignedBuf, parity []*AlignedBuf, 
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return false, err
 	}
-	if r == 0 {
-		return false, ErrUnsupported
-	}
 
 	st, isTemp, err := acquireScratch(scratch)
 	if err != nil {
@@ -1333,6 +1452,19 @@ func (p *Plan) Verify(shardBytes int, data []*AlignedBuf, parity []*AlignedBuf, 
 	}
 	defer releaseScratch(st, isTemp)
 	defer runtime.KeepAlive(scratch)
+
+	st.lockAligned2(data, parity)
+	defer st.unlockAligned()
+
+	// Validate data shard buffers before R == 0 check, aligning R == 0 error precedence with VerifyBytes (P2 #18).
+	for i := 0; i < k; i++ {
+		if _, err := data[i].validateShardLocked(shardBytes); err != nil {
+			return false, err
+		}
+	}
+	if r == 0 {
+		return false, ErrUnsupported
+	}
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpVerify, 0)
 	if err != nil {
@@ -1351,15 +1483,8 @@ func (p *Plan) Verify(shardBytes int, data []*AlignedBuf, parity []*AlignedBuf, 
 		return false, err
 	}
 
-	st.lockAligned2(data, parity)
-	defer st.unlockAligned()
-
 	for i := 0; i < k; i++ {
-		ptr, err := data[i].validateShardLocked(shardBytes)
-		if err != nil {
-			return false, err
-		}
-		origPtrs[i] = ptr
+		origPtrs[i] = data[i].state.ptr
 	}
 	for j := 0; j < r; j++ {
 		ptr, err := parity[j].validateShardLocked(shardBytes)
@@ -1599,7 +1724,10 @@ func (p *Plan) LocateInto(shardBytes int, shards []*AlignedBuf, erased []bool, d
 	}, nil
 }
 
-// Locate performs read-only error location returning a LocateReport backed by Scratch (0 allocs/op).
+// Locate performs read-only error location returning a LocateReport (0 allocs/op when scratch != nil).
+//
+// Warning: When scratch != nil, LocateReport.ErrorIndices aliases scratch's internal buffer and is
+// overwritten by subsequent Locate*/Correct* calls on the same Scratch.
 func (p *Plan) Locate(shardBytes int, shards []*AlignedBuf, erased []bool, scratch *Scratch) (LocateReport, error) {
 	if p == nil || p.state == nil {
 		return LocateReport{}, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
@@ -1649,6 +1777,9 @@ func (p *Plan) Locate(shardBytes int, shards []*AlignedBuf, erased []bool, scrat
 }
 
 // Correct performs joint errors-and-erasures correction over AlignedBuf shards (0 allocs/op with Scratch).
+//
+// Warning: When scratch != nil, LocateReport.ErrorIndices aliases scratch's internal buffer and is
+// overwritten by subsequent Locate*/Correct* calls on the same Scratch.
 func (p *Plan) Correct(shardBytes int, shards []*AlignedBuf, erased []bool, flags CorrectFlags, scratch *Scratch) (LocateReport, error) {
 	if p == nil || p.state == nil {
 		return LocateReport{}, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
@@ -1664,12 +1795,13 @@ func (p *Plan) Correct(shardBytes int, shards []*AlignedBuf, erased []bool, flag
 	if len(shards) != n || (len(erased) != 0 && len(erased) != n) {
 		return LocateReport{}, fmt.Errorf("shards/erased len != %d: %w", n, ErrInvalidCounts)
 	}
+	// Mirror native C cheetah_plan_correct C-5 precedence: shardBytes BEFORE flags.
+	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
+		return LocateReport{}, err
+	}
 	allowed := CorrectAll | CorrectCollaborativeIRS | CorrectFlagPrevalidated
 	if (flags &^ allowed) != 0 {
 		return LocateReport{}, fmt.Errorf("invalid correct flags 0x%x: %w", uint32(flags), ErrInvalidArgument)
-	}
-	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
-		return LocateReport{}, err
 	}
 
 	st, isTemp, err := acquireScratch(scratch)
@@ -1786,7 +1918,8 @@ func (p *Plan) Correct(shardBytes int, shards []*AlignedBuf, erased []bool, flag
 	}, nil
 }
 
-// UpdateParity performs unified incremental parity updates over AlignedBuf slices (C-27).
+// UpdateParity performs unified incremental parity updates over AlignedBuf slices (C-27, 0 allocs/op
+// when using a Scratch pre-allocated with maxUpdates >= len(updates)).
 func (p *Plan) UpdateParity(shardBytes int, updates []AlignedParityUpdate, parity []*AlignedBuf, scratch *Scratch) error {
 	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
@@ -1801,11 +1934,12 @@ func (p *Plan) UpdateParity(shardBytes int, updates []AlignedParityUpdate, parit
 	if len(parity) != r {
 		return fmt.Errorf("parity count %d != %d: %w", len(parity), r, ErrInvalidCounts)
 	}
-	if len(updates) > k {
-		return fmt.Errorf("updates count %d > %d: %w", len(updates), k, ErrInvalidArgument)
-	}
+	// Mirror native C cheetah_plan_update_parity C-5 precedence: shardBytes BEFORE len(updates) > k.
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
+	}
+	if len(updates) > k {
+		return fmt.Errorf("updates count %d > %d: %w", len(updates), k, ErrInvalidArgument)
 	}
 
 	st, isTemp, err := acquireScratch(scratch)

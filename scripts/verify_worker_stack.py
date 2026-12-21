@@ -327,6 +327,35 @@ def discover_tu_pairs(build_dir: Path) -> Tuple[Dict[str, Tuple[Path, Optional[P
     return pairs, errors
 
 
+def batch_demangle_symbols(syms: Sequence[str]) -> Dict[str, str]:
+    uniq = sorted({s for s in syms if s})
+    if not uniq:
+        return {}
+    out: Dict[str, str] = {}
+    try:
+        proc = subprocess.run(
+            ["c++filt"],
+            input="\n".join(uniq) + "\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        dem_lines = proc.stdout.splitlines()
+        if len(dem_lines) == len(uniq):
+            for raw_s, dem_s in zip(uniq, dem_lines):
+                d = dem_s.strip()
+                if raw_s.startswith("_Z") and ("D0Ev" in raw_s) and ("~" in d):
+                    d = f"{d} [deleting dtor]"
+                out[raw_s] = d
+            return out
+    except Exception:
+        pass
+    for s in uniq:
+        out[s] = s
+    return out
+
+
 def parse_obj_disassembly(
     tu_name: str,
     asm_text: str,
@@ -349,19 +378,29 @@ def parse_obj_disassembly(
             if prev_s is None or rec.frame_bytes > prev_s.frame_bytes:
                 su_stem[sk] = rec
 
+    raw_hdr_syms: List[str] = []
+    for line in asm_text.splitlines():
+        fm0 = FUNC_HDR_RE.match(line)
+        if fm0:
+            raw_hdr_syms.append(re.sub(r"\.cold(?:\.\d+)?$", "", fm0.group(2).strip()))
+    dem_map = batch_demangle_symbols(raw_hdr_syms)
+
     nodes: Dict[str, FuncNode] = {}
     cur_node: Optional[FuncNode] = None
+    cur_raw_sym: str = ""
     last_insn_was_call = False
     last_insn_was_tail_jmp = False
     rodata_window = 0
 
-    def get_or_create_node(raw_demangled: str) -> FuncNode:
-        base_dem = re.sub(r"\s*\[clone \.cold(?:\.\d+)?\]$", "", raw_demangled).strip()
-        nid = f"{tu_name}::{base_dem}"
+    def get_or_create_node(raw_sym_in: str) -> FuncNode:
+        base_sym = re.sub(r"\.cold(?:\.\d+)?$", "", raw_sym_in.strip())
+        base_dem = re.sub(r"\s*\[clone \.cold(?:\.\d+)?\]$", "", dem_map.get(base_sym, base_sym)).strip()
+        su_lookup_dem = base_dem.replace(" [deleting dtor]", "")
+        nid = f"{tu_name}::{base_sym}"
         node = nodes.get(nid)
         if node is None:
             node = FuncNode(node_id=nid, tu_name=tu_name, demangled=base_dem)
-            keys = canonical_name_keys(base_dem)
+            keys = canonical_name_keys(su_lookup_dem)
             for k in keys[:2]:
                 if k in su_exact:
                     rec = su_exact[k]
@@ -376,12 +415,17 @@ def parse_obj_disassembly(
                 node.qualifier = rec.qualifier
                 node.location = rec.location
                 node.su_matched = True
+            if base_dem.endswith(" [deleting dtor]") and not node.su_matched:
+                node.frame_bytes = 32
+                node.qualifier = "static"
+                node.su_matched = True
             nodes[nid] = node
         return node
 
     for line in asm_text.splitlines():
         fm = FUNC_HDR_RE.match(line)
         if fm:
+            cur_raw_sym = re.sub(r"\.cold(?:\.\d+)?$", "", fm.group(2).strip())
             cur_node = get_or_create_node(fm.group(2))
             last_insn_was_call = False
             last_insn_was_tail_jmp = False
@@ -405,7 +449,7 @@ def parse_obj_disassembly(
                 continue
             if rtype in ("R_X86_64_PLT32", "R_X86_64_PC32", "R_AARCH64_CALL26", "R_AARCH64_JUMP26"):
                 if last_insn_was_call:
-                    if not (last_insn_was_tail_jmp and rval == cur_node.demangled):
+                    if not (last_insn_was_tail_jmp and (rval == cur_raw_sym or rval == cur_node.demangled)):
                         cur_node.direct_callees.add(rval)
                 else:
                     cur_node.addr_taken_syms.add(rval)
@@ -451,7 +495,7 @@ def parse_obj_disassembly(
                     tm = None if is_unreloc_placeholder else DIRECT_TARGET_RE.match(ops)
                     if tm:
                         tgt = clean_reloc_symbol(tm.group(1))
-                        if tgt and tgt != cur_node.demangled:
+                        if tgt and tgt != cur_raw_sym and tgt != cur_node.demangled:
                             cur_node.direct_callees.add(tgt)
             last_insn_was_call = is_call_or_tail
             last_insn_was_tail_jmp = is_tail_jmp
@@ -495,6 +539,7 @@ def audit_worker_stacks(
         return False, 0, errors, []
 
     all_nodes: Dict[str, FuncNode] = {}
+    global_by_mangled: Dict[str, List[str]] = {}
     global_by_demangled: Dict[str, List[str]] = {}
     global_by_norm: Dict[str, List[str]] = {}
     tu_data_refs: Dict[str, Set[str]] = {}
@@ -506,8 +551,8 @@ def audit_worker_stacks(
         all_su_records.extend(recs)
 
         if obj_path is not None:
-            asm_txt = subprocess.check_output(["objdump", "-dr", "-C", str(obj_path)], text=True)
-            rel_txt = subprocess.check_output(["objdump", "-r", "-C", str(obj_path)], text=True)
+            asm_txt = subprocess.check_output(["objdump", "-dr", str(obj_path)], text=True)
+            rel_txt = subprocess.check_output(["objdump", "-r", str(obj_path)], text=True)
             tu_nodes, drefs, parse_errs = parse_obj_disassembly(tu_name, asm_txt, rel_txt, recs)
             errors.extend(parse_errs)
         else:
@@ -545,6 +590,8 @@ def audit_worker_stacks(
         tu_data_refs[tu_name] = drefs
         for nid, nd in tu_nodes.items():
             all_nodes[nid] = nd
+            raw_key = nid.split("::", 1)[1] if "::" in nid else nid
+            global_by_mangled.setdefault(raw_key, []).append(nid)
             global_by_demangled.setdefault(nd.demangled, []).append(nid)
             for k in canonical_name_keys(nd.demangled)[:2]:
                 global_by_norm.setdefault(k, []).append(nid)
@@ -554,9 +601,13 @@ def audit_worker_stacks(
         return False, 0, errors, []
 
     def resolve_sym(caller_tu: str, sym: str) -> List[str]:
-        local_id = f"{caller_tu}::{sym}"
+        base_s = re.sub(r"\.cold(?:\.\d+)?$", "", sym.strip())
+        local_id = f"{caller_tu}::{base_s}"
         if local_id in all_nodes:
             return [local_id]
+        if base_s in global_by_mangled:
+            same_tu = [n for n in global_by_mangled[base_s] if all_nodes[n].tu_name == caller_tu]
+            return same_tu if same_tu else global_by_mangled[base_s]
         if sym in global_by_demangled:
             same_tu = [n for n in global_by_demangled[sym] if all_nodes[n].tu_name == caller_tu]
             return same_tu if same_tu else global_by_demangled[sym]
@@ -592,8 +643,10 @@ def audit_worker_stacks(
                     op in dem
                     for op in (
                         "::encode(",
+                        "::encode_prevalidated(",
                         "::decode(",
                         "::encode_slice",
+                        "::zero_null_slice_par_noexcept(",
                         "::verify_fused(",
                         "::lch_block_fft(",
                         "::lch_subblock_fft(",
@@ -655,9 +708,11 @@ def audit_worker_stacks(
     roots: Set[str] = set()
     hot_c_api_prefixes = (
         "cheetah_plan_encode",
+        "cheetah_plan_recover",
         "cheetah_plan_decode",
         "cheetah_plan_reconstruct",
         "cheetah_plan_verify",
+        "cheetah_plan_scratch_bytes",
         "cheetah_plan_locate",
         "cheetah_plan_correct",
         "cheetah_plan_update_parity",

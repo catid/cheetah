@@ -2,7 +2,8 @@
 
 // Internal Prepared Repair Plan & Shared Immutable Decode-Plan Contracts (Track 0 / T0.2).
 //
-// Strictly internal (`src/internal/core/repair_contract.hpp`, zero public C ABI exposure):
+// Strictly internal `cheetah_core` C++ engine API (`src/internal/core/repair_contract.hpp`,
+// zero public CHEETAH_2.0 C ABI exposure; exercised directly by internal multi-stripe C++ tests):
 //   - Defines `RepairPlanDescriptor`, engine-private `IPreparedRepairPayload`,
 //     immutable thread-safe `PreparedRepairPlan`, and lockstep multi-stripe
 //     `SharedDecodePlan` (`7.5a`).

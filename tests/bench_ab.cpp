@@ -11,63 +11,13 @@
 
 #include "cheetah.h"
 
-#include <vector>
-// --- CHEETAH_2.0 test migration helpers ---
+// --- Zero-allocation CHEETAH_2.0 helpers (no silent engine promotion, no timed std::vector) ---
 namespace cheetah_test_v2 {
-inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
-    size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
-}
-inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
-    size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
-}
-inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
-    size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
-}
-inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
-    size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
-}
 inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
                                    const CheetahOptions* opts, CheetahPlan** out) noexcept {
     CheetahOptions o = opts ? *opts : cheetah_options_default();
     o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
-    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
-        o.engine = CHEETAH_ENGINE_PHILCH32;
-    }
     return cheetah_plan_create(k, r, &o, out);
-}
-inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
-                                   const void* const* orig_in, const void* const* rec_in,
-                                   void* const* out_orig, void* const* out_rec,
-                                   uint32_t rflags, void* ws, size_t ws_bytes) noexcept {
-    const uint32_t K = cheetah_plan_original_count(p);
-    const uint32_t R = cheetah_plan_recovery_count(p);
-    std::vector<void*> shards(K + R, nullptr);
-    std::vector<uint8_t> erased(K + R, 0u);
-    for (uint32_t i = 0u; i < K; ++i) {
-        if (orig_in[i] != nullptr) shards[i] = const_cast<void*>(orig_in[i]);
-        else { shards[i] = out_orig ? out_orig[i] : nullptr; erased[i] = 1u; }
-    }
-    for (uint32_t r = 0u; r < R; ++r) {
-        if (rec_in && rec_in[r] != nullptr) shards[K + r] = const_cast<void*>(rec_in[r]);
-        else {
-            shards[K + r] = ((rflags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[r] : nullptr;
-            erased[K + r] = 1u;
-        }
-    }
-    return cheetah_plan_recover(p, s, shards.data(), erased.data(), rflags, ws, ws_bytes);
-}
-inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
-                                      const void* const* orig_in, const void* const* rec_in,
-                                      void* const* out_orig, void* ws, size_t ws_bytes) noexcept {
-    return plan_decode_s(p, s, orig_in, rec_in, out_orig, nullptr, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
 }
 }  // namespace cheetah_test_v2
 
@@ -182,6 +132,8 @@ bool parse_isa(const char* raw, CheetahCpuIsa& out) {
     if (s == "avx2") { out = CHEETAH_ISA_AVX2; return true; }
     if (s == "avx2_gfni" || s == "avx2-gfni") { out = CHEETAH_ISA_AVX2_GFNI; return true; }
     if (s == "neon") { out = CHEETAH_ISA_NEON; return true; }
+    if (s == "neon_sha3" || s == "neon-sha3") { out = CHEETAH_ISA_NEON_SHA3; return true; }
+    if (s == "sve2") { out = CHEETAH_ISA_SVE2; return true; }
     if (s == "avx512_gfni" || s == "avx512-gfni") { out = CHEETAH_ISA_AVX512_GFNI; return true; }
     if (s == "avx512") { out = CHEETAH_ISA_AVX512; return true; }
     return false;
@@ -233,8 +185,8 @@ void print_usage() {
         "  --erasures <E>        Erased/corrupted shard count (default 1)\n"
         "  --bytes <S>           Shard size in bytes, multiple of 64 (default 65536)\n"
         "  --threads <T>         Worker threads (default 1)\n"
-        "  --engine <E>          auto|direct|gf256_lch|tower_lch\n"
-        "  --isa <ISA>           auto|scalar|ssse3|avx2|avx2_gfni|avx512|avx512_gfni|neon\n"
+        "  --engine <E>          auto|direct|gf256_lch|philch16|philch32|tower_lch\n"
+        "  --isa <ISA>           auto|scalar|ssse3|avx2|avx2_gfni|avx512|avx512_gfni|neon|neon_sha3|sve2\n"
         "  --operation <OP>      encode|decode|decode_all|verify|correct|prepared_decode|\n"
         "                        pool_subset|pool_all|pool_ccd0|pool_hybrid\n"
         "  --seed <U64>          Deterministic PRNG seed (default 2601)\n"
@@ -457,6 +409,7 @@ int run_prepared_decode_bench(const Config& cfg) {
     }
     if ((sc.family == CodecFamily::Regime1_LCH_GF256 && N > 256u) ||
         (sc.family == CodecFamily::Regime0_AffineGFNI && N > 65536u) ||
+        (cfg.engine == CHEETAH_ENGINE_PHILCH16 && N > 65536u) ||
         (sc.family == CodecFamily::Regime2B_TowerLCH && N > 16777216u)) {
         std::fprintf(stderr, "ERROR: unsupported geometry K=%u R=%u (N=%u) for selected engine\n",
                      K, R, N);
@@ -465,11 +418,17 @@ int run_prepared_decode_bench(const Config& cfg) {
     sc.N = N;
     sc.K = K;
     sc.M = R;
-    sc.symbol_bits = (sc.family == CodecFamily::Regime0_AffineGFNI)
-                         ? ((N <= 256u) ? uint8_t{8} : uint8_t{16})
-                         : ((sc.family == CodecFamily::Regime1_LCH_GF256)
-                                ? uint8_t{8}
-                                : ((N <= 65536u) ? uint8_t{16} : uint8_t{32}));
+    if (sc.family == CodecFamily::Regime0_AffineGFNI) {
+        sc.symbol_bits = (N <= 256u) ? uint8_t{8} : uint8_t{16};
+    } else if (sc.family == CodecFamily::Regime1_LCH_GF256) {
+        sc.symbol_bits = uint8_t{8};
+    } else if (cfg.engine == CHEETAH_ENGINE_PHILCH16) {
+        sc.symbol_bits = uint8_t{16};
+    } else if (cfg.engine == CHEETAH_ENGINE_PHILCH32) {
+        sc.symbol_bits = uint8_t{32};
+    } else {
+        sc.symbol_bits = (N <= 65536u) ? uint8_t{16} : uint8_t{32};
+    }
     sc.chunk_bytes = static_cast<uint32_t>(std::min<size_t>(4096u, S));
     sc.num_threads = std::max<uint32_t>(1u, cfg.threads);
     sc.parallel_strategy =
@@ -1156,9 +1115,22 @@ int main(int argc, char** argv) {
     const size_t S = cfg.shard_bytes;
     const size_t rot = static_cast<size_t>(cfg.rotations);
     const bool need_decode_out = (cfg.op == "decode" || cfg.op == "decode_all" || cfg.op == "correct");
-    const size_t enc_wsb = cheetah_test_v2::plan_ws_bytes(plan, S);
-    const size_t ver_wsb = cheetah_test_v2::plan_ver_ws_bytes(plan, S);
-    const size_t cor_wsb = cheetah_test_v2::plan_cor_ws_bytes(plan, S);
+    size_t enc_wsb = 0u;
+    size_t ver_wsb = 0u;
+    size_t cor_wsb = 0u;
+    CheetahResult src_rc = cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &enc_wsb);
+    if (src_rc == CHEETAH_SUCCESS) {
+        src_rc = cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_VERIFY, 0u, &ver_wsb);
+    }
+    if (src_rc == CHEETAH_SUCCESS) {
+        src_rc = cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_wsb);
+    }
+    if (src_rc != CHEETAH_SUCCESS) {
+        std::fprintf(stderr, "ERROR: cheetah_plan_scratch_bytes(S=%zu) failed: %s\n",
+                     S, cheetah_result_string(src_rc));
+        cheetah_plan_destroy(plan);
+        return 1;
+    }
     const size_t ws_high_water = std::max({enc_wsb, ver_wsb, cor_wsb, size_t{64u}});
 
     size_t data_slab_bytes = 0u;
@@ -1261,8 +1233,6 @@ int main(int argc, char** argv) {
                                   : 0u);
     std::vector<uint8_t> erased_data;
     std::vector<uint8_t> erased_par;
-    std::vector<std::vector<const void*>> dec_orig;
-    std::vector<std::vector<const void*>> dec_par;
     if (cfg.op == "decode" || cfg.op == "decode_all") {
         erased_data.assign(K, 0u);
         erased_par.assign(R, 0u);
@@ -1301,14 +1271,25 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        dec_orig = c_orig;
-        dec_par = c_par;
+    }
+
+    // Hoist per-rotation shard pointer tables and erasure masks strictly outside timed loops!
+    std::vector<uint8_t> rec_erased;
+    std::vector<std::vector<void*>> rec_shards;
+    if (cfg.op == "decode" || cfg.op == "decode_all") {
+        const bool rec_all = (cfg.op == "decode_all");
+        rec_erased.assign(N, 0u);
+        for (uint32_t i = 0u; i < K; ++i) rec_erased[i] = erased_data[i];
+        for (uint32_t r = 0u; r < R; ++r) rec_erased[K + r] = erased_par[r];
+        rec_shards.assign(rot, std::vector<void*>(N, nullptr));
         for (size_t sl = 0u; sl < rot; ++sl) {
             for (uint32_t i = 0u; i < K; ++i) {
-                if (erased_data[i]) dec_orig[sl][i] = nullptr;
+                rec_shards[sl][i] = erased_data[i] ? o_orig[sl][i] : m_orig[sl][i];
             }
             for (uint32_t r = 0u; r < R; ++r) {
-                if (erased_par[r]) dec_par[sl][r] = nullptr;
+                rec_shards[sl][K + r] = erased_par[r]
+                                            ? (rec_all ? o_par[sl][r] : nullptr)
+                                            : m_par[sl][r];
             }
         }
     }
@@ -1319,6 +1300,8 @@ int main(int argc, char** argv) {
     rep.error_indices = err_idx.data();
 
     std::vector<uint32_t> cor_targets;
+    std::vector<std::vector<void*>> all_rw;
+    const size_t cor_byte_off = (S > 0u) ? (size_t{13u} % S) : 0u;
     if (cfg.op == "correct") {
         cor_targets.reserve(cor_count);
         for (uint32_t e = 0u; e < cor_count; ++e) {
@@ -1326,6 +1309,11 @@ int main(int argc, char** argv) {
             const uint32_t idx = static_cast<uint32_t>(
                 (static_cast<uint64_t>(e) * K) / std::max<uint32_t>(1u, cor_count));
             cor_targets.push_back(idx);
+        }
+        all_rw.assign(rot, std::vector<void*>(N, nullptr));
+        for (size_t sl = 0u; sl < rot; ++sl) {
+            for (uint32_t j = 0u; j < K; ++j) all_rw[sl][j] = m_orig[sl][j];
+            for (uint32_t r = 0u; r < R; ++r) all_rw[sl][K + r] = m_par[sl][r];
         }
     }
 
@@ -1337,13 +1325,12 @@ int main(int argc, char** argv) {
             return cheetah_plan_encode(plan, S, c_orig[sl].data(), m_par[sl].data(), ws, enc_wsb);
         }
         if (cfg.op == "decode") {
-            return cheetah_test_v2::plan_decode_data(plan, S, dec_orig[sl].data(), dec_par[sl].data(),
-                                                     o_orig[sl].data(), ws, enc_wsb);
+            return cheetah_plan_recover(plan, S, rec_shards[sl].data(), rec_erased.data(),
+                                        CHEETAH_RECOVER_DATA_ONLY, ws, enc_wsb);
         }
         if (cfg.op == "decode_all") {
-            return cheetah_test_v2::plan_decode_s(plan, S, dec_orig[sl].data(), dec_par[sl].data(),
-                                                  o_orig[sl].data(), o_par[sl].data(),
-                                                  CHEETAH_RECOVER_ALL, ws, enc_wsb);
+            return cheetah_plan_recover(plan, S, rec_shards[sl].data(), rec_erased.data(),
+                                        CHEETAH_RECOVER_ALL, ws, enc_wsb);
         }
         if (cfg.op == "verify") {
             uint8_t valid = 0u;
@@ -1354,12 +1341,9 @@ int main(int argc, char** argv) {
         if (cfg.op == "correct") {
             uint8_t* d_base = orig_slab + sl * data_slab_bytes;
             for (uint32_t idx : cor_targets) {
-                d_base[static_cast<size_t>(idx) * S + 13u] ^= 0x5Au;
+                d_base[static_cast<size_t>(idx) * S + cor_byte_off] ^= 0x5Au;
             }
-            std::vector<void*> all_rw(K + R);
-            for (uint32_t j = 0u; j < K; ++j) all_rw[j] = m_orig[sl][j];
-            for (uint32_t r = 0u; r < R; ++r) all_rw[K + r] = m_par[sl][r];
-            return cheetah_plan_correct(plan, S, all_rw.data(), nullptr,
+            return cheetah_plan_correct(plan, S, all_rw[sl].data(), nullptr,
                                         CHEETAH_CORRECT_DATA_ONLY, &rep, ws, cor_wsb);
         }
         return CHEETAH_INVALID_ARGUMENT;

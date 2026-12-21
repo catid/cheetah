@@ -1655,7 +1655,7 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
     const size_t pmd_huge_size = use_hugepage ? query_linux_thp_pmd_size(page_size) : contig_huge_size;
     const size_t max_align_pad = std::max<size_t>(contig_huge_size, pmd_huge_size);
     if (size_bytes > (static_cast<size_t>(-1) - 2u * max_align_pad)) {
-        throw std::bad_alloc();
+        return buf;
     }
     const size_t rounded = (size_bytes + page_size - 1u) & ~(page_size - 1u);
 
@@ -1673,7 +1673,7 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
         void* raw = mmap(nullptr, raw_len, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (raw == MAP_FAILED) {
-            throw std::bad_alloc();
+            return buf;
         }
         const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
         const uintptr_t aligned_addr = (raw_addr + hp_align - 1u) & ~(hp_align - 1u);
@@ -1707,7 +1707,7 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
 # endif
     void* raw = mmap(nullptr, rounded, PROT_READ | PROT_WRITE, flags, -1, 0);
     if (raw == MAP_FAILED) {
-        throw std::bad_alloc();
+        return buf;
     }
     bool advised = false;
 # if defined(MADV_HUGEPAGE)
@@ -1732,18 +1732,18 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
 #else
     (void)use_hugepage;
     if (size_bytes > (static_cast<size_t>(-1) - page_size)) {
-        throw std::bad_alloc();
+        return buf;
     }
     const size_t rounded = (size_bytes + page_size - 1u) & ~(page_size - 1u);
     void* raw = nullptr;
 # if defined(_WIN32)
     raw = _aligned_malloc(rounded, page_size);
     if (!raw) {
-        throw std::bad_alloc();
+        return buf;
     }
 # else
     if (posix_memalign(&raw, page_size, rounded) != 0 || !raw) {
-        throw std::bad_alloc();
+        return buf;
     }
 # endif
     if (populate) {
@@ -1763,10 +1763,6 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes, bool use_hugepage, bool
 // ============================================================================
 // SpinBarrier Implementation
 // ============================================================================
-
-const char* SpinBarrierAborted::what() const noexcept {
-    return "SpinBarrier aborted";
-}
 
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(64)))
@@ -1857,10 +1853,8 @@ bool SpinBarrier::try_arrive_and_wait() noexcept {
     }
 }
 
-void SpinBarrier::arrive_and_wait() {
-    if (!try_arrive_and_wait()) {
-        throw SpinBarrierAborted{};
-    }
+void SpinBarrier::arrive_and_wait() noexcept {
+    (void)try_arrive_and_wait();
 }
 
 void SpinBarrier::abort() noexcept {
@@ -1892,7 +1886,8 @@ PinnedThreadPool::PinnedThreadPool(int num_threads,
                                    const HardwareTopology* topo,
                                    bool pin_caller_thread,
                                    uint32_t spin_hold_us)
-    : spin_hold_ns_(resolve_spin_hold_ns(spin_hold_us)) {
+    : spin_hold_ns_(resolve_spin_hold_ns(spin_hold_us)),
+      explicit_spin_hold_(spin_hold_us != 0u) {
     HardwareTopology discovered;
     const HardwareTopology& t = topo ? *topo : (discovered = discover_topology());
     const auto cpus = t.select_cpus(num_threads, policy);
@@ -1903,7 +1898,8 @@ PinnedThreadPool::PinnedThreadPool(const std::vector<int>& explicit_cpus,
                                    const HardwareTopology* topo,
                                    bool pin_caller_thread,
                                    uint32_t spin_hold_us)
-    : spin_hold_ns_(resolve_spin_hold_ns(spin_hold_us)) {
+    : spin_hold_ns_(resolve_spin_hold_ns(spin_hold_us)),
+      explicit_spin_hold_(spin_hold_us != 0u) {
     HardwareTopology discovered;
     const HardwareTopology& t = topo ? *topo : (discovered = discover_topology());
     if (explicit_cpus.empty()) {
@@ -2433,12 +2429,14 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
 #if !defined(__linux__)
     const bool oversub_pool = (num_threads_ > online_cpus_);
     const bool full_machine_pool = (num_threads_ >= online_cpus_);
+    const uint64_t default_unpinned_spin =
+        oversub_pool ? 6000ULL : (full_machine_pool ? 50000ULL : 300000ULL);
     const uint64_t eff_spin_window =
-        worker_pinning_ok ? spin_window
-                          : (oversub_pool ? 6000ULL : (full_machine_pool ? 50000ULL : 300000ULL));
+        (worker_pinning_ok || explicit_spin_hold_) ? spin_window : default_unpinned_spin;
+    const uint64_t default_unpinned_yield =
+        oversub_pool ? 3000ULL : (full_machine_pool ? 35000ULL : eff_spin_window);
     const uint64_t worker_yield_after_ns =
-        worker_pinning_ok ? spin_window
-                          : (oversub_pool ? 3000ULL : (full_machine_pool ? 35000ULL : eff_spin_window));
+        worker_pinning_ok ? spin_window : std::min<uint64_t>(eff_spin_window, default_unpinned_yield);
 #endif
     slot.pinning_ok.store(worker_pinning_ok ? uint8_t{1u} : uint8_t{0u},
                           std::memory_order_relaxed);
@@ -2453,7 +2451,12 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
 
     for (;;) {
         bool woke = (slot.wake_epoch.load(std::memory_order_acquire) != seen_epoch);
-        if (!woke && !skip_next_spin) {
+#if defined(__linux__)
+        const bool can_spin_now = (spin_window > 0ULL);
+#else
+        const bool can_spin_now = (eff_spin_window > 0ULL);
+#endif
+        if (!woke && !skip_next_spin && can_spin_now) {
             const uint64_t t_start = read_spin_clock_ns();
 #if defined(__linux__)
             for (;;) {
@@ -2516,15 +2519,7 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
             slot.diag_start_ns = read_spin_clock_ns();
         }
 #endif
-        try {
-            current_fn_(current_data_, slot.task_rank, slot.task_count, ctx);
-        } catch (const SpinBarrierAborted&) {
-            slot.worker_aborted = true;
-            abort_barriers();
-        } catch (...) {
-            slot.worker_exception = std::current_exception();
-            abort_barriers();
-        }
+        current_fn_(current_data_, slot.task_rank, slot.task_count, ctx);
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
         if (diag_trace) {
             slot.diag_done_ns = read_spin_clock_ns();
@@ -2676,22 +2671,12 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         }
     }
 
-    std::exception_ptr ep;
-    bool barrier_aborted = false;
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     if (diag_trace) {
         local_trace.ranks[0].start_ns = read_spin_clock_ns();
     }
 #endif
-    try {
-        fn(user_data, 0u, nt, contexts_[0]);
-    } catch (const SpinBarrierAborted&) {
-        barrier_aborted = true;
-        abort_barriers();
-    } catch (...) {
-        ep = std::current_exception();
-        abort_barriers();
-    }
+    fn(user_data, 0u, nt, contexts_[0]);
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     if (diag_trace) {
         const uint64_t t_caller_done = read_spin_clock_ns();
@@ -2818,16 +2803,7 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         } else if (same_cpu) {
             slot.evict_cpu.store(cached_caller_cpu, std::memory_order_relaxed);
         }
-        if (slot.worker_exception) {
-            if (!ep) {
-                ep = slot.worker_exception;
-            }
-            slot.worker_exception = nullptr;
-        }
-        if (slot.worker_aborted) {
-            barrier_aborted = true;
-            slot.worker_aborted = false;
-        }
+
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
         if (diag_trace) {
             local_trace.ranks[k].cpu_id = slot.diag_exec_cpu;
@@ -2844,14 +2820,6 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         g_pool_last_trace = std::move(local_trace);
     }
 #endif
-    if (ep) {
-        reset_barriers();
-        std::rethrow_exception(ep);
-    }
-    if (barrier_aborted) {
-        reset_barriers();
-        throw SpinBarrierAborted{};
-    }
 }
 
 }  // namespace cheetah_core

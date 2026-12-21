@@ -281,7 +281,9 @@ jobs:
           mv /tmp/cheetah-static-prefix /tmp/cheetah-static-relocated
 
           export PKG_CONFIG_PATH="/tmp/cheetah-static-relocated/lib/pkgconfig:/tmp/cheetah-static-relocated/lib/x86_64-linux-gnu/pkgconfig:/tmp/cheetah-static-relocated/lib64/pkgconfig"
-          pkg-config --modversion cheetah
+          pc_ver="$(pkg-config --modversion cheetah)"
+          echo "pkg-config static cheetah version: ${pc_ver}"
+          test "${pc_ver}" = "3.0.0"
           cc -std=c11 -fshort-enums -Wall -Wextra -Werror /tmp/cheetah_pkg_src/c_consumer.c \
             $(pkg-config --cflags --libs --static cheetah) -o /tmp/pc_static_smoke
           ldd_out="$(ldd /tmp/pc_static_smoke)"
@@ -341,12 +343,15 @@ jobs:
 
           export PKG_CONFIG_PATH="/tmp/cheetah-shared-relocated/lib/pkgconfig:/tmp/cheetah-shared-relocated/lib/x86_64-linux-gnu/pkgconfig:/tmp/cheetah-shared-relocated/lib64/pkgconfig"
           export LD_LIBRARY_PATH="/tmp/cheetah-shared-relocated/lib:/tmp/cheetah-shared-relocated/lib/x86_64-linux-gnu:/tmp/cheetah-shared-relocated/lib64"
-          pkg-config --modversion cheetah
+          pc_ver="$(pkg-config --modversion cheetah)"
+          echo "pkg-config shared cheetah version: ${pc_ver}"
+          test "${pc_ver}" = "3.0.0"
           cc -std=c11 -fshort-enums -Wall -Wextra -Werror /tmp/cheetah_pkg_src/c_consumer.c \
             $(pkg-config --cflags --libs cheetah) -o /tmp/pc_shared_smoke
           ldd_out="$(ldd /tmp/pc_shared_smoke)"
-          if ! grep -q "libcheetah.so" <<< "${ldd_out}"; then
-            echo "FAIL: shared pkg-config binary did not link libcheetah.so!"
+          if ! grep -Eq "libcheetah\.so\.3([^0-9]|$)" <<< "${ldd_out}"; then
+            echo "FAIL: shared pkg-config binary did not link SONAME libcheetah.so.3!"
+            echo "${ldd_out}"
             exit 1
           fi
           /tmp/pc_shared_smoke
@@ -443,6 +448,7 @@ jobs:
           python -m pip install --only-binary=:all: numpy
           python -B -c "import numpy; print('numpy', numpy.__version__)"
           pytest -v bindings/python/tests
+          python -O -B -m pytest -v bindings/python/tests
 
   bindings-rust-go:
     runs-on: ubuntu-24.04

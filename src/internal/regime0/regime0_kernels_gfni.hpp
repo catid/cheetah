@@ -12,7 +12,8 @@ void raid5_xor_stripe(uint8_t* __restrict dst,
                       uint32_t num_src,
                       size_t offset,
                       size_t len,
-                      bool first_batch) noexcept;
+                      bool first_batch,
+                      bool nt_store = false) noexcept;
 
 void raid6_pq_stripe(uint8_t* __restrict dst_p,
                      uint8_t* __restrict dst_q,
@@ -21,7 +22,8 @@ void raid6_pq_stripe(uint8_t* __restrict dst_p,
                      uint32_t num_src,
                      size_t offset,
                      size_t len,
-                     bool first_batch) noexcept;
+                     bool first_batch,
+                     bool nt_store = false) noexcept;
 
 void raid6_solve_two_data_inplace_gfni(uint8_t* __restrict buf_a,
                                        uint8_t* __restrict buf_b,
@@ -73,7 +75,8 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    bool planar_altmap,
                                    size_t chunk_bytes,
                                    bool row0_is_ones = false,
-                                   bool col0_is_ones = false) noexcept;
+                                   bool col0_is_ones = false,
+                                   bool nt_store = false) noexcept;
 
 // XMM GFNI normalized-Cauchy merged repair matrix builder for GF(2^8) (ed <= 16, K <= 64).
 // Returns false on unsupported dimensions or degenerate denominators so caller falls back cleanly.
@@ -115,7 +118,8 @@ void raid5_xor_stripe(uint8_t* __restrict dst,
                       uint32_t num_src,
                       size_t offset,
                       size_t len,
-                      bool first_batch) noexcept;
+                      bool first_batch,
+                      bool nt_store = false) noexcept;
 
 void raid6_pq_stripe(uint8_t* __restrict dst_p,
                      uint8_t* __restrict dst_q,
@@ -124,7 +128,8 @@ void raid6_pq_stripe(uint8_t* __restrict dst_p,
                      uint32_t num_src,
                      size_t offset,
                      size_t len,
-                     bool first_batch) noexcept;
+                     bool first_batch,
+                     bool nt_store = false) noexcept;
 
 void raid6_solve_two_data_inplace_gfni(uint8_t* __restrict buf_a,
                                        uint8_t* __restrict buf_b,
@@ -176,7 +181,8 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    bool planar_altmap,
                                    size_t chunk_bytes,
                                    bool row0_is_ones = false,
-                                   bool col0_is_ones = false) noexcept;
+                                   bool col0_is_ones = false,
+                                   bool nt_store = false) noexcept;
 
 bool gf256_build_cauchy_merged_repair_gfni(uint8_t* merged_mat,
                                            const uint32_t* erased_data,

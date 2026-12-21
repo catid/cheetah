@@ -10,6 +10,7 @@
 
 #include "cheetah.h"
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -34,6 +36,15 @@
 #endif
 
 namespace cheetah {
+
+// Distinct inline ABI namespaces isolate exception-enabled vs -fno-exceptions
+// inline template/function instantiations across mixed-flag TUs (0 ODR collisions),
+// while keeping `cheetah::*` source syntax 100% transparent.
+#if CHEETAH_HPP_HAS_EXCEPTIONS
+inline namespace v2_exc {
+#else
+inline namespace v2_noexc {
+#endif
 
 namespace detail {
 [[noreturn]] inline void throw_runtime_or_abort(const char* prefix, CheetahResult rc) {
@@ -62,6 +73,84 @@ namespace detail {
     std::abort();
 #endif
 }
+
+[[noreturn]] inline void throw_invalid_arg_or_abort(const char* msg) {
+#if CHEETAH_HPP_HAS_EXCEPTIONS
+    throw std::invalid_argument(msg);
+#else
+    (void)msg;
+    std::abort();
+#endif
+}
+
+template <typename T>
+inline bool try_resize_vec(std::vector<T>& v, size_t need) noexcept {
+    if (v.size() >= need) {
+        return true;
+    }
+    if (need > v.max_size()) {
+        return false;
+    }
+#if CHEETAH_HPP_HAS_EXCEPTIONS
+    try {
+        v.resize(need);
+        return true;
+    } catch (...) {
+        return false;
+    }
+#else
+    v.resize(need);
+    return true;
+#endif
+}
+
+inline bool addr_spans_overlap(const void* a, size_t a_len, const void* b, size_t b_len) noexcept {
+    if (!a || !b || a_len == 0u || b_len == 0u) {
+        return false;
+    }
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+    const uintptr_t a1 = a0 + a_len;
+    const uintptr_t b1 = b0 + b_len;
+    if (a1 < a0 || b1 < b0) {
+        return true;
+    }
+    return (a0 < b1) && (b0 < a1);
+}
+
+template <typename R>
+inline bool get_contiguous_backing_bytes(const R& rng, const void*& out_ptr, size_t& out_bytes) noexcept {
+    out_ptr = nullptr;
+    out_bytes = 0u;
+    if constexpr (std::ranges::contiguous_range<const R>) {
+        const size_t cnt = std::ranges::size(rng);
+        if (cnt == 0u) {
+            return true;
+        }
+        using Elem = std::remove_reference_t<std::ranges::range_reference_t<const R>>;
+        if (cnt > std::numeric_limits<size_t>::max() / sizeof(Elem)) {
+            return false;
+        }
+        out_ptr = static_cast<const void*>(std::ranges::data(rng));
+        out_bytes = cnt * sizeof(Elem);
+        return true;
+    } else if constexpr (std::ranges::contiguous_range<R>) {
+        auto& mut_rng = const_cast<R&>(rng);
+        const size_t cnt = std::ranges::size(mut_rng);
+        if (cnt == 0u) {
+            return true;
+        }
+        using Elem = std::remove_reference_t<std::ranges::range_reference_t<R>>;
+        if (cnt > std::numeric_limits<size_t>::max() / sizeof(Elem)) {
+            return false;
+        }
+        out_ptr = static_cast<const void*>(std::ranges::data(mut_rng));
+        out_bytes = cnt * sizeof(Elem);
+        return true;
+    } else {
+        return true;
+    }
+}
 }  // namespace detail
 
 using Result = CheetahResult;
@@ -86,10 +175,19 @@ static_assert(sizeof(Result) == 4u && sizeof(Engine) == 4u &&
     return rep;
 }
 
+// Construct a replacement parity-update descriptor (requires non-null old_data & new_data;
+// passing old_data == nullptr poisons the descriptor so update_parity fails closed with
+// CHEETAH_INVALID_ARGUMENT instead of silently reinterpreting the replacement as a delta).
 [[nodiscard]] inline ParityUpdate make_replace_update(uint32_t original_index,
                                                       const void* old_data,
                                                       const void* new_data) noexcept {
     ParityUpdate u{};
+    if (!old_data || !new_data) {
+        u.old_data = nullptr;
+        u.new_data = nullptr;
+        u.original_index = std::numeric_limits<uint32_t>::max();
+        return u;
+    }
     u.old_data = old_data;
     u.new_data = new_data;
     u.original_index = original_index;
@@ -316,6 +414,31 @@ public:
             uint32_t op_mask = CHEETAH_OP_ALL,
             uint32_t max_updates = 0u);
 
+    Scratch(const Scratch&) = delete;
+    Scratch& operator=(const Scratch&) = delete;
+
+    Scratch(Scratch&& other) noexcept
+        : workspace_(std::move(other.workspace_)),
+          stage_const_(std::move(other.stage_const_)),
+          stage_mut_(std::move(other.stage_mut_)),
+          stage_erased_(std::move(other.stage_erased_)),
+          error_indices_(std::move(other.error_indices_)),
+          last_reported_errors_(std::exchange(other.last_reported_errors_, 0u)) {}
+
+    Scratch& operator=(Scratch&& other) noexcept {
+        if (this != &other) {
+            workspace_ = std::move(other.workspace_);
+            stage_const_ = std::move(other.stage_const_);
+            stage_mut_ = std::move(other.stage_mut_);
+            stage_erased_ = std::move(other.stage_erased_);
+            error_indices_ = std::move(other.error_indices_);
+            last_reported_errors_ = std::exchange(other.last_reported_errors_, 0u);
+        }
+        return *this;
+    }
+
+    ~Scratch() noexcept = default;
+
     void ensure_workspace(size_t min_bytes) {
         workspace_.ensure(min_bytes);
     }
@@ -333,7 +456,8 @@ public:
 
     // Borrowed slice of the most recent zero-alloc locate() / correct() error indices.
     [[nodiscard]] std::span<const uint32_t> error_indices() const noexcept {
-        return {error_indices_.data(), last_reported_errors_};
+        const size_t n = std::min<size_t>(last_reported_errors_, error_indices_.size());
+        return {n > 0u ? error_indices_.data() : nullptr, n};
     }
 
 private:
@@ -348,10 +472,36 @@ private:
 
 namespace detail {
 
+// True strictly for raw pointer types or nullptr_t — NEVER fixed C arrays (`T[N]`).
 template <typename T>
 concept RawPtrLike =
     (std::is_pointer_v<std::remove_cvref_t<T>> && !std::is_array_v<std::remove_reference_t<T>>) ||
     std::is_same_v<std::remove_cvref_t<T>, std::nullptr_t>;
+
+template <typename T, typename PtrType>
+concept ExactPtrArg = RawPtrLike<T> && std::convertible_to<T, PtrType>;
+
+template <typename T>
+struct is_borrowed_optional : std::false_type {};
+
+template <typename Inner>
+struct is_borrowed_optional<std::optional<Inner>>
+    : std::bool_constant<std::is_pointer_v<std::remove_cvref_t<Inner>> ||
+                         std::same_as<std::remove_cvref_t<Inner>, std::nullptr_t> ||
+                         std::ranges::borrowed_range<std::remove_cvref_t<Inner>>> {};
+
+// Rejects range adaptors yielding temporary by-value owning containers (e.g. `views::transform`
+// returning a prvalue `std::vector<uint8_t>` or `AlignedBuffer` that dies at the end of each
+// loop step), while allowing all lvalue-reference containers plus borrowed views/spans/pointers.
+template <typename R>
+concept BorrowableShardRange =
+    std::ranges::sized_range<R> &&
+    !RawPtrLike<R> &&
+    (std::is_lvalue_reference_v<std::ranges::range_reference_t<R>> ||
+     std::is_pointer_v<std::remove_cvref_t<std::ranges::range_reference_t<R>>> ||
+     std::is_same_v<std::remove_cvref_t<std::ranges::range_reference_t<R>>, std::nullptr_t> ||
+     std::ranges::borrowed_range<std::remove_cvref_t<std::ranges::range_reference_t<R>>> ||
+     is_borrowed_optional<std::remove_cvref_t<std::ranges::range_reference_t<R>>>::value);
 
 template <typename B>
 concept ReadableByteRange =
@@ -415,7 +565,6 @@ inline bool extract_mut_shard(E&& elem, size_t need_bytes, void*& out_ptr, bool&
         is_null = false;
         return true;
     } else if constexpr (WritableByteRange<E>) {
-        // Reject empty or under-sized destination ranges cleanly!
         if (std::ranges::size(elem) < need_bytes) return false;
         out_ptr = static_cast<void*>(std::ranges::data(elem));
         is_null = false;
@@ -428,6 +577,28 @@ inline bool extract_mut_shard(E&& elem, size_t need_bytes, void*& out_ptr, bool&
         }
         return extract_mut_shard(*elem, need_bytes, out_ptr, is_null);
     }
+}
+
+inline bool validate_backing_vs_scratch_and_mut(const void* tbl_ptr,
+                                                size_t tbl_bytes,
+                                                const void* ws_ptr,
+                                                size_t ws_bytes,
+                                                void* const* mut_ptrs,
+                                                size_t mut_count,
+                                                size_t shard_bytes) noexcept {
+    if (!tbl_ptr || tbl_bytes == 0u) {
+        return true;
+    }
+    if (addr_spans_overlap(tbl_ptr, tbl_bytes, ws_ptr, ws_bytes)) {
+        return false;
+    }
+    for (size_t i = 0u; i < mut_count; ++i) {
+        if (mut_ptrs[i] != nullptr &&
+            addr_spans_overlap(tbl_ptr, tbl_bytes, mut_ptrs[i], shard_bytes)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace detail
@@ -522,28 +693,37 @@ public:
         return Scratch(*this, shard_bytes, op_mask, max_updates);
     }
 
-    // ---- Raw-pointer zero-overhead entry points ----
+    // ---- Raw-pointer zero-overhead entry points (fixed C arrays excluded from decay!) ----
 
+    template <typename OrigPtr, typename RecPtr>
+        requires (detail::ExactPtrArg<OrigPtr, const void* const*> &&
+                  detail::ExactPtrArg<RecPtr, void* const*>)
     Result encode(size_t shard_bytes,
-                  const void* const* original_data,
-                  void* const* recovery_data,
+                  OrigPtr&& original_data,
+                  RecPtr&& recovery_data,
                   void* workspace = nullptr,
                   size_t workspace_bytes = 0u) const noexcept {
         return cheetah_plan_encode(plan_.get(), shard_bytes, original_data, recovery_data,
                                    workspace, workspace_bytes);
     }
 
+    template <typename OrigPtr, typename RecPtr>
+        requires (detail::ExactPtrArg<OrigPtr, const void* const*> &&
+                  detail::ExactPtrArg<RecPtr, void* const*>)
     Result encode(size_t shard_bytes,
-                  const void* const* original_data,
-                  void* const* recovery_data,
+                  OrigPtr&& original_data,
+                  RecPtr&& recovery_data,
                   Scratch& scratch) const noexcept {
         return cheetah_plan_encode(plan_.get(), shard_bytes, original_data, recovery_data,
                                    scratch.data(), scratch.size());
     }
 
+    template <typename ShardsPtr, typename ErasedPtr>
+        requires (detail::ExactPtrArg<ShardsPtr, void* const*> &&
+                  detail::ExactPtrArg<ErasedPtr, const uint8_t*>)
     Result recover(size_t shard_bytes,
-                   void* const* shards,
-                   const uint8_t* erased,
+                   ShardsPtr&& shards,
+                   ErasedPtr&& erased,
                    uint32_t recover_flags = CHEETAH_RECOVER_DATA_ONLY,
                    void* workspace = nullptr,
                    size_t workspace_bytes = 0u) const noexcept {
@@ -551,18 +731,24 @@ public:
                                     workspace, workspace_bytes);
     }
 
+    template <typename ShardsPtr, typename ErasedPtr>
+        requires (detail::ExactPtrArg<ShardsPtr, void* const*> &&
+                  detail::ExactPtrArg<ErasedPtr, const uint8_t*>)
     Result recover(size_t shard_bytes,
-                   void* const* shards,
-                   const uint8_t* erased,
+                   ShardsPtr&& shards,
+                   ErasedPtr&& erased,
                    Scratch& scratch,
                    uint32_t recover_flags = CHEETAH_RECOVER_DATA_ONLY) const noexcept {
         return cheetah_plan_recover(plan_.get(), shard_bytes, shards, erased, recover_flags,
                                     scratch.data(), scratch.size());
     }
 
+    template <typename OrigPtr, typename RecPtr>
+        requires (detail::ExactPtrArg<OrigPtr, const void* const*> &&
+                  detail::ExactPtrArg<RecPtr, const void* const*>)
     Result verify(size_t shard_bytes,
-                  const void* const* original_data,
-                  const void* const* recovery_data,
+                  OrigPtr&& original_data,
+                  RecPtr&& recovery_data,
                   bool& out_valid,
                   void* workspace = nullptr,
                   size_t workspace_bytes = 0u) const noexcept {
@@ -575,18 +761,24 @@ public:
         return rc;
     }
 
+    template <typename OrigPtr, typename RecPtr>
+        requires (detail::ExactPtrArg<OrigPtr, const void* const*> &&
+                  detail::ExactPtrArg<RecPtr, const void* const*>)
     Result verify(size_t shard_bytes,
-                  const void* const* original_data,
-                  const void* const* recovery_data,
+                  OrigPtr&& original_data,
+                  RecPtr&& recovery_data,
                   bool& out_valid,
                   Scratch& scratch) const noexcept {
         return verify(shard_bytes, original_data, recovery_data, out_valid,
                       scratch.data(), scratch.size());
     }
 
+    template <typename ShardsPtr, typename ErasedPtr>
+        requires (detail::ExactPtrArg<ShardsPtr, const void* const*> &&
+                  detail::ExactPtrArg<ErasedPtr, const uint8_t*>)
     Result locate(size_t shard_bytes,
-                  const void* const* shards,
-                  const uint8_t* erased,
+                  ShardsPtr&& shards,
+                  ErasedPtr&& erased,
                   ErrorReport& out_report,
                   void* workspace,
                   size_t workspace_bytes) const noexcept {
@@ -594,18 +786,25 @@ public:
                                    workspace, workspace_bytes);
     }
 
+    template <typename ShardsPtr, typename ErasedPtr>
+        requires (detail::ExactPtrArg<ShardsPtr, const void* const*> &&
+                  detail::ExactPtrArg<ErasedPtr, const uint8_t*>)
     Result locate(size_t shard_bytes,
-                  const void* const* shards,
-                  const uint8_t* erased,
+                  ShardsPtr&& shards,
+                  ErasedPtr&& erased,
                   ErrorReport& out_report,
                   Scratch& scratch) const noexcept {
+        scratch.last_reported_errors_ = 0u;
         return cheetah_plan_locate(plan_.get(), shard_bytes, shards, erased, &out_report,
                                    scratch.data(), scratch.size());
     }
 
+    template <typename ShardsPtr, typename ErasedPtr>
+        requires (detail::ExactPtrArg<ShardsPtr, void* const*> &&
+                  detail::ExactPtrArg<ErasedPtr, const uint8_t*>)
     Result correct(size_t shard_bytes,
-                   void* const* shards,
-                   const uint8_t* erased,
+                   ShardsPtr&& shards,
+                   ErasedPtr&& erased,
                    uint32_t correct_flags,
                    ErrorReport* out_report,
                    void* workspace,
@@ -614,40 +813,52 @@ public:
                                     out_report, workspace, workspace_bytes);
     }
 
+    template <typename ShardsPtr, typename ErasedPtr>
+        requires (detail::ExactPtrArg<ShardsPtr, void* const*> &&
+                  detail::ExactPtrArg<ErasedPtr, const uint8_t*>)
     Result correct(size_t shard_bytes,
-                   void* const* shards,
-                   const uint8_t* erased,
+                   ShardsPtr&& shards,
+                   ErasedPtr&& erased,
                    uint32_t correct_flags,
                    ErrorReport* out_report,
                    Scratch& scratch) const noexcept {
+        scratch.last_reported_errors_ = 0u;
         return cheetah_plan_correct(plan_.get(), shard_bytes, shards, erased, correct_flags,
                                     out_report, scratch.data(), scratch.size());
     }
 
+    template <typename UpdPtr, typename RecPtr>
+        requires (detail::ExactPtrArg<UpdPtr, const ParityUpdate*> &&
+                  detail::ExactPtrArg<RecPtr, void* const*>)
     Result update_parity(size_t shard_bytes,
-                         const ParityUpdate* updates,
+                         UpdPtr&& updates,
                          uint32_t num_updates,
-                         void* const* recovery_data,
+                         RecPtr&& recovery_data,
                          void* workspace = nullptr,
                          size_t workspace_bytes = 0u) const noexcept {
         return cheetah_plan_update_parity(plan_.get(), shard_bytes, updates, num_updates,
                                           recovery_data, workspace, workspace_bytes);
     }
 
+    template <typename UpdPtr, typename RecPtr>
+        requires (detail::ExactPtrArg<UpdPtr, const ParityUpdate*> &&
+                  detail::ExactPtrArg<RecPtr, void* const*>)
     Result update_parity(size_t shard_bytes,
-                         const ParityUpdate* updates,
+                         UpdPtr&& updates,
                          uint32_t num_updates,
-                         void* const* recovery_data,
+                         RecPtr&& recovery_data,
                          Scratch& scratch) const noexcept {
         return cheetah_plan_update_parity(plan_.get(), shard_bytes, updates, num_updates,
                                           recovery_data, scratch.data(), scratch.size());
     }
 
+    template <typename RecPtr>
+        requires detail::ExactPtrArg<RecPtr, void* const*>
     Result update_parity(size_t shard_bytes,
                          uint32_t original_index,
                          const void* old_data,
                          const void* new_data,
-                         void* const* recovery_data,
+                         RecPtr&& recovery_data,
                          void* workspace = nullptr,
                          size_t workspace_bytes = 0u) const noexcept {
         if (!old_data || !new_data) return CHEETAH_INVALID_ARGUMENT;
@@ -656,10 +867,12 @@ public:
                                           recovery_data, workspace, workspace_bytes);
     }
 
+    template <typename RecPtr>
+        requires detail::ExactPtrArg<RecPtr, void* const*>
     Result update_parity_delta(size_t shard_bytes,
                                uint32_t original_index,
                                const void* delta,
-                               void* const* recovery_data,
+                               RecPtr&& recovery_data,
                                void* workspace = nullptr,
                                size_t workspace_bytes = 0u) const noexcept {
         if (!delta) return CHEETAH_INVALID_ARGUMENT;
@@ -670,8 +883,7 @@ public:
 
     // ---- Typed range overloads (zero hot-path allocations when Scratch is pre-sized) ----
 
-    template <std::ranges::sized_range OrigRange, std::ranges::sized_range RecRange>
-        requires (!detail::RawPtrLike<OrigRange> && !detail::RawPtrLike<RecRange>)
+    template <detail::BorrowableShardRange OrigRange, detail::BorrowableShardRange RecRange>
     Result encode(size_t shard_bytes,
                   const OrigRange& originals,
                   RecRange&& recovery,
@@ -682,8 +894,10 @@ public:
         if (std::ranges::size(originals) != k || std::ranges::size(recovery) != r) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (scratch.stage_const_.size() < k) scratch.stage_const_.resize(k);
-        if (scratch.stage_mut_.size() < r) scratch.stage_mut_.resize(r);
+        if (!detail::try_resize_vec(scratch.stage_const_, k) ||
+            !detail::try_resize_vec(scratch.stage_mut_, r)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
         size_t idx = 0u;
         for (const auto& s : originals) {
             const void* p = nullptr;
@@ -702,14 +916,28 @@ public:
             }
             scratch.stage_mut_[idx++] = p;
         }
+        const void* orig_tbl = nullptr;
+        size_t orig_tbl_bytes = 0u;
+        const void* rec_tbl = nullptr;
+        size_t rec_tbl_bytes = 0u;
+        if (!detail::get_contiguous_backing_bytes(originals, orig_tbl, orig_tbl_bytes) ||
+            !detail::get_contiguous_backing_bytes(recovery, rec_tbl, rec_tbl_bytes) ||
+            !detail::validate_backing_vs_scratch_and_mut(
+                orig_tbl, orig_tbl_bytes, scratch.data(), scratch.size(),
+                scratch.stage_mut_.data(), r, shard_bytes) ||
+            !detail::validate_backing_vs_scratch_and_mut(
+                rec_tbl, rec_tbl_bytes, scratch.data(), scratch.size(),
+                scratch.stage_mut_.data(), r, shard_bytes)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
         return cheetah_plan_encode(plan_.get(), shard_bytes,
                                    k > 0u ? scratch.stage_const_.data() : nullptr,
                                    r > 0u ? scratch.stage_mut_.data() : nullptr,
                                    scratch.data(), scratch.size());
     }
 
-    template <std::ranges::sized_range ShardRange, std::ranges::sized_range ErasedRange>
-        requires (!detail::RawPtrLike<ShardRange> && !detail::RawPtrLike<ErasedRange>)
+    template <detail::BorrowableShardRange ShardRange, std::ranges::sized_range ErasedRange>
+        requires (!detail::RawPtrLike<ErasedRange>)
     Result recover(size_t shard_bytes,
                    ShardRange&& shards,
                    const ErasedRange& erased,
@@ -722,8 +950,18 @@ public:
         if (std::ranges::size(shards) != n || std::ranges::size(erased) != n) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (scratch.stage_mut_.size() < n) scratch.stage_mut_.resize(n);
-        if (scratch.stage_erased_.size() < n) scratch.stage_erased_.resize(n);
+        if (!detail::try_resize_vec(scratch.stage_mut_, n) ||
+            !detail::try_resize_vec(scratch.stage_erased_, n)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
+        const void* sh_tbl = nullptr;
+        size_t sh_tbl_bytes = 0u;
+        const void* er_tbl = nullptr;
+        size_t er_tbl_bytes = 0u;
+        if (!detail::get_contiguous_backing_bytes(shards, sh_tbl, sh_tbl_bytes) ||
+            !detail::get_contiguous_backing_bytes(erased, er_tbl, er_tbl_bytes)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
         size_t idx = 0u;
         for (const auto& e : erased) {
             scratch.stage_erased_[idx++] = static_cast<bool>(e) ? uint8_t{1u} : uint8_t{0u};
@@ -743,6 +981,19 @@ public:
             }
             scratch.stage_mut_[idx++] = p;
         }
+        if (detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, scratch.data(), scratch.size()) ||
+            detail::addr_spans_overlap(er_tbl, er_tbl_bytes, scratch.data(), scratch.size())) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        const size_t w_lim = rec_all ? n : k;
+        for (size_t i = 0u; i < w_lim; ++i) {
+            if (scratch.stage_erased_[i] != 0u && scratch.stage_mut_[i] != nullptr) {
+                if (detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, scratch.stage_mut_[i], shard_bytes) ||
+                    detail::addr_spans_overlap(er_tbl, er_tbl_bytes, scratch.stage_mut_[i], shard_bytes)) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+        }
         return cheetah_plan_recover(plan_.get(), shard_bytes,
                                     scratch.stage_mut_.data(),
                                     scratch.stage_erased_.data(),
@@ -750,8 +1001,7 @@ public:
                                     scratch.data(), scratch.size());
     }
 
-    template <std::ranges::sized_range OrigRange, std::ranges::sized_range RecRange>
-        requires (!detail::RawPtrLike<OrigRange> && !detail::RawPtrLike<RecRange>)
+    template <detail::BorrowableShardRange OrigRange, detail::BorrowableShardRange RecRange>
     Result verify(size_t shard_bytes,
                   const OrigRange& originals,
                   const RecRange& recovery,
@@ -763,7 +1013,9 @@ public:
         if (std::ranges::size(originals) != k || std::ranges::size(recovery) != r) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (scratch.stage_const_.size() < k + r) scratch.stage_const_.resize(k + r);
+        if (!detail::try_resize_vec(scratch.stage_const_, k + r)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
         size_t idx = 0u;
         for (const auto& s : originals) {
             const void* p = nullptr;
@@ -781,27 +1033,41 @@ public:
             }
             scratch.stage_const_[idx++] = p;
         }
+        const void* orig_tbl = nullptr;
+        size_t orig_tbl_bytes = 0u;
+        const void* rec_tbl = nullptr;
+        size_t rec_tbl_bytes = 0u;
+        if (!detail::get_contiguous_backing_bytes(originals, orig_tbl, orig_tbl_bytes) ||
+            !detail::get_contiguous_backing_bytes(recovery, rec_tbl, rec_tbl_bytes) ||
+            detail::addr_spans_overlap(orig_tbl, orig_tbl_bytes, scratch.data(), scratch.size()) ||
+            detail::addr_spans_overlap(rec_tbl, rec_tbl_bytes, scratch.data(), scratch.size()) ||
+            detail::addr_spans_overlap(orig_tbl, orig_tbl_bytes, &out_valid, sizeof(out_valid)) ||
+            detail::addr_spans_overlap(rec_tbl, rec_tbl_bytes, &out_valid, sizeof(out_valid))) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
         return verify(shard_bytes,
                       k > 0u ? scratch.stage_const_.data() : nullptr,
                       r > 0u ? (scratch.stage_const_.data() + k) : nullptr,
                       out_valid, scratch.data(), scratch.size());
     }
 
-    template <std::ranges::sized_range ShardRange>
-        requires (!detail::RawPtrLike<ShardRange>)
+    template <detail::BorrowableShardRange ShardRange>
     Result locate(size_t shard_bytes,
                   const ShardRange& shards,
                   std::span<const uint8_t> erased,
                   Scratch& scratch,
                   ErrorReport* out_report = nullptr) const {
+        scratch.last_reported_errors_ = 0u;
         if (!plan_) return CHEETAH_INVALID_ARGUMENT;
         const size_t n = total_count();
         const size_t r = recovery_count();
         if (std::ranges::size(shards) != n || (!erased.empty() && erased.size() != n)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (scratch.stage_const_.size() < n) scratch.stage_const_.resize(n);
-        if (scratch.error_indices_.size() < r) scratch.error_indices_.resize(r);
+        if (!detail::try_resize_vec(scratch.stage_const_, n) ||
+            !detail::try_resize_vec(scratch.error_indices_, r)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
         size_t idx = 0u;
         for (const auto& s : shards) {
             const bool is_er = (!erased.empty() && erased[idx] != 0u);
@@ -814,6 +1080,23 @@ public:
                 return CHEETAH_INVALID_ARGUMENT;
             }
             scratch.stage_const_[idx++] = p;
+        }
+        const void* sh_tbl = nullptr;
+        size_t sh_tbl_bytes = 0u;
+        if (!detail::get_contiguous_backing_bytes(shards, sh_tbl, sh_tbl_bytes) ||
+            detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, scratch.data(), scratch.size())) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (out_report) {
+            if (detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, out_report, sizeof(ErrorReport))) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            if (out_report->max_locations > 0u && out_report->error_indices != nullptr &&
+                detail::addr_spans_overlap(
+                    sh_tbl, sh_tbl_bytes, out_report->error_indices,
+                    static_cast<size_t>(out_report->max_locations) * sizeof(uint32_t))) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
         }
         ErrorReport local_rep = make_error_report(
             r > 0u ? scratch.error_indices_.data() : nullptr,
@@ -829,14 +1112,14 @@ public:
         return rc;
     }
 
-    template <std::ranges::sized_range ShardRange>
-        requires (!detail::RawPtrLike<ShardRange>)
+    template <detail::BorrowableShardRange ShardRange>
     Result correct(size_t shard_bytes,
                    ShardRange&& shards,
                    std::span<const uint8_t> erased,
                    uint32_t correct_flags,
                    Scratch& scratch,
                    ErrorReport* out_report = nullptr) const {
+        scratch.last_reported_errors_ = 0u;
         if (!plan_) return CHEETAH_INVALID_ARGUMENT;
         const size_t k = original_count();
         const size_t r = recovery_count();
@@ -844,8 +1127,15 @@ public:
         if (std::ranges::size(shards) != n || (!erased.empty() && erased.size() != n)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (scratch.stage_mut_.size() < n) scratch.stage_mut_.resize(n);
-        if (scratch.error_indices_.size() < r) scratch.error_indices_.resize(r);
+        if (!detail::try_resize_vec(scratch.stage_mut_, n) ||
+            !detail::try_resize_vec(scratch.error_indices_, r)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
+        const void* sh_tbl = nullptr;
+        size_t sh_tbl_bytes = 0u;
+        if (!detail::get_contiguous_backing_bytes(shards, sh_tbl, sh_tbl_bytes)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
         const bool corr_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
         size_t idx = 0u;
         for (auto&& s : shards) {
@@ -860,6 +1150,23 @@ public:
                 return CHEETAH_INVALID_ARGUMENT;
             }
             scratch.stage_mut_[idx++] = p;
+        }
+        const size_t w_lim = corr_all ? n : k;
+        if (!detail::validate_backing_vs_scratch_and_mut(
+                sh_tbl, sh_tbl_bytes, scratch.data(), scratch.size(),
+                scratch.stage_mut_.data(), w_lim, shard_bytes)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (out_report) {
+            if (detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, out_report, sizeof(ErrorReport))) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            if (out_report->max_locations > 0u && out_report->error_indices != nullptr &&
+                detail::addr_spans_overlap(
+                    sh_tbl, sh_tbl_bytes, out_report->error_indices,
+                    static_cast<size_t>(out_report->max_locations) * sizeof(uint32_t))) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
         }
         ErrorReport local_rep = make_error_report(
             r > 0u ? scratch.error_indices_.data() : nullptr,
@@ -876,8 +1183,7 @@ public:
         return rc;
     }
 
-    template <std::ranges::sized_range RecRange>
-        requires (!detail::RawPtrLike<RecRange>)
+    template <detail::BorrowableShardRange RecRange>
     Result update_parity(size_t shard_bytes,
                          std::span<const ParityUpdate> updates,
                          RecRange&& recovery,
@@ -888,7 +1194,9 @@ public:
             std::ranges::size(recovery) != r) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (scratch.stage_mut_.size() < r) scratch.stage_mut_.resize(r);
+        if (!detail::try_resize_vec(scratch.stage_mut_, r)) {
+            return CHEETAH_OUT_OF_MEMORY;
+        }
         size_t idx = 0u;
         for (auto&& s : recovery) {
             void* p = nullptr;
@@ -897,6 +1205,14 @@ public:
                 return CHEETAH_INVALID_ARGUMENT;
             }
             scratch.stage_mut_[idx++] = p;
+        }
+        const void* rec_tbl = nullptr;
+        size_t rec_tbl_bytes = 0u;
+        if (!detail::get_contiguous_backing_bytes(recovery, rec_tbl, rec_tbl_bytes) ||
+            !detail::validate_backing_vs_scratch_and_mut(
+                rec_tbl, rec_tbl_bytes, scratch.data(), scratch.size(),
+                scratch.stage_mut_.data(), r, shard_bytes)) {
+            return CHEETAH_INVALID_ARGUMENT;
         }
         return cheetah_plan_update_parity(plan_.get(), shard_bytes,
                                           updates.empty() ? nullptr : updates.data(),
@@ -915,21 +1231,45 @@ private:
 using Codec = Plan;
 using Workspace = Scratch;
 
+namespace detail {
+inline bool presize_scratch_vectors(const Plan& plan,
+                                    uint32_t op_mask,
+                                    std::vector<const void*>& stage_const,
+                                    std::vector<void*>& stage_mut,
+                                    std::vector<uint8_t>& stage_erased,
+                                    std::vector<uint32_t>& error_indices) noexcept {
+    const size_t k = plan.original_count();
+    const size_t r = plan.recovery_count();
+    const size_t n = k + r;
+    if ((op_mask & (CHEETAH_OP_VERIFY | CHEETAH_OP_LOCATE)) != 0u) {
+        if (!try_resize_vec(stage_const, n)) return false;
+    } else if ((op_mask & CHEETAH_OP_ENCODE) != 0u) {
+        if (!try_resize_vec(stage_const, k)) return false;
+    }
+    if ((op_mask & (CHEETAH_OP_RECOVER | CHEETAH_OP_CORRECT)) != 0u) {
+        if (!try_resize_vec(stage_mut, n)) return false;
+    } else if ((op_mask & (CHEETAH_OP_ENCODE | CHEETAH_OP_UPDATE)) != 0u) {
+        if (!try_resize_vec(stage_mut, r)) return false;
+    }
+    if ((op_mask & CHEETAH_OP_RECOVER) != 0u) {
+        if (!try_resize_vec(stage_erased, n)) return false;
+    }
+    if ((op_mask & (CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT)) != 0u) {
+        if (!try_resize_vec(error_indices, r)) return false;
+    }
+    return true;
+}
+}  // namespace detail
+
 inline Scratch::Scratch(const Plan& plan,
                         size_t shard_bytes,
                         uint32_t op_mask,
                         uint32_t max_updates) {
     const size_t req = plan.scratch_bytes(shard_bytes, op_mask, max_updates);
     workspace_.allocate(req);
-    const size_t n = plan.total_count();
-    const size_t r = plan.recovery_count();
-    if (n <= 65536u) {
-        stage_const_.reserve(n);
-        stage_mut_.reserve(n);
-        stage_erased_.reserve(n);
-    }
-    if (r <= 65536u) {
-        error_indices_.reserve(r);
+    if (!detail::presize_scratch_vectors(
+            plan, op_mask, stage_const_, stage_mut_, stage_erased_, error_indices_)) {
+        detail::throw_bad_alloc_or_abort();
     }
 }
 
@@ -945,9 +1285,14 @@ inline Result Scratch::ensure_for(const Plan& plan,
     if (!workspace_.try_ensure(req)) {
         return CHEETAH_OUT_OF_MEMORY;
     }
+    if (!detail::presize_scratch_vectors(
+            plan, op_mask, stage_const_, stage_mut_, stage_erased_, error_indices_)) {
+        return CHEETAH_OUT_OF_MEMORY;
+    }
     return CHEETAH_SUCCESS;
 }
 
+}  // inline namespace v2_exc / v2_noexc
 }  // namespace cheetah
 
 #endif /* CHEETAH_RS_HPP */

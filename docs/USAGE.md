@@ -21,12 +21,12 @@ Complete build, C11/C++20 API (`CHEETAH_2.0`), Python (`cheetah-rs`), Rust, Go, 
 
 - **Full `N = 1 .. 16,777,216 (2^24)` exact MDS coverage**: spans small packet/QUIC FEC, distributed object storage, multi-gigabyte archival stripes, and ultra-wide `131K..16.7M` stripes — exceeding the traditional 16-bit Reed–Solomon `65,536`-shard ceiling by **256×** behind one unified `CHEETAH_2.0` API (`27` C11 exports).
 - **Arbitrary `1 B` shard pointer alignment & `1 / 2 / 4 B` field-granular shard lengths:** Caller data, parity, and delta shard pointers accept arbitrary **1-byte alignment** (64-byte alignment recommended for large-slab non-temporal streaming stores), and `shard_bytes > 0` requires only divisibility by `cheetah_plan_granularity(plan)` (`1` for `R == 0` and `GF(2^8)` plans, `2` for `GF(2^16)` plans, `4` for `GF(2^32)` plans). Only non-`NULL` `workspace` scratch buffers require `CHEETAH_ALIGNMENT` (`64 B`) alignment.
-- **Shard-level error detection & atomic self-healing (`0` extra parity bytes):** `cheetah_plan_verify` (returning `CHEETAH_SUCCESS` with `*out_valid = 1` or `0`), `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`, plus opt-in `CHEETAH_CORRECT_COLLABORATIVE_IRS` scrubbing up to `e <= R - s - 1` random multi-byte corruptions) across **every Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, `PHILCH16`, `PHILCH32`) up to `16.7M` shards** on all **9 CPU ISAs** (`0 B` verify workspace on Direct `GF(2^8)`, Direct `GF(2^16)` with `K <= 1,024`, portable direct paths, and RAID-5; strict Verify-Then-Commit atomicity leaving caller shard buffers untouched on failure).
+- **Shard-level error detection & atomic self-healing (`0` extra parity bytes):** `cheetah_plan_verify` (returning `CHEETAH_SUCCESS` with `*out_valid = 1` or `0`), `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`; opt-in `CHEETAH_CORRECT_COLLABORATIVE_IRS` retains up to `m <= 15` [`R - s <= 16`] or `m <= 8` [`R - s > 16`] nonzero lane sequences for full-rank random multi-byte scrubbing when `m(R - s - e) >= e`, within search ceiling `e <= R - s - 1`) across **every Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, `PHILCH16`, `PHILCH32`) up to `16.7M` shards** on all **9 CPU ISAs** (`0 B` verify workspace on Direct `GF(2^8)`, Direct `GF(2^16)` with `K <= 1,024`, portable direct paths, and RAID-5; strict Verify-Then-Commit atomicity leaving disjoint caller shard buffers untouched on failure).
 - **9-ISA lock-free lazy runtime dispatch (`+ AUTO`):** Automatically selects `AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512` (no GFNI), `AVX2`, `SSSE3`, `ARMv9 SVE2` (`128..2048`-bit VLA + `FEAT_SHA3`), `ARMv8.2-A NEON+SHA3` (`EOR3`), baseline `ARMv8.0-A / ARM32 NEON`, or portable `Scalar` C++20 at runtime with **zero global initialization call** (`cheetah_detected_isa()`).
 - **Deterministic cross-ISA wire format:** For fixed `(K, R, resolved_engine, shard_bytes)`, every engine policy (`CHEETAH_ENGINE_AUTO`, `DIRECT`, `GF256_LCH`, `PHILCH16`, `PHILCH32`) produces bit-identical parity across all **9 ISAs**, thread counts, and language bindings. *(Note: at `R == 1`, all systematic MDS engines share RAID-5 XOR equivalence; for `GF(2^16)` and `GF(2^32)` planar layouts, packet-tail plane packing depends on `shard_bytes % packet_bytes`, so cooperating peers must agree on `shard_bytes`. For `R >= 2`, explicit engines use distinct generator matrices and are not wire-interchangeable.)*
 - **Immutable lock-free `CheetahPlan` & shared `CheetahThreadPool`:** Concurrent threads call `const CheetahPlan*` with zero internal mutex serialization using per-caller scratch workspaces (`cheetah_plan_scratch_bytes`), and many plans can share a single topology-aware `CheetahThreadPool*`.
-- **Auto-sorting & duplicate-coalescing incremental parity updates:** A single `cheetah_plan_update_parity` entry point accepts compact 24-byte `CheetahParityUpdate` descriptors (`old_data == NULL` for precomputed XOR deltas, `old_data != NULL` for `old XOR new` replacements), auto-sorting unsorted `original_index` batches, coalescing duplicate indices across waves, and requiring `0 B` scratch workspace for `U <= 4` when `R <= 64`.
-- **Clean C99/C11, C++20, Python (`cheetah-rs`), Rust & Go bindings:** Fixed-width 32-bit enums (`sizeof(CheetahOptions) == 32 B` on LP64/LLP64, `28 B` on ILP32), header-only RAII C++20 wrapper (`include/cheetah.hpp` with pure 16-byte `AlignedBuffer`, `Scratch`, `ThreadPool`, and `Plan`), zero-dependency Python package (`bindings/python/`), Rust workspace (`bindings/rust/`), Go package (`bindings/go/cheetah/`), and CMake/`pkg-config` packaging.
+- **Auto-sorting & duplicate-coalescing incremental parity updates:** A single `cheetah_plan_update_parity` entry point accepts compact `CheetahParityUpdate` descriptors (`24 B` on LP64/LLP64, `12 B` on ILP32; `old_data == NULL` for precomputed XOR deltas, `old_data != NULL` for `old XOR new` replacements), auto-sorting unsorted `original_index` batches, coalescing duplicate indices across waves, and requiring `0 B` scratch workspace for `U <= 4` when `R <= 64`.
+- **Clean C99/C11, C++20, Python (`cheetah-rs`), Rust & Go bindings:** Fixed-width 32-bit enums (`sizeof(CheetahOptions) == 32 B` on LP64/LLP64 / `28 B` on ILP32; `sizeof(CheetahErrorReport) == 24 B` on LP64/LLP64 / `20 B` on ILP32; `sizeof(CheetahParityUpdate) == 24 B` on LP64/LLP64 / `12 B` on ILP32), header-only RAII C++20 wrapper (`include/cheetah.hpp` with pure 2-word `AlignedBuffer` [`16 B` on 64-bit, `8 B` on 32-bit], `Scratch`, `ThreadPool`, and `Plan`), zero-dependency Python package (`bindings/python/`), Rust workspace (`bindings/rust/`), Go package (`bindings/go/cheetah/`), and CMake/`pkg-config` packaging.
 
 ---
 
@@ -118,6 +118,7 @@ All cross-language bindings and examples are optional and localized inside [`bin
 ```cpp
 #include "cheetah.hpp"
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 int main() {
@@ -125,31 +126,58 @@ int main() {
     const size_t S = 1228; // Any positive multiple of plan.granularity() (2 B for PhiLCH16)
 
     cheetah::ThreadPool pool(4);
-    cheetah::Options opts = cheetah::default_options();
-    opts.pool = pool.raw();
+    cheetah::Options opts{};
+    opts.pool = pool.handle();
 
     cheetah::Plan plan(K, R, opts);
     cheetah::Scratch scratch = plan.make_scratch(S, CHEETAH_OP_ALL, /*max_updates=*/4);
 
-    cheetah::AlignedBuffer slab(size_t(N) * S);
-    for (size_t i = 0; i < slab.size(); ++i) {
-        slab.data()[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    cheetah::AlignedBuffer slab(size_t(N + 2) * S);
+    uint8_t* base = slab.data();
+    for (size_t i = 0; i < size_t(K) * S; ++i) {
+        base[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
     }
 
-    std::vector<const uint8_t*> orig(K);
-    std::vector<uint8_t*> rec(R), shards(N);
-    for (uint32_t i = 0; i < K; ++i) orig[i] = shards[i] = slab.data() + size_t(i) * S;
-    for (uint32_t r = 0; r < R; ++r) rec[r] = shards[K + r] = slab.data() + size_t(K + r) * S;
+    std::vector<const void*> orig(K), c_rec(R);
+    std::vector<void*> rec(R), shards(N);
+    for (uint32_t i = 0; i < K; ++i) {
+        uint8_t* p = base + size_t(i) * S;
+        orig[i] = p;
+        shards[i] = p;
+    }
+    for (uint32_t r = 0; r < R; ++r) {
+        uint8_t* p = base + size_t(K + r) * S;
+        c_rec[r] = p;
+        rec[r] = p;
+        shards[K + r] = p;
+    }
 
-    // 1. Encode (0 hot-path heap allocations)
+    // 1. Encode & in-place incremental parity update (0 hot-path heap allocations)
     if (plan.encode(S, orig.data(), rec.data(), scratch) != CHEETAH_SUCCESS) return 1;
+    uint8_t* old_d0 = base + size_t(N) * S;
+    std::memcpy(old_d0, base, S);
+    base[0] ^= 0x5Au;
+    const CheetahParityUpdate upd = cheetah::make_replace_update(0u, old_d0, orig[0]);
+    if (plan.update_parity(S, &upd, 1u, rec.data(), scratch) != CHEETAH_SUCCESS) return 1;
 
-    // 2. Drop 256 mixed data & parity shards and recover in-place via unified (shards, erased)
+    // 2. Drop 256 mixed data & parity shards (zeroing lost slots) and recover in-place
+    uint8_t* expect_d0 = base + size_t(N + 1) * S;
+    std::memcpy(expect_d0, base, S);
     std::vector<uint8_t> erased(N, 0u);
-    for (uint32_t i = 0; i < 200; ++i) erased[i * 5] = 1u;
-    for (uint32_t r = 0; r < 56;  ++r) erased[K + r * 4] = 1u;
-
-    if (plan.recover(S, shards.data(), erased.data(), CHEETAH_RECOVER_ALL, scratch) != CHEETAH_SUCCESS) {
+    for (uint32_t i = 0; i < 200; ++i) {
+        erased[i * 5] = 1u;
+        std::memset(base + size_t(i * 5) * S, 0, S);
+    }
+    for (uint32_t r = 0; r < 56; ++r) {
+        erased[K + r * 4] = 1u;
+        std::memset(base + size_t(K + r * 4) * S, 0, S);
+    }
+    if (plan.recover(S, shards.data(), erased.data(), scratch, CHEETAH_RECOVER_ALL) != CHEETAH_SUCCESS) {
+        return 1;
+    }
+    bool valid = false;
+    if (std::memcmp(base, expect_d0, S) != 0 ||
+        plan.verify(S, orig.data(), c_rec.data(), valid, scratch) != CHEETAH_SUCCESS || !valid) {
         return 1;
     }
     return 0;
@@ -160,27 +188,60 @@ int main() {
 
 ```c
 #include "cheetah.h"
+#include <stdint.h>
 #include <string.h>
 
-/* No cheetah_init() call required — CPU ISA discovery is lazy & lock-free. */
-CheetahPlan* plan = NULL;
-if (cheetah_plan_create(K, R, NULL, &plan) != CHEETAH_SUCCESS) return 1;
+int main(void) {
+    enum { K = 10, R = 4, N = K + R, S = 923 };
+    /* CPU ISA discovery is lazy and lock-free on first plan creation. */
+    uint8_t* slab = (uint8_t*)cheetah_alloc_aligned((size_t)(N + 1) * S);
+    const void* orig_ptrs[K];
+    void* rec_ptrs[R];
+    void* shards[N];
+    uint8_t erased[N];
+    CheetahPlan* plan = NULL;
+    void* ws = NULL;
+    size_t ws_bytes = 0u;
+    int status = 1;
 
-size_t ws_bytes = 0u;
-if (cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &ws_bytes) != CHEETAH_SUCCESS) {
+    memset(erased, 0, sizeof(erased));
+    if (!slab || cheetah_plan_create(K, R, NULL, &plan) != CHEETAH_SUCCESS) goto cleanup;
+    if (cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &ws_bytes) != CHEETAH_SUCCESS) {
+        goto cleanup;
+    }
+    if (ws_bytes > 0u && !(ws = cheetah_alloc_aligned(ws_bytes))) goto cleanup;
+
+    for (size_t i = 0u; i < (size_t)K * S; ++i) {
+        slab[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
+    }
+    for (uint32_t i = 0u; i < K; ++i) {
+        orig_ptrs[i] = slab + (size_t)i * S;
+        shards[i] = slab + (size_t)i * S;
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        rec_ptrs[r] = slab + (size_t)(K + r) * S;
+        shards[K + r] = rec_ptrs[r];
+    }
+
+    /* Shard pointers accept 1-byte alignment; S > 0 divisible by cheetah_plan_granularity(plan). */
+    if (cheetah_plan_encode(plan, S, orig_ptrs, rec_ptrs, ws, ws_bytes) != CHEETAH_SUCCESS) goto cleanup;
+
+    /* Erase data shard 0 into a fresh destination buffer and recover via unified (shards, erased). */
+    memcpy(slab + (size_t)N * S, slab, S);
+    memset(slab, 0, S);
+    erased[0] = 1u;
+    if (cheetah_plan_recover(plan, S, shards, erased, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes) != CHEETAH_SUCCESS) {
+        goto cleanup;
+    }
+    if (memcmp(slab, slab + (size_t)N * S, S) != 0) goto cleanup;
+    status = 0;
+
+cleanup:
     cheetah_plan_destroy(plan);
-    return 1;
+    cheetah_free_aligned(ws);
+    cheetah_free_aligned(slab);
+    return status;
 }
-void* ws = ws_bytes ? cheetah_alloc_aligned(ws_bytes) : NULL;
-
-/* Shard pointers accept 1-byte alignment; S > 0 divisible by cheetah_plan_granularity(plan). */
-cheetah_plan_encode(plan, S, orig_ptrs, rec_ptrs, ws, ws_bytes);
-
-/* Unified shards[0..K+R-1] + erased[0..K+R-1] (nonzero = erased; writable output in shards[i]). */
-cheetah_plan_recover(plan, S, shards, erased, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
-
-cheetah_free_aligned(ws);
-cheetah_plan_destroy(plan);
 ```
 
 ---
@@ -192,6 +253,7 @@ cheetah_plan_destroy(plan);
 ```cpp
 #include "cheetah.hpp"
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 int main() {
@@ -201,15 +263,27 @@ int main() {
     cheetah::Plan plan(K, R);
     cheetah::Scratch scratch = plan.make_scratch(S, CHEETAH_OP_ALL);
     cheetah::AlignedBuffer slab(size_t(N) * S);
+    uint8_t* base = slab.data();
 
     for (size_t i = 0; i < size_t(K) * S; ++i) {
-        slab.data()[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        base[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
     }
 
-    std::vector<const uint8_t*> c_orig(K), c_rec(R), c_shards(N);
-    std::vector<uint8_t*> rec(R), shards(N);
-    for (uint32_t i = 0; i < K; ++i) c_orig[i] = c_shards[i] = shards[i] = slab.data() + size_t(i) * S;
-    for (uint32_t r = 0; r < R; ++r) c_rec[r] = c_shards[K + r] = rec[r] = shards[K + r] = slab.data() + size_t(K + r) * S;
+    std::vector<const void*> c_orig(K), c_rec(R), c_shards(N);
+    std::vector<void*> rec(R), shards(N);
+    for (uint32_t i = 0; i < K; ++i) {
+        uint8_t* p = base + size_t(i) * S;
+        c_orig[i] = p;
+        c_shards[i] = p;
+        shards[i] = p;
+    }
+    for (uint32_t r = 0; r < R; ++r) {
+        uint8_t* p = base + size_t(K + r) * S;
+        c_rec[r] = p;
+        c_shards[K + r] = p;
+        rec[r] = p;
+        shards[K + r] = p;
+    }
 
     // 1. Encode & intact-stripe parity scrub (valid == true when clean, false on bit-rot)
     if (plan.encode(S, c_orig.data(), rec.data(), scratch) != CHEETAH_SUCCESS) return 1;
@@ -217,22 +291,25 @@ int main() {
     if (plan.verify(S, c_orig.data(), c_rec.data(), valid, scratch) != CHEETAH_SUCCESS || !valid) return 1;
 
     // 2. Simulate 2 silent corruptions + 2 known erasures (2*2 + 2 = 6 <= R)
-    shards[3][42] ^= 0xA5u;
-    shards[K + 4][128] ^= 0x3Cu;
+    base[size_t(3) * S + 42] ^= 0xA5u;
+    base[size_t(K + 4) * S + 128] ^= 0x3Cu;
+    std::memset(base + size_t(1) * S, 0, S);
+    std::memset(base + size_t(K) * S, 0, S);
     std::vector<uint8_t> erased(N, 0u);
     erased[1] = 1u;
     erased[K] = 1u;
 
     // 3. Read-only locate (zero shard mutations)
     uint32_t bad[R]{};
-    CheetahErrorReport rep{bad, R, 0u, 0u, 0u};
-    if (plan.locate(S, c_shards.data(), erased.data(), &rep, scratch) != CHEETAH_SUCCESS) return 1;
+    CheetahErrorReport rep = cheetah::make_error_report(bad, R);
+    if (plan.locate(S, c_shards.data(), erased.data(), rep, scratch) != CHEETAH_SUCCESS) return 1;
     if (rep.num_errors != 2u || rep.num_erasures != 2u) return 1;
 
     // 4. Atomic Verify-Then-Commit self-heal (repairs corrupted + reconstructs erased shards in-place)
     if (plan.correct(S, shards.data(), erased.data(), CHEETAH_CORRECT_ALL, &rep, scratch) != CHEETAH_SUCCESS) {
         return 1;
     }
+    if (plan.verify(S, c_orig.data(), c_rec.data(), valid, scratch) != CHEETAH_SUCCESS || !valid) return 1;
     return 0;
 }
 ```
@@ -243,31 +320,99 @@ int main() {
 #include "cheetah.h"
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
-size_t wsb = 0u;
-cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_VERIFY | CHEETAH_OP_CORRECT | CHEETAH_OP_UPDATE, 4u, &wsb);
-void* ws = wsb ? cheetah_alloc_aligned(wsb) : NULL;
+int main(void) {
+    enum { K = 10, R = 6, N = K + R, S = 512 };
+    uint8_t* slab = (uint8_t*)cheetah_alloc_aligned((size_t)(N + 2) * S);
+    const void* orig_const[K];
+    const void* rec_const[R];
+    void* rec_mut[R];
+    void* shards_mut[N];
+    uint8_t erased[N];
+    CheetahPlan* plan = NULL;
+    void* ws = NULL;
+    size_t wsb = 0u;
+    int status = 1;
 
-/* 1. Intact-stripe parity scrub: CHEETAH_SUCCESS sets valid = 1 (clean) or 0 (corrupted) */
-uint8_t valid = 0u;
-CheetahResult vr = cheetah_plan_verify(plan, S, orig_const, rec_const, &valid, ws, wsb);
-if (vr != CHEETAH_SUCCESS) fprintf(stderr, "verify API error: %d\n", (int)vr);
+    memset(erased, 0, sizeof(erased));
+    if (!slab || cheetah_plan_create(K, R, NULL, &plan) != CHEETAH_SUCCESS) goto cleanup;
+    if (cheetah_plan_scratch_bytes(plan, S,
+            CHEETAH_OP_ENCODE | CHEETAH_OP_VERIFY | CHEETAH_OP_CORRECT | CHEETAH_OP_UPDATE,
+            4u, &wsb) != CHEETAH_SUCCESS) {
+        goto cleanup;
+    }
+    if (wsb > 0u && !(ws = cheetah_alloc_aligned(wsb))) goto cleanup;
 
-/* 2. Auto-sorting & duplicate-coalescing incremental parity update (old_data == NULL => XOR delta) */
-CheetahParityUpdate upds[2] = {
-    { old_d7, new_d7, 7u },
-    { NULL, delta_d2, 2u }
-};
-cheetah_plan_update_parity(plan, S, upds, 2u, rec_mut, ws, wsb);
+    for (size_t i = 0u; i < (size_t)K * S; ++i) {
+        slab[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+    }
+    for (uint32_t i = 0u; i < K; ++i) {
+        orig_const[i] = slab + (size_t)i * S;
+        shards_mut[i] = slab + (size_t)i * S;
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        rec_mut[r] = slab + (size_t)(K + r) * S;
+        rec_const[r] = rec_mut[r];
+        shards_mut[K + r] = rec_mut[r];
+    }
+    if (cheetah_plan_encode(plan, S, orig_const, rec_mut, ws, wsb) != CHEETAH_SUCCESS) goto cleanup;
 
-/* 3. Atomic errors-and-erasures self-healing (2*e + s <= R) */
-uint32_t bad_indices[64];
-CheetahErrorReport rep = { bad_indices, 64u, 0u, 0u, 0u };
-CheetahResult cr = cheetah_plan_correct(plan, S, shards_mut, erased,
-                                        CHEETAH_CORRECT_ALL, &rep, ws, wsb);
-if (cr != CHEETAH_SUCCESS) fprintf(stderr, "correct failed: %d\n", (int)cr);
+    /* 1. Intact-stripe parity scrub: check BOTH API status AND valid != 0 */
+    uint8_t valid = 0u;
+    CheetahResult vr = cheetah_plan_verify(plan, S, orig_const, rec_const, &valid, ws, wsb);
+    if (vr != CHEETAH_SUCCESS || valid == 0u) {
+        fprintf(stderr, "verify failed: rc=%d valid=%u\n", (int)vr, (unsigned)valid);
+        goto cleanup;
+    }
 
-cheetah_free_aligned(ws);
+    /* 2. Synchronize data mutations with incremental parity update (old_data == NULL => XOR delta) */
+    uint8_t* old_d7 = slab + (size_t)N * S;
+    uint8_t* delta_d2 = slab + (size_t)(N + 1) * S;
+    memcpy(old_d7, slab + 7u * S, S);
+    slab[7u * S] ^= 0x33u;               /* replacement mutation on data shard 7 */
+    memset(delta_d2, 0, S);
+    delta_d2[5] = 0x77u;
+    slab[2u * S + 5u] ^= delta_d2[5];    /* matching XOR delta applied to data shard 2 */
+    {
+        CheetahParityUpdate upds[2] = {
+            { old_d7, slab + 7u * S, 7u },
+            { NULL, delta_d2, 2u }
+        };
+        if (cheetah_plan_update_parity(plan, S, upds, 2u, rec_mut, ws, wsb) != CHEETAH_SUCCESS) goto cleanup;
+    }
+    if (cheetah_plan_verify(plan, S, orig_const, rec_const, &valid, ws, wsb) != CHEETAH_SUCCESS || valid == 0u) {
+        goto cleanup;
+    }
+
+    /* 3. Atomic errors-and-erasures self-healing (2*e + s <= R): corrupt shard 4 (verify -> valid == 0) + erase shard 1 */
+    slab[4u * S + 19u] ^= 0xA5u;
+    if (cheetah_plan_verify(plan, S, orig_const, rec_const, &valid, ws, wsb) != CHEETAH_SUCCESS || valid != 0u) {
+        goto cleanup;
+    }
+    memset(slab + 1u * S, 0, S);
+    erased[1] = 1u;
+    {
+        uint32_t bad_indices[R];
+        CheetahErrorReport rep = { bad_indices, R, 0u, 0u, 0u };
+        CheetahResult cr = cheetah_plan_correct(plan, S, shards_mut, erased,
+                                                CHEETAH_CORRECT_ALL, &rep, ws, wsb);
+        if (cr != CHEETAH_SUCCESS || rep.num_errors != 1u || bad_indices[0] != 4u) {
+            fprintf(stderr, "correct failed: %d\n", (int)cr);
+            goto cleanup;
+        }
+    }
+    if (cheetah_plan_verify(plan, S, orig_const, rec_const, &valid, ws, wsb) != CHEETAH_SUCCESS || valid == 0u) {
+        goto cleanup;
+    }
+    status = 0;
+
+cleanup:
+    cheetah_plan_destroy(plan);
+    cheetah_free_aligned(ws);
+    cheetah_free_aligned(slab);
+    return status;
+}
 ```
 
 > **Mathematical derivations & implementation:** For complete proofs of Syndrome-Only Equivalence (`H_P * Syn = H * E`), exact GRS dual descriptors, zero-multiply Cantor-to-Monomial conversion, Narrow-Prefix Vandermonde/Hankel, Adaptive Prefix-BM / Collaborative IRS / Half-GCD solvers, closed-form degree-3/4 solvers, Coordinate-Bit Subspace-GCD & `GF(2^32)/GF(2^16)` Subfield-GCD root finders, and the High-Rate Zero-Tail Degree Theorem, read **[math_details.md §5](math/06-shard-ec-syndromes.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction)** and **[math_details.md §6](math/07-shard-ec-solvers-and-repair.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair)**; for workspace overlays, tiling, and repair-path implementation details, see **[code_details.md §5](../code_details.md#5-shard-ec-execution-engine-workspace-overlays--repair-paths)**.
@@ -291,7 +436,7 @@ cheetah_free_aligned(ws);
 
 - **Global & Engine Domain Errors:** `K == 0` or `K + R > 16,777,216` returns `CHEETAH_INVALID_COUNTS`. Requesting an explicit engine outside its algebraic domain (`CHEETAH_ENGINE_GF256_LCH` at `N > 256`, or `CHEETAH_ENGINE_DIRECT` / `CHEETAH_ENGINE_PHILCH16` at `N > 65,536`; `CHEETAH_ENGINE_PHILCH32` supports all `1 <= N <= 16,777,216`) returns `CHEETAH_UNSUPPORTED`.
 - **Zero-Parity (`R = 0`):** Every engine accepts `R = 0` within its count domain on `encode`/`recover` with `0 B` scratch and zero parity computation, while still validating all `K` original shard pointers (returning `CHEETAH_NEED_MORE_DATA` on `recover` if any original is erased); `verify` requires `R >= 1` (`CHEETAH_UNSUPPORTED` when `R = 0`), while `locate`/`correct` on `R = 0` return `CHEETAH_NEED_MORE_DATA` if any shard is erased (`s > R = 0`) and `CHEETAH_UNSUPPORTED` on intact `R = 0` stripes.
-- **Bounded-Distance MDS & Verify-Then-Commit Atomicity:** Any combination of `e` unknown corrupted shards and `s` known erasures with `2e + s <= R` is recovered deterministically across all `S` bytes (and opt-in `CHEETAH_CORRECT_COLLABORATIVE_IRS` extends multi-column scrubbing to `e <= R - s - 1` random multi-byte corruptions); when `s > R`, `recover`, `locate`, and `correct` return `CHEETAH_NEED_MORE_DATA` before decoding, and when `s <= R` with `2e + s > R`, standard bounded-distance decoding either returns `CHEETAH_UNCORRECTABLE` or converges to another valid codeword within radius `floor((R - s) / 2)` (see [math_details.md §5.1](math/06-shard-ec-syndromes.md#51-bounded-distance-mds-decoding-contract-d_min--r--1)). Pre-commit writable overlap validation and Mode-2 replay preflight ensure **zero bytes** of any caller shard buffer are mutated on failure, and surviving parity buffers are strictly read-only under `CHEETAH_CORRECT_DATA_ONLY`.
+- **Bounded-Distance MDS & Verify-Then-Commit Atomicity:** Any combination of `e` unknown corrupted shards and `s` known erasures with `2e + s <= R` is recovered deterministically across all `S` bytes. When callers opt into `CHEETAH_CORRECT_COLLABORATIVE_IRS`, multi-column collaborative Berlekamp–Massey probes up to `64` strided symbol lanes and retains up to `m <= 15` (`R - s <= 16`) or `m <= 8` (`R - s > 16`) nonzero syndrome sequences (further bounded by `R - s - 1`, lane count, and arena capacity), solving beyond `floor((R - s) / 2)` up to search ceiling `e <= R - s - 1` only when generic equation count `m(R - s - e) >= e` (e.g., `e <= 21` on `40+24` with `s = 0, m = 8`) **and** full column rank of the simultaneous key-equation system hold; correlated or low-rank multi-lane corruptions can return `CHEETAH_UNCORRECTABLE`, and inputs beyond `floor((R - s) / 2)` carry the usual MDS beyond-half-distance codeword-collision caveat. When `s > R`, `recover`, `locate`, and `correct` return `CHEETAH_NEED_MORE_DATA` before decoding (`out_report->num_erasures` records `s`); when `s <= R` with `2e + s > R`, standard bounded-distance decoding either returns `CHEETAH_UNCORRECTABLE` or converges to another valid codeword within radius `floor((R - s) / 2)` (see [math_details.md §5.1](math/06-shard-ec-syndromes.md#51-bounded-distance-mds-decoding-contract-d_min--r--1)). Under the disjointness contract, pre-commit writable overlap validation and Mode-2 replay preflight ensure **zero bytes** of any disjoint caller shard buffer are mutated on failure (`workspace` is scratch and `out_report` may record failure diagnostics), and surviving parity buffers are strictly read-only under `CHEETAH_CORRECT_DATA_ONLY`.
 - **Explicit ISA & Non-Temporal Store Policy:** Set `opts.cpu_isa` (default `CHEETAH_ISA_AUTO`), `opts.nt_policy` (`CHEETAH_NT_AUTO`, `CHEETAH_NT_OFF`, `CHEETAH_NT_ALWAYS`), `opts.spin_hold_us` (`0` = default `1,500 us`, `CHEETAH_SPIN_HOLD_OFF` = `0 us`), and inspect the active backend with `cheetah_detected_isa()` / `cheetah_plan_isa(plan)` / `cheetah_isa_name(isa)`.
 
 See [examples/basic_c_api.cpp](../examples/basic_c_api.cpp), [examples/cpp_example.cpp](../examples/cpp_example.cpp), and [examples/multithreaded_example.cpp](../examples/multithreaded_example.cpp) for complete runnable programs.

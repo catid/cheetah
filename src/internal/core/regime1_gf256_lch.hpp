@@ -165,6 +165,8 @@ public:
     uint32_t block_size() const noexcept;
     uint32_t f4_pair_mask() const noexcept;
     bool use_nt_stores() const noexcept;
+    bool init_valid() const noexcept override;
+    bool query_aligned_spillover_u(uint32_t& out_u, bool avx512_only) const noexcept override;
     uint32_t aligned_spillover_u() const noexcept;
     bool set_aligned_spillover_u(uint32_t u) noexcept;
     void set_force_cauchy_spillover(bool force_cauchy) noexcept;

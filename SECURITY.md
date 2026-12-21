@@ -8,7 +8,7 @@ Security fixes are maintained on the current `main` branch and the latest publis
 
 If you discover a memory safety issue, out-of-bounds access, integer overflow,
 undefined behavior, or silent data corruption bug in Cheetah-RS (including the
-C/C++ library, CLI, or Python bindings), please report it privately via GitHub
+C/C++ library, CLI, or Rust, Go, and Python bindings), please report it privately via GitHub
 Security Advisories on `https://github.com/catid/cheetah/security/advisories`
 rather than opening a public issue.
 
@@ -26,23 +26,48 @@ Please include:
   HMAC-SHA256, keyed BLAKE3, AEAD such as AES-GCM or ChaCha20-Poly1305, or a
   hash stored in a separately signed/trusted manifest) when threat models
   include malicious tampering.
-- **Buffer contract & all-or-nothing Shard-EC atomicity:** C/C++ callers must
-  supply mutually non-overlapping writable shard and workspace buffers
-  (`buffer_bytes > 0`, divisible by `cheetah_plan_granularity(plan)` in
-  `{1, 2, 4}` B, `<= SIZE_MAX / 4`; 64-byte alignment recommended for peak
-  throughput). On
-  `cheetah_plan_correct`, Cheetah actively validates writable buffer disjointness
-  and preflights Mode-2 replay before crossing the commit boundary so error paths
-  never partially overwrite caller shard buffers
-  (under the disjointness contract; `workspace` is scratch and `out_report` is
-  left untouched on preflight errors while recording failure diagnostics on
-  `CHEETAH_NEED_MORE_DATA` / `CHEETAH_UNCORRECTABLE`). The Python, Rust, and Go
-  bindings pin PEP 3118 / Rust slice / `runtime.Pinner` buffers directly and
-  delegate write-overlap validation to C `cheetah_plan_*`.
+- **Shard vs. workspace alignment & disjointness contract:**
+  - *Shard lengths & 1-byte pointer alignment:* `shard_bytes` must satisfy
+    `0 < shard_bytes <= SIZE_MAX / 4` and be a multiple of
+    `cheetah_plan_granularity(plan)` (`1 B` for `R == 0` and `GF(2^8)`, `2 B` for
+    `GF(2^16)`, `4 B` for `GF(2^32)`). Caller data, parity, and delta shard
+    pointers accept arbitrary **1-byte alignment** (64-byte alignment is
+    recommended for large-slab non-temporal streaming stores).
+  - *Mandatory 64-byte workspace alignment:* Every non-`NULL` `workspace` pointer
+    MUST be aligned to `CHEETAH_ALIGNMENT` (`64` bytes), returning
+    `CHEETAH_BAD_ALIGNMENT` otherwise. Passing `workspace == NULL` with
+    `workspace_bytes == 0` is valid whenever `cheetah_plan_scratch_bytes()`
+    reports `*out_bytes == 0`.
+  - *Non-overlap & trusted `CHEETAH_FLAG_PREVALIDATED` fastpath:* Within any call,
+    all writable byte ranges — writable output or in-place repaired shard
+    buffers, `workspace`, `out_valid`, `out_report`, and
+    `out_report->error_indices` — must be mutually non-overlapping and disjoint
+    from `plan`, caller pointer/mask/update arrays, and every readable input
+    shard buffer (read-only input shards may alias, e.g. zero-page
+    deduplication). Passing `CHEETAH_FLAG_PREVALIDATED` skips runtime overlap
+    verification on hot paths and MUST only be used when the caller has already
+    enforced this full validity and disjointness invariant.
+  - *Concurrency & shared-pool lifetime:* `const CheetahPlan*` is immutable and
+    lock-free across concurrent threads, provided each concurrent call supplies
+    disjoint writable output buffers, `out_valid`/`out_report` structs, and its
+    own per-call `Scratch` / `workspace` buffer. Any non-owned
+    `CheetahOptions.pool` (`CheetahThreadPool*`) must outlive every `CheetahPlan`
+    created with it.
+  - *All-or-nothing Shard-EC failure immutability:* Under the disjointness
+    contract, `cheetah_plan_correct` validates writable disjointness and
+    preflights Mode-2 replay before crossing the commit boundary so failed calls
+    never mutate disjoint caller shard buffers (`workspace` is scratch, and
+    `out_report` is untouched on preflight errors while recording failure
+    diagnostics such as `num_erasures` on `CHEETAH_NEED_MORE_DATA` /
+    `CHEETAH_UNCORRECTABLE`). The Python, Rust, and Go bindings pin PEP 3118 /
+    Rust slice / `runtime.Pinner` buffers directly and delegate write-overlap
+    validation to C `cheetah_plan_*`.
 - **Fixed-width C public types:** Public enums use explicit 32-bit
   `int32_t`/`uint32_t` representations across C99 (fixed-width typedefs) and
-  C11/C++20 (paired with compile-time `CHEETAH_STATIC_ASSERT` layout checks,
-  `-fshort-enums` safe), preventing cross-compiler struct-size mismatches.
+  C11/C++20 (paired with compile-time `CHEETAH_STATIC_ASSERT` layout checks:
+  `CheetahOptions` `32 B` LP64/LLP64 vs `28 B` ILP32, `CheetahErrorReport` `24 B`
+  vs `20 B`, `CheetahParityUpdate` `24 B` vs `12 B`, `-fshort-enums` safe),
+  preventing cross-compiler struct-size mismatches.
 - **Zero-`SIGILL` 9-ISA isolation & build hardening:** Non-baseline SIMD
   instructions (`SSSE3`, `AVX2`, `AVX-512`, `AVX2+GFNI`, `AVX-512+GFNI`, `NEON`, `NEON_SHA3`, `SVE2`)
   are strictly isolated inside pure-POD leaf translation units gated behind
@@ -52,10 +77,11 @@ Please include:
   disable per-config LTO/IPO ISA bleeding; Python wheel builds (`setup.py`)
   likewise reject inherited `-msse2avx` and append probed baseline SSE2 flags
   when compiling the C extension.
-- **Opt-in fuzzing & sanitizer verification:** Opt-in `libFuzzer` harnesses
-  under `fuzz/` (`CHEETAH_BUILD_FUZZERS=ON`, `fuzz_smoke` target, covering the C
-  API, codecs, and Shard-EC; default `CHEETAH_FUZZER_SANITIZERS=address,undefined`
-  with Linux LSan `detect_leaks=1` or a separate `thread` build) and Go native
-  fuzz targets (`bindings/go/cheetah/cheetah_test.go`) are provided to exercise
+- **Opt-in fuzzing & sanitizer verification:** Three Clang `libFuzzer` harnesses
+  under `fuzz/` (`CHEETAH_BUILD_FUZZERS=ON`, `fuzz_smoke` target:
+  `fuzz_cheetah_c_api`, `fuzz_cheetah_codec`, and `fuzz_shard_ec`; default
+  `CHEETAH_FUZZER_SANITIZERS=address,undefined` with Linux LSan `detect_leaks=1`
+  or a separate `thread` build), paired with C/C++, Rust, Go (`go test -race` &
+  `GOEXPERIMENT=cgocheck2`), and Python (`pytest`) test suites, exercise
   malformed inputs, boundary shapes, alignment/overlap rejection, and sanitizer
   invariants on demand.

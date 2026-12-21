@@ -4,9 +4,8 @@
 
     Strictly baseline-ISA runtime CPU feature detection and non-SIMD helpers
     (compiled with ZERO AVX/AVX2/GFNI/SSSE3/BMI/POPCNT flags on x86-64 and
-    plain baseline flags on ARM/RISC-V/PowerPC/etc.) so cheetah_init(),
-    cheetah_detected_isa(), and all public helpers never execute unsupported
-    SIMD instructions on any CPU.
+    plain baseline flags on ARM/RISC-V/PowerPC/etc.) so cheetah_detected_isa()
+    and all public helpers never execute unsupported SIMD instructions on any CPU.
 */
 
 #if !defined(_M_ARM64EC) && \
@@ -373,7 +372,6 @@ uint32_t probe_host_isa_caps() noexcept {
 }
 
 std::atomic<uint32_t> g_caps_cache{0u};
-std::atomic<int> g_init_state{0};
 
 uint32_t cached_host_caps() noexcept {
     uint32_t c = g_caps_cache.load(std::memory_order_acquire);
@@ -386,10 +384,6 @@ uint32_t cached_host_caps() noexcept {
 }
 
 }  // namespace
-
-bool is_initialized_ok() noexcept {
-    return g_init_state.load(std::memory_order_acquire) == 1;
-}
 
 bool isa_is_available(CheetahCpuIsa isa) noexcept {
     using IsaInt = std::underlying_type_t<CheetahCpuIsa>;

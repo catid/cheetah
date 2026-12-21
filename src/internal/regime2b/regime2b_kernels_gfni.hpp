@@ -370,14 +370,6 @@ void bary_accum_4_gfni(uint8_t* const* __restrict dsts,
                        size_t len,
                        bool first_batch,
                        bool nt_store) noexcept;
-void bary_accum_8_gfni(uint8_t* const* __restrict dsts,
-                       const uint8_t* const* __restrict srcs,
-                       const TowerTwiddle* const* __restrict tw8,
-                       uint32_t count,
-                       size_t off,
-                       size_t len,
-                       bool first_batch,
-                       bool nt_store) noexcept;
 
 void formal_deriv_cantor_range_avx2(uint8_t* slab,
                                     uint32_t n,
@@ -478,7 +470,7 @@ void bary_accum_1_gfni(uint8_t* __restrict dst0, const uint8_t* const* __restric
 void bary_accum_2_gfni(uint8_t* __restrict dst0, uint8_t* __restrict dst1, const uint8_t* const* __restrict srcs, const TowerTwiddle* __restrict tw0, const TowerTwiddle* __restrict tw1, uint32_t count, size_t off, size_t len, bool first_batch, bool nt_store) noexcept;
 void bary_accum_3_gfni(uint8_t* const* __restrict dsts, const uint8_t* const* __restrict srcs, const TowerTwiddle* __restrict tw0, const TowerTwiddle* __restrict tw1, const TowerTwiddle* __restrict tw2, uint32_t count, size_t off, size_t len, bool first_batch, bool nt_store) noexcept;
 void bary_accum_4_gfni(uint8_t* const* __restrict dsts, const uint8_t* const* __restrict srcs, const TowerTwiddle* __restrict tw0, const TowerTwiddle* __restrict tw1, const TowerTwiddle* __restrict tw2, const TowerTwiddle* __restrict tw3, uint32_t count, size_t off, size_t len, bool first_batch, bool nt_store) noexcept;
-void bary_accum_8_gfni(uint8_t* const* __restrict dsts, const uint8_t* const* __restrict srcs, const TowerTwiddle* const* __restrict tw8, uint32_t count, size_t off, size_t len, bool first_batch, bool nt_store) noexcept;
+void bary_accum_8_gfni(uint8_t* const* __restrict dsts, const uint8_t* const* __restrict srcs, const TowerTwiddle* const* __restrict tw8, uint32_t count, size_t off, size_t len, bool first_batch) noexcept;
 
 void formal_deriv_cantor_range_avx2(uint8_t* slab, uint32_t n, size_t stride, size_t col_begin, size_t col_end) noexcept;
 void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t stride) noexcept;

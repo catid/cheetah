@@ -16,36 +16,42 @@
 
 #include "cheetah.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
-// --- CHEETAH_2.0 test migration helpers ---
+// --- CHEETAH_2.0 test migration helpers (fail-closed on sizing errors) ---
 namespace cheetah_test_v2 {
+inline void require_sizing_ok(CheetahResult rc, int line) noexcept {
+    if (rc != CHEETAH_SUCCESS) {
+        std::fprintf(stderr, "SMALL_REPAIR SIZING FAILED at %s:%d (rc=%d)\n",
+                     __FILE__, line, static_cast<int>(rc));
+        std::abort();
+    }
+}
 inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
     size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    require_sizing_ok(cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out), __LINE__);
+    return out;
 }
 inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
     size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    require_sizing_ok(cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out), __LINE__);
+    return out;
 }
 inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
     size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    require_sizing_ok(cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out), __LINE__);
+    return out;
 }
 inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
     size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    require_sizing_ok(cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out), __LINE__);
+    return out;
 }
 inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
                                    const CheetahOptions* opts, CheetahPlan** out) noexcept {
     CheetahOptions o = opts ? *opts : cheetah_options_default();
     o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
-    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
-        o.engine = CHEETAH_ENGINE_PHILCH32;
-    }
     return ::cheetah_plan_create(k, r, &o, out);
 }
 inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
@@ -450,19 +456,15 @@ void test_direct_gf8(bool has_avx512) {
 #endif
     }
 
-    // #1909 standalone guard: non-empty custom_eval_points cleanly throws std::invalid_argument,
-    // and M=1 RAID-5 / M=2 Vandermonde RAID-6 (0x02^j) / M>=3 Cauchy are all verified above!
+    // #1909 standalone guard: non-empty custom_eval_points fails closed (!init_valid() / InvalidArguments)
+    // under -fno-exceptions, and M=1 RAID-5 / M=2 Vandermonde RAID-6 (0x02^j) / M>=3 Cauchy are all verified above!
     {
-        bool threw = false;
-        try {
-            std::vector<uint8_t> custom_pts(17u);
-            for (uint32_t i = 0u; i < 17u; ++i) custom_pts[i] = static_cast<uint8_t>(0x35u ^ (i * 7u));
-            Regime0DirectGF256 custom(17u, 12u, 4096u, custom_pts);
-            (void)custom;
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        CHECK(threw);
+        std::vector<uint8_t> custom_pts(17u);
+        for (uint32_t i = 0u; i < 17u; ++i) custom_pts[i] = static_cast<uint8_t>(0x35u ^ (i * 7u));
+        Regime0DirectGF256 custom(17u, 12u, 4096u, custom_pts);
+        CHECK(!custom.init_valid());
+        CodecWorkspace dummy_ws;
+        CHECK(custom.encode(nullptr, nullptr, 64u, dummy_ws, nullptr) == CodecStatus::InvalidArguments);
     }
 
     // P1-4 regression: chunk_bytes near UINT32_MAX must saturate at 0xFFFFFFC0u (never wrap to 0!).
@@ -602,18 +604,14 @@ void test_direct_gf16(bool has_avx512) {
         verify_codec_mask(c_sat, orig, mask, DecodeMode::RecoverAllErased, nullptr);
     }
 
-    // #1909 standalone guard: non-empty custom_eval_points cleanly throws std::invalid_argument.
+    // #1909 standalone guard: non-empty custom_eval_points fails closed (!init_valid() / InvalidArguments).
     {
-        bool threw = false;
-        try {
-            std::vector<uint16_t> pts(16u);
-            for (uint32_t i = 0u; i < 16u; ++i) pts[i] = static_cast<uint16_t>(0x1357u ^ (i * 257u));
-            Regime0DirectGF65536 custom(16u, 12u, 0x20u, true, 4096u, pts);
-            (void)custom;
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        CHECK(threw);
+        std::vector<uint16_t> pts(16u);
+        for (uint32_t i = 0u; i < 16u; ++i) pts[i] = static_cast<uint16_t>(0x1357u ^ (i * 257u));
+        Regime0DirectGF65536 custom(16u, 12u, 0x20u, true, 4096u, pts);
+        CHECK(!custom.init_valid());
+        CodecWorkspace dummy_ws;
+        CHECK(custom.encode(nullptr, nullptr, 64u, dummy_ws, nullptr) == CodecStatus::InvalidArguments);
     }
 
     // SharedDecodePlan concurrent stress (GF16 Direct).
@@ -1830,10 +1828,16 @@ std::vector<WireVector> load_wire_vectors() {
     return vecs;
 }
 
-CheetahEngine parse_engine(const std::string& s) {
+CheetahEngine parse_engine(const std::string& s, uint32_t k, uint32_t r) {
     if (s == "DIRECT") return CHEETAH_ENGINE_DIRECT;
     if (s == "GF256_LCH") return CHEETAH_ENGINE_GF256_LCH;
-    if (s == "TOWER_LCH_GF65536") return CHEETAH_ENGINE_PHILCH16;
+    if (s == "PHILCH16") return CHEETAH_ENGINE_PHILCH16;
+    if (s == "PHILCH32") return CHEETAH_ENGINE_PHILCH32;
+    if (s == "TOWER_LCH_GF65536") {
+        return (static_cast<uint64_t>(k) + static_cast<uint64_t>(r) > 65536ull)
+                   ? CHEETAH_ENGINE_PHILCH32
+                   : CHEETAH_ENGINE_PHILCH16;
+    }
     return CHEETAH_ENGINE_AUTO;
 }
 
@@ -1844,12 +1848,22 @@ void test_wire_vectors(bool has_avx2_gfni, bool has_avx512_gfni) {
     std::vector<CheetahCpuIsa> isas;
     if (has_avx2_gfni) isas.push_back(CHEETAH_ISA_AVX2_GFNI);
     if (has_avx512_gfni) isas.push_back(CHEETAH_ISA_AVX512_GFNI);
+    const CheetahCpuIsa det = cheetah_detected_isa();
+    if (det == CHEETAH_ISA_NEON || det == CHEETAH_ISA_NEON_SHA3 || det == CHEETAH_ISA_SVE2) {
+        isas.push_back(CHEETAH_ISA_NEON);
+    }
+    if (det == CHEETAH_ISA_NEON_SHA3 || det == CHEETAH_ISA_SVE2) {
+        isas.push_back(CHEETAH_ISA_NEON_SHA3);
+    }
+    if (det == CHEETAH_ISA_SVE2) {
+        isas.push_back(CHEETAH_ISA_SVE2);
+    }
     if (isas.empty()) isas.push_back(CHEETAH_ISA_AUTO);
 
     for (CheetahCpuIsa isa : isas) {
         for (const auto& v : vecs) {
             CheetahOptions opts = cheetah_options_default();
-            opts.engine = parse_engine(v.engine);
+            opts.engine = parse_engine(v.engine, v.k, v.r);
             opts.cpu_isa = isa;
             opts.num_threads = 1u;
 

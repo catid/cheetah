@@ -114,9 +114,21 @@ def main():
     for c4_args in (
         ["bench", "-k", "10", "-r", "4", "-s", "923", "--iters", "2", "--warmup", "0"],
         ["bench", "-k", "260", "-r", "20", "-s", "66", "--iters", "2", "--warmup", "0"],
+        ["bench", "-k", "256", "-r", "4", "-s", "68", "--engine", "philch32", "--iters", "2", "--warmup", "0"],
     ):
         rc4 = run([exe] + c4_args)
         assert rc4.returncode == 0, rc4.stderr
+
+    # Verify explicit CHEETAH_INVALID_SIZE diagnostic on granularity-incompatible shard sizes
+    for bad_sz in (
+        ["bench", "-k", "260", "-r", "20", "-s", "63"],
+        ["bench", "-k", "256", "-r", "4", "-s", "66", "--engine", "philch32"],
+        ["bench", "-k", "70000", "-r", "4", "-s", "66"],
+    ):
+        rsz = run([exe] + bad_sz)
+        assert rsz.returncode == 1 and "CHEETAH_INVALID_SIZE" in rsz.stderr, (
+            f"Expected CHEETAH_INVALID_SIZE for {bad_sz}, got rc={rsz.returncode}: {rsz.stderr}"
+        )
 
     # Strict validation: reject out-of-radius -e, invalid --erasures, invalid ints, tiny --max-mem-mb
     for bad in [
@@ -156,6 +168,20 @@ def main():
         r0_stripe = os.path.join(td, "r0_stripe")
         assert run([exe, "encode", "-k", "4", "-r", "0", empty_in, "-o", r0_stripe]).returncode == 0
         assert run([exe, "verify", r0_stripe, "--json"]).returncode == 0
+
+        # Direct GF16 zero-workspace verify execution check (clean -> rc=0, terminal-byte corrupt -> rc=2)
+        gf16_in = os.path.join(td, "gf16_in.bin")
+        with open(gf16_in, "wb") as f16:
+            f16.write(bytes((i * 73 + 19) & 0xFF for i in range(260 * 66)))
+        gf16_stripe = os.path.join(td, "gf16_zero_ws_stripe")
+        r16 = run([exe, "encode", "-k", "260", "-r", "4", "-s", "66", "--engine", "direct", gf16_in, "-o", gf16_stripe])
+        assert r16.returncode == 0, r16.stderr
+        assert run([exe, "verify", gf16_stripe]).returncode == 0
+        p16_last = os.path.join(gf16_stripe, "parity_000003.bin")
+        raw_p16 = bytearray(open(p16_last, "rb").read())
+        raw_p16[-1] ^= 0x80
+        open(p16_last, "wb").write(raw_p16)
+        assert run([exe, "verify", gf16_stripe]).returncode == 2
 
         # 5. Real file round-trip: encode -> verify -> corrupt -> locate -> correct -> decode
         sample = os.path.join(td, "sample.bin")

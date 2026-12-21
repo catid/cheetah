@@ -420,6 +420,17 @@ def _probe_supported_c_flags(
                 pass
 
 
+def _darwin_export_link_args(build_temp: Path) -> List[str]:
+    """Write a Mach-O export allowlist so only _PyInit__cheetah_rs is exported on macOS."""
+    exp_list = build_temp / "cheetah_py_exports_darwin.txt"
+    exp_list.write_text("_PyInit__cheetah_rs\n", encoding="utf-8")
+    return [
+        f"-Wl,-exported_symbols_list,{exp_list}",
+        "-lc++",
+        "-lpthread",
+    ]
+
+
 class CheetahBuildExt(build_ext):
     """Build libcheetah via CMake, then compile & link _cheetah_rs."""
 
@@ -661,7 +672,7 @@ class CheetahBuildExt(build_ext):
                     ext.extra_compile_args.extend(probed_arm)
 
             if sys.platform == "darwin":
-                ext.extra_link_args.extend(["-lc++", "-lpthread"])
+                ext.extra_link_args.extend(_darwin_export_link_args(build_temp))
             else:
                 # Hide all statically linked libcheetah / libstdc++ symbols so only
                 # PyInit__cheetah_rs is exported from the shared object.

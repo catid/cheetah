@@ -7,7 +7,7 @@ Cheetah is a zero-allocation Reed–Solomon library scaling up to **16,777,216 (
 ### Key Verified Numbers
 
 - **Storage Stripes (`10+6`, `256 KiB`, `8T`):** **`535.3 GB/s`** warm encode (**`1.41×`** vs. 512-bit Intel ISA-L; **`437.3 GB/s`**, **`1.72×`** at `64 KiB`) and **`1,204.8 GB/s`** (`1.20 TB/s`, **`2.16×`**) 1-loss repair ([cheetah_10plus6_shootout_9980x.csv](../results/cheetah_10plus6_shootout_9980x.csv)).
-- **Delta Parity Updates (`0 B` workspace for `U <= 4, R <= 64`) & Wide-Stripe Cantor Batch Schedules (caller workspace):** **`1,637.2 GB/s`** (`8.24×` vs. full encode, `10+6` `1 MiB` `8T`, `0 B` workspace) and **`1,420.0 GB/s`** (`63.0×`, `1,000+64` `4 KiB` `1T`, `0 B` workspace); caller-workspace Cantor `GF(2^16)` batch schedules reach **`1,820.55 GB/s`** `1T` (`8,192+64`, `U = 61`, `1,408 B`, `204,800 B` workspace) and **`150.70 GB/s`** `1T` (`8,192+1,024`, `U = 32`, `64 KiB`, `2,187,264 B` workspace) in the pinned 9980X dataset ([results/](../results/)).
+- **Delta Parity Updates (`0 B` workspace for `U <= 4, R <= 64`) & Wide-Stripe Cantor Batch Schedules (caller workspace):** **`1,637.2 GB/s`** (`8.24×` vs. full encode, `10+6` `1 MiB` `8T`, `0 B` workspace) and **`1,420.0 GB/s`** (`63.0×`, `1,000+64` `4 KiB` `1T`, `0 B` workspace) in [results/](../results/); standalone idle-pinned 9980X `AVX-512+GFNI` HighRate `PhiLCH16` Cantor microbenchmarks (`T == R`, power-of-two `R >= 64`) reach **`1,820.55 GB/s`** `1T` (`8,192+64`, `U = 61`, `1,408 B`, `204,800 B` workspace) and **`150.70 GB/s`** `1T` (`8,192+1,024`, `U = 32`, `64 KiB`, `2,187,264 B` workspace).
 - **Silent-Corruption Scrub & Repair (`10+4`, `1 MiB`, `64T`):** **`1,883.61 GB/s`** 1-erasure repair, **`1,360.14 GB/s`** `0 B`-workspace clean scrub, and **`1,320.29 GB/s`** `0e` self-heal ([shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)).
 - **Large & Ultra-Wide Scaling (`64T` / `63T`):** **`553.60 GB/s`** encode (`256+64`, `64 KiB`), **`637.68 GB/s`** 4-loss decode (`192+64`, `64 KiB`), **`332.99 GB/s`** encode (`1M+64`, `64 B`, `16T`), **`158.04 GB/s`** encode at `16.7M` (`64 B`, `63T`; `155.00` at `64T`), and **`98.24 / 93.79 GB/s`** wide `PhiLCH32` repair (`94,208+4,096`, `e = 1,056 / 2,048`).
 - **Small Stripes & ARM64:** **`156.08 GB/s`** `1T` encode (`12+4`, `1,408 B`; `157.47 GB/s` on `16+4`), **`90.53 / 71.37 GB/s`** `8T` encode / 4-loss decode on Linux `ARM Neoverse-V2` (`16+4`, `1 MiB`), and **`90.69 / 80.19 GB/s`** on Apple `M4 Max` (`10+6`, `1 MiB`, `8T`).
@@ -35,7 +35,7 @@ Cheetah is a zero-allocation Reed–Solomon library scaling up to **16,777,216 (
 
 ## RS(10+6) Shootout vs. 512-Bit Intel ISA-L
 
-Idle pinned 9980X shootout (`1T = CPU 2`, `8T = CCD0`, `1,320` rows in [cheetah_10plus6_shootout_9980x.csv](../results/cheetah_10plus6_shootout_9980x.csv)). Each ISA-L cell credits `max(unchunked, best_chunked)` across `4 KiB..32 KiB`, timing full per-stripe decode end-to-end (`cheetah_plan_decode` vs. `gf_invert_matrix` + `ec_init_tables` + `ec_encode_data`). Below compares `CHEETAH_ENGINE_DIRECT` against 512-bit ISA-L (`CHEETAH_ENGINE_AUTO` uses `GF256_LCH` on `10+6`, evaluating its precomputed `60 B` `10×6` LCH matrix via `Direct`'s 1-pass pretransposed GFNI kernel while preserving exact `GF256_LCH` wire parity; both engines are in the CSV).
+Idle pinned 9980X shootout (`1T = CPU 2`, `8T = CCD0`, `1,320` rows in [cheetah_10plus6_shootout_9980x.csv](../results/cheetah_10plus6_shootout_9980x.csv)). Each ISA-L cell credits `max(unchunked, best_chunked)` across `4 KiB..32 KiB`, timing full per-stripe recovery end-to-end (`cheetah_plan_recover` vs. `gf_invert_matrix` + `ec_init_tables` + `ec_encode_data`; historical CSV `op` labels retain `decode_*` / `update_parity_*`). Below compares `CHEETAH_ENGINE_DIRECT` against 512-bit ISA-L (`CHEETAH_ENGINE_AUTO` uses `GF256_LCH` on `10+6`, evaluating its precomputed `60 B` `10×6` LCH matrix via `Direct`'s 1-pass pretransposed GFNI kernel on cache-temporal `AVX-512+GFNI` and `AVX2+GFNI` calls while preserving exact `GF256_LCH` wire parity; both engines are in the CSV).
 
 ![Cheetah vs 512-Bit Intel ISA-L RS(10+6) Shootout](charts/cheetah_10plus6_vs_isal.png)
 
@@ -61,7 +61,7 @@ Idle pinned 9980X shootout (`1T = CPU 2`, `8T = CCD0`, `1,320` rows in [cheetah_
 
 ## Incremental Parity Updates & Unpadded Shard Lengths (`1 / 2 / 4 B`)
 
-All `U = 1..4` rows below run with **`0 B` caller workspace** (`AVX-512+GFNI`, [results/](../results/)), showing effective stripe goodput `K * S / t` and speedup over full encode (`2.49×–62.99×` for `U = 1`). Byte-field (`GF(2^8)`) codecs accept any length down to `1 B`, while `GF(2^16)` and `GF(2^32)` require only `2 B` and `4 B` alignment—eliminating 64-byte padding.
+All `U = 1..4` rows below run with **`0 B` caller workspace** (`AVX-512+GFNI`, [results/](../results/); historical CSV column/engine labels `update_parity` [`old_data != NULL`], `update_parity_delta` [`old_data == NULL`], `update_parity_batch`, and `TOWER_LCH` all route through unified `cheetah_plan_update_parity` and `CHEETAH_ENGINE_PHILCH16` in `CHEETAH_2.0`), showing effective stripe goodput `K * S / t` and speedup over full encode (`2.49×–62.99×` for `U = 1`). Byte-field (`GF(2^8)`) codecs accept any length down to `1 B`, while `GF(2^16)` and `GF(2^32)` require only `2 B` and `4 B` alignment—eliminating 64-byte padding.
 
 ![Cheetah Incremental Parity Updates & Unpadded Shard-Length Support](charts/cheetah_v11_update_odd_s.png)
 
@@ -83,7 +83,7 @@ All `U = 1..4` rows below run with **`0 B` caller workspace** (`AVX-512+GFNI`, [
 
 ### Wide-Stripe Cantor `GF(2^16)` Batch Updates (`K = 8,192`, Caller Workspace)
 
-In the pinned baseline 9980X dataset below, two specialized 512-bit Cantor-basis batch schedules (`204,800 B` and `2,187,264 B` caller workspace) ran `1T` on `U = 61` (`8,192+64`, `1,408 B`) and `U = 32` (`8,192+1,024`, `64 KiB`), while `8T` used the general panel stepper (both `Cantor Coset Compact-64` and `Cantor Rational-32` are now generalized to arbitrary HighRate `PhiLCH16`/`PhiLCH32` shapes, `REPLACE` & `DELTA` updates, non-64B tails, and multi-threaded slice execution):
+On **`AVX-512+GFNI` canonical HighRate Zero-Spillover `PhiLCH16` (`T == R`, power-of-two `R >= 64`)** over 64B-aligned bulk slices `>= 64 B` in caller workspace, Cheetah dispatches two specialized 512-bit Cantor-basis batch schedules across `REPLACE` & `DELTA` updates and multi-threaded slice execution (`Cantor Coset Compact-64` at `R == 64` with `>= 6` updates per active 64-coset, and `Cantor Rational-32` across power-of-two `R >= 64` with `>= 16` updates at `R == 64` or `>= 5` at `R >= 128`, while non-64B tails and `PhiLCH32` / other shapes run the general panel stepper). The standalone idle-pinned 9980X microbenchmark rows below (`204,800 B` and `2,187,264 B` caller workspace, measured prior to multi-threaded Cantor slice partitioning; separate from `results/*.csv`) compare `1T` Cantor schedules against the `8T` panel stepper:
 
 | Schedule | Shape (`K + R`, `S`) | Batch Size (`U`) | Threads & Active ISA | Median Latency | Effective Goodput (`K * S / t`) |
 | :--- | :--- | :---: | :--- | ---: | ---: |
@@ -115,7 +115,7 @@ In the pinned baseline 9980X dataset below, two specialized 512-bit Cantor-basis
 `CHEETAH_ENGINE_AUTO` picks one of four bit-exact engines strictly from `(K, R)`:
 
 - **Direct Cauchy (`N <= 256` with `K <= 4` or `R <= 4`, and `N <= 65,536` with `R <= 2`):** Single-pass cache-tiled Cauchy matrix kernels plus RAID-5/RAID-6 XOR fastpaths, prepacked `1T` direct encoding, and `0 B` verify workspace (`K <= 1,024` or `R = 1`).
-- **`GF(2^8)` Pruned LCH (`N <= 256`, `K >= 5` and `R >= 5`):** Native 1-byte Radix-8 additive FFT with single-pass hardware affine decode, unpadded shard lengths down to `1 B`, and fast streaming barycentric repair for up to `12` erasures (`24` on precomputed `K <= 64` repair plans).
+- **`GF(2^8)` Pruned LCH (`N <= 256`, `K >= 5` and `R >= 5`):** Native 1-byte Radix-8 additive FFT with single-pass hardware affine decode, unpadded shard lengths down to `1 B`, and fast streaming barycentric repair for up to `12` erasures on one-shot recovery (`24` on internal precomputed `K <= 64` codec repair hooks; `16` on `PhiLCH16`).
 - **`PhiLCH16` (`257 <= N <= 65,536`, `R >= 3`):** Quadratic `GF(2^16)` tower over `GF(2^8)` (`0x11D`) collapsing the top `8` stages into byte-width `GF(2^8)` butterflies, paired with coset FWHT locators, cropped small-loss transforms, and `2 B`-aligned shards.
 - **`PhiLCH32` (`65,537 <= N <= 16,777,216`):** Quartic `GF(2^32)` tower collapsing `16` upper stages (`8` in `GF(2^8)` + `8` in `GF(2^16)`), leaving at most `8` cache-local `GF(2^32)` stages and scaling `256×` past the traditional `2^16` Reed–Solomon ceiling.
 
@@ -184,7 +184,7 @@ Additional certified 9980X highlights ([results/](../results/)):
 | **Prepacked `1T` Direct (`DIRECT`)** | `12+4` (`1,408 B`, `1T`) | `AVX-512+GFNI` / `AVX2` | **156.08** / **36.98** | 4-loss `DIRECT` decode (`1T`, `AVX-512+GFNI`): **62.93 GB/s** |
 | **Multi-Core `GF256_LCH` (`T=16`)** | `64+16` (`1,408 B`, `63T`) | `AVX-512+GFNI` | **94.71** enc / **60.69** dec | 16-loss `GF256_LCH` decode (`48,832 B` workspace) |
 | **Single-Pass `T=64` `GF256_LCH`** | `192+64` (`4 KiB`, `8T` / `1T`) | `AVX-512+GFNI` | **144.15** enc / **120.00** dec (`8T`) | 64-loss decode (`1T`: **27.58 GB/s**); `8T` `verify` / `1e`: **221.91 / 86.94 GB/s** |
-| **L1D-Stack `PreparedRepairPlan`** | `65,537+16` (`4 KiB`, `1T`, `e=16`) | `AVX-512+GFNI` / `AVX2+GFNI` / `AVX2` | **16.03** / **17.04** / **17.94** | `<= 12 KiB` stack strip-mining, `0 B` caller workspace |
+| **L1D-Stack `PreparedRepairPlan`** *(internal codec hook)* | `65,537+16` (`4 KiB`, `1T`, `e=16`) | `AVX-512+GFNI` / `AVX2+GFNI` / `AVX2` | **16.03** / **17.04** / **17.94** | Internal `IErasureCodec` multi-stripe hook (`<= 12 KiB` stack, `0 B` WS; public C11 uses `cheetah_plan_recover`) |
 | **Wide `PhiLCH32` (`q=2048`, L2-Tiled)** | `94,208+4,096` (`64 KiB`, `63T`) | `AVX-512+GFNI` | **98.24** (`e=1,056`) / **93.79** (`e=2,048`) | `8 KiB 8T`: **44.34** (`e=1,056`) / **42.07 GB/s** (`e=2,048`) |
 | **Wide `PhiLCH16` (`q=1024`)** | `12,288+4,096` (`64 KiB`, `1T`, `e=1,024`) | `AVX-512+GFNI` | **6.22** | Single-core `PhiLCH16` `1,024`-erasure recovery |
 | **Packed-64B Deferred Shear** | `1,048,512+64` (`64 B`, `16T`) | `AVX-512+GFNI` | **332.99** | `65,536+64` (`64 B`, `1T`): **27.83** (`AVX-512+GFNI`) / **16.35** (`AVX2+GFNI`) |
@@ -196,16 +196,16 @@ Additional certified 9980X highlights ([results/](../results/)):
 
 ## Silent-Corruption Detection & Self-Healing (`verify`, `locate`, `correct`)
 
-Cheetah detects silent bit-rot and heals corrupted plus erased shards directly over its standard Reed–Solomon parity (**`0` extra wire bytes**, `N = 2 .. 16,777,216`, all 7 CPU ISAs, zero hot-path allocations):
+Cheetah detects silent bit-rot and heals corrupted plus erased shards directly over its standard Reed–Solomon parity (**`0` extra wire bytes**, `N = 2 .. 16,777,216`, all **9 concrete CPU ISAs (`+ AUTO`)**, zero hot-path allocations):
 
 - **`verify` (`cheetah_plan_verify`):** Fused single-pass scrub across every engine with early-exit on mismatch and **`0 B` workspace** on all `DIRECT` `GF(2^8)` stripes, `DIRECT` `GF(2^16)` (`K <= 1,024`), portable direct paths, and `R = 1` stripes.
-- **`locate` (`cheetah_plan_locate`):** Strictly read-only (`const void* const*`, safe on `PROT_READ` / `mmap`) locator returning exact sorted corrupted shard indices in `[0, K + R)`.
-- **`correct` (`cheetah_plan_correct`):** Atomic **Verify-Then-Commit** self-healer that repairs `e` unknown corruptions in place and recovers `s` `NULL` erasures in one call across all four engines.
+- **`locate` (`cheetah_plan_locate`):** Strictly read-only (`const void* const*`, safe on `PROT_READ` / `mmap`) locator accepting `erased[0..K+R-1]` (surviving slots non-`NULL`, erased slots ignored) and returning exact sorted corrupted shard indices in `[0, K + R)`.
+- **`correct` (`cheetah_plan_correct`):** Atomic **Verify-Then-Commit** self-healer over unified `shards[0..K+R-1]` + `erased[0..K+R-1]` that repairs `e` unknown corruptions in place and reconstructs `s` erased shards into writable `shards[i]` destination buffers in one call across all four engines (under `CHEETAH_CORRECT_DATA_ONLY`, erased parity slots `[K..K+R-1]` are not reconstructed and may be `NULL`).
 
 **Bounded-Distance MDS Contract:**
 - **Inside radius (`2e + s <= R`):** Unique deterministic bit-exact recovery across all `S` bytes, even under adversarial bit-flips.
 - **Outside radius (`2e + s > R`):** Returns `CHEETAH_NEED_MORE_DATA` when `s > R`; when `s <= R` and `2e + s > R`, bounded-distance decoding either returns `CHEETAH_UNCORRECTABLE` or converges to another valid codeword within radius `floor((R - s) / 2)` (see [math_details.md §5.1](math/06-shard-ec-syndromes.md#51-bounded-distance-mds-decoding-contract-d_min--r--1)).
-- **Atomicity:** Under the disjoint-buffer contract (`include/cheetah.h`), failed calls and `CHEETAH_CORRECT_LOCATE_ONLY` leave **zero bytes** modified in caller shard or recovery buffers; `CHEETAH_CORRECT_DATA_ONLY` keeps surviving parity read-only.
+- **Atomicity:** Under the disjoint-buffer contract (`include/cheetah.h`), failed calls and read-only `cheetah_plan_locate` leave **zero bytes** modified in disjoint caller shard buffers (`workspace` is scratch and `out_report` may record failure diagnostics); `CHEETAH_CORRECT_DATA_ONLY` keeps surviving parity read-only.
 
 ![Cheetah Shard-Level Error Detection & Self-Healing Throughput & Overhead](charts/cheetah_shard_ec.png)
 

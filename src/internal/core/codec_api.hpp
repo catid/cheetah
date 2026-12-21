@@ -550,6 +550,12 @@ public:
     virtual CodecFamily family() const noexcept = 0;
     virtual const ScheduleConfig& config() const noexcept = 0;
     virtual void set_nt_policy(uint8_t policy) noexcept { (void)policy; }
+    virtual bool init_valid() const noexcept { return true; }
+    virtual bool query_aligned_spillover_u(uint32_t& out_u, bool avx512_only) const noexcept {
+        (void)out_u;
+        (void)avx512_only;
+        return false;
+    }
 
     // Required external shard pointer alignment (1 byte in v1.1+) and field-granular shard size.
     virtual size_t min_shard_alignment() const noexcept { return 1u; }
@@ -816,7 +822,8 @@ public:
                       workspace, pool, plan.desc.decode_mode);
     }
 
-    // Convenience helper producing a 7.5a immutable shared decode plan for lockstep multi-stripe
+    // Internal cheetah_core multi-stripe helper (not exposed in the 27-symbol CHEETAH_2.0 C ABI)
+    // producing a 7.5a immutable shared decode plan for lockstep multi-stripe
     // callers sharing one erasure mask across threads (with disjoint outputs, disjoint
     // workspaces, and `pool == nullptr` or disjoint/externally-serialized `PinnedThreadPool*`).
     // Self-reprepare safe even if `erased_mask` aliases `out_shared->desc.erased_mask`.
@@ -950,10 +957,21 @@ inline CodecWorkspace make_workspace(const IErasureCodec& codec,
     CodecWorkspace ws;
     const size_t req = codec.workspace_bytes(shard_bytes);
     if (req == kWorkspaceOverflow) {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
         throw std::bad_alloc();
+#else
+        std::abort();
+#endif
     }
     if (req > 0) {
         ws.storage = allocate_aligned_buffer(req, use_hugepage, populate);
+        if (!ws.storage) {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+            throw std::bad_alloc();
+#else
+            std::abort();
+#endif
+        }
     }
     return ws;
 }

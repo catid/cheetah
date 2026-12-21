@@ -576,8 +576,7 @@ struct Sve2Ops : NeonSve2BaseOps {
     }
 
     // VLA SVE2 4-row matmul & RMW MAC active across ALL VL >= 128-bit (Neoverse-V2/Graviton 4 + 256/512b):
-    // 3*VL register-unrolled for 4 outputs (12 acc + 8 lut + 1 mask + 4 nibble = 25/32 Z-regs -> 0 spills!)
-    // and 4*VL register-unrolled for 1..3 outputs (<= 12 acc + 6 lut + 1 mask + 4 nibble = 23/32 Z-regs -> 0 spills!).
+    // 2*VL register-unrolled for 1..4 outputs (<= 8 acc + 8 lut + 1 mask + 2 nibble = 19/32 Z-regs -> 0 spills!).
     template <int Rows, bool Row0Ones, bool Rmw>
     CHEETAH_NOINLINE static void sve2_gf8_matmul_4out_t(uint8_t* const* __restrict dsts,
                                                         const uint8_t* const* __restrict srcs,
@@ -952,37 +951,50 @@ struct Sve2Ops : NeonSve2BaseOps {
     }
 
     // ========================================================================
-    // VLA SVE2 GF(2^32) Planar Kernels (Hoisted LUTs eliminate 36 loads/128B packet; 0 spills!)
+    // VLA SVE2 GF(2^32) Planar Kernels (<= 20/32 Z-regs live; 0 preheader/loop Z spills!)
     // ========================================================================
 
     static CHEETAH_FORCE_INLINE void sve2_tw32_mul_planes(
         svbool_t pt,
         svuint8_t a0, svuint8_t a1, svuint8_t a2, svuint8_t a3,
-        cheetah_core::Twiddle32Kind kind,
-        svuint8x2_t m0_0, svuint8x2_t m0_1, svuint8x2_t m0_2,
+        const cheetah_core::Tower32Twiddle& tw,
         svuint8x2_t m1_0, svuint8x2_t m1_1, svuint8x2_t m1_2,
-        svuint8x2_t m2_0, svuint8x2_t m2_1, svuint8x2_t m2_2,
         svuint8_t m0f, svuint8_t mf0,
         svuint8_t& c0, svuint8_t& c1, svuint8_t& c2, svuint8_t& c3) noexcept {
-        if (kind == cheetah_core::Twiddle32Kind::ImaginaryV) {
+        if (tw.kind == cheetah_core::Twiddle32Kind::ImaginaryV) {
             sve2_gf16_mul_planes(pt, a2, a3, m1_0, m1_1, m1_2, m0f, mf0, c0, c1);
-            sve2_gf16_mul_planes(pt, sveor_u8_x(pt, a0, a2), sveor_u8_x(pt, a1, a3),
-                                 m2_0, m2_1, m2_2, m0f, mf0, c2, c3);
+            const svuint8_t s0 = sveor_u8_x(pt, a0, a2);
+            const svuint8_t s1 = sveor_u8_x(pt, a1, a3);
+            const svuint8x2_t m2_0 = sve2_load_lut(pt, tw.m2.k0);
+            const svuint8x2_t m2_1 = sve2_load_lut(pt, tw.m2.k1);
+            const svuint8x2_t m2_2 = sve2_load_lut(pt, tw.m2.k2);
+            sve2_gf16_mul_planes(pt, s0, s1, m2_0, m2_1, m2_2, m0f, mf0, c2, c3);
             return;
         }
         svuint8_t p0_lo, p0_hi, p1_lo, p1_hi;
-        sve2_gf16_mul_planes(pt, a0, a1, m0_0, m0_1, m0_2, m0f, mf0, p0_lo, p0_hi);
+        {
+            const svuint8x2_t m0_0 = sve2_load_lut(pt, tw.m0.k0);
+            const svuint8x2_t m0_1 = sve2_load_lut(pt, tw.m0.k1);
+            const svuint8x2_t m0_2 = sve2_load_lut(pt, tw.m0.k2);
+            sve2_gf16_mul_planes(pt, a0, a1, m0_0, m0_1, m0_2, m0f, mf0, p0_lo, p0_hi);
+        }
         sve2_gf16_mul_planes(pt, a2, a3, m1_0, m1_1, m1_2, m0f, mf0, p1_lo, p1_hi);
         c0 = sveor_u8_x(pt, p0_lo, p1_lo);
         c1 = sveor_u8_x(pt, p0_hi, p1_hi);
-        if (kind == cheetah_core::Twiddle32Kind::DiagonalV) {
+        if (tw.kind == cheetah_core::Twiddle32Kind::DiagonalV) {
             c2 = p0_lo;
             c3 = p0_hi;
             return;
         }
         svuint8_t p2_lo, p2_hi;
-        sve2_gf16_mul_planes(pt, sveor_u8_x(pt, a0, a2), sveor_u8_x(pt, a1, a3),
-                             m2_0, m2_1, m2_2, m0f, mf0, p2_lo, p2_hi);
+        const svuint8_t s0 = sveor_u8_x(pt, a0, a2);
+        const svuint8_t s1 = sveor_u8_x(pt, a1, a3);
+        {
+            const svuint8x2_t m2_0 = sve2_load_lut(pt, tw.m2.k0);
+            const svuint8x2_t m2_1 = sve2_load_lut(pt, tw.m2.k1);
+            const svuint8x2_t m2_2 = sve2_load_lut(pt, tw.m2.k2);
+            sve2_gf16_mul_planes(pt, s0, s1, m2_0, m2_1, m2_2, m0f, mf0, p2_lo, p2_hi);
+        }
         c2 = sveor_u8_x(pt, p0_lo, p2_lo);
         c3 = sveor_u8_x(pt, p0_hi, p2_hi);
     }
@@ -1006,19 +1018,9 @@ struct Sve2Ops : NeonSve2BaseOps {
         const svbool_t pt = svptrue_b8();
         const svuint8_t m0f = svdup_n_u8(0x0Fu);
         const svuint8_t mf0 = svdup_n_u8(0xF0u);
-        const svuint8_t z0 = svdup_n_u8(0u);
-        const svuint8x2_t zpair = svcreate2_u8(z0, z0);
-        const bool is_imag = (tw.kind == cheetah_core::Twiddle32Kind::ImaginaryV);
-        const bool is_diag = (tw.kind == cheetah_core::Twiddle32Kind::DiagonalV);
-        const svuint8x2_t m0_0 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k0);
-        const svuint8x2_t m0_1 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k1);
-        const svuint8x2_t m0_2 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k2);
         const svuint8x2_t m1_0 = sve2_load_lut(pt, tw.m1.k0);
         const svuint8x2_t m1_1 = sve2_load_lut(pt, tw.m1.k1);
         const svuint8x2_t m1_2 = sve2_load_lut(pt, tw.m1.k2);
-        const svuint8x2_t m2_0 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k0);
-        const svuint8x2_t m2_1 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k1);
-        const svuint8x2_t m2_2 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k2);
         if (vl >= 32u) {
             const svbool_t p32 = svwhilelt_b8_u64(0u, 32u);
             for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
@@ -1027,7 +1029,7 @@ struct Sve2Ops : NeonSve2BaseOps {
                 sve2_tw32_mul_planes(pt,
                                      svld1_u8(p32, sp),       svld1_u8(p32, sp + 32u),
                                      svld1_u8(p32, sp + 64u), svld1_u8(p32, sp + 96u),
-                                     tw.kind, m0_0, m0_1, m0_2, m1_0, m1_1, m1_2, m2_0, m2_1, m2_2, m0f, mf0, c0, c1, c2, c3);
+                                     tw, m1_0, m1_1, m1_2, m0f, mf0, c0, c1, c2, c3);
                 uint8_t* dp = dst + off;
                 svst1_u8(p32, dp, c0);       svst1_u8(p32, dp + 32u, c1);
                 svst1_u8(p32, dp + 64u, c2); svst1_u8(p32, dp + 96u, c3);
@@ -1041,7 +1043,7 @@ struct Sve2Ops : NeonSve2BaseOps {
                 sve2_tw32_mul_planes(pt,
                                      svld1_u8(pt, sp),       svld1_u8(pt, sp + 32u),
                                      svld1_u8(pt, sp + 64u), svld1_u8(pt, sp + 96u),
-                                     tw.kind, m0_0, m0_1, m0_2, m1_0, m1_1, m1_2, m2_0, m2_1, m2_2, m0f, mf0, c0, c1, c2, c3);
+                                     tw, m1_0, m1_1, m1_2, m0f, mf0, c0, c1, c2, c3);
                 uint8_t* dp = dst + off + lane;
                 svst1_u8(pt, dp, c0);       svst1_u8(pt, dp + 32u, c1);
                 svst1_u8(pt, dp + 64u, c2); svst1_u8(pt, dp + 96u, c3);
@@ -1068,19 +1070,9 @@ struct Sve2Ops : NeonSve2BaseOps {
         const svbool_t pt = svptrue_b8();
         const svuint8_t m0f = svdup_n_u8(0x0Fu);
         const svuint8_t mf0 = svdup_n_u8(0xF0u);
-        const svuint8_t z0 = svdup_n_u8(0u);
-        const svuint8x2_t zpair = svcreate2_u8(z0, z0);
-        const bool is_imag = (tw.kind == cheetah_core::Twiddle32Kind::ImaginaryV);
-        const bool is_diag = (tw.kind == cheetah_core::Twiddle32Kind::DiagonalV);
-        const svuint8x2_t m0_0 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k0);
-        const svuint8x2_t m0_1 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k1);
-        const svuint8x2_t m0_2 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k2);
         const svuint8x2_t m1_0 = sve2_load_lut(pt, tw.m1.k0);
         const svuint8x2_t m1_1 = sve2_load_lut(pt, tw.m1.k1);
         const svuint8x2_t m1_2 = sve2_load_lut(pt, tw.m1.k2);
-        const svuint8x2_t m2_0 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k0);
-        const svuint8x2_t m2_1 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k1);
-        const svuint8x2_t m2_2 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k2);
         if (vl >= 32u) {
             const svbool_t p32 = svwhilelt_b8_u64(0u, 32u);
             for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
@@ -1089,7 +1081,7 @@ struct Sve2Ops : NeonSve2BaseOps {
                 sve2_tw32_mul_planes(pt,
                                      svld1_u8(p32, sp),       svld1_u8(p32, sp + 32u),
                                      svld1_u8(p32, sp + 64u), svld1_u8(p32, sp + 96u),
-                                     tw.kind, m0_0, m0_1, m0_2, m1_0, m1_1, m1_2, m2_0, m2_1, m2_2, m0f, mf0, c0, c1, c2, c3);
+                                     tw, m1_0, m1_1, m1_2, m0f, mf0, c0, c1, c2, c3);
                 uint8_t* dp = dst + off;
                 svst1_u8(p32, dp,       sveor_u8_x(pt, svld1_u8(p32, dp),       c0));
                 svst1_u8(p32, dp + 32u, sveor_u8_x(pt, svld1_u8(p32, dp + 32u), c1));
@@ -1105,7 +1097,7 @@ struct Sve2Ops : NeonSve2BaseOps {
                 sve2_tw32_mul_planes(pt,
                                      svld1_u8(pt, sp),       svld1_u8(pt, sp + 32u),
                                      svld1_u8(pt, sp + 64u), svld1_u8(pt, sp + 96u),
-                                     tw.kind, m0_0, m0_1, m0_2, m1_0, m1_1, m1_2, m2_0, m2_1, m2_2, m0f, mf0, c0, c1, c2, c3);
+                                     tw, m1_0, m1_1, m1_2, m0f, mf0, c0, c1, c2, c3);
                 uint8_t* dp = dst + off + lane;
                 svst1_u8(pt, dp,       sveor_u8_x(pt, svld1_u8(pt, dp),       c0));
                 svst1_u8(pt, dp + 32u, sveor_u8_x(pt, svld1_u8(pt, dp + 32u), c1));
@@ -1134,19 +1126,9 @@ struct Sve2Ops : NeonSve2BaseOps {
         const svbool_t pt = svptrue_b8();
         const svuint8_t m0f = svdup_n_u8(0x0Fu);
         const svuint8_t mf0 = svdup_n_u8(0xF0u);
-        const svuint8_t z0 = svdup_n_u8(0u);
-        const svuint8x2_t zpair = svcreate2_u8(z0, z0);
-        const bool is_imag = (tw.kind == cheetah_core::Twiddle32Kind::ImaginaryV);
-        const bool is_diag = (tw.kind == cheetah_core::Twiddle32Kind::DiagonalV);
-        const svuint8x2_t m0_0 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k0);
-        const svuint8x2_t m0_1 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k1);
-        const svuint8x2_t m0_2 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k2);
         const svuint8x2_t m1_0 = sve2_load_lut(pt, tw.m1.k0);
         const svuint8x2_t m1_1 = sve2_load_lut(pt, tw.m1.k1);
         const svuint8x2_t m1_2 = sve2_load_lut(pt, tw.m1.k2);
-        const svuint8x2_t m2_0 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k0);
-        const svuint8x2_t m2_1 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k1);
-        const svuint8x2_t m2_2 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k2);
         if (vl >= 32u) {
             const svbool_t p32 = svwhilelt_b8_u64(0u, 32u);
             for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
@@ -1155,7 +1137,7 @@ struct Sve2Ops : NeonSve2BaseOps {
                 const svuint8_t y0 = svld1_u8(p32, yp),       y1 = svld1_u8(p32, yp + 32u);
                 const svuint8_t y2 = svld1_u8(p32, yp + 64u), y3 = svld1_u8(p32, yp + 96u);
                 svuint8_t c0, c1, c2, c3;
-                sve2_tw32_mul_planes(pt, y0, y1, y2, y3, tw.kind, m0_0, m0_1, m0_2, m1_0, m1_1, m1_2, m2_0, m2_1, m2_2, m0f, mf0, c0, c1, c2, c3);
+                sve2_tw32_mul_planes(pt, y0, y1, y2, y3, tw, m1_0, m1_1, m1_2, m0f, mf0, c0, c1, c2, c3);
                 const svuint8_t nx0 = sveor_u8_x(pt, svld1_u8(p32, xp), c0);
                 svst1_u8(p32, xp, nx0);       svst1_u8(p32, yp, sveor_u8_x(pt, nx0, y0));
                 const svuint8_t nx1 = sveor_u8_x(pt, svld1_u8(p32, xp + 32u), c1);
@@ -1174,7 +1156,7 @@ struct Sve2Ops : NeonSve2BaseOps {
                 const svuint8_t y0 = svld1_u8(pt, yp),       y1 = svld1_u8(pt, yp + 32u);
                 const svuint8_t y2 = svld1_u8(pt, yp + 64u), y3 = svld1_u8(pt, yp + 96u);
                 svuint8_t c0, c1, c2, c3;
-                sve2_tw32_mul_planes(pt, y0, y1, y2, y3, tw.kind, m0_0, m0_1, m0_2, m1_0, m1_1, m1_2, m2_0, m2_1, m2_2, m0f, mf0, c0, c1, c2, c3);
+                sve2_tw32_mul_planes(pt, y0, y1, y2, y3, tw, m1_0, m1_1, m1_2, m0f, mf0, c0, c1, c2, c3);
                 const svuint8_t nx0 = sveor_u8_x(pt, svld1_u8(pt, xp), c0);
                 svst1_u8(pt, xp, nx0);       svst1_u8(pt, yp, sveor_u8_x(pt, nx0, y0));
                 const svuint8_t nx1 = sveor_u8_x(pt, svld1_u8(pt, xp + 32u), c1);
@@ -1206,19 +1188,9 @@ struct Sve2Ops : NeonSve2BaseOps {
         const svbool_t pt = svptrue_b8();
         const svuint8_t m0f = svdup_n_u8(0x0Fu);
         const svuint8_t mf0 = svdup_n_u8(0xF0u);
-        const svuint8_t z0 = svdup_n_u8(0u);
-        const svuint8x2_t zpair = svcreate2_u8(z0, z0);
-        const bool is_imag = (tw.kind == cheetah_core::Twiddle32Kind::ImaginaryV);
-        const bool is_diag = (tw.kind == cheetah_core::Twiddle32Kind::DiagonalV);
-        const svuint8x2_t m0_0 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k0);
-        const svuint8x2_t m0_1 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k1);
-        const svuint8x2_t m0_2 = is_imag ? zpair : sve2_load_lut(pt, tw.m0.k2);
         const svuint8x2_t m1_0 = sve2_load_lut(pt, tw.m1.k0);
         const svuint8x2_t m1_1 = sve2_load_lut(pt, tw.m1.k1);
         const svuint8x2_t m1_2 = sve2_load_lut(pt, tw.m1.k2);
-        const svuint8x2_t m2_0 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k0);
-        const svuint8x2_t m2_1 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k1);
-        const svuint8x2_t m2_2 = is_diag ? zpair : sve2_load_lut(pt, tw.m2.k2);
         if (vl >= 32u) {
             const svbool_t p32 = svwhilelt_b8_u64(0u, 32u);
             for (size_t off = 0u; off + 128u <= bytes; off += 128u) {
@@ -1231,7 +1203,7 @@ struct Sve2Ops : NeonSve2BaseOps {
                 svst1_u8(p32, yp, ny0);       svst1_u8(p32, yp + 32u, ny1);
                 svst1_u8(p32, yp + 64u, ny2); svst1_u8(p32, yp + 96u, ny3);
                 svuint8_t c0, c1, c2, c3;
-                sve2_tw32_mul_planes(pt, ny0, ny1, ny2, ny3, tw.kind, m0_0, m0_1, m0_2, m1_0, m1_1, m1_2, m2_0, m2_1, m2_2, m0f, mf0, c0, c1, c2, c3);
+                sve2_tw32_mul_planes(pt, ny0, ny1, ny2, ny3, tw, m1_0, m1_1, m1_2, m0f, mf0, c0, c1, c2, c3);
                 svst1_u8(p32, xp,       sveor_u8_x(pt, svld1_u8(p32, xp),       c0));
                 svst1_u8(p32, xp + 32u, sveor_u8_x(pt, svld1_u8(p32, xp + 32u), c1));
                 svst1_u8(p32, xp + 64u, sveor_u8_x(pt, svld1_u8(p32, xp + 64u), c2));
@@ -1250,7 +1222,7 @@ struct Sve2Ops : NeonSve2BaseOps {
                 svst1_u8(pt, yp, ny0);       svst1_u8(pt, yp + 32u, ny1);
                 svst1_u8(pt, yp + 64u, ny2); svst1_u8(pt, yp + 96u, ny3);
                 svuint8_t c0, c1, c2, c3;
-                sve2_tw32_mul_planes(pt, ny0, ny1, ny2, ny3, tw.kind, m0_0, m0_1, m0_2, m1_0, m1_1, m1_2, m2_0, m2_1, m2_2, m0f, mf0, c0, c1, c2, c3);
+                sve2_tw32_mul_planes(pt, ny0, ny1, ny2, ny3, tw, m1_0, m1_1, m1_2, m0f, mf0, c0, c1, c2, c3);
                 svst1_u8(pt, xp,       sveor_u8_x(pt, svld1_u8(pt, xp),       c0));
                 svst1_u8(pt, xp + 32u, sveor_u8_x(pt, svld1_u8(pt, xp + 32u), c1));
                 svst1_u8(pt, xp + 64u, sveor_u8_x(pt, svld1_u8(pt, xp + 64u), c2));
@@ -1338,7 +1310,8 @@ struct Sve2Ops : NeonSve2BaseOps {
                     a0 = sveor_u8_x(pt, sve2_pmull_gf8_mul_vec(pt, a0, x0, red_lo, red_hi, m0f), c);
                 }
                 svst1_u8(p64, vals, a0);
-            } else if (vl == 32u) {
+            } else if (vl >= 32u) {
+                const svbool_t p32 = svwhilelt_b8_u64(0u, 32u);
                 const svuint8_t x0 = svindex_u8(base, 1u);
                 const svuint8_t x1 = svindex_u8(static_cast<uint8_t>(base + 32u), 1u);
                 svuint8_t a0 = c_top, a1 = c_top;
@@ -1347,8 +1320,8 @@ struct Sve2Ops : NeonSve2BaseOps {
                     a0 = sveor_u8_x(pt, sve2_pmull_gf8_mul_vec(pt, a0, x0, red_lo, red_hi, m0f), c);
                     a1 = sveor_u8_x(pt, sve2_pmull_gf8_mul_vec(pt, a1, x1, red_lo, red_hi, m0f), c);
                 }
-                svst1_u8(pt, vals, a0);
-                svst1_u8(pt, vals + 32u, a1);
+                svst1_u8(p32, vals, a0);
+                svst1_u8(p32, vals + 32u, a1);
             } else {
                 const svuint8_t x0 = svindex_u8(base, 1u);
                 const svuint8_t x1 = svindex_u8(static_cast<uint8_t>(base + 16u), 1u);

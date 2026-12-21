@@ -50,6 +50,14 @@ int main() {
             return 1;
         }
 
+        bool parity_valid = false;
+        if (const auto rc = plan.verify(shard_bytes, orig_ptrs.data(), rec_const_ptrs.data(), parity_valid, scratch);
+            rc != CHEETAH_SUCCESS || !parity_valid) {
+            std::fprintf(stderr, "verify failed: %s (valid=%d)\n",
+                         cheetah::result_string(rc), parity_valid ? 1 : 0);
+            return 1;
+        }
+
         for (uint32_t i = 0; i < 200; ++i) {
             const uint32_t idx = i * 5u;
             erased[idx] = 1u;

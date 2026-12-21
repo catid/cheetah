@@ -293,6 +293,13 @@ ACTIVE_SHARD_EC_ENGINES = frozenset({
     "DIRECT_GF16",
     "GF8_LCH",
     "GF256_LCH",
+    "PHILCH16",
+    "PHILCH32",
+    "CHEETAH_ENGINE_AUTO",
+    "CHEETAH_ENGINE_DIRECT",
+    "CHEETAH_ENGINE_GF256_LCH",
+    "CHEETAH_ENGINE_PHILCH16",
+    "CHEETAH_ENGINE_PHILCH32",
     "TOWER_LCH",
     "TOWER_LCH_GF65536",
     "TOWER_LCH_GF2P32",
@@ -357,6 +364,10 @@ def fmt_shard_bytes(sb: int) -> str:
 
 def friendly_engine_name(detail: str) -> str:
     mapping = {
+        "DIRECT": "Direct",
+        "GF256_LCH": "GF(2^8) LCH",
+        "PHILCH16": "PhiLCH16 GF(2^16)",
+        "PHILCH32": "PhiLCH32 GF(2^32)",
         "Regime0DirectGF256": "Direct GF(2^8)",
         "Portable_Direct_GF256": "Direct GF(2^8)",
         "Regime1_LCH_GF256": "GF(2^8) LCH",
@@ -364,6 +375,7 @@ def friendly_engine_name(detail: str) -> str:
         "Regime2B_TowerLCH_GF65536": "Tower-LCH GF(2^16)",
         "Portable_TowerLCH_GF65536": "Tower-LCH GF(2^16)",
         "Regime2B_PhiLCH32_GF2p32": "PhiLCH32 GF(2^32)",
+        "Portable_PhiLCH32_GF2p32": "PhiLCH32 GF(2^32)",
     }
     return mapping.get(detail, detail)
 
@@ -520,7 +532,7 @@ def plot_cheetah_architecture(
     )
     ax.text(
         50, 57.9,
-        "Engines: Direct Cauchy · GF(2⁸) LCH · PhiLCH16 · PhiLCH32 + 0-Extra-Parity Self-Healing  •  7 Bit-Exact CPU Backends",
+        "Engines: Direct Cauchy · GF(2⁸) LCH · PhiLCH16 · PhiLCH32 + 0-Extra-Parity Self-Healing  •  9 Bit-Exact CPU Backends (+ AUTO)",
         ha="center", va="center", fontsize=7.8, color="#475569",
     )
 
@@ -615,7 +627,7 @@ def plot_cheetah_architecture(
     draw_box(
         80.6, 21.4, 16.5, 14.8,
         "5. Bit-Exact Output",
-        "Encode · Decode · Update\nVerify · Locate · Correct\n\n• Exact MDS fault tolerance\n  up to 16.7M (2²⁴) shards\n• 2e + s ≤ R self-healing\n  (0 extra parity bytes)\n• Bit-identical on all 7 ISAs",
+        "Encode · Decode · Update\nVerify · Locate · Correct\n\n• Exact MDS fault tolerance\n  up to 16.7M (2²⁴) shards\n• 2e + s ≤ R self-healing\n  (0 extra parity bytes)\n• Bit-identical on all 9 ISAs",
         "#DCFCE7", "#16A34A", "#166534", body_size=7.45, title_size=8.9,
     )
 
@@ -2027,7 +2039,7 @@ def generate_markdown_tables(
     ch_isa_md = "`AVX-512+GFNI`" if primary_isa == "AVX512_GFNI" else "`AVX2+GFNI`"
     ch_isa_note = (
         "Cheetah `AUTO` runs **512-bit AVX-512F/BW/VL + GFNI (32 ZMMs)** in isolated leaf TUs "
-        "(across 7 supported CPU ISAs including plain non-GFNI `CHEETAH_ISA_AVX512 = 7`, while 128-bit `SSSE3` and 256-bit `AVX2` / `AVX2+GFNI` leaf TUs stay untouched at `-mno-avx512*` with 0 EVEX)"
+        "(across 9 concrete CPU ISAs + `AUTO` — 5 x86-64 SIMD including plain non-GFNI `CHEETAH_ISA_AVX512 = 7`, 3 ARM SIMD [`ARMv9 SVE2`, `ARMv8.2-A NEON+SHA3`, baseline `ARMv8.0-A NEON`], and `Scalar` — while 128-bit `SSSE3` and 256-bit `AVX2` / `AVX2+GFNI` leaf TUs stay untouched at `-mno-avx512*` with 0 EVEX)"
         if primary_isa == "AVX512_GFNI"
         else "Cheetah is compiled **strictly 256-bit AVX2 + VEX GFNI (`-mno-avx512*`)**"
     )
@@ -2511,7 +2523,7 @@ def generate_markdown_tables(
             "Throughput values report original-payload goodput (`K·S / t_median`, SI decimal GB/s). "
             "Parenthesized ratios in **Verify (Clean)** and **Correct (`0e`)** report **operation latency divided by encode latency** (`t_op / t_enc`; `< 1.00×` is faster than encode, `> 1.00×` is slower). "
             f"Active {len(active_sec_rows)}-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv) "
-            "(note: `TOWER_LCH_GF65536` is the backward-compatible `cheetah_engine_name()` string for `CHEETAH_ENGINE_TOWER_LCH`, covering both `PhiLCH16` at `N <= 65,536` and `PhiLCH32` at `N > 65,536`)."
+            "(note: `TOWER_LCH_GF65536` in historical CSV rows corresponds to `CHEETAH_ENGINE_PHILCH16` at `N <= 65,536` and `CHEETAH_ENGINE_PHILCH32` at `N > 65,536`)."
         )
         lines.append("")
         lines.append("![Cheetah Shard-EC Performance](charts/cheetah_shard_ec.png)")
@@ -3029,9 +3041,9 @@ def run_self_test() -> None:
             ("60+4_64K", 60, 4, 65536, "DIRECT", 0),
             ("192+64_64K", 192, 64, 65536, "GF8_LCH", 20),
             ("200+50_64K", 200, 50, 65536, "GF8_LCH", 16),
-            ("12288+4096_4K", 12288, 4096, 4096, "TOWER_LCH", 100),
+            ("12288+4096_4K", 12288, 4096, 4096, "PHILCH16", 100),
             ("43690+21846_4K", 43690, 21846, 4096, "TOWER_LCH", 100),
-            ("98304+32768_4K", 98304, 32768, 4096, "TOWER_LCH", 100),
+            ("98304+32768_4K", 98304, 32768, 4096, "PHILCH32", 100),
             ("524288+524288_4K", 524288, 524288, 4096, "TOWER_LCH", 100),
             ("4194248+56_4K", 4194248, 56, 4096, "TOWER_LCH", 16),
             ("16777152+64_4K", 16777152, 64, 4096, "TOWER_LCH", 16),
@@ -3082,6 +3094,7 @@ def run_self_test() -> None:
             w.writerows(sec_raw)
         sec_rows = load_shard_ec_csv(sec_csv)
         assert all(r["engine"] != "RETIRED_ENGINE" for r in sec_rows), "load_shard_ec_csv failed to filter retired engine!"
+        assert {"PHILCH16", "PHILCH32", "TOWER_LCH"}.issubset({r["engine"] for r in sec_rows}), "CHEETAH_2.0 uppercase engines dropped!"
         assert fmt_binary_units("24672+8224 (2GB LegacyTag)") == "24672+8224 (2 GiB)"
         assert fmt_binary_units("24672+8224 (2GB warm)") == "24672+8224 (2 GiB warm)"
         assert fmt_binary_units("24672+8224 (2GB cold)") == "24672+8224 (2 GiB cold)"

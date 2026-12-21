@@ -21,8 +21,12 @@ fn with_tls_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
     (f_opt.take().expect("invoked once"))(&mut fallback)
 }
 
-/// Drop-in Reed-Solomon shred coder (`Send + Sync`, zero hot-path allocations via thread-local
-/// [`Scratch`] or caller-supplied `*_with_scratch` methods).
+/// Drop-in Reed-Solomon shred coder (`Send + Sync`).
+///
+/// Slice-in-place operations (`encode*`, `verify*`, `recover_in_place*`, `update_data_shred*`)
+/// perform zero hot-path heap allocations once thread-local or caller-supplied [`Scratch`] is
+/// warm; `Option<Vec<u8>>` `reconstruct*` allocates only the missing output shard `Vec<u8>`s
+/// without temporary mask or slice-view staging allocations.
 #[derive(Debug)]
 pub struct ShredCoder {
     plan: Plan,
@@ -136,65 +140,7 @@ impl ShredCoder {
         recover_parity: bool,
         scratch: &mut Scratch,
     ) -> Result<(), Error> {
-        let k = self.data_shard_count();
-        let r = self.parity_shard_count();
-        let n = k + r;
-        if shards.len() != n {
-            return Err(Error::InvalidCounts);
-        }
-
-        let mut shard_len: Option<usize> = None;
-        let mut missing_total = 0usize;
-        for slot in shards.iter() {
-            match slot {
-                Some(buf) => {
-                    self.plan.validate_shard_len(buf.len())?;
-                    if let Some(prev) = shard_len {
-                        if buf.len() != prev {
-                            return Err(Error::InvalidSize);
-                        }
-                    } else {
-                        shard_len = Some(buf.len());
-                    }
-                }
-                None => missing_total += 1,
-            }
-        }
-        if missing_total > r {
-            return Err(Error::NeedMoreData);
-        }
-        let s = shard_len.ok_or(Error::NeedMoreData)?;
-        if missing_total == 0 {
-            return Ok(());
-        }
-
-        let mut erased = vec![false; n];
-        for i in 0..n {
-            if shards[i].is_none() {
-                erased[i] = true;
-                if i < k || recover_parity {
-                    shards[i] = Some(vec![0u8; s]);
-                }
-            }
-        }
-        let mut slice_views: Vec<&mut [u8]> = shards
-            .iter_mut()
-            .map(|opt| match opt.as_mut() {
-                Some(v) => v.as_mut_slice(),
-                None => &mut [][..],
-            })
-            .collect();
-        let res = self
-            .plan
-            .recover(&mut slice_views, &erased, recover_parity, scratch);
-        if res.is_err() {
-            for i in 0..n {
-                if erased[i] {
-                    shards[i] = None;
-                }
-            }
-        }
-        res
+        self.plan.recover_option_vecs(shards, recover_parity, scratch)
     }
 
     /// Zero-allocation in-place reconstruction over `shards[0..K+R]` with `erased[i] == true`

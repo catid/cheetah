@@ -291,10 +291,16 @@ CHEETAH_EXPORT uint32_t      cheetah_thread_pool_num_threads(const CheetahThread
    Lock-Free Reusable Plan Lifecycle, Inspection & Unified Scratch Sizing
    ============================================================================ */
 
+/* Create an immutable, thread-safe reusable plan for K = original_count (>= 1)
+   data shards and R = recovery_count (>= 0, K + R <= CHEETAH_MAX_SHARDS) parity shards.
+   - options:  optional pointer to CheetahOptions (pass NULL for cheetah_options_default()).
+   - out_plan: required non-NULL output pointer; set to NULL on any error return. */
 CHEETAH_EXPORT CheetahResult cheetah_plan_create(uint32_t original_count,
                                                  uint32_t recovery_count,
                                                  const CheetahOptions* options,
                                                  CheetahPlan** out_plan);
+
+/* Destroy a plan created by cheetah_plan_create() (NULL-safe no-op). */
 CHEETAH_EXPORT void cheetah_plan_destroy(CheetahPlan* plan);
 
 CHEETAH_EXPORT CheetahEngine cheetah_plan_engine(const CheetahPlan* plan);
@@ -303,8 +309,16 @@ CHEETAH_EXPORT const char*   cheetah_plan_engine_detail(const CheetahPlan* plan)
 CHEETAH_EXPORT uint32_t      cheetah_plan_original_count(const CheetahPlan* plan);
 CHEETAH_EXPORT uint32_t      cheetah_plan_recovery_count(const CheetahPlan* plan);
 CHEETAH_EXPORT uint32_t      cheetah_plan_num_threads(const CheetahPlan* plan);
+/* Required byte-size divisor for shard_bytes (1 for GF(2^8), 2 for GF(2^16), 4 for GF(2^32)). */
 CHEETAH_EXPORT size_t        cheetah_plan_granularity(const CheetahPlan* plan);
 
+/* Compute the exact 64-byte-aligned workspace capacity (in bytes) required for any
+   combination of operations in op_mask (non-zero bitwise OR of CHEETAH_OP_*) at shard_bytes.
+   - shard_bytes: > 0, <= SIZE_MAX/4, and divisible by cheetah_plan_granularity(plan).
+   - max_updates: maximum num_updates batch size when CHEETAH_OP_UPDATE is in op_mask
+                  (must satisfy max_updates <= original_count; ignored otherwise).
+   - out_bytes:   required non-NULL output pointer; set to 0 on error (may legitimately be 0
+                  on success for 0-workspace operations such as RAID-5/Direct verify or R == 0 encode/recover/update). */
 CHEETAH_EXPORT CheetahResult cheetah_plan_scratch_bytes(const CheetahPlan* plan,
                                                         size_t shard_bytes,
                                                         uint32_t op_mask,
@@ -313,8 +327,24 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scratch_bytes(const CheetahPlan* plan,
 
 /* ============================================================================
    Zero-Allocation Erasure Coding, Verification, Error Correction & Updates
+   ----------------------------------------------------------------------------
+   Common Execution & Atomicity Contracts (all 6 operations below):
+   - Concurrency:  `plan` is immutable and lock-free across concurrent threads when each
+                   concurrent call supplies its own disjoint `workspace` buffer.
+   - Shard size:   `shard_bytes` must be > 0 and a multiple of cheetah_plan_granularity(plan)
+                   (shard pointers themselves require only 1-byte alignment).
+   - Scratch:      `workspace` must be CHEETAH_ALIGNMENT (64-byte) aligned with capacity
+                   >= cheetah_plan_scratch_bytes(...) for the operation, and disjoint from
+                   `plan`, pointer/descriptor arrays, and shard buffers (`workspace` may be
+                   NULL iff `workspace_bytes == 0`).
+   - Atomicity:    All destination shard buffers are pairwise-disjoint; on any error return
+                   (`rc != CHEETAH_SUCCESS`), destination shard bytes are left unmodified.
    ============================================================================ */
 
+/* Systematic Reed-Solomon encode:
+   - original_data: required array of K non-NULL read-only pointers (each shard_bytes).
+   - recovery_data: array of R non-NULL writable destination pointers (each shard_bytes;
+                    may be NULL iff recovery_count == 0). */
 CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
                                                  size_t shard_bytes,
                                                  const void* const* original_data,
@@ -322,6 +352,16 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
                                                  void* workspace,
                                                  size_t workspace_bytes);
 
+/* Erasure recovery in-place across N = K + R shards:
+   - shards:        required array of N pointers ([0..K-1] data, [K..K+R-1] parity).
+                    Surviving slots (`erased[i] == 0`) are read-only inputs (must be non-NULL).
+                    Erased slots (`erased[i] != 0`) are writable outputs of shard_bytes; under
+                    CHEETAH_RECOVER_DATA_ONLY, erased parity slots `shards[K..K+R-1]` are not
+                    written and may be NULL.
+   - erased:        required array of N bytes (`0` = surviving, any non-zero byte = erased);
+                    total erased count s must satisfy s <= R (else CHEETAH_TOO_MANY_ERASURES).
+   - recover_flags: CHEETAH_RECOVER_DATA_ONLY (0) or CHEETAH_RECOVER_ALL (1), optionally ORed
+                    with CHEETAH_FLAG_PREVALIDATED. */
 CHEETAH_EXPORT CheetahResult cheetah_plan_recover(const CheetahPlan* plan,
                                                   size_t shard_bytes,
                                                   void* const* shards,
@@ -330,6 +370,13 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_recover(const CheetahPlan* plan,
                                                   void* workspace,
                                                   size_t workspace_bytes);
 
+/* Intact-stripe parity verification (read-only on all shards):
+   - original_data: required array of K non-NULL read-only data pointers (each shard_bytes).
+   - recovery_data: required array of R non-NULL read-only parity pointers (requires R >= 1;
+                    returns CHEETAH_UNSUPPORTED when recovery_count == 0).
+   - out_valid:     required non-NULL 1-byte output; on CHEETAH_SUCCESS, written to `1` when
+                    all R parity shards match or `0` on parity mismatch. Left unmodified on
+                    any error return (`rc != CHEETAH_SUCCESS`). */
 CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
                                                  size_t shard_bytes,
                                                  const void* const* original_data,
@@ -338,6 +385,15 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
                                                  void* workspace,
                                                  size_t workspace_bytes);
 
+/* Read-only bounded-distance errors-and-erasures locator (`2*e + s <= R`):
+   - shards:     required array of N = K + R read-only pointers; surviving slots must be
+                 non-NULL (erased slots `erased[i] != 0` are ignored and may be NULL).
+   - erased:     optional array of N bytes (`0` = present, non-zero = known erasure; pass
+                 NULL when 0 erasures are present).
+   - out_report: required non-NULL CheetahErrorReport receiving sorted corrupted shard indices
+                 in [0, N), full `num_errors`, `num_erasures`, and CHEETAH_REPORT_TRUNCATED
+                 if `num_errors > max_locations`. Returns CHEETAH_UNCORRECTABLE if syndromes
+                 exceed the unique bounded-distance radius `2*e + s <= R`. */
 CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                                                  size_t shard_bytes,
                                                  const void* const* shards,
@@ -346,6 +402,22 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                                                  void* workspace,
                                                  size_t workspace_bytes);
 
+/* In-place errors-and-erasures self-healing across N = K + R shards:
+   - shards:        required array of N pointers. Under CHEETAH_CORRECT_DATA_ONLY, surviving
+                    shards are read, corrupted/erased data shards in [0, K) are healed in place
+                    (must be writable), and erased parity slots in [K, N) may be NULL. Under
+                    CHEETAH_CORRECT_ALL, all corrupted/erased shards in [0, N) are healed.
+   - erased:        optional array of N bytes (`0` = present, non-zero = known erasure; NULL => all 0).
+   - correct_flags: CHEETAH_CORRECT_DATA_ONLY (0) or CHEETAH_CORRECT_ALL (1), optionally ORed with:
+                      * CHEETAH_CORRECT_COLLABORATIVE_IRS: opt-in multi-column interleaved RS
+                        solver beyond bounded distance (`floor((R - s)/2) < e <= R - s - 1`) for
+                        random multi-byte shard corruptions; requires full simultaneous key-equation
+                        column rank and full-stripe syndrome verification before committing any write
+                        (returns CHEETAH_UNCORRECTABLE with 0 shard mutations whenever ambiguous).
+                        Without this flag, decoding enforces deterministic unique bounded-distance
+                        `2*e + s <= R`.
+                      * CHEETAH_FLAG_PREVALIDATED: trusted-caller span prevalidation fastpath.
+   - out_report:    optional CheetahErrorReport (may be NULL). */
 CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,
                                                   size_t shard_bytes,
                                                   void* const* shards,
@@ -355,6 +427,14 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,
                                                   void* workspace,
                                                   size_t workspace_bytes);
 
+/* Incremental parity update for 0 <= num_updates <= original_count data mutations:
+   - updates:       array of num_updates CheetahParityUpdate descriptors (may be NULL iff
+                    num_updates == 0). Unordered and duplicate `original_index` entries are
+                    supported and compose linearly in array order (`old_data != NULL` applies
+                    `old_data XOR new_data`; `old_data == NULL` applies precomputed delta
+                    `new_data`).
+   - recovery_data: array of R non-NULL read-modify-write parity pointers (each shard_bytes,
+                    disjoint from all update source buffers and workspace; may be NULL iff R == 0). */
 CHEETAH_EXPORT CheetahResult cheetah_plan_update_parity(const CheetahPlan* plan,
                                                         size_t shard_bytes,
                                                         const CheetahParityUpdate* updates,

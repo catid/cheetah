@@ -2,6 +2,7 @@ package cheetah_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -127,8 +128,120 @@ func TestSharedThreadPoolAndConcurrentPlans(t *testing.T) {
 	wg.Wait()
 }
 
-func TestZeroAllocsAlignedBufAndScratch(t *testing.T) {
-	const k, r, s = 10, 4, 1408
+// W4-P0-17 regression test: Plan must retain the acquired *threadPoolState directly rather
+// than the mutable outer *ThreadPool wrapper, surviving *poolA = *poolB reassignment and
+// early pool.Close() before plan.Close().
+func TestThreadPoolStructReassignmentAndEarlyClose(t *testing.T) {
+	t.Run("EarlyPoolCloseBeforePlanClose", func(t *testing.T) {
+		pool, err := cheetah.NewThreadPool(2, cheetah.SpinHoldOff)
+		if err != nil {
+			t.Fatalf("NewThreadPool: %v", err)
+		}
+		opts := cheetah.DefaultOptions()
+		opts.Pool = pool
+		plan, err := cheetah.NewPlan(16, 4, &opts)
+		if err != nil {
+			pool.Close()
+			t.Fatalf("NewPlan: %v", err)
+		}
+		// Close outer pool BEFORE plan.Close(): new plans must be rejected, while live plan keeps working!
+		pool.Close()
+		if pool.NumThreads() != 0 {
+			plan.Close()
+			t.Fatalf("closed pool.NumThreads() = %d, want 0", pool.NumThreads())
+		}
+		if _, err := cheetah.NewPlan(8, 2, &opts); !errors.Is(err, cheetah.ErrInvalidArgument) {
+			plan.Close()
+			t.Fatalf("NewPlan on closed pool = %v, want ErrInvalidArgument", err)
+		}
+
+		const s = 4096
+		data := make([][]byte, 16)
+		parity := make([][]byte, 4)
+		for i := range data {
+			data[i] = make([]byte, s)
+			fillBuf(data[i], i, 33)
+		}
+		for i := range parity {
+			parity[i] = make([]byte, s)
+		}
+		if err := plan.EncodeBytes(data, parity, nil); err != nil {
+			plan.Close()
+			t.Fatalf("EncodeBytes after early pool.Close(): %v", err)
+		}
+		ok, err := plan.VerifyBytes(data, parity, nil)
+		if err != nil || !ok {
+			plan.Close()
+			t.Fatalf("VerifyBytes after early pool.Close(): ok=%v err=%v", ok, err)
+		}
+		plan.Close()
+	})
+
+	t.Run("OuterStructReassignment", func(t *testing.T) {
+		poolA, err := cheetah.NewThreadPool(2, cheetah.SpinHoldOff)
+		if err != nil {
+			t.Fatalf("NewThreadPool A: %v", err)
+		}
+		poolB, err := cheetah.NewThreadPool(2, cheetah.SpinHoldOff)
+		if err != nil {
+			poolA.Close()
+			t.Fatalf("NewThreadPool B: %v", err)
+		}
+
+		optsA := cheetah.DefaultOptions()
+		optsA.Pool = poolA
+		planA, err := cheetah.NewPlan(8, 2, &optsA)
+		if err != nil {
+			poolA.Close()
+			poolB.Close()
+			t.Fatalf("NewPlan A: %v", err)
+		}
+
+		optsB := cheetah.DefaultOptions()
+		optsB.Pool = poolB
+		planB, err := cheetah.NewPlan(16, 4, &optsB)
+		if err != nil {
+			planA.Close()
+			poolA.Close()
+			poolB.Close()
+			t.Fatalf("NewPlan B: %v", err)
+		}
+
+		// Mark poolA closing before overwriting the outer struct value *poolA = *poolB.
+		poolA.Close()
+		*poolA = *poolB
+
+		// Closing planA must release poolA's original state (destroying poolA cleanly) and MUST NOT
+		// decrement poolB's reference count!
+		planA.Close()
+
+		// Now close poolB while planB is still live: poolB's C pool must remain alive for planB!
+		poolB.Close()
+
+		const s = 4096
+		shards := make([][]byte, 20)
+		for i := range shards {
+			shards[i] = make([]byte, s)
+			if i < 16 {
+				fillBuf(shards[i], i, 91)
+			}
+		}
+		if err := planB.EncodeBytes(shards[:16], shards[16:], nil); err != nil {
+			planB.Close()
+			t.Fatalf("planB.EncodeBytes after *poolA=*poolB + planA.Close() + poolB.Close(): %v", err)
+		}
+		ok, err := planB.VerifyBytes(shards[:16], shards[16:], nil)
+		if err != nil || !ok {
+			planB.Close()
+			t.Fatalf("planB.VerifyBytes failed: ok=%v err=%v", ok, err)
+		}
+		planB.Close()
+	})
+}
+
+func TestZeroAllocsAlignedBufScratchAndU128Heapsort(t *testing.T) {
+	const k, r, s = 256, 16, 128
+	const u = 128 // U > 64 regression test for W4-P1-18!
 	plan, err := cheetah.NewPlan(k, r, nil)
 	if err != nil {
 		t.Fatalf("NewPlan: %v", err)
@@ -153,10 +266,13 @@ func TestZeroAllocsAlignedBufAndScratch(t *testing.T) {
 		}
 		shards[i] = b
 	}
+	// Reverse data buffer order to force >24-element O(N log N) heapsort + dedup lock path!
+	for lo, hi := 0, k-1; lo < hi; lo, hi = lo+1, hi-1 {
+		shards[lo], shards[hi] = shards[hi], shards[lo]
+	}
 	erased := make([]bool, k+r)
 	erased[1] = true
 
-	// Warm once, then assert 0 Go heap allocations per run on AlignedBuf + Scratch!
 	if err := plan.Encode(s, shards[:k], shards[k:], sc); err != nil {
 		t.Fatalf("warm Encode: %v", err)
 	}
@@ -185,9 +301,50 @@ func TestZeroAllocsAlignedBufAndScratch(t *testing.T) {
 	if allocsRec != 0 {
 		t.Fatalf("AlignedBuf Recover allocs = %.1f, want 0", allocsRec)
 	}
+
+	// Build U = 128 AlignedParityUpdate items (exercise NewScratchOps with explicit maxUpdates = 128 too)
+	scU128, err := cheetah.NewScratchOps(plan, s, cheetah.OpUpdate|cheetah.OpVerify, u)
+	if err != nil {
+		t.Fatalf("NewScratchOps(U=128): %v", err)
+	}
+	defer scU128.Close()
+
+	zeroDeltas := make([]*cheetah.AlignedBuf, u)
+	upds := make([]cheetah.AlignedParityUpdate, u)
+	for i := 0; i < u; i++ {
+		zb, err := cheetah.NewAlignedBuf(s) // all-zero delta preserves codeword across repeated runs
+		if err != nil {
+			t.Fatalf("NewAlignedBuf delta: %v", err)
+		}
+		defer zb.Close()
+		zeroDeltas[i] = zb
+		upds[i] = cheetah.AlignedDeltaUpdate(uint32((u-1-i)*2), zb)
+	}
+	if err := plan.UpdateParity(s, upds, shards[k:], scU128); err != nil {
+		t.Fatalf("warm UpdateParity(U=128): %v", err)
+	}
+	allocsUpd := testing.AllocsPerRun(50, func() {
+		if err := plan.UpdateParity(s, upds, shards[k:], scU128); err != nil {
+			t.Fatalf("UpdateParity(U=128): %v", err)
+		}
+	})
+	if allocsUpd != 0 {
+		t.Fatalf("AlignedBuf UpdateParity(U=128) allocs = %.1f, want 0", allocsUpd)
+	}
+	ok, err := plan.Verify(s, shards[:k], shards[k:], scU128)
+	if err != nil || !ok {
+		t.Fatalf("Verify after U=128 UpdateParity: ok=%v err=%v", ok, err)
+	}
 }
 
+// W4-P1-18: Full SHA-256 + ResolvedEngine + VerifyBytes cross-ISA verification across ALL 11
+// frozen wire vectors in tests/wire_vectors.json.
 func TestFrozenWireVectorsGo(t *testing.T) {
+	isas, err := cheetah.SupportedISAs()
+	if err != nil || len(isas) == 0 {
+		t.Fatalf("SupportedISAs: %v (len=%d)", err, len(isas))
+	}
+
 	p := filepath.Join("..", "..", "..", "tests", "wire_vectors.json")
 	raw, err := os.ReadFile(p)
 	if err != nil {
@@ -197,12 +354,15 @@ func TestFrozenWireVectorsGo(t *testing.T) {
 		Vectors []struct {
 			Name            string `json:"name"`
 			Engine          string `json:"engine"`
+			ResolvedEngine  string `json:"resolved_engine"`
 			K               uint32 `json:"k"`
 			R               uint32 `json:"r"`
 			ShardBytes      int    `json:"shard_bytes"`
 			Seed            int    `json:"seed"`
+			ParitySHA256    string `json:"parity_sha256"`
 			ParityHead32Hex string `json:"parity_head32_hex"`
 			ParityTail32Hex string `json:"parity_tail32_hex"`
+			ParityHex       string `json:"parity_hex"`
 		} `json:"vectors"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -211,46 +371,76 @@ func TestFrozenWireVectorsGo(t *testing.T) {
 	if len(doc.Vectors) != 11 {
 		t.Fatalf("expected 11 vectors, got %d", len(doc.Vectors))
 	}
+
 	for _, v := range doc.Vectors {
 		eng, err := cheetah.ParseWireEngineName(v.Engine, v.K, v.R)
 		if err != nil {
 			t.Fatalf("ParseWireEngineName(%s): %v", v.Engine, err)
 		}
-		opts := cheetah.DefaultOptions()
-		opts.Engine = eng
-		opts.HintShardBytes = uint32(v.ShardBytes)
-		plan, err := cheetah.NewPlan(v.K, v.R, &opts)
+		wantResolved, err := cheetah.ParseWireEngineName(v.ResolvedEngine, v.K, v.R)
 		if err != nil {
-			t.Fatalf("%s NewPlan: %v", v.Name, err)
+			t.Fatalf("ParseWireEngineName(resolved %s): %v", v.ResolvedEngine, err)
 		}
+
 		data := make([][]byte, v.K)
-		slab := make([]byte, int(v.K+v.R)*v.ShardBytes)
+		dataSlab := make([]byte, int(v.K)*v.ShardBytes)
 		for i := 0; i < int(v.K); i++ {
-			sl := slab[i*v.ShardBytes : (i+1)*v.ShardBytes]
+			sl := dataSlab[i*v.ShardBytes : (i+1)*v.ShardBytes]
 			fillBuf(sl, i, v.Seed)
 			data[i] = sl
 		}
-		par := make([][]byte, v.R)
-		for r := 0; r < int(v.R); r++ {
-			par[r] = slab[(int(v.K)+r)*v.ShardBytes : (int(v.K)+r+1)*v.ShardBytes]
-		}
-		sc, err := cheetah.NewScratch(plan, v.ShardBytes)
-		if err != nil {
-			plan.Close()
-			t.Fatalf("%s NewScratch: %v", v.Name, err)
-		}
-		if err := plan.EncodeBytes(data, par, sc); err != nil {
+
+		for _, isa := range isas {
+			opts := cheetah.DefaultOptions()
+			opts.Engine = eng
+			opts.CpuIsa = isa
+			opts.HintShardBytes = uint32(v.ShardBytes)
+			plan, err := cheetah.NewPlan(v.K, v.R, &opts)
+			if err != nil {
+				t.Fatalf("%s [%s] NewPlan: %v", v.Name, isa, err)
+			}
+			if plan.Engine() != wantResolved {
+				gotEng := plan.Engine()
+				plan.Close()
+				t.Fatalf("%s [%s] resolved engine = %s, want %s", v.Name, isa, gotEng, wantResolved)
+			}
+
+			parSlab := make([]byte, int(v.R)*v.ShardBytes)
+			par := make([][]byte, v.R)
+			for r := 0; r < int(v.R); r++ {
+				par[r] = parSlab[r*v.ShardBytes : (r+1)*v.ShardBytes]
+			}
+			sc, err := cheetah.NewScratch(plan, v.ShardBytes)
+			if err != nil {
+				plan.Close()
+				t.Fatalf("%s [%s] NewScratch: %v", v.Name, isa, err)
+			}
+			if err := plan.EncodeBytes(data, par, sc); err != nil {
+				sc.Close()
+				plan.Close()
+				t.Fatalf("%s [%s] EncodeBytes: %v", v.Name, isa, err)
+			}
+			ok, err := plan.VerifyBytes(data, par, sc)
 			sc.Close()
 			plan.Close()
-			t.Fatalf("%s EncodeBytes: %v", v.Name, err)
-		}
-		gotHead := hex.EncodeToString(par[0][:32])
-		gotTail := hex.EncodeToString(par[v.R-1][v.ShardBytes-32:])
-		sc.Close()
-		plan.Close()
-		if gotHead != v.ParityHead32Hex || gotTail != v.ParityTail32Hex {
-			t.Fatalf("%s wire mismatch: head=%s (want %s), tail=%s (want %s)",
-				v.Name, gotHead, v.ParityHead32Hex, gotTail, v.ParityTail32Hex)
+			if err != nil || !ok {
+				t.Fatalf("%s [%s] VerifyBytes: ok=%v err=%v", v.Name, isa, ok, err)
+			}
+
+			sum := sha256.Sum256(parSlab)
+			gotSHA256 := hex.EncodeToString(sum[:])
+			if gotSHA256 != v.ParitySHA256 {
+				t.Fatalf("%s [%s] parity SHA-256 = %s, want %s", v.Name, isa, gotSHA256, v.ParitySHA256)
+			}
+			gotHead := hex.EncodeToString(par[0][:32])
+			gotTail := hex.EncodeToString(par[v.R-1][v.ShardBytes-32:])
+			if gotHead != v.ParityHead32Hex || gotTail != v.ParityTail32Hex {
+				t.Fatalf("%s [%s] head/tail mismatch: head=%s (want %s), tail=%s (want %s)",
+					v.Name, isa, gotHead, v.ParityHead32Hex, gotTail, v.ParityTail32Hex)
+			}
+			if v.ParityHex != "" && hex.EncodeToString(parSlab) != v.ParityHex {
+				t.Fatalf("%s [%s] full parity_hex mismatch", v.Name, isa)
+			}
 		}
 	}
 }
@@ -262,12 +452,19 @@ func TestC8MaxUpdatesAndC5Precedence(t *testing.T) {
 	}
 	defer p8.Close()
 
-	// C-8: maxUpdates > K must return ErrInvalidArgument!
-	if _, err := p8.ScratchBytes(256, cheetah.OpUpdate, 9); !errors.Is(err, cheetah.ErrInvalidArgument) {
-		t.Fatalf("ScratchBytes(maxUpdates=9 > K=8) err = %v, want ErrInvalidArgument", err)
+	// C-8 & P2 #18: UpdateWorkspaceBytes helper + opMask/maxUpdates checked BEFORE shardBytes!
+	if _, err := p8.UpdateWorkspaceBytes(256, 4); err != nil {
+		t.Fatalf("UpdateWorkspaceBytes(256, 4): %v", err)
+	}
+	if _, err := p8.UpdateWorkspaceBytes(0, 9); !errors.Is(err, cheetah.ErrInvalidArgument) {
+		t.Fatalf("UpdateWorkspaceBytes(size=0, maxUpdates=9 > K=8) err = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := p8.ScratchBytes(0, 0, 0); !errors.Is(err, cheetah.ErrInvalidArgument) {
+		t.Fatalf("ScratchBytes(size=0, opMask=0) err = %v, want ErrInvalidArgument", err)
 	}
 
-	// C-5: R == 0 with missing > 0 -> ErrNeedMoreData; intact -> ErrUnsupported
+	// C-5: R == 0 with missing > 0 -> ErrNeedMoreData; intact -> ErrUnsupported;
+	// mismatched shard buffer on R == 0 -> ErrInvalidSize on BOTH Verify and VerifyBytes (P2 #18)!
 	p0, err := cheetah.NewPlan(4, 0, nil)
 	if err != nil {
 		t.Fatalf("NewPlan 4+0: %v", err)
@@ -289,6 +486,27 @@ func TestC8MaxUpdatesAndC5Precedence(t *testing.T) {
 	}
 	if _, err := p0.LocateBytes(shards, nil, nil); !errors.Is(err, cheetah.ErrUnsupported) {
 		t.Fatalf("R=0 LocateBytes(intact) = %v, want ErrUnsupported", err)
+	}
+
+	badBytesR0 := [][]byte{make([]byte, 64), make([]byte, 32), make([]byte, 64), make([]byte, 64)}
+	if _, err := p0.VerifyBytes(badBytesR0, nil, nil); !errors.Is(err, cheetah.ErrInvalidSize) {
+		t.Fatalf("R=0 VerifyBytes(mismatched len) = %v, want ErrInvalidSize", err)
+	}
+	ab64, err := cheetah.NewAlignedBuf(64)
+	if err != nil {
+		t.Fatalf("NewAlignedBuf(64): %v", err)
+	}
+	defer ab64.Close()
+	ab32, err := cheetah.NewAlignedBuf(32)
+	if err != nil {
+		t.Fatalf("NewAlignedBuf(32): %v", err)
+	}
+	defer ab32.Close()
+	if _, err := p0.Verify(64, []*cheetah.AlignedBuf{ab64, ab64, ab64, ab64}, nil, nil); !errors.Is(err, cheetah.ErrUnsupported) {
+		t.Fatalf("R=0 Verify(intact) = %v, want ErrUnsupported", err)
+	}
+	if _, err := p0.Verify(64, []*cheetah.AlignedBuf{ab64, ab32, ab64, ab64}, nil, nil); !errors.Is(err, cheetah.ErrInvalidSize) {
+		t.Fatalf("R=0 Verify(mismatched len) = %v, want ErrInvalidSize", err)
 	}
 
 	// C-5: all-erased empty slices -> ErrNeedMoreData (not ErrInvalidSize)

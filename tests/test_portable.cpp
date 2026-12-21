@@ -24,36 +24,54 @@
 
 #include "cheetah.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
-// --- CHEETAH_2.0 test migration helpers ---
+#if defined(__aarch64__) && defined(__linux__)
+# include <sys/prctl.h>
+# ifndef PR_SVE_SET_VL
+#  define PR_SVE_SET_VL 50
+# endif
+# ifndef PR_SVE_GET_VL
+#  define PR_SVE_GET_VL 51
+# endif
+# ifndef PR_SVE_VL_LEN_MASK
+#  define PR_SVE_VL_LEN_MASK 0xffff
+# endif
+#endif
+// --- CHEETAH_2.0 test migration helpers (fail-closed on sizing errors) ---
 namespace cheetah_test_v2 {
+inline void require_sizing_ok(CheetahResult rc, int line) noexcept {
+    if (rc != CHEETAH_SUCCESS) {
+        std::fprintf(stderr, "PORTABLE SIZING FAILED at %s:%d (rc=%d)\n",
+                     __FILE__, line, static_cast<int>(rc));
+        std::abort();
+    }
+}
 inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
     size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    require_sizing_ok(cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out), __LINE__);
+    return out;
 }
 inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
     size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    require_sizing_ok(cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out), __LINE__);
+    return out;
 }
 inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
     size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    require_sizing_ok(cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out), __LINE__);
+    return out;
 }
 inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
     size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    require_sizing_ok(cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out), __LINE__);
+    return out;
 }
 inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
                                    const CheetahOptions* opts, CheetahPlan** out) noexcept {
     CheetahOptions o = opts ? *opts : cheetah_options_default();
     o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
-    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
-        o.engine = CHEETAH_ENGINE_PHILCH32;
-    }
     return ::cheetah_plan_create(k, r, &o, out);
 }
 inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
@@ -234,7 +252,19 @@ static const ShardECKernelTable* get_sec_for_portable_isa(CheetahCpuIsa isa) noe
 #endif
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
-            return &cheetah_core::shard_ec::get_shard_ec_kernels_neon();
+            return &cheetah_core::shard_ec::get_shard_ec_kernels_neon_armv80();
+# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+        case CHEETAH_ISA_NEON_SHA3:
+            return cheetah_internal::arm64_has_sha3()
+                       ? &cheetah_core::shard_ec::get_shard_ec_kernels_neon_sha3()
+                       : nullptr;
+# endif
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
+        case CHEETAH_ISA_SVE2:
+            return cheetah_internal::arm64_has_sve2()
+                       ? &cheetah_core::shard_ec::get_shard_ec_kernels_sve2()
+                       : nullptr;
+# endif
 #endif
         default:
             return nullptr;
@@ -257,6 +287,14 @@ static bool isa_is_compiled_portable(CheetahCpuIsa isa) noexcept {
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
             return true;
+# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+        case CHEETAH_ISA_NEON_SHA3:
+            return true;
+# endif
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
+        case CHEETAH_ISA_SVE2:
+            return true;
+# endif
 #endif
         default:
             return false;
@@ -271,6 +309,8 @@ static std::vector<IsaEntry> enumerate_live_portable_isas() {
         CHEETAH_ISA_AVX2,
         CHEETAH_ISA_AVX512,
         CHEETAH_ISA_NEON,
+        CHEETAH_ISA_NEON_SHA3,
+        CHEETAH_ISA_SVE2,
     };
     for (CheetahCpuIsa isa : candidates) {
         if (!cheetah_internal::isa_is_available(isa)) continue;
@@ -1829,6 +1869,95 @@ static void test_wave1_legacy_clamp_and_portable_ds(const std::vector<IsaEntry>&
         pool = std::make_unique<PinnedThreadPool>(cpus, &eff_topo, false);
     }
 
+    // 1. Dynamic CHEETAH_2.0 workspace ceilings across off-hint shard sizes (incl. S' = 4,608 B
+    //    and 262,144 B slab ceiling) + internal PreparedRepairPlan non-regression bounds!
+    {
+        struct WsCeilingCase {
+            CodecFamily family;
+            uint32_t sym_bits;
+            uint32_t K;
+            uint32_t M;
+            CheetahEngine pub_eng;
+        };
+        const WsCeilingCase ws_cases[] = {
+            {CodecFamily::Regime1_LCH_GF256, 8u, 64u, 16u, CHEETAH_ENGINE_GF256_LCH},
+            {CodecFamily::Regime1_LCH_GF256, 8u, 200u, 50u, CHEETAH_ENGINE_GF256_LCH},
+            {CodecFamily::Regime2B_TowerLCH, 16u, 256u, 32u, CHEETAH_ENGINE_PHILCH16},
+            {CodecFamily::Regime2B_TowerLCH, 32u, 65537u, 16u, CHEETAH_ENGINE_PHILCH32},
+        };
+        const uint32_t hints[] = {0u, 64u, 1408u, 4096u, 4608u, 65536u};
+        const size_t queries[] = {64u, 1408u, 4096u, 4608u, 65536u, 262144u};
+
+        for (const auto& wc : ws_cases) {
+            for (const auto& entry : isas) {
+                ScheduleConfig sc{};
+                sc.N = wc.K + wc.M;
+                sc.K = wc.K;
+                sc.M = wc.M;
+                sc.family = wc.family;
+                sc.symbol_bits = wc.sym_bits;
+                sc.num_threads = 2u;
+                sc.chunk_bytes = 4096u;
+                sc.use_planar_layout = true;
+                auto codec = make_portable_codec(sc, entry.isa);
+
+                const size_t ws_4096 = codec->workspace_bytes(4096u);
+                const size_t ws_65536 = codec->workspace_bytes(65536u);
+                const size_t ws_262144 = codec->workspace_bytes(262144u);
+                CHECK_TRUE(codec->workspace_bytes(64u) <= ws_4096, "portable ws(64) > ws(4096)");
+                CHECK_TRUE(codec->workspace_bytes(1408u) <= ws_4096, "portable ws(1408) > ws(4096)");
+                CHECK_TRUE(codec->workspace_bytes(4608u) <= ws_65536, "portable ws(4608) > ws(65536)");
+                CHECK_TRUE(ws_262144 <= ws_65536, "portable ws(262144) grew above chunk-capped ws(65536)");
+                for (size_t q : queries) {
+                    CHECK_TRUE(codec->verify_workspace_bytes(q) <= codec->workspace_bytes(q),
+                               "portable verify_ws > encode_ws");
+                }
+
+                // PreparedRepairPlan workspace must never exceed one-shot decode workspace
+                for (uint32_t e : {1u, 4u, 16u}) {
+                    std::vector<uint8_t> emask(wc.K + wc.M, 0u);
+                    for (uint32_t i = 0u; i < e; ++i) emask[(i * 13u) % wc.K] = 1u;
+                    cheetah_core::PreparedRepairPlan pplan{};
+                    CHECK_TRUE(codec->prepare_repair_plan(emask.data(), DecodeMode::RecoverDataOnly, pplan) ==
+                                   CodecStatus::Ok,
+                               "portable prepare_repair_plan failed");
+                    for (size_t q : {size_t{64u}, size_t{4608u}, size_t{65536u}}) {
+                        CHECK_TRUE(codec->prepared_repair_workspace_bytes(pplan, q) <= codec->workspace_bytes(q),
+                                   "portable prepared_repair_ws > one-shot ws");
+                    }
+                }
+
+                // Public CheetahPlan off-hint invariance & ceiling check across hint_shard_bytes
+                std::vector<size_t> ref_enc(std::size(queries), 0u);
+                std::vector<size_t> ref_ver(std::size(queries), 0u);
+                for (size_t hi = 0u; hi < std::size(hints); ++hi) {
+                    CheetahOptions opts = cheetah_options_default();
+                    opts.engine = wc.pub_eng;
+                    opts.cpu_isa = entry.isa;
+                    opts.num_threads = 2u;
+                    opts.hint_shard_bytes = hints[hi];
+                    CheetahPlan* plan = nullptr;
+                    CHECK_TRUE(::cheetah_plan_create(wc.K, wc.M, &opts, &plan) == CHEETAH_SUCCESS && plan != nullptr,
+                               "off-hint portable plan_create failed");
+                    for (size_t qi = 0u; qi < std::size(queries); ++qi) {
+                        const size_t ew = cheetah_test_v2::plan_ws_bytes(plan, queries[qi]);
+                        const size_t vw = cheetah_test_v2::plan_ver_ws_bytes(plan, queries[qi]);
+                        CHECK_TRUE(vw <= ew, "public verify_ws > encode_ws");
+                        if (hi == 0u) {
+                            ref_enc[qi] = ew;
+                            ref_ver[qi] = vw;
+                        } else {
+                            // Off-hint queries must never suffer bloated scratch vs hint=0 (or vs queries[5]=65536)!
+                            CHECK_TRUE(ew <= ref_enc[5], "off-hint encode scratch exceeded 64 KiB slab ceiling");
+                            CHECK_TRUE(vw <= ref_ver[5], "off-hint verify scratch exceeded 64 KiB slab ceiling");
+                        }
+                    }
+                    cheetah_plan_destroy(plan);
+                }
+            }
+        }
+    }
+
     // 2. PortableTowerLCH bounded q <= 128 deferred-shear cross-ISA differential parity
     struct DsCase { uint32_t K; uint32_t M; size_t S; uint16_t gamma; };
     const DsCase ds_cases[] = {
@@ -1899,7 +2028,7 @@ static void test_wave1_legacy_clamp_and_portable_ds(const std::vector<IsaEntry>&
             }
         }
     }
-    std::printf("  [PASS] Wave-1 has_legacy_schedule (+0 B all-S') & PortableTowerLCH q<=128 DS (%zu ISAs)\n",
+    std::printf("  [PASS] Dynamic workspace ceilings (off-hint S=64..262144 + prepared repair) & PortableTowerLCH q<=128 DS (%zu ISAs)\n",
                 isas.size());
 }
 
@@ -4219,6 +4348,89 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
             }
         }
     }
+    // 2h. Forced public C API exact dispatch identity (cheetah_plan_isa == forced_isa) across
+    //     NEON, NEON_SHA3, and SVE2, plus SVE2 128-bit & wider vector-length exercise when supported!
+    auto run_arm_public_roundtrip = [&](CheetahCpuIsa forced_isa) {
+        for (const auto& sh : {std::pair<uint32_t, uint32_t>{10u, 6u},
+                               std::pair<uint32_t, uint32_t>{260u, 16u},
+                               std::pair<uint32_t, uint32_t>{65537u, 4u}}) {
+            const size_t S = 192u;
+            CheetahOptions opts = cheetah_options_default();
+            opts.cpu_isa = forced_isa;
+            opts.num_threads = 1u;
+            CheetahPlan* plan = nullptr;
+            CHECK_TRUE(cheetah_test_v2::plan_create_s(sh.first, sh.second, S, &opts, &plan) == CHEETAH_SUCCESS &&
+                           plan != nullptr,
+                       "ARM64 forced-ISA plan_create failed");
+            CHECK_TRUE(cheetah_plan_isa(plan) == forced_isa, "ARM64 cheetah_plan_isa exact dispatch mismatch");
+            const uint32_t N = sh.first + sh.second;
+            AlignedBuf slab(static_cast<size_t>(N) * S), truth(static_cast<size_t>(N) * S);
+            rng.fill(slab.ptr, static_cast<size_t>(sh.first) * S);
+            std::vector<const void*> dp(sh.first), vp(sh.second);
+            std::vector<void*> pp(sh.second), all_rw(N);
+            for (uint32_t i = 0u; i < sh.first; ++i) {
+                dp[i] = slab.ptr + static_cast<size_t>(i) * S;
+                all_rw[i] = slab.ptr + static_cast<size_t>(i) * S;
+            }
+            for (uint32_t r = 0u; r < sh.second; ++r) {
+                pp[r] = slab.ptr + static_cast<size_t>(sh.first + r) * S;
+                vp[r] = pp[r];
+                all_rw[sh.first + r] = pp[r];
+            }
+            const size_t ews = cheetah_test_v2::plan_ws_bytes(plan, S);
+            AlignedBuf ws(std::max<size_t>(64u, ews));
+            CHECK_TRUE(cheetah_plan_encode(plan, S, dp.data(), pp.data(), ws.ptr, ews) == CHEETAH_SUCCESS,
+                       "ARM64 forced-ISA encode failed");
+            std::memcpy(truth.ptr, slab.ptr, static_cast<size_t>(N) * S);
+
+            const size_t vws = cheetah_test_v2::plan_ver_ws_bytes(plan, S);
+            AlignedBuf vw_buf(std::max<size_t>(64u, vws));
+            uint8_t valid = 0u;
+            CHECK_TRUE(cheetah_plan_verify(plan, S, dp.data(), vp.data(), &valid,
+                                           (vws > 0u) ? vw_buf.ptr : nullptr, vws) == CHEETAH_SUCCESS &&
+                           valid == 1u,
+                       "ARM64 forced-ISA verify failed");
+
+            std::vector<uint8_t> emask(N, 0u);
+            emask[0] = 1u;
+            emask[sh.first - 1u] = 1u;
+            std::memset(slab.ptr, 0xCC, S);
+            std::memset(slab.ptr + static_cast<size_t>(sh.first - 1u) * S, 0xCC, S);
+            CHECK_TRUE(cheetah_plan_recover(plan, S, all_rw.data(), emask.data(),
+                                            CHEETAH_RECOVER_DATA_ONLY, ws.ptr, ews) == CHEETAH_SUCCESS,
+                       "ARM64 forced-ISA recover failed");
+            CHECK_TRUE(std::memcmp(slab.ptr, truth.ptr, static_cast<size_t>(N) * S) == 0,
+                       "ARM64 forced-ISA recover mismatch");
+            cheetah_plan_destroy(plan);
+        }
+    };
+
+    for (CheetahCpuIsa arm_isa : {CHEETAH_ISA_NEON, CHEETAH_ISA_NEON_SHA3, CHEETAH_ISA_SVE2}) {
+        if (cheetah_internal::isa_is_available(arm_isa)) {
+            run_arm_public_roundtrip(arm_isa);
+        }
+    }
+
+# if defined(__linux__) && defined(CHEETAH_HAS_ARM64_SVE2)
+    if (cheetah_internal::arm64_has_sve2()) {
+        const int orig_vl_rc = prctl(PR_SVE_GET_VL);
+        if (orig_vl_rc > 0) {
+            const unsigned int orig_vl = static_cast<unsigned int>(orig_vl_rc & PR_SVE_VL_LEN_MASK);
+            struct SveVlGuard {
+                unsigned int saved;
+                ~SveVlGuard() { (void)prctl(PR_SVE_SET_VL, saved); }
+            } vl_guard{orig_vl};
+
+            for (unsigned int req_vl : {16u, 32u, 64u}) {
+                const int set_rc = prctl(PR_SVE_SET_VL, req_vl);
+                if (set_rc > 0 && static_cast<unsigned int>(set_rc & PR_SVE_VL_LEN_MASK) == req_vl) {
+                    run_arm_public_roundtrip(CHEETAH_ISA_SVE2);
+                }
+            }
+        }
+    }
+# endif
+
     std::printf("  [PASS] ARM64 multi-tier parity verified across %zu compiled+live tier(s):", tiers.size());
     for (const auto& t : tiers) std::printf(" %s", t.label);
     std::printf("\n");

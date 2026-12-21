@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
 
-"""Zero-dependency x86-64 & ARM64 ELF & Mach-O ISA purity, spill, COMDAT/init_array, Diag-OFF & 38-symbol ABI auditor.
+"""Zero-dependency x86-64 & ARM64 ELF & Mach-O ISA purity, spill, COMDAT/init_array, Diag-OFF & 27-symbol CHEETAH_2.0 ABI auditor.
 
 Scope: Audits POSIX ELF (Linux/BSD) and Apple Mach-O (single-arch & universal2) objects and
 shared libraries; Windows PE/COFF binaries are outside the scope of this auditor.

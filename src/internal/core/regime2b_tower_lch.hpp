@@ -171,6 +171,7 @@ public:
     // ReferenceRSCodecGF65536(N, K, alpha, systematic_eval_points()) bit-for-bit!
     std::vector<uint16_t> systematic_eval_points() const;
 
+    bool init_valid() const noexcept override;
     LCHProfile profile() const noexcept;
     bool is_unshortened() const noexcept;
     uint32_t parent_size() const noexcept;

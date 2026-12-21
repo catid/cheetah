@@ -90,6 +90,7 @@ public:
                        std::vector<uint8_t> custom_eval_points = {});
 
     const char* name() const noexcept override { return "Regime0DirectGF256"; }
+    bool init_valid() const noexcept override { return valid_; }
     overlap::ByteSpan object_span() const noexcept override {
         return overlap::make_span(this, sizeof(*this));
     }
@@ -147,7 +148,68 @@ public:
 private:
     friend struct Regime0RepairAccess;
     friend struct Regime0TestAccess;
+    CodecStatus exec_repair_main(uint8_t* const* shards,
+                                 const uint8_t* erased_mask,
+                                 size_t shard_bytes,
+                                 CodecWorkspace& workspace,
+                                 PinnedThreadPool* pool,
+                                 DecodeMode mode) const;
+    CodecStatus exec_repair_r6(uint8_t* const* shards,
+                               const uint8_t* erased_mask,
+                               size_t shard_bytes,
+                               CodecWorkspace& workspace,
+                               PinnedThreadPool* pool,
+                               DecodeMode mode,
+                               const void* ws_s_ptr,
+                               uint32_t ed) const;
+    CodecStatus exec_repair_gen(uint8_t* const* shards,
+                                size_t shard_bytes,
+                                PinnedThreadPool* pool,
+                                DecodeMode mode,
+                                const void* ws_s_ptr,
+                                uint32_t ed,
+                                uint32_t sd,
+                                uint32_t ep,
+                                uint32_t sp) const;
+    CodecStatus exec_repair_gen_merged(uint8_t* const* shards,
+                                       size_t shard_bytes,
+                                       PinnedThreadPool* pool,
+                                       const void* ws_s_ptr,
+                                       uint32_t ed,
+                                       uint32_t sd,
+                                       uint32_t ep_regen,
+                                       bool use_nt) const;
+    CodecStatus build_repair_gen_merged_mat(uint8_t* merged_mat,
+                                            const void* ws_s_ptr,
+                                            uint32_t ed,
+                                            uint32_t sd,
+                                            uint32_t ep_regen,
+                                            bool& out_row0_ones,
+                                            bool& out_col0_ones) const;
+    CodecStatus exec_repair_gen_schur(uint8_t* const* shards,
+                                      size_t shard_bytes,
+                                      PinnedThreadPool* pool,
+                                      const void* ws_s_ptr,
+                                      uint32_t ed,
+                                      uint32_t sd,
+                                      bool use_nt) const;
+    void exec_repair_gen_schur_2p(uint8_t* const* shards,
+                                  size_t shard_bytes,
+                                  PinnedThreadPool* pool,
+                                  const void* ws_s_ptr,
+                                  uint32_t ed,
+                                  uint32_t sd,
+                                  uint32_t active_t,
+                                  bool syn_row0_ones,
+                                  bool syn_col0_ones) const;
+    void exec_repair_gen_par(uint8_t* const* shards,
+                             size_t shard_bytes,
+                             PinnedThreadPool* pool,
+                             const void* ws_s_ptr,
+                             uint32_t ep,
+                             bool use_nt) const;
     ScheduleConfig cfg_{};
+    bool valid_ = true;
     bool is_raid5_fastpath_ = false;
     bool is_raid6_fastpath_ = false;
     bool row0_ones_ = false;
@@ -179,6 +241,7 @@ public:
                          std::vector<uint16_t> custom_eval_points = {});
 
     const char* name() const noexcept override { return "Regime0DirectGF65536"; }
+    bool init_valid() const noexcept override { return valid_; }
     overlap::ByteSpan object_span() const noexcept override {
         return overlap::make_span(this, sizeof(*this));
     }
@@ -238,13 +301,50 @@ public:
 private:
     friend struct Regime0RepairAccess;
     friend struct Regime0TestAccess;
+    CodecStatus exec_repair_main(uint8_t* const* shards,
+                                 const uint8_t* erased_mask,
+                                 size_t shard_bytes,
+                                 CodecWorkspace& workspace,
+                                 PinnedThreadPool* pool,
+                                 DecodeMode mode) const;
+    CodecStatus exec_repair_gen(uint8_t* const* shards,
+                                size_t shard_bytes,
+                                PinnedThreadPool* pool,
+                                DecodeMode mode,
+                                const void* ws_s_ptr,
+                                uint32_t ed,
+                                uint32_t sd,
+                                uint32_t ep,
+                                uint32_t sp) const;
+    CodecStatus exec_repair_gen_schur(uint8_t* const* shards,
+                                      size_t shard_bytes,
+                                      PinnedThreadPool* pool,
+                                      const void* ws_s_ptr,
+                                      uint32_t ed,
+                                      uint32_t sd) const;
+    void exec_repair_gen_schur_2p(uint8_t* const* shards,
+                                  size_t shard_bytes,
+                                  PinnedThreadPool* pool,
+                                  const void* ws_s_ptr,
+                                  uint32_t ed,
+                                  uint32_t sd,
+                                  uint32_t active_t,
+                                  bool syn_row0_ones,
+                                  bool syn_col0_ones) const;
+    void exec_repair_gen_par(uint8_t* const* shards,
+                             size_t shard_bytes,
+                             PinnedThreadPool* pool,
+                             const void* ws_s_ptr,
+                             uint32_t ep) const;
     ScheduleConfig cfg_{};
     uint8_t alpha_ = kDefaultTowerAlpha;
     bool planar_altmap_ = true;
+    bool valid_ = true;
     bool is_raid5_fastpath_ = false;
     bool row0_ones_ = false;
     bool col0_ones_ = false;
     bool is_norm_cauchy_ = false;
+    size_t hw_l3_bytes_per_ccd_ = size_t{32u} * 1024u * 1024u;
     std::vector<uint16_t> parity_mat_;  // M x K row-major systematic parity matrix
 };
 

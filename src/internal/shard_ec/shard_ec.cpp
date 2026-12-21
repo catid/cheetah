@@ -2816,24 +2816,33 @@ bool adaptive_prefix_berlekamp_massey(PolyArena& arena,
     }
 
     // Build contiguous reversed prefix `S_rev[k] = T_raw[p_max - 1 - k]` once in L1D stack
-    // (<= 4 KiB) so SIMD `bm_dot_gf{8,16,32}` runs contiguously across `C[1..c_len-1]`!
-    alignas(64) uint32_t s_rev_buf[kPrefixBmLen];
+    // (<= 4 KiB) with explicit placement lifetime (W4-P0-25: zero uint16_t/uint32_t type-punning!).
+    alignas(64) uint8_t s_rev_storage[static_cast<size_t>(kPrefixBmLen) * sizeof(uint32_t)];
     const uint8_t* s_rev_raw = nullptr;
     if (fft.kt != nullptr) {
         if (arena.f.bits == 8u && fft.kt->bm_dot_gf8 != nullptr && p_max >= 33u) {
-            uint8_t* rev8 = reinterpret_cast<uint8_t*>(s_rev_buf);
+            uint8_t* rev8 = start_lifetime_array<uint8_t>(s_rev_storage, p_max);
             for (uint32_t k = 0u; k < p_max; ++k) rev8[k] = T_raw[p_max - 1u - k];
             s_rev_raw = rev8;
         } else if (arena.f.bits == 16u && fft.kt->bm_dot_gf16 != nullptr && p_max >= 17u &&
                    !(fft.kt->berlekamp_massey_gf16 != nullptr && p_max <= 512u)) {
-            uint16_t* rev16 = reinterpret_cast<uint16_t*>(s_rev_buf);
-            const uint16_t* t16 = reinterpret_cast<const uint16_t*>(T_raw);
-            for (uint32_t k = 0u; k < p_max; ++k) rev16[k] = t16[p_max - 1u - k];
+            uint16_t* rev16 = start_lifetime_array<uint16_t>(s_rev_storage, p_max);
+            for (uint32_t k = 0u; k < p_max; ++k) {
+                uint16_t v = 0u;
+                std::memcpy(&v, T_raw + static_cast<size_t>(p_max - 1u - k) * sizeof(uint16_t),
+                            sizeof(uint16_t));
+                rev16[k] = v;
+            }
             s_rev_raw = reinterpret_cast<const uint8_t*>(rev16);
         } else if (arena.f.bits == 32u && fft.kt->bm_dot_gf32 != nullptr && p_max >= 17u) {
-            const uint32_t* t32 = reinterpret_cast<const uint32_t*>(T_raw);
-            for (uint32_t k = 0u; k < p_max; ++k) s_rev_buf[k] = t32[p_max - 1u - k];
-            s_rev_raw = reinterpret_cast<const uint8_t*>(s_rev_buf);
+            uint32_t* rev32 = start_lifetime_array<uint32_t>(s_rev_storage, p_max);
+            for (uint32_t k = 0u; k < p_max; ++k) {
+                uint32_t v = 0u;
+                std::memcpy(&v, T_raw + static_cast<size_t>(p_max - 1u - k) * sizeof(uint32_t),
+                            sizeof(uint32_t));
+                rev32[k] = v;
+            }
+            s_rev_raw = reinterpret_cast<const uint8_t*>(rev32);
         }
     }
 
@@ -3702,6 +3711,44 @@ PolySpan trace_poly_mod_frobenius(PolyArena& arena, uint32_t c, PolySpan mod_p) 
 
 // 100% Deterministic `noexcept` Cantor-Zassenhaus (32 SplitMix64 trials + provably terminating
 // F_2-basis escape c = 2^0..2^{b-1}!). Writes sorted distinct field roots to `out_roots[0..d-1]`.
+// Iterative O(N log N) heapsort with small-N insertion sort (0 recursion for verify_worker_stack.py!).
+static inline void sort_u32_iterative(uint32_t* a, size_t n) noexcept {
+    if (n <= 1u) return;
+    if (n <= 24u) {
+        for (size_t i = 1u; i < n; ++i) {
+            const uint32_t v = a[i];
+            size_t j = i;
+            while (j > 0u && a[j - 1u] > v) {
+                a[j] = a[j - 1u];
+                --j;
+            }
+            a[j] = v;
+        }
+        return;
+    }
+    auto sift_down = [a](size_t root, size_t end) noexcept {
+        for (;;) {
+            size_t child = (root << 1u) + 1u;
+            if (child >= end) break;
+            if (child + 1u < end && a[child] < a[child + 1u]) ++child;
+            if (a[root] >= a[child]) break;
+            const uint32_t tmp = a[root];
+            a[root] = a[child];
+            a[child] = tmp;
+            root = child;
+        }
+    };
+    for (size_t i = (n >> 1u); i > 0u; --i) {
+        sift_down(i - 1u, n);
+    }
+    for (size_t end = n - 1u; end > 0u; --end) {
+        const uint32_t tmp = a[0];
+        a[0] = a[end];
+        a[end] = tmp;
+        sift_down(0u, end);
+    }
+}
+
 bool cantor_zassenhaus_roots(PolyArena& arena,
                              PolySpan poly_in,
                              uint32_t* out_roots,
@@ -3733,7 +3780,7 @@ bool cantor_zassenhaus_roots(PolyArena& arena,
     if (p.deg() == 0) return true;
     if (p.deg() == 1) {
         out_roots[out_count++] = arena.get(p, 0u);
-        std::sort(out_roots, out_roots + out_count);
+        sort_u32_iterative(out_roots, out_count);
         return true;
     }
 
@@ -3832,7 +3879,7 @@ bool cantor_zassenhaus_roots(PolyArena& arena,
     }
 
     if (arena.oom || out_count != d) return false;
-    std::sort(out_roots, out_roots + out_count);
+    sort_u32_iterative(out_roots, out_count);
     for (uint32_t i = 1u; i < out_count; ++i) {
         if (out_roots[i] == out_roots[i - 1u]) return false;
     }
@@ -5198,7 +5245,7 @@ struct ShardECModel {
                 is_erased(s[0]) || is_erased(s[1]) || is_erased(s[2]) || is_erased(s[3])) {
                 return false;
             }
-            std::sort(s, s + 4);
+            sort_u32_iterative(s, 4u);
             if (s[0] == s[1] || s[1] == s[2] || s[2] == s[3]) return false;
             out_slots[0] = s[0];
             out_slots[1] = s[1];
@@ -5350,7 +5397,7 @@ struct ShardECModel {
                 }
             }
             if (out_count != L) return false;
-            std::sort(out_slots, out_slots + out_count);
+            sort_u32_iterative(out_slots, out_count);
             for (uint32_t i = 1u; i < out_count; ++i) {
                 if (out_slots[i] == out_slots[i - 1u]) return false;
             }
@@ -5375,7 +5422,7 @@ struct ShardECModel {
             if (!slot_of_alpha(raw_roots[i], slot) || is_erased(slot)) return false;
             out_slots[out_count++] = slot;
         }
-        std::sort(out_slots, out_slots + out_count);
+        sort_u32_iterative(out_slots, out_count);
         for (uint32_t i = 1u; i < out_count; ++i) {
             if (out_slots[i] == out_slots[i - 1u]) return false;
         }
@@ -7789,7 +7836,7 @@ bool prepare_support_tables(const ShardECModel& model,
     for (uint32_t i = 0u; i < e_cnt; ++i) {
         if (cand_err[i] < K) u_data[m_D++] = cand_err[i];
     }
-    std::sort(u_data, u_data + m_D);
+    sort_u32_iterative(u_data, m_D);
 
     uint32_t* u_par = ws.support_slot2 + m_D;
     uint32_t m_P = 0u;
@@ -7797,7 +7844,7 @@ bool prepare_support_tables(const ShardECModel& model,
     for (uint32_t i = 0u; i < e_cnt; ++i) {
         if (cand_err[i] >= K) u_par[m_P++] = cand_err[i] - K;
     }
-    std::sort(u_par, u_par + m_P);
+    sort_u32_iterative(u_par, m_P);
 
     if (m_D + m_P > R) return false;
 
@@ -8350,7 +8397,7 @@ bool extend_hr_path_b_lam_par(const ShardECModel& model,
     for (uint32_t i = 0u; i < e_cnt; ++i) {
         if (cand_err[i] < K) u_data[m_D++] = cand_err[i];
     }
-    std::sort(u_data, u_data + m_D);
+    sort_u32_iterative(u_data, m_D);
 
     uint32_t* u_par = ws.support_slot2 + m_D;
     uint32_t m_P = 0u;
@@ -8358,7 +8405,7 @@ bool extend_hr_path_b_lam_par(const ShardECModel& model,
     for (uint32_t i = 0u; i < e_cnt; ++i) {
         if (cand_err[i] >= K) u_par[m_P++] = cand_err[i] - K;
     }
-    std::sort(u_par, u_par + m_P);
+    sort_u32_iterative(u_par, m_P);
 
     if (m_D + m_P > R || m_D <= kPathAMaxTargets) return false;
 
@@ -8641,7 +8688,7 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
         }
 
         if (!model.is_direct) {
-            constexpr uint32_t kRowBatch = 16u;
+            constexpr uint32_t kRowBatch = 8u;
             std::array<uint32_t, kRowBatch> b_rows{};
             std::array<uint32_t, kRowBatch> b_rf_num{};
             std::array<uint32_t, kRowBatch * (kPathAMaxTargets + 1u)> b_vals{};
@@ -8885,13 +8932,13 @@ size_t path_a_verify_only_tile(const ShardECModel& model,
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             ver_cap, std::min<size_t>(total_pkts, slen / size_t{4096u})));
         if (nt > 1u) {
-            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{512u});
+            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{256u});
             std::atomic<uint64_t> global_min_key{std::numeric_limits<uint64_t>::max()};
             pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t rel_lo = ((total_pkts * tid) / nthr) * pkt;
                 const size_t rel_hi = (tid + 1u == nthr) ? slen : (((total_pkts * (tid + 1u)) / nthr) * pkt);
                 if (rel_hi <= rel_lo) return;
-                alignas(64) uint8_t ed_local[kPathAMaxTargets * 512u];
+                alignas(64) uint8_t ed_local[kPathAMaxTargets * 256u];
                 alignas(64) uint8_t worker_row[512u];
                 size_t rel = rel_lo;
                 while (rel < rel_hi) {
@@ -10469,7 +10516,7 @@ inline bool is_dirty_bit(const uint8_t* bits, size_t idx) noexcept {
 
 // Compute raw syndrome slice Syn[0..R-1][0..slen) for stripe byte range [abs_off, abs_off + slen)
 // into `syn_buf + r * row_stride + row_rel_off`. Returns true iff ANY byte in the slice is nonzero.
-// Not noexcept: exceptions from `codec->encode_slice_zero_null` propagate to src/cheetah.cpp's try/catch.
+// Dispatches `codec->encode_slice_zero_null` and maps CodecStatus cleanly.
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(64)))
 #endif
@@ -11110,17 +11157,19 @@ bool solve_and_union_column(const ShardECModel& model,
         if (!solve_key_equation(arena, fft, S_out, R_rem, nullptr, 0u, tlam)) {
             return false;
         }
+        const uint32_t col_e_lim = std::min<uint32_t>(e_rem, R_rem >> 1u);
+        const uint32_t slot_cap = std::max<uint32_t>(1u, col_e_lim);
         uint32_t* more_slots = nullptr;
         if (model.f.bits == 8u) {
             more_slots = ms_stack.data();
         } else if (model.f.bits == 16u) {
-            more_slots = start_lifetime_array<uint32_t>(fft.buf[4], e_rem);
+            more_slots = start_lifetime_array<uint32_t>(fft.buf[4], slot_cap);
         } else {
-            more_slots = start_lifetime_array<uint32_t>(fft.buf[3], e_rem);
+            more_slots = start_lifetime_array<uint32_t>(fft.buf[3], slot_cap);
         }
         uint32_t more_cnt = 0u;
         if (!model.locate_roots(arena, fft, tlam, erased_d, s_D, erased_p, s_P,
-                                more_slots, e_rem, more_cnt)) {
+                                more_slots, col_e_lim, more_cnt)) {
             return false;
         }
         if (more_cnt == 0u) {
@@ -11159,6 +11208,8 @@ bool solve_and_union_column(const ShardECModel& model,
         if (e_cnt >= e_max || s + e_cnt >= R) return false;
         const uint32_t s_tot = s + e_cnt;
         const uint32_t e_rem = e_max - e_cnt;
+        const uint32_t col_e_lim = std::min<uint32_t>(e_rem, (R - s_tot) >> 1u);
+        const uint32_t slot_cap = std::max<uint32_t>(1u, col_e_lim);
         uint32_t* erased_alphas = nullptr;
         uint32_t* more_slots = nullptr;
         if (model.f.bits == 8u) {
@@ -11166,10 +11217,10 @@ bool solve_and_union_column(const ShardECModel& model,
             more_slots = ms_stack.data();
         } else if (model.f.bits == 16u) {
             erased_alphas = start_lifetime_array<uint32_t>(fft.buf[2], s_tot);
-            more_slots = start_lifetime_array<uint32_t>(fft.buf[4], e_rem);
+            more_slots = start_lifetime_array<uint32_t>(fft.buf[4], slot_cap);
         } else {
             erased_alphas = start_lifetime_array<uint32_t>(fft.buf[2], s_tot);
-            more_slots = start_lifetime_array<uint32_t>(fft.buf[3], e_rem);
+            more_slots = start_lifetime_array<uint32_t>(fft.buf[3], slot_cap);
         }
         for (uint32_t i = 0u; i < s_D; ++i) erased_alphas[i] = model.alpha_of(erased_d[i]);
         for (uint32_t i = 0u; i < s_P; ++i) erased_alphas[s_D + i] = model.alpha_of(model.K + erased_p[i]);
@@ -11181,7 +11232,7 @@ bool solve_and_union_column(const ShardECModel& model,
         }
         uint32_t more_cnt = 0u;
         if (!model.locate_roots(arena, fft, tlam, erased_d, s_D, erased_p, s_P,
-                                more_slots, e_rem, more_cnt)) {
+                                more_slots, col_e_lim, more_cnt)) {
             return false;
         }
         if (more_cnt == 0u) {
@@ -11199,6 +11250,8 @@ bool solve_and_union_column(const ShardECModel& model,
     }
 
     // Path 3: Initial solve (`e_cnt == 0` or stock undeflated solve).
+    const uint32_t col_e_lim = std::min<uint32_t>(e_max, (R > s) ? ((R - s) >> 1u) : 0u);
+    const uint32_t slot_cap = std::max<uint32_t>(1u, col_e_lim);
     uint32_t* erased_alphas = nullptr;
     uint32_t* more_slots = nullptr;
     if (model.f.bits == 8u) {
@@ -11206,10 +11259,10 @@ bool solve_and_union_column(const ShardECModel& model,
         more_slots = ms_stack.data();
     } else if (model.f.bits == 16u) {
         erased_alphas = start_lifetime_array<uint32_t>(fft.buf[2], s);      // buf[2..3] if R>32768, buf[2] if R<=32768
-        more_slots = start_lifetime_array<uint32_t>(fft.buf[4], e_max);     // buf[4]: 2*fft_sz >= 4*(R/2) >= 4*e_max
+        more_slots = start_lifetime_array<uint32_t>(fft.buf[4], slot_cap);  // buf[4]: 2*fft_sz >= 4*(R/2) >= 4*col_e_lim
     } else {
         erased_alphas = start_lifetime_array<uint32_t>(fft.buf[2], s);      // buf[2]: 4*fft_sz >= 4*R >= 4*s
-        more_slots = start_lifetime_array<uint32_t>(fft.buf[3], e_max);     // buf[3]: 4*fft_sz >= 4*e_max
+        more_slots = start_lifetime_array<uint32_t>(fft.buf[3], slot_cap);  // buf[3]: 4*fft_sz >= 4*col_e_lim
     }
     for (uint32_t i = 0u; i < s_D; ++i) erased_alphas[i] = model.alpha_of(erased_d[i]);
     for (uint32_t i = 0u; i < s_P; ++i) erased_alphas[s_D + i] = model.alpha_of(model.K + erased_p[i]);
@@ -11220,7 +11273,7 @@ bool solve_and_union_column(const ShardECModel& model,
     }
     uint32_t more_cnt = 0u;
     if (!model.locate_roots(arena, fft, tlam, erased_d, s_D, erased_p, s_P,
-                            more_slots, e_max, more_cnt)) {
+                            more_slots, col_e_lim, more_cnt)) {
         return false;
     }
     if (out_monic_lam != nullptr && out_monic_deg != nullptr) {
@@ -11262,11 +11315,19 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
                                                       uint32_t* cand_err,
                                                       uint32_t& e_cnt,
                                                       uint32_t e_max,
-                                                      PinnedThreadPool* pool) noexcept {
+                                                      PinnedThreadPool* pool,
+                                                      bool deflate_known_cand = false,
+                                                      size_t hint_lane = kNoBadLane,
+                                                      bool* out_grew = nullptr) noexcept {
+    if (out_grew != nullptr) *out_grew = false;
     const uint32_t s = s_D + s_P;
     const uint32_t R = model.R;
-    if (s >= R || e_max == 0u) return false;
-    const uint32_t R_prime = R - s;
+    const uint32_t known_e = deflate_known_cand ? e_cnt : 0u;
+    if (known_e > e_max || s + known_e >= R || e_max == 0u) return false;
+    const uint32_t s_tot = s + known_e;
+    const uint32_t e_rem = e_max - known_e;
+    if (e_rem == 0u) return false;
+    const uint32_t R_prime = R - s_tot;
     if (R_prime < 2u) return false;
 
     const FieldOps& f = model.f;
@@ -11292,10 +11353,11 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
     uint32_t* erased_alphas = ws.support_slot3;
     for (uint32_t i = 0u; i < s_D; ++i) erased_alphas[i] = model.alpha_of(erased_d[i]);
     for (uint32_t i = 0u; i < s_P; ++i) erased_alphas[s_D + i] = model.alpha_of(model.K + erased_p[i]);
+    for (uint32_t i = 0u; i < known_e; ++i) erased_alphas[s + i] = model.alpha_of(cand_err[i]);
     const bool use_fft = (R > 256u);
     PolySpan gamma{};
-    if (s > 0u) {
-        gamma = build_gamma_product_tree(arena, fft, erased_alphas, s, use_fft && (s > 32u));
+    if (s_tot > 0u) {
+        gamma = build_gamma_product_tree(arena, fft, erased_alphas, s_tot, use_fft && (s_tot > 32u));
         if (arena.oom) return false;
     }
 
@@ -11321,16 +11383,16 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
         arena.restore(after_t_mark);
         model.compute_grs_syndromes(y_col, syn_slot0, S_out, gf16_64k, &kt, pool, v_par_cache, &v_par_ready);
         uint8_t* t_dst = arena.ptr_of(T_seqs[dst_h].off);
-        if (s == 0u) {
+        if (s_tot == 0u) {
             std::memcpy(t_dst, S_out, static_cast<size_t>(R_prime) * sb);
         } else {
             PolySpan S_sp = arena.make_from_raw(S_out, R);
             PolySpan xi = poly_mul_lch(arena, fft, gamma, S_sp, use_fft, R);
             if (arena.oom) return false;
             std::memset(t_dst, 0, static_cast<size_t>(R_prime) * sb);
-            if (xi.len > s) {
-                const size_t cp = std::min<size_t>(xi.len - s, R_prime);
-                std::memcpy(t_dst, arena.ptr_of(xi.off + s), cp * sb);
+            if (xi.len > s_tot) {
+                const size_t cp = std::min<size_t>(xi.len - s_tot, R_prime);
+                std::memcpy(t_dst, arena.ptr_of(xi.off + s_tot), cp * sb);
             }
         }
         arena.restore(after_t_mark);
@@ -11350,10 +11412,7 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
     }
 
     uint8_t* raw_y = fft.buf[2];
-    const size_t max_probes = std::min<size_t>(total_lanes, size_t{64u});
-    const size_t stride_lane = std::max<size_t>(1u, total_lanes / max_probes);
-    for (size_t pr = 0u; pr < max_probes && m_col < target_m; ++pr) {
-        const size_t lane = (pr * stride_lane) % total_lanes;
+    auto probe_one_lane = [&](size_t lane) noexcept {
         bool any_nz_y = false;
         uint32_t ep_i = 0u;
         for (uint32_t r = 0u; r < R; ++r) {
@@ -11367,8 +11426,17 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
             f.store_sym(raw_y, r, v);
             if (v != 0u) any_nz_y = true;
         }
-        if (!any_nz_y) continue;
-        if (build_one_t_seq(raw_y, m_col)) ++m_col;
+        if (any_nz_y && build_one_t_seq(raw_y, m_col)) ++m_col;
+    };
+    if (hint_lane != kNoBadLane && hint_lane < total_lanes && m_col < target_m) {
+        probe_one_lane(hint_lane);
+    }
+    const size_t max_probes = std::min<size_t>(total_lanes, size_t{64u});
+    const size_t stride_lane = std::max<size_t>(1u, total_lanes / max_probes);
+    for (size_t pr = 0u; pr < max_probes && m_col < target_m; ++pr) {
+        const size_t lane = (pr * stride_lane) % total_lanes;
+        if (lane == hint_lane) continue;
+        probe_one_lane(lane);
     }
 
     if (m_col == 0u) return true;
@@ -11440,7 +11508,19 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
         }
     }
 
-    if (L == 0u || L > e_max) return false;
+    if (L == 0u || L > e_rem || L >= R_prime) return false;
+    // W4-P0-05: Exact Schmidt-Sidorenko simultaneous key-equation uniqueness certificate
+    // (Theorem 2: H_L has full column rank == L iff m_col * (R_prime - L) >= L and every
+    // active shift-register jump satisfies L_aux[h] + (R_prime - n_aux[h]) > L).
+    if (static_cast<uint64_t>(m_col) * static_cast<uint64_t>(R_prime - L) <
+        static_cast<uint64_t>(L)) {
+        return false;
+    }
+    for (uint32_t h = 0u; h < m_col; ++h) {
+        if (has_aux[h] && (L_aux[h] + (R_prime - n_aux[h]) <= L)) {
+            return false;
+        }
+    }
 
     {
         const uint8_t* c_ptr = arena.ptr_of(C.off);
@@ -11467,12 +11547,19 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
     uint32_t* more_slots = ws.support_slot3;
     uint32_t more_cnt = 0u;
     if (!model.locate_roots(arena, fft, tlam, erased_d, s_D, erased_p, s_P,
-                            more_slots, e_max, more_cnt)) {
+                            more_slots, e_rem, more_cnt)) {
         return false;
     }
     if (more_cnt != L) return false;
+    if (known_e > 0u && !sorted_arrays_disjoint(cand_err, e_cnt, more_slots, more_cnt)) {
+        return false;
+    }
     bool grew = false;
-    return union_sorted_errors(cand_err, e_cnt, more_slots, more_cnt, e_max, grew);
+    if (!union_sorted_errors(cand_err, e_cnt, more_slots, more_cnt, e_max, grew)) {
+        return false;
+    }
+    if (out_grew != nullptr) *out_grew = grew;
+    return true;
 }
 
 // Dispatch Verify-Only across Path A / Path B / Path C for one dirty tile.
@@ -12536,7 +12623,7 @@ CHEETAH_NOINLINE bool identify_nw3_candidate_with_m(const ShardECModel& model,
                 slots[i] = sl;
             }
             if (!valid_slots) continue;
-            std::sort(slots, slots + u);
+            sort_u32_iterative(slots, u);
             for (uint32_t i = 1u; i < u; ++i) {
                 if (slots[i] == slots[i - 1u]) {
                     valid_slots = false;
@@ -12566,8 +12653,8 @@ CHEETAH_NOINLINE bool identify_nw3_candidate_with_m(const ShardECModel& model,
         }
     }
     if (m_D > kNw3MaxData || m_D > model.R - s_P - e_P_pref) return false;
-    std::sort(out.u_data, out.u_data + m_D);
-    std::sort(out.pref_par, out.pref_par + e_P_pref);
+    sort_u32_iterative(out.u_data, m_D);
+    sort_u32_iterative(out.pref_par, e_P_pref);
     out.m_D = m_D;
     out.e_P_pref = e_P_pref;
 
@@ -12995,7 +13082,7 @@ void finalize_nw3_support(const ShardECModel& model,
     for (uint32_t i = 0u; i < cand.extra_par_cnt; ++i) {
         cand_err[out_e_cnt++] = model.K + cand.extra_par[i];
     }
-    std::sort(cand_err, cand_err + out_e_cnt);
+    sort_u32_iterative(cand_err, out_e_cnt);
 
     uint32_t* u_data = ws.support_slot2;
     for (uint32_t i = 0u; i < cand.m_D; ++i) u_data[i] = cand.u_data[i];
@@ -13004,7 +13091,7 @@ void finalize_nw3_support(const ShardECModel& model,
     for (uint32_t i = 0u; i < s_P; ++i) u_par[m_P++] = erased_p[i];
     for (uint32_t i = 0u; i < cand.e_P_pref; ++i) u_par[m_P++] = cand.pref_par[i];
     for (uint32_t i = 0u; i < cand.extra_par_cnt; ++i) u_par[m_P++] = cand.extra_par[i];
-    std::sort(u_par, u_par + m_P);
+    sort_u32_iterative(u_par, m_P);
 
     uint32_t* r_solve = ws.support_slot3;
     for (uint32_t i = 0u; i < cand.m_D; ++i) r_solve[i] = cand.r_solve[i];
@@ -14114,7 +14201,8 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
         bool algo06_active = (s == 0u && R >= 3u && !(model.is_direct && desc.is_raid6));
         Algo06Candidate& algo06_cand =
             *::new (static_cast<void*>(ws.state_blob + kM2A06Off)) Algo06Candidate{};
-        bool nw3_active = nw3_eligible(model, s_D, s_P, e_max);
+        const uint32_t e_bdd = (R > s) ? ((R - s) >> 1u) : 0u;
+        bool nw3_active = nw3_eligible(model, s_D, s_P, e_bdd);
 
         // Pass 1: Certify EVERY tile privately in bounded R * B_tile scratch & union global support!
         size_t t_idx = 0u;
@@ -14176,9 +14264,9 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
             if (nw3_active) {
                 if (!nw3_cand.valid) {
                     if (identify_nw3_candidate(model, kt, ws.syn_buf, syn_stride, 0u, slen,
-                                               erased_d, s_D, erased_p, s_P, e_max, nw3_cand) &&
+                                               erased_d, s_D, erased_p, s_P, e_bdd, nw3_cand) &&
                         verify_nw3_tile(model, kt, ws, nw3_cand, ws.syn_buf, syn_stride, 0u, slen,
-                                        erased_p, s_P, e_max, pool)) {
+                                        erased_p, s_P, e_bdd, pool)) {
                         off += slen;
                         ++t_idx;
                         continue;
@@ -14187,7 +14275,7 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
                     nw3_active = false;
                 } else {
                     if (verify_nw3_tile(model, kt, ws, nw3_cand, ws.syn_buf, syn_stride, 0u, slen,
-                                        erased_p, s_P, e_max, pool)) {
+                                        erased_p, s_P, e_bdd, pool)) {
                         off += slen;
                         ++t_idx;
                         continue;
@@ -14257,6 +14345,20 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
                 if (e_cnt >= e_max || (model.is_direct && desc.is_raid6)) {
                     write_report_failure(out_report, s);
                     return CHEETAH_UNCORRECTABLE;
+                }
+                if (ctx.collaborative_irs) {
+                    bool collab_grew = false;
+                    tables_dirty = true;
+                    if (!solve_collaborative_irs_columns(model, kt, ws, ws.syn_buf, syn_stride,
+                                                         scan_off, scan_len, erased_d, s_D,
+                                                         erased_p, s_P, cand_err, e_cnt, e_max,
+                                                         pool, /*deflate_known_cand=*/true,
+                                                         /*hint_lane=*/bad_lane, &collab_grew) ||
+                        !collab_grew) {
+                        write_report_failure(out_report, s);
+                        return CHEETAH_UNCORRECTABLE;
+                    }
+                    continue;
                 }
                 const bool can_live_lam =
                     (sup.valid && sup.use_path_bc && !model.is_direct && model.desc.is_highrate);
@@ -14515,14 +14617,16 @@ static inline CheetahResult run_mode1_pass1_scan(
     const uint32_t* erased_d = ws.support_slot0;
     const uint32_t* erased_p = ws.support_slot0 + s_D;
     const size_t syn_stride = s_phys;
-    const bool need_proj = (e_max > 0u && !(model.is_direct && desc.is_raid6));
+    const uint32_t e_bdd = (R > s) ? ((R - s) >> 1u) : 0u;
+    const bool need_pass1_proj =
+        (e_max > 0u && !ctx.collaborative_irs && !(model.is_direct && desc.is_raid6));
     const bool try_algo06_m1 = (s == 0u && R >= 3u && !(model.is_direct && desc.is_raid6));
-    const bool try_nw3_m1 = nw3_eligible(model, s_D, s_P, e_max);
+    const bool try_nw3_m1 = nw3_eligible(model, s_D, s_P, e_bdd);
     bool algo06_m1_alive = try_algo06_m1;
     bool nw3_m1_alive = try_nw3_m1;
     Algo06Candidate& algo06_m1_cand = out_p1.algo06_cand;
     algo06_m1_cand = Algo06Candidate{};
-    bool proj_active = need_proj && !try_algo06_m1 && !try_nw3_m1;
+    bool proj_active = need_pass1_proj && !try_algo06_m1 && !try_nw3_m1;
     if (proj_active) {
         std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
     }
@@ -14561,21 +14665,21 @@ static inline CheetahResult run_mode1_pass1_scan(
                         algo06_m1_alive = false;
                         algo06_m1_cand = Algo06Candidate{};
                         nw3_m1_alive = false;
-                        backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_proj, proj_active, pool);
+                        backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_pass1_proj, proj_active, pool);
                         handled_fast = true;
                     }
                 }
                 if (!handled_fast && nw3_m1_alive) {
                     if (!nw3_m1_cand.valid) {
                         if (identify_nw3_candidate(model, kt, ws.syn_buf, syn_stride, off, slen,
-                                                   erased_d, s_D, erased_p, s_P, e_max, nw3_m1_cand) &&
+                                                   erased_d, s_D, erased_p, s_P, e_bdd, nw3_m1_cand) &&
                             verify_nw3_tile(model, kt, ws, nw3_m1_cand, ws.syn_buf, syn_stride,
-                                            off, slen, erased_p, s_P, e_max, pool)) {
+                                            off, slen, erased_p, s_P, e_bdd, pool)) {
                             handled_fast = true;
                         } else {
                             nw3_m1_alive = false;
                             nw3_m1_cand = Nw3Candidate{};
-                            if (need_proj) {
+                            if (need_pass1_proj) {
                                 std::memset(ws.proj_cols, 0,
                                             static_cast<size_t>(R) * model.f.sym_bytes);
                                 proj_active = true;
@@ -14585,18 +14689,18 @@ static inline CheetahResult run_mode1_pass1_scan(
                             }
                         }
                     } else if (verify_nw3_tile(model, kt, ws, nw3_m1_cand, ws.syn_buf, syn_stride,
-                                               off, slen, erased_p, s_P, e_max, pool)) {
+                                               off, slen, erased_p, s_P, e_bdd, pool)) {
                         handled_fast = true;
                     } else {
                         // Later dirty tile disagreed with prior NW-3 support: backfill general path!
                         nw3_m1_alive = false;
                         nw3_m1_cand = Nw3Candidate{};
-                        backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_proj, proj_active, pool);
+                        backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_pass1_proj, proj_active, pool);
                         handled_fast = true;
                     }
                 }
-                if (!handled_fast && !proj_active && need_proj) {
-                    backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_proj, proj_active, pool);
+                if (!handled_fast && !proj_active && need_pass1_proj) {
+                    backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_pass1_proj, proj_active, pool);
                 } else if (!handled_fast && proj_active) {
                     project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, off, off, slen,
                                                  1u, ws.proj_cols, pool);
@@ -15056,6 +15160,20 @@ static CHEETAH_NOINLINE CheetahResult finish_mode1_phase2_from_blob(
         if (e_cnt >= e_max || (model.is_direct && desc.is_raid6)) {
             write_report_failure(out_report, s);
             return CHEETAH_UNCORRECTABLE;
+        }
+        if (ctx.collaborative_irs) {
+            bool collab_grew = false;
+            tables_dirty = true;
+            if (!solve_collaborative_irs_columns(model, kt, ws, ws.syn_buf, syn_stride,
+                                                 fail_off, fail_slen, erased_d, s_D,
+                                                 erased_p, s_P, cand_err, e_cnt, e_max,
+                                                 pool, /*deflate_known_cand=*/true,
+                                                 /*hint_lane=*/fail_lane, &collab_grew) ||
+                !collab_grew) {
+                write_report_failure(out_report, s);
+                return CHEETAH_UNCORRECTABLE;
+            }
+            continue;
         }
         uint8_t* det_col = ws.proj_cols;
         extract_syn_column_lane(model, ws.syn_buf, syn_stride, fail_off, fail_slen, fail_lane, det_col);

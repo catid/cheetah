@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -266,10 +265,6 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes,
 // Cache-Line-Padded Sense-Reversing Spin Barrier (race-free C++20 atomics)
 // ============================================================================
 
-struct SpinBarrierAborted : std::exception {
-    const char* what() const noexcept override;
-};
-
 class alignas(kCacheLineBytes) SpinBarrier {
 public:
     explicit SpinBarrier(uint32_t expected_threads = 1) noexcept
@@ -285,9 +280,8 @@ public:
     // Returns true if the barrier phase completed normally, false if aborted.
     [[nodiscard]] bool try_arrive_and_wait() noexcept;
 
-    // Waits for the barrier phase to complete; throws SpinBarrierAborted if the
-    // barrier was aborted by a peer exception so dependent post-barrier code never runs.
-    void arrive_and_wait();
+    // Waits for the barrier phase to complete (non-throwing under -fno-exceptions).
+    void arrive_and_wait() noexcept;
 
     // Unblock all threads currently or subsequently calling arrive_and_wait() until
     // reset() is called (used to prevent barrier deadlock if a peer callback throws).
@@ -614,6 +608,7 @@ private:
 
     uint32_t num_threads_ = 1;
     uint64_t spin_hold_ns_ = 1500000ULL;
+    [[maybe_unused]] bool explicit_spin_hold_ = false;
     uint32_t num_active_ccds_ = 1;
     uint32_t online_cpus_ = 1;
     int slot0_hw_ccd_ = -1;
@@ -662,8 +657,6 @@ private:
         uint32_t target_epoch = 0;            // Dispatcher-private monotonic per-worker epoch (mod 2^32)
         uint32_t task_rank = 0;               // Synchronized via wake_epoch -> done_epoch
         uint32_t task_count = 1;              // Synchronized via wake_epoch -> done_epoch
-        std::exception_ptr worker_exception;  // Synchronized via done_epoch release/acquire
-        bool worker_aborted = false;          // Synchronized via done_epoch release/acquire
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
         uint64_t diag_start_ns = 0u;          // Synchronized via done_epoch release/acquire
         uint64_t diag_done_ns = 0u;           // Synchronized via done_epoch release/acquire

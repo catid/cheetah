@@ -3257,41 +3257,39 @@ CHEETAH_NOINLINE void berlekamp_massey_gf16_avx512(uint16_t* C,
     alignas(64) uint8_t buf_C_hi[kCap];
     alignas(64) uint8_t buf_B_lo[kCap];
     alignas(64) uint8_t buf_B_hi[kCap];
-    alignas(64) uint8_t buf_T_lo[kCap];
-    alignas(64) uint8_t buf_T_hi[kCap];
-    alignas(64) uint8_t sr_lo[kCap];
-    alignas(64) uint8_t sr_hi[kCap];
-
-    std::memset(buf_C_lo, 0, kCap);
-    std::memset(buf_C_hi, 0, kCap);
-    std::memset(buf_B_lo, 0, kCap);
-    std::memset(buf_B_hi, 0, kCap);
-    std::memset(buf_T_lo, 0, kCap);
-    std::memset(buf_T_hi, 0, kCap);
-    std::memset(sr_lo, 0, kCap);
-    std::memset(sr_hi, 0, kCap);
-
-    for (uint32_t k = 0u; k < c_len; ++k) {
-        buf_C_lo[k] = static_cast<uint8_t>(C[k] & 0xFFu);
-        buf_C_hi[k] = static_cast<uint8_t>(C[k] >> 8u);
-    }
-    for (uint32_t k = 0u; k < b_len; ++k) {
-        buf_B_lo[k] = static_cast<uint8_t>(B[k] & 0xFFu);
-        buf_B_hi[k] = static_cast<uint8_t>(B[k] >> 8u);
-    }
-    for (uint32_t k = 0u; k < n_target; ++k) {
-        const uint16_t sk = S[n_target - 1u - k];
-        sr_lo[k] = t_iso(static_cast<uint8_t>(sk & 0xFFu));
-        sr_hi[k] = t_iso(static_cast<uint8_t>(sk >> 8u));
-    }
-
+    alignas(64) uint8_t buf_sr_lo[kCap];
+    alignas(64) uint8_t buf_sr_hi[kCap];
     uint8_t* pC_lo = buf_C_lo;
     uint8_t* pC_hi = buf_C_hi;
     uint8_t* pB_lo = buf_B_lo;
     uint8_t* pB_hi = buf_B_hi;
-    uint8_t* pT_lo = buf_T_lo;
-    uint8_t* pT_hi = buf_T_hi;
-    uint32_t t_dirty = 0u;
+    uint8_t* sr_lo = buf_sr_lo;
+    uint8_t* sr_hi = buf_sr_hi;
+    __asm__ volatile("" : "+r"(pC_lo), "+r"(pC_hi), "+r"(pB_lo), "+r"(pB_hi), "+r"(sr_lo), "+r"(sr_hi));
+
+    std::memset(pC_lo, 0, kCap);
+    std::memset(pC_hi, 0, kCap);
+    std::memset(pB_lo, 0, kCap);
+    std::memset(pB_hi, 0, kCap);
+    std::memset(sr_lo, 0, kCap);
+    std::memset(sr_hi, 0, kCap);
+
+    for (uint32_t k = 0u; k < c_len; ++k) {
+        __asm__ volatile("" : "+r"(k));
+        pC_lo[k] = static_cast<uint8_t>(C[k] & 0xFFu);
+        pC_hi[k] = static_cast<uint8_t>(C[k] >> 8u);
+    }
+    for (uint32_t k = 0u; k < b_len; ++k) {
+        __asm__ volatile("" : "+r"(k));
+        pB_lo[k] = static_cast<uint8_t>(B[k] & 0xFFu);
+        pB_hi[k] = static_cast<uint8_t>(B[k] >> 8u);
+    }
+    for (uint32_t k = 0u; k < n_target; ++k) {
+        __asm__ volatile("" : "+r"(k));
+        const uint16_t sk = S[n_target - 1u - k];
+        sr_lo[k] = t_iso(static_cast<uint8_t>(sk & 0xFFu));
+        sr_hi[k] = t_iso(static_cast<uint8_t>(sk >> 8u));
+    }
 
     uint32_t cur_c = c_len;
     uint32_t cur_b = b_len;
@@ -3331,39 +3329,48 @@ CHEETAH_NOINLINE void berlekamp_massey_gf16_avx512(uint16_t* C,
         } else {
             const uint32_t old_c = cur_c;
             const bool grow_L = (2u * cur_L <= i);
-            if (grow_L) {
-                if (old_c > 0u) {
-                    std::memcpy(pT_lo, pC_lo, old_c);
-                    std::memcpy(pT_hi, pC_hi, old_c);
-                }
-                if (t_dirty > old_c) {
-                    std::memset(pT_lo + old_c, 0, t_dirty - old_c);
-                    std::memset(pT_hi + old_c, 0, t_dirty - old_c);
-                }
-            }
             const uint16_t coef = s_gf16_div(d, static_cast<uint16_t>(cur_bval), alpha);
             const uint8_t w0 = static_cast<uint8_t>(coef & 0xFFu);
             const uint8_t w1 = static_cast<uint8_t>(coef >> 8u);
             const __m512i vk0 = gf256_mulmat_512(w0);
             const __m512i vk1 = gf256_mulmat_512(s_gf8_mul(alpha, w1));
             const __m512i vk2 = gf256_mulmat_512(static_cast<uint8_t>(w0 ^ w1));
-            for (uint32_t k = 0u; k < cur_b; k += 64u) {
-                const __m512i bl = _mm512_load_si512(pB_lo + k);
-                const __m512i bh = _mm512_load_si512(pB_hi + k);
-                const __m512i p0 = gf256_mul_m512(bl, vk0);
-                const __m512i dl = _mm512_xor_si512(p0, gf256_mul_m512(bh, vk1));
-                const __m512i dh = _mm512_xor_si512(p0, gf256_mul_m512(_mm512_xor_si512(bl, bh), vk2));
-                _mm512_storeu_si512(pC_lo + cur_m + k, _mm512_xor_si512(_mm512_loadu_si512(pC_lo + cur_m + k), dl));
-                _mm512_storeu_si512(pC_hi + cur_m + k, _mm512_xor_si512(_mm512_loadu_si512(pC_hi + cur_m + k), dh));
+            if (grow_L) {
+                const uint32_t covered = (cur_b + 63u) & ~uint32_t{63u};
+                for (uint32_t k = covered; k < old_c; k += 64u) {
+                    _mm512_store_si512(pB_lo + k, _mm512_load_si512(pC_lo + k));
+                    _mm512_store_si512(pB_hi + k, _mm512_load_si512(pC_hi + k));
+                }
+                for (uint32_t k = covered; k > 0u; ) {
+                    k -= 64u;
+                    const __m512i bl = _mm512_load_si512(pB_lo + k);
+                    const __m512i bh = _mm512_load_si512(pB_hi + k);
+                    const __m512i cl_old = _mm512_load_si512(pC_lo + k);
+                    const __m512i ch_old = _mm512_load_si512(pC_hi + k);
+                    _mm512_store_si512(pB_lo + k, cl_old);
+                    _mm512_store_si512(pB_hi + k, ch_old);
+                    const __m512i p0 = gf256_mul_m512(bl, vk0);
+                    const __m512i dl = _mm512_xor_si512(p0, gf256_mul_m512(bh, vk1));
+                    const __m512i dh = _mm512_xor_si512(p0, gf256_mul_m512(_mm512_xor_si512(bl, bh), vk2));
+                    _mm512_storeu_si512(pC_lo + cur_m + k, _mm512_xor_si512(_mm512_loadu_si512(pC_lo + cur_m + k), dl));
+                    _mm512_storeu_si512(pC_hi + cur_m + k, _mm512_xor_si512(_mm512_loadu_si512(pC_hi + cur_m + k), dh));
+                }
+            } else {
+                for (uint32_t k = 0u; k < cur_b; k += 64u) {
+                    const __m512i bl = _mm512_load_si512(pB_lo + k);
+                    const __m512i bh = _mm512_load_si512(pB_hi + k);
+                    const __m512i p0 = gf256_mul_m512(bl, vk0);
+                    const __m512i dl = _mm512_xor_si512(p0, gf256_mul_m512(bh, vk1));
+                    const __m512i dh = _mm512_xor_si512(p0, gf256_mul_m512(_mm512_xor_si512(bl, bh), vk2));
+                    _mm512_storeu_si512(pC_lo + cur_m + k, _mm512_xor_si512(_mm512_loadu_si512(pC_lo + cur_m + k), dl));
+                    _mm512_storeu_si512(pC_hi + cur_m + k, _mm512_xor_si512(_mm512_loadu_si512(pC_hi + cur_m + k), dh));
+                }
             }
             const uint32_t need = cur_b + cur_m;
             if (cur_c < need) cur_c = need;
             while (cur_c > 0u && (pC_lo[cur_c - 1u] | pC_hi[cur_c - 1u]) == 0u) --cur_c;
             if (grow_L) {
                 cur_L = i + 1u - cur_L;
-                t_dirty = cur_b;
-                uint8_t* tmp = pB_lo; pB_lo = pT_lo; pT_lo = tmp;
-                tmp = pB_hi; pB_hi = pT_hi; pT_hi = tmp;
                 cur_b = old_c;
                 cur_bval = d;
                 cur_m = 1u;
@@ -3440,7 +3447,7 @@ CHEETAH_NOINLINE uint32_t bm_dot_gf32_avx512(const uint32_t* a,
     uint32_t res = static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ s_gf16_mul(beta, q_hi, alpha))) |
                    (static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ q_sm)) << 16u);
     for (; i < n; ++i) {
-        __asm__ volatile("" : "+r"(i));
+        CHEETAH_ASM_KEEP("+r"(i));
         res ^= s_gf32_mul(a[i], b[i], alpha, beta);
     }
     return res;
@@ -3460,7 +3467,7 @@ CHEETAH_NOINLINE void bm_axpy_gf32_avx512(uint32_t* __restrict dst,
                                       vec_n * size_t{4u}, coef, alpha, beta, true);
     }
     for (size_t i = vec_n; i < n; ++i) {
-        __asm__ volatile("" : "+r"(i));
+        CHEETAH_ASM_KEEP("+r"(i));
         dst[i] ^= s_gf32_mul(src[i], coef, alpha, beta);
     }
 }
@@ -3491,7 +3498,7 @@ CHEETAH_NOINLINE uint32_t scale2_xor_cmp_gf32_avx512(const uint8_t* src0,
     for (size_t i = 0u; i + 128u <= full_len; i += 128u) {
         const Scale32Consts* p0 = &sc0;
         const Scale32Consts* p1 = &sc1;
-        __asm__ volatile("" : "+r"(p0), "+r"(p1));
+        CHEETAH_ASM_KEEP("+r"(p0), "+r"(p1));
         __m256i r0, r1, r2, r3, t0, t1, t2, t3;
         mul32_const_256(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src0 + i)),
@@ -3741,7 +3748,7 @@ CHEETAH_NOINLINE void scale4_gf32_avx512(uint8_t* const dsts[4],
         const __m512i a3 = _mm512_shuffle_i64x2(p0_23, p1_23, 0xEE);
         for (uint32_t k = 0u; k < 4u; ++k) {
             const Scale32Consts* sp = &scs[k];
-            __asm__ volatile("" : "+r"(sp));
+            CHEETAH_ASM_KEEP("+r"(sp));
             __m512i r0, r1, r2, r3;
             mul32_const_512(
                 a0, a1, a2, a3,
@@ -3939,7 +3946,7 @@ static CHEETAH_FORCE_INLINE void pu_store_packed_gf16_0x20(
 [[maybe_unused]] static CHEETAH_FORCE_INLINE void pu_sched_barrier4(
     __m512i& a, __m512i& b, __m512i& c, __m512i& d) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
-    __asm__ volatile("" : "+v"(a), "+v"(b), "+v"(c), "+v"(d));
+    CHEETAH_ASM_KEEP("+v"(a), "+v"(b), "+v"(c), "+v"(d));
 #else
     (void)a; (void)b; (void)c; (void)d;
 #endif
@@ -3957,7 +3964,7 @@ static CHEETAH_FORCE_INLINE void pu_pair8_512(__m512i& a, __m512i& b, uint64_t m
     // fixed in LLVM 20 via llvm/llvm-project@efc36715006b): Clang < 20 (and AppleClang <= 17,
     // based on LLVM <= 19) fails to scale non-zero disp8 byte offsets by 1/8 when folding a
     // 64-bit memory broadcast into vgf2p8affineqb, reading offset*8 instead of offset.
-    asm("" : "+v"(vmat));
+    CHEETAH_ASM_KEEP("+v"(vmat));
 #endif
     a = _mm512_xor_si512(a, gf256_mul_m512(b, vmat));
     b = _mm512_xor_si512(b, a);
@@ -4211,8 +4218,8 @@ CHEETAH_NOINLINE static void pu_rational32_gf16_avx512(
 
     const size_t slice_end = slice_off + slice_bytes;
     for (size_t off = slice_off; off < slice_end; off += 1024u) {
-        const uint32_t rem_pkts = static_cast<uint32_t>((slice_end - off) >> 6u);
-        const uint32_t P = (rem_pkts < 16u) ? rem_pkts : 16u;
+        const size_t rem_pkts_sz = (slice_end - off) >> 6u;
+        const uint32_t P = (rem_pkts_sz < size_t{16u}) ? static_cast<uint32_t>(rem_pkts_sz) : 16u;
         for (uint32_t j = 0u; j < n_act; ++j) {
             const uint8_t* p_old = pairs[j].old_ptr;
             const uint8_t* b = pairs[j].new_ptr + off;
@@ -4302,7 +4309,9 @@ CHEETAH_NOINLINE static void pu_compact64_gf16_avx512(
             _mm512_store_si512(va + j + 2u, z0);
             _mm512_store_si512(va + j + 3u, z0);
 #if defined(__GNUC__) || defined(__clang__)
+#if !defined(_MSC_VER)
             asm volatile("" : : "r"(va + j) : "memory");
+#endif
 #endif
         }
 

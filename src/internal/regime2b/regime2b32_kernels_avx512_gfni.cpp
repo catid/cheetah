@@ -6767,15 +6767,17 @@ void avx512_bary32_accum_toom7_precomp(uint32_t nr,
 static CHEETAH_NOINLINE void avx512_sub16_eval_strip256(
     __m512i (*__restrict ev)[kToom7GfniJB][2],
     const uint8_t* const* __restrict srcs,
-    uint32_t jb, size_t off_pos) noexcept {
+    uint32_t jb, size_t off_pos, bool do_prefetch) noexcept {
     for (uint32_t j = 0u; j < jb; ++j) {
         const uint8_t* sp = srcs[j] + off_pos;
         const __m512i v0 = _mm512_loadu_si512(sp);
         const __m512i v1 = _mm512_loadu_si512(sp + 64u);
         const __m512i v2 = _mm512_loadu_si512(sp + 128u);
         const __m512i v3 = _mm512_loadu_si512(sp + 192u);
-        _mm_prefetch(reinterpret_cast<const char*>(sp + 512u), _MM_HINT_T1);
-        _mm_prefetch(reinterpret_cast<const char*>(sp + 640u), _MM_HINT_T1);
+        if (do_prefetch) {
+            _mm_prefetch(reinterpret_cast<const char*>(sp + 512u), _MM_HINT_T1);
+            _mm_prefetch(reinterpret_cast<const char*>(sp + 640u), _MM_HINT_T1);
+        }
         const __m512i e00 = _mm512_shuffle_i64x2(v0, v1, 0x44);
         const __m512i e10 = _mm512_shuffle_i64x2(v0, v1, 0xEE);
         const __m512i e01 = _mm512_shuffle_i64x2(v2, v3, 0x44);
@@ -6800,10 +6802,11 @@ static CHEETAH_NOINLINE void avx512_sub16_precomp_256s(
     alignas(64) __m512i acc[3][8][2];
     for (size_t pos = 0u; full256 - pos >= 256u; pos += 256u) {
         const size_t p_off = off + pos;
+        const bool do_pf = (full256 - pos >= size_t{768u});
         for (uint32_t j0 = 0u; j0 < count; ) {
             const uint32_t rem_j = count - j0;
             const uint32_t jb = (rem_j < kToom7GfniJB) ? rem_j : kToom7GfniJB;
-            avx512_sub16_eval_strip256(ev, srcs + j0, jb, p_off);
+            avx512_sub16_eval_strip256(ev, srcs + j0, jb, p_off, do_pf);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 3u; ++p) {
                 const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w3_planes[p]) + j0;
@@ -7006,13 +7009,10 @@ static constexpr R2B32LocatorOps kR2B32LocatorOpsAvx512Gfni = {
     &avx512_gather_strided,
     &avx512_scatter_strided,
     &avx512_scatter_xor_strided,
-    &avx512_bary32_accum_3_dk_lin,
-    &avx512_bary32_accum_4_dk_lin,
     &avx512_bary32_accum_1_dk_lin,
     &avx512_bary32_accum_2_dk_lin,
     &avx512_bary32_accum_3_dk_lin,
     &avx512_bary32_accum_4_dk_lin,
-    nullptr,
     &avx512_bary32_accum_many_lin,
 };
 

@@ -3349,8 +3349,6 @@ constexpr R2B32LocatorOps kR2B32LocatorOpsGfni = {
     &r2b_gfni::gather_strided_avx2,
     &r2b_gfni::scatter_strided_avx2,
     &r2b_gfni::scatter_xor_strided_avx2,
-    nullptr,
-    nullptr,
     &gfni_bary32_accum_1_lin,
     &gfni_bary32_accum_2_lin,
     nullptr,

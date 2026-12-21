@@ -117,10 +117,11 @@ inline void raid5_xor_stripe(uint8_t* __restrict dst,
                              uint32_t num_src,
                              size_t offset,
                              size_t len,
-                             bool first_batch) noexcept {
+                             bool first_batch,
+                             bool nt_store = false) noexcept {
     const size_t bulk = len & ~size_t{63u};
     if (bulk > 0u) [[likely]] {
-        r0_kns::raid5_xor_stripe(dst, srcs, num_src, offset, bulk, first_batch);
+        r0_kns::raid5_xor_stripe(dst, srcs, num_src, offset, bulk, first_batch, nt_store);
     }
     if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
         raid5_xor_stripe_tail(dst, srcs, num_src, offset + bulk, tail, first_batch);
@@ -170,10 +171,12 @@ inline void raid6_pq_stripe(uint8_t* __restrict dst_p,
                             uint32_t num_src,
                             size_t offset,
                             size_t len,
-                            bool first_batch) noexcept {
+                            bool first_batch,
+                            bool nt_store = false) noexcept {
     const size_t bulk = len & ~size_t{63u};
     if (bulk > 0u) [[likely]] {
-        r0_kns::raid6_pq_stripe(dst_p, dst_q, srcs, coefs_q, num_src, offset, bulk, first_batch);
+        r0_kns::raid6_pq_stripe(dst_p, dst_q, srcs, coefs_q, num_src, offset, bulk, first_batch,
+                                nt_store);
     }
     if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
         raid6_pq_stripe_tail(dst_p, dst_q, srcs, coefs_q, num_src, offset + bulk, tail,
@@ -474,12 +477,13 @@ inline void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                           bool planar_altmap,
                                           size_t chunk_bytes,
                                           bool row0_is_ones = false,
-                                          bool col0_is_ones = false) noexcept {
+                                          bool col0_is_ones = false,
+                                          bool nt_store = false) noexcept {
     const size_t bulk = len & ~size_t{63u};
     if (bulk > 0u) [[likely]] {
         r0_kns::gf65536_matmul_dispatch_range(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
                                               offset, bulk, planar_altmap, chunk_bytes,
-                                              row0_is_ones, col0_is_ones);
+                                              row0_is_ones, col0_is_ones, nt_store);
     }
     if (const size_t tail = len & size_t{63u}; tail > 0u) [[unlikely]] {
         gf65536_matmul_dispatch_range_tail(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
@@ -1471,6 +1475,18 @@ struct Regime0RepairAccess {
                                        size_t shard_bytes,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool);
+    static CodecStatus execute_gf256_par(const Regime0DirectGF256* self,
+                                         const void* pay_ptr,
+                                         const PreparedRepairPlan& plan,
+                                         uint8_t* const* shards,
+                                         size_t shard_bytes,
+                                         PinnedThreadPool* pool);
+    static CodecStatus execute_gf65536_par(const Regime0DirectGF65536* self,
+                                           const void* pay_ptr,
+                                           const PreparedRepairPlan& plan,
+                                           uint8_t* const* shards,
+                                           size_t shard_bytes,
+                                           PinnedThreadPool* pool);
 };
 
 // ============================================================================
@@ -1482,7 +1498,7 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
                                        uint32_t chunk_bytes,
                                        std::vector<uint8_t> custom_eval_points) {
     if (N == 0 || K == 0 || K > N || N > 256) {
-        throw std::invalid_argument("Regime0DirectGF256 requires 1 <= K <= N <= 256");
+        { valid_ = false; return; }
     }
     const uint32_t M = N - K;
     cfg_.family = CodecFamily::Regime0_AffineGFNI;
@@ -1506,7 +1522,7 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
     set_repair_plan_vtable(&Regime0RepairAccess::vtable_gf256, nullptr);
 
     if (!custom_eval_points.empty() && custom_eval_points.size() != N) {
-        throw std::invalid_argument("Regime0DirectGF256: custom_eval_points.size() != N");
+        { valid_ = false; return; }
     }
 
     parity_mat_.assign(static_cast<size_t>(M) * K, 0);
@@ -1525,7 +1541,7 @@ Regime0DirectGF256::Regime0DirectGF256(uint32_t N,
     }
 
     if (!custom_eval_points.empty()) {
-        throw std::invalid_argument("Regime0DirectGF256: custom_eval_points not supported in standalone build");
+        { valid_ = false; return; }
     }
 
     if (M == 1) {
@@ -1617,6 +1633,7 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
                                        size_t shard_bytes,
                                        CodecWorkspace& /*workspace*/,
                                        PinnedThreadPool* pool) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     if (cfg_.M == 0 || shard_bytes == 0) {
         return CodecStatus::Ok;
     }
@@ -1631,6 +1648,8 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
     }
 
     const size_t cb = cfg_.chunk_bytes;
+    const bool use_nt =
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
@@ -1638,7 +1657,7 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
                     raid5_xor_stripe(parity_shards[0], data_shards + jb, jcnt, off + sub, slen,
-                                     jb == 0);
+                                     jb == 0, use_nt && (jb + jcnt == cfg_.K));
                 }
             }
         });
@@ -1652,15 +1671,13 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
                     raid6_pq_stripe(parity_shards[0], parity_shards[1], data_shards + jb,
-                                    raid6_q_coefs_.data() + jb, jcnt, off + sub, slen, jb == 0);
+                                    raid6_q_coefs_.data() + jb, jcnt, off + sub, slen, jb == 0,
+                                    use_nt && (jb + jcnt == cfg_.K));
                 }
             }
         }, /*num_dst=*/2u);
         return CodecStatus::Ok;
     }
-
-    const bool use_nt =
-        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
     if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
         if (has_col_parity_mat_ && !use_nt && shard_bytes <= size_t{4096u}) [[likely]] {
             gf256_encode_1pass_pretransposed(
@@ -1699,6 +1716,7 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
                                                     size_t shard_bytes,
                                                     CodecWorkspace& /*workspace*/,
                                                     PinnedThreadPool* pool) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     if (!data_u8 || !par_u8) {
         return CodecStatus::UnsupportedConfig;
     }
@@ -1706,13 +1724,16 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
         return CodecStatus::Ok;
     }
     const size_t cb = cfg_.chunk_bytes;
+    const bool use_nt =
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
-                    raid5_xor_stripe(par_u8[0], data_u8 + jb, jcnt, off + sub, slen, jb == 0);
+                    raid5_xor_stripe(par_u8[0], data_u8 + jb, jcnt, off + sub, slen, jb == 0,
+                                     use_nt && (jb + jcnt == cfg_.K));
                 }
             }
         });
@@ -1725,14 +1746,13 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
                     raid6_pq_stripe(par_u8[0], par_u8[1], data_u8 + jb,
-                                    raid6_q_coefs_.data() + jb, jcnt, off + sub, slen, jb == 0);
+                                    raid6_q_coefs_.data() + jb, jcnt, off + sub, slen, jb == 0,
+                                    use_nt && (jb + jcnt == cfg_.K));
                 }
             }
         }, /*num_dst=*/2u);
         return CodecStatus::Ok;
     }
-    const bool use_nt =
-        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
     if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
         if (has_col_parity_mat_ && !use_nt && shard_bytes <= size_t{4096u}) [[likely]] {
             gf256_encode_1pass_pretransposed(
@@ -1770,6 +1790,16 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool,
                                        DecodeMode mode) const {
+    return exec_repair_main(shards, erased_mask, shard_bytes, workspace, pool, mode);
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_main(uint8_t* const* shards,
+                                                                  const uint8_t* erased_mask,
+                                                                  size_t shard_bytes,
+                                                                  CodecWorkspace& workspace,
+                                                                  PinnedThreadPool* pool,
+                                                                  DecodeMode mode) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     if (!shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
@@ -1800,7 +1830,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
         return CodecStatus::Ok;
     }
 
-    const size_t req_ws = workspace_bytes(shard_bytes);
+    const size_t req_ws = Regime0DirectGF256::workspace_bytes(shard_bytes);
     if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
     }
@@ -1820,7 +1850,6 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
     uint32_t* erased_parity = ws_s.erased_parity;
     uint32_t* surv_parity = ws_s.surv_parity;
     const uint8_t** srcs_buf = ws_s.srcs_buf;
-    uint8_t* coefs_buf = ws_s.coefs_buf;
 
     uint32_t ed = 0, sd = 0, ep = 0, sp = 0;
     for (uint32_t i = 0; i < cfg_.N; ++i) {
@@ -1860,12 +1889,31 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
 
     // Fastpath R == 2 (fused RAID-6).
     if (is_raid6_fastpath_) {
+        return exec_repair_r6(shards, erased_mask, shard_bytes, workspace, pool, mode, &ws_s, ed);
+    }
+    return exec_repair_gen(shards, shard_bytes, pool, mode, &ws_s, ed, sd, ep, sp);
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_r6(uint8_t* const* shards,
+                                                                const uint8_t* erased_mask,
+                                                                size_t shard_bytes,
+                                                                CodecWorkspace& workspace,
+                                                                PinnedThreadPool* pool,
+                                                                DecodeMode mode,
+                                                                const void* ws_s_ptr,
+                                                                uint32_t ed) const {
+    const auto& ws_s = *static_cast<const DirectGF256Scratch*>(ws_s_ptr);
+    uint32_t* erased_data = ws_s.erased_data;
+    const uint8_t** srcs_buf = ws_s.srcs_buf;
+    uint8_t* coefs_buf = ws_s.coefs_buf;
+    const size_t cb = cfg_.chunk_bytes;
+    {
         const bool p_erased = (erased_mask[cfg_.K] != 0);
         const bool q_erased = (erased_mask[cfg_.K + 1] != 0);
         if (ed == 0) {
             if (mode == DecodeMode::RecoverDataOnly) return CodecStatus::Ok;
             if (p_erased && q_erased) {
-                return encode(shards, shards + cfg_.K, shard_bytes, workspace, pool);
+                return Regime0DirectGF256::encode(shards, shards + cfg_.K, shard_bytes, workspace, pool);
             }
             if (p_erased) {
                 run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
@@ -1984,27 +2032,33 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
         }, /*num_dst=*/2u);
         return CodecStatus::Ok;
     }
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen(uint8_t* const* shards,
+                                                                 size_t shard_bytes,
+                                                                 PinnedThreadPool* pool,
+                                                                 DecodeMode mode,
+                                                                 const void* ws_s_ptr,
+                                                                 uint32_t ed,
+                                                                 uint32_t sd,
+                                                                 uint32_t ep,
+                                                                 uint32_t sp) const {
+    const auto& ws_s = *static_cast<const DirectGF256Scratch*>(ws_s_ptr);
+    uint32_t* erased_data = ws_s.erased_data;
+    uint32_t* surv_data = ws_s.surv_data;
+    uint32_t* erased_parity = ws_s.erased_parity;
+    uint32_t* surv_parity = ws_s.surv_parity;
+    const uint8_t** srcs_buf = ws_s.srcs_buf;
+    uint8_t* coefs_buf = ws_s.coefs_buf;
+    const size_t cb = cfg_.chunk_bytes;
 
     // General decode (M >= 3):
     //   - Explicitly verify row-0 / col-0 all-ones normalized Cauchy (#1909).
     //   - ed == 1 surviving row-0 -> pure XOR (0 muls); lost row-0 -> 1-pass 1-row matmul.
     //   - ed == 2 surviving row-0 -> 1-MAC + 1-XOR (raid6_pq_stripe + inplace 2x2 solve).
     //   - ed >= 3 (or ed == 2 lost row-0) -> O(e^2) scaled-Cauchy inverse + Schur complement.
-    uint8_t* b_mat = ws_s.b_mat;
-    uint8_t* b_inv = ws_s.b_inv;
-    uint8_t* syn_mat = ws_s.syn_mat;
-    uint8_t** dst_ptrs = ws_s.dst_ptrs;
-    uint8_t** syn_wptrs = ws_s.syn_wptrs;
-    const uint8_t** syn_rptrs = ws_s.syn_rptrs;
-    const uint8_t** shifted_srcs = ws_s.shifted_srcs;
-    uint8_t** shifted_dsts = ws_s.shifted_dsts;
-    const bool has_syn_buf = ws_s.has_syn_buf;
-    uint8_t* syn_buf = ws_s.syn_buf;
-    const size_t syn_tile = ws_s.syn_tile;
-
+    (void)erased_parity;
     const bool row0_ones = row0_ones_;
-    const bool col0_ones = col0_ones_;
-    const bool is_norm_cauchy = is_norm_cauchy_;
 
     bool parity_regenerated = false;
     const bool use_nt =
@@ -2106,120 +2160,172 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                  (shard_bytes >= size_t{256u} && cfg_.K <= 64u && total_dst <= 16u));
 
             if (can_merged_1pass) {
-                // C-1: Pre-composed 1-pass M_dec = [B^{-1} A_surv | B^{-1}] (38S -> 14S on 10+4 ed=4!)
-                // plus optional erased parity rows [P_surv | 0] + P_erased * M_dec in one matmul pass!
-                // Small path (K <= 32, total_dst <= 8) uses <= 256 B stack; extended path (K <= 64,
-                // total_dst <= 16) allocates 1,024 B in an outlined noinline frame.
-                auto run_merged_with_buf = [&](uint8_t* merged_mat) -> CodecStatus {
-                    bool built_mdec = false;
-                    if (is_norm_cauchy) {
-                        built_mdec = gf256_build_cauchy_merged_repair_gfni(
-                            merged_mat, erased_data, ed, surv_data, sd, surv_parity, cfg_.K);
-                        if (!built_mdec) {
-                            built_mdec = gf256_build_cauchy_merged_repair(
-                                merged_mat, parity_mat_.data(), erased_data, ed, surv_data, sd,
-                                surv_parity, cfg_.K, /*verify_matrix=*/false);
-                        }
-                    }
-                    if (!built_mdec) {
-                        bool inv_ok = false;
-                        if (is_norm_cauchy) {
-                            inv_ok = gf256_invert_cauchy_normalized_ws(
-                                b_inv, parity_mat_.data(), erased_data, surv_parity, ed, cfg_.K,
-                                /*verify_matrix=*/false);
-                        }
-                        if (!inv_ok) {
-                            for (uint32_t a = 0; a < ed; ++a) {
-                                const uint8_t* prow =
-                                    parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
-                                for (uint32_t b = 0; b < ed; ++b) {
-                                    b_mat[static_cast<size_t>(a) * ed + b] = prow[erased_data[b]];
-                                }
-                            }
-                            if (!gf256_invert_matrix_ws(b_mat, b_inv, ed)) {
-                                return CodecStatus::InternalError;
-                            }
-                        }
-                        for (uint32_t b = 0; b < ed; ++b) {
-                            uint8_t* drow = merged_mat + static_cast<size_t>(b) * cfg_.K;
-                            for (uint32_t c = 0; c < sd; ++c) {
-                                const uint32_t z = surv_data[c];
-                                uint8_t acc = 0u;
-                                for (uint32_t a = 0; a < ed; ++a) {
-                                    const uint8_t p_az =
-                                        parity_mat_[static_cast<size_t>(surv_parity[a]) * cfg_.K + z];
-                                    acc ^= gf256_mul(b_inv[static_cast<size_t>(b) * ed + a], p_az);
-                                }
-                                drow[c] = acc;
-                            }
-                            for (uint32_t a = 0; a < ed; ++a) {
-                                drow[sd + a] = b_inv[static_cast<size_t>(b) * ed + a];
-                            }
-                        }
-                    }
-                    for (uint32_t r = 0; r < ep_regen; ++r) {
-                        const uint8_t* prow =
-                            parity_mat_.data() + static_cast<size_t>(erased_parity[r]) * cfg_.K;
-                        uint8_t* mrow = merged_mat + static_cast<size_t>(ed + r) * cfg_.K;
-                        for (uint32_t c = 0; c < sd; ++c) {
-                            uint8_t acc = prow[surv_data[c]];
-                            for (uint32_t b = 0; b < ed; ++b) {
-                                acc ^= gf256_mul(prow[erased_data[b]],
-                                                 merged_mat[static_cast<size_t>(b) * cfg_.K + c]);
-                            }
-                            mrow[c] = acc;
-                        }
-                        for (uint32_t a = 0; a < ed; ++a) {
-                            uint8_t acc = 0u;
-                            for (uint32_t b = 0; b < ed; ++b) {
-                                acc ^= gf256_mul(prow[erased_data[b]],
-                                                 merged_mat[static_cast<size_t>(b) * cfg_.K + sd + a]);
-                            }
-                            mrow[sd + a] = acc;
-                        }
-                    }
-                    const uint8_t** m_src = ws_s.srcs_buf;
-                    for (uint32_t c = 0; c < sd; ++c) m_src[c] = shards[surv_data[c]];
-                    for (uint32_t a = 0; a < ed; ++a) m_src[sd + a] = shards[cfg_.K + surv_parity[a]];
-                    uint8_t* m_dst2[2]{};
-                    uint8_t** m_dst = (ws_s.dst_ptrs != nullptr) ? ws_s.dst_ptrs : m_dst2;
-                    for (uint32_t b = 0; b < ed; ++b) m_dst[b] = shards[erased_data[b]];
-                    for (uint32_t r = 0; r < ep_regen; ++r) m_dst[ed + r] = shards[cfg_.K + erased_parity[r]];
-
-                    bool m_row0_ones = true;
-                    for (uint32_t j = 0; j < cfg_.K; ++j) {
-                        if (merged_mat[j] != 1u) {
-                            m_row0_ones = false;
-                            break;
-                        }
-                    }
-                    bool m_col0_ones = true;
-                    for (uint32_t r = 0; r < total_dst; ++r) {
-                        if (merged_mat[static_cast<size_t>(r) * cfg_.K] != 1u) {
-                            m_col0_ones = false;
-                            break;
-                        }
-                    }
-                    run_matmul_2d_parallel(
-                        cfg_.K, total_dst, shard_bytes, pool,
-                        [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                            gf256_matmul_dispatch_range(
-                                m_dst + r0, rcnt, m_src, cfg_.K,
-                                merged_mat + static_cast<size_t>(r0) * cfg_.K, off, len, cb,
-                                /*row0_is_ones=*/(m_row0_ones && r0 == 0u),
-                                /*col0_is_ones=*/m_col0_ones,
-                                /*nt_store=*/use_nt);
-                        });
-                    return CodecStatus::Ok;
-                };
-                uint8_t merged_mat_m2[2u * 64u];
-                uint8_t* merged_buf = (ws_s.syn_mat != nullptr) ? ws_s.syn_mat : merged_mat_m2;
-                const CodecStatus merged_st = run_merged_with_buf(merged_buf);
-                if (merged_st != CodecStatus::Ok) {
-                    return merged_st;
-                }
+                const CodecStatus merged_st =
+                    exec_repair_gen_merged(shards, shard_bytes, pool, ws_s_ptr, ed, sd, ep_regen, use_nt);
+                if (merged_st != CodecStatus::Ok) return merged_st;
                 parity_regenerated = (ep_regen > 0u);
             } else {
+                const CodecStatus schur_st =
+                    exec_repair_gen_schur(shards, shard_bytes, pool, ws_s_ptr, ed, sd, use_nt);
+                if (schur_st != CodecStatus::Ok) return schur_st;
+            }
+        }
+    }
+
+    if (!parity_regenerated && mode == DecodeMode::RecoverAllErased && ep > 0) {
+        exec_repair_gen_par(shards, shard_bytes, pool, ws_s_ptr, ep, use_nt);
+    }
+    return CodecStatus::Ok;
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::build_repair_gen_merged_mat(
+    uint8_t* merged_mat,
+    const void* ws_s_ptr,
+    uint32_t ed,
+    uint32_t sd,
+    uint32_t ep_regen,
+    bool& out_row0_ones,
+    bool& out_col0_ones) const {
+    const auto& ws_s = *static_cast<const DirectGF256Scratch*>(ws_s_ptr);
+    uint32_t* erased_data = ws_s.erased_data;
+    uint32_t* surv_data = ws_s.surv_data;
+    uint32_t* erased_parity = ws_s.erased_parity;
+    uint32_t* surv_parity = ws_s.surv_parity;
+    uint8_t* b_mat = ws_s.b_mat;
+    uint8_t* b_inv = ws_s.b_inv;
+    const uint32_t total_dst = ed + ep_regen;
+    bool built_mdec = false;
+    if (is_norm_cauchy_) {
+        built_mdec = gf256_build_cauchy_merged_repair_gfni(
+            merged_mat, erased_data, ed, surv_data, sd, surv_parity, cfg_.K);
+        if (!built_mdec) {
+            built_mdec = gf256_build_cauchy_merged_repair(
+                merged_mat, parity_mat_.data(), erased_data, ed, surv_data, sd,
+                surv_parity, cfg_.K, false);
+        }
+    }
+    if (!built_mdec) {
+        bool inv_ok = false;
+        if (is_norm_cauchy_) {
+            inv_ok = gf256_invert_cauchy_normalized_ws(b_inv, parity_mat_.data(), erased_data,
+                                                       surv_parity, ed, cfg_.K, false);
+        }
+        if (!inv_ok) {
+            for (uint32_t a = 0; a < ed; ++a) {
+                const uint8_t* prow = parity_mat_.data() + static_cast<size_t>(surv_parity[a]) * cfg_.K;
+                for (uint32_t b = 0; b < ed; ++b) {
+                    b_mat[static_cast<size_t>(a) * ed + b] = prow[erased_data[b]];
+                }
+            }
+            if (!gf256_invert_matrix_ws(b_mat, b_inv, ed)) {
+                return CodecStatus::InternalError;
+            }
+        }
+        for (uint32_t b = 0; b < ed; ++b) {
+            uint8_t* drow = merged_mat + static_cast<size_t>(b) * cfg_.K;
+            for (uint32_t c = 0; c < sd; ++c) {
+                const uint32_t z = surv_data[c];
+                uint8_t acc = 0;
+                for (uint32_t a = 0; a < ed; ++a) {
+                    const uint8_t p_az = parity_mat_[static_cast<size_t>(surv_parity[a]) * cfg_.K + z];
+                    acc ^= gf256_mul(b_inv[static_cast<size_t>(b) * ed + a], p_az);
+                }
+                drow[c] = acc;
+            }
+            for (uint32_t a = 0; a < ed; ++a) {
+                drow[sd + a] = b_inv[static_cast<size_t>(b) * ed + a];
+            }
+        }
+    }
+    for (uint32_t r = 0; r < ep_regen; ++r) {
+        const uint8_t* prow = parity_mat_.data() + static_cast<size_t>(erased_parity[r]) * cfg_.K;
+        uint8_t* mrow = merged_mat + static_cast<size_t>(ed + r) * cfg_.K;
+        for (uint32_t c = 0; c < sd; ++c) {
+            uint8_t acc = prow[surv_data[c]];
+            for (uint32_t b = 0; b < ed; ++b) {
+                acc ^= gf256_mul(prow[erased_data[b]], merged_mat[static_cast<size_t>(b) * cfg_.K + c]);
+            }
+            mrow[c] = acc;
+        }
+        for (uint32_t a = 0; a < ed; ++a) {
+            uint8_t acc = 0;
+            for (uint32_t b = 0; b < ed; ++b) {
+                acc ^= gf256_mul(prow[erased_data[b]], merged_mat[static_cast<size_t>(b) * cfg_.K + sd + a]);
+            }
+            mrow[sd + a] = acc;
+        }
+    }
+    out_row0_ones = true;
+    for (uint32_t j = 0; j < cfg_.K; ++j) {
+        if (merged_mat[j] != 1u) { out_row0_ones = false; break; }
+    }
+    out_col0_ones = true;
+    for (uint32_t r = 0; r < total_dst; ++r) {
+        if (merged_mat[static_cast<size_t>(r) * cfg_.K] != 1u) { out_col0_ones = false; break; }
+    }
+    return CodecStatus::Ok;
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen_merged(uint8_t* const* shards,
+                                                                        size_t shard_bytes,
+                                                                        PinnedThreadPool* pool,
+                                                                        const void* ws_s_ptr,
+                                                                        uint32_t ed,
+                                                                        uint32_t sd,
+                                                                        uint32_t ep_regen,
+                                                                        bool use_nt) const {
+    const auto& ws_s = *static_cast<const DirectGF256Scratch*>(ws_s_ptr);
+    uint8_t merged_mat_m2[2u * 64u];
+    uint8_t* merged_mat = (ws_s.syn_mat != nullptr) ? ws_s.syn_mat : merged_mat_m2;
+    bool m_row0_ones = false;
+    bool m_col0_ones = false;
+    const CodecStatus st = build_repair_gen_merged_mat(
+        merged_mat, ws_s_ptr, ed, sd, ep_regen, m_row0_ones, m_col0_ones);
+    if (st != CodecStatus::Ok) return st;
+    const uint8_t** m_src = ws_s.srcs_buf;
+    for (uint32_t c = 0; c < sd; ++c) m_src[c] = shards[ws_s.surv_data[c]];
+    for (uint32_t a = 0; a < ed; ++a) m_src[sd + a] = shards[cfg_.K + ws_s.surv_parity[a]];
+    uint8_t* m_dst2[2]{};
+    uint8_t** m_dst = (ws_s.dst_ptrs != nullptr) ? ws_s.dst_ptrs : m_dst2;
+    for (uint32_t b = 0; b < ed; ++b) m_dst[b] = shards[ws_s.erased_data[b]];
+    for (uint32_t r = 0; r < ep_regen; ++r) m_dst[ed + r] = shards[cfg_.K + ws_s.erased_parity[r]];
+    const uint32_t total_dst = ed + ep_regen;
+    const size_t cb = cfg_.chunk_bytes;
+    run_matmul_2d_parallel(
+        cfg_.K, total_dst, shard_bytes, pool,
+        [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+            gf256_matmul_dispatch_range(
+                m_dst + r0, rcnt, m_src, cfg_.K,
+                merged_mat + static_cast<size_t>(r0) * cfg_.K, off, len, cb,
+                (m_row0_ones && r0 == 0u), m_col0_ones, use_nt);
+        });
+    return CodecStatus::Ok;
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen_schur(uint8_t* const* shards,
+                                                                       size_t shard_bytes,
+                                                                       PinnedThreadPool* pool,
+                                                                       const void* ws_s_ptr,
+                                                                       uint32_t ed,
+                                                                       uint32_t sd,
+                                                                       bool use_nt) const {
+    const auto& ws_s = *static_cast<const DirectGF256Scratch*>(ws_s_ptr);
+    uint32_t* erased_data = ws_s.erased_data;
+    uint32_t* surv_data = ws_s.surv_data;
+    uint32_t* surv_parity = ws_s.surv_parity;
+    const uint8_t** srcs_buf = ws_s.srcs_buf;
+    uint8_t* b_mat = ws_s.b_mat;
+    uint8_t* b_inv = ws_s.b_inv;
+    uint8_t* syn_mat = ws_s.syn_mat;
+    (void)use_nt;
+    uint8_t** dst_ptrs = ws_s.dst_ptrs;
+    const uint8_t** syn_rptrs = ws_s.syn_rptrs;
+    const bool has_syn_buf = ws_s.has_syn_buf;
+    const size_t cb = cfg_.chunk_bytes;
+    const bool row0_ones = row0_ones_;
+    const bool col0_ones = col0_ones_;
+    const bool is_norm_cauchy = is_norm_cauchy_;
+    {
                 bool inv_ok = false;
                 if (is_norm_cauchy) {
                     inv_ok = gf256_invert_cauchy_normalized_ws(b_inv, parity_mat_.data(), erased_data,
@@ -2306,44 +2412,79 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                             }
                         });
                     } else {
-                        for (uint32_t a = 0; a < ed; ++a) {
-                            syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
-                            syn_rptrs[a] = syn_wptrs[a];
-                        }
-                        for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
-                            const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
-                            for (uint32_t c = 0; c < sd; ++c) {
-                                shifted_srcs[c] = srcs_buf[c] + s_off;
-                            }
-                            for (uint32_t a = 0; a < ed; ++a) {
-                                shifted_dsts[a] = dst_ptrs[a] + s_off;
-                            }
-                            run_matmul_2d_parallel_active(
-                                active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                                    gf256_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
-                                                                syn_mat + static_cast<size_t>(r0) * sd,
-                                                                off, len, cb,
-                                                                /*row0_is_ones=*/(syn_row0_ones && r0 == 0u),
-                                                                /*col0_is_ones=*/syn_col0_ones);
-                                    for (uint32_t r = 0; r < rcnt; ++r) {
-                                        const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
-                                        raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
-                                    }
-                                });
-                            run_matmul_2d_parallel_active(
-                                active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                                    gf256_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
-                                                                b_inv + static_cast<size_t>(r0) * ed, off,
-                                                                len, cb);
-                                });
-                        }
+                        exec_repair_gen_schur_2p(shards, shard_bytes, pool, ws_s_ptr, ed, sd, active_t,
+                                                 syn_row0_ones, syn_col0_ones);
                     }
                 }
-            }
-        }
     }
+    return CodecStatus::Ok;
+}
 
-    if (!parity_regenerated && mode == DecodeMode::RecoverAllErased && ep > 0) {
+CHEETAH_NOINLINE void Regime0DirectGF256::exec_repair_gen_schur_2p(uint8_t* const* shards,
+                                                                   size_t shard_bytes,
+                                                                   PinnedThreadPool* pool,
+                                                                   const void* ws_s_ptr,
+                                                                   uint32_t ed,
+                                                                   uint32_t sd,
+                                                                   uint32_t active_t,
+                                                                   bool syn_row0_ones,
+                                                                   bool syn_col0_ones) const {
+    const auto& ws_s = *static_cast<const DirectGF256Scratch*>(ws_s_ptr);
+    uint32_t* surv_parity = ws_s.surv_parity;
+    const uint8_t** srcs_buf = ws_s.srcs_buf;
+    uint8_t* b_inv = ws_s.b_inv;
+    uint8_t* syn_mat = ws_s.syn_mat;
+    uint8_t** dst_ptrs = ws_s.dst_ptrs;
+    uint8_t** syn_wptrs = ws_s.syn_wptrs;
+    const uint8_t** syn_rptrs = ws_s.syn_rptrs;
+    const uint8_t** shifted_srcs = ws_s.shifted_srcs;
+    uint8_t** shifted_dsts = ws_s.shifted_dsts;
+    uint8_t* syn_buf = ws_s.syn_buf;
+    const size_t syn_tile = ws_s.syn_tile;
+    const size_t cb = cfg_.chunk_bytes;
+    for (uint32_t a = 0; a < ed; ++a) {
+        syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
+        syn_rptrs[a] = syn_wptrs[a];
+    }
+    for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
+        const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
+        for (uint32_t c = 0; c < sd; ++c) shifted_srcs[c] = srcs_buf[c] + s_off;
+        for (uint32_t a = 0; a < ed; ++a) shifted_dsts[a] = dst_ptrs[a] + s_off;
+        run_matmul_2d_parallel_active(
+            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                gf256_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
+                                            syn_mat + static_cast<size_t>(r0) * sd,
+                                            off, len, cb,
+                                            /*row0_is_ones=*/(syn_row0_ones && r0 == 0u),
+                                            /*col0_is_ones=*/syn_col0_ones);
+                for (uint32_t r = 0; r < rcnt; ++r) {
+                    const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
+                    raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
+                }
+            });
+        run_matmul_2d_parallel_active(
+            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                gf256_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
+                                            b_inv + static_cast<size_t>(r0) * ed, off,
+                                            len, cb);
+            });
+    }
+}
+
+CHEETAH_NOINLINE void Regime0DirectGF256::exec_repair_gen_par(uint8_t* const* shards,
+                                                              size_t shard_bytes,
+                                                              PinnedThreadPool* pool,
+                                                              const void* ws_s_ptr,
+                                                              uint32_t ep,
+                                                              bool use_nt) const {
+    const auto& ws_s = *static_cast<const DirectGF256Scratch*>(ws_s_ptr);
+    uint32_t* erased_parity = ws_s.erased_parity;
+    uint8_t* syn_mat = ws_s.syn_mat;
+    uint8_t** dst_ptrs = ws_s.dst_ptrs;
+    const size_t cb = cfg_.chunk_bytes;
+    const bool row0_ones = row0_ones_;
+    const bool col0_ones = col0_ones_;
+    {
         if (ep == 1u && row0_ones && erased_parity[0] == 0u) {
             run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                 for (size_t sub = 0u; sub < len; sub += cb) {
@@ -2374,7 +2515,6 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
         }
     }
 
-    return CodecStatus::Ok;
 }
 
 ShardECWireDescriptor Regime0DirectGF256::describe_shard_ec() const noexcept {
@@ -2405,6 +2545,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                                              bool& out_match,
                                              PinnedThreadPool* pool,
                                              bool prevalidated) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     out_match = false;
     if (!original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
@@ -2510,7 +2651,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
             cfg_.K, cfg_.M, shard_bytes, pool,
             [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                 constexpr uint32_t kMaxRows = 4u;
-                constexpr size_t kSub = 2048u;
+                constexpr size_t kSub = 1024u;
                 alignas(64) uint8_t acc[kMaxRows * kSub];
                 const uint8_t* wsrcs[64];
                 uint8_t* dsts[kMaxRows];
@@ -2555,7 +2696,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
             cfg_.K, cfg_.M, shard_bytes, pool,
             [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                 constexpr uint32_t kMaxRows = 4u;
-                constexpr size_t kSub = 1024u;
+                constexpr size_t kSub = 512u;
                 alignas(64) uint8_t acc[kMaxRows * kSub];
                 const uint8_t* wsrcs[256];
                 uint8_t* dsts[kMaxRows];
@@ -2606,6 +2747,7 @@ CodecStatus Regime0DirectGF256::encode_slice_zero_null(const void* const* data_s
                                                        size_t slice_bytes,
                                                        CodecWorkspace& workspace,
                                                        PinnedThreadPool* pool) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     size_t slice_end = 0u;
     if ((byte_offset & 63u) != 0u || !data_shards || !parity_out ||
         !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
@@ -2722,10 +2864,10 @@ Regime0DirectGF65536::Regime0DirectGF65536(uint32_t N,
                                            std::vector<uint16_t> custom_eval_points)
     : alpha_(alpha), planar_altmap_(planar_altmap) {
     if (N == 0 || K == 0 || K > N || N > 65536) {
-        throw std::invalid_argument("Regime0DirectGF65536 requires 1 <= K <= N <= 65536");
+        { valid_ = false; return; }
     }
     if (!gf65536_is_valid_alpha(alpha)) {
-        throw std::invalid_argument("Regime0DirectGF65536: alpha must satisfy Tr(alpha) == 1");
+        { valid_ = false; return; }
     }
     const uint32_t M = N - K;
     cfg_.family = CodecFamily::Regime0_AffineGFNI;
@@ -2739,11 +2881,17 @@ Regime0DirectGF65536::Regime0DirectGF65536(uint32_t N,
     cfg_.use_planar_layout = planar_altmap;
     cfg_.basis.field_bits = 16;
     cfg_.basis.tower_alpha = alpha;
+    {
+        const auto topo = discover_topology();
+        if (topo.caches.l3_bytes_per_ccd >= (1ULL << 20)) {
+            hw_l3_bytes_per_ccd_ = static_cast<size_t>(topo.caches.l3_bytes_per_ccd);
+        }
+    }
 
     set_repair_plan_vtable(&Regime0RepairAccess::vtable_gf65536, nullptr);
 
     if (!custom_eval_points.empty() && custom_eval_points.size() != N) {
-        throw std::invalid_argument("Regime0DirectGF65536: custom_eval_points.size() != N");
+        { valid_ = false; return; }
     }
 
     parity_mat_.assign(static_cast<size_t>(M) * K, 0);
@@ -2752,7 +2900,7 @@ Regime0DirectGF65536::Regime0DirectGF65536(uint32_t N,
     }
 
     if (!custom_eval_points.empty()) {
-        throw std::invalid_argument("Regime0DirectGF65536: custom_eval_points not supported in standalone build");
+        { valid_ = false; return; }
     }
 
     if (M == 1) {
@@ -2803,6 +2951,7 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
                                          size_t shard_bytes,
                                          CodecWorkspace& /*workspace*/,
                                          PinnedThreadPool* pool) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     if ((shard_bytes & 1u) != 0u) {
         return CodecStatus::InvalidArguments;
     }
@@ -2820,6 +2969,8 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
     }
 
     const size_t cb = cfg_.chunk_bytes;
+    const bool use_nt =
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
@@ -2827,7 +2978,7 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
                     raid5_xor_stripe(parity_shards[0], data_shards + jb, jcnt, off + sub, slen,
-                                     jb == 0);
+                                     jb == 0, use_nt && (jb + jcnt == cfg_.K));
                 }
             }
         });
@@ -2841,7 +2992,8 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
                                    parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K, alpha_,
                                    off, len, planar_altmap_, cb,
                                    /*row0_is_ones=*/(r0 == 0u && row0_ones_),
-                                   /*col0_is_ones=*/col0_ones_);
+                                   /*col0_is_ones=*/col0_ones_,
+                                   /*nt_store=*/use_nt);
                            });
     return CodecStatus::Ok;
 }
@@ -2853,6 +3005,7 @@ CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data
                                                       size_t shard_bytes,
                                                       CodecWorkspace& /*workspace*/,
                                                       PinnedThreadPool* pool) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     if (!data_u8 || !par_u8) {
         return CodecStatus::UnsupportedConfig;
     }
@@ -2860,13 +3013,16 @@ CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data
         return CodecStatus::Ok;
     }
     const size_t cb = cfg_.chunk_bytes;
+    const bool use_nt =
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
-                    raid5_xor_stripe(par_u8[0], data_u8 + jb, jcnt, off + sub, slen, jb == 0);
+                    raid5_xor_stripe(par_u8[0], data_u8 + jb, jcnt, off + sub, slen, jb == 0,
+                                     use_nt && (jb + jcnt == cfg_.K));
                 }
             }
         });
@@ -2875,7 +3031,7 @@ CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data
     if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
         gf65536_matmul_dispatch_range(
             par_u8, cfg_.M, data_u8, cfg_.K, parity_mat_.data(), alpha_,
-            size_t{0}, shard_bytes, planar_altmap_, cb, row0_ones_, col0_ones_);
+            size_t{0}, shard_bytes, planar_altmap_, cb, row0_ones_, col0_ones_, use_nt);
         return CodecStatus::Ok;
     }
     run_matmul_2d_parallel(cfg_.K, cfg_.M, shard_bytes, pool,
@@ -2885,7 +3041,8 @@ CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data
                                    parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K, alpha_,
                                    off, len, planar_altmap_, cb,
                                    /*row0_is_ones=*/(r0 == 0u && row0_ones_),
-                                   /*col0_is_ones=*/col0_ones_);
+                                   /*col0_is_ones=*/col0_ones_,
+                                   /*nt_store=*/use_nt);
                            });
     return CodecStatus::Ok;
 }
@@ -2896,6 +3053,16 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                                          CodecWorkspace& workspace,
                                          PinnedThreadPool* pool,
                                          DecodeMode mode) const {
+    return exec_repair_main(shards, erased_mask, shard_bytes, workspace, pool, mode);
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_main(uint8_t* const* shards,
+                                                                    const uint8_t* erased_mask,
+                                                                    size_t shard_bytes,
+                                                                    CodecWorkspace& workspace,
+                                                                    PinnedThreadPool* pool,
+                                                                    DecodeMode mode) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     if ((shard_bytes & 1u) != 0u || !shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
@@ -2926,7 +3093,7 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
         return CodecStatus::Ok;
     }
 
-    const size_t req_ws = workspace_bytes(shard_bytes);
+    const size_t req_ws = Regime0DirectGF65536::workspace_bytes(shard_bytes);
     if (req_ws == kWorkspaceOverflow || workspace.capacity_bytes() < req_ws) {
         return CodecStatus::WorkspaceTooSmall;
     }
@@ -2981,26 +3148,29 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
         return CodecStatus::Ok;
     }
 
-    uint16_t* b_mat = ws_s.b_mat;
-    uint16_t* b_inv = ws_s.b_inv;
-    uint16_t* syn_mat = ws_s.syn_mat;
-    uint8_t** dst_ptrs = ws_s.dst_ptrs;
-    uint8_t** syn_wptrs = ws_s.syn_wptrs;
-    const uint8_t** syn_rptrs = ws_s.syn_rptrs;
-    const uint8_t** shifted_srcs = ws_s.shifted_srcs;
-    uint8_t** shifted_dsts = ws_s.shifted_dsts;
-    const bool has_syn_buf = ws_s.has_syn_buf;
-    uint8_t* syn_buf = ws_s.syn_buf;
-    const size_t syn_tile = ws_s.syn_tile;
+    return exec_repair_gen(shards, shard_bytes, pool, mode, &ws_s, ed, sd, ep, sp);
+}
 
-    // General decode (M >= 2):
-    //   - Explicitly verify row-0 / col-0 all-ones normalized Cauchy (#1909).
-    //   - ed == 1 surviving row-0 -> pure XOR (0 tower muls); lost row-0 -> 1-pass 1-row matmul.
-    //   - ed == 2 surviving row-0 -> 1-MAC + 1-XOR (row0_is_ones 2-row matmul + inplace 2x2 solve).
-    //   - ed >= 3 (or ed == 2 lost row-0) -> O(e^2) scaled-Cauchy inverse + Schur complement.
+CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_gen(uint8_t* const* shards,
+                                                                   size_t shard_bytes,
+                                                                   PinnedThreadPool* pool,
+                                                                   DecodeMode mode,
+                                                                   const void* ws_s_ptr,
+                                                                   uint32_t ed,
+                                                                   uint32_t sd,
+                                                                   uint32_t ep,
+                                                                   uint32_t sp) const {
+    const auto& ws_s = *static_cast<const DirectGF65536Scratch*>(ws_s_ptr);
+    uint32_t* erased_data = ws_s.erased_data;
+    uint32_t* surv_data = ws_s.surv_data;
+    uint32_t* erased_parity = ws_s.erased_parity;
+    uint32_t* surv_parity = ws_s.surv_parity;
+    const uint8_t** srcs_buf = ws_s.srcs_buf;
+    const size_t cb = cfg_.chunk_bytes;
+    (void)erased_parity;
+    uint16_t* syn_mat = ws_s.syn_mat;
     const bool row0_ones = row0_ones_;
     const bool col0_ones = col0_ones_;
-    const bool is_norm_cauchy = is_norm_cauchy_;
 
     if (ed > 0) {
         if (sp < ed) {
@@ -3093,6 +3263,40 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
         }
 
         if (!handled_fast) {
+            const CodecStatus schur_st =
+                exec_repair_gen_schur(shards, shard_bytes, pool, ws_s_ptr, ed, sd);
+            if (schur_st != CodecStatus::Ok) return schur_st;
+        }
+    }
+
+    if (mode == DecodeMode::RecoverAllErased && ep > 0) {
+        exec_repair_gen_par(shards, shard_bytes, pool, ws_s_ptr, ep);
+    }
+    return CodecStatus::Ok;
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_gen_schur(uint8_t* const* shards,
+                                                                         size_t shard_bytes,
+                                                                         PinnedThreadPool* pool,
+                                                                         const void* ws_s_ptr,
+                                                                         uint32_t ed,
+                                                                         uint32_t sd) const {
+    const auto& ws_s = *static_cast<const DirectGF65536Scratch*>(ws_s_ptr);
+    uint32_t* erased_data = ws_s.erased_data;
+    uint32_t* surv_data = ws_s.surv_data;
+    uint32_t* surv_parity = ws_s.surv_parity;
+    const uint8_t** srcs_buf = ws_s.srcs_buf;
+    const size_t cb = cfg_.chunk_bytes;
+    uint16_t* b_mat = ws_s.b_mat;
+    uint16_t* b_inv = ws_s.b_inv;
+    uint16_t* syn_mat = ws_s.syn_mat;
+    uint8_t** dst_ptrs = ws_s.dst_ptrs;
+    const uint8_t** syn_rptrs = ws_s.syn_rptrs;
+    const bool has_syn_buf = ws_s.has_syn_buf;
+    const bool row0_ones = row0_ones_;
+    const bool col0_ones = col0_ones_;
+    const bool is_norm_cauchy = is_norm_cauchy_;
+    {
             bool inv_ok = false;
             if (is_norm_cauchy) {
                 inv_ok = gf65536_invert_cauchy_normalized_ws(b_inv, b_mat, parity_mat_.data(),
@@ -3179,43 +3383,78 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                         }
                     });
                 } else {
-                    for (uint32_t a = 0; a < ed; ++a) {
-                        syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
-                        syn_rptrs[a] = syn_wptrs[a];
-                    }
-                    for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
-                        const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
-                        for (uint32_t c = 0; c < sd; ++c) {
-                            shifted_srcs[c] = srcs_buf[c] + s_off;
-                        }
-                        for (uint32_t a = 0; a < ed; ++a) {
-                            shifted_dsts[a] = dst_ptrs[a] + s_off;
-                        }
-                        run_matmul_2d_parallel_active(
-                            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                                gf65536_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
-                                                              syn_mat + static_cast<size_t>(r0) * sd,
-                                                              alpha_, off, len, planar_altmap_, cb,
-                                                              /*row0_is_ones=*/(syn_row0_ones && r0 == 0u),
-                                                              /*col0_is_ones=*/syn_col0_ones);
-                                for (uint32_t r = 0; r < rcnt; ++r) {
-                                    const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
-                                    raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
-                                }
-                            });
-                        run_matmul_2d_parallel_active(
-                            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
-                                gf65536_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
-                                                              b_inv + static_cast<size_t>(r0) * ed,
-                                                              alpha_, off, len, planar_altmap_, cb);
-                            });
-                    }
+                    exec_repair_gen_schur_2p(shards, shard_bytes, pool, ws_s_ptr, ed, sd, active_t,
+                                             syn_row0_ones, syn_col0_ones);
                 }
             }
-        }
     }
+    return CodecStatus::Ok;
+}
 
-    if (mode == DecodeMode::RecoverAllErased && ep > 0) {
+CHEETAH_NOINLINE void Regime0DirectGF65536::exec_repair_gen_schur_2p(uint8_t* const* shards,
+                                                                     size_t shard_bytes,
+                                                                     PinnedThreadPool* pool,
+                                                                     const void* ws_s_ptr,
+                                                                     uint32_t ed,
+                                                                     uint32_t sd,
+                                                                     uint32_t active_t,
+                                                                     bool syn_row0_ones,
+                                                                     bool syn_col0_ones) const {
+    const auto& ws_s = *static_cast<const DirectGF65536Scratch*>(ws_s_ptr);
+    uint32_t* surv_parity = ws_s.surv_parity;
+    const uint8_t** srcs_buf = ws_s.srcs_buf;
+    const size_t cb = cfg_.chunk_bytes;
+    uint16_t* b_inv = ws_s.b_inv;
+    uint16_t* syn_mat = ws_s.syn_mat;
+    uint8_t** dst_ptrs = ws_s.dst_ptrs;
+    uint8_t** syn_wptrs = ws_s.syn_wptrs;
+    const uint8_t** syn_rptrs = ws_s.syn_rptrs;
+    const uint8_t** shifted_srcs = ws_s.shifted_srcs;
+    uint8_t** shifted_dsts = ws_s.shifted_dsts;
+    uint8_t* syn_buf = ws_s.syn_buf;
+    const size_t syn_tile = ws_s.syn_tile;
+    for (uint32_t a = 0; a < ed; ++a) {
+        syn_wptrs[a] = syn_buf + static_cast<size_t>(a) * syn_tile;
+        syn_rptrs[a] = syn_wptrs[a];
+    }
+    for (size_t s_off = 0u; s_off < shard_bytes; s_off += syn_tile) {
+        const size_t cur_len = std::min(syn_tile, shard_bytes - s_off);
+        for (uint32_t c = 0; c < sd; ++c) shifted_srcs[c] = srcs_buf[c] + s_off;
+        for (uint32_t a = 0; a < ed; ++a) shifted_dsts[a] = dst_ptrs[a] + s_off;
+        run_matmul_2d_parallel_active(
+            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                gf65536_matmul_dispatch_range(syn_wptrs + r0, rcnt, shifted_srcs, sd,
+                                              syn_mat + static_cast<size_t>(r0) * sd,
+                                              alpha_, off, len, planar_altmap_, cb,
+                                              /*row0_is_ones=*/(syn_row0_ones && r0 == 0u),
+                                              /*col0_is_ones=*/syn_col0_ones);
+                for (uint32_t r = 0; r < rcnt; ++r) {
+                    const uint8_t* p_one[1] = {shards[cfg_.K + surv_parity[r0 + r]] + s_off};
+                    raid5_xor_stripe(syn_wptrs[r0 + r], p_one, 1, off, len, false);
+                }
+            });
+        run_matmul_2d_parallel_active(
+            active_t, ed, cur_len, pool, [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                gf65536_matmul_dispatch_range(shifted_dsts + r0, rcnt, syn_rptrs, ed,
+                                              b_inv + static_cast<size_t>(r0) * ed,
+                                              alpha_, off, len, planar_altmap_, cb);
+            });
+    }
+}
+
+CHEETAH_NOINLINE void Regime0DirectGF65536::exec_repair_gen_par(uint8_t* const* shards,
+                                                                size_t shard_bytes,
+                                                                PinnedThreadPool* pool,
+                                                                const void* ws_s_ptr,
+                                                                uint32_t ep) const {
+    const auto& ws_s = *static_cast<const DirectGF65536Scratch*>(ws_s_ptr);
+    uint32_t* erased_parity = ws_s.erased_parity;
+    uint16_t* syn_mat = ws_s.syn_mat;
+    uint8_t** dst_ptrs = ws_s.dst_ptrs;
+    const size_t cb = cfg_.chunk_bytes;
+    const bool row0_ones = row0_ones_;
+    const bool col0_ones = col0_ones_;
+    {
         if (ep == 1u && row0_ones && erased_parity[0] == 0u) {
             run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                 for (size_t sub = 0u; sub < len; sub += cb) {
@@ -3246,7 +3485,6 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
         }
     }
 
-    return CodecStatus::Ok;
 }
 
 ShardECWireDescriptor Regime0DirectGF65536::describe_shard_ec() const noexcept {
@@ -3276,6 +3514,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                                                bool& out_match,
                                                PinnedThreadPool* pool,
                                                bool prevalidated) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     out_match = false;
     if ((shard_bytes & 1u) != 0u || !original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
@@ -3348,7 +3587,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                 cfg_.K, cfg_.M, shard_bytes, pool,
                 [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
                     constexpr uint32_t kMaxRows = 4u;
-                    constexpr size_t kSub = 2048u;
+                    constexpr size_t kSub = 1024u;
                     alignas(64) uint8_t acc[kMaxRows * kSub];
                     const uint8_t* wsrcs[16];
                     uint8_t* dst5[kMaxRows];
@@ -3538,6 +3777,7 @@ CodecStatus Regime0DirectGF65536::encode_slice_zero_null(const void* const* data
                                                          size_t slice_bytes,
                                                          CodecWorkspace& workspace,
                                                          PinnedThreadPool* pool) const {
+    if (!valid_) return CodecStatus::InvalidArguments;
     size_t slice_end = 0u;
     if ((slice_bytes & 1u) != 0u || (byte_offset & 63u) != 0u || !data_shards || !parity_out ||
         !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
@@ -4091,6 +4331,21 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
             return CodecStatus::InternalError;
     }
 
+    (void)ep;
+    return execute_gf256_par(self, pay, plan, shards, shard_bytes, pool);
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0RepairAccess::execute_gf256_par(
+    const Regime0DirectGF256* self,
+    const void* pay_ptr,
+    const PreparedRepairPlan& plan,
+    uint8_t* const* shards,
+    size_t shard_bytes,
+    PinnedThreadPool* pool) {
+    const auto* pay = static_cast<const DirectGF256RepairPayload*>(pay_ptr);
+    const uint32_t K = self->cfg_.K;
+    const uint32_t ep = plan.desc.erased_parity_count;
+    const size_t cb = self->cfg_.chunk_bytes;
     switch (pay->par_kind) {
         case DirectParExecKind::None:
             break;
@@ -4681,6 +4936,21 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
             return CodecStatus::InternalError;
     }
 
+    (void)ep;
+    return execute_gf65536_par(self, pay, plan, shards, shard_bytes, pool);
+}
+
+CHEETAH_NOINLINE CodecStatus Regime0RepairAccess::execute_gf65536_par(
+    const Regime0DirectGF65536* self,
+    const void* pay_ptr,
+    const PreparedRepairPlan& plan,
+    uint8_t* const* shards,
+    size_t shard_bytes,
+    PinnedThreadPool* pool) {
+    const auto* pay = static_cast<const DirectGF65536RepairPayload*>(pay_ptr);
+    const uint32_t K = self->cfg_.K;
+    const uint32_t ep = plan.desc.erased_parity_count;
+    const size_t cb = self->cfg_.chunk_bytes;
     switch (pay->par_kind) {
         case DirectParExecKind::None:
             break;
@@ -4746,7 +5016,10 @@ std::unique_ptr<IErasureCodec> make_regime0_direct_gf256_avx512(
     uint32_t N,
     uint32_t K,
     uint32_t chunk_bytes) {
-    return std::make_unique<avx512_backend::Regime0DirectGF256>(N, K, chunk_bytes);
+    std::unique_ptr<avx512_backend::Regime0DirectGF256> c(
+        new (std::nothrow) avx512_backend::Regime0DirectGF256(N, K, chunk_bytes));
+    if (!c || !c->init_valid()) return nullptr;
+    return c;
 }
 
 std::unique_ptr<IErasureCodec> make_regime0_direct_gf65536_avx512(
@@ -4755,8 +5028,11 @@ std::unique_ptr<IErasureCodec> make_regime0_direct_gf65536_avx512(
     uint8_t alpha,
     bool planar_altmap,
     uint32_t chunk_bytes) {
-    return std::make_unique<avx512_backend::Regime0DirectGF65536>(
-        N, K, alpha, planar_altmap, chunk_bytes);
+    std::unique_ptr<avx512_backend::Regime0DirectGF65536> c(
+        new (std::nothrow) avx512_backend::Regime0DirectGF65536(
+            N, K, alpha, planar_altmap, chunk_bytes));
+    if (!c || !c->init_valid()) return nullptr;
+    return c;
 }
 #endif
 

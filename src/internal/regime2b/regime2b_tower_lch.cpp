@@ -580,17 +580,17 @@ struct Regime2BTowerLCH::Impl {
         return res;
     }
 
-    CHEETAH_NOINLINE_NOVEC void init(
+    CHEETAH_NOINLINE_NOVEC bool init(
         const ScheduleConfig& cfg, bool nt_stores, LCHProfile force_profile) {
         N = cfg.N;
         K = cfg.K;
         M = cfg.N - cfg.K;
         alpha = cfg.basis.tower_alpha;
         if (!gf65536_is_valid_alpha(alpha)) {
-            throw std::invalid_argument("Regime2BTowerLCH: tower_alpha must satisfy Tr(alpha) == 1");
+            return false;
         }
         if (cfg.basis.affine_shift > 0xFFFFu) {
-            throw std::invalid_argument("Regime2BTowerLCH: affine_shift exceeds 16 bits");
+            return false;
         }
         gamma = static_cast<uint16_t>(cfg.basis.affine_shift);
         use_planar = cfg.use_planar_layout;
@@ -616,7 +616,7 @@ struct Regime2BTowerLCH::Impl {
         gl8_fwd = (cfg.basis.gl8_conjugation == 0) ? kGF256AffineIdentity : cfg.basis.gl8_conjugation;
         if (gl8_fwd != kGF256AffineIdentity) {
             if (!gf256_affine_invert(gl8_fwd, gl8_inv)) {
-                throw std::invalid_argument("Regime2BTowerLCH: gl8_conjugation is singular");
+                return false;
             }
             has_gl8_conj = true;
         }
@@ -635,7 +635,7 @@ struct Regime2BTowerLCH::Impl {
         // Initialize ordered F_2-basis (v_0..v_15): validate cfg.basis.dim in 1..16 (Regime2BTowerLCH
         // populates default PhiLCH16 before calling init() when cfg.basis is defaulted).
         if (cfg.basis.dim == 0 || cfg.basis.dim > 16u) {
-            throw std::invalid_argument("Regime2BTowerLCH: basis.dim must be in 1..16");
+            return false;
         }
         const uint32_t raw_dim = cfg.basis.dim;
         {
@@ -657,11 +657,11 @@ struct Regime2BTowerLCH::Impl {
             for (uint32_t j = 0; j < raw_dim; ++j) {
                 const uint32_t raw_v = cfg.basis.basis_vectors[j];
                 if (raw_v == 0 || raw_v > 0xFFFFu) {
-                    throw std::invalid_argument("Regime2BTowerLCH: invalid basis vector");
+                    return false;
                 }
                 const uint16_t v16 = static_cast<uint16_t>(raw_v);
                 if (!try_insert(v16)) {
-                    throw std::invalid_argument("Regime2BTowerLCH: linearly dependent basis vectors");
+                    return false;
                 }
                 basis_v[j] = v16;
             }
@@ -686,7 +686,7 @@ struct Regime2BTowerLCH::Impl {
         for (uint32_t j = 0; j < 16; ++j) {
             const uint16_t bj = eval_s(j, basis_v[j]);
             if (bj == 0) {
-                throw std::invalid_argument("Regime2BTowerLCH: s_j(v_j) == 0");
+                return false;
             }
             b[j] = bj;
             b_inv[j] = tower_inv(bj, alpha);
@@ -734,7 +734,7 @@ struct Regime2BTowerLCH::Impl {
             if (profile == LCHProfile::HighRate) {
                 block = next_pow2_u32(M);
                 if (block > kOrder16 / 2u) {
-                    throw std::invalid_argument("Regime2BTowerLCH: HighRate M exceeds 32768");
+                    return false;
                 }
                 const uint64_t need = static_cast<uint64_t>(block) + static_cast<uint64_t>(K);
                 n_par = (need <= kOrder16) ? next_pow2_u32(static_cast<uint32_t>(need)) : kOrder16;
@@ -745,7 +745,7 @@ struct Regime2BTowerLCH::Impl {
             } else if (profile == LCHProfile::LowRate) {
                 block = next_pow2_u32(K);
                 if (block > kOrder16 / 2u) {
-                    throw std::invalid_argument("Regime2BTowerLCH: LowRate K exceeds 32768");
+                    return false;
                 }
                 const uint64_t need = static_cast<uint64_t>(block) + static_cast<uint64_t>(M);
                 n_par = (need <= kOrder16) ? next_pow2_u32(static_cast<uint32_t>(need)) : kOrder16;
@@ -935,6 +935,7 @@ struct Regime2BTowerLCH::Impl {
                 mid_enc_inv_lamd_tw[r] = make_tower_twiddle(inv_ld, alpha);
             }
         }
+            return true;
     }
 
     // Tang-Han-Chen (arXiv:2611.39008) O(2^m log 2^tau) Coset-Partitioned Polynomial Bridge:
@@ -4222,9 +4223,7 @@ struct Regime2BTowerLCH::Impl {
             const TowerTwiddle& tw02 = stage_tw[1][gs >> 2u];
             const TowerTwiddle& tw01 = stage_tw[0][gs >> 1u];
             const TowerTwiddle& tw23 = stage_tw[0][(gs + 2u) >> 1u];
-            if (tw02.kind != TwiddleKind::General &&
-                tw01.kind != TwiddleKind::General &&
-                tw23.kind != TwiddleKind::General) {
+            if (tw02.k1 == 0u && tw01.k1 == 0u && tw23.k1 == 0u) {
                 sub_r4_cantor_inv_from_ptrs_gfni(dst, slen, s4, pmask,
                                                  tw02.k0, tw01.k0, tw23.k0, slen);
             } else {
@@ -4945,12 +4944,12 @@ struct Regime2BTowerLCH::Impl {
                 for (uint32_t j = 0u; j < K; ++j) {
                     const uint8_t* p = data_shards.get(j);
                     if (!p) continue;
-                    bsrcs[bcnt++] = p + src_off;
                     if (bcnt == 32u) {
                         r2b16_raid5_xor_batch(dst_ptr, bsrcs, bcnt, 0u, slen, !dst_init, false);
                         dst_init = true;
                         bcnt = 0u;
                     }
+                    bsrcs[bcnt++] = p + src_off;
                 }
                 if (bcnt > 0u) {
                     r2b16_raid5_xor_batch(dst_ptr, bsrcs, bcnt, 0u, slen, !dst_init, eff_nt);
@@ -5986,7 +5985,7 @@ struct Regime2BTowerLCH::Impl {
         return static_cast<uint16_t>(log_D);
     }
 
-    // Build twiddles strictly for output group [g_start, g_end) (<= 4 outputs per SIMD group!).
+    // Build twiddles strictly for output group [g_start, g_end) (<= 8 outputs per SIMD group!).
     CHEETAH_NOINLINE_NOVEC void compute_bary_group_tw(
         uint32_t cs,
         uint32_t log_D,
@@ -6187,12 +6186,9 @@ struct Regime2BTowerLCH::Impl {
                         b_tw[0], b_tw[1], b_tw[2], b_tw[3], b_tw[4], b_tw[5], b_tw[6], b_tw[7]
                     };
                     const size_t bulk = slen & ~size_t{63u};
-                    const bool nt8 = first && last && eff_nt &&
-                                     r2b16_all_dsts_aligned64(bws.dsts + g, 8u, range_off + sub);
                     if (bulk > 0u) [[likely]] {
                         bary_accum_8_gfni(bws.dsts + g, b_srcs, tw8_ptrs, cnt,
-                                          range_off + sub, bulk, first, nt8);
-                        did_nt |= nt8;
+                                          range_off + sub, bulk, first);
                     }
                     if (const size_t tail = slen & size_t{63u}; tail > 0u) [[unlikely]] {
                         dispatch_bary_batch_stripe_tail(
@@ -6305,12 +6301,9 @@ struct Regime2BTowerLCH::Impl {
                         bary_tw_vecs[g + 6u].data() + pos, bary_tw_vecs[g + 7u].data() + pos
                     };
                     const size_t bulk = slen & ~size_t{63u};
-                    const bool nt8 = first && last && eff_nt &&
-                                     r2b16_all_dsts_aligned64(dsts + g, 8u, range_off + sub);
                     if (bulk > 0u) [[likely]] {
                         bary_accum_8_gfni(dsts + g, b_srcs, tw8_ptrs, cnt,
-                                          range_off + sub, bulk, first, nt8);
-                        did_nt |= nt8;
+                                          range_off + sub, bulk, first);
                     }
                     if (const size_t tail = slen & size_t{63u}; tail > 0u) [[unlikely]] {
                         dispatch_bary_batch_stripe_tail(
@@ -8175,7 +8168,7 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
         const uint32_t e_p = count_nonzero_u8_avx2(erased_mask + im.K, im.M, &last_p);
         const uint32_t single_erased_idx = (e_p != 0u) ? (im.K + last_p) : last_d;
         if (e_d + e_p > im.M) {
-            throw std::invalid_argument("Regime2BTowerLCH::create_decode_plan: too many erasures");
+            return Regime2BTowerLCH::DecodePlanHandle{};
         }
 
         Regime2BTowerLCH::DecodePlanHandle handle;
@@ -8674,9 +8667,10 @@ Regime2BTowerLCH::DecodePlanHandle& Regime2BTowerLCH::DecodePlanHandle::operator
 Regime2BTowerLCH::Regime2BTowerLCH(const ScheduleConfig& config,
                                    bool use_nt_stores,
                                    LCHProfile force_profile)
-    : cfg_(config), impl_(std::make_unique<Impl>()) {
-    if (config.N == 0 || config.K == 0 || config.K > config.N || config.N > kOrder16) {
-        throw std::invalid_argument("Regime2BTowerLCH requires 1 <= K <= N <= 65536");
+    : cfg_(config), impl_(new (std::nothrow) Impl()) {
+    if (!impl_ || config.N == 0 || config.K == 0 || config.K > config.N || config.N > kOrder16) {
+        impl_.reset();
+        return;
     }
     cfg_.family = CodecFamily::Regime2B_TowerLCH;
     cfg_.M = config.N - config.K;
@@ -8695,7 +8689,7 @@ Regime2BTowerLCH::Regime2BTowerLCH(const ScheduleConfig& config,
     // Populate default PhiLCH16 ONLY when basis.dim == 0 or AlgebraicBasis was left at its
     // untouched default-constructed state (dim == 8, field_bits == 8, all basis_vectors == 0).
     // Preserve caller-supplied affine_shift; invalid custom bases (e.g. basis_vectors[0] == 0
-    // with dim > 0) flow into impl_->init() and throw std::invalid_argument.
+    // with dim > 0) flow into impl_->init() and fail closed (!init_valid()).
     if (cfg_.basis.dim == 0 ||
         (cfg_.basis.dim == 8 && cfg_.basis.field_bits == 8 && all_basis_zero)) {
         cfg_.basis.field_bits = 16;
@@ -8710,17 +8704,26 @@ Regime2BTowerLCH::Regime2BTowerLCH(const ScheduleConfig& config,
         }
     }
 
-    impl_->init(cfg_, use_nt_stores, force_profile);
+    if (!impl_->init(cfg_, use_nt_stores, force_profile)) {
+        impl_.reset();
+        return;
+    }
     set_repair_plan_vtable(&DecodePlanHandle::Impl::kRepairVtable, impl_.get());
+}
+
+bool Regime2BTowerLCH::init_valid() const noexcept {
+    return impl_ != nullptr;
 }
 
 Regime2BTowerLCH::~Regime2BTowerLCH() = default;
 
 size_t Regime2BTowerLCH::workspace_bytes(size_t shard_bytes) const noexcept {
+    if (!impl_) return kWorkspaceOverflow;
     return impl_->required_workspace_bytes(shard_bytes);
 }
 
 size_t Regime2BTowerLCH::verify_workspace_bytes(size_t shard_bytes) const noexcept {
+    if (!impl_) return kWorkspaceOverflow;
     if (cfg_.M == 0u || shard_bytes == 0u) return 0u;
     if (impl_->profile == LCHProfile::HighRate && cfg_.M == 1u) return 0u;
     const size_t v_tile_cap = compute_verify_tile_cap(
@@ -8738,6 +8741,7 @@ CodecStatus Regime2BTowerLCH::encode(const uint8_t* const* data_shards,
                                      size_t shard_bytes,
                                      CodecWorkspace& workspace,
                                      PinnedThreadPool* pool) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     if ((shard_bytes & 1u) != 0u) return CodecStatus::InvalidArguments;
     if (cfg_.M == 0 || shard_bytes == 0) return CodecStatus::Ok;
     if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
@@ -8757,15 +8761,27 @@ CodecStatus Regime2BTowerLCH::encode_prevalidated(const uint8_t* const* data_u8,
                                                   size_t shard_bytes,
                                                   CodecWorkspace& workspace,
                                                   PinnedThreadPool* pool) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     if ((shard_bytes & 1u) != 0u) return CodecStatus::InvalidArguments;
     if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
     if ((!data_u8 && !data_vp) || (!par_u8 && !par_vp)) return CodecStatus::UnsupportedConfig;
-    uint8_t* stack_par[64];
+    uint8_t* stack_par[16];
     uint8_t* const* p_ptrs = par_u8;
     if (!p_ptrs) {
         if (cfg_.M > 64u) return CodecStatus::UnsupportedConfig;
-        for (uint32_t r = 0u; r < cfg_.M; ++r) stack_par[r] = static_cast<uint8_t*>(par_vp[r]);
-        p_ptrs = stack_par;
+        if (cfg_.M <= 16u) {
+            for (uint32_t r = 0u; r < cfg_.M; ++r) stack_par[r] = static_cast<uint8_t*>(par_vp[r]);
+            p_ptrs = stack_par;
+        } else {
+            const size_t min_ws = impl_->metadata_scratch_bytes() + impl_->slab_rows() * size_t{64u};
+            if (workspace.capacity_bytes() < min_ws) return CodecStatus::WorkspaceTooSmall;
+            if (!workspace.data() || ((reinterpret_cast<uintptr_t>(workspace.data()) & uintptr_t{63u}) != 0u)) return CodecStatus::UnalignedBuffer;
+            CheckedWorkspaceLayout mlay(workspace.data(), impl_->metadata_scratch_bytes());
+            uint8_t** ws_par = mlay.alloc_array<uint8_t*>(cfg_.M);
+            if (mlay.overflow || !ws_par) return CodecStatus::WorkspaceTooSmall;
+            for (uint32_t r = 0u; r < cfg_.M; ++r) ws_par[r] = static_cast<uint8_t*>(par_vp[r]);
+            p_ptrs = ws_par;
+        }
     }
     const R2bPtrSlice d_slice{data_u8, data_u8 ? nullptr : data_vp};
     return impl_->encode_internal(d_slice, 0u, p_ptrs, nullptr, shard_bytes, workspace, pool);
@@ -8777,6 +8793,7 @@ CodecStatus Regime2BTowerLCH::decode(uint8_t* const* shards,
                                      CodecWorkspace& workspace,
                                      PinnedThreadPool* pool,
                                      DecodeMode mode) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     if ((shard_bytes & 1u) != 0u || !shards || !erased_mask) {
         return CodecStatus::InvalidArguments;
     }
@@ -8841,6 +8858,7 @@ CodecStatus Regime2BTowerLCH::verify_fused(const void* const* original_data,
                                            bool& out_match,
                                            PinnedThreadPool* pool,
                                            bool prevalidated) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     out_match = false;
     if ((shard_bytes & 1u) != 0u || !original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
@@ -8868,6 +8886,7 @@ CodecStatus Regime2BTowerLCH::encode_slice_zero_null(const void* const* data_sha
                                                      size_t slice_bytes,
                                                      CodecWorkspace& workspace,
                                                      PinnedThreadPool* pool) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     size_t slice_end = 0u;
     if ((byte_offset & 63u) != 0u || (slice_bytes & 1u) != 0u ||
         !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
@@ -8964,8 +8983,8 @@ bool Regime2BTowerLCH::lch_formal_deriv(uint8_t* slab,
 
 Regime2BTowerLCH::DecodePlanHandle Regime2BTowerLCH::create_decode_plan(
     const uint8_t* erased_mask) const {
-    if (!erased_mask) {
-        throw std::invalid_argument("Regime2BTowerLCH::create_decode_plan: null erased_mask");
+    if (!impl_ || !erased_mask) {
+        return DecodePlanHandle{};
     }
     return DecodePlanHandle::Impl::build_decode_plan(*impl_, erased_mask, /*rec_all_hint=*/true);
 }
@@ -9176,11 +9195,16 @@ bool Regime2BTowerLCH::use_nt_stores() const noexcept { return impl_->use_nt_sto
 }  // namespace avx512_backend
 
 std::unique_ptr<IErasureCodec> make_regime2b_codec_avx512(const ScheduleConfig& config) {
-    return std::make_unique<avx512_backend::Regime2BTowerLCH>(config);
+    std::unique_ptr<avx512_backend::Regime2BTowerLCH> c(
+        new (std::nothrow) avx512_backend::Regime2BTowerLCH(config));
+    if (!c || !c->init_valid()) return nullptr;
+    return c;
 }
 #else
 std::unique_ptr<IErasureCodec> make_regime2b_codec(const ScheduleConfig& config) {
-    return std::make_unique<Regime2BTowerLCH>(config);
+    std::unique_ptr<Regime2BTowerLCH> c(new (std::nothrow) Regime2BTowerLCH(config));
+    if (!c || !c->init_valid()) return nullptr;
+    return c;
 }
 #endif
 

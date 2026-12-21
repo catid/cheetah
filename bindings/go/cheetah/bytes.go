@@ -46,7 +46,7 @@ func pinByteSlice(pin *runtime.Pinner, b []byte) unsafe.Pointer {
 }
 
 // EncodeBytes performs zero-copy systematic encoding over standard Go [][]byte slices
-// (arbitrary 1-byte alignment, 0 C-heap allocs per call when reusing Scratch).
+// (arbitrary 1-byte alignment, 0 C-heap allocs per call when reusing a per-goroutine Scratch).
 func (p *Plan) EncodeBytes(data [][]byte, parity [][]byte, scratch *Scratch) error {
 	if p == nil || p.state == nil {
 		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
@@ -140,12 +140,12 @@ func (p *Plan) VerifyBytes(data [][]byte, parity [][]byte, scratch *Scratch) (bo
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return false, err
 	}
-	if r == 0 {
-		for i, s := range data {
-			if len(s) != shardBytes {
-				return false, fmt.Errorf("data[%d] len %d != %d: %w", i, len(s), shardBytes, ErrInvalidSize)
-			}
+	for i, s := range data {
+		if len(s) != shardBytes {
+			return false, fmt.Errorf("data[%d] len %d != %d: %w", i, len(s), shardBytes, ErrInvalidSize)
 		}
+	}
+	if r == 0 {
 		return false, ErrUnsupported
 	}
 
@@ -180,9 +180,6 @@ func (p *Plan) VerifyBytes(data [][]byte, parity [][]byte, scratch *Scratch) (bo
 	}()
 
 	for i, s := range data {
-		if len(s) != shardBytes {
-			return false, fmt.Errorf("data[%d] len %d != %d: %w", i, len(s), shardBytes, ErrInvalidSize)
-		}
 		origPtrs[i] = pinByteSlice(&st.pin, s)
 	}
 	for j, s := range parity {
@@ -315,7 +312,7 @@ func (p *Plan) RecoverBytes(shards [][]byte, erased []bool, flags RecoverFlags, 
 	return checkResult(rc, "cheetah_plan_recover")
 }
 
-// LocateBytesInto performs zero-allocation read-only error location over Go [][]byte slices into dst.
+// LocateBytesInto performs read-only error location over Go [][]byte slices, writing indices into dst.
 func (p *Plan) LocateBytesInto(shards [][]byte, erased []bool, dst []uint32, scratch *Scratch) (LocateSummary, error) {
 	if p == nil || p.state == nil {
 		return LocateSummary{}, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
@@ -443,7 +440,10 @@ func (p *Plan) LocateBytesInto(shards [][]byte, erased []bool, dst []uint32, scr
 	}, nil
 }
 
-// LocateBytes performs read-only error location over Go [][]byte slices (backed by Scratch when non-nil).
+// LocateBytes performs read-only error location over Go [][]byte slices.
+//
+// Warning: When scratch != nil, LocateReport.ErrorIndices aliases scratch's internal buffer and is
+// overwritten by subsequent Locate*/Correct* calls on the same Scratch.
 func (p *Plan) LocateBytes(shards [][]byte, erased []bool, scratch *Scratch) (LocateReport, error) {
 	if p == nil || p.state == nil {
 		return LocateReport{}, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
@@ -493,6 +493,9 @@ func (p *Plan) LocateBytes(shards [][]byte, erased []bool, scratch *Scratch) (Lo
 }
 
 // CorrectBytes performs joint errors-and-erasures correction over Go [][]byte slices.
+//
+// Warning: When scratch != nil, LocateReport.ErrorIndices aliases scratch's internal buffer and is
+// overwritten by subsequent Locate*/Correct* calls on the same Scratch.
 func (p *Plan) CorrectBytes(shards [][]byte, erased []bool, flags CorrectFlags, scratch *Scratch) (LocateReport, error) {
 	if p == nil || p.state == nil {
 		return LocateReport{}, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
@@ -508,12 +511,9 @@ func (p *Plan) CorrectBytes(shards [][]byte, erased []bool, flags CorrectFlags, 
 	if len(shards) != n || (len(erased) != 0 && len(erased) != n) {
 		return LocateReport{}, fmt.Errorf("shards/erased len != %d: %w", n, ErrInvalidCounts)
 	}
-	allowed := CorrectAll | CorrectCollaborativeIRS | CorrectFlagPrevalidated
-	if (flags &^ allowed) != 0 {
-		return LocateReport{}, fmt.Errorf("invalid correct flags 0x%x: %w", uint32(flags), ErrInvalidArgument)
-	}
 
-	// Unified C-5 preflight order:
+	// Mirror native C cheetah_plan_correct C-5 precedence:
+	// (1) Validate present shard sizes/granularity BEFORE flags!
 	shardBytes := -1
 	missing := 0
 	for i := 0; i < n; i++ {
@@ -530,6 +530,10 @@ func (p *Plan) CorrectBytes(shards [][]byte, erased []bool, flags CorrectFlags, 
 				return LocateReport{}, fmt.Errorf("shards[%d] len %d != %d: %w", i, sl, shardBytes, ErrInvalidSize)
 			}
 		}
+	}
+	allowed := CorrectAll | CorrectCollaborativeIRS | CorrectFlagPrevalidated
+	if (flags &^ allowed) != 0 {
+		return LocateReport{}, fmt.Errorf("invalid correct flags 0x%x: %w", uint32(flags), ErrInvalidArgument)
 	}
 	if missing > r {
 		return LocateReport{}, ErrNeedMoreData
@@ -656,10 +660,8 @@ func (p *Plan) UpdateParityBytes(updates []ParityUpdate, parity [][]byte, scratc
 	if len(parity) != r {
 		return fmt.Errorf("parity count %d != %d: %w", len(parity), r, ErrInvalidCounts)
 	}
-	if len(updates) > k {
-		return fmt.Errorf("updates count %d > %d: %w", len(updates), k, ErrInvalidArgument)
-	}
 
+	// Mirror native C cheetah_plan_update_parity C-5 precedence: shardBytes BEFORE len(updates) > k.
 	var shardBytes int
 	switch {
 	case len(updates) > 0:
@@ -671,6 +673,22 @@ func (p *Plan) UpdateParityBytes(updates []ParityUpdate, parity [][]byte, scratc
 	}
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
+	}
+	for i, u := range updates {
+		if len(u.NewData) != shardBytes {
+			return fmt.Errorf("update[%d] NewData len %d != %d: %w", i, len(u.NewData), shardBytes, ErrInvalidSize)
+		}
+		if u.OldData != nil && len(u.OldData) != shardBytes {
+			return fmt.Errorf("update[%d] OldData len %d != %d: %w", i, len(u.OldData), shardBytes, ErrInvalidSize)
+		}
+	}
+	for j, s := range parity {
+		if len(s) != shardBytes {
+			return fmt.Errorf("parity[%d] len %d != %d: %w", j, len(s), shardBytes, ErrInvalidSize)
+		}
+	}
+	if len(updates) > k {
+		return fmt.Errorf("updates count %d > %d: %w", len(updates), k, ErrInvalidArgument)
 	}
 
 	st, isTemp, err := acquireScratch(scratch)
@@ -707,14 +725,8 @@ func (p *Plan) UpdateParityBytes(updates []ParityUpdate, parity [][]byte, scratc
 		if u.OriginalIndex >= p.state.k {
 			return fmt.Errorf("update[%d] index %d >= %d: %w", i, u.OriginalIndex, k, ErrInvalidArgument)
 		}
-		if len(u.NewData) != shardBytes {
-			return fmt.Errorf("update[%d] NewData len %d != %d: %w", i, len(u.NewData), shardBytes, ErrInvalidSize)
-		}
 		var oldPtr unsafe.Pointer
 		if u.OldData != nil {
-			if len(u.OldData) != shardBytes {
-				return fmt.Errorf("update[%d] OldData len %d != %d: %w", i, len(u.OldData), shardBytes, ErrInvalidSize)
-			}
 			oldPtr = pinByteSlice(&st.pin, u.OldData)
 		}
 		newPtr := pinByteSlice(&st.pin, u.NewData)
@@ -725,9 +737,6 @@ func (p *Plan) UpdateParityBytes(updates []ParityUpdate, parity [][]byte, scratc
 		}
 	}
 	for j, s := range parity {
-		if len(s) != shardBytes {
-			return fmt.Errorf("parity[%d] len %d != %d: %w", j, len(s), shardBytes, ErrInvalidSize)
-		}
 		parPtrs[j] = pinByteSlice(&st.pin, s)
 	}
 

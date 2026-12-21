@@ -3,7 +3,7 @@
 
 Usage:
     python3 examples/file_protect.py demo
-    python3 examples/file_protect.py encode <input_file> <shard_dir> [-k 16] [-r 4]
+    python3 examples/file_protect.py encode <input_file> <shard_dir> [-k 16] [-r 4] [-e AUTO]
     python3 examples/file_protect.py verify <shard_dir>
     python3 examples/file_protect.py heal   <shard_dir> <output_file>
 """
@@ -11,82 +11,231 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple, Union
 
 import cheetah_rs as cheetah
+
+MANIFEST_NAME = "manifest.json"
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(f"file_protect check failed: {message}")
 
 
 def _shard_path(shard_dir: Path, kind: str, idx: int) -> Path:
     return shard_dir / f"{kind}_{idx:04d}.chk"
 
 
-def _atomic_write_bytes(dest: Path, payload: bytes) -> None:
+def _atomic_rename_noreplace(src: Path, dst: Path) -> None:
+    """Atomically rename src -> dst without replacing any existing path (even an
+    empty directory). Fail-closed on POSIX if kernel exclusive rename is unavailable."""
+    if os.name == "nt":
+        # On Windows, os.rename (MoveFileW) fails with FileExistsError if dst exists.
+        os.rename(src, dst)
+        return
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is None:
+            raise OSError(errno.ENOSYS, "renameat2(RENAME_NOREPLACE) is unavailable on this libc")
+        renameat2.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        renameat2.restype = ctypes.c_int
+        at_fdcwd = -100
+        rename_noreplace = 1
+        rc = renameat2(at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dst), rename_noreplace)
+        if rc == 0:
+            return
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        renamex_np = getattr(libc, "renamex_np", None)
+        if renamex_np is None:
+            raise OSError(errno.ENOSYS, "renamex_np(RENAME_EXCL) is unavailable on this libc")
+        renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        renamex_np.restype = ctypes.c_int
+        rename_excl = 0x00000004
+        rc = renamex_np(os.fsencode(src), os.fsencode(dst), rename_excl)
+        if rc == 0:
+            return
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+    raise OSError(errno.ENOSYS, f"exclusive atomic rename is unsupported on {sys.platform}")
+
+
+def _atomic_write_bytes(dest: Path, payload: bytes, *, allow_replace: bool = True) -> None:
+    if dest.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {dest}")
+    if not allow_replace and dest.exists():
+        raise ValueError(f"refusing to overwrite existing destination path: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
-    tmp.write_bytes(payload)
-    os.replace(tmp, dest)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+        if allow_replace:
+            os.replace(tmp_path, dest)
+        else:
+            try:
+                _atomic_rename_noreplace(tmp_path, dest)
+            except OSError as exc:
+                raise ValueError(
+                    f"destination path {dest} already exists or could not be published exclusively"
+                ) from exc
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
-def cmd_encode(input_file: Path, shard_dir: Path, k: int, r: int) -> None:
-    raw = input_file.read_bytes()
-    plan = cheetah.Plan(k, r)
+def _read_regular_file(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"expected regular non-symlink file: {path}")
+    return path.read_bytes()
+
+
+def cmd_encode(
+    input_file: Path,
+    shard_dir: Path,
+    k: int,
+    r: int,
+    *,
+    engine: Union[cheetah.Engine, str] = cheetah.Engine.AUTO,
+) -> None:
+    if k < 1 or r < 0 or k + r > cheetah.MAX_SHARDS:
+        raise ValueError(
+            f"invalid counts k={k}, r={r} (require k >= 1, r >= 0, k + r <= {cheetah.MAX_SHARDS})"
+        )
+    if shard_dir.is_symlink() or shard_dir.exists():
+        raise ValueError(
+            f"destination path {shard_dir} already exists (provide a new directory path for each stripe)"
+        )
+
+    raw = _read_regular_file(input_file)
+    resolved_eng = (
+        cheetah.parse_wire_engine_name(engine, k, r) if isinstance(engine, str) else engine
+    )
+    plan = cheetah.Plan(k, r, engine=resolved_eng)
     data_shards, orig_len = cheetah.split_bytes(raw, k=k, granularity=plan.granularity)
     shard_bytes = len(data_shards[0])
     parity_shards = plan.encode(data_shards)
 
-    shard_dir.mkdir(parents=True, exist_ok=True)
-    for i, s in enumerate(data_shards):
-        _atomic_write_bytes(_shard_path(shard_dir, "data", i), s)
-    for j, s in enumerate(parity_shards):
-        _atomic_write_bytes(_shard_path(shard_dir, "parity", j), s)
+    shard_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Stage the full stripe + manifest in a sibling directory, then publish in one exclusive atomic rename.
+    stage_dir = Path(
+        tempfile.mkdtemp(prefix=f".{shard_dir.name}.stage.", dir=str(shard_dir.parent))
+    )
+    try:
+        for i, s in enumerate(data_shards):
+            _atomic_write_bytes(_shard_path(stage_dir, "data", i), s, allow_replace=False)
+        for j, s in enumerate(parity_shards):
+            _atomic_write_bytes(_shard_path(stage_dir, "parity", j), s, allow_replace=False)
 
-    manifest = {
-        "k": k,
-        "r": r,
-        "shard_bytes": shard_bytes,
-        "original_length": orig_len,
-        "engine": plan.engine.name,
-    }
-    _atomic_write_bytes(shard_dir / "manifest.json", json.dumps(manifest, indent=2).encode("utf-8"))
-    print(f"Encoded {orig_len:,} B -> {k}+{r} x {shard_bytes} B shards in {shard_dir}")
+        manifest = {
+            "k": k,
+            "r": r,
+            "shard_bytes": shard_bytes,
+            "original_length": orig_len,
+            "engine": plan.engine.name,
+            "engine_detail": plan.engine_detail,
+        }
+        _atomic_write_bytes(
+            stage_dir / MANIFEST_NAME,
+            (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+            allow_replace=False,
+        )
+
+        try:
+            _atomic_rename_noreplace(stage_dir, shard_dir)
+        except OSError as exc:
+            raise ValueError(
+                f"destination path {shard_dir} already exists or could not be published atomically"
+            ) from exc
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+    print(
+        f"Encoded {orig_len:,} B -> {k}+{r} x {shard_bytes} B shards in {shard_dir} "
+        f"({plan.engine.name} / {plan.engine_detail})"
+    )
 
 
-def _load_stripe(shard_dir: Path):
-    manifest = json.loads((shard_dir / "manifest.json").read_text(encoding="utf-8"))
+def _load_stripe(
+    shard_dir: Path,
+) -> Tuple[int, int, int, int, cheetah.Plan, List[Optional[bytes]], List[bool]]:
+    if shard_dir.is_symlink() or not shard_dir.is_dir():
+        raise ValueError(f"invalid shard directory: {shard_dir}")
+    manifest_raw = _read_regular_file(shard_dir / MANIFEST_NAME)
+    manifest = json.loads(manifest_raw.decode("utf-8"))
     k = int(manifest["k"])
     r = int(manifest["r"])
     sb = int(manifest["shard_bytes"])
     orig_len = int(manifest["original_length"])
+    engine_raw = str(manifest.get("engine", "AUTO"))
+
+    if k < 1 or r < 0 or k + r > cheetah.MAX_SHARDS:
+        raise ValueError(f"manifest has invalid counts: k={k}, r={r}")
+    if sb <= 0:
+        raise ValueError(f"manifest has invalid shard_bytes: {sb}")
+
+    engine = cheetah.parse_wire_engine_name(engine_raw, k, r)
+    plan = cheetah.Plan(k, r, engine=engine)
+    if (sb % plan.granularity) != 0:
+        raise ValueError(
+            f"manifest shard_bytes={sb} is not a multiple of engine {plan.engine.name} granularity={plan.granularity}"
+        )
+    if orig_len < 0 or orig_len > k * sb:
+        raise ValueError(f"manifest has invalid original_length: {orig_len} (max {k * sb})")
+
     shards: List[Optional[bytes]] = []
     erased: List[bool] = []
 
+    def _read_shard(path: Path) -> None:
+        if not path.exists() and not path.is_symlink():
+            shards.append(None)
+            erased.append(True)
+            return
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"refusing non-regular or symlink shard path: {path}")
+        raw = path.read_bytes()
+        if len(raw) != sb:
+            # Treat truncated/size-corrupted shard as erased so MDS recovery can heal it.
+            shards.append(None)
+            erased.append(True)
+            return
+        shards.append(raw)
+        erased.append(False)
+
     for i in range(k):
-        p = _shard_path(shard_dir, "data", i)
-        if p.is_file() and p.stat().st_size == sb:
-            shards.append(p.read_bytes())
-            erased.append(False)
-        else:
-            shards.append(None)
-            erased.append(True)
+        _read_shard(_shard_path(shard_dir, "data", i))
     for j in range(r):
-        p = _shard_path(shard_dir, "parity", j)
-        if p.is_file() and p.stat().st_size == sb:
-            shards.append(p.read_bytes())
-            erased.append(False)
-        else:
-            shards.append(None)
-            erased.append(True)
-    return k, r, sb, orig_len, shards, erased
+        _read_shard(_shard_path(shard_dir, "parity", j))
+    return k, r, sb, orig_len, plan, shards, erased
 
 
 def cmd_verify(shard_dir: Path) -> int:
-    k, r, _sb, _orig_len, shards, erased = _load_stripe(shard_dir)
-    plan = cheetah.Plan(k, r)
+    k, _r, _sb, _orig_len, plan, shards, erased = _load_stripe(shard_dir)
     if not any(erased):
         data_s = [s for s in shards[:k] if s is not None]
         par_s = [s for s in shards[k:] if s is not None]
@@ -102,23 +251,46 @@ def cmd_verify(shard_dir: Path) -> int:
 
 
 def cmd_heal(shard_dir: Path, output_file: Path) -> None:
-    k, r, _sb, orig_len, shards, erased = _load_stripe(shard_dir)
-    plan = cheetah.Plan(k, r)
+    if output_file.is_symlink() or output_file.exists():
+        raise ValueError(
+            f"refusing to overwrite existing or symlink output_file: {output_file}"
+        )
+    if shard_dir.is_symlink() or not shard_dir.is_dir():
+        raise ValueError(f"invalid shard directory: {shard_dir}")
+    resolved_dir = shard_dir.resolve()
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    resolved_out = output_file.parent.resolve() / output_file.name
+    if resolved_out == resolved_dir or resolved_dir in resolved_out.parents:
+        raise ValueError(
+            f"output_file ({output_file}) must not collide with shard directory ({shard_dir})"
+        )
+
+    k, r, _sb, orig_len, plan, shards, erased = _load_stripe(shard_dir)
     repaired_shards, rep = plan.correct(shards, erased, flags=cheetah.CorrectFlags.ALL)
-    repaired_data = [s for s in repaired_shards[:k] if s is not None]
+    repaired_data: List[bytes] = []
+    for i in range(k):
+        s_i = repaired_shards[i]
+        if s_i is None:
+            raise RuntimeError(f"missing repaired data shard {i}")
+        repaired_data.append(s_i)
     restored = cheetah.join_bytes(repaired_data, orig_len)
+
+    # Write output file exclusively first so an output path collision never mutates shard_dir.
+    _atomic_write_bytes(output_file, restored, allow_replace=False)
 
     for i in range(k):
         if erased[i] or i in rep.error_indices:
-            assert repaired_shards[i] is not None
-            _atomic_write_bytes(_shard_path(shard_dir, "data", i), repaired_shards[i])
+            s_i = repaired_shards[i]
+            if s_i is None:
+                raise RuntimeError(f"missing repaired data shard {i}")
+            _atomic_write_bytes(_shard_path(shard_dir, "data", i), s_i)
     for j in range(r):
         idx = k + j
         if erased[idx] or idx in rep.error_indices:
-            if repaired_shards[idx] is not None:
-                _atomic_write_bytes(_shard_path(shard_dir, "parity", j), repaired_shards[idx])
+            s_p = repaired_shards[idx]
+            if s_p is not None:
+                _atomic_write_bytes(_shard_path(shard_dir, "parity", j), s_p)
 
-    _atomic_write_bytes(output_file, restored)
     print(
         f"Healed {rep.num_erasures} erasure(s) + {rep.num_errors} silent error(s) "
         f"{list(rep.error_indices)} -> wrote {len(restored):,} bytes to {output_file}"
@@ -139,7 +311,7 @@ def run_demo() -> None:
     shard_bytes = len(data_shards[0])
 
     parity = plan.encode(data_shards)
-    assert plan.verify(data_shards, parity) is True
+    _require(plan.verify(data_shards, parity) is True, "demo intact stripe verify failed")
     print(
         f"[PASS] encode + verify {orig_len:,}B as {k}+{r} x {shard_bytes}B "
         f"({plan.engine_detail}, {plan.isa.name})"
@@ -150,7 +322,7 @@ def run_demo() -> None:
     for idx in (0, 5, 15):
         shards[idx] = None
     recovered = plan.recover(shards)
-    assert cheetah.join_bytes(recovered, orig_len) == payload
+    _require(cheetah.join_bytes(recovered, orig_len) == payload, "demo erasure recover mismatch")
     print("[PASS] erasure recover reconstructed 3 missing shards bit-exact")
 
     # Inject 2 silent corruptions + 2 erasures (2*2 + 2 = 6 <= R)
@@ -165,13 +337,18 @@ def run_demo() -> None:
     damaged[k] = None
 
     report = plan.locate(damaged)
-    assert report.error_indices == (2, k + 1) and report.num_erasures == 2
+    _require(
+        report.error_indices == (2, k + 1) and report.num_erasures == 2,
+        f"demo locate unexpected report: {report}",
+    )
     healed_all, report2 = plan.correct(damaged, flags=cheetah.CorrectFlags.ALL)
-    assert report2 == report
+    _require(report2 == report, f"demo correct report mismatch: {report2} != {report}")
     healed_d = [s for s in healed_all[:k] if s is not None]
-    assert cheetah.join_bytes(healed_d, orig_len) == payload
-    assert healed_all[k:] == parity
-    print(f"[PASS] located & self-healed errors={list(report.error_indices)} + {report.num_erasures} erasures")
+    _require(cheetah.join_bytes(healed_d, orig_len) == payload, "demo self-healed data mismatch")
+    _require(healed_all[k:] == parity, "demo self-healed parity mismatch")
+    print(
+        f"[PASS] located & self-healed errors={list(report.error_indices)} + {report.num_erasures} erasures"
+    )
 
     # Zero-copy AlignedBuffer + reusable Scratch throughput snippet
     z_k, z_r, z_sb = 16, 4, 65536
@@ -202,6 +379,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_enc.add_argument("shard_dir", type=Path)
     p_enc.add_argument("-k", type=int, default=16)
     p_enc.add_argument("-r", type=int, default=4)
+    p_enc.add_argument("-e", "--engine", type=str, default="AUTO")
 
     p_ver = sub.add_parser("verify", help="Verify shard integrity or locate corrupted shards")
     p_ver.add_argument("shard_dir", type=Path)
@@ -215,7 +393,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_demo()
         return 0
     if args.cmd == "encode":
-        cmd_encode(args.input_file, args.shard_dir, args.k, args.r)
+        cmd_encode(args.input_file, args.shard_dir, args.k, args.r, engine=args.engine)
         return 0
     if args.cmd == "verify":
         return cmd_verify(args.shard_dir)

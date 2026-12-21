@@ -234,8 +234,9 @@ def _extract_arm64_q_stack_access(
     if has_p:
         slot_base = f"{base}_pl" if (is_mul_vl and disp != 0) else f"{base}_p"
         slots = [(slot_base, disp)]
-    elif has_z and is_mul_vl and disp != 0:
-        slots = [(f"{base}_vl", disp)]
+    elif has_z:
+        slot_base = f"{base}_z_vl" if (is_mul_vl and disp != 0) else f"{base}_z"
+        slots = [(slot_base, disp)]
     elif has_q and low_mnem in ("stp", "ldp"):
         q_regs = ARM64_QREG_RE.findall(ops)
         slots = [(base, disp), (base, disp + 16)] if len(q_regs) >= 2 else [(base, disp)]
@@ -622,7 +623,19 @@ def analyze_disassembly_stats(
 
             w_slots: Set[Tuple[str, int]] = set()
             r_slots: Set[Tuple[str, int]] = set()
+            preheader_sve_w_slots: Set[Tuple[str, int]] = set()
+            inloop_sve_slots: Set[Tuple[str, int]] = set()
             candidates: List[Tuple[int, str, str, List[Tuple[str, int]], str]] = []
+
+            if arch == "arm64":
+                for a_pre, mn_pre, ops_pre in fn_insns:
+                    if a_pre >= lo:
+                        break
+                    acc_pre = _extract_arm64_q_stack_access(mn_pre, ops_pre, allow_fp=uses_frame_ptr)
+                    if acc_pre is not None and acc_pre[0] == "W":
+                        for sl_pre in acc_pre[1]:
+                            if sl_pre[0].endswith(("_z", "_z_vl", "_p", "_pl")):
+                                preheader_sve_w_slots.add(sl_pre)
 
             for a, mn, ops in fn_insns:
                 if not (lo <= a <= hi):
@@ -645,9 +658,11 @@ def analyze_disassembly_stats(
                                 w_slots.add(sl)
                             else:
                                 r_slots.add(sl)
+                            if sl[0].endswith(("_z", "_z_vl", "_p", "_pl")):
+                                inloop_sve_slots.add(sl)
                         candidates.append((a, mn, ops, sls, rw))
 
-            spilled_slots = w_slots & r_slots
+            spilled_slots = (w_slots & r_slots) | inloop_sve_slots | (preheader_sve_w_slots & r_slots)
             if not spilled_slots:
                 continue
 
@@ -1890,6 +1905,18 @@ _arm_macho_spill_loop:
     sym_arm_txt = "_arm:\n 0: str q6, [sp, #0x20]\n 4: ldr q7, [sp, #0x20]\n 8: subs x0, x0, #0x1\n c: b.ne _arm\n 10: ret\n"
     if len(analyze_disassembly_text(sym_arm_txt, "sym_arm.o", arch_hint="arm64")) != 2:
         raise AssertionError("Self-test #9f (raw text b.ne _arm symbolic loop) failed")
+    sve_prehdr_txt = (
+        "0000000000000000 <tower32_scale>:\n"
+        " 0: e58043e0\tstr z0, [sp, #1, mul vl]\n"
+        " 4: e58043e1\tstr z1, [sp]\n"
+        " 8: 858043e7\tldr z7, [sp, #1, mul vl]\n"
+        " c: 858043e6\tldr z6, [sp]\n"
+        " 10: f1000400\tsubs x0, x0, #0x1\n"
+        " 14: 54ffffa1\tb.ne 8 <tower32_scale+0x8>\n"
+        " 18: d65f03c0\tret\n"
+    )
+    if len(analyze_disassembly_text(sve_prehdr_txt, "sve_prehdr.o", arch_hint="arm64")) != 2:
+        raise AssertionError("Self-test #9h (preheader SVE str z + in-loop ldr z [sp, #k, mul vl]) failed")
     sym_x86_txt = "_x86:\n 0: 62 f1 fe 48 7f 44 24 01\tvmovdqu64 %zmm0, 0x40(%rsp)\n 8: 62 f1 fe 48 6f 4c 24 01\tvmovdqu64 0x40(%rsp), %zmm1\n 10: 48 ff c9\tdecq %rcx\n 13: 75 eb\tjne _x86\n 15: c3\tretq\n"
     if len(analyze_disassembly_text(sym_x86_txt, "sym_x86.o", arch_hint="x86_64")) != 2:
         raise AssertionError("Self-test #9g (raw text jne _x86 symbolic loop) failed")

@@ -370,6 +370,7 @@ fn new_group_build(
     if is_msvc_cl || is_clang_cl {
         b.flag("/std:c++20");
         b.flag("/GL-");
+        b.flag("/GR-");
         b.flag("/EHsc");
         b.flag("/W4");
         b.flag("/wd4324");
@@ -378,6 +379,8 @@ fn new_group_build(
         }
     } else {
         b.flag("-std=c++20");
+        b.flag("-fno-exceptions");
+        b.flag("-fno-rtti");
         b.flag("-fno-lto");
         b.flag("-fvisibility=hidden");
         b.flag("-Wall");

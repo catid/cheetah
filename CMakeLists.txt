@@ -1189,7 +1189,7 @@ if(NOT _cheetah_pgo_mode STREQUAL "OFF")
 endif()
 
 # ----------------------------------------------------------------------------
-# Exact Public C ABI Symbol Allowlist (38 CHEETAH_EXPORT functions: 33 CHEETAH_1.0 + 5 CHEETAH_1.1)
+# Exact Public C ABI Symbol Allowlist (27 CHEETAH_EXPORT functions in CHEETAH_2.0)
 # ----------------------------------------------------------------------------
 set(_cheetah_exported_symbols
     cheetah_detected_isa
@@ -1353,13 +1353,21 @@ if(MSVC)
     target_compile_options(cheetah
         PRIVATE
             ${CHEETAH_WARN_FLAGS}
+            /GR-
             $<$<CONFIG:Release>:/O2>
             $<$<CONFIG:RelWithDebInfo>:/O2>
     )
 else()
+    set(_cheetah_no_rtti_flags -fno-rtti)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND "${CMAKE_CXX_FLAGS}" MATCHES "fsanitize=[^ ]*(undefined|vptr)")
+        list(APPEND _cheetah_no_rtti_flags -fno-sanitize=vptr)
+    endif()
     target_compile_options(cheetah
         PRIVATE
             ${CHEETAH_WARN_FLAGS}
+            -fno-exceptions
+            ${_cheetah_no_rtti_flags}
+            -fno-lto
             $<$<CONFIG:Release>:-O3>
             $<$<CONFIG:RelWithDebInfo>:-O3>
     )
@@ -1490,9 +1498,9 @@ if(CHEETAH_BUILD_TESTS OR _cheetah_want_pgo_train)
             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal
         )
         if(MSVC)
-            target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:/O2> $<$<CONFIG:RelWithDebInfo>:/O2>)
+            target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} /GR- $<$<CONFIG:Release>:/O2> $<$<CONFIG:RelWithDebInfo>:/O2>)
         else()
-            target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} $<$<CONFIG:Release>:-O3> $<$<CONFIG:RelWithDebInfo>:-O3>)
+            target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} -fno-exceptions ${_cheetah_no_rtti_flags} -fno-lto $<$<CONFIG:Release>:-O3> $<$<CONFIG:RelWithDebInfo>:-O3>)
         endif()
         if(_cheetah_pgo_active)
             target_compile_options(cheetah_internal_static PRIVATE -fno-lto)
@@ -1522,6 +1530,7 @@ if(CHEETAH_BUILD_TESTS OR _cheetah_want_pgo_train)
         if(MSVC)
             target_compile_options(${target_name} PRIVATE
                 ${CHEETAH_WARN_FLAGS}
+                /GR-
                 ${CHEETAH_X86_BASELINE_TARGET_FLAGS}
                 $<$<CONFIG:Release>:/O2>
                 $<$<CONFIG:RelWithDebInfo>:/O2>
@@ -1529,6 +1538,7 @@ if(CHEETAH_BUILD_TESTS OR _cheetah_want_pgo_train)
         else()
             target_compile_options(${target_name} PRIVATE
                 ${CHEETAH_WARN_FLAGS}
+                ${_cheetah_no_rtti_flags}
                 ${CHEETAH_X86_BASELINE_TARGET_FLAGS}
                 $<$<CONFIG:Release>:-O3>
                 $<$<CONFIG:RelWithDebInfo>:-O3>

@@ -180,10 +180,9 @@ const cheetah_core::r2b32::R2B32KernelTable* select_best_r2b32_kt() noexcept {
     if (isa == CHEETAH_ISA_AVX2) return cheetah_core::portable::get_portable_kernels_avx2().r2b32;
     if (isa == CHEETAH_ISA_SSSE3) return cheetah_core::portable::get_portable_kernels_ssse3().r2b32;
 #endif
-#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
-    if (isa == CHEETAH_ISA_NEON) return cheetah_core::portable::get_portable_kernels_neon().r2b32;
-#endif
-    (void)isa;
+    if (const auto* pkt = cheetah_core::portable::get_portable_kernels_for_isa(isa)) {
+        if (pkt->r2b32 != nullptr) return pkt->r2b32;
+    }
     return cheetah_core::portable::get_portable_kernels_scalar().r2b32;
 }
 
@@ -288,8 +287,116 @@ void test_minilch_spillover_capped_all_widths(const cheetah_core::r2b32::R2B32Ke
             CHECK(std::memcmp(rp_ref_u8[lp[i]], op_out.data() + static_cast<size_t>(i) * S, S) == 0);
         }
     }
-    std::printf("[PASS] Internal PhiLCH32 capped Mini-LCH spillover (parent=131072, 1T..%uT encode/verify/decode)\n",
+    std::printf("[PASS] Internal PhiLCH32 capped HighRate Mini-LCH spillover (parent=131072, 1T..%uT encode/verify/decode)\n",
                 max_w);
+
+    // C-1 LowRate MiniLCH spillover (K=550 < R=1400, parent=2048, T=1024, d=474 > 32, bulk_r=1024,
+    // spillover_par=[1024..1399]) across 1T..max_w (incl. odd 3T, 5T, 7T), verified bit-exact vs Scalar!
+    {
+        const uint32_t K_lr = 550u;
+        const uint32_t R_lr = 1400u;
+        const uint32_t N_lr = K_lr + R_lr;
+        const size_t S_lr = 196u;  // Non-64B multiple of 4 (packet=128 + 68 B compact tail!)
+        cheetah::AlignedBuffer lr_orig(static_cast<size_t>(K_lr) * S_lr);
+        cheetah::AlignedBuffer lr_ref_par(static_cast<size_t>(R_lr) * S_lr);
+        cheetah::AlignedBuffer lr_cur_par(static_cast<size_t>(R_lr) * S_lr);
+        for (uint32_t i = 0u; i < K_lr; ++i) {
+            uint8_t* p = lr_orig.data() + static_cast<size_t>(i) * S_lr;
+            for (size_t b = 0u; b < S_lr; ++b) {
+                const uint32_t mix = (i * 2654435761u) ^ (static_cast<uint32_t>(b) * 2246822519u) ^ 0xC10CA7E0u;
+                p[b] = static_cast<uint8_t>((mix >> ((b & 3u) * 8u)) & 0xFFu);
+            }
+        }
+        std::vector<const uint8_t*> lr_op_u8(K_lr);
+        std::vector<const void*> lr_op_vp(K_lr);
+        std::vector<uint8_t*> lr_rp_ref(R_lr), lr_rp_cur(R_lr);
+        std::vector<const void*> lr_crp(R_lr);
+        for (uint32_t i = 0u; i < K_lr; ++i) {
+            lr_op_u8[i] = lr_orig.data() + static_cast<size_t>(i) * S_lr;
+            lr_op_vp[i] = lr_op_u8[i];
+        }
+        for (uint32_t r = 0u; r < R_lr; ++r) {
+            lr_rp_ref[r] = lr_ref_par.data() + static_cast<size_t>(r) * S_lr;
+            lr_rp_cur[r] = lr_cur_par.data() + static_cast<size_t>(r) * S_lr;
+            lr_crp[r] = lr_rp_ref[r];
+        }
+
+        // Compute authoritative 1T Scalar reference parity first
+        const auto* scalar_kt = cheetah_core::portable::get_portable_kernels_scalar().r2b32;
+        cheetah_core::ScheduleConfig sc_lr_ref = cheetah_core::make_regime2b32_config(N_lr, K_lr, 1u, 4096u);
+        cheetah_core::Regime2BTowerLCH32 ref_lr_codec(sc_lr_ref, scalar_kt, /*allow_parent_bump=*/false,
+                                                      /*max_capacity=*/2048u);
+        CHECK(ref_lr_codec.profile() == cheetah_core::PhiLCH32Profile::LowRate);
+        CHECK(ref_lr_codec.parent_size() == 2048u && ref_lr_codec.block_size() == 1024u);
+        CHECK(ref_lr_codec.has_spillover());
+        CHECK(ref_lr_codec.spillover_mode() == cheetah_core::PhiLCH32SpilloverMode::MiniLCH);
+        cheetah_core::CodecWorkspace ref_lr_ws;
+        ref_lr_ws.ensure(ref_lr_codec.workspace_bytes(S_lr), false, false);
+        CHECK(ref_lr_codec.encode(lr_op_u8.data(), lr_rp_ref.data(), S_lr, ref_lr_ws, nullptr) ==
+              cheetah_core::CodecStatus::Ok);
+
+        // Mixed erasures spanning data + bulk parities (< 1024) + spillover parities ([1024..1399])!
+        const uint32_t lr_ld[6] = {0u, 1u, 63u, 255u, 511u, 549u};
+        const uint32_t lr_lp[6] = {0u, 511u, 1023u, 1024u, 1200u, 1399u};
+        cheetah::AlignedBuffer lr_od(6u * S_lr), lr_op(6u * S_lr);
+        std::vector<uint8_t*> lr_shards(N_lr, nullptr);
+        std::vector<uint8_t> lr_erased(N_lr, 0u);
+
+        for (uint32_t eff_nt = 1u; eff_nt <= max_w; ++eff_nt) {
+            cheetah_core::ScheduleConfig sc_lr = cheetah_core::make_regime2b32_config(N_lr, K_lr, eff_nt, 4096u);
+            cheetah_core::Regime2BTowerLCH32 lr_codec(sc_lr, kt, /*allow_parent_bump=*/false, /*max_capacity=*/2048u);
+            CHECK(lr_codec.profile() == cheetah_core::PhiLCH32Profile::LowRate);
+            CHECK(lr_codec.has_spillover());
+            CHECK(lr_codec.spillover_mode() == cheetah_core::PhiLCH32SpilloverMode::MiniLCH);
+
+            std::unique_ptr<cheetah_core::PinnedThreadPool> pool;
+            if (eff_nt > 1u) {
+                const auto cpus = eff_topo.select_cpus(
+                    static_cast<int>(eff_nt), cheetah_core::PinningPolicy::PhysicalPackedByCcd);
+                if (cpus.size() > 1u) {
+                    pool = std::make_unique<cheetah_core::PinnedThreadPool>(
+                        cpus, &eff_topo, /*pin_caller_thread=*/false);
+                }
+            }
+            cheetah_core::CodecWorkspace lr_ws;
+            lr_ws.ensure(std::max(lr_codec.workspace_bytes(S_lr), lr_codec.verify_workspace_bytes(S_lr)),
+                         false, false);
+
+            std::memset(lr_cur_par.data(), 0xCC, lr_cur_par.size());
+            CHECK(lr_codec.encode(lr_op_u8.data(), lr_rp_cur.data(), S_lr, lr_ws, pool.get()) ==
+                  cheetah_core::CodecStatus::Ok);
+            CHECK(std::memcmp(lr_cur_par.data(), lr_ref_par.data(), lr_ref_par.size()) == 0);
+
+            bool match = false;
+            CHECK(lr_codec.verify_fused(lr_op_vp.data(), lr_crp.data(), S_lr, lr_ws, match, pool.get()) ==
+                  cheetah_core::CodecStatus::Ok && match);
+            // Corrupt a spillover parity byte (r = 1399 >= bulk_r = 1024) -> verify_fused must detect mismatch!
+            lr_ref_par.data()[1399u * S_lr + (S_lr - 1u)] ^= 0x80u;
+            CHECK(lr_codec.verify_fused(lr_op_vp.data(), lr_crp.data(), S_lr, lr_ws, match, pool.get()) ==
+                  cheetah_core::CodecStatus::Ok && !match);
+            lr_ref_par.data()[1399u * S_lr + (S_lr - 1u)] ^= 0x80u;
+
+            std::memset(lr_od.data(), 0x5A, lr_od.size());
+            std::memset(lr_op.data(), 0xA5, lr_op.size());
+            std::fill(lr_erased.begin(), lr_erased.end(), uint8_t{0u});
+            for (uint32_t i = 0u; i < K_lr; ++i) lr_shards[i] = lr_orig.data() + static_cast<size_t>(i) * S_lr;
+            for (uint32_t r = 0u; r < R_lr; ++r) lr_shards[K_lr + r] = lr_ref_par.data() + static_cast<size_t>(r) * S_lr;
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                lr_shards[lr_ld[i]] = lr_od.data() + static_cast<size_t>(i) * S_lr;
+                lr_erased[lr_ld[i]] = 1u;
+                lr_shards[K_lr + lr_lp[i]] = lr_op.data() + static_cast<size_t>(i) * S_lr;
+                lr_erased[K_lr + lr_lp[i]] = 1u;
+            }
+            CHECK(lr_codec.decode(lr_shards.data(), lr_erased.data(), S_lr, lr_ws, pool.get(),
+                                  cheetah_core::DecodeMode::RecoverAllErased) == cheetah_core::CodecStatus::Ok);
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                CHECK(std::memcmp(lr_op_u8[lr_ld[i]], lr_od.data() + static_cast<size_t>(i) * S_lr, S_lr) == 0);
+                CHECK(std::memcmp(lr_rp_ref[lr_lp[i]], lr_op.data() + static_cast<size_t>(i) * S_lr, S_lr) == 0);
+            }
+        }
+        std::printf("[PASS] Internal PhiLCH32 LowRate Mini-LCH spillover (550+1400, parent=2048, 1T..%uT vs Scalar)\n",
+                    max_w);
+    }
 }
 
 void test_direct_nt_and_diagnostics(const cheetah_core::r2b32::R2B32KernelTable* kt,
@@ -803,19 +910,74 @@ void test_cycle1_regime1_mt_bary8_and_direct_nt(const cheetah_core::HardwareTopo
         for (int cpu : sel8) CHECK(cpu >= 8 && cpu <= 15);
     }
 
-    // 2. Regime 1 stripe-balanced clamped lock-free ShardChunkParallel (max_slabs_64 < nt & odd nt=7).
+    // 2. Regime 1 & PhiLCH16 C-10 odd-width (3T, 5T, 7T) per-case team parity & tail-tile recovery vs Scalar!
+    {
+        for (uint32_t req_t : {3u, 5u, 7u}) {
+            const uint32_t eff_t = std::max<uint32_t>(1u, std::min<uint32_t>(req_t, avail_cpus));
+            for (size_t tail_s : {size_t{62u}, size_t{1228u}, size_t{4158u}}) {
+                CheetahOptions o_sc = cheetah_options_default();
+                o_sc.engine = CHEETAH_ENGINE_PHILCH16;
+                o_sc.cpu_isa = CHEETAH_ISA_SCALAR;
+                o_sc.num_threads = 1u;
+                cheetah::Plan p_sc(256u, 64u, o_sc);
+                cheetah::Scratch sc_sc = p_sc.make_scratch(tail_s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER);
+
+                CheetahOptions o_mt = cheetah_options_default();
+                o_mt.engine = CHEETAH_ENGINE_PHILCH16;
+                o_mt.cpu_isa = CHEETAH_ISA_AUTO;
+                o_mt.num_threads = eff_t;
+                cheetah::Plan p_mt(256u, 64u, o_mt);
+                CHECK(p_mt.num_threads() == eff_t);
+                cheetah::Scratch sc_mt = p_mt.make_scratch(tail_s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER);
+
+                cheetah::AlignedBuffer ref_b(320u * tail_s), wrk_b(320u * tail_s);
+                std::vector<const void*> dp16(256u);
+                std::vector<void*> pp_sc(64u), pp_mt(64u), sh16(320u);
+                for (uint32_t i = 0u; i < 256u; ++i) {
+                    uint8_t* p = ref_b.data() + static_cast<size_t>(i) * tail_s;
+                    for (size_t b = 0u; b < tail_s; ++b) {
+                        p[b] = static_cast<uint8_t>((i * 41u + b * 17u + req_t) & 0xFFu);
+                    }
+                    dp16[i] = p;
+                }
+                for (uint32_t r = 0u; r < 64u; ++r) {
+                    pp_sc[r] = ref_b.data() + static_cast<size_t>(256u + r) * tail_s;
+                    pp_mt[r] = wrk_b.data() + static_cast<size_t>(256u + r) * tail_s;
+                    std::memset(pp_mt[r], 0xEE, tail_s);
+                }
+                CHECK(p_sc.encode(tail_s, dp16.data(), pp_sc.data(), sc_sc) == CHEETAH_SUCCESS);
+                CHECK(p_mt.encode(tail_s, dp16.data(), pp_mt.data(), sc_mt) == CHEETAH_SUCCESS);
+                CHECK(std::memcmp(wrk_b.data() + 256u * tail_s, ref_b.data() + 256u * tail_s, 64u * tail_s) == 0);
+
+                std::memcpy(wrk_b.data(), ref_b.data(), 320u * tail_s);
+                std::vector<uint8_t> er16(320u, 0u);
+                for (uint32_t i = 0u; i < 320u; ++i) sh16[i] = wrk_b.data() + static_cast<size_t>(i) * tail_s;
+                for (uint32_t e = 0u; e < 12u; ++e) {
+                    const uint32_t idx = (e * 23u + req_t) % 320u;
+                    er16[idx] = 1u;
+                    std::memset(sh16[idx], 0x5A, tail_s);
+                }
+                CHECK(p_mt.recover(tail_s, sh16.data(), er16.data(), sc_mt, CHEETAH_RECOVER_ALL) == CHEETAH_SUCCESS);
+                CHECK(std::memcmp(wrk_b.data(), ref_b.data(), 320u * tail_s) == 0);
+            }
+        }
+    }
+
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
     {
-        const uint32_t pool_t = std::min<uint32_t>(avail_cpus, 8u);
-        PinnedThreadPool pool(static_cast<int>(pool_t), PinningPolicy::PhysicalPackedByCcd,
-                              &eff_topo, false);
         const std::tuple<uint32_t, uint32_t, size_t, uint32_t> mt_cases[] = {
             {48u, 16u, 4096u, 3u},
+            {48u, 16u, 4159u, 3u},
             {128u, 32u, 1408u, 5u},
+            {128u, 32u, 1471u, 5u},
             {192u, 64u, 4096u, 7u},
+            {192u, 64u, 4221u, 7u},
             {64u, 16u, 1408u, 7u},
         };
         for (const auto& [K, R, S, leg_t] : mt_cases) {
+            const uint32_t eff_t = std::max<uint32_t>(1u, std::min<uint32_t>(leg_t, avail_cpus));
+            PinnedThreadPool case_pool(static_cast<int>(eff_t), PinningPolicy::PhysicalPackedByCcd,
+                                       &eff_topo, false);
             const uint32_t N = K + R;
             ScheduleConfig sc_ref =
                 make_default_regime1_config(N, K, StageRadix::Radix8,
@@ -823,9 +985,10 @@ void test_cycle1_regime1_mt_bary8_and_direct_nt(const cheetah_core::HardwareTopo
             auto ref_c = portable::make_portable_codec(sc_ref, CHEETAH_ISA_SCALAR);
             CHECK(ref_c != nullptr);
 
+            const ParallelStrategy mt_strat =
+                (eff_t > 1u) ? ParallelStrategy::ShardChunkParallel : ParallelStrategy::SingleThread;
             ScheduleConfig sc_mt =
-                make_default_regime1_config(N, K, StageRadix::Radix8,
-                                            ParallelStrategy::ShardChunkParallel, pool_t, 4096u);
+                make_default_regime1_config(N, K, StageRadix::Radix8, mt_strat, eff_t, 4096u);
 
             std::vector<std::unique_ptr<IErasureCodec>> codecs;
             if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
@@ -856,6 +1019,7 @@ void test_cycle1_regime1_mt_bary8_and_direct_nt(const cheetah_core::HardwareTopo
             std::vector<uint8_t> mask(N, 0u);
             for (uint32_t e = 0u; e < R; ++e) mask[(e * 3u) % N] = 1u;
 
+            PinnedThreadPool* const use_pool = (eff_t > 1u) ? &case_pool : nullptr;
             for (auto& c : codecs) {
                 const size_t req_ws = c->workspace_bytes(S);
                 CodecWorkspace ws;
@@ -865,7 +1029,7 @@ void test_cycle1_regime1_mt_bary8_and_direct_nt(const cheetah_core::HardwareTopo
                     wp[r] = work_buf.data() + static_cast<size_t>(K + r) * S;
                     std::memset(wp[r], 0xCC, S);
                 }
-                CHECK(c->encode(dp.data(), wp.data(), S, ws, &pool) == CodecStatus::Ok);
+                CHECK(c->encode(dp.data(), wp.data(), S, ws, use_pool) == CodecStatus::Ok);
                 for (uint32_t r = 0u; r < R; ++r) {
                     CHECK(std::memcmp(wp[r], pp[r], S) == 0);
                 }
@@ -875,7 +1039,7 @@ void test_cycle1_regime1_mt_bary8_and_direct_nt(const cheetah_core::HardwareTopo
                     sh[i] = work_buf.data() + static_cast<size_t>(i) * S;
                     if (mask[i]) std::memset(sh[i], 0xA5, S);
                 }
-                CHECK(c->decode(sh.data(), mask.data(), S, ws, &pool,
+                CHECK(c->decode(sh.data(), mask.data(), S, ws, use_pool,
                                 DecodeMode::RecoverAllErased) == CodecStatus::Ok);
                 CHECK(std::memcmp(work_buf.data(), ref_buf.data(), static_cast<size_t>(N) * S) == 0);
             }

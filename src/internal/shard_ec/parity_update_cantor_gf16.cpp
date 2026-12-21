@@ -426,12 +426,15 @@ CHEETAH_NOINLINE bool pu_try_guarded_cantor_gf16(
                     rat_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                         const size_t u_lo = mul_div_cantor(num_units, tid, nthr);
                         const size_t u_hi = mul_div_cantor(num_units, tid + 1u, nthr);
-                        if (u_lo < u_hi) {
+                        const size_t off_lo = u_lo * unit_bytes;
+                        const size_t off_hi =
+                            (tid + 1u == nthr) ? slice_bytes : (u_hi * unit_bytes);
+                        if (off_lo < off_hi) {
                             void* w_ptr = rat_workers_base +
                                           static_cast<size_t>(tid) * kPuRat32WorkerBytes;
                             pu_kt_rational32_gf16(
                                 kt, plan, pairs, rec_window,
-                                u_lo * unit_bytes, (u_hi - u_lo) * unit_bytes,
+                                off_lo, off_hi - off_lo,
                                 rat_shared, w_ptr);
                         }
                     });

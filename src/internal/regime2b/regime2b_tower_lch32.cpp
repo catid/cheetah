@@ -54,7 +54,9 @@ inline uint32_t sec_isa_tier_from_r2b32_name(const char* name) noexcept {
     if (std::strcmp(name, "AVX2_GFNI") == 0) return 4u;
     if (std::strcmp(name, "AVX2") == 0) return 3u;
     if (std::strcmp(name, "SSSE3") == 0) return 2u;
-    if (std::strcmp(name, "NEON") == 0 || std::strcmp(name, "NEON_SHA3") == 0 || std::strcmp(name, "SVE2") == 0) return 5u;
+    if (std::strcmp(name, "SVE2") == 0) return 9u;
+    if (std::strcmp(name, "NEON_SHA3") == 0) return 8u;
+    if (std::strcmp(name, "NEON") == 0) return 5u;
     return 1u;
 }
 
@@ -151,8 +153,8 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
 
     OnlineHwInfoR2b32 out{1u, kDefL3};
     bool probed_ok = false;
-    try {
 #if defined(__linux__)
+    {
         struct DirGuard {
             DIR* d = nullptr;
             explicit DirGuard(DIR* p) noexcept : d(p) {}
@@ -167,15 +169,16 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
             FileGuard(const FileGuard&) = delete;
             FileGuard& operator=(const FileGuard&) = delete;
         };
-        // Query physical L3/CCD domains AND minimum per-CCD L3 capacity across ALL online CPUs
-        // (ignoring caller thread sched_getaffinity!) so pinning the caller thread never poisons
-        // workspace planning with num_ccds == 1, while taking the conservative min L3 on X3D.
         bool have_ccds = false;
         uint64_t min_l3 = 0ull;
         {
             DirGuard dir{opendir("/sys/devices/system/cpu")};
             if (dir.d != nullptr) {
-                std::vector<std::string> l3_keys;
+                static constexpr size_t kMaxL3Domains = 64u;
+                static constexpr size_t kMaxKeyLen = 256u;
+                uint64_t l3_hashes[kMaxL3Domains]{};
+                size_t num_l3_keys = 0u;
+                char path_buf[512]{};
                 while (dirent* ent = readdir(dir.d)) {
                     const char* nm = ent->d_name;
                     if (std::strncmp(nm, "cpu", 3) != 0 || nm[3] < '0' || nm[3] > '9') continue;
@@ -184,9 +187,10 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
                         if (*p < '0' || *p > '9') { all_dig = false; break; }
                     }
                     if (!all_dig) continue;
-                    const std::string cpu_dir = std::string("/sys/devices/system/cpu/") + nm;
                     {
-                        FileGuard of{std::fopen((cpu_dir + "/online").c_str(), "r")};
+                        const int wn = std::snprintf(path_buf, sizeof(path_buf), "/sys/devices/system/cpu/%s/online", nm);
+                        if (wn <= 0 || static_cast<size_t>(wn) >= sizeof(path_buf)) continue;
+                        FileGuard of{std::fopen(path_buf, "r")};
                         if (of.f != nullptr) {
                             char obuf[16]{};
                             const bool is_offline =
@@ -194,15 +198,19 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
                             if (is_offline) continue;
                         }
                     }
-                    const std::string cpath = cpu_dir + "/cache";
-                    DirGuard cdir{opendir(cpath.c_str())};
+                    const int cn = std::snprintf(path_buf, sizeof(path_buf), "/sys/devices/system/cpu/%s/cache", nm);
+                    if (cn <= 0 || static_cast<size_t>(cn) >= sizeof(path_buf)) continue;
+                    DirGuard cdir{opendir(path_buf)};
                     if (cdir.d == nullptr) continue;
                     while (dirent* cent = readdir(cdir.d)) {
                         if (std::strncmp(cent->d_name, "index", 5) != 0) continue;
-                        const std::string idx_path = cpath + "/" + cent->d_name;
+                        char sub_path[512]{};
                         bool is_l3 = false;
                         {
-                            FileGuard lf{std::fopen((idx_path + "/level").c_str(), "r")};
+                            const int ln = std::snprintf(
+                                sub_path, sizeof(sub_path), "/sys/devices/system/cpu/%s/cache/%s/level", nm, cent->d_name);
+                            if (ln <= 0 || static_cast<size_t>(ln) >= sizeof(sub_path)) continue;
+                            FileGuard lf{std::fopen(sub_path, "r")};
                             if (lf.f == nullptr) continue;
                             char lbuf[16]{};
                             const bool got_lvl = (std::fgets(lbuf, sizeof(lbuf), lf.f) != nullptr);
@@ -211,39 +219,60 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
                         }
                         if (is_l3) {
                             {
-                                FileGuard sf{std::fopen((idx_path + "/shared_cpu_list").c_str(), "r")};
-                                if (sf.f != nullptr) {
-                                    char buf[256]{};
-                                    if (std::fgets(buf, sizeof(buf), sf.f) != nullptr) {
-                                        size_t n = std::strlen(buf);
-                                        while (n > 0u &&
-                                               (buf[n - 1u] == '\n' || buf[n - 1u] == '\r' || buf[n - 1u] == ' ')) {
-                                            buf[--n] = '\0';
+                                const int sn = std::snprintf(
+                                    sub_path, sizeof(sub_path), "/sys/devices/system/cpu/%s/cache/%s/shared_cpu_list", nm, cent->d_name);
+                                if (sn > 0 && static_cast<size_t>(sn) < sizeof(sub_path)) {
+                                    FileGuard sf{std::fopen(sub_path, "r")};
+                                    if (sf.f != nullptr) {
+                                        char buf[kMaxKeyLen]{};
+                                        if (std::fgets(buf, sizeof(buf), sf.f) != nullptr) {
+                                            size_t n = std::strlen(buf);
+                                            while (n > 0u &&
+                                                   (buf[n - 1u] == '\n' || buf[n - 1u] == '\r' || buf[n - 1u] == ' ')) {
+                                                buf[--n] = '\0';
+                                            }
+                                            if (n > 0u) {
+                                                uint64_t h = UINT64_C(14695981039346656037);
+                                                for (size_t bi = 0u; bi < n; ++bi) {
+                                                    h ^= static_cast<uint64_t>(static_cast<unsigned char>(buf[bi]));
+                                                    h *= UINT64_C(1099511628211);
+                                                }
+                                                bool seen = false;
+                                                for (size_t k = 0u; k < num_l3_keys; ++k) {
+                                                    if (l3_hashes[k] == h) {
+                                                        seen = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if (!seen && num_l3_keys < kMaxL3Domains) {
+                                                    l3_hashes[num_l3_keys++] = h;
+                                                }
+                                            }
                                         }
-                                        if (n > 0u) l3_keys.emplace_back(buf, n);
                                     }
                                 }
                             }
                             {
-                                FileGuard szf{std::fopen((idx_path + "/size").c_str(), "r")};
-                                if (szf.f != nullptr) {
-                                    char sbuf[64]{};
-                                    if (std::fgets(sbuf, sizeof(sbuf), szf.f) != nullptr) {
-                                        const uint64_t bytes = parse_cache_size_bytes_r2b32(sbuf);
-                                        if (bytes >= kMinL3) {
-                                            min_l3 = (min_l3 == 0ull || bytes < min_l3) ? bytes : min_l3;
+                                const int szn = std::snprintf(
+                                    sub_path, sizeof(sub_path), "/sys/devices/system/cpu/%s/cache/%s/size", nm, cent->d_name);
+                                if (szn > 0 && static_cast<size_t>(szn) < sizeof(sub_path)) {
+                                    FileGuard szf{std::fopen(sub_path, "r")};
+                                    if (szf.f != nullptr) {
+                                        char sbuf[64]{};
+                                        if (std::fgets(sbuf, sizeof(sbuf), szf.f) != nullptr) {
+                                            const uint64_t bytes = parse_cache_size_bytes_r2b32(sbuf);
+                                            if (bytes >= kMinL3) {
+                                                min_l3 = (min_l3 == 0ull || bytes < min_l3) ? bytes : min_l3;
+                                            }
                                         }
                                     }
                                 }
                             }
-                            break;
                         }
                     }
                 }
-                if (!l3_keys.empty()) {
-                    std::sort(l3_keys.begin(), l3_keys.end());
-                    l3_keys.erase(std::unique(l3_keys.begin(), l3_keys.end()), l3_keys.end());
-                    out.num_ccds = static_cast<uint32_t>(l3_keys.size());
+                if (num_l3_keys > 0u) {
+                    out.num_ccds = static_cast<uint32_t>(num_l3_keys);
                     have_ccds = true;
                 }
             }
@@ -261,7 +290,9 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
             }
         }
         probed_ok = true;
+    }
 #else
+    {
         const auto topo = discover_topology();
         out.num_ccds = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.num_ccds));
         const uint64_t topo_l3 = static_cast<uint64_t>(topo.caches.l3_bytes_per_ccd);
@@ -269,10 +300,8 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
             out.l3_bytes_per_ccd = topo_l3;
         }
         probed_ok = true;
-#endif
-    } catch (...) {
-        probed_ok = false;
     }
+#endif
 
     if (!can_cache) {
         return out;
@@ -5412,21 +5441,21 @@ struct Regime2BTowerLCH32::Impl {
     // Plan-Time Initialization (Recurrence + Split Points + Spillover Static)
     // ------------------------------------------------------------------------
 
-    void init(const ScheduleConfig& sc,
+    bool init(const ScheduleConfig& sc,
               const r2b32::R2B32KernelTable* kernels_in,
               bool allow_parent_bump,
               uint32_t max_capacity) {
         if (!kernels_in) {
-            throw std::invalid_argument("Regime2BTowerLCH32: null kernel table");
+            return false;
         }
         if (sc.K == 0u || sc.M == 0u || sc.N == 0u ||
             static_cast<uint64_t>(sc.K) + static_cast<uint64_t>(sc.M) !=
                 static_cast<uint64_t>(sc.N)) {
-            throw std::invalid_argument("Regime2BTowerLCH32: invalid (N, K, M)");
+            return false;
         }
         const uint32_t cap = std::min<uint32_t>(kMaxPhiLCH32Cap, std::max<uint32_t>(2u, max_capacity));
         if (sc.N > cap) {
-            throw std::invalid_argument("Regime2BTowerLCH32: N exceeds max_capacity");
+            return false;
         }
         // Preserve 100% bit-exact f008eb7 wire format for ALL N <= 4,194,304 (2^22):
         // never bump n_par from 2^22 to 2^23 on boundary spillover configs when N <= 4M.
@@ -5698,6 +5727,7 @@ struct Regime2BTowerLCH32::Impl {
                 init_low_spillover_static();
             }
         }
+            return true;
     }
 
     void init_high_spillover_static() {
@@ -6519,10 +6549,19 @@ struct Regime2BTowerLCH32::Impl {
                                           bool first_batch,
                                           bool nt_store = false) const noexcept {
         if (k_out == 1u) {
-            kt->loc_ops->bary32_accum_1_lin(out_dsts[0], srcs, ltw[0], cnt, len, first_batch, nt_store);
+            if (kt->loc_ops->bary32_accum_1_dk_lin != nullptr) {
+                kt->loc_ops->bary32_accum_1_dk_lin(out_dsts[0], srcs, ltw[0], cnt, len, first_batch, nt_store);
+            } else {
+                kt->loc_ops->bary32_accum_1_lin(out_dsts[0], srcs, ltw[0], cnt, len, first_batch, nt_store);
+            }
         } else if (k_out == 2u) {
-            kt->loc_ops->bary32_accum_2_lin(out_dsts[0], out_dsts[1], srcs, ltw[0], ltw[1],
-                                            cnt, len, first_batch, nt_store);
+            if (kt->loc_ops->bary32_accum_2_dk_lin != nullptr) {
+                kt->loc_ops->bary32_accum_2_dk_lin(out_dsts[0], out_dsts[1], srcs, ltw[0], ltw[1],
+                                                   cnt, len, first_batch, nt_store);
+            } else {
+                kt->loc_ops->bary32_accum_2_lin(out_dsts[0], out_dsts[1], srcs, ltw[0], ltw[1],
+                                                cnt, len, first_batch, nt_store);
+            }
         } else if (k_out == 3u) {
             if (kt->loc_ops->bary32_accum_3_dk_lin != nullptr) {
                 kt->loc_ops->bary32_accum_3_dk_lin(out_dsts, srcs, ltw[0], ltw[1], ltw[2],
@@ -12265,9 +12304,11 @@ struct Regime2BTowerLCH32::Impl {
         const bool enc_defer_512 = !use_pure_gf8_256 && (t_dim >= 3u && t_dim <= 6u && pure_gf8_st1_lo512);
         const bool enc_defer_1024 = !use_pure_gf8_256 && (t_dim == 7u && pure_gf8_st2_lo1024);
         if (!(enc_defer_1024 || enc_defer_512 || enc_defer_256)) return false;
+        size_t slabs_cap = 0u;
         size_t min_worker_ws = 0u;
-        if (!checked_mul_sz(static_cast<size_t>(2u) * static_cast<size_t>(T), size_t{128u}, min_worker_ws) ||
-            ws.total_ws_bytes < min_worker_ws) {
+        if (!checked_mul_sz(static_cast<size_t>(2u) * static_cast<size_t>(ws.num_slabs), ws.slab_bytes, slabs_cap) ||
+            !checked_mul_sz(static_cast<size_t>(2u) * static_cast<size_t>(T), size_t{128u}, min_worker_ws) ||
+            slabs_cap < min_worker_ws) {
             return false;
         }
         for (uint32_t i = 0u; i < T; ++i) {
@@ -12287,7 +12328,7 @@ struct Regime2BTowerLCH32::Impl {
         const size_t total_128_pkts = full_128 >> 7u;
         size_t nw = 1u;
         if (pool != nullptr && pool->num_threads() > 1u && total_128_pkts > 1u) {
-            const size_t max_by_ws = ws.total_ws_bytes / min_worker_ws;
+            const size_t max_by_ws = slabs_cap / min_worker_ws;
             size_t total_work = 0u;
             size_t max_by_work = static_cast<size_t>(pool->num_threads());
             if (checked_mul_sz(static_cast<size_t>(N), full_128, total_work)) {
@@ -12297,7 +12338,7 @@ struct Regime2BTowerLCH32::Impl {
                                    total_128_pkts, max_by_ws, max_by_work});
             if (nw < 1u) nw = 1u;
         }
-        const size_t per_worker_ws = (ws.total_ws_bytes / nw) & ~size_t{63u};
+        const size_t per_worker_ws = (slabs_cap / nw) & ~size_t{63u};
         const size_t half_ws = (per_worker_ws >> 1u) & ~size_t{63u};
         if (half_ws < static_cast<size_t>(T) * size_t{128u}) return false;
         if (nw <= 1u) {
@@ -12604,6 +12645,45 @@ struct Regime2BTowerLCH32::Impl {
     // and portable AVX512/AVX2 (nr >= 5) -> kt->bary32_accum_many; keeps nr <= 4 untouched (0% regression!).
     // For nr >= 9 && len > 16384, tiles sub_off in 16 KiB strips so cnt <= 48/64 sources stay 100% L2-resident
     // across both r0=0..7 and r0=8..nr-1 passes!
+    static CHEETAH_NOINLINE void accum_many_lin_rows(const Impl* impl,
+                                                     const PreparedPayload* p,
+                                                     uint32_t nr,
+                                                     uint32_t row_base,
+                                                     size_t n32,
+                                                     size_t b0,
+                                                     uint32_t cnt,
+                                                     uint8_t* const* dsts,
+                                                     const uint8_t* const* srcs,
+                                                     size_t len,
+                                                     bool first_batch) noexcept {
+        if (nr > 8u && len > size_t{16384u} && cnt <= 64u) {
+            constexpr size_t kSubStrip = 16384u;
+            const uint8_t* sub_srcs[16]{};
+            uint8_t* sub_dsts[16]{};
+            const r2b32::LinTw32* sub_ptrs[16]{};
+            for (size_t so = 0u; so < len; so += kSubStrip) {
+                const size_t sl = std::min<size_t>(kSubStrip, len - so);
+                for (uint32_t r = 0u; r < nr; ++r) sub_dsts[r] = dsts[r] + so;
+                for (uint32_t j0 = 0u; j0 < cnt; j0 += 16u) {
+                    const uint32_t jc = std::min<uint32_t>(16u, cnt - j0);
+                    for (uint32_t i = 0u; i < jc; ++i) sub_srcs[i] = srcs[j0 + i] + so;
+                    for (uint32_t r = 0u; r < nr; ++r) {
+                        sub_ptrs[r] = p->hi32_ltw.data() + static_cast<size_t>(row_base + r) * n32 + b0 + j0;
+                    }
+                    impl->kt->loc_ops->bary32_accum_many_lin(
+                        nr, sub_dsts, sub_srcs, sub_ptrs, jc, sl, first_batch && (j0 == 0u), false);
+                }
+            }
+        } else {
+            const r2b32::LinTw32* ptrs[16]{};
+            for (uint32_t r = 0u; r < nr; ++r) {
+                ptrs[r] = p->hi32_ltw.data() + static_cast<size_t>(row_base + r) * n32 + b0;
+            }
+            impl->kt->loc_ops->bary32_accum_many_lin(
+                nr, dsts, srcs, ptrs, cnt, len, first_batch, false);
+        }
+    }
+
     static inline void accum_prepared_gf32_rows(const Impl* impl,
                                                 const PreparedPayload* p,
                                                 uint32_t nr,
@@ -12644,25 +12724,7 @@ struct Regime2BTowerLCH32::Impl {
         if (impl->kt->loc_ops != nullptr) {
             if (default_tower && impl->kt->loc_ops->bary32_accum_many_lin != nullptr &&
                 nr >= 5u && nr <= 16u && len >= size_t{16384u}) {
-                const r2b32::LinTw32* ptrs[16]{};
-                for (uint32_t r = 0u; r < nr; ++r) {
-                    ptrs[r] = p->hi32_ltw.data() + static_cast<size_t>(row_base + r) * n32 + b0;
-                }
-                if (nr > 8u && len > size_t{16384u} && cnt <= 64u) {
-                    constexpr size_t kSubStrip = 16384u;
-                    const uint8_t* sub_srcs[64]{};
-                    uint8_t* sub_dsts[16]{};
-                    for (size_t so = 0u; so < len; so += kSubStrip) {
-                        const size_t sl = std::min<size_t>(kSubStrip, len - so);
-                        for (uint32_t i = 0u; i < cnt; ++i) sub_srcs[i] = srcs[i] + so;
-                        for (uint32_t r = 0u; r < nr; ++r) sub_dsts[r] = dsts[r] + so;
-                        impl->kt->loc_ops->bary32_accum_many_lin(
-                            nr, sub_dsts, sub_srcs, ptrs, cnt, sl, first_batch, false);
-                    }
-                } else {
-                    impl->kt->loc_ops->bary32_accum_many_lin(
-                        nr, dsts, srcs, ptrs, cnt, len, first_batch, false);
-                }
+                accum_many_lin_rows(impl, p, nr, row_base, n32, b0, cnt, dsts, srcs, len, first_batch);
                 return;
             }
             for (uint32_t r0 = 0u; r0 < nr; r0 += 4u) {
@@ -12736,8 +12798,7 @@ struct Regime2BTowerLCH32::Impl {
             sub_dsts = dsts + 1;
         } else if (len >= size_t{512u} && cnt >= 4u) {
             // Non-blocking software L2 prefetches on the initial 512 B window of each source
-            // shard (zero ROB-stalling scalar load dependency chain; rolling lookahead continues
-            // inside sub16_eval_strip256).
+            // shard (bounded rolling lookahead continues inside sub16_eval_strip256 when >= 768 B remain).
 #if defined(__GNUC__) || defined(__clang__)
             const size_t pf_init = std::min<size_t>(len, size_t{512u});
             for (uint32_t j = 0u; j < cnt; ++j) {
@@ -12888,76 +12949,101 @@ struct Regime2BTowerLCH32::Impl {
                                     : ((n_threads > 1u) ? size_t{32u} : size_t{64u}))
                              : fallback_batch_cap);
         const uint8_t* srcs[64]{};
+        const uint32_t active_phases =
+            (b16 < e16 ? 1u : 0u) + (b32 < e32 ? 1u : 0u) + ((is_sub && include_q) ? 1u : 0u);
+        // C-19 coupled main (sub16) + side (hi32 / q_slots) projection in 16 KiB L2-resident strips
+        // so destination syndrome lines stay hot in L2 across main+side accumulation!
+        const size_t coupled_strip = (active_phases >= 2u && len > size_t{16384u})
+                                         ? size_t{16384u}
+                                         : len;
         bool have_data = false;
+        uint8_t* c_dsts[16]{};
 
-        if (b16 < e16) {
-            for (size_t pos = b16; pos < e16; ) {
-                const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(batch_cap_16, e16 - pos));
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    srcs[i] = shards[p->sub16_slots[pos + i]] + off;
-                }
-                const bool fb = !have_data;
-                if (use_sub16_precomp) {
-                    accum_prepared_sub16_precomp(impl, p, e, n16, pos, cnt, s_dsts, srcs, len, fb);
-                } else if (split_vander_fallback) {
-                    impl->accum_xor_batch(s_dsts[0], srcs, cnt, len, fb);
-                    for (uint32_t r0 = 1u; r0 < e; r0 += 4u) {
-                        const uint32_t nr = std::min<uint32_t>(4u, e - r0);
-                        const TowerTwiddle* tw_ptrs[4]{};
-                        for (uint32_t d = 0u; d < nr; ++d) {
-                            tw_ptrs[d] = p->sub16_tw.data() + static_cast<size_t>(r0 + d) * n16 + pos;
+        for (size_t c_off = 0u; c_off < len; c_off += coupled_strip) {
+            const size_t c_len = std::min<size_t>(coupled_strip, len - c_off);
+            const size_t abs_off = off + c_off;
+            for (uint32_t r = 0u; r < e; ++r) c_dsts[r] = s_dsts[r] + c_off;
+            bool strip_have_data = false;
+
+            if (b16 < e16) {
+                for (size_t pos = b16; pos < e16; ) {
+                    const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(batch_cap_16, e16 - pos));
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        srcs[i] = shards[p->sub16_slots[pos + i]] + abs_off;
+                    }
+                    const bool fb = !strip_have_data;
+                    if (use_sub16_precomp) {
+                        accum_prepared_sub16_precomp(impl, p, e, n16, pos, cnt, c_dsts, srcs, c_len, fb);
+                    } else if (split_vander_fallback) {
+                        impl->accum_xor_batch(c_dsts[0], srcs, cnt, c_len, fb);
+                        for (uint32_t r0 = 1u; r0 < e; r0 += 4u) {
+                            const uint32_t nr = std::min<uint32_t>(4u, e - r0);
+                            const TowerTwiddle* tw_ptrs[4]{};
+                            for (uint32_t d = 0u; d < nr; ++d) {
+                                tw_ptrs[d] = p->sub16_tw.data() + static_cast<size_t>(r0 + d) * n16 + pos;
+                            }
+                            impl->accum_fewloss_gf16sub(nr, c_dsts + r0, srcs, tw_ptrs, cnt, c_len, fb, false);
                         }
-                        impl->accum_fewloss_gf16sub(nr, s_dsts + r0, srcs, tw_ptrs, cnt, len, fb, false);
+                    } else {
+                        for (uint32_t r0 = 0u; r0 < e; r0 += 4u) {
+                            const uint32_t nr = std::min<uint32_t>(4u, e - r0);
+                            const TowerTwiddle* tw_ptrs[4]{};
+                            for (uint32_t d = 0u; d < nr; ++d) {
+                                tw_ptrs[d] = p->sub16_tw.data() + static_cast<size_t>(r0 + d) * n16 + pos;
+                            }
+                            impl->accum_fewloss_gf16sub(nr, c_dsts + r0, srcs, tw_ptrs, cnt, c_len, fb, false);
+                        }
+                    }
+                    strip_have_data = true;
+                    pos += cnt;
+                }
+            }
+
+            if (b32 < e32) {
+                for (size_t pos = b32; pos < e32; ) {
+                    const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(batch_cap_32, e32 - pos));
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        srcs[i] = shards[p->hi32_slots[pos + i]] + abs_off;
+                    }
+                    const bool fb = !strip_have_data;
+                    if (is_vander) {
+                        impl->accum_xor_batch(c_dsts[0], srcs, cnt, c_len, fb);
+                        if (e > 1u) {
+                            accum_prepared_gf32_rows(
+                                impl, p, e - 1u, 0u, n32, pos, cnt, c_dsts + 1u, srcs, c_len, fb);
+                        }
+                    } else {
+                        accum_prepared_gf32_rows(impl, p, e, 0u, n32, pos, cnt, c_dsts, srcs, c_len, fb);
+                    }
+                    strip_have_data = true;
+                    pos += cnt;
+                }
+            }
+
+            if (is_sub && include_q) {
+                if (p->c_t == 1u) {
+                    if (!strip_have_data) {
+                        for (uint32_t r = 0u; r < e; ++r) {
+                            const uint8_t* p_ptr = shards[impl->K + p->q_slots[r]] + abs_off;
+                            impl->kt->copy_mem(c_dsts[r], p_ptr, c_len);
+                        }
+                        strip_have_data = true;
+                    } else {
+                        for (uint32_t r = 0u; r < e; ++r) {
+                            const uint8_t* p_ptr = shards[impl->K + p->q_slots[r]] + abs_off;
+                            impl->kt->xor_mem(c_dsts[r], p_ptr, c_len);
+                        }
                     }
                 } else {
-                    for (uint32_t r0 = 0u; r0 < e; r0 += 4u) {
-                        const uint32_t nr = std::min<uint32_t>(4u, e - r0);
-                        const TowerTwiddle* tw_ptrs[4]{};
-                        for (uint32_t d = 0u; d < nr; ++d) {
-                            tw_ptrs[d] = p->sub16_tw.data() + static_cast<size_t>(r0 + d) * n16 + pos;
-                        }
-                        impl->accum_fewloss_gf16sub(nr, s_dsts + r0, srcs, tw_ptrs, cnt, len, fb, false);
+                    if (!strip_have_data) {
+                        for (uint32_t r = 0u; r < e; ++r) std::memset(c_dsts[r], 0, c_len);
+                        strip_have_data = true;
                     }
+                    accum_prepared_q_scaled(impl, p, e, shards, c_dsts, abs_off, c_len);
                 }
-                have_data = true;
-                pos += cnt;
             }
-        }
 
-        if (b32 < e32) {
-            for (size_t pos = b32; pos < e32; ) {
-                const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(batch_cap_32, e32 - pos));
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    srcs[i] = shards[p->hi32_slots[pos + i]] + off;
-                }
-                const bool fb = !have_data;
-                if (is_vander) {
-                    impl->accum_xor_batch(s_dsts[0], srcs, cnt, len, fb);
-                    if (e > 1u) {
-                        accum_prepared_gf32_rows(
-                            impl, p, e - 1u, 0u, n32, pos, cnt, s_dsts + 1u, srcs, len, fb);
-                    }
-                } else {
-                    accum_prepared_gf32_rows(impl, p, e, 0u, n32, pos, cnt, s_dsts, srcs, len, fb);
-                }
-                have_data = true;
-                pos += cnt;
-            }
-        }
-
-        if (is_sub && include_q) {
-            if (!have_data) {
-                for (uint32_t r = 0u; r < e; ++r) std::memset(s_dsts[r], 0, len);
-                have_data = true;
-            }
-            if (p->c_t == 1u) {
-                for (uint32_t r = 0u; r < e; ++r) {
-                    const uint8_t* p_ptr = shards[impl->K + p->q_slots[r]] + off;
-                    impl->kt->xor_mem(s_dsts[r], p_ptr, len);
-                }
-            } else {
-                accum_prepared_q_scaled(impl, p, e, shards, s_dsts, off, len);
-            }
+            have_data |= strip_have_data;
         }
 
         if (!have_data) {
@@ -15631,8 +15717,11 @@ Regime2BTowerLCH32::Regime2BTowerLCH32(const ScheduleConfig& config,
                                        const r2b32::R2B32KernelTable* kernels,
                                        bool allow_parent_bump,
                                        uint32_t max_capacity)
-    : cfg_(config), impl_(std::make_unique<Impl>()) {
-    impl_->init(config, kernels, allow_parent_bump, max_capacity);
+    : cfg_(config), impl_(new (std::nothrow) Impl()) {
+    if (!impl_ || !impl_->init(config, kernels, allow_parent_bump, max_capacity)) {
+        impl_.reset();
+        return;
+    }
     cfg_.N = impl_->N;
     cfg_.K = impl_->K;
     cfg_.M = impl_->M;
@@ -15653,11 +15742,17 @@ Regime2BTowerLCH32::Regime2BTowerLCH32(const ScheduleConfig& config,
 
 Regime2BTowerLCH32::~Regime2BTowerLCH32() = default;
 
+bool Regime2BTowerLCH32::init_valid() const noexcept {
+    return impl_ != nullptr;
+}
+
 size_t Regime2BTowerLCH32::workspace_bytes(size_t shard_bytes) const noexcept {
+    if (!impl_) return kWorkspaceOverflow;
     return impl_->required_workspace_bytes_monotone(shard_bytes);
 }
 
 size_t Regime2BTowerLCH32::verify_workspace_bytes(size_t shard_bytes) const noexcept {
+    if (!impl_) return kWorkspaceOverflow;
     return impl_->verify_workspace_bytes_impl(shard_bytes, /*include_staging=*/true);
 }
 
@@ -15703,6 +15798,7 @@ CodecStatus Regime2BTowerLCH32::encode(const uint8_t* const* data_shards,
                                        size_t shard_bytes,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     if (!data_shards || !parity_shards || (shard_bytes & size_t(3u)) != 0u) {
         return CodecStatus::InvalidArguments;
     }
@@ -15732,6 +15828,7 @@ CodecStatus Regime2BTowerLCH32::encode_prevalidated(const uint8_t* const* data_u
                                                     size_t shard_bytes,
                                                     CodecWorkspace& workspace,
                                                     PinnedThreadPool* pool) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     if (impl_->M == 0u || shard_bytes == 0u) {
         return CodecStatus::Ok;
     }
@@ -15770,6 +15867,7 @@ CodecStatus Regime2BTowerLCH32::decode(uint8_t* const* shards,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool,
                                        DecodeMode mode) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     if (!shards || !erased_mask || (shard_bytes & size_t(3u)) != 0u) {
         return CodecStatus::InvalidArguments;
     }
@@ -15981,6 +16079,7 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
                                              bool& out_match,
                                              PinnedThreadPool* pool,
                                              bool prevalidated) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     out_match = false;
     if ((shard_bytes & size_t(3u)) != 0u || !original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
@@ -16088,6 +16187,7 @@ CodecStatus Regime2BTowerLCH32::encode_slice_zero_null(const void* const* data_s
                                                        size_t slice_bytes,
                                                        CodecWorkspace& workspace,
                                                        PinnedThreadPool* pool) const {
+    if (!impl_) return CodecStatus::InvalidArguments;
     size_t slice_end = 0u;
     if (!data_shards || !parity_out || (byte_offset & size_t(127u)) != 0u ||
         (slice_bytes & size_t(3u)) != 0u || !checked_add_sz(byte_offset, slice_bytes, slice_end)) {
@@ -16273,6 +16373,7 @@ CodecStatus Regime2BTowerLCH32::encode_private_reduce_with_scratch(
     uint8_t* private_scratch,
     size_t private_scratch_bytes,
     PinnedThreadPool* pool) const noexcept {
+    if (!impl_) return CodecStatus::InvalidArguments;
     if (!data_shards || !parity_shards || !private_scratch || !pool || pool->num_threads() <= 1u ||
         (shard_bytes & size_t{63u}) != 0u || shard_bytes == 0u) {
         return CodecStatus::InvalidArguments;

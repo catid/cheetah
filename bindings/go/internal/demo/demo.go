@@ -121,12 +121,13 @@ func stage2ShardECAndUpdates() error {
 	}
 	defer scratch.Close()
 
-	shards, slabs, err := makeUnalignedShards(k+r, s, 5, k, 200)
-	if err != nil {
-		return err
+	shards := make([][]byte, k+r)
+	for i := range shards {
+		shards[i] = make([]byte, s)
+		if i < k {
+			fillPattern(shards[i], i, 200)
+		}
 	}
-	defer closeSlabs(slabs)
-
 	if err := plan.EncodeBytes(shards[:k], shards[k:], scratch); err != nil {
 		return err
 	}
@@ -138,13 +139,20 @@ func stage2ShardECAndUpdates() error {
 
 	dlt2 := make([]byte, s)
 	fillPattern(dlt2, 2, 1300)
-	for b := 0; b < s; b++ {
-		shards[2][b] ^= dlt2[b]
+	for j := 0; j < s; j++ {
+		shards[2][j] ^= dlt2[j]
+	}
+
+	dlt9Dup := make([]byte, s)
+	fillPattern(dlt9Dup, 9, 1400)
+	for j := 0; j < s; j++ {
+		shards[9][j] ^= dlt9Dup[j]
 	}
 
 	updates := []cheetah.ParityUpdate{
 		cheetah.ReplaceUpdate(9, old9, new9),
 		cheetah.DeltaUpdate(2, dlt2),
+		cheetah.DeltaUpdate(9, dlt9Dup),
 	}
 	if err := plan.UpdateParityBytes(updates, shards[k:], scratch); err != nil {
 		return err
@@ -236,6 +244,68 @@ func stage3PhiLCH16AndPhiLCH32() error {
 			}
 		}
 	}
+
+	// PhiLCH32 (65537+4, S=132 B, N = 65,541 > 65,536)
+	{
+		const k, r, s = 65537, 4, 132
+		const n = k + r
+		plan, err := cheetah.NewPlan(k, r, nil)
+		if err != nil {
+			return err
+		}
+		defer plan.Close()
+		if plan.Engine() != cheetah.EnginePhiLCH32 || plan.Granularity() != 4 {
+			return fmt.Errorf("expected PHILCH32 g=4, got %s g=%d", plan.Engine(), plan.Granularity())
+		}
+		scratch, err := cheetah.NewScratch(plan, s)
+		if err != nil {
+			return err
+		}
+		defer scratch.Close()
+
+		slab := make([]byte, n*s)
+		shards := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			sl := slab[i*s : (i+1)*s]
+			if i < k {
+				fillPattern(sl, i, 900)
+			}
+			shards[i] = sl
+		}
+		if err := plan.EncodeBytes(shards[:k], shards[k:], scratch); err != nil {
+			return err
+		}
+
+		delta := make([]byte, s)
+		fillPattern(delta, 65536, 1900)
+		for j := 0; j < s; j++ {
+			shards[65536][j] ^= delta[j]
+		}
+		if err := plan.UpdateParityBytes([]cheetah.ParityUpdate{cheetah.DeltaUpdate(65536, delta)}, shards[k:], scratch); err != nil {
+			return err
+		}
+		ok, err := plan.VerifyBytes(shards[:k], shards[k:], scratch)
+		if err != nil || !ok {
+			return fmt.Errorf("PhiLCH32 VerifyBytes after UpdateParityBytes: ok=%v err=%v", ok, err)
+		}
+
+		lost := []int{0, 1024, 65536, k + 2}
+		saved := make([][]byte, len(lost))
+		erased := make([]bool, n)
+		for i, idx := range lost {
+			saved[i] = append([]byte(nil), shards[idx]...)
+			erased[idx] = true
+			clear(shards[idx])
+		}
+		if err := plan.RecoverBytes(shards, erased, cheetah.RecoverAll, scratch); err != nil {
+			return err
+		}
+		for i, idx := range lost {
+			if !bytes.Equal(shards[idx], saved[i]) {
+				return fmt.Errorf("PhiLCH32 shard %d mismatch", idx)
+			}
+		}
+	}
 	return nil
 }
 
@@ -248,10 +318,10 @@ func Run() error {
 	if err := stage2ShardECAndUpdates(); err != nil {
 		return err
 	}
-	fmt.Println("[PASS] Stage 2: Storage 16+6 S=987 B update_parity + Shard-EC locate/correct")
+	fmt.Println("[PASS] Stage 2: Storage 16+6 S=987 B unsorted+duplicate update_parity + Shard-EC locate/correct")
 	if err := stage3PhiLCH16AndPhiLCH32(); err != nil {
 		return err
 	}
-	fmt.Println("[PASS] Stage 3: PhiLCH16 300+20 S=1026 B encode/recover")
+	fmt.Println("[PASS] Stage 3: PhiLCH16 300+20 S=1026 B & PhiLCH32 65537+4 S=132 B encode/update/verify/recover")
 	return nil
 }

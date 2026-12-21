@@ -6577,19 +6577,8 @@ void bary_accum_8_gfni(uint8_t* const* __restrict dsts,
                        uint32_t count,
                        size_t off,
                        size_t len,
-                       bool first_batch,
-                       bool nt_store) noexcept {
-    bool use_nt64 = nt_store;
-    if (use_nt64) {
-        for (uint32_t m = 0u; m < 8u; ++m) {
-            if (((reinterpret_cast<uintptr_t>(dsts[m] + off) & 63u) != 0u)) {
-                use_nt64 = false;
-                break;
-            }
-        }
-    }
-    if (use_nt64) bary_accum_8_512_impl<true>(dsts, srcs, tw8, count, off, len, first_batch);
-    else bary_accum_8_512_impl<false>(dsts, srcs, tw8, count, off, len, first_batch);
+                       bool first_batch) noexcept {
+    bary_accum_8_512_impl<false>(dsts, srcs, tw8, count, off, len, first_batch);
 }
 
 // ============================================================================

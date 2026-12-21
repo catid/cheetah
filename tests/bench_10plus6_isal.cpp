@@ -16,63 +16,62 @@
 
 #include "cheetah.h"
 
-#include <vector>
-// --- CHEETAH_2.0 test migration helpers ---
+#include <cstdio>
+#include <cstdlib>
+// --- Zero-allocation CHEETAH_2.0 10+6 helpers (fixed local arrays, zero heap traffic) ---
 namespace cheetah_test_v2 {
+inline size_t require_scratch_bytes(const CheetahPlan* p, size_t s, uint32_t op_mask, uint32_t max_u) noexcept {
+    size_t out = 0u;
+    const CheetahResult rc = cheetah_plan_scratch_bytes(p, s, op_mask, max_u, &out);
+    if (rc != CHEETAH_SUCCESS) {
+        std::fprintf(stderr, "FATAL: cheetah_plan_scratch_bytes(s=%zu, mask=0x%x, u=%u) failed: %s\n",
+                     s, op_mask, max_u, cheetah_result_string(rc));
+        std::abort();
+    }
+    return out;
+}
 inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
-    size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
-}
-inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
-    size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
-}
-inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
-    size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    return require_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u);
 }
 inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
-    size_t out = 0u;
-    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
-               ? out : 0u;
+    return require_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u);
 }
 inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
                                    const CheetahOptions* opts, CheetahPlan** out) noexcept {
     CheetahOptions o = opts ? *opts : cheetah_options_default();
     o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
-    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
-        o.engine = CHEETAH_ENGINE_PHILCH32;
-    }
     return cheetah_plan_create(k, r, &o, out);
 }
-inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
-                                   const void* const* orig_in, const void* const* rec_in,
-                                   void* const* out_orig, void* const* out_rec,
-                                   uint32_t rflags, void* ws, size_t ws_bytes) noexcept {
-    const uint32_t K = cheetah_plan_original_count(p);
-    const uint32_t R = cheetah_plan_recovery_count(p);
-    std::vector<void*> shards(K + R, nullptr);
-    std::vector<uint8_t> erased(K + R, 0u);
-    for (uint32_t i = 0u; i < K; ++i) {
-        if (orig_in[i] != nullptr) shards[i] = const_cast<void*>(orig_in[i]);
-        else { shards[i] = out_orig ? out_orig[i] : nullptr; erased[i] = 1u; }
-    }
-    for (uint32_t r = 0u; r < R; ++r) {
-        if (rec_in && rec_in[r] != nullptr) shards[K + r] = const_cast<void*>(rec_in[r]);
-        else {
-            shards[K + r] = ((rflags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[r] : nullptr;
-            erased[K + r] = 1u;
+inline CheetahResult plan_decode_10plus6(const CheetahPlan* p, size_t s,
+                                         const void* const* orig_in, const void* const* rec_in,
+                                         void* const* out_orig, void* const* out_rec,
+                                         uint32_t rflags, void* ws, size_t ws_bytes) noexcept {
+    void* shards[16];
+    uint8_t erased[16];
+    for (uint32_t i = 0u; i < 10u; ++i) {
+        if (orig_in[i] != nullptr) {
+            shards[i] = const_cast<void*>(orig_in[i]);
+            erased[i] = 0u;
+        } else {
+            shards[i] = out_orig ? out_orig[i] : nullptr;
+            erased[i] = 1u;
         }
     }
-    return cheetah_plan_recover(p, s, shards.data(), erased.data(), rflags, ws, ws_bytes);
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        if (rec_in && rec_in[r] != nullptr) {
+            shards[10u + r] = const_cast<void*>(rec_in[r]);
+            erased[10u + r] = 0u;
+        } else {
+            shards[10u + r] = ((rflags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[r] : nullptr;
+            erased[10u + r] = 1u;
+        }
+    }
+    return cheetah_plan_recover(p, s, shards, erased, rflags, ws, ws_bytes);
 }
 inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
                                       const void* const* orig_in, const void* const* rec_in,
                                       void* const* out_orig, void* ws, size_t ws_bytes) noexcept {
-    return plan_decode_s(p, s, orig_in, rec_in, out_orig, nullptr, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
+    return plan_decode_10plus6(p, s, orig_in, rec_in, out_orig, nullptr, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
 }
 }  // namespace cheetah_test_v2
 
@@ -485,7 +484,7 @@ int main(int argc, char** argv) {
         cli.mt_threads, static_cast<uint32_t>(std::max<size_t>(1u, initial_cpus.size())));
     std::vector<int> mt_cpus(initial_cpus.begin(), initial_cpus.begin() + eff_mt);
 
-    std::printf("=== Cheetah v1.1 vs Intel ISA-L 10+6 (K=10, R=6, N=16) Storage Shootout ===\n");
+    std::printf("=== Cheetah v3.0 (CHEETAH_2.0) vs Intel ISA-L 10+6 (K=10, R=6, N=16) Storage Shootout ===\n");
     std::printf("Allowed CPUs discovered: %zu (1T pinned to CPU %d; MT=%uT pinned to %u CPUs)\n",
                 initial_cpus.size(), initial_cpus[0], eff_mt, eff_mt);
     std::printf(
@@ -771,20 +770,69 @@ int main(int argc, char** argv) {
                                 return 1;
                             }
                         }
+                        // Preflight all 16 random loss masks on slot 0 for bit-exact recovery
+                        for (uint32_t pi = 0u; pi < 16u; ++pi) {
+                            const RandomPattern16& rp = rnd_pats[pi];
+                            void* shards[16];
+                            uint8_t erased[16];
+                            uint32_t out_i = 0u;
+                            for (uint32_t d = 0u; d < kK; ++d) {
+                                if (rp.erased[d] != 0u) {
+                                    shards[d] = rec_slab + (out_i++) * S;
+                                    erased[d] = 1u;
+                                } else {
+                                    shards[d] = data_slab + d * S;
+                                    erased[d] = 0u;
+                                }
+                            }
+                            for (uint32_t r = 0u; r < kR; ++r) {
+                                if (rp.erased[kK + r] != 0u) {
+                                    shards[kK + r] = nullptr;
+                                    erased[kK + r] = 1u;
+                                } else {
+                                    shards[kK + r] = par_slab + r * S;
+                                    erased[kK + r] = 0u;
+                                }
+                            }
+                            std::memset(rec_slab, 0xCC, static_cast<size_t>(out_i) * S);
+                            if (cheetah_plan_recover(plan, S, shards, erased,
+                                                     CHEETAH_RECOVER_DATA_ONLY, ws, ws_b) != CHEETAH_SUCCESS) {
+                                std::fprintf(stderr, "ERROR: Cheetah random-mask %u preflight failed (%s)\n", pi, ct.name);
+                                return 1;
+                            }
+                            for (uint32_t e = 0u; e < rp.erased_data_cnt; ++e) {
+                                const uint32_t didx = rp.erased_data_idx[e];
+                                if (std::memcmp(rec_slab + e * S, data_slab + didx * S, S) != 0) {
+                                    std::fprintf(stderr, "ERROR: Cheetah random-mask %u mismatch (%s)\n", pi, ct.name);
+                                    return 1;
+                                }
+                            }
+                        }
                     }
 
-                    size_t cursor = 0u;
-                    auto time_cheetah_op = [&](const char* op_name, auto&& body) {
+                    auto time_cheetah_op = [&](const char* op_name, auto&& body) -> bool {
+                        size_t cursor = 0u;
                         for (uint32_t w = 0u; w < cli.warmup; ++w) {
-                            { const size_t seq = cursor++; body(seq % rot, seq); }
+                            const size_t seq = cursor++;
+                            const CheetahResult rc = body(seq % rot, seq);
+                            if (rc != CHEETAH_SUCCESS) {
+                                std::fprintf(stderr, "ERROR: Cheetah warmup %s failed (%s): %s\n",
+                                             op_name, ct.name, cheetah_result_string(rc));
+                                return false;
+                            }
                         }
                         std::vector<double> samples;
                         samples.reserve(cli.reps);
                         for (uint32_t rep = 0u; rep < cli.reps; ++rep) {
                             const auto t0 = Clock::now();
                             for (uint32_t it = 0u; it < iters_per_rep; ++it) {
-                                const size_t sl = cursor++ % rot;
-                                body(sl, cursor);
+                                const size_t seq = cursor++;
+                                const CheetahResult rc = body(seq % rot, seq);
+                                if (rc != CHEETAH_SUCCESS) {
+                                    std::fprintf(stderr, "ERROR: Cheetah timed %s failed (%s): %s\n",
+                                                 op_name, ct.name, cheetah_result_string(rc));
+                                    return false;
+                                }
                             }
                             const auto t1 = Clock::now();
                             const double us =
@@ -795,15 +843,16 @@ int main(int argc, char** argv) {
                         const double p50 = median_of(samples);
                         emit_row(all_rows, csv_fp,
                                  ShootoutRow{cmode, nt, S, op_name, ct.codec_label, ct.name, 0u, p50, goodput(p50)});
+                        return true;
                     };
 
-                    time_cheetah_op("encode", [&](size_t sl, size_t) {
+                    if (!time_cheetah_op("encode", [&](size_t sl, size_t) -> CheetahResult {
                         const void* d_in[kK];
                         void* p_out[kR];
                         for (uint32_t d = 0u; d < kK; ++d) d_in[d] = data_slab + (sl * kK + d) * S;
                         for (uint32_t r = 0u; r < kR; ++r) p_out[r] = par_slab + (sl * kR + r) * S;
-                        (void)cheetah_plan_encode(plan, S, d_in, p_out, ws, ws_b);
-                    });
+                        return cheetah_plan_encode(plan, S, d_in, p_out, ws, ws_b);
+                    })) return 1;
 
                     // Restore valid parities on all slots before decode timings
                     for (size_t sl = 0u; sl < rot; ++sl) {
@@ -811,65 +860,81 @@ int main(int argc, char** argv) {
                         void* p_out[kR];
                         for (uint32_t d = 0u; d < kK; ++d) d_in[d] = data_slab + (sl * kK + d) * S;
                         for (uint32_t r = 0u; r < kR; ++r) p_out[r] = par_slab + (sl * kR + r) * S;
-                        (void)cheetah_plan_encode(plan, S, d_in, p_out, ws, ws_b);
+                        const CheetahResult rc = cheetah_plan_encode(plan, S, d_in, p_out, ws, ws_b);
+                        if (rc != CHEETAH_SUCCESS) {
+                            std::fprintf(stderr, "ERROR: Cheetah parity restore failed (%s): %s\n",
+                                         ct.name, cheetah_result_string(rc));
+                            return 1;
+                        }
                     }
 
-                    time_cheetah_op("repair_1loss", [&](size_t sl, size_t) {
-                        const void* avail_d[kK];
-                        const void* avail_p[kR];
-                        void* rec_d[kK]{};
-                        avail_d[0] = nullptr;
-                        for (uint32_t d = 1u; d < kK; ++d) avail_d[d] = data_slab + (sl * kK + d) * S;
-                        for (uint32_t r = 0u; r < kR; ++r) avail_p[r] = par_slab + (sl * kR + r) * S;
-                        rec_d[0] = rec_slab + sl * kR * S;
-                        (void)cheetah_test_v2::plan_decode_data(plan, S, avail_d, avail_p, rec_d, ws, ws_b);
-                    });
+                    if (!time_cheetah_op("repair_1loss", [&](size_t sl, size_t) -> CheetahResult {
+                        void* shards[16];
+                        uint8_t erased[16]{};
+                        shards[0] = rec_slab + sl * kR * S;
+                        erased[0] = 1u;
+                        for (uint32_t d = 1u; d < kK; ++d) shards[d] = data_slab + (sl * kK + d) * S;
+                        for (uint32_t r = 0u; r < kR; ++r) shards[kK + r] = par_slab + (sl * kR + r) * S;
+                        return cheetah_plan_recover(plan, S, shards, erased,
+                                                    CHEETAH_RECOVER_DATA_ONLY, ws, ws_b);
+                    })) return 1;
 
-                    time_cheetah_op("decode_6loss", [&](size_t sl, size_t) {
-                        const void* avail_d[kK];
-                        const void* avail_p[kR];
-                        void* rec_d[kK]{};
+                    if (!time_cheetah_op("decode_6loss", [&](size_t sl, size_t) -> CheetahResult {
+                        void* shards[16];
+                        uint8_t erased[16]{};
                         for (uint32_t d = 0u; d < kK; ++d) {
-                            avail_d[d] = (d < 6u) ? nullptr : (data_slab + (sl * kK + d) * S);
-                            rec_d[d]   = (d < 6u) ? (rec_slab + (sl * kR + d) * S) : nullptr;
+                            if (d < 6u) {
+                                shards[d] = rec_slab + (sl * kR + d) * S;
+                                erased[d] = 1u;
+                            } else {
+                                shards[d] = data_slab + (sl * kK + d) * S;
+                            }
                         }
-                        for (uint32_t r = 0u; r < kR; ++r) avail_p[r] = par_slab + (sl * kR + r) * S;
-                        (void)cheetah_test_v2::plan_decode_data(plan, S, avail_d, avail_p, rec_d, ws, ws_b);
-                    });
+                        for (uint32_t r = 0u; r < kR; ++r) shards[kK + r] = par_slab + (sl * kR + r) * S;
+                        return cheetah_plan_recover(plan, S, shards, erased,
+                                                    CHEETAH_RECOVER_DATA_ONLY, ws, ws_b);
+                    })) return 1;
 
-                    time_cheetah_op("decode_random", [&](size_t sl, size_t seq) {
+                    if (!time_cheetah_op("decode_random", [&](size_t sl, size_t seq) -> CheetahResult {
                         const RandomPattern16& rp = rnd_pats[seq & 15u];
-                        const void* avail_d[kK];
-                        const void* avail_p[kR];
-                        void* rec_d[kK]{};
+                        void* shards[16];
+                        uint8_t erased[16];
                         uint32_t out_i = 0u;
                         for (uint32_t d = 0u; d < kK; ++d) {
                             if (rp.erased[d] != 0u) {
-                                avail_d[d] = nullptr;
-                                rec_d[d] = rec_slab + (sl * kR + out_i++) * S;
+                                shards[d] = rec_slab + (sl * kR + out_i++) * S;
+                                erased[d] = 1u;
                             } else {
-                                avail_d[d] = data_slab + (sl * kK + d) * S;
+                                shards[d] = data_slab + (sl * kK + d) * S;
+                                erased[d] = 0u;
                             }
                         }
                         for (uint32_t r = 0u; r < kR; ++r) {
-                            avail_p[r] = (rp.erased[kK + r] != 0u) ? nullptr : (par_slab + (sl * kR + r) * S);
+                            if (rp.erased[kK + r] != 0u) {
+                                shards[kK + r] = nullptr;
+                                erased[kK + r] = 1u;
+                            } else {
+                                shards[kK + r] = par_slab + (sl * kR + r) * S;
+                                erased[kK + r] = 0u;
+                            }
                         }
-                        (void)cheetah_test_v2::plan_decode_data(plan, S, avail_d, avail_p, rec_d, ws, ws_b);
-                    });
+                        return cheetah_plan_recover(plan, S, shards, erased,
+                                                    CHEETAH_RECOVER_DATA_ONLY, ws, ws_b);
+                    })) return 1;
 
-                    time_cheetah_op("update_parity", [&](size_t sl, size_t) {
+                    if (!time_cheetah_op("update_parity", [&](size_t sl, size_t) -> CheetahResult {
                         void* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;
                         CheetahParityUpdate u{data_slab + (sl * kK) * S, new0_slab + sl * S, 0u};
-                        (void)cheetah_plan_update_parity(plan, S, &u, 1u, p_io, nullptr, 0u);
-                    });
+                        return cheetah_plan_update_parity(plan, S, &u, 1u, p_io, nullptr, 0u);
+                    })) return 1;
 
-                    time_cheetah_op("update_parity_delta", [&](size_t sl, size_t) {
+                    if (!time_cheetah_op("update_parity_delta", [&](size_t sl, size_t) -> CheetahResult {
                         void* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;
                         CheetahParityUpdate u{nullptr, del0_slab + sl * S, 0u};
-                        (void)cheetah_plan_update_parity(plan, S, &u, 1u, p_io, nullptr, 0u);
-                    });
+                        return cheetah_plan_update_parity(plan, S, &u, 1u, p_io, nullptr, 0u);
+                    })) return 1;
 
                     cheetah_free_aligned(ws);
                     cheetah_plan_destroy(plan);
@@ -951,6 +1016,38 @@ int main(int argc, char** argv) {
                             if (std::memcmp(p_tmp[r], par_slab + r * S, S) != 0) {
                                 std::fprintf(stderr, "ERROR: ISA-L update roundtrip mismatch (%s)\n", it.name);
                                 return 1;
+                            }
+                        }
+                        // Preflight all 16 random loss masks on slot 0 for ISA-L Cauchy
+                        for (uint32_t pi = 0u; pi < 16u; ++pi) {
+                            const RandomPattern16& rp = rnd_pats[pi];
+                            unsigned char* r_surv[kK];
+                            for (uint32_t i = 0u; i < kK; ++i) {
+                                const uint32_t sidx = rp.surv_idx[i];
+                                std::memcpy(&bmat[i * kK], &cauchy_mat[sidx * kK], kK);
+                                r_surv[i] = (sidx < kK) ? (data_slab + sidx * S)
+                                                        : (par_slab + (sidx - kK) * S);
+                            }
+                            if (gf_invert_matrix(bmat, inv, kK) != 0) {
+                                std::fprintf(stderr, "ERROR: ISA-L random-mask %u singular (%s)\n", pi, it.name);
+                                return 1;
+                            }
+                            unsigned char* r_outs[kR];
+                            for (uint32_t e = 0u; e < rp.erased_data_cnt; ++e) {
+                                const uint32_t didx = rp.erased_data_idx[e];
+                                std::memcpy(&dec_mat[e * kK], &inv[didx * kK], kK);
+                                r_outs[e] = rec_slab + e * S;
+                            }
+                            std::memset(rec_slab, 0x33, static_cast<size_t>(rp.erased_data_cnt) * S);
+                            it.init_tables(kK, static_cast<int>(rp.erased_data_cnt), dec_mat, dec_tbls);
+                            it.encode_data(static_cast<int>(S), kK, static_cast<int>(rp.erased_data_cnt),
+                                           dec_tbls, r_surv, r_outs);
+                            for (uint32_t e = 0u; e < rp.erased_data_cnt; ++e) {
+                                const uint32_t didx = rp.erased_data_idx[e];
+                                if (std::memcmp(r_outs[e], data_slab + didx * S, S) != 0) {
+                                    std::fprintf(stderr, "ERROR: ISA-L random-mask %u mismatch (%s)\n", pi, it.name);
+                                    return 1;
+                                }
                             }
                         }
                     }
@@ -1040,18 +1137,28 @@ int main(int argc, char** argv) {
                             &ctx);
                     };
 
-                    size_t cursor = 0u;
-                    auto measure_isal_chunks = [&](const char* op_name, auto&& single_call) {
-                        // (a) Unchunked (chunk_b = 0)
+                    auto measure_isal_chunks = [&](const char* op_name, auto&& single_call) -> bool {
+                        // Reset cursor = 0 identically for unchunked and each chunk width so ISA-L
+                        // and Cheetah observe the exact same (slot, mask_seq) sequence on every op!
                         {
-                            for (uint32_t w = 0u; w < cli.warmup; ++w) { const size_t seq = cursor++; single_call(seq % rot, seq, 0u); }
+                            size_t cursor = 0u;
+                            for (uint32_t w = 0u; w < cli.warmup; ++w) {
+                                const size_t seq = cursor++;
+                                if (!single_call(seq % rot, seq, 0u)) {
+                                    std::fprintf(stderr, "ERROR: ISA-L warmup %s failed (%s)\n", op_name, it.name);
+                                    return false;
+                                }
+                            }
                             std::vector<double> samples;
                             samples.reserve(cli.reps);
                             for (uint32_t rep = 0u; rep < cli.reps; ++rep) {
                                 const auto t0 = Clock::now();
                                 for (uint32_t ii = 0u; ii < iters_per_rep; ++ii) {
-                                    const size_t sl = cursor++ % rot;
-                                    single_call(sl, cursor, 0u);
+                                    const size_t seq = cursor++;
+                                    if (!single_call(seq % rot, seq, 0u)) {
+                                        std::fprintf(stderr, "ERROR: ISA-L timed %s failed (%s)\n", op_name, it.name);
+                                        return false;
+                                    }
                                 }
                                 const auto t1 = Clock::now();
                                 samples.push_back(
@@ -1067,14 +1174,26 @@ int main(int argc, char** argv) {
                         size_t best_ch = 0u;
                         for (size_t ch : isal_chunks) {
                             if (ch > S) continue;
-                            for (uint32_t w = 0u; w < cli.warmup; ++w) { const size_t seq = cursor++; single_call(seq % rot, seq, ch); }
+                            size_t cursor = 0u;
+                            for (uint32_t w = 0u; w < cli.warmup; ++w) {
+                                const size_t seq = cursor++;
+                                if (!single_call(seq % rot, seq, ch)) {
+                                    std::fprintf(stderr, "ERROR: ISA-L warmup %s (ch=%zu) failed (%s)\n",
+                                                 op_name, ch, it.name);
+                                    return false;
+                                }
+                            }
                             std::vector<double> samples;
                             samples.reserve(cli.reps);
                             for (uint32_t rep = 0u; rep < cli.reps; ++rep) {
                                 const auto t0 = Clock::now();
                                 for (uint32_t ii = 0u; ii < iters_per_rep; ++ii) {
-                                    const size_t sl = cursor++ % rot;
-                                    single_call(sl, cursor, ch);
+                                    const size_t seq = cursor++;
+                                    if (!single_call(seq % rot, seq, ch)) {
+                                        std::fprintf(stderr, "ERROR: ISA-L timed %s (ch=%zu) failed (%s)\n",
+                                                     op_name, ch, it.name);
+                                        return false;
+                                    }
                                 }
                                 const auto t1 = Clock::now();
                                 samples.push_back(
@@ -1092,15 +1211,17 @@ int main(int argc, char** argv) {
                                      ShootoutRow{cmode, nt, S, op_name, "isal_best_chunked", it.name, best_ch, best_us,
                                                  goodput(best_us)});
                         }
+                        return true;
                     };
 
-                    measure_isal_chunks("encode", [&](size_t sl, size_t, size_t ch) {
+                    if (!measure_isal_chunks("encode", [&](size_t sl, size_t, size_t ch) -> bool {
                         unsigned char* d_in[kK];
                         unsigned char* p_out[kR];
                         for (uint32_t d = 0u; d < kK; ++d) d_in[d] = data_slab + (sl * kK + d) * S;
                         for (uint32_t r = 0u; r < kR; ++r) p_out[r] = par_slab + (sl * kR + r) * S;
                         run_isal_coded(kR, g_tbls, d_in, p_out, ch);
-                    });
+                        return true;
+                    })) return 1;
 
                     // Restore valid ISA-L Cauchy parities before decode timings
                     for (size_t sl = 0u; sl < rot; ++sl) {
@@ -1111,23 +1232,24 @@ int main(int argc, char** argv) {
                         it.encode_data(static_cast<int>(S), kK, kR, g_tbls, d_in, p_out);
                     }
 
-                    measure_isal_chunks("repair_1loss", [&](size_t sl, size_t, size_t ch) {
+                    if (!measure_isal_chunks("repair_1loss", [&](size_t sl, size_t, size_t ch) -> bool {
                         uint8_t bmat[kK * kK], inv[kK * kK];
                         alignas(64) uint8_t dec_tbls[kK * 1u * 32u];
                         for (uint32_t i = 0u; i < 9u; ++i) {
                             std::memcpy(&bmat[i * kK], &cauchy_mat[(1u + i) * kK], kK);
                         }
                         std::memcpy(&bmat[9u * kK], &cauchy_mat[kK * kK], kK);
-                        (void)gf_invert_matrix(bmat, inv, kK);
+                        if (gf_invert_matrix(bmat, inv, kK) != 0) return false;
                         it.init_tables(kK, 1, &inv[0], dec_tbls);
                         unsigned char* surv[kK];
                         for (uint32_t i = 0u; i < 9u; ++i) surv[i] = data_slab + (sl * kK + 1u + i) * S;
                         surv[9] = par_slab + (sl * kR + 0u) * S;
                         unsigned char* out0[1] = {rec_slab + (sl * kR) * S};
                         run_isal_coded(1, dec_tbls, surv, out0, ch);
-                    });
+                        return true;
+                    })) return 1;
 
-                    measure_isal_chunks("decode_6loss", [&](size_t sl, size_t, size_t ch) {
+                    if (!measure_isal_chunks("decode_6loss", [&](size_t sl, size_t, size_t ch) -> bool {
                         uint8_t bmat[kK * kK], inv[kK * kK], dec_mat[kR * kK];
                         alignas(64) uint8_t dec_tbls[kK * kR * 32u];
                         for (uint32_t i = 0u; i < 4u; ++i) {
@@ -1136,7 +1258,7 @@ int main(int argc, char** argv) {
                         for (uint32_t i = 0u; i < 6u; ++i) {
                             std::memcpy(&bmat[(4u + i) * kK], &cauchy_mat[(kK + i) * kK], kK);
                         }
-                        (void)gf_invert_matrix(bmat, inv, kK);
+                        if (gf_invert_matrix(bmat, inv, kK) != 0) return false;
                         for (uint32_t e = 0u; e < 6u; ++e) {
                             std::memcpy(&dec_mat[e * kK], &inv[e * kK], kK);
                         }
@@ -1147,9 +1269,10 @@ int main(int argc, char** argv) {
                         for (uint32_t i = 0u; i < 6u; ++i) surv[4u + i] = par_slab + (sl * kR + i) * S;
                         for (uint32_t e = 0u; e < 6u; ++e) outs[e] = rec_slab + (sl * kR + e) * S;
                         run_isal_coded(6, dec_tbls, surv, outs, ch);
-                    });
+                        return true;
+                    })) return 1;
 
-                    measure_isal_chunks("decode_random", [&](size_t sl, size_t seq, size_t ch) {
+                    if (!measure_isal_chunks("decode_random", [&](size_t sl, size_t seq, size_t ch) -> bool {
                         const RandomPattern16& rp = rnd_pats[seq & 15u];
                         uint8_t bmat[kK * kK], inv[kK * kK], dec_mat[kR * kK];
                         alignas(64) uint8_t dec_tbls[kK * kR * 32u];
@@ -1160,7 +1283,7 @@ int main(int argc, char** argv) {
                             surv[i] = (sidx < kK) ? (data_slab + (sl * kK + sidx) * S)
                                                   : (par_slab + (sl * kR + (sidx - kK)) * S);
                         }
-                        (void)gf_invert_matrix(bmat, inv, kK);
+                        if (gf_invert_matrix(bmat, inv, kK) != 0) return false;
                         unsigned char* outs[kR];
                         for (uint32_t e = 0u; e < rp.erased_data_cnt; ++e) {
                             const uint32_t didx = rp.erased_data_idx[e];
@@ -1169,21 +1292,24 @@ int main(int argc, char** argv) {
                         }
                         it.init_tables(kK, static_cast<int>(rp.erased_data_cnt), dec_mat, dec_tbls);
                         run_isal_coded(static_cast<int>(rp.erased_data_cnt), dec_tbls, surv, outs, ch);
-                    });
+                        return true;
+                    })) return 1;
 
-                    measure_isal_chunks("update_parity", [&](size_t sl, size_t, size_t ch) {
+                    if (!measure_isal_chunks("update_parity", [&](size_t sl, size_t, size_t ch) -> bool {
                         unsigned char* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;
                         run_isal_upd(true, data_slab + (sl * kK) * S, new0_slab + sl * S,
                                      del0_slab + sl * S, p_io, ch);
-                    });
+                        return true;
+                    })) return 1;
 
-                    measure_isal_chunks("update_parity_delta", [&](size_t sl, size_t, size_t ch) {
+                    if (!measure_isal_chunks("update_parity_delta", [&](size_t sl, size_t, size_t ch) -> bool {
                         unsigned char* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;
                         run_isal_upd(false, data_slab + (sl * kK) * S, new0_slab + sl * S,
                                      del0_slab + sl * S, p_io, ch);
-                    });
+                        return true;
+                    })) return 1;
                 }
 #endif
 

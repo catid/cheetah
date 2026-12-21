@@ -9,10 +9,13 @@ AVX2, SSSE3, ARMv9 SVE2, ARMv8.2-A NEON+SHA3, ARMv8.0-A NEON, and Scalar backend
 
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
+from mmap import mmap
 from operator import index as _operator_index
-from typing import Iterable, List, Optional, Sequence, Tuple, Union
+from pickle import PickleBuffer
+from typing import List, Optional, Sequence, Tuple, Union
 
 from . import _cheetah_rs as _c
 from ._cheetah_rs import (
@@ -36,8 +39,8 @@ MAX_SHARDS: int = int(_c.CHEETAH_MAX_SHARDS)
 ALIGNMENT: int = int(_c.CHEETAH_ALIGNMENT)
 SPIN_HOLD_OFF: int = int(_c.CHEETAH_SPIN_HOLD_OFF)
 
-ReadableBuffer = Union[bytes, bytearray, memoryview, AlignedBuffer]
-WritableBuffer = Union[bytearray, memoryview, AlignedBuffer]
+WritableBuffer = Union[bytearray, memoryview, AlignedBuffer, mmap, array, PickleBuffer]
+ReadableBuffer = Union[bytes, WritableBuffer]
 
 
 class Result(IntEnum):
@@ -189,6 +192,12 @@ _ISA_STR_MAP = {
 }
 
 
+def _invalid_arg_error(message: str) -> InvalidArgumentError:
+    err = InvalidArgumentError(f"CHEETAH_INVALID_ARGUMENT: {message}")
+    err.code = int(Result.INVALID_ARGUMENT)
+    return err
+
+
 def _strict_int(value: object, name: str) -> int:
     if isinstance(value, bool):
         raise TypeError(f"{name} must be an integer, not bool")
@@ -199,7 +208,7 @@ def _coerce_engine(engine: Union[Engine, int, str]) -> int:
     if isinstance(engine, str):
         key = engine.strip().lower()
         if key not in _ENGINE_STR_MAP:
-            raise InvalidArgumentError(f"unknown engine name: {engine!r}")
+            raise _invalid_arg_error(f"unknown engine name: {engine!r}")
         return int(_ENGINE_STR_MAP[key])
     return _strict_int(engine, "engine")
 
@@ -208,7 +217,7 @@ def _coerce_isa(cpu_isa: Union[CpuIsa, int, str]) -> int:
     if isinstance(cpu_isa, str):
         key = cpu_isa.strip().lower()
         if key not in _ISA_STR_MAP:
-            raise InvalidArgumentError(f"unknown cpu_isa name: {cpu_isa!r}")
+            raise _invalid_arg_error(f"unknown cpu_isa name: {cpu_isa!r}")
         return int(_ISA_STR_MAP[key])
     return _strict_int(cpu_isa, "cpu_isa")
 
@@ -267,7 +276,7 @@ def alloc_shards(count: int, shard_bytes: int, *, fill: int = 0) -> List[Aligned
 
 
 def split_bytes(
-    data: Union[bytes, bytearray, memoryview],
+    data: ReadableBuffer,
     k: int,
     *,
     granularity: int = 1,
@@ -336,12 +345,12 @@ class ThreadPool:
 
 
 class Scratch:
-    """Reusable 64-byte aligned scratch workspace sized for one or more :class:`Plan` geometries (C-28)."""
+    """Reusable 64-byte aligned scratch workspace and per-call metadata staging (C-28, W4-P0-19)."""
 
-    __slots__ = ("_buf",)
+    __slots__ = ("_raw",)
 
     def __init__(self, initial_bytes: int = 0) -> None:
-        self._buf = AlignedBuffer(_strict_int(initial_bytes, "initial_bytes"))
+        self._raw = _c._Scratch(_strict_int(initial_bytes, "initial_bytes"))
 
     @classmethod
     def for_plan(
@@ -352,34 +361,42 @@ class Scratch:
         op_mask: Union[OpMask, int] = OpMask.ALL,
         max_updates: Optional[int] = None,
     ) -> "Scratch":
-        mu = plan.k if (max_updates is None and (int(op_mask) & int(OpMask.UPDATE))) else (max_updates or 0)
-        req = plan.scratch_bytes(shard_bytes, op_mask=op_mask, max_updates=mu)
-        return cls(req)
+        mask_int = _strict_int(op_mask, "op_mask")
+        mu = (
+            plan.k
+            if (max_updates is None and (mask_int & int(OpMask.UPDATE)))
+            else (0 if max_updates is None else _strict_int(max_updates, "max_updates"))
+        )
+        req = plan.scratch_bytes(shard_bytes, op_mask=mask_int, max_updates=mu)
+        sc = cls(req)
+        sc._raw.reserve_meta(plan.n, plan.r, mu)
+        return sc
 
     def ensure(self, required_bytes: int) -> AlignedBuffer:
-        req = _strict_int(required_bytes, "required_bytes")
-        if req > self._buf.nbytes:
-            self._buf = AlignedBuffer(req)
-        return self._buf
+        return self._raw.ensure(_strict_int(required_bytes, "required_bytes"))
 
     @property
     def buffer(self) -> AlignedBuffer:
-        return self._buf
+        return self._raw.buffer
 
     @property
     def nbytes(self) -> int:
-        return int(self._buf.nbytes)
+        return int(self._raw.nbytes)
+
+    @property
+    def meta_alloc_count(self) -> int:
+        return int(self._raw.meta_alloc_count)
 
     def __len__(self) -> int:
-        return int(self._buf.nbytes)
+        return int(self._raw.nbytes)
 
     def __buffer__(self, flags: int) -> memoryview:
-        return memoryview(self._buf)
+        return memoryview(self._raw.buffer)
 
 
-def _unwrap_ws(ws: Optional[Union[WritableBuffer, Scratch]]) -> Optional[WritableBuffer]:
+def _unwrap_ws(ws: Optional[Union[WritableBuffer, Scratch]]) -> object:
     if isinstance(ws, Scratch):
-        return ws.buffer
+        return ws._raw
     return ws
 
 
@@ -597,7 +614,7 @@ class Plan:
 
     def recover_into(
         self,
-        shards: Sequence[Optional[Union[ReadableBuffer, WritableBuffer]]],
+        shards: Sequence[Optional[Union[WritableBuffer, ReadableBuffer]]],
         erased: Sequence[bool],
         *,
         flags: Union[RecoverFlags, int] = RecoverFlags.DATA_ONLY,
@@ -616,7 +633,7 @@ class Plan:
 
     def correct_into(
         self,
-        shards: Sequence[Optional[WritableBuffer]],
+        shards: Sequence[Optional[Union[WritableBuffer, ReadableBuffer]]],
         erased: Optional[Sequence[bool]] = None,
         *,
         flags: Union[CorrectFlags, int] = CorrectFlags.DATA_ONLY,
@@ -665,26 +682,9 @@ class Plan:
         Each entry may be a :class:`ParityUpdate`, a 3-tuple ``(original_index, old_data, new_data)``,
         or a 2-tuple ``(original_index, delta)``.
         """
-        if isinstance(updates, (bytes, bytearray, str)):
-            raise InvalidArgumentError("updates must be a sequence of update descriptors")
-        normalized = []
-        for item in updates:
-            if isinstance(item, ParityUpdate):
-                normalized.append((item.original_index, item.old_data, item.new_data))
-            elif isinstance(item, tuple):
-                if len(item) == 3:
-                    normalized.append((item[0], item[1], item[2]))
-                elif len(item) == 2:
-                    normalized.append((item[0], None, item[1]))
-                else:
-                    raise InvalidArgumentError(
-                        "update tuple must be (original_index, old_data, new_data) or (original_index, delta)"
-                    )
-            else:
-                raise InvalidArgumentError(
-                    f"unsupported update descriptor type: {type(item).__name__}"
-                )
-        self._plan.update_parity(normalized, parity_shards, workspace=_unwrap_ws(workspace))
+        if isinstance(updates, (bytes, bytearray, str, memoryview)):
+            raise _invalid_arg_error("updates must be a sequence of update descriptors")
+        self._plan.update_parity(updates, parity_shards, workspace=_unwrap_ws(workspace))
 
     def __repr__(self) -> str:
         if getattr(self, "_plan", None) is None or self.closed:

@@ -4214,18 +4214,6 @@ CHEETAH_NOINLINE void bary_accum_4_gfni(uint8_t* const* __restrict dsts,
     }
 }
 
-void bary_accum_8_gfni(uint8_t* const* __restrict dsts,
-                       const uint8_t* const* __restrict srcs,
-                       const TowerTwiddle* const* __restrict tw8,
-                       uint32_t count,
-                       size_t off,
-                       size_t len,
-                       bool first_batch,
-                       bool nt_store) noexcept {
-    bary_accum_4_gfni(dsts, srcs, tw8[0], tw8[1], tw8[2], tw8[3], count, off, len, first_batch, nt_store);
-    bary_accum_4_gfni(dsts + 4, srcs, tw8[4], tw8[5], tw8[6], tw8[7], count, off, len, first_batch, nt_store);
-}
-
 // ============================================================================
 // Exact General-Basis Formal Derivative (Cantor 0-mul & Arbitrary Non-Cantor!)
 //   d[r] = XOR_{bit_j(r) == 0} (c_j / b_j) * c[r | 2^j],   d[n-1] = 0.

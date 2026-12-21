@@ -1,18 +1,31 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// libFuzzer target: Exhaustive CHEETAH_2.0 C API Contract & Hostile-Input Fuzzer.
-// Exercises all 27 exported functions in include/cheetah.h under hostile & valid inputs:
-//   - Version/metadata queries, lazy lock-free CPU ISA detection, enum stringifiers
-//   - cheetah_alloc_aligned / cheetah_free_aligned (0, valid, overflow)
-//   - cheetah_thread_pool_create / num_threads / destroy (shared across plans & concurrent callers)
-//   - Hostile cheetah_plan_create (zero/overflowing K, R, out-of-range enums, domain mismatches)
-//   - cheetah_plan_scratch_bytes (op_mask combinations, max_updates, bad shard_bytes/granularity)
-//   - Misaligned workspaces, wrapping/overlapping spans (including plan/report/out_valid aliasing),
-//     undersized workspaces, bad flags, 1-byte misaligned shard buffers, read-only deduplication
-//   - Unified recover (DATA_ONLY, ALL, PREVALIDATED), verify (out_valid 1/0),
-//     locate & correct (DATA_ONLY, ALL, COLLABORATIVE_IRS), and auto-sorting / duplicate-coalescing
-//     cheetah_plan_update_parity (mixed REPLACE + DELTA, 0B scratch for U <= 4 & Direct N <= 256).
+// libFuzzer target: Exhaustive CHEETAH_2.0 C ABI Contract & Hostile-Input Fuzzer.
+// Exercises ALL 27/27 exported functions in include/cheetah.h (cmake/cheetah.map):
+//   1. cheetah_detected_isa            15. cheetah_plan_isa
+//   2. cheetah_options_default         16. cheetah_plan_engine_detail
+//   3. cheetah_result_string           17. cheetah_plan_original_count
+//   4. cheetah_engine_name             18. cheetah_plan_recovery_count
+//   5. cheetah_isa_name                19. cheetah_plan_num_threads
+//   6. cheetah_alignment               20. cheetah_plan_granularity
+//   7. cheetah_alloc_aligned           21. cheetah_plan_scratch_bytes
+//   8. cheetah_free_aligned            22. cheetah_plan_encode
+//   9. cheetah_thread_pool_create      23. cheetah_plan_recover
+//  10. cheetah_thread_pool_destroy     24. cheetah_plan_verify
+//  11. cheetah_thread_pool_num_threads 25. cheetah_plan_locate
+//  12. cheetah_plan_create             26. cheetah_plan_correct
+//  13. cheetah_plan_destroy            27. cheetah_plan_update_parity
+//  14. cheetah_plan_engine
+//
+// Restored coverage invariants:
+//   - Near-UINTPTR_MAX wrapping pointer/workspace/report/update spans
+//   - Hostile CheetahErrorReport layouts (NULL, max_locations > 0 && error_indices == NULL,
+//     overlapping shard/table/mask/plan/workspace, and CHEETAH_REPORT_TRUNCATED 0/1-slot caps)
+//   - Byte-exact before/after buffer & sentinel immutability snapshots on EVERY rejected call
+//   - Read-only input deduplication, cross-size (S1 -> S2) plan reuse, shared CheetahThreadPool,
+//     CHEETAH_CORRECT_COLLABORATIVE_IRS (incl. pre-retry bounded-distance immutability),
+//     CHEETAH_FLAG_PREVALIDATED, and GF(2^32) (N > 65536) + non-zero-scratch parity updates.
 
 #include <fuzzer/FuzzedDataProvider.h>
 
@@ -29,6 +42,21 @@
 #include <vector>
 
 #include "cheetah.h"
+
+// Fixed-width CHEETAH_2.0 ABI layout checks.
+static_assert(sizeof(CheetahResult) == 4u, "CheetahResult must be 4 bytes");
+static_assert(sizeof(CheetahEngine) == 4u, "CheetahEngine must be 4 bytes");
+static_assert(sizeof(CheetahCpuIsa) == 4u, "CheetahCpuIsa must be 4 bytes");
+static_assert(sizeof(CheetahNtPolicy) == 4u, "CheetahNtPolicy must be 4 bytes");
+static_assert(sizeof(CheetahOptions) == (sizeof(void*) == 4u ? 28u : 32u),
+              "CheetahOptions ABI size mismatch");
+static_assert(offsetof(CheetahOptions, pool) == 24u, "CheetahOptions.pool offset");
+static_assert(sizeof(CheetahErrorReport) == (sizeof(void*) == 4u ? 20u : 24u),
+              "CheetahErrorReport ABI size mismatch");
+static_assert(sizeof(CheetahParityUpdate) == (sizeof(void*) == 4u ? 12u : 24u),
+              "CheetahParityUpdate ABI size mismatch");
+static_assert(CHEETAH_OP_ALL == 0x3Fu, "CHEETAH_OP_ALL == 0x3F");
+static_assert(CHEETAH_FLAG_PREVALIDATED == 0x80u, "CHEETAH_FLAG_PREVALIDATED == 0x80");
 
 namespace {
 
@@ -147,6 +175,8 @@ bool run_startup_checks() noexcept {
         const CheetahResult rc = cheetah_plan_create(4u, 2u, &opts, &pg.ptr);
         if (rc == CHEETAH_SUCCESS) {
             FUZZ_CHECK(pg.ptr != nullptr && cheetah_plan_isa(pg.ptr) == isa);
+            const CheetahEngine eng = cheetah_plan_engine(pg.ptr);
+            FUZZ_CHECK(eng >= CHEETAH_ENGINE_DIRECT && eng <= CHEETAH_ENGINE_PHILCH32);
             g_supported_isas.push_back(isa);
         } else {
             FUZZ_CHECK(rc == CHEETAH_PLATFORM_UNSUPPORTED && pg.ptr == nullptr);
@@ -166,7 +196,9 @@ void fuzz_metadata_and_hostile_create(FuzzedDataProvider& fdp) noexcept {
     const char* is = cheetah_isa_name(static_cast<CheetahCpuIsa>(fdp.ConsumeIntegral<uint32_t>()));
     FUZZ_CHECK(is != nullptr && is[0] != '\0');
 
-    // Null plan accessors
+    // Null plan accessors (including cheetah_plan_engine & cheetah_plan_isa)
+    FUZZ_CHECK(cheetah_plan_engine(nullptr) == CHEETAH_ENGINE_AUTO);
+    FUZZ_CHECK(cheetah_plan_isa(nullptr) == CHEETAH_ISA_AUTO);
     FUZZ_CHECK(cheetah_plan_original_count(nullptr) == 0u);
     FUZZ_CHECK(cheetah_plan_recovery_count(nullptr) == 0u);
     FUZZ_CHECK(cheetah_plan_granularity(nullptr) == 0u);
@@ -262,6 +294,7 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
                                 : fdp.ConsumeIntegralInRange<uint32_t>(1u, 16u);
     const uint32_t R = use_gf16 ? fdp.ConsumeIntegralInRange<uint32_t>(1u, 8u)
                                 : fdp.ConsumeIntegralInRange<uint32_t>(0u, 8u);
+    const uint32_t N = K + R;
 
     CheetahOptions opts = cheetah_options_default();
     opts.engine = use_gf16 ? CHEETAH_ENGINE_PHILCH16
@@ -273,6 +306,19 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
     PlanGuard pg;
     FUZZ_CHECK(cheetah_plan_create(K, R, &opts, &pg.ptr) == CHEETAH_SUCCESS && pg.ptr != nullptr);
     const CheetahPlan* plan = pg.ptr;
+
+    // Validate all plan metadata accessors
+    const CheetahEngine res_eng = cheetah_plan_engine(plan);
+    FUZZ_CHECK(res_eng >= CHEETAH_ENGINE_DIRECT && res_eng <= CHEETAH_ENGINE_PHILCH32);
+    if (opts.engine != CHEETAH_ENGINE_AUTO) {
+        FUZZ_CHECK(res_eng == opts.engine);
+    }
+    FUZZ_CHECK(cheetah_plan_isa(plan) == opts.cpu_isa);
+    FUZZ_CHECK(cheetah_plan_original_count(plan) == K);
+    FUZZ_CHECK(cheetah_plan_recovery_count(plan) == R);
+    FUZZ_CHECK(cheetah_plan_num_threads(plan) >= 1u);
+    const char* det_str = cheetah_plan_engine_detail(plan);
+    FUZZ_CHECK(det_str != nullptr && det_str[0] != '\0');
 
     const size_t gran = cheetah_plan_granularity(plan);
     FUZZ_CHECK(gran == 1u || gran == 2u || gran == 4u);
@@ -305,7 +351,8 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
     FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_ws) ==
                exp_r_op);
     FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_UPDATE, K + 1u, &upd_ws) == CHEETAH_INVALID_ARGUMENT);
-    FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_UPDATE, std::min<uint32_t>(K, 4u), &upd_ws) == CHEETAH_SUCCESS);
+    FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_UPDATE, std::min<uint32_t>(K, 4u), &upd_ws) ==
+               CHEETAH_SUCCESS);
     FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ALL, K, &all_ws) == CHEETAH_SUCCESS);
     FUZZ_CHECK(upd_ws == 0u);
     FUZZ_CHECK(all_ws >= std::max({enc_ws, rec_ws, ver_ws, cor_ws}));
@@ -327,9 +374,9 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
     std::vector<const void*> orig_c(K);
     std::vector<void*> rec_m(R);
     std::vector<const void*> rec_c(R);
-    std::vector<void*> shards_rw(K + R);
-    std::vector<const void*> shards_ro(K + R);
-    std::vector<uint8_t> no_erased(K + R, 0u);
+    std::vector<void*> shards_rw(N);
+    std::vector<const void*> shards_ro(N);
+    std::vector<uint8_t> no_erased(N, 0u);
     for (uint32_t i = 0u; i < K; ++i) {
         orig_c[i] = orig_bufs[i].ptr;
         shards_rw[i] = orig_bufs[i].ptr;
@@ -345,14 +392,33 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
     FUZZ_CHECK(cheetah_plan_encode(plan, S, orig_c.data(), R > 0u ? rec_m.data() : nullptr,
                                    enc_ws > 0u ? ws.ptr : nullptr, enc_ws) == CHEETAH_SUCCESS);
 
-    // Misaligned workspace rejection
+    // Byte-exact snapshot of ALL data + parity buffers (including +64B tail sentinels) so we verify
+    // zero output/input mutations across EVERY rejected call below!
+    std::vector<std::vector<uint8_t>> orig_snap(K), rec_snap(R);
+    for (uint32_t i = 0u; i < K; ++i) {
+        orig_snap[i].assign(orig_bufs[i].ptr, orig_bufs[i].ptr + S + 64u);
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        rec_snap[r].assign(rec_bufs[r].ptr, rec_bufs[r].ptr + S + 64u);
+    }
+    auto check_buffers_untouched = [&]() noexcept {
+        for (uint32_t i = 0u; i < K; ++i) {
+            FUZZ_CHECK(std::memcmp(orig_bufs[i].ptr, orig_snap[i].data(), S + 64u) == 0);
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            FUZZ_CHECK(std::memcmp(rec_bufs[r].ptr, rec_snap[r].data(), S + 64u) == 0);
+        }
+    };
+
+    // 1. Misaligned workspace rejection + immutability
     const size_t mis_off = fdp.ConsumeIntegralInRange<size_t>(1u, 63u);
     if (R > 0u) {
         FUZZ_CHECK(cheetah_plan_encode(plan, S, orig_c.data(), rec_m.data(),
                                        ws.ptr + mis_off, ws.bytes - 64u) == CHEETAH_BAD_ALIGNMENT);
-        uint8_t valid = 0u;
+        uint8_t valid = 0x7Eu;
         FUZZ_CHECK(cheetah_plan_verify(plan, S, orig_c.data(), rec_c.data(), &valid,
                                        ws.ptr + mis_off, ws.bytes - 64u) == CHEETAH_BAD_ALIGNMENT);
+        FUZZ_CHECK(valid == 0x7Eu);
         FUZZ_CHECK(cheetah_plan_recover(plan, S, shards_rw.data(), no_erased.data(),
                                         CHEETAH_RECOVER_DATA_ONLY,
                                         ws.ptr + mis_off, ws.bytes - 64u) == CHEETAH_BAD_ALIGNMENT);
@@ -362,9 +428,13 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
         FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), nullptr,
                                         CHEETAH_CORRECT_DATA_ONLY, &rep,
                                         ws.ptr + mis_off, ws.bytes - 64u) == CHEETAH_BAD_ALIGNMENT);
+        CheetahParityUpdate u0{orig_bufs[0].ptr, orig_bufs[0].ptr, 0u};
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, &u0, 1u, rec_m.data(),
+                                              ws.ptr + mis_off, ws.bytes - 64u) == CHEETAH_BAD_ALIGNMENT);
+        check_buffers_untouched();
     }
 
-    // Undersized workspace rejection whenever required scratch > 0
+    // 2. Undersized workspace rejection whenever required scratch > 0
     if (enc_ws > 0u) {
         FUZZ_CHECK(cheetah_plan_encode(plan, S, orig_c.data(), rec_m.data(),
                                        ws.ptr, enc_ws - 1u) == CHEETAH_WORKSPACE_TOO_SMALL);
@@ -377,14 +447,72 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
                                         CHEETAH_CORRECT_ALL, &rep,
                                         ws.ptr, cor_ws - 1u) == CHEETAH_WORKSPACE_TOO_SMALL);
     }
+    check_buffers_untouched();
 
-    // Aliasing / overlap checks: output parity overlapping input data or workspace!
+    // 3. Near-UINTPTR_MAX wrapping pointer / workspace / report / update spans (must reject without deref!)
+    if (R > 0u && S >= 2u) {
+        void* wrap_shard = reinterpret_cast<void*>(std::numeric_limits<uintptr_t>::max() - (S / 2u));
+        void* wrap_ws64 = reinterpret_cast<void*>(~uintptr_t{63u});  // 64B-aligned, wraps on + 128!
+
+        std::vector<const void*> bad_orig = orig_c;
+        bad_orig[0] = wrap_shard;
+        FUZZ_CHECK(cheetah_plan_encode(plan, S, bad_orig.data(), rec_m.data(),
+                                       ws.ptr, ws.bytes) == CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_encode(plan, S, orig_c.data(), rec_m.data(),
+                                       wrap_ws64, 128u) == CHEETAH_INVALID_ARGUMENT);
+
+        uint8_t valid = 0x7Eu;
+        FUZZ_CHECK(cheetah_plan_verify(plan, S, bad_orig.data(), rec_c.data(), &valid,
+                                       ws.ptr, ver_ws) == CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(valid == 0x7Eu);
+
+        std::vector<void*> bad_rw = shards_rw;
+        bad_rw[0] = wrap_shard;
+        FUZZ_CHECK(cheetah_plan_recover(plan, S, bad_rw.data(), no_erased.data(),
+                                        CHEETAH_RECOVER_DATA_ONLY, ws.ptr, rec_ws) ==
+                   CHEETAH_INVALID_ARGUMENT);
+
+        std::vector<const void*> bad_ro = shards_ro;
+        bad_ro[0] = wrap_shard;
+        CheetahErrorReport rep{};
+        FUZZ_CHECK(cheetah_plan_locate(plan, S, bad_ro.data(), nullptr, &rep,
+                                       ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_correct(plan, S, bad_rw.data(), nullptr,
+                                        CHEETAH_CORRECT_ALL, &rep, ws.ptr, cor_ws) ==
+                   CHEETAH_INVALID_ARGUMENT);
+
+        // Wrapping error_indices span
+        CheetahErrorReport wrap_rep{};
+        wrap_rep.error_indices = reinterpret_cast<uint32_t*>(~uintptr_t{3u});
+        wrap_rep.max_locations = 4u;
+        FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), nullptr, &wrap_rep,
+                                       ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), nullptr,
+                                        CHEETAH_CORRECT_ALL, &wrap_rep, ws.ptr, cor_ws) ==
+                   CHEETAH_INVALID_ARGUMENT);
+
+        // Wrapping update descriptor pointer
+        CheetahParityUpdate wrap_upd{nullptr, wrap_shard, 0u};
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, &wrap_upd, 1u, rec_m.data(),
+                                              nullptr, 0u) == CHEETAH_INVALID_ARGUMENT);
+        check_buffers_untouched();
+    }
+
+    // 4. Hostile CheetahErrorReport layouts, aliasing/overlap, excess erasures, and bad update descriptors
     if (R > 0u) {
         std::vector<void*> alias_rec = rec_m;
         alias_rec[0] = orig_bufs[0].ptr;
         FUZZ_CHECK(cheetah_plan_encode(plan, S, orig_c.data(), alias_rec.data(),
                                        ws.ptr, ws.bytes) == CHEETAH_INVALID_ARGUMENT);
+        if (R >= 2u && S > 1u) {
+            // Partial +1 B overlap between parity outputs
+            alias_rec = rec_m;
+            alias_rec[1] = static_cast<uint8_t*>(alias_rec[0]) + 1u;
+            FUZZ_CHECK(cheetah_plan_encode(plan, S, orig_c.data(), alias_rec.data(),
+                                           ws.ptr, ws.bytes) == CHEETAH_INVALID_ARGUMENT);
+        }
         if (enc_ws > 0u) {
+            alias_rec = rec_m;
             alias_rec[0] = ws.ptr;
             FUZZ_CHECK(cheetah_plan_encode(plan, S, orig_c.data(), alias_rec.data(),
                                            ws.ptr, enc_ws) == CHEETAH_INVALID_ARGUMENT);
@@ -395,12 +523,103 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
         FUZZ_CHECK(cheetah_plan_verify(plan, S, orig_c.data(), rec_c.data(),
                                        alias_valid, ws.ptr, ver_ws) == CHEETAH_INVALID_ARGUMENT);
 
+        // Excess erasures (R + 1 <= N) must return CHEETAH_NEED_MORE_DATA with 0 mutations!
+        if (R + 1u <= N) {
+            std::vector<uint8_t> excess_er(N, 0u);
+            for (uint32_t i = 0u; i < R + 1u; ++i) excess_er[i] = 1u;
+            FUZZ_CHECK(cheetah_plan_recover(plan, S, shards_rw.data(), excess_er.data(),
+                                            CHEETAH_RECOVER_ALL, ws.ptr, rec_ws) ==
+                       CHEETAH_NEED_MORE_DATA);
+            CheetahErrorReport rep_ex{};
+            FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), excess_er.data(), &rep_ex,
+                                           ws.ptr, cor_ws) == CHEETAH_NEED_MORE_DATA);
+            FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), excess_er.data(),
+                                            CHEETAH_CORRECT_ALL, &rep_ex, ws.ptr, cor_ws) ==
+                       CHEETAH_NEED_MORE_DATA);
+        }
+
+        // Hostile CheetahErrorReport: NULL report on locate, max_locations > 0 && error_indices == NULL,
+        // report struct overlapping shard[0], and error_indices overlapping shard[0] / workspace!
+        FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), nullptr, nullptr,
+                                       ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        CheetahErrorReport bad_rep{};
+        bad_rep.error_indices = nullptr;
+        bad_rep.max_locations = 2u;
+        FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), nullptr, &bad_rep,
+                                       ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), nullptr,
+                                        CHEETAH_CORRECT_ALL, &bad_rep, ws.ptr, cor_ws) ==
+                   CHEETAH_INVALID_ARGUMENT);
+
+        CheetahErrorReport alias_idx_rep{};
+        alias_idx_rep.error_indices = reinterpret_cast<uint32_t*>(orig_bufs[0].ptr);
+        alias_idx_rep.max_locations = 1u;
+        FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), nullptr, &alias_idx_rep,
+                                       ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), nullptr,
+                                        CHEETAH_CORRECT_ALL, &alias_idx_rep, ws.ptr, cor_ws) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        if (cor_ws >= sizeof(uint32_t)) {
+            alias_idx_rep.error_indices = reinterpret_cast<uint32_t*>(ws.ptr);
+            FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), nullptr, &alias_idx_rep,
+                                           ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        }
+        if (S >= sizeof(CheetahErrorReport)) {
+            auto* rep_in_shard = reinterpret_cast<CheetahErrorReport*>(orig_bufs[0].ptr);
+            CheetahErrorReport saved_bytes{};
+            std::memcpy(&saved_bytes, rep_in_shard, sizeof(CheetahErrorReport));
+            std::memset(rep_in_shard, 0, sizeof(CheetahErrorReport));
+            FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), nullptr, rep_in_shard,
+                                           ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+            std::memcpy(rep_in_shard, &saved_bytes, sizeof(CheetahErrorReport));
+        }
+
         // Invalid flags on recover & correct
         FUZZ_CHECK(cheetah_plan_recover(plan, S, shards_rw.data(), no_erased.data(),
                                         0x4000u, ws.ptr, rec_ws) == CHEETAH_INVALID_ARGUMENT);
         CheetahErrorReport rep{};
         FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), nullptr,
                                         0x4000u, &rep, ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+
+        // Hostile update_parity rejections (out-of-range index, NULL new_data, input aliasing parity)
+        CheetahParityUpdate bad_u1{nullptr, orig_bufs[0].ptr, K};
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, &bad_u1, 1u, rec_m.data(),
+                                              nullptr, 0u) == CHEETAH_INVALID_ARGUMENT);
+        CheetahParityUpdate bad_u2{orig_bufs[0].ptr, nullptr, 0u};
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, &bad_u2, 1u, rec_m.data(),
+                                              nullptr, 0u) == CHEETAH_INVALID_ARGUMENT);
+        CheetahParityUpdate bad_u3{rec_m[0], orig_bufs[0].ptr, 0u};
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, &bad_u3, 1u, rec_m.data(),
+                                              nullptr, 0u) == CHEETAH_INVALID_ARGUMENT);
+        CheetahParityUpdate bad_u4{orig_bufs[0].ptr, rec_m[0], 0u};
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, &bad_u4, 1u, rec_m.data(),
+                                              nullptr, 0u) == CHEETAH_INVALID_ARGUMENT);
+        check_buffers_untouched();
+
+        // 5. Read-only input deduplication MUST SUCCEED:
+        //    - All K input pointers identical on encode & verify
+        //    - old_data == new_data zero-delta replacement on update_parity (leaves parity unchanged!)
+        std::vector<const void*> dedup_orig(K, orig_bufs[0].ptr);
+        std::vector<AlignedBuf> dedup_par_bufs;
+        std::vector<void*> dedup_par_m(R);
+        std::vector<const void*> dedup_par_c(R);
+        dedup_par_bufs.reserve(R);
+        for (uint32_t r = 0u; r < R; ++r) {
+            dedup_par_bufs.emplace_back(S);
+            dedup_par_m[r] = dedup_par_bufs.back().ptr;
+            dedup_par_c[r] = dedup_par_bufs.back().ptr;
+        }
+        FUZZ_CHECK(cheetah_plan_encode(plan, S, dedup_orig.data(), dedup_par_m.data(),
+                                       enc_ws > 0u ? ws.ptr : nullptr, enc_ws) == CHEETAH_SUCCESS);
+        uint8_t dedup_valid = 0u;
+        FUZZ_CHECK(cheetah_plan_verify(plan, S, dedup_orig.data(), dedup_par_c.data(), &dedup_valid,
+                                       ver_ws > 0u ? ws.ptr : nullptr, ver_ws) == CHEETAH_SUCCESS);
+        FUZZ_CHECK(dedup_valid == 1u);
+
+        CheetahParityUpdate noop_upd{orig_bufs[0].ptr, orig_bufs[0].ptr, 0u};
+        FUZZ_CHECK(cheetah_plan_update_parity(plan, S, &noop_upd, 1u, rec_m.data(),
+                                              nullptr, 0u) == CHEETAH_SUCCESS);
+        check_buffers_untouched();
     }
 }
 
@@ -425,6 +644,7 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
     PlanGuard pg;
     FUZZ_CHECK(cheetah_plan_create(K, R, &opts, &pg.ptr) == CHEETAH_SUCCESS);
     const CheetahPlan* plan = pg.ptr;
+    FUZZ_CHECK(cheetah_plan_engine(plan) != CHEETAH_ENGINE_AUTO);
     const size_t gran = cheetah_plan_granularity(plan);
     const size_t S = gran * fdp.ConsumeIntegralInRange<size_t>(1u, 160u);
     const size_t mis = fdp.ConsumeIntegralInRange<size_t>(0u, 15u);  // Test arbitrary 1B alignment!
@@ -461,7 +681,7 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
                                    all_ws > 0u ? ws.ptr : nullptr, all_ws) == CHEETAH_SUCCESS);
     FUZZ_CHECK(valid == 1u);
 
-    // Unsorted + duplicate-index mixed REPLACE / DELTA parity update!
+    // 1. Unsorted + duplicate-index mixed REPLACE / DELTA parity update!
     const uint32_t u_cnt = fdp.ConsumeIntegralInRange<uint32_t>(1u, std::min<uint32_t>(K, 10u));
     std::vector<AlignedBuf> old_snaps, new_vals, deltas;
     old_snaps.reserve(u_cnt);
@@ -472,7 +692,6 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
         const uint32_t idx = fdp.ConsumeIntegralInRange<uint32_t>(0u, K - 1u);
         upds[u].original_index = idx;
         if (fdp.ConsumeBool()) {
-            // DELTA update
             deltas.emplace_back(S + 32u);
             uint8_t* dp = deltas.back().ptr + mis;
             fill_pattern(dp, S, seed ^ (0xD000ULL + u));
@@ -480,7 +699,6 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
             upds[u].old_data = nullptr;
             upds[u].new_data = dp;
         } else {
-            // REPLACE update (capture current state before overwriting so duplicate indices chain!)
             old_snaps.emplace_back(S + 32u);
             new_vals.emplace_back(S + 32u);
             uint8_t* op = old_snaps.back().ptr + mis;
@@ -500,13 +718,19 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
                                           dyn_upd_ws > 0u ? uws.ptr : nullptr, dyn_upd_ws) ==
                CHEETAH_SUCCESS);
 
-    // Verify updated codeword matches full re-encode!
+    // Verify updated codeword matches full re-encode, and negative verify sets valid == 0!
     valid = 0u;
     FUZZ_CHECK(cheetah_plan_verify(plan, S, orig_c.data(), rec_c.data(), &valid,
                                    all_ws > 0u ? ws.ptr : nullptr, all_ws) == CHEETAH_SUCCESS);
     FUZZ_CHECK(valid == 1u);
+    rec_p[0][S - 1u] ^= 0x01u;
+    valid = 1u;
+    FUZZ_CHECK(cheetah_plan_verify(plan, S, orig_c.data(), rec_c.data(), &valid,
+                                   all_ws > 0u ? ws.ptr : nullptr, all_ws) == CHEETAH_SUCCESS);
+    FUZZ_CHECK(valid == 0u);
+    rec_p[0][S - 1u] ^= 0x01u;
 
-    // Erase up to R shards and recover (DATA_ONLY or ALL)
+    // 2. Erase up to R shards and recover (DATA_ONLY or ALL, with optional CHEETAH_FLAG_PREVALIDATED)
     const uint32_t e_cnt = fdp.ConsumeIntegralInRange<uint32_t>(1u, R);
     std::vector<uint8_t> erased(N, 0u);
     for (uint32_t t = 0u; t < e_cnt; ++t) {
@@ -537,7 +761,191 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
         }
     }
 
-    // Occasional concurrent lock-free execution on shared const CheetahPlan*
+    // 3. Locate (incl. CHEETAH_REPORT_TRUNCATED) & Correct (bounded-distance AND CHEETAH_CORRECT_COLLABORATIVE_IRS!)
+    if (R >= 2u) {
+        const bool try_collab = (R >= 3u && S >= 32u && fdp.ConsumeBool());
+        const uint32_t max_e = try_collab ? (R - 1u) : (R / 2u);
+        const uint32_t n_err = fdp.ConsumeIntegralInRange<uint32_t>(1u, max_e);
+
+        std::vector<AlignedBuf> cor_bufs;
+        cor_bufs.reserve(N);
+        std::vector<void*> cor_rw(N);
+        std::vector<const void*> cor_ro(N);
+        for (uint32_t i = 0u; i < N; ++i) {
+            cor_bufs.emplace_back(S + 32u);
+            uint8_t* p = cor_bufs.back().ptr + mis;
+            std::memcpy(p, (i < K) ? orig_p[i] : rec_p[i - K], S);
+            cor_rw[i] = p;
+            cor_ro[i] = p;
+        }
+        std::vector<uint32_t> bad_slots;
+        bad_slots.reserve(n_err);
+        for (uint32_t i = 0u; i < N && bad_slots.size() < n_err; ++i) {
+            const uint32_t cand = (i * 5u + static_cast<uint32_t>(seed & 0xFFu)) % N;
+            if (std::find(bad_slots.begin(), bad_slots.end(), cand) == bad_slots.end()) {
+                bad_slots.push_back(cand);
+            }
+        }
+        std::sort(bad_slots.begin(), bad_slots.end());
+        for (size_t bi = 0u; bi < bad_slots.size(); ++bi) {
+            auto* p = static_cast<uint8_t*>(cor_rw[bad_slots[bi]]);
+            for (size_t b = 0u; b < S; ++b) {
+                uint64_t mseed = seed ^ (static_cast<uint64_t>(bi + 1u) << 32u) ^ b;
+                p[b] ^= static_cast<uint8_t>((splitmix64(mseed) & 0xFEu) | 1u);
+            }
+        }
+
+        if (2u * n_err <= R) {
+            // Bounded-distance locate with truncated report (max_locations = 0 or 1)
+            uint32_t one_loc = 0xDEADBEEFu;
+            CheetahErrorReport tr_rep{};
+            tr_rep.max_locations = (n_err >= 2u && fdp.ConsumeBool()) ? 1u : 0u;
+            tr_rep.error_indices = (tr_rep.max_locations > 0u) ? &one_loc : nullptr;
+            FUZZ_CHECK(cheetah_plan_locate(plan, S, cor_ro.data(), nullptr, &tr_rep,
+                                           all_ws > 0u ? ws.ptr : nullptr, all_ws) == CHEETAH_SUCCESS);
+            FUZZ_CHECK(tr_rep.num_errors == n_err && tr_rep.num_erasures == 0u);
+            FUZZ_CHECK(tr_rep.flags_out == CHEETAH_REPORT_TRUNCATED);
+            if (tr_rep.max_locations == 1u) {
+                FUZZ_CHECK(one_loc == bad_slots[0]);
+            }
+
+            const bool cor_all = fdp.ConsumeBool();
+            std::vector<uint32_t> locs(R, 0u);
+            CheetahErrorReport rep{};
+            rep.error_indices = locs.data();
+            rep.max_locations = R;
+            const uint32_t cflags = (cor_all ? CHEETAH_CORRECT_ALL : CHEETAH_CORRECT_DATA_ONLY) |
+                                    (try_collab ? CHEETAH_CORRECT_COLLABORATIVE_IRS : 0u);
+            FUZZ_CHECK(cheetah_plan_correct(plan, S, cor_rw.data(), nullptr, cflags, &rep,
+                                            all_ws > 0u ? ws.ptr : nullptr, all_ws) == CHEETAH_SUCCESS);
+            FUZZ_CHECK(rep.num_errors == n_err && rep.flags_out == 0u);
+            for (uint32_t t = 0u; t < n_err; ++t) FUZZ_CHECK(locs[t] == bad_slots[t]);
+            for (uint32_t i = 0u; i < (cor_all ? N : K); ++i) {
+                const uint8_t* ref = (i < K) ? orig_p[i] : rec_p[i - K];
+                FUZZ_CHECK(std::memcmp(cor_rw[i], ref, S) == 0);
+            }
+        } else {
+            // Beyond half-distance (2 * n_err > R):
+            //   (i) Bounded-distance correct MUST reject with CHEETAH_UNCORRECTABLE and 0 buffer mutations!
+            std::vector<std::vector<uint8_t>> pre_snap(N);
+            for (uint32_t i = 0u; i < N; ++i) {
+                const auto* p = static_cast<const uint8_t*>(cor_rw[i]);
+                pre_snap[i].assign(p, p + S);
+            }
+            std::vector<uint32_t> locs(R, 0u);
+            CheetahErrorReport rep{};
+            rep.error_indices = locs.data();
+            rep.max_locations = R;
+            FUZZ_CHECK(cheetah_plan_correct(plan, S, cor_rw.data(), nullptr,
+                                            CHEETAH_CORRECT_ALL, &rep,
+                                            all_ws > 0u ? ws.ptr : nullptr, all_ws) ==
+                       CHEETAH_UNCORRECTABLE);
+            for (uint32_t i = 0u; i < N; ++i) {
+                FUZZ_CHECK(std::memcmp(cor_rw[i], pre_snap[i].data(), S) == 0);
+            }
+
+            //   (ii) Retry with CHEETAH_CORRECT_COLLABORATIVE_IRS: either succeeds with exact truth or
+            //        rejects rank-deficient inputs with 0 buffer mutations!
+            const CheetahResult irc = cheetah_plan_correct(
+                plan, S, cor_rw.data(), nullptr,
+                CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                &rep, all_ws > 0u ? ws.ptr : nullptr, all_ws);
+            if (irc == CHEETAH_SUCCESS) {
+                for (uint32_t i = 0u; i < N; ++i) {
+                    const uint8_t* ref = (i < K) ? orig_p[i] : rec_p[i - K];
+                    FUZZ_CHECK(std::memcmp(cor_rw[i], ref, S) == 0);
+                }
+            } else {
+                FUZZ_CHECK(irc == CHEETAH_UNCORRECTABLE);
+                for (uint32_t i = 0u; i < N; ++i) {
+                    FUZZ_CHECK(std::memcmp(cor_rw[i], pre_snap[i].data(), S) == 0);
+                }
+            }
+        }
+    }
+
+    // 4. Cross-size (S -> S2) dynamic plan reuse on the SAME const CheetahPlan*!
+    {
+        const size_t S2 = (S >= 64u * gran) ? (3u * gran) : (S + 17u * gran);
+        size_t ws2_b = 0u;
+        FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S2, CHEETAH_OP_ENCODE | CHEETAH_OP_VERIFY | CHEETAH_OP_RECOVER,
+                                              0u, &ws2_b) == CHEETAH_SUCCESS);
+        AlignedBuf ws2(ws2_b);
+        std::vector<AlignedBuf> o2, r2;
+        std::vector<const void*> o2_c(K), r2_c(R);
+        std::vector<void*> r2_m(R), rw2(N);
+        o2.reserve(K);
+        r2.reserve(R);
+        for (uint32_t i = 0u; i < K; ++i) {
+            o2.emplace_back(S2);
+            fill_pattern(o2.back().ptr, S2, seed ^ (0x5252ULL + i));
+            o2_c[i] = o2.back().ptr;
+            rw2[i] = o2.back().ptr;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            r2.emplace_back(S2);
+            r2_m[r] = r2.back().ptr;
+            r2_c[r] = r2.back().ptr;
+            rw2[K + r] = r2.back().ptr;
+        }
+        FUZZ_CHECK(cheetah_plan_encode(plan, S2, o2_c.data(), r2_m.data(),
+                                       ws2_b > 0u ? ws2.ptr : nullptr, ws2_b) == CHEETAH_SUCCESS);
+        uint8_t v2 = 0u;
+        FUZZ_CHECK(cheetah_plan_verify(plan, S2, o2_c.data(), r2_c.data(), &v2,
+                                       ws2_b > 0u ? ws2.ptr : nullptr, ws2_b) == CHEETAH_SUCCESS &&
+                   v2 == 1u);
+        AlignedBuf rec0_s2(S2);
+        std::vector<uint8_t> er2(N, 0u);
+        er2[0] = 1u;
+        rw2[0] = rec0_s2.ptr;
+        FUZZ_CHECK(cheetah_plan_recover(plan, S2, rw2.data(), er2.data(), CHEETAH_RECOVER_DATA_ONLY,
+                                        ws2_b > 0u ? ws2.ptr : nullptr, ws2_b) == CHEETAH_SUCCESS);
+        FUZZ_CHECK(std::memcmp(rec0_s2.ptr, o2[0].ptr, S2) == 0);
+    }
+
+    // 5. Occasional GF(2^32) (N > 65536, granularity == 4) & non-zero-scratch (R > 64, U > 4) parity updates!
+    if (fdp.remaining_bytes() > 0u && fdp.ConsumeIntegralInRange<uint8_t>(0u, 7u) == 0u) {
+        const bool test_gf32 = fdp.ConsumeBool();
+        const uint32_t wK = test_gf32 ? 65537u : 12u;
+        const uint32_t wR = test_gf32 ? 2u : 66u;
+        const size_t wS = test_gf32 ? (size_t{4u} * fdp.ConsumeIntegralInRange<size_t>(1u, 4u))
+                                    : (size_t{2u} * fdp.ConsumeIntegralInRange<size_t>(1u, 33u));
+        CheetahOptions wopts = cheetah_options_default();
+        wopts.engine = test_gf32 ? CHEETAH_ENGINE_PHILCH32 : CHEETAH_ENGINE_AUTO;
+        PlanGuard wpg;
+        const CheetahResult wrc = cheetah_plan_create(wK, wR, &wopts, &wpg.ptr);
+        FUZZ_CHECK(wrc == CHEETAH_SUCCESS || wrc == CHEETAH_OUT_OF_MEMORY);
+        if (wrc == CHEETAH_SUCCESS) {
+            if (test_gf32) {
+                FUZZ_CHECK(cheetah_plan_engine(wpg.ptr) == CHEETAH_ENGINE_PHILCH32);
+                FUZZ_CHECK(cheetah_plan_granularity(wpg.ptr) == 4u);
+            }
+            const uint32_t wU = test_gf32 ? 2u : 5u;
+            size_t w_uws = 0u;
+            FUZZ_CHECK(cheetah_plan_scratch_bytes(wpg.ptr, wS, CHEETAH_OP_UPDATE, wU, &w_uws) ==
+                       CHEETAH_SUCCESS);
+            if (!test_gf32) {
+                FUZZ_CHECK(w_uws > 0u);  // R = 66 > 64 & U = 5 > 4 requires non-zero scratch!
+            }
+            AlignedBuf w_uws_buf(w_uws);
+            std::vector<uint8_t> par_slab(static_cast<size_t>(wR) * wS, 0u);
+            std::vector<void*> par_m(wR);
+            for (uint32_t r = 0u; r < wR; ++r) par_m[r] = par_slab.data() + static_cast<size_t>(r) * wS;
+            std::vector<uint8_t> old_b(static_cast<size_t>(wU) * wS, 0x11u);
+            std::vector<uint8_t> new_b(static_cast<size_t>(wU) * wS, 0x5Au);
+            std::vector<CheetahParityUpdate> w_upds(wU);
+            for (uint32_t u = 0u; u < wU; ++u) {
+                w_upds[u].original_index = test_gf32 ? (wK - 1u - (u & 1u)) : ((wU - 1u - u) * 2u);
+                w_upds[u].old_data = ((u & 1u) == 0u) ? nullptr : (old_b.data() + static_cast<size_t>(u) * wS);
+                w_upds[u].new_data = new_b.data() + static_cast<size_t>(u) * wS;
+            }
+            FUZZ_CHECK(cheetah_plan_update_parity(wpg.ptr, wS, w_upds.data(), wU, par_m.data(),
+                                                  w_uws > 0u ? w_uws_buf.ptr : nullptr, w_uws) ==
+                       CHEETAH_SUCCESS);
+        }
+    }
+
+    // 6. Occasional concurrent lock-free execution on shared const CheetahPlan*
     if (fdp.remaining_bytes() > 0u && fdp.ConsumeIntegralInRange<uint8_t>(0u, 31u) == 17u) {
         auto worker = [&](uint64_t tseed) {
             AlignedBuf tws(all_ws);

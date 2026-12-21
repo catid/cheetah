@@ -1,12 +1,24 @@
+from array import array
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
+from mmap import mmap
+from pickle import PickleBuffer
 import sys
-from typing import List, Optional, Sequence, SupportsIndex, Tuple, Union
+from typing import (
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Protocol,
+    Sequence,
+    SupportsIndex,
+    Tuple,
+    Union,
+    overload,
+)
 
 if sys.version_info >= (3, 12):
-    from collections.abc import Buffer as _Buffer
-else:
-    from typing import Any as _Buffer
+    from collections.abc import Buffer as _ReadOnlyBuffer
 
 __version__: str
 VERSION_INFO: Tuple[int, int, int]
@@ -24,12 +36,18 @@ class UncorrectableError(CheetahError): ...
 class UnsupportedError(CheetahError): ...
 class InvalidArgumentError(CheetahError, ValueError): ...
 
+class _SupportsWritableArray(Protocol):
+    @property
+    def __array_interface__(self) -> Dict[str, object]: ...
+
 class AlignedBuffer:
     def __init__(self, size: int, *, fill: int = 0) -> None: ...
     @classmethod
-    def from_bytes(cls, data: ReadableBuffer) -> AlignedBuffer: ...
+    def from_bytes(cls, data: ReadableBuffer, /) -> AlignedBuffer: ...
     def tobytes(self) -> bytes: ...
     def fill(self, byte_val: int, /) -> None: ...
+    def resize(self, size: int, *, fill: int = 0) -> None: ...
+    def close(self) -> None: ...
     def __len__(self) -> int: ...
     def __buffer__(self, flags: int) -> memoryview: ...
     @property
@@ -38,9 +56,25 @@ class AlignedBuffer:
     def nbytes(self) -> int: ...
     @property
     def is_aligned(self) -> bool: ...
+    @property
+    def closed(self) -> bool: ...
 
-ReadableBuffer = Union[bytes, bytearray, memoryview, AlignedBuffer, _Buffer]
-WritableBuffer = Union[bytearray, memoryview, AlignedBuffer, _Buffer]
+# W4-P1-20: WritableBuffer strictly excludes immutable `bytes`, `collections.abc.Buffer`, and `Any`.
+WritableBuffer = Union[
+    bytearray,
+    memoryview,
+    AlignedBuffer,
+    mmap,
+    array[int],
+    PickleBuffer,
+    _SupportsWritableArray,
+]
+
+if sys.version_info >= (3, 12):
+    ReadableBuffer = Union[bytes, WritableBuffer, _ReadOnlyBuffer]
+else:
+    ReadableBuffer = Union[bytes, WritableBuffer]
+
 IntLike = SupportsIndex
 
 class Result(IntEnum):
@@ -149,10 +183,27 @@ class Scratch:
     def buffer(self) -> AlignedBuffer: ...
     @property
     def nbytes(self) -> int: ...
+    @property
+    def meta_alloc_count(self) -> int: ...
     def __len__(self) -> int: ...
     def __buffer__(self, flags: int) -> memoryview: ...
 
 WorkspaceArg = Optional[Union[WritableBuffer, Scratch]]
+
+# C-31 shard slot roles for zero-copy `recover_into` and `correct_into`:
+# - Under `ALL`, all erased/repaired slots across `[0..K+R)` require non-None `WritableBuffer`s.
+# - Under `DATA_ONLY`, data destinations `[0..K)` require `WritableBuffer`s, surviving parity `[K..K+R)`
+#   may be read-only `ReadableBuffer`s, and unrecovered erased parity slots may be `None`.
+RecoverAllShard = Union[WritableBuffer, ReadableBuffer]
+RecoverDataOnlyShard = Optional[Union[WritableBuffer, ReadableBuffer]]
+CorrectAllShard = WritableBuffer
+CorrectDataOnlyShard = Optional[Union[WritableBuffer, ReadableBuffer]]
+_RecoverDataOnlyFlags = Literal[RecoverFlags.DATA_ONLY, RecoverFlags.PREVALIDATED]
+_CorrectDataOnlyFlags = Literal[
+    CorrectFlags.DATA_ONLY,
+    CorrectFlags.COLLABORATIVE_IRS,
+    CorrectFlags.PREVALIDATED,
+]
 
 def alignment() -> int: ...
 def detected_isa() -> CpuIsa: ...
@@ -265,21 +316,44 @@ class Plan:
         *,
         workspace: WorkspaceArg = None,
     ) -> None: ...
+    @overload
     def recover_into(
         self,
-        shards: Sequence[Optional[Union[ReadableBuffer, WritableBuffer]]],
+        shards: Sequence[RecoverDataOnlyShard],
         erased: Sequence[bool],
         *,
-        flags: Union[RecoverFlags, int] = RecoverFlags.DATA_ONLY,
+        flags: _RecoverDataOnlyFlags = ...,
         shard_bytes: Optional[int] = None,
         workspace: WorkspaceArg = None,
     ) -> None: ...
+    @overload
+    def recover_into(
+        self,
+        shards: Sequence[RecoverAllShard],
+        erased: Sequence[bool],
+        *,
+        flags: Union[RecoverFlags, int],
+        shard_bytes: Optional[int] = None,
+        workspace: WorkspaceArg = None,
+    ) -> None: ...
+    @overload
     def correct_into(
         self,
-        shards: Sequence[Optional[WritableBuffer]],
+        shards: Sequence[CorrectDataOnlyShard],
         erased: Optional[Sequence[bool]] = None,
         *,
-        flags: Union[CorrectFlags, int] = CorrectFlags.DATA_ONLY,
+        flags: _CorrectDataOnlyFlags = ...,
+        max_locations: Optional[int] = None,
+        shard_bytes: Optional[int] = None,
+        workspace: WorkspaceArg = None,
+    ) -> ErrorReport: ...
+    @overload
+    def correct_into(
+        self,
+        shards: Sequence[CorrectAllShard],
+        erased: Optional[Sequence[bool]] = None,
+        *,
+        flags: Union[CorrectFlags, int],
         max_locations: Optional[int] = None,
         shard_bytes: Optional[int] = None,
         workspace: WorkspaceArg = None,

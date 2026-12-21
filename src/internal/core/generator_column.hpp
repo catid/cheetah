@@ -587,57 +587,11 @@ struct PuPanelStepperState {
         }
 
         if (m.is_direct) {
-            if (m.desc.is_raid6 || (m.f.bits == 8u && m.desc.direct_parity_mat_8) ||
-                (m.f.bits == 16u && m.desc.direct_parity_mat_16)) {
-                for (uint32_t rl = 0u; rl < row_cnt; ++rl) {
-                    const uint32_t r = r_lo + rl;
-                    uint32_t* row_out = out_panel + static_cast<size_t>(rl) * u_cnt;
-                    for (uint32_t u = 0u; u < u_cnt; ++u) {
-                        row_out[u] = m.direct_entry(r, orig_indices[u]);
-                    }
-                }
-                return;
-            }
-            uint32_t diffs[64];
-            uint32_t invs[64];
-            uint32_t base_invs[64];
-            uint32_t scr[64];
-            uint32_t xr_over_k[64];
-            for (uint32_t b0 = 0u; b0 < row_cnt; b0 += 64u) {
-                const uint32_t cnt = (row_cnt - b0 < 64u) ? (row_cnt - b0) : 64u;
-                const uint32_t r_base = m.K + r_lo + b0;
-                const bool aligned64 = (cnt == 64u) && ((r_base & 63u) == 0u);
-                uint32_t prev_d_base = 0xFFFFFFFFu;
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    xr_over_k[i] = m.f.mul(r_base + i, inv_K);
-                }
+            for (uint32_t rl = 0u; rl < row_cnt; ++rl) {
+                const uint32_t r = r_lo + rl;
+                uint32_t* row_out = out_panel + static_cast<size_t>(rl) * u_cnt;
                 for (uint32_t u = 0u; u < u_cnt; ++u) {
-                    const uint32_t d = orig_indices[u];
-                    const uint32_t kd = m.K ^ d;
-                    if (aligned64) {
-                        const uint32_t d_base = d & ~uint32_t{63u};
-                        const uint32_t low6 = d & 63u;
-                        if (d_base != prev_d_base) {
-                            for (uint32_t i = 0u; i < 64u; ++i) {
-                                diffs[i] = (r_base + i) ^ d_base;
-                            }
-                            m.f.batch_inv(diffs, base_invs, scr, 64u);
-                            prev_d_base = d_base;
-                        }
-                        for (uint32_t i = 0u; i < 64u; ++i) {
-                            out_panel[static_cast<size_t>(b0 + i) * u_cnt + u] =
-                                m.f.mul(m.f.mul(xr_over_k[i], kd), base_invs[i ^ low6]);
-                        }
-                    } else {
-                        for (uint32_t i = 0u; i < cnt; ++i) {
-                            diffs[i] = (r_base + i) ^ d;
-                        }
-                        m.f.batch_inv(diffs, invs, scr, cnt);
-                        for (uint32_t i = 0u; i < cnt; ++i) {
-                            out_panel[static_cast<size_t>(b0 + i) * u_cnt + u] =
-                                m.f.mul(m.f.mul(xr_over_k[i], kd), invs[i]);
-                        }
-                    }
+                    row_out[u] = m.direct_entry(r, orig_indices[u]);
                 }
             }
             return;
