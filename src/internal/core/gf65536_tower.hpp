@@ -3,7 +3,6 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
-#include <vector>
 #include "core/gf256.hpp"
 
 #if defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)

@@ -607,8 +607,10 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
             ro_tbl[N - 1u] = nullptr;
             auto* rep_in_tbl = reinterpret_cast<CheetahErrorReport*>(
                 tbl_arena.data() + (N - 1u) * sizeof(void*));
+            std::vector<uint8_t> tbl_snap = tbl_arena;
             FUZZ_CHECK(cheetah_plan_locate(plan, S, ro_tbl, er_last.data(), rep_in_tbl,
                                            ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+            FUZZ_CHECK(tbl_arena == tbl_snap);
 
             std::fill(tbl_arena.begin(), tbl_arena.end(), uint8_t{0u});
             auto* rw_tbl = reinterpret_cast<void**>(tbl_arena.data());
@@ -616,18 +618,23 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
             rw_tbl[N - 1u] = nullptr;
             rep_in_tbl = reinterpret_cast<CheetahErrorReport*>(
                 tbl_arena.data() + (N - 1u) * sizeof(void*));
+            tbl_snap = tbl_arena;
             FUZZ_CHECK(cheetah_plan_correct(plan, S, rw_tbl, er_last.data(),
                                             CHEETAH_CORRECT_DATA_ONLY, rep_in_tbl,
                                             ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+            FUZZ_CHECK(tbl_arena == tbl_snap);
 
             alignas(CheetahErrorReport) std::vector<uint8_t> er_arena(
                 std::max<size_t>(N, sizeof(CheetahErrorReport)), 0u);
+            const std::vector<uint8_t> er_zero = er_arena;
             auto* rep_in_er = reinterpret_cast<CheetahErrorReport*>(er_arena.data());
             FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), er_arena.data(), rep_in_er,
                                            ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+            FUZZ_CHECK(er_arena == er_zero);
             FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), er_arena.data(),
                                             CHEETAH_CORRECT_ALL, rep_in_er,
                                             ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+            FUZZ_CHECK(er_arena == er_zero);
         }
         if (S >= sizeof(CheetahErrorReport)) {
             auto* rep_in_shard = reinterpret_cast<CheetahErrorReport*>(orig_bufs[0].ptr);

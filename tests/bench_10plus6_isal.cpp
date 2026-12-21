@@ -186,24 +186,27 @@ bool parse_sizes_csv(const char* s, std::vector<size_t>& out) {
     return !out.empty();
 }
 
-std::vector<int> get_initial_allowed_cpus() {
-    std::vector<int> cpus;
+[[nodiscard]] bool get_initial_allowed_cpus(std::vector<int>& cpus) {
+    cpus.clear();
 #if defined(__linux__)
     cpu_set_t mask;
     CPU_ZERO(&mask);
-    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
-        for (int c = 0; c < CPU_SETSIZE; ++c) {
-            if (CPU_ISSET(c, &mask)) cpus.push_back(c);
-        }
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0) {
+        std::fprintf(stderr, "ERROR: sched_getaffinity failed (errno=%d)\n", errno);
+        return false;
     }
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &mask)) cpus.push_back(c);
+    }
+    if (cpus.empty()) {
+        std::fprintf(stderr, "ERROR: sched_getaffinity returned empty CPU set\n");
+        return false;
+    }
+    return true;
 #else
-    const unsigned hc = std::thread::hardware_concurrency();
-    for (unsigned c = 0u; c < hc; ++c) {
-        cpus.push_back(static_cast<int>(c));
-    }
+    std::fprintf(stderr, "ERROR: Pinned benchmark requires Linux sched_getaffinity/sched_setaffinity\n");
+    return false;
 #endif
-    if (cpus.empty()) cpus.push_back(0);
-    return cpus;
 }
 
 [[nodiscard]] bool set_thread_cpus(const std::vector<int>& cpus) noexcept {
@@ -226,7 +229,8 @@ std::vector<int> get_initial_allowed_cpus() {
     return true;
 #else
     (void)cpus;
-    return true;
+    std::fprintf(stderr, "ERROR: set_thread_cpus is unsupported on non-Linux hosts\n");
+    return false;
 #endif
 }
 
@@ -503,7 +507,8 @@ int main(int argc, char** argv) {
     }
 
 
-    const std::vector<int> initial_cpus = get_initial_allowed_cpus();
+    std::vector<int> initial_cpus;
+    if (!get_initial_allowed_cpus(initial_cpus)) return 1;
     const uint32_t eff_mt = std::min<uint32_t>(
         cli.mt_threads, static_cast<uint32_t>(std::max<size_t>(1u, initial_cpus.size())));
     std::vector<int> mt_cpus(initial_cpus.begin(), initial_cpus.begin() + eff_mt);
@@ -660,6 +665,9 @@ int main(int argc, char** argv) {
 
         for (const std::string& cmode : cache_modes) {
             for (size_t S : cli.sizes) {
+                // Cold ring is sized so total full-stripe capacity (rot * 16 * S) is >= cli.cold_ring_bytes
+                // (512 MiB default); note 1-shard update_parity touches 8/16 (>= 256 MiB) and
+                // update_parity_delta touches 7/16 (>= 224 MiB) of that ring per full rotation.
                 const size_t stripe_bytes = static_cast<size_t>(kN) * S;
                 const size_t rot = (cmode == "warm")
                                        ? size_t{1u}
@@ -841,7 +849,8 @@ int main(int argc, char** argv) {
                     }
 
                     // Monotonic ring cursor skips slot 0 (just touched in preflight) and never
-                    // rewinds between ops, preserving the full >=512 MiB cold-ring reuse distance!
+                    // rewinds between ops, preserving the full rot-slot cold-ring reuse distance
+                    // (>= 512 MiB across 16-shard stripe ops; >= 256 MiB / >= 224 MiB on 8*S / 7*S 1-shard updates)!
                     size_t slot_cursor = (rot > 1u) ? size_t{1u} : size_t{0u};
                     auto time_cheetah_op = [&](const char* op_name, auto&& body) -> bool {
                         size_t mask_cursor = 0u;
@@ -966,6 +975,7 @@ int main(int argc, char** argv) {
                         return cheetah_plan_update_parity(plan, S, &u, 1u, p_io, nullptr, 0u);
                     })) return 1;
 
+                    // 1-shard delta update reads 1*S delta + updates 6*S parities (7*S/slot -> >= 224 MiB cold working set)
                     if (!time_cheetah_op("update_parity_delta", [&](size_t sl, size_t) -> CheetahResult {
                         void* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;

@@ -9,7 +9,7 @@
 //                     (Direct, RAID-5/6, HighRate/LowRate No-Spillover, Cauchy & MiniLCH Spillover)
 //   - T5.1 (BUG-17): Strict all-or-nothing Mode-2 multi-tile atomicity (split-tile errors,
 //                    uncorrectable 2e+s>R zero-mutation guarantee, whitebox FaultInjectCodec
-//                    preflight refusal, Pass-2 error return & exception infallible fallback)
+//                    preflight refusal, Pass-2 error return & noexcept Pass-2 commit contract)
 //   - T5.2 (XFER-11): Footprint-aware thread cap determinism (1T == 4T == 8T) & TSan stress
 //   - --bench mode: Pinned #987 A/B microbenchmarks for XFER-11, ALGO-06, and XFER-06
 
@@ -171,32 +171,59 @@ void xor_pattern_bytes(uint8_t* dst, size_t off, size_t len, uint64_t seed) noex
 }
 
 bool host_supports_isa(CheetahCpuIsa isa) noexcept {
-    const CheetahCpuIsa best = cheetah_detected_isa();
+    if (isa == CHEETAH_ISA_SCALAR) {
+        return true;
+    }
+    CheetahOptions opts = cheetah_options_default();
+    opts.cpu_isa = isa;
+    opts.num_threads = 1u;
+    CheetahPlan* plan = nullptr;
+    const CheetahResult rc = cheetah_plan_create(4u, 2u, &opts, &plan);
+    if (rc == CHEETAH_SUCCESS) {
+        const bool exact = (plan != nullptr && cheetah_plan_isa(plan) == isa);
+        cheetah_plan_destroy(plan);
+        return exact;
+    }
+    if (plan != nullptr) {
+        cheetah_plan_destroy(plan);
+    }
+    return false;
+}
+
+const ShardECKernelTable* expected_shard_ec_table_for_isa(CheetahCpuIsa isa) noexcept {
     switch (isa) {
         case CHEETAH_ISA_SCALAR:
-            return true;
+            return &get_shard_ec_kernels_scalar();
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
         case CHEETAH_ISA_SSSE3:
-            return best == CHEETAH_ISA_SSSE3 || best == CHEETAH_ISA_AVX2 ||
-                   best == CHEETAH_ISA_AVX2_GFNI || best == CHEETAH_ISA_AVX512 ||
-                   best == CHEETAH_ISA_AVX512_GFNI;
+            return &get_shard_ec_kernels_ssse3();
         case CHEETAH_ISA_AVX2:
-            return best == CHEETAH_ISA_AVX2 || best == CHEETAH_ISA_AVX2_GFNI ||
-                   best == CHEETAH_ISA_AVX512 || best == CHEETAH_ISA_AVX512_GFNI;
+            return &get_shard_ec_kernels_avx2();
         case CHEETAH_ISA_AVX2_GFNI:
-            return best == CHEETAH_ISA_AVX2_GFNI || best == CHEETAH_ISA_AVX512_GFNI;
+            return &get_shard_ec_kernels_gfni();
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
         case CHEETAH_ISA_AVX512:
-            return best == CHEETAH_ISA_AVX512 || best == CHEETAH_ISA_AVX512_GFNI;
+            return &get_shard_ec_kernels_avx512();
+# endif
+# if defined(CHEETAH_HAS_AVX512_GFNI)
         case CHEETAH_ISA_AVX512_GFNI:
-            return best == CHEETAH_ISA_AVX512_GFNI;
+            return &get_shard_ec_kernels_avx512_gfni();
+# endif
+#endif
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
-            return best == CHEETAH_ISA_NEON || best == CHEETAH_ISA_NEON_SHA3 ||
-                   best == CHEETAH_ISA_SVE2;
+            return &get_shard_ec_kernels_neon_armv80();
+# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON_SHA3:
-            return best == CHEETAH_ISA_NEON_SHA3 || best == CHEETAH_ISA_SVE2;
+            return &get_shard_ec_kernels_neon_sha3();
+# endif
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
         case CHEETAH_ISA_SVE2:
-            return best == CHEETAH_ISA_SVE2;
+            return &get_shard_ec_kernels_sve2();
+# endif
+#endif
         default:
-            return false;
+            return nullptr;
     }
 }
 
@@ -4805,9 +4832,9 @@ int main(int argc, char** argv) {
     test_wave4_ch_t1_residual_hazards(isa, &pool);
     test_v11_arbitrary_s_shard_ec_and_prepared_repair(isa, &pool);
 
-    // Cross-ISA differential parity: run IDENTICAL inputs/seeds across SCALAR, host best ISA,
-    // and CHEETAH_ISA_AVX512 (when available) across Mode-1 (single & multi-slice) and Mode-2,
-    // asserting identical CheetahErrorReport and byte-for-byte identical repaired shards!
+    // Cross-ISA differential parity: run IDENTICAL inputs/seeds across SCALAR and every compiled +
+    // host-supported SIMD ISA tier across Mode-1 (single & multi-slice) and Mode-2, asserting exact
+    // ShardECKernelTable tier selection, identical CheetahErrorReport, and byte-identical repaired shards!
     {
         std::vector<CheetahCpuIsa> cmp_isas;
         auto add_cmp_isa = [&](CheetahCpuIsa cand) {
@@ -4840,7 +4867,8 @@ int main(int argc, char** argv) {
 #endif
         add_cmp_isa(isa);
         if (cmp_isas.size() >= 2u) {
-            std::printf("[CrossISA] Verifying Scalar == AVX512 == host ISA parity (Mode-1 & Mode-2)...\n");
+            std::printf("[CrossISA] Verifying Scalar == all %zu host-supported ISA tiers parity (Mode-1 & Mode-2)...\n",
+                        cmp_isas.size());
             auto check_cross_isa = [&](ShardECFamily fam,
                                        uint32_t K,
                                        uint32_t R,
@@ -4866,6 +4894,9 @@ int main(int argc, char** argv) {
 
                 for (size_t idx = 0u; idx < cmp_isas.size(); ++idx) {
                     const CheetahCpuIsa cur_isa = cmp_isas[idx];
+                    const ShardECKernelTable* exp_kt = expected_shard_ec_table_for_isa(cur_isa);
+                    CHECK(exp_kt != nullptr);
+                    CHECK(&get_shard_ec_kernels(static_cast<uint32_t>(cur_isa)) == exp_kt);
                     auto cur_codec = make_codec_for_family(fam, K, R, true, cur_isa);
                     cheetah::AlignedBuffer orig_w(static_cast<size_t>(K) * S);
                     cheetah::AlignedBuffer par_w(static_cast<size_t>(R) * S);

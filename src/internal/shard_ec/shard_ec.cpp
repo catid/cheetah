@@ -155,7 +155,7 @@ inline void parallel_memset_slab(uint8_t* dst, size_t total_bytes, PinnedThreadP
     const uint32_t nt = shard_ec_thread_cap(static_cast<uint64_t>(total_bytes), pool);
     if (nt > 1u) {
         const size_t n64 = total_bytes >> 6u;
-        pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+        (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
             const size_t lo = mul_div_size_safe(n64, tid, nthr) << 6u;
             const size_t hi = (tid + 1u == nthr)
                                   ? total_bytes
@@ -175,7 +175,7 @@ inline void parallel_memcpy_slab(uint8_t* dst,
     const uint32_t nt = shard_ec_thread_cap(static_cast<uint64_t>(total_bytes), pool);
     if (nt > 1u) {
         const size_t n64 = total_bytes >> 6u;
-        pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+        (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
             const size_t lo = mul_div_size_safe(n64, tid, nthr) << 6u;
             const size_t hi = (tid + 1u == nthr)
                                   ? total_bytes
@@ -203,7 +203,7 @@ inline void parallel_for_u32(uint32_t count,
             uint64_t{2u} * 1024u * 1024u, uint64_t{4u} * 1024u * 1024u, uint64_t{8u} * 1024u * 1024u);
         const uint32_t nt = std::min<uint32_t>(cap, count / mpt);
         if (nt > 1u) {
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const uint32_t lo = static_cast<uint32_t>((static_cast<uint64_t>(count) * tid) / nthr);
                 const uint32_t hi = static_cast<uint32_t>((static_cast<uint64_t>(count) * (tid + 1u)) / nthr);
                 if (hi > lo) fn(lo, hi);
@@ -881,7 +881,7 @@ struct StdSubspacePolyCtx {
     }
 };
 
-// Zero-heap, 4.7 KiB stack-only Cantor LCH-FFT context for ANY dim <= 24 and arbitrary gamma!
+// Zero-heap, ~2.4 KiB stack-only Cantor LCH-FFT context for ANY dim <= 24 and arbitrary gamma!
 struct FastCantorCtx {
     FieldOps f{};
     uint32_t dim = 0u;
@@ -917,8 +917,10 @@ struct FastCantorCtx {
         }
     }
 
-    inline uint32_t stage_twiddle(uint32_t s, uint32_t blk_idx) const noexcept {
-        uint32_t tw = s_gamma[s];
+    inline uint32_t stage_twiddle_with(uint32_t s,
+                                       uint32_t blk_idx,
+                                       const uint32_t* sg_override) const noexcept {
+        uint32_t tw = sg_override ? sg_override[s] : s_gamma[s];
         uint32_t v = blk_idx;
         while (v != 0u) {
             const uint32_t k = static_cast<uint32_t>(std::countr_zero(v));
@@ -926,6 +928,10 @@ struct FastCantorCtx {
             v &= v - 1u;
         }
         return tw;
+    }
+
+    inline uint32_t stage_twiddle(uint32_t s, uint32_t blk_idx) const noexcept {
+        return stage_twiddle_with(s, blk_idx, nullptr);
     }
 };
 
@@ -944,7 +950,7 @@ inline void xor_bytes_fast(uint8_t* dst,
         const uint32_t nt = shard_ec_thread_cap(static_cast<uint64_t>(len), pool);
         if (nt > 1u) {
             const size_t n64 = len >> 6u;
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t lo = ((n64 * tid) / nthr) << 6u;
                 const size_t hi = (tid + 1u == nthr) ? len : (((n64 * (tid + 1u)) / nthr) << 6u);
                 if (hi > lo) kt->mem_xor(dst + lo, src + lo, hi - lo);
@@ -1101,7 +1107,7 @@ void m2c_blocked_inplace(uint8_t* base,
                     const size_t M_out = fr.M_out;
                     const size_t D = fr.D;
                     const size_t blk = fr.blk;
-                    pool->dispatch_subset(m2c_cap, [=](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    (void)pool->dispatch_subset(m2c_cap, [=](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                         const size_t q_lo = (M_out * tid) / nthr;
                         const size_t q_hi = (M_out * (tid + 1u)) / nthr;
                         for (size_t q = q_lo; q < q_hi; ++q) {
@@ -1196,7 +1202,7 @@ void c2m_blocked_inplace(uint8_t* base,
                     const size_t M_out = fr.M_out;
                     const size_t D = fr.D;
                     const size_t blk = fr.blk;
-                    pool->dispatch_subset(c2m_cap, [=](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    (void)pool->dispatch_subset(c2m_cap, [=](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                         const size_t q_lo = (M_out * tid) / nthr;
                         const size_t q_hi = (M_out * (tid + 1u)) / nthr;
                         for (size_t q = q_lo; q < q_hi; ++q) {
@@ -1224,20 +1230,20 @@ void c2m_blocked_inplace(uint8_t* base,
     }
 }
 
-inline void monomial_to_cantor_inplace_typed(const FieldOps& f,
-                                             uint8_t* buf,
-                                             size_t n,
-                                             const ShardECKernelTable* kt = nullptr,
-                                             PinnedThreadPool* pool = nullptr) noexcept {
+CHEETAH_NOINLINE void monomial_to_cantor_inplace_typed(const FieldOps& f,
+                                                       uint8_t* buf,
+                                                       size_t n,
+                                                       const ShardECKernelTable* kt = nullptr,
+                                                       PinnedThreadPool* pool = nullptr) noexcept {
     if (n <= 2u) return;
     m2c_blocked_inplace(buf, f.sym_bytes, n, kt, pool);
 }
 
-inline void cantor_to_monomial_inplace_typed(const FieldOps& f,
-                                             uint8_t* buf,
-                                             size_t n,
-                                             const ShardECKernelTable* kt = nullptr,
-                                             PinnedThreadPool* pool = nullptr) noexcept {
+CHEETAH_NOINLINE void cantor_to_monomial_inplace_typed(const FieldOps& f,
+                                                       uint8_t* buf,
+                                                       size_t n,
+                                                       const ShardECKernelTable* kt = nullptr,
+                                                       PinnedThreadPool* pool = nullptr) noexcept {
     if (n <= 2u) return;
     c2m_blocked_inplace(buf, f.sym_bytes, n, kt, pool);
 }
@@ -1263,11 +1269,12 @@ inline void scale_interleaved_simd(const FastField<Bits>& ff,
     }
 }
 
-template <uint8_t Bits>
+template <uint8_t Bits, bool AllowPool = true>
 void lch_fft_inplace_specialized(const FastCantorCtx& ctx,
                                  typename FastField<Bits>::Elem* a,
                                  const ShardECKernelTable* kt,
-                                 PinnedThreadPool* pool) noexcept {
+                                 PinnedThreadPool* pool,
+                                 const uint32_t* s_gamma_override = nullptr) noexcept {
     using Elem = typename FastField<Bits>::Elem;
     const FastField<Bits> ff = FastField<Bits>::from(ctx.f);
     constexpr size_t kElemBytes = sizeof(Elem);
@@ -1303,44 +1310,51 @@ void lch_fft_inplace_specialized(const FastCantorCtx& ctx,
                     kt->mem_xor(hi, lo, half_bytes);
                 }
             };
-            if (can_par && num_grps >= 2u) {
-                const uint32_t nt = std::min<uint32_t>(fft_cap, num_grps);
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                    const uint32_t g_lo = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * tid) / nthr);
-                    const uint32_t g_hi = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * (tid + 1u)) / nthr);
-                    if (g_lo >= g_hi) return;
-                    uint32_t tw = ctx.stage_twiddle(st, g_lo);
-                    for (uint32_t blk_i = g_lo; blk_i < g_hi; ++blk_i) {
-                        run_group(blk_i, tw);
-                        if (blk_i + 1u < g_hi) {
-                            tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + 1u))];
+            const uint32_t sg_st = s_gamma_override ? s_gamma_override[st] : ctx.s_gamma[st];
+            if constexpr (AllowPool) {
+                if (can_par && num_grps >= 2u) {
+                    const uint32_t nt = std::min<uint32_t>(fft_cap, num_grps);
+                    (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                        const uint32_t g_lo = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * tid) / nthr);
+                        const uint32_t g_hi = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * (tid + 1u)) / nthr);
+                        if (g_lo >= g_hi) return;
+                        uint32_t tw = ctx.stage_twiddle_with(st, g_lo, s_gamma_override);
+                        for (uint32_t blk_i = g_lo; blk_i < g_hi; ++blk_i) {
+                            run_group(blk_i, tw);
+                            if (blk_i + 1u < g_hi) {
+                                tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + 1u))];
+                            }
                         }
-                    }
-                });
-            } else if (can_par && num_grps == 1u && half_bytes >= size_t{131072u}) {
-                const uint32_t tw = ctx.s_gamma[st];
-                const size_t n64 = half_bytes >> 6u;
-                const uint32_t nt = static_cast<uint32_t>(
-                    std::min<size_t>(fft_cap, half_bytes / size_t{32768u}));
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                    const size_t lo_off = ((n64 * tid) / nthr) << 6u;
-                    const size_t hi_off = (tid + 1u == nthr) ? half_bytes : (((n64 * (tid + 1u)) / nthr) << 6u);
-                    if (hi_off <= lo_off) return;
-                    const size_t chunk = hi_off - lo_off;
-                    uint8_t* lo = raw + lo_off;
-                    uint8_t* hi = raw + half_bytes + lo_off;
-                    if (tw == 0u) {
-                        kt->mem_xor(hi, lo, chunk);
-                    } else if (tw == 1u) {
-                        kt->mem_xor(lo, hi, chunk);
-                        kt->mem_xor(hi, lo, chunk);
-                    } else {
-                        scale_interleaved_simd<Bits>(ff, *kt, lo, hi, chunk, tw, true);
-                        kt->mem_xor(hi, lo, chunk);
-                    }
-                });
-            } else {
-                uint32_t tw = ctx.s_gamma[st];
+                    });
+                    continue;
+                }
+                if (can_par && num_grps == 1u && half_bytes >= size_t{131072u}) {
+                    const uint32_t tw = sg_st;
+                    const size_t n64 = half_bytes >> 6u;
+                    const uint32_t nt = static_cast<uint32_t>(
+                        std::min<size_t>(fft_cap, half_bytes / size_t{32768u}));
+                    (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                        const size_t lo_off = ((n64 * tid) / nthr) << 6u;
+                        const size_t hi_off = (tid + 1u == nthr) ? half_bytes : (((n64 * (tid + 1u)) / nthr) << 6u);
+                        if (hi_off <= lo_off) return;
+                        const size_t chunk = hi_off - lo_off;
+                        uint8_t* lo = raw + lo_off;
+                        uint8_t* hi = raw + half_bytes + lo_off;
+                        if (tw == 0u) {
+                            kt->mem_xor(hi, lo, chunk);
+                        } else if (tw == 1u) {
+                            kt->mem_xor(lo, hi, chunk);
+                            kt->mem_xor(hi, lo, chunk);
+                        } else {
+                            scale_interleaved_simd<Bits>(ff, *kt, lo, hi, chunk, tw, true);
+                            kt->mem_xor(hi, lo, chunk);
+                        }
+                    });
+                    continue;
+                }
+            }
+            {
+                uint32_t tw = sg_st;
                 for (uint32_t blk_i = 0u; blk_i < num_grps; ++blk_i) {
                     run_group(blk_i, tw);
                     if (blk_i + 1u < num_grps) {
@@ -1357,9 +1371,10 @@ void lch_fft_inplace_specialized(const FastCantorCtx& ctx,
             (Bits >= 16u) && (half_bytes < size_t{64u}) && (kt != nullptr) &&
             (std::endian::native == std::endian::little) &&
             !(kt->isa_name[0] == 'S' && kt->isa_name[1] == 'c');
+        const uint32_t sg_low = s_gamma_override ? s_gamma_override[st] : ctx.s_gamma[st];
         auto run_scalar_range = [&](uint32_t g_lo, uint32_t g_hi) noexcept {
             if (g_lo >= g_hi) return;
-            uint32_t tw = (g_lo == 0u) ? ctx.s_gamma[st] : ctx.stage_twiddle(st, g_lo);
+            uint32_t tw = (g_lo == 0u) ? sg_low : ctx.stage_twiddle_with(st, g_lo, s_gamma_override);
             if (use_simd_low && (g_hi - g_lo) * half >= 32u) {
                 constexpr uint32_t kBatchPairs = 128u;
                 alignas(64) Elem hi_buf[kBatchPairs];
@@ -1425,16 +1440,18 @@ void lch_fft_inplace_specialized(const FastCantorCtx& ctx,
                 }
             }
         };
-        if (can_par && num_grps >= 64u) {
-            const uint32_t nt = std::min<uint32_t>(fft_cap, num_grps / 32u);
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                const uint32_t g_lo = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * tid) / nthr);
-                const uint32_t g_hi = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * (tid + 1u)) / nthr);
-                run_scalar_range(g_lo, g_hi);
-            });
-        } else {
-            run_scalar_range(0u, num_grps);
+        if constexpr (AllowPool) {
+            if (can_par && num_grps >= 64u) {
+                const uint32_t nt = std::min<uint32_t>(fft_cap, num_grps / 32u);
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    const uint32_t g_lo = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * tid) / nthr);
+                    const uint32_t g_hi = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * (tid + 1u)) / nthr);
+                    run_scalar_range(g_lo, g_hi);
+                });
+                continue;
+            }
         }
+        run_scalar_range(0u, num_grps);
     }
 }
 
@@ -1479,7 +1496,7 @@ void lch_ifft_inplace_specialized(const FastCantorCtx& ctx,
             };
             if (can_par && num_grps >= 2u) {
                 const uint32_t nt = std::min<uint32_t>(fft_cap, num_grps);
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const uint32_t g_lo = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * tid) / nthr);
                     const uint32_t g_hi = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * (tid + 1u)) / nthr);
                     if (g_lo >= g_hi) return;
@@ -1496,7 +1513,7 @@ void lch_ifft_inplace_specialized(const FastCantorCtx& ctx,
                 const size_t n64 = half_bytes >> 6u;
                 const uint32_t nt = static_cast<uint32_t>(
                     std::min<size_t>(fft_cap, half_bytes / size_t{32768u}));
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const size_t lo_off = ((n64 * tid) / nthr) << 6u;
                     const size_t hi_off = (tid + 1u == nthr) ? half_bytes : (((n64 * (tid + 1u)) / nthr) << 6u);
                     if (hi_off <= lo_off) return;
@@ -1600,7 +1617,7 @@ void lch_ifft_inplace_specialized(const FastCantorCtx& ctx,
         };
         if (can_par && num_grps >= 64u) {
             const uint32_t nt = std::min<uint32_t>(fft_cap, num_grps / 32u);
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const uint32_t g_lo = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * tid) / nthr);
                 const uint32_t g_hi = static_cast<uint32_t>((static_cast<uint64_t>(num_grps) * (tid + 1u)) / nthr);
                 run_scalar_range(g_lo, g_hi);
@@ -1639,7 +1656,7 @@ inline void lch_ifft_inplace_typed(const FastCantorCtx& ctx,
     }
 }
 
-// Non-inlined leaf wrapper confining `FastCantorCtx` (~4.8 KiB) to a single leaf stack frame
+// Non-inlined leaf wrapper confining `FastCantorCtx` (~2.4 KiB) to a single leaf stack frame
 // so polynomial / Half-GCD / locator call chains never stack multiple `FastCantorCtx` copies.
 CHEETAH_NOINLINE void run_fast_cantor_fft_leaf(const FieldOps& f,
                                                uint32_t dim,
@@ -1655,6 +1672,28 @@ CHEETAH_NOINLINE void run_fast_cantor_fft_leaf(const FieldOps& f,
         lch_ifft_inplace_typed(ctx, buf, kt, pool);
     } else {
         lch_fft_inplace_typed(ctx, buf, kt, pool);
+    }
+}
+
+// 1T coset leaf evaluator sharing pre-initialized `base_ctx.tw_diff` (0 FastCantorCtx stack copy,
+// 0 nested pool->dispatch_subset edge!).
+CHEETAH_NOINLINE void run_fast_cantor_coset_leaf_1t(const FastCantorCtx& base_ctx,
+                                                    uint32_t shift_pt,
+                                                    uint8_t* buf,
+                                                    const ShardECKernelTable* kt) noexcept {
+    if (base_ctx.dim == 0u) return;
+    uint32_t s_gamma[24]{};
+    uint32_t cur_g = shift_pt;
+    for (uint32_t s = 0u; s < base_ctx.dim; ++s) {
+        s_gamma[s] = cur_g;
+        cur_g = base_ctx.f.sq(cur_g) ^ cur_g;
+    }
+    if (base_ctx.f.sym_bytes == 1u) {
+        lch_fft_inplace_specialized<8u, false>(base_ctx, buf, kt, nullptr, s_gamma);
+    } else if (base_ctx.f.sym_bytes == 2u) {
+        lch_fft_inplace_specialized<16u, false>(base_ctx, reinterpret_cast<uint16_t*>(buf), kt, nullptr, s_gamma);
+    } else {
+        lch_fft_inplace_specialized<32u, false>(base_ctx, reinterpret_cast<uint32_t*>(buf), kt, nullptr, s_gamma);
     }
 }
 
@@ -2681,6 +2720,18 @@ struct BmArenaState {
     }
 };
 
+CHEETAH_NOINLINE void run_bm_gf16_kernel_with_scratch(const ShardECKernelTable* kt,
+                                                      uint16_t* C,
+                                                      uint16_t* B,
+                                                      BmArenaState& st,
+                                                      const uint16_t* S,
+                                                      uint32_t n_target,
+                                                      uint8_t alpha) noexcept {
+    alignas(64) uint8_t bm_planar_scratch[6u * 640u];
+    kt->berlekamp_massey_gf16(C, B, st.c_len, st.b_len, st.L, st.m, st.b_val, st.i_cur,
+                              S, n_target, alpha, bm_planar_scratch);
+}
+
 template <uint8_t Bits>
 void bm_advance_specialized(PolyArena& arena,
                             BmArenaState& st,
@@ -2700,8 +2751,7 @@ void bm_advance_specialized(PolyArena& arena,
     if constexpr (Bits == 16u) {
         if (n_target <= 512u && st.c_len <= 513u && st.b_len <= 513u &&
             kt != nullptr && kt->berlekamp_massey_gf16 != nullptr) {
-            kt->berlekamp_massey_gf16(C, B, st.c_len, st.b_len, st.L, st.m, st.b_val, st.i_cur,
-                                      S, n_target, ff.alpha);
+            run_bm_gf16_kernel_with_scratch(kt, C, B, st, S, n_target, ff.alpha);
             return;
         }
     }
@@ -2934,7 +2984,7 @@ bool verify_key_eq_tail(const FieldOps& f,
         std::atomic<bool> failed{false};
         const uint32_t nt = std::min<uint32_t>(buf1_slots, std::min<uint32_t>(fft.pool->num_threads(), num_chunks / 2u));
         if (nt > 1u) {
-            fft.pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)fft.pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 uint8_t* es_thr = fft.buf[1] + static_cast<size_t>(tid) * blk_sz * sb;
                 const uint32_t c_lo = static_cast<uint32_t>((static_cast<uint64_t>(num_chunks) * tid) / nthr);
                 const uint32_t c_hi = static_cast<uint32_t>((static_cast<uint64_t>(num_chunks) * (tid + 1u)) / nthr);
@@ -5545,21 +5595,35 @@ struct ShardECModel {
                 return use_direct_list ? direct_active[idx] : idx;
             };
 
+            // Carve shared FastCantorCtx (tw_diff independent of coset shift) in `arena` (+0 B stack!)
+            FastCantorCtx* shared_ctx = nullptr;
+            {
+                const size_t align_mask = (alignof(FastCantorCtx) / sb > 1u) ? (alignof(FastCantorCtx) / sb - 1u) : 0u;
+                const size_t pad_syms = (align_mask != 0u) ? ((align_mask + 1u - (arena.top & align_mask)) & align_mask) : 0u;
+                const size_t ctx_syms = (sizeof(FastCantorCtx) + sb - 1u) / sb;
+                if (!arena.oom && arena.cap_syms - arena.top >= pad_syms + ctx_syms) {
+                    if (pad_syms != 0u) (void)arena.alloc_uninit(pad_syms);
+                    PolySpan ctx_sp = arena.alloc_uninit(ctx_syms);
+                    shared_ctx = ::new (static_cast<void*>(arena.ptr_of(ctx_sp.off))) FastCantorCtx();
+                    shared_ctx->init(f, q_dim, 0u);
+                }
+            }
+            const bool use_worker_local_blk = (q_bytes > 0u && q_bytes <= size_t{2048u});
             const uint32_t b1_slots = (q_sz > 0u) ? static_cast<uint32_t>(fft.slot_syms / q_sz) : 0u;
-            if (fft.pool != nullptr && fft.pool->num_threads() > 1u &&
-                work_blks >= 4u && b1_slots >= 2u) {
+            const uint32_t max_par_slots = use_worker_local_blk ? (fft.pool ? fft.pool->num_threads() : 0u) : b1_slots;
+            if (shared_ctx != nullptr && fft.pool != nullptr && fft.pool->num_threads() > 1u &&
+                work_blks >= 4u && max_par_slots >= 2u) {
                 std::atomic<uint32_t> found_cnt{0u};
                 std::atomic<bool> bad{false};
-                const uint32_t nt = std::min<uint32_t>(b1_slots, std::min<uint32_t>(fft.pool->num_threads(), work_blks / 2u));
-                fft.pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                    uint8_t* blk_thr = blk_vals + static_cast<size_t>(tid) * q_bytes;
+                const uint32_t nt = std::min<uint32_t>(max_par_slots, std::min<uint32_t>(fft.pool->num_threads(), work_blks / 2u));
+                auto scan_worker_range = [&](uint8_t* blk_thr, uint32_t tid, uint32_t nthr) noexcept {
                     const uint32_t w_lo = static_cast<uint32_t>((static_cast<uint64_t>(work_blks) * tid) / nthr);
                     const uint32_t w_hi = static_cast<uint32_t>((static_cast<uint64_t>(work_blks) * (tid + 1u)) / nthr);
                     for (uint32_t wi = w_lo; wi < w_hi; ++wi) {
                         if (bad.load(std::memory_order_relaxed)) return;
                         const uint32_t base_c = blk_of(wi) * q_sz;
                         std::memcpy(blk_thr, cantor_c, q_bytes);
-                        run_fast_cantor_fft_leaf(f, q_dim, cantor_point(f.bits, base_c), blk_thr, fft.kt, nullptr, false);
+                        run_fast_cantor_coset_leaf_1t(*shared_ctx, cantor_point(f.bits, base_c), blk_thr, fft.kt);
                         for (uint32_t i = 0u; i < q_sz; ++i) {
                             if (f.load_sym(blk_thr, i) == 0u) {
                                 const uint32_t c = base_c + i;
@@ -5579,7 +5643,17 @@ struct ShardECModel {
                             }
                         }
                     }
-                });
+                };
+                if (use_worker_local_blk) {
+                    (void)fft.pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                        alignas(64) uint8_t local_blk[2048];
+                        scan_worker_range(local_blk, tid, nthr);
+                    });
+                } else {
+                    (void)fft.pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                        scan_worker_range(blk_vals + static_cast<size_t>(tid) * q_bytes, tid, nthr);
+                    });
+                }
                 arena.restore(da_mark);
                 if (bad.load(std::memory_order_acquire)) return false;
                 out_count = found_cnt.load(std::memory_order_acquire);
@@ -5616,8 +5690,27 @@ struct ShardECModel {
             return true;
         }
 
-        // Tier 3c (R2-3B.5): Medium L (5 <= L <= 128) at large N -> GF32 Subfield-GCD +
-        // Cantor/Direct Coordinate-Bit Subspace-GCD Root Splitter (with CZ fallback only on OOM/custom).
+        // Tier 3c (R2-3B.5): Outlined so raw_roots[128] never sits on Tier 3b's stack frame.
+        return locate_roots_tier3c(arena, tilde_lam, L, inv_lc, erased_d, s_D, erased_p, s_P,
+                                   out_slots, out_count);
+    }
+
+    CHEETAH_NOINLINE bool locate_roots_tier3c(PolyArena& arena,
+                                              PolySpan tilde_lam,
+                                              uint32_t L,
+                                              uint32_t inv_lc,
+                                              const uint32_t* erased_d,
+                                              uint32_t s_D,
+                                              const uint32_t* erased_p,
+                                              uint32_t s_P,
+                                              uint32_t* out_slots,
+                                              uint32_t& out_count) const noexcept {
+        auto is_erased = [&](uint32_t slot) noexcept -> bool {
+            if (slot < K) {
+                return std::binary_search(erased_d, erased_d + s_D, slot);
+            }
+            return std::binary_search(erased_p, erased_p + s_P, slot - K);
+        };
         std::array<uint32_t, kCoordGcdMaxDeg> raw_roots{};
         uint32_t n_raw = 0u;
         bool need_cz_fallback = false;
@@ -5971,9 +6064,11 @@ bool build_shard_ec_layout_pure(const ShardECWireDescriptor& desc,
             return false;
         }
         const size_t collab_syms = std::max(ech_syms, mseq_syms);
-        size_t collab_raw = 0u, collab_al = 0u;
+        const size_t piv_bytes = (ech_cap * sizeof(uint32_t) + size_t{63u}) & ~size_t{63u};
+        size_t collab_raw = 0u, collab_arena_al = 0u, collab_al = 0u;
         if (!checked_mul_sz(collab_syms, sb, collab_raw) ||
-            !checked_align64_sz(collab_raw, collab_al)) {
+            !checked_align64_sz(collab_raw, collab_arena_al) ||
+            !checked_add_sz(piv_bytes, collab_arena_al, collab_al)) {
             return false;
         }
         out.collab_rank_buf = lay_p.alloc_bytes(collab_al);
@@ -6272,7 +6367,7 @@ inline void dispatch_scale4_row(const ShardECModel& model,
 }
 
 // Fused read-only check (`C-4a`): returns true iff `(coef * src) == cmp` across `[0, len)`.
-// Dispatches nullable `kt.scale_xor_cmp_gf{8,16,32}` with 4 KiB stack fallback when nullptr.
+// Dispatches `kt.scale_xor_cmp_gf{8,16,32}` with 1 KiB stack fallback when nullptr.
 CHEETAH_NOINLINE bool scale_xor_cmp_fallback(const ShardECModel& model,
                                              const ShardECKernelTable& kt,
                                              const uint8_t* src,
@@ -6449,7 +6544,7 @@ void fill_projection_weights_chunk(const ShardECModel& model,
                                    size_t abs_off,
                                    size_t sub_len,
                                    uint32_t p0,
-                                   uint8_t (*w_cols)[1024]) noexcept {
+                                   uint8_t (*w_cols)[256]) noexcept {
     const FieldOps& f = model.f;
     const size_t pkt_bytes = (f.bits == 32u) ? size_t{128u} : size_t{64u};
     const uint32_t mask = f.mask();
@@ -6550,10 +6645,10 @@ static CHEETAH_NOINLINE void project_syn_slice_range_serial(const ShardECModel& 
                                                             uint8_t* out_cols) noexcept {
     const uint32_t R = model.R;
     const size_t pkt_bytes = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
-    const size_t chunk_cap = (size_t{1024u} / pkt_bytes) * pkt_bytes;
+    const size_t chunk_cap = (size_t{256u} / pkt_bytes) * pkt_bytes;
     const uint8_t (*const lam_pkt)[128] = select_proj_lam_packets(model);
     const uint8_t (*const lam_tail)[64] = kConstProjLam.gf32_tail;
-    alignas(64) uint8_t w_cols[4][1024];
+    alignas(64) uint8_t w_cols[4][256];
     const uint8_t* w_ptrs[4] = {w_cols[0], w_cols[1], w_cols[2], w_cols[3]};
     size_t pos = pos_lo;
     while (pos < pos_hi) {
@@ -6626,7 +6721,7 @@ CHEETAH_NOINLINE void project_syn_slice_accumulate(const ShardECModel& model,
                                                    0u, c->R, c->p0, w_acc);
                 }
             };
-            pool->dispatch_subset(nt, ByteChunkProjTask{&pctx});
+            (void)pool->dispatch_subset(nt, ByteChunkProjTask{&pctx});
             for (uint32_t tid = 0u; tid < nt; ++tid) {
                 const uint8_t* w_acc = worker_acc[tid];
                 for (size_t i = 0u; i < acc_bytes; ++i) proj_cols[i] ^= w_acc[i];
@@ -6664,7 +6759,7 @@ CHEETAH_NOINLINE void project_syn_slice_accumulate(const ShardECModel& model,
                                                    r_lo, r_hi, c->p0, c->proj_cols);
                 }
             };
-            pool->dispatch_subset(nt, RowProjTask{&rctx});
+            (void)pool->dispatch_subset(nt, RowProjTask{&rctx});
             return;
         }
     }
@@ -7121,8 +7216,8 @@ bool nw6_carve_tree_view(uint8_t* tree_base,
     return true;
 }
 
-// Non-inlined scalar sub-FFT leaf so recursive `nw6_build_node_rec` / `nw6_apply_ut_scalar_rec`
-// never accumulate `FastCantorCtx` (~4.8 KiB) stack frames across recursion depth!
+// Non-inlined scalar sub-FFT leaf so iterative `nw6_build_tree` / `nw6_apply_ut_scalar`
+// traversal keeps `FastCantorCtx` (~2.4 KiB) isolated in a leaf stack frame!
 CHEETAH_NOINLINE void nw6_scalar_sub_fft(const FieldOps& f,
                                          const ShardECKernelTable& kt,
                                          uint8_t* buf,
@@ -8815,7 +8910,7 @@ CHEETAH_NOINLINE size_t path_a_verify_only_tile(const ShardECModel& model,
             const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
                 ver_cap, std::min<size_t>(total_pkts, slen / size_t{4096u})));
             if (nt > 1u) {
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const size_t rel_lo = ((total_pkts * tid) / nthr) * pkt;
                     const size_t rel_hi = (tid + 1u == nthr) ? slen : (((total_pkts * (tid + 1u)) / nthr) * pkt);
                     if (rel_hi <= rel_lo) return;
@@ -8858,7 +8953,7 @@ CHEETAH_NOINLINE size_t path_a_verify_only_tile(const ShardECModel& model,
         if (ver_cap > 1u && R >= 64u) {
             const uint32_t nt = std::min<uint32_t>(ver_cap, R / 32u);
             if (nt > 1u) {
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
                     const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
                     scan_range(r_lo, r_hi);
@@ -8994,7 +9089,7 @@ CHEETAH_NOINLINE size_t path_a_verify_only_tile(const ShardECModel& model,
         }
 
         if (!model.is_direct) {
-            constexpr uint32_t kRowBatch = 8u;
+            constexpr uint32_t kRowBatch = 4u;
             std::array<uint32_t, kRowBatch> b_rows{};
             std::array<uint32_t, kRowBatch> b_rf_num{};
             std::array<uint32_t, kRowBatch * (kPathAMaxTargets + 1u)> b_vals{};
@@ -9238,13 +9333,13 @@ CHEETAH_NOINLINE size_t path_a_verify_only_tile(const ShardECModel& model,
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             ver_cap, std::min<size_t>(total_pkts, slen / size_t{4096u})));
         if (nt > 1u) {
-            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{256u});
+            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{128u});
             std::atomic<uint64_t> global_min_key{std::numeric_limits<uint64_t>::max()};
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t rel_lo = ((total_pkts * tid) / nthr) * pkt;
                 const size_t rel_hi = (tid + 1u == nthr) ? slen : (((total_pkts * (tid + 1u)) / nthr) * pkt);
                 if (rel_hi <= rel_lo) return;
-                alignas(64) uint8_t ed_local[kPathAMaxTargets * 256u];
+                alignas(64) uint8_t ed_local[kPathAMaxTargets * 128u];
                 alignas(64) uint8_t worker_row[512u];
                 size_t rel = rel_lo;
                 while (rel < rel_hi) {
@@ -9347,7 +9442,7 @@ CHEETAH_NOINLINE size_t path_a_verify_only_tile(const ShardECModel& model,
                                     ? std::min<uint32_t>(sub_cap, n_check_span / 16u)
                                     : 1u;
             if (nt > 1u) {
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     alignas(64) uint8_t worker_row[1024];
                     const uint32_t r_lo = check_start +
                         static_cast<uint32_t>((static_cast<uint64_t>(n_check_span) * tid) / nthr);
@@ -9457,14 +9552,14 @@ CHEETAH_NOINLINE void path_a_commit_tile(const ShardECModel& model,
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             commit_cap, std::min<size_t>(total_pkts, slen / size_t{4096u})));
         if (nt > 1u) {
-            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{256u});
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            const size_t w_sub_cap = std::min<size_t>(ws.r_tile_a, size_t{128u});
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t pkt_lo = (total_pkts * tid) / nthr;
                 const size_t pkt_hi = (total_pkts * (tid + 1u)) / nthr;
                 const size_t rel_lo = pkt_lo * pkt;
                 const size_t rel_hi = (tid + 1u == nthr) ? slen : (pkt_hi * pkt);
                 if (rel_hi <= rel_lo) return;
-                alignas(64) uint8_t ed_local[kPathAMaxTargets * 256u];
+                alignas(64) uint8_t ed_local[kPathAMaxTargets * 128u];
                 alignas(64) uint8_t row_tmp[256u];
                 size_t rel = rel_lo;
                 while (rel < rel_hi) {
@@ -9577,10 +9672,11 @@ CHEETAH_NOINLINE void path_a_commit_tile(const ShardECModel& model,
         }
 
         if (correct_all && m_P > 0u) {
-            parallel_for_u32(m_P, 4u, sub_len * m_D, pool, [&](uint32_t p_lo, uint32_t p_hi) noexcept {
-                alignas(64) uint8_t row_tmp[4096];
-                emit_par_range(p_lo, p_hi, ed_sub, rel, sub_len, sub_abs, row_tmp);
-            });
+            parallel_for_u32(m_P, 4u, sub_len * m_D, pool,
+                             [&](uint32_t p_lo, uint32_t p_hi) CHEETAH_NOINLINE {
+                                 alignas(64) uint8_t row_tmp[4096];
+                                 emit_par_range(p_lo, p_hi, ed_sub, rel, sub_len, sub_abs, row_tmp);
+                             });
         }
         rel += sub_len;
     }
@@ -9710,7 +9806,7 @@ CHEETAH_NOINLINE size_t path_b_hr_verify_only_tile(const IErasureCodec* codec,
                 uint64_t{131072u}, uint64_t{32768u});
             const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(ver_cap, num_strips));
             if (nt > 1u) {
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const size_t s_lo = (num_strips * tid) / nthr;
                     const size_t s_hi = (num_strips * (tid + 1u)) / nthr;
                     for (size_t si = s_lo; si < s_hi; ++si) {
@@ -9766,7 +9862,7 @@ CHEETAH_NOINLINE size_t path_b_hr_verify_only_tile(const IErasureCodec* codec,
             sat_mul_u64(static_cast<uint64_t>(tail_cnt), sub_len), pool);
         const uint32_t tail_nt = (tail_cnt >= 64u) ? std::min<uint32_t>(tail_cap, tail_cnt / 32u) : 1u;
         if (tail_nt > 1u) {
-            pool->dispatch_subset(tail_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(tail_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const uint32_t k_lo = tail_start +
                     static_cast<uint32_t>((static_cast<uint64_t>(tail_cnt) * tid) / nthr);
                 const uint32_t k_hi = tail_start +
@@ -9911,7 +10007,7 @@ CHEETAH_NOINLINE void path_b_hr_commit_tile(const IErasureCodec* codec,
                                     : 1u;
             if (nt > 1u) {
                 const size_t n_total_chunks = ceil_div_sz(slen, max_chunk);
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const size_t c_lo = (n_total_chunks * tid) / nthr;
                     const size_t c_hi = (n_total_chunks * (tid + 1u)) / nthr;
                     uint8_t* w_buf = work_base + static_cast<size_t>(tid) * per_worker_bytes;
@@ -10229,7 +10325,7 @@ CHEETAH_NOINLINE void path_b_hr_commit_tile(const IErasureCodec* codec,
                 shard_ec_thread_cap(total_work, pool, uint64_t{131072u}, uint64_t{32768u});
             const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(com_cap, num_strips));
             if (nt > 1u) {
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     uint8_t* slab2_t = slab2 + static_cast<size_t>(tid) * strip_slab_bytes;
                     const size_t s_lo = (num_strips * tid) / nthr;
                     const size_t s_hi = (num_strips * (tid + 1u)) / nthr;
@@ -10859,7 +10955,7 @@ bool compute_syn_slice_aligned(const IErasureCodec* codec,
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             syn_cap, std::min<size_t>(n64, slen / size_t{4096u})));
         if (nt > 1u) {
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t b_lo = mul_div_size_safe(n64, tid, nthr) << 6u;
                 const size_t b_hi = (tid + 1u == nthr)
                                         ? slen
@@ -10899,7 +10995,7 @@ bool compute_syn_slice_aligned(const IErasureCodec* codec,
     if (syn_cap > 1u && R >= 8u) {
         const uint32_t nt = std::min<uint32_t>(syn_cap, std::max<uint32_t>(1u, R / 2u));
         if (nt > 1u) {
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
                 const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
                 xor_range(r_lo, r_hi);
@@ -11025,7 +11121,7 @@ void infallible_direct_syn_row_aligned(const ShardECModel& model,
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             row_cap, std::min<size_t>(total_pkts, slen / size_t{8192u})));
         if (nt > 1u) {
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t b_lo = mul_div_size_safe(total_pkts, tid, nthr) * pkt;
                 const size_t b_hi = (tid + 1u == nthr)
                                         ? slen
@@ -11204,7 +11300,7 @@ void replay_syn_slice_noexcept_aligned(const IErasureCodec* codec,
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             syn_cap, std::min<size_t>(n64, slen / size_t{4096u})));
         if (nt > 1u) {
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t b_lo = mul_div_size_safe(n64, tid, nthr) << 6u;
                 const size_t b_hi = (tid + 1u == nthr)
                                         ? slen
@@ -11234,7 +11330,7 @@ void replay_syn_slice_noexcept_aligned(const IErasureCodec* codec,
     if (syn_cap > 1u && R >= 8u) {
         const uint32_t nt = std::min<uint32_t>(syn_cap, std::max<uint32_t>(1u, R / 2u));
         if (nt > 1u) {
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
                 const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
                 xor_range(r_lo, r_hi);
@@ -11887,7 +11983,7 @@ struct GlobalCollabRankCtx {
     PolySpan  row_sp{};
     PolySpan  basis_sp{};
     PolySpan  t_seqs[16]{};
-    uint32_t* pivots = nullptr;  // Region A (ws.support_slot2[0..L)): 0 stack bytes!
+    uint32_t* pivots = nullptr;  // Region A (ws.collab_rank_buf[0..piv_bytes)): disjoint from ws.support_slot2!
     bool      use_echelon = false;
     bool      use_fft = false;
     uint32_t  L = 0u;
@@ -11910,15 +12006,18 @@ CHEETAH_NOINLINE bool init_global_collab_rank_ctx(GlobalCollabRankCtx& g,
                                                   PinnedThreadPool* pool) noexcept {
     const uint32_t s = s_D + s_P;
     const uint32_t R = model.R;
-    if (e_cnt == 0u || s >= R || e_cnt >= (R - s) || !ws.collab_rank_buf || !ws.support_slot2) {
+    const size_t ech_cap = std::min<size_t>(static_cast<size_t>(R), size_t{256u});
+    const size_t piv_bytes = (ech_cap * sizeof(uint32_t) + size_t{63u}) & ~size_t{63u};
+    if (e_cnt == 0u || s >= R || e_cnt >= (R - s) || !ws.collab_rank_buf ||
+        ws.collab_rank_bytes <= piv_bytes || !ws.support_slot3) {
         return false;
     }
     const uint32_t R_u = R - s;
     const FieldOps& f = model.f;
     const size_t sb = f.sym_bytes;
 
-    g.persist_arena.init(f, ws.collab_rank_buf, ws.collab_rank_bytes);
-    g.pivots = ws.support_slot2;
+    g.pivots = reinterpret_cast<uint32_t*>(ws.collab_rank_buf);
+    g.persist_arena.init(f, ws.collab_rank_buf + piv_bytes, ws.collab_rank_bytes - piv_bytes);
     g.L = e_cnt;
     g.s = s;
     g.R_u = R_u;
@@ -11960,7 +12059,12 @@ CHEETAH_NOINLINE bool init_global_collab_rank_ctx(GlobalCollabRankCtx& g,
         if (g.persist_arena.cap_syms <= mark_after_gamma + R_u) return false;
         const uint32_t max_m = static_cast<uint32_t>(
             (g.persist_arena.cap_syms - mark_after_gamma) / std::max<size_t>(1u, R_u));
-        const uint32_t cap_m = (R_u <= 16u) ? 15u : 12u;
+        const uint32_t rem_u = R_u - e_cnt;
+        const uint32_t min_needed_m =
+            static_cast<uint32_t>((static_cast<uint64_t>(e_cnt) + rem_u - 1u) / rem_u);
+        const uint32_t base_cap_m = (R_u <= 16u) ? 15u : 12u;
+        const uint32_t cap_m =
+            std::min<uint32_t>(16u, std::max<uint32_t>(base_cap_m, min_needed_m + 2u));
         g.target_m = std::max<uint32_t>(1u, std::min<uint32_t>({cap_m, max_m, R_u - 1u, 16u}));
         for (uint32_t h = 0u; h < g.target_m; ++h) {
             g.t_seqs[h] = g.persist_arena.alloc_zero(R_u);
@@ -12073,7 +12177,8 @@ CHEETAH_NOINLINE void ingest_global_collab_tile(GlobalCollabRankCtx& g,
                                                 size_t slen,
                                                 const uint32_t* erased_p,
                                                 uint32_t s_P,
-                                                PinnedThreadPool* pool) noexcept {
+                                                PinnedThreadPool* pool,
+                                                uint32_t max_add_cols = 16u) noexcept {
     if (g.use_echelon ? (g.rank >= g.L) : (g.m_col >= g.target_m)) return;
     const FieldOps& f = model.f;
     const size_t sb = f.sym_bytes;
@@ -12101,9 +12206,10 @@ CHEETAH_NOINLINE void ingest_global_collab_tile(GlobalCollabRankCtx& g,
         else if (f.bits == 32u) v_par_cache = tmp_fft.buf[3];
     }
 
+    const uint32_t add_cap = std::max<uint32_t>(1u, max_add_cols);
     const uint32_t tile_m_cap =
-        (!g.use_echelon && ws.part.num_exec_tiles > 1u)
-            ? std::min<uint32_t>(g.target_m, g.m_col + 2u)
+        (!g.use_echelon && add_cap < g.target_m)
+            ? std::min<uint32_t>(g.target_m, g.m_col + add_cap)
             : g.target_m;
     auto tile_done = [&]() noexcept -> bool {
         return g.use_echelon ? (g.rank >= g.L) : (g.m_col >= tile_m_cap);
@@ -12549,7 +12655,7 @@ bool verify_algo06_tile(const ShardECModel& model,
                 ver_cap, std::min<size_t>(total_pkts, slen / size_t{4096u})));
             if (nt > 1u) {
                 std::atomic<uint32_t> failed{0u};
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const size_t rel_lo = ((total_pkts * tid) / nthr) * pkt;
                     const size_t rel_hi =
                         (tid + 1u == nthr) ? slen : (((total_pkts * (tid + 1u)) / nthr) * pkt);
@@ -12573,7 +12679,7 @@ bool verify_algo06_tile(const ShardECModel& model,
             const uint32_t nt = std::min<uint32_t>(ver_cap, R / 16u);
             if (nt > 1u) {
                 std::atomic<uint32_t> failed{0u};
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(R) * tid) / nthr);
                     const uint32_t r_hi =
                         static_cast<uint32_t>((static_cast<uint64_t>(R) * (tid + 1u)) / nthr);
@@ -12682,7 +12788,7 @@ bool verify_algo06_tile(const ShardECModel& model,
                 ver_cap, std::min<size_t>(total_pkts, slen / size_t{4096u})));
             if (nt > 1u) {
                 std::atomic<uint32_t> failed{0u};
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const size_t rel_lo = ((total_pkts * tid) / nthr) * pkt;
                     const size_t rel_hi =
                         (tid + 1u == nthr) ? slen : (((total_pkts * (tid + 1u)) / nthr) * pkt);
@@ -12773,7 +12879,7 @@ bool verify_algo06_tile(const ShardECModel& model,
                             : 1u;
     if (nt > 1u) {
         std::atomic<uint32_t> failed{0u};
-        pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+        (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
             const uint32_t r_lo =
                 1u + static_cast<uint32_t>((static_cast<uint64_t>(check_rows) * tid) / nthr);
             const uint32_t r_hi =
@@ -12809,7 +12915,7 @@ void commit_algo06_slice_aligned(const ShardECModel& model,
         const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(
             cap, std::min<size_t>(total_pkts, slen / size_t{8192u})));
         if (nt > 1u) {
-            pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+            (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                 const size_t rel_lo = ((total_pkts * tid) / nthr) * pkt;
                 const size_t rel_hi =
                     (tid + 1u == nthr) ? slen : (((total_pkts * (tid + 1u)) / nthr) * pkt);
@@ -13708,7 +13814,7 @@ CHEETAH_NOINLINE bool verify_nw3_tile(const ShardECModel& model,
                 std::atomic<uint32_t> aborted{0u};
                 uint32_t w_new[32][kNw3MaxExtraPar]{};
                 uint32_t w_cnt[32]{};
-                pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const uint32_t r_lo = out_start +
                         static_cast<uint32_t>((static_cast<uint64_t>(out_span) * tid) / nthr);
                     const uint32_t r_hi = out_start +
@@ -15193,27 +15299,57 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
                 write_report_failure(out_report, s);
                 return CHEETAH_UNCORRECTABLE;
             }
-            if (last_live_tile != std::numeric_limits<size_t>::max() &&
-                is_dirty_bit(ws.dirty_tile_bits, last_live_tile)) {
-                ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, 0u,
-                                          last_live_slen, erased_p, s_P, pool);
+            auto collab_done = [](const GlobalCollabRankCtx& c) noexcept -> bool {
+                return c.use_echelon ? (c.rank >= c.L) : (c.m_col >= c.target_m);
+            };
+            size_t m2_dirty_tiles = 0u;
+            for (size_t ti = 0u; ti < part.num_exec_tiles; ++ti) {
+                if (is_dirty_bit(ws.dirty_tile_bits, ti)) ++m2_dirty_tiles;
             }
-            if (!(gctx.use_echelon && gctx.rank == gctx.L)) {
+            const uint32_t pass1_quota =
+                (!gctx.use_echelon && m2_dirty_tiles > 1u)
+                    ? std::max<uint32_t>(
+                          2u, static_cast<uint32_t>((gctx.target_m + m2_dirty_tiles - 1u) / m2_dirty_tiles))
+                    : gctx.target_m;
+            const size_t initial_live_tile =
+                (last_live_tile != std::numeric_limits<size_t>::max() &&
+                 is_dirty_bit(ws.dirty_tile_bits, last_live_tile))
+                    ? last_live_tile
+                    : std::numeric_limits<size_t>::max();
+            if (initial_live_tile != std::numeric_limits<size_t>::max()) {
+                ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, 0u,
+                                          last_live_slen, erased_p, s_P, pool, pass1_quota);
+            }
+            for (uint32_t cpass = 0u; cpass < 2u && !collab_done(gctx); ++cpass) {
+                if (cpass == 1u && (gctx.use_echelon || m2_dirty_tiles <= 1u)) break;
+                const uint32_t quota = (cpass == 0u) ? pass1_quota : gctx.target_m;
+                if (cpass == 1u && last_live_tile != std::numeric_limits<size_t>::max() &&
+                    is_dirty_bit(ws.dirty_tile_bits, last_live_tile)) {
+                    ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, 0u,
+                                              last_live_slen, erased_p, s_P, pool, quota);
+                    if (collab_done(gctx)) break;
+                }
+                const size_t skip_tile = (cpass == 0u) ? initial_live_tile : last_live_tile;
                 size_t ct_idx = 0u;
                 for (size_t off = 0u; off < s_phys;) {
                     const size_t slen = next_partition_slice(part, s_phys, off);
-                    if (is_dirty_bit(ws.dirty_tile_bits, ct_idx) && ct_idx != last_live_tile) {
+                    if (is_dirty_bit(ws.dirty_tile_bits, ct_idx) && ct_idx != skip_tile) {
                         CodecStatus cst = CodecStatus::Ok;
                         (void)compute_syn_slice(codec, model, kt, ws, orig_c, par_c, syn_stride,
                                                 0u, off, slen, buffer_bytes, pool, cst);
-                        last_live_tile = std::numeric_limits<size_t>::max();
                         tables_dirty = true;
                         if (cst != CodecStatus::Ok) {
+                            last_live_tile = std::numeric_limits<size_t>::max();
+                            last_live_off = 0u;
+                            last_live_slen = 0u;
                             return map_slice_hook_error(cst);
                         }
+                        last_live_tile = ct_idx;
+                        last_live_off = off;
+                        last_live_slen = slen;
                         ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, 0u,
-                                                  slen, erased_p, s_P, pool);
-                        if (gctx.use_echelon && gctx.rank == gctx.L) {
+                                                  slen, erased_p, s_P, pool, quota);
+                        if (collab_done(gctx)) {
                             break;
                         }
                     }
@@ -15829,18 +15965,30 @@ static CHEETAH_NOINLINE CheetahResult finish_mode1_phase2_from_blob(
                     write_report_failure(out_report, s);
                     return CHEETAH_UNCORRECTABLE;
                 }
-                size_t ct_idx = 0u;
-                for (size_t off = 0u; off < s_phys;) {
-                    const size_t slen = next_partition_slice(part, s_phys, off);
-                    if (is_dirty_bit(ws.dirty_tile_bits, ct_idx)) {
-                        ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, off,
-                                                  slen, erased_p, s_P, pool);
-                        if (gctx.use_echelon && gctx.rank == gctx.L) {
-                            break;
+                auto collab_done = [](const GlobalCollabRankCtx& c) noexcept -> bool {
+                    return c.use_echelon ? (c.rank >= c.L) : (c.m_col >= c.target_m);
+                };
+                const uint32_t pass1_quota =
+                    (!gctx.use_echelon && dirty_tile_count > 1u)
+                        ? std::max<uint32_t>(
+                              2u, static_cast<uint32_t>((gctx.target_m + dirty_tile_count - 1u) / dirty_tile_count))
+                        : gctx.target_m;
+                for (uint32_t cpass = 0u; cpass < 2u && !collab_done(gctx); ++cpass) {
+                    if (cpass == 1u && (gctx.use_echelon || dirty_tile_count <= 1u)) break;
+                    const uint32_t quota = (cpass == 0u) ? pass1_quota : gctx.target_m;
+                    size_t ct_idx = 0u;
+                    for (size_t off = 0u; off < s_phys;) {
+                        const size_t slen = next_partition_slice(part, s_phys, off);
+                        if (is_dirty_bit(ws.dirty_tile_bits, ct_idx)) {
+                            ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, off,
+                                                      slen, erased_p, s_P, pool, quota);
+                            if (collab_done(gctx)) {
+                                break;
+                            }
                         }
+                        off += slen;
+                        ++ct_idx;
                     }
-                    off += slen;
-                    ++ct_idx;
                 }
                 if (!finalize_global_collab_rank_ctx(gctx, model, ws)) {
                     write_report_failure(out_report, s);
@@ -16692,7 +16840,7 @@ static CHEETAH_NOINLINE void dispatch_upd_mt_6reg(const UpdateParityTinyMeta* m,
             exec_upd_mt_worker(ctx, tid, nthr);
         }
     };
-    pool->dispatch_subset(by_strip ? cap_nt : row_nt, UpdTask{&dc});
+    (void)pool->dispatch_subset(by_strip ? cap_nt : row_nt, UpdTask{&dc});
 }
 
 static CHEETAH_NOINLINE void run_upd_1t_pkt64_5reg(const UpdateParityTinyMeta* m,

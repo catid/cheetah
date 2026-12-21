@@ -120,7 +120,8 @@ inline bool pk_toom7_decode_eval_tw32(const Tower32Twiddle& tw, uint8_t out7[7])
 }
 
 constexpr uint32_t kPkToom7JB = 8u;
-constexpr uint32_t kPkToom7Chunk = 32u;   // 4 * kPkToom7JB (1,792 B stack w7, <= 12 KiB worker chain)
+constexpr uint32_t kPkToom7Avx512JB = 1u;
+constexpr uint32_t kPkToom7Chunk = 8u;    // 448 B stack w7, <= 12 KiB worker chain
 
 CHEETAH_FORCE_INLINE __m128i pk_toom7_mul128(__m128i x, uint8_t c, __m128i mask0f) noexcept {
     const __m128i lo = _mm_and_si128(x, mask0f);
@@ -476,7 +477,7 @@ CHEETAH_FORCE_INLINE __m512i pk_toom7_mul512(__m512i x, uint8_t c, __m512i mask0
 }
 
 CHEETAH_NOINLINE void pk_toom7_avx512_eval_strip256(
-    __m512i (*__restrict ev)[kPkToom7JB],
+    __m512i (*__restrict ev)[kPkToom7Avx512JB],
     const uint8_t* const* __restrict srcs,
     uint32_t jb, size_t off_pos) noexcept {
     const __m512i mask0f   = _mm512_set1_epi8(0x0F);
@@ -561,9 +562,10 @@ CHEETAH_NOINLINE void pk_toom7_avx512_accum_plane256(
     if constexpr (NR >= 8u) dst_p[7] = a7;
 }
 
+template <uint32_t AccCols = 8u>
 CHEETAH_NOINLINE void pk_toom7_avx512_reconstruct_row256(
     uint8_t* __restrict dp,
-    const __m512i (*__restrict acc)[8],
+    const __m512i (*__restrict acc)[AccCols],
     uint32_t r, bool first_batch) noexcept {
     const __m512i mask0f = _mm512_set1_epi8(0x0F);
     auto add_pair512 = [&](__m512i& u, __m512i& v, __m512i x, uint8_t cu, uint8_t cv) noexcept {
@@ -617,12 +619,12 @@ CHEETAH_NOINLINE void pk_toom7_avx512_exec_256s(
     const uint8_t* const* __restrict srcs,
     const uint8_t (*__restrict w7)[kPkToom7Chunk * 8u],
     uint32_t cur_n, size_t off, size_t n256_bytes, bool first_batch) noexcept {
-    alignas(64) __m512i ev[7][kPkToom7JB];
-    alignas(64) __m512i acc[7][8];
+    alignas(64) __m512i ev[7][kPkToom7Avx512JB];
+    alignas(64) __m512i acc[7][NR];
     for (size_t pos = 0u; n256_bytes - pos >= 256u; pos += 256u) {
         for (uint32_t j0 = 0u; j0 < cur_n; ) {
             const uint32_t rem_j = cur_n - j0;
-            const uint32_t jb = (rem_j < kPkToom7JB) ? rem_j : kPkToom7JB;
+            const uint32_t jb = (rem_j < kPkToom7Avx512JB) ? rem_j : kPkToom7Avx512JB;
             pk_toom7_avx512_eval_strip256(ev, srcs + j0, jb, off + pos);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 7u; ++p) {
@@ -631,7 +633,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_exec_256s(
             j0 += jb;
         }
         for (uint32_t r = 0u; r < NR; ++r) {
-            pk_toom7_avx512_reconstruct_row256(dsts[r] + off + pos, acc, r, first_batch);
+            pk_toom7_avx512_reconstruct_row256<NR>(dsts[r] + off + pos, acc, r, first_batch);
         }
     }
 }
@@ -740,18 +742,17 @@ CHEETAH_NOINLINE void pk_avx512_accum_plane512(
 }
 
 template <uint32_t NR>
-CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
+CHEETAH_NOINLINE void pk_toom7_avx512_precomp_256s(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
     const uint8_t* const w7_planes[7],
-    uint32_t count, size_t off, size_t len, bool first_batch) noexcept {
-    size_t pos = 0u;
-    while (len - pos >= 256u) {
-        alignas(64) __m512i ev[7][kPkToom7JB];
-        alignas(64) __m512i acc[7][8];
+    uint32_t count, size_t off, size_t n256_bytes, bool first_batch) noexcept {
+    alignas(64) __m512i ev[7][kPkToom7Avx512JB];
+    alignas(64) __m512i acc[7][NR];
+    for (size_t pos = 0u; n256_bytes - pos >= 256u; pos += 256u) {
         for (uint32_t j0 = 0u; j0 < count; ) {
             const uint32_t rem_j = count - j0;
-            const uint32_t jb = (rem_j < kPkToom7JB) ? rem_j : kPkToom7JB;
+            const uint32_t jb = (rem_j < kPkToom7Avx512JB) ? rem_j : kPkToom7Avx512JB;
             pk_toom7_avx512_eval_strip256(ev, srcs + j0, jb, off + pos);
             const bool zi = (j0 == 0u);
             for (uint32_t p = 0u; p < 7u; ++p) {
@@ -761,11 +762,19 @@ CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
             j0 += jb;
         }
         for (uint32_t r = 0u; r < NR; ++r) {
-            pk_toom7_avx512_reconstruct_row256(dsts[r] + off + pos, acc, r, first_batch);
+            pk_toom7_avx512_reconstruct_row256<NR>(dsts[r] + off + pos, acc, r, first_batch);
         }
-        pos += 256u;
     }
-    if (len - pos >= 128u) {
+}
+
+template <uint32_t NR>
+CHEETAH_NOINLINE void pk_toom7_avx512_precomp_tail(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w7_planes[7],
+    uint32_t count, size_t off, size_t rem, bool first_batch) noexcept {
+    size_t pos = 0u;
+    if (rem >= 128u) {
         alignas(64) __m256i ev128[7][kPkToom7JB];
         alignas(64) __m256i acc128[7][8];
         for (uint32_t j0 = 0u; j0 < count; ) {
@@ -784,7 +793,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
         }
         pos += 128u;
     }
-    if (len - pos >= 64u) {
+    if (rem - pos >= 64u) {
         alignas(64) __m128i ev64[7][kPkToom7JB];
         alignas(64) __m128i acc64[7][8];
         for (uint32_t j0 = 0u; j0 < count; ) {
@@ -805,17 +814,32 @@ CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
 }
 
 template <uint32_t NR>
+CHEETAH_NOINLINE void pk_toom7_avx512_precomp_exec(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w7_planes[7],
+    uint32_t count, size_t off, size_t len, bool first_batch) noexcept {
+    const size_t full256 = len & ~size_t(255u);
+    if (full256 > 0u) {
+        pk_toom7_avx512_precomp_256s<NR>(dsts, srcs, w7_planes, count, off, full256, first_batch);
+    }
+    if (const size_t rem = len - full256; rem >= 64u) {
+        pk_toom7_avx512_precomp_tail<NR>(dsts, srcs, w7_planes, count, off + full256, rem, first_batch);
+    }
+}
+
+template <uint32_t NR>
 CHEETAH_NOINLINE void pk_sub16_avx512_precomp_exec(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
     const uint8_t* const w3_planes[3],
     uint32_t count, size_t off, size_t len, bool first_batch) noexcept {
-    constexpr uint32_t kSub16JB = kPkToom7JB;
+    constexpr uint32_t kSub16JB = 2u;
     size_t pos = 0u;
     const size_t full256 = len & ~size_t(255u);
     if (full256 > 0u) {
         alignas(64) __m512i ev[3][kSub16JB][2];
-        alignas(64) __m512i acc[3][8][2];
+        alignas(64) __m512i acc[3][NR][2];
         for (; full256 - pos >= 256u; pos += 256u) {
             const size_t p_off = off + pos;
             for (uint32_t j0 = 0u; j0 < count; ) {
@@ -950,7 +974,7 @@ CHEETAH_NOINLINE void pk_sub16_avx512_precomp_exec_dual_256s(
     const uint8_t* const w3_blk0[3],
     const uint8_t* const w3_blk1[3],
     uint32_t count, size_t off, size_t full256, bool first_batch) noexcept {
-    constexpr uint32_t kSub16JB = kPkToom7JB;
+    constexpr uint32_t kSub16JB = 2u;
     alignas(64) __m512i ev[3][kSub16JB][2];
     alignas(64) __m512i acc[3][8][2];
     auto recon_block = [&](uint8_t* const* blk_dsts, uint32_t nr, size_t p_off,
@@ -1466,7 +1490,7 @@ struct PortableKernelImpl {
             }
             return;
         }
-        constexpr uint32_t kSrcBatch = 12u;
+        constexpr uint32_t kSrcBatch = 8u;
         constexpr size_t kTileBytes = 256u;
         alignas(64) uint8_t src_pack[kSrcBatch][kTileBytes];
         alignas(64) uint8_t dst_tmp[kTileBytes];
@@ -2609,7 +2633,7 @@ struct PortableKernelImpl {
                 s += ks;
             }
         };
-        constexpr uint32_t kNeonToom7Chunk = 120u;
+        constexpr uint32_t kNeonToom7Chunk = 8u;
         alignas(16) uint8_t w7[7][kNeonToom7Chunk * 8u];
         const uint8_t* w7_ptrs[7] = {
             w7[0], w7[1], w7[2], w7[3], w7[4], w7[5], w7[6],
@@ -4142,14 +4166,14 @@ struct PortableKernelImpl {
         const uint8_t* b2lo = kSplitNibbleTbl.lo[bk2];
         const uint8_t* b2hi = kSplitNibbleTbl.hi[bk2];
 
-        // 256-element (1 KiB) L1d-resident staged passes: <= 9 YMMs per inner loop -> 0 spills!
-        alignas(32) uint8_t a_pl[4][256];
-        alignas(32) uint8_t b_pl[4][256];
-        alignas(32) uint8_t p0_buf[2][256];
+        // 64-element (256 B) L1d-resident staged passes: <= 9 YMMs per inner loop -> 0 spills!
+        alignas(32) uint8_t a_pl[4][64];
+        alignas(32) uint8_t b_pl[4][64];
+        alignas(32) uint8_t p0_buf[2][64];
 
         size_t i = 0u;
         while (count - i >= 32u) {
-            const size_t nvec = ((count - i) >= 256u) ? size_t{8u} : ((count - i) >> 5u);
+            const size_t nvec = ((count - i) >= 64u) ? size_t{2u} : ((count - i) >> 5u);
 
             // Pass 1: In-lane 4x4 byte-plane transpose into L1d staging arrays
 #if defined(__clang__)

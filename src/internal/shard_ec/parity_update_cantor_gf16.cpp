@@ -355,7 +355,7 @@ CHEETAH_NOINLINE bool pu_try_guarded_cantor_gf16(
             pu_kt_compact64_gf16(kt, plan, nullptr, 0u, nullptr, 0u, 0u, panel_u8, nullptr);
 
             if (cmp_nt > 1u && pool != nullptr) {
-                pool->dispatch_subset(
+                (void)pool->dispatch_subset(
                     cmp_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                         const size_t p_lo = mul_div_cantor(num_pkts, tid, nthr);
                         const size_t p_hi = mul_div_cantor(num_pkts, tid + 1u, nthr);
@@ -422,7 +422,7 @@ CHEETAH_NOINLINE bool pu_try_guarded_cantor_gf16(
 
             void* const* rec_window = recovery_data + r_base;
             if (rat_nt > 1u && pool != nullptr) {
-                pool->dispatch_subset(
+                (void)pool->dispatch_subset(
                     rat_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                         const size_t u_lo = mul_div_cantor(num_units, tid, nthr);
                         const size_t u_hi = mul_div_cantor(num_units, tid + 1u, nthr);

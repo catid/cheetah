@@ -96,7 +96,7 @@ def test_correct_bytes_1byte_shards_preserves_cpython_singletons():
     singleton_5a = bytes([0x5A])
     singleton_ff = bytes([0xFF])
     ids_before = (id(singleton_00), id(singleton_01), id(singleton_5a), id(singleton_ff))
-    assert (id(b"\x00"), id(b"\x01"), id(b"\x5a"), id(b"\xff")) == ids_before
+    assert (id(bytes([0x00])), id(bytes([0x01])), id(bytes([0x5A])), id(bytes([0xFF]))) == ids_before
 
     plan = cheetah.Plan(4, 6, engine=cheetah.Engine.DIRECT)
     assert plan.granularity == 1
@@ -380,7 +380,7 @@ def test_concurrent_plan_close_and_thread_pool_close_safety():
                         sh_c[it % 24] = _flip_byte(data[it % 24], 7, 0x3C)
                         rep_out, rep = plan.correct(sh_c)
                         assert rep.error_indices == (it % 24,) and rep_out[:24] == data
-                except cheetah.InvalidArgumentError as exc:
+                except cheetah.CheetahError as exc:
                     assert exc.code == cheetah.Result.INVALID_ARGUMENT
                     break
 
@@ -537,46 +537,119 @@ def test_large_plan_scratch_reuses_c_metadata_zero_per_call_allocs():
     upds_3tup = tuple((u * 2, deltas_steady[u], deltas_steady[u]) for u in range(128))
     upds_seq = _FixedSeqView(upds_tup)
 
+    shards_into_seq = _FixedSeqView(shards_into_tup)
+    erased_seq = _FixedSeqView(tuple(erased_steady))
+
     def _run_steady_batch() -> None:
         plan.encode_into(data_ab, par_ab, workspace=sc)
         plan.encode_into(data_tup, par_tup, workspace=sc)
+        plan.encode_into(data_seq, par_ab, workspace=sc)  # type: ignore[arg-type]
         if not plan.verify(data_ab, par_ab, workspace=sc):
             raise RuntimeError("steady verify(list) failed")
         if not plan.verify(data_tup, par_tup, workspace=sc):
             raise RuntimeError("steady verify(tuple) failed")
+        if not plan.verify(data_seq, par_tup, workspace=sc):  # type: ignore[arg-type]
+            raise RuntimeError("steady verify(seq300) failed")
         plan.recover_into(shards_into_list, erased_steady, workspace=sc)
         plan.recover_into(shards_into_tup, erased_steady, workspace=sc)
+        plan.recover_into(shards_into_seq, erased_seq, workspace=sc)  # type: ignore[arg-type]
         plan.update_parity(upds_list, par_ab, workspace=sc)
         plan.update_parity(upds_tup, par_tup, workspace=sc)
         plan.update_parity(upds_3tup, par_ab, workspace=sc)
         plan.update_parity(upds_seq, par_ab, workspace=sc)  # type: ignore[arg-type]
 
-    # Warm bytecode inline caches before measuring tracemalloc peak
     _run_steady_batch()
     _run_steady_batch()
+    assert sc.meta_alloc_count == base_meta_allocs
 
-    was_tracing = tracemalloc.is_tracing()
-    if not was_tracing:
-        tracemalloc.start()
-    try:
-        # Warm once inside tracemalloc so internal frame tables settle
-        _run_steady_batch()
-        # Sample baseline `cur0` BEFORE `reset_peak()` because `get_traced_memory()` itself
-        # allocates a temporary 64-byte `(current, peak)` return tuple in CPython!
-        cur0 = tracemalloc.get_traced_memory()[0]
-        tracemalloc.reset_peak()
-        _run_steady_batch()
-        cur1, peak1 = tracemalloc.get_traced_memory()
-        assert cur1 <= cur0 and peak1 == cur0, (
-            f"steady-state zero-copy calls allocated Python heap memory: cur0={cur0}, cur1={cur1}, peak1={peak1}"
-        )
+    # R3-P0-17 & R3-P1-39: Measure steady-state Python heap allocations (including K=300 & N=320
+    # custom Sequence containers!) in an isolated child interpreter with controlled tracemalloc
+    # state so pre-enabled tracing in the caller neither skews integer retention nor has its peak reset.
+    iso_env = dict(os.environ)
+    iso_env.pop("PYTHONTRACEMALLOC", None)
+    iso_probe = """
+import collections.abc, tracemalloc
+import cheetah_rs as cheetah
 
-        # Custom Sequence container over K=300 shards must also reuse Scratch C staging
-        plan.encode_into(data_seq, par_ab, workspace=sc)  # type: ignore[arg-type]
-        assert sc.meta_alloc_count == base_meta_allocs
-    finally:
-        if not was_tracing:
-            tracemalloc.stop()
+class _FixedSeqView(collections.abc.Sequence):
+    __slots__ = ("_items",)
+    def __init__(self, items): self._items = items
+    def __len__(self): return len(self._items)
+    def __getitem__(self, index): return self._items[index]
+
+k, r, s = 300, 20, 514
+plan = cheetah.Plan(k, r)
+sc = cheetah.Scratch.for_plan(plan, s, op_mask=cheetah.OpMask.ALL, max_updates=128)
+base_meta = sc.meta_alloc_count
+data_ab = [cheetah.AlignedBuffer(s, fill=(i * 7 + 3) & 0xFF) for i in range(k)]
+par_ab = cheetah.alloc_shards(r, s)
+plan.encode_into(data_ab, par_ab, workspace=sc)
+data_tup = tuple(data_ab)
+par_tup = tuple(par_ab)
+data_seq = _FixedSeqView(data_tup)
+erased_steady = [i < 8 for i in range(k + r)]
+erased_seq = _FixedSeqView(tuple(erased_steady))
+rec_steady = cheetah.alloc_shards(8, s)
+shards_into_list = [rec_steady[i] if i < 8 else (data_ab[i] if i < k else par_ab[i - k]) for i in range(k + r)]
+shards_into_tup = tuple(shards_into_list)
+shards_into_seq = _FixedSeqView(shards_into_tup)
+deltas_steady = [bytes([u & 0xFF]) * s for u in range(128)]
+upds_list = [cheetah.ParityUpdate.delta(u * 2, deltas_steady[u]) for u in range(128)]
+upds_tup = tuple(upds_list)
+upds_3tup = tuple((u * 2, deltas_steady[u], deltas_steady[u]) for u in range(128))
+upds_seq = _FixedSeqView(upds_tup)
+
+def _cb_only():
+    for idx in range(k):
+        _ = data_seq[idx]
+    for idx in range(k + r):
+        _ = shards_into_seq[idx]
+        _ = erased_seq[idx]
+    for idx in range(128):
+        _ = upds_seq[idx]
+
+def _batch():
+    plan.encode_into(data_ab, par_ab, workspace=sc)
+    plan.encode_into(data_tup, par_tup, workspace=sc)
+    plan.encode_into(data_seq, par_ab, workspace=sc)
+    assert plan.verify(data_ab, par_ab, workspace=sc)
+    assert plan.verify(data_tup, par_tup, workspace=sc)
+    assert plan.verify(data_seq, par_tup, workspace=sc)
+    plan.recover_into(shards_into_list, erased_steady, workspace=sc)
+    plan.recover_into(shards_into_tup, erased_steady, workspace=sc)
+    plan.recover_into(shards_into_seq, erased_seq, workspace=sc)
+    plan.update_parity(upds_list, par_ab, workspace=sc)
+    plan.update_parity(upds_tup, par_tup, workspace=sc)
+    plan.update_parity(upds_3tup, par_ab, workspace=sc)
+    plan.update_parity(upds_seq, par_ab, workspace=sc)
+
+_cb_only()
+_batch()
+_batch()
+tracemalloc.start()
+_cb_only()
+_batch()
+
+# Calibrate pure Python callback + sampling overhead
+c_cb0 = tracemalloc.get_traced_memory()[0]
+tracemalloc.reset_peak()
+_cb_only()
+c_cb1, p_cb1 = tracemalloc.get_traced_memory()
+cb_overhead = max(0, p_cb1 - c_cb0)
+
+cur0 = tracemalloc.get_traced_memory()[0]
+tracemalloc.reset_peak()
+_batch()
+cur1, peak1 = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+
+binding_peak_delta = (peak1 - cur0) - cb_overhead
+assert cur1 <= cur0 and binding_peak_delta <= 0, (
+    f"steady-state binding allocated memory: cur0={cur0}, cur1={cur1}, peak1={peak1}, cb_overhead={cb_overhead}"
+)
+assert sc.meta_alloc_count == base_meta, f"meta_alloc_count grew: {base_meta} -> {sc.meta_alloc_count}"
+"""
+    subprocess.run([sys.executable, "-B", "-c", iso_probe], check=True, env=iso_env)
 
     # Reentrant / concurrent reuse of the same Scratch while in_use == 1 must fail closed!
     if sys.version_info >= (3, 12):
@@ -602,7 +675,7 @@ def test_update_parity_propagates_descriptor_property_exceptions():
     par = cheetah.alloc_shards(2, 64)
     delta = b"\x11" * 64
 
-    for exc_cls, msg in ((RuntimeError, "prop-runtime-boom"), (MemoryError, "prop-oom")):
+    for exc_cls, msg in ((RuntimeError, "prop-runtime-boom"), (MemoryError, "prop-oom"), (AttributeError, "prop-attr-unavailable")):
         class BadIndexDesc:
             @property
             def original_index(self) -> int:
@@ -1187,23 +1260,55 @@ def test_shared_thread_pool_concurrent_plans_and_premature_close_safety():
         p_a.encode(_make_shards(16, 64))
 
 
+def _resolve_wire_vectors_for_layout(
+    pkg_root: Path,
+    *,
+    cwd: Optional[Path] = None,
+    env_override: Optional[str] = None,
+) -> Path:
+    """R3-P1-34: Require canonical wire_vectors.json in repo checkouts and unpacked sdists;
+    allow external env/cwd fallback strictly for standalone installed-wheel test runs."""
+    repo_root = pkg_root.parents[1] if len(pkg_root.parents) >= 2 else None
+    is_repo_checkout = (
+        repo_root is not None
+        and (repo_root / "CMakeLists.txt").is_file()
+        and (repo_root / "include" / "cheetah.h").is_file()
+    )
+    is_sdist_tree = not is_repo_checkout and (
+        (pkg_root / "pyproject.toml").is_file() or (pkg_root / "setup.py").is_file()
+    )
+    if is_sdist_tree:
+        sdist_vec = pkg_root / "_csrc" / "tests" / "wire_vectors.json"
+        if not sdist_vec.is_file():
+            pytest.fail(f"unpacked sdist is missing packaged wire vectors at {sdist_vec}")
+        return sdist_vec
+    if is_repo_checkout and repo_root is not None:
+        repo_vec = repo_root / "tests" / "wire_vectors.json"
+        staged_vec = pkg_root / "_csrc" / "tests" / "wire_vectors.json"
+        if repo_vec.is_file():
+            return repo_vec
+        if staged_vec.is_file():
+            return staged_vec
+        pytest.fail(f"repository checkout is missing canonical wire vectors at {repo_vec}")
+
+    eff_env = os.environ.get("CHEETAH_WIRE_VECTORS_JSON") if env_override is None else env_override
+    eff_cwd = Path.cwd() if cwd is None else cwd
+    candidates: List[Path] = []
+    if eff_env:
+        candidates.append(Path(eff_env))
+    candidates.append(pkg_root / "_csrc" / "tests" / "wire_vectors.json")
+    candidates.append(pkg_root / "tests" / "wire_vectors.json")
+    candidates.append(eff_cwd / "tests" / "wire_vectors.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    pytest.fail(f"missing required frozen golden wire vectors (searched {[str(p) for p in candidates]})")
+
+
 def test_frozen_golden_wire_vectors():
     """W4-P1-21 + R2-P1-32: Full SHA-256 + resolved_engine + exact plan.isa + verify over all 11 frozen vectors."""
     pkg_root = Path(__file__).resolve().parents[1]
-    env_vec = os.environ.get("CHEETAH_WIRE_VECTORS_JSON")
-    candidates = []
-    if env_vec:
-        candidates.append(Path(env_vec))
-    if len(pkg_root.parents) >= 2:
-        candidates.append(pkg_root.parents[1] / "tests" / "wire_vectors.json")
-    candidates.append(pkg_root / "_csrc" / "tests" / "wire_vectors.json")
-    candidates.append(pkg_root / "tests" / "wire_vectors.json")
-    candidates.append(Path.cwd() / "tests" / "wire_vectors.json")
-    vec_path = next((p for p in candidates if p.is_file()), candidates[0])
-    if not vec_path.is_file():
-        pytest.fail(
-            f"missing required frozen golden wire vectors (searched {[str(p) for p in candidates]})"
-        )
+    vec_path = _resolve_wire_vectors_for_layout(pkg_root)
 
     doc = json.loads(vec_path.read_text(encoding="utf-8"))
     assert doc["format_version"] == 1
@@ -1531,23 +1636,34 @@ def test_posix_fork_inside_buffer_callback_fails_closed_before_c_dispatch():
             return memoryview(self._payload)
 
     if sys.version_info >= (3, 12):
+        parent_pid = os.getpid()
+        # R3-P0-18 guard check: a pre-fork exception (e.g. wrong shard count before __buffer__)
+        # MUST raise normally in the parent and NEVER execute os._exit(0)!
+        with pytest.raises(cheetah.InvalidArgumentError) as pre_ei:
+            try:
+                mt_plan.encode([ForkingShard(d8[0])])  # type: ignore[list-item]
+            finally:
+                if os.getpid() != parent_pid:
+                    os._exit(99)
+        assert pre_ei.value.code == cheetah.Result.INVALID_COUNTS
+        assert child_pid_holder == []
+
         # Calling encode with ForkingShard forks mid-staging (after Plan_encode_bytes top-of-call check).
+        child_exit_code = 5
         try:
             got = mt_plan.encode([ForkingShard(d8[0]), *d8[1:]])  # type: ignore[list-item]
         except cheetah.InvalidArgumentError as exc:
-            # We are in the forked child! Verify error code and exit cleanly without dead-thread join.
-            if not child_pid_holder:
-                code = 0 if exc.code == cheetah.Result.INVALID_ARGUMENT else 3
+            if os.getpid() != parent_pid:
+                child_exit_code = 0 if exc.code == cheetah.Result.INVALID_ARGUMENT else 3
                 try:
                     mt_plan.close()
                 except BaseException:
-                    code = 4
-                os._exit(code)
+                    child_exit_code = 4
+                os._exit(child_exit_code)
             raise
-        else:
-            if not child_pid_holder:
-                # Child unexpectedly succeeded instead of failing closed!
-                os._exit(5)
+        finally:
+            if os.getpid() != parent_pid:
+                os._exit(child_exit_code)
 
         assert got == p8_ref
         assert len(child_pid_holder) == 1
@@ -1573,3 +1689,212 @@ def test_posix_fork_inside_buffer_callback_fails_closed_before_c_dispatch():
 
     mt_plan.close()
 
+
+def test_r3_list_and_tuple_subclasses_honor_overridden_sequence_protocol():
+    """R3-P0-02: list and tuple subclasses overriding __getitem__/__iter__ must not read stale backing storage."""
+    plan = cheetah.Plan(4, 2)
+    real_data = _make_shards(4, 64, seed=314)
+    expected_par = plan.encode(real_data)
+
+    class ZeroBackedListSubclass(list):
+        def __init__(self, hidden: List[bytes]) -> None:
+            super().__init__([bytes(64) for _ in hidden])
+            self._hidden = list(hidden)
+
+        def __getitem__(self, idx):  # type: ignore[override]
+            return self._hidden[idx]
+
+        def __iter__(self):
+            return iter(self._hidden)
+
+    class ZeroBackedTupleSubclass(tuple):
+        def __new__(cls, hidden: Sequence[object]):
+            obj = super().__new__(cls, [bytes(64) if isinstance(x, (bytes, bytearray)) else False for x in hidden])
+            obj._hidden = tuple(hidden)  # type: ignore[attr-defined]
+            return obj
+
+        def __getitem__(self, idx):  # type: ignore[override]
+            return self._hidden[idx]  # type: ignore[attr-defined]
+
+        def __iter__(self):
+            return iter(self._hidden)  # type: ignore[attr-defined]
+
+    sub_list_data = ZeroBackedListSubclass(real_data)
+    sub_tup_data = ZeroBackedTupleSubclass(real_data)
+    assert plan.encode(sub_list_data) == expected_par
+    assert plan.encode(sub_tup_data) == expected_par  # type: ignore[arg-type]
+    assert plan.verify(sub_list_data, expected_par) is True
+    assert plan.verify(sub_tup_data, ZeroBackedTupleSubclass(expected_par)) is True  # type: ignore[arg-type]
+
+    # Overridden list/tuple subclass erasure masks & shard containers during recovery and correction
+    class MaskListSubclass(list):
+        def __init__(self, real_mask: List[bool]) -> None:
+            super().__init__([False] * len(real_mask))
+            self._real_mask = real_mask
+
+        def __getitem__(self, idx):  # type: ignore[override]
+            return self._real_mask[idx]
+
+        def __iter__(self):
+            return iter(self._real_mask)
+
+    real_mask = [True, False, False, True, False, False]
+    degraded = [bytes(64), real_data[1], real_data[2], bytes(64), expected_par[0], expected_par[1]]
+    rec_from_list_sub = plan.recover(
+        ZeroBackedListSubclass(degraded),
+        MaskListSubclass(real_mask),
+    )
+    assert rec_from_list_sub == real_data
+    rec_from_tup_sub = plan.recover(
+        ZeroBackedTupleSubclass(degraded),  # type: ignore[arg-type]
+        ZeroBackedTupleSubclass(real_mask),  # type: ignore[arg-type]
+    )
+    assert rec_from_tup_sub == real_data
+
+
+def test_r3_post_staging_fork_precedes_native_scratch_bytes_and_boolean_memoryview_masks(tmp_path: Path):
+    """R3-P1-33, R3-P1-34, R3-P1-35, R3-P1-37, R3-P1-38, R3-P1-39 regression suite."""
+    import importlib.util
+    import signal
+    import time
+    import warnings
+
+    # 1. R3-P1-37: Boolean memoryview erasure masks (`memoryview(...).cast("?")`) work across all erasure APIs
+    p42 = cheetah.Plan(4, 2)
+    d4 = _make_shards(4, 64, seed=707)
+    par2 = p42.encode(d4)
+    mv_mask = memoryview(bytearray([1, 0, 0, 0, 0, 1])).cast("?")
+    deg_opt: List[Optional[bytes]] = [None, d4[1], d4[2], d4[3], par2[0], None]
+    assert p42.recover(deg_opt, mv_mask) == d4  # type: ignore[arg-type]
+
+    into_slots: List[object] = [bytearray(64), d4[1], d4[2], d4[3], par2[0], bytearray(64)]
+    p42.recover_into(into_slots, mv_mask, flags=cheetah.RecoverFlags.ALL)  # type: ignore[arg-type]
+    assert bytes(into_slots[0]) == d4[0] and bytes(into_slots[5]) == par2[1]  # type: ignore[arg-type]
+
+    mv_mask_1 = memoryview(bytearray([1, 0, 0, 0, 0, 0])).cast("?")
+    loc_rep = p42.locate([None, d4[1], d4[2], d4[3], par2[0], par2[1]], mv_mask_1)  # type: ignore[arg-type]
+    assert loc_rep.num_erasures == 1 and loc_rep.num_errors == 0
+    healed, corr_rep = p42.correct(
+        [None, d4[1], d4[2], d4[3], par2[0], par2[1]],
+        mv_mask_1,  # type: ignore[arg-type]
+        flags=cheetah.CorrectFlags.ALL,
+    )
+    assert corr_rep.num_erasures == 1 and healed == [*d4, *par2]
+
+    # Single memoryview passed as shard/update container MUST still be rejected with INVALID_ARGUMENT
+    with pytest.raises(cheetah.InvalidArgumentError):
+        p42.encode(memoryview(bytearray(64 * 4)))  # type: ignore[arg-type]
+
+    # 2. R3-P1-38: Direct native fastcall embedded-NUL keyword aliases must be rejected with TypeError
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        p42._plan.encode_bytes(**{"data_shards\x00extra": d4})  # type: ignore[attr-defined]
+    with pytest.raises(TypeError):
+        p42._plan.verify(d4, **{"parity_shards\x00tail": par2})  # type: ignore[attr-defined]
+
+    # 3. R3-P1-33: Callback-forked child with undersized 64 B workspace MUST report INVALID_ARGUMENT
+    # (inherited threaded Plan rejection) BEFORE native cheetah_plan_scratch_bytes / WORKSPACE_TOO_SMALL!
+    if hasattr(os, "fork") and sys.version_info >= (3, 12):
+        mt_p = cheetah.Plan(64, 16, num_threads=2)
+        d64 = _make_shards(64, 1024, seed=515)
+        out16 = cheetah.alloc_shards(16, 1024)
+        tiny_ws = cheetah.AlignedBuffer(64)
+        assert mt_p.scratch_bytes(1024, cheetah.OpMask.ENCODE) > 64
+        cpids: List[int] = []
+        parent_pid = os.getpid()
+
+        class ForkExporter:
+            def __buffer__(self, flags: int) -> memoryview:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=DeprecationWarning)
+                    pid = os.fork()
+                if pid > 0:
+                    cpids.append(pid)
+                return memoryview(d64[0])
+
+        child_rc = 9
+        try:
+            mt_p.encode_into([ForkExporter(), *d64[1:]], out16, workspace=tiny_ws)  # type: ignore[list-item]
+        except cheetah.InvalidArgumentError as exc:
+            if os.getpid() != parent_pid:
+                child_rc = 0 if (exc.code == cheetah.Result.INVALID_ARGUMENT and "fork" in str(exc)) else 7
+                os._exit(child_rc)
+            # In parent, tiny_ws is legitimately too small -> WORKSPACE_TOO_SMALL!
+            assert exc.code == cheetah.Result.WORKSPACE_TOO_SMALL
+        finally:
+            if os.getpid() != parent_pid:
+                os._exit(child_rc)
+
+        assert len(cpids) == 1
+        cpid = cpids[0]
+        deadline = time.monotonic() + 10.0
+        reaped = False
+        st_code = 0
+        while time.monotonic() < deadline:
+            wp, st = os.waitpid(cpid, os.WNOHANG)
+            if wp == cpid:
+                st_code = st
+                reaped = True
+                break
+            time.sleep(0.01)
+        if not reaped:
+            try:
+                os.kill(cpid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(cpid, 0)
+            pytest.fail("R3-P1-33 child timed out")
+        assert os.WIFEXITED(st_code) and os.WEXITSTATUS(st_code) == 0, f"R3-P1-33 child exit={st_code}"
+        mt_p.close()
+
+    # 4. R3-P1-34: Unpacked sdist missing `_csrc/tests/wire_vectors.json` must fail even with valid cwd/env
+    fake_sdist = tmp_path / "fake_unpacked_sdist"
+    fake_sdist.mkdir()
+    (fake_sdist / "pyproject.toml").write_text("[project]\nname='cheetah-rs'\n", encoding="utf-8")
+    real_vec = _resolve_wire_vectors_for_layout(Path(__file__).resolve().parents[1])
+    fake_cwd = tmp_path / "cwd_with_vectors"
+    (fake_cwd / "tests").mkdir(parents=True)
+    (fake_cwd / "tests" / "wire_vectors.json").write_bytes(real_vec.read_bytes())
+    with pytest.raises(pytest.fail.Exception, match="unpacked sdist is missing packaged wire vectors"):
+        _resolve_wire_vectors_for_layout(fake_sdist, cwd=fake_cwd, env_override=str(real_vec))
+
+    # 5. R3-P1-35: `file_protect.cmd_heal` traversal `shard_dir/data_0001.chk/../../restored.bin`
+    # must NEVER create `data_0001.chk/` as a directory inside `shard_dir`!
+    fp_path = Path(__file__).resolve().parents[1] / "examples" / "file_protect.py"
+    if fp_path.is_file():
+        spec = importlib.util.spec_from_file_location("cheetah_file_protect_ex", fp_path)
+        assert spec is not None and spec.loader is not None
+        fp_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fp_mod)
+        src_bin = tmp_path / "orig.bin"
+        src_bin.write_bytes(b"cheetah-r3-p1-35-payload" * 100)
+        stripe_dir = tmp_path / "stripe_dir"
+        fp_mod.cmd_encode(src_bin, stripe_dir, k=4, r=2)
+        missing_shard = stripe_dir / "data_0001.chk"
+        missing_shard.unlink()
+        traversal_out = stripe_dir / "data_0001.chk" / ".." / ".." / "escaped_restored.bin"
+        with pytest.raises(ValueError):
+            fp_mod.cmd_heal(stripe_dir, traversal_out)
+        assert not missing_shard.exists() and not missing_shard.is_dir()
+        clean_out = tmp_path / "clean_restored.bin"
+        fp_mod.cmd_heal(stripe_dir, clean_out)
+        assert clean_out.read_bytes() == src_bin.read_bytes()
+        assert missing_shard.is_file()
+
+    # 6. R3-P1-39: Pre-enabled tracemalloc with large baseline (> 2 MiB) & peak must not fail or lose its peak!
+    was_tr = tracemalloc.is_tracing()
+    if not was_tr:
+        tracemalloc.start()
+    try:
+        big_anchor = bytearray(2 * 1024 * 1024)
+        spike = bytearray(2 * 1024 * 1024)
+        del spike
+        peak_before = tracemalloc.get_traced_memory()[1]
+        assert peak_before >= len(big_anchor)
+        test_large_plan_scratch_reuses_c_metadata_zero_per_call_allocs()
+        assert tracemalloc.is_tracing() is True
+        peak_after = tracemalloc.get_traced_memory()[1]
+        assert peak_after >= peak_before, f"global tracemalloc peak was reset: {peak_before} -> {peak_after}"
+        del big_anchor
+    finally:
+        if not was_tr:
+            tracemalloc.stop()

@@ -16,8 +16,6 @@
 #include <cstring>
 #include <limits>
 #include <new>
-#include <stdexcept>
-#include <string>
 #include <vector>
 
 #if defined(__linux__)
@@ -27,6 +25,7 @@
 #include "cheetah_compiler.hpp"
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
+#include "core/nothrow_vec.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
 namespace cheetah_core {
@@ -178,7 +177,7 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
                 static constexpr size_t kMaxKeyLen = 256u;
                 uint64_t l3_hashes[kMaxL3Domains]{};
                 size_t num_l3_keys = 0u;
-            bool l3_saturated = false;
+                bool l3_saturated = false;
                 char path_buf[512]{};
                 while (dirent* ent = readdir(dir.d)) {
                     const char* nm = ent->d_name;
@@ -666,9 +665,10 @@ struct Regime2BTowerLCH32::Impl {
     // Static Spillover Block-0 Interpolation tables (computed ONCE at plan time; <= 32 MiB max!):
     //   - Cauchy:   M * d (HighRate) or d * K (LowRate) pre-folded Tower32Twiddles (<= 2 MiB)
     //   - MiniLCH:  mini_lam_surv + mini_inv_lam_d (total T uint32_ts <= 32 MiB)
-    std::vector<Tower32Twiddle> cauchy_tw;
-    std::vector<uint32_t> mini_lam_surv;
-    std::vector<uint32_t> mini_inv_lam_d;
+    NothrowVec<Tower32Twiddle> cauchy_tw;
+    NothrowVec<uint32_t> mini_lam_surv;
+    NothrowVec<uint32_t> mini_inv_lam_d;
+    bool init_oom = false;
 
     // ------------------------------------------------------------------------
     // O(1) Finite Field & Evaluation Point Helpers
@@ -818,22 +818,22 @@ struct Regime2BTowerLCH32::Impl {
         montgomery_batch_inv_scalar(vals, out, n);
     }
 
-    void montgomery_batch_inv_par(const uint32_t* vals,
-                                  uint32_t* out,
-                                  uint32_t n,
-                                  PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] bool montgomery_batch_inv_par(const uint32_t* vals,
+                                                uint32_t* out,
+                                                uint32_t n,
+                                                PinnedThreadPool* pool) const noexcept {
         if (!pool || pool->num_threads() <= 1u || n < 16384u) {
             montgomery_batch_inv(vals, out, n);
-            return;
+            return true;
         }
         const uint32_t max_chunks = std::min<uint32_t>(pool->num_threads(), n / 2048u);
         if (max_chunks <= 1u) {
             montgomery_batch_inv(vals, out, n);
-            return;
+            return true;
         }
         const uint32_t total_blks = (n + 31u) >> 5u;
-        pool->dispatch_shard_chunk_parallel(
-            max_chunks, [&](const ThreadContext&, size_t cb, size_t ce) {
+        return pool->dispatch_shard_chunk_parallel(
+            max_chunks, [&](const ThreadContext&, size_t cb, size_t ce) noexcept {
                 for (size_t c_idx = cb; c_idx < ce; ++c_idx) {
                     const uint32_t b0 = static_cast<uint32_t>((static_cast<uint64_t>(total_blks) * c_idx) / max_chunks);
                     const uint32_t b1 = static_cast<uint32_t>((static_cast<uint64_t>(total_blks) * (c_idx + 1u)) / max_chunks);
@@ -1077,40 +1077,81 @@ struct Regime2BTowerLCH32::Impl {
         tier = t_hi;
     }
 
-    void lch_fft_planar_rec(uint8_t* planar, uint32_t q, uint32_t shift) const noexcept {
-        if (q <= 5u) return;
-        uint32_t step = 1u;
-        StageTier tier = StageTier::GF2p32;
-        choose_planar_upper_step(q, shift, step, tier);
-        lch_planar_upper_step(planar, q, shift, step, tier, true);
-        const uint32_t sub_q = q - step;
-        if (sub_q > 5u) {
-            const uint32_t sub_r = uint32_t{1} << (sub_q - 5u);
-            const uint32_t sub_e = uint32_t{1} << sub_q;
-            const uint32_t nsub = uint32_t{1} << step;
-            for (uint32_t child_idx = 0u; child_idx < nsub; ++child_idx) {
-                lch_fft_planar_rec(planar + static_cast<size_t>(child_idx) * sub_r * 128u,
-                                   sub_q, shift + child_idx * sub_e);
+    void lch_fft_planar_rec(uint8_t* root_planar, uint32_t root_q, uint32_t root_shift) const noexcept {
+        if (root_q <= 5u) return;
+        struct PlanarFftFrame {
+            uint32_t shift;
+            uint8_t q;
+            uint8_t step;
+            uint8_t next_child;
+        };
+        PlanarFftFrame stk[kMaxPhiLCH32Dim];
+        uint32_t sp = 0u;
+        stk[sp++] = PlanarFftFrame{root_shift, static_cast<uint8_t>(root_q), 0u, 0u};
+        while (sp > 0u) {
+            PlanarFftFrame& fr = stk[sp - 1u];
+            if (fr.step == 0u) {
+                uint32_t step = 1u;
+                StageTier tier = StageTier::GF2p32;
+                choose_planar_upper_step(fr.q, fr.shift, step, tier);
+                uint8_t* const cur_pl =
+                    root_planar + (static_cast<size_t>((fr.shift - root_shift) >> 5u) << 7u);
+                lch_planar_upper_step(cur_pl, fr.q, fr.shift, step, tier, true);
+                if (static_cast<uint32_t>(fr.q) - step <= 5u) {
+                    --sp;
+                    continue;
+                }
+                fr.step = static_cast<uint8_t>(step);
+                fr.next_child = 0u;
             }
+            const uint32_t nsub = uint32_t{1} << fr.step;
+            if (fr.next_child >= nsub) {
+                --sp;
+                continue;
+            }
+            const uint32_t c_idx = fr.next_child++;
+            const uint32_t sub_q = static_cast<uint32_t>(fr.q) - fr.step;
+            const uint32_t sub_e = uint32_t{1} << sub_q;
+            stk[sp++] = PlanarFftFrame{fr.shift + c_idx * sub_e, static_cast<uint8_t>(sub_q), 0u, 0u};
         }
     }
 
-    void lch_ifft_planar_rec(uint8_t* planar, uint32_t q, uint32_t shift) const noexcept {
-        if (q <= 5u) return;
-        uint32_t step = 1u;
-        StageTier tier = StageTier::GF2p32;
-        choose_planar_upper_step(q, shift, step, tier);
-        const uint32_t sub_q = q - step;
-        if (sub_q > 5u) {
-            const uint32_t sub_r = uint32_t{1} << (sub_q - 5u);
-            const uint32_t sub_e = uint32_t{1} << sub_q;
-            const uint32_t nsub = uint32_t{1} << step;
-            for (uint32_t child_idx = 0u; child_idx < nsub; ++child_idx) {
-                lch_ifft_planar_rec(planar + static_cast<size_t>(child_idx) * sub_r * 128u,
-                                    sub_q, shift + child_idx * sub_e);
+    void lch_ifft_planar_rec(uint8_t* root_planar, uint32_t root_q, uint32_t root_shift) const noexcept {
+        if (root_q <= 5u) return;
+        struct PlanarIfftFrame {
+            uint32_t shift;
+            uint8_t q;
+            uint8_t step;
+            StageTier tier;
+            uint8_t next_child;
+        };
+        PlanarIfftFrame stk[kMaxPhiLCH32Dim];
+        uint32_t sp = 0u;
+        stk[sp++] = PlanarIfftFrame{root_shift, static_cast<uint8_t>(root_q), 0u, StageTier::GF2p32, 0u};
+        while (sp > 0u) {
+            PlanarIfftFrame& fr = stk[sp - 1u];
+            if (fr.step == 0u) {
+                uint32_t step = 1u;
+                StageTier tier = StageTier::GF2p32;
+                choose_planar_upper_step(fr.q, fr.shift, step, tier);
+                fr.step = static_cast<uint8_t>(step);
+                fr.tier = tier;
+                fr.next_child = 0u;
             }
+            const uint32_t sub_q = static_cast<uint32_t>(fr.q) - fr.step;
+            const uint32_t nsub = (sub_q > 5u) ? (uint32_t{1} << fr.step) : 0u;
+            if (fr.next_child < nsub) {
+                const uint32_t c_idx = fr.next_child++;
+                const uint32_t sub_e = uint32_t{1} << sub_q;
+                stk[sp++] = PlanarIfftFrame{
+                    fr.shift + c_idx * sub_e, static_cast<uint8_t>(sub_q), 0u, StageTier::GF2p32, 0u};
+                continue;
+            }
+            uint8_t* const cur_pl =
+                root_planar + (static_cast<size_t>((fr.shift - root_shift) >> 5u) << 7u);
+            lch_planar_upper_step(cur_pl, fr.q, fr.shift, fr.step, fr.tier, false);
+            --sp;
         }
-        lch_planar_upper_step(planar, q, shift, step, tier, false);
     }
 
     void run_leaf5_planar(uint8_t* planar, uint32_t size, uint32_t shift, bool forward) const noexcept {
@@ -1159,19 +1200,18 @@ struct Regime2BTowerLCH32::Impl {
     }
 
     // Cooperative parallel SIMD LCH-FFT/IFFT on uint32_t buffer (optional keep_planar / already_planar).
-    void lch_fft_u32_par_impl(uint32_t* buf, uint32_t size, uint32_t shift,
-                              PinnedThreadPool* pool, bool do_pack, bool do_unpack) const noexcept {
-        if (size <= 1u) return;
+    [[nodiscard]] bool lch_fft_u32_par_impl(uint32_t* buf, uint32_t size, uint32_t shift,
+                                            PinnedThreadPool* pool, bool do_pack, bool do_unpack) const noexcept {
+        if (size <= 1u) return true;
         if (kt->loc_ops == nullptr || size < 64u || (shift & (size - 1u)) != 0u) {
-            lch_fft_scalar_par(buf, size, shift, pool);
-            return;
+            return lch_fft_scalar_par(buf, size, shift, pool);
         }
         auto* pl = reinterpret_cast<uint8_t*>(buf);
         if (!pool || pool->num_threads() <= 1u || size < 32768u) {
             if (do_pack) kt->loc_ops->pack_u32_to_planar(pl, buf, size);
             lch_fft_planar_st(pl, size, shift);
             if (do_unpack) kt->loc_ops->unpack_planar_to_u32(buf, pl, size);
-            return;
+            return true;
         }
         const uint32_t q = log2_pow2_u32(size);
         const uint32_t R = size >> 5u;
@@ -1181,7 +1221,8 @@ struct Regime2BTowerLCH32::Impl {
         while (q_sub > 6u && (uint32_t{1} << (q - q_sub)) < min_subs) {
             --q_sub;
         }
-        pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
+        std::atomic<bool> ok{true};
+        const bool disp_ok = pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) noexcept {
             const uint32_t lt = ctx.global_tid;
             const uint32_t ts = ctx.num_threads;
             SpinBarrier* bar = ctx.global_barrier;
@@ -1192,7 +1233,10 @@ struct Regime2BTowerLCH32::Impl {
                     kt->loc_ops->pack_u32_to_planar(
                         pl + static_cast<size_t>(rb) * 128u, buf + static_cast<size_t>(rb) * 32u, (re - rb) * 32u);
                 }
-                if (!barrier_sync_r2b32(bar)) return;
+                if (!barrier_sync_r2b32(bar)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
             }
             for (uint32_t rem = q; rem > q_sub; --rem) {
                 const uint32_t st = rem - 1u;
@@ -1219,7 +1263,10 @@ struct Regime2BTowerLCH32::Impl {
                     if (tier != StageTier::GF2p32) kt->tower16_r2_fwd(px, py, tw16, 128u);
                     else kt->tower32_r2_fwd(px, py, tw32, 128u);
                 }
-                if (!barrier_sync_r2b32(bar)) return;
+                if (!barrier_sync_r2b32(bar)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
             }
             const uint32_t sub_sz = uint32_t{1} << q_sub;
             const uint32_t num_subs = size >> q_sub;
@@ -1232,23 +1279,26 @@ struct Regime2BTowerLCH32::Impl {
                     kt->loc_ops->unpack_planar_to_u32(buf + static_cast<size_t>(s) * sub_sz, sub_pl, sub_sz);
                 }
             }
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
         });
+        return disp_ok && ok.load(std::memory_order_acquire);
     }
 
-    void lch_ifft_u32_par_impl(uint32_t* buf, uint32_t size, uint32_t shift,
-                               PinnedThreadPool* pool, bool do_pack, bool do_unpack) const noexcept {
-        if (size <= 1u) return;
+    [[nodiscard]] bool lch_ifft_u32_par_impl(uint32_t* buf, uint32_t size, uint32_t shift,
+                                             PinnedThreadPool* pool, bool do_pack, bool do_unpack) const noexcept {
+        if (size <= 1u) return true;
         if (kt->loc_ops == nullptr || size < 64u || (shift & (size - 1u)) != 0u) {
-            lch_ifft_scalar_par(buf, size, shift, pool);
-            return;
+            return lch_ifft_scalar_par(buf, size, shift, pool);
         }
         auto* pl = reinterpret_cast<uint8_t*>(buf);
         if (!pool || pool->num_threads() <= 1u || size < 32768u) {
             if (do_pack) kt->loc_ops->pack_u32_to_planar(pl, buf, size);
             lch_ifft_planar_st(pl, size, shift);
             if (do_unpack) kt->loc_ops->unpack_planar_to_u32(buf, pl, size);
-            return;
+            return true;
         }
         const uint32_t q = log2_pow2_u32(size);
         const uint32_t R = size >> 5u;
@@ -1258,7 +1308,8 @@ struct Regime2BTowerLCH32::Impl {
         while (q_sub > 6u && (uint32_t{1} << (q - q_sub)) < min_subs) {
             --q_sub;
         }
-        pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
+        std::atomic<bool> ok{true};
+        const bool disp_ok = pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) noexcept {
             const uint32_t lt = ctx.global_tid;
             const uint32_t ts = ctx.num_threads;
             SpinBarrier* bar = ctx.global_barrier;
@@ -1273,7 +1324,10 @@ struct Regime2BTowerLCH32::Impl {
                 }
                 lch_ifft_planar_st(sub_pl, sub_sz, shift + s * sub_sz);
             }
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
             for (uint32_t st = q_sub; st < q; ++st) {
                 const StageTier tier = stage_tier_in_block(st, shift, q);
                 const uint32_t half_r = uint32_t{1} << (st - 5u);
@@ -1298,7 +1352,10 @@ struct Regime2BTowerLCH32::Impl {
                     if (tier != StageTier::GF2p32) kt->tower16_r2_inv(px, py, tw16, 128u);
                     else kt->tower32_r2_inv(px, py, tw32, 128u);
                 }
-                if (!barrier_sync_r2b32(bar)) return;
+                if (!barrier_sync_r2b32(bar)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
             }
             if (do_unpack) {
                 const uint32_t rb = static_cast<uint32_t>((static_cast<uint64_t>(R) * lt) / ts);
@@ -1307,9 +1364,13 @@ struct Regime2BTowerLCH32::Impl {
                     kt->loc_ops->unpack_planar_to_u32(
                         buf + static_cast<size_t>(rb) * 32u, pl + static_cast<size_t>(rb) * 128u, (re - rb) * 32u);
                 }
-                if (!barrier_sync_r2b32(bar)) return;
+                if (!barrier_sync_r2b32(bar)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
             }
         });
+        return disp_ok && ok.load(std::memory_order_acquire);
     }
 
     // Evaluate LCH polynomial `coeffs[0..len-1]` (len <= block_size + 1) on [shift .. shift+block_size)
@@ -1714,20 +1775,21 @@ struct Regime2BTowerLCH32::Impl {
     }
 
     // Parallel cooperative scalar GF(2^32) LCH-FFT / IFFT (0 extra scratch, used for huge E >= 16K).
-    void lch_fft_scalar_par(uint32_t* buf, uint32_t size, uint32_t shift,
-                            PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] bool lch_fft_scalar_par(uint32_t* buf, uint32_t size, uint32_t shift,
+                                          PinnedThreadPool* pool) const noexcept {
         if (!pool || pool->num_threads() <= 1u || size < 16384u) {
             lch_fft_scalar(buf, size, shift);
-            return;
+            return true;
         }
         const uint32_t q = log2_pow2_u32(size);
-        if (q == 0u || q > kMaxPhiLCH32Dim) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return true;
         const uint32_t ts_pool = pool->num_threads();
         uint32_t q_sub = q;
         while (q_sub > 0u && ((uint32_t{1} << (q - q_sub)) < ts_pool || (uint32_t{1} << q_sub) > 4096u)) {
             --q_sub;
         }
-        pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
+        std::atomic<bool> ok{true};
+        const bool disp_ok = pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) noexcept {
             const uint32_t lt = ctx.global_tid;
             const uint32_t ts = ctx.num_threads;
             SpinBarrier* bar = ctx.global_barrier;
@@ -1763,7 +1825,10 @@ struct Regime2BTowerLCH32::Impl {
                         yv = nx ^ oy;
                     }
                 }
-                if (!barrier_sync_r2b32(bar)) return;
+                if (!barrier_sync_r2b32(bar)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
             }
             if (q_sub > 0u) {
                 const uint32_t sub_sz = uint32_t{1} << q_sub;
@@ -1771,25 +1836,30 @@ struct Regime2BTowerLCH32::Impl {
                 for (uint32_t s = lt; s < num_subs; s += ts) {
                     lch_fft_scalar(buf + static_cast<size_t>(s) * sub_sz, sub_sz, shift + s * sub_sz);
                 }
-                if (!barrier_sync_r2b32(bar)) return;
+                if (!barrier_sync_r2b32(bar)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
             }
         });
+        return disp_ok && ok.load(std::memory_order_acquire);
     }
 
-    void lch_ifft_scalar_par(uint32_t* buf, uint32_t size, uint32_t shift,
-                             PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] bool lch_ifft_scalar_par(uint32_t* buf, uint32_t size, uint32_t shift,
+                                           PinnedThreadPool* pool) const noexcept {
         if (!pool || pool->num_threads() <= 1u || size < 16384u) {
             lch_ifft_scalar(buf, size, shift);
-            return;
+            return true;
         }
         const uint32_t q = log2_pow2_u32(size);
-        if (q == 0u || q > kMaxPhiLCH32Dim) return;
+        if (q == 0u || q > kMaxPhiLCH32Dim) return true;
         const uint32_t ts_pool = pool->num_threads();
         uint32_t q_sub = q;
         while (q_sub > 0u && ((uint32_t{1} << (q - q_sub)) < ts_pool || (uint32_t{1} << q_sub) > 4096u)) {
             --q_sub;
         }
-        pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) {
+        std::atomic<bool> ok{true};
+        const bool disp_ok = pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) noexcept {
             const uint32_t lt = ctx.global_tid;
             const uint32_t ts = ctx.num_threads;
             SpinBarrier* bar = ctx.global_barrier;
@@ -1799,7 +1869,10 @@ struct Regime2BTowerLCH32::Impl {
                 for (uint32_t s = lt; s < num_subs; s += ts) {
                     lch_ifft_scalar(buf + static_cast<size_t>(s) * sub_sz, sub_sz, shift + s * sub_sz);
                 }
-                if (!barrier_sync_r2b32(bar)) return;
+                if (!barrier_sync_r2b32(bar)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
             }
             for (uint32_t st = q_sub; st < q; ++st) {
                 const StageTier tier = stage_tier_in_block(st, shift, q);
@@ -1832,40 +1905,43 @@ struct Regime2BTowerLCH32::Impl {
                         xv ^= mul_scalar_tier(ny, tw, tier);
                     }
                 }
-                if (!barrier_sync_r2b32(bar)) return;
+                if (!barrier_sync_r2b32(bar)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
             }
         });
+        return disp_ok && ok.load(std::memory_order_acquire);
     }
 
-    void lch_eval_poly_on_block_par(const uint32_t* coeffs,
-                                    uint32_t len,
-                                    uint32_t shift,
-                                    uint32_t block_size,
-                                    uint32_t* out,
-                                    PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] bool lch_eval_poly_on_block_par(const uint32_t* coeffs,
+                                                  uint32_t len,
+                                                  uint32_t shift,
+                                                  uint32_t block_size,
+                                                  uint32_t* out,
+                                                  PinnedThreadPool* pool) const noexcept {
         if (len <= block_size) {
             if (len > 0u) std::memcpy(out, coeffs, static_cast<size_t>(len) * sizeof(uint32_t));
             if (len < block_size) {
                 std::memset(out + len, 0, static_cast<size_t>(block_size - len) * sizeof(uint32_t));
             }
-            lch_fft_u32_par_impl(out, block_size, shift, pool, true, true);
-            return;
+            return lch_fft_u32_par_impl(out, block_size, shift, pool, true, true);
         }
         const uint32_t q = log2_pow2_u32(block_size);
         const uint32_t lead_val = gf_mul(coeffs[block_size], eval_s_bar_point(q, shift));
         std::memcpy(out, coeffs, static_cast<size_t>(block_size) * sizeof(uint32_t));
         out[0] ^= lead_val;
-        lch_fft_u32_par_impl(out, block_size, shift, pool, true, true);
+        return lch_fft_u32_par_impl(out, block_size, shift, pool, true, true);
     }
 
     template <typename Fn>
-    static CHEETAH_NOINLINE void r2b32_pool_dispatch_chunks(PinnedThreadPool* pl, size_t n, Fn fn) {
-        pl->dispatch_shard_chunk_parallel(n, fn);
+    [[nodiscard]] static CHEETAH_NOINLINE bool r2b32_pool_dispatch_chunks(PinnedThreadPool* pl, size_t n, Fn fn) noexcept {
+        return pl->dispatch_shard_chunk_parallel(n, fn);
     }
 
     template <typename Fn>
-    static CHEETAH_NOINLINE void r2b32_pool_dispatch_subset(PinnedThreadPool* pl, uint32_t nt_w, Fn fn) noexcept {
-        pl->dispatch_subset(nt_w, fn);
+    [[nodiscard]] static CHEETAH_NOINLINE bool r2b32_pool_dispatch_subset(PinnedThreadPool* pl, uint32_t nt_w, Fn fn) noexcept {
+        return pl->dispatch_subset(nt_w, fn);
     }
 
     // Parallel Zero-Alloc Monic LCH Subproduct Tree (requires >= 5*S + 128 scratch words):
@@ -1885,11 +1961,11 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t pair_s;
     };
 
-    static CHEETAH_NOINLINE void dispatch_subprod_leaves_mt(PinnedThreadPool* pool,
-                                                            uint32_t P,
-                                                            SubprodParCtx* sp_ctx) noexcept {
-        r2b32_pool_dispatch_chunks(
-            pool, P, [sp_ctx](const ThreadContext&, size_t pb, size_t pe) {
+    [[nodiscard]] static CHEETAH_NOINLINE bool dispatch_subprod_leaves_mt(PinnedThreadPool* pool,
+                                                                          uint32_t P,
+                                                                          SubprodParCtx* sp_ctx) noexcept {
+        return r2b32_pool_dispatch_chunks(
+            pool, P, [sp_ctx](const ThreadContext&, size_t pb, size_t pe) noexcept {
                 for (size_t p = pb; p < pe; ++p) {
                     const uint32_t sb = static_cast<uint32_t>((static_cast<uint64_t>(sp_ctx->e) * p) / sp_ctx->P);
                     uint32_t* dst_p = sp_ctx->cur_polys + p * sp_ctx->cur_stride;
@@ -1899,11 +1975,11 @@ struct Regime2BTowerLCH32::Impl {
             });
     }
 
-    static CHEETAH_NOINLINE void dispatch_subprod_pairs_mt(PinnedThreadPool* pool,
-                                                           uint32_t num_pairs,
-                                                           SubprodParCtx* sp_ctx) noexcept {
-        r2b32_pool_dispatch_chunks(
-            pool, num_pairs, [sp_ctx](const ThreadContext&, size_t jb, size_t je) {
+    [[nodiscard]] static CHEETAH_NOINLINE bool dispatch_subprod_pairs_mt(PinnedThreadPool* pool,
+                                                                         uint32_t num_pairs,
+                                                                         SubprodParCtx* sp_ctx) noexcept {
+        return r2b32_pool_dispatch_chunks(
+            pool, num_pairs, [sp_ctx](const ThreadContext&, size_t jb, size_t je) noexcept {
                 for (size_t j = jb; j < je; ++j) {
                     const uint32_t d_a = sp_ctx->degs[2u * j];
                     const uint32_t d_b = sp_ctx->degs[2u * j + 1u];
@@ -1917,19 +1993,19 @@ struct Regime2BTowerLCH32::Impl {
             });
     }
 
-    void lch_subproduct_tree_idx_par(const uint32_t* pidxs,
-                                     uint32_t e,
-                                     uint32_t* out,
-                                     uint32_t* scratch,
-                                     PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] bool lch_subproduct_tree_idx_par(const uint32_t* pidxs,
+                                                   uint32_t e,
+                                                   uint32_t* out,
+                                                   uint32_t* scratch,
+                                                   PinnedThreadPool* pool) const noexcept {
         if (e <= 2u || is_aligned_dyadic_coset(pidxs, e)) {
             lch_subproduct_tree_idx(pidxs, e, out, scratch);
-            return;
+            return true;
         }
         if (!pool || pool->num_threads() <= 1u || e < 4096u ||
             pidxs[e - 1u] == pidxs[0] + e - 1u) {
             lch_subproduct_tree_idx(pidxs, e, out, scratch);
-            return;
+            return true;
         }
         const uint32_t S = next_pow2_u32(e);
         uint32_t P = 1u;
@@ -1939,7 +2015,7 @@ struct Regime2BTowerLCH32::Impl {
         }
         if (P <= 1u) {
             lch_subproduct_tree_idx(pidxs, e, out, scratch);
-            return;
+            return true;
         }
 
         const uint32_t chunk_s = S / P;
@@ -1969,14 +2045,14 @@ struct Regime2BTowerLCH32::Impl {
         sp_ctx->chunk_s = chunk_s;
         sp_ctx->pair_s = 0u;
 
-        dispatch_subprod_leaves_mt(pool, P, sp_ctx);
+        if (!dispatch_subprod_leaves_mt(pool, P, sp_ctx)) return false;
 
         uint32_t cur_cnt = P;
         while (cur_cnt > 2u) {
             const uint32_t num_pairs = cur_cnt >> 1u;
             sp_ctx->pair_s = S / num_pairs;
             sp_ctx->next_stride = static_cast<size_t>(sp_ctx->pair_s) + 1u;
-            dispatch_subprod_pairs_mt(pool, num_pairs, sp_ctx);
+            if (!dispatch_subprod_pairs_mt(pool, num_pairs, sp_ctx)) return false;
             std::memcpy(cur_polys, sp_ctx->next_polys,
                         static_cast<size_t>(num_pairs) * sp_ctx->next_stride * sizeof(uint32_t));
             for (uint32_t j = 0u; j < num_pairs; ++j) degs[j] = degs[2u * j] + degs[2u * j + 1u];
@@ -1984,14 +2060,14 @@ struct Regime2BTowerLCH32::Impl {
             sp_ctx->cur_stride = sp_ctx->next_stride;
         }
 
-        finish_subproduct_root_par(sp_ctx, S, e, out, pool);
+        return finish_subproduct_root_par(sp_ctx, S, e, out, pool);
     }
 
-    CHEETAH_NOINLINE void finish_subproduct_root_par(SubprodParCtx* sp_ctx,
-                                                     uint32_t S,
-                                                     uint32_t e,
-                                                     uint32_t* out,
-                                                     PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool finish_subproduct_root_par(SubprodParCtx* sp_ctx,
+                                                                   uint32_t S,
+                                                                   uint32_t e,
+                                                                   uint32_t* out,
+                                                                   PinnedThreadPool* pool) const noexcept {
         const uint32_t d_a = sp_ctx->degs[0];
         const uint32_t d_b = sp_ctx->degs[1];
         const uint32_t* pa = sp_ctx->cur_polys;
@@ -2008,15 +2084,15 @@ struct Regime2BTowerLCH32::Impl {
         }
         sp_ctx->pair_s = S;
         if (kt->loc_ops != nullptr && S >= 64u) {
-            lch_fft_u32_par_impl(buf_a, S, 0u, pool, true, false);
-            lch_fft_u32_par_impl(buf_b, S, 0u, pool, true, false);
-            dispatch_subprod_pointwise_gfni(pool, S >> 5u, sp_ctx);
-            lch_ifft_u32_par_impl(buf_a, S, 0u, pool, false, true);
+            if (!lch_fft_u32_par_impl(buf_a, S, 0u, pool, true, false)) return false;
+            if (!lch_fft_u32_par_impl(buf_b, S, 0u, pool, true, false)) return false;
+            if (!dispatch_subprod_pointwise_gfni(pool, S >> 5u, sp_ctx)) return false;
+            if (!lch_ifft_u32_par_impl(buf_a, S, 0u, pool, false, true)) return false;
         } else {
-            lch_fft_scalar_par(buf_a, S, 0u, pool);
-            lch_fft_scalar_par(buf_b, S, 0u, pool);
-            dispatch_subprod_pointwise_scalar(pool, S, sp_ctx);
-            lch_ifft_scalar_par(buf_a, S, 0u, pool);
+            if (!lch_fft_scalar_par(buf_a, S, 0u, pool)) return false;
+            if (!lch_fft_scalar_par(buf_b, S, 0u, pool)) return false;
+            if (!dispatch_subprod_pointwise_scalar(pool, S, sp_ctx)) return false;
+            if (!lch_ifft_scalar_par(buf_a, S, 0u, pool)) return false;
         }
         if (e < S) {
             std::memcpy(out, buf_a, static_cast<size_t>(e + 1u) * sizeof(uint32_t));
@@ -2026,13 +2102,14 @@ struct Regime2BTowerLCH32::Impl {
             if (gamma != 0u && q < 24u) out[0] ^= s_gamma[q];
             out[S] = (q < 24u) ? b[q] : 1u;
         }
+        return true;
     }
 
-    static CHEETAH_NOINLINE void dispatch_subprod_pointwise_gfni(PinnedThreadPool* pool,
-                                                                 uint32_t n_blks,
-                                                                 SubprodParCtx* sp_ctx) noexcept {
-        r2b32_pool_dispatch_chunks(
-            pool, n_blks, [sp_ctx](const ThreadContext&, size_t bb, size_t be) {
+    [[nodiscard]] static CHEETAH_NOINLINE bool dispatch_subprod_pointwise_gfni(PinnedThreadPool* pool,
+                                                                               uint32_t n_blks,
+                                                                               SubprodParCtx* sp_ctx) noexcept {
+        return r2b32_pool_dispatch_chunks(
+            pool, n_blks, [sp_ctx](const ThreadContext&, size_t bb, size_t be) noexcept {
                 if (bb < be) {
                     uint32_t* ba = sp_ctx->work_scr;
                     const uint32_t* bb_p = sp_ctx->work_scr + sp_ctx->pair_s;
@@ -2044,11 +2121,11 @@ struct Regime2BTowerLCH32::Impl {
             });
     }
 
-    static CHEETAH_NOINLINE void dispatch_subprod_pointwise_scalar(PinnedThreadPool* pool,
-                                                                   uint32_t S,
-                                                                   SubprodParCtx* sp_ctx) noexcept {
-        r2b32_pool_dispatch_chunks(
-            pool, S, [sp_ctx](const ThreadContext&, size_t ib, size_t ie) {
+    [[nodiscard]] static CHEETAH_NOINLINE bool dispatch_subprod_pointwise_scalar(PinnedThreadPool* pool,
+                                                                                 uint32_t S,
+                                                                                 SubprodParCtx* sp_ctx) noexcept {
+        return r2b32_pool_dispatch_chunks(
+            pool, S, [sp_ctx](const ThreadContext&, size_t ib, size_t ie) noexcept {
                 uint32_t* ba = sp_ctx->work_scr;
                 const uint32_t* bb_p = sp_ctx->work_scr + sp_ctx->pair_s;
                 for (size_t i = ib; i < ie; ++i) ba[i] = sp_ctx->self->gf_mul(ba[i], bb_p[i]);
@@ -3049,10 +3126,10 @@ struct Regime2BTowerLCH32::Impl {
     // Cooperative Multi-Threaded Butterfly Stages (ts > 1, bar != nullptr)
     // ------------------------------------------------------------------------
 
-    void par_stage_sub_r8(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st_lo,
+    [[nodiscard]] bool par_stage_sub_r8(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st_lo,
                           size_t stride, bool forward,
                           uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st_lo + 2u >= kMaxPhiLCH32Dim) return;
+        if (st_lo + 2u >= kMaxPhiLCH32Dim) return true;
         const uint32_t eighth = uint32_t{1} << st_lo;
         const uint32_t total_g = size >> 3u;
         const uint32_t gb = static_cast<uint32_t>((static_cast<uint64_t>(total_g) * lt) / ts);
@@ -3085,13 +3162,14 @@ struct Regime2BTowerLCH32::Impl {
             }
             g += run;
         }
-        if (!barrier_sync_r2b32(bar)) return;
+        if (!barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
-    void par_stage_r4(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st_lo,
+    [[nodiscard]] bool par_stage_r4(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st_lo,
                       size_t stride, bool forward, StageTier tier, bool use_f4,
                       uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st_lo + 1u >= kMaxPhiLCH32Dim) return;
+        if (st_lo + 1u >= kMaxPhiLCH32Dim) return true;
         const uint32_t quarter = uint32_t{1} << st_lo;
         const uint32_t total_g = size >> 2u;
         const uint32_t gb = static_cast<uint32_t>((static_cast<uint64_t>(total_g) * lt) / ts);
@@ -3143,13 +3221,14 @@ struct Regime2BTowerLCH32::Impl {
             }
             g += run;
         }
-        if (!barrier_sync_r2b32(bar)) return;
+        if (!barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
-    void par_stage_r2(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st,
+    [[nodiscard]] bool par_stage_r2(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st,
                       size_t stride, bool forward, StageTier tier,
                       uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st >= kMaxPhiLCH32Dim) return;
+        if (st >= kMaxPhiLCH32Dim) return true;
         const uint32_t half = uint32_t{1} << st;
         const uint32_t total_b = size >> 1u;
         const uint32_t bb = static_cast<uint32_t>((static_cast<uint64_t>(total_b) * lt) / ts);
@@ -3183,13 +3262,14 @@ struct Regime2BTowerLCH32::Impl {
             }
             b_idx += run;
         }
-        if (!barrier_sync_r2b32(bar)) return;
+        if (!barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
-    void par_stage_r2_fwd_pruned(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st,
+    [[nodiscard]] bool par_stage_r2_fwd_pruned(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st,
                                  size_t stride, uint32_t out_lim, StageTier tier,
                                  uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st >= kMaxPhiLCH32Dim) return;
+        if (st >= kMaxPhiLCH32Dim) return true;
         const uint32_t half = uint32_t{1} << st;
         const uint32_t step = half << 1u;
         const uint32_t active_end = std::min<uint32_t>(
@@ -3229,13 +3309,14 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
         }
-        if (!barrier_sync_r2b32(bar)) return;
+        if (!barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
-    void par_stage_r2_inv_pruned(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st,
+    [[nodiscard]] bool par_stage_r2_inv_pruned(uint8_t* slab, uint32_t size, uint32_t shift, uint32_t st,
                                  size_t stride, uint32_t in_lim, StageTier tier,
                                  uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
-        if (st >= kMaxPhiLCH32Dim) return;
+        if (st >= kMaxPhiLCH32Dim) return true;
         const uint32_t half = uint32_t{1} << st;
         const uint32_t step = half << 1u;
         const uint32_t active_end = std::min<uint32_t>(
@@ -3277,7 +3358,8 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
         }
-        if (!barrier_sync_r2b32(bar)) return;
+        if (!barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -3461,6 +3543,29 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
+    CHEETAH_NOINLINE void staged_tile_fft_base(uint8_t* buf,
+                                               uint32_t local_q,
+                                               uint32_t base_st,
+                                               uint32_t global_shift,
+                                               size_t eff_stride) const noexcept {
+        const uint32_t local_sz = uint32_t{1} << local_q;
+        const uint32_t s_top_bound = base_st + local_q;
+        uint32_t rem = local_q;
+        while (rem > 0u) {
+            uint32_t step = 1u;
+            StageTier tier = StageTier::GF2p32;
+            bool use_f4 = false;
+            choose_staged_top_step(rem, base_st, global_shift, s_top_bound, true, step, tier, use_f4);
+            const uint32_t blk_sz = uint32_t{1} << rem;
+            for (uint32_t blk = 0u; blk < local_sz; blk += blk_sz) {
+                exec_staged_step(buf + static_cast<size_t>(blk) * eff_stride,
+                                 rem, base_st, global_shift + (blk << base_st),
+                                 eff_stride, step, tier, use_f4, true);
+            }
+            rem -= step;
+        }
+    }
+
     void staged_tile_fft_rec(uint8_t* buf,
                              uint32_t local_q,
                              uint32_t base_st,
@@ -3486,20 +3591,36 @@ struct Regime2BTowerLCH32::Impl {
             }
             return;
         }
+        staged_tile_fft_base(buf, local_q, base_st, global_shift, eff_stride);
+    }
+
+    CHEETAH_NOINLINE void staged_tile_ifft_base(uint8_t* buf,
+                                                uint32_t local_q,
+                                                uint32_t base_st,
+                                                uint32_t global_shift,
+                                                size_t eff_stride) const noexcept {
+        const uint32_t local_sz = uint32_t{1} << local_q;
+        struct StGroup { uint32_t rem; uint32_t step; StageTier tier; bool use_f4; };
+        StGroup groups[kDimBuf]{};
+        uint32_t ng = 0u;
         const uint32_t s_top_bound = base_st + local_q;
         uint32_t rem = local_q;
-        while (rem > 0u) {
+        while (rem > 0u && ng < kDimBuf) {
             uint32_t step = 1u;
             StageTier tier = StageTier::GF2p32;
             bool use_f4 = false;
             choose_staged_top_step(rem, base_st, global_shift, s_top_bound, true, step, tier, use_f4);
-            const uint32_t blk_sz = uint32_t{1} << rem;
+            groups[ng++] = StGroup{rem, step, tier, use_f4};
+            rem -= step;
+        }
+        for (uint32_t gi = ng; gi > 0u; --gi) {
+            const StGroup& gr = groups[gi - 1u];
+            const uint32_t blk_sz = uint32_t{1} << gr.rem;
             for (uint32_t blk = 0u; blk < local_sz; blk += blk_sz) {
                 exec_staged_step(buf + static_cast<size_t>(blk) * eff_stride,
-                                 rem, base_st, global_shift + (blk << base_st),
-                                 eff_stride, step, tier, use_f4, true);
+                                 gr.rem, base_st, global_shift + (blk << base_st),
+                                 eff_stride, gr.step, gr.tier, gr.use_f4, false);
             }
-            rem -= step;
         }
     }
 
@@ -3528,28 +3649,7 @@ struct Regime2BTowerLCH32::Impl {
             exec_staged_step(buf, local_q, base_st, global_shift, eff_stride, step, tier, use_f4, false);
             return;
         }
-        struct StGroup { uint32_t rem; uint32_t step; StageTier tier; bool use_f4; };
-        StGroup groups[kDimBuf]{};
-        uint32_t ng = 0u;
-        const uint32_t s_top_bound = base_st + local_q;
-        uint32_t rem = local_q;
-        while (rem > 0u && ng < kDimBuf) {
-            uint32_t step = 1u;
-            StageTier tier = StageTier::GF2p32;
-            bool use_f4 = false;
-            choose_staged_top_step(rem, base_st, global_shift, s_top_bound, true, step, tier, use_f4);
-            groups[ng++] = StGroup{rem, step, tier, use_f4};
-            rem -= step;
-        }
-        for (uint32_t gi = ng; gi > 0u; --gi) {
-            const StGroup& gr = groups[gi - 1u];
-            const uint32_t blk_sz = uint32_t{1} << gr.rem;
-            for (uint32_t blk = 0u; blk < local_sz; blk += blk_sz) {
-                exec_staged_step(buf + static_cast<size_t>(blk) * eff_stride,
-                                 gr.rem, base_st, global_shift + (blk << base_st),
-                                 eff_stride, gr.step, gr.tier, gr.use_f4, false);
-            }
-        }
+        staged_tile_ifft_base(buf, local_q, base_st, global_shift, eff_stride);
     }
 
     uint32_t count_unstaged_passes(uint32_t s_lo,
@@ -3702,7 +3802,7 @@ struct Regime2BTowerLCH32::Impl {
         return transform_uses_staging(T, 0u, has_spillover ? T : M, stride, ts, stg);
     }
 
-    void exec_staged_window(uint8_t* dst_or_acc,
+    [[nodiscard]] bool exec_staged_window(uint8_t* dst_or_acc,
                             const uint8_t* src,
                             uint32_t q,
                             uint32_t shift,
@@ -3809,16 +3909,17 @@ struct Regime2BTowerLCH32::Impl {
             kt->sfence();
         }
         if (ts > 1u) {
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) return false;
         }
+        return true;
     }
 
     // Unified partial-stage cooperative FFT (stages start_q-1 .. 0 across ALL size = 2^q rows).
     // Flattens sibling sub-blocks into ONE work domain per stage (8x fewer barriers!).
-    void fft_slab_partial(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
+    [[nodiscard]] bool fft_slab_partial(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
                           uint32_t start_q, uint32_t lt, uint32_t ts, SpinBarrier* bar,
                           StageCtx stg = {}) const noexcept {
-        if (start_q == 0u || size <= 1u) return;
+        if (start_q == 0u || size <= 1u) return true;
         const uint32_t q = log2_pow2_u32(size);
         if (start_q > q) start_q = q;
         const uint32_t eff_ts = (ts <= 1u || !bar) ? 1u : ts;
@@ -3829,9 +3930,9 @@ struct Regime2BTowerLCH32::Impl {
         if (plan_staged_top_windows(q, start_q, shift, stride, eff_ts, stg, sp)) {
             for (uint32_t wi = sp.num_windows; wi > 0u; --wi) {
                 const StageWindow& w = sp.wins[wi - 1u];
-                exec_staged_window(slab, slab, q, shift, stride, w.s_lo, w.s_hi,
+                if (!exec_staged_window(slab, slab, q, shift, stride, w.s_lo, w.s_hi,
                                    true, StagedIoMode::InPlace, true,
-                                   eff_lt, eff_ts, eff_bar, stg);
+                                   eff_lt, eff_ts, eff_bar, stg)) return false;
             }
             const uint32_t sub_sz = uint32_t{1} << sp.q_bot;
             const uint32_t num_subs = size >> sp.q_bot;
@@ -3841,8 +3942,8 @@ struct Regime2BTowerLCH32::Impl {
                 fft_rec_st(slab + static_cast<size_t>(s) * sub_sz * stride,
                            sp.q_bot, shift + s * sub_sz, stride, sub_sz);
             }
-            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return;
-            return;
+            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return false;
+            return true;
         }
         if (eff_ts <= 1u) {
             const uint32_t sub_sz = uint32_t{1} << start_q;
@@ -3851,7 +3952,7 @@ struct Regime2BTowerLCH32::Impl {
                 fft_rec_st(slab + static_cast<size_t>(b_idx) * sub_sz * stride,
                            start_q, shift + b_idx * sub_sz, stride, sub_sz);
             }
-            return;
+            return true;
         }
         const uint32_t min_subs = ((ts & (ts - 1u)) == 0u) ? ts : (ts * 4u);
         uint32_t q_sub = start_q;
@@ -3864,7 +3965,7 @@ struct Regime2BTowerLCH32::Impl {
             if (rem - q_sub >= 3u && rem >= 3u && t_hi == StageTier::GF256 &&
                 stage_tier_in_block(rem - 2u, shift, q) == StageTier::GF256 &&
                 stage_tier_in_block(rem - 3u, shift, q) == StageTier::GF256) {
-                par_stage_sub_r8(slab, size, shift, rem - 3u, stride, true, lt, ts, bar);
+                if (!par_stage_sub_r8(slab, size, shift, rem - 3u, stride, true, lt, ts, bar)) return false;
                 rem -= 3u;
             } else if (rem - q_sub >= 2u && rem >= 2u && t_hi != StageTier::GF2p32 &&
                        stage_tier_in_block(rem - 2u, shift, q) != StageTier::GF2p32) {
@@ -3873,10 +3974,10 @@ struct Regime2BTowerLCH32::Impl {
                                                 ? StageTier::GF256
                                                 : StageTier::GF65536;
                 const bool use_f4 = (pair_tier == StageTier::GF65536 && f4_omega[rem - 2u] != 0u);
-                par_stage_r4(slab, size, shift, rem - 2u, stride, true, pair_tier, use_f4, lt, ts, bar);
+                if (!par_stage_r4(slab, size, shift, rem - 2u, stride, true, pair_tier, use_f4, lt, ts, bar)) return false;
                 rem -= 2u;
             } else {
-                par_stage_r2(slab, size, shift, rem - 1u, stride, true, t_hi, lt, ts, bar);
+                if (!par_stage_r2(slab, size, shift, rem - 1u, stride, true, t_hi, lt, ts, bar)) return false;
                 rem -= 1u;
             }
         }
@@ -3889,65 +3990,21 @@ struct Regime2BTowerLCH32::Impl {
                 fft_rec_st(slab + static_cast<size_t>(s) * sub_sz * stride,
                            q_sub, shift + s * sub_sz, stride, sub_sz);
             }
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) return false;
         }
+        return true;
     }
 
-    // Unified partial-stage cooperative IFFT (stages 0 .. stop_q-1 across ALL size = 2^q rows).
-    void ifft_slab_partial(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
-                           uint32_t stop_q, uint32_t lt, uint32_t ts, SpinBarrier* bar,
-                           StageCtx stg = {}) const noexcept {
-        if (stop_q == 0u || size <= 1u) return;
-        const uint32_t q = log2_pow2_u32(size);
-        if (stop_q > q) stop_q = q;
-        const uint32_t eff_ts = (ts <= 1u || !bar) ? 1u : ts;
-        const uint32_t eff_lt = (eff_ts <= 1u) ? 0u : lt;
-        SpinBarrier* eff_bar = (eff_ts <= 1u) ? nullptr : bar;
-
-        StagePlan sp{};
-        if (plan_staged_top_windows(q, stop_q, shift, stride, eff_ts, stg, sp)) {
-            const uint32_t sub_sz = uint32_t{1} << sp.q_bot;
-            const uint32_t num_subs = size >> sp.q_bot;
-            const uint32_t sb = static_cast<uint32_t>((static_cast<uint64_t>(num_subs) * eff_lt) / eff_ts);
-            const uint32_t se = static_cast<uint32_t>((static_cast<uint64_t>(num_subs) * (eff_lt + 1u)) / eff_ts);
-            for (uint32_t s = sb; s < se; ++s) {
-                ifft_rec_st(slab + static_cast<size_t>(s) * sub_sz * stride,
-                            sp.q_bot, shift + s * sub_sz, stride, sub_sz);
-            }
-            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return;
-            for (uint32_t wi = 0u; wi < sp.num_windows; ++wi) {
-                const StageWindow& w = sp.wins[wi];
-                exec_staged_window(slab, slab, q, shift, stride, w.s_lo, w.s_hi,
-                                   false, StagedIoMode::InPlace, true,
-                                   eff_lt, eff_ts, eff_bar, stg);
-            }
-            return;
-        }
-        if (eff_ts <= 1u) {
-            const uint32_t sub_sz = uint32_t{1} << stop_q;
-            const uint32_t nsub = size >> stop_q;
-            for (uint32_t b_idx = 0u; b_idx < nsub; ++b_idx) {
-                ifft_rec_st(slab + static_cast<size_t>(b_idx) * sub_sz * stride,
-                            stop_q, shift + b_idx * sub_sz, stride, sub_sz);
-            }
-            return;
-        }
-        const uint32_t min_subs = ((ts & (ts - 1u)) == 0u) ? ts : (ts * 4u);
-        uint32_t q_sub = stop_q;
-        while (q_sub > 0u && (uint32_t{1} << (q - q_sub)) < min_subs) {
-            --q_sub;
-        }
-        if (q_sub > 0u) {
-            const uint32_t sub_sz = uint32_t{1} << q_sub;
-            const uint32_t num_subs = size >> q_sub;
-            const uint32_t sb = static_cast<uint32_t>((static_cast<uint64_t>(num_subs) * lt) / ts);
-            const uint32_t se = static_cast<uint32_t>((static_cast<uint64_t>(num_subs) * (lt + 1u)) / ts);
-            for (uint32_t s = sb; s < se; ++s) {
-                ifft_rec_st(slab + static_cast<size_t>(s) * sub_sz * stride,
-                            q_sub, shift + s * sub_sz, stride, sub_sz);
-            }
-            if (!barrier_sync_r2b32(bar)) return;
-        }
+    [[nodiscard]] CHEETAH_NOINLINE bool ifft_slab_unstaged_top_par(uint8_t* slab,
+                                                                   uint32_t size,
+                                                                   uint32_t shift,
+                                                                   size_t stride,
+                                                                   uint32_t q,
+                                                                   uint32_t q_sub,
+                                                                   uint32_t stop_q,
+                                                                   uint32_t lt,
+                                                                   uint32_t ts,
+                                                                   SpinBarrier* bar) const noexcept {
         struct ParStage { uint32_t st_lo; uint32_t step; StageTier tier; bool use_f4; };
         ParStage stages[kDimBuf]{};
         uint32_t ns = 0u;
@@ -3976,38 +4033,97 @@ struct Regime2BTowerLCH32::Impl {
         for (uint32_t si = ns; si > 0u; --si) {
             const ParStage& ps = stages[si - 1u];
             if (ps.step == 3u) {
-                par_stage_sub_r8(slab, size, shift, ps.st_lo, stride, false, lt, ts, bar);
+                if (!par_stage_sub_r8(slab, size, shift, ps.st_lo, stride, false, lt, ts, bar)) return false;
             } else if (ps.step == 2u) {
-                par_stage_r4(slab, size, shift, ps.st_lo, stride, false, ps.tier, ps.use_f4, lt, ts, bar);
+                if (!par_stage_r4(slab, size, shift, ps.st_lo, stride, false, ps.tier, ps.use_f4, lt, ts, bar)) return false;
             } else {
-                par_stage_r2(slab, size, shift, ps.st_lo, stride, false, ps.tier, lt, ts, bar);
+                if (!par_stage_r2(slab, size, shift, ps.st_lo, stride, false, ps.tier, lt, ts, bar)) return false;
             }
         }
+        return true;
+    }
+
+    // Unified partial-stage cooperative IFFT (stages 0 .. stop_q-1 across ALL size = 2^q rows).
+    [[nodiscard]] bool ifft_slab_partial(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
+                           uint32_t stop_q, uint32_t lt, uint32_t ts, SpinBarrier* bar,
+                           StageCtx stg = {}) const noexcept {
+        if (stop_q == 0u || size <= 1u) return true;
+        const uint32_t q = log2_pow2_u32(size);
+        if (stop_q > q) stop_q = q;
+        const uint32_t eff_ts = (ts <= 1u || !bar) ? 1u : ts;
+        const uint32_t eff_lt = (eff_ts <= 1u) ? 0u : lt;
+        SpinBarrier* eff_bar = (eff_ts <= 1u) ? nullptr : bar;
+
+        StagePlan sp{};
+        if (plan_staged_top_windows(q, stop_q, shift, stride, eff_ts, stg, sp)) {
+            const uint32_t sub_sz = uint32_t{1} << sp.q_bot;
+            const uint32_t num_subs = size >> sp.q_bot;
+            const uint32_t sb = static_cast<uint32_t>((static_cast<uint64_t>(num_subs) * eff_lt) / eff_ts);
+            const uint32_t se = static_cast<uint32_t>((static_cast<uint64_t>(num_subs) * (eff_lt + 1u)) / eff_ts);
+            for (uint32_t s = sb; s < se; ++s) {
+                ifft_rec_st(slab + static_cast<size_t>(s) * sub_sz * stride,
+                            sp.q_bot, shift + s * sub_sz, stride, sub_sz);
+            }
+            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return false;
+            for (uint32_t wi = 0u; wi < sp.num_windows; ++wi) {
+                const StageWindow& w = sp.wins[wi];
+                if (!exec_staged_window(slab, slab, q, shift, stride, w.s_lo, w.s_hi,
+                                   false, StagedIoMode::InPlace, true,
+                                   eff_lt, eff_ts, eff_bar, stg)) return false;
+            }
+            return true;
+        }
+        if (eff_ts <= 1u) {
+            const uint32_t sub_sz = uint32_t{1} << stop_q;
+            const uint32_t nsub = size >> stop_q;
+            for (uint32_t b_idx = 0u; b_idx < nsub; ++b_idx) {
+                ifft_rec_st(slab + static_cast<size_t>(b_idx) * sub_sz * stride,
+                            stop_q, shift + b_idx * sub_sz, stride, sub_sz);
+            }
+            return true;
+        }
+        const uint32_t min_subs = ((ts & (ts - 1u)) == 0u) ? ts : (ts * 4u);
+        uint32_t q_sub = stop_q;
+        while (q_sub > 0u && (uint32_t{1} << (q - q_sub)) < min_subs) {
+            --q_sub;
+        }
+        if (q_sub > 0u) {
+            const uint32_t sub_sz = uint32_t{1} << q_sub;
+            const uint32_t num_subs = size >> q_sub;
+            const uint32_t sb = static_cast<uint32_t>((static_cast<uint64_t>(num_subs) * lt) / ts);
+            const uint32_t se = static_cast<uint32_t>((static_cast<uint64_t>(num_subs) * (lt + 1u)) / ts);
+            for (uint32_t s = sb; s < se; ++s) {
+                ifft_rec_st(slab + static_cast<size_t>(s) * sub_sz * stride,
+                            q_sub, shift + s * sub_sz, stride, sub_sz);
+            }
+            if (!barrier_sync_r2b32(bar)) return false;
+        }
+        return ifft_slab_unstaged_top_par(slab, size, shift, stride, q, q_sub, stop_q, lt, ts, bar);
     }
 
     // Unified slab FFT / IFFT entry points (both single-thread & cooperative ButterflyParallel; 0 self-calls).
-    void fft_slab(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
+    [[nodiscard]] bool fft_slab(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
                   uint32_t out_lim, uint32_t lt, uint32_t ts, SpinBarrier* bar,
                   StageCtx stg = {}) const noexcept {
-        if (size <= 1u || out_lim == 0u) return;
+        if (size <= 1u || out_lim == 0u) return true;
         if (out_lim > size) out_lim = size;
         uint32_t q = log2_pow2_u32(size);
         if (ts <= 1u || !bar) {
             fft_rec_st(slab, q, shift, stride, out_lim);
-            return;
+            return true;
         }
         while (size > 1u && out_lim > 0u && out_lim < size) {
             const uint32_t half = size >> 1u;
             const uint32_t st = q - 1u;
             const StageTier tier = stage_tier_in_block(st, shift, q);
             if (out_lim <= half) {
-                par_stage_r2_fwd_pruned(slab, size, shift, st, stride, out_lim, tier, lt, ts, bar);
+                if (!par_stage_r2_fwd_pruned(slab, size, shift, st, stride, out_lim, tier, lt, ts, bar)) return false;
                 size = half;
                 --q;
             } else {
-                par_stage_r2(slab, size, shift, st, stride, true, tier, lt, ts, bar);
+                if (!par_stage_r2(slab, size, shift, st, stride, true, tier, lt, ts, bar)) return false;
                 if (half > 1u) {
-                    fft_slab_partial(slab, half, shift, stride, q - 1u, lt, ts, bar, stg);
+                    if (!fft_slab_partial(slab, half, shift, stride, q - 1u, lt, ts, bar, stg)) return false;
                 }
                 slab += static_cast<size_t>(half) * stride;
                 shift += half;
@@ -4017,36 +4133,32 @@ struct Regime2BTowerLCH32::Impl {
             }
         }
         if (size > 1u && out_lim >= size) {
-            fft_slab_partial(slab, size, shift, stride, q, lt, ts, bar, stg);
+            if (!fft_slab_partial(slab, size, shift, stride, q, lt, ts, bar, stg)) return false;
         }
+        return true;
     }
 
-    void ifft_slab(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
-                   uint32_t in_lim, uint32_t lt, uint32_t ts, SpinBarrier* bar,
-                   StageCtx stg = {}) const noexcept {
-        if (size <= 1u) return;
-        if (in_lim > size) in_lim = size;
-        uint32_t q = log2_pow2_u32(size);
-        if (ts <= 1u || !bar) {
-            ifft_rec_st(slab, q, shift, stride, in_lim);
-            return;
-        }
-        auto zero_slab_par = [&](uint8_t* s_ptr, uint32_t sz) noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool ifft_slab_pruned_par(uint8_t* slab,
+                                                             uint32_t size,
+                                                             uint32_t shift,
+                                                             size_t stride,
+                                                             uint32_t in_lim,
+                                                             uint32_t q,
+                                                             uint32_t lt,
+                                                             uint32_t ts,
+                                                             SpinBarrier* bar,
+                                                             StageCtx stg) const noexcept {
+        auto zero_slab_par = [&](uint8_t* s_ptr, uint32_t sz) noexcept -> bool {
             const uint32_t rb = static_cast<uint32_t>((static_cast<uint64_t>(sz) * lt) / ts);
             const uint32_t re = static_cast<uint32_t>((static_cast<uint64_t>(sz) * (lt + 1u)) / ts);
             if (rb < re) {
                 std::memset(s_ptr + static_cast<size_t>(rb) * stride, 0,
                             static_cast<size_t>(re - rb) * stride);
             }
-            if (!barrier_sync_r2b32(bar)) return;
+            return barrier_sync_r2b32(bar);
         };
         if (in_lim == 0u) {
-            zero_slab_par(slab, size);
-            return;
-        }
-        if (in_lim == size) {
-            ifft_slab_partial(slab, size, shift, stride, q, lt, ts, bar, stg);
-            return;
+            return zero_slab_par(slab, size);
         }
         struct PrunedParLvl {
             uint8_t* slab;
@@ -4061,7 +4173,7 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t nl = 0u;
         while (size > 1u && in_lim < size) {
             if (in_lim == 0u) {
-                zero_slab_par(slab, size);
+                if (!zero_slab_par(slab, size)) return false;
                 size = 0u;
                 break;
             }
@@ -4074,7 +4186,7 @@ struct Regime2BTowerLCH32::Impl {
                 --q;
             } else {
                 if (half > 1u) {
-                    ifft_slab_partial(slab, half, shift, stride, q - 1u, lt, ts, bar, stg);
+                    if (!ifft_slab_partial(slab, half, shift, stride, q - 1u, lt, ts, bar, stg)) return false;
                 }
                 lvls[nl++] = PrunedParLvl{slab, size, shift, in_lim, static_cast<uint8_t>(q), tier, 1u};
                 slab += static_cast<size_t>(half) * stride;
@@ -4085,39 +4197,53 @@ struct Regime2BTowerLCH32::Impl {
             }
         }
         if (size > 1u && in_lim >= size) {
-            ifft_slab_partial(slab, size, shift, stride, q, lt, ts, bar, stg);
+            if (!ifft_slab_partial(slab, size, shift, stride, q, lt, ts, bar, stg)) return false;
         }
         while (nl > 0u) {
             const PrunedParLvl& lv = lvls[--nl];
             const uint32_t st = static_cast<uint32_t>(lv.q) - 1u;
             if (lv.full_inv == 0u) {
-                par_stage_r2_inv_pruned(lv.slab, lv.size, lv.shift, st, stride, lv.in_lim,
-                                        lv.tier, lt, ts, bar);
+                if (!par_stage_r2_inv_pruned(lv.slab, lv.size, lv.shift, st, stride, lv.in_lim,
+                                        lv.tier, lt, ts, bar)) return false;
             } else {
-                par_stage_r2(lv.slab, lv.size, lv.shift, st, stride, false, lv.tier, lt, ts, bar);
+                if (!par_stage_r2(lv.slab, lv.size, lv.shift, st, stride, false, lv.tier, lt, ts, bar)) return false;
             }
         }
+        return true;
     }
 
-    // Fused IFFT + XOR accumulate into `acc`: computes `acc ^= IFFT(tmp)`!
-    void ifft_slab_xor_acc(uint8_t* acc,
-                           uint8_t* tmp,
-                           uint32_t size,
-                           uint32_t shift,
-                           size_t stride,
-                           uint32_t in_lim,
-                           uint32_t lt,
-                           uint32_t ts,
-                           SpinBarrier* bar,
-                           StageCtx stg = {}) const noexcept {
-        if (size <= 1u) {
-            if (lt == 0u) kt->xor_mem(acc, tmp, stride);
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
-        }
+    [[nodiscard]] bool ifft_slab(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
+                   uint32_t in_lim, uint32_t lt, uint32_t ts, SpinBarrier* bar,
+                   StageCtx stg = {}) const noexcept {
+        if (size <= 1u) return true;
         if (in_lim > size) in_lim = size;
         const uint32_t q = log2_pow2_u32(size);
-        if (in_lim == size && q >= 1u) {
+        if (ts <= 1u || !bar) {
+            ifft_rec_st(slab, q, shift, stride, in_lim);
+            return true;
+        }
+        if (in_lim == size) {
+            return ifft_slab_partial(slab, size, shift, stride, q, lt, ts, bar, stg);
+        }
+        return ifft_slab_pruned_par(slab, size, shift, stride, in_lim, q, lt, ts, bar, stg);
+    }
+
+    [[nodiscard]] CHEETAH_NOINLINE bool ifft_slab_xor_acc_full(uint8_t* acc,
+                                                               uint8_t* tmp,
+                                                               uint32_t size,
+                                                               uint32_t shift,
+                                                               size_t stride,
+                                                               uint32_t lt,
+                                                               uint32_t ts,
+                                                               SpinBarrier* bar,
+                                                               StageCtx stg = {}) const noexcept {
+        if (size <= 1u) {
+            if (lt == 0u) kt->xor_mem(acc, tmp, stride);
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
+        }
+        const uint32_t q = log2_pow2_u32(size);
+        {
             const uint32_t eff_ts = (ts <= 1u || !bar) ? 1u : ts;
             const uint32_t eff_lt = (eff_ts <= 1u) ? 0u : lt;
             SpinBarrier* eff_bar = (eff_ts <= 1u) ? nullptr : bar;
@@ -4131,18 +4257,18 @@ struct Regime2BTowerLCH32::Impl {
                     ifft_rec_st(tmp + static_cast<size_t>(s) * sub_sz * stride,
                                 sp.q_bot, shift + s * sub_sz, stride, sub_sz);
                 }
-                if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return;
+                if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return false;
                 for (uint32_t wi = 0u; wi + 1u < sp.num_windows; ++wi) {
                     const StageWindow& w = sp.wins[wi];
-                    exec_staged_window(tmp, tmp, q, shift, stride, w.s_lo, w.s_hi,
+                    if (!exec_staged_window(tmp, tmp, q, shift, stride, w.s_lo, w.s_hi,
                                        false, StagedIoMode::InPlace, true,
-                                       eff_lt, eff_ts, eff_bar, stg);
+                                       eff_lt, eff_ts, eff_bar, stg)) return false;
                 }
                 const StageWindow& w_top = sp.wins[sp.num_windows - 1u];
-                exec_staged_window(acc, tmp, q, shift, stride, w_top.s_lo, w_top.s_hi,
+                if (!exec_staged_window(acc, tmp, q, shift, stride, w_top.s_lo, w_top.s_hi,
                                    false, StagedIoMode::XorAcc, false,
-                                   eff_lt, eff_ts, eff_bar, stg);
-                return;
+                                   eff_lt, eff_ts, eff_bar, stg)) return false;
+                return true;
             }
             uint32_t step = 1u;
             StageTier tier = StageTier::GF2p32;
@@ -4152,7 +4278,7 @@ struct Regime2BTowerLCH32::Impl {
             const uint32_t sub_q = q - step;
             const uint32_t sub_sz = uint32_t{1} << sub_q;
             if (sub_q > 0u) {
-                ifft_slab_partial(tmp, size, shift, stride, sub_q, lt, ts, bar, stg);
+                if (!ifft_slab_partial(tmp, size, shift, stride, sub_q, lt, ts, bar, stg)) return false;
             }
             const uint32_t rb = static_cast<uint32_t>((static_cast<uint64_t>(sub_sz) * lt) / ts);
             const uint32_t re = static_cast<uint32_t>((static_cast<uint64_t>(sub_sz) * (lt + 1u)) / ts);
@@ -4222,22 +4348,39 @@ struct Regime2BTowerLCH32::Impl {
                     }
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
+        }
+    }
+
+    // Fused IFFT + XOR accumulate into `acc`: computes `acc ^= IFFT(tmp)`!
+    [[nodiscard]] bool ifft_slab_xor_acc(uint8_t* acc,
+                           uint8_t* tmp,
+                           uint32_t size,
+                           uint32_t shift,
+                           size_t stride,
+                           uint32_t in_lim,
+                           uint32_t lt,
+                           uint32_t ts,
+                           SpinBarrier* bar,
+                           StageCtx stg = {}) const noexcept {
+        if (size <= 1u || in_lim >= size) {
+            return ifft_slab_xor_acc_full(acc, tmp, size, shift, stride, lt, ts, bar, stg);
         }
         // Pruned in_lim < size fallback
-        ifft_slab(tmp, size, shift, stride, in_lim, lt, ts, bar, stg);
+        if (!ifft_slab(tmp, size, shift, stride, in_lim, lt, ts, bar, stg)) return false;
         const uint32_t rb = static_cast<uint32_t>((static_cast<uint64_t>(size) * lt) / ts);
         const uint32_t re = static_cast<uint32_t>((static_cast<uint64_t>(size) * (lt + 1u)) / ts);
         for (uint32_t i = rb; i < re; ++i) {
             kt->xor_mem(acc + static_cast<size_t>(i) * stride,
                         tmp + static_cast<size_t>(i) * stride, stride);
         }
-        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
     // Out-of-place FFT: writes `dst = FFT(src)` without mutating `src`.
-    void fft_slab_from_src(uint8_t* dst,
+    [[nodiscard]] bool fft_slab_from_src(uint8_t* dst,
                            const uint8_t* src,
                            uint32_t size,
                            uint32_t shift,
@@ -4247,12 +4390,12 @@ struct Regime2BTowerLCH32::Impl {
                            uint32_t ts,
                            SpinBarrier* bar,
                            StageCtx stg = {}) const noexcept {
-        if (out_lim == 0u) return;
+        if (out_lim == 0u) return true;
         if (out_lim > size) out_lim = size;
         if (size <= 1u) {
             if (lt == 0u) kt->copy_mem(dst, src, stride);
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
         }
         const uint32_t q = log2_pow2_u32(size);
         if (out_lim == size) {
@@ -4262,14 +4405,14 @@ struct Regime2BTowerLCH32::Impl {
             StagePlan sp{};
             if (plan_staged_top_windows(q, q, shift, stride, eff_ts, stg, sp)) {
                 const StageWindow& w_top = sp.wins[sp.num_windows - 1u];
-                exec_staged_window(dst, src, q, shift, stride, w_top.s_lo, w_top.s_hi,
+                if (!exec_staged_window(dst, src, q, shift, stride, w_top.s_lo, w_top.s_hi,
                                    true, StagedIoMode::FromSrc, true,
-                                   eff_lt, eff_ts, eff_bar, stg);
+                                   eff_lt, eff_ts, eff_bar, stg)) return false;
                 for (uint32_t wi = sp.num_windows - 1u; wi > 0u; --wi) {
                     const StageWindow& w = sp.wins[wi - 1u];
-                    exec_staged_window(dst, dst, q, shift, stride, w.s_lo, w.s_hi,
+                    if (!exec_staged_window(dst, dst, q, shift, stride, w.s_lo, w.s_hi,
                                        true, StagedIoMode::InPlace, true,
-                                       eff_lt, eff_ts, eff_bar, stg);
+                                       eff_lt, eff_ts, eff_bar, stg)) return false;
                 }
                 const uint32_t sub_sz = uint32_t{1} << sp.q_bot;
                 const uint32_t num_subs = size >> sp.q_bot;
@@ -4279,8 +4422,8 @@ struct Regime2BTowerLCH32::Impl {
                     fft_rec_st(dst + static_cast<size_t>(s) * sub_sz * stride,
                                sp.q_bot, shift + s * sub_sz, stride, sub_sz);
                 }
-                if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return;
-                return;
+                if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return false;
+                return true;
             }
         }
         if (out_lim == size && q >= 3u &&
@@ -4305,11 +4448,11 @@ struct Regime2BTowerLCH32::Impl {
                                    src + static_cast<size_t>(i) * stride,
                                    row_step, tw7, stride);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             if (q > 3u) {
-                fft_slab_partial(dst, size, shift, stride, q - 3u, lt, ts, bar, stg);
+                if (!fft_slab_partial(dst, size, shift, stride, q - 3u, lt, ts, bar, stg)) return false;
             }
-            return;
+            return true;
         }
         if (out_lim == size) {
             const uint32_t half = size >> 1u;
@@ -4335,11 +4478,11 @@ struct Regime2BTowerLCH32::Impl {
                                            tw, stride);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             if (q > 1u) {
-                fft_slab_partial(dst, size, shift, stride, q - 1u, lt, ts, bar, stg);
+                if (!fft_slab_partial(dst, size, shift, stride, q - 1u, lt, ts, bar, stg)) return false;
             }
-            return;
+            return true;
         }
         // Pruned out_lim < size: fuse top R2 out-of-place step (eliminates full-slab copy!)
         const uint32_t half = size >> 1u;
@@ -4362,8 +4505,8 @@ struct Regime2BTowerLCH32::Impl {
                     kt->tower32_r2_fwd_lo_only(di, src + static_cast<size_t>(i + half) * stride, tw, stride);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            fft_slab(dst, half, shift, stride, out_lim, lt, ts, bar, stg);
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!fft_slab(dst, half, shift, stride, out_lim, lt, ts, bar, stg)) return false;
         } else {
             if ((w >> 16u) == 0u) {
                 const TowerTwiddle tw = make_tower_twiddle(static_cast<uint16_t>(w), alpha);
@@ -4384,11 +4527,12 @@ struct Regime2BTowerLCH32::Impl {
                                            tw, stride);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            fft_slab(dst, half, shift, stride, half, lt, ts, bar, stg);
-            fft_slab(dst + static_cast<size_t>(half) * stride,
-                     half, shift + half, stride, out_lim - half, lt, ts, bar, stg);
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!fft_slab(dst, half, shift, stride, half, lt, ts, bar, stg)) return false;
+            if (!fft_slab(dst + static_cast<size_t>(half) * stride,
+                     half, shift + half, stride, out_lim - half, lt, ts, bar, stg)) return false;
         }
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -4397,11 +4541,11 @@ struct Regime2BTowerLCH32::Impl {
     //                  (shift & (size - 1)) == 0.
     // ------------------------------------------------------------------------
 
-    void ifft_slab_partial_from_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
+    [[nodiscard]] bool ifft_slab_partial_from_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
                                      uint32_t stop_q, R2b32PtrSlice src_shards, size_t src_off,
                                      uint32_t lt, uint32_t ts, SpinBarrier* bar,
                                      StageCtx stg = {}) const noexcept {
-        if (stop_q == 0u || size <= 1u) return;
+        if (stop_q == 0u || size <= 1u) return true;
         const uint32_t q = log2_pow2_u32(size);
         if (stop_q > q) stop_q = q;
         const uint32_t eff_ts = (ts <= 1u || !bar) ? 1u : ts;
@@ -4431,14 +4575,14 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
             if (do_p1_nt && kt->sfence != nullptr) kt->sfence();
-            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return;
+            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return false;
             for (uint32_t wi = 0u; wi < sp.num_windows; ++wi) {
                 const StageWindow& w = sp.wins[wi];
-                exec_staged_window(slab, slab, q, shift, stride, w.s_lo, w.s_hi,
+                if (!exec_staged_window(slab, slab, q, shift, stride, w.s_lo, w.s_hi,
                                    false, StagedIoMode::InPlace, true,
-                                   eff_lt, eff_ts, eff_bar, stg);
+                                   eff_lt, eff_ts, eff_bar, stg)) return false;
             }
-            return;
+            return true;
         }
         if (eff_ts <= 1u) {
             const uint32_t sub_sz = uint32_t{1} << stop_q;
@@ -4448,7 +4592,7 @@ struct Regime2BTowerLCH32::Impl {
                                       stop_q, shift + b_idx * sub_sz, stride,
                                       src_shards.sub(b_idx * sub_sz), src_off);
             }
-            return;
+            return true;
         }
         const uint32_t min_subs = ((ts & (ts - 1u)) == 0u) ? ts : (ts * 4u);
         uint32_t q_sub = stop_q;
@@ -4464,86 +4608,55 @@ struct Regime2BTowerLCH32::Impl {
                                   q_sub, shift + s * sub_sz, stride,
                                   src_shards.sub(s * sub_sz), src_off);
         }
-        if (!barrier_sync_r2b32(bar)) return;
+        if (!barrier_sync_r2b32(bar)) return false;
 
-        struct ParStage { uint32_t st_lo; uint32_t step; StageTier tier; bool use_f4; };
-        ParStage stages[kDimBuf]{};
-        uint32_t ns = 0u;
-        uint32_t rem = stop_q;
-        while (rem > q_sub && ns < kDimBuf) {
-            const StageTier t_hi = stage_tier_in_block(rem - 1u, shift, q);
-            if (rem - q_sub >= 3u && rem >= 3u && t_hi == StageTier::GF256 &&
-                stage_tier_in_block(rem - 2u, shift, q) == StageTier::GF256 &&
-                stage_tier_in_block(rem - 3u, shift, q) == StageTier::GF256) {
-                stages[ns++] = ParStage{rem - 3u, 3u, StageTier::GF256, false};
-                rem -= 3u;
-            } else if (rem - q_sub >= 2u && rem >= 2u && t_hi != StageTier::GF2p32 &&
-                       stage_tier_in_block(rem - 2u, shift, q) != StageTier::GF2p32) {
-                const StageTier t_lo = stage_tier_in_block(rem - 2u, shift, q);
-                const StageTier pair_tier = (t_hi == StageTier::GF256 && t_lo == StageTier::GF256)
-                                                ? StageTier::GF256
-                                                : StageTier::GF65536;
-                const bool use_f4 = (pair_tier == StageTier::GF65536 && f4_omega[rem - 2u] != 0u);
-                stages[ns++] = ParStage{rem - 2u, 2u, pair_tier, use_f4};
-                rem -= 2u;
-            } else {
-                stages[ns++] = ParStage{rem - 1u, 1u, t_hi, false};
-                rem -= 1u;
-            }
-        }
-        for (uint32_t si = ns; si > 0u; --si) {
-            const ParStage& ps = stages[si - 1u];
-            if (ps.step == 3u) {
-                par_stage_sub_r8(slab, size, shift, ps.st_lo, stride, false, lt, ts, bar);
-            } else if (ps.step == 2u) {
-                par_stage_r4(slab, size, shift, ps.st_lo, stride, false, ps.tier, ps.use_f4, lt, ts, bar);
-            } else {
-                par_stage_r2(slab, size, shift, ps.st_lo, stride, false, ps.tier, lt, ts, bar);
-            }
-        }
+        return ifft_slab_unstaged_top_par(slab, size, shift, stride, q, q_sub, stop_q, lt, ts, bar);
     }
 
-    void ifft_slab_from_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
+    [[nodiscard]] bool ifft_slab_from_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
                              R2b32PtrSlice src_shards, size_t src_off,
                              uint32_t lt, uint32_t ts, SpinBarrier* bar,
                              StageCtx stg = {}) const noexcept {
         const uint32_t q = log2_pow2_u32(size);
-        ifft_slab_partial_from_ptrs(slab, size, shift, stride, q, src_shards, src_off, lt, ts, bar, stg);
+        if (!ifft_slab_partial_from_ptrs(slab, size, shift, stride, q, src_shards, src_off, lt, ts, bar, stg)) return false;
+        return true;
     }
 
-    inline void ifft_slab_from_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
+    [[nodiscard]] inline bool ifft_slab_from_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
                                     const uint8_t* const* src_shards, size_t src_off,
                                     uint32_t lt, uint32_t ts, SpinBarrier* bar,
                                     StageCtx stg = {}) const noexcept {
-        ifft_slab_from_ptrs(slab, size, shift, stride, R2b32PtrSlice{src_shards, nullptr, 0u},
-                            src_off, lt, ts, bar, stg);
+        if (!ifft_slab_from_ptrs(slab, size, shift, stride, R2b32PtrSlice{src_shards, nullptr, 0u},
+                            src_off, lt, ts, bar, stg)) return false;
+        return true;
     }
 
-    inline void ifft_slab_xor_acc_from_ptrs(uint8_t* acc, uint8_t* tmp, uint32_t size,
+    [[nodiscard]] inline bool ifft_slab_xor_acc_from_ptrs(uint8_t* acc, uint8_t* tmp, uint32_t size,
                                             uint32_t shift, size_t stride,
                                             const uint8_t* const* src_shards, size_t src_off,
                                             uint32_t lt, uint32_t ts,
                                             SpinBarrier* bar,
                                             StageCtx stg = {}) const noexcept {
-        ifft_slab_xor_acc_from_ptrs(acc, tmp, size, shift, stride,
-                                    R2b32PtrSlice{src_shards, nullptr, 0u}, src_off, lt, ts, bar, stg);
+        if (!ifft_slab_xor_acc_from_ptrs(acc, tmp, size, shift, stride,
+                                    R2b32PtrSlice{src_shards, nullptr, 0u}, src_off, lt, ts, bar, stg)) return false;
+        return true;
     }
 
-    void ifft_slab_xor_acc_from_ptrs(uint8_t* acc, uint8_t* tmp, uint32_t size, uint32_t shift,
+    [[nodiscard]] bool ifft_slab_xor_acc_from_ptrs(uint8_t* acc, uint8_t* tmp, uint32_t size, uint32_t shift,
                                      size_t stride, R2b32PtrSlice src_shards, size_t src_off,
                                      uint32_t lt, uint32_t ts, SpinBarrier* bar,
                                      StageCtx stg = {}) const noexcept {
         const uint32_t q = log2_pow2_u32(size);
         if (q <= 1u) {
-            ifft_slab_from_ptrs(tmp, size, shift, stride, src_shards, src_off, lt, ts, bar, stg);
+            if (!ifft_slab_from_ptrs(tmp, size, shift, stride, src_shards, src_off, lt, ts, bar, stg)) return false;
             if (lt == 0u) {
                 for (uint32_t i = 0u; i < size; ++i) {
                     kt->xor_mem(acc + static_cast<size_t>(i) * stride,
                                 tmp + static_cast<size_t>(i) * stride, stride);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
         }
         const uint32_t eff_ts = (ts <= 1u || !bar) ? 1u : ts;
         const uint32_t eff_lt = (eff_ts <= 1u) ? 0u : lt;
@@ -4571,18 +4684,18 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
             if (do_p1_nt && kt->sfence != nullptr) kt->sfence();
-            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return;
+            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return false;
             for (uint32_t wi = 0u; wi + 1u < sp.num_windows; ++wi) {
                 const StageWindow& w = sp.wins[wi];
-                exec_staged_window(tmp, tmp, q, shift, stride, w.s_lo, w.s_hi,
+                if (!exec_staged_window(tmp, tmp, q, shift, stride, w.s_lo, w.s_hi,
                                    false, StagedIoMode::InPlace, true,
-                                   eff_lt, eff_ts, eff_bar, stg);
+                                   eff_lt, eff_ts, eff_bar, stg)) return false;
             }
             const StageWindow& w_top = sp.wins[sp.num_windows - 1u];
-            exec_staged_window(acc, tmp, q, shift, stride, w_top.s_lo, w_top.s_hi,
+            if (!exec_staged_window(acc, tmp, q, shift, stride, w_top.s_lo, w_top.s_hi,
                                false, StagedIoMode::XorAcc, false,
-                               eff_lt, eff_ts, eff_bar, stg);
-            return;
+                               eff_lt, eff_ts, eff_bar, stg)) return false;
+            return true;
         }
         uint32_t step = 1u;
         StageTier tier = StageTier::GF2p32;
@@ -4599,7 +4712,7 @@ struct Regime2BTowerLCH32::Impl {
         }
         const uint32_t sub_q = q - step;
         const uint32_t sub_sz = uint32_t{1} << sub_q;
-        ifft_slab_partial_from_ptrs(tmp, size, shift, stride, sub_q, src_shards, src_off, lt, ts, bar, stg);
+        if (!ifft_slab_partial_from_ptrs(tmp, size, shift, stride, sub_q, src_shards, src_off, lt, ts, bar, stg)) return false;
 
         const uint32_t rb = static_cast<uint32_t>((static_cast<uint64_t>(sub_sz) * lt) / ts);
         const uint32_t re = static_cast<uint32_t>((static_cast<uint64_t>(sub_sz) * (lt + 1u)) / ts);
@@ -4669,14 +4782,15 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
         }
-        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
-    void fft_slab_partial_to_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
+    [[nodiscard]] bool fft_slab_partial_to_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
                                   uint32_t start_q, uint8_t* const* dst_shards, size_t dst_off,
                                   bool allow_nt, bool nt_store, uint32_t lt, uint32_t ts,
                                   SpinBarrier* bar, StageCtx stg = {}) const noexcept {
-        if (start_q == 0u || size <= 1u) return;
+        if (start_q == 0u || size <= 1u) return true;
         const uint32_t q = log2_pow2_u32(size);
         if (start_q > q) start_q = q;
         const uint32_t eff_ts = (ts <= 1u || !bar) ? 1u : ts;
@@ -4687,9 +4801,9 @@ struct Regime2BTowerLCH32::Impl {
         if (plan_staged_top_windows(q, start_q, shift, stride, eff_ts, stg, sp)) {
             for (uint32_t wi = sp.num_windows; wi > 0u; --wi) {
                 const StageWindow& w = sp.wins[wi - 1u];
-                exec_staged_window(slab, slab, q, shift, stride, w.s_lo, w.s_hi,
+                if (!exec_staged_window(slab, slab, q, shift, stride, w.s_lo, w.s_hi,
                                    true, StagedIoMode::InPlace, true,
-                                   eff_lt, eff_ts, eff_bar, stg);
+                                   eff_lt, eff_ts, eff_bar, stg)) return false;
             }
             const uint32_t sub_sz = uint32_t{1} << sp.q_bot;
             const uint32_t num_subs = size >> sp.q_bot;
@@ -4713,8 +4827,8 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
             if (do_eg_nt && kt->sfence != nullptr) kt->sfence();
-            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return;
-            return;
+            if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return false;
+            return true;
         }
         const bool leaf_nt = allow_nt && nt_store;
         if (eff_ts <= 1u) {
@@ -4725,7 +4839,7 @@ struct Regime2BTowerLCH32::Impl {
                                    start_q, shift + b_idx * sub_sz, stride,
                                    dst_shards + b_idx * sub_sz, dst_off, sub_sz, leaf_nt);
             }
-            return;
+            return true;
         }
         const uint32_t min_subs = ((ts & (ts - 1u)) == 0u) ? ts : (ts * 4u);
         uint32_t q_sub = start_q;
@@ -4738,7 +4852,7 @@ struct Regime2BTowerLCH32::Impl {
             if (rem - q_sub >= 3u && rem >= 3u && t_hi == StageTier::GF256 &&
                 stage_tier_in_block(rem - 2u, shift, q) == StageTier::GF256 &&
                 stage_tier_in_block(rem - 3u, shift, q) == StageTier::GF256) {
-                par_stage_sub_r8(slab, size, shift, rem - 3u, stride, true, lt, ts, bar);
+                if (!par_stage_sub_r8(slab, size, shift, rem - 3u, stride, true, lt, ts, bar)) return false;
                 rem -= 3u;
             } else if (rem - q_sub >= 2u && rem >= 2u && t_hi != StageTier::GF2p32 &&
                        stage_tier_in_block(rem - 2u, shift, q) != StageTier::GF2p32) {
@@ -4747,10 +4861,10 @@ struct Regime2BTowerLCH32::Impl {
                                                 ? StageTier::GF256
                                                 : StageTier::GF65536;
                 const bool use_f4 = (pair_tier == StageTier::GF65536 && f4_omega[rem - 2u] != 0u);
-                par_stage_r4(slab, size, shift, rem - 2u, stride, true, pair_tier, use_f4, lt, ts, bar);
+                if (!par_stage_r4(slab, size, shift, rem - 2u, stride, true, pair_tier, use_f4, lt, ts, bar)) return false;
                 rem -= 2u;
             } else {
-                par_stage_r2(slab, size, shift, rem - 1u, stride, true, t_hi, lt, ts, bar);
+                if (!par_stage_r2(slab, size, shift, rem - 1u, stride, true, t_hi, lt, ts, bar)) return false;
                 rem -= 1u;
             }
         }
@@ -4763,39 +4877,40 @@ struct Regime2BTowerLCH32::Impl {
                                q_sub, shift + s * sub_sz, stride,
                                dst_shards + s * sub_sz, dst_off, sub_sz, leaf_nt);
         }
-        if (!barrier_sync_r2b32(bar)) return;
+        if (!barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
-    void fft_slab_to_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
+    [[nodiscard]] bool fft_slab_to_ptrs(uint8_t* slab, uint32_t size, uint32_t shift, size_t stride,
                           uint8_t* const* dst_shards, size_t dst_off, uint32_t out_lim,
                           bool allow_nt, bool nt_store, uint32_t lt, uint32_t ts, SpinBarrier* bar,
                           StageCtx stg = {}) const noexcept {
-        if (size <= 1u || out_lim == 0u) return;
+        if (size <= 1u || out_lim == 0u) return true;
         if (out_lim > size) out_lim = size;
         uint32_t q = log2_pow2_u32(size);
         const bool leaf_nt = allow_nt && nt_store;
         if (ts <= 1u || !bar) {
             fft_rec_st_to_ptrs(slab, q, shift, stride, dst_shards, dst_off, out_lim, leaf_nt);
-            return;
+            return true;
         }
         while (size > 2u && out_lim < size) {
             const uint32_t half = size >> 1u;
             const uint32_t st = q - 1u;
             const StageTier tier = stage_tier_in_block(st, shift, q);
             if (out_lim <= half) {
-                par_stage_r2_fwd_pruned(slab, size, shift, st, stride, out_lim, tier, lt, ts, bar);
+                if (!par_stage_r2_fwd_pruned(slab, size, shift, st, stride, out_lim, tier, lt, ts, bar)) return false;
                 size = half;
                 --q;
             } else {
-                par_stage_r2(slab, size, shift, st, stride, true, tier, lt, ts, bar);
+                if (!par_stage_r2(slab, size, shift, st, stride, true, tier, lt, ts, bar)) return false;
                 if (half == 2u) {
                     if (lt == 0u) {
                         fft_rec_st_to_ptrs(slab, 1u, shift, stride, dst_shards, dst_off, 2u, leaf_nt);
                     }
-                    if (!barrier_sync_r2b32(bar)) return;
+                    if (!barrier_sync_r2b32(bar)) return false;
                 } else {
-                    fft_slab_partial_to_ptrs(slab, half, shift, stride, q - 1u, dst_shards, dst_off,
-                                             allow_nt, nt_store, lt, ts, bar, stg);
+                    if (!fft_slab_partial_to_ptrs(slab, half, shift, stride, q - 1u, dst_shards, dst_off,
+                                             allow_nt, nt_store, lt, ts, bar, stg)) return false;
                 }
                 slab += static_cast<size_t>(half) * stride;
                 shift += half;
@@ -4809,18 +4924,19 @@ struct Regime2BTowerLCH32::Impl {
             if (lt == 0u) {
                 fft_rec_st_to_ptrs(slab, 1u, shift, stride, dst_shards, dst_off, out_lim, leaf_nt);
             }
-            if (!barrier_sync_r2b32(bar)) return;
-            return;
+            if (!barrier_sync_r2b32(bar)) return false;
+            return true;
         }
-        fft_slab_partial_to_ptrs(slab, size, shift, stride, q, dst_shards, dst_off,
-                                 allow_nt, nt_store, lt, ts, bar, stg);
+        if (!fft_slab_partial_to_ptrs(slab, size, shift, stride, q, dst_shards, dst_off,
+                                 allow_nt, nt_store, lt, ts, bar, stg)) return false;
+        return true;
     }
 
-    void fft_slab_from_src_to_ptrs(uint8_t* dst, const uint8_t* src, uint32_t size, uint32_t shift,
+    [[nodiscard]] bool fft_slab_from_src_to_ptrs(uint8_t* dst, const uint8_t* src, uint32_t size, uint32_t shift,
                                    size_t stride, uint8_t* const* dst_shards, size_t dst_off,
                                    uint32_t out_lim, bool allow_nt, bool nt_store, uint32_t lt,
                                    uint32_t ts, SpinBarrier* bar, StageCtx stg = {}) const noexcept {
-        if (out_lim == 0u || size <= 1u) return;
+        if (out_lim == 0u || size <= 1u) return true;
         if (out_lim > size) out_lim = size;
         const uint32_t q = log2_pow2_u32(size);
         if (q == 1u) {
@@ -4830,8 +4946,8 @@ struct Regime2BTowerLCH32::Impl {
                     src, 2u, stride, dst_shards, dst_off, out_lim, tw0, tw32_diff_lin[0],
                     allow_nt && nt_store);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
         }
         if (out_lim == size) {
             const uint32_t eff_ts = (ts <= 1u || !bar) ? 1u : ts;
@@ -4840,14 +4956,14 @@ struct Regime2BTowerLCH32::Impl {
             StagePlan sp{};
             if (plan_staged_top_windows(q, q, shift, stride, eff_ts, stg, sp)) {
                 const StageWindow& w_top = sp.wins[sp.num_windows - 1u];
-                exec_staged_window(dst, src, q, shift, stride, w_top.s_lo, w_top.s_hi,
+                if (!exec_staged_window(dst, src, q, shift, stride, w_top.s_lo, w_top.s_hi,
                                    true, StagedIoMode::FromSrc, true,
-                                   eff_lt, eff_ts, eff_bar, stg);
+                                   eff_lt, eff_ts, eff_bar, stg)) return false;
                 for (uint32_t wi = sp.num_windows - 1u; wi > 0u; --wi) {
                     const StageWindow& w = sp.wins[wi - 1u];
-                    exec_staged_window(dst, dst, q, shift, stride, w.s_lo, w.s_hi,
+                    if (!exec_staged_window(dst, dst, q, shift, stride, w.s_lo, w.s_hi,
                                        true, StagedIoMode::InPlace, true,
-                                       eff_lt, eff_ts, eff_bar, stg);
+                                       eff_lt, eff_ts, eff_bar, stg)) return false;
                 }
                 const uint32_t sub_sz = uint32_t{1} << sp.q_bot;
                 const uint32_t num_subs = size >> sp.q_bot;
@@ -4871,8 +4987,8 @@ struct Regime2BTowerLCH32::Impl {
                     }
                 }
                 if (do_eg_nt && kt->sfence != nullptr) kt->sfence();
-                if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return;
-                return;
+                if (eff_ts > 1u && !barrier_sync_r2b32(eff_bar)) return false;
+                return true;
             }
         }
         if (out_lim == size && q >= 4u &&
@@ -4897,10 +5013,10 @@ struct Regime2BTowerLCH32::Impl {
                                    src + static_cast<size_t>(i) * stride,
                                    row_step, tw7, stride);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            fft_slab_partial_to_ptrs(dst, size, shift, stride, q - 3u, dst_shards, dst_off,
-                                     allow_nt, nt_store, lt, ts, bar, stg);
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!fft_slab_partial_to_ptrs(dst, size, shift, stride, q - 3u, dst_shards, dst_off,
+                                     allow_nt, nt_store, lt, ts, bar, stg)) return false;
+            return true;
         }
         if (out_lim == size) {
             const uint32_t half = size >> 1u;
@@ -4924,10 +5040,10 @@ struct Regime2BTowerLCH32::Impl {
                                            src + static_cast<size_t>(i + half) * stride, tw, stride);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            fft_slab_partial_to_ptrs(dst, size, shift, stride, q - 1u, dst_shards, dst_off,
-                                     allow_nt, nt_store, lt, ts, bar, stg);
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!fft_slab_partial_to_ptrs(dst, size, shift, stride, q - 1u, dst_shards, dst_off,
+                                     allow_nt, nt_store, lt, ts, bar, stg)) return false;
+            return true;
         }
         // Pruned out_lim < size: fuse top R2 OOP + zero-copy egress
         const uint32_t half = size >> 1u;
@@ -4950,9 +5066,9 @@ struct Regime2BTowerLCH32::Impl {
                     kt->tower32_r2_fwd_lo_only(di, src + static_cast<size_t>(i + half) * stride, tw, stride);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            fft_slab_to_ptrs(dst, half, shift, stride, dst_shards, dst_off, out_lim,
-                             allow_nt, nt_store, lt, ts, bar, stg);
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!fft_slab_to_ptrs(dst, half, shift, stride, dst_shards, dst_off, out_lim,
+                             allow_nt, nt_store, lt, ts, bar, stg)) return false;
         } else {
             if ((w >> 16u) == 0u) {
                 const TowerTwiddle tw = make_tower_twiddle(static_cast<uint16_t>(w), alpha);
@@ -4971,13 +5087,14 @@ struct Regime2BTowerLCH32::Impl {
                                            src + static_cast<size_t>(i + half) * stride, tw, stride);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            fft_slab_to_ptrs(dst, half, shift, stride, dst_shards, dst_off, half,
-                             allow_nt, nt_store, lt, ts, bar, stg);
-            fft_slab_to_ptrs(dst + static_cast<size_t>(half) * stride,
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!fft_slab_to_ptrs(dst, half, shift, stride, dst_shards, dst_off, half,
+                             allow_nt, nt_store, lt, ts, bar, stg)) return false;
+            if (!fft_slab_to_ptrs(dst + static_cast<size_t>(half) * stride,
                              half, shift + half, stride, dst_shards + half, dst_off, out_lim - half,
-                             allow_nt, nt_store, lt, ts, bar, stg);
+                             allow_nt, nt_store, lt, ts, bar, stg)) return false;
         }
+        return true;
     }
 
     // Cache-oblivious in-place Cantor formal derivative: D(A, B) = (D(A) ^ B, D(B)).
@@ -5009,16 +5126,16 @@ struct Regime2BTowerLCH32::Impl {
     }
 
     // Parallel Cache-Oblivious Cantor formal derivative on slab (exact, race-free).
-    void formal_deriv_slab(uint8_t* slab, uint32_t n, size_t stride,
+    [[nodiscard]] bool formal_deriv_slab(uint8_t* slab, uint32_t n, size_t stride,
                            uint32_t lt, uint32_t ts, SpinBarrier* bar) const noexcept {
         if (n <= 1u) {
             if (n == 1u && lt == 0u) std::memset(slab, 0, stride);
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
         }
         if (ts <= 1u || !bar) {
             formal_deriv_cantor_co_range(slab, n, stride, 0u, stride);
-            return;
+            return true;
         }
         const size_t num_cols = stride / 64u;
         if (num_cols >= ts) {
@@ -5027,8 +5144,8 @@ struct Regime2BTowerLCH32::Impl {
             const size_t cb = lt * base + (lt < rem ? lt : rem);
             const size_t ce = cb + base + (lt < rem ? 1u : 0u);
             formal_deriv_cantor_co_range(slab, n, stride, cb * 64u, ce * 64u);
-            if (!barrier_sync_r2b32(bar)) return;
-            return;
+            if (!barrier_sync_r2b32(bar)) return false;
+            return true;
         }
         // Small-stride parallel: P = 2^p_bits (<= 128) block-level Hamming-weight ranks 0..p_bits inclusive!
         // Within rank `pop`: each block h computes D_local(B_h) FIRST, then XORs unmodified successors
@@ -5067,8 +5184,9 @@ struct Regime2BTowerLCH32::Impl {
                     }
                 }
             }
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) return false;
         }
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -5724,21 +5842,24 @@ struct Regime2BTowerLCH32::Impl {
 
         // Static Spillover Block-0 Interpolation setup (ONLY at capacity boundary; <= 32 MiB!)
         if (has_spillover) {
-            if (profile == PhiLCH32Profile::HighRate) {
-                init_high_spillover_static();
-            } else {
-                init_low_spillover_static();
-            }
+            const bool spill_ok = (profile == PhiLCH32Profile::HighRate)
+                                      ? init_high_spillover_static()
+                                      : init_low_spillover_static();
+            if (!spill_ok) return false;
         }
-            return true;
+        return true;
     }
 
-    void init_high_spillover_static() {
+    [[nodiscard]] bool init_high_spillover_static() noexcept {
         const uint32_t d = spillover_d;
         if (d <= kSpilloverCauchyMaxD &&
             static_cast<uint64_t>(M) * static_cast<uint64_t>(d) <= kSpilloverCauchyMaxEntries) {
             spillover_mode = PhiLCH32SpilloverMode::Cauchy;
-            std::vector<uint32_t> s_pts(d), ws_der(d), inv_ws_der(d);
+            NothrowVec<uint32_t> s_pts, ws_der, inv_ws_der;
+            if (!s_pts.try_resize(d) || !ws_der.try_resize(d) || !inv_ws_der.try_resize(d)) {
+                init_oom = true;
+                return false;
+            }
             for (uint32_t j = 0u; j < d; ++j) s_pts[j] = point(M + j);
             for (uint32_t j = 0u; j < d; ++j) {
                 uint32_t p = 1u;
@@ -5751,7 +5872,12 @@ struct Regime2BTowerLCH32::Impl {
             montgomery_batch_inv(ws_der.data(), inv_ws_der.data(), d);
 
             const size_t total = static_cast<size_t>(M) * d;
-            std::vector<uint32_t> ws_u(M), diffs(total), inv_diffs(total);
+            NothrowVec<uint32_t> ws_u, diffs, inv_diffs;
+            if (!ws_u.try_resize(M) || !diffs.try_resize(total) || !inv_diffs.try_resize(total) ||
+                !cauchy_tw.try_resize(total)) {
+                init_oom = true;
+                return false;
+            }
             size_t idx = 0u;
             for (uint32_t i = 0u; i < M; ++i) {
                 const uint32_t ui = point(i);
@@ -5765,7 +5891,6 @@ struct Regime2BTowerLCH32::Impl {
             }
             montgomery_batch_inv(diffs.data(), inv_diffs.data(), static_cast<uint32_t>(total));
 
-            cauchy_tw.resize(total);
             idx = 0u;
             for (uint32_t i = 0u; i < M; ++i) {
                 const uint32_t wu = ws_u[i];
@@ -5777,31 +5902,44 @@ struct Regime2BTowerLCH32::Impl {
             }
         } else {
             spillover_mode = PhiLCH32SpilloverMode::MiniLCH;
-            std::vector<uint32_t> pidxs(M);
-            for (uint32_t i = 0u; i < M; ++i) pidxs[i] = i;
-            std::vector<uint32_t> lam_poly(M + 1u);
+            NothrowVec<uint32_t> pidxs, lam_poly, scr, lam_ev, dlam_poly;
             const uint32_t s_tree = next_pow2_u32(std::max<uint32_t>(1u, M));
-            std::vector<uint32_t> scr(static_cast<size_t>(s_tree) * 4u);
+            if (!pidxs.try_resize(M) ||
+                !lam_poly.try_resize(static_cast<size_t>(M) + 1u) ||
+                !scr.try_resize(static_cast<size_t>(s_tree) * 4u) ||
+                !lam_ev.try_resize(T) ||
+                !dlam_poly.try_assign(T, 0u) ||
+                !mini_inv_lam_d.try_resize(M)) {
+                init_oom = true;
+                return false;
+            }
+            for (uint32_t i = 0u; i < M; ++i) pidxs[i] = i;
             lch_subproduct_tree_idx(pidxs.data(), M, lam_poly.data(), scr.data());
 
-            std::vector<uint32_t> lam_ev(T);
             lch_eval_poly_on_block_scalar(lam_poly.data(), M + 1u, 0u, T, lam_ev.data());
-            mini_lam_surv.assign(lam_ev.begin() + M, lam_ev.end());
+            if (!mini_lam_surv.copy_from_span(lam_ev.data() + M, static_cast<size_t>(T - M))) {
+                init_oom = true;
+                return false;
+            }
 
-            std::vector<uint32_t> dlam_poly(T, 0u);
             lch_formal_derivative_scalar(lam_poly.data(), M + 1u, dlam_poly.data(), M);
             lch_fft_u32(dlam_poly.data(), T, 0u);
-            mini_inv_lam_d.resize(M);
             montgomery_batch_inv(dlam_poly.data(), mini_inv_lam_d.data(), M);
         }
+        return true;
     }
 
-    void init_low_spillover_static() {
+    [[nodiscard]] bool init_low_spillover_static() noexcept {
         const uint32_t d = spillover_d;
         if (d <= kSpilloverCauchyMaxD &&
             static_cast<uint64_t>(K) * static_cast<uint64_t>(d) <= kSpilloverCauchyMaxEntries) {
             spillover_mode = PhiLCH32SpilloverMode::Cauchy;
-            std::vector<uint32_t> s_pts(K), u_pts(d), wu_der(d), inv_wu_der(d), wu_s(K);
+            NothrowVec<uint32_t> s_pts, u_pts, wu_der, inv_wu_der, wu_s;
+            if (!s_pts.try_resize(K) || !u_pts.try_resize(d) || !wu_der.try_resize(d) ||
+                !inv_wu_der.try_resize(d) || !wu_s.try_resize(K)) {
+                init_oom = true;
+                return false;
+            }
             for (uint32_t i = 0u; i < K; ++i) s_pts[i] = point(i);
             for (uint32_t j = 0u; j < d; ++j) u_pts[j] = point(K + j);
             for (uint32_t j = 0u; j < d; ++j) {
@@ -5820,7 +5958,12 @@ struct Regime2BTowerLCH32::Impl {
                 wu_s[i] = p;
             }
             const size_t total = static_cast<size_t>(d) * K;
-            std::vector<uint32_t> diffs(total), inv_diffs(total);
+            NothrowVec<uint32_t> diffs, inv_diffs;
+            if (!diffs.try_resize(total) || !inv_diffs.try_resize(total) ||
+                !cauchy_tw.try_resize(total)) {
+                init_oom = true;
+                return false;
+            }
             size_t idx = 0u;
             for (uint32_t j = 0u; j < d; ++j) {
                 const uint32_t uj = u_pts[j];
@@ -5828,7 +5971,6 @@ struct Regime2BTowerLCH32::Impl {
             }
             montgomery_batch_inv(diffs.data(), inv_diffs.data(), static_cast<uint32_t>(total));
 
-            cauchy_tw.resize(total);
             idx = 0u;
             for (uint32_t j = 0u; j < d; ++j) {
                 const uint32_t iw = inv_wu_der[j];
@@ -5840,23 +5982,31 @@ struct Regime2BTowerLCH32::Impl {
             }
         } else {
             spillover_mode = PhiLCH32SpilloverMode::MiniLCH;
-            std::vector<uint32_t> pidxs(d);
-            for (uint32_t j = 0u; j < d; ++j) pidxs[j] = K + j;
-            std::vector<uint32_t> lam_poly(d + 1u);
+            NothrowVec<uint32_t> pidxs, lam_poly, scr, lam_ev, dlam_poly;
             const uint32_t s_tree = next_pow2_u32(std::max<uint32_t>(1u, d));
-            std::vector<uint32_t> scr(static_cast<size_t>(s_tree) * 4u);
+            if (!pidxs.try_resize(d) ||
+                !lam_poly.try_resize(static_cast<size_t>(d) + 1u) ||
+                !scr.try_resize(static_cast<size_t>(s_tree) * 4u) ||
+                !lam_ev.try_resize(T) ||
+                !dlam_poly.try_assign(T, 0u) ||
+                !mini_inv_lam_d.try_resize(d)) {
+                init_oom = true;
+                return false;
+            }
+            for (uint32_t j = 0u; j < d; ++j) pidxs[j] = K + j;
             lch_subproduct_tree_idx(pidxs.data(), d, lam_poly.data(), scr.data());
 
-            std::vector<uint32_t> lam_ev(T);
             lch_eval_poly_on_block_scalar(lam_poly.data(), d + 1u, 0u, T, lam_ev.data());
-            mini_lam_surv.assign(lam_ev.begin(), lam_ev.begin() + K);
+            if (!mini_lam_surv.copy_from_span(lam_ev.data(), K)) {
+                init_oom = true;
+                return false;
+            }
 
-            std::vector<uint32_t> dlam_poly(T, 0u);
             lch_formal_derivative_scalar(lam_poly.data(), d + 1u, dlam_poly.data(), d);
             lch_fft_u32(dlam_poly.data(), T, 0u);
-            mini_inv_lam_d.resize(d);
             montgomery_batch_inv(dlam_poly.data() + K, mini_inv_lam_d.data(), d);
         }
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -5864,7 +6014,7 @@ struct Regime2BTowerLCH32::Impl {
     //   If `write_parity_mask != nullptr`, ONLY writes parity `j` when mask[j] != 0!
     // ------------------------------------------------------------------------
 
-    void encode_chunk(R2b32PtrSlice data_shards,
+    [[nodiscard]] bool encode_chunk(R2b32PtrSlice data_shards,
                       size_t data_base_off,
                       uint8_t* const* parity_shards,
                       const uint8_t* write_parity_mask,
@@ -5909,14 +6059,14 @@ struct Regime2BTowerLCH32::Impl {
                     }
                 }
                 if (can_zc_lr) {
-                    ifft_slab_from_ptrs(slab_a, T, 0u, stride, data_shards, d_off, lt, ts, bar, stg);
+                    if (!ifft_slab_from_ptrs(slab_a, T, 0u, stride, data_shards, d_off, lt, ts, bar, stg)) return false;
                 } else {
                     row_range(K, rb, re);
                     for (uint32_t i = rb; i < re; ++i) {
                         load_or_zero(slab_a + static_cast<size_t>(i) * stride, data_shards.get(i));
                     }
-                    if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-                    ifft_slab(slab_a, T, 0u, stride, K, lt, ts, bar, stg);
+                    if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+                    if (!ifft_slab(slab_a, T, 0u, stride, K, lt, ts, bar, stg)) return false;
                 }
                 uint32_t written = 0u;
                 for (uint32_t blk = 1u; written < M; ++blk) {
@@ -5929,11 +6079,11 @@ struct Regime2BTowerLCH32::Impl {
                     }
                     if (need_any) {
                         if (can_zc_blk(blk * T) && write_parity_mask == nullptr) {
-                            fft_slab_from_src_to_ptrs(
+                            if (!fft_slab_from_src_to_ptrs(
                                 slab_b, slab_a, T, blk * T, stride, parity_shards + written, off, take,
-                                allow_nt, eff_nt, lt, ts, bar, stg);
+                                allow_nt, eff_nt, lt, ts, bar, stg)) return false;
                         } else {
-                            fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, take, lt, ts, bar, stg);
+                            if (!fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, take, lt, ts, bar, stg)) return false;
                             row_range(take, rb, re);
                             for (uint32_t i = rb; i < re; ++i) {
                                 if (!write_parity_mask || write_parity_mask[written + i] != 0u) {
@@ -5942,12 +6092,12 @@ struct Regime2BTowerLCH32::Impl {
                                                     eff_nt);
                                 }
                             }
-                            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                         }
                     }
                     written += take;
                 }
-                return;
+                return true;
             }
 
             // Spillover LowRate: load K data into slab_a[0..K-1], recover slab_a[K..T-1]
@@ -5955,7 +6105,7 @@ struct Regime2BTowerLCH32::Impl {
             for (uint32_t i = rb; i < re; ++i) {
                 load_or_zero(slab_a + static_cast<size_t>(i) * stride, data_shards.get(i));
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
 
             const uint32_t d = spillover_d;
             if (spillover_mode == PhiLCH32SpilloverMode::Cauchy) {
@@ -5969,7 +6119,7 @@ struct Regime2BTowerLCH32::Impl {
                             dst_row, slab_a + static_cast<size_t>(i) * stride, row_tw[i], stride);
                     }
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             } else {
                 // Static-locator size-T mini-LCH in slab_b
                 row_range(K, rb, re);
@@ -5978,17 +6128,17 @@ struct Regime2BTowerLCH32::Impl {
                     kt->tower32_scale(slab_b + static_cast<size_t>(i) * stride,
                                       slab_a + static_cast<size_t>(i) * stride, tw, stride);
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-                ifft_slab(slab_b, T, 0u, stride, K, lt, ts, bar, stg);
-                formal_deriv_slab(slab_b, T, stride, lt, ts, bar);
-                fft_slab(slab_b, T, 0u, stride, T, lt, ts, bar, stg);
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+                if (!ifft_slab(slab_b, T, 0u, stride, K, lt, ts, bar, stg)) return false;
+                if (!formal_deriv_slab(slab_b, T, stride, lt, ts, bar)) return false;
+                if (!fft_slab(slab_b, T, 0u, stride, T, lt, ts, bar, stg)) return false;
                 row_range(d, rb, re);
                 for (uint32_t j = rb; j < re; ++j) {
                     const Tower32Twiddle tw = make_tower32_twiddle(mini_inv_lam_d[j], alpha, beta);
                     kt->tower32_scale(slab_a + static_cast<size_t>(K + j) * stride,
                                       slab_b + static_cast<size_t>(K + j) * stride, tw, stride);
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             }
 
             // Store spillover parities [K .. K + spillover_count - 1]
@@ -6000,10 +6150,10 @@ struct Regime2BTowerLCH32::Impl {
                                     slab_a + static_cast<size_t>(K + j) * stride, off, len, eff_nt);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
 
             // IFFT_0(slab_a) -> polynomial coeffs[0..K-1], then stream bulk parity blocks
-            ifft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg);
+            if (!ifft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg)) return false;
             for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                 const uint32_t p_base = (blk - 1u) * T;
                 bool need_any = (write_parity_mask == nullptr);
@@ -6014,11 +6164,11 @@ struct Regime2BTowerLCH32::Impl {
                 }
                 if (need_any) {
                     if (can_zc_blk(blk * T) && write_parity_mask == nullptr) {
-                        fft_slab_from_src_to_ptrs(
+                        if (!fft_slab_from_src_to_ptrs(
                             slab_b, slab_a, T, blk * T, stride, parity_shards + p_base, off, T,
-                            allow_nt, eff_nt, lt, ts, bar, stg);
+                            allow_nt, eff_nt, lt, ts, bar, stg)) return false;
                     } else {
-                        fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, T, lt, ts, bar, stg);
+                        if (!fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, T, lt, ts, bar, stg)) return false;
                         row_range(T, rb, re);
                         for (uint32_t i = rb; i < re; ++i) {
                             if (!write_parity_mask || write_parity_mask[p_base + i] != 0u) {
@@ -6027,11 +6177,11 @@ struct Regime2BTowerLCH32::Impl {
                                                 eff_nt);
                             }
                         }
-                        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                     }
                 }
             }
-            return;
+            return true;
         }
 
         // HighRate (Zero-Spillover OR Spillover Block-0 Interpolation!)
@@ -6061,13 +6211,13 @@ struct Regime2BTowerLCH32::Impl {
             }
             if (!any_null && can_zc_blk(blk * T) && take == T) {
                 if (!acc_init) {
-                    ifft_slab_from_ptrs(slab_a, T, blk * T, stride,
-                                        data_shards.sub(pos), d_off, lt, ts, bar, stg);
+                    if (!ifft_slab_from_ptrs(slab_a, T, blk * T, stride,
+                                        data_shards.sub(pos), d_off, lt, ts, bar, stg)) return false;
                     acc_init = true;
                 } else {
-                    ifft_slab_xor_acc_from_ptrs(
+                    if (!ifft_slab_xor_acc_from_ptrs(
                         slab_a, slab_b, T, blk * T, stride,
-                        data_shards.sub(pos), d_off, lt, ts, bar, stg);
+                        data_shards.sub(pos), d_off, lt, ts, bar, stg)) return false;
                 }
             } else {
                 uint8_t* target = acc_init ? slab_b : slab_a;
@@ -6075,12 +6225,12 @@ struct Regime2BTowerLCH32::Impl {
                 for (uint32_t i = rb; i < re; ++i) {
                     load_or_zero(target + static_cast<size_t>(i) * stride, data_shards.get(pos + i));
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                 if (!acc_init) {
-                    ifft_slab(slab_a, T, blk * T, stride, take, lt, ts, bar, stg);
+                    if (!ifft_slab(slab_a, T, blk * T, stride, take, lt, ts, bar, stg)) return false;
                     acc_init = true;
                 } else {
-                    ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, take, lt, ts, bar, stg);
+                    if (!ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, take, lt, ts, bar, stg)) return false;
                 }
             }
             pos += take;
@@ -6092,15 +6242,15 @@ struct Regime2BTowerLCH32::Impl {
                 std::memset(slab_a + static_cast<size_t>(rb) * stride,
                             0, static_cast<size_t>(re - rb) * stride);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
         }
 
         if (!has_spillover) {
             if (can_zc_blk(0u) && write_parity_mask == nullptr) {
-                fft_slab_to_ptrs(slab_a, T, 0u, stride, parity_shards, off, M, allow_nt, eff_nt, lt, ts, bar, stg);
-                return;
+                if (!fft_slab_to_ptrs(slab_a, T, 0u, stride, parity_shards, off, M, allow_nt, eff_nt, lt, ts, bar, stg)) return false;
+                return true;
             }
-            fft_slab(slab_a, T, 0u, stride, M, lt, ts, bar, stg);
+            if (!fft_slab(slab_a, T, 0u, stride, M, lt, ts, bar, stg)) return false;
             row_range(M, rb, re);
             for (uint32_t i = rb; i < re; ++i) {
                 if (!write_parity_mask || write_parity_mask[i] != 0u) {
@@ -6108,12 +6258,12 @@ struct Regime2BTowerLCH32::Impl {
                                     eff_nt);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
         }
 
         // Spillover HighRate: FFT_0(h_later) on ALL T slots -> slab_a = h0[0..T-1]
-        fft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg);
+        if (!fft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg)) return false;
         const uint32_t d = spillover_d;
         // Form discrepancies delta[j] = h0[M + j] ^ u_j into slab_a[M + j] (in-place!)
         row_range(spillover_count, rb, re);
@@ -6129,7 +6279,7 @@ struct Regime2BTowerLCH32::Impl {
                 kt->xor_mem(d_row, p + d_off, stride);
             }
         }
-        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
 
         if (spillover_mode == PhiLCH32SpilloverMode::Cauchy) {
             // For each parity i in [0..M-1]: h0[i] ^= sum_{j=0}^{d-1} C[i][j] * delta[j]
@@ -6144,7 +6294,7 @@ struct Regime2BTowerLCH32::Impl {
                 }
                 store_row_slice(parity_shards[i], h_row, off, len, eff_nt);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
         } else {
             // Static-locator size-T mini-LCH in slab_b:
             //   w[0..M-1] = 0, w[M+j] = delta[j] * mini_lam_surv[j]
@@ -6158,10 +6308,10 @@ struct Regime2BTowerLCH32::Impl {
                     kt->tower32_scale(w_row, slab_a + static_cast<size_t>(i) * stride, tw, stride);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            ifft_slab(slab_b, T, 0u, stride, T, lt, ts, bar, stg);
-            formal_deriv_slab(slab_b, T, stride, lt, ts, bar);
-            fft_slab(slab_b, T, 0u, stride, M, lt, ts, bar, stg);
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!ifft_slab(slab_b, T, 0u, stride, T, lt, ts, bar, stg)) return false;
+            if (!formal_deriv_slab(slab_b, T, stride, lt, ts, bar)) return false;
+            if (!fft_slab(slab_b, T, 0u, stride, M, lt, ts, bar, stg)) return false;
             row_range(M, rb, re);
             for (uint32_t i = rb; i < re; ++i) {
                 if (write_parity_mask && write_parity_mask[i] == 0u) continue;
@@ -6170,11 +6320,12 @@ struct Regime2BTowerLCH32::Impl {
                 kt->tower32_scale_xor(h_row, slab_b + static_cast<size_t>(i) * stride, tw, stride);
                 store_row_slice(parity_shards[i], h_row, off, len, eff_nt);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
         }
+        return true;
     }
 
-    void verify_chunk(R2b32PtrSlice data_shards,
+    [[nodiscard]] bool verify_chunk(R2b32PtrSlice data_shards,
                       R2b32PtrSlice rec_shards,
                       size_t base_off,
                       size_t off,
@@ -6187,7 +6338,7 @@ struct Regime2BTowerLCH32::Impl {
                       uint32_t ts,
                       SpinBarrier* bar,
                       StageCtx stg) const noexcept {
-        if (ts == 1u && mismatch.load(std::memory_order_relaxed) != 0u) return;
+        if (ts == 1u && mismatch.load(std::memory_order_relaxed) != 0u) return true;
         const size_t abs_off = base_off + off;
         const size_t stride = (len < 128u) ? size_t{128u} : len;
         auto row_range = [&](uint32_t total_rows, uint32_t& rb, uint32_t& re) noexcept {
@@ -6217,29 +6368,29 @@ struct Regime2BTowerLCH32::Impl {
             uint32_t rb = 0u, re = 0u;
             if (!has_spillover) {
                 if (can_zc_blk(0u) && K == T) {
-                    ifft_slab_from_ptrs(slab_a, T, 0u, stride, data_shards, abs_off, lt, ts, bar, stg);
+                    if (!ifft_slab_from_ptrs(slab_a, T, 0u, stride, data_shards, abs_off, lt, ts, bar, stg)) return false;
                 } else {
                     row_range(K, rb, re);
                     for (uint32_t i = rb; i < re; ++i) {
                         load_row_slice(slab_a + static_cast<size_t>(i) * stride, data_shards.get(i),
                                        abs_off, len);
                     }
-                    if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-                    ifft_slab(slab_a, T, 0u, stride, K, lt, ts, bar, stg);
+                    if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+                    if (!ifft_slab(slab_a, T, 0u, stride, K, lt, ts, bar, stg)) return false;
                 }
                 uint32_t written = 0u;
                 for (uint32_t blk = 1u; written < M; ++blk) {
                     const uint32_t take = std::min<uint32_t>(T, M - written);
-                    fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, take, lt, ts, bar, stg);
+                    if (!fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, take, lt, ts, bar, stg)) return false;
                     row_range(take, rb, re);
                     for (uint32_t i = rb; i < re; ++i) {
                         cmp_row(slab_b + static_cast<size_t>(i) * stride,
                                 rec_shards.get(written + i));
                     }
-                    if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                    if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                     written += take;
                 }
-                return;
+                return true;
             }
 
             row_range(K, rb, re);
@@ -6247,7 +6398,7 @@ struct Regime2BTowerLCH32::Impl {
                 load_row_slice(slab_a + static_cast<size_t>(i) * stride, data_shards.get(i),
                                abs_off, len);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
 
             const uint32_t d = spillover_d;
             if (spillover_mode == PhiLCH32SpilloverMode::Cauchy) {
@@ -6261,7 +6412,7 @@ struct Regime2BTowerLCH32::Impl {
                             dst_row, slab_a + static_cast<size_t>(i) * stride, row_tw[i], stride);
                     }
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             } else {
                 row_range(K, rb, re);
                 for (uint32_t i = rb; i < re; ++i) {
@@ -6269,17 +6420,17 @@ struct Regime2BTowerLCH32::Impl {
                     kt->tower32_scale(slab_b + static_cast<size_t>(i) * stride,
                                       slab_a + static_cast<size_t>(i) * stride, tw, stride);
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-                ifft_slab(slab_b, T, 0u, stride, K, lt, ts, bar, stg);
-                formal_deriv_slab(slab_b, T, stride, lt, ts, bar);
-                fft_slab(slab_b, T, 0u, stride, T, lt, ts, bar, stg);
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+                if (!ifft_slab(slab_b, T, 0u, stride, K, lt, ts, bar, stg)) return false;
+                if (!formal_deriv_slab(slab_b, T, stride, lt, ts, bar)) return false;
+                if (!fft_slab(slab_b, T, 0u, stride, T, lt, ts, bar, stg)) return false;
                 row_range(d, rb, re);
                 for (uint32_t j = rb; j < re; ++j) {
                     const Tower32Twiddle tw = make_tower32_twiddle(mini_inv_lam_d[j], alpha, beta);
                     kt->tower32_scale(slab_a + static_cast<size_t>(K + j) * stride,
                                       slab_b + static_cast<size_t>(K + j) * stride, tw, stride);
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             }
 
             row_range(spillover_count, rb, re);
@@ -6287,20 +6438,20 @@ struct Regime2BTowerLCH32::Impl {
                 cmp_row(slab_a + static_cast<size_t>(K + j) * stride,
                         rec_shards.get(bulk_r + j));
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
 
-            ifft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg);
+            if (!ifft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg)) return false;
             for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                 const uint32_t p_base = (blk - 1u) * T;
-                fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, T, lt, ts, bar, stg);
+                if (!fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, T, lt, ts, bar, stg)) return false;
                 row_range(T, rb, re);
                 for (uint32_t i = rb; i < re; ++i) {
                     cmp_row(slab_b + static_cast<size_t>(i) * stride,
                             rec_shards.get(p_base + i));
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             }
-            return;
+            return true;
         }
 
         // HighRate verify (with zero-copy Stage-0 ingress matching encode_chunk!)
@@ -6312,13 +6463,13 @@ struct Regime2BTowerLCH32::Impl {
             const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
             if (can_zc_blk(blk * T) && take == T) {
                 if (!acc_init) {
-                    ifft_slab_from_ptrs(slab_a, T, blk * T, stride,
-                                        data_shards.sub(pos), abs_off, lt, ts, bar, stg);
+                    if (!ifft_slab_from_ptrs(slab_a, T, blk * T, stride,
+                                        data_shards.sub(pos), abs_off, lt, ts, bar, stg)) return false;
                     acc_init = true;
                 } else {
-                    ifft_slab_xor_acc_from_ptrs(
+                    if (!ifft_slab_xor_acc_from_ptrs(
                         slab_a, slab_b, T, blk * T, stride,
-                        data_shards.sub(pos), abs_off, lt, ts, bar, stg);
+                        data_shards.sub(pos), abs_off, lt, ts, bar, stg)) return false;
                 }
             } else {
                 uint8_t* target = acc_init ? slab_b : slab_a;
@@ -6327,12 +6478,12 @@ struct Regime2BTowerLCH32::Impl {
                     load_row_slice(target + static_cast<size_t>(i) * stride,
                                    data_shards.get(pos + i), abs_off, len);
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                 if (!acc_init) {
-                    ifft_slab(slab_a, T, blk * T, stride, take, lt, ts, bar, stg);
+                    if (!ifft_slab(slab_a, T, blk * T, stride, take, lt, ts, bar, stg)) return false;
                     acc_init = true;
                 } else {
-                    ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, take, lt, ts, bar, stg);
+                    if (!ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, take, lt, ts, bar, stg)) return false;
                 }
             }
             pos += take;
@@ -6344,20 +6495,20 @@ struct Regime2BTowerLCH32::Impl {
                 std::memset(slab_a + static_cast<size_t>(rb) * stride,
                             0, static_cast<size_t>(re - rb) * stride);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
         }
 
         if (!has_spillover) {
-            fft_slab(slab_a, T, 0u, stride, M, lt, ts, bar, stg);
+            if (!fft_slab(slab_a, T, 0u, stride, M, lt, ts, bar, stg)) return false;
             row_range(M, rb, re);
             for (uint32_t i = rb; i < re; ++i) {
                 cmp_row(slab_a + static_cast<size_t>(i) * stride, rec_shards.get(i));
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
         }
 
-        fft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg);
+        if (!fft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg)) return false;
         const uint32_t d = spillover_d;
         row_range(spillover_count, rb, re);
         for (uint32_t j = rb; j < re; ++j) {
@@ -6371,7 +6522,7 @@ struct Regime2BTowerLCH32::Impl {
                 kt->xor_mem(d_row, p + abs_off, stride);
             }
         }
-        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
 
         if (spillover_mode == PhiLCH32SpilloverMode::Cauchy) {
             row_range(M, rb, re);
@@ -6384,7 +6535,7 @@ struct Regime2BTowerLCH32::Impl {
                 }
                 cmp_row(h_row, rec_shards.get(i));
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
         } else {
             row_range(T, rb, re);
             for (uint32_t i = rb; i < re; ++i) {
@@ -6396,10 +6547,10 @@ struct Regime2BTowerLCH32::Impl {
                     kt->tower32_scale(w_row, slab_a + static_cast<size_t>(i) * stride, tw, stride);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            ifft_slab(slab_b, T, 0u, stride, T, lt, ts, bar, stg);
-            formal_deriv_slab(slab_b, T, stride, lt, ts, bar);
-            fft_slab(slab_b, T, 0u, stride, M, lt, ts, bar, stg);
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!ifft_slab(slab_b, T, 0u, stride, T, lt, ts, bar, stg)) return false;
+            if (!formal_deriv_slab(slab_b, T, stride, lt, ts, bar)) return false;
+            if (!fft_slab(slab_b, T, 0u, stride, M, lt, ts, bar, stg)) return false;
             row_range(M, rb, re);
             for (uint32_t i = rb; i < re; ++i) {
                 uint8_t* h_row = slab_a + static_cast<size_t>(i) * stride;
@@ -6407,8 +6558,9 @@ struct Regime2BTowerLCH32::Impl {
                 kt->tower32_scale_xor(h_row, slab_b + static_cast<size_t>(i) * stride, tw, stride);
                 cmp_row(h_row, rec_shards.get(i));
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
         }
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -6653,29 +6805,37 @@ struct Regime2BTowerLCH32::Impl {
     // Helper: accumulate `k_out` (1..4) weighted outputs using LinTw32 (GFNI) or Tower32Twiddle (portable).
     // `srcs[j]` MUST already be shifted to tile offset; writes `out_dsts[d][0 .. len)`.
     template <size_t WCap>
-    inline void accum_fewloss_weights(uint32_t k_out,
-                                      uint8_t* const* out_dsts,
-                                      const uint8_t* const* srcs,
-                                      uint32_t (*w_u32)[WCap],
-                                      uint32_t cnt,
-                                      size_t len,
-                                      bool first_batch) const noexcept {
+    CHEETAH_NOINLINE void accum_fewloss_weights_lin(uint32_t k_out,
+                                                    uint8_t* const* out_dsts,
+                                                    const uint8_t* const* srcs,
+                                                    const uint32_t (*w_u32)[WCap],
+                                                    uint32_t cnt,
+                                                    size_t len,
+                                                    bool first_batch) const noexcept {
         constexpr uint32_t kSub = 16u;
-        if (kt->loc_ops != nullptr) {
-            alignas(64) r2b32::LinTw32 ltw[4][kSub];
-            const r2b32::LinTw32* ltw_ptrs[4] = {ltw[0], ltw[1], ltw[2], ltw[3]};
-            for (uint32_t base = 0u; base < cnt; base += kSub) {
-                const uint32_t cur = std::min<uint32_t>(kSub, cnt - base);
-                const bool fb = first_batch && (base == 0u);
-                for (uint32_t d = 0u; d < k_out; ++d) {
-                    for (uint32_t i = 0u; i < cur; ++i) {
-                        ltw[d][i] = make_lin_tw32_fast(w_u32[d][base + i]);
-                    }
+        alignas(64) r2b32::LinTw32 ltw[4][kSub];
+        const r2b32::LinTw32* ltw_ptrs[4] = {ltw[0], ltw[1], ltw[2], ltw[3]};
+        for (uint32_t base = 0u; base < cnt; base += kSub) {
+            const uint32_t cur = std::min<uint32_t>(kSub, cnt - base);
+            const bool fb = first_batch && (base == 0u);
+            for (uint32_t d = 0u; d < k_out; ++d) {
+                for (uint32_t i = 0u; i < cur; ++i) {
+                    ltw[d][i] = make_lin_tw32_fast(w_u32[d][base + i]);
                 }
-                accum_fewloss_lin_precomp(k_out, out_dsts, srcs + base, ltw_ptrs, cur, len, fb, false);
             }
-            return;
+            accum_fewloss_lin_precomp(k_out, out_dsts, srcs + base, ltw_ptrs, cur, len, fb, false);
         }
+    }
+
+    template <size_t WCap>
+    CHEETAH_NOINLINE void accum_fewloss_weights_gen(uint32_t k_out,
+                                                    uint8_t* const* out_dsts,
+                                                    const uint8_t* const* srcs,
+                                                    const uint32_t (*w_u32)[WCap],
+                                                    uint32_t cnt,
+                                                    size_t len,
+                                                    bool first_batch) const noexcept {
+        constexpr uint32_t kSub = 16u;
         Tower32Twiddle tw_batch[4][kSub];
         for (uint32_t base = 0u; base < cnt; base += kSub) {
             const uint32_t cur = std::min<uint32_t>(kSub, cnt - base);
@@ -6697,6 +6857,21 @@ struct Regime2BTowerLCH32::Impl {
                 kt->bary32_accum_4(out_dsts, srcs + base, tw_batch[0], tw_batch[1], tw_batch[2], tw_batch[3],
                                    cur, 0u, len, fb, false);
             }
+        }
+    }
+
+    template <size_t WCap>
+    inline void accum_fewloss_weights(uint32_t k_out,
+                                      uint8_t* const* out_dsts,
+                                      const uint8_t* const* srcs,
+                                      const uint32_t (*w_u32)[WCap],
+                                      uint32_t cnt,
+                                      size_t len,
+                                      bool first_batch) const noexcept {
+        if (kt->loc_ops != nullptr) {
+            accum_fewloss_weights_lin(k_out, out_dsts, srcs, w_u32, cnt, len, first_batch);
+        } else {
+            accum_fewloss_weights_gen(k_out, out_dsts, srcs, w_u32, cnt, len, first_batch);
         }
     }
 
@@ -6945,41 +7120,19 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    CHEETAH_NOINLINE void dual_lagrange_run_slice(const DualLagCtx& ctx,
-                                                  uint32_t slot_begin,
-                                                  uint32_t slot_end,
-                                                  size_t off,
-                                                  size_t len,
-                                                  uint8_t* const* out_dsts,
-                                                  uint8_t* stag_base,
-                                                  size_t wire_tail = 0u,
-                                                  uint8_t (*in_pkts_a)[128] = nullptr,
-                                                  uint8_t (*in_pkts_b)[128] = nullptr) const noexcept {
+    CHEETAH_NOINLINE void dual_lagrange_run_slice_gf16(const DualLagCtx& ctx,
+                                                       uint32_t slot_begin,
+                                                       uint32_t slot_end,
+                                                       size_t off,
+                                                       size_t len,
+                                                       uint8_t* const* out_dsts,
+                                                       uint8_t* stag_base,
+                                                       size_t wire_tail,
+                                                       uint8_t (*in_pkts_a)[128],
+                                                       uint8_t (*in_pkts_b)[128]) const noexcept {
         const uint32_t e = ctx.e;
         const uint32_t out_cnt = ctx.out_cnt;
-        if (e == 1u) {
-            constexpr uint32_t kBatch = 32u;
-            const uint8_t* srcs[kBatch]{};
-            bool first_batch = true;
-            uint32_t cnt = 0u;
-            for (uint32_t slot = slot_begin; slot < slot_end; ++slot) {
-                if (ctx.erased_mask[slot] != 0u) continue;
-                srcs[cnt++] = ctx.shards[slot] + off;
-                if (cnt == kBatch) {
-                    accum_xor_batch(out_dsts[0], srcs, cnt, len, first_batch);
-                    first_batch = false;
-                    cnt = 0u;
-                }
-            }
-            if (cnt > 0u) {
-                accum_xor_batch(out_dsts[0], srcs, cnt, len, first_batch);
-                first_batch = false;
-            }
-            if (first_batch) std::memset(out_dsts[0], 0, len);
-            return;
-        }
-
-        if (ctx.use_gf16_vander) {
+        {
             // Only sub-tile by 128 B when unstaged AND out_cnt < e (where len <= 1024 anyway);
             // when out_cnt == e, stream the full 64 KiB tile in ONE pass into out_dsts!
             const bool use_stag = (stag_base != nullptr);
@@ -7083,7 +7236,44 @@ struct Regime2BTowerLCH32::Impl {
             }
             return;
         }
+    }
 
+    CHEETAH_NOINLINE void dual_lagrange_run_slice_e1(const DualLagCtx& ctx,
+                                                     uint32_t slot_begin,
+                                                     uint32_t slot_end,
+                                                     size_t off,
+                                                     size_t len,
+                                                     uint8_t* const* out_dsts) const noexcept {
+        constexpr uint32_t kBatch = 32u;
+        const uint8_t* srcs[kBatch]{};
+        bool first_batch = true;
+        uint32_t cnt = 0u;
+        for (uint32_t slot = slot_begin; slot < slot_end; ++slot) {
+            if (ctx.erased_mask[slot] != 0u) continue;
+            srcs[cnt++] = ctx.shards[slot] + off;
+            if (cnt == kBatch) {
+                accum_xor_batch(out_dsts[0], srcs, cnt, len, first_batch);
+                first_batch = false;
+                cnt = 0u;
+            }
+        }
+        if (cnt > 0u) {
+            accum_xor_batch(out_dsts[0], srcs, cnt, len, first_batch);
+            first_batch = false;
+        }
+        if (first_batch) std::memset(out_dsts[0], 0, len);
+    }
+
+    CHEETAH_NOINLINE void dual_lagrange_run_slice_gf32(const DualLagCtx& ctx,
+                                                       uint32_t slot_begin,
+                                                       uint32_t slot_end,
+                                                       size_t off,
+                                                       size_t len,
+                                                       uint8_t* const* out_dsts,
+                                                       size_t wire_tail,
+                                                       uint8_t (*in_pkts_a)[128]) const noexcept {
+        const uint32_t e = ctx.e;
+        const uint32_t out_cnt = ctx.out_cnt;
         // General GF(2^32) Lagrange fallback
         constexpr uint32_t kBatch = 16u;
         const uint32_t b_cap = (wire_tail > 0u) ? uint32_t{2u} : kBatch;
@@ -7168,6 +7358,27 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
+    inline void dual_lagrange_run_slice(const DualLagCtx& ctx,
+                                        uint32_t slot_begin,
+                                        uint32_t slot_end,
+                                        size_t off,
+                                        size_t len,
+                                        uint8_t* const* out_dsts,
+                                        uint8_t* stag_base,
+                                        size_t wire_tail = 0u,
+                                        uint8_t (*in_pkts_a)[128] = nullptr,
+                                        uint8_t (*in_pkts_b)[128] = nullptr) const noexcept {
+        if (ctx.e == 1u) {
+            dual_lagrange_run_slice_e1(ctx, slot_begin, slot_end, off, len, out_dsts);
+        } else if (ctx.use_gf16_vander) {
+            dual_lagrange_run_slice_gf16(ctx, slot_begin, slot_end, off, len, out_dsts, stag_base,
+                                         wire_tail, in_pkts_a, in_pkts_b);
+        } else {
+            dual_lagrange_run_slice_gf32(ctx, slot_begin, slot_end, off, len, out_dsts,
+                                         wire_tail, in_pkts_a);
+        }
+    }
+
     CHEETAH_NOINLINE void dual_lagrange_run_tail(const DualLagCtx& ctx,
                                                  size_t bulk_bytes,
                                                  size_t tail_rem,
@@ -7185,20 +7396,20 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    CHEETAH_NOINLINE void decode_dual_lagrange(uint8_t* const* shards,
-                                               const uint8_t* erased_mask,
-                                               DecodeMode mode,
-                                               uint32_t erased_data,
-                                               uint32_t total_erased,
-                                               size_t shard_bytes,
-                                               const WsLayout& ws,
-                                               PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_dual_lagrange(uint8_t* const* shards,
+                                                             const uint8_t* erased_mask,
+                                                             DecodeMode mode,
+                                                             uint32_t erased_data,
+                                                             uint32_t total_erased,
+                                                             size_t shard_bytes,
+                                                             const WsLayout& ws,
+                                                             PinnedThreadPool* pool) const noexcept {
         static_assert(sizeof(DualLagCtx) <= 256u * sizeof(uint32_t), "DualLagCtx fits in loc_scratch");
         uint32_t* scr_mem = (ws.loc_scratch != nullptr) ? ws.loc_scratch : ws.loc_aux;
-        if (scr_mem == nullptr) return;
+        if (scr_mem == nullptr) return false;
         DualLagCtx& ctx = *new (static_cast<void*>(scr_mem)) DualLagCtx{};
         dual_lagrange_setup(ctx, shards, erased_mask, mode, erased_data, total_erased);
-        if (ctx.out_cnt == 0u) return;
+        if (ctx.out_cnt == 0u) return true;
 
         uint8_t* tail_scr =
             (ws.loc_roots != nullptr && ws.loc_roots != scr_mem)
@@ -7226,26 +7437,31 @@ struct Regime2BTowerLCH32::Impl {
             const size_t stag_per_t = size_t{64u} + static_cast<size_t>(e) * (tile_bytes + size_t{128u});
             const bool can_stag_mt = ctx.use_gf16_vander && ws.slabs_base != nullptr &&
                                      static_cast<size_t>(n_threads) * stag_per_t <= ws_slab_total;
-            r2b32_pool_dispatch_chunks(
-                pool, n_tiles, [&](const ThreadContext& tctx, size_t tb, size_t te) {
-                    uint8_t* stag = can_stag_mt
-                                        ? (ws.slabs_base + static_cast<size_t>(tctx.global_tid) * stag_per_t)
-                                        : nullptr;
-                    for (size_t ti = tb; ti < te; ++ti) {
-                        const size_t off = ti * tile_bytes;
-                        const size_t len = std::min<size_t>(tile_bytes, bulk_bytes - off);
-                        uint8_t* dst_t[4]{};
-                        for (uint32_t d = 0u; d < out_cnt; ++d) dst_t[d] = shards[ctx.unk_slots[d]] + off;
-                        dual_lagrange_run_slice(ctx, 0u, N, off, len, dst_t, stag);
-                    }
-                });
+            if (!r2b32_pool_dispatch_chunks(
+                    pool, n_tiles, [&](const ThreadContext& tctx, size_t tb, size_t te) noexcept {
+                        uint8_t* stag = can_stag_mt
+                                            ? (ws.slabs_base + static_cast<size_t>(tctx.global_tid) * stag_per_t)
+                                            : nullptr;
+                        for (size_t ti = tb; ti < te; ++ti) {
+                            const size_t off = ti * tile_bytes;
+                            const size_t len = std::min<size_t>(tile_bytes, bulk_bytes - off);
+                            uint8_t* dst_t[4]{};
+                            for (uint32_t d = 0u; d < out_cnt; ++d) dst_t[d] = shards[ctx.unk_slots[d]] + off;
+                            dual_lagrange_run_slice(ctx, 0u, N, off, len, dst_t, stag);
+                        }
+                    })) {
+                return false;
+            }
             dual_lagrange_run_tail(ctx, bulk_bytes, tail_rem, tail_scr);
-            return;
+            return true;
         }
 
-        decode_dual_lagrange_worker_tiles(ctx, shards, bulk_bytes, tile_bytes, n_tiles,
-                                          ws.slabs_base, ws_slab_total, n_threads, pool);
+        if (!decode_dual_lagrange_worker_tiles(ctx, shards, bulk_bytes, tile_bytes, n_tiles,
+                                               ws.slabs_base, ws_slab_total, n_threads, pool)) {
+            return false;
+        }
         dual_lagrange_run_tail(ctx, bulk_bytes, tail_rem, tail_scr);
+        return true;
     }
 
     struct DualLagWorkArgs {
@@ -7259,17 +7475,17 @@ struct Regime2BTowerLCH32::Impl {
         size_t workers;
     };
 
-    CHEETAH_NOINLINE void dispatch_dual_lag_workers_mt(const DualLagCtx& ctx,
-                                                       uint8_t* slabs_base,
-                                                       size_t off,
-                                                       size_t len,
-                                                       size_t slot_stride,
-                                                       size_t per_worker,
-                                                       size_t workers,
-                                                       PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool dispatch_dual_lag_workers_mt(const DualLagCtx& ctx,
+                                                                     uint8_t* slabs_base,
+                                                                     size_t off,
+                                                                     size_t len,
+                                                                     size_t slot_stride,
+                                                                     size_t per_worker,
+                                                                     size_t workers,
+                                                                     PinnedThreadPool* pool) const noexcept {
         const DualLagWorkArgs dw{this, &ctx, slabs_base, off, len, slot_stride, per_worker, workers};
-        r2b32_pool_dispatch_chunks(
-            pool, workers, [&dw](const ThreadContext&, size_t wb, size_t we) {
+        return r2b32_pool_dispatch_chunks(
+            pool, workers, [&dw](const ThreadContext&, size_t wb, size_t we) noexcept {
                 const uint32_t N_tot = dw.self->N;
                 const uint32_t out_cnt = dw.ctx->out_cnt;
                 for (size_t wid = wb; wid < we; ++wid) {
@@ -7283,15 +7499,15 @@ struct Regime2BTowerLCH32::Impl {
             });
     }
 
-    CHEETAH_NOINLINE void decode_dual_lagrange_worker_tiles(const DualLagCtx& ctx,
-                                                            uint8_t* const* shards,
-                                                            size_t bulk_bytes,
-                                                            size_t tile_bytes,
-                                                            size_t n_tiles,
-                                                            uint8_t* slabs_base,
-                                                            size_t ws_slab_total,
-                                                            uint32_t n_threads,
-                                                            PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_dual_lagrange_worker_tiles(const DualLagCtx& ctx,
+                                                                          uint8_t* const* shards,
+                                                                          size_t bulk_bytes,
+                                                                          size_t tile_bytes,
+                                                                          size_t n_tiles,
+                                                                          uint8_t* slabs_base,
+                                                                          size_t ws_slab_total,
+                                                                          uint32_t n_threads,
+                                                                          PinnedThreadPool* pool) const noexcept {
         const uint32_t e = ctx.e;
         const uint32_t out_cnt = ctx.out_cnt;
         for (size_t ti = 0u; ti < n_tiles; ++ti) {
@@ -7316,8 +7532,10 @@ struct Regime2BTowerLCH32::Impl {
                                     : nullptr;
                 dual_lagrange_run_slice(ctx, 0u, N, off, len, dst_t, stag);
             } else {
-                dispatch_dual_lag_workers_mt(ctx, slabs_base, off, len, slot_stride, per_worker,
-                                             workers, pool);
+                if (!dispatch_dual_lag_workers_mt(ctx, slabs_base, off, len, slot_stride, per_worker,
+                                                  workers, pool)) {
+                    return false;
+                }
                 for (uint32_t d = 0u; d < out_cnt; ++d) {
                     uint8_t* dst = shards[ctx.unk_slots[d]] + off;
                     kt->copy_mem(dst, slabs_base + d * slot_stride, len);
@@ -7327,6 +7545,7 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
         }
+        return true;
     }
 
     struct BarySubCtx {
@@ -7712,17 +7931,17 @@ struct Regime2BTowerLCH32::Impl {
         bool can_stag;
     };
 
-    CHEETAH_NOINLINE void dispatch_bary_sub16_tiles_mt(const BarySubCtx& ctx,
-                                                       uint8_t* const* shards,
-                                                       const uint32_t* erased_data_slots,
-                                                       uint32_t e,
-                                                       size_t bulk_bytes,
-                                                       size_t tile_bytes,
-                                                       size_t n_tiles,
-                                                       uint8_t* slabs_base,
-                                                       size_t ws_slab_total,
-                                                       uint32_t n_threads,
-                                                       PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool dispatch_bary_sub16_tiles_mt(const BarySubCtx& ctx,
+                                                                     uint8_t* const* shards,
+                                                                     const uint32_t* erased_data_slots,
+                                                                     uint32_t e,
+                                                                     size_t bulk_bytes,
+                                                                     size_t tile_bytes,
+                                                                     size_t n_tiles,
+                                                                     uint8_t* slabs_base,
+                                                                     size_t ws_slab_total,
+                                                                     uint32_t n_threads,
+                                                                     PinnedThreadPool* pool) const noexcept {
         const size_t stag_per_t = size_t{64u} + static_cast<size_t>(e) * (tile_bytes + size_t{128u});
         const bool can_stag_mt = (slabs_base != nullptr) &&
                                  static_cast<size_t>(n_threads) * stag_per_t <= ws_slab_total;
@@ -7730,8 +7949,8 @@ struct Regime2BTowerLCH32::Impl {
             this, &ctx, shards, erased_data_slots, slabs_base,
             bulk_bytes, tile_bytes, stag_per_t, 0u, e, can_stag_mt
         };
-        r2b32_pool_dispatch_chunks(
-            pool, n_tiles, [&ba](const ThreadContext& tctx, size_t tb, size_t te) {
+        return r2b32_pool_dispatch_chunks(
+            pool, n_tiles, [&ba](const ThreadContext& tctx, size_t tb, size_t te) noexcept {
                 uint8_t* stag = ba.can_stag
                                     ? (ba.slabs_base + static_cast<size_t>(tctx.global_tid) * ba.stride_or_stag)
                                     : nullptr;
@@ -7745,21 +7964,21 @@ struct Regime2BTowerLCH32::Impl {
             });
     }
 
-    CHEETAH_NOINLINE void dispatch_bary_sub16_workers_mt(const BarySubCtx& ctx,
-                                                         uint32_t e,
-                                                         uint8_t* slabs_base,
-                                                         size_t off,
-                                                         size_t len,
-                                                         size_t slot_stride,
-                                                         size_t per_worker,
-                                                         size_t workers,
-                                                         PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool dispatch_bary_sub16_workers_mt(const BarySubCtx& ctx,
+                                                                       uint32_t e,
+                                                                       uint8_t* slabs_base,
+                                                                       size_t off,
+                                                                       size_t len,
+                                                                       size_t slot_stride,
+                                                                       size_t per_worker,
+                                                                       size_t workers,
+                                                                       PinnedThreadPool* pool) const noexcept {
         const BarySubDispArgs ba{
             this, &ctx, nullptr, nullptr, slabs_base,
             off, len, slot_stride, per_worker, e, false
         };
-        r2b32_pool_dispatch_chunks(
-            pool, workers, [&ba, workers](const ThreadContext&, size_t wb, size_t we) {
+        return r2b32_pool_dispatch_chunks(
+            pool, workers, [&ba, workers](const ThreadContext&, size_t wb, size_t we) noexcept {
                 const uint32_t K_tot = ba.self->K;
                 for (size_t wid = wb; wid < we; ++wid) {
                     const uint32_t kb = static_cast<uint32_t>((static_cast<uint64_t>(K_tot) * wid) / workers);
@@ -7773,61 +7992,63 @@ struct Regime2BTowerLCH32::Impl {
             });
     }
 
-    CHEETAH_NOINLINE void decode_barycentric_sub16(uint8_t* const* shards,
-                                                   const uint8_t* erased_mask,
-                                                   const uint32_t* erased_data_slots,
-                                                   uint32_t e,
-                                                   size_t bulk_bytes,
-                                                   size_t tail_rem,
-                                                   const WsLayout& ws,
-                                                   PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_barycentric_sub16(uint8_t* const* shards,
+                                                                 const uint8_t* erased_mask,
+                                                                 const uint32_t* erased_data_slots,
+                                                                 uint32_t e,
+                                                                 size_t bulk_bytes,
+                                                                 size_t tail_rem,
+                                                                 const WsLayout& ws,
+                                                                 PinnedThreadPool* pool) const noexcept {
         const uint32_t n_threads = (pool != nullptr) ? pool->num_threads() : 1u;
         const size_t ws_slab_total = ws.num_slabs * size_t{2u} * ws.slab_bytes;
-        if (true) {
-            static_assert(sizeof(BarySubCtx) <= 256u * sizeof(uint32_t), "BarySubCtx fits in loc_scratch");
-            if (ws.loc_scratch == nullptr) return;
-            BarySubCtx& ctx = *new (static_cast<void*>(ws.loc_scratch)) BarySubCtx{};
-            bary_sub_setup(ctx, shards, erased_mask, erased_data_slots, e);
-            uint8_t* tail_scr =
-                (ws.loc_roots != nullptr && ws.loc_roots != ws.loc_scratch)
-                    ? reinterpret_cast<uint8_t*>(ws.loc_roots)
-                    : ws.slabs_base;
+        static_assert(sizeof(BarySubCtx) <= 256u * sizeof(uint32_t), "BarySubCtx fits in loc_scratch");
+        if (ws.loc_scratch == nullptr) return false;
+        BarySubCtx& ctx = *new (static_cast<void*>(ws.loc_scratch)) BarySubCtx{};
+        bary_sub_setup(ctx, shards, erased_mask, erased_data_slots, e);
+        uint8_t* tail_scr =
+            (ws.loc_roots != nullptr && ws.loc_roots != ws.loc_scratch)
+                ? reinterpret_cast<uint8_t*>(ws.loc_roots)
+                : ws.slabs_base;
 
-            size_t tile_bytes = size_t{65536u};
-            if (n_threads > 1u && bulk_bytes >= size_t{4096u}) {
-                const size_t par_tile = std::max<size_t>(
-                    size_t{4096u}, ((bulk_bytes / static_cast<size_t>(n_threads)) & ~size_t(127u)));
-                tile_bytes = std::min<size_t>(tile_bytes, par_tile);
-            }
-            tile_bytes = (bulk_bytes > 0u) ? std::min<size_t>(tile_bytes, bulk_bytes) : size_t{128u};
-            const size_t n_tiles = (bulk_bytes > 0u) ? ceil_div_sz(bulk_bytes, tile_bytes) : size_t{0u};
-
-            if (n_threads > 1u && n_tiles >= n_threads) {
-                dispatch_bary_sub16_tiles_mt(ctx, shards, erased_data_slots, e, bulk_bytes,
-                                             tile_bytes, n_tiles, ws.slabs_base, ws_slab_total,
-                                             n_threads, pool);
-                bary_sub_run_tail(ctx, bulk_bytes, tail_rem, tail_scr);
-                return;
-            }
-            run_bary_sub16_tiles_loop(ctx, shards, erased_data_slots, e, bulk_bytes,
-                                      tile_bytes, n_tiles, ws.slabs_base, ws_slab_total,
-                                      n_threads, pool);
-            bary_sub_run_tail(ctx, bulk_bytes, tail_rem, tail_scr);
-            return;
+        size_t tile_bytes = size_t{65536u};
+        if (n_threads > 1u && bulk_bytes >= size_t{4096u}) {
+            const size_t par_tile = std::max<size_t>(
+                size_t{4096u}, ((bulk_bytes / static_cast<size_t>(n_threads)) & ~size_t(127u)));
+            tile_bytes = std::min<size_t>(tile_bytes, par_tile);
         }
+        tile_bytes = (bulk_bytes > 0u) ? std::min<size_t>(tile_bytes, bulk_bytes) : size_t{128u};
+        const size_t n_tiles = (bulk_bytes > 0u) ? ceil_div_sz(bulk_bytes, tile_bytes) : size_t{0u};
+
+        if (n_threads > 1u && n_tiles >= n_threads) {
+            if (!dispatch_bary_sub16_tiles_mt(ctx, shards, erased_data_slots, e, bulk_bytes,
+                                              tile_bytes, n_tiles, ws.slabs_base, ws_slab_total,
+                                              n_threads, pool)) {
+                return false;
+            }
+            bary_sub_run_tail(ctx, bulk_bytes, tail_rem, tail_scr);
+            return true;
+        }
+        if (!run_bary_sub16_tiles_loop(ctx, shards, erased_data_slots, e, bulk_bytes,
+                                       tile_bytes, n_tiles, ws.slabs_base, ws_slab_total,
+                                       n_threads, pool)) {
+            return false;
+        }
+        bary_sub_run_tail(ctx, bulk_bytes, tail_rem, tail_scr);
+        return true;
     }
 
-    CHEETAH_NOINLINE void run_bary_sub16_tiles_loop(const BarySubCtx& ctx,
-                                                    uint8_t* const* shards,
-                                                    const uint32_t* erased_data_slots,
-                                                    uint32_t e,
-                                                    size_t bulk_bytes,
-                                                    size_t tile_bytes,
-                                                    size_t n_tiles,
-                                                    uint8_t* slabs_base,
-                                                    size_t ws_slab_total,
-                                                    uint32_t n_threads,
-                                                    PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool run_bary_sub16_tiles_loop(const BarySubCtx& ctx,
+                                                                  uint8_t* const* shards,
+                                                                  const uint32_t* erased_data_slots,
+                                                                  uint32_t e,
+                                                                  size_t bulk_bytes,
+                                                                  size_t tile_bytes,
+                                                                  size_t n_tiles,
+                                                                  uint8_t* slabs_base,
+                                                                  size_t ws_slab_total,
+                                                                  uint32_t n_threads,
+                                                                  PinnedThreadPool* pool) const noexcept {
         for (size_t ti = 0u; ti < n_tiles; ++ti) {
             const size_t off = ti * tile_bytes;
             const size_t len = std::min<size_t>(tile_bytes, bulk_bytes - off);
@@ -7850,8 +8071,10 @@ struct Regime2BTowerLCH32::Impl {
                                     : nullptr;
                 bary_sub_run_slice(ctx, 0u, K, true, off, len, dst_t, stag);
             } else {
-                dispatch_bary_sub16_workers_mt(ctx, e, slabs_base, off, len, slot_stride,
-                                               per_worker, workers, pool);
+                if (!dispatch_bary_sub16_workers_mt(ctx, e, slabs_base, off, len, slot_stride,
+                                                    per_worker, workers, pool)) {
+                    return false;
+                }
                 for (uint32_t d = 0u; d < e; ++d) {
                     uint8_t* dst = shards[erased_data_slots[d]] + off;
                     kt->copy_mem(dst, slabs_base + d * slot_stride, len);
@@ -7861,6 +8084,7 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
         }
+        return true;
     }
 
     struct BaryGenDispArgs {
@@ -7877,18 +8101,18 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t e;
     };
 
-    CHEETAH_NOINLINE void dispatch_bary_gen32_tiles_mt(const BaryGenCtx& gctx,
-                                                       uint8_t* const* shards,
-                                                       const uint32_t* erased_data_slots,
-                                                       uint32_t e,
-                                                       size_t bulk_bytes,
-                                                       size_t n_tiles,
-                                                       PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool dispatch_bary_gen32_tiles_mt(const BaryGenCtx& gctx,
+                                                                     uint8_t* const* shards,
+                                                                     const uint32_t* erased_data_slots,
+                                                                     uint32_t e,
+                                                                     size_t bulk_bytes,
+                                                                     size_t n_tiles,
+                                                                     PinnedThreadPool* pool) const noexcept {
         const BaryGenDispArgs ga{
             this, &gctx, shards, erased_data_slots, nullptr, bulk_bytes, 4096u, 0u, 0u, 0u, e
         };
-        r2b32_pool_dispatch_chunks(
-            pool, n_tiles, [&ga](const ThreadContext&, size_t tb, size_t te) {
+        return r2b32_pool_dispatch_chunks(
+            pool, n_tiles, [&ga](const ThreadContext&, size_t tb, size_t te) noexcept {
                 for (size_t ti = tb; ti < te; ++ti) {
                     const size_t off = ti * size_t{4096u};
                     const size_t len = std::min<size_t>(size_t{4096u}, ga.bulk_or_off - off);
@@ -7899,20 +8123,20 @@ struct Regime2BTowerLCH32::Impl {
             });
     }
 
-    CHEETAH_NOINLINE void dispatch_bary_gen32_workers_mt(const BaryGenCtx& gctx,
-                                                         uint32_t e,
-                                                         uint8_t* slabs_base,
-                                                         size_t off,
-                                                         size_t len,
-                                                         size_t slot_stride,
-                                                         size_t per_worker,
-                                                         size_t workers,
-                                                         PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool dispatch_bary_gen32_workers_mt(const BaryGenCtx& gctx,
+                                                                       uint32_t e,
+                                                                       uint8_t* slabs_base,
+                                                                       size_t off,
+                                                                       size_t len,
+                                                                       size_t slot_stride,
+                                                                       size_t per_worker,
+                                                                       size_t workers,
+                                                                       PinnedThreadPool* pool) const noexcept {
         const BaryGenDispArgs ga{
             this, &gctx, nullptr, nullptr, slabs_base, off, len, slot_stride, per_worker, workers, e
         };
-        r2b32_pool_dispatch_chunks(
-            pool, workers, [&ga](const ThreadContext&, size_t wb, size_t we) {
+        return r2b32_pool_dispatch_chunks(
+            pool, workers, [&ga](const ThreadContext&, size_t wb, size_t we) noexcept {
                 const uint32_t K_tot = ga.self->K;
                 for (size_t wid = wb; wid < we; ++wid) {
                     const uint32_t kb = static_cast<uint32_t>((static_cast<uint64_t>(K_tot) * wid) / ga.workers);
@@ -7926,27 +8150,29 @@ struct Regime2BTowerLCH32::Impl {
             });
     }
 
-    CHEETAH_NOINLINE void decode_barycentric_gen32(uint8_t* const* shards,
-                                                   const uint8_t* erased_mask,
-                                                   const uint32_t* erased_data_slots,
-                                                   uint32_t e,
-                                                   size_t bulk_bytes,
-                                                   size_t tail_rem,
-                                                   const WsLayout& ws,
-                                                   PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_barycentric_gen32(uint8_t* const* shards,
+                                                                 const uint8_t* erased_mask,
+                                                                 const uint32_t* erased_data_slots,
+                                                                 uint32_t e,
+                                                                 size_t bulk_bytes,
+                                                                 size_t tail_rem,
+                                                                 const WsLayout& ws,
+                                                                 PinnedThreadPool* pool) const noexcept {
         const uint32_t n_threads = (pool != nullptr) ? pool->num_threads() : 1u;
         const size_t ws_slab_total = ws.num_slabs * size_t{2u} * ws.slab_bytes;
         static_assert(sizeof(BaryGenCtx) <= 256u * sizeof(uint32_t), "BaryGenCtx fits in loc_roots");
-        if (ws.loc_roots == nullptr) return;
+        if (ws.loc_roots == nullptr) return false;
         BaryGenCtx& gctx = *new (static_cast<void*>(ws.loc_roots)) BaryGenCtx{};
         bary_gen_setup(gctx, shards, erased_mask, erased_data_slots, e);
 
         constexpr size_t kBaryTile = 4096u;
         const size_t n_tiles = (bulk_bytes > 0u) ? ceil_div_sz(bulk_bytes, kBaryTile) : size_t{0u};
         if (n_threads > 1u && n_tiles >= n_threads) {
-            dispatch_bary_gen32_tiles_mt(gctx, shards, erased_data_slots, e, bulk_bytes, n_tiles, pool);
+            if (!dispatch_bary_gen32_tiles_mt(gctx, shards, erased_data_slots, e, bulk_bytes, n_tiles, pool)) {
+                return false;
+            }
             bary_gen_run_tail(gctx, bulk_bytes, tail_rem);
-            return;
+            return true;
         }
 
         for (size_t ti = 0u; ti < n_tiles; ++ti) {
@@ -7967,8 +8193,10 @@ struct Regime2BTowerLCH32::Impl {
                 for (uint32_t d = 0u; d < e; ++d) dst_t[d] = shards[erased_data_slots[d]] + off;
                 bary_gen_run_slice(gctx, 0u, K, true, off, len, dst_t);
             } else {
-                dispatch_bary_gen32_workers_mt(gctx, e, ws.slabs_base, off, len, slot_stride,
-                                               per_worker, workers, pool);
+                if (!dispatch_bary_gen32_workers_mt(gctx, e, ws.slabs_base, off, len, slot_stride,
+                                                    per_worker, workers, pool)) {
+                    return false;
+                }
                 for (uint32_t d = 0u; d < e; ++d) {
                     uint8_t* dst = shards[erased_data_slots[d]] + off;
                     kt->copy_mem(dst, ws.slabs_base + d * slot_stride, len);
@@ -7979,25 +8207,25 @@ struct Regime2BTowerLCH32::Impl {
             }
         }
         bary_gen_run_tail(gctx, bulk_bytes, tail_rem);
+        return true;
     }
 
-    CHEETAH_NOINLINE void decode_barycentric(uint8_t* const* shards,
-                                             const uint8_t* erased_mask,
-                                             const uint32_t* erased_data_slots,
-                                             uint32_t e,
-                                             size_t shard_bytes,
-                                             const WsLayout& ws,
-                                             PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_barycentric(uint8_t* const* shards,
+                                                           const uint8_t* erased_mask,
+                                                           const uint32_t* erased_data_slots,
+                                                           uint32_t e,
+                                                           size_t shard_bytes,
+                                                           const WsLayout& ws,
+                                                           PinnedThreadPool* pool) const noexcept {
         const size_t bulk_bytes =
             ((shard_bytes & size_t{63u}) == 0u) ? shard_bytes : (shard_bytes & ~size_t{127u});
         const size_t tail_rem = shard_bytes - bulk_bytes;
         if (!has_spillover && profile == PhiLCH32Profile::HighRate && subfield_gf16_ok) {
-            decode_barycentric_sub16(shards, erased_mask, erased_data_slots, e, bulk_bytes,
-                                     tail_rem, ws, pool);
-            return;
+            return decode_barycentric_sub16(shards, erased_mask, erased_data_slots, e, bulk_bytes,
+                                            tail_rem, ws, pool);
         }
-        decode_barycentric_gen32(shards, erased_mask, erased_data_slots, e, bulk_bytes,
-                                 tail_rem, ws, pool);
+        return decode_barycentric_gen32(shards, erased_mask, erased_data_slots, e, bulk_bytes,
+                                        tail_rem, ws, pool);
     }
 
     // ------------------------------------------------------------------------
@@ -8032,7 +8260,7 @@ struct Regime2BTowerLCH32::Impl {
         return true;
     }
 
-    void decode_single_block_chunk(uint8_t* const* shards,
+    [[nodiscard]] bool decode_single_block_chunk(uint8_t* const* shards,
                                    const uint8_t* erased_mask,
                                    uint32_t erased_blk,
                                    uint32_t out_lim,
@@ -8058,14 +8286,14 @@ struct Regime2BTowerLCH32::Impl {
 
         // acc = IFFT_0(P_0)
         if (can_zc_blk(0u)) {
-            ifft_slab_from_ptrs(slab_a, T, 0u, stride, shards + K, off, lt, ts, bar, stg);
+            if (!ifft_slab_from_ptrs(slab_a, T, 0u, stride, shards + K, off, lt, ts, bar, stg)) return false;
         } else {
             row_range(T, rb, re);
             for (uint32_t i = rb; i < re; ++i) {
                 load_row_slice(slab_a + static_cast<size_t>(i) * stride, shards[K + i], off, len);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            ifft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg);
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!ifft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg)) return false;
         }
 
         for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
@@ -8074,14 +8302,14 @@ struct Regime2BTowerLCH32::Impl {
             if (pos >= K) break;
             const uint32_t take = std::min<uint32_t>(T, K - pos);
             if (can_zc_blk(blk * T) && take == T) {
-                ifft_slab_xor_acc_from_ptrs(slab_a, slab_b, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg);
+                if (!ifft_slab_xor_acc_from_ptrs(slab_a, slab_b, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg)) return false;
             } else {
                 row_range(take, rb, re);
                 for (uint32_t i = rb; i < re; ++i) {
                     load_row_slice(slab_b + static_cast<size_t>(i) * stride, shards[pos + i], off, len);
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-                ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, take, lt, ts, bar, stg);
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+                if (!ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, take, lt, ts, bar, stg)) return false;
             }
         }
 
@@ -8093,11 +8321,11 @@ struct Regime2BTowerLCH32::Impl {
             }
         }
         if (all_erased) {
-            fft_slab_to_ptrs(slab_a, T, erased_blk * T, stride, shards + erased_pos, off, out_lim,
-                             /*allow_nt=*/true, eff_nt, lt, ts, bar, stg);
-            return;
+            if (!fft_slab_to_ptrs(slab_a, T, erased_blk * T, stride, shards + erased_pos, off, out_lim,
+                             /*allow_nt=*/true, eff_nt, lt, ts, bar, stg)) return false;
+            return true;
         }
-        fft_slab(slab_a, T, erased_blk * T, stride, out_lim, lt, ts, bar, stg);
+        if (!fft_slab(slab_a, T, erased_blk * T, stride, out_lim, lt, ts, bar, stg)) return false;
         row_range(out_lim, rb, re);
         for (uint32_t i = rb; i < re; ++i) {
             if (erased_mask[erased_pos + i] != 0u) {
@@ -8105,7 +8333,8 @@ struct Regime2BTowerLCH32::Impl {
                                 slab_a + static_cast<size_t>(i) * stride, off, len, eff_nt);
             }
         }
-        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -8137,7 +8366,7 @@ struct Regime2BTowerLCH32::Impl {
         return false;
     }
 
-    void decode_low_clean_block_chunk(uint8_t* const* shards,
+    [[nodiscard]] bool decode_low_clean_block_chunk(uint8_t* const* shards,
                                       const uint8_t* erased_mask,
                                       DecodeMode mode,
                                       uint32_t clean_blk,
@@ -8164,15 +8393,15 @@ struct Regime2BTowerLCH32::Impl {
         };
         const uint32_t clean_pbase = (clean_blk - 1u) * T;
         if (can_zc_blk(clean_blk * T)) {
-            ifft_slab_from_ptrs(slab_a, T, clean_blk * T, stride, shards + K + clean_pbase, off, lt, ts, bar, stg);
+            if (!ifft_slab_from_ptrs(slab_a, T, clean_blk * T, stride, shards + K + clean_pbase, off, lt, ts, bar, stg)) return false;
         } else {
             row_range(T, rb, re);
             for (uint32_t i = rb; i < re; ++i) {
                 load_row_slice(slab_a + static_cast<size_t>(i) * stride,
                                shards[K + clean_pbase + i], off, len);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            ifft_slab(slab_a, T, clean_blk * T, stride, T, lt, ts, bar, stg);
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (!ifft_slab(slab_a, T, clean_blk * T, stride, T, lt, ts, bar, stg)) return false;
         }
 
         if (mode == DecodeMode::RecoverDataOnly) {
@@ -8184,11 +8413,11 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
             if (all_data_erased) {
-                fft_slab_to_ptrs(slab_a, T, 0u, stride, shards, off, K,
-                                 /*allow_nt=*/true, eff_nt, lt, ts, bar, stg);
-                return;
+                if (!fft_slab_to_ptrs(slab_a, T, 0u, stride, shards, off, K,
+                                 /*allow_nt=*/true, eff_nt, lt, ts, bar, stg)) return false;
+                return true;
             }
-            fft_slab(slab_a, T, 0u, stride, K, lt, ts, bar, stg);
+            if (!fft_slab(slab_a, T, 0u, stride, K, lt, ts, bar, stg)) return false;
             row_range(K, rb, re);
             for (uint32_t i = rb; i < re; ++i) {
                 if (erased_mask[i] != 0u) {
@@ -8196,13 +8425,13 @@ struct Regime2BTowerLCH32::Impl {
                                     eff_nt);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
         }
 
         // 2b. RecoverAllErased: preserve coeffs in slab_a, evaluate Block 0 into slab_b
         const uint32_t blk0_lim = has_spillover ? (K + spillover_count) : K;
-        fft_slab_from_src(slab_b, slab_a, T, 0u, stride, blk0_lim, lt, ts, bar, stg);
+        if (!fft_slab_from_src(slab_b, slab_a, T, 0u, stride, blk0_lim, lt, ts, bar, stg)) return false;
         row_range(blk0_lim, rb, re);
         for (uint32_t i = rb; i < re; ++i) {
             if (i < K) {
@@ -8218,7 +8447,7 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
         }
-        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
 
         // 3. Emit any erased bulk parity blocks directly from preserved slab_a coeffs!
         const uint32_t mapped_bulk = has_spillover ? bulk_r : M;
@@ -8232,7 +8461,7 @@ struct Regime2BTowerLCH32::Impl {
                 if (erased_mask[K + pb + i - 1u] != 0u) { out_lim = i; break; }
             }
             if (out_lim == 0u) continue;
-            fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, out_lim, lt, ts, bar, stg);
+            if (!fft_slab_from_src(slab_b, slab_a, T, blk * T, stride, out_lim, lt, ts, bar, stg)) return false;
             row_range(out_lim, rb, re);
             for (uint32_t i = rb; i < re; ++i) {
                 if (erased_mask[K + pb + i] != 0u) {
@@ -8240,8 +8469,9 @@ struct Regime2BTowerLCH32::Impl {
                                     off, len, eff_nt);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
         }
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -9040,7 +9270,7 @@ struct Regime2BTowerLCH32::Impl {
     // Compute h_0[v .. v + q - 1] into slab_a[0 .. q - 1] via collapsed-alpha cropped bulk IFFT I(T, q)
     // followed by size-q FFT_q at shift 0 (exact for gamma == 0, !has_spillover, q < T).
     // If `use_erased_mask` is false, all bulk data shards [0 .. bulk_k) are treated as intact.
-    void compute_cropped_h0_on_subcoset(uint8_t* const* shards,
+    [[nodiscard]] bool compute_cropped_h0_on_subcoset(uint8_t* const* shards,
                                         const uint8_t* erased_mask,
                                         bool use_erased_mask,
                                         const uint8_t* blk_erased_flag,
@@ -9074,9 +9304,9 @@ struct Regime2BTowerLCH32::Impl {
             if (!acc_init) {
                 std::memset(slab_a, 0, q_bytes);
             } else if (q > 1u) {
-                fft_slab(slab_a, q, 0u, stride, q, 0u, 1u, nullptr, stg);
+                if (!fft_slab(slab_a, q, 0u, stride, q, 0u, 1u, nullptr, stg)) return false;
             }
-            return;
+            return true;
         }
 
         // Cooperative multi-thread Mode 1: Block-parallel (needs ONLY ts * q rows in slab_a & slab_b!)
@@ -9098,7 +9328,7 @@ struct Regime2BTowerLCH32::Impl {
             if (!my_init) {
                 std::memset(my_acc, 0, q_bytes);
             }
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) return false;
             const size_t total_64 = q_bytes >> 6u;
             const size_t cb = mul_div_size_safe(total_64, lt, ts);
             const size_t ce = mul_div_size_safe(total_64, lt + 1u, ts);
@@ -9111,11 +9341,11 @@ struct Regime2BTowerLCH32::Impl {
                                 blen);
                 }
             }
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) return false;
             if (q > 1u) {
-                fft_slab(slab_a, q, 0u, stride, q, lt, ts, bar, stg);
+                if (!fft_slab(slab_a, q, 0u, stride, q, lt, ts, bar, stg)) return false;
             }
-            return;
+            return true;
         }
 
         // Cooperative multi-thread Mode 2: Subtree-parallel within each bulk block
@@ -9182,7 +9412,7 @@ struct Regime2BTowerLCH32::Impl {
                     if (!sub_init) std::memset(my_acc, 0, q_bytes);
                 }
             }
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) return false;
             const size_t cb = mul_div_size_safe(q_64, lt, ts);
             const size_t ce = mul_div_size_safe(q_64, lt + 1u, ts);
             if (cb < ce) {
@@ -9197,16 +9427,17 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
             acc_init = true;
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) return false;
         }
         if (!acc_init) {
             const size_t cb = (q_64 * lt) / ts;
             const size_t ce = (q_64 * (lt + 1u)) / ts;
             if (cb < ce) std::memset(slab_a + (cb << 6u), 0, (ce - cb) << 6u);
-            if (!barrier_sync_r2b32(bar)) return;
+            if (!barrier_sync_r2b32(bar)) return false;
         } else if (q > 1u) {
-            fft_slab(slab_a, q, 0u, stride, q, lt, ts, bar, stg);
+            if (!fft_slab(slab_a, q, 0u, stride, q, lt, ts, bar, stg)) return false;
         }
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -9325,6 +9556,27 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
+    void nw6_extend_monic_small(uint32_t* p_buf,
+                                uint32_t deg_m,
+                                uint32_t f,
+                                uint32_t g,
+                                uint32_t v_shift,
+                                uint32_t* tmp_c) const noexcept {
+        if (f >= g) return;
+        std::memcpy(tmp_c, p_buf, static_cast<size_t>(f) * sizeof(uint32_t));
+        if (f > 1u) lch_ifft_scalar(tmp_c, f, v_shift);
+        const uint32_t k_f = log2_pow2_u32(f);
+        for (uint32_t delta = f; delta < g; delta += f) {
+            uint32_t* dst = p_buf + delta;
+            std::memcpy(dst, tmp_c, static_cast<size_t>(f) * sizeof(uint32_t));
+            if (f > 1u) lch_fft_scalar(dst, f, v_shift ^ delta);
+            if (deg_m == f) {
+                const uint32_t lead = eval_s_subspace(k_f, delta);
+                for (uint32_t i = 0u; i < f; ++i) dst[i] ^= lead;
+            }
+        }
+    }
+
     void nw6_eval_subprod_leaf16(const Nw6Tree& tr,
                                  uint32_t e_off,
                                  uint32_t e_cnt,
@@ -9362,8 +9614,8 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t buf_r[64];
         nw6_eval_subprod_leaf16(tr, e_off, mid, fL, buf_l);
         nw6_eval_subprod_leaf16(tr, e_off + mid, r_cnt, fR, buf_r);
-        nw6_extend_monic(buf_l, mid, fL, g, tr.v, tmp_c);
-        nw6_extend_monic(buf_r, r_cnt, fR, g, tr.v, tmp_c);
+        nw6_extend_monic_small(buf_l, mid, fL, g, tr.v, tmp_c);
+        nw6_extend_monic_small(buf_r, r_cnt, fR, g, tr.v, tmp_c);
         for (uint32_t r = 0u; r < g; ++r) out[r] = gf_mul(buf_l[r], buf_r[r]);
     }
 
@@ -9385,8 +9637,8 @@ struct Regime2BTowerLCH32::Impl {
         uint32_t buf_r[kNw6MaxRecomputeG];
         nw6_eval_subprod_le32(tr, e_off, mid, fL, buf_l, tmp_c);
         nw6_eval_subprod_le32(tr, e_off + mid, r_cnt, fR, buf_r, tmp_c);
-        nw6_extend_monic(buf_l, mid, fL, g, tr.v, tmp_c);
-        nw6_extend_monic(buf_r, r_cnt, fR, g, tr.v, tmp_c);
+        nw6_extend_monic_small(buf_l, mid, fL, g, tr.v, tmp_c);
+        nw6_extend_monic_small(buf_r, r_cnt, fR, g, tr.v, tmp_c);
         for (uint32_t r = 0u; r < g; ++r) out[r] = gf_mul(buf_l[r], buf_r[r]);
     }
 
@@ -9401,87 +9653,141 @@ struct Regime2BTowerLCH32::Impl {
         const uint32_t fR = nd.fR();
         uint32_t tmp_c[kNw6MaxRecomputeG];
         nw6_eval_subprod_small(tr, nd.e_off, mid, fL, pl_g, tmp_c);
-        nw6_extend_monic(pl_g, mid, fL, g, tr.v, tmp_c);
+        nw6_extend_monic_small(pl_g, mid, fL, g, tr.v, tmp_c);
         nw6_eval_subprod_small(tr, nd.e_off + mid, r_cnt, fR, pr_g, tmp_c);
-        nw6_extend_monic(pr_g, r_cnt, fR, g, tr.v, tmp_c);
+        nw6_extend_monic_small(pr_g, r_cnt, fR, g, tr.v, tmp_c);
     }
 
-    int16_t nw6_build_node(Nw6Tree& tr,
-                           uint32_t e_off,
-                           uint32_t e_cnt,
-                           uint32_t g,
-                           uint32_t* p_eval_out,
-                           uint32_t* tmp_c,
-                           uint32_t* build_scratch,
-                           uint32_t scratch_off,
-                           bool& ok) const noexcept {
-        if (!ok || tr.node_cnt >= tr.node_cap) {
-            ok = false;
-            return -1;
-        }
-        const int16_t my_id = static_cast<int16_t>(tr.node_cnt++);
-        Nw6Node nd;
-        nd.e_off = static_cast<uint16_t>(e_off);
-        nd.e_cnt = static_cast<uint16_t>(e_cnt);
-        nd.poly_off = kNw6RecomputePoly;
-        nd.set_g_and_right(g, -1);
-        tr.store_node(my_id, nd);
+    CHEETAH_NOINLINE int16_t nw6_build_node(Nw6Tree& tr,
+                                            uint32_t root_e_off,
+                                            uint32_t root_e_cnt,
+                                            uint32_t root_g,
+                                            uint32_t* root_eval_out,
+                                            uint32_t* tmp_c,
+                                            uint32_t* build_scratch,
+                                            uint32_t root_scratch_off,
+                                            bool& ok) const noexcept {
+        struct BuildFrame {
+            uint32_t* p_eval_out;
+            uint32_t* pl_g;
+            uint32_t e_off;
+            uint32_t e_cnt;
+            uint32_t g;
+            uint32_t scratch_off;
+            int16_t my_id;
+            uint16_t p_off;
+            uint8_t stage;
+        };
+        static constexpr uint32_t kMaxBuildDepth = kMaxPhiLCH32Dim + 3u;
+        BuildFrame stk[kMaxBuildDepth];
+        uint32_t sp = 0u;
+        stk[sp++] = BuildFrame{root_eval_out, nullptr, root_e_off, root_e_cnt,
+                               root_g, root_scratch_off, -1, kNw6RecomputePoly, 0u};
+        int16_t last_id = -1;
 
-        if (e_cnt <= 4u) {
-            uint32_t xpts[4];
-            for (uint32_t j = 0u; j < e_cnt; ++j) xpts[j] = point(tr.erased_slot[e_off + j] + T);
-            for (uint32_t r = 0u; r < g; ++r) {
-                const uint32_t u = point(tr.v ^ r);
-                uint32_t prod = 1u;
-                for (uint32_t j = 0u; j < e_cnt; ++j) prod = gf_mul(prod, u ^ xpts[j]);
-                p_eval_out[r] = prod;
+        while (sp > 0u) {
+            BuildFrame& fr = stk[sp - 1u];
+            if (fr.stage == 0u) {
+                if (!ok || tr.node_cnt >= tr.node_cap) {
+                    ok = false;
+                    return -1;
+                }
+                const int16_t my_id = static_cast<int16_t>(tr.node_cnt++);
+                fr.my_id = my_id;
+                Nw6Node nd;
+                nd.e_off = static_cast<uint16_t>(fr.e_off);
+                nd.e_cnt = static_cast<uint16_t>(fr.e_cnt);
+                nd.poly_off = kNw6RecomputePoly;
+                nd.set_g_and_right(fr.g, -1);
+                tr.store_node(my_id, nd);
+
+                if (fr.e_cnt <= 4u) {
+                    uint32_t xpts[4];
+                    for (uint32_t j = 0u; j < fr.e_cnt; ++j) {
+                        xpts[j] = point(tr.erased_slot[fr.e_off + j] + T);
+                    }
+                    for (uint32_t r = 0u; r < fr.g; ++r) {
+                        const uint32_t u = point(tr.v ^ r);
+                        uint32_t prod = 1u;
+                        for (uint32_t j = 0u; j < fr.e_cnt; ++j) prod = gf_mul(prod, u ^ xpts[j]);
+                        fr.p_eval_out[r] = prod;
+                    }
+                    last_id = my_id;
+                    --sp;
+                    continue;
+                }
+
+                const uint32_t g = fr.g;
+                const uint32_t mid = fr.e_cnt >> 1u;
+                const uint32_t fL = next_pow2_u32(mid);
+                uint16_t p_off = kNw6RecomputePoly;
+                uint32_t* pl_g = nullptr;
+                uint32_t next_scratch = fr.scratch_off;
+                if (g >= tr.cache_min_g && tr.ws_poly_used + 2u * g <= tr.ws_pool_cap) {
+                    p_off = static_cast<uint16_t>(tr.ws_poly_used);
+                    pl_g = tr.ws_poly_pool + tr.ws_poly_used;
+                    tr.ws_poly_used += 2u * g;
+                } else if (g >= tr.cache_min_g && tr.stack_poly_used + 2u * g <= tr.stack_poly_cap) {
+                    p_off = static_cast<uint16_t>(tr.ws_pool_cap + tr.stack_poly_used);
+                    pl_g = tr.stack_poly_pool + tr.stack_poly_used;
+                    tr.stack_poly_used += 2u * g;
+                } else if (g <= kNw6MaxRecomputeG) {
+                    pl_g = build_scratch + fr.scratch_off;
+                    next_scratch = fr.scratch_off + 2u * g;
+                } else {
+                    ok = false;
+                    return -1;
+                }
+                if (sp >= kMaxBuildDepth) {
+                    ok = false;
+                    return -1;
+                }
+                fr.p_off = p_off;
+                fr.pl_g = pl_g;
+                fr.scratch_off = next_scratch;
+                fr.stage = 1u;
+                stk[sp++] = BuildFrame{pl_g, nullptr, fr.e_off, mid,
+                                       fL, next_scratch, -1, kNw6RecomputePoly, 0u};
+            } else if (fr.stage == 1u) {
+                if (!ok || last_id != fr.my_id + 1 || sp >= kMaxBuildDepth) {
+                    ok = false;
+                    return -1;
+                }
+                const uint32_t mid = fr.e_cnt >> 1u;
+                const uint32_t r_cnt = fr.e_cnt - mid;
+                const uint32_t fR = next_pow2_u32(r_cnt);
+                fr.stage = 2u;
+                stk[sp++] = BuildFrame{fr.pl_g + fr.g, nullptr, fr.e_off + mid, r_cnt,
+                                       fR, fr.scratch_off, -1, kNw6RecomputePoly, 0u};
+            } else {
+                const int16_t r_id = last_id;
+                if (!ok || r_id <= 0) {
+                    ok = false;
+                    return -1;
+                }
+                const uint32_t g = fr.g;
+                const uint32_t mid = fr.e_cnt >> 1u;
+                const uint32_t r_cnt = fr.e_cnt - mid;
+                const uint32_t fL = next_pow2_u32(mid);
+                const uint32_t fR = next_pow2_u32(r_cnt);
+                uint32_t* const pl_g = fr.pl_g;
+                uint32_t* const pr_g = pl_g + g;
+                nw6_extend_monic(pl_g, mid, fL, g, tr.v, tmp_c);
+                nw6_extend_monic(pr_g, r_cnt, fR, g, tr.v, tmp_c);
+                for (uint32_t r = 0u; r < g; ++r) {
+                    fr.p_eval_out[r] = gf_mul(pl_g[r], pr_g[r]);
+                }
+                Nw6Node nd;
+                nd.e_off = static_cast<uint16_t>(fr.e_off);
+                nd.e_cnt = static_cast<uint16_t>(fr.e_cnt);
+                nd.poly_off = fr.p_off;
+                nd.set_g_and_right(g, r_id);
+                tr.store_node(fr.my_id, nd);
+                last_id = fr.my_id;
+                --sp;
             }
-            return my_id;
         }
-
-        const uint32_t mid = e_cnt >> 1u;
-        const uint32_t r_cnt = e_cnt - mid;
-        const uint32_t fL = next_pow2_u32(mid);
-        const uint32_t fR = next_pow2_u32(r_cnt);
-
-        uint16_t p_off = kNw6RecomputePoly;
-        uint32_t* pl_g = nullptr;
-        uint32_t* pr_g = nullptr;
-        uint32_t next_scratch = scratch_off;
-        if (g >= tr.cache_min_g && tr.ws_poly_used + 2u * g <= tr.ws_pool_cap) {
-            p_off = static_cast<uint16_t>(tr.ws_poly_used);
-            pl_g = tr.ws_poly_pool + tr.ws_poly_used;
-            tr.ws_poly_used += 2u * g;
-            pr_g = pl_g + g;
-        } else if (g >= tr.cache_min_g && tr.stack_poly_used + 2u * g <= tr.stack_poly_cap) {
-            p_off = static_cast<uint16_t>(tr.ws_pool_cap + tr.stack_poly_used);
-            pl_g = tr.stack_poly_pool + tr.stack_poly_used;
-            tr.stack_poly_used += 2u * g;
-            pr_g = pl_g + g;
-        } else if (g <= kNw6MaxRecomputeG) {
-            pl_g = build_scratch + scratch_off;
-            pr_g = pl_g + g;
-            next_scratch = scratch_off + 2u * g;
-        } else {
-            ok = false;
-            return -1;
-        }
-
-        const int16_t l_id = nw6_build_node(tr, e_off, mid, fL, pl_g, tmp_c, build_scratch, next_scratch, ok);
-        const int16_t r_id = nw6_build_node(tr, e_off + mid, r_cnt, fR, pr_g, tmp_c, build_scratch, next_scratch, ok);
-        if (!ok || l_id != my_id + 1 || r_id <= 0) {
-            ok = false;
-            return -1;
-        }
-
-        nw6_extend_monic(pl_g, mid, fL, g, tr.v, tmp_c);
-        nw6_extend_monic(pr_g, r_cnt, fR, g, tr.v, tmp_c);
-        for (uint32_t r = 0u; r < g; ++r) p_eval_out[r] = gf_mul(pl_g[r], pr_g[r]);
-
-        nd.poly_off = p_off;
-        nd.set_g_and_right(g, r_id);
-        tr.store_node(my_id, nd);
-        return my_id;
+        return last_id;
     }
 
     CHEETAH_NOINLINE void nw6_eval_ut_scalar(const Nw6Tree& tr,
@@ -9592,11 +9898,11 @@ struct Regime2BTowerLCH32::Impl {
 
     // Precompute NW-6 complement polynomial C(u) into ws.loc_aux + T BEFORE allocating Nw6Tree on stack
     // so lch_subproduct_tree_batch32_leaf never shares stack space with Nw6Tree!
-    CHEETAH_NOINLINE void precompute_nw6_complement(const uint8_t* erased_mask,
-                                                    const WsLayout& ws,
-                                                    uint32_t q,
-                                                    uint32_t v,
-                                                    PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool precompute_nw6_complement(const uint8_t* erased_mask,
+                                                                  const WsLayout& ws,
+                                                                  uint32_t q,
+                                                                  uint32_t v,
+                                                                  PinnedThreadPool* pool) const noexcept {
         uint32_t* comp_roots = ws.loc_aux;          // [0 .. T)
         uint32_t* c_vals_out = ws.loc_aux + T;      // [T .. 2*T)
         uint32_t comp_cnt = 0u;
@@ -9610,9 +9916,14 @@ struct Regime2BTowerLCH32::Impl {
         } else if (comp_cnt <= 32u) {
             precompute_nw6_complement_small(comp_roots, comp_cnt, erased_mask, q, v, c_vals_out);
         } else {
-            lch_subproduct_tree_idx_par(comp_roots, comp_cnt, ws.loc_lam_poly, ws.loc_scratch, pool);
-            lch_eval_poly_on_block_par(ws.loc_lam_poly, comp_cnt + 1u, v, q, c_vals_out, pool);
+            if (!lch_subproduct_tree_idx_par(comp_roots, comp_cnt, ws.loc_lam_poly, ws.loc_scratch, pool)) {
+                return false;
+            }
+            if (!lch_eval_poly_on_block_par(ws.loc_lam_poly, comp_cnt + 1u, v, q, c_vals_out, pool)) {
+                return false;
+            }
         }
+        return true;
     }
 
     CHEETAH_NOINLINE void precompute_nw6_complement_small(const uint32_t* comp_roots,
@@ -9729,7 +10040,7 @@ struct Regime2BTowerLCH32::Impl {
         for (uint32_t r = 0u; r < q; ++r) {
             if (tr.is_obs(r)) obs_p[obs_cnt++] = tr.p_root[r];
         }
-        montgomery_batch_inv_par(obs_p, obs_inv_p, obs_cnt, pool);
+        if (!montgomery_batch_inv_par(obs_p, obs_inv_p, obs_cnt, pool)) return false;
 
         uint32_t oc = 0u;
         for (uint32_t r = 0u; r < q; ++r) {
@@ -9747,7 +10058,7 @@ struct Regime2BTowerLCH32::Impl {
             const uint32_t z0_sq = gf_mul(z0[i], z0[i]);
             denom[i] = gf_mul(st_x, z0_sq);
         }
-        montgomery_batch_inv_par(denom, tr.inv_scale, b_cnt, pool);
+        if (!montgomery_batch_inv_par(denom, tr.inv_scale, b_cnt, pool)) return false;
         const uint32_t c_t = c[t_dim];
         if (c_t != 1u) {
             for (uint32_t i = 0u; i < b_cnt; ++i) tr.inv_scale[i] = gf_mul(tr.inv_scale[i], c_t);
@@ -9755,7 +10066,7 @@ struct Regime2BTowerLCH32::Impl {
         return true;
     }
 
-    CHEETAH_NOINLINE void exec_nw6_leaf(const Nw6Tree& tr,
+    [[nodiscard]] CHEETAH_NOINLINE bool exec_nw6_leaf(const Nw6Tree& tr,
                                         const Nw6Node& nd,
                                         const uint8_t* eta_ptr,
                                         uint8_t* const* shards,
@@ -9822,8 +10133,8 @@ struct Regime2BTowerLCH32::Impl {
                     store_row_slice(shards[tr.erased_slot[nd.e_off + d]], tmp128[d], off, len, false);
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
         }
         // Split len (multiple of 128B) across ts threads in 128B-aligned column blocks (0 divergence!)
         const size_t n128 = len >> 7u;
@@ -9836,7 +10147,8 @@ struct Regime2BTowerLCH32::Impl {
             for (uint32_t d = 0u; d < k_out; ++d) dsts[d] = shards[tr.erased_slot[nd.e_off + d]] + off + cb;
             emit_leaf_slice(dsts, srcs, ce - cb);
         }
-        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
     CHEETAH_NOINLINE void nw6_recompute_single_child(const Nw6Tree& tr,
@@ -9850,15 +10162,15 @@ struct Regime2BTowerLCH32::Impl {
         if (!want_right) {
             const uint32_t fL = nd.fL();
             nw6_eval_subprod_small(tr, nd.e_off, mid, fL, out_g, tmp_c);
-            nw6_extend_monic(out_g, mid, fL, g, tr.v, tmp_c);
+            nw6_extend_monic_small(out_g, mid, fL, g, tr.v, tmp_c);
         } else {
             const uint32_t fR = nd.fR();
             nw6_eval_subprod_small(tr, nd.e_off + mid, r_cnt, fR, out_g, tmp_c);
-            nw6_extend_monic(out_g, r_cnt, fR, g, tr.v, tmp_c);
+            nw6_extend_monic_small(out_g, r_cnt, fR, g, tr.v, tmp_c);
         }
     }
 
-    CHEETAH_NOINLINE void exec_nw6_restrict_child(const Nw6Tree& tr,
+    [[nodiscard]] CHEETAH_NOINLINE bool exec_nw6_restrict_child(const Nw6Tree& tr,
                                                   int16_t cur_node_idx,
                                                   uint32_t g,
                                                   const uint32_t* sib_p,
@@ -9884,8 +10196,8 @@ struct Regime2BTowerLCH32::Impl {
                 else if (sp == 1u) kt->copy_mem(dr, sr, stride);
                 else kt->tower32_scale(dr, sr, make_tower32_twiddle(sp, alpha, beta), stride);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            return true;
         }
         bool acc_any = false;
         for (uint32_t delta = f; delta < g; delta += f) {
@@ -9905,8 +10217,8 @@ struct Regime2BTowerLCH32::Impl {
                 else if (sp == 1u) kt->copy_mem(wr, sr, stride);
                 else kt->tower32_scale(wr, sr, make_tower32_twiddle(sp, alpha, beta), stride);
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-            if (f > 1u) ifft_slab(work, f, tr.v ^ delta, stride, f, lt, ts, bar, stg);
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+            if (f > 1u && !ifft_slab(work, f, tr.v ^ delta, stride, f, lt, ts, bar, stg)) return false;
             if (!acc_any) {
                 acc_any = true;
             } else {
@@ -9915,11 +10227,11 @@ struct Regime2BTowerLCH32::Impl {
                                 tmp_f + static_cast<size_t>(rb_f) * stride,
                                 static_cast<size_t>(re_f - rb_f) * stride);
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             }
         }
         if (acc_any && f > 1u) {
-            fft_slab(dst, f, tr.v, stride, f, lt, ts, bar, stg);
+            if (!fft_slab(dst, f, tr.v, stride, f, lt, ts, bar, stg)) return false;
         }
         for (uint32_t r = rb_f; r < re_f; ++r) {
             const uint32_t sp = sib_p[r];
@@ -9934,10 +10246,11 @@ struct Regime2BTowerLCH32::Impl {
                 else if (sp != 0u) kt->tower32_scale_xor(dr, sr, make_tower32_twiddle(sp, alpha, beta), stride);
             }
         }
-        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
-    CHEETAH_NOINLINE void exec_nw6_payload_dfs(const Nw6Tree& tr,
+    [[nodiscard]] CHEETAH_NOINLINE bool exec_nw6_payload_dfs(const Nw6Tree& tr,
                                                int16_t root_idx,
                                                const uint8_t* root_eta,
                                                uint8_t* slab_a,
@@ -9964,7 +10277,7 @@ struct Regime2BTowerLCH32::Impl {
             const Nw6Node nd = tr.load_node(fr.node_idx);
             if (nd.is_leaf()) {
                 --sp;
-                exec_nw6_leaf(tr, nd, fr.eta_ptr, shards, off, len, stride, lt, ts, bar);
+                if (!exec_nw6_leaf(tr, nd, fr.eta_ptr, shards, off, len, stride, lt, ts, bar)) return false;
                 continue;
             }
             const uint32_t g = nd.g();
@@ -9979,9 +10292,9 @@ struct Regime2BTowerLCH32::Impl {
                 }
                 const uint32_t fL = nd.fL();
                 uint8_t* dst_l = slab_a + static_cast<size_t>(fr.stack_off) * stride;
-                exec_nw6_restrict_child(tr, fr.node_idx, g, pr_g, fL, fr.eta_ptr, dst_l,
+                if (!exec_nw6_restrict_child(tr, fr.node_idx, g, pr_g, fL, fr.eta_ptr, dst_l,
                                         dst_l + static_cast<size_t>(fL) * stride,
-                                        stride, lt, ts, bar, stg);
+                                        stride, lt, ts, bar, stg)) return false;
                 dfs[sp] = DfsFrame{dst_l, fr.stack_off + fL, static_cast<int16_t>(fr.node_idx + 1), 0u};
                 ++sp;
             } else {
@@ -9997,13 +10310,14 @@ struct Regime2BTowerLCH32::Impl {
                 }
                 const uint32_t fR = nd.fR();
                 uint8_t* dst_r = slab_a + static_cast<size_t>(cur_off) * stride;
-                exec_nw6_restrict_child(tr, cur_idx, g, pl_g, fR, cur_eta, dst_r,
+                if (!exec_nw6_restrict_child(tr, cur_idx, g, pl_g, fR, cur_eta, dst_r,
                                         dst_r + static_cast<size_t>(fR) * stride,
-                                        stride, lt, ts, bar, stg);
+                                        stride, lt, ts, bar, stg)) return false;
                 // Tail-replace current frame with right child (`sp` bounded by <= log2(kNw6MaxQ) + 1 <= 12!).
                 fr = DfsFrame{dst_r, cur_off + fR, nd.right(), 0u};
             }
         }
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -10280,15 +10594,15 @@ struct Regime2BTowerLCH32::Impl {
         return er;
     }
 
-    CHEETAH_NOINLINE void decode_high_alg5_build_lambda(const uint8_t* erased_mask,
-                                                        DecodeMode mode,
-                                                        const WsLayout& ws,
-                                                        PinnedThreadPool* pool,
-                                                        const HighAlg5Ctx& ctx,
-                                                        uint32_t e_red,
-                                                        bool include_bulk_derivs,
-                                                        uint32_t& out_need_cnt,
-                                                        uint32_t& out_ext_cnt) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_high_alg5_build_lambda(const uint8_t* erased_mask,
+                                                                      DecodeMode mode,
+                                                                      const WsLayout& ws,
+                                                                      PinnedThreadPool* pool,
+                                                                      const HighAlg5Ctx& ctx,
+                                                                      uint32_t e_red,
+                                                                      bool include_bulk_derivs,
+                                                                      uint32_t& out_need_cnt,
+                                                                      uint32_t& out_ext_cnt) const noexcept {
         auto is_blk0_target = [&](uint32_t i) noexcept -> bool {
             if (i < M) return (mode == DecodeMode::RecoverAllErased) && (erased_mask[K + i] != 0u);
             if (!has_spillover) return false;
@@ -10312,8 +10626,12 @@ struct Regime2BTowerLCH32::Impl {
             for (uint32_t r = 0u; r < q; ++r) lam_w[r] = 1u;
             std::memset(dlam_poly, 0, static_cast<size_t>(q) * sizeof(uint32_t));
         } else {
-            lch_subproduct_tree_idx_par(ws.loc_roots, e_red, ws.loc_lam_poly, ws.loc_scratch, pool);
-            lch_eval_poly_on_block_par(ws.loc_lam_poly, e_red + 1u, v, q, lam_w, pool);
+            if (!lch_subproduct_tree_idx_par(ws.loc_roots, e_red, ws.loc_lam_poly, ws.loc_scratch, pool)) {
+                return false;
+            }
+            if (!lch_eval_poly_on_block_par(ws.loc_lam_poly, e_red + 1u, v, q, lam_w, pool)) {
+                return false;
+            }
             const uint32_t d_len = std::min<uint32_t>(q, e_red);
             lch_formal_derivative_scalar(ws.loc_lam_poly, e_red + 1u, dlam_poly, d_len);
             if (d_len < q) {
@@ -10321,7 +10639,7 @@ struct Regime2BTowerLCH32::Impl {
             }
         }
         if (in_blk0_cnt > 0u) {
-            lch_eval_poly_on_block_par(dlam_poly, q, v, q, d_blk_tmp, pool);
+            if (!lch_eval_poly_on_block_par(dlam_poly, q, v, q, d_blk_tmp, pool)) return false;
             for (uint32_t r = 0u; r < q; ++r) {
                 if (is_blk0_target(v + r)) erased_dvals[out_need_cnt++] = d_blk_tmp[r];
             }
@@ -10342,7 +10660,9 @@ struct Regime2BTowerLCH32::Impl {
                         }
                     }
                 } else {
-                    lch_eval_poly_on_block_par(ws.loc_lam_poly, e_red + 1u, u, q, d_blk_tmp, pool);
+                    if (!lch_eval_poly_on_block_par(ws.loc_lam_poly, e_red + 1u, u, q, d_blk_tmp, pool)) {
+                        return false;
+                    }
                     for (uint32_t r = 0u; r < q; ++r) {
                         if (is_blk0_target(u + r)) {
                             erased_dvals[out_need_cnt++] = d_blk_tmp[r];
@@ -10364,7 +10684,9 @@ struct Regime2BTowerLCH32::Impl {
                         if (erased_mask[pos + u + r] != 0u) { has_erased = true; break; }
                     }
                     if (!has_erased) continue;
-                    lch_eval_poly_on_block_par(dlam_poly, q, blk * T + u, q, d_blk_tmp, pool);
+                    if (!lch_eval_poly_on_block_par(dlam_poly, q, blk * T + u, q, d_blk_tmp, pool)) {
+                        return false;
+                    }
                     for (uint32_t r = 0u; r < sub_lim; ++r) {
                         if (erased_mask[pos + u + r] != 0u) erased_dvals[out_need_cnt++] = d_blk_tmp[r];
                     }
@@ -10372,23 +10694,24 @@ struct Regime2BTowerLCH32::Impl {
             }
         }
         if (out_need_cnt > 0u) {
-            montgomery_batch_inv_par(erased_dvals, erased_inv_d, out_need_cnt, pool);
+            if (!montgomery_batch_inv_par(erased_dvals, erased_inv_d, out_need_cnt, pool)) return false;
         }
+        return true;
     }
 
-    void decode_high_alg5(uint8_t* const* shards,
-                          const uint8_t* erased_mask,
-                          DecodeMode mode,
-                          size_t shard_bytes,
-                          const WsLayout& ws,
-                          PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] bool decode_high_alg5(uint8_t* const* shards,
+                                        const uint8_t* erased_mask,
+                                        DecodeMode mode,
+                                        size_t shard_bytes,
+                                        const WsLayout& ws,
+                                        PinnedThreadPool* pool) const noexcept {
         HighAlg5Ctx ctx{};
         uint32_t e_red = 0u;
         uint32_t total_blk0_targets = 0u;
         bool want_nw6 = false;
         if (!decode_high_alg5_prepare_ctx(erased_mask, mode, ws, pool, ctx, e_red,
                                           total_blk0_targets, want_nw6)) {
-            return;
+            return true;
         }
         uint32_t* lam_w = ws.loc_aux;
         uint32_t* erased_inv_d = ws.loc_scratch + static_cast<size_t>(2u) * T;
@@ -10397,24 +10720,32 @@ struct Regime2BTowerLCH32::Impl {
                 (ctx.in_blk0_cnt > 0u) || (ctx.recover_outside_inline && total_blk0_targets > ctx.in_blk0_cnt);
             if (need_blk0_targets) {
                 uint32_t need_cnt = 0u;
-                decode_high_alg5_build_lambda(erased_mask, mode, ws, pool, ctx, e_red,
-                                              false, need_cnt, ctx.out_blk0_cnt);
+                if (!decode_high_alg5_build_lambda(erased_mask, mode, ws, pool, ctx, e_red,
+                                                   false, need_cnt, ctx.out_blk0_cnt)) {
+                    return false;
+                }
                 if (need_cnt > 0u) {
                     std::memcpy(ws.loc_roots, erased_inv_d, static_cast<size_t>(need_cnt) * sizeof(uint32_t));
                 }
             }
-            precompute_nw6_complement(erased_mask, ws, ctx.q, ctx.v, pool);
-            if (decode_high_alg5_run_nw6(shards, erased_mask, mode, shard_bytes, ws, pool, ctx)) {
-                return;
+            if (!precompute_nw6_complement(erased_mask, ws, ctx.q, ctx.v, pool)) {
+                return false;
             }
+            bool nw6_aborted = false;
+            if (decode_high_alg5_run_nw6(shards, erased_mask, mode, shard_bytes, ws, pool, ctx, nw6_aborted)) {
+                return true;
+            }
+            if (nw6_aborted) return false;
             e_red = decode_high_alg5_refill_roots(erased_mask, mode, ws, ctx,
                                                   ctx.in_blk0_cnt, ctx.in_blk0_max_rel);
         }
         uint32_t need_cnt = 0u;
-        decode_high_alg5_build_lambda(erased_mask, mode, ws, pool, ctx, e_red,
-                                      true, need_cnt, ctx.out_blk0_cnt);
-        decode_high_alg5_dataplane(shards, erased_mask, mode, shard_bytes, ws, pool, ctx,
-                                   nullptr, lam_w, erased_inv_d);
+        if (!decode_high_alg5_build_lambda(erased_mask, mode, ws, pool, ctx, e_red,
+                                           true, need_cnt, ctx.out_blk0_cnt)) {
+            return false;
+        }
+        return decode_high_alg5_dataplane(shards, erased_mask, mode, shard_bytes, ws, pool, ctx,
+                                          nullptr, lam_w, erased_inv_d);
     }
 
     CHEETAH_NOINLINE bool decode_high_alg5_run_nw6(uint8_t* const* shards,
@@ -10423,17 +10754,23 @@ struct Regime2BTowerLCH32::Impl {
                                                    size_t shard_bytes,
                                                    const WsLayout& ws,
                                                    PinnedThreadPool* pool,
-                                                   const HighAlg5Ctx& ctx) const noexcept {
+                                                   const HighAlg5Ctx& ctx,
+                                                   bool& out_aborted) const noexcept {
+        out_aborted = false;
         static_assert(sizeof(Nw6Tree) <= 45u * sizeof(uint64_t), "Nw6Tree must fit in ws.nw6_meta_ws[0..45)");
         static_assert(sizeof(WsLayout) <= 19u * sizeof(uint64_t), "WsLayout must fit in ws.nw6_meta_ws[45..64)");
         static_assert(alignof(Nw6Tree) <= alignof(uint64_t), "Nw6Tree alignment");
         if (ws.nw6_meta_ws == nullptr) return false;
         Nw6Tree* tr_ptr = new (ws.nw6_meta_ws) Nw6Tree{};
         if (!build_nw6_plan(*tr_ptr, erased_mask, ws, ctx.num_dirty_bulk, ctx.b_cnt, ctx.q, ctx.v, pool)) {
+            if (pool != nullptr && !pool->init_valid()) out_aborted = true;
             return false;
         }
-        decode_high_alg5_dataplane(shards, erased_mask, mode, shard_bytes, ws, pool, ctx,
-                                   tr_ptr, tr_ptr->c_vals, ws.loc_roots);
+        if (!decode_high_alg5_dataplane(shards, erased_mask, mode, shard_bytes, ws, pool, ctx,
+                                        tr_ptr, tr_ptr->c_vals, ws.loc_roots)) {
+            out_aborted = true;
+            return false;
+        }
         return true;
     }
 
@@ -10477,9 +10814,9 @@ struct Regime2BTowerLCH32::Impl {
             return false;
         }
 
-        alignas(64) uint8_t stack_buf[kStackLeafBytes * 2u + 1280u];
+        alignas(64) uint8_t stack_buf[kStackLeafBytes * 2u];
         uint8_t* const stack_leaf = stack_buf;
-        uint8_t* const hi_base = use_stack_hi ? (stack_buf + kStackLeafBytes + 1280u) : slab_b;
+        uint8_t* const hi_base = use_stack_hi ? (stack_buf + kStackLeafBytes) : slab_b;
         const size_t blk_sub = can_stack_leaf
             ? std::min<size_t>(len, (kStackLeafBytes / static_cast<size_t>(T)) & ~size_t{127u})
             : size_t{0u};
@@ -10688,7 +11025,7 @@ struct Regime2BTowerLCH32::Impl {
         return true;
     }
 
-    CHEETAH_NOINLINE void decode_high_alg5_chunk(uint8_t* const* shards,
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_high_alg5_chunk(uint8_t* const* shards,
                                                  const uint8_t* erased_mask,
                                                  DecodeMode mode,
                                                  size_t shard_bytes,
@@ -10744,9 +11081,9 @@ struct Regime2BTowerLCH32::Impl {
 
             // Step 2a + 2b: Compute h_0 into slab_a (cropped [0..q) or full [0..T))
             if (use_cropped_h0) {
-                compute_cropped_h0_on_subcoset(
+                if (!compute_cropped_h0_on_subcoset(
                     shards, erased_mask, true, ws.blk_erased_flag,
-                    q, l, v, off, len, stride, slab_a, slab_b, ws.slab_bytes, lt, ts, bar, stg);
+                    q, l, v, off, len, stride, slab_a, slab_b, ws.slab_bytes, lt, ts, bar, stg)) return false;
             } else {
                 bool acc_init = false;
                 if (ts > 1u ||
@@ -10763,11 +11100,11 @@ struct Regime2BTowerLCH32::Impl {
                         const uint32_t take = std::min<uint32_t>(T, bulk_k - pos);
                         if (can_zc_blk(blk * T) && ws.blk_erased_flag[blk] == 0u && take == T) {
                             if (!acc_init) {
-                                ifft_slab_from_ptrs(slab_a, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg);
+                                if (!ifft_slab_from_ptrs(slab_a, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg)) return false;
                                 acc_init = true;
                             } else {
-                                ifft_slab_xor_acc_from_ptrs(
-                                    slab_a, slab_b, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg);
+                                if (!ifft_slab_xor_acc_from_ptrs(
+                                    slab_a, slab_b, T, blk * T, stride, shards + pos, off, lt, ts, bar, stg)) return false;
                             }
                             continue;
                         }
@@ -10789,12 +11126,12 @@ struct Regime2BTowerLCH32::Impl {
                                 load_row_slice(dst, shards[pos + i], off, len);
                             }
                         }
-                        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                         if (!acc_init) {
-                            ifft_slab(slab_a, T, blk * T, stride, last_present, lt, ts, bar, stg);
+                            if (!ifft_slab(slab_a, T, blk * T, stride, last_present, lt, ts, bar, stg)) return false;
                             acc_init = true;
                         } else {
-                            ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, last_present, lt, ts, bar, stg);
+                            if (!ifft_slab_xor_acc(slab_a, slab_b, T, blk * T, stride, last_present, lt, ts, bar, stg)) return false;
                         }
                     }
                 }
@@ -10804,9 +11141,9 @@ struct Regime2BTowerLCH32::Impl {
                         std::memset(slab_a + static_cast<size_t>(rb) * stride,
                                     0, static_cast<size_t>(re - rb) * stride);
                     }
-                    if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                    if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                 } else {
-                    fft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg);
+                    if (!fft_slab(slab_a, T, 0u, stride, T, lt, ts, bar, stg)) return false;
                 }
             }
 
@@ -10854,16 +11191,16 @@ struct Regime2BTowerLCH32::Impl {
                     }
                 }
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
 
             // Step 2d + Step 3a: Recover bulk erased data blocks!
             if (use_nw6) {
                 // NW-6 Transposed Product Tree DFS: reads slab_b[0..q-1] immutably, uses slab_a[0..q-1]
                 // as stack workspace (+0 B WS!), writes recovered bulk shards directly with inv_scale!
                 // Thread-local 2 KiB recompute stack holds on-the-fly g<=128 sub-evals (2*248=496<=512 u32s).
-                exec_nw6_payload_dfs(*nw6_tree_ptr, nw6_tree_ptr->root, slab_b, slab_a,
-                                     shards, off, len, stride, lt, ts, bar, stg);
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (!exec_nw6_payload_dfs(*nw6_tree_ptr, nw6_tree_ptr->root, slab_b, slab_a,
+                                     shards, off, len, stride, lt, ts, bar, stg)) return false;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
 
                 // If RecoverAllErased also has Block-0 parity targets, lift eta_pay = R*C -> z_eval = R*C*P
                 // in-place in slab_b and interpolate Z_0 for Step 3b-out / Step 3b-in!
@@ -10876,15 +11213,15 @@ struct Regime2BTowerLCH32::Impl {
                             kt->tower32_scale(z_row, z_row, tw, stride);
                         }
                     }
-                    if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                    if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                     if (q > 1u) {
-                        ifft_slab(slab_b, q, v, stride, q, lt, ts, bar, stg);
+                        if (!ifft_slab(slab_b, q, v, stride, q, lt, ts, bar, stg)) return false;
                     }
                 }
             } else {
                 // Step 2d: Interpolate Z_0 (deg < q) in standard novel basis: z_coeffs = IFFT_q(z_eval, shift=v)
                 if (q > 1u) {
-                    ifft_slab(slab_b, q, v, stride, q, lt, ts, bar, stg);
+                    if (!ifft_slab(slab_b, q, v, stride, q, lt, ts, bar, stg)) return false;
                 }
 
                 // Step 3a: Recover bulk erased data blocks using input-pruned q-row sparse FFTs of Z_0!
@@ -10908,7 +11245,7 @@ struct Regime2BTowerLCH32::Impl {
                             }
                         }
                         if (sub_out_lim == 0u) continue;
-                        fft_slab_from_src(slab_a, slab_b, q, blk * T + u, stride, sub_out_lim, lt, ts, bar, stg);
+                        if (!fft_slab_from_src(slab_a, slab_b, q, blk * T + u, stride, sub_out_lim, lt, ts, bar, stg)) return false;
                         uint32_t local_idx = 0u;
                         for (uint32_t r = 0u; r < sub_out_lim; ++r) {
                             if (erased_mask[pos + u + r] == 0u) continue;
@@ -10921,7 +11258,7 @@ struct Regime2BTowerLCH32::Impl {
                             ++local_idx;
                         }
                         inv_cursor += sub_ecnt;
-                        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                     }
                 }
             }
@@ -10941,7 +11278,7 @@ struct Regime2BTowerLCH32::Impl {
                         }
                     }
                     if (sub_out_lim == 0u) continue;
-                    fft_slab_from_src(slab_a, slab_b, q, u, stride, sub_out_lim, lt, ts, bar, stg);
+                    if (!fft_slab_from_src(slab_a, slab_b, q, u, stride, sub_out_lim, lt, ts, bar, stg)) return false;
                     uint32_t local_idx = 0u;
                     for (uint32_t r = 0u; r < sub_out_lim; ++r) {
                         if (!is_blk0_target(u + r)) continue;
@@ -10954,16 +11291,16 @@ struct Regime2BTowerLCH32::Impl {
                         ++local_idx;
                     }
                     out_cursor += sub_ecnt;
-                    if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                    if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
                 }
             }
 
             // Step 3b-in: Recover inside [v, v + q) Block-0 targets via q-row derivative + FFT_q(shift=v):
             //   P(omega_i) = h_0(omega_i) ^ Z_0'(omega_i) / Lambda'(omega_i)
             if (in_blk0_cnt > 0u) {
-                formal_deriv_slab(slab_b, q, stride, lt, ts, bar);
+                if (!formal_deriv_slab(slab_b, q, stride, lt, ts, bar)) return false;
                 if (q > 1u) {
-                    fft_slab(slab_b, q, v, stride, in_blk0_max_rel, lt, ts, bar, stg);
+                    if (!fft_slab(slab_b, q, v, stride, in_blk0_max_rel, lt, ts, bar, stg)) return false;
                 }
                 uint32_t local_idx = 0u;
                 for (uint32_t r = 0u; r < in_blk0_max_rel; ++r) {
@@ -10977,12 +11314,12 @@ struct Regime2BTowerLCH32::Impl {
                     }
                     ++local_idx;
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             }
-
+        return true;
     }
 
-    CHEETAH_NOINLINE void decode_high_alg5_outside_chunk(uint8_t* const* shards,
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_high_alg5_outside_chunk(uint8_t* const* shards,
                                                          const uint8_t* erased_mask,
                                                          size_t shard_bytes,
                                                          const WsLayout& ws,
@@ -10999,10 +11336,10 @@ struct Regime2BTowerLCH32::Impl {
         const size_t off = cd.off;
         const size_t len = cd.len;
         const size_t stride = (len < 128u) ? size_t{128u} : len;
-        compute_cropped_h0_on_subcoset(
+        if (!compute_cropped_h0_on_subcoset(
             shards, nullptr, false, ws.blk_erased_flag,
             ctx.out_par_q, ctx.out_par_l, ctx.out_par_v, off, len, stride, slab_a, slab_b,
-            ws.slab_bytes, lt, ts, bar, stg);
+            ws.slab_bytes, lt, ts, bar, stg)) return false;
         uint32_t p_idx = 0u;
         for (uint32_t r = 0u; r < ctx.out_par_q; ++r) {
             const uint32_t i = ctx.out_par_v + r;
@@ -11015,7 +11352,8 @@ struct Regime2BTowerLCH32::Impl {
                 ++p_idx;
             }
         }
-        if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+        if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
     CHEETAH_NOINLINE size_t decode_high_alg5_pick_eff_tile(size_t shard_bytes,
@@ -11062,16 +11400,16 @@ struct Regime2BTowerLCH32::Impl {
         return eff_tile;
     }
 
-    CHEETAH_NOINLINE void decode_high_alg5_dataplane(uint8_t* const* shards,
-                                                     const uint8_t* erased_mask,
-                                                     DecodeMode mode,
-                                                     size_t shard_bytes,
-                                                     const WsLayout& ws,
-                                                     PinnedThreadPool* pool,
-                                                     const HighAlg5Ctx& ctx,
-                                                     const Nw6Tree* nw6_tree_ptr,
-                                                     const uint32_t* step2c_scale,
-                                                     const uint32_t* erased_inv_d) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_high_alg5_dataplane(uint8_t* const* shards,
+                                                                   const uint8_t* erased_mask,
+                                                                   DecodeMode mode,
+                                                                   size_t shard_bytes,
+                                                                   const WsLayout& ws,
+                                                                   PinnedThreadPool* pool,
+                                                                   const HighAlg5Ctx& ctx,
+                                                                   const Nw6Tree* nw6_tree_ptr,
+                                                                   const uint32_t* step2c_scale,
+                                                                   const uint32_t* erased_inv_d) const noexcept {
         const size_t eff_tile = decode_high_alg5_pick_eff_tile(shard_bytes, ws, pool, ctx);
         const size_t eff_chunks =
             (eff_tile != ws.tile_bytes) ? compute_num_chunks(shard_bytes, eff_tile) : ws.num_chunks;
@@ -11093,28 +11431,33 @@ struct Regime2BTowerLCH32::Impl {
             this, shards, erased_mask, &ws, &ctx, nw6_tree_ptr, step2c_scale, erased_inv_d,
             shard_bytes, eff_tile, mode, false
         };
-        dispatch_chunks_n(ws, eff_chunks, pool, [&dp](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
-                                                      uint32_t lt, uint32_t ts, SpinBarrier* bar, StageCtx stg) noexcept {
-            dp.self->decode_high_alg5_chunk(dp.shards, dp.erased_mask, dp.mode, dp.shard_bytes, dp.eff_tile,
-                                            *dp.ws, *dp.ctx, dp.nw6_tree_ptr, dp.step2c_scale, dp.erased_inv_d,
-                                            c_idx, slab_a, slab_b, lt, ts, bar, stg);
-        });
+        if (!dispatch_chunks_n(ws, eff_chunks, pool, [&dp](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
+                                                           uint32_t lt, uint32_t ts, SpinBarrier* bar, StageCtx stg) noexcept {
+                return dp.self->decode_high_alg5_chunk(dp.shards, dp.erased_mask, dp.mode, dp.shard_bytes, dp.eff_tile,
+                                                       *dp.ws, *dp.ctx, dp.nw6_tree_ptr, dp.step2c_scale, dp.erased_inv_d,
+                                                       c_idx, slab_a, slab_b, lt, ts, bar, stg);
+            })) {
+            return false;
+        }
         if (ctx.use_cropped_h0 && ctx.outside_par_cnt > 0u) {
             dp.eff_nt = effective_nt_for(shard_bytes, ws, pool);
-            dispatch_chunks_n(ws, ws.num_chunks, pool, [&dp](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
-                                                             uint32_t lt, uint32_t ts, SpinBarrier* bar, StageCtx stg) noexcept {
-                dp.self->decode_high_alg5_outside_chunk(dp.shards, dp.erased_mask, dp.shard_bytes,
-                                                        *dp.ws, *dp.ctx, dp.eff_nt,
-                                                        c_idx, slab_a, slab_b, lt, ts, bar, stg);
-            }, dp.eff_nt);
+            if (!dispatch_chunks_n(ws, ws.num_chunks, pool, [&dp](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
+                                                                  uint32_t lt, uint32_t ts, SpinBarrier* bar, StageCtx stg) noexcept {
+                    return dp.self->decode_high_alg5_outside_chunk(dp.shards, dp.erased_mask, dp.shard_bytes,
+                                                                   *dp.ws, *dp.ctx, dp.eff_nt,
+                                                                   c_idx, slab_a, slab_b, lt, ts, bar, stg);
+                }, dp.eff_nt)) {
+                return false;
+            }
         }
+        return true;
     }
 
     // ------------------------------------------------------------------------
     // Unified LowRate Alg-4 Decoder (Zero-Spillover AND Spillover!)
     // ------------------------------------------------------------------------
 
-    CHEETAH_NOINLINE void decode_low_alg4_chunk(uint8_t* const* shards,
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_low_alg4_chunk(uint8_t* const* shards,
                                                 const uint8_t* erased_mask,
                                                 size_t shard_bytes,
                                                 const WsLayout& ws,
@@ -11158,16 +11501,16 @@ struct Regime2BTowerLCH32::Impl {
                         kt->tower32_scale(dst, dst, tw, stride);
                     }
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-                ifft_slab(slab_a, T, 0u, stride, blk0_last, lt, ts, bar, stg);
-                formal_deriv_slab(slab_a, T, stride, lt, ts, bar);
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+                if (!ifft_slab(slab_a, T, 0u, stride, blk0_last, lt, ts, bar, stg)) return false;
+                if (!formal_deriv_slab(slab_a, T, stride, lt, ts, bar)) return false;
             } else {
                 row_range(T, rb, re);
                 if (rb < re) {
                     std::memset(slab_a + static_cast<size_t>(rb) * stride,
                                 0, static_cast<size_t>(re - rb) * stride);
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             }
 
             // Bulk parity blocks blk = 1 .. num_blocks - 1
@@ -11194,8 +11537,8 @@ struct Regime2BTowerLCH32::Impl {
                         kt->tower32_scale(dst, dst, tw, stride);
                     }
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-                ifft_slab(slab_b, T, blk_off, stride, last_present, lt, ts, bar, stg);
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+                if (!ifft_slab(slab_b, T, blk_off, stride, last_present, lt, ts, bar, stg)) return false;
 
                 const uint32_t factor = gf_div(c_p, eval_s_subspace(t_dim, blk_off));
                 const Tower32Twiddle tw_f = make_tower32_twiddle(factor, alpha, beta);
@@ -11204,11 +11547,11 @@ struct Regime2BTowerLCH32::Impl {
                     kt->tower32_scale_xor(slab_a + static_cast<size_t>(i) * stride,
                                           slab_b + static_cast<size_t>(i) * stride, tw_f, stride);
                 }
-                if (ts > 1u && !barrier_sync_r2b32(bar)) return;
+                if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
             }
 
             // g_eval = FFT_0(g) in slab_a, then divide erased data by Lambda'(omega_i)
-            fft_slab(slab_a, T, 0u, stride, K, lt, ts, bar, stg);
+            if (!fft_slab(slab_a, T, 0u, stride, K, lt, ts, bar, stg)) return false;
             uint32_t local_idx = 0u;
             for (uint32_t i = 0u; i < K; ++i) {
                 if (erased_mask[i] == 0u) continue;
@@ -11219,8 +11562,8 @@ struct Regime2BTowerLCH32::Impl {
                 }
                 ++local_idx;
             }
-            if (ts > 1u && !barrier_sync_r2b32(bar)) return;
-
+            if (ts > 1u && !barrier_sync_r2b32(bar)) return false;
+        return true;
     }
 
     CHEETAH_NOINLINE bool setup_low_alg4_locator(uint8_t* const* shards,
@@ -11229,7 +11572,9 @@ struct Regime2BTowerLCH32::Impl {
                                                  size_t shard_bytes,
                                                  const WsLayout& ws,
                                                  PinnedThreadPool* pool,
-                                                 uint32_t& out_erased_par_cnt) const noexcept {
+                                                 uint32_t& out_erased_par_cnt,
+                                                 bool& out_aborted) const noexcept {
+        out_aborted = false;
         // 1. Collect all erased parent coordinates [0..n_par) (e_cnt <= n_par - K < n_par)
         uint32_t e_cnt = 0u;
         uint32_t erased_data_cnt = 0u;
@@ -11271,8 +11616,10 @@ struct Regime2BTowerLCH32::Impl {
         out_erased_par_cnt = erased_par_cnt;
         if (erased_data_cnt == 0u) {
             if (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u) {
-                encode_dispatch(shards, shards + K, erased_mask + K, shard_bytes, ws, pool,
-                                /*allow_nt=*/true, /*from_decode=*/true);
+                if (encode_dispatch(shards, shards + K, erased_mask + K, shard_bytes, ws, pool,
+                                    /*allow_nt=*/true, /*from_decode=*/true) != CodecStatus::Ok) {
+                    out_aborted = true;
+                }
             }
             return false;
         }
@@ -11308,14 +11655,23 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
 
-            lch_subproduct_tree_idx_par(ws.loc_roots, h_idx, ws.loc_lam_poly, ws.loc_scratch, pool);
+            if (!lch_subproduct_tree_idx_par(ws.loc_roots, h_idx, ws.loc_lam_poly, ws.loc_scratch, pool)) {
+                out_aborted = true;
+                return false;
+            }
 
             // Evaluate H(x) on Block 0 -> 1/E'(e) = H(e) * c[n_dim]^{-1} (0 erased inversions!)
             if (gamma == 0u) {
                 const uint32_t trunc_len = std::min<uint32_t>(h_idx + 1u, T);
-                lch_eval_poly_on_block_par(ws.loc_lam_poly, trunc_len, 0u, T, dlam_blk0, pool);
+                if (!lch_eval_poly_on_block_par(ws.loc_lam_poly, trunc_len, 0u, T, dlam_blk0, pool)) {
+                    out_aborted = true;
+                    return false;
+                }
             } else {
-                lch_eval_poly_on_block_par(ws.loc_lam_poly, h_idx + 1u, 0u, n_par, ws.loc_roots, pool);
+                if (!lch_eval_poly_on_block_par(ws.loc_lam_poly, h_idx + 1u, 0u, n_par, ws.loc_roots, pool)) {
+                    out_aborted = true;
+                    return false;
+                }
                 std::memcpy(dlam_blk0, ws.loc_roots, static_cast<size_t>(T) * sizeof(uint32_t));
             }
             const uint32_t c_n = c[n_dim];
@@ -11330,7 +11686,10 @@ struct Regime2BTowerLCH32::Impl {
             // Compute H'(x) in-place, evaluate on [0..n_par) into ws.loc_roots, invert ONLY surviving shards!
             lch_formal_derivative_scalar(ws.loc_lam_poly, h_idx + 1u, ws.loc_lam_poly, h_idx);
             uint32_t* dH_eval = ws.loc_roots;
-            lch_eval_poly_on_block_par(ws.loc_lam_poly, h_idx, 0u, n_par, dH_eval, pool);
+            if (!lch_eval_poly_on_block_par(ws.loc_lam_poly, h_idx, 0u, n_par, dH_eval, pool)) {
+                out_aborted = true;
+                return false;
+            }
 
             // Safe disjoint slices inside ws.loc_scratch (capacity >= 5 * n_par words):
             //   erased_inv_d sits at [n_par + 2*T .. n_par + 3*T) <= 2.5 * n_par < 3 * n_par.
@@ -11352,7 +11711,10 @@ struct Regime2BTowerLCH32::Impl {
                     if (erased_mask[K + j] == 0u) surv_dvals[surv_cnt++] = dH_eval[T + j];
                 }
             }
-            montgomery_batch_inv_par(surv_dvals, surv_inv_d, surv_cnt, pool);
+            if (!montgomery_batch_inv_par(surv_dvals, surv_inv_d, surv_cnt, pool)) {
+                out_aborted = true;
+                return false;
+            }
 
             uint32_t sc = 0u;
             for (uint32_t i = 0u; i < K; ++i) {
@@ -11372,16 +11734,28 @@ struct Regime2BTowerLCH32::Impl {
             }
         } else {
             // Direct E path: build Lambda(x) via zero-alloc Parallel Coset-Collapsed SIMD Subproduct Tree
-            lch_subproduct_tree_idx_par(ws.loc_roots, e_cnt, ws.loc_lam_poly, ws.loc_scratch, pool);
+            if (!lch_subproduct_tree_idx_par(ws.loc_roots, e_cnt, ws.loc_lam_poly, ws.loc_scratch, pool)) {
+                out_aborted = true;
+                return false;
+            }
 
-            lch_eval_poly_on_block_par(ws.loc_lam_poly, e_cnt + 1u, 0u, n_par, lam_eval, pool);
+            if (!lch_eval_poly_on_block_par(ws.loc_lam_poly, e_cnt + 1u, 0u, n_par, lam_eval, pool)) {
+                out_aborted = true;
+                return false;
+            }
             // Formal derivative in-place in ws.loc_lam_poly (length e_cnt < n_par)
             lch_formal_derivative_scalar(ws.loc_lam_poly, e_cnt + 1u, ws.loc_lam_poly, e_cnt);
             if (gamma == 0u) {
                 const uint32_t trunc_len = std::min<uint32_t>(e_cnt, T);
-                lch_eval_poly_on_block_par(ws.loc_lam_poly, trunc_len, 0u, T, dlam_blk0, pool);
+                if (!lch_eval_poly_on_block_par(ws.loc_lam_poly, trunc_len, 0u, T, dlam_blk0, pool)) {
+                    out_aborted = true;
+                    return false;
+                }
             } else {
-                lch_eval_poly_on_block_par(ws.loc_lam_poly, e_cnt, 0u, n_par, ws.loc_roots, pool);
+                if (!lch_eval_poly_on_block_par(ws.loc_lam_poly, e_cnt, 0u, n_par, ws.loc_roots, pool)) {
+                    out_aborted = true;
+                    return false;
+                }
                 std::memcpy(dlam_blk0, ws.loc_roots, static_cast<size_t>(T) * sizeof(uint32_t));
             }
 
@@ -11391,20 +11765,24 @@ struct Regime2BTowerLCH32::Impl {
                     erased_dvals[ed_idx++] = dlam_blk0[i];
                 }
             }
-            montgomery_batch_inv_par(erased_dvals, erased_inv_d, ed_idx, pool);
+            if (!montgomery_batch_inv_par(erased_dvals, erased_inv_d, ed_idx, pool)) {
+                out_aborted = true;
+                return false;
+            }
         }
         return true;
     }
 
-    CHEETAH_NOINLINE void decode_low_alg4(uint8_t* const* shards,
-                                          const uint8_t* erased_mask,
-                                          DecodeMode mode,
-                                          size_t shard_bytes,
-                                          const WsLayout& ws,
-                                          PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool decode_low_alg4(uint8_t* const* shards,
+                                                        const uint8_t* erased_mask,
+                                                        DecodeMode mode,
+                                                        size_t shard_bytes,
+                                                        const WsLayout& ws,
+                                                        PinnedThreadPool* pool) const noexcept {
         uint32_t erased_par_cnt = 0u;
-        if (!setup_low_alg4_locator(shards, erased_mask, mode, shard_bytes, ws, pool, erased_par_cnt)) {
-            return;
+        bool aborted = false;
+        if (!setup_low_alg4_locator(shards, erased_mask, mode, shard_bytes, ws, pool, erased_par_cnt, aborted)) {
+            return !aborted;
         }
         uint32_t* lam_eval = ws.loc_scratch;
         uint32_t* erased_inv_d = ws.loc_scratch + n_par + (T << 1u);
@@ -11419,19 +11797,24 @@ struct Regime2BTowerLCH32::Impl {
             size_t shard_bytes;
         };
         const Alg4DpArgs a4{this, shards, erased_mask, &ws, lam_eval, erased_inv_d, shard_bytes};
-        dispatch_chunks(ws, pool, [&a4](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
-                                        uint32_t lt, uint32_t ts, SpinBarrier* bar,
-                                        StageCtx stg) noexcept {
-            a4.self->decode_low_alg4_chunk(a4.shards, a4.erased_mask, a4.shard_bytes, *a4.ws,
-                                           a4.lam_eval, a4.erased_inv_d,
-                                           c_idx, slab_a, slab_b, lt, ts, bar, stg);
-        });
+        if (!dispatch_chunks(ws, pool, [&a4](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
+                                             uint32_t lt, uint32_t ts, SpinBarrier* bar,
+                                             StageCtx stg) noexcept {
+                return a4.self->decode_low_alg4_chunk(a4.shards, a4.erased_mask, a4.shard_bytes, *a4.ws,
+                                                      a4.lam_eval, a4.erased_inv_d,
+                                                      c_idx, slab_a, slab_b, lt, ts, bar, stg);
+            })) {
+            return false;
+        }
 
         // 4. If RecoverAllErased and any parity was erased, re-encode ONLY erased parity slots!
         if (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u) {
-            encode_dispatch(shards, shards + K, erased_mask + K, shard_bytes, ws, pool,
-                            /*allow_nt=*/true, /*from_decode=*/true);
+            if (encode_dispatch(shards, shards + K, erased_mask + K, shard_bytes, ws, pool,
+                                /*allow_nt=*/true, /*from_decode=*/true) != CodecStatus::Ok) {
+                return false;
+            }
         }
+        return true;
     }
 
     // ------------------------------------------------------------------------
@@ -11522,37 +11905,124 @@ struct Regime2BTowerLCH32::Impl {
         return static_cast<uint64_t>(shard_bytes) >= min_shard;
     }
 
+    template <typename FnT>
+    struct ChunkLoopCtx {
+        const Impl* self;
+        const WsLayout* ws;
+        FnT* fn;
+        std::atomic<bool>* ok;
+        size_t num_chunks;
+        size_t group_bytes;
+        uint64_t bp_team_l3;
+        uint32_t pool_ccds;
+        uint32_t target_ccd;
+        bool team_stg;
+        bool eff_nt;
+    };
+
+    template <typename FnT>
+    struct ChunkShardWorker {
+        const ChunkLoopCtx<FnT>* p;
+        void operator()(const ThreadContext& ctx, size_t cb, size_t ce) const noexcept {
+            if (cb >= ce) return;
+            uint8_t* slab_a = p->ws->slabs_base + static_cast<size_t>(ctx.global_tid) * p->group_bytes;
+            uint8_t* slab_b = slab_a + p->ws->slab_bytes;
+            for (size_t c_idx = cb; c_idx < ce; ++c_idx) {
+                if (!(*p->fn)(c_idx, slab_a, slab_b, 0u, 1u, nullptr, StageCtx{})) {
+                    p->ok->store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (p->eff_nt && p->self->kt->sfence) p->self->kt->sfence();
+        }
+    };
+
+    template <typename FnT>
+    struct ChunkHybridWorker {
+        const ChunkLoopCtx<FnT>* p;
+        void operator()(const ThreadContext& ctx, size_t cb, size_t ce) const noexcept {
+            if (cb >= ce) return;
+            const size_t slot = (p->num_chunks < static_cast<size_t>(p->pool_ccds))
+                                    ? cb
+                                    : static_cast<size_t>(ctx.ccd_index);
+            uint8_t* slab_a = p->ws->slabs_base + slot * p->group_bytes;
+            uint8_t* slab_b = slab_a + p->ws->slab_bytes;
+            for (size_t c_idx = cb; c_idx < ce; ++c_idx) {
+                if (!(*p->fn)(c_idx, slab_a, slab_b, ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier, StageCtx{})) {
+                    p->ok->store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (p->eff_nt && p->self->kt->sfence) p->self->kt->sfence();
+        }
+    };
+
+    template <typename FnT>
+    struct ChunkCcd0Worker {
+        const ChunkLoopCtx<FnT>* p;
+        void operator()(const ThreadContext& ctx) const noexcept {
+            if (ctx.ccd_index != p->target_ccd) return;
+            uint8_t* slab_a = p->ws->slabs_base;
+            uint8_t* slab_b = slab_a + p->ws->slab_bytes;
+            const StageCtx stg{
+                p->team_stg ? (p->ws->stage_base + static_cast<size_t>(ctx.global_tid) * p->ws->stage_tile_bytes)
+                            : nullptr,
+                p->team_stg ? p->ws->stage_tile_bytes : 0u,
+                p->bp_team_l3
+            };
+            for (size_t c_idx = 0u; c_idx < p->num_chunks; ++c_idx) {
+                if (!(*p->fn)(c_idx, slab_a, slab_b, ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier, stg)) {
+                    p->ok->store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (p->eff_nt && p->self->kt->sfence) p->self->kt->sfence();
+        }
+    };
+
+    template <typename FnT>
+    struct ChunkBflyWorker {
+        const ChunkLoopCtx<FnT>* p;
+        void operator()(const ThreadContext& ctx) const noexcept {
+            uint8_t* slab_a = p->ws->slabs_base;
+            uint8_t* slab_b = slab_a + p->ws->slab_bytes;
+            const StageCtx stg{
+                p->team_stg ? (p->ws->stage_base + static_cast<size_t>(ctx.global_tid) * p->ws->stage_tile_bytes)
+                            : nullptr,
+                p->team_stg ? p->ws->stage_tile_bytes : 0u,
+                p->bp_team_l3
+            };
+            for (size_t c_idx = 0u; c_idx < p->num_chunks; ++c_idx) {
+                if (!(*p->fn)(c_idx, slab_a, slab_b, ctx.global_tid, ctx.num_threads, ctx.global_barrier, stg)) {
+                    p->ok->store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (p->eff_nt && p->self->kt->sfence) p->self->kt->sfence();
+        }
+    };
+
     template <typename ChunkFn>
-    CHEETAH_NOINLINE void dispatch_chunks_n(const WsLayout& ws,
-                                            size_t num_chunks,
-                                            PinnedThreadPool* pool,
-                                            ChunkFn&& fn,
-                                            bool eff_nt = false) const noexcept {
-        struct ChunkLoopCtx {
-            const Impl* self;
-            const WsLayout* ws;
-            std::remove_reference_t<ChunkFn>* fn;
-            size_t num_chunks;
-            size_t group_bytes;
-            uint64_t bp_team_l3;
-            uint32_t pool_ccds;
-            uint32_t target_ccd;
-            bool team_stg;
-            bool eff_nt;
-        };
+    [[nodiscard]] CHEETAH_NOINLINE bool dispatch_chunks_n(const WsLayout& ws,
+                                                          size_t num_chunks,
+                                                          PinnedThreadPool* pool,
+                                                          ChunkFn&& fn,
+                                                          bool eff_nt = false) const noexcept {
+        using FnT = std::remove_reference_t<ChunkFn>;
         ChunkDispatchMode mode = select_chunk_dispatch(ws, pool).mode;
         if (mode == ChunkDispatchMode::ShardChunk && num_chunks > ws.num_slabs && pool != nullptr) {
             // If caller overrode num_chunks (e.g. decode_high_alg5_dataplane), dispatch_shard_chunk_parallel
             // indexes by ctx.global_tid < pool->num_threads(); select_chunk_dispatch already checked num_slabs >= pt.
         }
         if (mode == ChunkDispatchMode::SingleThread) {
+            if (pool != nullptr && !pool->init_valid()) return false;
             uint8_t* slab_a = ws.slabs_base;
             uint8_t* slab_b = ws.slabs_base + ws.slab_bytes;
             for (size_t c_idx = 0u; c_idx < num_chunks; ++c_idx) {
-                fn(c_idx, slab_a, slab_b, 0u, 1u, nullptr, StageCtx{});
+                if (!fn(c_idx, slab_a, slab_b, 0u, 1u, nullptr, StageCtx{})) return false;
             }
             if (eff_nt && kt->sfence) kt->sfence();
-            return;
+            return true;
         }
         const uint32_t pool_ccds = pool->num_active_ccds();
         const uint32_t p_threads = pool->num_threads();
@@ -11564,81 +12034,33 @@ struct Regime2BTowerLCH32::Impl {
             (hw_l3_bytes_per_ccd > std::numeric_limits<uint64_t>::max() / team_ccds)
                 ? std::numeric_limits<uint64_t>::max()
                 : (team_ccds * hw_l3_bytes_per_ccd);
-        ChunkLoopCtx lc{
-            this, &ws, &fn, num_chunks, size_t{2u} * ws.slab_bytes, bp_team_l3, pool_ccds,
+        std::atomic<bool> ok{true};
+        ChunkLoopCtx<FnT> lc{
+            this, &ws, &fn, &ok, num_chunks, size_t{2u} * ws.slab_bytes, bp_team_l3, pool_ccds,
             single_ccd_team ? pool->thread_context(0u).ccd_index : 0u, team_stg, eff_nt
         };
         if (mode == ChunkDispatchMode::ShardChunk) {
-            pool->dispatch_shard_chunk_parallel(
-                num_chunks,
-                [&lc](const ThreadContext& ctx, size_t cb, size_t ce) {
-                    if (cb >= ce) return;
-                    uint8_t* slab_a = lc.ws->slabs_base + static_cast<size_t>(ctx.global_tid) * lc.group_bytes;
-                    uint8_t* slab_b = slab_a + lc.ws->slab_bytes;
-                    for (size_t c_idx = cb; c_idx < ce; ++c_idx) {
-                        (*lc.fn)(c_idx, slab_a, slab_b, 0u, 1u, nullptr, StageCtx{});
-                    }
-                    if (lc.eff_nt && lc.self->kt->sfence) lc.self->kt->sfence();
-                });
-            return;
+            const bool disp_ok = pool->dispatch_shard_chunk_parallel(num_chunks, ChunkShardWorker<FnT>{&lc});
+            return disp_ok && ok.load(std::memory_order_acquire);
         }
         if (mode == ChunkDispatchMode::Hybrid2DCCD) {
-            pool->dispatch_2d_ccd_hybrid(
-                num_chunks,
-                [&lc](const ThreadContext& ctx, size_t cb, size_t ce) {
-                    if (cb >= ce) return;
-                    const size_t slot = (lc.num_chunks < static_cast<size_t>(lc.pool_ccds))
-                                            ? cb
-                                            : static_cast<size_t>(ctx.ccd_index);
-                    uint8_t* slab_a = lc.ws->slabs_base + slot * lc.group_bytes;
-                    uint8_t* slab_b = slab_a + lc.ws->slab_bytes;
-                    for (size_t c_idx = cb; c_idx < ce; ++c_idx) {
-                        (*lc.fn)(c_idx, slab_a, slab_b, ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier, StageCtx{});
-                    }
-                    if (lc.eff_nt && lc.self->kt->sfence) lc.self->kt->sfence();
-                });
-            return;
+            const bool disp_ok = pool->dispatch_2d_ccd_hybrid(num_chunks, ChunkHybridWorker<FnT>{&lc});
+            return disp_ok && ok.load(std::memory_order_acquire);
         }
         if (single_ccd_team) {
-            pool->dispatch_ccd0_team([&lc](const ThreadContext& ctx) {
-                if (ctx.ccd_index != lc.target_ccd) return;
-                uint8_t* slab_a = lc.ws->slabs_base;
-                uint8_t* slab_b = slab_a + lc.ws->slab_bytes;
-                const StageCtx stg{
-                    lc.team_stg ? (lc.ws->stage_base + static_cast<size_t>(ctx.global_tid) * lc.ws->stage_tile_bytes)
-                                : nullptr,
-                    lc.team_stg ? lc.ws->stage_tile_bytes : 0u,
-                    lc.bp_team_l3
-                };
-                for (size_t c_idx = 0u; c_idx < lc.num_chunks; ++c_idx) {
-                    (*lc.fn)(c_idx, slab_a, slab_b, ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier, stg);
-                }
-                if (lc.eff_nt && lc.self->kt->sfence) lc.self->kt->sfence();
-            });
-            return;
+            const bool disp_ok = pool->dispatch_ccd0_team(ChunkCcd0Worker<FnT>{&lc});
+            return disp_ok && ok.load(std::memory_order_acquire);
         }
-        pool->dispatch_butterfly_parallel([&lc](const ThreadContext& ctx) {
-            uint8_t* slab_a = lc.ws->slabs_base;
-            uint8_t* slab_b = slab_a + lc.ws->slab_bytes;
-            const StageCtx stg{
-                lc.team_stg ? (lc.ws->stage_base + static_cast<size_t>(ctx.global_tid) * lc.ws->stage_tile_bytes)
-                            : nullptr,
-                lc.team_stg ? lc.ws->stage_tile_bytes : 0u,
-                lc.bp_team_l3
-            };
-            for (size_t c_idx = 0u; c_idx < lc.num_chunks; ++c_idx) {
-                (*lc.fn)(c_idx, slab_a, slab_b, ctx.global_tid, ctx.num_threads, ctx.global_barrier, stg);
-            }
-            if (lc.eff_nt && lc.self->kt->sfence) lc.self->kt->sfence();
-        });
+        const bool disp_ok = pool->dispatch_butterfly_parallel(ChunkBflyWorker<FnT>{&lc});
+        return disp_ok && ok.load(std::memory_order_acquire);
     }
 
     template <typename ChunkFn>
-    inline void dispatch_chunks(const WsLayout& ws,
-                                PinnedThreadPool* pool,
-                                ChunkFn&& fn,
-                                bool eff_nt = false) const noexcept {
-        dispatch_chunks_n(ws, ws.num_chunks, pool, static_cast<ChunkFn&&>(fn), eff_nt);
+    [[nodiscard]] inline bool dispatch_chunks(const WsLayout& ws,
+                                              PinnedThreadPool* pool,
+                                              ChunkFn&& fn,
+                                              bool eff_nt = false) const noexcept {
+        return dispatch_chunks_n(ws, ws.num_chunks, pool, static_cast<ChunkFn&&>(fn), eff_nt);
     }
 
     // S=64 B 256-shard pure-GF(2^8) deferred-shear block-range accumulator (+0 B workspace!):
@@ -11739,12 +12161,15 @@ struct Regime2BTowerLCH32::Impl {
                                     size_t bi_begin,
                                     size_t bi_end,
                                     uint8_t* acc_w,
-                                    uint8_t* tmp_w) const noexcept {
+                                    uint8_t* tmp_w,
+                                    uint8_t* opt_leaf128) const noexcept {
         const size_t slab128 = static_cast<size_t>(T) * size_t{128u};
         uint8_t* const hi128 = tmp_w;
-        uint8_t raw_leaf128[4096 + 63];
-        uint8_t* const leaf128 = reinterpret_cast<uint8_t*>(
-            (reinterpret_cast<uintptr_t>(raw_leaf128) + uintptr_t{63u}) & ~uintptr_t{63u});
+        uint8_t raw_leaf128[2048 + 63];
+        uint8_t* const leaf128 = (opt_leaf128 != nullptr)
+            ? opt_leaf128
+            : reinterpret_cast<uint8_t*>(
+                  (reinterpret_cast<uintptr_t>(raw_leaf128) + uintptr_t{63u}) & ~uintptr_t{63u});
         bool acc_init = false;
 
         for (size_t bi = bi_begin; bi < bi_end; ) {
@@ -11850,12 +12275,12 @@ struct Regime2BTowerLCH32::Impl {
             if (c.can_zc_in && stage_tier_in_block(0u, shift, t_dim) == StageTier::GF2p32) {
                 const R2b32PtrSlice slice = c.data_shards.sub(pos);
                 if (!acc_init) {
-                    ifft_slab_from_ptrs(acc_w, T, shift, stride, slice, src_off,
-                                        0u, 1u, nullptr, StageCtx{});
+                    (void)ifft_slab_from_ptrs(acc_w, T, shift, stride, slice, src_off,
+                                              0u, 1u, nullptr, StageCtx{});
                     acc_init = true;
                 } else {
-                    ifft_slab_xor_acc_from_ptrs(acc_w, tmp_w, T, shift, stride, slice, src_off,
-                                                0u, 1u, nullptr, StageCtx{});
+                    (void)ifft_slab_xor_acc_from_ptrs(acc_w, tmp_w, T, shift, stride, slice, src_off,
+                                                      0u, 1u, nullptr, StageCtx{});
                 }
             } else {
                 uint8_t* target = acc_init ? tmp_w : acc_w;
@@ -11864,10 +12289,10 @@ struct Regime2BTowerLCH32::Impl {
                                    c.data_shards.get(pos + i), src_off, size_t{128u});
                 }
                 if (!acc_init) {
-                    ifft_slab(acc_w, T, shift, stride, T, 0u, 1u, nullptr, StageCtx{});
+                    (void)ifft_slab(acc_w, T, shift, stride, T, 0u, 1u, nullptr, StageCtx{});
                     acc_init = true;
                 } else {
-                    ifft_slab_xor_acc(acc_w, tmp_w, T, shift, stride, T, 0u, 1u, nullptr, StageCtx{});
+                    (void)ifft_slab_xor_acc(acc_w, tmp_w, T, shift, stride, T, 0u, 1u, nullptr, StageCtx{});
                 }
             }
         }
@@ -11882,10 +12307,10 @@ struct Regime2BTowerLCH32::Impl {
         const size_t dst_off = c.parity_base_off + slice_off;
         uint8_t* base = c.ws->slabs_base;
         if (c.can_zc_out) {
-            fft_slab_to_ptrs(base, T, 0u, stride, c.parity_shards, dst_off, M,
-                             c.allow_nt, c.eff_nt, 0u, 1u, nullptr, StageCtx{});
+            (void)fft_slab_to_ptrs(base, T, 0u, stride, c.parity_shards, dst_off, M,
+                                   c.allow_nt, c.eff_nt, 0u, 1u, nullptr, StageCtx{});
         } else {
-            fft_slab(base, T, 0u, stride, M, 0u, 1u, nullptr, StageCtx{});
+            (void)fft_slab(base, T, 0u, stride, M, 0u, 1u, nullptr, StageCtx{});
             for (uint32_t i = 0u; i < M; ++i) {
                 store_row_slice(c.parity_shards[i], base + static_cast<size_t>(i) * stride,
                                 dst_off, size_t{128u}, c.eff_nt);
@@ -11893,12 +12318,12 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    CHEETAH_NOINLINE void encode_priv_tail64(const PrivReduceCtx& c,
-                                             size_t wid,
-                                             size_t blk_b,
-                                             size_t blk_e,
-                                             uint8_t* acc_w,
-                                             uint8_t* tmp_w) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool encode_priv_tail64(const PrivReduceCtx& c,
+                                                           size_t wid,
+                                                           size_t blk_b,
+                                                           size_t blk_e,
+                                                           uint8_t* acc_w,
+                                                           uint8_t* tmp_w) const noexcept {
         constexpr size_t stride = size_t{128u};
         constexpr size_t kPrivPrefixBytes = size_t{16384u};
         const WsLayout& ws = *c.ws;
@@ -11915,12 +12340,12 @@ struct Regime2BTowerLCH32::Impl {
                 (c.data_shards.vp != nullptr) ? (c.data_shards.vp + c.data_shards.offset) : nullptr;
             kt->encode_s64_range(u8_base, vp_base, src_off, bulk_k, blk_b, blk_e,
                                  acc_w, tmp_w, &s64_tbl, /*pf_dist=*/16u);
-            if (!barrier_sync_r2b32(c.reduce_bar)) return;
+            if (!barrier_sync_r2b32(c.reduce_bar)) return false;
             for (size_t step = 1u; step < c.W; step <<= 1u) {
                 if ((wid % (size_t{2u} * step)) == 0u && (wid + step) < c.W) {
                     kt->xor_mem(acc_w, acc_for(wid + step), slab64);
                 }
-                if (!barrier_sync_r2b32(c.reduce_bar)) return;
+                if (!barrier_sync_r2b32(c.reduce_bar)) return false;
             }
             if (wid == 0u) {
                 for (uint32_t r = 0u; r < T; ++r) {
@@ -11928,7 +12353,7 @@ struct Regime2BTowerLCH32::Impl {
                                   ws.slabs_base + static_cast<size_t>(r) * size_t{64u});
                 }
                 const size_t dst_off = c.parity_base_off + c.full_128;
-                fft_slab(tmp_w, T, 0u, stride, M, 0u, 1u, nullptr, StageCtx{});
+                (void)fft_slab(tmp_w, T, 0u, stride, M, 0u, 1u, nullptr, StageCtx{});
                 for (uint32_t i = 0u; i < M; ++i) {
                     store_row_slice(c.parity_shards[i], tmp_w + static_cast<size_t>(i) * stride,
                                     dst_off, size_t{64u}, c.eff_nt);
@@ -11949,26 +12374,26 @@ struct Regime2BTowerLCH32::Impl {
                                        c.data_shards.get(pos + i), src_off, size_t{64u});
                     }
                     if (!acc_init) {
-                        ifft_slab(acc_w, T, shift, stride, T, 0u, 1u, nullptr, StageCtx{});
+                        (void)ifft_slab(acc_w, T, shift, stride, T, 0u, 1u, nullptr, StageCtx{});
                         acc_init = true;
                     } else {
-                        ifft_slab_xor_acc(acc_w, tmp_w, T, shift, stride, T, 0u, 1u, nullptr, StageCtx{});
+                        (void)ifft_slab_xor_acc(acc_w, tmp_w, T, shift, stride, T, 0u, 1u, nullptr, StageCtx{});
                     }
                 }
                 if (!acc_init) {
                     std::memset(acc_w, 0, c.slab_b);
                 }
             }
-            if (!barrier_sync_r2b32(c.reduce_bar)) return;
+            if (!barrier_sync_r2b32(c.reduce_bar)) return false;
             for (size_t step = 1u; step < c.W; step <<= 1u) {
                 if ((wid % (size_t{2u} * step)) == 0u && (wid + step) < c.W) {
                     kt->xor_mem(acc_w, acc_for(wid + step), c.slab_b);
                 }
-                if (!barrier_sync_r2b32(c.reduce_bar)) return;
+                if (!barrier_sync_r2b32(c.reduce_bar)) return false;
             }
             if (wid == 0u) {
                 const size_t dst_off = c.parity_base_off + c.full_128;
-                fft_slab(ws.slabs_base, T, 0u, stride, M, 0u, 1u, nullptr, StageCtx{});
+                (void)fft_slab(ws.slabs_base, T, 0u, stride, M, 0u, 1u, nullptr, StageCtx{});
                 for (uint32_t i = 0u; i < M; ++i) {
                     store_row_slice(c.parity_shards[i],
                                     ws.slabs_base + static_cast<size_t>(i) * stride,
@@ -11976,10 +12401,11 @@ struct Regime2BTowerLCH32::Impl {
                 }
             }
         }
+        return true;
     }
 
-    CHEETAH_NOINLINE void encode_high_private_reduce_worker(const PrivReduceCtx& c,
-                                                            uint32_t rank) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool encode_high_private_reduce_worker(const PrivReduceCtx& c,
+                                                                          uint32_t rank) const noexcept {
         constexpr size_t kPrivPrefixBytes = size_t{16384u};
         const WsLayout& ws = *c.ws;
         auto acc_for = [&](size_t w_i) noexcept -> uint8_t* {
@@ -12012,16 +12438,19 @@ struct Regime2BTowerLCH32::Impl {
         for (size_t slice_off = 0u; slice_off < c.full_128; slice_off += size_t{128u}) {
             const size_t src_off = c.data_base_off + slice_off;
             if (c.can_s128_defer) {
-                encode_s128_defer256_range(c.data_shards, src_off, blk_b, blk_e, acc_w, tmp_w);
+                uint8_t* const opt_leaf = (T > 16u)
+                    ? ((wid == 0u) ? (c.priv_buf + size_t{4096u}) : (tmp_w + c.slab_b))
+                    : nullptr;
+                encode_s128_defer256_range(c.data_shards, src_off, blk_b, blk_e, acc_w, tmp_w, opt_leaf);
             } else {
                 encode_priv_s128_general(c, src_off, blk_b, blk_e, acc_w, tmp_w);
             }
-            if (!barrier_sync_r2b32(c.reduce_bar)) return;
+            if (!barrier_sync_r2b32(c.reduce_bar)) return false;
             for (size_t step = 1u; step < c.W; step <<= 1u) {
                 if ((wid % (size_t{2u} * step)) == 0u && (wid + step) < c.W) {
                     kt->xor_mem(acc_w, acc_for(wid + step), c.slab_b);
                 }
-                if (!barrier_sync_r2b32(c.reduce_bar)) return;
+                if (!barrier_sync_r2b32(c.reduce_bar)) return false;
             }
             if (wid == 0u) {
                 encode_priv_finish_128(c, slice_off);
@@ -12030,9 +12459,10 @@ struct Regime2BTowerLCH32::Impl {
 
         // 2. Optional trailing 64 B quarter-lane tail (e.g. S = 64, 192, 320, ...).
         if (c.tail_64 != 0u) {
-            encode_priv_tail64(c, wid, blk_b, blk_e, acc_w, tmp_w);
+            if (!encode_priv_tail64(c, wid, blk_b, blk_e, acc_w, tmp_w)) return false;
         }
         if (wid == 0u && c.eff_nt && kt->sfence != nullptr) kt->sfence();
+        return true;
     }
 
     bool encode_high_private_reduce(R2b32PtrSlice data_shards,
@@ -12045,7 +12475,9 @@ struct Regime2BTowerLCH32::Impl {
                                     PinnedThreadPool* pool,
                                     bool allow_nt,
                                     bool eff_nt,
+                                    bool& out_aborted,
                                     size_t parity_base_off = 0u) const noexcept {
+        out_aborted = false;
         if (profile != PhiLCH32Profile::HighRate || has_spillover ||
             data_shards.allow_null ||
             (data_shards.u8 == nullptr && data_shards.vp == nullptr) ||
@@ -12073,19 +12505,23 @@ struct Regime2BTowerLCH32::Impl {
              kt->encode_s64_range != nullptr);
         const size_t slab64_b = static_cast<size_t>(T) * size_t{64u};
         const bool s64_only = (can_s64_native && full_128 == 0u);
-        const size_t worker_bytes = s64_only ? (size_t{3u} * slab64_b) : pair_bytes;
         constexpr size_t kPrivPrefixBytes = size_t{16384u};
-        if (priv_bytes <= kPrivPrefixBytes || (priv_bytes - kPrivPrefixBytes) < worker_bytes) {
+        const size_t base_worker_bytes = s64_only ? (size_t{3u} * slab64_b) : pair_bytes;
+        if (priv_bytes <= kPrivPrefixBytes || (priv_bytes - kPrivPrefixBytes) < base_worker_bytes) {
             return false;
         }
-        const size_t extra_workers = (priv_bytes - kPrivPrefixBytes) / worker_bytes;
+        const size_t avail_priv = priv_bytes - kPrivPrefixBytes;
+        const size_t extra_workers = avail_priv / base_worker_bytes;
         const size_t total_data_blks = static_cast<size_t>(bulk_k / T);
         const size_t W = std::min<size_t>({static_cast<size_t>(pool->num_threads()),
                                            size_t{1u} + extra_workers,
                                            total_data_blks});
         if (W < 2u) return false;
 
-        const bool can_s128_defer = (can_s64_defer && T <= 32u);
+        const bool fit_t32_leaf = (!s64_only && can_s64_defer && T == 32u &&
+                                   avail_priv >= (W - size_t{1u}) * (size_t{3u} * slab_b));
+        const size_t worker_bytes = fit_t32_leaf ? (size_t{3u} * slab_b) : base_worker_bytes;
+        const bool can_s128_defer = can_s64_defer && (T <= 16u || fit_t32_leaf);
         const size_t blks_per_grp = can_s64_defer ? (size_t{256u} >> t_dim) : size_t{1u};
         const bool align_grp_cuts = can_s64_defer && (total_data_blks >= size_t{2u} * W * blks_per_grp);
         const bool can_zc_in = (T >= 2u && kt->loc_ops != nullptr);
@@ -12103,6 +12539,7 @@ struct Regime2BTowerLCH32::Impl {
         const uintptr_t ctx_addr =
             (bar_addr + sizeof(SpinBarrier) + (kCtxAlign - 1u)) & ~(kCtxAlign - 1u);
         auto* reduce_bar = new (reinterpret_cast<void*>(bar_addr)) SpinBarrier(static_cast<uint32_t>(W));
+        reduce_bar->set_owner_pool(pool);
         auto* pctx = new (reinterpret_cast<void*>(ctx_addr)) PrivReduceCtx{
             data_shards, data_base_off, parity_shards, parity_base_off, &ws, priv_buf,
             worker_bytes, slab_b, slab64_b, full_128, tail_64, total_data_blks, W, blks_per_grp,
@@ -12110,11 +12547,19 @@ struct Regime2BTowerLCH32::Impl {
             align_grp_cuts, can_zc_in, can_zc_out, allow_nt, eff_nt
         };
         const Impl* self = this;
-        pool->dispatch_subset(static_cast<uint32_t>(W),
-                              [self, pctx](uint32_t rank, uint32_t, const ThreadContext&) noexcept {
-                                  self->encode_high_private_reduce_worker(*pctx, rank);
-                              });
+        std::atomic<bool> ok{true};
+        const bool disp_ok = pool->dispatch_subset(
+            static_cast<uint32_t>(W),
+            [self, pctx, &ok](uint32_t rank, uint32_t, const ThreadContext&) noexcept {
+                if (!self->encode_high_private_reduce_worker(*pctx, rank)) {
+                    ok.store(false, std::memory_order_relaxed);
+                }
+            });
         reduce_bar->~SpinBarrier();
+        if (!disp_ok || !ok.load(std::memory_order_acquire)) {
+            out_aborted = true;
+            return false;
+        }
         return true;
     }
 
@@ -12240,8 +12685,8 @@ struct Regime2BTowerLCH32::Impl {
                                     kt->copy_mem(leaf_buf + static_cast<size_t>(r) * slen,
                                                  parity_shards[r] + cur_off, slen);
                                 }
-                                fft_slab_to_ptrs(leaf_buf, T, 0u, slen, parity_shards, cur_off, M,
-                                                 allow_nt, eff_nt, 0u, 1u, nullptr, stg);
+                                (void)fft_slab_to_ptrs(leaf_buf, T, 0u, slen, parity_shards, cur_off, M,
+                                                       allow_nt, eff_nt, 0u, 1u, nullptr, stg);
                             }
                         }
                         if (eff_nt && kt->sfence != nullptr) kt->sfence();
@@ -12268,10 +12713,10 @@ struct Regime2BTowerLCH32::Impl {
         bool eff_nt;
     };
 
-    static CHEETAH_NOINLINE void dispatch_nw7a_mt_r2b32(PinnedThreadPool* pool,
-                                                        uint32_t nw,
-                                                        const Nw7aDispCtx* nctx_p) noexcept {
-        r2b32_pool_dispatch_subset(
+    [[nodiscard]] static CHEETAH_NOINLINE bool dispatch_nw7a_mt_r2b32(PinnedThreadPool* pool,
+                                                                      uint32_t nw,
+                                                                      const Nw7aDispCtx* nctx_p) noexcept {
+        return r2b32_pool_dispatch_subset(
             pool, nw,
             [nctx_p](uint32_t rank, uint32_t, const ThreadContext&) noexcept {
                 const size_t w = static_cast<size_t>(rank);
@@ -12296,7 +12741,9 @@ struct Regime2BTowerLCH32::Impl {
                                                    bool c3b_base_ok,
                                                    size_t c3b_dirty_bytes,
                                                    bool allow_nt,
-                                                   bool eff_nt) const noexcept {
+                                                   bool eff_nt,
+                                                   bool& out_aborted) const noexcept {
+        out_aborted = false;
         if (profile != PhiLCH32Profile::HighRate || has_spillover || M != T) return false;
         const r2b32::R2B32LocatorOps* ds_ops = active_ds_ops();
         if (ds_ops == nullptr) return false;
@@ -12345,81 +12792,96 @@ struct Regime2BTowerLCH32::Impl {
         const size_t half_ws = (per_worker_ws >> 1u) & ~size_t{63u};
         if (half_ws < static_cast<size_t>(T) * size_t{128u}) return false;
         if (nw <= 1u) {
+            if (pool != nullptr && !pool->init_valid()) {
+                out_aborted = true;
+                return false;
+            }
             encode_nw7a_slice_worker(data_shards, data_base_off, parity_shards, ds_ops,
                                      use_pure_gf8_256, st_begin, grp_bits, lo_mask,
                                      blks_per_grp, half_ws, allow_nt, eff_nt,
                                      0u, full_128, ws.slabs_base, ws.slabs_base + half_ws);
         } else {
-            run_nw7a_mt_box(data_shards, data_base_off, parity_shards, ds_ops, ws.slabs_base,
-                            total_128_pkts, nw, per_worker_ws, half_ws, st_begin, grp_bits, lo_mask,
-                            blks_per_grp, use_pure_gf8_256, allow_nt, eff_nt, pool);
+            if (!run_nw7a_mt_box(data_shards, data_base_off, parity_shards, ds_ops, ws.slabs_base,
+                                 total_128_pkts, nw, per_worker_ws, half_ws, st_begin, grp_bits, lo_mask,
+                                 blks_per_grp, use_pure_gf8_256, allow_nt, eff_nt, pool)) {
+                out_aborted = true;
+                return false;
+            }
         }
         if (tail_len != 0u) {
-            encode_nw7a_tail_chunk(data_shards, data_base_off, parity_shards, full_128, tail_len,
-                                   ws, c3b_base_ok, c3b_dirty_bytes, pool, allow_nt, eff_nt);
+            if (!encode_nw7a_tail_chunk(data_shards, data_base_off, parity_shards, full_128, tail_len,
+                                        ws, c3b_base_ok, c3b_dirty_bytes, pool, allow_nt, eff_nt)) {
+                out_aborted = true;
+                return false;
+            }
         }
         return true;
     }
 
-    CHEETAH_NOINLINE void run_nw7a_mt_box(R2b32PtrSlice data_shards,
-                                          size_t data_base_off,
-                                          uint8_t* const* parity_shards,
-                                          const r2b32::R2B32LocatorOps* ds_ops,
-                                          uint8_t* slabs_base,
-                                          size_t total_128_pkts,
-                                          size_t nw,
-                                          size_t per_worker_ws,
-                                          size_t half_ws,
-                                          uint32_t st_begin,
-                                          uint32_t grp_bits,
-                                          uint32_t lo_mask,
-                                          uint32_t blks_per_grp,
-                                          bool use_pure_gf8_256,
-                                          bool allow_nt,
-                                          bool eff_nt,
-                                          PinnedThreadPool* pool) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool run_nw7a_mt_box(R2b32PtrSlice data_shards,
+                                                        size_t data_base_off,
+                                                        uint8_t* const* parity_shards,
+                                                        const r2b32::R2B32LocatorOps* ds_ops,
+                                                        uint8_t* slabs_base,
+                                                        size_t total_128_pkts,
+                                                        size_t nw,
+                                                        size_t per_worker_ws,
+                                                        size_t half_ws,
+                                                        uint32_t st_begin,
+                                                        uint32_t grp_bits,
+                                                        uint32_t lo_mask,
+                                                        uint32_t blks_per_grp,
+                                                        bool use_pure_gf8_256,
+                                                        bool allow_nt,
+                                                        bool eff_nt,
+                                                        PinnedThreadPool* pool) const noexcept {
         const Nw7aDispCtx nctx{
             this, data_shards, data_base_off, parity_shards, ds_ops, slabs_base,
             total_128_pkts, nw, per_worker_ws, half_ws, st_begin, grp_bits, lo_mask,
             blks_per_grp, use_pure_gf8_256, allow_nt, eff_nt
         };
-        dispatch_nw7a_mt_r2b32(pool, static_cast<uint32_t>(nw), &nctx);
+        return dispatch_nw7a_mt_r2b32(pool, static_cast<uint32_t>(nw), &nctx);
     }
 
-    CHEETAH_NOINLINE void encode_nw7a_tail_chunk(R2b32PtrSlice data_shards,
-                                                 size_t data_base_off,
-                                                 uint8_t* const* parity_shards,
-                                                 size_t full_128,
-                                                 size_t tail_len,
-                                                 const WsLayout& ws,
-                                                 bool c3b_base_ok,
-                                                 size_t c3b_dirty_bytes,
-                                                 PinnedThreadPool* pool,
-                                                 bool allow_nt,
-                                                 bool eff_nt) const noexcept {
-        if (!(tail_len == size_t{64u} && c3b_base_ok &&
-              encode_high_private_reduce(data_shards, data_base_off + full_128,
-                                         parity_shards, size_t{64u}, ws,
-                                         reinterpret_cast<uint8_t*>(ws.dirty_blk_list),
-                                         c3b_dirty_bytes, pool, allow_nt, eff_nt,
-                                         full_128))) {
-            encode_chunk(data_shards, data_base_off, parity_shards, nullptr,
-                         full_128, tail_len, ws.slabs_base,
-                         ws.slabs_base + ws.slab_bytes,
-                         allow_nt, eff_nt, 0u, 1u, nullptr, StageCtx{});
-            if (eff_nt && kt->sfence != nullptr) kt->sfence();
+    [[nodiscard]] CHEETAH_NOINLINE bool encode_nw7a_tail_chunk(R2b32PtrSlice data_shards,
+                                                               size_t data_base_off,
+                                                               uint8_t* const* parity_shards,
+                                                               size_t full_128,
+                                                               size_t tail_len,
+                                                               const WsLayout& ws,
+                                                               bool c3b_base_ok,
+                                                               size_t c3b_dirty_bytes,
+                                                               PinnedThreadPool* pool,
+                                                               bool allow_nt,
+                                                               bool eff_nt) const noexcept {
+        bool c3b_aborted = false;
+        if (tail_len == size_t{64u} && c3b_base_ok) {
+            if (encode_high_private_reduce(data_shards, data_base_off + full_128,
+                                           parity_shards, size_t{64u}, ws,
+                                           reinterpret_cast<uint8_t*>(ws.dirty_blk_list),
+                                           c3b_dirty_bytes, pool, allow_nt, eff_nt,
+                                           c3b_aborted, full_128)) {
+                return true;
+            }
+            if (c3b_aborted) return false;
         }
+        (void)encode_chunk(data_shards, data_base_off, parity_shards, nullptr,
+                           full_128, tail_len, ws.slabs_base,
+                           ws.slabs_base + ws.slab_bytes,
+                           allow_nt, eff_nt, 0u, 1u, nullptr, StageCtx{});
+        if (eff_nt && kt->sfence != nullptr) kt->sfence();
+        return true;
     }
 
-    CHEETAH_NOINLINE void encode_dispatch(R2b32PtrSlice data_shards,
-                         size_t data_base_off,
-                         uint8_t* const* parity_shards,
-                         const uint8_t* write_parity_mask,
-                         size_t shard_bytes,
-                         const WsLayout& ws,
-                         PinnedThreadPool* pool,
-                         bool allow_nt = true,
-                         bool from_decode = false) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE CodecStatus encode_dispatch(R2b32PtrSlice data_shards,
+                                                               size_t data_base_off,
+                                                               uint8_t* const* parity_shards,
+                                                               const uint8_t* write_parity_mask,
+                                                               size_t shard_bytes,
+                                                               const WsLayout& ws,
+                                                               PinnedThreadPool* pool,
+                                                               bool allow_nt = true,
+                                                               bool from_decode = false) const noexcept {
         const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, ws, pool);
 
         // Pre-check C-3b eligibility so small-S and odd-64B MT stripes on large-K (e.g. 16.7M+64
@@ -12470,18 +12932,25 @@ struct Regime2BTowerLCH32::Impl {
               c3b_W >= total_128_pkts * size_t{2u}));
 
         if (!c3b_eligible && !from_decode && write_parity_mask == nullptr && has_data_ptrs &&
-            full_128 >= size_t{128u} &&
-            try_encode_nw7a_fastpath(data_shards, data_base_off, parity_shards, shard_bytes,
-                                     ws, pool, c3b_base_ok, c3b_dirty_bytes, allow_nt, eff_nt)) {
-            return;
+            full_128 >= size_t{128u}) {
+            bool nw7a_aborted = false;
+            if (try_encode_nw7a_fastpath(data_shards, data_base_off, parity_shards, shard_bytes,
+                                         ws, pool, c3b_base_ok, c3b_dirty_bytes, allow_nt, eff_nt,
+                                         nw7a_aborted)) {
+                return CodecStatus::Ok;
+            }
+            if (nw7a_aborted) return CodecStatus::InternalError;
         }
 
         // C-3b: Private transform-buffer HighRate reductions strictly after NW-7a (mutually exclusive).
-        if (c3b_eligible &&
-            encode_high_private_reduce(data_shards, data_base_off, parity_shards, shard_bytes,
-                                       ws, reinterpret_cast<uint8_t*>(ws.dirty_blk_list),
-                                       c3b_dirty_bytes, pool, allow_nt, eff_nt)) {
-            return;
+        if (c3b_eligible) {
+            bool c3b_aborted = false;
+            if (encode_high_private_reduce(data_shards, data_base_off, parity_shards, shard_bytes,
+                                           ws, reinterpret_cast<uint8_t*>(ws.dirty_blk_list),
+                                           c3b_dirty_bytes, pool, allow_nt, eff_nt, c3b_aborted)) {
+                return CodecStatus::Ok;
+            }
+            if (c3b_aborted) return CodecStatus::InternalError;
         }
 
         if (profile == PhiLCH32Profile::HighRate && !from_decode && !has_spillover &&
@@ -12489,23 +12958,26 @@ struct Regime2BTowerLCH32::Impl {
             shard_bytes == size_t{64u} && t_dim >= 2u && t_dim <= 7u && pure_gf8_st0_lo256 &&
             ws.num_chunks == 1u && ws.slabs_base != nullptr &&
             ws.slab_bytes >= static_cast<size_t>(T) * size_t{128u}) {
+            if (pool != nullptr && !pool->init_valid()) return CodecStatus::InternalError;
             encode_s64_1t_fastpath(data_shards, data_base_off, parity_shards, ws, eff_nt);
-            return;
+            return CodecStatus::Ok;
         }
 
-        dispatch_encode_chunks_r2b32(data_shards, data_base_off, parity_shards, write_parity_mask,
-                                     shard_bytes, ws, pool, allow_nt, eff_nt);
+        return dispatch_encode_chunks_r2b32(data_shards, data_base_off, parity_shards, write_parity_mask,
+                                            shard_bytes, ws, pool, allow_nt, eff_nt)
+                   ? CodecStatus::Ok
+                   : CodecStatus::InternalError;
     }
 
-    CHEETAH_NOINLINE void dispatch_encode_chunks_r2b32(R2b32PtrSlice data_shards,
-                                                       size_t data_base_off,
-                                                       uint8_t* const* parity_shards,
-                                                       const uint8_t* write_parity_mask,
-                                                       size_t shard_bytes,
-                                                       const WsLayout& ws,
-                                                       PinnedThreadPool* pool,
-                                                       bool allow_nt,
-                                                       bool eff_nt) const noexcept {
+    [[nodiscard]] CHEETAH_NOINLINE bool dispatch_encode_chunks_r2b32(R2b32PtrSlice data_shards,
+                                                                     size_t data_base_off,
+                                                                     uint8_t* const* parity_shards,
+                                                                     const uint8_t* write_parity_mask,
+                                                                     size_t shard_bytes,
+                                                                     const WsLayout& ws,
+                                                                     PinnedThreadPool* pool,
+                                                                     bool allow_nt,
+                                                                     bool eff_nt) const noexcept {
         struct EncChunkArgs {
             const Impl* self;
             R2b32PtrSlice data_shards;
@@ -12522,13 +12994,13 @@ struct Regime2BTowerLCH32::Impl {
             shard_bytes, ws.tile_bytes, allow_nt, eff_nt
         };
         const EncChunkArgs* eargs = &eargs_v;
-        dispatch_chunks(ws, pool, [eargs](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
-                                          uint32_t lt, uint32_t ts, SpinBarrier* bar,
-                                          StageCtx stg) noexcept {
+        return dispatch_chunks(ws, pool, [eargs](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
+                                                 uint32_t lt, uint32_t ts, SpinBarrier* bar,
+                                                 StageCtx stg) noexcept {
             const ChunkDesc cd = eargs->self->chunk_desc(eargs->shard_bytes, eargs->tile_bytes, c_idx);
-            eargs->self->encode_chunk(eargs->data_shards, eargs->data_base_off, eargs->parity_shards,
-                                      eargs->write_parity_mask, cd.off, cd.len, slab_a, slab_b,
-                                      eargs->allow_nt, eargs->eff_nt, lt, ts, bar, stg);
+            return eargs->self->encode_chunk(eargs->data_shards, eargs->data_base_off, eargs->parity_shards,
+                                             eargs->write_parity_mask, cd.off, cd.len, slab_a, slab_b,
+                                             eargs->allow_nt, eargs->eff_nt, lt, ts, bar, stg);
         }, eff_nt);
     }
 
@@ -12550,7 +13022,7 @@ struct Regime2BTowerLCH32::Impl {
                 pad_64_to_128(tmp128 + static_cast<size_t>(r) * size_t{128u},
                               ws.slabs_base + static_cast<size_t>(r) * size_t{64u});
             }
-            fft_slab(tmp128, T, 0u, size_t{128u}, M, 0u, 1u, nullptr, StageCtx{});
+            (void)fft_slab(tmp128, T, 0u, size_t{128u}, M, 0u, 1u, nullptr, StageCtx{});
             for (uint32_t i = 0u; i < M; ++i) {
                 store_row_slice(parity_shards[i],
                                 tmp128 + static_cast<size_t>(i) * size_t{128u},
@@ -12559,7 +13031,7 @@ struct Regime2BTowerLCH32::Impl {
         } else {
             encode_s64_defer256_range(data_shards, data_base_off, 0u, total_data_blks,
                                       ws.slabs_base, ws.slabs_base + ws.slab_bytes);
-            fft_slab(ws.slabs_base, T, 0u, size_t{128u}, M, 0u, 1u, nullptr, StageCtx{});
+            (void)fft_slab(ws.slabs_base, T, 0u, size_t{128u}, M, 0u, 1u, nullptr, StageCtx{});
             for (uint32_t i = 0u; i < M; ++i) {
                 store_row_slice(parity_shards[i],
                                 ws.slabs_base + static_cast<size_t>(i) * size_t{128u},
@@ -12569,16 +13041,16 @@ struct Regime2BTowerLCH32::Impl {
         if (eff_nt && kt->sfence != nullptr) kt->sfence();
     }
 
-    inline void encode_dispatch(const uint8_t* const* data_shards,
-                                uint8_t* const* parity_shards,
-                                const uint8_t* write_parity_mask,
-                                size_t shard_bytes,
-                                const WsLayout& ws,
-                                PinnedThreadPool* pool,
-                                bool allow_nt = true,
-                                bool from_decode = false) const noexcept {
-        encode_dispatch(R2b32PtrSlice{data_shards, nullptr, 0u}, 0u, parity_shards,
-                        write_parity_mask, shard_bytes, ws, pool, allow_nt, from_decode);
+    [[nodiscard]] inline CodecStatus encode_dispatch(const uint8_t* const* data_shards,
+                                                     uint8_t* const* parity_shards,
+                                                     const uint8_t* write_parity_mask,
+                                                     size_t shard_bytes,
+                                                     const WsLayout& ws,
+                                                     PinnedThreadPool* pool,
+                                                     bool allow_nt = true,
+                                                     bool from_decode = false) const noexcept {
+        return encode_dispatch(R2b32PtrSlice{data_shards, nullptr, 0u}, 0u, parity_shards,
+                               write_parity_mask, shard_bytes, ws, pool, allow_nt, from_decode);
     }
     size_t verify_workspace_bytes_impl(size_t shard_bytes, bool include_staging) const noexcept {
         if (M == 0u || shard_bytes == 0u) return 0u;
@@ -13878,14 +14350,14 @@ struct Regime2BTowerLCH32::Impl {
         const bool can_zc_in = (len >= 128u && impl->kt->loc_ops != nullptr &&
                                 impl->stage_tier_in_block(0u, 0u, impl->t_dim) == StageTier::GF2p32);
         if (can_zc_in) {
-            impl->ifft_slab_xor_acc_from_ptrs(acc_buf, tmp_buf, T, 0u, stride,
-                                              shards + K, off, 0u, 1u, nullptr, stg);
+            (void)impl->ifft_slab_xor_acc_from_ptrs(acc_buf, tmp_buf, T, 0u, stride,
+                                                    shards + K, off, 0u, 1u, nullptr, stg);
         } else {
             for (uint32_t i = 0u; i < T; ++i) {
                 impl->load_row_slice(tmp_buf + static_cast<size_t>(i) * stride,
                                      shards[K + i], off, len);
             }
-            impl->ifft_slab_xor_acc(acc_buf, tmp_buf, T, 0u, stride, T, 0u, 1u, nullptr, stg);
+            (void)impl->ifft_slab_xor_acc_full(acc_buf, tmp_buf, T, 0u, stride, 0u, 1u, nullptr, stg);
         }
         const uint32_t blk_shift = p->stack_lch_erased_blk * T;
         const uint32_t erased_pos = (p->stack_lch_erased_blk - 1u) * T;
@@ -13897,11 +14369,14 @@ struct Regime2BTowerLCH32::Impl {
             }
         }
         if (all_erased) {
-            impl->fft_slab_to_ptrs(acc_buf, T, blk_shift, stride, shards + erased_pos,
-                                   off, p->stack_lch_out_lim, false, false, 0u, 1u, nullptr, stg);
+            (void)impl->fft_slab_to_ptrs(acc_buf, T, blk_shift, stride, shards + erased_pos,
+                                         off, p->stack_lch_out_lim, false, false, 0u, 1u, nullptr, stg);
             return;
         }
-        impl->fft_slab(acc_buf, T, blk_shift, stride, p->stack_lch_out_lim, 0u, 1u, nullptr, stg);
+        if (T > 1u && p->stack_lch_out_lim > 0u) {
+            impl->fft_rec_st(acc_buf, impl->t_dim, blk_shift, stride,
+                             std::min<uint32_t>(p->stack_lch_out_lim, T));
+        }
         for (uint32_t d = 0u; d < p->stack_lch_ed; ++d) {
             const uint32_t u = p->stack_lch_erased_data[d];
             const uint32_t rel = u - erased_pos;
@@ -13955,7 +14430,7 @@ struct Regime2BTowerLCH32::Impl {
         const uint32_t T = impl->T;
         const uint32_t K = impl->K;
         const StageCtx stg{};
-        impl->fft_slab(acc_buf, T, 0u, len, T, 0u, 1u, nullptr, stg);
+        (void)impl->fft_slab(acc_buf, T, 0u, len, T, 0u, 1u, nullptr, stg);
         const uint32_t ed = p->stack_lch_ed;
         const uint32_t ep = p->stack_lch_ep;
         if (ed > 0u) {
@@ -14016,22 +14491,16 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    static CHEETAH_NOINLINE void finish_stack_lch_strip_tail(const Impl* impl,
-                                                             const PreparedPayload* p,
-                                                             const uint8_t* em,
-                                                             DecodeMode mode,
-                                                             uint8_t* const* shards,
-                                                             uint8_t* acc_buf,
-                                                             size_t off,
-                                                             size_t len) noexcept {
-        if (p->stack_lch_single_blk) {
-            finish_stack_lch_single_blk(impl, p, em, shards, acc_buf, nullptr, off, len, size_t{128u});
-            return;
-        }
+    static CHEETAH_NOINLINE void finish_stack_lch_strip_tail_multi(const Impl* impl,
+                                                                   const PreparedPayload* p,
+                                                                   DecodeMode mode,
+                                                                   uint8_t* const* shards,
+                                                                   uint8_t* acc_buf,
+                                                                   size_t off,
+                                                                   size_t len) noexcept {
         const uint32_t T = impl->T;
         const uint32_t K = impl->K;
-        const StageCtx stg{};
-        impl->fft_slab(acc_buf, T, 0u, size_t{128u}, T, 0u, 1u, nullptr, stg);
+        if (T > 1u) impl->fft_rec_st(acc_buf, impl->t_dim, 0u, size_t{128u}, T);
         const uint32_t ed = p->stack_lch_ed;
         const uint32_t ep = p->stack_lch_ep;
         alignas(64) uint8_t row_delta[128];
@@ -14169,6 +14638,21 @@ struct Regime2BTowerLCH32::Impl {
             impl->apply_deferred_shear(hi_buf, st_begin, t_dim, cur_hi << grp_bits, slen);
         }
         return hi_init;
+    }
+
+    static inline void finish_stack_lch_strip_tail(const Impl* impl,
+                                                   const PreparedPayload* p,
+                                                   const uint8_t* em,
+                                                   DecodeMode mode,
+                                                   uint8_t* const* shards,
+                                                   uint8_t* acc_buf,
+                                                   size_t off,
+                                                   size_t len) noexcept {
+        if (p->stack_lch_single_blk) {
+            finish_stack_lch_single_blk(impl, p, em, shards, acc_buf, nullptr, off, len, size_t{128u});
+        } else {
+            finish_stack_lch_strip_tail_multi(impl, p, mode, shards, acc_buf, off, len);
+        }
     }
 
     static inline void finish_stack_lch_strip_bulk(const Impl* impl,
@@ -15395,15 +15879,20 @@ struct Regime2BTowerLCH32::Impl {
         }
         tile_bytes = std::min<size_t>(tile_bytes, shard_bytes);
         const size_t n_tiles = ceil_div_sz(shard_bytes, tile_bytes);
+        if (pool != nullptr && !pool->init_valid()) {
+            return CodecStatus::InternalError;
+        }
         if (n_threads > 1u && n_tiles >= n_threads) {
-            r2b32_pool_dispatch_chunks(
-                pool, n_tiles, [&](const ThreadContext&, size_t tb, size_t te_i) {
-                    for (size_t ti = tb; ti < te_i; ++ti) {
-                        const size_t off = ti * tile_bytes;
-                        const size_t len = std::min<size_t>(tile_bytes, shard_bytes - off);
-                        run_single_xor_range(impl, p, shards, 0u, n_src, off, len, shards[dst_slot] + off);
-                    }
-                });
+            if (!r2b32_pool_dispatch_chunks(
+                    pool, n_tiles, [&](const ThreadContext&, size_t tb, size_t te_i) noexcept {
+                        for (size_t ti = tb; ti < te_i; ++ti) {
+                            const size_t off = ti * tile_bytes;
+                            const size_t len = std::min<size_t>(tile_bytes, shard_bytes - off);
+                            run_single_xor_range(impl, p, shards, 0u, n_src, off, len, shards[dst_slot] + off);
+                        }
+                    })) {
+                return CodecStatus::InternalError;
+            }
             return CodecStatus::Ok;
         }
         for (size_t ti = 0u; ti < n_tiles; ++ti) {
@@ -15421,14 +15910,16 @@ struct Regime2BTowerLCH32::Impl {
             if (workers <= 1u) {
                 run_single_xor_range(impl, p, shards, 0u, n_src, off, len, shards[dst_slot] + off);
             } else {
-                r2b32_pool_dispatch_chunks(
-                    pool, workers, [&](const ThreadContext&, size_t wb, size_t we) {
-                        for (size_t wid = wb; wid < we; ++wid) {
-                            const size_t sb = (n_src * wid) / workers;
-                            const size_t se = (n_src * (wid + 1u)) / workers;
-                            run_single_xor_range(impl, p, shards, sb, se, off, len, ws_base + wid * slot_stride);
-                        }
-                    });
+                if (!r2b32_pool_dispatch_chunks(
+                        pool, workers, [&](const ThreadContext&, size_t wb, size_t we) noexcept {
+                            for (size_t wid = wb; wid < we; ++wid) {
+                                const size_t sb = (n_src * wid) / workers;
+                                const size_t se = (n_src * (wid + 1u)) / workers;
+                                run_single_xor_range(impl, p, shards, sb, se, off, len, ws_base + wid * slot_stride);
+                            }
+                        })) {
+                    return CodecStatus::InternalError;
+                }
                 uint8_t* dst = shards[dst_slot] + off;
                 impl->kt->copy_mem(dst, ws_base, len);
                 for (size_t wid = 1u; wid < workers; ++wid) {
@@ -15449,6 +15940,9 @@ struct Regime2BTowerLCH32::Impl {
                                                                  size_t ws_cap,
                                                                  uint32_t n_threads,
                                                                  PinnedThreadPool* pool) noexcept {
+        if (pool != nullptr && !pool->init_valid()) {
+            return CodecStatus::InternalError;
+        }
         const size_t full_128 = shard_bytes & ~size_t{127u};
         const size_t tail_len = shard_bytes & size_t{127u};
         if (full_128 > 0u) {
@@ -15501,9 +15995,9 @@ struct Regime2BTowerLCH32::Impl {
                 }
             } else {
                 const StackLchDispCtx* sctx = &sctx_v;
-                r2b32_pool_dispatch_subset(
-                    pool, static_cast<uint32_t>(nw),
-                    [sctx](uint32_t rank, uint32_t, const ThreadContext&) noexcept {
+                if (!r2b32_pool_dispatch_subset(
+                        pool, static_cast<uint32_t>(nw),
+                        [sctx](uint32_t rank, uint32_t, const ThreadContext&) noexcept {
                         const size_t w = static_cast<size_t>(rank);
                         const size_t pb = mul_div_size_safe(sctx->total_128_pkts, w, sctx->nw);
                         const size_t pe = mul_div_size_safe(sctx->total_128_pkts, w + 1u, sctx->nw);
@@ -15523,7 +16017,9 @@ struct Regime2BTowerLCH32::Impl {
                             run_stack_lch_strip(sctx->impl, sctx->p, sctx->em, sctx->mode, sctx->shards,
                                                 off_b, slice_len);
                         }
-                    });
+                    })) {
+                    return CodecStatus::InternalError;
+                }
             }
         }
         if (tail_len == size_t{64u}) {
@@ -15578,6 +16074,9 @@ struct Regime2BTowerLCH32::Impl {
             bool need_extra_stack;
             bool can_stag_mt;
         };
+        if (pool != nullptr && !pool->init_valid()) {
+            return CodecStatus::InternalError;
+        }
         const size_t n_tiles = (bulk_bytes > 0u) ? ceil_div_sz(bulk_bytes, tile_bytes) : size_t{0u};
         if (n_threads > 1u && n_tiles >= n_threads) {
             const size_t stag_per_t = size_t{64u} + static_cast<size_t>(e) * (tile_bytes + size_t{128u});
@@ -15588,18 +16087,20 @@ struct Regime2BTowerLCH32::Impl {
                 0u, 0u, 0u, 0u, 0u, n_threads, need_extra_stack, can_stag_mt
             };
             const PrepBaryDispCtx* bctx = &bctx_v;
-            r2b32_pool_dispatch_chunks(
-                pool, n_tiles, [bctx](const ThreadContext& tctx, size_t tb, size_t te_i) {
-                    uint8_t* stag = bctx->can_stag_mt
-                                        ? (bctx->ws_base + static_cast<size_t>(tctx.global_tid) * bctx->stag_per_t)
-                                        : nullptr;
-                    for (size_t ti = tb; ti < te_i; ++ti) {
-                        const size_t off = ti * bctx->tile_bytes;
-                        const size_t len = std::min<size_t>(bctx->tile_bytes, bctx->bulk_bytes - off);
-                        run_prepared_full_tile(bctx->impl, bctx->p, bctx->shards, bctx->n_threads,
-                                               bctx->need_extra_stack, off, len, stag);
-                    }
-                });
+            if (!r2b32_pool_dispatch_chunks(
+                    pool, n_tiles, [bctx](const ThreadContext& tctx, size_t tb, size_t te_i) noexcept {
+                        uint8_t* stag = bctx->can_stag_mt
+                                            ? (bctx->ws_base + static_cast<size_t>(tctx.global_tid) * bctx->stag_per_t)
+                                            : nullptr;
+                        for (size_t ti = tb; ti < te_i; ++ti) {
+                            const size_t off = ti * bctx->tile_bytes;
+                            const size_t len = std::min<size_t>(bctx->tile_bytes, bctx->bulk_bytes - off);
+                            run_prepared_full_tile(bctx->impl, bctx->p, bctx->shards, bctx->n_threads,
+                                                   bctx->need_extra_stack, off, len, stag);
+                        }
+                    })) {
+                return CodecStatus::InternalError;
+            }
             if (tail_rem > 0u) {
                 run_prepared_tail_gen(impl, p, shards, n16, n32, bulk_bytes, tail_rem);
             }
@@ -15631,15 +16132,17 @@ struct Regime2BTowerLCH32::Impl {
                     workers, off, len, slot_stride, per_worker, n_threads, need_extra_stack, false
                 };
                 const PrepBaryDispCtx* bctx = &bctx_v;
-                r2b32_pool_dispatch_chunks(
-                    pool, workers, [bctx](const ThreadContext&, size_t wb, size_t we) {
-                        for (size_t wid = wb; wid < we; ++wid) {
-                            run_prepared_worker_part(bctx->impl, bctx->p, bctx->shards, bctx->n_threads,
-                                                     bctx->need_extra_stack, bctx->ws_base,
-                                                     wid, bctx->workers, bctx->off, bctx->len,
-                                                     bctx->slot_stride, bctx->per_worker);
-                        }
-                    });
+                if (!r2b32_pool_dispatch_chunks(
+                        pool, workers, [bctx](const ThreadContext&, size_t wb, size_t we) noexcept {
+                            for (size_t wid = wb; wid < we; ++wid) {
+                                run_prepared_worker_part(bctx->impl, bctx->p, bctx->shards, bctx->n_threads,
+                                                         bctx->need_extra_stack, bctx->ws_base,
+                                                         wid, bctx->workers, bctx->off, bctx->len,
+                                                         bctx->slot_stride, bctx->per_worker);
+                            }
+                        })) {
+                    return CodecStatus::InternalError;
+                }
                 for (uint32_t d = 0u; d < out_cnt; ++d) {
                     uint8_t* dst = shards[p->out_slots[d]] + off;
                     impl->kt->copy_mem(dst, ws_base + d * slot_stride, len);
@@ -15661,7 +16164,9 @@ struct Regime2BTowerLCH32::Impl {
                                                 size_t shard_bytes,
                                                 const WsLayout& ws,
                                                 PinnedThreadPool* pool,
-                                                DecodeMode mode) const noexcept {
+                                                DecodeMode mode,
+                                                bool& out_aborted) const noexcept {
+        out_aborted = false;
         struct DecFastArgs {
             const Impl* self;
             uint8_t* const* shards;
@@ -15681,12 +16186,15 @@ struct Regime2BTowerLCH32::Impl {
             const bool eff_nt = effective_nt_for(shard_bytes, ws, pool);
             const DecFastArgs da_v{this, shards, erased_mask, shard_bytes, ws.tile_bytes, sb_blk, sb_lim, mode, eff_nt};
             const DecFastArgs* da = &da_v;
-            dispatch_chunks(ws, pool, [da](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
-                                           uint32_t lt, uint32_t ts, SpinBarrier* bar, StageCtx stg) noexcept {
-                const ChunkDesc cd = da->self->chunk_desc(da->shard_bytes, da->tile_bytes, c_idx);
-                da->self->decode_single_block_chunk(da->shards, da->erased_mask, da->blk, da->lim,
-                                                    cd.off, cd.len, slab_a, slab_b, da->eff_nt, lt, ts, bar, stg);
-            }, eff_nt);
+            if (!dispatch_chunks(ws, pool, [da](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
+                                                uint32_t lt, uint32_t ts, SpinBarrier* bar, StageCtx stg) noexcept {
+                    const ChunkDesc cd = da->self->chunk_desc(da->shard_bytes, da->tile_bytes, c_idx);
+                    return da->self->decode_single_block_chunk(da->shards, da->erased_mask, da->blk, da->lim,
+                                                               cd.off, cd.len, slab_a, slab_b, da->eff_nt, lt, ts, bar, stg);
+                }, eff_nt)) {
+                out_aborted = true;
+                return false;
+            }
             return true;
         }
         uint32_t clean_blk = 0u;
@@ -15694,12 +16202,15 @@ struct Regime2BTowerLCH32::Impl {
             const bool eff_nt = effective_nt_for(shard_bytes, ws, pool);
             const DecFastArgs da_v{this, shards, erased_mask, shard_bytes, ws.tile_bytes, clean_blk, 0u, mode, eff_nt};
             const DecFastArgs* da = &da_v;
-            dispatch_chunks(ws, pool, [da](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
-                                           uint32_t lt, uint32_t ts, SpinBarrier* bar, StageCtx stg) noexcept {
-                const ChunkDesc cd = da->self->chunk_desc(da->shard_bytes, da->tile_bytes, c_idx);
-                da->self->decode_low_clean_block_chunk(da->shards, da->erased_mask, da->mode, da->blk,
-                                                       cd.off, cd.len, slab_a, slab_b, da->eff_nt, lt, ts, bar, stg);
-            }, eff_nt);
+            if (!dispatch_chunks(ws, pool, [da](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b,
+                                                uint32_t lt, uint32_t ts, SpinBarrier* bar, StageCtx stg) noexcept {
+                    const ChunkDesc cd = da->self->chunk_desc(da->shard_bytes, da->tile_bytes, c_idx);
+                    return da->self->decode_low_clean_block_chunk(da->shards, da->erased_mask, da->mode, da->blk,
+                                                                  cd.off, cd.len, slab_a, slab_b, da->eff_nt, lt, ts, bar, stg);
+                }, eff_nt)) {
+                out_aborted = true;
+                return false;
+            }
             return true;
         }
         return false;
@@ -15726,6 +16237,7 @@ Regime2BTowerLCH32::Regime2BTowerLCH32(const ScheduleConfig& config,
         return;
     }
     if (!impl_->init(config, kernels, allow_parent_bump, max_capacity)) {
+        if (impl_->init_oom) oom_ = true;
         impl_.reset();
         return;
     }
@@ -15824,8 +16336,7 @@ CodecStatus Regime2BTowerLCH32::encode(const uint8_t* const* data_shards,
     }
     const auto* ws = carve_ws_in_place_r2b32(impl_.get(), shard_bytes, workspace);
     if (!ws) return CodecStatus::WorkspaceTooSmall;
-    impl_->encode_dispatch(data_shards, parity_shards, nullptr, shard_bytes, *ws, pool);
-    return CodecStatus::Ok;
+    return impl_->encode_dispatch(data_shards, parity_shards, nullptr, shard_bytes, *ws, pool);
 }
 
 CodecStatus Regime2BTowerLCH32::encode_prevalidated(const uint8_t* const* data_u8,
@@ -15864,8 +16375,7 @@ CodecStatus Regime2BTowerLCH32::encode_prevalidated(const uint8_t* const* data_u
         rec_ptrs = dst_par;
     }
     const R2b32PtrSlice slice{data_u8, data_u8 ? nullptr : data_vp, 0u};
-    impl_->encode_dispatch(slice, 0u, rec_ptrs, nullptr, shard_bytes, ws, pool);
-    return CodecStatus::Ok;
+    return impl_->encode_dispatch(slice, 0u, rec_ptrs, nullptr, shard_bytes, ws, pool);
 }
 
 CodecStatus Regime2BTowerLCH32::decode(uint8_t* const* shards,
@@ -15924,11 +16434,14 @@ CodecStatus Regime2BTowerLCH32::decode(uint8_t* const* shards,
     if (!ws_ptr) return CodecStatus::WorkspaceTooSmall;
     const Impl::WsLayout& ws = *ws_ptr;
 
+    if (pool != nullptr && !pool->init_valid()) {
+        return CodecStatus::InternalError;
+    }
+
     // Zero-data-erased fastpath (only parity lost under RecoverAllErased -> encode only lost parities!)
     if (erased_data == 0u) {
-        impl_->encode_dispatch(shards, shards + impl_->K, erased_mask + impl_->K,
-                               shard_bytes, ws, pool, /*allow_nt=*/true, /*from_decode=*/true);
-        return CodecStatus::Ok;
+        return impl_->encode_dispatch(shards, shards + impl_->K, erased_mask + impl_->K,
+                                      shard_bytes, ws, pool, /*allow_nt=*/true, /*from_decode=*/true);
     }
 
     // Fastpath A0: HighRate Dual-Lagrange Constant-Weight Few-Loss (1 <= total_erased <= min(4, M))
@@ -15946,37 +16459,49 @@ CodecStatus Regime2BTowerLCH32::decode(uint8_t* const* shards,
          static_cast<uint64_t>(impl_->K) * total_erased >=
              static_cast<uint64_t>(impl_->N) * (total_erased - 1u)));
     if (dual_preferred) {
-        impl_->decode_dual_lagrange(
-            shards, erased_mask, mode, erased_data, total_erased, shard_bytes, ws, pool);
-        return CodecStatus::Ok;
+        return impl_->decode_dual_lagrange(
+                   shards, erased_mask, mode, erased_data, total_erased, shard_bytes, ws, pool)
+                   ? CodecStatus::Ok
+                   : CodecStatus::InternalError;
     }
 
     // Fastpath A: Closed-Form 1-Pass Streaming Barycentric (1 <= E_d <= 4, Zero-Spillover)
     if (!impl_->has_spillover && erased_data >= 1u && erased_data <= 4u &&
         impl_->K >= 2u && impl_->M >= 2u &&
         (mode == DecodeMode::RecoverDataOnly || erased_par == 0u)) {
-        impl_->decode_barycentric(
-            shards, erased_mask, first_erased_data, erased_data, shard_bytes, ws, pool);
-        return CodecStatus::Ok;
+        return impl_->decode_barycentric(
+                   shards, erased_mask, first_erased_data, erased_data, shard_bytes, ws, pool)
+                   ? CodecStatus::Ok
+                   : CodecStatus::InternalError;
     }
 
-    if (impl_->try_decode_fast_block(shards, erased_mask, erased_data, shard_bytes, ws, pool, mode)) {
+    bool fast_aborted = false;
+    if (impl_->try_decode_fast_block(shards, erased_mask, erased_data, shard_bytes, ws, pool, mode, fast_aborted)) {
         return CodecStatus::Ok;
+    }
+    if (fast_aborted) {
+        return CodecStatus::InternalError;
     }
 
     // Full general decoders (ZERO MidRateFull!)
     if (impl_->profile == PhiLCH32Profile::LowRate) {
-        impl_->decode_low_alg4(shards, erased_mask, mode, shard_bytes, ws, pool);
+        if (!impl_->decode_low_alg4(shards, erased_mask, mode, shard_bytes, ws, pool)) {
+            return CodecStatus::InternalError;
+        }
     } else if (!impl_->has_spillover && impl_->num_blocks == 2u &&
                mode == DecodeMode::RecoverAllErased && erased_par > 0u) {
         // Defer parity recovery to fast masked encode_dispatch (matches PhiLCH16 defer_par_reencode):
         // avoids Step-3b scalar dlam FFT + erased_par inversions + formal_deriv + parity RMW!
-        impl_->decode_high_alg5(shards, erased_mask, DecodeMode::RecoverDataOnly, shard_bytes, ws,
-                                pool);
-        impl_->encode_dispatch(shards, shards + impl_->K, erased_mask + impl_->K, shard_bytes, ws,
-                               pool, /*allow_nt=*/true, /*from_decode=*/true);
+        if (!impl_->decode_high_alg5(shards, erased_mask, DecodeMode::RecoverDataOnly, shard_bytes, ws,
+                                     pool)) {
+            return CodecStatus::InternalError;
+        }
+        return impl_->encode_dispatch(shards, shards + impl_->K, erased_mask + impl_->K, shard_bytes, ws,
+                                      pool, /*allow_nt=*/true, /*from_decode=*/true);
     } else {
-        impl_->decode_high_alg5(shards, erased_mask, mode, shard_bytes, ws, pool);
+        if (!impl_->decode_high_alg5(shards, erased_mask, mode, shard_bytes, ws, pool)) {
+            return CodecStatus::InternalError;
+        }
     }
     return CodecStatus::Ok;
 }
@@ -16110,6 +16635,10 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
     std::atomic<uint32_t> mismatch{0u};
 
     if (impl_->profile == PhiLCH32Profile::HighRate && impl_->M == 1u) {
+        if (pool != nullptr && !pool->init_valid()) {
+            out_match = false;
+            return CodecStatus::InternalError;
+        }
         const auto* p_rec = static_cast<const uint8_t*>(recovery_data[0]);
         const size_t num_stripes = shard_bytes / 64u;
         const uint32_t k_cnt = impl_->K;
@@ -16124,13 +16653,16 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
                 uint32_t k_cnt;
             };
             const Raid5VerArgs r5{original_data, p_rec, &sec, &mismatch, k_cnt};
-            Impl::r2b32_pool_dispatch_chunks(
-                pool, num_stripes, [&r5](const ThreadContext&, size_t sb, size_t se) {
-                    if (sb < se) {
-                        verify_raid5_range_r2b32(r5.original_data, r5.p_rec, r5.k_cnt, *r5.sec, *r5.mismatch,
-                                                 sb * 64u, (se - sb) * 64u);
-                    }
-                });
+            if (!Impl::r2b32_pool_dispatch_chunks(
+                    pool, num_stripes, [&r5](const ThreadContext&, size_t sb, size_t se) noexcept {
+                        if (sb < se) {
+                            verify_raid5_range_r2b32(r5.original_data, r5.p_rec, r5.k_cnt, *r5.sec, *r5.mismatch,
+                                                     sb * 64u, (se - sb) * 64u);
+                        }
+                    })) {
+                out_match = false;
+                return CodecStatus::InternalError;
+            }
             if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
                 verify_raid5_range_r2b32(original_data, p_rec, k_cnt, sec, mismatch,
                                          num_stripes * 64u, tail);
@@ -16173,16 +16705,19 @@ CodecStatus Regime2BTowerLCH32::verify_fused(const void* const* original_data,
             impl_.get(), original_data, recovery_data, &sec, &mismatch, base, cur_slice, ws->tile_bytes
         };
         const VerLchArgs* va = &va_v;
-        impl_->dispatch_chunks(
-            *ws, pool,
-            [va](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b, uint32_t lt, uint32_t ts,
-                 SpinBarrier* bar, StageCtx stg) noexcept {
-                const ChunkDesc cd = va->self->chunk_desc(va->cur_slice, va->tile_bytes, c_idx);
-                va->self->verify_chunk(R2b32PtrSlice{nullptr, va->original_data, 0u},
-                                       R2b32PtrSlice{nullptr, va->recovery_data, 0u},
-                                       va->base, cd.off, cd.len, slab_a, slab_b,
-                                       *va->sec, *va->mismatch, lt, ts, bar, stg);
-            });
+        if (!impl_->dispatch_chunks(
+                *ws, pool,
+                [va](size_t c_idx, uint8_t* slab_a, uint8_t* slab_b, uint32_t lt, uint32_t ts,
+                     SpinBarrier* bar, StageCtx stg) noexcept {
+                    const ChunkDesc cd = va->self->chunk_desc(va->cur_slice, va->tile_bytes, c_idx);
+                    return va->self->verify_chunk(R2b32PtrSlice{nullptr, va->original_data, 0u},
+                                                  R2b32PtrSlice{nullptr, va->recovery_data, 0u},
+                                                  va->base, cd.off, cd.len, slab_a, slab_b,
+                                                  *va->sec, *va->mismatch, lt, ts, bar, stg);
+                })) {
+            out_match = false;
+            return CodecStatus::InternalError;
+        }
         base += cur_slice;
     }
     out_match = (mismatch.load(std::memory_order_acquire) == 0u);
@@ -16211,9 +16746,8 @@ CodecStatus Regime2BTowerLCH32::encode_slice_zero_null(const void* const* data_s
     }
     const auto* ws = carve_ws_in_place_r2b32(impl_.get(), slice_bytes, workspace);
     if (!ws) return CodecStatus::WorkspaceTooSmall;
-    impl_->encode_dispatch(R2b32PtrSlice{nullptr, data_shards, 0u, /*allow_null=*/true}, byte_offset,
-                           parity_out, nullptr, slice_bytes, *ws, pool, /*allow_nt=*/false);
-    return CodecStatus::Ok;
+    return impl_->encode_dispatch(R2b32PtrSlice{nullptr, data_shards, 0u, /*allow_null=*/true}, byte_offset,
+                                  parity_out, nullptr, slice_bytes, *ws, pool, /*allow_nt=*/false);
 }
 
 bool Regime2BTowerLCH32::lch_block_fft(uint8_t* slab,
@@ -16230,21 +16764,21 @@ bool Regime2BTowerLCH32::lch_block_fft(uint8_t* slab,
         pool ? std::max<uint64_t>(uint64_t{512u} * 1024u,
                                   uint64_t{16u} * 1024u * static_cast<uint64_t>(pool->num_threads()))
              : uint64_t{0u};
+    if (pool != nullptr && !pool->init_valid()) return false;
     if (!pool || pool->num_threads() <= 1u || impl_->T < 16u || slab_bytes < min_par) {
-        if (inverse) impl_->ifft_slab(slab, impl_->T, shift, stride, impl_->T, 0u, 1u, nullptr);
-        else impl_->fft_slab(slab, impl_->T, shift, stride, impl_->T, 0u, 1u, nullptr);
-    } else {
-        pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) noexcept {
-            if (inverse) {
-                impl_->ifft_slab(slab, impl_->T, shift, stride, impl_->T, ctx.global_tid,
-                                 ctx.num_threads, ctx.global_barrier);
-            } else {
-                impl_->fft_slab(slab, impl_->T, shift, stride, impl_->T, ctx.global_tid,
-                                ctx.num_threads, ctx.global_barrier);
-            }
-        });
+        return inverse ? impl_->ifft_slab(slab, impl_->T, shift, stride, impl_->T, 0u, 1u, nullptr)
+                       : impl_->fft_slab(slab, impl_->T, shift, stride, impl_->T, 0u, 1u, nullptr);
     }
-    return true;
+    std::atomic<bool> ok{true};
+    const bool disp_ok = pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) noexcept {
+        const bool step_ok =
+            inverse ? impl_->ifft_slab(slab, impl_->T, shift, stride, impl_->T, ctx.global_tid,
+                                       ctx.num_threads, ctx.global_barrier)
+                    : impl_->fft_slab(slab, impl_->T, shift, stride, impl_->T, ctx.global_tid,
+                                      ctx.num_threads, ctx.global_barrier);
+        if (!step_ok) ok.store(false, std::memory_order_relaxed);
+    });
+    return disp_ok && ok.load(std::memory_order_acquire);
 }
 
 bool Regime2BTowerLCH32::lch_subblock_fft(uint8_t* slab,
@@ -16262,9 +16796,8 @@ bool Regime2BTowerLCH32::lch_subblock_fft(uint8_t* slab,
         return false;
     }
     if (sub_size <= 1u || stride == 0u) return true;
-    if (inverse) impl_->ifft_slab(slab, sub_size, shift, stride, sub_size, 0u, 1u, nullptr);
-    else impl_->fft_slab(slab, sub_size, shift, stride, sub_size, 0u, 1u, nullptr);
-    return true;
+    return inverse ? impl_->ifft_slab(slab, sub_size, shift, stride, sub_size, 0u, 1u, nullptr)
+                   : impl_->fft_slab(slab, sub_size, shift, stride, sub_size, 0u, 1u, nullptr);
 }
 
 bool Regime2BTowerLCH32::lch_formal_deriv(uint8_t* slab,
@@ -16277,20 +16810,23 @@ bool Regime2BTowerLCH32::lch_formal_deriv(uint8_t* slab,
         std::memset(slab, 0, stride);
         return true;
     }
+    if (pool != nullptr && !pool->init_valid()) return false;
     const uint64_t slab_bytes = static_cast<uint64_t>(impl_->T) * static_cast<uint64_t>(stride);
     const uint64_t min_par =
         pool ? std::max<uint64_t>(uint64_t{512u} * 1024u,
                                   uint64_t{16u} * 1024u * static_cast<uint64_t>(pool->num_threads()))
              : uint64_t{0u};
     if (!pool || pool->num_threads() <= 1u || impl_->T < 16u || slab_bytes < min_par) {
-        impl_->formal_deriv_slab(slab, impl_->T, stride, 0u, 1u, nullptr);
-    } else {
-        pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) noexcept {
-            impl_->formal_deriv_slab(slab, impl_->T, stride, ctx.global_tid, ctx.num_threads,
-                                     ctx.global_barrier);
-        });
+        return impl_->formal_deriv_slab(slab, impl_->T, stride, 0u, 1u, nullptr);
     }
-    return true;
+    std::atomic<bool> ok{true};
+    const bool disp_ok = pool->dispatch_butterfly_parallel([&](const ThreadContext& ctx) noexcept {
+        if (!impl_->formal_deriv_slab(slab, impl_->T, stride, ctx.global_tid, ctx.num_threads,
+                                      ctx.global_barrier)) {
+            ok.store(false, std::memory_order_relaxed);
+        }
+    });
+    return disp_ok && ok.load(std::memory_order_acquire);
 }
 
 PhiLCH32Profile Regime2BTowerLCH32::profile() const noexcept { return impl_ ? impl_->profile : PhiLCH32Profile::HighRate; }
@@ -16387,7 +16923,6 @@ CodecStatus Regime2BTowerLCH32::encode_private_reduce_with_scratch(
     uint8_t* private_scratch,
     size_t private_scratch_bytes,
     PinnedThreadPool* pool) const noexcept {
-    if (!impl_) return CodecStatus::InvalidArguments;
     if (!impl_) return CodecStatus::InvalidArguments;
     if (!data_shards || !parity_shards || !private_scratch || !pool || pool->num_threads() <= 1u ||
         (shard_bytes & size_t{63u}) != 0u || shard_bytes == 0u) {
@@ -16493,11 +17028,15 @@ CodecStatus Regime2BTowerLCH32::encode_private_reduce_with_scratch(
     if (req == kWorkspaceOverflow || req > workspace.capacity_bytes()) {
         return CodecStatus::WorkspaceTooSmall;
     }
+    if (pool != nullptr && !pool->init_valid()) {
+        return CodecStatus::InternalError;
+    }
     const bool eff_nt = impl_->effective_nt_for(shard_bytes, ws, pool);
+    bool c3b_aborted = false;
     if (!impl_->encode_high_private_reduce(R2b32PtrSlice{data_shards, nullptr, 0u}, 0u, parity_shards, shard_bytes,
                                            ws, private_scratch, private_scratch_bytes,
-                                           pool, /*allow_nt=*/true, eff_nt)) {
-        return CodecStatus::UnsupportedConfig;
+                                           pool, /*allow_nt=*/true, eff_nt, c3b_aborted)) {
+        return c3b_aborted ? CodecStatus::InternalError : CodecStatus::UnsupportedConfig;
     }
     return CodecStatus::Ok;
 }

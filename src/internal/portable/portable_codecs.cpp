@@ -288,9 +288,12 @@ void run_stripe_parallel(size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
         portable_invoke_1t_range(fn, size_t{0}, shard_bytes);
         return;
     }
-    pool->dispatch_shard_chunk_parallel(num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
-        if (sb < se) fn(sb * 64u, (se - sb) * 64u);
-    });
+    if (!pool->dispatch_shard_chunk_parallel(
+            num_stripes, [&](const ThreadContext&, size_t sb, size_t se) noexcept {
+                if (sb < se) fn(sb * 64u, (se - sb) * 64u);
+            })) {
+        portable_invoke_1t_range(fn, size_t{0}, num_stripes * 64u);
+    }
     if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
         portable_invoke_1t_range(fn, num_stripes * 64u, tail);
     }
@@ -309,9 +312,12 @@ void run_direct_matmul_parallel(uint32_t K,
         portable_invoke_1t_range(fn, size_t{0}, shard_bytes);
         return;
     }
-    pool->dispatch_subset_chunks(num_stripes, active_t, [&](uint32_t, size_t sb, size_t se) {
-        if (sb < se) fn(sb * 64u, (se - sb) * 64u);
-    });
+    if (!pool->dispatch_subset_chunks(
+            num_stripes, active_t, [&](uint32_t, size_t sb, size_t se) noexcept {
+                if (sb < se) fn(sb * 64u, (se - sb) * 64u);
+            })) {
+        portable_invoke_1t_range(fn, size_t{0}, num_stripes * 64u);
+    }
     if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
         portable_invoke_1t_range(fn, num_stripes * 64u, tail);
     }
@@ -339,9 +345,12 @@ void run_direct_stripe_parallel_tid(uint32_t K,
         fn(size_t{0}, size_t{0}, shard_bytes);
         return;
     }
-    pool->dispatch_subset_chunks(num_stripes, nt, [&](uint32_t rank, size_t sb, size_t se) {
-        if (sb < se) fn(static_cast<size_t>(rank), sb * 64u, (se - sb) * 64u);
-    });
+    if (!pool->dispatch_subset_chunks(
+            num_stripes, nt, [&](uint32_t rank, size_t sb, size_t se) noexcept {
+                if (sb < se) fn(static_cast<size_t>(rank), sb * 64u, (se - sb) * 64u);
+            })) {
+        fn(size_t{0}, size_t{0}, num_stripes * 64u);
+    }
     if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
         fn(size_t{0}, num_stripes * 64u, tail);
     }
@@ -3873,18 +3882,21 @@ private:
             }
             return CodecStatus::Ok;
         }
-        pool->dispatch_subset_chunks(num_tiles, nt, [&](uint32_t rank, size_t tb, size_t te) {
-            if (tb >= te) return;
-            uint8_t* slab = slab_base + static_cast<size_t>(rank) * sb;
-            for (size_t t = tb; t < te; ++t) {
-                const size_t off = t * tile;
-                if constexpr (std::is_invocable_v<TileFn&, uint8_t*, size_t, size_t, bool>) {
-                    fn(slab, off, std::min(tile, shard_bytes - off), true);
-                } else {
-                    fn(slab, off, std::min(tile, shard_bytes - off));
-                }
-            }
-        });
+        if (!pool->dispatch_subset_chunks(
+                num_tiles, nt, [&](uint32_t rank, size_t tb, size_t te) noexcept {
+                    if (tb >= te) return;
+                    uint8_t* slab = slab_base + static_cast<size_t>(rank) * sb;
+                    for (size_t t = tb; t < te; ++t) {
+                        const size_t off = t * tile;
+                        if constexpr (std::is_invocable_v<TileFn&, uint8_t*, size_t, size_t, bool>) {
+                            fn(slab, off, std::min(tile, shard_bytes - off), true);
+                        } else {
+                            fn(slab, off, std::min(tile, shard_bytes - off));
+                        }
+                    }
+                })) {
+            return CodecStatus::InternalError;
+        }
         return CodecStatus::Ok;
     }
 
@@ -5970,15 +5982,18 @@ private:
             run_tail();
             return CodecStatus::Ok;
         }
-        pool->dispatch_subset_chunks(num_tiles, nt, [&](uint32_t rank, size_t tb, size_t te) {
-            if (tb >= te) return;
-            uint8_t* slab = slab_base + static_cast<size_t>(rank) * sb;
-            for (size_t t = tb; t < te; ++t) {
-                const size_t off = t * tile;
-                fn(slab, off, std::min(tile, bulk_bytes - off), true,
-                   static_cast<const ShardTailLayout*>(nullptr));
-            }
-        });
+        if (!pool->dispatch_subset_chunks(
+                num_tiles, nt, [&](uint32_t rank, size_t tb, size_t te) noexcept {
+                    if (tb >= te) return;
+                    uint8_t* slab = slab_base + static_cast<size_t>(rank) * sb;
+                    for (size_t t = tb; t < te; ++t) {
+                        const size_t off = t * tile;
+                        fn(slab, off, std::min(tile, bulk_bytes - off), true,
+                           static_cast<const ShardTailLayout*>(nullptr));
+                    }
+                })) {
+            return CodecStatus::InternalError;
+        }
         run_tail();
         return CodecStatus::Ok;
     }

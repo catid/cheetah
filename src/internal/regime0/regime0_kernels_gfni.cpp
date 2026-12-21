@@ -696,8 +696,8 @@ void solve_two_data_inplace_gf65536_gfni(uint8_t* __restrict buf_a,
 
 namespace {
 
-// XFER-01: 12-KiB L1d conflict-free source micro-panel for set-aliased GF8 AVX2+GFNI matmul.
-// Caps aliased dst tiles at 8 rows (8 aliased dsts + 3 sp ways = 11 <= 12-way Zen 5 L1d!).
+// XFER-01: 4-KiB L1d conflict-free source micro-panel (`16 x 256 B`) for set-aliased GF8 AVX2+GFNI matmul.
+// Caps aliased dst tiles at 8 rows (8 aliased dsts + 1 sp way = 9 <= 12-way Zen 5 L1d!).
 CHEETAH_NOINLINE void gf256_matmul_aliased_packed_avx2(uint8_t* const* dsts,
                                                        uint32_t num_dst,
                                                        const uint8_t* const* srcs,
@@ -709,7 +709,8 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_packed_avx2(uint8_t* const* dsts,
                                                        bool row0_is_ones,
                                                        bool col0_is_ones,
                                                        bool nt_store = false) noexcept {
-    constexpr uint32_t kPackJb = 8u;
+    // 4-KiB L1D-packed source panel (`16 x 256 B`) covers `12 <= num_src <= 16` in one pass.
+    constexpr uint32_t kPackJb = 16u;
     constexpr size_t kPackTw = 256u;
     constexpr uint32_t kHoistGroups8 = 2u;
     alignas(64) uint8_t sp[kPackJb][kPackTw];
@@ -936,7 +937,7 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_small_avx2(uint8_t* const* dsts,
     while (num_dst - r >= 1u) { run_row_block(r, 1u); r += 1u; }
 }
 
-// XFER-01: 12-KiB L1d conflict-free source micro-panel for set-aliased GF16 AVX2+GFNI matmul.
+// XFER-01: 2-KiB L1d conflict-free source micro-panel (`8 x 256 B`) for set-aliased GF16 AVX2+GFNI matmul.
 CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_avx2(uint8_t* const* dsts,
                                                          uint32_t num_dst,
                                                          const uint8_t* const* srcs,

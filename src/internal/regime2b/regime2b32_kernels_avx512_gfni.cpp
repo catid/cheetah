@@ -6005,7 +6005,7 @@ static CHEETAH_FORCE_INLINE bool toom7_decode_eval_lin32(
 }
 
 static constexpr uint32_t kToom7GfniJB = 2u;
-static constexpr uint32_t kToom7GfniChunk = 16u;  // exact multiple of kToom7GfniJB (<= 12 KiB worker stack)
+static constexpr uint32_t kToom7GfniChunk = 8u;   // exact multiple of kToom7GfniJB (<= 12 KiB worker stack)
 
 template <uint32_t NR>
 static CHEETAH_NOINLINE void toom7_gfni_accum_plane512(

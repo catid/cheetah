@@ -38,27 +38,42 @@ Please include:
     `CHEETAH_BAD_ALIGNMENT` otherwise. Passing `workspace == NULL` with
     `workspace_bytes == 0` is valid whenever `cheetah_plan_scratch_bytes()`
     reports `*out_bytes == 0`.
-  - *Non-overlap (`recover` vs. in-place `correct`) & trusted `CHEETAH_FLAG_PREVALIDATED` fastpath:*
+  - *Non-overlap (`recover` vs. in-place `correct` / `update_parity`) & trusted `CHEETAH_FLAG_PREVALIDATED` fastpath:*
     - In `cheetah_plan_encode` and `cheetah_plan_recover`, writable output shard
-      buffers (`recovery_data[0..R-1]` on `encode`, or erased destination slots
-      `shards[i]` with `erased[i] != 0` on `recover`) must be pairwise disjoint
-      and disjoint from every surviving/readable input shard buffer (read-only
-      input shards may alias one another, e.g., zero-page deduplication).
+      buffers (`recovery_data[0..R-1]` on `encode`; or reconstructed erased
+      destination slots `shards[i]` with `erased[i] != 0` on `recover`,
+      excluding unreconstructed erased parity slots `i >= K` when
+      `CHEETAH_RECOVER_DATA_ONLY` is set, which are never written and may be
+      `NULL`) must be pairwise disjoint and disjoint from every
+      surviving/readable input shard buffer (read-only input shards may alias
+      one another, e.g., zero-page deduplication).
+    - In `cheetah_plan_update_parity`, `recovery_data[0..R-1]` parity buffers
+      are read and updated in place: they must be pairwise disjoint and
+      disjoint from every `updates[u].old_data` and `updates[u].new_data`
+      payload buffer (read-only `old_data`/`new_data` inputs may alias one
+      another).
     - In `cheetah_plan_correct`, surviving corrupted shard slots are
-      **intentionally read and repaired in place** within `shards[0..K+R-1]`
-      (while erased slots `erased[i] != 0` are reconstructed into writable
-      `shards[i]` buffers, and `cheetah_plan_update_parity` updates
-      `recovery_data[0..R-1]` in place): every writable candidate shard slot
-      (surviving data slots, surviving parity slots unless
-      `CHEETAH_CORRECT_DATA_ONLY` is set, and reconstructed erased slots) must be
-      **pairwise disjoint from all other shard slots**.
-    - Across all calls, `workspace`, `out_valid`, `out_report`, and
-      `out_report->error_indices` must be pairwise non-overlapping and disjoint
-      from every shard/update payload buffer, `plan`, and caller
-      pointer/mask/update metadata arrays. Passing `CHEETAH_FLAG_PREVALIDATED`
-      skips runtime overlap verification on hot paths and MUST only be used when
-      the caller has already enforced these full validity, alignment, and
-      disjointness invariants.
+      **intentionally read and repaired in place** within `shards[0..K+R-1]`,
+      while reconstructed erased slots `erased[i] != 0` are written into
+      `shards[i]` (under `CHEETAH_CORRECT_DATA_ONLY`, surviving parity slots
+      `i >= K` are strictly read-only and erased parity slots `i >= K` with
+      `erased[i] != 0` are unreconstructed and may be `NULL`): every writable
+      candidate shard slot (surviving data slots, surviving parity slots unless
+      `CHEETAH_CORRECT_DATA_ONLY` is set, and reconstructed erased slots — i.e.,
+      all `erased[i] != 0` except `i >= K` under `CHEETAH_CORRECT_DATA_ONLY`)
+      must be **pairwise disjoint from all other non-`NULL` shard slots**.
+    - Across all calls (`encode`, `recover`, `verify`, `locate`, `correct`, and
+      `update_parity`), **every writable shard/parity destination buffer**,
+      `workspace`, `out_valid`, `out_report`, and `out_report->error_indices`
+      must be pairwise non-overlapping and disjoint from `plan` (and its
+      internal state/tables/thread pool), every read-only input/update payload
+      buffer (except the same-slot in-place read/write buffers explicitly noted
+      above for `correct` and `update_parity`), and all caller
+      descriptor/pointer/mask/update/report metadata arrays (`original_data`,
+      `recovery_data`, `shards`, `erased`, and `updates`). Passing
+      `CHEETAH_FLAG_PREVALIDATED` skips runtime overlap verification on hot
+      paths and MUST only be used when the caller has already enforced these
+      full validity, alignment, and disjointness invariants.
   - *Concurrency & shared-pool lifetime:* `const CheetahPlan*` is immutable and
     lock-free across concurrent threads, provided each concurrent call supplies
     disjoint writable output buffers, `out_valid`/`out_report` structs, and its

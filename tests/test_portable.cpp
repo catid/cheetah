@@ -1870,7 +1870,8 @@ static void test_wave1_legacy_clamp_and_portable_ds(const std::vector<IsaEntry>&
     }
 
     // 1. Dynamic CHEETAH_2.0 workspace ceilings across off-hint shard sizes (incl. S' = 4,608 B
-    //    and 262,144 B slab ceiling) + internal PreparedRepairPlan non-regression bounds!
+    //    and larger S' = 262,144 B query verified against the 65,536 B streaming slab ceiling)
+    //    + internal PreparedRepairPlan non-regression bounds!
     {
         struct WsCeilingCase {
             CodecFamily family;

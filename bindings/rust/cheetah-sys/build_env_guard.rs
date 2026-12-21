@@ -344,6 +344,41 @@ fn unwrap_clang_cl_prefix(raw: &str) -> Result<&str, ()> {
     }
 }
 
+fn is_unsafe_macro_define_body(raw_body: &str) -> bool {
+    let deq = raw_body.replace('"', "");
+    let body = strip_outer_quotes(&deq).trim().to_ascii_lowercase();
+    if body.is_empty() {
+        return true;
+    }
+    let (name, val_opt) = match body.split_once(['=', '#']) {
+        Some((n, v)) => (n.trim(), Some(v.trim())),
+        None => (body.as_str(), None),
+    };
+    if name == "_has_exceptions" {
+        return val_opt != Some("0");
+    }
+    name.starts_with("__avx")
+        || name.starts_with("__sse3")
+        || name.starts_with("__ssse3")
+        || name.starts_with("__sse4")
+        || name.starts_with("__fma")
+        || name.starts_with("__gfni")
+        || name.starts_with("__bmi")
+        || name.starts_with("__sve")
+        || name.starts_with("__arm_neon")
+        || name.starts_with("__arm_feature_")
+}
+
+fn is_unsafe_macro_undef_body(raw_body: &str) -> bool {
+    let deq = raw_body.replace('"', "");
+    let body = strip_outer_quotes(&deq).trim().to_ascii_lowercase();
+    if body.is_empty() {
+        return true;
+    }
+    let name = body.split(['=', '#']).next().unwrap_or("").trim();
+    name == "_has_exceptions"
+}
+
 fn is_unsafe_single_token_core(raw_tok: &str) -> bool {
     let Ok(unwrapped) = unwrap_clang_cl_prefix(raw_tok) else {
         return true;
@@ -438,18 +473,15 @@ fn is_unsafe_single_token_core(raw_tok: &str) -> bool {
         return true;
     }
     for pref in ["-d", "/d", "--define-macro="] {
-        if let Some(mname) = tok.strip_prefix(pref) {
-            if mname.starts_with("__avx")
-                || mname.starts_with("__sse3")
-                || mname.starts_with("__ssse3")
-                || mname.starts_with("__sse4")
-                || mname.starts_with("__fma")
-                || mname.starts_with("__gfni")
-                || mname.starts_with("__bmi")
-                || mname.starts_with("__sve")
-                || mname.starts_with("__arm_neon")
-                || mname.starts_with("__arm_feature_")
-            {
+        if let Some(mbody) = tok.strip_prefix(pref) {
+            if is_unsafe_macro_define_body(mbody) {
+                return true;
+            }
+        }
+    }
+    for pref in ["-u", "/u", "--undefine-macro="] {
+        if let Some(mbody) = tok.strip_prefix(pref) {
+            if is_unsafe_macro_undef_body(mbody) {
                 return true;
             }
         }
@@ -497,6 +529,26 @@ pub fn find_unsafe_token_in_args(args: &[String]) -> Option<String> {
             };
             let next_low = strip_outer_quotes(next_raw).to_ascii_lowercase();
             if !matches!(next_low.as_str(), "x86_64" | "arm64") {
+                return Some(format!("{raw_tok} {next_raw}"));
+            }
+            continue;
+        }
+        if matches!(low.as_str(), "-d" | "/d" | "--define-macro") {
+            let Some(next_raw) = args.get(idx + 1) else {
+                return Some(raw_tok.clone());
+            };
+            let next_unw = unwrap_clang_cl_prefix(next_raw).unwrap_or(next_raw);
+            if is_unsafe_macro_define_body(next_unw) {
+                return Some(format!("{raw_tok} {next_raw}"));
+            }
+            continue;
+        }
+        if matches!(low.as_str(), "-u" | "/u" | "--undefine-macro") {
+            let Some(next_raw) = args.get(idx + 1) else {
+                return Some(raw_tok.clone());
+            };
+            let next_unw = unwrap_clang_cl_prefix(next_raw).unwrap_or(next_raw);
+            if is_unsafe_macro_undef_body(next_unw) {
                 return Some(format!("{raw_tok} {next_raw}"));
             }
             continue;

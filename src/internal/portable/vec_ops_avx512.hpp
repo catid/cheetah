@@ -2489,8 +2489,8 @@ struct Avx512LutOps {
             }
             return;
         }
-        constexpr uint32_t kSrcBatch = 16u;
-        constexpr size_t kTileBytes = 512u;
+        constexpr uint32_t kSrcBatch = 8u;
+        constexpr size_t kTileBytes = 256u;
         alignas(64) uint8_t src_pack[kSrcBatch][kTileBytes];
         const uint8_t* s_ptrs[kSrcBatch];
 

@@ -217,15 +217,15 @@ int run_pool_bench(const Config& cfg) {
     std::atomic<uint64_t> sink{0u};
     const size_t n_chunks = std::max<size_t>(1u, static_cast<size_t>(cfg.chunks));
 
-    auto run_once = [&]() {
+    auto run_once = [&]() noexcept {
         if (cfg.op == "pool_subset") {
-            pool.dispatch_shard_chunk_parallel(
-                n_chunks, [&](const ThreadContext& ctx, size_t b, size_t e) {
+            (void)pool.dispatch_shard_chunk_parallel(
+                n_chunks, [&](const ThreadContext& ctx, size_t b, size_t e) noexcept {
                     sink.fetch_add(static_cast<uint64_t>((e - b) + ctx.global_tid + 1u),
                                    std::memory_order_relaxed);
                 });
         } else if (cfg.op == "pool_all") {
-            pool.dispatch_all([&](const ThreadContext& ctx) {
+            (void)pool.dispatch_all([&](const ThreadContext& ctx) noexcept {
                 const size_t t = ctx.num_threads;
                 const size_t id = ctx.global_tid;
                 const size_t base = n_chunks / t;
@@ -238,15 +238,15 @@ int run_pool_bench(const Config& cfg) {
                 }
             });
         } else if (cfg.op == "pool_ccd0") {
-            pool.dispatch_ccd0_team([&](const ThreadContext& ctx) {
-                if (ctx.ccd_barrier) ctx.ccd_barrier->arrive_and_wait();
+            (void)pool.dispatch_ccd0_team([&](const ThreadContext& ctx) noexcept {
+                if (ctx.ccd_barrier) (void)ctx.ccd_barrier->arrive_and_wait();
                 sink.fetch_add(static_cast<uint64_t>(ctx.local_tid + 1u),
                                std::memory_order_relaxed);
             });
         } else if (cfg.op == "pool_hybrid") {
-            pool.dispatch_2d_ccd_hybrid(
-                n_chunks, [&](const ThreadContext& ctx, size_t b, size_t e) {
-                    if (ctx.ccd_barrier) ctx.ccd_barrier->arrive_and_wait();
+            (void)pool.dispatch_2d_ccd_hybrid(
+                n_chunks, [&](const ThreadContext& ctx, size_t b, size_t e) noexcept {
+                    if (ctx.ccd_barrier) (void)ctx.ccd_barrier->arrive_and_wait();
                     sink.fetch_add(static_cast<uint64_t>((e - b) + ctx.local_tid + 1u),
                                    std::memory_order_relaxed);
                 });

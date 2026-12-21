@@ -301,9 +301,9 @@ struct ScalarOps {
         }
     }
 
-    static void tower_scale_planar_general(uint8_t* dst, const uint8_t* src,
-                                           uint8_t k0, uint8_t k1, uint8_t k2,
-                                           size_t bytes) noexcept {
+    CHEETAH_NOINLINE_NOVEC static void tower_scale_planar_general(uint8_t* dst, const uint8_t* src,
+                                                                  uint8_t k0, uint8_t k1, uint8_t k2,
+                                                                  size_t bytes) noexcept {
         const uint8_t* t0 = kScalarMul.tab[k0];
         const uint8_t* t1 = kScalarMul.tab[k1];
         const uint8_t* t2 = kScalarMul.tab[k2];
@@ -322,10 +322,10 @@ struct ScalarOps {
         }
     }
 
-    static void tower_scale_xor_planar_general(uint8_t* __restrict dst,
-                                               const uint8_t* __restrict src,
-                                               uint8_t k0, uint8_t k1, uint8_t k2,
-                                               size_t bytes) noexcept {
+    CHEETAH_NOINLINE_NOVEC static void tower_scale_xor_planar_general(uint8_t* __restrict dst,
+                                                                      const uint8_t* __restrict src,
+                                                                      uint8_t k0, uint8_t k1, uint8_t k2,
+                                                                      size_t bytes) noexcept {
         const uint8_t* t0 = kScalarMul.tab[k0];
         const uint8_t* t1 = kScalarMul.tab[k1];
         const uint8_t* t2 = kScalarMul.tab[k2];

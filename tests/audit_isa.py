@@ -690,10 +690,24 @@ def find_artifact(build_dir: Path, name: str, config: Optional[str]) -> Optional
     return None
 
 
+BANNED_EXC_RTTI_NORM_SYM_RE = re.compile(
+    r"^(?:__cxa_(?:throw|rethrow|begin_catch|end_catch|allocate_exception|free_exception|"
+    r"call_unexpected|bad_cast|bad_typeid)|__gxx_personality_[^\s@]+|__dynamic_cast|"
+    r"_ZT[IS][^\s@]+)$"
+)
 BANNED_EXC_RTTI_SYM_RE = re.compile(
     r"^_?(?:__cxa_(?:throw|rethrow|begin_catch|end_catch|allocate_exception|free_exception|"
-    r"call_unexpected|bad_cast|bad_typeid)|__gxx_personality_\w+|__dynamic_cast|_ZT[IS]\w+)(?:@.*)?$"
+    r"call_unexpected|bad_cast|bad_typeid)|__gxx_personality_[^\s@]+|__dynamic_cast|"
+    r"_ZT[IS][^\s@]+)(?:@.*)?$"
 )
+
+
+def normalize_platform_exc_rtti_symbol(sym: str, is_macho: bool = False) -> str:
+    """Strip ELF `@VERSION` suffixes and Mach-O leading `_` ABI prefix before exc/RTTI matching."""
+    base = sym.strip().split("@", 1)[0]
+    if is_macho and base.startswith("_"):
+        return base[1:]
+    return base
 BANNED_EXC_SECTION_RE = re.compile(r"(?:__gcc_except_tab|\.gcc_except_table(?:\.\S*)?)\b")
 
 
@@ -727,7 +741,8 @@ def audit_no_exceptions_rtti_artifact(
             continue
         cols = ln.split()
         sym = cols[-1] if cols else ""
-        if BANNED_EXC_RTTI_SYM_RE.match(sym):
+        norm_sym = normalize_platform_exc_rtti_symbol(sym, is_macho=art_macho)
+        if BANNED_EXC_RTTI_NORM_SYM_RE.match(norm_sym):
             if sym not in bad_syms:
                 bad_syms.append(sym)
     if bad_syms:
@@ -2422,7 +2437,13 @@ cheetah_avx512.o:     file format elf64-x86-64
             # Restore clean cheetah.dir, then verify R2-P0-06 negative checks:
             # (a) Banned __cxa_throw & _ZTI3Foo RTTI symbols in cheetah.dir -> FAIL CLOSED
             (obj_root / f"{r2b32_rel}.o").write_bytes(clean_fat)
-            for bad_sym_b in (b"___cxa_throw", b"__ZTI3Foo"):
+            for bad_sym_b in (
+                b"___cxa_throw",
+                b"__ZTI3Foo",
+                b"__ZTIZ3foovE3$_0",
+                b"__ZTSZ3foovE3$_0.llvm.12345",
+                b"__ZTIN12_GLOBAL__N_17AnonClsE.0",
+            ):
                 arm_exc_sl = _mk_macho64(
                     MACHO_CPU_TYPE_ARM64,
                     0,
@@ -2438,6 +2459,42 @@ cheetah_avx512.o:     file format elf64-x86-64
                         f"R2-P0-06 FALSE NEGATIVE (banned symbol {bad_sym_b!r} escaped audit_isa.py)"
                     )
             (obj_root / "src/cheetah.cpp.o").write_bytes(clean_fat)
+            for elf_bad_sym in (
+                "_ZTIZ3foovE3$_0",
+                "_ZTSZ3foovE3$_0.llvm.42",
+                "_ZTIN12_GLOBAL__N_14ImplE.0@CXXABI_1.3",
+            ):
+                if not BANNED_EXC_RTTI_NORM_SYM_RE.match(
+                    normalize_platform_exc_rtti_symbol(elf_bad_sym, is_macho=False)
+                ):
+                    failures.append(f"R3-P0-15 FALSE NEGATIVE (ELF RTTI symbol {elf_bad_sym!r} missed)")
+            if BANNED_EXC_RTTI_NORM_SYM_RE.match(
+                normalize_platform_exc_rtti_symbol("_ZTI_c_ident", is_macho=True)
+            ):
+                failures.append("R3-P0-15 FALSE POSITIVE (Mach-O C symbol _ZTI_c_ident falsely flagged as RTTI)")
+            elf_asm_p = Path(td) / "rtti_lambda_bad.s"
+            elf_obj_p = Path(td) / "rtti_lambda_bad.o"
+            elf_asm_p.write_text(
+                ".section .rodata\n"
+                ".globl _ZTIZ3foovE3$_0\n"
+                "_ZTIZ3foovE3$_0:\n"
+                "  .quad 0\n"
+                ".globl _ZTSZ3foovE3$_0.part.0\n"
+                "_ZTSZ3foovE3$_0.part.0:\n"
+                '  .asciz "Z3foovE3$_0"\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["gcc", "-c", str(elf_asm_p), "-o", str(elf_obj_p)], check=True)
+            elf_rtti_errs: List[str] = []
+            audit_no_exceptions_rtti_artifact(elf_obj_p, "rtti_lambda_bad.o", elf_rtti_errs, arch="x86_64")
+            if (
+                not elf_rtti_errs
+                or "_ZTIZ3foovE3$_0" not in elf_rtti_errs[0]
+                or "_ZTSZ3foovE3$_0.part.0" not in elf_rtti_errs[0]
+            ):
+                failures.append(
+                    f"R3-P0-15 FALSE NEGATIVE (compiled ELF lambda/dotted RTTI escaped): {elf_rtti_errs}"
+                )
 
             # (b) Violation inside CMakeFiles/cheetah_internal_static.dir when cheetah.dir is clean -> FAIL CLOSED
             int_obj_root = ub_dir / "CMakeFiles" / "cheetah_internal_static.dir"
@@ -2449,7 +2506,7 @@ cheetah_avx512.o:     file format elf64-x86-64
                 iop.parent.mkdir(parents=True, exist_ok=True)
                 iop.write_bytes(x86_only_fat if s_rel in X86_ONLY_BASELINE_SOURCES else clean_fat)
             arm_rtti_sl = _mk_macho64(
-                MACHO_CPU_TYPE_ARM64, 0, struct.pack("<I", 0xD65F03C0), b"__ZTS7BadType"
+                MACHO_CPU_TYPE_ARM64, 0, struct.pack("<I", 0xD65F03C0), b"__ZTIZ7bad_lamvE3$_0"
             )
             (int_obj_root / "src/cheetah.cpp.o").write_bytes(_mk_fat2(x86_sl, arm_rtti_sl))
             err_int = io.StringIO()

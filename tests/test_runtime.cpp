@@ -41,22 +41,17 @@ inline std::atomic<int>& failure_counter() noexcept {
     }
     return true;
 }
-inline size_t require_scratch_bytes(const CheetahPlan* p, size_t s, uint32_t mask, uint32_t max_u) noexcept {
-    size_t out = 0u;
-    (void)try_scratch_bytes(p, s, mask, max_u, out);
-    return out;
+[[nodiscard]] inline bool try_ws_bytes(const CheetahPlan* p, size_t s, size_t& out) noexcept {
+    return try_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, out);
 }
-inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
-    return require_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u);
+[[nodiscard]] inline bool try_ver_ws_bytes(const CheetahPlan* p, size_t s, size_t& out) noexcept {
+    return try_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, out);
 }
-inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
-    return require_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u);
+[[nodiscard]] inline bool try_cor_ws_bytes(const CheetahPlan* p, size_t s, size_t& out) noexcept {
+    return try_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, out);
 }
-inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
-    return require_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u);
-}
-inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
-    return require_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u);
+[[nodiscard]] inline bool try_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u, size_t& out) noexcept {
+    return try_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, out);
 }
 inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
                                    const CheetahOptions* opts, CheetahPlan** out) noexcept {
@@ -166,14 +161,7 @@ inline bool oneshot_ws_query(uint32_t k, uint32_t r, size_t s,
     out_ws = w;
     return true;
 }
-inline size_t oneshot_ws_s(uint32_t k, uint32_t r, size_t s, const CheetahOptions* opts) noexcept {
-    size_t w = 0u;
-    if (!oneshot_ws_query(k, r, s, opts, w)) {
-        std::fprintf(stderr, "FAIL [oneshot_ws_s]: k=%u r=%u s=%zu failed\n", k, r, s);
-        failure_counter().fetch_add(1, std::memory_order_relaxed);
-    }
-    return w;
-}
+
 inline CheetahResult oneshot_encode_s(size_t s, uint32_t k, uint32_t r,
                                       const void* const* orig, void* const* rec,
                                       void* ws, size_t ws_bytes) noexcept {
@@ -459,7 +447,8 @@ void test_bug04_affinity_narrow_to_wide() {
 
         // Smoke encode + verify on the widened 4T plan.
         const size_t S = 4096u;
-        const size_t wsb = cheetah_test_v2::plan_ws_bytes(wide_plan.plan, S);
+        size_t wsb = 0u;
+        CHECK(cheetah_test_v2::try_ws_bytes(wide_plan.plan, S, wsb));
         AlignedMemGuard ws(wsb);
         AlignedMemGuard orig_slab(16u * S);
         AlignedMemGuard par_slab(4u * S);
@@ -516,7 +505,8 @@ void test_bug01_workspace_lifetime() {
 
     PlanGuard pg;
     CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &pg.plan) == CHEETAH_SUCCESS);
-    const size_t wsb = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
+    size_t wsb = 0u;
+    CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, wsb));
     CHECK(wsb >= static_cast<size_t>(R) * sizeof(uintptr_t));
 
     AlignedMemGuard ws(wsb);
@@ -703,9 +693,9 @@ void test_bug06_preallocated_pinning_and_status() {
         CHECK(pool.pinning_ok());
 #endif
         std::atomic<uint32_t> hits{0u};
-        pool.dispatch_all([&](const cheetah_core::ThreadContext&) {
+        CHECK(pool.dispatch_all([&](const cheetah_core::ThreadContext&) noexcept {
             hits.fetch_add(1u, std::memory_order_relaxed);
-        });
+        }));
         CHECK(hits.load(std::memory_order_relaxed) == pool.num_threads());
     }
 
@@ -737,9 +727,9 @@ void test_bug06_preallocated_pinning_and_status() {
         CHECK(bad_pool.num_threads() == 2u);
         CHECK(!bad_pool.pinning_ok());
         std::atomic<uint32_t> hits{0u};
-        bad_pool.dispatch_all([&](const cheetah_core::ThreadContext&) {
+        CHECK(bad_pool.dispatch_all([&](const cheetah_core::ThreadContext&) noexcept {
             hits.fetch_add(1u, std::memory_order_relaxed);
-        });
+        }));
         CHECK(hits.load(std::memory_order_relaxed) == 2u);
     }
 #endif
@@ -907,8 +897,11 @@ void test_bug13_xfer05_cpuid_and_avx512_api() {
             PlanGuard pg_sc;
             CHECK(cheetah_test_v2::plan_create_s(c.K, c.R, c.S, &opts_sc, &pg_sc.plan) == CHEETAH_SUCCESS);
 
-            const size_t ws512_b = cheetah_test_v2::plan_ws_bytes(pg512.plan, c.S);
-            const size_t wssc_b = cheetah_test_v2::plan_ws_bytes(pg_sc.plan, c.S);
+            size_t ws512_b = 0u;
+
+            CHECK(cheetah_test_v2::try_ws_bytes(pg512.plan, c.S, ws512_b));
+            size_t wssc_b = 0u;
+            CHECK(cheetah_test_v2::try_ws_bytes(pg_sc.plan, c.S, wssc_b));
             AlignedMemGuard ws512(ws512_b), wssc(wssc_b);
             AlignedMemGuard orig_slab(static_cast<size_t>(c.K) * c.S);
             AlignedMemGuard par512_slab(static_cast<size_t>(c.R) * c.S);
@@ -1098,17 +1091,17 @@ void test_polish02_ccd0_team_and_subset_wakeups() {
         for (int iter = 0; iter < 25; ++iter) {
             std::atomic<uint32_t> phase1{0u};
             std::atomic<uint32_t> phase2{0u};
-            pool.dispatch_ccd0_team([&](const cheetah_core::ThreadContext& ctx) {
+            CHECK(pool.dispatch_ccd0_team([&](const cheetah_core::ThreadContext& ctx) noexcept {
                 CHECK_KEEP_GOING(ctx.ccd_index == slot0_ccd);
                 CHECK_KEEP_GOING(ctx.global_barrier == nullptr);
                 CHECK_KEEP_GOING(ctx.ccd_barrier != nullptr);
                 hit_counts[ctx.global_tid].fetch_add(1u, std::memory_order_relaxed);
                 phase1.fetch_add(1u, std::memory_order_relaxed);
-                ctx.ccd_barrier->arrive_and_wait();
+                CHECK_KEEP_GOING(ctx.ccd_barrier->arrive_and_wait());
                 CHECK_KEEP_GOING(phase1.load(std::memory_order_acquire) == static_cast<uint32_t>(half));
                 phase2.fetch_add(1u, std::memory_order_relaxed);
-                ctx.ccd_barrier->arrive_and_wait();
-            });
+                CHECK_KEEP_GOING(ctx.ccd_barrier->arrive_and_wait());
+            }));
             CHECK(phase1.load(std::memory_order_relaxed) == static_cast<uint32_t>(half));
             CHECK(phase2.load(std::memory_order_relaxed) == static_cast<uint32_t>(half));
         }
@@ -1134,8 +1127,8 @@ void test_polish02_ccd0_team_and_subset_wakeups() {
             for (auto& u : tid_used) u.store(0u, std::memory_order_relaxed);
             const uint32_t expected_t = static_cast<uint32_t>(std::min<size_t>(total, chunks));
 
-            pool.dispatch_shard_chunk_parallel(chunks, [&](const cheetah_core::ThreadContext& ctx,
-                                                           size_t begin, size_t end) {
+            CHECK(pool.dispatch_shard_chunk_parallel(chunks, [&](const cheetah_core::ThreadContext& ctx,
+                                                                 size_t begin, size_t end) noexcept {
                 CHECK_KEEP_GOING(ctx.global_tid < expected_t);
                 CHECK_KEEP_GOING(ctx.num_threads == expected_t);
                 CHECK_KEEP_GOING(ctx.global_barrier == nullptr);
@@ -1144,7 +1137,7 @@ void test_polish02_ccd0_team_and_subset_wakeups() {
                 for (size_t i = begin; i < end; ++i) {
                     covered[i].fetch_add(1u, std::memory_order_relaxed);
                 }
-            });
+            }));
             for (size_t i = 0; i < chunks; ++i) {
                 CHECK(covered[i].load(std::memory_order_relaxed) == 1u);
             }
@@ -1270,15 +1263,15 @@ void test_polish02_ccd0_team_and_subset_wakeups() {
             for (auto& u : tid_used) u.store(0u, std::memory_order_relaxed);
             std::atomic<uint32_t> chunk0_threads{0u};
 
-            pool.dispatch_2d_ccd_hybrid(1u, [&](const cheetah_core::ThreadContext& ctx,
-                                                size_t slab_begin, size_t slab_end) {
+            CHECK(pool.dispatch_2d_ccd_hybrid(1u, [&](const cheetah_core::ThreadContext& ctx,
+                                                      size_t slab_begin, size_t slab_end) noexcept {
                 CHECK_KEEP_GOING(ctx.global_barrier == nullptr);
                 CHECK_KEEP_GOING(ctx.ccd_index == slot0_ccd);
                 CHECK_KEEP_GOING(slab_begin == 0u && slab_end == 1u);
                 tid_used[ctx.global_tid].store(1u, std::memory_order_relaxed);
                 chunk0_threads.fetch_add(1u, std::memory_order_relaxed);
-                ctx.ccd_barrier->arrive_and_wait();
-            });
+                CHECK_KEEP_GOING(ctx.ccd_barrier->arrive_and_wait());
+            }));
             CHECK(chunk0_threads.load(std::memory_order_relaxed) == static_cast<uint32_t>(half));
             for (uint32_t t = 0; t < static_cast<uint32_t>(total); ++t) {
                 const uint32_t exp = (pool.thread_context(t).ccd_index == slot0_ccd) ? 1u : 0u;
@@ -1288,17 +1281,17 @@ void test_polish02_ccd0_team_and_subset_wakeups() {
         for (size_t chunks : {size_t{2u}, size_t{7u}}) {
             std::vector<std::atomic<uint32_t>> chunk_hits(chunks);
             for (auto& c : chunk_hits) c.store(0u, std::memory_order_relaxed);
-            pool.dispatch_2d_ccd_hybrid(chunks, [&](const cheetah_core::ThreadContext& ctx,
-                                                    size_t slab_begin, size_t slab_end) {
+            CHECK(pool.dispatch_2d_ccd_hybrid(chunks, [&](const cheetah_core::ThreadContext& ctx,
+                                                          size_t slab_begin, size_t slab_end) noexcept {
                 CHECK_KEEP_GOING(ctx.global_barrier == nullptr);
-                ctx.ccd_barrier->arrive_and_wait();
+                CHECK_KEEP_GOING(ctx.ccd_barrier->arrive_and_wait());
                 if (ctx.local_tid == 0u) {
                     for (size_t i = slab_begin; i < slab_end; ++i) {
                         chunk_hits[i].fetch_add(1u, std::memory_order_relaxed);
                     }
                 }
-                ctx.ccd_barrier->arrive_and_wait();
-            });
+                CHECK_KEEP_GOING(ctx.ccd_barrier->arrive_and_wait());
+            }));
             for (size_t i = 0; i < chunks; ++i) {
                 CHECK(chunk_hits[i].load(std::memory_order_relaxed) == 1u);
             }
@@ -1312,7 +1305,8 @@ void test_polish02_ccd0_team_and_subset_wakeups() {
         PlanGuard pg;
         CHECK(cheetah_test_v2::plan_create_s(12u, 4u, 2048u, &opts, &pg.plan) == CHEETAH_SUCCESS);
         const size_t S = 2048u;
-        const size_t wsb = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
+        size_t wsb = 0u;
+        CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, wsb));
 
         std::atomic<int> thread_errs{0};
         std::vector<std::thread> threads;
@@ -1747,8 +1741,10 @@ void test_wave1_wire_vectors_full_grid() {
                 CHECK(cheetah_plan_isa(plan) == ((isa == CHEETAH_ISA_AUTO) ? cheetah_detected_isa() : isa));
 
                 for (uint32_t r = 0u; r < v.r; ++r) std::memset(ptrs[v.k + r], 0xA5, v.shard_bytes);
-                const size_t ws_bytes = cheetah_test_v2::plan_ws_bytes(plan, v.shard_bytes);
-                const size_t ver_bytes = cheetah_test_v2::plan_ver_ws_bytes(plan, v.shard_bytes);
+                size_t ws_bytes = 0u;
+                CHECK(cheetah_test_v2::try_ws_bytes(plan, v.shard_bytes, ws_bytes));
+                size_t ver_bytes = 0u;
+                CHECK(cheetah_test_v2::try_ver_ws_bytes(plan, v.shard_bytes, ver_bytes));
                 const size_t buf_bytes = std::max(ws_bytes, ver_bytes);
                 AlignedBuffer ws =
                     (buf_bytes > 0u) ? allocate_aligned_buffer(buf_bytes, false, false) : AlignedBuffer{};
@@ -1825,7 +1821,10 @@ void test_wave1_c2a_zero_ws_growth_and_reusable_plan() {
                   CHEETAH_SUCCESS);
             // Streaming O(1) tile scratch ceiling: 1 MiB scratch must not exceed 64 KiB scratch!
             CHECK_KEEP_GOING(ws_1m <= ws_65536);
-            // R2-P0-01: Explicitly exercise 32-thread and 64-thread schedules regardless of host affinity!
+            // R2-P0-01 & R3-P1-31: Assert public cheetah_plan_num_threads matches exact host-affinity-clamped
+            // pool sizing AND exercise unclamped 32-thread / 64-thread internal codec schedules directly!
+            const HardwareTopology cur_topo = discover_topology();
+            const uint32_t hw_cap = static_cast<uint32_t>(std::max(1, cur_topo.num_logical_cpus));
             for (uint32_t forced_nt : {32u, 64u}) {
                 CheetahOptions mt_opts = cheetah_options_default();
                 mt_opts.num_threads = forced_nt;
@@ -1833,12 +1832,54 @@ void test_wave1_c2a_zero_ws_growth_and_reusable_plan() {
                 PlanGuard mt_pg;
                 CHECK(::cheetah_plan_create(K, R, &mt_opts, &mt_pg.plan) == CHEETAH_SUCCESS &&
                       mt_pg.plan != nullptr);
+                const uint32_t req_capped = std::max<uint32_t>(1u, std::min<uint32_t>(forced_nt, hw_cap));
+                const std::vector<int> exp_cpus =
+                    (req_capped > 1u)
+                        ? cur_topo.select_cpus_for_caller(
+                              static_cast<int>(req_capped), PinningPolicy::PhysicalCallerCcdFirst, current_cpu_id())
+                        : std::vector<int>{};
+                const uint32_t exp_plan_nt =
+                    (exp_cpus.size() > 1u) ? static_cast<uint32_t>(exp_cpus.size()) : 1u;
+                const uint32_t got_plan_nt = ::cheetah_plan_num_threads(mt_pg.plan);
+                CHECK_KEEP_GOING(got_plan_nt == exp_plan_nt);
+                CHECK_KEEP_GOING(got_plan_nt >= 1u && got_plan_nt <= forced_nt);
+                if (exp_cpus.size() >= forced_nt) {
+                    CHECK_KEEP_GOING(got_plan_nt == forced_nt);
+                }
                 size_t mt_ws64k = 0u, mt_ws1m = 0u;
                 CHECK(::cheetah_plan_scratch_bytes(mt_pg.plan, 65536u, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER,
                                                    0u, &mt_ws64k) == CHEETAH_SUCCESS);
                 CHECK(::cheetah_plan_scratch_bytes(mt_pg.plan, 1048576u, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER,
                                                    0u, &mt_ws1m) == CHEETAH_SUCCESS);
                 CHECK_KEEP_GOING(mt_ws1m <= mt_ws64k);
+
+                // Unclamped internal codec schedule at true forced_nt (32T / 64T) even on narrow tasksets:
+                const size_t eff_hint = (opts.hint_shard_bytes > 0u) ? opts.hint_shard_bytes : 4096u;
+                ScheduleConfig sc_forced =
+                    dispatch::detail::analytic_fallback(K + R, K, eff_hint, forced_nt).schedule;
+                sc_forced.num_threads = forced_nt;
+                if (sc_forced.parallel_strategy == ParallelStrategy::SingleThread) {
+                    sc_forced.parallel_strategy = ParallelStrategy::ShardChunkParallel;
+                }
+                auto port_forced = portable::make_portable_codec(sc_forced, CHEETAH_ISA_SCALAR);
+                if (port_forced && port_forced->init_valid()) {
+                    CHECK_KEEP_GOING(port_forced->workspace_bytes(1048576u) <=
+                                     port_forced->workspace_bytes(65536u));
+                }
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+                if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
+                    std::unique_ptr<IErasureCodec> simd_forced;
+                    if (sc_forced.family == CodecFamily::Regime1_LCH_GF256) {
+                        simd_forced = make_regime1_codec(sc_forced);
+                    } else if (sc_forced.family == CodecFamily::Regime2B_TowerLCH && sc_forced.symbol_bits == 16u) {
+                        simd_forced = make_regime2b_codec(sc_forced);
+                    }
+                    if (simd_forced && simd_forced->init_valid()) {
+                        CHECK_KEEP_GOING(simd_forced->workspace_bytes(1048576u) <=
+                                         simd_forced->workspace_bytes(65536u));
+                    }
+                }
+#endif
             }
 
             for (size_t S : query_sizes) {
@@ -2022,7 +2063,8 @@ void test_wave1_c1_direct_tails_and_nt_store() {
                 sopts.num_threads = 1u;
                 PlanGuard spg;
                 CHECK(cheetah_test_v2::plan_create_s(K, R, S, &sopts, &spg.plan) == CHEETAH_SUCCESS);
-                const size_t sws = cheetah_test_v2::plan_ws_bytes(spg.plan, S);
+                size_t sws = 0u;
+                CHECK(cheetah_test_v2::try_ws_bytes(spg.plan, S, sws));
                 AlignedBuffer ws = (sws > 0u) ? allocate_aligned_buffer(sws, false, false) : AlignedBuffer{};
                 CHECK(sws == 0u || static_cast<bool>(ws));
                 CHECK(cheetah_plan_encode(spg.plan, S, d_ptrs.data(), p_ptrs.data(), ws.ptr, sws) ==
@@ -2042,7 +2084,8 @@ void test_wave1_c1_direct_tails_and_nt_store() {
                 PlanGuard pg_t;
                 CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &pg_t.plan) == CHEETAH_SUCCESS);
                 CheetahPlan* plan = pg_t.plan;
-                const size_t wsb = cheetah_test_v2::plan_ws_bytes(plan, S);
+                size_t wsb = 0u;
+                CHECK(cheetah_test_v2::try_ws_bytes(plan, S, wsb));
                 AlignedBuffer ws = (wsb > 0u) ? allocate_aligned_buffer(wsb, false, false) : AlignedBuffer{};
                 CHECK(wsb == 0u || static_cast<bool>(ws));
 
@@ -2682,7 +2725,8 @@ void test_wave3_ch1_to_ch5_regressions() {
             opts_ref.num_threads = 1u;
             PlanGuard pg_ref;
             CHECK(cheetah_test_v2::plan_create_s(c.K, c.R, c.S, &opts_ref, &pg_ref.plan) == CHEETAH_SUCCESS);
-            const size_t ws_ref_b = cheetah_test_v2::plan_ws_bytes(pg_ref.plan, c.S);
+            size_t ws_ref_b = 0u;
+            CHECK(cheetah_test_v2::try_ws_bytes(pg_ref.plan, c.S, ws_ref_b));
             AlignedMemGuard ws_ref(ws_ref_b);
             AlignedMemGuard orig_slab(static_cast<size_t>(c.K) * c.S);
             AlignedMemGuard par_ref_slab(static_cast<size_t>(c.R) * c.S);
@@ -2712,7 +2756,8 @@ void test_wave3_ch1_to_ch5_regressions() {
                 if (cr == CHEETAH_PLATFORM_UNSUPPORTED) continue;
                 CHECK(cr == CHEETAH_SUCCESS);
                 CHECK(cheetah_plan_isa(pg.plan) == ((isa == CHEETAH_ISA_AUTO) ? cheetah_detected_isa() : isa));
-                const size_t ws_b = cheetah_test_v2::plan_ws_bytes(pg.plan, c.S);
+                size_t ws_b = 0u;
+                CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, c.S, ws_b));
                 AlignedMemGuard ws(ws_b);
                 std::memset(par_got_slab.ptr, 0xCC, static_cast<size_t>(c.R) * c.S);
                 CHECK(cheetah_plan_encode(pg.plan, c.S, orig.data(), par_got.data(), ws.ptr, ws_b) ==
@@ -2757,7 +2802,9 @@ void test_wave3_ch1_to_ch5_regressions() {
             if (cr == CHEETAH_PLATFORM_UNSUPPORTED) break;
             CHECK(cr == CHEETAH_SUCCESS);
 
-            const size_t ws_b = cheetah_test_v2::plan_ws_bytes(pg_p.plan, S);
+            size_t ws_b = 0u;
+
+            CHECK(cheetah_test_v2::try_ws_bytes(pg_p.plan, S, ws_b));
             AlignedMemGuard ws(ws_b);
             AlignedMemGuard orig_slab(static_cast<size_t>(K) * S);
             AlignedMemGuard par_slab(static_cast<size_t>(R) * S);
@@ -2810,8 +2857,11 @@ void test_wave3_ch1_to_ch5_regressions() {
         PlanGuard pg_mt;
         CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts_mt, &pg_mt.plan) == CHEETAH_SUCCESS);
 
-        const size_t ws_sc_b = cheetah_test_v2::plan_ws_bytes(pg_sc.plan, S);
-        const size_t ws_mt_b = cheetah_test_v2::plan_ws_bytes(pg_mt.plan, S);
+        size_t ws_sc_b = 0u;
+
+        CHECK(cheetah_test_v2::try_ws_bytes(pg_sc.plan, S, ws_sc_b));
+        size_t ws_mt_b = 0u;
+        CHECK(cheetah_test_v2::try_ws_bytes(pg_mt.plan, S, ws_mt_b));
         AlignedMemGuard ws_sc(ws_sc_b), ws_mt(ws_mt_b);
         AlignedMemGuard orig_slab(static_cast<size_t>(K) * S);
         AlignedMemGuard par_sc_slab(static_cast<size_t>(R) * S);
@@ -2924,8 +2974,11 @@ void test_wave3_ch1_to_ch5_regressions() {
                 if (cr == CHEETAH_PLATFORM_UNSUPPORTED) continue;
                 CHECK(cr == CHEETAH_SUCCESS);
 
-                const size_t enc_ws_b = cheetah_test_v2::plan_ws_bytes(pg.plan, ec.S);
-                const size_t cor_ws_b = cheetah_test_v2::plan_cor_ws_bytes(pg.plan, ec.S);
+                size_t enc_ws_b = 0u;
+
+                CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, ec.S, enc_ws_b));
+                size_t cor_ws_b = 0u;
+                CHECK(cheetah_test_v2::try_cor_ws_bytes(pg.plan, ec.S, cor_ws_b));
                 AlignedMemGuard enc_ws(enc_ws_b), cor_ws(cor_ws_b);
                 AlignedMemGuard orig_slab(static_cast<size_t>(ec.K) * ec.S);
                 AlignedMemGuard par_slab(static_cast<size_t>(ec.R) * ec.S);
@@ -2976,8 +3029,10 @@ void test_wave3_ch1_to_ch5_regressions() {
             opts.num_threads = 1u;
             PlanGuard pg;
             CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &pg.plan) == CHEETAH_SUCCESS);
-            const size_t enc_ws_b = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
-            const size_t cor_ws_b = cheetah_test_v2::plan_cor_ws_bytes(pg.plan, S);
+            size_t enc_ws_b = 0u;
+            CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, enc_ws_b));
+            size_t cor_ws_b = 0u;
+            CHECK(cheetah_test_v2::try_cor_ws_bytes(pg.plan, S, cor_ws_b));
             AlignedMemGuard enc_ws(enc_ws_b), cor_ws(cor_ws_b);
             AlignedMemGuard orig_slab(static_cast<size_t>(K) * S);
             AlignedMemGuard par_slab(static_cast<size_t>(R) * S);
@@ -3167,7 +3222,8 @@ void test_wave3_ch1_to_ch5_regressions() {
                 if (dc.K + dc.R > 256u && dc.K + dc.R <= 65536u) {
                     CHECK(cheetah_plan_granularity(pub_pg.plan) == 2u);
                 }
-                const size_t pub_ws_enc = cheetah_test_v2::plan_ws_bytes(pub_pg.plan, dc.S);
+                size_t pub_ws_enc = 0u;
+                CHECK(cheetah_test_v2::try_ws_bytes(pub_pg.plan, dc.S, pub_ws_enc));
                 AlignedMemGuard pub_ws(pub_ws_enc);
                 std::vector<const void*> pub_d(dc.K);
                 for (uint32_t i = 0u; i < dc.K; ++i) {
@@ -3286,7 +3342,8 @@ void test_wave3_round2_phase0_regressions() {
             opts.num_threads = 1u;
             PlanGuard pg;
             CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &pg.plan) == CHEETAH_SUCCESS);
-            const size_t wsb = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
+            size_t wsb = 0u;
+            CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, wsb));
             CHECK(wsb >= S);
 
             AlignedMemGuard ws(wsb);
@@ -3388,7 +3445,8 @@ void test_wave3_round2_phase0_regressions() {
         opts.num_threads = 1u;
         PlanGuard pg;
         CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &pg.plan) == CHEETAH_SUCCESS);
-        const size_t wsb = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
+        size_t wsb = 0u;
+        CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, wsb));
         AlignedMemGuard ws(wsb);
         AlignedMemGuard orig_slab(static_cast<size_t>(K) * S);
         AlignedMemGuard par_slab(static_cast<size_t>(R) * S);
@@ -3700,7 +3758,8 @@ void test_wave3_round2_phase0_regressions() {
             PlanGuard pg;
             CHECK(cheetah_test_v2::plan_create_s(192u, 64u, hint, &opts, &pg.plan) == CHEETAH_SUCCESS);
             const size_t S = 4096u;
-            const size_t wsb = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
+            size_t wsb = 0u;
+            CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, wsb));
             AlignedMemGuard ws(wsb), d_slab(192u * S), p_slab(64u * S), rec_slab(8u * S);
             CHECK(ws.ptr && d_slab.ptr && p_slab.ptr && rec_slab.ptr);
             std::vector<const void*> orig(192u), par_c(64u);
@@ -3749,8 +3808,10 @@ void test_wave3_round2_phase0_regressions() {
             PlanGuard p1, p8;
             CHECK(cheetah_test_v2::plan_create_s(K, R, 320u, &o1, &p1.plan) == CHEETAH_SUCCESS);
             CHECK(cheetah_test_v2::plan_create_s(K, R, 320u, &o8, &p8.plan) == CHEETAH_SUCCESS);
-            const size_t ws1_b = cheetah_test_v2::plan_ws_bytes(p1.plan, 320u);
-            const size_t ws8_b = cheetah_test_v2::plan_ws_bytes(p8.plan, 320u);
+            size_t ws1_b = 0u;
+            CHECK(cheetah_test_v2::try_ws_bytes(p1.plan, 320u, ws1_b));
+            size_t ws8_b = 0u;
+            CHECK(cheetah_test_v2::try_ws_bytes(p8.plan, 320u, ws8_b));
             AlignedMemGuard ws1(ws1_b), ws8(ws8_b);
             AlignedMemGuard d_slab(static_cast<size_t>(K) * 320u);
             AlignedMemGuard par1_slab(static_cast<size_t>(R) * 320u);
@@ -3790,8 +3851,10 @@ void test_wave3_round2_phase0_regressions() {
         PlanGuard p1, pm;
         CHECK(cheetah_test_v2::plan_create_s(K, R, S, &o1, &p1.plan) == CHEETAH_SUCCESS);
         CHECK(cheetah_test_v2::plan_create_s(K, R, S, &om, &pm.plan) == CHEETAH_SUCCESS);
-        const size_t wsb = std::max(cheetah_test_v2::plan_ws_bytes(p1.plan, S),
-                                    cheetah_test_v2::plan_ws_bytes(pm.plan, S));
+        size_t wsb_p1 = 0u, wsb_pm = 0u;
+        CHECK(cheetah_test_v2::try_ws_bytes(p1.plan, S, wsb_p1));
+        CHECK(cheetah_test_v2::try_ws_bytes(pm.plan, S, wsb_pm));
+        const size_t wsb = std::max(wsb_p1, wsb_pm);
         AlignedMemGuard ws(wsb), d_slab(static_cast<size_t>(K) * S), p_slab(static_cast<size_t>(R) * S);
         CHECK(ws.ptr && d_slab.ptr && p_slab.ptr);
         std::vector<const void*> base_orig(K);
@@ -3857,7 +3920,8 @@ void test_wave3_round2_phase0_regressions() {
                 opts.num_threads = 1u;
                 PlanGuard pg;
                 CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &pg.plan) == CHEETAH_SUCCESS);
-                const size_t wsb = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
+                size_t wsb = 0u;
+                CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, wsb));
                 AlignedMemGuard ws(wsb), d_slab(K * S), p_slab(R * S), rec_slab(K * S);
                 CHECK(ws.ptr && d_slab.ptr && p_slab.ptr && rec_slab.ptr);
                 std::vector<const void*> orig(K), par_c(R);
@@ -3886,7 +3950,8 @@ void test_wave3_round2_phase0_regressions() {
                 opts.num_threads = 1u;
                 PlanGuard pg;
                 CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &pg.plan) == CHEETAH_SUCCESS);
-                const size_t wsb = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
+                size_t wsb = 0u;
+                CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, wsb));
                 AlignedMemGuard ws(wsb), d_slab(K * S), p_slab(R * S), rec_slab(R * S);
                 CHECK(ws.ptr && d_slab.ptr && p_slab.ptr && rec_slab.ptr);
                 std::vector<const void*> orig(K), par_c(R);
@@ -3961,11 +4026,11 @@ void test_wave3_round2_phase0_regressions() {
             }
             std::atomic<uint32_t> done_cnt{0u};
             std::atomic<uint32_t> rank_xor{0u};
-            stress_pool.dispatch_subset(active, [&](uint32_t rank, uint32_t nw, const ThreadContext&) noexcept {
-                CHECK(nw == active);
+            CHECK(stress_pool.dispatch_subset(active, [&](uint32_t rank, uint32_t nw, const ThreadContext&) noexcept {
+                CHECK_KEEP_GOING(nw == active);
                 done_cnt.fetch_add(1u, std::memory_order_relaxed);
                 rank_xor.fetch_xor(rank + 1u, std::memory_order_relaxed);
-            });
+            }));
             uint32_t exp_xor = 0u;
             for (uint32_t r = 0u; r < active; ++r) exp_xor ^= (r + 1u);
             CHECK(done_cnt.load(std::memory_order_acquire) == active);
@@ -4046,8 +4111,10 @@ void test_wave3_round2_phase0_regressions() {
             PlanGuard pg1, pg_mt;
             CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts_1t, &pg1.plan) == CHEETAH_SUCCESS);
             CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts_mt, &pg_mt.plan) == CHEETAH_SUCCESS);
-            const size_t ws1_b = cheetah_test_v2::plan_ws_bytes(pg1.plan, S);
-            const size_t wsm_b = cheetah_test_v2::plan_ws_bytes(pg_mt.plan, S);
+            size_t ws1_b = 0u;
+            CHECK(cheetah_test_v2::try_ws_bytes(pg1.plan, S, ws1_b));
+            size_t wsm_b = 0u;
+            CHECK(cheetah_test_v2::try_ws_bytes(pg_mt.plan, S, wsm_b));
             AlignedMemGuard ws1(ws1_b), wsm(wsm_b);
             AlignedMemGuard d_slab(static_cast<size_t>(K) * S);
             AlignedMemGuard p_ref(static_cast<size_t>(R) * S), p_mt(static_cast<size_t>(R) * S);
@@ -4082,7 +4149,8 @@ void test_wave3_round2_phase0_regressions() {
         opts.num_threads = 1u;
         PlanGuard pg;
         CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &pg.plan) == CHEETAH_SUCCESS);
-        const size_t wsb = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
+        size_t wsb = 0u;
+        CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, wsb));
         AlignedMemGuard ws(wsb);
         std::vector<uint8_t> ws_sentinel(wsb, 0xA5u);
         // Allocate one single contiguous slab so we can construct exact-touching boundaries,
@@ -4376,9 +4444,9 @@ void test_wave3_round2_phase0_regressions() {
                     CHECK(smt_pool.assigned_cpus()[1] == sibling_cpu);
                 }
                 std::atomic<uint32_t> ran{0u};
-                smt_pool.dispatch_all([&](const ThreadContext&) noexcept {
+                CHECK(smt_pool.dispatch_all([&](const ThreadContext&) noexcept {
                     ran.fetch_add(1u, std::memory_order_relaxed);
-                });
+                }));
                 CHECK(ran.load(std::memory_order_acquire) == static_cast<uint32_t>(smt_cpus.size()));
             }
         }
@@ -4475,8 +4543,10 @@ void test_v111_hardening_regressions() {
                 const size_t s_list[] = {gran, 2u * gran, 63u * gran, 64u, 65u * gran, 8192u};
                 for (size_t S : s_list) {
                     if (sc.K > 1000u && S != gran) continue;
-                    const size_t ews = cheetah_test_v2::plan_ws_bytes(pg.plan, S);
-                    const size_t cws = cheetah_test_v2::plan_cor_ws_bytes(pg.plan, S);
+                    size_t ews = 0u;
+                    CHECK(cheetah_test_v2::try_ws_bytes(pg.plan, S, ews));
+                    size_t cws = 0u;
+                    CHECK(cheetah_test_v2::try_cor_ws_bytes(pg.plan, S, cws));
                     AlignedMemGuard ws(std::max<size_t>({ews, cws, 64u}));
                     std::vector<uint8_t> d_slab(static_cast<size_t>(sc.K) * S);
                     std::vector<uint8_t> p_slab(static_cast<size_t>(sc.R) * S);
@@ -4495,7 +4565,8 @@ void test_v111_hardening_regressions() {
                     }
                     CHECK(cheetah_plan_encode(pg.plan, S, d_c.data(), p_m.data(), ws.ptr, ews) ==
                           CHEETAH_SUCCESS);
-                    const size_t vws = cheetah_test_v2::plan_ver_ws_bytes(pg.plan, S);
+                    size_t vws = 0u;
+                    CHECK(cheetah_test_v2::try_ver_ws_bytes(pg.plan, S, vws));
                     AlignedMemGuard ws_ver(std::max<size_t>(vws, 64u));
                     CHECK(cheetah_test_v2::plan_verify_s(pg.plan, S, d_c.data(), p_c.data(),
                                               vws > 0u ? ws_ver.ptr : nullptr, vws) == CHEETAH_SUCCESS);
@@ -4537,7 +4608,8 @@ void test_v111_hardening_regressions() {
         const size_t S = 64u;
         PlanGuard pg;
         CHECK(cheetah_test_v2::plan_create_s(K, R, S, nullptr, &pg.plan) == CHEETAH_SUCCESS);
-        const size_t uws = cheetah_test_v2::plan_upd_ws_bytes(pg.plan, S, 1u);
+        size_t uws = 0u;
+        CHECK(cheetah_test_v2::try_upd_ws_bytes(pg.plan, S, 1u, uws));
         CHECK(uws > 0u);
         AlignedMemGuard ws(uws);
         std::memset(ws.ptr, 0xA5, uws);
@@ -4634,7 +4706,8 @@ void test_v111_hardening_regressions() {
         const uint32_t K = 12u, R = 4u;
         const size_t S = 307u;
         CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &mt_pg.plan) == CHEETAH_SUCCESS);
-        const size_t wsb = cheetah_test_v2::plan_ws_bytes(mt_pg.plan, S);
+        size_t wsb = 0u;
+        CHECK(cheetah_test_v2::try_ws_bytes(mt_pg.plan, S, wsb));
         AlignedMemGuard ws(wsb);
         std::vector<uint8_t> d_slab(K * S), p_ref(R * S);
         std::vector<const void*> d_c(K);
@@ -4646,7 +4719,8 @@ void test_v111_hardening_regressions() {
         }
         for (uint32_t r = 0u; r < R; ++r) p_m[r] = p_ref.data() + r * S;
         CHECK(cheetah_plan_encode(mt_pg.plan, S, d_c.data(), p_m.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
-        const size_t os_wsb = cheetah_test_v2::oneshot_ws_s(K, R, S, nullptr);
+        size_t os_wsb = 0u;
+        CHECK(cheetah_test_v2::oneshot_ws_query(K, R, S, nullptr, os_wsb));
         AlignedMemGuard os_ws(os_wsb);
         std::vector<uint8_t> os_par(R * S);
         std::vector<void*> os_pm(R);
@@ -4835,20 +4909,20 @@ void test_v111_hardening_regressions() {
                 CHECK(!degraded->pinning_ok());
             }
             uint32_t ran = 0u;
-            degraded->dispatch_all([&](const cheetah_core::ThreadContext& ctx) {
-                CHECK(ctx.global_tid == 0u);
-                CHECK(ctx.num_threads == 1u);
+            CHECK(degraded->dispatch_all([&](const cheetah_core::ThreadContext& ctx) noexcept {
+                CHECK_KEEP_GOING(ctx.global_tid == 0u);
+                CHECK_KEEP_GOING(ctx.num_threads == 1u);
                 ++ran;
-            });
+            }));
             CHECK(ran == 1u);
             uint32_t ran_sub = 0u;
-            degraded->dispatch_subset(2u, [&](uint32_t rank, uint32_t count, const cheetah_core::ThreadContext& ctx) {
-                CHECK(rank == 0u);
-                CHECK(count == 1u);
-                CHECK(ctx.global_tid == 0u);
-                CHECK(ctx.num_threads == 1u);
+            CHECK(degraded->dispatch_subset(2u, [&](uint32_t rank, uint32_t count, const cheetah_core::ThreadContext& ctx) noexcept {
+                CHECK_KEEP_GOING(rank == 0u);
+                CHECK_KEEP_GOING(count == 1u);
+                CHECK_KEEP_GOING(ctx.global_tid == 0u);
+                CHECK_KEEP_GOING(ctx.num_threads == 1u);
                 ++ran_sub;
-            });
+            }));
             CHECK(ran_sub == 1u);
         }
         CHECK(tctx.calls == 2);
@@ -5493,8 +5567,12 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
         std::thread waiter2([&]() {
             w2_ok.store(bar.try_arrive_and_wait(), std::memory_order_release);
         });
-        CHECK(bar.try_arrive_and_wait());
+        const bool main_ok = bar.try_arrive_and_wait();
+        if (!main_ok) {
+            bar.abort();
+        }
         waiter2.join();
+        CHECK(main_ok);
         CHECK(w2_ok.load(std::memory_order_acquire));
     }
 
@@ -5582,6 +5660,134 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
             CHECK(!match);
             (void)bad_r32.workspace_bytes(64u);
         }
+    }
+
+    // R3-P0-03: NothrowVec self-aliasing try_push_back & overlapping copy_from_span safety!
+    {
+        using cheetah_core::NothrowVec;
+        NothrowVec<uint32_t> nv;
+        CHECK(nv.try_reserve(2u));
+        CHECK(nv.try_push_back(0x11223344u));
+        CHECK(nv.try_push_back(0x55667788u));
+        CHECK(nv.size() == nv.capacity());
+        // Reallocating self-push of nv[0] when size == capacity!
+        CHECK(nv.try_push_back(nv[0]));
+        CHECK(nv.size() == 3u && nv[0] == 0x11223344u && nv[1] == 0x55667788u && nv[2] == 0x11223344u);
+        // Self-slice copy_from_span (overlapping subrange both in-place and across growth)
+        CHECK(nv.copy_from_span(nv.span().subspan(1u, 2u)));
+        CHECK(nv.size() == 2u && nv[0] == 0x55667788u && nv[1] == 0x11223344u);
+        CHECK(nv.copy_from_span(nv.span()));
+        CHECK(nv.size() == 2u && nv[0] == 0x55667788u && nv[1] == 0x11223344u);
+        // R3-P0-04: Non-zero default member initializers (ThreadContext) & over-aligned rejection!
+        NothrowVec<cheetah_core::ThreadContext> tv;
+        CHECK(tv.try_resize(2u));
+        CHECK(tv[0].num_threads == 1u && tv[0].num_active_ccds == 1u && tv[0].ccd_team_size == 1u);
+        CHECK(tv[1].num_threads == 1u && tv[1].ccd_barrier == nullptr);
+        struct OverAligned64 { alignas(64) uint8_t bytes[64]{}; };
+        static_assert(!cheetah_core::kNothrowVecElement<OverAligned64>);
+    }
+
+    // R3-P0-05: Compile-time enforcement that all 7 PinnedThreadPool::dispatch_* reject throwing callables!
+    {
+        using cheetah_core::PinnedThreadPool;
+        using cheetah_core::ThreadContext;
+        struct ThrowingAll { void operator()(const ThreadContext&) {} };
+        struct NothrowAll { void operator()(const ThreadContext&) noexcept {} };
+        struct ThrowingSub { void operator()(uint32_t, uint32_t, const ThreadContext&) {} };
+        struct NothrowSub { void operator()(uint32_t, uint32_t, const ThreadContext&) noexcept {} };
+        struct ThrowingSubChunk { void operator()(uint32_t, size_t, size_t) {} };
+        struct NothrowSubChunk { void operator()(uint32_t, size_t, size_t) noexcept {} };
+        struct ThrowingChunk { void operator()(const ThreadContext&, size_t, size_t) {} };
+        struct NothrowChunk { void operator()(const ThreadContext&, size_t, size_t) noexcept {} };
+
+        auto c_all = []<typename P, typename F>(int)
+            -> std::bool_constant<requires(P& p, F f) { p.dispatch_all(f); }> { return {}; };
+        auto c_sub = []<typename P, typename F>(int)
+            -> std::bool_constant<requires(P& p, F f) { p.dispatch_subset(2u, f); }> { return {}; };
+        auto c_sub_chk = []<typename P, typename F>(int)
+            -> std::bool_constant<requires(P& p, F f) { p.dispatch_subset_chunks(4u, 2u, f); }> { return {}; };
+        auto c_ccd0 = []<typename P, typename F>(int)
+            -> std::bool_constant<requires(P& p, F f) { p.dispatch_ccd0_team(f); }> { return {}; };
+        auto c_shard_chk = []<typename P, typename F>(int)
+            -> std::bool_constant<requires(P& p, F f) { p.dispatch_shard_chunk_parallel(2u, f); }> { return {}; };
+        auto c_bfly = []<typename P, typename F>(int)
+            -> std::bool_constant<requires(P& p, F f) { p.dispatch_butterfly_parallel(f); }> { return {}; };
+        auto c_2d = []<typename P, typename F>(int)
+            -> std::bool_constant<requires(P& p, F f) { p.dispatch_2d_ccd_hybrid(2u, f); }> { return {}; };
+
+        static_assert(decltype(c_all.template operator()<PinnedThreadPool, NothrowAll>(0))::value);
+        static_assert(!decltype(c_all.template operator()<PinnedThreadPool, ThrowingAll>(0))::value);
+        static_assert(decltype(c_sub.template operator()<PinnedThreadPool, NothrowSub>(0))::value);
+        static_assert(!decltype(c_sub.template operator()<PinnedThreadPool, ThrowingSub>(0))::value);
+        static_assert(decltype(c_sub_chk.template operator()<PinnedThreadPool, NothrowSubChunk>(0))::value);
+        static_assert(!decltype(c_sub_chk.template operator()<PinnedThreadPool, ThrowingSubChunk>(0))::value);
+        static_assert(decltype(c_ccd0.template operator()<PinnedThreadPool, NothrowAll>(0))::value);
+        static_assert(!decltype(c_ccd0.template operator()<PinnedThreadPool, ThrowingAll>(0))::value);
+        static_assert(decltype(c_shard_chk.template operator()<PinnedThreadPool, NothrowChunk>(0))::value);
+        static_assert(!decltype(c_shard_chk.template operator()<PinnedThreadPool, ThrowingChunk>(0))::value);
+        static_assert(decltype(c_bfly.template operator()<PinnedThreadPool, NothrowAll>(0))::value);
+        static_assert(!decltype(c_bfly.template operator()<PinnedThreadPool, ThrowingAll>(0))::value);
+        static_assert(decltype(c_2d.template operator()<PinnedThreadPool, NothrowChunk>(0))::value);
+        static_assert(!decltype(c_2d.template operator()<PinnedThreadPool, ThrowingChunk>(0))::value);
+    }
+
+    // R3-P0-06: Cross-CCD SpinBarrier abort propagation (no cross-CCD hang!) & pool recovery on next dispatch!
+    {
+        using namespace cheetah_core;
+        const HardwareTopology real_topo = discover_topology();
+        const std::vector<int> allowed = real_topo.select_cpus(4, PinningPolicy::SmtPackedByCcd);
+        const int c0 = allowed.empty() ? 0 : allowed[0];
+        HardwareTopology syn2{};
+        syn2.num_logical_cpus = 4;
+        syn2.num_physical_cores = 4;
+        syn2.num_ccds = 2;
+        const int base_cpu = std::max(0, c0);
+        std::vector<int> syn_cpus = {base_cpu, base_cpu + 10000, base_cpu + 10001, base_cpu + 10002};
+        for (int ccd = 0; ccd < 2; ++ccd) {
+            CcdDomain dom{};
+            dom.ccd_id = ccd;
+            for (int k = 0; k < 2; ++k) {
+                const int idx = ccd * 2 + k;
+                PhysicalCoreInfo ci{};
+                ci.physical_core_id = idx;
+                ci.ccd_id = ccd;
+                ci.primary_cpu = syn_cpus[idx];
+                dom.physical_core_indices.push_back(idx);
+                dom.primary_cpus.push_back(syn_cpus[idx]);
+                dom.all_cpus.push_back(syn_cpus[idx]);
+                syn2.cores.push_back(ci);
+            }
+            syn2.ccds.push_back(dom);
+        }
+        PinnedThreadPool two_ccd_pool(syn_cpus, &syn2, /*pin_caller_thread=*/false);
+        CHECK(two_ccd_pool.num_threads() == 4u);
+        // On CCD 0, local_tid 0 aborts its ccd_barrier while CCD 1 threads wait at their own ccd_barrier:
+        // cross-pool abort_barriers() MUST wake CCD 1 immediately and dispatch_2d_ccd_hybrid MUST return false!
+        std::atomic<uint32_t> aborted_seen{0u};
+        const bool ok_abort = two_ccd_pool.dispatch_2d_ccd_hybrid(
+            2u, [&](const ThreadContext& ctx, size_t, size_t) noexcept {
+                if (!ctx.ccd_barrier) return;
+                if (ctx.ccd_index == 0u && ctx.local_tid == 0u) {
+                    ctx.ccd_barrier->abort();
+                    aborted_seen.fetch_add(1u, std::memory_order_relaxed);
+                    return;
+                }
+                if (!ctx.ccd_barrier->arrive_and_wait()) {
+                    aborted_seen.fetch_add(1u, std::memory_order_relaxed);
+                }
+            });
+        CHECK(!ok_abort);
+        CHECK(aborted_seen.load(std::memory_order_acquire) >= 2u);
+        // Subsequent dispatch resets barriers cleanly and succeeds!
+        std::atomic<uint32_t> clean_hits{0u};
+        const bool ok_next = two_ccd_pool.dispatch_2d_ccd_hybrid(
+            2u, [&](const ThreadContext& ctx, size_t, size_t) noexcept {
+                if (!ctx.ccd_barrier || ctx.ccd_barrier->arrive_and_wait()) {
+                    clean_hits.fetch_add(1u, std::memory_order_relaxed);
+                }
+            });
+        CHECK(ok_next);
+        CHECK(clean_hits.load(std::memory_order_acquire) == 4u);
     }
 }
 

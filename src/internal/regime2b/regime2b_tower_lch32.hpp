@@ -65,7 +65,7 @@ public:
     size_t min_shard_alignment() const noexcept override { return 1u; }
     size_t shard_size_granularity() const noexcept override { return 4u; }
     bool preflight_wire_info(size_t& out_pkt) const noexcept override {
-        if (cfg_.M == 0u) { out_pkt = 0u; return false; }
+        if (!impl_ || cfg_.M == 0u) { out_pkt = 0u; return false; }
         out_pkt = 128u;
         return true;
     }

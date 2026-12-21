@@ -155,6 +155,78 @@ fn rejects_disallowed_arm64_and_x86_env_overrides_including_cppflags() {
             "MSVC _CL_ /EHa async exception flag disallowed",
         ),
         (
+            &[("_CL_", "/D_HAS_EXCEPTIONS")],
+            "MSVC _CL_ bare /D_HAS_EXCEPTIONS implicit-1 bypass disallowed",
+        ),
+        (
+            &[("_CL_", "/D_HAS_EXCEPTIONS=1")],
+            "MSVC _CL_ /D_HAS_EXCEPTIONS=1 disallowed",
+        ),
+        (
+            &[("CL", "/D_HAS_EXCEPTIONS")],
+            "MSVC CL bare /D_HAS_EXCEPTIONS disallowed",
+        ),
+        (
+            &[("CL", "-D_HAS_EXCEPTIONS=1")],
+            "MSVC CL -D_HAS_EXCEPTIONS=1 disallowed",
+        ),
+        (
+            &[("_CL_", "/D _HAS_EXCEPTIONS")],
+            "MSVC _CL_ separate /D _HAS_EXCEPTIONS disallowed",
+        ),
+        (
+            &[("CL", "/D _HAS_EXCEPTIONS=1")],
+            "MSVC CL separate /D _HAS_EXCEPTIONS=1 disallowed",
+        ),
+        (
+            &[("_CL_", "/U_HAS_EXCEPTIONS")],
+            "MSVC _CL_ /U_HAS_EXCEPTIONS undefine bypass disallowed",
+        ),
+        (
+            &[("_CL_", "/U _HAS_EXCEPTIONS")],
+            "MSVC _CL_ separate /U _HAS_EXCEPTIONS undefine bypass disallowed",
+        ),
+        (
+            &[("CL", "/D_HAS_EXCEPTIONS#1")],
+            "MSVC CL /D_HAS_EXCEPTIONS#1 hash-equals disallowed",
+        ),
+        (
+            &[("_CL_", "/clang:-D_HAS_EXCEPTIONS")],
+            "clang-cl _CL_ /clang:-D_HAS_EXCEPTIONS disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "-D_HAS_EXCEPTIONS")],
+            "CXXFLAGS bare -D_HAS_EXCEPTIONS disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "-D _HAS_EXCEPTIONS=1")],
+            "CXXFLAGS separate -D _HAS_EXCEPTIONS=1 disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "--define-macro=_HAS_EXCEPTIONS")],
+            "CXXFLAGS --define-macro=_HAS_EXCEPTIONS disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "--define-macro _HAS_EXCEPTIONS=1")],
+            "CXXFLAGS separate --define-macro _HAS_EXCEPTIONS=1 disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "-U_HAS_EXCEPTIONS")],
+            "CXXFLAGS -U_HAS_EXCEPTIONS disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "-U _HAS_EXCEPTIONS")],
+            "CXXFLAGS separate -U _HAS_EXCEPTIONS disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "--undefine-macro=_HAS_EXCEPTIONS")],
+            "CXXFLAGS --undefine-macro=_HAS_EXCEPTIONS disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "--undefine-macro _HAS_EXCEPTIONS")],
+            "CXXFLAGS separate --undefine-macro _HAS_EXCEPTIONS disallowed",
+        ),
+        (
             &[("CL", "/GR")],
             "MSVC CL /GR RTTI flag disallowed",
         ),
@@ -263,6 +335,9 @@ fn rejects_disallowed_arm64_and_x86_env_overrides_including_cppflags() {
 
     let safe_cases: &[(&[(&str, &str)], &str)] = &[
         (&[("CXXFLAGS", "-O3 -DNDEBUG -Wall -fno-omit-frame-pointer")], "standard O3"),
+        (&[("_CL_", "/D_HAS_EXCEPTIONS=0")], "MSVC _CL_ explicit /D_HAS_EXCEPTIONS=0 allowed"),
+        (&[("CL", "/D _HAS_EXCEPTIONS=0 /EHs-c- /GR- /GL-")], "MSVC CL separate /D _HAS_EXCEPTIONS=0 allowed"),
+        (&[("CXXFLAGS", "-D_HAS_EXCEPTIONS=0 -D _HAS_EXCEPTIONS=0")], "CXXFLAGS explicit _HAS_EXCEPTIONS=0 allowed"),
         (&[("CPPFLAGS", "-D_FORTIFY_SOURCE=2 -I/usr/local/include")], "fortify cppflags"),
         (
             &[(

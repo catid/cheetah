@@ -1949,10 +1949,10 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
         }
     }
 
-    static void tower_scale_xor_planar_general(uint8_t* __restrict dst,
-                                               const uint8_t* __restrict src,
-                                               uint8_t k0, uint8_t k1, uint8_t k2,
-                                               size_t bytes) noexcept {
+    CHEETAH_NOINLINE static void tower_scale_xor_planar_general(uint8_t* __restrict dst,
+                                                                const uint8_t* __restrict src,
+                                                                uint8_t k0, uint8_t k1, uint8_t k2,
+                                                                size_t bytes) noexcept {
         const NeonTbl t0 = neon_load_lut(k0);
         const NeonTbl t1 = neon_load_lut(k1);
         const NeonTbl t2 = neon_load_lut(k2);
@@ -2976,7 +2976,7 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
             }
             return;
         }
-        constexpr uint32_t kSrcBatch = 16u;
+        constexpr uint32_t kSrcBatch = 8u;
         constexpr size_t kTileBytes = 256u;
         alignas(16) uint8_t src_pack[kSrcBatch][kTileBytes];
         const uint8_t* s_ptrs[kSrcBatch];
@@ -3355,7 +3355,7 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
     //  ZERO +crypto / pmull.p64 instructions, auto-EOR3 when +sha3!)
     // ========================================================================
 
-    static constexpr uint32_t kNeonToom7JB = 24u;
+    static constexpr uint32_t kNeonToom7JB = 2u;
 
     static CHEETAH_NOINLINE void neon_toom7_eval_16(
         uint8x16_t (*__restrict ev)[kNeonToom7JB],

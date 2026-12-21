@@ -37,8 +37,15 @@
 # endif
 # include <unistd.h>
 #elif defined(_WIN32)
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# ifndef NOMINMAX
+#  define NOMINMAX
+# endif
 # include <malloc.h>
 # include <process.h>
+# include <windows.h>
 #endif
 
 namespace cheetah_core {
@@ -54,9 +61,16 @@ struct PoolDiagAtomics {
     std::atomic<uint64_t> ccd0_team_dispatches{0u};
     std::atomic<bool> trace_enabled{false};
 };
+struct InternalPoolTrace {
+    uint32_t active_threads = 0u;
+    int caller_cpu = -1;
+    uint64_t dispatch_start_ns = 0u;
+    uint64_t join_complete_ns = 0u;
+    NothrowVec<PoolRankTimestamp> ranks;
+};
 PoolDiagAtomics g_pool_diag{};
 std::atomic<uint64_t> g_pool_trace_lock{0ull};
-PoolDispatchTrace g_pool_last_trace{};
+InternalPoolTrace g_pool_last_trace{};
 
 struct PoolTraceLockGuard {
     PoolTraceLockGuard() noexcept {
@@ -1163,7 +1177,13 @@ void set_pool_trace_enabled(bool enabled) noexcept {
 
 PoolDispatchTrace get_last_pool_dispatch_trace() {
     PoolTraceLockGuard lock;
-    return g_pool_last_trace;
+    PoolDispatchTrace out{};
+    out.active_threads = g_pool_last_trace.active_threads;
+    out.caller_cpu = g_pool_last_trace.caller_cpu;
+    out.dispatch_start_ns = g_pool_last_trace.dispatch_start_ns;
+    out.join_complete_ns = g_pool_last_trace.join_complete_ns;
+    out.ranks.assign(g_pool_last_trace.ranks.begin(), g_pool_last_trace.ranks.end());
+    return out;
 }
 #endif
 
@@ -1988,10 +2008,17 @@ bool SpinBarrier::try_arrive_and_wait() noexcept {
 }
 
 
-void SpinBarrier::abort() noexcept {
+void SpinBarrier::abort_local() noexcept {
     generation_.fetch_or(kAbortedBit, std::memory_order_seq_cst);
     if (waiters_.load(std::memory_order_seq_cst) != 0u) {
         generation_.notify_all();
+    }
+}
+
+void SpinBarrier::abort() noexcept {
+    abort_local();
+    if (owner_pool_ != nullptr) {
+        owner_pool_->abort_barriers();
     }
 }
 
@@ -2021,8 +2048,12 @@ PinnedThreadPool::PinnedThreadPool(int num_threads,
       explicit_spin_hold_(spin_hold_us != 0u) {
     HardwareTopology discovered;
     const HardwareTopology& t = topo ? *topo : (discovered = discover_topology());
-    const auto cpus = t.select_cpus(num_threads, policy);
-    init_pool(cpus, t, pin_caller_thread);
+    NothrowVec<int> cpus;
+    if (!t.try_select_cpus(num_threads, policy, cpus)) {
+        reset_to_failed_1t();
+        return;
+    }
+    init_pool_nothrow(cpus.data(), cpus.size(), t, pin_caller_thread);
 }
 
 PinnedThreadPool::PinnedThreadPool(const std::vector<int>& explicit_cpus,
@@ -2033,11 +2064,7 @@ PinnedThreadPool::PinnedThreadPool(const std::vector<int>& explicit_cpus,
       explicit_spin_hold_(spin_hold_us != 0u) {
     HardwareTopology discovered;
     const HardwareTopology& t = topo ? *topo : (discovered = discover_topology());
-    if (explicit_cpus.empty()) {
-        init_pool(t.select_cpus(1, PinningPolicy::PhysicalPackedByCcd), t, pin_caller_thread);
-    } else {
-        init_pool(explicit_cpus, t, pin_caller_thread);
-    }
+    init_pool_nothrow(explicit_cpus.data(), explicit_cpus.size(), t, pin_caller_thread);
 }
 
 std::unique_ptr<PinnedThreadPool> PinnedThreadPool::create_nothrow(
@@ -2058,15 +2085,10 @@ PinnedThreadPool::PinnedThreadPool(const int* explicit_cpus,
                                    size_t num_cpus,
                                    const HardwareTopology& topo,
                                    bool pin_caller_thread,
-                                   uint32_t spin_hold_us)
+                                   uint32_t spin_hold_us) noexcept
     : spin_hold_ns_(resolve_spin_hold_ns(spin_hold_us)),
       explicit_spin_hold_(spin_hold_us != 0u) {
-    if (explicit_cpus != nullptr && num_cpus > 0u) {
-        std::vector<int> cpus_vec(explicit_cpus, explicit_cpus + num_cpus);
-        init_pool(cpus_vec, topo, pin_caller_thread);
-    } else {
-        init_pool(topo.select_cpus(1, PinningPolicy::PhysicalPackedByCcd), topo, pin_caller_thread);
-    }
+    init_pool_nothrow(explicit_cpus, num_cpus, topo, pin_caller_thread);
 }
 
 PinnedThreadPool::PinnedThreadPool(const std::vector<int>& explicit_cpus,
@@ -2074,12 +2096,8 @@ PinnedThreadPool::PinnedThreadPool(const std::vector<int>& explicit_cpus,
                                    bool pin_caller_thread,
                                    detail::ForkTrackingCheckFn fork_tracking_fn,
                                    void* fork_tracking_user) {
-    if (explicit_cpus.empty()) {
-        init_pool(topo.select_cpus(1, PinningPolicy::PhysicalPackedByCcd), topo,
-                  pin_caller_thread, fork_tracking_fn, fork_tracking_user);
-    } else {
-        init_pool(explicit_cpus, topo, pin_caller_thread, fork_tracking_fn, fork_tracking_user);
-    }
+    init_pool_nothrow(explicit_cpus.data(), explicit_cpus.size(), topo, pin_caller_thread,
+                      fork_tracking_fn, fork_tracking_user);
 }
 
 namespace detail {
@@ -2089,23 +2107,80 @@ std::unique_ptr<PinnedThreadPool> make_pinned_thread_pool_with_fork_tracker(
     bool pin_caller_thread,
     ForkTrackingCheckFn fork_tracking_fn,
     void* user) {
-    return std::unique_ptr<PinnedThreadPool>(
-        new PinnedThreadPool(explicit_cpus, topo, pin_caller_thread, fork_tracking_fn, user));
+    std::unique_ptr<PinnedThreadPool> p(
+        new (std::nothrow) PinnedThreadPool(explicit_cpus, topo, pin_caller_thread, fork_tracking_fn, user));
+    if (!p || !p->init_valid()) {
+        return nullptr;
+    }
+    return p;
 }
 }  // namespace detail
 
-void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
-                                 const HardwareTopology& topo,
-                                 bool pin_caller_thread,
-                                 detail::ForkTrackingCheckFn fork_tracking_fn,
-                                 void* fork_tracking_user) {
-    assigned_cpus_ = cpus;
+void PinnedThreadPool::reset_to_failed_1t() noexcept {
+    init_ok_ = false;
+    num_threads_ = 1u;
+    num_active_ccds_ = 1u;
+    slot0_hw_ccd_ = -1;
+    max_pin_cpu_ = 0;
+    pin_caller_thread_ = false;
+    pinning_ok_.store(false, std::memory_order_relaxed);
+    vacant_cpu_.store(-1, std::memory_order_relaxed);
+    fallback_ctx0_ = ThreadContext{};
+    global_barrier_.reset();
+    ccd_barriers_.reset();
+    worker_slots_.reset();
+    workers_.reset();
+    launched_workers_ = 0u;
+    assigned_cpus_.clear();
+    cpu_to_ccd_lut_.clear();
+    cpu_to_core_lut_.clear();
+    ccd_thread_prefix_.clear();
+    ccd_local_order_.clear();
+    ccd_local_ccd_rank_.clear();
+    ccd_local_prefix_threads_.clear();
+    contexts_.clear();
+}
+
+#if defined(_WIN32)
+unsigned __stdcall PinnedThreadPool::worker_thread_entry(void* arg) noexcept {
+    auto* w = static_cast<WorkerThreadSlot*>(arg);
+    w->pool->worker_loop(w->tid, w->pin_caller, *w->ready);
+    return 0u;
+}
+#else
+void* PinnedThreadPool::worker_thread_entry(void* arg) noexcept {
+    auto* w = static_cast<WorkerThreadSlot*>(arg);
+    w->pool->worker_loop(w->tid, w->pin_caller, *w->ready);
+    return nullptr;
+}
+#endif
+
+void PinnedThreadPool::init_pool_nothrow(const int* cpus,
+                                         size_t num_cpus,
+                                         const HardwareTopology& topo,
+                                         bool pin_caller_thread,
+                                         detail::ForkTrackingCheckFn fork_tracking_fn,
+                                         void* fork_tracking_user) noexcept {
+    if (cpus != nullptr && num_cpus > 0u) {
+        if (!assigned_cpus_.copy_from_span(cpus, num_cpus)) {
+            reset_to_failed_1t();
+            return;
+        }
+    } else {
+        if (!topo.try_select_cpus(1, PinningPolicy::PhysicalPackedByCcd, assigned_cpus_)) {
+            reset_to_failed_1t();
+            return;
+        }
+    }
     num_threads_ = static_cast<uint32_t>(assigned_cpus_.size());
     online_cpus_ = static_cast<uint32_t>(std::max(1, topo.num_logical_cpus));
     detail::g_cached_online_cpus.store(online_cpus_, std::memory_order_relaxed);
-    if (num_threads_ == 0) {
-        assigned_cpus_.push_back(0);
-        num_threads_ = 1;
+    if (num_threads_ == 0u) {
+        if (!assigned_cpus_.try_push_back(0)) {
+            reset_to_failed_1t();
+            return;
+        }
+        num_threads_ = 1u;
     }
     const bool requested_pin_caller = pin_caller_thread;
     if ((num_threads_ > 1u || pin_caller_thread) &&
@@ -2113,7 +2188,7 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
                            : ensure_fork_tracking_registered())) {
         // Never launch background workers or narrow caller affinity unless child fork-epoch
         // tracking is registered; otherwise PID reuse across fork() could alias owner_pid_ (CH-R4-P1-01).
-        assigned_cpus_.resize(1u);
+        (void)assigned_cpus_.try_resize(1u);
         num_threads_ = 1u;
         pin_caller_thread = false;
     }
@@ -2135,8 +2210,11 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
     }
     const size_t lut_sz =
         (max_cpu_id >= 0) ? (static_cast<size_t>(max_cpu_id) + size_t{1u}) : size_t{0u};
-    cpu_to_ccd_lut_.assign(lut_sz, -1);
-    cpu_to_core_lut_.assign(lut_sz, -1);
+    if (!cpu_to_ccd_lut_.try_assign(lut_sz, -1) ||
+        !cpu_to_core_lut_.try_assign(lut_sz, -1)) {
+        reset_to_failed_1t();
+        return;
+    }
     for (size_t ci = 0u; ci < topo.cores.size(); ++ci) {
         const auto& core = topo.cores[ci];
         const int core_key = static_cast<int>(ci);
@@ -2159,15 +2237,12 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
         return -1;
     };
 
-    // When the caller thread is not pinned (library mode), avoid pinning a
-    // worker onto the caller's current CPU/core by swapping that slot into slot 0 (`vacant_cpu_`).
-    // Always prefer an exact logical CPU match first (critical under SmtPackedByCcd where both
-    // logical siblings of a core appear in `assigned_cpus_`, e.g. [0, 64, 1, 65]!), and only
-    // fall back to a physical-core match when no exact logical match exists and slot 0 is not
-    // already on the caller's physical core.
     int initial_caller_cpu = -1;
     if (!pin_caller_thread && num_threads_ > 1u) {
         initial_caller_cpu = current_cpu_id();
+        if (initial_caller_cpu > max_cpu_id) {
+            max_cpu_id = initial_caller_cpu;
+        }
         if (initial_caller_cpu >= 0) {
             bool matched = false;
             for (uint32_t tid = 0u; tid < num_threads_; ++tid) {
@@ -2192,42 +2267,68 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
             }
         }
     }
+    max_pin_cpu_ = std::max(0, max_cpu_id);
     vacant_cpu_.store(assigned_cpus_[0], std::memory_order_relaxed);
 
-    std::map<int, std::vector<uint32_t>> hw_ccd_to_tids;
-    for (uint32_t tid = 0; tid < num_threads_; ++tid) {
-        const int hw_ccd = topo.cpu_to_ccd(assigned_cpus_[tid]);
-        hw_ccd_to_tids[hw_ccd].push_back(tid);
-    }
-
-    num_active_ccds_ = static_cast<uint32_t>(hw_ccd_to_tids.size());
-    ccd_barriers_.reserve(num_active_ccds_);
-    ccd_thread_prefix_.resize(num_active_ccds_, 0);
-    global_barrier_.reset(new (std::nothrow) SpinBarrier(num_threads_));
-    contexts_.resize(num_threads_);
-    worker_slots_.reset(new (std::nothrow) WorkerSlot[num_threads_]());
-    if (!global_barrier_ || !worker_slots_) {
-        init_ok_ = false;
-        num_threads_ = 1u;
+    // Group tids by ascending hardware CCD ID using a single flat NothrowVec (0 std::map nodes, 0 throws).
+    struct CcdTidPair {
+        int hw_ccd;
+        uint32_t tid;
+    };
+    NothrowVec<CcdTidPair> ccd_tids;
+    if (!ccd_tids.try_resize(num_threads_)) {
+        reset_to_failed_1t();
         return;
     }
+    for (uint32_t tid = 0u; tid < num_threads_; ++tid) {
+        ccd_tids[tid] = CcdTidPair{topo.cpu_to_ccd(assigned_cpus_[tid]), tid};
+    }
+    std::sort(ccd_tids.begin(), ccd_tids.end(), [](const CcdTidPair& a, const CcdTidPair& b) noexcept {
+        return (a.hw_ccd != b.hw_ccd) ? (a.hw_ccd < b.hw_ccd) : (a.tid < b.tid);
+    });
 
-    uint32_t ccd_idx = 0;
-    uint32_t prefix = 0;
-    for (const auto& [hw_ccd, tids] : hw_ccd_to_tids) {
-        const uint32_t team_sz = static_cast<uint32_t>(tids.size());
+    uint32_t unique_ccds = 0u;
+    for (uint32_t i = 0u; i < num_threads_;) {
+        const int cur_ccd = ccd_tids[i].hw_ccd;
+        ++unique_ccds;
+        while (i < num_threads_ && ccd_tids[i].hw_ccd == cur_ccd) {
+            ++i;
+        }
+    }
+
+    num_active_ccds_ = std::max<uint32_t>(1u, unique_ccds);
+    ccd_barriers_.reset(new (std::nothrow) std::unique_ptr<SpinBarrier>[num_active_ccds_]);
+    global_barrier_.reset(new (std::nothrow) SpinBarrier(num_threads_));
+    worker_slots_.reset(new (std::nothrow) WorkerSlot[num_threads_]());
+    if (!ccd_barriers_ || !global_barrier_ || !worker_slots_ ||
+        !ccd_thread_prefix_.try_assign(num_active_ccds_, 0u) ||
+        !contexts_.try_resize(num_threads_)) {
+        reset_to_failed_1t();
+        return;
+    }
+    global_barrier_->set_owner_pool(this);
+
+    uint32_t ccd_idx = 0u;
+    uint32_t prefix = 0u;
+    for (uint32_t i = 0u; i < num_threads_;) {
+        const int hw_ccd = ccd_tids[i].hw_ccd;
+        uint32_t j = i;
+        while (j < num_threads_ && ccd_tids[j].hw_ccd == hw_ccd) {
+            ++j;
+        }
+        const uint32_t team_sz = j - i;
         std::unique_ptr<SpinBarrier> cbar(new (std::nothrow) SpinBarrier(team_sz));
         if (!cbar) {
-            init_ok_ = false;
-            num_threads_ = 1u;
+            reset_to_failed_1t();
             return;
         }
-        ccd_barriers_.push_back(std::move(cbar));
+        cbar->set_owner_pool(this);
+        ccd_barriers_[ccd_idx] = std::move(cbar);
         ccd_thread_prefix_[ccd_idx] = prefix;
         prefix += team_sz;
 
-        for (uint32_t local_id = 0; local_id < team_sz; ++local_id) {
-            const uint32_t tid = tids[local_id];
+        for (uint32_t local_id = 0u; local_id < team_sz; ++local_id) {
+            const uint32_t tid = ccd_tids[i + local_id].tid;
             auto& ctx = contexts_[tid];
             ctx.global_tid = tid;
             ctx.num_threads = num_threads_;
@@ -2241,18 +2342,18 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
             ctx.global_barrier = global_barrier_.get();
         }
         ++ccd_idx;
+        i = j;
     }
 
-    // Build CCD-local subset order: slot 0 first, then all remaining pool members sharing
-    // slot 0's hardware CCD (even after caller-CPU swap!), then remaining CCDs contiguously.
-    // Also precompute ccd_local_ccd_rank_ and ccd_local_prefix_threads_ so subset 2D-CCD
-    // hybrid dispatch wakes ONLY the exact participating CCD teams (POLISH-02).
     ccd_local_order_.clear();
-    ccd_local_order_.reserve(num_threads_);
-    ccd_local_ccd_rank_.assign(num_active_ccds_, 0u);
     ccd_local_prefix_threads_.clear();
-    ccd_local_prefix_threads_.reserve(num_active_ccds_ + 1u);
-    ccd_local_prefix_threads_.push_back(0u);
+    if (!ccd_local_order_.try_reserve(num_threads_) ||
+        !ccd_local_ccd_rank_.try_assign(num_active_ccds_, 0u) ||
+        !ccd_local_prefix_threads_.try_reserve(num_active_ccds_ + 1u) ||
+        !ccd_local_prefix_threads_.try_push_back(0u)) {
+        reset_to_failed_1t();
+        return;
+    }
 
     uint32_t local_ccd_rank = 0u;
     const int slot0_ccd = contexts_[0].hardware_ccd_id;
@@ -2266,42 +2367,52 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
     }
     const uint32_t slot0_ccd_idx = contexts_[0].ccd_index;
     ccd_local_ccd_rank_[slot0_ccd_idx] = local_ccd_rank++;
-    ccd_local_order_.push_back(0u);
-    auto it0 = hw_ccd_to_tids.find(slot0_ccd);
-    if (it0 != hw_ccd_to_tids.end()) {
-        for (uint32_t tid : it0->second) {
-            if (tid != 0u) ccd_local_order_.push_back(tid);
+    (void)ccd_local_order_.try_push_back(0u);
+    for (uint32_t i = 0u; i < num_threads_; ++i) {
+        if (ccd_tids[i].hw_ccd == slot0_ccd && ccd_tids[i].tid != 0u) {
+            (void)ccd_local_order_.try_push_back(ccd_tids[i].tid);
         }
     }
-    ccd_local_prefix_threads_.push_back(static_cast<uint32_t>(ccd_local_order_.size()));
+    (void)ccd_local_prefix_threads_.try_push_back(static_cast<uint32_t>(ccd_local_order_.size()));
 
     uint32_t scan_ccd_idx = 0u;
-    for (const auto& [hw_ccd, tids] : hw_ccd_to_tids) {
-        if (hw_ccd == slot0_ccd) {
-            ++scan_ccd_idx;
-            continue;
+    for (uint32_t i = 0u; i < num_threads_;) {
+        const int hw_ccd = ccd_tids[i].hw_ccd;
+        uint32_t j = i;
+        while (j < num_threads_ && ccd_tids[j].hw_ccd == hw_ccd) {
+            ++j;
         }
-        ccd_local_ccd_rank_[scan_ccd_idx] = local_ccd_rank++;
-        for (uint32_t tid : tids) {
-            if (tid != 0u) ccd_local_order_.push_back(tid);
+        if (hw_ccd != slot0_ccd) {
+            ccd_local_ccd_rank_[scan_ccd_idx] = local_ccd_rank++;
+            for (uint32_t k = i; k < j; ++k) {
+                if (ccd_tids[k].tid != 0u) {
+                    (void)ccd_local_order_.try_push_back(ccd_tids[k].tid);
+                }
+            }
+            (void)ccd_local_prefix_threads_.try_push_back(static_cast<uint32_t>(ccd_local_order_.size()));
         }
-        ccd_local_prefix_threads_.push_back(static_cast<uint32_t>(ccd_local_order_.size()));
         ++scan_ccd_idx;
+        i = j;
     }
 
     if ((num_threads_ > 1u || pin_caller_thread) && !fork_tracking_fn &&
         !ensure_fork_tracking_registered()) {
-        assigned_cpus_.resize(1u);
+        (void)assigned_cpus_.try_resize(1u);
         num_threads_ = 1u;
+        num_active_ccds_ = 1u;
+        contexts_[0].num_threads = 1u;
+        contexts_[0].ccd_index = 0u;
+        contexts_[0].num_active_ccds = 1u;
+        contexts_[0].local_tid = 0u;
+        contexts_[0].ccd_team_size = 1u;
+        contexts_[0].ccd_barrier = nullptr;
+        contexts_[0].global_barrier = nullptr;
         pin_caller_thread = false;
         pin_caller_thread_ = false;
     }
     owner_pid_ = current_process_id();
     owner_fork_epoch_ = current_fork_epoch();
 
-    // Exception-safe startup guard created BEFORE narrowing caller affinity or allocating
-    // workers_, so any subsequent exception restores caller affinity and cleans up launched
-    // worker threads without triggering std::terminate or leaving caller affinity narrowed.
     std::atomic<uint32_t> ready{0};
     struct StartupRollback {
         PinnedThreadPool* self;
@@ -2321,15 +2432,24 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
                         slot.wake_epoch.notify_one();
                     }
                     for (uint32_t i = 0u; i < launched; ++i) {
-                        if (self->workers_[i].thread.joinable()) {
-                            self->workers_[i].thread.join();
+                        if (self->workers_[i].started) {
+#if defined(_WIN32)
+                            HANDLE h = reinterpret_cast<HANDLE>(self->workers_[i].handle);
+                            if (h != nullptr) {
+                                (void)WaitForSingleObject(h, INFINITE);
+                                (void)CloseHandle(h);
+                            }
+#else
+                            (void)pthread_join(self->workers_[i].handle, nullptr);
+#endif
+                            self->workers_[i].started = false;
                         }
-                        self->workers_[i].thread.~thread();
                     }
                     self->launched_workers_ = 0u;
                     self->workers_.reset();
                 }
                 self->restore_caller_affinity();
+                self->reset_to_failed_1t();
             }
         }
     } guard{this, ready};
@@ -2360,7 +2480,6 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
             }
             ncpus *= 2u;
         }
-        // Only narrow caller affinity if we successfully saved the original mask to restore.
         if (caller_affinity_saved_) {
             caller_pin_ok = pin_current_thread_to_cpu(assigned_cpus_[0]);
         }
@@ -2371,104 +2490,37 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
 
     pinning_ok_.store(caller_pin_ok, std::memory_order_relaxed);
     if (num_threads_ > 1u) {
-
-        // In library mode (!pin_caller_thread), give each worker a strictly DISJOINT
-        // CCD-local affinity mask: its assigned CPU plus any unassigned SMT sibling on the
-        // same physical core (or, if no sibling is free, at most one unclaimed spare CPU in
-        // the same hardware CCD, never claiming the caller's initial CPU). Because masks are
-        // pairwise disjoint across all workers:
-        //  - Workers NEVER collide with each other on the same CPU (preventing CCD-wide
-        //    worker-vs-worker EEVDF preemption cliffs),
-        //  - Every worker retains 100% same-CCD L3 cache locality, and
-        //  - When Linux EEVDF migrates an unpinned caller onto any worker's home core,
-        //    the worker immediately migrates to its exclusive free sibling/spare CPU!
-        std::vector<std::vector<int>> worker_ccd_masks;
-        if (!pin_caller_thread) {
-            worker_ccd_masks.resize(num_threads_);
-            std::vector<int> claimed_cpus;
-            claimed_cpus.reserve(static_cast<size_t>(topo.num_logical_cpus) + 1u);
-            auto is_claimed = [&](int c) {
-                return std::find(claimed_cpus.begin(), claimed_cpus.end(), c) != claimed_cpus.end();
-            };
-            for (int c : assigned_cpus_) {
-                if (c >= 0 && !is_claimed(c)) claimed_cpus.push_back(c);
-            }
-            // Reserve the unpinned caller's current CPU so no worker claims it as a spare.
-            if (initial_caller_cpu >= 0 && !is_claimed(initial_caller_cpu)) {
-                claimed_cpus.push_back(initial_caller_cpu);
-            }
-
-            // Pass 1: pair each worker with unassigned SMT sibling(s) on its own physical core.
-            for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
-                const int home_cpu = assigned_cpus_[tid];
-                if (home_cpu < 0) continue;
-                worker_ccd_masks[tid].push_back(home_cpu);
-                for (const auto& core : topo.cores) {
-                    bool match = (core.primary_cpu == home_cpu);
-                    if (!match) {
-                        for (int sib : core.smt_sibling_cpus) {
-                            if (sib == home_cpu) {
-                                match = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!match) continue;
-                    auto claim_sibling = [&](int cand) {
-                        if (cand < 0 || cand == home_cpu || is_claimed(cand)) return;
-                        claimed_cpus.push_back(cand);
-                        worker_ccd_masks[tid].push_back(cand);
-                    };
-                    claim_sibling(core.primary_cpu);
-                    for (int sib : core.smt_sibling_cpus) {
-                        claim_sibling(sib);
-                    }
-                    break;
-                }
-            }
-
-            // Pass 2: if a worker still has only 1 CPU (non-SMT host or sibling assigned),
-            // pair it with at most one unclaimed spare CPU from the exact same hardware CCD.
-            for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
-                if (worker_ccd_masks[tid].size() > 1u) continue;
-                const int hw_ccd = contexts_[tid].hardware_ccd_id;
-                for (const auto& ccd : topo.ccds) {
-                    if (ccd.ccd_id != hw_ccd) continue;
-                    for (int cand : ccd.all_cpus) {
-                        if (cand >= 0 && !is_claimed(cand)) {
-                            claimed_cpus.push_back(cand);
-                            worker_ccd_masks[tid].push_back(cand);
-                            break;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        workers_.reset(new (std::nothrow) WorkerThreadSlot[num_threads_ - 1u]);
+        workers_.reset(new (std::nothrow) WorkerThreadSlot[num_threads_ - 1u]());
         if (!workers_) {
-            init_ok_ = false;
-            num_threads_ = 1u;
-            restore_caller_affinity();
             return;
         }
-        for (uint32_t tid = 1; tid < num_threads_; ++tid) {
-            std::vector<int> ccd_mask;
-            if (!pin_caller_thread && tid < worker_ccd_masks.size()) {
-                ccd_mask = std::move(worker_ccd_masks[tid]);
+        for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
+            WorkerThreadSlot& wslot = workers_[launched_workers_];
+            wslot.pool = this;
+            wslot.ready = &ready;
+            wslot.tid = tid;
+            wslot.pin_caller = pin_caller_thread;
+            wslot.started = false;
+#if defined(_WIN32)
+            const uintptr_t h =
+                _beginthreadex(nullptr, 0u, &PinnedThreadPool::worker_thread_entry, &wslot, 0u, nullptr);
+            if (h == 0u) {
+                return;
             }
-            new (static_cast<void*>(&workers_[launched_workers_].thread)) std::thread(
-                [this, tid, &ready, pin_caller_thread, initial_caller_cpu,
-                 ccd_mask = std::move(ccd_mask)]() {
-                    worker_loop(tid, pin_caller_thread, initial_caller_cpu, ready, ccd_mask);
-                });
+            wslot.handle = h;
+#else
+            const int rc = pthread_create(&wslot.handle, nullptr,
+                                          &PinnedThreadPool::worker_thread_entry, &wslot);
+            if (rc != 0) {
+                return;
+            }
+#endif
+            wslot.started = true;
             ++launched_workers_;
         }
         while (ready.load(std::memory_order_acquire) < num_threads_ - 1u) {
             cpu_relax();
         }
-        // Synchronizes-with every worker's ready.fetch_add(release) after initial pinning.
         bool all_workers_pinned = true;
         for (uint32_t tid = 1u; tid < num_threads_; ++tid) {
             if (worker_slots_[tid].pinning_ok.load(std::memory_order_relaxed) == 0u) {
@@ -2510,11 +2562,13 @@ void PinnedThreadPool::restore_caller_affinity() noexcept {
 
 void PinnedThreadPool::abort_barriers() noexcept {
     if (global_barrier_) {
-        global_barrier_->abort();
+        global_barrier_->abort_local();
     }
-    for (auto& bar : ccd_barriers_) {
-        if (bar) {
-            bar->abort();
+    if (ccd_barriers_) {
+        for (uint32_t i = 0u; i < num_active_ccds_; ++i) {
+            if (ccd_barriers_[i]) {
+                ccd_barriers_[i]->abort_local();
+            }
         }
     }
 }
@@ -2523,9 +2577,11 @@ void PinnedThreadPool::reset_barriers() noexcept {
     if (global_barrier_) {
         global_barrier_->reset();
     }
-    for (auto& bar : ccd_barriers_) {
-        if (bar) {
-            bar->reset();
+    if (ccd_barriers_) {
+        for (uint32_t i = 0u; i < num_active_ccds_; ++i) {
+            if (ccd_barriers_[i]) {
+                ccd_barriers_[i]->reset();
+            }
         }
     }
 }
@@ -2540,15 +2596,22 @@ PinnedThreadPool::~PinnedThreadPool() {
                 slot.wake_epoch.notify_one();
             }
             for (uint32_t i = 0u; i < launched_workers_; ++i) {
-                if (workers_[i].thread.joinable()) {
-                    workers_[i].thread.join();
+                if (workers_[i].started) {
+#if defined(_WIN32)
+                    HANDLE h = reinterpret_cast<HANDLE>(workers_[i].handle);
+                    if (h != nullptr) {
+                        (void)WaitForSingleObject(h, INFINITE);
+                        (void)CloseHandle(h);
+                    }
+#else
+                    (void)pthread_join(workers_[i].handle, nullptr);
+#endif
+                    workers_[i].started = false;
                 }
-                workers_[i].thread.~thread();
             }
         }
-        // In a forked child, worker OS threads vanished at fork(): skipping ~thread() avoids
-        // std::terminate() and pthread_join()/pthread_detach() UB on stale pthread_t handles,
-        // while workers_.reset() frees the WorkerThreadSlot[] buffer cleanly (0 LSan leaks).
+        // In a forked child, worker OS threads vanished at fork(): skipping pthread_join() avoids
+        // UB on stale pthread_t handles while workers_.reset() frees WorkerThreadSlot[] (0 leaks).
         launched_workers_ = 0u;
         workers_.reset();
     }
@@ -2560,9 +2623,7 @@ __attribute__((aligned(64)))
 #endif
 void PinnedThreadPool::worker_loop(uint32_t tid,
                                    bool pin_caller_thread,
-                                   int initial_caller_cpu,
-                                   std::atomic<uint32_t>& ready,
-                                   const std::vector<int>& ccd_mask) {
+                                   std::atomic<uint32_t>& ready) noexcept {
     const uint64_t spin_window = spin_hold_ns_;
     constexpr int kSpinCheckChunk = 128;
     const ThreadContext& ctx = contexts_[tid];
@@ -2574,31 +2635,14 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
     // track pinning_ok cleanly so EPERM/EACCES never spams futile repin syscalls.
     bool worker_pinning_ok = false;
 #if defined(__linux__)
-    int max_pin_cpu = assigned_cpus_[tid];
-    for (int c : assigned_cpus_) {
-        if (c > max_pin_cpu) {
-            max_pin_cpu = c;
-        }
-    }
-    for (int c : ccd_mask) {
-        if (c > max_pin_cpu) {
-            max_pin_cpu = c;
-        }
-    }
+    const int max_pin_cpu = std::max(max_pin_cpu_, assigned_cpus_[tid]);
     ReusableCpuSet pin_set(max_pin_cpu);
     int pin_err = 0;
-    // Pin every worker strictly 1-to-1 to its unique assigned physical core (`assigned_cpus_[tid]`),
-    // avoiding Linux EEVDF futex-wakeup core pileups caused by multi-core `ccd_mask` affinities.
-    // Slot 0 (`vacant_cpu_`) is reserved unoccupied for the caller; if an unpinned caller later
-    // migrates onto a worker's core, the worker atomically swaps into `vacant_cpu_` via `pin_single`.
     worker_pinning_ok = pin_set.pin_single(assigned_cpus_[tid], &pin_err);
     (void)pin_caller_thread;
-    (void)initial_caller_cpu;
     (void)pin_err;
 #else
     (void)pin_caller_thread;
-    (void)initial_caller_cpu;
-    (void)ccd_mask;
 # if defined(__APPLE__)
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 # endif
@@ -2783,6 +2827,9 @@ __attribute__((aligned(64)))
 bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
                                               ErasedSubsetTaskFn fn,
                                               void* user_data) noexcept {
+    if (!init_ok_) {
+        return false;
+    }
     if (is_forked_child()) {
         ThreadContext local_ctx = make_single_thread_context();
         fn(user_data, 0u, 1u, local_ctx);
@@ -2795,17 +2842,20 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         g_pool_diag.worker_wakeups.fetch_add(static_cast<uint64_t>(nt - 1u),
                                              std::memory_order_relaxed);
     }
-    const bool diag_trace = g_pool_diag.trace_enabled.load(std::memory_order_acquire);
-    PoolDispatchTrace local_trace{};
+    bool diag_trace = g_pool_diag.trace_enabled.load(std::memory_order_acquire);
+    InternalPoolTrace local_trace{};
     if (diag_trace) {
-        local_trace.active_threads = nt;
-        local_trace.caller_cpu = current_cpu_id();
-        local_trace.dispatch_start_ns = read_spin_clock_ns();
-        local_trace.ranks.resize(nt);
-        local_trace.ranks[0].rank = 0u;
-        local_trace.ranks[0].tid = 0u;
-        local_trace.ranks[0].cpu_id = local_trace.caller_cpu;
-        local_trace.ranks[0].wake_send_ns = local_trace.dispatch_start_ns;
+        if (!local_trace.ranks.try_resize(nt)) {
+            diag_trace = false;
+        } else {
+            local_trace.active_threads = nt;
+            local_trace.caller_cpu = current_cpu_id();
+            local_trace.dispatch_start_ns = read_spin_clock_ns();
+            local_trace.ranks[0].rank = 0u;
+            local_trace.ranks[0].tid = 0u;
+            local_trace.ranks[0].cpu_id = local_trace.caller_cpu;
+            local_trace.ranks[0].wake_send_ns = local_trace.dispatch_start_ns;
+        }
     }
 #endif
     current_fn_ = fn;
@@ -2998,9 +3048,9 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
     }
 #endif
     bool any_aborted = (global_barrier_ && global_barrier_->is_aborted());
-    if (!any_aborted) {
-        for (const auto& cb : ccd_barriers_) {
-            if (cb && cb->is_aborted()) {
+    if (!any_aborted && ccd_barriers_) {
+        for (uint32_t i = 0u; i < num_active_ccds_; ++i) {
+            if (ccd_barriers_[i] && ccd_barriers_[i]->is_aborted()) {
                 any_aborted = true;
                 break;
             }

@@ -10,8 +10,11 @@ stack spills inside call-free backward-branch hot loops across:
     and SVE/SVE2 (`z0..z31` / `p0..p15` scalable vector & predicate stack accesses)
     referencing `[sp, ...]` or frame-pointer `[x29/fp, ...]`.
 
-Distinguishes genuine compiler register-allocator spill/reload slots (slots that are
-BOTH written and read within the same call-free loop) from:
+For fixed-width x86-64 `%zmm` and ARM64 NEON `q0..q31` stack slots, distinguishes
+genuine compiler register-allocator spill/reload slots (slots that are BOTH written
+and read within the same call-free loop) from the benign patterns below — while
+applying a stricter zero-tolerance rule to ARM64 SVE/SVE2 (`z0..z31` / `p0..p15`),
+where ANY single in-loop scalable vector or predicate stack read or write is rejected:
   - Function prologue/epilogue callee-saved register saves/restores outside loops,
   - `-fomit-frame-pointer` general-purpose pointer usage of `%rbp` / `x29` when the
     function prologue never establishes `%rbp` from `%rsp` (or `x29`/`fp` from `sp`),
@@ -652,6 +655,8 @@ def analyze_disassembly_stats(
                                 inloop_sve_slots.add(sl)
                         candidates.append((a, mn, ops, sls, rw))
 
+            # Fixed-width %zmm / NEON Q slots require an in-loop write+read pair (`w_slots & r_slots`),
+            # whereas any single in-loop SVE scalable Z/P stack access (`inloop_sve_slots`) fails closed.
             spilled_slots = (w_slots & r_slots) | inloop_sve_slots
             if not spilled_slots:
                 continue

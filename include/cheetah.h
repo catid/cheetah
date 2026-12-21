@@ -393,7 +393,9 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
    - out_report: required non-NULL CheetahErrorReport receiving sorted corrupted shard indices
                  in [0, N), full `num_errors`, `num_erasures`, and CHEETAH_REPORT_TRUNCATED
                  if `num_errors > max_locations`. Returns CHEETAH_UNCORRECTABLE whenever no
-                 codeword lies within the bounded-distance radius `2*e + s <= R`. */
+                 codeword lies within the bounded-distance radius `2*e + s <= R` (if actual
+                 corruptions exceed `floor((R - s)/2)` and land within radius of another valid
+                 codeword, bounded-distance RS decoding resolves to that valid codeword). */
 CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                                                  size_t shard_bytes,
                                                  const void* const* shards,
@@ -416,7 +418,9 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                         (returns CHEETAH_UNCORRECTABLE with 0 shard mutations whenever ambiguous).
                         Without this flag, decoding enforces bounded-distance `2*e + s <= R`
                         (returning CHEETAH_UNCORRECTABLE whenever no codeword lies within distance
-                        `floor((R - s)/2)` of the surviving stripe).
+                        `floor((R - s)/2)` of the surviving stripe; as with any MDS RS code,
+                        beyond-radius corruptions that fall within decoding radius of another valid
+                        codeword can miscorrect to that codeword).
                       * CHEETAH_FLAG_PREVALIDATED: trusted-caller span prevalidation fastpath.
    - out_report:    optional CheetahErrorReport (may be NULL). */
 CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,

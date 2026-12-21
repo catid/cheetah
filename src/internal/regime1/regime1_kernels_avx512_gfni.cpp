@@ -2576,7 +2576,7 @@ CHEETAH_NOINLINE void gf256_r8_fwd_to_ptrs_t(uint8_t* const* __restrict dst_ptrs
     const __m512i vl3 = zmm_broadcast_u8(tw7[6]);
 
     if constexpr (DoNt) {
-        // Stage 8 output lanes into a 4 KiB L1D-hot buffer (512 B/lane) and flush each
+        // Stage 8 output lanes into a 2 KiB L1D-hot buffer (256 B/lane) and flush each
         // parity shard sequentially via contiguous 512-bit NT stores, eliminating 8-way
         // WC-buffer & DRAM row-buffer thrashing on cold-DRAM egress!
         if ((bytes & size_t{63u}) == 0u && bytes >= size_t{256u}) {

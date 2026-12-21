@@ -59,7 +59,7 @@ class AlignedBuffer:
     @property
     def closed(self) -> bool: ...
 
-# W4-P1-20: WritableBuffer strictly excludes immutable `bytes`, `collections.abc.Buffer`, and `Any`.
+# WritableBuffer strictly excludes immutable `bytes`, `collections.abc.Buffer`, and `Any`.
 WritableBuffer = Union[
     bytearray,
     memoryview,
@@ -190,11 +190,14 @@ class Scratch:
 
 _WorkspaceArg = Optional[Union[WritableBuffer, Scratch]]
 
-# C-31 shard slot roles for zero-copy `recover_into` and `correct_into` (R2-P1-34, R2-P2 #16):
-# - Under `ALL`, all `K + R` slots require non-None `WritableBuffer`s.
-# - Under `DATA_ONLY`, homogeneous `Sequence` annotations require `Optional[WritableBuffer]`
-#   (strictly excluding immutable `bytes` / `ReadableBuffer` from writable destination slots;
-#   unrecovered erased parity slots may be `None`).
+# Shard slot roles for zero-copy `recover_into` and `correct_into`:
+# - Static homogeneous `Sequence[...]` annotations are deliberately conservative: under `ALL`
+#   they require non-None `WritableBuffer`s across all `K + R` elements (and `Optional[WritableBuffer]`
+#   under `DATA_ONLY`, strictly excluding immutable `bytes` from writable destination slots).
+# - At runtime, native `recover_into` accepts read-only buffers in surviving non-erased slots and
+#   only requires writable buffers in erased destination slots (while `correct_into` requires writable
+#   buffers for erased destinations and any slot modified in place, allowing `None` in unrecovered
+#   erased parity slots under `DATA_ONLY`).
 _RecoverAllShard = WritableBuffer
 _RecoverDataOnlyShard = Optional[WritableBuffer]
 _CorrectAllShard = WritableBuffer

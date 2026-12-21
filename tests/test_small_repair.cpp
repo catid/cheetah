@@ -1864,10 +1864,14 @@ void test_wire_vectors(bool has_avx2_gfni, bool has_avx512_gfni) {
         probe_opts.cpu_isa = cand;
         probe_opts.num_threads = 1u;
         CheetahPlanGuard probe_pg;
-        if (cheetah_plan_create(4u, 2u, &probe_opts, &probe_pg.plan) == CHEETAH_SUCCESS &&
-            probe_pg.plan != nullptr) {
+        const CheetahResult probe_rc = cheetah_plan_create(4u, 2u, &probe_opts, &probe_pg.plan);
+        CHECK(probe_rc == CHEETAH_SUCCESS || probe_rc == CHEETAH_PLATFORM_UNSUPPORTED);
+        if (probe_rc == CHEETAH_SUCCESS) {
+            CHECK(probe_pg.plan != nullptr);
             CHECK(cheetah_plan_isa(probe_pg.plan) == cand);
             isas.push_back(cand);
+        } else {
+            CHECK(probe_pg.plan == nullptr);
         }
     }
     if (isas.empty()) isas.push_back(CHEETAH_ISA_AUTO);

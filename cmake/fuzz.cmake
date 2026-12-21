@@ -9,7 +9,7 @@
 #                            built from CHEETAH_BASELINE_SOURCES and
 #                            CHEETAH_SIMD_LEAF_SOURCES while strictly preserving
 #                            Track 0's per-TU baseline x86-64 and SIMD leaf flags
-#   - fuzz_cheetah_c_api   : all 38 exported C ABI functions (33 CHEETAH_1.0 + 5 CHEETAH_1.1) under hostile inputs
+#   - fuzz_cheetah_c_api   : all 27 exported CHEETAH_2.0 C ABI functions under hostile inputs
 #   - fuzz_cheetah_codec   : within-engine cross-ISA differential parity fuzzer
 #   - fuzz_shard_ec        : ShardEC recovery & BUG-17 zero-partial-write fuzzer
 #   - fuzz_smoke           : custom target running deterministic smoke iterations

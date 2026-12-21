@@ -309,6 +309,7 @@ struct ShardECKernelTable {
                                     uint16_t beta) noexcept = nullptr;
 
     // Single-call planar Berlekamp-Massey over GF(2^16) (`n_target <= 512`, 0 per-step shuffles).
+    // `planar_scratch` must point to >= 6 * 640 = 3840 B (64B-aligned) caller buffer.
     void (*berlekamp_massey_gf16)(uint16_t* C,
                                   uint16_t* B,
                                   uint32_t& c_len,
@@ -319,7 +320,8 @@ struct ShardECKernelTable {
                                   uint32_t& i_cur,
                                   const uint16_t* S,
                                   uint32_t n_target,
-                                  uint8_t alpha) noexcept = nullptr;
+                                  uint8_t alpha,
+                                  uint8_t* planar_scratch) noexcept = nullptr;
 
     // Interleaved Berlekamp-Massey dot product & AXPY over GF(2^32).
     uint32_t (*bm_dot_gf32)(const uint32_t* a,

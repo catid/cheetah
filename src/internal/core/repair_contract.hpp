@@ -272,8 +272,9 @@ inline CodecStatus build_repair_descriptor(uint32_t K,
 // Contract for custom `prepare` hooks:
 //   - On `CodecStatus::Ok`, MUST set `out_plan.owner_codec = static_cast<const void*>(codec)`
 //     and `out_plan.codec_tag = static_cast<uint64_t>(codec->family())` with `out_plan.valid() == true`.
-//   - `build_repair_descriptor()` snapshots `erased_mask` before `IErasureCodec::prepare_repair_plan()`
-//     resets `out_plan` header/payload fields in place, preserving self-reprepare safety.
+//   - `IErasureCodec::prepare_repair_plan()` resets only `owner_codec`/`codec_tag`/`payload` before
+//     invoking `prepare` (leaving `out_plan.desc.erased_mask` intact until `build_repair_descriptor()`
+//     snapshots `erased_mask` into a local temporary and replaces `out_plan.desc`), preserving self-reprepare safety.
 struct RepairPlanVtable {
     size_t (*workspace_bytes)(const IErasureCodec* codec,
                               const void* ctx,

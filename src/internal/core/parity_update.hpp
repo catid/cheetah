@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 #include "cheetah.h"
 #include "core/codec_api.hpp"

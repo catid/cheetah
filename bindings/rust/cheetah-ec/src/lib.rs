@@ -2439,6 +2439,20 @@ mod tests {
         }
         assert_eq!(shards, golden);
 
+        // Erase 1 data shard (missing_total = 1 > 0) in inline [[u8; 64]; 6] and correct in place,
+        // exercising the erasure-destination staging path on inline arrays (R3-P1-32).
+        shards[1] = [0xDD; 64];
+        let erased_one = [false, true, false, false, false, false];
+        {
+            let rep = plan
+                .correct(&mut shards, &erased_one, CORRECT_ALL, &mut sc)
+                .expect("correct inline [[u8; 64]; 6] with 1 erasure");
+            assert!(rep.error_indices.is_empty());
+            assert_eq!(rep.num_errors, 0);
+            assert_eq!(rep.num_erasures, 1);
+        }
+        assert_eq!(shards, golden);
+
         // Deprecated AlignedBuf::ensure_scratch safe forwarding wrapper check.
         let mut ab = AlignedBuf::new(32).expect("alloc 32");
         ab.as_mut_slice().fill(0x7B);

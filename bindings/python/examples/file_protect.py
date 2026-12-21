@@ -250,25 +250,49 @@ def cmd_verify(shard_dir: Path) -> int:
     return 1
 
 
+def _path_traverses_through_dir(raw_path: Path, forbidden_dirs: List[Path]) -> bool:
+    """Return True if any uncollapsed lexical prefix of `raw_path` enters `forbidden_dirs`."""
+    cur = Path(os.getcwd()) if not raw_path.is_absolute() else Path(raw_path.anchor)
+    parts = raw_path.parts[1:] if raw_path.is_absolute() else raw_path.parts
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+        else:
+            cur = cur / part
+        cur_res = cur.resolve(strict=False)
+        for fdir in forbidden_dirs:
+            if cur == fdir or cur_res == fdir or fdir in cur.parents or fdir in cur_res.parents:
+                return True
+    return False
+
+
 def cmd_heal(shard_dir: Path, output_file: Path) -> None:
-    if output_file.is_symlink() or output_file.exists():
-        raise ValueError(
-            f"refusing to overwrite existing or symlink output_file: {output_file}"
-        )
     if shard_dir.is_symlink() or not shard_dir.is_dir():
         raise ValueError(f"invalid shard directory: {shard_dir}")
     resolved_dir = shard_dir.resolve()
-    resolved_out_pre = output_file.resolve(strict=False)
     abs_dir = Path(os.path.abspath(shard_dir))
+    canonical_out = output_file.resolve(strict=False)
     abs_out = Path(os.path.abspath(output_file))
     if (
-        resolved_out_pre == resolved_dir
-        or resolved_dir in resolved_out_pre.parents
-        or abs_out == abs_dir
-        or abs_dir in abs_out.parents
+        output_file.is_symlink()
+        or output_file.exists()
+        or canonical_out.is_symlink()
+        or canonical_out.exists()
     ):
         raise ValueError(
-            f"output_file ({output_file}) must not collide with shard directory ({shard_dir})"
+            f"refusing to overwrite existing or symlink output_file: {output_file}"
+        )
+    if (
+        canonical_out == resolved_dir
+        or resolved_dir in canonical_out.parents
+        or abs_out == abs_dir
+        or abs_dir in abs_out.parents
+        or _path_traverses_through_dir(output_file, [abs_dir, resolved_dir])
+    ):
+        raise ValueError(
+            f"output_file ({output_file}) must not collide with or traverse through shard directory ({shard_dir})"
         )
 
     k, r, _sb, orig_len, plan, shards, erased = _load_stripe(shard_dir)
@@ -281,15 +305,15 @@ def cmd_heal(shard_dir: Path, output_file: Path) -> None:
         repaired_data.append(s_i)
     restored = cheetah.join_bytes(repaired_data, orig_len)
 
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-    resolved_out = output_file.parent.resolve() / output_file.name
+    canonical_out.parent.mkdir(parents=True, exist_ok=True)
+    resolved_out = canonical_out.parent.resolve() / canonical_out.name
     if resolved_out == resolved_dir or resolved_dir in resolved_out.parents:
         raise ValueError(
             f"output_file ({output_file}) must not collide with shard directory ({shard_dir})"
         )
 
-    # Write output file exclusively first so an output path collision never mutates shard_dir.
-    _atomic_write_bytes(output_file, restored, allow_replace=False)
+    # Write canonical output file exclusively first so an output path collision never mutates shard_dir.
+    _atomic_write_bytes(canonical_out, restored, allow_replace=False)
 
     for i in range(k):
         if erased[i] or i in rep.error_indices:

@@ -784,6 +784,8 @@ public:
             return CodecStatus::InvalidArguments;
         }
         if (repair_vtable_ != nullptr && repair_vtable_->prepare != nullptr) {
+            // Reset ownership/payload while keeping `out_plan.desc` intact so `build_repair_descriptor()`
+            // can safely snapshot `erased_mask` even when `erased_mask == out_plan.desc.erased_mask.data()`.
             out_plan.owner_codec = nullptr;
             out_plan.codec_tag = 0u;
             out_plan.payload.reset();
@@ -946,20 +948,36 @@ private:
     const void* repair_ctx_ = nullptr;
 };
 
+[[nodiscard]] inline bool try_make_workspace(const IErasureCodec& codec,
+                                             size_t shard_bytes,
+                                             CodecWorkspace& out_ws,
+                                             bool use_hugepage = true,
+                                             bool populate = true) noexcept {
+    out_ws = CodecWorkspace{};
+    const size_t req = codec.workspace_bytes(shard_bytes);
+    if (req == kWorkspaceOverflow) {
+        return false;
+    }
+    if (req > 0u) {
+        out_ws.storage = allocate_aligned_buffer(req, use_hugepage, populate);
+        if (!out_ws.storage) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline CodecWorkspace make_workspace(const IErasureCodec& codec,
                                      size_t shard_bytes,
                                      bool use_hugepage = true,
                                      bool populate = true) {
     CodecWorkspace ws;
-    const size_t req = codec.workspace_bytes(shard_bytes);
-    if (req == kWorkspaceOverflow) {
+    if (!try_make_workspace(codec, shard_bytes, ws, use_hugepage, populate)) {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+        throw std::bad_alloc();
+#else
         std::abort();
-    }
-    if (req > 0) {
-        ws.storage = allocate_aligned_buffer(req, use_hugepage, populate);
-        if (!ws.storage) {
-            std::abort();
-        }
+#endif
     }
     return ws;
 }

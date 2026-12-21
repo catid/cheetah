@@ -302,7 +302,7 @@ func TestZeroAllocsAlignedBufScratchAndU128Heapsort(t *testing.T) {
 		t.Fatalf("AlignedBuf Recover allocs = %.1f, want 0", allocsRec)
 	}
 
-	// Verify NewScratch pre-allocated full K = 300 (> 64) C update descriptors up front.
+	// Verify NewScratch pre-allocated full K = 256 (> 64) C update descriptors up front.
 	if sc.UpdateCapacity() != k {
 		t.Fatalf("NewScratch UpdateCapacity = %d, want %d", sc.UpdateCapacity(), k)
 	}

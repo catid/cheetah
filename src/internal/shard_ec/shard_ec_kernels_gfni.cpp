@@ -2333,21 +2333,16 @@ CHEETAH_NOINLINE void berlekamp_massey_gf16_gfni(uint16_t* C,
                                                  uint32_t& i_cur,
                                                  const uint16_t* S,
                                                  uint32_t n_target,
-                                                 uint8_t alpha) noexcept {
-    if (n_target > 512u || c_len > 513u || b_len > 513u) return;
+                                                 uint8_t alpha,
+                                                 uint8_t* planar_scratch) noexcept {
+    if (n_target > 512u || c_len > 513u || b_len > 513u || planar_scratch == nullptr) return;
     constexpr size_t kCap = 640u;
-    alignas(32) uint8_t buf_C_lo[kCap];
-    alignas(32) uint8_t buf_C_hi[kCap];
-    alignas(32) uint8_t buf_B_lo[kCap];
-    alignas(32) uint8_t buf_B_hi[kCap];
-    alignas(32) uint8_t buf_sr_lo[kCap];
-    alignas(32) uint8_t buf_sr_hi[kCap];
-    uint8_t* pC_lo = buf_C_lo;
-    uint8_t* pC_hi = buf_C_hi;
-    uint8_t* pB_lo = buf_B_lo;
-    uint8_t* pB_hi = buf_B_hi;
-    uint8_t* sr_lo = buf_sr_lo;
-    uint8_t* sr_hi = buf_sr_hi;
+    uint8_t* pC_lo = planar_scratch + 0u * kCap;
+    uint8_t* pC_hi = planar_scratch + 1u * kCap;
+    uint8_t* pB_lo = planar_scratch + 2u * kCap;
+    uint8_t* pB_hi = planar_scratch + 3u * kCap;
+    uint8_t* sr_lo = planar_scratch + 4u * kCap;
+    uint8_t* sr_hi = planar_scratch + 5u * kCap;
     CHEETAH_SEC_OPAQUE_REG(pC_lo); CHEETAH_SEC_OPAQUE_REG(pC_hi); CHEETAH_SEC_OPAQUE_REG(pB_lo); CHEETAH_SEC_OPAQUE_REG(pB_hi); CHEETAH_SEC_OPAQUE_REG(sr_lo); CHEETAH_SEC_OPAQUE_REG(sr_hi);
     std::memset(pC_lo, 0, kCap);
     std::memset(pC_hi, 0, kCap);

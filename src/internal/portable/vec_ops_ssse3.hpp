@@ -1539,8 +1539,8 @@ struct Ssse3Ops {
             }
             return;
         }
-        constexpr uint32_t kSrcBatch = 16u;
-        constexpr size_t kTileBytes = 512u;
+        constexpr uint32_t kSrcBatch = 8u;
+        constexpr size_t kTileBytes = 256u;
         alignas(16) uint8_t src_pack[kSrcBatch][kTileBytes];
         const uint8_t* s_ptrs[kSrcBatch];
 
@@ -1983,7 +1983,7 @@ struct Ssse3Ops {
 
     static void gf8_r8_fwd_oop(uint8_t* dst_base, const uint8_t* src_base, size_t row_step,
                                const uint8_t* tw7, size_t bytes) noexcept {
-        constexpr size_t kStrip = 512u;
+        constexpr size_t kStrip = 256u;
         alignas(64) uint8_t buf[8u * kStrip];
         for (size_t off = 0u; off < bytes; off += kStrip) {
             const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;
@@ -2001,7 +2001,7 @@ struct Ssse3Ops {
 
     static void gf8_r8_inv_xor_acc(uint8_t* acc_base, const uint8_t* tmp_base, size_t row_step,
                                    const uint8_t* tw7, size_t bytes) noexcept {
-        constexpr size_t kStrip = 512u;
+        constexpr size_t kStrip = 256u;
         alignas(64) uint8_t buf[8u * kStrip];
         for (size_t off = 0u; off < bytes; off += kStrip) {
             const size_t chunk = (bytes - off < kStrip) ? (bytes - off) : kStrip;

@@ -493,7 +493,7 @@ CHEETAH_NOINLINE void execute_raid5_updates(const shard_ec::ShardECKernelTable& 
     };
 
     if (pool != nullptr && nt > 1u && num_tiles > 1u) {
-        pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+        (void)pool->dispatch_subset(nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
             const size_t t_lo = mul_div_size_safe(num_tiles, tid, nthr);
             const size_t t_hi = mul_div_size_safe(num_tiles, tid + 1u, nthr);
             run_range(t_lo, t_hi);
@@ -1074,7 +1074,7 @@ CHEETAH_NOINLINE void execute_small_tier_updates(const PuTierRunArgs* a) noexcep
 
     if (a->L->bulk_bytes > 0u) {
         if (a->eff_nt > 1u && a->pool != nullptr && a->num_bulk_tiles > 1u) {
-            a->pool->dispatch_subset(
+            (void)a->pool->dispatch_subset(
                 a->eff_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const size_t t_lo = mul_div_size_safe(a->num_bulk_tiles, tid, nthr);
                     const size_t t_hi = mul_div_size_safe(a->num_bulk_tiles, tid + 1u, nthr);
@@ -1192,7 +1192,7 @@ CHEETAH_NOINLINE void execute_wide_tier_updates(const PuTierRunArgs* a) noexcept
 
             if (!bulk_done_by_cantor && a->L->bulk_bytes > 0u) {
                 if (a->eff_nt > 1u && a->pool != nullptr && a->num_bulk_tiles > 1u) {
-                    a->pool->dispatch_subset(
+                    (void)a->pool->dispatch_subset(
                         a->eff_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                             const size_t t_lo = mul_div_size_safe(a->num_bulk_tiles, tid, nthr);
                             const size_t t_hi = mul_div_size_safe(a->num_bulk_tiles, tid + 1u, nthr);
@@ -1215,21 +1215,39 @@ CHEETAH_NOINLINE void execute_wide_tier_updates(const PuTierRunArgs* a) noexcept
 
 struct PuBatchEntryArgs {
     const IErasureCodec* codec;
-    overlap::ByteSpan plan_span;
     const uint8_t* col_cache;
     size_t col_cache_bytes;
     size_t buffer_bytes;
     const CheetahParityUpdate* updates;
     void* const* recovery_data;
-    void* workspace;
-    size_t workspace_bytes;
     PinnedThreadPool* pool;
-    uint32_t K;
     uint32_t R;
     uint32_t num_updates;
     CheetahCpuIsa resolved_isa;
     uint8_t granularity;
 };
+
+// Extract the next strictly-ascending unique wave into `arr[0..out_wave)` and stably compact
+// remaining duplicates into `arr[out_wave..n)` in O(n) without re-sorting (`<= 63` stack items).
+CHEETAH_NOINLINE uint32_t compact_sorted_wave_64(CheetahParityUpdate* arr, uint32_t n) noexcept {
+    if (n <= 1u) return n;
+    CheetahParityUpdate dup_tmp[64];
+    uint32_t w_cnt = 1u;
+    uint32_t dup_cnt = 0u;
+    uint32_t last_idx = arr[0].original_index;
+    for (uint32_t i = 1u; i < n; ++i) {
+        if (arr[i].original_index != last_idx) {
+            last_idx = arr[i].original_index;
+            arr[w_cnt++] = arr[i];
+        } else {
+            dup_tmp[dup_cnt++] = arr[i];
+        }
+    }
+    for (uint32_t i = 0u; i < dup_cnt; ++i) {
+        arr[w_cnt + i] = dup_tmp[i];
+    }
+    return w_cnt;
+}
 
 inline void heapsort_parity_updates(CheetahParityUpdate* arr, uint32_t n) noexcept {
     if (n <= 1u) return;
@@ -1375,30 +1393,13 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
             stack_sorted[rem++] = d;
         }
         heapsort_parity_updates(stack_sorted, rem);
+        uint32_t head = 0u;
         while (rem > 0u) {
-            uint32_t w_cnt = 1u;
-            uint32_t last_idx = stack_sorted[0].original_index;
-            for (uint32_t i = 1u; i < rem; ++i) {
-                if (stack_sorted[i].original_index != last_idx) {
-                    last_idx = stack_sorted[i].original_index;
-                    if (i != w_cnt) {
-                        const CheetahParityUpdate tmp = stack_sorted[w_cnt];
-                        stack_sorted[w_cnt] = stack_sorted[i];
-                        stack_sorted[i] = tmp;
-                    }
-                    ++w_cnt;
-                }
-            }
-            exec_sorted_unique_wave(e, desc, kt, L, num_bulk_tiles, ws_view, stack_sorted, w_cnt, w_cnt);
-            const uint32_t left = rem - w_cnt;
-            if (left == 0u) break;
-            for (uint32_t i = 0u; i < left; ++i) {
-                stack_sorted[i] = stack_sorted[w_cnt + i];
-            }
-            rem = left;
-            if (rem > 1u) {
-                heapsort_parity_updates(stack_sorted, rem);
-            }
+            const uint32_t w_cnt = compact_sorted_wave_64(stack_sorted + head, rem);
+            exec_sorted_unique_wave(
+                e, desc, kt, L, num_bulk_tiles, ws_view, stack_sorted + head, w_cnt, w_cnt);
+            head += w_cnt;
+            rem -= w_cnt;
         }
         return CHEETAH_SUCCESS;
     }
@@ -1548,8 +1549,8 @@ CheetahResult execute_plan_update_parity_batch(const IErasureCodec* codec,
         return vrc;
     }
     const PuBatchEntryArgs e{
-        codec, plan_span, col_cache, col_cache_bytes, buffer_bytes, updates, recovery_data,
-        workspace, workspace_bytes, pool, K, R, num_updates, resolved_isa, granularity
+        codec, col_cache, col_cache_bytes, buffer_bytes, updates, recovery_data,
+        pool, R, num_updates, resolved_isa, granularity
     };
     return exec_update_batch_entry(&e, ws_view);
 }
