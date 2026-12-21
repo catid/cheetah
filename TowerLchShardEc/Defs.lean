@@ -38,7 +38,9 @@ noncomputable def subspaceDerivConst {L : Type*} [CommRing L] (v : ℕ → L) (j
   ∏ k ∈ Finset.range j, subspaceEvalConst v k
 
 /-- Normalized Lin–Chung–Han novel basis polynomial
-$\bar{X}_k(X) = \prod_{j : k_j = 1} \rho_j^{-1} s_j(X)$ of degree $k$. -/
+$\bar{X}_k(X) = \prod_{j : k_j = 1} \rho_j^{-1} s_j(X)$. Has degree $k$ when every active bit stage $j$
+satisfies $\rho_j \ne 0$ (under Lean's $0^{-1} = 0$, an active stage with $\rho_j = 0$ yields the zero
+polynomial). -/
 noncomputable def novelBasisPoly {L : Type*} [Field L] (v : ℕ → L) (k : ℕ) : Polynomial L :=
   ∏ j ∈ (Finset.range (k + 1)).filter (fun j => k.testBit j),
     Polynomial.C (subspaceEvalConst v j)⁻¹ * subspacePoly v j

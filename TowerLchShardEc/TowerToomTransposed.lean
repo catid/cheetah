@@ -15,7 +15,7 @@ open scoped Matrix
 
 /-! ## Theorem C1: Pascal Shift `0x11D <-> 0x11B` Conjugation & 7-Point Toom-2.5 over `GF(2^32)` -/
 
-/-- **Pascal Shift `0x11D <-> 0x11B` Ring Conjugation & Tower-Native 5-Const-Mul 7-Point Toom-2.5
+/-- **Pascal Shift `0x11D <-> 0x11B` Ring Conjugation & Tower-Native 7-Point Toom-2.5
 (`Ch. 1 §2.1, Proposition 2.1 in Ch. 1 §2.3 & Ch. 1b §2.2`, `gf32_vec.hpp`):**
 1. Over any characteristic-2 commutative ring `R`, the affine Pascal shift $p(X) \mapsto p(X + 1)$
    is an involutive ring endomorphism swapping Cheetah's canonical primitive RS polynomial
@@ -28,10 +28,12 @@ open scoped Matrix
    quadratic substitution $U(t) = \alpha^{-1}(t^2 + t)$ satisfies $U(v) = u$ and $U(t + 1) = U(t)$;
    the degree-$\le 3$ polynomial embedding $P_a(t) = a_0 + a_1 U(t) + (a_2 + a_3 U(t)) t$ evaluates
    at $t = v$ to $a_0 + a_1 u + (a_2 + a_3 u) v \in F_{32}$, satisfies $P_a(t + 1) + P_a(t) = a_2 +
-   a_3 U(t)$, and matches Proposition 2.1's 5-multiply forward formulas $(e_0, \dots, e_6)$ on the
-   6 pairwise-distinct base-field points $(0, 1, \zeta, \zeta + 1, \gamma, \gamma + 1)$ plus
-   $\infty$; and the 7 base-field products $p_k = e_k(a) e_k(b)$ uniquely determine $P_a P_b \in
-   F_8[t]_{\le 6}$ and hence the exact $\mathbb{F}_{2^{32}}$ product at $t = v$. -/
+   a_3 U(t)$, and matches Proposition 2.1's forward-evaluation formulas $(e_0, \dots, e_6)$ (5
+   constant multiplications for forward evaluation of one operand) on the 6 pairwise-distinct
+   base-field points $(0, 1, \zeta, \zeta + 1, \gamma, \gamma + 1)$ plus $\infty$; and 7 pointwise
+   base-field products $p_k = e_k(a) e_k(b)$ uniquely determine $P_a P_b \in F_8[t]_{\le 6}$ and
+   hence the exact $\mathbb{F}_{2^{32}}$ product at $t = v$ (total multiplication cost across
+   evaluation, interpolation, and reconstruction is not formalized). -/
 theorem pascal_shift_0x11D_0x11B_and_toom25_gf32 :
     (∀ {R : Type*} [CommRing R] [CharP R 2],
       let f_RS : Polynomial R := X ^ 8 + X ^ 4 + X ^ 3 + X ^ 2 + 1
@@ -546,7 +548,7 @@ private lemma finset_sum_sq_char2
   intro a s has ih
   rw [Finset.sum_insert has, add_sq_char2, ih, Finset.sum_insert has]
 
-/-- **Transposed Spectral Cauchy $U^\top$ Uniform Target Recovery & 1-Column Squaring Normalization
+/-- **Transposed Spectral Cauchy $U^\top$ Uniform Weighted Target Recovery & 1-Column Squaring Normalization
 (`Theorem 4.3(1)-(2) in Ch. 5 §4.7 & Ch. 5b §1`, `regime2b`):**
 Over any characteristic-2 field `F`, given a unit-derivative subcoset $\Omega \subset F$
 ($(\prod_{w \in \Omega}(X - w))' = 1$), an observed clean parity subset $O \subseteq \Omega$ with
@@ -555,10 +557,11 @@ $O$, let $P(X) = \prod_j (X - x_j)$, $D(X) = \prod_{u \in O}(X - u)$, and $C_{\m
 \prod_{w \in \Omega \setminus O}(X - w)$:
 1. $D \cdot C_{\mathrm{comp}} = \prod_{w \in \Omega}(X - w)$ and $D'(u) C_{\mathrm{comp}}(u) = 1$
    on every $u \in O$;
-2. **Uniform Bulk & Block-0 Spillover Target Recovery:** whenever $R_u = \sum_j \frac{\mathrm{tf}_j
-   E_j}{u + x_j}$ on $u \in O$, every target $x_i$ satisfies $P'(x_i) \ne 0$ and
+2. **Uniform Weighted Target Recovery:** whenever $R_u = \sum_j \frac{\mathrm{tf}_j E_j}{u + x_j}$
+   on $u \in O$, every target $x_i$ satisfies $P'(x_i) \ne 0$ and
    $P'(x_i)\,\mathrm{tf}_i\,E_i = D(x_i) \sum_{u \in O} R_u C_{\mathrm{comp}}(u) \frac{P(u)}{u +
-   x_i}$ without dividing by $C_{\mathrm{comp}}(x_i)$;
+   x_i}$ without dividing by $C_{\mathrm{comp}}(x_i)$, determining the weighted target value
+   $\mathrm{tf}_i E_i$ (recovering the underlying target $E_i$ requires $\mathrm{tf}_i \ne 0$);
 3. **1-Column Characteristic-2 Squaring Normalization:** whenever $(\eta^{(0)}_u)^2 =
    \frac{C_{\mathrm{comp}}(u)}{P(u)}$ on $u \in O$, every target $x_i$ satisfies $D(x_i) \ne 0$ and
    $\big(\sum_{u \in O} \eta^{(0)}_u \frac{P(u)}{u + x_i}\big)^2 = \frac{P'(x_i)}{D(x_i)}$. -/

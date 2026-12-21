@@ -860,9 +860,9 @@ generator $G$ satisfying $H_D + H_P G = 0$:
 2. Shortening to any $K'$-element data subset `k_emb` and puncturing to any $R'$-element parity
    subset `r_emb` preserves exact MDS on the $(K' + R')$ active wire shards ($d_{\min} = R' + 1$);
 3. Any $e \le R$ erased data shards are uniquely determined by any $e$ surviving parities and the
-   surviving data shards, and sparse delta-RMW updates $P' = P + \sum_{j \in U} G_{*, j}
-   (D'_j - D_j)$ preserve $P' = G D'$ and $H [D' \mid P'] = 0$ without reading untouched shards
-   $j \notin U$. -/
+   surviving data shards, and sparse delta-RMW parity updates $P' = P + \sum_{j \in U} G_{*, j}
+   (D'_j - D_j)$ equal full recomputation $G D'$ and preserve $H [D' \mid P'] = 0$ (any associated
+   linear-time or partial-read cost analysis is informal; no cost model is formalized). -/
 theorem shortened_punctured_mds_and_schur_rmw
     {R K : ℕ} {F : Type*} [Field F]
     (H_D : Matrix (Fin R) (Fin K) F) (H_P : Matrix (Fin R) (Fin R) F)

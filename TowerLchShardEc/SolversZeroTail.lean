@@ -328,11 +328,13 @@ private lemma padded_rev_prod_forward_locator
 Under the bounded-distance budget $2 |E| + |I_{\mathrm{er}}| \le R$, the reciprocal nonzero-point
 error locator $\sigma(z) = \prod_{i \in E, \xi_i \ne 0} (1 - \xi_i z)$ and the shifted modified
 syndrome polynomial $\tilde{S}(z) = \sum_{t < R - |I_{\mathrm{er}}|} \Xi_{|I_{\mathrm{er}}| + t}
-z^t$ satisfy $\sigma(0) = 1$, $\deg \sigma \le |E|$, the key equation
-$\sigma(z)\,\tilde{S}(z) \equiv \Omega(z) \pmod{z^{R - |I_{\mathrm{er}}|}}$ for an error evaluator
-$\Omega$ with $\deg \Omega < |E|$, and the exact $|E|$-padded reversal identity
-$\sum_{k=0}^{|E|} \sigma_{|E| - k} X^k = \prod_{i \in E} (X - \xi_i)$ uniformly capturing any
-zero-evaluation-point error $\xi_i = 0$ ($\deg \sigma = |E| - 1$, effective LFSR length $L = |E|$). -/
+z^t$ satisfy $\sigma(0) = 1$, the upper degree bounds $\deg \sigma \le |E|$ and $\deg \Omega < |E|$
+(equivalently $\le |E| - 1$ when $|E| > 0$), the key equation
+$\sigma(z)\,\tilde{S}(z) \equiv \Omega(z) \pmod{z^{R - |I_{\mathrm{er}}|}}$, and the exact
+$|E|$-padded reversal identity $\sum_{k=0}^{|E|} \sigma_{|E| - k} X^k = \prod_{i \in E} (X - \xi_i)$.
+Because the formal hypotheses permit multiple zero evaluation points, zero weighted amplitudes, and
+error/erasure overlap, exact degree $|E| - 1$ and minimal LFSR length $|E|$ are not claimed
+unconditionally. -/
 theorem shifted_forney_key_equation_and_forward_locator
     {ι F : Type*} [DecidableEq ι] [CommRing F] [DecidableEq F]
     (I_er E : Finset ι) (ξ v E_er Δ : ι → F) (R : ℕ)

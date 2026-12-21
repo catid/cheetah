@@ -17,7 +17,14 @@ public import Mathlib.SetTheory.Cardinal.Finite
 # Subfield-Collapsed Artin–Schreier Tower LCH Transforms and Shard-EC Algebraic Foundations
 
 Trusted mathematical statement surface (`12` definitions, `35` theorems) for the algebraic and
-coding-theoretic foundations of **Cheetah-RS** (`catid/cheetah`):
+coding-theoretic foundations of **Cheetah-RS** (`https://github.com/catid/cheetah`, stable `main` commit
+`e70bb5d5b989eddc2833a723b8f2aa3ac6fef21c`: `math.md`, `math_details.md`,
+`docs/math/01-reed-solomon-and-towers.md`, `docs/math/01b-cauchy-and-tower-proofs.md`,
+`docs/math/02-additive-fft-lch-basis.md`, `docs/math/03-lch-layouts-and-quotient.md`,
+`docs/math/03b-lch-decoding-proofs.md`, `docs/math/04-tower-lch-philch16.md`,
+`docs/math/05-tower-lch-philch32.md`, `docs/math/05b-philch32-transposed-cauchy-proof.md`,
+`docs/math/06-shard-ec-syndromes.md`, `docs/math/07-shard-ec-solvers-and-repair.md`,
+`docs/math/07b-shard-ec-solvers-and-roots-proofs.md`, `docs/math/08-references.md`):
 1. **Subspace Vanishing Polynomials, Cantor Chains, LCH Novel Basis & Stage-Collapse Bounds** (Part I).
 2. **Artin–Schreier Tower (`GF(2^8) → GF(2^16) → GF(2^32)`), `PhiLCH16` & `PhiLCH32`** (Part II).
 3. **MDS Minimum Distance, Bounded-Distance & Multi-Lane Decoding, GRS Duals & Syndromes** (Part III).
@@ -50,8 +57,9 @@ noncomputable def subspaceEvalConst {L : Type*} [CommRing L] (v : ℕ → L) (j 
 /-- Stage-$j$ constant formal-derivative product $\kappa_j := \prod_{k=0}^{j-1} \rho_k$. -/
 noncomputable def subspaceDerivConst {L : Type*} [CommRing L] (v : ℕ → L) (j : ℕ) : L :=
   ∏ k ∈ Finset.range j, subspaceEvalConst v k
-/-- Normalized Lin–Chung–Han novel basis polynomial $\bar{X}_k(X) = \prod_{j : k_j = 1} \rho_j^{-1} s_j(X)$ of
-degree $k$. -/
+/-- Normalized Lin–Chung–Han novel basis polynomial $\bar{X}_k(X) = \prod_{j : k_j = 1} \rho_j^{-1} s_j(X)$.
+Has degree $k$ when every active bit stage $j$ satisfies $\rho_j \ne 0$ (under Lean's $0^{-1} = 0$, any active
+stage with $\rho_j = 0$ yields the zero polynomial). -/
 noncomputable def novelBasisPoly {L : Type*} [Field L] (v : ℕ → L) (k : ℕ) : Polynomial L :=
   ∏ j ∈ (Finset.range (k + 1)).filter (fun j => k.testBit j),
     Polynomial.C (subspaceEvalConst v j)⁻¹ * subspacePoly v j
@@ -402,13 +410,13 @@ theorem shifted_forney_modified_syndrome_identity
       (Γ * S_poly).coeff (I_er.card + t) =
         ∑ i ∈ E, v i * Δ i * A_er.eval (ξ i) * (ξ i) ^ t := by sorry
 /-- **Shifted Forney Key Equation & Padded-Reversal Forward Locator (§6.2–§6.3):** Under the bounded-distance budget
-$2 |E| + |I_{\mathrm{er}}| \le R$, the reciprocal nonzero-point error locator $\sigma(z) = \prod_{i \in E, \xi_i \ne
-0} (1 - \xi_i z)$ and the shifted modified syndrome polynomial $\tilde{S}(z) = \sum_{t < R - |I_{\mathrm{er}}|}
-\Xi_{|I_{\mathrm{er}}| + t} z^t$ satisfy $\sigma(0) = 1$, $\deg \sigma \le |E|$, the key equation
-$\sigma(z)\,\tilde{S}(z) \equiv \Omega(z) \pmod{z^{R - |I_{\mathrm{er}}|}}$ for an error evaluator $\Omega$ with
-$\deg \Omega < |E|$, and the exact $|E|$-padded reversal identity $\sum_{k=0}^{|E|} \sigma_{|E| - k} X^k = \prod_{i
-\in E} (X - \xi_i)$ uniformly capturing any zero-evaluation-point error $\xi_i = 0$ ($\deg \sigma = |E| - 1$,
-effective LFSR length $L = |E|$). -/
+$2 |E| + |I_{\mathrm{er}}| \le R$, $\sigma(z) = \prod_{i \in E, \xi_i \ne 0} (1 - \xi_i z)$ and $\tilde{S}(z) =
+\sum_{t < R - |I_{\mathrm{er}}|} \Xi_{|I_{\mathrm{er}}| + t} z^t$ satisfy $\sigma(0) = 1$, upper degree bounds
+$\deg \sigma \le |E|$ and $\deg \Omega < |E|$ (i.e. $\le |E| - 1$ for $|E| > 0$), the key equation
+$\sigma(z)\,\tilde{S}(z) \equiv \Omega(z) \pmod{z^{R - |I_{\mathrm{er}}|}}$, and the exact $|E|$-padded reversal
+$\sum_{k=0}^{|E|} \sigma_{|E| - k} X^k = \prod_{i \in E} (X - \xi_i)$. Because the formal hypotheses permit multiple
+zero evaluation points, zero weighted amplitudes, and error/erasure overlap, exact degree $|E| - 1$ and minimal
+LFSR length $|E|$ are not claimed unconditionally. -/
 theorem shifted_forney_key_equation_and_forward_locator
     {ι F : Type*} [DecidableEq ι] [CommRing F] [DecidableEq F]
     (I_er E : Finset ι) (ξ v E_er Δ : ι → F) (R : ℕ) (hbound : 2 * E.card + I_er.card ≤ R) :
@@ -636,8 +644,8 @@ theorem normalizedCauchy_row0_col0_mds_and_dual_weights
       H_D + H_P * C' = 0 ∧ IsMDSParityCheck (systematicParityCheck H_D H_P)) := by sorry
 /-- Over any field $F$ with $H_D + H_P G = 0$, $[H_D \mid H_P]$ is MDS iff $H_P$ is invertible and every square
 submatrix of $G$ is invertible; when MDS holds, shortening to `k_emb` and puncturing to `r_emb` preserves MDS and
-any $e$ surviving parities uniquely determine $e$ erased data shards; and sparse delta-RMW updates over $U$ preserve
-$P' = G D'$ and $H [D' \mid P'] = 0$. -/
+any $e$ surviving parities together with the surviving data shards uniquely determine $e$ erased data shards; and sparse delta-RMW parity updates over $U$
+equal full recomputation $P' = G D'$ and preserve $H [D' \mid P'] = 0$ (no runtime cost model is formalized). -/
 theorem shortened_punctured_mds_and_schur_rmw
     {R K : ℕ} {F : Type*} [Field F] (H_D : Matrix (Fin R) (Fin K) F) (H_P : Matrix (Fin R) (Fin R) F)
     (G : Matrix (Fin R) (Fin K) F) (hsys : H_D + H_P * G = 0) :
@@ -652,12 +660,13 @@ theorem shortened_punctured_mds_and_schur_rmw
     (∀ (U : Finset (Fin K)) (D D' : Fin K → F) (P : Fin R → F), P = G.mulVec D → (∀ j ∉ U, D' j = D j) →
       let P' : Fin R → F := fun r => P r + ∑ j ∈ U, G r j * (D' j - D j)
       P' = G.mulVec D' ∧ (systematicParityCheck H_D H_P).mulVec (combineVec D' P') = 0) := by sorry
-/-- Over any characteristic-2 field `L`: (1) the LCH radix-2 forward/inverse butterflies and upper shear satisfy
-$B^{-1}(w) B(w) = B(w) B^{-1}(w) = I_2$, $\det B(w) = 1$, $U(h_1) U(h_2) = U(h_1 + h_2)$, $U(h)^2 = I_2$, and
+/-- Over any characteristic-2 field `L`: (1) the LCH radix-2 forward/inverse butterflies form an inverse pair
+$B^{-1}(w) B(w) = B(w) B^{-1}(w) = I_2$ ($\det B(w) = 1$; not an involution, e.g. $B(1)^2 \ne I_2$), while the upper
+shear $U(h)$ is an involution ($U(h)^2 = I_2$, $U(h_1) U(h_2) = U(h_1 + h_2)$) satisfying
 $B^{-1}(w + h) = U(h) B^{-1}(w)$; (2) hypercube stage-$j$ shears commute with stage-$j'$ shears ($j \ne j'$) and
 with bit-$j$-invariant stage-$j'$ inverse butterflies; and (3) on unit-normalized stages $(m, m+1)$ with $\zeta =
-s_m(v_{m+1})$ satisfying $\zeta^2 + \zeta = 1$, the Depth-1 $\mathbb{F}_4$ shear $S(\mu_0)$ satisfies $S(\mu_0)^2 =
-I_4$, $S(0) = I_4$, $\det \mathrm{DFT}_{\mathbb{F}_4}(\zeta) = 1$, and evaluates $a_0 + a_1 s_m + a_2 s_{m+1} + a_3
+s_m(v_{m+1})$ satisfying $\zeta^2 + \zeta = 1$, the Depth-1 $\mathbb{F}_4$ shear $S(\mu_0)$ is an involution
+($S(\mu_0)^2 = I_4$, $S(0) = I_4$), $\det \mathrm{DFT}_{\mathbb{F}_4}(\zeta) = 1$, and $\mathrm{DFT}_{\mathbb{F}_4}(\zeta) S(\mu_0)$ evaluates $a_0 + a_1 s_m + a_2 s_{m+1} + a_3
 s_m s_{m+1}$ across the 4-point quarter-coset at $\omega$. -/
 theorem lch_butterflies_f4_radix4_and_deferred_shear {L : Type*} [Field L] [CharP L 2] :
     let B_fwd : L → Matrix (Fin 2) (Fin 2) L := fun w => Matrix.of fun i j =>
@@ -717,7 +726,8 @@ theorem novelBasis_zeroMul_formal_derivative
             novelBasisPoly v k') := by sorry
 /-- On $W = \gamma + V_n$ partitioned into $B = 2^{n - t}$ coset blocks ($B_0 = \gamma + V_t$, $t \le n$) over an
 $\mathbb{F}_2$-independent basis $v$: (1) $\bar{X}_{q \cdot 2^t}(x + \gamma)$ is constant on each block $\gamma +
-c_b + V_t$ and summing $\sum_{q < B} \bar{X}_{q \cdot 2^t}(c_b) Q_q$ over $b < B$ isolates $Q_{B - 1}$; and (2) for
+c_b + V_t$ for all $q : \mathbb{N}$ (also covering indices with an active stage $\rho_j = 0$, where $\bar{X}_{q \cdot 2^t} = 0$
+under Lean's $0^{-1} = 0$) and summing $\sum_{q < B} \bar{X}_{q \cdot 2^t}(c_b) Q_q$ over $b < B$ isolates $Q_{B - 1}$; and (2) for
 any $D_{\mathrm{res}}$ vanishing on $W \setminus (B_0 \cup \mathcal{E})$ ($\mathcal{E} \subseteq W$) with
 $\deg(D_{\mathrm{res}} \Lambda) < |W|$, a unique degree-$< |B_0|$ polynomial $Z_0$ matches $(D_{\mathrm{res}}
 \Lambda)|_{B_0}$ and recovers $D_{\mathrm{res}}$ on both $\mathcal{E} \setminus B_0$ and $\mathcal{E} \cap B_0$. -/
@@ -748,8 +758,9 @@ swapping $X^8 + X^4 + X^3 + X^2 + 1$ (`0x11D`) and $X^8 + X^4 + X^3 + X + 1$ (`0
 products; and (2) over $F_8 \subset F_{32}$ with $\sum_{r=0}^7 \alpha^{2^r} = 1$, $\gamma^2 = \alpha$, $\zeta^2 +
 \zeta = 1$, $u^2 + u + \alpha = 0$, and $v^2 + v + \alpha u = 0$, $U(t) = \alpha^{-1}(t^2 + t)$ satisfies $U(v) = u$
 and $U(t + 1) = U(t)$, the 6 points $(0, 1, \zeta, \zeta + 1, \gamma, \gamma + 1)$ are distinct, $P_a(t) = a_0 + a_1
-U(t) + (a_2 + a_3 U(t)) t$ satisfies the 5-multiply Toom-2.5 evaluation formulas, and the 7 base-field products
-uniquely determine $P_a P_b$ of degree $\le 6$ and its value at $v$. -/
+U(t) + (a_2 + a_3 U(t)) t$ matches the Toom-2.5 forward-evaluation formulas (5 constant multiplications for forward
+evaluation of one operand), and 7 pointwise base-field products uniquely determine $P_a P_b$ of degree $\le 6$ and
+its value at $v$ (total multiplication cost across evaluation, interpolation, and reconstruction is not formalized). -/
 theorem pascal_shift_0x11D_0x11B_and_toom25_gf32 :
     (∀ {R : Type*} [CommRing R] [CharP R 2],
       let f_RS : Polynomial R := X ^ 8 + X ^ 4 + X ^ 3 + X ^ 2 + 1
@@ -790,9 +801,10 @@ theorem pascal_shift_0x11D_0x11B_and_toom25_gf32 :
           P_a.eval₂ (algebraMap F₈ F₃₂) v * P_b.eval₂ (algebraMap F₈ F₃₂) v)) := by sorry
 /-- Over any characteristic-2 field `F`, given $O \subseteq \Omega$ with $b \le |O|$, $(\prod_{w \in \Omega}(X -
 w))' = 1$, and injective targets $x : \mathrm{Fin}\,b \to F$ disjoint from $O$: $D'(u) C_{\mathrm{comp}}(u) = 1$ on
-$u \in O$, scaled-Cauchy residuals $R_u = \sum_j \frac{\mathrm{tf}_j E_j} {u + x_j}$ satisfy
+$u \in O$, scaled-Cauchy residuals $R_u = \sum_j \frac{\mathrm{tf}_j E_j}{u + x_j}$ satisfy $P'(x_i) \ne 0$ and
 $P'(x_i)\,\mathrm{tf}_i\,E_i = D(x_i) \sum_{u \in O} R_u C_{\mathrm{comp}}(u) \frac{P(u)}{u + x_i}$ without dividing
-by $C_{\mathrm{comp}}(x_i)$, and $(\eta^{(0)}_u)^2 = C_{\mathrm{comp}}(u) / P(u)$ on $O$ yields $(\sum_{u \in O}
+by $C_{\mathrm{comp}}(x_i)$ (determining the weighted target value $\mathrm{tf}_i E_i$; recovering $E_i$ requires
+$\mathrm{tf}_i \ne 0$), and $(\eta^{(0)}_u)^2 = C_{\mathrm{comp}}(u) / P(u)$ on $O$ yields $(\sum_{u \in O}
 \eta^{(0)}_u \frac{P(u)}{u + x_i})^2 = P'(x_i) / D(x_i)$. -/
 theorem transposed_cauchy_recovery_and_char2_sq_norm
     {b : ℕ} {F : Type*} [Field F] [CharP F 2] [DecidableEq F] (Ω O : Finset F) (hO_sub : O ⊆ Ω)
@@ -900,8 +912,10 @@ theorem narrow_prefix_annihilated_moments_and_hankel {F : Type*} [Field F] [Char
 /-- Under an MDS parity-check matrix $H$ with $2 |E_{\mathrm{true}}| + |I_{\mathrm{er}}| \le R$ and multi-lane error
 $E_{\mathrm{comb}}$ supported on $I_{\mathrm{er}} \cup E_{\mathrm{true}}$: (1) enlarging $E_{\mathrm{hat}} \subseteq
 E_{\mathrm{hat}}'$ with $|E_{\mathrm{true}}| + |E_{\mathrm{hat}}'| + |I_{\mathrm{er}}| \le R$ preserves every
-already-verified lane solution $v = E_{\mathrm{comb}}(\ell)$ uniquely; and (2) any lane $\ell^*$ failing candidate
-erasure verification has single-lane unknown support $E_{\mathrm{lane}}(\ell^*) \subseteq E_{\mathrm{true}}$
+already-verified lane solution $v = E_{\mathrm{comb}}(\ell)$ uniquely; and (2) on any lane $\ell^*$ where a
+candidate procedure that matches $\mathrm{Syn}_{\ell^*}$ whenever a solution exists on $E_{\mathrm{hat}} \cup I_{\mathrm{er}}$
+still fails verification ($H v_{\mathrm{cand}} \ne \mathrm{Syn}_{\ell^*}$, which implies no solution exists on $E_{\mathrm{hat}} \cup I_{\mathrm{er}}$),
+the single-lane unknown support $E_{\mathrm{lane}}(\ell^*) \subseteq E_{\mathrm{true}}$ is
 uniquely determined by $\mathrm{Syn}_{\ell^*}$ and containing at least one new index $i^* \in E_{\mathrm{true}}
 \setminus E_{\mathrm{hat}}$, strictly increasing $|(E_{\mathrm{hat}} \cup E_{\mathrm{lane}}(\ell^*)) \cap
 E_{\mathrm{true}}|$. -/
@@ -927,8 +941,9 @@ theorem multiLane_adversarial_fallback_step_and_prefix_retention
       (∃ i_star ∈ E_lane, i_star ∈ E_true \ E_hat) ∧
       (E_hat ∩ E_true).card < ((E_hat ∪ E_lane) ∩ E_true).card ∧
       ((E_hat ∪ E_lane) ∩ E_true).card ≤ E_true.card) := by sorry
-/-- (1) In characteristic 2, $(g_k^2)_{2m} = (g_{k,m})^2$, $(g_k^2)_{2m+1} = 0$, and $X^k \mid (h g_k - 1) \implies
-X^{2k} \mid (h(h g_k^2) - 1)$; (2) over $F_{16} \subset F_{32}$ with $a^{2^m} = a$ on $F_{16}$ and $v^{2^m} = v +
+/-- (1) In characteristic 2, algebraic squaring coefficient identities $(g_k^2)_{2m} = (g_{k,m})^2$,
+$(g_k^2)_{2m+1} = 0$, and reciprocal precision doubling $X^k \mid (h g_k - 1) \implies X^{2k} \mid (h(h g_k^2) - 1)$
+(no runtime cost model is formalized); (2) over $F_{16} \subset F_{32}$ with $a^{2^m} = a$ on $F_{16}$ and $v^{2^m} = v +
 1$, any $(P_0, P_1) \ne (0, 0)$ in $F_{16}[X]$ has a unique monic GCD $G$ whose roots in $F_{32}$ are the common
 roots of $\Lambda_{\mathrm{ext}}(r) = P_0(r) + v P_1(r)$ and $\Lambda_{\mathrm{ext}}(r^{2^m})$ (isolating all
 $F_{16}$-interior roots); and (3) over any finite field `F` of size $2^b$ ($b > 0$) with $\mathbb{F}_2$-spanning

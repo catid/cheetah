@@ -5,30 +5,39 @@ project:
   name: "TowerLchShardEc"
   description: >-
     Lean 4 and Mathlib formalization of the algebraic and coding-theoretic
-    foundations of Cheetah-RS: nested F_2-subspace vanishing polynomials,
-    Artin-Schreier Cantor chains, LCH novel polynomial basis degree grading and
-    zero-multiply formal differentiation, radix-2 / Depth-1 GF(4) radix-4
-    butterfly involutions, deferred-shear hypercube commutation, block-sum
-    top-coefficient extraction, and zero-virtual-padding HighRate Alg 5 erasure
-    recovery; quadratic and quartic Artin-Schreier tower extensions
+    foundations of Cheetah-RS (https://github.com/catid/cheetah, commit
+    e70bb5d5b989eddc2833a723b8f2aa3ac6fef21c): nested F_2-subspace vanishing
+    polynomials, Artin-Schreier Cantor chains, LCH novel polynomial basis degree
+    grading and formal-derivative coefficient identities, radix-2 forward/inverse
+    butterfly inverse pair and involutive shear matrices (U(h)^2 = I_2 and
+    Depth-1 GF(4) shear S(mu_0)^2 = I_4), deferred-shear hypercube commutation,
+    block-sum top-coefficient extraction, and zero-virtual-padding HighRate Alg 5
+    erasure recovery; quadratic and quartic Artin-Schreier tower extensions
     (GF(2^8) -> GF(2^16) -> GF(2^32)) with single-subfield-collapsed PhiLCH16,
     double-subfield-collapsed PhiLCH32 on W_24 subset F_{32}, canonical
     0x11D / alpha = 0x20 / beta = 0x2000 Frobenius identities, Pascal shift
-    0x11D <-> 0x11B ring conjugation, and 5-multiply 7-point Toom-2.5
-    multiplication over F_{32}; Schechter closed-form normalized-Cauchy
-    inversion, merged single-pass repair, stack_syn Schur equivalence, closed-form
-    GRS dual weights, shortened/punctured MDS preservation, and sparse delta-RMW
-    parity updates; transposed spectral Cauchy U^T uniform target recovery,
-    1-column characteristic-2 squaring derivative normalization, coupled-projection
-    check-overlap dimension ceilings, and binary additive-subspace group-loss
-    rank reduction via (I + tau_g)^2 = 0; narrow-prefix annihilated power-sum
-    moments and multi-column stacked Vandermonde-Hankel uniqueness, multi-lane
-    zero-silent-miscorrection with adversarial fallback convergence and
+    0x11D <-> 0x11B ring conjugation, and 7-point Toom-2.5 over F_{32} (5
+    constant multiplications for forward evaluation of one operand, 7 pointwise
+    base-field products uniquely determining the product; total multiplication
+    cost is not formalized); Schechter closed-form normalized-Cauchy inversion,
+    merged single-pass repair, stack_syn Schur equivalence, closed-form GRS dual
+    weights, shortened/punctured MDS preservation, and algebraic equality of
+    sparse delta-RMW parity updates with full recomputation; transposed spectral
+    Cauchy U^T uniform weighted target recovery (determining tf(i) * E(i); recovering
+    E(i) requires tf(i) != 0), 1-column characteristic-2 squaring derivative
+    normalization, coupled-projection check-overlap dimension ceilings, and
+    binary additive-subspace group-loss rank reduction via (I + tau_g)^2 = 0;
+    narrow-prefix annihilated power-sum moments and multi-column stacked
+    Vandermonde-Hankel uniqueness, multi-lane zero-silent-miscorrection with
+    conditional adversarial fallback progress (when a candidate matching any
+    solution on proposed_support union known_erasures fails verification) and
     verified-prefix retention, scaled-Cauchy single-error Moebius ratio
     inversion, zero-point-unified shifted Forney key equations, high-rate
-    zero-tail degree equivalence, 1-multiply Frobenius Newton-reciprocal
-    doubling, F_{32}/F_{16} subfield-GCD root isolation, and basis-escape binary
-    trace root splitting; plus purely symbolic non-vacuity witnesses over GF(256).
+    zero-tail degree equivalence, characteristic-2 Frobenius squaring coefficient
+    identities and Newton reciprocal precision doubling (asymptotic runtime
+    analysis is informal; no cost model is formalized), F_{32}/F_{16}
+    subfield-GCD root isolation, and basis-escape binary trace root splitting;
+    plus purely symbolic non-vacuity witnesses over GF(256).
   authors:
     - "Christopher Taylor"
   license: "Apache-2.0"
@@ -45,8 +54,22 @@ sources:
     relationship: "adapts"
     authors:
       - "Christopher Taylor"
-    id: "https://github.com/catid/cheetah"
-    location: "math.md, math_details.md, and docs/math/01-08 (Sections 1-7)"
+    id: "https://github.com/catid/cheetah/tree/e70bb5d5b989eddc2833a723b8f2aa3ac6fef21c"
+    location: >-
+      https://github.com/catid/cheetah @ commit
+      e70bb5d5b989eddc2833a723b8f2aa3ac6fef21c: math.md, math_details.md,
+      docs/math/01-reed-solomon-and-towers.md,
+      docs/math/01b-cauchy-and-tower-proofs.md,
+      docs/math/02-additive-fft-lch-basis.md,
+      docs/math/03-lch-layouts-and-quotient.md,
+      docs/math/03b-lch-decoding-proofs.md,
+      docs/math/04-tower-lch-philch16.md,
+      docs/math/05-tower-lch-philch32.md,
+      docs/math/05b-philch32-transposed-cauchy-proof.md,
+      docs/math/06-shard-ec-syndromes.md,
+      docs/math/07-shard-ec-solvers-and-repair.md,
+      docs/math/07b-shard-ec-solvers-and-roots-proofs.md,
+      docs/math/08-references.md
     license: "BSD-3-Clause"
     author_endorsement: "participated"
     note: >-
@@ -56,16 +79,21 @@ sources:
       Cauchy, LCH, and Shard-EC constructions): PhiLCH16 and PhiLCH32
       subfield-collapsed Artin-Schreier tower LCH transforms on F_{16} and W_24
       subset F_{32} (including canonical 0x11D / alpha = 0x20 / beta = 0x2000
-      Frobenius and Pascal 0x11D <-> 0x11B conjugation), tower-native 5-multiply
-      7-point Toom-2.5 over F_{32}, Row-0/Col-0 Normalized Cauchy merged repair
-      and GRS dual weights, deferred-shear hypercube commutation and
-      zero-virtual-padding Alg 5 erasure recovery, transposed spectral Cauchy
-      U^T uniform bulk/spillover target recovery with 1-column squaring
-      derivative normalization, coupled-projection check-overlap dimension
-      ceilings and binary additive-subspace group-loss rank reduction via
-      (I + tau_g)^2 = 0, narrow-prefix annihilated moments and stacked
-      multi-column Hankel uniqueness, multi-lane zero-silent-miscorrection with
-      adversarial fallback convergence and monotonic prefix retention,
+      Frobenius and Pascal 0x11D <-> 0x11B conjugation), tower-native 7-point
+      Toom-2.5 over F_{32} (5 constant multiplications for forward evaluation
+      of one operand; 7 pointwise base-field products for product uniqueness),
+      Row-0/Col-0 Normalized Cauchy merged repair and GRS dual weights,
+      radix-2 butterfly inverse pair with involutive shears and deferred-shear
+      hypercube commutation, zero-virtual-padding Alg 5 erasure recovery,
+      transposed spectral Cauchy U^T uniform weighted target recovery
+      (determining tf(i) * E(i); recovering E(i) requires tf(i) != 0) with
+      1-column squaring derivative normalization, coupled-projection
+      check-overlap dimension ceilings and binary additive-subspace group-loss
+      rank reduction via (I + tau_g)^2 = 0, narrow-prefix annihilated moments
+      and stacked multi-column Hankel uniqueness, multi-lane
+      zero-silent-miscorrection with conditional adversarial fallback progress
+      (when a candidate matching any solution on proposed_support union
+      known_erasures fails verification) and monotonic prefix retention,
       scaled-Cauchy Moebius inversion, zero-inclusive shifted Forney key
       equations, high-rate zero-tail degree equivalence, F_{32}/F_{16}
       subfield-GCD root isolation, and symbolic GF(256) non-vacuity witnesses.
@@ -200,8 +228,10 @@ status:
     zero-silent-miscorrection; syndrome-only equivalence; and affine GRS dual
     orthogonality and MDS;
     (4) Part IV — characteristic-2 scaled-Cauchy single-error Moebius ratio
-    inversion; zero-point-unified shifted Forney modified syndrome, key
-    equation, and |E|-padded reversal forward locator; degree-graded basis
+    inversion; zero-point-unified shifted Forney modified syndrome, upper degree
+    bounds (deg sigma <= |E|, deg Omega < |E|), key equation, and exact
+    |E|-padded reversal forward locator (without claiming exact degree |E| - 1
+    or minimal LFSR length |E| unconditionally); degree-graded basis
     top-coefficient vanishing; and the high-rate zero-tail degree theorem;
     (5) Part V — purely symbolic existence witnesses over GaloisField 2 8 for
     the full F_8 -> F_{16} -> F_{32} PhiLCH16/PhiLCH32 tower and a coupled 12+4
@@ -210,23 +240,35 @@ status:
     repair coefficients, and stack_syn Schur equivalence; Row-0/Col-0 Normalized
     Cauchy unit borders, MDS, and closed-form GRS dual weights; systematic MDS
     square-minor equivalence, shortened/punctured MDS preservation, Schur
-    erasure uniqueness, and sparse delta-RMW parity exactness; LCH radix-2 /
-    Depth-1 GF(4) radix-4 butterfly involutions and deferred-shear hypercube
-    commutation; zero-multiply formal derivative in the LCH novel basis;
-    block-sum top-coefficient identity and unified zero-virtual-padding Alg 5
-    bulk/Block-0 erasure recovery; Pascal shift 0x11D <-> 0x11B ring
-    conjugation and 5-multiply 7-point Toom-2.5 over F_{32}; transposed
-    spectral Cauchy U^T uniform target recovery and 1-column squaring
-    derivative normalization; coupled-projection check-overlap dimension
-    ceilings; binary additive-subspace group-loss rank reduction via
-    (I + tau_g)^2 = 0; narrow-prefix annihilated power-sum moments and
-    multi-column stacked Vandermonde-Hankel uniqueness; multi-lane adversarial
-    fallback convergence and monotonic verified-prefix retention; and
-    1-multiply Frobenius Newton-reciprocal doubling, F_{32}/F_{16} subfield-GCD
-    root isolation, and basis-escape binary trace splitting. Hardware SIMD
-    instruction-count models, recursive product-tree operation counts, and
-    probabilistic Cantor-Zassenhaus runtime bounds are outside the scope of
-    this algebraic formalization.
+    erasure uniqueness, and algebraic equality of sparse delta-RMW parity
+    updates with full recomputation; LCH radix-2 forward/inverse butterfly
+    inverse pair (not an involution), involutive shear matrices (U(h)^2 = I_2
+    and Depth-1 GF(4) shear S(mu_0)^2 = I_4), and deferred-shear hypercube
+    commutation; formal-derivative coefficient identities in the LCH novel
+    basis; unrestricted coset constancy (including zero polynomials when an
+    active stage has rho_j = 0 under Lean's 0^-1 = 0), block-sum top-coefficient
+    identity, and unified zero-virtual-padding Alg 5 bulk/Block-0 erasure
+    recovery; Pascal shift 0x11D <-> 0x11B ring conjugation and 7-point Toom-2.5
+    over F_{32} (5 constant multiplications for forward evaluation of one
+    operand; 7 pointwise base-field products uniquely determining the product;
+    total multiplication cost across evaluation, interpolation, and
+    reconstruction is not formalized); transposed spectral Cauchy U^T uniform
+    weighted target recovery (determining tf(i) * E(i); recovering E(i) requires
+    tf(i) != 0) and 1-column squaring derivative normalization; coupled-projection
+    check-overlap dimension ceilings; binary additive-subspace group-loss rank
+    reduction via (I + tau_g)^2 = 0; narrow-prefix annihilated power-sum moments
+    and multi-column stacked Vandermonde-Hankel uniqueness; multi-lane
+    adversarial fallback progress (qualified by a candidate procedure that
+    matches the syndrome whenever a solution exists on proposed_support union
+    known_erasures) and monotonic verified-prefix retention; and
+    characteristic-2 Frobenius squaring coefficient identities, Newton
+    reciprocal precision doubling, F_{32}/F_{16} subfield-GCD root isolation,
+    and basis-escape binary trace splitting. No runtime or operation-count cost
+    model is formalized (asymptotic O(k) Frobenius squaring, linear-time parity
+    updates, total Toom-2.5 multiplication cost, hardware SIMD instruction
+    counts, recursive product-tree operation counts, and probabilistic
+    Cantor-Zassenhaus runtime bounds are informal analyses outside the scope of
+    this algebraic formalization).
   sorry_count: 0
   sorry_in_definitions: 0
   axioms: ["propext", "Quot.sound", "Classical.choice"]
@@ -286,7 +328,8 @@ fidelity:
     (whereas Ch. 5b §2.2 wrote 1 / kappa_B when specializing from unit-normalized
     kappa_B = 1 stages, where kappa_B = 1 / kappa_B = 1). In
     transposed_cauchy_recovery_and_char2_sq_norm (Theorem 4.3), Parts 1 and 2
-    (uniform bulk/spillover target recovery and 1-column squaring derivative
+    (uniform weighted target recovery determining tf(i) * E(i) — recovering E(i)
+    requires tf(i) != 0 — and 1-column squaring derivative
     normalization) are formalized over general characteristic-2 fields, while
     Part 3's O(q log q + b log^2 b) operational recursion count remains an
     algorithmic cost analysis.
@@ -332,7 +375,7 @@ alignment:
       lean: "TowerLchShardEc.novelBasisPoly_degree_and_monic"
       module: "Challenge"
       status: "proved"
-      note: "Proves degree = k and natDegree = k when rho_j != 0 on active bits of k, and monicity when active bits satisfy rho_j = 1."
+      note: "Proves degree = k and natDegree = k when rho_j != 0 on active bits of k (under Lean's 0^-1 = 0, an active stage with rho_j = 0 yields the zero polynomial), and monicity when active bits satisfy rho_j = 1."
     - source: "Part I (Theorem 4.1(1), Theorem 4.2 & Ch. 4 §4.1): Subfield Stage-Collapse Rank-Nullity Bound and Affine-Shift Criterion"
       lean: "TowerLchShardEc.subspace_stage_collapse_finrank_bound"
       module: "Challenge"
@@ -402,7 +445,7 @@ alignment:
       lean: "TowerLchShardEc.shifted_forney_key_equation_and_forward_locator"
       module: "Challenge"
       status: "proved"
-      note: "Over any CommRing under 2 |E| + |I_er| <= R, proves sigma(0) = 1, deg sigma <= |E|, deg Omega < |E| key-equation congruence mod X^(R - |I_er|), and exact |E|-padded reversal prod_{i in E} (X - xi_i)."
+      note: "Over any CommRing under 2 |E| + |I_er| <= R, proves sigma(0) = 1, upper degree bounds deg sigma <= |E| and deg Omega < |E| (<= |E| - 1 for |E| > 0), key-equation congruence mod X^(R - |I_er|), and exact |E|-padded reversal prod_{i in E} (X - xi_i); hypotheses admit multiple zero evaluation points, zero weighted amplitudes, and error/erasure overlap, so exact degree |E| - 1 and minimal LFSR length |E| are not claimed unconditionally."
     - source: "Part IV (Ch. 2 §3.2 & Ch. 7 §6.4): Degree-Graded Basis Zero-Tail Equivalence"
       lean: "TowerLchShardEc.degreeGradedBasis_top_coeffs_zero_iff"
       module: "Challenge"
@@ -437,12 +480,12 @@ alignment:
       lean: "TowerLchShardEc.shortened_punctured_mds_and_schur_rmw"
       module: "Challenge"
       status: "proved"
-      note: "Over any Field under H_D + H_P G = 0, proves IsMDSParityCheck [H_D | H_P] <-> (IsUnit H_P.det and all square minors of G invertible), shortened/punctured MDS preservation, Schur erasure uniqueness, and sparse delta-RMW parity update exactness."
+      note: "Over any Field under H_D + H_P G = 0, proves IsMDSParityCheck [H_D | H_P] <-> (IsUnit H_P.det and all square minors of G invertible), shortened/punctured MDS preservation, Schur erasure uniqueness, and algebraic equality of sparse delta-RMW parity updates with full recomputation (any associated linear-time runtime claim is informal; no cost model is formalized)."
     - source: "Part VI (Ch. 2 §3.3 & Proposition 3.1 in Ch. 3 §3.8 & Ch. 3b §3): LCH Radix-2 / Depth-1 GF(4) Radix-4 Butterflies and Deferred-Shear Hypercube Commutation"
       lean: "TowerLchShardEc.lch_butterflies_f4_radix4_and_deferred_shear"
       module: "Challenge"
       status: "proved"
-      note: "In characteristic 2, proves B_inv(w) B_fwd(w) = I_2, B_inv(w + h) = U(h) B_inv(w), hypercube stage-shear commutation across distinct stages and bit-invariant inverse butterflies, and Depth-1 GF(4) S(mu_0)^2 = I_4 quarter-coset evaluation."
+      note: "In characteristic 2, proves the radix-2 forward/inverse butterflies form an inverse pair B_inv(w) B_fwd(w) = B_fwd(w) B_inv(w) = I_2 (not an involution, since e.g. B_fwd(1)^2 != I_2), while the shear matrices U(h) (U(h)^2 = I_2) and Depth-1 GF(4) S(mu_0) (S(mu_0)^2 = I_4) are involutions, plus B_inv(w + h) = U(h) B_inv(w), hypercube stage-shear commutation across distinct stages and bit-invariant inverse butterflies, and Depth-1 GF(4) quarter-coset evaluation."
     - source: "Part VI (Ch. 2 §3.4): Zero-Multiply Formal Derivative in the LCH Novel Polynomial Basis"
       lean: "TowerLchShardEc.novelBasis_zeroMul_formal_derivative"
       module: "Challenge"
@@ -452,17 +495,17 @@ alignment:
       lean: "TowerLchShardEc.lch_block_sum_and_zero_padding_alg5_recovery"
       module: "Challenge"
       status: "proved"
-      note: "Proves coset constancy of X_bar_{q 2^t}(x + gamma), exact isolation of Q_{B - 1} when summing across B = 2^(n - t) coset blocks, and unique degree-< |B_0| Block-0 interpolant Z_0 recovering both bulk (E \\ B_0) and Block-0 (E cap B_0) erasures."
-    - source: "Part VI (Ch. 1 §2.1 & Proposition 2.1 in Ch. 1 §2.3 & Ch. 1b §2.2): Pascal Shift 0x11D <-> 0x11B Conjugation and 5-Multiply 7-Point Toom-2.5 over GF(2^32)"
+      note: "Proves unrestricted coset constancy of X_bar_{q 2^t}(x + gamma) for all q : Nat (also covering zero polynomials when an active stage has rho_j = 0 under Lean's 0^-1 = 0), exact isolation of Q_{B - 1} when summing across B = 2^(n - t) coset blocks, and unique degree-< |B_0| Block-0 interpolant Z_0 recovering both bulk (E \\ B_0) and Block-0 (E cap B_0) erasures."
+    - source: "Part VI (Ch. 1 §2.1 & Proposition 2.1 in Ch. 1 §2.3 & Ch. 1b §2.2): Pascal Shift 0x11D <-> 0x11B Conjugation and 7-Point Toom-2.5 over GF(2^32)"
       lean: "TowerLchShardEc.pascal_shift_0x11D_0x11B_and_toom25_gf32"
       module: "Challenge"
       status: "proved"
-      note: "Proves involutive p(X + 1) ring conjugation swapping 0x11D and 0x11B modular products, U(v) = u and U(t + 1) = U(t), distinctness of the 6 F_8 Toom-2.5 points under Tr(alpha) = 1, exact 5-multiply forward formulas, and unique 7-point degree-<= 6 product determination."
-    - source: "Part VI (Theorem 4.3(1)-(2) in Ch. 5 §4.7 & Ch. 5b §1): Transposed Spectral Cauchy U^T Uniform Target Recovery and 1-Column Squaring Normalization"
+      note: "Proves involutive p(X + 1) ring conjugation swapping 0x11D and 0x11B modular products, U(v) = u and U(t + 1) = U(t), distinctness of the 6 F_8 Toom-2.5 points under Tr(alpha) = 1, exact forward-evaluation formulas for one operand (using 5 base-field constant multiplications), and unique degree-<= 6 product determination from 7 pointwise base-field products (total multiplication cost across evaluation, interpolation, and reconstruction is not formalized)."
+    - source: "Part VI (Theorem 4.3(1)-(2) in Ch. 5 §4.7 & Ch. 5b §1): Transposed Spectral Cauchy U^T Uniform Weighted Target Recovery and 1-Column Squaring Normalization"
       lean: "TowerLchShardEc.transposed_cauchy_recovery_and_char2_sq_norm"
       module: "Challenge"
       status: "proved"
-      note: "In characteristic 2 on unit-derivative Omega with O subseteq Omega (b <= |O|), proves D'(u) C_comp(u) = 1 on O, uniform target recovery without dividing by C_comp(x_i), and 1-column squaring identity ((U^T eta^(0))_i)^2 = P'(x_i) / D(x_i)."
+      note: "In characteristic 2 on unit-derivative Omega with O subseteq Omega (b <= |O|), proves D'(u) C_comp(u) = 1 on O, uniform weighted target recovery P'(x_i) * tf(i) * E(i) = D(x_i) * sum_{u in O} R_u C_comp(u) P(u)/(u + x_i) with P'(x_i) != 0 without dividing by C_comp(x_i) (determining tf(i) * E(i); recovering E(i) requires tf(i) != 0), and 1-column squaring identity ((U^T eta^(0))_i)^2 = P'(x_i) / D(x_i)."
     - source: "Part VI (Theorem 4.4 in Ch. 5b §2.1): Coupled-Projection Check-Overlap Information Ceiling"
       lean: "TowerLchShardEc.coupled_projection_check_overlap_ceiling"
       module: "Challenge"
@@ -482,12 +525,12 @@ alignment:
       lean: "TowerLchShardEc.multiLane_adversarial_fallback_step_and_prefix_retention"
       module: "Challenge"
       status: "proved"
-      note: "Under MDS H and 2 |E_true| + |I_er| <= R, proves unique retention of already-verified lanes under support enlargement E_hat subseteq E_hat' and guaranteed discovery of a new error index i* in E_true \\ E_hat on any nonzero-residual fallback lane."
+      note: "Under MDS H and 2 |E_true| + |I_er| <= R, proves unique retention of already-verified lanes under support enlargement E_hat subseteq E_hat' satisfying |E_true| + |E_hat'| + |I_er| <= R, and guaranteed discovery of a new error index i* in E_true \\ E_hat on any fallback lane l* where a candidate procedure that matches Syn(l*) whenever a solution exists on E_hat union I_er still fails residual verification (H v_cand != Syn(l*), which implies the restricted syndrome system on E_hat union I_er admits no solution)."
     - source: "Part VI (Ch. 7 §6.2-§6.3 & Ch. 7b §1, §2.4): Char-2 Frobenius Newton-Reciprocal Doubling, F_{32}/F_{16} Subfield-GCD, and Basis-Escape Trace Splitting"
       lean: "TowerLchShardEc.char2_frobenius_newton_and_subfield_gcd_split"
       module: "Challenge"
       status: "proved"
-      note: "Proves O(k) Frobenius squaring and 1-multiply Newton precision doubling mod X^(2k), unique monic F_{16}-subfield GCD isolating F_{16}-interior roots and Frob_{16}-conjugate pairs under v^(2^m) = v + 1, and non-degenerate binary trace root splitting in <= b basis trials."
+      note: "Proves characteristic-2 squaring coefficient identities ((g_k^2)_{2m} = (g_{k,m})^2, (g_k^2)_{2m+1} = 0) and Newton reciprocal precision doubling X^k | (h g_k - 1) -> X^(2k) | (h(h g_k^2) - 1) (any associated O(k) squaring or 1-multiply runtime analysis is informal; no cost model is formalized), unique monic F_{16}-subfield GCD isolating F_{16}-interior roots and Frob_{16}-conjugate pairs under v^(2^m) = v + 1, and non-degenerate binary trace root splitting in <= b basis trials."
 
 acknowledgements: >-
   Built on Lean 4, Mathlib4, Cheetah-RS, and the Palomar Registry template and

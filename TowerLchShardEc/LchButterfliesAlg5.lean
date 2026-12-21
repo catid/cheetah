@@ -10,22 +10,23 @@ namespace TowerLchShardEc
 open Polynomial
 open scoped Matrix
 
-/-! ## Theorem B1: LCH Butterflies, Depth-1 `GF(4)` Radix-4 Involution & Deferred-Shear Commutation -/
+/-! ## Theorem B1: LCH Butterfly Inverse Pair, Involutive Shears & Deferred-Shear Commutation -/
 
-/-- **LCH Radix-2 / Depth-1 $\mathbb{F}_4$ Radix-4 Involution & Deferred-Shear Tensor Commutation
+/-- **LCH Radix-2 Butterfly Inverse Pair, Involutive Shears & Deferred-Shear Tensor Commutation
 (`Ch. 2 §3.3, Proposition 3.1 in Ch. 3 §3.8 & Ch. 3b §3`, `regime1`, `regime2b`, `portable`):**
 Over any characteristic-2 field `L`:
-1. The forward LCH Radix-2 butterfly $B(w) = \begin{pmatrix} 1 & w \\ 1 & w + 1 \end{pmatrix}$,
-   inverse butterfly $B^{-1}(w) = \begin{pmatrix} 1 + w & w \\ 1 & 1 \end{pmatrix}$, and upper
-   shear $U(h) = \begin{pmatrix} 1 & h \\ 0 & 1 \end{pmatrix}$ satisfy $B^{-1}(w) B(w) = I_2$,
-   $B(w) B^{-1}(w) = I_2$, $\det B(w) = 1$, $U(h_1) U(h_2) = U(h_1 + h_2)$, $U(h)^2 = I_2$, and
-   Proposition 3.1's exact factorization $B^{-1}(w + h) = U(h) B^{-1}(w)$;
+1. The forward LCH Radix-2 butterfly $B(w) = \begin{pmatrix} 1 & w \\ 1 & w + 1 \end{pmatrix}$ and
+   inverse butterfly $B^{-1}(w) = \begin{pmatrix} 1 + w & w \\ 1 & 1 \end{pmatrix}$ form an inverse
+   pair ($B^{-1}(w) B(w) = B(w) B^{-1}(w) = I_2$, $\det B(w) = 1$; not an involution, since e.g.
+   $B(1)^2 \ne I_2$), while the upper shear $U(h) = \begin{pmatrix} 1 & h \\ 0 & 1 \end{pmatrix}$ is
+   an involution ($U(h)^2 = I_2$, $U(h_1) U(h_2) = U(h_1 + h_2)$) satisfying Proposition 3.1's
+   exact factorization $B^{-1}(w + h) = U(h) B^{-1}(w)$;
 2. On an $\ell$-stage radix-2 hypercube $(\mathrm{Fin}\,\ell \to \mathrm{Bool}) \to L$, every
    stage-$j$ constant shear commutes with distinct stage-$j'$ shears and with every stage-$j'$
    ($j' \ne j$) inverse butterfly whose twiddles are invariant under flipping bit $j$;
 3. On any unit-normalized adjacent stage pair $(m, m + 1)$ ($\rho_m = \rho_{m+1} = 1$) with
    $\zeta = s_m(v_{m+1})$ satisfying $\zeta^2 + \zeta = 1$, the stage-decoupled Depth-1
-   $\mathbb{F}_4$ matrix $S(\mu_0)$ satisfies $S(\mu_0)^2 = I_4$ ($S(0) = I_4$),
+   $\mathbb{F}_4$ shear $S(\mu_0)$ is an involution ($S(\mu_0)^2 = I_4$, $S(0) = I_4$),
    $\det \mathrm{DFT}_{\mathbb{F}_4}(\zeta) = 1$, and $\mathrm{DFT}_{\mathbb{F}_4}(\zeta) S(\mu_0)$
    evaluates $a_0 + a_1 s_m + a_2 s_{m+1} + a_3 s_m s_{m+1}$ across all four quarter-coset points
    $(\omega, \omega + v_m, \omega + v_{m+1}, \omega + v_m + v_{m+1})$. -/
@@ -687,11 +688,11 @@ Block-Sum Top-Coefficient Identity & Unified Zero-Virtual-Padding HighRate Alg 5
 On an additive LCH parent domain $W = \gamma + V_n$ partitioned into $B = 2^{n - t}$ coset blocks
 $\Omega_b = \gamma + c_b + V_t$ ($B_0 = \gamma + V_t$, $t \le n$) over an $\mathbb{F}_2$-independent
 basis $v$:
-1. **Block-Sum Identity (Lemma 3.1):** For any block decomposition $P(X) = \sum_{q < B} Q_q(X)
-   \bar{X}_{q \cdot 2^t}(X + \gamma)$, each block factor $\bar{X}_{q \cdot 2^t}(x + \gamma)$ is
-   constant on every coset $\Omega_b$, and summing the block interpolants $P_b(X) = \sum_{q < B}
-   \bar{X}_{q \cdot 2^t}(c_b) Q_q(X)$ across all $B$ blocks cancels every lower block $q < B - 1$
-   and equals $Q_{B - 1}(X)$ identically;
+1. **Block-Sum Identity (Lemma 3.1):** For every $q : \mathbb{N}$, $\bar{X}_{q \cdot 2^t}(x + \gamma)$ is
+   constant on every coset $\Omega_b$ (including unrestricted indices $q$ where an active stage has
+   $\rho_j = 0$ and $\bar{X}_{q \cdot 2^t} = 0$ under Lean's $0^{-1} = 0$, so both sides vanish),
+   and summing the block interpolants $P_b(X) = \sum_{q < B} \bar{X}_{q \cdot 2^t}(c_b) Q_q(X)$
+   across all $B$ blocks cancels every lower block $q < B - 1$ and equals $Q_{B - 1}(X)$ identically;
 2. **Unified Zero-Virtual-Padding Alg 5 (Theorem 3.2 — Zero-Spillover & Spillover):** For any
    residual polynomial $D_{\mathrm{res}}$ vanishing on surviving bulk points $W \setminus (B_0 \cup
    \mathcal{E})$ and exact monic locator $\Lambda(X) = \prod_{e \in \mathcal{E}} (X - e)$

@@ -474,9 +474,10 @@ $\mathrm{Syn}_\ell = H E_{\mathrm{comb}}(\ell)$:
    E_{\mathrm{hat}}'$, equals $E_{\mathrm{comb}}(\ell)$ identically, and is the unique solution on
    the enlarged support $I_{\mathrm{er}} \cup E_{\mathrm{hat}}'$;
 2. **Guaranteed Single-Lane Fallback Support Discovery:** On any lane $\ell^*$ where a candidate
-   erasure solve on $I_{\mathrm{er}} \cup E_{\mathrm{hat}}$ fails residual verification
-   ($H v_{\mathrm{cand}} \ne \mathrm{Syn}_{\ell^*}$ despite solving whenever $I_{\mathrm{er}} \cup
-   E_{\mathrm{hat}}$ admits a solution), the true single-lane unknown support
+   procedure that matches $\mathrm{Syn}_{\ell^*}$ whenever a solution exists on
+   $E_{\mathrm{hat}} \cup I_{\mathrm{er}}$ still fails residual verification
+   ($H v_{\mathrm{cand}} \ne \mathrm{Syn}_{\ell^*}$, which implies that the restricted syndrome system
+   on $E_{\mathrm{hat}} \cup I_{\mathrm{er}}$ admits no solution), the true single-lane unknown support
    $E_{\mathrm{lane}}(\ell^*) := \{i \notin I_{\mathrm{er}} : E_{\mathrm{comb}}(\ell^*, i) \ne 0\}$
    satisfies $E_{\mathrm{lane}}(\ell^*) \subseteq E_{\mathrm{true}}$, $2 |E_{\mathrm{lane}}(\ell^*)|
    + |I_{\mathrm{er}}| \le R$ (uniquely recoverable from $\mathrm{Syn}_{\ell^*}$), and contains at
@@ -642,12 +643,13 @@ theorem multiLane_adversarial_fallback_step_and_prefix_retention
 
 /-! ## Theorem D3: Char-2 Frobenius Newton Doubling, Subfield-GCD & Basis-Escape Trace Split -/
 
-/-- **1-Multiply Characteristic-2 Frobenius Newton-Reciprocal Doubling, $\mathbb{F}_{2^{32}} /
+/-- **Characteristic-2 Frobenius Squaring Identities & Newton-Reciprocal Doubling, $\mathbb{F}_{2^{32}} /
 \mathbb{F}_{2^{16}}$ Subfield-GCD & Basis-Escape Cantor–Zassenhaus Trace Splitting
 (`Ch. 7 §6.2–§6.3 & Ch. 7b §1, §2.4`, `shard_ec_solvers.cpp`, `shard_ec_roots.cpp`):**
-1. **1-Multiply Frobenius Newton Doubling:** Over any characteristic-2 commutative ring `R`,
-   $(g_k^2)_{2m} = (g_{k, m})^2$ and $(g_k^2)_{2m + 1} = 0$ for all $m$, and $X^k \mid (h g_k - 1)
-   \implies X^{2k} \mid (h (h g_k^2) - 1)$;
+1. **Frobenius Squaring Identities & Newton Reciprocal Precision Doubling:** Over any
+   characteristic-2 commutative ring `R`, $(g_k^2)_{2m} = (g_{k, m})^2$ and $(g_k^2)_{2m + 1} = 0$
+   for all $m$, and $X^k \mid (h g_k - 1) \implies X^{2k} \mid (h (h g_k^2) - 1)$ (any associated
+   $O(k)$ squaring or 1-multiply runtime analysis is informal; no cost model is formalized);
 2. **$\mathbb{F}_{2^{32}}/\mathbb{F}_{2^{16}}$ Subfield-GCD Root & Conjugate-Pair Isolation:** Over
    $F_{16} \subset F_{32}$ with $a^{2^m} = a$ for all $a \in F_{16}$ and $v^{2^m} = v + 1$, every
    pair $(P_0, P_1) \ne (0, 0)$ in $F_{16}[X]$ admits a unique monic subfield GCD $G \in F_{16}[X]$
